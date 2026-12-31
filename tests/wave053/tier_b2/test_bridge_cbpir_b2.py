@@ -199,12 +199,11 @@ class BridgeCguOptions(ctypes.Structure):
 class BridgePirOptions(ctypes.Structure):
     _fields_ = [
         ("opt_level", ctypes.c_uint32),
-        ("sanitizer", ctypes.c_uint32),
         ("flags", ctypes.c_uint32),
-        ("reserved", ctypes.c_uint32),
-        ("module_name", ctypes.c_char_p),
+        ("sanitizer", ctypes.c_uint32),
+        ("shard_fn_count", ctypes.c_uint32),
         ("shard_fn_ids", ctypes.POINTER(ctypes.c_uint32)),
-        ("shard_fn_count", ctypes.c_size_t),
+        ("module_name", ctypes.c_char_p),
     ]
 
 
@@ -245,7 +244,7 @@ def lower_blob(lib, blob: bytes, shard: list[int] | None = None) -> str:
         if shard is not None:
             shard_arr = (ctypes.c_uint32 * len(shard))(*shard)
             shard_cnt = len(shard)
-        pir_opts = BridgePirOptions(0, 0, 0, 0, b"tier_b2", shard_arr, shard_cnt)
+        pir_opts = BridgePirOptions(0, 0, 0, shard_cnt, shard_arr, b"tier_b2")
         rc = lib.kova_llvm_bridge_cgu_lower_pir(cgu, ctypes.c_void_p(addr + pad), len(blob), ctypes.byref(pir_opts), ctypes.byref(err))
         assert rc == 0, err.message.decode()
         with tempfile.NamedTemporaryFile(suffix=".ll", delete=False) as tf:
@@ -333,11 +332,26 @@ class TierB2BridgeTests(unittest.TestCase):
         b.func("parent_fn$sl_destroy", t_void, params_start=p_ptr, params_len=2,
                flags=CBPIR_FN_SL_ENTRY | CBPIR_FN_NO_SUSPEND,
                effect_mask=with_sl_role(0, CBPIR_SL_ROLE_DESTROY))
+        # fn 4: unrelated_other_shard (must NOT be defined when lowering shard=[0])
+        b4 = b.block([])
+        b.pod(4, b4, 1, 0, 0)
+        b.func("unrelated_other_shard", t_void, flags=CBPIR_FN_IS_PUB | CBPIR_FN_NO_SUSPEND, pod_index=3)
 
         blob = b.build(CBPIR_MOD_CORO_SPLIT_DONE)
         ir = lower_blob(self.lib, blob, shard=[0])
-        self.assertIn("parent_fn$custom_in_place!", ir)
-        self.assertIn("define ", ir.split("parent_fn$custom_in_place!", 1)[0].splitlines()[-1] + "parent_fn$custom_in_place!")
+
+        def is_defined(sym: str) -> bool:
+            return any(line.startswith("define ") and f'"{sym}"' in line for line in ir.splitlines()) or \
+                any(line.startswith("define ") and f"@{sym}(" in line for line in ir.splitlines())
+
+        def is_declared(sym: str) -> bool:
+            return any(line.startswith("declare ") and (f'"{sym}"' in line or f"@{sym}(" in line) for line in ir.splitlines())
+
+        self.assertTrue(is_defined("parent_fn"), ir)
+        self.assertTrue(is_defined("parent_fn$custom_in_place!"), ir)
+        self.assertTrue(is_defined("parent_fn$sl_resume"), ir)
+        self.assertFalse(is_defined("unrelated_other_shard"), ir)
+        self.assertTrue(is_declared("unrelated_other_shard"), ir)
         self.assertIn("llvm.sadd.with.overflow.i64", ir)
         self.assertIn("add nsw i64", ir)
 

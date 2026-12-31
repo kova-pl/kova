@@ -7,6 +7,7 @@ import stage1.kova_hir_model.{
 }
 import stage1.kova_hir_pool.{HIR_NONE, HIR_TID_I32, HIR_TID_I64, HIR_TID_U64, hir_u32}
 import stage1.kova_syntax_arena.{AstSpan}
+import stage1.pir.abi_consistency_gate.{AbiOptions, abi_consistency_gate}
 import stage1.pir.cbpir_emit.{pco_site}
 import stage1.pir.cbpir_format.{
     CBPIR_BLKF_ENTRY, CBPIR_CONST_INT, CBPIR_FN_EXTERN, CBPIR_FN_MAY_SUSPEND,
@@ -27,6 +28,7 @@ import stage1.pir.hir_to_cbpir_agg.{H2C_TOK_MINUS, H2C_TOK_PLUS, H2C_TOK_STAR}
 import stage1.pir.pco_plan.{PcoContext, pco_build_site_key}
 import stage1.pir.pir_coro_split.{pir_coro_split_blob}
 import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.map.{DomainMap}
 import stage1.verify.proof_api.{FactKind}
 
 fn prim_ty(kind: u8) -> CbpirType {
@@ -271,4 +273,54 @@ fn test_canonical_pco_site_key_builder() {
     let want_idx = pco_build_site_key(ctx, "b2.pkg", "kova_fn_b2_pkg__calc", 0, 7, 7, false, "index", FactKind.InBounds, 6, 6, "u64", "u64", 64, false)
     assert_eq(got_idx.format(), want_idx.format())
     assert_eq(got_idx.type_identity, "u64/u64")
+}
+
+fn make_in_place_blob(out_is_i64: bool) -> Result[DomainBytes, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    let t_void = pool.intern_type("void", prim_ty(CBPIR_TY_VOID))?
+    let t_i32 = pool.intern_type("i32", prim_ty(CBPIR_TY_I32))?
+    let t_i64 = pool.intern_type("i64", prim_ty(CBPIR_TY_I64))?
+    let t_ptr = pool.intern_type("*mut void", ptr_mut_ty(t_void))?
+    let t_out = if out_is_i64 {
+        pool.intern_type("*mut i64", ptr_mut_ty(t_i64))?
+    } else {
+        pool.intern_type("*mut i32", ptr_mut_ty(t_i32))?
+    }
+    let s_ctx = pool.intern_sym("$ctx")?
+    let s_out = pool.intern_sym("$out")?
+    let s_storage = pool.intern_sym("$storage")?
+    let s_ip = pool.intern_sym("pkg_fn$sl_init_in_place")?
+
+    let p0 = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_ctx, type_id: t_ptr, align: 8, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: s_out, type_id: t_out, align: 8, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: s_storage, type_id: t_ptr, align: 8, flags: 0 })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_ip, link_sym: s_ip, export_sym: CBPIR_NONE,
+        ret_type: t_ptr, params_start: p0, params_len: 3,
+        decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_SL_ENTRY | CBPIR_FN_NO_SUSPEND | CBPIR_FN_EXTERN, pod_index: CBPIR_NONE,
+        effect_mask: cbpir_with_sl_role(0, CBPIR_SL_ROLE_INIT_IN_PLACE),
+    })
+    return pool.serialize(CBPIR_MOD_CORO_SPLIT_DONE, CBPIR_NONE, CBPIR_NONE, false)
+}
+
+@test("abi_consistency_gate rejects differing $sl_init_in_place output pointee types")
+fn test_abi_gate_rejects_in_place_out_mismatch() -> Result[void, String] {
+    let b_i32 = make_in_place_blob(false)?
+    defer b_i32.drop()
+    let b_i64 = make_in_place_blob(true)?
+    defer b_i64.drop()
+
+    let table = DomainMap[String, String].new()
+    defer table.drop()
+    let opts = AbiOptions {
+        target: "aarch64-apple-darwin", optimized: false, sharded: false,
+        shared: false, package_object: false, export_only: false,
+    }
+    abi_consistency_gate(table, blob_base(b_i32), b_i32.len(), opts)?
+    let bad = abi_consistency_gate(table, blob_base(b_i64), b_i64.len(), opts)
+    assert_msg(bad.is_err(), "expected abi_consistency_gate to reject *mut i32 vs *mut i64 $out mismatch on $sl_init_in_place")
+    return Ok(void)
 }
