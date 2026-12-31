@@ -1,0 +1,227 @@
+// Content integrity is not provenance. These objects may be read from a
+// user-selected directory and never confer authority to attest evidence.
+package stage1.verify.proof_store
+
+import stage1.build_cas.{BuildCacheFs, keel_fs_os_cache_lock}
+import stage1.runtime_abi.{keel_rt_host_unlock_file}
+import stage1.storage.artifact.{ArtifactRoot}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainSet}
+import stage1.build_dag_json.{build_quote, build_json_array, build_json_raw, build_json_text}
+import stage1.verify.semantic_closure.{semantic_field}
+import std.crypto.{blake3_hex}
+import std.fmt.{Buf, fmt_i64}
+import std.text.{byte_slice, find_byte_offset, parse_i64}
+import std.process.{env_get}
+
+const PREFIX: String = "fv053-v1/"
+const MAGIC: String = "KOVA-FV053-OBJ\n"
+const LIMIT: i64 = 16777216
+
+pub fn cache_enabled(root: String) -> bool {
+    return root != "" && (env_get("KOVA_NO_CACHE") ?? "") != "1" && (env_get("KEEL_NO_CACHE") ?? "") != "1"
+}
+
+pub fn valid_digest(id: String) -> bool {
+    if id.len() != 64 { return false }
+    for b in id.as_bytes() {
+        if (b < 48 || b > 57) && (b < 97 || b > 102) { return false }
+    }
+    return true
+}
+
+fn supported(kind: String) -> bool {
+    return kind == "function-summary" || kind == "vc-descriptor" || kind == "vc-outcome" ||
+        kind == "function-result" || kind == "client-certificate" || kind == "provider-certificate" ||
+        kind == "evidence-attestation" || kind == "coverage" || kind == "admission-plan" ||
+        kind == "revocation" || kind == "optimization-manifest" || kind == "verification-evidence-graph"
+}
+
+pub struct ProofObject {
+    pub kind: String,
+    pub key: String,
+    pub data: String,
+    pub children: DomainVec[String],
+}
+
+pub fn proof_object(kind: String, key: String, data: String) -> ProofObject {
+    return ProofObject { kind: kind, key: key, data: data, children: DomainVec[String].new() }
+}
+
+// Re-encoding on read enforces sorted, unique fields, the exact schema,
+// decimal counts, aggregate and canonical string escaping in a single check.
+fn encode(obj: ProofObject) -> String {
+    if !supported(obj.kind) || !valid_digest(obj.key) || obj.data.len() > LIMIT { return "" }
+    let mut ids = Buf.new()
+    defer ids.drop()
+    for i in 0..obj.children.len() {
+        let id = obj.children.index_get(i)
+        if !valid_digest(id) { return "" }
+        if i > 0 { ids.append(",") }
+        ids.append(build_quote(id))
+    }
+    let list = "[" + ids.finish() + "]"
+    let payload = "{\"aggregate\":" + build_quote(blake3_hex(list)) + ",\"children\":" + list +
+        ",\"count\":" + fmt_i64(obj.children.len()) + ",\"data\":" + build_quote(obj.data) +
+        ",\"key\":" + build_quote(obj.key) + ",\"schema\":\"kova.fv." + obj.kind + ".v2\"}"
+    let prefix = MAGIC + semantic_field("1") + semantic_field(obj.kind) + semantic_field(payload)
+    return prefix + semantic_field(blake3_hex(prefix))
+}
+
+struct Decoder { raw: String, pos: i64 }
+
+impl Decoder {
+    fn field(mut self) -> Option[String] {
+        let end = find_byte_offset(self.raw, ":", self.pos) ?? { return None }
+        if end <= self.pos || end - self.pos > 8 { return None }
+        let text = byte_slice(self.raw, self.pos, end)
+        let n = parse_i64(text) ?? { return None }
+        if n < 0 || fmt_i64(n) != text || n > self.raw.len() - end - 1 { return None }
+        self.pos = end + 1 + n
+        return Some(byte_slice(self.raw, end + 1, self.pos))
+    }
+}
+
+fn object_path(id: String) -> String {
+    return PREFIX + "objects/" + byte_slice(id, 0, 2) + "/" + id + ".obj"
+}
+
+fn load(fs: ArtifactRoot, id: String) -> Option[ProofObject] {
+    if !valid_digest(id) { return None }
+    let raw = fs.read_to_string(object_path(id), 16777216) catch { return None }
+    if blake3_hex(raw) != id || raw.len() <= MAGIC.len() || byte_slice(raw, 0, MAGIC.len()) != MAGIC { return None }
+    let mut reader = Decoder { raw: raw, pos: MAGIC.len() }
+    if (reader.field() ?? "") != "1" { return None }
+    let kind = reader.field() ?? { return None }
+    let payload = reader.field() ?? { return None }
+    let checksum = blake3_hex(byte_slice(raw, 0, reader.pos))
+    if (reader.field() ?? "") != checksum || reader.pos != raw.len() { return None }
+    let obj = proof_object(kind, build_json_text(payload, "key"), build_json_text(payload, "data"))
+    let ids = build_json_array(build_json_raw(payload, "children")) catch { return None }
+    for value in ids {
+        if value.len() != 66 { return None }
+        obj.children.push(byte_slice(value, 1, 65))
+    }
+    if encode(obj) != raw { return None }
+    return Some(obj)
+}
+
+pub fn put_object(root: String, obj: ProofObject) -> Option[String] {
+    if !cache_enabled(root) { return None }
+    let raw = encode(obj)
+    if raw == "" || raw.len() > LIMIT { return None }
+    let id = blake3_hex(raw)
+    let fs = ArtifactRoot.open(root) catch { return None }
+    defer fs.destroy()
+    if !fs.mkdir_all(PREFIX + "objects/" + byte_slice(id, 0, 2)) ||
+       !fs.write_atomic(object_path(id), raw) { return None }
+    let _ = load(fs, id) ?? { return None }
+    return Some(id)
+}
+
+// Follow immutable edges iteratively. Shared descendants are checked once.
+// No child is exposed until the entire snapshot has passed validation.
+pub fn read_graph(root: String, id: String) -> Option[ProofObject] {
+    if !cache_enabled(root) { return None }
+    let fs = ArtifactRoot.open(root) catch { return None }
+    defer fs.destroy()
+    let head = load(fs, id) ?? { return None }
+    let seen = DomainSet[String].create()
+    let stack = DomainVec[String].new()
+    stack.extend(head.children)
+    while stack.len() > 0 {
+        let child = stack.pop() ?? { return None }
+        if !seen.insert(child) { continue }
+        let obj = load(fs, child) ?? { return None }
+        stack.extend(obj.children)
+    }
+    return Some(head)
+}
+
+fn directory(kind: String) -> String {
+    if kind == "function-result" { return "functions" }
+    if kind == "vc-outcome" { return "obligations" }
+    if kind == "provider-certificate" { return "providers" }
+    if kind == "revocation" { return "revocations" }
+    return "snapshots"
+}
+
+fn ref_path(kind: String, key: String) -> String {
+    return PREFIX + directory(kind) + "/" + key + ".ref"
+}
+
+fn revoked(fs: ArtifactRoot, key: String) -> bool {
+    return fs.file_size(ref_path("revocation", key)) > 0
+}
+
+// Revocations are terminal for this content key. A new context or proof
+// generation has a different key. Writers and revokers use the same lock.
+pub fn publish_graph(root: String, id: String) -> bool {
+    let obj = read_graph(root, id) ?? { return false }
+    let fs = ArtifactRoot.open(root) catch { return false }
+    defer fs.destroy()
+    if !fs.mkdir_all(PREFIX + "locks") || !fs.mkdir_all(PREFIX + directory(obj.kind)) { return false }
+    let locks = BuildCacheFs.open(root) catch { return false }
+    defer locks.destroy()
+    // The host lock is nonblocking. Contending writers retry the short
+    // rename section, then report a miss rather than publishing unlocked.
+    let path = PREFIX + "locks/" + obj.key + ".lock"
+    let mut lock: i64 = 0
+    for attempt in 0..256 {
+        lock = unsafe { keel_fs_os_cache_lock(locks.handle, path, 1) }
+        if lock != 0 { break }
+    }
+    if lock == 0 { return false }
+    defer { unsafe { keel_rt_host_unlock_file(lock) } }
+    if obj.kind != "revocation" && revoked(fs, obj.key) { return false }
+    return fs.write_atomic(ref_path(obj.kind, obj.key), id)
+}
+
+pub fn lookup_graph(root: String, kind: String, key: String) -> Option[ProofObject] {
+    if !cache_enabled(root) || !valid_digest(key) || !supported(kind) { return None }
+    let fs = ArtifactRoot.open(root) catch { return None }
+    defer fs.destroy()
+    let id = fs.read_to_string(ref_path(kind, key), 64) catch { return None }
+    let obj = read_graph(root, id) ?? { return None }
+    if obj.kind != kind || obj.key != key || (kind != "revocation" && revoked(fs, key)) { return None }
+    return Some(obj)
+}
+
+// Keep the ordered list in the result and bind both the list and the
+// reconstructed report. Split only at UTF-8 boundaries, allowing up to
+// six JSON escape bytes for each input byte.
+pub fn publish_report(root: String, key: String, data: String) -> bool {
+    if data.len() <= 2097152 {
+        let id = put_object(root, proof_object("function-result", key, data)) ?? { return false }
+        return publish_graph(root, id)
+    }
+    let head = proof_object("function-result", key, blake3_hex(data))
+    let mut start: i64 = 0
+    while start < data.len() {
+        let mut end = start + 2097152
+        if end >= data.len() { end = data.len() }
+        else {
+            while (data.as_bytes()[end] & 192) == 128 { end -= 1 }
+        }
+        let part = proof_object("function-summary", key, byte_slice(data, start, end))
+        let id = put_object(root, part) ?? { return false }
+        head.children.push(id)
+        start = end
+    }
+    let id = put_object(root, head) ?? { return false }
+    return publish_graph(root, id)
+}
+
+pub fn report_data(root: String, head: ProofObject) -> String {
+    if head.children.len() == 0 { return head.data }
+    if !valid_digest(head.data) { return "" }
+    let mut out = Buf.new()
+    defer out.drop()
+    for id in head.children {
+        let part = read_graph(root, id) ?? { return "" }
+        if part.key != head.key || part.kind != "function-summary" || part.children.len() != 0 { return "" }
+        out.append(part.data)
+    }
+    let data = out.finish()
+    return if blake3_hex(data) == head.data { data } else { "" }
+}

@@ -4,7 +4,8 @@ package stage1.verify_cache
 
 import stage1.storage.artifact.{ArtifactRoot}
 import std.crypto.{blake3_hex}
-import std.text.{byte_slice}
+import std.text.{starts_with}
+import stage1.verify.proof_store.{proof_object, put_object, publish_graph, lookup_graph, publish_report, report_data}
 import stage1.storage.vec.{DomainVec}
 
 pub struct DepKey {
@@ -65,27 +66,24 @@ pub fn apply_delta(mut cache: VerifyCache, idx: i64, next: DepKey,
     return mask
 }
 
-// Private local cache. Bind the complete payload to both its namespace and
-// lookup key. Never parse a partial, misplaced or obsolete record as evidence.
-fn checksum(key: String, payload: String) -> String {
-    return blake3_hex("kova.proved.v1/" + key + "\n" + payload)
+// Legacy report templates never supply certificate provenance. In particular,
+// a stale flat entry shadows a migrated key until the old cache is cleaned.
+fn record_kind(key: String) -> String {
+    return if starts_with(key, "vc:") { "vc-outcome" } else { "function-result" }
 }
 
 pub fn read_proved(root: String, key: String) -> String {
-    if root == "" { return "" }
+    let digest = blake3_hex(key)
+    let obj = lookup_graph(root, record_kind(key), digest) ?? { return "" }
     let fs = ArtifactRoot.open(root) catch { return "" }
     defer fs.destroy()
-    let raw = fs.read_to_string(blake3_hex(key) + ".proof", 16777216) catch { return "" }
-    if raw.len() <= 64 { return "" }
-    let payload = byte_slice(raw, 64, raw.len())
-    if byte_slice(raw, 0, 64) != checksum(key, payload) { return "" }
-    return payload
+    if fs.file_size(digest + ".proof") > 0 { return "" }
+    return report_data(root, obj)
 }
 
 pub fn publish_proved(root: String, key: String, payload: String) -> bool {
-    if root == "" || payload == "" || payload.len() > 16777152 { return false }
-    let fs = ArtifactRoot.open(root) catch { return false }
-    defer fs.destroy()
-    // ArtifactRoot writes a sibling temporary file and publishes by rename.
-    return fs.write_atomic(blake3_hex(key) + ".proof", checksum(key, payload) + payload)
+    if payload == "" { return false }
+    if record_kind(key) == "function-result" { return publish_report(root, blake3_hex(key), payload) }
+    let id = put_object(root, proof_object(record_kind(key), blake3_hex(key), payload)) ?? { return false }
+    return publish_graph(root, id)
 }
