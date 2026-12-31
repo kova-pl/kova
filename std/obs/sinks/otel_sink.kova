@@ -12,14 +12,13 @@ package std.obs.sinks.otel_sink
 import std.collections.{HashSet, Vec}
 import std.fmt.{fmt_hex_lower, fmt_i64, fmt_u64}
 import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
-import std.mem.{SharedHandle}
 import std.obs.causal_graph.{
     CausalSliceView, OBS_MAP_KIND_COUNTER, OBS_MAP_KIND_GAUGE, OBS_MAP_KIND_HISTOGRAM,
     OBS_MAP_SNAPSHOT_BUCKETS, OBS_MAP_SNAPSHOT_BUCKET_COUNTS, OBS_MAX_RECORD_ATTRS,
     ObsAttrValue, ObsBatchView, ObsEventKind, ObsEventRecord, ObsMapSnapshot, SpanOp,
     event_kind_name, severity_name, span_op_code,
 }
-import std.obs.exporter.{ObsExportErr, ObsExporter}
+import std.obs.exporter.{ObsExportErr, ObsExporter, SinkSpinHandle}
 import std.obs.redaction.{RedactionPolicy, sanitize_event_record, sanitize_message}
 import std.text.{byte_at, byte_len, byte_slice, ends_with}
 
@@ -306,7 +305,7 @@ fn otel_write_metric(mut b: JsonBuilder, snap: ObsMapSnapshot) -> void {
 /// Built-in OTLP/HTTP JSON exporter implementing `ObsExporter`.
 @unique
 pub struct OtelSink {
-    state: SharedHandle[OtelSinkState],
+    state: SinkSpinHandle[OtelSinkState],
 }
 
 impl OtelSink {
@@ -347,78 +346,48 @@ impl OtelSink {
             disabled_skipped_batches: 0,
             flushes: 0,
         }
-        return OtelSink { state: SharedHandle[OtelSinkState].new(move state) }
+        return OtelSink { state: SinkSpinHandle[OtelSinkState].new(move state) }
     }
 
     /// Enable or disable the external OTLP adapter independently without affecting sibling sinks.
     pub fn set_enabled(self, enabled: bool) -> void {
-        let _ = self.state.with_lock(|mut s| -> void { s.enabled = enabled })
+        self.state.with_lock(|mut s| -> void { s.enabled = enabled })
     }
 
     pub fn is_enabled(self) -> bool {
-        return self.state.with_lock(|mut s| -> bool { return s.enabled }) catch { false }
+        return self.state.with_lock(|mut s| -> bool { return s.enabled })
     }
 
     pub fn set_cardinality_limit(self, max_unique: i64) -> void {
-        let _ = self.state.with_lock(|mut s| -> void {
+        self.state.with_lock(|mut s| -> void {
             s.cardinality_limit = if max_unique > 0 { max_unique } else { OTEL_DEFAULT_CARDINALITY_LIMIT }
         })
     }
 
     pub fn cardinality_overflow_hits(self) -> u64 {
-        return match self.state.with_lock(|mut s| -> u64 { return s.cardinality_overflow_hits }) {
-            Ok(v) => v,
-            Err(_) => {
-                assert_msg(false, "OtelSink internal state unexpectedly closed")
-                0
-            },
-        }
+        return self.state.with_lock(|mut s| -> u64 { return s.cardinality_overflow_hits })
     }
 
     pub fn truncated_attr_records(self) -> u64 {
-        return match self.state.with_lock(|mut s| -> u64 { return s.truncated_attr_records }) {
-            Ok(v) => v,
-            Err(_) => {
-                assert_msg(false, "OtelSink internal state unexpectedly closed")
-                0
-            },
-        }
+        return self.state.with_lock(|mut s| -> u64 { return s.truncated_attr_records })
     }
 
     pub fn empty_batches_seen(self) -> u64 {
-        return match self.state.with_lock(|mut s| -> u64 { return s.empty_batches_seen }) {
-            Ok(v) => v,
-            Err(_) => {
-                assert_msg(false, "OtelSink internal state unexpectedly closed")
-                0
-            },
-        }
+        return self.state.with_lock(|mut s| -> u64 { return s.empty_batches_seen })
     }
 
     pub fn disabled_skipped_batches(self) -> u64 {
-        return match self.state.with_lock(|mut s| -> u64 { return s.disabled_skipped_batches }) {
-            Ok(v) => v,
-            Err(_) => {
-                assert_msg(false, "OtelSink internal state unexpectedly closed")
-                0
-            },
-        }
+        return self.state.with_lock(|mut s| -> u64 { return s.disabled_skipped_batches })
     }
 
     /// Total observable aggregation loss (skipped fine-grained + cardinality folds + truncated attrs + dropped).
     pub fn aggregation_loss_count(self) -> u64 {
-        return match self.state.with_lock(|mut s| -> u64 {
+        return self.state.with_lock(|mut s| -> u64 {
             return s.skipped_fine_grained
                 .wrapping_add(s.cardinality_overflow_hits)
                 .wrapping_add(s.truncated_attr_records)
                 .wrapping_add(s.dropped_reported)
-        }) {
-            Ok(v) => v,
-            Err(_) => {
-                assert_msg(false, "OtelSink internal state unexpectedly closed")
-                0
-            },
-        }
+        })
     }
 
     pub fn clone_handle(self) -> OtelSink {
@@ -431,31 +400,19 @@ impl OtelSink {
     }
 
     pub fn payload_count(self) -> i64 {
-        return match self.state.with_lock(|mut s| -> i64 { return s.payloads.len() }) {
-            Ok(v) => v,
-            Err(_) => {
-                assert_msg(false, "OtelSink internal state unexpectedly closed")
-                0
-            },
-        }
+        return self.state.with_lock(|mut s| -> i64 { return s.payloads.len() })
     }
 
     pub fn last_payload(self) -> String {
-        return match self.state.with_lock(|mut s| -> String {
+        return self.state.with_lock(|mut s| -> String {
             let n = s.payloads.len()
             if n == 0 { return "" }
             return s.payloads.as_slice()[n - 1]
-        }) {
-            Ok(v) => v,
-            Err(_) => {
-                assert_msg(false, "OtelSink internal state unexpectedly closed")
-                ""
-            },
-        }
+        })
     }
 
     pub fn all_payloads_joined(self) -> String {
-        return match self.state.with_lock(|mut s| -> String {
+        return self.state.with_lock(|mut s| -> String {
             let mut out = ""
             let mut i: i64 = 0
             while i < s.payloads.len() {
@@ -464,73 +421,31 @@ impl OtelSink {
                 i += 1
             }
             return out
-        }) {
-            Ok(v) => v,
-            Err(_) => {
-                assert_msg(false, "OtelSink internal state unexpectedly closed")
-                ""
-            },
-        }
+        })
     }
 
     pub fn exported_spans(self) -> u64 {
-        return match self.state.with_lock(|mut s| -> u64 { return s.exported_spans }) {
-            Ok(v) => v,
-            Err(_) => {
-                assert_msg(false, "OtelSink internal state unexpectedly closed")
-                0
-            },
-        }
+        return self.state.with_lock(|mut s| -> u64 { return s.exported_spans })
     }
 
     pub fn exported_logs(self) -> u64 {
-        return match self.state.with_lock(|mut s| -> u64 { return s.exported_logs }) {
-            Ok(v) => v,
-            Err(_) => {
-                assert_msg(false, "OtelSink internal state unexpectedly closed")
-                0
-            },
-        }
+        return self.state.with_lock(|mut s| -> u64 { return s.exported_logs })
     }
 
     pub fn exported_metrics(self) -> u64 {
-        return match self.state.with_lock(|mut s| -> u64 { return s.exported_metrics }) {
-            Ok(v) => v,
-            Err(_) => {
-                assert_msg(false, "OtelSink internal state unexpectedly closed")
-                0
-            },
-        }
+        return self.state.with_lock(|mut s| -> u64 { return s.exported_metrics })
     }
 
     pub fn exported_slices(self) -> u64 {
-        return match self.state.with_lock(|mut s| -> u64 { return s.exported_slices }) {
-            Ok(v) => v,
-            Err(_) => {
-                assert_msg(false, "OtelSink internal state unexpectedly closed")
-                0
-            },
-        }
+        return self.state.with_lock(|mut s| -> u64 { return s.exported_slices })
     }
 
     pub fn skipped_fine_grained(self) -> u64 {
-        return match self.state.with_lock(|mut s| -> u64 { return s.skipped_fine_grained }) {
-            Ok(v) => v,
-            Err(_) => {
-                assert_msg(false, "OtelSink internal state unexpectedly closed")
-                0
-            },
-        }
+        return self.state.with_lock(|mut s| -> u64 { return s.skipped_fine_grained })
     }
 
     pub fn flush_count(self) -> u64 {
-        return match self.state.with_lock(|mut s| -> u64 { return s.flushes }) {
-            Ok(v) => v,
-            Err(_) => {
-                assert_msg(false, "OtelSink internal state unexpectedly closed")
-                0
-            },
-        }
+        return self.state.with_lock(|mut s| -> u64 { return s.flushes })
     }
 }
 
@@ -543,7 +458,7 @@ impl ObsExporter for OtelSink {
     @no_suspend
     fn export_batch(mut self, batch: ObsBatchView) -> Result[void, ObsExportErr] {
         let default_redaction = RedactionPolicy.default()
-        let res = self.state.with_lock(|mut s| -> Result[void, ObsExportErr] {
+        let res = self.state.with_lock_panic_safe(|mut s| -> Result[void, ObsExportErr] {
             if !s.enabled {
                 s.disabled_skipped_batches = s.disabled_skipped_batches.wrapping_add(1)
                 return Ok(void)
@@ -669,15 +584,15 @@ impl ObsExporter for OtelSink {
             return Ok(void)
         })
         return match res {
-            Ok(inner) => inner,
-            Err(_) => Err(ObsExportErr.ExporterClosed),
+            Some(inner) => inner,
+            None => Err(ObsExportErr.TimedOut),
         }
     }
 
     @no_suspend
     fn export_slice(mut self, slice: CausalSliceView) -> Result[void, ObsExportErr] {
         let safe_reason = sanitize_message(slice.header.trigger_reason, RedactionPolicy.default()).value
-        let res = self.state.with_lock(|mut s| -> Result[void, ObsExportErr] {
+        let res = self.state.with_lock_panic_safe(|mut s| -> Result[void, ObsExportErr] {
             if !s.enabled {
                 s.disabled_skipped_batches = s.disabled_skipped_batches.wrapping_add(1)
                 return Ok(void)
@@ -718,20 +633,19 @@ impl ObsExporter for OtelSink {
             return Ok(void)
         })
         return match res {
-            Ok(inner) => inner,
-            Err(_) => Err(ObsExportErr.ExporterClosed),
+            Some(inner) => inner,
+            None => Err(ObsExportErr.TimedOut),
         }
     }
 
     @no_suspend
     fn flush(mut self) -> Result[void, ObsExportErr] {
-        let res = self.state.with_lock(|mut s| -> void {
+        let Some(_) = self.state.with_lock_panic_safe(|mut s| -> void {
             s.flushes = s.flushes.wrapping_add(1)
-        })
-        return match res {
-            Ok(_) => Ok(void),
-            Err(_) => Err(ObsExportErr.ExporterClosed),
+        }) else {
+            return Err(ObsExportErr.TimedOut)
         }
+        return Ok(void)
     }
 }
 
