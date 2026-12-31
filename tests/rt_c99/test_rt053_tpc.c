@@ -2,6 +2,10 @@
 #undef NDEBUG
 #include <assert.h>
 #include <stdio.h>
+#ifndef _WIN32
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 static unsigned calls;
 static uint64_t now;
@@ -149,7 +153,7 @@ static void endpoint_lifetime(void) {
     keel_sl_sched_destroy(sl);
 }
 
-static void expired(void* arg, keel_io_err_t status) {
+static void completed_ok(void* arg, keel_io_err_t status) {
     assert(status == KEEL_IO_OK);
     ++*(unsigned*)arg;
 }
@@ -160,7 +164,7 @@ static void bounded_expiry(void) {
     unsigned count = 0;
     keel_reactor_timer_t* timers[96];
     for (unsigned i = 0; i < 96; ++i) {
-        assert(!keel_reactor_sleep_async(r, 1000000, NULL, expired, &count, timers+i));
+        assert(!keel_reactor_sleep_async(r, 1000000, NULL, completed_ok, &count, timers+i));
         assert(timers[i]);
     }
     uint64_t end = keel_monotonic_now_ns() + 1000000;
@@ -175,6 +179,41 @@ static void bounded_expiry(void) {
     for (unsigned i = 0; i < 96; ++i) keel_reactor_timer_release(timers[i]);
     keel_reactor_destroy(r);
 }
+
+#ifndef _WIN32
+static void timed_out(void* arg, keel_io_err_t status) {
+    assert(status == KEEL_IO_WOULD_BLOCK);
+    ++*(unsigned*)arg;
+}
+
+static void deadline_before_readiness(void) {
+    int pair[2];
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+    keel_reactor_t* r = kova_reactor_local_create();
+    assert(r);
+    unsigned count = 0, timeouts = 0, ready = 0;
+    keel_reactor_timer_t* timers[96];
+    for (unsigned i = 0; i < 96; ++i) {
+        assert(!keel_reactor_sleep_async(r, 1000000, NULL, completed_ok, &count, timers+i));
+        assert(timers[i]);
+    }
+    uint64_t deadline = keel_monotonic_now_ns() + 2000000;
+    assert(!keel_reactor_watch_fd_async(r, pair[0], KEEL_REACTOR_READ, deadline, timed_out, &timeouts));
+    assert(!keel_reactor_watch_fd_async(r, pair[0], KEEL_REACTOR_READ, 0, completed_ok, &ready));
+    assert(write(pair[1], "x", 1) == 1);
+    assert(!timeouts && !ready);
+    while (keel_monotonic_now_ns() < deadline) keel_wait_spin_yield();
+    while (count < 96 || !timeouts || !ready) {
+        assert(keel_monotonic_now_ns() < deadline + 5000000000ULL);
+        assert(kova_reactor_local_turn(r, 0));
+    }
+    assert(timeouts == 1 && ready == 1);
+    for (unsigned i = 0; i < 96; ++i) keel_reactor_timer_release(timers[i]);
+    assert(!keel_reactor_close_fd(r, pair[0]));
+    close(pair[1]);
+    keel_reactor_destroy(r);
+}
+#endif
 
 int main(void) {
     int64_t manager = keel_vthread_local_create(4);
@@ -211,6 +250,9 @@ int main(void) {
     kova_tpc_release_endpoint(shard);
     keel_local_sched_destroy(owner);
     bounded_expiry();
+#ifndef _WIN32
+    deadline_before_readiness();
+#endif
     endpoint_lifetime();
     native_wake();
     channel_wake();

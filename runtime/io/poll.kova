@@ -10,7 +10,7 @@ import rt.io.watch.{put,
     WATCH_INSTALLED,
 
     Shard, ReactorWait, KQUEUE, WSAPOLL, at, nil, dispatch_ready, expire, fd_bucket,
-    service_drain, complete, refresh,
+    service_drain, complete, refresh, remove_timer,
     finish_closes, keel_monotonic_now_ns, remove_change, watch_events,
 }
 
@@ -102,26 +102,32 @@ fn capacity(shard: *mut Shard, needed: usize) -> bool {
     }
 }
 
-// Closing watches retain ownership of their timers until service_drain
-// unlinks them. Keep their overdue root visible for a nonblocking retry.
+// dispatch_ready queues each event even when the drain slice is spent.
+// Hold both new and previously queued readiness until every deadline
+// due at this sample has won. The remaining root forces a zero-time poll.
 pub fn expire_local(shard: *mut Shard, batch: *mut *mut ReactorWait) {
-    let start = unsafe { keel_monotonic_now_ns() }
-    service_drain(shard, batch)
+    let now = unsafe { keel_monotonic_now_ns() }
     let mut count = 0
     unsafe {
-        while count < 32 && builtin.addr((*shard).timers) != 0 {
-            let now = keel_monotonic_now_ns()
+        while builtin.addr((*shard).timers) != 0 {
             let wait = (*shard).timers
-            if (*wait).deadline > now || now - start >= 10000 { break }
+            if (*wait).deadline > now { break }
+            if count == 32 || (count != 0 && keel_monotonic_now_ns() - now >= 10000) {
+                (*shard).drained = true
+                return
+            }
             let watch = (*wait).watch
             if builtin.addr(watch) != 0 && (*watch).closing {
-                (*shard).timers = nil[ReactorWait]()
-                break
+                // Retire only the heap link. The close drain still owns
+                // delivery and its status, including the waiter order.
+                remove_timer(wait)
+            } else {
+                complete(wait, (*wait).timer_result, batch)
+                if builtin.addr(watch) != 0 { refresh(shard, watch) }
             }
-            complete(wait, (*wait).timer_result, batch)
-            if builtin.addr(watch) != 0 { refresh(shard, watch) }
             count += 1
         }
+        service_drain(shard, batch)
     }
 }
 
