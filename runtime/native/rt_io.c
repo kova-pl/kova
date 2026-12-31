@@ -18,6 +18,7 @@
 #include "kova/runtime/rt_keel_abi.h"
 #include "kova/runtime/rt_internal.h"
 #include "kova_pal_io.h"
+#include "rt_sched_precise.h"
 #if !defined(_WIN32)
 #include <fcntl.h>
 #include <pthread.h>
@@ -64,9 +65,12 @@ void keel_pal_clamp_timespec_ns(uint64_t ns, int64_t* out_sec, int64_t* out_nsec
 #endif
 #endif
 
+#if defined(SYS_epoll_pwait2)
+static _Atomic int s_pwait2_state;
+#endif
+
 int keel_pal_epoll_wait_tiered(int epfd, struct epoll_event* events, int maxevents, uint64_t ns) {
 #if defined(SYS_epoll_pwait2)
-    static _Atomic int s_pwait2_state = 0; /* 0=probe, 1=supported, -1=fallback_ms */
     int st = atomic_load_explicit(&s_pwait2_state, memory_order_relaxed);
     if (st >= 0) {
         struct timespec ts;
@@ -89,6 +93,28 @@ int keel_pal_epoll_wait_tiered(int epfd, struct epoll_event* events, int maxeven
     return epoll_wait(epfd, events, maxevents, keel_pal_clamp_legacy_ms(ns));
 }
 #endif
+
+int kova_pal_timer_capability(void) {
+#if defined(__linux__) && defined(SYS_epoll_pwait2)
+    // Probe with a valid epoll descriptor. A blocked or absent syscall
+    // cannot certify the legacy millisecond fallback.
+    if (!atomic_load(&s_pwait2_state)) {
+        int fd = epoll_create1(EPOLL_CLOEXEC);
+        if (fd < 0) return KOVA_NO_TIMER;
+        struct epoll_event event;
+        int rc = keel_pal_epoll_wait_tiered(fd, &event, 1, 0);
+        close(fd);
+        if (rc < 0) return KOVA_NO_TIMER;
+    }
+    return atomic_load(&s_pwait2_state) > 0 ? KOVA_NANOSECOND_WAIT : KOVA_MILLISECOND_WAIT;
+#elif defined(__APPLE__) || defined(__FreeBSD__)
+    return KOVA_NANOSECOND_WAIT;
+#elif defined(__linux__) || defined(_WIN32)
+    return KOVA_MILLISECOND_WAIT;
+#else
+    return KOVA_NO_TIMER;
+#endif
+}
 
 size_t kova_pal_io_page_size(void) {
 #if defined(_WIN32)
