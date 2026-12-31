@@ -270,6 +270,69 @@ class Profiles(Scratch):
                 self.run_tool("./recover-bin")
                 self.verify(self.recovered, recovered=True, entries=2)
 
+    def build_variant(self, mode):
+        build = self.work / "variants"
+        target = "kova_rt_core_" + mode
+        options = ["-DCMAKE_BUILD_TYPE=Release", "-DKEEL_PREBUILT_STAGE1_COMPILER=" + KOVA,
+                   "-DKOVA_PGO_RUNTIME=" + mode, "-DKOVA_PGO_RUNTIME_MODULES=sync_wait_core_exports",
+                   "-DCMAKE_ARCHIVE_OUTPUT_DIRECTORY_RELEASE=" + str(build)]
+        if self.env.get("KPGO_GENERATOR"):
+            options.extend(["-G", self.env["KPGO_GENERATOR"]])
+        for name in ("LLVM_DIR", "LLD_DIR"):
+            value = self.env.get("KPGO_" + name) or self.env.get(name)
+            if value:
+                options.append("-D" + name + "=" + value)
+        targets = [target]
+        if mode == "train":
+            targets.extend(["kova_train", "kpgo_recover"])
+        else:
+            options.append("-DKOVA_PGO_RUNTIME_PROFILE=" + str(self.work / "member.kpgo"))
+        self.run_tool("cmake", "-S", ROOT, "-B", build, *options)
+        self.run_tool("cmake", "--build", build, "--config", "Release", "--target", *targets)
+        return build, build / ("lib" + target + ".a")
+
+    def test_production_archives(self):
+        for mode in ("train", "use"):
+            build, core = self.build_variant(mode)
+            directory = build / "kpgo" / mode
+            patched = (directory / "sync_wait_core_exports.patched.ll").read_text()
+            defines = ["-DKPGO_USE"] if mode == "use" else []
+            self.run_tool(CC, "-std=c99", "-O2", *defines, *INCLUDES, "-c", HERE / "member.c",
+                          "-o", "member.o")
+            fixture = self.work / ("member-" + mode + ".a")
+            self.run_tool(AR, "rcs", fixture, "member.o")
+            libs = [fixture, core]
+            if mode == "train":
+                shutil.copyfile(directory / "runtime.kpgo", self.work / "runtime.kpgo")
+                collector = build / "libkova_train.a"
+                libs.append(collector)
+                # Link the very same instrumented member with a custom
+                # offsets-only table. No fallback provider may satisfy it.
+                offsets = (directory / "offsets.c").read_text().split("const unsigned char *kpgo_linked_catalog")[0]
+                (self.work / "unbound.c").write_text(offsets)
+                self.run_tool(CC, "-c", "unbound.c", "-o", "unbound.o")
+                obj = (directory / "members.txt").read_text().splitlines()[2].split()[0]
+                broken = self.work / "unbound.a"
+                self.run_tool(AR, "rcs", broken, "member.o", directory / obj, "unbound.o")
+                self.run_tool(KOVA, "build", "--opt=0", HERE / "app.kova", "--link-lib=" + str(broken),
+                              "--link-lib=" + str(collector), "-o", "unbound", expected=1)
+                self.assertIn("kpgo_linked_catalog", (self.work / "command.log").read_text(errors="replace"))
+            else:
+                self.assertIn("function_entry_count", patched)
+                self.assertNotIn("@kpgo_", patched)
+            self.run_tool(KOVA, "build", "--opt=0", HERE / "app.kova",
+                          *("--link-lib=" + str(lib) for lib in libs), "-o", "member-" + mode)
+            self.run_tool("./member-" + mode)
+            if mode == "train":
+                profile = (self.work / "member.kpgo").read_bytes()
+                self.assertEqual(u32(profile, 8), 1)
+                [raw] = self.work.glob("member.kpgo.raw.*")
+                tool = build / ("kpgo-recover.exe" if WINDOWS else "kpgo-recover")
+                self.run_tool(tool, "--input", raw, "--out", "member-recovered.kpgo")
+                self.assertEqual(u32((self.work / "member-recovered.kpgo").read_bytes(), 8), 21)
+            else:
+                self.assertEqual((self.work / "member.kpgo").read_bytes(), profile)
+
     def test_archive_planning(self):
         ir_dir = self.work / "ir"
         self.env["KOVA_EMIT_LLVM_DIR"] = str(ir_dir)

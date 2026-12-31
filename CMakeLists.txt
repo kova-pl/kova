@@ -74,6 +74,8 @@ fn main() -> i32 { return recover_command() }
     add_test(NAME wave053_pgo_s2
         COMMAND "${CMAKE_COMMAND}" -E env "KOVA_BIN=${kpgo_tool_compiler}"
             "KOVA_TEST_TMPDIR=${CMAKE_CURRENT_BINARY_DIR}"
+            "KPGO_LLVM_DIR=${LLVM_DIR}" "KPGO_LLD_DIR=${LLD_DIR}"
+            "KPGO_GENERATOR=${CMAKE_GENERATOR}"
             "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/wave053/pgo_s2/test_slice.py" -v)
     set_tests_properties(wave053_pgo_s2 PROPERTIES TIMEOUT 290 LABELS "pgo;runtime")
 endif()

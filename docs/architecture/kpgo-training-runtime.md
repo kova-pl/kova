@@ -211,6 +211,11 @@ allocation histograms, overflow, early exit, torn snapshots and malformed
 catalogs. Unix repeats each of SIGKILL, SIGTERM, abnormal exit and interruption
 at the production rename 100 times. Windows exercises TerminateProcess
 and abnormal exit with the same recovery checks. The harness owns every terminated process.
+The test configures both production archive targets for
+`sync_wait_core_exports`. It links and runs `member.c` against the train
+archive and collector, recovers the raw run with the CMake-built tool,
+then builds and runs the use archive with the resulting exact profile.
+An offsets-only link must fail with a missing catalog provider.
 MinGW cross-checks the Windows sources and links the mapping fixture when
 available. Native Windows execution and its crash repetition gate require
 a Windows runner.
