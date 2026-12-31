@@ -5,7 +5,7 @@ import rt.atomic.{atomic_load_u64, atomic_store_u64}
 import rt.obs.native_event_ring.{EXPIRES, PLAN_COUNT, PROJECTION, PLAN, WORKERS, WORKER_BYTES,
     WORKER_COUNT, RING_CAPACITY, READ_DONE,
     native_copy, native_now, active_site, publish_site, worker_count, worker_address, workers_quiescent,
-    worker_exhausted, worker_page_units, set_worker_page_units, reset_worker, ring_drops, read_native_ring}
+    worker_exhausted, worker_page_units, set_worker_page_units, reset_worker, ring_coverage, ring_drops, read_native_ring}
 import rt.obs.pred_vm.{native_plan_units}
 import rt.obs.wire.{LEASE_FRESH, LEASE_REPLAYED}
 
@@ -30,6 +30,12 @@ const USED_KEYS: i64 = 236
 const KEYS: i64 = 760
 const RING_BYTES: i64 = 25336
 const RINGS_LIVE: i64 = 25344
+const COVERAGE_EPOCH: i64 = 25368
+const COVERAGE_GENERATION: i64 = 25376
+const COVERAGE_CURSOR: i64 = 25384
+const COVERAGE_NEXT: i64 = 25392
+const COVERAGE_LEASE: i64 = 25396
+const COVERAGE_SITE: i64 = 25400
 const CONFIG_BYTES: usize = 176
 const POOL_LIMIT: u64 = 8 * 1024 * 1024
 
@@ -381,6 +387,7 @@ pub fn native_request(stub: i64, opcode: u16, body: i64, out: i64) -> NativeResp
     if now >= read_u64(stub + EXPIRES) && active_site(stub) != 0 { publish_site(stub, 0) }
     reclaim_retired_rings(stub)
     if opcode == OVERVIEW {
+        if input == 96 { return status(coverage_page(stub,body,out)) }
         if input != AUTH_BYTES { return status(BAD_REQUEST) }
         let state = read_u32(stub + BREAKER)
         if read_u64(stub + SNAPSHOT_CALLBACK) != 0 && state == CLOSED && now >= read_u64(stub + NEXT_SNAPSHOT) {
@@ -410,4 +417,56 @@ pub fn native_request(stub: i64, opcode: u16, body: i64, out: i64) -> NativeResp
     else { publish_site(stub, 0) }
     reclaim_retired_rings(stub)
     return status(OBS_OK)
+}
+
+// A single in-progress scan per authenticated controller. Cursor and epoch
+// checks happen before updating state or overwriting the in-place request.
+fn coverage_page(stub: i64, body: i64, out: i64) -> u32 {
+    let magic = read_u32(body+64)
+    let epoch = read_u64(body+72)
+    let first = read_u32(body+80)
+    let requested = read_u32(body+84)
+    let cursor = read_u64(body+88)
+    let total = worker_count(stub)
+    let lease = read_u32(stub+USED_KEYS)
+    let site = active_site(stub)
+    if read_u32(body+68) != 1 || epoch == 0 || first >= total || requested == 0 || requested > 16 {
+        return BAD_REQUEST
+    }
+    let mut generation = read_u64(stub+COVERAGE_GENERATION)
+    if magic == 0x33564f43 {
+        if first != 0 || cursor != 0 { return BAD_REQUEST }
+        if epoch <= read_u64(stub+COVERAGE_EPOCH) || generation >= 0xffffffff { return EXPIRED }
+        generation += 1
+        write_u64(stub+COVERAGE_EPOCH,epoch)
+        write_u64(stub+COVERAGE_GENERATION,generation)
+        write_u32(stub+COVERAGE_LEASE,lease)
+        write_u32(stub+COVERAGE_SITE,site)
+    } else if magic == 0x33474150 {
+        if first == 0 || cursor == 0 { return BAD_REQUEST }
+        if epoch != read_u64(stub+COVERAGE_EPOCH) || first != read_u32(stub+COVERAGE_NEXT) ||
+           cursor != read_u64(stub+COVERAGE_CURSOR) || lease != read_u32(stub+COVERAGE_LEASE) ||
+           site != read_u32(stub+COVERAGE_SITE) { return EXPIRED }
+    } else { return BAD_REQUEST }
+
+    let count = if requested > total-first { total-first } else { requested }
+    let next = first+count
+    let token: u64 = if next < total { (generation << 32) | builtin.to[u64](next) } else { 0 }
+    let mut partial = next < total
+    for i in 0..builtin.to[i64](count) {
+        let id = first+builtin.lossy_to[u32](i)
+        if !ring_coverage(worker_address(stub,id),body+40+32*i,id,lease,site != 0) { partial = true }
+    }
+    if active_site(stub) != site { return EXPIRED }
+    write_u64(stub+COVERAGE_CURSOR,token)
+    write_u32(stub+COVERAGE_NEXT,next)
+    write_u32(body,magic)
+    write_u32(body+4,if partial { 65537 } else { 1 })
+    write_u64(body+8,epoch)
+    write_u64(body+16,generation)
+    write_u64(body+24,token)
+    write_u32(body+32,total)
+    write_u32(body+36,count)
+    write_u32(out,40+32*count)
+    return if partial { PARTIAL } else { OBS_OK }
 }

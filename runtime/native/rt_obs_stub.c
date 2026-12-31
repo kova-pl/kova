@@ -105,6 +105,9 @@ struct keel_obs_stub {
     uint32_t rings_live;
     keel_obs_event_rec_t *rings;
     uintptr_t workers;
+    /* Single serialized control owner, outside the legacy allocation prefix. */
+    uint64_t coverage_epoch, coverage_generation, coverage_cursor;
+    uint32_t coverage_next, coverage_lease, coverage_site;
 #if defined(_WIN32) || defined(KEEL_OBS_TEST_WINDOWS_TRANSPORT)
     struct obs_windows_transport *windows_transport;
 #endif
@@ -115,6 +118,11 @@ struct keel_obs_stub {
 #endif
 };
 
+_Static_assert(offsetof(keel_obs_stub_t, coverage_epoch) == 25368 &&
+               offsetof(keel_obs_stub_t, coverage_site) == 25400, "coverage state layout");
+_Static_assert(sizeof(keel_obs_coverage_req_t) == 96 && offsetof(keel_obs_coverage_req_t, cursor) == 88 &&
+               offsetof(keel_obs_coverage_page_t, rows) == 40 && sizeof(keel_obs_ring_coverage_t) == 32,
+               "coverage page layout");
 _Static_assert(offsetof(keel_obs_stub_t, active_site) == 184, "active site ABI");
 _Static_assert(sizeof(keel_obs_config_t) == 176 && offsetof(keel_obs_config_t, snapshot) == 160,
                "native config layout");

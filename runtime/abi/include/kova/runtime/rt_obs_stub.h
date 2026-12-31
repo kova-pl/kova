@@ -322,7 +322,40 @@ typedef struct {
     uint32_t generation;
 } keel_obs_snapshot_req_t;
 
+/* Authenticated Overview extension. Start with COV3, a new nonzero epoch,
+ * first_worker=cursor=0. Continue with PAG3 and the exact next cursor.
+ * Each cursor is consumed once. A final zero cursor ends this generation.
+ * This describes native lease rings only, independently of legacy SHM. */
+#define KEEL_OBS_COV3 UINT32_C(0x33564f43)
+#define KEEL_OBS_PAG3 UINT32_C(0x33474150)
+typedef struct {
+    keel_obs_auth_t auth;
+    uint32_t magic;
+    uint16_t version, flags;
+    uint64_t capture_epoch;
+    uint32_t first_worker, requested_workers;
+    uint64_t cursor;
+} keel_obs_coverage_req_t;
+
+typedef struct {
+    uint32_t worker_id, lease_generation;
+    uint64_t first_seq, end_seq;
+    uint32_t dropped, flags;
+} keel_obs_ring_coverage_t;
+
+enum { KEEL_OBS_COVERAGE_ACTIVE = 1u, KEEL_OBS_COVERAGE_EXHAUSTED = 2u };
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version, partial;
+    uint64_t capture_epoch, page_generation, next_cursor;
+    uint32_t expected_workers, count;
+    keel_obs_ring_coverage_t rows[KEEL_OBS_PAGE_MAX];
+} keel_obs_coverage_page_t;
+
 typedef union {
+    keel_obs_coverage_req_t coverage;
+    keel_obs_coverage_page_t coverage_page;
     keel_obs_auth_t auth;
     keel_obs_open_req_t open;
     keel_obs_open_v1_t open_v1;
