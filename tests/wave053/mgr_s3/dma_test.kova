@@ -1,6 +1,6 @@
-package manager_dma_test
+package std.io
 
-import std.io.{ArenaDmaBuffer, DmaTransfer, IoErr, kova_arena_dma_final_completion}
+import std.io.{ArenaDmaBuffer, DmaTransfer, IoErr, kova_arena_dma_final_completion, dma_take_orphan, dma_finish_orphan}
 import std.mem.{ArenaMgr, ByteSize, __arena_handle, __arena_from_handle}
 import std.sync.atomic.{SyncAtomicU64, SyncMemoryOrder}
 import std.task.{TaskMgr}
@@ -174,4 +174,29 @@ fn retire_orphans() {
     assert_eq(DmaTransfer.orphan_count(other), 1)
     assert(DmaTransfer.complete_orphan(unrelated))
     assert_eq(pins(other), 0)
+}
+
+@test("retirement waits for the last claimed orphan to release its pin")
+fn retirement_during_claim() {
+    let arena = ArenaMgr.new(ByteSize.b(65536))
+    let buf = ArenaDmaBuffer.allocate(arena, 32) catch { assert(false); return }
+    let owner = (move buf).submit()
+    let done = unsafe { kova_arena_dma_final_completion(owner.operation_id()) }
+    let receipts = [done]
+    drop(move owner)
+
+    // Pause the completion worker immediately after its exclusive claim.
+    let node = dma_take_orphan(done, 0)
+    assert(node != 0)
+    assert_eq(pins(arena), 1)
+    assert_eq(DmaTransfer.orphan_count(arena), 1)
+    assert(!DmaTransfer.complete_orphan(done))
+    assert(!DmaTransfer.retire_arena(arena, receipts[0..1]))
+    assert_eq(pins(arena), 1)
+    assert_eq(DmaTransfer.orphan_count(arena), 1)
+
+    dma_finish_orphan(node)
+    assert_eq(pins(arena), 0)
+    assert_eq(DmaTransfer.orphan_count(arena), 0)
+    assert(DmaTransfer.retire_arena(arena, receipts[0..1]))
 }
