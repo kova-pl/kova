@@ -6,6 +6,7 @@ import stage1.kova_hir_proof_index
 import stage1.kova_hir_coherence
 import stage1.kova_syntax_arena.{AstSpan}
 import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
 import std.collections.{Vec}
 
 fn identity(arg: u32, reorder: bool) -> String {
@@ -39,12 +40,26 @@ fn record(line: i64) -> SivImplRecord {
         "[\"$pkg.3_pkg1_T\",[]]")
 }
 
-fn bind(line: i64) -> Result[SivBinding, String] {
-    let records = DomainVec[SivImplRecord].new()
-    let r = record(line)
-    records.push(r)
-    let audit = siv_proof_closure(records, DomainVec[SivDependency].new())?
-    return siv_bind_method(audit, r.canonical_key, r.receiver_term_json, "T.f", Vec[String].new(), "contract")
+fn method_audit(h: TypedHir) -> Result[SivAuditResult, String] {
+    let names = DomainMap[String, String].new()
+    let files = DomainMap[i64, String].new()
+    defer names.drop()
+    defer files.drop()
+    let records = siv_collect_hir_impls_recs(h, "pkg", names, names, files, files, "")?
+    defer records.drop()
+    return siv_proof_closure(records, DomainVec[SivDependency].new())
+}
+
+fn bind(line: u32) -> Result[SivBinding, String] {
+    let h = TypedHir.new("pkg")
+    let f = impl_method(h, line, false)
+    let _ = h.impl_trait_ids.insert(0, 0)
+    let audit = method_audit(h)?
+    defer audit.legal_impls.drop()
+    let r = audit.legal_impls.index_get(0)
+    let signature = siv_signature_digest(h, f, false, false)?
+    let contract = siv_contract_digest(signature, f.def_id, f.def_id, h.contracts)
+    return siv_bind_method(audit, r.canonical_key, r.receiver_term_json, "id", Vec[String].new(), contract)
 }
 
 @test("SIV separates provenance and rejects forgery and overlap")
@@ -123,38 +138,54 @@ fn test_fn(hir: TypedHir) -> HirFunc {
     return f
 }
 
-@test("lowered trait specializations require audited contracts while inherent methods do not")
-fn dispatch() {
-    let h = TypedHir.new("pkg")
+fn impl_method(h: TypedHir, line: u32, generic: bool) -> HirFunc {
     let mut origin = test_fn(h)
-    let span = origin.span
+    let mut span = origin.span
+    span.line = line
     let ty = h.pool.intern_nominal(HIR_TY_STRUCT, "pkg", "T", 0, 0, 8, 0)
     let tr = h.pool.intern_sym("Tr")
-    let args = DomainVec[u32].new()
-    args.push(h.pool.intern_type_param("U", 0))
     h.extra_u32.push(origin.def_id)
-    let head = h.pool.intern_generic_inst(ty, args)
     h.types.push(HirTypeDef { def_id: 0, name_sym: h.pool.type_row(ty).name_sym, pkg_sym: h.module.pkg_sym,
         type_id: ty, kind: HIR_TY_STRUCT, is_pub: true, is_imported: false, cbpir_flags: 0, align: 8, sema_flags: 0,
-        type_param_start: 0, type_param_len: 1, field_start: 0, field_len: 0, variant_start: 0, variant_len: 0, span: span })
+        type_param_start: 0, type_param_len: if generic { 1 } else { 0 }, field_start: 0, field_len: 0, variant_start: 0, variant_len: 0, span: span })
     h.traits.push(HirTraitDef { parents: "", def_id: 0, name_sym: tr, is_pub: true, is_imported: false,
         is_no_suspend: false, method_start: 0, method_len: 1, span: span })
-    let mut im = HirImplDef { def_id: 0, trait_sym: HIR_NONE, trait_arg_type_id: HIR_NONE,
+    let im = HirImplDef { def_id: 0, trait_sym: tr, trait_arg_type_id: HIR_NONE,
         trait_arg_start: 0, trait_arg_len: 0, target_type_id: ty, is_no_suspend: false,
         is_imported: false, method_start: 0, method_len: 1, span: span }
     h.impls.push(im)
     origin.is_method = true
     origin.owner_type_id = ty
     origin.impl_id = 0
+    if generic {
+        let args = DomainVec[u32].new()
+        args.push(h.pool.intern_type_param("U", 0))
+        let head = h.pool.intern_generic_inst(ty, args)
+        let _ = h.impl_head_types.insert(0, head)
+        origin.owner_type_id = head
+        origin.type_param_len = 1
+        origin.is_generic = true
+    }
+    h.funcs.push(origin)
+    return origin
+}
+
+@test("inherent methods require no trait binding")
+fn inherent_dispatch() {
+    let h = TypedHir.new("pkg")
+    let origin = impl_method(h, 1, false)
+    let mut im = h.impls.index_get(0)
+    im.trait_sym = HIR_NONE
+    let _ = h.impls.set(0, im)
     let inherent = concrete_fn_identity(h, origin, "pkg", "mod", "") catch { assert(false); return }
     assert(inherent.complete && inherent.impl_digest == "")
-    let _ = h.impl_head_types.insert(0, head)
-    origin.owner_type_id = head
-    origin.type_param_len = 1
-    origin.is_generic = true
-    h.funcs.push(origin)
-    im.trait_sym = tr
-    let _ = h.impls.set(0, im)
+}
+
+@test("lowered trait specializations require audited contracts")
+fn dispatch() {
+    let h = TypedHir.new("pkg")
+    let origin = impl_method(h, 1, true)
+    let span = origin.span
     let mut f = test_fn(h)
     f.def_id = 1
     f.link_sym = h.pool.intern_sym("id_i32")

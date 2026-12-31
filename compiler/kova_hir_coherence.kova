@@ -1675,9 +1675,9 @@ pub fn siv_proof_closure(local: DomainVec[SivImplRecord],
     return Ok(audit)
 }
 
-pub fn siv_bind_method(audit: SivAuditResult, canonical_key: String, receiver: String,
-                       method: String, trait_args: Vec[String], contract: String) -> Result[SivBinding, String] {
-    if audit.orphan_count != 0 || audit.overlap_count != 0 || method == "" || contract == "" {
+fn siv_audited_method(audit: SivAuditResult, canonical_key: String, receiver: String,
+                      method: String) -> Result[(SivImplRecord, SivMethod), String] {
+    if audit.orphan_count != 0 || audit.overlap_count != 0 || method == "" {
         return Err("unvalidated_dispatch")
     }
     let nodes = DomainVec[SivTermNode].new()
@@ -1703,19 +1703,66 @@ pub fn siv_bind_method(audit: SivAuditResult, canonical_key: String, receiver: S
     }
     if found < 0 { return Err("unvalidated_dispatch") }
     let rec = audit.legal_impls.index_get(found)
-    return Ok(SivBinding {
-        binding_digest: blake3_hex(key_field("kova.fv053.siv.binding.v1") +
-            key_field(canonical_key) + key_field(rec.impl_pkg) + key_field(receiver) +
-            key_field(method) + key_list(trait_args) + key_field(contract)),
-        provenance_digest: blake3_hex(key_field("kova.fv053.siv.origin.v1") +
-            key_field(rec.canonical_impl_id) + key_field(siv_record_to_json(rec))),
-    })
+    let mut slot: i64 = -1
+    for i in 0..rec.methods.len() {
+        if rec.methods.index_get(i).name != method { continue }
+        if slot >= 0 { return Err("ambiguous impl method") }
+        slot = i
+    }
+    if slot < 0 { return Err("unvalidated_dispatch") }
+    return Ok((rec, rec.methods.index_get(slot)))
 }
 
-// Reconstruct the exact audited head, then check its concrete substitution.
-// Neither the lowered method flag nor a cached digest establishes dispatch.
-pub fn siv_bind_hir_method(hir: TypedHir, audit: SivAuditResult, im: HirImplDef,
-                           args: DomainVec[u32], method: String, contract: String) -> Result[SivBinding, String] {
+fn siv_method_binding(rec: SivImplRecord, entry: SivMethod, receiver: String,
+                      trait_args: Vec[String], contract: String) -> SivBinding {
+    // The full audited key and provider identify the impl semantically.
+    // canonical_impl_id includes source coordinates and belongs in provenance.
+    return SivBinding {
+        binding_digest: blake3_hex(key_field("kova.fv053.siv.binding.v2") +
+            key_field(rec.canonical_key) + key_field(rec.impl_pkg) + key_field(receiver) +
+            key_field(entry.name) + key_list(trait_args) +
+            key_field(entry.template_contract_digest) + key_field(contract)),
+        provenance_digest: blake3_hex(key_field("kova.fv053.siv.origin.v1") +
+            key_field(rec.canonical_impl_id) + key_field(siv_record_to_json(rec))),
+    }
+}
+
+// A digest alone cannot establish a specialization. Those require concrete HIR.
+pub fn siv_bind_method(audit: SivAuditResult, canonical_key: String, receiver: String,
+                       method: String, trait_args: Vec[String], contract: String) -> Result[SivBinding, String] {
+    let (rec, entry) = siv_audited_method(audit, canonical_key, receiver, method)?
+    if entry.is_generic || entry.template_contract_digest != contract { return Err("unvalidated_dispatch") }
+    return Ok(siv_method_binding(rec, entry, receiver, trait_args, contract))
+}
+
+// Reconstruct both contracts from HIR. A specialization may have a different
+// signature, but must trace back to the very method captured by the audit.
+pub fn siv_bind_hir_method(hir: TypedHir, audit: SivAuditResult, f: HirFunc,
+                           contract: String) -> Result[SivBinding, String] {
+    let idx = hir_i64(f.def_id)
+    let actual = hir.funcs.get(idx) ?? { return Err("missing concrete method") }
+    if actual.def_id != f.def_id || actual.is_generic || actual.name_sym != f.name_sym ||
+       actual.link_sym != f.link_sym || actual.impl_id != f.impl_id { return Err("invalid concrete method") }
+    let args = DomainVec[u32].new()
+    defer args.drop()
+    let mut origin = actual
+    let mut specialized = false
+    if let Some(meta) = hir.concrete_instances.get(idx) {
+        if !meta.complete || meta.concrete_fn != f.def_id ||
+           (hir.mono_origin_fn.get(idx) ?? meta.origin_fn) != meta.origin_fn { return Err("invalid method origin") }
+        origin = hir.funcs.get(hir_i64(meta.origin_fn)) ?? { return Err("missing method origin") }
+        if origin.def_id != meta.origin_fn { return Err("invalid method origin") }
+        specialized = meta.has_effect_specialization
+        for i in 0..hir_i64(meta.type_arg_len) {
+            let tid = hir.concrete_instance_args.get(hir_i64(meta.type_arg_start) + i) ?? { return Err("missing argument") }
+            let _ = siv_signature_type(hir, tid, false)?
+            args.push(tid)
+        }
+    } else if hir.mono_origin_fn.contains(idx) {
+        return Err("missing specialization metadata")
+    }
+    if actual.impl_id != HIR_NONE && actual.impl_id != origin.impl_id { return Err("conflicting implementation") }
+    let im = hir.impls.get(hir_i64(origin.impl_id)) ?? { return Err("missing implementation") }
     let trait_id = hir.impl_trait_ids.get(hir_i64(im.def_id)) ?? { return Err("missing trait") }
     let tr = hir.traits.get(hir_i64(trait_id)) ?? { return Err("missing trait") }
     let pkg = hir.module.pkg_name
@@ -1745,11 +1792,16 @@ pub fn siv_bind_hir_method(hir: TypedHir, audit: SivAuditResult, im: HirImplDef,
         if hir_type_contains_param(hir.pool, concrete) { return Err("unresolved trait argument") }
         trait_args.push(hir.pool.canonical_type_key(concrete))
     }
-    for i in 0..audit.legal_impls.len() {
-        let rec = audit.legal_impls.index_get(i)
-        if rec.impl_pkg == provider && rec.trait_sym == symbol && rec.receiver_term_json == pattern {
-            return siv_bind_method(audit, rec.canonical_key, term, method, trait_args, contract)
-        }
+    let key = "[" + siv_canonical_json_str(symbol) + "," + pattern + "]"
+    let (rec, entry) = siv_audited_method(audit, key, term, hir.pool.sym_text(origin.name_sym))?
+    if rec.impl_pkg != provider || entry.origin_fn != origin.def_id || entry.is_generic != origin.is_generic ||
+       entry.template_contract_digest != siv_template_contract(hir, origin, hir.contracts)? {
+        return Err("unvalidated_dispatch")
     }
-    return Err("unvalidated_dispatch")
+    let signature = siv_signature_digest(hir, actual, specialized, false)?
+    let concrete = siv_contract_digest(signature, origin.def_id, actual.def_id, hir.contracts)
+    if concrete != contract || (!entry.is_generic && concrete != entry.template_contract_digest) {
+        return Err("unvalidated_dispatch")
+    }
+    return Ok(siv_method_binding(rec, entry, term, trait_args, concrete))
 }
