@@ -912,11 +912,9 @@ fn qbuild_register_file_from_disk(db: QueryDb, path: String, target: String) -> 
             return Err("E0891: coherence-enabled metadata is missing required `summary.package_id` [" + path + "]")
         }
         let sdecl = build_json_text(summary, "package")
-        if has_coh && spid != sdecl && !starts_with(spid, sdecl + "/") {
-            return Err("E0891: header package_id `" + spid + "` conflicts with declared package `" + sdecl + "` [" + path + "]")
-        }
         let spkg = if spid != "" { spid } else { sdecl }
         // Defer foreign forwarded records to mandatory two-pass defining-artifact verification.
+        // Do NOT require `summary.package_id` to equal `summary.package`; resolver selection binds PackageId.
         siv_validate_summary_coherence_pending(summary, spkg) catch err {
             return Err(err + " [" + path + "]")
         }
@@ -1441,21 +1439,30 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
             None => None,
         }
         if ends_with(cur_path, ".bmeta") {
+            let mut expected_id = ""
             if let Some(dep) = locked_owner {
-                let mut files = db.files
-                let mut f_ent = files.index_get(qdb_i64(fid))
-                let is_coh = hir_bound_import(f_ent.resolved_imports, "#coh") == "1"
-                let auth_id = hir_bound_import(f_ent.resolved_imports, "#pkg_id")
-                let has_auth_id = auth_id != "#pkg_id" && auth_id != ""
-                let matches_dep = has_auth_id && (auth_id == dep.package || starts_with(auth_id, dep.package + "/"))
-                if is_coh && !matches_dep {
-                    hdr.destroy()
-                    return Err("E0891: header package_id `" + auth_id + "` does not match resolver-selected dependency `" + dep.package + "` [" + cur_path + "]")
+                expected_id = dep.package
+            } else if owner != "" {
+                for dep in dep_roots {
+                    if dep.root == owner {
+                        expected_id = dep.package
+                        break
+                    }
                 }
-                let selected_id = if matches_dep { auth_id } else { dep.package }
-                f_ent.resolved_imports = f_ent.resolved_imports + "#selected_pkg_id=" + selected_id + "\n"
-                files.index_set(qdb_i64(fid), f_ent)
             }
+            if expected_id == "" {
+                expected_id = scan_header_stem(cur_path)
+            }
+            let mut files = db.files
+            let mut f_ent = files.index_get(qdb_i64(fid))
+            let is_coh = hir_bound_import(f_ent.resolved_imports, "#coh") == "1"
+            let auth_id = hir_bound_import(f_ent.resolved_imports, "#pkg_id")
+            if is_coh && auth_id != expected_id {
+                hdr.destroy()
+                return Err("E0891: header package_id `" + auth_id + "` does not match resolver-selected package `" + expected_id + "` [" + cur_path + "]")
+            }
+            f_ent.resolved_imports = f_ent.resolved_imports + "#selected_pkg_id=" + expected_id + "\n"
+            files.index_set(qdb_i64(fid), f_ent)
         }
         let importer = match locked_owner { Some(dep) => dep.package, None => roots.mod_name }
         let declared = if hdr.pkg_name != "" { hdr.pkg_name } else { cur_path }
@@ -4837,15 +4844,8 @@ fn qbuild_pkg_canonical_meta(db: QueryDb, rec: PkgRecord) -> (String, String, St
         // the consumer's `mod.kova` name. Read the authenticated producer metadata.
         if ends_with(source.path, ".bmeta") {
             let sel_id = hir_bound_import(source.resolved_imports, "#selected_pkg_id")
-            let auth_id = hir_bound_import(source.resolved_imports, "#pkg_id")
             let auth_root = hir_bound_import(source.resolved_imports, "#root_ns")
-            let resolved_id = if sel_id != "#selected_pkg_id" && sel_id != "" {
-                sel_id
-            } else if auth_id != "#pkg_id" && auth_id != "" {
-                auth_id
-            } else {
-                impl_pkg
-            }
+            let resolved_id = if sel_id != "#selected_pkg_id" && sel_id != "" { sel_id } else { impl_pkg }
             let resolved_root = if auth_root != "#root_ns" && auth_root != "" { auth_root } else { impl_pkg }
             return (resolved_id, "", resolved_root)
         }
@@ -4855,32 +4855,7 @@ fn qbuild_pkg_canonical_meta(db: QueryDb, rec: PkgRecord) -> (String, String, St
             if scan_file_exists(mod_path) {
                 let man = scan_parse_mod_kova(unsafe { keel_read_file(mod_path) }, pkg_root)
                 if man.name != "" { impl_pkg = man.name }
-                let mut entry_path = ""
-                if man.entry_file != "" {
-                    let c0 = scan_path_join(pkg_root, man.entry_file)
-                    if scan_file_exists(c0) { entry_path = c0 }
-                }
-                if entry_path == "" {
-                    let mut si: i64 = 0
-                    while si < man.source_dirs.len() {
-                        let sdir = man.source_dirs.index_get(si)
-                        let cm = scan_path_join(sdir, "main.kova")
-                        let cl = scan_path_join(sdir, "lib.kova")
-                        if scan_file_exists(cm) { entry_path = cm; break }
-                        if scan_file_exists(cl) { entry_path = cl; break }
-                        si += 1
-                    }
-                }
-                if entry_path == "" {
-                    let c1 = scan_path_join(scan_path_join(pkg_root, "src"), "lib.kova")
-                    let c2 = scan_path_join(scan_path_join(pkg_root, "src"), "main.kova")
-                    let c3 = scan_path_join(pkg_root, "main.kova")
-                    let c4 = scan_path_join(pkg_root, "lib.kova")
-                    if scan_file_exists(c1) { entry_path = c1 }
-                    else if scan_file_exists(c2) { entry_path = c2 }
-                    else if scan_file_exists(c3) { entry_path = c3 }
-                    else if scan_file_exists(c4) { entry_path = c4 }
-                }
+                let entry_path = scan_select_manifest_entry(pkg_root, man.entry_file, man.source_dirs, true)
                 if entry_path != "" {
                     let ehdr = scan_package_imports(unsafe { keel_read_file(entry_path) })
                     if ehdr.pkg_name != "" { root_ns = ehdr.pkg_name }
@@ -5526,12 +5501,21 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         // Report them through the same structured JSON protocol as semantic fact failures.
         let prefix = "invalid or incompatible package metadata, rebuild "
         let is_coh_err = starts_with(err_msg, "E0890:") || starts_with(err_msg, "E0891:") ||
-            starts_with(err_msg, "E0720:") || starts_with(err_msg, "E0721:")
+            starts_with(err_msg, "E0720:") || starts_with(err_msg, "E0721:") ||
+            scan_csv_contains(err_msg, "error[E0720]") || scan_csv_contains(err_msg, "error[E0721]") ||
+            scan_csv_contains(err_msg, "error[E0890]") || scan_csv_contains(err_msg, "error[E0891]")
         if plan.command == "check" && (driver_option(plan, "--format") == Some("json") || driver_has_option(plan, "--json")) &&
            (starts_with(err_msg, prefix) || is_coh_err) {
             let errors = DomainVec[QbuildImportDiag].new()
             defer errors.destroy()
-            let code = if is_coh_err { str_slice(err_msg, 0, 5) } else { "KFCT0003" }
+            let code = if starts_with(err_msg, "E0890:") || starts_with(err_msg, "E0891:") ||
+                          starts_with(err_msg, "E0720:") || starts_with(err_msg, "E0721:") {
+                str_slice(err_msg, 0, 5)
+            } else if scan_csv_contains(err_msg, "error[E0720]") { "E0720" }
+            else if scan_csv_contains(err_msg, "error[E0721]") { "E0721" }
+            else if scan_csv_contains(err_msg, "error[E0890]") { "E0890" }
+            else if scan_csv_contains(err_msg, "error[E0891]") { "E0891" }
+            else { "KFCT0003" }
             let mut file_path = input
             if starts_with(err_msg, prefix) {
                 file_path = str_slice(err_msg, str_len(prefix), str_len(err_msg))

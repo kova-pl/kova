@@ -1701,24 +1701,12 @@ pub fn scan_discover_search_roots_locked(entry_or_dir: String, compiler_exe: Str
     } else if root_entry != "" {
         entry_file = root_entry
     } else {
-        if !str_eq(manifest_entry, "") {
-            let c0 = scan_path_join(if !str_eq(project_root, "") { project_root } else { abs_input }, manifest_entry)
-            if scan_file_exists(c0) { entry_file = c0 }
-        }
-        if str_eq(entry_file, "") {
-            let mut si: i64 = 0
-            while si < source_dirs.len() {
-                let c = scan_path_join(source_dirs.index_get(si), "main.kova")
-                if scan_file_exists(c) { entry_file = c; break }
-                si += 1
-            }
-        }
-        if str_eq(entry_file, "") {
-            let c1 = scan_path_join(scan_path_join(abs_input, "src"), "main.kova")
-            let c2 = scan_path_join(abs_input, "main.kova")
-            if scan_file_exists(c1) { entry_file = c1 }
-            else if scan_file_exists(c2) { entry_file = c2 }
-        }
+        entry_file = scan_select_manifest_entry(
+            if !str_eq(project_root, "") { project_root } else { abs_input },
+            manifest_entry,
+            source_dirs,
+            false,
+        )
     }
 
     let entry_file = scan_normalize_path(entry_file)
@@ -3150,14 +3138,10 @@ pub fn scan_register_input(db: QueryDb, path: String, raw: String, mtime: i64,
     let summary_root_ns = build_json_text(summary, "root_namespace")
     let auth_pkg_id = if summary_pkg_id != "" { summary_pkg_id } else { pkg }
     let auth_root_ns = if summary_root_ns != "" { summary_root_ns } else { pkg }
-    // Independently check `summary.package_id` agrees with `summary.package` namespace
-    // (either exact match or SIV major-version suffix `<pkg>/v...`) so artifact C cannot
-    // self-assert unrelated package A as its defining identity.
-    if has_coh && summary_pkg_id != pkg && !scan_starts_with(summary_pkg_id, pkg + "/") {
-        return Err("E0891: header package_id `" + summary_pkg_id + "` conflicts with declared package `" + pkg + "` [" + path + "]")
-    }
     // Validate defining records immediately; defer foreign records (`impl_pkg != auth_pkg_id`)
-    // to mandatory two-pass equality verification against the defining artifact.
+    // to mandatory two-pass equality verification against the independently bound defining artifact.
+    // Do NOT require `summary.package_id` to equal `summary.package` — manifest PackageId and
+    // source namespace may legitimately differ; resolver selection binds PackageId independently.
     siv_validate_summary_coherence_pending(summary, auth_pkg_id) catch err {
         return Err(err + " [" + path + "]")
     }
@@ -3445,6 +3429,46 @@ fn scan_mark_verified_std_package(db: QueryDb, fids: DomainVec[u32], std_dir: St
     }
 }
 
+pub fn scan_select_manifest_entry(pkg_root: String, manifest_entry: String,
+                                  source_dirs: DomainVec[String], allow_lib: bool) -> String {
+    if !str_eq(manifest_entry, "") {
+        let c0 = scan_path_join(pkg_root, manifest_entry)
+        if scan_file_exists(c0) { return c0 }
+    }
+    // Search ALL configured source directories for `main.kova` first (matching graph discovery).
+    let mut si: i64 = 0
+    while si < source_dirs.len() {
+        let c = scan_path_join(source_dirs.index_get(si), "main.kova")
+        if scan_file_exists(c) { return c }
+        si += 1
+    }
+    let c1 = scan_path_join(scan_path_join(pkg_root, "src"), "main.kova")
+    if scan_file_exists(c1) { return c1 }
+    let c2 = scan_path_join(pkg_root, "main.kova")
+    if scan_file_exists(c2) { return c2 }
+    if allow_lib {
+        let mut li: i64 = 0
+        while li < source_dirs.len() {
+            let cl = scan_path_join(source_dirs.index_get(li), "lib.kova")
+            if scan_file_exists(cl) { return cl }
+            li += 1
+        }
+        let l1 = scan_path_join(scan_path_join(pkg_root, "src"), "lib.kova")
+        if scan_file_exists(l1) { return l1 }
+        let l2 = scan_path_join(pkg_root, "lib.kova")
+        if scan_file_exists(l2) { return l2 }
+    }
+    return ""
+}
+
+pub fn scan_header_stem(path: String) -> String {
+    let base = scan_path_basename(path)
+    if scan_ends_with(base, ".bmeta") {
+        return str_slice(base, 0, str_len(base) - 6)
+    }
+    return base
+}
+
 fn scan_binding_value(bindings: String, key_prefix: String) -> String {
     let n = str_len(bindings)
     let plen = str_len(key_prefix)
@@ -3515,22 +3539,19 @@ pub fn scan_load_package_graph_into_db(
         let declared = copy_string(if !str_eq(hdr.pkg_name, "") { hdr.pkg_name } else if q_head == 1 { "main" } else { cur_path })
         let owner = scan_owner(cur_path, locked_deps)
         if scan_ends_with(cur_path, ".bmeta") {
-            if let Some(dep) = owner {
-                let mut files = db.files
-                let mut f_ent = files.index_get(qdb_i64(fid))
-                let is_coh = scan_csv_contains(f_ent.resolved_imports, "#coh=1\n")
-                let auth_id = scan_binding_value(f_ent.resolved_imports, "#pkg_id=")
-                let matches_dep = auth_id == dep.package || scan_starts_with(auth_id, dep.package + "/")
-                if is_coh && !matches_dep {
-                    hdr.destroy()
-                    std_demand.destroy()
-                    roots.destroy()
-                    return Err("E0891: header package_id `" + auth_id + "` does not match resolver-selected dependency `" + dep.package + "` [" + cur_path + "]")
-                }
-                let selected_id = if auth_id != "" && matches_dep { auth_id } else { dep.package }
-                f_ent.resolved_imports = f_ent.resolved_imports + "#selected_pkg_id=" + selected_id + "\n"
-                files.index_set(qdb_i64(fid), f_ent)
+            let expected_id = match owner { Some(dep) => dep.package, None => scan_header_stem(cur_path) }
+            let mut files = db.files
+            let mut f_ent = files.index_get(qdb_i64(fid))
+            let is_coh = scan_csv_contains(f_ent.resolved_imports, "#coh=1\n")
+            let auth_id = scan_binding_value(f_ent.resolved_imports, "#pkg_id=")
+            if is_coh && auth_id != expected_id {
+                hdr.destroy()
+                std_demand.destroy()
+                roots.destroy()
+                return Err("E0891: header package_id `" + auth_id + "` does not match resolver-selected package `" + expected_id + "` [" + cur_path + "]")
             }
+            f_ent.resolved_imports = f_ent.resolved_imports + "#selected_pkg_id=" + expected_id + "\n"
+            files.index_set(qdb_i64(fid), f_ent)
         }
         let importer = match owner { Some(dep) => dep.package, None => roots.mod_name }
         let pname = match owner {
@@ -3860,22 +3881,19 @@ pub fn scan_load_workspace_packages_into_db(
         let declared = copy_string(if !str_eq(hdr.pkg_name, "") { hdr.pkg_name } else if entry_set.contains(cur_path) { "main" } else { cur_path })
         let owner = scan_owner(cur_path, locked_deps)
         if scan_ends_with(cur_path, ".bmeta") {
-            if let Some(dep) = owner {
-                let mut files = db.files
-                let mut f_ent = files.index_get(qdb_i64(fid))
-                let is_coh = scan_csv_contains(f_ent.resolved_imports, "#coh=1\n")
-                let auth_id = scan_binding_value(f_ent.resolved_imports, "#pkg_id=")
-                let matches_dep = auth_id == dep.package || scan_starts_with(auth_id, dep.package + "/")
-                if is_coh && !matches_dep {
-                    hdr.destroy()
-                    std_demand.destroy()
-                    roots.destroy()
-                    return Err("E0891: header package_id `" + auth_id + "` does not match resolver-selected dependency `" + dep.package + "` [" + cur_path + "]")
-                }
-                let selected_id = if auth_id != "" && matches_dep { auth_id } else { dep.package }
-                f_ent.resolved_imports = f_ent.resolved_imports + "#selected_pkg_id=" + selected_id + "\n"
-                files.index_set(qdb_i64(fid), f_ent)
+            let expected_id = match owner { Some(dep) => dep.package, None => scan_header_stem(cur_path) }
+            let mut files = db.files
+            let mut f_ent = files.index_get(qdb_i64(fid))
+            let is_coh = scan_csv_contains(f_ent.resolved_imports, "#coh=1\n")
+            let auth_id = scan_binding_value(f_ent.resolved_imports, "#pkg_id=")
+            if is_coh && auth_id != expected_id {
+                hdr.destroy()
+                std_demand.destroy()
+                roots.destroy()
+                return Err("E0891: header package_id `" + auth_id + "` does not match resolver-selected package `" + expected_id + "` [" + cur_path + "]")
             }
+            f_ent.resolved_imports = f_ent.resolved_imports + "#selected_pkg_id=" + expected_id + "\n"
+            files.index_set(qdb_i64(fid), f_ent)
         }
         let importer = match owner { Some(dep) => dep.package, None => roots.mod_name }
         let pname = match owner {

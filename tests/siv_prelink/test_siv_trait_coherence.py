@@ -610,6 +610,55 @@ class SivTraitCoherenceCliTests(unittest.TestCase):
                 rec,
             )
 
+    def test_imported_multi_const_param_preserves_every_declared_scalar(self):
+        # [R5 P1 #3] Second and later imported const generic arguments must NOT read
+        # consumer local `extra_u32` (since imported `type_param_start == 0`).
+        with tempfile.TemporaryDirectory(prefix="siv-imp-mconst-") as tmp:
+            root = Path(tmp)
+            dep = root / "dep_grid"
+            (dep / "src").mkdir(parents=True)
+            (dep / "mod.kova").write_text('Mod { name: "dep_grid", version: "1.0.0" }\n', encoding="utf-8")
+            (dep / "src/lib.kova").write_text(
+                "package dep_grid\n"
+                "pub struct Grid[const W: usize, const H: i64] { pub data: [u8; W] }\n",
+                encoding="utf-8",
+            )
+            app = root / "app"
+            (app / "src").mkdir(parents=True)
+            (app / "mod.kova").write_text(
+                'Mod {\n'
+                '  name: "app",\n'
+                '  version: "1.0.0",\n'
+                '  deps: { dep_grid: { package: "dep_grid", version: "1.0.0", path: "../dep_grid" } }\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            (app / "src/lib.kova").write_text(
+                "package app\n"
+                "import dep_grid.{Grid}\n"
+                "pub struct LocalMask[const A: bool, const B: usize] { pub x: i64 }\n"
+                "pub trait Tag { fn tag(self) -> i64 }\n"
+                "impl Tag for Grid[4, -1] { fn tag(self) -> i64 { return 4 } }\n",
+                encoding="utf-8",
+            )
+            res = self.run_kova("check", str(app / "src/lib.kova"), "--emit-bmeta", cwd=app, timeout=60)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            doc = json.loads(res.stdout)
+            impls = doc["summary"]["impls"]
+            self.assertEqual(len(impls), 1)
+            rec = impls[0]
+            self.assertEqual(
+                rec["canonical_key"][1],
+                [
+                    oracle.package_symbol("dep_grid", "Grid"),
+                    [
+                        ["const", [["usize", []], ["4", []]]],
+                        ["const", [["i64", []], ["18446744073709551615", []]]],
+                    ],
+                ],
+                rec,
+            )
+
     def test_implicit_source_dirs_entry_sets_root_namespace(self):
         # [R4 P1 #4] When manifest omits `entry` and configures `source_dirs: ["custom"]`,
         # `custom/main.kova`'s package name must serve as the canonical root namespace.
@@ -648,6 +697,38 @@ class SivTraitCoherenceCliTests(unittest.TestCase):
             impls_sub = doc_sub["summary"]["impls"]
             self.assertEqual(len(impls_sub), 1)
             self.assertEqual(impls_sub[0]["canonical_key"][0], oracle.package_symbol("custom_pkg", "custom_root.sub.SubTr"))
+
+    def test_multi_source_dirs_prefers_main_across_all_dirs_over_lib(self):
+        # [R5 P1 #4] With paths: ["dir1", "dir2"] where dir1 has lib.kova and dir2 has main.kova,
+        # canonical entry selection must choose dir2/main.kova (matching graph discovery).
+        with tempfile.TemporaryDirectory(prefix="siv-multi-dirs-") as tmp:
+            root = Path(tmp)
+            (root / "dir1").mkdir(parents=True)
+            (root / "dir2").mkdir(parents=True)
+            (root / "mod.kova").write_text(
+                'Mod { name: "multi_pkg", version: "1.0.0", paths: ["dir1", "dir2"] }\n',
+                encoding="utf-8",
+            )
+            (root / "dir1/lib.kova").write_text(
+                "package lib_ns\n"
+                "pub trait LibTr { fn l(self) -> i64 }\n"
+                "pub struct LibT { pub x: i64 }\n"
+                "impl LibTr for LibT { fn l(self) -> i64 { return self.x } }\n",
+                encoding="utf-8",
+            )
+            (root / "dir2/main.kova").write_text(
+                "package main_ns\n"
+                "pub trait MainTr { fn m(self) -> i64 }\n"
+                "pub struct MainT { pub x: i64 }\n"
+                "impl MainTr for MainT { fn m(self) -> i64 { return self.x } }\n"
+                "fn main() -> i64 { return 0 }\n",
+                encoding="utf-8",
+            )
+            res = self.run_kova("check", str(root / "dir1/lib.kova"), "--emit-bmeta", cwd=root, timeout=60)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            doc = json.loads(res.stdout)
+            self.assertEqual(doc["summary"]["root_namespace"], "main_ns")
+            self.assertEqual(doc["summary"]["impls"][0]["canonical_key"][0], oracle.package_symbol("multi_pkg", "lib_ns.LibTr"))
 
     def test_json_check_reports_bmeta_missing_package_id_e0891(self):
         # [R4 P1 #6] Coherence-enabled header missing `summary.package_id` must emit
