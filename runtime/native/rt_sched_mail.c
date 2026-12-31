@@ -35,9 +35,11 @@ void kova_sched_mail_destroy(ws_worker_t* worker) {
 
 void kova_sched_mail_push(ws_worker_t* worker, unsigned lane, keel_sl_task_layout_t* task) {
     kova_mail_enqueue(&worker->mail[lane].queue, task);
-    /* No task access after the release link. The submitter notifies after
-     * this store, including when it closes a publication gap. */
-    atomic_store_explicit(&worker->has_mail[lane], true, memory_order_release);
+    /* No task access after the release link. Under C11/RC11, fence the
+     * enqueue before the hint update and use an acq_rel RMW so delayed older
+     * producers cannot break P_new -> C synchronization. */
+    atomic_thread_fence(memory_order_seq_cst);
+    (void)atomic_exchange_explicit(&worker->has_mail[lane], true, memory_order_acq_rel);
 }
 
 static bool try_claim(ws_worker_t* worker, keel_sched_mail_t* mail) {
@@ -76,13 +78,14 @@ static inline size_t drain(ws_worker_t* worker, unsigned lane, keel_sl_task_layo
              * A later publisher will set the hint and notify normally. */
             if (on_empty) on_empty(worker, false);
             atomic_exchange_explicit(hint, false, memory_order_acq_rel);
+            atomic_thread_fence(memory_order_seq_cst);
             if (on_empty) on_empty(worker, true);
             link = kova_mail_poll(&mail->queue);
             if (link == KOVA_MAIL_EMPTY) break;
             /* A thief may have spent its wake while the hint was clear,
              * bypassing try_claim entirely. Replace it after releasing. */
             restored = true;
-            atomic_store_explicit(hint, true, memory_order_release);
+            (void)atomic_exchange_explicit(hint, true, memory_order_acq_rel);
         }
         /* A suspended producer can delay this lane. Leave the hint set
          * and let its post-link notification drive the retry. */

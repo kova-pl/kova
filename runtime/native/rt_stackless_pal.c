@@ -3092,6 +3092,14 @@ void kova_vthread_stackful_stats(void* sched, bool isolated, keel_task_stats_t* 
     *out = isolated ? keel_ws_sched_stats(sched) : keel_local_sched_stats(sched);
 }
 
+bool kova_vthread_stackful_quiescent(void* sched, bool isolated) {
+    if (!sched) return true;
+    keel_quiescence_t q = isolated
+        ? keel_ws_sched_why_not_quiescent(sched, NULL, 0)
+        : keel_local_sched_why_not_quiescent(sched, NULL, 0);
+    return q.active_tasks == 0 && q.in_flight_wakes == 0;
+}
+
 extern void kova_legacy_task_mgr_stats(const keel_task_mgr_t*, keel_task_stats_t*);
 
 keel_task_stats_t keel_task_mgr_stats(const keel_task_mgr_t* manager) {
@@ -3721,8 +3729,9 @@ bool kova_sl_task_cancel_atomic(void* task, bool force_destroy) {
         const bool in_cleanup = (p->ctx.draining_frames != 0u ||
                                  p->ctx.cleanup_depth != 0u ||
                                  atomic_load_explicit(&t->run.destroying, memory_order_acquire) == 2u);
-        if (!in_cleanup && keel_task_ctx_has_park_cancel(&p->ctx) &&
-            atomic_load_explicit(&p->wait_mode, memory_order_acquire) == KOVA_WAIT_MODE_ATOMIC) {
+        if (!in_cleanup &&
+            atomic_load_explicit(&p->wait_mode, memory_order_acquire) == KOVA_WAIT_MODE_ATOMIC &&
+            keel_task_ctx_has_park_cancel(&p->ctx)) {
             void (*cancel_fn)(void*) = p->ctx.park_cancel_fn;
             void* cancel_arg = p->ctx.park_cancel_arg;
             cancel_fn(cancel_arg);

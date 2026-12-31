@@ -248,15 +248,24 @@ keel_sched_tpc_t* kova_sched_shard_create(keel_local_sched_t* owner, uint32_t id
     return s;
 }
 
+static void seal_and_drain_publishers(keel_sched_tpc_t* s) {
+    atomic_fetch_or_explicit(&s->publishers, CLOSED_BIT, memory_order_acq_rel);
+    while (atomic_load_explicit(&s->publishers, memory_order_acquire) != CLOSED_BIT)
+        keel_wait_spin_yield();
+}
+
 void kova_sched_shard_close(keel_sched_tpc_t* s) {
     if (!s || current != s) return;
     if (s->group) { kova_tpc_shutdown(s->group); return; }
     if (s->driving || s->in_wait || s->local->draining) return;
-    atomic_fetch_or(&s->publishers, CLOSED_BIT);
+    atomic_fetch_or_explicit(&s->publishers, CLOSED_BIT, memory_order_acq_rel);
     while (kova_sched_shard_drive(s, 0) > 0) {}
+    seal_and_drain_publishers(s);
     s->local->ready.tpc = NULL;
     s->local->owner_only = s->was_owner_only;
-    keel_reactor_destroy(s->reactor);
+    keel_reactor_t* reactor = s->reactor;
+    s->reactor = NULL;
+    if (reactor) keel_reactor_destroy(reactor);
     current = NULL;
 }
 
@@ -288,6 +297,9 @@ static void carrier(void* arg) {
         while (kova_sched_shard_drive(s, 0) > 0) {}
         keel_vthread_destroy(s->manager);
     }
+    // Always seal admission and drain active publishers (even on error exit)
+    // before clearing s->reactor and destroying the reactor.
+    seal_and_drain_publishers(s);
     // Serialize teardown with the shutdown broadcast, never with submission.
     keel_os_mutex_lock(&g->gate);
     keel_reactor_t* reactor = s->reactor;
