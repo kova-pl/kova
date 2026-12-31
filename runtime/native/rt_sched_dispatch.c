@@ -1,5 +1,6 @@
 #include "rt_sched_internal.h"
 #include "rt_sched_credit.h"
+#include "rt_sched_mail.h"
 #include "rt_sched_sysmon.h"
 
 #include <stdlib.h>
@@ -215,7 +216,7 @@ static void dispatch_native(ready_sched_t* sched, keel_sched_obs_worker_t* runni
 }
 
 static bool dispatch_claim(ready_sched_t* sched, keel_sched_obs_worker_t* running,
-                           ready_task_t* task, bool compensation) {
+                           ready_task_t* task, bool compensation, bool fair) {
     if ((uintptr_t)task & SL_TAG) {
         sched->poll((void*)((uintptr_t)task & ~SL_TAG));
         return true;
@@ -243,10 +244,12 @@ static bool dispatch_claim(ready_sched_t* sched, keel_sched_obs_worker_t* runnin
          * that borrow before returning the unleased item to shared ingress. */
         keel_os_mutex_lock(&sched->admission.gate);
         kova_sched_finish_handoff_locked(task);
-        kova_sched_ready_push(cleanup ? &sched->cleanup : &sched->injection, task, false);
-        kova_sched_publish_work_fast(sched, false);
+        if (!fair) {
+            kova_sched_ready_push(cleanup ? &sched->cleanup : &sched->injection, task, false);
+            kova_sched_publish_work_fast(sched, false);
+        }
         keel_os_mutex_unlock(&sched->admission.gate);
-        if (!compensation) keel_wait_spin_yield();
+        if (!compensation && !fair) keel_wait_spin_yield();
         return false;
     }
     kova_credit_taken(task);
@@ -257,12 +260,12 @@ static bool dispatch_claim(ready_sched_t* sched, keel_sched_obs_worker_t* runnin
 }
 
 bool kova_sched_dispatch_spare(ws_worker_t* physical, ready_task_t* task) {
-    return dispatch_claim(physical->sched, NULL, task, true);
+    return dispatch_claim(physical->sched, NULL, task, true, false);
 }
 
 void kova_sched_dispatch_task(ready_sched_t* sched, keel_sched_obs_worker_t* running, ready_task_t* task) {
     suspended_lease_t parent = suspend_lease();
-    dispatch_claim(sched, running, task, false);
+    dispatch_claim(sched, running, task, false, false);
     resume_lease(parent);
 }
 
@@ -272,4 +275,12 @@ void keel_sched_carrier_hb128_step(keel_carrier_heartbeat_128b_t* slot, uint32_t
     atomic_store_explicit(&slot->last_site_id, site_id, memory_order_relaxed);
     uint64_t t = atomic_load_explicit(&slot->tasks_polled_total, memory_order_relaxed);
     atomic_store_explicit(&slot->tasks_polled_total, t + 1u, memory_order_relaxed);
+}
+
+bool kova_sched_dispatch_fair(ready_sched_t* sched, keel_sched_obs_worker_t* running,
+                              ready_task_t* task) {
+    suspended_lease_t parent = suspend_lease();
+    bool ran = dispatch_claim(sched, running, task, false, true);
+    resume_lease(parent);
+    return ran;
 }

@@ -24,7 +24,7 @@ typedef struct {
 
 typedef struct {
     group_t* group;
-    size_t worker;
+    size_t worker, native_claims;
     queue_t queue[2]; /* separate physical pins from movable work */
 } local_t;
 
@@ -43,7 +43,7 @@ struct group {
      * with sibling groups one level up and includes all descendants. */
     entity_t self, aggregate;
     uint64_t minimum_vruntime;
-    uint64_t blocked_turn, next_refill;
+    uint64_t blocked_turn, next_refill, native_retry;
     unsigned cursor, cleanup_bps;
     size_t backlog[NONE];
     uint64_t sequence;
@@ -60,6 +60,7 @@ typedef struct {
     group_t* group;
     ready_task_t* item;
     kova_run_lease_t lease;
+    local_t* source;
     bool native_dispatch, pinned, lifo;
     unsigned lane;
     uint64_t chain_start;
@@ -487,6 +488,10 @@ static bool select_lane(fair_pool_t* p, ws_worker_t* w, local_t** src, uint64_t 
         c->native_dispatch = direct && !stackless(item);
         kova_cpu_lane_t kind = lane == CLEAN ? KOVA_CPU_CLEANUP :
                                lane == EDF ? KOVA_CPU_DEADLINE : KOVA_CPU_ORDINARY;
+        if (c->native_dispatch && g->native_retry > now) {
+            if (g->native_retry < g->next_refill) g->next_refill = g->native_retry;
+            continue;
+        }
         if (c->native_dispatch) c->lease.reserved_cpu_ns = quantum;
         else if (!kova_credit_reserve(policy, kind, quantum, now, &c->lease)) {
             uint64_t t = next_grant(policy, lane, now);
@@ -553,7 +558,7 @@ bool kova_fair_ingest(ws_worker_t* w, ready_task_t* item, uint64_t now) {
         free(heap);
         keel_lightlock_lock(&p->gate);
     }
-    if (!l->queue[0].count && !l->queue[1].count) {
+    if (!l->native_claims && !l->queue[0].count && !l->queue[1].count) {
         worker->heap[worker->count++] = l;
         atomic_store_explicit(&worker->published_groups, worker->count, memory_order_relaxed);
     }
@@ -641,6 +646,15 @@ static local_t* candidate(fair_pool_t* p, size_t dest) {
     return best;
 }
 
+static void unpublish_empty(fair_pool_t* p, local_t* l) {
+    if (l->native_claims || l->queue[0].count || l->queue[1].count) return;
+    worker_t* src = &p->worker[l->worker];
+    size_t i = 0;
+    while (src->heap[i] != l) ++i;
+    src->heap[i] = src->heap[--src->count];
+    atomic_store_explicit(&src->published_groups, src->count, memory_order_relaxed);
+}
+
 static ready_task_t* take(ws_worker_t* w, uint64_t now, kova_run_lease_t* out, bool* stolen) {
     fair_pool_t* p = pool(w);
     if (!p || !atomic_load_explicit(&p->pending, memory_order_acquire)) return NULL;
@@ -685,13 +699,13 @@ static ready_task_t* take(ws_worker_t* w, uint64_t now, kova_run_lease_t* out, b
         --q->count;
         link_item(item, NULL);
         mark(l);
-        if (!l->queue[0].count && !l->queue[1].count) {
-            worker_t* src = &p->worker[l->worker];
-            size_t i = 0;
-            while (src->heap[i] != l) ++i;
-            src->heap[i] = src->heap[--src->count];
-            atomic_store_explicit(&src->published_groups, src->count, memory_order_relaxed);
+        /* Retain the source heap slot through native admission. Rejection
+         * can then restore the exact lane without any fallible allocation. */
+        if (c.native_dispatch) {
+            c.source = l;
+            ++l->native_claims;
         }
+        unpublish_empty(p, l);
         kova_queue_transition(hot, KOVA_QUEUE_GROUP, KOVA_QUEUE_DISPATCH_LEASED);
         if (hot) hot->last_worker = (uint16_t)w->index;
         if (stolen) *stolen = w->index != l->worker;
@@ -716,6 +730,28 @@ ready_task_t* kova_fair_pick(ws_worker_t* w, uint64_t now, bool* stolen) {
 static void account(fair_pool_t* p, claim_t c, uint64_t actual) {
     keel_lightlock_lock(&p->gate);
     group_t* g = c.group;
+    if (c.native_dispatch) {
+        local_t* l = c.source;
+        --l->native_claims;
+        if (actual == UINT64_MAX && c.item) {
+            queue_t* q = &l->queue[c.pinned];
+            link_item(c.item, q->head[c.lane]);
+            if (!q->head[c.lane]) q->tail[c.lane] = c.item;
+            q->head[c.lane] = c.item;
+            ++q->count;
+            ++g->backlog[c.lane];
+            ++g->self.runnable;
+            for (group_t* a = g; a != p->root; a = a->parent) ++a->aggregate.runnable;
+            mark(l);
+            uint64_t now = keel_monotonic_now_ns();
+            uint64_t retry = next_grant(g->owner, c.lane, now);
+            /* A parallelism denial has no token refill time. */
+            g->native_retry = retry == UINT64_MAX ? now + KOVA_CPU_BASE_NS : retry;
+            if (g->native_retry < g->next_refill) g->next_refill = g->native_retry;
+            atomic_fetch_add_explicit(&p->pending, 1, memory_order_release);
+        }
+        unpublish_empty(p, l);
+    }
     uint64_t cpu = actual == UINT64_MAX ? 0 : actual;
     if (g->backlog[CLEAN] || c.lane == CLEAN) {
         int scale = (int)g->cleanup_bps - (c.lane == CLEAN ? 10000 : 0);
@@ -785,10 +821,11 @@ void kova_fair_dispatch(ws_worker_t* w, keel_sched_obs_worker_t* running, ready_
     executing = &c;
     c.lease.start_wall_ns = keel_monotonic_now_ns();
     c.lease.start_cpu_ns = kova_credit_thread_cpu_ns();
-    kova_sched_dispatch_task(w->sched, running, item);
+    bool ran = kova_sched_dispatch_fair(w->sched, running, item);
     uint64_t cpu = kova_credit_thread_cpu_ns();
     executing = previous;
-    finish(p, c, &c.lease, keel_monotonic_now_ns(), cpu);
+    if (ran) finish(p, c, &c.lease, keel_monotonic_now_ns(), cpu);
+    else account(p, c, UINT64_MAX);
     if (atomic_load(&p->pending)) kova_sched_idle_publish(w->sched, NULL, false);
 }
 

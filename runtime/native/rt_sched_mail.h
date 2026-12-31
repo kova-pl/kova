@@ -63,6 +63,7 @@ typedef struct fair_pool fair_pool_t;
 _Atomic(fair_pool_t*)* kova_fair_cell(ws_worker_t*);
 void kova_fair_destroy(fair_pool_t*);
 ready_task_t* kova_fair_pick(ws_worker_t*, uint64_t now, bool* stolen);
+bool kova_sched_dispatch_fair(ready_sched_t*, keel_sched_obs_worker_t*, ready_task_t*);
 void kova_fair_dispatch(ws_worker_t*, keel_sched_obs_worker_t*, ready_task_t*);
 void kova_fair_finish(ws_worker_t*, kova_run_lease_t*, uint64_t wall, uint64_t cpu);
 size_t kova_fair_load(ws_worker_t*);

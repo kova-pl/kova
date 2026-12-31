@@ -166,6 +166,38 @@ static ready_task_t* turn(ws_worker_t* w, uint64_t now, uint64_t cpu) {
     return item;
 }
 
+static void rejected_native(void) {
+    fixture_t f = {0};
+    setup(&f);
+    CHECK(keel_os_mutex_init(&f.sched.admission.gate));
+    f.g->max_parallelism = 1;
+    kova_run_lease_t held;
+    CHECK(kova_credit_reserve(f.g, KOVA_CPU_ORDINARY, KOVA_CPU_BASE_NS, 1, &held));
+    ready_task_t task = {.sched = &f.sched};
+    CHECK(kova_credit_admit(&task, f.g));
+    task.resource_ticket.state = KOVA_TICKET_COMMITTED;
+    CHECK(kova_fair_ingest(f.w, &task, 1));
+    bool stolen = false;
+    CHECK(kova_fair_pick(f.w+1, 1, &stolen) == &task && stolen);
+    ready_task_t sibling = {.group = f.g+1, .owner_only = true};
+    CHECK(kova_fair_ingest(f.w, &sibling, 1));
+    uint64_t start = keel_monotonic_now_ns();
+    kova_fair_dispatch(f.w+1, NULL, &task);
+    CHECK(!f.sched.injection.has_tasks && kova_fair_load(f.w) == 2);
+    CHECK(!f.shared->stats[0].cpu_actual_ns && f.shared->next_lease_id == 1);
+    uint64_t retry = kova_fair_next_refill(f.w, start);
+    CHECK(retry > start && retry != UINT64_MAX);
+    CHECK(!kova_fair_pick(f.w+1, retry-1, &stolen));
+    kova_credit_settle(&held, retry, 0);
+    /* Tie with an unserved sibling. Even one virtual nanosecond of bogus
+     * service on rejection would let that sibling take the first turn. */
+    CHECK(turn(f.w, retry, 1) == &task);
+    CHECK(turn(f.w, retry+1, 1) == &sibling);
+    kova_credit_retire(&task, true);
+    keel_os_mutex_destroy(&f.sched.admission.gate);
+    teardown(&f);
+}
+
 static void parent_share(void) {
     fixture_t f = {0};
     setup(&f);
@@ -343,6 +375,7 @@ int main(void) {
     deadline_pages();
     promotion();
     simultaneous();
+    rejected_native();
     parent_share();
     hierarchy();
     growth();
