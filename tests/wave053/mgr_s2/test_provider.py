@@ -238,6 +238,30 @@ pub fn handoff(mut a: {sender}, mut b: {receiver}, fail: bool, arena: ArenaMgr) 
                     rejected = self.verify(bad, "handoff", status=10)
                     self.assertIn("linear handoff", rejected["results"][0]["detail"])
 
+    def test_caller_and_operation_bounds_are_independent(self):
+        base = (ROOT / "tests/wave053/mgr_s1/exits.kova").read_text()
+        for dimension in ("pages", "generations", "threads", "steps"):
+            source = base + f"""
+@requires({dimension} <= 9)
+@ensures(result == 3)
+pub fn caller(a: ArenaMgr, {dimension}: i64) -> i64 {{
+    return loop_edges(a, 3)
+}}
+"""
+            report = self.verify(source, "caller", "--unroll", "8", status=10)
+            self.assertIn("caller bounds", report["results"][0]["detail"])
+        self.assertTrue(self.verify(source, "caller", "--unroll", "9")["manager_certificates"])
+        self.env["KOVA_VERIFY_MANAGER_STEPS"] = "10"
+        self.verify(source, "caller", "--unroll", "9", status=10)
+        del self.env["KOVA_VERIFY_MANAGER_STEPS"]
+        provider = base.replace("limit", "steps").replace(
+            "@requires(steps == 3)", "@requires(steps == 3)\n@requires(steps <= 9)") + """
+@ensures(result == 3)
+pub fn caller(a: ArenaMgr) -> i64 { return loop_edges(a, 3) }
+"""
+        report = self.verify(provider, "caller", "--unroll", "8", status=10)
+        self.assertIn("operation bounds", report["results"][0]["detail"])
+
     def test_bounded_proofs_do_not_authorize_optimization(self):
         source = (ROOT / "tests/wave053/mgr_s1/exits.kova").read_text()
         row, = self.verify(source, "loop_edges")["manager_certificates"]

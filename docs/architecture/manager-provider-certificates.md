@@ -37,6 +37,11 @@ rerun Manager discharge because unsigned receipts cannot establish authority. A 
 Bounded loop proofs require a discharged unroll guard. The current translation
 records the unroll limit in `max_steps` and zero in the other three finite
 dimensions. RFC 0064 checks pages, generations, threads and steps together.
+Direct integer input limits in `@requires` (for example `steps <= 12`)
+on `pages`, `generations`, `threads` and `steps` specify required coverage.
+The driver also accepts nonnegative minimums via `KOVA_VERIFY_MANAGER_PAGES`,
+`KOVA_VERIFY_MANAGER_GENERATIONS`, `KOVA_VERIFY_MANAGER_THREADS` and
+`KOVA_VERIFY_MANAGER_STEPS`. These demands cannot expand solver coverage.
 The human review allowlist is empty. `manager_tcb` records premise provenance
 and dependent verification conditions even when the verifier rejects a premise.
 Source annotations and cache bytes cannot supply review approval.

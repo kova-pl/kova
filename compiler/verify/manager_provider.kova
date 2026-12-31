@@ -2,6 +2,7 @@
 //! its registry. One target owns the graph, including callback specializations.
 package stage1.verify.manager_provider
 
+import stage1.kinds.{TOK_LE, TOK_EQEQ}
 import stage1.kova_hir_model
 import stage1.kova_hir_pool.{HIR_NONE, hir_i64}
 import stage1.storage.map.{DomainMap, DomainSet}
@@ -17,7 +18,8 @@ import stage1.verify.semantic_closure.{SemanticGraph}
 import stage1.verify.semantic_hir.{proof_symbol, proof_expression}
 import std.collections.{Vec}
 import std.crypto.{sha256_hex}
-import std.text.{byte_slice, find_byte_offset, contains, ends_with}
+import std.os.{env_get}
+import std.text.{parse_i64, byte_slice, find_byte_offset, contains, ends_with}
 
 pub const MANAGER_SEMANTICS: String = "manager-boundary/v2"
 
@@ -229,13 +231,63 @@ fn theorem_identity(graph: SemanticGraph, symbol: String, providers: DomainSet[S
     return sha256_hex("manager-theorem/v1" + encode_field(symbol) + encode_sorted_list("parts", parts))
 }
 
+// The driver may request a larger envelope than the SMT translator can
+// cover. Invalid requests must never collapse to an empty requirement.
+fn requested_limit(name: String) -> i64 {
+    let Some(value) = env_get("KOVA_VERIFY_MANAGER_" + name) else { return 0 }
+    return parse_i64(value) ?? -1
+}
+
+// Resource dimensions are explicit integer inputs in the state-machine
+// model. A declared upper limit is a demand, never evidence of coverage.
+fn required_limits(hir: TypedHir, f: HirFunc, contracts: DomainVec[HirContract]) -> VerificationBounds {
+    let mut limits = VerificationBounds.bounded(0, 0, 0, 0)
+    for c in contracts {
+        if c.owner_id != f.def_id || c.kind != HIR_CONTRACT_REQUIRES { continue }
+        let e = hir.exprs.index_get(hir_i64(c.expr_id))
+        if e.kind != HIR_EXPR_BINARY || (hir_i64(e.data0) != TOK_LE && hir_i64(e.data0) != TOK_EQEQ) { continue }
+        let lhs = hir.exprs.index_get(hir_i64(e.data1))
+        let rhs = hir.exprs.index_get(hir_i64(e.data2))
+        if lhs.kind != HIR_EXPR_LOCAL { continue }
+        let name = hir.pool.sym_text(hir.locals.index_get(hir_i64(lhs.data0)).name_sym)
+        if name != "pages" && name != "generations" && name != "threads" && name != "steps" { continue }
+        if rhs.kind != HIR_EXPR_INT { return VerificationBounds.unrestricted() }
+        let n = parse_i64(hir.pool.sym_text(rhs.data0)) ?? -1
+        if n < 0 { return VerificationBounds.unrestricted() }
+        let mut limit = VerificationBounds.bounded(0, 0, 0, 0)
+        if name == "pages" { limit.max_pages = n }
+        if name == "generations" { limit.max_generations = n }
+        if name == "threads" { limit.max_threads = n }
+        if name == "steps" { limit.max_steps = n }
+        limits = limits.join(limit)
+    }
+    return limits
+}
+
+// S1 provides no finite page, generation or concurrency exploration.
+// The whole target is limited by its weakest translated obligation.
+fn solver_coverage(bundle: FnVerifyBundle, unroll: i64) -> Option[VerificationBounds] {
+    if bundle.proof_mode == "exact" || bundle.proof_mode == "inductive" {
+        return Some(VerificationBounds.unrestricted())
+    }
+    if bundle.proof_mode == "bounded" && unroll > 0 {
+        for goal in bundle.goals {
+            if goal.kind == "bounded_check" && goal.proof_mode == "bounded" {
+                return Some(VerificationBounds.bounded(0, 0, 0, unroll))
+            }
+        }
+    }
+    return None
+}
+
 // Resolve from the frozen semantic closure, including --fn clients. Build
 // descriptors leaves first. Recursion within one operation is a termination
 // VC, mutual provider dependencies cannot bootstrap each other's authority.
 pub fn resolve_managers(hir: TypedHir, root: HirFunc, contracts: DomainVec[HirContract],
                         graph: SemanticGraph, components: DomainMap[String, String],
                         verification: ContextDigest, policy: String) -> ManagerProofEnvironment {
-    let requested = VerificationBounds.unrestricted()
+    let requested = VerificationBounds.bounded(requested_limit("PAGES"), requested_limit("GENERATIONS"),
+        requested_limit("THREADS"), requested_limit("STEPS"))
     let mut env = ManagerProofEnvironment { graph: ResolvedPackageGraph.new(verification, requested),
         bindings: DomainVec[Binding].new(), receipts: DomainVec[PremiseReceipt].new(),
         permission: Permission.Denied, theorem: "", dependency: "", error: "", imports_provider: false }
@@ -249,7 +301,9 @@ pub fn resolve_managers(hir: TypedHir, root: HirFunc, contracts: DomainVec[HirCo
         if f.def_id != root.def_id { env.imports_provider = true }
     }
     if pending.is_empty() { return move env }
-    env.dependency = sha256_hex(MANAGER_SEMANTICS + verification.digest() + policy)
+    if !requested.is_valid() { env.error = "E1825 invalid Manager bounds" }
+    env.graph.required_bounds = requested.join(required_limits(hir, root, contracts))
+    env.dependency = sha256_hex(MANAGER_SEMANTICS + verification.digest() + policy + env.graph.required_bounds.digest())
     let done = DomainSet[String].create()
     while env.bindings.len() < pending.len() {
         let before = env.bindings.len()
@@ -280,7 +334,7 @@ pub fn resolve_managers(hir: TypedHir, root: HirFunc, contracts: DomainVec[HirCo
             let implementation = implementation_digest(typed + proof_frame(hir, f), op, verification.toolchain_version,
                 plan, contract + specialization, "", policy, verification.target_triple)
             let claim = LogicalDependency { package_id: pkg, module_id: op, contract_digest: contract,
-                required_bounds: VerificationBounds.bounded(0, 0, 0, 0) }
+                required_bounds: required_limits(hir, f, contracts) }
             let mut refinement = Refinement {}
             for callee in hir.funcs {
                 if callee.def_id != f.def_id && !closure.contains(proof_symbol(hir, callee)) { continue }
@@ -325,12 +379,12 @@ pub struct ManagerEvidence {
 pub fn prepare_managers(mut env: ManagerProofEnvironment, hir: TypedHir, bundle: FnVerifyBundle,
                         policy: String, unroll: i64, receipts: DomainVec[PremiseReceipt]) -> String {
     if env.dependency == "" { return "" }
-    let actual = if bundle.proof_mode == "bounded" { VerificationBounds.bounded(0, 0, 0, unroll) }
-        else { VerificationBounds.unrestricted() }
-    env.graph.required_bounds = actual
+    let Some(actual) = solver_coverage(bundle, unroll) else { return "E1825 missing Manager bounds witness" }
+    if !actual.covers(env.graph.required_bounds) { env.error = "E1825 insufficient Manager caller bounds" }
     env.dependency = sha256_hex(env.dependency + encode_field(bundle.proof_mode) + actual.digest())
     if bundle.uses_builtin_assume { env.error = "E1825 builtin assumption in Manager proof" }
     for b in env.bindings {
+        if !actual.covers(b.claim.required_bounds) { env.error = "E1825 insufficient Manager operation bounds" }
         if !b.transfer_valid { env.error = "E1825 unresolved linear handoff" }
         if b.refinement.gap != "" { env.error = "E1825 " + b.refinement.gap }
     }
@@ -408,23 +462,15 @@ pub fn discharge_managers(mut env: ManagerProofEnvironment, hir: TypedHir, proof
     if env.error != "" || !proof.solved() || proof.bundle.uses_builtin_assume || !proof.matches(theorem) { return false }
     let verification = env.graph.context
     let mode = proof.bundle.proof_mode
-    // S1 emits bounded_check as a VC, including the post-unroll loop
-    // guard. Only its successful discharge establishes this invocation.
-    if mode == "bounded" {
-        let mut limit = false
-        for goal in proof.bundle.goals {
-            if goal.kind == "bounded_check" { limit = true }
-        }
-        if !limit || unroll <= 0 || !env.graph.required_bounds.eq(VerificationBounds.bounded(0, 0, 0, unroll)) {
-            return false
-        }
-    }
-    let coverage = env.graph.required_bounds
+    let Some(coverage) = solver_coverage(proof.bundle, unroll) else { return false }
     let mut audits = Vec[PremiseReceipt].new()
     for r in env.receipts { audits.push(r) }
     if audits.len() != proof.bundle.trusted_premises.len() { return false }
-    env.permission = refinement_permission(mode, coverage, coverage, VerificationBounds.bounded(0, 0, 0, 0), audits.as_slice())
-    if env.permission == Permission.Denied { return false }
+    for b in env.bindings {
+        env.permission = refinement_permission(mode, coverage, env.graph.required_bounds,
+            b.claim.required_bounds, audits.as_slice())
+        if env.permission == Permission.Denied { return false }
+    }
     let mut assumptions = Vec[LogicalDependency].new()
     for b in env.bindings {
         let f = hir.funcs.index_get(hir_i64(b.fid))
