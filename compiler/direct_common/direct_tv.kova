@@ -3,7 +3,7 @@
 //! with no relocation inside the arithmetic instruction is supported.
 package stage1.direct_common.direct_tv
 
-import stage1.direct_common.direct_obj.{ObjUnit}
+import stage1.direct_common.direct_obj.{ObjSection, ObjUnit}
 import stage1.storage.bytes.{DomainBytes, domain_byte_string}
 import stage1.verify.proof_api.{DirectOperationReceipt, TvCoverage, key_field}
 import stage1.pir.cbpir_format.{CBPIR_OP_ADD, CBPIR_OP_SUB, CBPIR_FLAG_NO_OVERFLOW}
@@ -93,6 +93,13 @@ fn named(obj: DomainBytes, p: i64, end: i64, name: String) -> bool {
     let n = byte_len(name)
     if p < 0 || p + n >= end || end > obj.len() || byte(obj, p + n) != 0 { return false }
     for i in 0..n { if byte(obj, p + i) != byte_at(name, i) { return false } }
+    return true
+}
+
+// COFF stores short names inline without a terminator at exactly eight bytes.
+fn coff_inline_name(obj: DomainBytes, p: i64, name: String) -> bool {
+    if byte_len(name) != 8 { return named(obj, p, p + 8, name) }
+    for i in 0..8 { if byte(obj, p + i) != byte_at(name, i) { return false } }
     return true
 }
 
@@ -246,7 +253,7 @@ fn native_owner(obj: DomainBytes, site: DirectSite, mach: bool) -> bool {
         let name = if mach && (byte(obj, s + 4) & 1) != 0 { "_" + site.symbol } else { site.symbol }
         let matches = if mach { named(obj, strings + word(obj, s), limit, name) }
             else if word(obj, s) == 0 { named(obj, strings + word(obj, s + 4), limit, name) }
-            else { named(obj, s, s + 8, name) }
+            else { coff_inline_name(obj, s, name) }
         if matches {
             if found || addr != site.function_offset || base + addr > site.offset { return false }
             found = true
@@ -377,6 +384,7 @@ pub fn direct_unit_site(unit: ObjUnit, arch: String, section: String, base: i64,
     let signed = log.index_get(i + 5) == 1
     let result = log.index_get(i + 6)
     for sym in unit.syms {
+        if let ObjSection.Text = sym.section {} else { continue }
         if sym.offset != fn_offset || sym.size == 0 || end > sym.offset + sym.size { continue }
         return Some(DirectSite { operation_id: direct_result_key(sym.name, result, op),
             function_offset: fn_offset, registers: log.index_get(i + 7),
