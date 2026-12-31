@@ -333,6 +333,19 @@ void keel_task_ctx_init(keel_task_ctx_t* ctx, size_t frame_limit) {
     keel_async_slab_init(&ctx->arena, frame_limit ? frame_limit : KEEL_ASYNC_FRAME_LIMIT);
 }
 
+static void sl_task_unwind_cleanup(keel_task_ctx_t* ctx, keel_cleanup_reason_t reason) {
+    if (!ctx || !ctx->cleanup_top) return;
+    if (keel_sl_current_ctx() == ctx) {
+        keel_cleanup_unwind_to(NULL, reason);
+        return;
+    }
+    keel_task_ctx_t* prev_ctx = keel_sl_swap_ctx(ctx);
+    keel_task_envelope_64b_t* prev_env = keel_task_envelope_swap(&ctx->envelope);
+    keel_cleanup_unwind_to(NULL, reason);
+    keel_task_envelope_swap(prev_env);
+    keel_sl_swap_ctx(prev_ctx);
+}
+
 void keel_task_ctx_destroy(keel_task_ctx_t* ctx) {
     if (!ctx) return;
     if (ctx->park_cancel_fn) {
@@ -1386,6 +1399,7 @@ void kova_sl_task_release(sl_task_view_t* view) {
     keel_task_ctx_t* ctx = &platform->ctx;
     if (ctx->draining_frames || ctx->cleanup_depth)
         keel_rt_fatal_trap("task retired with active deferred cleanup");
+    sl_task_unwind_cleanup(ctx, KEEL_CLEANUP_CANCEL);
     if (ctx->park_cancel_fn) {
         void (*cancel_fn)(void*) = ctx->park_cancel_fn;
         void* cancel_arg = ctx->park_cancel_arg;
@@ -1537,9 +1551,15 @@ int32_t kova_sl_task_step_m23(sl_task_view_t* view) {
 
 extern bool kova_sl_scope_child_abort_unstarted(keel_sl_init_fn_t init_fn, void* raw_desc);
 
+void kova_sl_task_unwind_cleanup(sl_task_view_t* view) {
+    if (!view) return;
+    sl_task_unwind_cleanup(&view->platform->ctx, KEEL_CLEANUP_CANCEL);
+}
+
 int32_t kova_sl_task_cancel_m23(sl_task_view_t* view) {
     if (!view) return KEEL_POLL_READY;
     keel_task_ctx_t* ctx = &view->platform->ctx;
+    sl_task_unwind_cleanup(ctx, KEEL_CLEANUP_CANCEL);
     if (ctx->park_cancel_fn) {
         void (*cancel_fn)(void*) = ctx->park_cancel_fn;
         void* cancel_arg = ctx->park_cancel_arg;
@@ -1557,10 +1577,27 @@ int32_t kova_sl_task_cancel_m23(sl_task_view_t* view) {
         (void)kova_sl_scope_child_abort_unstarted(init_fn, init_arg);
     }
     const int32_t status = keel_sl_trampoline_cancel(ctx);
-    if (status == KEEL_POLL_PENDING &&
-        ctx->park_kind == KEEL_SL_PARK_NONE) {
-        ctx->park_kind = KEEL_SL_PARK_YIELD;
+    if (status == KEEL_POLL_PENDING) {
+        if (ctx->park_kind == KEEL_SL_PARK_NONE) {
+            ctx->park_kind = KEEL_SL_PARK_YIELD;
+        }
+        return status;
     }
+    sl_task_unwind_cleanup(ctx, KEEL_CLEANUP_CANCEL);
+    return status;
+}
+
+int32_t kova_sl_task_cancel_resume_m23(sl_task_view_t* view) {
+    if (!view) return KEEL_POLL_READY;
+    keel_task_ctx_t* ctx = &view->platform->ctx;
+    const int32_t status = keel_sl_trampoline_cancel(ctx);
+    if (status == KEEL_POLL_PENDING) {
+        if (ctx->park_kind == KEEL_SL_PARK_NONE) {
+            ctx->park_kind = KEEL_SL_PARK_YIELD;
+        }
+        return status;
+    }
+    sl_task_unwind_cleanup(ctx, KEEL_CLEANUP_CANCEL);
     return status;
 }
 

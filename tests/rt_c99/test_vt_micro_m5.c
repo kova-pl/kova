@@ -1231,6 +1231,373 @@ static void test_r2_p0_3_nested_block_on_contended_lock(void) {
     printf("  [OK] r2_p0_3_nested_block_on_contended_lock\n");
 }
 
+
+/* ============================================================================
+ * M5-BUG-1: Scheduler destroy/cancel unwinds ctx->cleanup_top in LIFO order
+ * ============================================================================ */
+
+typedef struct {
+    _Atomic int entered;
+    _Atomic int seq;
+    _Atomic int outer_ran;
+    _Atomic int inner_ran;
+    _Atomic int outer_order;
+    _Atomic int inner_order;
+    _Atomic int outer_reason;
+    _Atomic int inner_reason;
+    _Atomic int outer_ctx_bound;
+    _Atomic int inner_ctx_bound;
+    _Atomic int normal_ran;
+} m5_bug1_state_t;
+
+typedef struct {
+    m5_bug1_state_t* st;
+    int is_inner;
+} m5_bug1_cb_arg_t;
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    m5_bug1_state_t* st;
+    keel_cleanup_node_t outer_node;
+    keel_cleanup_node_t inner_node;
+    m5_bug1_cb_arg_t outer_arg;
+    m5_bug1_cb_arg_t inner_arg;
+    int pushed;
+} m5_bug1_frame_t;
+
+static void m5_bug1_cleanup_cb(void* raw, keel_cleanup_reason_t reason) {
+    m5_bug1_cb_arg_t* arg = (m5_bug1_cb_arg_t*)raw;
+    int ord = atomic_fetch_add_explicit(&arg->st->seq, 1, memory_order_acq_rel) + 1;
+    int bound = keel_sl_current_ctx() != NULL ? 1 : 0;
+    if (arg->is_inner) {
+        atomic_fetch_add_explicit(&arg->st->inner_ran, 1, memory_order_acq_rel);
+        atomic_store_explicit(&arg->st->inner_order, ord, memory_order_release);
+        atomic_store_explicit(&arg->st->inner_reason, (int)reason, memory_order_release);
+        atomic_store_explicit(&arg->st->inner_ctx_bound, bound, memory_order_release);
+    } else {
+        atomic_fetch_add_explicit(&arg->st->outer_ran, 1, memory_order_acq_rel);
+        atomic_store_explicit(&arg->st->outer_order, ord, memory_order_release);
+        atomic_store_explicit(&arg->st->outer_reason, (int)reason, memory_order_release);
+        atomic_store_explicit(&arg->st->outer_ctx_bound, bound, memory_order_release);
+    }
+}
+
+static int32_t m5_bug1_park_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    m5_bug1_frame_t* f = (m5_bug1_frame_t*)h;
+    if (!f->pushed) {
+        f->pushed = 1;
+        f->outer_arg = (m5_bug1_cb_arg_t){.st = f->st, .is_inner = 0};
+        f->inner_arg = (m5_bug1_cb_arg_t){.st = f->st, .is_inner = 1};
+        keel_cleanup_push(&f->outer_node, KEEL_CLEANUP_KIND_DEFER, m5_bug1_cleanup_cb, &f->outer_arg);
+        keel_cleanup_push(&f->inner_node, KEEL_CLEANUP_KIND_DEFER, m5_bug1_cleanup_cb, &f->inner_arg);
+        atomic_store_explicit(&f->st->entered, 1, memory_order_release);
+    }
+    return keel_sl_park_commit(ctx, KEEL_SL_PARK_WAIT_OP, 0, NULL, NULL);
+}
+
+static int32_t m5_bug1_normal_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    (void)ctx;
+    m5_bug1_frame_t* f = (m5_bug1_frame_t*)h;
+    f->outer_arg = (m5_bug1_cb_arg_t){.st = f->st, .is_inner = 0};
+    keel_cleanup_push(&f->outer_node, KEEL_CLEANUP_KIND_DEFER, m5_bug1_cleanup_cb, &f->outer_arg);
+    keel_cleanup_unwind_to(NULL, KEEL_CLEANUP_NORMAL);
+    atomic_store_explicit(&f->st->normal_ran, 1, memory_order_release);
+    return KEEL_POLL_READY;
+}
+
+static int32_t m5_bug1_noop_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    (void)h;
+    (void)ctx;
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* m5_bug1_park_init(keel_task_ctx_t* ctx, void* arg, void* out) {
+    (void)out;
+    uint32_t flags = 0;
+    m5_bug1_frame_t* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
+    CHECK(f != NULL);
+    memset(f, 0, sizeof(*f));
+    f->st = (m5_bug1_state_t*)arg;
+    keel_coro_frame_link(ctx, &f->hdr, m5_bug1_park_resume, m5_bug1_noop_destroy,
+                         "m5_bug1_park", sizeof(*f), flags);
+    return &f->hdr;
+}
+
+static keel_coro_frame_hdr_t* m5_bug1_normal_init(keel_task_ctx_t* ctx, void* arg, void* out) {
+    (void)out;
+    uint32_t flags = 0;
+    m5_bug1_frame_t* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
+    CHECK(f != NULL);
+    memset(f, 0, sizeof(*f));
+    f->st = (m5_bug1_state_t*)arg;
+    keel_coro_frame_link(ctx, &f->hdr, m5_bug1_normal_resume, m5_bug1_noop_destroy,
+                         "m5_bug1_normal", sizeof(*f), flags);
+    return &f->hdr;
+}
+
+static void test_m5_bug1_sched_destroy_unwinds_cleanup_top(void) {
+    /* 1. Pooled scheduler destroy unwinds suspended task cleanup_top in LIFO order. */
+    {
+        m5_bug1_state_t st = {0};
+        keel_sl_sched_t* sched = keel_sl_sched_create(2, 16);
+        CHECK(sched != NULL);
+        CHECK(keel_sl_sched_spawn_frame(sched, m5_bug1_park_init, &st, NULL) == 0);
+        uint64_t dl = keel_monotonic_now_ns() + 5000000000ULL;
+        while (!atomic_load_explicit(&st.entered, memory_order_acquire)) {
+            CHECK(keel_monotonic_now_ns() < dl);
+            sched_yield();
+        }
+        keel_sl_sched_destroy(sched);
+        CHECK(atomic_load(&st.inner_ran) == 1);
+        CHECK(atomic_load(&st.outer_ran) == 1);
+        CHECK(atomic_load(&st.inner_order) == 1 && atomic_load(&st.outer_order) == 2);
+        CHECK(atomic_load(&st.inner_reason) == (int)KEEL_CLEANUP_CANCEL);
+        CHECK(atomic_load(&st.outer_reason) == (int)KEEL_CLEANUP_CANCEL);
+        CHECK(atomic_load(&st.inner_ctx_bound) == 1 && atomic_load(&st.outer_ctx_bound) == 1);
+    }
+
+    /* 2. Normal completion + release does not double-unwind. */
+    {
+        m5_bug1_state_t st = {0};
+        keel_sl_sched_t* sched = keel_sl_sched_create(1, 16);
+        CHECK(sched != NULL);
+        CHECK(keel_sl_sched_spawn_frame(sched, m5_bug1_normal_init, &st, NULL) == 0);
+        CHECK(keel_sl_sched_wait_idle(sched, keel_monotonic_now_ns() + 5000000000ULL) == 1);
+        keel_sl_sched_destroy(sched);
+        CHECK(atomic_load(&st.normal_ran) == 1);
+        CHECK(atomic_load(&st.outer_ran) == 1);
+        CHECK(atomic_load(&st.outer_reason) == (int)KEEL_CLEANUP_NORMAL);
+    }
+
+    printf("  [OK] m5_bug1_sched_destroy_unwinds_cleanup_top\n");
+}
+
+/* ============================================================================
+ * M5-BUG-2: Async cleanup child resume + scheduler continuation + local wait_link
+ * ============================================================================ */
+
+typedef struct {
+    _Atomic int parent_resumes;
+    _Atomic int parent_destroys;
+    _Atomic int inner_destroys;
+    _Atomic int cleanup_resumes;
+    _Atomic int cleanup_destroys;
+    _Atomic int park_cancel_calls;
+    _Atomic int inner_parked;
+    _Atomic int cleanup_parked;
+    _Atomic(keel_task_ctx_t*) parked_ctx;
+    _Atomic uint32_t parked_gen;
+    int park_on_cleanup;
+} m5_bug2_state_t;
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    m5_bug2_state_t* st;
+    int stage;
+} m5_bug2_frame_t;
+
+static void m5_bug2_park_cancel_cb(void* raw) {
+    m5_bug2_state_t* st = (m5_bug2_state_t*)raw;
+    atomic_fetch_add_explicit(&st->park_cancel_calls, 1, memory_order_acq_rel);
+}
+
+static int32_t m5_bug2_cleanup_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    m5_bug2_frame_t* f = (m5_bug2_frame_t*)h;
+    int n = atomic_fetch_add_explicit(&f->st->cleanup_resumes, 1, memory_order_acq_rel) + 1;
+    if (n == 1) {
+        if (f->st->park_on_cleanup) {
+            int32_t rc = keel_sl_park_commit(ctx, KEEL_SL_PARK_WAIT_OP, 0, NULL, NULL);
+            uint32_t gen = ctx->sched_task_view ? kova_sl_task_wait_gen(ctx->sched_task_view) : 0u;
+            atomic_store_explicit(&f->st->parked_ctx, ctx, memory_order_release);
+            atomic_store_explicit(&f->st->parked_gen, gen, memory_order_release);
+            atomic_store_explicit(&f->st->cleanup_parked, 1, memory_order_release);
+            return rc;
+        }
+        return KEEL_POLL_PENDING;
+    }
+    return KEEL_POLL_READY;
+}
+
+static int32_t m5_bug2_cleanup_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    m5_bug2_frame_t* f = (m5_bug2_frame_t*)h;
+    atomic_fetch_add_explicit(&f->st->cleanup_destroys, 1, memory_order_acq_rel);
+    uint32_t flags = h->flags;
+    keel_task_frame_free(ctx, f, sizeof(*f), flags);
+    return KEEL_POLL_READY;
+}
+
+static int32_t m5_bug2_inner_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    m5_bug2_frame_t* f = (m5_bug2_frame_t*)h;
+    atomic_store_explicit(&f->st->parked_ctx, ctx, memory_order_release);
+    int32_t rc = keel_sl_park_commit(ctx, KEEL_SL_PARK_WAIT_OP, 0, m5_bug2_park_cancel_cb, f->st);
+    atomic_store_explicit(&f->st->inner_parked, 1, memory_order_release);
+    return rc;
+}
+
+static int32_t m5_bug2_inner_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    m5_bug2_frame_t* f = (m5_bug2_frame_t*)h;
+    int n = atomic_fetch_add_explicit(&f->st->inner_destroys, 1, memory_order_acq_rel) + 1;
+    if (n == 1) {
+        /* Tailcall an unmarked async-cleanup child frame above the cancelling inner frame. */
+        uint32_t flags = 0;
+        m5_bug2_frame_t* child = keel_task_frame_alloc(ctx, sizeof(*child), &flags);
+        CHECK(child != NULL);
+        memset(child, 0, sizeof(*child));
+        child->st = f->st;
+        keel_coro_frame_link(ctx, &child->hdr, m5_bug2_cleanup_resume, m5_bug2_cleanup_destroy,
+                             "m5_bug2_cleanup", sizeof(*child), flags);
+        return KEEL_POLL_TAILCALL;
+    }
+    uint32_t flags = h->flags;
+    keel_task_frame_free(ctx, f, sizeof(*f), flags);
+    return KEEL_POLL_READY;
+}
+
+static int32_t m5_bug2_parent_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    (void)ctx;
+    m5_bug2_frame_t* f = (m5_bug2_frame_t*)h;
+    atomic_fetch_add_explicit(&f->st->parent_resumes, 1, memory_order_acq_rel);
+    return KEEL_POLL_READY;
+}
+
+static int32_t m5_bug2_parent_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    m5_bug2_frame_t* f = (m5_bug2_frame_t*)h;
+    atomic_fetch_add_explicit(&f->st->parent_destroys, 1, memory_order_acq_rel);
+    uint32_t flags = h->flags;
+    keel_task_frame_free(ctx, f, sizeof(*f), flags);
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* m5_bug2_sched_init(keel_task_ctx_t* ctx, void* arg, void* out) {
+    (void)out;
+    m5_bug2_state_t* st = (m5_bug2_state_t*)arg;
+    uint32_t pflags = 0;
+    m5_bug2_frame_t* parent = keel_task_frame_alloc(ctx, sizeof(*parent), &pflags);
+    CHECK(parent != NULL);
+    memset(parent, 0, sizeof(*parent));
+    parent->st = st;
+    keel_coro_frame_link(ctx, &parent->hdr, m5_bug2_parent_resume, m5_bug2_parent_destroy,
+                         "m5_bug2_parent", sizeof(*parent), pflags);
+
+    uint32_t iflags = 0;
+    m5_bug2_frame_t* inner = keel_task_frame_alloc(ctx, sizeof(*inner), &iflags);
+    CHECK(inner != NULL);
+    memset(inner, 0, sizeof(*inner));
+    inner->st = st;
+    keel_coro_frame_link(ctx, &inner->hdr, m5_bug2_inner_resume, m5_bug2_inner_destroy,
+                         "m5_bug2_inner", sizeof(*inner), iflags);
+    return &inner->hdr;
+}
+
+static void test_m5_bug2a_trampoline_cancel_resumes_async_cleanup_child(void) {
+    m5_bug2_state_t st = {0};
+    keel_task_ctx_t* ctx = keel_task_ctx_create(4096);
+    CHECK(ctx != NULL);
+
+    uint32_t pflags = 0;
+    m5_bug2_frame_t* parent = keel_task_frame_alloc(ctx, sizeof(*parent), &pflags);
+    CHECK(parent != NULL);
+    memset(parent, 0, sizeof(*parent));
+    parent->st = &st;
+    keel_coro_frame_link(ctx, &parent->hdr, m5_bug2_parent_resume, m5_bug2_parent_destroy,
+                         "m5_bug2_parent", sizeof(*parent), pflags);
+
+    uint32_t iflags = 0;
+    m5_bug2_frame_t* inner = keel_task_frame_alloc(ctx, sizeof(*inner), &iflags);
+    CHECK(inner != NULL);
+    memset(inner, 0, sizeof(*inner));
+    inner->st = &st;
+    keel_coro_frame_link(ctx, &inner->hdr, m5_bug2_inner_resume, m5_bug2_inner_destroy,
+                         "m5_bug2_inner", sizeof(*inner), iflags);
+
+    /* First cancel: inner tailcalls async cleanup child; child resumes (not destroys) and returns PENDING. */
+    CHECK(keel_sl_trampoline_cancel(ctx) == KEEL_POLL_PENDING);
+    CHECK(atomic_load(&st.inner_destroys) == 1);
+    CHECK(atomic_load(&st.cleanup_resumes) == 1);
+    CHECK(atomic_load(&st.cleanup_destroys) == 0);
+    CHECK(atomic_load(&st.parent_resumes) == 0 && atomic_load(&st.parent_destroys) == 0);
+
+    /* Second cancel resume: child completes via resume_fn + destroy_fn, inner finishes, parent cancels (never resumes). */
+    CHECK(keel_sl_trampoline_cancel(ctx) == KEEL_POLL_READY);
+    CHECK(atomic_load(&st.cleanup_resumes) == 2);
+    CHECK(atomic_load(&st.cleanup_destroys) == 1);
+    CHECK(atomic_load(&st.inner_destroys) == 2);
+    CHECK(atomic_load(&st.parent_resumes) == 0);
+    CHECK(atomic_load(&st.parent_destroys) == 1);
+    CHECK(ctx->active_frame == NULL);
+
+    keel_task_ctx_free(ctx);
+    printf("  [OK] m5_bug2a_trampoline_cancel_resumes_async_cleanup_child\n");
+}
+
+extern int32_t kova_sl_wait_wake_gen(void* view, int32_t status, uint32_t expected_gen);
+
+static void* m5_bug2_waker_thread(void* raw) {
+    m5_bug2_state_t* st = (m5_bug2_state_t*)raw;
+    uint64_t dl = keel_monotonic_now_ns() + 5000000000ULL;
+    while (!atomic_load_explicit(&st->cleanup_parked, memory_order_acquire)) {
+        CHECK(keel_monotonic_now_ns() < dl);
+        sched_yield();
+    }
+    /* Brief yield so sl_destroy_idle commits T_STATE = IDLE + sl_wait_link. */
+    struct timespec ts = {0, 2000000};
+    nanosleep(&ts, NULL);
+    keel_task_ctx_t* ctx = atomic_load_explicit(&st->parked_ctx, memory_order_acquire);
+    uint32_t gen = atomic_load_explicit(&st->parked_gen, memory_order_acquire);
+    CHECK(ctx != NULL && ctx->sched_task_view != NULL && gen != 0u);
+    CHECK(kova_sl_wait_wake_gen(ctx->sched_task_view, 0, gen) == 1);
+    return NULL;
+}
+
+static void test_m5_bug2bc_sched_async_cleanup_and_local_wait_link(void) {
+    /* 1. Pooled scheduler: wakeup during async cleanup resumes continuation without re-cancelling. */
+    {
+        m5_bug2_state_t st = {.park_on_cleanup = 1};
+        keel_sl_sched_t* sched = keel_sl_sched_create(2, 16);
+        CHECK(sched != NULL);
+        CHECK(keel_sl_sched_spawn_frame(sched, m5_bug2_sched_init, &st, NULL) == 0);
+        uint64_t dl = keel_monotonic_now_ns() + 5000000000ULL;
+        while (!atomic_load_explicit(&st.inner_parked, memory_order_acquire)) {
+            CHECK(keel_monotonic_now_ns() < dl);
+            sched_yield();
+        }
+        pthread_t waker;
+        CHECK(pthread_create(&waker, NULL, m5_bug2_waker_thread, &st) == 0);
+        keel_sl_sched_destroy(sched);
+        CHECK(pthread_join(waker, NULL) == 0);
+        CHECK(atomic_load(&st.park_cancel_calls) == 1);
+        CHECK(atomic_load(&st.cleanup_resumes) == 2);
+        CHECK(atomic_load(&st.cleanup_destroys) == 1);
+        CHECK(atomic_load(&st.inner_destroys) == 2);
+        CHECK(atomic_load(&st.parent_resumes) == 0);
+        CHECK(atomic_load(&st.parent_destroys) == 1);
+    }
+
+    /* 2. Local scheduler: sl_destroy_idle links park_kind=3/deadline=0 via sl_wait_link and drains without deadlock. */
+    {
+        m5_bug2_state_t st = {.park_on_cleanup = 1};
+        keel_sl_sched_t* sched = keel_sl_sched_create_local(16);
+        CHECK(sched != NULL);
+        CHECK(keel_sl_sched_spawn_frame(sched, m5_bug2_sched_init, &st, NULL) == 0);
+        /* Drive local scheduler briefly until inner parks (wait_idle times out with 0). */
+        (void)keel_sl_sched_wait_idle(sched, keel_monotonic_now_ns() + 20000000ULL);
+        CHECK(atomic_load_explicit(&st.inner_parked, memory_order_acquire) == 1);
+
+        pthread_t waker;
+        CHECK(pthread_create(&waker, NULL, m5_bug2_waker_thread, &st) == 0);
+        keel_sl_sched_destroy(sched);
+        CHECK(pthread_join(waker, NULL) == 0);
+        CHECK(atomic_load(&st.park_cancel_calls) == 1);
+        CHECK(atomic_load(&st.cleanup_resumes) == 2);
+        CHECK(atomic_load(&st.cleanup_destroys) == 1);
+        CHECK(atomic_load(&st.inner_destroys) == 2);
+        CHECK(atomic_load(&st.parent_resumes) == 0);
+        CHECK(atomic_load(&st.parent_destroys) == 1);
+    }
+
+    printf("  [OK] m5_bug2bc_sched_async_cleanup_and_local_wait_link\n");
+}
+
 int main(void) {
     printf("test_vt_micro_m5:\n");
     test_m5_bug9_completion_latch_race();
@@ -1250,6 +1617,9 @@ int main(void) {
     test_p1_7_timer_uint64_max_boundary();
     test_r2_p0_2_nested_block_on_offload_lifetime();
     test_r2_p0_3_nested_block_on_contended_lock();
+    test_m5_bug1_sched_destroy_unwinds_cleanup_top();
+    test_m5_bug2a_trampoline_cancel_resumes_async_cleanup_child();
+    test_m5_bug2bc_sched_async_cleanup_and_local_wait_link();
     printf("ALL test_vt_micro_m5 PASS\n");
     return 0;
 }

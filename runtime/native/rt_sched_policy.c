@@ -98,6 +98,7 @@ typedef struct {
 
 struct keel_sched_edf {
     keel_lightlock_t gate;
+    _Atomic size_t total;
     edf_entry_t* heap;
     size_t count, capacity;
     uint64_t sequence;
@@ -167,8 +168,6 @@ bool kova_sched_edf_enqueue(ws_worker_t* worker, keel_sl_task_layout_t* task) {
     if (!worker->sched->edf || task->run.pin) return false;
     keel_sched_edf_t* q = &worker->sched->edf[worker->index];
     keel_lightlock_lock(&q->gate);
-    bool empty = !q->count && !q->cleanup.head && !q->queue[NORMAL].head &&
-                 !q->queue[HIGH].head && !q->queue[BACKGROUND].head;
     bool accepted = true;
     if (task->sched_deadline_ns && !task->run.destroying) {
         accepted = heap_push(q, task);
@@ -181,9 +180,8 @@ bool kova_sched_edf_enqueue(ws_worker_t* worker, keel_sl_task_layout_t* task) {
         else queue->head = task;
         queue->tail = task;
     }
+    if (accepted) atomic_fetch_add_explicit(&q->total, 1, memory_order_release);
     keel_lightlock_unlock(&q->gate);
-    /* The Step-0 shared epoch may otherwise wake a different worker. */
-    if (empty && accepted) kova_sched_idle_publish(worker->sched, worker, true);
     return accepted;
 }
 
@@ -191,7 +189,12 @@ keel_sl_task_layout_t* kova_sched_edf_try_take(ws_worker_t* worker) {
     ready_sched_t* sched = worker->sched;
     if (!sched->edf) return NULL;
     keel_sched_edf_t* q = &sched->edf[worker->index];
+    if (atomic_load_explicit(&q->total, memory_order_acquire) == 0) return NULL;
     keel_lightlock_lock(&q->gate);
+    if (atomic_load_explicit(&q->total, memory_order_relaxed) == 0) {
+        keel_lightlock_unlock(&q->gate);
+        return NULL;
+    }
     bool outside = atomic_load(&worker->has_mail[KEEL_MAIL_PINNED]) ||
                    atomic_load(&worker->has_mail[KEEL_MAIL_STEALABLE]) ||
                    atomic_load(&sched->injection.has_tasks) || atomic_load(&worker->run_next) ||
@@ -211,6 +214,7 @@ keel_sl_task_layout_t* kova_sched_edf_try_take(ws_worker_t* worker) {
         task = queue->head;
         unlink_task(queue, NULL, task);
     }
+    if (task) atomic_fetch_sub_explicit(&q->total, 1, memory_order_release);
     if (lane == NORMAL || lane == HIGH || lane == OUTSIDE) q->served_outside = lane == OUTSIDE;
     q->urgent = lane == DEADLINE ? q->urgent + 1 : 0;
     q->local = lane == OUTSIDE ? 0 : q->local + 1;
@@ -223,6 +227,40 @@ keel_sl_task_layout_t* kova_sched_edf_try_take(ws_worker_t* worker) {
                            q->queue[BACKGROUND].head);
     keel_lightlock_unlock(&q->gate);
     if (retry) kova_sched_idle_publish(sched, worker, true);
+    return task;
+}
+
+keel_sl_task_layout_t* kova_sched_edf_try_steal(ws_worker_t* victim) {
+    ready_sched_t* sched = victim->sched;
+    if (!sched->edf) return NULL;
+    keel_sched_edf_t* q = &sched->edf[victim->index];
+    if (atomic_load_explicit(&q->total, memory_order_acquire) == 0) return NULL;
+    keel_lightlock_lock(&q->gate);
+    if (atomic_load_explicit(&q->total, memory_order_relaxed) == 0) {
+        keel_lightlock_unlock(&q->gate);
+        return NULL;
+    }
+    unsigned lane = q->cleanup.head ? CLEANUP : kova_sched_priority_lane(
+        q->queue[NORMAL].head != NULL, q->queue[HIGH].head != NULL, q->queue[BACKGROUND].head != NULL,
+        q->count != 0, false, q->urgent, q->elevated, q->age, q->local);
+    keel_sl_task_layout_t* task = NULL;
+    if (lane == DEADLINE) {
+        task = q->heap[0].task;
+        heap_remove(q, 0);
+    } else if (lane != OUTSIDE) {
+        fifo_t* queue = fifo(q, lane);
+        task = queue->head;
+        unlink_task(queue, NULL, task);
+    }
+    if (task) {
+        atomic_fetch_sub_explicit(&q->total, 1, memory_order_release);
+        q->urgent = lane == DEADLINE ? q->urgent + 1 : 0;
+        q->local = q->local + 1;
+        if (lane == HIGH) ++q->elevated;
+        if (lane == NORMAL) q->elevated = 0;
+        q->age = lane == BACKGROUND || !q->queue[BACKGROUND].head ? 0 : q->age + 1;
+    }
+    keel_lightlock_unlock(&q->gate);
     return task;
 }
 
@@ -250,6 +288,7 @@ bool kova_sched_edf_remove(ws_worker_t* worker, keel_sl_task_layout_t* task) {
             prev = p;
         }
     }
+    if (found) atomic_fetch_sub_explicit(&q->total, 1, memory_order_release);
     keel_lightlock_unlock(&q->gate);
     return found;
 }

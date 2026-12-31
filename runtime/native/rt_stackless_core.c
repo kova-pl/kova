@@ -126,6 +126,13 @@ int32_t keel_sl_trampoline_run(keel_task_ctx_t* ctx) {
     return KEEL_POLL_READY;
 }
 
+static bool has_cancelling_ancestor(keel_coro_frame_hdr_t* f) {
+    for (keel_coro_frame_hdr_t* p = frame_parent(f); p != NULL; p = frame_parent(p)) {
+        if ((p->flags & KEEL_CORO_HDR_CANCELLING) != 0u) return true;
+    }
+    return false;
+}
+
 int32_t keel_sl_trampoline_cancel(keel_task_ctx_t* ctx) {
     if (!ctx) return KEEL_POLL_READY;
     while (ctx->active_frame != NULL) {
@@ -136,12 +143,27 @@ int32_t keel_sl_trampoline_cancel(keel_task_ctx_t* ctx) {
         }
         keel_coro_frame_hdr_t* f = ctx->active_frame;
         ctx->frame_head = &f->async_hdr;
-        f->flags |= KEEL_CORO_HDR_CANCELLING;
         keel_async_frame_hdr_t* parent_hdr = f->async_hdr.parent;
         keel_coro_frame_hdr_t* parent = frame_parent(f);
-        int32_t st = f->destroy_fn ? f->destroy_fn(f, ctx) : KEEL_POLL_READY;
-        if (st == KEEL_POLL_PENDING) return KEEL_POLL_PENDING;
-        if (st == KEEL_POLL_TAILCALL) continue;
+        if (!(f->flags & KEEL_CORO_HDR_CANCELLING) && has_cancelling_ancestor(f)) {
+            /* Tailcalled async-cleanup child frame above a cancelling frame:
+             * resume it via resume_fn rather than destroying it prematurely. */
+            int32_t st = f->resume_fn ? f->resume_fn(f, ctx) : KEEL_POLL_READY;
+            if (st == KEEL_POLL_PENDING) return KEEL_POLL_PENDING;
+            if (st == KEEL_POLL_TAILCALL) continue;
+            parent_hdr = f->async_hdr.parent;
+            parent = frame_parent(f);
+            if (f->destroy_fn) {
+                int32_t dst = f->destroy_fn(f, ctx);
+                if (dst == KEEL_POLL_PENDING) return KEEL_POLL_PENDING;
+                if (dst == KEEL_POLL_TAILCALL) continue;
+            }
+        } else {
+            f->flags |= KEEL_CORO_HDR_CANCELLING;
+            int32_t st = f->destroy_fn ? f->destroy_fn(f, ctx) : KEEL_POLL_READY;
+            if (st == KEEL_POLL_PENDING) return KEEL_POLL_PENDING;
+            if (st == KEEL_POLL_TAILCALL) continue;
+        }
         ctx->active_frame = parent;
         ctx->frame_head = parent_hdr;
     }
