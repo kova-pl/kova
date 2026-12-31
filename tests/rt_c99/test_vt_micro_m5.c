@@ -153,10 +153,181 @@ static void test_m5_bug7_preserve_poisoned_ownership(void) {
     printf("  [OK] m5_bug7_preserve_poisoned_ownership\n");
 }
 
+/* ============================================================
+ * Checkpoint 3: M5-BUG-8 FIFO lock queue & writer starvation
+ * ============================================================ */
+extern int32_t kova_slock_try_acquire(void* lock, int32_t kind);
+extern void kova_slock_release_and_grant(void* lock, int32_t kind);
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    keel_mutex_t* mtx;
+    _Atomic int* counter;
+    _Atomic int* done;
+    _Atomic int* in_cs;
+    bool acquired;
+    int step;
+} sl_mtx_task_t;
+
+static int32_t sl_mtx_task_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    sl_mtx_task_t* t = (sl_mtx_task_t*)h;
+    if (t->step == 0) {
+        t->step = 1;
+        keel_coro_frame_hdr_t* child = keel_sl_mutex_lock_init(ctx, t->mtx, &t->acquired);
+        if (child) return KEEL_POLL_TAILCALL;
+    }
+    CHECK(t->acquired);
+    CHECK(atomic_fetch_add_explicit(t->in_cs, 1, memory_order_acq_rel) == 0);
+    int v = atomic_load_explicit(t->counter, memory_order_relaxed);
+    keel_wait_spin_pause();
+    atomic_store_explicit(t->counter, v + 1, memory_order_relaxed);
+    CHECK(atomic_fetch_sub_explicit(t->in_cs, 1, memory_order_acq_rel) == 1);
+    keel_mutex_unlock(t->mtx);
+    atomic_fetch_add_explicit(t->done, 1, memory_order_release);
+    h->resume_fn = NULL;
+    h->state = 0xFFFFFFFFu;
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    return KEEL_POLL_READY;
+}
+
+static int32_t sl_mtx_task_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    (void)h;
+    (void)ctx;
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* sl_mtx_task_init(keel_task_ctx_t* ctx, void* arg, void* out) {
+    (void)out;
+    sl_mtx_task_t* t = (sl_mtx_task_t*)arg;
+    t->step = 0;
+    t->acquired = false;
+    keel_coro_frame_link(ctx, &t->hdr, sl_mtx_task_resume, sl_mtx_task_destroy,
+                         "sl_mtx_task", sizeof(t->hdr), 0);
+    return &t->hdr;
+}
+
+typedef struct {
+    keel_rwlock_t* rw;
+    _Atomic int* order;
+    _Atomic int* seq;
+    _Atomic bool* started;
+    int tag;
+    int my_order;
+} rw_order_arg_t;
+
+static void* rw_writer_thread(void* raw) {
+    rw_order_arg_t* a = (rw_order_arg_t*)raw;
+    atomic_store_explicit(a->started, true, memory_order_release);
+    CHECK(keel_rwlock_write_lock(a->rw));
+    a->my_order = atomic_fetch_add_explicit(a->seq, 1, memory_order_acq_rel);
+    keel_rwlock_write_unlock(a->rw);
+    return NULL;
+}
+
+static void* rw_reader_thread(void* raw) {
+    rw_order_arg_t* a = (rw_order_arg_t*)raw;
+    atomic_store_explicit(a->started, true, memory_order_release);
+    CHECK(keel_rwlock_read_lock(a->rw));
+    a->my_order = atomic_fetch_add_explicit(a->seq, 1, memory_order_acq_rel);
+    keel_rwlock_read_unlock(a->rw);
+    return NULL;
+}
+
+typedef struct {
+    keel_mutex_t* mtx;
+    _Atomic bool* done;
+    _Atomic bool* poisoned_ok;
+} poison_waiter_arg_t;
+
+static void* poison_waiter_thread(void* raw) {
+    poison_waiter_arg_t* a = (poison_waiter_arg_t*)raw;
+    bool got = keel_mutex_lock(a->mtx);
+    atomic_store_explicit(a->poisoned_ok, !got, memory_order_release);
+    atomic_store_explicit(a->done, true, memory_order_release);
+    return NULL;
+}
+
+static void test_m5_bug8_fifo_queued_locks(void) {
+    /* 1. Contended stackless mutex across 2 workers (16 tasks, no yield-spin). */
+    keel_mutex_t mtx;
+    keel_mutex_init(&mtx);
+    CHECK(keel_mutex_lock(&mtx)); /* hold while spawning all waiters */
+
+    enum { N = 16 };
+    keel_sl_sched_t* sched = keel_sl_sched_create(2, 64);
+    CHECK(sched != NULL);
+    _Atomic int counter = 0;
+    _Atomic int done = 0;
+    _Atomic int in_cs = 0;
+    sl_mtx_task_t tasks[N];
+    for (int i = 0; i < N; ++i) {
+        memset(&tasks[i], 0, sizeof(tasks[i]));
+        tasks[i].mtx = &mtx;
+        tasks[i].counter = &counter;
+        tasks[i].done = &done;
+        tasks[i].in_cs = &in_cs;
+        CHECK(keel_sl_sched_spawn_frame(sched, sl_mtx_task_init, &tasks[i], NULL) == 0);
+    }
+    /* Wait briefly so tasks queue into the FIFO admission domain. */
+    uint64_t wait_until = keel_monotonic_now_ns() + 20000000ULL;
+    while (keel_monotonic_now_ns() < wait_until) keel_wait_spin_yield();
+    /* None should have entered CS while mtx is held. */
+    CHECK(atomic_load_explicit(&done, memory_order_acquire) == 0);
+    keel_mutex_unlock(&mtx);
+
+    CHECK(keel_sl_sched_wait_idle(sched, keel_monotonic_now_ns() + 5000000000ULL) == 1);
+    CHECK(atomic_load_explicit(&done, memory_order_acquire) == N);
+    CHECK(atomic_load_explicit(&counter, memory_order_acquire) == N);
+    keel_sl_sched_destroy(sched);
+
+    /* 2. Writer starvation prevention: R0 holds, W1 queues, R2 arrives -> W1 enters before R2. */
+    keel_rwlock_t rw;
+    keel_rwlock_init(&rw);
+    CHECK(keel_rwlock_read_lock(&rw));
+    _Atomic int seq = 0;
+    _Atomic bool w_started = false, r_started = false;
+    rw_order_arg_t wa = {.rw = &rw, .seq = &seq, .started = &w_started, .my_order = -1};
+    rw_order_arg_t ra = {.rw = &rw, .seq = &seq, .started = &r_started, .my_order = -1};
+    pthread_t wt, rt;
+    CHECK(pthread_create(&wt, NULL, rw_writer_thread, &wa) == 0);
+    while (!atomic_load_explicit(&w_started, memory_order_acquire)) keel_wait_spin_yield();
+    wait_until = keel_monotonic_now_ns() + 15000000ULL;
+    while (keel_monotonic_now_ns() < wait_until) keel_wait_spin_yield();
+    /* While W1 is queued, a fast non-blocking reader MUST NOT bypass W1! */
+    CHECK(kova_slock_try_acquire(&rw, 1) == 0);
+    CHECK(pthread_create(&rt, NULL, rw_reader_thread, &ra) == 0);
+    while (!atomic_load_explicit(&r_started, memory_order_acquire)) keel_wait_spin_yield();
+    wait_until = keel_monotonic_now_ns() + 15000000ULL;
+    while (keel_monotonic_now_ns() < wait_until) keel_wait_spin_yield();
+    keel_rwlock_read_unlock(&rw);
+    pthread_join(wt, NULL);
+    pthread_join(rt, NULL);
+    CHECK(wa.my_order == 0 && ra.my_order == 1);
+
+    /* 3. Queued waiter wakes cleanly as poisoned when holder poisons & unlocks. */
+    keel_mutex_t pmtx;
+    keel_mutex_init(&pmtx);
+    CHECK(keel_mutex_lock(&pmtx));
+    _Atomic bool p_done = false, p_ok = false;
+    poison_waiter_arg_t pa = {.mtx = &pmtx, .done = &p_done, .poisoned_ok = &p_ok};
+    pthread_t pt;
+    CHECK(pthread_create(&pt, NULL, poison_waiter_thread, &pa) == 0);
+    wait_until = keel_monotonic_now_ns() + 15000000ULL;
+    while (keel_monotonic_now_ns() < wait_until) keel_wait_spin_yield();
+    keel_mutex_mark_poisoned(&pmtx);
+    keel_mutex_unlock(&pmtx);
+    pthread_join(pt, NULL);
+    CHECK(atomic_load_explicit(&p_done, memory_order_acquire));
+    CHECK(atomic_load_explicit(&p_ok, memory_order_acquire));
+
+    printf("  [OK] m5_bug8_fifo_queued_locks\n");
+}
+
 int main(void) {
     printf("test_vt_micro_m5:\n");
     test_m5_bug9_completion_latch_race();
     test_m5_bug7_preserve_poisoned_ownership();
+    test_m5_bug8_fifo_queued_locks();
     printf("ALL test_vt_micro_m5 PASS\n");
     return 0;
 }
