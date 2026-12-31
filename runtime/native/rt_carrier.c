@@ -717,11 +717,15 @@ static void notify_target(keel_wake_target_t* target, bool timeout) {
 
 keel_exec_rec_t* keel_task_current_exec(void) { return bound_rec; }
 
-uint64_t keel_exec_owner_id(keel_exec_rec_t* rec) {
+uint64_t keel_exec_next_owner_id(void) {
     static _Atomic uint64_t next_id = 1;
+    return atomic_fetch_add_explicit(&next_id, 1, memory_order_relaxed);
+}
+
+uint64_t keel_exec_owner_id(keel_exec_rec_t* rec) {
     uint64_t* id = rec ? &rec->envelope.task_id_gen : &current_task_envelope()->task_id_gen;
     /* Each task lease receives a fresh identity even when its record is reused. */
-    if (*id == 0) *id = atomic_fetch_add_explicit(&next_id, 1, memory_order_relaxed);
+    if (*id == 0) *id = keel_exec_next_owner_id();
     return *id;
 }
 

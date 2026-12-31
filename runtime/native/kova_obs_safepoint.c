@@ -1,7 +1,6 @@
 #include <kova/runtime/kova_obs_safepoint.h>
-#include <kova/runtime/kova_obs.h>
+#include "kova_obs_internal.h"
 
-extern uint64_t keel_monotonic_now_ns(void);
 extern void kova_obs_install(uintptr_t, uint32_t);
 extern bool kova_obs_ring_binding_live(void);
 
@@ -19,11 +18,14 @@ extern bool kova_obs_ring_binding_live(void);
 
 _Thread_local kova_exec_flags_t kova_exec_worker_flags;
 static _Thread_local bool kova_obs_bound;
+static _Thread_local kova_obs_budget_hook_t budget_hook;
+
+void kova_obs_set_budget_hook(kova_obs_budget_hook_t hook) { budget_hook = hook; }
 static _Thread_local kova_obs_probe_lease_t kova_obs_lease;
 static _Thread_local uint64_t kova_obs_window_start, kova_obs_window_count;
 
 KOVA_OBS_ENTRY uint64_t kova_obs_mono_ns(void) {
-    return keel_monotonic_now_ns();
+    return obs_now_ns(false);
 }
 
 static void kova_obs_disarm(void) {
@@ -35,7 +37,8 @@ static void kova_obs_disarm(void) {
 // A lease must never follow a worker across a rebind.
 void kova_obs_install_safepoint(uintptr_t cell, uint32_t elevated) {
     kova_obs_disarm();
-    kova_obs_bound = false;
+    budget_hook = NULL;
+    kova_obs_bound = cell != 0;
     kova_obs_install(cell, elevated);
 }
 
@@ -64,7 +67,7 @@ static bool kova_obs_live(uint64_t now, bool taken) {
         return false;
     if (!kova_obs_lease.lease_id)
         return false;
-    if (now < kova_obs_window_start || now >= kova_obs_lease.expires_mono_ns ||
+    if (!now || now < kova_obs_window_start || now >= kova_obs_lease.expires_mono_ns ||
         kova_obs_ring_is_frozen()) {
         // An exchange already consumed CONTROL on the cold path. Leave any
         // subsequent request, even a new CONTROL, for the next poll.
@@ -122,6 +125,7 @@ KOVA_OBS_ENTRY bool kova_obs_probe_try_capture(const kova_obs_record_t *s) {
             return false;
     }
     uint64_t fields = p->allowed_field_mask;
+    if (budget_hook && !budget_hook(p->lease_id, sizeof(*s))) return false;
     kova_obs_emit(KOVA_OBS_EV_PROBE_HIT, 0, fields & KOVA_OBS_FIELD_TASK ? s->task_id : 0, s->loc_id,
                        fields & KOVA_OBS_FIELD_ARG0 ? s->arg0 : 0, fields & KOVA_OBS_FIELD_ARG1 ? s->arg1 : 0);
     ++kova_obs_window_count;
@@ -137,8 +141,9 @@ __attribute__((cold, noinline))
 void kova_obs_safepoint_slow_path(void) {
     kova_exec_flags_t *f = kova_exec_current_flags();
     uint64_t bits = kova_exec_take(f);
-    if (bits & KOVA_EXEC_OBS_FLUSH)
-        kova_obs_ring_freeze(KOVA_EXEC_OBS_FLUSH, 0, NULL);
+    if ((bits & KOVA_EXEC_OBS_FLUSH) && !obs_pending())
+        (void)kova_obs_request_capture(KOVA_EXEC_OBS_FLUSH, 0, NULL);
+    kova_obs_rotate_if_requested();
     uint64_t remaining = bits & ~(KOVA_EXEC_OBS_CONTROL | KOVA_EXEC_OBS_FLUSH);
     if (kova_obs_live(kova_obs_mono_ns(), true))
         remaining |= KOVA_EXEC_OBS_CONTROL;

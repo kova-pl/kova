@@ -26,10 +26,26 @@ fn slot(ring: DequeStorage, index: u64) -> usize {
     return ring.slots.wrapping_add(offset)
 }
 
+@no_alloc
+@no_suspend
+extern "C" fn kova_sched_observe_admission(task: usize, queue: u64, depth: u64)
+
+@export("kova_sched_deque_admit")
+fn deque_admit(deque_ptr: *mut void, task: usize, queue: u64) -> bool {
+    return push(deque_ptr, task, queue)
+}
+
 @export("kova_sched_deque_push")
 @no_alloc
 @no_suspend
 fn deque_push(deque_ptr: *mut void, task: usize) -> bool {
+    return push(deque_ptr, task, 0)
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn push(deque_ptr: *mut void, task: usize, queue: u64) -> bool {
     let deque = builtin.addr(deque_ptr)
     let ring = storage(deque)
     let bottom_addr = deque.wrapping_add(BOTTOM_OFFSET)
@@ -37,6 +53,10 @@ fn deque_push(deque_ptr: *mut void, task: usize) -> bool {
     let top = atomic_load_u64(deque, .Acquire)
     if bottom.wrapping_sub(top) > ring.mask { return false }
     atomic_store_usize(slot(ring, bottom), task, .Relaxed)
+    if queue != 0 {
+        let depth = bottom.wrapping_sub(atomic_load_u64(deque, .Acquire)).wrapping_add(1)
+        unsafe { kova_sched_observe_admission(task, queue, depth) }
+    }
     atomic_store_u64(bottom_addr, bottom.wrapping_add(1), .Release)
     return true
 }

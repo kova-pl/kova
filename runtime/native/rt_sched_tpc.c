@@ -1,6 +1,7 @@
 // verify_cmd: cc -std=c11 -Wall -Wextra -Iruntime/abi/include -Iruntime/native -Iruntime/obs -c runtime/native/rt_sched_tpc.c -o /tmp/c2_tpc.o && python3 -B -m py_compile tests/g11/1d/run_diff_matrix.py && python3 -B scripts/check_cpp_loc_guard.py --enforce --limit 15466 && git diff --check
 #include "rt_sched_tpc.h"
 #include "rt_sched_precise.h"
+#include "obs_runtime_hooks.h"
 #include "kova/runtime/rt_conc.h"
 #include <stdlib.h>
 
@@ -21,16 +22,19 @@ typedef struct {
 typedef struct {
     atomic_bool ready;
     message_t message;
+    uint64_t sender;
 } slot_t;
 
 typedef struct {
     slot_t* slots;
+    uint64_t incarnation;
     uint32_t capacity;
     _Atomic uint64_t head, tail;
 } ring_t;
 
 struct keel_sched_tpc {
     ring_t lanes[KOVA_TPC_LANES];
+    uint64_t incarnation;
     uint32_t capacity, rotation;
     _Atomic uint32_t ordinary;
     _Atomic uint64_t publishers, epoch;
@@ -109,6 +113,7 @@ static bool mailbox_init(keel_sched_tpc_t* s, uint32_t capacity) {
         atomic_init(&ring->tail, 0);
     }
     s->capacity = capacity;
+    s->incarnation = obs_next_incarnation();
     atomic_init(&s->ordinary, 0);
     atomic_init(&s->epoch, 0);
     atomic_init(&s->publishers, 0);
@@ -119,6 +124,20 @@ static bool mailbox_init(keel_sched_tpc_t* s, uint32_t capacity) {
 
 bool kova_tpc_waiting(keel_sched_tpc_t* s) {
     return s && atomic_load(&s->waiting);
+}
+
+static void mailbox_edge(keel_sched_tpc_t* s, bool receive, uint64_t head, uint64_t tail,
+                         uint64_t ticket, uint64_t peer, uint16_t outcome) {
+    if (!kova_obs_active()) return;
+    const keel_task_envelope_64b_t* e = keel_obs_task_envelope_current();
+    obs_identity_v3_t id = obs_task_identity(e ? e->task_id_gen : 0, e);
+    obs_extension_v3_t ext = {.resource_id=s->incarnation, .resource_incarnation=s->incarnation,
+        .op_ticket=ticket, .aux=ticket, .detail=outcome, .flags=OBS_RESOURCE | OBS_TICKET,
+        .peer_task_id64=peer, .peer_incarnation=peer};
+    if (peer) ext.flags |= OBS_PEER;
+    if (receive) ext.flags |= OBS_TERMINAL | (outcome ? OBS_CANCELLED : OBS_WIN);
+    if (outcome == 2) ext.flags = OBS_RESOURCE | OBS_TERMINAL | OBS_CANCELLED;
+    obs_edge(OBS_TPC + receive, &id, head, tail, ext);
 }
 
 static void wake_owner(keel_sched_tpc_t* s) {
@@ -176,6 +195,9 @@ static int32_t publish(keel_sched_tpc_t* s, uint32_t lane, message_t message) {
 #endif
                 slot_t* slot = &ring->slots[ticket % ring->capacity];
                 slot->message = message;
+                const keel_task_envelope_64b_t* e = kova_obs_active() ? keel_obs_task_envelope_current() : NULL;
+                slot->sender = e ? e->task_id_gen : 0;
+                mailbox_edge(s, false, head, ticket + 1, ticket, 0, 0);
                 atomic_store_explicit(&slot->ready, true, memory_order_release);
                 published(s);
                 status = KOVA_TPC_ACCEPTED;
@@ -183,6 +205,10 @@ static int32_t publish(keel_sched_tpc_t* s, uint32_t lane, message_t message) {
             }
             if (ordinary && status != KOVA_TPC_ACCEPTED) atomic_fetch_sub(&s->ordinary, 1);
         }
+    }
+    if (status != KOVA_TPC_ACCEPTED) {
+        ring_t* r = &s->lanes[lane];
+        mailbox_edge(s, false, atomic_load(&r->head), atomic_load(&r->tail), 0, 0, 2);
     }
     atomic_fetch_sub(&s->publishers, 1);
     return status;
@@ -249,10 +275,12 @@ static void receive(keel_sched_tpc_t* s, bool urgent) {
         missed = 0;
         --limit;
         message_t m = slot->message;
+        uint64_t sender = slot->sender;
         atomic_store(&slot->ready, false);
         atomic_store(&ring->head, head + 1);
         if (lane >= KOVA_TPC_NORMAL) atomic_fetch_sub(&s->ordinary, 1);
         bool cancel = m.discard && s->group && atomic_load(&s->group->cancel);
+        mailbox_edge(s, true, head, atomic_load(&ring->tail), head, sender, cancel ? 1 : 0);
         (cancel ? m.discard : m.run)(m.payload);
         if (turn_now() >= end) break;
     }

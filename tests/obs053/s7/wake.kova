@@ -1,0 +1,41 @@
+// Registered worker. Only numeric decisions cross the process boundary.
+package main
+import std.testing.replay_sut.{WakeReplayAdapter, ReplaySutAdapter, ReplayInput, ReplayStep, INIT_STATE, APPLY_WAKE}
+import std.testing.sim.{SimUniverse, DecisionLog, STEP_TASK}
+import std.time.{Duration}
+import std.text.{parse_u64}
+import std.os.{args}
+
+fn main() -> i64 {
+    let argv = args()
+    let a = argv.as_slice()
+    if a.len() < 10 || a.len() > 518 || a.len() % 2 != 0 { return 2 }
+    let seed = parse_u64(a[1]) ?? { return 2 }
+    let clock = parse_u64(a[2]) ?? { return 2 }
+    let subject = parse_u64(a[3]) ?? { return 2 }
+    let op = builtin.lossy_to[u32](parse_u64(a[4]) ?? { return 2 })
+    let state = parse_u64(a[5]) ?? { return 2 }
+    let payload = [builtin.lossy_to[u8](state)]
+    let sim = SimUniverse.new(seed, Duration.zero())
+    let log = DecisionLog.new()
+    let mut worker = WakeReplayAdapter {}
+    worker.reset(ReplayInput { seed: seed, clock_start_ns: clock, subject: subject,
+        operation_id: op, payload: payload[0..1] }) catch { return 4 }
+    let mut i: i64 = 6
+    while i < a.len() {
+        let at = parse_u64(a[i]) ?? { return 2 }
+        let ticket = parse_u64(a[i + 1]) ?? { return 2 }
+        let kind = if i == 6 { INIT_STATE } else { APPLY_WAKE }
+        let value: u64 = if i == 6 { state } else { 0 }
+        let n: i64 = if i == 6 { 1 } else { 0 }
+        if !log.push(STEP_TASK, subject, (builtin.to[u64](kind) << 32) | value) { return 4 }
+        let result = worker.apply(ReplayStep { seq: builtin.lossy_to[u64](log.len()), at_ns: at,
+            subject: subject, value: value, ticket: ticket, operation_id: op,
+            payload_offset: 0, payload_length: builtin.lossy_to[u32](n), kind: kind, flags: 0 },
+            payload[0..n]) catch { return 6 }
+        if i != 6 { println(f"{result.state_after}") }
+        i += 2
+    }
+    worker.finish() catch { return 6 }
+    return 0
+}

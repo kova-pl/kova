@@ -40,6 +40,13 @@ static int count_recorder_trylock(pthread_mutex_t* mutex) {
 #define pthread_mutex_trylock count_recorder_trylock
 #undef atomic_flag_test_and_set_explicit
 #define atomic_flag_test_and_set_explicit observe_fatal_guard
+static atomic_bool stop_copy, copying;
+static void pause_copy(void) {
+    if (!stop_copy) return;
+    copying = true;
+    while (stop_copy) sched_yield();
+}
+#define KEEL_FLIGHT_TEST_EDGE_COPY pause_copy
 #include "../../native/flight_recorder.inc"
 #undef pthread_mutex_trylock
 #undef atomic_flag_test_and_set_explicit
@@ -181,6 +188,12 @@ static void test_edge_removal_during_fatal(keel_obs_shm_header_t* mapping) {
             keel_obs_flight_comutex(&locks[0], 3, KEEL_FLIGHT_MUTEX_WAIT);
             keel_obs_flight_comutex(&locks[1], 4, KEEL_FLIGHT_MUTEX_ACQUIRE);
             keel_obs_flight_comutex(&locks[1], 5, KEEL_FLIGHT_MUTEX_WAIT);
+            flight_collect_edges();
+            assert(mapping->lock_edge_count == 0);
+            keel_obs_flight_comutex(&locks[0], 2, KEEL_FLIGHT_MUTEX_PARK);
+            keel_obs_flight_comutex(&locks[0], 3, KEEL_FLIGHT_MUTEX_PARK);
+            keel_obs_flight_comutex(&locks[1], 5, KEEL_FLIGHT_MUTEX_PARK);
+            flight_collect_edges();
             assert(mapping->lock_edge_count == 3);
 
             assert(!observe_fatal_guard(guards[guard], memory_order_acquire));
@@ -188,14 +201,11 @@ static void test_edge_removal_during_fatal(keel_obs_shm_header_t* mapping) {
             edge_removal_t removal = {.lock = &locks[0], .action = actions[action]};
             pthread_t remover;
             assert(pthread_create(&remover, NULL, remove_mutex_edges, &removal) == 0);
-            // Wait until removal actually attempts the held fatal guard. The
-            // old best-effort path drops the update after this failed attempt.
-            for (unsigned i = 0; i < 1000 && !atomic_load_explicit(&fatal_guard_contended, memory_order_acquire); ++i)
-                usleep(1000);
-            assert(atomic_load_explicit(&fatal_guard_contended, memory_order_acquire));
+            assert(pthread_join(remover, NULL) == 0);
+            assert(!atomic_load(&fatal_guard_contended));
             flight_publish_fatal(mapping, (keel_obs_shm_fatal_v1_t){.site_id = 97});
             atomic_flag_clear_explicit(guards[guard], memory_order_release);
-            assert(pthread_join(remover, NULL) == 0);
+            flight_collect_edges();
 
             assert(mapping->lock_edge_count == (action == 0 ? 2u : 1u));
             bool other_waiter = false;
@@ -210,9 +220,142 @@ static void test_edge_removal_during_fatal(keel_obs_shm_header_t* mapping) {
             assert(!(atomic_load_explicit(&mapping->seqlock, memory_order_acquire) & 1u));
             keel_obs_flight_comutex(&locks[0], 1, KEEL_FLIGHT_MUTEX_RELEASE);
             keel_obs_flight_comutex(&locks[1], 4, KEEL_FLIGHT_MUTEX_RELEASE);
+            flight_collect_edges();
             assert(mapping->lock_edge_count == 0);
         }
     }
+}
+
+static void test_bounded_owners(keel_obs_shm_header_t* mapping) {
+    _Alignas(8) unsigned char locks[8] = {0};
+    flight_registry_t* r = atomic_load(&process_flight_writer)->registry;
+    assert(r && r->version == 2);
+    uint64_t before = r->lock_tracking_overflow;
+    for (unsigned i = 0; i < 5; ++i)
+        keel_obs_flight_comutex(locks+i, 10+i, KEEL_FLIGHT_MUTEX_ACQUIRE);
+    assert(r->lock_tracking_overflow == before + 1);
+    obs_lock_cell_t* first = NULL;
+    unsigned held = 0;
+    for (size_t i = 0; i < sizeof(r->cells) / sizeof(r->cells[0]); ++i) {
+        obs_lock_cell_t* c = r->cells+i;
+        if (c->state != OBS_LOCK_HELD) continue;
+        assert(c->owner_task >= 10 && c->owner_task < 14);
+        if (c->owner_task == 10) first = c;
+        ++held;
+    }
+    assert(first && held == 4);
+    obs_lock_lifecycle_t observed;
+    ++first->version;
+    assert(!flight_held(first, (uintptr_t)locks, &observed));
+    ++first->version;
+    flight_collect_edges();
+    first->hold_site = 789;
+    assert(flight_held(first, (uintptr_t)locks, &observed));
+    assert(observed.site_id == 789 && observed.observed_owner == 10);
+    flight_track(r, (uintptr_t)locks, 50, KEEL_FLIGHT_MUTEX_WAIT, 123, 0, 10);
+    keel_obs_flight_comutex(locks, 50, KEEL_FLIGHT_MUTEX_PARK);
+    flight_collect_edges();
+    assert(mapping->lock_edge_count == 1 && mapping->lock_edges[0].hold_site_id == 789 &&
+           mapping->lock_edges[0].wait_site_id == 123);
+    keel_obs_flight_comutex(locks, 50, KEEL_FLIGHT_MUTEX_RETIRE);
+    uint64_t previous = first->resource_gen;
+    for (unsigned i = 0; i < 4; ++i)
+        keel_obs_flight_comutex(locks+i, 10+i, KEEL_FLIGHT_MUTEX_RELEASE);
+    flight_collect_edges();
+
+    // Keep the waiter parked across address reuse. Even the same owner and
+    // hold number must not make an old wait refer to the new lock.
+    keel_obs_flight_comutex(locks, 0, KEEL_FLIGHT_MUTEX_INIT);
+    keel_obs_flight_comutex(locks, 10, KEEL_FLIGHT_MUTEX_ACQUIRE);
+    keel_obs_flight_comutex(locks, 11, KEEL_FLIGHT_MUTEX_WAIT);
+    keel_obs_flight_comutex(locks, 11, KEEL_FLIGHT_MUTEX_PARK);
+    flight_collect_edges();
+    assert(mapping->lock_edge_count == 1 && first->hold_gen == 1);
+    assert(first->resource_gen != previous);
+    previous = first->resource_gen;
+    keel_obs_flight_comutex(locks, 10, KEEL_FLIGHT_MUTEX_RELEASE);
+    keel_obs_flight_comutex(locks, 0, KEEL_FLIGHT_MUTEX_INIT);
+    keel_obs_flight_comutex(locks, 10, KEEL_FLIGHT_MUTEX_ACQUIRE);
+    flight_collect_edges();
+    assert(first->resource_gen != previous && first->hold_gen == 1);
+    assert(r->waits[11] && !mapping->lock_edge_count);
+    previous = first->resource_gen;
+    keel_obs_flight_comutex(locks, 11, KEEL_FLIGHT_MUTEX_RETIRE);
+    keel_obs_flight_comutex(locks, 10, KEEL_FLIGHT_MUTEX_RELEASE);
+
+    // Neither a stopped collector nor a publisher interrupted on its fatal
+    // guard can participate in an application lock's progress.
+    assert(!observe_fatal_guard(&flight_fatal_busy, memory_order_acquire));
+    for (unsigned i = 0; i < 1000000; ++i) {
+        keel_obs_flight_comutex(locks, 0, KEEL_FLIGHT_MUTEX_INIT);
+        keel_obs_flight_comutex(locks, 10, KEEL_FLIGHT_MUTEX_ACQUIRE);
+        assert(flight_held(first, (uintptr_t)locks, &observed));
+        assert(observed.resource_gen != previous && observed.hold_gen == 1);
+        previous = observed.resource_gen;
+        if (!(i % 256)) {
+            keel_obs_flight_comutex(locks, 11, KEEL_FLIGHT_MUTEX_WAIT);
+            keel_obs_flight_comutex(locks, 11, KEEL_FLIGHT_MUTEX_PARK);
+            keel_obs_flight_comutex(locks, 11, KEEL_FLIGHT_MUTEX_RETIRE);
+            assert(!r->waits[11]);
+        }
+        keel_obs_flight_comutex(locks, 10, KEEL_FLIGHT_MUTEX_RELEASE);
+        assert(first->state == OBS_LOCK_FREE);
+    }
+    atomic_flag_clear_explicit(&flight_fatal_busy, memory_order_release);
+    assert(r->lock_tracking_overflow > before + 1);
+    flight_collect_edges();
+    assert(!mapping->lock_edge_count);
+}
+
+static void* project(void* unused) {
+    (void)unused;
+    flight_collect_edges();
+    return NULL;
+}
+
+static void test_fatal_during_projection(keel_obs_shm_header_t* mapping) {
+    mapping->fatal_packet.valid = 0;
+    stop_copy = true;
+    pthread_t watcher;
+    assert(!pthread_create(&watcher, NULL, project, NULL));
+    while (!copying) sched_yield();
+    assert(mapping->edge_sequence & 1);
+    flight_record_process_fatal(KEEL_OBS_TRAP_SIGABRT, 777);
+    keel_obs_shm_fatal_v1_t fatal;
+    assert(keel_flight_read_fatal(mapping, &fatal) && fatal.valid && fatal.task_id_gen == 777);
+    stop_copy = false;
+    assert(!pthread_join(watcher, NULL));
+    assert(!(mapping->edge_sequence & 1));
+}
+
+static void* short_producer(void* lock) {
+    keel_obs_flight_comutex(lock, 71, KEEL_FLIGHT_MUTEX_WAIT);
+    keel_obs_flight_comutex(lock, 71, KEEL_FLIGHT_MUTEX_PARK);
+    return NULL;
+}
+
+static void test_producer_reuse(keel_obs_shm_header_t* mapping) {
+    flight_registry_t* r = atomic_load(&process_flight_writer)->registry;
+    uint64_t before = r->lock_tracking_overflow;
+    int lock = 0;
+    keel_obs_flight_comutex(&lock, 70, KEEL_FLIGHT_MUTEX_ACQUIRE);
+    for (unsigned i = 0; i < r->capacity + 32; ++i) {
+        pthread_t t;
+        assert(!pthread_create(&t, NULL, short_producer, &lock));
+        assert(!pthread_join(t, NULL));
+    }
+    assert(r->lock_tracking_overflow == before);
+    flight_collect_edges();
+    assert(mapping->lock_edge_count == 1 && mapping->lock_edges[0].waiter_task_id_gen == 71);
+    // Overflow the main producer. The exited producer's live edge survives.
+    for (unsigned i = 0; i < 300; ++i)
+        keel_obs_flight_comutex(&lock, 72, KEEL_FLIGHT_MUTEX_WAIT);
+    assert(r->lock_tracking_overflow > before);
+    flight_collect_edges();
+    assert(mapping->lock_edge_count == 1 && mapping->lock_edges[0].waiter_task_id_gen == 71);
+    keel_obs_flight_comutex(&lock, 70, KEEL_FLIGHT_MUTEX_RELEASE);
+    flight_collect_edges();
+    assert(!mapping->lock_edge_count);
 }
 
 static void test_process_recorder(const char* dir, const char* path) {
@@ -224,6 +367,9 @@ static void test_process_recorder(const char* dir, const char* path) {
     assert(fd >= 0);
     test_fatal_during_secondary_close(mapping);
     test_edge_removal_during_fatal(mapping);
+    test_producer_reuse(mapping);
+    test_bounded_owners(mapping);
+    test_fatal_during_projection(mapping);
     flight_start_watchdog(mapping);
     const int wake = flight_watchdog_wake;
     assert(wake >= 0);

@@ -1,0 +1,340 @@
+package kova_stage1
+
+import rt.sync.os_mutex.{keel_os_mutex_create, keel_os_mutex_delete, keel_os_mutex_lock, keel_os_mutex_unlock, keel_os_cond_create}
+import std.internal.allocation.{free}
+import std.mem.{__alloc_state, __free_state, ArenaMgr, ByteSize}
+import runtime_abi
+pub struct ObsdPoolLimits {
+    pub sessions: u32, pub handshakes: u32,
+    pub interactive_workers: u32, pub capture_workers: u32, pub bulk_workers: u32,
+    pub discovery_workers: u32, pub audit_entries: u32,
+    pub session_bytes: u64, pub total_bytes: u64,
+}
+pub struct SessionToken { pub slot: u32, pub generation: u32, }
+
+pub fn obsd_pool_defaults() -> ObsdPoolLimits {
+    return ObsdPoolLimits { sessions: 64, handshakes: OBSD_MAX_HANDSHAKES, interactive_workers: 8,
+        capture_workers: 4, bulk_workers: 2, discovery_workers: 8, audit_entries: 1024,
+        session_bytes: 1048576, total_bytes: 536870912 }
+}
+
+const OBSD_SESSION_WORKERS: i64 = 16
+const OBSD_MAX_HANDSHAKES: u32 = 8
+const OBSD_MAIN_BYTES: u64 = 16777216
+const OBSD_WORK_BYTES: u64 = 8388608
+const OBSD_DISCOVERY_BYTES: u64 = 1048576
+
+// Reserve full arenas even for idle slots. Framing scratch is active on at
+// most sixteen slots and queued requests use only 64 KiB of each reservation.
+// The fixed allowance covers the audit ring, writer, manifests and lane data.
+// Leave the index service its entire allowance even without an open index.
+fn obsd_pool_fits(limits: ObsdPoolLimits) -> bool {
+    if limits.sessions != 64 || limits.audit_entries != 1024 ||
+        limits.handshakes == 0 || limits.handshakes > OBSD_MAX_HANDSHAKES ||
+        limits.session_bytes != 1048576 || limits.capture_workers < 2 { return false }
+    let workers = builtin.to[u64](limits.interactive_workers) + builtin.to[u64](limits.capture_workers) +
+        builtin.to[u64](limits.bulk_workers)
+    let reserved = OBSD_MAIN_BYTES + 16777216 + 268435456 +
+        builtin.to[u64](limits.sessions) * limits.session_bytes +
+        workers * OBSD_WORK_BYTES + builtin.to[u64](limits.discovery_workers) * OBSD_DISCOVERY_BYTES
+    return reserved <= limits.total_bytes && reserved <= 536870912
+}
+
+// Blocking TLS, UDS and file operations need independent native carriers.
+// No worker retains a pointer into the scratch arena of another worker.
+extern "C" fn keel_os_thread_start(thread: *mut usize, entry: extern "C" fn(i64), context: i64) -> bool
+extern "C" fn keel_os_thread_join(thread: usize)
+extern "C" fn keel_os_cond_wait(cond: *mut void, gate: *mut void, deadline: u64) -> bool
+extern "C" fn keel_os_cond_signal(cond: *mut void)
+extern "C" fn keel_os_cond_broadcast(cond: *mut void)
+extern "C" fn keel_os_cond_destroy(cond: *mut void)
+
+fn obsd_now() -> u64 { return builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) }
+struct ObsdMonitor { gate: *mut void, ready: *mut void, }
+fn obsd_monitor() -> ObsdMonitor {
+    let gate = keel_os_mutex_create()
+    let ready = keel_os_cond_create()
+    assert_msg(builtin.addr(gate) != 0 && builtin.addr(ready) != 0, "obsd monitor allocation")
+    return ObsdMonitor { gate: gate, ready: ready }
+}
+impl ObsdMonitor {
+    fn lock(self) { unsafe { keel_os_mutex_lock(self.gate) } }
+    fn unlock(self) { unsafe { keel_os_mutex_unlock(self.gate) } }
+    fn wait(self, until: u64) { let _ = unsafe { keel_os_cond_wait(self.ready, self.gate, until) } }
+    fn wake(self) { unsafe { keel_os_cond_broadcast(self.ready) } }
+    fn destroy(self) {
+        unsafe { keel_os_cond_destroy(self.ready); free(builtin.lossy_to[i64](builtin.addr(self.ready))) }
+        keel_os_mutex_delete(self.gate)
+    }
+}
+
+struct ObsdCursor { head: i64, count: i64, stopping: bool, }
+struct ObsdLane {
+    monitor: ObsdMonitor, cursor: i64, capacity: i64, threads: i64, workers: i64,
+    context: i64, run: fn(i64, SessionToken, bool), scratch: u64,
+}
+fn obsd_lane_worker(address: i64) {
+    let lane = unsafe { ptr_load[ObsdLane](address, 0) }
+    while true {
+        lane.monitor.lock()
+        let mut state = unsafe { ptr_load[ObsdCursor](lane.cursor, 0) }
+        while state.count == 0 && !state.stopping {
+            lane.monitor.wait(0)
+            state = unsafe { ptr_load[ObsdCursor](lane.cursor, 0) }
+        }
+        if state.count == 0 { lane.monitor.unlock(); return }
+        let token = unsafe { ptr_load[SessionToken](lane.cursor + builtin.size_of[ObsdCursor](), state.head) }
+        state.head = (state.head + 1) % lane.capacity
+        state.count -= 1
+        unsafe { ptr_store[ObsdCursor](lane.cursor, 0, state) }
+        lane.monitor.unlock()
+        let arena = ArenaMgr.create(ByteSize.b(lane.scratch))
+        with (mem: arena) { (lane.run)(lane.context, token, state.stopping) }
+        arena.destroy()
+    }
+}
+fn obsd_lane(workers: i64, capacity: i64, context: i64, scratch: u64, run: fn(i64, SessionToken, bool)) -> i64 {
+    let address = __alloc_state(builtin.size_of[ObsdLane]())
+    let cursor = __alloc_state(builtin.size_of[ObsdCursor]() + capacity * builtin.size_of[SessionToken]())
+    let threads = __alloc_state(workers * builtin.size_of[usize]())
+    assert_msg(address != 0 && cursor != 0 && threads != 0, "obsd lane allocation")
+    unsafe {
+        ptr_store[ObsdCursor](cursor, 0, ObsdCursor { head: 0, count: 0, stopping: false })
+        ptr_store[ObsdLane](address, 0, ObsdLane { monitor: obsd_monitor(), cursor: cursor, capacity: capacity,
+            threads: threads, workers: workers, context: context, run: run, scratch: scratch })
+    }
+    let entry: extern "C" fn(i64) = |arg: i64| { obsd_lane_worker(arg) }
+    for i in 0..workers {
+        let mut thread: usize = 0
+        if !unsafe { keel_os_thread_start(builtin.stack_addr(thread), entry, address) } {
+            obsd_lane_join(address, i)
+            return 0
+        }
+        unsafe { ptr_store[usize](threads, i, thread) }
+    }
+    return address
+}
+fn obsd_submit(address: i64, token: SessionToken) -> bool {
+    if address == 0 { return false }
+    let lane = unsafe { ptr_load[ObsdLane](address, 0) }
+    lane.monitor.lock(); defer lane.monitor.unlock()
+    let mut state = unsafe { ptr_load[ObsdCursor](lane.cursor, 0) }
+    if state.stopping || state.count == lane.capacity { return false }
+    unsafe {
+        ptr_store[SessionToken](lane.cursor + builtin.size_of[ObsdCursor](), (state.head + state.count) % lane.capacity, token)
+        state.count += 1
+        ptr_store[ObsdCursor](lane.cursor, 0, state)
+        keel_os_cond_signal(lane.monitor.ready)
+    }
+    return true
+}
+// Stop producers before joining consumers. Workers dispose of queued jobs
+// using the same ownership path as normal completion.
+fn obsd_lane_join(address: i64, started: i64) {
+    if address == 0 { return }
+    let lane = unsafe { ptr_load[ObsdLane](address, 0) }
+    lane.monitor.lock()
+    let mut state = unsafe { ptr_load[ObsdCursor](lane.cursor, 0) }
+    state.stopping = true
+    unsafe { ptr_store[ObsdCursor](lane.cursor, 0, state) }
+    lane.monitor.wake(); lane.monitor.unlock()
+    let count = if started < 0 { lane.workers } else { started }
+    for i in 0..count { unsafe { keel_os_thread_join(ptr_load[usize](lane.threads, i)) } }
+    lane.monitor.destroy()
+    __free_state(lane.threads); __free_state(lane.cursor); __free_state(address)
+}
+
+// Keep incomplete records on the acceptor until the greeting deadline.
+// Peek without consuming the bytes that TLS needs for authentication.
+extern "C" fn kova_tcp_step_recv(fd: i64, data: usize, length: i32, peek: bool) -> i64
+struct ObsdGreeting { token: SessionToken, stream: i64, deadline: u64, }
+struct ObsdGreetings { entries: [64]ObsdGreeting, count: i64, }
+fn obsd_greetings() -> ObsdGreetings {
+    let empty = ObsdGreeting { token: SessionToken { slot: 0, generation: 0 }, stream: -1, deadline: 0 }
+    return ObsdGreetings { entries: [empty; 64], count: 0 }
+}
+impl ObsdGreetings {
+    fn add(mut self, token: SessionToken, stream: i64) {
+        self.entries[self.count] = ObsdGreeting { token: token, stream: stream, deadline: obsd_now() + 1000000000 }
+        self.count += 1
+    }
+    fn dispatch(mut self, sessions: ObsdSessions, lane: i64) {
+        let now = obsd_now()
+        // One TLSPlaintext header and at most 2^14 bytes, shared across peers.
+        let mut record: [16389]u8 = [0; 16389]
+        let mut kept = 0
+        for i in 0..self.count {
+            let pending = self.entries[i]
+            let active = lane != 0 && now < pending.deadline
+            // On expiry drain the partial record to avoid resetting the peer.
+            let n = unsafe { kova_tcp_step_recv(pending.stream, builtin.addr(builtin.stack_addr(record)), 16389, active) }
+            if active {
+                // Retry interrupted and would-block reads. EOF and fatal
+                // errors release the slot immediately.
+                let mut pending_data = n == -2 || n == -3 || (n > 0 && n < 5)
+                if n >= 5 {
+                    let length = builtin.to[i64](record[3]) * 256 + builtin.to[i64](record[4])
+                    if record[0] == 22 && length > 0 && length <= 16384 {
+                        pending_data = n < 5 + length
+                        // Keep excess complete records here, never on workers
+                        // waiting for a handshake permit.
+                        if !pending_data {
+                            if sessions.begin_handshake() {
+                                if obsd_submit(lane, pending.token) { continue }
+                                sessions.end_handshake()
+                            } else { pending_data = true }
+                        }
+                    }
+                }
+                if pending_data {
+                    self.entries[kept] = pending
+                    kept += 1
+                    continue
+                }
+            }
+            unsafe { keel_tcp_close(pending.stream) }
+            sessions.release(pending.token)
+        }
+        self.count = kept
+    }
+}
+
+struct ObsdSlot { generation: u32, stream: i64, expires: u64, }
+struct ObsdSessions { monitor: ObsdMonitor, slots: i64, count: i64, active: i64, handshake_limit: u32, }
+fn obsd_sessions(count: i64, handshake_limit: u32) -> ObsdSessions {
+    let slots = __alloc_state(count * builtin.size_of[ObsdSlot]())
+    assert_msg(slots != 0, "obsd session slots")
+    for i in 0..count { unsafe { ptr_store[ObsdSlot](slots, i, ObsdSlot { generation: 0, stream: -1, expires: 0 }) } }
+    let active = __alloc_state(builtin.size_of[u32]())
+    assert_msg(active != 0, "obsd handshake counter")
+    unsafe { ptr_store[u32](active, 0, 0) }
+    return ObsdSessions { monitor: obsd_monitor(), slots: slots, count: count,
+        active: active, handshake_limit: handshake_limit }
+}
+impl ObsdSessions {
+    fn begin_handshake(self) -> bool {
+        self.monitor.lock(); defer self.monitor.unlock()
+        let count = unsafe { ptr_load[u32](self.active, 0) }
+        if count >= self.handshake_limit { return false }
+        unsafe { ptr_store[u32](self.active, 0, count + 1) }
+        return true
+    }
+    fn end_handshake(self) {
+        self.monitor.lock(); defer self.monitor.unlock()
+        let count = unsafe { ptr_load[u32](self.active, 0) }
+        assert_msg(count > 0, "unowned handshake permit")
+        unsafe { ptr_store[u32](self.active, 0, count - 1) }
+    }
+    fn claim(self, stream: i64) -> Option[SessionToken] {
+        self.monitor.lock(); defer self.monitor.unlock()
+        for i in 0..self.count {
+            let mut slot = unsafe { ptr_load[ObsdSlot](self.slots, i) }
+            if slot.stream != -1 { continue }
+            slot.generation = slot.generation.wrapping_add(1)
+            slot.stream = stream
+            slot.expires = obsd_now() + 5000000000
+            unsafe { ptr_store[ObsdSlot](self.slots, i, slot) }
+            return Some(SessionToken { slot: builtin.lossy_to[u32](i), generation: slot.generation })
+        }
+        return None
+    }
+    fn lookup(self, token: SessionToken) -> Option[ObsdSlot] {
+        self.monitor.lock(); defer self.monitor.unlock()
+        let i = builtin.to[i64](token.slot)
+        if i >= self.count { return None }
+        let slot = unsafe { ptr_load[ObsdSlot](self.slots, i) }
+        if slot.stream == -1 || slot.generation != token.generation { return None }
+        return Some(slot)
+    }
+    fn release(self, token: SessionToken) {
+        self.monitor.lock(); defer self.monitor.unlock()
+        let i = builtin.to[i64](token.slot)
+        if i >= self.count { return }
+        let mut slot = unsafe { ptr_load[ObsdSlot](self.slots, i) }
+        if slot.generation != token.generation { return }
+        slot.stream = -1
+        unsafe { ptr_store[ObsdSlot](self.slots, i, slot) }
+    }
+    fn destroy(self) {
+        for i in 0..self.count { assert_msg(unsafe { ptr_load[ObsdSlot](self.slots, i) }.stream == -1, "owned session at shutdown") }
+        assert_msg(unsafe { ptr_load[u32](self.active, 0) } == 0, "active handshake at shutdown")
+        self.monitor.destroy(); __free_state(self.active); __free_state(self.slots)
+    }
+}
+
+pub struct RequestBudget {
+    pub deadline_ns: u64, pub max_response_bytes: u32, pub remaining_pages: u32,
+    pub remaining_targets: u32, pub request_class: u8,
+}
+const OBS_INTERACTIVE: u8 = 0
+const OBS_CAPTURE: u8 = 1
+const OBS_BULK: u8 = 2
+const OBS_CONTROL: u8 = 3
+
+// Only these small descriptors cross workers. Each payload has one fixed
+// 64 KiB slot. CN is read again from the authenticated handle on the receiver.
+struct ObsdRequest { handle: i64, opcode: i64, flags: u32, id: u64, status: i64, length: i64, budget: RequestBudget, }
+struct ObsdRoutes {
+    interactive: i64, capture: i64, bulk: i64, control: i64, requests: i64, payloads: i64,
+}
+impl ObsdRoutes {
+    fn lane(self, kind: u8) -> i64 {
+        if kind == OBS_CAPTURE { return self.capture }
+        if kind == OBS_BULK { return self.bulk }
+        if kind == OBS_CONTROL { return self.control }
+        return self.interactive
+    }
+    fn destroy(self) {
+        obsd_lane_join(self.control, -1)
+        obsd_lane_join(self.capture, -1)
+        obsd_lane_join(self.bulk, -1)
+        obsd_lane_join(self.interactive, -1)
+        __free_state(self.requests); __free_state(self.payloads)
+    }
+}
+
+// Active mailboxes are keyed by the pinned native socket. Only mutations
+// contend with mutations, and only snapshots contend with snapshots. Polling
+// and public manifests never hold either permit.
+struct ObsdPermit { device: u64, inode: u64, mutation: bool, active: bool, }
+struct ObsdTargets { monitor: ObsdMonitor, permits: i64, }
+fn obsd_targets() -> ObsdTargets {
+    let permits = __alloc_state(64 * builtin.size_of[ObsdPermit]())
+    assert_msg(permits != 0, "obsd mailboxes")
+    for i in 0..64 {
+        unsafe { ptr_store[ObsdPermit](permits, i, ObsdPermit { device: 0, inode: 0, mutation: false, active: false }) }
+    }
+    return ObsdTargets { monitor: obsd_monitor(), permits: permits }
+}
+impl ObsdTargets {
+    fn acquire(self, device: u64, inode: u64, opcode: i64, until: u64) -> i64 {
+        if opcode == 1 || opcode == 7 { return -1 }
+        let mutation = opcode == 3 || opcode == 6
+        self.monitor.lock(); defer self.monitor.unlock()
+        while obsd_now() < until {
+            let mut available = -1
+            for i in 0..64 {
+                let permit = unsafe { ptr_load[ObsdPermit](self.permits, i) }
+                if !permit.active { available = i; continue }
+                if permit.device == device && permit.inode == inode && permit.mutation == mutation {
+                    available = -1
+                    break
+                }
+            }
+            if available >= 0 {
+                unsafe { ptr_store[ObsdPermit](self.permits, available, ObsdPermit {
+                    device: device, inode: inode, mutation: mutation, active: true }) }
+                return available
+            }
+            self.monitor.wait(until)
+        }
+        return -2
+    }
+    fn release(self, index: i64) {
+        if index < 0 { return }
+        self.monitor.lock(); defer self.monitor.unlock()
+        unsafe { ptr_store[ObsdPermit](self.permits, index, ObsdPermit { device: 0, inode: 0, mutation: false, active: false }) }
+        self.monitor.wake()
+    }
+    fn destroy(self) { self.monitor.destroy(); __free_state(self.permits) }
+}

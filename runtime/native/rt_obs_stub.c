@@ -86,6 +86,9 @@ _Static_assert(KOVA_ATOMIC_ALWAYS_LOCK_FREE(unsigned int, ATOMIC_INT_LOCK_FREE) 
                "worker publication and ring indexes must be lock-free");
 _Static_assert(sizeof(keel_obs_tier0_site_t) == 8, "manifest site layout");
 _Static_assert(offsetof(keel_obs_open_req_t, plan) == 96, "open lease prefix layout");
+_Static_assert(sizeof(kova_probe_cost_v1_t) == 64 && offsetof(keel_obs_open_v1_t, cost) == 96 &&
+               offsetof(keel_obs_open_v1_t, plan) == 160 && sizeof(keel_obs_open_v1_t) == 672,
+               "bounded scalar plan layout");
 _Static_assert(offsetof(keel_obs_page_t, records) == 8, "ring page prefix layout");
 _Static_assert(sizeof(keel_obs_read_state_t) == sizeof(uint32_t), "read window state layout");
 _Static_assert(offsetof(keel_obs_read_page_t, count) + sizeof(uint32_t) ==
@@ -96,12 +99,15 @@ _Static_assert(offsetof(keel_obs_read_page_t, count) + sizeof(uint32_t) ==
 struct keel_obs_stub {
     keel_obs_config_t config;
     uint8_t runtime_prefix[184 - sizeof(keel_obs_config_t)];
-    _Atomic uint32_t active_site;
-    uint8_t runtime_state[25336 - 188];
+    _Atomic uint64_t active_lease;
+    uint8_t runtime_state[25336 - 192];
     size_t ring_bytes;
     uint32_t rings_live;
     keel_obs_event_rec_t *rings;
     uintptr_t workers;
+    /* Single serialized control owner, outside the legacy allocation prefix. */
+    uint64_t coverage_epoch, coverage_generation, coverage_cursor;
+    uint32_t coverage_next, coverage_lease, coverage_site;
 #if defined(_WIN32) || defined(KEEL_OBS_TEST_WINDOWS_TRANSPORT)
     struct obs_windows_transport *windows_transport;
 #endif
@@ -112,7 +118,12 @@ struct keel_obs_stub {
 #endif
 };
 
-_Static_assert(offsetof(keel_obs_stub_t, active_site) == 184, "active site ABI");
+_Static_assert(offsetof(keel_obs_stub_t, coverage_epoch) == 25368 &&
+               offsetof(keel_obs_stub_t, coverage_site) == 25400, "coverage state layout");
+_Static_assert(sizeof(keel_obs_coverage_req_t) == 96 && offsetof(keel_obs_coverage_req_t, cursor) == 88 &&
+               offsetof(keel_obs_coverage_page_t, rows) == 40 && sizeof(keel_obs_ring_coverage_t) == 32,
+               "coverage page layout");
+_Static_assert(offsetof(keel_obs_stub_t, active_lease) == 184, "active lease ABI");
 _Static_assert(sizeof(keel_obs_config_t) == 176 && offsetof(keel_obs_config_t, snapshot) == 160,
                "native config layout");
 _Static_assert(offsetof(keel_obs_stub_t, rings) == 25352 && offsetof(keel_obs_stub_t, workers) == 25360,
@@ -130,21 +141,30 @@ static uint64_t obs_monotonic_now(void) {
 #endif
 
 uint32_t keel_obs_emit_active(keel_obs_stub_t *stub, uint32_t worker,
-                             const keel_obs_event_rec_t *event, uint32_t site);
+                             const keel_obs_event_rec_t *event, uint64_t lease);
 uint32_t keel_obs_emit_tagged_active(keel_obs_stub_t *stub, int64_t worker,
-                                    int64_t tag, uint32_t site_id);
+                                    int64_t tag, uint32_t site_id, uint64_t lease);
+
+static inline uint64_t capture_lease(const keel_obs_stub_t *stub) {
+    const uint64_t lease = atomic_load_explicit(&stub->active_lease, memory_order_relaxed);
+#if defined(KEEL_OBS_TEST_CAPTURE)
+    extern void keel_obs_test_after_capture(void);
+    if (lease) keel_obs_test_after_capture();
+#endif
+    return lease;
+}
 
 keel_obs_emit_result_t keel_obs_emit(keel_obs_stub_t *stub, uint32_t worker, keel_obs_event_rec_t event) {
-    const uint32_t site = atomic_load_explicit(&stub->active_site, memory_order_relaxed);
-    if (site == 0) return KEEL_OBS_EMIT_INACTIVE;
-    return (keel_obs_emit_result_t)keel_obs_emit_active(stub, worker, &event, site);
+    const uint64_t lease = capture_lease(stub);
+    if (lease == 0) return KEEL_OBS_EMIT_INACTIVE;
+    return (keel_obs_emit_result_t)keel_obs_emit_active(stub, worker, &event, lease);
 }
 
 keel_obs_emit_result_t keel_obs_emit_tagged(keel_obs_stub_t *stub, int64_t worker,
                                            int64_t tag, uint32_t site_id) {
-    if (atomic_load_explicit(&stub->active_site, memory_order_relaxed) == 0)
-        return KEEL_OBS_EMIT_INACTIVE;
-    return (keel_obs_emit_result_t)keel_obs_emit_tagged_active(stub, worker, tag, site_id);
+    const uint64_t lease = capture_lease(stub);
+    if (lease == 0) return KEEL_OBS_EMIT_INACTIVE;
+    return (keel_obs_emit_result_t)keel_obs_emit_tagged_active(stub, worker, tag, site_id, lease);
 }
 
 uint64_t keel_obs_pal_now(const keel_obs_stub_t *stub) {

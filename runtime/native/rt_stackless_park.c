@@ -7,6 +7,9 @@
 #include "kova/runtime/rt_keel_abi.h"
 #include "kova/runtime/rt_perf_counters.h"
 #include "rt_lightlock.h"
+#include "obs_runtime_hooks.h"
+#include "rt_sched_sync_internal.h"
+#include "kova/runtime/rt_mem.h"
 #include "rt_stackless_internal.h"
 #include "rt053_hooks.h"
 #include "rt_latency.h"
@@ -1175,6 +1178,8 @@ typedef struct kova_chan1 {
     kova_chan1_node_t* recv_tail;
     kova_chan1_node_t* send_head;
     kova_chan1_node_t* send_tail;
+    uint64_t incarnation, ticket;
+    uint16_t detail;
 } kova_chan1_t;
 
 typedef struct {
@@ -1229,6 +1234,7 @@ void* kova_chan1_create(bool permits) {
     c->slots = 0u;
     c->permits = permits ? 1u : 0u;
     c->magic = KOVA_CH1_MAGIC;
+    c->incarnation = keel_resource_next_incarnation();
     if (!keel_lightlock_init(&c->lock)) {
         free(c);
         return NULL;
@@ -1359,6 +1365,36 @@ static bool ch1_claim_generic_locked(kova_chan1_gen_node_t* g, int32_t status,
     return won;
 }
 
+/* The channel lock serializes ticket ownership with the occupied bit.
+ * A reservation alone does not transfer a value. Match mpmc.observe_slot
+ * and observe_direct detail codes (buffered, direct, permit). */
+static void ch1_publish(kova_chan1_t* c, int64_t value, bool permit) {
+    c->slot = value;
+    c->flags |= KOVA_CH1_OCCUPIED;
+    c->ticket = kova_obs_active() ? obs_next_incarnation() : 0;
+    if (!c->ticket) return;
+    c->detail = permit ? 3 : 1;
+    obs_operation(OBS_CHANNEL, c->incarnation, c->ticket, keel_carrier_current_owner_id(),
+                  c->ticket, 1, c->ticket, c->detail, OBS_OK);
+}
+
+static void ch1_consume(kova_chan1_t* c, int64_t* out) {
+    if (out) *out = c->slot;
+    c->flags &= ~KOVA_CH1_OCCUPIED;
+    uint64_t ticket = c->ticket;
+    c->ticket = 0;
+    if (ticket && kova_obs_active())
+        obs_operation(OBS_CHANNEL + 1, c->incarnation, ticket, keel_carrier_current_owner_id(),
+                      ticket, 1, ticket, c->detail, OBS_OK);
+}
+
+static void ch1_direct(kova_chan1_t* c) {
+    if (!kova_obs_active()) return;
+    uint64_t ticket = obs_next_incarnation() | (UINT64_C(1) << 63);
+    obs_operation(OBS_CHANNEL, c->incarnation, ticket, 0, 0, 1, ticket, 2, OBS_OK);
+    obs_operation(OBS_CHANNEL + 1, c->incarnation, ticket, 0, 0, 1, ticket, 2, OBS_OK);
+}
+
 static bool ch1_handoff_to_recv_locked(kova_chan1_t* c, int64_t value,
                                        kova_ch1_wake_t* wakes, size_t* wake_count, size_t max_wakes) {
     while (c->recv_head && *wake_count < max_wakes) {
@@ -1370,6 +1406,7 @@ static bool ch1_handoff_to_recv_locked(kova_chan1_t* c, int64_t value,
             ch1_settle(w, compact);
             wakes[(*wake_count)++] = compact;
             kova_sl_wave2_stat_inc_chan1_handoff();
+            ch1_direct(c);
             return true;
         }
         kova_chan1_gen_node_t* g = (kova_chan1_gen_node_t*)w;
@@ -1378,6 +1415,7 @@ static bool ch1_handoff_to_recv_locked(kova_chan1_t* c, int64_t value,
         free(g);
         if (won) {
             if (wk.waker.target) wakes[(*wake_count)++] = wk;
+            ch1_direct(c);
             return true;
         }
     }
@@ -1428,8 +1466,7 @@ static void ch1_pump_senders_locked(kova_chan1_t* c, kova_ch1_wake_t* wakes,
             ch1_q_unlink(&c->send_head, &c->send_tail, s);
             bool handed = ch1_handoff_to_recv_locked(c, s->value, wakes, wake_count, max_wakes);
             if (!handed) {
-                c->slot = s->value;
-                c->flags |= KOVA_CH1_OCCUPIED;
+                ch1_publish(c, s->value, false);
             }
             ch1_settle(s, compact);
             wakes[(*wake_count)++] = compact;
@@ -1444,8 +1481,7 @@ static void ch1_pump_senders_locked(kova_chan1_t* c, kova_ch1_wake_t* wakes,
             ch1_q_unlink(&c->send_head, &c->send_tail, s);
             bool handed = ch1_handoff_to_recv_locked(c, g->base.value, wakes, wake_count, max_wakes);
             if (!handed) {
-                c->slot = g->base.value;
-                c->flags |= KOVA_CH1_OCCUPIED;
+                ch1_publish(c, g->base.value, false);
             }
             atomic_store_explicit(&g->base.outcome, SL_WAIT_READY, memory_order_release);
             ch1_finish_generic_node_locked(g);
@@ -1563,7 +1599,7 @@ static void ch1_pump_senders_locked(kova_chan1_t* c, kova_ch1_wake_t* wakes,
             break;
         }
         if (s_done) {
-            if (handed) continue;
+            if (handed) ch1_direct(c);
             continue;
         }
         /* No waiting receiver matched; buffer sender's value into c->slot. */
@@ -1572,8 +1608,7 @@ static void ch1_pump_senders_locked(kova_chan1_t* c, kova_ch1_wake_t* wakes,
         bool won = false;
         kova_wait_op_lock(sop);
         if (keel_wait_op_outcome((keel_wait_op_t*)sop) == SL_WAIT_PENDING) {
-            c->slot = g->base.value;
-            c->flags |= KOVA_CH1_OCCUPIED;
+            ch1_publish(c, g->base.value, false);
             wk.is_generic = 1u;
             wk.waker = keel_wait_op_claim_locked((keel_wait_op_t*)sop, (keel_wait_outcome_t)SL_WAIT_READY, g->generic_arm, 0u);
             won = true;
@@ -1639,14 +1674,12 @@ static int32_t ch1_try_locked(kova_chan1_t* c, bool send, bool reserve,
         if (ch1_handoff_to_recv_locked(c, value, wakes, wake_count, max_wakes)) {
             return SL_WAIT_READY;
         }
-        c->slot = value;
-        c->flags |= KOVA_CH1_OCCUPIED;
+        ch1_publish(c, value, false);
         return SL_WAIT_READY;
     }
     /* Receive */
     if (c->flags & KOVA_CH1_OCCUPIED) {
-        if (out_slot) *out_slot = c->slot;
-        c->flags &= ~KOVA_CH1_OCCUPIED;
+        ch1_consume(c, out_slot);
         ch1_pump_senders_locked(c, wakes, wake_count, max_wakes);
         if ((c->flags & KOVA_CH1_CLOSED) != 0u) {
             ch1_drain_closed_locked(c, wakes, wake_count, max_wakes);
@@ -1735,8 +1768,7 @@ void kova_chan1_finish_permit(void* ch, bool send, int64_t value) {
             return;
         }
         if (!ch1_handoff_to_recv_locked(c, value, wakes, &n, 16u)) {
-            c->slot = value;
-            c->flags |= KOVA_CH1_OCCUPIED;
+            ch1_publish(c, value, true);
         } else if ((c->flags & KOVA_CH1_CLOSED) != 0u) {
             /* P0-5(b): After handing off to R1 on a closed channel, drain R2+! */
             ch1_drain_closed_locked(c, wakes, &n, 16u);
@@ -1881,6 +1913,7 @@ static int32_t ch1_try_for_op_locked(kova_chan1_t* c, bool send, bool reserve,
                 keel_carrier_waker_t waker = keel_wait_op_claim_locked((keel_wait_op_t*)op, (keel_wait_outcome_t)SL_WAIT_READY, arm, 0u);
                 kova_wait_op_unlock(op);
                 if (waker.target) *self_wake = (kova_ch1_wake_t){ .is_generic = 1u, .waker = waker };
+                ch1_direct(c);
                 return SL_WAIT_READY;
             }
             kova_chan1_gen_node_t* g = (kova_chan1_gen_node_t*)r;
@@ -1899,6 +1932,7 @@ static int32_t ch1_try_for_op_locked(kova_chan1_t* c, bool send, bool reserve,
                 keel_carrier_waker_t waker = keel_wait_op_claim_locked((keel_wait_op_t*)op, (keel_wait_outcome_t)SL_WAIT_READY, arm, 0u);
                 kova_wait_op_unlock(op);
                 if (waker.target) *self_wake = (kova_ch1_wake_t){ .is_generic = 1u, .waker = waker };
+                ch1_direct(c);
                 return SL_WAIT_READY;
             }
             /* Dual-op handoff: release op lock, acquire both in address order under c->lock. */
@@ -1918,6 +1952,7 @@ static int32_t ch1_try_for_op_locked(kova_chan1_t* c, bool send, bool reserve,
                 free(g);
                 if (pw.target) wakes[(*wake_count)++] = (kova_ch1_wake_t){ .is_generic = 1u, .waker = pw };
                 if (sw.target) *self_wake = (kova_ch1_wake_t){ .is_generic = 1u, .waker = sw };
+                ch1_direct(c);
                 return SL_WAIT_READY;
             }
             /* Peer already lost its select; retire it and continue holding only op. */
@@ -1928,8 +1963,7 @@ static int32_t ch1_try_for_op_locked(kova_chan1_t* c, bool send, bool reserve,
             r = next_r;
         }
         /* No waiting receiver matched; op is still locked and PENDING. */
-        c->slot = value;
-        c->flags |= KOVA_CH1_OCCUPIED;
+        ch1_publish(c, value, false);
         keel_carrier_waker_t waker = keel_wait_op_claim_locked((keel_wait_op_t*)op, (keel_wait_outcome_t)SL_WAIT_READY, arm, 0u);
         kova_wait_op_unlock(op);
         if (waker.target) *self_wake = (kova_ch1_wake_t){ .is_generic = 1u, .waker = waker };
@@ -1938,8 +1972,7 @@ static int32_t ch1_try_for_op_locked(kova_chan1_t* c, bool send, bool reserve,
 
     /* Receive */
     if (c->flags & KOVA_CH1_OCCUPIED) {
-        if (out_slot) *out_slot = c->slot;
-        c->flags &= ~KOVA_CH1_OCCUPIED;
+        ch1_consume(c, out_slot);
         keel_carrier_waker_t waker = keel_wait_op_claim_locked((keel_wait_op_t*)op, (keel_wait_outcome_t)SL_WAIT_READY, arm, 0u);
         kova_wait_op_unlock(op);
         if (waker.target) *self_wake = (kova_ch1_wake_t){ .is_generic = 1u, .waker = waker };

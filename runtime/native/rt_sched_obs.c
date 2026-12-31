@@ -4,8 +4,10 @@
 #include <string.h>
 
 extern bool kova_obs_active(void);
-extern void kova_obs_wait_edge(uint32_t task, uint64_t arg, uint64_t gen, bool waking, uint8_t reason);
-extern void kova_obs_lock_edge(uint16_t kind, uint32_t task, uint32_t loc, uintptr_t lock, uint64_t gen);
+#include "obs_runtime_hooks.h"
+#if defined(__linux__)
+#include "flight_recorder.h"
+#endif
 
 bool kova_sched_obs_init(keel_sched_obs_worker_t* worker, ready_sched_t* sched, uint32_t id) {
     worker->sched = sched;
@@ -16,58 +18,96 @@ bool kova_sched_obs_init(keel_sched_obs_worker_t* worker, ready_sched_t* sched, 
     atomic_init(&worker->ack_epoch, 0);
     atomic_init(&worker->missed_slots, 0);
     atomic_init(&worker->page_ready, false);
-    return keel_lightlock_init(&worker->gate);
+    worker->cells = calloc(OBS_CURSOR_CAPACITY, sizeof(*worker->cells));
+    if (!worker->cells) atomic_store(&worker->missed_slots, 1);
+    worker->pressure.timestamp_ns = keel_monotonic_now_ns();
+    return true;
 }
 
 void kova_sched_obs_destroy(keel_sched_obs_worker_t* worker) {
-    obs_slots_t* block = worker->first;
-    while (block) {
-        obs_slots_t* next = block->next;
-        free(block);
-        block = next;
-    }
-    keel_lightlock_destroy(&worker->gate);
+    free(worker->cells);
+    worker->cells = NULL;
+}
+
+/* One execution owner writes a cell. The admission owner can reuse it only
+ * after the previous owner clears occupied. No remote read borrows the task. */
+void kova_sched_obs_publish(ready_task_t* task) {
+    obs_slot_t* c = task->obs_slot;
+    if (!c) return;
+    const keel_obs_entity_snap_t* p = &task->progress;
+    bool waiting = task->phase >= KEEL_OBS_WAIT_PARKED;
+    ++c->version;
+    c->entity_id = p->entity_id;
+    c->generation = p->generation;
+    c->request_tag = task->request_tag;
+    c->since_ns = p->since_mono_ns;
+    c->worker_id = p->worker_id;
+    c->last_site = p->last_site_id;
+    c->phase = waiting ? p->wait_kind : task->phase;
+    c->target_id = waiting ? p->wait_target_id : 0;
+    c->target_generation = waiting ? p->wait_target_gen : 0;
+    c->async_depth = waiting ? p->async_depth : 0;
+    for (unsigned i = 0; i < 4; ++i) c->async_sites[i] = waiting ? p->async_sites[i] : 0;
+    c->occupied = 1;
+    ++c->version;
+}
+
+void kova_sched_obs_retire(ready_task_t* task) {
+    --task->obs_owner->phases[task->phase];
+    obs_slot_t* c = task->obs_slot;
+    if (!c) return;
+    ++c->version;
+    c->entity_id = 0;
+    ++c->version;
+    atomic_store_explicit(&c->occupied, 0, memory_order_release);
+    task->obs_slot = NULL;
 }
 
 void kova_sched_obs_register(keel_sched_obs_worker_t* worker, ready_task_t* task) {
     static _Atomic uint64_t next_entity_id = 1;
-    keel_lightlock_lock(&worker->gate);
     task->obs_owner = worker;
+    task->obs_slot = NULL;
+    task->phase = KEEL_OBS_WAIT_READY;
     ++worker->phases[KEEL_OBS_WAIT_READY];
-    obs_slot_t* slot = worker->free;
-    if (slot) {
-        worker->free = slot->next_free;
-    } else {
-        size_t index = worker->slots % KEEL_OBS_CURSOR_SLOTS;
-        if (!index) {
-            obs_slots_t* block = calloc(1, sizeof(*block));
-            if (!block) {
-                /* Pressure accounting survives a missing cursor slot. */
-                atomic_fetch_add_explicit(&worker->missed_slots, 1, memory_order_relaxed);
-                keel_lightlock_unlock(&worker->gate);
-                return;
-            }
-            if (worker->last) worker->last->next = block;
-            else worker->first = block;
-            worker->last = block;
-        }
-        slot = &worker->last->entries[index];
-        slot->id = atomic_fetch_add_explicit(&next_entity_id, 1, memory_order_relaxed);
-        ++worker->slots;
+    for (size_t i = 0; worker->cells && i < OBS_CURSOR_CAPACITY; ++i) {
+        obs_slot_t* c = &worker->cells[i];
+        if (atomic_load_explicit(&c->occupied, memory_order_acquire) || c->generation == UINT32_MAX) continue;
+        task->obs_slot = c;
+        if (!c->generation) c->id = atomic_fetch_add(&next_entity_id, 1);
+        c->lifetime = ++worker->births;
+        task->progress = (keel_obs_entity_snap_t){
+            .entity_id = c->id, .generation = c->generation + 1,
+            .since_mono_ns = keel_monotonic_now_ns(), .wait_kind = KEEL_OBS_WAIT_PARKED,
+            .entity_kind = KEEL_OBS_ENTITY_TASK, .worker_id = worker->worker_id,
+        };
+        kova_sched_obs_publish(task);
+        if (worker->slots <= i) worker->slots = i + 1;
+        return;
     }
-    ++slot->generation;
-    slot->birth = ++worker->births;
-    slot->task = task;
-    task->obs_slot = slot;
-    task->progress = (keel_obs_entity_snap_t){
-        .entity_id = slot->id,
-        .generation = slot->generation,
-        .since_mono_ns = keel_monotonic_now_ns(),
-        .wait_kind = KEEL_OBS_WAIT_PARKED,
-        .entity_kind = KEEL_OBS_ENTITY_TASK,
-        .worker_id = worker->worker_id,
-    };
-    keel_lightlock_unlock(&worker->gate);
+    atomic_fetch_add(&worker->missed_slots, 1);
+}
+
+bool kova_sched_obs_read_cell(keel_sched_obs_worker_t* worker, size_t index, uint64_t cutoff,
+                               uint64_t tag, keel_obs_entity_snap_t* out) {
+    if (!worker->cells || index >= OBS_CURSOR_CAPACITY) return false;
+    obs_slot_t* c = &worker->cells[index];
+    uint64_t v = c->version;
+    if (!(v & 1)) {
+        if (!c->occupied || c->lifetime > cutoff || (tag && tag != c->request_tag)) return false;
+        keel_obs_entity_snap_t snap = {
+            .entity_id=c->entity_id, .generation=c->generation, .entity_kind=KEEL_OBS_ENTITY_TASK,
+            .worker_id=c->worker_id, .since_mono_ns=c->since_ns, .last_site_id=c->last_site,
+            .wait_kind=c->phase, .wait_target_id=c->target_id, .wait_target_gen=c->target_generation,
+            .async_depth=c->async_depth,
+        };
+        for (unsigned i = 0; i < 4; ++i) snap.async_sites[i] = c->async_sites[i];
+        if (v == c->version && snap.entity_id) {
+            *out = snap;
+            return true;
+        }
+    }
+    atomic_fetch_add(&worker->skipped_busy_cells, 1);
+    return false;
 }
 
 static uint32_t obs_epoch(const keel_sched_obs_worker_t* worker) {
@@ -88,46 +128,52 @@ keel_sched_obs_page_t keel_sched_obs_cursor_tick(keel_sched_obs_worker_t* worker
     uint32_t epoch = obs_epoch(worker);
     if (!epoch || (epoch == worker->scan_epoch && worker->scan_complete)) return page;
     atomic_store_explicit(&worker->ack_epoch, epoch, memory_order_release);
-    if (!keel_lightlock_trylock(&worker->gate)) return page;
     if (epoch != worker->scan_epoch) {
         worker->scan_epoch = epoch;
         worker->scan_request_tag = atomic_load_explicit(&worker->sched->obs_request_tag, memory_order_relaxed);
-        worker->scan_block = worker->first;
         worker->scan_pos = 0;
         worker->scan_end = worker->slots;
-        worker->scan_birth = worker->births;
+        worker->scan_birth = worker->query_birth;
     }
     if (max_slots > KEEL_OBS_CURSOR_SLOTS) max_slots = KEEL_OBS_CURSOR_SLOTS;
     page.epoch = epoch;
     while (worker->scan_pos < worker->scan_end &&
            page.slots_scanned < max_slots && page.count < out_cap) {
-        size_t index = worker->scan_pos % KEEL_OBS_CURSOR_SLOTS;
-        obs_slot_t* slot = &worker->scan_block->entries[index];
-        ++worker->scan_pos;
+        size_t index = worker->scan_pos++;
         ++page.slots_scanned;
-        if (index + 1 == KEEL_OBS_CURSOR_SLOTS) worker->scan_block = worker->scan_block->next;
-        /* Read the slot and the generation together on every page. A task
-         * born after the scan started cannot replace an earlier lifetime. */
-        if (!slot->task || slot->birth > worker->scan_birth ||
-            slot->generation != slot->task->progress.generation) continue;
-        if (worker->scan_request_tag && slot->task->request_tag != worker->scan_request_tag) continue;
-        keel_obs_entity_snap_t snap = slot->task->progress;
+        keel_obs_entity_snap_t snap;
+        if (!kova_sched_obs_read_cell(worker, index, worker->scan_birth, worker->scan_request_tag, &snap)) continue;
         snap.epoch = epoch;
-        if (slot->task->phase < KEEL_OBS_WAIT_PARKED) {
-            snap.wait_kind = slot->task->phase;
-            snap.wait_target_id = 0;
-            snap.wait_target_gen = 0;
-            snap.async_depth = 0;
-            memset(snap.async_sites, 0, sizeof(snap.async_sites));
-        }
         out[page.count++] = snap;
     }
     page.complete = worker->scan_complete = worker->scan_pos == worker->scan_end;
-    keel_lightlock_unlock(&worker->gate);
     return page;
 }
 
+/* Admission and migration can update a registration shard concurrently.
+ * Keep these gauges atomic, separate from physical-worker activity. */
+static void publish_pressure(keel_sched_obs_worker_t* w) {
+    if (w->sched->local_obs || !w->sched->workers) return;
+    ws_worker_t* worker = &w->sched->workers[w->worker_id];
+    obs_pressure_shard_t* p = &w->pressure;
+    uint64_t now = keel_monotonic_now_ns();
+    uint64_t dispatches = atomic_load_explicit(&worker->dispatch_count, memory_order_relaxed);
+    if (now - p->timestamp_ns < 1000000 && dispatches - p->dispatches < 256) return;
+    uint64_t v = p->generation;
+    if ((v & 1) || !atomic_compare_exchange_strong(&p->generation, &v, v + 1)) return;
+    p->timestamp_ns = now;
+    p->dispatches = dispatches;
+    p->parks = worker->idle_wait_count;
+    p->ready = w->phases[KEEL_OBS_WAIT_READY];
+    p->running = w->phases[KEEL_OBS_WAIT_RUNNING];
+    p->parked = w->phases[KEEL_OBS_WAIT_PARKED];
+    p->io_waiters = w->phases[KEEL_OBS_WAIT_IO];
+    p->channel_waiters = w->phases[KEEL_OBS_WAIT_CHANNEL];
+    p->generation = v + 2;
+}
+
 void kova_sched_obs_boundary(keel_sched_obs_worker_t* worker) {
+    publish_pressure(worker);
     uint32_t epoch = obs_epoch(worker);
     if (epoch && atomic_load_explicit(&worker->ack_epoch, memory_order_relaxed) != epoch) {
         atomic_store_explicit(&worker->ack_epoch, epoch, memory_order_release);
@@ -149,7 +195,7 @@ keel_sched_obs_summary_t keel_sched_obs_summary(const keel_sched_obs_worker_t* w
     summary.last_site_id = atomic_load_explicit(&worker->last_site_id, memory_order_relaxed);
     summary.in_systemstack = atomic_load_explicit(&worker->in_systemstack, memory_order_relaxed);
     summary.stale = epoch && summary.ack_epoch < epoch && deadline_ns && now_ns >= deadline_ns;
-    summary.missed_slots = atomic_load_explicit(&worker->missed_slots, memory_order_relaxed);
+    summary.missed_slots = worker->missed_slots + worker->skipped_busy_cells;
     return summary;
 }
 
@@ -229,13 +275,12 @@ bool keel_sched_obs_begin_resource_wait(uint16_t wait_kind, const void* resource
     if (!task) return false;
     bool keyed = task->sched->obs_wait_key_ready && resource;
     uint64_t id = keyed ? obs_wait_id(task->sched->obs_wait_key, resource) : 0;
-    keel_lightlock_lock(&task->obs_owner->gate);
     task->resource_wait = wait_kind;
     task->resource_addr = (uintptr_t)resource;
     task->progress.wait_kind = keyed ? wait_kind : KEEL_OBS_WAIT_PARKED;
     task->progress.wait_target_id = keyed && !id ? 1 : id; /* Zero denotes no target. */
     task->progress.wait_target_gen = 0;
-    keel_lightlock_unlock(&task->obs_owner->gate);
+    kova_sched_obs_publish(task);
     (void)keel_sched_obs_run_resource_wait_hook_for_test();
     return true;
 }
@@ -243,9 +288,8 @@ bool keel_sched_obs_begin_resource_wait(uint16_t wait_kind, const void* resource
 void keel_sched_obs_end_resource_wait(void) {
     ready_task_t* task = kova_sched_current_ready_task();
     if (!task) return;
-    keel_lightlock_lock(&task->obs_owner->gate);
     obs_clear_wait_target(task);
-    keel_lightlock_unlock(&task->obs_owner->gate);
+    kova_sched_obs_publish(task);
 }
 
 static keel_sched_obs_worker_t* current_obs_running(void) {
@@ -268,7 +312,6 @@ void keel_sched_obs_note_wait(uint16_t wait_kind, uint64_t wait_target_id,
         frame = frame->parent;
     }
     keel_heartbeat_sites(last_site_id, sites);
-    keel_lightlock_lock(&owner->gate);
     task->request_tag = request_tag;
     task->progress.wait_kind = wait_kind >= KEEL_OBS_WAIT_PARKED ? wait_kind : KEEL_OBS_WAIT_PARKED;
     task->progress.wait_target_id = wait_target_id;
@@ -276,7 +319,7 @@ void keel_sched_obs_note_wait(uint16_t wait_kind, uint64_t wait_target_id,
     task->progress.last_site_id = last_site_id;
     task->progress.async_depth = depth;
     memcpy(task->progress.async_sites, sites, sizeof(sites));
-    keel_lightlock_unlock(&owner->gate);
+    kova_sched_obs_publish(task);
 }
 
 typedef struct {
@@ -305,6 +348,11 @@ static bool obs_query(ready_sched_t* sched, uint32_t epoch, uint64_t request_tag
     keel_os_mutex_lock(&sched->admission.gate);
     bool advanced = epoch > atomic_load_explicit(&sched->obs_query_epoch, memory_order_relaxed);
     if (advanced) {
+        if (sched->local_obs) sched->local_obs->query_birth = sched->local_obs->births;
+        else for (size_t i = 0; i < sched->num_workers; ++i) {
+            keel_sched_obs_worker_t* w = &sched->workers[i].obs;
+            w->query_birth = w->births;
+        }
         atomic_store_explicit(&sched->obs_request_tag, request_tag, memory_order_relaxed);
         atomic_store_explicit(&sched->obs_query_epoch, epoch, memory_order_release);
         kova_sched_publish_work_fast(sched, true);
@@ -370,7 +418,7 @@ keel_obs_status_t keel_ws_sched_obs_snapshot(void* ctx, uint16_t opcode, uint64_
     for (uint16_t index = 0; index < workers; ++index) {
         keel_sched_obs_worker_t* worker = &sched->workers[index].obs;
         bool complete = false;
-        for (unsigned pages = 0; pages < KEEL_OBS_SNAPSHOT_PAGES && !complete;) {
+        for (unsigned pages = 0; pages < OBS_CURSOR_CAPACITY / KEEL_OBS_CURSOR_SLOTS && !complete;) {
             if (keel_monotonic_now_ns() >= deadline || (drill && header.entities)) break;
             keel_sched_obs_page_t page;
             keel_obs_entity_snap_t records[KEEL_OBS_CURSOR_SLOTS];
@@ -418,7 +466,6 @@ void kova_sched_phase_locked(ready_task_t* task, uint8_t phase) {
 
 static void ready_task_parked(void* owner) {
     ready_task_t* task = owner;
-    keel_lightlock_lock(&task->obs_owner->gate);
     uint16_t kind = task->resource_wait;
     uint64_t wait_gen = ++task->obs_wait_gen;
     if (!wait_gen) wait_gen = ++task->obs_wait_gen;
@@ -434,13 +481,16 @@ static void ready_task_parked(void* owner) {
     uint16_t obs_kind = kind ? kind : (uint16_t)KEEL_OBS_WAIT_PARKED;
     kova_sched_phase_locked(task, kind == KEEL_OBS_WAIT_IO || kind == KEEL_OBS_WAIT_CHANNEL ? kind : KEEL_OBS_WAIT_PARKED);
     task->progress.since_mono_ns = keel_monotonic_now_ns();
-    keel_lightlock_unlock(&task->obs_owner->gate);
-    if (kova_obs_active() && task_id > 0 && task_id <= UINT32_MAX) {
+    kova_sched_obs_publish(task);
+#if defined(__linux__)
+    if (obs_kind == KEEL_OBS_WAIT_LOCK && resource_addr && keel_obs_flight_lock_tracking())
+        keel_obs_flight_comutex((const void*)resource_addr, task_id, KEEL_FLIGHT_MUTEX_PARK);
+#endif
+    if (kova_obs_active() && task_id) {
         if (obs_kind == KEEL_OBS_WAIT_LOCK && resource_addr) {
-            kova_obs_lock_edge(0x1009u, (uint32_t)task_id, 0u, resource_addr, wait_gen);
+            obs_mutex(resource_addr, task_id, 0, 0, 1, wait_gen);
         }
-        kova_obs_wait_edge((uint32_t)task_id, target_id ? target_id : (uint64_t)resource_addr,
-                           wait_gen, false, (uint8_t)obs_kind);
+        obs_runtime_event(0x1003, task_id, 0, target_id, wait_gen, obs_kind);
     }
 }
 
@@ -451,8 +501,6 @@ void kova_sched_blocked(bool blocked, uint64_t waker_id) {
         ready_task_parked(task);
         return;
     }
-    keel_sched_obs_worker_t* obs = task->obs_owner;
-    keel_lightlock_lock(&obs->gate);
     bool was_parked = task->park_committed;
     uint64_t wait_gen = task->obs_wait_gen;
     uint16_t obs_kind = task->resource_wait ? task->resource_wait : (uint16_t)KEEL_OBS_WAIT_PARKED;
@@ -463,10 +511,9 @@ void kova_sched_blocked(bool blocked, uint64_t waker_id) {
     obs_clear_wait_target(task);
     task->progress.async_depth = 0;
     memset(task->progress.async_sites, 0, sizeof(task->progress.async_sites));
-    keel_lightlock_unlock(&obs->gate);
-    if (was_parked && kova_obs_active() && task_id > 0 && task_id <= UINT32_MAX) {
-        kova_obs_wait_edge((uint32_t)task_id, waker_id,
-                           wait_gen, true, (uint8_t)obs_kind);
+    kova_sched_obs_publish(task);
+    if (was_parked && kova_obs_active() && task_id) {
+        obs_runtime_event(0x1004, task_id, 0, waker_id, wait_gen, obs_kind);
     }
 }
 
@@ -482,29 +529,54 @@ _Static_assert(sizeof(RuntimePressureVector) == 64 && _Alignof(RuntimePressureVe
 static bool sample_pressure(keel_ws_sched_t* ws, KovaRuntimePressureRawV1* out, KovaPressureMetaV1* meta) {
     if (!ws || !out) return false;
     admission_t* a = &ws->ready.admission;
-    keel_os_mutex_lock(&a->gate);
-    RuntimePressureVector v = {.active_tasks = a->stats.active_tasks, .overload_rejections = a->overload_rejections,
+    const uint64_t now = keel_monotonic_now_ns();
+    bool incomplete = false;
+    uint64_t parked = 0;
+    RuntimePressureVector v = {.active_tasks = a->active_mirror, .overload_rejections = a->overload_rejections,
                                .steals = atomic_load_explicit(&a->steal_count, memory_order_relaxed)};
     for (unsigned i = 1; i < KEEL_ADMISSION_LANES; ++i)
         v.cleanup_in_use += (uint32_t)atomic_load_explicit(&a->slots.lanes[i].inflight, memory_order_relaxed);
     uint64_t running = 0;
     for (size_t i = 0; i < ws->ready.num_workers; ++i) {
         ws_worker_t* worker = &ws->ready.workers[i];
-        v.parks += atomic_load_explicit(&worker->idle_wait_count, memory_order_relaxed);
-        keel_lightlock_lock(&worker->obs.gate);
-        const uint64_t* counts = worker->obs.phases;
+        obs_pressure_shard_t* p = &worker->obs.pressure;
+        uint64_t g = p->generation;
+        uint64_t stamp = p->timestamp_ns, parks = p->parks;
+        uint64_t ready = p->ready, executing = p->running, asleep = p->parked;
+        uint64_t io = p->io_waiters, channels = p->channel_waiters;
+        if ((g & 1) || g != p->generation || stamp > now || now - stamp > 20000000) {
+            incomplete = true;
+            if (meta) continue;
+        }
+        v.parks += parks;
+        if (meta) {
+            v.runqueue_depth += ready;
+            running += executing;
+            parked += asleep;
+            v.io_waiters += io;
+            v.channel_waiters += channels;
+            continue;
+        }
+        // The synchronous V1 ABI has no coverage mask. Live gauges cover admissions between dispatch publications (in
+        // particular while a worker is pinned inside a long-running task).
+        const _Atomic uint64_t* counts = worker->obs.phases;
         v.runqueue_depth += counts[KEEL_OBS_WAIT_READY];
         running += counts[KEEL_OBS_WAIT_RUNNING];
         v.io_waiters += counts[KEEL_OBS_WAIT_IO];
         v.channel_waiters += counts[KEEL_OBS_WAIT_CHANNEL];
-        keel_lightlock_unlock(&worker->obs.gate);
     }
+    bool compatible = v.active_tasks && v.active_tasks == a->active_mirror &&
+                      running + v.runqueue_depth + v.io_waiters + v.channel_waiters <= v.active_tasks;
     if (meta) {
+        if (running + parked + v.runqueue_depth + v.io_waiters + v.channel_waiters != v.active_tasks)
+            incomplete = true;
         static _Atomic uint64_t generation;
-        uint32_t unknown = v.active_tasks ? 0 : KOVA_PRESSURE_RUNNABLE;
+        uint32_t unknown = compatible ? 0 : KOVA_PRESSURE_RUNNABLE;
+        if (incomplete) unknown |= KOVA_PRESSURE_RUNQUEUE_DEPTH | KOVA_PRESSURE_IO_WAITERS |
+            KOVA_PRESSURE_CHANNEL_WAITERS | KOVA_PRESSURE_RUNNABLE | (1u << 2);
         /* The admission gate protects attachment. Stackless tasks share workers
          * and cleanup slots but track activity, waits and rejections separately. */
-        if (ws->ready.stackless) {
+        if (atomic_load_explicit(&ws->ready.sl_attached, memory_order_acquire)) {
             unknown |= KOVA_PRESSURE_ACTIVE_TASKS | KOVA_PRESSURE_RUNQUEUE_DEPTH |
                        KOVA_PRESSURE_IO_WAITERS | KOVA_PRESSURE_CHANNEL_WAITERS |
                        KOVA_PRESSURE_OVERLOAD_REJECTIONS | KOVA_PRESSURE_RUNNABLE;
@@ -516,8 +588,7 @@ static bool sample_pressure(keel_ws_sched_t* ws, KovaRuntimePressureRawV1* out, 
             .unknown_flags = unknown,
         };
     }
-    keel_os_mutex_unlock(&a->gate);
-    if (v.active_tasks) v.runnable_ppm = (uint32_t)((running + v.runqueue_depth) * 1000000 / v.active_tasks);
+    if (compatible && (!meta || !(meta->unknown_flags & KOVA_PRESSURE_RUNNABLE))) v.runnable_ppm = (uint32_t)((running + v.runqueue_depth) * 1000000 / v.active_tasks);
     *out = v;
     return true;
 }

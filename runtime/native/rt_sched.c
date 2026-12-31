@@ -66,13 +66,14 @@ void keel_sched_run_cleanup_inline(uint8_t lane, keel_coro_fn_t fn, void* arg) {
 
 void kova_sched_admission_accept(admission_t* admission) {
     ++admission->stats.spawned_total;
-    ++admission->stats.active_tasks;
+    admission->active_mirror = ++admission->stats.active_tasks;
 }
 
 void kova_sched_retire_locked(admission_t* admission, uint8_t lane, bool completed) {
     kova_sched_admission_release(admission, lane);
     if (completed) ++admission->stats.completed_total;
-    if (--admission->stats.active_tasks == 0) keel_os_cond_broadcast(&admission->drained);
+    admission->active_mirror = --admission->stats.active_tasks;
+    if (admission->stats.active_tasks == 0) keel_os_cond_broadcast(&admission->drained);
 }
 
 void kova_sched_admission_complete_locked(admission_t* admission, uint8_t lane) {
@@ -130,7 +131,25 @@ static keel_task_stats_t admission_stats(admission_t* admission) {
 static bool ready_queue_init(ready_queue_t* queue) {
     atomic_init(&queue->has_tasks, false);
     atomic_init(&queue->len, 0u);
+    queue->incarnation = obs_next_incarnation();
     return keel_lightlock_init(&queue->gate);
+}
+
+// Called once after the destination accepts the admission, before the
+// release that makes the delivery ticket visible to a consumer.
+void kova_sched_observe_admission(ready_task_t* task, uint64_t queue, uint64_t depth) {
+    if (kova_obs_active()) {
+        obs_identity_v3_t child = obs_task_identity(task->task_id, NULL);
+        const keel_task_envelope_64b_t* parent = keel_obs_task_envelope_current();
+        if (parent) {
+            child.trace_id_hi = parent->trace_id_hi;
+            child.trace_id_lo = parent->trace_id_lo;
+            child.parent_span_id = parent->span_id;
+        }
+        task->delivery = obs_enqueue(child, queue, depth, task->admission_lane,
+                                     task->admission_start, 0, 0);
+    }
+    task->admission_start = 0;
 }
 
 void kova_sched_ready_push(ready_queue_t* queue, ready_task_t* task, bool at_head) {
@@ -144,6 +163,7 @@ void kova_sched_ready_push(ready_queue_t* queue, ready_task_t* task, bool at_hea
     else queue->tail = task;
     size_t prev_len = atomic_load_explicit(&queue->len, memory_order_relaxed);
     atomic_store_explicit(&queue->len, prev_len + 1u, memory_order_relaxed);
+    if (task->admission_start) kova_sched_observe_admission(task, queue->incarnation, prev_len + 1);
     if (was_empty) atomic_store_explicit(&queue->has_tasks, true, memory_order_release);
     keel_lightlock_unlock(&queue->gate);
 }
@@ -242,6 +262,7 @@ static bool ready_sched_init(ready_sched_t* sched, size_t max_tasks, size_t work
     atomic_init(&sched->park.sleepers, 0);
     atomic_init(&sched->in_flight_wakes, 0);
     atomic_init(&sched->next_timer_ns, UINT64_MAX);
+    atomic_init(&sched->poll, NULL);
     atomic_init(&sched->sl_attached, false);
     atomic_init(&sched->sl_timer_epoch, 0u);
     atomic_init(&sched->sl_timer_synced_epoch, 0u);
@@ -340,7 +361,7 @@ static keel_spawn_err_t ready_sched_prepare_locked(ready_sched_t* sched, keel_co
     task->active_next = sched->active;
     if (sched->active) sched->active->active_link = &task->active_next;
     sched->active = task;
-    ++admission->stats.active_tasks;
+    admission->active_mirror = ++admission->stats.active_tasks;
     *out = task;
     return KEEL_SPAWN_OK;
 }
@@ -381,11 +402,13 @@ static keel_spawn_err_t ready_sched_spawn_impl(kova_resource_group_t* group,
         ready_task_t* parent = kova_sched_current_ready_task();
         if (parent && parent->sched == sched) group = parent->group;
     }
+    uint64_t start = kova_obs_active() ? keel_monotonic_now_ns() : 0;
     keel_os_mutex_lock(&sched->admission.gate);
     ready_task_t* task;
     keel_spawn_err_t status = ready_sched_prepare_locked(sched, fn, arg, lane, group, &task);
     if (status == KEEL_SPAWN_OVERLOADED && !lane) ++sched->admission.overload_rejections;
     if (status == KEEL_SPAWN_OK) {
+        task->admission_start = start;
         /* Only raw local C peers can use a compensation carrier. Managed
          * callbacks, including direct native spawns, may be non-Send. */
         task->owner_only = local && (local->owner_only || reservation || lane || sched->chaos);
@@ -443,7 +466,7 @@ void kova_ws_attach(keel_ws_sched_t* pool, void* sl, void (*poll)(void*),
      * poll. Queue publication never acquires the admission gate. */
     keel_os_mutex_lock(&sched->admission.gate);
     sched->stackless = sl;
-    sched->poll = poll;
+    atomic_store_explicit(&sched->poll, poll, memory_order_release);
     sched->tick = tick;
     atomic_store_explicit(&sched->sl_attached, sl != NULL, memory_order_release);
     atomic_store_explicit(&sched->sl_timer_next_ns, 0u, memory_order_release);
@@ -506,6 +529,7 @@ static bool worker_init(ws_worker_t* worker, ready_sched_t* sched, size_t index,
     worker->deque.slots = calloc(capacity, sizeof(*worker->deque.slots));
     if (!worker->deque.slots) return false;
     worker->deque.mask = capacity - 1;
+    worker->deque_incarnation = obs_next_incarnation();
     worker->timer_wheel = keel_task_aligned_alloc(sizeof(*worker->timer_wheel));
     if (!worker->timer_wheel) goto fail_tw;
     memset(worker->timer_wheel, 0, sizeof(*worker->timer_wheel));

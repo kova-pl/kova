@@ -2,7 +2,7 @@
 #undef NDEBUG
 #endif
 #include <assert.h>
-#include <kova/runtime/kova_obs.h>
+#include "../../../runtime/native/kova_obs_internal.h"
 #include <kova/runtime/kova_obs_safepoint.h>
 #include <stdio.h>
 #ifdef _WIN32
@@ -143,15 +143,16 @@ static void kova_obs_check_leases(void) {
     assert(kova_exec_take(f) == other);
     kova_obs_record_t slots[10];
     kova_obs_decoded_snapshot_t snap = {.slots = slots, .capacity = 10};
+    assert(!kova_obs_wait_persisted(atomic_load(&ctrl.request), kova_obs_mono_ns() + 2000000000, NULL));
     assert(kova_obs_ring_decode_file(kova_obs_ring_worker_path(17), &snap));
     assert(snap.header.flags & KOVA_OBS_FLAG_FROZEN);
-    assert(snap.count == 8 && slots[7].event_kind == KOVA_OBS_EV_RING_FREEZE && slots[7].arg0 == KOVA_EXEC_OBS_FLUSH);
+    assert(snap.count == 7 && ctrl.ticket.trigger_kind == KOVA_EXEC_OBS_FLUSH);
     for (unsigned i = 0; i < 7; ++i) {
         assert(slots[i].event_kind == KOVA_OBS_EV_PROBE_HIT && slots[i].loc_id == 3);
         assert(!slots[i].task_id && !slots[i].arg1 && !slots[i].flags);
         assert(slots[i].arg0 == (i < 5 ? 41u : 42u));
     }
-    assert(!kova_obs_probe_install(&p));
+    assert(kova_obs_probe_install(&p));
     kova_obs_ring_test_reset();
 }
 
@@ -182,9 +183,10 @@ static void kova_obs_check_same_thread_rebind_and_reset(void) {
     assert(kova_obs_ring_read_worker_snapshot(21, &snap) && snap.count == 1 && slots[0].arg0 == 101);
     assert(kova_obs_ring_read_worker_snapshot(22, &snap) && snap.count == 1 && slots[0].arg0 == 202);
 
-    // Failed rebind (frozen ring) unbinds callback, disarms lease, and preserves unrelated flags.
+    // Failed rebind (exhausted registry) unbinds callback, disarms lease, and preserves unrelated flags.
     assert(kova_obs_ring_freeze(1, 0, NULL));
     kova_exec_request(f, other);
+    for (unsigned i = 0; i < 6; ++i) assert(kova_exec_bind_worker(30 + i));
     assert(!kova_exec_bind_worker(23));
     assert(!kova_obs_active());
     assert(kova_exec_take(f) == other);

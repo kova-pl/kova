@@ -491,7 +491,7 @@ fn main() -> i64 {
         run = subprocess.run([str(out_bin)], text=True, capture_output=True, timeout=TIMEOUT_SEC)
         self.assertEqual(run.returncode, 0, msg=run.stdout + run.stderr)
 
-    def test_obs_probe_rejects_checked_int_arith_allows_wrapping_and_f64_div(self):
+    def test_obs_probe_rejects_checked_int_arith_and_uncertified_wrap_allows_f64_div(self):
         src_add = """
 package probe_checked_add
 
@@ -536,7 +536,7 @@ fn main() -> i64 { return 0 }
         self.assertIn("E0300", res_helper.stdout + res_helper.stderr)
         self.assertIn("inc", res_helper.stdout + res_helper.stderr)
 
-        src_ok = """
+        src_wrap = """
 package probe_wrap_f64
 
 @no_panic
@@ -553,7 +553,21 @@ fn ok_probe(x: i64, a: f64, b: f64) -> (i64, f64) {
 
 fn main() -> i64 { return 0 }
 """
-        res_ok = self.check_source("probe_wrap_f64.kova", src_ok)
+        # S6 requires a cost certificate even for non-panicking method calls.
+        wrapped = self.check_source("probe_wrap_f64.kova", src_wrap)
+        self.assertNotEqual(wrapped.returncode, 0)
+        self.assertIn("obs_probe_unbounded_cost", wrapped.stdout + wrapped.stderr)
+        src_ok = """
+package probe_f64
+@obs_probe
+fn ok_div(a: f64, b: f64) -> f64 { return a / b }
+
+@obs_probe
+fn ok_zero() -> i64 { return 0 * 1 }
+
+fn main() -> i64 { return 0 }
+"""
+        res_ok = self.check_source("probe_f64.kova", src_ok)
         self.assertEqual(res_ok.returncode, 0, msg=res_ok.stdout + res_ok.stderr)
 
     def test_obs_probe_rejects_aggregate_mut_view_and_helper_write(self):

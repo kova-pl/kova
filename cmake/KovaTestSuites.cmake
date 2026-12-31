@@ -870,6 +870,16 @@ function(kova_register_rt053_tests)
     endforeach()
 endfunction()
 
+add_executable(kova_obs_header_tests tests/obs053/s1/test_header.c)
+target_include_directories(kova_obs_header_tests PRIVATE runtime/abi/include)
+set_target_properties(kova_obs_header_tests PROPERTIES C_STANDARD 99 C_EXTENSIONS OFF)
+if(MSVC)
+    target_compile_options(kova_obs_header_tests PRIVATE /std:c11 /Za)
+else()
+    target_compile_options(kova_obs_header_tests PRIVATE -std=c99 -pedantic-errors)
+endif()
+add_test(NAME kova_obs_header_tests COMMAND kova_obs_header_tests)
+
 add_executable(kova_obs_safepoint_tests tests/rt_c99/test_kova_obs_safepoint.c)
 target_compile_features(kova_obs_safepoint_tests PRIVATE c_std_11)
 kova_link_test_runtime(kova_obs_safepoint_tests)
@@ -882,17 +892,24 @@ endif()
 keel_enable_warnings(kova_obs_safepoint_tests)
 add_test(NAME kova_obs_safepoint_tests COMMAND kova_obs_safepoint_tests)
 
-add_executable(kova_obs_ring_tests tests/rt_c99/test_kova_obs_ring.c)
-target_compile_features(kova_obs_ring_tests PRIVATE c_std_11)
-kova_link_test_runtime(kova_obs_ring_tests)
-if(NOT WIN32)
-    target_link_libraries(kova_obs_ring_tests PRIVATE Threads::Threads)
-endif()
-if(APPLE)
-    target_link_options(kova_obs_ring_tests PRIVATE "LINKER:-dead_strip")
-endif()
-keel_enable_warnings(kova_obs_ring_tests)
-add_test(NAME kova_obs_ring_tests COMMAND kova_obs_ring_tests)
+foreach(case IN ITEMS ring pool rotation persistence clock)
+    if(case STREQUAL "ring")
+        set(obs_source tests/rt_c99/test_kova_obs_ring.c)
+    else()
+        set(obs_source tests/obs053/s1/test_${case}.c)
+    endif()
+    add_executable(kova_obs_${case}_tests ${obs_source})
+    target_compile_features(kova_obs_${case}_tests PRIVATE c_std_11)
+    kova_link_test_runtime(kova_obs_${case}_tests)
+    if(NOT WIN32)
+        target_link_libraries(kova_obs_${case}_tests PRIVATE Threads::Threads)
+    endif()
+    if(APPLE)
+        target_link_options(kova_obs_${case}_tests PRIVATE "LINKER:-dead_strip")
+    endif()
+    keel_enable_warnings(kova_obs_${case}_tests)
+    add_test(NAME kova_obs_${case}_tests COMMAND kova_obs_${case}_tests)
+endforeach()
 
 if(UNIX AND NOT KEEL_PREBUILT_RUNTIME_DIR)
     add_executable(kova_hotpatch_v2 tests/rt_c99/test_rt_hotpatch_v2.c)
@@ -1995,7 +2012,9 @@ set_tests_properties(kova_pack1_stackless_reclaim_admission PROPERTIES
 
 add_test(NAME kova_obs_profile_cli_tests
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kova_obs_profile.py)
-set_tests_properties(kova_obs_profile_cli_tests PROPERTIES
+add_test(NAME kova_obs_bundle_profile_tests
+    COMMAND "${Python3_EXECUTABLE}" -B tests/obs053/s1/test_profile.py)
+set_tests_properties(kova_obs_profile_cli_tests kova_obs_bundle_profile_tests PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
     TIMEOUT 300)
@@ -2190,6 +2209,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_inspect_profile_tests
         kova_pack1_stackless_reclaim_admission
         kova_obs_profile_cli_tests
+        kova_obs_bundle_profile_tests
         kova_obs_profile_unit_tests
         kova_kov1968_query_api_contracts_tests
         kova_kov1984_domain_query
@@ -2294,7 +2314,13 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_tool_dispatch_tests
         kova_hotpatch_v2
         kova_rt_wasm_json_tests
+        kova_obs_header_tests
         kova_obs_ring_tests
+        kova_obs_safepoint_tests
+        kova_obs_pool_tests
+        kova_obs_rotation_tests
+        kova_obs_persistence_tests
+        kova_obs_clock_tests
         kova_rt_sched_pressure_tests
         kova_rt_sched_deque_tests
         kova_rt_sched_timer_tests

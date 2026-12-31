@@ -6,6 +6,7 @@
 #include "rt_execution_facts.h"
 #include "rt053_hooks.h"
 #include "rt_latency.h"
+#include "obs_runtime_hooks.h"
 
 /* Non-fixture executables also link the hook-enabled runtime archive. */
 #ifdef KOVA_RT_TEST_HOOKS
@@ -1984,9 +1985,8 @@ static void sl_task_reset_linked_reuse(void* sched, sl_task_view_t* view,
     atomic_store_explicit(&t->run.wait_armed, 0u, memory_order_relaxed);
     atomic_store_explicit(&t->run.destroying, 0u, memory_order_release);
     atomic_store_explicit(&t->run.wait_linked, 0u, memory_order_relaxed);
-    t->run.reserved_link[0] = 0u;
-    t->run.reserved_link[1] = 0u;
-    t->run.reserved_link[2] = 0u;
+    t->run.facts = 0u;
+    t->run.delivery = 0;
     atomic_store_explicit(&t->run.obs_wait_gen, 0u, memory_order_relaxed);
     t->run.pin = 0u;
     t->reactor_timer = 0u;
@@ -2192,6 +2192,10 @@ void kova_sl_task_recycle(sl_task_view_t* view) {
 
 void kova_sl_task_free(sl_task_view_t* view) {
     if (!view) return;
+    if (((keel_sl_task_layout_t*)view)->run.facts) {
+        kova_execution_free(view);
+        return;
+    }
     kova_sl_task_release(view);
     kova_sl_task_recycle(view);
 }
@@ -3806,6 +3810,15 @@ static bool sl_depth_cas(sl_task_platform_t* p, uint64_t* cur, uint64_t next) {
     return won;
 }
 
+/* Only the poll owner (before commit) and the ready publisher (before
+ * submission) may update the meter. PARKED and READY_HELD transfer ownership. */
+static void sl_atomic_phase(keel_sl_task_layout_t* t, KovaExecutionPhase phase) {
+    if (t->run.facts) {
+        keel_task_envelope_64b_t* e = (void*)(uintptr_t)t->envelope;
+        kova_execution_phase_v2((uintptr_t)t, e->task_id_gen, phase);
+    }
+}
+
 int32_t kova_sl_tc_commit_park(void* task, uint64_t expected_gen) {
     sl_task_platform_t* p = sl_plat(task);
     if (!p) return KOVA_TC_PARK_FALLBACK;
@@ -3897,6 +3910,7 @@ int32_t kova_sl_tc_wake_gen(void* task, uint64_t gen) {
                     W2_INC(g_w2_tc_ready_held);
                     return KOVA_TC_WAKE_HELD;
                 }
+                ((keel_sl_task_layout_t*)task)->sched_reserved[0] = 1;
                 return KOVA_TC_WAKE_PUBLISH;
             }
             continue;
@@ -4127,6 +4141,25 @@ extern void kova_ws_submit(keel_ws_sched_t* pool, keel_sl_task_layout_t* task, b
 extern void kova_execution_phase(uintptr_t task, KovaExecutionPhase next);
 extern void kova_execution_submit(keel_ws_sched_t*, keel_sl_task_layout_t*, bool);
 
+void obs_sl_enqueue(void* task, uint64_t admission, uint16_t reason) {
+    if (!kova_obs_active()) return;
+    keel_sl_task_layout_t* t = task;
+    keel_sl_sched_layout_t* sched = (void*)(uintptr_t)t->sched;
+    keel_task_envelope_64b_t* env = (void*)(uintptr_t)t->envelope;
+    if (!env || !sched || t->run.delivery) return;
+    if (!env->task_id_gen) env->task_id_gen = obs_next_incarnation() | (UINT64_C(1) << 63);
+    obs_identity_v3_t id = obs_task_identity(env->task_id_gen, env);
+    uint16_t lane = !sched->pool ? 0 : t->run.pin ? 1 : t->sched_deadline_ns ? 2 : 3;
+    t->run.delivery = obs_enqueue(id, kova_sl_sched_handle(sched), sched->ready_count, lane,
+        admission, reason ? atomic_load(&t->run.obs_wait_gen) : 0, reason);
+}
+
+void obs_sl_dequeue(void* task) {
+    keel_sl_task_layout_t* t = task;
+    obs_dequeue(t->run.delivery);
+    t->run.delivery = 0;
+}
+
 static void sl_prepare_ready(keel_sl_sched_layout_t* s, keel_sl_task_layout_t* t,
                              uint64_t gen) {
     uint64_t word = kova_sl_tc_load(t);
@@ -4136,6 +4169,9 @@ static void sl_prepare_ready(keel_sl_sched_layout_t* s, keel_sl_task_layout_t* t
     kova_latency_sample_t* sample = sl_sample(sl_plat(t));
     if (sample) kova_latency_now(sample, KOVA_T4_HANDOFF);
     kova_execution_ready_begin(t);
+    sl_atomic_phase(t, KOVA_READY);
+    obs_sl_enqueue(t, 0, t->sched_reserved[0]);
+    t->sched_reserved[0] = 0;
     t->run.next_ready = 0;
     atomic_store_explicit(&t->run.state, 1u, memory_order_release);
     atomic_fetch_add_explicit(&s->ready_count, 1u, memory_order_relaxed);
@@ -4392,6 +4428,7 @@ bool kova_sl_task_try_park_atomic(void* sched, void* task, uint32_t park_kind) {
                                   memory_order_acquire) & shutdown_bit) != 0u) {
             (void)kova_sl_task_cancel_atomic(task, true);
         }
+        sl_atomic_phase(t_layout, KOVA_PARKED);
         int32_t res = sl_commit_atomic(task, armed_gen);
         if (res == KOVA_TC_PARK_PARKED || res == KOVA_TC_PARK_HELD) {
             /* Ownership relinquished — NEVER touch task or sched after this! */
@@ -4476,6 +4513,7 @@ bool kova_sl_task_try_park_atomic(void* sched, void* task, uint32_t park_kind) {
                                 return sl_tw_abort_arm_safe(sched, task, gen, ctx, true,
                                                             deadline, true);
                             }
+                            sl_atomic_phase(t, KOVA_PARKED);
                             int32_t res = sl_commit_atomic(task, gen);
                             if (res == KOVA_TC_PARK_PARKED || res == KOVA_TC_PARK_HELD) {
                                 return true;
@@ -4513,6 +4551,7 @@ bool kova_sl_task_try_park_atomic(void* sched, void* task, uint32_t park_kind) {
         }
         ctx->park_kind = KEEL_SL_PARK_NONE;
         ctx->park_deadline_ns = 0ULL;
+        sl_atomic_phase(t, KOVA_READY);
         int32_t res = kova_sl_tc_yield_to_scheduled(task);
         if (res == KOVA_TC_PARK_RESCHEDULE) {
             kova_sl_ready_publish_atomic(sched, task, false);

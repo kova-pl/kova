@@ -42,9 +42,13 @@ pub const KOVA_OBS_EV_UI_CACHE_PRESSURE: u16 = 0x7005
 pub const KOVA_OBS_EV_UI_FAST_REFRESH: u16 = 0x7006
 pub const KOVA_OBS_SLOW_POLL_NS: u64 = 50000
 
+pub const KOVA_OBS_EV_POLL_DURATION: u16 = 0x100c
+type KovaObsTimedSink = extern "C" fn(u64, usize, usize, usize)
 type KovaObsSink = extern "C" fn(usize)
 extern "C" fn keel_carrier_current_owner_id() -> u64
 
+@thread_local
+let mut kova_obs_timed_sink: usize = 0
 @thread_local
 let mut kova_obs_sink: usize = 0
 @thread_local
@@ -54,9 +58,45 @@ let mut kova_obs_elevated: u32 = 0
 
 @export("kova_obs_install")
 pub fn kova_obs_install(cell: usize, elevated: u32) {
+    // Only native v3 tables advertise a second callback. A legacy caller
+    // can still supply a single function pointer, including in elevated mode.
+    kova_obs_timed_sink = if cell != 0 && (elevated & 0x80000000) != 0 {
+        cell + builtin.lossy_to[usize](builtin.size_of[usize]())
+    } else { 0 }
     kova_obs_sink = cell
-    kova_obs_elevated = elevated
+    kova_obs_elevated = if cell == 0 { 0 } else { elevated & 0x7fffffff }
 }
+
+pub fn kova_obs_write_at(now: u64, record: usize, identity: usize, extension: usize) {
+    let cell = kova_obs_timed_sink
+    if cell == 0 {
+        if kova_obs_sink == 0 { return }
+        // Legacy callbacks consume the original 32-byte records only. The
+        // first identity word is task_id64. Never truncate it into an alias.
+        let slot = unsafe { *ptr.from_addr[*const KovaObsRecord](record) }
+        let id = if identity == 0 { slot.task_id as u64 } else {
+            unsafe { *ptr.from_addr[*const u64](identity) }
+        }
+        let task = if id <= 4294967295 { builtin.lossy_to[u32](id) } else { 0u32 }
+        if slot.event_kind == KOVA_OBS_EV_POLL_DURATION {
+            kova_obs_write(KOVA_OBS_EV_POLL_BEGIN, 0, task, slot.loc_id, 0, slot.arg1)
+            kova_obs_write(KOVA_OBS_EV_POLL_END, 0, task, slot.loc_id, slot.arg0, slot.arg1)
+        } else if slot.event_kind >= KOVA_OBS_EV_TASK_PARK && slot.event_kind <= KOVA_OBS_EV_LOCK_RELEASE {
+            kova_obs_write(slot.event_kind, slot.flags, task, slot.loc_id, slot.arg0, slot.arg1)
+        }
+        return
+    }
+    unsafe {
+        let sink = *ptr.from_addr[*const KovaObsTimedSink](cell)
+        sink(now, record, identity, extension)
+    }
+}
+
+@export("kova_obs_is_elevated")
+pub fn kova_obs_is_elevated() -> bool { return kova_obs_elevated != 0 }
+
+@export("kova_obs_legacy")
+pub fn kova_obs_legacy() -> bool { return kova_obs_sink != 0 && kova_obs_timed_sink == 0 }
 
 @export("kova_obs_active")
 pub fn kova_obs_active() -> bool { return kova_obs_sink != 0 }
@@ -102,6 +142,13 @@ pub fn kova_obs_poll(task: u32, start: u64, end: u64) {
     if end - start <= KOVA_OBS_SLOW_POLL_NS && kova_obs_elevated == 0 { return }
     kova_obs_poll_seq = kova_obs_poll_seq.wrapping_add(1)
     let seq = kova_obs_poll_seq
+    if kova_obs_timed_sink != 0 {
+        let mut slot = KovaObsRecord { delta_ticks: 0, event_kind: KOVA_OBS_EV_POLL_DURATION,
+            flags: 0x2000, task_id: task, loc_id: 0, arg0: end - start, arg1: seq }
+        unsafe { kova_obs_write_at(end, builtin.addr(builtin.stack_addr(slot)), 0, 0) }
+        return
+    }
+    // Original single-argument callbacks still consume paired v2 events.
     kova_obs_write(KOVA_OBS_EV_POLL_BEGIN, 0, task, 0, 0, seq)
     kova_obs_write(KOVA_OBS_EV_POLL_END, 0, task, 0, end - start, seq)
 }

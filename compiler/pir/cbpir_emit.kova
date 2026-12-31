@@ -10,6 +10,7 @@ import stage1.pir.hir_to_cbpir_agg.{H2C_TOK_PLUS, H2C_TOK_MINUS, H2C_TOK_STAR,
 import stage1.pir.cbpir_format.{CBPIR_FLAG_INBOUNDS, CBPIR_FLAG_NO_OVERFLOW, CBPIR_IF_VERIFIED}
 import stage1.pir.manager_guard.{manager_guard}
 import stage1.pir.pco_manager.{specialize_manager}
+import std.text.{parse_i64}
 import stage1.pir.pco_plan
 import stage1.verify.proof_api
 import stage1.storage.map.{DomainMap}
@@ -146,21 +147,42 @@ pub fn pco_prepare_verified(hir: TypedHir, ctx: PcoContext,
         let expected = pco_site(hir, ctx, item.function_id, item.hir_site_id, stmt) ?? { return false }
         if !pco_accept(table, item, expected, ctx) { return false }
         let key = slot(item.function_id, item.hir_site_id, stmt)
-        if attrs.insert(key, expected.operation_kind).is_some() { return false }
+        let mode = match item.check_mode {
+            SiteCheckMode.VerifiedElision => expected.operation_kind,
+            SiteCheckMode.CheckedCanary => "canary",
+            SiteCheckMode.ShadowChecked => "shadow",
+            SiteCheckMode.QuarantinedChecked => "quarantine",
+            SiteCheckMode.Checked => "checked",
+        }
+        if attrs.insert(key, mode).is_some() { return false }
+        let _ = attrs.insert(key + "/id", hir_fmt_u32(item.operation_id))
+        let _ = attrs.insert(key + "/vc", item.fact.proof_vc_key.format())
+        let _ = attrs.insert(key + "/generation", f"{item.policy_generation}")
     }
     let _ = attrs.insert(PCO_VIEW, "enabled")
     return true
 }
 
-pub fn pco_take(hir: TypedHir, fid: u32, id: u32, stmt: bool) -> u16 {
-    if !hir.attributes.contains(PCO_VIEW) { return 0 }
+pub fn pco_take(hir: TypedHir, fid: u32, id: u32, stmt: bool) -> SiteCheckPlan {
+    if !hir.attributes.contains(PCO_VIEW) { return SiteCheckPlan {} }
     let key = slot(fid, id, stmt)
-    let op = hir.attributes.remove(key) ?? { return 0 }
-    if op == "index" { return CBPIR_FLAG_INBOUNDS }
-    if op == "option.some" { return CBPIR_IF_VERIFIED }
-    if op == "add" || op == "sub" || op == "mul" || op == "neg" ||
-       op == "update.add" || op == "update.sub" || op == "update.mul" { return CBPIR_FLAG_NO_OVERFLOW }
-    return 0
+    let op = hir.attributes.remove(key) ?? { return SiteCheckPlan {} }
+    let compact = hir.attributes.remove(key + "/id") ?? ""
+    let generation = hir.attributes.remove(key + "/generation") ?? ""
+    let vc = hir.attributes.remove(key + "/vc") ?? ""
+    let mut plan = SiteCheckPlan {
+        operation_id: builtin.lossy_to[u32](parse_i64(compact) ?? 0),
+        policy_generation: builtin.lossy_to[u64](parse_i64(generation) ?? 0),
+        fact_digest: vc }
+    if op == "canary" { plan.check_mode = SiteCheckMode.CheckedCanary }
+    else if op == "shadow" { plan.check_mode = SiteCheckMode.ShadowChecked }
+    else if op == "quarantine" { plan.check_mode = SiteCheckMode.QuarantinedChecked }
+    else if op != "checked" && vc != "" {
+        plan.check_mode = SiteCheckMode.VerifiedElision
+        plan.flags = if op == "index" { CBPIR_FLAG_INBOUNDS }
+            else if op == "option.some" { CBPIR_IF_VERIFIED } else { CBPIR_FLAG_NO_OVERFLOW }
+    }
+    return plan
 }
 
 pub fn pco_take_managers(hir: TypedHir, view: TypedHir, ctx: PcoContext, rows: DomainVec[PcoEvidence]) -> bool {

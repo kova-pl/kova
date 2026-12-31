@@ -5,10 +5,32 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+#define KOVA_OBS_ASSERT(expr, msg) _Static_assert(expr, msg)
+#define KOVA_OBS_ALIGN8 _Alignas(8)
+#define KOVA_OBS_ALIGNOF(type) _Alignof(type)
+#else
+#define KOVA_OBS_JOIN_(a,b) a##b
+#define KOVA_OBS_JOIN(a,b) KOVA_OBS_JOIN_(a,b)
+#define KOVA_OBS_ASSERT(expr, msg) typedef char KOVA_OBS_JOIN(KOVA_OBS_ASSERT_PREFIX, __LINE__)[(expr) ? 1 : -1]
+#if defined(_MSC_VER)
+#define KOVA_OBS_ALIGN8 __declspec(align(8))
+#define KOVA_OBS_ALIGNOF(type) __alignof(type)
+#elif defined(__GNUC__) || defined(__clang__)
+#define KOVA_OBS_ALIGN8 __attribute__((aligned(8)))
+#define KOVA_OBS_ALIGNOF(type) __alignof__(type)
+#else
+#define KOVA_OBS_ALIGN8
+#define KOVA_OBS_ALIGNOF(type) offsetof(struct { char c; type value; }, value)
+#endif
+#endif
+
+#define KOVA_OBS_ASSERT_PREFIX kova_obs_assert_
 #define KOVA_OBS_RING_MAGIC "KOBS"
 #define KOVA_OBS_ABI_MAJOR 2u
 #define KOVA_OBS_ABI_MINOR 0u
 #define KOVA_OBS_REGISTRY_VERSION 2u
+// V2 file limits only. V3 negotiates its pool at startup.
 #define KOVA_OBS_RING_DEFAULT_SLOTS 4092u
 #define KOVA_OBS_RING_MAX_SLOTS 16384u
 #define KOVA_OBS_RING_MAX_TOTAL_BYTES (4u * 1024u * 1024u)
@@ -31,6 +53,7 @@ enum {
     KOVA_OBS_EV_LOCK_CONTENDED = 0x1009,
     KOVA_OBS_EV_LOCK_ACQUIRE = 0x100a,
     KOVA_OBS_EV_LOCK_RELEASE = 0x100b,
+    KOVA_OBS_EV_POLL_DURATION = 0x100c, // elapsed_ns, poll sequence
     KOVA_OBS_EV_ARENA_CHUNK_BORROW = 0x2001,
     KOVA_OBS_EV_CHUNK_POOL_MISS = 0x2002,
     KOVA_OBS_EV_ARENA_ADAPTIVE_SHRINK = 0x2003,
@@ -100,31 +123,31 @@ typedef struct kova_obs_ring_header {
     uint32_t flags;
 } kova_obs_ring_header_t;
 
-_Static_assert(sizeof(kova_obs_ring_header_t) == 128, "ring_header size");
-_Static_assert(offsetof(kova_obs_ring_header_t, magic) == 0, "magic");
-_Static_assert(offsetof(kova_obs_ring_header_t, abi_major) == 4, "abi_major");
-_Static_assert(offsetof(kova_obs_ring_header_t, abi_minor) == 5, "abi_minor");
-_Static_assert(offsetof(kova_obs_ring_header_t, header_bytes) == 6, "header_bytes");
-_Static_assert(offsetof(kova_obs_ring_header_t, machine) == 8, "machine");
-_Static_assert(offsetof(kova_obs_ring_header_t, build_id_kind) == 10, "build_id_kind");
-_Static_assert(offsetof(kova_obs_ring_header_t, build_id_len) == 11, "build_id_len");
-_Static_assert(offsetof(kova_obs_ring_header_t, registry_version) == 12, "registry_version");
-_Static_assert(offsetof(kova_obs_ring_header_t, text_rva) == 16, "text_rva");
-_Static_assert(offsetof(kova_obs_ring_header_t, build_id) == 24, "build_id");
-_Static_assert(offsetof(kova_obs_ring_header_t, ticks_per_second) == 56, "ticks_per_second");
-_Static_assert(offsetof(kova_obs_ring_header_t, next_seq) == 64, "next_seq");
-_Static_assert(offsetof(kova_obs_ring_header_t, origin_ticks) == 72, "origin_ticks");
-_Static_assert(offsetof(kova_obs_ring_header_t, origin_unix_ns) == 80, "origin_unix_ns");
-_Static_assert(offsetof(kova_obs_ring_header_t, run_id) == 88, "run_id");
-_Static_assert(offsetof(kova_obs_ring_header_t, worker_id) == 104, "worker_id");
-_Static_assert(offsetof(kova_obs_ring_header_t, slot_count) == 108, "slot_count");
-_Static_assert(offsetof(kova_obs_ring_header_t, dropped_events) == 112, "dropped_events");
-_Static_assert(offsetof(kova_obs_ring_header_t, slot_bytes) == 120, "slot_bytes");
-_Static_assert(offsetof(kova_obs_ring_header_t, clock_kind) == 122, "clock_kind");
-_Static_assert(offsetof(kova_obs_ring_header_t, flags) == 124, "flags");
+KOVA_OBS_ASSERT(sizeof(kova_obs_ring_header_t) == 128, "ring_header size");
+KOVA_OBS_ASSERT(offsetof(kova_obs_ring_header_t, magic) == 0, "magic");
+KOVA_OBS_ASSERT(offsetof(kova_obs_ring_header_t, abi_major) == 4, "abi_major");
+KOVA_OBS_ASSERT(offsetof(kova_obs_ring_header_t, abi_minor) == 5, "abi_minor");
+KOVA_OBS_ASSERT(offsetof(kova_obs_ring_header_t, header_bytes) == 6, "header_bytes");
+KOVA_OBS_ASSERT(offsetof(kova_obs_ring_header_t, machine) == 8, "machine");
+KOVA_OBS_ASSERT(offsetof(kova_obs_ring_header_t, build_id_kind) == 10, "build_id_kind");
+KOVA_OBS_ASSERT(offsetof(kova_obs_ring_header_t, build_id_len) == 11, "build_id_len");
+KOVA_OBS_ASSERT(offsetof(kova_obs_ring_header_t, registry_version) == 12, "registry_version");
+KOVA_OBS_ASSERT(offsetof(kova_obs_ring_header_t, text_rva) == 16, "text_rva");
+KOVA_OBS_ASSERT(offsetof(kova_obs_ring_header_t, build_id) == 24, "build_id");
+KOVA_OBS_ASSERT(offsetof(kova_obs_ring_header_t, ticks_per_second) == 56, "ticks_per_second");
+KOVA_OBS_ASSERT(offsetof(kova_obs_ring_header_t, next_seq) == 64, "next_seq");
+KOVA_OBS_ASSERT(offsetof(kova_obs_ring_header_t, origin_ticks) == 72, "origin_ticks");
+KOVA_OBS_ASSERT(offsetof(kova_obs_ring_header_t, origin_unix_ns) == 80, "origin_unix_ns");
+KOVA_OBS_ASSERT(offsetof(kova_obs_ring_header_t, run_id) == 88, "run_id");
+KOVA_OBS_ASSERT(offsetof(kova_obs_ring_header_t, worker_id) == 104, "worker_id");
+KOVA_OBS_ASSERT(offsetof(kova_obs_ring_header_t, slot_count) == 108, "slot_count");
+KOVA_OBS_ASSERT(offsetof(kova_obs_ring_header_t, dropped_events) == 112, "dropped_events");
+KOVA_OBS_ASSERT(offsetof(kova_obs_ring_header_t, slot_bytes) == 120, "slot_bytes");
+KOVA_OBS_ASSERT(offsetof(kova_obs_ring_header_t, clock_kind) == 122, "clock_kind");
+KOVA_OBS_ASSERT(offsetof(kova_obs_ring_header_t, flags) == 124, "flags");
 
 typedef struct kova_obs_record {
-    _Alignas(8) uint32_t delta_ticks;
+    KOVA_OBS_ALIGN8 uint32_t delta_ticks;
     uint16_t event_kind;
     uint16_t flags;
     uint32_t task_id;
@@ -133,18 +156,20 @@ typedef struct kova_obs_record {
     uint64_t arg1;
 } kova_obs_record_t;
 
-_Static_assert(sizeof(kova_obs_record_t) == 32, "record size");
-_Static_assert(offsetof(kova_obs_record_t, delta_ticks) == 0, "delta_ticks");
-_Static_assert(offsetof(kova_obs_record_t, event_kind) == 4, "event_kind");
-_Static_assert(offsetof(kova_obs_record_t, flags) == 6, "flags");
-_Static_assert(offsetof(kova_obs_record_t, task_id) == 8, "task_id");
-_Static_assert(offsetof(kova_obs_record_t, loc_id) == 12, "loc_id");
-_Static_assert(offsetof(kova_obs_record_t, arg0) == 16, "arg0");
-_Static_assert(offsetof(kova_obs_record_t, arg1) == 24, "arg1");
+KOVA_OBS_ASSERT(sizeof(kova_obs_record_t) == 32, "record size");
+KOVA_OBS_ASSERT(offsetof(kova_obs_record_t, delta_ticks) == 0, "delta_ticks");
+KOVA_OBS_ASSERT(offsetof(kova_obs_record_t, event_kind) == 4, "event_kind");
+KOVA_OBS_ASSERT(offsetof(kova_obs_record_t, flags) == 6, "flags");
+KOVA_OBS_ASSERT(offsetof(kova_obs_record_t, task_id) == 8, "task_id");
+KOVA_OBS_ASSERT(offsetof(kova_obs_record_t, loc_id) == 12, "loc_id");
+KOVA_OBS_ASSERT(offsetof(kova_obs_record_t, arg0) == 16, "arg0");
+KOVA_OBS_ASSERT(offsetof(kova_obs_record_t, arg1) == 24, "arg1");
 
-_Static_assert(_Alignof(kova_obs_record_t) == 8, "record alignment");
-_Static_assert(sizeof(kova_obs_ring_header_t) + KOVA_OBS_RING_DEFAULT_SLOTS * sizeof(kova_obs_record_t)
+KOVA_OBS_ASSERT(KOVA_OBS_ALIGNOF(kova_obs_record_t) == 8, "record alignment");
+KOVA_OBS_ASSERT(sizeof(kova_obs_ring_header_t) + KOVA_OBS_RING_DEFAULT_SLOTS * sizeof(kova_obs_record_t)
                    == 128u * 1024u, "default ring budget");
+
+#undef KOVA_OBS_ASSERT_PREFIX
 
 typedef struct {
     uint32_t epoch, workers, flush_errors;
@@ -171,6 +196,7 @@ void kova_obs_emit(uint16_t event_kind, uint16_t flags, uint32_t task_id, uint32
                    uint64_t arg0, uint64_t arg1);
 bool kova_obs_ring_is_frozen(void);
 bool kova_obs_ring_freeze(uint32_t trigger_kind, uint64_t trigger_task_id, kova_obs_freeze_summary_t *out);
+// A freeze persists a logical cut. Recording continues in a private segment.
 // Read frozen files or quiescent workers only.
 bool kova_obs_ring_dump_to_file(const char *path);
 bool kova_obs_ring_decode_file(const char *path, kova_obs_decoded_snapshot_t *out);

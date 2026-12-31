@@ -1,0 +1,289 @@
+//! Build once per normalized capture. Each node stores the interval ending
+//! at that event and the predecessor which made the transition possible.
+package kova_stage1
+
+import std.collections.{Vec}
+import std.obs.capture_index.{radix_word, row_numbers, CaptureIndex, IndexedEvent, same_task, same_resource,
+    PARK, RUNNABLE, DISPATCH, ACQUIRE, COMPLETE, ENQUEUE}
+
+pub const OFFER: u32 = 20
+pub const ADMIT: u32 = 21
+pub const YIELD_COMMIT: u32 = 22
+pub const FINISH: u32 = 23
+
+pub const ADMISSION: i64 = 0
+pub const INITIAL_RUNNABLE: i64 = 1
+pub const SUBSEQUENT_RUNNABLE: i64 = 2
+pub const EXECUTING: i64 = 3
+pub const PARKED_IO: i64 = 4
+pub const PARKED_LOCK: i64 = 5
+pub const PARKED_CHANNEL: i64 = 6
+pub const PARKED_TIMER: i64 = 7
+pub const PARKED_CHILD: i64 = 8
+pub const PARKED_OTHER: i64 = 9
+pub const UNKNOWN: i64 = 10
+
+pub const CLEANUP: u32 = 1
+pub const ALLOCATION: u32 = 2
+pub const CASCADE_DROP: u32 = 4
+pub const CANCELLATION: u32 = 8
+pub const GC: u32 = 16
+pub const RECLAMATION: u32 = 32
+
+pub const JOIN_ALL: u32 = 1
+pub const JOIN_ANY: u32 = 2
+pub const HANDOFF: u32 = 3
+
+// Indexed by starting event. CPU measurements cover the entire interval,
+// and carry both clock identities (migration invalidates a thread sample).
+pub struct Measurement {
+    pub reason: i64, pub overlays: u32, pub cpu_ns: Option[u64],
+    pub clock_begin: u64, pub clock_end: u64, pub uncertainty_ns: u64,
+    pub dependency: u32, pub required: i64,
+}
+
+pub fn unmeasured() -> Measurement {
+    return Measurement { reason: PARKED_OTHER, overlays: 0, cpu_ns: None,
+        clock_begin: 0, clock_end: 0, uncertainty_ns: 0, dependency: 0, required: 0 }
+}
+
+// Explicit membership records from the request. The child start and
+// completion must belong to the same task incarnation and trace.
+pub struct Dependency {
+    pub park: i64, pub start: i64, pub completion: i64,
+}
+
+pub struct PathNode {
+    pub previous: i64, pub first: i64, pub state: i64, pub selected: i64,
+    pub count: i64, pub invalid: bool, pub tied: bool, pub measurement: Measurement,
+}
+
+pub struct Latency {
+    pub ns: [11]u64,
+    pub executing_cpu: u64, pub executing_descheduled: u64, pub executing_cpu_unknown: u64,
+    pub cleanup_overlay: u64, pub allocation_overlay: u64, pub cascade_drop_overlay: u64,
+    pub cancellation_overlay: u64, pub gc_overlay: u64, pub reclamation_overlay: u64,
+    pub ambiguous: bool,
+}
+
+fn transition(a: IndexedEvent, b: IndexedEvent, m: Measurement) -> i64 {
+    if a.kind == OFFER && b.kind == ADMIT { return ADMISSION }
+    if b.kind == DISPATCH {
+        if a.kind == ADMIT { return INITIAL_RUNNABLE }
+        if a.kind == YIELD_COMMIT || a.kind == RUNNABLE || a.kind == ENQUEUE { return SUBSEQUENT_RUNNABLE }
+    }
+    if a.kind == DISPATCH && (b.kind == PARK || b.kind == YIELD_COMMIT || b.kind == FINISH || b.kind == COMPLETE) {
+        return EXECUTING
+    }
+    if a.kind == PARK && (b.kind == RUNNABLE || b.kind == ACQUIRE) &&
+        a.wait_gen == b.wait_gen && m.reason >= PARKED_IO && m.reason <= PARKED_OTHER {
+        return m.reason
+    }
+    return UNKNOWN
+}
+
+fn later(a: IndexedEvent, b: IndexedEvent) -> bool {
+    if a.time != b.time { return a.time > b.time }
+    if a.id.producer != b.id.producer { return a.id.producer > b.id.producer }
+    return a.id.sequence > b.id.sequence
+}
+
+pub fn latency_dag(index: CaptureIndex, measures: []Measurement, edges: []Dependency) -> Vec[PathNode] {
+    let rows = index.event_rows.as_slice()
+    let gaps = index.gap_flags.as_slice()
+    let mut nodes = Vec[PathNode].with_capacity(rows.len())
+    for i in 0..rows.len() {
+        nodes.push(PathNode { previous: -1, first: i, state: UNKNOWN, selected: -1,
+            count: 0, invalid: false, tied: false, measurement: unmeasured() })
+    }
+    let chain = nodes.as_mut_slice()
+    // A dense identity per task incarnation, shared across its completions.
+    let mut subject = row_numbers(rows.len())
+    defer subject.drop()
+    let mut prev: i64 = -1
+    for i in index.task_rows.as_slice() {
+        let e = rows[i]
+        let continuing = prev >= 0 && same_task(e.task,rows[prev].task)
+        if continuing {
+            let id = subject.as_slice()[prev]
+            subject.as_mut_slice()[i] = id
+        }
+        if continuing && e.kind != OFFER &&
+            rows[prev].kind != FINISH && e.trace.hi == rows[prev].trace.hi && e.trace.lo == rows[prev].trace.lo {
+            chain[i].previous = prev
+            chain[i].first = chain[prev].first
+            if gaps[i] == 0 && gaps[prev] == 0 && e.task.task != 0 {
+                let m = if prev < measures.len() { measures[prev] } else { unmeasured() }
+                chain[i].state = transition(rows[prev],e,m)
+                chain[i].measurement = m
+            }
+        }
+        prev = i
+    }
+    let mut used = Vec[i64].with_capacity(rows.len())
+    defer used.drop()
+    for _ in 0..rows.len() { used.push(-1) }
+    // Group memberships by park so another wait cannot overwrite its
+    // distinct-child marks. Duplicate membership is invalid evidence.
+    let mut order = row_numbers(edges.len())
+    defer order.drop()
+    let mut tmp = row_numbers(edges.len())
+    defer tmp.drop()
+    let mut keys = Vec[u64].with_capacity(edges.len())
+    defer keys.drop()
+    for edge in edges { keys.push(builtin.bitcast[u64](edge.park)) }
+    radix_word(order.as_mut_slice(),tmp.as_mut_slice(),keys.as_slice())
+    for j in order.as_slice() {
+        let edge = edges[j]
+        let p = edge.park
+        if p < 0 || p >= rows.len() || rows[p].kind != PARK { continue }
+        let r = index.wake(p)
+        if r < 0 || chain[r].previous != p { continue }
+        let m = chain[r].measurement
+        let c = edge.completion
+        let a = edge.start
+        if a < 0 || a >= rows.len() || c < 0 || c >= rows.len() ||
+            chain[c].first != a || gaps[a] != 0 || gaps[c] != 0 || rows[c].task.task == 0 ||
+            same_task(rows[c].task,rows[p].task) ||
+            rows[c].time < rows[p].time || rows[a].time > rows[c].time ||
+            rows[c].trace.hi != rows[p].trace.hi || rows[c].trace.lo != rows[p].trace.lo ||
+            (rows[c].kind != FINISH && rows[c].kind != COMPLETE) ||
+            (m.dependency == HANDOFF && (rows[p].ticket == 0 || rows[c].ticket != rows[p].ticket ||
+                !same_resource(rows[p].resource,rows[c].resource))) {
+            chain[r].invalid = true
+            continue
+        }
+        let child = subject.as_slice()[c]
+        let winner = index.parents.as_slice()[r] == c
+        if used.as_slice()[child] == r ||
+            ((m.dependency != JOIN_ANY || winner) && rows[c].time > rows[r].time) {
+            chain[r].invalid = true
+            continue
+        }
+        used.as_mut_slice()[child] = r
+        chain[r].count += 1
+        let old = chain[r].selected
+        if m.dependency == JOIN_ALL {
+            if old < 0 || rows[c].time > rows[old].time { chain[r].tied = false }
+            else if rows[c].time == rows[old].time { chain[r].tied = true }
+            if old < 0 || later(rows[c],rows[old]) { chain[r].selected = c }
+        } else if (m.dependency == JOIN_ANY || m.dependency == HANDOFF) && winner {
+            chain[r].selected = c
+        }
+    }
+    for i in 0..rows.len() {
+        let m = chain[i].measurement
+        if m.dependency != 0 && (chain[i].invalid || chain[i].selected < 0 ||
+            m.required <= 0 || chain[i].count != m.required || chain[i].state < PARKED_IO ||
+            chain[i].state > PARKED_OTHER) {
+            chain[i].state = UNKNOWN
+            chain[i].selected = -1
+        }
+    }
+    // A dependency can form a cycle through several chains even when all
+    // endpoints have the same timestamp. Reject the cyclic wait edges.
+    let marks = used.as_mut_slice()
+    for i in 0..rows.len() { marks[i] = 0 }
+    for i in 0..rows.len() {
+        let mut j = i
+        while j >= 0 && marks[j] == 0 {
+            marks[j] = 1
+            j = if chain[j].selected >= 0 { chain[j].selected } else { chain[j].previous }
+        }
+        if j >= 0 && marks[j] == 1 {
+            while marks[j] == 1 {
+                marks[j] = 2
+                let dep = chain[j].selected
+                if dep >= 0 {
+                    chain[j].state = UNKNOWN
+                    chain[j].selected = -1
+                    j = dep
+                } else { j = chain[j].previous }
+            }
+        }
+        j = i
+        while j >= 0 && marks[j] == 1 {
+            marks[j] = 2
+            j = if chain[j].selected >= 0 { chain[j].selected } else { chain[j].previous }
+        }
+    }
+    return move nodes
+}
+
+fn contribute(mut out: Latency, state: i64, n: u64, m: Measurement, whole: bool) {
+    out.ns[state] += n
+    if state == EXECUTING {
+        if let Some(cpu) = m.cpu_ns {
+            if whole && m.clock_begin != 0 && m.clock_begin == m.clock_end &&
+                (cpu <= n || cpu-n <= m.uncertainty_ns) {
+                let measured = if cpu < n { cpu } else { n }
+                out.executing_cpu += measured
+                out.executing_descheduled += n-measured
+            } else { out.executing_cpu_unknown += n }
+        } else { out.executing_cpu_unknown += n }
+    }
+    if state < EXECUTING || state == UNKNOWN { return }
+    if (m.overlays & CLEANUP) != 0 {
+        out.cleanup_overlay += n
+        if (m.overlays & CASCADE_DROP) != 0 { out.cascade_drop_overlay += n }
+    }
+    if (m.overlays & ALLOCATION) != 0 { out.allocation_overlay += n }
+    if (m.overlays & CANCELLATION) != 0 { out.cancellation_overlay += n }
+    if (m.overlays & GC) != 0 { out.gc_overlay += n }
+    if (m.overlays & RECLAMATION) != 0 { out.reclamation_overlay += n }
+}
+
+struct Frontier { row: i64, begin: u64, end: u64 }
+
+// Iterative backtracking. Parent prefix, child overlap and residual wait
+// partition each splice. Strictly earlier predecessors rule out cycles
+// except at equal timestamps, where the identity chain is also checked.
+pub fn critical_path(index: CaptureIndex, nodes: []PathNode, terminal: i64, begin: u64, end: u64) -> Latency {
+    let mut out = Latency { ns: [0; 11], executing_cpu: 0, executing_descheduled: 0, executing_cpu_unknown: 0,
+        cleanup_overlay: 0, allocation_overlay: 0, cascade_drop_overlay: 0,
+        cancellation_overlay: 0, gc_overlay: 0, reclamation_overlay: 0, ambiguous: false }
+    if begin >= end { return out }
+    let rows = index.event_rows.as_slice()
+    if terminal < 0 || terminal >= rows.len() || nodes.len() != rows.len() ||
+        (rows[terminal].kind != FINISH && rows[terminal].kind != COMPLETE) {
+        out.ns[UNKNOWN] = end-begin
+        return out
+    }
+    let mut stack = Vec[Frontier].new()
+    defer stack.drop()
+    stack.push(Frontier { row: terminal, begin: begin, end: end })
+    while let Some(part) = stack.pop() {
+        let mut i = part.row
+        let mut hi = part.end
+        while i >= 0 && hi > part.begin {
+            let node = nodes[i]
+            if hi > rows[i].time {
+                let gap = if rows[i].time > part.begin { rows[i].time } else { part.begin }
+                out.ns[UNKNOWN] += hi-gap
+                hi = gap
+            }
+            let p = node.previous
+            if p < 0 || hi <= part.begin { break }
+            let lo = if rows[p].time > part.begin { rows[p].time } else { part.begin }
+            if hi > lo {
+                let c = node.selected
+                if c >= 0 && node.tied { out.ambiguous = true }
+                if c >= 0 && rows[c].time > lo && rows[nodes[c].first].time < hi {
+                    let left = if rows[nodes[c].first].time > lo { rows[nodes[c].first].time } else { lo }
+                    let right = if rows[c].time < hi { rows[c].time } else { hi }
+                    let rest = (hi-right)+(left-lo)
+                    contribute(mut out,node.state,rest,node.measurement,false)
+                    if right > left {
+                        stack.push(Frontier { row: c, begin: left, end: right })
+                    }
+                } else {
+                    contribute(mut out,node.state,hi-lo,node.measurement,hi == rows[i].time && lo == rows[p].time)
+                }
+                hi = lo
+            }
+            i = p
+        }
+        if hi > part.begin { out.ns[UNKNOWN] += hi-part.begin }
+    }
+    return out
+}

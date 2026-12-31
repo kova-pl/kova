@@ -20,6 +20,7 @@
 #include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/Metadata.h>
 #include <llvm/Support/Alignment.h>
+#include <llvm/Transforms/Utils/ModuleUtils.h>
 
 #include <algorithm>
 #include <bit>
@@ -718,6 +719,10 @@ bool PirLowerer::predeclare_functions(std::string& err) {
         } else if (defined) {
             fn->setLinkage(linkage);
         }
+        // CBPIR_FN_OBS_DESCRIPTOR is referenced only by the post-link
+        // symbol reader. Retain it across native section garbage collection.
+        if (defined && !avail_ext && !config_.is_wasm && (f.effect_mask & (UINT64_C(1) << 61)))
+            llvm::appendToUsed(mod_, {fn});
         if (defined && config_.export_only() && !config_.is_wasm)
             fn->setUWTableKind(llvm::UWTableKind::Default);
         if (vis != llvm::GlobalValue::DefaultVisibility) fn->setVisibility(vis);

@@ -1,0 +1,108 @@
+import std.obs.exporter.{IsolatedObsHub, NoopObsExporter, ObsOverflowPolicy}
+import std.obs.causal_graph.{ObsEventRecord, TaskId}
+import std.obs.projected_event.{SiteDictionary, Suppression, ProjectedEvent}
+import std.task.{monotonic_now_ns}
+import std.collections.{Vec}
+import std.io.{eprintln}
+import std.fmt.{fmt_i64}
+
+extern "C" fn keel_perf_counters_reset()
+extern "C" fn keel_perf_counters_snapshot(out: usize)
+
+@test
+fn public_scalars_only() {
+    let mut sites = SiteDictionary.new()
+    let mut audit = Suppression.empty()
+    let keys = ["http.status","ok"]
+    let secret = ["password"]
+    assert(!sites.register(1,"public",secret[..]))
+    assert(sites.register(1,"public",keys[..]))
+    let mut r = ObsEventRecord.span_exit(1,TaskId.root(),1,2,3,0,"unknown",5,100)
+    r.detail = "private"
+    r.arg1 = 1234
+    let populated = r.with_attr_str("ok","hidden").with_attr_u64("password",33)
+        .with_attr_i64("http.status",200).with_attr_bool("ok",true).with_attr_i64("unknown",99)
+    let p = sites.project(populated,mut audit)
+    assert(!sites.register(2,"later",keys[..]))
+    assert(builtin.size_of[ProjectedEvent]() == 256)
+    assert(p.label_id == 0 && p.arg1 == 0 && p.attr_count == 2)
+    assert(p.attrs[0].scalar == 200 && p.attrs[1].scalar == 1)
+    for i in 2..8 { assert(p.attrs[i].scalar == 0 && p.attrs[i].key_id == 0) }
+    for i in 0..16 { assert(p.reserved_tail[i] == 0) }
+    assert(audit.attributes == 3 && audit.details == 1 && audit.labels == 1 && audit.arguments == 1)
+    let restored = sites.resolve(p)
+    assert(restored.detail == "" && restored.label == "" && restored.attr_count == 2)
+}
+
+// Use the higher resolution raw clock only for elapsed benchmark time.
+@cfg(target_os: "macos")
+extern "C" fn clock_gettime_nsec_np(clock: i32) -> u64
+@cfg(target_os: "macos")
+fn benchmark_ns() -> i64 { return unsafe { builtin.lossy_to[i64](clock_gettime_nsec_np(4)) } }
+@cfg(target_os: "linux")
+fn benchmark_ns() -> i64 { return monotonic_now_ns() }
+@cfg(target_os: "windows")
+fn benchmark_ns() -> i64 { return monotonic_now_ns() }
+@cfg(target_os: "unknown")
+fn benchmark_ns() -> i64 { return monotonic_now_ns() }
+
+fn p99(sinks: i64) -> i64 {
+    let mut hub = IsolatedObsHub.new(16384)
+    defer hub.drop()
+    for _ in 0..sinks {
+        let handle = hub.add_sink(NoopObsExporter.new().into_exporter(),1,ObsOverflowPolicy.DropNewest)
+        handle.drop()
+    }
+    let mut times = Vec[i64].with_capacity(16384)
+    defer times.drop()
+    let mut counters: [18]u64 = [0; 18]
+    let r = ObsEventRecord.span_exit(3,TaskId.root(),1,2,3,0,"private",5,20)
+    unsafe { keel_perf_counters_reset() }
+    for _ in 0..16384 {
+        let start = benchmark_ns()
+        let result = hub.emit(r)
+        let elapsed = benchmark_ns()-start
+        assert(result.admitted)
+        times.push(elapsed)
+    }
+    unsafe { keel_perf_counters_snapshot(builtin.addr(counters[..].as_mut_ptr())) }
+    // heap_alloc_total follows thirteen event totals in rt_perf_counters.h.
+    assert(counters[13] == 0)
+    times.sort_by(|a,b| a < b)
+    return times.as_slice()[16220]
+}
+
+fn median(n: i64, mut samples: Vec[i64]) -> i64 {
+    samples.sort_by(|a,b| a < b)
+    let result = samples.as_slice()[samples.len()/2]
+    eprintln("sinks=" + fmt_i64(n) + " allocs=0 median p99 ns=" + fmt_i64(result))
+    return result
+}
+
+@test
+fn publication_p99() {
+    let mut zero = Vec[i64].new()
+    let mut one = Vec[i64].new()
+    let mut eight = Vec[i64].new()
+    let mut many = Vec[i64].new()
+    defer zero.drop()
+    defer one.drop()
+    defer eight.drop()
+    defer many.drop()
+    // Alternate the comparison order to share clock and scheduler drift.
+    for i in 0..9 {
+        zero.push(p99(0))
+        if i % 2 == 0 {
+            one.push(p99(1))
+            many.push(p99(32))
+        } else {
+            many.push(p99(32))
+            one.push(p99(1))
+        }
+        eight.push(p99(8))
+    }
+    let _ = median(0,mut zero)
+    let baseline = median(1,mut one)
+    let _ = median(8,mut eight)
+    assert(median(32,mut many)*100 <= baseline*110)
+}

@@ -1,12 +1,13 @@
 // Growth provenance occupies the unused tail of the 64-byte chunk header.
 package rt.mem.arena_observation
 
-import rt.obs.kova_obs_emit.{kova_obs_active, kova_obs_manager, KOVA_OBS_EV_ARENA_BLOAT_RETIRE}
+import rt.obs.kova_obs_emit.{kova_obs_write_at, kova_obs_active, kova_obs_manager, KOVA_OBS_EV_ARENA_BLOAT_RETIRE}
 
 import rt.atomic.{atomic_load_u32, atomic_store_u32, atomic_load_u64,
     atomic_cmpxchg_u64_raw, atomic_load_i64, atomic_cmpxchg_i64_raw}
 import rt.mem.arena_layout.{at, store, Arena, Manager, Header, Birth, SLOT_ALIGN}
 
+extern "C" fn obs_episode(kind: u16, resource: u64, task: u64, bytes: u64, budget: u64, detail: u16)
 extern "C" fn keel_mem_obs_storage() -> usize
 extern "C" fn keel_mem_capture_stack_id(caller_pc: u64) -> u32
 extern "C" fn getenv(name: String) -> usize
@@ -107,6 +108,15 @@ fn lookup(id: u32, out: usize) -> bool {
 
 @io
 pub fn observe_growth(base: usize, arena: Arena, slack: usize, caller_pc: u64) -> usize {
+    // A growth allocation has exhausted the current chunk. Record the
+    // first outstanding chunk until retirement, independently of PC sampling.
+    if kova_obs_active() {
+        unsafe {
+            let used = (*at[Header](arena.chunk)).used_bytes
+            obs_episode(0x1110, arena.generation, 0, builtin.lossy_to[u64](used),
+                builtin.lossy_to[u64](arena.budget_bytes), 1)
+        }
+    }
     if atomic_load_u32(mode_slot(), .Relaxed) == 0 { return 0 }
     let limit = if slack < MAX_OFFSET { slack } else { MAX_OFFSET }
     let sample = mix(base as u64 ^ arena.generation)
@@ -150,6 +160,12 @@ pub fn warn_high_watermark(used: i64, budget: i64) {
 @export("keel_mem_warn_arena_bloat")
 @io
 pub fn warn_arena_bloat(label_ptr: usize, used_bytes: i64, live_objects: i64) {
+    // Retirement must clear a growth ticket even after a worker detaches.
+    unsafe {
+        let manager = at[Manager](label_ptr + 64 - builtin.size_of[Manager]() as usize)
+        obs_episode(0x1111, (*manager).arena.generation, 0, 0,
+            builtin.lossy_to[u64]((*manager).arena.budget_bytes), 2)
+    }
     if !unsafe { keel_mem_arena_tracking_active() } { return }
     if live_objects <= 0 || used_bytes <= 0 { return }
     let allocs = live_objects as u64
@@ -166,4 +182,10 @@ pub fn warn_arena_bloat(label_ptr: usize, used_bytes: i64, live_objects: i64) {
         keel_mem_arena_record_allocs(allocs)
         keel_mem_arena_check_bloat_cstr(label_ptr, peak, 0, allocs)
     }
+}
+
+// Keep the timed callback in the same archive member as the installed TLS sink.
+@export("kova_obs_runtime_write_at")
+fn runtime_write_at(now: u64, record: usize, identity: usize, extension: usize) {
+    kova_obs_write_at(now, record, identity, extension)
 }

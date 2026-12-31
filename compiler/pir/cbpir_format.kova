@@ -3,6 +3,7 @@
 //! Byte-identical to the C++20 POD contract header (`cbpir_wire_contract.h` / `cbpir_wire.h`).
 package stage1.pir.cbpir_format
 
+import stage1.pir.cbpir_probe_cost.{PROBE_PREFIX, probe_payload_valid, probe_word, probe_le}
 import stage1.abi_flags.{abi_hash_str}
 import stage1.storage.bytes.{DomainBytes, domain_byte_string}
 import stage1.storage.map.{DomainMap}
@@ -161,6 +162,11 @@ pub const CBPIR_FN_MV_ARM64_DOTPROD: u32 = 0x10000000
 pub const CBPIR_FN_MV_ARM64_CRC32: u32 = 0x20000000
 pub const CBPIR_FN_MV_ARM64_SVE: u32 = 0x40000000
 pub const CBPIR_FN_MV_TARGET_MASK: u32 = 0x7F000000
+// The flags word is full. These two metadata bits live in the effect
+// word, below the wire-only shared-mono bit. Only marked declarations
+// register a descriptor, even when an identical literal is interned.
+pub const CBPIR_FN_OBS_PROBE: u64 = 0x4000000000000000
+pub const CBPIR_FN_OBS_DESCRIPTOR: u64 = 0x2000000000000000
 pub const CBPIR_FN_OPTSIZE: u32 = 0x00800000
 
 // Bit 22 is the in-memory shared-monomorphization marker. On the LLVM
@@ -964,6 +970,7 @@ impl CbpirInternPool {
 
     // Serialize all 14 tables into an immutable, 8-byte-aligned CBPIR v1 blob.
     pub fn serialize(self, module_flags: u32, pkg_name_sym: u32, entry_fn_id: u32, compute_blake3: bool) -> Result[DomainBytes, String] {
+        cbpir_validate_probes(self)?
         let span_scope_count = self.spans.len() + self.scopes.len()
         let counts: [14]i64 = [
             self.strtab.len(),
@@ -1954,6 +1961,7 @@ pub fn cbpir_decode_view_to_pool(view: CbpirView) -> Result[(CbpirInternPool, Cb
         pool.files.try_push(row) catch { pool.destroy(); return Err("cbpir_decode: oom files") }
     }
 
+    cbpir_validate_probes(pool) catch err { pool.destroy(); return Err(err) }
     return Ok((pool, view.header))
 }
 
@@ -2107,4 +2115,232 @@ pub fn cbpir_strip_sl_parent_name(name: String, effect_mask: u64) -> String {
     let n = byte_len(name)
     if slen > 0 && n > slen { return byte_slice(name, 0, n - slen) }
     return ""
+
+struct LoweredProbe {
+    units: i64 = 0, nodes: i64 = 0, reads: i64 = 0, depth: i64 = 1,
+    fingerprint: u64 = 0,
+}
+
+fn probe_range_endpoint(pool: CbpirInternPool, start: i64, at: i64, id: u32) -> Result[u64,String] {
+    let index = start + builtin.to[i64](id)
+    if index >= at { return Err("cbpir: invalid probe range operand") }
+    let op = pool.insts.index_get(index)
+    if op.opcode != CBPIR_OP_CONST || builtin.to[i64](op.op0) >= pool.consts.len() {
+        return Err("cbpir: nonconstant probe range")
+    }
+    return Ok(pool.consts.index_get(builtin.to[i64](op.op0)).bits_or_off)
+}
+
+fn probe_mix(h: u64, word: u64) -> u64 {
+    return (h ^ word).wrapping_mul(1099511628211)
+}
+
+fn probe_join(a: LoweredProbe, b: LoweredProbe, branch: bool) -> Result[LoweredProbe,String] {
+    let c = LoweredProbe {
+        units: if branch { if a.units > b.units { a.units } else { b.units } } else { a.units+b.units },
+        nodes: if branch { if a.nodes > b.nodes { a.nodes } else { b.nodes } } else { a.nodes+b.nodes },
+        reads: if branch { if a.reads > b.reads { a.reads } else { b.reads } } else { a.reads+b.reads },
+        depth: if a.depth > b.depth { a.depth } else { b.depth },
+        fingerprint: probe_mix(a.fingerprint,b.fingerprint),
+    }
+    if c.units > 128 || c.nodes > 16 || c.reads > 16 { return Err("cbpir: excessive probe cost") }
+    return Ok(c)
+}
+
+// Walk the structured emitter's tree, including both arms even for a
+// constant condition. A block has exactly one owner. Value references
+// are charged per use, with a separate bound on verifier work.
+struct ProbeWalk {
+    pod: CbpirPod, depth: i64, blocks: DomainMap[i64,bool], fuel: i64 = 256,
+}
+
+fn probe_block(pool: CbpirInternPool, mut w: ProbeWalk, id: u32) -> Result[LoweredProbe,String] {
+    let idx = builtin.to[i64](id)
+    if id >= w.pod.blocks_len || w.blocks.contains(idx) { return Err("cbpir: invalid or repeated probe block") }
+    let _ = w.blocks.insert(idx,true)
+    let b = pool.blocks.index_get(builtin.to[i64](w.pod.blocks_start)+idx)
+    let at = builtin.to[i64](b.insts_start)
+    let n = builtin.to[i64](b.insts_len)
+    if at+n > pool.extra_u32.len() || b.cleanups_len != 0 { return Err("cbpir: invalid probe block list") }
+    let mut c = LoweredProbe { fingerprint: builtin.to[u64](id) }
+    for v in [b.flags,b.insts_start,b.insts_len,b.tail_inst,b.cleanups_start,b.cleanups_len] {
+        c.fingerprint = probe_mix(c.fingerprint,builtin.to[u64](v))
+    }
+    for i in 0..n {
+        let stmt = pool.extra_u32.index_get(at+i)
+        let child = probe_inst(pool,mut w,stmt)?
+        c = probe_join(c,child,false)?
+    }
+    if b.tail_inst != CBPIR_NONE {
+        let tail = probe_inst(pool,mut w,b.tail_inst)?
+        c = probe_join(c,tail,false)?
+    }
+    return Ok(c)
+}
+
+fn probe_inst(pool: CbpirInternPool, mut w: ProbeWalk, id: u32) -> Result[LoweredProbe,String] {
+    if id >= w.pod.insts_len || w.fuel <= 0 { return Err("cbpir: invalid probe instruction graph") }
+    w.fuel -= 1
+    let start = builtin.to[i64](w.pod.insts_start)
+    let i = start+builtin.to[i64](id)
+    let op = pool.insts.index_get(i)
+    let k = op.opcode
+    let mut c = LoweredProbe { units: 1, fingerprint: builtin.to[u64](id) }
+    for v in [builtin.to[u32](k),builtin.to[u32](op.flags),op.result_id,op.type_id,op.op0,op.op1,op.op2] {
+        c.fingerprint = probe_mix(c.fingerprint,builtin.to[u64](v))
+    }
+    if k == CBPIR_OP_CONST {
+        if builtin.to[i64](op.op0) >= pool.consts.len() { return Err("cbpir: invalid probe constant") }
+        let val = pool.consts.index_get(builtin.to[i64](op.op0))
+        c.fingerprint = probe_mix(c.fingerprint,val.bits_or_off)
+        c.fingerprint = probe_mix(c.fingerprint,builtin.to[u64](val.len_or_hi))
+        c.fingerprint = probe_mix(c.fingerprint,builtin.to[u64](val.type_id))
+        return Ok(c)
+    }
+    if k == CBPIR_OP_VAR || k == CBPIR_OP_VOID_VAL || k == CBPIR_OP_SIZEOF { return Ok(c) }
+    if k == CBPIR_OP_IF_EXPR || k == CBPIR_OP_BRANCH {
+        let cond = probe_inst(pool,mut w,op.op0)?
+        let yes = probe_block(pool,mut w,op.op1)?
+        let mut no = LoweredProbe {}
+        if op.op2 != CBPIR_NONE { no = probe_block(pool,mut w,op.op2)? }
+        else if k == CBPIR_OP_IF_EXPR { return Err("cbpir: missing probe else") }
+        return probe_join(probe_join(c,cond,false)?,probe_join(yes,no,true)?,false)
+    }
+    if k == CBPIR_OP_RETURN && op.op0 == CBPIR_NONE { return Ok(c) }
+    if k == CBPIR_OP_RETURN || k == CBPIR_OP_FIELD || k == CBPIR_OP_CAST ||
+       k == CBPIR_OP_LET || (k >= CBPIR_OP_NEG && k <= CBPIR_OP_BIT_NOT) {
+        if k == CBPIR_OP_FIELD { c.reads = 1 }
+        let val = probe_inst(pool,mut w,if k == CBPIR_OP_LET { op.op1 } else { op.op0 })?
+        return probe_join(c,val,false)
+    }
+    if (k >= CBPIR_OP_ADD && k <= CBPIR_OP_LT) || (k >= CBPIR_OP_REM && k <= CBPIR_OP_LOG_OR) {
+        let lhs = probe_inst(pool,mut w,op.op0)?
+        let rhs = probe_inst(pool,mut w,op.op1)?
+        return probe_join(probe_join(c,lhs,false)?,rhs,false)
+    }
+
+    let at = builtin.to[i64](op.op0)
+    let n = builtin.to[i64](op.op1)
+    let x = pool.extra_u32
+    if n > 128 || at+n > x.len() { return Err("cbpir: invalid probe operands") }
+    for j in 0..n { c.fingerprint = probe_mix(c.fingerprint,builtin.to[u64](x.index_get(at+j))) }
+    if k == CBPIR_OP_FOR {
+        if n != 11 || x.index_get(at) != CBPIR_XTAG_VALUE || x.index_get(at+2) != CBPIR_XTAG_VALUE ||
+           x.index_get(at+4) != CBPIR_XTAG_CONST || x.index_get(at+6) != CBPIR_XTAG_BINDING ||
+           builtin.to[i64](x.index_get(at+7)) >= pool.syms.len() ||
+           builtin.to[i64](x.index_get(at+8)) >= pool.types.len() || x.index_get(at+9) != CBPIR_XTAG_BLOCK {
+            return Err("cbpir: invalid probe range")
+        }
+        let lo = probe_range_endpoint(pool,start,i,x.index_get(at+1))?
+        let hi = probe_range_endpoint(pool,start,i,x.index_get(at+3))?
+        let cid = builtin.to[i64](x.index_get(at+5))
+        if cid >= pool.consts.len() || hi < lo || hi-lo > 16 { return Err("cbpir: probe range overflow") }
+        let flag = pool.consts.index_get(cid)
+        if flag.len_or_hi != CBPIR_CONST_BOOL || flag.bits_or_off > 1 || hi-lo+flag.bits_or_off > 16 {
+            return Err("cbpir: invalid range flag")
+        }
+        c.fingerprint = probe_mix(c.fingerprint,flag.bits_or_off)
+        let trips = builtin.lossy_to[i64](hi-lo+flag.bits_or_off)
+        let low = probe_inst(pool,mut w,x.index_get(at+1))?
+        let high = probe_inst(pool,mut w,x.index_get(at+3))?
+        let mut body = probe_block(pool,mut w,x.index_get(at+10))?
+        body.units = trips*(2+body.units)
+        body.nodes = trips*(1+body.nodes)
+        body.reads *= trips
+        return probe_join(probe_join(c,low,false)?,probe_join(high,body,false)?,false)
+    }
+    if k == CBPIR_OP_CALL_RESOLVED {
+        if builtin.to[i64](op.op2) >= pool.funcs.len() ||
+           op.op1 != pool.funcs.index_get(builtin.to[i64](op.op2)).params_len {
+            return Err("cbpir: invalid probe call")
+        }
+        for j in 0..n {
+            let arg = probe_inst(pool,mut w,x.index_get(at+j))?
+            c = probe_join(c,arg,false)?
+        }
+        let mut child = lowered_probe(pool,op.op2,w.depth+1)?
+        child.depth += 1
+        return probe_join(c,child,false)
+    }
+    if k == CBPIR_OP_WITH_EXPR && n == 2 && x.index_get(at) == CBPIR_XTAG_BLOCK {
+        let body = probe_block(pool,mut w,x.index_get(at+1))?
+        return probe_join(c,body,false)
+    }
+    let indexed = k == CBPIR_OP_ARRAY_GET || k == CBPIR_OP_SLICE_INDEX
+    let assign = k == CBPIR_OP_SET || k == CBPIR_OP_UPDATE
+    if indexed { c.nodes = 1 }
+    if !((k == CBPIR_OP_EXPR_STMT && n == 2) || ((indexed || assign) && n == 4)) {
+        return Err("cbpir: unsupported lowered probe operation")
+    }
+    for j in 0..(n/2) {
+        let tag = x.index_get(at+j*2)
+        let value = x.index_get(at+j*2+1)
+        if assign && j == 0 && tag == CBPIR_XTAG_SYM && builtin.to[i64](value) < pool.syms.len() { continue }
+        if tag != CBPIR_XTAG_VALUE { return Err("cbpir: invalid probe value tag") }
+        let arg = probe_inst(pool,mut w,value)?
+        c = probe_join(c,arg,false)?
+    }
+    return Ok(c)
+}
+
+fn lowered_probe(pool: CbpirInternPool, id: u32, depth: i64) -> Result[LoweredProbe,String] {
+    if depth > 4 || builtin.to[i64](id) >= pool.funcs.len() { return Err("cbpir: invalid probe target") }
+    let f = pool.funcs.index_get(builtin.to[i64](id))
+    let pi = builtin.to[i64](f.pod_index)
+    if pi >= pool.pods.len() { return Err("cbpir: missing probe body") }
+    let pod = pool.pods.index_get(pi)
+    if pod.fn_id != id || pod.insts_len > 128 || pod.blocks_len > 128 ||
+       builtin.to[i64](pod.insts_start)+builtin.to[i64](pod.insts_len) > pool.insts.len() ||
+       builtin.to[i64](pod.blocks_start)+builtin.to[i64](pod.blocks_len) > pool.blocks.len() {
+        return Err("cbpir: invalid probe body")
+    }
+    let mut walk = ProbeWalk { pod: pod, depth: depth, blocks: DomainMap[i64,bool].new() }
+    defer walk.blocks.drop()
+    let mut c = probe_block(pool,mut walk,pod.entry_block)?
+    if walk.blocks.len() != builtin.to[i64](pod.blocks_len) { return Err("cbpir: orphan probe block") }
+    c.fingerprint = probe_mix(c.fingerprint,abi_hash_str(pool.sym_str(f.link_sym)))
+    c.fingerprint = probe_mix(c.fingerprint,builtin.to[u64](pod.insts_len))
+    return Ok(c)
+}
+
+pub fn cbpir_probe_fingerprint(pool: CbpirInternPool, id: u32, header: String) -> Result[String,String] {
+    let cost = lowered_probe(pool,id,1)?
+    return Ok(probe_le(cost.fingerprint ^ abi_hash_str(header),8))
+}
+
+pub fn cbpir_validate_probes(pool: CbpirInternPool) -> Result[void,String] {
+    let seen = DomainMap[i64,bool].new()
+    defer seen.drop()
+    for i in 0..pool.funcs.len() {
+        let marker = pool.funcs.index_get(i)
+        if (marker.effect_mask & CBPIR_FN_OBS_DESCRIPTOR) == 0 { continue }
+        let text = pool.sym_str(marker.link_sym)
+        if marker.name_sym != marker.link_sym || !starts_with(text,PROBE_PREFIX) {
+            return Err("cbpir: invalid probe marker")
+        }
+        let row = pool.syms.index_get(builtin.to[i64](marker.link_sym))
+        let p = byte_slice(text,byte_len(PROBE_PREFIX),byte_len(text))
+        if !probe_payload_valid(p) || abi_hash_str(text) != row.hash { return Err("cbpir: malformed probe descriptor") }
+        let id = builtin.truncate[u32](probe_word(p,12,4))
+        let idx = builtin.to[i64](id)
+        if idx >= pool.funcs.len() || seen.contains(idx) ||
+           (pool.funcs.index_get(idx).effect_mask & CBPIR_FN_OBS_PROBE) == 0 { return Err("cbpir: ambiguous probe identity") }
+        let _ = seen.insert(idx,true)
+        let decl = pool.funcs.index_get(idx)
+        if (abi_hash_str(pool.sym_str(decl.link_sym)) & 0xffffffff) != probe_word(p,8,4) {
+            return Err("cbpir: wrong probe site")
+        }
+        let c = lowered_probe(pool,id,1)?
+        if c.units > builtin.lossy_to[i64](probe_word(p,16,4)) || c.nodes > builtin.lossy_to[i64](probe_word(p,24,4)) ||
+           c.reads > builtin.lossy_to[i64](probe_word(p,20,4)) || c.depth > builtin.lossy_to[i64](probe_word(p,32,2)) ||
+           (c.fingerprint ^ abi_hash_str(byte_slice(p,0,112))) != probe_word(p,56,8) {
+            return Err("cbpir: lowered probe exceeds certificate or fingerprint mismatch")
+        }
+    }
+    for i in 0..pool.funcs.len() {
+        if (pool.funcs.index_get(i).effect_mask & CBPIR_FN_OBS_PROBE) != 0 && !seen.contains(i) {
+            return Err("cbpir: missing probe descriptor")
+        }
+    }
+    return Ok(void)
 }

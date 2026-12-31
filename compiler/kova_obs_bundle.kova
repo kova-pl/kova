@@ -1,0 +1,142 @@
+package kova_stage1
+
+import obs_client.{obs_read_le}
+import std.bytes.{Bytes}
+
+// Directory-first reads keep the caller's file handle and I/O policy outside
+// the decoder. A worker frame is at most 256 + 16384 * 176 bytes.
+pub struct ObsBundleEntry {
+    pub kind: u64, pub worker: u64, pub binding: u64, pub crc: u64,
+    pub offset: i64, pub length: i64,
+}
+
+pub fn obs_crc(data: []u8, zero_at: i64) -> u64 {
+    let mut crc: u32 = 0xffffffff
+    for i in 0..data.len() {
+        if i < zero_at || i >= zero_at + 4 { crc ^= builtin.to[u32](data[i]) }
+        for _ in 0..8 {
+            crc = if (crc & 1) == 0 { crc >> 1 } else { (crc >> 1) ^ 0xedb88320 }
+        }
+    }
+    return builtin.to[u64](crc ^ 0xffffffff)
+}
+
+pub fn obs_v3_validate(f: []u8) -> bool {
+    if f.len() < 256 || obs_read_le(f,0,8) != 0x0100000353424f4b ||
+        obs_read_le(f,12,4) != 3 || obs_read_le(f,120,2) != 32 ||
+        obs_read_le(f,56,8) != 1000000000 || obs_read_le(f,122,2) != 1 ||
+        obs_read_le(f,11,1) > 32 || obs_read_le(f,200,8) == 0 || obs_read_le(f,232,4) == 0 ||
+        obs_crc(f[0..256],252) != obs_read_le(f,252,4) { return false }
+    let n = obs_read_le(f,236,4)
+    let cap = obs_read_le(f,108,4)
+    let end = obs_read_le(f,64,8)
+    let first = obs_read_le(f,128,8)
+    let marker = obs_read_le(f,144,8)
+    return cap >= 256 && cap <= 16384 && n <= cap && n == obs_read_le(f,240,4) &&
+        n == obs_read_le(f,244,4) && f.len() == 256 + 176*builtin.lossy_to[i64](n) &&
+        end >= n && first == end - n && first >= obs_read_le(f,216,8) &&
+        obs_read_le(f,152,4) <= 1 && (marker == 0xffffffffffffffff || marker < first)
+}
+
+fn obs_bundle_count(header: []u8, size: i64) -> Result[i64, String] {
+    if size < 64 || size > 536870912 || header.len() < 64 ||
+        obs_read_le(header,0,4) != 0x444e424b || obs_read_le(header,4,2) != 1 ||
+        obs_read_le(header,36,4) != 32 || obs_read_le(header,40,8) != builtin.lossy_to[u64](size) ||
+        obs_crc(header[0..64],60) != obs_read_le(header,60,4) { return Err("invalid KBND header") }
+    let n = builtin.lossy_to[i64](obs_read_le(header,32,4))
+    if n < 1 || n > 65536 || 64 + n*32 > size { return Err("invalid KBND directory size") }
+    return Ok(n)
+}
+
+pub fn obs_bundle_entry(directory: []u8, i: i64) -> ObsBundleEntry {
+    let at = i*32
+    return ObsBundleEntry { kind: obs_read_le(directory,at,2), worker: obs_read_le(directory,at+4,4),
+        binding: obs_read_le(directory,at+8,4), crc: obs_read_le(directory,at+12,4),
+        offset: builtin.lossy_to[i64](obs_read_le(directory,at+16,8)),
+        length: builtin.lossy_to[i64](obs_read_le(directory,at+24,8)) }
+}
+
+fn obs_validate_directory(dir: []u8, n: i64, size: i64) -> Result[void, String] {
+    if dir.len() != n*32 { return Err("short KBND directory") }
+    let mut end = 64 + n*32
+    let mut coverage = false
+    for i in 0..n {
+        let e = obs_bundle_entry(dir,i)
+        if e.kind < 1 || e.kind > 8 || e.offset < end || e.offset % 8 != 0 ||
+            e.offset > size || e.length < 1 || e.length > size-e.offset ||
+            (e.kind == 1 && (e.length < 256 || e.length > 2883840 || (e.length-256)%176 != 0)) ||
+            (e.kind == 2 && (coverage || e.length < 96 || e.length > 134217728)) ||
+            (e.kind == 3 && (e.length % 32 != 0 || e.length > 2048)) {
+            return Err("invalid KBND section interval")
+        }
+        if e.kind == 2 { coverage = true }
+        end = e.offset + e.length
+    }
+    if !coverage || end != size { return Err("missing coverage or trailing KBND bytes") }
+    return Ok(void)
+}
+
+fn obs_frame_matches(header: []u8, e: ObsBundleEntry, f: []u8) -> bool {
+    return obs_v3_validate(f) && obs_read_le(f,104,4) == e.worker && obs_read_le(f,232,4) == e.binding &&
+        obs_read_le(f,88,8) == obs_read_le(header,8,8) && obs_read_le(f,96,8) == obs_read_le(header,16,8) &&
+        obs_read_le(f,208,8) == obs_read_le(header,24,8)
+}
+
+// A file-backed caller can select a single segment without reading unrelated payloads.
+pub fn obs_bundle_read(size: i64, worker: u64, segment: u64,
+    read_at: fn(i64, i64) -> Option[Bytes]) -> Result[Bytes, String] {
+    let Some(move header) = read_at(0,64) else { return Err("short KBND header") }
+    defer header.drop()
+    let n = obs_bundle_count(header.as_slice(),size)?
+    let Some(move dir) = read_at(64,n*32) else { return Err("short KBND directory") }
+    defer dir.drop()
+    obs_validate_directory(dir.as_slice(),n,size)?
+    for i in 0..n {
+        let e = obs_bundle_entry(dir.as_slice(),i)
+        if e.kind != 1 || e.worker != worker { continue }
+        let Some(move frame) = read_at(e.offset,e.length) else { return Err("short KOBS frame") }
+        if frame.len() != e.length || !obs_frame_matches(header.as_slice(),e,frame.as_slice()) ||
+            obs_crc(frame.as_slice(),-4) != e.crc {
+            frame.drop()
+            return Err("corrupt KOBS frame")
+        }
+        if obs_read_le(frame.as_slice(),200,8) == segment { return Ok(move frame) }
+        frame.drop()
+    }
+    return Err("worker segment unavailable")
+}
+
+pub fn obs_bundle_validate(data: []u8) -> Result[i64, String] {
+    let n = obs_bundle_count(data,data.len())?
+    let dir = data[64..64+n*32]
+    obs_validate_directory(dir,n,data.len())?
+    let mut first = -1
+    let mut last = -1
+    for i in 0..n {
+        let e = obs_bundle_entry(dir,i)
+        let f = data[e.offset..e.offset+e.length]
+        if obs_crc(f,-4) != e.crc { return Err("KBND section checksum mismatch") }
+        if e.kind == 2 {
+            let rows = obs_read_le(f,28,4) + obs_read_le(f,32,4) + obs_read_le(f,36,4)
+            if obs_read_le(f,0,8) != 0x0060000133564f43 || obs_read_le(f,8,8) != obs_read_le(data,24,8) ||
+                obs_read_le(f,16,4) != obs_read_le(f,28,4) || obs_read_le(f,24,4) > obs_read_le(f,20,4) ||
+                obs_read_le(f,20,4) > obs_read_le(f,16,4) || 96 + 40*rows != builtin.lossy_to[u64](e.length) {
+                return Err("invalid COV3 manifest")
+            }
+        }
+        if e.kind != 1 { continue }
+        if !obs_frame_matches(data,e,f) { return Err("incompatible KBND worker frame") }
+        if first < 0 { first = e.offset }
+        for pos in [8,24,32,40,48,192] {
+            if obs_read_le(data,first+pos,8) != obs_read_le(f,pos,8) { return Err("mixed KBND producers") }
+        }
+        if last >= 0 {
+            let prev = obs_read_le(data,last+104,4)
+            if prev > e.worker || (prev == e.worker && (obs_read_le(data,last+232,4) > e.binding ||
+                obs_read_le(data,last+200,8) >= obs_read_le(f,200,8) ||
+                obs_read_le(data,last+64,8) > obs_read_le(f,128,8))) { return Err("overlapping worker frames") }
+        }
+        last = e.offset
+    }
+    return Ok(n)
+}

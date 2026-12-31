@@ -390,7 +390,8 @@ typedef struct keel_run_header {
     _Atomic uint8_t wait_armed;
     _Atomic uint8_t destroying;
     _Atomic uint8_t wait_linked;
-    uint8_t reserved_link[3];
+    uint8_t facts;
+    uint16_t delivery;
     _Atomic uint32_t obs_wait_gen;
     uint64_t pin;
 } keel_run_header_t;
@@ -487,6 +488,8 @@ _Static_assert(offsetof(keel_sl_task_layout_t, run.timer_armed) == 189, "Stackle
 _Static_assert(offsetof(keel_sl_task_layout_t, run.wait_armed) == 190, "StacklessTask.wait_armed @ +190");
 _Static_assert(offsetof(keel_sl_task_layout_t, run.destroying) == 191, "StacklessTask.destroying @ +191");
 _Static_assert(offsetof(keel_sl_task_layout_t, run.wait_linked) == 192, "StacklessTask.wait_linked @ +192");
+_Static_assert(offsetof(keel_sl_task_layout_t, run.facts) == 193, "facts byte");
+_Static_assert(offsetof(keel_sl_task_layout_t, run.delivery) == 194, "queue lease");
 _Static_assert(offsetof(keel_sl_task_layout_t, run.obs_wait_gen) == 196, "StacklessTask.obs_wait_gen @ +196");
 _Static_assert(offsetof(keel_sl_task_layout_t, run.pin) == 200, "StacklessTask.pin @ +200");
 _Static_assert(offsetof(keel_sl_task_layout_t, reactor_timer) == 208, "StacklessTask.reactor_timer @ +208");

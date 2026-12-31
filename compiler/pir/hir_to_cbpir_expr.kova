@@ -5,6 +5,8 @@ package stage1.pir.hir_to_cbpir_expr
 
 import stage1.pir.cbpir_emit.{pco_take}
 import stage1.pir.cleanup_verify.{h2c_expr_may_branch_exit, verify_manager_binding}
+import stage1.pir.pco_plan.{SiteCheckMode, SiteCheckPlan}
+import stage1.kova_hir_probe_cost.{probe_unproven_shift}
 import stage1.kova_hir_model.{
     HirBlock, HirExpr, HirStmt, TypedHir, MANAGER_ARENA,
     HIR_EFLAG_ARRAY_REPEAT, HIR_EFLAG_COPY_SNAPSHOT, HIR_EFLAG_COMPARISON, HIR_EFLAG_BUILTIN, HIR_EFLAG_BUILTIN_HAS_TARG, HIR_EFLAG_DYN_SYNC,
@@ -41,7 +43,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_FN_MAY_SUSPEND, CBPIR_FN_NO_SUSPEND,
     CBPIR_IF_VERIFIED, CBPIR_IF_AUX_A, CBPIR_IF_DYN_SYNC, CBPIR_IF_INVOKE_STACKLESS, CBPIR_IF_FAIR, CBPIR_IF_LIKELY,
     CBPIR_IF_UNLIKELY, CBPIR_IF_UNSIGNED, CBPIR_MOD_HAS_CORO, CBPIR_NONE,
-    CBPIR_OP_ADDRESS_OF, CBPIR_OP_ADDR_LOCAL, CBPIR_OP_AGGREGATE,
+    CBPIR_OP_ADD, CBPIR_OP_ADDRESS_OF, CBPIR_OP_ADDR_LOCAL, CBPIR_OP_AGGREGATE,
     CBPIR_OP_ALIGNOF, CBPIR_OP_SIZEOF, CBPIR_OP_ALLOCA, CBPIR_OP_ARRAY_GET, CBPIR_OP_ARRAY_LIT, CBPIR_OP_ARRAY_REPEAT, CBPIR_OP_ARRAY_SUB,
     CBPIR_OP_BIT_NOT, CBPIR_OP_BIT_OR, CBPIR_OP_BRANCH, CBPIR_OP_BRANCH_HINT, CBPIR_OP_BREAK,
     CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CAST, CBPIR_OP_CATCH,
@@ -52,7 +54,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_NEG, CBPIR_OP_NEW, CBPIR_OP_NOP, CBPIR_OP_NOT, CBPIR_OP_ORELSE,
     CBPIR_OP_RETURN, CBPIR_OP_SELECT_WAIT, CBPIR_OP_SHL, CBPIR_OP_SHR,
     CBPIR_OP_SLICE_INDEX, CBPIR_OP_SLICE_LEN, CBPIR_OP_SLICE_LIT, CBPIR_OP_SLICE_SUB,
-    CBPIR_OP_STORE, CBPIR_OP_STRING_SUB, CBPIR_OP_STR_CONCAT,
+    CBPIR_OP_STORE, CBPIR_OP_STRING_SUB, CBPIR_OP_STR_CONCAT, CBPIR_OP_SUB,
     CBPIR_OP_TRY, CBPIR_OP_UNREACHABLE, CBPIR_OP_UPDATE, CBPIR_OP_VAR, CBPIR_OP_VOID_VAL,
     CBPIR_MEM_PUSH, CBPIR_OP_MEM_OP, CBPIR_OP_WHILE, CBPIR_OP_WITH_EXPR, CBPIR_OP_WRAP,
     CBPIR_PAT_DEFAULT, CBPIR_PAT_ERR, CBPIR_PAT_INT, CBPIR_PAT_NONE_OPT, CBPIR_PAT_OK,
@@ -527,6 +529,81 @@ fn h2c_invalidate_mut_args(ctx: H2cCtx, pb: PodBuilder, start: i64, count: i64) 
     }
 }
 
+fn h2c_emit_obs_check_observe_i64(
+    mut ctx: H2cCtx,
+    mut pb: PodBuilder,
+    plan: SiteCheckPlan,
+    op_code: u16,
+    val_ty: u32,
+    lhs_id: u32,
+    rhs_id: u32,
+    res_id: u32,
+    span: AstSpan,
+) -> Result[(u32, PodBuilder), String] {
+    if plan.operation_id == 0 { return Ok((res_id, pb)) }
+    let mode_code: u64 = if plan.check_mode == SiteCheckMode.CheckedCanary { 2 }
+        else if plan.check_mode == SiteCheckMode.ShadowChecked { 3 }
+        else { return Ok((res_id, pb)) }
+    let op_cid = ctx.pool.intern_const_scalar(builtin.to[u64](plan.operation_id), CBPIR_CONST_INT, ctx.i64_tid)?
+    let mode_cid = ctx.pool.intern_const_scalar(mode_code, CBPIR_CONST_INT, ctx.i64_tid)?
+    let kind_cid = ctx.pool.intern_const_scalar(builtin.to[u64](op_code), CBPIR_CONST_INT, ctx.i64_tid)?
+    let op_v = pb.emit_val(CBPIR_OP_CONST, 0, ctx.i64_tid, op_cid, 0, 0, span)
+    let mode_v = pb.emit_val(CBPIR_OP_CONST, 0, ctx.i64_tid, mode_cid, 0, 0, span)
+    let kind_v = pb.emit_val(CBPIR_OP_CONST, 0, ctx.i64_tid, kind_cid, 0, 0, span)
+    let lhs_v = if val_ty == ctx.i64_tid { lhs_id }
+        else { pb.emit_val(CBPIR_OP_CAST, 0, ctx.i64_tid, lhs_id, 0, 0, span) }
+    let rhs_v = if rhs_id == 0 {
+        let zcid = ctx.pool.intern_const_scalar(0, CBPIR_CONST_INT, ctx.i64_tid)?
+        pb.emit_val(CBPIR_OP_CONST, 0, ctx.i64_tid, zcid, 0, 0, span)
+    } else if val_ty == ctx.i64_tid { rhs_id }
+    else { pb.emit_val(CBPIR_OP_CAST, 0, ctx.i64_tid, rhs_id, 0, 0, span) }
+    let res_v = if val_ty == ctx.i64_tid { res_id }
+        else { pb.emit_val(CBPIR_OP_CAST, 0, ctx.i64_tid, res_id, 0, 0, span) }
+    let astart = h2c_u32(ctx.pool.extra_u32.len())
+    let _ = ctx.pool.push_extra(op_v)?
+    let _ = ctx.pool.push_extra(mode_v)?
+    let _ = ctx.pool.push_extra(kind_v)?
+    let _ = ctx.pool.push_extra(lhs_v)?
+    let _ = ctx.pool.push_extra(rhs_v)?
+    let _ = ctx.pool.push_extra(res_v)?
+    let sym = ctx.pool.intern_sym("kova_obs_shadow_observe_i64")?
+    let obs_i64 = pb.emit_val(CBPIR_OP_CALL, CBPIR_IF_AUX_A, ctx.i64_tid, astart, 6, sym, span)
+    let final_v = if val_ty == ctx.i64_tid { obs_i64 }
+        else { pb.emit_val(CBPIR_OP_CAST, 0, val_ty, obs_i64, 0, 0, span) }
+    return Ok((final_v, pb))
+}
+
+fn h2c_emit_obs_check_observe_bounds(
+    mut ctx: H2cCtx,
+    mut pb: PodBuilder,
+    plan: SiteCheckPlan,
+    idx_ty: u32,
+    idx_id: u32,
+    len_id: u32,
+    span: AstSpan,
+) -> Result[(u32, PodBuilder), String] {
+    if plan.operation_id == 0 { return Ok((idx_id, pb)) }
+    let mode_code: u64 = if plan.check_mode == SiteCheckMode.CheckedCanary { 2 }
+        else if plan.check_mode == SiteCheckMode.ShadowChecked { 3 }
+        else { return Ok((idx_id, pb)) }
+    let op_cid = ctx.pool.intern_const_scalar(builtin.to[u64](plan.operation_id), CBPIR_CONST_INT, ctx.i64_tid)?
+    let mode_cid = ctx.pool.intern_const_scalar(mode_code, CBPIR_CONST_INT, ctx.i64_tid)?
+    let op_v = pb.emit_val(CBPIR_OP_CONST, 0, ctx.i64_tid, op_cid, 0, 0, span)
+    let mode_v = pb.emit_val(CBPIR_OP_CONST, 0, ctx.i64_tid, mode_cid, 0, 0, span)
+    let idx_v = if idx_ty == ctx.i64_tid { idx_id }
+        else { pb.emit_val(CBPIR_OP_CAST, 0, ctx.i64_tid, idx_id, 0, 0, span) }
+    let astart = h2c_u32(ctx.pool.extra_u32.len())
+    let _ = ctx.pool.push_extra(op_v)?
+    let _ = ctx.pool.push_extra(mode_v)?
+    let _ = ctx.pool.push_extra(idx_v)?
+    let _ = ctx.pool.push_extra(len_id)?
+    let sym = ctx.pool.intern_sym("kova_obs_shadow_observe_bounds")?
+    let obs_i64 = pb.emit_val(CBPIR_OP_CALL, CBPIR_IF_AUX_A, ctx.i64_tid, astart, 4, sym, span)
+    let final_idx = if idx_ty == ctx.i64_tid { obs_i64 }
+        else { pb.emit_val(CBPIR_OP_CAST, 0, idx_ty, obs_i64, 0, 0, span) }
+    return Ok((final_idx, pb))
+}
+
 fn h2c_call_needs_guard(ctx: H2cCtx, call: HirExpr, start: i64, count: i64) -> bool {
     let mut i: i64 = 0
     while i + 1 < count {
@@ -818,11 +895,22 @@ fn h2c_lower_expr_with_tail_type(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u
                 } else {
                     let mut u_op: u16 = CBPIR_OP_NEG
                     let mut u_fl: u16 = 0
-                    if op == H2C_TOK_MINUS { u_op = CBPIR_OP_NEG; u_fl = h2c_numeric_flags(ctx, cb_ty) | pco_take(ctx.hir, pb.hir_fn_id, expr_id, false) }
+                    let mut observation: u32 = 0
+                    let mut u_plan = SiteCheckPlan {}
+                    if op == H2C_TOK_MINUS {
+                        u_plan = pco_take(ctx.hir, pb.hir_fn_id, expr_id, false)
+                        u_fl = h2c_numeric_flags(ctx, cb_ty) | u_plan.flags
+                        observation = u_plan.operation_id
+                    }
                     else if op == H2C_TOK_BANG { u_op = CBPIR_OP_NOT }
                     else if op == H2C_TOK_TILDE { u_op = CBPIR_OP_BIT_NOT }
                     else if op == H2C_TOK_STAR { u_op = CBPIR_OP_DEREF }
-                    out_id = pb.emit_val(u_op, u_fl, cb_ty, v1, 0, 0, e.span)
+                    out_id = pb.emit_val(u_op, u_fl, cb_ty, v1, 0, observation, e.span)
+                    if op == H2C_TOK_MINUS {
+                        let or = h2c_emit_obs_check_observe_i64(mut ctx, pb, u_plan, CBPIR_OP_NEG, cb_ty, v1, 0, out_id, e.span)?
+                        out_id = or.0
+                        pb = or.1
+                    }
                 }
             }
         }
@@ -844,14 +932,23 @@ fn h2c_lower_expr_with_tail_type(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u
             } else {
                 let lhs_ty = h2c_map_ty(ctx, ctx.hir.exprs.index_get(hir_i64(e.data1)).type_id)
                 let bin_op = h2c_bin_opcode(op, lhs_ty, ctx.pool)
-                let bfl = h2c_numeric_flags(ctx, lhs_ty) | pco_take(ctx.hir, pb.hir_fn_id, expr_id, false)
-                if bin_op == CBPIR_OP_SHL || bin_op == CBPIR_OP_SHR {
+                let plan = pco_take(ctx.hir, pb.hir_fn_id, expr_id, false)
+                let bfl = h2c_numeric_flags(ctx, lhs_ty) | plan.flags
+                // Only unproven counts need the pre-coercion guard. The
+                // bridge still checks the final count against the LHS width.
+                if (bin_op == CBPIR_OP_SHL || bin_op == CBPIR_OP_SHR) &&
+                   probe_unproven_shift(ctx.hir,op,e.data1,e.data2) {
                     let rhs_ty = h2c_map_ty(ctx, ctx.hir.exprs.index_get(hir_i64(e.data2)).type_id)
                     let checked = h2c_shift_count(mut ctx, pb, lhs_ty, rhs_ty, rhs_id, e.span)?
                     rhs_id = checked.0
                     pb = checked.1
                 }
-                out_id = pb.emit_val(bin_op, bfl, cb_ty, lhs_id, rhs_id, 0, e.span)
+                out_id = pb.emit_val(bin_op, bfl, cb_ty, lhs_id, rhs_id, plan.operation_id, e.span)
+                if bin_op == CBPIR_OP_ADD || bin_op == CBPIR_OP_SUB || bin_op == CBPIR_OP_MUL {
+                    let or = h2c_emit_obs_check_observe_i64(mut ctx, pb, plan, bin_op, cb_ty, lhs_id, rhs_id, out_id, e.span)?
+                    out_id = or.0
+                    pb = or.1
+                }
             }
         }
     } else if e.kind == HIR_EXPR_CAST {
@@ -966,7 +1063,30 @@ fn h2c_lower_expr_with_tail_type(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u
                     let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
                     let _ = ctx.pool.push_extra(idx_id)?
                     let iop: u16 = if bkind == CBPIR_TY_ARRAY { CBPIR_OP_ARRAY_GET } else { CBPIR_OP_SLICE_INDEX }
-                    out_id = pb.emit_val(iop, pco_take(ctx.hir, pb.hir_fn_id, expr_id, false), cb_ty, estart, 4, 0, e.span)
+                    let plan = pco_take(ctx.hir, pb.hir_fn_id, expr_id, false)
+                    let mut eff_idx = idx_id
+                    if plan.operation_id > 0 && (plan.check_mode == SiteCheckMode.CheckedCanary || plan.check_mode == SiteCheckMode.ShadowChecked) {
+                        let idx_ty = h2c_map_ty(ctx, ctx.hir.exprs.index_get(hir_i64(e.data1)).type_id)
+                        let len_id = if bkind == CBPIR_TY_ARRAY {
+                            let count = ctx.hir.pool.type_row(ctx.hir.exprs.index_get(hir_i64(e.data0)).type_id).second
+                            let ncid = ctx.pool.intern_const_scalar(builtin.to[u64](count), CBPIR_CONST_INT, ctx.i64_tid)?
+                            pb.emit_val(CBPIR_OP_CONST, 0, ctx.i64_tid, ncid, 0, 0, e.span)
+                        } else {
+                            let lstart = h2c_u32(ctx.pool.extra_u32.len())
+                            let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
+                            let _ = ctx.pool.push_extra(base_id)?
+                            pb.emit_val(CBPIR_OP_SLICE_LEN, 0, ctx.i64_tid, lstart, 2, 0, e.span)
+                        }
+                        let or_b = h2c_emit_obs_check_observe_bounds(mut ctx, pb, plan, idx_ty, idx_id, len_id, e.span)?
+                        eff_idx = or_b.0
+                        pb = or_b.1
+                    }
+                    let estart2 = h2c_u32(ctx.pool.extra_u32.len())
+                    let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
+                    let _ = ctx.pool.push_extra(base_id)?
+                    let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
+                    let _ = ctx.pool.push_extra(eff_idx)?
+                    out_id = pb.emit_val(iop, plan.flags, cb_ty, estart2, 4, plan.operation_id, e.span)
                 }
             }
         }
@@ -1383,7 +1503,7 @@ fn h2c_lower_expr_with_tail_type(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u
         pb.in_consuming_return = false
         if h2c_is_unreachable_inst(ctx, pb, lhs_id) {
             out_id = lhs_id
-        } else if e.kind == HIR_EXPR_ORELSE && pco_take(ctx.hir, pb.hir_fn_id, expr_id, false) != 0 {
+        } else if e.kind == HIR_EXPR_ORELSE && pco_take(ctx.hir, pb.hir_fn_id, expr_id, false).flags != 0 {
             out_id = pb.emit_val(CBPIR_OP_EXTRACT, CBPIR_IF_VERIFIED, cb_ty, lhs_id, 1, 0, e.span)
         } else if e.kind == HIR_EXPR_TRY && ctx.emit_contract_checks && pb.has_ensures && pb.hir_fn_id != HIR_NONE {
             // Route `?` early return through `@ensures` checks before returning `Err`/`None`.

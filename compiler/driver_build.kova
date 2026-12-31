@@ -7,19 +7,102 @@ import driver_stdio.{bmeta_quote}
 import host_project_build_link.{hpb_native_target_matches}
 import llvm_ir_lower.{LilLowerOptions}
 import llvm_ir_tv.{PgoReplayMode, PgoReplayReceiptV1, tv_resolve_effective_target, tv_validate_artifact, tv_validate_pgo_replay}
+import stage1.storage.artifact.{ArtifactRoot}
 import stage1.storage.bytes.{DomainBytes}
 import std.fmt.{fmt_i64}
 import kova_hir_model
 import kova_hir_pool
 import kova_query_graph
 import stage1.verify.proof_api
+import stage1.verify.obs_quarantine.{
+    QuarantinePolicy, QuarantineStoreLock, quarantine_store_load,
+    quarantine_store_load_unlocked, quarantine_store_lock_shared,
+}
 import stage1.storage.vec.{DomainVec}
+import std.crypto.{sha256_hex}
+
+pub struct ObsQuarantineBuildState {
+    pub active: bool,
+    pub invalid: bool,
+    pub generation: u64,
+    pub policy_digest: String,
+    pub error: String,
+    pub policy: QuarantinePolicy,
+}
+
+// Resolve one immutable quarantine generation before codegen keys or PCO
+// publication. An invalid or unreadable configured store fails closed so all
+// runtime checks are preserved.
+pub fn build_load_obs_quarantine(store_dir: String, explicit: bool) -> ObsQuarantineBuildState {
+    if store_dir == "" {
+        return ObsQuarantineBuildState {
+            active: false, invalid: false, generation: 0,
+            policy_digest: "", error: "", policy: QuarantinePolicy.empty(),
+        }
+    }
+    if !explicit {
+        if let Ok(fs) = ArtifactRoot.open(store_dir) {
+            fs.destroy()
+        } else {
+            return ObsQuarantineBuildState {
+                active: false, invalid: false, generation: 0,
+                policy_digest: "", error: "", policy: QuarantinePolicy.empty(),
+            }
+        }
+    }
+    let loaded = quarantine_store_load(store_dir) catch msg {
+        return ObsQuarantineBuildState {
+            active: true, invalid: true, generation: 0,
+            policy_digest: "invalid-" + sha256_hex(store_dir + ":" + msg),
+            error: msg, policy: QuarantinePolicy.invalid(msg),
+        }
+    }
+    return ObsQuarantineBuildState {
+        active: true, invalid: false, generation: loaded.generation,
+        policy_digest: loaded.policy_digest, error: "", policy: loaded,
+    }
+}
+
+pub fn build_lock_and_revalidate_obs_quarantine(
+    store_dir: String,
+    expected_gen: u64,
+    expected_digest: String,
+) -> Result[QuarantineStoreLock, String] {
+    let lk = quarantine_store_lock_shared(store_dir) catch msg {
+        return Err("quarantine store lock failed before artifact publication (" + msg + "); aborting publish")
+    }
+    let current = quarantine_store_load_unlocked(store_dir) catch msg {
+        lk.release()
+        return Err("quarantine store became invalid before artifact publication (" + msg + "); aborting publish")
+    }
+    let cur_gen = current.generation
+    let cur_digest = current.policy_digest
+    current.destroy()
+    if cur_gen != expected_gen || cur_digest != expected_digest {
+        lk.release()
+        return Err("quarantine policy changed during build (loaded generation=" +
+            f"{expected_gen}" + ", current generation=" + f"{cur_gen}" +
+            "); aborting publication of potentially revoked proof plan")
+    }
+    return Ok(lk)
+}
 
 pub fn build_prove_package(db: QueryDb, pid: u32, solver: String) -> Result[i64, String] {
     let count = db.publish_verified_proof_bundle(pid, solver)
-    if count == 0 { return Ok(0) }
     let _ = db.query_pkg_artifact(pid)?
     return Ok(count)
+}
+
+pub fn build_prove_packages(
+    db: QueryDb,
+    pids: DomainVec[u32],
+    solver: String,
+) -> Result[(i64, String, String), String] {
+    let (count, dict_json, fail_reason) = db.publish_build_verified_proof_bundles(pids, solver, "", 1)?
+    for pid in pids {
+        let _ = db.query_pkg_artifact(pid)?
+    }
+    return Ok((count, dict_json, fail_reason))
 }
 
 // Independently lower the current HIR with only live, eligible facts. This

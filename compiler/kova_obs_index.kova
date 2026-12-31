@@ -1,0 +1,85 @@
+//! KOBS adapter. Each decoder invocation owns one build/run namespace.
+package kova_stage1
+
+import kova_obs_core.{KovaObsRecord, KovaObsHeader}
+import std.collections.{Vec}
+import std.obs.capture_index.{
+    CaptureIndex, IndexedEvent, empty_event, index_capture, LOST, CLOCK_BAD,
+    PARK, RUNNABLE, CONTEND, ACQUIRE, RELEASE, WINNER, CLOCK_DISCONTINUITY, COVERAGE_GAP,
+}
+
+fn producer(worker: u64, binding: u64) -> u64 {
+    return (binding << 32) | worker
+}
+
+fn normalize(h: KovaObsHeader, ev: KovaObsRecord) -> IndexedEvent {
+    let role: u32 = match ev.kind {
+        0x1003 => PARK, 0x1004 => RUNNABLE, 0x1009 => CONTEND,
+        0x100a => ACQUIRE, 0x100b => RELEASE, 0x110a => WINNER,
+        0x110b => RUNNABLE, 0x111b => CLOCK_DISCONTINUITY, 0x111c => COVERAGE_GAP, _ => 0,
+    }
+    let mut row = empty_event(producer(h.worker_id,ev.binding),ev.seq,ev.ticks,role)
+    row.task.process = ev.process
+    row.task.task = ev.task_id64
+    row.task.incarnation = ev.incarnation
+    row.resource.process = ev.process
+    if role == CONTEND || role == PARK || ev.kind == 0x1004 { row.wait_gen = ev.arg1 }
+    if role == CONTEND || role == PARK || role == ACQUIRE || role == RELEASE {
+        row.resource.id = ev.arg0
+    }
+    if role == ACQUIRE || role == RELEASE { row.hold_gen = ev.arg1 }
+    let typed = role == WINNER || ev.kind == 0x110b
+    if h.registry_version != 3 {
+        if typed || h.registry_version != 2 { row.gaps |= LOST }
+        return row
+    }
+    if (ev.flags & 0x4000) != 0 { row.gaps |= LOST }
+    if typed && (ev.process == 0 || ev.binding == 0 || ev.task_id64 == 0 ||
+        ev.incarnation == 0 || (ev.flags & 0x1100) != 0) { row.gaps |= LOST }
+    let Some(ext) = ev.extension else {
+        if typed { row.gaps |= LOST }
+        return row
+    }
+    if (ext.flags & 0xf800) != 0 { row.gaps |= LOST }
+    if (ext.flags & 4) != 0 {
+        row.resource.id = ext.resource
+        row.resource.incarnation = ext.incarnation
+        if ext.resource == 0 || ext.incarnation == 0 { row.gaps |= LOST }
+    } else if ext.resource != 0 || ext.incarnation != 0 { row.gaps |= LOST }
+    if (ext.flags & 16) != 0 { row.wait_gen = ext.wait_gen }
+    // Legacy unpark carries only a task hint. Only a typed handoff
+    // with complete clock, ticket and generation evidence can confirm.
+    if typed {
+        if (ext.flags & 0x412) != 0x412 || (ext.flags & 0x80) != 0 ||
+            ext.ticket == 0 || ext.wait_gen == 0 { row.gaps |= LOST }
+        if (ext.flags & 2) != 0 { row.ticket = ext.ticket }
+        if role == WINNER {
+            if (ext.flags & 0x40) == 0 { row.gaps |= LOST }
+        } else if (ext.flags & 1) != 0 && ext.parent_binding != 0 && ev.arg0 == ext.parent_seq {
+            row.parent.producer = producer(ext.parent_worker,ext.parent_binding)
+            row.parent.sequence = ext.parent_seq
+        } else { row.gaps |= LOST }
+    }
+    return row
+}
+
+pub fn kowd_build_index(h: KovaObsHeader, events: []KovaObsRecord) -> CaptureIndex {
+    let mut rows = Vec[IndexedEvent].with_capacity(events.len())
+    let mut gaps: u32 = if h.dropped_events != 0 { LOST } else { 0 }
+    for ev in events {
+        let row = normalize(h,ev)
+        if row.kind == CLOCK_DISCONTINUITY || (ev.kind == 1 && (ev.flags & 0x1000) != 0) {
+            gaps |= CLOCK_BAD
+        }
+        if row.kind == COVERAGE_GAP { gaps |= LOST }
+        gaps |= row.gaps
+        rows.push(row)
+    }
+    // Without a certified range for loss or a new clock anchor, the
+    // selected recording cannot prove that any interval was unaffected.
+    if gaps != 0 {
+        let data = rows.as_mut_slice()
+        for i in 0..data.len() { data[i].gaps |= gaps }
+    }
+    return index_capture(move rows)
+}

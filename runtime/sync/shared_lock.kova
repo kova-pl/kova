@@ -1,7 +1,7 @@
 // Shared mutexes and rwlocks use carrier cleanup nodes to poison on unwind.
 package rt.sync.shared_lock
 
-import rt.sync.obs.{sync_holder_snapshot, sync_lock_tracking, kova_obs_enabled, kova_obs_lock,
+import rt.sync.obs.{sync_comutex_event, sync_holder_snapshot, sync_lock_tracking, kova_obs_enabled, kova_obs_lock,
     KOVA_OBS_EV_LOCK_ACQUIRE, KOVA_OBS_EV_LOCK_CONTENDED, KOVA_OBS_EV_LOCK_RELEASE}
 
 import rt.atomic.{kova_atomic_fetch_sub_release_i32, atomic_load_bool, atomic_load_i32,
@@ -283,10 +283,9 @@ fn holder_try_publish(lock: usize, task: u64, site: u32) -> bool {
     if !kova_atomic_try_acquire_i32(lock, 0, 3, false) { return false }
     atomic_store_u64(lock + HOLDER_OWNER, task, .Relaxed)
     atomic_store_u32(lock + HOLDER_SITE, site, .Relaxed)
+    if sync_lock_tracking() { sync_comutex_event(lock, task, 5) }
+    kova_obs_lock(KOVA_OBS_EV_LOCK_ACQUIRE, task, site, lock, atomic_load_u64(lock + HOLDER_GENERATION, .Relaxed))
     atomic_store_u32(lock, 1, .Release)
-    if kova_obs_enabled() {
-        kova_obs_lock(KOVA_OBS_EV_LOCK_ACQUIRE, task, site, lock, atomic_load_u64(lock + HOLDER_GENERATION, .Relaxed))
-    }
     return true
 }
 
@@ -305,9 +304,8 @@ fn holder_try_or_contend(lock: usize, task: u64, site: u32) -> i32 {
         }
         let owner = atomic_load_u64(lock + HOLDER_OWNER, .Relaxed)
         if task != 0 {
-            let observed = unsafe { sync_holder_snapshot(lock, task, site, owner) }
-            if observed < 0 { continue }
-            if observed > 0 { return -1 }
+            if owner == task { return -1 }
+            let _evidence = sync_holder_snapshot(lock, task, site, owner)
         }
         let _prior = atomic_fetch_add_u32(lock + HOLDER_WAITER_COUNT, 1)
         atomic_store_u64(lock + HOLDER_LAST_WAITER, task, .Release)

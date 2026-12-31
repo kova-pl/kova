@@ -3,6 +3,7 @@
 package rt.io.watch
 
 import rt.atomic.{atomic_fetch_sub_usize}
+import rt.sync.obs.{kova_obs_enabled, kova_obs_owner, obs_operation, kova_obs_generation}
 import rt.mem.allocation.{calloc, free, realloc}
 import rt.sync.os_mutex.{keel_os_mutex_lock, keel_os_mutex_unlock}
 
@@ -83,6 +84,8 @@ pub struct ReactorWait {
     pub result: i32,
     pub timer_result: i32,
     pub watch_prev: *mut ReactorWait,
+    pub ticket: u64,
+    pub submitter: u64,
 }
 
 @repr(.c)
@@ -172,6 +175,7 @@ pub struct Shard {
     pub heap: usize,
     pub heap_capacity: usize,
     pub heap_count: usize,
+    pub incarnation: u64,
 }
 
 // Field offsets of the 64-bit native records above. Raw-pointer stores
@@ -215,11 +219,11 @@ pub const SHARD_STOPPING: usize = 180
 pub const SHARD_THREAD: usize = 48
 pub const SHARD_TIMERS: usize = 104
 pub const SHARD_USERS: usize = 56
-pub const TIMER_CALLBACK_DONE: usize = 136
-pub const TIMER_CALLBACK_IN_FLIGHT: usize = 160
-pub const TIMER_GATE: usize = 128
-pub const TIMER_OWNER: usize = 152
-pub const TIMER_SUBSCRIPTION: usize = 144
+pub const TIMER_CALLBACK_DONE: usize = 152
+pub const TIMER_CALLBACK_IN_FLIGHT: usize = 176
+pub const TIMER_GATE: usize = 144
+pub const TIMER_OWNER: usize = 168
+pub const TIMER_SUBSCRIPTION: usize = 160
 pub const TIMER_WAIT: usize = 0
 const WATCH_OWNER_LINK: usize = 80
 @no_suspend
@@ -258,7 +262,7 @@ pub fn wait_init(shard: *mut Shard, deadline: u64, events: u32, timeout: i32) ->
         timer_index: 0, timer_sibling: nil[ReactorWait](),
         timer_prev: nil[ReactorWait](),
         wake_next: nil[ReactorWait](), deadline: deadline, events: events,
-        result: IO_OTHER, timer_result: timeout, watch_prev: nil[ReactorWait](),
+        result: IO_OTHER, timer_result: timeout, watch_prev: nil[ReactorWait](), ticket: 0, submitter: 0,
     }
 }
 
@@ -409,7 +413,31 @@ fn sift(shard: *mut Shard, start: usize, wait: *mut ReactorWait) {
     }
 }
 
+// Called under the shard gate before a waiter can be detached.
+pub fn observe_wait(wait: *mut ReactorWait, begin: bool, code: i32) {
+    unsafe {
+        let ticket_off = builtin.offset_of[ReactorWait](ticket) as usize
+        let submitter_off = builtin.offset_of[ReactorWait](submitter) as usize
+        if begin {
+            if !kova_obs_enabled() || (*wait).ticket != 0 { return }
+            put[u64](builtin.addr(wait) + ticket_off, kova_obs_generation())
+            put[u64](builtin.addr(wait) + submitter_off, kova_obs_owner())
+        }
+        let ticket = (*wait).ticket
+        if ticket == 0 { return }
+        let events = (*wait).events
+        let detail: u16 = if events == 0 { 3 } else if (events & 1) != 0 { 1 } else { 2 }
+        let outcome: u16 = if code == IO_OK { 0 } else if code == IO_CANCELED { 1 } else { 2 }
+        let shard = (*wait).shard
+        obs_operation(if begin { 0x1108 } else { 0x1109 }, (*shard).incarnation,
+            ticket, (*wait).submitter, 0, if begin { (*wait).deadline } else { builtin.lossy_to[u64](code) },
+            ticket, detail, outcome)
+        if !begin { put[u64](builtin.addr(wait) + ticket_off, 0) }
+    }
+}
+
 pub fn add_timer(shard: *mut Shard, wait: *mut ReactorWait) -> bool {
+    observe_wait(wait, true, 0)
     unsafe {
         let index = (*shard).heap_count + 1
         if index >= (*shard).heap_capacity {
@@ -476,6 +504,7 @@ pub fn complete(wait: *mut ReactorWait, result: i32, wakes: *mut *mut ReactorWai
         let status = if builtin.addr(watch) != 0 && (*watch).closing { (*watch).pending_status } else { result }
         if has_timer(wait) { remove_timer(wait) }
         unlink_wait(wait)
+        observe_wait(wait, false, status)
         put[i32](builtin.addr(wait) + REACTOR_WAIT_RESULT, status)
         // The synchronous shard driver observes detachment under the gate.
         // Its stack record must never outlive that observation in a batch.
@@ -858,6 +887,7 @@ pub fn admit(shard: *mut Shard, fd: i64, wait: *mut ReactorWait, wakes: *mut *mu
         (*watch).tail = wait
         if ((*wait).events & 1) != 0 { (*watch).read_count += 1 }
         if ((*wait).events & 2) != 0 { (*watch).write_count += 1 }
+        observe_wait(wait, true, 0)
         if ((*watch).ready & (*wait).events) != 0 {
             put[u32](builtin.addr(watch) + WATCH_READY, (*watch).ready & ~(*wait).events)
             complete(wait, IO_OK, wakes)

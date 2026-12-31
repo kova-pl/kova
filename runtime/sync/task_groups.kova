@@ -1,7 +1,7 @@
 // Structured and detached groups share admission and drain accounting.
 package rt.sync.task_groups
 
-import rt.sync.obs.{kova_obs_enabled, kova_obs_owner, kova_obs_generation, kova_obs_cancel, kova_obs_drain}
+import rt.sync.obs.{obs_episode, obs_operation, kova_obs_enabled, kova_obs_owner, kova_obs_generation, kova_obs_cancel, kova_obs_drain}
 import rt.sync.blocking.{WAITER_OBSERVER, WaitApply, WaitRegister, NotifyCancel, empty_waiter, initialize_waiter,
                          register_waiter, wait_blocking, wait_resource, wait_arm_stackless,
                          wait_limits, keel_task_is_canceled}
@@ -154,6 +154,7 @@ fn group_release_failures(group: usize) {
 
 fn group_destroy(group: usize) {
     if read[u64](group + KOVA_OBS_PARENT) != 0 { kova_cancel_detach(group + KOVA_OBS_SUB) }
+    unsafe { obs_episode(0x1113, read[u64](group + KOVA_OBS_GEN), read[u64](group + KOVA_OBS_PARENT), 0, 0, 1) }
     group_release_failures(group)
     unsafe { keel_os_mutex_delete(read[*mut void](group)) }
     kova_cancel_owner_release(read[usize](read[usize](group + GROUP_CANCEL) + CANCEL_OWNER))
@@ -172,10 +173,20 @@ fn capture_group_ledger(group: usize) -> usize {
     return if read[bool](group + GROUP_DETACHED) { 0 } else { unsafe { keel_mem_ledger_retain_current() } }
 }
 
+fn child_join(group: usize, task: u64) {
+    let gen = read[u64](group + KOVA_OBS_GEN)
+    if gen == 0 || task == 0 { return }
+    unsafe {
+        obs_episode(0x1113, gen, task, 0, 0, 2)
+        obs_operation(0x111a, gen, task, task, gen, 0, 0, 0, 0)
+    }
+}
+
 fn child_exited(child: usize, stage: i32) {
     if stage != SWITCH_AFTER_RETURN { unsafe { abort() } }
     let state = read[GroupChild](child)
     if state.ledger != 0 { unsafe { keel_mem_ledger_release(state.ledger) } }
+    child_join(state.group, state.arg as u64)
     unsafe { free(child) }
     group_release(state.group)
 }
@@ -244,6 +255,8 @@ fn run_group_child(child: usize) {
     write[u64](frame + FRAME_DEADLINE, 0)
     write[usize](frame + FRAME_LEDGER, prev_ledger)
 
+    // The child argument is consumed. Carry only the task lease across the switch.
+    write[usize](child + 16, builtin.lossy_to[usize](kova_obs_owner()))
     // The observer drops the last ownership on the scheduler's stack.
     let observer: GroupObserver = |arg: usize, stage: i32| { child_exited(arg, stage) }
     unsafe { keel_carrier_set_switch_observer(observer, child) }
@@ -637,6 +650,7 @@ fn vscope_finish_sl_child(group: usize, status: i32) {
         source_unlock(group)
         if fail_fast { kova_cancel_trigger(cancel, 0) }
     }
+    child_join(group, kova_obs_owner())
     group_release(group)
 }
 
