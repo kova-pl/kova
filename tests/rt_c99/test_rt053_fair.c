@@ -69,8 +69,22 @@ static void admission_cap(void) {
     CHECK(kova_sched_edf_enqueue(w+1, lost[1])); /* Full target uses home. */
     CHECK(kova_sched_edf_remove(w+1, lost[0]));
     CHECK(kova_sched_edf_try_steal(w+1) == won[1]);
+    /* A previously admitted wake may overflow the full heap. Even after
+     * one heap pop both slots are occupied, so new demand must fail. */
+    keel_sl_task_layout_t wake = {.sched_deadline_ns = 2};
+    CHECK(kova_sched_edf_enqueue(w, &wake));
     CHECK(kova_sched_edf_try_steal(w) == won[0]);
+    CHECK(!kova_sched_edf_admit(w, lost[0]));
     CHECK(kova_sched_edf_try_steal(w) == lost[1]);
+    CHECK(kova_sched_edf_admit(w, lost[0]));
+    CHECK(kova_sched_edf_enqueue(w, lost[0]));
+    CHECK(!kova_sched_edf_admit(w, won[0]));
+    CHECK(kova_sched_edf_remove(w, &wake));
+    CHECK(kova_sched_edf_try_steal(w) == lost[0]);
+    CHECK(kova_sched_edf_admit(w, won[0]));
+    CHECK(kova_sched_edf_admit(w, won[1]));
+    CHECK(kova_sched_edf_cancel(&sched, won[0]));
+    CHECK(kova_sched_edf_cancel(&sched, won[1]));
     kova_sched_policy_destroy(&sched);
 }
 

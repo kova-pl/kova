@@ -101,7 +101,7 @@ struct keel_sched_edf {
     keel_lightlock_t gate;
     _Atomic size_t total;
     edf_entry_t* heap;
-    size_t count, capacity, reserved_count, limit;
+    size_t count, capacity, reserved_count, overflow_count, limit;
     uint64_t sequence, storage_version;
     fifo_t queue[3], cleanup, overflow;
     uint32_t urgent, elevated, age, local;
@@ -142,21 +142,28 @@ static bool edf_init(ready_sched_t* sched) {
     return true;
 }
 
+/* Emergency publications can outlive the heap entries that displaced
+ * them. Count them until consumed, including during concurrent growth. */
+static size_t occupied(const keel_sched_edf_t* q) {
+    return q->count + q->reserved_count + q->overflow_count;
+}
+
 /* Return with the gate held on success, so a concurrent publisher
  * cannot consume the reserved slot before insertion. */
 static bool reserve_locked(keel_sched_edf_t* q) {
     for (;;) {
         keel_lightlock_lock(&q->gate);
-        if (q->count + q->reserved_count < q->capacity) return true;
+        if (occupied(q) < q->capacity) return true;
+        bool full = occupied(q) >= q->limit;
         size_t capacity = q->capacity;
         uint64_t version = q->storage_version;
         keel_lightlock_unlock(&q->gate);
-        if (capacity == q->limit || capacity > SIZE_MAX / 2 / sizeof(edf_entry_t)) return false;
+        if (full || capacity > SIZE_MAX / 2 / sizeof(edf_entry_t)) return false;
         size_t next = 2 * capacity < q->limit ? 2 * capacity : q->limit;
         edf_entry_t* candidate = malloc(next * sizeof(*candidate));
         if (!candidate) return false;
         keel_lightlock_lock(&q->gate);
-        if (version == q->storage_version && q->count + q->reserved_count == capacity) {
+        if (version == q->storage_version && occupied(q) >= capacity) {
             memcpy(candidate, q->heap, q->count * sizeof(*candidate));
             edf_entry_t* old = q->heap;
             q->heap = candidate;
@@ -241,6 +248,7 @@ static keel_sl_task_layout_t* deadline_pop(keel_sched_edf_t* q) {
     keel_sl_task_layout_t* first = q->overflow.head;
     if (first && (!q->count || first->sched_deadline_ns < q->heap[0].deadline)) {
         unlink_task(&q->overflow, NULL, first);
+        --q->overflow_count;
         return first;
     }
     first = q->heap[0].task;
@@ -277,8 +285,10 @@ bool kova_sched_edf_enqueue(ws_worker_t* worker, keel_sl_task_layout_t* task) {
             keel_lightlock_lock(&q->gate);
             --q->reserved_count;
         }
-        if (!reserved || q->overflow.head) overflow_insert(&q->overflow, task);
-        else {
+        if (!reserved || q->overflow.head) {
+            overflow_insert(&q->overflow, task);
+            ++q->overflow_count;
+        } else {
             q->heap[q->count++] = (edf_entry_t){task, task->sched_deadline_ns, q->sequence++};
             kova_sched_edf_repair((uintptr_t)q->heap, q->count, q->count - 1);
         }
@@ -394,6 +404,7 @@ bool kova_sched_edf_remove(ws_worker_t* worker, keel_sl_task_layout_t* task) {
         for (keel_sl_task_layout_t* p = queue->head; p; p = (void*)(uintptr_t)p->run.next_ready) {
             if (p == task) {
                 unlink_task(queue, prev, p);
+                if (queue == &q->overflow) --q->overflow_count;
                 found = true;
                 break;
             }
