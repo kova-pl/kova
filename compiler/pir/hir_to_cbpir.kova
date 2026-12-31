@@ -1323,19 +1323,30 @@ fn h2c_regular_body(mut ctx: H2cCtx, guards: DomainMap[i64, CoPlaceHead], bi: i6
 fn h2c_plan_entries(ctx: H2cCtx, entry: u32) -> Result[void, String] {
     let hir = ctx.hir
     if ctx.emit_contract_checks || !hir.attributes.contains(PCO_VIEW) { return Ok(void) }
+    // Reserve caller variants before planning edges, including forward and recursive calls.
+    let entries = DomainVec[u32].new()
+    defer entries.drop()
     for c in hir.contracts {
         let fid = c.owner_id
         if c.kind != HIR_CONTRACT_REQUIRES || ctx.discharged.contains(hir_i64(fid)) { continue }
+        if !hir.concrete_instances.contains(hir_i64(fid)) { continue }
+        for i in 0..hir.attributes.iter_len() {
+            if starts_with(hir.attributes.iter_get(i).key, PCO_VIEW + hir_fmt_u32(fid) + "/") {
+                let _ = ctx.discharged.insert(hir_i64(fid), h2c_u32(ctx.pool.funcs.len() + entries.len()))
+                entries.push(fid)
+                break
+            }
+        }
+    }
+    for fid in entries {
         // Rule A discharges the original entry. S5 selects Rule C only
         // for private concrete instantiations with their own link symbol.
-        if !hir.concrete_instances.contains(hir_i64(fid)) { continue }
         let ops = DomainVec[String].new()
         defer ops.drop()
         for i in 0..hir.attributes.iter_len() {
             let item = hir.attributes.iter_get(i)
             if starts_with(item.key, PCO_VIEW + hir_fmt_u32(fid) + "/") { ops.push(item.key) }
         }
-        if ops.len() == 0 { continue }
         let original = ctx.fn_map.index_get(hir_i64(fid))
         let fd = ctx.pool.funcs.index_get(hir_i64(original))
         let f = hir.funcs.index_get(hir_i64(fid))
@@ -1358,7 +1369,8 @@ fn h2c_plan_entries(ctx: H2cCtx, entry: u32) -> Result[void, String] {
                 if ex.data0 != fid { continue }
                 if ex.kind == HIR_EXPR_FN_REF { return Err("escaping discharged entry") }
                 if ex.kind != HIR_EXPR_CALL || (ex.flags & HIR_EFLAG_BUILTIN) != 0 { continue }
-                edges.push(f"{body.fn_id}/{node.id}/{original}")
+                let caller = ctx.discharged.get(hir_i64(body.fn_id)) ?? ctx.fn_map.index_get(hir_i64(body.fn_id))
+                edges.push(f"{caller}/{node.id}/{original}")
                 digest = blake3_hex(digest + pco_hir_fn_fingerprint(hir, hir.contracts, body.fn_id))
             }
         }
@@ -1387,7 +1399,7 @@ fn h2c_install_entry(ctx: H2cCtx, plan: EntryVariantPlan) -> Result[void, String
     // B2 replicates internal inline bodies into each consuming CGU.
     clone.flags = clone.flags | CBPIR_FN_ALWAYSINLINE
     ctx.pool.funcs.push(clone)
-    let _ = ctx.discharged.insert(hir_i64(plan.hir_fn_id), target)
+    if ctx.discharged.get(hir_i64(plan.hir_fn_id)) != Some(target) { return Err("variant reservation mismatch") }
     for edge in plan.allowed_call_sites {
         if ctx.routes.insert(edge, target).is_some() { return Err("duplicate discharged edge") }
     }
@@ -1396,9 +1408,10 @@ fn h2c_install_entry(ctx: H2cCtx, plan: EntryVariantPlan) -> Result[void, String
 
 fn h2c_check_routes(ctx: H2cCtx) -> Result[void, String] {
     if ctx.discharged.len() == 0 { return Ok(void) }
-    if ctx.routes.len() != 0 { return Err("unconsumed discharged edge") }
     for i in 0..ctx.discharged.iter_len() {
-        let target = ctx.discharged.iter_get(i).value
+        let variant = ctx.discharged.iter_get(i)
+        let target = variant.value
+        let original = ctx.fn_map.index_get(variant.key)
         let clone = ctx.pool.funcs.index_get(hir_i64(target))
         let sym = clone.link_sym
         for fd in ctx.pool.funcs {
@@ -1425,12 +1438,16 @@ fn h2c_check_routes(ctx: H2cCtx) -> Result[void, String] {
                     continue
                 }
                 if ins.op2 != target { continue }
-                if op != CBPIR_OP_CALL_RESOLVED || ctx.routed.remove(f"{pod.fn_id}/{j}") != Some(target) {
+                // Emission supplies only the source expression. Recover caller and
+                // callee from the actual pod and require an unused planned edge.
+                let expr = ctx.routed.remove(f"{pod.fn_id}/{j}") ?? { return Err("unknown discharged edge") }
+                if op != CBPIR_OP_CALL_RESOLVED || ctx.routes.remove(f"{pod.fn_id}/{expr}/{original}") != Some(target) {
                     return Err("unauthorized discharged edge")
                 }
             }
         }
     }
+    if ctx.routes.len() != 0 { return Err("unconsumed discharged edge") }
     if ctx.routed.len() != 0 { return Err("lost discharged edge") }
     return Ok(void)
 }

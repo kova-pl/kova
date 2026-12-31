@@ -375,3 +375,45 @@ fn phase_inventory() {
         if let Ok(_) = trace.reconcile(1) { assert(false) }
     }
 }
+
+@test("chained admission routes only the discharged caller to the discharged callee")
+fn chained_routes() {
+    let exports = PkgExports.new("")
+    defer exports.destroy()
+    let src = "package sample\n@requires(x < 100) fn leaf(x: i64) -> i64 { return x + 1 }\n@requires(y < 100) fn middle(y: i64) -> i64 { return leaf(y) + 1 }\npub fn caller() -> i64 { return middle(5) }"
+    let h = lower_source_to_hir(src, "sample.kova", 0, exports, HirTargetLayout.host_default())
+    defer h.destroy()
+    assert_eq(h.error_count(), 0)
+    let _ = h.attributes.insert(PCO_VIEW, "enabled")
+    for owner in 0..2 {
+        let fid = h.bodies.index_get(owner).fn_id
+        let _ = h.concrete_instances.insert(hir_i64(fid), HirConcreteInstance { origin_fn: fid,
+            concrete_fn: fid, type_arg_start: 0, type_arg_len: 0, effect_mask: 0,
+            has_effect_specialization: false, implementation_id: "fixture", complete: true })
+        for i in 0..h.exprs.len() {
+            if h.exprs.index_get(i).kind == HIR_EXPR_BINARY {
+                let _ = h.attributes.insert(pco_slot(fid, hir_u32(i), false), "add")
+            }
+        }
+    }
+    let files = DomainVec[String].new()
+    defer files.drop()
+    let blob = hir_emit_cbpir_with_options(h, files, false, false) catch err { assert_msg(false, err); return }
+    defer blob.drop()
+    let (pool, _) = cbpir_decode_to_pool(blob) catch err { assert_msg(false, err); return }
+    defer pool.destroy()
+    let mut calls: i64 = 0
+    for pod in pool.pods {
+        let from_name = pool.sym_str(pool.funcs.index_get(hir_i64(pod.fn_id)).link_sym)
+        if !contains(from_name, "middle") { continue }
+        for i in 0..hir_i64(pod.insts_len) {
+            let ins = pool.insts.index_get(hir_i64(pod.insts_start) + i)
+            if ins.opcode != CBPIR_OP_CALL_RESOLVED { continue }
+            let to_name = pool.sym_str(pool.funcs.index_get(hir_i64(ins.op2)).link_sym)
+            assert(contains(to_name, "leaf"))
+            assert(contains(from_name, "$fv$") == contains(to_name, "$fv$"))
+            calls += 1
+        }
+    }
+    assert_eq(calls, 2)
+}
