@@ -4,6 +4,7 @@ import ctypes
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -119,6 +120,37 @@ fn main() {}
 """)
         self.build("resume.ll", 0, "--emit-llvm")
         self.assertIn("$sl_resume", (self.root / "resume.ll").read_text())
+        # Constant folding leaves no SSA operation to validate. Re-run the
+        # entire package checked, including the mandatory coroutine split.
+        self.source.write_text(self.source.read_text() + "pub fn folded() -> i32 { return 1 + 2 }\n")
+        path = self.root / "retry.cbpir"
+        _, log = self.build("retry.ll", 0, "--emit-llvm", f"--emit-cbpir={path}")
+        self.assertIn("PCO: retaining checks after", log)
+        retry = (self.root / "retry.ll").read_text()
+        self.assertIn("$sl_resume", retry)
+        self.assertIn("icmp ult i64", retry)
+        self.assertIn("icmp uge i64", retry)
+
+        # Read the v1 image handed to the bridge. The two signed additions
+        # in the resume body must retain all overflow checks across retry.
+        blob = path.read_bytes()
+
+        def section(number):
+            _, stride, start, count = struct.unpack_from("<IIQQ", blob, 64 + 24 * (number - 1))
+            return [start + i * stride for i in range(count)]
+
+        types, funcs, instructions = section(3), section(7), section(10)
+        adds = []
+        for pod in section(8):
+            fid, _, _, start, count = struct.unpack_from("<5I", blob, pod)
+            flags, = struct.unpack_from("<I", blob, funcs[fid] + 32)
+            if not flags & 0x00200000:  # CBPIR_FN_SL_ENTRY
+                continue
+            for at in instructions[start:start + count]:
+                opcode, flags, _, tid = struct.unpack_from("<HHII", blob, at)
+                if opcode == 7 and blob[types[tid]] == 6:  # ADD on I64
+                    adds.append(flags & 0x0203)  # NO_OVERFLOW, NSW, NUW
+        self.assertEqual(adds, [0, 0])
 
     def test_checked_retry(self):
         self.source.write_text("package sample\npub fn folded() -> i32 { return 1 + 2 }\nfn main() {}\n")
