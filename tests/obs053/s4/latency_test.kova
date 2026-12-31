@@ -101,3 +101,62 @@ fn generated_dags() {
         } else { assert(d.ns[UNKNOWN] == end) }
     }
 }
+
+@test("join-any admits losers completing after readiness")
+fn late_loser() {
+    let mut rows = Vec[IndexedEvent].new()
+    add(mut rows,1,0,PARK)
+    add(mut rows,1,10,RUNNABLE)
+    add(mut rows,1,10,FINISH)
+    add(mut rows,2,0,DISPATCH)
+    add(mut rows,2,8,FINISH)
+    add(mut rows,3,0,DISPATCH)
+    add(mut rows,3,15,FINISH)
+    let winner = rows.as_slice()[4].id
+    rows.as_mut_slice()[1].parent = winner
+    let mut m = unmeasured()
+    m.dependency = JOIN_ANY
+    m.reason = PARKED_CHILD
+    m.required = 2
+    let measures = [m]
+    let edges = [Dependency { park: 0, start: 3, completion: 4 },
+        Dependency { park: 0, start: 5, completion: 6 }]
+    let idx = index_capture(move rows)
+    defer idx.drop()
+    let nodes = latency_dag(idx,measures[..],edges[..])
+    defer nodes.drop()
+    assert(nodes.as_slice()[1].selected == 4)
+    let d = critical_path(idx,nodes.as_slice(),2,0,10)
+    assert(d.ns[EXECUTING] == 8 && d.ns[PARKED_CHILD] == 2 && d.ns[UNKNOWN] == 0)
+}
+
+@test("interleaved join-all references require distinct children")
+fn repeated_child() {
+    for variant in 0..2 {
+        let mut rows = Vec[IndexedEvent].new()
+        add(mut rows,1,0,PARK)
+        add(mut rows,1,10,RUNNABLE)
+        add(mut rows,2,0,PARK)
+        add(mut rows,2,10,RUNNABLE)
+        add(mut rows,3,0,DISPATCH)
+        add(mut rows,3,8,FINISH)
+        add(mut rows,3,8,DISPATCH)
+        add(mut rows,3,9,FINISH)
+        let mut p = unmeasured()
+        p.dependency = JOIN_ALL
+        p.reason = PARKED_CHILD
+        p.required = 2
+        let mut q = p
+        q.required = 1
+        let measures = [p,unmeasured(),q]
+        let edges = [Dependency { park: 0, start: 4, completion: 5 },
+            Dependency { park: 2, start: 4, completion: 5 },
+            Dependency { park: 0, start: 4+2*variant, completion: 5+2*variant }]
+        let idx = index_capture(move rows)
+        defer idx.drop()
+        let nodes = latency_dag(idx,measures[..],edges[..])
+        defer nodes.drop()
+        assert(nodes.as_slice()[1].state == UNKNOWN && nodes.as_slice()[1].count == 1)
+        assert(nodes.as_slice()[3].selected == 5)
+    }
+}

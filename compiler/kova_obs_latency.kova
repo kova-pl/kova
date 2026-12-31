@@ -3,7 +3,7 @@
 package kova_stage1
 
 import std.collections.{Vec}
-import std.obs.capture_index.{CaptureIndex, IndexedEvent, same_task, same_resource,
+import std.obs.capture_index.{radix_word, row_numbers, CaptureIndex, IndexedEvent, same_task, same_resource,
     PARK, RUNNABLE, DISPATCH, ACQUIRE, COMPLETE, ENQUEUE}
 
 pub const OFFER: u32 = 20
@@ -97,10 +97,18 @@ pub fn latency_dag(index: CaptureIndex, measures: []Measurement, edges: []Depend
             count: 0, invalid: false, tied: false, measurement: unmeasured() })
     }
     let chain = nodes.as_mut_slice()
+    // A dense identity per task incarnation, shared across its completions.
+    let mut subject = row_numbers(rows.len())
+    defer subject.drop()
     let mut prev: i64 = -1
     for i in index.task_rows.as_slice() {
         let e = rows[i]
-        if prev >= 0 && same_task(e.task,rows[prev].task) && e.kind != OFFER &&
+        let continuing = prev >= 0 && same_task(e.task,rows[prev].task)
+        if continuing {
+            let id = subject.as_slice()[prev]
+            subject.as_mut_slice()[i] = id
+        }
+        if continuing && e.kind != OFFER &&
             rows[prev].kind != FINISH && e.trace.hi == rows[prev].trace.hi && e.trace.lo == rows[prev].trace.lo {
             chain[i].previous = prev
             chain[i].first = chain[prev].first
@@ -115,7 +123,18 @@ pub fn latency_dag(index: CaptureIndex, measures: []Measurement, edges: []Depend
     let mut used = Vec[i64].with_capacity(rows.len())
     defer used.drop()
     for _ in 0..rows.len() { used.push(-1) }
-    for edge in edges {
+    // Group memberships by park so another wait cannot overwrite its
+    // distinct-child marks. Duplicate membership is invalid evidence.
+    let mut order = row_numbers(edges.len())
+    defer order.drop()
+    let mut tmp = row_numbers(edges.len())
+    defer tmp.drop()
+    let mut keys = Vec[u64].with_capacity(edges.len())
+    defer keys.drop()
+    for edge in edges { keys.push(builtin.bitcast[u64](edge.park)) }
+    radix_word(order.as_mut_slice(),tmp.as_mut_slice(),keys.as_slice())
+    for j in order.as_slice() {
+        let edge = edges[j]
         let p = edge.park
         if p < 0 || p >= rows.len() || rows[p].kind != PARK { continue }
         let r = index.wake(p)
@@ -125,7 +144,7 @@ pub fn latency_dag(index: CaptureIndex, measures: []Measurement, edges: []Depend
         let a = edge.start
         if a < 0 || a >= rows.len() || c < 0 || c >= rows.len() ||
             chain[c].first != a || gaps[a] != 0 || gaps[c] != 0 || rows[c].task.task == 0 ||
-            same_task(rows[c].task,rows[p].task) || rows[c].time > rows[r].time ||
+            same_task(rows[c].task,rows[p].task) ||
             rows[c].time < rows[p].time || rows[a].time > rows[c].time ||
             rows[c].trace.hi != rows[p].trace.hi || rows[c].trace.lo != rows[p].trace.lo ||
             (rows[c].kind != FINISH && rows[c].kind != COMPLETE) ||
@@ -134,15 +153,21 @@ pub fn latency_dag(index: CaptureIndex, measures: []Measurement, edges: []Depend
             chain[r].invalid = true
             continue
         }
-        if used.as_slice()[c] == r { chain[r].invalid = true }
-        used.as_mut_slice()[c] = r
+        let child = subject.as_slice()[c]
+        let winner = index.parents.as_slice()[r] == c
+        if used.as_slice()[child] == r ||
+            ((m.dependency != JOIN_ANY || winner) && rows[c].time > rows[r].time) {
+            chain[r].invalid = true
+            continue
+        }
+        used.as_mut_slice()[child] = r
         chain[r].count += 1
         let old = chain[r].selected
         if m.dependency == JOIN_ALL {
             if old < 0 || rows[c].time > rows[old].time { chain[r].tied = false }
             else if rows[c].time == rows[old].time { chain[r].tied = true }
             if old < 0 || later(rows[c],rows[old]) { chain[r].selected = c }
-        } else if (m.dependency == JOIN_ANY || m.dependency == HANDOFF) && index.parents.as_slice()[r] == c {
+        } else if (m.dependency == JOIN_ANY || m.dependency == HANDOFF) && winner {
             chain[r].selected = c
         }
     }
