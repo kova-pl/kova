@@ -27,8 +27,14 @@ typedef struct {
 } keel_task_causal_slot_t;
 
 keel_task_causal_slot_t* keel_carrier_causal_slot(void);
+keel_task_causal_slot_t* keel_carrier_causal_slot_ensure(void);
+bool keel_carrier_in_stackless_task(void);
 keel_task_causal_slot_t* keel_carrier_thread_causal_slot(bool create);
 keel_task_causal_slot_t* keel_stackless_causal_slot(void);
+keel_task_causal_slot_t* keel_stackless_causal_slot_peek(void);
+keel_task_causal_slot_t* keel_stackless_causal_slot_ensure(void);
+bool keel_obs_causal_capture_active(void);
+void keel_task_causal_set_capture_enabled(bool enabled);
 void keel_task_causal_clear_admissions(keel_task_causal_slot_t* slot);
 
 const keel_failure_cause_t* keel_task_causal_current(void);
