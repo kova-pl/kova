@@ -918,3 +918,65 @@ fn test_r1_p1_regressions() {
     }
     assert_msg(found_gotpcrel, "Linux ELF64 must emit R_X86_64_GOTPCREL (9) for X64GotPcRel")
 }
+
+@test("R2 P1: leaf COMDAT handles zero-size and smaller aliases listed before the primary sized function")
+fn test_r2_leaf_alias_ordering() {
+    let unit = ObjUnit.create() catch { assert_msg(false, "create unit"); return }
+    defer unit.destroy()
+    // Two leaf functions: [0, 8) and [8, 16)
+    for _ in 0..7 { unit.text.push_byte(0x90 as u8) catch { return } }
+    unit.text.push_byte(0xC3 as u8) catch { return }
+    for _ in 0..7 { unit.text.push_byte(0x90 as u8) catch { return } }
+    unit.text.push_byte(0xC3 as u8) catch { return }
+
+    // Case 1: zero-size alias AND smaller (size-4) alias BOTH listed BEFORE primary size-8 leaf function.
+    let _z_alias = unit.define_func("leaf_zero_alias", true, 0, 0)
+    let _s_alias = unit.define_func("leaf_small_alias", true, 0, 4)
+    let _primary = unit.define_func("leaf_primary", true, 0, 8)
+
+    // Case 2: zero-size alias listed BEFORE primary size-8 leaf function at offset 8.
+    let _z2_alias = unit.define_func("leaf2_zero_alias", true, 8, 0)
+    let _primary2 = unit.define_func("leaf2_primary", true, 8, 8)
+
+    let weaks = DomainVec[CoffWeakExternal].new()
+    defer weaks.drop()
+    let obj = emit_win64_coff_comdat_object(unit, weaks) catch err {
+        assert_msg(false, "emit leaf alias ordering: " + err.message()); return
+    }
+    defer obj.drop()
+
+    // Expect 2 COMDAT sections: .text$leaf_primary (size 8) and .text$leaf2_primary (size 8).
+    assert_eq(field(obj, 2, 2), 2)
+    let Some((s1_num, s1_hdr)) = find_coff_section(obj, ".text$leaf_primary") else {
+        assert_msg(false, "missing .text$leaf_primary"); return
+    }
+    assert_eq(field(obj, s1_hdr + 16, 4), 8)
+    let Some((s2_num, s2_hdr)) = find_coff_section(obj, ".text$leaf2_primary") else {
+        assert_msg(false, "missing .text$leaf2_primary"); return
+    }
+    assert_eq(field(obj, s2_hdr + 16, 4), 8)
+
+    // Verify primary leaders sit immediately after their static section sym + aux record.
+    let Some((sec1_idx, _)) = find_coff_symbol(obj, ".text$leaf_primary") else { assert_msg(false, "missing sec1 sym"); return }
+    let Some((p1_idx, p1_at)) = find_coff_symbol(obj, "leaf_primary") else { assert_msg(false, "missing leaf_primary"); return }
+    assert_eq(p1_idx, sec1_idx + 2)
+    assert_eq(field(obj, p1_at + 12, 2), s1_num)
+    assert_eq(field(obj, p1_at + 8, 4), 0)
+
+    let Some((_, za_at)) = find_coff_symbol(obj, "leaf_zero_alias") else { assert_msg(false, "missing leaf_zero_alias"); return }
+    assert_eq(field(obj, za_at + 12, 2), s1_num)
+    assert_eq(field(obj, za_at + 8, 4), 0)
+
+    let Some((_, sa_at)) = find_coff_symbol(obj, "leaf_small_alias") else { assert_msg(false, "missing leaf_small_alias"); return }
+    assert_eq(field(obj, sa_at + 12, 2), s1_num)
+    assert_eq(field(obj, sa_at + 8, 4), 0)
+
+    let Some((sec2_idx, _)) = find_coff_symbol(obj, ".text$leaf2_primary") else { assert_msg(false, "missing sec2 sym"); return }
+    let Some((p2_idx, p2_at)) = find_coff_symbol(obj, "leaf2_primary") else { assert_msg(false, "missing leaf2_primary"); return }
+    assert_eq(p2_idx, sec2_idx + 2)
+    assert_eq(field(obj, p2_at + 12, 2), s2_num)
+
+    let Some((_, z2_at)) = find_coff_symbol(obj, "leaf2_zero_alias") else { assert_msg(false, "missing leaf2_zero_alias"); return }
+    assert_eq(field(obj, z2_at + 12, 2), s2_num)
+    assert_eq(field(obj, z2_at + 8, 4), 0)
+}

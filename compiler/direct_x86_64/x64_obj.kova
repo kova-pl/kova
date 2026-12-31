@@ -950,12 +950,41 @@ pub fn emit_win64_coff_comdat_object(
     }
 
     // 2. Include leaf functions (defined .text function symbols without unwind records).
+    //    Sort candidate function symbols by (offset ASC, size DESC, sym_idx ASC) so
+    //    zero-size or smaller aliases preceding the primary sized leaf function do not
+    //    preempt its enclosing COMDAT range.
+    let func_sym_indices = DomainVec[i64].new()
+    defer func_sym_indices.drop()
     for si in 0..unit.syms.len() {
         let sym = unit.syms.index_get(si)
         if !is_text_func_sym(sym) { continue }
         if sym.offset < 0 || sym.size < 0 || sym.offset > unit.text.len() || sym.size > unit.text.len() - sym.offset {
             return Err(DirectError.Encode("win64 COMDAT function symbol range out of bounds"))
         }
+        func_sym_indices.push(si)
+    }
+    let mut fi = 1
+    while fi < func_sym_indices.len() {
+        let mut fj = fi
+        while fj > 0 {
+            let prev_idx = func_sym_indices.index_get(fj - 1)
+            let curr_idx = func_sym_indices.index_get(fj)
+            let prev_s = unit.syms.index_get(prev_idx)
+            let curr_s = unit.syms.index_get(curr_idx)
+            let before = curr_s.offset < prev_s.offset ||
+                (curr_s.offset == prev_s.offset && curr_s.size > prev_s.size) ||
+                (curr_s.offset == prev_s.offset && curr_s.size == prev_s.size && curr_idx < prev_idx)
+            if !before { break }
+            let mut m_fi = func_sym_indices
+            m_fi.index_set(fj - 1, curr_idx)
+            m_fi.index_set(fj, prev_idx)
+            fj -= 1
+        }
+        fi += 1
+    }
+    for fsi in 0..func_sym_indices.len() {
+        let si = func_sym_indices.index_get(fsi)
+        let sym = unit.syms.index_get(si)
         let mut covered = false
         for ri in 0..ranges.len() {
             let r = ranges.index_get(ri)
