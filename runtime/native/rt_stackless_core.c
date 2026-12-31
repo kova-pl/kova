@@ -7,6 +7,8 @@
 #include "kova/runtime/rt_perf_counters.h"
 #include "rt_lightlock.h"
 #include "rt_stackless_internal.h"
+#include "rt_execution_facts.h"
+#include "rt_run_budget.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -15,7 +17,59 @@
  * 1. Callee-Allocated TaskFrameArena & Frame Header Helpers
  * ============================================================ */
 
-void* keel_task_frame_alloc(keel_task_ctx_t* ctx, size_t bytes, uint32_t* out_flags) {
+static kova_frame_counters_t default_frames;
+static KovaFrameOwner frame_owner;
+
+/* A synchronous init owns its arena until guarded teardown. Keep logical
+ * charges separate from physical slab usage and from other contexts that
+ * share the same owner. Nested block_on calls restore the enclosing chain. */
+typedef struct scoped_heap_frame {
+    struct scoped_heap_frame* next;
+    void* frame;
+    size_t charge;
+} scoped_heap_frame_t;
+
+typedef struct slab_scope {
+    struct slab_scope* outer;
+    keel_task_ctx_t* ctx;
+    uint64_t outstanding;
+    scoped_heap_frame_t* heap_frames;
+} slab_scope_t;
+
+static KEEL_THREAD_LOCAL slab_scope_t* slab_scopes;
+
+static slab_scope_t* slab_scope(keel_task_ctx_t* ctx) {
+    for (slab_scope_t* s = slab_scopes; s; s = s->outer)
+        if (s->ctx == ctx) return s;
+    return NULL;
+}
+
+void kova_frame_install_owner(KovaFrameOwner resolve) {
+    frame_owner = resolve;
+}
+
+static kova_frame_counters_t* frame_account(keel_task_ctx_t* ctx, uint64_t* limit) {
+    *limit = 0;
+    kova_frame_counters_t* owner = frame_owner ? frame_owner(ctx, limit) : NULL;
+    return owner ? owner : &default_frames;
+}
+
+KovaFrameUsage kova_frame_usage(keel_task_ctx_t* ctx) {
+    uint64_t limit;
+    kova_frame_counters_t* c = frame_account(ctx, &limit);
+    return (KovaFrameUsage){
+        atomic_load_explicit(&c->frame_live, memory_order_relaxed),
+        atomic_load_explicit(&c->frame_peak, memory_order_relaxed),
+        atomic_load_explicit(&c->inline_live, memory_order_relaxed),
+        atomic_load_explicit(&c->heap_live, memory_order_relaxed)
+    };
+}
+
+static size_t frame_charge(size_t bytes) {
+    return ((bytes ? bytes : 1) + 15u) & ~(size_t)15;
+}
+
+static void* frame_storage(keel_task_ctx_t* ctx, size_t bytes, uint32_t* out_flags) {
     const size_t minimum = bytes ? bytes : 1;
     const bool want_heap = !ctx || (out_flags && (*out_flags & KEEL_CORO_HDR_HEAP_FALLBACK) != 0);
     if (want_heap) {
@@ -44,6 +98,47 @@ void* keel_task_frame_alloc(keel_task_ctx_t* ctx, size_t bytes, uint32_t* out_fl
     return ptr;
 }
 
+void* keel_task_frame_alloc(keel_task_ctx_t* ctx, size_t bytes, uint32_t* out_flags) {
+    if (bytes > SIZE_MAX - 15) return NULL;
+    size_t n = frame_charge(bytes);
+    uint64_t limit;
+    kova_frame_counters_t* c = frame_account(ctx, &limit);
+    uint64_t live = atomic_load_explicit(&c->frame_live, memory_order_relaxed);
+    do {
+        if (live > UINT64_MAX - n || (limit && live + n > limit)) return NULL;
+    } while (!atomic_compare_exchange_weak_explicit(&c->frame_live, &live, live + n,
+                                                    memory_order_relaxed, memory_order_relaxed));
+    void* ptr = frame_storage(ctx, bytes, out_flags);
+    if (!ptr) {
+        atomic_fetch_sub_explicit(&c->frame_live, n, memory_order_relaxed);
+        return NULL;
+    }
+    if (ptr == keel_task_ctx_inline_frame(ctx))
+        atomic_fetch_add_explicit(&c->inline_live, n, memory_order_relaxed);
+    else if (!ctx || (out_flags && (*out_flags & KEEL_CORO_HDR_HEAP_FALLBACK))) {
+        slab_scope_t* scope = slab_scope(ctx);
+        if (scope) {
+            scoped_heap_frame_t* entry = malloc(sizeof(*entry));
+            if (!entry) {
+                free(ptr);
+                atomic_fetch_sub_explicit(&c->frame_live, n, memory_order_relaxed);
+                return NULL;
+            }
+            *entry = (scoped_heap_frame_t){scope->heap_frames, ptr, n};
+            scope->heap_frames = entry;
+        }
+        atomic_fetch_add_explicit(&c->heap_live, n, memory_order_relaxed);
+    } else {
+        slab_scope_t* scope = slab_scope(ctx);
+        if (scope) scope->outstanding += n;
+    }
+    uint64_t peak = atomic_load_explicit(&c->frame_peak, memory_order_relaxed);
+    while (peak < live + n &&
+           !atomic_compare_exchange_weak_explicit(&c->frame_peak, &peak, live + n,
+                                                  memory_order_relaxed, memory_order_relaxed)) {}
+    return ptr;
+}
+
 void keel_task_frame_free(keel_task_ctx_t* ctx, void* frame, size_t bytes, uint32_t flags) {
     if (!frame) return;
     if (ctx) {
@@ -57,18 +152,36 @@ void keel_task_frame_free(keel_task_ctx_t* ctx, void* frame, size_t bytes, uint3
             cancelling ? KEEL_CLEANUP_CANCEL : KEEL_CLEANUP_NORMAL,
             !cancelling);
     }
+    uint64_t limit;
+    kova_frame_counters_t* c = frame_account(ctx, &limit);
+    size_t n = frame_charge(bytes);
+    atomic_fetch_sub_explicit(&c->frame_live, n, memory_order_relaxed);
     void* inline_ptr = keel_task_ctx_inline_frame(ctx);
     if (inline_ptr && frame == inline_ptr) {
         if (!ctx->inline_frame_in_use)
             keel_rt_fatal_trap("double free of inline coroutine frame");
+        atomic_fetch_sub_explicit(&c->inline_live, n, memory_order_relaxed);
         ctx->inline_frame_in_use = 0u;
         kova_sl_inline_frame_record(true, true);
         return;
     }
     if (!ctx || (flags & KEEL_CORO_HDR_HEAP_FALLBACK) != 0) {
+        slab_scope_t* scope = slab_scope(ctx);
+        if (scope) {
+            scoped_heap_frame_t** entry = &scope->heap_frames;
+            while (*entry && (*entry)->frame != frame) entry = &(*entry)->next;
+            if (*entry) {
+                scoped_heap_frame_t* found = *entry;
+                *entry = found->next;
+                free(found);
+            }
+        }
+        atomic_fetch_sub_explicit(&c->heap_live, n, memory_order_relaxed);
         free(frame);
         return;
     }
+    slab_scope_t* scope = slab_scope(ctx);
+    if (scope) scope->outstanding -= n;
     keel_async_slab_free(&ctx->arena, frame, bytes);
 }
 
@@ -298,25 +411,93 @@ static inline keel_coro_frame_hdr_t* frame_parent(const keel_coro_frame_hdr_t* f
  * 2. O(1) Iterative Trampoline & Sync Dual-Entry Driver
  * ============================================================ */
 
-int32_t keel_sl_trampoline_run(keel_task_ctx_t* ctx) {
-    if (!ctx) return KEEL_POLL_READY;
-    while (ctx->active_frame != NULL) {
-        if (kova_sl_poll_due(ctx)) {
+static bool has_cancelling_ancestor(keel_coro_frame_hdr_t* f) {
+    for (keel_coro_frame_hdr_t* p = frame_parent(f); p != NULL; p = frame_parent(p)) {
+        if ((p->flags & KEEL_CORO_HDR_CANCELLING) != 0u) return true;
+    }
+    return false;
+}
+
+static void sl_withdraw_wait(keel_task_ctx_t* ctx) {
+    if (!keel_task_ctx_has_park_cancel(ctx)) return;
+    void* task = ctx->sched_task_view;
+    if (task && kova_sl_task_get_wait_mode(task) == KOVA_WAIT_MODE_ATOMIC) {
+        /* EARLY_NOTIFIED closes lease admission while retaining ownership.
+         * A running resume cannot have committed PARKED and still own ctx. */
+        uint64_t word = kova_sl_tc_load(task);
+        uint64_t gen = kova_tc_gen(word);
+        if (kova_tc_phase(word) == KOVA_TC_ARMING)
+            (void)kova_sl_tc_wake_gen(task, gen);
+        kova_sl_tc_drain_leases(task);
+        if (kova_tc_phase(kova_sl_tc_load(task)) == KOVA_TC_EARLY_NOTIFIED)
+            (void)kova_sl_tc_abort_arm(task, gen);
+        kova_sl_task_set_wait_mode(task, KOVA_WAIT_MODE_LEGACY, 0);
+    }
+    void (*cancel)(void*) = ctx->park_cancel_fn;
+    void* arg = ctx->park_cancel_arg;
+    ctx->park_cancel_fn = NULL;
+    ctx->park_cancel_arg = NULL;
+    cancel(arg);
+}
+
+typedef struct {
+    keel_task_ctx_t* ctx;
+    kova_m23_mode_t mode;
+    const kova_m23_hooks_t* hooks;
+    kova_run_budget_t* budget;
+    KovaExecutionMeter* cleanup_meter;
+    KovaExecutionPhase saved_phase;
+    bool dropping;
+    bool was_unsafe;
+} sl_drive_state_t;
+
+/* The scheduler also uses Drop for legacy destruction. Narrow the M23
+ * interval to individual destructor calls, including after a scoped trap. */
+static void sl_cancel_enter(sl_drive_state_t* state) {
+    if (!state->hooks || state->cleanup_meter) return;
+    KovaExecutionMeter* m = kova_execution_meter(state->ctx);
+    if (!m || m->phase == KOVA_CLEANUP) return;
+    state->cleanup_meter = m;
+    state->saved_phase = m->phase;
+    kova_meter_transition(m, KOVA_CLEANUP, 0, kova_execution_clock(true));
+}
+
+static void sl_drop_leave(sl_drive_state_t* state) {
+    const kova_m23_hooks_t* hooks = state->hooks;
+    state->dropping = false;
+    if (hooks && hooks->drop_leave) hooks->drop_leave(hooks->opaque);
+    if (state->budget && !state->was_unsafe) state->budget->flags &= ~KOVA_RUN_UNSAFE;
+}
+
+static int64_t drive_frames(void* raw) {
+    sl_drive_state_t* state = raw;
+    keel_task_ctx_t* ctx = state->ctx;
+    kova_m23_mode_t mode = state->mode;
+    const kova_m23_hooks_t* hooks = state->hooks;
+    kova_run_budget_t* budget = state->budget;
+    while (ctx->active_frame) {
+        keel_coro_frame_hdr_t* f = ctx->active_frame;
+        bool cancelling = (f->flags & KEEL_CORO_HDR_CANCELLING) != 0;
+        bool resume = !cancelling && (mode == KOVA_M23_RUN || ctx->cleanup_depth ||
+                                      ctx->draining_frames || has_cancelling_ancestor(f));
+        bool safe = !ctx->ctx_frame.shared_write_lock_depth && !ctx->park_kind &&
+                    !keel_task_ctx_has_park_cancel(ctx);
+        bool due = kova_sl_poll_due(ctx);
+        if (!due && budget) {
+            uint32_t caps = safe ? KOVA_CAP_YIELD : 0;
+            if (mode == KOVA_M23_RUN && resume) caps |= KOVA_CAP_CANCEL;
+            due = kova_run_budget_due(budget, 1, caps);
+        }
+        if (!due && resume && hooks && hooks->before_resume)
+            due = hooks->before_resume(hooks->opaque, safe && !ctx->cleanup_depth &&
+                                       !ctx->draining_frames && mode == KOVA_M23_RUN);
+        if (due && safe) {
             ctx->park_kind = KEEL_SL_PARK_YIELD;
             ctx->park_deadline_ns = 0;
             return KEEL_POLL_PENDING;
         }
-        keel_coro_frame_hdr_t* f = ctx->active_frame;
         ctx->frame_head = &f->async_hdr;
-        const bool cancelling = (f->flags & KEEL_CORO_HDR_CANCELLING) != 0u;
-        keel_async_frame_hdr_t* parent_hdr = f->async_hdr.parent;
-        keel_coro_frame_hdr_t* parent = frame_parent(f);
-
-        if (cancelling) {
-            int32_t dst = f->destroy_fn ? f->destroy_fn(f, ctx) : KEEL_POLL_READY;
-            if (dst == KEEL_POLL_PENDING) return KEEL_POLL_PENDING;
-            if (dst == KEEL_POLL_TAILCALL) continue;
-        } else {
+        if (resume) {
             int32_t st = KEEL_POLL_READY;
             const uintptr_t scope_key = (uintptr_t)ctx->vthread_scope;
             if (f->resume_fn && sl_timeout_trap_has_scope(scope_key)) {
@@ -332,13 +513,7 @@ int32_t keel_sl_trampoline_run(keel_task_ctx_t* ctx) {
                     if (!sl_timeout_trap_mark(scope_key)) {
                         keel_trap_rethrow(&trap_info);
                     }
-                    if (ctx->park_cancel_fn) {
-                        void (*cancel_fn)(void*) = ctx->park_cancel_fn;
-                        void* cancel_arg = ctx->park_cancel_arg;
-                        ctx->park_cancel_fn = NULL;
-                        ctx->park_cancel_arg = NULL;
-                        cancel_fn(cancel_arg);
-                    }
+                    sl_withdraw_wait(ctx);
                     ctx->park_kind = KEEL_SL_PARK_NONE;
                     ctx->park_deadline_ns = 0;
                     for (keel_coro_frame_hdr_t* cur = ctx->active_frame;
@@ -346,7 +521,9 @@ int32_t keel_sl_trampoline_run(keel_task_ctx_t* ctx) {
                          cur = frame_parent(cur)) {
                         cur->flags |= KEEL_CORO_HDR_CANCELLING;
                     }
-                    return keel_sl_trampoline_cancel(ctx);
+                    mode = KOVA_M23_CANCEL;
+                    sl_cancel_enter(state);
+                    continue;
                 }
                 st = (int32_t)iso_st;
             } else {
@@ -354,74 +531,93 @@ int32_t keel_sl_trampoline_run(keel_task_ctx_t* ctx) {
             }
             if (st == KEEL_POLL_PENDING) return KEEL_POLL_PENDING;
             if (st == KEEL_POLL_TAILCALL) continue;
-            /* KEEL_POLL_READY: capture parent BEFORE destroy_fn frees f. */
-            parent_hdr = f->async_hdr.parent;
-            parent = frame_parent(f);
-            if (f->destroy_fn) {
-                int32_t dst = f->destroy_fn(f, ctx);
-                if (dst == KEEL_POLL_PENDING) return KEEL_POLL_PENDING;
-                if (dst == KEEL_POLL_TAILCALL) continue;
-            }
+        } else {
+            f->flags |= KEEL_CORO_HDR_CANCELLING;
         }
-        keel_task_ctx_drop_frame_cleanup_mark(ctx, f);
+
+        /* Drop may free storage. PAL cleanup helpers use only the address
+         * as a mark key and range base, never the contents of the frame. */
+        uintptr_t identity = (uintptr_t)f;
+        uint32_t size = f->async_hdr.frame_size;
+        keel_async_frame_hdr_t* parent_hdr = f->async_hdr.parent;
+        keel_coro_frame_hdr_t* parent = frame_parent(f);
+        if (f->destroy_fn) {
+            if (budget) {
+                state->was_unsafe = (budget->flags & KOVA_RUN_UNSAFE) != 0;
+                budget->flags |= KOVA_RUN_UNSAFE;
+            }
+            if (hooks && hooks->drop_enter) hooks->drop_enter(hooks->opaque);
+            state->dropping = true;
+            int32_t st = f->destroy_fn(f, ctx);
+            sl_drop_leave(state);
+            if (st == KEEL_POLL_PENDING) return st;
+            if (st == KEEL_POLL_TAILCALL) continue;
+        }
+        if (!resume || mode == KOVA_M23_CANCEL)
+            keel_task_ctx_unwind_frame_cleanups(ctx, (void*)identity, size, KEEL_CLEANUP_CANCEL, false);
+        else
+            keel_task_ctx_drop_frame_cleanup_mark(ctx, (void*)identity);
         ctx->active_frame = parent;
         ctx->frame_head = parent_hdr;
     }
     return KEEL_POLL_READY;
 }
 
-static bool has_cancelling_ancestor(keel_coro_frame_hdr_t* f) {
-    for (keel_coro_frame_hdr_t* p = frame_parent(f); p != NULL; p = frame_parent(p)) {
-        if ((p->flags & KEEL_CORO_HDR_CANCELLING) != 0u) return true;
+void kova_execution_hooks(KovaDriveMeter*, kova_m23_hooks_t*);
+kova_run_budget_t* kova_run_current(void*);
+kova_run_budget_t* kova_run_enter(kova_run_budget_t*, void*, kova_run_lease_t*, KovaExecutionMeter*);
+uint64_t kova_run_leave(kova_run_budget_t*, kova_run_budget_t*);
+
+int32_t kova_sl_m23_drive(keel_task_ctx_t* ctx, kova_m23_mode_t mode,
+                          const kova_m23_hooks_t* hooks) {
+    if (!ctx || !ctx->active_frame) return KEEL_POLL_READY;
+    void* task = ctx->sched_task_view;
+    sl_drive_state_t state = {.ctx = ctx, .mode = mode, .hooks = hooks};
+    kova_run_budget_t local;
+    kova_run_budget_t* previous = NULL;
+    if (task) {
+        state.budget = kova_run_current(task);
+        if (!state.budget) {
+            previous = kova_run_enter(&local, task, NULL, hooks ? kova_execution_meter(ctx) : NULL);
+            state.budget = &local;
+        }
     }
-    return false;
+
+    /* Resume isolation handles timeouts inside the loop. This outer guard
+     * only restores stack-owned bindings on a nonlocal exit to a caller.
+     * It must not push a cleanup node above a suspended frame's guards. */
+    keel_task_cold_t* cold = keel_task_ctx_cold_ro(ctx);
+    int64_t status;
+    bool ok = true;
+    keel_trap_info_t trap;
+    if (mode == KOVA_M23_CANCEL) sl_cancel_enter(&state);
+    if ((hooks || state.budget) && cold && cold->isolation.isolation_top) {
+        ok = keel_rt_isolate_poll_step(drive_frames, &state, sl_iso_step_decide, NULL,
+                                       &status, &trap, cold->block_on_cleanup_floor);
+    } else {
+        status = drive_frames(&state);
+    }
+    if (state.dropping) sl_drop_leave(&state);
+    if (state.cleanup_meter)
+        kova_meter_transition(state.cleanup_meter, state.saved_phase, 0, kova_execution_clock(true));
+    if (state.budget == &local) kova_run_leave(&local, previous);
+    if (!ok) keel_trap_rethrow(&trap);
+    return (int32_t)status;
+}
+
+static int32_t sl_drive(keel_task_ctx_t* ctx, kova_m23_mode_t mode) {
+    kova_m23_hooks_t hooks;
+    KovaDriveMeter drive = {.ctx = ctx, .meter = kova_execution_meter(ctx)};
+    if (drive.meter) kova_execution_hooks(&drive, &hooks);
+    return kova_sl_m23_drive(ctx, mode, drive.meter ? &hooks : NULL);
+}
+
+int32_t keel_sl_trampoline_run(keel_task_ctx_t* ctx) {
+    return sl_drive(ctx, KOVA_M23_RUN);
 }
 
 int32_t keel_sl_trampoline_cancel(keel_task_ctx_t* ctx) {
-    if (!ctx) return KEEL_POLL_READY;
-    while (ctx->active_frame != NULL) {
-        if (kova_sl_poll_due(ctx)) {
-            ctx->park_kind = KEEL_SL_PARK_YIELD;
-            ctx->park_deadline_ns = 0;
-            return KEEL_POLL_PENDING;
-        }
-        keel_coro_frame_hdr_t* f = ctx->active_frame;
-        ctx->frame_head = &f->async_hdr;
-        keel_async_frame_hdr_t* parent_hdr = f->async_hdr.parent;
-        keel_coro_frame_hdr_t* parent = frame_parent(f);
-        uint32_t frame_size = f->async_hdr.frame_size;
-        const bool in_active_cleanup = (ctx->cleanup_depth != 0u || ctx->draining_frames != 0u);
-        if (!(f->flags & KEEL_CORO_HDR_CANCELLING) &&
-            (in_active_cleanup || has_cancelling_ancestor(f))) {
-            /* Active async-cleanup continuation (normal-return async defer with
-             * draining_frames/cleanup_depth > 0, or tailcalled cleanup child above
-             * a cancelling frame): resume it via resume_fn rather than destroying
-             * it prematurely. */
-            int32_t st = f->resume_fn ? f->resume_fn(f, ctx) : KEEL_POLL_READY;
-            if (st == KEEL_POLL_PENDING) return KEEL_POLL_PENDING;
-            if (st == KEEL_POLL_TAILCALL) continue;
-            parent_hdr = f->async_hdr.parent;
-            parent = frame_parent(f);
-            frame_size = f->async_hdr.frame_size;
-            if (f->destroy_fn) {
-                int32_t dst = f->destroy_fn(f, ctx);
-                if (dst == KEEL_POLL_PENDING) return KEEL_POLL_PENDING;
-                if (dst == KEEL_POLL_TAILCALL) continue;
-            }
-        } else {
-            f->flags |= KEEL_CORO_HDR_CANCELLING;
-            int32_t st = f->destroy_fn ? f->destroy_fn(f, ctx) : KEEL_POLL_READY;
-            if (st == KEEL_POLL_PENDING) return KEEL_POLL_PENDING;
-            if (st == KEEL_POLL_TAILCALL) continue;
-        }
-        /* R2 P0 #2/#3: If destroy_fn did not call keel_task_frame_free (e.g.
-         * noop destructor), unwind any remaining cleanups owned by f before
-         * popping to parent so parent's task-local bindings are unobstructed. */
-        keel_task_ctx_unwind_frame_cleanups(ctx, f, frame_size, KEEL_CLEANUP_CANCEL, false);
-        ctx->active_frame = parent;
-        ctx->frame_head = parent_hdr;
-    }
-    return KEEL_POLL_READY;
+    return sl_drive(ctx, KOVA_M23_CANCEL);
 }
 
 static void sync_wait_park_once(keel_task_ctx_t* ctx, keel_sl_sync_wait_t* sw,
@@ -584,8 +780,12 @@ static void drain_cancel_frames(keel_task_ctx_t* ctx, keel_sl_sync_wait_t* sw,
      * async destroy_fn never resumes an ancestor frame's resume_fn. */
     for (keel_coro_frame_hdr_t* f = ctx->active_frame; f != NULL; f = frame_parent(f)) {
         f->flags |= KEEL_CORO_HDR_CANCELLING;
+        /* Protected teardown already unwound to the guard. Old frame
+         * marks may point below it, into the caller's cleanup chain. */
+        keel_task_ctx_drop_frame_cleanup_mark(ctx, f);
     }
 
+    keel_cleanup_node_t* floor = ctx->cleanup_top;
     bool first_step = true;
     while (ctx->active_frame != NULL) {
         cancel_step_arg_t step_arg = {
@@ -599,8 +799,10 @@ static void drain_cancel_frames(keel_task_ctx_t* ctx, keel_sl_sync_wait_t* sw,
         if (passthrough) {
             st = cancel_step_entry(&step_arg);
         } else {
-            ok = keel_rt_isolate_call(cancel_step_entry, &step_arg, cancel_step_decide, NULL,
-                                      &st, NULL);
+            /* A frame unwind can consume a pushed isolation mark. Protect
+             * the existing guard without inserting a node above the frame. */
+            ok = keel_rt_isolate_poll_step(cancel_step_entry, &step_arg, cancel_step_decide,
+                                           NULL, &st, NULL, floor);
         }
 
         if (!ok) {
@@ -662,6 +864,7 @@ typedef struct {
     int64_t prev_ctx_shield_cancel_deadline;
     keel_cleanup_node_t* prev_block_on_floor;
     bool saved_block_on_floor;
+    slab_scope_t slabs;
     bool destroy_ctx;
     bool swapped;
     bool cleaned;
@@ -829,6 +1032,25 @@ static void block_on_guard_cleanup(void* raw, keel_cleanup_reason_t reason) {
 
     if (g->destroy_ctx && ctx) {
         g->destroy_ctx = false;
+        slab_scopes = g->slabs.outer;
+        while (g->slabs.heap_frames) {
+            scoped_heap_frame_t* entry = g->slabs.heap_frames;
+            g->slabs.heap_frames = entry->next;
+            uint64_t limit;
+            kova_frame_counters_t* c = frame_account(ctx, &limit);
+            atomic_fetch_sub_explicit(&c->frame_live, entry->charge, memory_order_relaxed);
+            atomic_fetch_sub_explicit(&c->heap_live, entry->charge, memory_order_relaxed);
+            free(entry->frame);
+            free(entry);
+        }
+        /* A trapping destructor may have skipped frame_free. Only the
+         * balance still owned by this arena dies with its storage. */
+        if (g->slabs.outstanding) {
+            uint64_t limit;
+            kova_frame_counters_t* c = frame_account(ctx, &limit);
+            atomic_fetch_sub_explicit(&c->frame_live, g->slabs.outstanding, memory_order_relaxed);
+            g->slabs.outstanding = 0;
+        }
         keel_task_ctx_destroy(ctx);
     }
 }
@@ -939,6 +1161,10 @@ static void block_on_run_guarded(keel_task_ctx_t* ctx, keel_sl_sync_wait_t* sw,
     keel_cleanup_node_t guard_node;
     keel_cleanup_push(&guard_node, KEEL_CLEANUP_KIND_DEFER, block_on_guard_cleanup, &guard);
     guard.guard_node = &guard_node;
+    if (destroy_ctx) {
+        guard.slabs = (slab_scope_t){.outer = slab_scopes, .ctx = ctx};
+        slab_scopes = &guard.slabs;
+    }
 
     if (distinct_ctx) {
         guard.orig_ctx_cleanup_top = ctx->cleanup_top;
