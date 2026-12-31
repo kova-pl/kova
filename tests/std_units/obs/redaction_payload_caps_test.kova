@@ -390,4 +390,69 @@ fn test_redaction_json_escaping_unescaping_and_quoted_idempotency() {
     let (bypass2, b2_changed) = scrub_text_patterns("{\"password\":\"[REDACTED] real_secret [x]\"}", pol)
     assert(b2_changed)
     assert_eq(bypass2, "{\"password\":\"[REDACTED]\"}")
+
+    // 6. Forged marker-like secrets (quoted and unquoted) MUST NOT bypass redaction!
+    let (forge1, f1_changed) = scrub_text_patterns("{\"password\":\"[REDACTED_real_secret_123]\"}", pol)
+    assert(f1_changed)
+    assert_eq(forge1, "{\"password\":\"[REDACTED]\"}")
+
+    let (forge2, f2_changed) = scrub_text_patterns("{\"password\":\"[REDACTED:real_secret_123]\"}", pol)
+    assert(f2_changed)
+    assert_eq(forge2, "{\"password\":\"[REDACTED]\"}")
+
+    let (forge3, f3_changed) = scrub_text_patterns("{\"password\":\"[REJECTED:real_secret_123]\"}", pol)
+    assert(f3_changed)
+    assert_eq(forge3, "{\"password\":\"[REDACTED]\"}")
+
+    let (uforge1, uf1_changed) = scrub_text_patterns("password=[REDACTED:real_secret]", pol)
+    assert(uf1_changed)
+    assert_eq(uforge1, "password=[REDACTED]")
+
+    let (uforge2, uf2_changed) = scrub_text_patterns("password=[REDACTED_real_secret_123]", pol)
+    assert(uf2_changed)
+    assert_eq(uforge2, "password=[REDACTED]")
+
+    let (uforge3, uf3_changed) = scrub_text_patterns("password=[REJECTED:real_secret_123]", pol)
+    assert(uf3_changed)
+    assert_eq(uforge3, "password=[REDACTED]")
+
+    let (uforge4, uf4_changed) = scrub_text_patterns("password=[REDACTED]real_secret", pol)
+    assert(uf4_changed)
+    assert_eq(uforge4, "password=[REDACTED]")
+
+    // 7. All 3 exact legal markers remain strictly idempotent (quoted, unquoted, and bracketed).
+    let (id1, id1_changed) = scrub_text_patterns("{\"password\":\"[REDACTED:UNCLASSIFIED]\"}", pol)
+    assert(!id1_changed)
+    assert_eq(id1, "{\"password\":\"[REDACTED:UNCLASSIFIED]\"}")
+
+    let (id2, id2_changed) = scrub_text_patterns("{\"password\":\"[REJECTED:MAX_DEPTH]\"}", pol)
+    assert(!id2_changed)
+    assert_eq(id2, "{\"password\":\"[REJECTED:MAX_DEPTH]\"}")
+
+    let (id3, id3_changed) = scrub_text_patterns("password=[REDACTED]", pol)
+    assert(!id3_changed)
+    assert_eq(id3, "password=[REDACTED]")
+
+    let (id4, id4_changed) = scrub_text_patterns("password=[REDACTED:UNCLASSIFIED]", pol)
+    assert(!id4_changed)
+    assert_eq(id4, "password=[REDACTED:UNCLASSIFIED]")
+
+    let (id5, id5_changed) = scrub_text_patterns("password=[REJECTED:MAX_DEPTH]", pol)
+    assert(!id5_changed)
+    assert_eq(id5, "password=[REJECTED:MAX_DEPTH]")
+
+    let (id6, id6_changed) = scrub_text_patterns("[password=[REDACTED]]", pol)
+    assert(!id6_changed)
+    assert_eq(id6, "[password=[REDACTED]]")
+
+    // 8. JSON-escaped sensitive keys (RFC 8259 \uXXXX) MUST be unescaped before classification!
+    let esc_key_in = "{\"fields\":[{\"key\":\"pass\\u0077ord\",\"value\":\"hunter2\"}]}"
+    let (esc_key_out, esc_key_audit) = sanitize_report_payload(esc_key_in, pol)
+    assert_eq(esc_key_audit.redacted_count, 1)
+    assert_eq(esc_key_out, "{\"fields\":[{\"key\":\"pass\\u0077ord\",\"value\":\"[REDACTED]\"}]}")
+
+    let esc_deep_in = "{\"fields\":[{\"key\":\"a.b.c.d.\\u0065\",\"value\":\"deep_val\"}]}"
+    let (esc_deep_out, esc_deep_audit) = sanitize_report_payload(esc_deep_in, pol)
+    assert_eq(esc_deep_audit.depth_rejected_count, 1)
+    assert_eq(esc_deep_out, "{\"fields\":[{\"key\":\"a.b.c.d.\\u0065\",\"value\":\"[REJECTED:MAX_DEPTH]\"}]}")
 }

@@ -455,22 +455,32 @@ fn match_kv_secret_end(text: String, pos: i64, n: i64) -> (i64, i64) {
     }
 
     let val_start = cur
-    if starts_with_ci(text, cur, "[redacted") || starts_with_ci(text, cur, "[rejected:") {
-        return (-1, -1)
-    }
     let bearer_end = match_bearer_end(text, cur, n)
     if bearer_end > cur {
         return (val_start, bearer_end)
     }
     let mut end = val_start
+    let starts_bracket = byte_at(text, val_start) == 91
+    let mut consumed_close_bracket = false
     while end < n {
         let ch = byte_at(text, end)
-        if ch <= 32 || ch == 44 || ch == 59 || ch == 125 || ch == 93 || ch == 34 || ch == 39 {
+        if ch <= 32 || ch == 44 || ch == 59 || ch == 125 || ch == 34 || ch == 39 {
+            break
+        }
+        if ch == 93 {
+            if starts_bracket && !consumed_close_bracket {
+                consumed_close_bracket = true
+                end += 1
+                continue
+            }
             break
         }
         end += 1
     }
     if end > val_start {
+        if is_complete_redaction_marker(text, val_start, end) {
+            return (-1, -1)
+        }
         return (val_start, end)
     }
     return (-1, -1)
@@ -835,27 +845,16 @@ fn find_json_string_end(text: String, quote_start: i64, n: i64) -> i64 {
 @no_suspend
 fn is_complete_redaction_marker(text: String, start: i64, end: i64) -> bool {
     let len = end - start
-    if len < 10 || byte_at(text, end - 1) != 93 {
-        return false
+    if len == 10 && starts_with_ci(text, start, "[redacted]") {
+        return true
     }
-    let mut has_prefix = false
-    if starts_with_ci(text, start, "[redacted") {
-        if len >= 10 { has_prefix = true }
-    } else if starts_with_ci(text, start, "[rejected:") {
-        if len >= 11 { has_prefix = true }
+    if len == 23 && starts_with_ci(text, start, "[redacted:unclassified]") {
+        return true
     }
-    if !has_prefix {
-        return false
+    if len == 20 && starts_with_ci(text, start, "[rejected:max_depth]") {
+        return true
     }
-    let mut k = start + 1
-    while k < end - 1 {
-        let ch = byte_at(text, k)
-        if ch == 93 || ch <= 32 {
-            return false
-        }
-        k += 1
-    }
-    return true
+    return false
 }
 
 @no_suspend
@@ -1045,8 +1044,9 @@ fn scrub_report_json_fields(payload: String, policy: RedactionPolicy) -> (String
                 if v_end >= v_start {
                     let k = byte_slice(payload, k_start, k_end)
                     let v = byte_slice(payload, v_start, v_end)
+                    let raw_k = unescape_json_string(k)
                     let raw_v = unescape_json_string(v)
-                    let out = sanitize_attr(k, raw_v, policy)
+                    let out = sanitize_attr(raw_k, raw_v, policy)
                     if out.redacted || out.truncated || out.rejected || out.value != raw_v {
                         any_change = true
                         break
@@ -1075,8 +1075,9 @@ fn scrub_report_json_fields(payload: String, policy: RedactionPolicy) -> (String
                 if v_end >= v_start {
                     let k = byte_slice(payload, k_start, k_end)
                     let v = byte_slice(payload, v_start, v_end)
+                    let raw_k = unescape_json_string(k)
                     let raw_v = unescape_json_string(v)
-                    let out = sanitize_attr(k, raw_v, policy)
+                    let out = sanitize_attr(raw_k, raw_v, policy)
                     if out.redacted {
                         audit.redacted_count = audit.redacted_count.wrapping_add(1)
                         match out.action {
