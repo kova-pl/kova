@@ -128,8 +128,10 @@ static void exercise(bool shared, bool stop) {
     }
     CHECK(kova_tpc_join(g) && p.result == (stop ? KEEL_IO_CANCELED : KEEL_IO_OK));
     kova_tpc_destroy(g);
+    if (shared) CHECK(keel_reactor_close_fd(keel_default_reactor(), p.fd[0]) == KEEL_IO_OK);
+    else close(p.fd[0]);
+    close(p.fd[1]);
     for (int i = 0; i < 2; ++i) {
-        close(p.fd[i]);
         close(p.reply[i]);
         close(p.cross[0][i]);
         close(p.cross[1][i]);

@@ -650,8 +650,10 @@ static void test_nested_callback_context(void) {
     keel_evidence_ctx_push(&scope.frame, &scope.cleanup, &entry);
     keel_chunk_mgr_t* arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
     keel_mem_push(arena); keel_ws_sched_t* scheduler = keel_ws_sched_create(2, 4); assert(scheduler && arena && keel_mem_current() == arena && keel_evidence_manager_get(context_slot) == &value);
-    // A synchronous yield helps a sibling on the same worker. The sibling
-    // must see its own evidence slots, then return the outer scopes intact.
+    // A synchronous yield on a work-stealing worker dispatches a blocking
+    // native sibling on an independent carrier so it cannot stall or deadlock
+    // the caller. The sibling must see its own empty evidence slots, while the
+    // caller resumes on its original worker with its outer scopes intact.
     ContextDispatch dispatch = {.scheduler = scheduler};
     blocked_worker_init(&dispatch.original_worker);
     signal_init(&dispatch.finished);
@@ -663,7 +665,8 @@ static void test_nested_callback_context(void) {
     assert(signal_acquire(&dispatch.original_worker.entered, worker_timeout_ns));
     signal_release(&dispatch.original_worker.leave);
     assert(signal_acquire(&dispatch.finished, worker_timeout_ns));
-    assert(same_thread(dispatch.from, dispatch.original_worker.id));
+    assert(!same_thread(dispatch.from, dispatch.original_worker.id));
+    assert(!same_thread(dispatch.original_worker.id, other_worker.id));
     assert(!same_thread(dispatch.to, other_worker.id));
     signal_release(&other_worker.leave);
     keel_ws_sched_destroy(scheduler);

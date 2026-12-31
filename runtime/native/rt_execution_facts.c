@@ -226,11 +226,19 @@ int32_t kova_execution_step(struct sl_task_view* task) {
     KovaExecutionMeter* m = slot->meter;
     keel_task_ctx_t* ctx = keel_sl_current_ctx();
     if (!ctx->m23_started) {
+        keel_sl_init_fn_t init_fn = ctx->init_fn;
+        void* init_arg = ctx->init_arg;
+        void* init_out = ctx->init_out;
+        ctx->park_cancel_fn = NULL;
+        ctx->park_cancel_arg = NULL;
+        ctx->park_deadline_ns = 0ULL;
         ctx->m23_started = 1;
-        keel_coro_frame_hdr_t* root = ctx->init_fn(ctx, ctx->init_arg, ctx->init_out);
-        if (root) {
-            ctx->active_frame = root;
-            ctx->frame_head = &root->async_hdr;
+        if (init_fn) {
+            keel_coro_frame_hdr_t* root = init_fn(ctx, init_arg, init_out);
+            if (root) {
+                ctx->active_frame = root;
+                ctx->frame_head = &root->async_hdr;
+            }
         }
     }
     while (ctx->active_frame) {
