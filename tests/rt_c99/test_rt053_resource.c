@@ -6,7 +6,7 @@ extern kova_resource_group_t *kova_rg_get(uint64_t, uint64_t);
 extern kova_task_sched_sidecar_t *kova_slot_bind(kova_resource_group_t *,
                                                  void **, uint16_t);
 extern bool kova_slot_unbind(void **, uint64_t);
-#include <pthread.h>
+#include "kova/runtime/rt_internal.h"
 #include <stdlib.h>
 extern bool kova_rg_limit(kova_resource_group_t *, unsigned, uint64_t);
 extern kova_resource_txn_t *kova_txn_new(kova_resource_group_t *,
@@ -14,41 +14,102 @@ extern kova_resource_txn_t *kova_txn_new(kova_resource_group_t *,
 extern kova_resource_ticket_t *kova_txn_ticket(kova_resource_txn_t *, unsigned);
 extern void kova_txn_end(kova_resource_txn_t *);
 extern kova_pressure_t kova_rg_pressure(kova_resource_group_t *);
-static void *admit(void *arg) {
+typedef struct {
+  void *arg, *result;
+  bool settle;
+} race_t;
+static void compete(void *arg) {
+  race_t *r = arg;
   kova_resource_request_t req = {.amount = {[KOVA_RES_LIVE_TASK] = 1}};
-  return kova_txn_new(arg, &req);
+  r->result = r->settle ? (kova_resource_settle(r->arg, 1) ? r->arg : NULL)
+                        : kova_txn_new(r->arg, &req);
 }
-static void *settle(void *q) { return kova_resource_settle(q, 1) ? q : NULL; }
-static void test_ledger(kova_resource_group_t *g) {
-  assert(kova_rg_limit(g->parent, KOVA_RES_LIVE_TASK, 1));
-  assert(kova_rg_limit(g, KOVA_RES_TIMER, 0));
-  kova_resource_request_t req = {
-      .amount = {[KOVA_RES_LIVE_TASK] = 1, [KOVA_RES_TIMER] = 1}};
-  assert(!kova_txn_new(g, &req));
-  pthread_t a, b;
-  void *x, *y;
-  assert(!pthread_create(&a, NULL, admit, g));
-  assert(!pthread_create(&b, NULL, admit, g));
-  assert(!pthread_join(a, &x) && !pthread_join(b, &y));
-  assert(!!x != !!y);
-  kova_resource_txn_t *t = x ? x : y;
-  kova_resource_commit(t);
-  assert(kova_rg_pressure(g) == KOVA_PRESSURE_HARD);
-  kova_resource_ticket_t *q = kova_txn_ticket(t, KOVA_RES_LIVE_TASK);
-  assert(!pthread_create(&a, NULL, settle, q));
-  assert(!pthread_create(&b, NULL, settle, q));
-  assert(!pthread_join(a, &x) && !pthread_join(b, &y));
-  assert(!!x != !!y);
-  kova_txn_end(t);
-  assert(kova_rg_pressure(g) == KOVA_PRESSURE_NORMAL);
-  assert(kova_rg_limit(g, KOVA_RES_TIMER, 1));
-  for (int i = 0; i < KOVA_RES_COUNT; i++)
-    req.amount[i] = 1;
-  req.physical_bytes = 32;
-  t = kova_txn_new(g, &req);
+static void *race(void *arg, bool settle) {
+  race_t x = {.arg = arg, .settle = settle}, y = x;
+  keel_os_thread_t a, b;
+  assert(keel_os_thread_start(&a, compete, &x));
+  assert(keel_os_thread_start(&b, compete, &y));
+  keel_os_thread_join(a);
+  keel_os_thread_join(b);
+  assert(!!x.result != !!y.result);
+  return x.result ? x.result : y.result;
+}
+
+// A zero hard limit is accepted iff both provisional and live usage are zero.
+static void assert_empty(kova_resource_group_t *g) {
+  for (; g; g = g->parent) {
+    for (unsigned i = 0; i <= KOVA_RES_COUNT; i++) {
+      assert(kova_rg_limit(g, i, 0));
+      assert(kova_rg_limit(g, i, i == KOVA_RES_LIVE_TASK ? 1 : UINT64_MAX));
+    }
+  }
+}
+extern bool kova_rg_install(uint64_t, uint64_t, uint64_t, int64_t, int64_t,
+                            bool (*)(int64_t, int64_t),
+                            void (*)(int64_t, int64_t),
+                            void (*)(int64_t, int64_t));
+static int charges, refunds;
+static bool charge(int64_t ctrl, int64_t bytes) {
+  assert(ctrl == 42 && bytes == 32);
+  return ++charges > 1;
+}
+static void refund(int64_t ctrl, int64_t bytes) {
+  assert(ctrl == 42 && bytes == 32);
+  refunds++;
+}
+static void retire(int64_t ctrl, int64_t backing) {
+  assert(ctrl == 42 && backing == 7);
+}
+static bool install(kova_resource_group_t *g) {
+  return kova_rg_install(g->id, g->generation, INT64_MAX, 42, 7, charge,
+                         refund, retire);
+}
+static void try_install(void *arg) { assert(!install(arg)); }
+static void test_adapter(kova_resource_group_t *g) {
+  assert(install(g));
+  kova_resource_request_t r = {.physical_bytes = 32};
+  for (unsigned i = 0; i < KOVA_RES_COUNT; ++i)
+    r.amount[i] = 1;
+  assert(!kova_txn_new(g, &r));
+  assert(charges == 1 && !refunds);
+  kova_resource_txn_t *t = kova_txn_new(g, &r);
   assert(t);
   kova_resource_rollback(t);
   kova_txn_end(t);
+  assert(charges == 2 && refunds == 1);
+  t = kova_txn_new(g, &r);
+  assert(t);
+  kova_resource_commit(t);
+  kova_txn_end(t);
+  assert(charges == 3 && refunds == 2);
+}
+static void test_ledger(kova_resource_group_t *g) {
+  assert(kova_rg_limit(g->parent, KOVA_RES_LIVE_TASK, 1));
+  assert(kova_rg_limit(g, KOVA_RES_TIMER, 0));
+  kova_resource_request_t req = {.physical_bytes = 32};
+  for (int i = 0; i < KOVA_RES_COUNT; i++)
+    req.amount[i] = 1;
+  assert(!kova_txn_new(g, &req));
+  assert_empty(g);
+  kova_resource_txn_t *t = race(g, false);
+  kova_resource_commit(t);
+  assert(kova_rg_pressure(g) == KOVA_PRESSURE_HARD);
+  kova_resource_ticket_t *q = kova_txn_ticket(t, KOVA_RES_LIVE_TASK);
+  assert(race(q, true) == q);
+  kova_txn_end(t);
+  assert(kova_rg_pressure(g) == KOVA_PRESSURE_NORMAL);
+  t = kova_txn_new(g, &req);
+  assert(t);
+  kova_resource_group_t *root = g;
+  while (root->parent)
+    root = root->parent;
+  keel_os_thread_t worker;
+  assert(keel_os_thread_start(&worker, try_install, root));
+  kova_resource_rollback(t);
+  keel_os_thread_join(worker);
+  kova_txn_end(t);
+  assert(!install(root) && !charges && !refunds);
+  assert_empty(g);
   t = kova_txn_new(g, &req);
   assert(t);
   kova_resource_commit(t);
@@ -88,5 +149,8 @@ int main(void) {
   assert(!kova_rg_snapshot(h[0].id, h[0].generation, &snap));
   assert(!kova_rg_create(h, 0, 0, &c, &h[8]));
   assert(h[8].id == h[0].id && !kova_rg_retain(h[0].id, h[0].generation));
+  g = kova_rg_get(h[8].id, h[8].generation);
+  test_adapter(g);
+  kova_rg_put(g->id, g->generation);
   kova_rg_release(h[8].id, h[8].generation);
 }
