@@ -206,6 +206,26 @@ class ManagerTests(unittest.TestCase):
                         self.assertIn("keel_mem_push", matches[0])
 
 
+    def test_reflected_frame(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "reflected.kova"
+            path.write_text("""package reflected
+import std.meta
+struct State { live: i64, other: i64 }
+
+@manager_exit_lemma(kind: "reset", owner: "s", writes: "s.live")
+@ensures(s.live == 0)
+fn reset[T](mut s: State) {
+    let _ = meta.type_name[T]()
+    s.live = 0
+    s.other = 0
+}
+pub fn run(mut s: State) { reset[i64](mut s) }
+""")
+            self.check_code(path, "E1822")
+            path.write_text(path.read_text().replace("s.other = 0", ""))
+            invoke("check", path)
+
     def test_diagnostics(self):
         bad = {
             'kind: "bogus", owner: "s"': "E1820",
