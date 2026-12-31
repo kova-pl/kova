@@ -1,5 +1,6 @@
 package std.contracts.manager_models
 
+import std.contracts.{old}
 import std.contracts.axioms.{GhostSet, GhostMap, axiom_suspend_barrier_valid}
 
 // Indexed by the owner, shared by all copies of its Manager handle.
@@ -55,20 +56,19 @@ pub fn arena_reclaim(mut a: ArenaModel, incarnation: u64, retained: u64, returne
     if a.alive { a.logical_epoch += 1 }
 }
 
-@ghost
 pub struct PoolModel {
-    pub free: GhostSet[u64],
+    @ghost pub free: GhostSet[u64],
     pub capacity: u64,
     pub issued_slots: u64,
     pub live_count: u64,
     pub retired_count: u64,
-    pub occupied: GhostSet[u64],
-    pub retired: GhostSet[u64],
-    pub generation: GhostMap[u64, u32],
-    pub readers: GhostMap[u64, u64],
-    pub writer: GhostSet[u64],
-    pub leases: GhostMap[u64, u64],
-    pub allocation_id: GhostMap[u64, u64],
+    @ghost pub occupied: GhostSet[u64],
+    @ghost pub retired: GhostSet[u64],
+    @ghost pub generation: GhostMap[u64, u32],
+    @ghost pub readers: GhostMap[u64, u64],
+    @ghost pub writer: GhostSet[u64],
+    @ghost pub leases: GhostMap[u64, u64],
+    @ghost pub allocation_id: GhostMap[u64, u64],
 }
 
 @ghost @pure
@@ -76,24 +76,48 @@ pub fn pool_valid(p: PoolModel, i: u64) -> bool {
     return p.live_count <= p.issued_slots && p.retired_count <= p.issued_slots - p.live_count &&
         p.issued_slots <= p.capacity && p.occupied.is_disjoint(p.retired) &&
         p.free.is_disjoint(p.occupied) && p.free.is_disjoint(p.retired) &&
-        (!p.occupied.contains(i) || p.generation.get(i) != 0) &&
+        (!p.occupied.contains(i) || (p.live_count > 0 && p.generation.get(i) != 0)) &&
+        (!p.free.contains(i) || p.generation.get(i) != 0) &&
         (!p.retired.contains(i) || p.generation.get(i) == 0) &&
         (!p.writer.contains(i) || p.readers.get(i) == 0)
 }
 
-@ghost
+// The handle supplies the current generation, never its successor.
+// Use the same checked u32 split as handle_core.recycle.
 @requires(p.occupied.contains(i) && !p.free.contains(i) && !p.retired.contains(i))
 @requires(p.readers.get(i) == 0 && !p.writer.contains(i))
-pub fn pool_release(mut p: PoolModel, i: u64, next: u32) {
-    p.occupied = p.occupied.remove(i)
+@requires(p.live_count > 0 && p.generation.get(i) == current && current > 0)
+@requires(p.retired_count < 18446744073709551615)
+@ensures(p.live_count == old(p.live_count) - 1 && !p.occupied.contains(i) && p.leases.get(i) == 0)
+@ensures(p.generation.get(i) != current)
+@ensures(current == 4294967295 || (p.free.contains(i) && !p.retired.contains(i) &&
+    p.generation.get(i) == current + 1 && p.retired_count == old(p.retired_count)))
+@ensures(current < 4294967295 || (p.retired.contains(i) && !p.free.contains(i) &&
+    p.generation.get(i) == 0 && p.retired_count == old(p.retired_count) + 1))
+pub fn pool_release(mut p: PoolModel, i: u64, current: u32) {
+    let mut next: u32 = 0
+    if current < 4294967295 { next = current + 1 }
     p.live_count -= 1
-    p.leases = p.leases.insert(i, 0)
-    p.generation = p.generation.insert(i, next)
-    if next == 0 {
-        p.retired = p.retired.insert(i)
-        p.retired_count += 1
-    } else {
-        p.free = p.free.insert(i)
+    if next == 0 { p.retired_count += 1 }
+    ghost {
+        p.occupied = p.occupied.remove(i)
+        p.leases = p.leases.insert(i, 0)
+        p.generation = p.generation.insert(i, next)
+        if next == 0 { p.retired = p.retired.insert(i) }
+        else { p.free = p.free.insert(i) }
+    }
+}
+
+@requires(p.live_count < p.issued_slots && p.free.contains(i))
+@requires(!p.occupied.contains(i) && !p.retired.contains(i))
+@requires(p.generation.get(i) == current && current > 0)
+@ensures(p.occupied.contains(i) && !p.free.contains(i) && !p.retired.contains(i))
+@ensures(p.generation.get(i) == current && p.live_count == old(p.live_count) + 1)
+pub fn pool_reissue(mut p: PoolModel, i: u64, current: u32) {
+    p.live_count += 1
+    ghost {
+        p.free = p.free.remove(i)
+        p.occupied = p.occupied.insert(i)
     }
 }
 

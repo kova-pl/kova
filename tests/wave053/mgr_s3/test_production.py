@@ -15,7 +15,9 @@ Z3 = os.environ.get("Z3_BIN") or shutil.which("z3")
 
 # Each production transition must emit a postcondition and a satisfiable
 # premise check. Ghost declarations alone do not cause verification.
+MODELS = "contracts/manager_models"
 PROVIDERS = {
+    MODELS: {"pool_release", "pool_reissue"},
     "contracts/manager_lemmas": {"can_advance", "reserve_slot", "return_slot", "can_enter"},
     "mem/region_core": {"activate", "advance", "growth", "padding", "chunk", "valid_ref", "release_bytes"},
     "mem/scope_arena": {"scope_rewind", "scope_invalidate"},
@@ -28,6 +30,8 @@ PROVIDERS = {
 # Change the implementation only. No new premise or weakened specification
 # is injected into the copied source.
 MUTANTS = [
+    (MODELS, "pool_release", "next = current + 1", "next = current"),
+    (MODELS, "pool_reissue", "p.free.remove(i)", "p.free.insert(i)"),
     ("mem/region_core", "growth", "return 262144", "return 65536"),
     ("mem/region_core", "chunk", "return bytes + (alignment - 1)", "return bytes"),
     ("mem/region_core", "activate", "return active + size", "return active"),
