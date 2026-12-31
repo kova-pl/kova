@@ -14,6 +14,7 @@ import kova_obs_core.{
     KovaObsHeader, KovaObsIdentity, KovaObsRecord, kova_obs_decode,
     kova_obs_event_name, kova_obs_wire_identity,
 }
+import kova_obs_index.{kowd_build_index}
 import kova_obs_cards.{KovaObsLocEnrichment, kova_obs_sensitive}
 import obs_agent_stream.{obs_agent_quote}
 import obs_client
@@ -215,41 +216,32 @@ fn kowd_analyze_recording(
         }
     }
 
-    // Pass 2: Pair all parks with strictly matching unparks (same task_id & wait_gen).
-    for i in 0..n {
-        let ev = events.index_get(i)
-        if ev.kind != 0x1003 { continue }
-        let mut matched = false
-        for j in 0..n {
-            if j == i { continue }
-            let cand = events.index_get(j)
-            if cand.kind == 0x1004 && cand.task_id == ev.task_id && cand.arg1 == ev.arg1 {
-                matched = true
-                let d = kowd_ticks_to_ns_signed(ev.ticks, cand.ticks, h.ticks_per_second)
-                if d < 0 {
-                    clock_drift = true
-                    if d < worst_drift_ns || worst_drift_ns == 0 {
-                        worst_drift_ns = d
-                        drift_seq = h.first_seq + builtin.lossy_to[u64](j)
-                        drift_peer_seq = h.first_seq + builtin.lossy_to[u64](i)
-                        drift_task = cand.task_id
-                        drift_site = cand.loc_id
-                        drift_event_name = kova_obs_event_name(cand.kind)
-                    }
-                } else {
-                    total_wait_ns += d
-                }
-                if cand.arg0 != 0 && h.dropped_events == 0 && !clock_drift {
-                    confirmed_waits += 1
-                } else {
-                    unresolved_waits += 1
-                }
-                break
-            }
-        }
-        if !matched {
+    // Correlate once. A second park or terminal for a generation is ambiguous.
+    let index = kowd_build_index(h,events.as_slice())
+    defer index.drop()
+    for pair in index.wait_rows.as_slice() {
+        if pair.begin == -1 { continue }
+        if pair.begin < 0 || pair.runnable < 0 {
             unresolved_waits += 1
+            continue
         }
+        let ev = events.index_get(pair.begin)
+        let cand = events.index_get(pair.runnable)
+        let d = kowd_ticks_to_ns_signed(ev.ticks,cand.ticks,h.ticks_per_second)
+        if d < 0 {
+            clock_drift = true
+            if d < worst_drift_ns || worst_drift_ns == 0 {
+                worst_drift_ns = d
+                drift_seq = h.first_seq + builtin.lossy_to[u64](pair.runnable)
+                drift_peer_seq = h.first_seq + builtin.lossy_to[u64](pair.begin)
+                drift_task = cand.task_id
+                drift_site = cand.loc_id
+                drift_event_name = kova_obs_event_name(cand.kind)
+            }
+        } else { total_wait_ns += d }
+        if cand.arg0 != 0 && h.dropped_events == 0 && !clock_drift {
+            confirmed_waits += 1
+        } else { unresolved_waits += 1 }
     }
 
     // Pass 3: Select primary target wait/stall event for `why`.
@@ -271,15 +263,7 @@ fn kowd_analyze_recording(
         if requested_task != 0 && ev.task_id != requested_task { continue }
         if ev.kind == 0x1003 {
             best_any_park = i
-            let mut matched_wake: i64 = -1
-            for j in 0..n {
-                if j == i { continue }
-                let c = events.index_get(j)
-                if c.kind == 0x1004 && c.task_id == ev.task_id && c.arg1 == ev.arg1 {
-                    matched_wake = j
-                    break
-                }
-            }
+            let matched_wake = index.wake(i)
             if matched_wake < 0 {
                 best_unresolved_park = i
             } else if events.index_get(matched_wake).ticks < ev.ticks {
@@ -288,15 +272,7 @@ fn kowd_analyze_recording(
         }
         if ev.kind == 0x1009 {
             best_any_contend = i
-            let mut matched_wake: i64 = -1
-            for j in 0..n {
-                if j == i { continue }
-                let c = events.index_get(j)
-                if c.kind == 0x1004 && c.task_id == ev.task_id && c.arg1 == ev.arg1 {
-                    matched_wake = j
-                    break
-                }
-            }
+            let matched_wake = index.wake(i)
             if matched_wake < 0 {
                 best_unresolved_contend = i
             }
@@ -389,18 +365,8 @@ fn kowd_analyze_recording(
         target_task = wait_ev.task_id
 
         // Find paired lock_contended if wait_ev is park, so we recover the exact lock_addr (from #949 rt_sched.c).
-        let mut lock_id = wait_ev.arg0
-        let mut contend_idx: i64 = if wait_ev.kind == 0x1009 { wait_idx } else { -1 }
-        if contend_idx < 0 {
-            for j in 0..n {
-                let c = events.index_get(j)
-                if c.kind == 0x1009 && c.task_id == wait_ev.task_id && c.arg1 == wait_gen {
-                    contend_idx = j
-                    lock_id = c.arg0
-                    break
-                }
-            }
-        }
+        let contend_idx = index.wait(wait_idx).contend
+        let lock_id = if contend_idx >= 0 { events.index_get(contend_idx).arg0 } else { wait_ev.arg0 }
 
         // Track chronological active lock_acquire/lock_release state on lock_id BEFORE wait_idx,
         // so released prior holders and future acquires after wait_idx are never falsely blamed.
@@ -440,16 +406,7 @@ fn kowd_analyze_recording(
             }
         }
 
-        // Find strictly matching unpark (same task_id AND same wait_gen!).
-        let mut wake_idx: i64 = -1
-        for j in 0..n {
-            if j == wait_idx { continue }
-            let c = events.index_get(j)
-            if c.kind == 0x1004 && c.task_id == wait_ev.task_id && c.arg1 == wait_gen {
-                wake_idx = j
-                break
-            }
-        }
+        let wake_idx = index.wake(wait_idx)
 
         let wait_enrich = resolve(wait_ev.loc_id)
         primary_seq = wait_seq

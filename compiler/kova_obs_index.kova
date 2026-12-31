@@ -1,0 +1,32 @@
+//! KOBS adapter. Each decoder invocation owns one build/run namespace.
+package kova_stage1
+
+import kova_obs_core.{KovaObsRecord, KovaObsHeader}
+import std.collections.{Vec}
+import std.obs.capture_index.{
+    CaptureIndex, IndexedEvent, empty_event, index_capture, LOST,
+    PARK, RUNNABLE, CONTEND, ACQUIRE, RELEASE,
+}
+
+pub fn kowd_build_index(h: KovaObsHeader, events: []KovaObsRecord) -> CaptureIndex {
+    let mut rows = Vec[IndexedEvent].with_capacity(events.len())
+    for i in 0..events.len() {
+        let ev = events[i]
+        let role: u32 = match ev.kind {
+            0x1003 => PARK, 0x1004 => RUNNABLE, 0x1009 => CONTEND,
+            0x100a => ACQUIRE, 0x100b => RELEASE, _ => 0,
+        }
+        let mut row = empty_event(h.worker_id,h.first_seq + builtin.lossy_to[u64](i),ev.ticks,role)
+        row.task.task = ev.task_id64
+        row.task.incarnation = ev.incarnation
+        if h.dropped_events != 0 { row.gaps = LOST }
+        if role == CONTEND || role == PARK || role == RUNNABLE { row.wait_gen = ev.arg1 }
+        if role == CONTEND || role == PARK || role == ACQUIRE || role == RELEASE {
+            row.resource.id = ev.arg0
+        }
+        // A legacy unpark names a task, never an event or completion ticket.
+        if role == ACQUIRE || role == RELEASE { row.hold_gen = ev.arg1 }
+        rows.push(row)
+    }
+    return index_capture(move rows)
+}

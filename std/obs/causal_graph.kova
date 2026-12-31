@@ -11,6 +11,7 @@ package std.obs.causal_graph
 
 import rt.obs.task_context.{TaskEnvelope64, current_task_envelope}
 import std.collections.{Vec}
+import std.obs.capture_index.{row_numbers, radix_word, unique_row}
 
 /// Maximum number of inline zero-allocation attributes on a single causal event record.
 /// Matches `std.obs.logging.fields.INLINE_CAPACITY` (8) for 1:1 zero-truncation inline mapping.
@@ -1088,6 +1089,7 @@ pub struct CausalGap {
 @unique
 pub struct CausalCorrelationReport {
     pub nodes: Vec[ResolvedCausalNode],
+    pub by_id: Vec[i64],
     pub edges: Vec[CausalEdge],
     pub gaps: Vec[CausalGap],
     pub migration_count: u64,
@@ -1098,13 +1100,17 @@ pub struct CausalCorrelationReport {
 
 impl CausalCorrelationReport {
     pub fn find_node(self, event_id: u64) -> Option[ResolvedCausalNode] {
-        let slice = self.nodes.as_slice()
-        let mut i: i64 = 0
-        while i < slice.len() {
-            if slice[i].event_id == event_id {
-                return Some(slice[i])
-            }
-            i += 1
+        let nodes = self.nodes.as_slice()
+        let order = self.by_id.as_slice()
+        let mut lo: i64 = 0
+        let mut hi = order.len()
+        while lo < hi {
+            let m = lo + (hi-lo)/2
+            if nodes[order[m]].event_id < event_id { lo = m+1 } else { hi = m }
+        }
+        if lo < order.len() && nodes[order[lo]].event_id == event_id &&
+            (lo+1 == order.len() || nodes[order[lo+1]].event_id != event_id) {
+            return Some(nodes[order[lo]])
         }
         return None
     }
@@ -1163,10 +1169,12 @@ impl Drop for CausalCorrelationReport {
     fn drop(move self) -> void {
         let CausalCorrelationReport {
             nodes: move nodes,
+            by_id: move order,
             edges: move edges,
             gaps: move gaps,
             ..
         } = move self
+        order.drop()
         nodes.drop()
         edges.drop()
         gaps.drop()
@@ -1207,6 +1215,80 @@ fn resolve_source_entry(
         return (SourceResolutionStatus.BuildIdMismatch, "", "", 0)
     }
     return (SourceResolutionStatus.UnknownSite, "", "", 0)
+}
+
+// Sort definitions together with their references. Equal numeric keys with
+// conflicting builds are ambiguous, and can never establish an edge.
+fn correlate_rows(events: []RecordedCausalEvent, mode: i64, mut by_id: Vec[i64]) -> Vec[i64] {
+    let n = events.len()
+    let mut links = Vec[i64].with_capacity(n)
+    let mut ids = Vec[u64].with_capacity(2*n)
+    defer ids.drop()
+    let mut perm = Vec[i64].with_capacity(2*n)
+    defer perm.drop()
+    for i in 0..n {
+        let e = events[i]
+        let span = match e.record.kind { ObsEventKind.Span => true, _ => false }
+        let wait = match e.record.kind { ObsEventKind.WaitWake => true, _ => false }
+        let id = if mode == 0 { e.event_id } else if mode == 1 { e.record.span_id } else { e.resource_id }
+        let parent = if mode == 0 { e.parent_event_id } else if mode == 1 { e.record.parent_span_id } else { e.resource_id }
+        links.push(-1)
+        ids.push(id)
+        ids.push(parent)
+        if mode == 0 || (mode == 1 && span) || (mode == 2 && wait && is_wait_begin_op(e.record.op)) {
+            perm.push(i*2)
+        }
+        if parent != 0 && (mode == 0 || (mode == 1 && span) ||
+            (mode == 2 && wait && e.record.op == wait_wake_op_code(WaitWakeOp.Wake))) {
+            perm.push(i*2+1)
+        }
+    }
+    let mut tmp = row_numbers(perm.len())
+    defer tmp.drop()
+    let mut key = Vec[u64].with_capacity(2*n)
+    defer key.drop()
+    if mode != 0 {
+        for field in 0..3 {
+            key.clear()
+            for e in events {
+                let word = if field == 0 { e.record.domain_id.raw } else if field == 1 { e.record.task_id.raw } else { e.resource_gen }
+                key.push(word)
+                key.push(word)
+            }
+            radix_word(perm.as_mut_slice(),tmp.as_mut_slice(),key.as_slice())
+        }
+    }
+    radix_word(perm.as_mut_slice(),tmp.as_mut_slice(),ids.as_slice())
+    let order = perm.as_slice()
+    let mut i: i64 = 0
+    while i < order.len() {
+        let first = order[i]
+        let mut j = i
+        let mut source: i64 = -1
+        while j < order.len() && ids.as_slice()[order[j]] == ids.as_slice()[first] {
+            let r = order[j]/2
+            if mode != 0 && (events[r].record.domain_id.raw != events[first/2].record.domain_id.raw ||
+                events[r].record.task_id.raw != events[first/2].record.task_id.raw ||
+                events[r].resource_gen != events[first/2].resource_gen) { break }
+            if order[j]%2 == 0 {
+                if mode == 0 { by_id.push(r) }
+                source = unique_row(source,r)
+            }
+            j += 1
+        }
+        while i < j {
+            let child = order[i]/2
+            if order[i]%2 != 0 && source >= 0 && source != child {
+                if events[source].causal_key().matches(events[child].causal_key()) {
+                    links.as_mut_slice()[child] = source
+                } else if events[source].build_id != events[child].build_id {
+                    links.as_mut_slice()[child] = -2
+                }
+            }
+            i += 1
+        }
+    }
+    return move links
 }
 
 /// Correlate recorded events strictly by `(build_id, domain, task_id, resource_gen)` back to source.
@@ -1252,29 +1334,42 @@ pub fn correlate_causal_recording(
         i += 1
     }
 
+    let mut by_id = Vec[i64].with_capacity(events.len())
+    let parents = correlate_rows(events,0,mut by_id)
+    defer parents.drop()
+    let spans = correlate_rows(events,1,mut by_id)
+    defer spans.drop()
+    let waits = correlate_rows(events,2,mut by_id)
+    defer waits.drop()
+    // Count distinct conflicting lifecycles, independent of arrival order.
+    let mut resources = row_numbers(events.len())
+    defer resources.drop()
+    let mut scratch = row_numbers(events.len())
+    defer scratch.drop()
+    let mut keys = Vec[u64].with_capacity(events.len())
+    defer keys.drop()
+    for e in events { keys.push(e.resource_gen) }
+    radix_word(resources.as_mut_slice(),scratch.as_mut_slice(),keys.as_slice())
+    keys.clear()
+    for e in events { keys.push(e.resource_id) }
+    radix_word(resources.as_mut_slice(),scratch.as_mut_slice(),keys.as_slice())
+    let mut last: i64 = -1
+    for r in resources.as_slice() {
+        if events[r].resource_id == 0 { continue }
+        if last >= 0 && events[last].resource_id == events[r].resource_id &&
+            events[last].resource_gen != events[r].resource_gen { reused_resource_rejections += 1 }
+        last = r
+    }
     // Pass 2: Build explicit causal edges strictly by identity tuples (never wall-clock proximity).
     i = 0
     while i < events.len() {
         let ev = events[i]
-        let ev_key = ev.causal_key()
+
 
         // 2a. Explicit parent_event_id correlation (supports out-of-order arrival and worker migration).
         if ev.parent_event_id != 0 {
-            let mut found_idx: i64 = -1
-            let mut saw_build_mismatch = false
-            let mut j: i64 = 0
-            while j < events.len() {
-                if j != i && events[j].event_id == ev.parent_event_id {
-                    let parent = events[j]
-                    if parent.build_id != ev.build_id {
-                        saw_build_mismatch = true
-                    } else if parent.causal_key().matches(ev_key) {
-                        found_idx = j
-                        break
-                    }
-                }
-                j += 1
-            }
+            let found_idx = parents.as_slice()[i]
+            let saw_build_mismatch = found_idx == -2
             if found_idx >= 0 {
                 let parent = events[found_idx]
                 edges.push(CausalEdge {
@@ -1322,27 +1417,8 @@ pub fn correlate_causal_recording(
         match ev.record.kind {
             ObsEventKind.Span => {
                 if ev.record.parent_span_id != 0 {
-                    let mut span_parent_idx: i64 = -1
-                    let mut span_build_mismatch = false
-                    let mut j: i64 = 0
-                    while j < events.len() {
-                        if j != i {
-                            let cand = events[j]
-                            let is_span = match cand.record.kind {
-                                ObsEventKind.Span => true,
-                                _ => false,
-                            }
-                            if is_span && cand.record.span_id == ev.record.parent_span_id {
-                                if cand.build_id != ev.build_id {
-                                    span_build_mismatch = true
-                                } else if cand.causal_key().matches(ev_key) {
-                                    span_parent_idx = j
-                                    break
-                                }
-                            }
-                        }
-                        j += 1
-                    }
+                    let span_parent_idx = spans.as_slice()[i]
+                    let span_build_mismatch = span_parent_idx == -2
                     if span_parent_idx >= 0 {
                         let parent = events[span_parent_idx]
                         edges.push(CausalEdge {
@@ -1389,27 +1465,7 @@ pub fn correlate_causal_recording(
             ObsEventKind.WaitWake => {
                 // 2c. WAIT/WAKE correlation strictly by (build_id, domain, task_id, resource_id, resource_gen).
                 if ev.record.op == wait_wake_op_code(WaitWakeOp.Wake) {
-                    let mut wait_idx: i64 = -1
-                    let mut j: i64 = 0
-                    while j < events.len() {
-                        if j != i {
-                            let cand = events[j]
-                            let is_wait = match cand.record.kind {
-                                ObsEventKind.WaitWake => is_wait_begin_op(cand.record.op),
-                                _ => false,
-                            }
-                            if is_wait && cand.resource_id == ev.resource_id && ev.resource_id != 0 {
-                                if cand.causal_key().matches(ev_key) {
-                                    wait_idx = j
-                                    break
-                                } else {
-                                    // Reused resource_id with mismatched build_id / domain / task_id / resource_gen!
-                                    reused_resource_rejections += 1
-                                }
-                            }
-                        }
-                        j += 1
-                    }
+                    let wait_idx = waits.as_slice()[i]
                     if wait_idx >= 0 {
                         let wait_ev = events[wait_idx]
                         edges.push(CausalEdge {
@@ -1444,6 +1500,7 @@ pub fn correlate_causal_recording(
 
     return CausalCorrelationReport {
         nodes: move nodes,
+        by_id: move by_id,
         edges: move edges,
         gaps: move gaps,
         migration_count: migration_count,
