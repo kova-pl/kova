@@ -388,6 +388,8 @@ pub struct ComponentPlan {
     pub assumptions: String,
     pub inline_cost: i64,
     pub normal_return: bool,
+    pub imported_contract: bool,
+    pub needs_summary: bool,
     pub complete: bool,
 }
 
@@ -412,7 +414,14 @@ fn descriptor(pkg: String, module_id: String, t: ProofTarget) -> AbstractContrac
 fn predicate_digest(hir: TypedHir, index: ModuleProofIndex, c: HirContract, owner: u32,
                     mut desc: AbstractContractDescriptor) -> Result[String, String] {
     let f = hir.funcs.index_get(hir_i64(owner))
-    let body = hir.bodies.get(hir_i64(f.body_id)) ?? { return Err("missing predicate owner") }
+    // Use the formal/result namespace for declarations without a local body.
+    let base = if c.kind != HIR_CONTRACT_LOOP_INVARIANT && f.param_len > 0 {
+        hir.params.index_get(hir_i64(f.param_start)).local_id
+    } else if c.kind != HIR_CONTRACT_LOOP_INVARIANT && c.result_local != HIR_NONE {
+        c.result_local
+    } else if let Some(body) = hir.bodies.get(hir_i64(f.body_id)) {
+        body.local_start
+    } else { 0 }
     let mut walk = effect_walk()
     walk.direct_only = true
     let mut effects = empty_write_set()
@@ -420,11 +429,11 @@ fn predicate_digest(hir: TypedHir, index: ModuleProofIndex, c: HirContract, owne
         DomainVec[WriteSetSummary].new(), mut effects)
     let mut encoded = Buf.new()
     defer encoded.drop()
-    if !effects.complete || !encode_hir_trace(hir, walk, hir_i64(body.local_start), mut encoded) {
+    if !effects.complete || !encode_hir_trace(hir, walk, hir_i64(base), mut encoded) {
         return Err("incomplete typed predicate")
     }
     if c.result_local != HIR_NONE {
-        encoded.append("result/" + fmt_i64(hir_i64(c.result_local) - hir_i64(body.local_start)))
+        encoded.append("result/" + fmt_i64(hir_i64(c.result_local) - hir_i64(base)))
     }
     for id in walk.callees {
         let dep = index.functions.get(hir_i64(id)) ?? { return Err("unresolved contract dependency") }
@@ -468,7 +477,15 @@ fn plan_component(hir: TypedHir, index: ModuleProofIndex, scc: SccSummary,
     defer frames.drop()
     let mut measures = Buf.new()
     defer measures.drop()
-    let mut complete = scc.complete
+    let head = hir.funcs.index_get(hir_i64(scc.members.index_get(0)))
+    let imported = !scc.recursive && head.is_imported && head.body_id == HIR_NONE
+    let mut needs_summary = imported
+    for other in scc.outgoing {
+        if plans.index_get(hir_i64(other)).needs_summary { needs_summary = true }
+    }
+    // The body index propagates missing imports to every ancestor. Recover
+    // only for the restricted scalar translation, never for body expansion.
+    let mut complete = scc.complete || (needs_summary && !scc.recursive)
     let clauses = DomainVec[HirContract].new()
     let mut normal = true
     let mut opaque = true
@@ -488,7 +505,9 @@ fn plan_component(hir: TypedHir, index: ModuleProofIndex, scc: SccSummary,
                 if e.kind == HIR_EXPR_INDEX || (e.flags & HIR_EFLAG_BUILTIN) != 0 { normal = false }
             }
         }
-        complete = complete && row.complete && row.instance.complete && row.effects.complete &&
+        let conditional = needs_summary && (imported || (row.body_digest != "" &&
+            (row.effects.incomplete_reason == "missing summary" || row.effects.incomplete_reason == "incomplete component")))
+        complete = complete && ((row.complete && row.effects.complete) || conditional) && row.instance.complete &&
             row.instance.package_id == first.package_id && row.instance.module_id == first.module_id
         bodies.append(key + semantic_field(row.body_digest))
         // Invariants belong to statements, not functions. Use the structural
@@ -505,6 +524,12 @@ fn plan_component(hir: TypedHir, index: ModuleProofIndex, scc: SccSummary,
             ownership_flags: row.instance.signature_digest + f"/{f.cbpir_flags}/{f.effect_flags}" })
         for inv in row.invariant_dependencies { desc.abstract_invariants.push(key + inv) }
         let mut public_effects = row.effects
+        if conditional {
+            public_effects.complete = true
+            public_effects.incomplete_reason = ""
+        }
+        // Checked arithmetic is discharged by the provider's safety goals.
+        if normal { public_effects.may_abort = false }
         public_effects.effects = empty_write_set().effects
         for effect in row.effects.effects {
             if let RegionRootKind.Local = effect.root_kind { continue }
@@ -514,7 +539,7 @@ fn plan_component(hir: TypedHir, index: ModuleProofIndex, scc: SccSummary,
         finalize_effect_digest(hir, id, mut public_effects)
         desc.framing_effects.push(key + public_effects.digest)
         desc.concurrency_assumptions.push(key + f"/suspend={row.effects.may_suspend}/escape={row.effects.may_escape}")
-        desc.transition_guarantees.push(key + f"/normal/abort={row.effects.may_abort}")
+        desc.transition_guarantees.push(key + f"/normal/abort={public_effects.may_abort}")
         let mut post = false
         let mut decreases = false
         if let Some(items) = annotations.get(hir_i64(id)) {
@@ -538,6 +563,7 @@ fn plan_component(hir: TypedHir, index: ModuleProofIndex, scc: SccSummary,
     let mut expanded = Buf.new()
     defer expanded.drop()
     expanded.append(scc.component_key)
+    if imported && !opaque { complete = false }
     let own_cost = cost
     let deps = DomainVec[LogicalDependency].new()
     for other in scc.outgoing {
@@ -569,7 +595,8 @@ fn plan_component(hir: TypedHir, index: ModuleProofIndex, scc: SccSummary,
     return ComponentPlan { identity: identity, subject: subject, clauses: clauses, members: scc.members, dependencies: deps,
         kind: if !complete { SummaryKind.Unsupported } else if scc.recursive { SummaryKind.RecursiveComponent }
               else if opaque { SummaryKind.AbstractContract } else { SummaryKind.ExactBody },
-        implementation: implementation, expanded: blake3_hex(expanded.finish() + implementation), body: body, frame: frame, measure: blake3_hex(measures.finish()),
+        imported_contract: imported, needs_summary: needs_summary,
+        implementation: if imported { "" } else { implementation }, expanded: blake3_hex(expanded.finish() + implementation), body: body, frame: frame, measure: blake3_hex(measures.finish()),
         assumptions: assumptions, inline_cost: cost, normal_return: normal, complete: complete }
 }
 

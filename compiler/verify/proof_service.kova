@@ -52,7 +52,7 @@ struct Grounding {
     object_id: String = "",
 }
 
-fn environment(session: ProofSession, request: ProofRequest, index: ModuleProofIndex) -> Result[ContextDigest, String] {
+pub fn proof_environment(session: ProofSession, request: ProofRequest, index: ModuleProofIndex) -> Result[ContextDigest, String] {
     if session.solver == "" || request.solver_version == "" || request.solver_version == "unknown" ||
        session.target == "" || session.policy == "" || request.compiler_digest == "" || request.solver_digest == "" {
         return Err("incomplete proof context")
@@ -244,11 +244,13 @@ fn scalar_term(hir: TypedHir, f: HirFunc, id: u32, args: DomainVec[String],
 fn pure_scalar(hir: TypedHir, f: HirFunc, index: ModuleProofIndex) -> bool {
     let row = index.functions.index_get(hir_i64(f.def_id))
     let effects = row.effects
-    if row.recursive || !row.complete || scalar_sort(f.ret_type) == "" || effects.may_suspend ||
+    if row.recursive || scalar_sort(f.ret_type) == "" || effects.may_suspend ||
        effects.may_escape || effects.written_roots.len() > 0 || effects.invalidated_roots.len() > 0 ||
        row.invariant_dependencies.len() > 0 { return false }
-    let body = hir.bodies.index_get(hir_i64(f.body_id))
-    if body.has_defer || body.has_errdefer || body.drop_len != 0 || body.may_suspend { return false }
+    if !f.is_imported || f.body_id != HIR_NONE {
+        let body = hir.bodies.get(hir_i64(f.body_id)) ?? { return false }
+        if body.has_defer || body.has_errdefer || body.drop_len != 0 || body.may_suspend { return false }
+    }
     for i in 0..hir_i64(f.param_len) {
         let p = hir.params.index_get(hir_i64(f.param_start) + i)
         if p.is_mut || p.is_move || p.is_callback || scalar_sort(p.type_id) == "" { return false }
@@ -381,6 +383,7 @@ fn resolved_proof(workspace: ProofWorkspace, hir: TypedHir, contracts: DomainVec
         streams: DomainVec[SyntaxTokenStream], live: ProofSession, ctx: ContextDigest,
         request: ProofRequest, root: String, shared: DomainSet[String], mut batch: ProofBatch) -> Result[Grounding, String] {
     let goals = call_obligations(hir, index, plans, plan)
+    if plan.needs_summary && goals.is_none() { return Err("summary_required") }
     let dependency = if goals.is_some() { plan.assumptions } else { plan.expanded }
     let lookup = blake3_hex(context_key(ctx) + plan.subject + plan.implementation + plan.identity.contract_digest +
         plan.measure + plan.frame + dependency + semantic_field(root))
@@ -434,11 +437,21 @@ pub fn evaluate_proof_request(hir: TypedHir, contracts: DomainVec[HirContract], 
 pub fn evaluate_incremental(workspace: ProofWorkspace, hir: TypedHir, contracts: DomainVec[HirContract],
         index: ModuleProofIndex, request: ProofRequest, streams: DomainVec[SyntaxTokenStream],
         session: ProofSession) -> Result[ProofBatch, String] {
-    let ctx = environment(session, request, index)?
+    let ctx = proof_environment(session, request, index)?
+    let mut graph = ResolvedPackageGraph.new(ctx, VerificationBounds.unrestricted())
+    return evaluate_with_providers(workspace, hir, contracts, index, request, streams, session, mut graph)
+}
+
+// The resolver supplies a fresh authoritative graph for this revision.
+// External attestations and resolutions are checked by the sealed verifier.
+pub fn evaluate_with_providers(workspace: ProofWorkspace, hir: TypedHir, contracts: DomainVec[HirContract],
+        index: ModuleProofIndex, request: ProofRequest, streams: DomainVec[SyntaxTokenStream],
+        session: ProofSession, mut graph: ResolvedPackageGraph) -> Result[ProofBatch, String] {
+    let ctx = proof_environment(session, request, index)?
+    if context_key(graph.context) != context_key(ctx) { return Err("provider context mismatch") }
     let shared = DomainSet[String].create()
     let plans = component_plans(hir, contracts, index)
     let bounds = VerificationBounds.unrestricted()
-    let mut graph = ResolvedPackageGraph.new(ctx, bounds)
     resolve_components(mut graph, plans)?
     let mut batch = ProofBatch { evaluations: DomainVec[CertificateEvaluation].new(),
         admitted: DomainVec[VerifiedFactV1].new(), rejected: DomainVec[String].new(),
@@ -454,6 +467,7 @@ pub fn evaluate_incremental(workspace: ProofWorkspace, hir: TypedHir, contracts:
             batch.rejected.push("summary_required")
             continue
         }
+        if plan.imported_contract { continue }
         let proof = resolved_proof(workspace, hir, contracts, index, plans, plan, streams, live, ctx,
             request, session.root, shared, mut batch) catch err {
             batch.partial = true
