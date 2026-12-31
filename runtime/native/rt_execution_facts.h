@@ -49,3 +49,10 @@ int32_t kova_sl_spawn_metered(void* sched, uintptr_t entry, void* arg, void* out
                               bool frame, KovaExecutionMeter* meter);
 int32_t kova_sl_meter_checkpoint(uint64_t cost, uint64_t epoch, uint32_t caps);
 bool kova_execution_read(KovaExecutionFactsViewV1* out);
+
+/* Stack owned so a nested driver cannot overwrite the outer Drop phase. */
+typedef struct {
+    struct keel_task_ctx* ctx;
+    KovaExecutionMeter* meter;
+    KovaExecutionPhase saved;
+} KovaDriveMeter;

@@ -215,28 +215,30 @@ bool kova_execution_due(uint64_t cost, uint64_t epoch, uint32_t caps) {
 }
 
 static bool before_resume(void* raw, bool safe) {
-    Slot* slot = current(raw);
-    KovaExecutionMeter* m = slot->meter;
+    KovaDriveMeter* drive = raw;
+    KovaExecutionMeter* m = drive->meter;
     if (safe && m->quantum && !m->view.fuel) return true;
-    if (!((keel_task_ctx_t*)raw)->active_frame->resume_fn) return false;
+    if (!drive->ctx->active_frame->resume_fn) return false;
     kova_meter_checkpoint(m, 1, 0, safe ? KOVA_CAP_POLL | KOVA_CAP_YIELD : 0);
     return false;
 }
 
 static void drop_enter(void* raw) {
-    Slot* slot = current(raw);
-    kova_meter_transition(slot->meter, KOVA_DROP, 0, sample(true));
+    KovaDriveMeter* drive = raw;
+    drive->saved = drive->meter->phase;
+    kova_meter_transition(drive->meter, KOVA_DROP, 0, sample(true));
 }
 
 static void drop_leave(void* raw) {
-    Slot* slot = current(raw);
-    kova_meter_transition(slot->meter, slot->deferred ? KOVA_CLEANUP : KOVA_RUNNING, 0, sample(true));
+    KovaDriveMeter* drive = raw;
+    kova_meter_transition(drive->meter, drive->saved, 0, sample(true));
 }
 
-bool kova_execution_hooks(keel_task_ctx_t* ctx, kova_m23_hooks_t* hooks) {
-    Slot* slot = current(ctx);
+bool kova_execution_hooks(KovaDriveMeter* drive, kova_m23_hooks_t* hooks) {
+    Slot* slot = current(drive->ctx);
     if (!slot) return false;
-    *hooks = (kova_m23_hooks_t){ctx, before_resume, drop_enter, drop_leave};
+    drive->meter = slot->meter;
+    *hooks = (kova_m23_hooks_t){drive, before_resume, drop_enter, drop_leave};
     return true;
 }
 
