@@ -1,0 +1,81 @@
+package rt.sched.resource_group
+
+@repr(.c)
+pub struct ResourceGroupConfig {
+    pub weight: u32,
+    pub max_parallelism: u32,
+    pub cpu_rate_ns: u64,
+    pub cpu_burst_ns: u64,
+    pub deadline_rate_ns: u64,
+    pub io_bytes_per_sec: u64,
+    pub io_ops_per_sec: u64,
+    pub cleanup_bps: u32,
+    pub flags: u32,
+}
+
+@repr(.c)
+pub struct ResourceGroupHandle {
+    pub id: u64,
+    pub generation: u64,
+}
+
+@repr(.c)
+pub struct ResourceGroupSnapshot {
+    pub id: u64,
+    pub generation: u64,
+    pub running: u64,
+    pub runnable: u64,
+    pub parked: u64,
+    pub cpu_ns: u64,
+    pub cleanup_cpu_ns: u64,
+    pub frame_bytes_live: u64,
+    pub physical_committed: u64,
+    pub retained_cache: u64,
+    pub inflight_io: u64,
+    pub pending_reclaim: u64,
+}
+
+extern "C" fn kova_rg_create(scheduler: usize, parent: u64, generation: u64, config: usize, out: usize) -> i32
+extern "C" fn kova_rg_snapshot(id: u64, generation: u64, out: usize) -> bool
+extern "C" fn kova_rg_close(id: u64, generation: u64) -> i32
+extern "C" fn kova_rg_retain(id: u64, generation: u64) -> bool
+extern "C" fn kova_rg_release(id: u64, generation: u64)
+extern "C" fn kova_rg_bind_current(id: u64, generation: u64) -> bool
+
+pub fn default_config(workers: u32) -> ResourceGroupConfig {
+    let unlimited: u64 = 18446744073709551615
+    return ResourceGroupConfig {
+        weight: 1024, max_parallelism: workers, cpu_rate_ns: unlimited,
+        cpu_burst_ns: unlimited, deadline_rate_ns: 500000000,
+        io_bytes_per_sec: unlimited, io_ops_per_sec: unlimited, cleanup_bps: 625, flags: 0,
+    }
+}
+
+pub fn create(scheduler: usize, parent: ResourceGroupHandle, config: ResourceGroupConfig) -> Option[ResourceGroupHandle] {
+    let mut input = config
+    let mut result = ResourceGroupHandle { id: 0, generation: 0 }
+    let rc = unsafe { kova_rg_create(scheduler, parent.id, parent.generation,
+        builtin.addr(builtin.stack_addr(input)), builtin.addr(builtin.stack_addr(result))) }
+    if rc != 0 { return None }
+    return Some(result)
+}
+
+impl ResourceGroupHandle {
+    pub fn root(scheduler: usize, workers: u32) -> Option[ResourceGroupHandle] {
+        return create(scheduler, ResourceGroupHandle { id: 0, generation: 0 }, default_config(workers))
+    }
+
+    pub fn retain(self) -> bool { return unsafe { kova_rg_retain(self.id, self.generation) } }
+    pub fn release(self) { unsafe { kova_rg_release(self.id, self.generation) } }
+    pub fn close(self) -> bool { return unsafe { kova_rg_close(self.id, self.generation) == 0 } }
+    pub fn bind_current(self) -> bool { return unsafe { kova_rg_bind_current(self.id, self.generation) } }
+
+    pub fn snapshot(self) -> Option[ResourceGroupSnapshot] {
+        let mut s = ResourceGroupSnapshot {
+            id: 0, generation: 0, running: 0, runnable: 0, parked: 0, cpu_ns: 0, cleanup_cpu_ns: 0,
+            frame_bytes_live: 0, physical_committed: 0, retained_cache: 0, inflight_io: 0, pending_reclaim: 0,
+        }
+        if !unsafe { kova_rg_snapshot(self.id, self.generation, builtin.addr(builtin.stack_addr(s))) } { return None }
+        return Some(s)
+    }
+}

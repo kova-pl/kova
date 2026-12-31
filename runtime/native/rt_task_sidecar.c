@@ -1,7 +1,7 @@
 #include "rt_resource_internal.h"
 #include <stdlib.h>
 
-extern bool kova_metadata_locked(kova_resource_group_t *, size_t);
+extern void *kova_page_new(kova_resource_group_t *, size_t);
 extern void **kova_rg_pages(kova_resource_group_t *);
 extern void kova_rg_lock(void);
 extern void kova_rg_unlock(void);
@@ -42,13 +42,12 @@ kova_task_sched_sidecar_t *kova_slot_bind(kova_resource_group_t *g, void **word,
   if (!p) {
     if (first && first->index == (UINT32_MAX >> 10))
       goto fail;
-    p = calloc(1, sizeof(*p));
+    kova_rg_unlock();
+    p = kova_page_new(g, sizeof(*p));
     if (!p)
-      goto fail;
-    if (!kova_metadata_locked(g, sizeof(*p))) {
-      free(p);
-      goto fail;
-    }
+      return NULL;
+    kova_rg_lock();
+    first = *pages;
     p->index = first ? first->index + 1 : 0;
     p->next = first;
     for (uint32_t i = 0; i < KOVA_TASK_SLOTS_PER_PAGE; i++) {
@@ -56,6 +55,8 @@ kova_task_sched_sidecar_t *kova_slot_bind(kova_resource_group_t *g, void **word,
       p->slots[i].meta.next_free = i + 1;
     }
     *pages = p;
+    if (!kova_rg_open_locked(g))
+      goto fail;
   }
   kova_task_slot_t *slot = &p->slots[p->head];
   p->head = slot->meta.next_free;

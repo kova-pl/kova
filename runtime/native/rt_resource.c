@@ -8,6 +8,7 @@ struct kova_group_shared {
   kova_frame_counters_t frames;
 };
 
+extern void kova_ledger_retire(kova_resource_ledger_t *);
 extern kova_resource_ledger_t *kova_ledger_new(uint32_t, bool);
 extern void kova_ledger_snapshot_locked(kova_resource_group_t *,
                                         kova_resource_group_snapshot_t *);
@@ -49,7 +50,7 @@ static void dispose(kova_resource_group_t *g) {
   }
   if (g->shared)
     kova_slots_destroy(g->shared->pages);
-  keel_task_aligned_free(g->ledger);
+  kova_ledger_retire(g->ledger);
   keel_task_aligned_free(g->shared);
   keel_task_aligned_free(g);
 }

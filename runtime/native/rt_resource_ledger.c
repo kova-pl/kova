@@ -9,7 +9,12 @@ enum { PHYSICAL = KOVA_RES_COUNT, CELLS = PHYSICAL + 1 };
 typedef struct {
   uint64_t last, credit, fraction;
 } bucket_t;
+typedef bool (*charge_fn)(int64_t, int64_t);
+typedef void (*return_fn)(int64_t, int64_t);
 struct kova_resource_ledger {
+  int64_t ctrl, backing;
+  charge_fn charge;
+  return_fn uncharge, retire;
   bucket_t bytes, ops;
   kova_resource_cell_t cells[CELLS];
   kova_pressure_t pressure;
@@ -42,6 +47,43 @@ kova_resource_ledger_t *kova_ledger_new(uint32_t parallelism, bool root) {
   }
   return l;
 }
+extern kova_resource_group_t *kova_rg_get(uint64_t, uint64_t);
+// One adapter per scheduler tree. Install before the first physical
+// reservation. A child pins the root, including its immutable callbacks.
+bool kova_rg_install(uint64_t id, uint64_t gen, uint64_t capacity, int64_t ctrl,
+                     int64_t backing, charge_fn charge, return_fn uncharge,
+                     return_fn retire) {
+  kova_resource_group_t *g = kova_rg_get(id, gen);
+  if (!g)
+    return false;
+  kova_rg_lock();
+  kova_resource_ledger_t *l = g->ledger;
+  kova_resource_cell_t *c = &l->cells[PHYSICAL];
+  bool ok = !g->parent && kova_rg_open_locked(g) && !l->charge &&
+            !c->reserved && !c->peak && ctrl && backing && charge && uncharge &&
+            retire && capacity && capacity <= INT64_MAX;
+  if (ok) {
+    l->ctrl = ctrl;
+    l->backing = backing;
+    l->charge = charge;
+    l->uncharge = uncharge;
+    l->retire = retire;
+    if (c->hard_limit > capacity)
+      c->hard_limit = capacity;
+  }
+  kova_rg_unlock();
+  kova_rg_release(id, gen);
+  return ok;
+}
+void kova_ledger_retire(kova_resource_ledger_t *l) {
+  if (l && l->retire) {
+    uint64_t pages = l->cells[PHYSICAL].logical_live;
+    if (pages)
+      l->uncharge(l->ctrl, (int64_t)pages);
+    l->retire(l->ctrl, l->backing);
+  }
+  keel_task_aligned_free(l);
+}
 static bool fits(kova_resource_cell_t *c, uint64_t n) {
   return n <= c->hard_limit - c->reserved - c->logical_live;
 }
@@ -50,7 +92,8 @@ bool kova_rg_limit(kova_resource_group_t *g, unsigned kind, uint64_t hard) {
     return false;
   kova_rg_lock();
   kova_resource_cell_t *c = &g->ledger->cells[kind];
-  bool ok = c->reserved + c->logical_live <= hard;
+  bool ok = c->reserved + c->logical_live <= hard &&
+            !(kind == PHYSICAL && g->ledger->charge && hard > c->hard_limit);
   if (ok)
     c->hard_limit = hard;
   kova_rg_unlock();
@@ -62,17 +105,31 @@ static void publish(kova_resource_cell_t *c, uint64_t amount) {
   if (c->logical_live > c->peak)
     c->peak = c->logical_live;
 }
-// Persistent pages are owned directly by the scheduler root. A ticket here
-// would retain the owner until its own destructor ran.
-bool kova_metadata_locked(kova_resource_group_t *g, size_t n) {
+// The root owns pages until retirement. Publish their provisional
+// reservation without a ticket that would retain the root cyclically.
+void *kova_page_new(kova_resource_group_t *g, size_t n) {
   while (g->parent)
     g = g->parent;
-  kova_resource_cell_t *c = &g->ledger->cells[PHYSICAL];
-  if (!fits(c, n))
-    return false;
+  kova_resource_ledger_t *l = g->ledger;
+  kova_resource_cell_t *c = &l->cells[PHYSICAL];
+  kova_rg_lock();
+  if (!fits(c, n)) {
+    kova_rg_unlock();
+    return NULL;
+  }
   c->reserved += n;
-  publish(c, n);
-  return true;
+  kova_rg_unlock();
+  bool charged = !l->charge || l->charge(l->ctrl, n);
+  void *page = charged ? calloc(1, n) : NULL;
+  if (!page && charged && l->uncharge)
+    l->uncharge(l->ctrl, n);
+  kova_rg_lock();
+  if (page)
+    publish(c, n);
+  else
+    c->reserved -= n;
+  kova_rg_unlock();
+  return page;
 }
 void kova_ledger_snapshot_locked(kova_resource_group_t *g,
                                  kova_resource_group_snapshot_t *s) {
@@ -157,7 +214,20 @@ int32_t kova_resource_reserve(kova_resource_group_t *g,
     t->tickets[i] = (kova_resource_ticket_t){
         g->id, g->generation, n, ++serial, i, KOVA_TICKET_RESERVED, g};
   }
+  kova_resource_ledger_t *root = path[depth - 1]->ledger;
   kova_rg_unlock();
+  if (r->physical_bytes && root->charge &&
+      !root->charge(root->ctrl, r->physical_bytes)) {
+    // Failed charge has no matching external uncharge.
+    kova_rg_lock();
+    for (unsigned d = 0; d < depth; d++)
+      path[d]->ledger->cells[PHYSICAL].reserved -= r->physical_bytes;
+    t->tickets[PHYSICAL].state = KOVA_TICKET_ROLLED_BACK;
+    kova_rg_unlock();
+    kova_rg_release(g->id, g->generation);
+    kova_resource_rollback(t);
+    return -1;
+  }
   return 0;
 fail:
   kova_rg_unlock();
@@ -202,6 +272,14 @@ static bool finish(kova_resource_ticket_t *q, uint64_t actual, bool rollback) {
     sync_frames(g, q->kind);
   }
   kova_rg_unlock();
+  if (q->kind == PHYSICAL) {
+    kova_resource_group_t *root = q->owner;
+    while (root->parent)
+      root = root->parent;
+    kova_resource_ledger_t *l = root->ledger;
+    if (l->uncharge)
+      l->uncharge(l->ctrl, q->amount);
+  }
   kova_rg_release(q->resource_id, q->generation);
   return true;
 }

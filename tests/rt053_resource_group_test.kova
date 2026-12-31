@@ -1,0 +1,61 @@
+package tests.rt053_resource_group
+
+import rt.sched.resource_group.{ResourceGroupConfig, ResourceGroupHandle, ResourceGroupSnapshot, default_config, create}
+import std.task.runtime_resource_group.{back_runtime_group, rotate_runtime_backing}
+import std.task.debt_ticket.{DebtLedger, UnitV1}
+import std.mem.ledger.{MemLedger}
+import std.bytes.bytesize.{ByteSize}
+
+@test("runtime ownership survives rotation until the last child retires")
+fn rotation() {
+    assert_eq(builtin.size_of[ResourceGroupConfig](), 56)
+    assert_eq(builtin.size_of[ResourceGroupHandle](), 16)
+    assert_eq(builtin.size_of[ResourceGroupSnapshot](), 96)
+    let debt = DebtLedger.new(123, UnitV1 { code: 1 }, 1024, 1024, 0, 1024)
+    defer debt.destroy()
+    let Ok(memory) = MemLedger.root("runtime", ByteSize.b(1024)) else { assert(false); return }
+    let Some(root) = ResourceGroupHandle.root(1, 2) else { assert(false); return }
+    assert(back_runtime_group(root.id, root.generation, debt, memory, 512))
+    assert_eq(debt.snapshot().outstanding, 512)
+    let Some(child) = create(1, root, default_config(1)) else { assert(false); return }
+    assert(root.close())
+    assert(create(1, child, default_config(1)).is_none())
+    root.release()
+    assert(rotate_runtime_backing(debt))
+    assert_eq(debt.snapshot().retired_outstanding, 512)
+    child.release()
+    assert_eq(debt.snapshot().retired_outstanding, 0)
+    assert_eq(memory.used_bytes(), 0)
+    assert(root.snapshot().is_none())
+}
+
+// The checked slab path lets this test exercise the actual physical adapter
+// without depending on a scheduler spawn or compiler frame-size heuristic.
+@repr(.c)
+struct Slab { current: usize, limit: usize, live: usize, peak: usize }
+extern "C" fn kova_rg_get(id: u64, generation: u64) -> usize
+extern "C" fn kova_owned_slab_alloc(slab: usize, size: usize, owner: usize) -> usize
+extern "C" fn kova_owned_slab_destroy(slab: usize, owner: usize)
+
+@test("memory rejection refunds provisional capacity and a later allocation succeeds")
+fn memory_adapter() {
+    let debt = DebtLedger.new(2, UnitV1 { code: 1 }, 4096, 4096, 0, 4096)
+    defer debt.destroy()
+    let Ok(memory) = MemLedger.root("physical", ByteSize.b(1024)) else { assert(false); return }
+    let Some(root) = ResourceGroupHandle.root(2, 1) else { assert(false); return }
+    assert(back_runtime_group(root.id, root.generation, debt, memory, 4096))
+    let mut slab = Slab { current: 0, limit: 8192, live: 0, peak: 0 }
+    unsafe {
+        let owner = kova_rg_get(root.id, root.generation)
+        let addr = builtin.addr(builtin.stack_addr(slab))
+        assert_eq(kova_owned_slab_alloc(addr, 2048, owner), 0)
+        assert_eq(memory.used_bytes(), 0)
+        assert(kova_owned_slab_alloc(addr, 16, owner) != 0)
+        assert_eq(memory.used_bytes(), 544)
+        kova_owned_slab_destroy(addr, owner)
+        assert_eq(memory.used_bytes(), 0)
+    }
+    root.release()
+    root.release()
+    assert_eq(debt.snapshot().outstanding, 0)
+}
