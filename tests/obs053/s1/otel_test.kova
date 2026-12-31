@@ -1,0 +1,31 @@
+import std.obs.causal_graph.{ObsBatchView, ObsEventRecord, ObsMapSnapshot, ObsSeverity, TaskId}
+import std.obs.exporter.{ObsExporter}
+import std.obs.sinks.otel_sink.{OtelSink}
+import std.text.{contains}
+
+@test
+fn otlp_clock_domains() {
+    let mut sink = OtelSink.new("clock", "1", "test")
+    defer sink.drop()
+    let task = TaskId.from_parts(2,1)
+    let events = [
+        ObsEventRecord.span_exit(1,task,1,2,3,0,"span",20,150).with_coarse_span(),
+        ObsEventRecord.log_record(1,ObsSeverity.Info,task,1,2,3,"clock","log",125),
+    ]
+    let maps: [0]ObsMapSnapshot = []
+    let batch = ObsBatchView { batch_seq: 1, records: events[..], map_snapshots: maps[..],
+        dropped_events: 0, flushed_ns: 160 }
+    sink.set_replay_clock(100,1700000000000000000,1,1,100)
+    assert(sink.export_batch(batch).is_ok())
+    let payload = sink.last_payload()
+    assert(contains(payload, "\"startTimeUnixNano\":\"1700000000000000030\""))
+    assert(contains(payload, "\"endTimeUnixNano\":\"1700000000000000050\""))
+    assert(contains(payload, "\"timeUnixNano\":\"1700000000000000025\""))
+    assert(sink.clock_conversion_loss() == 0)
+    sink.set_replay_clock(140,1700000002000000000,1,2,140)
+    assert(sink.export_batch(batch).is_ok())
+    assert(!contains(sink.last_payload(), "UnixNano") && sink.clock_conversion_loss() == 2)
+    sink.set_replay_clock(0,0,0,0,0)
+    assert(sink.export_batch(batch).is_ok())
+    assert(!contains(sink.last_payload(), "UnixNano") && sink.clock_conversion_loss() == 4)
+}

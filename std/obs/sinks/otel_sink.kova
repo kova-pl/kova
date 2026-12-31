@@ -28,8 +28,34 @@ pub const OTEL_DEFAULT_CARDINALITY_LIMIT: i64 = 64
 /// Sentinel emitted when an attribute value exceeds the configured cardinality cap.
 pub const OTEL_OVERFLOW_ATTR_VALUE: String = "__overflow__"
 
+@no_suspend
+extern "C" fn kova_obs_export_clock_refresh(address: usize)
+@no_suspend
+extern "C" fn kova_obs_export_clock_unix(address: usize, mono: u64) -> u64
+
+// The native converter checks drift, extrapolation and arithmetic bounds.
+// A zero result always suppresses the corresponding OTLP timestamp.
+fn otel_unix_ns(s: OtelSinkState, mono: u64) -> u64 {
+    return unsafe { kova_obs_export_clock_unix(builtin.addr(s.clock[..].as_ptr()), mono) }
+}
+
+fn otel_refresh_clock(mut s: OtelSinkState) {
+    if !s.replay_clock {
+        unsafe { kova_obs_export_clock_refresh(builtin.addr(s.clock[..].as_mut_ptr())) }
+    }
+}
+
+fn otel_write_time(mut b: JsonBuilder, mut s: OtelSinkState, mono: u64) {
+    let unix = otel_unix_ns(s, mono)
+    if unix != 0 { b.field_str("timeUnixNano", fmt_u64(unix)) }
+    else { s.clock_conversion_loss = s.clock_conversion_loss.wrapping_add(1) }
+}
+
 @unique
 struct OtelSinkState {
+    clock: [5]u64,
+    replay_clock: bool,
+    clock_conversion_loss: u64,
     service_name: String,
     service_version: String,
     deployment_env: String,
@@ -186,10 +212,12 @@ fn otel_write_span(mut b: JsonBuilder, mut s: OtelSinkState, rec: ObsEventRecord
     }
     b.field_str("name", if byte_len(rec.label) > 0 { rec.label } else { "kova.span" })
     b.field_i64("kind", 2)
-    let end_ns = rec.mono_ns
-    let start_ns = if end_ns >= rec.arg0 { end_ns - rec.arg0 } else { end_ns }
-    b.field_str("startTimeUnixNano", fmt_u64(start_ns))
-    b.field_str("endTimeUnixNano", fmt_u64(end_ns))
+    let end_ns = otel_unix_ns(s, rec.mono_ns)
+    let start_ns = if rec.mono_ns >= rec.arg0 { otel_unix_ns(s, rec.mono_ns - rec.arg0) } else { 0 }
+    if start_ns != 0 && end_ns != 0 {
+        b.field_str("startTimeUnixNano", fmt_u64(start_ns))
+        b.field_str("endTimeUnixNano", fmt_u64(end_ns))
+    } else { s.clock_conversion_loss = s.clock_conversion_loss.wrapping_add(1) }
     b.begin_field_array("attributes")
     otel_write_str_attr(mut b, "kova.event_kind", event_kind_name(rec.kind))
     otel_write_int_attr(mut b, "kova.site_id", builtin.to[i64](rec.site_id))
@@ -211,7 +239,7 @@ fn otel_write_span(mut b: JsonBuilder, mut s: OtelSinkState, rec: ObsEventRecord
 
 fn otel_write_log(mut b: JsonBuilder, mut s: OtelSinkState, rec: ObsEventRecord) -> void {
     b.begin_object()
-    b.field_str("timeUnixNano", fmt_u64(rec.mono_ns))
+    otel_write_time(mut b, mut s, rec.mono_ns)
     b.field_str("severityText", severity_name(rec.severity))
     b.field_i64("severityNumber", builtin.to[i64](rec.severity) * 4 + 5)
     if rec.trace_id_hi != 0 || rec.trace_id_lo != 0 {
@@ -246,7 +274,7 @@ pub fn infer_otlp_metric_unit(name: String) -> String {
     return "1"
 }
 
-fn otel_write_metric(mut b: JsonBuilder, snap: ObsMapSnapshot) -> void {
+fn otel_write_metric(mut b: JsonBuilder, mut s: OtelSinkState, snap: ObsMapSnapshot) -> void {
     b.begin_object()
     b.field_str("name", snap.name)
     b.field_str("unit", infer_otlp_metric_unit(snap.name))
@@ -255,7 +283,7 @@ fn otel_write_metric(mut b: JsonBuilder, snap: ObsMapSnapshot) -> void {
         b.field_i64("aggregationTemporality", 2)
         b.begin_field_array("dataPoints")
         b.begin_object()
-        b.field_str("timeUnixNano", fmt_u64(snap.captured_ns))
+        otel_write_time(mut b, mut s, snap.captured_ns)
         b.field_str("count", fmt_u64(snap.count))
         b.field_i64("sum", snap.sum)
         b.field_i64("min", snap.min_val)
@@ -282,7 +310,7 @@ fn otel_write_metric(mut b: JsonBuilder, snap: ObsMapSnapshot) -> void {
         b.begin_field_object("gauge")
         b.begin_field_array("dataPoints")
         b.begin_object()
-        b.field_str("timeUnixNano", fmt_u64(snap.captured_ns))
+        otel_write_time(mut b, mut s, snap.captured_ns)
         b.field_str("asInt", fmt_i64(snap.sum))
         b.end_object()
         b.end_array()
@@ -293,7 +321,7 @@ fn otel_write_metric(mut b: JsonBuilder, snap: ObsMapSnapshot) -> void {
         b.field_bool("isMonotonic", snap.metric_kind == OBS_MAP_KIND_COUNTER)
         b.begin_field_array("dataPoints")
         b.begin_object()
-        b.field_str("timeUnixNano", fmt_u64(snap.captured_ns))
+        otel_write_time(mut b, mut s, snap.captured_ns)
         b.field_str("asInt", fmt_i64(snap.sum))
         b.end_object()
         b.end_array()
@@ -326,7 +354,8 @@ impl OtelSink {
         cardinality_limit: i64,
     ) -> OtelSink {
         let cap = if cardinality_limit > 0 { cardinality_limit } else { OTEL_DEFAULT_CARDINALITY_LIMIT }
-        let state = OtelSinkState {
+        let mut state = OtelSinkState {
+            clock: [0; 5], replay_clock: false, clock_conversion_loss: 0,
             service_name: service_name,
             service_version: service_version,
             deployment_env: deployment_env,
@@ -346,7 +375,21 @@ impl OtelSink {
             disabled_skipped_batches: 0,
             flushes: 0,
         }
+        otel_refresh_clock(mut state)
         return OtelSink { state: SinkSpinHandle[OtelSinkState].new(move state) }
+    }
+
+    /// Pin the recording's calibration for replay. The first trusted tick
+    /// excludes events (including span starts) across a discontinuity.
+    pub fn set_replay_clock(self, mono: u64, unix_ns: u64, uncertainty: u64, generation: u64, first_tick: u64) {
+        self.state.with_lock(|mut s| -> void {
+            s.clock = [mono, unix_ns, uncertainty, generation, first_tick]
+            s.replay_clock = true
+        })
+    }
+
+    pub fn clock_conversion_loss(self) -> u64 {
+        return self.state.with_lock(|mut s| -> u64 { return s.clock_conversion_loss })
     }
 
     /// Enable or disable the external OTLP adapter independently without affecting sibling sinks.
@@ -469,6 +512,7 @@ impl ObsExporter for OtelSink {
                 return Ok(void)
             }
 
+            otel_refresh_clock(mut s)
             let mut span_count: u64 = 0
             let mut log_count: u64 = 0
             let mut skipped: u64 = 0
@@ -566,7 +610,7 @@ impl ObsExporter for OtelSink {
                 b.begin_field_array("metrics")
                 i = 0
                 while i < batch.map_snapshots.len() {
-                    otel_write_metric(mut b, batch.map_snapshots[i])
+                    otel_write_metric(mut b, mut s, batch.map_snapshots[i])
                     i += 1
                 }
                 b.end_array()
@@ -610,7 +654,8 @@ impl ObsExporter for OtelSink {
             b.end_object()
             b.begin_field_array("logRecords")
             b.begin_object()
-            b.field_str("timeUnixNano", fmt_u64(slice.header.frozen_ns))
+            otel_refresh_clock(mut s)
+            otel_write_time(mut b, mut s, slice.header.frozen_ns)
             b.field_str("severityText", "WARN")
             b.field_i64("severityNumber", 13)
             b.begin_field_object("body")

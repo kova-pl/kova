@@ -110,6 +110,8 @@ bool obs_bundle_decode_single(const char *path, kova_obs_decoded_snapshot_t *out
 // Fault injection for the native clock tests, set before starting the pool.
 extern atomic_bool obs_clock_unavailable;
 uint64_t obs_now_ns(bool wall);
+void kova_obs_export_clock_refresh(uintptr_t address);
+uint64_t kova_obs_export_clock_unix(uintptr_t address, uint64_t mono);
 ClockDomainCalibration obs_calibrate(void);
 void obs_clock_update(void);
 bool obs_clock_step(const ClockDomainCalibration *old, const ClockDomainCalibration *sample);

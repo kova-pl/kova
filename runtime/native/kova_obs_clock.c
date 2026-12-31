@@ -112,3 +112,27 @@ void obs_clock_update(void) {
     }
     obs.history[obs.samples++] = c;
 }
+
+// Sink-local state: calibration followed by the first trusted tick of
+// this generation. Never read the collector's concurrently updated history.
+void kova_obs_export_clock_refresh(uintptr_t address) {
+    uint64_t *words = (uint64_t *)address;
+    ClockDomainCalibration previous;
+    memcpy(&previous, words, sizeof(previous));
+    ClockDomainCalibration sample = obs_calibrate();
+    if (!previous.anchor_mono_ns || !sample.anchor_mono_ns || obs_clock_step(&previous, &sample)) {
+        words[4] = sample.anchor_mono_ns;
+        sample.discontinuity_gen = previous.discontinuity_gen + 1;
+    } else sample.discontinuity_gen = previous.discontinuity_gen;
+    memcpy(words, &sample, sizeof(sample));
+}
+
+uint64_t kova_obs_export_clock_unix(uintptr_t address, uint64_t mono) {
+    const uint64_t *words = (const uint64_t *)address;
+    ClockDomainCalibration c;
+    memcpy(&c, words, sizeof(c));
+    uint64_t value, uncertainty;
+    if (mono < words[4] || !kova_obs_clock_convert(&c, c.discontinuity_gen, mono, &value, &uncertainty))
+        return 0;
+    return value;
+}
