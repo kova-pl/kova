@@ -1,6 +1,7 @@
 """Compare native executions with proofs and isolate negative VCs."""
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -93,3 +94,28 @@ assert failures(trap) == [("empty_trap", "div_by_zero")], failures(trap)
 unranked = verify("loops/unranked.kova", expected="unknown")
 assert "loop has no decreases clause" in unranked[0]["detail"]
 assert all(v["goal"] != "index_bounds" for v in unranked)
+
+
+def solve(script):
+    run = subprocess.run([os.environ.get("Z3_BIN", "z3"), "-in"], input=script,
+                         capture_output=True, text=True, timeout=240, check=True)
+    return run.stdout.splitlines()[0]
+
+
+# Corrupt only the transition, leaving the obligation and all guards intact.
+# Use the first pop (the nested frame) so the parent is a real registration.
+with tempfile.TemporaryDirectory() as tmp:
+    verify("resources/manager.kova", "--fn", "once", "--emit-smt2", tmp)
+    scripts = [p.read_text() for p in Path(tmp).rglob("*.smt2")]
+    for goal, field in (("memory_pop", "push_handles"),
+                        ("cleanup_order", "push_generations"),
+                        ("cleanup_order", "pop_depth")):
+        vc = min((s for s in scripts if f"once::{goal}" in s), key=lambda s: s.count("(bvsub "))
+        assert solve(vc) == "unsat"
+        # A missed pop or a push that leaves the previous stack unchanged.
+        pattern = rf"(?m)^(\(assert \(= {field}_\d+ )\((?:ite|store|bvsub) .*"
+        lines = list(re.finditer(pattern, vc))
+        match = lines[-1]
+        old = re.search(r"\((?:store|bvsub) (\w+)", match.group())[1]
+        damaged = vc[:match.start()] + match[1] + old + "))" + vc[match.end():]
+        assert solve(damaged) == "sat", field

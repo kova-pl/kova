@@ -528,7 +528,7 @@ struct VerifyCtx {
     defer_update_inv_lid: u32,
     deferred_inv_lid: u32,
     deferred_inv_span: AstSpan,
-    resources: DomainVec[ResourceFrame],
+    stack: ScopeStack,
     cleanups: DomainVec[CleanupAction],
     in_cleanup: bool,
     module_index: Option[ModuleProofIndex],
@@ -4009,21 +4009,79 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, site: ExprId, c
     return (final_val, ctx)
 }
 
+// Managers and defers share a LIFO order. Each lexical registration saves
+// the enclosing top. The SMT stack evolves independently through the body.
+struct ScopeStack {
+    depth: String = "(_ bv0 64)",
+    handles: String = "",
+    generations: String = "",
+}
+
 struct ResourceFrame {
-    scope_id: u32,
-    manager_expr: ExprId,
-    manager_tid: TypeId,
+    saved: ScopeStack,
     handle: String,
-    entered_guard: String,
-    generation: i64,
-    cleanup_base: i64,
-    span: AstSpan,
+    generation: String,
+    entered: String,
+}
+
+fn push_scope(mut ctx: VerifyCtx, handle: String, guard: String) -> (ResourceFrame, VerifyCtx) {
+    let sort = smt_array_sort_bits(64, 64, false)
+    if ctx.stack.handles == "" {
+        ctx.script.uses_arrays = true
+        let (hs, n1) = ctx.fresh_const("ambient_handles", sort)
+        ctx = n1
+        let (gs, n2) = ctx.fresh_const("ambient_generations", sort)
+        ctx = n2
+        ctx.stack.handles = hs
+        ctx.stack.generations = gs
+    }
+    let saved = ctx.stack
+    // One distinct generation per executed registration, even on re-entry
+    // with the same handle (including unrolled iterations).
+    let gen = smt_bv_i64(ctx.ssa_counter + 1, 64)
+    let (d, nd) = ctx.bind_ssa("push_depth", "(_ BitVec 64)",
+        smt_ite(guard, "(bvadd " + saved.depth + " (_ bv1 64))", saved.depth))
+    ctx = nd
+    let (h, nh) = ctx.bind_ssa("push_handles", sort,
+        smt_ite(guard, "(store " + saved.handles + " " + d + " " + handle + ")", saved.handles))
+    ctx = nh
+    let (g, ng) = ctx.bind_ssa("push_generations", sort,
+        smt_ite(guard, "(store " + saved.generations + " " + d + " " + gen + ")", saved.generations))
+    ctx = ng
+    ctx.stack = ScopeStack { depth: d, handles: h, generations: g }
+    return (ResourceFrame { saved: saved, handle: handle, generation: gen, entered: guard }, ctx)
+}
+
+fn stack_top(array: String, depth: String) -> String {
+    return "(select " + array + " " + depth + ")"
+}
+
+fn pop_scope(mut ctx: VerifyCtx, frame: ResourceFrame, exit: String, manager: bool, span: AstSpan) -> VerifyCtx {
+    let top = ctx.stack
+    let saved = frame.saved
+    let (d, next) = ctx.bind_ssa("pop_depth", "(_ BitVec 64)",
+        smt_ite(frame.entered, "(bvsub " + top.depth + " (_ bv1 64))", top.depth))
+    ctx = next
+    ctx.stack.depth = d
+    let order = "(and (bvugt " + top.depth + " " + saved.depth + ") (= " + d + " " + saved.depth +
+        ") (= " + stack_top(top.generations, top.depth) + " " + frame.generation +
+        ") (= " + stack_top(top.generations, d) + " " + stack_top(saved.generations, saved.depth) + "))"
+    let handles = "(and (= " + stack_top(top.handles, top.depth) + " " + frame.handle +
+        ") (= " + stack_top(top.handles, d) + " " + stack_top(saved.handles, saved.depth) + "))"
+    if manager {
+        ctx.add_vc("memory_pop", "resource_effects", "pop the active handle and restore the enclosing manager",
+            span, smt_implies(exit, smt_and(order, handles)))
+    }
+    ctx.add_vc(if manager { "cleanup_order" } else { "defer_order" }, "cleanup_order",
+        "consume the latest registration and restore the enclosing generation", span,
+        smt_implies(exit, if manager { order } else { smt_and(order, handles) }))
+    return ctx
 }
 
 struct CleanupAction {
     stmt_id: u32,
     expr_id: ExprId,
-    registration_guard: String,
+    frame: ResourceFrame,
     error_only: bool,
     span: AstSpan,
 }
@@ -4035,9 +4093,12 @@ fn normal_scope_exit(st: SymState, entered: String) -> String {
 fn eval_with_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: ExprId, e: HirExpr) -> (SymVal, VerifyCtx) {
     let guard = st.active()
     let (v, next) = eval_with_body(ctx, mut st, expr_id, e)
-    if starts_with(next.unsupported, "incomplete_effect:") {
+    if next.unsupported != "" {
         let dimension = if e.data1 == 0 { ObligationClass.Concurrency } else { ObligationClass.ResourceEffects }
         record_incomplete(next, dimension, next.unsupported, "", 0, e.span, guard)
+        if e.data1 != 0 {
+            record_incomplete(next, ObligationClass.CleanupOrder, next.unsupported, "", 0, e.span, guard)
+        }
     }
     return (v, next)
 }
@@ -4080,25 +4141,16 @@ fn eval_with_body(mut ctx: VerifyCtx, mut st: SymState, expr_id: ExprId, e: HirE
     }
     let entered = st.active()
     if entered == "false" { return (sym_void(), ctx) }
-    let depth = ctx.resources.len()
-    ctx.resources.push(ResourceFrame {
-        scope_id: expr_id, manager_expr: e.data2, manager_tid: tid, handle: handle.expr,
-        entered_guard: entered, cleanup_base: ctx.cleanups.len(), generation: ctx.ssa_counter, span: e.span,
-    })
+    let base = ctx.cleanups.len()
+    let (frame, pushed) = push_scope(ctx, handle.expr, entered)
+    ctx = pushed
     let (v, out, nb) = eval_block(ctx, st.clone_state(), e.data0)
     ctx = nb
     copy_state_into(mut st, out)
-    // The lexical stack is shared by disjoint paths. One guarded pop
-    // represents all normal exits, after body defers and before outer ones.
-    let Some(frame) = ctx.resources.pop() else { return (sym_void(), ctx.fail_unsupported("missing memory pop")) }
-    if frame.scope_id != expr_id || ctx.resources.len() != depth || ctx.cleanups.len() != frame.cleanup_base {
+    if ctx.unsupported != "" || ctx.cleanups.len() != base {
         return (sym_void(), ctx.fail_unsupported("incomplete_effect: cleanup depth mismatch"))
     }
-    let pop = normal_scope_exit(st, frame.entered_guard)
-    ctx.add_vc("memory_pop", "resource_effects", "memory pop requires successful entry", e.span,
-        smt_implies(pop, frame.entered_guard))
-    ctx.add_vc("cleanup_order", "cleanup_order", "normal exit restores enclosing manager", e.span,
-        smt_implies(normal_scope_exit(st, entered), pop))
+    ctx = pop_scope(ctx, frame, normal_scope_exit(st, entered), true, e.span)
     return (v, ctx)
 }
 
@@ -4106,7 +4158,10 @@ fn execute_scope_cleanup(mut ctx: VerifyCtx, mut st: SymState, base: i64, block_
     while ctx.cleanups.len() > base {
         let Some(action) = ctx.cleanups.pop() else { break }
         if ctx.unsupported != "" { continue }
-        let mut run = normal_scope_exit(st, action.registration_guard)
+        let exit = normal_scope_exit(st, action.frame.entered)
+        // A skipped errdefer still consumes its registration.
+        ctx = pop_scope(ctx, action.frame, exit, false, action.span)
+        let mut run = exit
         if action.error_only {
             let mut err = "false"
             if st.has_ret && st.ret_val.ty.is_result {
@@ -4142,8 +4197,6 @@ fn execute_scope_cleanup(mut ctx: VerifyCtx, mut st: SymState, base: i64, block_
         tmp.has_ret = st.has_ret
         tmp.ret_val = st.ret_val
         copy_state_into(mut st, tmp)
-        ctx.add_vc("defer_order", "cleanup_order", "defer executes after registration", action.span,
-            smt_implies(run, action.registration_guard))
     }
     return ctx
 }
@@ -5487,8 +5540,10 @@ fn eval_stmt_inner(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32) -> (SymSt
         if ctx.in_cleanup || hir_i64(s.data0) >= ctx.hir.exprs.len() {
             return (st, ctx.fail_unsupported("incomplete_effect: recursive or missing cleanup"))
         }
+        let (frame, pushed) = push_scope(ctx, smt_bv_i64(hir_i64(stmt_id), 64), st.active())
+        ctx = pushed
         ctx.cleanups.push(CleanupAction {
-            stmt_id: stmt_id, expr_id: s.data0, registration_guard: st.active(),
+            stmt_id: stmt_id, expr_id: s.data0, frame: frame,
             error_only: s.kind == HIR_STMT_ERRDEFER, span: s.span,
         })
         return (st, ctx)
@@ -6599,7 +6654,6 @@ fn destroy_verify_ctx_resources(ctx: VerifyCtx) -> void {
     ctx.expr_ordinals.drop()
     ctx.stmt_ordinals.drop()
     ctx.assertion_ids.drop()
-    ctx.resources.drop()
     ctx.cleanups.drop()
     ctx.active_inv_types.drop()
     ctx.script.destroy()
@@ -6846,7 +6900,7 @@ fn build_body_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id: u32, 
         defer_update_inv_lid: HIR_NONE,
         deferred_inv_lid: HIR_NONE,
         deferred_inv_span: f.span,
-        resources: DomainVec[ResourceFrame].new(), cleanups: DomainVec[CleanupAction].new(), in_cleanup: false,
+        stack: ScopeStack {}, cleanups: DomainVec[CleanupAction].new(), in_cleanup: false,
         module_index: module, summaries: summaries,
         inv_index: index, inv_paths: 0,
         active_inv_types: DomainVec[String].with_capacity(4),
