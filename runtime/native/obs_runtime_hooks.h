@@ -19,4 +19,5 @@ typedef struct {
 _Static_assert(sizeof(obs_lock_cell_t) == 64, "ownership cell");
 _Static_assert(sizeof(obs_lock_lifecycle_t) == 80, "lock lifecycle");
 uint64_t obs_next_incarnation(void);
+void obs_meter_missing(uint64_t id, uint64_t gen);
 #endif

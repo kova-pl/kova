@@ -2,6 +2,8 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "rt_execution_facts.h"
+// Build with the runtime system objects, including shared-library builds.
+#include "obs_runtime_hooks.c"
 #include "rt_stackless_internal.h"
 #include "task_envelope.h"
 #include <time.h>
@@ -63,42 +65,107 @@ bool kova_meter_checkpoint(KovaExecutionMeter* m, uint64_t cost, uint64_t epoch,
            ((m->quantum && !m->view.fuel) || (m->epoch_limit && epoch >= m->epoch_limit));
 }
 
-/* The task allocation is stable until retirement. The scheduler gate and
- * release/claim handoff serialize access to its borrowed meter. Unrelated
- * owners inspect only atomic keys. Never evict an active task on collision. */
-enum { SLOTS = 4096, PROBES = 8 };
-typedef struct {
+/* Task ownership serializes the payload, including retirement. A probe of
+ * another owner's slot only reads atomic fields. Capacity limits admission,
+ * never lookup, so shrinking the diagnostic budget can't strand a task. */
+enum { SLOTS = 4096, EMPTY = 0, INITIALIZING, ACTIVE, RETIRING };
+typedef struct Slot {
     _Atomic uintptr_t task;
+    _Atomic uint64_t generation;
+    _Atomic uint32_t state;
+    uint32_t mode;
     KovaExecutionMeter* meter;
+    struct Slot* diagnostic;
     bool deferred;
 } Slot;
-static Slot slots[SLOTS];
+static Slot policies[SLOTS], diagnostics[SLOTS];
+static KovaExecutionMeter samples[SLOTS];
+static _Atomic uint32_t diagnostic_capacity = SLOTS, diagnostic_used;
+static _Atomic uint64_t diagnostic_meter_missing;
+static void deferred_cleanup(uintptr_t task, bool entering);
 
-static Slot* lookup(uintptr_t task, bool insert) {
+void kova_execution_set_diagnostic_capacity(uint32_t capacity) {
+    diagnostic_capacity = capacity > SLOTS ? SLOTS : capacity;
+}
+
+uint64_t kova_execution_missing_count(void) { return diagnostic_meter_missing; }
+
+static Slot* probe(Slot* table, uintptr_t task, uint64_t generation, bool insert) {
     if (!task) return NULL;
     size_t home = ((task >> 6) * UINT64_C(11400714819323198485)) >> 52;
-    for (unsigned i = 0; i < PROBES; ++i) {
-        Slot* slot = &slots[(home + i) % SLOTS];
+    unsigned probes = table == policies ? 16 : 8;
+    for (unsigned i = 0; i < probes; ++i) {
+        Slot* s = &table[(home + i) % SLOTS];
         if (insert) {
-            uintptr_t empty = 0;
-            if (atomic_compare_exchange_strong(&slot->task, &empty, task)) return slot;
-        } else if (atomic_load_explicit(&slot->task, memory_order_relaxed) == task) {
-            return slot;
+            uint32_t empty = EMPTY;
+            if (!atomic_compare_exchange_strong(&s->state, &empty, INITIALIZING)) continue;
+            s->task = task;
+            s->generation = generation;
+            s->deferred = false;
+            s->diagnostic = NULL;
+            return s;
         }
+        if (atomic_load_explicit(&s->state, memory_order_acquire) == ACTIVE &&
+            s->task == task && (!generation || generation == s->generation)) return s;
     }
     return NULL;
 }
 
-static void deferred_cleanup(uintptr_t task, bool entering);
+static Slot* lookup(uintptr_t task, uint64_t generation) {
+    Slot* s = probe(policies, task, generation, false);
+    return s ? s : probe(diagnostics, task, generation, false);
+}
+
+bool kova_execution_attached(uintptr_t task, uint64_t incarnation) {
+    return incarnation && lookup(task, incarnation);
+}
+
+kova_meter_attach_result_t kova_execution_attach_v2(uintptr_t task, KovaExecutionMeter* policy,
+        uint64_t id, uint64_t gen, uint32_t mode) {
+    if (!mode) return KOVA_METER_ATTACHED;
+    if (mode > KOVA_METER_BOTH || !task || !gen || !id || lookup(task, 0)) return KOVA_METER_INVALID;
+    Slot *p = NULL, *d = NULL;
+    if (mode & KOVA_METER_POLICY) {
+        if (!policy || !policy->view.task_id || policy->phase != KOVA_FINISHED) return KOVA_METER_INVALID;
+        p = probe(policies, task, gen, true);
+        if (!p) return KOVA_METER_POLICY_UNAVAILABLE;
+        p->meter = policy;
+        p->mode = mode;
+    }
+    if (mode & KOVA_METER_DIAGNOSTIC) {
+        if (atomic_fetch_add(&diagnostic_used, 1) < diagnostic_capacity)
+            d = probe(diagnostics, task, gen, true);
+        if (d) {
+            d->mode = KOVA_METER_DIAGNOSTIC;
+            // BOTH shares the owner's clock samples and borrowed V1 view.
+            d->meter = p ? policy : &samples[d - diagnostics];
+            if (!p) kova_meter_init(d->meter, id, 0, 0);
+            atomic_store_explicit(&d->state, ACTIVE, memory_order_release);
+        } else {
+            atomic_fetch_sub(&diagnostic_used, 1);
+            atomic_fetch_add(&diagnostic_meter_missing, 1);
+            obs_meter_missing(id, gen);
+        }
+    }
+    if (p) {
+        p->diagnostic = d;
+        atomic_store_explicit(&p->state, ACTIVE, memory_order_release);
+    }
+    if (p || d) kova_sl_install_cleanup_hook(deferred_cleanup);
+    return !d && (mode & KOVA_METER_DIAGNOSTIC) ? KOVA_METER_MISSING : KOVA_METER_ATTACHED;
+}
 
 bool kova_execution_attach(uintptr_t task, KovaExecutionMeter* meter) {
-    if (!task || !meter || !meter->view.task_id || meter->phase != KOVA_FINISHED) return false;
-    Slot* slot = lookup(task, true);
-    if (!slot) return false;
-    slot->meter = meter;
-    slot->deferred = false;
-    kova_sl_install_cleanup_hook(deferred_cleanup);
-    return true;
+    return meter && kova_execution_attach_v2(task, meter, meter->view.task_id,
+        obs_next_incarnation(), KOVA_METER_POLICY) == KOVA_METER_ATTACHED;
+}
+
+static void retire_slot(Slot* s) {
+    s->state = RETIRING;
+    if (s->mode == KOVA_METER_DIAGNOSTIC) atomic_fetch_sub(&diagnostic_used, 1);
+    s->meter = NULL;
+    s->task = 0;
+    atomic_store_explicit(&s->state, EMPTY, memory_order_release);
 }
 
 static uint64_t sample(bool thread) {
@@ -142,8 +209,8 @@ static uint64_t sample(bool thread) {
     return UINT64_MAX;
 }
 
-void kova_execution_phase(uintptr_t task, KovaExecutionPhase next) {
-    Slot* slot = lookup(task, false);
+void kova_execution_phase_v2(uintptr_t task, uint64_t incarnation, KovaExecutionPhase next) {
+    Slot* slot = lookup(task, incarnation);
     if (!slot) return;
     KovaExecutionMeter* m = slot->meter;
     if (next == KOVA_RUNNING && slot->deferred) next = KOVA_CLEANUP;
@@ -152,9 +219,13 @@ void kova_execution_phase(uintptr_t task, KovaExecutionPhase next) {
     uint64_t cpu = thread ? sample(true) : UINT64_MAX;
     kova_meter_transition(m, next, wall ? sample(false) : UINT64_MAX, cpu);
     if (next == KOVA_FINISHED) {
-        slot->meter = NULL;
-        atomic_store_explicit(&slot->task, 0, memory_order_release);
+        if (slot->diagnostic) retire_slot(slot->diagnostic);
+        retire_slot(slot);
     }
+}
+
+void kova_execution_phase(uintptr_t task, KovaExecutionPhase next) {
+    kova_execution_phase_v2(task, 0, next);
 }
 
 // The synchronous caller owns the saved phase on its stack. A nested
@@ -193,7 +264,7 @@ static Slot* current(keel_task_ctx_t* ctx) {
 /* Called synchronously by the publishing owner before queue transfer. */
 bool kova_execution_ready_snapshot(uintptr_t task, KovaExecutionFactsViewV1* out) {
     Slot* slot = lookup(task, false);
-    if (!slot || slot->meter->phase != KOVA_READY) return false;
+    if (!slot || !(slot->mode & KOVA_METER_POLICY) || slot->meter->phase != KOVA_READY) return false;
     *out = slot->meter->view;
     return true;
 }
@@ -208,7 +279,7 @@ bool kova_execution_read(KovaExecutionFactsViewV1* out) {
 bool kova_execution_due(uint64_t cost, uint64_t epoch, uint32_t caps) {
     keel_task_ctx_t* ctx = keel_sl_current_ctx();
     Slot* slot = current(ctx);
-    if (!slot) return false;
+    if (!slot || !(slot->mode & KOVA_METER_POLICY)) return false;
     if (ctx->cleanup_depth || ctx->park_kind || ctx->ctx_frame.shared_write_lock_depth)
         caps = 0;
     return kova_meter_checkpoint(slot->meter, cost, epoch, caps);

@@ -49,3 +49,30 @@ int32_t kova_sl_spawn_metered(void* sched, uintptr_t entry, void* arg, void* out
                               bool frame, KovaExecutionMeter* meter);
 int32_t kova_sl_meter_checkpoint(uint64_t cost, uint64_t epoch, uint32_t caps);
 bool kova_execution_read(KovaExecutionFactsViewV1* out);
+
+typedef enum {
+    KOVA_METER_NONE, KOVA_METER_POLICY, KOVA_METER_DIAGNOSTIC, KOVA_METER_BOTH
+} kova_meter_mode_t;
+typedef enum {
+    KOVA_METER_ATTACHED, KOVA_METER_MISSING, KOVA_METER_POLICY_UNAVAILABLE, KOVA_METER_INVALID
+} kova_meter_attach_result_t;
+typedef struct {
+    uint64_t task_id, incarnation, quantum, fuel, epoch_limit;
+    uint32_t capabilities, flags;
+} kova_policy_meter_v1_t;
+typedef struct {
+    uint64_t cpu_ns, parked_ns, ready_ns, cleanup_ns, cascade_drop_ns, start_ns;
+    uint32_t phase, unknown_flags;
+    uint64_t sample_generation;
+} kova_diag_meter_v1_t;
+_Static_assert(sizeof(kova_policy_meter_v1_t) == 48, "policy ABI");
+_Static_assert(sizeof(kova_diag_meter_v1_t) == 64, "diagnostic ABI");
+
+kova_meter_attach_result_t kova_execution_attach_v2(uintptr_t task, KovaExecutionMeter* policy,
+    uint64_t task_id, uint64_t incarnation, uint32_t mode);
+void kova_execution_set_diagnostic_capacity(uint32_t capacity);
+uint64_t kova_execution_missing_count(void);
+bool kova_execution_attached(uintptr_t task, uint64_t incarnation);
+void kova_execution_phase(uintptr_t task, KovaExecutionPhase next);
+void kova_execution_free(struct sl_task_view* task);
+void kova_execution_phase_v2(uintptr_t task, uint64_t incarnation, KovaExecutionPhase next);

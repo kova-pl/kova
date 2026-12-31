@@ -1925,6 +1925,10 @@ void kova_sl_task_recycle(sl_task_view_t* view) {
 
 void kova_sl_task_free(sl_task_view_t* view) {
     if (!view) return;
+    if (((keel_sl_task_layout_t*)view)->run.reserved_link[0]) {
+        kova_execution_free(view);
+        return;
+    }
     kova_sl_task_release(view);
     kova_sl_task_recycle(view);
 }
