@@ -142,6 +142,13 @@ class ManagerTests(unittest.TestCase):
         self.assertTrue(any(r["goal"] == f"manager_ensures_{edge}" and r["status"] == "failed"
                             and r["counterexample"] for r in results), results)
 
+    def test_recursive_error_is_consistent(self):
+        results = verify(HERE / "invalid_provider.kova", "--fn", "recursive_client", expected=10)
+        self.assertTrue(any(r["goal"] == "ensures_1" and r["status"] == "failed"
+                            and r["counterexample"] for r in results), results)
+        self.assertFalse(any(r["function"] == "recursive_error" and r["status"] == "failed"
+                             for r in results), results)
+
     def test_inlined_cancel(self):
         self.assert_exit_failure("helper_cancel", "cancel")
 

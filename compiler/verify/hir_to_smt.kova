@@ -18,7 +18,7 @@ import stage1.kova_hir_model.{
     HirTypeDef, TypedHir,
     HIR_CONTRACT_ENSURES, HIR_CONTRACT_INVARIANT, HIR_CONTRACT_REQUIRES,
     HIR_CONTRACT_TRUSTED_PREMISE,
-    HIR_EFF_GHOST, HIR_EFLAG_ARRAY_REPEAT, HIR_EFLAG_BUILTIN, HIR_EFLAG_LET_FORM, HIR_EFLAG_MUT_ARG,
+    HIR_EFF_GHOST, HIR_EFF_MAY_SUSPEND, HIR_EFLAG_ARRAY_REPEAT, HIR_EFLAG_BUILTIN, HIR_EFLAG_LET_FORM, HIR_EFLAG_MUT_ARG,
     HIR_EFLAG_SUBSLICE, hir_scalar_comparison,
     HIR_EXPR_ARRAY_LIT, HIR_EXPR_BINARY, HIR_EXPR_BLOCK, HIR_EXPR_BOOL,
     HIR_EXPR_CALL, HIR_EXPR_CAST, HIR_EXPR_CATCH, HIR_EXPR_CHAR, HIR_EXPR_CLOSURE, HIR_EXPR_ENUM_CTOR,
@@ -3298,6 +3298,29 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, site: ExprId, c
                 copy_aggregate_fields_between(callee_st, rec_ret.prefix, caller_st, rec_ret.prefix)
             }
             ctx = assume_nested_struct_invariants(ctx, mut caller_st, callee.ret_type, rec_ret, callee_st.path_cond, 0)
+        }
+        // A recursive hypothesis describes a returning call. A suspension
+        // would also interrupt callers, which this summary cannot replay.
+        if (has_manager_owner(ctx) || ctx.frames.len() > 0 || ctx.hir.manager_contracts.contains(hir_i64(callee_id))) &&
+           ((callee.effect_flags & HIR_EFF_MAY_SUSPEND) != 0 || ctx.hir.bodies.index_get(hir_i64(callee.body_id)).may_suspend) {
+            ctx = restore_call_ctx(ctx, saved_call_ctx)
+            return (sym_void(), ctx.fail_unsupported("recursive Manager suspension requires an interrupt summary"))
+        }
+        for clause in ctx.contracts {
+            if clause.owner_id != callee_id || !clause.uses_boundary_exit { continue }
+            if ret_ty.is_option {
+                ctx = restore_call_ctx(ctx, saved_call_ctx)
+                return (sym_void(), ctx.fail_unsupported("recursive Option summary cannot distinguish propagated None"))
+            }
+            // A successful return may cross a local binding. Keep that
+            // choice symbolic, but an Err always selects Error, never Normal.
+            let (early, ne) = ctx.fresh_const("rec_early", "Bool")
+            ctx = ne
+            let success = smt_ite(early, "(_ bv2 64)", "(_ bv0 64)")
+            callee_st.manager.exit_tag = if ret_ty.is_result {
+                smt_ite(rec_ret.expr, success, "(_ bv1 64)")
+            } else { success }
+            break
         }
         // Snapshot the callee's argument-bound entry state so `old(...)` inside the
         // callee's `@ensures` evaluates in a call-local snapshot map without clobbering caller state.
