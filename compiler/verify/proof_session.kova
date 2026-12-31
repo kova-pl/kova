@@ -2,10 +2,10 @@
 package stage1.verify.proof_session
 
 import stage1.build_cas.{BuildCacheFs, keel_fs_os_cache_lock}
-import stage1.runtime_abi.{keel_rt_host_unlock_file}
+import stage1.runtime_abi.{keel_rt_host_unlock_file, host_path_join, host_root_path, host_weak_path, str_starts_with}
 import stage1.storage.artifact.{ArtifactRoot}
 import std.process.{env_get}
-import stage1.verify.proof_store.{valid_digest}
+import stage1.verify.proof_store.{cache_enabled, valid_digest}
 import stage1.verify_cache.{read_proved, publish_proved}
 import stage1.kova_hir_model.{TypedHir, HirFunc, HirContract, HIR_CONTRACT_INVARIANT, HIR_CONTRACT_LOOP_INVARIANT, HIR_EFLAG_SUBSLICE, HIR_EXPR_BINARY, HIR_EXPR_INDEX, HIR_EXPR_UNARY}
 import stage1.kova_hir_pool.{hir_fmt_u32, hir_i64, hir_u32, HIR_NONE}
@@ -555,16 +555,24 @@ impl FormulaReceipt {
     pub fn matches(self, descriptor: String) -> bool { return self.digest == blake3_hex(descriptor) }
 }
 
+fn paths_overlap(a: String, b: String) -> bool {
+    return a == "" || b == "" || a == b ||
+        str_starts_with(a, host_path_join(b, "")) || str_starts_with(b, host_path_join(a, ""))
+}
+
 // The user-selected CAS is never a source of trust. The compiler keeps
 // its local authentication key under the user's private home capability.
 // An unavailable key disables cross-workspace reuse, not verification.
-fn authority_key(create: bool) -> String {
+fn authority_key(root: String, create: bool) -> String {
     let home = env_get("HOME") ?? (env_get("USERPROFILE") ?? "")
     if home == "" { return "" }
-    let fs = ArtifactRoot.open(home) catch { return "" }
-    defer fs.destroy()
     let dir = ".kova/fv053"
     let path = dir + "/discharge.key"
+    let store = host_root_path(root)
+    if paths_overlap(store, host_weak_path(host_path_join(home, dir))) ||
+       paths_overlap(store, host_weak_path(host_path_join(home, path))) { return "" }
+    let fs = ArtifactRoot.open(home) catch { return "" }
+    defer fs.destroy()
     if let Ok(secret) = fs.read_to_string(path, 64) {
         return if valid_digest(secret) { secret } else { "" }
     }
@@ -595,8 +603,8 @@ fn receipt_message(lookup: String, object_id: String, descriptors: DomainVec[Str
 }
 
 impl ProofAuthority {
-    pub fn open(enabled: bool, create: bool) -> ProofAuthority {
-        return ProofAuthority { secret: if enabled { authority_key(create) } else { "" } }
+    pub fn open(root: String, create: bool) -> ProofAuthority {
+        return ProofAuthority { secret: if cache_enabled(root) { authority_key(root, create) } else { "" } }
     }
 
     pub fn available(self) -> bool { return self.secret != "" }

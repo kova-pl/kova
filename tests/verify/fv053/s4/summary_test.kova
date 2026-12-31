@@ -14,7 +14,7 @@ import stage1.verify.semantic_hir.{component_plans, ComponentPlan}
 import stage1.verify.proof_store.{proof_object, put_object, publish_graph, lookup_graph, read_graph}
 import stage1.verify.proof_registry
 import stage1.verify.proof_service
-import stage1.verify.proof_session.{ProofSession}
+import stage1.verify.proof_session.{ProofAuthority, ProofSession}
 import stage1.kova_syntax_arena.{SyntaxTokenStream}
 import std.process.{env_get}
 import stage1.verify.proof_encap
@@ -356,6 +356,31 @@ fn reuse(n: i64, root: String) {
     assert(warm.required == n + 1 && warm.evaluations.len() == n + 1)
     if n >= 100 { assert(warm.reused * 100 >= 99 * warm.required) }
     for e in warm.evaluations { assert(e.optimization_authority) }
+}
+
+@test("a proof store containing the authentication key cannot authenticate persisted claims")
+fn overlapping_store() {
+    let home = env_get("HOME") ?? (env_get("USERPROFILE") ?? "")
+    assert(home != "")
+    // Establish a working key first so an absent key cannot mask a bad check.
+    let trusted = ProofAuthority.open(isolated_store(), true)
+    assert(trusted.available())
+    let dir = home + "/.kova/fv053"
+    for root in [home, home + "/.kova", dir, dir + "/../..", dir + "/discharge.key", "/"] {
+        let refused = ProofAuthority.open(root, false)
+        assert(!refused.available())
+    }
+    let mut s = session()
+    s.root = home
+    let h = forwarding_module(3)
+    let index = build_module_proof_index(h, h.contracts, target()) catch { assert(false); return }
+    let streams = DomainVec[SyntaxTokenStream].new()
+    let mut req = request()
+    let live = evaluate_incremental(ProofWorkspace.new(), h, h.contracts, index, req, streams, s) catch { assert(false); return }
+    assert(!live.partial && live.solved > 0)
+    req.allow_solver = false
+    let fresh = evaluate_incremental(ProofWorkspace.new(), h, h.contracts, index, req, streams, s) catch { assert(false); return }
+    assert(fresh.partial && fresh.reused == 0 && fresh.evaluations.len() == 0 && fresh.admitted.len() == 0)
 }
 
 @test("retain suspended client objects and recheck without re-solving")
