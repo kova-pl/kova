@@ -159,6 +159,11 @@ class Profiles(Scratch):
                 self.verify(self.output, workers=5 if mode == "threaded" else 1,
                             loss=mode == "capacity", overflow=mode == "overflow")
 
+    def test_catalog_binding(self):
+        for mode in ("missing_digest", "wrong_digest"):
+            self.run_tool("./app-bin", mode=mode)
+            self.assertFalse(list(self.work.glob("profile.kpgo.raw.*")))
+
     def test_inconsistent_loop_is_local(self):
         raw = self.train("broken_loop", 35)
         self.assertGreaterEqual(u64(raw, 168), 2)
@@ -266,6 +271,8 @@ class Profiles(Scratch):
         train = (self.work / "wait.patched.ll").read_text()
         self.assertEqual(train.count("store atomic i64 %kpgo.next"), 10)
         self.assertNotIn("call void @kova_train", train)
+        self.assertIn("call ptr @kpgo_linked_catalog()", train)
+        self.assertIn("@llvm.global_ctors", train)
         use = (self.work / "use.patched.ll").read_text()
         self.assertIn("function_entry_count", use)
         self.assertNotIn("@kpgo_", use)

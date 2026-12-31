@@ -24,23 +24,23 @@ static uint64_t aligned(uint64_t n, uint64_t a) {
     return (n + a - 1) & ~(a - 1);
 }
 
-// The archive member defining the offset constants also supplies the
-// digest of the only catalog for which those offsets are meaningful.
-// An application-only image has no such member.
-#ifdef _MSC_VER
-const unsigned char *kpgo_no_catalog(void) { return NULL; }
-#pragma comment(linker, "/alternatename:kpgo_linked_catalog=kpgo_no_catalog")
-extern const unsigned char *kpgo_linked_catalog(void);
-#else
-// Supply a weak definition because static Mach-O links through LLD do
-// not necessarily permit unresolved weak imports.
-__attribute__((weak, noinline))
-const unsigned char *kpgo_linked_catalog(void) { return NULL; }
-#endif
+// Instrumented archive constructors register before application startup.
+// Keep the legacy and application-only paths free of provider references.
+static const unsigned char *required_digest;
+static bool invalid_binding;
 
-static bool matches_image(const uint8_t *catalog) {
-    const unsigned char *expected = kpgo_linked_catalog();
-    return !expected || memcmp(expected, catalog + 80, 32) == 0;
+void kpgo_require_catalog(const unsigned char *digest) {
+    if (!digest || (required_digest && memcmp(required_digest, digest, 32))) {
+        invalid_binding = true;
+        return;
+    }
+    required_digest = digest;
+}
+
+static bool matches_image(const uint8_t *catalog, bool application_only) {
+    if (invalid_binding) return false;
+    if (!required_digest) return application_only;
+    return !application_only && !memcmp(required_digest, catalog + 80, 32);
 }
 
 bool kpgo_open(kpgo_mapping *m, const kpgo_config *cfg) {
@@ -60,7 +60,7 @@ bool kpgo_open(kpgo_mapping *m, const kpgo_config *cfg) {
         fprintf(stderr, "kpgo: requested mapping exceeds memory limit\n");
         return false;
     }
-    if (!matches_image(catalog)) {
+    if (!matches_image(catalog, cfg->application_only)) {
         fprintf(stderr, "kpgo: linked runtime catalog mismatch\n");
         return false;
     }

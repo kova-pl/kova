@@ -69,7 +69,14 @@ int32_t train_fixture(void) {
     size_t n = fread(catalog, 1, sizeof catalog, f);
     fclose(f);
     const kpgo_symbol symbols[] = {{0x1122334455667788ULL, 0, 0}};
-    kpgo_config config = {"profile.kpgo", catalog, (uint32_t)n, 1, 145, 1, symbols, 1, 0, 2};
+    kpgo_config config = {"profile.kpgo", catalog, (uint32_t)n, 1, 145, 1, symbols, 1, 0, 2, true};
+    if (!strcmp(mode, "missing_digest") || !strcmp(mode, "wrong_digest")) {
+        static const unsigned char wrong[32] = {1};
+        config.application_only = false;
+        kpgo_require_catalog(!strcmp(mode, "missing_digest") ? NULL : wrong);
+        assert(!kpgo_start(&config) && !kpgo_current && !kpgo_tls.base);
+        return 0;
+    }
     bool active = !strcmp(mode, "live_exit") || !strcmp(mode, "live_finish");
     if (active) config.workers = 2;
     if (!strcmp(mode, "threaded")) config.workers = 5;

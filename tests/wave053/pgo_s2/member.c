@@ -14,7 +14,7 @@ int32_t train_fixture(void) {
     fclose(f);
     assert(n >= 160 && n < sizeof catalog);
     uint32_t count = catalog[28] + 256u * catalog[29] + 65536u * catalog[30];
-    kpgo_config config = {"member.kpgo", catalog, (uint32_t)n, 1, count, 0, NULL, 0, 0, 0};
+    kpgo_config config = {"member.kpgo", catalog, (uint32_t)n, 1, count, 0, NULL, 0, 0, 0, false};
     if (!kpgo_start(&config)) return 1;
 #endif
     keel_wait_slot_core_t slot = {0};

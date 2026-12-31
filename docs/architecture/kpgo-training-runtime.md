@@ -183,8 +183,12 @@ image must supply all `kpgo_offset_<site-key>` constants for its own sorted
 catalog before extracting the archive's fallback table. Also supply
 `const unsigned char *kpgo_linked_catalog(void)` returning the combined
 catalog's 32 checksum bytes at offset 80. The generated default table
-exports this function. Startup rejects a mismatched catalog before mapping
-or enabling TLS. `KOVA_PGO_RUNTIME_MODULES` selects a development
+exports this function. Each instrumented member registers the digest in
+a constructor with a strong reference to the provider. Missing providers
+fail to link. Null, conflicting and mismatched digests prevent mapping
+and TLS activation. Set `kpgo_config.application_only` only for images
+without instrumented archive members. Bound images reject that opt-out.
+`KOVA_PGO_RUNTIME_MODULES` selects a development
 subset by member stem.
 
 **Coverage is partial.** Stage-1 exports CBPIR only for the object root.

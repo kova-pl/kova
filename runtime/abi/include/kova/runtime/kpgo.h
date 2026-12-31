@@ -37,6 +37,8 @@ typedef struct {
     uint32_t catalog_bytes, workers, counters, icp_sites;
     const kpgo_symbol *symbols;
     uint32_t symbol_count, limit_bytes, interval_ms;
+    // Only an image with no instrumented archive members may opt out.
+    bool application_only;
 } kpgo_config;
 
 // Start after domain bootstrap. Finish retires the caller. If other workers

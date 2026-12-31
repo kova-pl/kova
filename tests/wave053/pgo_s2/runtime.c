@@ -12,7 +12,6 @@
 #include <unistd.h>
 
 static unsigned char expected_digest[32];
-const unsigned char *kpgo_linked_catalog(void) { return expected_digest; }
 
 bool keel_rt_on_flush(keel_shutdown_fn fn, void *ctx) { (void)fn; (void)ctx; return true; }
 void keel_perf_counters_reset(void) {}
@@ -53,7 +52,7 @@ int main(void) {
     assert(flags == KPGO_OVERFLOW && hist[0] == UINT64_MAX);
     unsigned char catalog[160] = "KPGO";
     kpgo_mapping m = {0};
-    kpgo_config cfg = {"sample", catalog, sizeof catalog, 4, 3, 1, NULL, 0, 256, 0};
+    kpgo_config cfg = {"sample", catalog, sizeof catalog, 4, 3, 1, NULL, 0, 256, 0, false};
     kpgo_increment(kpgo_tls, 0);
     hist[0] = UINT64_MAX;
     flags = 0;
@@ -65,9 +64,14 @@ int main(void) {
 #endif
     assert(!kpgo_open(&m, &cfg));
     cfg.limit_bytes = 0;
-    expected_digest[0] = 1;
     assert(!kpgo_open(&m, &cfg) && !m.header);
-    expected_digest[0] = 0;
+    kpgo_require_catalog(expected_digest);
+    cfg.application_only = true;
+    assert(!kpgo_open(&m, &cfg) && !m.header);
+    cfg.application_only = false;
+    catalog[80] = 1;
+    assert(!kpgo_open(&m, &cfg) && !m.header);
+    catalog[80] = 0;
     assert(kpgo_open(&m, &cfg));
     struct stat st;
     assert(!stat(m.path, &st) && !(st.st_mode & 077) && st.st_size == m.header->bytes);
