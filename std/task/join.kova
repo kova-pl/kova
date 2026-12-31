@@ -53,10 +53,13 @@ const FRAME_CANCEL_OFF: i64 = 24
 //   0..192:   keel_cancel_state_t (native size is 176 bytes; padded to 192)
 //   192..200: parent_sub: i64 (keel_cancel_subscription_t*, or 0)
 //   200..208: parent_owner: i64 (retained keel_cancel_owner_t*, or 0)
+//   208..216: attached: u64 (atomic once-guard preventing double-attachment)
 // ============================================================================
+const CS_DEADLINE_OFF: i64 = 8
 const OC_PARENT_SUB_OFF: i64 = 192
 const OC_PARENT_OWNER_OFF: i64 = 200
-const OC_SIZE: i64 = 208
+const OC_ATTACHED_OFF: i64 = 208
+const OC_SIZE: i64 = 216
 
 @no_suspend
 fn oc_new(deadline_ns: i64) -> i64 {
@@ -69,15 +72,30 @@ fn oc_new(deadline_ns: i64) -> i64 {
         ptr_store[i64](oc + OC_PARENT_SUB_OFF, 0, 0)
         ptr_store[i64](oc + OC_PARENT_OWNER_OFF, 0, 0)
     }
+    atomic_store_u64(builtin.lossy_to[usize](oc + OC_ATTACHED_OFF), 0, .Relaxed)
     return oc
 }
 
-// Subscribes `oc` to receive cancellation from `parent_cancel` (if non-zero),
+// Subscribes `oc` ONCE to receive cancellation from `parent_cancel` (if
+// non-zero), inheriting the tighter nonzero deadline at CS_DEADLINE_OFF and
 // retaining `parent_cancel`'s owner so `parent_cancel` cannot be freed before
-// `oc_destroy` unsubscribes. Also inherits `parent_cancel`'s deadline.
+// `oc_destroy` unsubscribes.
 @no_suspend
 fn oc_attach_parent(oc: i64, parent_cancel: i64) -> void {
     if oc == 0 || parent_cancel == 0 { return }
+    let attached_addr = builtin.lossy_to[usize](oc + OC_ATTACHED_OFF)
+    let mut observed: u64 = 0
+    let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
+    if !atomic_cmpxchg_u64_raw(attached_addr, 0, 1, out) {
+        return
+    }
+    // Inherit tighter nonzero deadline before checking parent_owner so
+    // stack-borrowed parents also preserve deadline visibility and wakeups.
+    let parent_dl = unsafe { ptr_load[i64](parent_cancel + CS_DEADLINE_OFF, 0) }
+    let cur_dl = unsafe { ptr_load[i64](oc + CS_DEADLINE_OFF, 0) }
+    if parent_dl > 0 && (cur_dl <= 0 || parent_dl < cur_dl) {
+        unsafe { ptr_store[i64](oc + CS_DEADLINE_OFF, 0, parent_dl) }
+    }
     let parent_owner = unsafe { keel_cancel_owner_retain(ptr.from_addr[*const void](builtin.lossy_to[usize](parent_cancel))) }
     if parent_owner == 0 {
         // Parent token has no heap owner (stack-borrowed); check immediate state.
@@ -114,6 +132,20 @@ fn oc_destroy(oc: i64) -> void {
     __free_state(oc)
 }
 
+// Swaps `frame->cancel_state` with `oc` WITHOUT mutating `oc`. Required for
+// shared `OwnedCancel` instances (`Supervisor` and `JoinSet`) so concurrent
+// children never race on or overwrite `(parent_sub, parent_owner)` (R3 P0).
+@no_suspend
+fn oc_install_frame_only(oc: i64) -> i64 {
+    let frame = unsafe { keel_current_frame() }
+    if frame == 0 { return 0 }
+    let prev = unsafe { ptr_load[i64](frame + FRAME_CANCEL_OFF, 0) }
+    unsafe { ptr_store[i64](frame + FRAME_CANCEL_OFF, 0, oc) }
+    return prev
+}
+
+// For 1:1 handles (`JoinHandle` / `ScopedJoinHandle`) only: attaches `prev`
+// once (inheriting deadline & cancellation) and installs `oc` on the frame.
 @no_suspend
 fn oc_install_frame(oc: i64) -> i64 {
     let frame = unsafe { keel_current_frame() }
@@ -805,8 +837,8 @@ impl TaskScope {
             tr_run_scoped_body[T](cell, move body)
         }
         scope_spawn_always_set(true)
+        defer scope_spawn_always_set(false)
         let spawned = self.spawn(move job)
-        scope_spawn_always_set(false)
         match spawned {
             Ok(_) => {
                 return Ok(ScopedJoinHandle[T] { cell: cell })

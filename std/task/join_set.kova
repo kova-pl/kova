@@ -33,10 +33,13 @@ const JSG_CANCELED_OFF: i64 = 24
 const JSG_SIZE: i64 = 32
 
 @no_suspend
-fn jsg_new() -> i64 {
+fn jsg_new(parent_cancel: i64) -> i64 {
     let gen = __alloc_state(JSG_SIZE)
     assert_msg(gen != 0, "cannot allocate JoinSet cancel generation")
     let oc = oc_new(0)
+    if parent_cancel != 0 {
+        oc_attach_parent(oc, parent_cancel)
+    }
     unsafe {
         ptr_store[i64](gen + JSG_NEXT_OFF, 0, 0)
         ptr_store[i64](gen + JSG_OC_OFF, 0, oc)
@@ -335,7 +338,7 @@ fn js_run_member[T: Send](ctrl: i64, gen: i64, node: i64, move body: send once f
         js_ctrl_release(ctrl)
         return
     }
-    let prev_cancel = oc_install_frame(oc)
+    let prev_cancel = oc_install_frame_only(oc)
     if (atomic_load_u64(builtin.lossy_to[usize](node + JSN_STATE_OFF), .Acquire) & JSN_CANCEL_REQ) != 0
         || atomic_load_u64(builtin.lossy_to[usize](gen + JSG_CANCELED_OFF), .Acquire) != 0
         || is_cancelled() {
@@ -491,27 +494,53 @@ impl[T: Send] JoinSet[T] {
 
         let node = jsn_new[T](ctrl)
         let mut gen: i64 = 0
-
-        let source = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](ctrl)) }
-        let flags = unsafe { ptr_load[u64](ctrl + JS_FLAGS_OFF, 0) }
-        if (flags & JS_CLOSING) != 0 {
+        while gen == 0 {
+            let source = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](ctrl)) }
+            let flags = unsafe { ptr_load[u64](ctrl + JS_FLAGS_OFF, 0) }
+            if (flags & JS_CLOSING) != 0 {
+                unsafe { keel_sync_resource_unlock(source) }
+                __free_state(node)
+                return Err(SpawnErr.ShuttingDown)
+            }
+            let existing = unsafe { ptr_load[i64](ctrl + JS_CUR_GEN_OFF, 0) }
+            if existing != 0 {
+                gen = existing
+                jsg_retain(gen)
+                js_list_push_tail_locked(ctrl + JS_ACTIVE_HEAD_OFF, ctrl + JS_ACTIVE_TAIL_OFF, node)
+                let act = unsafe { ptr_load[i64](ctrl + JS_ACTIVE_COUNT_OFF, 0) } + 1
+                unsafe { ptr_store[i64](ctrl + JS_ACTIVE_COUNT_OFF, 0, act) }
+                js_ctrl_retain(ctrl)
+                unsafe { keel_sync_resource_unlock(source) }
+                break
+            }
             unsafe { keel_sync_resource_unlock(source) }
-            __free_state(node)
-            return Err(SpawnErr.ShuttingDown)
+
+            // Attach parent cancel strictly outside keel_sync_resource_lock (G5).
+            let ambient = unsafe { builtin.lossy_to[i64](builtin.addr(keel_task_ambient_cancel())) }
+            let fresh_gen = jsg_new(ambient)
+            let s2 = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](ctrl)) }
+            let flags2 = unsafe { ptr_load[u64](ctrl + JS_FLAGS_OFF, 0) }
+            if (flags2 & JS_CLOSING) != 0 {
+                unsafe { keel_sync_resource_unlock(s2) }
+                jsg_release(fresh_gen)
+                __free_state(node)
+                return Err(SpawnErr.ShuttingDown)
+            }
+            let cur2 = unsafe { ptr_load[i64](ctrl + JS_CUR_GEN_OFF, 0) }
+            if cur2 == 0 {
+                unsafe { ptr_store[i64](ctrl + JS_CUR_GEN_OFF, 0, fresh_gen) }
+                gen = fresh_gen
+                jsg_retain(gen)
+                js_list_push_tail_locked(ctrl + JS_ACTIVE_HEAD_OFF, ctrl + JS_ACTIVE_TAIL_OFF, node)
+                let act = unsafe { ptr_load[i64](ctrl + JS_ACTIVE_COUNT_OFF, 0) } + 1
+                unsafe { ptr_store[i64](ctrl + JS_ACTIVE_COUNT_OFF, 0, act) }
+                js_ctrl_retain(ctrl)
+                unsafe { keel_sync_resource_unlock(s2) }
+                break
+            }
+            unsafe { keel_sync_resource_unlock(s2) }
+            jsg_release(fresh_gen)
         }
-        let existing = unsafe { ptr_load[i64](ctrl + JS_CUR_GEN_OFF, 0) }
-        if existing != 0 {
-            gen = existing
-        } else {
-            gen = jsg_new()
-            unsafe { ptr_store[i64](ctrl + JS_CUR_GEN_OFF, 0, gen) }
-        }
-        jsg_retain(gen)
-        js_list_push_tail_locked(ctrl + JS_ACTIVE_HEAD_OFF, ctrl + JS_ACTIVE_TAIL_OFF, node)
-        let act = unsafe { ptr_load[i64](ctrl + JS_ACTIVE_COUNT_OFF, 0) } + 1
-        unsafe { ptr_store[i64](ctrl + JS_ACTIVE_COUNT_OFF, 0, act) }
-        js_ctrl_retain(ctrl)
-        unsafe { keel_sync_resource_unlock(source) }
 
         let job: send once fn() -> void = move || {
             js_run_member[T](ctrl, gen, node, move body)

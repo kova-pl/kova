@@ -12,8 +12,8 @@ import std.task.{
     AdoptErr, JoinErr, JoinHandle, JoinSet, JoinSetPoll, Race2, RaceErr,
     RestartConfig, RestartPolicy, ScopedJoinHandle, SpawnErr, Supervisor,
     SupervisorPolicy, SupervisorReport, TaskMgr, TaskScope, WaitErr,
-    cancel_current, is_canceled, monotonic_now_ns, race, race_first, race_ok,
-    with_cancel_shield,
+    cancel_current, deadline, is_canceled, monotonic_now_ns, race, race_first,
+    race_ok, with_cancel_shield,
 }
 import std.time.{Deadline, Duration}
 
@@ -867,4 +867,76 @@ fn test_r2_failfast_drain_ring_overflow_and_xthread_drop() {
     assert(worker_done.recv().is_ok())
     assert(sat.join(Deadline.after(Duration.from_ms(2000))))
     sat.destroy()
+}
+
+@test("R3: shared OwnedCancel (Supervisor & JoinSet) zero UAF on parent cancel after drain")
+fn test_r3_shared_oc_no_uaf_and_deadline_inheritance() {
+    let mgr = TaskMgr.isolated(4, 32)
+    defer mgr.destroy()
+
+    // 1. Supervisor (3 children) & JoinSet (4 children) created INSIDE a
+    //    TaskScope, drained & freed, THEN parent_scope.cancel() fires.
+    //    Under --sanitize=mem this traps immediately on any orphaned sub UAF.
+    let parent_scope = TaskScope.new(mgr, Deadline.none())
+    let p_handle = parent_scope.handle()
+    let child_done = Channel[i64].new(4)
+    defer child_done.destroy()
+    assert(parent_scope.spawn(move || {
+        // Supervisor with multiple concurrent children sharing ctrl.oc
+        let sup = Supervisor.new(mgr, SupervisorPolicy.IsolateFailures) catch { return }
+        let mut i: i64 = 0
+        while i < 3 {
+            let _ = sup.spawn(move || { spin_ms(2) })
+            i += 1
+        }
+        let rep = sup.drain()
+        assert_eq(rep.completed, 3)
+
+        // JoinSet with multiple concurrent children sharing cur_gen.oc
+        let js = JoinSet[i64].new(mgr)
+        let mut j: i64 = 0
+        while j < 4 {
+            let v = j
+            let _ = js.spawn(move || { spin_ms(2); return v })
+            j += 1
+        }
+        let results = js.join_all()
+        assert_eq(results.len(), 4)
+
+        let _ = child_done.send(1)
+        // Park briefly until parent cancels after both Supervisor & JoinSet freed oc.
+        let wait_ch = Channel[i64].new(1)
+        defer wait_ch.destroy()
+        let _ = wait_ch.recv()
+    }).is_ok())
+    assert(child_done.recv().is_ok())
+    p_handle.cancel()
+    let _ = parent_scope.join()
+    parent_scope.destroy()
+
+    // 2. Enclosing TaskScope deadline MUST propagate through OwnedCancel to
+    //    ScopedJoinHandle (both std.task.deadline() visibility AND waking a
+    //    parked Channel.recv() when the scope deadline expires).
+    let dl_scope = TaskScope.new(mgr, Deadline.after(Duration.from_ms(25)))
+    let gate = Channel[i64].new(1)
+    defer gate.destroy()
+    let saw_deadline = Channel[i64].new(1)
+    defer saw_deadline.destroy()
+    let h = dl_scope.spawn_handle(move || {
+        let dl_ok = match deadline() {
+            Some(d) => d.as_ns() > 0,
+            None => false,
+        }
+        let _ = saw_deadline.send(if dl_ok { 1 } else { 0 })
+        let r = gate.recv()
+        return if r.is_err() { 1 } else { 0 }
+    }) catch { assert_msg(false, "dl_scope spawn_handle"); return }
+    assert_eq(saw_deadline.recv() catch { -1 }, 1)
+    match h.join() {
+        Ok(v) => assert_eq(v, 1),
+        Err(JoinErr.Canceled) => {},
+        _ => assert_msg(false, "expected deadline wakeup on parked scoped handle"),
+    }
+    let _ = dl_scope.join()
+    dl_scope.destroy()
 }
