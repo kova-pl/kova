@@ -298,7 +298,18 @@ int32_t keel_reactor_wait_fd_async(void* reactor, int64_t fd, uint32_t events, v
                                    void** out_handle);
 bool keel_reactor_wait_fd_poll(void* handle, int32_t* out_status);
 void keel_reactor_wait_fd_release(void* handle);
+
+/* Unbounded cancellation-only stackless sleep initializer (KOV-2183A). */
+keel_coro_frame_hdr_t* keel_sl_sleep_forever_init(keel_task_ctx_t* ctx, int32_t* out);
 #endif
+
+/* Status code for targets without host timer support (outside KEEL_IO_* 0..15). */
+#define KEEL_SLEEP_UNSUPPORTED 16
+
+/* Synchronous task sleep entry points (additive KOV-2183A ABI).
+ * Lowered in stackless contexts via keel_sl_sleep_init / keel_sl_sleep_forever_init. */
+int32_t keel_task_sleep_ns(int64_t ns);
+int32_t keel_task_sleep_forever(void);
 
 /* Switched-resume stepping helpers. step returns non-zero while the coroutine
  * is still suspended; destroy runs the coroutine cleanup/free path. */

@@ -5,10 +5,13 @@ package std.time
 import duration
 import zoned
 import std.contracts.sim_caps.{active_clock}
+import std.internal.task.{is_cancelled}
 import std.time.civil.{Timestamp}
 
 import std.internal.rt.{keel_monotonic_now_ns}
 extern "C" fn keel_wall_now_ns() -> i64
+extern "C" fn keel_task_sleep_ns(ns: i64) -> i32
+extern "C" fn keel_task_sleep_forever() -> i32
 
 @no_alloc
 @no_suspend
@@ -184,4 +187,69 @@ impl Instant {
     pub fn remaining_until(self, deadline: Instant) -> Duration {
         return deadline.saturating_duration_since(self)
     }
+}
+
+/// Errors returned by `std.time.sleep` and `std.time.sleep_until`.
+@derive(PartialEq, Eq)
+pub enum SleepErr {
+    Canceled,
+    Unsupported,
+    Other,
+}
+
+fn map_sleep_status(status: i32) -> Result[void, SleepErr] {
+    return match status {
+        0 => Ok(void),
+        4 => Err(SleepErr.Canceled),
+        16 => Err(SleepErr.Unsupported),
+        _ => Err(SleepErr.Other),
+    }
+}
+
+/// Suspends the current execution context for at least `duration`.
+///
+/// Cancellation already observable takes precedence and returns `Err(SleepErr.Canceled)`.
+/// Zero or negative durations return `Ok(void)` immediately without yielding.
+/// Under a simulation clock capability (`with (clock: ...)`), non-zero waits fail
+/// closed with `Err(SleepErr.Unsupported)` until deterministic timer waiter
+/// registration is provided, never entering the real timer wheel or OS sleep.
+pub fn sleep(duration: Duration) -> Result[void, SleepErr] {
+    let cap = active_clock()
+    if is_cancelled() { return Err(SleepErr.Canceled) }
+    let ns = duration.as_ns()
+    if ns <= 0 { return Ok(void) }
+    if cap.is_sim() { return Err(SleepErr.Unsupported) }
+    return map_sleep_status(unsafe { keel_task_sleep_ns(ns) })
+}
+
+/// Suspends the current execution context until the absolute monotonic `limit`.
+///
+/// Cancellation already observable takes precedence and returns `Err(SleepErr.Canceled)`.
+/// Already-expired deadlines return `Ok(void)` immediately without yielding.
+/// `Deadline.none()` performs an unbounded, cancellation-only wait.
+/// Under a simulation clock capability (`with (clock: ...)`), unexpired or unbounded
+/// waits fail closed with `Err(SleepErr.Unsupported)` without touching real time.
+pub fn sleep_until(limit: Deadline) -> Result[void, SleepErr] {
+    let cap = active_clock()
+    if is_cancelled() { return Err(SleepErr.Canceled) }
+    let target = limit.as_ns()
+    if target == 0 {
+        if cap.is_sim() { return Err(SleepErr.Unsupported) }
+        return map_sleep_status(unsafe { keel_task_sleep_forever() })
+    }
+    if cap.is_sim() {
+        if cap.now_mono_ns() >= target { return Ok(void) }
+        return Err(SleepErr.Unsupported)
+    }
+    while true {
+        if is_cancelled() { return Err(SleepErr.Canceled) }
+        let now = unsafe { keel_monotonic_now_ns() }
+        if now >= target { return Ok(void) }
+        let delta = builtin.bitcast[u64](target).wrapping_sub(builtin.bitcast[u64](now))
+        let max_i64: u64 = 9223372036854775807
+        let remaining = if delta > max_i64 { 9223372036854775807 } else { builtin.lossy_to[i64](delta) }
+        let st = unsafe { keel_task_sleep_ns(remaining) }
+        if st != 0 { return map_sleep_status(st) }
+    }
+    return Ok(void)
 }
