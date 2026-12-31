@@ -44,11 +44,14 @@ class FhM4VerifyRegressions(unittest.TestCase):
         self.assertIn("[PROVED] char_distinct::ensures_1 ", report)
         self.assertIn("[PROVED] char_order::ensures_1 ", report)
         self.assertIn("[PROVED] char_param_unicode_scalar::ensures_1 ", report)
+        self.assertIn("[PROVED] char_array_unicode_scalar::ensures_1 ", report)
+        self.assertIn("[PROVED] char_slice_unicode_scalar::ensures_1 ", report)
         self.assertCountEqual(
             re.findall(r"\[FAILED\] (\S+)", report),
             [
                 "char_eq_false::ensures_1",
                 "char_param_must_allow_above_surrogate::ensures_1",
+                "char_slice_must_allow_above_surrogate::ensures_1",
             ],
             report,
         )
@@ -131,21 +134,33 @@ class FhM4VerifyRegressions(unittest.TestCase):
             self.assertFalse(replay.get("model_divergence"), row)
 
     def test_m4_bug5_shift_oor_suppress(self):
-        rc, report, _ = self.verify("shift_oor_suppress")
+        rc, report, scripts = self.verify("shift_oor_suppress")
         self.assertNotEqual(rc, 0, report)
         self.assertNotRegex(report, r"\[(TIMEOUT|UNKNOWN|UNSUPPORTED|NOT_CHECKED)\]")
         self.assertIn("[PROVED] shift_valid_control::ensures_1 ", report)
         self.assertIn("[PROVED] shift_quantified_mixed_width::ensures_1 ", report)
+        self.assertIn("[PROVED] shift_quantified_suppress_independent::ensures_1 ", report)
+        indep_scripts = [s for name, s in scripts.items() if "shift_quantified_suppress_independent" in name]
+        self.assertTrue(indep_scripts, scripts.keys())
+        uf_names = set(re.findall(r"\(declare-fun (shift_oor_uf_\d+)\b", "\n".join(indep_scripts)))
+        self.assertGreaterEqual(len(uf_names), 2, indep_scripts)
         failed = re.findall(r"\[FAILED\] (\S+)", report)
-        self.assertIn("shift_oor_runtime::shift_bounds_1", failed, report)
-        self.assertIn("shift_oor_in_loop_inv::wd_shift_bounds_1", failed, report)
-        self.assertIn("shift_unsigned_suppress_no_ub_proof::ensures_1", failed, report)
+        self.assertCountEqual(
+            failed,
+            [
+                "shift_oor_runtime::shift_bounds_1",
+                "shift_oor_in_loop_inv::wd_shift_bounds_1",
+                "shift_unsigned_suppress_no_ub_proof::ensures_1",
+            ],
+            report,
+        )
 
     def test_m4_bug7_old_after_rec(self):
         rc, report, _ = self.verify("old_after_rec")
         self.assertNotEqual(rc, 0, report)
         self.assertNotRegex(report, r"\[(TIMEOUT|UNKNOWN|UNSUPPORTED|NOT_CHECKED)\]")
         self.assertIn("[PROVED] rec_preserves_old::ensures_1 ", report)
+        self.assertIn("[PROVED] rec_guarded_old_div::ensures_1 ", report)
         self.assertIn("[FAILED] rec_old_mismatch::ensures_1 ", report)
 
     def test_m4_bug8_dead_match_and_inclusive_for(self):
