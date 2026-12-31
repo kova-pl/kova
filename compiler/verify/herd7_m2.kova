@@ -2416,76 +2416,189 @@ fn emit_event_lisa(ev: AtomicEvent, locs: []LocationDecl) -> String {
     }
 }
 
-fn arm_addr_reg(locs: []LocationDecl, loc_id: Option[i64]) -> String {
-    match loc_id {
-        Option.Some(lid) => {
-            let idx = find_loc_idx(locs, lid)
-            if idx >= 0 { return "X" + fmt_i64(10 + idx) }
-            return "X10"
-        }
-        Option.None => { return "X10" }
+fn arm_reg_prefix(w: BitWidth) -> String {
+    match w {
+        BitWidth.B64 => { return "X" }
+        _ => { return "W" }
     }
 }
 
-fn arm_value_to_reg(expr: ValueExpr, scratch: String, mut lines: Vec[String]) -> String {
+fn arm_width_suffix(w: BitWidth) -> String {
+    match w {
+        BitWidth.B8 => { return "B" }
+        BitWidth.B16 => { return "H" }
+        _ => { return "" }
+    }
+}
+
+fn arm_lookup_phys(reg_logical: []i64, reg_phys: []i64, logical_id: i64) -> i64 {
+    let mut i = 0
+    while i < reg_logical.len() {
+        if reg_logical[i] == logical_id { return reg_phys[i] }
+        i += 1
+    }
+    return -1
+}
+
+fn arm_alloc_addr_reg(loc_idx: i64) -> Result[i64, String] {
+    if loc_idx < 0 || loc_idx >= 27 {
+        return Err("AArch64 address register exhaustion for location index " + fmt_i64(loc_idx))
+    }
+    // Allocate top-down from 28, skipping scratch registers 16 and 17.
+    let mut r = 28 - loc_idx
+    if r <= 17 { r -= 2 }
+    if r < 0 {
+        return Err("AArch64 address register exhaustion")
+    }
+    return Ok(r)
+}
+
+fn arm_alloc_result_reg(
+    mut next_res: i64,
+    num_locs: i64,
+) -> Result[i64, String] {
+    while next_res == 16 || next_res == 17 { next_res += 1 }
+    // Verify no collision with any top-down allocated location address register.
+    let mut li = 0
+    while li < num_locs {
+        let ar = arm_alloc_addr_reg(li)?
+        if next_res == ar {
+            return Err("AArch64 physical register exhaustion: result collides with address register X" + fmt_i64(ar))
+        }
+        li += 1
+    }
+    if next_res > 28 {
+        return Err("AArch64 physical register exhaustion (max 27 allocatable GP registers)")
+    }
+    return Ok(next_res)
+}
+
+fn arm_value_to_reg(
+    expr: ValueExpr,
+    w: BitWidth,
+    scratch: String,
+    reg_logical: []i64,
+    reg_phys: []i64,
+    mut lines: Vec[String],
+) -> Result[String, String] {
+    let pfx = arm_reg_prefix(w)
     match expr {
         ValueExpr.None => {
             lines.push("MOV " + scratch + ",#0")
-            return scratch
+            return Ok(scratch)
         }
         ValueExpr.Const(c) => {
-            lines.push("MOV " + scratch + ",#" + fmt_i64(c))
-            return scratch
+            lines.push("MOV " + scratch + ",#" + fmt_i64(mask_for_width(c, w)))
+            return Ok(scratch)
         }
         ValueExpr.FromReg(r) => {
-            return "W" + fmt_i64(r)
+            let pr = arm_lookup_phys(reg_logical, reg_phys, r)
+            if pr < 0 {
+                return Err("AArch64 emitter references unmapped logical register r" + fmt_i64(r))
+            }
+            return Ok(pfx + fmt_i64(pr))
         }
         ValueExpr.RegAddConst(r, c) => {
-            lines.push("ADD " + scratch + ",W" + fmt_i64(r) + ",#" + fmt_i64(c))
-            return scratch
+            let pr = arm_lookup_phys(reg_logical, reg_phys, r)
+            if pr < 0 {
+                return Err("AArch64 emitter references unmapped logical register r" + fmt_i64(r))
+            }
+            lines.push("ADD " + scratch + "," + pfx + fmt_i64(pr) + ",#" + fmt_i64(c))
+            return Ok(scratch)
         }
         ValueExpr.RegXorSelf(r) => {
-            lines.push("EOR " + scratch + ",W" + fmt_i64(r) + ",W" + fmt_i64(r))
-            return scratch
+            let pr = arm_lookup_phys(reg_logical, reg_phys, r)
+            if pr < 0 {
+                return Err("AArch64 emitter references unmapped logical register r" + fmt_i64(r))
+            }
+            lines.push("EOR " + scratch + "," + pfx + fmt_i64(pr) + "," + pfx + fmt_i64(pr))
+            return Ok(scratch)
         }
     }
 }
 
-fn emit_event_aarch64_lines(ev: AtomicEvent, locs: []LocationDecl, mut lines: Vec[String]) {
-    let addr = arm_addr_reg(locs, ev.location)
+fn emit_event_aarch64_lines(
+    ev: AtomicEvent,
+    locs: []LocationDecl,
+    reg_logical: []i64,
+    reg_phys: []i64,
+    mut lines: Vec[String],
+) -> Result[void, String] {
+    let mut loc_idx: i64 = 0
+    match ev.location {
+        Option.Some(lid) => {
+            let fi = find_loc_idx(locs, lid)
+            if fi >= 0 { loc_idx = fi }
+        }
+        Option.None => {}
+    }
+    let addr_num = arm_alloc_addr_reg(loc_idx)?
+    let addr = "X" + fmt_i64(addr_num)
+    let pfx = arm_reg_prefix(ev.width)
+    let suf = arm_width_suffix(ev.width)
+    let scratch = pfx + "16"
+
     match ev.operation {
         AtomicOp.Load => {
-            let mut r = "W0"
-            match ev.result { Option.Some(rid) => { r = "W" + fmt_i64(rid) } Option.None => {} }
-            let op = if is_acquire_order(ev.ordering) { "LDAR" } else { "LDR" }
+            let mut r = pfx + "0"
+            match ev.result {
+                Option.Some(rid) => {
+                    let pr = arm_lookup_phys(reg_logical, reg_phys, rid)
+                    if pr < 0 { return Err("AArch64 load result unmapped: r" + fmt_i64(rid)) }
+                    r = pfx + fmt_i64(pr)
+                }
+                Option.None => {}
+            }
+            let op = (if is_acquire_order(ev.ordering) { "LDAR" } else { "LDR" }) + suf
             lines.push(op + " " + r + ",[" + addr + "]")
         }
         AtomicOp.Store => {
-            let op = if is_release_order(ev.ordering) { "STLR" } else { "STR" }
-            let vreg = arm_value_to_reg(ev.value, "W9", mut lines)
+            let op = (if is_release_order(ev.ordering) { "STLR" } else { "STR" }) + suf
+            let vreg = arm_value_to_reg(ev.value, ev.width, scratch, reg_logical, reg_phys, mut lines)?
             lines.push(op + " " + vreg + ",[" + addr + "]")
         }
         AtomicOp.Exchange => {
-            let mut r = "W0"
-            match ev.result { Option.Some(rid) => { r = "W" + fmt_i64(rid) } Option.None => {} }
-            let vreg = arm_value_to_reg(ev.value, "W9", mut lines)
-            lines.push("SWPAL " + vreg + "," + r + ",[" + addr + "]")
+            let mut r = pfx + "0"
+            match ev.result {
+                Option.Some(rid) => {
+                    let pr = arm_lookup_phys(reg_logical, reg_phys, rid)
+                    if pr < 0 { return Err("AArch64 exchange result unmapped: r" + fmt_i64(rid)) }
+                    r = pfx + fmt_i64(pr)
+                }
+                Option.None => {}
+            }
+            let vreg = arm_value_to_reg(ev.value, ev.width, scratch, reg_logical, reg_phys, mut lines)?
+            lines.push("SWPAL" + suf + " " + vreg + "," + r + ",[" + addr + "]")
         }
         AtomicOp.FetchAdd => {
-            let mut r = "W0"
-            match ev.result { Option.Some(rid) => { r = "W" + fmt_i64(rid) } Option.None => {} }
-            let vreg = arm_value_to_reg(ev.value, "W9", mut lines)
-            lines.push("LDADDAL " + vreg + "," + r + ",[" + addr + "]")
+            let mut r = pfx + "0"
+            match ev.result {
+                Option.Some(rid) => {
+                    let pr = arm_lookup_phys(reg_logical, reg_phys, rid)
+                    if pr < 0 { return Err("AArch64 fetch_add result unmapped: r" + fmt_i64(rid)) }
+                    r = pfx + fmt_i64(pr)
+                }
+                Option.None => {}
+            }
+            let vreg = arm_value_to_reg(ev.value, ev.width, scratch, reg_logical, reg_phys, mut lines)?
+            lines.push("LDADDAL" + suf + " " + vreg + "," + r + ",[" + addr + "]")
         }
         AtomicOp.CompareExchange => {
-            let mut r = "W0"
-            match ev.result { Option.Some(rid) => { r = "W" + fmt_i64(rid) } Option.None => {} }
-            let ereg = arm_value_to_reg(ev.expected, r, mut lines)
+            let mut r = pfx + "0"
+            match ev.result {
+                Option.Some(rid) => {
+                    let pr = arm_lookup_phys(reg_logical, reg_phys, rid)
+                    if pr < 0 { return Err("AArch64 cas result unmapped: r" + fmt_i64(rid)) }
+                    r = pfx + fmt_i64(pr)
+                }
+                Option.None => {}
+            }
+            let ereg = arm_value_to_reg(ev.expected, ev.width, r, reg_logical, reg_phys, mut lines)?
             if ereg != r {
                 lines.push("MOV " + r + "," + ereg)
             }
-            let vreg = arm_value_to_reg(ev.value, "W9", mut lines)
-            lines.push("CASAL " + r + "," + vreg + ",[" + addr + "]")
+            let vreg = arm_value_to_reg(ev.value, ev.width, scratch, reg_logical, reg_phys, mut lines)?
+            lines.push("CASAL" + suf + " " + r + "," + vreg + ",[" + addr + "]")
         }
         AtomicOp.Fence => {
             match ev.fence_kind {
@@ -2496,6 +2609,7 @@ fn emit_event_aarch64_lines(ev: AtomicEvent, locs: []LocationDecl, mut lines: Ve
             }
         }
     }
+    return Ok(void)
 }
 
 fn emit_event_x86(ev: AtomicEvent, locs: []LocationDecl) -> String {
@@ -2526,8 +2640,11 @@ fn emit_event_x86(ev: AtomicEvent, locs: []LocationDecl) -> String {
     }
 }
 
-/// Emit deterministic canonical Herd7-compatible `.litmus` text.
-pub fn emit_litmus(prog: LitmusProgram, model: ModelId) -> String {
+/// Checked canonical Herd7-compatible `.litmus` emitter.
+/// Allocates disjoint physical registers per thread for AArch64 (addresses top-down
+/// from X28, scratch X16/X17, results bottom-up from W0/X0) and fails closed on
+/// register exhaustion.
+pub fn emit_litmus_checked(prog: LitmusProgram, model: ModelId) -> Result[String, String] {
     let mut b = Buf.new()
     defer b.drop()
     match model {
@@ -2548,20 +2665,45 @@ pub fn emit_litmus(prog: LitmusProgram, model: ModelId) -> String {
         b.append(";\n")
         li += 1
     }
+
+    // Pre-allocate disjoint physical registers per thread for AArch64.
+    let mut all_log_ids = Vec[i64].new()
+    let mut all_phys_ids = Vec[i64].new()
+    let mut all_owner_tids = Vec[i64].new()
     match model {
         ModelId.ARM64_v8_v1 => {
+            if locs.len() > 27 {
+                return Err("AArch64 address register exhaustion (max 27 locations)")
+            }
             let mut ti_init = 0
             while ti_init < threads.len() {
                 li = 0
                 while li < locs.len() {
+                    let ar = arm_alloc_addr_reg(li)?
                     b.append("  ")
                     b.append(fmt_i64(ti_init))
                     b.append(":X")
-                    b.append(fmt_i64(10 + li))
+                    b.append(fmt_i64(ar))
                     b.append(" = ")
                     b.append(locs[li].name)
                     b.append(";\n")
                     li += 1
+                }
+                let mut next_res: i64 = 0
+                let evs_i = threads[ti_init].events.as_slice()
+                let mut ei_i = 0
+                while ei_i < evs_i.len() {
+                    match evs_i[ei_i].result {
+                        Option.Some(rid) => {
+                            let pr = arm_alloc_result_reg(next_res, locs.len())?
+                            all_log_ids.push(rid)
+                            all_phys_ids.push(pr)
+                            all_owner_tids.push(ti_init)
+                            next_res = pr + 1
+                        }
+                        Option.None => {}
+                    }
+                    ei_i += 1
                 }
                 ti_init += 1
             }
@@ -2582,7 +2724,9 @@ pub fn emit_litmus(prog: LitmusProgram, model: ModelId) -> String {
         while ei < evs.len() {
             match model {
                 ModelId.KovaSourceC11_v1 => { lines.push(emit_event_lisa(evs[ei], locs)) }
-                ModelId.ARM64_v8_v1 => { emit_event_aarch64_lines(evs[ei], locs, mut lines) }
+                ModelId.ARM64_v8_v1 => {
+                    emit_event_aarch64_lines(evs[ei], locs, all_log_ids.as_slice(), all_phys_ids.as_slice(), mut lines)?
+                }
                 ModelId.X86_TSO_v1 => { lines.push(emit_event_x86(evs[ei], locs)) }
             }
             ei += 1
@@ -2620,31 +2764,21 @@ pub fn emit_litmus(prog: LitmusProgram, model: ModelId) -> String {
         if ci > 0 { b.append(" /\\ ") }
         match model {
             ModelId.ARM64_v8_v1 => {
-                // Architecture-qualified register name: `<thread_idx>:X<reg_id>=<val>`.
-                let mut owner_tid: i64 = 0
-                let mut found_owner = false
-                let mut tk = 0
-                while tk < threads.len() && !found_owner {
-                    let evs_k = threads[tk].events.as_slice()
-                    let mut ek = 0
-                    while ek < evs_k.len() {
-                        match evs_k[ek].result {
-                            Option.Some(rid) => {
-                                if rid == checks[ci].reg_id {
-                                    owner_tid = tk
-                                    found_owner = true
-                                    break
-                                }
-                            }
-                            Option.None => {}
-                        }
-                        ek += 1
+                let mut found_idx: i64 = -1
+                let mut k = 0
+                while k < all_log_ids.len() {
+                    if all_log_ids.as_slice()[k] == checks[ci].reg_id {
+                        found_idx = k
+                        break
                     }
-                    tk += 1
+                    k += 1
                 }
-                b.append(fmt_i64(owner_tid))
+                if found_idx < 0 {
+                    return Err("AArch64 observation references unmapped logical register r" + fmt_i64(checks[ci].reg_id))
+                }
+                b.append(fmt_i64(all_owner_tids.as_slice()[found_idx]))
                 b.append(":X")
-                b.append(fmt_i64(checks[ci].reg_id))
+                b.append(fmt_i64(all_phys_ids.as_slice()[found_idx]))
                 b.append("=")
                 b.append(fmt_i64(checks[ci].expected_value))
             }
@@ -2658,5 +2792,13 @@ pub fn emit_litmus(prog: LitmusProgram, model: ModelId) -> String {
         ci += 1
     }
     b.append(")\n")
-    return b.finish()
+    return Ok(b.finish())
+}
+
+/// Emit deterministic canonical Herd7-compatible `.litmus` text.
+pub fn emit_litmus(prog: LitmusProgram, model: ModelId) -> String {
+    match emit_litmus_checked(prog, model) {
+        Result.Ok(s) => { return s }
+        Result.Err(msg) => { return "// ERROR: " + msg + "\n" }
+    }
 }

@@ -22,6 +22,7 @@ import stage1.verify.herd7_m2.{
     ValueExpr,
     default_eval_bounds,
     emit_litmus,
+    emit_litmus_checked,
     empty_litmus,
     evaluate_outcomes,
     make_cas,
@@ -458,7 +459,7 @@ fn test_emit_litmus_golden() {
     assert_eq(lisa, expected_lisa)
 
     let a64 = emit_litmus(build_mp(MemoryOrder.Release, MemoryOrder.Acquire), ModelId.ARM64_v8_v1)
-    let expected_a64 = "AArch64 MP\n{\n  x = 0;\n  y = 0;\n  0:X10 = x;\n  0:X11 = y;\n  1:X10 = x;\n  1:X11 = y;\n}\nP0 | P1 ;\nMOV W9,#1 | LDAR W0,[X11] ;\nSTR W9,[X10] | LDR W1,[X10] ;\nMOV W9,#1 |  ;\nSTLR W9,[X11] |  ;\nexists (1:X0=1 /\\ 1:X1=0)\n"
+    let expected_a64 = "AArch64 MP\n{\n  x = 0;\n  y = 0;\n  0:X28 = x;\n  0:X27 = y;\n  1:X28 = x;\n  1:X27 = y;\n}\nP0 | P1 ;\nMOV W16,#1 | LDAR W0,[X27] ;\nSTR W16,[X28] | LDR W1,[X28] ;\nMOV W16,#1 |  ;\nSTLR W16,[X27] |  ;\nexists (1:X0=1 /\\ 1:X1=0)\n"
     assert_eq(a64, expected_a64)
 
     // Register-value store emits actual register operand (W0), never `#r0`.
@@ -471,7 +472,7 @@ fn test_emit_litmus_golden() {
     reg_st.threads.push(move rt)
     reg_st.observations.checks.push(ObservationCheck { reg_id: 0, expected_value: 0 })
     let a64_reg = emit_litmus(reg_st, ModelId.ARM64_v8_v1)
-    let expected_a64_reg = "AArch64 REG_STORE\n{\n  x = 0;\n  y = 0;\n  0:X10 = x;\n  0:X11 = y;\n}\nP0 ;\nLDR W0,[X10] ;\nSTLR W0,[X11] ;\nexists (0:X0=0)\n"
+    let expected_a64_reg = "AArch64 REG_STORE\n{\n  x = 0;\n  y = 0;\n  0:X28 = x;\n  0:X27 = y;\n}\nP0 ;\nLDR W0,[X28] ;\nSTLR W0,[X27] ;\nexists (0:X0=0)\n"
     assert_eq(a64_reg, expected_a64_reg)
 
     let x86 = emit_litmus(build_sb(MemoryOrder.Relaxed, MemoryOrder.Relaxed, true), ModelId.X86_TSO_v1)
@@ -1021,4 +1022,166 @@ fn test_r2_rc11_mixed_endpoint_allowed() {
     let res = evaluate_outcomes(p, ModelId.KovaSourceC11_v1, b)
     assert(is_complete(res.status))
     assert(res.observation_matched)
+}
+
+// ---------------------------------------------------------------------------
+// R3 Astra High Regression Tests (Findings #1–#8)
+// ---------------------------------------------------------------------------
+
+@test("R3 #1: escaped conditional register cannot be read in subsequent branch")
+fn test_r3_escaped_reg_in_subsequent_branch() {
+    let mut tgt = empty_target_program(TargetArch.AArch64, "ESC_SUBSEQ_BR")
+    tgt.locations.push(make_location(0, "x", BitWidth.B32, 1))
+    tgt.locations.push(make_location(1, "y", BitWidth.B32, 0))
+    let tt0 = parse_target_thread_text(
+        TargetArch.AArch64, 0, "P0",
+        "mov w1, #0\nldr w0, [x]\ncbz w0, l1\nmov w1, #1\nl1:\ncbz w0, l2\nstr w1, [y]\nl2:\n",
+    ) catch { assert(false); return }
+    tgt.threads.push(move tt0)
+    assert(is_unsupported(extract_target_to_litmus(tgt)))
+}
+
+@test("R3 #2: narrow architectural read of full-width event binding fails closed")
+fn test_r3_narrow_read_of_wide_event_rejected() {
+    // Branch on W0 after loading 64-bit X0.
+    let mut t_br = empty_target_program(TargetArch.AArch64, "NARROW_BR")
+    t_br.locations.push(make_location(0, "x", BitWidth.B64, 4294967296))
+    t_br.locations.push(make_location(1, "y", BitWidth.B32, 0))
+    let b0 = parse_target_thread_text(
+        TargetArch.AArch64, 0, "P0",
+        "ldr x0, [x]\ncbz w0, skip\nmov w9, #1\nstr w9, [y]\nskip:\n",
+    ) catch { assert(false); return }
+    t_br.threads.push(move b0)
+    assert(is_unsupported(extract_target_to_litmus(t_br)))
+
+    // Narrow CMP on W0 after loading 64-bit X0.
+    let mut t_cmp = empty_target_program(TargetArch.AArch64, "NARROW_CMP")
+    t_cmp.locations.push(make_location(0, "x", BitWidth.B64, 4294967296))
+    let c0 = parse_target_thread_text(TargetArch.AArch64, 0, "P0", "ldr x0, [x]\ncmp w0, #0\n") catch { assert(false); return }
+    t_cmp.threads.push(move c0)
+    assert(is_unsupported(extract_target_to_litmus(t_cmp)))
+
+    // Narrow final observation W0 of 64-bit X0 load.
+    let mut t_obs = empty_target_program(TargetArch.AArch64, "NARROW_OBS")
+    t_obs.locations.push(make_location(0, "x", BitWidth.B64, 4294967296))
+    let o0 = parse_target_thread_text(TargetArch.AArch64, 0, "P0", "ldr x0, [x]\n") catch { assert(false); return }
+    t_obs.threads.push(move o0)
+    t_obs.obs_map.push(ObsMapping { source_reg_id: 0, target_thread_id: 0, target_reg_name: "w0" })
+    assert(is_unsupported(extract_target_to_litmus(t_obs)))
+}
+
+@test("R3 #3: intermediate 32-bit truncation and widening derived arithmetic fail closed")
+fn test_r3_intermediate_truncation_and_widening_rejected() {
+    // Load X0 (B64), copy W0 -> W1 (B32 truncation), store X1 (B64).
+    let mut t_trunc = empty_target_program(TargetArch.AArch64, "TRUNC_WIDEN")
+    t_trunc.locations.push(make_location(0, "x", BitWidth.B64, 4294967296))
+    t_trunc.locations.push(make_location(1, "y", BitWidth.B64, 0))
+    let tr0 = parse_target_thread_text(
+        TargetArch.AArch64, 0, "P0",
+        "ldr x0, [x]\nmov w1, w0\nstr x1, [y]\n",
+    ) catch { assert(false); return }
+    t_trunc.threads.push(move tr0)
+    assert(is_unsupported(extract_target_to_litmus(t_trunc)))
+
+    // Load W0 (B32), add W1, W0, #1 (B32 derived arithmetic), store X1 (B64).
+    let mut t_add = empty_target_program(TargetArch.AArch64, "ADD_WIDEN")
+    t_add.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    t_add.locations.push(make_location(1, "y", BitWidth.B64, 0))
+    let a0 = parse_target_thread_text(
+        TargetArch.AArch64, 0, "P0",
+        "ldr w0, [x]\nadd w1, w0, #1\nstr x1, [y]\n",
+    ) catch { assert(false); return }
+    t_add.threads.push(move a0)
+    assert(is_unsupported(extract_target_to_litmus(t_add)))
+}
+
+@test("R3 #4: initial sub-32-bit x86 register write fails closed")
+fn test_r3_first_sub32_x86_write_rejected() {
+    let mut tgt = empty_target_program(TargetArch.X86_64, "SUB32_FIRST_WRITE")
+    tgt.locations.push(make_location(0, "x", BitWidth.B64, 0))
+    let t0 = parse_target_thread_text(TargetArch.X86_64, 0, "P0", "mov al, $1\n") catch { assert(false); return }
+    tgt.threads.push(move t0)
+    tgt.obs_map.push(ObsMapping { source_reg_id: 0, target_thread_id: 0, target_reg_name: "rax" })
+    assert(is_unsupported(extract_target_to_litmus(tgt)))
+}
+
+@test("R3 #5: shifted EOR operands are rejected")
+fn test_r3_shifted_eor_rejected() {
+    let res = parse_target_thread_text(TargetArch.AArch64, 0, "P0", "mov w1, #1\neor w3, w1, w1, lsl #1\n")
+    match res {
+        Result.Err(_msg) => { assert(true) }
+        Result.Ok(_t) => { assert(false) }
+    }
+}
+
+@test("R3 #6: self-XOR preserves architectural address dependency for ARM64 MP")
+fn test_r3_self_eor_preserves_addr_dep() {
+    let b = default_eval_bounds()
+    let good = make_arm64_mp_target(
+        "mov w9, #1\nstr w9, [x]\nstlr w9, [y]\n",
+        "ldr w0, [y]\neor w2, w0, w0\nldr w1, [x, w2]\n",
+    )
+    assert(is_refined(check_target_refinement(build_mp(MemoryOrder.Release, MemoryOrder.Acquire), TargetArch.AArch64, good, b)))
+}
+
+@test("R3 #7: AArch64 emitter allocates disjoint regs for logical IDs 9, 10, 1000 and fails closed on exhaustion")
+fn test_r3_aarch64_emitter_disjoint_regs_and_exhaustion() {
+    let mut p = empty_litmus("DISJOINT")
+    p.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    let mut t0 = ThreadGraph { thread_id: 0, name: "P0", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    t0.events.push(make_load(0, 0, 0, BitWidth.B32, MemoryOrder.Relaxed, 9))
+    t0.events.push(make_load(1, 0, 0, BitWidth.B32, MemoryOrder.Relaxed, 10))
+    t0.events.push(make_load(2, 0, 0, BitWidth.B32, MemoryOrder.Relaxed, 1000))
+    t0.events.push(make_store(3, 0, 0, BitWidth.B32, MemoryOrder.Relaxed, ValueExpr.Const(1)))
+    p.threads.push(move t0)
+    p.observations.checks.push(ObservationCheck { reg_id: 1000, expected_value: 0 })
+
+    let emitted = match emit_litmus_checked(p, ModelId.ARM64_v8_v1) {
+        Result.Ok(s) => { s }
+        Result.Err(_e) => { assert(false); return }
+    }
+    let expected = "AArch64 DISJOINT\n{\n  x = 0;\n  0:X28 = x;\n}\nP0 ;\nLDR W0,[X28] ;\nLDR W1,[X28] ;\nLDR W2,[X28] ;\nMOV W16,#1 ;\nSTR W16,[X28] ;\nexists (0:X2=0)\n"
+    assert_eq(emitted, expected)
+
+    // Exhaustion: 28 locations exceeds AArch64 allocatable GP registers -> Err!
+    let mut too_many = empty_litmus("EXHAUST")
+    let mut k = 0
+    while k < 28 {
+        too_many.locations.push(make_location(k, "v" + std.fmt.fmt_i64(k), BitWidth.B32, 0))
+        k += 1
+    }
+    match emit_litmus_checked(too_many, ModelId.ARM64_v8_v1) {
+        Result.Err(_e) => { assert(true) }
+        Result.Ok(_s) => { assert(false) }
+    }
+}
+
+@test("R3 #8: AArch64 emitter selects B8/B16/B64 instruction variants and register classes")
+fn test_r3_aarch64_emitter_access_widths() {
+    let mut pb8 = empty_litmus("W_B8")
+    pb8.locations.push(make_location(0, "x", BitWidth.B8, 0))
+    let mut t8 = ThreadGraph { thread_id: 0, name: "P0", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    t8.events.push(make_load(0, 0, 0, BitWidth.B8, MemoryOrder.Relaxed, 0))
+    t8.events.push(make_store(1, 0, 0, BitWidth.B8, MemoryOrder.Relaxed, ValueExpr.FromReg(0)))
+    pb8.threads.push(move t8)
+    let e8 = emit_litmus(pb8, ModelId.ARM64_v8_v1)
+    assert_eq(e8, "AArch64 W_B8\n{\n  x = 0;\n  0:X28 = x;\n}\nP0 ;\nLDRB W0,[X28] ;\nSTRB W0,[X28] ;\nexists ()\n")
+
+    let mut pb16 = empty_litmus("W_B16")
+    pb16.locations.push(make_location(0, "x", BitWidth.B16, 0))
+    let mut t16 = ThreadGraph { thread_id: 0, name: "P0", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    t16.events.push(make_load(0, 0, 0, BitWidth.B16, MemoryOrder.Acquire, 0))
+    t16.events.push(make_store(1, 0, 0, BitWidth.B16, MemoryOrder.Release, ValueExpr.FromReg(0)))
+    pb16.threads.push(move t16)
+    let e16 = emit_litmus(pb16, ModelId.ARM64_v8_v1)
+    assert_eq(e16, "AArch64 W_B16\n{\n  x = 0;\n  0:X28 = x;\n}\nP0 ;\nLDARH W0,[X28] ;\nSTLRH W0,[X28] ;\nexists ()\n")
+
+    let mut pb64 = empty_litmus("W_B64")
+    pb64.locations.push(make_location(0, "x", BitWidth.B64, 0))
+    let mut t64 = ThreadGraph { thread_id: 0, name: "P0", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    t64.events.push(make_load(0, 0, 0, BitWidth.B64, MemoryOrder.Relaxed, 0))
+    t64.events.push(make_store(1, 0, 0, BitWidth.B64, MemoryOrder.Release, ValueExpr.FromReg(0)))
+    pb64.threads.push(move t64)
+    let e64 = emit_litmus(pb64, ModelId.ARM64_v8_v1)
+    assert_eq(e64, "AArch64 W_B64\n{\n  x = 0;\n  0:X28 = x;\n}\nP0 ;\nLDR X0,[X28] ;\nSTLR X0,[X28] ;\nexists ()\n")
 }
