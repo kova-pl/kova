@@ -250,7 +250,8 @@ class SivTraitCoherenceCliTests(unittest.TestCase):
         self.assertNotEqual(r1["canonical_key_hash"], r2["canonical_key_hash"])
 
     def test_emit_bmeta_const_generic_and_composite_receivers(self):
-        # [P1 #5] Concrete const generic args emit RFC const terms, not unification vars.
+        # [P1 #5/#7] Concrete const generic args emit RFC const terms with scalar type
+        # and normalized unsigned 64-bit decimal bits, not unification vars.
         doc_c = self.emit_bmeta({
             "buf.kova": (
                 "package buf\n"
@@ -262,13 +263,27 @@ class SivTraitCoherenceCliTests(unittest.TestCase):
         }, "buf.kova")
         c_impls = doc_c["summary"]["impls"]
         self.assertEqual(len(c_impls), 2)
-        c_keys = [r["canonical_key"] for r in c_impls]
-        for k in c_keys:
-            arg = k[1][1][0]
-            self.assertEqual(arg[0], "const", f"expected const term, got {arg}")
-        self.assertNotEqual(c_keys[0], c_keys[1])
+        c_bits = sorted([r["canonical_key"][1][1][0] for r in c_impls], key=lambda t: t[1][1][0])
+        self.assertEqual(c_bits[0], ["const", [["u64", []], ["4", []]]])
+        self.assertEqual(c_bits[1], ["const", [["u64", []], ["8", []]]])
 
-        # [P1 #6] Generic composite receiver args (slice/array/tuple) preserve binders.
+        # [P1 #7] Boolean const generic args encode scalar bool and "0"/"1" bits.
+        doc_b = self.emit_bmeta({
+            "flag.kova": (
+                "package flag\n"
+                "pub trait Mode { fn mode(self) -> i64 }\n"
+                "pub struct Flag[const B: bool] { pub v: i64 }\n"
+                "impl Mode for Flag[false] { fn mode(self) -> i64 { return 0 } }\n"
+                "impl Mode for Flag[true] { fn mode(self) -> i64 { return 1 } }\n"
+            ),
+        }, "flag.kova")
+        b_impls = doc_b["summary"]["impls"]
+        self.assertEqual(len(b_impls), 2)
+        b_terms = sorted([r["canonical_key"][1][1][0] for r in b_impls], key=lambda t: t[1][1][0])
+        self.assertEqual(b_terms[0], ["const", [["bool", []], ["0", []]]])
+        self.assertEqual(b_terms[1], ["const", [["bool", []], ["1", []]]])
+
+        # [P1 #6/#8] Generic composite receiver args (slice/tuple/array length param) preserve binders.
         doc_comp = self.emit_bmeta({
             "comp.kova": (
                 "package comp\n"
@@ -283,6 +298,19 @@ class SivTraitCoherenceCliTests(unittest.TestCase):
         comp_args = sorted([r["canonical_key"][1][1][0] for r in comp_impls], key=lambda x: x[0])
         self.assertEqual(comp_args[0], ["slice", [0]])
         self.assertEqual(comp_args[1], ["tuple", [0, ["i64", []]]])
+
+        # [P1 #8] Direct generic array length parameter emits binder 0 (not 2147483648 sentinel).
+        doc_arr = self.emit_bmeta({
+            "arr.kova": (
+                "package arr\n"
+                "pub trait Len { fn get_len(self) -> i64 }\n"
+                "pub struct ArrBox[T] { pub v: T }\n"
+                "impl[const N: usize] Len for ArrBox[[i64; N]] { fn get_len(self) -> i64 { return 1 } }\n"
+            ),
+        }, "arr.kova")
+        arr_impls = doc_arr["summary"]["impls"]
+        self.assertEqual(len(arr_impls), 1)
+        self.assertEqual(arr_impls[0]["canonical_key"][1][1][0], ["array", [["i64", []], 0]])
 
     def test_source_three_way_overlap_reports_all_three_pairs(self):
         with tempfile.TemporaryDirectory(prefix="siv-tri-ov-") as tmp:
@@ -301,10 +329,10 @@ class SivTraitCoherenceCliTests(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertEqual(res.stderr.count("error[E0721]"), 3, res.stderr)
 
-    def test_two_separate_dependency_bmeta_headers_overlap_detected_e0721(self):
-        # [P0 #1] Verify a published `.bmeta` dependency header (`owner_a.bmeta`) carrying
-        # a legal canonical impl record is audited together with the consumer's dependency
-        # closure (while keeping `owner_b.kova` so the trait declaration resolves).
+    def test_consumer_over_bmeta_header_rejects_orphan_e0720(self):
+        # Verify a published `.bmeta` dependency header (`owner_a.bmeta`) carrying
+        # a legal canonical impl record is loaded alongside `owner_b.kova`, and a
+        # consumer attempting `impl Tr for T` (owning neither) fails strictly with E0720.
         with tempfile.TemporaryDirectory(prefix="siv-xdep-ov-") as tmp:
             root = Path(tmp)
             (root / "owner_b.kova").write_text(
@@ -336,7 +364,55 @@ class SivTraitCoherenceCliTests(unittest.TestCase):
             )
             res_c = self.run_kova("check", str(consumer), cwd=root)
             self.assertNotEqual(res_c.returncode, 0, res_c.stdout + res_c.stderr)
-            self.assertTrue("E0720" in res_c.stderr or "E0721" in res_c.stderr, res_c.stderr)
+            self.assertIn("E0720", res_c.stderr, res_c.stderr)
+
+    def test_cached_source_dependency_preserves_canonical_coherence_records(self):
+        # [P0 #1] Verify a project with a source dependency exporting a public impl
+        # emits valid canonical records across repeated cached `check` runs.
+        with tempfile.TemporaryDirectory(prefix="siv-cache-coh-") as tmp:
+            root = Path(tmp)
+            cache = root / "cache"
+            dep = root / "dep"
+            (dep / "src").mkdir(parents=True)
+            (dep / "mod.kova").write_text('Mod { name: "dep", version: "1.0.0" }\n', encoding="utf-8")
+            (dep / "src/lib.kova").write_text(
+                "package dep\n"
+                "pub trait Tr { fn f(self) -> i64 }\n"
+                "pub struct T { pub x: i64 }\n"
+                "impl Tr for T { fn f(self) -> i64 { return 1 } }\n",
+                encoding="utf-8",
+            )
+            app = root / "app"
+            (app / "src").mkdir(parents=True)
+            (app / "mod.kova").write_text(
+                'Mod {\n'
+                '  name: "app",\n'
+                '  version: "1.0.0",\n'
+                '  deps: { dep: { package: "dep", version: "1.0.0", path: "../dep" } }\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            (app / "src/lib.kova").write_text(
+                "package app\n"
+                "import dep.{Tr, T}\n"
+                "pub fn use_dep(t: T) -> i64 { return t.f() }\n",
+                encoding="utf-8",
+            )
+            env = {
+                **os.environ,
+                "KOVA_STD_DIR": str(ROOT / "std"),
+                "KOVA_SOURCE_ROOT": str(ROOT),
+                "KEEL_SOURCE_ROOT": str(ROOT),
+                "KEEL_FRONTEND_CACHE": "1",
+                "KEEL_NO_CACHE": "0",
+                "KEEL_CACHE_DIR": str(cache),
+            }
+            for run_idx in range(2):
+                res = subprocess.run(
+                    [str(COMPILER), "check", str(app / "src/lib.kova")],
+                    cwd=app, env=env, capture_output=True, text=True, timeout=60,
+                )
+                self.assertEqual(res.returncode, 0, f"run {run_idx}: {res.stdout}{res.stderr}")
 
     def test_cross_package_trait_impl_preserves_siv_canonical_trait_pkg(self):
         # [P0 #4] When `consumer` implements `pkg/v2`'s trait `Tr` for its own local

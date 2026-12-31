@@ -8,6 +8,7 @@ import stage1.kova_hir_coherence.{
     siv_fnv1a64_hex,
     siv_package_symbol,
     siv_parse_package_symbol,
+    siv_qualify_decl_name,
     siv_canonical_impl_id,
     siv_sort_key_json,
     siv_origin_file_valid,
@@ -18,11 +19,13 @@ import stage1.kova_hir_coherence.{
     siv_validate_required_extensions,
     siv_decode_summary_impls,
     siv_validate_summary_coherence,
+    siv_validate_summary_coherence_bound,
     siv_audit_impl_records,
     siv_audit_records_json,
 }
 import stage1.build_dag_json.{build_str_slice}
 import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
 
 fn expect_eq(actual: String, expected: String, label: String) -> bool {
     if actual == expected { return true }
@@ -341,6 +344,47 @@ fn test_fixture_semantics() -> bool {
         Err(e) => Err(e),
     }
     ok = expect_err_prefix(sk_res, "E0891:", "malformed_sort_key") && ok
+
+    // [P0 #3] Defining-artifact provenance binding rejects fabricated impl_pkg
+    let empty_allowed = DomainMap[String, bool].new()
+    defer empty_allowed.destroy()
+    let bound_bad = siv_validate_summary_coherence_bound(
+        "{\"required_extensions\":[\"siv_trait_coherence_v1\"],\"impls\":[" + r_v1_j + "]}",
+        "pkg/v2",
+        empty_allowed,
+    )
+    ok = expect_err_prefix(bound_bad, "E0891:", "bound_impl_pkg_mismatch") && ok
+
+    // [P1 #5] Distinct sub-namespaces under one PackageId remain distinct symbols
+    ok = expect_eq(siv_qualify_decl_name("pkg", "pkg", "Tr"), "Tr", "root_ns_bare") && ok
+    ok = expect_eq(siv_qualify_decl_name("pkg.sub", "pkg", "Tr"), "pkg.sub.Tr", "sub_ns_qualified") && ok
+    ok = expect_eq(siv_qualify_decl_name("ki_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.pkg.sub", "pkg", "Tr"), "pkg.sub.Tr", "ki_sub_ns_qualified") && ok
+
+    // [P0 #1] Two separate individually valid summaries (A and B) audited together -> E0721
+    let sum_a = "{\"required_extensions\":[\"siv_trait_coherence_v1\"],\"impls\":[" + siv_record_to_json(rec_a) + "]}"
+    let sum_b = "{\"required_extensions\":[\"siv_trait_coherence_v1\"],\"impls\":[" + siv_record_to_json(rec_b) + "]}"
+    match siv_validate_summary_coherence_bound(sum_a, "A", empty_allowed) {
+        Ok(_) => {},
+        Err(e) => { println("FAIL sum_a alone rejected: " + e); ok = false },
+    }
+    match siv_validate_summary_coherence_bound(sum_b, "B", empty_allowed) {
+        Ok(_) => {},
+        Err(e) => { println("FAIL sum_b alone rejected: " + e); ok = false },
+    }
+    let (_, ra_recs) = siv_decode_summary_impls(sum_a, true) catch err { println("FAIL dec sum_a: " + err); return false }
+    let (_, rb_recs) = siv_decode_summary_impls(sum_b, true) catch err { ra_recs.drop(); println("FAIL dec sum_b: " + err); return false }
+    let merged_ab = DomainVec[SivImplRecord].new()
+    defer merged_ab.drop()
+    for r in ra_recs { merged_ab.push(r) }
+    for r in rb_recs { merged_ab.push(r) }
+    ra_recs.drop()
+    rb_recs.drop()
+    let ab_audit = siv_audit_impl_records(merged_ab) catch err { println("FAIL audit ab: " + err); return false }
+    ab_audit.legal_impls.drop()
+    if ab_audit.overlap_count != 1 { println("FAIL sum_a + sum_b overlap_count != 1"); ok = false }
+    ok = expect_eq(ab_audit.diagnostics,
+        "error[E0721]: overlapping trait implementations\n  A src/t.kova:12:1-12:15\n  B src/tr.kova:5:1-5:17\n",
+        "two_separate_headers_overlap_e0721") && ok
 
     return ok
 }

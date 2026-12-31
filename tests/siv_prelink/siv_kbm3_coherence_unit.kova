@@ -3,9 +3,9 @@ package siv_kbm3_coherence_unit
 
 import stage1.build_dag.{
     build_bmeta_decode, build_hash_frame, build_put, build_put_digest,
-    build_append_text, build_blake3_bytes,
+    build_append_text, build_blake3_bytes, build_frame, build_kind,
 }
-import stage1.build_dag_json.{build_str_len, build_str_slice}
+import stage1.build_dag_json.{build_str_len, build_str_slice, build_canonical_json}
 import stage1.hir_facts.fact_wire.{bmeta_encode_v5_section}
 import stage1.kova_hir_coherence.{siv_fnv1a64_hex, siv_canonical_json_str}
 
@@ -103,18 +103,55 @@ fn main() -> i64 {
     let p_ok_empty = "{\"version\":3,\"summary\":{" + empty_summary +
         ",\"impls\":[],\"required_extensions\":[\"siv_trait_coherence_v1\"]}}"
     if !expect_decode_ok("kbm3_valid_empty", "pkg", p_ok_empty) { return 4 }
-    let ok_bytes = make_kbm3("pkg", p_ok)
+    // Build a checksum-valid KBM3 binary WITH the matching impl symbol entry
+    // and assert exact `Ok` from `build_bmeta_decode`.
+    let sym_name = "Tr for T"
+    let sym_sig = "impl Tr for T"
+    let sym_data = build_hash_frame("keel.sym.v2")
+    build_frame(sym_data, build_kind(7))
+    build_frame(sym_data, sym_name)
+    build_frame(sym_data, sym_sig)
+    build_frame(sym_data, "plain")
+    build_frame(sym_data, "runtime")
+    let canon_ok_rec = build_canonical_json(ok_rec) catch err { println("FAIL canon: " + err); return 5 }
+    build_frame(sym_data, canon_ok_rec)
+    build_frame(sym_data, "")
+    let sym_digest = build_blake3_bytes(sym_data)
+    sym_data.drop()
+    let digest_zero = "0000000000000000000000000000000000000000000000000000000000000000"
+    let ok_bytes = build_hash_frame("KBM3")
     defer ok_bytes.drop()
+    build_put(ok_bytes, 3, 2)
+    build_put(ok_bytes, 0, 2)
+    build_put(ok_bytes, 1, 4)
+    build_put(ok_bytes, build_str_len("pkg"), 2)
+    build_put(ok_bytes, 0, 2)
+    build_put(ok_bytes, build_str_len(p_ok), 4)
+    build_put_digest(ok_bytes, digest_zero)
+    build_put_digest(ok_bytes, digest_zero)
+    build_append_text(ok_bytes, "pkg")
+    build_put(ok_bytes, 7, 1)
+    build_put(ok_bytes, 0, 2)
+    build_put(ok_bytes, build_str_len(sym_name), 2)
+    build_put(ok_bytes, build_str_len(sym_sig), 2)
+    build_put_digest(ok_bytes, sym_digest)
+    build_append_text(ok_bytes, sym_name)
+    build_append_text(ok_bytes, sym_sig)
+    build_append_text(ok_bytes, p_ok)
+    let ok_csum = build_blake3_bytes(ok_bytes)
+    build_put_digest(ok_bytes, ok_csum)
     match build_bmeta_decode(ok_bytes) {
-        Ok(b) => { b.symbols.drop() },
-        Err(msg) => {
-            if build_str_len(msg) >= 6 {
-                let pfx = build_str_slice(msg, 0, 6)
-                if pfx == "E0890:" || pfx == "E0891:" || pfx == "E0720:" || pfx == "E0721:" {
-                    println("FAIL [kbm3_valid_rec]: unexpected coherence error: " + msg)
-                    return 5
-                }
+        Ok(b) => {
+            if b.symbols.len() != 1 {
+                b.symbols.drop()
+                println("FAIL [kbm3_valid_rec]: expected 1 symbol")
+                return 5
             }
+            b.symbols.drop()
+        },
+        Err(msg) => {
+            println("FAIL [kbm3_valid_rec]: expected Ok, got: " + msg)
+            return 5
         },
     }
 

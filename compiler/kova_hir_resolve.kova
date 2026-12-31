@@ -840,10 +840,16 @@ struct UnifyTerm {
     side: i64,
 }
 
+fn hir_is_concrete_const_param(hir: TypedHir, tid: TypeId) -> bool {
+    let r = hir.pool.type_row(tid)
+    return r.kind == HIR_TY_PARAM && str_starts_with(hir.pool.sym_text(r.name_sym), "$const$")
+}
+
 fn hir_unify_deref(hir: TypedHir, term: UnifyTerm, subst: DomainMap[i64, UnifyTerm]) -> UnifyTerm {
     let mut cur = term
     let mut depth: i64 = 0
     while depth < 64 && cur.tid != HIR_NONE {
+        if hir_is_concrete_const_param(hir, cur.tid) { break }
         let r = hir.pool.type_row(cur.tid)
         if r.kind != HIR_TY_PARAM { break }
         let key = cur.side * 100000 + hir_i64(r.first)
@@ -857,11 +863,6 @@ fn hir_unify_deref(hir: TypedHir, term: UnifyTerm, subst: DomainMap[i64, UnifyTe
     return cur
 }
 
-fn hir_is_concrete_const_param(hir: TypedHir, tid: TypeId) -> bool {
-    let r = hir.pool.type_row(tid)
-    return r.kind == HIR_TY_PARAM && str_starts_with(hir.pool.sym_text(r.name_sym), "$const$")
-}
-
 fn hir_unify_occurs(hir: TypedHir, var_key: i64, term: UnifyTerm, subst: DomainMap[i64, UnifyTerm]) -> bool {
     let cur = hir_unify_deref(hir, term, subst)
     if cur.tid == HIR_NONE { return false }
@@ -871,9 +872,19 @@ fn hir_unify_occurs(hir: TypedHir, var_key: i64, term: UnifyTerm, subst: DomainM
         return (cur.side * 100000 + hir_i64(r.first)) == var_key
     }
     if r.kind <= HIR_TY_UNKNOWN || r.kind == HIR_TY_ERROR || r.kind == HIR_TY_INFER { return false }
+    if r.kind == HIR_TY_ARRAY {
+        if (r.second & 3221225472) == 3221225472 {
+            if hir_unify_occurs(hir, var_key, UnifyTerm { tid: r.second & 1073741823, side: cur.side }, subst) {
+                return true
+            }
+        } else if (r.second & 2147483648) != 0 {
+            if (cur.side * 100000 + hir_i64(r.second & 2147483647)) == var_key { return true }
+        }
+        return hir_unify_occurs(hir, var_key, UnifyTerm { tid: r.first, side: cur.side }, subst)
+    }
     if r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT || r.kind == HIR_TY_SLICE ||
        r.kind == HIR_TY_SLICE_MUT || r.kind == HIR_TY_OPT || r.kind == HIR_TY_MAYBE_UNINIT ||
-       r.kind == HIR_TY_REF || r.kind == HIR_TY_ARRAY {
+       r.kind == HIR_TY_REF {
         return hir_unify_occurs(hir, var_key, UnifyTerm { tid: r.first, side: cur.side }, subst)
     }
     if r.kind == HIR_TY_RES {
@@ -948,7 +959,31 @@ fn hir_unify_terms(hir: TypedHir, a: UnifyTerm, b: UnifyTerm, subst: DomainMap[i
         return hir_unify_terms(hir, UnifyTerm { tid: ra.first, side: da.side }, UnifyTerm { tid: rb.first, side: db.side }, subst)
     }
     if ra.kind == HIR_TY_ARRAY {
-        if ra.second != rb.second { return false }
+        let a_expr = (ra.second & 3221225472) == 3221225472
+        let b_expr = (rb.second & 3221225472) == 3221225472
+        let a_param = !a_expr && (ra.second & 2147483648) != 0
+        let b_param = !b_expr && (rb.second & 2147483648) != 0
+        if a_expr || b_expr || a_param || b_param {
+            let la = if a_expr {
+                ra.second & 1073741823
+            } else if a_param {
+                hir.pool.intern_type_param("$N" + hir_fmt_u32(ra.second & 2147483647), ra.second & 2147483647)
+            } else {
+                hir.pool.intern_type_param("$const$" + hir_fmt_u32(ra.second), ra.second)
+            }
+            let lb = if b_expr {
+                rb.second & 1073741823
+            } else if b_param {
+                hir.pool.intern_type_param("$N" + hir_fmt_u32(rb.second & 2147483647), rb.second & 2147483647)
+            } else {
+                hir.pool.intern_type_param("$const$" + hir_fmt_u32(rb.second), rb.second)
+            }
+            if !hir_unify_terms(hir, UnifyTerm { tid: la, side: da.side }, UnifyTerm { tid: lb, side: db.side }, subst) {
+                return false
+            }
+        } else if ra.second != rb.second {
+            return false
+        }
         return hir_unify_terms(hir, UnifyTerm { tid: ra.first, side: da.side }, UnifyTerm { tid: rb.first, side: db.side }, subst)
     }
     if ra.kind == HIR_TY_RES {
@@ -3408,19 +3443,6 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 }
                 if !is_orphan && !str_eq(trait_name, "") && !hir.pool.is_error_or_unknown(target_tid) && !any_trait_arg_err {
                     let tgroup = hir_impl_trait_group_key(impl_trait_id, trait_name)
-                    let mut si: i64 = 0
-                    while si < seen_impl_heads.len() {
-                        let prev = seen_impl_heads.index_get(si)
-                        if str_eq(prev.trait_key, tgroup) &&
-                           hir_impl_heads_overlap(hir, prev, seen_impl_args, target_tid, trait_args) {
-                            hir.diags.error("E0721", decl.span,
-                                "duplicate implementation of trait `" + trait_name + "` for type `" +
-                                hir.pool.canonical_type_key(target_tid) + "` (candidates at " +
-                                hir_impl_location(hir, prev.impl_id) + " and " +
-                                hir_decl_location(hir.module.pkg_name, decl.span) + ")")
-                        }
-                        si += 1
-                    }
                     let a_start = seen_impl_args.len()
                     let mut ai: i64 = 0
                     while ai < trait_args.len() {
@@ -3640,6 +3662,78 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
             i += 1
         }
         fi += 1
+    }
+
+    // Emit all source trait-impl overlap conflicts in deterministic canonical origin order.
+    let mut head_file_names = DomainMap[i64, String].with_capacity(asts.len() + 1)
+    defer head_file_names.destroy()
+    let mut afi: i64 = 0
+    while afi < asts.len() {
+        let a_ar = asts.index_get(afi)
+        let _ = head_file_names.insert(hir_i64(builtin.to[u32](a_ar.file_id)), a_ar.source_name)
+        afi += 1
+    }
+    let mut si_sort: i64 = 1
+    while si_sort < seen_impl_heads.len() {
+        let cur_h = seen_impl_heads.index_get(si_sort)
+        let cur_im = hir.impls.index_get(hir_i64(cur_h.impl_id))
+        let cur_pkg = hir.attributes.get("$impl_pkg$" + hir_fmt_u32(cur_h.impl_id)) ?? hir.module.pkg_name
+        let cur_file = head_file_names.get(hir_i64(builtin.to[u32](cur_im.span.file_id))) ?? ""
+        let mut sj = si_sort
+        while sj > 0 {
+            let prev_h = seen_impl_heads.index_get(sj - 1)
+            let prev_im = hir.impls.index_get(hir_i64(prev_h.impl_id))
+            let prev_pkg = hir.attributes.get("$impl_pkg$" + hir_fmt_u32(prev_h.impl_id)) ?? hir.module.pkg_name
+            let prev_file = head_file_names.get(hir_i64(builtin.to[u32](prev_im.span.file_id))) ?? ""
+            let cur_before = if !str_eq(cur_pkg, prev_pkg) {
+                str_less(cur_pkg, prev_pkg)
+            } else if !str_eq(cur_file, prev_file) {
+                str_less(cur_file, prev_file)
+            } else if cur_im.span.line != prev_im.span.line {
+                cur_im.span.line < prev_im.span.line
+            } else {
+                cur_im.span.col < prev_im.span.col
+            }
+            if !cur_before { break }
+            let mut sh_mut = seen_impl_heads
+            sh_mut.index_set(sj, prev_h)
+            sj -= 1
+        }
+        let mut sh_mut2 = seen_impl_heads
+        sh_mut2.index_set(sj, cur_h)
+        si_sort += 1
+    }
+    let mut ha: i64 = 0
+    while ha < seen_impl_heads.len() {
+        let first_h = seen_impl_heads.index_get(ha)
+        let first_im = hir.impls.index_get(hir_i64(first_h.impl_id))
+        let mut hb = ha + 1
+        while hb < seen_impl_heads.len() {
+            let second_h = seen_impl_heads.index_get(hb)
+            let second_im = hir.impls.index_get(hir_i64(second_h.impl_id))
+            if (!first_im.is_imported || !second_im.is_imported) &&
+               str_eq(first_h.trait_key, second_h.trait_key) {
+                let b_args = DomainVec[u32].with_capacity(second_h.arg_len)
+                let mut bai: i64 = 0
+                while bai < second_h.arg_len {
+                    b_args.push(seen_impl_args.index_get(second_h.arg_start + bai))
+                    bai += 1
+                }
+                let does_overlap = hir_impl_heads_overlap(hir, first_h, seen_impl_args, second_h.target_tid, b_args)
+                b_args.destroy()
+                if does_overlap {
+                    let diag_im = if second_im.is_imported { first_im } else { second_im }
+                    let tname_d = hir.pool.sym_text(diag_im.trait_sym)
+                    hir.diags.error("E0721", diag_im.span,
+                        "duplicate implementation of trait `" + tname_d + "` for type `" +
+                        hir.pool.canonical_type_key(second_h.target_tid) + "` (candidates at " +
+                        hir_impl_location(hir, first_h.impl_id) + " and " +
+                        hir_impl_location(hir, second_h.impl_id) + ")")
+                }
+            }
+            hb += 1
+        }
+        ha += 1
     }
 
     // Imported impl heads can bind provider names to downstream private traits

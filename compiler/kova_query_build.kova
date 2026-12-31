@@ -39,8 +39,9 @@ import build_dag_json.{build_json_text}
 import kova_hir_bmeta.{hir_publish_callables}
 import kova_hir_coherence.{
     SIV_COHERENCE_EXT, SivImplRecord, siv_collect_hir_impls_json,
-    siv_collect_hir_impls_recs, siv_decode_summary_impls,
-    siv_audit_impl_records, siv_validate_summary_coherence,
+    siv_collect_hir_impls_recs, siv_decode_summary_impls, siv_decode_impl_record,
+    siv_record_to_json, siv_audit_impl_records,
+    siv_validate_summary_coherence_bound,
 }
 import kova_hir_model
 import kova_hir_resolve_exports.{hir_internal_module, hir_bound_import}
@@ -905,7 +906,20 @@ fn qbuild_register_file_from_disk(db: QueryDb, path: String, target: String) -> 
         if build_json_text(layers, "ownership_binding") != blake3_hex(content + build_json_text(ownership, "layout_fingerprint")) {
             return Err(FACT_OWNERSHIP_ERROR)
         }
-        siv_validate_summary_coherence(summary)?
+        let spid = build_json_text(summary, "package_id")
+        let spkg = if spid != "" { spid } else { build_json_text(summary, "package") }
+        let allowed = DomainMap[String, bool].with_capacity(4)
+        defer allowed.destroy()
+        if let Ok(darr) = build_json_array(build_json_raw(summary, "dependencies")) {
+            for ditem in darr {
+                let dp = build_json_text(ditem, "package")
+                if dp != "" { let _ = allowed.insert(dp, true) }
+                let dpid = build_json_text(ditem, "package_id")
+                if dpid != "" { let _ = allowed.insert(dpid, true) }
+            }
+            darr.drop()
+        }
+        siv_validate_summary_coherence_bound(summary, spkg, allowed)?
     }
     return scan_register_input(db, copy_string(path), raw, st.mtime_ns, st.size, target)
 }
@@ -4801,6 +4815,15 @@ fn qbuild_pkg_canonical_id(db: QueryDb, rec: PkgRecord) -> (String, String) {
     let mut impl_pkg = scan_declared_package(rec.pkg_name)
     if rec.file_ids.len() > 0 {
         let source = db.files.index_get(qdb_i64(rec.file_ids.index_get(0)))
+        // Never walk upward from an installed `.bmeta` header's path to pick up
+        // the consumer's `mod.kova` name. Read the authenticated producer identity.
+        if ends_with(source.path, ".bmeta") {
+            let auth_id = hir_bound_import(source.resolved_imports, "#pkg_id")
+            if auth_id != "#pkg_id" && auth_id != "" {
+                return (auth_id, "")
+            }
+            return (impl_pkg, "")
+        }
         pkg_root = scan_find_project_root(source.path)
         if pkg_root != "" {
             let mod_path = scan_path_join(pkg_root, "mod.kova")
@@ -4814,23 +4837,42 @@ fn qbuild_pkg_canonical_id(db: QueryDb, rec: PkgRecord) -> (String, String) {
     return (impl_pkg, pkg_root)
 }
 
-fn qbuild_build_pkg_id_map(db: QueryDb) -> DomainMap[String, String] {
-    let map = DomainMap[String, String].with_capacity(db.pkgs.len() + 1)
+fn qbuild_build_pkg_maps(db: QueryDb) -> (DomainMap[String, String], DomainMap[String, String]) {
+    let id_map = DomainMap[String, String].with_capacity(db.pkgs.len() + 1)
+    let root_ns_map = DomainMap[String, String].with_capacity(db.pkgs.len() + 1)
     let mut pi: i64 = 0
     while pi < db.pkgs.len() {
         let prec = db.pkgs.index_get(pi)
         let (canon_id, _root) = qbuild_pkg_canonical_id(db, prec)
+        let declared_ns = scan_declared_package(prec.pkg_name)
         if canon_id != "" {
-            let _ = map.insert(prec.pkg_name, canon_id)
+            let _ = id_map.insert(prec.pkg_name, canon_id)
+            if let Some(existing_root) = root_ns_map.get(canon_id) {
+                if declared_ns != "" && str_len(declared_ns) < str_len(existing_root) {
+                    let _ = root_ns_map.insert(canon_id, declared_ns)
+                }
+            } else if declared_ns != "" {
+                let _ = root_ns_map.insert(canon_id, declared_ns)
+            }
         }
         pi += 1
     }
-    return map
+    return (id_map, root_ns_map)
 }
 
-fn qbuild_audit_closure_coherence(db: QueryDb, graph: QbuildGraphInfo) -> Result[String, String] {
-    let pkg_id_map = qbuild_build_pkg_id_map(db)
+fn qbuild_persist_and_audit_coherence(db: QueryDb, graph: QbuildGraphInfo) -> Result[String, String] {
+    let (pkg_id_map, root_ns_map) = qbuild_build_pkg_maps(db)
     defer pkg_id_map.destroy()
+    defer root_ns_map.destroy()
+    let allowed_pkgs = DomainMap[String, bool].with_capacity(db.pkgs.len() + 1)
+    defer allowed_pkgs.destroy()
+    let mut api: i64 = 0
+    while api < db.pkgs.len() {
+        let prec = db.pkgs.index_get(api)
+        let (cid, _rt) = qbuild_pkg_canonical_id(db, prec)
+        if cid != "" { let _ = allowed_pkgs.insert(cid, true) }
+        api += 1
+    }
     let all_recs = DomainVec[SivImplRecord].new()
     defer all_recs.drop()
     let mut has_any_ext = false
@@ -4838,6 +4880,7 @@ fn qbuild_audit_closure_coherence(db: QueryDb, graph: QbuildGraphInfo) -> Result
         let pid = qdb_i64(pid_u32)
         if pid < 0 || pid >= db.pkgs.len() { continue }
         let rec = db.pkgs.index_get(pid)
+        let (pkg_canon_id, pkg_root) = qbuild_pkg_canonical_id(db, rec)
         let mut pkg_had_bmeta = false
         for fid in rec.file_ids {
             let fidx = qdb_i64(fid)
@@ -4845,6 +4888,7 @@ fn qbuild_audit_closure_coherence(db: QueryDb, graph: QbuildGraphInfo) -> Result
             let summ = db.asts.index_get(fidx).arena.published_summary
             if summ == "" { continue }
             pkg_had_bmeta = true
+            siv_validate_summary_coherence_bound(summ, pkg_canon_id, allowed_pkgs)?
             let (has_ext, recs) = siv_decode_summary_impls(summ, false)?
             if has_ext {
                 has_any_ext = true
@@ -4853,26 +4897,59 @@ fn qbuild_audit_closure_coherence(db: QueryDb, graph: QbuildGraphInfo) -> Result
             recs.drop()
         }
         if pkg_had_bmeta { continue }
-        if pid >= db.pkg_hirs.len() { continue }
-        let he = db.pkg_hirs.index_get(pid)
-        if !he.has_hir { continue }
-        let (impl_pkg, pkg_root) = qbuild_pkg_canonical_id(db, rec)
-        let file_paths = DomainMap[i64, String].with_capacity(rec.file_ids.len() + 1)
-        let file_contents = DomainMap[i64, String].with_capacity(rec.file_ids.len() + 1)
-        for fid in rec.file_ids {
-            let f = db.files.index_get(qdb_i64(fid))
-            let _ = file_paths.insert(qdb_i64(fid), f.path)
-            let _ = file_contents.insert(qdb_i64(fid), f.content)
-        }
-        let local_recs = siv_collect_hir_impls_recs(he.hir, impl_pkg, pkg_id_map, file_paths, file_contents, pkg_root) catch err {
+        if pid < db.pkg_hirs.len() && db.pkg_hirs.index_get(pid).has_hir {
+            let he = db.pkg_hirs.index_get(pid)
+            let file_paths = DomainMap[i64, String].with_capacity(rec.file_ids.len() + 1)
+            let file_contents = DomainMap[i64, String].with_capacity(rec.file_ids.len() + 1)
+            for fid in rec.file_ids {
+                let f = db.files.index_get(qdb_i64(fid))
+                let _ = file_paths.insert(qdb_i64(fid), f.path)
+                let _ = file_contents.insert(qdb_i64(fid), f.content)
+            }
+            let local_recs = siv_collect_hir_impls_recs(he.hir, pkg_canon_id, pkg_id_map, root_ns_map, file_paths, file_contents, pkg_root) catch err {
+                file_paths.destroy()
+                file_contents.destroy()
+                return Err(err)
+            }
             file_paths.destroy()
             file_contents.destroy()
-            return Err(err)
+            // Persist canonical local records unconditionally in package exports so
+            // disk-cache hits (`has_hir == false`) never drop them from closure audits.
+            if local_recs.len() > 0 && pid < db.pkg_exports.len() && db.pkg_exports.index_get(pid).has_exports {
+                let mut pe = db.pkg_exports.index_get(pid)
+                let existing = DomainMap[String, bool].with_capacity(pe.exports.access_keys.len() + 1)
+                for ek in pe.exports.access_keys {
+                    if starts_with(ek, "#siv_coh.") { let _ = existing.insert(ek, true) }
+                }
+                let mut changed = false
+                for lr in local_recs {
+                    let key = "#siv_coh." + siv_record_to_json(lr)
+                    if !existing.contains(key) {
+                        pe.exports.access_keys.push(key)
+                        changed = true
+                    }
+                }
+                existing.destroy()
+                if changed {
+                    let mut pes = db.pkg_exports
+                    pes.index_set(pid, pe)
+                }
+            }
+            for lr in local_recs { all_recs.push(lr) }
+            local_recs.drop()
+        } else if pid < db.pkg_exports.len() && db.pkg_exports.index_get(pid).has_exports {
+            // Disk-cache hit (`has_hir == false`): consume persisted `#siv_coh.` records!
+            let pe = db.pkg_exports.index_get(pid)
+            for ek in pe.exports.access_keys {
+                if !starts_with(ek, "#siv_coh.") { continue }
+                let rj = str_slice(ek, 9, str_len(ek))
+                let rec_dec = siv_decode_impl_record(rj)?
+                if !allowed_pkgs.contains(rec_dec.impl_pkg) {
+                    return Err("E0891: cached record impl_pkg `" + rec_dec.impl_pkg + "` not in resolved package graph")
+                }
+                all_recs.push(rec_dec)
+            }
         }
-        file_paths.destroy()
-        file_contents.destroy()
-        for lr in local_recs { all_recs.push(lr) }
-        local_recs.drop()
     }
     if !has_any_ext || all_recs.len() == 0 { return Ok("") }
     let audit = siv_audit_impl_records(all_recs)?
@@ -4974,11 +5051,13 @@ fn qbuild_public_header(db: QueryDb, pid: i64, hir: TypedHir, wire: String,
         let _ = file_paths.insert(qdb_i64(fid), f.path)
         let _ = file_contents.insert(qdb_i64(fid), f.content)
     }
-    let pkg_id_map = qbuild_build_pkg_id_map(db)
+    let (pkg_id_map, root_ns_map) = qbuild_build_pkg_maps(db)
     defer pkg_id_map.destroy()
+    defer root_ns_map.destroy()
     let (impl_pkg, pkg_root) = qbuild_pkg_canonical_id(db, rec)
-    let impls_json = siv_collect_hir_impls_json(hir, impl_pkg, pkg_id_map, file_paths, file_contents, pkg_root)?
+    let impls_json = siv_collect_hir_impls_json(hir, impl_pkg, pkg_id_map, root_ns_map, file_paths, file_contents, pkg_root)?
     let summary = "{\"wire\":" + wire + "," + fields +
+        ",\"package_id\":" + bmeta_quote(impl_pkg) +
         ",\"impls\":" + impls_json +
         ",\"local_origin\":" + bmeta_quote(origin) +
         ",\"package_instance\":" + bmeta_quote(query_package_identity(db, rec)) +
@@ -5679,15 +5758,6 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             return 1
         }
     }
-    // Full dependency-closure SIV trait coherence audit across all `.bmeta` headers
-    // and source packages (catches cross-header overlaps and diamond inconsistencies).
-    let closure_coh_diag = qbuild_audit_closure_coherence(db, graph) catch cerr {
-        return qbuild_err(cerr)
-    }
-    if closure_coh_diag != "" {
-        let _ = stage1_stderr(closure_coh_diag)
-        return 1
-    }
     if prove_stats {
         let entry = db.pkg_artifacts.index_get(qdb_i64(graph.entry_pkg_id))
         if !entry.has_artifact { return qbuild_err("missing CBPIR artifact for --prove-stats") }
@@ -5724,6 +5794,14 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         }
         let mut wi: i64 = 0
         while wi < rep.diagnostics.len() { let _ = stage1_stderr(rep.diagnostics.index_get(wi) + "\n"); wi += 1 }
+    }
+    // Persist local coherence records before cache flush and audit the full closure.
+    let closure_coh_diag = qbuild_persist_and_audit_coherence(db, graph) catch cerr {
+        return qbuild_err(cerr)
+    }
+    if closure_coh_diag != "" {
+        let _ = stage1_stderr(closure_coh_diag)
+        return 1
     }
     if need_artifacts && !has_pco_facts && !str_eq(qdb_cache_dir, "") && rep.recomputed_pkgs > 0 {
         let mut fi: i64 = 0
