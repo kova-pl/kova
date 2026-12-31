@@ -23,6 +23,27 @@ extern void *kova_ring_alloc(size_t, size_t);
 extern void kova_ring_free(void *);
 extern int kova_io_begin(int64_t, int32_t *, bool, void **);
 extern int64_t kova_io_end(void *, int64_t);
+struct addrinfo;
+extern struct addrinfo *kova_pal_net_addr_make(int32_t, const uint8_t *, uint16_t, bool);
+extern void kova_pal_net_addr_free(struct addrinfo *);
+extern int64_t kova_pal_net_open_for_owner(kova_resource_group_t *,
+    const struct addrinfo *, bool, int64_t, uint64_t *);
+
+static void offload_open(void *arg) {
+  kova_resource_group_t *g = arg;
+  const uint8_t loopback[] = {127, 0, 0, 1};
+  struct addrinfo *addr = kova_pal_net_addr_make(4, loopback, 80, false);
+  assert(addr);
+  uint64_t gen;
+  assert(kova_pal_net_open_for_owner(g, addr, false, -1, &gen) < 0 && !gen);
+  assert(kova_rg_limit(g, KOVA_RES_FD_HANDLE, 1));
+  int64_t fd = kova_pal_net_open_for_owner(g, addr, false, -1, &gen);
+  assert(fd >= 0 && gen && gen == kova_fd_generation(fd));
+  assert(!kova_rg_limit(g, KOVA_RES_FD_HANDLE, 0));
+  assert(!kova_pal_socket_close_gen(fd, gen));
+  assert(kova_rg_limit(g, KOVA_RES_FD_HANDLE, 0));
+  kova_pal_net_addr_free(addr);
+}
 static void test_pal(kova_resource_group_handle_t a) {
   kova_resource_group_t *g = kova_rg_get(a.id, a.generation);
   assert(kova_rg_limit(g, KOVA_RES_FD_HANDLE, 1));
@@ -49,6 +70,9 @@ static void test_pal(kova_resource_group_handle_t a) {
   assert(!kova_rg_limit(g, KOVA_RES_FD_HANDLE, 0));
   assert(!kova_pal_socket_close_gen(reused, next));
   assert(kova_rg_limit(g, KOVA_RES_FD_HANDLE, 0));
+  keel_os_thread_t worker;
+  assert(keel_os_thread_start(&worker, offload_open, g));
+  keel_os_thread_join(worker);
   assert(kova_rg_limit(g, KOVA_RES_CHANNEL_STORAGE, 80));
   void *ring = kova_ring_alloc(96, 80);
   assert(ring && !kova_ring_alloc(16, 1));

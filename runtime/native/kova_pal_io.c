@@ -33,9 +33,10 @@ static fd_owner_t *owners[256];
 static _Atomic size_t owned_count;
 static keel_lightlock_t fd_gate = KEEL_LIGHTLOCK_INIT;
 
-bool kova_fd_prepare(void **out) {
+// The submitter holds an internal group pin through offload execution.
+// Successful preparation transfers an independent pin to the FD ticket.
+bool kova_fd_prepare_for_owner(kova_resource_group_t *g, void **out) {
     *out = NULL;
-    kova_resource_group_t *g = kova_rg_current();
     if (!g)
         return true;
     fd_owner_t *o = malloc(sizeof(*o));
@@ -49,6 +50,9 @@ bool kova_fd_prepare(void **out) {
     o->generation = kova_txn_ticket(o->ticket, KOVA_RES_FD_HANDLE)->serial;
     *out = o;
     return true;
+}
+bool kova_fd_prepare(void **out) {
+    return kova_fd_prepare_for_owner(kova_rg_current(), out);
 }
 int64_t kova_fd_publish_gen(void *pending, int64_t fd, uint64_t *issued) {
     if (issued)

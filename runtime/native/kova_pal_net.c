@@ -17,6 +17,9 @@ int64_t keel_net_recv_buffer(int64_t fd, int64_t buf) { (void)fd; (void)buf; abo
 #else
 #include "kova_pal_io.h"
 #include "kova_pal_net.h"
+#include "rt_resource_internal.h"
+extern kova_resource_group_t *kova_rg_current(void);
+extern bool kova_fd_prepare_for_owner(kova_resource_group_t *, void **);
 extern bool kova_fd_prepare(void **);
 extern int64_t kova_fd_publish(void *, int64_t);
 extern int64_t kova_fd_publish_gen(void *, int64_t, uint64_t *);
@@ -483,14 +486,15 @@ bool kova_pal_net_name(const struct addrinfo* addr, char* text, int32_t capacity
                        NULL, 0, NI_NUMERICHOST) == 0;
 }
 
-int64_t kova_pal_net_open_gen(const struct addrinfo *addr, bool udp, int64_t listener, uint64_t *issued) {
+int64_t kova_pal_net_open_for_owner(kova_resource_group_t *owner, const struct addrinfo *addr,
+                                    bool udp, int64_t listener, uint64_t *issued) {
     if (issued)
         *issued = 0;
     int64_t failure = addr ? -1 : -5;
     if (addr && !kova_pal_net_address(addr, NULL))
         return failure;
     void *pending;
-    if (!kova_fd_prepare(&pending))
+    if (!kova_fd_prepare_for_owner(owner, &pending))
         return failure;
     keel_socket_t fd = addr ? socket(addr->ai_family, udp ? SOCK_DGRAM : SOCK_STREAM, addr->ai_protocol)
                             : accept((keel_socket_t)listener, NULL, NULL);
@@ -506,6 +510,10 @@ int64_t kova_pal_net_open_gen(const struct addrinfo *addr, bool udp, int64_t lis
         return kova_fd_publish_gen(pending, (int64_t)fd, issued);
     socket_close_native(fd);
     return kova_fd_publish(pending, failure);
+}
+
+int64_t kova_pal_net_open_gen(const struct addrinfo *addr, bool udp, int64_t listener, uint64_t *issued) {
+    return kova_pal_net_open_for_owner(kova_rg_current(), addr, udp, listener, issued);
 }
 
 int64_t kova_pal_net_open(const struct addrinfo *addr, bool udp, int64_t listener) {
