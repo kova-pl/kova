@@ -1,5 +1,6 @@
 package stage1.kova_hir_invariant_index
 
+import stage1.build_dag_json.{build_less}
 import std.crypto.{blake3_hex}
 import std.fmt.{Buf}
 import stage1.verify.proof_api.{key_field}
@@ -198,6 +199,10 @@ fn inv_children(hir: TypedHir, tid: TypeId, key: String, args: DomainVec[u32],
 fn reduce_invariants(index: InvariantIndex, contracts: DomainVec[HirContract], graph: HirComponents) {
     let mut buf = Buf.new()
     defer buf.drop()
+    let keys = DomainVec[String].new()
+    let edges = DomainVec[String].new()
+    defer keys.drop()
+    defer edges.drop()
     for c in 0..graph.recursive.len() {
         let start = hir_i64(graph.offsets.index_get(c))
         let end = hir_i64(graph.offsets.index_get(c + 1))
@@ -207,9 +212,14 @@ fn reduce_invariants(index: InvariantIndex, contracts: DomainVec[HirContract], g
         let mut path = ""
         let mut depth: i64 = 0
         buf.clear()
+        keys.clear()
         for pos in start..end {
-            let row = index.summaries.index_get(hir_i64(graph.members.index_get(pos)))
-            buf.append(key_field(row.concrete_key))
+            keys.push(index.summaries.index_get(hir_i64(graph.members.index_get(pos))).concrete_key)
+        }
+        keys.sort_by(build_less)
+        for pos in 0..keys.len() {
+            let row = index.summaries.index_get(index.by_type.index_get(keys.index_get(pos)))
+            buf.append(key_field(row.concrete_key) + key_field(hir_fmt_i64(row.local_contracts.len())))
             if let InvariantDiscovery.Incomplete(reason, where_key, d) = row.discovery {
                 if failure == "" { failure = reason; path = where_key; depth = d }
             }
@@ -217,16 +227,19 @@ fn reduce_invariants(index: InvariantIndex, contracts: DomainVec[HirContract], g
             for k in 0..row.local_contracts.len() {
                 buf.append(key_field(contracts.index_get(row.local_contracts.index_get(k)).source_text))
             }
+            edges.clear()
             for k in 0..row.edges.len() {
                 let edge = row.edges.index_get(k)
-                buf.append(key_field(edge.projection) + key_field(edge.child_key))
+                let label = key_field(edge.child_key) + key_field(edge.projection) +
+                    f"{edge.guard_kind}/{edge.variant_id}/{edge.field_id}/{edge.through_ref}/"
                 let j = index.by_type.get(edge.child_key) ?? {
+                    edges.push(label + "missing")
                     if failure == "" { failure = "unresolved or exhausted"; path = edge.projection; depth = 1 }
                     continue
                 }
-                if hir_i64(graph.component.index_get(j)) == c { continue }
+                if hir_i64(graph.component.index_get(j)) == c { edges.push(label + "internal"); continue }
                 let child = index.summaries.index_get(j)
-                buf.append(key_field(child.dependency_digest))
+                edges.push(label + key_field(child.dependency_digest))
                 known = known || child.has_known_invariant
                 recursive = recursive || child.recursive_scc != ""
                 if let InvariantDiscovery.Incomplete(reason, where_key, d) = child.discovery {
@@ -237,6 +250,9 @@ fn reduce_invariants(index: InvariantIndex, contracts: DomainVec[HirContract], g
                     }
                 }
             }
+            edges.sort_by(build_less)
+            buf.append(key_field(hir_fmt_i64(edges.len())))
+            for k in 0..edges.len() { buf.append(key_field(edges.index_get(k))) }
         }
         let digest = blake3_hex(buf.finish())
         for pos in start..end {
