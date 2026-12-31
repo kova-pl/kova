@@ -2,7 +2,7 @@ import rt.atomic.{atomic_load_u64, atomic_store_u64}
 import std.task.{TaskMgr, monotonic_now_ns}
 import std.time.{Deadline}
 import std.obs.causal_graph.{CausalSliceView, ObsBatchView, ObsEventRecord, TaskId}
-import std.obs.exporter.{IsolatedObsHub, NoopObsExporter, ObsExporter, ObsExportErr, ObsOverflowPolicy}
+import std.obs.exporter.{FlushReason, FlushGuarantee, IsolatedObsHub, NoopObsExporter, ObsExporter, ObsExportErr, ObsOverflowPolicy}
 
 extern "C" fn calloc(count: i64, size: i64) -> i64
 extern "C" fn free(address: i64)
@@ -63,7 +63,68 @@ fn blocked_through_shutdown() {
     assert(fast.stats().exported_events == 33 && slow.stats().dropped_events == 30)
     let report = hub.shutdown_with_timeout(1000000)
     assert(report.timed_out && report.in_flight_after_shutdown == 1)
+    assert(report.dropped_pending_events == 33)
     atomic_store_u64(gate,2,.Release)
     assert(mgr.join(Deadline.at_ns(monotonic_now_ns()+3000000000)))
     mgr.destroy()
+}
+
+@test
+fn drop_drains_and_terminates_worker() {
+    let mut hub = IsolatedObsHub.new(4)
+    let sink = hub.add_sink(NoopObsExporter.new().into_exporter(),4,ObsOverflowPolicy.DropNewest)
+    defer sink.drop()
+    let mgr = TaskMgr.isolated(1,0)
+    let worker = sink.clone_handle()
+    assert(mgr.spawn(move || { worker.run_worker_loop(1); worker.drop() }).is_ok())
+    assert(hub.emit(ObsEventRecord.span_exit(3,TaskId.root(),1,2,3,0,"",1,20)).admitted)
+    hub.drop()
+    assert(mgr.join(Deadline.at_ns(monotonic_now_ns()+3000000000)))
+    mgr.destroy()
+    assert(sink.is_worker_exited())
+    assert(sink.stats().exported_events == 1 && sink.stats().dropped_events == 0)
+}
+
+@test
+fn bounded_collector_contention() {
+    let raw = unsafe { calloc(1,8) }
+    defer unsafe { free(raw) }
+    let gate = builtin.lossy_to[usize](raw)
+    let mut hub = IsolatedObsHub.new(4)
+    defer hub.drop()
+    let sink = hub.add_sink(NoopObsExporter.new().into_exporter(),4,ObsOverflowPolicy.DropNewest)
+    let mgr = TaskMgr.isolated(1,0)
+    assert(mgr.spawn(move || { sink.__hold_collector_lock_for_test(gate); sink.drop() }).is_ok())
+    let deadline = monotonic_now_ns()+3000000000
+    while atomic_load_u64(gate,.Acquire) == 0 && monotonic_now_ns() < deadline {}
+    assert(atomic_load_u64(gate,.Acquire) == 1)
+    assert(hub.emit(ObsEventRecord.span_exit(3,TaskId.root(),1,2,3,0,"",1,20)).admitted)
+    let report = hub.flush_with_timeout(FlushReason.Explicit,1000000)
+    let shutdown = hub.shutdown_with_timeout(0)
+    atomic_store_u64(gate,2,.Release)
+    assert(mgr.join(Deadline.at_ns(deadline)))
+    mgr.destroy()
+    assert(report.timed_out && report.unexported_events == 1 && report.elapsed_ns < 100000000)
+    assert(shutdown.timed_out && shutdown.dropped_pending_events == 1 && shutdown.elapsed_ns < 100000000)
+}
+
+@test
+fn overflow_counted_once_per_interval() {
+    let mut hub = IsolatedObsHub.new(4)
+    defer hub.drop()
+    let sink = hub.add_sink(NoopObsExporter.new().into_exporter(),1,ObsOverflowPolicy.DropNewest)
+    let r = ObsEventRecord.span_exit(3,TaskId.root(),1,2,3,0,"",1,20)
+    assert(hub.emit(r).admitted && hub.emit(r).admitted)
+    assert(hub.drain_ingress(2,0).dropped == 1)
+    let mgr = TaskMgr.isolated(1,0)
+    assert(mgr.spawn(move || { sink.run_worker_loop(1); sink.drop() }).is_ok())
+    let first = hub.flush_with_timeout(FlushReason.Explicit,1000000000)
+    let second = hub.flush_with_timeout(FlushReason.Explicit,1000000000)
+    let shutdown = hub.shutdown_with_timeout(1000000000)
+    assert(mgr.join(Deadline.at_ns(monotonic_now_ns()+3000000000)))
+    mgr.destroy()
+    assert(!first.timed_out && first.unexported_events == 1)
+    assert(match first.guarantee { FlushGuarantee.Guaranteed => false, _ => true })
+    assert(second.unexported_events == 0 && shutdown.dropped_pending_events == 0)
+    assert(match second.guarantee { FlushGuarantee.Guaranteed => true, _ => false })
 }
