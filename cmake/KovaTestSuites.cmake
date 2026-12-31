@@ -726,6 +726,11 @@ add_test(NAME kova_cross_worktree_singleflight COMMAND "${CMAKE_COMMAND}" -E env
     "KOVA_BIN=${_keel_public_exe}" "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_cross_worktree_singleflight.py")
 
+add_test(NAME kova_w37_compiler_purefix COMMAND "${CMAKE_COMMAND}" -E env
+    "KOVA_BIN=${_keel_public_exe}" "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_w37_compiler_purefix.py")
+set_tests_properties(kova_w37_compiler_purefix PROPERTIES TIMEOUT 300)
+
 function(kova_link_test_runtime target)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         # Adapters can both supply and consume runtime symbols. CMake 3.20

@@ -24,6 +24,8 @@ import stage1.host_debug_format.{
 import stage1.host_resources_cli.{resources_quota_milli}
 import stage1.obs_audit.{
     obs_audit_append_fd,
+    obs_audit_arm64,
+    obs_audit_os,
     obs_audit_write_all,
 }
 import stage1.runtime_abi.{
@@ -34,7 +36,7 @@ import stage1.runtime_abi.{
 }
 import stage1.storage.vec.{DomainVec}
 import rt.sys.mod.{HostOsKind, SysResult}
-import rt.sys.posix.{dispatch_target_syscall6}
+import rt.sys.posix.{PosixSyscallOp, dispatch_posix_syscall6}
 import std.bytes.{Bytes}
 import std.json.{JsonCursor}
 import std.mem.{ArenaMgr, ByteSize}
@@ -65,11 +67,10 @@ fn mock_scripted_partial_eintr(os: HostOsKind, arm64: bool, script_fd: i32, _add
         return SysResult { value: -1, errno: 5 }
     }
     defer one.drop()
-    let read_nr: i64 = if os == HostOsKind.MacOs { 33554435 } else if arm64 { 63 } else { 0 }
-    let r = dispatch_target_syscall6(
+    let r = dispatch_posix_syscall6(
         os,
         arm64,
-        read_nr,
+        PosixSyscallOp.Read,
         builtin.to[i64](script_fd),
         builtin.lossy_to[i64](builtin.addr(one.as_mut_ptr())),
         1,
@@ -150,10 +151,13 @@ fn test_finding5_obs_audit_write_all() {
 
     let script_fd = parse_i64(env_get("W37_SCRIPT_FD") ?? { "-1" }) ?? { -1 }
     if script_fd >= 0 {
+        let host_os = obs_audit_os()
+        let host_arm64 = obs_audit_arm64()
+        assert_msg(host_os != HostOsKind.Unknown, "host OS must be recognized for POSIX scripted test")
         assert_msg(
             obs_audit_write_all(
-                HostOsKind.Linux,
-                false,
+                host_os,
+                host_arm64,
                 builtin.lossy_to[i32](script_fd),
                 0,
                 12,
