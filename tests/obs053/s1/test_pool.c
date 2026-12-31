@@ -14,7 +14,7 @@ static void *duplicate(void *unused) {
 }
 #endif
 
-int main(void) {
+static void binding(void) {
     kova_obs_config_v3_t cfg = {.abi_size=sizeof(cfg), .expected_producers=2,
                                 .mapping_budget_bytes=4 * 65536};
     assert(kova_obs_init_v3(&cfg, 11, NULL) == KOVA_OBS_NO_BUDGET);
@@ -42,4 +42,104 @@ int main(void) {
     assert(!kova_obs_bind_v3(0, &key) && key.binding_gen == 2);
     kova_obs_unbind_v3();
     kova_obs_ring_shutdown();
+}
+
+static void scale(uint32_t workers) {
+    kova_obs_config_v3_t cfg = {.abi_size=sizeof(cfg), .expected_producers=workers,
+        .slots_per_segment=256, .segments_per_producer=4};
+    assert(!kova_obs_init_v3(&cfg, workers, NULL));
+    for (uint32_t i = 0; i < workers; ++i) {
+        assert(!kova_obs_bind_v3(i, NULL));
+        kova_obs_emit(3, 0, 0, 0, i, ~((uint64_t)i));
+        kova_obs_unbind_v3();
+    }
+    kova_obs_capture_ticket_t t;
+    kova_obs_capture_result_t result;
+    assert(!kova_obs_request_capture(1, 0, &t));
+    int rc = kova_obs_wait_persisted(t.capture_epoch, t.requested_mono_ns + 3000000000, &result);
+    assert(rc == KOVA_OBS_OK || rc == KOVA_OBS_PARTIAL);
+    assert(result.expected == workers && result.retained == workers);
+    kova_obs_reader_t *r;
+    assert(!kova_obs_reader_acquire(&r));
+    assert(kova_obs_reader_count(r) == workers);
+    for (uint32_t i = 0; i < workers; ++i) {
+        kova_obs_record_t rec;
+        assert(kova_obs_reader_frame(r, i)->base.worker_id == i);
+        assert(kova_obs_reader_record(r, i, 0, &rec));
+        assert(rec.arg0 == i && rec.arg1 == ~rec.arg0);
+    }
+    kova_obs_reader_release(r);
+    kova_obs_ring_test_reset();
+}
+
+#ifndef _WIN32
+static atomic_bool stop;
+static atomic_uint ready;
+
+static void *produce(void *arg) {
+    uint32_t id = *(uint32_t *)arg;
+    assert(!kova_obs_bind_v3(id, NULL));
+    atomic_fetch_add(&ready, 1);
+    while (!atomic_load(&stop)) {
+        kova_obs_emit(3, 0, 0, 0, id, ~((uint64_t)id));
+        obs_sleep();
+    }
+    kova_obs_unbind_v3();
+    return NULL;
+}
+
+static void *observe(void *unused) {
+    (void)unused;
+    atomic_fetch_add(&ready, 1);
+    size_t checked = 0;
+    while (!atomic_load(&stop)) {
+        kova_obs_reader_t *r;
+        if (kova_obs_reader_acquire(&r) != KOVA_OBS_OK) continue;
+        for (size_t i = 0; i < kova_obs_reader_count(r); ++i) {
+            const kova_obs_header_v3_t *h = kova_obs_reader_frame(r, i);
+            if (!h->record_count) continue;
+            kova_obs_record_t rec;
+            assert(kova_obs_reader_record(r, i, h->record_count - 1, &rec));
+            assert(rec.arg0 == h->base.worker_id && rec.arg1 == ~rec.arg0);
+            ++checked;
+        }
+        kova_obs_reader_release(r);
+        obs_sleep();
+    }
+    assert(checked);
+    return NULL;
+}
+
+static void reader_races(void) {
+    kova_obs_config_v3_t cfg = {.abi_size=sizeof(cfg), .expected_producers=64,
+        .slots_per_segment=256, .max_readers=4};
+    assert(!kova_obs_init_v3(&cfg, 1, NULL));
+    pthread_t threads[68];
+    uint32_t ids[64];
+    for (uint32_t i = 0; i < 64; ++i) {
+        ids[i] = i;
+        assert(!pthread_create(&threads[i], NULL, produce, &ids[i]));
+    }
+    for (unsigned i = 64; i < 68; ++i)
+        assert(!pthread_create(&threads[i], NULL, observe, NULL));
+    while (atomic_load(&ready) != 68) obs_sleep();
+    for (unsigned i = 0; i < 10; ++i) {
+        kova_obs_capture_ticket_t t;
+        kova_obs_capture_result_t result;
+        assert(!kova_obs_request_capture(1, 0, &t));
+        int rc = kova_obs_wait_persisted(t.capture_epoch, t.requested_mono_ns + 3000000000, &result);
+        assert(rc == KOVA_OBS_OK || rc == KOVA_OBS_PARTIAL);
+    }
+    atomic_store(&stop, true);
+    for (unsigned i = 0; i < 68; ++i) assert(!pthread_join(threads[i], NULL));
+    kova_obs_ring_test_reset();
+}
+#endif
+
+int main(void) {
+    binding();
+    for (uint32_t n = 64; n <= 512; n *= 2) scale(n);
+#ifndef _WIN32
+    reader_races();
+#endif
 }
