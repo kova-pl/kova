@@ -3,8 +3,8 @@ package kova_stage1
 
 import kova_query_build.{qbuild_make_staged_output, qbuild_cleanup_staged_dir, qbuild_publish_pgo}
 import kova_obs_pgo_map.{kova_obs_pgo_map}
-import llvm_ir_tv.{tv_resolve_effective_target}
-import stage1.pgo.kpgo_catalog.{kpgo_target}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.pgo.kpgo_codec_v2.{Target}
 import kova_obs_core.{KovaObsRecord, kova_obs_decode}
 import kova_obs_sidecar.{kova_obs_sidecar_layout}
 import stage1.pgo.kpgo_attribution.{attribution_open}
@@ -47,6 +47,13 @@ pub fn pgo_catalog_file(path: String) -> Result[PgoCatalog, String] {
     let metadata = DomainMap[i64, PgoDeclaration].new()
     defer metadata.drop()
     return cbpir_pgo_catalog(data, metadata)
+}
+
+fn pgo_resolved_target(manifest: DomainBytes) -> Result[Target, String] {
+    let wire = manifest.to_str_raw() catch { return Err("kpgo: missing target snapshot") }
+    let snapshot = kpgo_decode_v2(wire, None)?
+    defer snapshot.destroy()
+    return Ok(snapshot.target)
 }
 
 fn pgo_against(compiler: String, source: String, wire: String) -> Result[String, String] {
@@ -260,15 +267,14 @@ pub fn pgo_build(mut plan: DriverCommandPlan, compile: fn(DriverCommandPlan) -> 
     let cbpir = driver_session_path(cwd, driver_option(plan, "--emit-cbpir") ?? { "" })
     let catalog = dir + "/catalog.cbpir"
     plan.options.push(DriverOption { name: "--emit-cbpir", value: catalog })
-    let (triple, width) = tv_resolve_effective_target(driver_option(plan, "--target") ?? { "" })?
-    let target = kpgo_target(triple, "1", width, "", "", "", "", "")
+    let manifest = DomainBytes.owned_with_capacity(512) catch { return Err("kpgo: target allocation") }
+    defer manifest.drop()
+    plan.pgo_manifest = Some(manifest)
     let mut profile = ""
     if report != "" || strict || runtime {
         let source = driver_option(plan, "--pgo-use") ?? { return Err("kpgo: match reporting requires --pgo-use") }
         let input = driver_session_path(cwd, source)
         profile = read_raw(input)?
-        let checked = kpgo_decode_v2(profile, Some(target))?
-        checked.destroy()
         // S2's backend consumes only v1. Preserve that path for normal builds.
         // Explicit report builds can analyze v2 without passing it to the v1 parser.
         if report == "" { return Err("kpgo: v2 analysis requires --pgo-report on this backend") }
@@ -287,11 +293,14 @@ pub fn pgo_build(mut plan: DriverCommandPlan, compile: fn(DriverCommandPlan) -> 
     plan.options.push(DriverOption { name: "-o", value: tmp })
     let status = compile(plan)
     if status != 0 { return Ok(status) }
+    let target = pgo_resolved_target(manifest)?
     let cat = pgo_catalog_file(catalog)?
     defer cat.destroy()
     let mut json = ""
     let mut wire = ""
     if profile != "" {
+        let checked = kpgo_decode_v2(profile, Some(target))?
+        checked.destroy()
         let minimum = driver_unsigned(driver_option(plan, "--pgo-min-match") ?? { "70" }) ?? { 70 }
         let level = driver_option(plan, "--pgo-feedback") ?? { "safe" }
         json = profile_match_report(profile, cat, strict, builtin.lossy_to[i64](minimum), runtime, level)?

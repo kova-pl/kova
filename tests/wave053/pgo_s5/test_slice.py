@@ -94,6 +94,14 @@ class Feedback(unittest.TestCase):
         self.assertEqual(diff["dropped"], [0, 5])
         self.assertGreater(diff["changed"], 0)
 
+    def test_target_semantics(self):
+        profile = self.capture(self.build_map())
+        args = ("--pgo-use", profile, "--pgo-report", "report", "-o", "candidate")
+        for flag in ("--cpu=native", "--coro-mode=stackless"):
+            self.invoke(KOVA, "build", "app.kova", flag, *args, error="incompatible target")
+            self.assertFalse((self.work / "candidate").exists())
+        self.invoke(KOVA, "build", "app.kova", "--cpu=generic", *args)
+
     def test_strict_publication(self):
         profile = self.capture(self.build_map())
         args = ("--pgo-use", profile, "--pgo-report", "match.json", "--pgo-strict",

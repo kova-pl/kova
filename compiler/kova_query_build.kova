@@ -7,6 +7,9 @@
 package kova_stage1
 
 import std.fs.{OsFs}
+import llvm_ir_tv.{tv_resolve_effective_target}
+import stage1.pgo.kpgo_catalog.{kpgo_target}
+import stage1.pgo.kpgo_codec_v2.{Profile, kpgo_encode_v2}
 import stage1.pgo.kpgo_codec.{kpgo_index, KpgoCounts, KpgoIndex}
 import stage1.diagnostics.repair.{diagnostic_recipe_hint}
 import stage1.pgo.kpgo_ir.{kpgo_instrument, kpgo_annotate}
@@ -5184,6 +5187,48 @@ fn qbuild_render_package_ll(db: QueryDb, pid: u32, is_entry: bool, target: LilTa
     return kpgo_instrument(result.ll, pkg, cfg.pgo_profile, target.triple, cfg.pgo_build_id)
 }
 
+// Freeze the same semantic inputs for maps, profile consumers and
+// comparison builds. Never include scratch paths, mtimes or the profile.
+fn qbuild_pgo_manifest(out: DomainBytes, cfg: QbuildBackendConfig, cpu_profile: String,
+                       policy: String, proofs: DomainVec[String], live: bool) -> Result[void, String] {
+    if out.len() != 0 { return Err("kpgo: expected one compilation target") }
+    let (triple, width) = tv_resolve_effective_target(cfg.target_triple)?
+    if cfg.env.cpu == "native" && cpu_profile == "" { return Err("kpgo: unresolved native CPU features") }
+    let mut opts = qbuild_llvm_options(cfg, true)
+    opts.libc_mode = cfg.libc_mode
+    let roots = host_llvm_default_roots_for(cfg.session)
+    let (pre, post, runtime) = qbuild_link_runtime_plan(cfg, opts, if cfg.shared { 2 } else { 1 }, roots)?
+    defer pre.drop()
+    defer post.drop()
+    let mut abi = "kova.runtime.v2\n" + runtime + "\ncrt=" + cfg.crt_mode + "\nlibc=" + cfg.libc_mode
+    for paths in [pre, post] {
+        for path in paths {
+            let (_, digest) = qbuild_link_archive_content(path)?
+            if digest == "" { return Err("kpgo: missing runtime content digest") }
+            abi = abi + "\n" + digest
+        }
+    }
+    let libs = lil_resolve_native_runtime_libs(roots, opts, cfg.shared, cfg.session)?
+    let manager = policy + "\nallocator=" + libs.allocator + "\nruntime=" + runtime +
+        "\nsan_mem=" + (if cfg.sanitize_mem { "1" } else { "0" })
+    scan_sort_str_vec(proofs)
+    let mut pco = if live { "pco-live-v1" } else { "pco-off" }
+    for proof in proofs { pco = pco + "\n" + proof }
+    let coroutine = "stackless\nmode=" + cfg.coro_mode + "\ncleanup=" + (if query_cleanup_verify_enabled() { "verified" } else { "default" })
+    let calling = "backend=" + qbuild_direct_tag(cfg) + "\nopt=" + i64_text(cfg.opt_level) +
+        "\nshared=" + (if cfg.shared { "1" } else { "0" }) + "\nexport=" + (if cfg.export_only { "1" } else { "0" }) +
+        "\ncgus=" + cfg.session.cgu_count + "\ncgu_mode=" + cfg.session.cgu_mode
+    let features = "cpu=" + cfg.env.cpu + "\nhost=" + cpu_profile + "\nsan=" + i64_text(builtin.to[i64](cfg.sanitizer)) +
+        "\nmerge_off=" + cfg.session.no_merge_functions + "\nsize=" + (if cfg.size_opt { "1" } else { "0" }) +
+        "\nstrip=" + (if cfg.strip_diagnostics { "1" } else { "0" })
+    let target = kpgo_target(triple, blake3_hex(abi), width, manager, blake3_hex(pco), coroutine, calling, features)
+    // Reuse the checked v2 wire to carry binary digests past arena teardown.
+    let snapshot = Profile.create(target, target.compatibility)
+    defer snapshot.destroy()
+    out.append_str(kpgo_encode_v2(snapshot)?) catch { return Err("kpgo: target snapshot allocation") }
+    return Ok(void)
+}
+
 fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings: HostBuildTimings, started_ns: i64, progress: ReplayProgress) -> i64 {
     let mut affected_test_filters = DomainVec[String].new()
     affected_test_filters.reserve(4)
@@ -5472,13 +5517,13 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         ptr_align: qdb_u32(resolved_ptr_bytes),
         max_copy_bytes: 64
     }
-    let cache_target = compiler_id + "\n" + qbuild_resolve_direct_triple(target_triple) +
-        "\n" + query_semantic_policy_fingerprint(
+    let policy = query_semantic_policy_fingerprint(
             env_get("KOVA_ASPECT_MODE") ?? "",
             env_get("KOVA_REQUIRE_TYPE_OPENNESS") ?? "",
             query_cleanup_verify_enabled(),
             sess.share_generics,
         )
+    let cache_target = compiler_id + "\n" + qbuild_resolve_direct_triple(target_triple) + "\n" + policy
     qdb_cfg.cache_salt = query_hash_fnv64(cache_target)
     if !str_eq(emit_analysis_path, "") || validate_tv {
         qdb_cfg.max_artifact_entries = 0
@@ -5774,6 +5819,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             return 1
         }
     }
+    let proofs = DomainVec[String].new()
+    defer proofs.drop()
     if has_pco_facts {
         let mut consumed: i64 = 0
         if let Some(solver) = z3_resolve_solver("") {
@@ -5783,6 +5830,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                 consumed += count
                 if let Some(snapshot) = db.query_pco_plan(pid) {
                     cfg.codegen_mode = cfg.codegen_mode + "\npco=" + snapshot.receipt
+                    if plan.pgo_manifest.is_some() { proofs.push(snapshot.receipt) }
                 }
             }
         } else { let _ = stage1_stderr("PCO: solver unavailable, retaining checks\n") }
@@ -5858,6 +5906,9 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                 match flush_pkg_to_cache(qdb_cache_dir, db, pr.pkg_id) { Ok(_) => {}, Err(_) => {} }
             }
         }
+    }
+    if let Some(out) = plan.pgo_manifest {
+        qbuild_pgo_manifest(out, cfg, cpu_profile, policy, proofs, has_pco_facts) catch err { return qbuild_err(err) }
     }
     if !str_eq(emit_cbpir_path, "") {
         let entry_art = db.pkg_artifacts.index_get(qdb_i64(graph.entry_pkg_id))
