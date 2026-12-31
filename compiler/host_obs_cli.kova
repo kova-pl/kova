@@ -85,7 +85,7 @@ fn hoc_usage() {
     println("  decode <file.kobs> [--format text|jsonl]")
     println("  decode and inspect accept --card=auto|incident|memory|diff|compile|ui [--format agent|json|text]")
     println("  verify <file.kobs> --symbols <file.kova_sym>")
-    println("  export-profile <file.kobs|file.kova-capsule> [--out <profile.json>] [--build-id <id>] [--platform <os-arch>] [--scenario <file.json>] [--format json|text]")
+    println("  export-profile <file.kobs|file.kbnd|file.kova-capsule> [--worker <id>] [--out <profile.json>] [--build-id <id>] [--platform <os-arch>] [--scenario <file.json>] [--format json|text]")
     println("  profile-diff <baseline.json> <candidate.json> [--enable-baseline-gate | --baseline-gate=on|off] [--allow-cross-build] [--min-samples <n>] [--max-peak-growth-pct <n>] [--max-bucket-shift-pct <n>] [--max-drift-pct <n>] [--format text|json]")
     println("  profile-to-sim <profile.json> [--diff <diff.json> | --baseline <base.json>] [--envelope <replay_envelope.json>] [--seed <u64>] [--latency-sla-us <n>] [--mem-budget-bytes <n>] [--min-samples <n>] [--host-platform <os-arch>] [--strict] [--format text|json|agent] [--json] [--out <file>]")
     println("  Decode and file cards accept --symbols auto|off|file:<path> and repeatable --symbol-store <dir>")
@@ -420,7 +420,7 @@ fn kova_obs_auto_card(mut events: Vec[KovaObsRecord]) -> String {
         if domain == "compile" { return "compile" }
         if domain == "ui" { ui = true }
         if domain == "memory" { memory = true }
-        if event.kind == KOVA_OBS_LATENCY { latency = true }
+        if kova_obs_poll_completion(event.kind) { latency = true }
         if event.kind == 0x4001 || event.kind == 0x4002 || event.kind == 0x2005 ||
             (event.kind >= 0x1003 && event.kind <= 0x1008) { incident = true }
     }
@@ -483,7 +483,7 @@ fn kova_obs_file(options: KovaObsOptions, symbols: String, stores: []String) -> 
                 kind: if kind == KOVA_OBS_SHRINK { KOVA_OBS_POOL_TRIM } else { kind },
                 arg0: event.arg1, arg1: event.arg0 & 0xffffffff, aux: 0 })
         } else if o.command == "diff" {
-            if kind != KOVA_OBS_LATENCY { continue }
+            if !kova_obs_poll_completion(kind) { continue }
             if numeric <= 4294967295 && builtin.to[u64](event.loc_id) != numeric { continue }
             if seen && site != event.loc_id {
                 if options.operation == "" { continue }
@@ -492,9 +492,8 @@ fn kova_obs_file(options: KovaObsOptions, symbols: String, stores: []String) -> 
             if !seen && o.operation == "" { o.operation = f"{event.loc_id}" }
             site = event.loc_id
             seen = true
-            // POLL_END carries elapsed nanoseconds and a sequence number.
-            slots.push(KovaObsRawEvent { task_id: task, site_id: site, kind: kind,
-                arg0: event.arg0/1000, arg1: 0, aux: 0 })
+            slots.push(KovaObsRawEvent { task_id: task, site_id: site, kind: KOVA_OBS_POLL_DURATION,
+                arg0: event.arg0, arg1: event.arg1, aux: 0 })
         } else if (kind >= 0x1003 && kind <= 0x1008) || kind == 0x4001 || kind == 0x4002 || kind == 0x2005 {
             // Edge arg1 is a generation, never a blocked duration.
             slots.push(KovaObsRawEvent { task_id: task, site_id: event.loc_id, kind: kind,
@@ -582,6 +581,7 @@ fn kova_obs_export_profile_cmd(argv: DomainVec[String]) -> Result[i64, String] {
     let mut build_id = ""
     let mut platform_arg = ""
     let mut scenario_path = ""
+    let mut worker: Option[u64] = None
     let mut format = "json"
     let seen = DomainVec[String].new()
     defer seen.drop()
@@ -601,7 +601,7 @@ fn kova_obs_export_profile_cmd(argv: DomainVec[String]) -> Result[i64, String] {
         }
         let equals = hoc_split(arg, 61)
         let key = if equals < 0 { arg } else { str_slice(arg, 0, equals) }
-        if key != "--out" && key != "--build-id" && key != "--platform" && key != "--scenario" && key != "--format" {
+        if key != "--worker" && key != "--out" && key != "--build-id" && key != "--platform" && key != "--scenario" && key != "--format" {
             return Err("invalid export-profile option " + key)
         }
         for prior in seen { if prior == key { return Err("duplicate " + key) } }
@@ -614,6 +614,7 @@ fn kova_obs_export_profile_cmd(argv: DomainVec[String]) -> Result[i64, String] {
         if key == "--out" { out_path = value }
         else if key == "--build-id" { build_id = value }
         else if key == "--platform" { platform_arg = value }
+        else if key == "--worker" { worker = Some(hoc_number(value,4294967295)?) }
         else if key == "--scenario" { scenario_path = value }
         else if key == "--format" { format = value }
     }
@@ -634,11 +635,11 @@ fn kova_obs_export_profile_cmd(argv: DomainVec[String]) -> Result[i64, String] {
     defer owner.drop()
     let address = unsafe { builtin.lossy_to[i64](builtin.addr(owner.as_mut_ptr())) }
     let [..data] = buffer_slice[u8](address, owner.len())
-    let is_kobs = data.len() >= 4 && obs_read_le(data, 0, 4) == 0x53424f4b
-    let profile = if is_kobs {
+    let magic = obs_read_le(data, 0, 4)
+    let profile = if magic == 0x53424f4b || magic == 0x444e424b {
         let mut raw_events = Vec[KovaObsRecord].new()
         defer raw_events.drop()
-        let header = kova_obs_decode(data, mut raw_events)?
+        let header = kova_obs_decode_worker(data, worker, mut raw_events)?
         let kobs_hdr = ObsProfileKobsHeader {
             machine: header.identity.machine,
             build_id_kind: header.identity.kind,
@@ -657,6 +658,7 @@ fn kova_obs_export_profile_cmd(argv: DomainVec[String]) -> Result[i64, String] {
         }
         obs_profile_from_kobs(kobs_hdr, events, build_id, platform_arg, host_os(), host_arch(), scenario)
     } else {
+        if worker.is_some() { return Err("--worker requires a KOBS or KBND recording") }
         let text = driver_tool_read(input_path)?
         obs_profile_from_capsule_json(text, build_id, platform_arg, host_os(), host_arch(), scenario)?
     }
