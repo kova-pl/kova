@@ -1,0 +1,68 @@
+package fv_s1_evidence_test
+
+import stage1.verify.proof_api
+import stage1.pir.pco_plan
+import stage1.kova_hir_proof_index.{ProofTarget, ConcreteFnIdentity}
+import stage1.storage.vec.{DomainVec}
+import std.collections.{Vec}
+
+@test("typed operation keys exclude HIR coordinates and separate predicates and widths")
+fn operations() {
+    let mut target = ProofTarget { triple: "arch", pointer_bytes: 8, pointer_bits: 64, pointer_align: 8,
+        byte_order: "little", data_layout_digest: "layout", assertion_profile: "full",
+        arithmetic_semantics: "checked", abi_digest: "abi" }
+    let id = ConcreteFnIdentity { package_id: "pkg", module_id: "m", origin_symbol: "id",
+        concrete_symbol: "id_u", concrete_type_args: DomainVec[String].new(), effect_mask: 0,
+        impl_digest: "", signature_digest: "signature", concrete_fn_id: "instance", complete: true }
+    id.concrete_type_args.push("usize")
+    let key = pco_concrete_function(id, target, "b", "c", "m", "d", "f") catch { assert(false); return }
+    target.pointer_bits = 32
+    if let Ok(_) = pco_concrete_function(id, target, "b", "c", "m", "d", "f") { assert(false) }
+    target.pointer_bytes = 4
+    let narrow = pco_concrete_function(id, target, "b", "c", "m", "d", "f") catch { assert(false); return }
+    assert(key.format() != narrow.format())
+    let mut op = OperationIdentity { concrete_fn_id: "instance", hir_id: 3, is_statement: false, preorder: 2,
+        operation_id: stable_operation_id("instance", false, 2, "div", "typed", "then"),
+        operation_kind: "div", operand_identity: "a/b", type_identity: "i32", signedness: true,
+        bit_width: 32, control_flow_context: "then" }
+    let site = pco_build_site_key(key, op, Some(FactKind.NoOverflow))
+    op.hir_id = 79
+    assert(site.format() == pco_build_site_key(key, op, Some(FactKind.NoOverflow)).format())
+    assert(site.format() != pco_build_site_key(key, op, Some(FactKind.NonZeroDiv)).format())
+    assert(op.operation_id != stable_operation_id("instance", false, 2, "div", "typed", "else"))
+    assert(code_epoch_digest("id", "a", "plan", "r") != code_epoch_digest("id", "b", "plan", "r"))
+}
+
+@test("missing, bounded and incomplete obligations cannot authorize removal")
+fn coverage() {
+    let mut d = DimensionCoverage { verdict: DimensionVerdict.Proved, expected: 2,
+        generated: 1, discharged: 1, failed: 0, incomplete: 0, reason: "" }
+    assert(!d.discharged_completely())
+    d.generated = 2
+    d.discharged = 2
+    assert(d.discharged_completely())
+    d.incomplete = 1
+    assert(!d.discharged_completely())
+    d.incomplete = 0
+    d.verdict = DimensionVerdict.Bounded
+    assert(!d.discharged_completely())
+}
+
+@test("plan and artifact digests bind generations, framed inputs and emitted operations")
+fn artifact_binding() {
+    let mut records = Vec[String].new()
+    records.push("a")
+    records.push("bc")
+    let plan = pco_plan_digest("target", "input", "entry", 1, records)
+    assert(plan != pco_plan_digest("target", "input", "entry", 2, records))
+    let mut other = Vec[String].new()
+    other.push("ab")
+    other.push("c")
+    assert(plan != pco_plan_digest("target", "input", "entry", 1, other))
+    let emitted = synthetic_operation_id("parent", "split", 0, "inst")
+    assert(emitted != synthetic_operation_id("parent", "split", 1, "inst"))
+    assert(emitted != synthetic_operation_id("parent", "split", 0, "other"))
+    let epoch = code_epoch_digest("build", "artifact", plan, "revision")
+    assert(epoch != code_epoch_digest("build", "artifact", plan, "patch"))
+    assert(optimization_manifest_digest("{}") != optimization_manifest_digest("{\"rows\":[]}"))
+}
