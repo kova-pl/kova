@@ -496,7 +496,7 @@ static void block_on_guard_cleanup(void* raw, keel_cleanup_reason_t reason) {
     }
 
     if (ctx) {
-        ctx->sync_wait = g->prev_sw;
+        atomic_store_explicit(&ctx->sync_wait, g->prev_sw, memory_order_release);
         ctx->is_sync_block_on = g->prev_is_sync;
     }
 
@@ -612,7 +612,7 @@ static void block_on_run_guarded(keel_task_ctx_t* ctx, keel_sl_sync_wait_t* sw,
     block_on_guard_t guard = {
         .ctx = ctx,
         .sw = sw,
-        .prev_sw = ctx->sync_wait,
+        .prev_sw = atomic_load_explicit(&ctx->sync_wait, memory_order_relaxed),
         .prev_active_frame = prev_active_frame,
         .prev_frame_head = prev_frame_head,
         .prev_is_sync = ctx->is_sync_block_on,
@@ -690,7 +690,7 @@ static void block_on_run_guarded(keel_task_ctx_t* ctx, keel_sl_sync_wait_t* sw,
         }
     }
 
-    ctx->sync_wait = sw;
+    atomic_store_explicit(&ctx->sync_wait, sw, memory_order_release);
     ctx->is_sync_block_on = 1;
     if (root_frame) {
         root_frame->async_hdr.parent = NULL;

@@ -158,6 +158,7 @@ static void test_m5_bug7_preserve_poisoned_ownership(void) {
  * ============================================================ */
 extern int32_t kova_slock_try_acquire(void* lock, int32_t kind);
 extern void kova_slock_release_and_grant(void* lock, int32_t kind);
+extern size_t kova_sl_lock_waiter_count_for_test(void* lock);
 
 typedef struct {
     keel_coro_frame_hdr_t hdr;
@@ -268,9 +269,12 @@ static void test_m5_bug8_fifo_queued_locks(void) {
         tasks[i].in_cs = &in_cs;
         CHECK(keel_sl_sched_spawn_frame(sched, sl_mtx_task_init, &tasks[i], NULL) == 0);
     }
-    /* Wait briefly so tasks queue into the FIFO admission domain. */
-    uint64_t wait_until = keel_monotonic_now_ns() + 20000000ULL;
-    while (keel_monotonic_now_ns() < wait_until) keel_wait_spin_yield();
+    /* Wait deterministically until all N tasks have queued into the FIFO domain. */
+    uint64_t wait_until = keel_monotonic_now_ns() + 5000000000ULL;
+    while (kova_sl_lock_waiter_count_for_test(&mtx) < (size_t)N) {
+        CHECK(keel_monotonic_now_ns() < wait_until);
+        keel_wait_spin_yield();
+    }
     /* None should have entered CS while mtx is held. */
     CHECK(atomic_load_explicit(&done, memory_order_acquire) == 0);
     keel_mutex_unlock(&mtx);
@@ -291,14 +295,21 @@ static void test_m5_bug8_fifo_queued_locks(void) {
     pthread_t wt, rt;
     CHECK(pthread_create(&wt, NULL, rw_writer_thread, &wa) == 0);
     while (!atomic_load_explicit(&w_started, memory_order_acquire)) keel_wait_spin_yield();
-    wait_until = keel_monotonic_now_ns() + 15000000ULL;
-    while (keel_monotonic_now_ns() < wait_until) keel_wait_spin_yield();
+    /* P1 #8: Wait deterministically until W1 is queued under the shard gate. */
+    wait_until = keel_monotonic_now_ns() + 5000000000ULL;
+    while (kova_sl_lock_waiter_count_for_test(&rw) < 1u) {
+        CHECK(keel_monotonic_now_ns() < wait_until);
+        keel_wait_spin_yield();
+    }
     /* While W1 is queued, a fast non-blocking reader MUST NOT bypass W1! */
     CHECK(kova_slock_try_acquire(&rw, 1) == 0);
     CHECK(pthread_create(&rt, NULL, rw_reader_thread, &ra) == 0);
     while (!atomic_load_explicit(&r_started, memory_order_acquire)) keel_wait_spin_yield();
-    wait_until = keel_monotonic_now_ns() + 15000000ULL;
-    while (keel_monotonic_now_ns() < wait_until) keel_wait_spin_yield();
+    wait_until = keel_monotonic_now_ns() + 5000000000ULL;
+    while (kova_sl_lock_waiter_count_for_test(&rw) < 2u) {
+        CHECK(keel_monotonic_now_ns() < wait_until);
+        keel_wait_spin_yield();
+    }
     keel_rwlock_read_unlock(&rw);
     pthread_join(wt, NULL);
     pthread_join(rt, NULL);
@@ -312,8 +323,11 @@ static void test_m5_bug8_fifo_queued_locks(void) {
     poison_waiter_arg_t pa = {.mtx = &pmtx, .done = &p_done, .poisoned_ok = &p_ok};
     pthread_t pt;
     CHECK(pthread_create(&pt, NULL, poison_waiter_thread, &pa) == 0);
-    wait_until = keel_monotonic_now_ns() + 15000000ULL;
-    while (keel_monotonic_now_ns() < wait_until) keel_wait_spin_yield();
+    wait_until = keel_monotonic_now_ns() + 5000000000ULL;
+    while (kova_sl_lock_waiter_count_for_test(&pmtx) < 1u) {
+        CHECK(keel_monotonic_now_ns() < wait_until);
+        keel_wait_spin_yield();
+    }
     keel_mutex_mark_poisoned(&pmtx);
     keel_mutex_unlock(&pmtx);
     pthread_join(pt, NULL);
@@ -836,6 +850,272 @@ static void test_vt_opt3_owner_local_dispatch(void) {
            elided1, elided2);
 }
 
+/* ============================================================
+ * Astra High R1 Regression Tests (P0 #2, P1 #4, P1 #5, P1 #6, P1 #7)
+ * ============================================================ */
+extern keel_sl_sched_t* kova_sl_attach(keel_ws_sched_t* pool, size_t max_tasks);
+extern size_t kova_sl_tw_pool_live_count(void);
+
+static void test_p0_2_attached_pool_timer_teardown(void) {
+    kova_sl_tw_stats_reset();
+    size_t live_before = kova_sl_tw_pool_live_count();
+    for (int iter = 0; iter < 8; ++iter) {
+        keel_ws_sched_t* pool = keel_ws_sched_create(1, 32);
+        CHECK(pool != NULL);
+        keel_sl_sched_t* sched = kova_sl_attach(pool, 32);
+        CHECK(sched != NULL);
+        _Atomic int done = 0;
+        tw_pool_sleep_t sleep_task;
+        memset(&sleep_task, 0, sizeof(sleep_task));
+        sleep_task.ns = 180000000; /* 180 ms -> enters worker wheel */
+        sleep_task.done = &done;
+        uint64_t armed_before = 0;
+        kova_sl_tw_stats_read(&armed_before, NULL, NULL);
+        CHECK(keel_sl_sched_spawn_frame(sched, tw_pool_sleep_init, &sleep_task, NULL) == 0);
+        uint64_t deadline = keel_monotonic_now_ns() + 5000000000ULL;
+        for (;;) {
+            uint64_t armed_now = 0;
+            kova_sl_tw_stats_read(&armed_now, NULL, NULL);
+            if (armed_now > armed_before) break;
+            CHECK(keel_monotonic_now_ns() < deadline);
+            keel_wait_spin_yield();
+        }
+        /* Destroy stackless scheduler BEFORE externally owned worker pool (manager.kova order)! */
+        keel_sl_sched_destroy(sched);
+        keel_ws_sched_destroy(pool);
+    }
+    uint64_t hits = 0, slabs = 0, remote = 0;
+    size_t retained = 999;
+    kova_sl_tw_pool_stats_read(&hits, &slabs, &remote, &retained);
+    CHECK(kova_sl_tw_pool_live_count() == live_before);
+    CHECK(retained == 0u);
+    printf("  [OK] p0_2_attached_pool_timer_teardown (live=%zu retained=%zu)\n",
+           kova_sl_tw_pool_live_count(), retained);
+}
+
+typedef struct {
+    void* lock;
+    bool is_rw;
+    _Atomic bool held;
+} unlock_later_arg_t;
+
+static void* unlock_later_thread(void* raw) {
+    unlock_later_arg_t* a = (unlock_later_arg_t*)raw;
+    if (a->is_rw) CHECK(keel_rwlock_write_lock((keel_rwlock_t*)a->lock));
+    else CHECK(keel_mutex_lock((keel_mutex_t*)a->lock));
+    atomic_store_explicit(&a->held, true, memory_order_release);
+    uint64_t deadline = keel_monotonic_now_ns() + 5000000000ULL;
+    while (kova_sl_lock_waiter_count_for_test(a->lock) < 1u) {
+        CHECK(keel_monotonic_now_ns() < deadline);
+        keel_wait_spin_yield();
+    }
+    if (a->is_rw) keel_rwlock_write_unlock((keel_rwlock_t*)a->lock);
+    else keel_mutex_unlock((keel_mutex_t*)a->lock);
+    return NULL;
+}
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    void* lock;
+    bool is_rw;
+    bool acquired;
+    int step;
+} block_on_lock_frame_t;
+
+static void test_p1_4_standalone_block_on_contended_lock(void) {
+    /* 1. Contended mutex initialized directly on standalone ctx BEFORE block_on_frame
+     *    attaches sync_wait (deferred enrollment path!). */
+    keel_mutex_t mtx;
+    keel_mutex_init(&mtx);
+    unlock_later_arg_t ua = {.lock = &mtx, .is_rw = false, .held = false};
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, unlock_later_thread, &ua) == 0);
+    while (!atomic_load_explicit(&ua.held, memory_order_acquire)) keel_wait_spin_yield();
+    keel_task_ctx_t ctx;
+    keel_task_ctx_init(&ctx, 4096);
+    block_on_lock_frame_t root = {.lock = &mtx, .is_rw = false, .step = 1};
+    keel_coro_frame_hdr_t* child = keel_sl_mutex_lock_init(&ctx, &mtx, &root.acquired);
+    CHECK(child != NULL); /* deferred enrollment! */
+    keel_sl_block_on_frame(&ctx, child);
+    pthread_join(th, NULL);
+    CHECK(root.acquired);
+    /* block_on_guard_cleanup automatically unwound the acquired lock cleanup! */
+    CHECK(atomic_load_explicit(&mtx.locked, memory_order_acquire) == 0);
+    keel_task_ctx_destroy(&ctx);
+
+    /* 2. Contended rwlock write initialized directly on standalone ctx BEFORE block_on_frame. */
+    keel_rwlock_t rw;
+    keel_rwlock_init(&rw);
+    unlock_later_arg_t rwa = {.lock = &rw, .is_rw = true, .held = false};
+    CHECK(pthread_create(&th, NULL, unlock_later_thread, &rwa) == 0);
+    while (!atomic_load_explicit(&rwa.held, memory_order_acquire)) keel_wait_spin_yield();
+    keel_task_ctx_init(&ctx, 4096);
+    block_on_lock_frame_t rw_root = {.lock = &rw, .is_rw = true, .step = 1};
+    child = keel_sl_rwlock_write_lock_init(&ctx, &rw, &rw_root.acquired);
+    CHECK(child != NULL);
+    keel_sl_block_on_frame(&ctx, child);
+    pthread_join(th, NULL);
+    CHECK(rw_root.acquired);
+    CHECK(atomic_load_explicit(&rw.state, memory_order_acquire) == 0);
+    keel_task_ctx_destroy(&ctx);
+
+    printf("  [OK] p1_4_standalone_block_on_contended_lock\n");
+}
+
+typedef struct {
+    keel_rwlock_t* rw;
+    _Atomic int* readers_inside;
+    _Atomic int* max_readers;
+    _Atomic int* done;
+    _Atomic bool* release_readers;
+    int my_order;
+    _Atomic int* seq;
+} cohort_reader_arg_t;
+
+static void* cohort_reader_thread(void* raw) {
+    cohort_reader_arg_t* a = (cohort_reader_arg_t*)raw;
+    CHECK(keel_rwlock_read_lock(a->rw));
+    int inside = atomic_fetch_add_explicit(a->readers_inside, 1, memory_order_acq_rel) + 1;
+    int prev_max = atomic_load_explicit(a->max_readers, memory_order_relaxed);
+    while (inside > prev_max &&
+           !atomic_compare_exchange_weak_explicit(a->max_readers, &prev_max, inside,
+                                                  memory_order_relaxed, memory_order_relaxed)) {
+    }
+    atomic_fetch_add_explicit(a->done, 1, memory_order_release);
+    while (!atomic_load_explicit(a->release_readers, memory_order_acquire)) {
+        keel_wait_spin_yield();
+    }
+    atomic_fetch_sub_explicit(a->readers_inside, 1, memory_order_acq_rel);
+    keel_rwlock_read_unlock(a->rw);
+    return NULL;
+}
+
+static void test_p1_5_reader_cohort_over_32(void) {
+    enum { READERS = 44 };
+    keel_rwlock_t rw;
+    keel_rwlock_init(&rw);
+    CHECK(keel_rwlock_write_lock(&rw));
+    _Atomic int inside = 0, max_r = 0, done = 0;
+    _Atomic bool release_readers = false;
+    pthread_t rth[READERS];
+    cohort_reader_arg_t rargs[READERS];
+    for (int i = 0; i < READERS; ++i) {
+        rargs[i] = (cohort_reader_arg_t){
+            .rw = &rw, .readers_inside = &inside, .max_readers = &max_r,
+            .done = &done, .release_readers = &release_readers,
+        };
+        CHECK(pthread_create(&rth[i], NULL, cohort_reader_thread, &rargs[i]) == 0);
+    }
+    uint64_t deadline = keel_monotonic_now_ns() + 5000000000ULL;
+    while (kova_sl_lock_waiter_count_for_test(&rw) < READERS) {
+        CHECK(keel_monotonic_now_ns() < deadline);
+        keel_wait_spin_yield();
+    }
+    /* Queue a trailing writer behind all 44 readers. */
+    _Atomic int seq = 0;
+    _Atomic bool w_started = false;
+    rw_order_arg_t wa = {.rw = &rw, .seq = &seq, .started = &w_started, .my_order = -1};
+    pthread_t wth;
+    CHECK(pthread_create(&wth, NULL, rw_writer_thread, &wa) == 0);
+    while (kova_sl_lock_waiter_count_for_test(&rw) < READERS + 1) {
+        CHECK(keel_monotonic_now_ns() < deadline);
+        keel_wait_spin_yield();
+    }
+    /* Release write lock: ALL 44 readers MUST wake & enter concurrently (no dropped >32 batch)! */
+    keel_rwlock_write_unlock(&rw);
+    while (atomic_load_explicit(&done, memory_order_acquire) < READERS) {
+        CHECK(keel_monotonic_now_ns() < deadline);
+        keel_wait_spin_yield();
+    }
+    CHECK(atomic_load_explicit(&max_r, memory_order_acquire) == READERS);
+    atomic_store_explicit(&release_readers, true, memory_order_release);
+    for (int i = 0; i < READERS; ++i) pthread_join(rth[i], NULL);
+    pthread_join(wth, NULL);
+    CHECK(wa.my_order == 0);
+    printf("  [OK] p1_5_reader_cohort_over_32 (max_concurrent=%d/%d)\n",
+           atomic_load_explicit(&max_r, memory_order_acquire), READERS);
+}
+
+static _Atomic bool g_p1_6_entered;
+static _Atomic bool g_p1_6_allow_return;
+
+static int64_t p1_6_slow_42(void* arg) {
+    (void)arg;
+    atomic_store_explicit(&g_p1_6_entered, true, memory_order_release);
+    while (!atomic_load_explicit(&g_p1_6_allow_return, memory_order_acquire)) {
+        keel_wait_spin_yield();
+    }
+    return 42;
+}
+
+static void test_p1_6_sl_offload_post_completion_cancel(void) {
+    void* pool = kova_offload_default_pool();
+    CHECK(pool != NULL);
+    atomic_store_explicit(&g_p1_6_entered, false, memory_order_release);
+    atomic_store_explicit(&g_p1_6_allow_return, false, memory_order_release);
+
+    keel_task_ctx_t ctx;
+    keel_task_ctx_init(&ctx, 4096);
+    int64_t result = -1;
+    int32_t status = -1;
+    keel_coro_frame_hdr_t* frame = keel_sl_offload_run_init(
+        &ctx, pool, p1_6_slow_42, NULL, NULL, &result, &status);
+    CHECK(frame != NULL);
+
+    /* Wait until worker is RUNNING, allow it to return 42, wait until DONE,
+     * THEN mark task canceled and resume sl_offload_resume! */
+    uint64_t deadline = keel_monotonic_now_ns() + 5000000000ULL;
+    while (!atomic_load_explicit(&g_p1_6_entered, memory_order_acquire)) {
+        CHECK(keel_monotonic_now_ns() < deadline);
+        keel_wait_spin_yield();
+    }
+    atomic_store_explicit(&g_p1_6_allow_return, true, memory_order_release);
+    /* Give worker time to transition DONE && IO_OK (and poll wait_phase via small sleep). */
+    uint64_t pause_until = keel_monotonic_now_ns() + 15000000ULL;
+    while (keel_monotonic_now_ns() < pause_until) keel_wait_spin_yield();
+
+    atomic_store_explicit(&ctx.canceled, 1u, memory_order_release);
+    keel_sl_block_on_frame(&ctx, frame);
+    keel_task_ctx_destroy(&ctx);
+
+    CHECK(status == (int32_t)KEEL_IO_OK);
+    CHECK(result == 42);
+    printf("  [OK] p1_6_sl_offload_post_completion_cancel (status=%d result=%" PRId64 ")\n",
+           status, result);
+}
+
+static void test_p1_7_timer_uint64_max_boundary(void) {
+    kova_timer_wheel_t* tw = calloc(1, sizeof(*tw));
+    CHECK(tw != NULL);
+    uint64_t base = UINT64_MAX - 5000000ULL; /* within 5 ms of UINT64_MAX */
+    CHECK(kova_timer_wheel_init(tw, base));
+
+    _Atomic int fired_a = 0, fired_b = 0;
+    uint64_t dl_a = UINT64_MAX - 100000ULL; /* ceil tick * 1ms overflows UINT64_MAX! */
+    uint64_t dl_b = UINT64_MAX - 1ULL;      /* ceil tick * 1ms overflows UINT64_MAX! */
+    kova_tw_entry_t ea = {.on_fire = subtick_fire_cb, .arg = &fired_a};
+    kova_tw_entry_t eb = {.on_fire = subtick_fire_cb, .arg = &fired_b};
+    kova_timer_wheel_insert_owner(tw, &ea, dl_a, base);
+    kova_timer_wheel_insert_owner(tw, &eb, dl_b, base);
+    CHECK(ea.in_overflow == 1u && ea.in_wheel == 0u);
+    CHECK(eb.in_overflow == 1u && eb.in_wheel == 0u);
+    CHECK(kova_timer_wheel_next_deadline(tw) == dl_a);
+
+    CHECK(kova_timer_wheel_tick(tw, dl_a - 1ULL) == 0u);
+    CHECK(kova_timer_wheel_tick(tw, dl_a) == 1u);
+    CHECK(atomic_load_explicit(&fired_a, memory_order_acquire) == 1);
+    CHECK(kova_timer_wheel_next_deadline(tw) == dl_b);
+
+    CHECK(kova_timer_wheel_tick(tw, dl_b - 1ULL) == 0u);
+    CHECK(kova_timer_wheel_tick(tw, dl_b) == 1u);
+    CHECK(atomic_load_explicit(&fired_b, memory_order_acquire) == 1);
+    CHECK(kova_timer_wheel_next_deadline(tw) == UINT64_MAX);
+
+    kova_timer_wheel_destroy(tw);
+    free(tw);
+    printf("  [OK] p1_7_timer_uint64_max_boundary\n");
+}
+
 int main(void) {
     printf("test_vt_micro_m5:\n");
     test_m5_bug9_completion_latch_race();
@@ -848,6 +1128,11 @@ int main(void) {
     test_vt_opt2a_timer_sleep_pool();
     test_vt_opt2b_subtick_deadlines();
     test_vt_opt3_owner_local_dispatch();
+    test_p0_2_attached_pool_timer_teardown();
+    test_p1_4_standalone_block_on_contended_lock();
+    test_p1_5_reader_cohort_over_32();
+    test_p1_6_sl_offload_post_completion_cancel();
+    test_p1_7_timer_uint64_max_boundary();
     printf("ALL test_vt_micro_m5 PASS\n");
     return 0;
 }

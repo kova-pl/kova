@@ -145,10 +145,11 @@ static void tw_insert_owner_inner(kova_timer_wheel_t* tw, kova_tw_entry_t* entry
         uint64_t ceil_tick = tw_ceil_tick(deadline_ns);
         uint64_t target_tick = ceil_tick > min_tick ? ceil_tick : min_tick;
         uint64_t tick_dist = target_tick > tw->current_tick ? (target_tick - tw->current_tick) : 0ULL;
-        if (tick_dist < KOVA_TW_SLOTS) {
+        uint64_t wake_ns = tw_tick_boundary_ns(target_tick);
+        /* P1 #7: Route entries whose rounded tick boundary overflows or equals
+         * UINT64_MAX (the empty-wheel sentinel) through the overflow heap. */
+        if (tick_dist < KOVA_TW_SLOTS && wake_ns != UINT64_MAX && wake_ns >= deadline_ns) {
             unsigned slot_idx = (unsigned)(target_tick & (KOVA_TW_SLOTS - 1u));
-            uint64_t wake_ns = tw_tick_boundary_ns(target_tick);
-            if (wake_ns < deadline_ns) wake_ns = deadline_ns;
             tw_slot_push(tw, slot_idx, entry, wake_ns);
             tw_atomic_store_min(&tw->next_deadline_ns, wake_ns);
             return;

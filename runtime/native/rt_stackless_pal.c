@@ -50,8 +50,8 @@ typedef struct {
 } sl_wait_target_t;
 
 typedef struct sl_tw_sleep_pool sl_tw_sleep_pool_t;
-static sl_tw_sleep_pool_t* sl_tw_pools_create(size_t count);
-static void sl_tw_pools_destroy(sl_tw_sleep_pool_t* pools, size_t count);
+static sl_tw_sleep_pool_t** sl_tw_pools_create(size_t count);
+static void sl_tw_pools_destroy(sl_tw_sleep_pool_t** pools, size_t count);
 
 /* Kova owns the record and queues. Keep C-owned storage in the same
  * allocation so that the scheduler needs no additional task allocations. */
@@ -61,7 +61,7 @@ typedef struct {
     keel_deadline_queue_t timers;
     _Atomic uintptr_t handle;
     sl_task_slab_pool_t* slab_pool;
-    struct sl_tw_sleep_pool* tw_pools;
+    sl_tw_sleep_pool_t** tw_pools;
     size_t tw_pool_count;
 } sl_sched_platform_t;
 
@@ -418,9 +418,12 @@ static void mask_cleanup_ctx(keel_task_ctx_t* ctx) {
     if (view) {
         view->platform->saved_cancel = ctx->ctx_frame.cancel_state;
         ctx->ctx_frame.cancel_state = NULL;
-    } else if (ctx->sync_wait) {
-        ctx->sync_wait->saved_cancel = ctx->ctx_frame.cancel_state;
-        ctx->ctx_frame.cancel_state = NULL;
+    } else {
+        keel_sl_sync_wait_t* sw = atomic_load_explicit(&ctx->sync_wait, memory_order_acquire);
+        if (sw) {
+            sw->saved_cancel = ctx->ctx_frame.cancel_state;
+            ctx->ctx_frame.cancel_state = NULL;
+        }
     }
 }
 
@@ -465,8 +468,11 @@ void keel_sl_cleanup_leave(void) {
         sl_task_view_t* view = (sl_task_view_t*)ctx->sched_task_view;
         if (view) {
             ctx->ctx_frame.cancel_state = view->platform->saved_cancel;
-        } else if (ctx->sync_wait) {
-            ctx->ctx_frame.cancel_state = ctx->sync_wait->saved_cancel;
+        } else {
+            keel_sl_sync_wait_t* sw = atomic_load_explicit(&ctx->sync_wait, memory_order_acquire);
+            if (sw) {
+                ctx->ctx_frame.cancel_state = sw->saved_cancel;
+            }
         }
     }
 }
@@ -1420,6 +1426,8 @@ struct sl_tw_sleep_pool {
     _Alignas(64) _Atomic(sl_tw_sleep_entry_t*) remote_free;
     _Atomic size_t outstanding;
     _Atomic uint64_t remote_frees;
+    _Atomic size_t refs; /* 1 for scheduler lifetime + 1 per outstanding entry (P0 #2) */
+    _Atomic bool destroyed;
 };
 
 static _Atomic uint64_t g_sl_tw_armed;
@@ -1429,64 +1437,83 @@ static _Atomic uint64_t g_sl_tw_pool_hits;
 static _Atomic uint64_t g_sl_tw_pool_slab_allocs;
 static _Atomic uint64_t g_sl_tw_pool_remote_frees;
 static _Atomic size_t g_sl_tw_pool_retained_bytes;
+static _Atomic size_t g_sl_tw_pool_live_pools;
 
-static sl_tw_sleep_pool_t* sl_tw_pools_create(size_t count) {
-    size_t n = count ? count : 1u;
-    size_t bytes = n * sizeof(sl_tw_sleep_pool_t);
-    void* mem = NULL;
+static void sl_tw_pool_free_final(sl_tw_sleep_pool_t* p, bool was_deferred) {
+    uint64_t hits = p->alloc_hits;
+    uint64_t slab_allocs = p->slab_allocs;
+    uint64_t remote_frees = atomic_load_explicit(&p->remote_frees, memory_order_relaxed);
+    size_t slab_bytes = p->slab_count * sizeof(sl_tw_sleep_slab_t);
+    sl_tw_sleep_slab_t* slab = p->slabs;
+    while (slab) {
+        sl_tw_sleep_slab_t* next = slab->next;
+        free(slab);
+        slab = next;
+    }
+    p->slabs = NULL;
+    p->local_free = NULL;
+    atomic_store_explicit(&p->remote_free, NULL, memory_order_relaxed);
+    p->slab_count = 0u;
+    p->total_entries = 0u;
+    if (hits) atomic_fetch_add_explicit(&g_sl_tw_pool_hits, hits, memory_order_relaxed);
+    if (slab_allocs) atomic_fetch_add_explicit(&g_sl_tw_pool_slab_allocs, slab_allocs, memory_order_relaxed);
+    if (remote_frees) atomic_fetch_add_explicit(&g_sl_tw_pool_remote_frees, remote_frees, memory_order_relaxed);
+    if (was_deferred && slab_bytes) {
+        atomic_fetch_sub_explicit(&g_sl_tw_pool_retained_bytes, slab_bytes, memory_order_relaxed);
+    }
+    atomic_fetch_sub_explicit(&g_sl_tw_pool_live_pools, 1u, memory_order_release);
 #if defined(_WIN32)
-    mem = _aligned_malloc(bytes, _Alignof(sl_tw_sleep_pool_t));
+    _aligned_free(p);
 #else
-    if (posix_memalign(&mem, _Alignof(sl_tw_sleep_pool_t), bytes) != 0) mem = NULL;
+    free(p);
 #endif
-    if (!mem) return NULL;
-    memset(mem, 0, bytes);
-    sl_tw_sleep_pool_t* pools = (sl_tw_sleep_pool_t*)mem;
+}
+
+static sl_tw_sleep_pool_t** sl_tw_pools_create(size_t count) {
+    size_t n = count ? count : 1u;
+    sl_tw_sleep_pool_t** pools = calloc(n, sizeof(*pools));
+    if (!pools) return NULL;
     for (size_t i = 0; i < n; ++i) {
-        atomic_init(&pools[i].owner_tid, 0u);
-        atomic_init(&pools[i].remote_free, NULL);
-        atomic_init(&pools[i].outstanding, 0u);
-        atomic_init(&pools[i].remote_frees, 0u);
+        void* mem = NULL;
+#if defined(_WIN32)
+        mem = _aligned_malloc(sizeof(sl_tw_sleep_pool_t), _Alignof(sl_tw_sleep_pool_t));
+#else
+        if (posix_memalign(&mem, _Alignof(sl_tw_sleep_pool_t), sizeof(sl_tw_sleep_pool_t)) != 0) mem = NULL;
+#endif
+        if (!mem) {
+            for (size_t j = 0; j < i; ++j) sl_tw_pool_free_final(pools[j], false);
+            free(pools);
+            return NULL;
+        }
+        memset(mem, 0, sizeof(sl_tw_sleep_pool_t));
+        sl_tw_sleep_pool_t* p = (sl_tw_sleep_pool_t*)mem;
+        atomic_init(&p->owner_tid, 0u);
+        atomic_init(&p->remote_free, NULL);
+        atomic_init(&p->outstanding, 0u);
+        atomic_init(&p->remote_frees, 0u);
+        atomic_init(&p->refs, 1u);
+        atomic_init(&p->destroyed, false);
+        atomic_fetch_add_explicit(&g_sl_tw_pool_live_pools, 1u, memory_order_relaxed);
+        pools[i] = p;
     }
     return pools;
 }
 
-static void sl_tw_pools_destroy(sl_tw_sleep_pool_t* pools, size_t count) {
+static void sl_tw_pools_destroy(sl_tw_sleep_pool_t** pools, size_t count) {
     if (!pools) return;
-    uint64_t hits = 0, slab_allocs = 0, remote_frees = 0;
-    size_t retained = 0;
     for (size_t i = 0; i < count; ++i) {
-        sl_tw_sleep_pool_t* p = &pools[i];
-        hits += p->alloc_hits;
-        slab_allocs += p->slab_allocs;
-        remote_frees += atomic_load_explicit(&p->remote_frees, memory_order_relaxed);
-        /* Never free slabs while remote producers or outstanding entries exist. */
-        size_t out = atomic_load_explicit(&p->outstanding, memory_order_acquire);
-        if (out == 0u) {
-            sl_tw_sleep_slab_t* slab = p->slabs;
-            while (slab) {
-                sl_tw_sleep_slab_t* next = slab->next;
-                free(slab);
-                slab = next;
-            }
-            p->slabs = NULL;
-            p->local_free = NULL;
-            atomic_store_explicit(&p->remote_free, NULL, memory_order_relaxed);
-            p->slab_count = 0u;
-            p->total_entries = 0u;
-        } else {
-            retained += p->slab_count * sizeof(sl_tw_sleep_slab_t);
+        sl_tw_sleep_pool_t* p = pools[i];
+        if (!p) continue;
+        size_t slab_bytes = p->slab_count * sizeof(sl_tw_sleep_slab_t);
+        if (slab_bytes) {
+            atomic_fetch_add_explicit(&g_sl_tw_pool_retained_bytes, slab_bytes, memory_order_relaxed);
+        }
+        atomic_store_explicit(&p->destroyed, true, memory_order_release);
+        if (atomic_fetch_sub_explicit(&p->refs, 1u, memory_order_acq_rel) == 1u) {
+            sl_tw_pool_free_final(p, true);
         }
     }
-    if (hits) atomic_fetch_add_explicit(&g_sl_tw_pool_hits, hits, memory_order_relaxed);
-    if (slab_allocs) atomic_fetch_add_explicit(&g_sl_tw_pool_slab_allocs, slab_allocs, memory_order_relaxed);
-    if (remote_frees) atomic_fetch_add_explicit(&g_sl_tw_pool_remote_frees, remote_frees, memory_order_relaxed);
-    if (retained) atomic_fetch_add_explicit(&g_sl_tw_pool_retained_bytes, retained, memory_order_relaxed);
-#if defined(_WIN32)
-    _aligned_free(pools);
-#else
     free(pools);
-#endif
 }
 
 static void sl_tw_pool_drain_remote(sl_tw_sleep_pool_t* pool) {
@@ -1531,6 +1558,7 @@ static sl_tw_sleep_entry_t* sl_tw_sleep_alloc(sl_tw_sleep_pool_t* pool) {
     pool->local_free = e->free_next;
     e->free_next = NULL;
     e->pool = pool;
+    atomic_fetch_add_explicit(&pool->refs, 1u, memory_order_relaxed);
     atomic_fetch_add_explicit(&pool->outstanding, 1u, memory_order_relaxed);
     return e;
 }
@@ -1544,7 +1572,8 @@ static void sl_tw_sleep_drop(sl_tw_sleep_entry_t* e) {
         return;
     }
     uint64_t owner = atomic_load_explicit(&pool->owner_tid, memory_order_acquire);
-    if (owner != 0u && kova_core_os_thread_id() == owner) {
+    if (owner != 0u && kova_core_os_thread_id() == owner &&
+        !atomic_load_explicit(&pool->destroyed, memory_order_acquire)) {
         e->free_next = pool->local_free;
         pool->local_free = e;
     } else {
@@ -1559,6 +1588,11 @@ static void sl_tw_sleep_drop(sl_tw_sleep_entry_t* e) {
         atomic_fetch_add_explicit(&pool->remote_frees, 1u, memory_order_relaxed);
     }
     atomic_fetch_sub_explicit(&pool->outstanding, 1u, memory_order_release);
+    /* P0 #2: Free slabs and pool metadata strictly after scheduler destroy AND
+     * every outstanding entry drop have completed. */
+    if (atomic_fetch_sub_explicit(&pool->refs, 1u, memory_order_acq_rel) == 1u) {
+        sl_tw_pool_free_final(pool, true);
+    }
 }
 
 static void sl_tw_sleep_fire(kova_tw_entry_t* tw, void* raw) {
@@ -1608,8 +1642,8 @@ bool kova_sl_task_tw_arm(void* sched, void* task, uint64_t deadline_ns) {
                                         memory_order_acquire);
     if (gen == 0u) return false;
     sl_sched_platform_t* sp = sl_sched_platform_from_view(sched);
-    if (!sp->tw_pools || (size_t)widx >= sp->tw_pool_count) return false;
-    sl_tw_sleep_entry_t* e = sl_tw_sleep_alloc(&sp->tw_pools[widx]);
+    if (!sp->tw_pools || (size_t)widx >= sp->tw_pool_count || !sp->tw_pools[widx]) return false;
+    sl_tw_sleep_entry_t* e = sl_tw_sleep_alloc(sp->tw_pools[widx]);
     if (!e) return false;
     e->tw = (kova_tw_entry_t){0};
     e->tw.on_fire = sl_tw_sleep_fire;
@@ -1725,6 +1759,10 @@ void kova_sl_tw_pool_stats_read(uint64_t* hits, uint64_t* slab_allocs,
     if (retained_bytes) *retained_bytes = atomic_load_explicit(&g_sl_tw_pool_retained_bytes, memory_order_relaxed);
 }
 
+size_t kova_sl_tw_pool_live_count(void) {
+    return atomic_load_explicit(&g_sl_tw_pool_live_pools, memory_order_acquire);
+}
+
 static uint32_t sl_next_nonzero_gen(_Atomic uint32_t* slot) {
     uint32_t cur = atomic_load_explicit(slot, memory_order_relaxed);
     for (;;) {
@@ -1825,8 +1863,9 @@ keel_carrier_waker_t kova_sl_ctx_waker(keel_task_ctx_t* ctx) {
         atomic_store_explicit(&view->platform->wake_target.gen, gen, memory_order_release);
         return (keel_carrier_waker_t){(keel_wake_target_t*)&view->platform->wake_target, &g_sl_wait_ops};
     }
-    if (ctx->sync_wait) {
-        return (keel_carrier_waker_t){(keel_wake_target_t*)ctx->sync_wait, &g_sync_wait_ops};
+    keel_sl_sync_wait_t* sw = atomic_load_explicit(&ctx->sync_wait, memory_order_acquire);
+    if (sw) {
+        return (keel_carrier_waker_t){(keel_wake_target_t*)sw, &g_sync_wait_ops};
     }
     return (keel_carrier_waker_t){NULL, NULL};
 }

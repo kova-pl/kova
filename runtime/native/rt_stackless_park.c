@@ -189,8 +189,8 @@ static void sl_park_notify_gen(keel_task_ctx_t* ctx, int64_t status, int64_t res
         return;
     }
     if (!keel_sl_wait_try_publish(ctx, status, result)) return;
-    if (ctx->sync_wait) {
-        keel_sl_sync_wait_t* sw = ctx->sync_wait;
+    keel_sl_sync_wait_t* sw = atomic_load_explicit(&ctx->sync_wait, memory_order_acquire);
+    if (sw) {
         keel_os_mutex_lock(&sw->gate);
         sw->notified = true;
         sw->status = status;
@@ -1203,34 +1203,20 @@ static int32_t slock_try_cas_locked(void* lock, int32_t kind) {
     return 1;
 }
 
+enum { SLOCK_WAKE_BATCH_CAP = 32 };
+
 typedef struct {
-    keel_carrier_waker_t stack[32];
-    keel_carrier_waker_t* buf;
+    keel_carrier_waker_t buf[SLOCK_WAKE_BATCH_CAP];
     size_t count;
-    size_t cap;
 } slock_wake_batch_t;
 
-static void slock_wake_batch_init(slock_wake_batch_t* b) {
-    b->buf = b->stack;
+static inline void slock_wake_batch_init(slock_wake_batch_t* b) {
     b->count = 0;
-    b->cap = 32;
 }
 
-static void slock_wake_batch_push(slock_wake_batch_t* b, keel_carrier_waker_t w) {
+static inline void slock_wake_batch_push(slock_wake_batch_t* b, keel_carrier_waker_t w) {
     if (!w.target) return;
-    if (b->count == b->cap) {
-        size_t ncap = b->cap * 2u;
-        keel_carrier_waker_t* nbuf = malloc(ncap * sizeof(*nbuf));
-        if (!nbuf) {
-            /* Should never happen under normal memory; keep existing buffer intact. */
-            keel_waker_release(w);
-            return;
-        }
-        memcpy(nbuf, b->buf, b->count * sizeof(*nbuf));
-        if (b->buf != b->stack) free(b->buf);
-        b->buf = nbuf;
-        b->cap = ncap;
-    }
+    if (b->count >= SLOCK_WAKE_BATCH_CAP) keel_rt_fatal_trap("slock wake batch overflow");
     b->buf[b->count++] = w;
 }
 
@@ -1239,39 +1225,50 @@ static void slock_wake_batch_flush(slock_wake_batch_t* b) {
         keel_waker_wake(b->buf[i]);
         keel_waker_release(b->buf[i]);
     }
-    if (b->buf != b->stack) free(b->buf);
-    b->buf = b->stack;
     b->count = 0;
-    b->cap = 32;
 }
 
 static keel_carrier_waker_t slock_claim_waiter_locked(slock_waiter_t* w, uint8_t terminal) {
-    atomic_store_explicit(&w->state, terminal, memory_order_release);
+    /* P0 #1: Read w->op and claim/retain the waker BEFORE publishing terminal
+     * state, so a concurrent waiter observing GRANTED cannot destroy w while
+     * the granter still accesses it. The release store MUST be the final touch. */
     keel_wait_op_t* op = w->op;
-    if (!op) return (keel_carrier_waker_t){NULL, NULL};
-    keel_wait_gate_lock(&op->gate);
-    keel_carrier_waker_t wake = keel_wait_op_claim_locked(op, KEEL_WAIT_OK, KEEL_WAIT_NO_ARM, 0);
-    keel_wait_gate_unlock(&op->gate);
+    keel_carrier_waker_t wake = {NULL, NULL};
+    if (op) {
+        keel_wait_gate_lock(&op->gate);
+        wake = keel_wait_op_claim_locked(op, KEEL_WAIT_OK, KEEL_WAIT_NO_ARM, 0);
+        keel_wait_gate_unlock(&op->gate);
+    }
+    atomic_store_explicit(&w->state, terminal, memory_order_release);
     return wake;
 }
 
-/* Called with shard->gate held when the lock is logically free (or owned by
- * the departing exclusive holder whose ownership is being transferred). */
-static void slock_grant_locked(slock_shard_t* shard, void* lock, int32_t kind,
-                               bool exclusive_handoff, slock_wake_batch_t* wakes) {
+/* Called with shard->gate held. Grants at most SLOCK_WAKE_BATCH_CAP waiters
+ * into `wakes` with zero heap allocation. Returns true if more poisoned or
+ * contiguous head reader waiters remain and the caller should flush outside
+ * shard->gate and re-enter the loop. */
+static bool slock_grant_batch_locked(slock_shard_t* shard, void* lock, int32_t kind,
+                                     bool exclusive_handoff, slock_wake_batch_t* wakes) {
     _Atomic int32_t* st = slock_state_ptr(lock);
     if (slock_is_poisoned(lock)) {
-        atomic_store_explicit(st, 0, memory_order_release);
+        if (exclusive_handoff || atomic_load_explicit(st, memory_order_acquire) == 0) {
+            atomic_store_explicit(st, 0, memory_order_release);
+        }
+        bool more = false;
         slock_waiter_t* w = shard->head;
         while (w != NULL) {
             slock_waiter_t* next = w->next;
             if (w->lock == lock) {
+                if (wakes->count == SLOCK_WAKE_BATCH_CAP) {
+                    more = true;
+                    break;
+                }
                 slock_unlink_locked(shard, w);
                 slock_wake_batch_push(wakes, slock_claim_waiter_locked(w, KOVA_WAITER_POISONED));
             }
             w = next;
         }
-        return;
+        return more;
     }
 
     slock_waiter_t* first = NULL;
@@ -1285,7 +1282,7 @@ static void slock_grant_locked(slock_shard_t* shard, void* lock, int32_t kind,
         if (exclusive_handoff) {
             atomic_store_explicit(st, 0, memory_order_release);
         }
-        return;
+        return false;
     }
 
     if (kind == KOVA_SLOCK_MUTEX) {
@@ -1295,50 +1292,56 @@ static void slock_grant_locked(slock_shard_t* shard, void* lock, int32_t kind,
             if (!atomic_compare_exchange_strong_explicit(st, &expected, 1,
                                                          memory_order_acquire,
                                                          memory_order_relaxed)) {
-                return;
+                return false;
             }
         }
         slock_unlink_locked(shard, first);
         slock_wake_batch_push(wakes, slock_claim_waiter_locked(first, KOVA_WAITER_GRANTED));
-        return;
+        return false;
     }
 
     if (first->kind == KOVA_SLOCK_RW_WRITE) {
-        /* Grant FIFO head writer exclusively. */
+        /* Grant FIFO head writer exclusively only when lock is free/handed off. */
         if (!exclusive_handoff) {
             int32_t expected = 0;
             if (!atomic_compare_exchange_strong_explicit(st, &expected, -1,
                                                          memory_order_acquire,
                                                          memory_order_relaxed)) {
-                return;
+                return false;
             }
         } else {
             atomic_store_explicit(st, -1, memory_order_release);
         }
         slock_unlink_locked(shard, first);
         slock_wake_batch_push(wakes, slock_claim_waiter_locked(first, KOVA_WAITER_GRANTED));
-        return;
+        return false;
     }
 
-    /* Grant contiguous head reader cohort (stopping at first queued writer). */
-    int32_t cohort = 0;
+    /* Grant up to SLOCK_WAKE_BATCH_CAP contiguous head readers (stopping at first writer). */
+    int32_t batch = 0;
+    bool more = false;
     for (slock_waiter_t* w = first; w != NULL; w = w->next) {
         if (w->lock != lock) continue;
         if (w->kind != KOVA_SLOCK_RW_READ) break;
-        ++cohort;
-    }
-    if (!exclusive_handoff) {
-        int32_t expected = 0;
-        if (!atomic_compare_exchange_strong_explicit(st, &expected, cohort,
-                                                     memory_order_acquire,
-                                                     memory_order_relaxed)) {
-            return;
+        if (batch == SLOCK_WAKE_BATCH_CAP) {
+            more = true;
+            break;
         }
+        ++batch;
+    }
+    if (exclusive_handoff) {
+        atomic_store_explicit(st, batch, memory_order_release);
     } else {
-        atomic_store_explicit(st, cohort, memory_order_release);
+        int32_t cur = atomic_load_explicit(st, memory_order_acquire);
+        if (cur < 0) return false;
+        while (!atomic_compare_exchange_weak_explicit(st, &cur, cur + batch,
+                                                      memory_order_acq_rel,
+                                                      memory_order_acquire)) {
+            if (cur < 0) return false;
+        }
     }
     slock_waiter_t* w = first;
-    int32_t remaining = cohort;
+    int32_t remaining = batch;
     while (w != NULL && remaining > 0) {
         slock_waiter_t* next = w->next;
         if (w->lock == lock && w->kind == KOVA_SLOCK_RW_READ) {
@@ -1348,6 +1351,7 @@ static void slock_grant_locked(slock_shard_t* shard, void* lock, int32_t kind,
         }
         w = next;
     }
+    return more;
 }
 
 int32_t kova_slock_try_acquire(void* lock, int32_t kind) {
@@ -1402,11 +1406,13 @@ static int32_t slock_cancel_waiter(void* lock, slock_waiter_t* w) {
     keel_lightlock_lock(&shard->gate);
     uint8_t st = atomic_load_explicit(&w->state, memory_order_acquire);
     int32_t ret = -1;
+    bool more = false;
+    int32_t kind = w->kind;
     if (st == KOVA_WAITER_WAITING) {
         atomic_store_explicit(&w->state, KOVA_WAITER_CANCELED, memory_order_release);
         slock_unlink_locked(shard, w);
         if (atomic_load_explicit(slock_state_ptr(lock), memory_order_acquire) == 0) {
-            slock_grant_locked(shard, lock, w->kind, false, &wakes);
+            more = slock_grant_batch_locked(shard, lock, kind, false, &wakes);
         }
         ret = 0;
     } else if (st == KOVA_WAITER_GRANTED) {
@@ -1414,6 +1420,12 @@ static int32_t slock_cancel_waiter(void* lock, slock_waiter_t* w) {
     }
     keel_lightlock_unlock(&shard->gate);
     slock_wake_batch_flush(&wakes);
+    while (more) {
+        keel_lightlock_lock(&shard->gate);
+        more = slock_grant_batch_locked(shard, lock, kind, false, &wakes);
+        keel_lightlock_unlock(&shard->gate);
+        slock_wake_batch_flush(&wakes);
+    }
     return ret;
 }
 
@@ -1423,16 +1435,35 @@ void kova_slock_release_and_grant(void* lock, int32_t kind) {
     slock_wake_batch_t wakes;
     slock_wake_batch_init(&wakes);
     keel_lightlock_lock(&shard->gate);
+    bool more = false;
     if (kind == KOVA_SLOCK_RW_READ) {
         int32_t prev = atomic_fetch_sub_explicit(slock_state_ptr(lock), 1, memory_order_acq_rel);
         if (prev == 1) {
-            slock_grant_locked(shard, lock, KOVA_SLOCK_RW_READ, false, &wakes);
+            more = slock_grant_batch_locked(shard, lock, KOVA_SLOCK_RW_READ, false, &wakes);
         }
     } else {
-        slock_grant_locked(shard, lock, kind, true, &wakes);
+        more = slock_grant_batch_locked(shard, lock, kind, true, &wakes);
     }
     keel_lightlock_unlock(&shard->gate);
     slock_wake_batch_flush(&wakes);
+    while (more) {
+        keel_lightlock_lock(&shard->gate);
+        more = slock_grant_batch_locked(shard, lock, kind, false, &wakes);
+        keel_lightlock_unlock(&shard->gate);
+        slock_wake_batch_flush(&wakes);
+    }
+}
+
+size_t kova_sl_lock_waiter_count_for_test(void* lock) {
+    if (!lock) return 0u;
+    slock_shard_t* shard = slock_shard_for(lock);
+    keel_lightlock_lock(&shard->gate);
+    size_t count = 0u;
+    for (const slock_waiter_t* w = shard->head; w != NULL; w = w->next) {
+        if (w->lock == lock) ++count;
+    }
+    keel_lightlock_unlock(&shard->gate);
+    return count;
 }
 
 int32_t kova_slock_acquire_sync(void* lock, int32_t kind) {
@@ -1478,6 +1509,7 @@ typedef struct {
     slock_waiter_t waiter;
     int32_t kind;
     bool armed;
+    bool deferred_enroll;
 } sl_lock_wait_frame_t;
 
 static void sl_lock_wait_cancel_hook(void* arg) {
@@ -1492,6 +1524,41 @@ static void sl_lock_wait_cancel_hook(void* arg) {
 
 static int32_t sl_lock_wait_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
     sl_lock_wait_frame_t* f = (sl_lock_wait_frame_t*)h;
+    if (f->deferred_enroll) {
+        /* P1 #4: Standalone keel_sl_block_on_frame attaches ctx->sync_wait
+         * after _init; enroll now that the live sync waker is installed. */
+        f->deferred_enroll = false;
+        if (sl_effective_canceled(ctx)) {
+            if (f->bool_out) *f->bool_out = false;
+            goto done;
+        }
+        int32_t fast = kova_slock_try_acquire(f->lock, f->kind);
+        if (fast != 0) {
+            if (fast == 1) {
+                bool ok = kova_slock_push_cleanup(f->lock, f->kind);
+                if (!ok) kova_slock_release_and_grant(f->lock, f->kind);
+                if (f->bool_out) *f->bool_out = ok;
+            } else {
+                slock_maybe_trap_poison(f->lock);
+                if (f->bool_out) *f->bool_out = false;
+            }
+            goto done;
+        }
+        kova_sl_ctx_wait_reset(ctx);
+        int32_t st = slock_enqueue_or_acquire(f->lock, f->kind, &ctx->wait_op, &f->waiter);
+        if (st != 0) {
+            if (st == 1) {
+                bool ok = kova_slock_push_cleanup(f->lock, f->kind);
+                if (!ok) kova_slock_release_and_grant(f->lock, f->kind);
+                if (f->bool_out) *f->bool_out = ok;
+            } else {
+                slock_maybe_trap_poison(f->lock);
+                if (f->bool_out) *f->bool_out = false;
+            }
+            goto done;
+        }
+        f->armed = true;
+    }
     if (!f->armed) {
         keel_sl_park_clear(ctx);
         if (f->bool_out) *f->bool_out = false;
@@ -1579,6 +1646,14 @@ static keel_coro_frame_hdr_t* sl_shared_lock_init_impl(keel_task_ctx_t* ctx, voi
     f->lock = lock;
     f->bool_out = out;
     f->kind = kind;
+    if (!ctx->sched_task_view && !atomic_load_explicit(&ctx->sync_wait, memory_order_acquire)) {
+        /* P1 #4: Defer registration until first resume inside block_on_frame. */
+        f->deferred_enroll = true;
+        f->armed = false;
+        keel_coro_frame_link(ctx, &f->hdr, sl_lock_wait_resume, sl_lock_wait_destroy,
+                             name, sizeof(*f), flags);
+        return &f->hdr;
+    }
     kova_sl_ctx_wait_reset(ctx);
     int32_t st = slock_enqueue_or_acquire(lock, kind, &ctx->wait_op, &f->waiter);
     if (st != 0) {
@@ -2425,10 +2500,17 @@ static int32_t sl_offload_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx)
             return KEEL_POLL_READY;
         }
         if (!f->job || kova_offload_cancel_async(f->job)) {
+            int32_t st = (int32_t)KEEL_IO_CANCELED;
+            int64_t val = 0;
+            if (f->job) {
+                /* P1 #6: Preserve DONE && IO_OK (and result) if completion beat cancel. */
+                (void)kova_offload_poll_async(f->job, &st, &val);
+            }
             sl_offload_cancel_hook(f);
             keel_sl_park_clear(ctx);
             sl_offload_park_unlink(f, ctx);
-            if (f->status_out) *f->status_out = (int32_t)KEEL_IO_CANCELED;
+            if (f->result_out && st == SL_IO_OK) *f->result_out = val;
+            if (f->status_out) *f->status_out = st;
             h->resume_fn = NULL;
             h->state = 0xFFFFFFFFu;
             h->flags |= KEEL_CORO_HDR_COMPLETED;
@@ -2626,8 +2708,8 @@ static void sl_scope_child_cancel_cb(void* arg) {
         kova_sl_wait_wake(ctx->sched_task_view, SL_CANCEL_WAKE_STATUS);
         return;
     }
-    if (ctx->sync_wait) {
-        keel_sl_sync_wait_t* sw = ctx->sync_wait;
+    keel_sl_sync_wait_t* sw = atomic_load_explicit(&ctx->sync_wait, memory_order_acquire);
+    if (sw) {
         keel_os_mutex_lock(&sw->gate);
         sw->notified = true;
         if (sw->carrier.target) keel_waker_wake(sw->carrier);

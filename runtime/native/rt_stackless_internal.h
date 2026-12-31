@@ -90,7 +90,7 @@ struct keel_task_ctx {
     keel_sl_init_fn_t         init_fn;            /* +224 */
     void*                     init_arg;           /* +232 */
     void*                     init_out;           /* +240 */
-    keel_sl_sync_wait_t*      sync_wait;          /* +248 */
+    _Atomic(keel_sl_sync_wait_t*) sync_wait;      /* +248 */
     struct keel_task_ctx*     saved_ctx;          /* +256 previous TLS ctx saved on bind */
 
     /* Hot park & cancellation scalars. */
