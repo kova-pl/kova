@@ -80,3 +80,6 @@ changed = verify("effects/negative.kova", expected="failed")
 assert failures(changed) == [("deferred_write", "ensures_1")]
 rank = verify("../../fv_next_lang/guard_mutation.kova", expected="failed")
 assert failures(rank) == [("stalled", "loop_termination_decreases")]
+
+shrink = verify("effects/shrink.kova", expected="failed")
+assert failures(shrink) == [("shrink", "index_bounds")], failures(shrink)

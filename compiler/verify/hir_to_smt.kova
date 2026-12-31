@@ -40,7 +40,7 @@ import stage1.kova_hir_model.{
     HIR_STMT_DEFER, HIR_STMT_ERRDEFER, HIR_STMT_ASSIGN, HIR_STMT_BREAK, HIR_STMT_CONTINUE, HIR_STMT_EMPTY,
     HIR_STMT_ERROR, HIR_STMT_EXPR, HIR_STMT_FOR, HIR_STMT_LET,
     HIR_STMT_RETURN, HIR_STMT_TRUSTED_PREMISE, HIR_STMT_WHILE,
-    PROJ_FIELD, PROJ_SUBSLICE, hir_expr_targets_ghost,
+    PROJ_FIELD, PROJ_INDEX_CONST, PROJ_INDEX_LOCAL, PROJ_INDEX_DYNAMIC, PROJ_SUBSLICE, hir_expr_targets_ghost,
 }
 import stage1.kova_hir_pool.{
     HIR_NONE, HIR_TID_BOOL, HIR_TID_I64, HIR_TID_VOID,
@@ -4949,6 +4949,7 @@ fn havoc_loop_writes(mut ctx: VerifyCtx, head: SymState, stmt_id: u32) -> Verify
         if head.get(key).is_none() { continue }
         let mut index = ""
         let mut upper = ""
+        let mut projected_write = false
         for j in 0..hir_i64(effect.projection_len) {
             let proj = writes.projections.index_get(hir_i64(effect.projection_start) + j)
             let Some(parent) = head.get(key) else { break }
@@ -4962,6 +4963,8 @@ fn havoc_loop_writes(mut ctx: VerifyCtx, head: SymState, stmt_id: u32) -> Verify
                 // A symbolic interval may vary on every iteration. Widen to
                 // the current owner unless both endpoints are constants.
                 if parent.ty.is_array && !parent.ty.is_struct {
+                    projected_write = proj.kind == PROJ_INDEX_CONST || proj.kind == PROJ_INDEX_LOCAL ||
+                        proj.kind == PROJ_INDEX_DYNAMIC || proj.kind == PROJ_SUBSLICE
                     if proj.kind == PROJ_SUBSLICE && !proj.inclusive {
                         index = constant_word(ctx, proj.lo_expr)
                         upper = constant_word(ctx, proj.hi_expr)
@@ -4974,7 +4977,9 @@ fn havoc_loop_writes(mut ctx: VerifyCtx, head: SymState, stmt_id: u32) -> Verify
             }
         }
         let Some(old) = head.get(key) else { return ctx.fail_unsupported("incomplete_write_set: missing region") }
-        if old.ty.is_array && !old.ty.is_struct {
+        // A whole slice write replaces the descriptor, including its length.
+        // Only indexing or slicing proves that the descriptor survives.
+        if projected_write {
             let sort = smt_sort(old.ty)
             let (fresh, nc) = ctx.fresh_const("step_array", sort)
             ctx = nc
