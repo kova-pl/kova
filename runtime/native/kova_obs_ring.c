@@ -1027,7 +1027,7 @@ bool kova_obs_ring_decode_file(const char *path, kova_obs_decoded_snapshot_t *ou
     kova_obs_ring_header_t h;
     if (fread(&h, 4, 1, file) && !memcmp(h.magic, "KBND", 4)) {
         fclose(file);
-        return kova_obs_bundle_read_worker(path, UINT32_MAX, out);
+        return obs_bundle_decode_single(path, out);
     }
     rewind(file);
     bool ok = fread(&h, sizeof(h), 1, file) == 1 && !memcmp(h.magic, KOVA_OBS_RING_MAGIC, 4) &&

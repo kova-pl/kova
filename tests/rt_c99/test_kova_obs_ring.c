@@ -90,10 +90,13 @@ static void kova_obs_check_epoch(void) {
     char path[] = "/tmp/kova_obs_wrap_XXXXXX";
     int fd = mkstemp(path);
     assert(fd >= 0 && !close(fd) && kova_obs_ring_dump_to_file(path));
-    assert(kova_obs_ring_decode_file(path, &snap) && snap.count == 2);
-    assert(snap.header.worker_id == 1);
-    assert(kova_obs_bundle_read_worker(path, 5, &snap));
-    assert(snap.slots[1].task_id == 5 && snap.slots[1].arg0 == 4099);
+    assert(!kova_obs_ring_decode_file(path, &snap) && !snap.count);
+    for (unsigned id = 1; id <= 5; ++id) {
+        assert(kova_obs_bundle_read_worker(path, id, &snap));
+        assert(snap.header.worker_id == id && snap.count == 2);
+        assert(snap.slots[1].task_id == id && snap.slots[1].arg0 == 4099);
+    }
+    assert(!kova_obs_bundle_read_worker(path, UINT32_MAX, &snap));
     assert(!remove(path));
 #endif
     kova_obs_ring_test_reset();

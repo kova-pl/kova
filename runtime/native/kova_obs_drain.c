@@ -577,7 +577,7 @@ static bool validate_bundle(FILE *file, kova_obs_bundle_header_t *h,
     return coverage && end == h->file_bytes;
 }
 
-bool kova_obs_bundle_read_worker(const char *path, uint32_t worker, kova_obs_decoded_snapshot_t *out) {
+static bool read_worker(const char *path, uint32_t worker, bool single, kova_obs_decoded_snapshot_t *out) {
     if (!path || !out || (out->capacity && !out->slots)) return false;
     FILE *file = fopen(path,"rb");
     if (!file) return false;
@@ -586,10 +586,18 @@ bool kova_obs_bundle_read_worker(const char *path, uint32_t worker, kova_obs_dec
     bool ok = false;
     out->count = 0;
     if (!validate_bundle(file, &h, &entries)) goto done;
+    if (single) {
+        bool found = false;
+        for (uint32_t i = 0; i < h.entry_count; ++i) {
+            if (entries[i].type != 1) continue;
+            if (found && worker != entries[i].worker_id) goto done;
+            worker = entries[i].worker_id;
+            found = true;
+        }
+    }
     for (uint32_t i = 0; i < h.entry_count; ++i) {
         kova_obs_bundle_entry_t *e = entries+i;
         if (e->type != 1) continue;
-        if (worker == UINT32_MAX) worker = e->worker_id;
         if (e->worker_id != worker) continue;
         kova_obs_header_v3_t f;
         if (fseek(file,(long)e->offset,SEEK_SET) || fread(&f,256,1,file) != 1) {
@@ -616,4 +624,12 @@ done:
     free(entries);
     fclose(file);
     return ok;
+}
+
+bool obs_bundle_decode_single(const char *path, kova_obs_decoded_snapshot_t *out) {
+    return read_worker(path, 0, true, out);
+}
+
+bool kova_obs_bundle_read_worker(const char *path, uint32_t worker, kova_obs_decoded_snapshot_t *out) {
+    return read_worker(path, worker, false, out);
 }

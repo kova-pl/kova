@@ -98,6 +98,7 @@ bool obs_start(void);
 void obs_stop(void);
 int obs_request(uint32_t kind, uint64_t task, const char *path, kova_obs_capture_ticket_t *out);
 bool obs_pending(void);
+bool obs_bundle_decode_single(const char *path, kova_obs_decoded_snapshot_t *out);
 // Fault injection for the native clock tests, set before starting the pool.
 extern atomic_bool obs_clock_unavailable;
 uint64_t obs_now_ns(bool wall);
