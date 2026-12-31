@@ -1,17 +1,8 @@
 //! Call graph reachability and lexicographic termination over typed HIR measures.
 package stage1.verify.termination
 
-import stage1.kova_hir_model.{
-    TypedHir,
-    HIR_EFLAG_ARRAY_REPEAT, HIR_EFLAG_BUILTIN,
-    HIR_EXPR_ARRAY_LIT, HIR_EXPR_BINARY, HIR_EXPR_BLOCK, HIR_EXPR_CALL,
-    HIR_EXPR_CAST, HIR_EXPR_CATCH, HIR_EXPR_ENUM_CTOR, HIR_EXPR_FIELD,
-    HIR_EXPR_GHOST, HIR_EXPR_IF, HIR_EXPR_INDEX, HIR_EXPR_MATCH,
-    HIR_EXPR_METHOD_CALL, HIR_EXPR_ORELSE, HIR_EXPR_STRUCT_LIT,
-    HIR_EXPR_TUPLE_LIT, HIR_EXPR_UNARY, HIR_EXPR_UNSAFE, HIR_EXPR_WITH,
-    HIR_STMT_ASSIGN, HIR_STMT_EXPR, HIR_STMT_FOR, HIR_STMT_LET,
-    HIR_STMT_RETURN, HIR_STMT_WHILE,
-}
+import stage1.kova_hir_model.{TypedHir}
+import stage1.kova_hir_proof_index.{module_call_graph}
 import stage1.kova_hir_pool.{HIR_NONE, hir_i64}
 import stage1.storage.vec.{DomainVec}
 import stage1.verify.smt_emit.{smt_and, smt_or}
@@ -21,172 +12,33 @@ pub const HIR_CONTRACT_LOOP_DECREASES: u32 = 7
 
 // ── Call-Graph Reachability (Single & Mutual Recursion) ───────────────────────
 
-fn vec_contains_u32(v: DomainVec[u32], target: u32) -> bool {
-    let mut i: i64 = 0
-    while i < v.len() {
-        if v.index_get(i) == target { return true }
-        i += 1
-    }
-    return false
-}
-
-fn collect_direct_callees_expr(hir: TypedHir, eid: u32, out: DomainVec[u32], depth: i64) -> void {
-    if depth > 48 || eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return }
-    let e = hir.exprs.index_get(hir_i64(eid))
-    if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL {
-        if (e.flags & HIR_EFLAG_BUILTIN) == 0 && e.data0 != HIR_NONE && hir_i64(e.data0) < hir.funcs.len() {
-            if !vec_contains_u32(out, e.data0) {
-                out.push(e.data0)
-            }
-        }
-        let mut i: i64 = 0
-        while i < hir_i64(e.data2) {
-            collect_direct_callees_expr(hir, hir.extra_u32.index_get(hir_i64(e.data1) + i), out, depth + 1)
-            i += 1
-        }
-        return
-    }
-    if e.kind == HIR_EXPR_IF {
-        collect_direct_callees_expr(hir, e.data0, out, depth + 1)
-        collect_direct_callees_block(hir, e.data1, out, depth + 1)
-        collect_direct_callees_expr(hir, e.data2, out, depth + 1)
-        return
-    }
-    if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_WITH || e.kind == HIR_EXPR_UNSAFE || e.kind == HIR_EXPR_GHOST {
-        collect_direct_callees_block(hir, e.data0, out, depth + 1)
-        return
-    }
-    if e.kind == HIR_EXPR_MATCH {
-        collect_direct_callees_expr(hir, e.data0, out, depth + 1)
-        let astart = hir_i64(e.data1)
-        let alen = hir_i64(e.data2)
-        let mut ai: i64 = 0
-        while ai < alen {
-            collect_direct_callees_expr(hir, hir.extra_u32.index_get(astart + ai * 3 + 1), out, depth + 1)
-            collect_direct_callees_expr(hir, hir.extra_u32.index_get(astart + ai * 3 + 2), out, depth + 1)
-            ai += 1
-        }
-        return
-    }
-    if e.kind == HIR_EXPR_BINARY {
-        collect_direct_callees_expr(hir, e.data1, out, depth + 1)
-        collect_direct_callees_expr(hir, e.data2, out, depth + 1)
-        return
-    }
-    if e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH || e.kind == HIR_EXPR_INDEX {
-        collect_direct_callees_expr(hir, e.data0, out, depth + 1)
-        collect_direct_callees_expr(hir, e.data1, out, depth + 1)
-        return
-    }
-    if e.kind == HIR_EXPR_UNARY {
-        collect_direct_callees_expr(hir, e.data1, out, depth + 1)
-        return
-    }
-    if e.kind == HIR_EXPR_ENUM_CTOR {
-        if e.data2 > 1 {
-            let mut i: i64 = 0
-            while i < hir_i64(e.data2) {
-                collect_direct_callees_expr(hir, hir.extra_u32.index_get(hir_i64(e.data1) + i), out, depth + 1)
-                i += 1
-            }
-        } else if e.data1 != HIR_NONE && hir_i64(e.data1) < hir.exprs.len() {
-            collect_direct_callees_expr(hir, e.data1, out, depth + 1)
-        }
-        return
-    }
-    if e.kind == HIR_EXPR_CAST || e.kind == HIR_EXPR_FIELD {
-        collect_direct_callees_expr(hir, e.data0, out, depth + 1)
-        return
-    }
-    if e.kind == HIR_EXPR_STRUCT_LIT {
-        let mut i: i64 = 0
-        while i < hir_i64(e.data2) {
-            collect_direct_callees_expr(hir, hir.extra_u32.index_get(hir_i64(e.data1) + i), out, depth + 1)
-            i += 1
-        }
-        return
-    }
-    if e.kind == HIR_EXPR_TUPLE_LIT {
-        let mut i: i64 = 0
-        while i < hir_i64(e.data1) {
-            collect_direct_callees_expr(hir, hir.extra_u32.index_get(hir_i64(e.data0) + i), out, depth + 1)
-            i += 1
-        }
-        return
-    }
-    if e.kind == HIR_EXPR_ARRAY_LIT {
-        if (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
-            collect_direct_callees_expr(hir, e.data2, out, depth + 1)
-        } else {
-            let mut i: i64 = 0
-            while i < hir_i64(e.data1) {
-                collect_direct_callees_expr(hir, hir.extra_u32.index_get(hir_i64(e.data0) + i), out, depth + 1)
-                i += 1
-            }
-        }
-    }
-}
-
-fn collect_direct_callees_block(hir: TypedHir, blk_id: u32, out: DomainVec[u32], depth: i64) -> void {
-    if depth > 48 || blk_id == HIR_NONE || hir_i64(blk_id) >= hir.blocks.len() { return }
-    let blk = hir.blocks.index_get(hir_i64(blk_id))
-    let mut si: i64 = 0
-    while si < hir_i64(blk.stmt_len) {
-        let sid = hir.extra_u32.index_get(hir_i64(blk.stmt_start) + si)
-        si += 1
-        if sid == HIR_NONE || hir_i64(sid) >= hir.stmts.len() { continue }
-        let s = hir.stmts.index_get(hir_i64(sid))
-        if s.kind == HIR_STMT_LET {
-            collect_direct_callees_expr(hir, s.data1, out, depth + 1)
-            if s.data3 != HIR_NONE {
-                collect_direct_callees_block(hir, s.data3, out, depth + 1)
-            }
-        } else if s.kind == HIR_STMT_ASSIGN {
-            collect_direct_callees_expr(hir, s.data1, out, depth + 1)
-            collect_direct_callees_expr(hir, s.data2, out, depth + 1)
-        } else if s.kind == HIR_STMT_EXPR || s.kind == HIR_STMT_RETURN {
-            collect_direct_callees_expr(hir, s.data0, out, depth + 1)
-        } else if s.kind == HIR_STMT_WHILE {
-            collect_direct_callees_expr(hir, s.data0, out, depth + 1)
-            collect_direct_callees_block(hir, s.data1, out, depth + 1)
-        } else if s.kind == HIR_STMT_FOR {
-            collect_direct_callees_expr(hir, s.data0, out, depth + 1)
-            collect_direct_callees_expr(hir, s.data2, out, depth + 1)
-            collect_direct_callees_block(hir, s.data1, out, depth + 1)
-        }
-    }
-    collect_direct_callees_expr(hir, blk.tail_expr, out, depth + 1)
-}
-
 pub fn hir_fn_can_reach(hir: TypedHir, from_fn: u32, target_fn: u32) -> bool {
-    if from_fn == HIR_NONE || target_fn == HIR_NONE ||
-       hir_i64(from_fn) >= hir.funcs.len() || hir_i64(target_fn) >= hir.funcs.len() {
-        return false
-    }
-    let work = DomainVec[u32].with_capacity(16)
-    let visited = DomainVec[u32].with_capacity(16)
+    if hir_i64(from_fn) >= hir.funcs.len() || hir_i64(target_fn) >= hir.funcs.len() { return false }
+    let graph = module_call_graph(hir)
+    let ids = graph.components.component
+    let a = ids.index_get(hir_i64(from_fn))
+    let b = ids.index_get(hir_i64(target_fn))
+    if a == b { return graph.components.recursive.index_get(hir_i64(a)) }
+    // Sinks are numbered first. A call from the verification root to
+    // from_fn guarantees a < b here, finishing the hot query in O(1).
+    if a < b { return false }
+
+    // Preserve the general reachability API for unrelated roots.
+    let work = DomainVec[u32].new()
+    let seen = DomainVec[bool].with_capacity(ids.len())
+    defer work.drop()
+    defer seen.drop()
+    for i in 0..ids.len() { seen.push(false) }
     work.push(from_fn)
-    visited.push(from_fn)
-    let mut wi: i64 = 0
-    while wi < work.len() {
-        let cur = work.index_get(wi)
-        wi += 1
-        let f = hir.funcs.index_get(hir_i64(cur))
-        if f.is_extern || f.body_id == HIR_NONE || hir_i64(f.body_id) >= hir.bodies.len() { continue }
-        let body = hir.bodies.index_get(hir_i64(f.body_id))
-        let callees = DomainVec[u32].with_capacity(8)
-        collect_direct_callees_block(hir, body.root_block, callees, 0)
-        let mut ci: i64 = 0
-        while ci < callees.len() {
-            let cid = callees.index_get(ci)
-            ci += 1
-            if cid == target_fn {
-                return true
-            }
-            if !vec_contains_u32(visited, cid) {
-                visited.push(cid)
-                work.push(cid)
-            }
+    while work.len() > 0 {
+        let v = hir_i64(work.pop() ?? HIR_NONE)
+        if seen.index_get(v) { continue }
+        let _ = seen.set(v, true)
+        for i in hir_i64(graph.offsets.index_get(v))..hir_i64(graph.offsets.index_get(v + 1)) {
+            let next = graph.targets.index_get(i)
+            let c = ids.index_get(hir_i64(next))
+            if c == b { return true }
+            if c > b { work.push(next) }
         }
     }
     return false
