@@ -107,18 +107,21 @@ def solve(script):
 with tempfile.TemporaryDirectory() as tmp:
     verify("resources/manager.kova", "--fn", "once", "--emit-smt2", tmp)
     scripts = [p.read_text() for p in Path(tmp).rglob("*.smt2")]
-    for goal, field in (("memory_pop", "push_handles"),
-                        ("cleanup_order", "push_generations"),
-                        ("cleanup_order", "pop_depth")):
+    # Overwrite the ambient slot instead of the newly pushed slot. Match
+    # the inner store itself so SMT let-bindings remain intact.
+    for goal, field in (("memory_pop", "handles"), ("cleanup_order", "generations")):
         vc = min((s for s in scripts if f"once::{goal}" in s), key=lambda s: s.count("(bvsub "))
         assert solve(vc) == "unsat"
-        # A missed pop or a push that leaves the previous stack unchanged.
-        pattern = rf"(?m)^(\(assert \(= {field}_\d+ )\((?:ite|store|bvsub) .*"
-        lines = list(re.finditer(pattern, vc))
-        match = lines[-1]
-        old = re.search(r"\((?:store|bvsub) (\w+)", match.group())[1]
-        damaged = vc[:match.start()] + match[1] + old + "))" + vc[match.end():]
-        assert solve(damaged) == "sat", field
+        damaged, n = re.subn(rf"(\(store push_{field}_\d+ )push_depth_\d+", r"\g<1>(_ bv0 64)", vc)
+        assert n == 1 and solve(damaged) == "sat", field
+
+    verify("resources/cleanup_test.kova", "--fn", "snapshot", "--emit-smt2", tmp)
+    scripts = [p.read_text() for p in Path(tmp).rglob("*.smt2")]
+    for goal in ("once::cleanup_order", "snapshot::defer_order"):
+        vc = min((s for s in scripts if goal in s), key=lambda s: s.count("(bvsub "))
+        assert solve(vc) == "unsat"
+        damaged, n = re.subn(r"\(bvsub push_depth_", "(bvadd push_depth_", vc, count=1)
+        assert n == 1 and solve(damaged) == "sat", goal
 
 unwind = verify("resources/unwind.kova", expected="failed")
 assert failures(unwind) == [("trapped", "assert"), ("trapped", "div_by_zero")], failures(unwind)
