@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 # Like the real driver it can only write constants relative to --root.
 DRIVER = """#!/usr/bin/env python3
 from pathlib import Path
+import os
 import sys
 
 def arg(name):
@@ -31,6 +32,10 @@ if sys.argv[1] == "query":
 else:
     assert sys.argv[1] == "build"
     constants = Path(sys.argv[2]).with_name("query_fingerprints.kova")
+    root = Path.cwd().resolve()
+    for key in ("KOVA_SOURCE_ROOT", "KOVA_INSTALLED_ROOT", "KEEL_SOURCE_ROOT"):
+        assert Path(os.environ[key]) == root
+    assert Path(os.environ["KOVA_STD_DIR"]) == root / "std"
     arg("-o").write_text(constants.read_text())
 """
 

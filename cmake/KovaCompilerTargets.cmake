@@ -27,8 +27,13 @@ if(KOVA_GENERATED_QUERY_FINGERPRINTS)
         -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/StageQuerySources.cmake")
     set(_kova_query_deps cmake/StageQuerySources.cmake CMakeLists.txt
         ${_keel_bootstrap_source_deps} ${_kova_rt_sources})
-    set(_kova_public_env "KOVA_SOURCE_ROOT=${_kova_query_root}" "KEEL_SOURCE_ROOT=${_kova_query_root}"
-        "KOVA_STD_DIR=${_kova_query_root}/std" "KEEL_STD_DIR=${_kova_query_root}/std")
+    # Use the same path identity as the self-link working directory. On macOS
+    # /tmp and /private/tmp otherwise load two copies of each stage1 module.
+    file(REAL_PATH "${CMAKE_CURRENT_BINARY_DIR}" _kova_real_binary_dir)
+    set(_kova_sdk_root "${_kova_real_binary_dir}/query-sources")
+    set(_kova_public_env "KOVA_INSTALLED_ROOT=${_kova_sdk_root}"
+        "KOVA_SOURCE_ROOT=${_kova_sdk_root}" "KEEL_SOURCE_ROOT=${_kova_sdk_root}"
+        "KOVA_STD_DIR=${_kova_sdk_root}/std" "KEEL_STD_DIR=${_kova_sdk_root}/std")
 endif()
 if(NOT _keel_compiler_only)
     set(_kova_public_deps kova_rt kova_rt_compact kova_crypto_rt kova_rt_core)
