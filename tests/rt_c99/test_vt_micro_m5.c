@@ -604,6 +604,85 @@ static void test_vt_opt1_decoupled_single_wait(void) {
            st.sizeof_task_cold, st.sizeof_wait_frame);
 }
 
+/* ============================================================
+ * Checkpoint 8: VT-Opt 2a timer sleep entry slab pool
+ * ============================================================ */
+extern void kova_sl_tw_stats_reset(void);
+extern void kova_sl_tw_stats_read(uint64_t* armed, uint64_t* fired, uint64_t* canceled);
+extern void kova_sl_tw_pool_stats_read(uint64_t* hits, uint64_t* slab_allocs,
+                                       uint64_t* remote_frees, size_t* retained_bytes);
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    int64_t ns;
+    int32_t out;
+    int step;
+    _Atomic int* done;
+} tw_pool_sleep_t;
+
+static int32_t tw_pool_sleep_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    tw_pool_sleep_t* t = (tw_pool_sleep_t*)h;
+    if (t->step == 0) {
+        t->step = 1;
+        keel_coro_frame_hdr_t* child = keel_sl_sleep_init(ctx, t->ns, &t->out);
+        if (child) return KEEL_POLL_TAILCALL;
+    }
+    atomic_fetch_add_explicit(t->done, 1, memory_order_release);
+    h->resume_fn = NULL;
+    h->state = 0xFFFFFFFFu;
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    return KEEL_POLL_READY;
+}
+
+static int32_t tw_pool_sleep_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    (void)h; (void)ctx;
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* tw_pool_sleep_init(keel_task_ctx_t* ctx, void* arg, void* out) {
+    (void)out;
+    tw_pool_sleep_t* t = (tw_pool_sleep_t*)arg;
+    t->step = 0;
+    keel_coro_frame_link(ctx, &t->hdr, tw_pool_sleep_resume, tw_pool_sleep_destroy,
+                         "tw_pool_sleep", sizeof(t->hdr), 0);
+    return &t->hdr;
+}
+
+static void test_vt_opt2a_timer_sleep_pool(void) {
+    kova_sl_tw_stats_reset();
+    keel_sl_sched_t* sched = keel_sl_sched_create(2, 128);
+    CHECK(sched != NULL);
+    enum { N = 64 };
+    _Atomic int done = 0;
+    tw_pool_sleep_t tasks[N];
+    for (int round = 0; round < 2; ++round) {
+        atomic_store_explicit(&done, 0, memory_order_release);
+        for (int i = 0; i < N; ++i) {
+            memset(&tasks[i], 0, sizeof(tasks[i]));
+            tasks[i].ns = 2000000; /* 2 ms */
+            tasks[i].done = &done;
+            CHECK(keel_sl_sched_spawn_frame(sched, tw_pool_sleep_init, &tasks[i], NULL) == 0);
+        }
+        CHECK(keel_sl_sched_wait_idle(sched, keel_monotonic_now_ns() + 5000000000ULL) == 1);
+        CHECK(atomic_load_explicit(&done, memory_order_acquire) == N);
+    }
+    keel_sl_sched_destroy(sched);
+
+    uint64_t armed = 0, fired = 0, canceled = 0;
+    kova_sl_tw_stats_read(&armed, &fired, &canceled);
+    uint64_t hits = 0, slab_allocs = 0, remote_frees = 0;
+    size_t retained = 999;
+    kova_sl_tw_pool_stats_read(&hits, &slab_allocs, &remote_frees, &retained);
+    CHECK(armed == 2 * N);
+    CHECK(fired == 2 * N);
+    CHECK(slab_allocs <= 2u); /* at most 1 batch slab per worker! */
+    CHECK(hits >= armed - slab_allocs);
+    CHECK(retained == 0u);
+    printf("  [OK] vt_opt2a_timer_sleep_pool (armed=%" PRIu64 " hits=%" PRIu64
+           " slabs=%" PRIu64 " remote_frees=%" PRIu64 " retained=%zu)\n",
+           armed, hits, slab_allocs, remote_frees, retained);
+}
+
 int main(void) {
     printf("test_vt_micro_m5:\n");
     test_m5_bug9_completion_latch_race();
@@ -613,6 +692,7 @@ int main(void) {
     test_m5_bug11a_unconditional_shield_reacquire();
     test_m5_bug11b_chan_i64_sync();
     test_vt_opt1_decoupled_single_wait();
+    test_vt_opt2a_timer_sleep_pool();
     printf("ALL test_vt_micro_m5 PASS\n");
     return 0;
 }
