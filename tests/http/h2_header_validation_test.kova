@@ -94,3 +94,130 @@ fn h2_decode_rejects_malformed_blocks() -> void {
     assert(is_invalid_dec("x-sp\x00 lead\x00"))
     assert(is_invalid_dec("x-tab\x00trail\t\x00"))
 }
+
+@test("H2 header block accepts valid protocol request, response, te: trailers, and pure regular trailers")
+fn h2_valid_rfc9113_headers_roundtrip() -> void {
+    let req = [
+        H2Header { name: ":method", value: "CONNECT" },
+        H2Header { name: ":protocol", value: "websocket" },
+        H2Header { name: ":scheme", value: "https" },
+        H2Header { name: ":authority", value: "example.test" },
+        H2Header { name: ":path", value: "/chat" },
+        H2Header { name: "te", value: "trailers" },
+    ]
+    let req_block = encode_h2_header_block(req[..]) catch { assert(false); return }
+    defer req_block.drop()
+    let req_dec = decode_h2_header_block(req_block) catch { assert(false); return }
+    assert_eq(req_dec.len(), 6)
+    let mut i = 0
+    while i < 6 {
+        assert_eq(req_dec.as_slice()[i].name, req[i].name)
+        assert_eq(req_dec.as_slice()[i].value, req[i].value)
+        i += 1
+    }
+
+    let resp = [
+        H2Header { name: ":status", value: "200" },
+        H2Header { name: "content-type", value: "application/grpc" },
+    ]
+    let resp_block = encode_h2_header_block(resp[..]) catch { assert(false); return }
+    defer resp_block.drop()
+    let resp_dec = decode_h2_header_block(resp_block) catch { assert(false); return }
+    assert_eq(resp_dec.len(), 2)
+    assert_eq(resp_dec.as_slice()[0].name, ":status")
+    assert_eq(resp_dec.as_slice()[0].value, "200")
+    assert_eq(resp_dec.as_slice()[1].name, "content-type")
+    assert_eq(resp_dec.as_slice()[1].value, "application/grpc")
+
+    let trailers = [
+        H2Header { name: "grpc-status", value: "0" },
+        H2Header { name: "x-checksum", value: "abc123" },
+    ]
+    let tr_block = encode_h2_header_block(trailers[..]) catch { assert(false); return }
+    defer tr_block.drop()
+    let tr_dec = decode_h2_header_block(tr_block) catch { assert(false); return }
+    assert_eq(tr_dec.len(), 2)
+    assert_eq(tr_dec.as_slice()[0].name, "grpc-status")
+    assert_eq(tr_dec.as_slice()[0].value, "0")
+    assert_eq(tr_dec.as_slice()[1].name, "x-checksum")
+    assert_eq(tr_dec.as_slice()[1].value, "abc123")
+}
+
+@test("H2 encode and decode reject RFC 9113 connection-specific headers, invalid te, and malformed pseudo-headers")
+fn h2_rejects_rfc9113_connection_and_pseudo_violations() -> void {
+    let forbidden_names = [
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "transfer-encoding",
+        "upgrade",
+    ]
+    for name in forbidden_names {
+        let hs = [
+            H2Header { name: ":method", value: "GET" },
+            H2Header { name: name, value: "close" },
+        ]
+        assert(is_invalid_enc(hs[..]))
+        assert(is_invalid_dec(":method\x00GET\x00" + name + "\x00close\x00"))
+    }
+
+    let bad_te_values = [
+        "",
+        "gzip",
+        "trailers, deflate",
+        "TRAILERS",
+    ]
+    for value in bad_te_values {
+        let hs = [
+            H2Header { name: ":method", value: "GET" },
+            H2Header { name: "te", value: value },
+        ]
+        assert(is_invalid_enc(hs[..]))
+        assert(is_invalid_dec(":method\x00GET\x00te\x00" + value + "\x00"))
+    }
+
+    // Unknown pseudo-headers
+    let unknown_pseudos = [":bogus", ":host"]
+    for pseudo in unknown_pseudos {
+        let hs = [H2Header { name: pseudo, value: "x" }]
+        assert(is_invalid_enc(hs[..]))
+        assert(is_invalid_dec(pseudo + "\x00x\x00"))
+    }
+
+    // Duplicate pseudo-headers
+    let dup_method = [
+        H2Header { name: ":method", value: "GET" },
+        H2Header { name: ":method", value: "POST" },
+    ]
+    assert(is_invalid_enc(dup_method[..]))
+    assert(is_invalid_dec(":method\x00GET\x00:method\x00POST\x00"))
+
+    let dup_path = [
+        H2Header { name: ":path", value: "/a" },
+        H2Header { name: ":path", value: "/b" },
+    ]
+    assert(is_invalid_enc(dup_path[..]))
+    assert(is_invalid_dec(":path\x00/a\x00:path\x00/b\x00"))
+
+    let dup_status = [
+        H2Header { name: ":status", value: "200" },
+        H2Header { name: ":status", value: "204" },
+    ]
+    assert(is_invalid_enc(dup_status[..]))
+    assert(is_invalid_dec(":status\x00200\x00:status\x00204\x00"))
+
+    // Mixed request and response pseudo-headers (both orders)
+    let mixed_req_resp = [
+        H2Header { name: ":method", value: "GET" },
+        H2Header { name: ":status", value: "200" },
+    ]
+    assert(is_invalid_enc(mixed_req_resp[..]))
+    assert(is_invalid_dec(":method\x00GET\x00:status\x00200\x00"))
+
+    let mixed_resp_req = [
+        H2Header { name: ":status", value: "200" },
+        H2Header { name: ":method", value: "GET" },
+    ]
+    assert(is_invalid_enc(mixed_resp_req[..]))
+    assert(is_invalid_dec(":status\x00200\x00:method\x00GET\x00"))
+}
