@@ -90,6 +90,34 @@ class Consumption(unittest.TestCase):
         self.assertIn("kova_llvm_bridge_cgu_lower_pir_profiled(",
                       (compiler / "llvm_lower_cgu.kova").read_text())
 
+    def test_image_tiers(self):
+        src = self.work / "src"
+        src.mkdir()
+        (self.work / "mod.kova").write_text('Mod { name: "app", paths: ["src"] }\n')
+        (src / "helper.kova").write_text(
+            "package helper\n@inline(.never)\npub fn rare(x: i64) -> i64 { return x ^ 9 }\n")
+        source = src / "main.kova"
+        source.write_text("""package app
+import helper.{rare}
+@inline(.never)
+fn frequent(x: i64) -> i64 { return x ^ 3 }
+fn main() {
+    for i in 0..20000 { assert(frequent(i) >= 0) }
+    for i in 0..100 { assert(rare(i) >= 0) }
+}
+""")
+        self.train(source)
+        directory = self.work / "ir"
+        self.env["KOVA_EMIT_LLVM_DIR"] = str(directory)
+        self.env["KOVA_BOOTSTRAP_WITHOUT_RT_CORE"] = "1"
+        for flag in ("--obs=train", "--pgo-use=test.kpgo"):
+            self.compile(source, "out.ll", "--emit-llvm", flag)
+        modules = [p.read_text() for p in directory.glob("*.ll")]
+        for name, tier in (("frequent", "hot"), ("rare", "cold")):
+            ir, = [m for m in modules if re.search(rf"^define .*{name}\(", m, re.M)]
+            group = re.search(rf"^define .*{name}\(.*? #(\d+)", ir, re.M)[1]
+            self.assertRegex(ir, rf"(?m)^attributes #{group} = .*\b{tier}\b")
+
     def test_capturing_closure(self):
         source = self.work / "closure.kova"
         source.write_text("""

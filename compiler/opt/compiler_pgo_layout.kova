@@ -3,7 +3,7 @@ package stage1.opt.compiler_pgo_layout
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainSet, DomainMap}
 import stage1.pir.cbpir_pgo.{PgoCatalog}
-import stage1.pir.cbpir_pgo_plan.{CbpirPgoPlan, cbpir_pgo_layout}
+import stage1.pir.cbpir_pgo_plan.{CbpirPgoPlan, PgoPlacement, cbpir_pgo_layout}
 import stage1.pir.cbpir_pgo_hash.{Frame}
 import std.crypto.{blake3_hex}
 import std.text.{contains}
@@ -121,6 +121,11 @@ pub fn native_pgo_layout(cat: PgoCatalog, plan: CbpirPgoPlan, target: String,
                          linker: NativePgoLinker) -> Result[NativePgoLayout, String] {
     let placements = cbpir_pgo_layout(cat, plan, 0xffffffff)?
     defer placements.drop()
+    return Ok(native_pgo_order(cat, placements, target, linker))
+}
+
+pub fn native_pgo_order(cat: PgoCatalog, placements: DomainVec[PgoPlacement], target: String,
+                        linker: NativePgoLinker) -> NativePgoLayout {
     let unique = DomainMap[String, bool].new()
     defer unique.drop()
     for f in cat.functions { let _ = unique.insert(f.symbol, !unique.contains(f.symbol)) }
@@ -138,7 +143,8 @@ pub fn native_pgo_layout(cat: PgoCatalog, plan: CbpirPgoPlan, target: String,
     let mut cold: u32 = 0
     for row in placements {
         if row.tier == 2 || kind == "" { continue }
-        let f = cat.functions.index_get(builtin.to[i64](row.id))
+        let f = cat.functions.get(builtin.to[i64](row.id)) ?? { continue }
+        if f.id != row.id { continue }
         if !unique.index_get(f.symbol) || f.symbol == "" || contains(f.symbol, "\n") || contains(f.symbol, "\r") { continue }
         let name = if kind == "macho" || kind == "ld64" { "_" + f.symbol } else { f.symbol }
         if row.tier == 0 { hot += 1 }
@@ -149,8 +155,8 @@ pub fn native_pgo_layout(cat: PgoCatalog, plan: CbpirPgoPlan, target: String,
     }
     let text = file.snapshot()
     let digest = blake3_hex("kpgo-layout-v2:65536\n" + target + "\n" + kind + "\n" + text)
-    return Ok(NativePgoLayout { ordered_symbols: symbols, contents: text, symbol_file_digest: digest,
-        hot_functions: hot, cold_functions: cold, supported: kind != "" })
+    return NativePgoLayout { ordered_symbols: symbols, contents: text, symbol_file_digest: digest,
+        hot_functions: hot, cold_functions: cold, supported: kind != "" }
 }
 
 pub fn native_order_args(args: DomainVec[String], linker: NativePgoLinker, path: String, driver: bool) {

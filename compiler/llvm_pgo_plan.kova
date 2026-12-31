@@ -7,7 +7,7 @@ import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 import stage1.pir.cbpir_pgo.{CbpirPgoSite, PgoCatalog}
 import stage1.pir.cbpir_pgo_hash.{Frame}
-import stage1.pir.cbpir_pgo_plan.{CbpirPgoPlan, PgoEvidence, cbpir_pgo_layout}
+import stage1.pir.cbpir_pgo_plan.{CbpirPgoPlan, PgoEvidence}
 fn put(out: Frame, n: i64, width: i64) {
     out.number(builtin.bitcast[u64](n), width)
 }
@@ -21,6 +21,7 @@ pub struct LlvmPgoPlan {
 pub struct PgoImage {
     pub mode: u32,
     pub offsets: DomainMap[String, i64],
+    pub tiers: DomainMap[String, i64],
     pub indices: DomainMap[String, i64],
     pub counters: i64,
     pub caches: i64,
@@ -93,11 +94,6 @@ pub fn llvm_pgo_shard(image: PgoImage, cat: PgoCatalog, plan: CbpirPgoPlan,
     let targets = DomainMap[String, u32].new()
     defer targets.drop()
     for f in cat.functions { let _ = targets.insert(f.sym_hash, f.id) }
-    let tiers = DomainMap[i64, i64].new()
-    defer tiers.drop()
-    let layout = cbpir_pgo_layout(cat, plan, 0xffffffff)?
-    defer layout.drop()
-    for place in layout { let _ = tiers.insert(builtin.to[i64](place.id), place.tier) }
     if image.mode == 1 {
         for site in cat.sites {
             let f = cat.functions.index_get(builtin.to[i64](site.function_index))
@@ -116,10 +112,13 @@ pub fn llvm_pgo_shard(image: PgoImage, cat: PgoCatalog, plan: CbpirPgoPlan,
             let f = cat.functions.index_get(builtin.to[i64](site.function_index))
             if ids.is_some() && !members.contains(builtin.to[i64](f.id)) { continue }
             if site.kind == 1 {
-                row(out, f.id, site, tiers.index_get(builtin.to[i64](f.id)), 1)
+                row(out, f.id, site, image.tiers.index_get(f.sym_hash), 1)
                 out.number(plan.counts.index_get(e.first), 8)
             } else if site.kind == 2 || site.kind == 3 {
-                if e.count != builtin.to[i64](site.edge_count) { return Err("kpgo: edge shape changed") }
+                if e.count != builtin.to[i64](site.edge_count) {
+                    out.drop()
+                    return Err("kpgo: edge shape changed")
+                }
                 weighted(out, cat, plan, e, f.id)
             } else if site.kind == 4 && e.target_count > 0 {
                 let total = plan.counts.index_get(e.first)
