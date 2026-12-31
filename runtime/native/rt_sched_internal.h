@@ -50,33 +50,31 @@ typedef struct ready_task {
 
 enum { READY_TASK_CACHE_CAPACITY = 64 };
 
+enum { OBS_CURSOR_CAPACITY = 512 };
 struct obs_slot {
-    ready_task_t* task;
-    obs_slot_t* next_free;
-    uint64_t id, birth;
-    uint32_t generation;
+    _Atomic uint64_t version, lifetime, request_tag, entity_id, since_ns, target_id;
+    _Atomic uint32_t generation, target_generation, worker_id, phase, last_site, async_depth;
+    _Atomic uint32_t async_sites[4], occupied;
+    uint64_t id; // registration owner only
+    uint8_t padding[24];
 };
-
-typedef struct obs_slots {
-    struct obs_slots* next;
-    obs_slot_t entries[KEEL_OBS_CURSOR_SLOTS];
-} obs_slots_t;
+_Static_assert(sizeof(obs_slot_t) == 128, "cursor stride");
+typedef struct {
+    _Atomic uint64_t generation, timestamp_ns, ready, running, parked, io_waiters, channel_waiters;
+    _Atomic uint64_t parks, dispatches, steals, completed, cleanup, unknown_flags;
+} obs_pressure_shard_t;
 
 struct keel_sched_obs_worker {
     ready_sched_t* sched;
     uint32_t worker_id;
-    /* Protects live records, slot reuse and the registry links. A scan uses
-     * trylock so a suspended publisher cannot hold up a scheduler boundary. */
-    keel_lightlock_t gate;
-    obs_slots_t *first, *last;
-    obs_slot_t* free;
-    uint64_t births, phases[KEEL_OBS_WAIT_CHANNEL + 1];
-    size_t slots;
+    obs_slot_t* cells;
+    _Atomic uint64_t births, query_birth, skipped_busy_cells, phases[KEEL_OBS_WAIT_CHANNEL + 1];
+    _Atomic size_t slots;
+    obs_pressure_shard_t pressure;
     /* Owner-thread cursor. Its high-water mark and lifetime cutoff are set
      * once per epoch. No slot or live-frame pointer leaves the worker. */
     uint32_t scan_epoch;
     uint64_t scan_request_tag;
-    obs_slots_t* scan_block;
     size_t scan_pos, scan_end;
     uint64_t scan_birth;
     bool scan_complete;
@@ -106,9 +104,10 @@ typedef struct {
     keel_os_cond_t drained;
     keel_task_stats_t stats;
     _Atomic uint64_t steal_count;
-    uint64_t overload_rejections;
+    _Atomic uint64_t overload_rejections;
     keel_cleanup_reserve_t slots;
     bool closing;
+    _Atomic uint64_t active_mirror;
 } admission_t;
 
 enum {
@@ -415,6 +414,9 @@ ready_task_t* kova_sched_local_take(ready_sched_t* sched);
 
 bool kova_sched_obs_init(keel_sched_obs_worker_t* worker, ready_sched_t* sched, uint32_t id);
 void kova_sched_obs_destroy(keel_sched_obs_worker_t* worker);
+void kova_sched_obs_publish(ready_task_t* task);
+void kova_sched_obs_retire(ready_task_t* task);
+bool kova_sched_obs_read_cell(keel_sched_obs_worker_t*, size_t, uint64_t, uint64_t, keel_obs_entity_snap_t*);
 void kova_sched_obs_register(keel_sched_obs_worker_t* worker, ready_task_t* task);
 void kova_sched_obs_boundary(keel_sched_obs_worker_t* worker);
 void kova_sched_phase_locked(ready_task_t* task, uint8_t phase);

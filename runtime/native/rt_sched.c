@@ -63,13 +63,14 @@ void keel_sched_run_cleanup_inline(uint8_t lane, keel_coro_fn_t fn, void* arg) {
 
 void kova_sched_admission_accept(admission_t* admission) {
     ++admission->stats.spawned_total;
-    ++admission->stats.active_tasks;
+    admission->active_mirror = ++admission->stats.active_tasks;
 }
 
 void kova_sched_retire_locked(admission_t* admission, uint8_t lane, bool completed) {
     kova_sched_admission_release(admission, lane);
     if (completed) ++admission->stats.completed_total;
-    if (--admission->stats.active_tasks == 0) keel_os_cond_broadcast(&admission->drained);
+    admission->active_mirror = --admission->stats.active_tasks;
+    if (admission->stats.active_tasks == 0) keel_os_cond_broadcast(&admission->drained);
 }
 
 void kova_sched_admission_complete_locked(admission_t* admission, uint8_t lane) {
@@ -295,7 +296,7 @@ static keel_spawn_err_t ready_sched_prepare_locked(ready_sched_t* sched, keel_co
     task->active_next = sched->active;
     if (sched->active) sched->active->active_link = &task->active_next;
     sched->active = task;
-    ++admission->stats.active_tasks;
+    admission->active_mirror = ++admission->stats.active_tasks;
     *out = task;
     return KEEL_SPAWN_OK;
 }

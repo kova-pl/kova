@@ -67,16 +67,14 @@ void kova_sched_dispatch_task(ready_sched_t* sched, keel_sched_obs_worker_t* run
         keel_sim_chaos_trace(chaos, KEEL_CHAOS_DISPATCH, sim_id, keel_task_exec_canceled(rec));
     }
     keel_sched_obs_worker_t* owner = task->obs_owner;
-    obs_slot_t* slot = task->obs_slot;
     const uint64_t now = keel_monotonic_now_ns();
     uint32_t sites[KEEL_OBS_ASYNC_SITES];
-    keel_lightlock_lock(&owner->gate);
     kova_sched_phase_locked(task, KEEL_OBS_WAIT_RUNNING);
     task->progress.since_mono_ns = now;
     task->progress.worker_id = running ? running->worker_id : owner->worker_id;
     uint32_t site = task->progress.last_site_id;
     memcpy(sites, task->progress.async_sites, sizeof(sites));
-    keel_lightlock_unlock(&owner->gate);
+    kova_sched_obs_publish(task);
     ready_task_t* previous_obs_task = obs_task;
     keel_sched_obs_worker_t* previous_obs_running = kova_sched_obs_running;
     obs_task = task;
@@ -94,16 +92,7 @@ void kova_sched_dispatch_task(ready_sched_t* sched, keel_sched_obs_worker_t* run
     obs_task = previous_obs_task;
     kova_sched_obs_running = previous_obs_running;
     /* A suspended task may already have finished on another worker. */
-    if (finished) {
-        keel_lightlock_lock(&owner->gate);
-        --owner->phases[KEEL_OBS_WAIT_RUNNING];
-        if (slot) slot->task = NULL;
-        if (slot && slot->generation != UINT32_MAX) {
-            slot->next_free = owner->free;
-            owner->free = slot;
-        }
-        keel_lightlock_unlock(&owner->gate);
-    }
+    if (finished) kova_sched_obs_retire(task);
     if (chaos) {
         keel_sim_chaos_trace(chaos, finished ? KEEL_CHAOS_COMPLETE : KEEL_CHAOS_SUSPEND,
                              sim_id, 0);
