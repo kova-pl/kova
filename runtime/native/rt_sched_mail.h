@@ -50,3 +50,9 @@ size_t kova_sched_mail_drain(ws_worker_t* worker, unsigned lane,
 /* Pause a single stealable pop immediately before and after clearing its hint. */
 keel_sl_task_layout_t* kova_sched_mail_pop_for_test(ws_worker_t* worker,
                                                    void (*on_empty)(ws_worker_t*, bool cleared));
+
+/* Physical owner only. Bits 0..2 denote injection, stealable and pinned.
+ * Retry a missed claim with its bit removed, without aging twice. */
+unsigned kova_ingress_select(ws_worker_t*, unsigned mask, bool native, bool age,
+                             bool due, uint64_t now);
+void kova_ingress_served(ws_worker_t*, unsigned source, uint64_t now);

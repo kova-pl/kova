@@ -1015,6 +1015,59 @@ static ready_task_t* steal_deque_batch(ws_worker_t* thief, ws_worker_t* victim, 
     return first;
 }
 
+static uint8_t* ingress_age(ws_worker_t* w, unsigned i) {
+    return i == 0 ? &w->injection_age :
+           i == 1 ? &w->stealable_mail_age : &w->pinned_mail_age;
+}
+
+unsigned kova_ingress_select(ws_worker_t* w, unsigned mask, bool native, bool age,
+                             bool due, uint64_t now) {
+    unsigned best = 3, oldest = 7;
+    due |= now - w->last_ingress_service_ns >= 20000;
+    for (unsigned k = 0; k < 3; ++k) {
+        unsigned i = (w->ingress_cursor + k) % 3;
+        if (!(mask & (1u << i))) continue;
+        uint8_t* a = ingress_age(w, i);
+        if (age && *a < UINT8_MAX) ++*a;
+        if (!i && !native) continue;
+        if (*a > oldest) {
+            oldest = *a;
+            best = i;
+        } else if (due && best == 3) best = i;
+    }
+    return best;
+}
+
+void kova_ingress_served(ws_worker_t* w, unsigned source, uint64_t now) {
+    *ingress_age(w, source) = 0;
+    w->ingress_cursor = (uint8_t)((source + 1) % 3);
+    w->last_ingress_service_ns = now;
+    w->run_next_streak = 0;
+}
+
+static ready_task_t* poll_ingress(ws_worker_t* w, bool native, bool age, bool due) {
+    unsigned mask = atomic_load_explicit(&w->sched->injection.has_tasks, memory_order_acquire);
+    if (atomic_load_explicit(&w->has_mail[KEEL_MAIL_STEALABLE], memory_order_acquire)) mask |= 2;
+    if (w->pinned_count || atomic_load_explicit(&w->has_mail[KEEL_MAIL_PINNED], memory_order_acquire))
+        mask |= 4;
+    if (!mask) return NULL;
+    uint64_t now = keel_monotonic_now_ns();
+    while (mask) {
+        unsigned i = kova_ingress_select(w, mask, native, age, due, now);
+        if (i == 3) break;
+        ready_task_t* item = i == 0 ? take_injection_batch(w) :
+                             i == 1 ? take_mail_batch(w, w) : take_pinned_mail(w);
+        if (item) {
+            kova_ingress_served(w, i, now);
+            return item;
+        }
+        mask &= ~(1u << i);
+        age = false;
+        due = true;
+    }
+    return NULL;
+}
+
 static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen, bool native,
                                  bool force_steal) {
     ready_sched_t* sched = worker->sched;
@@ -1026,6 +1079,8 @@ static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen, bool native,
     } else {
         --worker->global_poll_countdown;
     }
+    ready_task_t* ingress = poll_ingress(worker, native, true, global_due || (worker->pops & 15) == 8);
+    if (ingress) return ingress;
     ready_task_t* cleanup = native ? kova_sched_ready_pop(&sched->cleanup, true) : NULL;
     if (cleanup) return cleanup;
     if (sched->edf) {
@@ -1041,17 +1096,6 @@ static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen, bool native,
             worker->run_next_streak = 0;
             return oldest;
         }
-    } else if (global_due || (worker->pops & 15) == 8) {
-        ready_task_t* mail = native ? take_injection_batch(worker) : NULL;
-        if (!mail && atomic_load_explicit(&worker->has_mail[KEEL_MAIL_STEALABLE], memory_order_acquire))
-            mail = take_mail_batch(worker, worker);
-        if (!mail && (worker->pinned_count ||
-                      atomic_load_explicit(&worker->has_mail[KEEL_MAIL_PINNED], memory_order_acquire)))
-            mail = take_pinned_mail(worker);
-        if (mail) {
-            worker->run_next_streak = 0;
-            return mail;
-        }
     }
     /* Bypass the direct slot periodically so injected, queued, and
      * expired work cannot be starved by a wake-handoff ping-pong. */
@@ -1065,16 +1109,9 @@ static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen, bool native,
         }
         worker->run_next_streak = 0;
     }
-    ready_task_t* task = NULL;
-    if ((worker->pops & 1) != 0) task = take_pinned_mail(worker);
-    if (!task && (fair || global_due || (worker->pops & 15) == 8)) {
-        task = native ? take_injection_batch(worker) : NULL;
-        if (!task) task = take_mail_batch(worker, worker);
-    }
+    ready_task_t* task = fair ? poll_ingress(worker, native, false, true) : NULL;
     if (!task) task = take_deque(worker, false, native);
-    if (!task) task = take_pinned_mail(worker);
-    if (!task) task = take_mail_batch(worker, worker);
-    if (!task) task = native ? take_injection_batch(worker) : NULL;
+    if (!task) task = poll_ingress(worker, native, false, true);
     if (task) return task;
     /* The fair turn skipped the direct slot above; drain it before sleep. */
     task = worker_take_run_next(worker);
@@ -1327,6 +1364,14 @@ void kova_sched_worker_main(void* arg) {
                 worker->lifo_enabled = false;
                 worker_flush_lifo_slot(worker);
                 break;
+            }
+            ready_task_t* ingress = poll_ingress(worker, true, true, false);
+            if (ingress) {
+                worker_flush_lifo_slot(worker);
+                worker_count_dispatch(worker, false);
+                worker->inline_handoff = false;
+                task = ingress;
+                continue;
             }
             task = worker->lifo_slot;
             worker->lifo_slot = NULL;
