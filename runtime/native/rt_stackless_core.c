@@ -8,6 +8,7 @@
 #include "rt_lightlock.h"
 #include "rt_stackless_internal.h"
 #include "rt_execution_facts.h"
+#include "rt_resource_internal.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -16,7 +17,35 @@
  * 1. Callee-Allocated TaskFrameArena & Frame Header Helpers
  * ============================================================ */
 
-void* keel_task_frame_alloc(keel_task_ctx_t* ctx, size_t bytes, uint32_t* out_flags) {
+static kova_frame_counters_t default_frames;
+static KovaFrameOwner frame_owner;
+
+void kova_frame_install_owner(KovaFrameOwner resolve) {
+    frame_owner = resolve;
+}
+
+static kova_frame_counters_t* frame_account(keel_task_ctx_t* ctx, uint64_t* limit) {
+    *limit = 0;
+    kova_frame_counters_t* owner = frame_owner ? frame_owner(ctx, limit) : NULL;
+    return owner ? owner : &default_frames;
+}
+
+KovaFrameUsage kova_frame_usage(keel_task_ctx_t* ctx) {
+    uint64_t limit;
+    kova_frame_counters_t* c = frame_account(ctx, &limit);
+    return (KovaFrameUsage){
+        atomic_load_explicit(&c->frame_live, memory_order_relaxed),
+        atomic_load_explicit(&c->frame_peak, memory_order_relaxed),
+        atomic_load_explicit(&c->inline_live, memory_order_relaxed),
+        atomic_load_explicit(&c->heap_live, memory_order_relaxed)
+    };
+}
+
+static size_t frame_charge(size_t bytes) {
+    return ((bytes ? bytes : 1) + 15u) & ~(size_t)15;
+}
+
+static void* frame_storage(keel_task_ctx_t* ctx, size_t bytes, uint32_t* out_flags) {
     const size_t minimum = bytes ? bytes : 1;
     const bool want_heap = !ctx || (out_flags && (*out_flags & KEEL_CORO_HDR_HEAP_FALLBACK) != 0);
     if (want_heap) {
@@ -45,6 +74,32 @@ void* keel_task_frame_alloc(keel_task_ctx_t* ctx, size_t bytes, uint32_t* out_fl
     return ptr;
 }
 
+void* keel_task_frame_alloc(keel_task_ctx_t* ctx, size_t bytes, uint32_t* out_flags) {
+    if (bytes > SIZE_MAX - 15) return NULL;
+    size_t n = frame_charge(bytes);
+    uint64_t limit;
+    kova_frame_counters_t* c = frame_account(ctx, &limit);
+    uint64_t live = atomic_load_explicit(&c->frame_live, memory_order_relaxed);
+    do {
+        if (live > UINT64_MAX - n || (limit && live + n > limit)) return NULL;
+    } while (!atomic_compare_exchange_weak_explicit(&c->frame_live, &live, live + n,
+                                                    memory_order_relaxed, memory_order_relaxed));
+    void* ptr = frame_storage(ctx, bytes, out_flags);
+    if (!ptr) {
+        atomic_fetch_sub_explicit(&c->frame_live, n, memory_order_relaxed);
+        return NULL;
+    }
+    if (ptr == keel_task_ctx_inline_frame(ctx))
+        atomic_fetch_add_explicit(&c->inline_live, n, memory_order_relaxed);
+    else if (!ctx || (out_flags && (*out_flags & KEEL_CORO_HDR_HEAP_FALLBACK)))
+        atomic_fetch_add_explicit(&c->heap_live, n, memory_order_relaxed);
+    uint64_t peak = atomic_load_explicit(&c->frame_peak, memory_order_relaxed);
+    while (peak < live + n &&
+           !atomic_compare_exchange_weak_explicit(&c->frame_peak, &peak, live + n,
+                                                  memory_order_relaxed, memory_order_relaxed)) {}
+    return ptr;
+}
+
 void keel_task_frame_free(keel_task_ctx_t* ctx, void* frame, size_t bytes, uint32_t flags) {
     if (!frame) return;
     if (ctx) {
@@ -58,15 +113,21 @@ void keel_task_frame_free(keel_task_ctx_t* ctx, void* frame, size_t bytes, uint3
             cancelling ? KEEL_CLEANUP_CANCEL : KEEL_CLEANUP_NORMAL,
             !cancelling);
     }
+    uint64_t limit;
+    kova_frame_counters_t* c = frame_account(ctx, &limit);
+    size_t n = frame_charge(bytes);
+    atomic_fetch_sub_explicit(&c->frame_live, n, memory_order_relaxed);
     void* inline_ptr = keel_task_ctx_inline_frame(ctx);
     if (inline_ptr && frame == inline_ptr) {
         if (!ctx->inline_frame_in_use)
             keel_rt_fatal_trap("double free of inline coroutine frame");
+        atomic_fetch_sub_explicit(&c->inline_live, n, memory_order_relaxed);
         ctx->inline_frame_in_use = 0u;
         kova_sl_inline_frame_record(true, true);
         return;
     }
     if (!ctx || (flags & KEEL_CORO_HDR_HEAP_FALLBACK) != 0) {
+        atomic_fetch_sub_explicit(&c->heap_live, n, memory_order_relaxed);
         free(frame);
         return;
     }

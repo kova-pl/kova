@@ -1,5 +1,6 @@
 #include "rt_stackless_internal.h"
 #include "rt_execution_facts.h"
+#include "rt_resource_internal.h"
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -182,7 +183,39 @@ static void publication(void) {
     free(meters);
 }
 
+static void* limited(Ctx* ctx, uint64_t* limit) {
+    static kova_frame_counters_t owner;
+    (void)ctx;
+    *limit = 80;
+    return &owner;
+}
+
+static void reservations(void) {
+    void* task = kova_sl_task_alloc(256);
+    kova_sl_bind_ctx(task);
+    Ctx* ctx = keel_sl_current_ctx();
+    kova_frame_install_owner(limited);
+    uint32_t flags = KEEL_CORO_HDR_HEAP_FALLBACK;
+    void* local = keel_task_frame_alloc(ctx, 0, NULL);
+    void* heap = keel_task_frame_alloc(ctx, 17, &flags);
+    void* slab = keel_task_frame_alloc(ctx, 31, NULL);
+    CHECK(local && heap && slab);
+    CHECK(!keel_task_frame_alloc(ctx, 1, NULL));
+    CHECK(!keel_task_frame_alloc(ctx, SIZE_MAX, NULL));
+    KovaFrameUsage usage = kova_frame_usage(ctx);
+    CHECK(usage.live == 80 && usage.heap_live == 32 && usage.inline_live == 16);
+    keel_task_frame_free(ctx, slab, 31, 0);
+    keel_task_frame_free(ctx, heap, 17, flags);
+    keel_task_frame_free(ctx, local, 0, 0);
+    usage = kova_frame_usage(ctx);
+    CHECK(!usage.live && !usage.inline_live && !usage.heap_live && usage.peak == 80);
+    kova_frame_install_owner(NULL);
+    kova_sl_unbind_ctx(task);
+    kova_sl_task_free(task);
+}
+
 int main(void) {
+    reservations();
     publication();
     init_cases();
     for (int mode = 0; mode < 3; ++mode) exercise(mode);

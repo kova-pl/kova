@@ -61,3 +61,13 @@ typedef struct {
     KovaExecutionMeter* meter;
     KovaExecutionPhase saved;
 } KovaDriveMeter;
+
+/* Owner resolution must remain stable until the last frame is released.
+ * Install during runtime initialization. A zero limit means unlimited. */
+typedef struct {
+    uint64_t live, peak, inline_live, heap_live;
+} KovaFrameUsage;
+typedef struct keel_task_ctx KovaFrameContext;
+typedef void* (*KovaFrameOwner)(KovaFrameContext* ctx, uint64_t* limit);
+void kova_frame_install_owner(KovaFrameOwner resolve);
+KovaFrameUsage kova_frame_usage(KovaFrameContext* ctx);
