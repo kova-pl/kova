@@ -1,0 +1,322 @@
+package std.obs.tail_retention
+
+import std.collections.{Vec}
+import std.obs.projected_event.{ProjectedEvent}
+
+
+pub struct TailPolicy {
+    pub pre_trigger_ns: u64,
+    pub post_trigger_ns: u64,
+    pub p99_threshold_ns: u64,
+    pub timeout_threshold_ns: u64,
+    pub starvation_threshold_ns: u64,
+    pub cooldown_ns: u64,
+    pub max_active_captures: u32,
+    pub max_retained_bytes: u64,
+    pub max_traces: u32,
+}
+
+pub struct TailTrigger {
+    pub trace_hi: u64,
+    pub trace_lo: u64,
+    pub trigger_ns: u64,
+    pub reason: u16,
+    pub priority: u8,
+    pub observed_ns: u64,
+    pub operation_id: u32,
+}
+
+impl TailPolicy {
+    pub fn defaults() -> TailPolicy {
+        return TailPolicy { pre_trigger_ns: 2000000000, post_trigger_ns: 250000000,
+            p99_threshold_ns: 50000000, timeout_threshold_ns: 1000000000,
+            starvation_threshold_ns: 50000000, cooldown_ns: 5000000000,
+            max_active_captures: 2, max_retained_bytes: 67108864, max_traces: 4096 }
+    }
+}
+
+pub struct Capture {
+    pub trigger: TailTrigger,
+    pub until_ns: u64,
+    pub missing_prehistory: bool,
+    pub missing_dependencies: bool,
+    pub truncated: bool,
+    pub records: i64,
+    start: i64,
+}
+
+struct Window {
+    op: u32,
+    second: u64,
+    previous: bool,
+    count: i64,
+    samples: [256]u64,
+    worst: TailTrigger,
+}
+
+@unique
+pub struct TailRetention {
+    policy: TailPolicy,
+    pub level: u8,
+    pub gaps: u64,
+    pub rotations: u64,
+    pub suppressed: u64,
+    healthy: u8,
+    history: Vec[ProjectedEvent],
+    head: i64,
+    captures: Vec[Capture],
+    evidence: Vec[ProjectedEvent],
+    recent: Vec[TailTrigger],
+    windows: Vec[Window],
+}
+
+impl TailRetention {
+    pub fn new(policy: TailPolicy) -> TailRetention {
+        return TailRetention { policy: policy, level: 0, gaps: 0, rotations: 0, suppressed: 0,
+            healthy: 0, history: Vec[ProjectedEvent].new(), head: 0, captures: Vec[Capture].new(),
+            evidence: Vec[ProjectedEvent].new(), recent: Vec[TailTrigger].new(), windows: Vec[Window].new() }
+    }
+
+    /// Call once per pressure measurement window, not per event.
+    pub fn pressure(mut self, runtime_bps: u32, obs_bps: u32) {
+        let p = if runtime_bps > obs_bps { runtime_bps } else { obs_bps }
+        let target: u8 = if p >= 9500 { 4 } else if p >= 8500 { 3 } else if p >= 7500 { 2 }
+            else if p >= 6000 { 1 } else { 0 }
+        let floor: u32 = if self.level == 4 { 9000 } else if self.level == 3 { 8000 }
+            else if self.level == 2 { 7000 } else { 5500 }
+        // A pressure rise also applies to reservations already in progress.
+        if target >= 3 {
+            let mut i = self.active()
+            while i > 0 {
+                i -= 1
+                let c = self.capture(i)
+                if c.trigger.priority >= 3 || (target == 4 && c.trigger.priority >= 2) {
+                    self.release(i,false)
+                } else {
+                    let end = c.trigger.trigger_ns.saturating_add(if target == 4 { 0 } else { 50000000 })
+                    if end < c.until_ns { self.captures.as_mut_slice()[i].until_ns = end }
+                }
+            }
+        }
+        if target >= self.level { self.level = target; self.healthy = 0 }
+        else if p <= floor {
+            self.healthy += 1
+            if self.healthy == 3 { self.level -= 1; self.healthy = 0 }
+        } else { self.healthy = 0 }
+    }
+
+    pub fn active(self) -> i64 { return self.captures.len() }
+    pub fn capture(self, index: i64) -> Capture { return self.captures.as_slice()[index] }
+    pub fn records(self, index: i64) -> []ProjectedEvent {
+        let c = self.capture(index)
+        return self.evidence.as_slice()[c.start..c.start+c.records]
+    }
+
+    // Partition the event budget between the rotating history and copies.
+    // Bound trace cardinality conservatively by bounding record count.
+    fn capacity(self) -> i64 {
+        let n = self.policy.max_retained_bytes / 256
+        let traces = builtin.to[u64](self.policy.max_traces)
+        return builtin.lossy_to[i64](if n < traces { n } else { traces })
+    }
+
+    pub fn release(mut self, index: i64, persisted: bool) {
+        if index < 0 || index >= self.active() { return }
+        if !persisted { self.gaps += 1 }
+        let c = self.capture(index)
+        let remaining = self.evidence.len()-c.records
+        for i in c.start..remaining {
+            let p = self.evidence.as_slice()[i+c.records]
+            let _ = self.evidence.set(i,p)
+        }
+        for _ in 0..c.records { let _ = self.evidence.pop() }
+        let _ = self.captures.remove(index)
+        for i in index..self.active() { self.captures.as_mut_slice()[i].start -= c.records }
+    }
+
+    pub fn clear(mut self) {
+        self.history.clear()
+        self.head = 0
+        self.captures.clear()
+        self.evidence.clear()
+        self.windows.clear()
+        self.recent.clear()
+    }
+
+    fn append(mut self, index: i64, p: ProjectedEvent) {
+        let mut c = self.capture(index)
+        if self.evidence.len() >= self.capacity()-self.capacity()/2 {
+            if !c.truncated { self.gaps += 1 }
+            self.captures.as_mut_slice()[index].truncated = true
+            return
+        }
+        if p.parent_span_id != 0 {
+            let mut parent = false
+            for old in self.records(index) {
+                if old.span_id == p.parent_span_id { parent = true; break }
+            }
+            if !parent { c.missing_dependencies = true }
+        }
+        if self.evidence.insert(c.start+c.records,p).is_err() {
+            self.gaps += 1
+            self.captures.as_mut_slice()[index].truncated = true
+            return
+        }
+        c.records += 1
+        let _ = self.captures.set(index,c)
+        for i in (index+1)..self.active() { self.captures.as_mut_slice()[i].start += 1 }
+    }
+
+    pub fn trigger(mut self, t: TailTrigger, enabled: bool) -> bool {
+        if !enabled || (t.priority >= 4 && (self.level >= 2 || (self.level == 1 && t.trace_lo % 4 != 0))) ||
+            (self.level >= 3 && t.priority >= 3) || (self.level >= 4 && t.priority >= 2) {
+            self.suppressed += 1
+            return false
+        }
+        for old in self.recent.as_slice() {
+            if old.operation_id == t.operation_id && old.reason == t.reason &&
+                t.trigger_ns.saturating_sub(old.trigger_ns) < self.policy.cooldown_ns { return false }
+        }
+        if self.capacity() == 0 || self.policy.max_active_captures == 0 { self.gaps += 1; return false }
+        if self.active() >= builtin.to[i64](self.policy.max_active_captures) || self.evidence.len() >= self.capacity()-self.capacity()/2 {
+            let mut victim = -1
+            let mut priority = t.priority
+            for i in 0..self.active() {
+                let old = self.capture(i)
+                if old.trigger.priority > priority { victim = i; priority = old.trigger.priority }
+            }
+            if victim < 0 { self.gaps += 1; return false }
+            self.release(victim,false)
+        }
+        if self.recent.len() >= 256 { let _ = self.recent.remove(0) }
+        self.recent.push(t)
+        let mut post = self.policy.post_trigger_ns
+        if self.level >= 3 && post > 50000000 { post = 50000000 }
+        if self.level == 4 { post = 0 }
+        let index = self.active()
+        self.captures.push(Capture { trigger: t, until_ns: t.trigger_ns.saturating_add(post),
+            start: self.evidence.len(), records: 0, truncated: false,
+            missing_prehistory: true, missing_dependencies: false })
+        let start = t.trigger_ns.saturating_sub(self.policy.pre_trigger_ns)
+        for i in 0..self.history.len() {
+            let p = self.history.as_slice()[(self.head+i)%self.history.len()]
+            if p.trace_hi != t.trace_hi || p.trace_lo != t.trace_lo || p.mono_ns > t.trigger_ns { continue }
+            if p.mono_ns <= start { self.captures.as_mut_slice()[index].missing_prehistory = false }
+            if p.mono_ns >= start && (self.level < 4 || p.mono_ns == t.trigger_ns) { self.append(index,p) }
+        }
+        // Resolve peer tasks transitively within the retained time range.
+        // Each appended peer is visited once, even for cyclic wait edges.
+        let mut cursor = 0
+        while cursor < self.capture(index).records && self.level < 4 {
+            let peer = self.records(index)[cursor].peer_task_id
+            cursor += 1
+            if peer == 0 { continue }
+            let mut found = false
+            for r in self.records(index) {
+                if r.task_id == peer { found = true; break }
+            }
+            if found { continue }
+            for j in 0..self.history.len() {
+                let r = self.history.as_slice()[(self.head+j)%self.history.len()]
+                if r.mono_ns >= start && r.mono_ns <= t.trigger_ns && r.task_id == peer {
+                    self.append(index,r)
+                    found = true
+                }
+            }
+            if !found { self.captures.as_mut_slice()[index].missing_dependencies = true }
+        }
+        if self.capture(index).missing_prehistory { self.gaps += 1 }
+        self.rotations += 1
+        return true
+    }
+
+    /// Rotate per operation. A gap or undersized window breaks the streak.
+    pub fn sample(mut self, t: TailTrigger, enabled: bool) -> bool {
+        if !enabled { return false }
+        let second = t.trigger_ns/1000000000
+        let mut index = self.windows.len()
+        for i in 0..index {
+            if self.windows.as_slice()[i].op == t.operation_id { index = i; break }
+        }
+        if index == self.windows.len() {
+            if index >= 64 { self.gaps += 1; return false }
+            self.windows.push(Window { op: t.operation_id, second: second, previous: false,
+                count: 0, samples: [0; 256], worst: t })
+        }
+        let mut w = self.windows.as_slice()[index]
+        let mut fired = false
+        if second < w.second { return false }
+        if second != w.second {
+            let consecutive = second == w.second+1
+            let rank = (w.count*99+99)/100
+            let violation = consecutive && w.count >= 100 && w.samples[rank-1] > self.policy.p99_threshold_ns
+            if violation && w.previous {
+                let mut trigger = w.worst
+                trigger.observed_ns = w.samples[rank-1]
+                trigger.priority = 3
+                trigger.reason = 3
+                fired = self.trigger(trigger,enabled)
+            }
+            w.previous = violation
+            w.second = second
+            w.count = 0
+            w.worst = t
+        }
+        if w.count < 256 {
+            let mut j = w.count
+            while j > 0 && w.samples[j-1] > t.observed_ns {
+                w.samples[j] = w.samples[j-1]
+                j -= 1
+            }
+            w.samples[j] = t.observed_ns
+            w.count += 1
+            if t.observed_ns >= w.worst.observed_ns { w.worst = t }
+        }
+        let _ = self.windows.set(index,w)
+        return fired
+    }
+
+    pub fn observe(mut self, p: ProjectedEvent, enabled: bool) {
+        if !enabled || (self.level >= 2 && (p.flags & 16) != 0 && (p.flags & 8) == 0) { return }
+        let limit = self.capacity()/2
+        if limit == 0 { self.gaps += 1; return }
+        if self.history.len() < limit { self.history.push(p) }
+        else {
+            let _ = self.history.set(self.head,p)
+            self.head = (self.head+1)%limit
+        }
+        for i in 0..self.active() {
+            let c = self.capture(i)
+            if p.mono_ns >= c.trigger.trigger_ns && p.mono_ns <= c.until_ns &&
+                p.trace_hi == c.trigger.trace_hi && p.trace_lo == c.trigger.trace_lo { self.append(i,p) }
+        }
+        let mut t = TailTrigger { trace_hi: p.trace_hi, trace_lo: p.trace_lo, trigger_ns: p.mono_ns,
+            operation_id: p.site_id, priority: 0, reason: 0, observed_ns: p.arg0 }
+        if (p.flags & 8) != 0 { let _ = self.trigger(t,true) }
+        if p.kind == 1 && p.op == 2 && p.arg0 <= p.mono_ns {
+            if p.arg0 >= self.policy.timeout_threshold_ns {
+                t.priority = 1
+                t.reason = 1
+                let _ = self.trigger(t,true)
+            }
+            let _ = self.sample(t,true)
+        }
+        if p.kind == 2 && p.op == 2 && p.arg1 >= self.policy.starvation_threshold_ns {
+            t.observed_ns = p.arg1
+            t.priority = 2
+            t.reason = 2
+            let _ = self.trigger(t,true)
+        }
+    }
+}
+
+impl Drop for TailRetention {
+    fn drop(move self) {
+        let TailRetention { history: move h, captures: move c, evidence: move e, recent: move r, windows: move w, .. } = move self
+        h.drop()
+        c.drop()
+        e.drop()
+        r.drop()
+        w.drop()
+    }
+}

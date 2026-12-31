@@ -1,0 +1,47 @@
+import std.obs.control_plane.{ObsControlPlane, CompileGate}
+import std.obs.tail_retention.{TailTrigger}
+import std.obs.causal_graph.{ObsEventKind, ObsEventRecord, TaskId}
+import std.obs.projected_event.{SiteDictionary, Suppression}
+
+fn trigger(op: u32, tick: u64) -> TailTrigger {
+    return TailTrigger { operation_id: op, trigger_ns: tick, observed_ns: 51000000,
+        priority: 0, reason: 0, trace_hi: 1, trace_lo: 2 }
+}
+
+@test
+fn tail_priority_and_gates() {
+    let mut c = ObsControlPlane.new()
+    defer c.drop()
+    let mut dict = SiteDictionary.new()
+    let mut audit = Suppression.empty()
+    let r = ObsEventRecord.span_exit(7,TaskId.root(),1,2,3,4,"",51000000,3100000000)
+    c.retain(dict.project(r,mut audit))
+    for i in 0..201 {
+        let tick = 2000000000 + builtin.lossy_to[u64](i/100)*1000000000
+        let _ = c.tail.sample(trigger(6,tick),true)
+    }
+    assert(c.tail.active() == 1)
+    assert(c.tail.capture(0).trigger.priority == 3 && c.tail.capture(0).missing_prehistory)
+    c.signal_pressure(ObsEventKind.Span,8600,4100000000)
+    c.tail_pressure_window(0)
+    assert(c.tail.active() == 0 && c.tail.gaps > 0)
+    for i in 0..201 {
+        let tick = 2000000000 + builtin.lossy_to[u64](i/100)*1000000000
+        let _ = c.tail.sample(trigger(8,tick),true)
+    }
+    assert(c.tail.active() == 0 && c.tail.suppressed == 1)
+    assert(c.trigger_tail(trigger(7,4100000000)))
+    assert(c.tail.records(0).len() == 1 && c.tail.capture(0).missing_dependencies)
+    assert(c.tail.capture(0).until_ns == 4150000000)
+    c.tail.release(0,true)
+    c.set_compile_gate(9,CompileGate.Off)
+    assert(!c.trigger_tail(trigger(9,4200000000)))
+    c.set_global_kill_switch(true)
+    assert(!c.trigger_tail(trigger(10,4200000000)))
+    assert(c.tail.active() == 0)
+    c.signal_pressure(ObsEventKind.Span,0,4300000000)
+    for _ in 0..2 { c.tail_pressure_window(0) }
+    assert(c.tail.level == 3)
+    c.tail_pressure_window(0)
+    assert(c.tail.level == 2)
+}

@@ -3284,6 +3284,7 @@ impl Drop for ObsProducer {
 @unique
 pub struct IsolatedObsHub {
     producer: ObsProducer,
+    pub control: ObsControlPlane,
     redaction: RedactionPolicy,
     sinks: Vec[IsolatedSinkHandle],
     downstream_drops: u64,
@@ -3295,7 +3296,7 @@ pub enum ObsEmitMode { NonBlocking, Backpressure }
 impl IsolatedObsHub {
     pub fn new(ring_capacity: i64) -> IsolatedObsHub {
         let cap = if ring_capacity > 0 && ring_capacity <= 1048576 { ring_capacity } else { 1024 }
-        return IsolatedObsHub { producer: ObsProducer.new(cap), redaction: RedactionPolicy.default(),
+        return IsolatedObsHub { control: ObsControlPlane.new(), producer: ObsProducer.new(cap), redaction: RedactionPolicy.default(),
             sinks: Vec[IsolatedSinkHandle].new(), downstream_drops: 0 }
     }
 
@@ -3443,6 +3444,7 @@ impl IsolatedObsHub {
             let pos = cell + 384 + builtin.lossy_to[i64](head % self.producer.capacity) * 256
             let p = unsafe { ptr_load[ProjectedEvent](pos,0) }
             atomic_store_u64(sink_spin_word(cell,128),head.wrapping_add(1),.Release)
+            self.control.retain(p)
             let (stamped, _) = sanitize_event_record(self.producer.dictionary.resolve(p),self.redaction)
             lost += self.dispatch(stamped)
             n += 1
@@ -3696,7 +3698,8 @@ impl IsolatedObsHub {
 impl Drop for IsolatedObsHub {
     fn drop(move self) -> void {
         atomic_store_u64(sink_spin_word(self.producer.cell,8),1,.Release)
-        let IsolatedObsHub { producer: move ring, sinks: move sinks, .. } = move self
+        let IsolatedObsHub { producer: move ring, sinks: move sinks, control: move control, .. } = move self
+        control.drop()
         ring.drop()
         sinks.drop()
     }
