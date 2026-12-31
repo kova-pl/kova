@@ -26,6 +26,7 @@ extern int64_t kova_io_end(void *, int64_t);
 typedef struct fd_owner {
     int64_t fd;
     uint64_t generation;
+    uint64_t close_generation;
     kova_resource_txn_t *ticket;
     struct fd_owner *next;
 } fd_owner_t;
@@ -67,6 +68,7 @@ int64_t kova_fd_publish_gen(void *pending, int64_t fd, uint64_t *issued) {
         return fd;
     }
     o->fd = fd;
+    o->close_generation = 0;
     kova_resource_commit(o->ticket);
     keel_lightlock_lock(&fd_gate);
     o->next = owners[fd & 255];
@@ -289,6 +291,19 @@ size_t kova_pal_socket_readable(int64_t fd) {
     return 1;
 }
 
+// Transfer close ownership to the fd-only address/DNS ABI. Only sockets
+// explicitly handed off by their issuer may be closed by the reactor leaf.
+// The saved token dies with this owner, including on explicit checked close.
+void kova_fd_handoff(int64_t fd, uint64_t issued) {
+    if (!issued)
+        return;
+    keel_lightlock_lock(&fd_gate);
+    fd_owner_t *o = *fd_link(fd);
+    if (o && o->generation == issued)
+        o->close_generation = issued;
+    keel_lightlock_unlock(&fd_gate);
+}
+
 // Reactor retirement precedes this leaf. Serialize close with publication
 // of a recycled integer. Settle only the detached generation outside the gate.
 int32_t kova_pal_socket_close_gen(int64_t fd, uint64_t expected) {
@@ -320,7 +335,13 @@ int32_t kova_pal_socket_close_gen(int64_t fd, uint64_t expected) {
 int32_t kova_fd_close_generation(int64_t fd, uint64_t expected) {
     return kova_pal_socket_close_gen(fd, expected);
 }
-int32_t kova_pal_socket_close(int64_t fd) { return kova_pal_socket_close_gen(fd, 0); }
+int32_t kova_pal_socket_close(int64_t fd) {
+    keel_lightlock_lock(&fd_gate);
+    fd_owner_t *o = *fd_link(fd);
+    uint64_t issued = o ? o->close_generation : 0;
+    keel_lightlock_unlock(&fd_gate);
+    return kova_pal_socket_close_gen(fd, issued);
+}
 
 #include "kova/runtime/rt_internal.h"
 #include "rt_stackless_internal.h"

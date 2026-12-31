@@ -21,6 +21,7 @@ int64_t keel_net_recv_buffer(int64_t fd, int64_t buf) { (void)fd; (void)buf; abo
 extern int32_t kova_rg_current_checked(kova_resource_group_t **);
 extern bool kova_fd_prepare_for_owner(kova_resource_group_t *, void **);
 extern bool kova_fd_prepare(void **);
+extern void kova_fd_handoff(int64_t, uint64_t);
 extern int64_t kova_fd_publish(void *, int64_t);
 extern int64_t kova_fd_publish_gen(void *, int64_t, uint64_t *);
 extern int kova_io_begin(int64_t, int32_t *, bool, void **);
@@ -523,16 +524,22 @@ int64_t kova_pal_net_open(const struct addrinfo *addr, bool udp, int64_t listene
     return kova_pal_net_open_gen(addr, udp, listener, NULL);
 }
 
-bool kova_pal_net_bind(int64_t handle, const struct addrinfo* addr, bool udp) {
+bool kova_pal_net_bind(int64_t handle, const struct addrinfo* addr, bool udp, uint64_t issued) {
     keel_socket_t fd = (keel_socket_t)handle;
-    return socket_set_option(fd, SOL_SOCKET, KOVA_BIND_OPTION) &&
+    bool ok = socket_set_option(fd, SOL_SOCKET, KOVA_BIND_OPTION) &&
            (addr->ai_family != AF_INET6 || socket_set_option(fd, IPPROTO_IPV6, IPV6_V6ONLY)) &&
            bind(fd, addr->ai_addr, (keel_socklen_t)addr->ai_addrlen) == 0 &&
            (udp || listen(fd, SOMAXCONN) == 0);
+    if (ok)
+        kova_fd_handoff(handle, issued);
+    return ok;
 }
 
-bool kova_pal_net_connect(int64_t fd, const struct addrinfo* addr) {
-    return socket_connect((keel_socket_t)fd, addr->ai_addr, (keel_socklen_t)addr->ai_addrlen);
+bool kova_pal_net_connect(int64_t fd, const struct addrinfo* addr, uint64_t issued) {
+    if (!socket_connect((keel_socket_t)fd, addr->ai_addr, (keel_socklen_t)addr->ai_addrlen))
+        return false;
+    kova_fd_handoff(fd, issued);
+    return true;
 }
 
 int64_t keel_net_socket_addr(int64_t fd, int32_t peer, uint8_t* bytes, uint32_t* scope_id) {
@@ -705,7 +712,10 @@ int64_t kova_pal_dns_socket(int32_t family, bool tcp) {
         socket_close_native(fd);
         return kova_fd_publish(pending, -1);
     }
-    return kova_fd_publish(pending, (int64_t)fd);
+    uint64_t issued;
+    int64_t handle = kova_fd_publish_gen(pending, (int64_t)fd, &issued);
+    kova_fd_handoff(handle, issued);
+    return handle;
 }
 
 int64_t kova_pal_dns_sendto(int64_t fd, int32_t family, const uint8_t *addr, uint16_t port,

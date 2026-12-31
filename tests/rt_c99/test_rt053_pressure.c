@@ -15,6 +15,7 @@ extern void *kova_heap_frame_alloc(kova_resource_group_t *, size_t,
                                    kova_resource_txn_t **);
 extern void kova_heap_frame_free(void *, kova_resource_txn_t *);
 #include "kova_pal_io.h"
+#include "kova/runtime/rt_io.h"
 extern uint64_t kova_fd_generation(int64_t);
 extern int32_t kova_pal_socket_close_gen(int64_t, uint64_t);
 extern void *kova_owned_chan1_create(bool);
@@ -45,8 +46,67 @@ static void offload_open(void *arg) {
   assert(kova_rg_limit(g, KOVA_RES_FD_HANDLE, 0));
   kova_pal_net_addr_free(addr);
 }
+extern int64_t kova_pal_dns_socket(int32_t, bool);
+extern void kova_pal_dns_close(int64_t);
+
+extern int64_t kova_pal_net_open_gen(const struct addrinfo *, bool, int64_t, uint64_t *);
+extern bool kova_pal_net_bind(int64_t, const struct addrinfo *, bool, uint64_t);
+extern bool kova_pal_net_connect(int64_t, const struct addrinfo *, uint64_t);
+
+static int64_t managed_address(bool udp, uint16_t port) {
+  const uint8_t loopback[] = {127, 0, 0, 1};
+  struct addrinfo *addr = kova_pal_net_addr_make(4, loopback, port, udp);
+  assert(addr);
+  uint64_t issued;
+  int64_t fd = kova_pal_net_open_gen(addr, udp, -1, &issued);
+  assert(fd >= 0 && issued && issued == kova_fd_generation(fd));
+  assert(port ? kova_pal_net_connect(fd, addr, issued)
+              : kova_pal_net_bind(fd, addr, udp, issued));
+  kova_pal_net_addr_free(addr);
+  return fd;
+}
+
+static void test_address_close(kova_resource_group_t *g) {
+  assert(kova_rg_limit(g, KOVA_RES_FD_HANDLE, 2));
+  int64_t listener = managed_address(false, 0);
+  int64_t port = kova_pal_socket_port(listener);
+  assert(port > 0);
+  int64_t client = managed_address(false, (uint16_t)port);
+  assert(!kova_rg_limit(g, KOVA_RES_FD_HANDLE, 1));
+  keel_tcp_close(client);
+  assert(!kova_fd_generation(client) && kova_rg_limit(g, KOVA_RES_FD_HANDLE, 1));
+  keel_tcp_close(listener);
+  assert(!kova_fd_generation(listener) && kova_rg_limit(g, KOVA_RES_FD_HANDLE, 0));
+
+  assert(kova_rg_limit(g, KOVA_RES_FD_HANDLE, 1));
+  int64_t udp = managed_address(true, 0);
+  assert(udp >= 0 && kova_fd_generation(udp));
+  keel_udp_close(udp);
+  assert(!kova_fd_generation(udp) && kova_rg_limit(g, KOVA_RES_FD_HANDLE, 0));
+  for (int tcp = 0; tcp <= 1; ++tcp) {
+    assert(kova_rg_limit(g, KOVA_RES_FD_HANDLE, 1));
+    int64_t dns = kova_pal_dns_socket(4, tcp);
+    assert(dns >= 0 && kova_fd_generation(dns));
+    assert(!kova_rg_limit(g, KOVA_RES_FD_HANDLE, 0));
+    kova_pal_dns_close(dns);
+    assert(!kova_fd_generation(dns) && kova_rg_limit(g, KOVA_RES_FD_HANDLE, 0));
+  }
+
+  // Exercise the no-reactor leaf, then reject a delayed close after reuse.
+  assert(kova_rg_limit(g, KOVA_RES_FD_HANDLE, 1));
+  int64_t dns = kova_pal_dns_socket(4, false);
+  uint64_t issued = kova_fd_generation(dns);
+  assert(dns >= 0 && issued && !kova_pal_socket_close(dns));
+  int64_t next = managed_address(true, 0);
+  assert(kova_pal_socket_close_gen(next, issued) < 0);
+  assert(kova_pal_socket_close_gen(next, 0) < 0);
+  keel_udp_close(next);
+  assert(kova_rg_limit(g, KOVA_RES_FD_HANDLE, 0));
+}
+
 static void test_pal(kova_resource_group_handle_t a) {
   kova_resource_group_t *g = kova_rg_get(a.id, a.generation);
+  test_address_close(g);
   assert(kova_rg_limit(g, KOVA_RES_FD_HANDLE, 1));
   int64_t fd = kova_pal_socket_open(true);
   assert(fd >= 0);
