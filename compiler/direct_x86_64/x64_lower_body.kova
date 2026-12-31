@@ -22,30 +22,42 @@ import stage1.direct_x86_64.x64_cfg.{
     x64_emit_parallel_copies, x64_void_val,
 }
 import stage1.direct_x86_64.x64_frame.{
-    X64FramePlan, x64_frame_emit_epilogue, x64_frame_emit_prologue, x64_frame_record_on_unit,
+    X64FramePlan, x64_frame_emit_epilogue, x64_frame_emit_prologue,
+    x64_frame_record_debug_local_reg, x64_frame_record_debug_local_stack,
+    x64_frame_record_on_unit,
 }
 import stage1.direct_x86_64.x64_isa.{
     ALU_CMP, SHIFT_SAR, X64CodeBuf, X64Cond, X64Reg, X64Xmm, reg_r8, reg_r9,
     reg_r10, reg_r11, reg_rax, reg_rbp, reg_rcx, reg_rdi, reg_rdx, reg_rsi,
     xmm_0, xmm_1, xmm_2, xmm_3, xmm_4, xmm_5, xmm_6, xmm_7,
 }
+import stage1.direct_x86_64.x64_lower_calls.{
+    x64_emit_incoming_plan_params, x64_emit_plan_return, x64_func_link_name,
+}
 import stage1.direct_x86_64.x64_lower_ops.{
-    X64CallEmitter, x64_alloc_val_slot, x64_emit_atomic, x64_emit_binary,
+    X64CallEmitter, x64_alloc_val_slot, x64_emit_atomic, x64_emit_binary_ex,
     x64_emit_cast, x64_emit_const, x64_emit_extract, x64_emit_insert,
     x64_emit_intop, x64_emit_unary, x64_load_i128, x64_materialize_to_slot,
     x64_memcpy_reg, x64_ptr_elem_type, x64_store_gp_slot, x64_store_i128_slot,
-    x64_update_kind_to_binop, x64_val_load_gp,
+    x64_update_kind_to_binop, x64_val_load_gp, x64_zst_val,
 }
+import stage1.direct_x86_64.x64_promote.{
+    X64PromoteConfig, X64PromotePlan, X64PromoteStats,
+    x64_analyze_and_select_promotions, x64_empty_promote_stats,
+    x64_promote_default_config, x64_promote_disabled_config,
+}
+import stage1.direct_x86_64.x64_sysv_plan.{x64_plan_unified_func}
 import stage1.pir.cbpir_format.{
-    CBPIR_IF_AUX_A, CBPIR_IF_SCOPED, CBPIR_NONE, CBPIR_OP_ADD, CBPIR_OP_ADDRESS_OF,
+    CBPIR_FIELDF_SCOPED_MUT, CBPIR_FN_BORROW_MUT_SELF, CBPIR_IF_AUX_A, CBPIR_IF_SCOPED,
+    CBPIR_NONE, CBPIR_OP_ADD, CBPIR_OP_ADDRESS_OF,
     CBPIR_OP_ADDR_LOCAL, CBPIR_OP_AGGREGATE, CBPIR_OP_ALIGNOF, CBPIR_OP_ALLOCA,
     CBPIR_OP_ATOMIC_CMPXCHG, CBPIR_OP_ATOMIC_FENCE, CBPIR_OP_ATOMIC_LOAD,
     CBPIR_OP_ATOMIC_SPIN_HINT, CBPIR_OP_BITCAST,
     CBPIR_OP_BIT_AND, CBPIR_OP_BIT_NOT, CBPIR_OP_BIT_OR, CBPIR_OP_BIT_XOR,
     CBPIR_OP_BLOCK, CBPIR_OP_BRANCH, CBPIR_OP_BRANCH_HINT, CBPIR_OP_BREAK,
-    CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CAST, CBPIR_OP_CONST,
+    CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CAST, CBPIR_OP_CLOSURE, CBPIR_OP_CONST,
     CBPIR_OP_CONTINUE, CBPIR_OP_COPY, CBPIR_OP_DEFER, CBPIR_OP_DEREF, CBPIR_OP_DIV,
-    CBPIR_OP_EQ, CBPIR_OP_EXPR_STMT, CBPIR_OP_EXTRACT, CBPIR_OP_FIELD, CBPIR_OP_FN_ADDR,
+    CBPIR_OP_ENUM_CTOR, CBPIR_OP_EQ, CBPIR_OP_EXPR_STMT, CBPIR_OP_EXTRACT, CBPIR_OP_FIELD, CBPIR_OP_FN_ADDR,
     CBPIR_OP_FOR, CBPIR_OP_GE, CBPIR_OP_GT, CBPIR_OP_IF_EXPR, CBPIR_OP_INSERT,
     CBPIR_OP_INTOP, CBPIR_OP_INVOKE, CBPIR_OP_JUMP, CBPIR_OP_LE, CBPIR_OP_LET,
     CBPIR_OP_LOAD, CBPIR_OP_LOG_AND, CBPIR_OP_LOG_OR, CBPIR_OP_LT, CBPIR_OP_MUL,
@@ -75,6 +87,7 @@ pub struct X64Local {
     pub size: i64,
     pub is_float: bool,
     pub is_signed: bool,
+    pub promoted_reg: Option[X64Reg] = None,
 }
 
 pub struct X64Loop {
@@ -94,6 +107,7 @@ pub struct X64Place {
     pub size: i64,
     pub is_float: bool,
     pub is_signed: bool,
+    pub promoted_reg: Option[X64Reg] = None,
 }
 
 pub struct X64BodyCtx {
@@ -107,10 +121,13 @@ pub struct X64BodyCtx {
     pub ret_slot: Option[i64],
     pub exit_lbl: u32,
     pub is_raw_ssa: bool,
+    pub full_abi: bool,
+    pub promote: X64PromotePlan,
     pub locals: DomainVec[X64Local],
     pub loops: DomainVec[X64Loop],
     pub cleanups: DomainVec[X64Cleanup],
     pub param_slots: DomainVec[i64],
+    pub param_regs: DomainVec[Option[X64Reg]],
     pub ssa_vals: DomainVec[Option[X64Val]],
     pub result_to_inst: DomainVec[u32],
     pub cfg: X64CfgPlan,
@@ -126,6 +143,7 @@ pub struct X64BodyStats {
     pub critical_edges_split: i64,
     pub parallel_cycles_broken: i64,
     pub copies_emitted: i64,
+    pub promoted_gprs: i64,
 }
 
 pub struct X64BodyResult {
@@ -136,11 +154,18 @@ pub struct X64BodyResult {
     pub total_frame_bytes: i64,
     pub uses_chkstk: bool,
     pub stats: X64BodyStats,
+    pub promote_stats: X64PromoteStats,
 }
 
 impl X64BodyCtx {
     pub fn create(cur: CbpirCursor, unit: ObjUnit, code: X64CodeBuf, frame: X64FramePlan,
                   abi: DirectAbi, pod: CbpirPod, ret_type: u32, is_raw_ssa: bool) -> Result[X64BodyCtx, DirectError] {
+        return X64BodyCtx.create_ex(cur, unit, code, frame, abi, pod, ret_type, is_raw_ssa, false, X64PromotePlan.empty())
+    }
+
+    pub fn create_ex(cur: CbpirCursor, unit: ObjUnit, code: X64CodeBuf, frame: X64FramePlan,
+                     abi: DirectAbi, pod: CbpirPod, ret_type: u32, is_raw_ssa: bool,
+                     full_abi: bool, promote: X64PromotePlan) -> Result[X64BodyCtx, DirectError] {
         let ilen = u32_to_i64(pod.insts_len)
         let blen = u32_to_i64(pod.blocks_len)
         let ssa_vals = DomainVec[Option[X64Val]].try_with_capacity(if ilen < 8 { 8 } else { ilen }) catch {
@@ -179,10 +204,13 @@ impl X64BodyCtx {
             ret_slot: ret_slot,
             exit_lbl: code.new_label(),
             is_raw_ssa: is_raw_ssa,
+            full_abi: full_abi,
+            promote: promote,
             locals: DomainVec[X64Local].new(),
             loops: DomainVec[X64Loop].new(),
             cleanups: DomainVec[X64Cleanup].new(),
             param_slots: DomainVec[i64].new(),
+            param_regs: DomainVec[Option[X64Reg]].new(),
             ssa_vals: ssa_vals,
             result_to_inst: r2i,
             cfg: cfg,
@@ -196,6 +224,7 @@ impl X64BodyCtx {
         self.loops.drop()
         self.cleanups.drop()
         self.param_slots.drop()
+        self.param_regs.drop()
         self.ssa_vals.drop()
         self.result_to_inst.drop()
         self.cfg.destroy()
@@ -228,6 +257,7 @@ impl X64BodyCtx {
             critical_edges_split: self.cfg_stats.critical_edges_split(),
             parallel_cycles_broken: self.cfg_stats.parallel_cycles_broken(),
             copies_emitted: self.cfg_stats.copies_emitted(),
+            promoted_gprs: self.promote.stats.promoted_count,
         }
     }
 }
@@ -270,17 +300,24 @@ fn cache_ssa(ctx: X64BodyCtx, inst_local: u32, val: X64Val) {
 
 fn local_place(l: X64Local) -> X64Place {
     return X64Place {
-        rbp_off: Some(l.slot_off),
+        rbp_off: if l.promoted_reg.is_some() { None } else { Some(l.slot_off) },
         ptr_slot: None,
         type_id: l.type_id,
         size: l.size,
         is_float: l.is_float,
         is_signed: l.is_signed,
+        promoted_reg: l.promoted_reg,
     }
 }
 
 fn load_place(ctx: X64BodyCtx, pl: X64Place) -> X64Val {
     if pl.size <= 0 { return X64Val { loc: X64ValLoc.Void, type_id: pl.type_id } }
+    if let Some(reg) = pl.promoted_reg {
+        return X64Val {
+            loc: X64ValLoc.Gpr(reg, pl.size, pl.is_signed),
+            type_id: pl.type_id,
+        }
+    }
     if let Some(off) = pl.rbp_off {
         return X64Val {
             loc: X64ValLoc.StackSlot(off, pl.size, pl.is_signed, pl.is_float),
@@ -299,6 +336,10 @@ fn load_place(ctx: X64BodyCtx, pl: X64Place) -> X64Val {
 
 fn store_place(ctx: X64BodyCtx, pl: X64Place, val: X64Val) {
     if pl.size <= 0 { return }
+    if let Some(reg) = pl.promoted_reg {
+        x64_val_load_gp(ctx.code, ctx.unit, ctx.abi, val, reg)
+        return
+    }
     if let Some(off) = pl.rbp_off {
         x64_materialize_to_slot(ctx.code, ctx.unit, ctx.abi, ctx.frame, val, off, pl.size, pl.is_float)
         return
@@ -365,7 +406,10 @@ fn eval_place[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C, val_or_inst: u32) 
         if (bt.kind == CBPIR_TY_PTR || bt.kind == CBPIR_TY_PTR_MUT || bt.kind == CBPIR_TY_REF) && bt.first != CBPIR_NONE {
             stid = bt.first
             let p_slot = ctx.frame.alloc_slot(8, 8)
-            if let Some(off) = base_off {
+            // P0 #3: Handle promoted GPR pointer locals explicitly (NEVER fall back to [RBP + 0]!).
+            if let Some(pr) = base_pl.promoted_reg {
+                ctx.code.mov_rr64(reg_rax(), pr)
+            } else if let Some(off) = base_off {
                 ctx.code.load_mem(reg_rax(), reg_rbp(), off, 8, false)
             } else {
                 let ps = base_ptr ?? 0
@@ -538,9 +582,15 @@ fn lower_for_loop[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
     let is_uns = !bl.is_signed
     let is128 = bl.size == 16
     let slot_sz: i64 = if is128 { 16 } else { 8 }
-    let idx_slot = ctx.frame.alloc_slot(slot_sz, slot_sz)
+    let promo_opt = if !is128 && bind_sym != CBPIR_NONE { ctx.promote.lookup(bind_sym) } else { None }
+    let promo_reg: Option[X64Reg] = match promo_opt { Some(pb) => Some(pb.reg), None => None }
+    let idx_slot: i64 = if promo_reg.is_some() { 0 } else { ctx.frame.alloc_slot(slot_sz, slot_sz) }
     let end_slot = ctx.frame.alloc_slot(slot_sz, slot_sz)
-    x64_materialize_to_slot(c, ctx.unit, ctx.abi, ctx.frame, start_v, idx_slot, slot_sz, false)
+    if let Some(pr) = promo_reg {
+        x64_val_load_gp(c, ctx.unit, ctx.abi, start_v, pr)
+    } else {
+        x64_materialize_to_slot(c, ctx.unit, ctx.abi, ctx.frame, start_v, idx_slot, slot_sz, false)
+    }
     x64_materialize_to_slot(c, ctx.unit, ctx.abi, ctx.frame, end_v, end_slot, slot_sz, false)
 
     let head_lbl = c.new_label()
@@ -563,9 +613,12 @@ fn lower_for_loop[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
         }
     } else {
         let bits = if bl.size <= 4 { 32 } else { 64 }
-        c.load_mem(reg_rax(), reg_rbp(), idx_slot, bl.size, !is_uns)
+        let idx_reg = if let Some(pr) = promo_reg { pr } else {
+            c.load_mem(reg_rax(), reg_rbp(), idx_slot, bl.size, !is_uns)
+            reg_rax()
+        }
         c.load_mem(reg_r10(), reg_rbp(), end_slot, bl.size, !is_uns)
-        c.alu_rr(ALU_CMP, reg_rax(), reg_r10(), bits)
+        c.alu_rr(ALU_CMP, idx_reg, reg_r10(), bits)
         let exit_cc = if inclusive {
             if is_uns { X64Cond.A } else { X64Cond.G }
         } else {
@@ -578,7 +631,7 @@ fn lower_for_loop[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
     if bind_sym != CBPIR_NONE {
         ctx.locals.push(X64Local {
             name_sym: bind_sym, slot_off: idx_slot, type_id: bind_tid,
-            size: bl.size, is_float: false, is_signed: !is_uns,
+            size: bl.size, is_float: false, is_signed: !is_uns, promoted_reg: promo_reg,
         })
     }
     ctx.loops.push(X64Loop { cleanup_depth: ctx.cleanups.len(), cont_lbl: step_lbl, break_lbl: exit_lbl })
@@ -604,9 +657,12 @@ fn lower_for_loop[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
             c.bind_label(cont_lbl)
         } else {
             let bits = if bl.size <= 1 { 8 } else if bl.size <= 2 { 16 } else if bl.size <= 4 { 32 } else { 64 }
-            c.load_mem(reg_rax(), reg_rbp(), idx_slot, bl.size, !is_uns)
+            let idx_reg = if let Some(pr) = promo_reg { pr } else {
+                c.load_mem(reg_rax(), reg_rbp(), idx_slot, bl.size, !is_uns)
+                reg_rax()
+            }
             c.load_mem(reg_r10(), reg_rbp(), end_slot, bl.size, !is_uns)
-            c.alu_rr(ALU_CMP, reg_rax(), reg_r10(), bits)
+            c.alu_rr(ALU_CMP, idx_reg, reg_r10(), bits)
             c.jcc_label(X64Cond.E, exit_lbl)
         }
     }
@@ -616,6 +672,8 @@ fn lower_for_loop[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
         c.add_ri64(reg_rax(), 1)
         c.adc_ri64(reg_rdx(), 0)
         x64_store_i128_slot(c, reg_rax(), reg_rdx(), idx_slot)
+    } else if let Some(pr) = promo_reg {
+        c.add_ri64(pr, 1)
     } else {
         c.load_mem(reg_rax(), reg_rbp(), idx_slot, bl.size, !is_uns)
         c.add_ri64(reg_rax(), 1)
@@ -674,12 +732,27 @@ fn lower_inst[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
     }
     if op == CBPIR_OP_PARAM {
         let pidx = u32_to_i64(ins.op0)
+        let lay = cur.type_layout_for_abi(ins.type_id, ctx.abi)?
+        if lay.is_void || lay.size <= 0 {
+            let v = x64_zst_val(ins.type_id)
+            cache_ssa(ctx, inst_local, v)
+            return Ok(v)
+        }
+        if pidx >= 0 && pidx < ctx.param_regs.len() {
+            if let Some(pr) = ctx.param_regs.index_get(pidx) {
+                let v = X64Val {
+                    loc: X64ValLoc.Gpr(pr, lay.size, lay.is_signed),
+                    type_id: ins.type_id,
+                }
+                cache_ssa(ctx, inst_local, v)
+                return Ok(v)
+            }
+        }
         if pidx < 0 || pidx >= ctx.param_slots.len() {
             let v = x64_alloc_val_slot(cur, ctx.abi, ctx.frame, ins.type_id)?
             cache_ssa(ctx, inst_local, v)
             return Ok(v)
         }
-        let lay = cur.type_layout_for_abi(ins.type_id, ctx.abi)?
         let v = X64Val {
             loc: X64ValLoc.StackSlot(ctx.param_slots.index_get(pidx), lay.size, lay.is_signed, lay.is_float),
             type_id: ins.type_id,
@@ -695,7 +768,7 @@ fn lower_inst[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
     if op == CBPIR_OP_COPY {
         let v = eval_val(ctx, call_em, ins.op0)?
         let lay = cur.type_layout_for_abi(v.type_id, ctx.abi)?
-        if lay.is_void { return Ok(x64_void_val()) }
+        if lay.is_void || lay.size <= 0 { return Ok(x64_zst_val(v.type_id)) }
         let slot = ctx.frame.alloc_slot(lay.size, lay.align)
         x64_materialize_to_slot(c, ctx.unit, ctx.abi, ctx.frame, v, slot, lay.size, lay.is_float)
         let out = X64Val { loc: X64ValLoc.StackSlot(slot, lay.size, lay.is_signed, lay.is_float), type_id: v.type_id }
@@ -714,6 +787,23 @@ fn lower_inst[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
         let tid = if ins.op2 != CBPIR_NONE { ins.op2 } else { init.type_id }
         let lay = cur.type_layout_for_abi(tid, ctx.abi)?
         if lay.is_void { return Ok(x64_void_val()) }
+        // P1 #4: Register named non-void ZST bindings with no stack home so VAR/SET work cleanly.
+        if lay.size <= 0 {
+            ctx.locals.push(X64Local {
+                name_sym: ins.op0, slot_off: 0, type_id: tid,
+                size: 0, is_float: false, is_signed: false,
+            })
+            return Ok(x64_void_val())
+        }
+        if let Some(pb) = ctx.promote.lookup(ins.op0) {
+            x64_val_load_gp(c, ctx.unit, ctx.abi, init, pb.reg)
+            ctx.locals.push(X64Local {
+                name_sym: ins.op0, slot_off: 0, type_id: tid,
+                size: lay.size, is_float: false, is_signed: lay.is_signed,
+                promoted_reg: Some(pb.reg),
+            })
+            return Ok(x64_void_val())
+        }
         let slot = ctx.frame.alloc_slot(lay.size, lay.align)
         x64_materialize_to_slot(c, ctx.unit, ctx.abi, ctx.frame, init, slot, lay.size, lay.is_float)
         ctx.locals.push(X64Local {
@@ -760,7 +850,7 @@ fn lower_inst[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
         let mut bin_ins = ins
         bin_ins.opcode = x64_update_kind_to_binop(ins.op2)
         bin_ins.type_id = pl.type_id
-        let updated = x64_emit_binary(cur, ctx.unit, c, ctx.frame, ctx.abi, bin_ins, lhs, rhs)?
+        let updated = x64_emit_binary_ex(cur, ctx.unit, c, ctx.frame, ctx.abi, bin_ins, lhs, rhs, ctx.full_abi)?
         store_place(ctx, pl, updated)
         return Ok(x64_void_val())
     }
@@ -769,7 +859,7 @@ fn lower_inst[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
     if (op >= CBPIR_OP_ADD && op <= CBPIR_OP_LT) || (op >= CBPIR_OP_REM && op <= CBPIR_OP_SHR) {
         let lhs = eval_val(ctx, call_em, ins.op0)?
         let rhs = eval_val(ctx, call_em, ins.op1)?
-        let out = x64_emit_binary(cur, ctx.unit, c, ctx.frame, ctx.abi, ins, lhs, rhs)?
+        let out = x64_emit_binary_ex(cur, ctx.unit, c, ctx.frame, ctx.abi, ins, lhs, rhs, ctx.full_abi)?
         cache_ssa(ctx, inst_local, out)
         return Ok(out)
     }
@@ -838,7 +928,7 @@ fn lower_inst[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
     if op == CBPIR_OP_LOAD {
         let addr = eval_val(ctx, call_em, ins.op0)?
         let tl = cur.type_layout_for_abi(ins.type_id, ctx.abi)?
-        if tl.is_void { return Ok(x64_void_val()) }
+        if tl.is_void || tl.size <= 0 { return Ok(x64_zst_val(ins.type_id)) }
         let slot = ctx.frame.alloc_slot(tl.size, tl.align)
         x64_val_load_gp(c, ctx.unit, ctx.abi, addr, reg_r10())
         x64_memcpy_reg(c, reg_rbp(), slot, reg_r10(), 0, tl.size)
@@ -850,7 +940,7 @@ fn lower_inst[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
         let addr = eval_val(ctx, call_em, ins.op0)?
         let val = eval_val(ctx, call_em, ins.op1)?
         let vl = cur.type_layout_for_abi(val.type_id, ctx.abi)?
-        if !vl.is_void {
+        if !vl.is_void && vl.size > 0 {
             let tmp = ctx.frame.alloc_slot(vl.size, vl.align)
             x64_materialize_to_slot(c, ctx.unit, ctx.abi, ctx.frame, val, tmp, vl.size, vl.is_float)
             x64_val_load_gp(c, ctx.unit, ctx.abi, addr, reg_r10())
@@ -867,14 +957,18 @@ fn lower_inst[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
     if op == CBPIR_OP_ADDR_LOCAL {
         if ins.op1 == 0 {
             if let Some(loc) = ctx.find_local(ins.op0) {
-                let out = X64Val { loc: X64ValLoc.StackAddr(loc.slot_off), type_id: ins.type_id }
+                let off = if loc.size <= 0 { ctx.frame.alloc_slot(8, 8) } else { loc.slot_off }
+                let out = X64Val { loc: X64ValLoc.StackAddr(off), type_id: ins.type_id }
                 cache_ssa(ctx, inst_local, out)
                 return Ok(out)
             }
         }
         let pl = eval_place(ctx, call_em, ins.op0)?
         let out = if let Some(off) = pl.rbp_off {
-            X64Val { loc: X64ValLoc.StackAddr(off), type_id: ins.type_id }
+            let eff_off = if pl.size <= 0 && off == 0 { ctx.frame.alloc_slot(8, 8) } else { off }
+            X64Val { loc: X64ValLoc.StackAddr(eff_off), type_id: ins.type_id }
+        } else if pl.promoted_reg.is_some() {
+            return Err(DirectError.Encode("x64: cannot take address of promoted GPR local"))
         } else {
             X64Val { loc: X64ValLoc.StackSlot(pl.ptr_slot ?? 0, 8, false, false), type_id: ins.type_id }
         }
@@ -913,8 +1007,30 @@ fn lower_inst[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
         store_place(ctx, pl, val)
         return Ok(x64_void_val())
     }
+    if op == CBPIR_OP_CLOSURE {
+        let f = cur.func_row(u32_to_i64(ins.op0))?
+        let sym_id = ctx.unit.intern_sym(x64_func_link_name(cur, f)?)
+        let slot = ctx.frame.alloc_slot(16, 8)
+        c.lea_rip_sym(reg_rax(), sym_id, 0)
+        c.store_mem(reg_rax(), reg_rbp(), slot, 8)
+        if ins.op1 == CBPIR_NONE {
+            c.mov_ri64(reg_rax(), 0)
+        } else {
+            let env = eval_val(ctx, call_em, ins.op1)?
+            x64_val_load_gp(c, ctx.unit, ctx.abi, env, reg_rax())
+        }
+        c.store_mem(reg_rax(), reg_rbp(), slot + 8, 8)
+        let out = X64Val { loc: X64ValLoc.StackSlot(slot, 16, false, false), type_id: ins.type_id }
+        cache_ssa(ctx, inst_local, out)
+        return Ok(out)
+    }
     if op == CBPIR_OP_ADDRESS_OF || op == CBPIR_OP_FN_ADDR {
-        let sym_id = ctx.unit.intern_sym(cur.sym_str(if op == CBPIR_OP_FN_ADDR { ins.op1 } else { ins.op0 })?)
+        let sym_id = if op == CBPIR_OP_FN_ADDR && ctx.full_abi {
+            let f = cur.func_row(u32_to_i64(ins.op0))?
+            ctx.unit.intern_sym(x64_func_link_name(cur, f)?)
+        } else {
+            ctx.unit.intern_sym(cur.sym_str(if op == CBPIR_OP_FN_ADDR { ins.op1 } else { ins.op0 })?)
+        }
         let out = X64Val { loc: X64ValLoc.GlobalSym(sym_id), type_id: ins.type_id }
         cache_ssa(ctx, inst_local, out)
         return Ok(out)
@@ -925,6 +1041,11 @@ fn lower_inst[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
         let st = cur.type_row(ins.type_id)?
         if st.kind != CBPIR_TY_STRUCT { return Err(DirectError.Fallback("non-struct AGGREGATE")) }
         let al = cur.type_layout_for_abi(ins.type_id, ctx.abi)?
+        if al.size <= 0 {
+            let out = x64_zst_val(ins.type_id)
+            cache_ssa(ctx, inst_local, out)
+            return Ok(out)
+        }
         let slot = ctx.frame.alloc_slot(al.size, al.align)
         let fields = DomainVec[StructPhysicalField].with_capacity(u32_to_i64(st.extra_len))
         defer fields.drop()
@@ -1140,10 +1261,19 @@ fn lower_inst[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
         return Ok(x64_void_val())
     }
 
-    // Calls routed through the narrow `X64CallEmitter` seam (wired in W2-A).
+    // Calls routed through `X64CallEmitter` (real `X64AbiCallEmitter` wired in W2-A).
     if op == CBPIR_OP_CALL || op == CBPIR_OP_CALL_RESOLVED || op == CBPIR_OP_INVOKE {
         let args = DomainVec[X64Val].new()
         defer args.drop()
+        if op == CBPIR_OP_INVOKE {
+            args.push(eval_val(ctx, call_em, ins.op2)?)
+        }
+        let argc = u32_to_i64(ins.op1)
+        let astart = u32_to_i64(ins.op0)
+        for ai in 0..argc {
+            let aid = cur.extra_at(astart + ai)?
+            args.push(eval_val(ctx, call_em, aid)?)
+        }
         let out = call_em.emit_call(cur, ctx.unit, c, ctx.frame, ctx.abi, ins, ins.type_id, args)?
         cache_ssa(ctx, inst_local, out)
         return Ok(out)
@@ -1388,7 +1518,183 @@ struct IncomingParamCopy {
 }
 
 // ---------------------------------------------------------------------------
-// Top-Level Function Body Driver (emits prologue + body + epilogue + unwind)
+// Top-Level Function Body Driver (W2-A Full Dual-ABI + Bounded Scalar Promotion)
+// Pipeline: Value Analysis -> Promotion Select -> Frame Plan -> Emit -> Unwind
+// ---------------------------------------------------------------------------
+pub fn x64_lower_func_body_full[C: X64CallEmitter](
+    cur: CbpirCursor,
+    unit: ObjUnit,
+    abi: DirectAbi,
+    fn_id: i64,
+    func_name: String,
+    is_global: bool,
+    is_weak: bool,
+    call_em: C,
+    promote_cfg: X64PromoteConfig,
+) -> Result[X64BodyResult, DirectError] {
+    let fd = cur.func_row(fn_id)?
+    if fd.pod_index == CBPIR_NONE {
+        return Err(DirectError.Fallback("direct_x86_64: function has no pod body"))
+    }
+    let pod = cur.pod_row(u32_to_i64(fd.pod_index))?
+    let f_sym = unit.intern_sym(func_name)
+    let chkstk_sym = unit.intern_sym("__chkstk")
+    let is_raw = x64_pod_is_raw_ssa(cur, pod)?
+
+    // Stage 1: Unified Dual-ABI Call Plan (fails closed on x87 ST(0), COMPACT_RESULT, etc.)
+    let fn_plan = x64_plan_unified_func(cur, abi, fd, false)?
+    defer fn_plan.destroy()
+
+    // Stage 2: Bounded O(N) Value Analysis -> Promotion Select (`RBX, R12..R15`)
+    let promo = x64_analyze_and_select_promotions(cur, abi, fd, pod, promote_cfg)?
+    defer promo.destroy()
+
+    // Stage 3: Frame Plan (mark promoted GPRs BEFORE emitting prologue!)
+    let frame = X64FramePlan.create(abi, f_sym)?
+    defer frame.destroy()
+    promo.apply_to_frame(frame)
+
+    let body_code = X64CodeBuf.with_capacity(512)?
+    defer body_code.destroy()
+    let ctx = X64BodyCtx.create_ex(cur, unit, body_code, frame, abi, pod, fd.ret_type, is_raw, true, promo)?
+    defer ctx.destroy()
+
+    // Allocate hidden `sret` pointer home if needed.
+    let sret_ptr_slot: Option[i64] = if fn_plan.has_sret {
+        Some(frame.alloc_slot(8, 8))
+    } else {
+        None
+    }
+
+    // Plan parameter homes (NO stack slot allocated for promoted scalar params — zero stale shadow!).
+    let param_is_byref = DomainVec[bool].new()
+    defer param_is_byref.drop()
+    let pstart = u32_to_i64(fd.params_start)
+    let plen = u32_to_i64(fd.params_len)
+    for pi in 0..plen {
+        let pf = cur.field_row(pstart + pi)?
+        let is_byref = (pi == 0 && (fd.flags & CBPIR_FN_BORROW_MUT_SELF) != 0) ||
+            (pf.flags & CBPIR_FIELDF_SCOPED_MUT) != 0
+        param_is_byref.push(is_byref)
+        let play = cur.type_layout_for_abi(pf.type_id, abi)?
+        if !is_byref && (play.is_void || play.size <= 0) {
+            ctx.param_slots.push(0)
+            ctx.param_regs.push(None)
+            // P1 #4: Register non-void ZST parameter names with no stack home so VAR/SET resolve.
+            if !play.is_void {
+                ctx.locals.push(X64Local {
+                    name_sym: pf.name_sym, slot_off: 0, type_id: pf.type_id,
+                    size: 0, is_float: false, is_signed: false,
+                })
+            }
+            continue
+        }
+        let eff_sz: i64 = if is_byref { 8 } else { play.size }
+        let eff_align: i64 = if is_byref { 8 } else { play.align }
+        if let Some(pb) = promo.lookup_param(pi) {
+            ctx.param_slots.push(0)
+            ctx.param_regs.push(Some(pb.reg))
+            ctx.locals.push(X64Local {
+                name_sym: pf.name_sym, slot_off: 0, type_id: pf.type_id,
+                size: eff_sz, is_float: false, is_signed: play.is_signed,
+                promoted_reg: Some(pb.reg),
+            })
+        } else {
+            let pslot = frame.alloc_slot(if eff_sz < 8 { 8 } else { eff_sz }, if eff_align < 8 { 8 } else { eff_align })
+            ctx.param_slots.push(pslot)
+            ctx.param_regs.push(None)
+            ctx.locals.push(X64Local {
+                name_sym: pf.name_sym, slot_off: pslot, type_id: pf.type_id,
+                size: eff_sz, is_float: !is_byref && play.is_float, is_signed: play.is_signed,
+            })
+        }
+    }
+
+    // Stage 4: Emit body (structured PIR or Raw-SSA CFG)
+    if is_raw {
+        x64_lower_raw_ssa_pod(ctx, call_em)?
+    } else {
+        let tail = lower_structured_block(ctx, call_em, pod.entry_block, true)?
+        if !ctx.is_terminated() {
+            emit_return_val(ctx, call_em, tail)?
+        }
+    }
+
+    // Bind exit label and emit symmetric return marshaling via `X64UnifiedCallPlan`.
+    body_code.bind_label(ctx.exit_lbl)
+    let ret_lay = cur.type_layout_for_abi(fd.ret_type, abi)?
+    x64_emit_plan_return(body_code, fn_plan, ctx.ret_slot, ret_lay.size, sret_ptr_slot)
+
+    // Emit prologue AFTER body lowering so all local slots, outgoing call bytes, and callee-saved masks are finalized.
+    let prolog_code = X64CodeBuf.with_capacity(64 + plen * 16)?
+    defer prolog_code.destroy()
+    x64_frame_emit_prologue(frame, prolog_code, chkstk_sym)?
+    x64_emit_incoming_plan_params(prolog_code, frame, fn_plan, ctx.param_slots, ctx.param_regs, param_is_byref, sret_ptr_slot)
+    let prolog_len = prolog_code.buf.len()
+
+    // Emit epilogue with exact function-relative CFI offsets.
+    x64_frame_emit_epilogue(frame, body_code, prolog_len)
+    body_code.patch_branches()?
+
+    // Stage 5: Merge text, rebase relocs, record unwind events and DWARF locations.
+    let fn_begin = unit.text.len()
+    frame.set_func_begin_offset(fn_begin)
+    unit.text.append_bytes(prolog_code.buf) catch { return Err(DirectError.Encode("oom x64 prolog text")) }
+    for ri in 0..prolog_code.relocs.len() {
+        let r = prolog_code.relocs.index_get(ri)
+        unit.text_relocs.push(ObjRelocEntry {
+            offset: fn_begin + r.offset, sym_id: r.sym_id, kind: r.kind, addend: r.addend,
+        })
+    }
+    let body_begin = unit.text.len()
+    unit.text.append_bytes(body_code.buf) catch { return Err(DirectError.Encode("oom x64 body text")) }
+    for ri in 0..body_code.relocs.len() {
+        let r = body_code.relocs.index_get(ri)
+        unit.text_relocs.push(ObjRelocEntry {
+            offset: body_begin + r.offset, sym_id: r.sym_id, kind: r.kind, addend: r.addend,
+        })
+    }
+    let fn_end = unit.text.len()
+    let sym_id = unit.define_func(func_name, is_global || is_weak, fn_begin, fn_end - fn_begin)
+    if is_weak {
+        unit.mark_weak(sym_id, true)
+    }
+    x64_frame_record_on_unit(unit, frame, fn_end)
+
+    // Record authoritative DWARF local locations (DwarfReg for promoted GPRs, FbReg for stack homes).
+    for pi in 0..plen {
+        let pf = cur.field_row(pstart + pi)?
+        let pname = cur.sym_str(pf.name_sym) catch { "" }
+        if pname == "" { continue }
+        if let Some(pr) = ctx.param_regs.index_get(pi) {
+            x64_frame_record_debug_local_reg(unit, fn_begin, pname, true, pr)
+        } else if ctx.param_slots.index_get(pi) != 0 {
+            x64_frame_record_debug_local_stack(unit, fn_begin, pname, true, ctx.param_slots.index_get(pi))
+        }
+    }
+    for bi in 0..promo.bindings.len() {
+        let pb = promo.bindings.index_get(bi)
+        if pb.is_param { continue }
+        let lname = cur.sym_str(pb.name_sym) catch { "" }
+        if lname == "" { continue }
+        x64_frame_record_debug_local_reg(unit, fn_begin, lname, false, pb.reg)
+    }
+
+    return Ok(X64BodyResult {
+        sym_id: sym_id,
+        begin_offset: fn_begin,
+        end_offset: fn_end,
+        prolog_size: frame.prolog_size(),
+        total_frame_bytes: frame.total_frame_bytes(),
+        uses_chkstk: frame.uses_chkstk(),
+        stats: ctx.snapshot_stats(),
+        promote_stats: promo.stats,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Top-Level Function Body Driver (dispatches full W2-A when supported; keeps
+// W1-D scalar-only fail-closed contract when called with `X64PlaceholderCallEmitter`)
 // ---------------------------------------------------------------------------
 pub fn x64_lower_func_body[C: X64CallEmitter](
     cur: CbpirCursor,
@@ -1399,6 +1705,11 @@ pub fn x64_lower_func_body[C: X64CallEmitter](
     is_global: bool,
     call_em: C,
 ) -> Result[X64BodyResult, DirectError] {
+    if call_em.supports_full_abi() {
+        return x64_lower_func_body_full(
+            cur, unit, abi, fn_id, func_name, is_global, false, call_em, x64_promote_default_config(),
+        )
+    }
     let fd = cur.func_row(fn_id)?
     if fd.pod_index == CBPIR_NONE {
         return Err(DirectError.Fallback("direct_x86_64: function has no pod body"))
@@ -1582,5 +1893,6 @@ pub fn x64_lower_func_body[C: X64CallEmitter](
         total_frame_bytes: frame.total_frame_bytes(),
         uses_chkstk: frame.uses_chkstk(),
         stats: ctx.snapshot_stats(),
+        promote_stats: x64_empty_promote_stats(),
     })
 }

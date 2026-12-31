@@ -14,8 +14,8 @@ import stage1.direct_common.direct_frame.{
     X64_ENTRY_CFA_RSP_OFFSET, X64_RIP_CFA_OFFSET,
 }
 import stage1.direct_common.direct_obj.{
-    ObjUnit, ObjUnwindInfo, ObjUnwindOp, UNWIND_OP_ALLOC_LARGE, UNWIND_OP_ALLOC_SMALL,
-    UNWIND_OP_PUSH_NONVOL, UNWIND_OP_SAVE_XMM128, UNWIND_OP_SET_FPREG,
+    ObjDebugLocal, ObjDebugLoc, ObjUnit, ObjUnwindInfo, ObjUnwindOp, UNWIND_OP_ALLOC_LARGE,
+    UNWIND_OP_ALLOC_SMALL, UNWIND_OP_PUSH_NONVOL, UNWIND_OP_SAVE_XMM128, UNWIND_OP_SET_FPREG,
 }
 import stage1.direct_common.direct_types.{DirectAbi, DirectError, align_up, i64_to_u32}
 import stage1.direct_x86_64.x64_isa.{
@@ -53,7 +53,9 @@ const FS_TOTAL_FRAME_BYTES: i64 = 9
 const FS_INCOMING_STACK_BASE: i64 = 10
 const FS_USES_CHKSTK: i64 = 11
 const FS_ENTRY_CFA_OFF: i64 = 12
-const FS_LEN: i64 = 13
+const FS_OUTGOING_BYTES: i64 = 13
+const FS_PROMOTED_GPRS: i64 = 14
+const FS_LEN: i64 = 15
 
 pub fn x64_frame_shadow_bytes(abi: DirectAbi) -> i64 {
     return match abi {
@@ -184,6 +186,30 @@ impl X64FramePlan {
     pub fn incoming_stack_base(self) -> i64 { return self.state.index_get(FS_INCOMING_STACK_BASE) }
     pub fn uses_chkstk(self) -> bool { return self.state.index_get(FS_USES_CHKSTK) != 0 }
     pub fn entry_cfa_offset(self) -> i32 { return builtin.truncate[i32](self.state.index_get(FS_ENTRY_CFA_OFF)) }
+    pub fn outgoing_bytes(self) -> i64 { return self.state.index_get(FS_OUTGOING_BYTES) }
+    pub fn promoted_gpr_count(self) -> i64 { return self.state.index_get(FS_PROMOTED_GPRS) }
+
+    // Monotonically reserve outgoing call argument stack area (16-byte aligned, >= ABI shadow space).
+    pub fn reserve_outgoing_bytes(self, bytes: i64) {
+        let shadow = x64_frame_shadow_bytes(self.abi)
+        let req = align_up(if bytes < shadow { shadow } else { bytes }, 16)
+        let cur = self.state.index_get(FS_OUTGOING_BYTES)
+        if req > cur {
+            self.set_state(FS_OUTGOING_BYTES, req)
+        }
+    }
+
+    // Reserve a callee-saved GPR (`RBX, R12..R15`) for bounded scalar promotion.
+    pub fn mark_promoted_gpr(self, reg: X64Reg) {
+        let c = reg.code()
+        if c != 3 && c != 12 && c != 13 && c != 14 && c != 15 { return }
+        let before = self.saved_gpr_mask()
+        self.mark_gpr_used(reg)
+        if self.saved_gpr_mask() != before {
+            let cnt = self.state.index_get(FS_PROMOTED_GPRS)
+            self.set_state(FS_PROMOTED_GPRS, cnt + 1)
+        }
+    }
 
     // Reserve a stack home slot in the local area and return its negative `RBP`-relative offset.
     pub fn alloc_slot(self, size: i64, align: i64) -> i64 {
@@ -401,12 +427,15 @@ pub fn x64_frame_emit_prologue(plan: X64FramePlan, code: X64CodeBuf,
         })
     }
 
-    // Allocate locals + ABI shadow space (+8 alignment pad if no XMM area absorbed it).
+    // Allocate locals + outgoing call area (at least ABI shadow space) + 8B alignment pad if needed.
     let shadow = x64_frame_shadow_bytes(plan.abi)
     let raw_locals = plan.locals_bytes()
     let aligned_locals = align_up(if raw_locals < 0 { 0 } else { raw_locals }, 16)
+    let raw_outgoing = plan.outgoing_bytes()
+    let eff_outgoing = if raw_outgoing > shadow { align_up(raw_outgoing, 16) } else { shadow }
+    plan.set_state(FS_OUTGOING_BYTES, eff_outgoing)
     let extra_align = if xmm_cnt == 0 && need_align8 { 8 } else { 0 }
-    let body_alloc = aligned_locals + shadow + extra_align
+    let body_alloc = aligned_locals + eff_outgoing + extra_align
     let uses_chkstk = x64_frame_needs_chkstk(plan.abi, body_alloc)
     plan.set_state(FS_LOCALS_BYTES, aligned_locals)
     plan.set_state(FS_BODY_ALLOC_BYTES, body_alloc)
@@ -511,4 +540,28 @@ pub fn x64_frame_finalize_unwind(plan: X64FramePlan, func_end_offset: i64) -> Ob
 pub fn x64_frame_record_on_unit(unit: ObjUnit, plan: X64FramePlan, func_end_offset: i64) {
     let info = x64_frame_finalize_unwind(plan, func_end_offset)
     unit.add_unwind_with_events(info, plan.unwind_ops, plan.frame_events)
+}
+
+// Record DWARF location for a register-promoted local (no stale stack shadow).
+pub fn x64_frame_record_debug_local_reg(unit: ObjUnit, func_begin_off: i64, name: String,
+                                        is_param: bool, reg: X64Reg) {
+    unit.debug_locals.push(ObjDebugLocal {
+        function_pc: func_begin_off,
+        name: name,
+        frame_offset: 0,
+        parameter: is_param,
+        loc: Some(ObjDebugLoc.DwarfReg(x64_dwarf_reg_for_gpr(reg))),
+    })
+}
+
+// Record DWARF location for a stack-homed local relative to the frame base.
+pub fn x64_frame_record_debug_local_stack(unit: ObjUnit, func_begin_off: i64, name: String,
+                                          is_param: bool, rbp_off: i64) {
+    unit.debug_locals.push(ObjDebugLocal {
+        function_pc: func_begin_off,
+        name: name,
+        frame_offset: rbp_off,
+        parameter: is_param,
+        loc: Some(ObjDebugLoc.FbReg(rbp_off)),
+    })
 }
