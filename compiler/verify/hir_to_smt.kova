@@ -4163,7 +4163,6 @@ fn pop_scope(mut ctx: VerifyCtx, frame: ResourceFrame, exit: String, manager: bo
 }
 
 struct CleanupAction {
-    stmt_id: u32,
     expr_id: ExprId,
     frame: ResourceFrame,
     error_only: bool,
@@ -4248,9 +4247,14 @@ fn eval_with_body(mut ctx: VerifyCtx, mut st: SymState, expr_id: ExprId, e: HirE
 }
 
 fn execute_scope_cleanup(mut ctx: VerifyCtx, mut st: SymState, base: i64, block_id: u32, tail: SymVal) -> VerifyCtx {
-    while ctx.cleanups.len() > base {
-        let Some(action) = ctx.cleanups.pop() else { break }
-        if ctx.unsupported != "" { continue }
+    // Leave registrations intact for bundle_unsupported_from_ctx when the
+    // tail expression failed before we could determine its exit kind.
+    while ctx.unsupported == "" && ctx.cleanups.len() > base {
+        let Some(action) = ctx.cleanups.pop() else {
+            let reason = "incomplete_effect: missing cleanup registration"
+            incomplete_cleanup(ctx, reason, ctx.hir.blocks.index_get(hir_i64(block_id)).span, st.path_cond)
+            return ctx.fail_unsupported(reason)
+        }
         let (exit, unwind) = scope_exit(ctx, st, action.frame.entered)
         // A skipped errdefer still consumes its registration.
         ctx = pop_scope(ctx, action.frame, exit, false, action.span)
@@ -5644,7 +5648,7 @@ fn eval_stmt_inner(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32) -> (SymSt
         let (frame, pushed) = push_scope(ctx, smt_bv_i64(hir_i64(stmt_id), 64), st.active(), s.span)
         ctx = pushed
         ctx.cleanups.push(CleanupAction {
-            stmt_id: stmt_id, expr_id: s.data0, frame: frame,
+            expr_id: s.data0, frame: frame,
             error_only: s.kind == HIR_STMT_ERRDEFER, span: s.span,
         })
         return (st, ctx)
