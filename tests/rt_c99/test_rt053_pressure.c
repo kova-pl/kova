@@ -12,8 +12,45 @@ extern kova_frame_counters_t *kova_rg_frames(kova_resource_group_t *);
 extern void *kova_heap_frame_alloc(kova_resource_group_t *, size_t,
                                    kova_resource_txn_t **);
 extern void kova_heap_frame_free(void *, kova_resource_txn_t *);
+#include "kova_pal_io.h"
+extern uint64_t kova_fd_generation(int64_t);
+extern int32_t kova_fd_close_generation(int64_t, uint64_t);
+extern void *kova_ring_alloc(size_t, size_t);
+extern void kova_ring_free(void *);
+extern int kova_io_begin(int32_t *, bool, void **);
+extern int64_t kova_io_end(void *, int64_t);
+static void test_pal(kova_resource_group_handle_t a) {
+  kova_resource_group_t *g = kova_rg_get(a.id, a.generation);
+  assert(kova_rg_limit(g, KOVA_RES_FD_HANDLE, 1));
+  int64_t fd = kova_pal_socket_open(true);
+  assert(fd >= 0);
+  uint64_t old = kova_fd_generation(fd);
+  assert(old && kova_pal_socket_open(false) < 0);
+  assert(!kova_pal_socket_close(fd));
+  fd = kova_pal_socket_open(false);
+  assert(fd >= 0 && kova_fd_generation(fd) != old);
+  assert(kova_fd_close_generation(fd, old) < 0);
+  assert(!kova_pal_socket_close(fd));
+  assert(kova_rg_limit(g, KOVA_RES_CHANNEL_STORAGE, 80));
+  void *ring = kova_ring_alloc(96, 80);
+  assert(ring && !kova_ring_alloc(16, 1));
+  kova_ring_free(ring);
+  void *io = NULL;
+  int32_t n = 17;
+  assert(kova_io_begin(&n, true, &io) == -3);
+  assert(!kova_io_begin(&n, false, &io) && n == 16);
+  assert(kova_io_end(io, 0) == 0);
+  assert(!kova_io_begin(&n, true, &io) && n == 16);
+  assert(kova_io_end(io, 3) == 3);
+  assert(!kova_io_begin(&n, false, &io) && n >= 13);
+  kova_io_end(io, -1);
+  kova_rg_release(a.id, a.generation);
+}
 int main(void) {
-  kova_resource_group_config_t c = {.weight = 1, .max_parallelism = 1};
+  kova_resource_group_config_t c = {.weight = 1,
+                                    .max_parallelism = 1,
+                                    .io_bytes_per_sec = 16,
+                                    .io_ops_per_sec = UINT64_MAX};
   kova_resource_group_handle_t a, b;
   assert(!kova_rg_create(&a, 0, 0, &c, &a));
   assert(!kova_rg_create(&b, 0, 0, &c, &b));
@@ -48,6 +85,8 @@ int main(void) {
     ctx->inline_frame_enabled = 1;
     keel_sl_swap_ctx(ctx);
     assert(kova_rg_bind_current(a.id, a.generation));
+    if (!i)
+      test_pal(a);
     frames[i] = keel_async_frame_alloc(127);
     assert(frames[i] == tasks[i].data + KEEL_TASK_CTX_PAYLOAD_BYTES);
   }

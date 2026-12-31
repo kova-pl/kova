@@ -12,6 +12,73 @@
 #include <sys/ioctl.h>
 #endif
 
+#include "kova/runtime/rt_internal.h"
+#include "rt_resource_internal.h"
+#include <stdlib.h>
+extern kova_resource_group_t *kova_rg_current(void);
+extern kova_resource_txn_t *kova_txn_new(kova_resource_group_t *, const kova_resource_request_t *);
+extern void kova_txn_end(kova_resource_txn_t *);
+extern kova_resource_ticket_t *kova_txn_ticket(kova_resource_txn_t *, unsigned);
+extern int kova_io_begin(int32_t *, bool, void **);
+extern int64_t kova_io_end(void *, int64_t);
+
+typedef struct fd_owner {
+    int64_t fd;
+    uint64_t generation;
+    kova_resource_txn_t *ticket;
+    struct fd_owner *next;
+} fd_owner_t;
+static fd_owner_t *owners[256];
+static keel_lightlock_t fd_gate = KEEL_LIGHTLOCK_INIT;
+
+bool kova_fd_prepare(void **out) {
+    *out = NULL;
+    kova_resource_group_t *g = kova_rg_current();
+    if (!g)
+        return true;
+    fd_owner_t *o = malloc(sizeof(*o));
+    if (!o)
+        return false;
+    o->ticket = kova_txn_new(g, &(kova_resource_request_t){.amount = {[KOVA_RES_FD_HANDLE] = 1}});
+    if (!o->ticket) {
+        free(o);
+        return false;
+    }
+    o->generation = kova_txn_ticket(o->ticket, KOVA_RES_FD_HANDLE)->serial;
+    *out = o;
+    return true;
+}
+int64_t kova_fd_publish(void *pending, int64_t fd) {
+    fd_owner_t *o = pending;
+    if (!o)
+        return fd;
+    if (fd < 0) {
+        kova_txn_end(o->ticket);
+        free(o);
+        return fd;
+    }
+    o->fd = fd;
+    kova_resource_commit(o->ticket);
+    keel_lightlock_lock(&fd_gate);
+    o->next = owners[fd & 255];
+    owners[fd & 255] = o;
+    keel_lightlock_unlock(&fd_gate);
+    return fd;
+}
+static fd_owner_t **fd_link(int64_t fd) {
+    fd_owner_t **link = &owners[fd & 255];
+    while (*link && (*link)->fd != fd)
+        link = &(*link)->next;
+    return link;
+}
+uint64_t kova_fd_generation(int64_t fd) {
+    keel_lightlock_lock(&fd_gate);
+    fd_owner_t *o = *fd_link(fd);
+    uint64_t gen = o ? o->generation : 0;
+    keel_lightlock_unlock(&fd_gate);
+    return gen;
+}
+
 static struct sockaddr_in loopback(int64_t port) {
     struct sockaddr_in address = {0};
     address.sin_family = AF_INET;
@@ -21,7 +88,8 @@ static struct sockaddr_in loopback(int64_t port) {
 }
 
 static int socket_status(int error) {
-    if (socket_interrupted(error)) return -2;
+    if (socket_interrupted(error))
+        return -2;
     return socket_would_block(error) ? -3 : -1;
 }
 
@@ -30,28 +98,33 @@ static bool configure_stream(keel_socket_t fd) {
 }
 
 int64_t kova_pal_socket_open(bool datagram) {
+    void *pending;
+    if (!kova_fd_prepare(&pending))
+        return -1;
     keel_socket_t fd = socket_create_nonblocking(AF_INET, datagram ? SOCK_DGRAM : SOCK_STREAM, 0);
-    return fd == KEEL_INVALID_SOCKET ? -1 : (int64_t)fd;
+    return kova_fd_publish(pending, fd == KEEL_INVALID_SOCKET ? -1 : (int64_t)fd);
 }
 
 bool kova_pal_socket_bind(int64_t fd, int64_t port, bool listener) {
     struct sockaddr_in address = loopback(port);
     return (!listener || socket_set_option((keel_socket_t)fd, SOL_SOCKET, SO_REUSEADDR)) &&
-           bind((keel_socket_t)fd, (struct sockaddr*)&address, sizeof(address)) == 0 &&
+           bind((keel_socket_t)fd, (struct sockaddr *)&address, sizeof(address)) == 0 &&
            (!listener || listen((keel_socket_t)fd, SOMAXCONN) == 0);
 }
 
 int64_t kova_pal_socket_port(int64_t fd) {
     struct sockaddr_in address;
     keel_socklen_t size = sizeof(address);
-    return getsockname((keel_socket_t)fd, (struct sockaddr*)&address, &size) == 0
-        ? ntohs(address.sin_port) : -1;
+    return getsockname((keel_socket_t)fd, (struct sockaddr *)&address, &size) == 0 ? ntohs(address.sin_port)
+                                                                                   : -1;
 }
 
 int64_t kova_pal_socket_connect(int64_t fd, int64_t port) {
-    if (!configure_stream((keel_socket_t)fd)) return -1;
+    if (!configure_stream((keel_socket_t)fd))
+        return -1;
     struct sockaddr_in address = loopback(port);
-    if (connect((keel_socket_t)fd, (struct sockaddr*)&address, sizeof(address)) == 0) return 0;
+    if (connect((keel_socket_t)fd, (struct sockaddr *)&address, sizeof(address)) == 0)
+        return 0;
     int error = socket_error();
     return socket_connecting(error) || socket_interrupted(error) ? -3 : socket_status(error);
 }
@@ -59,70 +132,105 @@ int64_t kova_pal_socket_connect(int64_t fd, int64_t port) {
 bool kova_pal_socket_connected(int64_t fd) {
     int error;
     keel_socklen_t size = sizeof(error);
-    return getsockopt((keel_socket_t)fd, SOL_SOCKET, SO_ERROR, (char*)&error, &size) == 0 && error == 0;
+    return getsockopt((keel_socket_t)fd, SOL_SOCKET, SO_ERROR, (char *)&error, &size) == 0 && error == 0;
 }
 
 int64_t kova_pal_socket_accept(int64_t fd) {
+    void *pending;
+    if (!kova_fd_prepare(&pending))
+        return -1;
     keel_socket_t accepted = socket_accept_nonblocking((keel_socket_t)fd);
-    if (accepted == KEEL_INVALID_SOCKET) return socket_status(socket_error());
-    if (configure_stream(accepted)) return (int64_t)accepted;
+    if (accepted == KEEL_INVALID_SOCKET)
+        return kova_fd_publish(pending, socket_status(socket_error()));
+    if (configure_stream(accepted))
+        return kova_fd_publish(pending, (int64_t)accepted);
     socket_close_native(accepted);
-    return -1;
+    return kova_fd_publish(pending, -1);
 }
 
-int64_t kova_pal_socket_send(int64_t fd, const char* data, int32_t size, int64_t port) {
+int64_t kova_pal_socket_send(int64_t fd, const char *data, int32_t size, int64_t port) {
     struct sockaddr_in address = loopback(port);
-    int64_t count = port > 0
-        ? sendto((keel_socket_t)fd, data, size, KEEL_SEND_FLAGS, (struct sockaddr*)&address, sizeof(address))
-        : send((keel_socket_t)fd, data, size, KEEL_SEND_FLAGS);
-    return count >= 0 ? count : socket_status(socket_error());
+    void *io;
+    int status = kova_io_begin(&size, port > 0, &io);
+    if (status)
+        return status;
+    int64_t count = port > 0 ? sendto((keel_socket_t)fd, data, size, KEEL_SEND_FLAGS,
+                                      (struct sockaddr *)&address, sizeof(address))
+                             : send((keel_socket_t)fd, data, size, KEEL_SEND_FLAGS);
+    return kova_io_end(io, count >= 0 ? count : socket_status(socket_error()));
 }
 
-int64_t kova_pal_socket_recv(int64_t fd, char* data, int32_t size, bool peek, bool datagram) {
+int64_t kova_pal_socket_recv(int64_t fd, char *data, int32_t size, bool peek, bool datagram) {
+    void *io;
+    int status = kova_io_begin(&size, datagram, &io);
+    if (status)
+        return status;
     int64_t count = recv((keel_socket_t)fd, data, size, peek ? MSG_PEEK : 0);
-    if (count >= 0) return count;
+    if (count >= 0)
+        return kova_io_end(io, count);
     int error = socket_error();
 #if defined(_WIN32)
-    if (datagram && error == WSAEMSGSIZE) return size;
+    if (datagram && error == WSAEMSGSIZE)
+        return kova_io_end(io, size);
 #else
     (void)datagram;
 #endif
-    return socket_status(error);
+    return kova_io_end(io, socket_status(error));
 }
 
 size_t kova_pal_socket_readable(int64_t fd) {
 #if defined(_WIN32)
     u_long pending;
-    if (ioctlsocket((keel_socket_t)fd, FIONREAD, &pending) == 0 && pending > 0) return pending;
+    if (ioctlsocket((keel_socket_t)fd, FIONREAD, &pending) == 0 && pending > 0)
+        return pending;
 #else
     int pending;
-    if (ioctl((keel_socket_t)fd, FIONREAD, &pending) == 0 && pending > 0) return (size_t)pending;
+    if (ioctl((keel_socket_t)fd, FIONREAD, &pending) == 0 && pending > 0)
+        return (size_t)pending;
 #endif
     return 1;
 }
 
-int32_t kova_pal_socket_close(int64_t fd) {
+// Reactor retirement precedes this leaf. Serialize close with publication
+// of a recycled integer. Settle only the detached generation outside the gate.
+int32_t kova_fd_close_generation(int64_t fd, uint64_t expected) {
+    keel_lightlock_lock(&fd_gate);
+    fd_owner_t **link = fd_link(fd);
+    fd_owner_t *o = *link;
+    if (expected && (!o || o->generation != expected)) {
+        keel_lightlock_unlock(&fd_gate);
+        return -1;
+    }
 #if defined(_WIN32)
-    return closesocket((keel_socket_t)fd);
+    int rc = closesocket((keel_socket_t)fd);
 #else
-    return close((keel_socket_t)fd);
+    int rc = close((keel_socket_t)fd);
 #endif
+    if (o && !rc)
+        *link = o->next;
+    keel_lightlock_unlock(&fd_gate);
+    if (o && !rc) {
+        kova_txn_end(o->ticket);
+        free(o);
+    }
+    return rc;
 }
+int32_t kova_pal_socket_close(int64_t fd) { return kova_fd_close_generation(fd, 0); }
 
 #include "kova/runtime/rt_internal.h"
 #include "rt_stackless_internal.h"
 #include <limits.h>
 
 static KEEL_THREAD_LOCAL uintptr_t active_offload;
-uintptr_t* kova_pal_active_offload(void) { return &active_offload; }
+uintptr_t *kova_pal_active_offload(void) { return &active_offload; }
 bool kova_pal_on_coroutine(void) { return keel_current_carrier().hooks->is_coro; }
 
 static _Atomic(uintptr_t) io_singletons[3];
 uintptr_t kova_pal_io_once(int32_t index, uintptr_t (*initialize)(void)) {
-    _Atomic(uintptr_t)* cell = &io_singletons[index];
+    _Atomic(uintptr_t) *cell = &io_singletons[index];
     uintptr_t value = atomic_load_explicit(cell, memory_order_acquire);
-    if (value == 0 && atomic_compare_exchange_strong_explicit(
-            cell, &value, 1, memory_order_acquire, memory_order_acquire)) {
+    if (value == 0 && atomic_compare_exchange_strong_explicit(cell, &value, 1, memory_order_acquire,
+                                                              memory_order_acquire)) {
         value = initialize();
         atomic_store_explicit(cell, value ? value : 2, memory_order_release);
         return value;

@@ -6,7 +6,11 @@ extern void kova_rg_lock(void);
 extern void kova_rg_unlock(void);
 extern bool kova_rg_open_locked(kova_resource_group_t *);
 enum { PHYSICAL = KOVA_RES_COUNT, CELLS = PHYSICAL + 1 };
+typedef struct {
+  uint64_t last, credit, fraction;
+} bucket_t;
 struct kova_resource_ledger {
+  bucket_t bytes, ops;
   kova_resource_cell_t cells[CELLS];
   kova_pressure_t pressure;
 };
@@ -270,4 +274,120 @@ bool kova_frame_delta(kova_resource_group_t *g, size_t n, bool add,
 reject:
   kova_rg_unlock();
   return false;
+}
+extern uint64_t keel_monotonic_now_ns(void);
+extern kova_resource_group_t *kova_rg_current(void);
+
+// One second of burst. Carry fractional tokens across calls so frequent
+// unsuccessful probes cannot postpone the next refill indefinitely.
+static void refill(bucket_t *b, uint64_t rate, uint64_t now) {
+  const uint64_t second = 1000000000;
+  uint64_t elapsed = now - b->last;
+  if (!b->last || elapsed >= second || rate == UINT64_MAX) {
+    b->credit = rate;
+    b->fraction = 0;
+  } else {
+    uint64_t rem = (rate % second) * elapsed + b->fraction;
+    uint64_t add = rate / second * elapsed + rem / second;
+    b->credit = add >= rate - b->credit ? rate : b->credit + add;
+    b->fraction = b->credit == rate ? 0 : rem % second;
+  }
+  b->last = now;
+}
+static void refund(kova_resource_group_t *g, uint64_t bytes, bool op) {
+  kova_rg_lock();
+  for (; g; g = g->parent) {
+    bucket_t *b = &g->ledger->bytes;
+    b->credit += bytes > g->io_bytes_per_sec - b->credit
+                     ? g->io_bytes_per_sec - b->credit
+                     : bytes;
+    if (op && g->ledger->ops.credit < g->io_ops_per_sec)
+      g->ledger->ops.credit++;
+  }
+  kova_rg_unlock();
+}
+int kova_io_begin(int32_t *size, bool datagram, void **out) {
+  *out = NULL;
+  if (*size < 0)
+    return -1;
+  kova_resource_group_t *g = kova_rg_current();
+  if (!g)
+    return 0;
+  uint64_t grant = *size > 65536 ? 65536 : *size;
+  kova_rg_lock();
+  uint64_t now = keel_monotonic_now_ns();
+  for (kova_resource_group_t *p = g; p; p = p->parent) {
+    kova_resource_ledger_t *l = p->ledger;
+    refill(&l->bytes, p->io_bytes_per_sec, now);
+    refill(&l->ops, p->io_ops_per_sec, now);
+    if (!l->ops.credit) {
+      kova_rg_unlock();
+      return -3;
+    }
+    if (grant > l->bytes.credit)
+      grant = l->bytes.credit;
+  }
+  if ((!grant && *size) || (datagram && grant < (uint64_t)*size)) {
+    kova_rg_unlock();
+    return -3;
+  }
+  for (kova_resource_group_t *p = g; p; p = p->parent) {
+    p->ledger->bytes.credit -= grant;
+    p->ledger->ops.credit--;
+  }
+  kova_rg_unlock();
+  kova_resource_request_t r = {
+      .amount = {[KOVA_RES_IO_BYTES] = grant, [KOVA_RES_IO_OUTSTANDING] = 1}};
+  kova_resource_txn_t *t = kova_txn_new(g, &r);
+  if (!t) {
+    refund(g, grant, true);
+    return -1;
+  }
+  kova_resource_commit(t);
+  *size = (int32_t)grant;
+  *out = t;
+  return 0;
+}
+int64_t kova_io_end(void *pending, int64_t actual) {
+  kova_resource_txn_t *t = pending;
+  if (t) {
+    kova_resource_ticket_t *q = &t->tickets[KOVA_RES_IO_BYTES];
+    if (q->amount) {
+      uint64_t n = actual > 0 ? (uint64_t)actual : 0;
+      refund(q->owner, q->amount - n, false);
+      kova_resource_settle(q, n);
+    }
+    kova_txn_end(t);
+  }
+  return actual;
+}
+
+// The hidden ticket travels with the allocation, including across task exits.
+void *kova_ring_alloc(size_t bytes, size_t logical) {
+  if (bytes > SIZE_MAX - sizeof(void *))
+    return NULL;
+  bytes += sizeof(void *);
+  kova_resource_group_t *g = kova_rg_current();
+  kova_resource_request_t r = {.amount = {[KOVA_RES_CHANNEL_STORAGE] = logical},
+                               .physical_bytes = bytes};
+  kova_resource_txn_t *t = g ? kova_txn_new(g, &r) : NULL;
+  if (g && !t)
+    return NULL;
+  kova_resource_txn_t **base = malloc(bytes);
+  if (!base) {
+    kova_txn_end(t);
+    return NULL;
+  }
+  if (t)
+    kova_resource_commit(t);
+  *base = t;
+  return base + 1;
+}
+void kova_ring_free(void *ptr) {
+  if (!ptr)
+    return;
+  kova_resource_txn_t **base = (kova_resource_txn_t **)ptr - 1;
+  kova_resource_txn_t *t = *base;
+  free(base);
+  kova_txn_end(t);
 }
