@@ -248,6 +248,18 @@ void kova_resource_commit(kova_resource_txn_t *t) {
   }
   kova_rg_unlock();
 }
+// Transfer the first frame to the slab's aggregate live count. The
+// physical ticket pins the group until the last frame has been released.
+void kova_commit_chunk(kova_resource_txn_t *t) {
+  kova_resource_commit(t);
+  kova_resource_ticket_t *q = &t->tickets[KOVA_RES_FRAME_BYTES];
+  uint32_t state = KOVA_TICKET_COMMITTED;
+  if (!atomic_compare_exchange_strong_explicit(
+          &q->state, &state, KOVA_TICKET_SETTLED, memory_order_acq_rel,
+          memory_order_acquire))
+    abort();
+  kova_rg_release(q->resource_id, q->generation);
+}
 static bool finish(kova_resource_ticket_t *q, uint64_t actual, bool rollback) {
   if (!q || actual > q->amount)
     return false;

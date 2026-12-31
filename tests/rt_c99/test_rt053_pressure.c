@@ -60,8 +60,20 @@ int main(void) {
   keel_async_slab_init(&slab, 0);
   assert(kova_rg_limit(g, KOVA_RES_COUNT, 8));
   assert(!kova_owned_slab_alloc(&slab, 16, kova_rg_owner(g)));
-  assert(!slab.current && !kova_rg_frames(g)->frame_live);
+  assert(!slab.current && !kova_rg_frames(g)->frame_live &&
+         !kova_rg_frames(g)->frame_peak);
   assert(kova_rg_limit(g, KOVA_RES_COUNT, UINT64_MAX));
+  void *first = kova_owned_slab_alloc(&slab, 32, kova_rg_owner(g));
+  void *second = kova_owned_slab_alloc(&slab, 1024, kova_rg_owner(g));
+  assert(first && second);
+  keel_async_slab_free(&slab, first, 32);
+  keel_async_slab_free(&slab, first, 32);
+  assert(kova_rg_frames(g)->frame_live == 1024);
+  keel_async_slab_free(&slab, second, 1024);
+  assert(!kova_rg_frames(g)->frame_live &&
+         kova_rg_frames(g)->retained_cache == 544);
+  keel_async_slab_destroy(&slab);
+  assert(!kova_rg_frames(g)->retained_cache);
   for (int i = 0; i < 3; i++)
     assert(kova_owned_slab_alloc(&slab, 4096, kova_rg_owner(g)));
   kova_resource_group_snapshot_t s;

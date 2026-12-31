@@ -177,6 +177,8 @@ bool kova_rg_snapshot(uint64_t id, uint64_t gen, void *out) {
         (kova_resource_group_snapshot_t){.id = id, .generation = gen};
   if (g) {
     kova_ledger_snapshot_locked(g, out);
+    ((kova_resource_group_snapshot_t *)out)->retained_cache =
+        g->shared->frames.retained_cache;
     ((kova_resource_group_snapshot_t *)out)->pending_reclaim =
         g->shared->frames.pending_reclaim;
   }
