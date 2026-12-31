@@ -6,6 +6,7 @@
 get_filename_component(_kova_public_bin_dir "${_keel_public_exe}" DIRECTORY)
 set(_kova_bin_dirs "${CMAKE_CURRENT_BINARY_DIR}" "${_keel_stage1_dir}" "${_kova_public_bin_dir}")
 list(REMOVE_DUPLICATES _kova_bin_dirs)
+list(FILTER _kova_bin_dirs EXCLUDE REGEX "^$")
 foreach(_dir IN LISTS _kova_bin_dirs)
     file(GENERATE OUTPUT "${_dir}/kova-source-root.txt" CONTENT "${CMAKE_CURRENT_SOURCE_DIR}")
 endforeach()

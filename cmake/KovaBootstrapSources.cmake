@@ -157,7 +157,7 @@ if(NOT _keel_compiler_only AND NOT KEEL_PREBUILT_STAGE1_COMPILER)
     set(_keel_bootstrap_link_rsp "${CMAKE_CURRENT_BINARY_DIR}/keel_bootstrap_libs.rsp")
 endif()
 option(KOVA_GENERATED_QUERY_FINGERPRINTS
-    "Generate query-sources/compiler/query_fingerprints.kova in the build tree and self-link against it" OFF)
+    "Generate query-sources/compiler/query_fingerprints.kova in the build tree and self-link against it" ON)
 set(_keel_public_alias "${CMAKE_CURRENT_BINARY_DIR}/kova${CMAKE_EXECUTABLE_SUFFIX}")
 set(_keel_public_exe "${_keel_public_alias}")
 set(_keel_public_copy_dep "${_keel_stage1_exe}")
