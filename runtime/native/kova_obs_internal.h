@@ -1,0 +1,47 @@
+#ifndef KOVA_OBS_INTERNAL_H
+#define KOVA_OBS_INTERNAL_H
+#include <kova/runtime/kova_obs_v3.h>
+#include <kova/runtime/kova_obs_safepoint.h>
+#include <stdatomic.h>
+
+enum { OBS_SEG_FREE, OBS_SEG_ACTIVE, OBS_SEG_SEALED, OBS_SEG_HELD, OBS_SEG_RETIRED };
+
+typedef struct obs_segment {
+    _Atomic uint32_t state;
+    uint32_t head;
+    uint64_t retire_epoch;
+    kova_obs_header_v3_t frame;
+    kova_obs_record_t *records;
+    obs_identity_v3_t *ids;
+    obs_extension_v3_t *ext;
+    uint64_t admission_loss;
+} obs_segment_t;
+
+typedef struct {
+    _Alignas(128) _Atomic uint64_t owner;
+    _Atomic uint64_t published, ack, failed;
+    _Atomic uint32_t generation;
+    uint32_t active;
+    uint64_t segment_gen, seen, ticks, epoch_seq, last, lost;
+    kova_obs_ring_header_t header;
+    obs_segment_t *segments[16];
+} obs_writer_t;
+
+struct kova_obs_pool {
+    uint32_t expected, workers, slots, depth, readers;
+    uint64_t incarnation;
+    size_t bytes, stride;
+    void *storage;
+    obs_writer_t *writers;
+    char path[4096];
+};
+
+extern kova_obs_pool_t obs;
+bool obs_enter(void);
+void obs_leave(void);
+void obs_sleep(void);
+static inline uint32_t obs_index(const obs_segment_t *s, uint32_t ordinal) {
+    uint32_t i = s->head + ordinal;
+    return i >= obs.slots ? i - obs.slots : i;
+}
+#endif
