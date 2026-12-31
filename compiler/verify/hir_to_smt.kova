@@ -43,6 +43,7 @@ import stage1.kova_hir_pool.{
 }
 import stage1.kova_syntax_arena.{AST_FLAG_INCLUSIVE, AST_FLAG_LET_FORM, AstSpan}
 import stage1.storage.map.{DomainMap}
+import stage1.storage.region.{ScopeArena}
 import stage1.storage.vec.{DomainVec}
 import stage1.verify.smt_emit.{
     SmtParamInfo, SmtScript, SmtType,
@@ -6082,6 +6083,18 @@ fn pre_eval_ensures_olds(mut ctx: VerifyCtx, mut st: SymState, eid: u32, depth: 
     return ctx
 }
 
+// Rendering repeatedly appends the declaration and assertion prefixes.
+// Retain only the finished script in the proof bundle's enclosing arena.
+fn render_vc(script: SmtScript, vc: PendingVc, semantic: bool) -> String {
+    let region = ScopeArena.new_pass("verify.render_vc")
+    let scratch = region.mgr()
+    let text = with (mem: scratch) {
+        if semantic { script.render_semantic_prefix(vc.goal_expr, vc.assert_count) }
+        else { script.render_base_prefix(vc.goal_expr, vc.assert_count) }
+    }
+    return scratch.evacuate(text)
+}
+
 fn destroy_verify_ctx_resources(ctx: VerifyCtx) -> void {
     ctx.frames.drop()
     ctx.script.destroy()
@@ -6588,7 +6601,7 @@ fn build_body_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id: u32, 
             }
         }
         ctx.script.add_comment("detail: " + eff_detail)
-        let smt2 = ctx.script.render_base_prefix(vc.goal_expr, vc.assert_count)
+        let smt2 = render_vc(ctx.script, vc, false)
         let efp = hir_vc_expr_fingerprint(fn_fp, vc.name, eff_detail, vc.span)
         goals.push(VerifyVcGoal {
             fn_name: fn_name,
@@ -6599,7 +6612,7 @@ fn build_body_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id: u32, 
             pco_fact_kind: vc.pco_fact_kind,
             expr_fingerprint: efp,
             span: vc.span,
-            semantic_smt: ctx.script.render_semantic_prefix(vc.goal_expr, vc.assert_count),
+            semantic_smt: render_vc(ctx.script, vc, true),
             smt2: smt2,
             params: clone_params(ctx.script.params),
             used_axioms: clone_used_axioms(vc.used_axioms),
