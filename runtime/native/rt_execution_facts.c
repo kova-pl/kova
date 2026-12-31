@@ -214,60 +214,33 @@ bool kova_execution_due(uint64_t cost, uint64_t epoch, uint32_t caps) {
     return kova_meter_checkpoint(slot->meter, cost, epoch, caps);
 }
 
-/* M23 calls destroy_fn inside the trampoline, before returning to sl_run.
- * Specialize only that loop for attached tasks. Like keel_sl_trampoline_run,
- * capture the parent before Drop, respect tail calls and pending destroys,
- * and retain the independent hard poll budget. */
-extern int32_t kova_sl_task_step_m23(struct sl_task_view* task);
+static bool before_resume(void* raw, bool safe) {
+    Slot* slot = current(raw);
+    KovaExecutionMeter* m = slot->meter;
+    if (safe && m->quantum && !m->view.fuel) return true;
+    if (!((keel_task_ctx_t*)raw)->active_frame->resume_fn) return false;
+    kova_meter_checkpoint(m, 1, 0, safe ? KOVA_CAP_POLL | KOVA_CAP_YIELD : 0);
+    return false;
+}
+
+static void drop_enter(void* raw) {
+    Slot* slot = current(raw);
+    kova_meter_transition(slot->meter, KOVA_DROP, 0, sample(true));
+}
+
+static void drop_leave(void* raw) {
+    Slot* slot = current(raw);
+    kova_meter_transition(slot->meter, slot->deferred ? KOVA_CLEANUP : KOVA_RUNNING, 0, sample(true));
+}
+
+bool kova_execution_hooks(keel_task_ctx_t* ctx, kova_m23_hooks_t* hooks) {
+    Slot* slot = current(ctx);
+    if (!slot) return false;
+    *hooks = (kova_m23_hooks_t){ctx, before_resume, drop_enter, drop_leave};
+    return true;
+}
 
 int32_t kova_execution_step(struct sl_task_view* task) {
-    Slot* slot = lookup((uintptr_t)task, false);
-    if (!slot) return kova_sl_task_step_m23(task);
-    KovaExecutionMeter* m = slot->meter;
-    keel_task_ctx_t* ctx = keel_sl_current_ctx();
-    if (!ctx->m23_started) {
-        keel_sl_init_fn_t init_fn = ctx->init_fn;
-        void* init_arg = ctx->init_arg;
-        void* init_out = ctx->init_out;
-        ctx->park_cancel_fn = NULL;
-        ctx->park_cancel_arg = NULL;
-        ctx->park_deadline_ns = 0ULL;
-        ctx->m23_started = 1;
-        if (init_fn) {
-            keel_coro_frame_hdr_t* root = init_fn(ctx, init_arg, init_out);
-            if (root) {
-                ctx->active_frame = root;
-                ctx->frame_head = &root->async_hdr;
-            }
-        }
-    }
-    while (ctx->active_frame) {
-        keel_coro_frame_hdr_t* f = ctx->active_frame;
-        bool cancelling = (f->flags & KEEL_CORO_HDR_CANCELLING) != 0;
-        bool safe = !cancelling && !ctx->cleanup_depth && !ctx->ctx_frame.shared_write_lock_depth;
-        if (kova_sl_poll_due(ctx) || (safe && m->quantum && !m->view.fuel)) {
-            ctx->park_kind = KEEL_SL_PARK_YIELD;
-            ctx->park_deadline_ns = 0;
-            return KEEL_POLL_PENDING;
-        }
-        ctx->frame_head = &f->async_hdr;
-        if (!cancelling && f->resume_fn) {
-            kova_meter_checkpoint(m, 1, 0, safe ? KOVA_CAP_POLL | KOVA_CAP_YIELD : 0);
-            int32_t status = f->resume_fn(f, ctx);
-            if (status == KEEL_POLL_PENDING) return status;
-            if (status == KEEL_POLL_TAILCALL) continue;
-        }
-        keel_async_frame_hdr_t* parent = f->async_hdr.parent;
-        if (f->destroy_fn) {
-            kova_meter_transition(m, KOVA_DROP, 0, sample(true));
-            int32_t status = f->destroy_fn(f, ctx);
-            kova_meter_transition(m, slot->deferred ? KOVA_CLEANUP : KOVA_RUNNING, 0, sample(true));
-            if (status == KEEL_POLL_PENDING) return status;
-            if (status == KEEL_POLL_TAILCALL) continue;
-        }
-        ctx->frame_head = parent;
-        ctx->active_frame = parent ? (keel_coro_frame_hdr_t*)((char*)parent -
-            offsetof(keel_coro_frame_hdr_t, async_hdr)) : NULL;
-    }
-    return KEEL_POLL_READY;
+    /* PAL owns the scheduled initializer and passes its actual ctx to run. */
+    return kova_sl_task_step_m23(task);
 }

@@ -298,25 +298,34 @@ static inline keel_coro_frame_hdr_t* frame_parent(const keel_coro_frame_hdr_t* f
  * 2. O(1) Iterative Trampoline & Sync Dual-Entry Driver
  * ============================================================ */
 
-int32_t keel_sl_trampoline_run(keel_task_ctx_t* ctx) {
+static bool has_cancelling_ancestor(keel_coro_frame_hdr_t* f) {
+    for (keel_coro_frame_hdr_t* p = frame_parent(f); p != NULL; p = frame_parent(p)) {
+        if ((p->flags & KEEL_CORO_HDR_CANCELLING) != 0u) return true;
+    }
+    return false;
+}
+
+int32_t kova_sl_m23_drive(keel_task_ctx_t* ctx, kova_m23_mode_t mode,
+                          const kova_m23_hooks_t* hooks) {
     if (!ctx) return KEEL_POLL_READY;
-    while (ctx->active_frame != NULL) {
-        if (kova_sl_poll_due(ctx)) {
+    while (ctx->active_frame) {
+        keel_coro_frame_hdr_t* f = ctx->active_frame;
+        bool cancelling = (f->flags & KEEL_CORO_HDR_CANCELLING) != 0;
+        bool resume = !cancelling && (mode == KOVA_M23_RUN || ctx->cleanup_depth ||
+                                      ctx->draining_frames || has_cancelling_ancestor(f));
+        bool safe = !ctx->ctx_frame.shared_write_lock_depth && !ctx->park_kind &&
+                    !keel_task_ctx_has_park_cancel(ctx);
+        bool due = kova_sl_poll_due(ctx);
+        if (!due && resume && hooks && hooks->before_resume)
+            due = hooks->before_resume(hooks->opaque, safe && !ctx->cleanup_depth &&
+                                       !ctx->draining_frames && mode == KOVA_M23_RUN);
+        if (due && safe) {
             ctx->park_kind = KEEL_SL_PARK_YIELD;
             ctx->park_deadline_ns = 0;
             return KEEL_POLL_PENDING;
         }
-        keel_coro_frame_hdr_t* f = ctx->active_frame;
         ctx->frame_head = &f->async_hdr;
-        const bool cancelling = (f->flags & KEEL_CORO_HDR_CANCELLING) != 0u;
-        keel_async_frame_hdr_t* parent_hdr = f->async_hdr.parent;
-        keel_coro_frame_hdr_t* parent = frame_parent(f);
-
-        if (cancelling) {
-            int32_t dst = f->destroy_fn ? f->destroy_fn(f, ctx) : KEEL_POLL_READY;
-            if (dst == KEEL_POLL_PENDING) return KEEL_POLL_PENDING;
-            if (dst == KEEL_POLL_TAILCALL) continue;
-        } else {
+        if (resume) {
             int32_t st = KEEL_POLL_READY;
             const uintptr_t scope_key = (uintptr_t)ctx->vthread_scope;
             if (f->resume_fn && sl_timeout_trap_has_scope(scope_key)) {
@@ -346,7 +355,8 @@ int32_t keel_sl_trampoline_run(keel_task_ctx_t* ctx) {
                          cur = frame_parent(cur)) {
                         cur->flags |= KEEL_CORO_HDR_CANCELLING;
                     }
-                    return keel_sl_trampoline_cancel(ctx);
+                    mode = KOVA_M23_CANCEL;
+                    continue;
                 }
                 st = (int32_t)iso_st;
             } else {
@@ -354,74 +364,46 @@ int32_t keel_sl_trampoline_run(keel_task_ctx_t* ctx) {
             }
             if (st == KEEL_POLL_PENDING) return KEEL_POLL_PENDING;
             if (st == KEEL_POLL_TAILCALL) continue;
-            /* KEEL_POLL_READY: capture parent BEFORE destroy_fn frees f. */
-            parent_hdr = f->async_hdr.parent;
-            parent = frame_parent(f);
-            if (f->destroy_fn) {
-                int32_t dst = f->destroy_fn(f, ctx);
-                if (dst == KEEL_POLL_PENDING) return KEEL_POLL_PENDING;
-                if (dst == KEEL_POLL_TAILCALL) continue;
-            }
+        } else {
+            f->flags |= KEEL_CORO_HDR_CANCELLING;
         }
-        keel_task_ctx_drop_frame_cleanup_mark(ctx, f);
+
+        /* Drop may free storage. PAL cleanup helpers use only the address
+         * as a mark key and range base, never the contents of the frame. */
+        uintptr_t identity = (uintptr_t)f;
+        uint32_t size = f->async_hdr.frame_size;
+        keel_async_frame_hdr_t* parent_hdr = f->async_hdr.parent;
+        keel_coro_frame_hdr_t* parent = frame_parent(f);
+        if (f->destroy_fn) {
+            if (hooks && hooks->drop_enter) hooks->drop_enter(hooks->opaque);
+            int32_t st = f->destroy_fn(f, ctx);
+            if (hooks && hooks->drop_leave) hooks->drop_leave(hooks->opaque);
+            if (st == KEEL_POLL_PENDING) return st;
+            if (st == KEEL_POLL_TAILCALL) continue;
+        }
+        if (!resume || mode == KOVA_M23_CANCEL)
+            keel_task_ctx_unwind_frame_cleanups(ctx, (void*)identity, size, KEEL_CLEANUP_CANCEL, false);
+        else
+            keel_task_ctx_drop_frame_cleanup_mark(ctx, (void*)identity);
         ctx->active_frame = parent;
         ctx->frame_head = parent_hdr;
     }
     return KEEL_POLL_READY;
 }
 
-static bool has_cancelling_ancestor(keel_coro_frame_hdr_t* f) {
-    for (keel_coro_frame_hdr_t* p = frame_parent(f); p != NULL; p = frame_parent(p)) {
-        if ((p->flags & KEEL_CORO_HDR_CANCELLING) != 0u) return true;
-    }
-    return false;
+bool kova_execution_hooks(keel_task_ctx_t*, kova_m23_hooks_t*);
+
+static int32_t sl_drive(keel_task_ctx_t* ctx, kova_m23_mode_t mode) {
+    kova_m23_hooks_t hooks;
+    return kova_sl_m23_drive(ctx, mode, kova_execution_hooks(ctx, &hooks) ? &hooks : NULL);
+}
+
+int32_t keel_sl_trampoline_run(keel_task_ctx_t* ctx) {
+    return sl_drive(ctx, KOVA_M23_RUN);
 }
 
 int32_t keel_sl_trampoline_cancel(keel_task_ctx_t* ctx) {
-    if (!ctx) return KEEL_POLL_READY;
-    while (ctx->active_frame != NULL) {
-        if (kova_sl_poll_due(ctx)) {
-            ctx->park_kind = KEEL_SL_PARK_YIELD;
-            ctx->park_deadline_ns = 0;
-            return KEEL_POLL_PENDING;
-        }
-        keel_coro_frame_hdr_t* f = ctx->active_frame;
-        ctx->frame_head = &f->async_hdr;
-        keel_async_frame_hdr_t* parent_hdr = f->async_hdr.parent;
-        keel_coro_frame_hdr_t* parent = frame_parent(f);
-        uint32_t frame_size = f->async_hdr.frame_size;
-        const bool in_active_cleanup = (ctx->cleanup_depth != 0u || ctx->draining_frames != 0u);
-        if (!(f->flags & KEEL_CORO_HDR_CANCELLING) &&
-            (in_active_cleanup || has_cancelling_ancestor(f))) {
-            /* Active async-cleanup continuation (normal-return async defer with
-             * draining_frames/cleanup_depth > 0, or tailcalled cleanup child above
-             * a cancelling frame): resume it via resume_fn rather than destroying
-             * it prematurely. */
-            int32_t st = f->resume_fn ? f->resume_fn(f, ctx) : KEEL_POLL_READY;
-            if (st == KEEL_POLL_PENDING) return KEEL_POLL_PENDING;
-            if (st == KEEL_POLL_TAILCALL) continue;
-            parent_hdr = f->async_hdr.parent;
-            parent = frame_parent(f);
-            frame_size = f->async_hdr.frame_size;
-            if (f->destroy_fn) {
-                int32_t dst = f->destroy_fn(f, ctx);
-                if (dst == KEEL_POLL_PENDING) return KEEL_POLL_PENDING;
-                if (dst == KEEL_POLL_TAILCALL) continue;
-            }
-        } else {
-            f->flags |= KEEL_CORO_HDR_CANCELLING;
-            int32_t st = f->destroy_fn ? f->destroy_fn(f, ctx) : KEEL_POLL_READY;
-            if (st == KEEL_POLL_PENDING) return KEEL_POLL_PENDING;
-            if (st == KEEL_POLL_TAILCALL) continue;
-        }
-        /* R2 P0 #2/#3: If destroy_fn did not call keel_task_frame_free (e.g.
-         * noop destructor), unwind any remaining cleanups owned by f before
-         * popping to parent so parent's task-local bindings are unobstructed. */
-        keel_task_ctx_unwind_frame_cleanups(ctx, f, frame_size, KEEL_CLEANUP_CANCEL, false);
-        ctx->active_frame = parent;
-        ctx->frame_head = parent_hdr;
-    }
-    return KEEL_POLL_READY;
+    return sl_drive(ctx, KOVA_M23_CANCEL);
 }
 
 static void sync_wait_park_once(keel_task_ctx_t* ctx, keel_sl_sync_wait_t* sw,
