@@ -103,6 +103,75 @@ fn main() -> i64 {
             self.assertNotIn("suspending callback", out)
             self.assertNotIn(":1:1: error[E0971]", out)
 
+    def test_eff_sync_with_direct_yield_preserves_may_suspend(self) -> None:
+        src = """package repro_eff_sync_direct_yield
+@effects_of(cb)
+fn yield_then_call(cb: send fn() -> i64) -> i64 {
+    yield()
+    return cb()
+}
+@no_suspend
+fn bad_caller() -> i64 {
+    return yield_then_call(|| { return 42 })
+}
+fn main() -> i64 { return bad_caller() }
+"""
+        src_summary = """package repro_eff_sync_direct_yield_summary
+@effects_of(cb)
+fn yield_then_call(cb: send fn() -> i64) -> i64 {
+    yield()
+    return cb()
+}
+fn normal_caller() -> i64 {
+    return yield_then_call(|| { return 42 })
+}
+fn main() -> i64 { return normal_caller() }
+"""
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "bad.kova"
+            p.write_text(src, encoding="utf-8")
+            proc = self.run_kova(["check", str(p)], Path(td))
+            out = proc.stdout + proc.stderr
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("E0971", out)
+            self.assertIn("bad_caller", out)
+            self.assertIn("yield()", out)
+            self.assertNotIn("suspending callback", out)
+
+            p_sum = Path(td) / "summary.kova"
+            p_sum.write_text(src_summary, encoding="utf-8")
+            analysis_path = Path(td) / "analysis.json"
+            proc_sum = self.run_kova(
+                ["check", str(p_sum), f"--emit-analysis={analysis_path}"], Path(td)
+            )
+            self.assertEqual(proc_sum.returncode, 0, proc_sum.stdout + proc_sum.stderr)
+            import json
+            data = json.loads(analysis_path.read_text(encoding="utf-8"))
+            syms = data.get("symbols", [])
+            sync_clones = [
+                s for s in syms
+                if "yield_then_call" in s.get("link_name", "")
+                and "$eff_sync" in s.get("link_name", "")
+            ]
+            self.assertTrue(
+                sync_clones,
+                f"expected $eff_sync clone in analysis.json symbols: {[s.get('link_name') for s in syms]}",
+            )
+            for sc in sync_clones:
+                self.assertTrue(
+                    sc.get("effects", {}).get("may_suspend") is True,
+                    f"expected effects.may_suspend=true on {sc}",
+                )
+            normal_callers = [
+                f for f in data.get("functions", [])
+                if f.get("name") == "normal_caller"
+            ]
+            self.assertEqual(len(normal_callers), 1)
+            self.assertTrue(
+                normal_callers[0].get("effects", {}).get("may_suspend") is True,
+                f"expected effects.may_suspend=true on {normal_callers[0]}",
+            )
+
     def test_shared_handle_try_with_lock_no_suspend_passes(self) -> None:
         src = """package repro_try_with_lock
 import std.mem.{SharedHandle}
