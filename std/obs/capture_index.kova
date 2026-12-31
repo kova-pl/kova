@@ -553,6 +553,19 @@ fn ownership(rows: []IndexedEvent, order: []i64, slots: []i64, gaps: []u32,
     }
 }
 
+fn precedes(a: IndexedEvent, b: IndexedEvent) -> bool {
+    return a.time < b.time || (a.time == b.time && a.id.producer == b.id.producer &&
+        a.id.sequence < b.id.sequence)
+}
+
+fn winning_operation(w: IndexedEvent, r: IndexedEvent) -> bool {
+    if w.ticket == 0 || w.ticket != r.ticket || !same_resource(w.resource,r.resource) { return false }
+    if w.resource.id != 0 { return w.resource.incarnation != 0 }
+    // Independent tickets belong to the issuer named by the explicit
+    // parent (worker and binding generation), even across migration.
+    return w.resource.incarnation == 0 && same_id(w.id,r.parent)
+}
+
 // Normalized timestamps use nanoseconds. The KOBS adapter converts native
 // ticks at the boundary. A partial task hint is never an EventId.
 pub fn wait_verdict(index: CaptureIndex, row: i64, drift: bool, task_hint: bool) -> WaitVerdict {
@@ -592,10 +605,11 @@ pub fn wait_verdict(index: CaptureIndex, row: i64, drift: bool, task_hint: bool)
     if !clock_bad && p.winner >= 0 && p.runnable >= 0 && index.parents.as_slice()[p.runnable] == p.winner {
         let w = events[p.winner]
         let r = events[p.runnable]
-        if w.ticket != 0 && w.ticket == r.ticket && w.task.task != 0 &&
+        if winning_operation(w,r) && w.task.task != 0 &&
             same_task(w.task,r.task) && w.wait_gen == r.wait_gen &&
-            (w.time < r.time || (w.time == r.time && w.id.producer == r.id.producer && w.id.sequence < r.id.sequence)) &&
-            (p.begin < 0 || events[p.begin].time <= w.time) &&
+            precedes(w,r) && (p.begin < 0 || (precedes(events[p.begin],w) &&
+                (events[p.begin].resource.incarnation == 0 || same_resource(events[p.begin].resource,w.resource)) &&
+                gaps[p.begin] == 0)) &&
             gaps[p.winner] == 0 && gaps[p.runnable] == 0 {
             v.confirmed_wake_origin = Some(w.id)
             v.wake_grade = EvidenceGrade.Confirmed
