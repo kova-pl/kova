@@ -20,7 +20,7 @@ extern void *kova_owned_chan1_create(bool);
 extern void kova_owned_chan1_destroy(void *);
 extern void *kova_ring_alloc(size_t, size_t);
 extern void kova_ring_free(void *);
-extern int kova_io_begin(int32_t *, bool, void **);
+extern int kova_io_begin(int64_t, int32_t *, bool, void **);
 extern int64_t kova_io_end(void *, int64_t);
 static void test_pal(kova_resource_group_handle_t a) {
   kova_resource_group_t *g = kova_rg_get(a.id, a.generation);
@@ -29,6 +29,11 @@ static void test_pal(kova_resource_group_handle_t a) {
   assert(fd >= 0);
   uint64_t old = kova_fd_generation(fd);
   assert(old && kova_pal_socket_open(false) < 0);
+  keel_task_ctx_t *saved = keel_sl_swap_ctx(NULL);
+  int32_t whole = 17;
+  void *offload = NULL;
+  assert(kova_io_begin(fd, &whole, true, &offload) == -3);
+  keel_sl_swap_ctx(saved);
   assert(!kova_pal_socket_close(fd));
   fd = kova_pal_socket_open(false);
   assert(fd >= 0 && kova_fd_generation(fd) != old);
@@ -46,12 +51,12 @@ static void test_pal(kova_resource_group_handle_t a) {
   assert(kova_rg_limit(g, KOVA_RES_CHANNEL_STORAGE, 0));
   void *io = NULL;
   int32_t n = 17;
-  assert(kova_io_begin(&n, true, &io) == -3);
-  assert(!kova_io_begin(&n, false, &io) && n == 16);
+  assert(kova_io_begin(-1, &n, true, &io) == -3);
+  assert(!kova_io_begin(-1, &n, false, &io) && n == 16);
   assert(kova_io_end(io, 0) == 0);
-  assert(!kova_io_begin(&n, true, &io) && n == 16);
+  assert(!kova_io_begin(-1, &n, true, &io) && n == 16);
   assert(kova_io_end(io, 3) == 3);
-  assert(!kova_io_begin(&n, false, &io) && n >= 13);
+  assert(!kova_io_begin(-1, &n, false, &io) && n >= 13);
   kova_io_end(io, -1);
   kova_rg_release(a.id, a.generation);
 }

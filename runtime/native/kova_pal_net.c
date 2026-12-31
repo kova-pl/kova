@@ -15,14 +15,14 @@ const char* keel_net_resolve_host(const char* host, int64_t port) { (void)host; 
 int64_t keel_net_send_buffer(int64_t fd, int64_t buf) { (void)fd; (void)buf; abort(); }
 int64_t keel_net_recv_buffer(int64_t fd, int64_t buf) { (void)fd; (void)buf; abort(); }
 #else
-#include "kova_pal_net.h"
 #include "kova_pal_io.h"
+#include "kova_pal_net.h"
 extern bool kova_fd_prepare(void **);
-extern int64_t kova_fd_publish(void *,int64_t);
-extern int kova_io_begin(int32_t *,bool,void **);
-extern int64_t kova_io_end(void *,int64_t);
-#include "kova_pal_tls.h"
+extern int64_t kova_fd_publish(void *, int64_t);
+extern int kova_io_begin(int64_t, int32_t *, bool, void **);
+extern int64_t kova_io_end(void *, int64_t);
 #include "kova/runtime/rt_internal.h"
+#include "kova_pal_tls.h"
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -482,22 +482,27 @@ bool kova_pal_net_name(const struct addrinfo* addr, char* text, int32_t capacity
                        NULL, 0, NI_NUMERICHOST) == 0;
 }
 
-int64_t kova_pal_net_open(const struct addrinfo* addr, bool udp, int64_t listener) {
+int64_t kova_pal_net_open(const struct addrinfo *addr, bool udp, int64_t listener) {
     int64_t failure = addr ? -1 : -5;
-    if (addr && !kova_pal_net_address(addr, NULL)) return failure;
+    if (addr && !kova_pal_net_address(addr, NULL))
+        return failure;
     void *pending;
-    if (!kova_fd_prepare(&pending)) return failure;
+    if (!kova_fd_prepare(&pending))
+        return failure;
     keel_socket_t fd = addr ? socket(addr->ai_family, udp ? SOCK_DGRAM : SOCK_STREAM, addr->ai_protocol)
                             : accept((keel_socket_t)listener, NULL, NULL);
     if (fd == KEEL_INVALID_SOCKET) {
         int error = socket_error();
-        return kova_fd_publish(pending,error == KOVA_ACCEPT_ABORTED || socket_would_block(error) ||
-               socket_interrupted(error) ? -1 : failure);
+        return kova_fd_publish(pending, error == KOVA_ACCEPT_ABORTED || socket_would_block(error) ||
+                                                socket_interrupted(error)
+                                            ? -1
+                                            : failure);
     }
     if (socket_nonblocking(fd) && socket_disable_sigpipe(fd) &&
-        (udp || socket_set_option(fd, IPPROTO_TCP, TCP_NODELAY))) return kova_fd_publish(pending,(int64_t)fd);
+        (udp || socket_set_option(fd, IPPROTO_TCP, TCP_NODELAY)))
+        return kova_fd_publish(pending, (int64_t)fd);
     socket_close_native(fd);
-    return kova_fd_publish(pending,failure);
+    return kova_fd_publish(pending, failure);
 }
 
 bool kova_pal_net_bind(int64_t handle, const struct addrinfo* addr, bool udp) {
@@ -539,12 +544,25 @@ int64_t kova_pal_net_local(int64_t fd) {
     return keel_net_socket_addr(fd, 0, NULL, NULL);
 }
 
-int64_t kova_pal_net_send(int64_t fd, const char* data, int32_t length, const struct addrinfo* addr) {
-    void *io;
-    int status=kova_io_begin(&length,addr!=NULL,&io);
-    if(status)return status;
-    return kova_io_end(io,socket_send_once((keel_socket_t)fd, data, length, addr ? addr->ai_addr : NULL,
-                            addr ? (keel_socklen_t)addr->ai_addrlen : 0, true));
+int64_t kova_pal_net_send(int64_t fd, const char *data, int32_t length, const struct addrinfo *addr) {
+    for (;;) {
+        if (keel_cancel_is_canceled(keel_cancel_current()))
+            return -1;
+        void *io;
+        int32_t grant = length;
+        int status = kova_io_begin(fd, &grant, addr != NULL, &io);
+        if (status)
+            return status;
+        int64_t n = addr ? sendto((keel_socket_t)fd, data, grant, KEEL_SEND_FLAGS, addr->ai_addr,
+                                  (keel_socklen_t)addr->ai_addrlen)
+                         : send((keel_socket_t)fd, data, grant, KEEL_SEND_FLAGS);
+        int error = n < 0 ? socket_error() : 0;
+        kova_io_end(io, n);
+        if (n >= 0)
+            return n;
+        if (!socket_retry((keel_socket_t)fd, KEEL_REACTOR_WRITE, error))
+            return -1;
+    }
 }
 
 void* kova_pal_net_dns_cell(void) { static _Atomic uintptr_t cell; return &cell; }
@@ -571,23 +589,51 @@ static int64_t transfer_result(int64_t count) {
     return socket_interrupted(error) ? KOVA_SOCKET_INTERRUPTED : KOVA_SOCKET_FAILED;
 }
 
-int64_t kova_pal_http_recv(int64_t fd, char* data, int32_t size) {
-    return transfer_result(recv((keel_socket_t)fd, data, size, KOVA_RECV_FLAGS));
+// The HTTP/DNS PAL encodes pending as -2. The socket step ABI uses -3.
+static int transfer_begin(int64_t fd,int32_t *size,bool datagram,void **io){
+    int rc = kova_io_begin(fd, size, datagram, io);
+    return rc == -3 ? KOVA_SOCKET_PENDING : rc;
+}
+int64_t kova_pal_http_recv(int64_t fd, char *data, int32_t size) {
+    void *io;
+    int rc = transfer_begin(fd, &size, false, &io);
+    if (rc)
+        return rc;
+    return kova_io_end(io, transfer_result(recv((keel_socket_t)fd, data, size, KOVA_RECV_FLAGS)));
 }
 
-int64_t kova_pal_http_sendv(int64_t fd, const char* head, int32_t head_size,
-                           const char* body, int32_t body_size) {
-    if (!head_size) return transfer_result(send((keel_socket_t)fd, body, body_size, KEEL_SEND_FLAGS));
-    if (!body_size) return transfer_result(send((keel_socket_t)fd, head, head_size, KEEL_SEND_FLAGS));
+static int64_t http_sendv_once(int64_t fd, const char *head, int32_t head_size, const char *body,
+                               int32_t body_size) {
+    if (!head_size)
+        return transfer_result(send((keel_socket_t)fd, body, body_size, KEEL_SEND_FLAGS));
+    if (!body_size)
+        return transfer_result(send((keel_socket_t)fd, head, head_size, KEEL_SEND_FLAGS));
 #if defined(_WIN32)
-    WSABUF parts[] = {{(ULONG)head_size, (char*)head}, {(ULONG)body_size, (char*)body}};
+    WSABUF parts[] = {{(ULONG)head_size, (char *)head}, {(ULONG)body_size, (char *)body}};
     DWORD sent;
     return transfer_result(WSASend((SOCKET)fd, parts, 2, &sent, 0, NULL, NULL) == 0 ? sent : -INT64_C(1));
 #else
-    struct iovec parts[] = {{(void*)head, (size_t)head_size}, {(void*)body, (size_t)body_size}};
+    struct iovec parts[] = {{(void *)head, (size_t)head_size}, {(void *)body, (size_t)body_size}};
     struct msghdr message = {.msg_iov = parts, .msg_iovlen = 2};
     return transfer_result(sendmsg((keel_socket_t)fd, &message, KEEL_SEND_FLAGS));
 #endif
+}
+
+int64_t kova_pal_http_sendv(int64_t fd, const char *head, int32_t head_size, const char *body,
+                            int32_t body_size) {
+    if (head_size < 0 || body_size < 0)
+        return KOVA_SOCKET_FAILED;
+    int32_t grant = body_size > INT32_MAX - head_size ? INT32_MAX : head_size + body_size;
+    void *io;
+    int rc = transfer_begin(fd, &grant, false, &io);
+    if (rc)
+        return rc;
+    if (io) {
+        if (head_size > grant)
+            head_size = grant;
+        body_size = grant - head_size;
+    }
+    return kova_io_end(io, http_sendv_once(fd, head, head_size, body, body_size));
 }
 
 /* ---- KOV-2179: Thin C99 PAL helpers for pure Kova async DNS resolver ---- */
@@ -632,38 +678,52 @@ static bool fill_dns_sockaddr(int32_t family, const uint8_t* addr, uint16_t port
 
 int64_t kova_pal_dns_socket(int32_t family, bool tcp) {
     int af = (family == 4) ? AF_INET : (family == 6) ? AF_INET6 : 0;
-    if (af == 0) return -1;
+    if (af == 0)
+        return -1;
     void *pending;
-    if (!kova_fd_prepare(&pending)) return -1;
+    if (!kova_fd_prepare(&pending))
+        return -1;
     keel_socket_t fd = socket_create_nonblocking(af, tcp ? SOCK_STREAM : SOCK_DGRAM, 0);
-    if (fd == KEEL_INVALID_SOCKET) return kova_fd_publish(pending,-1);
+    if (fd == KEEL_INVALID_SOCKET)
+        return kova_fd_publish(pending, -1);
     if (!socket_disable_sigpipe(fd) || (tcp && !socket_set_option(fd, IPPROTO_TCP, TCP_NODELAY))) {
         socket_close_native(fd);
-        return kova_fd_publish(pending,-1);
+        return kova_fd_publish(pending, -1);
     }
-    return kova_fd_publish(pending,(int64_t)fd);
+    return kova_fd_publish(pending, (int64_t)fd);
 }
 
-int64_t kova_pal_dns_sendto(int64_t fd, int32_t family, const uint8_t* addr, uint16_t port,
-                            const uint8_t* data, int32_t len) {
-    if (fd < 0 || !data || len <= 0) return -1;
+int64_t kova_pal_dns_sendto(int64_t fd, int32_t family, const uint8_t *addr, uint16_t port,
+                            const uint8_t *data, int32_t len) {
+    if (fd < 0 || !data || len <= 0)
+        return -1;
     struct sockaddr_storage ss;
     keel_socklen_t slen = 0;
-    if (!fill_dns_sockaddr(family, addr, port, &ss, &slen)) return -1;
-    return transfer_result(sendto((keel_socket_t)fd, (const char*)data, len,
-                                  KEEL_SEND_FLAGS, (const struct sockaddr*)&ss, slen));
+    if (!fill_dns_sockaddr(family, addr, port, &ss, &slen))
+        return -1;
+    void *io;
+    int rc = transfer_begin(fd, &len, true, &io);
+    if (rc)
+        return rc;
+    return kova_io_end(io, transfer_result(sendto((keel_socket_t)fd, (const char *)data, len, KEEL_SEND_FLAGS,
+                                                  (const struct sockaddr *)&ss, slen)));
 }
 
 /* Returns >= 0 packet length, -2 would_block, -3 interrupted, -4 source mismatch, -1 error. */
-int64_t kova_pal_dns_recvfrom(int64_t fd, int32_t family, const uint8_t* expect_addr,
-                              uint16_t expect_port, uint8_t* out, int32_t max_len) {
-    if (fd < 0 || !expect_addr || !out || max_len <= 0) return -1;
+int64_t kova_pal_dns_recvfrom(int64_t fd, int32_t family, const uint8_t *expect_addr, uint16_t expect_port,
+                              uint8_t *out, int32_t max_len) {
+    if (fd < 0 || !expect_addr || !out || max_len <= 0)
+        return -1;
     struct sockaddr_storage src;
     memset(&src, 0, sizeof(src));
     keel_socklen_t srclen = (keel_socklen_t)sizeof(src);
+    void *io;
+    int rc = transfer_begin(fd, &max_len, true, &io);
+    if(rc)return rc;
     int64_t count = recvfrom((keel_socket_t)fd, (char*)out, max_len,
                              KOVA_RECV_FLAGS, (struct sockaddr*)&src, &srclen);
-    if (count < 0) return transfer_result(count);
+    if (count < 0) return kova_io_end(io,transfer_result(count));
+    kova_io_end(io,count);
     if (family == 4) {
         if (src.ss_family != AF_INET || srclen < (keel_socklen_t)sizeof(struct sockaddr_in)) {
             return -4;
@@ -702,17 +762,24 @@ bool kova_pal_dns_connected(int64_t fd) {
     if (fd < 0) return false;
     int err = 0;
     keel_socklen_t len = (keel_socklen_t)sizeof(err);
-    return getsockopt((keel_socket_t)fd, SOL_SOCKET, SO_ERROR, (char*)&err, &len) == 0 && err == 0;
+    return getsockopt((keel_socket_t)fd, SOL_SOCKET, SO_ERROR, (char *)&err, &len) == 0 && err == 0;
 }
 
-int64_t kova_pal_dns_send(int64_t fd, const uint8_t* data, int32_t len) {
-    if (fd < 0 || !data || len <= 0) return -1;
-    return transfer_result(send((keel_socket_t)fd, (const char*)data, len, KEEL_SEND_FLAGS));
+int64_t kova_pal_dns_send(int64_t fd, const uint8_t *data, int32_t len) {
+    if (fd < 0 || !data || len <= 0)
+        return -1;
+    void *io;
+    int rc = transfer_begin(fd, &len, false, &io);
+    if (rc)
+        return rc;
+    return kova_io_end(io,
+                       transfer_result(send((keel_socket_t)fd, (const char *)data, len, KEEL_SEND_FLAGS)));
 }
 
-int64_t kova_pal_dns_recv(int64_t fd, uint8_t* out, int32_t max_len) {
-    if (fd < 0 || !out || max_len <= 0) return -1;
-    return transfer_result(recv((keel_socket_t)fd, (char*)out, max_len, KOVA_RECV_FLAGS));
+int64_t kova_pal_dns_recv(int64_t fd, uint8_t *out, int32_t max_len) {
+    if (fd < 0 || !out || max_len <= 0)
+        return -1;
+    return kova_pal_http_recv(fd, (char *)out, max_len);
 }
 
 void kova_pal_dns_close(int64_t fd) {

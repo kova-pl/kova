@@ -396,11 +396,11 @@ static void refund(kova_resource_group_t *g, uint64_t bytes, bool op) {
   }
   kova_rg_unlock();
 }
-int kova_io_begin(int32_t *size, bool datagram, void **out) {
+int kova_io_reserve(kova_resource_group_t *g, int32_t *size, bool datagram,
+                    void **out) {
   *out = NULL;
   if (*size < 0)
     return -1;
-  kova_resource_group_t *g = kova_rg_current();
   if (!g)
     return 0;
   uint64_t grant = *size > 65536 ? 65536 : *size;
