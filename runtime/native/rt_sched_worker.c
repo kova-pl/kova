@@ -297,9 +297,15 @@ static size_t tw_flush_due_batch(kova_timer_wheel_t* tw, kova_tw_entry_t** batch
     if (!n) return 0;
     kova_tw_entry_t* fired_list[KOVA_TW_WAKE_BATCH_CAP];
     size_t fired_n = 0;
+    kova_timer_hooks_t* hooks = current_worker && current_worker->timer_wheel == tw
+                              ? kova_worker_timer_hooks(current_worker) : NULL;
     for (size_t i = 0; i < n; ++i) {
         kova_tw_entry_t* e = batch[i];
         e->next = NULL;
+        if (hooks && hooks->promote && hooks->promote(current_worker, e)) {
+            batch[i] = NULL;
+            continue;
+        }
         uint32_t expected = KOVA_TW_STATE_ARMED;
         if (atomic_compare_exchange_strong_explicit(&e->state, &expected, KOVA_TW_STATE_FIRED,
                                                     memory_order_acq_rel, memory_order_acquire)) {
@@ -321,7 +327,7 @@ static size_t tw_flush_due_batch(kova_timer_wheel_t* tw, kova_tw_entry_t** batch
     }
     for (size_t i = 0; i < n; ++i) {
         kova_tw_entry_t* e = batch[i];
-        if (e->on_reclaim) e->on_reclaim(e, e->arg);
+        if (e && e->on_reclaim) e->on_reclaim(e, e->arg);
     }
     return fired_n;
 }
@@ -684,6 +690,8 @@ uint64_t keel_local_sched_wakeup_gen(const keel_local_sched_t* manager) {
 
 void kova_sched_queue_task(ready_sched_t* sched, ready_task_t* task) {
     ws_worker_t* worker = current_worker;
+    if (task->group && !sched->sysmon && !sched->local_obs &&
+        kova_fair_ingest(&sched->workers[task->obs_owner->worker_id], task, keel_monotonic_now_ns())) return;
     if (worker && worker->sched == sched &&
         kova_sched_deque_push(&worker->deque, (uintptr_t)task)) return;
     kova_sched_ready_push(&sched->injection, task, false);
@@ -706,6 +714,8 @@ void kova_ws_submit(keel_ws_sched_t* pool, keel_sl_task_layout_t* task, bool wak
     unsigned lane = owner ? KEEL_MAIL_PINNED : KEEL_MAIL_STEALABLE;
     ws_worker_t* w = current_worker;
     bool local = w && w->sched == sched;
+    if (sched->edf && (owner || kova_sched_sidecar(task))) kova_sched_edf_cancel(sched, task);
+    if (wake && !local && !sched->sysmon && kova_completion_route(sched, task)) return;
     if (owner) {
         w = owner;
     } else if (!local) {
@@ -721,6 +731,13 @@ void kova_ws_submit(keel_ws_sched_t* pool, keel_sl_task_layout_t* task, bool wak
             if (target < sched->num_workers) index = target;
         }
         w = &sched->workers[index];
+    }
+    if ((!owner || owner == &sched->workers[w->index]) && kova_sched_sidecar(task)) {
+        if (kova_fair_ingest(w, sl_item(task), keel_monotonic_now_ns()))
+            kova_sched_idle_publish(sched, w, owner != NULL);
+        else if (!kova_completion_route(sched, task))
+            keel_rt_fatal_trap("no eligible worker for managed continuation");
+        return;
     }
     if (!owner && sched->edf && kova_sched_edf_enqueue(w, task)) {
         kova_sched_idle_publish(sched, w, false);
@@ -774,6 +791,10 @@ void kova_ws_submit_batch(keel_ws_sched_t* pool, keel_sl_task_layout_t** tasks, 
     for (size_t i = 0; i < count; ++i) {
         keel_sl_task_layout_t* task = tasks[i];
         ws_worker_t* owner = (ws_worker_t*)(uintptr_t)task->run.pin;
+        if (kova_sched_sidecar(task) || (owner && sched->edf)) {
+            kova_ws_submit(pool, task, true);
+            continue;
+        }
         if (owner) {
             kova_sched_mail_push(owner, KEEL_MAIL_PINNED, task);
             kova_sched_idle_publish(sched, owner, true);
@@ -1015,9 +1036,67 @@ static ready_task_t* steal_deque_batch(ws_worker_t* thief, ws_worker_t* victim, 
     return first;
 }
 
+static uint8_t* ingress_age(ws_worker_t* w, unsigned i) {
+    return i == 0 ? &w->injection_age :
+           i == 1 ? &w->stealable_mail_age : &w->pinned_mail_age;
+}
+
+unsigned kova_ingress_select(ws_worker_t* w, unsigned mask, bool native, bool age,
+                             bool due, uint64_t now) {
+    unsigned best = 3, oldest = 7;
+    /* Reserved cleanup precedes opportunistic probes. Forced turns
+     * still age and win even under continuous cleanup pressure. */
+    if (age && w->sched && atomic_load_explicit(&w->sched->cleanup.has_tasks, memory_order_acquire))
+        due = false;
+    due |= now - w->last_ingress_service_ns >= 20000;
+    for (unsigned k = 0; k < 3; ++k) {
+        unsigned i = (w->ingress_cursor + k) % 3;
+        if (!(mask & (1u << i))) continue;
+        uint8_t* a = ingress_age(w, i);
+        if (age && *a < UINT8_MAX) ++*a;
+        if (!i && !native) continue;
+        if (*a > oldest) {
+            oldest = *a;
+            best = i;
+        } else if (due && best == 3) best = i;
+    }
+    return best;
+}
+
+void kova_ingress_served(ws_worker_t* w, unsigned source, uint64_t now) {
+    *ingress_age(w, source) = 0;
+    w->ingress_cursor = (uint8_t)((source + 1) % 3);
+    w->last_ingress_service_ns = now;
+    w->run_next_streak = 0;
+}
+
+static ready_task_t* poll_ingress(ws_worker_t* w, bool native, bool age, bool due) {
+    unsigned mask = atomic_load_explicit(&w->sched->injection.has_tasks, memory_order_acquire);
+    if (atomic_load_explicit(&w->has_mail[KEEL_MAIL_STEALABLE], memory_order_acquire)) mask |= 2;
+    if (w->pinned_count || atomic_load_explicit(&w->has_mail[KEEL_MAIL_PINNED], memory_order_acquire))
+        mask |= 4;
+    if (!mask) return NULL;
+    uint64_t now = keel_monotonic_now_ns();
+    while (mask) {
+        unsigned i = kova_ingress_select(w, mask, native, age, due, now);
+        if (i == 3) break;
+        ready_task_t* item = i == 0 ? take_injection_batch(w) :
+                             i == 1 ? take_mail_batch(w, w) : take_pinned_mail(w);
+        if (item) {
+            kova_ingress_served(w, i, now);
+            return item;
+        }
+        mask &= ~(1u << i);
+        age = false;
+        due = true;
+    }
+    return NULL;
+}
+
 static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen, bool native,
                                  bool force_steal) {
     ready_sched_t* sched = worker->sched;
+    kova_completion_drain(worker);
     ++worker->pops;
     bool global_due = false;
     if (KEEL_UNLIKELY(worker->global_poll_countdown <= 1u)) {
@@ -1026,32 +1105,39 @@ static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen, bool native,
     } else {
         --worker->global_poll_countdown;
     }
-    ready_task_t* cleanup = native ? kova_sched_ready_pop(&sched->cleanup, true) : NULL;
-    if (cleanup) return cleanup;
-    if (sched->edf) {
-        keel_sl_task_layout_t* task = kova_sched_edf_try_take(worker);
-        if (task) return sl_item(task);
+    /* Precise wakes outside dispatch occupy run_next. Reserve a turn
+     * distinct from the ingress and oldest-deque turns even under load. */
+    if ((worker->pops & 15) == 4) {
+        ready_task_t* direct = worker_take_run_next(worker);
+        if (direct) {
+            ++worker->run_next_streak;
+            return direct;
+        }
     }
-    /* Check periodic oldest-deque ((pops & 15) == 0) AND adaptive global
-     * injection/mail service (EWMA [16, 128] or (pops & 15) == 8) BEFORE
-     * direct run_next handoffs so fairness bounds remain strict. */
-    if ((worker->pops & 15) == 0) {
+    /* Mail and injection batches leave unbound tasks on the deque. They
+     * need a first poll to join a group even when managed work never drains. */
+    if (worker->deque_due && kova_sched_deque_depth((uintptr_t)&worker->deque)) {
         ready_task_t* oldest = take_deque(worker, true, native);
         if (oldest) {
+            worker->deque_due = false;
             worker->run_next_streak = 0;
             return oldest;
         }
-    } else if (global_due || (worker->pops & 15) == 8) {
-        ready_task_t* mail = native ? take_injection_batch(worker) : NULL;
-        if (!mail && atomic_load_explicit(&worker->has_mail[KEEL_MAIL_STEALABLE], memory_order_acquire))
-            mail = take_mail_batch(worker, worker);
-        if (!mail && (worker->pinned_count ||
-                      atomic_load_explicit(&worker->has_mail[KEEL_MAIL_PINNED], memory_order_acquire)))
-            mail = take_pinned_mail(worker);
-        if (mail) {
-            worker->run_next_streak = 0;
-            return mail;
-        }
+    }
+    /* Ingress may take this turn. Keep the debt through empty probes
+     * and lost steals, and pay it before ingress on the next take. */
+    if (!(worker->pops & 15)) worker->deque_due = true;
+    ready_task_t* ingress = poll_ingress(worker, native, true, global_due || (worker->pops & 15) == 8);
+    if (ingress) return ingress;
+    ready_task_t* cleanup = native ? kova_sched_ready_pop(&sched->cleanup, true) : NULL;
+    if (cleanup) return cleanup;
+    if (native) {
+        ready_task_t* managed = kova_fair_pick(worker, keel_monotonic_now_ns(), stolen);
+        if (managed) return managed;
+    }
+    if (sched->edf) {
+        keel_sl_task_layout_t* task = kova_sched_edf_try_take(worker);
+        if (task) return sl_item(task);
     }
     /* Bypass the direct slot periodically so injected, queued, and
      * expired work cannot be starved by a wake-handoff ping-pong. */
@@ -1065,16 +1151,9 @@ static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen, bool native,
         }
         worker->run_next_streak = 0;
     }
-    ready_task_t* task = NULL;
-    if ((worker->pops & 1) != 0) task = take_pinned_mail(worker);
-    if (!task && (fair || global_due || (worker->pops & 15) == 8)) {
-        task = native ? take_injection_batch(worker) : NULL;
-        if (!task) task = take_mail_batch(worker, worker);
-    }
+    ready_task_t* task = fair ? poll_ingress(worker, native, false, true) : NULL;
     if (!task) task = take_deque(worker, false, native);
-    if (!task) task = take_pinned_mail(worker);
-    if (!task) task = take_mail_batch(worker, worker);
-    if (!task) task = native ? take_injection_batch(worker) : NULL;
+    if (!task) task = poll_ingress(worker, native, false, true);
     if (task) return task;
     /* The fair turn skipped the direct slot above; drain it before sleep. */
     task = worker_take_run_next(worker);
@@ -1104,6 +1183,12 @@ static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen, bool native,
         }
         ws_worker_t* target = &sched->workers[victim];
         task = NULL;
+        /* Ingest on behalf of the owner. Only movable lanes can be taken
+         * here, and a managed continuation still needs a fair claim. */
+        if (kova_completion_drain(target) && native) {
+            task = kova_fair_pick(worker, keel_monotonic_now_ns(), stolen);
+            if (task) return task;
+        }
         if (sched->edf) {
             keel_sl_task_layout_t* edf_task = kova_sched_edf_try_steal(target);
             if (edf_task) task = sl_item(edf_task);
@@ -1164,6 +1249,8 @@ static uint64_t sync_stackless_timer(ready_sched_t* sched) {
 }
 
 static uint64_t tick_worker_wheel(ws_worker_t* worker) {
+    kova_timer_hooks_t* hooks = kova_worker_timer_hooks(worker);
+    if (hooks->dispatch_due) hooks->dispatch_due(worker, keel_monotonic_now_ns());
     kova_timer_wheel_t* tw = worker->timer_wheel;
     if (!tw || !tw->initialized) return UINT64_MAX;
     uint64_t hint = kova_timer_wheel_next_deadline(tw);
@@ -1182,6 +1269,12 @@ static uint64_t merge_deadlines(uint64_t sl_deadline, uint64_t tw_deadline) {
     if (tw_deadline == UINT64_MAX) return sl_deadline;
     if (!sl_deadline) return tw_deadline;
     return tw_deadline < sl_deadline ? tw_deadline : sl_deadline;
+}
+
+uint64_t kova_worker_deadline(ws_worker_t* w, uint64_t now, uint64_t deadline) {
+    uint64_t precise = atomic_load_explicit(&w->precise.next_ns, memory_order_acquire);
+    if (precise) deadline = merge_deadlines(deadline, precise);
+    return merge_deadlines(deadline, kova_fair_next_refill(w, now));
 }
 
 static ready_task_t* worker_wait_for_work(ws_worker_t* worker) {
@@ -1246,6 +1339,10 @@ static ready_task_t* worker_wait_for_work(ws_worker_t* worker) {
         deadline = merge_deadlines(deadline, tw_deadline);
         ready_task_t* task = worker_take(worker, &stolen, true, true);
         if (!task) {
+            deadline = kova_worker_deadline(worker, keel_monotonic_now_ns(), deadline);
+        }
+        if (!task && !atomic_load_explicit(&worker->completion_inbox.pending, memory_order_acquire) &&
+            !atomic_load_explicit(&sched->stopped, memory_order_acquire)) {
             atomic_fetch_add_explicit(&worker->idle_wait_count, 1, memory_order_relaxed);
             atomic_store_explicit(&worker->sleeping, true, memory_order_relaxed);
             kova_sched_idle_wait(worker, epoch, kova_sched_obs_wait_deadline(&worker->obs, deadline));
@@ -1290,6 +1387,7 @@ void kova_sched_worker_main(void* arg) {
         worker->inline_handoff = false;
         worker->inline_budget = (uint8_t)KOVA_COOP_BUDGET_INIT;
         worker->next_driver_check_ns = 0u;
+        uint64_t chain_start = keel_monotonic_now_ns();
         for (;;) {
             /* Count occupied worker stacks, never queued jobs or reservations. */
             bool native = !((uintptr_t)task & SL_TAG);
@@ -1297,13 +1395,17 @@ void kova_sched_worker_main(void* arg) {
             if (sched->sysmon) kova_sched_sysmon_progress(worker, true);
             worker->lifo_enabled = !native && (worker->lifo_streak < KOVA_MAX_LIFO_POLLS_PER_TICK);
             worker->dispatching = !native;
-            kova_sched_dispatch_task(sched, &worker->obs, task);
+            kova_fair_dispatch(worker, &worker->obs, task);
             worker->dispatching = false;
             if (sched->sysmon) kova_sched_sysmon_progress(worker, false);
             if (native) atomic_fetch_sub_explicit(&sched->native_workers, 1, memory_order_relaxed);
 
             if (KEEL_LIKELY(!worker->lifo_slot)) break;
-            bool need_service = (worker->lifo_streak >= KOVA_MAX_LIFO_POLLS_PER_TICK) ||
+            if (atomic_load_explicit(&worker->completion_inbox.pending, memory_order_acquire)) {
+                worker_flush_lifo_slot(worker);
+                break;
+            }
+            bool need_service = !kova_lifo_budget(worker->lifo_streak, chain_start, keel_monotonic_now_ns()) ||
                                 (worker->inline_budget == 0u) ||
                                 (atomic_load_explicit(&sched->next_timer_ns, memory_order_relaxed) != UINT64_MAX);
             if (!need_service && worker->timer_wheel && worker->timer_wheel->initialized) {
@@ -1327,6 +1429,14 @@ void kova_sched_worker_main(void* arg) {
                 worker->lifo_enabled = false;
                 worker_flush_lifo_slot(worker);
                 break;
+            }
+            ready_task_t* ingress = poll_ingress(worker, true, true, false);
+            if (ingress) {
+                worker_flush_lifo_slot(worker);
+                worker_count_dispatch(worker, false);
+                worker->inline_handoff = false;
+                task = ingress;
+                continue;
             }
             task = worker->lifo_slot;
             worker->lifo_slot = NULL;
@@ -1436,6 +1546,7 @@ bool kova_sched_help_one(void) {
         return peer && sched->local_step(peer) > 0;
     }
     if ((worker || caller->park_committed) && !((uintptr_t)task & SL_TAG) && !task->owner_only) {
+        if (worker) kova_fair_handoff(worker, task);
         if (!start_native_peer(sched, task)) return false;
         if (worker) worker_count_dispatch(worker, stolen);
         return true;
@@ -1448,7 +1559,8 @@ bool kova_sched_help_one(void) {
         worker->dispatching = false;
     }
     ++depth;
-    kova_sched_dispatch_task(sched, kova_sched_obs_running, task);
+    if (worker) kova_fair_dispatch(worker, kova_sched_obs_running, task);
+    else kova_sched_dispatch_task(sched, kova_sched_obs_running, task);
     --depth;
     if (worker) {
         worker_flush_lifo_slot(worker);

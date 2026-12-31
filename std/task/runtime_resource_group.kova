@@ -1,0 +1,55 @@
+package std.task
+
+import std.task.debt_ticket.{DebtLedger, DebtTicket}
+import std.mem.{__alloc_state, __free_state}
+import std.mem.ledger.{MemLedger, __ledger_raw_release, __ledger_raw_try_charge, __ledger_raw_uncharge}
+
+type Charge = extern "C" fn(i64, i64) -> bool
+type Uncharge = extern "C" fn(i64, i64)
+type Retire = extern "C" fn(i64, i64)
+extern "C" fn kova_rg_install(id: u64, generation: u64, capacity: u64, ctrl: i64, backing: i64,
+                              charge: Charge, uncharge: Uncharge, retire: Retire) -> bool
+
+@unique
+struct Backing {
+    ledger: DebtLedger,
+    ticket: DebtTicket,
+}
+
+fn retire_backing(ctrl: i64, address: i64) {
+    let mut backing = unsafe { ptr_load[Backing](address, 0) }
+    __free_state(address)
+    __ledger_raw_release(ctrl)
+    if !backing.ledger.settle(mut backing.ticket) {
+        assert(backing.ledger.drain_retired(mut backing.ticket))
+    }
+}
+
+/// The identity is borrowed. The caller retains the owning ResourceGroup.
+/// Install once on a new root. Keep the issuing DebtLedger alive through
+/// retirement of every child and deferred free. Only physical allocations
+/// call the memory adapter. The debt ticket backs the whole capacity.
+pub fn back_runtime_group(id: u64, generation: u64, debt: DebtLedger, memory: MemLedger, capacity: u64) -> bool {
+    if capacity == 0 || capacity > 9223372036854775807 { return false }
+    let Some(ticket) = debt.try_reserve(capacity) else { return false }
+    let address = __alloc_state(builtin.size_of[Backing]() as i64)
+    if address == 0 { return false }
+    unsafe { ptr_store[Backing](address, 0, Backing { ledger: debt, ticket: move ticket }) }
+    let ctrl = memory.__retain_ctrl()
+    let charge: Charge = |c: i64, n: i64| { return __ledger_raw_try_charge(c, n) }
+    let uncharge: Uncharge = |c: i64, n: i64| { __ledger_raw_uncharge(c, n) }
+    // A native finalizer cannot suspend. DebtTicket.Drop publishes the
+    // preallocated retirement node for the issuing ledger to reconcile.
+    let retire: Retire = |c: i64, p: i64| {
+        let backing = unsafe { ptr_load[Backing](p, 0) }
+        __free_state(p)
+        __ledger_raw_release(c)
+    }
+    if unsafe { kova_rg_install(id, generation, capacity, ctrl, address, charge, uncharge, retire) } {
+        return true
+    }
+    retire_backing(ctrl, address)
+    return false
+}
+
+pub fn rotate_runtime_backing(debt: DebtLedger) -> bool { return debt.rotate() }

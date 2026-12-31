@@ -2,7 +2,7 @@
 // same code path as TaskMgr.local. Native code owns the mailbox and poll.
 package rt.sched.shard
 
-extern "C" fn keel_vthread_pump(manager: i64, limit: i64) -> i64
+extern "C" fn kova_vthread_pump_until(manager: i64, limit: i64, deadline: u64) -> i64
 extern "C" fn keel_vthread_active(manager: i64) -> i64
 
 const TPC_IDLE_MIN_NS: i64 = 25000
@@ -24,13 +24,10 @@ pub fn next_idle_wait_ns(prev_ns: i64) -> i64 {
 }
 
 // Zero requests an immediate I/O turn. A negative result means no tasks.
-// The local manager ABI does not yet expose its private timer wheel deadline
-// or forward channel wakes to PAL, so back off exponentially from 25us to 1ms
-// while tasks remain active instead of imposing a fixed 1ms floor immediately.
 @export("kova_tpc_pump")
-fn pump(manager: i64) -> i64 {
+fn pump(manager: i64, deadline: u64, integrated: bool) -> i64 {
     unsafe {
-        let steps = keel_vthread_pump(manager, 64)
+        let steps = kova_vthread_pump_until(manager, 32, deadline)
         if steps < 0 {
             tpc_idle_wait_ns = 0
             return -2
@@ -43,6 +40,7 @@ fn pump(manager: i64) -> i64 {
             tpc_idle_wait_ns = 0
             return -1
         }
+        if integrated { return 50000000 }
         let wait_ns = next_idle_wait_ns(tpc_idle_wait_ns)
         tpc_idle_wait_ns = wait_ns
         return wait_ns

@@ -1,0 +1,141 @@
+package rt.sched.resource_group
+
+@repr(.c)
+pub struct ResourceGroupConfig {
+    pub weight: u32,
+    pub max_parallelism: u32,
+    pub cpu_rate_ns: u64,
+    pub cpu_burst_ns: u64,
+    pub deadline_rate_ns: u64,
+    pub io_bytes_per_sec: u64,
+    pub io_ops_per_sec: u64,
+    pub cleanup_bps: u32,
+    pub flags: u32,
+}
+
+@repr(.c)
+pub struct ResourceGroupId {
+    pub id: u64,
+    pub generation: u64,
+}
+
+@repr(.c)
+pub struct ResourceGroupSnapshot {
+    pub id: u64,
+    pub generation: u64,
+    pub running: u64,
+    pub runnable: u64,
+    pub parked: u64,
+    pub cpu_ns: u64,
+    pub cleanup_cpu_ns: u64,
+    pub frame_bytes_live: u64,
+    pub physical_committed: u64,
+    pub retained_cache: u64,
+    pub inflight_io: u64,
+    pub pending_reclaim: u64,
+}
+
+// Keep these ordinals in sync with kova_resource_kind_t. Physical bytes
+// constrain allocations independently of the eleven logical dimensions.
+pub const LIVE_TASK: u32 = 0
+pub const TASK_RECORD: u32 = 1
+pub const FRAME_BYTES: u32 = 2
+pub const HEAP_FALLBACK: u32 = 3
+pub const FD_HANDLE: u32 = 4
+pub const IO_OUTSTANDING: u32 = 5
+pub const IO_BYTES: u32 = 6
+pub const TIMER: u32 = 7
+pub const CHANNEL_STORAGE: u32 = 8
+pub const CPU: u32 = 9
+pub const CLEANUP: u32 = 10
+pub const PHYSICAL_BYTES: u32 = 11
+
+pub const PRESSURE_NORMAL: i32 = 0
+pub const PRESSURE_SOFT: i32 = 1
+pub const PRESSURE_HIGH: i32 = 2
+pub const PRESSURE_CRITICAL: i32 = 3
+pub const PRESSURE_HARD: i32 = 4
+pub const PRESSURE_DRAINING: i32 = 5
+
+extern "C" fn kova_rg_set_limit(id: u64, generation: u64, kind: u32, hard: u64) -> bool
+extern "C" fn kova_rg_read_pressure(id: u64, generation: u64) -> i32
+extern "C" fn kova_rg_create(scheduler: usize, parent: u64, generation: u64, config: usize, out: usize) -> i32
+extern "C" fn kova_rg_snapshot(id: u64, generation: u64, out: usize) -> bool
+extern "C" fn kova_rg_close(id: u64, generation: u64) -> i32
+extern "C" fn kova_rg_retain(id: u64, generation: u64) -> bool
+extern "C" fn kova_rg_release(id: u64, generation: u64)
+extern "C" fn kova_rg_bind_current(id: u64, generation: u64) -> bool
+
+pub fn default_config(workers: u32) -> ResourceGroupConfig {
+    let unlimited: u64 = 18446744073709551615
+    return ResourceGroupConfig {
+        weight: 1024, max_parallelism: workers, cpu_rate_ns: unlimited,
+        cpu_burst_ns: unlimited, deadline_rate_ns: 500000000,
+        io_bytes_per_sec: unlimited, io_ops_per_sec: unlimited, cleanup_bps: 625, flags: 0,
+    }
+}
+
+/// One public reference. Copy identity() for observation or retain() for
+/// an independent lifetime. Closing admission is separate from retirement.
+@unique
+pub struct ResourceGroup {
+    key: ResourceGroupId,
+}
+
+impl Drop for ResourceGroup {
+    @no_suspend
+    fn drop(move self) {
+        unsafe { kova_rg_release(self.key.id, self.key.generation) }
+    }
+}
+
+pub fn create(scheduler: usize, parent: ResourceGroupId, config: ResourceGroupConfig) -> Option[ResourceGroup] {
+    let mut input = config
+    let mut result = ResourceGroupId { id: 0, generation: 0 }
+    let rc = unsafe { kova_rg_create(scheduler, parent.id, parent.generation,
+        builtin.addr(builtin.stack_addr(input)), builtin.addr(builtin.stack_addr(result))) }
+    if rc != 0 { return None }
+    return Some(ResourceGroup { key: result })
+}
+
+impl ResourceGroup {
+    pub fn root(scheduler: usize, workers: u32) -> Option[ResourceGroup] {
+        return create(scheduler, ResourceGroupId { id: 0, generation: 0 }, default_config(workers))
+    }
+
+    pub fn identity(self) -> ResourceGroupId { return self.key }
+
+    pub fn retain(self) -> Option[ResourceGroup] {
+        if !unsafe { kova_rg_retain(self.key.id, self.key.generation) } { return None }
+        return Some(ResourceGroup { key: self.key })
+    }
+
+    // Consuming the owner runs Drop on return.
+    pub fn release(move self) {}
+    pub fn close(self) -> bool { return unsafe { kova_rg_close(self.key.id, self.key.generation) == 0 } }
+    pub fn bind_current(self) -> bool { return unsafe { kova_rg_bind_current(self.key.id, self.key.generation) } }
+    pub fn set_limit(self, kind: u32, hard: u64) -> bool { return self.key.set_limit(kind, hard) }
+    pub fn pressure(self) -> Option[i32] { return self.key.pressure() }
+    pub fn snapshot(self) -> Option[ResourceGroupSnapshot] { return self.key.snapshot() }
+}
+
+impl ResourceGroupId {
+    pub fn set_limit(self, kind: u32, hard: u64) -> bool {
+        return unsafe { kova_rg_set_limit(self.id, self.generation, kind, hard) }
+    }
+
+    pub fn pressure(self) -> Option[i32] {
+        let level = unsafe { kova_rg_read_pressure(self.id, self.generation) }
+        if level < 0 { return None }
+        return Some(level)
+    }
+
+    pub fn snapshot(self) -> Option[ResourceGroupSnapshot] {
+        let mut s = ResourceGroupSnapshot {
+            id: 0, generation: 0, running: 0, runnable: 0, parked: 0, cpu_ns: 0, cleanup_cpu_ns: 0,
+            frame_bytes_live: 0, physical_committed: 0, retained_cache: 0, inflight_io: 0, pending_reclaim: 0,
+        }
+        if !unsafe { kova_rg_snapshot(self.id, self.generation, builtin.addr(builtin.stack_addr(s))) } { return None }
+        return Some(s)
+    }
+}

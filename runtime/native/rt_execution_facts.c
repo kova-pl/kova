@@ -4,6 +4,8 @@
 #include "rt_execution_facts.h"
 #include "rt_stackless_internal.h"
 #include "task_envelope.h"
+#include "rt_resource_internal.h"
+#include <stdlib.h>
 #include <time.h>
 #if defined(_WIN32)
 #include <windows.h>
@@ -63,45 +65,50 @@ bool kova_meter_checkpoint(KovaExecutionMeter* m, uint64_t cost, uint64_t epoch,
            ((m->quantum && !m->view.fuel) || (m->epoch_limit && epoch >= m->epoch_limit));
 }
 
-/* The task allocation is stable until retirement. The scheduler gate and
- * release/claim handoff serialize access to its borrowed meter. Unrelated
- * owners inspect only atomic keys. Never evict an active task on collision. */
-enum { SLOTS = 4096, PROBES = 8 };
-typedef struct {
-    _Atomic uintptr_t task;
-    KovaExecutionMeter* meter;
-    bool deferred;
-} Slot;
-static Slot slots[SLOTS];
+/* The PAL owns the live frame head in TaskLocalCtx. Its zeroed legacy
+ * mirror at +120 is vacant for the lifetime of a scheduled task. Use that
+ * word as the cold metadata link without expanding the sealed prefix.
+ * Only the exclusive task owner may detach, after all queue transfers. */
+static uint64_t* metadata_link(uintptr_t task) {
+    return &((keel_sl_task_layout_t*)task)->frame_head;
+}
 
-static Slot* lookup(uintptr_t task, bool insert) {
+static kova_task_slot_meta_t* metadata(uintptr_t task) {
     if (!task) return NULL;
-    size_t home = ((task >> 6) * UINT64_C(11400714819323198485)) >> 52;
-    for (unsigned i = 0; i < PROBES; ++i) {
-        Slot* slot = &slots[(home + i) % SLOTS];
-        if (insert) {
-            uintptr_t empty = 0;
-            if (atomic_compare_exchange_strong(&slot->task, &empty, task)) return slot;
-        } else if (atomic_load_explicit(&slot->task, memory_order_relaxed) == task) {
-            return slot;
-        }
-    }
-    return NULL;
+    return (void*)(uintptr_t)__atomic_load_n(metadata_link(task), __ATOMIC_ACQUIRE);
+}
+
+enum { DEFERRED_CLEANUP = 1 };
+static KEEL_THREAD_LOCAL uintptr_t bound_task;
+static KEEL_THREAD_LOCAL KovaExecutionMeter* bound_meter;
+
+KovaExecutionMeter* kova_execution_meter(keel_task_ctx_t* ctx) {
+    if (!ctx || !ctx->sched_task_view) return NULL;
+    uintptr_t task = (uintptr_t)ctx->sched_task_view;
+    if (task == bound_task) return bound_meter;
+    kova_task_slot_meta_t* slot = metadata(task);
+    return slot ? slot->meter : NULL;
 }
 
 static void deferred_cleanup(uintptr_t task, bool entering);
 
 bool kova_execution_attach(uintptr_t task, KovaExecutionMeter* meter) {
     if (!task || !meter || !meter->view.task_id || meter->phase != KOVA_FINISHED) return false;
-    Slot* slot = lookup(task, true);
+    kova_task_slot_meta_t* slot = calloc(1, sizeof(*slot));
     if (!slot) return false;
     slot->meter = meter;
-    slot->deferred = false;
+    atomic_init(&slot->flags, 0);
     kova_sl_install_cleanup_hook(deferred_cleanup);
+    uint64_t empty = 0;
+    if (!__atomic_compare_exchange_n(metadata_link(task), &empty, (uintptr_t)slot,
+                                     false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+        free(slot);
+        return false;
+    }
     return true;
 }
 
-static uint64_t sample(bool thread) {
+uint64_t kova_execution_clock(bool thread) {
 #if defined(__APPLE__)
     /* Darwin returns zero on failure. A zero sample at thread startup
      * is ambiguous, so conservatively invalidate that interval too. */
@@ -143,29 +150,41 @@ static uint64_t sample(bool thread) {
 }
 
 void kova_execution_phase(uintptr_t task, KovaExecutionPhase next) {
-    Slot* slot = lookup(task, false);
+    kova_task_slot_meta_t* slot = metadata(task);
     if (!slot) return;
     KovaExecutionMeter* m = slot->meter;
-    if (next == KOVA_RUNNING && slot->deferred) next = KOVA_CLEANUP;
+    if (next == KOVA_RUNNING && atomic_load_explicit(&slot->flags, memory_order_relaxed))
+        next = KOVA_CLEANUP;
+    if (next == KOVA_RUNNING || next == KOVA_CLEANUP || next == KOVA_DROP) {
+        bound_task = task;
+        bound_meter = m;
+    } else if (bound_task == task) {
+        bound_task = 0;
+        bound_meter = NULL;
+    }
     bool wall = waiting(m->phase) || waiting(next);
     bool thread = (m->phase && !waiting(m->phase)) || (next && !waiting(next));
-    uint64_t cpu = thread ? sample(true) : UINT64_MAX;
-    kova_meter_transition(m, next, wall ? sample(false) : UINT64_MAX, cpu);
+    uint64_t cpu = thread ? kova_execution_clock(true) : UINT64_MAX;
+    kova_meter_transition(m, next, wall ? kova_execution_clock(false) : UINT64_MAX, cpu);
     if (next == KOVA_FINISHED) {
-        slot->meter = NULL;
-        atomic_store_explicit(&slot->task, 0, memory_order_release);
+        __atomic_store_n(metadata_link(task), 0, __ATOMIC_RELEASE);
+        free(slot);
     }
 }
 
 // The synchronous caller owns the saved phase on its stack. A nested
 // driver may itself nest, or run an entirely unmetered continuation.
 uint32_t kova_execution_pause(uintptr_t task) {
-    Slot* slot = lookup(task, false);
+    kova_task_slot_meta_t* slot = metadata(task);
     if (!slot) return 0;
     KovaExecutionMeter* m = slot->meter;
     KovaExecutionPhase saved = m->phase;
     if (saved != KOVA_RUNNING && saved != KOVA_CLEANUP && saved != KOVA_DROP) return 0;
-    kova_meter_transition(m, KOVA_PAUSED, 0, sample(true));
+    kova_meter_transition(m, KOVA_PAUSED, 0, kova_execution_clock(true));
+    if (bound_task == task) {
+        bound_task = 0;
+        bound_meter = NULL;
+    }
     return saved;
 }
 
@@ -177,97 +196,73 @@ void kova_execution_free(struct sl_task_view* task) {
 }
 
 static void deferred_cleanup(uintptr_t task, bool entering) {
-    Slot* slot = lookup(task, false);
+    kova_task_slot_meta_t* slot = metadata(task);
     if (!slot) return;
-    slot->deferred = entering;
+    atomic_store_explicit(&slot->flags, entering ? DEFERRED_CLEANUP : 0, memory_order_relaxed);
     KovaExecutionMeter* m = slot->meter;
     // Drop already includes cleanup. Keep its narrower interval intact.
     if (m->phase == (entering ? KOVA_RUNNING : KOVA_CLEANUP))
-        kova_meter_transition(m, entering ? KOVA_CLEANUP : KOVA_RUNNING, 0, sample(true));
+        kova_meter_transition(m, entering ? KOVA_CLEANUP : KOVA_RUNNING, 0, kova_execution_clock(true));
 }
 
-static Slot* current(keel_task_ctx_t* ctx) {
-    return ctx && ctx->sched_task_view ? lookup((uintptr_t)ctx->sched_task_view, false) : NULL;
+void kova_execution_park_begin(void* task) {
+    kova_execution_phase((uintptr_t)task, KOVA_PARKED);
 }
 
-/* Called synchronously by the publishing owner before queue transfer. */
+void kova_execution_ready_begin(void* task) {
+    kova_execution_phase((uintptr_t)task, KOVA_READY);
+}
+
 bool kova_execution_ready_snapshot(uintptr_t task, KovaExecutionFactsViewV1* out) {
-    Slot* slot = lookup(task, false);
-    if (!slot || slot->meter->phase != KOVA_READY) return false;
-    *out = slot->meter->view;
+    kova_task_slot_meta_t* slot = metadata(task);
+    KovaExecutionMeter* m = slot ? slot->meter : NULL;
+    if (!out || !m || m->phase != KOVA_READY) return false;
+    *out = m->view;
     return true;
 }
 
 bool kova_execution_read(KovaExecutionFactsViewV1* out) {
-    Slot* slot = current(keel_sl_current_ctx());
-    if (!slot || !out) return false;
-    *out = slot->meter->view;
+    KovaExecutionMeter* m = kova_execution_meter(keel_sl_current_ctx());
+    if (!m || !out) return false;
+    *out = m->view;
     return true;
 }
 
 bool kova_execution_due(uint64_t cost, uint64_t epoch, uint32_t caps) {
     keel_task_ctx_t* ctx = keel_sl_current_ctx();
-    Slot* slot = current(ctx);
-    if (!slot) return false;
-    if (ctx->cleanup_depth || ctx->park_kind || ctx->ctx_frame.shared_write_lock_depth)
+    KovaExecutionMeter* m = kova_execution_meter(ctx);
+    if (!m) return false;
+    if (ctx->cleanup_depth || ctx->draining_frames || ctx->park_kind ||
+        keel_task_ctx_has_park_cancel(ctx) || ctx->ctx_frame.shared_write_lock_depth)
         caps = 0;
-    return kova_meter_checkpoint(slot->meter, cost, epoch, caps);
+    return kova_meter_checkpoint(m, cost, epoch, caps);
 }
 
-/* M23 calls destroy_fn inside the trampoline, before returning to sl_run.
- * Specialize only that loop for attached tasks. Like keel_sl_trampoline_run,
- * capture the parent before Drop, respect tail calls and pending destroys,
- * and retain the independent hard poll budget. */
-extern int32_t kova_sl_task_step_m23(struct sl_task_view* task);
+static bool before_resume(void* raw, bool safe) {
+    KovaDriveMeter* drive = raw;
+    KovaExecutionMeter* m = drive->meter;
+    if (safe && m->phase == KOVA_RUNNING && m->quantum && !m->view.fuel) return true;
+    if (!drive->ctx->active_frame->resume_fn) return false;
+    kova_meter_checkpoint(m, 1, 0, safe ? KOVA_CAP_POLL | KOVA_CAP_YIELD : 0);
+    return false;
+}
+
+static void drop_enter(void* raw) {
+    KovaDriveMeter* drive = raw;
+    drive->saved = drive->meter->phase;
+    kova_meter_transition(drive->meter, KOVA_DROP, 0, kova_execution_clock(true));
+}
+
+static void drop_leave(void* raw) {
+    KovaDriveMeter* drive = raw;
+    kova_meter_transition(drive->meter, drive->saved, 0, kova_execution_clock(true));
+}
+
+void kova_execution_hooks(KovaDriveMeter* drive, kova_m23_hooks_t* hooks) {
+    *hooks = (kova_m23_hooks_t){drive, before_resume, drop_enter, drop_leave};
+}
 
 int32_t kova_execution_step(struct sl_task_view* task) {
-    Slot* slot = lookup((uintptr_t)task, false);
-    if (!slot) return kova_sl_task_step_m23(task);
-    KovaExecutionMeter* m = slot->meter;
-    keel_task_ctx_t* ctx = keel_sl_current_ctx();
-    if (!ctx->m23_started) {
-        keel_sl_init_fn_t init_fn = ctx->init_fn;
-        void* init_arg = ctx->init_arg;
-        void* init_out = ctx->init_out;
-        ctx->park_cancel_fn = NULL;
-        ctx->park_cancel_arg = NULL;
-        ctx->park_deadline_ns = 0ULL;
-        ctx->m23_started = 1;
-        if (init_fn) {
-            keel_coro_frame_hdr_t* root = init_fn(ctx, init_arg, init_out);
-            if (root) {
-                ctx->active_frame = root;
-                ctx->frame_head = &root->async_hdr;
-            }
-        }
-    }
-    while (ctx->active_frame) {
-        keel_coro_frame_hdr_t* f = ctx->active_frame;
-        bool cancelling = (f->flags & KEEL_CORO_HDR_CANCELLING) != 0;
-        bool safe = !cancelling && !ctx->cleanup_depth && !ctx->ctx_frame.shared_write_lock_depth;
-        if (kova_sl_poll_due(ctx) || (safe && m->quantum && !m->view.fuel)) {
-            ctx->park_kind = KEEL_SL_PARK_YIELD;
-            ctx->park_deadline_ns = 0;
-            return KEEL_POLL_PENDING;
-        }
-        ctx->frame_head = &f->async_hdr;
-        if (!cancelling && f->resume_fn) {
-            kova_meter_checkpoint(m, 1, 0, safe ? KOVA_CAP_POLL | KOVA_CAP_YIELD : 0);
-            int32_t status = f->resume_fn(f, ctx);
-            if (status == KEEL_POLL_PENDING) return status;
-            if (status == KEEL_POLL_TAILCALL) continue;
-        }
-        keel_async_frame_hdr_t* parent = f->async_hdr.parent;
-        if (f->destroy_fn) {
-            kova_meter_transition(m, KOVA_DROP, 0, sample(true));
-            int32_t status = f->destroy_fn(f, ctx);
-            kova_meter_transition(m, slot->deferred ? KOVA_CLEANUP : KOVA_RUNNING, 0, sample(true));
-            if (status == KEEL_POLL_PENDING) return status;
-            if (status == KEEL_POLL_TAILCALL) continue;
-        }
-        ctx->frame_head = parent;
-        ctx->active_frame = parent ? (keel_coro_frame_hdr_t*)((char*)parent -
-            offsetof(keel_coro_frame_hdr_t, async_hdr)) : NULL;
-    }
-    return KEEL_POLL_READY;
+    /* PAL owns the scheduled initializer and passes its actual ctx to run. */
+    return kova_sl_task_step_m23(task);
 }

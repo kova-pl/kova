@@ -1,6 +1,8 @@
 #pragma once
 
 #include "rt_sched_policy.h"
+#include "rt_sched_fair.h"
+#include "rt_completion.h"
 #include "carrier_heartbeat.h"
 #include "kova/runtime/rt_internal.h"
 #include "kova/runtime/rt_keel_abi.h"
@@ -46,7 +48,14 @@ typedef struct ready_task {
     obs_slot_t* obs_slot;
     uint64_t request_tag;
     keel_obs_entity_snap_t progress;
+    /* Native ready records own their admission. Stackless tasks carry this
+     * state in scheduler-owned sidecars, outside the task allocation. */
+    kova_resource_group_t* group;
+    kova_resource_ticket_t resource_ticket;
 } ready_task_t;
+KOVA_RT_LAYOUT(ready_task_t, 256, 8);
+KOVA_RT_OFFSET(ready_task_t, group, 200);
+KOVA_RT_OFFSET(ready_task_t, resource_ticket, 208);
 
 enum { READY_TASK_CACHE_CAPACITY = 64 };
 
@@ -155,6 +164,74 @@ enum {
 };
 
 typedef struct kova_tw_entry kova_tw_entry_t;
+
+/* Timer side tables leave the intrusive wheel entry unchanged. */
+typedef struct {
+    uint64_t deadline_ns;
+    uint64_t sequence;
+    kova_tw_entry_t *entry;
+} kova_precise_item_t;
+KOVA_RT_LAYOUT(kova_precise_item_t, 24, 8);
+KOVA_RT_OFFSET(kova_precise_item_t, deadline_ns, 0);
+KOVA_RT_OFFSET(kova_precise_item_t, sequence, 8);
+KOVA_RT_OFFSET(kova_precise_item_t, entry, 16);
+
+typedef struct {
+    KOVA_RT_CACHELINE kova_precise_item_t *items;
+    uint32_t count;
+    uint32_t capacity;
+    uint64_t sequence;
+    KOVA_RT_ATOMIC(uint64_t) next_ns;
+    uint64_t rejected;
+    uint64_t promoted;
+    uint64_t late_promotions;
+} kova_precise_queue_t;
+KOVA_RT_LAYOUT(kova_precise_queue_t, 64, 64);
+KOVA_RT_OFFSET(kova_precise_queue_t, items, 0);
+KOVA_RT_OFFSET(kova_precise_queue_t, count, 8);
+KOVA_RT_OFFSET(kova_precise_queue_t, capacity, 12);
+KOVA_RT_OFFSET(kova_precise_queue_t, sequence, 16);
+KOVA_RT_OFFSET(kova_precise_queue_t, next_ns, 24);
+KOVA_RT_OFFSET(kova_precise_queue_t, rejected, 32);
+KOVA_RT_OFFSET(kova_precise_queue_t, promoted, 40);
+KOVA_RT_OFFSET(kova_precise_queue_t, late_promotions, 48);
+
+typedef struct {
+    uint32_t heap_index;
+    uint16_t owner_worker;
+    uint8_t location;
+    uint8_t flags;
+    uint64_t raw_deadline_ns;
+    uint64_t timer_generation;
+} kova_precise_meta_t;
+KOVA_RT_LAYOUT(kova_precise_meta_t, 24, 8);
+KOVA_RT_OFFSET(kova_precise_meta_t, heap_index, 0);
+KOVA_RT_OFFSET(kova_precise_meta_t, owner_worker, 4);
+KOVA_RT_OFFSET(kova_precise_meta_t, location, 6);
+KOVA_RT_OFFSET(kova_precise_meta_t, flags, 7);
+KOVA_RT_OFFSET(kova_precise_meta_t, raw_deadline_ns, 8);
+KOVA_RT_OFFSET(kova_precise_meta_t, timer_generation, 16);
+
+typedef struct kova_tpc_group kova_tpc_group_t;
+uint64_t kova_sl_local_next_deadline(void *handle);
+
+uint64_t kova_vthread_next_deadline(int64_t manager);
+
+bool kova_sl_local_bind_wake(
+    void *handle,
+    void (*wake)(void *),
+    void *owner);
+
+void kova_sl_local_unbind_wake(void *handle);
+
+int32_t kova_tpc_send_lane(
+    kova_tpc_group_t *group,
+    uint32_t shard,
+    uint32_t lane,
+    keel_coro_fn_t run,
+    keel_coro_fn_t discard,
+    void *payload);
+
 typedef void (*kova_tw_cb_t)(kova_tw_entry_t* entry, void* arg);
 typedef void (*kova_tw_batch_cb_t)(kova_tw_entry_t** entries, size_t count);
 
@@ -172,6 +249,7 @@ struct kova_tw_entry {
     uint8_t in_overflow;
     uint8_t in_wheel;
 };
+KOVA_RT_OFFSET(kova_tw_entry_t, overflow_node, 0);
 
 typedef struct {
     kova_tw_entry_t* head;
@@ -216,7 +294,7 @@ typedef struct {
     uint64_t poll_epochs;
 } kova_ws_batch_metrics_t;
 
-typedef struct {
+typedef struct ws_worker {
     ready_sched_t* sched;
     size_t index;
     keel_os_thread_t thread;
@@ -263,8 +341,29 @@ typedef struct {
     keel_sched_idle_t* idle;
     kova_timer_wheel_t* timer_wheel;
     keel_sched_obs_worker_t obs;
+    /* The physical worker owns all three ages, including while native
+     * injection is temporarily ineligible. */
+    uint8_t ingress_cursor;
+    uint8_t injection_age;
+    uint8_t stealable_mail_age;
+    uint8_t pinned_mail_age;
+    bool deque_due;
+    uint64_t last_ingress_service_ns;
+    kova_completion_inbox_t completion_inbox;
+    kova_precise_queue_t precise;
 } ws_worker_t;
-_Static_assert(_Alignof(ws_worker_t) == 64, "worker array alignment");
+/* The OS lock in obs is pointer-sized on Windows. Anchor the extension
+ * after obs so its offsets account for the platform's lock alignment. */
+#define KOVA_INGRESS_OFFSET (offsetof(ws_worker_t, obs) + sizeof(keel_sched_obs_worker_t))
+KOVA_RT_OFFSET(ws_worker_t, ingress_cursor, KOVA_INGRESS_OFFSET);
+KOVA_RT_OFFSET(ws_worker_t, injection_age, KOVA_INGRESS_OFFSET + 1);
+KOVA_RT_OFFSET(ws_worker_t, stealable_mail_age, KOVA_INGRESS_OFFSET + 2);
+KOVA_RT_OFFSET(ws_worker_t, pinned_mail_age, KOVA_INGRESS_OFFSET + 3);
+KOVA_RT_OFFSET(ws_worker_t, last_ingress_service_ns, KOVA_INGRESS_OFFSET + 8);
+KOVA_RT_OFFSET(ws_worker_t, completion_inbox, (KOVA_INGRESS_OFFSET + 16 + 63) & ~(size_t)63);
+#undef KOVA_INGRESS_OFFSET
+KOVA_RT_OFFSET(ws_worker_t, precise, offsetof(ws_worker_t, completion_inbox) + 128);
+KOVA_RT_LAYOUT(ws_worker_t, offsetof(ws_worker_t, precise) + 64, 64);
 
 struct ready_sched {
     admission_t admission;

@@ -3,10 +3,10 @@
 package rt.io.reactor_local
 
 import rt.io.reactor_native.{shard_at, kova_core_os_thread_id, finish_driver}
-import rt.io.poll.{PollStorage, poll_storage, poll_batch, poll_ready, poll_event,
+import rt.io.poll.{PollStorage, poll_storage, windows_poll, expire_local, poll_ready, poll_event,
     POLL_EVENT_BATCH, POLL_INTERRUPTED}
 import rt.io.watch.{ReactorWait, Shard, nil, at, put, SHARD_DRIVING, SHARD_STOPPING,
-    SHARD_CANCELED, INFINITE, WSAPOLL, IO_OK, dispatch_ready, expire,
+    SHARD_CANCELED, INFINITE, WSAPOLL, IO_OK, dispatch_ready,
     keel_monotonic_now_ns, wake_waiters, kova_pal_poll_signal}
 import rt.sync.os_mutex.{keel_os_mutex_lock, keel_os_mutex_unlock}
 
@@ -47,23 +47,62 @@ fn dispatch_local_ready(shard: *mut Shard, ready: i32, storage: *mut PollStorage
     }
 }
 
+// Producers prepend under the shard gate. Reverse only the new prefix
+// and append it behind the previous FIFO. complete has detached each
+// wait from its watch, so the FIFO head can keep its tail in watch_prev.
+// Keep the whole suffix reachable via wake_next for finish_driver.
+fn take_cancellations(shard: *mut Shard, batch: *mut *mut ReactorWait) {
+    unsafe {
+        let mut head = (*shard).canceled
+        if builtin.addr(head) == 0 { return }
+        let mut tail = head
+        let mut incoming = nil[ReactorWait]()
+        while builtin.addr(head) != 0 && builtin.addr((*head).watch_prev) == 0 {
+            let next = (*head).wake_next
+            (*head).wake_next = incoming
+            incoming = head
+            head = next
+        }
+        if builtin.addr(head) == 0 {
+            head = incoming
+        } else {
+            let old_tail = (*head).watch_prev
+            (*head).watch_prev = nil[ReactorWait]()
+            if builtin.addr(incoming) == 0 { tail = old_tail }
+            else { (*old_tail).wake_next = incoming }
+        }
+        let mut last = head
+        let mut count = 1
+        while count < 32 && builtin.addr((*last).wake_next) != 0 {
+            last = (*last).wake_next
+            count += 1
+        }
+        let rest = (*last).wake_next
+        if builtin.addr(rest) != 0 { (*rest).watch_prev = tail }
+        put[*mut ReactorWait](builtin.addr(shard) + SHARD_CANCELED, rest)
+        (*last).wake_next = *batch
+        *batch = head
+    }
+}
+
 // kqueue/epoll polls one bounded batch and appends unique ready waiters
 // directly to the shard-local ready chain. A watch that reports read and
 // write readiness in the same batch is delivered once with the merged mask.
 fn local_batch(shard: *mut Shard, limit_ns: u64, batch: *mut *mut ReactorWait,
                storage: *mut PollStorage) -> bool {
     unsafe {
-        *batch = (*shard).canceled
-        put[*mut ReactorWait](builtin.addr(shard) + SHARD_CANCELED, nil[ReactorWait]())
+        take_cancellations(shard, batch)
+        expire_local(shard, batch)
         let now = keel_monotonic_now_ns()
-        expire(shard, now, batch)
         let first = (*shard).timers
-        let delay = if builtin.addr(first) != 0 { (*first).deadline - now } else { INFINITE }
-        let interval: u64 = if builtin.addr(*batch) != 0 { 0 } else if delay < limit_ns { delay } else { limit_ns }
+        let delay: u64 = if builtin.addr(first) == 0 { INFINITE }
+            else if (*first).deadline <= now { 0 } else { (*first).deadline - now }
+        let interval: u64 = if builtin.addr(*batch) != 0 || builtin.addr((*shard).drain_head) != 0 { 0 } else if delay < limit_ns { delay } else { limit_ns }
+        if (*shard).kind == WSAPOLL { return windows_poll(shard, interval, batch, true) }
         let ready = poll_ready(shard, interval, storage)
         if ready == POLL_INTERRUPTED { return true }
         if ready < 0 { return false }
-        expire(shard, keel_monotonic_now_ns(), batch)
+        expire_local(shard, batch)
         dispatch_local_ready(shard, ready, storage, batch)
         return true
     }
@@ -90,11 +129,7 @@ fn local_turn(reactor: usize, limit_ns: u64) -> bool {
         let gate = (*shard).gate
         let batch = builtin.stack_addr(wakes)
         keel_os_mutex_lock(gate)
-        let ok = if (*shard).kind == WSAPOLL {
-            poll_batch(shard, limit_ns, batch, builtin.stack_addr(storage))
-        } else {
-            local_batch(shard, limit_ns, batch, builtin.stack_addr(storage))
-        }
+        let ok = local_batch(shard, limit_ns, batch, builtin.stack_addr(storage))
         if !ok { put[bool](builtin.addr(shard) + SHARD_STOPPING, true) }
         keel_os_mutex_unlock(gate)
         wake_waiters(*batch)

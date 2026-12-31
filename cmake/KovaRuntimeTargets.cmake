@@ -315,6 +315,7 @@ add_library(kova_rt_sys_objects OBJECT
     runtime/native/rt_stackless_pal.c
     runtime/native/rt_stackless_core.c
     runtime/native/rt_stackless_park.c
+    runtime/native/rt_execution_facts.c
     runtime/native/rt_heartbeat.c
     runtime/native/rt_carrier.c
     runtime/native/rt_obs_log_pal.c
@@ -354,6 +355,23 @@ add_library(kova_rt_sys_objects OBJECT
     ${_keel_wasm_crypto_sources}
     runtime/native/rt_debug.c
 )
+# The shared and sanitizer builds snapshot this source list. Discover only
+# required providers before either snapshot, and keep Android in sync.
+set(_rt053_s2 run_budget)
+set(_rt053_s3 resource resource_ledger task_sidecar reclaim)
+set(_rt053_s4 sched_credit)
+set(_rt053_s5 sched_fair completion_inbox)
+set(_rt053_s6 completion completion_pool)
+set(_rt053_s7 sched_precise)
+set(_rt053_s8 latency)
+foreach(provider IN LISTS _rt053_s2 _rt053_s3 _rt053_s4 _rt053_s5 _rt053_s6 _rt053_s7 _rt053_s8)
+    target_sources(kova_rt_sys_objects PRIVATE "runtime/native/rt_${provider}.c")
+    list(APPEND _rt053_providers "${provider}")
+endforeach()
+if(KOVA_RT053_TEST_HOOKS)
+    target_compile_definitions(kova_rt_sys_objects PRIVATE KOVA_RT_TEST_HOOKS=1)
+endif()
+
 # Each VT provider replaces its own defaults. Track exact filenames so a
 # newly added provider triggers reconfiguration without picking up scratch C.
 foreach(provider IN ITEMS mail idle tpc policy sysmon)

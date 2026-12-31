@@ -4,6 +4,7 @@
 #include "kova/runtime/rt_conc.h"
 #include "kova/runtime/rt_io.h"
 #include "../../runtime/native/rt_sched_sync_internal.h"
+#include "../../runtime/native/rt_sched_internal.h"
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -16,28 +17,39 @@ _Static_assert(_Alignof(RuntimePressureVector) == 64, "pressure vector alignment
 
 typedef struct {
     atomic_bool started, release;
-    unsigned normal, cleanup;
+    unsigned normal, cleanup, expected_cleanup;
+    uint64_t last_service;
 } backlog_t;
 
 static void hold_worker(void* arg) {
     backlog_t* b = arg;
+    b->last_service = kova_sched_active_worker()->last_ingress_service_ns;
     atomic_store(&b->started, true);
     while (!atomic_load(&b->release)) keel_wait_spin_yield();
 }
 
-static void normal(void* arg) { ++((backlog_t*)arg)->normal; }
+/* Cleanup can be displaced only by a mandatory ingress turn. Check the
+ * scheduler timestamps so a slow callback cannot mask an early dispatch. */
+static void normal(void* arg) {
+    backlog_t* b = arg;
+    if (b->cleanup < b->expected_cleanup) {
+        uint64_t service = kova_sched_active_worker()->last_ingress_service_ns;
+        CHECK(service - b->last_service >= 20000);
+        b->last_service = service;
+    }
+    ++b->normal;
+}
 
 static void cleanup(void* arg) {
     backlog_t* b = arg;
     CHECK(keel_vthread_worker_index() == 0); /* No inline fallback. */
-    CHECK(!b->normal);
     // Yield can now run the next callback to completion.
     ++b->cleanup;
 }
 
 /* Measure latency in dispatches, independent of host timer resolution. */
 static void test_backlog(unsigned depth) {
-    backlog_t b = {0};
+    backlog_t b = {.expected_cleanup = 3};
     keel_ws_sched_t* ws = keel_ws_sched_create(1, depth + 1);
     CHECK(ws);
     CHECK(keel_ws_sched_spawn(ws, hold_worker, &b) == KEEL_SPAWN_OK);
@@ -73,13 +85,15 @@ static void await_handoff(void* arg) {
     handoff_t* h = arg;
     CHECK(keel_completion_wait(&h->wake, NULL, 0) == KEEL_WAIT_OK);
     keel_coro_yield();
-    normal(&h->backlog);
+    ++h->backlog.normal; /* Resuming a yield is not another queue dispatch. */
 }
 
 static void fill_deque(void* arg) {
     handoff_t* h = arg;
     for (unsigned i = 0; i < 30; ++i)
         CHECK(keel_ws_sched_spawn(h->ws, normal, &h->backlog) == KEEL_SPAWN_OK);
+    h->backlog.expected_cleanup = 1;
+    h->backlog.last_service = kova_sched_active_worker()->last_ingress_service_ns;
     keel_completion_signal(&h->wake);
     keel_ws_sched_run_cleanup(h->ws, KEEL_CLEANUP_CANCEL_PROPAGATION, cleanup, &h->backlog);
 }

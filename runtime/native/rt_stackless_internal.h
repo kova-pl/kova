@@ -7,6 +7,7 @@
 #include "kova/runtime/rt_internal.h"
 #include "kova/runtime/rt_obs_stub.h"
 #include "rt_causal_internal.h"
+#include "rt053_hooks.h"
 #include "rt_task_local_internal.h"
 #include "task_envelope.h"
 
@@ -499,6 +500,67 @@ _Static_assert(offsetof(keel_sl_task_layout_t, cancel_inflight) == 244, "Stackle
 _Static_assert(offsetof(keel_sl_task_layout_t, mail_next) == 248, "StacklessTask.mail_next @ +248");
 _Static_assert(offsetof(keel_sl_task_layout_t, bytes) == 256, "StacklessTask.bytes @ +256");
 
+/* Publication transfers ownership. A delayed wake owns a delivery reference. */
+typedef enum {
+    KOVA_READY_SPAWN,
+    KOVA_READY_YIELD,
+    KOVA_READY_NOTIFY,
+    KOVA_READY_CLEANUP
+} kova_ready_reason_t;
+
+void kova_sl_publish_claimed(
+    void *sched,
+    void *task,
+    uint64_t generation,
+    kova_ready_reason_t reason);
+
+void kova_execution_park_begin(void *task);
+void kova_execution_ready_begin(void *task);
+
+bool kova_sl_delivery_retain(void *task, uint64_t gen);
+void kova_sl_delivery_release(void *task, uint64_t gen);
+
+void kova_sl_registration(void *task, bool enter);
+bool kova_sl_channel_pending(keel_task_ctx_t *ctx);
+int32_t kova_sl_channel_arm_atomic(
+    void *task,
+    int64_t channel,
+    int64_t argument,
+    bool send,
+    int32_t *immediate_status);
+
+/* Hooks borrow opaque for this drive only. A null table selects the
+ * unmetered path. Drop callbacks bracket each destroy invocation. */
+typedef enum {
+    KOVA_M23_RUN = 0,
+    KOVA_M23_CANCEL = 1
+} kova_m23_mode_t;
+
+typedef struct {
+    void *opaque;
+    bool (*before_resume)(void *opaque, bool can_yield);
+    void (*drop_enter)(void *opaque);
+    void (*drop_leave)(void *opaque);
+} kova_m23_hooks_t;
+KOVA_RT_LAYOUT(kova_m23_hooks_t, 32, 8);
+KOVA_RT_OFFSET(kova_m23_hooks_t, opaque, 0);
+KOVA_RT_OFFSET(kova_m23_hooks_t, before_resume, 8);
+KOVA_RT_OFFSET(kova_m23_hooks_t, drop_enter, 16);
+KOVA_RT_OFFSET(kova_m23_hooks_t, drop_leave, 24);
+
+int32_t kova_sl_task_step_m23(struct sl_task_view *task);
+int32_t kova_execution_step(struct sl_task_view *task);
+
+int32_t kova_sl_m23_drive(
+    keel_task_ctx_t *ctx,
+    kova_m23_mode_t mode,
+    const kova_m23_hooks_t *hooks);
+
+_Static_assert(sizeof(((sl_waitop_frame_t *)0)->state) == 440, "wait scratch ABI");
+_Static_assert(_Alignof(keel_sl_task_layout_t) == 8, "task prefix alignment");
+_Static_assert(offsetof(keel_sl_task_layout_t, reserved_prefix) == 0, "task prefix");
+_Static_assert(offsetof(keel_sl_task_layout_t, bytes) + 768 == 1024, "task allocation");
+
 uint32_t kova_sl_task_begin_wait_gen(keel_task_ctx_t* ctx);
 void kova_sl_task_invalidate_wait_gen(keel_task_ctx_t* ctx, uint32_t expected_gen);
 uint32_t kova_sl_task_wait_gen(struct sl_task_view* view);
@@ -577,6 +639,21 @@ enum {
     KOVA_WAIT_MODE_LEGACY = 0u,
     KOVA_WAIT_MODE_ATOMIC = 1u,
 };
+
+_Static_assert(sizeof(_Atomic uint64_t) == 8, "control word width");
+_Static_assert((KOVA_TC_PHASE_MASK | KOVA_TC_CANCEL_REQ | KOVA_TC_INFLIGHT_MASK |
+                (KOVA_TC_GEN_MASK << KOVA_TC_GEN_SHIFT)) == UINT64_MAX, "control word bits");
+
+static inline bool
+tc_cas(_Atomic uint64_t *word,
+       uint64_t *old,
+       uint64_t next)
+{
+    return atomic_compare_exchange_weak_explicit(
+        word, old, next,
+        memory_order_acq_rel,
+        memory_order_acquire);
+}
 
 static inline uint32_t kova_tc_phase(uint64_t w) { return (uint32_t)(w & KOVA_TC_PHASE_MASK); }
 static inline bool kova_tc_cancel_req(uint64_t w) { return (w & KOVA_TC_CANCEL_REQ) != 0ULL; }

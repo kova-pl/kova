@@ -49,6 +49,8 @@ extern "C" fn kova_wait_op_lock(op: usize)
 extern "C" fn kova_wait_op_unlock(op: usize)
 extern "C" fn kova_wait_op_trap(initializing: bool)
 extern "C" fn kova_sl_ctx_waker(ctx: usize) -> Wake
+extern "C" fn kova_channel_completion_observe(wake: Wake) -> u64
+extern "C" fn kova_channel_completion_claim(wake: Wake, status: i32, value: usize, observed: u64)
 extern "C" fn kova_sl_ctx_wait_drain(ctx: usize)
 
 fn get[T](address: usize) -> T {
@@ -158,13 +160,16 @@ pub fn claim_decision(outcome: i32) -> i32 {
 fn claim_locked(op: usize, outcome: i32, arm: usize, result: usize) -> Wake {
     let terminal = claim_decision(outcome)
     if terminal == 0 { return Wake { target: 0, ops: 0 } }
+    let wake = get[Wake](op + WAKER)
+    let observed = unsafe { kova_channel_completion_observe(wake) }
     if unsafe { keel_wait_core_settle(op + CORE, 0, get[u64](op + TOKEN), 0, terminal) } == 0 {
         return Wake { target: 0, ops: 0 }
     }
+    // Only the winner transfers timing and outcome under the operation gate.
+    unsafe { kova_channel_completion_claim(wake, outcome, result, observed) }
     put[usize](op + ARM, arm)
     put[usize](op + RESULT, result)
     if terminal == COMPLETED { put[i32](op + OUTCOME, outcome) }
-    let wake = get[Wake](op + WAKER)
     unsafe { keel_waker_retain(wake) }
     return wake
 }
@@ -180,11 +185,11 @@ fn wait_arm_stackless(op: usize, ctx: usize) -> bool {
 
 @export("keel_wait_op_finish_stackless")
 fn wait_finish_stackless(op: usize, timed_out: bool, canceled: bool) -> i32 {
-    unsafe { kova_wait_op_lock(op) }
     if canceled || timed_out {
-        let terminal = claim_decision(if canceled { WAIT_CANCELED } else { WAIT_TIMED_OUT })
-        let _settled = unsafe { keel_wait_core_settle(op + CORE, 0, get[u64](op + TOKEN), 0, terminal) }
+        let status = if canceled { WAIT_CANCELED } else { WAIT_TIMED_OUT }
+        let _won = try_complete(op, status, NO_ARM, 0)
     }
+    unsafe { kova_wait_op_lock(op) }
     let outcome = wait_outcome(op)
     unsafe { kova_wait_op_unlock(op) }
     return outcome

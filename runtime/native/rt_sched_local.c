@@ -1,4 +1,6 @@
-#include "rt_sched_internal.h"
+#include "rt_sched_tpc.h"
+#include "rt_run_budget.h"
+#include <stdlib.h>
 
 void keel_sim_chaos_checkpoint(unsigned points) {
     ready_task_t* task = kova_sched_current_ready_task();
@@ -128,4 +130,148 @@ bool keel_local_sched_wait_idle(keel_local_sched_t* manager, uint64_t deadline_n
 
 int32_t kova_local_sched_step(keel_local_sched_t* manager) {
     return local_drive(manager, 0, true);
+}
+
+extern void* kova_sl_sched_reg_acquire(uintptr_t handle, void** view);
+extern void kova_sl_sched_reg_release(void* slot);
+extern uint64_t kova_timer_next_absolute(keel_deadline_queue_t*);
+extern int32_t kova_sl_local_step(void*);
+extern kova_run_budget_t* kova_run_enter(kova_run_budget_t*, void*, kova_run_lease_t*, KovaExecutionMeter*);
+extern uint64_t kova_run_leave(kova_run_budget_t*, kova_run_budget_t*);
+
+uint64_t kova_local_next_deadline(keel_local_sched_t* local) {
+    if (!local) return UINT64_MAX;
+    ready_sched_t* sched = &local->ready;
+    if (atomic_load(&sched->injection.has_tasks) || atomic_load(&sched->cleanup.has_tasks)) return 0;
+    uint64_t next = keel_local_sched_next_deadline_ns(local);
+    return next ? next : UINT64_MAX;
+}
+
+static void* local_view(void* handle, keel_sl_sched_layout_t** out) {
+    void* view = NULL;
+    void* slot = kova_sl_sched_reg_acquire((uintptr_t)handle, &view);
+    if (!slot) return NULL;
+    *out = view;
+    if ((*out)->local) return slot;
+    kova_sl_sched_reg_release(slot);
+    return NULL;
+}
+
+uint64_t kova_sl_local_next_deadline(void* handle) {
+    keel_sl_sched_layout_t* s;
+    void* slot = local_view(handle, &s);
+    if (!slot) return UINT64_MAX;
+    keel_os_mutex_t* gate = (void*)(uintptr_t)s->gate;
+    keel_os_mutex_lock(gate);
+    uint64_t next = s->ready_head ? 0 : kova_timer_next_absolute((void*)(uintptr_t)s->timers);
+    keel_os_mutex_unlock(gate);
+    kova_sl_sched_reg_release(slot);
+    return next;
+}
+
+// The FIFO has one consumer. Producers may append during the step but
+// cannot displace its head. A due timer may consume the step instead.
+int32_t kova_sl_local_step_until(void* handle, uint64_t end, bool cleanup_only) {
+    if (!handle) return 0;
+    if (end == UINT64_MAX && !cleanup_only) return kova_sl_local_step(handle);
+    keel_sl_sched_layout_t* s;
+    void* slot = local_view(handle, &s);
+    if (!slot) return -1;
+    keel_os_mutex_t* gate = (void*)(uintptr_t)s->gate;
+    keel_os_mutex_lock(gate);
+    keel_sl_task_layout_t* task = (void*)(uintptr_t)s->ready_head;
+    uint64_t next = kova_timer_next_absolute((void*)(uintptr_t)s->timers);
+    bool cleanup = task && atomic_load(&task->run.destroying);
+    keel_os_mutex_unlock(gate);
+    uint64_t now = keel_monotonic_now_ns();
+    int32_t result = 0;
+    if (now < end && (next <= now || (task && (!cleanup_only || cleanup)))) {
+        if (task) {
+            kova_run_lease_t slice = {.reserved_cpu_ns = UINT64_MAX, .dispatch_limit_ns = end - now};
+            kova_run_budget_t budget;
+            kova_run_budget_t* previous = kova_run_enter(&budget, task, &slice, NULL);
+            budget.wall_end_ns = end;
+            if (keel_monotonic_now_ns() < end) result = kova_sl_local_step(handle);
+            kova_run_leave(&budget, previous);
+        } else result = kova_sl_local_step(handle);
+    }
+    kova_sl_sched_reg_release(slot);
+    return result;
+}
+
+// The stackless gate serializes every detach (including channel wakes)
+// and timer change. Its radix queue remains stable for the registry lease.
+// Forward only a notification. The owner rechecks ready state under the
+// same gate after registering its reactor wait.
+typedef struct local_endpoint {
+    void *handle, *lease, *timers, *owner;
+    void (*wake)(void*);
+    atomic_uint refs;
+    struct local_endpoint* next;
+} local_endpoint_t;
+
+static keel_lightlock_t bindings_gate = KEEL_LIGHTLOCK_INIT;
+static local_endpoint_t* bindings;
+static atomic_uint binding_count;
+
+bool kova_sl_local_bind_wake(void* handle, void (*wake)(void*), void* owner) {
+    if (!handle || !wake) return false;
+    keel_sl_sched_layout_t* s;
+    void* lease = local_view(handle, &s);
+    if (!lease) return false;
+    local_endpoint_t* ep = calloc(1, sizeof(*ep));
+    if (!ep) {
+        kova_sl_sched_reg_release(lease);
+        return false;
+    }
+    ep->handle = handle;
+    ep->lease = lease;
+    ep->timers = (void*)(uintptr_t)s->timers;
+    ep->owner = owner;
+    ep->wake = wake;
+    atomic_init(&ep->refs, 0);
+    keel_lightlock_lock(&bindings_gate);
+    for (local_endpoint_t* p = bindings; p; p = p->next) {
+        if (p->handle != handle) continue;
+        keel_lightlock_unlock(&bindings_gate);
+        kova_sl_sched_reg_release(lease);
+        free(ep);
+        return false;
+    }
+    ep->next = bindings;
+    bindings = ep;
+    atomic_fetch_add(&binding_count, 1);
+    keel_lightlock_unlock(&bindings_gate);
+    return true;
+}
+
+static void forward_change(void* key, bool timer) {
+    if (!atomic_load(&binding_count)) return;
+    keel_lightlock_lock(&bindings_gate);
+    local_endpoint_t* ep = bindings;
+    while (ep && (timer ? ep->timers : ep->handle) != key) ep = ep->next;
+    if (ep) atomic_fetch_add(&ep->refs, 1);
+    keel_lightlock_unlock(&bindings_gate);
+    if (!ep) return;
+    ep->wake(ep->owner);
+    atomic_fetch_sub(&ep->refs, 1);
+}
+
+void kova_sl_local_timer_changed(void* timers) { forward_change(timers, true); }
+void kova_sl_local_submitted(void* handle) { forward_change(handle, false); }
+
+void kova_sl_local_unbind_wake(void* handle) {
+    keel_lightlock_lock(&bindings_gate);
+    local_endpoint_t** link = &bindings;
+    while (*link && (*link)->handle != handle) link = &(*link)->next;
+    local_endpoint_t* ep = *link;
+    if (ep) {
+        *link = ep->next;
+        atomic_fetch_sub(&binding_count, 1);
+    }
+    keel_lightlock_unlock(&bindings_gate);
+    if (!ep) return;
+    while (atomic_load(&ep->refs)) keel_wait_spin_yield();
+    kova_sl_sched_reg_release(ep->lease);
+    free(ep);
 }

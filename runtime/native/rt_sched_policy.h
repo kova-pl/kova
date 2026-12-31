@@ -8,6 +8,9 @@
  * Capabilities describe the last checkpoint and confer no authority. */
 const KovaExecutionFactsViewV1* kova_sched_policy_facts(void);
 
+struct keel_sl_task_layout;
+void kova_sched_edf_retire(struct keel_sl_task_layout* task);
+
 #define KEEL_SCHED_POLICY_ABI_VERSION 1u
 
 /* Borrowed, immutable snapshots valid only for the duration of the callback.

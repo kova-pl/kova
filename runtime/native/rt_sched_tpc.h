@@ -78,3 +78,23 @@ uint64_t kova_tpc_scope_admitted(kova_tpc_scope_t scope);
 uint64_t kova_tpc_scope_rejected(kova_tpc_scope_t scope);
 uint64_t kova_tpc_scope_completed(kova_tpc_scope_t scope);
 bool kova_tpc_scope_is_closed(kova_tpc_scope_t scope);
+
+int64_t kova_vthread_pump_until(int64_t manager, int64_t limit, uint64_t deadline_ns);
+uint64_t kova_local_next_deadline(keel_local_sched_t* local);
+int32_t kova_sl_local_step_until(void* handle, uint64_t deadline_ns, bool cleanup_only);
+#ifdef KOVA_RT_TEST_HOOKS
+void kova_tpc_set_clock(uint64_t (*clock)(void));
+#endif
+
+enum {
+    KOVA_TPC_CONTROL, KOVA_TPC_COMPLETION, KOVA_TPC_NORMAL,
+    KOVA_TPC_BACKGROUND, KOVA_TPC_LANES
+};
+void* kova_vthread_local_stackless(int64_t manager);
+// Wake callbacks run under the scheduler gate on timer changes. They
+// must only signal, never allocate, reenter the scheduler or unbind.
+void kova_sl_local_timer_changed(void* timers);
+void kova_sl_local_submitted(void* handle);
+#ifdef KOVA_RT_TEST_HOOKS
+void kova_tpc_on_reserve(void (*hook)(uint32_t));
+#endif

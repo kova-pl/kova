@@ -1,4 +1,5 @@
 #include "rt_sched_sysmon.h"
+#include "rt_sched_credit.h"
 
 #include <stdlib.h>
 
@@ -24,7 +25,8 @@ static uint64_t sample(kova_carrier_progress_t* p, uint64_t now, bool* marked) {
 
 static bool pending(ws_worker_t* worker) {
     ready_sched_t* sched = worker->sched;
-    return atomic_load(&sched->injection.has_tasks) || atomic_load(&sched->cleanup.has_tasks) ||
+    return kova_credit_pending(worker) ||
+           atomic_load(&sched->injection.has_tasks) || atomic_load(&sched->cleanup.has_tasks) ||
            atomic_load(&worker->run_next) || atomic_load(&worker->has_mail[KEEL_MAIL_STEALABLE]) ||
            kova_sched_deque_depth((uintptr_t)&worker->deque) || kova_sched_edf_pending(worker);
 }

@@ -126,6 +126,10 @@ fn minimum_in(bucket: *mut TimerBucket) -> u64 {
     }
 }
 
+@no_alloc
+@no_suspend
+extern "C" fn kova_sl_local_timer_changed(queue: usize)
+
 @export("kova_timer_insert")
 @no_alloc
 @no_suspend
@@ -133,6 +137,7 @@ fn timer_insert(queue_ptr: *mut void, node: *mut TimerNode, deadline: u64) {
     let queue = builtin.addr(queue_ptr)
     let anchor = unsafe { ptr_load[u64](builtin.lossy_to[i64](queue), ANCHOR_CELL) }
     append(queue, bucket_index(anchor, deadline), builtin.addr(node), deadline)
+    unsafe { kova_sl_local_timer_changed(queue) }
 }
 
 @export("kova_timer_remove")
@@ -141,6 +146,9 @@ fn timer_insert(queue_ptr: *mut void, node: *mut TimerNode, deadline: u64) {
 fn timer_remove(queue_ptr: *mut void, node: *mut TimerNode) -> bool {
     let queue = builtin.addr(queue_ptr)
     let target = unsafe { *node }
+    // A gated local wake detaches the registration even when a channel
+    // has no timeout. Signal before returning the gate to the consumer.
+    unsafe { kova_sl_local_timer_changed(queue) }
     if target.queue != queue { return false }
     let anchor = unsafe { ptr_load[u64](builtin.lossy_to[i64](queue), ANCHOR_CELL) }
     unlink(queue, bucket_index(anchor, target.deadline), node)
@@ -189,4 +197,14 @@ fn timer_pop(queue_ptr: *mut void, now: u64) -> usize {
     }
     unlink(queue, 0, node_at(node))
     return node
+}
+
+// Scheduler sleep calculations use an absolute, infinite empty deadline.
+// Preserve the legacy zero sentinel for callers of kova_timer_next.
+@export("kova_timer_next_absolute")
+@no_alloc
+@no_suspend
+fn timer_next_absolute(queue_ptr: *mut void) -> u64 {
+    let next = timer_next(queue_ptr)
+    return if next == 0 { 0xFFFFFFFFFFFFFFFF } else { next }
 }

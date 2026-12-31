@@ -18,8 +18,10 @@ import rt.io.watch.{put, park_io,
 
     ReactorWait, Shard, Timer, Watch, CloseWait, Wake,
     IO_OK, IO_CLOSED, IO_CANCELED, IO_WOULD_BLOCK, IO_OTHER, KQUEUE, WSAPOLL, INFINITE,
-    add_timer, admit, at, complete, fail_all_watches, fail_watch, fd_closing,
-    find_fd, finish_closes, has_timer, nil, refresh, rehash, remove_timer, signal,
+    add_timer, admit, at, complete, fail_all_watches, fail_watch, service_drain, fd_closing,
+    find_fd, finish_closes, has_timer, nil, refresh, rehash, remove_timer, signal, unlink_wait,
+    completion_retain, owned_drop, kova_completion_publish_io, kova_completion_detach,
+    kova_completion_read, kova_cancel_detach_owned,
     timer_free, wait_init, wake_waiters, abort, keel_cancel_is_canceled,
     keel_cancel_subscribe, keel_cancel_unsubscribe,
     keel_coro_arm_waker, keel_coro_disarm_waker, keel_coro_park_with_waker,
@@ -126,7 +128,16 @@ pub fn finish_driver(shard: *mut Shard, batch: *mut *mut ReactorWait) {
         let gate = (*shard).gate
         *batch = (*shard).canceled
         put[*mut ReactorWait](builtin.addr(shard) + SHARD_CANCELED, nil[ReactorWait]())
-        fail_all_watches(shard, batch)
+        fail_all_watches(shard)
+        while builtin.addr((*shard).drain_head) != 0 {
+            (*shard).drained = false
+            service_drain(shard, batch)
+            keel_os_mutex_unlock(gate)
+            wake_waiters(*batch)
+            keel_os_mutex_lock(gate)
+            *batch = (*shard).canceled
+            (*shard).canceled = nil[ReactorWait]()
+        }
         while builtin.addr((*shard).timers) != 0 { complete((*shard).timers, IO_CLOSED, batch) }
         if (*shard).kind == WSAPOLL {
             finish_closes(shard)
@@ -139,6 +150,7 @@ pub fn finish_driver(shard: *mut Shard, batch: *mut *mut ReactorWait) {
 
 fn dispose_backend(shard: *mut Shard) {
     unsafe {
+        free((*shard).heap)
         kova_pal_poll_close(at[i64](builtin.addr(shard)))
         if (*shard).kind == WSAPOLL {
             keel_os_cond_destroy((*shard).close_done)
@@ -285,7 +297,7 @@ fn cancel_wait(address: usize) {
         let watch = (*wait).watch
         if builtin.addr(watch) != 0 || has_timer(wait) {
             complete(wait, IO_CANCELED, batch)
-            if builtin.addr(watch) != 0 { refresh(shard, watch, batch) }
+            if builtin.addr(watch) != 0 { refresh(shard, watch) }
             signal(shard)
         }
         keel_os_mutex_unlock(gate)
@@ -435,7 +447,7 @@ fn run_wait(wait: *mut ReactorWait, fd: i64, cancel: usize) -> i32 {
             if (*shard).kind == WSAPOLL && fd_closing(shard, fd) { complete(wait, IO_CLOSED, batch) }
             else { admit(shard, fd, wait, batch) }
         } else {
-            add_timer(shard, wait)
+            if !add_timer(shard, wait) { complete(wait, IO_OTHER, batch) }
         }
         let pending = builtin.addr((*wait).watch) != 0 || has_timer(wait)
         if ((*shard).kind == WSAPOLL && pending) || builtin.addr(wait) == builtin.addr((*shard).timers) {
@@ -529,33 +541,17 @@ fn cancel_timer(address: usize) {
     }
 }
 
-fn arm_timer(shard: *mut Shard, deadline: u64, status: i32, cb: usize, ctx: usize) -> *mut Timer {
+fn arm_timer(shard: *mut Shard, deadline: u64, status: i32, cb: usize, ctx: usize, c: usize) -> *mut Timer {
     unsafe {
-        // Keep the native mutex and condition in the timer's allocation.
-        let gate_offset = (builtin.size_of[Timer]() as usize + 15) & ~15
-        let done_offset = gate_offset + ((keel_os_mutex_size() + 15) & ~15)
-        let address = calloc(1, done_offset + keel_os_cond_size())
-        let timer = at[Timer](address)
-        if address == 0 { return timer }
-        let gate = at[void](address + gate_offset)
-        if keel_os_mutex_init(gate) {
-            let done = at[void](address + done_offset)
-            if keel_os_cond_init(done) {
-                put[*mut void](address + TIMER_GATE, gate)
-                put[*mut void](address + TIMER_CALLBACK_DONE, done)
-                put[ReactorWait](address + TIMER_WAIT, wait_init(shard, deadline, 0, status))
-                put[usize](address + REACTOR_WAIT_CALLBACK, cb)
-                put[usize](address + REACTOR_WAIT_CONTEXT, ctx)
-                put[usize](address + REACTOR_WAIT_TIMER, address)
-                let wait = at[ReactorWait](address)
-                add_timer(shard, wait)
-                if builtin.addr(wait) == builtin.addr((*shard).timers) { signal(shard) }
-                return timer
-            }
-            keel_os_mutex_destroy(gate)
+        let timer = alloc_async_handle(shard, deadline, 0, status, cb, ctx, c)
+        if builtin.addr(timer) == 0 { return timer }
+        let wait = at[ReactorWait](builtin.addr(timer))
+        if !add_timer(shard, wait) {
+            timer_free(timer)
+            return nil[Timer]()
         }
-        free(address)
-        return nil[Timer]()
+        if builtin.addr(wait) == builtin.addr((*shard).timers) { signal(shard) }
+        return timer
     }
 }
 
@@ -563,12 +559,33 @@ pub fn reactor_sleep_async(reactor: usize, ns: u64, cancel: usize, cb: usize,
                            ctx: usize, out: usize) -> i32 {
     if out == 0 { return IO_OTHER }
     unsafe { put[usize](out, 0) }
-    if !accessible(reactor) || cb == 0 { return IO_OTHER }
+    return arm_sleep(reactor, ns, cancel, cb, ctx, 0, out, 0)
+}
+
+// The stackless owner reads the selected raw deadline after arm returns.
+// Keep it independent of driver callback timing and timer handle lifetime.
+@export("kova_reactor_sleep_timed")
+pub fn sleep_timed(reactor: usize, ns: u64, cancel: usize, cb: usize,
+                   ctx: usize, out: usize, raw: usize) -> i32 {
+    put[usize](out, 0)
+    return arm_sleep(reactor, ns, cancel, cb, ctx, 0, out, raw)
+}
+
+@export("kova_reactor_sleep_completion")
+pub fn sleep_completion(reactor: usize, ns: u64, cancel: usize, c: usize, out: usize) -> i32 {
+    if out == 0 { return IO_OTHER }
+    put[usize](out, 0)
+    return arm_sleep(reactor, ns, cancel, 0, 0, c, out, 0)
+}
+
+fn arm_sleep(reactor: usize, ns: u64, cancel: usize, cb: usize, ctx: usize, c: usize, out: usize, raw: usize) -> i32 {
+    if !accessible(reactor) || (cb == 0 && c == 0) { return IO_OTHER }
     let deadline = relative_deadline(ns)
     unsafe {
         let cancel_deadline = kova_pal_cancel_deadline(cancel)
         let earlier = cancel_deadline > 0 && (cancel_deadline as u64) < deadline
         let until = if earlier { cancel_deadline as u64 } else { deadline }
+        if raw != 0 { put[u64](raw, until) }
         let shard = shard_for_timer(reactor)
         let gate = (*shard).gate
         keel_os_mutex_lock(gate)
@@ -578,11 +595,13 @@ pub fn reactor_sleep_async(reactor: usize, ns: u64, cancel: usize, cb: usize,
         else if earlier && until <= keel_monotonic_now_ns() { status = IO_WOULD_BLOCK }
         else if ns == 0 { status = IO_OK }
         else {
-            let timer = arm_timer(shard, until, if earlier { IO_WOULD_BLOCK } else { IO_OK }, cb, ctx)
+            let timer = arm_timer(shard, until, if earlier { IO_WOULD_BLOCK } else { IO_OK }, cb, ctx, c)
             if builtin.addr(timer) != 0 {
+                if c != 0 { completion_retain(c) }
                 retain_owner(timer, shard)
                 keel_os_mutex_unlock(gate)
-                if cancel != 0 {
+                if c != 0 { owned_subscribe(timer, cancel) }
+                else if cancel != 0 {
                     publish_subscription(timer, keel_cancel_subscribe(cancel, cancel_timer, builtin.addr(timer)))
                 }
                 put[usize](out, builtin.addr(timer))
@@ -597,6 +616,7 @@ pub fn reactor_sleep_async(reactor: usize, ns: u64, cancel: usize, cb: usize,
 pub fn reactor_timer_poll(address: usize, result: usize) -> bool {
     let timer = at[Timer](address)
     unsafe {
+        if (*timer).completion != 0 { return kova_completion_read((*timer).completion, result, 0) }
         let gate = (*timer).gate
         keel_os_mutex_lock(gate)
         let ready = builtin.addr((*timer).wait.shard) == 0
@@ -607,36 +627,7 @@ pub fn reactor_timer_poll(address: usize, result: usize) -> bool {
 }
 
 pub fn reactor_timer_release(address: usize) {
-    if address == 0 { return }
-    let timer = at[Timer](address)
-    let wait = at[ReactorWait](address)
-    unsafe {
-        keel_cancel_unsubscribe(take_subscription(timer))
-        let gate = (*timer).gate
-        keel_os_mutex_lock(gate)
-        while (*timer).callback_in_flight {
-            let _ = keel_os_cond_wait((*timer).callback_done, gate, 0)
-        }
-        let owner = (*timer).owner
-        put[*mut Shard](builtin.addr(timer) + TIMER_OWNER, nil[Shard]())
-        let shard = (*wait).shard
-        if builtin.addr(shard) != 0 {
-            let shard_gate = (*shard).gate
-            keel_os_mutex_lock(shard_gate)
-            if has_timer(wait) {
-                remove_timer(wait)
-                put[*mut Shard](builtin.addr(wait) + REACTOR_WAIT_SHARD, nil[Shard]())
-                signal(shard)
-            }
-            keel_os_mutex_unlock(shard_gate)
-        }
-        // An already unlinked timer belongs to the driver until publication.
-        put[usize](builtin.addr(wait) + REACTOR_WAIT_CALLBACK, 0)
-        let detached = builtin.addr((*wait).shard) == 0
-        keel_os_mutex_unlock(gate)
-        if detached { timer_free(timer) }
-        release_owner(owner)
-    }
+    reactor_wait_fd_release(address)
 }
 
 fn cancel_fd_wait(address: usize) {
@@ -654,7 +645,7 @@ fn cancel_fd_wait(address: usize) {
                 let mut wakes = (*shard).canceled
                 let batch = builtin.stack_addr(wakes)
                 complete(wait, IO_CANCELED, batch)
-                if builtin.addr(watch) != 0 { refresh(shard, watch, batch) }
+                if builtin.addr(watch) != 0 { refresh(shard, watch) }
                 put[*mut ReactorWait](builtin.addr(shard) + SHARD_CANCELED, *batch)
                 signal(shard)
             }
@@ -664,19 +655,74 @@ fn cancel_fd_wait(address: usize) {
     }
 }
 
-fn alloc_async_handle(shard: *mut Shard, deadline: u64, events: u32, status: i32, cb: usize, ctx: usize) -> *mut Timer {
+// Caller, detached wake batch and optional cancellation arm have separate
+// registration references. Only the owner of the intrusive links can move
+// the producer reference to a batch or settle it during withdrawal.
+fn owned_subscribe(timer: *mut Timer, cancel: usize) {
+    if cancel == 0 { return }
+    unsafe {
+        let address = builtin.addr(timer)
+        let _old = kova_atomic_fetch_add_usize_relaxed(address + builtin.offset_of[Timer](refs) as usize, 1)
+        let subscription = keel_cancel_subscribe(cancel, cancel_fd_wait, address)
+        if subscription == 0 { owned_drop(address) }
+        else { publish_subscription(timer, subscription) }
+    }
+}
+
+fn owned_release(timer: *mut Timer) {
+    unsafe {
+        let address = builtin.addr(timer)
+        let c = (*timer).completion
+        let wait = at[ReactorWait](address)
+        let subscription = take_subscription(timer)
+        if subscription != 0 {
+            let _state = kova_cancel_detach_owned(subscription, owned_drop, address)
+        }
+        let gate = (*timer).gate
+        keel_os_mutex_lock(gate)
+        let shard = (*wait).shard
+        let mut removed = false
+        if builtin.addr(shard) != 0 {
+            let shard_gate = (*shard).gate
+            keel_os_mutex_lock(shard_gate)
+            let watch = (*wait).watch
+            if builtin.addr(watch) != 0 || has_timer(wait) {
+                remove_timer(wait)
+                unlink_wait(wait)
+                if builtin.addr(watch) != 0 { refresh(shard, watch) }
+                (*wait).shard = nil[Shard]()
+                (*timer).owner = nil[Shard]()
+                removed = true
+                signal(shard)
+            }
+            keel_os_mutex_unlock(shard_gate)
+        }
+        keel_os_mutex_unlock(gate)
+        kova_completion_detach(c)
+        if removed {
+            release_owner(shard)
+            kova_completion_publish_io(c, IO_CANCELED, 0, 5)
+            owned_drop(address)
+        }
+        owned_drop(address)
+    }
+}
+
+fn alloc_async_handle(shard: *mut Shard, deadline: u64, events: u32, status: i32, cb: usize, ctx: usize, c: usize) -> *mut Timer {
     unsafe {
         let gate_offset = (builtin.size_of[Timer]() as usize + 15) & ~15
         let done_offset = gate_offset + ((keel_os_mutex_size() + 15) & ~15)
-        let address = calloc(1, done_offset + keel_os_cond_size())
+        let address = calloc(1, if c == 0 { done_offset + keel_os_cond_size() } else { done_offset })
         let timer = at[Timer](address)
         if address == 0 { return timer }
         let gate = at[void](address + gate_offset)
         if keel_os_mutex_init(gate) {
             let done = at[void](address + done_offset)
-            if keel_os_cond_init(done) {
+            if c != 0 || keel_os_cond_init(done) {
+                (*timer).completion = c
+                (*timer).refs = 2
                 put[*mut void](address + TIMER_GATE, gate)
-                put[*mut void](address + TIMER_CALLBACK_DONE, done)
+                if c == 0 { put[*mut void](address + TIMER_CALLBACK_DONE, done) }
                 put[ReactorWait](address + TIMER_WAIT, wait_init(shard, deadline, events, status))
                 put[usize](address + REACTOR_WAIT_CALLBACK, cb)
                 put[usize](address + REACTOR_WAIT_CONTEXT, ctx)
@@ -717,7 +763,20 @@ pub fn reactor_wait_fd_async(reactor: usize, fd: i64, events: u32, cancel: usize
                              cb: usize, ctx: usize, out: usize) -> i32 {
     if out == 0 { return IO_OTHER }
     unsafe { put[usize](out, 0) }
-    if !accessible(reactor) || cb == 0 || events == 0 || (events & ~3) != 0 { return IO_OTHER }
+    return arm_fd(reactor, fd, events, cancel, deadline, cb, ctx, 0, out)
+}
+
+@export("kova_reactor_wait_fd_completion")
+pub fn wait_fd_completion(reactor: usize, fd: i64, events: u32, cancel: usize,
+                          deadline: u64, c: usize, out: usize) -> i32 {
+    if out == 0 { return IO_OTHER }
+    put[usize](out, 0)
+    return arm_fd(reactor, fd, events, cancel, deadline, 0, 0, c, out)
+}
+
+fn arm_fd(reactor: usize, fd: i64, events: u32, cancel: usize, deadline: u64,
+          cb: usize, ctx: usize, c: usize, out: usize) -> i32 {
+    if !accessible(reactor) || (cb == 0 && c == 0) || events == 0 || (events & ~3) != 0 { return IO_OTHER }
     if !valid_fd(reactor, fd) { return IO_CLOSED }
     unsafe {
         let cancel_deadline = kova_pal_cancel_deadline(cancel)
@@ -736,19 +795,21 @@ pub fn reactor_wait_fd_async(reactor: usize, fd: i64, events: u32, cancel: usize
         } else if until != 0 && until <= keel_monotonic_now_ns() {
             status = IO_WOULD_BLOCK
         } else {
-            let handle = alloc_async_handle(shard, until, events, IO_WOULD_BLOCK, cb, ctx)
+            let handle = alloc_async_handle(shard, until, events, IO_WOULD_BLOCK, cb, ctx, c)
             if builtin.addr(handle) != 0 {
                 let wait = at[ReactorWait](builtin.addr(handle))
                 admit(shard, fd, wait, batch)
                 let pending = builtin.addr((*wait).watch) != 0 || has_timer(wait)
                 if pending {
+                    if c != 0 { completion_retain(c) }
                     retain_owner(handle, shard)
                     if ((*shard).kind == WSAPOLL) || builtin.addr(wait) == builtin.addr((*shard).timers) {
                         signal(shard)
                     }
                     keel_os_mutex_unlock(gate)
                     wake_waiters(*batch)
-                    if cancel != 0 {
+                    if c != 0 { owned_subscribe(handle, cancel) }
+                    else if cancel != 0 {
                         publish_subscription(handle,
                             keel_cancel_subscribe(cancel, cancel_fd_wait, builtin.addr(handle)))
                     }
@@ -775,7 +836,13 @@ pub fn reactor_wait_fd_poll(address: usize, result: usize) -> bool {
 pub fn reactor_wait_fd_release(address: usize) {
     if address == 0 { return }
     let timer = at[Timer](address)
-    let wait = at[ReactorWait](address)
+    if unsafe { (*timer).completion != 0 } { owned_release(timer) }
+    else { borrowed_release(timer) }
+}
+
+// External callback contexts remain borrowed through callback return.
+fn borrowed_release(timer: *mut Timer) {
+    let wait = at[ReactorWait](builtin.addr(timer))
     unsafe {
         keel_cancel_unsubscribe(take_subscription(timer))
         let gate = (*timer).gate
@@ -786,8 +853,6 @@ pub fn reactor_wait_fd_release(address: usize) {
         let owner = (*timer).owner
         put[*mut Shard](builtin.addr(timer) + TIMER_OWNER, nil[Shard]())
         let shard = (*wait).shard
-        let mut wakes = nil[ReactorWait]()
-        let batch = builtin.stack_addr(wakes)
         if builtin.addr(shard) != 0 {
             let shard_gate = (*shard).gate
             keel_os_mutex_lock(shard_gate)
@@ -796,19 +861,8 @@ pub fn reactor_wait_fd_release(address: usize) {
             if active {
                 if has_timer(wait) { remove_timer(wait) }
                 if builtin.addr(watch) != 0 {
-                    let mut cursor = (*watch).waiters
-                    let mut previous = nil[ReactorWait]()
-                    while builtin.addr(cursor) != builtin.addr(wait) {
-                        previous = cursor
-                        cursor = (*cursor).watch_next
-                    }
-                    if builtin.addr(previous) != 0 {
-                        put[*mut ReactorWait](builtin.addr(previous) + REACTOR_WAIT_WATCH_NEXT, (*wait).watch_next)
-                    } else {
-                        put[*mut ReactorWait](builtin.addr(watch) + WATCH_WAITERS, (*wait).watch_next)
-                    }
-                    put[*mut Watch](builtin.addr(wait) + REACTOR_WAIT_WATCH, nil[Watch]())
-                    refresh(shard, watch, batch)
+                    unlink_wait(wait)
+                    refresh(shard, watch)
                 }
                 put[*mut Shard](builtin.addr(wait) + REACTOR_WAIT_SHARD, nil[Shard]())
                 signal(shard)
@@ -818,7 +872,6 @@ pub fn reactor_wait_fd_release(address: usize) {
         put[usize](builtin.addr(wait) + REACTOR_WAIT_CALLBACK, 0)
         let detached = builtin.addr((*wait).shard) == 0
         keel_os_mutex_unlock(gate)
-        wake_waiters(*batch)
         if detached { timer_free(timer) }
         release_owner(owner)
     }
@@ -881,24 +934,11 @@ fn retire_other_watches(closing: *mut Shard, fd: i64) {
             if builtin.addr(owner) == 0 { return }
             let gate = (*owner).gate
             let watch = find_fd(owner, fd)
-            let mut wakes = nil[ReactorWait]()
-            let batch = builtin.stack_addr(wakes)
-            // Deliver stack wakers directly. Queue callbacks for the owner
-            // just like cancellation, including a concurrent final drain.
-            let mut queued = (*owner).canceled
-            let deferred = builtin.stack_addr(queued)
-            while builtin.addr((*watch).waiters) != 0 {
-                let wait = (*watch).waiters
-                let callback = (*wait).timer != 0 || (*wait).callback != 0
-                complete(wait, IO_CLOSED, if callback { deferred } else { batch })
-            }
-            put[*mut ReactorWait](builtin.addr(owner) + SHARD_CANCELED, *deferred)
-            fail_watch(owner, watch, IO_CLOSED, batch)
+            fail_watch(owner, watch, IO_CLOSED)
             if (*owner).kind == WSAPOLL && (*owner).driver_alive && (*owner).polling {
                 let _ = retire_snapshot(owner, fd, true)
             } else { signal(owner) }
             keel_os_mutex_unlock(gate)
-            wake_waiters(*batch)
         }
     }
 }
@@ -908,8 +948,8 @@ pub fn reactor_close_fd(reactor: usize, fd: i64) -> i32 {
     let shard = shard_for(reactor, fd)
     retire_other_watches(shard, fd)
     let mut wakes = nil[ReactorWait]()
-    let batch = unsafe { builtin.stack_addr(wakes) }
     unsafe {
+        let batch = builtin.stack_addr(wakes)
         let gate = (*shard).gate
         keel_os_mutex_lock(gate)
         let windows = (*shard).kind == WSAPOLL
@@ -922,7 +962,13 @@ pub fn reactor_close_fd(reactor: usize, fd: i64) -> i32 {
             // close removes installed kqueue filters. Drop pending additions
             // and retire the generation before releasing the fd to the OS.
             if (*shard).kind == KQUEUE { put[u32](builtin.addr(watch) + WATCH_INSTALLED, 0) }
-            fail_watch(shard, watch, IO_CLOSED, batch)
+            fail_watch(shard, watch, IO_CLOSED)
+            // A shared reactor can deliver the first close slice on this
+            // thread. Local and remote callbacks stay on the owner driver.
+            if (*shard).owner == 0 && builtin.addr((*shard).drain_head) == builtin.addr(watch) {
+                (*shard).drained = false
+                service_drain(shard, batch)
+            }
         }
         let mut rc: i32 = 0
         // A readiness callback runs on the driver after its snapshot retires.
