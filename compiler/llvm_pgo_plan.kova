@@ -8,7 +8,9 @@ import stage1.storage.map.{DomainMap}
 import stage1.pir.cbpir_pgo.{CbpirPgoSite, PgoCatalog}
 import stage1.pir.cbpir_pgo_hash.{Frame}
 import stage1.pir.cbpir_pgo_plan.{CbpirPgoPlan, PgoEvidence, cbpir_pgo_layout}
-import stage1.pgo.kpgo_codec_v2.{put, checked_sum}
+fn put(out: Frame, n: i64, width: i64) {
+    out.number(builtin.bitcast[u64](n), width)
+}
 
 pub struct LlvmPgoPlan {
     pub mode: u32,
@@ -25,6 +27,7 @@ pub struct PgoImage {
     pub path: String,
     pub catalog: String,
     pub summary: String,
+    pub relocations: String = "",
 }
 
 fn row(out: Frame, id: u32, site: CbpirPgoSite, aux: i64, size: i64) {
@@ -83,8 +86,10 @@ pub fn llvm_pgo_shard(image: PgoImage, cat: PgoCatalog, plan: CbpirPgoPlan,
     put(out, image.caches, 8)
     put(out, path.len(), 8)
     put(out, catalog.len(), 8)
-    put(out, image.summary.len() / 8, 8)
+    put(out, image.summary.len() / 8, 4)
+    put(out, if entry { image.relocations.len() / 40 } else { 0 }, 4)
     out.raw(image.summary)
+    if entry { out.raw(image.relocations) }
     let targets = DomainMap[String, u32].new()
     defer targets.drop()
     for f in cat.functions { let _ = targets.insert(f.sym_hash, f.id) }
@@ -166,7 +171,8 @@ pub fn llvm_profile_summary(plans: DomainVec[CbpirPgoPlan], mode: u32, expected:
                 let n = plan.counts.index_get(e.first + j)
                 if e.site.kind != 1 && n > internal { internal = n }
                 if e.site.kind == 1 && n > peak { peak = n }
-                total = checked_sum(total, n)?
+                if n > 18446744073709551615 - total { return Err("kpgo: summary overflow") }
+                total += n
                 counts.push(n)
             }
         }

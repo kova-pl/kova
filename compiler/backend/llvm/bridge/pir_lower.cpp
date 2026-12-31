@@ -3,6 +3,7 @@
 
 #include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/SCCIterator.h>
+#include <llvm/ADT/StringExtras.h>
 #include <llvm/Analysis/CaptureTracking.h>
 #include <llvm/IR/Attributes.h>
 #include <llvm/IR/BasicBlock.h>
@@ -46,11 +47,20 @@ bool PirLowerer::read_profile() {
     profile_.resize((p.plan_size + 7) / 8);
     std::memcpy(profile_.data(), p.plan_bytes, p.plan_size);
     auto* h = profile_.data();
+    const auto roots = h[4] >> 32, summaryWords = h[4] & UINT32_MAX;
+    if (roots && (p.mode != 1 || h[3] < 160)) return false;
     if (h[0] > (1u << 26) || h[1] > (1u << 23) || h[2] > 4096 || h[3] > p.plan_size ||
-        h[2] + h[3] > p.plan_size - 40 || (h[4] && h[4] != 34)) return false;
+        h[2] + h[3] > p.plan_size - 40 || (summaryWords && summaryWords != 34)) return false;
     size_t bytes = p.plan_size - h[2] - h[3], end = bytes / 8;
-    if (bytes % 8 || 5 + h[4] > end || (p.mode == 1 && h[4])) return false;
-    if (h[4]) {
+    const size_t rows = 5 + summaryWords + 5 * roots;
+    if (bytes % 8 || rows > end || (p.mode == 1 && summaryWords)) return false;
+    for (size_t i = 5; roots && i < rows; i += 5) {
+        auto name = "kpgo_offset_" + llvm::toHex(llvm::StringRef(reinterpret_cast<char*>(h+i), 32), true);
+        if (h[i+4] >= h[0] || mod_.getNamedValue(name)) return false;
+        new llvm::GlobalVariable(mod_, builder_.getInt32Ty(), true, llvm::GlobalValue::ExternalLinkage,
+                                 builder_.getInt32(h[i+4]), name);
+    }
+    if (summaryWords) {
         auto kind = p.mode == 2 ? llvm::ProfileSummary::PSK_Instr : llvm::ProfileSummary::PSK_Sample;
         std::vector<llvm::ProfileSummaryEntry> detail;
         auto* a = h + 5;
@@ -61,14 +71,14 @@ bool PirLowerer::read_profile() {
         llvm::ProfileSummary summary(kind, detail, a[0], a[1], a[2], a[3], a[4], a[5], a[6] != 0);
         mod_.setProfileSummary(summary.getMD(ctx_), kind);
     }
-    for (size_t i = 5 + h[4]; i < end;) {
+    for (size_t i = rows; i < end;) {
         auto* r = h + i;
         if (end - i < 5 || r[4] > end - i - 5 || r[0] >= view_.func_count) return false;
         auto pod = view_.funcs[r[0]].pod_index;
         auto kind = r[2] & 255, n = r[4];
         if (pod >= view_.pod_count || (kind == 1 ? r[1] != CBPIR_NONE : r[1] >= view_.pods[pod].insts_len) ||
             kind < 1 || kind > 6 || r[2] > 518 || !n || n > 65536 ||
-            (kind == 1 && n != 1) || (kind == 2 && n != 2) || (kind == 3 && n < 2)) return false;
+            (kind == 1 && n != 1) || (kind == 2 && n != 2) || (kind == 3 && n < 2) || (kind == 5 && n != 3)) return false;
         if (p.mode == 1) {
             if (r[3] >= (kind == 4 ? h[1] : h[0]) || (kind != 4 && n > h[0] - r[3])) return false;
             for (size_t j = 0; j < n; ++j) if (kind != 1 && r[5 + j] >= n) return false;
@@ -143,19 +153,28 @@ void PirLowerer::profile_start() {
                                            llvm::GlobalValue::InternalLinkage, "kpgo.cmp", mod_);
         llvm::IRBuilder<> c(llvm::BasicBlock::Create(ctx_, "entry", cmp));
         auto load = [&](unsigned i) { return c.CreateLoad(c.getInt64Ty(), cmp->getArg(i)); };
-        c.CreateRet(c.CreateSelect(c.CreateICmpULT(load(0), load(1)), c.getInt32(-1), c.getInt32(1)));
+        auto *x = load(0), *y = load(1);
+        c.CreateRet(c.CreateSub(c.CreateZExt(c.CreateICmpUGT(x, y), c.getInt32Ty()), c.CreateZExt(c.CreateICmpULT(x, y), c.getInt32Ty())));
         auto* size = b.getInt64Ty();
         b.CreateCall(get_runtime_fn("qsort", b.getVoidTy(), {ptr, size, size, ptr}), {dict, b.getInt64(symbols.size()), b.getInt64(16), cmp});
+    }
+    if (h[4] >> 32) {
+        auto* provider = llvm::Function::Create(llvm::FunctionType::get(b.getPtrTy(), false),
+            llvm::GlobalValue::ExternalLinkage, "kpgo_linked_catalog", mod_);
+        auto* digest = b.CreateGlobalString({s + h[2] + 80, 32});
+        llvm::IRBuilder<>(llvm::BasicBlock::Create(ctx_, "entry", provider)).CreateRet(digest);
+        b.CreateCall(get_runtime_fn("kpgo_require_catalog", b.getVoidTy(), {b.getPtrTy()}), {digest});
     }
     llvm::Value* path = b.CreateGlobalString(h[2] ? llvm::StringRef(s, h[2]) : "default.kpgo");
     auto* cfg = llvm::ConstantStruct::getAnon({llvm::cast<llvm::Constant>(path),
         b.CreateGlobalString({s + h[2], h[3]}), b.getInt32(h[3]), b.getInt32(64), b.getInt32(h[0]),
         b.getInt32(h[1]), dict, b.getInt32(symbols.size()),
-        b.getInt32(0), b.getInt32(0), b.getInt8(1)});
+        b.getInt32(0), b.getInt32(0), b.getInt8(!h[4])});
     auto* global = new llvm::GlobalVariable(mod_, cfg->getType(), true, llvm::GlobalValue::PrivateLinkage, cfg);
     llvm::Value* config = global;
     if (!h[2]) {
-        auto* value = b.CreateCall(get_runtime_fn("getenv", b.getPtrTy(), {b.getPtrTy()}), {b.CreateGlobalString("KOVA_PGO_OUT")});
+        auto* value = b.CreateCall(mod_.getOrInsertFunction("getenv", b.getPtrTy(), b.getPtrTy()),
+                                   {b.CreateGlobalString("KOVA_PGO_OUT")});
         config = b.CreateAlloca(cfg->getType());
         b.CreateStore(b.CreateInsertValue(cfg, b.CreateSelect(b.CreateIsNull(value), path, value), {0}), config);
     }

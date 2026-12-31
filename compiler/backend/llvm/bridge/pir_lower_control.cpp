@@ -937,6 +937,8 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
         auto* head_bb = llvm::BasicBlock::Create(ctx_, "while.head." + std::to_string(fctx.tmp_counter++), fctx.fn);
         auto* body_bb = llvm::BasicBlock::Create(ctx_, "while.body." + std::to_string(fctx.tmp_counter++), fctx.fn);
         auto* exit_bb = llvm::BasicBlock::Create(ctx_, "while.end." + std::to_string(fctx.tmp_counter++), fctx.fn);
+        auto* loop = site(fctx, inst_local, 5 | (1 << 8));
+        if (loop && fctx.counters) increment(fctx, builder_, builder_.getInt64(loop[0] + 0));
         builder_.CreateBr(head_bb);
 
         builder_.SetInsertPoint(head_bb);
@@ -950,6 +952,7 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
 
         fctx.loops.push_back({head_bb, exit_bb, fctx.cleanups.size(), nullptr, CBPIR_NONE});
         builder_.SetInsertPoint(body_bb);
+        if (loop && fctx.counters) increment(fctx, builder_, builder_.getInt64(loop[0] + 1));
         if (targs[1].tag == CBPIR_XTAG_BLOCK) {
             if (!lower_structured_block(fctx, targs[1].payload, nullptr, err)) return false;
         }
@@ -957,6 +960,7 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
         fctx.loops.pop_back();
 
         builder_.SetInsertPoint(exit_bb);
+        if (loop && fctx.counters) increment(fctx, builder_, builder_.getInt64(loop[0] + 2));
         out = {};
         return true;
     }
@@ -1033,6 +1037,8 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
         auto* body_bb = llvm::BasicBlock::Create(ctx_, "for.body." + std::to_string(fctx.tmp_counter++), fctx.fn);
         auto* step_bb = llvm::BasicBlock::Create(ctx_, "for.step." + std::to_string(fctx.tmp_counter++), fctx.fn);
         auto* exit_bb = llvm::BasicBlock::Create(ctx_, "for.end." + std::to_string(fctx.tmp_counter++), fctx.fn);
+        auto* loop = site(fctx, inst_local, 5 | (1 << 8));
+        if (loop && fctx.counters) increment(fctx, builder_, builder_.getInt64(loop[0] + 0));
         builder_.CreateBr(head_bb);
 
         builder_.SetInsertPoint(head_bb);
@@ -1049,6 +1055,7 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
         fctx.locals.push_back({bind_sym, bind_tid, slot, 8u});
         fctx.loops.push_back({step_bb, exit_bb, fctx.cleanups.size(), nullptr, CBPIR_NONE});
         builder_.SetInsertPoint(body_bb);
+        if (loop && fctx.counters) increment(fctx, builder_, builder_.getInt64(loop[0] + 1));
         if (body_blk != CBPIR_NONE) {
             if (!lower_structured_block(fctx, body_blk, nullptr, err)) return false;
         }
@@ -1069,6 +1076,7 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
         emit_finite_backedge(head_bb);
 
         builder_.SetInsertPoint(exit_bb);
+        if (loop && fctx.counters) increment(fctx, builder_, builder_.getInt64(loop[0] + 2));
         out = {};
         return true;
     }
