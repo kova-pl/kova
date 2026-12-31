@@ -852,6 +852,22 @@ uint64_t keel_task_deadline_ns(void) {
     return cancel && cancel->deadline_ns > 0 ? (uint64_t)cancel->deadline_ns : 0;
 }
 
+keel_cancel_state_t* keel_task_stackless_cancel(void) {
+    keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
+    if (!sl_ctx || sl_ctx->cancel_shield_depth || sl_ctx->cleanup_depth) return NULL;
+    return keel_task_ctx_task_cancel(sl_ctx);
+}
+
+keel_cancel_state_t* keel_task_stackless_cancel_retain(void) {
+    keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
+    if (!sl_ctx || sl_ctx->cancel_shield_depth || sl_ctx->cleanup_depth) return NULL;
+    return keel_task_ctx_task_cancel_retain(sl_ctx);
+}
+
+void keel_task_stackless_cancel_release(keel_cancel_state_t* state) {
+    keel_task_ctx_task_cancel_release(state);
+}
+
 keel_cancel_state_t* keel_task_io_cancel(void) {
     static keel_cancel_state_t cleanup_cancel = {.shielded = true, .deadline_ns = 0};
     keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
@@ -859,7 +875,13 @@ keel_cancel_state_t* keel_task_io_cancel(void) {
         if (sl_ctx->cancel_shield_depth) return keel_task_ctx_shield_cancel(sl_ctx);
         if (sl_ctx->cleanup_depth) return &cleanup_cancel;
         keel_cancel_state_t* inherited = keel_current_frame()->cancel_state;
-        return inherited ? inherited : keel_task_ctx_task_cancel(sl_ctx);
+        if (!inherited) return keel_task_ctx_task_cancel(sl_ctx);
+        /* Observe single-task cancel_current() immediately even when an
+         * uncanceled parent token is active on the current frame. */
+        if (atomic_load_explicit(&sl_ctx->canceled, memory_order_acquire) != 0) {
+            return keel_task_ctx_task_cancel(sl_ctx);
+        }
+        return inherited;
     }
     keel_exec_rec_t* rec = bound_rec;
     if (rec && rec->cancel_shield_depth) return &rec->shield_cancel;

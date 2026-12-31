@@ -279,22 +279,69 @@ void kova_sl_inline_frame_record(bool hit, bool is_free) {
     }
 }
 
+static keel_lightlock_t g_cold_cancel_locks[16];
+
+static inline keel_lightlock_t* sl_cold_cancel_lock(const keel_task_ctx_t* ctx) {
+    const uintptr_t key = (uintptr_t)ctx;
+    return &g_cold_cancel_locks[((key >> 6) ^ (key >> 14)) & 15u];
+}
+
+static keel_sl_task_cancel_box_t* sl_cancel_box_retain(keel_sl_task_cancel_box_t* box) {
+    if (!box) return NULL;
+    atomic_fetch_add_explicit(&box->refs, 1u, memory_order_relaxed);
+    return box;
+}
+
+static void sl_cancel_box_release(keel_sl_task_cancel_box_t* box) {
+    if (!box) return;
+    if (atomic_fetch_sub_explicit(&box->refs, 1u, memory_order_acq_rel) == 1u) {
+        free(box);
+    }
+}
+
+static void sl_notify_cancel_box(keel_sl_task_cancel_box_t* box) {
+    if (!box) return;
+    /* Fast path only: box is retained by the caller across keel_cancel_notify_task,
+     * which deduplicates under registry.gate. Store notified=1 AFTER propagation
+     * completes so any caller observing notified==1 sees the registry bit set. */
+    if (atomic_load_explicit(&box->notified, memory_order_acquire) != 0u) return;
+    keel_cancel_notify_task(NULL, &box->state);
+    atomic_store_explicit(&box->notified, 1u, memory_order_release);
+}
+
+keel_cancel_state_t* keel_task_ctx_task_cancel_retain(keel_task_ctx_t* ctx) {
+    keel_task_cold_t* cold = keel_task_ctx_cold(ctx);
+    if (!cold || !cold->task_cancel_box) return NULL;
+    return &sl_cancel_box_retain(cold->task_cancel_box)->state;
+}
+
+void keel_task_ctx_task_cancel_release(keel_cancel_state_t* state) {
+    if (!state) return;
+    sl_cancel_box_release((keel_sl_task_cancel_box_t*)state);
+}
+
 static void sl_sync_cold_cancel(keel_task_ctx_t* ctx, keel_task_cold_t* cold,
                                 memory_order order) {
-    if (atomic_load_explicit(&ctx->canceled, order) != 0u &&
-        !atomic_load_explicit(&cold->task_cancel_notified, memory_order_acquire)) {
-        keel_cancel_notify_task(NULL, &cold->task_cancel);
-        atomic_store_explicit(&cold->task_cancel_notified, 1u, memory_order_release);
+    if (atomic_load_explicit(&ctx->canceled, order) != 0u && cold->task_cancel_box &&
+        !atomic_load_explicit(&cold->task_cancel_box->notified, memory_order_acquire)) {
+        keel_sl_task_cancel_box_t* box = sl_cancel_box_retain(cold->task_cancel_box);
+        sl_notify_cancel_box(box);
+        sl_cancel_box_release(box);
     }
 }
 
 void keel_task_ctx_notify_canceled(keel_task_ctx_t* ctx) {
     if (!ctx) return;
     atomic_exchange_explicit(&ctx->canceled, 1u, memory_order_seq_cst);
+    keel_lightlock_t* lock = sl_cold_cancel_lock(ctx);
+    keel_lightlock_lock(lock);
     keel_task_cold_t* cold = atomic_load_explicit(&ctx->cold, memory_order_seq_cst);
-    if (cold && !atomic_load_explicit(&cold->task_cancel_notified, memory_order_acquire)) {
-        keel_cancel_notify_task(NULL, &cold->task_cancel);
-        atomic_store_explicit(&cold->task_cancel_notified, 1u, memory_order_release);
+    keel_sl_task_cancel_box_t* box =
+        (cold && cold->task_cancel_box) ? sl_cancel_box_retain(cold->task_cancel_box) : NULL;
+    keel_lightlock_unlock(lock);
+    if (box) {
+        sl_notify_cancel_box(box);
+        sl_cancel_box_release(box);
     }
 }
 
@@ -307,12 +354,16 @@ keel_task_cold_t* keel_task_ctx_cold(keel_task_ctx_t* ctx) {
     }
     keel_task_cold_t* fresh = calloc(1, sizeof(*fresh));
     if (!fresh) keel_rt_fatal_trap("out of memory allocating cold task state");
+    keel_sl_task_cancel_box_t* fresh_box = calloc(1, sizeof(*fresh_box));
+    if (!fresh_box) keel_rt_fatal_trap("out of memory allocating task cancel state");
+    atomic_init(&fresh_box->refs, 1u);
+    atomic_init(&fresh_box->notified, 0u);
+    fresh->task_cancel_box = fresh_box;
     fresh->shield_cancel.shielded = true;
     fresh->shield_cancel.deadline_ns =
         ctx->cancel_shield_deadline > (uint64_t)INT64_MAX
             ? INT64_MAX
             : (int64_t)ctx->cancel_shield_deadline;
-    atomic_init(&fresh->task_cancel_notified, 0u);
     keel_task_cold_t* expected = NULL;
     if (atomic_compare_exchange_strong_explicit(&ctx->cold, &expected, fresh,
                                                 memory_order_seq_cst,
@@ -323,6 +374,7 @@ keel_task_cold_t* keel_task_ctx_cold(keel_task_ctx_t* ctx) {
         }
         atomic_fetch_add_explicit(&g_cold_allocs, 1u, memory_order_relaxed);
     } else {
+        free(fresh_box);
         free(fresh);
         cold = expected;
     }
@@ -333,7 +385,10 @@ keel_task_cold_t* keel_task_ctx_cold(keel_task_ctx_t* ctx) {
 
 static void keel_task_ctx_release_cold(keel_task_ctx_t* ctx, bool check_unwinding) {
     if (!ctx) return;
+    keel_lightlock_t* lock = sl_cold_cancel_lock(ctx);
+    keel_lightlock_lock(lock);
     keel_task_cold_t* cold = atomic_exchange_explicit(&ctx->cold, NULL, memory_order_acq_rel);
+    keel_lightlock_unlock(lock);
     if (!cold) return;
     if (!check_unwinding || !keel_trap_unwinding()) {
         keel_trap_info_clear(&cold->isolation);
@@ -347,7 +402,10 @@ static void keel_task_ctx_release_cold(keel_task_ctx_t* ctx, bool check_unwindin
     if (ctx->sched_task_view) {
         ((sl_task_view_t*)ctx->sched_task_view)->causal = NULL;
     }
+    keel_sl_task_cancel_box_t* box = cold->task_cancel_box;
+    cold->task_cancel_box = NULL;
     free(cold);
+    sl_cancel_box_release(box);
     atomic_fetch_add_explicit(&g_cold_frees, 1u, memory_order_relaxed);
 }
 

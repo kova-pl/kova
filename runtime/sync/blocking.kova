@@ -41,6 +41,7 @@ pub struct SlWaitState {
     pub request: WaitRequest,
     pub cancel_reg: WaitCancellation,
     pub transfer: Transfer,
+    pub task_cancel_reg: WaitCancellation,
 }
 
 @repr(.c)
@@ -52,10 +53,12 @@ pub const WAITER_KIND: usize = 160
 pub const SL_STATE_REQUEST: usize = 168
 pub const SL_STATE_CANCEL: usize = 240
 pub const SL_STATE_TRANSFER: usize = 312
+pub const SL_STATE_TASK_CANCEL: usize = 360
 
 extern "C" fn keel_task_shield_state() -> Shield
 extern "C" fn keel_task_interruptible_exec() -> usize
 pub extern "C" fn keel_task_is_canceled() -> bool
+pub extern "C" fn keel_task_stackless_cancel() -> usize
 pub extern "C" fn keel_wait_op_init(op: usize) -> bool
 pub extern "C" fn keel_wait_op_destroy(op: usize)
 pub extern "C" fn keel_wait_op_begin_park(op: usize) -> bool
@@ -200,17 +203,26 @@ pub fn wait_arm_stackless(state: usize, limits: WaitLimits, op: usize, ctx: usiz
     if !unsafe { keel_wait_op_arm_stackless(op, ctx) } { return WAIT_CLOSED }
     let request = state + SL_STATE_REQUEST
     let cancel_reg = state + SL_STATE_CANCEL
+    let task_cancel_reg = state + SL_STATE_TASK_CANCEL
     write[WaitRequest](request, WaitRequest { op: op, limits: limits })
     write[usize](op + OP_USER, request)
     bind_node(state, op)
     write[WaitCancellation](cancel_reg, WaitCancellation { request: 0, arm: 0, subscription: [0; 7] })
+    write[WaitCancellation](task_cancel_reg, WaitCancellation { request: 0, arm: 0, subscription: [0; 7] })
     subscribe_wait(cancel_reg, request, NO_ARM, limits.cancel)
+    if !limits.uninterruptible {
+        let sl_cancel = unsafe { keel_task_stackless_cancel() }
+        if sl_cancel != 0 && sl_cancel != limits.cancel {
+            subscribe_wait(task_cancel_reg, request, NO_ARM, sl_cancel)
+        }
+    }
     register(state)
     let node = read[usize](state + WAITER_NODE)
     let already_done = atomic_load_u8(node_done(node), .Acquire) != 0 || !unsafe { keel_wait_op_begin_park(op) }
     if already_done {
         let outcome = unsafe { keel_wait_op_finish_stackless(op, false, false) }
         unregister(state)
+        unsubscribe_wait(task_cancel_reg)
         unsubscribe_wait(cancel_reg)
         return outcome
     }
@@ -238,6 +250,7 @@ fn finish_stackless_with_policy(state: usize, op: usize, timed_out: bool, cancel
         return WAIT_PENDING
     }
     unregister(state)
+    unsubscribe_wait(state + SL_STATE_TASK_CANCEL)
     unsubscribe_wait(state + SL_STATE_CANCEL)
     return outcome
 }

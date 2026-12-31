@@ -27,7 +27,7 @@ typedef struct keel_sl_sync_wait {
 typedef struct {
     keel_coro_frame_hdr_t hdr;
     keel_task_ctx_t* owner;
-    uint64_t state[46]; /* SlWaitState, checked before registration */
+    uint64_t state[55]; /* SlWaitState (432B, 440B headroom), checked before registration */
     uint64_t deadline_ns;
     int32_t* out;
     int64_t* wide_out;
@@ -54,15 +54,22 @@ typedef struct keel_frame_cleanup_mark {
     keel_cleanup_node_t* base;
 } keel_frame_cleanup_mark_t;
 
+typedef struct keel_sl_task_cancel_box {
+    keel_cancel_state_t state;
+    _Atomic size_t      refs;
+    _Atomic uint8_t     notified;
+} keel_sl_task_cancel_box_t;
+_Static_assert(offsetof(keel_sl_task_cancel_box_t, state) == 0,
+               "keel_sl_task_cancel_box_t.state must be at offset 0");
+
 /* Cold task state: lazily allocated on first use of isolation,
  * causal error breadcrumbs, extended cancellation, or frame cleanup marks. */
 typedef struct keel_task_cold {
-    keel_isolation_state_t     isolation;
-    keel_task_causal_slot_t    causal;
-    keel_cancel_state_t        task_cancel;
-    keel_cancel_state_t        shield_cancel;
-    keel_frame_cleanup_mark_t* frame_cleanups;
-    _Atomic uint8_t            task_cancel_notified;
+    keel_isolation_state_t      isolation;
+    keel_task_causal_slot_t     causal;
+    keel_sl_task_cancel_box_t*  task_cancel_box;
+    keel_cancel_state_t         shield_cancel;
+    keel_frame_cleanup_mark_t*  frame_cleanups;
 } keel_task_cold_t;
 
 enum {
@@ -218,8 +225,10 @@ static inline keel_task_causal_slot_t* keel_task_ctx_causal(keel_task_ctx_t* ctx
 }
 static inline keel_cancel_state_t* keel_task_ctx_task_cancel(keel_task_ctx_t* ctx) {
     keel_task_cold_t* cold = keel_task_ctx_cold(ctx);
-    return cold ? &cold->task_cancel : NULL;
+    return (cold && cold->task_cancel_box) ? &cold->task_cancel_box->state : NULL;
 }
+keel_cancel_state_t* keel_task_ctx_task_cancel_retain(keel_task_ctx_t* ctx);
+void keel_task_ctx_task_cancel_release(keel_cancel_state_t* state);
 static inline keel_cancel_state_t* keel_task_ctx_shield_cancel(keel_task_ctx_t* ctx) {
     keel_task_cold_t* cold = keel_task_ctx_cold(ctx);
     return cold ? &cold->shield_cancel : NULL;

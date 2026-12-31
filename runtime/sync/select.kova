@@ -7,6 +7,7 @@ import rt.sync.waiters.{sync_interrupted, WaitLimits, WAIT_READY, WAIT_CLOSED, O
 import rt.sync.blocking.{Waiter, Transfer, WaitRequest, WaitCancellation, WaitApply,
                          initialize_waiter, empty_waiter, wait_limits, shield_deadline, probe_waiter,
                          bind_node, subscribe_wait, unsubscribe_wait,
+                         keel_task_is_canceled, keel_task_stackless_cancel,
                          keel_wait_op_init,
                          keel_wait_op_destroy, keel_wait_op_try_complete, keel_wait_op_park_resource,
                          keel_wait_op_begin_park, keel_wait_op_arm_stackless, keel_wait_op_finish_stackless}
@@ -30,7 +31,12 @@ const ORDERED_SENTINEL: i32 = 5
 struct SelectRegistration { waiter: Waiter, transfer: Transfer, cancellation: WaitCancellation }
 
 @repr(.c)
-struct SelectFrame { slot: [13]usize, request: WaitRequest, overall: WaitCancellation }
+struct SelectFrame {
+    slot: [13]usize,
+    request: WaitRequest,
+    overall: WaitCancellation,
+    task_cancel: WaitCancellation,
+}
 
 const RECV_ARM: i32 = 0
 const SEND_ARM: i32 = 1
@@ -103,7 +109,7 @@ fn ordered_probe(arms: usize, count: usize, origin: i64, deadline: i64, limits: 
     unsafe {
         let shield = shield_deadline()
         if shield != 0 && keel_monotonic_now_ns() >= shield { return TIMED_OUT }
-        let canceled = keel_task_exec_canceled(limits.task) || kova_cancel_is_canceled(limits.cancel)
+        let canceled = keel_task_is_canceled() || keel_task_exec_canceled(limits.task) || kova_cancel_is_canceled(limits.cancel)
         let inherited = kova_cancel_deadline(limits.cancel)
         let interruption = if canceled { CANCELED }
             else if inherited > 0 && builtin.lossy_to[u64](inherited) <= keel_monotonic_now_ns() { TIMED_OUT }
@@ -145,6 +151,11 @@ fn gcd(initial_a: usize, initial_b: usize) -> usize {
 
 fn random_probe(arms: usize, count: usize, limits: usize, winner: usize) -> i32 {
     unsafe {
+        if keel_task_is_canceled() {
+            let lim = read[WaitLimits](limits)
+            set_winner(winner, lim.cancel_arm)
+            return CANCELED
+        }
         let interrupted = sync_interrupted(limits, winner)
         if interrupted != PENDING || count == 0 { return interrupted }
         if count == 1 { return probe_arm(arms, 0, limits, winner) }
@@ -242,9 +253,14 @@ fn select_park(arms: usize, count: usize, limits: WaitLimits, cancel: usize, reg
     let cancellation_offset = transfer_offset + (builtin.size_of[Transfer]() as usize)
     let request = op + builtin.size_of[[13]usize]() as usize
     let whole = request + builtin.size_of[WaitRequest]() as usize
+    let task_cancel_reg = whole + builtin.size_of[WaitCancellation]() as usize
     write[WaitRequest](request, WaitRequest { op: op, limits: limits })
     write[usize](op + OP_USER, request)
     subscribe_wait(whole, request, limits.cancel_arm, cancel)
+    let sl_cancel = unsafe { keel_task_stackless_cancel() }
+    if sl_cancel != 0 && sl_cancel != cancel {
+        subscribe_wait(task_cancel_reg, request, limits.cancel_arm, sl_cancel)
+    }
     if limits.count != 0 {
         let mut i: usize = 0
         while i < count {
@@ -258,7 +274,11 @@ fn select_park(arms: usize, count: usize, limits: WaitLimits, cancel: usize, reg
 
     let mut channel_wait = false
     let mut interrupted_arm = NO_ARM
-    let interruption = sync_interrupted(request + 8, unsafe { builtin.addr(builtin.stack_addr(interrupted_arm)) })
+    let mut interruption = sync_interrupted(request + 8, unsafe { builtin.addr(builtin.stack_addr(interrupted_arm)) })
+    if interruption == PENDING && unsafe { keel_task_is_canceled() } {
+        interruption = CANCELED
+        interrupted_arm = limits.cancel_arm
+    }
     if interruption != PENDING {
         let _completed = unsafe { keel_wait_op_try_complete(op, interruption, interrupted_arm, 0) }
     } else {
@@ -282,6 +302,7 @@ fn select_park(arms: usize, count: usize, limits: WaitLimits, cancel: usize, reg
         unsubscribe_wait(waiter + cancellation_offset)
         i += 1
     }
+    unsubscribe_wait(task_cancel_reg)
     unsubscribe_wait(whole)
     let op_arm = read[usize](op + OP_WINNER)
     let winner = if op_arm != NO_ARM { op_arm }
@@ -320,7 +341,8 @@ pub fn select_wait(arms: usize, count: usize, cancel: *mut void, deadline: i64, 
         else { unsafe { builtin.addr(builtin.stack_addr(stack)) } }
     if registrations == 0 { return WAIT_CLOSED }
     let mut frame = SelectFrame { slot: [0; 13], request: WaitRequest { op: 0, limits: limits },
-        overall: WaitCancellation { request: 0, arm: 0, subscription: [0; 7] } }
+        overall: WaitCancellation { request: 0, arm: 0, subscription: [0; 7] },
+        task_cancel: WaitCancellation { request: 0, arm: 0, subscription: [0; 7] } }
     let outcome = select_park(resources, length, limits, cancel_address, registrations, winner,
         unsafe { builtin.addr(builtin.stack_addr(frame)) })
     if dynamic { unsafe { free(registrations) } }
@@ -331,6 +353,7 @@ pub fn select_wait(arms: usize, count: usize, cancel: *mut void, deadline: i64, 
 struct SlSelectState {
     request: WaitRequest,
     overall: WaitCancellation,
+    task_cancel: WaitCancellation,
     limits: WaitLimits,
     count: usize,
     alloc_bytes: usize,
@@ -358,6 +381,8 @@ pub fn select_finish_stackless(state_addr: usize, op: usize, winner_out: usize,
         i += 1
     }
     let overall_addr = state_addr + (builtin.size_of[WaitRequest]() as usize)
+    let task_cancel_addr = overall_addr + (builtin.size_of[WaitCancellation]() as usize)
+    unsubscribe_wait(task_cancel_addr)
     unsubscribe_wait(overall_addr)
     let op_arm = read[usize](op + OP_WINNER)
     let winner = if op_arm != NO_ARM { op_arm }
@@ -436,9 +461,11 @@ pub fn select_arm_stackless(arms: usize, count: usize, cancel: usize, deadline: 
     }
     let request = mem
     let overall = mem + (builtin.size_of[WaitRequest]() as usize)
+    let task_cancel_reg = overall + (builtin.size_of[WaitCancellation]() as usize)
     write[SlSelectState](mem, SlSelectState {
         request: WaitRequest { op: op, limits: limits },
         overall: WaitCancellation { request: 0, arm: 0, subscription: [0; 7] },
+        task_cancel: WaitCancellation { request: 0, arm: 0, subscription: [0; 7] },
         limits: limits,
         count: length,
         alloc_bytes: total_bytes,
@@ -448,6 +475,10 @@ pub fn select_arm_stackless(arms: usize, count: usize, cancel: usize, deadline: 
     })
     write[usize](op + OP_USER, request)
     subscribe_wait(overall, request, limits.cancel_arm, cancel)
+    let sl_cancel = unsafe { keel_task_stackless_cancel() }
+    if sl_cancel != 0 && sl_cancel != cancel {
+        subscribe_wait(task_cancel_reg, request, limits.cancel_arm, sl_cancel)
+    }
     let transfer_offset = builtin.size_of[Waiter]() as usize
     let cancellation_offset = transfer_offset + (builtin.size_of[Transfer]() as usize)
     if limits.count != 0 {
@@ -461,7 +492,11 @@ pub fn select_arm_stackless(arms: usize, count: usize, cancel: usize, deadline: 
         }
     }
     let mut interrupted_arm = NO_ARM
-    let interruption = sync_interrupted(request + 8, unsafe { builtin.addr(builtin.stack_addr(interrupted_arm)) })
+    let mut interruption = sync_interrupted(request + 8, unsafe { builtin.addr(builtin.stack_addr(interrupted_arm)) })
+    if interruption == PENDING && unsafe { keel_task_is_canceled() } {
+        interruption = CANCELED
+        interrupted_arm = limits.cancel_arm
+    }
     if interruption != PENDING {
         let _completed = unsafe { keel_wait_op_try_complete(op, interruption, interrupted_arm, 0) }
     } else {
