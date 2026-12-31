@@ -191,21 +191,24 @@ fn link_branch(state: usize) {
     }
 }
 
+fn prune_one(current: usize) -> usize {
+    unsafe {
+        if *slot(subscriptions(current)) != 0 || *slot(children(current)) != 0 ||
+           (*kova_cancel_links(lineage(current))).previous == 0 { return 0 }
+        // A suspended traversal cannot outlive this child's last link.
+        let cursor = slot(cursor_slot(current))
+        if *cursor != 0 {
+            *slot(*cursor) = 0
+            *cursor = 0
+        }
+        remove_link(lineage(current))
+        return parent_of(current)
+    }
+}
+
 fn prune_branch(state: usize) {
     let mut current = state
-    unsafe {
-        while *slot(subscriptions(current)) == 0 && *slot(children(current)) == 0 {
-            if (*kova_cancel_links(lineage(current))).previous == 0 { break }
-            // Invalidate a borrowed cursor before the child can disappear.
-            let cursor = slot(cursor_slot(current))
-            if *cursor != 0 {
-                *slot(*cursor) = 0
-                *cursor = 0
-            }
-            remove_link(lineage(current))
-            current = parent_of(current)
-        }
-    }
+    while current != 0 { current = prune_one(current) }
 }
 
 // Sticky task cancellation is independent of the token tree. Only heap
@@ -222,7 +225,7 @@ fn task_link(sub: usize) -> usize {
     return sub + builtin.size_of[KovaCancelSubscription]() as usize
 }
 
-fn kova_cancel_unlink_locked(shard: *mut CancelShard, sub: usize) {
+fn unlink_subscription(shard: *mut CancelShard, sub: usize) -> usize {
     unsafe {
         let subject = (*kova_cancel_payload(sub)).subject
         if subject.task != 0 {
@@ -231,8 +234,12 @@ fn kova_cancel_unlink_locked(shard: *mut CancelShard, sub: usize) {
             atomic_store_usize(task_subs_addr(shard), prev - 1, .Release)
         }
         remove_link(sub)
-        prune_branch(subject.state)
+        return subject.state
     }
+}
+
+fn kova_cancel_unlink_locked(shard: *mut CancelShard, sub: usize) {
+    prune_branch(unlink_subscription(shard, sub))
 }
 
 pub fn kova_cancel_attach(sub: usize, state: usize, task: usize, notify: usize, arg: usize) -> bool {
@@ -424,6 +431,11 @@ fn detach_arm(heap: usize, sub: usize) -> bool {
         }
         let firing = (*flags).firing
         if firing {
+            // A firing arm can still be pruning before notification. Stop
+            // borrowing the caller's lineage before async detach returns.
+            let links = kova_cancel_links(sub)
+            prune_branch((*links).previous)
+            (*links).previous = 0
             let _old = kova_atomic_fetch_add_usize_relaxed(heap + builtin.offset_of[KovaCancelHeapSub](refs) as usize, 1)
             (*flags).deferred = true
             (*flags).secondary = heap != sub
@@ -460,14 +472,43 @@ fn cursor_slot(state: usize) -> usize { return children(state) + builtin.size_of
 struct CancelDrain {
     root: usize, owner: usize, task: usize, shard: usize, tree_shard: usize,
     current: usize, legacy: usize, tree: bool, complete: bool,
-    marker: usize, scanning: bool, ticket: i64, reserved: bool,
+    pending: usize, pending_shard: usize, marker: usize, scanning: bool, ticket: i64, reserved: bool,
 }
 
-fn fire_claimed(shard: *mut CancelShard, sub: usize) {
+// Retain the subscription by setting firing before releasing the gate.
+// Its former previous link is a gate-protected pruning cursor. Synchronous
+// detach waits for firing and asynchronous detach takes over any remainder.
+fn claim(d: *mut CancelDrain, index: usize, shard: *mut CancelShard, sub: usize) {
     unsafe {
         let flags = kova_cancel_flags(sub)
+        let state = unlink_subscription(shard, sub)
+        let links = kova_cancel_links(sub)
+        (*links).previous = state
         (*flags).linked = false
         (*flags).firing = true
+        (*d).pending = sub
+        (*d).pending_shard = index
+        keel_os_mutex_unlock((*shard).gate)
+    }
+}
+
+fn finish_claim(d: *mut CancelDrain, until: u64) {
+    unsafe {
+        let shard = cancel_shard_at((*d).pending_shard)
+        let sub = (*d).pending
+        let flags = kova_cancel_flags(sub)
+        let links = kova_cancel_links(sub)
+        keel_os_mutex_lock((*shard).gate)
+        let mut visits: usize = 0
+        while (*links).previous != 0 {
+            (*links).previous = prune_one((*links).previous)
+            visits += 1
+            if visits == 64 || keel_monotonic_now_ns() >= until {
+                keel_os_mutex_unlock((*shard).gate)
+                return
+            }
+        }
+        (*d).pending = 0
         keel_os_mutex_unlock((*shard).gate)
         kova_cancel_notify(sub, (*kova_cancel_payload(sub)).arg)
         keel_os_mutex_lock((*shard).gate)
@@ -510,8 +551,7 @@ fn task_step(d: *mut CancelDrain, shard: *mut CancelShard, limit: usize, until: 
             visits += 1
             let sub = item - builtin.size_of[KovaCancelSubscription]() as usize
             if (*kova_cancel_payload(sub)).subject.task == (*d).task {
-                kova_cancel_unlink_locked(shard, sub)
-                fire_claimed(shard, sub)
+                claim(d, (*d).shard, shard, sub)
                 return visits
             }
             remove_link(marker)
@@ -533,6 +573,10 @@ pub fn cancel_drain_step(address: usize, max_entries: usize, deadline_ns: u64) -
         let start = keel_monotonic_now_ns()
         let local = start.wrapping_add(10000)
         let until = if deadline_ns != 0 && deadline_ns < local { deadline_ns } else { local }
+        if (*d).pending != 0 {
+            finish_claim(d, until)
+            return 1
+        }
         if (*d).tree {
             let shard = cancel_shard_at((*d).tree_shard)
             keel_os_mutex_lock((*shard).gate)
@@ -546,13 +590,14 @@ pub fn cancel_drain_step(address: usize, max_entries: usize, deadline_ns: u64) -
                 visits += 1
                 let sub = *slot(subscriptions(current))
                 if sub != 0 {
-                    kova_cancel_unlink_locked(shard, sub)
-                    fire_claimed(shard, sub)
+                    claim(d, (*d).tree_shard, shard, sub)
                     return 1
                 }
                 let next = *slot(children(current))
                 if next == 0 {
-                    (*d).tree = false
+                    // Another trigger can be pruning an empty child.
+                    // Only the root proves this traversal is finished.
+                    if current == root { (*d).tree = false }
                     break
                 }
                 current = next - builtin.size_of[KovaCancelHeader]() as usize
@@ -595,7 +640,7 @@ pub fn kova_cancel_trigger(state: usize, task: usize) {
         let mut marker: [9]usize = [0; 9]
         let mut drain = CancelDrain { root: state, owner: owner, task: task, shard: 0, tree_shard: index,
             current: 0, legacy: 0, tree: false, complete: false, ticket: ledger, reserved: reserved,
-            scanning: false, marker: task_link(builtin.addr(builtin.stack_addr(marker))) }
+            pending: 0, pending_shard: 0, scanning: false, marker: task_link(builtin.addr(builtin.stack_addr(marker))) }
         keel_os_mutex_lock((*shard).gate)
         let canceled = ptr.from_addr[*mut bool](state)
         if !*canceled {
