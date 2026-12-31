@@ -157,6 +157,55 @@ fn test_event_ring_multi_gap_and_wrap() {
     let w_recovered = compute_ring_readable_window(r16)
     assert(w_recovered.oldest_seq_exact)
     assert_eq(w_recovered.oldest_seq, 34 as u64)
+
+    // Two disjoint untracked gaps (33 & 35) with occupied seq 34 between them:
+    // advance_consumer_cursor_to_seq(..., 34) MUST NOT clear gap_q_floor_uncertain
+    // while 34 <= overflow_end_seq (35); only passing > 35 recovers exactness.
+    let mut r2 = init_producer_ring_header(5 as u32, 16 as u32, 4096 as usize, 65536 as u64)
+    let mut m = 0
+    while m < 16 {
+        r2 = try_publish_ring_slot(r2, PrivacyClass.SafeMetadata, false).ring
+        m += 1
+    }
+    let mut gg = 0
+    while gg < 9 {
+        let dd = try_publish_ring_slot(r2, PrivacyClass.SafeMetadata, false)
+        assert(!dd.admitted)
+        r2 = dd.ring
+        if gg < 8 {
+            r2 = advance_consumer_cursor(r2, builtin.lossy_to[u64](gg + 1))
+            let pp = try_publish_ring_slot(r2, PrivacyClass.SafeMetadata, false)
+            assert(pp.admitted)
+            r2 = pp.ring
+        }
+        gg += 1
+    }
+    // Gap 9 dropped seq 33 (overflow_first=33, overflow_end=33). Now consume 1,
+    // publish occupied seq 34, drop seq 35 (overflow_end=35), consume 1, publish seq 36.
+    r2 = advance_consumer_cursor(r2, 9 as u64)
+    let p34b = try_publish_ring_slot(r2, PrivacyClass.SafeMetadata, false)
+    assert(p34b.admitted && p34b.assigned_seq == (34 as u64))
+    let d35 = try_publish_ring_slot(p34b.ring, PrivacyClass.SafeMetadata, false)
+    assert(!d35.admitted && d35.assigned_seq == (35 as u64))
+    r2 = advance_consumer_cursor(d35.ring, 10 as u64)
+    let p36 = try_publish_ring_slot(r2, PrivacyClass.SafeMetadata, false)
+    assert(p36.admitted && p36.assigned_seq == (36 as u64))
+    r2 = p36.ring
+    // Advance to slot 23 (seq 32), then cross untracked gap 33 to slot 24.
+    r2 = advance_consumer_cursor(r2, 23 as u64)
+    assert_eq(compute_ring_readable_window(r2).oldest_seq, 32 as u64)
+    r2 = advance_consumer_cursor(r2, 24 as u64)
+    assert(!compute_ring_readable_window(r2).oldest_seq_exact)
+    assert_eq(compute_ring_readable_window(r2).oldest_seq, 0 as u64)
+    // Exact seq 34 sits strictly between untracked gaps 33 and 35 -> stays uncertain!
+    r2 = advance_consumer_cursor_to_seq(r2, 24 as u64, 34 as u64)
+    assert(!compute_ring_readable_window(r2).oldest_seq_exact)
+    assert_eq(compute_ring_readable_window(r2).oldest_seq, 0 as u64)
+    // Moving past untracked gap 35 to exact seq 36 (> 35) clears overflow & recovers.
+    r2 = advance_consumer_cursor_to_seq(r2, 25 as u64, 36 as u64)
+    let w36 = compute_ring_readable_window(r2)
+    assert(w36.oldest_seq_exact)
+    assert_eq(w36.oldest_seq, 36 as u64)
 }
 
 // --- R-S4b: Bytes.to_str() OOM vs InvalidText separation ---
