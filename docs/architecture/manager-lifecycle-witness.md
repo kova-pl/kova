@@ -151,9 +151,11 @@ closure, which would also retire the ticket.
 * Move the transfer to the adapter before submitting to the OS. The waiting
   task can retain a separate `DmaWaiter`. Dropping it only signals departure.
   The second of the waiter and completion owner to depart frees the signal.
-  If the adapter itself abandons a transfer, it must deliver the receipt
-  through `DmaTransfer.complete_orphan` on the dropping worker before that
-  worker exits. A missing receipt retains the pin. Use `try_submit` for
+  Abandonment publishes the node under the registry lock. Any worker can
+  deliver the terminal receipt through `DmaTransfer.complete_orphan`, even
+  after the dropping worker exits. Only the worker that unlinks the node
+  releases its pin, outside the lock. A missing receipt retains the pin.
+  Use `try_submit` for
   recoverable node allocation failure. The unsafe final receipt constructor
   is restricted to terminal OS completions and immediate submission failure.
 
