@@ -9,6 +9,7 @@
 @experimental(reason: "Observation and tracing interfaces may change")
 package std.obs.sinks.otel_sink
 
+import std.obs.clock_calibration.{ClockCalibration}
 import std.collections.{HashSet, Vec}
 import std.fmt.{fmt_hex_lower, fmt_i64, fmt_u64}
 import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
@@ -28,21 +29,14 @@ pub const OTEL_DEFAULT_CARDINALITY_LIMIT: i64 = 64
 /// Sentinel emitted when an attribute value exceeds the configured cardinality cap.
 pub const OTEL_OVERFLOW_ATTR_VALUE: String = "__overflow__"
 
-@no_suspend
-extern "C" fn kova_obs_export_clock_refresh(address: usize)
-@no_suspend
-extern "C" fn kova_obs_export_clock_unix(address: usize, mono: u64) -> u64
-
-// The native converter checks drift, extrapolation and arithmetic bounds.
-// A zero result always suppresses the corresponding OTLP timestamp.
 fn otel_unix_ns(s: OtelSinkState, mono: u64) -> u64 {
-    return unsafe { kova_obs_export_clock_unix(builtin.addr(s.clock[..].as_ptr()), mono) }
+    let (epoch, _) = s.clock.convert(mono)
+    return epoch
 }
 
-fn otel_refresh_clock(mut s: OtelSinkState) {
-    if !s.replay_clock {
-        unsafe { kova_obs_export_clock_refresh(builtin.addr(s.clock[..].as_mut_ptr())) }
-    }
+fn valid_span_time(s: OtelSinkState, rec: ObsEventRecord) -> bool {
+    return rec.arg0 <= rec.mono_ns && otel_unix_ns(s, rec.mono_ns-rec.arg0) != 0 &&
+        otel_unix_ns(s,rec.mono_ns) != 0
 }
 
 fn otel_write_time(mut b: JsonBuilder, mut s: OtelSinkState, mono: u64) {
@@ -53,8 +47,7 @@ fn otel_write_time(mut b: JsonBuilder, mut s: OtelSinkState, mono: u64) {
 
 @unique
 struct OtelSinkState {
-    clock: [5]u64,
-    replay_clock: bool,
+    clock: ClockCalibration,
     clock_conversion_loss: u64,
     service_name: String,
     service_version: String,
@@ -355,7 +348,7 @@ impl OtelSink {
     ) -> OtelSink {
         let cap = if cardinality_limit > 0 { cardinality_limit } else { OTEL_DEFAULT_CARDINALITY_LIMIT }
         let mut state = OtelSinkState {
-            clock: [0; 5], replay_clock: false, clock_conversion_loss: 0,
+            clock: ClockCalibration.new(), clock_conversion_loss: 0,
             service_name: service_name,
             service_version: service_version,
             deployment_env: deployment_env,
@@ -375,7 +368,7 @@ impl OtelSink {
             disabled_skipped_batches: 0,
             flushes: 0,
         }
-        otel_refresh_clock(mut state)
+        state.clock.refresh()
         return OtelSink { state: SinkSpinHandle[OtelSinkState].new(move state) }
     }
 
@@ -383,8 +376,7 @@ impl OtelSink {
     /// excludes events (including span starts) across a discontinuity.
     pub fn set_replay_clock(self, mono: u64, unix_ns: u64, uncertainty: u64, generation: u64, first_tick: u64) {
         self.state.with_lock(|mut s| -> void {
-            s.clock = [mono, unix_ns, uncertainty, generation, first_tick]
-            s.replay_clock = true
+            s.clock.pin([mono, unix_ns, uncertainty, generation, first_tick])
         })
     }
 
@@ -512,7 +504,7 @@ impl ObsExporter for OtelSink {
                 return Ok(void)
             }
 
-            otel_refresh_clock(mut s)
+            s.clock.refresh()
             let mut span_count: u64 = 0
             let mut log_count: u64 = 0
             let mut skipped: u64 = 0
@@ -525,20 +517,27 @@ impl ObsExporter for OtelSink {
                     trunc_recs = trunc_recs.wrapping_add(1)
                 }
                 if rec.is_log_record() {
-                    log_count = log_count.wrapping_add(1)
+                    if otel_unix_ns(s,rec.mono_ns) != 0 { log_count += 1 }
+                    else { s.clock_conversion_loss += 1 }
                 } else if is_exportable_otel_span(rec) {
-                    span_count = span_count.wrapping_add(1)
+                    if valid_span_time(s,rec) { span_count += 1 }
+                    else { s.clock_conversion_loss += 1 }
                 } else {
                     skipped = skipped.wrapping_add(1)
                 }
                 i += 1
             }
 
-            let metric_count = builtin.lossy_to[u64](batch.map_snapshots.len())
+            let mut metric_count: u64 = 0
+            for snap in batch.map_snapshots {
+                if otel_unix_ns(s,snap.captured_ns) != 0 { metric_count += 1 }
+                else { s.clock_conversion_loss += 1 }
+            }
             s.skipped_fine_grained = s.skipped_fine_grained.wrapping_add(skipped)
             s.truncated_attr_records = s.truncated_attr_records.wrapping_add(trunc_recs)
 
             if span_count == 0 && log_count == 0 && metric_count == 0 {
+                s.payloads.push("{}")
                 return Ok(void)
             }
 
@@ -559,7 +558,7 @@ impl ObsExporter for OtelSink {
                 i = 0
                 while i < batch.records.len() {
                     let (rec, _audit) = sanitize_event_record(batch.records[i], default_redaction)
-                    if is_exportable_otel_span(rec) {
+                    if is_exportable_otel_span(rec) && valid_span_time(s,rec) {
                         otel_write_span(mut b, mut s, rec)
                     }
                     i += 1
@@ -585,7 +584,7 @@ impl ObsExporter for OtelSink {
                 i = 0
                 while i < batch.records.len() {
                     let (rec, _audit) = sanitize_event_record(batch.records[i], default_redaction)
-                    if rec.is_log_record() {
+                    if rec.is_log_record() && otel_unix_ns(s,rec.mono_ns) != 0 {
                         otel_write_log(mut b, mut s, rec)
                     }
                     i += 1
@@ -610,7 +609,9 @@ impl ObsExporter for OtelSink {
                 b.begin_field_array("metrics")
                 i = 0
                 while i < batch.map_snapshots.len() {
-                    otel_write_metric(mut b, mut s, batch.map_snapshots[i])
+                    if otel_unix_ns(s,batch.map_snapshots[i].captured_ns) != 0 {
+                        otel_write_metric(mut b, mut s, batch.map_snapshots[i])
+                    }
                     i += 1
                 }
                 b.end_array()
@@ -641,6 +642,11 @@ impl ObsExporter for OtelSink {
                 s.disabled_skipped_batches = s.disabled_skipped_batches.wrapping_add(1)
                 return Ok(void)
             }
+            s.clock.refresh()
+            if otel_unix_ns(s,slice.header.frozen_ns) == 0 {
+                s.clock_conversion_loss += 1
+                return Ok(void)
+            }
             let mut b = JsonBuilder.new()
             b.begin_object()
             b.begin_field_array("resourceLogs")
@@ -654,7 +660,6 @@ impl ObsExporter for OtelSink {
             b.end_object()
             b.begin_field_array("logRecords")
             b.begin_object()
-            otel_refresh_clock(mut s)
             otel_write_time(mut b, mut s, slice.header.frozen_ns)
             b.field_str("severityText", "WARN")
             b.field_i64("severityNumber", 13)
