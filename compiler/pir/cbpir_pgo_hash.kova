@@ -5,6 +5,7 @@ package stage1.pir.cbpir_pgo_hash
 import stage1.pir.cbpir_format.{
     CBPIR_NONE, CBPIR_IF_AUX_A, CBPIR_IF_SCOPED, CbpirView, CbpirPod, CbpirInst,
     cbpir_view_block, cbpir_view_extra_u32, cbpir_view_inst, cbpir_view_type,
+    cbpir_view_global, cbpir_cleanup_count, cbpir_cleanup_row,
 }
 import stage1.pir.cbpir_format.{cbpir_view_const, cbpir_view_field, cbpir_read_variant, cbpir_view_func, cbpir_view_sym_str}
 import stage1.storage.bytes.{DomainBytes}
@@ -23,6 +24,7 @@ pub const BINDER: u32 = 6
 pub const FUNCTION: u32 = 7
 pub const PREDECESSOR: u32 = 8
 pub const INCOMING: u32 = 9
+const GLOBAL: u32 = 10
 
 pub struct Operand {
     pub tag: u32,
@@ -163,17 +165,22 @@ fn unpack(v: CbpirView, p: CbpirPod, ins: CbpirInst, g: PgoCfg) -> Result[void, 
         put(xs, LITERAL, b)
         put(xs, LITERAL, pgo_extra(v, c, 0)?)
         put(xs, LITERAL, pgo_extra(v, c, 1)?)
-        put(xs, SYMBOL, pgo_extra(v, c, 2)?)
+        put(xs, LITERAL, pgo_extra(v, c, 2)?)
         let count = pgo_extra(v, c, 3)?
         tagged(v, xs, c + 4, builtin.to[i64](count), true)?
     } else if op == 15 || (op >= 52 && op <= 55) || (op >= 61 && op <= 63) ||
         (op >= 65 && op <= 68) || op == 70 || (op >= 72 && op <= 90) || op == 94 ||
         (op >= 96 && op <= 100) || op == 102 || op == 103 || (op >= 110 && op <= 115) || op == 117 {
+        let base = xs.len()
         tagged(v, xs, a, builtin.to[i64](b), false)?
+        if (op == 52 || op == 53) && xs.len() > base && xs.index_get(base).tag == SYMBOL {
+            let local = xs.index_get(base).word
+            let _ = xs.set(base, Operand { tag: BINDER, word: local })
+        }
         put(xs, LITERAL, c)
     } else if op == 107 {
         for k in 0..4 { put(xs, VALUE, pgo_extra(v, a, k)?) }
-        put(xs, LITERAL, b)
+        put(xs, SYMBOL, b)
         put(xs, LITERAL, c)
     } else {
         let mut x = LITERAL
@@ -190,7 +197,11 @@ fn unpack(v: CbpirView, p: CbpirPod, ins: CbpirInst, g: PgoCfg) -> Result[void, 
         if op == 44 { x = if b == 0 { BINDER } else { VALUE } }
         if op == 50 { x = BINDER }
         if op == 51 { x = BINDER; y = VALUE; z = TYPE }
+        if op == 23 && aux { x = VALUE }
         if op == 25 { x = SYMBOL }
+        if op == 95 { y = GLOBAL; z = TYPE }
+        if op == 104 { y = SYMBOL }
+        if op == 105 { z = SYMBOL }
         if op == 71 { z = SYMBOL }
         if op == 91 { x = FUNCTION; y = VALUE; z = SYMBOL }
         if op == 92 { x = FUNCTION; y = SYMBOL }
@@ -203,6 +214,16 @@ fn unpack(v: CbpirView, p: CbpirPod, ins: CbpirInst, g: PgoCfg) -> Result[void, 
 
 // Use explicit enter/leave frames for both nested expressions and CFG cycles.
 fn walk(v: CbpirView, p: CbpirPod, g: PgoCfg) -> Result[void, String] {
+    // Dense local values need no lookup. Sparse SSA result IDs refer to
+    // definitions outside the dense range and are resolved before traversal.
+    let sparse = DomainMap[i64, u32].new()
+    defer sparse.drop()
+    for i in 0..builtin.to[i64](p.insts_len) {
+        let ins = cbpir_view_inst(v, p.insts_start + narrow(i))?
+        if ins.result_id != CBPIR_NONE && ins.result_id >= p.insts_len {
+            let _ = sparse.insert(builtin.to[i64](ins.result_id), narrow(i))
+        }
+    }
     let stack = DomainVec[Operand].new()
     defer stack.drop()
     let seen = DomainVec[bool].new()
@@ -212,7 +233,18 @@ fn walk(v: CbpirView, p: CbpirPod, g: PgoCfg) -> Result[void, String] {
         g.cases.push(g.permutation.len())
         g.definitions.push(CBPIR_NONE)
         seen.push(false)
-        unpack(v, p, cbpir_view_inst(v, p.insts_start + narrow(i))?, g)?
+        let mut ins = cbpir_view_inst(v, p.insts_start + narrow(i))?
+        if ins.opcode == 14 && ins.op2 >= p.insts_len {
+            ins.op2 = sparse.get(builtin.to[i64](ins.op2)) ?? { return Err("pgo: unresolved selector") }
+        }
+        unpack(v, p, ins, g)?
+        for j in g.offsets.index_get(i)..g.operands.len() {
+            let mut arg = g.operands.index_get(j)
+            if (arg.tag == VALUE || arg.tag == INCOMING) && arg.word != CBPIR_NONE && arg.word >= p.insts_len {
+                arg.word = sparse.get(builtin.to[i64](arg.word)) ?? { return Err("pgo: unresolved value") }
+                let _ = g.operands.set(j, arg)
+            }
+        }
     }
     g.offsets.push(g.operands.len())
     g.cases.push(g.permutation.len())
@@ -418,9 +450,14 @@ impl SemanticFrame {
         f.word(t.align)
         f.text(pgo_name(self.v, t.name_sym)?)
         f.text(pgo_name(self.v, t.pkg_fp_sym)?)
-        if k >= 25 && k <= 36 && k != 27 { self.ty(t.first, depth + 1)? }
+        if k >= 25 && k <= 35 && k != 27 { self.ty(t.first, depth + 1)? }
         else { f.word(t.first) }
-        if k == 26 { self.ty(t.second, depth + 1)? } else { f.word(t.second) }
+        if k == 26 || k == 36 { self.ty(t.second, depth + 1)? }
+        else if k == 28 && t.second != CBPIR_NONE {
+            let length = cbpir_view_const(self.v, t.second)?
+            f.number(length.bits_or_off, 8)
+            f.word(length.len_or_hi)
+        } else { f.word(t.second) }
         f.word(t.extra_len)
         if k == 23 { self.fields(t.extra_start, t.extra_len, true, depth + 1)? }
         if k == 24 || k == 37 {
@@ -434,7 +471,7 @@ impl SemanticFrame {
         if k == 27 || k == 34 || k == 35 {
             for j in 0..builtin.to[i64](t.extra_len) {
                 let item = pgo_extra(self.v, t.extra_start, j)?
-                if k == 27 { f.text(pgo_name(self.v, item)?) } else { self.ty(item, depth + 1)? }
+                self.ty(item, depth + 1)?
             }
         }
         return Ok(void)
@@ -492,9 +529,30 @@ impl SemanticFrame {
                 else if a.tag == VALUE || a.tag == INCOMING { self.reference(g.definitions, w)? }
                 else if a.tag == TYPE { self.ty(w, 0)? }
                 else if a.tag == FUNCTION { f.text(pgo_link(self.v, w)?) }
+                else if a.tag == GLOBAL {
+                    let global = cbpir_view_global(self.v, w)?
+                    f.text(pgo_name(self.v, global.name_sym)?)
+                    f.text(pgo_name(self.v, global.target_sym)?)
+                    self.ty(global.type_id, 0)?
+                }
                 else if a.tag == SYMBOL { f.text(pgo_name(self.v, w)?) }
                 else if a.tag == BINDER { f.word(self.local(w)) }
                 else if a.tag == CONSTANT { self.constant(w, (ins.flags & CBPIR_IF_AUX_A) != 0)? }
+            }
+        }
+        let n = cbpir_cleanup_count(self.v.blob, p.reserved)?
+        f.word(narrow(n))
+        for i in 0..n {
+            let binding = cbpir_cleanup_row(self.v.blob, p.reserved, i)?
+            self.reference(g.definitions, binding.inst)?
+            f.word(binding.role)
+            f.word(self.local(binding.destination))
+            f.word(self.local(binding.root))
+            f.word(binding.owner)
+            f.word(binding.kind)
+            f.word(binding.path_len)
+            for j in 0..builtin.to[i64](binding.path_len) {
+                f.word(pgo_extra(self.v, binding.path_start, j)?)
             }
         }
         return Ok(f.digest())
