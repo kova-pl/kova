@@ -170,6 +170,15 @@ int32_t keel_sl_trampoline_cancel(keel_task_ctx_t* ctx);
 #if !defined(__wasm__)
 /* TaskLocalCtx lifecycle, sync dual-entry driver, and M23 frame scheduling. */
 keel_task_ctx_t* keel_sl_current_ctx(void);
+
+/* Generated pool-task channels. Arm returns 0 for an immediate result, 1
+ * to suspend, 2 for initialization failure, 3 for a compatibility caller.
+ * After a suspension, the dispatch owner must finish before frame access
+ * or destruction. Pass NULL for the receive destination when abandoning.
+ * A false finish means the operation or a cancellation lease is pending. */
+int32_t kova_sl_channel_arm_atomic(void *task, int64_t channel, int64_t argument,
+                                   bool send, int32_t *immediate_status);
+bool kova_sl_channel_finish_atomic(void *task, int64_t *out);
 keel_task_ctx_t* keel_sl_swap_ctx(keel_task_ctx_t* next);
 keel_task_ctx_t* keel_task_ctx_create(size_t frame_limit);
 void keel_task_ctx_init(keel_task_ctx_t* ctx, size_t frame_limit);

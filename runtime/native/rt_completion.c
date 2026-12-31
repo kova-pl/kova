@@ -2,6 +2,8 @@
 #include <stdlib.h>
 #include "kova/runtime/rt_io.h"
 #include "rt_stackless_internal.h"
+#include "kova/runtime/rt_sync.h"
+#include "rt_sched_sync_internal.h"
 
 extern int32_t kova_sl_wait_wake_gen(void *, int32_t, uint32_t);
 
@@ -179,15 +181,20 @@ static const keel_wake_ops_t channel_ops = {channel_retain, channel_release, cha
 static keel_lightlock_t pool_gate = KEEL_LIGHTLOCK_INIT;
 static kova_completion_pool_t *shared_pool;
 
+static kova_io_completion_t *channel_record(uint64_t slot, uint64_t generation) {
+    keel_lightlock_lock(&pool_gate);
+    if (!shared_pool) shared_pool = kova_completion_pool_create(KOVA_WORKER_INVALID, 1);
+    kova_io_completion_t *c = kova_completion_alloc(shared_pool, slot, generation, false);
+    keel_lightlock_unlock(&pool_gate);
+    return c;
+}
+
 bool kova_channel_completion_arm(keel_wait_op_t *op, keel_task_ctx_t *ctx) {
     void *task = ctx->sched_task_view;
     if (!task) return true; /* independent synchronous waker */
     channel_wake_t *w = calloc(1, sizeof(*w));
     if (!w) return false;
-    keel_lightlock_lock(&pool_gate);
-    if (!shared_pool) shared_pool = kova_completion_pool_create(KOVA_WORKER_INVALID, 1);
-    w->record = kova_completion_alloc(shared_pool, op->token, op->token, false);
-    keel_lightlock_unlock(&pool_gate);
+    w->record = channel_record(op->token, op->token);
     if (!w->record) {
         free(w);
         return false;
@@ -225,4 +232,121 @@ void kova_completion_publish_io(kova_io_completion_t *c, int32_t status,
     else if (status == KEEL_IO_WOULD_BLOCK) source = KOVA_COMPLETION_DEADLINE;
     publish_completion(c, c->slot_generation, c->wait_generation, status, value,
                        (kova_completion_source_t)source);
+}
+
+/* Generated channels keep both the wait operation and the receive slot
+ * outside the frame. The dispatch owner alone copies back the acquired
+ * result. A cancel lease protects park_cancel_arg until the owner retires it. */
+typedef struct {
+    channel_wake_t wake;
+    keel_wait_op_t op;
+    keel_carrier_wait_node_t node;
+    keel_mpmc_chan_t *channel;
+    int64_t received;
+    bool send;
+    _Atomic bool registered;
+    _Atomic bool canceled;
+} generated_wait_t;
+
+static bool generated_valid(kova_io_completion_t *c, void *task) {
+    generated_wait_t *g = (void *)c->registration;
+    return g->wake.record == c && g->op.token == c->slot_generation &&
+           kova_sl_task_get_active_gen(task) == c->wait_generation;
+}
+
+static void generated_cancel(void *arg) {
+    generated_wait_t *g = arg;
+    atomic_store_explicit(&g->canceled, true, memory_order_seq_cst);
+    if (atomic_load_explicit(&g->registered, memory_order_seq_cst))
+        keel_mpmc_chan_wait_op_cancel_recv(g->channel, &g->op, &g->node);
+}
+
+int32_t kova_sl_channel_arm_atomic(void *task, int64_t channel, int64_t argument,
+                                   bool send, int32_t *status) {
+    keel_task_ctx_t *ctx = keel_sl_current_ctx();
+    if (!task || !ctx || ctx->sched_task_view != task || ctx->is_m23_frame ||
+        ctx->park_cancel_fn || ctx->cleanup_depth || ctx->draining_frames) return 3;
+    keel_sl_task_layout_t *t = task;
+    keel_sl_sched_layout_t *sched = (void *)(uintptr_t)t->sched;
+    if (!sched || sched->local || !sched->pool) return 3;
+    if (!channel || (!send && !argument) || !status) return 2;
+    if (kova_sl_tc_is_cancel_requested(task) || atomic_load_explicit(&ctx->canceled, memory_order_acquire)) {
+        *status = KEEL_WAIT_CANCELED;
+        return 0;
+    }
+    keel_mpmc_chan_t *ch = (void *)(uintptr_t)channel;
+    keel_wait_status_t st;
+    if (send ? keel_mpmc_chan_try_send_status(ch, argument, &st)
+             : keel_mpmc_chan_try_recv_status(ch, (void *)(uintptr_t)argument, &st)) {
+        *status = st;
+        return 0;
+    }
+    generated_wait_t *g = calloc(1, sizeof(*g));
+    if (!g) return 2;
+    keel_wait_op_reset(&g->op);
+    g->send = send;
+    g->channel = ch;
+    atomic_init(&g->registered, false);
+    atomic_init(&g->canceled, false);
+    atomic_init(&g->wake.refs, 1);
+    g->wake.lease = kova_sl_ctx_waker(ctx);
+    g->wake.binding = (kova_completion_binding_t){generated_valid, channel_drop, NULL};
+    g->op.waker = (keel_carrier_waker_t){(void *)g, &channel_ops};
+    uint64_t next = kova_tc_gen(kova_sl_tc_load(task)) + 1;
+    g->wake.record = channel_record(g->op.token, next);
+    if (!g->wake.record) {
+        free(g);
+        return 2;
+    }
+    ctx->park_cancel_arg = g;
+    ctx->park_cancel_fn = generated_cancel;
+    bool canceled;
+    uint64_t gen = kova_sl_tc_begin_arm(task, &canceled);
+    if (!gen) {
+        ctx->park_cancel_fn = NULL;
+        ctx->park_cancel_arg = NULL;
+        channel_unref(&g->wake);
+        return 2;
+    }
+    if (gen != next) abort(); /* only the running owner can advance the generation */
+    kova_completion_bind(g->wake.record, task, sched, 0, &g->wake.binding);
+    kova_sl_task_set_wait_mode(task, KOVA_WAIT_MODE_ATOMIC, gen);
+    if (canceled || kova_sl_tc_is_cancel_requested(task)) {
+        keel_wait_op_try_complete(&g->op, KEEL_WAIT_CANCELED, KEEL_WAIT_NO_ARM, 0);
+    } else {
+        bool ready = send ? keel_mpmc_chan_wait_op_arm_send(ch, argument, &g->op, &g->node, &st)
+                          : keel_mpmc_chan_wait_op_arm_recv(ch, &g->op, &g->node, &g->received, &st);
+        if (ready) {
+            keel_wait_op_try_complete(&g->op, (keel_wait_outcome_t)st, KEEL_WAIT_NO_ARM, 0);
+        } else {
+            atomic_store_explicit(&g->registered, true, memory_order_seq_cst);
+            if (atomic_load_explicit(&g->canceled, memory_order_seq_cst))
+                generated_cancel(g);
+        }
+    }
+    keel_wait_op_begin_park(&g->op);
+    ctx->park_kind = KEEL_SL_PARK_WAIT_OP;
+    ctx->park_deadline_ns = 0;
+    return 1;
+}
+
+bool kova_sl_channel_finish_atomic(void *task, int64_t *out) {
+    keel_task_ctx_t *ctx = keel_sl_current_ctx();
+    if (!ctx || ctx->sched_task_view != task || ctx->park_cancel_fn != generated_cancel) return false;
+    generated_wait_t *g = ctx->park_cancel_arg;
+    kova_io_completion_t *c = g->wake.record;
+    int32_t status;
+    if (!kova_completion_read(c, &status, NULL)) return false;
+    uint64_t ctrl = kova_sl_tc_load(task);
+    if (kova_tc_gen(ctrl) != c->wait_generation || kova_tc_inflight(ctrl)) return false;
+    if (kova_tc_phase(ctrl) != KOVA_TC_RUNNING &&
+        kova_sl_tc_abort_arm(task, c->wait_generation) != KOVA_TC_ABORT_OK) return false;
+    if (!g->send && out && status == KEEL_WAIT_COMPLETED) *out = g->received;
+    atomic_store_explicit(&((keel_sl_task_layout_t *)task)->status, status, memory_order_release);
+    ctx->park_cancel_fn = NULL;
+    ctx->park_cancel_arg = NULL;
+    ctx->park_kind = KEEL_SL_PARK_NONE;
+    kova_sl_task_set_wait_mode(task, KOVA_WAIT_MODE_LEGACY, 0);
+    kova_channel_completion_finish(&g->op);
+    return true;
 }

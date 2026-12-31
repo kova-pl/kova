@@ -2,6 +2,7 @@
 #include "kova/runtime/rt_io.h"
 #include "kova/runtime/rt_internal.h"
 #include "rt_stackless_internal.h"
+#include "kova/runtime/rt_sync.h"
 #include <stdlib.h>
 #include <stdio.h>
 #ifndef _WIN32
@@ -101,8 +102,52 @@ static void task_generation(void) {
     kova_sl_task_free(task);
 }
 
+extern void *kova_sl_sched_alloc(size_t, size_t);
+extern void kova_sl_bind_ctx(void *);
+extern void kova_sl_unbind_ctx(void *);
+
+static void generated_channel(size_t capacity) {
+    keel_sl_sched_layout_t *sched = kova_sl_sched_alloc(sizeof(*sched), 1);
+    CHECK(sched);
+    // A sentinel pool is sufficient for controlled early delivery. No
+    // commit or submission is possible until this thread permits it.
+    sched->pool = (uintptr_t)sched;
+    keel_sl_task_layout_t *task = kova_sl_task_alloc_for_sched(sched, offsetof(keel_sl_task_layout_t, bytes));
+    CHECK(task && kova_sl_tc_claim_scheduled(task));
+    kova_sl_bind_ctx(task);
+    keel_mpmc_chan_t *ch = keel_mpmc_chan_create(capacity);
+    CHECK(ch);
+    int64_t channel = (intptr_t)ch, slot = -1;
+    int32_t status = 0;
+    CHECK(kova_sl_channel_arm_atomic(task, channel, (intptr_t)&slot, false, &status) == 1);
+    CHECK(!kova_sl_channel_finish_atomic(task, &slot));
+    CHECK(keel_mpmc_chan_try_send(ch, 123));
+    CHECK(slot == -1 && kova_tc_phase(kova_sl_tc_load(task)) == KOVA_TC_EARLY_NOTIFIED);
+    CHECK(kova_sl_channel_finish_atomic(task, &slot) && slot == 123);
+    CHECK(atomic_load(&task->status) == KEEL_WAIT_OK);
+    for (size_t i = 0; i < capacity; ++i) CHECK(keel_mpmc_chan_try_send(ch, 17));
+    CHECK(kova_sl_channel_arm_atomic(task, channel, 44, true, &status) == 1);
+    CHECK(keel_mpmc_chan_try_recv(ch, &slot));
+    CHECK(kova_sl_channel_finish_atomic(task, NULL));
+    for (size_t i = 0; i < capacity; ++i) CHECK(keel_mpmc_chan_try_recv(ch, &slot));
+    CHECK(slot == 44);
+    CHECK(kova_sl_channel_arm_atomic(task, channel, (intptr_t)&slot, false, &status) == 1);
+    CHECK(kova_sl_task_cancel_atomic(task, false));
+    CHECK(kova_sl_channel_finish_atomic(task, &slot) && slot == 44);
+    CHECK(atomic_load(&task->status) == KEEL_SYNC_WAIT_CANCELED);
+    keel_mpmc_chan_close(ch);
+    keel_mpmc_chan_destroy(ch);
+    kova_sl_unbind_ctx(task);
+    kova_sl_task_free((void *)task);
+    sched->pool = 0;
+    kova_sl_sched_free(sched);
+}
+
 int main(void) {
     task_generation();
+    size_t capacities[] = {0, 1, 2, 64, 1024};
+    for (unsigned i = 0; i < sizeof(capacities) / sizeof(*capacities); ++i)
+        generated_channel(capacities[i]);
 #ifndef _WIN32
     timeout_vs_transfer();
 #endif
