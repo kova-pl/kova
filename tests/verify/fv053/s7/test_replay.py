@@ -48,9 +48,11 @@ class Replay(unittest.TestCase):
         model = self.out / "lock.json"
         path = self.out / "sut.json"
         evidence = self.out / "out"
-        for fair in (True, False):
+        for fair, extra in ((True, False), (False, False), (False, True)):
             descriptor = json.loads(MODEL.read_bytes())
             descriptor["actions"][-1]["fair"] = fair
+            if extra:
+                descriptor["actions"].append(dict(descriptor["actions"][-1], name="Wake", fair=True))
             model.write_text(json.dumps(descriptor))
             self.invoke("check", model, "--emit-only", "--out", evidence)
             binding = json.loads((evidence / "binding.json").read_bytes())
@@ -58,12 +60,17 @@ class Replay(unittest.TestCase):
             encoded = json.dumps(diagnostic, separators=(",", ":")).encode()
             mapping = json.loads((HERE / "broken.json").read_bytes())
             mapping["model_sha256"] = binding["model_sha256"]
+            mapping["sourcemap_sha256"] = hashlib.sha256((evidence / "sourcemap.json").read_bytes()).hexdigest()
             mapping["properties"]["L_FreeAgain"] = "free_again"
             mapping["cycle"] = dict(close_action="Stuttering", method="stutter",
                                     fairness_digest=binding["fairness_digest"],
                                     diagnostic_sha256=hashlib.sha256(encoded).hexdigest())
             path.write_text(json.dumps(mapping))
             r = self.invoke("sim-replay", model, log, path)
+            if extra:
+                self.assertFalse(r["fairness_checked"])
+                self.assertEqual(r["status"], "inconclusive_liveness_replay")
+                continue
             self.assertTrue(r["cycle_closed"] and r["fairness_checked"], r)
             self.assertEqual(r["transitions_executed"], 3)
             # Release stays enabled but never runs on the stuttering loop.

@@ -29,6 +29,7 @@ pub struct SimAction {
 
 pub struct SimObservation {
     pub state: Vec[SimValue],
+    pub disabled_actions: Vec[String],
     pub enabled_actions: Vec[String],
     pub implementation_state_digest: String,
     pub event_digest: String,
@@ -152,13 +153,14 @@ impl SimSutAdapter for LockAdapter {
         let mut values = Vec[SimValue].new()
         values.push(boolean("alice",self.lock.alice))
         values.push(boolean("bob",self.lock.bob))
+        let mut disabled = Vec[String].new()
         let mut enabled = Vec[String].new()
-        if !self.lock.alice && !self.lock.bob { enabled.push("A_TakeAlice") }
-        if !self.lock.bob && (!self.fixed || !self.lock.alice) { enabled.push("A_TakeBob") }
-        if self.lock.alice || self.lock.bob { enabled.push("A_Release") }
+        if !self.lock.alice && !self.lock.bob { enabled.push("A_TakeAlice") } else { disabled.push("A_TakeAlice") }
+        if !self.lock.bob && (!self.fixed || !self.lock.alice) { enabled.push("A_TakeBob") } else { disabled.push("A_TakeBob") }
+        if self.lock.alice || self.lock.bob { enabled.push("A_Release") } else { disabled.push("A_Release") }
         if self.stutter { enabled.push("Stuttering") }
         let digest = blake3_hex(values[0].canonical_value + ":" + values[1].canonical_value)
-        return Ok(SimObservation { state:move values, enabled_actions:move enabled,
+        return Ok(SimObservation { state:move values, disabled_actions:move disabled, enabled_actions:move enabled,
             implementation_state_digest:digest, event_digest:self.event, error:"" })
     }
     pub fn property_holds(self, operator: String) -> Result[bool,String] {
@@ -171,6 +173,11 @@ impl SimSutAdapter for LockAdapter {
 
 fn enabled(obs: SimObservation, action: String) -> bool {
     for a in obs.enabled_actions.as_slice() { if a == action { return true } }
+    return false
+}
+
+fn disabled(obs: SimObservation, action: String) -> bool {
+    for a in obs.disabled_actions.as_slice() { if a == action { return true } }
     return false
 }
 
@@ -211,6 +218,7 @@ fn run_once[A: SimSutAdapter](mut adapter: A, trace: SimTrace, seed: u64,
         trace.close_action != "" && trace.fairness_bound
     let mut fair = Vec[bool].new()
     for _ in trace.weak_fair.as_slice() { fair.push(false) }
+    let mut complete = true
     let mut violated = true
     let mut entry = ""
     let mut closed = false
@@ -227,7 +235,10 @@ fn run_once[A: SimSutAdapter](mut adapter: A, trace: SimTrace, seed: u64,
             // some loop state. The edge entering the loop is not part of it.
             if cycle && i >= trace.back_to_state {
                 for k in 0..fair.len() {
-                    if !enabled(prev,trace.weak_fair[k]) || name == trace.weak_fair[k] { fair[k] = true }
+                    let action = trace.weak_fair[k]
+                    let off = disabled(prev,action)
+                    if enabled(prev,action) == off || prev.error != "" { complete = false }
+                    if off || name == action { fair[k] = true }
                 }
             }
             if !enabled(prev,name) { mismatch = i; break }
@@ -260,7 +271,7 @@ fn run_once[A: SimSutAdapter](mut adapter: A, trace: SimTrace, seed: u64,
         if closed && mismatch < 0 {
             let mut satisfied = true
             for ok in fair.as_slice() { if !ok { satisfied = false } }
-            if satisfied && violated { status = "reproduced" }
+            if complete && satisfied && violated { status = "reproduced" }
         }
     } else if mismatch < 0 {
         if trace.violation_kind == "INVARIANT" && !adapter.property_holds(trace.operator)? {
@@ -272,7 +283,7 @@ fn run_once[A: SimSutAdapter](mut adapter: A, trace: SimTrace, seed: u64,
         if status == "diverged" { mismatch = count }
     }
     return Ok(ImplementationReplayReceipt { status:status, states_checked:if mismatch < 0 { count+1 } else { mismatch },
-        transitions_executed:count, first_divergence:mismatch, cycle_closed:closed, fairness_checked:closed, trace_digest:blake3_hex(actual),
+        transitions_executed:count, first_divergence:mismatch, cycle_closed:closed, fairness_checked:closed && complete, trace_digest:blake3_hex(actual),
         decision_digest:blake3_hex(log.format_json()), deterministic:false })
 }
 
@@ -377,13 +388,18 @@ pub fn replay_lock(raw: String, m: SystemModel, files: Artifacts, diagnostic: St
         let (_,fairness,_) = model_sections(m)
         let action = j_get_str(map,cycle,"close_action")
         let mut resolved = action == "Stuttering" && adapter.stutter
+        let mut mapped = true
         let mut property_found = false
         for rule in m.rules.as_slice() {
             if rule.kind == "actions" && operator_name(rule) == action { resolved = true }
             if rule.kind == "liveness" && operator_name(rule) == op { property_found = true }
-            if rule.fair { weak_fair.push(operator_name(rule)) }
+            if rule.fair {
+                let fair_name = operator_name(rule)
+                if j_get(map,j_get(map,map.root,"actions"),fair_name) < 0 { mapped = false }
+                weak_fair.push(fair_name)
+            }
         }
-        if resolved && property_found && j_get_str(map,cycle,"diagnostic_sha256") == sha256_hex(diagnostic) &&
+        if mapped && resolved && property_found && j_get_str(map,cycle,"diagnostic_sha256") == sha256_hex(diagnostic) &&
             j_get_str(map,cycle,"fairness_digest") == fairness {
             close = action
             bound = true
