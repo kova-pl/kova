@@ -1,0 +1,143 @@
+package test_pco_site_parity
+
+import stage1.kova_hir_model.{
+    HirExpr, HirFunc, TypedHir,
+    HIR_EXPR_BINARY, HIR_EXPR_INDEX, HIR_EXPR_LOCAL, HIR_EXPR_UNARY,
+}
+import stage1.kova_hir_pool.{HIR_NONE, HIR_TID_I32, HIR_TID_I64, HIR_TID_U64, hir_u32}
+import stage1.kova_syntax_arena.{AstSpan}
+import stage1.pir.cbpir_emit.{pco_site}
+import stage1.pir.hir_to_cbpir_agg.{H2C_TOK_MINUS, H2C_TOK_PLUS, H2C_TOK_STAR}
+import stage1.pir.pco_plan.{PcoContext, pco_function}
+import stage1.storage.vec.{DomainVec}
+import stage1.verify.hir_to_smt.{VerifyVcGoal}
+import stage1.verify.proof_session.{pco_function_key, pco_operation_site}
+import stage1.verify.smt_emit.{SmtParamInfo}
+
+fn mk_span(start: u32, end: u32) -> AstSpan {
+    return AstSpan { file_id: 0, tok_start: start, tok_end: end, line: 1, col: 1 }
+}
+
+fn mk_goal(name: String, fact_kind: String, span: AstSpan) -> VerifyVcGoal {
+    return VerifyVcGoal {
+        fn_name: "ops",
+        goal_name: name,
+        kind: "safety",
+        proof_mode: "exact",
+        detail: name,
+        pco_fact_kind: fact_kind,
+        expr_fingerprint: "",
+        span: span,
+        semantic_smt: "(assert true)",
+        smt2: "",
+        params: DomainVec[SmtParamInfo].new(),
+        used_axioms: DomainVec.new(),
+    }
+}
+
+fn assert_site_parity(hir: TypedHir, f: HirFunc, ctx: PcoContext,
+                      eid: u32, goal_name: String, fact_kind: String, span: AstSpan) {
+    let g = mk_goal(goal_name, fact_kind, span)
+    let ps = pco_operation_site(
+        hir, f, g,
+        ctx.source_digest, ctx.dependency_digest, ctx.target, ctx.config, 64,
+    ) ?? { assert_msg(false, "pco_operation_site returned None for " + goal_name); return }
+    let ce = pco_site(hir, ctx, f.def_id, eid, false) ?? {
+        assert_msg(false, "cbpir_emit.pco_site returned None for " + goal_name)
+        return
+    }
+    assert_eq(ps.function_key.format(), ce.function_key.format())
+    assert_eq(ps.operation_id, ce.operation_id)
+    assert_eq(ps.operation_kind, ce.operation_kind)
+    assert_eq(ps.operand_identity, ce.operand_identity)
+    assert_eq(ps.type_identity, ce.type_identity)
+    assert_eq(ps.bit_width, ce.bit_width)
+    assert_eq(ps.signedness, ce.signedness)
+    assert_eq(ps.control_flow_context, ce.control_flow_context)
+    assert_eq(ps.format(), ce.format())
+}
+
+@test("proof_session pco_operation_site matches cbpir_emit pco_site bit-for-bit")
+fn parity() {
+    let mut hir = TypedHir.new("parity.pkg")
+    hir.module.target_ptr_size = 8
+    let name_sym = hir.pool.intern_sym("ops")
+    let link_sym = hir.pool.intern_sym("kova_fn_parity_pkg__ops")
+    let f = HirFunc {
+        is_header: false,
+        def_id: 0,
+        name_sym: name_sym,
+        link_sym: link_sym,
+        export_sym: HIR_NONE,
+        owner_type_id: HIR_NONE,
+        impl_id: HIR_NONE,
+        is_pub: true,
+        is_imported: false,
+        is_method: false,
+        is_extern: false,
+        is_const_fn: false,
+        is_comptime: false,
+        is_generic: false,
+        is_poly_witness: false,
+        type_param_start: 0,
+        type_param_len: 0,
+        param_start: 0,
+        param_len: 0,
+        ret_type: HIR_TID_I64,
+        cbpir_flags: 0,
+        effect_flags: 0,
+        effects_of_param_mask: 0,
+        body_id: 3,
+        span: mk_span(0, 100),
+    }
+    hir.funcs.push(f)
+
+    // Expression 0: local x: i32
+    hir.exprs.push(HirExpr { kind: HIR_EXPR_LOCAL, flags: 0, type_id: HIR_TID_I32, span: mk_span(1, 2), data0: 0, data1: 0, data2: 0, data3: 0 })
+    // Expression 1: local y: i32
+    hir.exprs.push(HirExpr { kind: HIR_EXPR_LOCAL, flags: 0, type_id: HIR_TID_I32, span: mk_span(3, 4), data0: 1, data1: 0, data2: 0, data3: 0 })
+    // Expression 2: local idx: u64
+    hir.exprs.push(HirExpr { kind: HIR_EXPR_LOCAL, flags: 0, type_id: HIR_TID_U64, span: mk_span(5, 6), data0: 2, data1: 0, data2: 0, data3: 0 })
+    // Expression 3: local arr base (type id HIR_TID_I64 placeholder)
+    hir.exprs.push(HirExpr { kind: HIR_EXPR_LOCAL, flags: 0, type_id: HIR_TID_I64, span: mk_span(7, 8), data0: 3, data1: 0, data2: 0, data3: 0 })
+
+    // Expression 4: x + y
+    let sp_add = mk_span(10, 15)
+    hir.exprs.push(HirExpr { kind: HIR_EXPR_BINARY, flags: 0, type_id: HIR_TID_I32, span: sp_add, data0: hir_u32(H2C_TOK_PLUS), data1: 0, data2: 1, data3: 0 })
+    // Expression 5: x - y
+    let sp_sub = mk_span(20, 25)
+    hir.exprs.push(HirExpr { kind: HIR_EXPR_BINARY, flags: 0, type_id: HIR_TID_I32, span: sp_sub, data0: hir_u32(H2C_TOK_MINUS), data1: 0, data2: 1, data3: 0 })
+    // Expression 6: x * y
+    let sp_mul = mk_span(30, 35)
+    hir.exprs.push(HirExpr { kind: HIR_EXPR_BINARY, flags: 0, type_id: HIR_TID_I32, span: sp_mul, data0: hir_u32(H2C_TOK_STAR), data1: 0, data2: 1, data3: 0 })
+    // Expression 7: -x
+    let sp_neg = mk_span(40, 42)
+    hir.exprs.push(HirExpr { kind: HIR_EXPR_UNARY, flags: 0, type_id: HIR_TID_I32, span: sp_neg, data0: hir_u32(H2C_TOK_MINUS), data1: 0, data2: 0, data3: 0 })
+    // Expression 8: arr[idx] (read)
+    let sp_idx_r = mk_span(50, 58)
+    hir.exprs.push(HirExpr { kind: HIR_EXPR_INDEX, flags: 0, type_id: HIR_TID_I64, span: sp_idx_r, data0: 3, data1: 2, data2: 0, data3: 0 })
+    // Expression 9: arr[idx] (store)
+    let sp_idx_w = mk_span(60, 68)
+    hir.exprs.push(HirExpr { kind: HIR_EXPR_INDEX, flags: 0, type_id: HIR_TID_I64, span: sp_idx_w, data0: 3, data1: 2, data2: 0, data3: 0 })
+
+    let ctx = PcoContext {
+        source_digest: "src-digest-v2",
+        dependency_digest: "dep-digest-v2",
+        target: "host",
+        config: "release",
+        pointer_bytes: 8,
+    }
+    let fn_ce = pco_function(ctx, hir.module.pkg_name, "kova_fn_parity_pkg__ops", f.def_id)
+    let fn_ps = pco_function_key(
+        hir.module.pkg_name, "kova_fn_parity_pkg__ops", f.def_id,
+        ctx.source_digest, ctx.dependency_digest, ctx.target, ctx.config,
+    )
+    assert_eq(fn_ps.format(), fn_ce.format())
+
+    assert_site_parity(hir, f, ctx, 4, "overflow_add", "proved_no_overflow", sp_add)
+    assert_site_parity(hir, f, ctx, 5, "overflow_sub", "proved_no_overflow", sp_sub)
+    assert_site_parity(hir, f, ctx, 6, "overflow_mul", "proved_no_overflow", sp_mul)
+    assert_site_parity(hir, f, ctx, 7, "overflow_neg", "proved_no_overflow", sp_neg)
+    assert_site_parity(hir, f, ctx, 8, "index_bounds", "proved_in_bounds", sp_idx_r)
+    assert_site_parity(hir, f, ctx, 9, "index_bounds_store", "proved_in_bounds", sp_idx_w)
+}

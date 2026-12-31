@@ -389,11 +389,31 @@ fn solve_vc(session: ProofSession, vc_context: FunctionKey, goal: VerifyVcGoal,
     return (result, false)
 }
 
+pub fn pco_function_key(pkg: String, link: String, fid: u32,
+                        source_digest: String, dependency_digest: String,
+                        target_id: String, target_config: String) -> FunctionKey {
+    return FunctionKey.new(ProofInputV1 {
+        package_identity: pkg,
+        function_id: fmt_i64(builtin.to[i64](fid)),
+        function_name: link,
+        concrete_type_args: Vec[String].new(),
+        body_digest: source_digest,
+        contract_digest: source_digest,
+        measure_digest: source_digest,
+        dependency_digest: dependency_digest,
+        frame_digest: source_digest,
+        target_id: target_id,
+        target_config: target_config,
+    })
+}
+
 // An operation is identified within its module/function using canonical HIR
-// expression ID, operator name, operand HIR IDs, and canonical types matching
-// `stage1.pir.cbpir_emit.pco_site`. Spans only join a goal to its producer.
-// Ambiguous or synthetic operations carry no rewrite authority.
-fn operation_site(hir: TypedHir, f: HirFunc, key: FunctionKey, goal: VerifyVcGoal, ptr_bits: i64) -> Option[SiteKey] {
+// expression ID, operator name, operand HIR IDs, numeric type IDs, and body
+// control-flow context matching `stage1.pir.cbpir_emit.pco_site` bit-for-bit.
+// Spans only join a goal to its producer. Ambiguous or synthetic operations
+// carry no rewrite authority.
+fn operation_site_for_context(hir: TypedHir, f: HirFunc, key: FunctionKey, ctx_digest: String,
+                              goal: VerifyVcGoal, ptr_bits: i64) -> Option[SiteKey] {
     let kind = if goal.pco_fact_kind == "proved_no_overflow" { FactKind.NoOverflow }
         else if goal.pco_fact_kind == "proved_in_bounds" { FactKind.InBounds }
         else if goal.pco_fact_kind == "proved_nonzero_div" { FactKind.NonZeroDiv }
@@ -437,13 +457,31 @@ fn operation_site(hir: TypedHir, f: HirFunc, key: FunctionKey, goal: VerifyVcGoa
         let eid = hir_u32(position)
         let op_id = "expr:" + hir_fmt_u32(eid)
         let operands = hir_fmt_u32(lhs) + "/" + hir_fmt_u32(rhs)
-        let type_id = hir.pool.canonical_type_key(base_tid) + "/" + hir.pool.canonical_type_key(tid)
+        let type_id = hir_fmt_u32(base_tid) + "/" + hir_fmt_u32(tid)
+        let cf_ctx = "body:" + hir_fmt_u32(f.body_id) + "/" + ctx_digest
         selected = Some(SiteKey { function_key: key, operation_id: op_id,
             operation_kind: op_name, fact_kind: Some(kind), operand_identity: operands,
             type_identity: type_id, bit_width: ty.bits, signedness: ty.signed,
-            control_flow_context: blake3_hex(goal.semantic_smt) })
+            control_flow_context: cf_ctx })
     }
     return selected
+}
+
+fn operation_site(hir: TypedHir, f: HirFunc, key: FunctionKey, goal: VerifyVcGoal, ptr_bits: i64) -> Option[SiteKey] {
+    return operation_site_for_context(hir, f, key, key.format(), goal, ptr_bits)
+}
+
+// Produces a `SiteKey` bit-for-bit identical to `stage1.pir.cbpir_emit.pco_site`.
+pub fn pco_operation_site(hir: TypedHir, f: HirFunc, goal: VerifyVcGoal,
+                          source_digest: String, dependency_digest: String,
+                          target_id: String, target_config: String,
+                          ptr_bits: i64) -> Option[SiteKey] {
+    if f.is_imported || f.is_generic || f.body_id == HIR_NONE || f.link_sym == HIR_NONE { return None }
+    let link = hir.pool.sym_text(f.link_sym)
+    if link == "" { return None }
+    let fn_key = pco_function_key(hir.module.pkg_name, link, f.def_id,
+        source_digest, dependency_digest, target_id, target_config)
+    return operation_site_for_context(hir, f, fn_key, source_digest, goal, ptr_bits)
 }
 
 pub struct FunctionProof {

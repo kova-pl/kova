@@ -37,13 +37,24 @@ class AuditSmtU128SourceContractTests(unittest.TestCase):
         self.assertNotIn('"smt.v1"', proof_session)
         self.assertIn("fn_cache_key(key)", proof_session)
 
-        # Canonical PCO proof identity matches cbpir_emit.pco_site format.
-        op_fn = proof_session.split("fn operation_site(", 1)[1].split("pub struct FunctionProof", 1)[0]
+        # Canonical PCO proof identity matches cbpir_emit.pco_site format bit-for-bit.
+        op_fn = proof_session.split("fn operation_site_for_context(", 1)[1].split("pub struct FunctionProof", 1)[0]
         self.assertIn('"expr:" + hir_fmt_u32(eid)', op_fn)
         self.assertIn("canonical_pco_op(goal.goal_name)", op_fn)
         self.assertIn("op_token_matches(goal.goal_name,", op_fn)
         self.assertIn('hir_fmt_u32(lhs) + "/" + hir_fmt_u32(rhs)', op_fn)
+        self.assertIn('hir_fmt_u32(base_tid) + "/" + hir_fmt_u32(tid)', op_fn)
+        self.assertIn('"body:" + hir_fmt_u32(f.body_id) + "/" + ctx_digest', op_fn)
+        self.assertIn("pub fn pco_operation_site(", op_fn)
+        self.assertIn("pco_function_key(", proof_session)
+        self.assertNotIn("hir.pool.canonical_type_key(base_tid)", op_fn)
         self.assertNotIn('f"hir:{ordinal}"', op_fn)
+
+        # Indexed store VC must use lhs_e.span so operation_site resolves HIR_EXPR_INDEX.
+        self.assertIn(
+            'ctx.add_vc("index_bounds_store", "safety", "slice/array write index bounds check", lhs_e.span,',
+            hir_to_smt,
+        )
 
     def test_pure_lf(self):
         for rel in (
@@ -243,10 +254,30 @@ pub fn main() -> i32 {
 """,
             ),
         ]
+        trap_markers = ("out of bounds", "trap", "panic", "abort")
         for name, src in cases:
             with self.subTest(case=name):
                 res = self._build_and_run(name, src)
-                self.assertNotEqual(res.returncode, 0, f"{name}: expected runtime bounds trap, got exit 0")
+                output = (res.stdout + "\n" + res.stderr).lower()
+                is_signal_trap = res.returncode < 0
+                is_msg_trap = res.returncode not in (0, 1) and any(m in output for m in trap_markers)
+                self.assertTrue(
+                    is_signal_trap or is_msg_trap,
+                    f"{name}: expected runtime bounds trap (signal < 0 or trap message with rc not in (0, 1)), "
+                    f"got rc={res.returncode}, stdout={res.stdout!r}, stderr={res.stderr!r}",
+                )
+
+    def test_pco_site_key_exact_parity_with_cbpir_emit(self):
+        parity_kova = REPO_ROOT / "tests/wave052/audit_smt_u128/test_pco_site_parity.kova"
+        self.assertTrue(parity_kova.is_file(), f"missing {parity_kova}")
+        env = dict(os.environ)
+        env["KOVA_SOURCE_ROOT"] = str(REPO_ROOT)
+        env["KOVA_STD_DIR"] = str(REPO_ROOT / "std")
+        proc = subprocess.run(
+            [KOVA_BIN, "test", str(parity_kova)],
+            text=True, capture_output=True, env=env, timeout=180,
+        )
+        self.assertEqual(proc.returncode, 0, f"parity test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
 
     def test_pco_emit_facts_v2_and_hex_site_key(self):
         src = """package audit_pco_v2
@@ -269,6 +300,35 @@ pub fn read_zero(a: []i64, i: u64) -> i64 {
         item = facts["functions"][0]["facts"][0]
         self.assertRegex(item["site_key"], re.compile(r"^[0-9a-f]{64}$"))
         self.assertRegex(item["vc_key"], re.compile(r"^[0-9a-f]{64}$"))
+
+    def test_indexed_store_publishes_in_bounds_fact(self):
+        src = """package audit_store_fact
+@requires(i == 0u64)
+pub fn write_zero(i: u64) -> i64 {
+    let mut a: [1]i64 = [0]
+    a[i] = 7
+    return a[0]
+}
+"""
+        facts_path = self.root / "store_facts.json"
+        kova_path = self.root / "store_fact.kova"
+        kova_path.write_text(src, encoding="utf-8", newline="\n")
+        env = dict(os.environ)
+        env["KOVA_VERIFY_CACHE_DIR"] = str(self.root / "cache-store-fact")
+        proc = subprocess.run(
+            [KOVA_BIN, "verify", str(kova_path), "--json", "--solver", Z3_BIN, "--emit-facts", str(facts_path)],
+            text=True, capture_output=True, env=env, timeout=180,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        facts = json.loads(facts_path.read_text(encoding="utf-8"))
+        self.assertTrue(facts["functions"], f"expected published store fact function, got {facts}")
+        store_facts = [
+            f for f in facts["functions"][0]["facts"]
+            if f["vc_goal"] == "index_bounds_store" and f["fact"] == "proved_in_bounds"
+        ]
+        self.assertTrue(store_facts, f"expected index_bounds_store proved_in_bounds fact, got {facts}")
+        self.assertRegex(store_facts[0]["site_key"], re.compile(r"^[0-9a-f]{64}$"))
+        self.assertRegex(store_facts[0]["vc_key"], re.compile(r"^[0-9a-f]{64}$"))
 
 
 if __name__ == "__main__":
