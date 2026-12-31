@@ -40,6 +40,8 @@ typedef struct sl_task_slab_bucket {
     uint64_t hits;
     uint64_t misses;
     uint64_t local_frees;
+    void* remote_cursor;
+    size_t remote_cursor_count; /* records consumed from this detached list */
     _Alignas(64) _Atomic(void*) remote_head;
     _Atomic size_t remote_count;
     _Atomic uint64_t remote_frees;
@@ -1209,6 +1211,8 @@ static void sl_task_slab_pool_destroy(sl_task_slab_pool_t* pool) {
         b->local_count = 0;
         void* remote = atomic_exchange_explicit(&b->remote_head, NULL, memory_order_acq_rel);
         drained += sl_free_task_chain(remote);
+        drained += sl_free_task_chain(b->remote_cursor);
+        b->remote_cursor = NULL;
         atomic_store_explicit(&b->remote_count, 0u, memory_order_relaxed);
     }
     if (pool->ext_mags) {
@@ -1311,14 +1315,22 @@ static void* sl_spill_pop_batch(sl_task_slab_pool_t* pool, size_t max_count, siz
     return head;
 }
 
+static bool sl_remote_slice_done(size_t count, uint64_t start) {
+    return count >= 32 || keel_monotonic_now_ns() - start >= 10000;
+}
+
 static void sl_bucket_drain_remote(sl_task_slab_pool_t* pool, sl_task_slab_bucket_t* b) {
-    void* batch = atomic_exchange_explicit(&b->remote_head, NULL, memory_order_acq_rel);
-    if (!batch) return;
+    if (!b->remote_cursor) {
+        b->remote_cursor = atomic_exchange_explicit(&b->remote_head, NULL, memory_order_acq_rel);
+        b->remote_cursor_count = 0;
+    }
+    if (!b->remote_cursor) return;
+    uint64_t start = keel_monotonic_now_ns();
     size_t remote_n = 0;
     void* excess_head = NULL;
     void* excess_tail = NULL;
     size_t excess_n = 0;
-    void* cur = batch;
+    void* cur = b->remote_cursor;
     while (cur) {
         sl_task_platform_t* p = sl_task_platform_of((sl_task_view_t*)cur);
         void* next = p->slab_next;
@@ -1334,7 +1346,10 @@ static void sl_bucket_drain_remote(sl_task_slab_pool_t* pool, sl_task_slab_bucke
             ++excess_n;
         }
         cur = next;
+        if (sl_remote_slice_done(remote_n, start)) break;
     }
+    b->remote_cursor = cur;
+    b->remote_cursor_count += remote_n;
     atomic_fetch_sub_explicit(&b->remote_count, remote_n, memory_order_relaxed);
     if (excess_head) {
         sl_spill_push_chain(pool, excess_head, excess_tail, excess_n);
@@ -1348,7 +1363,7 @@ static sl_task_view_t* sl_task_slab_alloc_raw(sl_task_slab_pool_t* pool, int32_t
     *out_owner_idx = (int32_t)bidx;
     if (bidx >= 0) {
         sl_task_slab_bucket_t* b = &pool->buckets[bidx];
-        if (!b->local_head && atomic_load_explicit(&b->remote_head, memory_order_acquire) != NULL) {
+        if (!b->local_head && (b->remote_cursor || atomic_load_explicit(&b->remote_head, memory_order_acquire))) {
             sl_bucket_drain_remote(pool, b);
         }
         if (!b->local_head) {
@@ -2440,6 +2455,7 @@ typedef struct sl_tw_sleep_slab {
 struct sl_tw_sleep_pool {
     _Alignas(64) sl_tw_sleep_entry_t* local_free;
     sl_tw_sleep_slab_t* slabs;
+    sl_tw_sleep_entry_t* remote_cursor;
     _Atomic uint64_t owner_tid;
     size_t slab_count;
     size_t total_entries;
@@ -2472,7 +2488,9 @@ static void sl_tw_pool_free_final(sl_tw_sleep_pool_t* p, bool was_deferred) {
         free(slab);
         slab = next;
     }
+    /* Both free lists and the retained suffix belong to the slabs. */
     p->slabs = NULL;
+    p->remote_cursor = NULL;
     p->local_free = NULL;
     atomic_store_explicit(&p->remote_free, NULL, memory_order_relaxed);
     p->slab_count = 0u;
@@ -2539,14 +2557,17 @@ static void sl_tw_pools_destroy(sl_tw_sleep_pool_t** pools, size_t count) {
 }
 
 static void sl_tw_pool_drain_remote(sl_tw_sleep_pool_t* pool) {
-    sl_tw_sleep_entry_t* batch = atomic_exchange_explicit(&pool->remote_free, NULL,
-                                                          memory_order_acquire);
-    while (batch) {
-        sl_tw_sleep_entry_t* next = batch->free_next;
-        batch->free_next = pool->local_free;
-        pool->local_free = batch;
-        batch = next;
-    }
+    if (!pool->remote_cursor)
+        pool->remote_cursor = atomic_exchange_explicit(&pool->remote_free, NULL, memory_order_acq_rel);
+    if (!pool->remote_cursor) return;
+    uint64_t start = keel_monotonic_now_ns();
+    size_t count = 0;
+    do {
+        sl_tw_sleep_entry_t* entry = pool->remote_cursor;
+        pool->remote_cursor = entry->free_next;
+        entry->free_next = pool->local_free;
+        pool->local_free = entry;
+    } while (pool->remote_cursor && !sl_remote_slice_done(++count, start));
 }
 
 static sl_tw_sleep_entry_t* sl_tw_sleep_alloc(sl_tw_sleep_pool_t* pool) {
