@@ -21,14 +21,13 @@
 package stage1.pir.cleanup_verify
 
 import stage1.pir.coro_certificate.{EmittedPods, check_emission}
-import stage1.pir.pir_coro_frame.{CORO_CLEANUP_MEM_POP}
 import stage1.pir.cleanup_obligations.{
     CLEANUP_ERR_DOUBLE_DROP, CLEANUP_ERR_LEAKED, CLEANUP_EXIT_ERROR, CLEANUP_EXIT_NORMAL,
     CLEANUP_OK, CleanupProblem, CleanupReport, EDGE_DROP_OBLIGATION, PLACE_AGG, PLACE_FIELD,
     CoPlaceHead, PLACE_WHOLE, co_parse_place_sym, cleanup_code_name, cleanup_report_new, cleanup_verify, cleanup_reachable_blocks,
 }
 import stage1.pir.cbpir_format.{
-    CbpirBlock, CbpirInternPool, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_MEM_POP, CBPIR_MEM_PUSH, CBPIR_OP_MEM_OP,
+    CbpirBlock, CbpirInternPool, CBPIR_MEM_POP, CBPIR_MEM_PUSH, CBPIR_OP_MEM_OP,
     CBPIR_NONE, CBPIR_OP_AGGREGATE, CBPIR_OP_CONST, CBPIR_OP_DEFER, CBPIR_OP_FIELD,
     CBPIR_OP_LET, CBPIR_OP_SET, CBPIR_OP_VAR, CBPIR_OP_WITH_EXPR,
     CBPIR_XTAG_BLOCK, CBPIR_XTAG_SYM, CBPIR_XTAG_VALUE, CbpirInst, CbpirPod,
@@ -747,41 +746,13 @@ pub fn verify_manager_cleanup(plan: ManagerCleanupPlan, pool: CbpirInternPool,
     return Ok(void)
 }
 
-// Splitter integration point. Use the actual role IDs from split_with_evidence.
-// Replay the independent CFG and mask checks before inspecting the actions.
-// A resume can contain several alternative pop sites for one push. Destroy
-// has one cancellation arm per installed bit, even for a nested binding.
+// The certificate issuer and replay validator both use check_emission.
 pub fn verify_manager_split_cleanup(e: EmittedPods) -> Result[void, String] {
     if e.resume == e.destroy || !e.originals.contains(e.plan.fn_id) {
         return Err("E1829 manager_cleanup_unverified: missing split origin or roles")
     }
     check_emission(e) catch |detail| {
         return Err("E1829 manager_cleanup_unverified: " + detail)
-    }
-    let mut expected: i64 = 0
-    for site in e.plan.cleanups {
-        if site.kind == CORO_CLEANUP_MEM_POP { expected += 1 }
-    }
-    for role in 0..2 {
-        let fid = if role == 0 { e.resume } else { e.destroy }
-        let decl = e.pool.funcs.index_get(hir_i64(fid))
-        let pod = e.pool.pods.index_get(hir_i64(decl.pod_index))
-        let mut pushes: i64 = 0
-        let mut pops: i64 = 0
-        for i in 0..hir_i64(pod.insts_len) {
-            let ins = e.pool.insts.index_get(hir_i64(pod.insts_start) + i)
-            if ins.opcode == CBPIR_OP_MEM_OP && ins.op2 == CBPIR_MEM_PUSH { pushes += 1 }
-            if ins.opcode != CBPIR_OP_CALL && ins.opcode != CBPIR_OP_CALL_RESOLVED { continue }
-            if hir_i64(ins.op2) >= e.pool.funcs.len() { continue }
-            let target = e.pool.funcs.index_get(hir_i64(ins.op2))
-            if e.pool.sym_str(target.link_sym) == "keel_mem_pop" { pops += 1 }
-        }
-        if role == 0 && (pushes != expected || pops < expected) {
-            return Err("E1829 manager_cleanup_unverified: incomplete resume binding or cleanup")
-        }
-        if role == 1 && (pushes != 0 || pops != expected) {
-            return Err("E1829 manager_cleanup_unverified: missing or duplicated cancellation cleanup")
-        }
     }
     return Ok(void)
 }

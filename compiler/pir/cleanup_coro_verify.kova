@@ -1,17 +1,20 @@
 package stage1.pir.cleanup_coro_verify
 
 import stage1.pir.cbpir_format.{
-    CBPIR_IF_AUX_A, CBPIR_NONE, CBPIR_OP_ADDR_LOCAL, CBPIR_OP_BIT_AND, CBPIR_OP_BIT_OR,
+    CBPIR_MEM_PUSH, CBPIR_MEM_POP, CBPIR_OP_MEM_OP, CBPIR_IF_AUX_A, CBPIR_NONE, CBPIR_OP_ADDR_LOCAL, CBPIR_OP_BIT_AND, CBPIR_OP_BIT_OR,
     CBPIR_OP_BRANCH, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CONST,
     CBPIR_OP_EXPR_STMT, CBPIR_OP_FIELD, CBPIR_OP_FN_ADDR, CBPIR_OP_JUMP, CBPIR_OP_MATCH,
     CBPIR_OP_MATCH_ARM, CBPIR_OP_NE, CBPIR_OP_RETURN, CBPIR_OP_STORE, CBPIR_OP_SWITCH,
     CBPIR_OP_UNREACHABLE, CBPIR_OP_VAR, CBPIR_TY_ARRAY, CBPIR_XTAG_VALUE, CbpirInst, CbpirInternPool, CbpirPod,
 }
 import stage1.pir.pir_coro_frame.{
+    CORO_HDR_FLAGS, KOVA_CORO_HDR_COMPLETED, KOVA_CORO_STATE_DONE,
     CORO_CLEANUP_MEM_POP, CORO_CLEANUP_DEFER, CORO_FLD_FIRST_PAYLOAD, CORO_HDR_DESTROY_FN, CORO_HDR_STATE,
     PirCoroPlan, cf_i64, cf_u32,
 }
 import stage1.pir.pir_coro_layout.{cleanup_bit, cleanup_word_count, storage_fits, storage_shape}
+import std.fmt.{fmt_i64}
+import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 
 fn ccv_inst(pool: CbpirInternPool, pod: CbpirPod, id: u32) -> Option[CbpirInst] {
@@ -199,6 +202,205 @@ fn ccv_manager_pop(pool: CbpirInternPool, ins: CbpirInst) -> bool {
         pool.sym_str(target.link_sym) == "keel_mem_pop"
 }
 
+// The splitter emits a straight-line action between an active-bit test
+// and its skip successor. Check even arms that are disarmed on this path.
+fn ccv_manager_arm(pool: CbpirInternPool, pod: CbpirPod, plan: PirCoroPlan,
+                   branch: CbpirInst, word: u32, bit: u64) -> bool {
+    if branch.op1 >= pod.blocks_len || branch.op2 >= pod.blocks_len || branch.op1 == branch.op2 { return false }
+    let arm = pool.blocks.index_get(cf_i64(pod.blocks_start) + cf_i64(branch.op1))
+    let n = cf_i64(arm.insts_len)
+    if n < 3 { return false }
+    for j in 0..n - 3 {
+        let op = ccv_inst(pool, pod, ccv_extra(pool, arm.insts_start, j)) ?? { return false }
+        if ccv_manager_pop(pool, op) || op.opcode == CBPIR_OP_STORE || op.opcode == CBPIR_OP_MEM_OP { return false }
+    }
+    let clear = ccv_inst(pool, pod, ccv_extra(pool, arm.insts_start, n - 3)) ?? { return false }
+    let pop = ccv_inst(pool, pod, ccv_extra(pool, arm.insts_start, n - 2)) ?? { return false }
+    let jump = ccv_inst(pool, pod, ccv_extra(pool, arm.insts_start, n - 1)) ?? { return false }
+    return ccv_mask_update(pool, pod, clear, plan.frame_ptr_type_id, word, CBPIR_OP_BIT_AND, ~bit) &&
+        ccv_manager_pop(pool, pop) && pop.op1 == 0 && jump.opcode == CBPIR_OP_JUMP && jump.op0 == branch.op2
+}
+
+// Intern stack prefixes so loops revisit exactly the same state. Bit
+// numbers are identities, not a substitute for dynamic registration order.
+struct ManagerNode {
+    bit: u32,
+    parent: i64,
+}
+
+struct ManagerPath {
+    destroy: bool,
+    block: u32,
+    top: i64,
+    state: u64 = 0,
+}
+
+fn ccv_manager_push(nodes: DomainVec[ManagerNode], top: i64, bit: u32) -> i64 {
+    for i in 0..nodes.len() {
+        let node = nodes.index_get(i)
+        if node.parent == top && node.bit == bit { return i }
+    }
+    nodes.push(ManagerNode { bit: bit, parent: top })
+    return nodes.len() - 1
+}
+
+fn ccv_manager_live(nodes: DomainVec[ManagerNode], top: i64, bit: u32) -> bool {
+    let mut i = top
+    while i >= 0 {
+        let node = nodes.index_get(i)
+        if node.bit == bit { return true }
+        i = node.parent
+    }
+    return false
+}
+
+fn ccv_manager_paths(pool: CbpirInternPool, plan: PirCoroPlan, resume: CbpirPod,
+                     destroy: CbpirPod) -> Result[void, String] {
+    let error = "E1829 manager_cleanup_unverified: "
+    let frame = plan.frame_ptr_type_id
+    let sites = DomainVec[u32].new()
+    defer sites.drop()
+    for site in plan.cleanups {
+        if site.kind == CORO_CLEANUP_MEM_POP { sites.push(site.bit_idx) }
+    }
+    if sites.is_empty() {
+        for pod in [resume, destroy] {
+            for i in 0..cf_i64(pod.insts_len) {
+                let op = pool.insts.index_get(cf_i64(pod.insts_start) + i)
+                if ccv_manager_pop(pool, op) || (op.opcode == CBPIR_OP_MEM_OP &&
+                    (op.op2 == CBPIR_MEM_PUSH || op.op2 == CBPIR_MEM_POP)) {
+                    return Err(error + "Manager action without a cleanup bit")
+                }
+            }
+        }
+        return Ok(void)
+    }
+    let nodes = DomainVec[ManagerNode].new()
+    let work = DomainVec[ManagerPath].new()
+    let seen = DomainMap[String, bool].new()
+    defer nodes.drop()
+    defer work.drop()
+    defer seen.drop()
+    work.push(ManagerPath { destroy: false, block: resume.entry_block, top: -1 })
+    work.push(ManagerPath { destroy: true, block: destroy.entry_block, top: -1 })
+    while let Some(path) = work.pop() {
+        let pod = if path.destroy { destroy } else { resume }
+        if path.block >= pod.blocks_len { return Err(error + "invalid action edge") }
+        let key = fmt_i64(cf_i64(pod.fn_id)) + "/" + fmt_i64(cf_i64(path.block)) +
+            "/" + fmt_i64(path.top) + "/" + fmt_i64(builtin.bitcast[i64](path.state))
+        if seen.contains(key) { continue }
+        // Fail closed on path explosion instead of merging distinct stacks.
+        if seen.len() >= 64 * (cf_i64(resume.blocks_len) + cf_i64(destroy.blocks_len)) {
+            return Err(error + "too many distinct Manager paths")
+        }
+        let _ = seen.insert(key, true)
+        let block = pool.blocks.index_get(cf_i64(pod.blocks_start) + cf_i64(path.block))
+        let mut next = path
+        let mut pending_push = false
+        let mut pending_pop = false
+        for j in 0..cf_i64(block.insts_len) {
+            let ins = ccv_inst(pool, pod, ccv_extra(pool, block.insts_start, j)) ?? {
+                return Err(error + "invalid action instruction")
+            }
+            let op = ins.opcode
+            if ccv_manager_pop(pool, ins) {
+                if !pending_pop || ins.op1 != 0 { return Err(error + "excess or disarmed pop") }
+                pending_pop = false
+                continue
+            }
+            if pending_pop { return Err(error + "missing pop after disarm") }
+            if op == CBPIR_OP_MEM_OP && ins.op2 == CBPIR_MEM_POP { return Err(error + "unregistered raw pop") }
+            if op == CBPIR_OP_MEM_OP && ins.op2 == CBPIR_MEM_PUSH {
+                if pending_push || path.destroy { return Err(error + "unexpected push") }
+                pending_push = true
+            }
+            if op == CBPIR_OP_STORE {
+                let field = ccv_store_field(pool, pod, ins, frame)
+                if field == CORO_HDR_STATE {
+                    next.state = ccv_const(pool, pod, ins.op1) ?? { return Err(error + "unknown continuation") }
+                }
+                for idx in sites {
+                    let word = plan.physical_field(plan.cleanup_field(idx))
+                    if field != word { continue }
+                    let bit = cleanup_bit(idx)
+                    let update = ccv_inst(pool, pod, ins.op1) ?? { return Err(error + "unknown mask update") }
+                    let bits = ccv_const(pool, pod, update.op1) ?? { return Err(error + "unknown update bits") }
+                    if update.opcode == CBPIR_OP_BIT_OR && (bits & bit) != 0 {
+                        if !pending_push || ccv_manager_live(nodes, next.top, idx) ||
+                           !ccv_mask_update(pool, pod, ins, frame, word, CBPIR_OP_BIT_OR, bit) {
+                            return Err(error + "unmatched Manager installation")
+                        }
+                        pending_push = false
+                        next.top = ccv_manager_push(nodes, next.top, idx)
+                    } else if update.opcode == CBPIR_OP_BIT_AND && (bits & bit) == 0 {
+                        if next.top < 0 || nodes.index_get(next.top).bit != idx ||
+                           !ccv_mask_update(pool, pod, ins, frame, word, CBPIR_OP_BIT_AND, ~bit) {
+                            return Err(error + "inactive or out-of-order disarm")
+                        }
+                        next.top = nodes.index_get(next.top).parent
+                        pending_pop = true
+                    }
+                }
+            }
+            if op == CBPIR_OP_BRANCH {
+                let mut known = false
+                let mut active = false
+                for idx in sites {
+                    let word = plan.physical_field(plan.cleanup_field(idx))
+                    let bit = cleanup_bit(idx)
+                    if ccv_mask_test(pool, pod, ins.op0, frame, word) != bit { continue }
+                    if !ccv_manager_arm(pool, pod, plan, ins, word, bit) {
+                        return Err(error + "malformed Manager action arm")
+                    }
+                    known = true
+                    active = ccv_manager_live(nodes, next.top, idx)
+                }
+                if path.destroy && ccv_mask_test(pool, pod, ins.op0, frame, CORO_HDR_FLAGS) == KOVA_CORO_HDR_COMPLETED {
+                    known = true
+                    active = next.state == KOVA_CORO_STATE_DONE
+                }
+                if !known || active { next.block = ins.op1; work.push(next) }
+                if !known || !active { next.block = ins.op2; work.push(next) }
+            } else if op == CBPIR_OP_JUMP {
+                next.block = ins.op0
+                work.push(next)
+            } else if op == CBPIR_OP_SWITCH {
+                let dispatch = ccv_frame_field(pool, pod, ins.op2, frame) == CORO_HDR_STATE
+                next.block = ccv_extra(pool, ins.op0, 0)
+                let mut k: i64 = 1
+                while k + 1 < cf_i64(ins.op1) {
+                    let c = cf_i64(ccv_extra(pool, ins.op0, k))
+                    if c >= pool.consts.len() { return Err(error + "invalid switch") }
+                    if !dispatch { work.push(next) }
+                    if !dispatch || pool.consts.index_get(c).bits_or_off == next.state {
+                        next.block = ccv_extra(pool, ins.op0, k + 1)
+                    }
+                    k += 2
+                }
+                work.push(next)
+            } else if op == CBPIR_OP_RETURN {
+                let status = ccv_const(pool, pod, ins.op0) ?? { return Err(error + "unknown transfer") }
+                if status == 2 {
+                    // Pending activations retain the very same live bindings.
+                    next.block = pod.entry_block
+                    work.push(next)
+                    if !path.destroy {
+                        next.destroy = true
+                        next.block = destroy.entry_block
+                        work.push(next)
+                    }
+                } else if next.top >= 0 {
+                    return Err(error + "live binding at completion")
+                } else if !path.destroy {
+                    work.push(ManagerPath { destroy: true, block: destroy.entry_block, top: -1, state: KOVA_CORO_STATE_DONE })
+                }
+            }
+        }
+        if pending_push || pending_pop { return Err(error + "incomplete Manager action") }
+    }
+    return Ok(void)
+}
+
 pub fn cleanup_verify_coro_frame(pool: CbpirInternPool, plan: PirCoroPlan, init: u32, resume: u32,
                                 destroy: u32) -> Result[void, String] {
     return check_original_cleanup(pool, pool.pods.index_get(cf_i64(plan.pod_idx)), plan, init, resume, destroy)
@@ -270,15 +472,6 @@ pub fn check_original_cleanup(pool: CbpirInternPool, orig: CbpirPod, plan: PirCo
             }
         }
         if !installed { return Err(loc + " resume never installs the capture cleanup") }
-        if site.kind == CORO_CLEANUP_MEM_POP {
-            let arm = pool.blocks.index_get(cf_i64(destroy_pod.blocks_start) + cf_i64(run))
-            let mut pops: i64 = 0
-            for j in 0..cf_i64(arm.insts_len) {
-                let ins = ccv_inst(pool, destroy_pod, ccv_extra(pool, arm.insts_start, j)) ?? { continue }
-                if ccv_manager_pop(pool, ins) { pops += 1 }
-            }
-            if pops != 1 { return Err("E1829 manager_cleanup_unverified: invalid cancellation pop") }
-        }
         if site.kind != CORO_CLEANUP_DEFER { continue }
         let drops = ccv_original_drops(pool, plan, orig, site.blk_local)
         defer drops.drop()
@@ -295,7 +488,7 @@ pub fn check_original_cleanup(pool: CbpirInternPool, orig: CbpirPod, plan: PirCo
             }
         }
     }
-    return Ok(void)
+    return ccv_manager_paths(pool, plan, resume_pod, destroy_pod)
 }
 
 // Check the committed field table independently of the coloring order. A

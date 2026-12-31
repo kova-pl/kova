@@ -7,11 +7,12 @@ import stage1.pir.cbpir_format.{
     CbpirFuncDecl, CbpirPod, CbpirSpan, CbpirType,
     CbpirBlock, CbpirInst, CbpirInternPool, CBPIR_NONE, CBPIR_MEM_POP, CBPIR_MEM_PUSH,
     CBPIR_OP_FIELD, CBPIR_OP_MEM_OP, CBPIR_OP_WITH_EXPR, CBPIR_XTAG_VALUE, CBPIR_XTAG_BLOCK,
-    CBPIR_OP_VAR, CBPIR_OP_SUSPEND_YIELD,
+    CBPIR_OP_VAR, CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_BIT_OR,
 }
 import stage1.pir.cleanup_verify.{verify_manager_cleanup, verify_manager_split_cleanup}
 import stage1.pir.pir_coro_split.{split_with_evidence}
-import stage1.pir.coro_certificate.{certify_coro, validate_coro, check_emission}
+import stage1.pir.pir_coro_frame.{cf_u32}
+import stage1.pir.coro_certificate.{EmittedPods, certify_coro, validate_coro, check_emission}
 import stage1.verify.proof_api.{Verdict}
 
 fn instruction(id: u32, op: u16, a: u32, b: u32, c: u32) -> CbpirInst {
@@ -64,6 +65,93 @@ fn primitive(kind: u8) -> CbpirType {
         extra_start: 0, extra_len: 0 }
 }
 
+fn mutate_split_paths(e: EmittedPods, destroy: CbpirPod) -> Result[void, String] {
+    let pool = e.pool
+    let mut insts = pool.insts
+    let mut blocks = pool.blocks
+    let mut first: i64 = -1
+    let mut pop_id = CBPIR_NONE
+    let mut pop_fn = CBPIR_NONE
+    let mut redistributed = false
+    for b in 0..builtin.to[i64](destroy.blocks_len) {
+        let idx = builtin.to[i64](destroy.blocks_start) + b
+        let block = blocks.index_get(idx)
+        if block.insts_len < 2 { continue }
+        let id = pool.extra_u32.index_get(builtin.to[i64](block.insts_start + block.insts_len - 2))
+        let ins = insts.index_get(builtin.to[i64](destroy.insts_start + id))
+        if ins.opcode != CBPIR_OP_CALL { continue }
+        let target = pool.funcs.index_get(builtin.to[i64](ins.op2))
+        if pool.sym_str(target.link_sym) != "keel_mem_pop" { continue }
+        if first < 0 {
+            first = idx
+            pop_id = id
+            pop_fn = ins.op2
+            continue
+        }
+        // Redistribute the two calls, retaining both clears and the total
+        // number of calls. No instruction is duplicated or detached.
+        let prev = blocks.index_get(first)
+        let mut empty = prev
+        empty.insts_start = cf_u32(pool.extra_u32.len())
+        empty.insts_len -= 1
+        for j in 0..builtin.to[i64](prev.insts_len) {
+            let v = pool.extra_u32.index_get(builtin.to[i64](prev.insts_start) + j)
+            if v != pop_id { let _ = pool.push_extra(v)? }
+        }
+        let mut twice = block
+        twice.insts_start = cf_u32(pool.extra_u32.len())
+        twice.insts_len += 1
+        for j in 0..builtin.to[i64](block.insts_len) {
+            let v = pool.extra_u32.index_get(builtin.to[i64](block.insts_start) + j)
+            if v == id { let _ = pool.push_extra(pop_id)? }
+            let _ = pool.push_extra(v)?
+        }
+        blocks.index_set(first, empty)
+        blocks.index_set(idx, twice)
+        assert(check_emission(e).is_err())
+        redistributed = true
+        blocks.index_set(first, prev)
+        blocks.index_set(idx, block)
+        check_emission(e)?
+        break
+    }
+    let resume = pool.pods.index_get(builtin.to[i64](pool.funcs.index_get(builtin.to[i64](e.resume)).pod_index))
+    let mut install: i64 = -1
+    let mut reordered = false
+    let mut excess = false
+    for i in 0..builtin.to[i64](resume.insts_len) {
+        let at = builtin.to[i64](resume.insts_start) + i
+        let ins = insts.index_get(at)
+        if ins.opcode == CBPIR_OP_BIT_OR && !reordered {
+            if install < 0 { install = at; continue }
+            // Swap the registered bit identities, retaining a balanced
+            // number of pushes, tests, clears and pops.
+            let old = insts.index_get(install)
+            let mut a = old
+            let mut b = ins
+            a.op1 = ins.op1
+            b.op1 = old.op1
+            insts.index_set(install, a)
+            insts.index_set(at, b)
+            assert(check_emission(e).is_err())
+            insts.index_set(install, old)
+            insts.index_set(at, ins)
+            reordered = true
+        }
+        if ins.opcode != CBPIR_OP_CALL { continue }
+        let target = pool.funcs.index_get(builtin.to[i64](ins.op2))
+        if pool.sym_str(target.link_sym) != "keel_sl_cleanup_finish" { continue }
+        let mut extra = ins
+        extra.op2 = pop_fn
+        insts.index_set(at, extra)
+        assert(check_emission(e).is_err())
+        insts.index_set(at, ins)
+        excess = true
+    }
+    assert(redistributed && reordered && excess)
+    return check_emission(e)
+}
+
 @test("removing a pop from a split cancellation arm invalidates the Manager cleanup")
 fn check_split() -> Result[void, String] {
     let pool = CbpirInternPool.create()?
@@ -84,19 +172,28 @@ fn check_split() -> Result[void, String] {
     pool.insts.push(instruction(1, CBPIR_OP_MEM_OP, args, 2, CBPIR_MEM_PUSH))
     pool.insts.push(instruction(CBPIR_NONE, CBPIR_OP_SUSPEND_YIELD, 0, 0, 0))
     pool.insts.push(instruction(3, CBPIR_OP_WITH_EXPR, scope, 4, 0))
+    let nested = pool.push_extra(CBPIR_XTAG_VALUE)?
+    let _ = pool.push_extra(4)?
+    let _ = pool.push_extra(CBPIR_XTAG_BLOCK)?
+    let _ = pool.push_extra(2)?
+    pool.insts.push(instruction(4, CBPIR_OP_MEM_OP, args, 2, CBPIR_MEM_PUSH))
+    pool.insts.push(instruction(5, CBPIR_OP_WITH_EXPR, nested, 4, 0))
     pool.insts.push(instruction(CBPIR_NONE, CBPIR_OP_RETURN, 0, 0, 0))
     let entry = pool.push_extra(3)?
-    let _ = pool.push_extra(4)?
-    let body = pool.push_extra(2)?
+    let _ = pool.push_extra(6)?
+    let body = pool.push_extra(5)?
+    let inner = pool.push_extra(2)?
     pool.blocks.push(CbpirBlock { insts_start: entry, insts_len: 2, tail_inst: CBPIR_NONE,
         cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
     pool.blocks.push(CbpirBlock { insts_start: body, insts_len: 1, tail_inst: CBPIR_NONE,
+        cleanups_start: 0, cleanups_len: 0, flags: 0 })
+    pool.blocks.push(CbpirBlock { insts_start: inner, insts_len: 1, tail_inst: CBPIR_NONE,
         cleanups_start: 0, cleanups_len: 0, flags: 0 })
     pool.spans.push(CbpirSpan { line: 1, col: 1, file_id: 0 })
     pool.funcs.push(CbpirFuncDecl { name_sym: name, link_sym: name, export_sym: CBPIR_NONE,
         ret_type: t_word, params_start: 0, params_len: 0, decl_span: 0, tls_dtor_fn: CBPIR_NONE,
         flags: CBPIR_FN_MAY_SUSPEND, pod_index: 0, effect_mask: 0 })
-    pool.pods.push(CbpirPod { fn_id: 0, blocks_start: 0, blocks_len: 2, insts_start: 0, insts_len: 5,
+    pool.pods.push(CbpirPod { fn_id: 0, blocks_start: 0, blocks_len: 3, insts_start: 0, insts_len: 7,
         spans_start: 0, spans_len: 1, scopes_start: 0, scopes_len: 0, decl_span_id: 0,
         entry_block: 0, reserved: 0 })
     let (_, batch) = split_with_evidence(pool, CBPIR_MOD_HAS_CORO)?
@@ -110,6 +207,8 @@ fn check_split() -> Result[void, String] {
     assert(match validate_coro(cert, evidence).verdict { Verdict.Proved => true, _ => false })
     let destroy = pool.funcs.index_get(builtin.to[i64](evidence.destroy))
     let pod = pool.pods.index_get(builtin.to[i64](destroy.pod_index))
+    assert_eq(evidence.plan.cleanups.len(), 2)
+    mutate_split_paths(evidence, pod)?
     let mut insts = pool.insts
     for i in 0..builtin.to[i64](pod.insts_len) {
         let at = builtin.to[i64](pod.insts_start) + i
