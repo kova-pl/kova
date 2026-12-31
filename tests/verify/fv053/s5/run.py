@@ -200,6 +200,18 @@ def conflict(project, identity, live):
                     "--build-id", "release1", "--obs", obs, "--json")
     unmapped = project.run(*receipt_only, store="unmapped", expected=2)
     assert "no matching compiler-owned operation records" in unmapped.stderr
+    missing_digest = project.root / "missing-digest.json"
+    legacy_receipt = json.loads(project.receipt.read_text())
+    legacy_receipt.pop("verified_fact_digest", None)
+    entries = legacy_receipt["tcb"]["trusted_entry_points"]
+    entries[:] = [e for e in entries if (e.get("kind"), e.get("name")) !=
+                  ("proof_service", "VerifiedFactTable")]
+    missing_digest.write_text(json.dumps(legacy_receipt))
+    project.run("verify", "reconcile", "--receipt", project.receipt,
+                "--build-id", "release1", "--json")
+    missing = project.run("verify", "reconcile", "--receipt", missing_digest,
+                          "--build-id", "release1", "--obs", obs, "--json", expected=2)
+    assert "cannot persist proof quarantine: receipt has no matching compiler-owned operation records" in missing.stderr
     project.facts.unlink()
     proc = project.run(*receipt_only, KOVA_NO_CACHE="1", expected=12)
     decision = json.loads(proc.stdout)["decisions"][0]
