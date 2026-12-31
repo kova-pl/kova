@@ -49,6 +49,16 @@ pub struct RawView {
     pub first: i64,
     pub workers: i64,
     pub stride: i64,
+    pub bitmap: i64,
+}
+
+pub fn poisoned(v: RawView, shard: i64, offset: i64, legacy_sentinel: bool) -> bool {
+    let flags = le(v.data, shard + 8, 8)
+    if flags == 0 { return false }
+    if flags == 1 { return legacy_sentinel && le(v.data, shard + offset, 8) == 18446744073709551615 }
+    let word = (offset - 24) / 8
+    let bits = le(v.data, shard + v.bitmap + (word / 64) * 8, 8)
+    return ((bits >> builtin.bitcast[u64](word % 64)) & 1) != 0
 }
 
 fn resolve(v: RawView, p: Profile, address: u64) -> Option[String] {
@@ -86,7 +96,7 @@ pub fn raw_icp(v: RawView, p: Profile, offset: i64) -> Result[Distribution, Stri
         let pos = shard + offset
         if (le(v.data, shard + 16, 8) & 1) != 0 { return Err("kpgo: interrupted update") }
         let n = le(v.data, pos, 8)
-        if n == 18446744073709551615 && le(v.data, shard + 8, 8) != 0 {
+        if poisoned(v, shard, offset, true) {
             return Err("kpgo: counter overflow")
         }
         total = checked_sum(total, n)?
@@ -168,9 +178,12 @@ pub fn raw_open(s: String, recovering: bool) -> Result[Training, String] {
     let dict = align(end, 8)
     let symbols = small(s, 124, 4)
     let dir = align(dict + symbols * 16, 64)
-    let stride = align(24 + counters * 8 + sites * 80, 64)
+    let words = counters + sites * 10
+    let bitmap = 24 + words * 8
+    let extended = align(bitmap + ((words + 63) / 64) * 8, 64)
+    let stride = small(s, 132, 4)
     if end < 352 || workers < 1 || stride > s.len() || dir != small(s, 128, 4) ||
-        stride != small(s, 132, 4) || le(s, 176, 8) > builtin.bitcast[u64](workers) {
+        (stride != extended && stride != align(bitmap, 64)) || le(s, 176, 8) > builtin.bitcast[u64](workers) {
         return Err("kpgo: invalid shard ranges")
     }
     let span = workers * stride
@@ -209,13 +222,15 @@ pub fn raw_open(s: String, recovering: bool) -> Result[Training, String] {
     for i in 0..workers {
         let pos = first + stride * i
         let owner = le(s, pos, 8)
-        if (owner != 0 && owner != builtin.bitcast[u64](i + 1)) || le(s, pos + 8, 8) > 1 ||
+        let flags = le(s, pos + 8, 8)
+        if (owner != 0 && owner != builtin.bitcast[u64](i + 1)) ||
+            (flags > 1 && (flags != 3 || stride != extended)) ||
             (snap != 0 && (le(s, pos + 16, 8) & 1) != 0) {
             return Err("kpgo: invalid shard")
         }
     }
     let cat = raw_catalog(byte_slice_raw(s, 192, end), counters, sites)?
-    let view = RawView { data: s, dictionary: dict, symbols: symbols, first: first, workers: workers, stride: stride }
+    let view = RawView { data: s, dictionary: dict, symbols: symbols, first: first, workers: workers, stride: stride, bitmap: bitmap }
     return Ok(Training { view: view, catalog: cat, counters: counters, snapshot: snap,
         loss: snap == 0 || le(s, snap + 16, 8) != 0 })
 }

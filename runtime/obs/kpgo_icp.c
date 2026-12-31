@@ -26,7 +26,7 @@ void kpgo_alloc_size(kpgo_tls_state t, uint32_t offset, uint64_t bytes) {
     uint64_t sum = p[1];
     if (p[0] == UINT64_MAX || bytes > UINT64_MAX - sum) {
         p[0] = UINT64_MAX;
-        *t.flags = KPGO_OVERFLOW;
+        kpgo_poison(t, offset);
     } else {
         unsigned bucket = 0;
         for (uint64_t n = bytes; n; n >>= 1) ++bucket;

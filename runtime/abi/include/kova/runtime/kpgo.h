@@ -18,10 +18,11 @@ typedef struct {
     kpgo_word *base;
     kpgo_icp_cache *icp_base;
     uint32_t shard_id, generation;
-    kpgo_word *flags, *revision;
+    kpgo_word *flags, *revision, *overflow;
 } kpgo_tls_state;
 
-enum { KPGO_OVERFLOW = 1, KPGO_LOSS = 2 };
+// Shard flag 1 is reserved for old KPR2 files without overflow bits.
+enum { KPGO_OVERFLOW = 3, KPGO_LOSS = 2 };
 extern _Thread_local kpgo_tls_state kpgo_tls;
 
 // The catalog is a canonical, empty v2 profile. Dictionary entries are
@@ -49,13 +50,22 @@ void kpgo_worker_leave(void);
 // May be called by a host signal handler. The timer owns all I/O.
 void kpgo_request_checkpoint(void);
 
+// One bit per data word, including the total at the start of each cache.
+static inline void kpgo_poison(kpgo_tls_state t, uint32_t word) {
+    kpgo_word *bits = t.overflow + word / 64;
+    uint64_t mask = UINT64_C(1) << (word % 64);
+    atomic_store_explicit(bits, atomic_load_explicit(bits, memory_order_relaxed) | mask,
+                          memory_order_release);
+    atomic_store_explicit(t.flags, KPGO_OVERFLOW, memory_order_release);
+}
+
 static inline void kpgo_increment(kpgo_tls_state worker, uint32_t offset) {
     if (!worker.base) return;
     kpgo_word *slot = worker.base + offset;
     uint64_t old = atomic_load_explicit(slot, memory_order_relaxed);
 #ifdef KPGO_CHECKED
     if (old == UINT64_MAX) {
-        atomic_store_explicit(worker.flags, KPGO_OVERFLOW, memory_order_relaxed);
+        kpgo_poison(worker, offset);
         return;
     }
 #endif
@@ -81,7 +91,7 @@ static inline void kpgo_indirect(kpgo_tls_state t, uint32_t index, uint64_t targ
     kpgo_icp_cache *cache = t.icp_base + index;
     uint64_t total = atomic_load_explicit(&cache->total, memory_order_relaxed);
     if (total == UINT64_MAX) {
-        atomic_store_explicit(t.flags, KPGO_OVERFLOW, memory_order_relaxed);
+        kpgo_poison(t, (uint32_t)((kpgo_word *)t.icp_base - t.base) + 10 * index);
         return;
     }
     uint64_t rev = kpgo_begin(t);

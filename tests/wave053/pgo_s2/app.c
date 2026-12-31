@@ -69,7 +69,7 @@ int32_t train_fixture(void) {
     size_t n = fread(catalog, 1, sizeof catalog, f);
     fclose(f);
     const kpgo_symbol symbols[] = {{0x1122334455667788ULL, 0, 0}};
-    kpgo_config config = {"profile.kpgo", catalog, (uint32_t)n, 1, 77, 1, symbols, 1, 0, 2};
+    kpgo_config config = {"profile.kpgo", catalog, (uint32_t)n, 1, 145, 1, symbols, 1, 0, 2};
     bool active = !strcmp(mode, "live_exit") || !strcmp(mode, "live_finish");
     if (active) config.workers = 2;
     if (!strcmp(mode, "threaded")) config.workers = 5;
@@ -88,6 +88,12 @@ int32_t train_fixture(void) {
     }
     kpgo_increment(t, 6);
     kpgo_increment(t, 8);
+    if (!strcmp(mode, "max_alloc")) {
+        kpgo_alloc_size(t, 9, UINT64_MAX);
+        kpgo_alloc_size(t, 77, UINT64_MAX);
+        kpgo_alloc_size(t, 77, 1);
+        return 0;
+    }
     kpgo_alloc_size(t, 9, 64);
     kpgo_alloc_size(t, 9, 0);
     if (!strcmp(mode, "chdir")) {

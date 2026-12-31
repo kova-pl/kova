@@ -104,7 +104,12 @@ The catalog starts at 192. The dictionary starts at the next 8-byte
 boundary. Each 16-byte record stores address, function index and reserved
 zero. The directory starts at the next 64-byte boundary. A live shard has
 three u64 words for owner (index plus one), flags and revision, followed by
-counters and 80-byte caches. Round the stride up to 64 bytes.
+counters and 80-byte caches. A bitmap follows, with one bit per 8-byte
+data word, rounded up to whole u64 words. Round the stride up to 64 bytes.
+Shard flag 3 indicates overflow with this bitmap. Allocation updates mark
+their observation count, and ICP updates mark their total. Valid maxima
+in other fields survive. Readers also accept legacy strides and flag 1,
+where only an allocation observation count can carry its overflow sentinel.
 
 The two snapshots follow the live array. Each contains a 64-byte prefix
 (sequence, checksum, loss and five telemetry readings) and a full array of

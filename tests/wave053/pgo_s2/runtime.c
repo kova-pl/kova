@@ -44,8 +44,8 @@ static void *worker(void *unused) {
 }
 
 int main(void) {
-    kpgo_word hist[68] = {0}, flags = 0, revision = 0;
-    kpgo_tls_state local = {hist, NULL, 0, 0, &flags, &revision};
+    kpgo_word hist[68] = {0}, overflow[2] = {0}, flags = 0, revision = 0;
+    kpgo_tls_state local = {hist, NULL, 0, 0, &flags, &revision, overflow};
     kpgo_alloc_size(local, 0, 0);
     kpgo_alloc_size(local, 0, UINT64_MAX);
     assert(hist[0] == 2 && hist[3] == 1 && hist[67] == 1 && hist[2] == UINT64_MAX);
@@ -87,7 +87,7 @@ int main(void) {
     kpgo_header *h = m.header;
     uint32_t snap = h->snapshots + ((h->sequence - 1) & 1) * (64 + h->workers * h->stride);
     uint64_t *words = (uint64_t *)((char *)h + snap + 64);
-    assert(words[1] == KPGO_OVERFLOW && words[4] == UINT64_MAX);
+    assert(words[1] == KPGO_OVERFLOW && words[4] == 1 && words[16] == 2);
     assert(words[3] == 100000 && words[5] == 6000);
     pid_t child = fork();
     assert(child >= 0);

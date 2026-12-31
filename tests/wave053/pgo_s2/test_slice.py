@@ -110,12 +110,12 @@ class Profiles(Scratch):
             self.assertEqual(u64(data, 160), 3 if status == 0 else 1)
         return data
 
-    def verify(self, path, recovered=False, workers=1, early=False, overflow=False, loss=False):
+    def verify(self, path, recovered=False, workers=1, early=False, overflow=False, loss=False, max_alloc=False):
         data = path.read_bytes()
         self.assertEqual(data[:6], b"KPGO\x02\0")
         self.assertEqual(len(data), u64(data, 16))
         self.assertNotIn(ADDRESS, data)
-        flags = 65 | (20 if recovered else 0) | (48 if overflow else 0) | (16 if loss else 0)
+        flags = 65 | (20 if recovered else 0) | (48 if overflow or max_alloc else 0) | (16 if loss else 0)
         self.assertEqual(u32(data, 8), flags)
         pos = 160 + sum(struct.unpack_from("<HH", data, 40))
         source = 5 if recovered else 1
@@ -126,7 +126,7 @@ class Profiles(Scratch):
         for _ in range(u32(data, 28)):
             self.assertEqual(data[pos + 9], source)
             end = pos + 48 + u32(data, pos + 12)
-            rows[data[pos + 8]] = data[pos + 48:end]
+            rows.setdefault(data[pos + 8], data[pos + 48:end])
             pos = end
         if overflow:
             self.assertNotIn(1, rows)
@@ -137,8 +137,14 @@ class Profiles(Scratch):
         self.assertEqual(struct.unpack_from("<QQQ", rows[4]), (99 + workers, 6, 1))
         self.assertEqual(u64(rows[4], 56), 93 + workers)
         self.assertEqual(struct.unpack("<QQQ", rows[5]), (1, 0, 1))
-        self.assertEqual(struct.unpack_from("<QQQH", rows[6]), (2, 64, 64, 65))
-        self.assertEqual((u64(rows[6], 26), u64(rows[6], 26 + 7 * 8)), (1, 1))
+        self.assertEqual(u32(data, 28), 7 - int(overflow or max_alloc))
+        if max_alloc:
+            maximum = (1 << 64) - 1
+            self.assertEqual(struct.unpack_from("<QQQH", rows[6]), (1, maximum, maximum, 65))
+            self.assertEqual(u64(rows[6], 26 + 64 * 8), 1)
+        else:
+            self.assertEqual(struct.unpack_from("<QQQH", rows[6]), (2, 64, 64, 65))
+            self.assertEqual((u64(rows[6], 26), u64(rows[6], 26 + 7 * 8)), (1, 1))
         self.assertEqual(u32(data, 36), int(not early))
         if not early:
             self.assertEqual(struct.unpack_from("<BBH", data, pos), (0, source, 31))
@@ -149,6 +155,12 @@ class Profiles(Scratch):
                 self.train(mode)
                 self.verify(self.output, workers=5 if mode == "threaded" else 1,
                             loss=mode == "capacity", overflow=mode == "overflow")
+
+    def test_site_local_overflow(self):
+        self.train("max_alloc")
+        self.verify(self.output, max_alloc=True)
+        self.run_tool("./recover-bin")
+        self.verify(self.recovered, recovered=True, max_alloc=True)
 
     def test_chdir_before_shutdown(self):
         other = self.work / "other"

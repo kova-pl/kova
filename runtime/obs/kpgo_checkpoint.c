@@ -25,7 +25,7 @@ static bool copy_shard(kpgo_header *h, uint32_t id, uint64_t *out) {
         uint64_t before = atomic_load_explicit(&s->revision, memory_order_acquire);
         if (before & 1) continue;
         out[0] = id + 1;
-        out[1] = atomic_load_explicit(&s->flags, memory_order_relaxed);
+        out[1] = atomic_load_explicit(&s->flags, memory_order_acquire);
         out[2] = before;
         // Sample loop exits before entries. Concurrent forward progress
         // must not turn an interrupted loop into more exits than entries.
@@ -41,6 +41,9 @@ static bool copy_shard(kpgo_header *h, uint32_t id, uint64_t *out) {
             }
             p[9] = atomic_load_explicit(&c->evictions, memory_order_relaxed);
         }
+        uint32_t words = h->counters + 10 * h->icp_sites;
+        for (uint32_t j = 0; j < (words + 63) / 64; ++j)
+            p[j] = atomic_load_explicit(&s->data[words + j], memory_order_acquire);
         atomic_thread_fence(memory_order_acquire);
         if (atomic_load_explicit(&s->revision, memory_order_relaxed) == before) return true;
     }
@@ -67,10 +70,15 @@ bool kpgo_checkpoint(kpgo_mapping *m, bool final) {
         }
         if (seq > 1 && out[0]) {
             const uint64_t *old = (const uint64_t *)((char *)prev + pos);
+            // Keep wrap evidence discovered by earlier checkpoints even
+            // when the live writer has no checked probes.
+            uint32_t bits = 3 + h->counters + 10 * h->icp_sites;
+            out[1] |= old[1];
+            for (uint32_t j = 0; j < (bits - 3 + 63) / 64; ++j) out[bits + j] |= old[bits + j];
             for (uint32_t j = 0; j < h->counters; ++j) {
                 if (old[3 + j] > out[3 + j]) {
                     out[1] |= KPGO_OVERFLOW;
-                    out[3 + j] = UINT64_MAX;
+                    out[bits + j / 64] |= UINT64_C(1) << (j % 64);
                 }
             }
         }

@@ -51,7 +51,8 @@ bool kpgo_open(kpgo_mapping *m, const kpgo_config *cfg) {
     uint64_t limit = cfg->limit_bytes ? cfg->limit_bytes : 256u << 20;
     uint64_t dict = aligned(sizeof(kpgo_header) + (uint64_t)cfg->catalog_bytes, 8);
     uint64_t dir = aligned(dict + (uint64_t)cfg->symbol_count * sizeof(kpgo_symbol), 64);
-    uint64_t stride = aligned(sizeof(kpgo_shard) + 8ull * cfg->counters + 80ull * cfg->icp_sites, 64);
+    uint64_t words = cfg->counters + 10ull * cfg->icp_sites;
+    uint64_t stride = aligned(sizeof(kpgo_shard) + 8 * (words + (words + 63) / 64), 64);
     if (dir > KPGO_MAX_BYTES || stride > KPGO_MAX_BYTES) return false;
     uint64_t span = stride * cfg->workers;
     uint64_t size = dir + 3 * span + 128;
@@ -136,7 +137,8 @@ bool kpgo_worker_enter(void) {
     }
     kpgo_shard *s = kpgo_at(h, id);
     kpgo_tls = (kpgo_tls_state){s->data, (kpgo_icp_cache *)(s->data + h->counters),
-                                id, generation, &s->flags, &s->revision};
+                                id, generation, &s->flags, &s->revision,
+                                s->data + h->counters + 10 * h->icp_sites};
     ++active_workers;
     atomic_store_explicit(&s->owner, id + 1, memory_order_release);
     atomic_store_explicit(&h->allocated, id + 1, memory_order_release);
