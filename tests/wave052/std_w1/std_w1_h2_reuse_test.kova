@@ -16,6 +16,8 @@ fn drive_h2_reuse() -> Result[void, H2Err] {
     let mut rx = H2Transport.h2c(peer)
 
     // Send 3 sequential requests reusing the same H2Transport scratch read_buf.
+    // Consume all individual header events through the empty END_STREAM boundary
+    // and drain StreamClose on both endpoints before starting the next stream.
     let mut r = 0
     while r < 3 {
         let req = [
@@ -26,30 +28,80 @@ fn drive_h2_reuse() -> Result[void, H2Err] {
         ]
         let id = client.submit_request(req[..], true)?
         assert(client.pump_io(mut tx)?)
-        while true {
+
+        let mut req_headers_done = false
+        let mut req_header_count = 0
+        while !req_headers_done {
             let ev = server.poll_events()?
             match ev.kind {
                 H2EventKind.Headers => {
                     assert_eq(ev.stream_id, id)
-                    let resp = [H2Header { name: ":status", value: "200" }]
-                    server.submit_response(id, resp[..], true)?
-                    assert(server.pump_io(mut rx)?)
-                    break
+                    if ev.payload.is_empty() {
+                        assert_eq(ev.detail, 1)
+                        req_headers_done = true
+                    } else {
+                        req_header_count += 1
+                    }
                 },
                 H2EventKind.WantRead => { assert(server.pump_io(mut rx)?) },
                 H2EventKind.WantWrite => { assert(server.pump_io(mut rx)?) },
                 _ => { return Err(H2Err.Invalid) },
             }
         }
-        while true {
+        assert_eq(req_header_count, 4)
+
+        let resp = [H2Header { name: ":status", value: "200" }]
+        server.submit_response(id, resp[..], true)?
+        assert(server.pump_io(mut rx)?)
+
+        let mut server_closed = false
+        while !server_closed {
+            let ev = server.poll_events()?
+            match ev.kind {
+                H2EventKind.StreamClose => {
+                    assert_eq(ev.stream_id, id)
+                    assert_eq(ev.detail, 0)
+                    server_closed = true
+                },
+                H2EventKind.WantWrite => { assert(server.pump_io(mut rx)?) },
+                H2EventKind.WantRead => { break },
+                _ => { return Err(H2Err.Invalid) },
+            }
+        }
+
+        let mut resp_headers_done = false
+        let mut client_closed = false
+        while !resp_headers_done || !client_closed {
             let ev = client.poll_events()?
             match ev.kind {
                 H2EventKind.Headers => {
                     assert_eq(ev.stream_id, id)
-                    break
+                    if ev.payload.is_empty() {
+                        assert_eq(ev.detail, 1)
+                        resp_headers_done = true
+                    }
+                },
+                H2EventKind.StreamClose => {
+                    assert_eq(ev.stream_id, id)
+                    assert_eq(ev.detail, 0)
+                    client_closed = true
                 },
                 H2EventKind.WantRead => { assert(client.pump_io(mut tx)?) },
                 H2EventKind.WantWrite => { assert(client.pump_io(mut tx)?) },
+                _ => { return Err(H2Err.Invalid) },
+            }
+        }
+
+        while !server_closed {
+            let ev = server.poll_events()?
+            match ev.kind {
+                H2EventKind.StreamClose => {
+                    assert_eq(ev.stream_id, id)
+                    assert_eq(ev.detail, 0)
+                    server_closed = true
+                },
+                H2EventKind.WantRead => { assert(server.pump_io(mut rx)?) },
+                H2EventKind.WantWrite => { assert(server.pump_io(mut rx)?) },
                 _ => { return Err(H2Err.Invalid) },
             }
         }

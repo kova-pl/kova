@@ -480,6 +480,18 @@ impl[R: Reader] BufReader[R] {
         }
         return Ok(void)
     }
+
+    fn copy_buffered_to_addr(mut self, dst_addr: usize, want: i64) -> i64 {
+        let available = self.filled - self.position
+        let count = if want < available { want } else { available }
+        unsafe {
+            let src = builtin.addr(self.buffer.as_slice().as_ptr()) + builtin.lossy_to[usize](self.position)
+            let _ = memcpy(ptr.from_addr[*mut u8](dst_addr),
+                ptr.from_addr[*const u8](src), builtin.lossy_to[usize](count))
+        }
+        self.position += count
+        return count
+    }
 }
 
 impl[R: Reader] Drop for BufReader[R] {
@@ -496,19 +508,15 @@ impl[R: Reader] Reader for BufReader[R] {
             if want >= self.capacity {
                 return self.inner.read(dst)
             }
+            // Capture the destination address before a potentially suspending
+            // refill so no []mut u8 borrow remains live across suspension (E0912).
+            let dst_addr = builtin.addr(dst.as_ptr())
             if self.refill()? == 0 {
                 return Ok(0)
             }
+            return Ok(builtin.lossy_to[usize](self.copy_buffered_to_addr(dst_addr, want)))
         }
-        let available = self.filled - self.position
-        let count = if want < available { want } else { available }
-        unsafe {
-            let src = builtin.addr(self.buffer.as_slice().as_ptr()) + builtin.lossy_to[usize](self.position)
-            let _ = memcpy(ptr.from_addr[*mut u8](builtin.addr(dst.as_ptr())),
-                ptr.from_addr[*const u8](src), builtin.lossy_to[usize](count))
-        }
-        self.position += count
-        return Ok(builtin.lossy_to[usize](count))
+        return Ok(builtin.lossy_to[usize](self.copy_buffered_to_addr(builtin.addr(dst.as_ptr()), want)))
     }
 }
 

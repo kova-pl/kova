@@ -8,6 +8,9 @@ import std.fs.{OsFs, ScopedTempDir}
 import std.fs.capability.{FsErr}
 import std.io.{BufReader, IoErr, MemoryReader, Reader, read_append}
 import std.mem.{ArenaMgr}
+import std.net.{TcpStream}
+
+extern "C" fn keel_coro_yield()
 
 // ---- S1: Bytes.try_with_capacity uses global heap, never ambient arena ----
 
@@ -269,6 +272,51 @@ fn test_s4_edge_cases_and_mixed_methods() -> void {
     let rest = r_mix.read_all(ByteSize.b(16)) catch { assert_msg(false, "read_all failed"); return }
     assert_msg((rest.to_str() catch { "" }) == "jklmno", "unexpected read_all")
     rest.drop()
+}
+
+struct SuspendingSmallReader {
+    done: bool,
+}
+
+impl Reader for SuspendingSmallReader {
+    pub fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
+        if self.done { return Ok(0) }
+        self.done = true
+        assert_eq(dst.len(), 8192)
+        dst[0] = 88 // 'X'
+        dst[1] = 89 // 'Y'
+        dst[2] = 90 // 'Z'
+        unsafe { keel_coro_yield() }
+        return Ok(3)
+    }
+}
+
+// Compile-check helper: proves BufReader[TcpStream].read(dst) compiles without E0912.
+fn check_tcp_bufreader_read_compiles(stream: TcpStream, dst: []mut u8) -> i64 {
+    let mut br = BufReader[TcpStream].new(stream, 8192)
+    defer br.drop()
+    let n = br.read(dst) catch { return -1 }
+    return builtin.lossy_to[i64](n)
+}
+
+@test("S4: BufReader.read with small dst across suspending refill compiles and preserves data (no E0912)")
+fn test_s4_suspending_small_read_no_e0912() -> void {
+    let mut br = BufReader[SuspendingSmallReader].new(SuspendingSmallReader { done: false }, 8192)
+    defer br.drop()
+    let dst: []mut u8 = [0, 0]
+    let n = br.read(dst) catch {
+        assert_msg(false, "suspending small read failed")
+        return
+    }
+    assert_eq(builtin.lossy_to[i64](n), 2)
+    assert(dst[0] == 88 && dst[1] == 89)
+    let tail: []mut u8 = [0, 0]
+    let n2 = br.read(tail) catch {
+        assert_msg(false, "tail read failed")
+        return
+    }
+    assert_eq(builtin.lossy_to[i64](n2), 1)
+    assert_eq(tail[0], 90)
 }
 
 // ---- S7: Bounded spare init, OsFs.read_bytes, and H2 pump reuse ----
