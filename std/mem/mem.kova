@@ -327,41 +327,51 @@ pub struct FrozenIsland[Root] {
     handle: *mut void,
 }
 
+/// Mutable single-owner arena-backed island.
+///
+/// Destruction reclaims the island's arena chunks in O(1) via
+/// `keel_chunk_mgr_dispose` and does not invoke `Drop` on `Root`. Non-Copy
+/// roots must hold only empty or island-allocated storage; independently
+/// heap-allocated resources must be extracted or dropped before `set_root` or
+/// island destruction.
 impl[Root] MutIsland[Root] {
     /// Creates an island with the manager's configured limit. The caller owns
     /// the manager and remains responsible for destroying it.
-    pub fn new[Mgr: IslandManager](mgr: Mgr, value: Root) -> MutIsland[Root] {
-        return MutIsland[Root].try_create_with_mgr(mgr, value) catch {
+    pub fn new[Mgr: IslandManager](mgr: Mgr, move value: Root) -> MutIsland[Root] {
+        return MutIsland[Root].try_create_with_mgr(mgr, move value) catch {
             assert_msg(false, "island root allocation failed")
             MutIsland[Root] { handle: unsafe { ptr.from_addr[*mut void](0) }, mgr_handle: 0 }
         }
     }
 
     @doc(hidden)
-    pub fn create[Mgr: IslandManager](mgr: Mgr, value: Root) -> MutIsland[Root] {
-        return MutIsland[Root].new(mgr, value)
+    pub fn create[Mgr: IslandManager](mgr: Mgr, move value: Root) -> MutIsland[Root] {
+        return MutIsland[Root].new(mgr, move value)
     }
 
     /// Creates an island with the manager's configured limit.
-    pub fn create_with_mgr[Mgr: IslandManager](mgr: Mgr, value: Root) -> MutIsland[Root] {
-        return MutIsland[Root].new(mgr, value)
+    pub fn create_with_mgr[Mgr: IslandManager](mgr: Mgr, move value: Root) -> MutIsland[Root] {
+        return MutIsland[Root].new(mgr, move value)
     }
 
     /// The caller owns the manager on both success and failure.
-    pub fn try_create_with_mgr[Mgr: IslandManager](mgr: Mgr, value: Root) -> Result[MutIsland[Root], IslandCreateErr] {
+    pub fn try_create_with_mgr[Mgr: IslandManager](mgr: Mgr, move value: Root) -> Result[MutIsland[Root], IslandCreateErr] {
         let budget = checked_island_budget(mgr.island_budget())?
-        return MutIsland[Root].try_create_with_budget(budget, value)
+        return MutIsland[Root].try_create_with_budget(budget, move value)
     }
 
     /// Creates an island directly from a byte budget.
-    pub fn create_with_budget(budget: ByteSize, value: Root) -> MutIsland[Root] {
-        return MutIsland[Root].try_create_with_budget(budget, value) catch {
+    pub fn create_with_budget(budget: ByteSize, move value: Root) -> MutIsland[Root] {
+        return MutIsland[Root].try_create_with_budget(budget, move value) catch {
             assert_msg(false, "island root allocation failed")
             MutIsland[Root] { handle: unsafe { ptr.from_addr[*mut void](0) }, mgr_handle: 0 }
         }
     }
 
-    pub fn try_create_with_budget(budget: ByteSize, value: Root) -> Result[MutIsland[Root], IslandCreateErr] {
+    /// Moves `value` into the island root slot. On failure `value` is dropped
+    /// by the early return; on success the island's arena owns the slot without
+    /// running `Root::drop` when destroyed.
+    pub fn try_create_with_budget(budget: ByteSize, move value: Root) -> Result[MutIsland[Root], IslandCreateErr] {
         let bytes = budget_bytes(budget)
         let align = builtin.lossy_to[usize](builtin.align_of[Root]())
         let size = builtin.lossy_to[usize](builtin.size_of[Root]())
@@ -381,7 +391,7 @@ impl[Root] MutIsland[Root] {
         let pointer = unsafe { builtin.ptr_cast[*mut Root](allocation) }
         unsafe {
             keel_island_set_root(handle, allocation)
-            *pointer = value
+            *pointer = move value
         }
         return Ok(MutIsland[Root] { handle: handle, mgr_handle: builtin.lossy_to[i64](builtin.addr(manager)) })
     }
@@ -390,14 +400,11 @@ impl[Root] MutIsland[Root] {
         return island_backing_stats(self.mgr_handle)
     }
 
-    pub fn root(self) -> Root {
+    /// Overwrites the island root slot directly without invoking `Drop` on the
+    /// previous root value.
+    pub fn set_root(self, move value: Root) -> void {
         let pointer = unsafe { builtin.ptr_cast[*mut Root](keel_island_get_root(self.handle)) }
-        return unsafe { *pointer }
-    }
-
-    pub fn set_root(self, value: Root) -> void {
-        let pointer = unsafe { builtin.ptr_cast[*mut Root](keel_island_get_root(self.handle)) }
-        unsafe { *pointer = value }
+        unsafe { *pointer = move value }
     }
 
     pub fn pin_mut(self, fiber: u64) -> void {
@@ -411,6 +418,15 @@ impl[Root] MutIsland[Root] {
     pub fn freeze(move self) -> FrozenIsland[Root] {
         let MutIsland { handle: handle, mgr_handle: _mh } = move self
         return FrozenIsland[Root] { handle: unsafe { keel_island_freeze(handle) } }
+    }
+}
+
+/// By-value root reads and cross-island root snapshots require `Root: Copy` so
+/// repeated calls cannot duplicate ownership of non-Copy roots.
+impl[Root: Copy] MutIsland[Root] {
+    pub fn root(self) -> Root {
+        let pointer = unsafe { builtin.ptr_cast[*mut Root](keel_island_get_root(self.handle)) }
+        return unsafe { *pointer }
     }
 
     pub fn import_frozen(self, move source: FrozenIsland[Root]) -> Root {
@@ -427,6 +443,7 @@ impl[Root] MutIsland[Root] {
 }
 
 impl[Root] Drop for MutIsland[Root] {
+    /// Reclaims island arena chunks in O(1); does not invoke `Drop` on `Root`.
     fn drop(move self) -> void {
         unsafe { keel_island_destroy(self.handle) }
     }
@@ -436,11 +453,6 @@ impl[Root] FrozenIsland[Root] {
     pub fn backing_stats(self) -> IslandBackingStats {
         let manager = unsafe { keel_island_get_manager(self.handle) }
         return island_backing_stats(builtin.lossy_to[i64](builtin.addr(manager)))
-    }
-
-    pub fn root(self) -> Root {
-        let pointer = unsafe { builtin.ptr_cast[*mut Root](keel_island_get_root(self.handle)) }
-        return unsafe { *pointer }
     }
 
     pub fn try_thaw(move self) -> Result[MutIsland[Root], FrozenIsland[Root]] {
@@ -455,7 +467,18 @@ impl[Root] FrozenIsland[Root] {
     }
 }
 
+/// By-value snapshots of a shared frozen island require `Root: Copy` so
+/// retained handles cannot duplicate ownership of non-Copy roots.
+impl[Root: Copy] FrozenIsland[Root] {
+    pub fn root(self) -> Root {
+        let pointer = unsafe { builtin.ptr_cast[*mut Root](keel_island_get_root(self.handle)) }
+        return unsafe { *pointer }
+    }
+}
+
 impl[Root] Drop for FrozenIsland[Root] {
+    /// Releases one reference and reclaims arena chunks in O(1) at zero; does
+    /// not invoke `Drop` on `Root`.
     fn drop(move self) -> void {
         unsafe { keel_island_release_frozen(self.handle) }
     }
