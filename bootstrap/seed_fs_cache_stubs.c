@@ -16,6 +16,9 @@
 #include <io.h>
 #include <windows.h>
 #else
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 #if defined(__APPLE__)
@@ -194,10 +197,90 @@ int64_t keel_osfs_read_fd(int64_t fd, int64_t offset, void *data, size_t size) {
 }
 void keel_osfs_close_fd(int64_t fd) { seed_close(fd); }
 keel_io_err_t keel_osfs_mkdir_all(keel_osfs_t *fs, keel_path_view_t path) {
-    (void)fs; (void)path; return KEEL_IO_CLOSED;
+    if (!fs) return KEEL_IO_CLOSED;
+    if (!keel_cap_require(KEEL_CAP_FS_WRITE)) return KEEL_IO_PERMISSION_DENIED;
+    if (!path.ptr || !path.len || path.ptr[0] == '/' || path.len >= 1024 ||
+        memchr(path.ptr, 0, path.len) || memchr(path.ptr, '\\', path.len) ||
+        memchr(path.ptr, ':', path.len)) return KEEL_IO_INVALID_PATH;
+    char relative[1024];
+    memcpy(relative, path.ptr, path.len);
+    relative[path.len] = 0;
+    int64_t parent = fs->root->fd;
+    for (char *name = relative; ; ) {
+        char *slash = strchr(name, '/');
+        if (slash) *slash = 0;
+        if (!*name || strcmp(name, ".") == 0) {
+            if (!slash) {
+                if (parent != fs->root->fd) seed_close(parent);
+                return KEEL_IO_OK;
+            }
+            name = slash + 1;
+            continue;
+        }
+        if (strcmp(name, "..") == 0) {
+            if (parent != fs->root->fd) seed_close(parent);
+            return KEEL_IO_INVALID_PATH;
+        }
+#if defined(_WIN32)
+        int mk = keel_pal_fs_mkdir(parent, name);
+        if (mk && mk != KEEL_IO_ALREADY_EXISTS) {
+            if (parent != fs->root->fd) seed_close(parent);
+            return (keel_io_err_t)mk;
+        }
+#else
+        if (mkdirat((int)parent, name, 0700) != 0 && errno != EEXIST) {
+            int err = keel_pal_fs_errno();
+            if (parent != fs->root->fd) seed_close(parent);
+            return (keel_io_err_t)err;
+        }
+#endif
+        int64_t next = keel_pal_fs_open_child(parent, name, PAL_FS_DIR);
+        if (parent != fs->root->fd) seed_close(parent);
+        if (next < 0) return (keel_io_err_t)(-next);
+        parent = next;
+        if (!slash) {
+            seed_close(parent);
+            return KEEL_IO_OK;
+        }
+        name = slash + 1;
+    }
 }
 keel_io_err_t keel_osfs_remove(keel_osfs_t *fs, keel_path_view_t path) {
-    (void)fs; (void)path; return KEEL_IO_CLOSED;
+    if (!fs) return KEEL_IO_CLOSED;
+    if (!keel_cap_require(KEEL_CAP_FS_WRITE)) return KEEL_IO_PERMISSION_DENIED;
+    if (!path.ptr || !path.len || path.ptr[0] == '/' || path.len >= 1024 ||
+        memchr(path.ptr, 0, path.len) || memchr(path.ptr, '\\', path.len) ||
+        memchr(path.ptr, ':', path.len)) return KEEL_IO_INVALID_PATH;
+    char relative[1024];
+    memcpy(relative, path.ptr, path.len);
+    relative[path.len] = 0;
+    int64_t parent = fs->root->fd;
+    char *slash = strrchr(relative, '/');
+    const char *leaf = relative;
+    if (slash) {
+        *slash = 0;
+        leaf = slash + 1;
+        parent = seed_open(fs, (keel_path_view_t){relative, strlen(relative)}, PAL_FS_DIR);
+        if (parent < 0) return (keel_io_err_t)(-parent);
+    }
+    if (!*leaf || strcmp(leaf, ".") == 0 || strcmp(leaf, "..") == 0) {
+        if (parent != fs->root->fd) seed_close(parent);
+        return KEEL_IO_INVALID_PATH;
+    }
+#if defined(_WIN32)
+    keel_pal_fs_info info = keel_pal_fs_info_at(parent, leaf);
+    int64_t opened = keel_pal_fs_open_child(parent, leaf, info.kind == 2 ? PAL_FS_DIR : PAL_FS_DELETE);
+    int st = opened < 0 ? (int)(-opened) : keel_pal_fs_unlink(opened, parent, leaf, info.kind == 2);
+    if (opened >= 0) seed_close(opened);
+    if (parent != fs->root->fd) seed_close(parent);
+    return (keel_io_err_t)st;
+#else
+    int rc = unlinkat((int)parent, leaf, 0);
+    if (rc != 0 && (errno == EISDIR || errno == EPERM)) rc = unlinkat((int)parent, leaf, AT_REMOVEDIR);
+    int err = rc == 0 ? KEEL_IO_OK : keel_pal_fs_errno();
+    if (parent != fs->root->fd) seed_close(parent);
+    return (keel_io_err_t)err;
+#endif
 }
 keel_io_err_t keel_osfs_temp_dir(keel_osfs_t *fs, char *out, size_t capacity) {
     (void)fs; (void)out; (void)capacity; return KEEL_IO_CLOSED;
@@ -265,8 +348,49 @@ int32_t keel_fs_os_replace_checked(int64_t fs, const char *path, uintptr_t snaps
     return PAL_FS_UNSUPPORTED;
 }
 
+static int64_t seed_open_parent(keel_osfs_t *fs, const char *path, char *buf, size_t cap, const char **leaf_out) {
+    size_t len = path ? strlen(path) : 0;
+    if (!fs || !path || !len || path[0] == '/' || len >= cap ||
+        memchr(path, 0, len) || memchr(path, '\\', len) || memchr(path, ':', len)) {
+        return -KEEL_IO_INVALID_PATH;
+    }
+    memcpy(buf, path, len + 1);
+    char *slash = strrchr(buf, '/');
+    if (!slash) {
+        *leaf_out = buf;
+        return fs->root->fd;
+    }
+    *slash = 0;
+    *leaf_out = slash + 1;
+    if (!**leaf_out || strcmp(*leaf_out, ".") == 0 || strcmp(*leaf_out, "..") == 0) {
+        return -KEEL_IO_INVALID_PATH;
+    }
+    return seed_open(fs, (keel_path_view_t){buf, strlen(buf)}, PAL_FS_DIR);
+}
+
 int64_t keel_fs_os_rename(int64_t fs, const char *from, const char *to) {
-    (void)fs; (void)from; (void)to; return KEEL_IO_CLOSED;
+    if (!from || !to || !keel_cap_require(KEEL_CAP_FS_WRITE)) return KEEL_IO_PERMISSION_DENIED;
+    keel_osfs_t *view = keel_osfs_acquire_handle(fs);
+    if (!view) return KEEL_IO_CLOSED;
+    char from_buf[1024], to_buf[1024];
+    const char *from_leaf = NULL, *to_leaf = NULL;
+    int64_t src_dir = seed_open_parent(view, from, from_buf, sizeof(from_buf), &from_leaf);
+    if (src_dir < 0) return -src_dir;
+    int64_t dst_dir = seed_open_parent(view, to, to_buf, sizeof(to_buf), &to_leaf);
+    if (dst_dir < 0) {
+        if (src_dir != view->root->fd) seed_close(src_dir);
+        return -dst_dir;
+    }
+#if defined(_WIN32)
+    int64_t file = keel_pal_fs_open_child(src_dir, from_leaf, PAL_FS_READ | PAL_FS_DELETE);
+    int st = file < 0 ? (int)(-file) : keel_pal_fs_rename(file, src_dir, from_leaf, dst_dir, to_leaf, false);
+    if (file >= 0) seed_close(file);
+#else
+    int st = renameat((int)src_dir, from_leaf, (int)dst_dir, to_leaf) == 0 ? KEEL_IO_OK : keel_pal_fs_errno();
+#endif
+    if (src_dir != view->root->fd) seed_close(src_dir);
+    if (dst_dir != view->root->fd) seed_close(dst_dir);
+    return st;
 }
 int64_t keel_fs_cache_crc32(int64_t bytes) { (void)bytes; return -1; }
 int64_t keel_fs_os_cache_publish(int64_t fs, const char *path, const char *digest, int64_t bytes) {
@@ -280,7 +404,21 @@ int64_t keel_fs_os_materialize(int64_t from, const char *source, int64_t to, con
     (void)from; (void)source; (void)to; (void)path; (void)limit; (void)mode; return -1;
 }
 int64_t keel_fs_os_cache_lock(int64_t fs, const char *path, int64_t exclusive) {
-    (void)fs; (void)path; (void)exclusive; return 0;
+    if (!path || !keel_cap_require(KEEL_CAP_FS_WRITE)) return 0;
+    int64_t fd = seed_open(keel_osfs_acquire_handle(fs), (keel_path_view_t){path, strlen(path)},
+                           PAL_FS_READ | PAL_FS_WRITE | PAL_FS_CREATE | PAL_FS_LOCK);
+    if (fd < 0) return 0;
+#if defined(_WIN32)
+    if (keel_pal_fs_lock(fd, exclusive ? 1 : 0) == 0) return fd;
+#else
+    int res;
+    do {
+        res = flock((int)fd, exclusive ? LOCK_EX : LOCK_SH);
+    } while (res != 0 && errno == EINTR);
+    if (res == 0) return fd + 1;
+#endif
+    seed_close(fd);
+    return 0;
 }
 void keel_fs_os_cache_touch(int64_t fs, const char *path, int64_t debounce) {
     (void)fs; (void)path; (void)debounce;

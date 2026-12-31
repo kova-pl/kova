@@ -285,6 +285,7 @@ pub struct HirModule {
     pub pkg_name: String,
     pub pkg_sym: SymId,
     pub local_namespace: String = "",
+    pub test_package: String = "",
     pub file_count: u32,
     pub exports_digest: u64,
     pub module_flags: u32,
@@ -961,9 +962,23 @@ pub struct HirLiteralSite {
     pub span: AstSpan,
 }
 
+// Lazy, incremental, order-preserving method lookup index keyed by
+// `(owner_type_id << 32) | name_sym`. Allocated only on first lookup.
+struct HirMethodIndex {
+    indexed_len: i64,
+    heads: DomainMap[i64, i64],
+    tails: DomainMap[i64, i64],
+    next_func: DomainVec[i64],
+}
+
+fn hir_method_index_key(owner_type_id: TypeId, name_sym: SymId) -> i64 {
+    return (hir_i64(owner_type_id) << 32) | hir_i64(name_sym)
+}
+
 pub struct TypedHir {
     // Scratch owned by the borrow pass, never published with the checked HIR.
     pub borrow_type_queries: Option[DomainMap[i64, bool]],
+    method_index: DomainVec[HirMethodIndex],
     pub literal_sites: DomainVec[HirLiteralSite],
     pub attributes: DomainMap[String, String],
     pub meta_templates: DomainVec[HirMetaTemplate],
@@ -1038,6 +1053,7 @@ impl TypedHir {
         let pkg_sym = pool.intern_sym_opt(pkg_name)
         return TypedHir {
             borrow_type_queries: None,
+            method_index: DomainVec[HirMethodIndex].with_capacity(0),
             literal_sites: DomainVec[HirLiteralSite].new(),
             attributes: DomainMap[String, String].new(),
             meta_templates: DomainVec[HirMetaTemplate].new(),
@@ -1212,6 +1228,55 @@ impl TypedHir {
         return HIR_NONE
     }
 
+    pub fn invalidate_method_index(self) -> void {
+        if self.method_index.len() == 0 { return }
+        let mut idx = self.method_index.index_get(0)
+        idx.indexed_len = 0
+        idx.heads.clear()
+        idx.tails.clear()
+        idx.next_func.clear()
+        let mut mi = self.method_index
+        mi.index_set(0, idx)
+    }
+
+    fn ensure_method_index(self) -> HirMethodIndex {
+        if self.method_index.len() == 0 {
+            self.method_index.push(HirMethodIndex {
+                indexed_len: 0,
+                heads: DomainMap[i64, i64].with_capacity(32),
+                tails: DomainMap[i64, i64].with_capacity(32),
+                next_func: DomainVec[i64].with_capacity(self.funcs.len()),
+            })
+        }
+        let mut idx = self.method_index.index_get(0)
+        let n = self.funcs.len()
+        if idx.indexed_len > n {
+            idx.indexed_len = 0
+            idx.heads.clear()
+            idx.tails.clear()
+            idx.next_func.clear()
+        }
+        let mut i = idx.indexed_len
+        while i < n {
+            let f = self.funcs.index_get(i)
+            idx.next_func.push(-1)
+            if f.is_method {
+                let key = hir_method_index_key(f.owner_type_id, f.name_sym)
+                if let Some(prev_tail) = idx.tails.get(key) {
+                    idx.next_func.index_set(prev_tail, i)
+                } else {
+                    let _ = idx.heads.insert(key, i)
+                }
+                let _ = idx.tails.insert(key, i)
+            }
+            i += 1
+        }
+        idx.indexed_len = n
+        let mut mi = self.method_index
+        mi.index_set(0, idx)
+        return idx
+    }
+
     pub fn find_method_on_type(self, type_id: TypeId, method_name: String) -> DefId {
         let (fid, _, _) = self.lookup_method_target(type_id, method_name)
         return fid
@@ -1219,39 +1284,44 @@ impl TypedHir {
 
     // Resolve by name and owner before inspecting any user argument.
     pub fn lookup_method_target(self, type_id: TypeId, method_name: String) -> (DefId, bool, DefId) {
+        let name_sym = self.pool.find_sym(method_name)
+        if name_sym == HIR_NONE && !str_eq(method_name, "") {
+            return (HIR_NONE, false, HIR_NONE)
+        }
+        let idx = self.ensure_method_index()
+        let key = hir_method_index_key(type_id, name_sym)
+        let mut i: i64 = idx.heads.get(key) ?? -1
+        if i < 0 { return (HIR_NONE, false, HIR_NONE) }
         let mut conversions = str_eq(method_name, "from")
         let mut conversion_trait = HIR_NONE
         let mut inherent = HIR_NONE
         let mut ambiguous = false
         let mut fallback: DefId = HIR_NONE
-        let mut i: i64 = 0
-        while i < self.funcs.len() {
+        while i >= 0 {
             let f = self.funcs.index_get(i)
-            if f.is_method && f.owner_type_id == type_id && str_eq(self.pool.sym_text(f.name_sym), method_name) {
-                let mut is_inherent = true
-                if f.impl_id != HIR_NONE && hir_i64(f.impl_id) < self.impls.len() {
-                    let im = self.impls.index_get(hir_i64(f.impl_id))
-                    if im.trait_sym != HIR_NONE {
-                        is_inherent = false
-                        if conversions {
-                            let tid = self.impl_trait_ids.get(hir_i64(f.impl_id)) ?? HIR_NONE
-                            if tid == HIR_NONE || (fallback != HIR_NONE && conversion_trait != tid) ||
-                               im.trait_arg_type_id == HIR_NONE || f.param_len != 1 ||
-                               self.params.index_get(hir_i64(f.param_start)).is_self { conversions = false }
-                            conversion_trait = tid
-                        }
+            let mut is_inherent = true
+            if f.impl_id != HIR_NONE && hir_i64(f.impl_id) < self.impls.len() {
+                let im = self.impls.index_get(hir_i64(f.impl_id))
+                if im.trait_sym != HIR_NONE {
+                    is_inherent = false
+                    if conversions {
+                        let tid = self.impl_trait_ids.get(hir_i64(f.impl_id)) ?? HIR_NONE
+                        if tid == HIR_NONE || (fallback != HIR_NONE && conversion_trait != tid) ||
+                           im.trait_arg_type_id == HIR_NONE || f.param_len != 1 ||
+                           self.params.index_get(hir_i64(f.param_start)).is_self { conversions = false }
+                        conversion_trait = tid
                     }
                 }
-                if is_inherent {
-                    if inherent != HIR_NONE { return (inherent, true, HIR_NONE) }
-                    inherent = f.def_id
-                } else if fallback == HIR_NONE {
-                    fallback = f.def_id
-                } else {
-                    ambiguous = true
-                }
             }
-            i += 1
+            if is_inherent {
+                if inherent != HIR_NONE { return (inherent, true, HIR_NONE) }
+                inherent = f.def_id
+            } else if fallback == HIR_NONE {
+                fallback = f.def_id
+            } else {
+                ambiguous = true
+            }
+            i = idx.next_func.index_get(i)
         }
         if inherent != HIR_NONE { return (inherent, false, HIR_NONE) }
         if conversions && ambiguous && conversion_trait != HIR_NONE {
