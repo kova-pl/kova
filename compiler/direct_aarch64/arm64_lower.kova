@@ -38,7 +38,9 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_BLOCK, CBPIR_OP_BRANCH, CBPIR_OP_JUMP, CBPIR_OP_LET, CBPIR_OP_PARAM,
     CBPIR_OP_FN_ADDR, CBPIR_TY_BOOL, CBPIR_TY_CLOSURE, CBPIR_OP_PHI, CBPIR_OP_SWITCH, CBPIR_OP_VAR, CbpirGlobal, CbpirPod,
 }
+import std.collections.{Vec}
 import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.owned.{OwnedDomainBytes, OwnedDomainVec}
 import stage1.storage.vec.{DomainVec}
 import std.alloc.{Layout, SystemAllocator}
 import std.fmt.{fmt_i64}
@@ -381,12 +383,13 @@ pub fn build_shared_debug_line_table_from_cbpir(blob_addr: i64, blob_len: i64,
 // Caller-owned per-build-session cache of lexed token-index -> source-line tables.
 // Uses detached owned storage so entries remain valid across per-shard arena resets.
 // Holds no global state; callers create it once per build/worker and `defer cache.drop()`.
+@unique
 pub struct DebugLineCache {
-    paths: DomainVec[DomainBytes],
-    tables: DomainVec[DomainVec[i64]],
+    paths: Vec[OwnedDomainBytes],
+    tables: Vec[OwnedDomainVec[i64]],
 }
 
-fn cache_bytes_eq_str(b: DomainBytes, s: String) -> bool {
+fn cache_owned_bytes_eq_str(b: OwnedDomainBytes, s: String) -> bool {
     let n = byte_len(s)
     if b.len() != n { return false }
     for i in 0..n {
@@ -401,79 +404,72 @@ fn cache_bytes_eq_str(b: DomainBytes, s: String) -> bool {
 
 impl DebugLineCache {
     pub fn create() -> DebugLineCache {
-        let paths = match DomainVec[DomainBytes].try_owned_with_capacity(8) {
-            Some(v) => v,
-            None => DomainVec[DomainBytes].new(),
+        return DebugLineCache {
+            paths: Vec[OwnedDomainBytes].with_capacity(8),
+            tables: Vec[OwnedDomainVec[i64]].with_capacity(8),
         }
-        let tables = match DomainVec[DomainVec[i64]].try_owned_with_capacity(8) {
-            Some(v) => v,
-            None => DomainVec[DomainVec[i64]].new(),
-        }
-        return DebugLineCache { paths: paths, tables: tables }
     }
 
     pub fn len(self) -> i64 {
         return self.paths.len()
     }
 
-    pub fn destroy(self) {
-        for i in 0..self.paths.len() {
-            self.paths.index_get(i).drop()
-        }
-        for i in 0..self.tables.len() {
-            self.tables.index_get(i).drop()
-        }
-        self.tables.drop()
-        self.paths.drop()
+    pub fn destroy(mut self) {
+        self.tables.clear()
+        self.paths.clear()
     }
 
-    pub fn drop(self) { self.destroy() }
+    pub fn drop(mut self) { self.destroy() }
 
     fn find(self, path: String) -> i64 {
-        for i in 0..self.paths.len() {
-            if cache_bytes_eq_str(self.paths.index_get(i), path) { return i }
+        let ps = self.paths.as_slice()
+        for i in 0..ps.len() {
+            if cache_owned_bytes_eq_str(ps[i], path) { return i }
         }
         return -1
     }
 
-    fn get_or_lex(self, path: String) -> Option[DomainVec[i64]] {
+    fn table_len(self, idx: i64) -> i64 {
+        return self.tables.as_slice()[idx].len()
+    }
+
+    fn line_at(self, idx: i64, tok_idx: i64) -> i64 {
+        return self.tables.as_slice()[idx].index_get(tok_idx)
+    }
+
+    fn get_or_lex_index(mut self, path: String) -> i64 {
         let hit = self.find(path)
         if hit >= 0 {
-            let tbl = self.tables.index_get(hit)
-            if tbl.len() == 0 { return None }
-            return Some(tbl)
+            if self.table_len(hit) == 0 { return -1 }
+            return hit
         }
-        let owned_path = DomainBytes.owned_from_str(path) catch { return None }
+        let owned_path = OwnedDomainBytes.from_str(path) catch { return -1 }
         let src = unsafe { keel_read_file(path) }
         if src == "" {
-            let Some(empty) = DomainVec[i64].try_owned_with_capacity(0) else {
-                owned_path.drop()
-                return None
+            let Some(empty) = OwnedDomainVec[i64].try_with_capacity(0) else {
+                return -1
             }
-            let mut ps = self.paths
-            let mut ts = self.tables
-            ps.push(owned_path)
-            ts.push(empty)
-            return None
+            self.paths.push(move owned_path)
+            self.tables.push(move empty)
+            return -1
         }
         let stream = lex_syntax_source(src, path, 0)
         let n = stream.len()
-        let Some(tbl) = DomainVec[i64].try_owned_with_capacity(n) else {
+        let Some(mut tbl) = OwnedDomainVec[i64].try_with_capacity(n) else {
             stream.destroy()
-            owned_path.drop()
-            return None
+            return -1
         }
         for i in 0..n { tbl.push(stream.lines.index_get(i)) }
         stream.destroy()
-        let mut ps = self.paths
-        let mut ts = self.tables
-        ps.push(owned_path)
-        ts.push(tbl)
-        return Some(tbl)
+        let idx = self.paths.len()
+        self.paths.push(move owned_path)
+        self.tables.push(move tbl)
+        if n == 0 { return -1 }
+        return idx
     }
 }
 
-pub fn resolve_debug_lines_shared(unit: ObjUnit, debug_lines_addr: i64, cache: Option[DebugLineCache]) {
+pub fn resolve_debug_lines_shared(unit: ObjUnit, debug_lines_addr: i64) {
     let mut rows = unit.debug_lines
     let nrows = rows.len()
     let nfiles = unit.debug_files.len()
@@ -532,17 +528,6 @@ pub fn resolve_debug_lines_shared(unit: ObjUnit, debug_lines_addr: i64, cache: O
                     rows.index_set(ri, row)
                 }
             }
-        } else if let Some(c) = cache {
-            let Some(lines) = c.get_or_lex(path) else { continue }
-            let nlines = lines.len()
-            for bi in start..end {
-                let ri = bucket_rows.index_get(bi)
-                let mut row = rows.index_get(ri)
-                if row.line >= 0 && row.line < nlines {
-                    row.line = lines.index_get(row.line)
-                    rows.index_set(ri, row)
-                }
-            }
         } else {
             let src = unsafe { keel_read_file(path) }
             if src == "" { continue }
@@ -561,51 +546,112 @@ pub fn resolve_debug_lines_shared(unit: ObjUnit, debug_lines_addr: i64, cache: O
     }
 }
 
-pub fn resolve_debug_lines_with_cache(unit: ObjUnit, cache: Option[DebugLineCache]) {
-    resolve_debug_lines_shared(unit, 0, cache)
+pub fn resolve_debug_lines_with_cache(unit: ObjUnit, mut cache: DebugLineCache) {
+    let mut rows = unit.debug_lines
+    let nrows = rows.len()
+    let nfiles = unit.debug_files.len()
+    if nrows == 0 || nfiles == 0 { return }
+
+    let mut counts = DomainVec[i64].with_capacity(nfiles)
+    defer counts.drop()
+    for _ in 0..nfiles { counts.push(0) }
+    let mut total_valid: i64 = 0
+    for i in 0..nrows {
+        let f = rows.index_get(i).file
+        if f >= 0 && f < nfiles {
+            counts.index_set(f, counts.index_get(f) + 1)
+            total_valid += 1
+        }
+    }
+    if total_valid == 0 { return }
+
+    let offsets = DomainVec[i64].with_capacity(nfiles + 1)
+    defer offsets.drop()
+    let mut cursor = DomainVec[i64].with_capacity(nfiles)
+    defer cursor.drop()
+    let mut running: i64 = 0
+    for f in 0..nfiles {
+        offsets.push(running)
+        cursor.push(running)
+        running += counts.index_get(f)
+    }
+    offsets.push(running)
+
+    let mut bucket_rows = DomainVec[i64].with_capacity(total_valid)
+    defer bucket_rows.drop()
+    for _ in 0..total_valid { bucket_rows.push(0) }
+    for i in 0..nrows {
+        let f = rows.index_get(i).file
+        if f >= 0 && f < nfiles {
+            let pos = cursor.index_get(f)
+            bucket_rows.index_set(pos, i)
+            cursor.index_set(f, pos + 1)
+        }
+    }
+
+    for file in 0..nfiles {
+        let start = offsets.index_get(file)
+        let end = offsets.index_get(file + 1)
+        if start == end { continue }
+        let path = unit.debug_files.index_get(file)
+        let hit = cache.get_or_lex_index(path)
+        if hit < 0 { continue }
+        let nlines = cache.table_len(hit)
+        for bi in start..end {
+            let ri = bucket_rows.index_get(bi)
+            let mut row = rows.index_get(ri)
+            if row.line >= 0 && row.line < nlines {
+                row.line = cache.line_at(hit, row.line)
+                rows.index_set(ri, row)
+            }
+        }
+    }
 }
 
 pub fn resolve_debug_lines(unit: ObjUnit) {
-    resolve_debug_lines_shared(unit, 0, None)
+    resolve_debug_lines_shared(unit, 0)
 }
 
 fn resolve_lines(unit: ObjUnit) {
-    resolve_debug_lines_shared(unit, 0, None)
+    resolve_debug_lines_shared(unit, 0)
 }
 
 pub fn direct_aarch64_lower_raw(blob_addr: i64, blob_len: i64,
                                 opts: DirectLowerOptions) -> Result[DomainBytes, DirectError] {
-    return arm64_object_bytes_shared(blob_addr, blob_len, opts, false, None, 0)
+    return arm64_object_bytes_shared(blob_addr, blob_len, opts, false, 0)
 }
 
 pub fn direct_aarch64_lower_raw_with_cache(blob_addr: i64, blob_len: i64,
                                            opts: DirectLowerOptions,
-                                           cache: Option[DebugLineCache]) -> Result[DomainBytes, DirectError] {
-    return arm64_object_bytes_shared(blob_addr, blob_len, opts, false, cache, 0)
+                                           mut cache: DebugLineCache) -> Result[DomainBytes, DirectError] {
+    return arm64_object_bytes_with_cache(blob_addr, blob_len, opts, false, cache)
 }
 
 pub fn direct_aarch64_lower_raw_shared(blob_addr: i64, blob_len: i64,
                                        opts: DirectLowerOptions,
                                        debug_lines_addr: i64) -> Result[DomainBytes, DirectError] {
-    return arm64_object_bytes_shared(blob_addr, blob_len, opts, false, None, debug_lines_addr)
+    return arm64_object_bytes_shared(blob_addr, blob_len, opts, false, debug_lines_addr)
 }
 
 pub fn arm64_object_bytes(addr: i64, len: i64, opts: DirectLowerOptions, hot_reload: bool) -> Result[DomainBytes, DirectError] {
-    return arm64_object_bytes_shared(addr, len, opts, hot_reload, None, 0)
+    return arm64_object_bytes_shared(addr, len, opts, hot_reload, 0)
 }
 
 pub fn arm64_object_bytes_with_cache(addr: i64, len: i64, opts: DirectLowerOptions,
-                                     hot_reload: bool, cache: Option[DebugLineCache]) -> Result[DomainBytes, DirectError] {
-    return arm64_object_bytes_shared(addr, len, opts, hot_reload, cache, 0)
-}
-
-pub fn arm64_object_bytes_shared(addr: i64, len: i64, opts: DirectLowerOptions,
-                                 hot_reload: bool, cache: Option[DebugLineCache],
-                                 debug_lines_addr: i64) -> Result[DomainBytes, DirectError] {
+                                     hot_reload: bool, mut cache: DebugLineCache) -> Result[DomainBytes, DirectError] {
     let unit = ObjUnit.create()?
     defer unit.destroy()
     lower_unit(unit, addr, len, opts, hot_reload, false)?
-    resolve_debug_lines_shared(unit, debug_lines_addr, cache)
+    resolve_debug_lines_with_cache(unit, cache)
+    return serialize_arm64_object(opts.target, unit, opts.source_name)
+}
+
+pub fn arm64_object_bytes_shared(addr: i64, len: i64, opts: DirectLowerOptions,
+                                 hot_reload: bool, debug_lines_addr: i64) -> Result[DomainBytes, DirectError] {
+    let unit = ObjUnit.create()?
+    defer unit.destroy()
+    lower_unit(unit, addr, len, opts, hot_reload, false)?
+    resolve_debug_lines_shared(unit, debug_lines_addr)
     return serialize_arm64_object(opts.target, unit, opts.source_name)
 }
 

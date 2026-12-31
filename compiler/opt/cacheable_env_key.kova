@@ -3,6 +3,7 @@
 package kova_stage1
 
 import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.owned.{OwnedDomainVec}
 import stage1.storage.vec.{DomainVec}
 import std.crypto.{blake3_hex}
 import std.fmt.{Buf, fmt_i64}
@@ -94,8 +95,9 @@ struct CacheableEntry {
 
 // A serialized UI owner keeps cached encodings within both limits. FIFO
 // bounds cache work and keeps storage independent of each user's quota.
+@unique
 pub struct CacheableMemo {
-    entries: DomainVec[CacheableEntry],
+    entries: OwnedDomainVec[CacheableEntry],
     max_entries: i64,
     max_bytes: i64,
     live_bytes: i64,
@@ -104,23 +106,22 @@ pub struct CacheableMemo {
 impl CacheableMemo {
     pub fn create(max_entries: i64, max_bytes: i64) -> Result[CacheableMemo, CacheableError] {
         if max_entries < 0 || max_bytes < 0 { return Err(CacheableError.InvalidLimit) }
-        let Some(entries) = DomainVec[CacheableEntry].try_owned_with_capacity(max_entries) else {
+        let Some(entries) = OwnedDomainVec[CacheableEntry].try_with_capacity(max_entries) else {
             return Err(CacheableError.OutOfMemory)
         }
-        return Ok(CacheableMemo { entries: entries, max_entries: max_entries, max_bytes: max_bytes, live_bytes: 0 })
+        return Ok(CacheableMemo { entries: move entries, max_entries: max_entries, max_bytes: max_bytes, live_bytes: 0 })
     }
 
     pub fn len(self) -> i64 { return self.entries.len() }
 
     pub fn clear(mut self) {
-        for entry in self.entries { entry.value.drop() }
+        for i in 0..self.entries.len() { self.entries.index_get(i).value.drop() }
         self.entries.clear()
         self.live_bytes = 0
     }
 
-    pub fn destroy(self) {
-        for entry in self.entries { entry.value.drop() }
-        self.entries.drop()
+    pub fn destroy(mut self) {
+        self.clear()
     }
 
     fn find(self, env: CacheableEnvKey) -> i64 {
@@ -176,5 +177,12 @@ impl CacheableMemo {
         let value = quota.deliver(derived, allocation_bytes)?
         self.remember(env, index, allocation_bytes, value)
         return Ok(value)
+    }
+}
+
+impl Drop for CacheableMemo {
+    fn drop(move self) -> void {
+        let CacheableMemo { entries: move entries, .. } = move self
+        for i in 0..entries.len() { entries.index_get(i).value.drop() }
     }
 }

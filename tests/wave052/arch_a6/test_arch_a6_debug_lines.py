@@ -233,9 +233,8 @@ fn main() -> i64 {
     u_empty.debug_lines.push(bad_f0); u_empty.debug_lines.push(bad_f1)
 
     resolve_debug_lines(u_uncached)
-    let cache = DebugLineCache.create()
-    defer cache.drop()
-    resolve_debug_lines_with_cache(u_cached, Some(cache))
+    let mut cache = DebugLineCache.create()
+    resolve_debug_lines_with_cache(u_cached, cache)
 
     // 4. Build CBPIR blob referencing lf_path & crlf_path (NOT unused_path!),
     // lower uncached reference objects BEFORE deleting files from disk.
@@ -333,10 +332,10 @@ fn main() -> i64 {
 
     // Resolve shared unit inside two distinct destroyed arenas after source deletion.
     let a1 = ArenaMgr.unbounded()
-    with (mem: a1) { resolve_debug_lines_shared(u_shared, shared.ptr_addr(), None) }
+    with (mem: a1) { resolve_debug_lines_shared(u_shared, shared.ptr_addr()) }
     a1.destroy()
     let a2 = ArenaMgr.unbounded()
-    with (mem: a2) { resolve_debug_lines_shared(u_empty, empty_shared.ptr_addr(), None) }
+    with (mem: a2) { resolve_debug_lines_shared(u_empty, empty_shared.ptr_addr()) }
     a2.destroy()
 
     // Exact row-by-row parity check (uncached == cached == shared).
@@ -484,16 +483,31 @@ class ArchA6SharedDebugLinesTests(unittest.TestCase):
         fn_m = re.search(r"pub fn resolve_debug_lines_shared\(.*?\n\}", src, re.DOTALL)
         self.assertIsNotNone(fn_m)
         body = fn_m.group(0)
-        branch_m = re.search(r"if debug_lines_addr != 0 \{(.*?)\} else if", body, re.DOTALL)
+        branch_m = re.search(r"if debug_lines_addr != 0 \{", body)
         self.assertIsNotNone(branch_m)
-        shared_branch = branch_m.group(1)
+        brace_start = branch_m.end() - 1
+        depth = 0
+        brace_end = -1
+        for i in range(brace_start, len(body)):
+            ch = body[i]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    brace_end = i
+                    break
+        self.assertGreater(brace_end, brace_start)
+        shared_branch = body[brace_start + 1 : brace_end]
+        tail = body[brace_end + 1 :].lstrip()
+        self.assertTrue(tail.startswith("else"), f"expected else branch after shared lookup, got: {tail[:40]!r}")
         self.assertIn("shared_table_find(debug_lines_addr, path)", shared_branch)
         self.assertNotIn("keel_read_file", shared_branch)
         self.assertNotIn("lex_syntax_source", shared_branch)
 
         # Legacy entrypoints fall back cleanly with debug_lines_addr == 0.
-        self.assertIn("resolve_debug_lines_shared(unit, 0, cache)", src)
-        self.assertIn("arm64_object_bytes_shared(blob_addr, blob_len, opts, false, None, 0)", src)
+        self.assertIn("pub fn resolve_debug_lines_with_cache(unit: ObjUnit, mut cache: DebugLineCache)", src)
+        self.assertIn("arm64_object_bytes_shared(blob_addr, blob_len, opts, false, 0)", src)
 
     def test_cross_shard_lifecycle_and_drop_after_join(self) -> None:
         src = (ROOT / "compiler/llvm_lower_cgu.kova").read_text(encoding="utf-8")
