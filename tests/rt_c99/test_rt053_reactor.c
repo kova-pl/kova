@@ -48,6 +48,69 @@ static void fanout(keel_reactor_t *r) {
     CHECK(keel_reactor_close_fd(r, fd[0]) == KEEL_IO_OK);
     close(fd[1]);
 }
+
+static int closed;
+static void terminal(void *arg, int32_t status) {
+    int *seen = arg;
+    CHECK(status == KEEL_IO_CLOSED && !*seen);
+    *seen = 1;
+    ++closed;
+}
+
+enum close_case { LOCAL_CLOSE, REMOTE_CLOSE, ARM_ERROR };
+static void terminal_fanout(keel_reactor_t *r, enum close_case mode) {
+    enum { N = 1025 };
+    int fd[2], seen[N] = {0};
+    void *handles[N];
+    closed = 0;
+    CHECK(!pipe(fd));
+    uint64_t deadline = keel_monotonic_now_ns() + 200000000;
+    for (int i = 0; i < N; ++i) {
+        CHECK(!keel_reactor_wait_fd_async(r, fd[0], KEEL_REACTOR_READ, NULL,
+              deadline - i, terminal, &seen[i], &handles[i]) && handles[i]);
+    }
+    if (mode == ARM_ERROR) {
+        CHECK(!close(fd[0]));
+        void *rejected = (void *)(uintptr_t)1;
+        CHECK(keel_reactor_wait_fd_async(r, fd[0], KEEL_REACTOR_WRITE, NULL, 0,
+              terminal, &seen[0], &rejected) == KEEL_IO_CLOSED && !rejected);
+    } else {
+        keel_reactor_t *closer = mode == REMOTE_CLOSE ? kova_reactor_local_create() : r;
+        CHECK(closer && !keel_reactor_close_fd(closer, fd[0]));
+        if (closer != r) keel_reactor_destroy(closer);
+    }
+    CHECK(!closed);
+    close(fd[1]);
+    // Reuse the same descriptor before any old terminal callbacks run.
+    int fresh[2], ready = 0;
+    void *handle;
+    CHECK(!pipe(fresh));
+    if (fresh[0] != fd[0]) {
+        CHECK(dup2(fresh[0], fd[0]) == fd[0]);
+        close(fresh[0]);
+    }
+    CHECK(!keel_reactor_wait_fd_async(r, fd[0], KEEL_REACTOR_READ, NULL,
+          0, notify, &ready, &handle) && handle);
+    CHECK(write(fresh[1], "y", 1) == 1);
+    keel_reactor_wait_fd_release(handles[0]);
+    keel_reactor_wait_fd_release(handles[N - 1]);
+    // Expiration must not overtake the terminal cursor or bypass its budget.
+    if (mode == LOCAL_CLOSE) while (keel_monotonic_now_ns() < deadline) {}
+    for (int turn = 0; turn < 2 * N && (closed < N - 2 || !ready); ++turn) {
+        int prior = closed;
+        CHECK(kova_reactor_local_turn(r, 0));
+        CHECK(closed - prior <= 32);
+    }
+    CHECK(ready && closed == N - 2 && !seen[0] && !seen[N - 1]);
+    for (int i = 1; i < N - 1; ++i) {
+        CHECK(seen[i]);
+        keel_reactor_wait_fd_release(handles[i]);
+    }
+    keel_reactor_wait_fd_release(handle);
+    CHECK(!keel_reactor_close_fd(r, fd[0]));
+    close(fresh[1]);
+}
+
 static void reuse_fd(keel_reactor_t *r) {
     int fd[2], replacement[2];
     CHECK(!pipe(fd));
@@ -139,6 +202,9 @@ int main(void) {
     keel_reactor_t *r = kova_reactor_local_create();
     CHECK(r);
     fanout(r);
+    terminal_fanout(r, LOCAL_CLOSE);
+    terminal_fanout(r, REMOTE_CLOSE);
+    terminal_fanout(r, ARM_ERROR);
     reuse_fd(r);
     withdraw_timer(r);
     keel_reactor_destroy(r);

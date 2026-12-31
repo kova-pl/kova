@@ -122,11 +122,11 @@ pub struct Watch {
     pub pending_status: i32,
     pub drain_queued: bool,
     pub matched: bool,
+    pub closing: bool,
     pub drain_prev: *mut Watch,
     pub drain_next: *mut Watch,
     pub next_end: *mut ReactorWait,
     pub next_events: u32,
-    pub next_status: i32,
 }
 
 @repr(.c)
@@ -472,9 +472,11 @@ pub fn unlink_wait(wait: *mut ReactorWait) {
 
 pub fn complete(wait: *mut ReactorWait, result: i32, wakes: *mut *mut ReactorWait) {
     unsafe {
+        let watch = (*wait).watch
+        let status = if builtin.addr(watch) != 0 && (*watch).closing { (*watch).pending_status } else { result }
         if has_timer(wait) { remove_timer(wait) }
         unlink_wait(wait)
-        put[i32](builtin.addr(wait) + REACTOR_WAIT_RESULT, result)
+        put[i32](builtin.addr(wait) + REACTOR_WAIT_RESULT, status)
         // The synchronous shard driver observes detachment under the gate.
         // Its stack record must never outlive that observation in a batch.
         if (*wait).waker.target == 0 && (*wait).timer == 0 && (*wait).callback == 0 { return }
@@ -632,22 +634,35 @@ fn start_drain(shard: *mut Shard, watch: *mut Watch, end: *mut ReactorWait, even
     }
 }
 
-fn service_drain(shard: *mut Shard, wakes: *mut *mut ReactorWait) {
+pub fn service_drain(shard: *mut Shard, wakes: *mut *mut ReactorWait) {
     unsafe {
         let watch = (*shard).drain_head
         if builtin.addr(watch) == 0 || (*shard).drained { return }
         (*shard).drained = true
         remove_drain(shard, watch)
         let start = keel_monotonic_now_ns()
+        let mut output = wakes
         let mut visits = 0
         while builtin.addr((*watch).drain_cursor) != 0 {
-            let wait = (*watch).drain_cursor
+            // A closed watch owns even its expired timers. Prefer its heap
+            // root so live deadlines behind it can progress on this turn.
+            let mut wait = (*watch).drain_cursor
+            if (*watch).closing && (*shard).heap_count != 0 && builtin.addr((*shard).timers) == 0 {
+                let first = timer_at(shard, 1)
+                if builtin.addr((*first).watch) == builtin.addr(watch) { wait = first }
+            }
             let last = builtin.addr(wait) == builtin.addr((*watch).drain_end)
-            (*watch).drain_cursor = if last { nil[ReactorWait]() } else { (*wait).watch_next }
+            if !(*watch).closing {
+                (*watch).drain_cursor = if last { nil[ReactorWait]() } else { (*wait).watch_next }
+            }
             visits += 1
-            if ((*wait).events & (*watch).pending_events) != 0 {
+            if (*watch).closing || ((*wait).events & (*watch).pending_events) != 0 {
                 (*watch).matched = true
-                complete(wait, (*watch).pending_status, wakes)
+                complete(wait, (*watch).pending_status, output)
+                // Older parked readers must wake before newer close callbacks.
+                if (*watch).closing && builtin.addr(*output) == builtin.addr(wait) {
+                    output = at[*mut ReactorWait](builtin.addr(wait) + REACTOR_WAIT_WAKE_NEXT)
+                }
             }
             if visits == 32 || keel_monotonic_now_ns() - start >= 10000 { break }
         }
@@ -655,20 +670,25 @@ fn service_drain(shard: *mut Shard, wakes: *mut *mut ReactorWait) {
             queue_drain(shard, watch)
             return
         }
+        if (*watch).closing {
+            free(builtin.addr(watch))
+            return
+        }
         (*watch).drain_end = nil[ReactorWait]()
         if !(*watch).matched && (*watch).pending_status == IO_OK {
             (*watch).ready = (*watch).ready | (*watch).pending_events
         }
         if (*watch).next_events != 0 {
-            start_drain(shard, watch, (*watch).next_end, (*watch).next_events, (*watch).next_status)
+            start_drain(shard, watch, (*watch).next_end, (*watch).next_events, IO_OK)
             (*watch).next_events = 0
-            (*watch).next_status = IO_OK
             (*watch).next_end = nil[ReactorWait]()
-        } else { refresh(shard, watch, wakes) }
+        } else { refresh(shard, watch) }
     }
 }
 
-fn drop_watch(shard: *mut Shard, watch: *mut Watch) {
+// Retire both lookup keys and the remote owner link before the fd can
+// be reused. Only the drain queue and remaining waiters keep the watch.
+pub fn fail_watch(shard: *mut Shard, watch: *mut Watch, status: i32) {
     unsafe {
         let handles = at[i64](builtin.addr(shard))
         if (*shard).kind == KQUEUE {
@@ -683,15 +703,19 @@ fn drop_watch(shard: *mut Shard, watch: *mut Watch) {
         kova_tpc_watch_unlink(builtin.addr(watch) + WATCH_OWNER_LINK)
         unlink_watch(shard, watch)
         put[usize](builtin.addr(shard) + SHARD_COUNT, (*shard).count - 1)
-        free(builtin.addr(watch))
+        if builtin.addr((*watch).waiters) == 0 {
+            free(builtin.addr(watch))
+            return
+        }
+        (*watch).closing = true
+        (*watch).next_end = nil[ReactorWait]()
+        (*watch).next_events = 0
+        start_drain(shard, watch, (*watch).tail, 0, status)
+        // The pre-poll deadline pass must not spend a second slice before
+        // poll_ready resets the per-turn budget.
+        (*shard).drained = true
+        if !(*shard).stopping { signal(shard) }
     }
-}
-
-pub fn fail_watch(shard: *mut Shard, watch: *mut Watch, status: i32, wakes: *mut *mut ReactorWait) {
-    unsafe {
-        while builtin.addr((*watch).waiters) != 0 { complete((*watch).waiters, status, wakes) }
-    }
-    drop_watch(shard, watch)
 }
 
 pub fn watch_events(watch: *mut Watch) -> u32 {
@@ -702,7 +726,7 @@ pub fn watch_events(watch: *mut Watch) -> u32 {
     }
 }
 
-pub fn refresh(shard: *mut Shard, watch: *mut Watch, wakes: *mut *mut ReactorWait) {
+pub fn refresh(shard: *mut Shard, watch: *mut Watch) {
     if unsafe { (*watch).drain_queued } { return }
     let events = watch_events(watch)
     unsafe {
@@ -716,7 +740,7 @@ pub fn refresh(shard: *mut Shard, watch: *mut Watch, wakes: *mut *mut ReactorWai
                     put[u32](builtin.addr(watch) + WATCH_INSTALLED, (*watch).installed | arm)
                     put[u32](builtin.addr(watch) + WATCH_EVENTS, (*watch).events | arm)
                 } else {
-                    fail_watch(shard, watch, status, wakes)
+                    fail_watch(shard, watch, status)
                 }
             } else {
                 queue_change(shard, watch)
@@ -735,7 +759,7 @@ pub fn refresh(shard: *mut Shard, watch: *mut Watch, wakes: *mut *mut ReactorWai
             put[bool](builtin.addr(watch) + WATCH_REGISTERED, true)
             put[bool](builtin.addr(watch) + WATCH_ARMED, true)
         } else {
-            fail_watch(shard, watch, status, wakes)
+            fail_watch(shard, watch, status)
         }
     }
 }
@@ -745,11 +769,11 @@ pub fn dispatch_ready(shard: *mut Shard, generation: usize, events: u32, status:
     let watch = find_generation(shard, generation)
     if builtin.addr(watch) == 0 { return }
     unsafe {
+        if status != IO_OK {
+            fail_watch(shard, watch, status)
+            return
+        }
         if (*shard).kind == KQUEUE {
-            if status != IO_OK {
-                fail_watch(shard, watch, status, wakes)
-                return
-            }
             put[u32](builtin.addr(watch) + WATCH_EVENTS, (*watch).events & ~events)
         } else {
             put[bool](builtin.addr(watch) + WATCH_ARMED, false)
@@ -757,7 +781,6 @@ pub fn dispatch_ready(shard: *mut Shard, generation: usize, events: u32, status:
         if (*watch).drain_queued {
             (*watch).next_events = (*watch).next_events | events
             (*watch).next_end = (*watch).tail
-            if status != IO_OK { (*watch).next_status = status }
         } else {
             start_drain(shard, watch, (*watch).tail, events, status)
         }
@@ -771,8 +794,14 @@ pub fn expire(shard: *mut Shard, now: u64, wakes: *mut *mut ReactorWait) {
         while builtin.addr((*shard).timers) != 0 && (*(*shard).timers).deadline <= now {
             let wait = (*shard).timers
             let watch = (*wait).watch
+            if builtin.addr(watch) != 0 && (*watch).closing {
+                // Suppress this deadline until remove_timer exposes the
+                // next heap root. The drain already forces a zero-time poll.
+                (*shard).timers = nil[ReactorWait]()
+                break
+            }
             complete(wait, (*wait).timer_result, wakes)
-            if builtin.addr(watch) != 0 { refresh(shard, watch, wakes) }
+            if builtin.addr(watch) != 0 { refresh(shard, watch) }
         }
     }
 }
@@ -781,14 +810,14 @@ pub fn fd_bucket(shard: *mut Shard, i: usize) -> *mut Watch {
     unsafe { return *at[*mut Watch]((*shard).by_fd + i * builtin.size_of[usize]() as usize) }
 }
 
-pub fn fail_all_watches(shard: *mut Shard, wakes: *mut *mut ReactorWait) {
+pub fn fail_all_watches(shard: *mut Shard) {
     unsafe {
         let mut bucket: usize = 0
         while bucket < (*shard).buckets {
             let mut watch = fd_bucket(shard, bucket)
             while builtin.addr(watch) != 0 {
                 let next = (*watch).fd_next
-                fail_watch(shard, watch, IO_CLOSED, wakes)
+                fail_watch(shard, watch, IO_CLOSED)
                 watch = next
             }
             bucket += 1
@@ -834,7 +863,12 @@ pub fn admit(shard: *mut Shard, fd: i64, wait: *mut ReactorWait, wakes: *mut *mu
             complete(wait, IO_OK, wakes)
         } else {
             if (*wait).deadline != 0 && !add_timer(shard, wait) { complete(wait, IO_OTHER, wakes) }
-            refresh(shard, watch, wakes)
+            refresh(shard, watch)
+            // A failed poll_ctl rejects the triggering admission inline.
+            // Only previously accepted registrations need deferred delivery.
+            if builtin.addr((*wait).watch) != 0 && (*watch).closing {
+                complete(wait, (*watch).pending_status, wakes)
+            }
         }
     }
 }

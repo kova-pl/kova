@@ -17,7 +17,7 @@ import rt.io.watch.{put, park_io,
 
     ReactorWait, Shard, Timer, Watch, CloseWait, Wake,
     IO_OK, IO_CLOSED, IO_CANCELED, IO_WOULD_BLOCK, IO_OTHER, KQUEUE, WSAPOLL, INFINITE,
-    add_timer, admit, at, complete, fail_all_watches, fail_watch, fd_closing,
+    add_timer, admit, at, complete, fail_all_watches, fail_watch, service_drain, fd_closing,
     find_fd, finish_closes, has_timer, nil, refresh, rehash, remove_timer, signal, unlink_wait,
     completion_retain, owned_drop, kova_completion_publish_io, kova_completion_detach,
     kova_completion_read, kova_cancel_detach_owned,
@@ -127,7 +127,16 @@ pub fn finish_driver(shard: *mut Shard, batch: *mut *mut ReactorWait) {
         let gate = (*shard).gate
         *batch = (*shard).canceled
         put[*mut ReactorWait](builtin.addr(shard) + SHARD_CANCELED, nil[ReactorWait]())
-        fail_all_watches(shard, batch)
+        fail_all_watches(shard)
+        while builtin.addr((*shard).drain_head) != 0 {
+            (*shard).drained = false
+            service_drain(shard, batch)
+            keel_os_mutex_unlock(gate)
+            wake_waiters(*batch)
+            keel_os_mutex_lock(gate)
+            *batch = (*shard).canceled
+            (*shard).canceled = nil[ReactorWait]()
+        }
         while builtin.addr((*shard).timers) != 0 { complete((*shard).timers, IO_CLOSED, batch) }
         if (*shard).kind == WSAPOLL {
             finish_closes(shard)
@@ -287,7 +296,7 @@ fn cancel_wait(address: usize) {
         let watch = (*wait).watch
         if builtin.addr(watch) != 0 || has_timer(wait) {
             complete(wait, IO_CANCELED, batch)
-            if builtin.addr(watch) != 0 { refresh(shard, watch, batch) }
+            if builtin.addr(watch) != 0 { refresh(shard, watch) }
             signal(shard)
         }
         keel_os_mutex_unlock(gate)
@@ -625,7 +634,7 @@ fn cancel_fd_wait(address: usize) {
                 let mut wakes = (*shard).canceled
                 let batch = builtin.stack_addr(wakes)
                 complete(wait, IO_CANCELED, batch)
-                if builtin.addr(watch) != 0 { refresh(shard, watch, batch) }
+                if builtin.addr(watch) != 0 { refresh(shard, watch) }
                 put[*mut ReactorWait](builtin.addr(shard) + SHARD_CANCELED, *batch)
                 signal(shard)
             }
@@ -658,8 +667,6 @@ fn owned_release(timer: *mut Timer) {
         if subscription != 0 {
             let _state = kova_cancel_detach_owned(subscription, owned_drop, address)
         }
-        let mut wakes = nil[ReactorWait]()
-        let batch = builtin.stack_addr(wakes)
         let gate = (*timer).gate
         keel_os_mutex_lock(gate)
         let shard = (*wait).shard
@@ -671,7 +678,7 @@ fn owned_release(timer: *mut Timer) {
             if builtin.addr(watch) != 0 || has_timer(wait) {
                 remove_timer(wait)
                 unlink_wait(wait)
-                if builtin.addr(watch) != 0 { refresh(shard, watch, batch) }
+                if builtin.addr(watch) != 0 { refresh(shard, watch) }
                 (*wait).shard = nil[Shard]()
                 (*timer).owner = nil[Shard]()
                 removed = true
@@ -687,7 +694,6 @@ fn owned_release(timer: *mut Timer) {
             owned_drop(address)
         }
         owned_drop(address)
-        wake_waiters(*batch)
     }
 }
 
@@ -836,8 +842,6 @@ fn borrowed_release(timer: *mut Timer) {
         let owner = (*timer).owner
         put[*mut Shard](builtin.addr(timer) + TIMER_OWNER, nil[Shard]())
         let shard = (*wait).shard
-        let mut wakes = nil[ReactorWait]()
-        let batch = builtin.stack_addr(wakes)
         if builtin.addr(shard) != 0 {
             let shard_gate = (*shard).gate
             keel_os_mutex_lock(shard_gate)
@@ -847,7 +851,7 @@ fn borrowed_release(timer: *mut Timer) {
                 if has_timer(wait) { remove_timer(wait) }
                 if builtin.addr(watch) != 0 {
                     unlink_wait(wait)
-                    refresh(shard, watch, batch)
+                    refresh(shard, watch)
                 }
                 put[*mut Shard](builtin.addr(wait) + REACTOR_WAIT_SHARD, nil[Shard]())
                 signal(shard)
@@ -857,7 +861,6 @@ fn borrowed_release(timer: *mut Timer) {
         put[usize](builtin.addr(wait) + REACTOR_WAIT_CALLBACK, 0)
         let detached = builtin.addr((*wait).shard) == 0
         keel_os_mutex_unlock(gate)
-        wake_waiters(*batch)
         if detached { timer_free(timer) }
         release_owner(owner)
     }
@@ -920,24 +923,11 @@ fn retire_other_watches(closing: *mut Shard, fd: i64) {
             if builtin.addr(owner) == 0 { return }
             let gate = (*owner).gate
             let watch = find_fd(owner, fd)
-            let mut wakes = nil[ReactorWait]()
-            let batch = builtin.stack_addr(wakes)
-            // Deliver stack wakers directly. Queue callbacks for the owner
-            // just like cancellation, including a concurrent final drain.
-            let mut queued = (*owner).canceled
-            let deferred = builtin.stack_addr(queued)
-            while builtin.addr((*watch).waiters) != 0 {
-                let wait = (*watch).waiters
-                let callback = (*wait).timer != 0 || (*wait).callback != 0
-                complete(wait, IO_CLOSED, if callback { deferred } else { batch })
-            }
-            put[*mut ReactorWait](builtin.addr(owner) + SHARD_CANCELED, *deferred)
-            fail_watch(owner, watch, IO_CLOSED, batch)
+            fail_watch(owner, watch, IO_CLOSED)
             if (*owner).kind == WSAPOLL && (*owner).driver_alive && (*owner).polling {
                 let _ = retire_snapshot(owner, fd, true)
             } else { signal(owner) }
             keel_os_mutex_unlock(gate)
-            wake_waiters(*batch)
         }
     }
 }
@@ -947,8 +937,8 @@ pub fn reactor_close_fd(reactor: usize, fd: i64) -> i32 {
     let shard = shard_for(reactor, fd)
     retire_other_watches(shard, fd)
     let mut wakes = nil[ReactorWait]()
-    let batch = unsafe { builtin.stack_addr(wakes) }
     unsafe {
+        let batch = builtin.stack_addr(wakes)
         let gate = (*shard).gate
         keel_os_mutex_lock(gate)
         let windows = (*shard).kind == WSAPOLL
@@ -961,7 +951,13 @@ pub fn reactor_close_fd(reactor: usize, fd: i64) -> i32 {
             // close removes installed kqueue filters. Drop pending additions
             // and retire the generation before releasing the fd to the OS.
             if (*shard).kind == KQUEUE { put[u32](builtin.addr(watch) + WATCH_INSTALLED, 0) }
-            fail_watch(shard, watch, IO_CLOSED, batch)
+            fail_watch(shard, watch, IO_CLOSED)
+            // A shared reactor can deliver the first close slice on this
+            // thread. Local and remote callbacks stay on the owner driver.
+            if (*shard).owner == 0 && builtin.addr((*shard).drain_head) == builtin.addr(watch) {
+                (*shard).drained = false
+                service_drain(shard, batch)
+            }
         }
         let mut rc: i32 = 0
         // A readiness callback runs on the driver after its snapshot retires.
