@@ -579,7 +579,7 @@ static keel_trap_decision_t cancel_step_decide(void* ctx, const keel_trap_info_t
 
 static void drain_cancel_frames(keel_task_ctx_t* ctx, keel_sl_sync_wait_t* sw,
                                 keel_task_ctx_t* prev_ctx, keel_task_envelope_64b_t* prev_env,
-                                bool passthrough) {
+                                bool passthrough, keel_cleanup_node_t* cleanup_floor) {
     /* Mark all currently linked frames as cancelling so waking from a pending
      * async destroy_fn never resumes an ancestor frame's resume_fn. */
     for (keel_coro_frame_hdr_t* f = ctx->active_frame; f != NULL; f = frame_parent(f)) {
@@ -599,8 +599,11 @@ static void drain_cancel_frames(keel_task_ctx_t* ctx, keel_sl_sync_wait_t* sw,
         if (passthrough) {
             st = cancel_step_entry(&step_arg);
         } else {
-            ok = keel_rt_isolate_call(cancel_step_entry, &step_arg, cancel_step_decide, NULL,
-                                      &st, NULL);
+            /* A cancelling frame can unwind to its saved base, removing a
+             * temporary isolation mark. Keep the block_on guard as the floor
+             * across polls, including asynchronous destroy continuations. */
+            ok = keel_rt_isolate_poll_step(cancel_step_entry, &step_arg, cancel_step_decide,
+                                           NULL, &st, NULL, cleanup_floor);
         }
 
         if (!ok) {
@@ -722,7 +725,8 @@ static void block_on_guard_cleanup(void* raw, keel_cleanup_reason_t reason) {
                 cancel_fn(cancel_arg);
             }
             if (ctx->active_frame) {
-                drain_cancel_frames(ctx, sw, g->prev_ctx, g->prev_env, passthrough);
+                drain_cancel_frames(ctx, sw, g->prev_ctx, g->prev_env, passthrough,
+                                    g->inner_cleanup_base);
             }
             if (!passthrough) {
                 if (ctx->cleanup_top != g->inner_cleanup_base) {
