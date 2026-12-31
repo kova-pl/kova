@@ -10,7 +10,8 @@
 package std.obs.sinks.otel_sink
 
 import std.obs.clock_calibration.{ClockCalibration}
-import std.collections.{HashSet, Vec}
+import std.collections.{HashSet}
+import std.obs.sinks.otlp_transport.{OtlpTransport, OtlpTransportConfig, OtlpTransportStats, Delivery, transport_ms}
 import std.fmt.{fmt_hex_lower, fmt_i64, fmt_u64}
 import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
 import std.obs.causal_graph.{
@@ -55,7 +56,7 @@ struct OtelSinkState {
     enabled: bool,
     cardinality_limit: i64,
     seen_attr_values: HashSet[String],
-    payloads: Vec[String],
+    transport: OtlpTransport,
     exported_spans: u64,
     exported_logs: u64,
     exported_metrics: u64,
@@ -71,8 +72,8 @@ struct OtelSinkState {
 
 impl Drop for OtelSinkState {
     fn drop(move self) -> void {
-        let OtelSinkState { payloads: move payloads, seen_attr_values: move seen, .. } = move self
-        payloads.drop()
+        let OtelSinkState { transport: move transport, seen_attr_values: move seen, .. } = move self
+        transport.drop()
         seen.drop()
     }
 }
@@ -330,6 +331,40 @@ pub struct OtelSink {
 }
 
 impl OtelSink {
+    pub fn production(service: String, config: OtlpTransportConfig) -> OtelSink {
+        return OtelSink.create(service,"","",true,OTEL_DEFAULT_CARDINALITY_LIMIT,OtlpTransport.new(config))
+    }
+
+    pub fn test_capture(service: String, max_payloads: u32, max_bytes: u64) -> OtelSink {
+        return OtelSink.create(service,"","",true,OTEL_DEFAULT_CARDINALITY_LIMIT,
+            OtlpTransport.test_capture(max_payloads,max_bytes))
+    }
+
+    /// Run on a transport worker, including during idle periods. No lock
+    /// is held during DNS, connect, write or response processing on the wire.
+    pub fn deliver_once(self) -> bool {
+        let next = self.state.with_lock(|mut s| -> Option[Delivery] { return s.transport.ready(transport_ms()) })
+        let Some(item) = next else { return false }
+        let (status,body,after) = item.send()
+        self.state.with_lock(|mut s| -> void {
+            s.transport.complete(item,status,body,after,transport_ms())
+        })
+        return true
+    }
+
+    pub fn cancel_transport(self) {
+        self.state.with_lock(|mut s| -> void { s.transport.cancel() })
+    }
+
+    pub fn transport_stats(self) -> OtlpTransportStats {
+        return self.state.with_lock(|mut s| -> OtlpTransportStats {
+            let mut stats = s.transport.stats()
+            stats.clock_conversion_loss = s.clock_conversion_loss
+            return stats
+        })
+    }
+
+    /// Compatibility constructor for bounded offline capture.
     pub fn new(service_name: String, service_version: String, deployment_env: String) -> OtelSink {
         return OtelSink.with_options(service_name, service_version, deployment_env, true, OTEL_DEFAULT_CARDINALITY_LIMIT)
     }
@@ -346,6 +381,12 @@ impl OtelSink {
         enabled: bool,
         cardinality_limit: i64,
     ) -> OtelSink {
+        return OtelSink.create(service_name,service_version,deployment_env,enabled,cardinality_limit,
+            OtlpTransport.test_capture(32,8388608))
+    }
+
+    fn create(service_name: String, service_version: String, deployment_env: String,
+        enabled: bool, cardinality_limit: i64, move transport: OtlpTransport) -> OtelSink {
         let cap = if cardinality_limit > 0 { cardinality_limit } else { OTEL_DEFAULT_CARDINALITY_LIMIT }
         let mut state = OtelSinkState {
             clock: ClockCalibration.new(), clock_conversion_loss: 0,
@@ -355,7 +396,7 @@ impl OtelSink {
             enabled: enabled,
             cardinality_limit: cap,
             seen_attr_values: HashSet[String].new(),
-            payloads: Vec[String].new(),
+            transport: move transport,
             exported_spans: 0,
             exported_logs: 0,
             exported_metrics: 0,
@@ -435,14 +476,14 @@ impl OtelSink {
     }
 
     pub fn payload_count(self) -> i64 {
-        return self.state.with_lock(|mut s| -> i64 { return s.payloads.len() })
+        return self.state.with_lock(|mut s| -> i64 { return if s.transport.capturing() { s.transport.len() } else { 0 } })
     }
 
     pub fn last_payload(self) -> String {
         return self.state.with_lock(|mut s| -> String {
-            let n = s.payloads.len()
+            let n = s.transport.len()
             if n == 0 { return "" }
-            return s.payloads.as_slice()[n - 1]
+            return s.transport.captured(n-1)
         })
     }
 
@@ -450,9 +491,9 @@ impl OtelSink {
         return self.state.with_lock(|mut s| -> String {
             let mut out = ""
             let mut i: i64 = 0
-            while i < s.payloads.len() {
+            while i < s.transport.len() {
                 if i > 0 { out = out + "\n" }
-                out = out + s.payloads.as_slice()[i]
+                out = out + s.transport.captured(i)
                 i += 1
             }
             return out
@@ -537,14 +578,16 @@ impl ObsExporter for OtelSink {
             s.truncated_attr_records = s.truncated_attr_records.wrapping_add(trunc_recs)
 
             if span_count == 0 && log_count == 0 && metric_count == 0 {
-                s.payloads.push("{}")
+                if s.transport.capturing() { let _ = s.transport.enqueue("","{}",0,0) }
                 return Ok(void)
             }
 
+            let capture = s.transport.capturing()
             let mut b = JsonBuilder.new()
-            b.begin_object()
+            if capture { b.begin_object() }
 
             if span_count > 0 {
+                if !capture { b.begin_object() }
                 b.begin_field_array("resourceSpans")
                 b.begin_object()
                 otel_write_resource(mut b, s.service_name, s.service_version, s.deployment_env)
@@ -568,9 +611,16 @@ impl ObsExporter for OtelSink {
                 b.end_array()
                 b.end_object()
                 b.end_array()
+                if !capture {
+                    b.end_object()
+                    let _ = s.transport.enqueue("/v1/traces",b.finish() + "",span_count,transport_ms())
+                    b.close()
+                    b = JsonBuilder.new()
+                }
             }
 
             if log_count > 0 {
+                if !capture { b.begin_object() }
                 b.begin_field_array("resourceLogs")
                 b.begin_object()
                 otel_write_resource(mut b, s.service_name, s.service_version, s.deployment_env)
@@ -594,9 +644,16 @@ impl ObsExporter for OtelSink {
                 b.end_array()
                 b.end_object()
                 b.end_array()
+                if !capture {
+                    b.end_object()
+                    let _ = s.transport.enqueue("/v1/logs",b.finish() + "",log_count,transport_ms())
+                    b.close()
+                    b = JsonBuilder.new()
+                }
             }
 
             if metric_count > 0 {
+                if !capture { b.begin_object() }
                 b.begin_field_array("resourceMetrics")
                 b.begin_object()
                 otel_write_resource(mut b, s.service_name, s.service_version, s.deployment_env)
@@ -619,10 +676,19 @@ impl ObsExporter for OtelSink {
                 b.end_array()
                 b.end_object()
                 b.end_array()
+                if !capture {
+                    b.end_object()
+                    let _ = s.transport.enqueue("/v1/metrics",b.finish() + "",metric_count,transport_ms())
+                    b.close()
+                    b = JsonBuilder.new()
+                }
             }
 
-            b.end_object()
-            s.payloads.push(b.finish() + "")
+            if capture {
+                b.end_object()
+                let _ = s.transport.enqueue("",b.finish() + "",span_count+log_count+metric_count,0)
+            }
+            b.close()
             s.exported_spans = s.exported_spans.wrapping_add(span_count)
             s.exported_logs = s.exported_logs.wrapping_add(log_count)
             s.exported_metrics = s.exported_metrics.wrapping_add(metric_count)
@@ -678,7 +744,8 @@ impl ObsExporter for OtelSink {
             b.end_object()
             b.end_array()
             b.end_object()
-            s.payloads.push(b.finish() + "")
+            let _ = s.transport.enqueue("/v1/logs",b.finish() + "",1,transport_ms())
+            b.close()
             s.exported_slices = s.exported_slices.wrapping_add(1)
             return Ok(void)
         })
