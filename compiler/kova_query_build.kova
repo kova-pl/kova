@@ -70,7 +70,7 @@ import llvm_lower_cgu
 import llvm_lower_link
 import runtime_abi
 import driver_copy_cost.{driver_copy_cost_report}
-import driver_inspect_hir.{driver_inspect_hir_emit}
+import driver_inspect_hir.{driver_inspect_hir_emit, driver_inspect_hir_typed_holes_json}
 import sema_json.{sema_json_emit_entry}
 import stage1.rts.cli_runner.{rts_execute_cli_plan, rts_parse_test_cli_domain_args, RtsCliResult}
 import stage1.rts.hir_capture.{rts_analyze_hir_with_body_hashes, RtsBodyHash}
@@ -4022,6 +4022,27 @@ fn qbuild_boundary_json(db: QueryDb, hir: TypedHir, d: HirDiag) -> String {
     return out
 }
 
+fn qbuild_append_typed_holes_json(out: i64, db: QueryDb, rep: DagExecReport, target: String) {
+    let norm_target = if target == "" { "" } else { scan_normalize_path(target) }
+    let mut first = true
+    let mut pi: i64 = 0
+    while pi < rep.pkgs.len() {
+        let pkg_id = rep.pkgs.index_get(pi).pkg_id
+        let pid = qdb_i64(pkg_id)
+        pi += 1
+        if qbuild_is_sysroot_pkg(db, pkg_id) { continue }
+        let he = db.pkg_hirs.index_get(pid)
+        if !he.has_hir { continue }
+        let arr = driver_inspect_hir_typed_holes_json(
+            db, he.hir, db.pkgs.index_get(pid).pkg_name, norm_target,
+        )
+        if str_len(arr) <= 2 { continue }
+        if !first { buf_push_str(out, ",") }
+        first = false
+        buf_push_str(out, str_slice(arr, 1, str_len(arr) - 1))
+    }
+}
+
 fn qbuild_check_json(db: QueryDb, rep: DagExecReport, import_diags: DomainVec[QbuildImportDiag], input: String, cc_rep: ComptimeCheckReport) {
     let out = buf_new()
     defer { unsafe { keel_buf_free(out) } }
@@ -4110,13 +4131,17 @@ fn qbuild_check_json(db: QueryDb, rep: DagExecReport, import_diags: DomainVec[Qb
                 ",\"message\":" + bmeta_quote(rep.diagnostics.index_get(di)) + "}")
         }
     }
-    buf_push_str(out, "{\"targets\":[")
+    buf_push_str(out, "{\"typed_holes\":[")
+    qbuild_append_typed_holes_json(out, db, rep, "")
+    buf_push_str(out, "],\"targets\":[")
     for i in 0..paths.len() {
         let path = paths.index_get(i)
         let group = groups.index_get(path)
         if i > 0 { buf_push_str(out, ",") }
         buf_push_str(out, "{\"path\":" + bmeta_quote(path) + ",\"diagnostics\":[")
         buf_push_str(out, buf_as_str(group))
+        buf_push_str(out, "],\"typed_holes\":[")
+        qbuild_append_typed_holes_json(out, db, rep, path)
         buf_push_str(out, "]")
         if i == 0 && cc_rep.status_ids.len() > 0 {
             buf_push_str(out, ",\"comptime_checks\":[")
