@@ -1,5 +1,7 @@
 package fv053_operations_test
 
+import stage1.direct_aarch64.arm64_lower.{arm64_object_bytes}
+import stage1.direct_common.direct_types.{DirectLowerOptions, DirectTarget}
 import stage1.direct_common.direct_tv
 import stage1.pir.cbpir_format
 import stage1.pir.optimization_evidence.{EvidenceTrace}
@@ -227,6 +229,60 @@ fn store_sites() {
     }
 }
 
+fn le(obj: DomainBytes, at: i64, n: i64) -> i64 {
+    let mut value: i64 = 0
+    for j in 0..n { value = value * 256 + builtin.to[i64](obj.at(at + n - j - 1) ?? 0) }
+    return value
+}
+
+fn check_local(blob: DomainBytes, name: String, target: DirectTarget) {
+    let base = builtin.lossy_to[i64](builtin.addr(blob.as_mut_ptr()))
+    let opts = DirectLowerOptions { target: target, source_name: "sample.kova", emit_entry: false,
+        export_only: false, shard_fns: None }
+    let obj = arm64_object_bytes(base, blob.len(), opts, false) catch { assert(false); return }
+    defer obj.drop()
+    let mach = target.is_macho()
+    let mut table: i64 = 0
+    let mut count: i64 = 0
+    let mut strings: i64 = 0
+    if mach {
+        let mut at: i64 = 32
+        for _ in 0..le(obj, 16, 4) {
+            if le(obj, at, 4) == 2 {
+                table = le(obj, at + 8, 4)
+                count = le(obj, at + 12, 4)
+                strings = le(obj, at + 16, 4)
+            }
+            at += le(obj, at + 4, 4)
+        }
+    } else {
+        let sections = le(obj, 40, 8)
+        for i in 0..le(obj, 60, 2) {
+            let at = sections + i * 64
+            if le(obj, at + 4, 4) == 2 {
+                table = le(obj, at + 24, 8)
+                count = le(obj, at + 32, 8) / 24
+                strings = le(obj, sections + le(obj, at + 40, 4) * 64 + 24, 8)
+            }
+        }
+    }
+    let mut found: i64 = 0
+    for i in 0..count {
+        let sym = table + i * (if mach { 16 } else { 24 })
+        let start = strings + le(obj, sym, 4)
+        let mut end = start
+        while end < obj.len() && le(obj, end, 1) != 0 { end += 1 }
+        let part = obj.slice(start, end) catch { assert(false); return }
+        defer part.drop()
+        let label = part.to_str() catch { assert(false); return }
+        if label == name || label == "_" + name {
+            assert_eq(le(obj, sym + 4, 1), if mach { 14 } else { 2 })
+            found += 1
+        }
+    }
+    assert_eq(found, 1)
+}
+
 @test("private concrete call redirects to one ABI-compatible clone and leaves checked original")
 fn clone_route() {
     let exports = PkgExports.new("")
@@ -265,6 +321,8 @@ fn clone_route() {
         assert_eq(clone, CBPIR_NONE)
         assert_eq(fd.export_sym, CBPIR_NONE)
         assert_eq(fd.flags & (CBPIR_FN_PACKAGE_ABI | CBPIR_FN_IS_PUB | CBPIR_FN_WEAK_ODR), 0)
+        check_local(blob, pool.sym_str(fd.link_sym), DirectTarget.MacOsArm64)
+        check_local(blob, pool.sym_str(fd.link_sym), DirectTarget.LinuxAarch64)
         clone = hir_u32(i)
     }
     assert(clone != CBPIR_NONE)
