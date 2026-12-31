@@ -47,7 +47,6 @@ bool obs_live_read(unsigned index, uint64_t now, obs_live_sample_t* out);
 void obs_live_publish(const obs_poll_frame_t* frame, uint64_t now);
 void obs_poll_enter(obs_poll_frame_t* frame, uint64_t started, uint32_t site);
 uint64_t obs_poll_leave(uint64_t end, uint16_t reason);
-void obs_poll_elevated(bool enabled);
 uint64_t obs_poll_omitted(void);
 obs_identity_v3_t obs_task_identity(uint64_t task, const keel_task_envelope_64b_t* envelope);
 void obs_runtime_event(uint16_t kind, uint64_t task, uint32_t site, uint64_t a, uint64_t b, uint16_t reason);

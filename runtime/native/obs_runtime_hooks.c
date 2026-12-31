@@ -60,9 +60,7 @@ void obs_wait_event(uint16_t kind, const keel_task_envelope_64b_t* target,
 
 static _Thread_local obs_poll_frame_t* polling;
 static _Thread_local uint64_t poll_sequence, omitted;
-static _Thread_local bool elevated;
-
-void obs_poll_elevated(bool enabled) { elevated = enabled; }
+extern bool kova_obs_is_elevated(void);
 uint64_t obs_poll_omitted(void) { return omitted; }
 
 void obs_poll_enter(obs_poll_frame_t* f, uint64_t started, uint32_t site) {
@@ -88,7 +86,7 @@ uint64_t obs_poll_leave(uint64_t end, uint16_t reason) {
     obs_live_publish(polling, end);
     if (!kova_obs_active() || elapsed < f->nested) return 0;
     elapsed -= f->nested;
-    if (!elevated && elapsed <= 50000) ++omitted;
+    if (elapsed <= 50000 && !kova_obs_is_elevated()) ++omitted;
     else {
         kova_obs_record_t event = {.event_kind=0x100c, .flags=KOVA_OBS_DURATION | reason,
             .loc_id=f->site, .arg0=elapsed, .arg1=f->sequence};

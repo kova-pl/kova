@@ -310,7 +310,19 @@ static void legacy_bridge(void) {
     obs_poll_leave(50002, 0);
     assert(records == 11 && legacy[9].event_kind == 0x1001 && legacy[10].event_kind == 0x1002);
     assert(legacy[9].arg1 == legacy[10].arg1 && legacy[10].arg0 == 50001 && legacy[10].task_id == 7);
+    uint64_t omitted = obs_poll_omitted();
+    kova_obs_install((uintptr_t)&callback, 1);
+    obs_poll_enter(&f, 1, 456);
+    obs_poll_leave(50001, 0);
+    assert(records == 13 && legacy[12].arg0 == 50000 && obs_poll_omitted() == omitted);
+    kova_obs_install((uintptr_t)&callback, 0);
+    obs_poll_enter(&f, 1, 456);
+    obs_poll_leave(2, 0);
+    assert(records == 13 && obs_poll_omitted() == omitted + 1);
     kova_obs_install(0, 0);
+    obs_poll_enter(&f, 1, 456);
+    obs_poll_leave(2, 0);
+    assert(records == 13 && obs_poll_omitted() == omitted + 1);
 }
 
 int main(void) {
