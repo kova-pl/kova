@@ -1,9 +1,10 @@
 //! KOV-1825. This protocol grants no ambient storage authority.
 package stage1.verify.manager_refinement
 
-import stage1.kova_hir_model.{TypedHir, HirFunc, ManagerContract, HIR_EXPR_UNSAFE,
-    HIR_EFLAG_CALL_LOCAL_UNSAFE, HIR_EXPR_CALL, HIR_EXPR_METHOD_CALL, HIR_EXPR_GLOBAL}
-import stage1.kova_hir_pool.{HIR_NONE, hir_i64, HIR_TY_PTR, HIR_TY_PTR_MUT}
+import stage1.kova_hir_model
+import stage1.kova_hir_pool.{HIR_NONE, hir_i64, HIR_TY_PTR, HIR_TY_PTR_MUT, HIR_TY_REF, HIR_TID_CHAR}
+import stage1.verify.hir_to_smt.{FnVerifyBundle}
+import std.text.{ends_with}
 import stage1.verify.proof_encap.{VerificationBounds}
 import stage1.verify.manager_tcb.{PremiseReceipt, reviewed}
 
@@ -50,37 +51,93 @@ impl ProviderChecklist {
     }
 }
 
-// The safe state-machine subset inherits S1's frame, type, alias and exit
-// checks. Outside it require explicit refinement instead of treating an
-// unsupported primitive, destructor or suspend point as a no-op.
-pub fn unsafe_gap(hir: TypedHir, f: HirFunc, m: ManagerContract) -> String {
+// S1 checks ordinary typed borrows and generates frame VCs. Unsafe blocks
+// may only compute over by-value scalars. In particular they cannot carry
+// an unverified reference, perform an opaque call, or install cleanup.
+pub struct Refinement {
+    pub provenance: bool = true,
+    pub exclusive: bool = true,
+    pub trivial_drop: bool = true,
+    pub suspends: bool = false,
+    pub private_body: bool = false,
+    pub gap: String = "",
+}
+
+fn address(hir: TypedHir, ty: u32) -> bool {
+    if ty == HIR_NONE { return false }
+    let k = hir.pool.type_row(ty).kind
+    return k == HIR_TY_PTR || k == HIR_TY_PTR_MUT || k == HIR_TY_REF
+}
+
+pub fn inspect_refinement(mut r: Refinement, hir: TypedHir, f: HirFunc) {
+    if hir_i64(f.body_id) >= hir.bodies.len() {
+        r.gap = "missing refinement body"
+        return
+    }
+    let body = hir.bodies.index_get(hir_i64(f.body_id))
+    if body.drop_len != 0 || body.has_defer || body.has_errdefer { r.trivial_drop = false }
+    if body.may_suspend || (f.effect_flags & HIR_EFF_MAY_SUSPEND) != 0 { r.suspends = true }
     let mut private_body = false
-    let mut raw = false
+    let mut scalar = f.ret_type <= HIR_TID_CHAR
+    if address(hir, f.ret_type) { r.provenance = false }
+    for i in 0..hir_i64(f.param_len) {
+        let p = hir.params.index_get(hir_i64(f.param_start) + i)
+        if address(hir, p.type_id) { r.provenance = false }
+        if p.is_mut || p.is_move || p.type_id > HIR_TID_CHAR { scalar = false }
+    }
+    for i in 0..hir_i64(body.local_len) {
+        let local = hir.locals.index_get(hir_i64(body.local_start) + i)
+        if address(hir, local.type_id) || local.is_tls_ref { r.provenance = false }
+        if local.is_unique && !local.is_param { r.trivial_drop = false }
+        if local.loan_owner_local != HIR_NONE || local.type_id > HIR_TID_CHAR { scalar = false }
+    }
     for e in hir.exprs {
         if e.span.file_id != f.span.file_id || e.span.tok_start < f.span.tok_start ||
            e.span.tok_end > f.span.tok_end { continue }
         if e.kind == HIR_EXPR_UNSAFE { private_body = true }
-        if (e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL) &&
-           (e.flags & HIR_EFLAG_CALL_LOCAL_UNSAFE) != 0 { private_body = true; raw = true }
-        if e.type_id != HIR_NONE {
-            let k = hir.pool.type_row(e.type_id).kind
-            if k == HIR_TY_PTR || k == HIR_TY_PTR_MUT { raw = true }
+        if e.kind == HIR_EXPR_SUSPEND { r.suspends = true }
+        if e.kind == HIR_EXPR_GLOBAL || address(hir, e.type_id) ||
+           (e.flags & HIR_EFLAG_TLS_ADDR) != 0 { r.provenance = false }
+        if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_INDIRECT_CALL {
+            if (e.flags & HIR_EFLAG_CALL_LOCAL_UNSAFE) != 0 { r.provenance = false }
+            scalar = false
         }
-        if e.kind == HIR_EXPR_GLOBAL { raw = true }
+        if e.kind == HIR_EXPR_NEW || e.kind == HIR_EXPR_CLOSURE || e.kind == HIR_EXPR_FIELD_OP ||
+           (e.flags & HIR_EFLAG_MUT_ARG) != 0 { scalar = false }
     }
-    if !private_body { return "" }
-    let body = hir.bodies.index_get(hir_i64(f.body_id))
-    if raw { return "raw address provenance or mutation has no reviewed refinement" }
-    if body.may_suspend { return "unsafe authority may cross suspension" }
-    if body.drop_len != 0 || body.has_defer || body.has_errdefer { return "unsafe cleanup not discharged" }
-    if m.owner_param == HIR_NONE || m.kind == 2 { return "constructor needs fresh identity evidence" }
-    if hir_i64(m.owner_def) < hir.types.len() {
-        let td = hir.types.index_get(hir_i64(m.owner_def))
-        for i in 0..hir_i64(td.field_len) {
-            if !hir.fields.index_get(hir_i64(td.field_start) + i).is_pub {
-                return "private representation needs a public abstraction"
-            }
+    if private_body {
+        r.private_body = true
+        if !scalar { r.exclusive = false }
+    }
+    if !r.provenance { r.gap = "unproved address provenance or unsafe call" }
+    else if !r.trivial_drop { r.gap = "destructor or deferred cleanup lacks discharge" }
+    else if !r.exclusive { r.gap = "unsafe operation lacks an exclusive scalar refinement" }
+    else if r.private_body && r.suspends { r.gap = "unsafe authority may cross suspension" }
+}
+
+// Called only after all outcomes have been checked. S1 emits a guarded
+// postcondition at the interrupt site, including interrupts in callees.
+pub fn suspension_proved(hir: TypedHir, f: HirFunc, r: Refinement, bundle: FnVerifyBundle) -> bool {
+    if !r.suspends { return true }
+    if r.private_body { return false }
+    let mut witnessed = false
+    for g in bundle.goals {
+        if g.fn_name == hir.pool.sym_text(f.name_sym) && g.kind == "ensures" &&
+           ends_with(g.goal_name, "manager_ensures_cancel") {
+            witnessed = true
         }
     }
-    return ""
+    if !witnessed { return false }
+    for e in hir.exprs {
+        if e.kind != HIR_EXPR_SUSPEND || e.span.file_id != f.span.file_id ||
+           e.span.tok_start < f.span.tok_start || e.span.tok_end > f.span.tok_end { continue }
+        let mut covered = false
+        for g in bundle.goals {
+            if g.fn_name == hir.pool.sym_text(f.name_sym) && g.kind == "ensures" &&
+               ends_with(g.goal_name, "manager_ensures_cancel") && g.span.file_id == e.span.file_id &&
+               g.span.tok_start == e.span.tok_start && g.span.tok_end == e.span.tok_end { covered = true }
+        }
+        if !covered { return false }
+    }
+    return true
 }

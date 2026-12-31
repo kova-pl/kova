@@ -7,7 +7,7 @@ import stage1.kova_hir_pool.{HIR_NONE, hir_i64}
 import stage1.storage.map.{DomainMap, DomainSet}
 import stage1.storage.vec.{DomainVec}
 import stage1.verify.hir_to_smt.{FnVerifyBundle}
-import stage1.verify.manager_refinement.{Permission, ProviderChecklist, refinement_permission, unsafe_gap}
+import stage1.verify.manager_refinement.{Permission, ProviderChecklist, refinement_permission, Refinement, inspect_refinement, suspension_proved}
 import stage1.verify.manager_tcb.{PremiseReceipt, approved_review, receipt_digest, reviewed, review_key}
 import stage1.verify.manager_transfer.{check_transfer_body}
 import stage1.verify.proof_encap
@@ -152,7 +152,7 @@ struct Binding {
     imports: DomainVec[LogicalDependency],
     plan: String,
     transfer_valid: bool,
-    unsafe_error: String,
+    refinement: Refinement,
     evaluates_body: bool,
 }
 
@@ -281,11 +281,20 @@ pub fn resolve_managers(hir: TypedHir, root: HirFunc, contracts: DomainVec[HirCo
                 plan, contract + specialization, "", policy, verification.target_triple)
             let claim = LogicalDependency { package_id: pkg, module_id: op, contract_digest: contract,
                 required_bounds: VerificationBounds.bounded(0, 0, 0, 0) }
+            let mut refinement = Refinement {}
+            for callee in hir.funcs {
+                if callee.def_id != f.def_id && !closure.contains(proof_symbol(hir, callee)) { continue }
+                inspect_refinement(mut refinement, hir, callee)
+                if refinement.gap != "" { break }
+            }
+            if refinement.private_body && (m.owner_param == HIR_NONE || m.kind == 2) {
+                refinement.gap = "constructor needs fresh identity evidence"
+            }
             env.bindings.push(Binding { fid: f.def_id, claim: claim, implementation: implementation,
                 imports: imports, plan: plan, transfer_valid: check_transfer_body(hir, f, m, contracts),
                 // eval_inline_call uses a modular summary only for recursion.
                 evaluates_body: f.def_id == root.def_id || !hir_fn_is_recursive(hir, f.def_id),
-                unsafe_error: unsafe_gap(hir, f, m) })
+                refinement: refinement })
             env.dependency = sha256_hex(env.dependency + claim.digest() + implementation + plan)
             let _ = done.insert(op)
         }
@@ -323,7 +332,7 @@ pub fn prepare_managers(mut env: ManagerProofEnvironment, hir: TypedHir, bundle:
     if bundle.uses_builtin_assume { env.error = "E1825 builtin assumption in Manager proof" }
     for b in env.bindings {
         if !b.transfer_valid { env.error = "E1825 unresolved linear handoff" }
-        if b.unsafe_error != "" { env.error = "E1825 " + b.unsafe_error }
+        if b.refinement.gap != "" { env.error = "E1825 " + b.refinement.gap }
     }
     let mut vcs = ""
     if bundle.trusted_premises.len() > 0 {
@@ -428,7 +437,6 @@ pub fn discharge_managers(mut env: ManagerProofEnvironment, hir: TypedHir, proof
             if g.kind == "ensures" { post = true }
         }
         let Some(m) = hir.manager_contracts.get(hir_i64(f.def_id)) else { return false }
-        let body = hir.bodies.index_get(hir_i64(f.body_id))
         // S1 emits a frame VC for every untouched root and rejects
         // unresolved writes. Check the declared roots again at admission.
         let mut writes = hir_i64(m.footprint_start) + hir_i64(m.footprint_len) <= hir.manager_roots.len()
@@ -446,14 +454,14 @@ pub fn discharge_managers(mut env: ManagerProofEnvironment, hir: TypedHir, proof
         let checked = ProviderChecklist {
             established: post && m.operation_def == f.def_id,
             owner: m.owner_param < f.param_len || m.kind == 2 || m.kind == 12,
-            provenance: b.unsafe_error == "", arithmetic: proof.solved(),
-            aliases: b.unsafe_error == "" && hir.diags.error_count() == 0,
+            provenance: b.refinement.provenance, arithmetic: proof.solved(),
+            aliases: b.refinement.exclusive,
             mutations: writes,
             cleanup: b.plan != "" && cleanup_covered(hir, f, proof.bundle),
-            drops: b.unsafe_error == "" && body.fn_id == f.def_id,
-            suspension: b.unsafe_error == "" && (!body.may_suspend || m.exit_mask == 127),
+            drops: b.refinement.trivial_drop,
+            suspension: suspension_proved(hir, f, b.refinement, proof.bundle),
             transfer: b.transfer_valid, framing: proof.bundle.unsupported_reason == "",
-            exposure: b.claim.contract_digest != "" && b.unsafe_error == "",
+            exposure: b.claim.contract_digest != "" && b.refinement.gap == "",
             dependencies: dependency_closure && env.graph.resolved_impl(b.claim.package_id, b.claim.module_id).is_some(),
             nonvacuous: entry && post }
         if !checked.complete() { return false }

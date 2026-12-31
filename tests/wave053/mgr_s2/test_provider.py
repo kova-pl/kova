@@ -174,6 +174,18 @@ exec "{}" "$@"
             "        x\n", "        0\n")
         self.assertTrue(self.verify(clean)["manager_certificates"])
 
+    def test_refinement_requires_explicit_evidence(self):
+        for operation in ("yield()", "unsafe { yield() }", "defer cleanup()"):
+            source = PROVIDER.replace("package provider", "package provider\nfn cleanup() {}")
+            source = source.replace("{ return 0 }", "{ " + operation + "; return 0 }")
+            self.verify(source, "release", status=10)
+        # Even unused mutable storage cannot enter the scalar unsafe subset.
+        bad = PROVIDER.replace("ticket: i64", "mut ticket: i64").replace(
+            "return 0 }", "return unsafe { 0 } }").split("@ensures(result == 0)\npub fn caller")[0]
+        self.verify(bad, "release", status=10)
+        pointer = bad.replace("mut ticket: i64", "ticket: i64, ptr: *mut i64")
+        self.verify(pointer, "release", status=10)
+
     def test_transfers_require_sender_revocation_and_reservation(self):
         self.assertTrue(self.verify(TRANSFER, "handoff")["manager_certificates"])
         for absent in ("a.token = 0", "@requires(b.token == 0)", "@requires(a.token != 0)"):
