@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import subprocess
 import sys
@@ -163,6 +164,17 @@ class LayoutTests(unittest.TestCase):
         self.assertLess(timings["total_wall_us"] - start, 1_000_000)
 
 
+def cmake_cache_settings(build_dir):
+    settings = {}
+    cache = build_dir / "CMakeCache.txt"
+    if cache.is_file():
+        for line in cache.read_text(encoding="utf-8").splitlines():
+            if line.startswith(("KOVA_MUSL_SYSROOT:", "CMAKE_C_COMPILER:")):
+                key, value = line.split("=", 1)
+                settings[key.split(":")[0]] = value
+    return settings
+
+
 @unittest.skipIf(sys.platform == "win32", "drive.c links the POSIX shared runtime with rpath")
 class CleanupTests(unittest.TestCase):
     def check_drops(self, source, entry, initialized, early_drops, result):
@@ -173,13 +185,43 @@ class CleanupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             obj = Path(tmp) / "owned.o"
             exe = Path(tmp) / "drive"
-            build(source, obj, "--emit-obj", "--shared")
             runtime = KOVA.parent / ("libkova_rt.dylib" if sys.platform == "darwin"
                                      else "libkova_rt.so")
-            run(os.environ.get("CC", "cc"), "-I", "runtime/abi/include", "-I", "runtime/native",
+            static = sys.platform != "darwin" and not runtime.exists()
+            build(source, obj, "--emit-obj", *(() if static else ("--shared",)))
+            driver_flags = []
+            cc = os.environ.get("CC", "")
+            link = [runtime, f"-Wl,-rpath,{runtime.parent}"]
+            if static:
+                settings = cmake_cache_settings(KOVA.parent)
+                sysroot = os.environ.get("KOVA_MUSL_SYSROOT") or settings.get("KOVA_MUSL_SYSROOT", "")
+                if not cc:
+                    cc = settings.get("CMAKE_C_COMPILER", "")
+                link = ["-Wl,--start-group",
+                        KOVA.parent / "libkova_rt.a",
+                        KOVA.parent / "libkova_rt_core.a",
+                        KOVA.parent / "libkova_crypto_rt.a"]
+                tls = KOVA.parent / "libkova_rt_tls_static.a"
+                if tls.exists():
+                    link.append(tls)
+                link.extend(["-Wl,--end-group", "-pthread"])
+                if sysroot:
+                    sysroot_path = Path(sysroot)
+                    driver_flags = [
+                        f"--target={platform.machine()}-unknown-linux-musl",
+                        f"--sysroot={sysroot_path}",
+                        "-fuse-ld=lld",
+                        "--rtlib=compiler-rt",
+                        "--unwindlib=none",
+                        "-static",
+                    ]
+                    unwind = sysroot_path / "lib/libunwind.a"
+                    if unwind.is_file():
+                        link.append(unwind)
+                link.append("-lm")
+            run(cc or "cc", *driver_flags, "-I", "runtime/abi/include", "-I", "runtime/native",
                 f"-DYIELDS={yields}", f"-DINIT=kova_fn_{package}__{entry}$sl_init",
-                HERE / "drive.c", obj, runtime,
-                f"-Wl,-rpath,{runtime.parent}", "-o", exe)
+                HERE / "drive.c", obj, *link, "-o", exe)
             rows = [list(map(int, line.split())) for line in run(exe).splitlines()]
 
         self.assertEqual(len(rows), 2 * (yields + 2))
