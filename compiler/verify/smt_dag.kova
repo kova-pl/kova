@@ -1,0 +1,204 @@
+package stage1.verify.smt_dag
+
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+import std.crypto.{blake3_hex}
+import std.fmt.{Buf, fmt_i64}
+import std.text.{byte_at, byte_len, byte_slice, starts_with}
+
+pub struct FormulaNode {
+    pub opcode: u16,
+    pub sort_id: u32,
+    pub atom_id: u32,
+    pub child_start: u32,
+    pub child_len: u32,
+    pub scope_id: u32,
+    pub structural_hash: String,
+}
+
+pub struct FormulaArena {
+    pub nodes: DomainVec[FormulaNode],
+    pub children: DomainVec[u32],
+    pub atoms: DomainVec[String],
+    pub sorts: DomainVec[String],
+    pub atom_index: DomainMap[String, u32],
+    pub sort_index: DomainMap[String, u32],
+    pub node_index: DomainMap[String, u32],
+}
+
+const MAX_NODES: i64 = 262144
+
+impl FormulaArena {
+    pub fn new() -> FormulaArena {
+        return FormulaArena {
+            nodes: DomainVec[FormulaNode].new(), children: DomainVec[u32].new(),
+            atoms: DomainVec[String].new(), sorts: DomainVec[String].new(),
+            atom_index: DomainMap[String, u32].new(), sort_index: DomainMap[String, u32].new(),
+            node_index: DomainMap[String, u32].new(),
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        self.nodes.drop()
+        self.children.drop()
+        self.atoms.drop()
+        self.sorts.drop()
+        self.atom_index.drop()
+        self.sort_index.drop()
+        self.node_index.drop()
+    }
+
+    pub fn atom(self, text: String) -> Result[u32, String] {
+        return intern_text(self.atoms, self.atom_index, text)
+    }
+
+    pub fn sort(self, text: String) -> Result[u32, String] {
+        return intern_text(self.sorts, self.sort_index, text)
+    }
+}
+
+fn intern_text(values: DomainVec[String], index: DomainMap[String, u32], text: String) -> Result[u32, String] {
+    if let Some(id) = index.get(text) { return Ok(id) }
+    if values.len() >= MAX_NODES { return Err("SMT symbol budget exhausted") }
+    let id = values.len() as u32
+    values.push(text)
+    let _ = index.insert(text, id)
+    return Ok(id)
+}
+
+pub fn frame(text: String) -> String {
+    return fmt_i64(byte_len(text)) + ":" + text
+}
+
+// Local keys compare full tuples. Portable digests use content, never insertion IDs.
+pub fn intern_formula(arena: FormulaArena, opcode: u16, sort_id: u32, atom_id: u32,
+    children: DomainVec[u32], scope_id: u32) -> Result[u32, String] {
+    let Some(sort) = arena.sorts.get(sort_id as i64) else { return Err("invalid SMT sort") }
+    let Some(atom) = arena.atoms.get(atom_id as i64) else { return Err("invalid SMT atom") }
+    let tag = fmt_i64(opcode as i64) + ":" + fmt_i64(scope_id as i64) + ":"
+    let mut key = Buf.new()
+    key.append(tag + fmt_i64(sort_id as i64) + ":" + fmt_i64(atom_id as i64))
+    for child in children {
+        if child as i64 >= arena.nodes.len() { return Err("invalid SMT child") }
+        key.append(":" + fmt_i64(child as i64))
+    }
+    let tuple = key.finish()
+    if let Some(id) = arena.node_index.get(tuple) { return Ok(id) }
+    if arena.nodes.len() >= MAX_NODES || children.len() > MAX_NODES * 4 - arena.children.len() {
+        return Err("SMT DAG budget exhausted")
+    }
+    let mut digest = Buf.new()
+    digest.append(tag + frame(sort) + frame(atom))
+    for child in children { digest.append(arena.nodes.index_get(child as i64).structural_hash) }
+    let id = arena.nodes.len() as u32
+    arena.nodes.push(FormulaNode { opcode: opcode, sort_id: sort_id, atom_id: atom_id,
+        child_start: arena.children.len() as u32, child_len: children.len() as u32,
+        scope_id: scope_id, structural_hash: blake3_hex(digest.finish()) })
+    arena.children.extend(children)
+    let _ = arena.node_index.insert(tuple, id)
+    return Ok(id)
+}
+
+// Adapter for the scalar fragments still supplied by the string-based HIR
+// lowering. Keep entire binder/annotation scopes opaque, including their heads.
+fn parse_term(a: FormulaArena, text: String, mut pos: i64, depth: i64, sort: u32) -> Result[u32, String] {
+    if depth > 256 || pos >= byte_len(text) { return Err("unsupported SMT depth") }
+    let list = byte_at(text, pos) == 40
+    if list { pos += 1 }
+    let start = pos
+    // Indexed operators are heads, never terms eligible for let binding.
+    if list && pos + 3 <= byte_len(text) && byte_slice(text, pos, pos + 3) == "(_ " {
+        pos += 3
+        while pos < byte_len(text) && byte_at(text, pos) != 41 {
+            let c = byte_at(text, pos)
+            if c != 32 && c != 95 && (c < 48 || c > 57) && (c < 97 || c > 122) {
+                return Err("unsupported indexed operator")
+            }
+            pos += 1
+        }
+        if pos >= byte_len(text) { return Err("unclosed indexed operator") }
+        pos += 1
+    }
+    while pos < byte_len(text) {
+        let c = byte_at(text, pos)
+        if c <= 32 || c == 41 { break }
+        if c == 40 || c == 34 || c == 124 || c == 59 { return Err("opaque SMT syntax") }
+        pos += 1
+    }
+    let head = byte_slice(text, start, pos)
+    if head == "" || head == "forall" || head == "exists" || head == "let" || head == "!" ||
+        head == "lambda" || head == "match" || starts_with(head, "$kova.dag.") {
+        return Err("opaque SMT scope")
+    }
+    let args = DomainVec[u32].new()
+    defer args.drop()
+    if list {
+        while pos < byte_len(text) && byte_at(text, pos) == 32 {
+            pos += 1
+            let child = parse_term(a, text, mut pos, depth + 1, sort)?
+            args.push(child)
+        }
+        if pos >= byte_len(text) || byte_at(text, pos) != 41 { return Err("unclosed SMT term") }
+        pos += 1
+    }
+    let op: u16 = if list { 1 } else { 0 }
+    return intern_formula(a, op, sort, a.atom(head)?, args, 0)
+}
+
+pub fn parse_formula(a: FormulaArena, text: String) -> Result[u32, String] {
+    let mut pos: i64 = 0
+    let root = parse_term(a, text, mut pos, 0, a.sort("SMT-LIB")?)?
+    if pos != byte_len(text) { return Err("trailing SMT syntax") }
+    return Ok(root)
+}
+
+fn visit(a: FormulaArena, id: u32, counts: DomainMap[u32, i64], order: DomainVec[u32], depth: i64) -> Result[void, String] {
+    if depth > 512 { return Err("SMT render depth exceeded") }
+    let count = counts.get(id) ?? 0
+    let _ = counts.insert(id, count + 1)
+    if count > 0 { return Ok(void) }
+    let node = a.nodes.index_get(id as i64)
+    for i in 0..node.child_len as i64 {
+        visit(a, a.children.index_get(node.child_start as i64 + i), counts, order, depth + 1)?
+    }
+    order.push(id)
+    return Ok(void)
+}
+
+// Stream single-use paths straight to the output. Materializing a string
+// for every node would retain quadratic intermediate data on a deep chain.
+fn emit_term(a: FormulaArena, id: u32, names: DomainMap[u32, String], mut out: Buf) -> void {
+    if let Some(name) = names.get(id) { out.append(name); return }
+    let node = a.nodes.index_get(id as i64)
+    if node.opcode != 0 { out.append("(") }
+    out.append(a.atoms.index_get(node.atom_id as i64))
+    for i in 0..node.child_len as i64 {
+        out.append(" ")
+        emit_term(a, a.children.index_get(node.child_start as i64 + i), names, mut out)
+    }
+    if node.opcode != 0 { out.append(")") }
+}
+
+pub fn render_formula(a: FormulaArena, root: u32) -> Result[String, String] {
+    if root as i64 >= a.nodes.len() { return Err("invalid SMT root") }
+    let counts = DomainMap[u32, i64].new()
+    let order = DomainVec[u32].new()
+    let names = DomainMap[u32, String].new()
+    defer counts.drop()
+    defer order.drop()
+    defer names.drop()
+    visit(a, root, counts, order, 0)?
+    let mut out = Buf.new()
+    for id in order {
+        let node = a.nodes.index_get(id as i64)
+        if node.child_len == 0 || node.scope_id != 0 || (counts.get(id) ?? 0) <= 1 { continue }
+        let name = "$kova.dag." + fmt_i64(names.len())
+        out.append("(let ((" + name + " ")
+        emit_term(a, id, names, mut out)
+        out.append(")) ")
+        let _ = names.insert(id, name)
+    }
+    emit_term(a, root, names, mut out)
+    for i in 0..names.len() { out.append(")") }
+    return Ok(out.finish())
+}
