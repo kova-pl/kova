@@ -355,101 +355,254 @@ const CQ_MUT_SLICE_VIEW: i64 = 3
 // Fails CLOSED (`return true`) if depth or node budget is exhausted.
 fn check_type_query_walk(hir: TypedHir, root_tid: TypeId, kind: i64) -> bool {
     if root_tid == HIR_NONE { return false }
-    let work_tid = DomainVec[u32].with_capacity(16)
-    let work_depth = DomainVec[i64].with_capacity(16)
-    let seen = DomainMap[u32, bool].with_capacity(16)
-    work_tid.push(root_tid)
-    work_depth.push(0)
-    while work_tid.len() > 0 {
-        let tid = work_tid.pop() ?? HIR_NONE
-        let depth = work_depth.pop() ?? 0
-        if tid == HIR_NONE || seen.contains(tid) { continue }
-        if depth > CHECK_TYPE_WALK_MAX_DEPTH || seen.len() >= CHECK_TYPE_WALK_MAX_NODES {
-            return true
+    let r0 = hir.pool.type_row(root_tid)
+    let k0 = r0.kind
+    if kind == CQ_MUT_SLICE || kind == CQ_MUT_SLICE_VIEW {
+        if k0 == HIR_TY_SLICE_MUT { return true }
+    } else if kind == CQ_ANY_SLICE {
+        if k0 == HIR_TY_SLICE || k0 == HIR_TY_SLICE_MUT { return true }
+    } else if kind == CQ_RO_SLICE {
+        if k0 == HIR_TY_SLICE { return true }
+    }
+    if k0 != HIR_TY_OPT && k0 != HIR_TY_ARRAY && k0 != HIR_TY_MAYBE_UNINIT &&
+       k0 != HIR_TY_RES && k0 != HIR_TY_TUPLE && k0 != HIR_TY_STRUCT &&
+       !(k0 == HIR_TY_ENUM && kind != CQ_MUT_SLICE_VIEW) {
+        return false
+    }
+    // Open-addressed hash set storing (tid + 1); 0 marks an empty slot.
+    let mut seen_slots: [2048]u32 = [0; 2048]
+    let mut seen_count: i64 = 0
+    // Cursor frames bounded by CHECK_TYPE_WALK_MAX_DEPTH (64) + 1 probe frame (never overflows on wide structs).
+    let mut f_tid: [66]u32 = [0; 66]
+    let mut f_depth: [66]u8 = [0; 66]
+    let mut f_phase: [66]u8 = [0; 66]
+    let mut f_idx: [66]i64 = [0; 66]
+    let mut f_sub: [66]i64 = [0; 66]
+    let mut f_def: [66]u32 = [0; 66]
+    let mut sp: i64 = 0
+    f_tid[0] = root_tid
+    f_depth[0] = 0
+    f_phase[0] = 0
+    f_idx[0] = 0
+    f_sub[0] = 0
+    f_def[0] = HIR_NONE
+    let mut targs_opt: Option[DomainVec[u32]] = None
+    let mut last_targs_tid: u32 = HIR_NONE
+    let mut found = false
+    while sp >= 0 {
+        let tid = f_tid[sp]
+        let depth: i64 = builtin.to[i64](f_depth[sp])
+        let phase = f_phase[sp]
+        if tid == HIR_NONE {
+            sp -= 1
+            continue
         }
-        let _ = seen.insert(tid, true)
-        let r = hir.pool.type_row(tid)
-        if kind == CQ_MUT_SLICE || kind == CQ_MUT_SLICE_VIEW {
-            if r.kind == HIR_TY_SLICE_MUT { return true }
-        } else if kind == CQ_ANY_SLICE {
-            if r.kind == HIR_TY_SLICE || r.kind == HIR_TY_SLICE_MUT { return true }
-        } else if kind == CQ_RO_SLICE {
-            if r.kind == HIR_TY_SLICE { return true }
-        }
-        if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT {
-            work_tid.push(r.first)
-            work_depth.push(depth + 1)
-        } else if r.kind == HIR_TY_RES {
-            work_tid.push(r.first)
-            work_depth.push(depth + 1)
-            work_tid.push(r.second)
-            work_depth.push(depth + 1)
-        } else if r.kind == HIR_TY_TUPLE {
-            let mut i: i64 = 0
-            while i < hir_i64(r.extra_len) {
-                work_tid.push(hir.pool.extra_at(r.extra_start + hir_u32(i)))
-                work_depth.push(depth + 1)
-                i += 1
+        if phase == 0 {
+            // F2: Check duplicate membership BEFORE depth/node budget checks.
+            let key: u32 = tid + 1
+            let mut slot: i64 = ((hir_i64(tid) & 2047) * 2654435761) & 2047
+            let mut already = false
+            let mut empty_slot: i64 = -1
+            let mut probes: i64 = 0
+            while probes < 2048 {
+                let cur = seen_slots[slot]
+                if cur == key {
+                    already = true
+                    break
+                }
+                if cur == 0 {
+                    empty_slot = slot
+                    break
+                }
+                slot = (slot + 1) & 2047
+                probes += 1
             }
-        } else if r.kind == HIR_TY_STRUCT {
-            let def_id = if r.def_id != HIR_NONE { r.def_id } else { hir_base_type_def_id(hir, tid) }
-            if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
-                let td = hir.types.index_get(hir_i64(def_id))
+            if already {
+                sp -= 1
+                continue
+            }
+            if empty_slot < 0 || depth > CHECK_TYPE_WALK_MAX_DEPTH || seen_count >= CHECK_TYPE_WALK_MAX_NODES {
+                found = true
+                break
+            }
+            seen_slots[empty_slot] = key
+            seen_count += 1
+            let r = hir.pool.type_row(tid)
+            if kind == CQ_MUT_SLICE || kind == CQ_MUT_SLICE_VIEW {
+                if r.kind == HIR_TY_SLICE_MUT { found = true; break }
+            } else if kind == CQ_ANY_SLICE {
+                if r.kind == HIR_TY_SLICE || r.kind == HIR_TY_SLICE_MUT { found = true; break }
+            } else if kind == CQ_RO_SLICE {
+                if r.kind == HIR_TY_SLICE { found = true; break }
+            }
+            if r.kind == HIR_TY_STRUCT {
+                let def_id = if r.def_id != HIR_NONE { r.def_id } else { hir_base_type_def_id(hir, tid) }
+                if def_id == HIR_NONE || hir_i64(def_id) >= hir.types.len() {
+                    sp -= 1
+                    continue
+                }
                 if kind == CQ_MUT_SLICE_VIEW {
+                    let td = hir.types.index_get(hir_i64(def_id))
                     let sname = hir.pool.sym_text(td.name_sym)
                     if str_eq(sname, "ChunksMut") || str_starts_with(sname, "ChunksMut$m$") {
-                        return true
+                        found = true
+                        break
                     }
-                } else {
-                    let targs = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
-                    let mut ai: i64 = 0
-                    while ai < hir_i64(r.extra_len) {
-                        targs.push(hir.pool.extra_at(r.extra_start + hir_u32(ai)))
-                        ai += 1
+                    sp -= 1
+                    continue
+                }
+                f_def[sp] = def_id
+            } else if r.kind == HIR_TY_ENUM && kind != CQ_MUT_SLICE_VIEW {
+                let def_id = if r.def_id != HIR_NONE { r.def_id } else { hir_base_type_def_id(hir, tid) }
+                if def_id == HIR_NONE || hir_i64(def_id) >= hir.types.len() {
+                    sp -= 1
+                    continue
+                }
+                f_def[sp] = def_id
+            }
+            f_phase[sp] = 1
+            f_idx[sp] = 0
+            f_sub[sp] = 0
+            continue
+        }
+        let r = hir.pool.type_row(tid)
+        let mut child: TypeId = HIR_NONE
+        let mut has_child = false
+        if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT {
+            if f_idx[sp] == 0 {
+                f_idx[sp] = 1
+                child = r.first
+                has_child = true
+            }
+        } else if r.kind == HIR_TY_RES {
+            let idx = f_idx[sp]
+            if idx == 0 {
+                f_idx[sp] = 1
+                child = r.first
+                has_child = true
+            } else if idx == 1 {
+                f_idx[sp] = 2
+                child = r.second
+                has_child = true
+            }
+        } else if r.kind == HIR_TY_TUPLE {
+            let i = f_idx[sp]
+            if i < hir_i64(r.extra_len) {
+                f_idx[sp] = i + 1
+                child = hir.pool.extra_at(r.extra_start + hir_u32(i))
+                has_child = true
+            }
+        } else if r.kind == HIR_TY_STRUCT && kind != CQ_MUT_SLICE_VIEW {
+            let td = hir.types.index_get(hir_i64(f_def[sp]))
+            let fi = f_idx[sp]
+            if fi < hir_i64(td.field_len) {
+                let fidx = hir_i64(td.field_start) + fi
+                if fidx < hir.fields.len() {
+                    f_idx[sp] = fi + 1
+                    let raw_fty = hir.fields.index_get(fidx).type_id
+                    if r.extra_len > 0 {
+                        if last_targs_tid != tid {
+                            let targs = match targs_opt {
+                                Some(tv) => { tv.clear(); tv },
+                                None => {
+                                    let tv = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
+                                    targs_opt = Some(tv)
+                                    tv
+                                },
+                            }
+                            let mut ai: i64 = 0
+                            while ai < hir_i64(r.extra_len) {
+                                targs.push(hir.pool.extra_at(r.extra_start + hir_u32(ai)))
+                                ai += 1
+                            }
+                            last_targs_tid = tid
+                        }
+                        if let Some(targs) = targs_opt {
+                            child = hir_subst_type_list(hir, raw_fty, targs)
+                        } else {
+                            child = raw_fty
+                        }
+                    } else {
+                        child = raw_fty
                     }
-                    let mut fi: i64 = 0
-                    while fi < hir_i64(td.field_len) {
-                        let fidx = hir_i64(td.field_start) + fi
-                        if fidx >= hir.fields.len() { break }
-                        let fd = hir.fields.index_get(fidx)
-                        let fty = if targs.len() > 0 { hir_subst_type_list(hir, fd.type_id, targs) } else { fd.type_id }
-                        work_tid.push(fty)
-                        work_depth.push(depth + 1)
-                        fi += 1
-                    }
+                    has_child = true
                 }
             }
         } else if r.kind == HIR_TY_ENUM && kind != CQ_MUT_SLICE_VIEW {
-            let def_id = if r.def_id != HIR_NONE { r.def_id } else { hir_base_type_def_id(hir, tid) }
-            if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
-                let td = hir.types.index_get(hir_i64(def_id))
-                let targs = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
-                let mut ai: i64 = 0
-                while ai < hir_i64(r.extra_len) {
-                    targs.push(hir.pool.extra_at(r.extra_start + hir_u32(ai)))
-                    ai += 1
+            let td = hir.types.index_get(hir_i64(f_def[sp]))
+            let mut vi = f_idx[sp]
+            let mut pi = f_sub[sp]
+            while vi < hir_i64(td.variant_len) {
+                let vidx = hir_i64(td.variant_start) + vi
+                if vidx >= hir.variants.len() {
+                    vi = hir_i64(td.variant_len)
+                    break
                 }
-                let mut vi: i64 = 0
-                while vi < hir_i64(td.variant_len) {
-                    let vidx = hir_i64(td.variant_start) + vi
-                    if vidx >= hir.variants.len() { break }
-                    let vd = hir.variants.index_get(vidx)
-                    let mut pi: i64 = 0
-                    while pi < hir_i64(vd.payload_len) {
-                        let pidx = hir_i64(vd.payload_start) + pi
-                        if pidx >= hir.extra_u32.len() { break }
-                        let raw_pty = hir.extra_u32.index_get(pidx)
-                        let pty = if targs.len() > 0 { hir_subst_type_list(hir, raw_pty, targs) } else { raw_pty }
-                        work_tid.push(pty)
-                        work_depth.push(depth + 1)
-                        pi += 1
+                let vd = hir.variants.index_get(vidx)
+                if pi < hir_i64(vd.payload_len) {
+                    let pidx = hir_i64(vd.payload_start) + pi
+                    if pidx >= hir.extra_u32.len() {
+                        vi = hir_i64(td.variant_len)
+                        break
                     }
-                    vi += 1
+                    let raw_pty = hir.extra_u32.index_get(pidx)
+                    if r.extra_len > 0 {
+                        if last_targs_tid != tid {
+                            let targs = match targs_opt {
+                                Some(tv) => { tv.clear(); tv },
+                                None => {
+                                    let tv = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
+                                    targs_opt = Some(tv)
+                                    tv
+                                },
+                            }
+                            let mut ai: i64 = 0
+                            while ai < hir_i64(r.extra_len) {
+                                targs.push(hir.pool.extra_at(r.extra_start + hir_u32(ai)))
+                                ai += 1
+                            }
+                            last_targs_tid = tid
+                        }
+                        if let Some(targs) = targs_opt {
+                            child = hir_subst_type_list(hir, raw_pty, targs)
+                        } else {
+                            child = raw_pty
+                        }
+                    } else {
+                        child = raw_pty
+                    }
+                    pi += 1
+                    has_child = true
+                    break
                 }
+                vi += 1
+                pi = 0
             }
+            f_idx[sp] = vi
+            f_sub[sp] = pi
+        }
+        if has_child {
+            if child != HIR_NONE {
+                if sp + 1 >= 66 {
+                    found = true
+                    break
+                }
+                sp += 1
+                f_tid[sp] = child
+                f_depth[sp] = builtin.truncate[u8](depth + 1)
+                f_phase[sp] = 0
+                f_idx[sp] = 0
+                f_sub[sp] = 0
+                f_def[sp] = HIR_NONE
+            }
+        } else {
+            sp -= 1
         }
     }
-    return false
+    if let Some(tv) = targs_opt {
+        tv.drop()
+    }
+    return found
 }
 
 fn hir_type_contains_mut_slice_c(hir: TypedHir, tid: TypeId, depth: i64) -> bool {

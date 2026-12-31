@@ -163,7 +163,7 @@ set(_keel_public_exe "${_keel_public_alias}")
 set(_keel_public_copy_dep "${_keel_stage1_exe}")
 set(_keel_compiler_only_bridge_install "")
 if(KOVA_GENERATED_QUERY_FINGERPRINTS OR
-   ((KOVA_USE_EXACT_DEPFILE OR KOVA_COMPILER_OBS_LITE) AND NOT _keel_compiler_only))
+   ((KOVA_USE_EXACT_DEPFILE OR KOVA_COMPILER_OBS_LITE OR KEEL_BOOTSTRAP_FROM_SEED) AND NOT _keel_compiler_only))
     # Ninja reserves the root-level kova node for the phony target on Unix.
     set(_keel_public_dir "${CMAKE_CURRENT_BINARY_DIR}/self-hosted-bin")
     set(_keel_public_exe "${_keel_public_dir}/kova${CMAKE_EXECUTABLE_SUFFIX}")
@@ -936,6 +936,9 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
         # O2 omits that metadata until the current compiler takes over.
         set(_keel_stage1_debug_opt --opt=2)
     endif()
+    add_library(keel_seed_budget_override OBJECT bootstrap/seed_budget_override.c)
+    set_target_properties(keel_seed_budget_override PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+    keel_enable_warnings(keel_seed_budget_override)
     set(_keel_seed_obj "${_keel_seed_dir}/seed.o")
     set(_keel_verified_seed "${_keel_seed_dir}/verified-seed.bc")
     add_custom_command(

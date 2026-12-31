@@ -31,7 +31,7 @@ if(KOVA_COMPILER_OBS_LITE AND NOT _keel_compiler_only)
     set(_kova_obs_copy COMMAND "${CMAKE_COMMAND}" -E copy_if_different
         "${_kova_obs_sym}" "${_keel_public_alias}.kova_sym")
 endif()
-if(_kova_obs_sym OR KOVA_GENERATED_QUERY_FINGERPRINTS)
+if(_kova_obs_sym OR KOVA_GENERATED_QUERY_FINGERPRINTS OR (TARGET keel_seed_budget_override AND NOT _keel_compiler_only))
     set(_kova_self_link OUTPUT "${_keel_public_exe}" ${_kova_obs_sym}
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_public_dir}"
         COMMAND ${_keel_stage1_bootstrap_env} ${_kova_public_env}
@@ -47,10 +47,14 @@ if(_kova_obs_sym OR KOVA_GENERATED_QUERY_FINGERPRINTS)
         add_custom_command(${_kova_self_link}
             JOB_POOL keel_stage1_compile
             COMMENT "Building self-hosted kova with OBS lite")
-    else()
+    elseif(KOVA_GENERATED_QUERY_FINGERPRINTS)
         add_custom_command(${_kova_self_link}
             JOB_POOL keel_stage1_compile
             COMMENT "Building self-hosted kova with generated query fingerprints")
+    else()
+        add_custom_command(${_kova_self_link}
+            JOB_POOL keel_stage1_compile
+            COMMENT "Building self-hosted kova")
     endif()
 elseif(KOVA_USE_EXACT_DEPFILE AND NOT _keel_compiler_only)
     add_custom_command(OUTPUT "${_keel_public_exe}"
@@ -88,7 +92,7 @@ if(KEEL_PREBUILT_STAGE1_COMPILER)
     add_dependencies(keel_stage1_backend kova_rt kova_rt_compact kova_crypto_rt kova_rt_obs_stub kova_rt_wasm)
     add_dependencies(kova keel_stage1_backend)
 endif()
-if(KOVA_GENERATED_QUERY_FINGERPRINTS)
+if(KOVA_GENERATED_QUERY_FINGERPRINTS OR (TARGET keel_seed_budget_override AND NOT _keel_compiler_only))
     install(PROGRAMS "${_keel_public_exe}" DESTINATION bin)
 else()
     install(PROGRAMS "${_keel_stage1_exe}" DESTINATION bin)
@@ -476,9 +480,13 @@ else()
 endif()
 if(TARGET keel_bootstrap_wait_core)
     # The relink reuses the object produced by the legacy bootstrap compiler.
+    set(_keel_stage1_seed_budget_override)
+    if(TARGET keel_seed_budget_override)
+        set(_keel_stage1_seed_budget_override "$<TARGET_OBJECTS:keel_seed_budget_override>")
+    endif()
     keel_link_stage1("${_keel_stage1_exe}" kova OPTIMIZED BOOTSTRAP_OBJECT LINK_RUNTIME_CORE
         RELINK_OBJECT "${_keel_stage1_dir}/kova.o"
-        LINK_INPUTS)
+        LINK_INPUTS ${_keel_stage1_seed_budget_override})
 endif()
 add_dependencies(kova kova_rt_core)
 
