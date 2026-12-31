@@ -647,10 +647,21 @@ static bool search_path_for(const char *name, const ThinFileId *self_id, bool ha
         const char *delim = strchr(p, sep);
         size_t dlen = delim ? (size_t)(delim - p) : strlen(p);
         char cand[PATH_MAX];
+        if (dlen >= sizeof(cand)) {
+            if (!delim) break;
+            p = delim + 1;
+            continue;
+        }
+        int n;
         if (dlen == 0) {
-            snprintf(cand, sizeof(cand), ".%c%s", path_sep, name);
+            n = snprintf(cand, sizeof(cand), ".%c%s", path_sep, name);
         } else {
-            snprintf(cand, sizeof(cand), "%.*s%c%s", (int)dlen, p, path_sep, name);
+            n = snprintf(cand, sizeof(cand), "%.*s%c%s", (int)dlen, p, path_sep, name);
+        }
+        if (n <= 0 || (size_t)n >= sizeof(cand)) {
+            if (!delim) break;
+            p = delim + 1;
+            continue;
         }
 #if defined(_WIN32)
         if (win_check_exe_cand(cand, self_id, have_self_id, out, cap)) return true;
@@ -661,10 +672,12 @@ static bool search_path_for(const char *name, const ThinFileId *self_id, bool ha
             char resolved[PATH_MAX];
             if (realpath(cand, resolved) && strlen(resolved) < cap) {
                 snprintf(out, cap, "%s", resolved);
-            } else {
-                snprintf(out, cap, "%s", cand);
+                return true;
             }
-            return true;
+            if (strlen(cand) < cap) {
+                snprintf(out, cap, "%s", cand);
+                return true;
+            }
         }
 #endif
         if (!delim) break;
@@ -681,11 +694,14 @@ static bool check_sibling_in_dir(const char *path_in_dir, const char *name,
     if (!slash) return false;
     size_t dlen = (size_t)(slash - path_in_dir);
     char cand[PATH_MAX];
+    if (dlen >= sizeof(cand)) return false;
+    int n;
     if (dlen == 0) {
-        snprintf(cand, sizeof(cand), "/%s", name);
+        n = snprintf(cand, sizeof(cand), "/%s", name);
     } else {
-        snprintf(cand, sizeof(cand), "%.*s/%s", (int)dlen, path_in_dir, name);
+        n = snprintf(cand, sizeof(cand), "%.*s/%s", (int)dlen, path_in_dir, name);
     }
+    if (n <= 0 || (size_t)n >= sizeof(cand)) return false;
 #if defined(_WIN32)
     return win_check_exe_cand(cand, self_id, have_self_id, out, cap);
 #else
@@ -695,10 +711,12 @@ static bool check_sibling_in_dir(const char *path_in_dir, const char *name,
         char resolved[PATH_MAX];
         if (realpath(cand, resolved) && strlen(resolved) < cap) {
             snprintf(out, cap, "%s", resolved);
-        } else {
-            snprintf(out, cap, "%s", cand);
+            return true;
         }
-        return true;
+        if (strlen(cand) < cap) {
+            snprintf(out, cap, "%s", cand);
+            return true;
+        }
     }
     return false;
 #endif
@@ -966,23 +984,27 @@ static bool compute_compiler_digest(const char *core_bin, const char *cache_root
     if (!file_stamp_parts(core_bin, &size, &msec, &mnsec)) return false;
 
     char sidecar[PATH_MAX];
-    bool have_sidecar = snprintf(sidecar, sizeof(sidecar), "%s.digest", core_bin) < (int)sizeof(sidecar);
+    int sidecar_n = snprintf(sidecar, sizeof(sidecar), "%s.digest", core_bin);
+    bool have_sidecar = sidecar_n > 0 && (size_t)sidecar_n < sizeof(sidecar);
     if (have_sidecar && read_sidecar_digest(sidecar, size, msec, mnsec, out_hex)) {
         return true;
     }
 
+    char dir[PATH_MAX] = {0};
     char fallback_sidecar[PATH_MAX] = {0};
     bool have_fallback = false;
     if (cache_root && *cache_root) {
         char path_hash[65];
         sha256_bytes_hex(core_bin, strlen(core_bin), path_hash);
-        char dir[PATH_MAX];
-        if (snprintf(dir, sizeof(dir), "%s/daemon", cache_root) < (int)sizeof(dir) &&
-            snprintf(fallback_sidecar, sizeof(fallback_sidecar), "%s/thin-%.16s.digest", dir, path_hash) <
-                (int)sizeof(fallback_sidecar)) {
-            have_fallback = true;
-            if (read_sidecar_digest(fallback_sidecar, size, msec, mnsec, out_hex)) {
-                return true;
+        int dir_n = snprintf(dir, sizeof(dir), "%s/daemon", cache_root);
+        if (dir_n > 0 && (size_t)dir_n < sizeof(dir)) {
+            int fb_n = snprintf(fallback_sidecar, sizeof(fallback_sidecar),
+                                "%s/thin-%.16s.digest", dir, path_hash);
+            if (fb_n > 0 && (size_t)fb_n < sizeof(fallback_sidecar)) {
+                have_fallback = true;
+                if (read_sidecar_digest(fallback_sidecar, size, msec, mnsec, out_hex)) {
+                    return true;
+                }
             }
         }
     }
@@ -993,8 +1015,6 @@ static bool compute_compiler_digest(const char *core_bin, const char *cache_root
         write_sidecar_digest(sidecar, size, msec, mnsec, out_hex);
     }
     if (have_fallback) {
-        char dir[PATH_MAX];
-        snprintf(dir, sizeof(dir), "%s/daemon", cache_root);
 #if defined(_WIN32)
         (void)_mkdir(cache_root);
         (void)_mkdir(dir);

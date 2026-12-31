@@ -551,6 +551,54 @@ int main(int argc, char **argv) {
 #if !defined(_WIN32)
     if (argc >= 4 && strcmp(argv[1], "--oom") == 0) {
         test_oom_branches(argv[2], argv[3], argv[4]);
+    } else if (argc >= 5 && strcmp(argv[1], "--path-bounds") == 0) {
+        /* argv[2]: truncated-prefix dir (with decoy executable), argv[3]: valid dir, argv[4]: target name */
+        const char *trunc_dir = argv[2];
+        const char *valid_dir = argv[3];
+        const char *target_name = argv[4];
+        size_t over_len = (size_t)PATH_MAX + 64;
+        char *over_entry = (char *)malloc(over_len + 1);
+        assert(over_entry != NULL);
+        memset(over_entry, 'z', over_len);
+        over_entry[0] = '/';
+        over_entry[over_len] = '\0';
+
+        size_t path_cap = over_len + strlen(trunc_dir) + strlen(valid_dir) + 8;
+        char *path_val = (char *)malloc(path_cap);
+        assert(path_val != NULL);
+        int pn = snprintf(path_val, path_cap, "%s:%s:%s", over_entry, trunc_dir, valid_dir);
+        assert(pn > 0 && (size_t)pn < path_cap);
+        assert(setenv("PATH", path_val, 1) == 0);
+
+        char found[PATH_MAX];
+        memset(found, 0, sizeof(found));
+        assert(search_path_for(target_name, NULL, false, found, sizeof(found)));
+
+        char expected[PATH_MAX];
+        char expected_raw[PATH_MAX];
+        int en = snprintf(expected_raw, sizeof(expected_raw), "%s/%s", valid_dir, target_name);
+        assert(en > 0 && (size_t)en < sizeof(expected_raw));
+        assert(realpath(expected_raw, expected) != NULL);
+        assert(strcmp(found, expected) == 0);
+
+        /* Too-small output capacity must reject instead of returning a truncated path. */
+        char tiny[8];
+        assert(!search_path_for(target_name, NULL, false, tiny, sizeof(tiny)));
+        char sibling_probe[PATH_MAX + 128];
+        int sn = snprintf(sibling_probe, sizeof(sibling_probe), "%s/self", trunc_dir);
+        assert(sn > 0 && (size_t)sn < sizeof(sibling_probe));
+        assert(!check_sibling_in_dir(sibling_probe, target_name, NULL, false, found, sizeof(found)));
+        assert(!check_sibling_in_dir(expected_raw, target_name, NULL, false, tiny, sizeof(tiny)));
+
+        /* Overlong cache_root must safely skip sidecar I/O while computing the exact digest. */
+        char digest_normal[65] = {0};
+        char digest_overlong[65] = {0};
+        assert(compute_compiler_digest(expected, valid_dir, digest_normal));
+        assert(compute_compiler_digest(expected, over_entry, digest_overlong));
+        assert(strcmp(digest_normal, digest_overlong) == 0);
+
+        free(path_val);
+        free(over_entry);
     }
 #else
     (void)argc;
@@ -800,6 +848,77 @@ class R22ThinClientTests(unittest.TestCase):
             self.assertEqual(stopped_obj["sessions"], [])
         finally:
             srv.close()
+
+
+    @unittest.skipIf(os.name == "nt", "PATH_MAX truncation decoy layout requires POSIX deep paths")
+    def test_overlong_path_truncation_and_cache_dir_bounds(self) -> None:
+        # Build a nested directory whose length is close to PATH_MAX so
+        # "<dir>/<target_name>" overflows PATH_MAX and truncates to "<dir>/kova_".
+        target_name = "kova_long_target_binary_name"
+        decoy_prefix = "kova_"
+        path_max = os.pathconf(str(self.work), "PC_PATH_MAX")
+        if path_max <= 0 or path_max > 8192:
+            path_max = 4096
+
+        deep = self.work / "trunc"
+        deep.mkdir(exist_ok=True)
+        # Target directory length so that len(dir) + 1 + len(decoy_prefix) == path_max - 1
+        # (snprintf truncates at path_max - 1 bytes plus NUL).
+        desired_dir_len = path_max - 1 - 1 - len(decoy_prefix)
+        while len(str(deep)) < desired_dir_len:
+            rem = desired_dir_len - len(str(deep)) - 1
+            if rem <= 0:
+                break
+            seg = "d" * min(rem, 200)
+            deep = deep / seg
+            deep.mkdir(exist_ok=True)
+        self.assertEqual(len(str(deep)), desired_dir_len)
+
+        decoy = deep / decoy_prefix
+        decoy.write_text("#!/bin/sh\necho DECOY_HIT\nexit 99\n", encoding="utf-8")
+        decoy.chmod(0o755)
+
+        valid_dir = self.work / "valid_path_dir"
+        valid_dir.mkdir(exist_ok=True)
+        valid_target = valid_dir / target_name
+        valid_target.write_text("#!/bin/sh\necho VALID_HIT\nexit 0\n", encoding="utf-8")
+        valid_target.chmod(0o755)
+
+        proc = subprocess.run(
+            [str(self.harness_bin), "--path-bounds", str(deep), str(valid_dir), target_name],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("C_HARNESS_OK", proc.stdout)
+
+        # Also exercise the compiled thin client binary with an overlong KOVA_CACHE_DIR
+        # and an overlong PATH prefix ahead of a valid kova-core directory.
+        core_dir = self.work / "valid_core_path"
+        core_dir.mkdir(exist_ok=True)
+        core_bin = core_dir / "kova-core"
+        core_bin.write_text(
+            "#!/bin/sh\nprintf 'CORE_FROM_PATH\n'\nexit 43\n",
+            encoding="utf-8",
+        )
+        core_bin.chmod(0o755)
+
+        overlong_seg = "/" + ("x" * (path_max + 64))
+        env = {k: v for k, v in os.environ.items() if not k.startswith("KOVA_")}
+        env["PATH"] = os.pathsep.join([overlong_seg, str(core_dir), os.environ.get("PATH", "")])
+        env["KOVA_CACHE_DIR"] = overlong_seg
+        env["KOVA_NO_DAEMON"] = "1"
+
+        p = subprocess.run(
+            [str(self.thin_bin), "--version"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(p.returncode, 43, p.stdout + p.stderr)
+        self.assertEqual(p.stdout, "CORE_FROM_PATH\n")
 
 
 if __name__ == "__main__":

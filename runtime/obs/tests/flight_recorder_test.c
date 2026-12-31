@@ -228,6 +228,23 @@ static void test_process_recorder(const char* dir, const char* path) {
         usleep(1000);
     assert(atomic_load(&watchdog->pressure.sequence) != 0);
 
+    keel_obs_flight_detach(NULL);
+    assert(keel_obs_flight_attach(NULL) == NULL);
+
+    keel_flight_carrier_state_t* slots[KEEL_OBS_MAX_CARRIERS];
+    for (unsigned i = 0; i < KEEL_OBS_MAX_CARRIERS; ++i) {
+        slots[i] = NULL;
+        assert(keel_obs_flight_attach(&slots[i]) != NULL);
+        assert(slots[i] != NULL);
+    }
+    keel_flight_carrier_state_t* overflow_state = NULL;
+    assert(keel_obs_flight_attach(&overflow_state) == NULL);
+    assert(overflow_state == NULL);
+    keel_obs_flight_detach(overflow_state);
+    for (unsigned i = 0; i < KEEL_OBS_MAX_CARRIERS; ++i) {
+        keel_obs_flight_detach(slots[i]);
+    }
+
     keel_flight_carrier_state_t* state;
     assert(keel_obs_flight_attach(&state));
     process_flight_pid = getpid();
