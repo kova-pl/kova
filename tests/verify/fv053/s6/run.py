@@ -109,10 +109,11 @@ class SidecarTests(unittest.TestCase):
 extern "C" fn keel_coro_yield()
 pub fn step(mut xs: []mut i64, n: i64) -> i64 {
     let mut i = n
+    xs[i] = 7
+    let x = xs[i]
     unsafe { keel_coro_yield() }
     i += 1
-    xs[i] = 7
-    return xs[i]
+    return i + x
 }
 fn main() {}
 """)
