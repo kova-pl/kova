@@ -2,7 +2,7 @@
 //! its registry. One target owns the graph, including callback specializations.
 package stage1.verify.manager_provider
 
-import stage1.kinds.{TOK_LE, TOK_EQEQ}
+import stage1.kinds.{TOK_ANDAND, TOK_LE, TOK_GE, TOK_EQEQ}
 import stage1.kova_hir_model
 import stage1.kova_hir_pool.{HIR_NONE, hir_i64}
 import stage1.storage.map.{DomainMap, DomainSet}
@@ -240,28 +240,80 @@ fn requested_limit(name: String) -> i64 {
     return parse_i64(value) ?? -1
 }
 
-// Resource dimensions are explicit integer inputs in the state-machine
-// model. A declared upper limit is a demand, never evidence of coverage.
+// Parentheses are erased in HIR. Only conjunctions preserve the context
+// in which a direct comparison can declare a resource demand.
+fn inspect_limit(hir: TypedHir, id: u32, local_id: u32, depth: i64, conjunct: bool,
+                 mut demand: ResourceDemand) -> void {
+    if depth > 96 || hir_i64(id) >= hir.exprs.len() { demand.opaque = true; return }
+    let e = hir.exprs.index_get(hir_i64(id))
+    if e.kind == HIR_EXPR_LOCAL {
+        if e.data0 == local_id { demand.opaque = true }
+    } else if e.kind == HIR_EXPR_BINARY {
+        let op = hir_i64(e.data0)
+        // Single-byte operators '<' and '>' use their ASCII token values.
+        if conjunct && (op == TOK_LE || op == TOK_GE || op == TOK_EQEQ || op == 60 || op == 62) {
+            let lhs = hir.exprs.index_get(hir_i64(e.data1))
+            let rhs = hir.exprs.index_get(hir_i64(e.data2))
+            let left = lhs.kind == HIR_EXPR_LOCAL && lhs.data0 == local_id
+            let right = rhs.kind == HIR_EXPR_LOCAL && rhs.data0 == local_id
+            if left || right {
+                let literal = if left { rhs } else { lhs }
+                if literal.kind != HIR_EXPR_INT { demand.opaque = true; return }
+                let n = parse_i64(hir.pool.sym_text(literal.data0)) ?? -1
+                if n < 0 { demand.opaque = true; return }
+                if op == TOK_EQEQ || (left && (op == TOK_LE || op == 60)) ||
+                   (right && (op == TOK_GE || op == 62)) {
+                    demand.upper = true
+                } else {
+                    demand.lower = true
+                }
+                if n > demand.maximum { demand.maximum = n }
+                return
+            }
+        }
+        let nested = conjunct && op == TOK_ANDAND
+        inspect_limit(hir, e.data1, local_id, depth + 1, nested, mut demand)
+        inspect_limit(hir, e.data2, local_id, depth + 1, nested, mut demand)
+    } else if e.kind == HIR_EXPR_UNARY {
+        inspect_limit(hir, e.data1, local_id, depth + 1, false, mut demand)
+    } else if e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_CAST || e.kind == HIR_EXPR_INDEX {
+        inspect_limit(hir, e.data0, local_id, depth + 1, false, mut demand)
+        if e.kind == HIR_EXPR_INDEX { inspect_limit(hir, e.data1, local_id, depth + 1, false, mut demand) }
+    } else if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL {
+        for i in 0..hir_i64(e.data2) {
+            let arg = hir.extra_u32.index_get(hir_i64(e.data1) + i)
+            inspect_limit(hir, arg, local_id, depth + 1, false, mut demand)
+        }
+    } else if e.kind != HIR_EXPR_INT && e.kind != HIR_EXPR_BOOL && e.kind != HIR_EXPR_GLOBAL &&
+              e.kind != HIR_EXPR_STR && e.kind != HIR_EXPR_CHAR && e.kind != HIR_EXPR_FLOAT {
+        demand.opaque = true
+    }
+}
+
+struct ResourceDemand {
+    maximum: i64,
+    upper: bool,
+    lower: bool,
+    opaque: bool,
+}
+
 fn required_limits(hir: TypedHir, f: HirFunc, contracts: DomainVec[HirContract]) -> VerificationBounds {
     let mut limits = VerificationBounds.bounded(0, 0, 0, 0)
-    for c in contracts {
-        if c.owner_id != f.def_id || c.kind != HIR_CONTRACT_REQUIRES { continue }
-        let e = hir.exprs.index_get(hir_i64(c.expr_id))
-        if e.kind != HIR_EXPR_BINARY || (hir_i64(e.data0) != TOK_LE && hir_i64(e.data0) != TOK_EQEQ) { continue }
-        let lhs = hir.exprs.index_get(hir_i64(e.data1))
-        let rhs = hir.exprs.index_get(hir_i64(e.data2))
-        if lhs.kind != HIR_EXPR_LOCAL { continue }
-        let name = hir.pool.sym_text(hir.locals.index_get(hir_i64(lhs.data0)).name_sym)
+    for i in 0..hir_i64(f.param_len) {
+        let p = hir.params.index_get(hir_i64(f.param_start) + i)
+        let name = hir.pool.sym_text(p.name_sym)
         if name != "pages" && name != "generations" && name != "threads" && name != "steps" { continue }
-        if rhs.kind != HIR_EXPR_INT { return VerificationBounds.unrestricted() }
-        let n = parse_i64(hir.pool.sym_text(rhs.data0)) ?? -1
-        if n < 0 { return VerificationBounds.unrestricted() }
-        let mut limit = VerificationBounds.bounded(0, 0, 0, 0)
-        if name == "pages" { limit.max_pages = n }
-        if name == "generations" { limit.max_generations = n }
-        if name == "threads" { limit.max_threads = n }
-        if name == "steps" { limit.max_steps = n }
-        limits = limits.join(limit)
+        let mut demand = ResourceDemand { maximum: 0, upper: false, lower: false, opaque: false }
+        for c in contracts {
+            if c.owner_id == f.def_id && c.kind == HIR_CONTRACT_REQUIRES {
+                inspect_limit(hir, c.expr_id, p.local_id, 0, true, mut demand)
+            }
+        }
+        if demand.opaque || (demand.lower && !demand.upper) { return VerificationBounds.unrestricted() }
+        if name == "pages" { limits.max_pages = demand.maximum }
+        if name == "generations" { limits.max_generations = demand.maximum }
+        if name == "threads" { limits.max_threads = demand.maximum }
+        if name == "steps" { limits.max_steps = demand.maximum }
     }
     return limits
 }

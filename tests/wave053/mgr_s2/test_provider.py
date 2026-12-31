@@ -327,6 +327,33 @@ pub fn caller(a: ArenaMgr) -> i64 { return loop_edges(a, 3) }
         report = self.verify(provider, "caller", "--unroll", "8", status=10)
         self.assertIn("operation bounds", report["results"][0]["detail"])
 
+    def test_conjunctive_and_opaque_bounds(self):
+        base = (ROOT / "tests/wave053/mgr_s1/exits.kova").read_text()
+        caller = base + """
+@requires(DEMAND)
+@ensures(result == 3)
+pub fn caller(a: ArenaMgr, steps: i64, condition: bool) -> i64 {
+    return loop_edges(a, 3)
+}
+"""
+        for demand in ("steps <= 9 && condition", "condition && (steps <= 9 && steps == 3)",
+                       "steps < 10 && condition", "9 >= steps && condition",
+                       "steps <= 3 || condition", "!(steps == 3)", "steps >= 3"):
+            with self.subTest(demand=demand):
+                report = self.verify(caller.replace("DEMAND", demand), "caller", "--unroll", "8", status=10)
+                self.assertIn("caller bounds", report["results"][0]["detail"])
+
+        valid = caller.replace("DEMAND", "(steps >= 0 && steps <= 8) && condition")
+        self.assertTrue(self.verify(valid, "caller", "--unroll", "8")["manager_certificates"])
+
+        provider = base.replace("limit", "steps").replace(
+            "@requires(steps == 3)", "@requires(steps == 3 && (steps <= 9 && steps >= 0))") + """
+@ensures(result == 3)
+pub fn caller(a: ArenaMgr) -> i64 { return loop_edges(a, 3) }
+"""
+        report = self.verify(provider, "caller", "--unroll", "8", status=10)
+        self.assertIn("operation bounds", report["results"][0]["detail"])
+
     def test_bounded_proofs_do_not_authorize_optimization(self):
         source = (ROOT / "tests/wave053/mgr_s1/exits.kova").read_text()
         row, = self.verify(source, "loop_edges")["manager_certificates"]
