@@ -387,6 +387,8 @@ private:
     const uint64_t* site(FnCtx&, uint32_t, unsigned);
     void profile_entry(FnCtx&);
     void profile_start();
+    void profile_targets();
+    std::unordered_map<uint32_t, llvm::Function*> profile_thunks_;
     void profile_call(FnCtx&, llvm::CallInst*);
     void profile_switch(FnCtx&, uint32_t, llvm::SwitchInst*);
     void increment(FnCtx&, llvm::IRBuilder<>&, llvm::Value*);

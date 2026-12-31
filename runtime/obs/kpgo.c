@@ -316,8 +316,56 @@ static void finish_training(keel_domain_t *domain, keel_shutdown_phase_t phase, 
     if (training.header && (uintptr_t)ctx == generation) (void)kpgo_finish();
 }
 
+// Generated CGU constructors run before main. No worker accesses this
+// scratch dictionary. kpgo_open copies the sorted result into the mapping.
+static kpgo_symbol *targets;
+static uint32_t target_count, target_capacity;
+
+void kpgo_register_target(const void *address, uint32_t function) {
+    if (target_count == target_capacity) {
+        uint32_t capacity = target_capacity ? 2 * target_capacity : 64;
+        if (capacity > KPGO_MAX_BYTES / sizeof(*targets)) return;
+        kpgo_symbol *next = realloc(targets, capacity * sizeof(*targets));
+        if (!next) return; // Unregistered targets are counted as unknown.
+        targets = next;
+        target_capacity = capacity;
+    }
+    targets[target_count++] = (kpgo_symbol){(uintptr_t)address, function, 0};
+}
+
+static int compare_address(const void *left, const void *right) {
+    uint64_t a = ((const kpgo_symbol *)left)->address;
+    uint64_t b = ((const kpgo_symbol *)right)->address;
+    return (a > b) - (a < b);
+}
+
+static uint32_t unique_targets(void) {
+    qsort(targets, target_count, sizeof(*targets), compare_address);
+    uint32_t out = 0;
+    for (uint32_t i = 0; i < target_count;) {
+        kpgo_symbol first = targets[i++];
+        bool ambiguous = false;
+        while (i < target_count && targets[i].address == first.address) {
+            if (targets[i++].function != first.function) ambiguous = true;
+        }
+        if (!ambiguous) targets[out++] = first;
+    }
+    return out;
+}
+
 bool kpgo_start(const kpgo_config *config) {
-    if (!kpgo_open(&training, config)) {
+    kpgo_config image;
+    if (config && target_count && !config->symbol_count) {
+        image = *config;
+        image.symbols = targets;
+        image.symbol_count = unique_targets();
+        config = &image;
+    }
+    bool opened = kpgo_open(&training, config);
+    free(targets);
+    targets = NULL;
+    target_count = target_capacity = 0;
+    if (!opened) {
         fprintf(stderr, "kpgo: cannot initialize exact training mapping\n");
         return false;
     }

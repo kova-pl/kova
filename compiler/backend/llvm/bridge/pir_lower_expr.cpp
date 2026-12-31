@@ -1,13 +1,11 @@
 // verify_cmd: bash scripts/verify_assert_eq.sh
 #include "pir_lower_internal.h"
 #include <llvm/ProfileData/InstrProf.h>
-#include <llvm/IR/Attributes.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/GlobalVariable.h>
-#include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Intrinsics.h>
@@ -17,15 +15,9 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
-#include <cstring>
 #include <functional>
 #include <limits>
 #include <optional>
-#include <string>
-#include <string_view>
-#include <unordered_map>
-#include <unordered_set>
-#include <vector>
 
 namespace kova::pir {
 
@@ -1871,6 +1863,11 @@ void PirLowerer::profile_call(FnCtx& f, llvm::CallInst* call) {
         llvm::SmallVector<InstrProfValueData, 4> values;
         for (unsigned i = 3; i < 2 + r[1]; i += 2) {
             auto* fn = funcs_[r[i]];
+            if (view_.insts[f.pod->insts_start + f.cur_inst_local].opcode == CBPIR_OP_DYN_CALL) {
+                auto thunk = profile_thunks_.find(r[i]);
+                if (thunk == profile_thunks_.end()) continue;
+                fn = thunk->second;
+            }
             if (!fn || fn->getFunctionType() != call->getFunctionType() || fn->getCallingConv() != call->getCallingConv() ||
                 fn->isInterposable() || fn->getFnAttribute("target-features") != f.fn->getFnAttribute("target-features")) continue;
             values.push_back({llvm::IndexedInstrProf::ComputeHash(llvm::getIRPGOFuncName(*fn)), r[i+1]});

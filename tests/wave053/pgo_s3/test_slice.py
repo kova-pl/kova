@@ -161,6 +161,34 @@ fn main() {
             group = re.search(rf"^define .*{name}\(.*? #(\d+)", ir, re.M)[1]
             self.assertRegex(ir, rf"(?m)^attributes #{group} = .*\b{tier}\b")
 
+    def test_dyn_icp(self):
+        source = self.work / "dynamic.kova"
+        source.write_text("""
+pub trait Op { @no_suspend fn step(self, x: i64) -> i64 }
+struct Fast { delta: i64 }
+impl Op for Fast {
+    @no_suspend fn step(self, x: i64) -> i64 { return x + self.delta }
+}
+@inline(.never)
+fn dispatch(op: dyn Op, x: i64) -> i64 { return op.step(x) }
+fn main() {
+    let op: dyn Op = Fast { delta: 3 }
+    for i in 0..1500 { assert(dispatch(op, i) == i + 3) }
+}
+""")
+        self.train(source)
+        flags = ("--pgo-use=test.kpgo",)
+        ir = self.build(source, "dyn.ll", "--emit-llvm", *flags).read_text()
+        call = re.search(r"call i64 %\S+\(ptr .*\).* !prof !(\d+)", ir)
+        self.assertIsNotNone(call)
+        self.assertRegex(ir, rf'!{call[1]} = !\{{!"VP", i32 0, i64 1500, i64 -?\d+, i64 1500\}}')
+        self.invoke(self.build(source, "app", "-O3", *flags))
+
+    def test_empty_output_environment(self):
+        self.env["KOVA_PGO_OUT"] = ""
+        self.invoke(self.build(HERE / "indirect.kova", "app", "--obs=train"))
+        self.assertEqual((self.work / "default.kpgo").read_bytes()[:6], b"KPGO\x02\x00")
+
     def test_capturing_closure(self):
         source = self.work / "closure.kova"
         source.write_text("""

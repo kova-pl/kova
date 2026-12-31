@@ -50,6 +50,7 @@ int32_t kpgo_absolute_path(const char *name, char *out, int32_t capacity);
 bool kpgo_map(kpgo_mapping *m, const char *output, uint64_t *id);
 bool kpgo_sync(kpgo_mapping *m, bool final);
 void kpgo_unmap(kpgo_mapping *m);
+void kpgo_register_target(const void *address, uint32_t function);
 void kpgo_require_catalog(const unsigned char *digest);
 bool kpgo_open(kpgo_mapping *m, const kpgo_config *cfg);
 bool kpgo_checkpoint(kpgo_mapping *m, bool final);
