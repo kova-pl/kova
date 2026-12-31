@@ -97,7 +97,10 @@ class Profiles(Scratch):
         path.replace(self.raw)
         data = self.raw.read_bytes()
         self.assertEqual(data[:4], b"KPR2")
-        if mode == "publishing":
+        if mode.startswith("live_"):
+            self.assertEqual(u64(data, 160), 4)
+            self.assertEqual(u64(data, 184), 2)
+        elif mode == "publishing":
             self.assertIn(u64(data, 160), (2, 3))
         else:
             self.assertEqual(u64(data, 160), 3 if status == 0 else 1)
@@ -142,6 +145,14 @@ class Profiles(Scratch):
                 self.train(mode)
                 self.verify(self.output, workers=5 if mode == "threaded" else 1,
                             loss=mode == "capacity", overflow=mode == "overflow")
+
+    def test_nonquiescent_shutdown(self):
+        for mode in ("live_exit", "live_finish"):
+            with self.subTest(mode=mode):
+                self.train(mode)
+                self.verify(self.output, loss=True)
+                self.run_tool("./recover-bin")
+                self.verify(self.recovered, recovered=True)
 
     def test_standalone_recovery(self):
         self.train("abnormal", 35)

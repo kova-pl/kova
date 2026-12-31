@@ -64,9 +64,12 @@ kinds and `member.c` for the archive entry example.
    relaxed atomic load/add/store on its own cells. The arm64 C fixture checks
    for an increment and the absence of calls with the base already available.
    Platform TLS resolution can add instructions at base acquisition.
-6. Join workers before explicit `kpgo_finish` or domain shutdown. The owner
+6. Call `kpgo_worker_leave` after the last probe on each additional worker,
+   then join workers before explicit `kpgo_finish` or domain shutdown. The owner
    stops registration, disables its probes, joins the periodic writer and
    records final telemetry. The flush hook completes an active run once.
+   If workers are still registered, both paths mark the final snapshot
+   incomplete and leave the PARTIAL mapping pinned until process exit.
    Discard cached bases at shutdown and across fork. The Unix child hook
    detaches the inherited mapping. Start a fresh run in the child at a safe
    runtime boundary before resuming probes.

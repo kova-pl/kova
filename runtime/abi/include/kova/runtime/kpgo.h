@@ -38,11 +38,14 @@ typedef struct {
     uint32_t symbol_count, limit_bytes, interval_ms;
 } kpgo_config;
 
-// Start after domain bootstrap. Finish only after joining the instrumented
-// workers. The registered shutdown hook also finishes an active run.
+// Start after domain bootstrap. Finish retires the caller. If other workers
+// remain, publication is incomplete and the mapping stays pinned until exit.
+// The registered shutdown hook applies the same rule.
 bool kpgo_start(const kpgo_config *config);
 bool kpgo_finish(void);
 bool kpgo_worker_enter(void);
+// Release only after the last use of every hoisted TLS copy.
+void kpgo_worker_leave(void);
 // May be called by a host signal handler. The timer owns all I/O.
 void kpgo_request_checkpoint(void);
 

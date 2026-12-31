@@ -34,7 +34,30 @@ static void *extra_worker(void *arg) {
     if (!kpgo_worker_enter()) return NULL;
     kpgo_increment(kpgo_tls, 0);
     kpgo_indirect(kpgo_tls, 0, 0x1122334455667788ULL);
+    kpgo_worker_leave();
     return NULL;
+}
+
+extern void keel_exit(int64_t code);
+static atomic_int phase;
+static pthread_t live;
+
+static void *live_worker(void *unused) {
+    (void)unused;
+    assert(kpgo_worker_enter());
+    kpgo_tls_state cached = kpgo_tls;
+    atomic_store(&phase, 1);
+    while (atomic_load(&phase) == 1) {}
+    // Deliberately use the hoisted pointer after the flush hook returned.
+    kpgo_increment(cached, 0);
+    assert(cached.base[0] == 1 && !kpgo_worker_enter());
+    kpgo_worker_leave();
+    return NULL;
+}
+
+static void after_flush(void) {
+    atomic_store(&phase, 2);
+    assert(!pthread_join(live, NULL));
 }
 
 int32_t train_fixture(void) {
@@ -47,6 +70,8 @@ int32_t train_fixture(void) {
     fclose(f);
     const kpgo_symbol symbols[] = {{0x1122334455667788ULL, 0, 0}};
     kpgo_config config = {"profile.kpgo", catalog, (uint32_t)n, 1, 77, 1, symbols, 1, 0, 2};
+    bool active = !strcmp(mode, "live_exit") || !strcmp(mode, "live_finish");
+    if (active) config.workers = 2;
     if (!strcmp(mode, "threaded")) config.workers = 5;
     if (!strcmp(mode, "large")) {
         config.workers = 8192;
@@ -65,6 +90,17 @@ int32_t train_fixture(void) {
     kpgo_increment(t, 8);
     kpgo_alloc_size(t, 9, 64);
     kpgo_alloc_size(t, 9, 0);
+    if (active) {
+        assert(!pthread_create(&live, NULL, live_worker, NULL));
+        while (!atomic_load(&phase)) {}
+        if (!strcmp(mode, "live_exit")) {
+            assert(!atexit(after_flush));
+            keel_exit(0);
+        }
+        assert(kpgo_finish());
+        after_flush();
+        return 0;
+    }
     if (!strcmp(mode, "early")) _Exit(33);
     if (!strcmp(mode, "threaded") || !strcmp(mode, "capacity")) {
         pthread_t threads[4];

@@ -10,7 +10,7 @@
 _Thread_local kpgo_tls_state kpgo_tls;
 kpgo_mapping *kpgo_current;
 static atomic_flag registration = ATOMIC_FLAG_INIT;
-static uint32_t generation;
+static uint32_t generation, active_workers;
 
 void kpgo_lock(void) {
     while (atomic_flag_test_and_set_explicit(&registration, memory_order_acquire)) {}
@@ -104,6 +104,7 @@ bool kpgo_open(kpgo_mapping *m, const kpgo_config *cfg) {
         kpgo_unlock();
         return false;
     }
+    active_workers = 0;
     ++generation;
     atomic_store_explicit(&h->state, KPGO_ACTIVE, memory_order_release);
     kpgo_current = m;
@@ -132,17 +133,31 @@ bool kpgo_worker_enter(void) {
     kpgo_shard *s = kpgo_at(h, id);
     kpgo_tls = (kpgo_tls_state){s->data, (kpgo_icp_cache *)(s->data + h->counters),
                                 id, generation, &s->flags, &s->revision};
+    ++active_workers;
     atomic_store_explicit(&s->owner, id + 1, memory_order_release);
     atomic_store_explicit(&h->allocated, id + 1, memory_order_release);
     kpgo_unlock();
     return true;
 }
 
+static void leave_locked(void) {
+    if (kpgo_tls.base && kpgo_tls.generation == generation) --active_workers;
+    kpgo_tls = (kpgo_tls_state){0};
+}
+
+void kpgo_worker_leave(void) {
+    kpgo_lock();
+    leave_locked();
+    kpgo_unlock();
+}
+
 void kpgo_detach(void) {
     kpgo_lock();
-    if (kpgo_current) kpgo_unmap(kpgo_current);
-    kpgo_tls = (kpgo_tls_state){0};
-    kpgo_current = NULL;
+    leave_locked();
+    if (kpgo_current && !active_workers) {
+        kpgo_unmap(kpgo_current);
+        kpgo_current = NULL;
+    }
     kpgo_unlock();
 }
 
@@ -272,15 +287,20 @@ bool kpgo_finish(void) {
         return false;
     }
     atomic_store(&h->state, KPGO_FINALIZING);
-    // The exporter can itself use instrumented runtime services.
-    kpgo_tls = (kpgo_tls_state){0};
+    // Closing registration and retiring this thread under the same lock
+    // pairs with each worker's last use of its hoisted shard pointer.
+    leave_locked();
+    bool quiescent = active_workers == 0;
+    if (!quiescent) atomic_store(&h->lost, KPGO_LOSS);
     kpgo_unlock();
     kpgo_timer_stop();
     bool ok = kpgo_checkpoint(&training, true) &&
               !kova_train_export_v2(training.path, destination);
-    atomic_store(&h->state, ok ? KPGO_COMPLETE : KPGO_PARTIAL);
+    atomic_store(&h->state, ok && quiescent ? KPGO_COMPLETE : KPGO_PARTIAL);
     ok = kpgo_sync(&training, true) && ok;
-    kpgo_detach();
+    // A non-quiescent run stays pinned even if workers leave during
+    // export. Only process teardown may reclaim their cached addresses.
+    if (quiescent) kpgo_detach();
     if (!ok) fprintf(stderr, "kpgo: finalization failed, recover %s\n", training.path);
     return ok;
 }

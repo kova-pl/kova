@@ -38,6 +38,8 @@ static void *worker(void *unused) {
     kpgo_icp_cache *cache = t.icp_base;
     assert(cache->evictions == 1 && cache->total == 106);
     assert(cache->entries[0].target == 2 && cache->entries[0].count == 100);
+    kpgo_worker_leave();
+    assert(!kpgo_tls.base);
     return NULL;
 }
 
