@@ -50,7 +50,7 @@ class BootstrapSourceModesTest(unittest.TestCase):
         self.assertNotRegex(task_source, r": (?:scoped |send )")
         self.assertIn("let job_A: once fn() -> void", task_source)
         self.assertIn("let start: fn(i64) -> void", task_source)
-        self.assertIn("body: @no_suspend once fn() -> void", task_source)
+        self.assertIn("body: @no_suspend fn() -> T", task_source)
         self.assertIn("@scoped(body)", task_source)
         self.assertEqual(task_source.count("let _ = move body; return Err(SpawnErr."), 4)
         admission = (staged / "std/task/admission.kova").read_text(encoding="utf-8")
