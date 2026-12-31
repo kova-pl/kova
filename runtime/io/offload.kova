@@ -83,6 +83,8 @@ struct Job {
 }
 
 struct NotifyPlan {
+    drop_input: usize,
+    arg: usize,
     completion: usize,
     value: i64,
     waker: Wake,
@@ -260,10 +262,33 @@ fn promote(address: usize, pool: *mut Pool) {
     }
 }
 
+// Retained handles still own their metadata after input retirement.
+fn refund_input(pool: *mut Pool, job: *mut Job) {
+    unsafe {
+        let metadata = builtin.size_of[Job]() as u64
+        (*pool).pending_bytes -= (*job).pending_bytes - metadata
+        (*job).pending_bytes = metadata
+    }
+}
+
 fn finish_and_claim_notify(job: *mut Job, status: i32, result: i64) -> NotifyPlan {
     let address = builtin.addr(job)
     let canceling = unsafe { (*job).phase == CANCELING }
-    refund(job)
+    // Move ownership while the gate excludes cancellation and release.
+    // The plan pins the job until the destructor has returned.
+    let mut drop_input: usize = 0
+    let mut arg: usize = 0
+    unsafe {
+        if (*job).completion != 0 {
+            let pool = at[Pool]((*job).pool)
+            disarm(pool, job)
+            drop_input = (*job).drop_input
+            arg = (*job).arg
+            (*job).drop_input = 0
+            (*job).arg = 0
+            if drop_input != 0 { hold_job(address) } else { refund_input(pool, job) }
+        } else { refund(job) }
+    }
     put[i32](address + JOB_PHASE, DONE)
     put[i32](address + JOB_STATUS, status)
     put[i64](address + JOB_RESULT, result)
@@ -280,7 +305,7 @@ fn finish_and_claim_notify(job: *mut Job, status: i32, result: i64) -> NotifyPla
         }
         let c: usize = if canceling { 0 } else { (*job).completion }
         if c != 0 { completion_retain(c) }
-        return NotifyPlan { waker: waker, cb: cb, ctx: ctx, status: status,
+        return NotifyPlan { drop_input: drop_input, arg: arg, waker: waker, cb: cb, ctx: ctx, status: status,
             completion: c, value: if status == IO_OK { result } else { 0 } }
     }
 }
@@ -291,6 +316,16 @@ fn expired(deadline: u64) -> bool {
 
 fn deliver_notify(pool: *mut Pool, job: *mut Job, plan: NotifyPlan) {
     unsafe {
+        if plan.drop_input != 0 {
+            let mut release_addr = plan.drop_input
+            let release = *at[DropInput](builtin.addr(builtin.stack_addr(release_addr)))
+            release(plan.arg)
+            let gate = (*pool).gate
+            keel_os_mutex_lock(gate)
+            refund_input(pool, job)
+            keel_os_mutex_unlock(gate)
+            drop_job(builtin.addr(job))
+        }
         if plan.completion != 0 {
             kova_completion_publish_io(plan.completion, plan.status, plan.value, 3)
             completion_release(plan.completion)
@@ -335,6 +370,7 @@ fn drop_job(address: usize) {
         completion_release((*job).completion)
         let gate = (*pool).gate
         keel_os_mutex_lock(gate)
+        (*pool).pending_bytes -= (*job).pending_bytes
         (*pool).users -= 1
         if (*pool).users == 0 { keel_waker_wake((*pool).drain) }
         keel_os_mutex_unlock(gate)
@@ -374,7 +410,7 @@ fn cancel_job(address: usize) {
         let owner = (*job).pool
         let pool = at[Pool](owner)
         let gate = (*pool).gate
-        let mut plan = NotifyPlan { completion: 0, value: 0, waker: Wake { target: 0, ops: 0 }, cb: 0, ctx: 0, status: IO_CANCELED }
+        let mut plan = NotifyPlan { drop_input: 0, arg: 0, completion: 0, value: 0, waker: Wake { target: 0, ops: 0 }, cb: 0, ctx: 0, status: IO_CANCELED }
         let mut fire = false
         keel_os_mutex_lock(gate)
         put[bool](address + JOB_CANCELED, true)
@@ -752,6 +788,7 @@ fn submit(address: usize, callback: usize, arg: usize, cancel: usize,
             keel_os_mutex_unlock(gate)
             if c != 0 {
                 (*job).drop_input = 0
+                (*job).pending_bytes = 0
                 withdraw_job(job)
                 drop_job(job_addr)
                 return status
