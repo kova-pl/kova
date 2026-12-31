@@ -2744,10 +2744,18 @@ impl Drop for PipelineFlushGuard {
 
 @unique
 struct ExporterBox {
+    delivery_seq: u64,
     exporter: dyn ObsExporter,
 }
 
 impl ExporterBox {
+    // Concurrent drains can acquire the exporter in a different order than
+    // they popped batches. Stamp reports under the exporter lock.
+    fn next_delivery_seq(mut self) -> u64 {
+        self.delivery_seq += 1
+        return self.delivery_seq
+    }
+
     // Ask transport sinks to return their enqueue snapshot before we release
     // the batch. A flush deadline may expire before the next worker step.
     fn enqueue_batch(mut self, view: ObsBatchView) -> Result[void, ObsExportErr] {
@@ -2765,7 +2773,7 @@ impl ExporterBox {
 
 impl Drop for ExporterBox {
     fn drop(move self) -> void {
-        let ExporterBox { exporter: move exp } = move self
+        let ExporterBox { exporter: move exp, .. } = move self
         let _ = move exp
     }
 }
@@ -2797,6 +2805,7 @@ struct IsolatedSinkQueue {
     worker_exited: bool,
     flush_requested: bool,
     flush_deadline: u64,
+    applied_delivery_seq: u64,
     outstanding_delivery: u64,
     next_batch_seq: u64,
 }
@@ -2804,11 +2813,36 @@ struct IsolatedSinkQueue {
 impl IsolatedSinkQueue {
     // A transport report supersedes whole-batch estimates. This includes
     // partial admissions and collector-side refusals after successful enqueue.
-    fn update_delivery(mut self, status: DeliveryReport) {
+    fn update_delivery(mut self, seq: u64, status: DeliveryReport) {
+        if seq <= self.applied_delivery_seq { return }
+        self.applied_delivery_seq = seq
         self.outstanding_delivery = status.outstanding
         self.exported_events = status.delivered
         self.failed_export_events = status.failed + status.refused
     }
+}
+
+@test
+fn delivery_snapshots_ignore_late_and_duplicate_reports() {
+    let mut hub = IsolatedObsHub.new(4)
+    defer hub.drop()
+    let handle = hub.add_sink(NoopObsExporter.new().into_exporter(), 4, ObsOverflowPolicy.DropNewest)
+    defer handle.drop()
+    let applied = handle.queue.with_lock(|mut q| -> bool {
+        let older = DeliveryReport { delivered: 0, outstanding: 1, refused: 0, failed: 0 }
+        let newer = DeliveryReport { delivered: 1, outstanding: 2, refused: 1, failed: 1 }
+        q.update_delivery(2, newer)
+        q.update_delivery(1, older)
+        if q.outstanding_delivery != 2 { return false }
+        q.update_delivery(2, older)
+        if q.outstanding_delivery != 2 || q.exported_events != 1 || q.failed_export_events != 2 {
+            return false
+        }
+        // A genuinely newer report can reduce outstanding work.
+        q.update_delivery(3, DeliveryReport { delivered: 3, outstanding: 0, refused: 1, failed: 1 })
+        return q.outstanding_delivery == 0 && q.exported_events == 3
+    }) catch { false }
+    assert(applied)
 }
 
 impl Drop for IsolatedSinkQueue {
@@ -3123,18 +3157,17 @@ impl IsolatedSinkHandle {
                 let cb_depth = exporter_callback_depth_slot().get_or(0)
                 let cb_bind = exporter_callback_depth_slot().__push(cb_depth + 1)
                 defer Local[i64].__pop(cb_bind)
-                self.exporter.with_lock(|mut eb| -> Result[void, ObsExportErr] {
-                    return eb.enqueue_batch(view)
+                self.exporter.with_lock(|mut eb| -> (bool, Option[(u64, DeliveryReport)]) {
+                    return match eb.enqueue_batch(view) {
+                        Ok(_) => (true, None),
+                        Err(ObsExportErr.DeliveryIncomplete(report)) => (true, Some((eb.next_delivery_seq(), report))),
+                        Err(_) => (false, None),
+                    }
                 })
             }
             let dt = monotonic_u64().saturating_sub(t0)
 
-            let outcome: (bool, Option[DeliveryReport]) = match exp_res {
-                Ok(Ok(_)) => (true, None),
-                Ok(Err(ObsExportErr.DeliveryIncomplete(report))) => (true, Some(report)),
-                _ => (false, None),
-            }
-            let (ok, delivery) = outcome
+            let (ok, delivery) = exp_res catch { (false, None) }
             let _ = self.queue.with_lock(|mut q| -> void {
                 q.in_flight_batches -= 1
                 q.in_flight_events -= pulled
@@ -3146,8 +3179,9 @@ impl IsolatedSinkHandle {
                 } else {
                     q.errors = q.errors.wrapping_add(1)
                 }
-                if let Some(report) = delivery {
-                    q.update_delivery(report)
+                if let Some(snapshot) = delivery {
+                    let (seq, report) = snapshot
+                    q.update_delivery(seq, report)
                 } else if ok {
                     q.exported_events = q.exported_events.wrapping_add(builtin.lossy_to[u64](pulled))
                 } else {
@@ -3178,10 +3212,18 @@ impl IsolatedSinkHandle {
                 self.exporter.with_lock(|mut eb| -> bool {
                     let mut delivery_by: u64 = 0
                     while true {
+                        let seq = eb.next_delivery_seq()
                         match eb.flush_at(delivery_by) {
-                            Ok(_) => return true,
+                            Ok(_) => {
+                                let _ = self.queue.with_lock(|mut q| -> void {
+                                    q.applied_delivery_seq = seq
+                                    q.exported_events += q.outstanding_delivery
+                                    q.outstanding_delivery = 0
+                                })
+                                return true
+                            },
                             Err(ObsExportErr.DeliveryIncomplete(report)) => {
-                                let _ = self.queue.with_lock(|mut q| -> void { q.update_delivery(report) })
+                                let _ = self.queue.with_lock(|mut q| -> void { q.update_delivery(seq, report) })
                                 if report.outstanding == 0 || monotonic_u64() >= deadline { return false }
                                 delivery_by = deadline
                             },
@@ -3193,8 +3235,6 @@ impl IsolatedSinkHandle {
             let _ = self.queue.with_lock(|mut q| -> void {
                 q.in_flight_batches -= 1
                 if fl_ok {
-                    q.exported_events += q.outstanding_delivery
-                    q.outstanding_delivery = 0
                     q.flushes = q.flushes.wrapping_add(1)
                 } else if q.outstanding_delivery == 0 {
                     q.errors = q.errors.wrapping_add(1)
@@ -3609,6 +3649,7 @@ impl IsolatedObsHub {
             worker_exited: false,
             flush_requested: false,
             flush_deadline: 0,
+            applied_delivery_seq: 0,
             outstanding_delivery: 0,
             next_batch_seq: 0,
         }
@@ -3616,7 +3657,7 @@ impl IsolatedObsHub {
             ingress: self.producer.cell,
             collector: self.collector.clone_handle(),
             queue: SharedHandle[IsolatedSinkQueue].new(move q),
-            exporter: SharedHandle[ExporterBox].new(ExporterBox { exporter: move exporter }),
+            exporter: SharedHandle[ExporterBox].new(ExporterBox { exporter: move exporter, delivery_seq: 0 }),
             contention_drops: sink_drops_alloc(),
         }
         self.collector.with_lock(|mut c| -> void {
