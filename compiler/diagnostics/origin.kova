@@ -40,11 +40,23 @@ pub fn diagnostic_origin_chain_new() -> DiagnosticOriginChain {
 }
 
 pub fn diagnostic_origin_chain_with_cap(max_depth: i64) -> DiagnosticOriginChain {
+    let cap = if max_depth <= 0 { 1 } else { max_depth }
     return DiagnosticOriginChain {
+        frames: DomainVec[InstantiationFrame].new(),
+        max_depth: cap,
+        truncated: 0,
+    }
+}
+
+pub fn diagnostic_origin_chain_try_with_cap(max_depth: i64) -> Result[DiagnosticOriginChain, String] {
+    if max_depth <= 0 {
+        return Err(poc_decode_error("max_depth must be positive"))
+    }
+    return Ok(DiagnosticOriginChain {
         frames: DomainVec[InstantiationFrame].new(),
         max_depth: max_depth,
         truncated: 0,
-    }
+    })
 }
 
 pub fn diagnostic_origin_frame(
@@ -87,7 +99,7 @@ pub fn diagnostic_origin_chain_push(
     mut chain: DiagnosticOriginChain,
     frame: InstantiationFrame,
 ) -> bool {
-    if chain.max_depth >= 0 && chain.frames.len() >= chain.max_depth {
+    if chain.max_depth <= 0 || chain.frames.len() >= chain.max_depth {
         frame.generic_args.destroy()
         chain.truncated += 1
         return false
@@ -405,6 +417,7 @@ pub fn diagnostic_origin_chain_from_json(json_text: String) -> Result[Diagnostic
     cursor.expect_object_start() catch { return Err(poc_decode_error("expected object")) }
     let mut chain = diagnostic_origin_chain_new()
     let mut saw_schema = false
+    let mut saw_max_depth = false
     while true {
         let field = cursor.next_object_field() catch {
             chain.destroy()
@@ -422,15 +435,26 @@ pub fn diagnostic_origin_chain_from_json(json_text: String) -> Result[Diagnostic
             }
             saw_schema = true
         } else if key == "max_depth" {
-            chain.max_depth = cursor.read_i64() catch {
+            let cap = cursor.read_i64() catch {
                 chain.destroy()
                 return Err(poc_decode_error("invalid max_depth"))
             }
+            if cap <= 0 {
+                chain.destroy()
+                return Err(poc_decode_error("max_depth must be positive"))
+            }
+            chain.max_depth = cap
+            saw_max_depth = true
         } else if key == "truncated_frames" {
-            chain.truncated = cursor.read_i64() catch {
+            let truncated = cursor.read_i64() catch {
                 chain.destroy()
                 return Err(poc_decode_error("invalid truncated_frames"))
             }
+            if truncated < 0 {
+                chain.destroy()
+                return Err(poc_decode_error("truncated_frames must be non-negative"))
+            }
+            chain.truncated = truncated
         } else if key == "frames" {
             cursor.expect_array_start() catch {
                 chain.destroy()
@@ -446,7 +470,12 @@ pub fn diagnostic_origin_chain_from_json(json_text: String) -> Result[Diagnostic
                     chain.destroy()
                     return Err(error)
                 }
-                chain.frames.push(frame)
+                if saw_max_depth && chain.frames.len() >= chain.max_depth {
+                    frame.generic_args.destroy()
+                    chain.truncated += 1
+                } else {
+                    chain.frames.push(frame)
+                }
             }
         } else {
             cursor.skip_value() catch {
@@ -462,6 +491,13 @@ pub fn diagnostic_origin_chain_from_json(json_text: String) -> Result[Diagnostic
     if !saw_schema {
         chain.destroy()
         return Err(poc_decode_error("missing schema"))
+    }
+    // Enforce cap even when "frames" appeared before "max_depth" in JSON input.
+    while chain.frames.len() > chain.max_depth {
+        let dropped = chain.frames.index_get(chain.frames.len() - 1)
+        let _ = chain.frames.pop()
+        dropped.generic_args.destroy()
+        chain.truncated += 1
     }
     return Ok(chain)
 }

@@ -173,13 +173,14 @@ fn wsp_unknown_root_error(name: String) -> String {
 }
 
 fn wsp_selected_closure(graph: WorkspaceGraph, roots: DomainVec[u32]) -> DomainVec[bool] {
-    let selected = DomainVec[bool].with_capacity(graph.packages.len())
+    let package_count = graph.package_count()
+    let selected = DomainVec[bool].with_capacity(package_count)
     let mut index: i64 = 0
-    while index < graph.packages.len() {
+    while index < package_count {
         selected.push(false)
         index += 1
     }
-    let work = DomainVec[u32].with_capacity(graph.packages.len())
+    let work = DomainVec[u32].with_capacity(package_count)
     defer work.destroy()
     index = 0
     while index < roots.len() {
@@ -195,15 +196,16 @@ fn wsp_selected_closure(graph: WorkspaceGraph, roots: DomainVec[u32]) -> DomainV
     let mut cursor: i64 = 0
     while cursor < work.len() {
         let package_id = work.index_get(cursor)
-        let dependencies = graph.packages.index_get(wsp_i64(package_id)).dependencies
+        let dep_count = graph.package_dependency_count(package_id)
         let mut dep_index: i64 = 0
-        while dep_index < dependencies.len() {
-            let dependency_id = dependencies.index_get(dep_index)
-            let dependency_index = wsp_i64(dependency_id)
-            if dependency_index < selected.len() && !selected.index_get(dependency_index) {
-                let mut sm = selected
-                sm.index_set(dependency_index, true)
-                work.push(dependency_id)
+        while dep_index < dep_count {
+            if let Some(dependency_id) = graph.package_dependency_at(package_id, dep_index) {
+                let dependency_index = wsp_i64(dependency_id)
+                if dependency_index < selected.len() && !selected.index_get(dependency_index) {
+                    let mut sm = selected
+                    sm.index_set(dependency_index, true)
+                    work.push(dependency_id)
+                }
             }
             dep_index += 1
         }
@@ -213,26 +215,30 @@ fn wsp_selected_closure(graph: WorkspaceGraph, roots: DomainVec[u32]) -> DomainV
 }
 
 fn wsp_build_plan(graph: WorkspaceGraph, roots: DomainVec[u32], selected: DomainVec[bool]) -> PackageResolvePlan {
-    let packages = DomainVec[u32].with_capacity(graph.packages.len())
-    let package_ids = DomainVec[String].with_capacity(graph.packages.len())
-    let package_names = DomainVec[String].with_capacity(graph.packages.len())
+    let package_count = graph.package_count()
+    let packages = DomainVec[u32].with_capacity(package_count)
+    let package_ids = DomainVec[String].with_capacity(package_count)
+    let package_names = DomainVec[String].with_capacity(package_count)
+    let topo_len = graph.topo_len()
     let mut topo_index: i64 = 0
-    while topo_index < graph.topo_order.len() {
-        let package_id = graph.topo_order.index_get(topo_index)
-        if selected.index_get(wsp_i64(package_id)) {
-            let package = graph.packages.index_get(wsp_i64(package_id))
-            packages.push(package_id)
-            package_ids.push(package.package_id)
-            package_names.push(package.name)
+    while topo_index < topo_len {
+        if let Some(package_id) = graph.topo_at(topo_index) {
+            if selected.index_get(wsp_i64(package_id)) {
+                packages.push(package_id)
+                package_ids.push(graph.package_id(package_id))
+                package_names.push(graph.package_name(package_id))
+            }
         }
         topo_index += 1
     }
-    let edges = DomainVec[WorkspaceEdge].with_capacity(graph.edges.len())
+    let edge_count = graph.edge_count()
+    let edges = DomainVec[WorkspaceEdge].with_capacity(edge_count)
     let mut edge_index: i64 = 0
-    while edge_index < graph.edges.len() {
-        let edge = graph.edges.index_get(edge_index)
-        if selected.index_get(wsp_i64(edge.from)) && selected.index_get(wsp_i64(edge.to)) {
-            edges.push(WorkspaceEdge { from: edge.from, to: edge.to })
+    while edge_index < edge_count {
+        if let Some(edge) = graph.edge_at(edge_index) {
+            if selected.index_get(wsp_i64(edge.from)) && selected.index_get(wsp_i64(edge.to)) {
+                edges.push(WorkspaceEdge { from: edge.from, to: edge.to })
+            }
         }
         edge_index += 1
     }
@@ -249,7 +255,7 @@ fn wsp_build_plan(graph: WorkspaceGraph, roots: DomainVec[u32], selected: Domain
 /// Resolve only the dependency closure rooted at `root_names`, in deterministic
 /// dependency-first topological order.
 pub fn build_workspace_resolve_plan(graph: WorkspaceGraph, root_names: DomainVec[String]) -> Result[PackageResolvePlan, String] {
-    if root_names.len() > 0 && graph.packages.len() == 0 {
+    if root_names.len() > 0 && graph.package_count() == 0 {
         return Err("workspace resolve: root requested for empty graph")
     }
     let roots = wsp_resolve_roots(graph, root_names)?
@@ -259,12 +265,12 @@ pub fn build_workspace_resolve_plan(graph: WorkspaceGraph, root_names: DomainVec
 }
 
 pub fn build_workspace_resolve_plan_all(graph: WorkspaceGraph) -> PackageResolvePlan {
-    let roots = DomainVec[u32].with_capacity(graph.packages.len())
-    let selected = DomainVec[bool].with_capacity(graph.packages.len())
+    let package_count = graph.package_count()
+    let roots = DomainVec[u32].with_capacity(package_count)
+    let selected = DomainVec[bool].with_capacity(package_count)
     let mut index: i64 = 0
-    while index < graph.packages.len() {
-        let package = graph.packages.index_get(index)
-        roots.push(package.id)
+    while index < package_count {
+        roots.push(wsp_u32(index))
         selected.push(true)
         index += 1
     }
@@ -286,6 +292,8 @@ pub fn resolve_workspace_packages(
             message: error,
             cycle_ids: DomainVec[u32].new(),
             cycle_path: DomainVec[String].new(),
+            package_name: "",
+            dependency_name: "",
         })
     }
     return Ok(plan)

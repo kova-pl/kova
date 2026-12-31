@@ -979,6 +979,15 @@ pub fn build_package_dag(db: QueryDb, specs: DomainVec[PkgSourceSpec]) -> Result
     })
 }
 
+fn ws_scan_destroy_specs(specs: DomainVec[WorkspacePackageSpec]) -> void {
+    let mut index: i64 = 0
+    while index < specs.len() {
+        specs.index_get(index).dependencies.destroy()
+        index += 1
+    }
+    specs.destroy()
+}
+
 /// Non-breaking adapter: expose the query database package DAG through the
 /// immutable canonical WorkspaceGraph. Existing callers may adopt this while
 /// `build_package_dag` remains available for its incremental query metadata.
@@ -991,22 +1000,39 @@ pub fn build_query_workspace_graph(db: QueryDb) -> Result[WorkspaceGraph, Worksp
         let mut dep_index: i64 = 0
         while dep_index < record.dep_pkg_ids.len() {
             let dep_id = qdb_i64(record.dep_pkg_ids.index_get(dep_index))
-            if dep_id >= 0 && dep_id < db.pkgs.len() {
-                let dep_name = db.pkgs.index_get(dep_id).pkg_name
-                if dep_name != "" { spec.dependencies.push(dep_name) }
+            if dep_id < 0 || dep_id >= db.pkgs.len() {
+                spec.dependencies.destroy()
+                ws_scan_destroy_specs(specs)
+                return Err(WorkspaceGraphError {
+                    code: "workspace.invalid_dependency_id",
+                    message: "workspace package `" + record.pkg_name + "` references invalid dependency id " + fmt_i64(dep_id),
+                    cycle_ids: DomainVec[u32].new(),
+                    cycle_path: DomainVec[String].new(),
+                    package_name: record.pkg_name,
+                    dependency_name: fmt_i64(dep_id),
+                })
             }
+            let dep_name = db.pkgs.index_get(dep_id).pkg_name
+            if dep_name == "" {
+                spec.dependencies.destroy()
+                ws_scan_destroy_specs(specs)
+                return Err(WorkspaceGraphError {
+                    code: "workspace.empty_dependency_name",
+                    message: "workspace package `" + record.pkg_name + "` depends on unnamed package id " + fmt_i64(dep_id),
+                    cycle_ids: DomainVec[u32].new(),
+                    cycle_path: DomainVec[String].new(),
+                    package_name: record.pkg_name,
+                    dependency_name: fmt_i64(dep_id),
+                })
+            }
+            spec.dependencies.push(dep_name)
             dep_index += 1
         }
         specs.push(spec)
         package_index += 1
     }
     let result = build_workspace_graph(specs)
-    package_index = 0
-    while package_index < specs.len() {
-        specs.index_get(package_index).dependencies.destroy()
-        package_index += 1
-    }
-    specs.destroy()
+    ws_scan_destroy_specs(specs)
     return result
 }
 
@@ -1019,6 +1045,8 @@ pub fn build_query_package_resolve_plan(db: QueryDb, root_names: DomainVec[Strin
             message: error,
             cycle_ids: DomainVec[u32].new(),
             cycle_path: DomainVec[String].new(),
+            package_name: "",
+            dependency_name: "",
         })
     }
     return Ok(plan)

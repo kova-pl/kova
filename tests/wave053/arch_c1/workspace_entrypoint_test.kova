@@ -48,9 +48,9 @@ fn test_host_locked_dependency_graph() {
     assert_eq(graph.package_name(0), "app")
     assert_eq(graph.package_name(1), "dep.leaf")
     assert_eq(graph.package_name(2), "dep.mid")
-    assert_eq(graph.topo_order.index_get(0), 1)
-    assert_eq(graph.topo_order.index_get(1), 2)
-    assert_eq(graph.topo_order.index_get(2), 0)
+    assert_eq(graph.topo_at(0), Some(1))
+    assert_eq(graph.topo_at(1), Some(2))
+    assert_eq(graph.topo_at(2), Some(0))
 
     let roots = DomainVec[String].new()
     roots.push("app")
@@ -93,8 +93,8 @@ fn test_query_workspace_graph() {
     assert_eq(graph.package_name(0), "app")
     assert_eq(graph.package_name(1), "leaf")
     assert(graph.has_edge(0, 1))
-    assert_eq(graph.topo_order.index_get(0), 1)
-    assert_eq(graph.topo_order.index_get(1), 0)
+    assert_eq(graph.topo_at(0), Some(1))
+    assert_eq(graph.topo_at(1), Some(0))
 
     let roots = DomainVec[String].new()
     roots.push("app")
@@ -110,4 +110,82 @@ fn test_query_workspace_graph() {
     plan.destroy()
     roots.destroy()
     graph.destroy()
+}
+
+@test("locked host dependencies keep canonical identity independent of edge order")
+fn test_host_locked_dependency_order_invariance() {
+    let fwd = DomainVec[LockedDependency].new()
+    fwd.push(locked_dep("b", "a", "/host/b", "1.2.3"))
+    fwd.push(locked_dep("c", "b", "/host/c", "0.9.0"))
+    let rev = DomainVec[LockedDependency].new()
+    rev.push(locked_dep("c", "b", "/host/c", "0.9.0"))
+    rev.push(locked_dep("b", "a", "/host/b", "1.2.3"))
+    let g_fwd = hpb_locked_dependency_workspace_graph("a", "/host/a", fwd) catch {
+        fwd.destroy()
+        rev.destroy()
+        assert_msg(false, "forward locked graph failed")
+        return
+    }
+    let g_rev = hpb_locked_dependency_workspace_graph("a", "/host/a", rev) catch {
+        g_fwd.destroy()
+        fwd.destroy()
+        rev.destroy()
+        assert_msg(false, "reverse locked graph failed")
+        return
+    }
+    assert_eq(g_fwd.to_json(), g_rev.to_json())
+    assert_eq(g_rev.package_id(1), "b@1.2.3")
+    assert_eq(g_rev.package_root(1), "/host/b")
+    assert_eq(g_rev.package_version(1), "1.2.3")
+    g_fwd.destroy()
+    g_rev.destroy()
+    fwd.destroy()
+    rev.destroy()
+}
+
+@test("locked host dependencies reject conflicting provider metadata")
+fn test_host_locked_dependency_conflict() {
+    let locked = DomainVec[LockedDependency].new()
+    locked.push(locked_dep("dep.shared", "a", "/host/one", "1.0.0"))
+    locked.push(locked_dep("dep.shared", "b", "/host/two", "1.0.0"))
+    match hpb_locked_dependency_workspace_graph("a", "/host/a", locked) {
+        Ok(graph) => {
+            graph.destroy()
+            locked.destroy()
+            assert_msg(false, "expected conflicting provider error")
+        },
+        Err(error) => {
+            assert_eq(error.code, "workspace.conflicting_package")
+            assert_eq(error.package_name, "dep.shared")
+            error.destroy()
+            locked.destroy()
+        },
+    }
+}
+
+@test("query workspace graph rejects out-of-range dependency ids")
+fn test_query_workspace_graph_invalid_dep() {
+    let db = QueryDb.new()
+    defer db.destroy()
+    let no_files = DomainVec[u32].new()
+    let no_deps = DomainVec[u32].new()
+    let app = db.register_package("app", no_files, no_deps)
+    let bad_deps = DomainVec[u32].new()
+    bad_deps.push(99)
+    db.set_package_deps_for_scan(app, bad_deps)
+    bad_deps.destroy()
+    no_files.destroy()
+    no_deps.destroy()
+    match build_query_workspace_graph(db) {
+        Ok(graph) => {
+            graph.destroy()
+            assert_msg(false, "expected invalid dependency id error")
+        },
+        Err(error) => {
+            assert_eq(error.code, "workspace.invalid_dependency_id")
+            assert_eq(error.package_name, "app")
+            assert_eq(error.dependency_name, "99")
+            error.destroy()
+        },
+    }
 }

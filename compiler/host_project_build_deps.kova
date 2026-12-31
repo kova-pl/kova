@@ -365,24 +365,73 @@ fn hpb_graph_spec_index(mut specs: DomainVec[WorkspacePackageSpec], by_name: Dom
     return index
 }
 
+fn hpb_destroy_graph_specs(specs: DomainVec[WorkspacePackageSpec]) -> void {
+    let mut index: i64 = 0
+    while index < specs.len() {
+        specs.index_get(index).dependencies.destroy()
+        index += 1
+    }
+    specs.destroy()
+}
+
+fn hpb_conflicting_provider_error(package_name: String) -> WorkspaceGraphError {
+    return WorkspaceGraphError {
+        code: "workspace.conflicting_package",
+        message: "conflicting locked provider metadata for package `" + package_name + "`",
+        cycle_ids: DomainVec[u32].new(),
+        cycle_path: DomainVec[String].new(),
+        package_name: package_name,
+        dependency_name: "",
+    }
+}
+
 /// Non-breaking adapter: project locked dependency edges into the immutable
 /// workspace graph while the existing build planner migrates incrementally.
+/// Pass 1 registers all provider metadata (rejecting conflicting identities)
+/// and pass 2 records importer edges so input order cannot alter package IDs.
 pub fn hpb_locked_dependency_workspace_graph(root_package: String, root_root: String,
     locked: DomainVec[LockedDependency]) -> Result[WorkspaceGraph, WorkspaceGraphError] {
-    let specs = DomainVec[WorkspacePackageSpec].with_capacity(locked.len() + 2)
+    let mut specs = DomainVec[WorkspacePackageSpec].with_capacity(locked.len() + 2)
     let by_name = DomainMap[String, i64].with_capacity(locked.len() + 2)
     defer by_name.destroy()
 
     if root_package != "" {
         let _root_index = hpb_graph_spec_index(specs, by_name, root_package, root_root, "")
     }
+
+    // Pass 1: register canonical provider metadata independently of edge order.
     let mut index: i64 = 0
     while index < locked.len() {
         let dependency = locked.index_get(index)
         if dependency.package != "" {
-            let _package_index = hpb_graph_spec_index(specs, by_name, dependency.package,
-                dependency.root, dependency.version)
+            if let Some(existing_index) = by_name.get(dependency.package) {
+                let existing = specs.index_get(existing_index)
+                let root_conflict = dependency.root != "" && existing.root != "" && dependency.root != existing.root
+                let version_conflict = dependency.version != "" && existing.version != "" && dependency.version != existing.version
+                if root_conflict || version_conflict {
+                    hpb_destroy_graph_specs(specs)
+                    return Err(hpb_conflicting_provider_error(dependency.package))
+                }
+                let merged_root = if existing.root != "" { existing.root } else { dependency.root }
+                let merged_version = if existing.version != "" { existing.version } else { dependency.version }
+                specs.index_set(existing_index, WorkspacePackageSpec {
+                    name: existing.name,
+                    root: merged_root,
+                    version: merged_version,
+                    dependencies: existing.dependencies,
+                })
+            } else {
+                let _package_index = hpb_graph_spec_index(specs, by_name, dependency.package,
+                    dependency.root, dependency.version)
+            }
         }
+        index += 1
+    }
+
+    // Pass 2: attach importer -> provider dependency edges.
+    index = 0
+    while index < locked.len() {
+        let dependency = locked.index_get(index)
         let importer = if dependency.importer != "" { dependency.importer } else { root_package }
         if importer != "" && dependency.package != "" {
             let importer_index = hpb_graph_spec_index(specs, by_name, importer, "", "")
@@ -392,12 +441,7 @@ pub fn hpb_locked_dependency_workspace_graph(root_package: String, root_root: St
     }
 
     let result = build_workspace_graph(specs)
-    index = 0
-    while index < specs.len() {
-        specs.index_get(index).dependencies.destroy()
-        index += 1
-    }
-    specs.destroy()
+    hpb_destroy_graph_specs(specs)
     return result
 }
 

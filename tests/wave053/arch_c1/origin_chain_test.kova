@@ -11,6 +11,7 @@ import stage1.diagnostics.origin.{
     diagnostic_origin_chain_render,
     diagnostic_origin_chain_render_with_files,
     diagnostic_origin_chain_single,
+    diagnostic_origin_chain_try_with_cap,
     diagnostic_origin_chain_with_cap,
     diagnostic_origin_frame_with_file,
 }
@@ -143,6 +144,79 @@ fn test_origin_chain_depth_cap() {
     assert_eq(DIAGNOSTIC_ORIGIN_DEFAULT_MAX_DEPTH, 8)
     decoded.destroy()
     chain.destroy()
+}
+
+@test("origin chain JSON decoder enforces max_depth regardless of field order")
+fn test_origin_chain_json_enforces_max_depth() {
+    match diagnostic_origin_chain_try_with_cap(0) {
+        Ok(c) => { c.destroy(); assert(false) },
+        Err(_) => { assert(true) },
+    }
+    match diagnostic_origin_chain_try_with_cap(-2) {
+        Ok(c) => { c.destroy(); assert(false) },
+        Err(_) => { assert(true) },
+    }
+    let bad_cap = "{\"schema\":\"kova.diagnostic.origin-chain.v1\",\"max_depth\":0,\"truncated_frames\":0,\"frames\":[]}"
+    match diagnostic_origin_chain_from_json(bad_cap) {
+        Ok(c) => { c.destroy(); assert(false) },
+        Err(_) => { assert(true) },
+    }
+    let neg_trunc = "{\"schema\":\"kova.diagnostic.origin-chain.v1\",\"max_depth\":2,\"truncated_frames\":-1,\"frames\":[]}"
+    match diagnostic_origin_chain_from_json(neg_trunc) {
+        Ok(c) => { c.destroy(); assert(false) },
+        Err(_) => { assert(true) },
+    }
+    let frames_json =
+        "[{\"package_id\":\"p1\",\"symbol_name\":\"f1\",\"span\":{\"file_id\":0,\"tok_start\":1,\"tok_end\":2,\"line\":1,\"col\":1},\"generic_args\":[\"T\"],\"file_path\":\"a.kova\"}," +
+        "{\"package_id\":\"p2\",\"symbol_name\":\"f2\",\"span\":{\"file_id\":0,\"tok_start\":3,\"tok_end\":4,\"line\":2,\"col\":1},\"generic_args\":[\"U\"],\"file_path\":\"b.kova\"}," +
+        "{\"package_id\":\"p3\",\"symbol_name\":\"f3\",\"span\":{\"file_id\":0,\"tok_start\":5,\"tok_end\":6,\"line\":3,\"col\":1},\"generic_args\":[\"V\"],\"file_path\":\"c.kova\"}]"
+    let cap_first = "{\"schema\":\"kova.diagnostic.origin-chain.v1\",\"max_depth\":2,\"truncated_frames\":0,\"frames\":" + frames_json + "}"
+    let frames_first = "{\"schema\":\"kova.diagnostic.origin-chain.v1\",\"frames\":" + frames_json + ",\"truncated_frames\":0,\"max_depth\":2}"
+    let c1 = diagnostic_origin_chain_from_json(cap_first) catch {
+        assert(false)
+        return
+    }
+    let c2 = diagnostic_origin_chain_from_json(frames_first) catch {
+        c1.destroy()
+        assert(false)
+        return
+    }
+    assert_eq(c1.frames.len(), 2)
+    assert_eq(c1.truncated, 1)
+    assert_eq(c2.frames.len(), 2)
+    assert_eq(c2.truncated, 1)
+    assert_eq(c1.frames.index_get(0).package_id, "p1")
+    assert_eq(c2.frames.index_get(1).package_id, "p2")
+    assert_eq(diagnostic_origin_chain_json(c1), diagnostic_origin_chain_json(c2))
+    c1.destroy()
+    c2.destroy()
+}
+
+@test("origin chain JSON escapes quotes, backslashes, and control chars")
+fn test_origin_chain_json_escaping() {
+    let args = DomainVec[String].new()
+    args.push("Key\"Val\\1\n\t")
+    let chain = diagnostic_origin_chain_single(
+        "dep.\"quoted\"",
+        "fn\\name",
+        origin_span(1, 7, 3),
+        args,
+        "C:\\ws\\a \"b\".kova",
+        4,
+    )
+    defer chain.destroy()
+    let encoded = diagnostic_origin_chain_json(chain)
+    let decoded = diagnostic_origin_chain_from_json(encoded) catch {
+        assert(false)
+        return
+    }
+    let frame = decoded.frames.index_get(0)
+    assert_eq(frame.package_id, "dep.\"quoted\"")
+    assert_eq(frame.symbol_name, "fn\\name")
+    assert_eq(frame.generic_args.index_get(0), "Key\"Val\\1\n\t")
+    assert_eq(frame.file_path, "C:\\ws\\a \"b\".kova")
+    assert_eq(diagnostic_origin_chain_json(decoded), encoded)
+    decoded.destroy()
 }
 
 fn str_contains(haystack: String, needle: String) -> bool {
