@@ -263,6 +263,7 @@ void kova_sched_idle_publish(ready_sched_t* sched, ws_worker_t* target, bool bro
                 return;
             }
             notify(target->idle, KOVA_IDLE_ACTIVE);
+            if (sched->sysmon) kova_sched_park_publish(&sched->sysmon->park, SIZE_MAX);
         } else if (sched->num_workers <= KOVA_IDLE_PACKED_MAX_WORKERS) {
             uint32_t wake_mask = 0u;
             keel_lightlock_lock(&sched->idle_sleep_gate);

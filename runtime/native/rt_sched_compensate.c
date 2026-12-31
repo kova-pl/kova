@@ -129,7 +129,9 @@ void kova_sched_compensate(void* arg) {
         if (!quiet) quiet = now;
         if (now - quiet >= KOVA_STALL_NS && !spare->pin_count) break;
         uint32_t epoch = kova_sched_park_begin(&m->park);
-        if (!atomic_load(&m->stopping)) kova_sched_park_wait(&m->park, epoch, now + KOVA_SAMPLE_NS);
+        if (!atomic_load(&m->stopping) &&
+            !atomic_load_explicit(&physical.has_mail[KEEL_MAIL_PINNED], memory_order_acquire))
+            kova_sched_park_wait(&m->park, epoch, now + KOVA_SAMPLE_NS);
         kova_sched_park_end(&m->park);
     }
     keel_heartbeat_detach();

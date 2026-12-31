@@ -543,6 +543,10 @@ uint64_t kova_timer_wheel_next_deadline(const kova_timer_wheel_t* tw) {
     if (!tw || !tw->initialized) return UINT64_MAX;
     uint64_t local = atomic_load_explicit(&tw->next_deadline_ns, memory_order_acquire);
     uint64_t remote = atomic_load_explicit(&tw->remote_min_ns, memory_order_acquire);
+    if (remote == UINT64_MAX &&
+        atomic_load_explicit(&tw->remote_head, memory_order_acquire) != NULL) {
+        return 0ULL;
+    }
     return tw_min_u64(local, remote);
 }
 
@@ -1280,8 +1284,11 @@ void kova_sched_worker_main(void* arg) {
 }
 
 bool kova_ws_runs_here(keel_ws_sched_t* sched) {
+    if (!sched) return false;
     ws_worker_t* cw = kova_sched_active_worker();
-    return sched && cw && cw->sched == &sched->ready;
+    if (cw && cw->sched == &sched->ready) return true;
+    return kova_running_spare && kova_running_spare->monitor &&
+           kova_running_spare->monitor->sched == &sched->ready;
 }
 
 uint64_t kova_ws_local_publish_elided(keel_ws_sched_t* pool) {

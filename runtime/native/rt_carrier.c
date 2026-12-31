@@ -506,18 +506,29 @@ keel_task_envelope_64b_t* keel_task_envelope_swap(keel_task_envelope_64b_t* next
     kova_spare_t* spare = kova_running_spare;
     if (spare && previous && previous == spare->dispatch_envelope) {
         keel_task_ctx_t* ctx = keel_sl_current_ctx();
-        if (ctx && previous == &ctx->envelope && ctx->sched_task_view && ctx->pin_worker_tls) {
+        if (ctx && previous == &ctx->envelope && ctx->sched_task_view) {
             keel_sl_task_layout_t* task = ctx->sched_task_view;
-            /* Pin requests see no regular worker on a spare. Channel arm
-             * may already have exposed this running task to shutdown. */
-            if (!task->run.pin) {
-                keel_sl_sched_layout_t* sched = (void*)(uintptr_t)task->sched;
-                keel_os_mutex_t* gate = (void*)(uintptr_t)sched->gate;
-                keel_os_mutex_lock(gate);
-                task->run.pin = (uintptr_t)spare->physical;
-                keel_os_mutex_unlock(gate);
+            if (ctx->pin_worker_tls) {
+                /* Pin requests see no regular worker on a spare. Channel arm
+                 * may already have exposed this running task to shutdown. */
+                if (!task->run.pin) {
+                    keel_sl_sched_layout_t* sched = (void*)(uintptr_t)task->sched;
+                    keel_os_mutex_t* gate = (void*)(uintptr_t)sched->gate;
+                    keel_os_mutex_lock(gate);
+                    task->run.pin = (uintptr_t)spare->physical;
+                    keel_os_mutex_unlock(gate);
+                }
+                spare_set_pinned(spare, true);
+            } else {
+                if (task->run.pin == (uintptr_t)spare->physical) {
+                    keel_sl_sched_layout_t* sched = (void*)(uintptr_t)task->sched;
+                    keel_os_mutex_t* gate = (void*)(uintptr_t)sched->gate;
+                    keel_os_mutex_lock(gate);
+                    if (task->run.pin == (uintptr_t)spare->physical) task->run.pin = 0;
+                    keel_os_mutex_unlock(gate);
+                }
+                spare_set_pinned(spare, false);
             }
-            spare_set_pinned(spare, true);
         }
     }
     active_envelope = next;
