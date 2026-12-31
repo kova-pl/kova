@@ -41,83 +41,85 @@ def functions(obj):
     return {name: obj[start + addr:start + end] for (addr, name), end in zip(symbols, ends)}
 
 
-# SETcc following CMP rcx from rax. Decode the condition independently of
-# the probe name and expected signedness.
-SETCC = {0x92: z.ULT, 0x93: z.UGE, 0x94: numeric.REL["eq"], 0x95: numeric.REL["ne"],
-         0x96: z.ULE, 0x97: z.UGT, 0x9C: numeric.REL["lt"], 0x9D: numeric.REL["ge"],
-         0x9E: numeric.REL["le"], 0x9F: numeric.REL["gt"]}
-
-
 def lift(code, x, y):
-    """Decode just the current leaf-function shape, rejecting unknown bytes."""
+    """Decode the Win64 FCA leaf, including the borrow between its two words."""
     pos = 0
 
-    def take(n=1):
+    def take():
         nonlocal pos
-        data = code[pos:pos + n]
-        pos += n
-        return int.from_bytes(data, "little")
+        value = code[pos]
+        pos += 1
+        return value
+
+    def accept(hex_bytes):
+        nonlocal pos
+        data = bytes.fromhex(hex_bytes)
+        if not code.startswith(data, pos):
+            return False
+        pos += len(data)
+        return True
 
     def expect(hex_bytes):
-        nonlocal pos
-        expected = bytes.fromhex(hex_bytes)
-        if not code.startswith(expected, pos):
+        if not accept(hex_bytes):
             raise ValueError(f"unexpected Win64 sequence at {pos:#x}, expected {hex_bytes}")
-        pos += len(expected)
 
-    expect("55 48 89 e5 48 81 ec")  # establish frame, sub rsp, imm32
-    frame = take(4)
+    expect("55 48 89 e5 48 83 ec")
+    frame = take()
     slots = {}
 
-    def slot():
-        offset = take()
-        if offset % 8 or offset + 8 > frame or offset >= 128:
+    def slot(size=8):
+        offset = take() - 256
+        if offset % size or not -frame <= offset <= -size:
             raise ValueError(f"unexpected stack offset {offset}")
         return offset
 
-    # Indirect arguments via RCX, RDX. Copy through r11 to stack temporaries.
-    for load, word in zip(("4c 8b 19", "4c 8b 59 08", "4c 8b 1a", "4c 8b 5a 08"),
-                          (*reversed(numeric.words(x)), *reversed(numeric.words(y)))):
-        expect(load)
-        expect("4c 89 5c 24")
-        slots[slot()] = word
-    for _ in range(4):
-        expect("4c 8b 5c 24")
-        word = slots[slot()]
-        expect("4c 89 5c 24")
+    # FCA passes low/high words in RCX:RDX and R8:R9.
+    for store, word in zip(("48 89 4d", "48 89 55", "4c 89 45", "4c 89 4d"),
+                           (*reversed(numeric.words(x)), *reversed(numeric.words(y)))):
+        expect(store)
         slots[slot()] = word
 
-    def compare():
-        expect("48 8b 44 24")
-        left = slots[slot()]
-        expect("48 8b 4c 24")
-        right = slots[slot()]
-        expect("48 39 c8")
-        return left, right
+    def load(op):
+        expect(op)
+        return slots[slot()]
 
-    def setcc(pair):
+    lo, hi = load("48 8b 45"), load("48 8b 55")
+    other_lo, other_hi = load("4c 8b 55"), load("4c 8b 5d")
+    if accept("4c 31 d0 4c 31 da 48 09 d0 0f"):
+        zero = ((lo ^ other_lo) | (hi ^ other_hi)) == 0
+        result = {0x94: zero, 0x95: z.Not(zero)}[take()]
+    else:
+        if accept("49 29 c2"):  # SUB r10, rax (reverse operands)
+            lo, hi, other_lo, other_hi = other_lo, other_hi, lo, hi
+            expect("49 19 d3")
+            borrow = z.ULT(lo, other_lo)
+        else:
+            expect("4c 29 d0")
+            if accept("4c 19 da"):  # SBB rdx, r11
+                borrow = z.ULT(lo, other_lo)
+            else:
+                expect("4c 29 da")  # SUB rdx, r11 (mutant)
+                borrow = z.BoolVal(False)
+        diff = z.ZeroExt(1, hi) - z.ZeroExt(1, other_hi) - z.If(
+            borrow, z.BitVecVal(1, 65), z.BitVecVal(0, 65))
+        carry = z.Extract(64, 64, diff) == 1
+        sign = z.Extract(63, 63, diff) == 1
+        overflow = z.And((hi < 0) != (other_hi < 0), sign != (hi < 0))
         expect("0f")
-        result = SETCC[take()](*pair)
-        expect("c0 0f b6 c0")
-        return result
+        result = {0x92: carry, 0x93: z.Not(carry),
+                  0x9C: sign != overflow, 0x9D: sign == overflow}[take()]
 
-    high = compare()
-    expect("0f 84")  # JE low
-    low_pc = take(4) + pos
-    high_result = setcc(high)
-    expect("e9")
-    join_pc = take(4) + pos
-    if pos != low_pc:
-        raise ValueError("bad tie branch")
-    low_result = setcc(compare())
-    if pos != join_pc:
-        raise ValueError("bad comparison join")
-    expect("88 44 24")
-    saved = slot()
-    expect("0f b6 44 24")
-    if slot() != saved:
+    expect("c0 0f b6 c0 88 45")
+    saved = slot(1)
+    expect("44 0f b6 5d")
+    if slot(1) != saved:
+        raise ValueError("wrong comparison slot")
+    expect("44 88 5d")
+    returned = slot(1)
+    expect("e9 00 00 00 00 0f b6 45")
+    if slot(1) != returned:
         raise ValueError("wrong result slot")
-    expect("e9 00 00 00 00 48 8d 65 00 5d c3")
+    expect("48 8d 65 00 5d c3")
     if pos != len(code):
         raise ValueError("unexpected bytes after return")
-    return z.If(high[0] == high[1], low_result, high_result)
+    return result

@@ -41,10 +41,24 @@ def sl_body(ir, symbol):
 
 
 def alloc_size(ir, symbol):
-    sizes = re.findall(r"@keel_task_frame_alloc\(ptr [^,]+, i64 (\d+),", sl_body(ir, symbol))
+    body = sl_body(ir, symbol)
+    sizes = re.findall(r"@keel_task_frame_alloc\(ptr [^,]+, i64 ([%\w.]+),", body)
     if len(sizes) != 1:
         raise AssertionError(f"{symbol}: expected one frame allocation, saw {sizes}")
-    return int(sizes[0])
+    size, = sizes
+    if size.isdecimal():
+        return int(size)
+    # Follow the actual allocation operand through checked align-up at -O0.
+    def definition(value, pattern):
+        match = re.search(rf"^  {re.escape(value)} = {pattern}$", body, re.M)
+        if not match:
+            raise AssertionError(f"{symbol}: unexpected frame size definition for {value}")
+        return match.group(1)
+
+    total = definition(size, r"and i64 (%[\w.]+), -16")
+    checked = definition(total, r"extractvalue \{ i64, i1 \} (%[\w.]+), 0")
+    raw = definition(checked, r"call \{ i64, i1 \} @llvm\.uadd\.with\.overflow\.i64\(i64 (\d+), i64 15\)")
+    return (int(raw) + 15) & -16
 
 
 def frame_type_line(ir, name):
@@ -78,9 +92,8 @@ class FrameTests(unittest.TestCase):
 
     def frame_size(self, name):
         # Measure actual arena reservations, including the header and alignment.
-        sizes = re.findall(r"@keel_task_frame_alloc\(ptr [^,]+, i64 (\d+),", self.body(name, "init"))
-        self.assertEqual(len(sizes), 1, name)
-        return int(sizes[0])
+        return alloc_size(self.ir, f'@"kova_fn_vt_frames__{name}$sl_init"')
+
 
     def test_disjoint_branches(self):
         largest = self.frame_size("largest")

@@ -383,6 +383,8 @@ class Frame:
                     val = values[a] + values[b]
                 elif op == 28:
                     val = values[a] != values[b]
+                elif op == 29:  # LE guards checked frame size alignment
+                    val = values[a] <= values[b]
                 elif op == 32:
                     val = values[a] & values[b]
                 elif op == 33:

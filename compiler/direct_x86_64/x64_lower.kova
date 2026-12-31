@@ -15,10 +15,11 @@ import stage1.direct_x86_64.x64_frame.{
 }
 import stage1.direct_x86_64.x64_isa.{
     ALU_CMP, X64CodeBuf, X64Cond, reg_r12, reg_r8, reg_r9, reg_rax, reg_rbp, reg_rbx, reg_rcx, reg_rdi,
-    reg_rdx, reg_rsi, xmm_0, xmm_1, xmm_6, xmm_7,
+    reg_rdx, reg_rsi, reg_rsp, X64Reg, xmm_0, xmm_1, xmm_6, xmm_7,
 }
 import stage1.direct_x86_64.x64_lower_body.{x64_lower_func_body_full}
-import stage1.direct_x86_64.x64_lower_calls.{X64AbiCallEmitter, x64_func_link_name}
+import stage1.direct_x86_64.x64_lower_calls.{X64AbiCallEmitter, x64_emit_incoming_plan_params, x64_func_link_name}
+import stage1.direct_x86_64.x64_lower_ops.{x64_memcpy_reg}
 import stage1.direct_x86_64.x64_obj.{emit_win64_coff_comdat_object, serialize_x64_object}
 import stage1.direct_x86_64.x64_promote.{x64_promote_default_config}
 import stage1.direct_x86_64.x64_sysv_plan.{X64UnifiedParamMode, x64_export_abi_matches_fca, x64_plan_unified_func}
@@ -225,7 +226,7 @@ fn x64_lower_unit_with_abi(cur: CbpirCursor, unit: ObjUnit, opts: DirectLowerOpt
 }
 
 // Emit an ABI-aware vtable slot (direct symbol when receiver is already pointer-shaped,
-// tail-call adapter thunk for single-scalar by-value receivers, or fail-closed Fallback).
+// tail jump for one integer leaf, or a full call frame for reshaped arguments).
 fn emit_x64_vtable_slot(cur: CbpirCursor, unit: ObjUnit, abi: DirectAbi,
                         fid: u32, thunk_name: String) -> Result[u32, DirectError] {
     let f = cur.func_row(u32_to_i64(fid))?
@@ -247,54 +248,76 @@ fn emit_x64_vtable_slot(cur: CbpirCursor, unit: ObjUnit, abi: DirectAbi,
         return Ok(target)
     }
     let pm0 = plan.params.index_get(0)
-    match pm0.mode {
-        X64UnifiedParamMode.IndirectPtr => { return Ok(target) },
-        X64UnifiedParamMode.Void => {
-            return Err(DirectError.Fallback("direct_x86_64: zero-sized by-value vtable receiver"))
-        },
-        X64UnifiedParamMode.DirectLeaf => {
-            if pm0.leaf_len != 1 {
-                return Err(DirectError.Fallback("direct_x86_64: vtable receiver requires adapter thunk in " + target_name))
-            }
-            let lay = cur.type_layout_for_abi(p0.type_id, abi)?
-            if lay.size <= 0 || lay.size > 8 || !lay.is_scalar {
-                return Err(DirectError.Fallback("direct_x86_64: vtable receiver requires adapter thunk in " + target_name))
-            }
-            let is_win = abi == DirectAbi.Win64
-            let receiver = if plan.has_sret {
-                if is_win { reg_rdx() } else { reg_rsi() }
-            } else {
-                if is_win { reg_rcx() } else { reg_rdi() }
-            }
-            let loc = plan.param_leaves.index_get(pm0.leaf_start)
+    if let X64UnifiedParamMode.IndirectPtr = pm0.mode { return Ok(target) }
+    // A single integer leaf occupies the same register as the erased pointer.
+    if pm0.leaf_len == 1 {
+        let leaf = plan.param_leaf_meta.index_get(pm0.leaf_start)
+        if let X64FcaLeafLoc.Gpr(gr) = plan.param_leaves.index_get(pm0.leaf_start) {
             let mut code = X64CodeBuf.with_capacity(32)?
             defer code.destroy()
             code.base_offset = unit.text.len()
-            match loc {
-                X64FcaLeafLoc.Gpr(gr) => {
-                    code.load_mem(gr, receiver, 0, lay.size, lay.is_signed)
-                },
+            code.load_mem(gr, gr, leaf.offset, leaf.size, pm0.is_signed)
+            code.jmp_sym(target)
+            return Ok((append_code_func(unit, code, thunk_name, false, false)?).sym_id)
+        }
+    }
+
+    // Plan the erased signature independently. Expanding self may move
+    // trailing arguments between registers and the stack on either ABI.
+    let mut erased = f
+    erased.flags = erased.flags | CBPIR_FN_BORROW_MUT_SELF
+    let incoming = x64_plan_unified_func(cur, abi, erased, false)?
+    defer incoming.destroy()
+    if (f.flags & CBPIR_FN_EXTERN) != 0 {
+        return Err(DirectError.Fallback("direct_x86_64: C vtable receiver in " + target_name))
+    }
+    let frame = X64FramePlan.create(abi, unit.intern_sym(thunk_name))?
+    defer frame.destroy()
+    frame.set_func_begin_offset(unit.text.len())
+    frame.reserve_outgoing_bytes(plan.outgoing_stack_bytes)
+    let homes = DomainVec[i64].new()
+    defer homes.drop()
+    let refs = DomainVec[bool].new()
+    defer refs.drop()
+    let regs = DomainVec[Option[X64Reg]].new()
+    defer regs.drop()
+    let sret: Option[i64] = if plan.has_sret { Some(frame.alloc_slot(8, 8)) } else { None }
+    for i in 0..plan.params.len() {
+        let p = plan.params.index_get(i)
+        // Copy the pointed-to receiver. Forward other indirect arguments
+        // unchanged, preserving the identity of mutable borrows.
+        refs.push(i != 0)
+        homes.push(frame.alloc_slot(if p.size < 8 { 8 } else { p.size }, if p.align < 8 { 8 } else { p.align }))
+    }
+    let mut code = X64CodeBuf.with_capacity(128)?
+    defer code.destroy()
+    code.base_offset = unit.text.len()
+    x64_frame_emit_prologue(frame, code, unit.intern_sym("__chkstk"))?
+    x64_emit_incoming_plan_params(code, frame, incoming, homes, regs, refs, sret)
+    for i in 0..plan.params.len() {
+        let p = plan.params.index_get(i)
+        for j in p.leaf_start..p.leaf_start + p.leaf_len {
+            let leaf = plan.param_leaf_meta.index_get(j)
+            let off = homes.index_get(i) + leaf.offset
+            match plan.param_leaves.index_get(j) {
+                X64FcaLeafLoc.Gpr(gr) => { code.load_mem(gr, reg_rbp(), off, leaf.size, p.is_signed) },
                 X64FcaLeafLoc.Xmm(xr) => {
-                    // On SysV, GPR and XMM arg counters are independent; trailing GPR params would
-                    // require shifting (`RSI -> RDI`), so fail closed when `params_len > 1`.
-                    if !is_win && f.params_len > 1 {
-                        return Err(DirectError.Fallback("direct_x86_64: vtable float receiver with trailing args in " + target_name))
-                    }
-                    if lay.size == 4 { code.movss_load(xr, receiver, 0) }
-                    else { code.movsd_load(xr, receiver, 0) }
+                    if leaf.size == 4 { code.movss_load(xr, reg_rbp(), off) }
+                    else { code.movsd_load(xr, reg_rbp(), off) }
                 },
-                _ => {
-                    return Err(DirectError.Fallback("direct_x86_64: vtable stack receiver in " + target_name))
+                X64FcaLeafLoc.Stack(dst, _, _) => {
+                    x64_memcpy_reg(code, reg_rsp(), dst, reg_rbp(), off, leaf.size)
                 },
             }
-            code.jmp_sym(target)
-            let r = append_code_func(unit, code, thunk_name, false, false)?
-            return Ok(r.sym_id)
-        },
-        _ => {
-            return Err(DirectError.Fallback("direct_x86_64: vtable receiver requires adapter thunk in " + target_name))
-        },
+        }
     }
+    if let (Some(gr), Some(off)) = (plan.sret_gpr, sret) { code.load_mem(gr, reg_rbp(), off, 8, false) }
+    code.call_sym(target)
+    x64_frame_emit_epilogue(frame, code, 0)
+    let r = append_code_func(unit, code, thunk_name, false, false)?
+    x64_frame_record_on_unit(unit, frame, r.end_offset)
+    return Ok(r.sym_id)
+
 }
 
 struct AppendedFunc {

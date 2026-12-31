@@ -210,15 +210,15 @@ class Win64Tests(MutantChecks):
                     actual = win64.lift(self.code[name], x, y)
                     llvm.prove(name, actual != fn(x, y))
 
-    def test_signed_low_mutant(self):
+    def test_missing_low_borrow_mutant(self):
         x, y = z.BitVecs("x y", 128)
         code = self.code["i128_lt"]
-        # SETB (unsigned) -> SETL (signed) in the low-word arm.
-        self.assertEqual(code.count(bytes.fromhex("0f 92 c0")), 1)
-        mutant = win64.lift(code.replace(bytes.fromhex("0f 92 c0"), bytes.fromhex("0f 9c c0")), x, y)
-        model = self.witness(llvm.prove, "signed low", mutant != (x < y))
+        # SBB -> SUB discards the unsigned borrow from the low word.
+        self.assertEqual(code.count(bytes.fromhex("4c 19 da")), 1)
+        mutant = win64.lift(code.replace(bytes.fromhex("4c 19 da"), bytes.fromhex("4c 29 da")), x, y)
+        model = self.witness(llvm.prove, "missing borrow", mutant != (x < y))
         self.assertEqual(model["x"] >> 64, model["y"] >> 64)
-        self.assertEqual(((model["x"] ^ model["y"]) >> 63) & 1, 1)
+        self.assertLess(model["x"], model["y"])
 
 
 if __name__ == "__main__":
