@@ -45,7 +45,11 @@ bool kova_credit_init(kova_resource_group_t *group, kova_group_shared_t *shared,
     if (!group->cleanup_bps) group->cleanup_bps = 625;
     shared->cpu.available_ns = group->cpu_rate_ns ? group->cpu_burst_ns : 0;
     shared->deadline.available_ns = group->deadline_rate_ns ? KOVA_CPU_BASE_NS : 0;
-    shared->cleanup.available_ns = KOVA_CPU_CLEANUP_NS;
+    /* Refill cannot overwrite outstanding grants. Keep room for the next
+     * wave while a full floor's worth of callbacks is still executing. */
+    uint64_t parallel = ((uint64_t)group->max_parallelism * group->cleanup_bps + 9999) / 10000;
+    shared->cleanup_burst_ns = 2 * parallel * KOVA_CPU_CLEANUP_NS;
+    shared->cleanup.available_ns = shared->cleanup_burst_ns;
     /* Keep an independent floor even at zero ordinary rate. Divide before
      * multiplying so a full uint32_t worker count fits in uint64_t. */
     uint64_t capacity = (uint64_t)group->max_parallelism * KOVA_CPU_PERIOD_NS;
@@ -97,7 +101,7 @@ typedef struct {
 static bucket_t bucket(kova_resource_group_t *g, kova_cpu_lane_t lane) {
     kova_group_shared_t *s = g->shared;
     if (lane == KOVA_CPU_CLEANUP)
-        return (bucket_t){&s->cleanup, s->cleanup_rate_ns, KOVA_CPU_CLEANUP_NS};
+        return (bucket_t){&s->cleanup, s->cleanup_rate_ns, s->cleanup_burst_ns};
     if (lane == KOVA_CPU_DEADLINE)
         return (bucket_t){&s->deadline, g->deadline_rate_ns, KOVA_CPU_BASE_NS};
     return (bucket_t){&s->cpu, g->cpu_rate_ns, g->cpu_burst_ns};

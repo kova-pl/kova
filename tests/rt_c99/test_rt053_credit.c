@@ -122,24 +122,49 @@ static void hierarchy_limits(void) {
 static void cleanup_and_clock_quality(void) {
     kova_group_shared_t state;
     kova_resource_group_t g = policy(NULL, 0, 0);
+    g.max_parallelism = 1;
     CHECK(kova_credit_init(&g, &state, 0));
     kova_run_lease_t lease;
     CHECK(!kova_credit_reserve(&g, KOVA_CPU_ORDINARY, 50000, 0, &lease));
     CHECK(kova_credit_reserve(&g, KOVA_CPU_CLEANUP, 10000, 0, &lease));
     lease.start_cpu_ns = 77;
-    kova_fair_settle(NULL, &lease, 12000, 77);
+    kova_fair_settle(NULL, &lease, 22000, 77);
     CHECK(state.cleanup.debt_ns == 2000 && !state.cpu.debt_ns);
-    CHECK(!kova_credit_reserve(&g, KOVA_CPU_CLEANUP, 10000, 75999, &lease));
-    CHECK(kova_credit_reserve(&g, KOVA_CPU_CLEANUP, 10000, 76000, &lease));
+    CHECK(!kova_credit_reserve(&g, KOVA_CPU_CLEANUP, 10000, 85999, &lease));
+    CHECK(kova_credit_reserve(&g, KOVA_CPU_CLEANUP, 10000, 86000, &lease));
     CHECK(lease.reserved_cpu_ns == 2000);
     lease.start_cpu_ns = 4000;
-    kova_fair_settle(NULL, &lease, 78000, 4200);
+    kova_fair_settle(NULL, &lease, 88000, 4200);
     CHECK(state.conservative_wall_samples == 1);
-    CHECK(state.stats[KOVA_CPU_CLEANUP].cpu_actual_ns == 12200);
+    CHECK(state.stats[KOVA_CPU_CLEANUP].cpu_actual_ns == 22200);
+    kova_credit_destroy(&g);
+}
+
+static void sustained_cleanup_floor(void) {
+    enum { workers = 32, rounds = 1000 };
+    kova_group_shared_t state;
+    kova_resource_group_t g = policy(NULL, UINT64_MAX, UINT64_MAX);
+    g.max_parallelism = workers;
+    CHECK(kova_credit_init(&g, &state, 0));
+    kova_run_lease_t wave[workers];
+    uint64_t now = 0;
+    for (unsigned i = 0; i < rounds; ++i) {
+        for (unsigned j = 0; j < workers; ++j) {
+            kova_cpu_lane_t lane = j < 2 ? KOVA_CPU_CLEANUP : KOVA_CPU_ORDINARY;
+            CHECK(kova_credit_reserve(&g, lane, KOVA_CPU_CLEANUP_NS, now, &wave[j]));
+            CHECK(wave[j].reserved_cpu_ns == KOVA_CPU_CLEANUP_NS);
+        }
+        now += KOVA_CPU_CLEANUP_NS;
+        for (unsigned j = 0; j < workers; ++j)
+            kova_credit_settle(&wave[j], now, KOVA_CPU_CLEANUP_NS);
+    }
+    CHECK(state.stats[KOVA_CPU_CLEANUP].cpu_actual_ns * 10000 >= now * workers * g.cleanup_bps);
+    CHECK(!state.cleanup.outstanding_ns && !state.cleanup.debt_ns);
     kova_credit_destroy(&g);
 }
 
 int main(void) {
+    sustained_cleanup_floor();
     cleanup_and_clock_quality();
     concurrent_burst();
     debt_and_refill();

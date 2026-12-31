@@ -31,7 +31,7 @@ struct kova_group_shared {
     kova_cpu_authority_t deadline;
     kova_credit_stats_t stats[3];
     uint64_t next_lease_id;
-    uint64_t cleanup_rate_ns;
+    uint64_t cleanup_rate_ns, cleanup_burst_ns;
     uint64_t live_tasks, cleanup_tasks, cleanup_slots;
     uint64_t conservative_wall_samples;
 };
