@@ -187,7 +187,9 @@ class ContractTests(MutantChecks):
 class BackendTests(unittest.TestCase):
     def test_live_backends(self):
         source, cases = vectors.program()
-        backends = ("llvm", "direct") if platform.machine().lower() in ("arm64", "aarch64") else ("llvm",)
+        arch = platform.machine().lower()
+        x64 = arch in ("amd64", "x86_64") and platform.system() in ("Linux", "Windows")
+        backends = ("llvm", "direct") if x64 or arch in ("arm64", "aarch64") else ("llvm",)
         for backend in backends:
             with self.subTest(backend=backend):
                 vectors.run(backend, source, cases)
