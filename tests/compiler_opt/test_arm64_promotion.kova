@@ -1399,14 +1399,16 @@ fn test_copy_for_bound_clobber_execution() -> Result[void, String] {
     let _ = pool.push_extra(CBPIR_XTAG_BLOCK)?
     let _ = pool.push_extra(1)?
     pool.insts.push(CbpirInst { opcode: CBPIR_OP_FOR, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: f_start, op1: 9, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
-    // 8: var acc, 9: return acc
+    // 8: var acc, 9: var start (2nd genuine ref so `start` promotes to callee-saved GPR),
+    // 10: add acc + start, 11: return acc + start
     pool.insts.push(CbpirInst { opcode: CBPIR_OP_VAR, flags: 0, result_id: 8, type_id: t_i64, op0: s_acc, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
-    pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 8, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_VAR, flags: 0, result_id: 9, type_id: t_i64, op0: s_start, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_ADD, flags: 0, result_id: 10, type_id: t_i64, op0: 8, op1: 9, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 10, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
 
-    // Reference `start` twice in entry so `start` itself is promoted to a callee-saved reg.
     let e_start = pool.push_extra(1)?
     let _ = pool.push_extra(7)?
-    let _ = pool.push_extra(9)?
+    let _ = pool.push_extra(11)?
     let b_start = pool.push_extra(6)?
     pool.blocks.push(CbpirBlock { insts_start: e_start, insts_len: 3, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
     pool.blocks.push(CbpirBlock { insts_start: b_start, insts_len: 1, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: 0 })
@@ -1419,6 +1421,23 @@ fn test_copy_for_bound_clobber_execution() -> Result[void, String] {
     let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false)?
     defer blob.drop()
     let addr = unsafe { builtin.lossy_to[i64](builtin.addr(blob.as_mut_ptr())) }
+    // Verify BEFORE execution that `start` IS genuinely promoted to a callee-saved GPR (x19..x28).
+    let check_unit = arm64_lower_to_unit(addr, blob.len(), DirectLowerOptions {
+        target: DirectTarget.MacOsArm64, source_name: "copy_for.kova",
+        emit_entry: false, export_only: false, shard_fns: None,
+    }) catch e { return Err(e.message()) }
+    let mut start_promoted = false
+    for li in 0..check_unit.debug_locals.len() {
+        let dl = check_unit.debug_locals.index_get(li)
+        if dl.name == "start" {
+            if let ObjDebugLoc.DwarfReg(r) = dl.resolved_loc() {
+                if r >= 19 && r <= 28 { start_promoted = true }
+            }
+        }
+    }
+    check_unit.destroy()
+    assert_msg(start_promoted, "param `start` must be promoted to x19..x28 to exercise callee-saved COPY path")
+
     let obj = direct_aarch64_lower_raw(addr, blob.len(), DirectLowerOptions {
         target: DirectTarget.MacOsArm64, source_name: "copy_for.kova",
         emit_entry: false, export_only: false, shard_fns: None,
@@ -1449,8 +1468,8 @@ fn test_copy_for_bound_clobber_execution() -> Result[void, String] {
         "}\n" +
         "int main(void) {\n" +
         "  int64_t r = copy_for_exec(5);\n" +
-        "  // 5+6+7+8+9 = 35\n" +
-        "  if (r != 35) { fprintf(stderr, \"FAIL r=%lld\\n\", (long long)r); return 1; }\n" +
+        "  // (5+6+7+8+9) + 5 = 40\n" +
+        "  if (r != 40) { fprintf(stderr, \"FAIL r=%lld\\n\", (long long)r); return 1; }\n" +
         "  return 0;\n" +
         "}\n"
     fs.write_atomic("driver.c", c_src) catch { return Err("write driver.c failed") }
@@ -1647,5 +1666,125 @@ fn test_ctz_single_call_reloc_regression() -> Result[void, String] {
         }
     }
     assert_eq(call_relocs, 1)
+    return Ok(void)
+}
+
+@test("unsnapshotted temp expr ADD(start, 0) as FOR start survives clobbering end call")
+fn test_temp_expr_for_start_clobber_execution() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+
+    let t_void = pool.intern_type("void", prim_type(CBPIR_TY_VOID))?
+    let t_i64 = pool.intern_type("i64", prim_type(CBPIR_TY_I64))?
+    let s_fn = pool.intern_sym("temp_for_exec")?
+    let s_get_end = pool.intern_sym("get_clobber_end_tmp")?
+    let s_start = pool.intern_sym("start")?
+    let s_acc = pool.intern_sym("acc")?
+    let s_i = pool.intern_sym("i")?
+    let c_0 = pool.intern_const_scalar(0, CBPIR_CONST_INT, t_i64)?
+
+    let p_start = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_start, type_id: t_i64, align: 0, flags: 0 })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_fn, link_sym: s_fn, export_sym: CBPIR_NONE, ret_type: t_i64,
+        params_start: p_start, params_len: 1, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: 0, pod_index: 0, effect_mask: 0,
+    })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_get_end, link_sym: s_get_end, export_sym: CBPIR_NONE, ret_type: t_i64,
+        params_start: 0, params_len: 0, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_EXTERN, pod_index: CBPIR_NONE, effect_mask: 0,
+    })
+
+    // 0: const 0, 1: let acc = 0, 2: var start, 3: add(start, 0) [caller-saved temp!], 4: call get_clobber_end_tmp()
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_CONST, flags: 0, result_id: 0, type_id: t_i64, op0: c_0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_LET, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: s_acc, op1: 0, op2: t_i64, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_VAR, flags: 0, result_id: 2, type_id: t_i64, op0: s_start, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_ADD, flags: 0, result_id: 3, type_id: t_i64, op0: 2, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_CALL, flags: 0, result_id: 4, type_id: t_i64, op0: 0, op1: 0, op2: 1, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    // 5: var i, 6: update acc += i
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_VAR, flags: 0, result_id: 5, type_id: t_i64, op0: s_i, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    let (us, ul) = add_tagged_pair(pool, CBPIR_XTAG_SYM, s_acc, CBPIR_NONE, CBPIR_XTAG_VALUE, 5, CBPIR_NONE)?
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_UPDATE, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: us, op1: ul, op2: 1, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    // 7: for i in add(start, 0)..get_clobber_end_tmp() { blk 1 }
+    let f_start = pool.push_extra(CBPIR_XTAG_BINDING)?
+    let _ = pool.push_extra(s_i)?
+    let _ = pool.push_extra(t_i64)?
+    let _ = pool.push_extra(CBPIR_XTAG_VALUE)?
+    let _ = pool.push_extra(3)?
+    let _ = pool.push_extra(CBPIR_XTAG_VALUE)?
+    let _ = pool.push_extra(4)?
+    let _ = pool.push_extra(CBPIR_XTAG_BLOCK)?
+    let _ = pool.push_extra(1)?
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_FOR, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: f_start, op1: 9, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    // 8: var acc, 9: return acc
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_VAR, flags: 0, result_id: 8, type_id: t_i64, op0: s_acc, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 8, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+
+    let e_start = pool.push_extra(1)?
+    let _ = pool.push_extra(7)?
+    let _ = pool.push_extra(9)?
+    let b_start = pool.push_extra(6)?
+    pool.blocks.push(CbpirBlock { insts_start: e_start, insts_len: 3, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+    pool.blocks.push(CbpirBlock { insts_start: b_start, insts_len: 1, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+    pool.pods.push(CbpirPod {
+        fn_id: 0, blocks_start: 0, blocks_len: 2, insts_start: 0, insts_len: builtin.truncate[u32](pool.insts.len()),
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE,
+        entry_block: 0, reserved: 0,
+    })
+
+    let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false)?
+    defer blob.drop()
+    let addr = unsafe { builtin.lossy_to[i64](builtin.addr(blob.as_mut_ptr())) }
+    let obj = direct_aarch64_lower_raw(addr, blob.len(), DirectLowerOptions {
+        target: DirectTarget.MacOsArm64, source_name: "temp_for.kova",
+        emit_entry: false, export_only: false, shard_fns: None,
+    }) catch e { return Err(e.message()) }
+    defer obj.drop()
+
+    let base_root = temp_dir()
+    let base_fs = OsFs.open(base_root) catch { return Err("failed to open temp root") }
+    defer base_fs.destroy()
+    let sub = base_fs.temp_dir() catch { return Err("failed to create temp dir") }
+    defer { let _ = base_fs.remove_all(sub) }
+    let dir = base_root + "/" + sub
+    let fs = OsFs.open(dir) catch { return Err("failed to open temp dir") }
+    defer fs.destroy()
+    let mut obj_bytes = Bytes.with_capacity(obj.len())
+    defer obj_bytes.drop()
+    for i in 0..obj.len() { obj_bytes.push_byte(obj.at(i) ?? 0) catch { return Err("push_byte failed") } }
+    fs.write_bytes_atomic("temp_for.o", mut obj_bytes) catch { return Err("write temp_for.o failed") }
+    let c_src =
+        "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n" +
+        "extern int64_t temp_for_exec(int64_t start);\n" +
+        "void keel_trap_with_kind(int64_t k, const char *m) { fprintf(stderr, \"TRAP %lld: %s\\n\", (long long)k, m ? m : \"\"); exit(99); }\n" +
+        "int64_t get_clobber_end_tmp(void) {\n" +
+        "  __asm__ volatile(\n" +
+        "    \"mov x9, #0xaaaa\\n mov x10, #0xbbbb\\n mov x11, #0xcccc\\n mov x12, #0xdddd\\n mov x13, #0xeeee\\n\"\n" +
+        "    ::: \"x9\",\"x10\",\"x11\",\"x12\",\"x13\");\n" +
+        "  return 10;\n" +
+        "}\n" +
+        "int main(void) {\n" +
+        "  int64_t r = temp_for_exec(5);\n" +
+        "  // 5+6+7+8+9 = 35\n" +
+        "  if (r != 35) { fprintf(stderr, \"FAIL r=%lld\\n\", (long long)r); return 1; }\n" +
+        "  return 0;\n" +
+        "}\n"
+    fs.write_atomic("driver.c", c_src) catch { return Err("write driver.c failed") }
+    let mut cc_args = Vec[String].new(); defer cc_args.drop()
+    cc_args.push("-arch"); cc_args.push("arm64")
+    cc_args.push(dir + "/driver.c"); cc_args.push(dir + "/temp_for.o")
+    cc_args.push("-o"); cc_args.push(dir + "/driver")
+    let cc = (Cmd.new("clang") catch { return Err("clang missing") })
+        .args(cc_args).max_output_bytes(65536).timeout(Duration.from_ms(15000))
+        .output() catch { return Err("clang failed") }
+    let cc_code = cc.exit_code; cc.drop()
+    if cc_code != 0 { return Err("clang link failed: exit=" + fmt_i64(cc_code)) }
+    let mut run_args = Vec[String].new(); defer run_args.drop()
+    let run = (Cmd.new(dir + "/driver") catch { return Err("driver missing") })
+        .args(run_args).max_output_bytes(65536).timeout(Duration.from_ms(10000))
+        .output() catch { return Err("run failed") }
+    let run_code = run.exit_code; run.drop()
+    if run_code != 0 { return Err("temp_for_exec failed: exit=" + fmt_i64(run_code)) }
     return Ok(void)
 }
