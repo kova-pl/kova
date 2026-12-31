@@ -16,7 +16,7 @@ set_property(GLOBAL PROPERTY JOB_POOLS "${_kova_job_pools}")
 if(TARGET kova AND NOT _keel_compiler_only AND NOT CMAKE_CROSSCOMPILING)
     set(kpgo_export_obj "${CMAKE_CURRENT_BINARY_DIR}/kpgo_export${CMAKE_C_OUTPUT_EXTENSION}")
     add_custom_command(OUTPUT "${kpgo_export_obj}"
-        COMMAND ${_keel_stage1_bootstrap_env} "${_keel_stage1_exe}" build
+        COMMAND ${_keel_stage1_bootstrap_env} "KOVA_NO_CACHE=1" "${_keel_stage1_exe}" build
             compiler/pgo/kpgo_export.kova --emit-obj --export-only --release -o "${kpgo_export_obj}"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         DEPENDS "${_keel_stage1_exe}" compiler/pgo/kpgo_export.kova compiler/pgo/kpgo_codec.kova
@@ -53,7 +53,7 @@ if(TARGET kova_rt_core AND _keel_runtime_compiler AND NOT _keel_compiler_only)
         list(TRANSFORM _facts_target REPLACE "-apple-macosx" "-macos-macosx")
     endif()
     add_custom_command(OUTPUT "${_facts_object}"
-        COMMAND ${_keel_stage1_bootstrap_env} "${_keel_runtime_compiler}" build "${_facts_root}"
+        COMMAND ${_keel_stage1_bootstrap_env} "KOVA_NO_CACHE=1" "${_keel_runtime_compiler}" build "${_facts_root}"
             --emit-obj --export-only --shared --release ${_facts_target} -o "${_facts_object}"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         DEPENDS "${_keel_runtime_compiler}" "${_facts_root}" runtime/coro/execution_facts.kova
