@@ -912,23 +912,20 @@ impl ContractManager for PooledGenMgr {
     }
 
     fn read_borrow(self, h: ManagedHandle, f: @no_suspend fn(i64) -> i64) -> Result[i64, ContractErr] {
-        let raw_val = self.pool.with_ref[i64](h.pool_handle, |slot: PooledSlot| -> i64 {
+        let raw_val = self.pool.with_ref[Result[i64, ContractErr]](h.pool_handle, |slot: PooledSlot| -> Result[i64, ContractErr] {
             match slot {
-                PooledSlot.Owned(res) => res.value,
-                PooledSlot.Leased(shared) => read_shared_resource(shared) catch { -999999 },
-                PooledSlot.Empty => -999999,
+                PooledSlot.Owned(res) => Ok(res.value),
+                PooledSlot.Leased(shared) => read_shared_resource(shared),
+                PooledSlot.Empty => Err(ContractErr.Closed),
             }
         }) catch err {
             return Err(map_pool_err(err))
         }
-        if raw_val == -999999 {
-            return Err(ContractErr.Closed)
-        }
-        return Ok(f(raw_val))
+        return Ok(f(raw_val?))
     }
 
     fn write_borrow(mut self, h: ManagedHandle, f: @no_suspend fn(mut i64) -> i64) -> Result[i64, ContractErr] {
-        let out = self.pool.with_mut[i64](h.pool_handle, |mut slot: PooledSlot| -> i64 {
+        let out = self.pool.with_mut[Result[i64, ContractErr]](h.pool_handle, |mut slot: PooledSlot| -> Result[i64, ContractErr] {
             let mut is_owned = false
             let mut cur_val: i64 = 0
             match slot {
@@ -937,21 +934,18 @@ impl ContractManager for PooledGenMgr {
                     cur_val = res.value
                 },
                 PooledSlot.Leased(shared) => {
-                    return update_shared_resource(shared, f) catch { -999999 }
+                    return update_shared_resource(shared, f)
                 },
-                PooledSlot.Empty => { return -999999 },
+                PooledSlot.Empty => { return Err(ContractErr.Closed) },
             }
             assert(is_owned)
             let r = f(mut cur_val)
             set_pooled_owned_value(mut slot, cur_val)
-            return r
+            return Ok(r)
         }) catch err {
             return Err(map_pool_err(err))
         }
-        if out == -999999 {
-            return Err(ContractErr.Closed)
-        }
-        return Ok(out)
+        return out
     }
 
     @no_suspend
@@ -1200,6 +1194,10 @@ fn run_mode_a_short_borrow[M: ContractManager](
             assert_eq(mgr.read_borrow(h, |v: i64| -> i64 { v }) catch { -1 }, 42)
             assert_eq(fallible_short_borrow_update(mut mgr, h, false, false) catch { -1 }, 52)
             assert_eq(mgr.read_borrow(h, |v: i64| -> i64 { v }) catch { -1 }, 52)
+            // The former pooled error sentinel is a valid payload and callback result.
+            let written = mgr.write_borrow(h, |mut v: i64| -> i64 { v = -999999; return v })
+            assert_eq(written catch { 0 }, -999999)
+            assert_eq(mgr.read_borrow(h, |v: i64| -> i64 { v }) catch { 0 }, -999999)
             assert_eq(tracker.dropped_count(), 0)
             assert_eq(probe.drop_count(), 0)
         }
@@ -1525,6 +1523,20 @@ fn run_mode_c_lease_hold[M: ContractManager](
             let lb = la.clone_lease()
             let wk = la.weak_observer()
             assert_eq(la.strong_count(), 3)
+
+            // Hold the same resource lock through a lease to force contention.
+            // The synchronous callback cannot outlive or concurrently access mgr.
+            let mgr_addr = unsafe { builtin.addr(builtin.stack_addr(mgr)) }
+            let locked = la.handle.try_with_lock[bool](|mut res: TrackedResource| -> bool {
+                let m = unsafe { ptr.from_addr[*mut M](mgr_addr) }
+                let read = unsafe { (*m).read_borrow(h, |v: i64| -> i64 { v }) }
+                let write = unsafe { (*m).write_borrow(h, |mut v: i64| -> i64 { v += 1; return v }) }
+                assert(match read { Err(ContractErr.BorrowConflict) => true, _ => false })
+                assert(match write { Err(ContractErr.BorrowConflict) => true, _ => false })
+                return true
+            }) catch { false }
+            assert(locked)
+            assert_eq(mgr.read_borrow(h, |v: i64| -> i64 { v }) catch { -1 }, 500)
 
             // Retire from manager: entry count drops to 0, handle is stale,
             // BUT payload AND pooled slot MUST STAY ALIVE!
