@@ -42,16 +42,24 @@ class Slice(unittest.TestCase):
         src = (ROOT / "tests/pgo/use.kova").read_text()
         self.assertIn("x ^ 7", src)
 
-        def digest(text, n):
+        def digest(text, n, *flags):
             (self.work / "input.kova").write_text(text)
-            self.invoke(KOVA, "build", "input.kova", "--emit-cbpir", "input.pir", "-o", "app", cgus=n)
+            self.invoke(KOVA, "build", "input.kova", *flags, "--emit-cbpir", "input.pir", "-o", "app", cgus=n)
             return self.invoke(exe)
 
         reference = digest(src, 1)
         self.assertEqual(len(reference), 64)
+        self.assertEqual(digest(src, 1, "--release-symbols=none"),
+                         digest(src, 1, "--release-symbols=line-tables"))
         for n in (2, 8, 32):
             self.assertEqual(reference, digest("// shifted debug spans\n\n" + src, n))
         self.assertNotEqual(reference, digest(src.replace("x ^ 7", "x ^ 8"), 1))
+
+        concat = src.replace("fn main() {", 'fn join(x: String) -> String { return x + "right" }\n'
+                             'fn main() { println(join("left"))')
+        self.assertNotEqual(digest(concat, 1), digest(concat.replace('"right"', '"other"'), 1))
+        nested = concat.replace('x + "right"', 'x + (x + "right")')
+        self.assertNotEqual(digest(nested, 1), digest(nested.replace('"right"', '"other"'), 1))
 
 
 if __name__ == "__main__":
