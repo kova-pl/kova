@@ -560,13 +560,6 @@ fn limit_unretire(address: i64) -> void {
     unsafe { keel_sync_resource_unlock(gate) }
 }
 
-fn limit_users(address: i64) -> i64 {
-    let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](address)) }
-    let users = limit_state(address).users
-    unsafe { keel_sync_resource_unlock(gate) }
-    return users
-}
-
 // Concurrency-capped TaskManager. Each admitted task owns one slot until its
 // entry returns, independently of when the caller joins the manager.
 @unique
@@ -653,8 +646,15 @@ fn limit_retire_inner(inner: TaskMgr, state: i64) -> void {
     if !limit_retire(state) { return }
     inner.destroy()
     if unsafe { keel_vthread_is_retired(manager) } {
-        while limit_users(state) != 0 {}
-        __free_state(state)
+        let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](state)) }
+        let mut s = limit_state(state)
+        s.free_on_zero = true
+        let should_free = s.users == 0
+        limit_store(state, s)
+        unsafe { keel_sync_resource_unlock(gate) }
+        if should_free {
+            __free_state(state)
+        }
         return
     }
     limit_unretire(state)

@@ -163,3 +163,131 @@ fn main() -> i64 {
     source.write_text(text)
     rc, report = compile_program(source, "run")
     assert rc == 0, report
+
+
+def test_inline_trap_restores_worker_tls(tmp_path):
+    source = tmp_path / "main.kova"
+    pool = (ROOT / "std/task/native.kova").read_text()
+    pool = pool.replace("package std.task.native", "package local_pool")
+    marker = "if !keel_os_bounded_worker_start("
+    assert pool.count(marker) == 1
+    pool = pool.replace(marker, "if shared == -1 || !keel_os_bounded_worker_start(")
+    (tmp_path / "local_pool.kova").write_text(pool)
+    source.write_text(r"""
+import local_pool.{WorkerScope, native_workers, work_next}
+import std.err.{isolate}
+import std.alloc.{Layout, SystemAllocator}
+import rt.atomic.{atomic_fetch_add_u64}
+
+extern "C" fn kova_core_os_thread_id() -> u64
+
+fn main() -> i64 {
+    let run = native_workers()
+    let trap_entry: extern "C" fn(*mut void) -> void = |_arg: *mut void| {
+        assert_msg(false, "boom")
+    }
+    let caught = isolate[void](|| {
+        let _ = unsafe { run(2, 2, -1, trap_entry) }
+    })
+    assert(caught.is_err())
+
+    let mut allocator = SystemAllocator.new()
+    let layout = Layout { size: 16, align: 8 }
+    let state = allocator.alloc(layout) catch { return 1 }
+    defer allocator.free(state, layout)
+    let caller = builtin.lossy_to[i64](unsafe { kova_core_os_thread_id() })
+    unsafe {
+        ptr_store[i64](state, 0, caller)
+        ptr_store[i64](state + 8, 0, 0)
+    }
+    let verify_entry: extern "C" fn(*mut void) -> void = |arg: *mut void| {
+        let scope = unsafe { ptr_load[WorkerScope](builtin.lossy_to[i64](builtin.addr(arg)), 0) }
+        let here = builtin.lossy_to[i64](unsafe { kova_core_os_thread_id() })
+        let expected_caller = unsafe { ptr_load[i64](scope.context, 0) }
+        assert(here != expected_caller)
+        let _ = atomic_fetch_add_u64(builtin.lossy_to[usize](scope.context + 8), 1)
+        let next = work_next()
+        while unsafe { next(scope.queue) } >= 0 {}
+    }
+    assert(unsafe { run(2, 2, state, verify_entry) })
+    assert_eq(unsafe { ptr_load[i64](state + 8, 0) }, 2)
+    return 0
+}
+""")
+    rc, report = compile_program(source, "run")
+    assert rc == 0, report
+
+
+@pytest.mark.parametrize("extra_args", [[], ["--opt=2"], ["--release"], ["--sanitize=mem"]])
+def test_inline_trap_joins_started_workers_before_free(tmp_path, extra_args):
+    source = tmp_path / "main.kova"
+    pool = (ROOT / "std/task/native.kova").read_text()
+    pool = pool.replace("package std.task.native", "package local_pool")
+    marker = "if !keel_os_bounded_worker_start("
+    assert pool.count(marker) == 1
+    pool = pool.replace(marker, "if !probe_start(")
+    pool += """
+@io
+fn probe_start(thread: *mut usize, entry: extern "C" fn(*mut void) -> void, arg: *mut void) -> bool {
+    let scope = unsafe { ptr_load[WorkerScope](builtin.lossy_to[i64](builtin.addr(arg)), 0) }
+    if scope.index == 1 { return false }
+    return unsafe { keel_os_bounded_worker_start(thread, entry, arg) }
+}
+"""
+    assert pool.count("probe_start(") == 2
+    (tmp_path / "local_pool.kova").write_text(pool)
+    source.write_text(r"""
+import local_pool.{WorkerScope, native_workers, work_next}
+import std.err.{isolate}
+import std.alloc.{Layout, SystemAllocator}
+import rt.atomic.{MemoryOrder, atomic_load_u64, atomic_store_u64}
+import std.task.{monotonic_now_ns}
+
+fn main() -> i64 {
+    let mut allocator = SystemAllocator.new()
+    let layout = Layout { size: 24, align: 8 }
+    let state = allocator.alloc(layout) catch { return 1 }
+    defer allocator.free(state, layout)
+    unsafe {
+        ptr_store[i64](state, 0, 0)
+        ptr_store[i64](state + 8, 0, 0)
+        ptr_store[i64](state + 16, 0, 0)
+    }
+    let entry: extern "C" fn(*mut void) -> void = |arg: *mut void| {
+        let scope = unsafe { ptr_load[WorkerScope](builtin.lossy_to[i64](builtin.addr(arg)), 0) }
+        let next = work_next()
+        if scope.index == 0 {
+            atomic_store_u64(builtin.lossy_to[usize](scope.context), 1, MemoryOrder.Release)
+            let mut ticks: i64 = 0
+            while true {
+                let ticket = unsafe { next(scope.queue) }
+                if ticket < 0 { break }
+                ticks += 1
+            }
+            // Deterministic post-cancel work much longer than isolate unwind so an
+            // unjoined worker reliably misses the caller's post-isolate assertion.
+            let delay_start = monotonic_now_ns()
+            while monotonic_now_ns() - delay_start < 50000000 {}
+            atomic_store_u64(builtin.lossy_to[usize](scope.context + 8), builtin.lossy_to[u64](ticks), MemoryOrder.Release)
+            atomic_store_u64(builtin.lossy_to[usize](scope.context + 16), 1, MemoryOrder.Release)
+            return
+        }
+        if scope.index == 1 {
+            while atomic_load_u64(builtin.lossy_to[usize](scope.context), MemoryOrder.Acquire) == 0 {}
+            assert_msg(false, "boom")
+        }
+        while unsafe { next(scope.queue) } >= 0 {}
+    }
+    let run = native_workers()
+    let caught = isolate[void](|| {
+        let _ = unsafe { run(100000, 4, state, entry) }
+    })
+    assert(caught.is_err())
+    assert_eq(atomic_load_u64(builtin.lossy_to[usize](state), MemoryOrder.Acquire), 1)
+    assert_eq(atomic_load_u64(builtin.lossy_to[usize](state + 16), MemoryOrder.Acquire), 1)
+    return 0
+}
+""")
+    result = subprocess.run([KOVA, "run", source, *extra_args], cwd=source.parent,
+                            capture_output=True, text=True, timeout=180)
+    assert result.returncode == 0, result.stderr + result.stdout

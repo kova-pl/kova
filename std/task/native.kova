@@ -4,11 +4,18 @@
 package std.task.native
 
 import std.alloc.{AllocErr, Layout, SystemAllocator}
+import std.err.{isolate}
 import rt.atomic.{MemoryOrder, atomic_store_u64, atomic_fetch_add_u64}
 
 extern "C" fn keel_os_bounded_worker_start(thread: *mut usize, entry: extern "C" fn(*mut void) -> void, arg: *mut void) -> bool
 extern "C" fn keel_os_worker_inline(entry: extern "C" fn(*mut void) -> void, arg: *mut void)
 extern "C" fn keel_os_thread_join(thread: usize)
+
+struct InlineWorkerCtx {
+    entry: extern "C" fn(*mut void) -> void,
+    arg: *mut void,
+    trapped: bool,
+}
 
 // The entry may copy these fields, but must not retain any addresses after
 // returning. Each index is private to one worker, context is shared.
@@ -84,11 +91,25 @@ pub fn native_workers() -> extern "C" fn(i64, i64, i64, extern "C" fn(*mut void)
         let queue = work_queue(count)
         if queue == 0 { return false }
         let destroy = work_destroy()
-        defer { unsafe { destroy(queue) } }
         let mut allocator = SystemAllocator.new()
         let layout = Layout { size: stride * workers, align: 8 }
-        let batch = allocator.alloc(layout) catch { return false }
-        defer allocator.free(batch, layout)
+        let batch = allocator.alloc(layout) catch {
+            unsafe { destroy(queue) }
+            return false
+        }
+        let mut started: i64 = 0
+        let inline_trampoline: extern "C" fn(*mut void) -> void = |raw: *mut void| {
+            unsafe {
+                let ctx = ptr.from_addr[*mut InlineWorkerCtx](builtin.addr(raw))
+                let cb = (*ctx).entry
+                let cb_arg = (*ctx).arg
+                let result = isolate[void](|| { unsafe { cb(cb_arg) } })
+                if result.is_err() {
+                    (*ctx).trapped = true
+                }
+            }
+        }
+        let mut trapped = false
         for i in 0..workers {
             let address = batch + i * stride
             let handle = address + builtin.size_of[WorkerScope]()
@@ -97,14 +118,32 @@ pub fn native_workers() -> extern "C" fn(i64, i64, i64, extern "C" fn(*mut void)
                 let arg = ptr.from_addr[*mut void](builtin.lossy_to[usize](address))
                 if !keel_os_bounded_worker_start(ptr.from_addr[*mut usize](builtin.lossy_to[usize](handle)), entry, arg) {
                     ptr_store[usize](handle, 0, 0)
-                    keel_os_worker_inline(entry, arg)
+                    started = i + 1
+                    let mut inline_ctx = InlineWorkerCtx { entry: entry, arg: arg, trapped: false }
+                    let ctx_ptr = ptr.from_addr[*mut void](builtin.addr(builtin.stack_addr(inline_ctx)))
+                    keel_os_worker_inline(inline_trampoline, ctx_ptr)
+                    if inline_ctx.trapped {
+                        trapped = true
+                        let cancel = work_cancel()
+                        cancel(queue)
+                        break
+                    }
+                } else {
+                    started = i + 1
                 }
             }
         }
-        for i in 0..workers {
+        // Join all started workers and release batch/queue explicitly before
+        // trapping: assert_msg unwinds via isolate without running defers.
+        for i in 0..started {
             let handle = batch + i * stride + builtin.size_of[WorkerScope]()
             let thread = unsafe { ptr_load[usize](handle, 0) }
             if thread != 0 { unsafe { keel_os_thread_join(thread) } }
+        }
+        allocator.free(batch, layout)
+        unsafe { destroy(queue) }
+        if trapped {
+            assert_msg(false, "native worker callback trapped")
         }
         return true
     }
