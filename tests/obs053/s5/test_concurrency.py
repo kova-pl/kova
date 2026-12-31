@@ -376,6 +376,26 @@ class ConcurrentDaemon(wire.ObsdMtlsTests):
             self.assertEqual(targets.calls.count((name, 7)), 64)
             self.assertGreater(targets.calls.count((name, 1)), 1)
 
+    def test_s5_legacy_generation(self):
+        target = self.start_target(self.work, "w00.sock", 17)
+        self.port = self.start_daemon(self.work / "legacy")
+        with Targets(self.uds, 1) as targets:
+            leaf = self.uds / target.path.name
+            before = leaf.stat()
+
+            def change_metadata(frame, reply):
+                if len(targets.calls) == 2:
+                    # Same legacy manifest, inode, owner and final mode.
+                    leaf.chmod(0o400)
+                    leaf.chmod(0o600)
+                return reply
+
+            targets.respond = change_metadata
+            self.open_probe(self.port, target, "legacy", status="unavailable")
+            self.assertEqual(before.st_ino, leaf.stat().st_ino)
+            self.assertNotEqual(before.st_ctime_ns, leaf.stat().st_ctime_ns)
+            self.assertEqual(targets.calls, [(target.path.name, 1)] * 2)
+
     def test_s5_generation(self):
         target = self.start_target(self.work, "w00.sock", 17)
         audit = self.work / "generation"

@@ -4,32 +4,49 @@ import obs_session_pool
 import obs_client
 import obs_server
 import obs_protocol.{ObsStubFrameHeader, obs_manifest_identity}
+import rt.fs.beneath.{keel_pal_fs_info_at}
 import std.bytes.{Bytes}
 import std.mem.{__alloc_state, __free_state}
-import std.text.{byte_len, byte_at}
+import std.text.{byte_len, byte_at, byte_address}
 
 pub struct TargetGeneration {
     pub directory_device: u64, pub directory_inode: u64,
-    pub socket_device: u64, pub socket_inode: u64, pub owner: u32,
+    pub socket_device: u64, pub socket_inode: u64, pub socket_changed: i64, pub owner: u32,
     pub mode: u32, pub wire_version: u16,
     pub process_incarnation: u64, pub manifest_generation: u64, pub build_id: [32]u8,
 }
 fn obsd_socket_key(directory: ObsdDirectory, name: String) -> Option[TargetGeneration] {
     let Some(move socket) = obsd_socket_identity(directory, name) else { return None }
+    let fd = unsafe { keel_rt_host_dir_fd(directory.handle) }
+    let info = unsafe { keel_pal_fs_info_at(builtin.to[i64](fd), builtin.lossy_to[usize](byte_address(name))) }
+    if info.kind < 0 || info.inode != obs_read_le(socket.as_slice(), 8, 8) { return None }
     // The native identify ABI accepts only private 0600 sockets.
     return Some(TargetGeneration { directory_device: directory.identity.device, directory_inode: directory.identity.inode,
         socket_device: obs_read_le(socket.as_slice(), 0, 8), socket_inode: obs_read_le(socket.as_slice(), 8, 8),
-        owner: builtin.truncate[u32](obs_read_le(socket.as_slice(), 16, 8)), mode: 0x180, wire_version: 1,
+        socket_changed: info.changed, owner: builtin.truncate[u32](obs_read_le(socket.as_slice(), 16, 8)), mode: 0x180, wire_version: 1,
         process_incarnation: 0, manifest_generation: 0, build_id: [0; 32] })
 }
 fn obsd_same_socket(a: TargetGeneration, b: TargetGeneration) -> bool {
-    return a.socket_device == b.socket_device && a.socket_inode == b.socket_inode && a.owner == b.owner &&
+    return a.socket_device == b.socket_device && a.socket_inode == b.socket_inode &&
+        a.socket_changed == b.socket_changed && a.owner == b.owner &&
         a.directory_device == b.directory_device && a.directory_inode == b.directory_inode &&
         a.mode == b.mode && a.wire_version == b.wire_version
 }
 fn obsd_same_generation(a: TargetGeneration, b: TargetGeneration) -> bool {
+    if a.process_incarnation == 0 || a.manifest_generation == 0 { return false }
     if !obsd_same_socket(a, b) || a.process_incarnation != b.process_incarnation ||
         a.manifest_generation != b.manifest_generation { return false }
+    for i in 0..32 { if a.build_id[i] != b.build_id[i] { return false } }
+    return true
+}
+
+// Legacy v1 exposes no process generation. Allow a mutation only on a
+// freshly revalidated, pinned socket with independent inode and change-time
+// evidence. Never fall back on a missing or downgraded KID1 trailer.
+fn obsd_mutation_continuity(a: TargetGeneration, b: TargetGeneration) -> bool {
+    if a.process_incarnation != 0 || b.process_incarnation != 0 ||
+        a.manifest_generation != 0 || b.manifest_generation != 0 { return obsd_same_generation(a, b) }
+    if a.directory_inode == 0 || a.socket_inode == 0 || a.socket_changed <= 0 || !obsd_same_socket(a, b) { return false }
     for i in 0..32 { if a.build_id[i] != b.build_id[i] { return false } }
     return true
 }

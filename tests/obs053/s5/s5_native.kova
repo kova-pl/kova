@@ -2,11 +2,28 @@ package kova_stage1
 
 import obsd_main
 import obs_session_pool
+import obs_manifest_cache
+import obs_protocol.{obs_manifest_identity}
 import obs_audit
 import obs_audit_queue
 import runtime_abi
 import rt.sys.mod.{HostOsKind}
 import std.mem.{ArenaMgr, ByteSize}
+
+fn check_generation() {
+    let data: [256]u8 = [0; 256]
+    let Some(identity) = obs_manifest_identity(data[0..256]) else { assert_msg(false, "legacy manifest"); return }
+    let legacy = TargetGeneration { directory_device: 1, directory_inode: 2, socket_device: 1, socket_inode: 3,
+        socket_changed: 0, owner: 4, mode: 384, wire_version: 1, process_incarnation: identity.incarnation,
+        manifest_generation: identity.generation, build_id: [0; 32] }
+    assert_msg(!obsd_same_generation(legacy, legacy), "absent generations are not evidence")
+    assert_msg(!obsd_mutation_continuity(legacy, legacy), "no independent evidence")
+    let mut extended = legacy
+    extended.process_incarnation = 10
+    extended.manifest_generation = 2
+    assert_msg(obsd_same_generation(extended, extended), "known generation")
+    assert_msg(!obsd_mutation_continuity(extended, legacy), "no identity downgrade")
+}
 
 fn check_tokens() {
     let mut limits = obsd_pool_defaults()
@@ -84,6 +101,6 @@ fn check_audit() {
 
 fn main() -> i64 {
     let arena = ArenaMgr.create(ByteSize.b(16777216)); defer arena.destroy()
-    with (mem: arena) { check_tokens(); check_audit() }
+    with (mem: arena) { check_tokens(); check_generation(); check_audit() }
     return 0
 }
