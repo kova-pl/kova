@@ -146,13 +146,7 @@ impl Bytes {
 
     pub fn try_with_capacity(capacity: i64) -> Result[Bytes, BytesErr] {
         if capacity < 0 { return Err(BytesErr.InvalidCapacity) }
-        let mgr = scoped_arena_header()
-        let mut out = if mgr == 0 {
-            Bytes.new()
-        } else {
-            if mgr == -1 { return Err(BytesErr.OutOfMemory) }
-            Bytes { data: mgr, count: 0, tagged: CUSTOM_MEM_BIT }
-        }
+        let mut out = Bytes.new()
         out.grow(capacity) catch kind { return Err(kind) }
         return Ok(out)
     }
@@ -276,6 +270,17 @@ impl Bytes {
     /// `__assume_init_set_len(count)`.
     @internal
     pub fn __as_uninit_mut_ptr(mut self) -> *mut u8 {
+        let address = if self.capacity() == 0 { 0 } else { self.data }
+        return unsafe { ptr.from_addr[*mut u8](builtin.lossy_to[usize](address)) }
+    }
+
+    /// Initialize `[0..end)` without zeroing spare capacity beyond `end`, and
+    /// return the raw data pointer for bounded writes into `[0..end)`. Use this
+    /// for generic `Reader` implementations that may read `dst` before writing.
+    @internal
+    pub fn __prepare_init_mut_ptr(mut self, end: i64) -> *mut u8 {
+        assert_msg(end >= 0 && end <= self.capacity(), "Bytes init range exceeds capacity")
+        self.initialize_to(end)
         let address = if self.capacity() == 0 { 0 } else { self.data }
         return unsafe { ptr.from_addr[*mut u8](builtin.lossy_to[usize](address)) }
     }
@@ -562,11 +567,10 @@ impl Drop for Bytes {
 impl PartialEq for Bytes {
     @no_suspend
     pub fn eq(self, other: Bytes) -> bool {
-        for i in 0..self.len() {
-            if i == other.len() { return false }
-            if !self.as_slice()[i].eq(other.as_slice()[i]) { return false }
-        }
-        return self.len().eq(other.len())
+        let n = self.count
+        if n != other.count { return false }
+        if n == 0 || self.data == other.data { return true }
+        return unsafe { memcmp(self.data, other.data, bytes_native(n)) } == 0
     }
 }
 
@@ -575,23 +579,23 @@ impl Eq for Bytes {}
 impl PartialOrd for Bytes {
     @no_suspend
     pub fn partial_cmp(self, other: Bytes) -> Option[Ordering] {
-        for i in 0..self.len() {
-            if i == other.len() { return Some(Ordering.Greater) }
-            let Some(c) = self.as_slice()[i].partial_cmp(other.as_slice()[i]) else { return None }
-            if !c.is_eq() { return Some(c) }
-        }
-        return self.len().partial_cmp(other.len())
+        return Some(self.cmp(other))
     }
 }
 
 impl Ord for Bytes {
     @no_suspend
     pub fn cmp(self, other: Bytes) -> Ordering {
-        for i in 0..self.len() {
-            if i == other.len() { return Ordering.Greater }
-            let c = self.as_slice()[i].cmp(other.as_slice()[i])
-            if !c.is_eq() { return c }
+        let la = self.count
+        let lb = other.count
+        let min_len = if la < lb { la } else { lb }
+        if min_len > 0 && self.data != other.data {
+            let diff = unsafe { memcmp(self.data, other.data, bytes_native(min_len)) }
+            if diff < 0 { return Ordering.Less }
+            if diff > 0 { return Ordering.Greater }
         }
-        return self.len().cmp(other.len())
+        if la < lb { return Ordering.Less }
+        if la > lb { return Ordering.Greater }
+        return Ordering.Equal
     }
 }

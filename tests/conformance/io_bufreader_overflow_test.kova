@@ -681,7 +681,7 @@ fn read_10mib_64kib_regression(stats: []mut i64, total_bytes: i64, buf_cap: i64)
     assert_eq(out.at(total_bytes - 1) ?? 0, builtin.lossy_to[u8](65 + ((total_bytes - 1) & 31)))
 }
 
-@test("BufReader keeps buffer live across suspending refill and preserves empty-buffer direct read forwarding")
+@test("BufReader keeps buffer live across suspending refill, buffers small reads, and forwards large reads")
 fn test_refill_suspending_and_direct_forward() -> void {
     let inner = SuspendingRefillReader { done: false }
     let mut reader = BufReader[SuspendingRefillReader].new(inner, 8192)
@@ -693,28 +693,70 @@ fn test_refill_suspending_and_direct_forward() -> void {
     }
     assert_msg((line ?? "") == "hi!", "unexpected suspending refill line")
 
-    // Empty-buffer Reader.read forwards directly with caller dst length (not BufReader capacity).
+    // Small read (17 < 65536) on an empty buffer refills internal buffer first.
+    let small_stats: []mut i64 = [0, 0, 0, 0, -1, 0]
+    let small_inner = PatternRecordingReader {
+        remaining: 100,
+        max_chunk: 0,
+        offset: 0,
+        stats: small_stats,
+    }
+    let mut small_reader = BufReader[PatternRecordingReader].new(small_inner, 65536)
+
+    let mut small_dst = Bytes.with_capacity(17)
+    defer small_dst.drop()
+    small_dst.set_len(17)
+    let n_small = small_reader.read(small_dst.as_mut_slice()) catch {
+        small_reader.drop()
+        assert_msg(false, "small buffered read failed")
+        return
+    }
+    assert_eq(builtin.lossy_to[i64](n_small), 17)
+    small_reader.drop()
+    assert_eq(small_stats[0], 1)
+    assert_eq(small_stats[3], 65536)
+
+    // Large read (70000 >= 65536) on an empty buffer forwards directly with caller dst length.
     let direct_stats: []mut i64 = [0, 0, 0, 0, -1, 0]
     let direct_inner = PatternRecordingReader {
-        remaining: 100,
+        remaining: 80000,
         max_chunk: 0,
         offset: 0,
         stats: direct_stats,
     }
     let mut direct_reader = BufReader[PatternRecordingReader].new(direct_inner, 65536)
 
-    let mut dst_buf = Bytes.with_capacity(17)
-    defer dst_buf.drop()
-    dst_buf.set_len(17)
-    let n = direct_reader.read(dst_buf.as_mut_slice()) catch {
+    let mut large_dst = Bytes.with_capacity(70000)
+    defer large_dst.drop()
+    large_dst.set_len(70000)
+    let n_large = direct_reader.read(large_dst.as_mut_slice()) catch {
         direct_reader.drop()
         assert_msg(false, "direct forward read failed")
         return
     }
-    assert_eq(builtin.lossy_to[i64](n), 17)
+    assert_eq(builtin.lossy_to[i64](n_large), 70000)
     direct_reader.drop()
     assert_eq(direct_stats[0], 1)
-    assert_eq(direct_stats[3], 17)
+    assert_eq(direct_stats[3], 70000)
+
+    // Small read (2 < 8192) via suspending reader must compile cleanly (no E0912)
+    // and refill the internal buffer before copying into caller dst.
+    let mut susp_reader = BufReader[SuspendingRefillReader].new(SuspendingRefillReader { done: false }, 8192)
+    defer susp_reader.drop()
+    let tiny: []mut u8 = [0, 0]
+    let n_tiny = susp_reader.read(tiny) catch {
+        assert_msg(false, "suspending small read failed")
+        return
+    }
+    assert_eq(builtin.lossy_to[i64](n_tiny), 2)
+    assert(tiny[0] == 104 && tiny[1] == 105) // "hi"
+    let rem_tiny: []mut u8 = [0, 0]
+    let n_rem = susp_reader.read(rem_tiny) catch {
+        assert_msg(false, "suspending buffered read failed")
+        return
+    }
+    assert_eq(builtin.lossy_to[i64](n_rem), 2)
+    assert(rem_tiny[0] == 33 && rem_tiny[1] == 10) // "!\n"
 }
 
 fn assert_read_all_ok(move res: Result[Bytes, IoErr], expected: String) -> void {
