@@ -2559,7 +2559,7 @@ fn qbuild_output_lock_release(lk: QbuildOutputLock) -> void {
     lk.fs.destroy()
 }
 
-fn qbuild_make_staged_output(output: String, link_fp: String) -> Result[(String, String), String] {
+pub fn qbuild_make_staged_output(output: String, link_fp: String) -> Result[(String, String), String] {
     let parent_raw = scan_path_dirname(output)
     let parent = if str_eq(parent_raw, "") { "." } else { parent_raw }
     let out_name = scan_path_basename(output)
@@ -2574,7 +2574,7 @@ fn qbuild_make_staged_output(output: String, link_fp: String) -> Result[(String,
     return Ok((stage_dir, host_path_join(stage_dir, out_name)))
 }
 
-fn qbuild_cleanup_staged_dir(stage_dir: String) -> void {
+pub fn qbuild_cleanup_staged_dir(stage_dir: String) -> void {
     if str_eq(stage_dir, "") { return }
     let parent_raw = scan_path_dirname(stage_dir)
     let parent = if str_eq(parent_raw, "") { "." } else { parent_raw }
@@ -2671,6 +2671,22 @@ fn qbuild_atomic_install_output(stage_dir: String, tmp_out: String, output: Stri
         return Ok(Some(installed_st))
     }
     return Ok(None)
+}
+
+// Report builds validate the staged binary and its catalog before this
+// final swap. Use the same canonical lock as ordinary native links.
+pub fn qbuild_publish_pgo(stage: String, tmp: String, output: String) -> Result[void, String] {
+    let lock = qbuild_output_lock_acquire(qbuild_canonical_output_path(output))?
+    defer qbuild_output_lock_release(lock)
+    let suffix = if host_os() == "macos" || host_os() == "darwin" { ".dSYM" } else { ".debug" }
+    let debug = scan_dir_exists(tmp + suffix) || scan_file_exists(tmp + suffix)
+    let symbols = scan_file_exists(tmp + ".kova_sym")
+    if debug { qbuild_install_staged_sidecar(stage, output)? }
+    if symbols { qbuild_install_staged_sym(stage, tmp, output)? }
+    let _ = qbuild_atomic_install_output(stage, tmp, output)?
+    if symbols { kova_obs_index_header(output, if debug { suffix } else { "" }) }
+    else { kova_obs_emit_symbols(output, "off") }
+    return Ok(void)
 }
 
 // ── Top-Level Build-Manifest No-op Fastpath (Uniform for Direct & LLVM) ───────

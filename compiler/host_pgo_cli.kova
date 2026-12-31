@@ -1,6 +1,7 @@
 //! Offline profile operations. Never publish an unchecked or partially reduced file.
 package kova_stage1
 
+import kova_query_build.{qbuild_make_staged_output, qbuild_cleanup_staged_dir, qbuild_publish_pgo}
 import kova_obs_pgo_map.{kova_obs_pgo_map}
 import llvm_ir_tv.{tv_resolve_effective_target}
 import stage1.pgo.kpgo_catalog.{kpgo_target}
@@ -235,7 +236,7 @@ fn pgo_check_paths(plan: DriverCommandPlan, output: String) -> Result[void, Stri
 
 // The driver already has an entry-package CBPIR export path. Reuse the
 // artifact from this compilation, including cache hits, then join final RVAs.
-pub fn pgo_build(plan: DriverCommandPlan, compile: fn(DriverCommandPlan) -> i64) -> Result[i64, String] {
+pub fn pgo_build(mut plan: DriverCommandPlan, compile: fn(DriverCommandPlan) -> i64) -> Result[i64, String] {
     let map = driver_option(plan, "--pgo-map") ?? { "" }
     let report = driver_option(plan, "--pgo-report") ?? { "" }
     let strict = driver_has_option(plan, "--pgo-strict")
@@ -256,9 +257,9 @@ pub fn pgo_build(plan: DriverCommandPlan, compile: fn(DriverCommandPlan) -> i64)
     let dir = unsafe { keel_make_temp_dir("kova-map-") }
     if dir == "" { return Err("kpgo: temporary directory") }
     defer replay_remove_tree(dir)
-    if !driver_has_option(plan, "--emit-cbpir") {
-        plan.options.push(DriverOption { name: "--emit-cbpir", value: dir + "/catalog.cbpir" })
-    }
+    let cbpir = driver_session_path(cwd, driver_option(plan, "--emit-cbpir") ?? { "" })
+    let catalog = dir + "/catalog.cbpir"
+    plan.options.push(DriverOption { name: "--emit-cbpir", value: catalog })
     let (triple, width) = tv_resolve_effective_target(driver_option(plan, "--target") ?? { "" })?
     let target = kpgo_target(triple, "1", width, "", "", "", "", "")
     let mut profile = ""
@@ -279,20 +280,29 @@ pub fn pgo_build(plan: DriverCommandPlan, compile: fn(DriverCommandPlan) -> i64)
             }
         }
     }
+    let (stage, tmp) = qbuild_make_staged_output(output, "pgo")?
+    defer qbuild_cleanup_staged_dir(stage)
+    plan.output = tmp
+    plan.output_specified = true
+    plan.options.push(DriverOption { name: "-o", value: tmp })
     let status = compile(plan)
     if status != 0 { return Ok(status) }
-    let cat = pgo_catalog_file(driver_session_path(cwd, driver_option(plan, "--emit-cbpir") ?? { "" }))?
+    let cat = pgo_catalog_file(catalog)?
     defer cat.destroy()
+    let mut json = ""
+    let mut wire = ""
     if profile != "" {
         let minimum = driver_unsigned(driver_option(plan, "--pgo-min-match") ?? { "70" }) ?? { 70 }
         let level = driver_option(plan, "--pgo-feedback") ?? { "safe" }
-        let json = profile_match_report(profile, cat, strict, builtin.lossy_to[i64](minimum), runtime, level)?
-        pgo_publish(result, json + "\n")?
+        json = profile_match_report(profile, cat, strict, builtin.lossy_to[i64](minimum), runtime, level)?
     }
     if map != "" {
-        let wire = kova_obs_pgo_map(read_raw(output)?, read_raw(output + ".kova_sym")?, cat, target)?
-        pgo_publish(path, wire)?
+        wire = kova_obs_pgo_map(read_raw(tmp)?, read_raw(tmp + ".kova_sym")?, cat, target)?
     }
+    if cbpir != "" { pgo_publish(cbpir, read_raw(catalog)?)? }
+    if report != "" { pgo_publish(result, json + "\n")? }
+    if map != "" { pgo_publish(path, wire)? }
+    qbuild_publish_pgo(stage, tmp, output)?
     return Ok(0)
 }
 

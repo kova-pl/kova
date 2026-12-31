@@ -94,6 +94,23 @@ class Feedback(unittest.TestCase):
         self.assertEqual(diff["dropped"], [0, 5])
         self.assertGreater(diff["changed"], 0)
 
+    def test_strict_publication(self):
+        profile = self.capture(self.build_map())
+        args = ("--pgo-use", profile, "--pgo-report", "match.json", "--pgo-strict",
+                "--pgo-min-match=100", "--emit-cbpir", "out.cbpir", "-o", "candidate")
+        files = [self.work / name for name in ("candidate", "candidate.kova_sym", "out.cbpir", "match.json")]
+        for path in files:
+            path.write_bytes(b"old")
+        (self.work / "other.kova").write_text("package other\nfn main() {}\n")
+        self.invoke(KOVA, "build", "other.kova", *args, error="below minimum function match")
+        for path in files:
+            self.assertEqual(path.read_bytes(), b"old")
+        self.assertFalse(list(self.work.glob(".kova-stage-*")))
+        self.invoke(KOVA, "build", "app.kova", *args)
+        self.invoke(files[0])
+        self.assertEqual(json.loads(files[-1].read_text())["overall"]["matched_fns"], 1)
+        self.assertFalse(list(self.work.glob(".kova-stage-*")))
+
     def test_aliases(self):
         (self.work / "sub").mkdir()
         names = ["./result.kpgo", "sub/../result.kpgo"]
