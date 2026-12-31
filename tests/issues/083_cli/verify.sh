@@ -75,7 +75,22 @@ expect_output $'\\~/item\n' bash --noprofile --norc -c '
     _issue83_cli_completions "$2" "~/" --dest
     printf "%s\n" "${COMPREPLY[@]}"
 ' bash "$scratch/completion.bash" "$app"
-python3 "$fixtures/verify_bash.py" "$BASH" "$scratch/completion.bash" "$app"
+cat > "$scratch/emit_static_bash.kova" <<'KOVA_EOF'
+import std.cli
+import std.mem.{ByteSize, ArenaMgr}
+
+fn main() -> void {
+    let arena = ArenaMgr.create(ByteSize.b(131072))
+    defer arena.destroy()
+    with (mem: arena) {
+        let cmd = Command.new("demo")
+            .subcommand(Command.new("run").alias("two words; *").alias("a[b]c"))
+        print_str(cmd.completion_script(Shell.Bash))
+    }
+}
+KOVA_EOF
+"$kova" run "$scratch/emit_static_bash.kova" > "$scratch/static_completion.bash"
+python3 "$fixtures/verify_bash.py" "$BASH" "$scratch/completion.bash" "$app" "$scratch/static_completion.bash"
 
 if command -v zsh > /dev/null; then
     "$app" completion zsh > "$scratch/completion.zsh"
