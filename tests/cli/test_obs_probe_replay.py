@@ -491,6 +491,146 @@ fn main() -> i64 {
         run = subprocess.run([str(out_bin)], text=True, capture_output=True, timeout=TIMEOUT_SEC)
         self.assertEqual(run.returncode, 0, msg=run.stdout + run.stderr)
 
+    def test_obs_probe_rejects_checked_int_arith_allows_wrapping_and_f64_div(self):
+        src_add = """
+package probe_checked_add
+
+@obs_probe
+fn bad_add(x: i64) -> i64 {
+    return x + 1
+}
+
+fn main() -> i64 { return 0 }
+"""
+        res_add = self.check_source("probe_checked_add.kova", src_add)
+        self.assertNotEqual(res_add.returncode, 0, msg=res_add.stdout + res_add.stderr)
+        self.assertIn("E0300", res_add.stdout + res_add.stderr)
+        self.assertIn("wrapping", res_add.stdout + res_add.stderr)
+
+        src_neg = """
+package probe_checked_neg
+
+@obs_probe
+fn bad_neg(x: i64) -> i64 {
+    return -x
+}
+
+fn main() -> i64 { return 0 }
+"""
+        res_neg = self.check_source("probe_checked_neg.kova", src_neg)
+        self.assertNotEqual(res_neg.returncode, 0, msg=res_neg.stdout + res_neg.stderr)
+        self.assertIn("E0300", res_neg.stdout + res_neg.stderr)
+
+        src_helper = """
+package probe_checked_helper
+
+fn inc(x: i64) -> i64 { return x + 1 }
+
+@obs_probe
+fn bad_via_helper(x: i64) -> i64 { return inc(x) }
+
+fn main() -> i64 { return 0 }
+"""
+        res_helper = self.check_source("probe_checked_helper.kova", src_helper)
+        self.assertNotEqual(res_helper.returncode, 0, msg=res_helper.stdout + res_helper.stderr)
+        self.assertIn("E0300", res_helper.stdout + res_helper.stderr)
+        self.assertIn("inc", res_helper.stdout + res_helper.stderr)
+
+        src_ok = """
+package probe_wrap_f64
+
+@no_panic
+fn safe_f64_div(a: f64, b: f64) -> f64 {
+    return a / b
+}
+
+@obs_probe
+fn ok_probe(x: i64, a: f64, b: f64) -> (i64, f64) {
+    return (x.wrapping_add(1), safe_f64_div(a, b))
+}
+
+fn main() -> i64 { return 0 }
+"""
+        res_ok = self.check_source("probe_wrap_f64.kova", src_ok)
+        self.assertEqual(res_ok.returncode, 0, msg=res_ok.stdout + res_ok.stderr)
+
+    def test_obs_probe_rejects_aggregate_mut_view_and_helper_write(self):
+        src_agg = """
+package probe_agg_mut
+
+struct Handle {
+    ptr: *mut i64,
+}
+
+@obs_probe
+fn bad_agg(h: Handle) -> i64 {
+    return 0
+}
+
+fn main() -> i64 { return 0 }
+"""
+        res_agg = self.check_source("probe_agg_mut.kova", src_agg)
+        self.assertNotEqual(res_agg.returncode, 0, msg=res_agg.stdout + res_agg.stderr)
+        self.assertIn("E0300", res_agg.stdout + res_agg.stderr)
+        self.assertIn("aggregate", res_agg.stdout + res_agg.stderr)
+
+        src_helper_mut = """
+package probe_helper_mut
+
+struct BoxVal { n: i64 }
+
+fn mutate_arg(mut b: BoxVal) -> void {
+    b.n = 7
+}
+
+@obs_probe
+fn bad_call(b: BoxVal) -> void {
+    mutate_arg(b)
+}
+
+fn main() -> i64 { return 0 }
+"""
+        res_hm = self.check_source("probe_helper_mut.kova", src_helper_mut)
+        self.assertNotEqual(res_hm.returncode, 0, msg=res_hm.stdout + res_hm.stderr)
+        self.assertIn("E0300", res_hm.stdout + res_hm.stderr)
+        self.assertIn("mutate_arg", res_hm.stdout + res_hm.stderr)
+
+    def test_replay_rejects_conflicting_digest_aliases_and_preserves_utf8(self):
+        base = make_causal_capsule()
+        base["events"][3]["label"] = "订单_café_α"
+        base["events"][3]["detail"] = "边界✓"
+        canonical = json.dumps(base, separators=(",", ":"), ensure_ascii=False)
+        content_sha = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+        # Conflicting digest aliases must fail closed even if last matches!
+        conflict = dict(base)
+        conflict["digest"] = "1" * 64
+        conflict["sha256"] = content_sha
+        conflict_path = self.root / "conflict_digest.kova-capsule"
+        conflict_path.write_text(json.dumps(conflict, ensure_ascii=False), encoding="utf-8")
+        res_conf = self.run_kova("obs", "replay", str(conflict_path), "--json")
+        self.assertNotEqual(res_conf.returncode, 0, msg=res_conf.stdout + res_conf.stderr)
+        self.assertIn("duplicate or conflicting", res_conf.stdout + res_conf.stderr)
+
+        # Valid non-ASCII UTF-8 capsule round-trips cleanly without `?` corruption.
+        utf8_cap = dict(base)
+        utf8_cap["sha256"] = content_sha
+        utf8_path = self.root / "utf8.kova-capsule"
+        utf8_path.write_text(json.dumps(utf8_cap, ensure_ascii=False, indent=2), encoding="utf-8")
+        emit_utf8 = self.root / "repro_utf8.kova"
+        res_utf8 = self.run_kova("obs", "replay", str(utf8_path), "--json", "--emit-regression", str(emit_utf8))
+        self.assertEqual(res_utf8.returncode, 0, msg=res_utf8.stdout + res_utf8.stderr)
+        doc_utf8 = json.loads(res_utf8.stdout)
+        self.assertTrue(doc_utf8["embedded_digest_verified"])
+        self.assertEqual(doc_utf8["boundaries"][0]["label"], "订单_café_α")
+        self.assertEqual(doc_utf8["boundaries"][0]["detail"], "边界✓")
+        emitted_utf8 = emit_utf8.read_text(encoding="utf-8")
+        self.assertIn("订单_café_α", emitted_utf8)
+        self.assertIn("边界✓", emitted_utf8)
+        run_utf8 = self.run_kova("run", str(emit_utf8))
+        self.assertEqual(run_utf8.returncode, 0, msg=run_utf8.stdout + run_utf8.stderr)
+        self.assertIn("replay transcript verified", run_utf8.stdout)
+
     # ── Phase 3: kova obs replay CLI ──────────────────────────────────────────
 
     def test_replay_causal_capsule_json_text_agent_and_emit(self):
@@ -521,11 +661,12 @@ fn main() -> i64 {
         self.assertEqual(doc["boundaries"][0]["arg0"], 12345)
         self.assertEqual(doc["boundaries"][0]["arg1"], 67890)
         self.assertEqual(doc["boundaries"][0]["value_i64"], 1)
-        self.assertEqual(doc["replay_artifact_kind"], "boundary_replay_harness")
+        self.assertEqual(doc["replay_artifact_kind"], "boundary_transcript_check")
         self.assertTrue(emit_path.exists())
         emitted_src = emit_path.read_text(encoding="utf-8")
         self.assertIn("step_boundary", emitted_src)
         self.assertIn("arg0: 12345, arg1: 67890, value_i64: 1", emitted_src)
+        self.assertIn('detail: "checked"', emitted_src)
         self.assertIn("EXPECTED_TRANSCRIPT_HASH", emitted_src)
 
         # Deterministic seed across repeated runs.
@@ -552,8 +693,8 @@ fn main() -> i64 {
         self.assertEqual(chk.returncode, 0, msg=chk.stdout + chk.stderr)
         run = self.run_kova("run", str(emit_path))
         self.assertEqual(run.returncode, 0, msg=run.stdout + run.stderr)
-        self.assertIn("replay harness verified", run.stdout)
-        self.assertIn("boundary_replay_harness", run.stdout)
+        self.assertIn("replay transcript verified", run.stdout)
+        self.assertIn("boundary_transcript_check", run.stdout)
 
     def test_replay_truncated_record_marks_degraded(self):
         events = make_causal_capsule()["events"]
@@ -667,10 +808,65 @@ fn main() -> i64 {
         self.assertTrue(emit_path.exists())
         run = self.run_kova("run", str(emit_path))
         self.assertEqual(run.returncode, 0, msg=run.stdout + run.stderr)
-        self.assertIn("replay capsule predicate verified", run.stdout)
+        self.assertIn("replay capsule check verified", run.stdout)
         emitted_v1 = emit_path.read_text(encoding="utf-8")
         self.assertIn("evaluate_replay_predicate", emitted_v1)
         self.assertIn("CAPTURED_EVENTS_PAYLOAD", emitted_v1)
+        self.assertIn('REPLAY_ARTIFACT_KIND: String = "metadata_check_only"', emitted_v1)
+
+        # Matching extracted observation -> capsule_predicate_check.
+        match_path = self.root / "match_v1.kova-capsule"
+        match_path.write_text(
+            json.dumps(
+                make_v1_replay_capsule(
+                    fields=[
+                        {
+                            "name": "events_payload",
+                            "value": '{"request_id":"req-9","error":"timeout","causal_edge":"queue_full"}',
+                            "provenance": "captured",
+                            "source_ref": "component:ev-0",
+                            "redaction_applied": False,
+                            "required_for_replay": True,
+                            "note": "captured observed events",
+                        }
+                    ]
+                )
+            ),
+            encoding="utf-8",
+        )
+        match_emit = self.root / "match_v1.kova"
+        res_match = self.run_kova("obs", "replay", str(match_path), "--json", "--emit-regression", str(match_emit))
+        self.assertEqual(res_match.returncode, 0, msg=res_match.stdout + res_match.stderr)
+        match_doc = json.loads(res_match.stdout)
+        self.assertEqual(match_doc["replay_artifact_kind"], "capsule_predicate_check")
+        match_src = match_emit.read_text(encoding="utf-8")
+        self.assertIn('OBSERVED_ERROR: String = "timeout"', match_src)
+        self.assertIn('OBSERVED_CAUSE: String = "queue_full"', match_src)
+        self.assertIn('HAS_OBSERVED_ERROR: bool = true', match_src)
+
+        # Contradictory extracted observation -> FAIL CLOSED.
+        contra_path = self.root / "contra_v1.kova-capsule"
+        contra_path.write_text(
+            json.dumps(
+                make_v1_replay_capsule(
+                    fields=[
+                        {
+                            "name": "events_payload",
+                            "value": '{"request_id":"req-9","error":"oom","causal_edge":"queue_full"}',
+                            "provenance": "captured",
+                            "source_ref": "component:ev-0",
+                            "redaction_applied": False,
+                            "required_for_replay": True,
+                            "note": "contradictory observation",
+                        }
+                    ]
+                )
+            ),
+            encoding="utf-8",
+        )
+        res_contra = self.run_kova("obs", "replay", str(contra_path), "--json")
+        self.assertNotEqual(res_contra.returncode, 0, msg=res_contra.stdout + res_contra.stderr)
+        self.assertIn("contradicts", res_contra.stdout + res_contra.stderr)
 
         # Valid diagnostic_material_only capsule can be inspected, but MUST refuse --emit-regression.
         diag_path = self.root / "diag_only_v1.kova-capsule"

@@ -173,13 +173,83 @@ fn eff_index_is_proven_inbounds(hir: TypedHir, e: HirExpr) -> bool {
     return false
 }
 
-fn eff_type_contains_mut_view(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
-    if tid == HIR_NONE || depth > 8 { return false }
+fn eff_is_integer_type(tid: TypeId) -> bool {
+    return tid >= HIR_TID_I8 && tid <= HIR_TID_USIZE
+}
+
+fn eff_is_signed_integer_type(tid: TypeId) -> bool {
+    return (tid >= HIR_TID_I8 && tid <= HIR_TID_I128) || tid == HIR_TID_ISIZE
+}
+
+fn eff_is_safe_const_arith(hir: TypedHir, op: i64, ty: TypeId, lhs_id: u32, rhs_id: u32) -> bool {
+    if !eff_is_integer_type(ty) { return true }
+    let Some(a) = eff_const_nonneg_i64(hir, lhs_id) else { return false }
+    let Some(b) = eff_const_nonneg_i64(hir, rhs_id) else { return false }
+    let max_v: i64 = if ty == HIR_TID_I8 { 127 }
+        else if ty == HIR_TID_U8 { 255 }
+        else if ty == HIR_TID_I16 { 32767 }
+        else if ty == HIR_TID_U16 { 65535 }
+        else if ty == HIR_TID_I32 { 2147483647 }
+        else if ty == HIR_TID_U32 { 4294967295 }
+        else { 9223372036854775807 }
+    if op == TOK_PLUS { return a <= max_v && b <= max_v - a }
+    if op == TOK_MINUS { return a >= b && a <= max_v }
+    if op == TOK_STAR { return b == 0 || (a <= max_v && b <= max_v / a) }
+    return false
+}
+
+fn eff_type_contains_mut_view(hir: TypedHir, tid: TypeId, depth: i64, seen_defs: DomainVec[u32]) -> bool {
+    if tid == HIR_NONE || depth > 12 { return false }
     let row = hir.pool.type_row(tid)
     if row.kind == HIR_TY_SLICE_MUT || row.kind == HIR_TY_PTR_MUT { return true }
     if row.kind == HIR_TY_REF || row.kind == HIR_TY_OPT || row.kind == HIR_TY_SLICE ||
        row.kind == HIR_TY_ARRAY || row.kind == HIR_TY_MAYBE_UNINIT {
-        return row.first != HIR_NONE && eff_type_contains_mut_view(hir, row.first, depth + 1)
+        if row.first != HIR_NONE && eff_type_contains_mut_view(hir, row.first, depth + 1, seen_defs) { return true }
+    }
+    if row.kind == HIR_TY_RES {
+        if row.first != HIR_NONE && eff_type_contains_mut_view(hir, row.first, depth + 1, seen_defs) { return true }
+        if row.second != HIR_NONE && eff_type_contains_mut_view(hir, row.second, depth + 1, seen_defs) { return true }
+    }
+    if (row.kind == HIR_TY_TUPLE || row.kind == HIR_TY_ERRUNION ||
+        row.kind == HIR_TY_STRUCT || row.kind == HIR_TY_ENUM) && row.extra_len > 0 {
+        let mut gi: i64 = 0
+        while gi < hir_i64(row.extra_len) {
+            let at = hir_i64(row.extra_start) + gi
+            if at < hir.pool.extra_u32.len() {
+                let et = hir.pool.extra_u32.index_get(at)
+                if et != HIR_NONE && eff_type_contains_mut_view(hir, et, depth + 1, seen_defs) { return true }
+            }
+            gi += 1
+        }
+    }
+    let def = row.def_id
+    if def == HIR_NONE || hir_i64(def) >= hir.types.len() { return false }
+    let mut si: i64 = 0
+    while si < seen_defs.len() {
+        if seen_defs.index_get(si) == def { return false }
+        si += 1
+    }
+    seen_defs.push(def)
+    let td = hir.types.index_get(hir_i64(def))
+    if td.kind == HIR_TY_STRUCT {
+        let mut fi: i64 = 0
+        while fi < hir_i64(td.field_len) {
+            let f = hir.fields.index_get(hir_i64(td.field_start) + fi)
+            if eff_type_contains_mut_view(hir, f.type_id, depth + 1, seen_defs) { return true }
+            fi += 1
+        }
+    } else if td.kind == HIR_TY_ENUM {
+        let mut vi: i64 = 0
+        while vi < hir_i64(td.variant_len) {
+            let v = hir.variants.index_get(hir_i64(td.variant_start) + vi)
+            let mut pi: i64 = 0
+            while pi < hir_i64(v.payload_len) {
+                let ptid = hir.extra_u32.index_get(hir_i64(v.payload_start) + pi)
+                if eff_type_contains_mut_view(hir, ptid, depth + 1, seen_defs) { return true }
+                pi += 1
+            }
+            vi += 1
+        }
     }
     return false
 }
@@ -669,6 +739,12 @@ struct EffScanState {
     direct_secret: DomainVec[bool],
     direct_secret_reason: DomainVec[String],
     direct_secret_span: DomainVec[AstSpan],
+    direct_checked_arith: DomainVec[bool],
+    direct_checked_arith_reason: DomainVec[String],
+    direct_checked_arith_span: DomainVec[AstSpan],
+    direct_caller_mut: DomainVec[bool],
+    direct_caller_mut_reason: DomainVec[String],
+    direct_caller_mut_span: DomainVec[AstSpan],
     edge_from: DomainVec[i64],
     edge_to: DomainVec[i64],
     edge_span: DomainVec[AstSpan],
@@ -792,6 +868,44 @@ fn eff_mark_secret(st: EffScanState, fn_idx: i64, reason: String, span: AstSpan)
               str_eq(st.direct_secret_reason.index_get(fn_idx), "") {
         let mut dr = st.direct_secret_reason
         let mut dsp = st.direct_secret_span
+        dr.index_set(fn_idx, reason)
+        if eff_span_is_valid(span) { dsp.index_set(fn_idx, span) }
+    }
+}
+
+fn eff_mark_checked_arith(st: EffScanState, fn_idx: i64, reason: String, span: AstSpan) -> void {
+    if fn_idx < 0 || fn_idx >= st.direct_checked_arith.len() { return }
+    let owner_fid = st.fn_file_id.index_get(fn_idx)
+    if !st.direct_checked_arith.index_get(fn_idx) {
+        let mut da = st.direct_checked_arith
+        let mut dr = st.direct_checked_arith_reason
+        let mut dsp = st.direct_checked_arith_span
+        da.index_set(fn_idx, true)
+        dr.index_set(fn_idx, reason)
+        dsp.index_set(fn_idx, span)
+    } else if eff_span_earlier_for_file(span, st.direct_checked_arith_span.index_get(fn_idx), owner_fid) ||
+              str_eq(st.direct_checked_arith_reason.index_get(fn_idx), "") {
+        let mut dr = st.direct_checked_arith_reason
+        let mut dsp = st.direct_checked_arith_span
+        dr.index_set(fn_idx, reason)
+        if eff_span_is_valid(span) { dsp.index_set(fn_idx, span) }
+    }
+}
+
+fn eff_mark_caller_mut(st: EffScanState, fn_idx: i64, reason: String, span: AstSpan) -> void {
+    if fn_idx < 0 || fn_idx >= st.direct_caller_mut.len() { return }
+    let owner_fid = st.fn_file_id.index_get(fn_idx)
+    if !st.direct_caller_mut.index_get(fn_idx) {
+        let mut dm = st.direct_caller_mut
+        let mut dr = st.direct_caller_mut_reason
+        let mut dsp = st.direct_caller_mut_span
+        dm.index_set(fn_idx, true)
+        dr.index_set(fn_idx, reason)
+        dsp.index_set(fn_idx, span)
+    } else if eff_span_earlier_for_file(span, st.direct_caller_mut_span.index_get(fn_idx), owner_fid) ||
+              str_eq(st.direct_caller_mut_reason.index_get(fn_idx), "") {
+        let mut dr = st.direct_caller_mut_reason
+        let mut dsp = st.direct_caller_mut_span
         dr.index_set(fn_idx, reason)
         if eff_span_is_valid(span) { dsp.index_set(fn_idx, span) }
     }
@@ -1579,20 +1693,20 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
                         if s.data3 != HIR_NONE { block_work.push(s.data3) }
                     } else if s.kind == HIR_STMT_ASSIGN {
                         let aop = hir_i64(s.data0)
-                        if (aop == TOK_DIV_EQ || aop == TOK_MOD_EQ) {
-                            let safe_div = if let Some(rv) = eff_const_nonneg_i64(hir, s.data2) { rv > 0 } else { false }
-                            if !safe_div {
-                                eff_mark_panic(st, owner_idx, "checked division/modulo assignment", s.span)
-                            }
-                        }
                         if s.data1 != HIR_NONE && hir_i64(s.data1) < hir.exprs.len() {
-                            if (hir.funcs.index_get(owner_idx).effect_flags & HIR_EFF_OBS_PROBE) != 0 &&
-                               eff_assign_mutates_caller_state(hir, s.data1) {
-                                hir.diags.error("E0300", s.span,
-                                    "`@obs_probe` function `" + eff_display_fn_name(hir, owner_idx) +
-                                    "` cannot mutate caller-owned business state")
-                            }
                             let lhs_ty = hir.exprs.index_get(hir_i64(s.data1)).type_id
+                            if (aop == TOK_DIV_EQ || aop == TOK_MOD_EQ) && eff_is_integer_type(lhs_ty) {
+                                let safe_div = if let Some(rv) = eff_const_nonneg_i64(hir, s.data2) { rv > 0 } else { false }
+                                if !safe_div {
+                                    eff_mark_panic(st, owner_idx, "checked integer division/modulo assignment", s.span)
+                                }
+                            }
+                            if (aop == TOK_PLUS_EQ || aop == TOK_MINUS_EQ || aop == TOK_MUL_EQ) && eff_is_integer_type(lhs_ty) {
+                                eff_mark_checked_arith(st, owner_idx, "checked integer compound assignment", s.span)
+                            }
+                            if eff_assign_mutates_caller_state(hir, s.data1) {
+                                eff_mark_caller_mut(st, owner_idx, "mutation of caller-owned state", s.span)
+                            }
                             if aop == TOK_PLUS_EQ && lhs_ty == HIR_TID_STRING {
                                 eff_mark_alloc(st, owner_idx, "string concatenation (+=)", s.span)
                             }
@@ -1642,10 +1756,15 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
                 if bop == TOK_PLUS && e.type_id == HIR_TID_STRING {
                     eff_mark_alloc(st, owner_idx, "string concatenation (+)", e.span)
                 }
-                if bop == 47 || bop == 37 {
+                if (bop == 47 || bop == 37) && eff_is_integer_type(e.type_id) {
                     let safe_rhs = if let Some(rv) = eff_const_nonneg_i64(hir, e.data2) { rv > 0 } else { false }
                     if !safe_rhs {
-                        eff_mark_panic(st, owner_idx, "checked division/modulo", e.span)
+                        eff_mark_panic(st, owner_idx, "checked integer division/modulo", e.span)
+                    }
+                }
+                if (bop == TOK_PLUS || bop == TOK_MINUS || bop == TOK_STAR) && eff_is_integer_type(e.type_id) {
+                    if !eff_is_safe_const_arith(hir, bop, e.type_id, e.data1, e.data2) {
+                        eff_mark_checked_arith(st, owner_idx, "checked integer arithmetic", e.span)
                     }
                 }
                 if e.data1 != HIR_NONE { expr_work.push(e.data1) }
@@ -1970,6 +2089,12 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
                     k += 1
                 }
             } else if e.kind == HIR_EXPR_UNARY {
+                if hir_i64(e.data0) == TOK_MINUS && eff_is_signed_integer_type(e.type_id) {
+                    let safe_neg = eff_const_nonneg_i64(hir, e.data1).is_some()
+                    if !safe_neg {
+                        eff_mark_checked_arith(st, owner_idx, "checked integer negation", e.span)
+                    }
+                }
                 if e.data1 != HIR_NONE { expr_work.push(e.data1) }
             } else if e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH {
                 if e.data0 != HIR_NONE { expr_work.push(e.data0) }
@@ -2680,6 +2805,12 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
         direct_secret: DomainVec[bool].with_capacity(n + 1),
         direct_secret_reason: DomainVec[String].with_capacity(n + 1),
         direct_secret_span: DomainVec[AstSpan].with_capacity(n + 1),
+        direct_checked_arith: DomainVec[bool].with_capacity(n + 1),
+        direct_checked_arith_reason: DomainVec[String].with_capacity(n + 1),
+        direct_checked_arith_span: DomainVec[AstSpan].with_capacity(n + 1),
+        direct_caller_mut: DomainVec[bool].with_capacity(n + 1),
+        direct_caller_mut_reason: DomainVec[String].with_capacity(n + 1),
+        direct_caller_mut_span: DomainVec[AstSpan].with_capacity(n + 1),
         edge_from: DomainVec[i64].with_capacity(n * 2 + 16),
         edge_to: DomainVec[i64].with_capacity(n * 2 + 16),
         edge_span: DomainVec[AstSpan].with_capacity(n * 2 + 16),
@@ -2710,6 +2841,12 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
         st.direct_secret.push(false)
         st.direct_secret_reason.push("")
         st.direct_secret_span.push(empty_sp)
+        st.direct_checked_arith.push(false)
+        st.direct_checked_arith_reason.push("")
+        st.direct_checked_arith_span.push(empty_sp)
+        st.direct_caller_mut.push(false)
+        st.direct_caller_mut_reason.push("")
+        st.direct_caller_mut_span.push(empty_sp)
         i += 1
     }
 
@@ -2920,6 +3057,8 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
     let may_suspend = DomainVec[bool].with_capacity(n)
     let may_panic = DomainVec[bool].with_capacity(n)
     let may_secret = DomainVec[bool].with_capacity(n)
+    let may_checked_arith = DomainVec[bool].with_capacity(n)
+    let may_caller_mut = DomainVec[bool].with_capacity(n)
     let work = DomainVec[i64].with_capacity(n + 1)
 
     eff_propagate_dim(n, st.direct_io, rev_head, rev_next, rev_src, may_io, work)
@@ -2928,6 +3067,8 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
     eff_propagate_dim(n, st.direct_suspend, rev_head, rev_next, rev_src, may_suspend, work)
     eff_propagate_dim(n, st.direct_panic, rev_head, rev_next, rev_src, may_panic, work)
     eff_propagate_dim(n, st.direct_secret, rev_head, rev_next, rev_src, may_secret, work)
+    eff_propagate_dim(n, st.direct_checked_arith, rev_head, rev_next, rev_src, may_checked_arith, work)
+    eff_propagate_dim(n, st.direct_caller_mut, rev_head, rev_next, rev_src, may_caller_mut, work)
     work.destroy()
 
     // Phase 4: Persist all propagated 5D lattice summary bits onto `hir.funcs` for `PkgExports`.
@@ -3173,6 +3314,20 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
                     let mut rp = reported_panic
                     rp.index_set(i, true)
                 }
+                if may_checked_arith.index_get(i) {
+                    let (chain, diag_span) = eff_build_call_chain_and_span(
+                        hir, i, f.span, st.direct_checked_arith, st.direct_checked_arith_reason, st.direct_checked_arith_span,
+                        may_checked_arith, fwd_head, fwd_next, fwd_dst, fwd_span, st.edge_via)
+                    hir.diags.error("E0300", diag_span,
+                        "`@obs_probe` function `" + probe_name + "` must satisfy `@no_panic`; checked integer arithmetic may trap on overflow (use wrapping_*/saturating_*; call chain: " + chain + ")")
+                }
+                if may_caller_mut.index_get(i) {
+                    let (chain, diag_span) = eff_build_call_chain_and_span(
+                        hir, i, f.span, st.direct_caller_mut, st.direct_caller_mut_reason, st.direct_caller_mut_span,
+                        may_caller_mut, fwd_head, fwd_next, fwd_dst, fwd_span, st.edge_via)
+                    hir.diags.error("E0300", diag_span,
+                        "`@obs_probe` function `" + probe_name + "` must be strictly read-only and cannot mutate caller-owned state (call chain: " + chain + ")")
+                }
                 if may_suspend.index_get(i) && !orig_susp_reported && !reported_susp.index_get(i) {
                     let (chain, diag_span) = eff_build_call_chain_and_span(
                         hir, i, f.span, st.direct_suspend, st.direct_suspend_reason, st.direct_suspend_span,
@@ -3203,10 +3358,13 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
                                 "` cannot be `mut`; probes are strictly read-only")
                         }
                     }
-                    if eff_type_contains_mut_view(hir, pm.type_id, 0) {
+                    let seen_mut_defs = DomainVec[u32].with_capacity(8)
+                    let has_mut_view = eff_type_contains_mut_view(hir, pm.type_id, 0, seen_mut_defs)
+                    seen_mut_defs.destroy()
+                    if has_mut_view {
                         hir.diags.error("E0300", f.span,
                             "`@obs_probe` function `" + probe_name + "` parameter `" + pname +
-                            "` cannot expose a mutable view (`[]mut T` / `*mut T`); probes are strictly read-only")
+                            "` cannot expose a mutable view (`[]mut T` / `*mut T`, directly or inside an aggregate); probes are strictly read-only")
                     }
                     if eff_type_contains_secret(hir, pm.type_id, 0) {
                         hir.diags.error("E0295", f.span,
@@ -3357,6 +3515,8 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
     may_suspend.destroy()
     may_panic.destroy()
     may_secret.destroy()
+    may_checked_arith.destroy()
+    may_caller_mut.destroy()
     fwd_head.destroy()
     fwd_next.destroy()
     fwd_dst.destroy()
@@ -3383,6 +3543,12 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
     st.direct_secret.destroy()
     st.direct_secret_reason.destroy()
     st.direct_secret_span.destroy()
+    st.direct_checked_arith.destroy()
+    st.direct_checked_arith_reason.destroy()
+    st.direct_checked_arith_span.destroy()
+    st.direct_caller_mut.destroy()
+    st.direct_caller_mut_reason.destroy()
+    st.direct_caller_mut_span.destroy()
     st.edge_from.destroy()
     st.edge_to.destroy()
     st.edge_span.destroy()
