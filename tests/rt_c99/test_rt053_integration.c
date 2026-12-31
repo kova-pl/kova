@@ -16,7 +16,15 @@ enum { TASKS = 12 };
 static kova_resource_group_handle_t group;
 static keel_offload_pool_t* offload;
 static kova_latency_snapshot_t stats;
-static atomic_uint finished;
+static atomic_uint finished, observed;
+
+static void capture(void* frame, const kova_latency_sample_t* s) {
+    if (s->source != KOVA_COMPLETION_CHANNEL && s->source != KOVA_COMPLETION_TIMER) return;
+    assert(frame && (s->valid_mask & 0xc3) == 0xc3);
+    assert(s->t[7] >= s->t[1] && s->t[1] >= s->t[0]);
+    if (s->source == KOVA_COMPLETION_CHANNEL) assert(s->t[7] >= s->t[2] && s->t[2] >= s->t[1]);
+    atomic_fetch_add(&observed, 1);
+}
 
 typedef struct {
     keel_coro_frame_hdr_t frame;
@@ -180,8 +188,11 @@ int main(void) {
     assert(pin && raw);
     assert(!kova_rg_create(raw, 0, 0, &cfg, &group));
     assert(kova_rg_set_limit(group.id, group.generation, KOVA_RES_LIVE_TASK, TASKS));
-    for (unsigned i = 0; i < 2; ++i)
-        assert(kova_latency_configure(kova_worker_latency(pool->ready.workers + i), 0));
+    for (unsigned i = 0; i < 2; ++i) {
+        kova_worker_diag_t* diag = kova_worker_latency(pool->ready.workers + i);
+        kova_latency_observe(diag, capture);
+        assert(kova_latency_configure(diag, 0));
+    }
     uint64_t limit = keel_monotonic_now_ns() + UINT64_C(10000000000);
     for (unsigned i = 0; i < TASKS; ++i) {
         requests[i].channel = keel_mpmc_chan_create(1);
@@ -216,7 +227,7 @@ int main(void) {
         assert(kova_latency_snapshot(kova_worker_latency(w), &stats, true));
     }
     assert(published >= TASKS && !stats.clock_errors && !stats.dropped);
-    assert(stats.samples == 3 * TASKS);
+    assert(stats.samples == 3 * TASKS && observed == 2 * TASKS);
 #ifdef KOVA_RT_TEST_HOOKS
     rt053_set_hook(NULL);
     for (unsigned i = 0; i < kova_latency_bin(1000000); ++i)

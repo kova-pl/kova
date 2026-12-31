@@ -19,6 +19,7 @@ struct kova_worker_diag {
     atomic_bool reading;
     _Atomic uint64_t sequence;
     uint16_t owner;
+    kova_latency_observer_t observer;
     record_t records[KOVA_LATENCY_SLOTS];
     bank_t banks[2];
 };
@@ -112,6 +113,16 @@ uint64_t kova_latency_upper(unsigned bin) {
     if (bin >= 255) return UINT64_MAX;
     unsigned e = (bin - 1) / 8, sub = (bin - 1) % 8;
     return (((uint64_t)(9 + sub) << e) - 1) >> 3;
+}
+
+void kova_latency_observe(kova_worker_diag_t* d, kova_latency_observer_t observer) {
+    d->observer = observer;
+}
+
+void kova_latency_resumed(kova_latency_sample_t* sample, void* frame) {
+    kova_latency_now(sample, KOVA_T7_RESUMED);
+    kova_worker_diag_t* origin = ((record_t*)sample)->origin;
+    if (origin->observer) origin->observer(frame, sample);
 }
 
 void kova_latency_finish(kova_latency_sample_t* s, bool consumed) {

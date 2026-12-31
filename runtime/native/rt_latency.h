@@ -22,6 +22,13 @@ void kova_latency_retain(kova_worker_diag_t* d);
 void kova_latency_release(kova_worker_diag_t* d);
 bool kova_latency_configure(kova_worker_diag_t* d, uint32_t shift);
 
+// Install before publishing any sampled tasks. The nonblocking observer
+// borrows the active frame and complete record only for the duration of
+// the call, on the resuming thread (which may differ from the origin).
+typedef void (*kova_latency_observer_t)(void* frame, const kova_latency_sample_t* sample);
+void kova_latency_observe(kova_worker_diag_t* d, kova_latency_observer_t observer);
+void kova_latency_resumed(kova_latency_sample_t* sample, void* frame);
+
 // Caller holds a worker or diagnostic reference. A successful reservation
 // independently pins storage until finish. Transfer exclusive ownership by
 // release/acquire on the operation's existing publication edge.

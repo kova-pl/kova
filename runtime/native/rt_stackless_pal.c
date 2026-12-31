@@ -1725,7 +1725,7 @@ void kova_sl_sample_end(void* task, bool consumed) {
     kova_latency_sample_t* s = sl_sample(p);
     if (!s) return;
     p->sched_slot->meta.sample = NULL;
-    if (consumed) kova_latency_now(s, KOVA_T7_RESUMED);
+    if (consumed) kova_latency_resumed(s, p->ctx.active_frame);
     kova_latency_finish(s, consumed);
 }
 
