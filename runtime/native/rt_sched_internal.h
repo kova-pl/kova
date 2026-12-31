@@ -360,6 +360,7 @@ uint32_t kova_sched_policy_choose_victim(ready_sched_t* sched, const keel_sched_
 uint32_t kova_sched_policy_batch(ready_sched_t* sched, const keel_sched_batch_view_t* view);
 bool kova_sched_edf_enqueue(ws_worker_t* worker, keel_sl_task_layout_t* task);
 keel_sl_task_layout_t* kova_sched_edf_try_take(ws_worker_t* worker);
+keel_sl_task_layout_t* kova_sched_edf_try_steal(ws_worker_t* victim);
 bool kova_sched_edf_remove(ws_worker_t* worker, keel_sl_task_layout_t* task);
 
 /* Stop must drain compensators before any worker storage is reclaimed. */

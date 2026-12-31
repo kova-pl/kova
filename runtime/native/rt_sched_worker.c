@@ -1039,7 +1039,12 @@ static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen, bool native,
             if (++victim == sched->num_workers) victim = 0;
         }
         ws_worker_t* target = &sched->workers[victim];
-        task = steal_deque_batch(worker, target, native);
+        task = NULL;
+        if (sched->edf) {
+            keel_sl_task_layout_t* edf_task = kova_sched_edf_try_steal(target);
+            if (edf_task) task = sl_item(edf_task);
+        }
+        if (!task) task = steal_deque_batch(worker, target, native);
         if (!task) task = take_mail_batch(worker, target);
         if (!task) task = worker_take_run_next(target);
         if (task) {

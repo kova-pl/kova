@@ -48,14 +48,21 @@ typedef struct {
 #define KEEL_TASK_SLAB_CACHE_CAP     256u
 #define KEEL_TASK_SLAB_SPILL_CAP     1024u
 
+typedef struct keel_frame_cleanup_mark {
+    struct keel_frame_cleanup_mark* prev;
+    keel_coro_frame_hdr_t* frame;
+    keel_cleanup_node_t* base;
+} keel_frame_cleanup_mark_t;
+
 /* Cold task state: lazily allocated on first use of isolation,
- * causal error breadcrumbs, or extended cancellation state. */
+ * causal error breadcrumbs, extended cancellation, or frame cleanup marks. */
 typedef struct keel_task_cold {
-    keel_isolation_state_t  isolation;
-    keel_task_causal_slot_t causal;
-    keel_cancel_state_t     task_cancel;
-    keel_cancel_state_t     shield_cancel;
-    _Atomic uint8_t         task_cancel_notified;
+    keel_isolation_state_t     isolation;
+    keel_task_causal_slot_t    causal;
+    keel_cancel_state_t        task_cancel;
+    keel_cancel_state_t        shield_cancel;
+    keel_frame_cleanup_mark_t* frame_cleanups;
+    _Atomic uint8_t            task_cancel_notified;
 } keel_task_cold_t;
 
 enum {
@@ -654,6 +661,10 @@ int32_t kova_chan1_wait_blocking(void* ch, int64_t value, int64_t* out_slot,
 #endif
 
 keel_scope_stacks_t* keel_task_ctx_scopes(keel_task_ctx_t* ctx);
+void keel_task_ctx_record_frame_cleanup(keel_task_ctx_t* ctx, keel_cleanup_node_t* prev_top);
+void keel_task_ctx_drop_frame_cleanup_mark(keel_task_ctx_t* ctx, void* frame);
+void keel_task_ctx_unwind_frame_cleanups(keel_task_ctx_t* ctx, void* frame, size_t bytes,
+                                         keel_cleanup_reason_t reason, bool only_embedded);
 keel_sl_sync_wait_t* keel_sl_sync_wait_acquire(keel_task_ctx_t* ctx);
 void keel_sl_sync_wait_release(keel_sl_sync_wait_t* sw);
 void keel_sl_sync_wait_set(keel_task_ctx_t* ctx, keel_sl_sync_wait_t* sw);

@@ -131,6 +131,11 @@ keel_sl_task_layout_t* kova_sched_edf_try_take(ws_worker_t* worker) {
     return NULL;
 }
 
+keel_sl_task_layout_t* kova_sched_edf_try_steal(ws_worker_t* victim) {
+    (void)victim;
+    return NULL;
+}
+
 bool kova_sched_edf_remove(ws_worker_t* worker, keel_sl_task_layout_t* task) {
     (void)worker;
     (void)task;
