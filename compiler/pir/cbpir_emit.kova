@@ -5,9 +5,9 @@ package stage1.pir.cbpir_emit
 import stage1.kova_hir_model.{TypedHir, HIR_EXPR_INDEX, HIR_EXPR_UNARY, HIR_EXPR_BINARY,
     HIR_EXPR_ORELSE, HIR_EFLAG_SUBSLICE, HIR_STMT_ASSIGN}
 import stage1.kova_hir_pool.{HIR_NONE, HIR_TY_OPT, HIR_TY_ISIZE, HIR_TY_USIZE, hir_i64, hir_fmt_u32, hir_int_bit_width, hir_int_is_signed_kind}
-import stage1.pir.hir_to_cbpir_agg.{H2C_TOK_PLUS, H2C_TOK_MINUS, H2C_TOK_STAR,
+import stage1.pir.hir_to_cbpir_agg.{H2cCtx, PodBuilder,H2C_TOK_PLUS, H2C_TOK_MINUS, H2C_TOK_STAR,
     H2C_TOK_PLUS_EQ, H2C_TOK_MINUS_EQ, H2C_TOK_MUL_EQ}
-import stage1.pir.cbpir_format.{CBPIR_FLAG_INBOUNDS, CBPIR_FLAG_NO_OVERFLOW, CBPIR_IF_VERIFIED}
+import stage1.pir.cbpir_format.{cbpir_operation_kind, CBPIR_OP_UPDATE,CBPIR_FLAG_INBOUNDS, CBPIR_FLAG_NO_OVERFLOW, CBPIR_IF_VERIFIED}
 import stage1.kova_hir_region_effect.{HirVisit, WriteSetSummary, effect_walk, empty_write_set, walk_hir_effects}
 import stage1.storage.vec.{DomainVec}
 import stage1.pir.pco_plan
@@ -75,11 +75,15 @@ pub fn pco_indexed_site(hir: TypedHir, key: FunctionKey, fid: u32, id: u32, stmt
     let rhs_type = if rhs == HIR_NONE { "" } else {
         hir.pool.canonical_type_key(hir.exprs.index_get(hir_i64(rhs)).type_id)
     }
-    return Some(SiteKey {
-        function_key: key, operation_id: operation, operation_kind: op, fact_kind: Some(predicate),
-        operand_identity: key_field(hir.pool.canonical_type_key(base_ty)) + key_field(rhs_type),
+    // The S5 origin already commits to the concrete typed body and ordinal.
+    // Arena numbers locate operands only and never enter the stable key.
+    let identity = OperationIdentity {
+        concrete_fn_id: key.format(), hir_id: id, is_statement: stmt, preorder: HIR_NONE,
+        operation_id: operation, operation_kind: op,
+        operand_identity: key_field(operation) + key_field(hir.pool.canonical_type_key(base_ty)) + key_field(rhs_type),
         type_identity: hir.pool.canonical_type_key(base_ty) + "/" + hir.pool.canonical_type_key(ty),
-        bit_width: width, signedness: hir_int_is_signed_kind(kind), control_flow_context: path })
+        bit_width: width, signedness: hir_int_is_signed_kind(kind), control_flow_context: path }
+    return Some(pco_build_site_key(key, identity, Some(predicate)))
 }
 
 // Diagnostic callers without a proof index can still identify a local site.
@@ -117,10 +121,14 @@ pub fn pco_slot(fid: u32, id: u32, stmt: bool) -> String {
     return PCO_VIEW + hir_fmt_u32(fid) + (if stmt { "/s/" } else { "/e/" }) + hir_fmt_u32(id)
 }
 
-pub fn pco_take(hir: TypedHir, fid: u32, id: u32, stmt: bool) -> u16 {
-    if !hir.attributes.contains(PCO_VIEW) { return 0 }
-    let key = pco_slot(fid, id, stmt)
-    let op = hir.attributes.remove(key) ?? { return 0 }
+pub fn pco_take(ctx: H2cCtx, pb: PodBuilder, id: u32, opcode: u16, aux: u32) -> u16 {
+    let hir = ctx.hir
+    if hir.attributes.get(PCO_VIEW) != Some("enabled") { return 0 }
+    let key = pco_slot(pb.hir_fn_id, id, opcode == CBPIR_OP_UPDATE)
+    let op = hir.attributes.get(key) ?? { return 0 }
+    if op == "" || op != cbpir_operation_kind(opcode, aux) { return 0 }
+    let _ = hir.attributes.remove(key)
+    let _ = ctx.consumed.insert(key, f"{pb.fn_id}/{pb.insts.len()}")
     if op == "index" { return CBPIR_FLAG_INBOUNDS }
     if op == "option.some" { return CBPIR_IF_VERIFIED }
     return CBPIR_FLAG_NO_OVERFLOW
