@@ -16,7 +16,7 @@ import stage1.direct_common.direct_cbpir.{
     CbpirCursor, StructPhysicalField, TaggedArg, enum_tag_size, variant_stride,
 }
 import stage1.direct_common.direct_obj.{ObjRelocEntry, ObjUnit}
-import stage1.direct_common.direct_types.{DirectAbi, DirectError, i64_to_u32, u32_to_i64}
+import stage1.direct_common.direct_types.{DirectAbi, DirectError, i64_to_u32, str_starts_with_ascii, u32_to_i64}
 import stage1.direct_x86_64.x64_cfg.{
     X64CfgPlan, X64CfgStats, X64ParallelCopy, X64PhiTransfer, X64Val, X64ValLoc,
     x64_emit_parallel_copies, x64_void_val,
@@ -37,9 +37,10 @@ import stage1.direct_x86_64.x64_lower_calls.{
 import stage1.direct_x86_64.x64_lower_ops.{
     X64CallEmitter, x64_alloc_val_slot, x64_emit_atomic, x64_emit_binary_ex,
     x64_emit_cast, x64_emit_const, x64_emit_extract, x64_emit_insert,
-    x64_emit_intop, x64_emit_unary, x64_load_i128, x64_materialize_to_slot,
-    x64_memcpy_rbp, x64_zero_rbp, x64_memcpy_reg, x64_ptr_elem_type, x64_store_gp_slot, x64_store_i128_slot,
-    x64_update_kind_to_binop, x64_val_load_gp, x64_zst_val,
+    x64_emit_intop, x64_emit_sym_addr, x64_emit_trap, x64_emit_unary, x64_load_i128,
+    x64_materialize_to_slot, x64_memcpy_rbp, x64_zero_rbp, x64_memcpy_reg, x64_ptr_elem_type,
+    x64_store_gp_slot, x64_store_i128_slot, x64_store_xmm_slot, x64_update_kind_to_binop,
+    x64_val_load_gp, x64_val_load_xmm, x64_zst_val,
 }
 import stage1.direct_x86_64.x64_promote.{
     X64PromoteConfig, X64PromotePlan, X64PromoteStats,
@@ -48,19 +49,21 @@ import stage1.direct_x86_64.x64_promote.{
 }
 import stage1.direct_x86_64.x64_sysv_plan.{x64_plan_unified_func}
 import stage1.pir.cbpir_format.{
-    CBPIR_FIELDF_SCOPED_MUT, CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_DPS_SRET,
+    CBPIR_FIELDF_SCOPED_MUT, CBPIR_FLAG_INBOUNDS, CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_DPS_SRET,
     CBPIR_IF_AUX_A, CBPIR_IF_SCOPED,
     CBPIR_NONE, CBPIR_OP_ADD, CBPIR_OP_ADDRESS_OF,
     CBPIR_OP_ADDR_LOCAL, CBPIR_OP_AGGREGATE, CBPIR_OP_ALIGNOF, CBPIR_OP_ALLOCA,
-    CBPIR_OP_ATOMIC_CMPXCHG, CBPIR_OP_ATOMIC_FENCE, CBPIR_OP_ATOMIC_LOAD,
+    CBPIR_OP_ARRAY_SUB, CBPIR_OP_ASSERT, CBPIR_OP_ATOMIC_CMPXCHG, CBPIR_OP_ATOMIC_FENCE, CBPIR_OP_ATOMIC_LOAD,
     CBPIR_OP_ATOMIC_SPIN_HINT, CBPIR_OP_BITCAST,
     CBPIR_OP_BIT_AND, CBPIR_OP_BIT_NOT, CBPIR_OP_BIT_OR, CBPIR_OP_BIT_XOR,
     CBPIR_OP_BLOCK, CBPIR_OP_BRANCH, CBPIR_OP_BRANCH_HINT, CBPIR_OP_BREAK,
     CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CAST, CBPIR_OP_CLOSURE, CBPIR_OP_CONST,
     CBPIR_OP_CONTINUE, CBPIR_OP_COPY, CBPIR_OP_DEFER, CBPIR_OP_DEREF, CBPIR_OP_DIV,
-    CBPIR_OP_ENUM_CTOR, CBPIR_OP_EQ, CBPIR_OP_EXPR_STMT, CBPIR_OP_EXTRACT, CBPIR_OP_FIELD, CBPIR_OP_FN_ADDR,
+    CBPIR_OP_ENUM_CTOR, CBPIR_OP_EQ, CBPIR_OP_EXPR_STMT, CBPIR_OP_EXTRACT, CBPIR_OP_FIELD,
+    CBPIR_OP_FMT_SPEC, CBPIR_OP_FN_ADDR,
     CBPIR_OP_MATCH, CBPIR_OP_MATCH_ARM, CBPIR_OP_WRAP, CBPIR_OP_CATCH, CBPIR_OP_ORELSE, CBPIR_OP_TRY,
-    CBPIR_TY_ENUM, CBPIR_TY_ERRUNION, CBPIR_TY_RES, CBPIR_TY_OPT, CBPIR_TY_DYN,
+    CBPIR_TY_ARRAY, CBPIR_TY_BOOL, CBPIR_TY_ENUM, CBPIR_TY_ERRUNION, CBPIR_TY_RES, CBPIR_TY_OPT,
+    CBPIR_TY_DYN, CBPIR_TY_SLICE, CBPIR_TY_SLICE_MUT,
     CBPIR_PAT_DEFAULT, CBPIR_PAT_NONE, CBPIR_PAT_VARIANT, CBPIR_PAT_ERRUNION, CBPIR_PAT_SOME,
     CBPIR_PAT_NONE_OPT, CBPIR_PAT_OK, CBPIR_PAT_ERR, CBPIR_WRAP_NONE, CBPIR_WRAP_ERR,
     CBPIR_OP_FOR, CBPIR_OP_GE, CBPIR_OP_GT, CBPIR_OP_IF_EXPR, CBPIR_OP_INSERT,
@@ -69,7 +72,8 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_NE, CBPIR_OP_NEG, CBPIR_OP_NOP, CBPIR_OP_NOT, CBPIR_OP_PARAM,
     CBPIR_OP_PHI, CBPIR_OP_PTR_LOAD, CBPIR_OP_PTR_STORE, CBPIR_OP_REM,
     CBPIR_OP_RETURN, CBPIR_OP_SET, CBPIR_OP_SHL, CBPIR_OP_SHR, CBPIR_OP_SIZEOF,
-    CBPIR_OP_STORE, CBPIR_OP_STRUCT_SPREAD, CBPIR_OP_SUB, CBPIR_OP_SWITCH,
+    CBPIR_OP_SLICE_INDEX, CBPIR_OP_SLICE_LEN, CBPIR_OP_SLICE_SUB,
+    CBPIR_OP_STORE, CBPIR_OP_STRING_SUB, CBPIR_OP_STRUCT_SPREAD, CBPIR_OP_SUB, CBPIR_OP_SWITCH,
     CBPIR_OP_UNREACHABLE, CBPIR_OP_UPDATE, CBPIR_OP_VAR, CBPIR_OP_VOID_VAL,
     CBPIR_OP_WHILE, CBPIR_OP_WIDEN, CBPIR_OP_WITH_EXPR, CBPIR_TY_PTR, CBPIR_TY_PTR_MUT, CBPIR_TY_REF,
     CBPIR_TY_STRUCT, CBPIR_XTAG_BINDING, CBPIR_XTAG_BLOCK, CBPIR_XTAG_CONST,
@@ -103,6 +107,7 @@ pub struct X64Loop {
 
 pub struct X64Cleanup {
     pub defer_block: u32,
+    pub fmt_buf_slot: Option[i64],
 }
 
 pub struct X64Place {
@@ -356,10 +361,207 @@ fn store_place(ctx: X64BodyCtx, pl: X64Place, val: X64Val) {
     x64_memcpy_reg(ctx.code, reg_r10(), 0, reg_rbp(), tmp, pl.size)
 }
 
+fn x64_slice_view[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
+                                     base_id: u32, is_array: bool) -> Result[i64, DirectError] {
+    let cur = ctx.cur
+    let c = ctx.code
+    let win64 = ctx.abi == DirectAbi.Win64
+    let arg0 = if win64 { reg_rcx() } else { reg_rdi() }
+    let s = ctx.frame.alloc_slot(16, 8)
+    if is_array {
+        let pl = eval_place(ctx, call_em, base_id) catch {
+            let v = eval_val(ctx, call_em, base_id)?
+            let al = cur.type_layout_for_abi(v.type_id, ctx.abi)?
+            let at = cur.type_row(v.type_id)?
+            let el = cur.type_layout_for_abi(at.first, ctx.abi)?
+            let base_off = ctx.frame.alloc_slot(if al.size > 0 { al.size } else { 8 }, if al.align > 0 { al.align } else { 8 })
+            x64_materialize_to_slot(c, ctx.unit, ctx.abi, ctx.frame, v, base_off, al.size, false)
+            let cnt = if el.size > 0 { al.size / el.size } else { 0 }
+            c.lea_mem(reg_rax(), reg_rbp(), base_off)
+            c.store_mem(reg_rax(), reg_rbp(), s, 8)
+            c.mov_ri64(reg_rax(), builtin.bitcast[u64](cnt))
+            c.store_mem(reg_rax(), reg_rbp(), s + 8, 8)
+            return Ok(s)
+        }
+        let at = cur.type_row(pl.type_id)?
+        let el = cur.type_layout_for_abi(at.first, ctx.abi)?
+        let cnt = if el.size > 0 { pl.size / el.size } else { 0 }
+        if let Some(off) = pl.rbp_off {
+            c.lea_mem(reg_rax(), reg_rbp(), off)
+        } else {
+            let ps = pl.ptr_slot ?? 0
+            c.load_mem(reg_rax(), reg_rbp(), ps, 8, false)
+        }
+        c.store_mem(reg_rax(), reg_rbp(), s, 8)
+        c.mov_ri64(reg_rax(), builtin.bitcast[u64](cnt))
+        c.store_mem(reg_rax(), reg_rbp(), s + 8, 8)
+        return Ok(s)
+    }
+    let v = eval_val(ctx, call_em, base_id)?
+    if cur.is_text(v.type_id) {
+        let base_off = match v.loc {
+            X64ValLoc.StackSlot(off, 24, _, _) => off,
+            _ => {
+                let tmp = ctx.frame.alloc_slot(24, 8)
+                x64_materialize_to_slot(c, ctx.unit, ctx.abi, ctx.frame, v, tmp, 24, false)
+                tmp
+            },
+        }
+        ctx.frame.reserve_outgoing_bytes(if win64 { 32 } else { 0 })
+        c.lea_mem(arg0, reg_rbp(), base_off)
+        c.call_sym(ctx.unit.intern_sym("keel_str_data"))
+        c.store_mem(reg_rax(), reg_rbp(), s, 8)
+        c.lea_mem(arg0, reg_rbp(), base_off)
+        c.call_sym(ctx.unit.intern_sym("keel_str_value_byte_len"))
+        c.store_mem(reg_rax(), reg_rbp(), s + 8, 8)
+        return Ok(s)
+    }
+    let vt = cur.type_row(v.type_id)?
+    if vt.kind == CBPIR_TY_ARRAY {
+        let al = cur.type_layout_for_abi(v.type_id, ctx.abi)?
+        let el = cur.type_layout_for_abi(vt.first, ctx.abi)?
+        let base_off = ctx.frame.alloc_slot(if al.size > 0 { al.size } else { 8 }, if al.align > 0 { al.align } else { 8 })
+        x64_materialize_to_slot(c, ctx.unit, ctx.abi, ctx.frame, v, base_off, al.size, false)
+        let cnt = if el.size > 0 { al.size / el.size } else { 0 }
+        c.lea_mem(reg_rax(), reg_rbp(), base_off)
+        c.store_mem(reg_rax(), reg_rbp(), s, 8)
+        c.mov_ri64(reg_rax(), builtin.bitcast[u64](cnt))
+        c.store_mem(reg_rax(), reg_rbp(), s + 8, 8)
+        return Ok(s)
+    }
+    if vt.kind != CBPIR_TY_SLICE && vt.kind != CBPIR_TY_SLICE_MUT {
+        return Err(DirectError.Fallback("direct_x86_64: non-slice base in slice op"))
+    }
+    x64_materialize_to_slot(c, ctx.unit, ctx.abi, ctx.frame, v, s, 16, false)
+    return Ok(s)
+}
+
+fn x64_slice_elem_place[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
+                                           ins: CbpirInst) -> Result[X64Place, DirectError] {
+    let cur = ctx.cur
+    let c = ctx.code
+    let args = DomainVec[TaggedArg].new()
+    defer args.drop()
+    cur.parse_tagged_args(ins.op0, ins.op1, args)?
+    if args.len() < 2 { return Err(DirectError.InvalidCbpir("SLICE_INDEX missing args")) }
+    let s = x64_slice_view(ctx, call_em, args.index_get(0).payload, false)?
+    let idx = eval_val(ctx, call_em, args.index_get(1).payload)?
+    let el = cur.type_layout_for_abi(ins.type_id, ctx.abi)?
+    let idx_s = ctx.frame.alloc_slot(8, 8)
+    x64_val_load_gp(c, ctx.unit, ctx.abi, idx, reg_rax())
+    c.store_mem(reg_rax(), reg_rbp(), idx_s, 8)
+    if (ins.flags & CBPIR_FLAG_INBOUNDS) == 0 {
+        let ok_lbl = c.new_label()
+        c.load_mem(reg_r10(), reg_rbp(), idx_s, 8, false)
+        c.load_mem(reg_r11(), reg_rbp(), s + 8, 8, false)
+        c.alu_rr(ALU_CMP, reg_r10(), reg_r11(), 64)
+        c.jcc_label(X64Cond.B, ok_lbl)
+        x64_emit_trap(ctx.unit, c, ctx.frame, ctx.abi, 2, "slice index out of bounds")?
+        c.bind_label(ok_lbl)
+    }
+    c.load_mem(reg_rcx(), reg_rbp(), idx_s, 8, false)
+    if el.size == 0 {
+        c.mov_ri64(reg_rcx(), 0)
+    } else if el.size != 1 {
+        c.mov_ri64(reg_rdx(), builtin.bitcast[u64](el.size))
+        c.imul_rr64(reg_rcx(), reg_rdx())
+    }
+    c.load_mem(reg_rax(), reg_rbp(), s, 8, false)
+    c.add_rr64(reg_rax(), reg_rcx())
+    let p_slot = ctx.frame.alloc_slot(8, 8)
+    c.store_mem(reg_rax(), reg_rbp(), p_slot, 8)
+    return Ok(X64Place {
+        rbp_off: None, ptr_slot: Some(p_slot), type_id: ins.type_id,
+        size: el.size, is_float: el.is_float, is_signed: el.is_signed,
+        promoted_reg: None,
+    })
+}
+
+fn lower_x64_subrange[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
+                                         inst_local: u32, ins: CbpirInst) -> Result[X64Val, DirectError] {
+    let cur = ctx.cur
+    let c = ctx.code
+    let win64 = ctx.abi == DirectAbi.Win64
+    let args = DomainVec[TaggedArg].new()
+    defer args.drop()
+    cur.parse_tagged_args(ins.op0, ins.op1, args)?
+    if args.len() < 3 { return Err(DirectError.InvalidCbpir("subrange missing args")) }
+    let s = x64_slice_view(ctx, call_em, args.index_get(0).payload, ins.opcode == CBPIR_OP_ARRAY_SUB)?
+    let first_v = eval_val(ctx, call_em, args.index_get(1).payload)?
+    let first_s = ctx.frame.alloc_slot(8, 8)
+    x64_val_load_gp(c, ctx.unit, ctx.abi, first_v, reg_rax())
+    c.store_mem(reg_rax(), reg_rbp(), first_s, 8)
+    let last_v = eval_val(ctx, call_em, args.index_get(2).payload)?
+    let last_s = ctx.frame.alloc_slot(8, 8)
+    x64_val_load_gp(c, ctx.unit, ctx.abi, last_v, reg_rax())
+    c.store_mem(reg_rax(), reg_rbp(), last_s, 8)
+
+    let ok1 = c.new_label()
+    c.load_mem(reg_rax(), reg_rbp(), last_s, 8, false)
+    c.load_mem(reg_r11(), reg_rbp(), s + 8, 8, false)
+    c.alu_rr(ALU_CMP, reg_rax(), reg_r11(), 64)
+    c.jcc_label(X64Cond.Be, ok1)
+    x64_emit_trap(ctx.unit, c, ctx.frame, ctx.abi, 2, "slice range out of bounds")?
+    c.bind_label(ok1)
+
+    let ok2 = c.new_label()
+    c.load_mem(reg_r10(), reg_rbp(), first_s, 8, false)
+    c.load_mem(reg_rax(), reg_rbp(), last_s, 8, false)
+    c.alu_rr(ALU_CMP, reg_r10(), reg_rax(), 64)
+    c.jcc_label(X64Cond.Be, ok2)
+    x64_emit_trap(ctx.unit, c, ctx.frame, ctx.abi, 2, "slice range out of bounds")?
+    c.bind_label(ok2)
+
+    c.load_mem(reg_rax(), reg_rbp(), last_s, 8, false)
+    c.load_mem(reg_r10(), reg_rbp(), first_s, 8, false)
+    c.sub_rr64(reg_rax(), reg_r10())
+    if ins.opcode == CBPIR_OP_STRING_SUB {
+        let len_s = ctx.frame.alloc_slot(8, 8)
+        let ptr_s = ctx.frame.alloc_slot(8, 8)
+        let out_slot = ctx.frame.alloc_slot(24, 8)
+        c.store_mem(reg_rax(), reg_rbp(), len_s, 8)
+        c.load_mem(reg_r11(), reg_rbp(), s, 8, false)
+        c.add_rr64(reg_r11(), reg_r10())
+        c.store_mem(reg_r11(), reg_rbp(), ptr_s, 8)
+        ctx.frame.reserve_outgoing_bytes(if win64 { 32 } else { 0 })
+        let arg0 = if win64 { reg_rcx() } else { reg_rdi() }
+        let arg1 = if win64 { reg_rdx() } else { reg_rsi() }
+        let arg2 = if win64 { reg_r8() } else { reg_rdx() }
+        let arg3 = if win64 { reg_r9() } else { reg_rcx() }
+        c.lea_mem(arg0, reg_rbp(), out_slot)
+        c.load_mem(arg1, reg_rbp(), ptr_s, 8, false)
+        c.load_mem(arg2, reg_rbp(), len_s, 8, false)
+        c.mov_ri64(arg3, 0)
+        c.call_sym(ctx.unit.intern_sym("keel_str_value_copy"))
+        let out = X64Val { loc: X64ValLoc.StackSlot(out_slot, 24, false, false), type_id: ins.type_id }
+        cache_ssa(ctx, inst_local, out)
+        return Ok(out)
+    }
+    let elem_tid = (cur.type_row(ins.type_id)?).first
+    let el = cur.type_layout_for_abi(elem_tid, ctx.abi)?
+    c.store_mem(reg_rax(), reg_rbp(), s + 8, 8)
+    c.load_mem(reg_rcx(), reg_rbp(), first_s, 8, false)
+    if el.size == 0 {
+        c.mov_ri64(reg_rcx(), 0)
+    } else if el.size != 1 {
+        c.mov_ri64(reg_rdx(), builtin.bitcast[u64](el.size))
+        c.imul_rr64(reg_rcx(), reg_rdx())
+    }
+    c.load_mem(reg_rax(), reg_rbp(), s, 8, false)
+    c.add_rr64(reg_rax(), reg_rcx())
+    c.store_mem(reg_rax(), reg_rbp(), s, 8)
+    let out = X64Val { loc: X64ValLoc.StackSlot(s, 16, false, false), type_id: ins.type_id }
+    cache_ssa(ctx, inst_local, out)
+    return Ok(out)
+}
+
 fn eval_place[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C, val_or_inst: u32) -> Result[X64Place, DirectError] {
     let cur = ctx.cur
     let il = resolve_inst_local(ctx, val_or_inst)
     let ins = cur.inst_row(u32_to_i64(ctx.pod.insts_start) + u32_to_i64(il))?
+    if ins.opcode == CBPIR_OP_SLICE_INDEX {
+        return x64_slice_elem_place(ctx, call_em, ins)
+    }
     if ins.opcode == CBPIR_OP_VAR {
         let Some(loc) = ctx.find_local(ins.op0) else {
             return Err(DirectError.InvalidCbpir("x64 place VAR local not found"))
@@ -475,6 +677,12 @@ fn emit_cleanups_to[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C, target_depth
     while i > target_depth {
         i -= 1
         let ent = ctx.cleanups.index_get(i)
+        if let Some(bs) = ent.fmt_buf_slot {
+            ctx.frame.reserve_outgoing_bytes(if ctx.abi == DirectAbi.Win64 { 32 } else { 0 })
+            let arg0 = if ctx.abi == DirectAbi.Win64 { reg_rcx() } else { reg_rdi() }
+            ctx.code.load_mem(arg0, reg_rbp(), bs, 8, false)
+            ctx.code.call_sym(ctx.unit.intern_sym("keel_buf_free"))
+        }
         if ent.defer_block != CBPIR_NONE {
             let saved_term = ctx.is_terminated()
             ctx.set_terminated(false)
@@ -483,6 +691,238 @@ fn emit_cleanups_to[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C, target_depth
         }
     }
     return Ok(void)
+}
+
+fn emit_x64_assert_fail(ctx: X64BodyCtx, msg: X64Val) {
+    let c = ctx.code
+    let cur = ctx.cur
+    let win64 = ctx.abi == DirectAbi.Win64
+    ctx.frame.reserve_outgoing_bytes(if win64 { 32 } else { 0 })
+    let arg0 = if win64 { reg_rcx() } else { reg_rdi() }
+    let arg1 = if win64 { reg_rdx() } else { reg_rsi() }
+    if cur.is_text(msg.type_id) {
+        let msg_slot = match msg.loc {
+            X64ValLoc.StackSlot(off, 24, _, _) => off,
+            _ => {
+                let s = ctx.frame.alloc_slot(24, 8)
+                x64_materialize_to_slot(c, ctx.unit, ctx.abi, ctx.frame, msg, s, 24, false)
+                s
+            },
+        }
+        let scratch_slot = ctx.frame.alloc_slot(24, 8)
+        c.lea_mem(arg0, reg_rbp(), msg_slot)
+        c.lea_mem(arg1, reg_rbp(), scratch_slot)
+        c.call_sym(ctx.unit.intern_sym("keel_str_value_cstr"))
+        c.mov_rr64(arg1, reg_rax())
+    } else {
+        x64_val_load_gp(c, ctx.unit, ctx.abi, msg, arg1)
+    }
+    c.mov_ri64(arg0, 8)
+    c.call_sym(ctx.unit.intern_sym("keel_trap_with_kind"))
+    c.ud2()
+}
+
+fn emit_x64_fmt_push_item(ctx: X64BodyCtx, buf_slot: i64, spec: String,
+                          item: X64Val) -> Result[void, DirectError] {
+    let cur = ctx.cur
+    let c = ctx.code
+    let win64 = ctx.abi == DirectAbi.Win64
+    ctx.frame.reserve_outgoing_bytes(if win64 { 32 } else { 0 })
+    let arg0 = if win64 { reg_rcx() } else { reg_rdi() }
+    let arg1 = if win64 { reg_rdx() } else { reg_rsi() }
+    let arg2 = if win64 { reg_r8() } else { reg_rdx() }
+    let b_span = ctx.unit.intern_sym("keel_buf_push_span")
+    let b_byte = ctx.unit.intern_sym("keel_buf_push_byte")
+    let it_row = cur.type_row(item.type_id)?
+    if cur.is_text(item.type_id) {
+        let soff = match item.loc {
+            X64ValLoc.StackSlot(off, 24, _, _) => off,
+            _ => {
+                let s = ctx.frame.alloc_slot(24, 8)
+                x64_materialize_to_slot(c, ctx.unit, ctx.abi, ctx.frame, item, s, 24, false)
+                s
+            },
+        }
+        if spec == "?" {
+            c.load_mem(arg0, reg_rbp(), buf_slot, 8, false)
+            c.mov_ri64(arg1, 34)
+            c.call_sym(b_byte)
+        }
+        let heap_lbl = c.new_label()
+        let push_lbl = c.new_label()
+        c.load_mem(reg_r10(), reg_rbp(), soff + 23, 1, false)
+        c.cmp_ri(reg_r10(), 64, 64)
+        c.jcc_label(X64Cond.Ae, heap_lbl)
+        c.lea_mem(arg1, reg_rbp(), soff)
+        c.mov_rr64(arg2, reg_r10())
+        c.jmp_label(push_lbl)
+        c.bind_label(heap_lbl)
+        c.load_mem(arg1, reg_rbp(), soff, 8, false)
+        c.load_mem(arg2, reg_rbp(), soff + 16, 4, false)
+        c.bind_label(push_lbl)
+        c.load_mem(arg0, reg_rbp(), buf_slot, 8, false)
+        c.call_sym(b_span)
+        if spec == "?" {
+            c.load_mem(arg0, reg_rbp(), buf_slot, 8, false)
+            c.mov_ri64(arg1, 34)
+            c.call_sym(b_byte)
+        }
+        return Ok(void)
+    }
+    if it_row.kind == CBPIR_TY_BOOL {
+        let s_t = ctx.unit.intern_cstr("true")?
+        let s_f = ctx.unit.intern_cstr("false")?
+        let f_lbl = c.new_label()
+        let p_lbl = c.new_label()
+        x64_val_load_gp(c, ctx.unit, ctx.abi, item, reg_rax())
+        c.cmp_ri(reg_rax(), 0, 8)
+        c.jcc_label(X64Cond.E, f_lbl)
+        x64_emit_sym_addr(c, ctx.unit, ctx.abi, arg1, s_t, false)
+        c.mov_ri64(arg2, 4)
+        c.jmp_label(p_lbl)
+        c.bind_label(f_lbl)
+        x64_emit_sym_addr(c, ctx.unit, ctx.abi, arg1, s_f, false)
+        c.mov_ri64(arg2, 5)
+        c.bind_label(p_lbl)
+        c.load_mem(arg0, reg_rbp(), buf_slot, 8, false)
+        c.call_sym(b_span)
+        return Ok(void)
+    }
+    let il = cur.type_layout_for_abi(item.type_id, ctx.abi)?
+    let is_signed = !il.is_float && il.is_signed && spec != "x" && spec != "X"
+    if !il.is_float && is_signed && spec == "" {
+        x64_val_load_gp(c, ctx.unit, ctx.abi, item, reg_rax())
+        if il.size < 8 { c.sign_or_zero_extend(reg_rax(), il.size * 8, true) }
+        c.mov_rr64(arg1, reg_rax())
+        c.load_mem(arg0, reg_rbp(), buf_slot, 8, false)
+        c.call_sym(ctx.unit.intern_sym("keel_buf_push_i64"))
+        return Ok(void)
+    }
+    let arg_s = ctx.frame.alloc_slot(8, 8)
+    if il.is_float {
+        x64_val_load_xmm(c, item, xmm_0(), il.size == 8)
+        if il.size == 4 { c.cvtss2sd(xmm_0(), xmm_0()) }
+        x64_store_xmm_slot(c, xmm_0(), arg_s, true)
+    } else {
+        x64_val_load_gp(c, ctx.unit, ctx.abi, item, reg_rax())
+        if il.size < 8 { c.sign_or_zero_extend(reg_rax(), il.size * 8, is_signed) }
+        c.store_mem(reg_rax(), reg_rbp(), arg_s, 8)
+    }
+    let fmt_str = if il.is_float {
+        if spec != "" && str_starts_with_ascii(spec, ".") { "%" + spec } else { "%.17g" }
+    } else if spec == "x" {
+        "%llx"
+    } else if spec == "X" {
+        "%llX"
+    } else if is_signed {
+        "%lld"
+    } else {
+        "%llu"
+    }
+    let fmt_sym = ctx.unit.intern_cstr(fmt_str)?
+    let tmp_buf = ctx.frame.alloc_slot(384, 8)
+    c.lea_mem(arg0, reg_rbp(), tmp_buf)
+    c.mov_ri64(arg1, 384)
+    x64_emit_sym_addr(c, ctx.unit, ctx.abi, arg2, fmt_sym, false)
+    if win64 {
+        if il.is_float {
+            c.movsd_load(xmm_3(), reg_rbp(), arg_s)
+            c.load_mem(reg_r9(), reg_rbp(), arg_s, 8, false)
+        } else {
+            c.load_mem(reg_r9(), reg_rbp(), arg_s, 8, false)
+        }
+    } else {
+        if il.is_float {
+            c.movsd_load(xmm_0(), reg_rbp(), arg_s)
+            c.mov_ri64(reg_rax(), 1)
+        } else {
+            c.load_mem(reg_rcx(), reg_rbp(), arg_s, 8, false)
+            c.mov_ri64(reg_rax(), 0)
+        }
+    }
+    c.call_sym(ctx.unit.intern_sym("keel_format_snprintf"))
+    c.lea_mem(arg0, reg_rbp(), tmp_buf)
+    c.call_sym(ctx.unit.intern_sym("strlen"))
+    c.mov_rr64(arg2, reg_rax())
+    c.lea_mem(arg1, reg_rbp(), tmp_buf)
+    c.load_mem(arg0, reg_rbp(), buf_slot, 8, false)
+    c.call_sym(b_span)
+    return Ok(void)
+}
+
+fn lower_fmt_spec[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
+                                     inst_local: u32, ins: CbpirInst) -> Result[X64Val, DirectError] {
+    let cur = ctx.cur
+    let c = ctx.code
+    let win64 = ctx.abi == DirectAbi.Win64
+    let targs = DomainVec[TaggedArg].new()
+    defer targs.drop()
+    cur.parse_tagged_args(ins.op0, ins.op1, targs)?
+    ctx.frame.reserve_outgoing_bytes(if win64 { 32 } else { 0 })
+    let arg0 = if win64 { reg_rcx() } else { reg_rdi() }
+    let arg1 = if win64 { reg_rdx() } else { reg_rsi() }
+    let arg2 = if win64 { reg_r8() } else { reg_rdx() }
+    let arg3 = if win64 { reg_r9() } else { reg_rcx() }
+    let buf_slot = ctx.frame.alloc_slot(8, 8)
+    c.call_sym(ctx.unit.intern_sym("keel_buf_new"))
+    c.store_mem(reg_rax(), reg_rbp(), buf_slot, 8)
+    let cleanup_depth = ctx.cleanups.len()
+    ctx.cleanups.push(X64Cleanup { defer_block: CBPIR_NONE, fmt_buf_slot: Some(buf_slot) })
+    let b_span = ctx.unit.intern_sym("keel_buf_push_span")
+    let mut ti: i64 = 0
+    while ti < targs.len() {
+        let a0 = targs.index_get(ti)
+        if a0.tag == CBPIR_XTAG_CONST && u32_to_i64(a0.payload) < cur.const_count {
+            let k = cur.const_row(a0.payload)?
+            if k.len_or_hi > 0 {
+                let piece = cur.slice_str(builtin.bitcast[i64](k.bits_or_off), u32_to_i64(k.len_or_hi))?
+                let psym = ctx.unit.intern_cstr(piece)?
+                c.load_mem(arg0, reg_rbp(), buf_slot, 8, false)
+                x64_emit_sym_addr(c, ctx.unit, ctx.abi, arg1, psym, false)
+                c.mov_ri64(arg2, builtin.bitcast[u64](u32_to_i64(k.len_or_hi)))
+                c.call_sym(b_span)
+            }
+        }
+        ti += 1
+        if ti + 1 >= targs.len() { break }
+        let sp_arg = targs.index_get(ti)
+        let mut spec = if sp_arg.tag == CBPIR_XTAG_SYM {
+            cur.sym_str(sp_arg.payload)?
+        } else if sp_arg.tag == CBPIR_XTAG_CONST && u32_to_i64(sp_arg.payload) < cur.const_count {
+            let sc = cur.const_row(sp_arg.payload)?
+            cur.slice_str(builtin.bitcast[i64](sc.bits_or_off), u32_to_i64(sc.len_or_hi))?
+        } else {
+            ""
+        }
+        if spec == "-" { spec = "" }
+        let item = eval_val(ctx, call_em, targs.index_get(ti + 1).payload)?
+        ti += 2
+        if ctx.is_terminated() {
+            while ctx.cleanups.len() > cleanup_depth { let _ = ctx.cleanups.pop() }
+            return Ok(x64_void_val())
+        }
+        emit_x64_fmt_push_item(ctx, buf_slot, spec, item)?
+    }
+    let out_slot = ctx.frame.alloc_slot(24, 8)
+    let txt_s = ctx.frame.alloc_slot(8, 8)
+    let len_s = ctx.frame.alloc_slot(8, 8)
+    c.load_mem(arg0, reg_rbp(), buf_slot, 8, false)
+    c.call_sym(ctx.unit.intern_sym("keel_buf_as_str"))
+    c.store_mem(reg_rax(), reg_rbp(), txt_s, 8)
+    c.load_mem(arg0, reg_rbp(), buf_slot, 8, false)
+    c.call_sym(ctx.unit.intern_sym("keel_buf_byte_len"))
+    c.store_mem(reg_rax(), reg_rbp(), len_s, 8)
+    c.lea_mem(arg0, reg_rbp(), out_slot)
+    c.load_mem(arg1, reg_rbp(), txt_s, 8, false)
+    c.load_mem(arg2, reg_rbp(), len_s, 8, false)
+    c.mov_ri64(arg3, 0)
+    c.call_sym(ctx.unit.intern_sym("keel_str_value_copy"))
+    c.load_mem(arg0, reg_rbp(), buf_slot, 8, false)
+    c.call_sym(ctx.unit.intern_sym("keel_buf_free"))
+    while ctx.cleanups.len() > cleanup_depth { let _ = ctx.cleanups.pop() }
+    let out = X64Val { loc: X64ValLoc.StackSlot(out_slot, 24, false, false), type_id: ins.type_id }
+    cache_ssa(ctx, inst_local, out)
+    return Ok(out)
 }
 
 fn emit_return_val[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C, rv: X64Val) -> Result[void, DirectError] {
@@ -1053,7 +1493,7 @@ fn lower_inst[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
         return slot_value(ctx, ins.type_id, s)
     }
     if op == CBPIR_OP_BRANCH_HINT { return eval_val(ctx, call_em, ins.op0) }
-    if op == CBPIR_OP_EXPR_STMT {
+    if op == CBPIR_OP_EXPR_STMT || (op == CBPIR_OP_ASSERT && (ins.flags & CBPIR_IF_AUX_A) != 0) {
         let targs = DomainVec[TaggedArg].new()
         defer targs.drop()
         cur.parse_tagged_args(ins.op0, ins.op1, targs)?
@@ -1063,6 +1503,58 @@ fn lower_inst[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
                 let _ = eval_val(ctx, call_em, a.payload)?
             }
         }
+        return Ok(x64_void_val())
+    }
+    if op == CBPIR_OP_ARRAY_SUB || op == CBPIR_OP_SLICE_SUB || op == CBPIR_OP_STRING_SUB {
+        return lower_x64_subrange(ctx, call_em, inst_local, ins)
+    }
+    if op == CBPIR_OP_SLICE_LEN {
+        let targs = DomainVec[TaggedArg].new()
+        defer targs.drop()
+        cur.parse_tagged_args(ins.op0, ins.op1, targs)?
+        if targs.len() < 1 { return Err(DirectError.InvalidCbpir("SLICE_LEN missing arg")) }
+        let s = x64_slice_view(ctx, call_em, targs.index_get(0).payload, false)?
+        let out_off = ctx.frame.alloc_slot(8, 8)
+        c.load_mem(reg_rax(), reg_rbp(), s + 8, 8, false)
+        c.store_mem(reg_rax(), reg_rbp(), out_off, 8)
+        let out = X64Val { loc: X64ValLoc.StackSlot(out_off, 8, true, false), type_id: ins.type_id }
+        cache_ssa(ctx, inst_local, out)
+        return Ok(out)
+    }
+    if op == CBPIR_OP_SLICE_INDEX {
+        let pl = x64_slice_elem_place(ctx, call_em, ins)?
+        if pl.size <= 0 {
+            let z = x64_zst_val(pl.type_id)
+            cache_ssa(ctx, inst_local, z)
+            return Ok(z)
+        }
+        let el = cur.type_layout_for_abi(pl.type_id, ctx.abi)?
+        let out_off = ctx.frame.alloc_slot(el.size, el.align)
+        let ps = pl.ptr_slot ?? 0
+        c.load_mem(reg_rax(), reg_rbp(), ps, 8, false)
+        x64_memcpy_reg(c, reg_rbp(), out_off, reg_rax(), 0, el.size)
+        let out = X64Val { loc: X64ValLoc.StackSlot(out_off, el.size, el.is_signed, el.is_float), type_id: pl.type_id }
+        cache_ssa(ctx, inst_local, out)
+        return Ok(out)
+    }
+    if op == CBPIR_OP_FMT_SPEC {
+        return lower_fmt_spec(ctx, call_em, inst_local, ins)
+    }
+    if op == CBPIR_OP_ASSERT {
+        let targs = DomainVec[TaggedArg].new()
+        defer targs.drop()
+        cur.parse_tagged_args(ins.op0, ins.op1, targs)?
+        if targs.len() < 2 { return Err(DirectError.InvalidCbpir("ASSERT missing args")) }
+        let ok_v = eval_val(ctx, call_em, targs.index_get(0).payload)?
+        if ctx.is_terminated() { return Ok(x64_void_val()) }
+        let ok_lbl = c.new_label()
+        x64_val_load_gp(c, ctx.unit, ctx.abi, ok_v, reg_rax())
+        c.cmp_ri(reg_rax(), 0, 8)
+        c.jcc_label(X64Cond.Ne, ok_lbl)
+        let msg_v = eval_val(ctx, call_em, targs.index_get(1).payload)?
+        if !ctx.is_terminated() { emit_x64_assert_fail(ctx, msg_v) }
+        ctx.set_terminated(false)
+        c.bind_label(ok_lbl)
         return Ok(x64_void_val())
     }
     if op == CBPIR_OP_PARAM {
@@ -1459,7 +1951,7 @@ fn lower_inst[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
         if (ins.flags & CBPIR_IF_AUX_A) != 0 {
             return Err(DirectError.Fallback("direct_x86_64: errdefer unsupported pending error-exit tracking"))
         }
-        ctx.cleanups.push(X64Cleanup { defer_block: ins.op0 })
+        ctx.cleanups.push(X64Cleanup { defer_block: ins.op0, fmt_buf_slot: None })
         return Ok(x64_void_val())
     }
     if op == CBPIR_OP_RETURN {

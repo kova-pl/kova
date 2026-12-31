@@ -860,7 +860,16 @@ keel_cancel_state_t* keel_task_ambient_cancel(void) {
 
 uint64_t keel_task_deadline_ns(void) {
     const keel_cancel_state_t* cancel = keel_task_io_cancel();
-    return cancel && cancel->deadline_ns > 0 ? (uint64_t)cancel->deadline_ns : 0;
+    uint64_t limit = cancel && cancel->deadline_ns > 0 ? (uint64_t)cancel->deadline_ns : 0;
+    keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
+    if (sl_ctx && !sl_ctx->cancel_shield_depth && !sl_ctx->cleanup_depth) {
+        const keel_cancel_state_t* inherited = keel_current_frame()->cancel_state;
+        if (inherited && inherited->deadline_ns > 0) {
+            uint64_t inh_ns = (uint64_t)inherited->deadline_ns;
+            if (!limit || inh_ns < limit) limit = inh_ns;
+        }
+    }
+    return limit;
 }
 
 keel_cancel_state_t* keel_task_stackless_cancel(void) {

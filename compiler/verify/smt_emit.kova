@@ -351,19 +351,20 @@ pub fn smt_sort(ty: SmtType) -> String {
 pub fn smt_sanitize_ident(raw: String) -> String {
     let n = byte_len(raw)
     if n == 0 { return "v_anon" }
-    let mut out = ""
+    let mut buf = Buf.new()
     let mut i: i64 = 0
     while i < n {
         let ch = byte_at(raw, i)
         let ok = (ch >= 97 && ch <= 122) || (ch >= 65 && ch <= 90) ||
                  (ch >= 48 && ch <= 57) || ch == 95
         if ok {
-            out = out + byte_slice(raw, i, i + 1)
+            buf.append(byte_slice(raw, i, i + 1))
         } else {
-            out = out + "_"
+            buf.append("_")
         }
         i += 1
     }
+    let out = buf.finish()
     let first = byte_at(out, 0)
     if first >= 48 && first <= 57 {
         return "v_" + out
@@ -925,13 +926,16 @@ impl SmtScript {
     }
 
     pub fn render_base_prefix(self, goal_expr: String, assert_limit: i64) -> String {
-        let mut out = ""
+        let mut out = Buf.new()
         let mut i: i64 = 0
         while i < self.comments.len() {
-            out = out + "; " + self.comments.index_get(i) + "\n"
+            out.append("; ")
+            out.append(self.comments.index_get(i))
+            out.append("\n")
             i += 1
         }
-        return out + self.render_commands(goal_expr, assert_limit, true)
+        self.append_commands(mut out, goal_expr, assert_limit, true)
+        return out.finish()
     }
 
     // SSA names carry source spelling for model display. Canonicalize only
@@ -970,8 +974,7 @@ impl SmtScript {
         return out.finish()
     }
 
-    fn render_commands(self, goal_expr: String, assert_limit: i64, display: bool) -> String {
-        let mut out = ""
+    fn append_commands(self, mut out: Buf, goal_expr: String, assert_limit: i64, display: bool) -> void {
         let mut i: i64 = 0
         let mut needs_abv = self.uses_arrays
         while i < self.decls.len() {
@@ -998,15 +1001,19 @@ impl SmtScript {
         }
         let needs_uf = self.fun_decls.len() > 0
         let logic = if self.uses_ext_arrays { "ALL" } else if needs_quant { "AUFBV" } else if needs_uf && needs_abv { "AUFBV" } else if needs_uf { "QF_UFBV" } else if needs_abv { "QF_ABV" } else { "QF_BV" }
-        out = out + "(set-logic " + logic + ")\n"
-        out = out + "(set-option :produce-models true)\n"
+        out.append("(set-logic ")
+        out.append(logic)
+        out.append(")\n")
+        out.append("(set-option :produce-models true)\n")
         // For quantified arrays, let Z3 instantiate the prefix invariant
         // even when its selects occur under branch and SSA guards.
         if logic == "AUFBV" && needs_abv {
-            out = out + "(set-option :smt.relevancy 0)\n"
+            out.append("(set-option :smt.relevancy 0)\n")
         }
         if self.rlimit > 0 {
-            out = out + "(set-option :rlimit " + fmt_i64(self.rlimit) + ")\n"
+            out.append("(set-option :rlimit ")
+            out.append(fmt_i64(self.rlimit))
+            out.append(")\n")
         }
         // BV sorts alone lose signedness. Preserve source types for bounded replay.
         i = 0
@@ -1014,32 +1021,58 @@ impl SmtScript {
             let param = self.params.index_get(i)
             if param.kind == "param" {
                 let sign = if param.signed { "true" } else { "false" }
-                out = out + "; kova-param smt_name=" + param.smt_name + " kova_type=" + param.kova_type +
-                    " bits=" + fmt_i64(param.bits) + " signed=" + sign + "\n"
+                out.append("; kova-param smt_name=")
+                out.append(param.smt_name)
+                out.append(" kova_type=")
+                out.append(param.kova_type)
+                out.append(" bits=")
+                out.append(fmt_i64(param.bits))
+                out.append(" signed=")
+                out.append(sign)
+                out.append("\n")
             }
             i += 1
         }
         i = 0
         while i < self.decls.len() {
             let d = self.decls.index_get(i)
-            out = out + "(declare-const " + d.name + " " + d.sort + ")\n"
+            out.append("(declare-const ")
+            out.append(d.name)
+            out.append(" ")
+            out.append(d.sort)
+            out.append(")\n")
             i += 1
         }
         i = 0
         while i < self.fun_decls.len() {
             let fd = self.fun_decls.index_get(i)
-            out = out + "(declare-fun " + fd.name + " " + fd.arg_sorts + " " + fd.ret_sort + ")\n"
+            out.append("(declare-fun ")
+            out.append(fd.name)
+            out.append(" ")
+            out.append(fd.arg_sorts)
+            out.append(" ")
+            out.append(fd.ret_sort)
+            out.append(")\n")
             i += 1
         }
         i = 0
         while i < limit {
-            out = out + "(assert " + self.asserts.index_get(i) + ")\n"
+            out.append("(assert ")
+            out.append(self.asserts.index_get(i))
+            out.append(")\n")
             i += 1
         }
-        if display { out = out + "; Verification condition (unsat => proved, sat => counterexample)\n" }
-        out = out + "(assert (not " + goal_expr + "))\n"
-        out = out + "(check-sat)\n"
-        return out
+        if display { out.append("; Verification condition (unsat => proved, sat => counterexample)\n") }
+        out.append("(assert (not ")
+        out.append(goal_expr)
+        out.append("))\n")
+        out.append("(check-sat)\n")
+    }
+
+    fn render_commands(self, goal_expr: String, assert_limit: i64, display: bool) -> String {
+        let mut out = Buf.new()
+        self.append_commands(mut out, goal_expr, assert_limit, display)
+        return out.finish()
     }
 
     pub fn render_base(self, goal_expr: String) -> String {
@@ -1051,12 +1084,15 @@ pub fn smt_append_model_query(base: String, params: DomainVec[SmtParamInfo]) -> 
     if params.len() == 0 {
         return base + "(get-model)\n"
     }
-    let mut vars = ""
+    let mut out = Buf.new()
+    out.append(base)
+    out.append("(get-value (")
     let mut i: i64 = 0
     while i < params.len() {
-        if i > 0 { vars = vars + " " }
-        vars = vars + params.index_get(i).smt_name
+        if i > 0 { out.append(" ") }
+        out.append(params.index_get(i).smt_name)
         i += 1
     }
-    return base + "(get-value (" + vars + "))\n"
+    out.append("))\n")
+    return out.finish()
 }

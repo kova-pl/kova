@@ -97,6 +97,9 @@ class Arch3Tests(unittest.TestCase):
                 "activate": ("active + size", "active"),
             },
         }
+        dependent_failures = {
+            "collections/ring_core.kova": {"popped_head", "pop_preserves_order", "push_preserves_prefix"},
+        }
         for core, changes in mutations.items():
             with self.subTest(core=core), tempfile.TemporaryDirectory() as directory:
                 source = (ROOT / "std" / core).read_text(encoding="utf-8")
@@ -113,7 +116,7 @@ class Arch3Tests(unittest.TestCase):
                     for goal in report["results"]
                     if goal["kind"] == "ensures" and goal["goal_verdict"] == "failed"
                 }
-                self.assertEqual(failed, set(changes))
+                self.assertEqual(failed, set(changes) | dependent_failures.get(core, set()))
 
     def test_collection_transitions(self):
         self.kova("run", Path(__file__).with_name("collection_transitions.kova"))

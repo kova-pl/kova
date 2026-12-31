@@ -303,10 +303,19 @@ class SourceAnchors(unittest.TestCase):
                      "if head == cap - 1 { return 0 }", "return head + 1",
                      "return length + 1", "return length - 1")
         self.anchors(deque, "return ring_core.physical(self.head, index, self.cap)", function="physical")
-        self.anchors(deque, "if length >= self.capacity()", "self.write(length, move value)",
-                     "self.count = ring_core.pushed(length, self.cap)", function="push_back_reserved")
-        self.anchors(deque, "if length == 0", "let next_head = ring_core.advance(head, capacity)",
-                     "self.head = next_head", "self.count = ring_core.popped(length)", "if length == 1 { self.head = 0 }",
+        self.anchors(deque, "return length < cap", function="deque_has_room")
+        self.anchors(deque, "if !deque_has_room(length, self.capacity()) { return -1 }",
+                     "let slot = ring_core.physical(self.head, length, self.cap)",
+                     "self.count = ring_core.pushed(length, self.cap)", function="push_back_reserved_metadata")
+        self.anchors(deque, "let slot = self.push_back_reserved_metadata()", "if slot < 0",
+                     "slots.write(slot, move value)", function="push_back_reserved")
+        self.anchors(deque, "if length == 0 { return -1 }",
+                     "let slot = self.head",
+                     "self.head = ring_core.popped_head(slot, length, self.cap)",
+                     "self.count = ring_core.popped(length)",
+                     function="pop_front_metadata")
+        self.anchors(deque, "let slot = self.pop_front_metadata()", "if slot < 0 { return None }",
+                     "return Some(unsafe { slots.read(slot) })",
                      function="pop_front")
         self.anchors("std/collections/ring_buf_inline.kova", "if self.is_full()", "self.append_reserved(move value)",
                      "let tail = ring_core.physical(self.head, self.length, self.capacity())",
@@ -351,22 +360,27 @@ class SourceAnchors(unittest.TestCase):
         table = "std/collections/map.kova"
         self.anchors(table, "fn map_min_capacity() -> i64 { return 8 }", "buckets = buckets * 2")
         self.anchors(table, "fn map_empty_slot() -> i64 { return -1 }", "fn map_tombstone_slot() -> i64 { return -2 }")
-        self.anchors(table, "return if slot.generation == generation { slot.index } else { map_empty_slot() }",
+        self.anchors(table, "if map_group_epoch_load(data, backing, index / MAP_GROUP_LANES) != current",
+                     "if control == MAP_EMPTY_BYTE", "return map_empty_slot()",
+                     "if control == MAP_DELETED_BYTE", "return map_tombstone_slot()",
+                     "return map_dense_index_load(data, index)",
                      function="map_read_slot")
-        self.anchors(table, "map_fill_slots(slots, buckets, map_empty_slot())",
+        self.anchors(table, "map_initialize_metadata(slots)",
                      "capacity: buckets, length: 0, holes: 0, used: 0", function="initialize")
         self.anchors(table, "return used < capacity - capacity / 4", function="map_has_probe_headroom")
-        self.anchors(table, "let mask = state.capacity - 1", "let mut index = hash & mask", "while true",
-                     "let slot = map_read_slot(state.slots, index)",
-                     "if slot == map_empty_slot() { return if deleted >= 0 { deleted } else { index } }",
-                     "if slot == map_tombstone_slot()", "if deleted < 0 { deleted = index }",
-                     "index = (index + 1) & mask", function="probe")
-        self.anchors(table, "map_fill_slots(state.slots, capacity, map_empty_slot())",
+        self.anchors(table, "let mask = state.capacity - 1", "let mut start = hash & mask", "while true",
+                     "let window = map_control_window(data, backing, start, state.capacity, current)",
+                     "let empty = map_control_empty_lane(window, valid)",
+                     "let tombstone = map_control_tombstone_lane(window, valid, stop)",
+                     "if tombstone >= 0", "deleted = (start + tombstone) & mask",
+                     "if empty >= 0", "return if deleted >= 0 { deleted } else { (start + stop) & mask }",
+                     "start = (start + MAP_GROUP_LANES) & mask", function="probe")
+        self.anchors(table, "map_initialize_metadata(state.slots)", "map_invalidate_slots(state.slots)",
                      "while index < state.length + state.holes", "if unsafe { (*slot_ptr).alive }",
                      "while map_read_slot(state.slots, dest) != map_empty_slot()", "dest = (dest + 1) & mask",
-                     "map_write_slot(state.slots, dest, index)", "state.used = state.length", function="rebuild_slots")
-        self.anchors(table, "map_write_slot(state.slots, bucket, map_tombstone_slot())", "state.length -= 1",
-                     "if state.length == 0 { map_invalidate_slots(state.slots) state.used = 0 }", function="finish_remove")
+                     "map_write_entry_slot(state.slots, dest, index, hash)", "state.used = state.length", function="rebuild_slots")
+        self.anchors(table, "map_delete_slot(state.slots, bucket)", "state.length -= 1",
+                     "if state.length == 0", "map_invalidate_slots(state.slots)", "state.used = 0", function="finish_remove")
         self.anchors(table, "let mut bucket = self.probe(state, key, hash)",
                      "let mut dense = map_read_slot(state.slots, bucket)",
                      "next_used = slot_core.after_insert(state.used, state.capacity, dense == map_empty_slot())",
@@ -375,7 +389,7 @@ class SourceAnchors(unittest.TestCase):
                      "self.rehash_checked(state, next_cap)", "bucket = self.probe(state, key, hash)",
                      "dense = map_read_slot(state.slots, bucket)",
                      "next_used = slot_core.after_insert(state.used, state.capacity, dense == map_empty_slot())", function="upsert_hashed")
-        self.anchors(table, "map_write_slot(state.slots, bucket, next)",
+        self.anchors(table, "map_write_entry_slot(state.slots, bucket, next, hash)",
                      "state.used = next_used", "state.length += 1", function="write_new_entry")
 
 

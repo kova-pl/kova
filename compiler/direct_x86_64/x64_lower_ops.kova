@@ -38,7 +38,8 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_NOT, CBPIR_OP_REM, CBPIR_OP_SHL, CBPIR_OP_SHR, CBPIR_OP_SUB,
     CBPIR_ORD_ACQ_REL, CBPIR_ORD_SEQ_CST, CBPIR_RMW_ADD, CBPIR_RMW_AND,
     CBPIR_RMW_MAX, CBPIR_RMW_MIN, CBPIR_RMW_OR, CBPIR_RMW_SUB, CBPIR_RMW_XCHG,
-    CBPIR_RMW_XOR, CBPIR_TY_BOOL, CBPIR_TY_CHAR, CBPIR_TY_ENUM, CBPIR_TY_ERRUNION,
+    CBPIR_RMW_XOR, CBPIR_TY_BOOL, CBPIR_TY_CHAR, CBPIR_TY_CLOSURE, CBPIR_TY_DYN,
+    CBPIR_TY_ENUM, CBPIR_TY_ERRUNION,
     CBPIR_TY_I128, CBPIR_TY_OPT, CBPIR_TY_PTR, CBPIR_TY_PTR_MUT, CBPIR_TY_REF,
     CBPIR_TY_RES, CBPIR_TY_SLICE, CBPIR_TY_SLICE_MUT, CBPIR_TY_STRUCT, CBPIR_TY_U128,
     CBPIR_UPD_ADD, CBPIR_UPD_AND, CBPIR_UPD_DIV, CBPIR_UPD_MUL, CBPIR_UPD_OR,
@@ -99,6 +100,23 @@ pub fn x64_emit_sym_addr(code: X64CodeBuf, unit: ObjUnit, abi: DirectAbi,
     } else {
         code.lea_rip_sym(dst, sym_id, 0)
     }
+}
+
+// Emit a runtime trap via `keel_trap_with_kind(kind, msg)` followed by `ud2`
+// so overflow, div-by-zero, shift, char, and bounds traps exit with code 101
+// and matching diagnostics on both SysV AMD64 and Win64.
+pub fn x64_emit_trap(unit: ObjUnit, code: X64CodeBuf, frame: X64FramePlan,
+                     abi: DirectAbi, kind: i64, msg: String) -> Result[void, DirectError] {
+    let win64 = abi == DirectAbi.Win64
+    frame.reserve_outgoing_bytes(if win64 { 32 } else { 0 })
+    let arg0 = if win64 { reg_rcx() } else { reg_rdi() }
+    let arg1 = if win64 { reg_rdx() } else { reg_rsi() }
+    let msg_sym = unit.intern_cstr(msg)?
+    code.mov_ri64(arg0, builtin.bitcast[u64](kind))
+    x64_emit_sym_addr(code, unit, abi, arg1, msg_sym, false)
+    code.call_sym(unit.intern_sym("keel_trap_with_kind"))
+    code.ud2()
+    return Ok(void)
 }
 
 pub fn x64_memcpy_reg(code: X64CodeBuf, dst_base: X64Reg, dst_off: i64,
@@ -435,10 +453,10 @@ fn emit_sse2_binary(unit: ObjUnit, abi: DirectAbi, code: X64CodeBuf,
 }
 
 // Exact 128-bit multiplication with full high-word overflow detection.
-// `mode`: 0 = trap on overflow (`ud2`), 1 = saturate, 2 = return `ovf` flag in `RCX` (no trap).
+// `mode`: 0 = trap on overflow, 1 = saturate, 2 = return `ovf` flag in `RCX` (no trap).
 // Stores the 128-bit result in `[rbp + res_off]` and never clobbers callee-saved GPRs.
-fn emit_i128_mul_core(code: X64CodeBuf, frame: X64FramePlan,
-                      lhs: X64Val, rhs: X64Val, signed: bool, mode: i64) -> (i64, i64) {
+fn emit_i128_mul_core(unit: ObjUnit, code: X64CodeBuf, frame: X64FramePlan, abi: DirectAbi,
+                      lhs: X64Val, rhs: X64Val, signed: bool, mode: i64) -> Result[(i64, i64), DirectError] {
     // Temp layout (64B, 16B aligned):
     //   +0/+8:   |a| (lo, hi)
     //   +16/+24: |b| (lo, hi)
@@ -563,7 +581,7 @@ fn emit_i128_mul_core(code: X64CodeBuf, frame: X64FramePlan,
     // Overflow path
     code.bind_label(ovf_lbl)
     if mode == 0 {
-        code.ud2()
+        x64_emit_trap(unit, code, frame, abi, 3, "arithmetic overflow")?
     } else if mode == 1 {
         if signed {
             let sat_neg = code.new_label()
@@ -593,22 +611,22 @@ fn emit_i128_mul_core(code: X64CodeBuf, frame: X64FramePlan,
         code.store_mem(reg_rcx(), reg_rbp(), ovf_off, 8)
     }
     code.bind_label(done_lbl)
-    return (res_off, ovf_off)
+    return Ok((res_off, ovf_off))
 }
 
-pub fn x64_emit_i128_mul_checked(code: X64CodeBuf, frame: X64FramePlan,
-                                 lhs: X64Val, rhs: X64Val, signed: bool, dst_tid: u32) -> X64Val {
-    let (res_off, _) = emit_i128_mul_core(code, frame, lhs, rhs, signed, 0)
-    return X64Val { loc: X64ValLoc.StackSlot(res_off, 16, signed, false), type_id: dst_tid }
+pub fn x64_emit_i128_mul_checked(unit: ObjUnit, code: X64CodeBuf, frame: X64FramePlan, abi: DirectAbi,
+                                 lhs: X64Val, rhs: X64Val, signed: bool, dst_tid: u32) -> Result[X64Val, DirectError] {
+    let (res_off, _) = emit_i128_mul_core(unit, code, frame, abi, lhs, rhs, signed, 0)?
+    return Ok(X64Val { loc: X64ValLoc.StackSlot(res_off, 16, signed, false), type_id: dst_tid })
 }
 
-pub fn x64_emit_i128_mul_saturating(code: X64CodeBuf, frame: X64FramePlan,
-                                    lhs: X64Val, rhs: X64Val, signed: bool, dst_tid: u32) -> X64Val {
-    let (res_off, _) = emit_i128_mul_core(code, frame, lhs, rhs, signed, 1)
-    return X64Val { loc: X64ValLoc.StackSlot(res_off, 16, signed, false), type_id: dst_tid }
+pub fn x64_emit_i128_mul_saturating(unit: ObjUnit, code: X64CodeBuf, frame: X64FramePlan, abi: DirectAbi,
+                                    lhs: X64Val, rhs: X64Val, signed: bool, dst_tid: u32) -> Result[X64Val, DirectError] {
+    let (res_off, _) = emit_i128_mul_core(unit, code, frame, abi, lhs, rhs, signed, 1)?
+    return Ok(X64Val { loc: X64ValLoc.StackSlot(res_off, 16, signed, false), type_id: dst_tid })
 }
 
-fn emit_i128_binary(code: X64CodeBuf, frame: X64FramePlan, op: u16,
+fn emit_i128_binary(unit: ObjUnit, code: X64CodeBuf, frame: X64FramePlan, abi: DirectAbi, op: u16,
                     flags: u16, lhs: X64Val, rhs: X64Val, signed: bool,
                     dst_tid: u32, allow_checked_mul: bool) -> Result[X64Val, DirectError] {
     let lo_a = reg_rax()
@@ -626,7 +644,7 @@ fn emit_i128_binary(code: X64CodeBuf, frame: X64FramePlan, op: u16,
         if checked {
             let ok_lbl = code.new_label()
             code.jcc_label(if signed { X64Cond.No } else { X64Cond.Ae }, ok_lbl)
-            code.ud2()
+            x64_emit_trap(unit, code, frame, abi, 3, "arithmetic overflow")?
             code.bind_label(ok_lbl)
         }
     } else if op == CBPIR_OP_SUB {
@@ -635,7 +653,7 @@ fn emit_i128_binary(code: X64CodeBuf, frame: X64FramePlan, op: u16,
         if checked {
             let ok_lbl = code.new_label()
             code.jcc_label(if signed { X64Cond.No } else { X64Cond.Ae }, ok_lbl)
-            code.ud2()
+            x64_emit_trap(unit, code, frame, abi, 3, "arithmetic overflow")?
             code.bind_label(ok_lbl)
         }
     } else if op == CBPIR_OP_MUL {
@@ -643,7 +661,7 @@ fn emit_i128_binary(code: X64CodeBuf, frame: X64FramePlan, op: u16,
             if !allow_checked_mul {
                 return Err(DirectError.Fallback("direct_x86_64: checked i128/u128 mul overflow check pending"))
             }
-            return Ok(x64_emit_i128_mul_checked(code, frame, lhs, rhs, signed, dst_tid))
+            return x64_emit_i128_mul_checked(unit, code, frame, abi, lhs, rhs, signed, dst_tid)
         }
         // Wrapping (hi_a:lo_a) * (hi_b:lo_b) mod 2^128 = (lo_a * lo_b) + ((lo_a * hi_b + hi_a * lo_b) << 64)
         let save_lo_a = reg_rcx()
@@ -673,7 +691,7 @@ fn emit_i128_binary(code: X64CodeBuf, frame: X64FramePlan, op: u16,
         code.cmp_ri(lo_b, 128, 64)
         code.jcc_label(X64Cond.B, ok_sh)
         code.bind_label(trap_sh)
-        code.ud2()
+        x64_emit_trap(unit, code, frame, abi, 0, "shift count out of bounds")?
         code.bind_label(ok_sh)
         code.mov_rr64(reg_rcx(), lo_b)
         let ge64 = code.new_label()
@@ -811,7 +829,7 @@ pub fn x64_emit_binary_ex(cur: CbpirCursor, unit: ObjUnit, code: X64CodeBuf,
     let sign_flag = if unsigned { CBPIR_IF_NUW } else { CBPIR_IF_NSW }
     let checked = (ins.flags & (sign_flag | CBPIR_FLAG_NO_OVERFLOW)) == 0
     if llay.size == 16 || dlay.size == 16 {
-        return emit_i128_binary(code, frame, op, ins.flags, lhs, rhs, !unsigned, ins.type_id, allow_checked_i128_mul)
+        return emit_i128_binary(unit, code, frame, abi, op, ins.flags, lhs, rhs, !unsigned, ins.type_id, allow_checked_i128_mul)
     }
 
     let bits = if llay.size <= 1 { 8 } else if llay.size <= 2 { 16 } else if llay.size <= 4 { 32 } else { 64 }
@@ -833,7 +851,7 @@ pub fn x64_emit_binary_ex(cur: CbpirCursor, unit: ObjUnit, code: X64CodeBuf,
         if checked {
             let ok_lbl = code.new_label()
             code.jcc_label(if unsigned { X64Cond.Ae } else { X64Cond.No }, ok_lbl)
-            code.ud2()
+            x64_emit_trap(unit, code, frame, abi, 3, "arithmetic overflow")?
             code.bind_label(ok_lbl)
         }
     } else if op == CBPIR_OP_MUL {
@@ -842,7 +860,7 @@ pub fn x64_emit_binary_ex(cur: CbpirCursor, unit: ObjUnit, code: X64CodeBuf,
             if checked {
                 let ok_lbl = code.new_label()
                 code.jcc_label(X64Cond.No, ok_lbl)
-                code.ud2()
+                x64_emit_trap(unit, code, frame, abi, 3, "arithmetic overflow")?
                 code.bind_label(ok_lbl)
             }
         } else {
@@ -855,7 +873,7 @@ pub fn x64_emit_binary_ex(cur: CbpirCursor, unit: ObjUnit, code: X64CodeBuf,
                 code.alu_rr(ALU_CMP, a, reg_rcx(), 64)
                 let ok_lbl = code.new_label()
                 code.jcc_label(X64Cond.E, ok_lbl)
-                code.ud2()
+                x64_emit_trap(unit, code, frame, abi, 3, "arithmetic overflow")?
                 code.bind_label(ok_lbl)
             }
         }
@@ -875,7 +893,7 @@ pub fn x64_emit_binary_ex(cur: CbpirCursor, unit: ObjUnit, code: X64CodeBuf,
         let ok_sh = code.new_label()
         code.cmp_ri(b, bits, 64)
         code.jcc_label(X64Cond.B, ok_sh)
-        code.ud2()
+        x64_emit_trap(unit, code, frame, abi, 0, "shift count out of bounds")?
         code.bind_label(ok_sh)
         code.mov_rr64(reg_rcx(), b)
         if op == CBPIR_OP_SHL {
@@ -891,7 +909,7 @@ pub fn x64_emit_binary_ex(cur: CbpirCursor, unit: ObjUnit, code: X64CodeBuf,
         let nz_lbl = code.new_label()
         code.cmp_ri(b, 0, 64)
         code.jcc_label(X64Cond.Ne, nz_lbl)
-        code.ud2()
+        x64_emit_trap(unit, code, frame, abi, 4, if op == CBPIR_OP_REM { "modulo by zero" } else { "division by zero" })?
         code.bind_label(nz_lbl)
         let done_lbl = code.new_label()
         if !unsigned {
@@ -907,7 +925,7 @@ pub fn x64_emit_binary_ex(cur: CbpirCursor, unit: ObjUnit, code: X64CodeBuf,
                 code.neg(a, bits)
                 let ok_lbl = code.new_label()
                 code.jcc_label(X64Cond.No, ok_lbl)
-                code.ud2()
+                x64_emit_trap(unit, code, frame, abi, 3, "signed division overflow")?
                 code.bind_label(ok_lbl)
                 code.jmp_label(done_lbl)
             }
@@ -981,7 +999,7 @@ pub fn x64_emit_unary(cur: CbpirCursor, unit: ObjUnit, code: X64CodeBuf,
             if checked {
                 let ok_lbl = code.new_label()
                 code.jcc_label(if unsigned { X64Cond.Ae } else { X64Cond.No }, ok_lbl)
-                code.ud2()
+                x64_emit_trap(unit, code, frame, abi, 3, "arithmetic overflow")?
                 code.bind_label(ok_lbl)
             }
             code.mov_rr64(lo, reg_r10())
@@ -1001,7 +1019,7 @@ pub fn x64_emit_unary(cur: CbpirCursor, unit: ObjUnit, code: X64CodeBuf,
         if checked {
             let ok_lbl = code.new_label()
             code.jcc_label(if unsigned { X64Cond.Ae } else { X64Cond.No }, ok_lbl)
-            code.ud2()
+            x64_emit_trap(unit, code, frame, abi, 3, "arithmetic overflow")?
             code.bind_label(ok_lbl)
         }
     }
@@ -1032,7 +1050,7 @@ pub fn x64_emit_intop(cur: CbpirCursor, unit: ObjUnit, code: X64CodeBuf,
     if lay.size == 16 {
         let unsigned = (ins.flags & CBPIR_IF_UNSIGNED) != 0 || !lay.is_signed
         if kind == CBPIR_INTOP_SATURATING_MUL {
-            return Ok(x64_emit_i128_mul_saturating(code, frame, lhs, rhs, !unsigned, ins.type_id))
+            return x64_emit_i128_mul_saturating(unit, code, frame, abi, lhs, rhs, !unsigned, ins.type_id)
         }
         if kind == CBPIR_INTOP_CHECKED_MUL {
             let opt_row = cur.type_row(ins.type_id)?
@@ -1041,7 +1059,7 @@ pub fn x64_emit_intop(cur: CbpirCursor, unit: ObjUnit, code: X64CodeBuf,
             }
             let opt_lay = cur.type_layout_for_abi(ins.type_id, abi)?
             let pay_off = cur.sum_offset_for_abi(ins.type_id, false, abi)?
-            let (res_off, ovf_off) = emit_i128_mul_core(code, frame, lhs, rhs, !unsigned, 2)
+            let (res_off, ovf_off) = emit_i128_mul_core(unit, code, frame, abi, lhs, rhs, !unsigned, 2)?
             let off = frame.alloc_slot(opt_lay.size, opt_lay.align)
             code.load_mem(reg_rcx(), reg_rbp(), ovf_off, 8, false)
             code.cmp_ri(reg_rcx(), 0, 8)
@@ -1316,17 +1334,17 @@ pub fn x64_emit_cast(cur: CbpirCursor, unit: ObjUnit, code: X64CodeBuf,
         x64_load_i128(code, val, reg_rax(), reg_rdx())
         code.cmp_ri(reg_rdx(), 0, 64)
         code.jcc_label(X64Cond.E, ok_hi64)
-        code.ud2()
+        x64_emit_trap(unit, code, frame, abi, 0, "invalid unicode scalar value in char cast")?
         code.bind_label(ok_hi64)
         code.cmp_ri(reg_rax(), 0x10FFFF, 64)
         code.jcc_label(X64Cond.Be, ok_hi)
-        code.ud2()
+        x64_emit_trap(unit, code, frame, abi, 0, "invalid unicode scalar value in char cast")?
         code.bind_label(ok_hi)
         code.mov_rr64(reg_rcx(), reg_rax())
         code.sub_ri64(reg_rcx(), 0xD800)
         code.cmp_ri(reg_rcx(), 0x7FF, 64)
         code.jcc_label(X64Cond.A, ok_sur)
-        code.ud2()
+        x64_emit_trap(unit, code, frame, abi, 0, "invalid unicode scalar value in char cast")?
         code.bind_label(ok_sur)
         let off = frame.alloc_slot(8, 8)
         x64_store_gp_slot(code, reg_rax(), off, dlay.size)
@@ -1354,13 +1372,13 @@ pub fn x64_emit_cast(cur: CbpirCursor, unit: ObjUnit, code: X64CodeBuf,
         code.sign_or_zero_extend(a, slay.size * 8, slay.is_signed)
         code.cmp_ri(a, 0x10FFFF, 64)
         code.jcc_label(X64Cond.Be, ok_hi)
-        code.ud2()
+        x64_emit_trap(unit, code, frame, abi, 0, "invalid unicode scalar value in char cast")?
         code.bind_label(ok_hi)
         code.mov_rr64(reg_rcx(), a)
         code.sub_ri64(reg_rcx(), 0xD800)
         code.cmp_ri(reg_rcx(), 0x7FF, 64)
         code.jcc_label(X64Cond.A, ok_sur)
-        code.ud2()
+        x64_emit_trap(unit, code, frame, abi, 0, "invalid unicode scalar value in char cast")?
         code.bind_label(ok_sur)
     } else if dst_row.kind == CBPIR_TY_BOOL {
         code.cmp_ri(a, 0, slay.size * 8)
@@ -1419,7 +1437,8 @@ pub fn x64_emit_extract(cur: CbpirCursor, unit: ObjUnit, code: X64CodeBuf,
         field_off = if idx == 0 { 0 } else { enum_tag_size(t.tag_bits) }
     } else if t.kind == CBPIR_TY_ERRUNION {
         field_off = if idx == 0 { 0 } else { 4 }
-    } else if t.kind == CBPIR_TY_SLICE || t.kind == CBPIR_TY_SLICE_MUT {
+    } else if t.kind == CBPIR_TY_SLICE || t.kind == CBPIR_TY_SLICE_MUT ||
+              t.kind == CBPIR_TY_DYN || t.kind == CBPIR_TY_CLOSURE {
         field_off = if idx == 0 { 0 } else { 8 }
     } else {
         return Err(DirectError.Fallback("unsupported EXTRACT aggregate kind"))
