@@ -16,7 +16,9 @@
 
 package stage1.direct_x86_64.x64_lower_calls
 
-import stage1.direct_common.direct_cbpir.{CbpirCursor, direct_fn_uses_large_agg_abi}
+import stage1.direct_common.direct_cbpir.{
+    CbpirCursor, StructPhysicalField, direct_data_layout_for_abi, direct_fn_uses_large_agg_abi,
+}
 import stage1.direct_common.direct_obj.{ObjUnit}
 import stage1.direct_common.direct_types.{DirectAbi, DirectError, str_starts_with_ascii, u32_to_i64}
 import stage1.direct_x86_64.x64_cfg.{X64Val, X64ValLoc, x64_void_val}
@@ -40,7 +42,8 @@ import stage1.direct_x86_64.x64_sysv_plan.{
 }
 import stage1.pir.cbpir_format.{
     CBPIR_FN_COMPACT_RESULT, CBPIR_FN_EXTERN, CBPIR_FN_SL_ENTRY, CBPIR_IF_AUX_A,
-    CBPIR_NONE, CBPIR_OP_INVOKE, CBPIR_TYF_C_ABI, CBPIR_TY_CLOSURE, CBPIR_TY_FNPTR,
+    CBPIR_NONE, CBPIR_OP_INVOKE, CBPIR_TYF_C_ABI, CBPIR_TYF_TRANSPARENT,
+    CBPIR_TY_CLOSURE, CBPIR_TY_FNPTR, CBPIR_TY_STRUCT,
     CbpirFuncDecl, CbpirInst,
 }
 import stage1.storage.vec.{DomainVec}
@@ -95,6 +98,37 @@ fn is_length_aware_text_primitive(name: String) -> bool {
         name == "keel_str_concat" || name == "keel_buf_push_str" ||
         name == "keel_buf_push_str_r" || name == "keel_buf_push_text_slice" ||
         name == "keel_buf_as_str" || name == "keel_buf_take_str"
+}
+
+// Mirror `x64_sysv_plan.kova::unwrap_c_transparent_type`: unwrap `@transparent` structs to
+// their single nonzero-sized physical field before C-ABI text validation and conversion.
+fn unwrap_c_transparent_type(cur: CbpirCursor, abi: DirectAbi, tid: u32) -> Result[u32, DirectError] {
+    let dl = direct_data_layout_for_abi(abi)
+    let mut cur_tid = tid
+    for depth in 0..64 {
+        if cur_tid == CBPIR_NONE || cur.is_void(cur_tid) { return Ok(cur_tid) }
+        let t = cur.type_row(cur_tid)?
+        if t.kind != CBPIR_TY_STRUCT || (t.flags & CBPIR_TYF_TRANSPARENT) == 0 {
+            return Ok(cur_tid)
+        }
+        let fields = DomainVec[StructPhysicalField].with_capacity(u32_to_i64(t.extra_len))
+        defer fields.drop()
+        let _ = cur.struct_physical_fields(t, depth, dl, fields)?
+        let mut found: u32 = CBPIR_NONE
+        let mut found_cnt: i64 = 0
+        for i in 0..fields.len() {
+            let f = fields.index_get(i)
+            if f.size == 0 || f.is_void { continue }
+            if found_cnt > 0 {
+                return Err(DirectError.Fallback("C ABI transparent struct has multiple nonzero fields"))
+            }
+            found = f.type_id
+            found_cnt += 1
+        }
+        if found_cnt == 0 { return Ok(cur_tid) }
+        cur_tid = found
+    }
+    return Err(DirectError.Fallback("recursive transparent struct in C ABI"))
 }
 
 pub fn x64_is_unsupported_call_name(name: String) -> bool {
@@ -166,13 +200,14 @@ pub fn x64_load_exact_gpr_from_mem(code: X64CodeBuf, base: X64Reg, disp: i64, wi
 fn load_leaf_to_gpr(code: X64CodeBuf, src_rbp_off: i64, lf: X64FcaLeaf,
                     p: X64UnifiedParamPlan, dst: X64Reg) {
     let eff_off = src_rbp_off + lf.offset
-    if p.needs_sext && lf.size <= 4 {
+    // P0 #1: Check narrow variadic promotion BEFORE needs_sext/needs_zext so register-resident
+    // variadic i8/u8/i16/u16 never reads 4 bytes from a 1-2 byte temp slot!
+    if p.is_variadic_arg && p.size < p.promoted_size && p.size <= 4 {
+        code.load_mem(dst, reg_rbp(), eff_off, p.size, p.is_signed)
+    } else if p.needs_sext && lf.size <= 4 {
         code.load_mem(dst, reg_rbp(), eff_off, lf.size, true)
     } else if p.needs_zext && lf.size <= 4 {
         code.load_mem(dst, reg_rbp(), eff_off, lf.size, false)
-    } else if p.is_variadic_arg && p.size < p.promoted_size && p.size <= 4 {
-        // Explicit C variadic default promotion (i8/i16 -> sext i32; u8/u16/bool -> zext u32).
-        code.load_mem(dst, reg_rbp(), eff_off, p.size, p.is_signed)
     } else {
         x64_load_exact_gpr_from_mem(code, reg_rbp(), eff_off, lf.size, dst)
     }
@@ -245,9 +280,24 @@ pub fn x64_emit_unified_call(
     let abi = plan.abi
     let is_c = plan.policy.sig_kind == X64SigKind.CAbi
 
-    // P0 #5 guard: C-ABI calls (direct OR indirect) returning Kova text (24B) are unsupported.
-    if is_c && dst_tid != CBPIR_NONE && cur.is_text(dst_tid) {
-        return Err(DirectError.Fallback("direct_x86_64: C-ABI call returning text unsupported"))
+    // P0 #3 / P0 #5: Unwrap `@transparent` wrappers before validating C-ABI text returns.
+    if is_c && dst_tid != CBPIR_NONE && !cur.is_void(dst_tid) {
+        let eff_ret_tid = unwrap_c_transparent_type(cur, abi, dst_tid)?
+        if eff_ret_tid != CBPIR_NONE && cur.is_text(eff_ret_tid) {
+            return Err(DirectError.Fallback("direct_x86_64: C-ABI call returning text unsupported"))
+        }
+    }
+    // P0 #2 / P0 #3: Fail closed on indirect C-ABI calls receiving (possibly `@transparent`-wrapped)
+    // text arguments, since the callee may be a length-aware text primitive.
+    if is_c && fn_ptr_slot.is_some() {
+        for i in 0..arg_vals.len() {
+            let atid = arg_vals.index_get(i).type_id
+            if atid == CBPIR_NONE || cur.is_void(atid) { continue }
+            let eff_atid = unwrap_c_transparent_type(cur, abi, atid)?
+            if eff_atid != CBPIR_NONE && cur.is_text(eff_atid) {
+                return Err(DirectError.Fallback("direct_x86_64: indirect C-ABI call with text arg unsupported"))
+            }
+        }
     }
 
     // Reserve 16-byte aligned outgoing call stack area (includes 32B Win64 shadow space).
@@ -281,7 +331,13 @@ pub fn x64_emit_unified_call(
         }
         let aslot = frame.alloc_slot(if al.size < 8 { 8 } else { al.size }, if al.align < 8 { 8 } else { al.align })
         x64_materialize_to_slot(code, unit, abi, frame, av, aslot, al.size, al.is_float)
-        if is_c && cur.is_text(av.type_id) {
+        let is_c_text = if is_c {
+            let eff_atid = unwrap_c_transparent_type(cur, abi, av.type_id)?
+            eff_atid != CBPIR_NONE && cur.is_text(eff_atid)
+        } else {
+            false
+        }
+        if is_c_text {
             let cstr_slot = emit_cstr_convert(unit, code, frame, abi, aslot)
             arg_slots.push(cstr_slot)
         } else {
@@ -354,6 +410,9 @@ pub fn x64_emit_unified_call(
                             if p.is_variadic_arg && p.size == 4 && p.promoted_size == 8 {
                                 code.movsd_store(xmm_0(), reg_rsp(), off)
                             } else if meta.size == 4 {
+                                // P1 #5: Zero full 8B outgoing slot before 4B f32 movss_store.
+                                code.mov_ri64(reg_r11(), 0)
+                                code.store_mem(reg_r11(), reg_rsp(), off, 8)
                                 code.movss_store(xmm_0(), reg_rsp(), off)
                             } else {
                                 code.movsd_store(xmm_0(), reg_rsp(), off)
@@ -559,6 +618,12 @@ pub fn x64_emit_call_inst(
         let callable = all_args.index_get(0)
         is_closure = is_closure_ty(cur, callable.type_id)
         is_extern = is_c_fn_ptr(cur, callable.type_id)
+        if let X64ValLoc.GlobalSym(sid) = callable.loc {
+            let sidx = u32_to_i64(sid)
+            if sidx >= 0 && sidx < unit.syms.len() {
+                call_name = unit.syms.index_get(sidx).name
+            }
+        }
         let cslot = frame.alloc_slot(if is_closure { 16 } else { 8 }, 8)
         x64_materialize_to_slot(code, unit, abi, frame, callable, cslot, if is_closure { 16 } else { 8 }, false)
         fn_ptr_slot = Some(cslot)
@@ -605,15 +670,24 @@ pub fn x64_emit_call_inst(
         target_sym = Some(unit.intern_sym(call_name))
     }
 
-    // P0 #5: Apply C-ABI text-return and length-aware primitive guards UNIFORMLY
-    // for ALL call kinds (direct, extern, AND indirect `INVOKE` through C fn ptr).
-    if is_extern && dst_tid != CBPIR_NONE && cur.is_text(dst_tid) {
-        return Err(DirectError.Fallback("direct_x86_64: extern call returning text " + call_name))
+    // P0 #2 / P0 #3 / P0 #5: Apply C-ABI text-return and text-argument guards UNIFORMLY
+    // after unwrapping `@transparent` single-field structs for ALL call kinds (direct, extern,
+    // AND indirect `INVOKE` through C fn pointers).
+    if is_extern && dst_tid != CBPIR_NONE && !cur.is_void(dst_tid) {
+        let eff_ret_tid = unwrap_c_transparent_type(cur, abi, dst_tid)?
+        if eff_ret_tid != CBPIR_NONE && cur.is_text(eff_ret_tid) {
+            return Err(DirectError.Fallback("direct_x86_64: extern call returning text " + call_name))
+        }
     }
-    if is_extern && call_name != "" && is_length_aware_text_primitive(call_name) {
+    if is_extern && (is_invoke || (call_name != "" && is_length_aware_text_primitive(call_name))) {
         for i in 0..call_args.len() {
             let av = call_args.index_get(i)
-            if av.type_id != CBPIR_NONE && cur.is_text(av.type_id) {
+            if av.type_id == CBPIR_NONE || cur.is_void(av.type_id) { continue }
+            let eff_atid = unwrap_c_transparent_type(cur, abi, av.type_id)?
+            if eff_atid != CBPIR_NONE && cur.is_text(eff_atid) {
+                if is_invoke {
+                    return Err(DirectError.Fallback("direct_x86_64: indirect C-ABI call with text arg " + call_name))
+                }
                 return Err(DirectError.Fallback("direct_x86_64: length-aware text primitive " + call_name))
             }
         }

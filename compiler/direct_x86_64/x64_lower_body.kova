@@ -786,7 +786,15 @@ fn lower_inst[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
         if ctx.is_terminated() { return Ok(x64_void_val()) }
         let tid = if ins.op2 != CBPIR_NONE { ins.op2 } else { init.type_id }
         let lay = cur.type_layout_for_abi(tid, ctx.abi)?
-        if lay.is_void || lay.size <= 0 { return Ok(x64_void_val()) }
+        if lay.is_void { return Ok(x64_void_val()) }
+        // P1 #4: Register named non-void ZST bindings with no stack home so VAR/SET work cleanly.
+        if lay.size <= 0 {
+            ctx.locals.push(X64Local {
+                name_sym: ins.op0, slot_off: 0, type_id: tid,
+                size: 0, is_float: false, is_signed: false,
+            })
+            return Ok(x64_void_val())
+        }
         if let Some(pb) = ctx.promote.lookup(ins.op0) {
             x64_val_load_gp(c, ctx.unit, ctx.abi, init, pb.reg)
             ctx.locals.push(X64Local {
@@ -949,7 +957,8 @@ fn lower_inst[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
     if op == CBPIR_OP_ADDR_LOCAL {
         if ins.op1 == 0 {
             if let Some(loc) = ctx.find_local(ins.op0) {
-                let out = X64Val { loc: X64ValLoc.StackAddr(loc.slot_off), type_id: ins.type_id }
+                let off = if loc.size <= 0 { ctx.frame.alloc_slot(8, 8) } else { loc.slot_off }
+                let out = X64Val { loc: X64ValLoc.StackAddr(off), type_id: ins.type_id }
                 cache_ssa(ctx, inst_local, out)
                 return Ok(out)
             }
@@ -1570,6 +1579,13 @@ pub fn x64_lower_func_body_full[C: X64CallEmitter](
         if !is_byref && (play.is_void || play.size <= 0) {
             ctx.param_slots.push(0)
             ctx.param_regs.push(None)
+            // P1 #4: Register non-void ZST parameter names with no stack home so VAR/SET resolve.
+            if !play.is_void {
+                ctx.locals.push(X64Local {
+                    name_sym: pf.name_sym, slot_off: 0, type_id: pf.type_id,
+                    size: 0, is_float: false, is_signed: false,
+                })
+            }
             continue
         }
         let eff_sz: i64 = if is_byref { 8 } else { play.size }
