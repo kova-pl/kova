@@ -1,0 +1,253 @@
+package tests.wave052.std_w3.s12_http_serialize_test
+
+import std.bytes.{Bytes}
+import std.fmt.{fmt_hex_lower, fmt_i64}
+import std.http.{
+    HttpErr,
+    HttpRequest,
+    HttpResponse,
+    HttpStatus,
+    decode_http_chunks,
+    encode_http_chunks,
+    format_http_chunked_response,
+    format_http_request,
+    format_http_request_with_connection,
+    format_http_response,
+    format_http_response_with_connection,
+    parse_http_request,
+    parse_http_response,
+}
+import std.testing.{assert, assert_eq}
+
+extern "C" fn keel_rt_audit_alloc_total() -> i64
+
+fn repeat_str(s: String, count: i64) -> String {
+    let mut b = Bytes.try_with_capacity(s.len() * count) catch { return "" }
+    defer b.drop()
+    let mut i: i64 = 0
+    while i < count {
+        b.append_str(s) catch { return "" }
+        i += 1
+    }
+    return b.to_str() catch { return "" }
+}
+
+@test
+fn s12_request_wire_equivalence_and_roundtrip() -> void {
+    // 1. Standard GET with query, no explicit Content-Length or Connection
+    let mut get_req = HttpRequest {
+        method: "GET",
+        path: "/api/v1/items",
+        query: "limit=10&sort=asc",
+        headers: "Host: api.example.com\r\nAccept: application/json",
+        body: Bytes.new(),
+    }
+    let get_wire = format_http_request(mut get_req) catch { assert(false); return }
+    get_req.body.drop()
+    let get_expected =
+        "GET /api/v1/items?limit=10&sort=asc HTTP/1.1\r\n" +
+        "Host: api.example.com\r\nAccept: application/json\r\n" +
+        "Content-Length: 0\r\n" +
+        "Connection: keep-alive\r\n\r\n"
+    assert_eq(get_wire, get_expected)
+    let parsed_get = parse_http_request(get_wire) catch { assert(false); return }
+    defer parsed_get.body.drop()
+    assert_eq(parsed_get.method, "GET")
+    assert_eq(parsed_get.path, "/api/v1/items")
+    assert_eq(parsed_get.query, "limit=10&sort=asc")
+    assert_eq(parsed_get.body.len(), 0)
+
+    // 2. POST with body, Connection: close requested, no query
+    let payload = "hello=world&count=42"
+    let pbody = Bytes.from_str(payload) catch { assert(false); return }
+    let mut post_req = HttpRequest {
+        method: "POST",
+        path: "/submit",
+        query: "",
+        headers: "Host: api.example.com\r\nContent-Type: application/x-www-form-urlencoded",
+        body: move pbody,
+    }
+    let post_wire = format_http_request_with_connection(mut post_req, false) catch { assert(false); return }
+    post_req.body.drop()
+    let post_expected =
+        "POST /submit HTTP/1.1\r\n" +
+        "Host: api.example.com\r\nContent-Type: application/x-www-form-urlencoded\r\n" +
+        "Content-Length: " + fmt_i64(payload.len()) + "\r\n" +
+        "Connection: close\r\n\r\n" + payload
+    assert_eq(post_wire, post_expected)
+
+    // 3. Explicit Content-Length & Connection preserved (not duplicated)
+    let cbody = Bytes.from_str("abc") catch { assert(false); return }
+    let mut exp_req = HttpRequest {
+        method: "PUT",
+        path: "/doc",
+        query: "",
+        headers: "Host: api.example.com\r\nContent-Length: 3\r\nConnection: close",
+        body: move cbody,
+    }
+    let exp_wire = format_http_request(mut exp_req) catch { assert(false); return }
+    exp_req.body.drop()
+    assert_eq(exp_wire, "PUT /doc HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc")
+
+    // 4. Chunked POST with non-empty and empty body
+    let ch_body = Bytes.from_str("chunk-payload!") catch { assert(false); return }
+    let mut ch_req = HttpRequest {
+        method: "POST",
+        path: "/upload",
+        query: "mode=stream",
+        headers: "Host: api.example.com\r\nTransfer-Encoding: chunked",
+        body: move ch_body,
+    }
+    let ch_wire = format_http_request_with_connection(mut ch_req, true) catch { assert(false); return }
+    ch_req.body.drop()
+    assert_eq(ch_wire,
+        "POST /upload?mode=stream HTTP/1.1\r\n" +
+        "Host: api.example.com\r\nTransfer-Encoding: chunked\r\n" +
+        "Connection: keep-alive\r\n\r\n" +
+        "e\r\nchunk-payload!\r\n0\r\n\r\n")
+
+    let mut ch_empty = HttpRequest {
+        method: "POST",
+        path: "/upload",
+        query: "",
+        headers: "Host: api.example.com\r\nTransfer-Encoding: chunked",
+        body: Bytes.new(),
+    }
+    let ch_empty_wire = format_http_request_with_connection(mut ch_empty, false) catch { assert(false); return }
+    ch_empty.body.drop()
+    assert_eq(ch_empty_wire,
+        "POST /upload HTTP/1.1\r\n" +
+        "Host: api.example.com\r\nTransfer-Encoding: chunked\r\n" +
+        "Connection: close\r\n\r\n0\r\n\r\n")
+}
+
+@test
+fn s12_response_multi_header_empty_and_binary_payloads() -> void {
+    // 1. >= 8 extra headers response
+    let hdrs8 =
+        "X-H1: v1\r\n" +
+        "X-H2: v2\r\n" +
+        "X-H3: v3\r\n" +
+        "X-H4: v4\r\n" +
+        "X-H5: v5\r\n" +
+        "X-H6: v6\r\n" +
+        "X-H7: v7\r\n" +
+        "X-H8: v8\r\n"
+    let json_body = "{\"ok\":true,\"items\":[1,2,3]}"
+    let rb = Bytes.from_str(json_body) catch { assert(false); return }
+    let mut resp = HttpResponse {
+        status: 200,
+        content_type: "application/json; charset=utf-8",
+        headers: hdrs8,
+        body: move rb,
+    }
+    let wire = format_http_response_with_connection(mut resp, true) catch { assert(false); return }
+    resp.body.drop()
+    let expected =
+        "HTTP/1.1 200 OK\r\n" +
+        "Content-Type: application/json; charset=utf-8\r\n" +
+        "Content-Length: " + fmt_i64(json_body.len()) + "\r\n" +
+        hdrs8 +
+        "Connection: keep-alive\r\n\r\n" +
+        json_body
+    assert_eq(wire, expected)
+    let parsed = parse_http_response(wire) catch { assert(false); return }
+    defer parsed.body.drop()
+    assert_eq(parsed.status, 200)
+    assert_eq(parsed.content_type, "application/json; charset=utf-8")
+    assert_eq(parsed.headers, hdrs8)
+    assert_eq(parsed.body_text() catch { "" }, json_body)
+
+    // 2. Empty bodies: 200, 204, 205, 304, custom 418
+    let mut r200 = HttpResponse { status: 200, content_type: "", headers: "", body: Bytes.new() }
+    assert_eq(format_http_response(mut r200) catch { "" },
+        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+    r200.body.drop()
+
+    let mut r204 = HttpResponse { status: 204, content_type: "", headers: "", body: Bytes.new() }
+    assert_eq(format_http_response_with_connection(mut r204, false) catch { "" },
+        "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+    r204.body.drop()
+
+    let mut r205 = HttpResponse { status: 205, content_type: "", headers: "", body: Bytes.new() }
+    assert_eq(format_http_response(mut r205) catch { "" },
+        "HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+    r205.body.drop()
+
+    let mut r304 = HttpResponse { status: 304, content_type: "", headers: "", body: Bytes.new() }
+    assert_eq(format_http_response(mut r304) catch { "" },
+        "HTTP/1.1 304 Not Modified\r\nConnection: keep-alive\r\n\r\n")
+    r304.body.drop()
+
+    let mut r418 = HttpResponse { status: 418, content_type: "text/plain", headers: "", body: Bytes.new() }
+    assert_eq(format_http_response(mut r418) catch { "" },
+        "HTTP/1.1 418 \r\nContent-Type: text/plain\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+    r418.body.drop()
+
+    // 3. Binary payload with embedded NUL (valid UTF-8) preserved byte-for-byte
+    let mut nul_body = Bytes.new()
+    let _ = nul_body.push_byte(65)
+    let _ = nul_body.push_byte(0)
+    let _ = nul_body.push_byte(66)
+    let _ = nul_body.push_byte(0)
+    let _ = nul_body.push_byte(67)
+    let mut r_nul = HttpResponse { status: 200, content_type: "application/octet-stream", headers: "", body: move nul_body }
+    let w_nul = format_http_response(mut r_nul) catch { assert(false); return }
+    r_nul.body.drop()
+    let p_nul = parse_http_response(w_nul) catch { assert(false); return }
+    defer p_nul.body.drop()
+    assert_eq(p_nul.body.len(), 5)
+    assert_eq(p_nul.body.at(0) ?? 255, 65)
+    assert_eq(p_nul.body.at(1) ?? 255, 0)
+    assert_eq(p_nul.body.at(2) ?? 255, 66)
+    assert_eq(p_nul.body.at(3) ?? 255, 0)
+    assert_eq(p_nul.body.at(4) ?? 255, 67)
+
+    // 4. Invalid UTF-8 binary payload rejected with HttpErr.Malformed
+    let mut bad_utf8 = Bytes.new()
+    let _ = bad_utf8.push_byte(255)
+    let _ = bad_utf8.push_byte(254)
+    let mut r_bad = HttpResponse { status: 200, content_type: "application/octet-stream", headers: "", body: move bad_utf8 }
+    let bad_res = format_http_response(mut r_bad)
+    r_bad.body.drop()
+    assert(match bad_res { Err(HttpErr.Malformed) => true, _ => false })
+
+    let mut bad_req_bytes = Bytes.new()
+    let _ = bad_req_bytes.push_byte(255)
+    let mut bad_req = HttpRequest {
+        method: "POST",
+        path: "/bin",
+        query: "",
+        headers: "Host: example.com",
+        body: move bad_req_bytes,
+    }
+    let bad_req_res = format_http_request(mut bad_req)
+    bad_req.body.drop()
+    assert(match bad_req_res { Err(HttpErr.Malformed) => true, _ => false })
+}
+
+@test
+fn s12_chunked_transfer_equivalence_and_zero_audit_allocs() -> void {
+    let empty_chunks: []String = []
+    assert_eq(encode_http_chunks(empty_chunks) catch { "" }, "0\r\n\r\n")
+
+    let all_empty = ["", "", ""]
+    assert_eq(encode_http_chunks(all_empty) catch { "" }, "0\r\n\r\n")
+
+    let big_chunk = repeat_str("0123456789abcdef", 17) // 272 = 0x110
+    assert_eq(big_chunk.len(), 272)
+    let mixed = ["", "hello", "", " world!", big_chunk, ""]
+    let a0 = unsafe { keel_rt_audit_alloc_total() }
+    let enc = encode_http_chunks(mixed) catch { assert(false); return }
+    let resp = format_http_chunked_response(HttpStatus.ok(), "text/plain", mixed, false) catch { assert(false); return }
+    let a1 = unsafe { keel_rt_audit_alloc_total() }
+    assert_eq(a1 - a0, 0)
+    assert_eq(enc, "5\r\nhello\r\n7\r\n world!\r\n" + fmt_hex_lower(272) + "\r\n" + big_chunk + "\r\n0\r\n\r\n")
+    assert_eq(resp,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" + enc)
+    let decoded = decode_http_chunks(enc, 0) catch { assert(false); return }
+    assert_eq(decoded, "hello world!" + big_chunk)
+
+    let bad204 = format_http_chunked_response(HttpStatus.no_content(), "", ["x"], true)
+    assert(match bad204 { Err(HttpErr.Malformed) => true, _ => false })
+}

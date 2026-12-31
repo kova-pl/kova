@@ -1,0 +1,192 @@
+package tests.wave052.std_w3.s9_dns_test
+
+import std.bytes.{Bytes}
+import std.net.{
+    dns_lookup_hosts,
+    dns_nsswitch_allows_async,
+    dns_parse_hosts,
+    dns_parse_resolv_conf,
+}
+import std.testing.{assert, assert_eq}
+import std.time.{monotonic_now_ns}
+
+extern "C" fn keel_rt_audit_alloc_total() -> i64
+
+fn repeat_str(s: String, count: i64) -> String {
+    let mut b = Bytes.try_with_capacity(s.len() * count) catch { return "" }
+    defer b.drop()
+    let mut i: i64 = 0
+    while i < count {
+        b.append_str(s) catch { return "" }
+        i += 1
+    }
+    return b.to_str() catch { return "" }
+}
+
+fn ref_ascii_lower(text: String) -> String {
+    let bytes = text.as_bytes()
+    let mut out = Bytes.try_with_capacity(bytes.len()) catch { return "" }
+    defer out.drop()
+    let mut i: i64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        let lower: u8 = if b >= 65 && b <= 90 { b + 32 } else { b }
+        out.push_byte(lower) catch { return "" }
+        i += 1
+    }
+    return out.to_str() catch { return "" }
+}
+
+@test
+fn s9_hosts_ascii_non_ascii_comments_and_whitespace() -> void {
+    let text =
+        "\r\n" +
+        "  # full line comment\r\n" +
+        "\t127.0.0.1\tLocalHost   LOCALHOST.LocalDomain.  # inline comment\r\n" +
+        "::1   DB.INTERNAL.   Café.LOCAL.   ÜBER.示例.COM.\r\n" +
+        "10.0.0.1   host-Ω.TEST.   .\r\n" +
+        "10.0.0.2   ;not-a-comment-in-hosts\r\n" +
+        "only-one-token\r\n" +
+        "10.0.0.3   UPPER-123.EXAMPLE.COM\r\n" +
+        "   # trailing comment without newline"
+    let entries = dns_parse_hosts(text)
+    assert_eq(entries.len(), 8)
+    assert_eq(entries[0].address, "127.0.0.1")
+    assert_eq(entries[0].hostname, ref_ascii_lower("LocalHost"))
+    assert_eq(entries[1].hostname, ref_ascii_lower("LOCALHOST.LocalDomain"))
+    assert_eq(entries[2].address, "::1")
+    assert_eq(entries[2].hostname, "db.internal")
+    assert_eq(entries[3].hostname, "café.local")
+    assert_eq(entries[4].hostname, "Über.示例.com")
+    assert_eq(entries[5].address, "10.0.0.1")
+    assert_eq(entries[5].hostname, "host-Ω.test")
+    assert_eq(entries[6].address, "10.0.0.2")
+    assert_eq(entries[6].hostname, ";not-a-comment-in-hosts")
+    assert_eq(entries[7].address, "10.0.0.3")
+    assert_eq(entries[7].hostname, "upper-123.example.com")
+    // Verify case-insensitive lookup with trailing dot and non-ASCII preserved.
+    let lh = dns_lookup_hosts(entries, "LOCALHOST.")
+    assert_eq(lh.len(), 1)
+    assert_eq(lh[0], "127.0.0.1")
+    // Non-ASCII É is untouched by ASCII-only normalization.
+    let cafe_upper = dns_lookup_hosts(entries, "CAFÉ.local.")
+    assert_eq(cafe_upper.len(), 0)
+    let cafe = dns_lookup_hosts(entries, "Café.LOCAL.")
+    assert_eq(cafe.len(), 1)
+    assert_eq(cafe[0], "::1")
+    let empty_lookup = dns_lookup_hosts(entries, ".")
+    assert_eq(empty_lookup.len(), 0)
+    let miss = dns_lookup_hosts(entries, "missing.example")
+    assert_eq(miss.len(), 0)
+}
+
+@test
+fn s9_resolv_conf_comments_case_and_malformed() -> void {
+    let text =
+        "# hash comment\r\n" +
+        "; semicolon comment\r\n" +
+        "  NAMESERVER\t192.0.2.53  ; inline semi\r\n" +
+        "NameServer 2001:db8::53 # inline hash\r\n" +
+        "nameserver\r\n" +
+        "DOMAIN  First.Example. \r\n" +
+        "domain .\r\n" +
+        "SEARCH  Corp.Example.  Svc.Local.  .\r\n" +
+        "search   .\r\n" +
+        "OPTIONS  NDOTS:4  TimeOut:12  ATTEMPTS:3\r\n" +
+        "options ndots:99 timeout:0 attempts:9 ndots:abc timeout:-1 attempts:\r\n"
+    let rc = dns_parse_resolv_conf(text)
+    assert_eq(rc.nameservers.len(), 2)
+    assert_eq(rc.nameservers[0], "192.0.2.53")
+    assert_eq(rc.nameservers[1], "2001:db8::53")
+    assert_eq(rc.search_domains.len(), 2)
+    assert_eq(rc.search_domains[0], "Corp.Example")
+    assert_eq(rc.search_domains[1], "Svc.Local")
+    assert_eq(rc.ndots, 4)
+    assert_eq(rc.timeout_secs, 12)
+    assert_eq(rc.attempts, 3)
+
+    // Defaults on empty/comment-only input
+    let def_rc = dns_parse_resolv_conf("# empty\n; only comments\n")
+    assert_eq(def_rc.nameservers.len(), 0)
+    assert_eq(def_rc.search_domains.len(), 0)
+    assert_eq(def_rc.ndots, 1)
+    assert_eq(def_rc.timeout_secs, 5)
+    assert_eq(def_rc.attempts, 2)
+
+    // Overflow boundaries: i64::MAX, i64::MAX + 1, and >20 digits must never wrap or trap.
+    let ovf_rc = dns_parse_resolv_conf(
+        "options ndots:9223372036854775807 ndots:9223372036854775808 ndots:99999999999999999999\n" +
+        "options timeout:9223372036854775807 timeout:9223372036854775808 timeout:99999999999999999999\n" +
+        "options attempts:9223372036854775807 attempts:9223372036854775808 attempts:99999999999999999999\n"
+    )
+    assert_eq(ovf_rc.ndots, 1)
+    assert_eq(ovf_rc.timeout_secs, 5)
+    assert_eq(ovf_rc.attempts, 2)
+}
+
+@test
+fn s9_nsswitch_case_comments_and_malformed() -> void {
+    let a0 = unsafe { keel_rt_audit_alloc_total() }
+    assert(dns_nsswitch_allows_async("HOSTS:\tFILES\tDNS\r\n"))
+    assert(dns_nsswitch_allows_async("passwd: files ldap\nhosts: files dns # ok\n"))
+    assert(dns_nsswitch_allows_async("hosts: files dns ;semi-is-extra-token\n") == false)
+    assert(!dns_nsswitch_allows_async("hosts: dns files\n"))
+    assert(!dns_nsswitch_allows_async("hosts: files\n"))
+    assert(!dns_nsswitch_allows_async("hosts: files dns ldap\n"))
+    assert(!dns_nsswitch_allows_async("hosts: files [NOTFOUND=return] dns\n"))
+    assert(dns_nsswitch_allows_async("# hosts: dns files\npasswd: files\n"))
+    assert(dns_nsswitch_allows_async(""))
+    let a1 = unsafe { keel_rt_audit_alloc_total() }
+    assert_eq(a1 - a0, 0)
+}
+
+@test
+fn s9_hosts_linear_scaling_and_constant_allocs() -> void {
+    let unit = "AbCdEfGhIjKlMnOpQrStUvWxYz012345."
+    let h1 = repeat_str(unit, 128) + "END"
+    let h2 = repeat_str(unit, 256) + "END"
+    assert_eq(h2.len() - 3, (h1.len() - 3) * 2)
+    let line1 = "127.0.0.1 " + h1 + "\n"
+    let line2 = "127.0.0.1 " + h2 + "\n"
+
+    // Constant allocation count across doubling input length.
+    let a0 = unsafe { keel_rt_audit_alloc_total() }
+    let e1 = dns_parse_hosts(line1)
+    let a1 = unsafe { keel_rt_audit_alloc_total() }
+    let e2 = dns_parse_hosts(line2)
+    let a2 = unsafe { keel_rt_audit_alloc_total() }
+    assert_eq(e1.len(), 1)
+    assert_eq(e2.len(), 1)
+    assert_eq(e1[0].hostname, ref_ascii_lower(h1))
+    assert_eq(e2[0].hostname, ref_ascii_lower(h2))
+    assert_eq(a1 - a0, a2 - a1)
+
+    // Warmup + linear wall-clock scaling check (< 2.5x when doubling input).
+    let mut sink: i64 = 0
+    let mut w: i64 = 0
+    while w < 50 {
+        sink += dns_parse_hosts(line1).len()
+        sink += dns_parse_hosts(line2).len()
+        w += 1
+    }
+    let reps: i64 = 400
+    let t0 = monotonic_now_ns()
+    let mut i: i64 = 0
+    while i < reps {
+        sink += dns_parse_hosts(line1).len()
+        i += 1
+    }
+    let t1 = monotonic_now_ns()
+    i = 0
+    while i < reps {
+        sink += dns_parse_hosts(line2).len()
+        i += 1
+    }
+    let t2 = monotonic_now_ns()
+    assert(sink > 0)
+    let d1 = t1 - t0
+    let d2 = t2 - t1
+    // Avoid flaking on zero/tiny timers; require d2 * 10 < d1 * 25 (ratio < 2.5x).
+    assert(d1 > 0)
+    assert(d2 * 10 < d1 * 25)
+}
