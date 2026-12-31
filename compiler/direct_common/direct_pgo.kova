@@ -17,9 +17,15 @@ import stage1.storage.bytes.{DomainBytes}
 import stage1.direct_common.direct_obj.{ObjRelocEntry}
 import stage1.storage.vec.{DomainVec}
 
+const MIN_OBSERVATIONS: u64 = 64
+
+fn enough_observations(a: u64, b: u64) -> bool {
+    return a >= MIN_OBSERVATIONS || b >= MIN_OBSERVATIONS - a
+}
+
 // Avoid forming either T+F or 3*F in u64.
 pub fn decisive(hot: u64, other: u64) -> bool {
-    if hot < other || (hot < 64 && hot + other < 64) { return false }
+    if hot < other || !enough_observations(hot, other) { return false }
     return hot - other >= other / 2 + other % 2
 }
 
@@ -267,7 +273,7 @@ pub fn promotion_weights(cur: CbpirCursor, pod: CbpirPod, view: Option[NativePla
                          r2i: DomainVec[u32], weights: DomainVec[i64]) -> Result[bool, DirectError] {
     let Some(p) = view else { return Ok(false) }
     let entry = p.count(pod.fn_id, CBPIR_NONE, 0) ?? { return Ok(false) }
-    if entry == 0 || !(movable(cur, pod)?) { return Ok(false) }
+    if entry < MIN_OBSERVATIONS || !(movable(cur, pod)?) { return Ok(false) }
     let n = u32_to_i64(pod.insts_len)
     let base = u32_to_i64(pod.insts_start)
     let blocks = DomainVec[i64].new(); defer blocks.drop()
@@ -279,10 +285,15 @@ pub fn promotion_weights(cur: CbpirCursor, pod: CbpirPod, view: Option[NativePla
     for i in 0..n {
         let ins = cur.inst_row(base + i)?
         let op = ins.opcode
-        if op == CBPIR_OP_BRANCH || op == CBPIR_OP_IF_EXPR {
+        let branch = op == CBPIR_OP_BRANCH || op == CBPIR_OP_IF_EXPR
+        if !branch && op != CBPIR_OP_WHILE && op != CBPIR_OP_FOR { continue }
+        let taken = p.count(pod.fn_id, i64_to_u32(i), 0) ?? { return Ok(false) }
+        let other = p.count(pod.fn_id, i64_to_u32(i), 1) ?? { return Ok(false) }
+        // A rare nested branch can be under-sampled even in a hot function.
+        if !enough_observations(taken, other) { return Ok(false) }
+        if branch {
             for edge in 0..2 {
-                let count = p.count(pod.fn_id, i64_to_u32(i), edge) ?? { return Ok(false) }
-                let w = frequency_weight(count, entry)
+                let w = frequency_weight(if edge == 0 { taken } else { other }, entry)
                 let arm = if edge == 0 { ins.op1 } else { ins.op2 }
                 if arm == CBPIR_NONE { continue }
                 let flag = if edge == 0 { CBPIR_IF_AUX_A } else { CBPIR_IF_SCOPED }
@@ -294,9 +305,8 @@ pub fn promotion_weights(cur: CbpirCursor, pod: CbpirPod, view: Option[NativePla
                     let _ = blocks.set(bi, w)
                 }
             }
-        } else if op == CBPIR_OP_WHILE || op == CBPIR_OP_FOR {
-            let count = p.count(pod.fn_id, i64_to_u32(i), 0) ?? { return Ok(false) }
-            let w = frequency_weight(count, entry)
+        } else {
+            let w = frequency_weight(taken, entry)
             args.clear()
             cur.parse_tagged_args(ins.op0, ins.op1, args)?
             for j in 0..args.len() {

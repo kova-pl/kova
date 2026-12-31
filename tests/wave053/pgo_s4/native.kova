@@ -6,7 +6,7 @@ import stage1.direct_aarch64.arm64_lower.{direct_aarch64_lower_raw}
 import stage1.direct_aarch64.arm64_promotion.{analyze_arm64_profiled}
 import stage1.direct_x86_64.x64_lower.{direct_x86_64_lower_raw}
 import stage1.direct_x86_64.x64_promote.{x64_promote_default_config, x64_analyze_and_select_promotions}
-import stage1.pgo.kpgo_codec_v2.{Profile, Site, kpgo_encode_v2}
+import stage1.pgo.kpgo_codec_v2.{Target, Profile, Site, kpgo_encode_v2}
 import stage1.pgo.kpgo_catalog.{kpgo_function, kpgo_target}
 import stage1.pgo.kpgo_match.{kpgo_match}
 import stage1.pir.cbpir_pgo_hash.{Frame}
@@ -16,7 +16,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_RETURN, CBPIR_TY_I64, CBPIR_TY_VOID,
     CbpirBlock, CbpirField, CbpirFuncDecl, CbpirInst, CbpirInternPool, CbpirPod, CbpirType,
 }
-import stage1.pir.cbpir_pgo.{PgoDeclaration, cbpir_pgo_catalog}
+import stage1.pir.cbpir_pgo.{PgoCatalog, PgoDeclaration, cbpir_pgo_catalog}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
@@ -30,6 +30,24 @@ fn ty(kind: u8) -> CbpirType {
 fn ins(op: u16, id: u32, a: u32, b: u32, c: u32) -> CbpirInst {
     return CbpirInst { opcode: op, result_id: id, type_id: if op == CBPIR_OP_RETURN { 0 } else { 1 },
         flags: 0, op0: a, op1: b, op2: c, span_id: CBPIR_NONE, scope_id: CBPIR_NONE }
+}
+
+fn profile_wire(cat: PgoCatalog, t: Target, entry: u64, yes: u64, no: u64) -> Result[String, String] {
+    let profile = Profile.create(t, cat.digest)
+    defer profile.destroy()
+    profile.functions.push(kpgo_function(cat.functions.index_get(0)))
+    for i in 0..2 {
+        let site = cat.sites.index_get(i)
+        let payload = Frame.start(""); defer payload.drop()
+        if i == 0 { payload.number(entry, 8) }
+        else {
+            payload.number(yes, 8)
+            payload.number(no, 8)
+        }
+        profile.sites.push(Site { function: 0, ordinal: i, kind: builtin.to[i64](site.kind),
+            source: 1, quality: 0, shape: site.shape_hash, observations: if i == 0 { entry } else { yes + no }, lost: 0, payload: payload.snapshot() })
+    }
+    return kpgo_encode_v2(profile)
 }
 
 // choose(flag, left, right) = (if flag { left + left + 111 } else { right + right + 222 }) + 333
@@ -96,22 +114,8 @@ fn exercise(target: DirectTarget, triple: String, arm: bool, hot: bool, raw: boo
     defer cat.destroy()
     assert(cat.sites.len() == 2)
     let t = kpgo_target(triple, "abi", 8, "", "pco", "", "", "")
-    let profile = Profile.create(t, cat.digest)
-    defer profile.destroy()
-    profile.functions.push(kpgo_function(cat.functions.index_get(0)))
-    for i in 0..2 {
-        let site = cat.sites.index_get(i)
-        let payload = Frame.start(""); defer payload.drop()
-        if i == 0 { payload.number(1000, 8) }
-        else {
-            payload.number(if hot { 995 } else { 5 }, 8)
-            payload.number(if hot { 5 } else { 995 }, 8)
-        }
-        profile.sites.push(Site { function: 0, ordinal: i, kind: builtin.to[i64](site.kind),
-            source: 1, quality: 0, shape: site.shape_hash, observations: 1000, lost: 0, payload: payload.snapshot() })
-    }
     let absent = DomainMap[String, bool].new(); defer absent.drop()
-    let wire = kpgo_encode_v2(profile)?
+    let wire = profile_wire(cat, t, 1000, if hot { 995 } else { 5 }, if hot { 5 } else { 995 })?
     let report = kpgo_match(wire, t, cat, absent, true, 100)?
     defer report.destroy()
     let plan = NativePlan.create(cat, report.plan)?
@@ -133,6 +137,16 @@ fn exercise(target: DirectTarget, triple: String, arm: bool, hot: bool, raw: boo
         assert(x.bindings.len() == 2 && x.bindings.index_get(0).name_sym == expected)
     }
     let addr = unsafe { builtin.lossy_to[i64](builtin.addr(blob.as_mut_ptr())) }
+    // A single right-arm hit must not reorder the static promotion candidates,
+    // even if the entry counter alone would qualify for weighting.
+    let one = kpgo_match(profile_wire(cat, t, 1, 0, 1)?, t, cat, absent, true, 100)?
+    defer one.destroy()
+    let low = NativePlan.create(cat, one.plan)?
+    defer low.destroy()
+    let rare = kpgo_match(profile_wire(cat, t, 1000, 0, 1)?, t, cat, absent, true, 100)?
+    defer rare.destroy()
+    let sparse = NativePlan.create(cat, rare.plan)?
+    defer sparse.destroy()
     // An absent branch has no counter range even though its entry matched.
     let _ = absent.insert(cat.sites.index_get(1).key, true)
     let partial = kpgo_match(wire, t, cat, absent, true, 100)?
@@ -140,15 +154,17 @@ fn exercise(target: DirectTarget, triple: String, arm: bool, hot: bool, raw: boo
     let incomplete = NativePlan.create(cat, partial.plan)?
     defer incomplete.destroy()
     let baseline = DomainBytes.new(); defer baseline.drop()
-    for pass in 0..3 {
+    for pass in 0..5 {
         let opts = DirectLowerOptions { target: target, source_name: "choose.kova", emit_entry: false,
-            export_only: false, shard_fns: None, pgo_plan: if pass == 0 { None } else if pass == 1 { Some(plan) } else { Some(incomplete) } }
+            export_only: false, shard_fns: None, pgo_plan: if pass == 0 { None } else if pass == 1 { Some(plan) } else if pass == 2 {
+                Some(incomplete)
+            } else if pass == 3 { Some(low) } else { Some(sparse) } }
         let obj = if arm { direct_aarch64_lower_raw(addr, blob.len(), opts) catch e { return Err(e.message()) } }
             else { direct_x86_64_lower_raw(addr, blob.len(), opts) catch e { return Err(e.message()) } }
         defer obj.drop()
         if pass == 0 { baseline.append_bytes(obj) catch { return Err("baseline copy") } }
-        if pass == 2 {
-            if !obj.eq(baseline) { return Err("incomplete profile changed " + triple) }
+        if pass >= 2 {
+            if !obj.eq(baseline) { return Err("missing or low-confidence profile changed " + triple) }
             continue
         }
         println(hex_encode(obj.to_str_raw() catch { return Err("object bytes") }))
