@@ -10,7 +10,7 @@ import std.text.{byte_at, byte_len, contains}
 
 pub struct AuditItem {
     pub audit_seq: u64, pub request_id: u64, pub session: SessionToken,
-    pub target_generation: u64, pub phase: u8, pub required: bool,
+    pub target_generation: u64, pub phase: u8, pub required: bool, disposition: u8,
     pub length: u16, pub payload: [2048]u8,
 }
 pub struct AuditAck {
@@ -20,6 +20,12 @@ const OBS_AUDIT_READ: u8 = 0
 const OBS_AUDIT_PENDING: u8 = 1
 const OBS_AUDIT_TERMINAL: u8 = 2
 const OBS_AUDIT_RECOVERY: u8 = 3
+// Only the queue monitor may transition a published slot. A required
+// completion remains pinned until the waiting admission consumes its ack.
+const AUDIT_WAITING: u8 = 0
+const AUDIT_CLAIMED: u8 = 1
+const AUDIT_CANCELED: u8 = 2
+const AUDIT_RELEASED: u8 = 3
 struct AuditCursor { published: u64, completed: u64, stopping: bool, poisoned: bool, ready: bool, }
 struct AuditQueue {
     monitor: ObsdMonitor, items: i64, acks: i64, cursor: i64, path: String, recovery: i64,
@@ -80,7 +86,7 @@ impl AuditQueue {
     fn enqueue(self, session: SessionToken, id: u64, generation: u64, phase: u8, record: String) -> u64 {
         if byte_len(record) > 2048 || !obs_audit_record_valid(record) { return 0 }
         let mut item = AuditItem { audit_seq: 0, request_id: id, session: session, target_generation: generation,
-            phase: phase, required: phase != OBS_AUDIT_READ, length: builtin.lossy_to[u16](byte_len(record)), payload: [0; 2048] }
+            phase: phase, required: phase != OBS_AUDIT_READ, disposition: AUDIT_WAITING, length: builtin.lossy_to[u16](byte_len(record)), payload: [0; 2048] }
         for i in 0..byte_len(record) { item.payload[i] = builtin.truncate[u8](byte_at(record, i)) }
         self.monitor.lock(); defer self.monitor.unlock()
         let mut cursor = unsafe { ptr_load[AuditCursor](self.cursor, 0) }
@@ -88,6 +94,10 @@ impl AuditQueue {
         if cursor.stopping || cursor.poisoned || cursor.published - cursor.completed >= capacity { return 0 }
         cursor.published += 1
         item.audit_seq = cursor.published
+        if item.audit_seq > 1024 {
+            let old = unsafe { ptr_load[AuditItem](self.items, audit_index(item.audit_seq)) }
+            if old.required && old.disposition == AUDIT_CLAIMED { return 0 }
+        }
         unsafe {
             ptr_store[AuditItem](self.items, audit_index(item.audit_seq), item)
             ptr_store[AuditCursor](self.cursor, 0, cursor)
@@ -98,14 +108,28 @@ impl AuditQueue {
     fn acknowledge(self, seq: u64, deadline: u64) -> Option[AuditAck] {
         if seq == 0 { return None }
         self.monitor.lock(); defer self.monitor.unlock()
-        while obsd_now() < deadline {
+        let index = audit_index(seq)
+        while true {
             let cursor = unsafe { ptr_load[AuditCursor](self.cursor, 0) }
+            if seq > cursor.published { return None }
+            let mut item = unsafe { ptr_load[AuditItem](self.items, index) }
+            if item.audit_seq != seq || item.disposition == AUDIT_CANCELED { return None }
             if cursor.completed >= seq {
                 let ack = unsafe { ptr_load[AuditAck](self.acks, audit_index(seq)) }
                 if ack.audit_seq != seq { return None }
+                item.disposition = AUDIT_RELEASED
+                unsafe { ptr_store[AuditItem](self.items, index, item) }
                 return Some(ack)
             }
-            self.monitor.wait(deadline)
+            if obsd_now() < deadline { self.monitor.wait(deadline); continue }
+            if !item.required { return None }
+            if item.disposition == AUDIT_WAITING {
+                item.disposition = AUDIT_CANCELED
+                unsafe { ptr_store[AuditItem](self.items, index, item) }
+                return None
+            }
+            // The writer owns the outcome. Never compensate on a clock alone.
+            self.monitor.wait(0)
         }
         return None
     }
@@ -117,7 +141,7 @@ impl AuditQueue {
     }
 }
 
-// A published slot is immutable until completed advances. Only this thread
+// Claimed and canceled slots are immutable until completed advances. Only this thread
 // touches a descriptor. Each batch reopens the pinned directory and leaf,
 // making rotation a normal identity check rather than a descriptor handoff.
 fn obs_audit_batch(queue: AuditQueue, first: u64, count: i64) -> i64 {
@@ -126,8 +150,10 @@ fn obs_audit_batch(queue: AuditQueue, first: u64, count: i64) -> i64 {
         let seq = first + builtin.lossy_to[u64](i)
         let item = unsafe { ptr_load[AuditItem](queue.items, audit_index(seq)) }
         if item.audit_seq != seq { return -2 }
+        if item.disposition == AUDIT_CANCELED { continue }
         for j in 0..builtin.to[i64](item.length) { bytes.push_byte(item.payload[j]) catch { return -1 } }
     }
+    if bytes.len() == 0 { return -1 }
     let batch = bytes.to_str() catch { return -1 }
     return obsd_commit_batch(queue.path, batch)
 }
@@ -147,6 +173,14 @@ fn obs_audit_drain(queue: AuditQueue) -> bool {
     let pending = state.published - state.completed
     let count = if pending > 32 { 32 } else { builtin.lossy_to[i64](pending) }
     let first = state.completed + 1
+    for i in 0..count {
+        let index = audit_index(first + builtin.lossy_to[u64](i))
+        let mut item = unsafe { ptr_load[AuditItem](queue.items, index) }
+        if item.disposition == AUDIT_WAITING {
+            item.disposition = AUDIT_CLAIMED
+            unsafe { ptr_store[AuditItem](queue.items, index, item) }
+        }
+    }
     queue.monitor.unlock()
     let mut end = -2
     if !state.poisoned {
@@ -160,10 +194,12 @@ fn obs_audit_drain(queue: AuditQueue) -> bool {
     let mut offset = if end < 0 { 0 } else { builtin.lossy_to[u64](end) }
     for i in 0..count {
         let seq = first + builtin.lossy_to[u64](count - i - 1)
+        let item = unsafe { ptr_load[AuditItem](queue.items, audit_index(seq)) }
+        if item.disposition == AUDIT_CANCELED { continue }
         let ack = AuditAck { audit_seq: seq, durable: end >= 0,
             error_code: if end < 0 { builtin.lossy_to[i32](end) } else { 0 }, committed_offset: offset }
         unsafe { ptr_store[AuditAck](queue.acks, audit_index(seq), ack) }
-        if end >= 0 { offset -= builtin.to[u64](unsafe { ptr_load[AuditItem](queue.items, audit_index(seq)) }.length) }
+        if end >= 0 { offset -= builtin.to[u64](item.length) }
     }
     state.completed += builtin.lossy_to[u64](count)
     unsafe { ptr_store[AuditCursor](queue.cursor, 0, state) }

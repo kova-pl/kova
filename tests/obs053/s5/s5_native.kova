@@ -49,6 +49,17 @@ fn check_audit() {
     // Drive the single writer explicitly to make capacity and timeout deterministic.
     let queue = obs_audit_queue(path); defer queue.destroy()
     let token = SessionToken { slot: 0, generation: 1 }
+    // Stall the writer past the terminal deadline, then drain alongside a
+    // different success. Compensation must leave no success for lease 42.
+    let slow = obs_audit_queue(path); defer slow.destroy()
+    let revoked = slow.enqueue(token, 42, 2, OBS_AUDIT_TERMINAL, "{\"lease\":42,\"status\":\"ok\"}\n")
+    assert_eq(revoked, 1)
+    assert_msg(slow.acknowledge(revoked, obsd_now() + 1000000).is_none(), "cancel unclaimed success")
+    let kept = slow.enqueue(token, 43, 2, OBS_AUDIT_TERMINAL, "{}\n")
+    assert_msg(obs_audit_drain(slow), "resume writer")
+    let Some(committed) = slow.acknowledge(kept, 0) else { assert_msg(false, "late ack"); return }
+    assert_msg(committed.durable, "claimed success survives deadline")
+    assert_eq(unsafe { keel_read_file(path) }, "{}\n{}\n")
     for i in 0..960 {
         let id = builtin.lossy_to[u64](i + 1)
         assert_eq(queue.enqueue(token, id, 2, OBS_AUDIT_PENDING, "{}\n"), id)
@@ -61,7 +72,7 @@ fn check_audit() {
     assert_eq(queue.enqueue(token, 1025, 2, OBS_AUDIT_TERMINAL, "{}\n"), 0)
     assert_msg(queue.acknowledge(1, obsd_now() + 1000000).is_none(), "unwritten sequence")
     assert_msg(obs_audit_drain(queue), "write one batch")
-    for i in 0..32 {
+    for i in 1..32 {
         let id = builtin.lossy_to[u64](i + 1)
         let Some(ack) = queue.acknowledge(id, obsd_now() + 1000000) else { assert_msg(false, "missing ack"); return }
         assert_msg(ack.durable, "durable ack")
