@@ -15,6 +15,7 @@ import struct
 import subprocess
 import tempfile
 import unittest
+import zlib
 
 
 KOVA_EXE = "build/kova.exe" if os.name == "nt" else "build/kova"
@@ -50,6 +51,39 @@ def make_kobs(
     for i, (delta, kind, rflags, task_id, loc_id, arg0, arg1) in enumerate(records):
         struct.pack_into("<IHHIIQQ", data, 128 + i * 32, delta, kind, rflags, task_id, loc_id, arg0, arg1)
     return bytes(data)
+
+
+def typed_wake(*, marker=None, incarnation=9, binding=3, flags=0x417, associated=True):
+    """One v3 producer, retained sequence 0..n, dense identity and extension tables."""
+    kinds = [0x1003, 0x110a] + ([] if marker is None else [marker]) + [0x110b]
+    n = len(kinds)
+    data = bytearray(256 + n * 176)
+    struct.pack_into("<4sHHHBBI", data, 0, b"KOBS", 3, 256, 1, 2, 16, 3)
+    data[24:40] = BUILD_ID_A
+    struct.pack_into("<QQQQ", data, 56, 10**9, n, 1000, 100000)
+    struct.pack_into("<IIQHHI", data, 104, 7, 256, 0, 32, 1, 1)
+    struct.pack_into("<QQQI", data, 128, 0, 1000, 2**64 - 1, 1)
+    struct.pack_into("<4Q", data, 160, 1000, 100000, 0, 1)
+    struct.pack_into("<5Q4I", data, 192, 41, 1, 1, 0, 100000, 3, n, n, n)
+    struct.pack_into("<I", data, 252, zlib.crc32(data[:256]))
+    for i, kind in enumerate(kinds):
+        token = 0x4000 + i
+        runnable = kind == 0x110b
+        record_flags = 0x8000 if associated and kind != marker else 0
+        struct.pack_into("<IHHIIQQ", data, 256 + 32*i, 1000*i, kind, record_flags,
+                         token, 1, int(runnable), 1000*(i+1))
+        identity = 256 + 32*n + 64*i
+        struct.pack_into("<QQ", data, identity, 101, 11)
+        struct.pack_into("<I", data, identity+56, token)
+        if kind != marker:
+            at = 256 + 96*n + 80*i
+            struct.pack_into("<4Q", data, at, 0 if i == 0 else 123, 42,
+                             incarnation if runnable else 9, 77)
+            if runnable:
+                struct.pack_into("<Q", data, at+48, 1)
+                struct.pack_into("<II", data, at+64, 7, binding)
+            struct.pack_into("<H", data, at+78, flags if runnable else (0x456 if i else 0x414))
+    return data
 
 
 def make_symbols(build_id=BUILD_ID_A):
@@ -115,6 +149,42 @@ class KovaObsWhyDiffTests(unittest.TestCase):
                 self.assertIn("task_id", ref)
                 self.assertIn("resource_id", ref)
                 self.assertIn("wait_gen", ref)
+
+    def test_typed_wake_index_and_why(self):
+        cap = self.root / "typed.kobs"
+        cap.write_bytes(typed_wake())
+        result = json.loads(self.run_obs("why", cap, "--stuck", "--format", "json").stdout)
+        self.assertEqual(result["classification"], "confirmed_causal", result)
+        self.assertEqual(result["confirmed_wake_origin"],
+                         {"producer": str((3 << 32) | 7), "sequence": "1"})
+        self.assertEqual(result["confirmed_wait_duration"], 2000)
+        self.assertEqual(result["root_blocker_task_id"], "0")
+        ref = result["explanations"][0]["evidence_ref"]
+        self.assertEqual((ref["wait_gen"], ref["resource_id"]), ("77", "42"))
+        for fault in (dict(incarnation=8), dict(binding=4), dict(flags=0x415),
+                      dict(associated=False), dict(marker=0x111b), dict(marker=0x111c)):
+            with self.subTest(fault=fault):
+                cap.write_bytes(typed_wake(**fault))
+                bad = json.loads(self.run_obs("why", cap, "--stuck", "--format", "json").stdout)
+                self.assertNotEqual(bad["classification"], "confirmed_causal")
+                self.assertIsNone(bad["confirmed_wake_origin"])
+                if fault.get("marker") == 0x111b:
+                    self.assertEqual(bad["classification"], "clock_drift_degraded")
+                if fault.get("marker") == 0x111c:
+                    self.assertEqual(bad["coverage"], "partial")
+                if "marker" in fault:
+                    self.assertIsNone(bad["confirmed_wait_duration"])
+
+    def test_typed_markers_in_legacy_recordings(self):
+        cap = self.root / "unsupported.kobs"
+        for kind in (0x111b, 0x111c, 0x110a):
+            cap.write_bytes(make_kobs([(0, 0x1003, 0, 101, 1, 55, 7),
+                                       (1, kind, 0, 101, 1, 0, 7),
+                                       (2, 0x1004, 0, 101, 1, 88, 7)]))
+            result = json.loads(self.run_obs("why", cap, "--stuck", "--format", "json").stdout)
+            self.assertIsNone(result["confirmed_wait_duration"])
+            self.assertIsNone(result["confirmed_wake_origin"])
+            self.assertEqual(result["clock_drift_detected"], kind == 0x111b)
 
     def test_class1_legacy_waker_is_only_a_hint(self):
         # Complete post-commit lock + wait + release + wake chain on lock 0x9001, wait_gen=7.
