@@ -274,7 +274,7 @@ pub fn scheduler_interest(pool: Scheduler) {
     }
 }
 
-fn scheduler_utf8_complete_len(data: DomainBytes, length: i64) -> i64 {
+pub fn scheduler_utf8_complete_len(data: DomainBytes, length: i64) -> i64 {
     let mut tail = length - 1
     while tail >= 0 && length - 1 - tail < 4 {
         let byte = builtin.to[i64](data.at(tail) ?? { 0 })
@@ -289,7 +289,7 @@ fn scheduler_utf8_complete_len(data: DomainBytes, length: i64) -> i64 {
     return length
 }
 
-fn scheduler_pack_utf8_tail(data: DomainBytes, start: i64, end: i64) -> (u64, i64) {
+pub fn scheduler_pack_utf8_tail(data: DomainBytes, start: i64, end: i64) -> (u64, i64) {
     let mut bits: u64 = 0
     let mut count: i64 = 0
     let mut i = start
@@ -302,7 +302,7 @@ fn scheduler_pack_utf8_tail(data: DomainBytes, start: i64, end: i64) -> (u64, i6
     return (bits, count)
 }
 
-fn scheduler_unpack_utf8_tail(out: DomainBytes, bits: u64, len: i64) -> bool {
+pub fn scheduler_unpack_utf8_tail(out: DomainBytes, bits: u64, len: i64) -> bool {
     let mut i: i64 = 0
     while i < len {
         let b = builtin.truncate[u8]((bits >> builtin.lossy_to[u64](i * 8)) & 255)
@@ -310,6 +310,29 @@ fn scheduler_unpack_utf8_tail(out: DomainBytes, bits: u64, len: i64) -> bool {
         i += 1
     }
     return true
+}
+
+fn scheduler_set_tail(pool: Scheduler, j: i64, is_stdout: bool, bits: u64, len: i64) {
+    let mut updated = pool.jobs.index_get(j)
+    if is_stdout {
+        updated.stdout_tail_bits = bits
+        updated.stdout_tail_len = len
+    } else {
+        updated.stderr_tail_bits = bits
+        updated.stderr_tail_len = len
+    }
+    pool.jobs.set(j, updated)
+}
+
+fn scheduler_clear_and_flush_tail(pool: Scheduler, j: i64, kind: u8, is_stdout: bool, bits: u64, len: i64) {
+    if len <= 0 { return }
+    if let Ok(tail_buf) = DomainBytes.try_with_capacity(len) {
+        defer tail_buf.drop()
+        if scheduler_unpack_utf8_tail(tail_buf, bits, len) {
+            let _ = scheduler_forward_raw(pool, j, kind, tail_buf, 0, tail_buf.len())
+        }
+    }
+    scheduler_set_tail(pool, j, is_stdout, 0, 0)
 }
 
 fn scheduler_forward_raw(pool: Scheduler, j: i64, kind: u8, payload: DomainBytes, start: i64, length: i64) -> i64 {
@@ -438,6 +461,7 @@ fn scheduler_stream(pool: Scheduler, j: i64, fd: i32, kind: u8, drain: bool) -> 
             let prev_len = if is_stdout { job.stdout_tail_len } else { job.stderr_tail_len }
             if prev_len > 0 {
                 let mut combined = DomainBytes.try_with_capacity(prev_len + n) catch {
+                    scheduler_clear_and_flush_tail(pool, j, kind, is_stdout, prev_bits, prev_len)
                     active_followers = scheduler_forward_raw(pool, j, kind, buf, 0, n)
                     if job.client < 0 && active_followers == 0 { return false }
                     if !drain { break }
@@ -446,6 +470,7 @@ fn scheduler_stream(pool: Scheduler, j: i64, fd: i32, kind: u8, drain: bool) -> 
                 defer combined.drop()
                 let _ = scheduler_unpack_utf8_tail(combined, prev_bits, prev_len)
                 combined.append_range(buf, 0, n) catch {
+                    scheduler_clear_and_flush_tail(pool, j, kind, is_stdout, prev_bits, prev_len)
                     active_followers = scheduler_forward_raw(pool, j, kind, buf, 0, n)
                     if job.client < 0 && active_followers == 0 { return false }
                     if !drain { break }
@@ -455,30 +480,14 @@ fn scheduler_stream(pool: Scheduler, j: i64, fd: i32, kind: u8, drain: bool) -> 
                 let (next_bits, next_len) = if complete_len < combined.len() {
                     scheduler_pack_utf8_tail(combined, complete_len, combined.len())
                 } else { (0, 0) }
-                let mut updated = pool.jobs.index_get(j)
-                if is_stdout {
-                    updated.stdout_tail_bits = next_bits
-                    updated.stdout_tail_len = next_len
-                } else {
-                    updated.stderr_tail_bits = next_bits
-                    updated.stderr_tail_len = next_len
-                }
-                pool.jobs.set(j, updated)
+                scheduler_set_tail(pool, j, is_stdout, next_bits, next_len)
                 active_followers = scheduler_forward_chunk(pool, j, kind, combined, complete_len)
             } else {
                 let complete_len = scheduler_utf8_complete_len(buf, n)
                 let (next_bits, next_len) = if complete_len < n {
                     scheduler_pack_utf8_tail(buf, complete_len, n)
                 } else { (0, 0) }
-                let mut updated = pool.jobs.index_get(j)
-                if is_stdout {
-                    updated.stdout_tail_bits = next_bits
-                    updated.stdout_tail_len = next_len
-                } else {
-                    updated.stderr_tail_bits = next_bits
-                    updated.stderr_tail_len = next_len
-                }
-                pool.jobs.set(j, updated)
+                scheduler_set_tail(pool, j, is_stdout, next_bits, next_len)
                 active_followers = scheduler_forward_chunk(pool, j, kind, buf, complete_len)
             }
         }
@@ -486,24 +495,11 @@ fn scheduler_stream(pool: Scheduler, j: i64, fd: i32, kind: u8, drain: bool) -> 
         if !drain { break }
     }
     if drain {
-        let mut job = pool.jobs.index_get(j)
+        let job = pool.jobs.index_get(j)
         let tail_bits = if is_stdout { job.stdout_tail_bits } else { job.stderr_tail_bits }
         let tail_len = if is_stdout { job.stdout_tail_len } else { job.stderr_tail_len }
         if tail_len > 0 && job.key != "" {
-            if let Ok(tail_buf) = DomainBytes.try_with_capacity(tail_len) {
-                defer tail_buf.drop()
-                if scheduler_unpack_utf8_tail(tail_buf, tail_bits, tail_len) {
-                    let _ = scheduler_forward_raw(pool, j, kind, tail_buf, 0, tail_buf.len())
-                }
-            }
-            if is_stdout {
-                job.stdout_tail_bits = 0
-                job.stdout_tail_len = 0
-            } else {
-                job.stderr_tail_bits = 0
-                job.stderr_tail_len = 0
-            }
-            pool.jobs.set(j, job)
+            scheduler_clear_and_flush_tail(pool, j, kind, is_stdout, tail_bits, tail_len)
         }
     }
     return true
