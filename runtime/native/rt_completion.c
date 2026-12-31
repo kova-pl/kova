@@ -127,6 +127,7 @@ typedef struct {
     keel_carrier_waker_t lease;
     kova_io_completion_t *record;
     _Atomic uint32_t refs;
+    uint64_t incarnation;
     uint32_t cookie;
     int32_t status;
     int64_t value;
@@ -134,7 +135,10 @@ typedef struct {
 
 static bool channel_valid(kova_io_completion_t *c, void *task) {
     channel_wake_t *w = (void *)c->registration;
-    return w->record == c && kova_sl_task_wait_gen(task) == w->cookie;
+    uint64_t active = kova_sl_task_get_active_gen(task);
+    return w->record == c && w->incarnation == c->slot_generation &&
+           kova_sl_task_wait_gen(task) == w->cookie &&
+           (active ? active : w->cookie) == c->wait_generation;
 }
 
 static bool channel_deliver(kova_io_completion_t *c, void *task) {
@@ -181,10 +185,14 @@ static const keel_wake_ops_t channel_ops = {channel_retain, channel_release, cha
 static keel_lightlock_t pool_gate = KEEL_LIGHTLOCK_INIT;
 static kova_completion_pool_t *shared_pool;
 
-static kova_io_completion_t *channel_record(uint64_t slot, uint64_t generation) {
+/* Each binding owns a fresh slot until its final producer unpins. The pool
+ * gate serializes incarnations independently of the Wait Core token. */
+static kova_io_completion_t *channel_record(channel_wake_t *w, uint64_t generation) {
+    static uint64_t incarnation;
     keel_lightlock_lock(&pool_gate);
     if (!shared_pool) shared_pool = kova_completion_pool_create(KOVA_WORKER_INVALID, 1);
-    kova_io_completion_t *c = kova_completion_alloc(shared_pool, slot, generation, false);
+    w->incarnation = incarnation == UINT64_MAX ? 0 : ++incarnation;
+    kova_io_completion_t *c = kova_completion_alloc(shared_pool, w->incarnation, generation, false);
     keel_lightlock_unlock(&pool_gate);
     return c;
 }
@@ -194,7 +202,10 @@ bool kova_channel_completion_arm(keel_wait_op_t *op, keel_task_ctx_t *ctx) {
     if (!task) return true; /* independent synchronous waker */
     channel_wake_t *w = calloc(1, sizeof(*w));
     if (!w) return false;
-    w->record = channel_record(op->token, op->token);
+    /* kova_sl_ctx_waker already armed the gated path's nonzero cookie. */
+    w->cookie = kova_sl_task_wait_gen(task);
+    uint64_t active = kova_sl_task_get_active_gen(task);
+    w->record = channel_record(w, active ? active : w->cookie);
     if (!w->record) {
         free(w);
         return false;
@@ -202,7 +213,6 @@ bool kova_channel_completion_arm(keel_wait_op_t *op, keel_task_ctx_t *ctx) {
     atomic_init(&w->refs, 1);
     w->binding = (kova_completion_binding_t){channel_valid, channel_drop, channel_deliver};
     w->lease = op->waker;
-    w->cookie = kova_sl_task_wait_gen(task);
     kova_completion_bind(w->record, task, NULL, 0, &w->binding);
     op->waker = (keel_carrier_waker_t){(void *)w, &channel_ops};
     return true;
@@ -250,7 +260,7 @@ typedef struct {
 
 static bool generated_valid(kova_io_completion_t *c, void *task) {
     generated_wait_t *g = (void *)c->registration;
-    return g->wake.record == c && g->op.token == c->slot_generation &&
+    return g->wake.record == c && g->wake.incarnation == c->slot_generation &&
            kova_sl_task_get_active_gen(task) == c->wait_generation;
 }
 
@@ -293,7 +303,7 @@ int32_t kova_sl_channel_arm_atomic(void *task, int64_t channel, int64_t argument
     g->wake.binding = (kova_completion_binding_t){generated_valid, channel_drop, NULL};
     g->op.waker = (keel_carrier_waker_t){(void *)g, &channel_ops};
     uint64_t next = kova_tc_gen(kova_sl_tc_load(task)) + 1;
-    g->wake.record = channel_record(g->op.token, next);
+    g->wake.record = channel_record(&g->wake, next);
     if (!g->wake.record) {
         free(g);
         return 2;
