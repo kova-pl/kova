@@ -1,6 +1,6 @@
 package tests.rt053_resource_group
 
-import rt.sched.resource_group.{ResourceGroupConfig, ResourceGroupHandle, ResourceGroupSnapshot, default_config, create}
+import rt.sched.resource_group.{ResourceGroupConfig, ResourceGroupHandle, ResourceGroupSnapshot, default_config, create, FRAME_BYTES, PRESSURE_CRITICAL, PRESSURE_DRAINING}
 import std.task.runtime_resource_group.{back_runtime_group, rotate_runtime_backing}
 import std.task.debt_ticket.{DebtLedger, UnitV1}
 import std.mem.ledger.{MemLedger}
@@ -19,6 +19,8 @@ fn rotation() {
     assert_eq(debt.snapshot().outstanding, 512)
     let Some(child) = create(1, root, default_config(1)) else { assert(false); return }
     assert(root.close())
+    assert(!child.set_limit(FRAME_BYTES, 1))
+    assert_eq(child.pressure() ?? -1, PRESSURE_DRAINING)
     assert(create(1, child, default_config(1)).is_none())
     root.release()
     assert(rotate_runtime_backing(debt))
@@ -27,6 +29,8 @@ fn rotation() {
     assert_eq(debt.snapshot().retired_outstanding, 0)
     assert_eq(memory.used_bytes(), 0)
     assert(root.snapshot().is_none())
+    assert(root.pressure().is_none())
+    assert(!root.set_limit(FRAME_BYTES, 1))
 }
 
 // The checked slab path lets this test exercise the actual physical adapter
@@ -50,7 +54,10 @@ fn memory_adapter() {
         let addr = builtin.addr(builtin.stack_addr(slab))
         assert_eq(kova_owned_slab_alloc(addr, 2048, owner), 0)
         assert_eq(memory.used_bytes(), 0)
+        assert(root.set_limit(FRAME_BYTES, 16))
         assert(kova_owned_slab_alloc(addr, 16, owner) != 0)
+        assert_eq(root.pressure() ?? -1, PRESSURE_CRITICAL)
+        assert(!root.set_limit(FRAME_BYTES, 15))
         assert_eq(memory.used_bytes(), 544)
         kova_owned_slab_destroy(addr, owner)
         assert_eq(memory.used_bytes(), 0)

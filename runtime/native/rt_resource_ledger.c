@@ -92,7 +92,7 @@ bool kova_rg_limit(kova_resource_group_t *g, unsigned kind, uint64_t hard) {
     return false;
   kova_rg_lock();
   kova_resource_cell_t *c = &g->ledger->cells[kind];
-  bool ok = c->reserved + c->logical_live <= hard &&
+  bool ok = kova_rg_open_locked(g) && c->reserved + c->logical_live <= hard &&
             !(kind == PHYSICAL && g->ledger->charge && hard > c->hard_limit);
   if (ok)
     c->hard_limit = hard;
@@ -172,6 +172,23 @@ kova_pressure_t kova_rg_pressure(kova_resource_group_t *g) {
   return result;
 }
 
+bool kova_rg_set_limit(uint64_t id, uint64_t gen, uint32_t kind,
+                       uint64_t hard) {
+  kova_resource_group_t *g = kova_rg_get(id, gen);
+  if (!g)
+    return false;
+  bool ok = kova_rg_limit(g, kind, hard);
+  kova_rg_release(id, gen);
+  return ok;
+}
+int32_t kova_rg_read_pressure(uint64_t id, uint64_t gen) {
+  kova_resource_group_t *g = kova_rg_get(id, gen);
+  if (!g)
+    return -1;
+  int32_t pressure = (int32_t)kova_rg_pressure(g);
+  kova_rg_release(id, gen);
+  return pressure;
+}
 static uint64_t amount(const kova_resource_request_t *r, unsigned i) {
   return i == PHYSICAL ? r->physical_bytes : r->amount[i];
 }
