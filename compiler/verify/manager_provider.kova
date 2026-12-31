@@ -162,6 +162,7 @@ pub struct ManagerProofEnvironment {
     pub imports_provider: bool,
     receipts: DomainVec[PremiseReceipt],
     pub permission: Permission,
+    theorem: String,
 }
 
 fn package_for(hir: TypedHir, f: HirFunc) -> String {
@@ -206,6 +207,26 @@ fn cleanup_digest(hir: TypedHir, f: HirFunc) -> Option[String] {
     return Some(sha256_hex(key))
 }
 
+// Cut the client graph at Manager boundaries. Implementation-only edits
+// invalidate discharge and PCO, while preserving the conditional theorem.
+fn theorem_identity(graph: SemanticGraph, symbol: String, providers: DomainSet[String]) -> String {
+    let work = DomainVec[String].new()
+    let seen = DomainSet[String].create()
+    let mut parts = Vec[String].new()
+    work.push(symbol)
+    while work.len() > 0 {
+        let key = work.pop() ?? { break }
+        if !seen.insert(key) { continue }
+        let Some(node) = graph.nodes.get(key) else { return "" }
+        for part in node.parts { parts.push("node" + encode_field(key) + part.digest) }
+        for edge in node.edges {
+            parts.push("edge" + encode_field(key) + encode_field(edge))
+            if !providers.contains(edge) { work.push(edge) }
+        }
+    }
+    return sha256_hex("manager-theorem/v1" + encode_field(symbol) + encode_sorted_list("parts", parts))
+}
+
 // Resolve from the frozen semantic closure, including --fn clients. Build
 // descriptors leaves first. Recursion within one operation is a termination
 // VC, mutual provider dependencies cannot bootstrap each other's authority.
@@ -215,7 +236,7 @@ pub fn resolve_managers(hir: TypedHir, root: HirFunc, contracts: DomainVec[HirCo
     let requested = VerificationBounds.unrestricted()
     let mut env = ManagerProofEnvironment { graph: ResolvedPackageGraph.new(verification, requested),
         bindings: DomainVec[Binding].new(), receipts: DomainVec[PremiseReceipt].new(),
-        permission: Permission.Denied, dependency: "", error: "", imports_provider: false }
+        permission: Permission.Denied, theorem: "", dependency: "", error: "", imports_provider: false }
     if hir.manager_contracts.is_empty() { return move env }
     let symbol = proof_symbol(hir, root)
     let scope = reachable(graph, symbol)
@@ -226,7 +247,7 @@ pub fn resolve_managers(hir: TypedHir, root: HirFunc, contracts: DomainVec[HirCo
         if f.def_id != root.def_id { env.imports_provider = true }
     }
     if pending.is_empty() { return move env }
-    env.dependency = sha256_hex(MANAGER_SEMANTICS + verification.digest() + requested.digest() + policy)
+    env.dependency = sha256_hex(MANAGER_SEMANTICS + verification.digest() + policy)
     let done = DomainSet[String].create()
     while env.bindings.len() < pending.len() {
         let before = env.bindings.len()
@@ -256,7 +277,6 @@ pub fn resolve_managers(hir: TypedHir, root: HirFunc, contracts: DomainVec[HirCo
             let specialization = if m.callback_param == HIR_NONE { "" } else { components.get(symbol) ?? "" }
             let implementation = implementation_digest(typed + proof_frame(hir, f), op, verification.toolchain_version,
                 plan, contract + specialization, "", policy, verification.target_triple)
-            env.graph.resolve_package_impl(pkg, op, implementation)
             let claim = LogicalDependency { package_id: pkg, module_id: op, contract_digest: contract,
                 required_bounds: VerificationBounds.bounded(0, 0, 0, 0) }
             env.bindings.push(Binding { fid: f.def_id, claim: claim, implementation: implementation,
@@ -270,6 +290,8 @@ pub fn resolve_managers(hir: TypedHir, root: HirFunc, contracts: DomainVec[HirCo
             return move env
         }
     }
+    env.theorem = theorem_identity(graph, symbol, done)
+    if env.theorem == "" { env.error = "E1824 incomplete Manager theorem" }
     return move env
 }
 
@@ -281,21 +303,28 @@ pub struct ManagerEvidence {
     pub mode: String,
     pub bounds: VerificationBounds,
     pub optimize: bool,
+    pub theorem: String,
+    pub client: String,
 }
 
 // This runs before submitting any client script. Even an otherwise valid
 // provider audit cannot authorize inlining private assumptions in a caller.
 pub fn prepare_managers(mut env: ManagerProofEnvironment, hir: TypedHir, bundle: FnVerifyBundle,
-                        policy: String, receipts: DomainVec[PremiseReceipt]) -> String {
+                        policy: String, unroll: i64, receipts: DomainVec[PremiseReceipt]) -> String {
     if env.dependency == "" { return "" }
+    let actual = if bundle.proof_mode == "bounded" { VerificationBounds.bounded(0, 0, 0, unroll) }
+        else { VerificationBounds.unrestricted() }
+    env.graph.required_bounds = actual
+    env.dependency = sha256_hex(env.dependency + encode_field(bundle.proof_mode) + actual.digest())
     if bundle.uses_builtin_assume { env.error = "E1825 builtin assumption in Manager proof" }
     for b in env.bindings {
         if !b.transfer_valid { env.error = "E1825 unresolved linear handoff" }
         if b.unsafe_error != "" { env.error = "E1825 " + b.unsafe_error }
     }
-    if bundle.trusted_premises.len() == 0 { return env.error }
     let mut vcs = ""
-    for g in bundle.goals { vcs = sha256_hex(vcs + encode_field(g.goal_name) + sha256_hex(g.semantic_smt)) }
+    if bundle.trusted_premises.len() > 0 {
+        for g in bundle.goals { vcs = sha256_hex(vcs + encode_field(g.goal_name) + sha256_hex(g.semantic_smt)) }
+    }
     for tp in bundle.trusted_premises {
         let mut pkg = hir.module.pkg_name
         let mut implementation = env.dependency
@@ -324,6 +353,16 @@ pub fn prepare_managers(mut env: ManagerProofEnvironment, hir: TypedHir, bundle:
         if env.imports_provider || tp.propagated || !reviewed(r) {
             env.error = "E1825 unreviewed or propagated private Manager premise"
         }
+    }
+    // Predict the claim for invalidation only. No attestation is issued here.
+    let receipt_input = env.dependency
+    for b in env.bindings {
+        let implementation = if env.receipts.is_empty() { b.implementation }
+            else { sha256_hex("manager-audited/v1" + b.implementation + receipt_input) }
+        env.graph.resolve_package_impl(b.claim.package_id, b.claim.module_id, implementation)
+        let claim = compute_provider_evidence_digest(b.claim.contract_digest, implementation,
+            copy_dependencies(b.imports), env.graph.context, actual, SolverStatus.Proved)
+        env.dependency = sha256_hex(env.dependency + claim)
     }
     return env.error
 }
@@ -359,8 +398,9 @@ pub fn discharge_managers(mut env: ManagerProofEnvironment, hir: TypedHir, proof
         for goal in proof.bundle.goals {
             if goal.kind == "bounded_check" { limit = true }
         }
-        if !limit || unroll <= 0 { return false }
-        env.graph.required_bounds = VerificationBounds.bounded(0, 0, 0, unroll)
+        if !limit || unroll <= 0 || !env.graph.required_bounds.eq(VerificationBounds.bounded(0, 0, 0, unroll)) {
+            return false
+        }
     }
     let coverage = env.graph.required_bounds
     let mut audits = Vec[PremiseReceipt].new()
@@ -409,11 +449,8 @@ pub fn discharge_managers(mut env: ManagerProofEnvironment, hir: TypedHir, proof
             dependencies: dependency_closure && env.graph.resolved_impl(b.claim.package_id, b.claim.module_id).is_some(),
             nonvacuous: entry && post }
         if !checked.complete() { return false }
-        let mut implementation = b.implementation
-        if audits.len() > 0 {
-            implementation = sha256_hex("manager-audited/v1" + implementation + env.dependency)
-            env.graph.resolve_package_impl(b.claim.package_id, b.claim.module_id, implementation)
-        }
+        let Some(resolved) = env.graph.resolved_impl(b.claim.package_id, b.claim.module_id) else { return false }
+        let implementation = resolved[0]
         let deps = copy_dependencies(b.imports)
         let evidence = compute_provider_evidence_digest(b.claim.contract_digest, implementation,
             deps, verification, coverage, SolverStatus.Proved)
@@ -424,15 +461,15 @@ pub fn discharge_managers(mut env: ManagerProofEnvironment, hir: TypedHir, proof
         if env.graph.attest_provider(cert).is_err() || env.graph.insert_provider(move cert).is_err() { return false }
         assumptions.push(b.claim)
     }
-    let evidence = compute_client_evidence_digest(theorem, assumptions, verification, coverage, SolverStatus.Proved)
-    let client = ProofCertificate { theorem_digest: theorem, assumptions: move assumptions,
+    let evidence = compute_client_evidence_digest(env.theorem, assumptions, verification, coverage, SolverStatus.Proved)
+    let client = ProofCertificate { theorem_digest: env.theorem, assumptions: move assumptions,
         verification_context: verification, bounds: coverage, evidence_digest: evidence, solver_status: SolverStatus.Proved }
     if env.graph.attest_client(client).is_err() || !is_accepted(accept_proof_certificate(client, env.graph)) { return false }
     for b in env.bindings {
         let Some(c) = env.graph.get_provider(b.claim.package_id, b.claim.module_id) else { return false }
         results.push(ManagerEvidence { operation: b.claim.module_id, contract: b.claim.contract_digest,
             implementation: c[0].implementation_digest, evidence: c[0].refinement_evidence_digest,
-            mode: mode, bounds: coverage, optimize: env.permission == Permission.Optimize })
+            theorem: env.theorem, client: evidence, mode: mode, bounds: coverage, optimize: env.permission == Permission.Optimize })
     }
     return true
 }

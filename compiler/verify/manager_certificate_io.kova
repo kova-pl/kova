@@ -1,0 +1,75 @@
+//! Cache bytes are claims, never a source of authority. These readers have
+//! no mutable access to the authoritative registry or implementation map.
+package stage1.verify.manager_certificate_io
+
+import stage1.verify.proof_encap
+import stage1.verify.proof_api.{SiteKey, VerifiedFactTable}
+import stage1.storage.vec.{DomainVec}
+
+pub enum CacheAction { Retain, Regenerate, Quarantine, Reject }
+
+pub fn cache_action(d: CertDecision) -> CacheAction {
+    if is_cached_proof_reusable(d) { return CacheAction.Retain }
+    if let CertDecision.Invalidated(reason) = d {
+        if reason == InvalidationReason.EvidenceInvalid { return CacheAction.Quarantine }
+        if reason == InvalidationReason.DependencyCycle { return CacheAction.Reject }
+    }
+    return CacheAction.Regenerate
+}
+
+fn invalid() -> CertDecision {
+    return CertDecision.Invalidated(InvalidationReason.EvidenceInvalid)
+}
+
+// Require the canonical wire form too. Duplicate keys, unknown fields and
+// trailing documents must not be interpreted differently by another reader.
+pub fn check_cached_client(raw: String, expected_theorem: String,
+                           graph: ResolvedPackageGraph) -> CertDecision {
+    let client = proof_cert_from_json(raw) catch { return invalid() }
+    if client.theorem_digest != expected_theorem || proof_cert_to_json(client) != raw { return invalid() }
+    return accept_proof_certificate(client, graph)
+}
+
+// This is only an identity check. The client decision still evaluates the
+// transitive closure and applicable bounds, including stale descendants.
+pub fn matches_live_provider(raw: String, expected: LogicalDependency,
+                             graph: ResolvedPackageGraph) -> bool {
+    let p = provider_cert_from_json(raw) catch { return false }
+    match p.solver_status {
+        SolverStatus.Proved => {},
+        _ => { return false },
+    }
+    if p.key() != expected.key() || p.contract_digest != expected.contract_digest ||
+       !p.discharged || !p.bounds.covers(expected.required_bounds) || !p.bounds.covers(graph.required_bounds) ||
+       !p.verification_context.compatible_with(graph.context) { return false }
+    let Some(resolved) = graph.resolved_impl(p.package_id, p.module_id) else { return false }
+    let Some(current) = graph.get_provider(p.package_id, p.module_id) else { return false }
+    if resolved[0] != p.implementation_digest || provider_cert_to_json(current[0]) != raw { return false }
+    let digest = compute_provider_evidence_digest(p.contract_digest, p.implementation_digest,
+        p.dependencies, p.verification_context, p.bounds, SolverStatus.Proved)
+    return graph.evidence_registry.verify_provider_discharged(p.refinement_evidence_digest, digest)
+}
+
+pub struct ManagerPublication {
+    pub identity: String,
+    pub graph_digest: String,
+    pub site: SiteKey,
+}
+
+// Revoke before doing any work on a replacement, even if translation or
+// solving of the new graph subsequently fails.
+pub fn revoke_changed(mut facts: VerifiedFactTable, sites: DomainVec[ManagerPublication],
+                       identity: String, digest: String) -> bool {
+    let mut changed = false
+    let mut i = sites.len()
+    while i > 0 {
+        i -= 1
+        let item = sites.index_get(i)
+        if item.identity == identity && item.graph_digest != digest {
+            let _ = facts.revoke(item.site)
+            let _ = sites.remove(i)
+            changed = true
+        }
+    }
+    return changed
+}

@@ -1,0 +1,93 @@
+# Manager provider certificates
+
+For each verification target, including a client selected with `--fn`, the
+driver resolves reachable Manager operations from the frozen semantic graph.
+The target owns an RFC 0064 package graph and evidence registry. The verifier
+imports `stage1.verify.proof_encap` from the sealed dependency at `680b44516`.
+Manager contracts grant no ambient allocation authority. The existing
+`MemManager` sealing and provider authorization checks still apply.
+
+## What the verifier accepts
+
+1. `resolve_managers` builds descriptors from typed contracts, starting with
+   providers that have no outstanding dependencies. It records cleanup plans,
+   transfer checks and unsafe refinement gaps. Missing descriptors, ambiguous
+   operations and cyclic provider dependencies fail closed.
+2. Translation builds the S1 verification conditions for the target and its
+   providers. Before solving, `prepare_managers` binds the proof mode, bounds,
+   policy and trusted-premise receipts to the dependency digest. A predicted
+   evidence digest identifies a claim. Only the solver path can attest it.
+3. `discharge_managers` requires complete, proved outcomes for the fresh
+   bundle, including provider entry consistency and postconditions. It checks
+   the provider checklist, attests and inserts each provider, then attests
+   the conditional client theorem. Only `is_accepted` on the RFC 0064
+   decision permits consumption of the guarantee.
+
+The verifier reports accepted operations in `manager_certificates` in
+`kova verify --json`. Export-only runs and receipt checks issue no new
+attestations. A failed, unknown or incomplete provider cannot certify a caller.
+
+| Evidence | Contract use | Optimization |
+| --- | --- | --- |
+| Exact or unrestricted inductive Mode A | Accepted closure | Eligible after site checks |
+| Bounded Mode A | Within proved bounds | Disabled |
+| Reviewed primitive premise | Requires an approved policy and local refinement | Disabled |
+| Unreviewed or propagated private premise, builtin assumption, revoked policy | Denied | Disabled |
+
+Bounded loop proofs require a discharged unroll guard. The current translation
+records the unroll limit in `max_steps` and zero in the other three finite
+dimensions. RFC 0064 checks pages, generations, threads and steps together.
+The human review allowlist is empty. `manager_tcb` records premise provenance
+and dependent verification conditions even when the verifier rejects a premise.
+Source annotations and cache bytes cannot supply review approval.
+
+## Identity and cache invalidation
+
+The public contract digest covers typed predicates, ownership, transitions,
+framing and logical imports. The client theorem traversal stops at provider
+edges. Client evidence binds the theorem to the assumptions, context and
+bounds. A private provider edit can preserve both client digests while changing
+the implementation and refinement evidence. The provider must be proved again.
+
+Manager targets bypass ordinary function and solver cache hits. The final
+function and verification-condition keys incorporate the live dependency
+digest, including implementation, cleanup, policy, target, verification
+semantics, bounds and expected provider evidence. Receipts bind this digest
+too. Before solving a changed graph, the driver revokes the affected sites in
+`VerifiedFactTable` and removes the corresponding optimization reports.
+Publication requires the accepted function key and optimization permission.
+Downstream plan and CBPIR cache management belongs to the query layer.
+
+`manager_certificate_io` checks canonical RFC 0064 JSON against independently
+resolved implementations and registry attestations. Matching one provider
+does not establish the transitive closure. The client decision controls use.
+
+| Decision | Cache action |
+| --- | --- |
+| Accepted | Retain |
+| Suspended, including missing evidence or insufficient bounds | Retain the conditional theorem and withhold the guarantee |
+| Changed contract or incompatible context | Regenerate |
+| Invalid evidence or malformed wire data | Quarantine |
+| Dependency cycle | Reject |
+
+## Transfers
+
+The handoff checker models reservation, armed cleanup, a transaction owner,
+and commit or rollback. Pool moves require disjoint storage, and a permit
+transfer must settle worker cleanup before accounting is released. The live
+HIR recognizer accepts a narrower integer-token handoff under exclusive
+borrows. It requires a live sender, an empty receiver, and adjacent stores
+that copy the token and clear the sender. A spawn accounting update without
+a transfer, moved parameter or callback conveys no child ownership.
+
+## Regression coverage
+
+With the sealed dependency and its test in the build source tree, set
+`KOVA_BIN` to the rebuilt compiler and put Z3 on `PATH`. Run from that tree.
+
+```sh
+"$KOVA_BIN" test tests/wave053/mgr_s2/certificates_test.kova --opt=0
+python3 tests/wave053/mgr_s2/test_provider.py
+python3 tests/wave053/mgr_s1/test_manager.py
+"$KOVA_BIN" test tests/verify/rfc0064_proof_encap_test.kova --opt=0
+```

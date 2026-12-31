@@ -1,0 +1,146 @@
+"""Exercise the live verifier, including --fn, across revisions of the same file."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[3]
+PROVIDER = """package provider
+
+@manager_exit_lemma(kind: "release", owner: "ticket")
+@requires(ticket > 0)
+@ensures(result == 0)
+pub fn release(ticket: i64) -> i64 { return 0 }
+
+@ensures(result == 0)
+pub fn caller(n: i64) -> i64 {
+    if n > 0 { return release(n) }
+    return 0
+}
+"""
+
+UNSAFE = """package provider
+
+@manager_exit_lemma(kind: "release", owner: "x")
+@ensures(result == 0)
+pub fn release(x: i64) -> i64 {
+    return unsafe {
+        @trusted_premise(x == 0, reason: "unreviewed")
+        x
+    }
+}
+
+@ensures(result == 0)
+pub fn caller(n: i64) -> i64 { return release(n) }
+"""
+
+TRANSFER = """package provider
+import std.contracts.{old}
+
+pub struct Lease { pub token: i64 }
+
+@manager_exit_lemma(kind: "transfer", owner: "a", writes: "a.token,b.token", transfers: "a.token->b.token")
+@requires(a.token != 0)
+@requires(b.token == 0)
+@ensures(b.token == old(a.token))
+pub fn handoff(mut a: Lease, mut b: Lease) {
+    b.token = a.token
+    a.token = 0
+}
+"""
+
+
+class ManagerCertificates(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "provider.kova"
+        self.env = dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std"),
+                        KOVA_VERIFY_CACHE_DIR=str(self.path.parent / "cache"))
+
+    def verify(self, source, name="caller", *args, status=0):
+        self.path.write_text(source)
+        cmd = [self.env["KOVA_BIN"], "verify", "--json", "--solver",
+               self.env.get("Z3_BIN") or shutil.which("z3"), "--fn", name, *args, self.path]
+        run = subprocess.run(cmd, cwd=ROOT, env=self.env, timeout=300, capture_output=True, text=True)
+        self.assertEqual(run.returncode, status, (run.stderr[-1200:], run.stdout[-1200:]))
+        report = json.loads(run.stdout)
+        if status:
+            self.assertFalse(report["manager_certificates"])
+        return report
+
+    def test_private_edit_rechecks_provider_but_preserves_theorem(self):
+        receipt = self.path.with_suffix(".receipt.json")
+        report = self.verify(PROVIDER, "caller", "--emit-receipt", receipt)
+        first, = report["manager_certificates"]
+        self.assertTrue(first["pco_eligible"] and first["unbounded"])
+        self.assertEqual(first["proof_class"], "exact")
+        edited = PROVIDER.replace("return 0 }", "return ticket - ticket }")
+        self.verify(edited, "caller", "--check-receipt", receipt, status=11)
+        second, = self.verify(edited)["manager_certificates"]
+        for key in ("contract_digest", "theorem_digest", "client_evidence_digest"):
+            self.assertEqual(first[key], second[key])
+        for key in ("implementation_digest", "refinement_evidence_digest"):
+            self.assertNotEqual(first[key], second[key])
+        renamed, = self.verify(PROVIDER.replace("ticket", "lease"))["manager_certificates"]
+        self.assertEqual(first["contract_digest"], renamed["contract_digest"])
+        stronger = PROVIDER.replace("@requires(ticket > 0)", "@requires(ticket >= 0)")
+        changed, = self.verify(stronger)["manager_certificates"]
+        self.assertNotEqual(first["contract_digest"], changed["contract_digest"])
+        failed = self.verify(PROVIDER.replace("return 0 }", "return ticket }"), status=10)
+        self.assertTrue(any(g["status"] == "failed" for g in failed["results"]))
+
+    def test_export_and_inconsistent_entry_cannot_attest(self):
+        report = self.verify(PROVIDER, "caller", "--emit-only")
+        self.assertFalse(report["manager_certificates"])
+        report = self.verify(PROVIDER.replace("ticket > 0", "ticket != ticket"), "release", status=10)
+        self.assertTrue(any(g["goal"] == "premise_consistency" and g["status"] == "failed"
+                            for g in report["results"]))
+
+    def test_warm_cache_cannot_override_revocation(self):
+        first = self.verify(PROVIDER)
+        second = self.verify(PROVIDER)
+        self.assertEqual(first["manager_certificates"], second["manager_certificates"])
+        self.assertEqual(second["function_cache_hits"], 0)
+        self.assertEqual(second["vc_cache_hits"], 0)
+        revoked = self.verify(PROVIDER, "caller", "--revoke-rule-version",
+                              first["verifier_version"], status=10)
+        self.assertIn("revoked Manager", revoked["results"][0]["detail"])
+
+    def test_premises_never_enter_client_solver(self):
+        for name in ("release", "caller"):
+            report = self.verify(UNSAFE, name, status=10)
+            self.assertEqual([g["goal"] for g in report["results"]], ["translate"])
+            self.assertIn("E1825", report["results"][0]["detail"])
+            self.assertTrue(report["manager_tcb"])
+            for row in report["manager_tcb"]:
+                self.assertEqual(row["schema"], "kova.manager.tcb.v1")
+                self.assertEqual(row["review_record"], "")
+                self.assertEqual(row["reason"], "unreviewed")
+                for key in ("premise_digest", "implementation_digest", "policy_digest", "dependent_vcs"):
+                    self.assertRegex(row[key], r"^[a-f0-9]{64}$")
+        clean = UNSAFE.replace('@trusted_premise(x == 0, reason: "unreviewed")', '').replace(
+            "        x\n", "        0\n")
+        self.assertTrue(self.verify(clean)["manager_certificates"])
+
+    def test_transfers_require_sender_revocation_and_reservation(self):
+        self.assertTrue(self.verify(TRANSFER, "handoff")["manager_certificates"])
+        for absent in ("a.token = 0", "@requires(b.token == 0)", "@requires(a.token != 0)"):
+            bad = self.verify(TRANSFER.replace(absent, ""), "handoff", status=10)
+            self.assertIn("linear handoff", bad["results"][0]["detail"])
+
+    def test_bounded_proofs_do_not_authorize_optimization(self):
+        source = (ROOT / "tests/wave053/mgr_s1/exits.kova").read_text()
+        row, = self.verify(source, "loop_edges")["manager_certificates"]
+        self.assertEqual(row["proof_class"], "bounded")
+        self.assertFalse(row["unbounded"] or row["pco_eligible"])
+        self.assertGreaterEqual(row["max_steps"], 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

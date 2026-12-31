@@ -20,6 +20,8 @@
 //!   INFRA_ERROR   | infra_error   |  2   | Invalid CLI usage, compile/contract error, missing solver, solver crash, or I/O error
 package stage1.verify.verify_driver
 
+import stage1.verify.manager_certificate_io.{ManagerPublication, revoke_changed}
+import stage1.verify.manager_refinement.{Permission}
 import stage1.verify.manager_tcb.{PremiseReceipt, write_receipt}
 import stage1.verify.manager_provider.{MANAGER_SEMANTICS, ManagerEvidence, resolve_managers, prepare_managers, discharge_managers}
 import stage1.verify.proof_encap.{ContextDigest, PROOF_ENCAP_DOMAIN}
@@ -383,6 +385,7 @@ pub struct VerifyReport {
     pub skipped_keys: DomainVec[String],
     pub source_file_digests: DomainVec[String],
     pub target_fn_fingerprints: DomainVec[String],
+    pub manager_sites: DomainVec[ManagerPublication],
     pub manager_receipts: DomainVec[PremiseReceipt],
     pub manager_evidence: DomainVec[ManagerEvidence],
     pub dep_digests: DomainVec[String],
@@ -442,6 +445,7 @@ impl VerifyReport {
             skipped_keys: DomainVec[String].with_capacity(8),
             source_file_digests: DomainVec[String].with_capacity(4),
             target_fn_fingerprints: DomainVec[String].with_capacity(16),
+            manager_sites: DomainVec[ManagerPublication].new(),
             manager_receipts: DomainVec[PremiseReceipt].new(),
             manager_evidence: DomainVec[ManagerEvidence].new(),
             dep_digests: DomainVec[String].with_capacity(8),
@@ -732,16 +736,36 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
         }
         let mut managers = resolve_managers(hir, f, contracts, graph, components, manager_context, policy)
         session.manager_dependency = managers.dependency
+        session.accepted_manager_key = ""
         let deps = proof_dependencies(graph, symbol, components)
         let package_id = semantic_field(hir.module.pkg_name) + fpath
         let frame = proof_frame(hir, f)
         let (contract, measure) = proof_annotations(f, contracts, loop_owners)
-        let key = proof_key(session, package_id, symbol, fname, cone, contract, measure, deps, frame)
-        let vc_context = proof_key(session, package_id, symbol, fname, "canonical-vc", contract, measure, deps, frame)
+        let mut key = proof_key(session, package_id, symbol, fname, cone, contract, measure, deps, frame)
         let mut proof = verify_function(session, key, hir, f, contracts, fpath, streams,
             !export_only && !checking_receipt && opts.emit_smt2_dir == "")
-        let gap = prepare_managers(mut managers, hir, proof.bundle, policy, report.manager_receipts)
+        let revoked = verify_is_rule_revoked(VERIFY_VERIFIER_VERSION, opts.revoked_rules)
+        let gap = prepare_managers(mut managers, hir, proof.bundle, policy, unroll, report.manager_receipts)
+        let identity = semantic_field(hir.module.pkg_name) + symbol
+        if managers.dependency != "" {
+            session.manager_dependency = managers.dependency
+            key = proof_key(session, package_id, symbol, fname, cone, contract, measure, deps, frame)
+            if !proof.bind_manager_key(key) { proof.bundle.unsupported_reason = "E1824 stale Manager proof" }
+            report.cert_entries.push("manager:" + semantic_field(identity) + managers.dependency)
+            if revoked { proof.bundle.unsupported_reason = "E1825 revoked Manager verification policy" }
+        }
         if gap != "" && proof.bundle.unsupported_reason == "" { proof.bundle.unsupported_reason = gap }
+        let vc_context = proof_key(session, package_id, symbol, fname, "canonical-vc", contract, measure, deps, frame)
+        let publication = if proof.bundle.unsupported_reason != "" { "" } else { managers.dependency }
+        if revoke_changed(mut facts, report.manager_sites, identity, publication) {
+            let mut prior = report.pco_functions.len()
+            while prior > 0 {
+                prior -= 1
+                if report.pco_functions.index_get(prior).function_identity == identity {
+                    let _ = report.pco_functions.remove(prior)
+                }
+            }
+        }
         let bundle = proof.bundle
         let restored = proof.is_restored()
         if restored { report.function_hits += 1 }
@@ -1102,6 +1126,7 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
         }
 
         let accepted = fn_all_proved && discharge_managers(mut managers, hir, proof, key.format(), unroll, report.manager_evidence)
+        if accepted && managers.permission == Permission.Optimize { session.accepted_manager_key = key.format() }
         if fn_all_proved && !accepted {
             fn_all_proved = false
             fn_goals_unknown += 1
@@ -1160,18 +1185,22 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
         })
 
         if accepted { save_function(session, proof) }
-        let revoked = verify_is_rule_revoked(VERIFY_VERIFIER_VERSION, opts.revoked_rules)
         let fn_pco_facts = DomainVec[PcoFactItem].new()
         // Keep the legacy function fingerprint for inlined/synthetic goals.
         // Only a uniquely resolved operation below can populate its facts.
         let mut has_safety_candidate = false
-        if accepted && proof.complete() {
+        if accepted && proof.complete() &&
+           (managers.dependency == "" || managers.permission == Permission.Optimize) {
             for i in 0..bundle.goals.len() {
                 let goal = bundle.goals.index_get(i)
                 if goal.pco_fact_kind == "" { continue }
                 has_safety_candidate = true
                 let result = report.results.index_get(result_start + i)
                 if let Some(item) = publish_facts(mut facts, proof, session, hir, f, i, revoked) {
+                    if managers.dependency != "" {
+                        report.manager_sites.push(ManagerPublication { identity: identity,
+                            graph_digest: managers.dependency, site: item.site_key })
+                    }
                     fn_pco_facts.push(PcoFactItem {
                         site_key: item.site_key.format(), vc_key: item.proof_vc_key.format(),
                         bit_width: item.bit_width, signedness: item.signedness, target_id: item.target_id,
@@ -1915,6 +1944,8 @@ pub fn verify_format_json(report: VerifyReport) -> String {
     for item in report.manager_evidence {
         jb.begin_object()
         jb.field_str("operation", item.operation)
+        jb.field_str("theorem_digest", item.theorem)
+        jb.field_str("client_evidence_digest", item.client)
         jb.field_str("proof_class", item.mode)
         jb.field_bool("pco_eligible", item.optimize)
         jb.field_bool("unbounded", item.bounds.unbounded)
