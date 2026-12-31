@@ -546,6 +546,73 @@ typedef uint8_t wire_v2_t[KEEL_CRASH_PACKET_V2_WIRE_SIZE];
 
 extern uint64_t keel_sim_cap_clock_now_ns(uint64_t chaos_handle);
 extern uint64_t keel_sim_cap_rng_next_u64(uint64_t chaos_handle);
+extern uint64_t kova_sim_chaos_cell_alloc(void);
+extern void kova_sim_chaos_cell_release(uint64_t handle);
+
+typedef struct {
+    keel_sim_chaos_t* managed;
+    unsigned done;
+} managed_chaos_stress_t;
+
+#if defined(_WIN32)
+static DWORD WINAPI managed_chaos_reader_thread(void* arg) {
+#else
+static void* managed_chaos_reader_thread(void* arg) {
+#endif
+    managed_chaos_stress_t* ctx = (managed_chaos_stress_t*)arg;
+    uint64_t iter = 0;
+    while (!__atomic_load_n(&ctx->done, __ATOMIC_ACQUIRE)) {
+        keel_sim_chaos_trace(ctx->managed, 1, iter, iter ^ 0x55u);
+        (void)keel_sim_chaos_chance(ctx->managed, 500000);
+        keel_sim_chaos_observe(ctx->managed, KEEL_SIM_CHAOS_TRACE, iter, 1);
+        (void)keel_sim_chaos_replay_hash(ctx->managed);
+        ++iter;
+    }
+#if defined(_WIN32)
+    return 0;
+#else
+    return NULL;
+#endif
+}
+
+static void test_sim_managed_init_concurrency(void) {
+    keel_sim_chaos_t unmanaged;
+    keel_sim_chaos_init(&unmanaged, 42);
+    const uint64_t expected_hash = keel_sim_chaos_replay_hash(&unmanaged);
+
+    const uint64_t handle = kova_sim_chaos_cell_alloc();
+    require(handle != 0 && (handle & 1u) != 0, "could not allocate managed chaos cell");
+    keel_sim_chaos_t* managed = (keel_sim_chaos_t*)(uintptr_t)handle;
+    keel_sim_chaos_init(managed, 42);
+    require(keel_sim_chaos_replay_hash(managed) == expected_hash,
+            "managed and unmanaged init_chaos produced different initial replay_hash");
+
+    managed_chaos_stress_t ctx = {managed, 0};
+#if defined(_WIN32)
+    HANDLE worker = CreateThread(NULL, 0, managed_chaos_reader_thread, &ctx, 0, NULL);
+    require(worker != NULL, "could not start managed chaos stress thread");
+#else
+    pthread_t worker;
+    require(pthread_create(&worker, NULL, managed_chaos_reader_thread, &ctx) == 0,
+            "could not start managed chaos stress thread");
+#endif
+    for (uint64_t i = 0; i < 4000; ++i) {
+        keel_sim_chaos_init(managed, i);
+    }
+    __atomic_store_n(&ctx.done, 1u, __ATOMIC_RELEASE);
+#if defined(_WIN32)
+    require(WaitForSingleObject(worker, INFINITE) == WAIT_OBJECT_0,
+            "could not join managed chaos stress thread");
+    require(CloseHandle(worker), "could not close managed chaos stress thread handle");
+#else
+    require(pthread_join(worker, NULL) == 0, "could not join managed chaos stress thread");
+#endif
+
+    keel_sim_chaos_init(managed, 42);
+    require(keel_sim_chaos_replay_hash(managed) == expected_hash,
+            "managed chaos cell state corrupted after concurrent init_chaos");
+    kova_sim_chaos_cell_release(handle);
+}
 
 static void test_sim_rng_transcript(void) {
     keel_sim_chaos_t chaos;
@@ -558,6 +625,7 @@ static void test_sim_rng_transcript(void) {
             "wrong second simulated RNG value");
     require(keel_sim_chaos_replay_hash(&chaos) == UINT64_C(0x151c13b3369c733d),
             "simulated RNG changed the fixed-seed transcript");
+    test_sim_managed_init_concurrency();
 }
 
 typedef char wire_v2_size_is_4740[sizeof(wire_v2_t) == 4740 ? 1 : -1];
