@@ -232,7 +232,7 @@ impl AuditQueue {
         unsafe { ptr_store[AuditCursor](self.cursor, 0, state) }
         return state.attempt
     }
-    fn permits(self, target: String, key: String) -> bool {
+    fn reserve(self, target: String, key: String, attempt: i64) -> bool {
         let deadline = obsd_now() + 200000000
         self.monitor.lock(); defer self.monitor.unlock()
         let mut state = unsafe { ptr_load[AuditCursor](self.cursor, 0) }
@@ -242,11 +242,8 @@ impl AuditQueue {
         }
         if !state.ready || state.poisoned { return false }
         let now = unsafe { keel_wall_now_ns() }
-        for i in 0..128 {
-            let entry = unsafe { ptr_load[InterruptedLease](self.recovery, i) }
-            if entry.expires > now && obs_recovery_matches(entry, target) && !obs_recovery_same_key(entry, key) { return false }
-        }
-        return true
+        if byte_len(target) >= 256 || byte_len(key) != 32 { return false }
+        return obs_guard_locked(self, target, key, attempt, now, true)
     }
     fn reconciled(self, target: String, key: String, attempt: i64) {
         self.monitor.lock(); defer self.monitor.unlock()
@@ -272,7 +269,7 @@ fn obs_recover_line(queue: AuditQueue, line: String) -> bool {
     let attempt = (json_get_i64(line, "attempt_id") catch { return false }) ?? 0
     if attempt < 0 || attempt >= 9223371975854775807 { return false }
     if status != "pending" {
-        if attempt != 0 && status == "ok" { queue.reconciled(target, key, attempt) }
+        if attempt != 0 && (status == "ok" || status == "compensated") { queue.reconciled(target, key, attempt) }
         return true
     }
     queue.monitor.lock(); defer queue.monitor.unlock()
@@ -281,13 +278,30 @@ fn obs_recover_line(queue: AuditQueue, line: String) -> bool {
         cursor.attempt = attempt
         unsafe { ptr_store[AuditCursor](queue.cursor, 0, cursor) }
     }
+    return obs_guard_locked(queue, target, key, attempt, timestamp, false)
+}
+// Reserve before the native mutation. A failed pending append can release
+// only a new reservation, never the interrupted attempt being retried.
+fn obs_guard_locked(queue: AuditQueue, target: String, key: String, attempt: i64, timestamp: i64, live: bool) -> bool {
     let now = unsafe { keel_wall_now_ns() }
     if timestamp + 61000000000 <= now { return true }
     let mut index = -1
     for i in 0..128 {
         let old = unsafe { ptr_load[InterruptedLease](queue.recovery, i) }
         if old.expires <= now { index = i; continue }
-        if obs_recovery_matches(old, target) && obs_recovery_same_key(old, key) { index = i; break }
+        if !obs_recovery_matches(old, target) { continue }
+        if !obs_recovery_same_key(old, key) {
+            if live { return false }
+            continue
+        }
+        if live {
+            let mut retry = old
+            retry.expires = timestamp + 61000000000
+            unsafe { ptr_store[InterruptedLease](queue.recovery, i, retry) }
+            return true
+        }
+        index = i
+        break
     }
     if index < 0 { return false }
     let mut entry = InterruptedLease { attempt: attempt, expires: timestamp + 61000000000, target: [0; 256], key: [0; 32] }

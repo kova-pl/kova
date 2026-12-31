@@ -219,7 +219,15 @@ fn obs_route_config(config: ObsServerConfig, peer: String, mut frame: ObsFrame, 
             defer id.drop()
             close.append_bytes(id.as_slice()) catch { reply.payload.drop(); return obs_server_reply(request, OBS_DENIED) }
             let mut revoke = ObsFrame { opcode: 6, flags: 0, request_id: request.request_id, status: OBS_OK, payload: move close }
-            if let Some(move closed) = kova_obs_server_dispatch(instance, mut revoke, maximum, config.exchange) { closed.payload.drop() }
+            // The pending guard survives allocation, transport and native
+            // errors. Only a confirmed close can release it here.
+            if let Some(move closed) = kova_obs_server_dispatch(instance, mut revoke, maximum, config.exchange) {
+                defer closed.payload.drop()
+                if closed.opcode == 6 && closed.request_id == request.request_id && closed.status == OBS_OK &&
+                    closed.flags == 0 && closed.payload.len() == 0 {
+                    let _logged = obs_server_audit(config, peer, instance, request, "compensated")
+                }
+            }
         }
         reply.payload.drop(); return obs_server_reply(request, OBS_DENIED)
     }

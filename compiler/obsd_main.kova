@@ -323,12 +323,16 @@ fn obsd_dispatch(directory: ObsdDirectory, options: ObsdOptions, peer: String, m
     let admission: fn(String) -> bool = |record: String| -> bool {
         if lease_key == "" { return audit(record) }
         let pending = ends_with(record, "\"status\":\"pending\"}\n")
-        if pending && !queue.permits(generation, lease_key) { return false }
+        if pending && !queue.reserve(generation, lease_key, attempt) { return false }
         let phase = if pending { OBS_AUDIT_PENDING } else { OBS_AUDIT_TERMINAL }
         let enriched = byte_slice(record, 0, byte_len(record) - 2) +
             f",\"attempt_id\":{attempt}" + ",\"target_generation\":\"" + generation + "\",\"idempotency_key\":\"" + lease_key + "\"}\n"
         let durable = queue.append(token, id.request_id, item.key.manifest_generation, phase, enriched)
-        if durable && !pending && ends_with(record, "\"status\":\"ok\"}\n") { queue.reconciled(generation, lease_key, 0) }
+        if pending && !durable { queue.reconciled(generation, lease_key, attempt) }
+        if ends_with(record, "\"status\":\"compensated\"}\n") ||
+            (durable && ends_with(record, "\"status\":\"ok\"}\n")) {
+            queue.reconciled(generation, lease_key, 0)
+        }
         return durable
     }
     let mut config = ObsServerConfig { targets: Vec[ObsServerTarget].new(), authorize: obsd_authorize, exchange: exchange, audit: admission }

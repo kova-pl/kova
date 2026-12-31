@@ -52,6 +52,7 @@ class Targets:
         self.held = []
         self.identity = lambda name: b""
         self.calls = []
+        self.respond = None
         self.stopping = threading.Event()
         self.changed = threading.Condition()
         for name in self.names:
@@ -72,7 +73,10 @@ class Targets:
                             conn = None
                             continue
                     payload = MANIFEST + self.identity(name) if frame.opcode == 1 else b""
-                    conn.sendall(wire.Frame(frame.opcode, 0, frame.request_id, payload=payload).encode())
+                    response = wire.Frame(frame.opcode, 0, frame.request_id, payload=payload)
+                    if self.respond:
+                        response = self.respond(frame, response)
+                    conn.sendall(response.encode())
                 except (EOFError, BrokenPipeError, ConnectionResetError):
                     pass
                 finally:
@@ -366,6 +370,38 @@ class ConcurrentDaemon(wire.ObsdMtlsTests):
         (self.uds / target.path.name).rename(self.work / "old.sock")
         new = self.start_target(self.uds, target.path.name, 34)
         self.assertEqual(self.exchange(routed(target.path.name, 1, 4)).payload[:32], new.build)
+
+    def test_s5_failed_compensating_close(self):
+        target = self.start_target(self.work, "w00.sock", 17)
+        audit = self.work / "quarantine"
+        saved = self.work / "pending"
+        port = self.start_daemon(audit)
+        opens = []
+
+        def respond(frame, reply):
+            if frame.opcode == wire.OPEN_LEASE:
+                opens.append(frame)
+                if len(opens) == 1:
+                    audit.rename(saved)
+                    audit.mkdir()
+                return wire.Frame(frame.opcode, 512 if len(opens) == 1 else 1024,
+                                  frame.request_id, payload=struct.pack("<QQ", 42, 2**62))
+            if frame.opcode == 6 and len(opens) == 1:
+                return wire.Frame(6, 0, frame.request_id, status=UNAVAILABLE)
+            return reply
+
+        with Targets(self.uds, 1) as targets:
+            targets.respond = respond
+            self.open_probe(port, target, "fresh", status="denied")
+            self.assertIn((target.path.name, 6), targets.calls)
+            audit.rmdir()
+            saved.rename(audit)
+            self.open_probe(port, target, "other", status="denied")
+            self.assertEqual(len(opens), 1)
+            self.assertEqual(self.open_probe(port, target, "fresh"), 42)
+            self.close_probe(port, target, 42)
+            self.assertEqual(self.open_probe(port, target, "other"), 42)
+            self.assertEqual(len(opens), 3)
 
     def test_s5_fresh_rollback(self):
         target = self.start_target(self.work, "alpha.sock", 17)
