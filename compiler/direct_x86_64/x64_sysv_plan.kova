@@ -31,7 +31,7 @@ import stage1.direct_x86_64.x64_fca.{
     X64AbiPolicy, X64FcaLeaf, X64FcaLeafKind, X64FcaLeafLoc, X64FcaRetLeafLoc,
     X64MachineAbi, X64SigKind, X64_FCA_MAX_AGG_BYTES, x64_direct_abi_from_machine,
     x64_fca_alloc_gpr_leaf, x64_fca_assign_param, x64_fca_assign_return,
-    x64_fca_cursor_new, x64_fca_flatten_type, x64_policy_for_func, x64_ret_gpr, x64_ret_xmm,
+    x64_fca_cursor_new, x64_fca_flatten_type, x64_policy, x64_policy_for_func, x64_ret_gpr, x64_ret_xmm,
 }
 import stage1.direct_x86_64.x64_isa.{X64Reg, X64Xmm, reg_rdi, reg_rdx, xmm_0, xmm_1}
 import stage1.pir.cbpir_format.{
@@ -865,4 +865,141 @@ pub fn x64_plan_unified_func(cur: CbpirCursor, abi: DirectAbi, fd: CbpirFuncDecl
     let empty_va = DomainVec[u32].new()
     defer empty_va.drop()
     return plan_unified_call_inner(cur, policy, fixed, is_ptrs, empty_va, fd.ret_type, kova_large, has_dps)
+}
+
+fn opt_reg_eq(a: Option[X64Reg], b: Option[X64Reg]) -> bool {
+    return match a {
+        Some(ra) => match b { Some(rb) => ra.eq(rb), None => false },
+        None => b.is_none(),
+    }
+}
+
+fn opt_xmm_eq(a: Option[X64Xmm], b: Option[X64Xmm]) -> bool {
+    return match a {
+        Some(xa) => match b { Some(xb) => xa.eq(xb), None => false },
+        None => b.is_none(),
+    }
+}
+
+fn leaf_kind_eq(a: X64FcaLeafKind, b: X64FcaLeafKind) -> bool {
+    return match a {
+        X64FcaLeafKind.Int(wa, sa) => match b {
+            X64FcaLeafKind.Int(wb, sb) => wa == wb && sa == sb,
+            _ => false,
+        },
+        X64FcaLeafKind.Ptr => match b { X64FcaLeafKind.Ptr => true, _ => false },
+        X64FcaLeafKind.F32 => match b { X64FcaLeafKind.F32 => true, _ => false },
+        X64FcaLeafKind.F64 => match b { X64FcaLeafKind.F64 => true, _ => false },
+    }
+}
+
+fn leaf_meta_eq(a: X64FcaLeaf, b: X64FcaLeaf) -> bool {
+    return leaf_kind_eq(a.kind, b.kind) &&
+        a.offset == b.offset && a.size == b.size && a.align == b.align &&
+        a.is_padding == b.is_padding
+}
+
+fn leaf_loc_eq(a: X64FcaLeafLoc, b: X64FcaLeafLoc) -> bool {
+    return match a {
+        X64FcaLeafLoc.Gpr(ra) => match b {
+            X64FcaLeafLoc.Gpr(rb) => ra.eq(rb),
+            _ => false,
+        },
+        X64FcaLeafLoc.Xmm(xa) => match b {
+            X64FcaLeafLoc.Xmm(xb) => xa.eq(xb),
+            _ => false,
+        },
+        X64FcaLeafLoc.Stack(oa, sa, aa) => match b {
+            X64FcaLeafLoc.Stack(ob, sb, ab) => oa == ob && sa == sb && aa == ab,
+            _ => false,
+        },
+    }
+}
+
+fn param_mode_eq(a: X64UnifiedParamMode, b: X64UnifiedParamMode) -> bool {
+    return match a {
+        X64UnifiedParamMode.Void => match b { X64UnifiedParamMode.Void => true, _ => false },
+        X64UnifiedParamMode.DirectLeaf => match b { X64UnifiedParamMode.DirectLeaf => true, _ => false },
+        X64UnifiedParamMode.DirectPair => match b { X64UnifiedParamMode.DirectPair => true, _ => false },
+        X64UnifiedParamMode.FlattenedFca => match b { X64UnifiedParamMode.FlattenedFca => true, _ => false },
+        X64UnifiedParamMode.IndirectPtr => match b { X64UnifiedParamMode.IndirectPtr => true, _ => false },
+        X64UnifiedParamMode.MemoryByVal => match b { X64UnifiedParamMode.MemoryByVal => true, _ => false },
+        X64UnifiedParamMode.VariadicFpDual => match b { X64UnifiedParamMode.VariadicFpDual => true, _ => false },
+    }
+}
+
+fn x64_plans_physically_equivalent(a: X64UnifiedCallPlan, b: X64UnifiedCallPlan) -> bool {
+    if a.has_sret != b.has_sret || !opt_reg_eq(a.sret_gpr, b.sret_gpr) { return false }
+    if a.has_env != b.has_env || !opt_reg_eq(a.env_gpr, b.env_gpr) { return false }
+    if a.outgoing_stack_bytes != b.outgoing_stack_bytes { return false }
+    if a.ret_leaves.len() != b.ret_leaves.len() { return false }
+    for i in 0..a.ret_leaves.len() {
+        let ra = a.ret_leaves.index_get(i)
+        let rb = b.ret_leaves.index_get(i)
+        if ra.is_xmm != rb.is_xmm || !opt_reg_eq(ra.gpr, rb.gpr) || !opt_xmm_eq(ra.xmm, rb.xmm) ||
+           !leaf_meta_eq(ra.leaf, rb.leaf) {
+            return false
+        }
+    }
+    if a.params.len() != b.params.len() { return false }
+    for i in 0..a.params.len() {
+        let pa = a.params.index_get(i)
+        let pb = b.params.index_get(i)
+        if pa.param_idx != pb.param_idx || !param_mode_eq(pa.mode, pb.mode) ||
+           pa.size != pb.size || pa.align != pb.align || pa.promoted_size != pb.promoted_size ||
+           pa.needs_zext != pb.needs_zext || pa.needs_sext != pb.needs_sext ||
+           pa.leaf_len != pb.leaf_len ||
+           pa.mem_off != pb.mem_off || pa.mem_size != pb.mem_size || pa.mem_align != pb.mem_align ||
+           !opt_xmm_eq(pa.dual_xmm, pb.dual_xmm) || !opt_reg_eq(pa.dual_gpr, pb.dual_gpr) {
+            return false
+        }
+        for li in 0..pa.leaf_len {
+            if !leaf_loc_eq(a.param_leaves.index_get(pa.leaf_start + li), b.param_leaves.index_get(pb.leaf_start + li)) ||
+               !leaf_meta_eq(a.param_leaf_meta.index_get(pa.leaf_start + li), b.param_leaf_meta.index_get(pb.leaf_start + li)) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// Return true iff a non-extern function's internal LLVM-FCA entry point is physically
+// identical to its exported C-ABI entry point and can safely share the symbol address.
+pub fn x64_export_abi_matches_fca(cur: CbpirCursor, abi: DirectAbi,
+                                  fd: CbpirFuncDecl) -> Result[bool, DirectError] {
+    if (fd.flags & (CBPIR_FN_BORROW_MUT_SELF | CBPIR_FN_DPS_SRET | CBPIR_FN_COMPACT_RESULT)) != 0 {
+        return Ok(false)
+    }
+    let pstart = u32_to_i64(fd.params_start)
+    let plen = u32_to_i64(fd.params_len)
+    let fixed = DomainVec[u32].try_with_capacity(plen) catch {
+        return Err(DirectError.Encode("oom x64 export check params"))
+    }
+    defer fixed.drop()
+    let is_ptrs = DomainVec[bool].try_with_capacity(plen) catch {
+        return Err(DirectError.Encode("oom x64 export check ptr flags"))
+    }
+    defer is_ptrs.drop()
+    for i in 0..plen {
+        let fld = cur.field_row(pstart + i)?
+        if (fld.flags & CBPIR_FIELDF_SCOPED_MUT) != 0 {
+            return Ok(false)
+        }
+        fixed.push(fld.type_id)
+        is_ptrs.push(false)
+    }
+    let empty_va = DomainVec[u32].new()
+    defer empty_va.drop()
+    let kova_large = direct_fn_uses_large_agg_abi(cur, fd)?
+    let fca_plan = plan_unified_call_inner(
+        cur, x64_policy(abi, X64SigKind.LlvmFca, false, false),
+        fixed, is_ptrs, empty_va, fd.ret_type, kova_large, false,
+    ) catch { return Ok(false) }
+    defer fca_plan.destroy()
+    let c_plan = plan_unified_call_inner(
+        cur, x64_policy(abi, X64SigKind.CAbi, false, false),
+        fixed, is_ptrs, empty_va, fd.ret_type, false, false,
+    ) catch { return Ok(false) }
+    defer c_plan.destroy()
+    return Ok(x64_plans_physically_equivalent(fca_plan, c_plan))
 }

@@ -18,7 +18,7 @@ import stage1.storage.vec.{DomainVec}
 
 pub struct AbiLeaf {
     pub off: i64, pub size: i64, pub fp: bool, pub boolean: bool, pub signed: bool,
-    pub standalone: bool,
+    pub standalone: bool, pub align16: bool,
 }
 
 pub struct AbiStackSlot {
@@ -28,12 +28,14 @@ pub struct AbiStackSlot {
 pub fn gp_leaf(off: i64, size: i64) -> AbiLeaf {
     return AbiLeaf {
         off: off, size: size, fp: false, boolean: false, signed: false, standalone: false,
+        align16: size == 16,
     }
 }
 
 pub fn scalar_leaf(off: i64, size: i64, fp: bool, boolean: bool, signed: bool, standalone: bool) -> AbiLeaf {
     return AbiLeaf {
         off: off, size: size, fp: fp, boolean: boolean, signed: signed, standalone: standalone,
+        align16: !fp && size == 16,
     }
 }
 
@@ -43,7 +45,7 @@ pub fn scalar_leaf(off: i64, size: i64, fp: bool, boolean: bool, signed: bool, s
 // leaves remain 4-byte aligned 4-byte slots to match LLVM FCA lowering.
 pub fn abi_stack_slot(a: AbiLeaf, mac: bool) -> AbiStackSlot {
     if !a.fp && a.size == 16 {
-        return AbiStackSlot { size: 16, align: 16, width: 16 }
+        return AbiStackSlot { size: 16, align: if a.align16 { 16 } else { 8 }, width: 16 }
     }
     if mac {
         if a.standalone && !a.fp && (a.size == 1 || a.size == 2) {
@@ -230,12 +232,14 @@ pub fn abi_value(cur: CbpirCursor, out: DomainVec[AbiLeaf], tid: u32, slot: i32,
         if homogeneous(fields, off, size) {
             for i in 0..fields.len() { out.push(fields.index_get(i)) }
         } else if !abi_native_memory(AbiTarget.Aarch64Darwin, size) {
-            // Callers allocate rounded staging slots for C register pairs.
-            if size == 16 && sl.align >= 16 {
-                out.push(gp_leaf(off, 16))
-            } else {
-                if size > 0 { out.push(gp_leaf(off, 8)) }
-                if size > 8 { out.push(gp_leaf(off + 8, 8)) }
+            // Keep 9..16B C composites grouped so they never straddle X7 and stack.
+            if size > 8 {
+                out.push(AbiLeaf {
+                    off: off, size: 16, fp: false, boolean: false, signed: false,
+                    standalone: false, align16: sl.align >= 16,
+                })
+            } else if size > 0 {
+                out.push(gp_leaf(off, 8))
             }
         } else { return Err(DirectError.Encode("unstaged indirect C aggregate")) }
     } else if external && (cur.type_row(eff_tid)?).kind == CBPIR_TY_ENUM {
@@ -262,7 +266,8 @@ pub fn abi_stack(leaves: DomainVec[AbiLeaf], mac: bool, is_ret: bool) -> i64 {
         if !a.fp && a.size == 16 {
             // AAPCS64 (Linux): 16-byte aligned integer args align to an even GPR.
             // Apple arm64 (Darwin) and LLVM return values pack into consecutive GPRs.
-            if !mac && !is_ret && (gp & 1) != 0 { gp += 1 }
+            // All 16B register pairs/composites require 2 free GPRs and never straddle X7 + stack.
+            if a.align16 && !mac && !is_ret && (gp & 1) != 0 { gp += 1 }
             if gp + 2 <= 8 {
                 gp += 2
             } else {
@@ -318,7 +323,7 @@ pub fn abi_transfer(code: CodeBuf, leaves: DomainVec[AbiLeaf], mac: bool, incomi
         let a = leaves.index_get(i)
         let off = a.off + bias
         if !a.fp && a.size == 16 {
-            if !mac && !is_ret && (gp & 1) != 0 { gp += 1 }
+            if a.align16 && !mac && !is_ret && (gp & 1) != 0 { gp += 1 }
             if gp + 2 <= 8 {
                 let r_lo = Reg { raw: builtin.truncate[u8](gp) }
                 let r_hi = Reg { raw: builtin.truncate[u8](gp + 1) }
