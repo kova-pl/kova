@@ -8,6 +8,9 @@ struct kova_group_shared {
   kova_frame_counters_t frames;
 };
 
+extern kova_resource_ledger_t *kova_ledger_new(uint32_t, bool);
+extern void kova_ledger_snapshot_locked(kova_resource_group_t *,
+                                        kova_resource_group_snapshot_t *);
 extern void kova_slots_destroy(void *);
 typedef struct {
   kova_resource_group_t *group;
@@ -46,6 +49,7 @@ static void dispose(kova_resource_group_t *g) {
   }
   if (g->shared)
     kova_slots_destroy(g->shared->pages);
+  keel_task_aligned_free(g->ledger);
   keel_task_aligned_free(g->shared);
   keel_task_aligned_free(g);
 }
@@ -92,7 +96,8 @@ int32_t kova_rg_create(void *scheduler, uint64_t id, uint64_t gen,
   g->shared = keel_task_aligned_alloc(sizeof(*g->shared));
   if (g->shared)
     memset(g->shared, 0, sizeof(*g->shared));
-  if (!g->workers || !g->shared)
+  g->ledger = kova_ledger_new(c->max_parallelism, !p);
+  if (!g->workers || !g->shared || !g->ledger)
     goto fail;
   g->shared->scheduler = scheduler;
   g->parent = p;
@@ -169,6 +174,8 @@ bool kova_rg_snapshot(uint64_t id, uint64_t gen, void *out) {
   if (g)
     *(kova_resource_group_snapshot_t *)out =
         (kova_resource_group_snapshot_t){.id = id, .generation = gen};
+  if (g)
+    kova_ledger_snapshot_locked(g, out);
   bool ok = g != NULL;
   kova_rg_unlock();
   return ok;

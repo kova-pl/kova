@@ -1,6 +1,7 @@
 #include "rt_resource_internal.h"
 #include <stdlib.h>
 
+extern bool kova_metadata_locked(kova_resource_group_t *, size_t);
 extern void **kova_rg_pages(kova_resource_group_t *);
 extern void kova_rg_lock(void);
 extern void kova_rg_unlock(void);
@@ -44,6 +45,10 @@ kova_task_sched_sidecar_t *kova_slot_bind(kova_resource_group_t *g, void **word,
     p = calloc(1, sizeof(*p));
     if (!p)
       goto fail;
+    if (!kova_metadata_locked(g, sizeof(*p))) {
+      free(p);
+      goto fail;
+    }
     p->index = first ? first->index + 1 : 0;
     p->next = first;
     for (uint32_t i = 0; i < KOVA_TASK_SLOTS_PER_PAGE; i++) {
