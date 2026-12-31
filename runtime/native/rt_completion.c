@@ -89,12 +89,16 @@ bool kova_completion_read(kova_io_completion_t *c, int32_t *status, int64_t *res
     return true;
 }
 
-kova_publish_result_t publish_completion(kova_io_completion_t *c, uint64_t slot, uint64_t wait,
-                                         int32_t status, int64_t result, kova_completion_source_t source) {
+typedef struct {
+    uint64_t observed, settled;
+} match_time_t;
+
+static kova_publish_result_t publish_timed(kova_io_completion_t *c, uint64_t slot, uint64_t wait,
+        int32_t status, int64_t result, kova_completion_source_t source, const match_time_t *match) {
     if (!slot || !wait || wait >> 48 || slot != c->slot_generation || wait != c->wait_generation)
         return KOVA_PUBLISH_STALE;
     kova_latency_sample_t* sample = (void*)c->sample;
-    uint64_t observed = sample ? keel_monotonic_now_ns() : 0;
+    uint64_t observed = match ? match->observed : sample ? keel_monotonic_now_ns() : 0;
     uint32_t expected = KOVA_IO_REGISTERED;
     if (!atomic_compare_exchange_strong_explicit(&c->phase, &expected, KOVA_IO_COMPLETING,
                                                  memory_order_acq_rel, memory_order_acquire))
@@ -102,7 +106,7 @@ kova_publish_result_t publish_completion(kova_io_completion_t *c, uint64_t slot,
     if (sample) {
         sample->source = source;
         kova_latency_stamp(sample, KOVA_T1_OBSERVED, observed);
-        kova_latency_now(sample, KOVA_T2_SETTLED);
+        kova_latency_stamp(sample, KOVA_T2_SETTLED, match ? match->settled : keel_monotonic_now_ns());
     }
     c->status = status;
     c->result = result;
@@ -130,6 +134,11 @@ kova_publish_result_t publish_completion(kova_io_completion_t *c, uint64_t slot,
     return KOVA_PUBLISH_STALE;
 }
 
+kova_publish_result_t publish_completion(kova_io_completion_t *c, uint64_t slot, uint64_t wait,
+        int32_t status, int64_t result, kova_completion_source_t source) {
+    return publish_timed(c, slot, wait, status, result, source, NULL);
+}
+
 /* The gated scheduler still owns the deadline and cancellation hooks for
  * M23. Capture its cookie once. Only the winner holds a platform lease:
  * retaining it from arm until resume would deadlock pre-destruction drain. */
@@ -142,6 +151,7 @@ typedef struct {
     uint32_t cookie;
     int32_t status;
     int64_t value;
+    match_time_t match;
 } channel_wake_t;
 
 static bool channel_valid(kova_io_completion_t *c, void *task) {
@@ -185,9 +195,11 @@ static void channel_release(keel_wake_target_t *target) {
 static void channel_publish(keel_wake_target_t *target) {
     channel_wake_t *w = (void *)target;
     kova_io_completion_t *c = w->record;
-    kova_completion_source_t source = w->status == 2 ? KOVA_COMPLETION_CANCEL :
-        w->status == 3 ? KOVA_COMPLETION_DEADLINE : KOVA_COMPLETION_CHANNEL;
-    publish_completion(c, c->slot_generation, c->wait_generation, w->status, w->value, source);
+    kova_completion_source_t source = w->status == KEEL_WAIT_CANCELED ? KOVA_COMPLETION_CANCEL :
+        w->status == KEEL_WAIT_TIMED_OUT ? KOVA_COMPLETION_DEADLINE :
+        w->status == KEEL_WAIT_CLOSED ? KOVA_COMPLETION_CLOSED : KOVA_COMPLETION_CHANNEL;
+    RT053_HOOK(RT053_H_CHANNEL_DELIVER, w, c->wait_generation);
+    publish_timed(c, c->slot_generation, c->wait_generation, w->status, w->value, source, &w->match);
 }
 
 static const keel_wake_ops_t channel_ops = {channel_retain, channel_release, channel_publish};
@@ -229,9 +241,17 @@ bool kova_channel_completion_arm(keel_wait_op_t *op, keel_task_ctx_t *ctx) {
     return true;
 }
 
-void kova_channel_completion_claim(keel_carrier_waker_t wake, int32_t status, int64_t value) {
+uint64_t kova_channel_completion_observe(keel_carrier_waker_t wake) {
+    if (wake.ops != &channel_ops) return 0;
+    channel_wake_t *w = (void *)wake.target;
+    return w->record->sample ? keel_monotonic_now_ns() : 0;
+}
+
+void kova_channel_completion_claim(keel_carrier_waker_t wake, int32_t status, int64_t value,
+                                   uint64_t observed) {
     if (wake.ops != &channel_ops) return;
     channel_wake_t *w = (void *)wake.target;
+    if (w->record->sample) w->match = (match_time_t){observed, keel_monotonic_now_ns()};
     w->status = status;
     w->value = value;
 }

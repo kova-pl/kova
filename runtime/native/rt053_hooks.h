@@ -37,6 +37,7 @@ KOVA_RT_OFFSET(kova_latency_sample_t, sequence, 88);
 typedef enum {
     RT053_H_ARM_CAS,
     RT053_H_CHANNEL_LINKED,
+    RT053_H_CHANNEL_DELIVER,
     RT053_H_PENDING_RETURN,
     RT053_H_PRE_COMMIT,
     RT053_H_POST_COMMIT,

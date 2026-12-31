@@ -1,3 +1,4 @@
+#include "rt053_fixture.h"
 #include "rt_latency.h"
 #include "rt_sched_mail.h"
 #include "rt_sched_precise.h"
@@ -116,7 +117,18 @@ static void wheel_fallback(void) {
     keel_ws_sched_destroy(pool);
 }
 
+#ifdef KOVA_RT_TEST_HOOKS
+static void delay_delivery(rt053_hook_t point, void* target, uint64_t generation) {
+    if (point != RT053_H_CHANNEL_DELIVER) return;
+    uint64_t until = keel_monotonic_now_ns() + 1000000;
+    while (keel_monotonic_now_ns() < until) keel_wait_spin_yield();
+}
+#endif
+
 int main(void) {
+#ifdef KOVA_RT_TEST_HOOKS
+    rt053_set_hook(delay_delivery);
+#endif
     request_t requests[TASKS] = {0};
     keel_ws_sched_t* pool = keel_ws_sched_create(2, TASKS);
     assert(pool);
@@ -168,6 +180,11 @@ int main(void) {
     }
     assert(published >= TASKS && !stats.clock_errors && !stats.dropped);
     assert(stats.samples == 3 * TASKS);
+#ifdef KOVA_RT_TEST_HOOKS
+    rt053_set_hook(NULL);
+    for (unsigned i = 0; i < kova_latency_bin(1000000); ++i)
+        assert(!stats.bins[KOVA_COMPLETION_CHANNEL-1][KOVA_LAT_PUBLICATION][i]);
+#endif
     for (unsigned m = 0; m < KOVA_LAT_METRICS; ++m) assert(count(KOVA_COMPLETION_CHANNEL, m) == TASKS);
     assert(count(KOVA_COMPLETION_TIMER, KOVA_LAT_END_TO_END) == TASKS);
     assert(count(KOVA_COMPLETION_OFFLOAD, KOVA_LAT_END_TO_END) == TASKS);
