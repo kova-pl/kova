@@ -44,6 +44,7 @@ def compiler_package_layer(module):
         "abi_flags",
         "runtime_abi",
         "session_config",
+        "diagnostics/origin",
         "diagnostics/registry",
         "build_dag_json",
         "verify/proof_api",
