@@ -44,11 +44,9 @@ void keel_pal_fs_registry_unlock(void) { keel_wait_gate_unlock(&registry_gate); 
 #include <sys/clonefile.h>
 #endif
 
-#endif
-
-/* A plain rename cannot recover a racing save. Fail closed on filesystems
- * without an atomic two-name exchange. */
-int keel_pal_fs_exchange(int64_t parent, const char *stage, const char *target) {
+/* POSIX exchanges names. Windows also needs the exclusive staging handle. */
+int keel_pal_fs_exchange_held(int64_t parent, int64_t held, const char *stage, const char *target) {
+    (void)held;
 #if defined(__APPLE__)
     return renameatx_np((int)parent, stage, (int)parent, target, RENAME_SWAP)
         ? keel_pal_fs_errno() : KEEL_IO_OK;
@@ -61,7 +59,6 @@ int keel_pal_fs_exchange(int64_t parent, const char *stage, const char *target) 
 #endif
 }
 
-#if !defined(_WIN32)
 int keel_pal_fs_errno(void) {
     switch (errno) {
         case ENOENT: return KEEL_IO_NOT_FOUND;
@@ -375,7 +372,8 @@ int keel_pal_fs_stat(int64_t fd, const char *name, keel_pal_fs_info *out) {
     *out = (keel_pal_fs_info){info.dwVolumeSerialNumber,
         ((uint64_t)info.nFileIndexHigh << 32) | info.nFileIndexLow,
         ((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow,
-        (int64_t)(modified - UINT64_C(116444736000000000)) * 100, 0, 0,
+        (int64_t)(modified - UINT64_C(116444736000000000)) * 100, 0,
+        info.dwFileAttributes & FILE_ATTRIBUTE_READONLY ? 0444u : 0644u,
         info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT ? 3 :
         type != FILE_TYPE_DISK ? 0 : (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 2 : 1};
     return 0;
@@ -423,6 +421,44 @@ int keel_pal_fs_rename(int64_t file, int64_t source, const char *from, int64_t p
     }
     if (file < 0) CloseHandle(HANDLE_OF(opened));
     return error ? win_error(error) : 0;
+}
+
+/* FileRenameInformation with ReplaceIfExists clear. A concurrent save in
+ * either vacant slot must survive, including during failure recovery. */
+static int move_unique(int64_t file, int64_t parent, const char *to) {
+    struct { ULONG mode; HANDLE parent; ULONG bytes; wchar_t name[256]; } info = {0};
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, to, -1, info.name, 256);
+    if (!n) return KEEL_IO_INVALID_PATH;
+    info.parent = HANDLE_OF(parent);
+    info.bytes = (ULONG)((n - 1) * sizeof(*info.name));
+    DWORD error = set_info(HANDLE_OF(file), &info, sizeof(info), 10);
+    return error ? win_error(error) : 0;
+}
+
+/* NT has no two-name exchange. Pin both entries against delete/rename and
+ * rotate them through a fresh recovery name in the pinned directory. */
+int keel_pal_fs_exchange_held(int64_t parent, int64_t held, const char *stage, const char *target) {
+    uint64_t nonce;
+    char spare[32];
+    if (!keel_pal_fs_entropy(&nonce, sizeof(nonce))) return KEEL_IO_OTHER;
+    snprintf(spare, sizeof(spare), ".kfix-%016llx", (unsigned long long)nonce);
+    int64_t other = nt_child(parent, target, PAL_FS_DELETE | PAL_FS_LOCK, 1);
+    if (other < 0) return (int)-other;
+    keel_pal_fs_info entry;
+    int status = keel_pal_fs_stat(other, NULL, &entry);
+    if (!status && entry.kind != 1) status = KEEL_IO_INVALID_PATH;
+    if (!status) status = move_unique(held, parent, spare);
+    if (!status) {
+        status = move_unique(other, parent, stage);
+        if (!status) {
+            status = move_unique(held, parent, target);
+            if (status && move_unique(other, parent, target)) status = KEEL_IO_WOULD_BLOCK;
+        }
+        // Leave the displaced file linked if a racing writer claimed its name.
+        if (status && move_unique(held, parent, stage)) status = KEEL_IO_WOULD_BLOCK;
+    }
+    CloseHandle(HANDLE_OF(other));
+    return status;
 }
 
 int keel_pal_fs_sync(int64_t fd, int kind) {
