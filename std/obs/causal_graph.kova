@@ -1040,6 +1040,7 @@ pub enum CausalEdgeKind {
     SpanParentChild,
     WaitToWake,
     TaskMigration,
+    SpanEnterExit,
 }
 
 /// Directed causal edge verified strictly by identity tuple.
@@ -1134,6 +1135,7 @@ impl CausalCorrelationReport {
             CausalEdgeKind.SpanParentChild => builtin.truncate[u8](2),
             CausalEdgeKind.WaitToWake => builtin.truncate[u8](3),
             CausalEdgeKind.TaskMigration => builtin.truncate[u8](4),
+            CausalEdgeKind.SpanEnterExit => builtin.truncate[u8](5),
         }
         let mut i: i64 = 0
         while i < slice.len() {
@@ -1142,6 +1144,7 @@ impl CausalCorrelationReport {
                 CausalEdgeKind.SpanParentChild => builtin.truncate[u8](2),
                 CausalEdgeKind.WaitToWake => builtin.truncate[u8](3),
                 CausalEdgeKind.TaskMigration => builtin.truncate[u8](4),
+                CausalEdgeKind.SpanEnterExit => builtin.truncate[u8](5),
             }
             if slice[i].from_event_id == from_id && slice[i].to_event_id == to_id && cur == want {
                 return true
@@ -1231,11 +1234,16 @@ fn correlate_rows(events: []RecordedCausalEvent, mode: i64, mut by_id: Vec[i64])
         let span = match e.record.kind { ObsEventKind.Span => true, _ => false }
         let wait = match e.record.kind { ObsEventKind.WaitWake => true, _ => false }
         let id = if mode == 0 { e.event_id } else if mode == 1 { e.record.span_id } else { e.resource_id }
-        let parent = if mode == 0 { e.parent_event_id } else if mode == 1 { e.record.parent_span_id } else { e.resource_id }
+        // Exit refers to its own Enter. Only Enter defines a span.
+        let enter = span && e.record.op == span_op_code(SpanOp.Enter)
+        let exit = span && e.record.op == span_op_code(SpanOp.Exit)
+        let parent = if mode == 0 { e.parent_event_id } else if mode == 1 {
+            if exit { id } else { e.record.parent_span_id }
+        } else { e.resource_id }
         links.push(-1)
         ids.push(id)
         ids.push(parent)
-        if mode == 0 || (mode == 1 && span) || (mode == 2 && wait && is_wait_begin_op(e.record.op)) {
+        if mode == 0 || (mode == 1 && enter) || (mode == 2 && wait && is_wait_begin_op(e.record.op)) {
             perm.push(i*2)
         }
         if parent != 0 && (mode == 0 || (mode == 1 && span) ||
@@ -1248,10 +1256,12 @@ fn correlate_rows(events: []RecordedCausalEvent, mode: i64, mut by_id: Vec[i64])
     let mut key = Vec[u64].with_capacity(2*n)
     defer key.drop()
     if mode != 0 {
-        for field in 0..3 {
+        let fields: i64 = if mode == 1 { 5 } else { 3 }
+        for field in 0..fields {
             key.clear()
             for e in events {
-                let word = if field == 0 { e.record.domain_id.raw } else if field == 1 { e.record.task_id.raw } else { e.resource_gen }
+                let word = if field == 0 { e.record.domain_id.raw } else if field == 1 { e.record.task_id.raw } else if field == 2 { e.resource_gen }
+                    else if field == 3 { e.record.trace_id_hi } else { e.record.trace_id_lo }
                 key.push(word)
                 key.push(word)
             }
@@ -1270,6 +1280,8 @@ fn correlate_rows(events: []RecordedCausalEvent, mode: i64, mut by_id: Vec[i64])
             if mode != 0 && (events[r].record.domain_id.raw != events[first/2].record.domain_id.raw ||
                 events[r].record.task_id.raw != events[first/2].record.task_id.raw ||
                 events[r].resource_gen != events[first/2].resource_gen) { break }
+            if mode == 1 && (events[r].record.trace_id_hi != events[first/2].record.trace_id_hi ||
+                events[r].record.trace_id_lo != events[first/2].record.trace_id_lo) { break }
             if order[j]%2 == 0 {
                 if mode == 0 { by_id.push(r) }
                 source = unique_row(source,r)
@@ -1416,7 +1428,9 @@ pub fn correlate_causal_recording(
         // 2b. SPAN parent_span_id correlation within identical (build_id, domain, task_id, resource_gen).
         match ev.record.kind {
             ObsEventKind.Span => {
-                if ev.record.parent_span_id != 0 {
+                let exit = ev.record.op == span_op_code(SpanOp.Exit)
+                let expected = if exit { ev.record.span_id } else { ev.record.parent_span_id }
+                if expected != 0 {
                     let span_parent_idx = spans.as_slice()[i]
                     let span_build_mismatch = span_parent_idx == -2
                     if span_parent_idx >= 0 {
@@ -1424,7 +1438,7 @@ pub fn correlate_causal_recording(
                         edges.push(CausalEdge {
                             from_event_id: parent.event_id,
                             to_event_id: ev.event_id,
-                            edge_kind: CausalEdgeKind.SpanParentChild,
+                            edge_kind: if exit { CausalEdgeKind.SpanEnterExit } else { CausalEdgeKind.SpanParentChild },
                             build_id: ev.build_id,
                             domain_id: ev.record.domain_id,
                             task_id: ev.record.task_id,
@@ -1448,7 +1462,7 @@ pub fn correlate_causal_recording(
                     } else {
                         gaps.push(CausalGap {
                             child_event_id: ev.event_id,
-                            expected_parent_id: ev.record.parent_span_id,
+                            expected_parent_id: expected,
                             build_id: ev.build_id,
                             domain_id: ev.record.domain_id,
                             task_id: ev.record.task_id,
