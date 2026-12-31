@@ -3,6 +3,7 @@
 Run with: python3 tests/verify/verify_fh_m4/test_fh_m4.py
 """
 
+import json
 import os
 from pathlib import Path
 import re
@@ -42,9 +43,13 @@ class FhM4VerifyRegressions(unittest.TestCase):
         self.assertNotRegex(report, r"\[(TIMEOUT|UNKNOWN|UNSUPPORTED|NOT_CHECKED)\]")
         self.assertIn("[PROVED] char_distinct::ensures_1 ", report)
         self.assertIn("[PROVED] char_order::ensures_1 ", report)
+        self.assertIn("[PROVED] char_param_unicode_scalar::ensures_1 ", report)
         self.assertCountEqual(
             re.findall(r"\[FAILED\] (\S+)", report),
-            ["char_eq_false::ensures_1"],
+            [
+                "char_eq_false::ensures_1",
+                "char_param_must_allow_above_surrogate::ensures_1",
+            ],
             report,
         )
 
@@ -53,10 +58,20 @@ class FhM4VerifyRegressions(unittest.TestCase):
         self.assertNotEqual(rc, 0, report)
         self.assertNotRegex(report, r"\[(TIMEOUT|UNKNOWN|UNSUPPORTED|NOT_CHECKED)\]")
         self.assertIn("[PROVED] nested_field_assign_ok::ensures_1 ", report)
+        self.assertIn("[PROVED] nested_field_assign_bad::ensures_1 ", report)
+        self.assertIn("[PROVED] frame_writeback_bad::ensures_1 ", report)
+        self.assertIn("[PROVED] pos_rec_pred::ensures_1 ", report)
         failed = re.findall(r"\[FAILED\] (\S+)", report)
-        self.assertTrue(any(g.startswith("rec_arg_invariant_bad::") for g in failed), report)
-        self.assertTrue(any(g.startswith("nested_field_assign_bad::") for g in failed), report)
-        self.assertTrue(any(g.startswith("frame_writeback_bad::") for g in failed), report)
+        self.assertCountEqual(
+            failed,
+            [
+                "rec_arg_invariant_bad::call_arg_invariant_rec_arg_invariant_bad_1",
+                "nested_field_assign_bad::update_edge_invariant_1",
+                "frame_writeback_bad::update_edge_invariant_1",
+                "rec_contract_arg_inv_bad::call_arg_invariant_pos_rec_pred_1",
+            ],
+            report,
+        )
 
     def test_m4_bug3_const_globals(self):
         rc, report, _ = self.verify("const_globals")
@@ -69,8 +84,12 @@ class FhM4VerifyRegressions(unittest.TestCase):
 
     def test_m4_bug4_target_ptr_width(self):
         rc64, report64, scripts64 = self.verify("target_ptr_width")
-        self.assertEqual(rc64, 0, report64)
-        self.assertIn("kova verify: PROVED", report64)
+        self.assertNotEqual(rc64, 0, report64)
+        self.assertNotRegex(report64, r"\[(TIMEOUT|UNKNOWN|UNSUPPORTED|NOT_CHECKED)\]")
+        self.assertIn("[PROVED] ptr_width_add::ensures_1 ", report64)
+        self.assertIn("[PROVED] usize_overflow_at_u32_max::ensures_1 ", report64)
+        self.assertIn("[PROVED] offset_of_second_is_8::ensures_1 ", report64)
+        self.assertIn("[FAILED] offset_of_second_is_4::ensures_1 ", report64)
         self.assertTrue(any("(_ BitVec 64)" in s for s in scripts64.values()), scripts64)
 
         rc32, report32, scripts32 = self.verify(
@@ -78,7 +97,10 @@ class FhM4VerifyRegressions(unittest.TestCase):
             extra_args=("--target", "wasm32-unknown-unknown"),
         )
         self.assertNotEqual(rc32, 0, report32)
+        self.assertNotRegex(report32, r"\[(TIMEOUT|UNKNOWN|UNSUPPORTED|NOT_CHECKED)\]")
         self.assertIn("[PROVED] ptr_width_add::ensures_1 ", report32)
+        self.assertIn("[PROVED] offset_of_second_is_4::ensures_1 ", report32)
+        self.assertIn("[FAILED] offset_of_second_is_8::ensures_1 ", report32)
         self.assertTrue(any("(_ BitVec 32)" in s for s in scripts32.values()), scripts32)
         failed32 = re.findall(r"\[FAILED\] (\S+)", report32)
         self.assertTrue(
@@ -86,13 +108,38 @@ class FhM4VerifyRegressions(unittest.TestCase):
             report32,
         )
 
+        # Cross-target counterexample replay must stay symbolic-only (never host model_divergence).
+        run_rp = subprocess.run(
+            [
+                str(KOVA), "verify",
+                "--json",
+                "--target", "wasm32-unknown-unknown",
+                "--replay-counterexamples",
+                "--fn", "usize_overflow_at_u32_max",
+                str(HERE / "target_ptr_width.kova"),
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            encoding="utf-8", timeout=240, check=False,
+        )
+        self.assertNotEqual(run_rp.returncode, 0, (run_rp.stdout, run_rp.stderr))
+        payload = json.loads(run_rp.stdout)
+        failed_rows = [r for r in payload.get("results", []) if r.get("status") == "failed"]
+        self.assertTrue(failed_rows, payload)
+        for row in failed_rows:
+            replay = row.get("replay", {})
+            self.assertEqual(replay.get("status"), "symbolic_only", row)
+            self.assertFalse(replay.get("model_divergence"), row)
+
     def test_m4_bug5_shift_oor_suppress(self):
         rc, report, _ = self.verify("shift_oor_suppress")
         self.assertNotEqual(rc, 0, report)
         self.assertNotRegex(report, r"\[(TIMEOUT|UNKNOWN|UNSUPPORTED|NOT_CHECKED)\]")
+        self.assertIn("[PROVED] shift_valid_control::ensures_1 ", report)
+        self.assertIn("[PROVED] shift_quantified_mixed_width::ensures_1 ", report)
         failed = re.findall(r"\[FAILED\] (\S+)", report)
-        self.assertTrue(any(g.startswith("shift_oor_runtime::") for g in failed), report)
-        self.assertTrue(any(g.startswith("shift_oor_in_loop_inv::") for g in failed), report)
+        self.assertIn("shift_oor_runtime::shift_bounds_1", failed, report)
+        self.assertIn("shift_oor_in_loop_inv::wd_shift_bounds_1", failed, report)
+        self.assertIn("shift_unsigned_suppress_no_ub_proof::ensures_1", failed, report)
 
     def test_m4_bug7_old_after_rec(self):
         rc, report, _ = self.verify("old_after_rec")
