@@ -154,6 +154,32 @@ fn sysv_eb_occupied_size(total_size: i64, eb: i64) -> i64 {
     return rem
 }
 
+// Compute actual physical field coverage in eightbyte `eb` (excluding trailing struct padding),
+// matching `pir_lower_rt.cpp:682-705` (e.g. `{i64, f32}` rounded to 16B has eb 1 width 4B -> F32).
+fn sysv_eb_leaf_occupied_size(cur: CbpirCursor, tid: u32, eb: i64, total_size: i64) -> i64 {
+    let leaves = DomainVec[X64FcaLeaf].new()
+    defer leaves.drop()
+    x64_fca_flatten_type(cur, DirectAbi.SysVAmd64, tid, leaves) catch {
+        return sysv_eb_occupied_size(total_size, eb)
+    }
+    let eb_start = eb * 8
+    let eb_end = eb_start + 8
+    let mut max_end: i64 = eb_start
+    for i in 0..leaves.len() {
+        let lf = leaves.index_get(i)
+        if lf.is_padding { continue }
+        let lo = lf.offset
+        let hi = lf.offset + lf.size
+        if lo >= eb_end || hi <= eb_start { continue }
+        if hi > max_end { max_end = hi }
+    }
+    if max_end > eb_start {
+        let d = max_end - eb_start
+        return if d > 8 { 8 } else { d }
+    }
+    return sysv_eb_occupied_size(total_size, eb)
+}
+
 // Mirror `pir_lower_rt.cpp:584-589`: unwrap `@transparent` structs to their single
 // nonzero-sized physical field before C ABI classification so FP/text wrappers preserve
 // their inner calling convention (e.g. Win64 `@transparent struct F(f64)` -> XMM0).
@@ -290,7 +316,7 @@ fn c_ret_to_fca_leaves(cur: CbpirCursor, abi: DirectAbi, ret_tid: u32,
     let mut fp_idx: i64 = 0
     for eb in 0..2 {
         let cls = if eb == 0 { rc.cls0 } else { rc.cls1 }
-        let occ = sysv_eb_occupied_size(rc.size, eb)
+        let occ = sysv_eb_leaf_occupied_size(cur, eff_tid, eb, rc.size)
         let is_fp = cls == X64EightbyteClass.Sse
         let kind = if is_fp {
             if occ == 4 { X64FcaLeafKind.F32 } else { X64FcaLeafKind.F64 }
@@ -405,7 +431,10 @@ fn plan_single_c_param(
         return Ok((gp, fp, slot, stack_off, xmm_used))
     }
     let prom_size = if arg_is_variadic { c_vararg_promoted_size(trow.kind, pc.size) } else { pc.size }
-    let eff_align = if arg_is_variadic && prom_size > pc.align { prom_size } else { pc.align }
+    // Only widen alignment when a scalar default promotion actually widens the type;
+    // unpromoted aggregates preserve `max(8, natural_align)` per `pir_lower_rt.cpp:75-76`.
+    let scalar_promoted = arg_is_variadic && prom_size != pc.size
+    let eff_align = if scalar_promoted && prom_size > pc.align { prom_size } else { pc.align }
     let (needs_zext, needs_sext) = c_extend_flags(trow.kind)
 
     if machine == X64MachineAbi.Win64 {
@@ -524,7 +553,7 @@ fn plan_single_c_param(
     if gp + need_gp <= 6 && fp + need_fp <= 8 {
         for eb in 0..pc.eightbytes {
             let cls = if eb == 0 { pc.cls0 } else { pc.cls1 }
-            let occ = if pc.eightbytes == 1 { prom_size } else { sysv_eb_occupied_size(pc.size, eb) }
+            let occ = if pc.eightbytes == 1 { prom_size } else { sysv_eb_leaf_occupied_size(cur, eff_tid, eb, pc.size) }
             let is_fp = cls == X64EightbyteClass.Sse
             if is_fp {
                 let xr = x64_arg_xmm(DirectAbi.SysVAmd64, fp) ?? xmm_0()

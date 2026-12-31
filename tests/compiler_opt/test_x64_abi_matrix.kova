@@ -686,6 +686,43 @@ fn test_x64_r1_parity_fixes() -> Result[void, String] {
     assert_eq(s12.ret_leaves.index_get(0).leaf.size, 8)
     assert_eq(s12.ret_leaves.index_get(1).leaf.size, 4)
 
+    // R2 P1 #1: 7 fixed i64s + variadic {i64, i64, i64} (24B, align 8) -> stack offset 8 (NOT 24).
+    let fix7 = DomainVec[u32].new(); defer fix7.drop()
+    for _ in 0..7 { fix7.push(t_i64) }
+    let va_agg = DomainVec[u32].new(); defer va_agg.drop()
+    va_agg.push(t_i64x3)
+    let r2_va = plan_ok(cur, DirectAbi.SysVAmd64, X64SigKind.CAbi, true, false, fix7, va_agg, t_void, false)?
+    defer r2_va.destroy()
+    assert_eq(r2_va.params.index_get(7).mem_off, 8)
+    assert_eq(r2_va.params.index_get(7).mem_align, 8)
+    assert_eq(r2_va.params.index_get(7).mem_size, 24)
+
+    // R2 P1 #2: SysV C {i64, f32} and {i64, i32} (16B rounded size) exclude trailing padding in eb 1.
+    let t_i64_f32 = push_c_struct_2(pool, "I64F32", t_i64, t_f32, 0, 0)?
+    let t_i64_i32 = push_c_struct_2(pool, "I64I32", t_i64, t_i32, 0, 0)?
+    let blob2 = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false)?
+    defer blob2.drop()
+    let cur2 = CbpirCursor.open_bytes(blob2) catch err { return Err(err.message()) }
+    let p_if32 = DomainVec[u32].new(); defer p_if32.drop()
+    p_if32.push(t_i64_f32)
+    let s_if32 = plan_ok(cur2, DirectAbi.SysVAmd64, X64SigKind.CAbi, false, false, p_if32, empty, t_i64_f32, false)?
+    defer s_if32.destroy()
+    assert_eq(s_if32.param_leaf_meta.index_get(0).size, 8)
+    assert_eq(s_if32.param_leaf_meta.index_get(1).size, 4)
+    assert_msg(match s_if32.param_leaf_meta.index_get(1).kind { X64FcaLeafKind.F32 => true, _ => false }, "SysV C {i64,f32} param eb1 is F32")
+    assert_eq(s_if32.ret_leaves.index_get(1).leaf.size, 4)
+    assert_msg(match s_if32.ret_leaves.index_get(1).leaf.kind { X64FcaLeafKind.F32 => true, _ => false }, "SysV C {i64,f32} ret eb1 is F32")
+
+    let p_ii32 = DomainVec[u32].new(); defer p_ii32.drop()
+    p_ii32.push(t_i64_i32)
+    let s_ii32 = plan_ok(cur2, DirectAbi.SysVAmd64, X64SigKind.CAbi, false, false, p_ii32, empty, t_i64_i32, false)?
+    defer s_ii32.destroy()
+    assert_eq(s_ii32.param_leaf_meta.index_get(0).size, 8)
+    assert_eq(s_ii32.param_leaf_meta.index_get(1).size, 4)
+    assert_msg(match s_ii32.param_leaf_meta.index_get(1).kind { X64FcaLeafKind.Int(4, _) => true, _ => false }, "SysV C {i64,i32} param eb1 is Int(4)")
+    assert_eq(s_ii32.ret_leaves.index_get(1).leaf.size, 4)
+    assert_msg(match s_ii32.ret_leaves.index_get(1).leaf.kind { X64FcaLeafKind.Int(4, _) => true, _ => false }, "SysV C {i64,i32} ret eb1 is Int(4)")
+
     // P1 #9: nonempty vararg_param_tids with is_variadic=false returns Fallback.
     let bad_va = DomainVec[u32].new(); defer bad_va.drop()
     bad_va.push(t_i64)
