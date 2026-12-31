@@ -10,7 +10,8 @@
 package std.obs.sinks.otel_sink
 
 import std.obs.clock_calibration.{ClockCalibration}
-import std.task.{TaskMgr}
+import std.task.{TaskMgr, monotonic_now_ns, sleep}
+import std.time.{Duration}
 import std.collections.{HashSet}
 import std.obs.sinks.otlp_transport.{OtlpTransport, OtlpTransportConfig, OtlpTransportStats, Delivery, transport_ms}
 import std.fmt.{fmt_hex_lower, fmt_i64, fmt_u64}
@@ -21,9 +22,12 @@ import std.obs.causal_graph.{
     ObsAttrValue, ObsBatchView, ObsEventKind, ObsEventRecord, ObsMapSnapshot, SpanOp,
     event_kind_name, severity_name, span_op_code,
 }
-import std.obs.exporter.{ObsExportErr, ObsExporter, SinkSpinHandle}
+import std.obs.exporter.{DeliveryReport, ObsExportErr, ObsExporter, SinkSpinHandle, is_in_panic_flush, delivery_deadline}
 import std.obs.redaction.{RedactionPolicy, sanitize_event_record, sanitize_message}
 import std.text.{byte_at, byte_len, byte_slice, ends_with}
+
+@no_suspend
+extern "C" fn keel_carrier_spin_yield() -> void
 
 /// Default maximum distinct attribute values retained by `OtelSink` before folding to `__overflow__`.
 pub const OTEL_DEFAULT_CARDINALITY_LIMIT: i64 = 64
@@ -351,9 +355,13 @@ impl OtelSink {
     /// Run on a transport worker, including during idle periods. No lock
     /// is held during DNS, connect, write or response processing on the wire.
     pub fn deliver_once(self, mgr: TaskMgr) -> bool {
+        return self.deliver_until(mgr,0xffffffffffffffff)
+    }
+
+    fn deliver_until(self, mgr: TaskMgr, deadline_ns: u64) -> bool {
         let next = self.state.with_lock(|mut s| -> Option[Delivery] { return s.transport.ready(transport_ms()) })
         let Some(item) = next else { return false }
-        let (status,body,after) = item.send(mgr)
+        let (status,body,after) = item.send_until(mgr,deadline_ns)
         self.state.with_lock(|mut s| -> void {
             s.transport.complete(item,status,body,after,transport_ms())
         })
@@ -760,12 +768,45 @@ impl ObsExporter for OtelSink {
 
     @no_suspend
     fn flush(mut self) -> Result[void, ObsExportErr] {
-        let Some(_) = self.state.with_lock_panic_safe(|mut s| -> void {
-            s.flushes = s.flushes.wrapping_add(1)
-        }) else {
-            return Err(ObsExportErr.TimedOut)
+        let deadline = delivery_deadline()
+        let Some((budget,initial,capture)) = self.state.with_lock_panic_safe(|mut s| -> (u64,OtlpTransportStats,bool) {
+            if (deadline ?? 0) == 0 { s.flushes += 1 }
+            return (s.transport.request_budget_ns(),s.transport.stats(),s.transport.capturing())
+        }) else { return Err(ObsExportErr.TimedOut) }
+        if capture { return Ok(void) }
+        let start = builtin.lossy_to[u64](monotonic_now_ns())
+        let end = deadline ?? start.saturating_add(budget)
+        let mut stats = initial
+        if initial.outstanding_records > 0 && !is_in_panic_flush() && start < end {
+            // Only the bounded transport task parks for I/O. Its owner drains
+            // it before reading the result. Publish partial progress between
+            // requests so the hub can account for it even on timeout.
+            let mgr = TaskMgr.isolated(2,4)
+            let worker = self.clone_handle()
+            let started = mgr.spawn(move || {
+                while builtin.lossy_to[u64](monotonic_now_ns()) < end {
+                    let sent = worker.deliver_until(mgr,end)
+                    let left = worker.transport_stats().outstanding_records
+                    if left == 0 || (deadline.is_some() && left != initial.outstanding_records) { break }
+                    if !sent { let _ = sleep(Duration.from_ms(1)) }
+                }
+                worker.drop()
+            })
+            // Destroy closes admission. Keep it open for the structured
+            // connect and request timeout scopes until the driver retires.
+            while mgr.active() > 0 && builtin.lossy_to[u64](monotonic_now_ns()) < end {
+                unsafe { keel_carrier_spin_yield() }
+            }
+            mgr.destroy()
+            if started.is_err() { return Err(ObsExportErr.FlushFailed) }
+            stats = self.transport_stats()
         }
-        return Ok(void)
+        if stats.outstanding_records == 0 && stats.failed_records == 0 && stats.refused_records == 0 {
+            return Ok(void)
+        }
+        return Err(ObsExportErr.DeliveryIncomplete(DeliveryReport {
+            delivered: stats.delivered_records, outstanding: stats.outstanding_records,
+            refused: stats.refused_records, failed: stats.failed_records }))
     }
 }
 

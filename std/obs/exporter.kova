@@ -185,6 +185,7 @@ pub enum ObsExportErr {
     TimedOut,
     Cancelled,
     ReentrantFlush,
+    DeliveryIncomplete(DeliveryReport),
 }
 
 /// Deterministic overflow policy when a ring or per-exporter channel reaches capacity.
@@ -195,6 +196,14 @@ pub enum ObsExportErr {
 pub enum ObsOverflowPolicy {
     DropOldest,
     DropNewest,
+}
+
+/// Cumulative record counts for exporters with asynchronous delivery.
+pub struct DeliveryReport {
+    pub delivered: u64,
+    pub outstanding: u64,
+    pub refused: u64,
+    pub failed: u64,
 }
 
 /// Unified off-hot-path exporter contract dogfooded by all built-in sinks and user sinks alike.
@@ -215,6 +224,13 @@ pub trait ObsExporter {
     /// Flush buffered output on graceful shutdown, fatal panic, or explicit flush.
     @no_suspend
     fn flush(mut self) -> Result[void, ObsExportErr]
+}
+
+/// A worker supplies the absolute deadline without changing the four-method
+/// exporter interface. A zero budget asks for the current pending count.
+@internal
+pub fn delivery_deadline() -> Option[u64] {
+    return Local[u64].named("std.obs.exporter.delivery_deadline").get()
 }
 
 /// Built-in no-op exporter useful for benchmarking or disabling export output.
@@ -2731,6 +2747,14 @@ struct ExporterBox {
     exporter: dyn ObsExporter,
 }
 
+impl ExporterBox {
+    fn flush_at(mut self, deadline: u64) -> Result[void,ObsExportErr] {
+        let binding = Local[u64].named("std.obs.exporter.delivery_deadline").__push(deadline)
+        defer Local[u64].__pop(binding)
+        return self.exporter.flush()
+    }
+}
+
 impl Drop for ExporterBox {
     fn drop(move self) -> void {
         let ExporterBox { exporter: move exp } = move self
@@ -2764,7 +2788,19 @@ struct IsolatedSinkQueue {
     closed: bool,
     worker_exited: bool,
     flush_requested: bool,
+    flush_deadline: u64,
+    outstanding_delivery: u64,
     next_batch_seq: u64,
+}
+
+impl IsolatedSinkQueue {
+    // A transport report supersedes whole-batch estimates. This includes
+    // partial admissions and collector-side refusals after successful enqueue.
+    fn update_delivery(mut self, status: DeliveryReport) {
+        self.outstanding_delivery = status.outstanding
+        self.exported_events = status.delivered
+        self.failed_export_events = status.failed + status.refused
+    }
 }
 
 impl Drop for IsolatedSinkQueue {
@@ -2789,6 +2825,7 @@ struct PoppedSinkBatch {
     dropped: u64,
     cancelled: bool,
     do_flush: bool,
+    deadline: u64,
 }
 
 impl Drop for PoppedSinkBatch {
@@ -2975,7 +3012,7 @@ impl IsolatedSinkHandle {
         if is_in_exporter_callback() {
             return Err(ObsExportErr.ReentrantFlush)
         }
-        let _ = self.collector.try_with_lock(|mut c| -> DrainReport { return c.drain_ingress(256,0) })
+        let _ = self.collector.with_lock(|mut c| -> DrainReport { return c.drain_ingress(256,0) })
         let limit = if max_batch_size > 0 { max_batch_size } else { 64 }
 
         let pop_res = self.queue.with_lock(|mut q| -> PoppedSinkBatch {
@@ -2988,6 +3025,7 @@ impl IsolatedSinkHandle {
                     dropped: q.dropped.wrapping_add(c_drops),
                     cancelled: true,
                     do_flush: false,
+                    deadline: 0,
                 }
             }
             let pending_len = q.pending.len()
@@ -3016,7 +3054,7 @@ impl IsolatedSinkHandle {
                 bseq = q.next_batch_seq
                 q.in_flight_batches += 1
                 q.in_flight_events += pulled
-            } else if q.flush_requested {
+            } else if q.flush_requested && q.pending_slices.len() == 0 && q.in_flight_batches == 0 {
                 do_fl = true
                 q.flush_requested = false
                 q.in_flight_batches += 1
@@ -3028,6 +3066,7 @@ impl IsolatedSinkHandle {
                 dropped: q.dropped.wrapping_add(c_drops),
                 cancelled: false,
                 do_flush: do_fl,
+                deadline: q.flush_deadline,
             }
         })
         let popped = match move pop_res {
@@ -3041,6 +3080,7 @@ impl IsolatedSinkHandle {
             dropped: dropped_snap,
             cancelled: was_cancelled,
             do_flush: do_flush,
+            deadline: deadline,
         } = move popped
         defer batch_buf.drop()
         defer maps_buf.drop()
@@ -3116,23 +3156,32 @@ impl IsolatedSinkHandle {
                     })
                 }
             }
-            let fl_res = {
+            let fl_ok = {
                 let cb_depth = exporter_callback_depth_slot().get_or(0)
                 let cb_bind = exporter_callback_depth_slot().__push(cb_depth + 1)
                 defer Local[i64].__pop(cb_bind)
-                self.exporter.with_lock(|mut eb| -> Result[void, ObsExportErr] {
-                    return eb.exporter.flush()
-                })
-            }
-            let fl_ok = match fl_res {
-                Ok(Ok(_)) => true,
-                _ => false,
+                self.exporter.with_lock(|mut eb| -> bool {
+                    let mut delivery_by: u64 = 0
+                    while true {
+                        match eb.flush_at(delivery_by) {
+                            Ok(_) => return true,
+                            Err(ObsExportErr.DeliveryIncomplete(report)) => {
+                                let _ = self.queue.with_lock(|mut q| -> void { q.update_delivery(report) })
+                                if report.outstanding == 0 || monotonic_u64() >= deadline { return false }
+                                delivery_by = deadline
+                            },
+                            Err(_) => return false,
+                        }
+                    }
+                }) catch { false }
             }
             let _ = self.queue.with_lock(|mut q| -> void {
                 q.in_flight_batches -= 1
                 if fl_ok {
+                    q.exported_events += q.outstanding_delivery
+                    q.outstanding_delivery = 0
                     q.flushes = q.flushes.wrapping_add(1)
-                } else {
+                } else if q.outstanding_delivery == 0 {
                     q.errors = q.errors.wrapping_add(1)
                 }
             })
@@ -3544,6 +3593,8 @@ impl IsolatedObsHub {
             closed: false,
             worker_exited: false,
             flush_requested: false,
+            flush_deadline: 0,
+            outstanding_delivery: 0,
             next_batch_seq: 0,
         }
         let handle = IsolatedSinkHandle {
@@ -3675,11 +3726,10 @@ impl IsolatedObsHub {
                 let sinks = self.sinks.as_slice()
                 let mut i: i64 = 0
                 while i < sinks.len() {
-                    let (p_ev, inf_ev) = sinks[i].queue.try_with_lock(|mut q| -> (i64, i64) {
-                        return (q.pending.len(), q.in_flight_events)
-                    }) catch { (0, 0) }
-                    if p_ev > 0 { unexp = unexp.wrapping_add(builtin.lossy_to[u64](p_ev)) }
-                    if inf_ev > 0 { unexp = unexp.wrapping_add(builtin.lossy_to[u64](inf_ev)) }
+                    unexp += sinks[i].queue.try_with_lock(|mut q| -> u64 {
+                        let buffered = builtin.lossy_to[u64](q.pending.len()+q.in_flight_events)
+                        return buffered + q.failed_export_events + q.outstanding_delivery
+                    }) catch { 0 }
                     i += 1
                 }
                 return forced_termination_flush_report(unexp)
@@ -3709,7 +3759,10 @@ impl IsolatedObsHub {
         while i < self.sinks.len() {
             let sink = self.sinks.as_slice()[i].clone_handle()
             while sink.queue.try_with_lock(|mut q| -> bool {
-                if !q.cancelled && !q.worker_exited { q.flush_requested = true }
+                if !q.cancelled && !q.worker_exited {
+                    q.flush_deadline = deadline_ns
+                    q.flush_requested = true
+                }
                 return true
             }).is_err() {
                 if monotonic_u64() >= deadline_ns { timed_out = true; break }
@@ -3757,8 +3810,8 @@ impl IsolatedObsHub {
         let mut failed: i64 = 0
         i = 0
         while i < sinks.len() {
-            let (exp_ev, rem_ev, inf_ev, inf_batches, fail_ev, err_cnt, was_cancelled, fl_req) =
-                sinks[i].queue.try_with_lock(|mut q| -> (u64, i64, i64, i64, u64, u64, bool, bool) {
+            let (exp_ev, rem_ev, inf_ev, inf_batches, fail_ev, err_cnt, was_cancelled, fl_req, outstanding) =
+                sinks[i].queue.try_with_lock(|mut q| -> (u64, i64, i64, i64, u64, u64, bool, bool, u64) {
                     return (
                         q.exported_events,
                         q.pending.len(),
@@ -3768,13 +3821,15 @@ impl IsolatedObsHub {
                         q.errors,
                         q.cancelled,
                         q.flush_requested,
+                        q.outstanding_delivery,
                     )
-                }) catch { (0, 0, 0, 1, 0, 1, false, true) }
+                }) catch { (0, 0, 0, 1, 0, 1, false, true, 0) }
+            if outstanding > 0 { timed_out = true; unexported += outstanding }
             exported = exported.wrapping_add(exp_ev)
             let rem_u = if rem_ev > 0 { builtin.lossy_to[u64](rem_ev) } else { 0 }
             let inf_u = if inf_ev > 0 { builtin.lossy_to[u64](inf_ev) } else { 0 }
             unexported = unexported.wrapping_add(rem_u).wrapping_add(inf_u).wrapping_add(fail_ev)
-            if rem_ev == 0 && inf_batches == 0 && !fl_req && err_cnt == 0 && !was_cancelled {
+            if outstanding == 0 && fail_ev == 0 && rem_ev == 0 && inf_batches == 0 && !fl_req && err_cnt == 0 && !was_cancelled {
                 succeeded += 1
             } else {
                 failed += 1

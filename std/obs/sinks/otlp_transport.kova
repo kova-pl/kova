@@ -26,6 +26,7 @@ pub struct OtlpTransportConfig {
 
 pub struct OtlpTransportStats {
     pub queued_bytes: u64,
+    pub outstanding_records: u64,
     pub delivered_records: u64,
     pub refused_records: u64,
     pub failed_records: u64,
@@ -146,11 +147,17 @@ fn exchange(socket: TcpStream, request: String) -> (i64,String,u64) {
 impl Delivery {
     /// Run on a task with a bounded manager. No detached timeout threads.
     pub fn send(self, mgr: TaskMgr) -> (i64,String,u64) {
+        return self.send_until(mgr,0xffffffffffffffff)
+    }
+
+    pub fn send_until(self, mgr: TaskMgr, deadline_ns: u64) -> (i64,String,u64) {
         let cfg = self.config
         let now = transport_ms()
         let mut ms = self.expires.saturating_sub(now)
         let request_ms = builtin.to[u64](cfg.request_timeout_ms)
         if ms > request_ms { ms = request_ms }
+        let remaining = (deadline_ns/1000000).saturating_sub(now)
+        if ms > remaining { ms = remaining }
         if ms == 0 { return (0,"",0) }
         if !starts_with(cfg.endpoint,"http://") || byte_len(cfg.endpoint) > 512 { return (400,"",0) }
         let authority = byte_slice(cfg.endpoint,7,byte_len(cfg.endpoint))
@@ -240,7 +247,7 @@ impl OtlpTransport {
     pub fn new(config: OtlpTransportConfig) -> OtlpTransport {
         return OtlpTransport { config: config, pending: Vec[Delivery].new(), next: 0,
             inflight: 0, failures: 0, reopen: 0, capture: false,
-            stats: OtlpTransportStats { queued_bytes: 0, delivered_records: 0, refused_records: 0,
+            stats: OtlpTransportStats { queued_bytes: 0, outstanding_records: 0, delivered_records: 0, refused_records: 0,
                 failed_records: 0, retries: 0, clock_conversion_loss: 0, circuit_open: false } }
     }
 
@@ -251,6 +258,10 @@ impl OtlpTransport {
         let mut t = OtlpTransport.new(config)
         t.capture = true
         return move t
+    }
+
+    pub fn request_budget_ns(self) -> u64 {
+        return builtin.to[u64](self.config.request_timeout_ms)*1000000
     }
 
     pub fn batch_limits(self) -> (u64,i64) {
@@ -279,11 +290,13 @@ impl OtlpTransport {
         self.pending.push(Delivery { id: self.next, path: path, body: body, count: records, attempts: 0,
             due: now, expires: now.saturating_add(builtin.to[u64](cfg.retry_ttl_ms)), busy: false, cancelled: false, config: cfg })
         self.stats.queued_bytes += size
+        if !self.capture { self.stats.outstanding_records += records }
         return true
     }
 
     fn retire(mut self, i: i64) {
         let item = self.pending.as_slice()[i]
+        if !self.capture && !item.cancelled { self.stats.outstanding_records -= item.count }
         self.stats.queued_bytes -= builtin.lossy_to[u64](byte_len(item.body))
         let _ = self.pending.remove(i)
     }
@@ -298,6 +311,7 @@ impl OtlpTransport {
             if item.cancelled { continue }
             self.stats.failed_records += item.count
             if item.busy {
+                self.stats.outstanding_records -= item.count
                 item.cancelled = true
                 let _ = self.pending.set(i,item)
             } else { self.retire(i) }
