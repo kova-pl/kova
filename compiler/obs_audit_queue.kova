@@ -2,9 +2,11 @@ package kova_stage1
 
 import obs_session_pool
 import obs_audit
+import runtime_abi
+import std.json.{json_get_string, json_get_i64}
 import std.bytes.{Bytes}
 import std.mem.{ArenaMgr, ByteSize, __alloc_state, __free_state}
-import std.text.{byte_at, byte_len, ends_with}
+import std.text.{byte_at, byte_len, contains}
 
 pub struct AuditItem {
     pub audit_seq: u64, pub request_id: u64, pub session: SessionToken,
@@ -18,19 +20,22 @@ const OBS_AUDIT_READ: u8 = 0
 const OBS_AUDIT_PENDING: u8 = 1
 const OBS_AUDIT_TERMINAL: u8 = 2
 const OBS_AUDIT_RECOVERY: u8 = 3
-struct AuditCursor { published: u64, completed: u64, stopping: bool, poisoned: bool, }
+struct AuditCursor { published: u64, completed: u64, stopping: bool, poisoned: bool, ready: bool, }
 struct AuditQueue {
-    monitor: ObsdMonitor, items: i64, acks: i64, cursor: i64, path: String,
+    monitor: ObsdMonitor, items: i64, acks: i64, cursor: i64, path: String, recovery: i64,
 }
 struct AuditWriter { queue: AuditQueue, thread: usize, context: i64, }
 
 fn obs_audit_queue(path: String) -> AuditQueue {
+    let recovery = __alloc_state(128 * builtin.size_of[InterruptedLease]())
+    assert_msg(recovery != 0, "obsd recovery table")
+    for i in 0..128 { unsafe { ptr_store[InterruptedLease](recovery, i, InterruptedLease { expires: 0, target: [0; 256], key: [0; 32] }) } }
     let items = __alloc_state(1024 * builtin.size_of[AuditItem]())
     let acks = __alloc_state(1024 * builtin.size_of[AuditAck]())
     let cursor = __alloc_state(builtin.size_of[AuditCursor]())
     assert_msg(items != 0 && acks != 0 && cursor != 0, "obsd audit queue allocation")
-    unsafe { ptr_store[AuditCursor](cursor, 0, AuditCursor { published: 0, completed: 0, stopping: false, poisoned: false }) }
-    return AuditQueue { monitor: obsd_monitor(), items: items, acks: acks, cursor: cursor, path: path }
+    unsafe { ptr_store[AuditCursor](cursor, 0, AuditCursor { published: 0, completed: 0, stopping: false, poisoned: false, ready: false }) }
+    return AuditQueue { monitor: obsd_monitor(), items: items, acks: acks, cursor: cursor, path: path, recovery: recovery }
 }
 fn obs_audit_writer(path: String) -> AuditWriter {
     let queue = obs_audit_queue(path)
@@ -39,6 +44,16 @@ fn obs_audit_writer(path: String) -> AuditWriter {
     unsafe { ptr_store[AuditQueue](context, 0, queue) }
     let entry: extern "C" fn(i64) = |address: i64| {
         let work = unsafe { ptr_load[AuditQueue](address, 0) }
+        let arena = ArenaMgr.create(ByteSize.b(1048576))
+        let mut recovered = false
+        with (mem: arena) { recovered = obs_recover(work) }
+        arena.destroy()
+        work.monitor.lock()
+        let mut state = unsafe { ptr_load[AuditCursor](work.cursor, 0) }
+        state.ready = true
+        state.poisoned = !recovered
+        unsafe { ptr_store[AuditCursor](work.cursor, 0, state) }
+        work.monitor.wake(); work.monitor.unlock()
         while obs_audit_drain(work) {}
     }
     let mut thread: usize = 0
@@ -60,7 +75,7 @@ impl AuditWriter {
 fn audit_index(seq: u64) -> i64 { return builtin.lossy_to[i64](seq % 1024) }
 impl AuditQueue {
     fn destroy(self) {
-        self.monitor.destroy(); __free_state(self.cursor); __free_state(self.items); __free_state(self.acks)
+        self.monitor.destroy(); __free_state(self.recovery); __free_state(self.cursor); __free_state(self.items); __free_state(self.acks)
     }
     fn enqueue(self, session: SessionToken, id: u64, generation: u64, phase: u8, record: String) -> u64 {
         if byte_len(record) > 2048 || !obs_audit_record_valid(record) { return 0 }
@@ -154,4 +169,115 @@ fn obs_audit_drain(queue: AuditQueue) -> bool {
     unsafe { ptr_store[AuditCursor](queue.cursor, 0, state) }
     queue.monitor.wake()
     return true
+}
+
+// There is no native lookup-by-key operation. Never manufacture an open or
+// close during startup. A matching authenticated retry consults the native
+// ledger. Other keys must wait for reconciliation or the maximum lease TTL
+// plus the one-second admission budget. Socket generations are independent.
+struct InterruptedLease { expires: i64, target: [256]u8, key: [32]u8, }
+fn obs_recovery_matches(entry: InterruptedLease, target: String) -> bool {
+    if byte_len(target) >= 256 || entry.target[byte_len(target)] != 0 { return false }
+    for j in 0..byte_len(target) { if builtin.to[i64](entry.target[j]) != byte_at(target, j) { return false } }
+    return true
+}
+fn obs_recovery_same_key(entry: InterruptedLease, key: String) -> bool {
+    if byte_len(key) != 32 { return false }
+    for j in 0..32 { if builtin.to[i64](entry.key[j]) != byte_at(key, j) { return false } }
+    return true
+}
+impl AuditQueue {
+    fn permits(self, target: String, key: String) -> bool {
+        let deadline = obsd_now() + 200000000
+        self.monitor.lock(); defer self.monitor.unlock()
+        let mut state = unsafe { ptr_load[AuditCursor](self.cursor, 0) }
+        while !state.ready && obsd_now() < deadline {
+            self.monitor.wait(deadline)
+            state = unsafe { ptr_load[AuditCursor](self.cursor, 0) }
+        }
+        if !state.ready || state.poisoned { return false }
+        let now = unsafe { keel_wall_now_ns() }
+        for i in 0..128 {
+            let entry = unsafe { ptr_load[InterruptedLease](self.recovery, i) }
+            if entry.expires > now && obs_recovery_matches(entry, target) && !obs_recovery_same_key(entry, key) { return false }
+        }
+        return true
+    }
+    fn reconciled(self, target: String, key: String) {
+        self.monitor.lock(); defer self.monitor.unlock()
+        for i in 0..128 {
+            let mut entry = unsafe { ptr_load[InterruptedLease](self.recovery, i) }
+            if entry.expires != 0 && obs_recovery_matches(entry, target) && obs_recovery_same_key(entry, key) {
+                entry.expires = 0
+                unsafe { ptr_store[InterruptedLease](self.recovery, i, entry) }
+            }
+        }
+    }
+}
+fn obs_recover_line(queue: AuditQueue, line: String) -> bool {
+    if !contains(line, "\"target_generation\"") { return true }
+    let Some(target) = json_get_string(line, "target_generation") catch { return false } else { return false }
+    let Some(key) = json_get_string(line, "idempotency_key") catch { return false } else { return false }
+    let Some(status) = json_get_string(line, "status") catch { return false } else { return false }
+    let Some(timestamp) = json_get_i64(line, "timestamp_ns") catch { return false } else { return false }
+    if byte_len(target) >= 256 || byte_len(key) != 32 || timestamp < 0 || timestamp > 9223371975854775807 { return false }
+    if status != "pending" { queue.reconciled(target, key); return true }
+    let now = unsafe { keel_wall_now_ns() }
+    if timestamp + 61000000000 <= now { return true }
+    let mut index = -1
+    for i in 0..128 {
+        let old = unsafe { ptr_load[InterruptedLease](queue.recovery, i) }
+        if old.expires <= now { index = i; continue }
+        if obs_recovery_matches(old, target) && obs_recovery_same_key(old, key) { index = i; break }
+    }
+    if index < 0 { return false }
+    let mut entry = InterruptedLease { expires: timestamp + 61000000000, target: [0; 256], key: [0; 32] }
+    for j in 0..byte_len(target) { entry.target[j] = builtin.truncate[u8](byte_at(target, j)) }
+    for j in 0..32 { entry.key[j] = builtin.truncate[u8](byte_at(key, j)) }
+    unsafe { ptr_store[InterruptedLease](queue.recovery, index, entry) }
+    return true
+}
+fn obs_recover_fd(queue: AuditQueue, fd: i32, current: fn() -> bool) -> bool {
+    let os = obs_audit_os()
+    let arm64 = obs_audit_arm64()
+    if !obs_audit_lock(os, arm64, fd, OBS_AUDIT_LOCK_EX | 4) { return false }
+    defer { let _ = obs_audit_lock(os, arm64, fd, OBS_AUDIT_LOCK_UN) }
+    if !current() { return false }
+    let Some(size) = obs_audit_seek(os, arm64, fd, 0, OBS_AUDIT_SEEK_END) else { return false }
+    let Some(end) = obs_audit_complete_length(os, arm64, fd, size) else { return false }
+    if end != size && (!obs_audit_truncate(os, arm64, fd, end) || !obs_audit_sync(os, arm64, fd)) { return false }
+    let mut block = Bytes.try_with_capacity(4096) catch { return false }
+    let mut line = Bytes.try_with_capacity(2048) catch { return false }
+    let mut at = 0
+    let mut oversized = false
+    while at < end {
+        let n = if end - at > 4096 { 4096 } else { end - at }
+        let Some(got) = obs_audit_pread(os, arm64, fd, builtin.addr(block.as_mut_ptr()), n, at) else { return false }
+        if got != n { return false }
+        block.set_len(n)
+        for i in 0..n {
+            let ch = block.as_slice()[i]
+            if ch == 10 {
+                // Larger historical read records cannot be S5 admissions.
+                if !oversized {
+                    let mut ok = false
+                    let scratch = ArenaMgr.create(ByteSize.b(262144)); defer scratch.destroy()
+                    with (mem: scratch) {
+                        let text = line.to_str() catch { return false }
+                        ok = obs_recover_line(queue, text)
+                    }
+                    if !ok { return false }
+                }
+                line.clear(); oversized = false
+            } else if line.len() < 2048 { line.push_byte(ch) catch { return false } }
+            else { oversized = true }
+        }
+        at += n
+    }
+    return current()
+}
+fn obs_recover(queue: AuditQueue) -> bool {
+    return obsd_with_audit(queue.path, |_parent: i32, fd: i32, current: AuditCurrent| -> i64 {
+        return if obs_recover_fd(queue, fd, current) { 1 } else { 0 }
+    }) == 1
 }

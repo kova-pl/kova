@@ -191,12 +191,18 @@ fn obsd_audit(path: String, record: String) -> bool {
     return obsd_commit_batch(path, record) >= 0
 }
 fn obsd_commit_batch(path: String, batch: String) -> i64 {
-    if !obs_mtls_c_text(path) || !obs_mtls_c_text(batch) { return -1 }
+    if !obs_mtls_c_text(batch) { return -1 }
+    return obsd_with_audit(path, |parent: i32, fd: i32, current: AuditCurrent| -> i64 {
+        return obs_audit_commit(parent, fd, batch, current, obs_audit_sync)
+    })
+}
+type AuditCurrent = fn() -> bool
+fn obsd_with_audit(path: String, operation: fn(i32, i32, fn() -> bool) -> i64) -> i64 {
+    if !obs_mtls_c_text(path) { return -1 }
     let mut slash = -1
     for i in 0..byte_len(path) { if byte_at(path, i) == 47 { slash = i } }
     let name = byte_slice(path, slash + 1, byte_len(path)); if name == "" || name == "." || name == ".." { return -1 }
-    // The path-only C API reopens the file. Pin a trusted parent so another
-    // OS user cannot replace the checked entry between fstat and that open.
+    // Pin the trusted parent and compare path and descriptor under the lock.
     let Some(directory) = obsd_directory(host_path_dirname(path)) else { return -1 }; defer { unsafe { keel_rt_host_dir_close(directory.handle) } }
     let parent = unsafe { keel_rt_host_dir_fd(directory.handle) }; let fd = unsafe { keel_rt_host_audit_open(parent, name) }
     if fd < 0 { return -1 }; defer { let _closed = unsafe { keel_rt_host_close(fd) } }
@@ -206,7 +212,7 @@ fn obsd_commit_batch(path: String, batch: String) -> i64 {
         let Some(leaf) = obsd_identity(path, -1, false) else { return false }
         return obsd_same(info, leaf) && obsd_directory_current(directory)
     }
-    return obs_audit_commit(parent, fd, batch, current, obs_audit_sync)
+    return operation(parent, fd, current)
 }
 fn obsd_tls_valid(config: ObsMtlsConfig) -> bool {
     if !obs_mtls_config_valid(config) { return false }
@@ -288,15 +294,39 @@ fn obsd_dispatch(directory: ObsdDirectory, options: ObsdOptions, peer: String, m
     defer targets.release(permit)
     let Some(ticket) = manifests.start(name, key, id.request_id, deadline, id.opcode != 1) else { return finish(OBS_UNAVAILABLE) }
     let Some(item) = manifests.finish(ticket, deadline) else { return finish(OBS_UNAVAILABLE) }
+    let key_at = 1 + size + 64
+    let lease_key = if id.opcode == 3 && request.payload.len() >= key_at + 16 {
+        obs_hex(request.payload.as_slice()[key_at..key_at+16], 16)
+    } else { "" }
     let exchange: fn(String, ObsFrame) -> Option[ObsFrame] = |target: String, frame: ObsFrame| -> Option[ObsFrame] {
         if target != name { return None }
         if frame.opcode == 1 { return obsd_public_manifest(item, frame.request_id) }
         let header = ObsStubFrameHeader { opcode: frame.opcode, flags: frame.flags, request_id: frame.request_id, status: frame.status }
-        return obsd_exchange_pinned(directory, target, header, frame.payload.as_slice(), deadline, item.key)
+        // A mandatory audit can span a restart. A compensating close has its
+        // own budget, but must still address exactly the admitted generation.
+        let until = if id.opcode == 3 && frame.opcode == 6 { obsd_now() + 250000000 } else { deadline }
+        if frame.opcode == 3 || (id.opcode == 3 && frame.opcode == 6) {
+            let Some(fresh) = manifests.start(target, key, frame.request_id, until, true) else { return None }
+            let Some(checked) = manifests.finish(fresh, until) else { return None }
+            if !obsd_same_generation(item.key, checked.key) { return None }
+        }
+        return obsd_exchange_pinned(directory, target, header, frame.payload.as_slice(), until, item.key)
     }
-    let mut config = ObsServerConfig { targets: Vec[ObsServerTarget].new(), authorize: obsd_authorize, exchange: exchange, audit: audit }
     let mut build = Bytes.try_with_capacity(32) catch { return None }
     for i in 0..32 { build.push_byte(item.key.build_id[i]) catch { return None } }
+    let generation = obsd_generation_text(item.key, obs_hex(build.as_slice(), 32))
+    let admission: fn(String) -> bool = |record: String| -> bool {
+        if lease_key == "" { return audit(record) }
+        let pending = ends_with(record, "\"status\":\"pending\"}\n")
+        if pending && !queue.permits(generation, lease_key) { return false }
+        let phase = if pending { OBS_AUDIT_PENDING } else { OBS_AUDIT_TERMINAL }
+        let enriched = byte_slice(record, 0, byte_len(record) - 2) +
+            ",\"target_generation\":\"" + generation + "\",\"idempotency_key\":\"" + lease_key + "\"}\n"
+        let durable = queue.append(token, id.request_id, item.key.manifest_generation, phase, enriched)
+        if durable && !pending && ends_with(record, "\"status\":\"ok\"}\n") { queue.reconciled(generation, lease_key) }
+        return durable
+    }
+    let mut config = ObsServerConfig { targets: Vec[ObsServerTarget].new(), authorize: obsd_authorize, exchange: exchange, audit: admission }
     config.targets.push(ObsServerTarget { instance: name, build_id: move build })
     return obsd_route_once(move config, peer, mut request, options.max_tokens) catch { return finish(OBS_UNAVAILABLE) }
 }

@@ -6,6 +6,7 @@ import stage1.obs_capture_session.{CaptureSessionLimits, OpenSessionPlan, open_c
 import obs_agent_stream
 import obs_mtls
 import runtime_abi
+import rt.obs.pred_vm.{NativePredInsn, verify_native_plan}
 import obs_protocol.{obs_stub_codes_valid}
 import std.bytes.{Bytes}
 import std.collections.{Vec}
@@ -168,7 +169,7 @@ fn obs_route_config(config: ObsServerConfig, peer: String, mut frame: ObsFrame, 
     let mut target_index = -1
     for i in 0..config.targets.len() { if config.targets.as_slice()[i].instance == instance { target_index = i } }
     if target_index < 0 { return obs_server_finish(config, peer, instance, request, OBS_UNAVAILABLE) }
-    let args = frame.payload.slice_copy(1 + name_size, frame.payload.len()) catch { return obs_server_reply(request, OBS_UNAVAILABLE) }
+    let mut args = frame.payload.slice_copy(1 + name_size, frame.payload.len()) catch { return obs_server_reply(request, OBS_UNAVAILABLE) }
     if (request.opcode == 1 && args.len() != 0) || (request.opcode != 1 && args.len() < 64) {
         return obs_server_finish(config, peer, instance, request, OBS_BAD_REQUEST)
     }
@@ -187,6 +188,22 @@ fn obs_route_config(config: ObsServerConfig, peer: String, mut frame: ObsFrame, 
     }
     for i in 0..32 { if args.at(i) != build.at(i) { return obs_server_finish(config, peer, instance, request, OBS_DENIED) } }
     let open = request.opcode == 3
+    if open {
+        // Validate the same native projection and controller limits before a
+        // mandatory pending record can be issued, even for a replay.
+        if !kova_obs_probe(instance, args.as_slice(), kova_obs_capture_admit) {
+            return obs_server_finish(config, peer, instance, request, OBS_BAD_REQUEST)
+        }
+        let site = builtin.lossy_to[i64](obs_read_le(args.as_slice(), 88, 4))
+        if site < 1 || site > 28 { return obs_server_finish(config, peer, instance, request, OBS_BAD_REQUEST) }
+        let anchor = 32 + (site - 1) * 8
+        let count = builtin.truncate[u32](obs_read_le(args.as_slice(), 92, 4))
+        let plan = unsafe { ptr.from_addr[*const NativePredInsn](builtin.addr(args.as_mut_ptr()) + 96) }
+        if !verify_native_plan(plan, count, obs_read_le(manifest.payload.as_slice(), anchor + 6, 1),
+            obs_read_le(manifest.payload.as_slice(), anchor + 7, 1)) {
+            return obs_server_finish(config, peer, instance, request, OBS_BAD_REQUEST)
+        }
+    }
     if open && !obs_server_audit(config, peer, instance, request, "pending") { return obs_server_reply(request, OBS_DENIED) }
     let mut local = ObsFrame { opcode: request.opcode, flags: if open { OBS_SERVER_LEASE_ADMISSION } else { 0 }, request_id: request.request_id, status: OBS_OK, payload: move args }
     let Some(move received) = kova_obs_server_dispatch(instance, mut local, maximum, config.exchange) else { return obs_server_finish(config, peer, instance, request, OBS_UNAVAILABLE) }
