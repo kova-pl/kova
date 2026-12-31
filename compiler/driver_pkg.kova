@@ -1361,6 +1361,7 @@ struct PkgTxJournal {
     lock_before_id: String,
     lock_after_id: String,
     rollback_lock_id: String,
+    staged_lock_rel: String,
     original_lock: String,
     staged_lock: String,
 }
@@ -1417,6 +1418,7 @@ fn pkg_tx_encode(tx: PkgTxJournal) -> String {
         ", lock_before_id: " + pkg_quote(tx.lock_before_id) +
         ", lock_after_id: " + pkg_quote(tx.lock_after_id) +
         ", rollback_lock_id: " + pkg_quote(tx.rollback_lock_id) +
+        ", staged_lock_rel: " + pkg_quote(tx.staged_lock_rel) +
         ", original_lock: " + pkg_quote(tx.original_lock) +
         ", staged_lock: " + pkg_quote(tx.staged_lock) + " }\n"
 }
@@ -1430,7 +1432,7 @@ fn pkg_tx_decode(source: String) -> Result[PkgTxJournal, String] {
         owner_root: "", manifest_rel: "", lock_rel: "", phase: "",
         manifest_before_id: "", original_manifest: "", staged_manifest: "",
         lock_existed: false, lock_before_id: "", lock_after_id: "", rollback_lock_id: "",
-        original_lock: "", staged_lock: "",
+        staged_lock_rel: "", original_lock: "", staged_lock: "",
     }
     let mut seen_owner = false
     let mut seen_mrel = false
@@ -1443,6 +1445,7 @@ fn pkg_tx_decode(source: String) -> Result[PkgTxJournal, String] {
     let mut seen_lbid = false
     let mut seen_laid = false
     let mut seen_rbid = false
+    let mut seen_srel = false
     let mut seen_orig_l = false
     let mut seen_staged_l = false
     let mut i = 0
@@ -1462,6 +1465,7 @@ fn pkg_tx_decode(source: String) -> Result[PkgTxJournal, String] {
         else if key == "lock_before_id" && kind == 2 { tx.lock_before_id = text; seen_lbid = true }
         else if key == "lock_after_id" && kind == 2 { tx.lock_after_id = text; seen_laid = true }
         else if key == "rollback_lock_id" && kind == 2 { tx.rollback_lock_id = text; seen_rbid = true }
+        else if key == "staged_lock_rel" && kind == 2 { tx.staged_lock_rel = text; seen_srel = true }
         else if key == "original_lock" && kind == 2 { tx.original_lock = text; seen_orig_l = true }
         else if key == "staged_lock" && kind == 2 { tx.staged_lock = text; seen_staged_l = true }
         else { return Err("corrupt transaction journal field `" + key + "`") }
@@ -1469,7 +1473,7 @@ fn pkg_tx_decode(source: String) -> Result[PkgTxJournal, String] {
     }
     if !seen_owner || !seen_mrel || !seen_lrel || !seen_phase || !seen_mbid || !seen_orig_m ||
         !seen_staged_m || !seen_lexisted || !seen_lbid || !seen_laid || !seen_rbid ||
-        !seen_orig_l || !seen_staged_l {
+        !seen_srel || !seen_orig_l || !seen_staged_l {
         return Err("corrupt transaction journal: missing required field(s)")
     }
     if tx.owner_root == "" || !pkg_rel_path_valid(tx.manifest_rel) || !pkg_rel_path_valid(tx.lock_rel) {
@@ -1477,6 +1481,11 @@ fn pkg_tx_decode(source: String) -> Result[PkgTxJournal, String] {
     }
     if tx.lock_rel != "kova.lock" {
         return Err("corrupt transaction journal: lock_rel must be `kova.lock`")
+    }
+    if tx.staged_lock_rel != "" && (!pkg_rel_path_valid(tx.staged_lock_rel) ||
+        contains(tx.staged_lock_rel, "/") ||
+        (tx.staged_lock_rel != ".kova-lock.staged" && !starts_with(tx.staged_lock_rel, ".kova-lock.staged."))) {
+        return Err("corrupt transaction journal: invalid staged_lock_rel `" + tx.staged_lock_rel + "`")
     }
     if tx.phase != "prepared" && tx.phase != "lock_staged" && tx.phase != "lock_published" && tx.phase != "rolling_back" {
         return Err("corrupt transaction journal: invalid phase `" + tx.phase + "`")
@@ -1504,19 +1513,45 @@ fn pkg_tx_remove_diag(label: String, path: String, res_status: i32, quarantine: 
     return msg
 }
 
-fn pkg_staged_lock_path(lock_root: String) -> String {
-    return host_path_join(lock_root, ".kova-lock.staged")
+fn pkg_sanitize_id_token(id: String) -> String {
+    let mut out = ""
+    let mut i = 0
+    while i < byte_len(id) {
+        let b = byte_at(id, i)
+        if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95 {
+            out = out + byte_slice(id, i, i + 1)
+        } else {
+            out = out + "-"
+        }
+        i += 1
+    }
+    return out
 }
 
-fn pkg_cleanup_staged_lock(staged_path: String, expected_id: String, expected_text: String) {
-    if expected_id == "" { return }
+fn pkg_unique_staged_lock_rel(tx_snap: usize, attempt: i64) -> String {
+    let tok = pkg_sanitize_id_token(driver_tool_snapshot_identity(tx_snap))
+    let suffix = if tok != "" { tok } else { "tx" }
+    return ".kova-lock.staged." + suffix + "-" + f"{attempt}"
+}
+
+fn pkg_cleanup_staged_lock(staged_path: String, expected_id: String, expected_text: String) -> Result[void, String] {
+    if expected_id == "" || staged_path == "" { return Ok(void) }
     let st = driver_tool_entry_status(staged_path)
-    if st <= 0 { return }
-    let snap = driver_tool_snapshot(staged_path) catch { return }
+    if st == 0 { return Ok(void) }
+    if st < 0 {
+        return Err("cannot inspect staged lockfile `" + staged_path + "` (status " + f"{st}" + ")")
+    }
+    let snap = driver_tool_snapshot(staged_path) catch error {
+        return Err("cannot snapshot staged lockfile `" + staged_path + "`: " + error)
+    }
     defer driver_tool_snapshot_drop(snap)
     if driver_tool_snapshot_identity(snap) == expected_id {
-        let _rm = driver_tool_remove_checked_report(staged_path, snap, expected_text)
+        let rm = driver_tool_remove_checked_report(staged_path, snap, expected_text)
+        if rm.status != 0 {
+            return Err(pkg_tx_remove_diag("failed to remove staged lockfile", staged_path, rm.status, rm.quarantine))
+        }
     }
+    return Ok(void)
 }
 
 fn pkg_recover_pending_tx(lock_root: String, allow_write: bool) -> Result[void, String] {
@@ -1545,7 +1580,7 @@ fn pkg_recover_pending_tx(lock_root: String, allow_write: bool) -> Result[void, 
     }
     let manifest_path = host_path_join(lock_root, tx.manifest_rel)
     let lock_path = host_path_join(lock_root, tx.lock_rel)
-    let staged_lock_path = pkg_staged_lock_path(lock_root)
+    let staged_lock_path = if tx.staged_lock_rel != "" { host_path_join(lock_root, tx.staged_lock_rel) } else { "" }
     let m_text = driver_tool_read(manifest_path) catch error {
         return Err("interrupted transaction in `" + tx_path + "`: cannot read manifest: " + error)
     }
@@ -1584,7 +1619,7 @@ fn pkg_recover_pending_tx(lock_root: String, allow_write: bool) -> Result[void, 
                 (tx.rollback_lock_id == "" && tx.lock_after_id != "" && l_id != tx.lock_after_id))))) ||
         (!tx.lock_existed && !l_exists)
     if m_text == tx.staged_manifest && lock_matches_after {
-        pkg_cleanup_staged_lock(staged_lock_path, tx.lock_after_id, tx.staged_lock)
+        pkg_cleanup_staged_lock(staged_lock_path, tx.lock_after_id, tx.staged_lock)?
         if driver_tool_sync_parent(manifest_path) != 0 || driver_tool_sync_parent(lock_path) != 0 {
             return Err("interrupted transaction in `" + tx_path + "`: directory sync failed while finalizing recovery; journal retained")
         }
@@ -1595,7 +1630,7 @@ fn pkg_recover_pending_tx(lock_root: String, allow_write: bool) -> Result[void, 
         return Ok(void)
     }
     if m_text == tx.original_manifest && m_id == tx.manifest_before_id && lock_matches_before {
-        pkg_cleanup_staged_lock(staged_lock_path, tx.lock_after_id, tx.staged_lock)
+        pkg_cleanup_staged_lock(staged_lock_path, tx.lock_after_id, tx.staged_lock)?
         if driver_tool_sync_parent(manifest_path) != 0 || driver_tool_sync_parent(lock_path) != 0 {
             return Err("interrupted transaction in `" + tx_path + "`: directory sync failed while clearing journal; journal retained")
         }
@@ -1624,7 +1659,7 @@ fn pkg_recover_pending_tx(lock_root: String, allow_write: bool) -> Result[void, 
             tx.rollback_lock_id = driver_tool_snapshot_identity(l_snap)
             tx_text = pkg_tx_update_journal(tx_path, tx_snap, tx_text, tx)?
         }
-        pkg_cleanup_staged_lock(staged_lock_path, tx.lock_after_id, tx.staged_lock)
+        pkg_cleanup_staged_lock(staged_lock_path, tx.lock_after_id, tx.staged_lock)?
         if driver_tool_sync_parent(manifest_path) != 0 || driver_tool_sync_parent(lock_path) != 0 {
             return Err("interrupted transaction in `" + tx_path + "`: directory sync failed after lockfile recovery; journal retained")
         }
@@ -1658,7 +1693,6 @@ fn pkg_publish_transaction(lock_root: String, manifest_path: String, manifest_sn
     }
     let lock_before_id = if existing_lock_exists { driver_tool_snapshot_identity(lock_snap) } else { "" }
     let tx_path = pkg_tx_journal_path(lock_root)
-    let staged_lock_path = pkg_staged_lock_path(lock_root)
     let mut tx = PkgTxJournal {
         owner_root: lock_root,
         manifest_rel: manifest_rel,
@@ -1671,6 +1705,7 @@ fn pkg_publish_transaction(lock_root: String, manifest_path: String, manifest_sn
         lock_before_id: lock_before_id,
         lock_after_id: if write_lock { "" } else { lock_before_id },
         rollback_lock_id: "",
+        staged_lock_rel: "",
         original_lock: existing_lock_text,
         staged_lock: if write_lock { next_lock_text } else { existing_lock_text },
     }
@@ -1689,18 +1724,35 @@ fn pkg_publish_transaction(lock_root: String, manifest_path: String, manifest_sn
     }
     let mut staged_lock_snap: usize = 0
     defer { if staged_lock_snap != 0 { driver_tool_snapshot_drop(staged_lock_snap) } }
+    let mut staged_lock_rel = ""
+    let mut staged_lock_path = ""
     let mut keep_journal = false
     if write_lock {
-        // Pre-stage lockfile inode and persist its exact (dev, ino) in journal BEFORE publishing.
-        let staged_res = driver_tool_create_checked(staged_lock_path, next_lock_text)
-        staged_lock_snap = staged_res.snapshot
-        if staged_res.status != 0 {
-            let mut diag = if staged_res.status == PKG_FS_UNSUPPORTED {
+        // Pre-stage lockfile under a unique per-tx name and persist its path + (dev, ino) BEFORE publishing.
+        let mut staged_status: i32 = 9
+        let mut attempt: i64 = 0
+        while attempt < 16 {
+            let cand_rel = pkg_unique_staged_lock_rel(tx_snap, attempt)
+            let cand_path = host_path_join(lock_root, cand_rel)
+            let staged_res = driver_tool_create_checked(cand_path, next_lock_text)
+            staged_status = staged_res.status
+            staged_lock_snap = staged_res.snapshot
+            staged_lock_rel = cand_rel
+            staged_lock_path = cand_path
+            if staged_status != 9 { break }
+            if staged_lock_snap != 0 {
+                driver_tool_snapshot_drop(staged_lock_snap)
+                staged_lock_snap = 0
+            }
+            attempt += 1
+        }
+        if staged_status != 0 {
+            let mut diag = if staged_status == PKG_FS_UNSUPPORTED {
                 "kova add transactional publication is not yet supported on this platform (exclusive file creation unavailable)"
             } else {
-                "failed to stage kova.lock (status " + f"{staged_res.status}" + ")"
+                "failed to stage kova.lock (status " + f"{staged_status}" + ")"
             }
-            if staged_res.status < 0 && staged_lock_snap != 0 {
+            if staged_status < 0 && staged_lock_snap != 0 {
                 let rm_st = driver_tool_remove_checked_report(staged_lock_path, staged_lock_snap, next_lock_text)
                 if rm_st.status != 0 {
                     keep_journal = true
@@ -1713,6 +1765,7 @@ fn pkg_publish_transaction(lock_root: String, manifest_path: String, manifest_sn
             }
             return Err(diag)
         }
+        tx.staged_lock_rel = staged_lock_rel
         tx.lock_after_id = driver_tool_snapshot_identity(staged_lock_snap)
         tx.phase = "lock_staged"
         tx_text = pkg_tx_update_journal(tx_path, tx_snap, tx_text, tx) catch error {
@@ -1741,10 +1794,12 @@ fn pkg_publish_transaction(lock_root: String, manifest_path: String, manifest_sn
             }
             if prc < 0 {
                 tx.phase = "rolling_back"
-                tx_text = pkg_tx_update_journal(tx_path, tx_snap, tx_text, tx) catch jerr {
-                    keep_journal = true
-                    diag = diag + "; " + jerr
-                    tx_text
+                let rb_jres = pkg_tx_update_journal(tx_path, tx_snap, tx_text, tx)
+                match rb_jres {
+                    Ok(next_tx) => { tx_text = next_tx }
+                    Err(jerr) => {
+                        return Err(diag + "; " + jerr + "; rollback aborted to preserve journal state at " + tx_path)
+                    }
                 }
                 if existing_lock_exists {
                     let lrb = driver_tool_replace(lock_path, lock_snap, next_lock_text, existing_lock_text)
@@ -1767,7 +1822,11 @@ fn pkg_publish_transaction(lock_root: String, manifest_path: String, manifest_sn
                     }
                 }
             }
-            pkg_cleanup_staged_lock(staged_lock_path, tx.lock_after_id, next_lock_text)
+            let cl_res = pkg_cleanup_staged_lock(staged_lock_path, tx.lock_after_id, next_lock_text)
+            if let Err(cerr) = cl_res {
+                keep_journal = true
+                diag = diag + "; " + cerr
+            }
             if !keep_journal {
                 let rm_tx = driver_tool_remove_checked_report(tx_path, tx_snap, tx_text)
                 if rm_tx.status != 0 { diag = diag + "; " + pkg_tx_remove_diag("journal retained", tx_path, rm_tx.status, rm_tx.quarantine) }
@@ -1783,10 +1842,12 @@ fn pkg_publish_transaction(lock_root: String, manifest_path: String, manifest_sn
             Err(error) => {
                 let mut diag = error
                 tx.phase = "rolling_back"
-                tx_text = pkg_tx_update_journal(tx_path, tx_snap, tx_text, tx) catch jerr {
-                    keep_journal = true
-                    diag = diag + "; " + jerr
-                    tx_text
+                let rb_jres = pkg_tx_update_journal(tx_path, tx_snap, tx_text, tx)
+                match rb_jres {
+                    Ok(next_tx) => { tx_text = next_tx }
+                    Err(jerr) => {
+                        return Err(diag + "; " + jerr + "; rollback aborted to preserve journal state at " + tx_path)
+                    }
                 }
                 if existing_lock_exists {
                     let lrb = driver_tool_replace(lock_path, lock_snap, next_lock_text, existing_lock_text)
@@ -1825,10 +1886,12 @@ fn pkg_publish_transaction(lock_root: String, manifest_path: String, manifest_sn
                 "concurrent edit detected on mod.kova (status " + f"{mrc}" + "); changes aborted"
             }
             tx.phase = "rolling_back"
-            tx_text = pkg_tx_update_journal(tx_path, tx_snap, tx_text, tx) catch jerr {
-                keep_journal = true
-                diag = diag + "; " + jerr
-                tx_text
+            let rb_jres = pkg_tx_update_journal(tx_path, tx_snap, tx_text, tx)
+            match rb_jres {
+                Ok(next_tx) => { tx_text = next_tx }
+                Err(jerr) => {
+                    return Err(diag + "; " + jerr + "; rollback aborted to preserve journal state at " + tx_path)
+                }
             }
             if mrc < 0 {
                 let mrb = driver_tool_replace(manifest_path, manifest_snap, updated, original)

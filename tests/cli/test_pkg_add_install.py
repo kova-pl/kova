@@ -754,6 +754,7 @@ def test_r2_tx_journal_recovery_and_frozen_guard(tmp_path: Path):
         lock_existed: bool = False,
         l_before_id: str = "",
         rb_lock_id: str = "",
+        staged_lock_rel: str = "",
         orig_lock: str = "",
     ) -> str:
         existed_lit = "true" if lock_existed else "false"
@@ -769,6 +770,7 @@ def test_r2_tx_journal_recovery_and_frozen_guard(tmp_path: Path):
             f", lock_before_id: {_q(l_before_id)}"
             f", lock_after_id: {_q(l_after_id)}"
             f", rollback_lock_id: {_q(rb_lock_id)}"
+            f", staged_lock_rel: {_q(staged_lock_rel)}"
             f", original_lock: {_q(orig_lock)}"
             f", staged_lock: {_q(staged_lock)} }}\n"
         )
@@ -897,6 +899,51 @@ def test_r2_tx_journal_recovery_and_frozen_guard(tmp_path: Path):
     assert lock_path.read_text(encoding="utf-8") == resolved_lock_text
     assert lock_path.stat().st_ino == l_same_ino
     assert mod_path.read_text(encoding="utf-8") == staged_mod_comment
+
+    # R6 #2: An orphan .kova-lock.staged file from a prior crash must NOT block subsequent `kova add`.
+    orphan_staged = app / ".kova-lock.staged"
+    orphan_staged.write_text("orphan staged contents\n", encoding="utf-8")
+    extra_r6 = tmp_path / "extra_r6"
+    extra_r6.mkdir()
+    (extra_r6 / "mod.kova").write_text('Mod { name: "extra_r6", version: "0.1.0" }\n', encoding="utf-8")
+    (extra_r6 / "extra_r6.kova").write_text("package extra_r6\npub fn r() -> i64 { return 6 }\n", encoding="utf-8")
+    res_orphan = _run_kova(app, "add", "--path", "../extra_r6", "--json")
+    assert res_orphan.returncode == 0, res_orphan.stdout + res_orphan.stderr
+    assert orphan_staged.read_text(encoding="utf-8") == "orphan staged contents\n"
+    assert not tx_path.exists()
+    orphan_staged.unlink()
+
+    # R6 #2b: Reject invalid staged_lock_rel path traversal in transaction journal.
+    m_id3 = _file_identity(mod_path)
+    tx_path.write_text(_make_journal(app, m_id3, "", staged_lock_rel="../escape"), encoding="utf-8")
+    res_bad_srel = _run_kova(app, "install")
+    assert res_bad_srel.returncode != 0
+    assert "staged_lock_rel" in (res_bad_srel.stdout + res_bad_srel.stderr).lower()
+    tx_path.unlink()
+
+    # R6 #4: Staged lockfile cleanup in recovery removes matching per-tx staged file and keeps unmatched file.
+    r6_mod = mod_path.read_text(encoding="utf-8")
+    r6_lock = lock_path.read_text(encoding="utf-8")
+    m_id4 = _file_identity(mod_path)
+    l_id4 = _file_identity(lock_path)
+    tx_staged_name = ".kova-lock.staged.test-cleanup-0"
+    tx_staged_path = app / tx_staged_name
+    tx_staged_path.write_text(r6_lock, encoding="utf-8")
+    s_id4 = _file_identity(tx_staged_path)
+    tx_path.write_text(
+        _make_journal(
+            app, m_id4, s_id4, phase="prepared",
+            lock_existed=True, l_before_id=l_id4, staged_lock_rel=tx_staged_name, orig_lock=r6_lock,
+        )
+        .replace(f"original_manifest: {_q(orig_mod)}", f"original_manifest: {_q(r6_mod)}")
+        .replace(f"staged_manifest: {_q(staged_mod)}", f"staged_manifest: {_q(r6_mod)}")
+        .replace(f"staged_lock: {_q(staged_lock)}", f"staged_lock: {_q(r6_lock)}"),
+        encoding="utf-8",
+    )
+    res_cl = _run_kova(app, "install")
+    assert res_cl.returncode == 0, res_cl.stdout + res_cl.stderr
+    assert not tx_staged_path.exists()
+    assert not tx_path.exists()
 
 
 def test_r3_existing_ws_lock_member_edit_and_nested_manifest_staged_hash(tmp_path: Path):

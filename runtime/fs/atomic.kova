@@ -539,7 +539,11 @@ pub fn publish_staged(fs: usize, stage_path: PathView, target_path: PathView,
         if live.kind != 1 || live.device != staged.state.device || live.inode != staged.state.inode {
             return -BUSY
         }
-        let _ = unsafe { keel_pal_fs_unlink(-1, tgt.parent, st.leaf, false) }
+        let s_live = info(tgt.parent, st.leaf)
+        if s_live.kind == 1 && s_live.device == staged.state.device && s_live.inode == staged.state.inode {
+            let unlinked = unsafe { keel_pal_fs_unlink(-1, tgt.parent, st.leaf, false) }
+            if unlinked != OK { return -unlinked }
+        }
         let synced = sync_parent_dir_fd(tgt.parent)
         if synced != OK { return -synced }
         return OK
@@ -554,8 +558,23 @@ pub fn publish_staged(fs: usize, stage_path: PathView, target_path: PathView,
     if live.kind != 1 || live.device != staged.state.device || live.inode != staged.state.inode {
         return -BUSY
     }
+    // Verify the displaced entry matches the expected target snapshot and bytes before unlinking.
+    let displaced_status = entry_status(st, st.leaf, expected.state, expected_before, true)
+    if displaced_status != OK {
+        let swapped_back = unsafe { keel_pal_fs_exchange(tgt.parent, st.leaf, tgt.leaf) }
+        if swapped_back == OK { return BUSY }
+        return -BUSY
+    }
     store[CheckedSnapshot](target_snap, CheckedSnapshot { state: live, pending_stat: false })
-    let _ = unsafe { keel_pal_fs_unlink(-1, tgt.parent, st.leaf, false) }
+    let dfd = regular(st.root, st.parent, st.relative, st.leaf, st.leaf, READ)
+    if dfd < 0 { return -BUSY }
+    defer close_fd(dfd)
+    let displaced = info(dfd, 0)
+    if displaced.kind != 1 || !version(displaced, expected.state) {
+        return -BUSY
+    }
+    let unlinked = unsafe { keel_pal_fs_unlink(dfd, tgt.parent, st.leaf, false) }
+    if unlinked != OK { return -unlinked }
     let synced = sync_parent_dir_fd(tgt.parent)
     if synced != OK { return -synced }
     return OK
