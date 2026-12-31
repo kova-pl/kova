@@ -196,6 +196,57 @@ int32_t keel_rt_hotpatch_object_uds(const char *object_path, const char *uds_soc
                                     uint64_t *out_entry_addr, uint64_t *out_epoch, char *err_buf,
                                     size_t err_cap);
 
+#if defined(_WIN32)
+enum keel_hp_win_reloc_kind {
+    KEEL_HP_WIN_RELOC_IMAGE_REL32 = 1,
+    KEEL_HP_WIN_RELOC_REL32 = 2,
+    KEEL_HP_WIN_RELOC_ABS64 = 3
+};
+
+#define KEEL_HP_WIN_RELOC_TARGET_IMAGE 1u
+
+typedef struct keel_hp_win_reloc {
+    uint32_t patch_offset;
+    uint32_t kind;
+    uint32_t flags;
+    uint32_t reserved;
+    uint64_t target;
+    int64_t addend;
+} keel_hp_win_reloc_t;
+
+typedef struct keel_hp_win_unwind {
+    uint32_t pdata_offset;
+    uint32_t entry_count;
+    uint32_t xdata_offset;
+    uint32_t xdata_bytes;
+} keel_hp_win_unwind_t;
+
+typedef struct keel_hp_win_commit {
+    uint64_t transaction;
+    const void *image;
+    size_t total_bytes;
+    const keel_hp_seg_desc_t *segs;
+    uint32_t num_segs;
+    uint32_t num_pairs;
+    const keel_hp_pair_t *pairs;
+    const keel_hp_win_reloc_t *relocs;
+    uint32_t num_relocs;
+    uint32_t pad;
+    keel_hp_win_unwind_t unwind;
+} keel_hp_win_commit_t;
+
+/* Strict W^X Windows slab commit:
+ * VirtualAlloc(PAGE_READWRITE) -> copy/relocate/validate -> VirtualProtect(RX/RO)
+ * -> FlushInstructionCache -> RtlAddFunctionTable (x64, if entry_count > 0)
+ * -> atomic publication. Fails closed and rolls back on any error. */
+int keel_hp_win_commit_slab(keel_dev_ctx_t *ctx, const keel_hp_win_commit_t *req,
+                            uint32_t *out_slab_id, uint64_t *out_epoch, void **out_base);
+
+/* Reverse publication for slab_id and reclaim once refcounts/readers quiesce.
+ * Returns 1 if reclaimed immediately, 0 if deferred, -1 if slab not found. */
+int keel_hp_win_retire_slab(keel_dev_ctx_t *ctx, uint32_t slab_id);
+#endif
+
 #ifdef __cplusplus
 }
 #endif
