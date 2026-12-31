@@ -1,0 +1,395 @@
+package std.obs.sinks.otlp_transport
+
+import std.collections.{Vec}
+import std.net.{TcpStream}
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.fmt.{fmt_i64}
+import std.task.{TaskMgr, timeout_until}
+import std.time.{Deadline}
+import std.json.{JsonCursor, JsonDecodeErr}
+import std.text.{byte_len, byte_at, byte_slice, starts_with, find_byte_offset, to_lower, trim_ascii}
+import std.task.{monotonic_now_ns}
+
+pub struct OtlpTransportConfig {
+    pub endpoint: String,
+    pub queue_batches: u32,
+    pub queue_bytes: u64,
+    pub batch_records: u32,
+    pub batch_bytes: u32,
+    pub max_inflight: u32,
+    pub connect_timeout_ms: u32,
+    pub request_timeout_ms: u32,
+    pub retry_limit: u32,
+    pub retry_ttl_ms: u32,
+}
+
+pub struct OtlpTransportStats {
+    pub queued_bytes: u64,
+    pub outstanding_records: u64,
+    pub delivered_records: u64,
+    pub refused_records: u64,
+    pub failed_records: u64,
+    pub retries: u64,
+    pub clock_conversion_loss: u64,
+    pub circuit_open: bool,
+}
+
+impl OtlpTransportConfig {
+    pub fn defaults(endpoint: String) -> OtlpTransportConfig {
+        return OtlpTransportConfig { endpoint: endpoint, queue_batches: 32, queue_bytes: 8388608,
+            batch_records: 512, batch_bytes: 262144, max_inflight: 2, connect_timeout_ms: 500,
+            request_timeout_ms: 2000, retry_limit: 3, retry_ttl_ms: 10000 }
+    }
+}
+
+pub fn transport_ms() -> u64 {
+    return builtin.lossy_to[u64](monotonic_now_ns()) / 1000000
+}
+
+pub struct Delivery {
+    id: u64,
+    path: String,
+    body: String,
+    count: u64,
+    attempts: u32,
+    due: u64,
+    expires: u64,
+    busy: bool,
+    cancelled: bool,
+    config: OtlpTransportConfig,
+}
+
+fn decimal(s: String) -> Option[u64] {
+    if byte_len(s) == 0 || byte_len(s) > 20 { return None }
+    let mut n: u64 = 0
+    for i in 0..byte_len(s) {
+        let c = byte_at(s,i)
+        if c < 48 || c > 57 { return None }
+        let digit = builtin.lossy_to[u64](c-48)
+        if n > (0xffffffffffffffff - digit)/10 { return None }
+        n = n*10 + digit
+    }
+    return Some(n)
+}
+
+fn retry_after(headers: String) -> u64 {
+    let mut start = 0
+    let n = byte_len(headers)
+    for i in 0..(n+1) {
+        if i == n || byte_at(headers,i) == 10 {
+            if i-start >= 12 && to_lower(byte_slice(headers,start,start+12)) == "retry-after:" {
+                let seconds = decimal(trim_ascii(byte_slice(headers,start+12,i))) ?? 0
+                if seconds > 30 { return 30000 }
+                return seconds * 1000
+            }
+            start = i+1
+        }
+    }
+    return 0
+}
+
+// std.http imports the observation facade. Keep this dependency one-way:
+// the built-in collector connection speaks HTTP/1.0 with Connection: close.
+// Refuse unsupported framing instead of interpreting it as success.
+pub fn http_result(wire: String) -> (i64,String,u64) {
+    let Some(split) = find_byte_offset(wire,"\r\n\r\n",0) else { return (0,"",0) }
+    if split > 16384 || split < 12 || (!starts_with(wire,"HTTP/1.0 ") && !starts_with(wire,"HTTP/1.1 ")) {
+        return (0,"",0)
+    }
+    let Some(code) = decimal(byte_slice(wire,9,12)) else { return (0,"",0) }
+    if code < 100 || code > 599 || (split > 12 && byte_at(wire,12) != 32) { return (0,"",0) }
+    let head = byte_slice(wire,0,split)
+    let body = byte_slice(wire,split+4,byte_len(wire))
+    let status = builtin.lossy_to[i64](code)
+    let after = retry_after(head)
+    let mut offset = 0
+    let mut length = false
+    while let Some(line) = find_byte_offset(head,"\r\n",offset) {
+        offset = line+2
+        let end = find_byte_offset(head,"\r\n",offset) ?? split
+        let header = to_lower(byte_slice(head,offset,end))
+        if starts_with(header,"transfer-encoding:") { return (status,"!",after) }
+        if starts_with(header,"content-length:") {
+            let n = decimal(trim_ascii(byte_slice(header,15,byte_len(header)))) ?? 0xffffffffffffffff
+            if length || n != builtin.lossy_to[u64](byte_len(body)) { return (status,"!",after) }
+            length = true
+        }
+    }
+    return (status,body,after)
+}
+
+// The timeout scope also owns a late successful connect if cancellation wins.
+@unique
+struct Connection { socket: TcpStream }
+
+impl Drop for Connection {
+    fn drop(move self) { let mut socket = self.socket; socket.close() }
+}
+
+fn exchange(socket: TcpStream, request: String) -> (i64,String,u64) {
+    let written = socket.send(request) catch { return (0,"",0) }
+    if written != byte_len(request) { return (0,"",0) }
+    let mut bytes = Bytes.new()
+    defer bytes.drop()
+    while bytes.len() <= 81924 {
+        let chunk = socket.recv_bytes(ByteSize.new(4096)) catch { return (0,"",0) }
+        defer chunk.drop()
+        if chunk.len() == 0 {
+            let wire = bytes.to_str() catch { return (0,"",0) }
+            return http_result(wire)
+        }
+        bytes.append_slice(chunk.as_slice()) catch { return (0,"",0) }
+    }
+    return (0,"",0)
+}
+
+impl Delivery {
+    /// Run on a task with a bounded manager. No detached timeout threads.
+    pub fn send(self, mgr: TaskMgr) -> (i64,String,u64) {
+        return self.send_until(mgr,0xffffffffffffffff)
+    }
+
+    pub fn send_until(self, mgr: TaskMgr, deadline_ns: u64) -> (i64,String,u64) {
+        let cfg = self.config
+        let now = transport_ms()
+        let mut ms = self.expires.saturating_sub(now)
+        let request_ms = builtin.to[u64](cfg.request_timeout_ms)
+        if ms > request_ms { ms = request_ms }
+        let remaining = (deadline_ns/1000000).saturating_sub(now)
+        if ms > remaining { ms = remaining }
+        if ms == 0 { return (0,"",0) }
+        if !starts_with(cfg.endpoint,"http://") || byte_len(cfg.endpoint) > 512 { return (400,"",0) }
+        let authority = byte_slice(cfg.endpoint,7,byte_len(cfg.endpoint))
+        let split = find_byte_offset(authority,":",0) ?? byte_len(authority)
+        if split == 0 { return (400,"",0) }
+        let host = byte_slice(authority,0,split)
+        for i in 0..split {
+            let b = byte_at(host,i)
+            if !(b == 45 || b == 46 || (b >= 48 && b <= 57) || (b >= 65 && b <= 90) ||
+                (b >= 97 && b <= 122)) { return (400,"",0) }
+        }
+        let mut port: u64 = 80
+        if split < byte_len(authority) {
+            port = decimal(byte_slice(authority,split+1,byte_len(authority))) ?? 0
+        }
+        if port == 0 || port > 65535 { return (400,"",0) }
+        let request = "POST " + self.path + " HTTP/1.0\r\nHost: " + authority +
+            "\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " +
+            fmt_i64(byte_len(self.body)) + "\r\n\r\n" + self.body
+        let request_by = now.saturating_add(ms)
+        let connect_ms = builtin.to[u64](cfg.connect_timeout_ms)
+        let connect_by = now.saturating_add(if connect_ms < ms { connect_ms } else { ms })
+        if transport_ms() >= connect_by { return (0,"",0) }
+        let connect_deadline = Deadline.at_ns(builtin.lossy_to[i64](connect_by)*1000000)
+        let connected = timeout_until(mgr,connect_deadline,|| -> Option[Connection] {
+            let stream = TcpStream.connect(host,builtin.truncate[u16](port)) catch { return None }
+            return Some(Connection { socket: stream })
+        }) catch { return (0,"",0) }
+        let Some(move conn) = connected else { return (0,"",0) }
+        defer conn.drop()
+        let socket = conn.socket
+        let request_deadline = Deadline.at_ns(builtin.lossy_to[i64](request_by)*1000000)
+        return timeout_until(mgr,request_deadline,|| {
+            return exchange(socket,request)
+        }) catch { (0,"",0) }
+    }
+}
+
+// Accept protobuf JSON's quoted int64 and JSON integers. Invalid, duplicate
+// or impossible counts are unresolved delivery, never confirmed rejection.
+fn rejected(body: String, path: String) -> Result[Option[u64],JsonDecodeErr] {
+    if body == "" { return Ok(Some(0)) }
+    if byte_len(body) > 65536 { return Ok(None) }
+    let field = if path == "/v1/logs" { "rejectedLogRecords" }
+        else if path == "/v1/traces" { "rejectedSpans" } else { "rejectedDataPoints" }
+    let c = JsonCursor.new(body)
+    c.expect_object_start()?
+    let mut partial = false
+    let mut found = false
+    let mut count: u64 = 0
+    while let Some(key) = c.next_object_key()? {
+        if key != "partialSuccess" { c.skip_value()?; continue }
+        if partial { return Ok(None) }
+        partial = true
+        c.expect_object_start()?
+        while let Some(k) = c.next_object_key()? {
+            if k == field {
+                if found { return Ok(None) }
+                found = true
+                c.skip_ws()
+                if c.peek_byte() == 34 {
+                    let Some(n) = decimal(c.read_string()?) else { return Ok(None) }
+                    count = n
+                } else { count = c.read_u64()? }
+            } else if k == "rejectedSpans" || k == "rejectedLogRecords" || k == "rejectedDataPoints" {
+                return Ok(None)
+            } else { c.skip_value()? }
+        }
+    }
+    c.expect_eof()?
+    return Ok(Some(count))
+}
+
+@unique
+pub struct OtlpTransport {
+    config: OtlpTransportConfig,
+    pending: Vec[Delivery],
+    stats: OtlpTransportStats,
+    next: u64,
+    inflight: u32,
+    failures: u32,
+    reopen: u64,
+    capture: bool,
+}
+
+impl OtlpTransport {
+    pub fn new(config: OtlpTransportConfig) -> OtlpTransport {
+        return OtlpTransport { config: config, pending: Vec[Delivery].new(), next: 0,
+            inflight: 0, failures: 0, reopen: 0, capture: false,
+            stats: OtlpTransportStats { queued_bytes: 0, outstanding_records: 0, delivered_records: 0, refused_records: 0,
+                failed_records: 0, retries: 0, clock_conversion_loss: 0, circuit_open: false } }
+    }
+
+    pub fn test_capture(limit: u32, bytes: u64) -> OtlpTransport {
+        let mut config = OtlpTransportConfig.defaults("")
+        config.queue_batches = limit
+        config.queue_bytes = bytes
+        let mut t = OtlpTransport.new(config)
+        t.capture = true
+        return move t
+    }
+
+    pub fn request_budget_ns(self) -> u64 {
+        return builtin.to[u64](self.config.request_timeout_ms)*1000000
+    }
+
+    pub fn batch_limits(self) -> (u64,i64) {
+        return (builtin.to[u64](self.config.batch_records),builtin.to[i64](self.config.batch_bytes))
+    }
+
+    pub fn capturing(self) -> bool { return self.capture }
+    pub fn stats(self) -> OtlpTransportStats { return self.stats }
+    pub fn len(self) -> i64 { return self.pending.len() }
+    pub fn captured(self, i: i64) -> String {
+        if !self.capture || i < 0 || i >= self.len() { return "" }
+        return self.pending.as_slice()[i].body
+    }
+
+    pub fn enqueue(mut self, path: String, body: String, records: u64, now: u64) -> bool {
+        let size = builtin.lossy_to[u64](byte_len(body))
+        let cfg = self.config
+        if self.len() >= builtin.to[i64](cfg.queue_batches) || size > cfg.queue_bytes-self.stats.queued_bytes ||
+            (!self.capture && ((path != "/v1/traces" && path != "/v1/logs" && path != "/v1/metrics") ||
+                size > builtin.to[u64](cfg.batch_bytes) || records > builtin.to[u64](cfg.batch_records) ||
+                cfg.max_inflight == 0 || cfg.endpoint == "")) {
+            self.stats.refused_records += records
+            return false
+        }
+        self.next += 1
+        self.pending.push(Delivery { id: self.next, path: path, body: body, count: records, attempts: 0,
+            due: now, expires: now.saturating_add(builtin.to[u64](cfg.retry_ttl_ms)), busy: false, cancelled: false, config: cfg })
+        self.stats.queued_bytes += size
+        if !self.capture { self.stats.outstanding_records += records }
+        return true
+    }
+
+    fn retire(mut self, i: i64) {
+        let item = self.pending.as_slice()[i]
+        if !self.capture && !item.cancelled { self.stats.outstanding_records -= item.count }
+        self.stats.queued_bytes -= builtin.lossy_to[u64](byte_len(item.body))
+        let _ = self.pending.remove(i)
+    }
+
+    pub fn cancel(mut self) {
+        // Busy entries own real sockets outside the lock. Keep their ids,
+        // byte budget and reservations until the corresponding completion.
+        let mut i = self.len()
+        while i > 0 {
+            i -= 1
+            let mut item = self.pending.as_slice()[i]
+            if item.cancelled { continue }
+            self.stats.failed_records += item.count
+            if item.busy {
+                self.stats.outstanding_records -= item.count
+                item.cancelled = true
+                let _ = self.pending.set(i,item)
+            } else { self.retire(i) }
+        }
+    }
+
+    pub fn ready(mut self, now: u64) -> Option[Delivery] {
+        if self.capture || self.inflight >= self.config.max_inflight { return None }
+        let mut i = 0
+        while i < self.len() {
+            let mut item = self.pending.as_slice()[i]
+            if !item.busy && now >= item.expires {
+                self.stats.failed_records += item.count
+                self.retire(i)
+                continue
+            }
+            if !item.busy && now >= item.due && now >= self.reopen && (!self.stats.circuit_open || self.inflight == 0) {
+                item.busy = true
+                let _ = self.pending.set(i,item)
+                self.inflight += 1
+                return Some(item)
+            }
+            i += 1
+        }
+        return None
+    }
+
+    pub fn complete(mut self, sent: Delivery, status: i64, body: String, after_ms: u64, now: u64) {
+        for i in 0..self.len() {
+            let mut item = self.pending.as_slice()[i]
+            if item.id != sent.id || !item.busy || item.attempts != sent.attempts { continue }
+            self.inflight -= 1
+            if item.cancelled { self.retire(i); return }
+            let transient = status == 0 || status == 429 || status == 502 || status == 503 || status == 504
+            if transient {
+                self.failures += 1
+                if self.failures >= 5 {
+                    self.stats.circuit_open = true
+                    self.reopen = now.saturating_add(30000)
+                }
+                let base: u64 = if item.attempts == 0 { 100 } else if item.attempts == 1 { 400 } else { 1600 }
+                let mut delay = base + (item.id ^ now) % (base/10+1)
+                if after_ms > delay { delay = after_ms }
+                item.due = now.saturating_add(delay)
+                if item.attempts < self.config.retry_limit && item.due < item.expires {
+                    item.attempts += 1
+                    item.busy = false
+                    let _ = self.pending.set(i,item)
+                    self.stats.retries += 1
+                    return
+                }
+                self.stats.failed_records += item.count
+            } else {
+                self.failures = 0
+                self.stats.circuit_open = false
+                self.reopen = 0
+                if status >= 200 && status < 300 {
+                    let result = rejected(body,item.path) catch { None }
+                    if let Some(n) = result {
+                        if n <= item.count {
+                            self.stats.refused_records += n
+                            self.stats.delivered_records += item.count-n
+                            self.retire(i)
+                            return
+                        }
+                    }
+                    self.stats.failed_records += item.count
+                } else { self.stats.refused_records += item.count }
+            }
+            self.retire(i)
+            return
+        }
+    }
+}
+
+impl Drop for OtlpTransport {
+    fn drop(move self) {
+        let OtlpTransport { pending: move q, .. } = move self
+        q.drop()
+    }
+}

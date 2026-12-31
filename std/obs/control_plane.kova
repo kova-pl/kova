@@ -9,6 +9,8 @@
 @experimental(reason: "Observation and tracing interfaces may change")
 package std.obs.control_plane
 
+import std.obs.tail_retention.{TailRetention, TailPolicy, TailTrigger}
+import std.obs.projected_event.{ProjectedEvent}
 import std.collections.{Vec}
 import std.obs.causal_graph.{ObsEventKind}
 
@@ -386,6 +388,7 @@ fn evaluate_rule_slot(
 /// Hot-configurable 3-axis control plane governing built-in hooks, premises, and probes.
 @unique
 pub struct ObsControlPlane {
+    pub tail: TailRetention,
     global_killed: bool,
     global_kill_epoch: u64,
     config_epoch: u64,
@@ -395,6 +398,24 @@ pub struct ObsControlPlane {
 }
 
 impl ObsControlPlane {
+    pub fn tail_pressure_window(mut self, utilization_bps: u32) {
+        self.tail.pressure(self.pressure.max_pressure_bps(),utilization_bps)
+    }
+
+    fn tail_enabled(self, site: u32) -> bool {
+        return !self.global_killed && self.config_snapshot(site).sampling_rate_ppm != 0
+    }
+
+    pub fn retain(mut self, event: ProjectedEvent) {
+        let enabled = self.tail_enabled(event.site_id)
+        self.tail.observe(event,enabled)
+    }
+
+    pub fn trigger_tail(mut self, trigger: TailTrigger) -> bool {
+        let enabled = self.tail_enabled(trigger.operation_id)
+        return self.tail.trigger(trigger,enabled)
+    }
+
     pub fn new() -> ObsControlPlane {
         return ObsControlPlane.with_defaults(
             CompileGate.On,
@@ -409,6 +430,7 @@ impl ObsControlPlane {
         action: TriggerAction,
     ) -> ObsControlPlane {
         return ObsControlPlane {
+            tail: TailRetention.new(TailPolicy.defaults()),
             global_killed: false,
             global_kill_epoch: 0,
             config_epoch: 1,
@@ -716,7 +738,8 @@ impl ObsControlPlane {
 
 impl Drop for ObsControlPlane {
     fn drop(move self) -> void {
-        let ObsControlPlane { rules: move rules, .. } = move self
+        let ObsControlPlane { rules: move rules, tail: move tail, .. } = move self
+        tail.drop()
         rules.drop()
     }
 }
