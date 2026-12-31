@@ -1,7 +1,9 @@
+#define _GNU_SOURCE
+#define _DARWIN_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include "kpgo_internal.h"
 #include <signal.h>
-#include <sys/mman.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <time.h>
 #include <pthread.h>
@@ -16,17 +18,28 @@ static void request(int signo) {
     kpgo_request_checkpoint();
 }
 
-// Read the shared file through a separate mapping so the observer stays
-// valid even if shutdown wins the race and unmaps its own view.
-static void *interrupt_publication(void *arg) {
-    const kpgo_header *h = arg;
-    while (atomic_load(&h->state) == KPGO_ACTIVE) {}
-    uint64_t prefix = atomic_load(&h->sequence);
-    while (atomic_load(&h->sequence) == prefix) {
-        if (atomic_load(&h->state) != KPGO_FINALIZING) break;
-    }
+// Interpose only in this fixture. The production rooted writer prepares
+// the actual replacement. Save its bytes, then stop on the chosen side of
+// the libc operation without a timer or scheduler race.
+int renameat(int source, const char *from, int parent, const char *to) {
+    int (*replace)(int, const char *, int, const char *) = dlsym(RTLD_NEXT, "renameat");
+    assert(replace);
+    const char *mode = getenv("KPGO_TEST");
+    if (strcmp(to, "profile.kpgo") || !mode || strncmp(mode, "publish_", 8))
+        return replace(source, from, parent, to);
+    int fd = openat(source, from, O_RDONLY);
+    assert(fd >= 0);
+    FILE *expected = fopen("replacement.kpgo", "wb");
+    assert(expected);
+    char buf[4096];
+    ssize_t n;
+    while ((n = read(fd, buf, sizeof buf)) > 0)
+        assert(fwrite(buf, 1, (size_t)n, expected) == (size_t)n);
+    assert(n == 0 && !fclose(expected) && !close(fd));
+    if (!strcmp(mode, "publish_before")) kill(getpid(), SIGKILL);
+    assert(!replace(source, from, parent, to));
     kill(getpid(), SIGKILL);
-    return NULL;
+    abort();
 }
 
 static void *extra_worker(void *arg) {
@@ -131,6 +144,10 @@ int32_t train_fixture(void) {
         kpgo_increment(t, 0);
         return 0;
     }
+    if (!strncmp(mode, "publish_", 8)) {
+        kpgo_increment(t, 0);
+        return 0;
+    }
     if (!strcmp(mode, "normal") || !strcmp(mode, "large")) return 0;
     struct sigaction sa = {0};
     sa.sa_handler = request;
@@ -143,18 +160,6 @@ int32_t train_fixture(void) {
         if (!strcmp(mode, "notify")) raise(SIGUSR1);
         struct timespec delay = {0, 1000000};
         nanosleep(&delay, NULL);
-    }
-    if (!strcmp(mode, "publishing")) {
-        int fd = open(kpgo_current->path, O_RDONLY);
-        assert(fd >= 0);
-        void *view = mmap(NULL, sizeof(*h), PROT_READ, MAP_SHARED, fd, 0);
-        assert(view != MAP_FAILED);
-        close(fd);
-        pthread_t observer;
-        assert(!pthread_create(&observer, NULL, interrupt_publication, view));
-        assert(kpgo_finish());
-        pthread_join(observer, NULL);
-        abort();
     }
     if (!strcmp(mode, "kill")) kill(getpid(), SIGKILL);
     if (!strcmp(mode, "term")) raise(SIGTERM);

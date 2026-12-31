@@ -104,13 +104,14 @@ class Profiles(Scratch):
         if mode.startswith("live_"):
             self.assertEqual(u64(data, 160), 4)
             self.assertEqual(u64(data, 184), 2)
-        elif mode == "publishing":
-            self.assertIn(u64(data, 160), (2, 3))
+        elif mode.startswith("publish_"):
+            self.assertEqual(u64(data, 160), 2)
         else:
             self.assertEqual(u64(data, 160), 3 if status == 0 else 1)
         return data
 
-    def verify(self, path, recovered=False, workers=1, early=False, overflow=False, loss=False, max_alloc=False, missing_loop=False):
+    def verify(self, path, recovered=False, workers=1, early=False, overflow=False, loss=False,
+               max_alloc=False, missing_loop=False, entries=None):
         data = path.read_bytes()
         self.assertEqual(data[:6], b"KPGO\x02\0")
         self.assertEqual(len(data), u64(data, 16))
@@ -131,7 +132,7 @@ class Profiles(Scratch):
         if overflow:
             self.assertNotIn(1, rows)
         else:
-            self.assertEqual(u64(rows[1], 0), workers)
+            self.assertEqual(u64(rows[1], 0), workers if entries is None else entries)
         self.assertEqual(struct.unpack("<QQ", rows[2]), (94, 6))
         self.assertEqual(struct.unpack("<IQQ", rows[3]), (2, 50, 50))
         self.assertEqual(struct.unpack_from("<QQQ", rows[4]), (99 + workers, 6, 1))
@@ -245,11 +246,17 @@ class Profiles(Scratch):
 
     def test_interrupted_publication(self):
         self.train("normal")
-        for _ in range(100):
-            self.train("publishing", -signal.SIGKILL)
-            self.verify(self.output)
-            self.run_tool("./recover-bin")
-            self.verify(self.recovered, recovered=True)
+        old = self.output.read_bytes()
+        replacement = self.work / "replacement.kpgo"
+        for _ in range(50):
+            for phase in ("before", "after"):
+                self.output.write_bytes(old)
+                replacement.unlink(missing_ok=True)
+                self.train("publish_" + phase, -signal.SIGKILL)
+                self.verify(replacement, entries=2)
+                self.assertEqual(self.output.read_bytes(), old if phase == "before" else replacement.read_bytes())
+                self.run_tool("./recover-bin")
+                self.verify(self.recovered, recovered=True, entries=2)
 
     def test_archive_planning(self):
         ir_dir = self.work / "ir"
