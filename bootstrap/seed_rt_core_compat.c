@@ -448,3 +448,76 @@ bool kova_mem_arena_census(const void* mgr, void* out_report,
     (void)sites_cap;
     return false;
 }
+
+SEED_WEAK uint32_t kova_replay_wake_decision_v1(uint32_t state);
+uint32_t kova_replay_wake_decision_v1(uint32_t state) { return state; }
+
+SEED_WEAK bool kova_sched_deque_admit(void* deque, uintptr_t task, uint64_t queue);
+bool kova_sched_deque_admit(void* deque, uintptr_t task, uint64_t queue) {
+    (void)deque; (void)task; (void)queue;
+    return false;
+}
+
+SEED_WEAK uint64_t kova_timer_next_absolute(void* q);
+uint64_t kova_timer_next_absolute(void* q) { (void)q; return 0; }
+
+SEED_WEAK int32_t kova_sl_local_step(void* handle);
+int32_t kova_sl_local_step(void* handle) { (void)handle; return 0; }
+
+SEED_WEAK int32_t kova_reactor_sleep_timed(void* reactor, uint64_t ns, void* cancel,
+    void* cb, void* ctx, void** out_timer, uint64_t* out_raw);
+int32_t kova_reactor_sleep_timed(void* reactor, uint64_t ns, void* cancel,
+    void* cb, void* ctx, void** out_timer, uint64_t* out_raw) {
+    (void)reactor; (void)ns; (void)cancel; (void)cb; (void)ctx;
+    if (out_timer) *out_timer = NULL;
+    if (out_raw) *out_raw = 0;
+    return -1;
+}
+
+SEED_WEAK bool keel_mpmc_chan_try_send_status(keel_mpmc_chan_t* ch, int64_t value,
+    keel_wait_status_t* status_out);
+bool keel_mpmc_chan_try_send_status(keel_mpmc_chan_t* ch, int64_t value,
+    keel_wait_status_t* status_out) {
+    (void)ch; (void)value;
+    if (status_out) *status_out = (keel_wait_status_t)0;
+    return false;
+}
+
+SEED_WEAK bool keel_mpmc_chan_try_recv_status(keel_mpmc_chan_t* ch, int64_t* out,
+    keel_wait_status_t* status_out);
+bool keel_mpmc_chan_try_recv_status(keel_mpmc_chan_t* ch, int64_t* out,
+    keel_wait_status_t* status_out) {
+    (void)ch; (void)out;
+    if (status_out) *status_out = (keel_wait_status_t)0;
+    return false;
+}
+
+SEED_WEAK bool keel_mpmc_chan_wait_op_arm_recv(keel_mpmc_chan_t* ch, keel_wait_op_t* op,
+    keel_carrier_wait_node_t* node, int64_t* out_val, keel_wait_status_t* out_status);
+bool keel_mpmc_chan_wait_op_arm_recv(keel_mpmc_chan_t* ch, keel_wait_op_t* op,
+    keel_carrier_wait_node_t* node, int64_t* out_val, keel_wait_status_t* out_status) {
+    (void)ch; (void)op; (void)node; (void)out_val;
+    if (out_status) *out_status = (keel_wait_status_t)0;
+    return false;
+}
+
+SEED_WEAK bool keel_mpmc_chan_wait_op_arm_send(keel_mpmc_chan_t* ch, int64_t value,
+    keel_wait_op_t* op, keel_carrier_wait_node_t* node, keel_wait_status_t* out_status);
+bool keel_mpmc_chan_wait_op_arm_send(keel_mpmc_chan_t* ch, int64_t value,
+    keel_wait_op_t* op, keel_carrier_wait_node_t* node, keel_wait_status_t* out_status) {
+    (void)ch; (void)value; (void)op; (void)node;
+    if (out_status) *out_status = (keel_wait_status_t)0;
+    return false;
+}
+
+SEED_WEAK uint64_t kova_vthread_next_deadline(int64_t manager);
+uint64_t kova_vthread_next_deadline(int64_t manager) { (void)manager; return 0; }
+
+SEED_WEAK int64_t kova_vthread_cleanup_until(int64_t manager, uint64_t end);
+int64_t kova_vthread_cleanup_until(int64_t manager, uint64_t end) {
+    (void)manager; (void)end;
+    return 0;
+}
+
+SEED_WEAK void* kova_vthread_local_stackless(int64_t manager);
+void* kova_vthread_local_stackless(int64_t manager) { (void)manager; return NULL; }

@@ -37,11 +37,10 @@ typedef struct ready_task {
     struct ready_task *prev, *next;
     ready_sched_t* sched;
     keel_exec_rec_t* rec;
-    uint64_t sim_id, task_id, admission_start;
-    uint16_t delivery;
+    uint64_t sim_id, task_id;
     struct ready_task *active_next, **active_link;
     uint8_t admission_lane, ops, phase;
-    uint16_t resource_wait;
+    uint16_t resource_wait, delivery;
     uintptr_t resource_addr;
     uint64_t obs_wait_gen;
     bool park_committed, owner_only;
@@ -54,8 +53,9 @@ typedef struct ready_task {
      * state in scheduler-owned sidecars, outside the task allocation. */
     kova_resource_group_t* group;
     kova_resource_ticket_t resource_ticket;
+    uint64_t admission_start;
 } ready_task_t;
-KOVA_RT_LAYOUT(ready_task_t, 256, 8);
+KOVA_RT_LAYOUT(ready_task_t, 264, 8);
 KOVA_RT_OFFSET(ready_task_t, group, 200);
 KOVA_RT_OFFSET(ready_task_t, resource_ticket, 208);
 
