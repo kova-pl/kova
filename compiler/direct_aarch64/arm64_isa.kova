@@ -278,6 +278,10 @@ impl CodeBuf {
             self.emit_u32(0xa8c00000 | (imm7 << 15) | (rt2.code() << 10) | (rn.code() << 5) | rt1.code())
             return Ok(void)
         }
+        // Validate scratch availability before emitting LDP so failures leave CodeBuf untouched.
+        if (byte_off < -0xffffff || byte_off > 0xffffff) && pick_scratch_excluding(rn, rt1, rt2).is_none() {
+            return Err(DirectError.Encode("no free scratch register for base adjustment"))
+        }
         self.emit_u32(0xa9400000 | (rt2.code() << 10) | (rn.code() << 5) | rt1.code())
         self.try_adjust_base_imm(rn, byte_off, rt1, rt2)?
         return Ok(void)
@@ -447,7 +451,7 @@ impl CodeBuf {
                 s
             }
             self.mov_imm64(tmp, delta)
-            self.add_ext_sp(rd, rn, tmp)
+            if is64 { self.add_ext_sp(rd, rn, tmp) } else { self.add_ext_sp_w(rd, rn, tmp) }
             return Ok(void)
         }
         let Some(tmp) = pick_scratch_excluding(rd, rn, rn) else {
@@ -490,7 +494,7 @@ impl CodeBuf {
                 s
             }
             self.mov_imm64(tmp, delta)
-            self.sub_ext_sp(rd, rn, tmp)
+            if is64 { self.sub_ext_sp(rd, rn, tmp) } else { self.sub_ext_sp_w(rd, rn, tmp) }
             return Ok(void)
         }
         let Some(tmp) = pick_scratch_excluding(rd, rn, rn) else {
@@ -644,6 +648,16 @@ impl CodeBuf {
     pub fn sub_ext_sp(self, rd: Reg, rn: Reg, rm: Reg) {
         // Extended-register SUB (UXTX) — treats Rd/Rn=31 as SP!
         self.emit_u32(0xcb206000 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
+    }
+
+    pub fn add_ext_sp_w(self, rd: Reg, rn: Reg, rm: Reg) {
+        // 32-bit extended-register ADD (UXTW #0) — treats Rd/Rn=31 as WSP.
+        self.emit_u32(0x0b204000 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
+    }
+
+    pub fn sub_ext_sp_w(self, rd: Reg, rn: Reg, rm: Reg) {
+        // 32-bit extended-register SUB (UXTW #0) — treats Rd/Rn=31 as WSP.
+        self.emit_u32(0x4b204000 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
     }
 
     pub fn sub_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) {
