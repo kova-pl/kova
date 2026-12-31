@@ -102,19 +102,20 @@ static void hierarchy_limits(void) {
     CHECK(kova_credit_reserve(&g, KOVA_CPU_ORDINARY, 50000, 0, &a));
     CHECK(a.reserved_cpu_ns == 1000);
     CHECK(!kova_credit_reserve(&g, KOVA_CPU_ORDINARY, 50000, 0, &b));
-    CHECK(root_state.cpu.running == 1);
+    CHECK(!kova_credit_reserve(&g, KOVA_CPU_CLEANUP, 10000, 0, &b));
+    CHECK(root_state.cpu.running == 1 && state.active_running == 1);
     kova_credit_settle(&a, 0, 1000);
     CHECK(kova_credit_reserve(&g, KOVA_CPU_ORDINARY, 50000, UINT64_MAX, &a));
     CHECK(a.dispatch_limit_ns == UINT64_MAX && a.reserved_cpu_ns == 1000);
     kova_credit_settle(&a, UINT64_MAX, 1000);
     CHECK(kova_credit_reserve(&root, KOVA_CPU_DEADLINE, 100000, 0, &a));
-    CHECK(a.reserved_cpu_ns == KOVA_CPU_BASE_NS);
+    CHECK(a.reserved_cpu_ns == KOVA_CPU_BASE_NS && root_state.active_running == 1);
     CHECK(!kova_credit_reserve(&root, KOVA_CPU_DEADLINE, 50000, 0, &b));
     CHECK(kova_credit_reserve(&root, KOVA_CPU_ORDINARY, UINT64_MAX, 0, &b));
     CHECK(b.reserved_cpu_ns == KOVA_CPU_MAX_NS);
     kova_credit_settle(&a, 0, 123);
     kova_credit_settle(&b, 0, 0);
-    CHECK(!root_state.cpu.running && root_state.deadline.available_ns == KOVA_CPU_BASE_NS - 123);
+    CHECK(!root_state.active_running && !root_state.cpu.running && root_state.deadline.available_ns == KOVA_CPU_BASE_NS - 123);
     kova_credit_destroy(&g);
     kova_credit_destroy(&root);
 }

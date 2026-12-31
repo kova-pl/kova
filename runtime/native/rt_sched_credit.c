@@ -162,7 +162,7 @@ bool kova_credit_reserve(kova_resource_group_t *group, kova_cpu_lane_t lane,
         bucket_t b = bucket(g, primary);
         constrain(b, now, &grant, &minimum);
         if (deadline) constrain(bucket(g, lane), now, &grant, &minimum);
-        if (b.authority->running >= g->max_parallelism ||
+        if (g->shared->active_running >= g->max_parallelism ||
             atomic_load_explicit(&g->lifecycle, memory_order_acquire) == KOVA_GROUP_RETIRED)
             grant = 0;
     }
@@ -172,6 +172,7 @@ bool kova_credit_reserve(kova_resource_group_t *group, kova_cpu_lane_t lane,
         kova_credit_stats_t *stats = &g->shared->stats[lane];
         throttle(stats, now, !admitted);
         if (!admitted) continue;
+        ++g->shared->active_running;
         debit(bucket(g, primary), grant);
         if (deadline) debit(bucket(g, lane), grant);
         stats->cpu_reserved_ns = add_sat(stats->cpu_reserved_ns, grant);
@@ -214,6 +215,7 @@ void kova_credit_settle(kova_run_lease_t *lease, uint64_t now, uint64_t actual) 
     for (unsigned i = 0; i < path.count; ++i) {
         kova_resource_group_t *g = path.nodes[i];
         kova_credit_stats_t *stats = &g->shared->stats[lane];
+        --g->shared->active_running;
         settle_bucket(bucket(g, lane), now, reserved, actual);
         if (lane == KOVA_CPU_DEADLINE)
             settle_bucket(bucket(g, KOVA_CPU_ORDINARY), now, reserved, actual);

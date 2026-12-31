@@ -167,6 +167,11 @@ static void verify_spare(void *arg) {
     ws_worker_t *logical = &test->pool->ready.workers[0];
     CHECK(kova_sched_active_worker() == logical && kova_running_spare->physical != logical);
     ready_task_t *task = kova_sched_current_ready_task();
+    kova_group_shared_t *root = test->group->parent->shared;
+    keel_lightlock_lock(&root->cpu.gate);
+    CHECK(root->active_running == 1 && root->cpu.running + root->cleanup.running == 1);
+    CHECK(test->group->shared->active_running == 1);
+    keel_lightlock_unlock(&root->cpu.gate);
     if (task->admission_lane) {
         CHECK(task->resource_ticket.kind == KOVA_RES_CLEANUP);
         CHECK(!atomic_exchange(&test->cleanup, true));
@@ -203,16 +208,25 @@ static void compensation(void) {
     CHECK(kova_sched_prepare_group(test.pool, NULL, &g, KEEL_CLEANUP_IO_DRAIN, verify_spare,
                                    &test, &cleanup) == KEEL_SPAWN_OK);
     keel_sched_commit_spawn(cleanup);
-    while (!atomic_load(&test.cleanup)) keel_wait_spin_yield();
-    CHECK(!atomic_load(&test.normal));
+    for (;;) {
+        keel_lightlock_lock(&root_state.cpu.gate);
+        bool rejected = root_state.stats[KOVA_CPU_CLEANUP].throttle_count != 0;
+        CHECK(root_state.active_running == 1 && !root_state.cleanup.running);
+        CHECK(!state.active_running);
+        keel_lightlock_unlock(&root_state.cpu.gate);
+        if (rejected) break;
+        keel_wait_spin_yield();
+    }
+    CHECK(!atomic_load(&test.normal) && !atomic_load(&test.cleanup));
     kova_credit_settle(&held, keel_monotonic_now_ns(), 0);
+    while (!atomic_load(&test.cleanup)) keel_wait_spin_yield();
     while (!atomic_load(&test.normal)) keel_wait_spin_yield();
     atomic_store(&test.release, true);
     CHECK(keel_ws_sched_wait_idle(test.pool, 0));
     CHECK(!kova_credit_pending(&test.pool->ready.workers[0]));
     CHECK(keel_ws_sched_stats(test.pool).completed_total == 3);
     keel_ws_sched_destroy(test.pool);
-    CHECK(!state.live_tasks && !state.cleanup_tasks && !root_state.cpu.running && g.refs == 1);
+    CHECK(!state.live_tasks && !state.cleanup_tasks && !root_state.active_running && g.refs == 1);
     CHECK(state.stats[0].cpu_actual_ns && state.stats[KOVA_CPU_CLEANUP].cpu_actual_ns);
     CHECK(state.stats[0].compensation_cpu_ns == state.stats[0].cpu_actual_ns);
     CHECK(root_state.stats[0].compensation_cpu_ns == state.stats[0].cpu_actual_ns);
