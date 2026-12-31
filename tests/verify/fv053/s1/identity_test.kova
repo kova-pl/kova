@@ -11,35 +11,7 @@ import std.collections.{Vec}
 fn identity(arg: u32, reorder: bool) -> String {
     let hir = TypedHir.new("pkg")
     if reorder { let _ = hir.pool.intern_ref(HIR_TID_BOOL, HIR_REF_MUT) }
-    let name_sym = hir.pool.intern_sym("id")
-    let link_sym = name_sym
-    let f = HirFunc {
-        is_header: false,
-        def_id: 0,
-        name_sym: name_sym,
-        link_sym: link_sym,
-        export_sym: HIR_NONE,
-        owner_type_id: HIR_NONE,
-        impl_id: HIR_NONE,
-        is_pub: true,
-        is_imported: false,
-        is_method: false,
-        is_extern: false,
-        is_const_fn: false,
-        is_comptime: false,
-        is_generic: false,
-        is_poly_witness: false,
-        type_param_start: 0,
-        type_param_len: 0,
-        param_start: 0,
-        param_len: 0,
-        ret_type: HIR_TID_I64,
-        cbpir_flags: 0,
-        effect_flags: 0,
-        effects_of_param_mask: 0,
-        body_id: HIR_NONE,
-        span: AstSpan { file_id: 0, tok_start: 0, tok_end: 1, line: 1, col: 1 },
-    }
+    let f = test_fn(hir)
     hir.funcs.push(f)
     hir.concrete_instance_args.push(hir.pool.intern_ref(arg, HIR_REF_SHARED))
     let _ = hir.concrete_instances.insert(0, HirConcreteInstance {
@@ -93,6 +65,32 @@ fn coherence() {
 
 fn match_digest(literal: String) -> String {
     let hir = TypedHir.new("pkg")
+    let mut f = test_fn(hir)
+    f.body_id = 0
+    hir.funcs.push(f)
+    let zero = hir.alloc_expr(HIR_EXPR_INT, 0, HIR_TID_I64, f.span, hir.pool.intern_sym("0"), 0, 0, 0)
+    let pat = hir.alloc_pat(HIR_PAT_LIT, 0, HIR_TID_I64, HIR_NONE, f.span, 1, hir.pool.intern_sym(literal))
+    hir.extra_u32.push(pat)
+    hir.extra_u32.push(HIR_NONE)
+    hir.extra_u32.push(zero)
+    let expr = hir.alloc_expr(HIR_EXPR_MATCH, 0, HIR_TID_I64, f.span, zero, 0, 1, 0)
+    hir.blocks.push(HirBlock { block_id: 0, stmt_start: 0, stmt_len: 0, tail_expr: expr, scope_depth: 0, span: f.span })
+    hir.bodies.push(HirBody { body_id: 0, sdk_origin: 0, fn_id: 0, root_block: 0, local_start: 0, local_len: 0,
+        drop_start: 0, drop_len: 0, cfg_block_count: 0, has_defer: false, has_errdefer: false, may_suspend: false,
+        is_poly_witness: false, allow_arena_growth: false, allow_unbounded_arena: false })
+    let target = ProofTarget { triple: "arm64", pointer_bytes: 8, pointer_bits: 64, pointer_align: 8,
+        byte_order: "little", data_layout_digest: "layout", arithmetic_semantics: "checked",
+        assertion_profile: "full", abi_digest: "abi" }
+    let index = build_module_proof_index(hir, DomainVec[HirContract].new(), target) catch { assert(false); return "" }
+    return index.functions.index_get(0).body_digest
+}
+
+@test("changing only a match literal changes the semantic body digest")
+fn pattern_identity() {
+    assert(match_digest("0") != match_digest("1"))
+}
+
+fn test_fn(hir: TypedHir) -> HirFunc {
     let name_sym = hir.pool.intern_sym("id")
     let link_sym = name_sym
     let f = HirFunc {
@@ -119,28 +117,53 @@ fn match_digest(literal: String) -> String {
         cbpir_flags: 0,
         effect_flags: 0,
         effects_of_param_mask: 0,
-        body_id: 0,
+        body_id: HIR_NONE,
         span: AstSpan { file_id: 0, tok_start: 0, tok_end: 1, line: 1, col: 1 },
     }
-    hir.funcs.push(f)
-    let zero = hir.alloc_expr(HIR_EXPR_INT, 0, HIR_TID_I64, f.span, hir.pool.intern_sym("0"), 0, 0, 0)
-    let pat = hir.alloc_pat(HIR_PAT_LIT, 0, HIR_TID_I64, HIR_NONE, f.span, 1, hir.pool.intern_sym(literal))
-    hir.extra_u32.push(pat)
-    hir.extra_u32.push(HIR_NONE)
-    hir.extra_u32.push(zero)
-    let expr = hir.alloc_expr(HIR_EXPR_MATCH, 0, HIR_TID_I64, f.span, zero, 0, 1, 0)
-    hir.blocks.push(HirBlock { block_id: 0, stmt_start: 0, stmt_len: 0, tail_expr: expr, scope_depth: 0, span: f.span })
-    hir.bodies.push(HirBody { body_id: 0, sdk_origin: 0, fn_id: 0, root_block: 0, local_start: 0, local_len: 0,
-        drop_start: 0, drop_len: 0, cfg_block_count: 0, has_defer: false, has_errdefer: false, may_suspend: false,
-        is_poly_witness: false, allow_arena_growth: false, allow_unbounded_arena: false })
-    let target = ProofTarget { triple: "arm64", pointer_bytes: 8, pointer_bits: 64, pointer_align: 8,
-        byte_order: "little", data_layout_digest: "layout", arithmetic_semantics: "checked",
-        assertion_profile: "full", abi_digest: "abi" }
-    let index = build_module_proof_index(hir, DomainVec[HirContract].new(), target) catch { assert(false); return "" }
-    return index.functions.index_get(0).body_digest
+    return f
 }
 
-@test("changing only a match literal changes the semantic body digest")
-fn pattern_identity() {
-    assert(match_digest("0") != match_digest("1"))
+@test("lowered trait specializations require audited contracts while inherent methods do not")
+fn dispatch() {
+    let h = TypedHir.new("pkg")
+    let mut origin = test_fn(h)
+    let span = origin.span
+    let ty = h.pool.intern_nominal(HIR_TY_STRUCT, "pkg", "T", 0, 0, 8, 0)
+    let tr = h.pool.intern_sym("Tr")
+    h.types.push(HirTypeDef { def_id: 0, name_sym: h.pool.type_row(ty).name_sym, pkg_sym: h.module.pkg_sym,
+        type_id: ty, kind: HIR_TY_STRUCT, is_pub: true, is_imported: false, cbpir_flags: 0, align: 8, sema_flags: 0,
+        type_param_start: 0, type_param_len: 0, field_start: 0, field_len: 0, variant_start: 0, variant_len: 0, span: span })
+    h.traits.push(HirTraitDef { parents: "", def_id: 0, name_sym: tr, is_pub: true, is_imported: false,
+        is_no_suspend: false, method_start: 0, method_len: 1, span: span })
+    let mut im = HirImplDef { def_id: 0, trait_sym: HIR_NONE, trait_arg_type_id: HIR_NONE,
+        trait_arg_start: 0, trait_arg_len: 0, target_type_id: ty, is_no_suspend: false,
+        is_imported: false, method_start: 0, method_len: 1, span: span }
+    h.impls.push(im)
+    origin.is_method = true
+    origin.owner_type_id = ty
+    origin.impl_id = 0
+    let inherent = concrete_fn_identity(h, origin, "pkg", "mod", "") catch { assert(false); return }
+    assert(inherent.complete && inherent.impl_digest == "")
+    origin.is_generic = true
+    h.funcs.push(origin)
+    im.trait_sym = tr
+    let _ = h.impls.set(0, im)
+    let mut f = test_fn(h)
+    f.def_id = 1
+    f.link_sym = h.pool.intern_sym("id_i32")
+    h.funcs.push(f)
+    h.concrete_instance_args.push(HIR_TID_I32)
+    let _ = h.concrete_instances.insert(1, HirConcreteInstance { origin_fn: 0, concrete_fn: 1,
+        type_arg_start: 0, type_arg_len: 1, effect_mask: 0, has_effect_specialization: false,
+        implementation_id: "forged", complete: true })
+    let missing = concrete_fn_identity(h, f, "pkg", "mod", "") catch { assert(false); return }
+    assert(!missing.complete && missing.impl_digest == "")
+    let _ = h.impl_trait_ids.insert(0, 0)
+    let bound = concrete_fn_identity(h, f, "pkg", "mod", "") catch err { println(err); assert(false); return }
+    assert(bound.complete && bound.impl_digest != "")
+    assert(h.concrete_instances.index_get(1).implementation_id == bound.impl_digest)
+    h.contracts.push(HirContract { kind: HIR_CONTRACT_REQUIRES, owner_id: 0, expr_id: 0,
+        result_local: HIR_NONE, span: span, source_text: "x > 0", reason: "" })
+    let changed = concrete_fn_identity(h, f, "pkg", "mod", "") catch { assert(false); return }
+    assert(changed.complete && changed.impl_digest != bound.impl_digest)
 }

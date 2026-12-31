@@ -1640,3 +1640,45 @@ pub fn siv_bind_method(audit: SivAuditResult, canonical_key: String, receiver: S
             key_field(rec.canonical_impl_id) + key_field(siv_record_to_json(rec))),
     })
 }
+
+// Reconstruct the exact audited head, then check its concrete substitution.
+// Neither the lowered method flag nor a cached digest establishes dispatch.
+pub fn siv_bind_hir_method(hir: TypedHir, audit: SivAuditResult, im: HirImplDef,
+                           args: DomainVec[u32], method: String, contract: String) -> Result[SivBinding, String] {
+    let trait_id = hir.impl_trait_ids.get(hir_i64(im.def_id)) ?? { return Err("missing trait") }
+    let tr = hir.traits.get(hir_i64(trait_id)) ?? { return Err("missing trait") }
+    let pkg = hir.module.pkg_name
+    let provider = if im.is_imported { hir.pool.sym_text(im.defining_pkg_sym) } else { pkg }
+    let raw = hir.attributes.get("$tr_pkg$" + hir_fmt_u32(trait_id)) ?? (if tr.is_imported { "" } else { pkg })
+    if raw == "" || provider == "" { return Err("missing dispatch package") }
+    let packages = DomainMap[String, String].new()
+    let roots = DomainMap[String, String].new()
+    let vars = DomainVec[i64].new()
+    defer packages.drop()
+    defer roots.drop()
+    defer vars.drop()
+    let symbol = siv_package_symbol(siv_resolve_canonical_pkg(hir, raw, pkg, packages), hir.pool.sym_text(tr.name_sym))
+    let head = hir.impl_head_types.get(hir_i64(im.def_id)) ?? im.target_type_id
+    let pattern = siv_encode_term_json(hir, head, pkg, packages, roots, vars, 0, "")?
+    let receiver = hir_subst_type_list(hir, head, args)
+    vars.clear()
+    let term = siv_encode_term_json(hir, receiver, pkg, packages, roots, vars, 0, "")?
+    let mut trait_args = Vec[String].new()
+    let single = im.trait_arg_len == 0 && im.trait_arg_type_id != HIR_NONE
+    let count = if single { 1 } else { hir_i64(im.trait_arg_len) }
+    for i in 0..count {
+        let tid = if single { im.trait_arg_type_id } else {
+            hir.extra_u32.get(hir_i64(im.trait_arg_start) + i) ?? { return Err("missing trait argument") }
+        }
+        let concrete = hir_subst_type_list(hir, tid, args)
+        if hir_type_contains_param(hir.pool, concrete) { return Err("unresolved trait argument") }
+        trait_args.push(hir.pool.canonical_type_key(concrete))
+    }
+    for i in 0..audit.legal_impls.len() {
+        let rec = audit.legal_impls.index_get(i)
+        if rec.impl_pkg == provider && rec.trait_sym == symbol && rec.receiver_term_json == pattern {
+            return siv_bind_method(audit, rec.canonical_key, term, method, trait_args, contract)
+        }
+    }
+    return Err("unvalidated_dispatch")
+}

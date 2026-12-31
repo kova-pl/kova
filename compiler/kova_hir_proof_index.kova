@@ -6,6 +6,7 @@ import std.fmt.{Buf, fmt_u64}
 import stage1.verify.proof_api.{key_field, VerificationCoverage}
 import kova_hir_model
 import kova_hir_pool
+import kova_hir_coherence
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 import kova_hir_region_effect
@@ -82,29 +83,47 @@ fn proof_type(hir: TypedHir, tid: TypeId) -> Result[String, String] {
     return Ok(hir.pool.canonical_type_key(tid))
 }
 
+fn proof_audit(hir: TypedHir, deps: DomainVec[SivDependency]) -> Result[SivAuditResult, String] {
+    let names = DomainMap[String, String].new()
+    let files = DomainMap[i64, String].new()
+    defer names.drop()
+    defer files.drop()
+    let records = siv_collect_hir_impls_recs(hir, hir.module.pkg_name, names, names, files, files, "")?
+    defer records.drop()
+    return siv_proof_closure(records, deps)
+}
+
 pub fn concrete_fn_identity(hir: TypedHir, f: HirFunc, package_id: String,
                             module_id: String, binding_digest: String) -> Result[ConcreteFnIdentity, String] {
+    let audit = proof_audit(hir, DomainVec[SivDependency].new())?
+    defer audit.legal_impls.drop()
+    let id = audited_identity(hir, f, package_id, module_id, audit, hir.contracts)?
+    if binding_digest != "" && binding_digest != id.impl_digest { return Err("conflicting binding") }
+    return Ok(id)
+}
+
+fn audited_identity(hir: TypedHir, f: HirFunc, package_id: String, module_id: String,
+                    audit: SivAuditResult, contracts: DomainVec[HirContract]) -> Result[ConcreteFnIdentity, String] {
     let symbol = hir.pool.sym_text(f.link_sym)
     let mut origin = symbol
     let mut mask: u64 = 0
     let mut specialized = false
-    let mut binding = binding_digest
+    let mut base = f
+    let types = DomainVec[u32].new()
+    defer types.drop()
     let args = DomainVec[String].new()
     let mut encoded = Buf.new()
     defer encoded.drop()
     if let Some(meta) = hir.concrete_instances.get(hir_i64(f.def_id)) {
         if !meta.complete || meta.concrete_fn != f.def_id { return Err("invalid concrete instance") }
-        let base = hir.funcs.get(hir_i64(meta.origin_fn)) ?? { return Err("missing origin") }
+        base = hir.funcs.get(hir_i64(meta.origin_fn)) ?? { return Err("missing origin") }
         origin = hir.pool.sym_text(base.link_sym)
         mask = meta.effect_mask
         specialized = meta.has_effect_specialization
-        if meta.implementation_id != "" {
-            if binding != "" && binding != meta.implementation_id { return Err("conflicting binding") }
-            binding = meta.implementation_id
-        }
         for i in 0..hir_i64(meta.type_arg_len) {
             let tid = hir.concrete_instance_args.get(hir_i64(meta.type_arg_start) + i) ?? { return Err("missing argument") }
             let key = proof_type(hir, tid)?
+            types.push(tid)
             args.push(key)
             encoded.append(key_field(key))
         }
@@ -125,6 +144,31 @@ pub fn concrete_fn_identity(hir: TypedHir, f: HirFunc, package_id: String,
         sig.append(key_field(proof_type(hir, pm.type_id)?))
     }
     let signature = blake3_hex(sig.finish())
+    let mut binding = ""
+    let mut requires_binding = false
+    if base.impl_id != HIR_NONE || f.impl_id != HIR_NONE {
+        if f.impl_id != HIR_NONE && base.impl_id != f.impl_id { return Err("conflicting implementation") }
+        let im = hir.impls.get(hir_i64(base.impl_id)) ?? { return Err("missing implementation") }
+        requires_binding = im.trait_sym != HIR_NONE
+        if requires_binding && !f.is_generic {
+            let mut contract = Buf.new()
+            defer contract.drop()
+            contract.append(key_field(signature))
+            for i in 0..contracts.len() {
+                let c = contracts.index_get(i)
+                if c.kind == HIR_CONTRACT_INVARIANT || (c.owner_id != base.def_id && c.owner_id != f.def_id) { continue }
+                contract.append(key_field(hir_fmt_u32(c.kind)) + key_field(c.source_text) + key_field(c.reason))
+            }
+            if let Ok(resolved) = siv_bind_hir_method(hir, audit, im, types, origin, blake3_hex(contract.finish())) {
+                binding = resolved.binding_digest
+            }
+            if let Some(instance) = hir.concrete_instances.get(hir_i64(f.def_id)) {
+                let mut updated = instance
+                updated.implementation_id = binding
+                let _ = hir.concrete_instances.insert(hir_i64(f.def_id), updated)
+            }
+        }
+    }
     let id = blake3_hex("kova.fv053.instance.v1" + key_field(package_id) + key_field(module_id) +
         key_field(origin) + key_field(symbol) + key_field(encoded.finish()) + key_field(fmt_u64(mask)) +
         key_field(binding) + key_field(signature))
@@ -132,7 +176,7 @@ pub fn concrete_fn_identity(hir: TypedHir, f: HirFunc, package_id: String,
         package_id: package_id, module_id: module_id, origin_symbol: origin, concrete_symbol: symbol,
         concrete_type_args: args, effect_mask: mask, impl_digest: binding, signature_digest: signature,
         concrete_fn_id: id, complete: !f.is_generic && symbol != "" && origin != "" &&
-            package_id != "" && module_id != "" && (!f.is_method || binding != ""),
+            package_id != "" && module_id != "" && (!requires_binding || binding != ""),
     })
 }
 
@@ -411,6 +455,13 @@ fn finish_components(hir: TypedHir, index: ModuleProofIndex, graph: HirCallGraph
 
 pub fn build_module_proof_index(hir: TypedHir, contracts: DomainVec[HirContract],
                                 target: ProofTarget) -> Result[ModuleProofIndex, String] {
+    return build_module_proof_index_with_dependencies(hir, contracts, target, DomainVec[SivDependency].new())
+}
+
+pub fn build_module_proof_index_with_dependencies(hir: TypedHir, contracts: DomainVec[HirContract],
+        target: ProofTarget, deps: DomainVec[SivDependency]) -> Result[ModuleProofIndex, String] {
+    let audit = proof_audit(hir, deps)?
+    defer audit.legal_impls.drop()
     if target.pointer_bits != hir_i64(target.pointer_bytes) * 8 || (target.pointer_bytes != 4 && target.pointer_bytes != 8) ||
        (hir.module.target_ptr_size != 0 && hir.module.target_ptr_size != target.pointer_bytes) {
         return Err("inconsistent verification target")
@@ -428,7 +479,7 @@ pub fn build_module_proof_index(hir: TypedHir, contracts: DomainVec[HirContract]
         let f = hir.funcs.index_get(i)
         let pkg = hir.generic_providers.get(i) ?? hir.module.pkg_name
         let module_id = if hir.module.local_namespace == "" || f.is_imported { pkg } else { hir.module.local_namespace }
-        let identity = concrete_fn_identity(hir, f, pkg, module_id, "") catch {
+        let identity = audited_identity(hir, f, pkg, module_id, audit, contracts) catch {
             if !f.is_generic { return Err("invalid concrete signature: " + hir.pool.sym_text(f.link_sym)) }
             // Unspecialized templates are retained for dense indexing only.
             let name = hir.pool.sym_text(f.link_sym)
