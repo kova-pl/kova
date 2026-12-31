@@ -53,7 +53,46 @@ fn clock_v3_retained_anchor() {
     defer events.drop()
     let Ok(h) = kova_obs_decode_timed(d.as_slice(),None,mut events) else { assert(false); return }
     assert(h.first_seq == 900 && (events.index_get(0).time.ticks ?? 0) == 12362)
+    check_bundle(d.as_slice())
     assert(obs_write_le(mut d,128,8,899))
     assert(!obs_v3_validate(d.as_slice()))
-    assert(obs_bundle_validate(d.as_slice()).is_err())
+}
+
+// Wrap the retained frame in a two-section bundle. The directory is outside
+// the header checksum, so corrupt offsets must fail even with intact CRCs.
+fn check_bundle(frame: []u8) {
+    let mut b = Bytes.new()
+    defer b.drop()
+    for _ in 0..128 { b.push_byte(0) catch { assert(false); return } }
+    for v in frame { b.push_byte(v) catch { assert(false); return } }
+    for _ in 0..176 { b.push_byte(0) catch { assert(false); return } }
+    assert(obs_write_le(mut b,0,8,0x00000001444e424b))
+    assert(obs_write_le(mut b,32,4,2))
+    assert(obs_write_le(mut b,36,4,32))
+    assert(obs_write_le(mut b,40,8,736))
+    let header_crc = obs_crc(b.as_slice()[0..64],60)
+    assert(obs_write_le(mut b,60,4,header_crc))
+    assert(obs_write_le(mut b,64,2,1))
+    assert(obs_write_le(mut b,72,4,1))
+    assert(obs_write_le(mut b,76,4,obs_crc(frame,-4)))
+    assert(obs_write_le(mut b,80,8,128))
+    assert(obs_write_le(mut b,88,8,432))
+    assert(obs_write_le(mut b,96,2,2))
+    assert(obs_write_le(mut b,112,8,560))
+    assert(obs_write_le(mut b,120,8,176))
+    assert(obs_write_le(mut b,560,8,0x0060000133564f43))
+    for pos in [576,580,584,588,592,660,700] { assert(obs_write_le(mut b,pos,4,1)) }
+    assert(obs_write_le(mut b,712,8,900))
+    assert(obs_write_le(mut b,720,8,901))
+    let coverage_crc = obs_crc(b.as_slice()[560..736],-4)
+    assert(obs_write_le(mut b,108,4,coverage_crc))
+    let mut events = Vec[DecodedObsEvent].new()
+    defer events.drop()
+    let Ok(h) = kova_obs_decode_timed(b.as_slice(),Some(0),mut events) else { assert(false); return }
+    assert(h.first_seq == 900 && events.len() == 1 && events.index_get(0).seq == 900)
+    assert(obs_write_le(mut b,112,8,552))
+    assert(obs_bundle_validate(b.as_slice()).is_err())
+    assert(obs_write_le(mut b,112,8,560))
+    assert(obs_write_le(mut b,384,4,18))
+    assert(obs_bundle_validate(b.as_slice()).is_err())
 }
