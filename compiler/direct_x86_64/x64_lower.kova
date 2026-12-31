@@ -6,7 +6,6 @@ import stage1.direct_x86_64.win64_body.{win64_lower}
 import stage1.direct_common.direct_cbpir.{CbpirCursor, direct_shard_contains}
 import stage1.direct_common.direct_obj.{ObjSymKind, ObjUnit}
 import stage1.direct_common.direct_types.{DirectAbi, DirectError, DirectLowerOptions, DirectTarget, u32_to_i64}
-import stage1.kova_syntax_arena.{lex_syntax_source}
 import stage1.direct_x86_64.x64_abi.{
     x64_emit_epilogue, x64_emit_prologue, x64_finalize_unwind,
 }
@@ -30,7 +29,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_FN_PACKAGE_ABI, CBPIR_FN_SL_ENTRY, CBPIR_FN_WEAK_ODR, CBPIR_GLOBAL_VTABLE,
     CBPIR_NONE,
 }
-import stage1.runtime_abi.{host_env_get, keel_read_file}
+import stage1.runtime_abi.{host_env_get}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import std.fmt.{fmt_i64}
@@ -79,81 +78,12 @@ pub fn direct_x86_64_lower_shard(blob_addr: i64, blob_len: i64, opts: DirectLowe
     return Err(DirectError.Fallback("direct_x86_64: CBPIR body lowering pending on target host"))
 }
 
-// Resolve token indices recorded by `x64_record_line` into 1-based source line numbers.
-// Groups rows by file index (CSR) so each referenced source file is read and lexed at most once.
-fn x64_resolve_debug_lines(unit: ObjUnit) {
-    let mut rows = unit.debug_lines
-    let nrows = rows.len()
-    let nfiles = unit.debug_files.len()
-    if nrows == 0 || nfiles == 0 { return }
-
-    let mut counts = DomainVec[i64].with_capacity(nfiles)
-    defer counts.drop()
-    for _ in 0..nfiles { counts.push(0) }
-    let mut total_valid: i64 = 0
-    for i in 0..nrows {
-        let f = rows.index_get(i).file
-        if f >= 0 && f < nfiles {
-            counts.index_set(f, counts.index_get(f) + 1)
-            total_valid += 1
-        }
-    }
-    if total_valid == 0 { return }
-
-    let offsets = DomainVec[i64].with_capacity(nfiles + 1)
-    defer offsets.drop()
-    let mut cursor = DomainVec[i64].with_capacity(nfiles)
-    defer cursor.drop()
-    let mut running: i64 = 0
-    for f in 0..nfiles {
-        offsets.push(running)
-        cursor.push(running)
-        running += counts.index_get(f)
-    }
-    offsets.push(running)
-
-    let mut bucket_rows = DomainVec[i64].with_capacity(total_valid)
-    defer bucket_rows.drop()
-    for _ in 0..total_valid { bucket_rows.push(0) }
-    for i in 0..nrows {
-        let f = rows.index_get(i).file
-        if f >= 0 && f < nfiles {
-            let pos = cursor.index_get(f)
-            bucket_rows.index_set(pos, i)
-            cursor.index_set(f, pos + 1)
-        }
-    }
-
-    for file in 0..nfiles {
-        let start = offsets.index_get(file)
-        let end = offsets.index_get(file + 1)
-        if start == end { continue }
-        let path = unit.debug_files.index_get(file)
-        let src = unsafe { keel_read_file(path) }
-        if src == "" { continue }
-        let stream = lex_syntax_source(src, path, 0)
-        let nlines = stream.len()
-        for bi in start..end {
-            let ri = bucket_rows.index_get(bi)
-            let mut row = rows.index_get(ri)
-            if row.line >= 0 && row.line < nlines {
-                row.line = stream.lines.index_get(row.line)
-                rows.index_set(ri, row)
-            } else {
-                row.line = 0
-                rows.index_set(ri, row)
-            }
-        }
-        stream.destroy()
-    }
-}
-
 // Lower a CBPIR shard onto Linux x86_64 SysV AMD64 via the unified W2-A pipeline.
+// `SPAN_SCOPE` entries already carry resolved 1-based source line numbers, so no
+// redundant re-lexing pass is needed after lowering.
 fn linux_x64_lower_unit(cur: CbpirCursor, unit: ObjUnit, opts: DirectLowerOptions,
                         defines_vtables: bool) -> Result[void, DirectError] {
-    x64_lower_unit_with_abi(cur, unit, opts, defines_vtables, DirectAbi.SysVAmd64, "linux_x64")?
-    x64_resolve_debug_lines(unit)
-    return Ok(void)
+    return x64_lower_unit_with_abi(cur, unit, opts, defines_vtables, DirectAbi.SysVAmd64, "linux_x64")
 }
 
 // Lower a CBPIR shard onto Windows x86_64 (Win64 ABI) via the unified W2-E pipeline:

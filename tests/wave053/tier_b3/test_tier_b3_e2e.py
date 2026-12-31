@@ -188,10 +188,21 @@ fn main() -> i32 {
                 for m in re.finditer(r"^\s*0x([0-9a-fA-F]+)\s+(\d+)\s+\d+\s+\d+", lines_out.stdout, re.MULTILINE)
                 if int(m.group(2)) > 0
             ]
+            line_set = {ln for _, ln in rows}
+            # Expect exact resolved 1-based source lines from add_scaled (lines 3..7)
+            # and main (lines 10..15) — NOT uniform token-index misresolution.
             self.assertGreaterEqual(
-                len(rows),
-                8,
-                f"expected >= 8 .debug_line rows covering both functions, got {rows}\n{lines_out.stdout}",
+                len(line_set),
+                5,
+                f"expected >= 5 distinct resolved source line numbers in .debug_line, got {sorted(line_set)}\n{lines_out.stdout}",
+            )
+            self.assertTrue(
+                {3, 4, 5, 6, 7}.intersection(line_set) and len({4, 5, 6, 7}.intersection(line_set)) >= 2,
+                f"expected distinct add_scaled lines (4..7) in .debug_line, got {sorted(line_set)}",
+            )
+            self.assertTrue(
+                len({10, 11, 12, 13, 14, 15}.intersection(line_set)) >= 2,
+                f"expected distinct main lines (10..15) in .debug_line, got {sorted(line_set)}",
             )
             pcs = [pc for pc, _ in rows]
             self.assertEqual(pcs, sorted(pcs), f".debug_line PCs must be non-decreasing: {pcs}")
@@ -200,15 +211,19 @@ fn main() -> i32 {
     def test_x64_direct_coverage_errdefer_and_slice(self) -> None:
         src_text = """package main
 
-fn res_with_errdefer(flag: i64, acc_in: i64) -> Result[i64, i64] {
-    let mut x = acc_in
+extern "C" fn mark_cleanup(code: i64)
+
+fn res_multi_errdefer(flag: i64) -> Result[i64, i64] {
     errdefer {
-        x = x + 100
+        mark_cleanup(1)
     }
     if flag == 0 {
         return Err(7)
     }
-    return Ok(flag * 2 + x)
+    if flag == 1 {
+        return Err(9)
+    }
+    return Ok(flag * 2)
 }
 
 fn opt_with_errdefer(flag: i64, acc_in: i64) -> Option[i64] {
@@ -230,9 +245,14 @@ pub fn slice_index_direct(s: []i64, idx: i64) -> i64 {
     return s[idx]
 }
 
+pub fn slice_set_ptr_elem(s: []mut *mut i64, idx: i64, v: *mut i64) {
+    s[idx] = v
+}
+
 fn main() -> i32 {
-    let _ = res_with_errdefer(0, 1)
-    let _ = res_with_errdefer(5, 2)
+    let _ = res_multi_errdefer(0)
+    let _ = res_multi_errdefer(1)
+    let _ = res_multi_errdefer(5)
     let _ = opt_with_errdefer(0, 3)
     let _ = opt_with_errdefer(5, 4)
     return 0
@@ -269,12 +289,44 @@ fn main() -> i32 {
             cov_obj = obj
             for cand in sorted((tdir / "cache" / "m22-obj").rglob("*.o")):
                 nm = run_cmd([self.dwarfdump, "--debug-info", str(cand)])
-                if "slice_index_direct" in nm.stdout:
+                if "slice_set_ptr_elem" in nm.stdout:
                     cov_obj = cand
                     break
             if self.dwarfdump:
                 ver = run_cmd([self.dwarfdump, "--verify", str(cov_obj)])
                 self.assertEqual(ver.returncode, 0, f"llvm-dwarfdump --verify failed:\n{ver.stdout}\n{ver.stderr}")
+            if self.objdump:
+                dis = run_cmd([self.objdump, "-d", "-r", str(cov_obj)])
+                self.assertEqual(dis.returncode, 0, dis.stderr)
+                # P1 regression check: BOTH error-return paths in res_multi_errdefer must emit mark_cleanup!
+                m_errd = re.search(r"<kova_fn_main__res_multi_errdefer>:(.*?)(?=\n[0-9a-f]+ <|\Z)", dis.stdout, re.DOTALL)
+                self.assertIsNotNone(m_errd, f"res_multi_errdefer not found in objdump:\n{dis.stdout}")
+                cleanup_calls = re.findall(r"R_X86_64_(?:PLT32|PC32)\s+mark_cleanup", m_errd.group(1))
+                self.assertGreaterEqual(
+                    len(cleanup_calls),
+                    2,
+                    f"expected >= 2 errdefer mark_cleanup calls (one per return path), got {len(cleanup_calls)}:\n{m_errd.group(1)}",
+                )
+                # P0 regression check: slice_set_ptr_elem must compute element address (imul/shl + add)
+                # and store pointer v into s[idx] rather than loading s[idx] as the store target.
+                m_set = re.search(r"<kova_fn_main__slice_set_ptr_elem>:(.*?)(?=\n[0-9a-f]+ <|\Z)", dis.stdout, re.DOTALL)
+                self.assertIsNotNone(m_set, f"slice_set_ptr_elem not found in objdump:\n{dis.stdout}")
+                set_body = m_set.group(1)
+                self.assertRegex(
+                    set_body,
+                    r"imulq",
+                    f"slice_set_ptr_elem must scale index by element size:\n{set_body}",
+                )
+                self.assertRegex(
+                    set_body,
+                    r"addq\s+%rcx,\s*%rax",
+                    f"slice_set_ptr_elem must add scaled offset to slice data ptr:\n{set_body}",
+                )
+                self.assertNotRegex(
+                    set_body,
+                    r"movq\s+\(%r[a-z0-9]+\),\s*%rax\s*\n\s*movq\s+%rax,\s*-[0-9x]+\(%rbp\)",
+                    f"slice_set_ptr_elem must NOT dereference element pointer as store target:\n{set_body}",
+                )
 
     @unittest.skipUnless(is_darwin_arm64(), "requires native macOS ARM64 host")
     def test_arm64_live_spill_slot_reuse_and_parity(self) -> None:

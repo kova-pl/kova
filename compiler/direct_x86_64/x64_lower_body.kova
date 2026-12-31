@@ -247,7 +247,8 @@ impl X64BodyCtx {
     pub fn inc_phis(self) { let mut s = self.state; s.index_set(BS_PHIS_LOWERED, s.index_get(BS_PHIS_LOWERED) + 1) }
     pub fn first_debug_line(self) -> i64 { return self.state.index_get(BS_FIRST_DEBUG_LINE) }
 
-    // Record a source-line mapping (CBPIR SPAN_SCOPE token index) relative to `body_code`.
+    // Record a source-line mapping from CBPIR `SPAN_SCOPE` relative to `body_code`.
+    // `SPAN_SCOPE` already carries the resolved 1-based source line number directly.
     // Rebased to `.text` section offset once prologue + body are appended to `unit.text`.
     pub fn record_line(self, span: u32) {
         if self.abi != DirectAbi.SysVAmd64 || self.unit.debug_files.len() == 0 || span >= self.pod.spans_len {
@@ -260,13 +261,13 @@ impl X64BodyCtx {
         let file = builtin.to[i64](self.cur.read_u16(at + 6))
         if file >= self.unit.debug_files.len() { return }
         let pc = self.code.pos()
-        let token = u32_to_i64(self.cur.read_u32(at))
+        let line = u32_to_i64(self.cur.read_u32(at))
         let mut rows = self.unit.debug_lines
         if rows.len() > self.first_debug_line() {
             let last = rows.index_get(rows.len() - 1)
-            if last.pc == pc || (pc != 0 && last.file == file && last.line == token) { return }
+            if last.pc == pc || (pc != 0 && last.file == file && last.line == line) { return }
         }
-        rows.push(ObjDebugLine { pc: pc, file: file, line: token })
+        rows.push(ObjDebugLine { pc: pc, file: file, line: line })
     }
 
     pub fn find_local(self, name_sym: u32) -> Option[X64Local] {
@@ -385,10 +386,76 @@ fn store_place(ctx: X64BodyCtx, pl: X64Place, val: X64Val) {
     ctx.frame.free_temp_slot(tmp, tsz, tal)
 }
 
+fn eval_slice_index_place[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
+                                             ins: CbpirInst, temp_ptr_slot: bool) -> Result[X64Place, DirectError] {
+    let cur = ctx.cur
+    let c = ctx.code
+    let targs = DomainVec[TaggedArg].new()
+    defer targs.drop()
+    cur.parse_tagged_args(ins.op0, ins.op1, targs)?
+    if targs.len() < 2 { return Err(DirectError.InvalidCbpir("SLICE_INDEX requires 2 args")) }
+    let sv = eval_val(ctx, call_em, targs.index_get(0).payload)?
+    let st = cur.type_row(sv.type_id)?
+    if st.kind != CBPIR_TY_SLICE && st.kind != CBPIR_TY_SLICE_MUT {
+        return Err(DirectError.Fallback("direct_x86_64: SLICE_INDEX on non-slice type"))
+    }
+    let idx_v = eval_val(ctx, call_em, targs.index_get(1).payload)?
+    let idx_lay = cur.type_layout_for_abi(idx_v.type_id, ctx.abi)?
+    if !idx_lay.is_scalar || idx_lay.is_float || idx_lay.size <= 0 || idx_lay.size > 8 {
+        return Err(DirectError.Fallback("direct_x86_64: SLICE_INDEX unsupported index width"))
+    }
+    let mut s_tmp = false
+    let s_slot = match sv.loc {
+        X64ValLoc.StackSlot(o, sz, _, _) => {
+            if sz == 16 { o } else {
+                let s = ctx.frame.alloc_temp_slot(16, 8)
+                x64_materialize_to_slot(c, ctx.unit, ctx.abi, ctx.frame, sv, s, 16, false)
+                s_tmp = true
+                s
+            }
+        },
+        _ => {
+            let s = ctx.frame.alloc_temp_slot(16, 8)
+            x64_materialize_to_slot(c, ctx.unit, ctx.abi, ctx.frame, sv, s, 16, false)
+            s_tmp = true
+            s
+        },
+    }
+    let elay = cur.type_layout_for_abi(ins.type_id, ctx.abi)?
+    x64_val_load_gp(c, ctx.unit, ctx.abi, idx_v, reg_rcx())
+    let ibits = if idx_lay.size <= 1 { 8 } else if idx_lay.size <= 2 { 16 } else if idx_lay.size <= 4 { 32 } else { 64 }
+    if ibits < 64 { c.sign_or_zero_extend(reg_rcx(), ibits, idx_lay.is_signed) }
+    if (ins.flags & CBPIR_FLAG_INBOUNDS) == 0 {
+        let ok_lbl = c.new_label()
+        c.load_mem(reg_rax(), reg_rbp(), s_slot + 8, 8, false)
+        c.alu_rr(ALU_CMP, reg_rcx(), reg_rax(), 64)
+        c.jcc_label(X64Cond.B, ok_lbl)
+        c.ud2()
+        c.bind_label(ok_lbl)
+    }
+    c.load_mem(reg_rax(), reg_rbp(), s_slot, 8, false)
+    if s_tmp { ctx.frame.free_temp_slot(s_slot, 16, 8) }
+    if elay.size != 1 {
+        c.mov_ri64(reg_rdx(), builtin.bitcast[u64](elay.size))
+        c.imul_rr64(reg_rcx(), reg_rdx())
+    }
+    c.add_rr64(reg_rax(), reg_rcx())
+    let p_slot = if temp_ptr_slot { ctx.frame.alloc_temp_slot(8, 8) } else { ctx.frame.alloc_slot(8, 8) }
+    x64_store_gp_slot(c, reg_rax(), p_slot, 8)
+    return Ok(X64Place {
+        rbp_off: None, ptr_slot: Some(p_slot), type_id: ins.type_id,
+        size: elay.size, is_float: elay.is_float, is_signed: elay.is_signed,
+        promoted_reg: None,
+    })
+}
+
 fn eval_place[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C, val_or_inst: u32) -> Result[X64Place, DirectError] {
     let cur = ctx.cur
     let il = resolve_inst_local(ctx, val_or_inst)
     let ins = cur.inst_row(u32_to_i64(ctx.pod.insts_start) + u32_to_i64(il))?
+    if ins.opcode == CBPIR_OP_SLICE_INDEX {
+        return eval_slice_index_place(ctx, call_em, ins, false)
+    }
     if ins.opcode == CBPIR_OP_VAR {
         let Some(loc) = ctx.find_local(ins.op0) else {
             return Err(DirectError.InvalidCbpir("x64 place VAR local not found"))
@@ -525,7 +592,22 @@ fn emit_cleanups_to[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C, target_depth
             }
         }
         ctx.set_terminated(false)
+        // Isolate `ctx.ssa_vals` per emitted cleanup instance so a cleanup emitted at an
+        // earlier exit path never poisons later return/break/scope-exit emissions with cached
+        // instruction results (while preserving all dominating outer values).
+        let n_ssa = ctx.ssa_vals.len()
+        let saved_ssa = DomainVec[Option[X64Val]].try_with_capacity(n_ssa) catch {
+            return Err(DirectError.Encode("oom x64 cleanup ssa snapshot"))
+        }
+        defer saved_ssa.drop()
+        for k in 0..n_ssa {
+            saved_ssa.push(ctx.ssa_vals.index_get(k))
+        }
         let _ = lower_structured_block(ctx, call_em, ent.defer_block, false)?
+        let mut ssa_mut = ctx.ssa_vals
+        for k in 0..n_ssa {
+            ssa_mut.index_set(k, saved_ssa.index_get(k))
+        }
         if ent.is_errdefer {
             ctx.code.bind_label(skip_lbl)
             ctx.set_terminated(false)
@@ -1219,65 +1301,11 @@ fn lower_inst[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
         return Ok(out)
     }
     if op == CBPIR_OP_SLICE_INDEX {
-        let targs = DomainVec[TaggedArg].new()
-        defer targs.drop()
-        cur.parse_tagged_args(ins.op0, ins.op1, targs)?
-        if targs.len() < 2 { return Err(DirectError.InvalidCbpir("SLICE_INDEX requires 2 args")) }
-        let sv = eval_val(ctx, call_em, targs.index_get(0).payload)?
-        let st = cur.type_row(sv.type_id)?
-        if st.kind != CBPIR_TY_SLICE && st.kind != CBPIR_TY_SLICE_MUT {
-            return Err(DirectError.Fallback("direct_x86_64: SLICE_INDEX on non-slice type"))
-        }
-        let idx_v = eval_val(ctx, call_em, targs.index_get(1).payload)?
-        let idx_lay = cur.type_layout_for_abi(idx_v.type_id, ctx.abi)?
-        if !idx_lay.is_scalar || idx_lay.is_float || idx_lay.size <= 0 || idx_lay.size > 8 {
-            return Err(DirectError.Fallback("direct_x86_64: SLICE_INDEX unsupported index width"))
-        }
-        let mut s_tmp = false
-        let s_slot = match sv.loc {
-            X64ValLoc.StackSlot(o, sz, _, _) => {
-                if sz == 16 { o } else {
-                    let s = ctx.frame.alloc_temp_slot(16, 8)
-                    x64_materialize_to_slot(c, ctx.unit, ctx.abi, ctx.frame, sv, s, 16, false)
-                    s_tmp = true
-                    s
-                }
-            },
-            _ => {
-                let s = ctx.frame.alloc_temp_slot(16, 8)
-                x64_materialize_to_slot(c, ctx.unit, ctx.abi, ctx.frame, sv, s, 16, false)
-                s_tmp = true
-                s
-            },
-        }
-        let elay = cur.type_layout_for_abi(ins.type_id, ctx.abi)?
-        x64_val_load_gp(c, ctx.unit, ctx.abi, idx_v, reg_rcx())
-        let ibits = if idx_lay.size <= 1 { 8 } else if idx_lay.size <= 2 { 16 } else if idx_lay.size <= 4 { 32 } else { 64 }
-        if ibits < 64 { c.sign_or_zero_extend(reg_rcx(), ibits, idx_lay.is_signed) }
-        if (ins.flags & CBPIR_FLAG_INBOUNDS) == 0 {
-            let ok_lbl = c.new_label()
-            c.load_mem(reg_rax(), reg_rbp(), s_slot + 8, 8, false)
-            c.alu_rr(ALU_CMP, reg_rcx(), reg_rax(), 64)
-            c.jcc_label(X64Cond.B, ok_lbl)
-            c.ud2()
-            c.bind_label(ok_lbl)
-        }
-        c.load_mem(reg_rax(), reg_rbp(), s_slot, 8, false)
-        if s_tmp { ctx.frame.free_temp_slot(s_slot, 16, 8) }
-        if elay.size != 1 {
-            c.mov_ri64(reg_rdx(), builtin.bitcast[u64](elay.size))
-            c.imul_rr64(reg_rcx(), reg_rdx())
-        }
-        c.add_rr64(reg_rax(), reg_rcx())
-        let p_slot = ctx.frame.alloc_temp_slot(8, 8)
-        x64_store_gp_slot(c, reg_rax(), p_slot, 8)
-        let pl = X64Place {
-            rbp_off: None, ptr_slot: Some(p_slot), type_id: ins.type_id,
-            size: elay.size, is_float: elay.is_float, is_signed: elay.is_signed,
-            promoted_reg: None,
-        }
+        let pl = eval_slice_index_place(ctx, call_em, ins, true)?
         let out = load_place(ctx, pl)
-        ctx.frame.free_temp_slot(p_slot, 8, 8)
+        if let Some(ps) = pl.ptr_slot {
+            ctx.frame.free_temp_slot(ps, 8, 8)
+        }
         cache_ssa(ctx, inst_local, out)
         return Ok(out)
     }
