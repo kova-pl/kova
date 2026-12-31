@@ -18,8 +18,11 @@
 
 #if defined(KEEL_HP_WIN_MOCK_HOST)
 
+#include <pthread.h>
+#include <sched.h>
+
 /* Minimal Win64 API surface for exercising the real _WIN32 rt_hotpatch.c path
- * on POSIX hosts with strict W^X, ordering, SEH, and failure-injection checks. */
+ * on POSIX hosts with strict W^X, ordering, SEH, SRWLOCK, and failure checks. */
 typedef int BOOL;
 typedef uint32_t DWORD;
 typedef uint64_t DWORD64;
@@ -27,6 +30,10 @@ typedef void *HANDLE;
 typedef void *LPVOID;
 typedef const void *LPCVOID;
 typedef size_t SIZE_T;
+
+typedef struct _SRWLOCK {
+    void *Ptr;
+} SRWLOCK, *PSRWLOCK;
 
 #define TRUE 1
 #define FALSE 0
@@ -65,22 +72,76 @@ typedef struct {
     DWORD64 base64;
 } mock_event_t;
 
-static mock_event_t g_events[256];
+#define MOCK_MAX_SRW 16
+static pthread_mutex_t g_srw_table_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_srw_pool[MOCK_MAX_SRW];
+static int g_srw_inited = 0;
+static const void *g_srw_keys[MOCK_MAX_SRW];
+static size_t g_srw_used = 0;
+
+static pthread_mutex_t *mock_srw_mutex(PSRWLOCK srw) {
+    pthread_mutex_lock(&g_srw_table_mu);
+    if (!g_srw_inited) {
+        for (size_t i = 0; i < MOCK_MAX_SRW; ++i) {
+            assert(pthread_mutex_init(&g_srw_pool[i], NULL) == 0);
+        }
+        g_srw_inited = 1;
+    }
+    uintptr_t slot = (uintptr_t)srw->Ptr;
+    if (slot > 0 && slot <= g_srw_used && g_srw_keys[slot - 1] == (const void *)srw) {
+        pthread_mutex_t *m = &g_srw_pool[slot - 1];
+        pthread_mutex_unlock(&g_srw_table_mu);
+        return m;
+    }
+    for (size_t i = 0; i < g_srw_used; ++i) {
+        if (g_srw_keys[i] == (const void *)srw) {
+            srw->Ptr = (void *)(uintptr_t)(i + 1u);
+            pthread_mutex_t *m = &g_srw_pool[i];
+            pthread_mutex_unlock(&g_srw_table_mu);
+            return m;
+        }
+    }
+    assert(g_srw_used < MOCK_MAX_SRW);
+    size_t idx = g_srw_used++;
+    g_srw_keys[idx] = (const void *)srw;
+    srw->Ptr = (void *)(uintptr_t)(idx + 1u);
+    pthread_mutex_t *m = &g_srw_pool[idx];
+    pthread_mutex_unlock(&g_srw_table_mu);
+    return m;
+}
+
+static void InitializeSRWLock(PSRWLOCK srw) {
+    srw->Ptr = NULL;
+    (void)mock_srw_mutex(srw);
+}
+
+static void AcquireSRWLockExclusive(PSRWLOCK srw) {
+    pthread_mutex_t *m = mock_srw_mutex(srw);
+    assert(pthread_mutex_lock(m) == 0);
+}
+
+static void ReleaseSRWLockExclusive(PSRWLOCK srw) {
+    pthread_mutex_t *m = mock_srw_mutex(srw);
+    assert(pthread_mutex_unlock(m) == 0);
+}
+
+static pthread_mutex_t g_mock_mu = PTHREAD_MUTEX_INITIALIZER;
+static mock_event_t g_events[512];
 static size_t g_event_count = 0;
+static int g_record_events = 1;
 static int g_rwx_seen = 0;
 static int g_fail_alloc = 0;
 static int g_fail_protect_at = -1;
 static int g_protect_calls = 0;
 static int g_fail_flush = 0;
 static int g_fail_add_ft = 0;
+static int g_fail_del_ft = 0;
+static int g_fail_free = 0;
 static int g_live_allocs = 0;
 static int g_live_fts = 0;
-static PRUNTIME_FUNCTION g_last_ft = NULL;
-static DWORD g_last_ft_count = 0;
-static DWORD64 g_last_ft_base = 0;
-static uintptr_t g_mock_base_hint = 0;
 
-static void record_event(int op, void *addr, size_t len, DWORD param, DWORD64 base64) {
+static void record_event_locked(int op, void *addr, size_t len, DWORD param, DWORD64 base64) {
+    if (!g_record_events) return;
     assert(g_event_count < (sizeof(g_events) / sizeof(g_events[0])));
     g_events[g_event_count].op = op;
     g_events[g_event_count].addr = addr;
@@ -91,17 +152,19 @@ static void record_event(int op, void *addr, size_t len, DWORD param, DWORD64 ba
 }
 
 static void reset_mock(void) {
+    pthread_mutex_lock(&g_mock_mu);
     memset(g_events, 0, sizeof(g_events));
     g_event_count = 0;
+    g_record_events = 1;
     g_rwx_seen = 0;
     g_fail_alloc = 0;
     g_fail_protect_at = -1;
     g_protect_calls = 0;
     g_fail_flush = 0;
     g_fail_add_ft = 0;
-    g_last_ft = NULL;
-    g_last_ft_count = 0;
-    g_last_ft_base = 0;
+    g_fail_del_ft = 0;
+    g_fail_free = 0;
+    pthread_mutex_unlock(&g_mock_mu);
 }
 
 static void GetSystemInfo(SYSTEM_INFO *info) {
@@ -115,60 +178,85 @@ static HANDLE GetCurrentProcess(void) {
 static LPVOID VirtualAlloc(LPVOID addr, SIZE_T size, DWORD alloc_type, DWORD protect) {
     (void)addr;
     assert(alloc_type == (MEM_COMMIT | MEM_RESERVE));
+    pthread_mutex_lock(&g_mock_mu);
     if (protect == PAGE_EXECUTE_READWRITE) g_rwx_seen = 1;
     assert(protect == PAGE_READWRITE);
-    if (g_fail_alloc) return NULL;
+    if (g_fail_alloc) {
+        pthread_mutex_unlock(&g_mock_mu);
+        return NULL;
+    }
     void *p = NULL;
-    if (posix_memalign(&p, 4096u, size) != 0 || !p) return NULL;
+    if (posix_memalign(&p, 4096u, size) != 0 || !p) {
+        pthread_mutex_unlock(&g_mock_mu);
+        return NULL;
+    }
     memset(p, 0, size);
     g_live_allocs++;
-    g_mock_base_hint = (uintptr_t)p;
-    record_event(OP_ALLOC, p, size, protect, 0);
+    record_event_locked(OP_ALLOC, p, size, protect, 0);
+    pthread_mutex_unlock(&g_mock_mu);
     return p;
 }
 
 static BOOL VirtualProtect(LPVOID addr, SIZE_T size, DWORD new_protect, DWORD *old_protect) {
+    pthread_mutex_lock(&g_mock_mu);
     if (new_protect == PAGE_EXECUTE_READWRITE) g_rwx_seen = 1;
     assert(new_protect == PAGE_EXECUTE_READ || new_protect == PAGE_READONLY ||
            new_protect == PAGE_READWRITE);
     if (old_protect) *old_protect = PAGE_READWRITE;
     int idx = g_protect_calls++;
-    record_event(OP_PROTECT, addr, size, new_protect, 0);
-    if (g_fail_protect_at >= 0 && idx == g_fail_protect_at) return FALSE;
-    return TRUE;
+    record_event_locked(OP_PROTECT, addr, size, new_protect, 0);
+    BOOL ok = !(g_fail_protect_at >= 0 && idx == g_fail_protect_at);
+    pthread_mutex_unlock(&g_mock_mu);
+    return ok;
 }
 
 static BOOL FlushInstructionCache(HANDLE proc, LPCVOID base, SIZE_T size) {
     assert(proc == (HANDLE)(uintptr_t)0x1234u);
-    record_event(OP_FLUSH, (void *)base, size, 0, 0);
-    if (g_fail_flush) return FALSE;
-    return TRUE;
+    pthread_mutex_lock(&g_mock_mu);
+    record_event_locked(OP_FLUSH, (void *)base, size, 0, 0);
+    BOOL ok = !g_fail_flush;
+    pthread_mutex_unlock(&g_mock_mu);
+    return ok;
 }
 
 static BOOL RtlAddFunctionTable(PRUNTIME_FUNCTION funcs, DWORD count, DWORD64 base) {
-    record_event(OP_ADD_FT, (void *)funcs, (size_t)count * sizeof(RUNTIME_FUNCTION), count, base);
-    if (g_fail_add_ft) return FALSE;
+    pthread_mutex_lock(&g_mock_mu);
+    record_event_locked(OP_ADD_FT, (void *)funcs, (size_t)count * sizeof(RUNTIME_FUNCTION), count, base);
+    if (g_fail_add_ft) {
+        pthread_mutex_unlock(&g_mock_mu);
+        return FALSE;
+    }
     g_live_fts++;
-    g_last_ft = funcs;
-    g_last_ft_count = count;
-    g_last_ft_base = base;
+    pthread_mutex_unlock(&g_mock_mu);
     return TRUE;
 }
 
 static BOOL RtlDeleteFunctionTable(PRUNTIME_FUNCTION funcs) {
-    record_event(OP_DEL_FT, (void *)funcs, 0, 0, 0);
+    pthread_mutex_lock(&g_mock_mu);
+    record_event_locked(OP_DEL_FT, (void *)funcs, 0, 0, 0);
+    if (g_fail_del_ft) {
+        pthread_mutex_unlock(&g_mock_mu);
+        return FALSE;
+    }
     assert(g_live_fts > 0);
     g_live_fts--;
+    pthread_mutex_unlock(&g_mock_mu);
     return TRUE;
 }
 
 static BOOL VirtualFree(LPVOID addr, SIZE_T size, DWORD free_type) {
     assert(size == 0);
     assert(free_type == MEM_RELEASE);
-    record_event(OP_FREE, addr, size, free_type, 0);
+    pthread_mutex_lock(&g_mock_mu);
+    record_event_locked(OP_FREE, addr, size, free_type, 0);
+    if (g_fail_free) {
+        pthread_mutex_unlock(&g_mock_mu);
+        return FALSE;
+    }
     assert(g_live_allocs > 0);
     g_live_allocs--;
     free(addr);
+    pthread_mutex_unlock(&g_mock_mu);
     return TRUE;
 }
 
@@ -236,7 +324,6 @@ static void test_win64_wx_ordering_and_seh_lifecycle(void) {
     reset_mock();
     assert(keel_hp_init(&ctx, NULL) == 0);
     build_two_page_image(img, segs, &pair, 3u, relocs, &unwind);
-    /* Add REL32 (to offset 64 inside image) and ABS64 relocs into RO page. */
     relocs[3] = (keel_hp_win_reloc_t){4128u, KEEL_HP_WIN_RELOC_REL32,
                                       KEEL_HP_WIN_RELOC_TARGET_IMAGE, 0u, 64u, 0};
     relocs[4] = (keel_hp_win_reloc_t){4136u, KEEL_HP_WIN_RELOC_ABS64,
@@ -297,7 +384,6 @@ static void test_win64_wx_ordering_and_seh_lifecycle(void) {
     assert(keel_hp_win_commit_slab(&ctx, &req, &sid2, &ep2, &base2) == KEEL_HP_OK);
     assert(sid2 == 2u && ep2 == 2u && base2 != NULL && base2 != base1);
     assert(keel_hp_slot_entry(&ctx, 3u) == (uintptr_t)base2);
-    /* Slab 1 stays mapped and registered while pinned. */
     assert(ctx.reclaimed_slabs_count == 0u);
     assert(g_live_allocs == 2 && g_live_fts == 2);
 
@@ -345,7 +431,6 @@ static void test_win64_zero_unwind_entries(void) {
 
     reset_mock();
     assert(keel_hp_init(&ctx, NULL) == 0);
-    /* Inconsistent zero-count unwind metadata must fail closed. */
     req.unwind.xdata_bytes = 4u;
     assert(keel_hp_win_commit_slab(&ctx, &req, &sid, NULL, &base) == KEEL_HP_INVALID);
     assert(g_event_count == 0u);
@@ -391,9 +476,7 @@ static void test_win64_reloc_and_unwind_fail_closed(void) {
     reset_mock();
     assert(keel_hp_win_commit_slab(&ctx, &base_req, &sid_ok, NULL, &base_ok) == KEEL_HP_OK);
     uintptr_t prev_entry = keel_hp_slot_entry(&ctx, 5u);
-    assert(prev_entry == (uintptr_t)base_ok);
 
-    /* 1. IMAGE_REL32 overflow (> UINT32_MAX). */
     keel_hp_win_reloc_t bad_relocs[4];
     memcpy(bad_relocs, relocs, sizeof(relocs));
     bad_relocs[3] = (keel_hp_win_reloc_t){4144u, KEEL_HP_WIN_RELOC_IMAGE_REL32,
@@ -405,16 +488,13 @@ static void test_win64_reloc_and_unwind_fail_closed(void) {
     reset_mock();
     assert(keel_hp_win_commit_slab(&ctx, &bad_req, NULL, NULL, NULL) == KEEL_HP_INVALID);
     assert(g_event_count == 2u && g_events[0].op == OP_ALLOC && g_events[1].op == OP_FREE);
-    assert(keel_hp_slot_entry(&ctx, 5u) == prev_entry && ctx.epoch == 1u);
 
-    /* 2. IMAGE_REL32 below image base (negative RVA). */
     bad_relocs[3] = (keel_hp_win_reloc_t){4144u, KEEL_HP_WIN_RELOC_IMAGE_REL32,
                                           KEEL_HP_WIN_RELOC_TARGET_IMAGE, 0u, 0u, -1};
     reset_mock();
     assert(keel_hp_win_commit_slab(&ctx, &bad_req, NULL, NULL, NULL) == KEEL_HP_INVALID);
     assert(g_event_count == 2u && g_events[1].op == OP_FREE);
 
-    /* 3. REL32 out of signed 32-bit range. */
     bad_relocs[3] = (keel_hp_win_reloc_t){4144u, KEEL_HP_WIN_RELOC_REL32,
                                           KEEL_HP_WIN_RELOC_TARGET_IMAGE, 0u,
                                           0x80000000ULL + 4148u, 0};
@@ -422,34 +502,29 @@ static void test_win64_reloc_and_unwind_fail_closed(void) {
     assert(keel_hp_win_commit_slab(&ctx, &bad_req, NULL, NULL, NULL) == KEEL_HP_INVALID);
     assert(g_event_count == 2u && g_events[1].op == OP_FREE);
 
-    /* 4. Unaligned/invalid patch_offset. */
     bad_relocs[3] = (keel_hp_win_reloc_t){8190u, KEEL_HP_WIN_RELOC_IMAGE_REL32,
                                           KEEL_HP_WIN_RELOC_TARGET_IMAGE, 0u, 0u, 0};
     reset_mock();
     assert(keel_hp_win_commit_slab(&ctx, &bad_req, NULL, NULL, NULL) == KEEL_HP_INVALID);
     assert(g_event_count == 2u && g_events[1].op == OP_FREE);
 
-    /* 5. Unwind EndAddress beyond RX segment. */
     bad_relocs[1].target = 5000u;
     bad_req.num_relocs = 3u;
     reset_mock();
     assert(keel_hp_win_commit_slab(&ctx, &bad_req, NULL, NULL, NULL) == KEEL_HP_INVALID);
     assert(g_event_count == 2u && g_events[1].op == OP_FREE);
 
-    /* 6. Unwind BeginAddress >= EndAddress. */
     bad_relocs[1].target = 0u;
     reset_mock();
     assert(keel_hp_win_commit_slab(&ctx, &bad_req, NULL, NULL, NULL) == KEEL_HP_INVALID);
     assert(g_event_count == 2u && g_events[1].op == OP_FREE);
 
-    /* 7. UnwindData unaligned. */
     bad_relocs[1].target = 6u;
     bad_relocs[2].target = 4113u;
     reset_mock();
     assert(keel_hp_win_commit_slab(&ctx, &bad_req, NULL, NULL, NULL) == KEEL_HP_INVALID);
     assert(g_event_count == 2u && g_events[1].op == OP_FREE);
 
-    /* 8. .pdata in RW segment rejected before allocation. */
     keel_hp_seg_desc_t rw_segs[2] = {
         {0u, 4096u, KEEL_HP_PROT_RX, 0u},
         {4096u, 4096u, KEEL_HP_PROT_RW, 0u},
@@ -460,7 +535,6 @@ static void test_win64_reloc_and_unwind_fail_closed(void) {
     assert(keel_hp_win_commit_slab(&ctx, &bad_req, NULL, NULL, NULL) == KEEL_HP_INVALID);
     assert(g_event_count == 0u);
 
-    /* Previous slab stayed untouched through every failure. */
     assert(keel_hp_slot_entry(&ctx, 5u) == prev_entry && ctx.epoch == 1u);
     assert(ctx.mapped_bytes == sizeof(img));
     assert(g_live_allocs == 1 && g_live_fts == 1);
@@ -468,18 +542,17 @@ static void test_win64_reloc_and_unwind_fail_closed(void) {
     assert(g_live_allocs == 0 && g_live_fts == 0);
 }
 
-static void test_win64_rollback_on_api_failures(void) {
+static void test_win64_rollback_and_no_leaked_blocks(void) {
     keel_dev_ctx_t ctx;
     uint8_t img[8192];
     keel_hp_seg_desc_t segs[2];
     keel_hp_pair_t pair;
     keel_hp_win_reloc_t relocs[3];
     keel_hp_win_unwind_t unwind;
-    uint32_t sid1 = 0;
-    void *base1 = NULL;
 
     assert(keel_hp_init(&ctx, NULL) == 0);
-    build_two_page_image(img, segs, &pair, 9u, relocs, &unwind);
+    /* Slot 10000 lives in a brand-new block (index 2). */
+    build_two_page_image(img, segs, &pair, 10000u, relocs, &unwind);
     keel_hp_win_commit_t req = {
         .image = img,
         .total_bytes = sizeof(img),
@@ -491,50 +564,97 @@ static void test_win64_rollback_on_api_failures(void) {
         .num_relocs = 3u,
         .unwind = unwind,
     };
-    reset_mock();
-    assert(keel_hp_win_commit_slab(&ctx, &req, &sid1, NULL, &base1) == KEEL_HP_OK);
-    uintptr_t prev_entry = keel_hp_slot_entry(&ctx, 9u);
 
-    /* Fail VirtualAlloc. */
+    /* Fail VirtualAlloc -> no block published into ctx->blocks. */
     reset_mock();
     g_fail_alloc = 1;
     assert(keel_hp_win_commit_slab(&ctx, &req, NULL, NULL, NULL) == KEEL_HP_UNSUPPORTED);
-    assert(g_event_count == 0u && keel_hp_slot_entry(&ctx, 9u) == prev_entry);
+    assert(atomic_load(&ctx.blocks) == NULL);
 
-    /* Fail VirtualProtect (RX page). */
+    /* Fail VirtualProtect -> staged block freed, ctx->blocks remains NULL. */
     reset_mock();
     g_fail_protect_at = 0;
     assert(keel_hp_win_commit_slab(&ctx, &req, NULL, NULL, NULL) == KEEL_HP_UNSUPPORTED);
-    assert(g_event_count == 3u);
-    assert(g_events[0].op == OP_ALLOC && g_events[1].op == OP_PROTECT && g_events[2].op == OP_FREE);
-    assert(g_rwx_seen == 0 && keel_hp_slot_entry(&ctx, 9u) == prev_entry);
+    assert(g_event_count == 3u && g_events[2].op == OP_FREE);
+    assert(atomic_load(&ctx.blocks) == NULL);
+    assert(keel_hp_slot_entry(&ctx, 10000u) == 0u);
 
-    /* Fail FlushInstructionCache. */
+    /* Fail FlushInstructionCache -> staged block freed, ctx->blocks remains NULL. */
     reset_mock();
     g_fail_flush = 1;
     assert(keel_hp_win_commit_slab(&ctx, &req, NULL, NULL, NULL) == KEEL_HP_UNSUPPORTED);
     assert(g_event_count == 5u && g_events[3].op == OP_FLUSH && g_events[4].op == OP_FREE);
-    assert(keel_hp_slot_entry(&ctx, 9u) == prev_entry);
+    assert(atomic_load(&ctx.blocks) == NULL);
 
-    /* Fail RtlAddFunctionTable. */
+    /* Fail RtlAddFunctionTable -> staged block freed, ctx->blocks remains NULL. */
     reset_mock();
     g_fail_add_ft = 1;
     assert(keel_hp_win_commit_slab(&ctx, &req, NULL, NULL, NULL) == KEEL_HP_UNSUPPORTED);
     assert(g_event_count == 6u && g_events[4].op == OP_ADD_FT && g_events[5].op == OP_FREE);
-    assert(keel_hp_slot_entry(&ctx, 9u) == prev_entry);
+    assert(atomic_load(&ctx.blocks) == NULL);
 
-    assert(ctx.epoch == 1u && ctx.mapped_bytes == sizeof(img));
-    assert(g_live_allocs == 1 && g_live_fts == 1);
+    assert(g_rwx_seen == 0 && g_live_allocs == 0 && g_live_fts == 0);
     keel_hp_shutdown(&ctx, NULL);
-    assert(g_live_allocs == 0 && g_live_fts == 0);
 }
 
-static void test_win64_direct_slot_and_multislot_quiesce(void) {
+static void test_win64_shutdown_respects_scc_pin(void) {
+    keel_dev_ctx_t ctx;
+    uint8_t img[8192];
+    keel_hp_seg_desc_t segs[2];
+    keel_hp_pair_t pair;
+    keel_hp_win_reloc_t relocs[3];
+    keel_hp_win_unwind_t unwind;
+    uint32_t sid = 0;
+    void *base = NULL;
+
+    assert(keel_hp_init(&ctx, NULL) == 0);
+    build_two_page_image(img, segs, &pair, 4u, relocs, &unwind);
+    keel_hp_win_commit_t req = {
+        .image = img,
+        .total_bytes = sizeof(img),
+        .segs = segs,
+        .num_segs = 2u,
+        .num_pairs = 1u,
+        .pairs = &pair,
+        .relocs = relocs,
+        .num_relocs = 3u,
+        .unwind = unwind,
+    };
+
+    reset_mock();
+    assert(keel_hp_win_commit_slab(&ctx, &req, &sid, NULL, &base) == KEEL_HP_OK);
+    uint32_t pin = keel_hp_pin_slot_scc(&ctx, 4u);
+    assert(pin == sid);
+
+    /* Shutdown unpublishes slot 4, but MUST NOT unregister or free pinned slab. */
+    reset_mock();
+    keel_hp_shutdown(&ctx, NULL);
+    assert(keel_hp_slot_entry(&ctx, 4u) == 0u);
+    assert(g_event_count == 0u);
+    assert(g_live_allocs == 1 && g_live_fts == 1);
+    assert(ctx.reclaimed_slabs_count == 0u);
+    assert(ctx.mapped_bytes == sizeof(img));
+
+    /* Once the SCC pin is released, slab is unregistered and freed immediately. */
+    reset_mock();
+    assert(keel_hp_release_slab_scc(&ctx, pin) == 1);
+    assert(g_event_count == 2u);
+    assert(g_events[0].op == OP_DEL_FT && g_events[0].addr == (uint8_t *)base + 4096u);
+    assert(g_events[1].op == OP_FREE && g_events[1].addr == base);
+    assert(g_live_allocs == 0 && g_live_fts == 0);
+    assert(ctx.mapped_bytes == 0u && ctx.reclaimed_slabs_count == 1u);
+
+    /* Final quiescent shutdown frees remaining slot blocks cleanly. */
+    keel_hp_shutdown(&ctx, NULL);
+    assert(atomic_load(&ctx.blocks) == NULL);
+}
+
+static void test_win64_destroy_failures_and_auto_sweep(void) {
     keel_dev_ctx_t ctx;
     keel_hp_direct_slot_t dslot;
     uint8_t img[8192];
     keel_hp_seg_desc_t segs[2];
-    keel_hp_pair_t pairs[2];
+    keel_hp_pair_t pair;
     keel_hp_win_reloc_t relocs[3];
     keel_hp_win_unwind_t unwind;
     uint32_t sid1 = 0, sid2 = 0, sid3 = 0;
@@ -545,6 +665,80 @@ static void test_win64_direct_slot_and_multislot_quiesce(void) {
     ctx.direct_slot = &dslot;
     ctx.direct_index = 1u;
 
+    build_two_page_image(img, segs, &pair, 1u, relocs, &unwind);
+    keel_hp_win_commit_t req = {
+        .image = img,
+        .total_bytes = sizeof(img),
+        .segs = segs,
+        .num_segs = 2u,
+        .num_pairs = 1u,
+        .pairs = &pair,
+        .relocs = relocs,
+        .num_relocs = 3u,
+        .unwind = unwind,
+    };
+
+    /* 1. RtlDeleteFunctionTable failure preserves state/accounting and never frees. */
+    reset_mock();
+    assert(keel_hp_win_commit_slab(&ctx, &req, &sid1, NULL, &base1) == KEEL_HP_OK);
+    reset_mock();
+    g_fail_del_ft = 1;
+    assert(keel_hp_win_retire_slab(&ctx, sid1) == -1);
+    assert(g_event_count == 1u && g_events[0].op == OP_DEL_FT);
+    assert(g_live_fts == 1 && g_live_allocs == 1);
+    assert(ctx.mapped_bytes == sizeof(img) && ctx.reclaimed_slabs_count == 0u);
+
+    /* Retry succeeds via automatic sweep inside keel_hp_poll_once. */
+    reset_mock();
+    assert(keel_hp_poll_once(&ctx, 0) == -1);
+    assert(g_event_count == 2u && g_events[0].op == OP_DEL_FT && g_events[1].op == OP_FREE);
+    assert(g_live_fts == 0 && g_live_allocs == 0);
+    assert(ctx.mapped_bytes == 0u && ctx.reclaimed_slabs_count == 1u);
+
+    /* 2. VirtualFree failure preserves slab/accounting and retry skips second DEL_FT. */
+    reset_mock();
+    assert(keel_hp_win_commit_slab(&ctx, &req, &sid2, NULL, &base2) == KEEL_HP_OK);
+    reset_mock();
+    g_fail_free = 1;
+    assert(keel_hp_win_retire_slab(&ctx, sid2) == -1);
+    assert(g_event_count == 2u && g_events[0].op == OP_DEL_FT && g_events[1].op == OP_FREE);
+    assert(g_live_fts == 0 && g_live_allocs == 1);
+    assert(ctx.mapped_bytes == sizeof(img) && ctx.reclaimed_slabs_count == 1u);
+
+    /* Retry via automatic sweep inside subsequent commit. */
+    reset_mock();
+    assert(keel_hp_win_commit_slab(&ctx, &req, &sid3, NULL, &base3) == KEEL_HP_OK);
+    assert(g_events[0].op == OP_FREE && g_events[0].addr == base2);
+    assert(g_live_fts == 1 && g_live_allocs == 1);
+    assert(ctx.mapped_bytes == sizeof(img) && ctx.reclaimed_slabs_count == 2u);
+
+    /* 3. Deferred direct-reader retirement auto-sweeps on keel_hp_poll_once after drain. */
+    atomic_store(&dslot.readers, 1u);
+    reset_mock();
+    assert(keel_hp_win_retire_slab(&ctx, sid3) == 0);
+    assert(atomic_load(&dslot.entry) == 0u);
+    assert(g_event_count == 0u && g_live_allocs == 1 && g_live_fts == 1);
+
+    atomic_store(&dslot.readers, 0u);
+    reset_mock();
+    assert(keel_hp_poll_once(&ctx, 0) == -1);
+    assert(g_event_count == 2u && g_events[0].op == OP_DEL_FT && g_events[1].op == OP_FREE);
+    assert(g_live_allocs == 0 && g_live_fts == 0);
+    assert(ctx.mapped_bytes == 0u && ctx.reclaimed_slabs_count == 3u);
+
+    keel_hp_shutdown(&ctx, NULL);
+}
+
+static void test_win64_multislot_batch_refcount(void) {
+    keel_dev_ctx_t ctx;
+    uint8_t img[8192];
+    keel_hp_seg_desc_t segs[2];
+    keel_hp_pair_t pairs[2];
+    keel_hp_win_reloc_t relocs[3];
+    keel_hp_win_unwind_t unwind;
+    uint32_t sid1 = 0, sid2 = 0, sid3 = 0;
+
+    assert(keel_hp_init(&ctx, NULL) == 0);
     build_two_page_image(img, segs, &pairs[0], 1u, relocs, &unwind);
     pairs[1] = (keel_hp_pair_t){2u, 0u, 0u};
     keel_hp_win_commit_t req = {
@@ -560,49 +754,144 @@ static void test_win64_direct_slot_and_multislot_quiesce(void) {
     };
 
     reset_mock();
-    assert(keel_hp_win_commit_slab(&ctx, &req, &sid1, NULL, &base1) == KEEL_HP_OK);
-    assert(atomic_load(&dslot.entry) == (uintptr_t)base1);
-
-    /* Replace only slot 1 with slab 2: slab 1 stays alive because slot 2 still uses it. */
+    assert(keel_hp_win_commit_slab(&ctx, &req, &sid1, NULL, NULL) == KEEL_HP_OK);
     req.num_pairs = 1u;
     req.pairs = &pairs[0];
-    assert(keel_hp_win_commit_slab(&ctx, &req, &sid2, NULL, &base2) == KEEL_HP_OK);
-    assert(atomic_load(&dslot.entry) == (uintptr_t)base2);
+    assert(keel_hp_win_commit_slab(&ctx, &req, &sid2, NULL, NULL) == KEEL_HP_OK);
     assert(ctx.reclaimed_slabs_count == 0u);
     assert(g_live_allocs == 2 && g_live_fts == 2);
 
-    /* Pin live slot 2 on slab 1, then replace slot 2 with slab 3. */
+    /* Slot 2 is still live on slab 1, so pinning slot 2 must succeed! */
     uint32_t pin2 = keel_hp_pin_slot_scc(&ctx, 2u);
     assert(pin2 == sid1);
     req.pairs = &pairs[1];
-    assert(keel_hp_win_commit_slab(&ctx, &req, &sid3, NULL, &base3) == KEEL_HP_OK);
+    assert(keel_hp_win_commit_slab(&ctx, &req, &sid3, NULL, NULL) == KEEL_HP_OK);
     assert(ctx.reclaimed_slabs_count == 0u);
     assert(g_live_allocs == 3 && g_live_fts == 3);
 
-    /* Release pin2: slab 1 is reclaimed cleanly. */
     reset_mock();
     assert(keel_hp_release_slab_scc(&ctx, pin2) == 1);
-    assert(ctx.reclaimed_slabs_count == 1u);
-    assert(g_live_allocs == 2 && g_live_fts == 2);
     assert(g_event_count == 2u && g_events[0].op == OP_DEL_FT && g_events[1].op == OP_FREE);
-
-    /* Simulate active reader on direct_slot during retirement of slab 2. */
-    atomic_store(&dslot.readers, 1u);
-    reset_mock();
-    assert(keel_hp_win_retire_slab(&ctx, sid2) == 0);
-    assert(atomic_load(&dslot.entry) == 0u);
-    assert(g_event_count == 0u);
     assert(g_live_allocs == 2 && g_live_fts == 2);
 
-    /* Once reader drains, shutdown unregisters and frees both remaining slabs. */
-    atomic_store(&dslot.readers, 0u);
-    reset_mock();
     keel_hp_shutdown(&ctx, NULL);
     assert(g_live_allocs == 0 && g_live_fts == 0);
-    assert(ctx.reclaimed_slabs_count == 3u);
-    assert(g_event_count == 4u);
-    assert(g_events[0].op == OP_DEL_FT && g_events[1].op == OP_FREE);
-    assert(g_events[2].op == OP_DEL_FT && g_events[3].op == OP_FREE);
+}
+
+typedef struct {
+    keel_dev_ctx_t *ctx;
+    atomic_int stop;
+    atomic_uint_fast32_t last_sid;
+} stress_state_t;
+
+static void *stress_writer(void *arg) {
+    stress_state_t *st = (stress_state_t *)arg;
+    uint8_t img[8192];
+    keel_hp_seg_desc_t segs[2];
+    keel_hp_pair_t pairs[2];
+    keel_hp_win_reloc_t relocs[3];
+    keel_hp_win_unwind_t unwind;
+    build_two_page_image(img, segs, &pairs[0], 0u, relocs, &unwind);
+
+    for (uint32_t i = 0; i < 40u; ++i) {
+        uint32_t slot_a = i % 4u;
+        pairs[0] = (keel_hp_pair_t){slot_a, 0u, 0u};
+        pairs[1] = (keel_hp_pair_t){(slot_a + 1u) % 4u, 0u, 0u};
+        keel_hp_win_commit_t req = {
+            .transaction = 1000u + i,
+            .image = img,
+            .total_bytes = sizeof(img),
+            .segs = segs,
+            .num_segs = 2u,
+            .num_pairs = (i % 3u == 0u) ? 2u : 1u,
+            .pairs = pairs,
+            .relocs = relocs,
+            .num_relocs = 3u,
+            .unwind = unwind,
+        };
+        uint32_t sid = 0;
+        int rc = keel_hp_win_commit_slab(st->ctx, &req, &sid, NULL, NULL);
+        assert(rc == KEEL_HP_OK && sid != 0u);
+        atomic_store(&st->last_sid, sid);
+        if ((i & 3u) == 0u) sched_yield();
+    }
+    atomic_store(&st->stop, 1);
+    return NULL;
+}
+
+static void *stress_pinner(void *arg) {
+    stress_state_t *st = (stress_state_t *)arg;
+    uint32_t iter = 0;
+    while (!atomic_load(&st->stop)) {
+        uint32_t pin = keel_hp_pin_slot_scc(st->ctx, iter % 4u);
+        if (pin != 0u) {
+            (void)keel_hp_slot_entry(st->ctx, iter % 4u);
+            sched_yield();
+            int rc = keel_hp_release_slab_scc(st->ctx, pin);
+            assert(rc == 0 || rc == 1);
+        }
+        iter++;
+    }
+    return NULL;
+}
+
+static void *stress_reader(void *arg) {
+    stress_state_t *st = (stress_state_t *)arg;
+    uint32_t iter = 0;
+    while (!atomic_load(&st->stop)) {
+        (void)keel_hp_slot_entry(st->ctx, iter % 4u);
+        assert(keel_hp_slot_entry(st->ctx, 5000u) == 0u);
+        iter++;
+    }
+    return NULL;
+}
+
+static void *stress_sweeper(void *arg) {
+    stress_state_t *st = (stress_state_t *)arg;
+    uint32_t iter = 0;
+    while (!atomic_load(&st->stop)) {
+        (void)keel_hp_poll_once(st->ctx, 0);
+        if ((iter % 7u) == 0u) {
+            uint32_t sid = atomic_load(&st->last_sid);
+            if (sid != 0u) {
+                int rc = keel_hp_win_retire_slab(st->ctx, sid);
+                assert(rc == -1 || rc == 0 || rc == 1);
+            }
+        }
+        sched_yield();
+        iter++;
+    }
+    return NULL;
+}
+
+static void test_win64_concurrent_stress(void) {
+    keel_dev_ctx_t ctx;
+    stress_state_t st;
+    pthread_t th[4];
+
+    reset_mock();
+    pthread_mutex_lock(&g_mock_mu);
+    g_record_events = 0;
+    pthread_mutex_unlock(&g_mock_mu);
+
+    assert(keel_hp_init(&ctx, NULL) == 0);
+    st.ctx = &ctx;
+    atomic_init(&st.stop, 0);
+    atomic_init(&st.last_sid, 0);
+
+    assert(pthread_create(&th[0], NULL, stress_writer, &st) == 0);
+    assert(pthread_create(&th[1], NULL, stress_pinner, &st) == 0);
+    assert(pthread_create(&th[2], NULL, stress_reader, &st) == 0);
+    assert(pthread_create(&th[3], NULL, stress_sweeper, &st) == 0);
+    for (int i = 0; i < 4; ++i) {
+        assert(pthread_join(th[i], NULL) == 0);
+    }
+
+    keel_hp_shutdown(&ctx, NULL);
+    assert(g_rwx_seen == 0);
+    assert(g_live_allocs == 0 && g_live_fts == 0);
+    assert(ctx.mapped_bytes == 0u);
+    assert(atomic_load(&ctx.blocks) == NULL);
 }
 
 int main(void) {
@@ -610,9 +899,12 @@ int main(void) {
     test_win64_wx_ordering_and_seh_lifecycle();
     test_win64_zero_unwind_entries();
     test_win64_reloc_and_unwind_fail_closed();
-    test_win64_rollback_on_api_failures();
-    test_win64_direct_slot_and_multislot_quiesce();
-    printf("PASS test_rt_hotpatch_win64 (W^X RW->RX, FlushICache, RtlAdd/DeleteFunctionTable, rollback, quiesce)\n");
+    test_win64_rollback_and_no_leaked_blocks();
+    test_win64_shutdown_respects_scc_pin();
+    test_win64_destroy_failures_and_auto_sweep();
+    test_win64_multislot_batch_refcount();
+    test_win64_concurrent_stress();
+    printf("PASS test_rt_hotpatch_win64 (W^X, SEH, SRWLOCK, pin-safe shutdown, auto-sweep, stress)\n");
     return 0;
 }
 

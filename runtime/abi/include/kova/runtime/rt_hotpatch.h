@@ -151,6 +151,10 @@ typedef struct keel_dev_ctx {
     uint32_t reclaimed_slabs_count;
     keel_hp_direct_slot_t *direct_slot;
     uint32_t direct_index;
+#if defined(_WIN32)
+    /* Opaque SRWLOCK storage (sizeof(SRWLOCK) == sizeof(void *) on Windows). */
+    void *win_lock;
+#endif
 
     keel_hp_slab_t slabs[KEEL_HP_MAX_SLABS];
 } keel_dev_ctx_t;

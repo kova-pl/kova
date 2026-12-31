@@ -13,6 +13,7 @@
 
 #include <limits.h>
 
+_Static_assert(sizeof(SRWLOCK) <= sizeof(void *), "Win32 SRWLOCK must fit in keel_dev_ctx.win_lock");
 #if defined(_M_X64) || defined(__x86_64__)
 _Static_assert(sizeof(RUNTIME_FUNCTION) == 12, "Win64 RUNTIME_FUNCTION must be 12 bytes");
 #endif
@@ -33,6 +34,30 @@ struct hp_block {
     uint32_t index;
     struct hp_slot slots[KEEL_HP_BLOCK_SIZE];
 };
+
+static inline void hp_win_lock(keel_dev_ctx_t *ctx) {
+    AcquireSRWLockExclusive((PSRWLOCK)&ctx->win_lock);
+}
+
+static inline void hp_win_unlock(keel_dev_ctx_t *ctx) {
+    ReleaseSRWLockExclusive((PSRWLOCK)&ctx->win_lock);
+}
+
+static inline struct hp_block *hp_win_load_block_ptr(KEEL_HP_ATOMIC(struct hp_block *) const *p) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    return (struct hp_block *)InterlockedCompareExchangePointer((PVOID volatile *)p, NULL, NULL);
+#else
+    return atomic_load_explicit((KEEL_HP_ATOMIC(struct hp_block *) *)p, memory_order_acquire);
+#endif
+}
+
+static inline void hp_win_store_block_ptr(KEEL_HP_ATOMIC(struct hp_block *) *p, struct hp_block *v) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    (void)InterlockedExchangePointer((PVOID volatile *)p, (PVOID)v);
+#else
+    atomic_store_explicit(p, v, memory_order_release);
+#endif
+}
 
 static inline uintptr_t hp_win_load_ptr(const KEEL_HP_ATOMIC(uintptr_t) *p) {
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -82,25 +107,39 @@ static inline uint64_t hp_win_fetch_add_u64(KEEL_HP_ATOMIC(uint64_t) *p, uint64_
 #endif
 }
 
-static struct hp_slot *hp_win_slot(keel_dev_ctx_t *ctx, uint32_t id, bool create) {
+static struct hp_slot *hp_win_slot_locked(keel_dev_ctx_t *ctx, struct hp_block **staged,
+                                          uint32_t id, bool create) {
     if (!ctx) return NULL;
     uint32_t index = id / KEEL_HP_BLOCK_SIZE;
-    struct hp_block *b = ctx->blocks;
+    struct hp_block *b = hp_win_load_block_ptr(&ctx->blocks);
     while (b && b->index != index)
         b = b->next;
-    if (!b && create) {
+    if (!b && staged) {
+        b = *staged;
+        while (b && b->index != index)
+            b = b->next;
+    }
+    if (!b && create && staged) {
         b = (struct hp_block *)calloc(1, sizeof(*b));
         if (!b) return NULL;
         b->index = index;
         for (size_t i = 0; i < KEEL_HP_BLOCK_SIZE; ++i)
             b->slots[i].cell = &b->slots[i].entry;
-        b->next = ctx->blocks;
-        ctx->blocks = b;
+        b->next = *staged;
+        *staged = b;
     }
     return b ? &b->slots[id % KEEL_HP_BLOCK_SIZE] : NULL;
 }
 
-static keel_hp_slab_t *hp_win_find_slab(keel_dev_ctx_t *ctx, uint32_t slab_id) {
+static void hp_win_free_blocks(struct hp_block *head) {
+    while (head) {
+        struct hp_block *b = head;
+        head = b->next;
+        free(b);
+    }
+}
+
+static keel_hp_slab_t *hp_win_find_slab_locked(keel_dev_ctx_t *ctx, uint32_t slab_id) {
     if (!ctx || slab_id == 0) return NULL;
     for (size_t i = 0; i < KEEL_HP_MAX_SLABS; ++i) {
         if (ctx->slabs[i].active && ctx->slabs[i].slab_id == slab_id) return &ctx->slabs[i];
@@ -108,25 +147,40 @@ static keel_hp_slab_t *hp_win_find_slab(keel_dev_ctx_t *ctx, uint32_t slab_id) {
     return NULL;
 }
 
+static int hp_win_has_live_slot_locked(const keel_dev_ctx_t *ctx, uint32_t slab_id) {
+    for (struct hp_block *b = hp_win_load_block_ptr(&ctx->blocks); b; b = b->next) {
+        for (size_t i = 0; i < KEEL_HP_BLOCK_SIZE; ++i) {
+            if (b->slots[i].legacy_slab == slab_id) return 1;
+        }
+    }
+    return 0;
+}
+
 static int hp_win_direct_busy(const keel_dev_ctx_t *ctx) {
     return ctx && ctx->direct_slot && hp_win_load_ptr(&ctx->direct_slot->readers) != 0;
 }
 
-static void hp_win_destroy_slab(keel_dev_ctx_t *ctx, keel_hp_slab_t *slab) {
-    if (!slab) return;
-    free(slab->batch_meta);
-    slab->batch_meta = NULL;
-    if (!slab->active) return;
+static int hp_win_destroy_slab_locked(keel_dev_ctx_t *ctx, keel_hp_slab_t *slab) {
+    if (!slab || !slab->active) return KEEL_HP_OK;
 #if defined(_M_X64) || defined(__x86_64__)
     if (slab->committed && slab->eh_frame_addr != 0 && slab->eh_frame_size > 0) {
-        (void)RtlDeleteFunctionTable((PRUNTIME_FUNCTION)slab->eh_frame_addr);
+        if (!RtlDeleteFunctionTable((PRUNTIME_FUNCTION)slab->eh_frame_addr)) {
+            slab->retired_pending = 1;
+            return KEEL_HP_UNSUPPORTED;
+        }
         slab->eh_frame_addr = 0;
         slab->eh_frame_size = 0;
     }
 #endif
     if (slab->base && slab->total_bytes > 0) {
-        (void)VirtualFree(slab->base, 0, MEM_RELEASE);
+        if (!VirtualFree(slab->base, 0, MEM_RELEASE)) {
+            slab->retired_pending = 1;
+            return KEEL_HP_UNSUPPORTED;
+        }
+        slab->base = NULL;
     }
+    free(slab->batch_meta);
+    slab->batch_meta = NULL;
     if (slab->committed) {
         if (ctx->mapped_bytes >= slab->total_bytes) {
             ctx->mapped_bytes -= slab->total_bytes;
@@ -136,6 +190,34 @@ static void hp_win_destroy_slab(keel_dev_ctx_t *ctx, keel_hp_slab_t *slab) {
     }
     memset(slab, 0, sizeof(*slab));
     ctx->reclaimed_slabs_count++;
+    return KEEL_HP_OK;
+}
+
+static uint32_t hp_win_sweep_retired_locked(keel_dev_ctx_t *ctx, uint32_t skip_slab_id) {
+    uint32_t reclaimed = 0;
+    if (hp_win_direct_busy(ctx)) return 0;
+    for (size_t i = 0; i < KEEL_HP_MAX_SLABS; ++i) {
+        keel_hp_slab_t *s = &ctx->slabs[i];
+        if (s->active && s->retired_pending && s->slab_id != skip_slab_id &&
+            hp_win_load_i32(&s->scc_refcount) == 0) {
+            if (hp_win_destroy_slab_locked(ctx, s) == KEEL_HP_OK) {
+                reclaimed++;
+            }
+        }
+    }
+    return reclaimed;
+}
+
+static int hp_win_release_slab_locked(keel_dev_ctx_t *ctx, uint32_t slab_id) {
+    keel_hp_slab_t *slab = hp_win_find_slab_locked(ctx, slab_id);
+    if (!slab || ctx->v2) return -1;
+    if (hp_win_load_i32(&slab->scc_refcount) <= 0) return -1;
+    int32_t prev = hp_win_fetch_add_i32(&slab->scc_refcount, -1);
+    if (prev == 1 && slab->retired_pending && !hp_win_direct_busy(ctx)) {
+        if (hp_win_destroy_slab_locked(ctx, slab) != KEEL_HP_OK) return -1;
+        return 1;
+    }
+    return 0;
 }
 
 static int hp_win_checked_add_u64(uint64_t a, uint64_t b, uint64_t *out) {
@@ -273,6 +355,7 @@ int keel_hp_init(keel_dev_ctx_t *ctx, const char *uds_path) {
     (void)uds_path;
     if (!ctx) return -1;
     memset(ctx, 0, sizeof(*ctx));
+    InitializeSRWLock((PSRWLOCK)&ctx->win_lock);
     ctx->listen_fd = ctx->client_fd = ctx->lock_fd = -1;
     ctx->next_slab_id = 1;
     memset(&si, 0, sizeof(si));
@@ -286,23 +369,52 @@ int keel_hp_init(keel_dev_ctx_t *ctx, const char *uds_path) {
 void keel_hp_shutdown(keel_dev_ctx_t *ctx, const char *uds_path) {
     (void)uds_path;
     if (!ctx) return;
-    while (ctx->blocks) {
-        struct hp_block *b = ctx->blocks;
-        ctx->blocks = b->next;
-        free(b);
-    }
-    while (ctx->exports) {
-        struct hp_export *e = ctx->exports;
-        ctx->exports = e->next;
-        free(e);
+    hp_win_lock(ctx);
+
+    /* Reverse publication first and release each slot's ownership ref while
+     * preserving any outstanding SCC pins held by executing/unwinding callers. */
+    for (struct hp_block *b = hp_win_load_block_ptr(&ctx->blocks); b; b = b->next) {
+        for (size_t i = 0; i < KEEL_HP_BLOCK_SIZE; ++i) {
+            struct hp_slot *s = &b->slots[i];
+            hp_win_store_ptr(s->cell, 0);
+            uint32_t old_sid = s->legacy_slab;
+            if (old_sid != 0) {
+                s->legacy_slab = 0;
+                keel_hp_slab_t *old_slab = hp_win_find_slab_locked(ctx, old_sid);
+                if (old_slab) {
+                    old_slab->retired_pending = 1;
+                    (void)hp_win_release_slab_locked(ctx, old_sid);
+                }
+            }
+        }
     }
     if (ctx->direct_slot) {
         hp_win_store_ptr(&ctx->direct_slot->entry, 0);
-        if (hp_win_direct_busy(ctx)) return;
     }
     for (size_t i = 0; i < KEEL_HP_MAX_SLABS; ++i) {
-        hp_win_destroy_slab(ctx, &ctx->slabs[i]);
+        if (ctx->slabs[i].active) ctx->slabs[i].retired_pending = 1;
     }
+    (void)hp_win_sweep_retired_locked(ctx, 0);
+
+    int any_active = 0;
+    for (size_t i = 0; i < KEEL_HP_MAX_SLABS; ++i) {
+        if (ctx->slabs[i].active) {
+            any_active = 1;
+            break;
+        }
+    }
+    if (!any_active) {
+        struct hp_block *blocks = hp_win_load_block_ptr(&ctx->blocks);
+        hp_win_store_block_ptr(&ctx->blocks, NULL);
+        hp_win_free_blocks(blocks);
+        while (ctx->exports) {
+            struct hp_export *e = ctx->exports;
+            ctx->exports = e->next;
+            free(e);
+        }
+        ctx->export_count = 0;
+    }
+    hp_win_unlock(ctx);
 }
 
 int keel_hp_register_export(keel_dev_ctx_t *ctx, const char *name, uintptr_t addr) {
@@ -313,42 +425,60 @@ int keel_hp_register_export(keel_dev_ctx_t *ctx, const char *name, uintptr_t add
     if (!e) return -1;
     memcpy(e->name, name, nlen + 1u);
     e->addr = addr;
+    hp_win_lock(ctx);
     e->next = ctx->exports;
     ctx->exports = e;
     ctx->export_count++;
+    hp_win_unlock(ctx);
     return 0;
 }
 
 int keel_hp_poll_once(keel_dev_ctx_t *ctx, int timeout_ms) {
     (void)timeout_ms;
-    if (!ctx || ctx->listen_fd < 0) return -1;
-    return 0;
+    if (!ctx) return -1;
+    hp_win_lock(ctx);
+    (void)hp_win_sweep_retired_locked(ctx, 0);
+    int listen_fd = ctx->listen_fd;
+    hp_win_unlock(ctx);
+    return listen_fd < 0 ? -1 : 0;
 }
 
 uint32_t keel_hp_pin_slot_scc(keel_dev_ctx_t *ctx, uint32_t slot_idx) {
-    struct hp_slot *slot = hp_win_slot(ctx, slot_idx, false);
-    if (!slot) return 0;
-    keel_hp_slab_t *slab = hp_win_find_slab(ctx, slot->legacy_slab);
-    if (!slab || !slab->committed) return 0;
-    (void)hp_win_fetch_add_i32(&slab->scc_refcount, 1);
-    return slab->slab_id;
+    if (!ctx) return 0;
+    hp_win_lock(ctx);
+    uint32_t pinned_id = 0;
+    struct hp_slot *slot = hp_win_slot_locked(ctx, NULL, slot_idx, false);
+    if (slot) {
+        keel_hp_slab_t *slab = hp_win_find_slab_locked(ctx, slot->legacy_slab);
+        if (slab && slab->committed && !slab->retired_pending) {
+            (void)hp_win_fetch_add_i32(&slab->scc_refcount, 1);
+            pinned_id = slab->slab_id;
+        }
+    }
+    hp_win_unlock(ctx);
+    return pinned_id;
 }
 
 int keel_hp_release_slab_scc(keel_dev_ctx_t *ctx, uint32_t slab_id) {
-    keel_hp_slab_t *slab = hp_win_find_slab(ctx, slab_id);
-    if (!slab || ctx->v2) return -1;
-    if (hp_win_load_i32(&slab->scc_refcount) <= 0) return -1;
-    int32_t prev = hp_win_fetch_add_i32(&slab->scc_refcount, -1);
-    if (prev == 1 && slab->retired_pending && !hp_win_direct_busy(ctx)) {
-        hp_win_destroy_slab(ctx, slab);
-        return 1;
-    }
-    return 0;
+    if (!ctx) return -1;
+    hp_win_lock(ctx);
+    int rc = hp_win_release_slab_locked(ctx, slab_id);
+    (void)hp_win_sweep_retired_locked(ctx, rc < 0 ? slab_id : 0);
+    hp_win_unlock(ctx);
+    return rc;
 }
 
+/* Lock-free fast path: blocks are published with release ordering after their
+ * cell pointers are initialized, and freed only during quiescent shutdown. */
 uintptr_t keel_hp_slot_entry(const keel_dev_ctx_t *ctx, uint32_t slot_idx) {
-    struct hp_slot *slot = hp_win_slot((keel_dev_ctx_t *)ctx, slot_idx, false);
-    return slot ? hp_win_load_ptr(slot->cell) : 0;
+    if (!ctx) return 0;
+    uint32_t index = slot_idx / KEEL_HP_BLOCK_SIZE;
+    struct hp_block *b = hp_win_load_block_ptr(&ctx->blocks);
+    while (b && b->index != index)
+        b = b->next;
+    if (!b) return 0;
+    const struct hp_slot *slot = &b->slots[slot_idx % KEEL_HP_BLOCK_SIZE];
+    return hp_win_load_ptr(slot->cell);
 }
 
 int keel_hp_win_commit_slab(keel_dev_ctx_t *ctx, const keel_hp_win_commit_t *req,
@@ -356,20 +486,29 @@ int keel_hp_win_commit_slab(keel_dev_ctx_t *ctx, const keel_hp_win_commit_t *req
     if (out_slab_id) *out_slab_id = 0;
     if (out_epoch) *out_epoch = 0;
     if (out_base) *out_base = NULL;
-    if (!ctx || !req || !req->image || !req->segs || !req->pairs || req->pad != 0 ||
-        ctx->page_size == 0) {
+    if (!ctx || !req || !req->image || !req->segs || !req->pairs || req->pad != 0) {
         return KEEL_HP_INVALID;
     }
-    if (req->total_bytes == 0 || req->total_bytes > KEEL_HP_BYTE_LIMIT ||
+
+    hp_win_lock(ctx);
+    (void)hp_win_sweep_retired_locked(ctx, 0);
+
+    if (ctx->page_size == 0 || req->total_bytes == 0 || req->total_bytes > KEEL_HP_BYTE_LIMIT ||
         req->total_bytes > (size_t)UINT32_MAX || (req->total_bytes % ctx->page_size) != 0) {
+        hp_win_unlock(ctx);
         return KEEL_HP_INVALID;
     }
     if (req->num_segs == 0 || req->num_segs > KEEL_HP_MAX_SEGS || req->num_pairs == 0) {
+        hp_win_unlock(ctx);
         return KEEL_HP_INVALID;
     }
-    if (req->num_relocs > 0 && !req->relocs) return KEEL_HP_INVALID;
+    if (req->num_relocs > 0 && !req->relocs) {
+        hp_win_unlock(ctx);
+        return KEEL_HP_INVALID;
+    }
     if (ctx->mapped_bytes > KEEL_HP_BYTE_LIMIT ||
         req->total_bytes > (size_t)(KEEL_HP_BYTE_LIMIT - ctx->mapped_bytes)) {
+        hp_win_unlock(ctx);
         return KEEL_HP_BUDGET_EXCEEDED;
     }
 
@@ -381,45 +520,61 @@ int keel_hp_win_commit_slab(keel_dev_ctx_t *ctx, const keel_hp_win_commit_t *req
             seg->page_bytes > req->total_bytes - expected_off || seg->pad != 0 ||
             (seg->prot_kind != KEEL_HP_PROT_RO && seg->prot_kind != KEEL_HP_PROT_RW &&
              seg->prot_kind != KEEL_HP_PROT_RX)) {
+            hp_win_unlock(ctx);
             return KEEL_HP_INVALID;
         }
         expected_off += (size_t)seg->page_bytes;
     }
-    if (expected_off != req->total_bytes) return KEEL_HP_INVALID;
+    if (expected_off != req->total_bytes) {
+        hp_win_unlock(ctx);
+        return KEEL_HP_INVALID;
+    }
 
     for (uint32_t i = 0; i < req->num_pairs; ++i) {
         const keel_hp_pair_t *pair = &req->pairs[i];
-        if (pair->reserved != 0 || pair->slot_id == UINT32_MAX) return KEEL_HP_INVALID;
+        if (pair->reserved != 0 || pair->slot_id == UINT32_MAX) {
+            hp_win_unlock(ctx);
+            return KEEL_HP_INVALID;
+        }
         if (!hp_win_range_in_prot(req->segs, req->num_segs, pair->entry, 1u, KEEL_HP_PROT_RX)) {
+            hp_win_unlock(ctx);
             return KEEL_HP_INVALID;
         }
         for (uint32_t j = 0; j < i; ++j) {
-            if (req->pairs[j].slot_id == pair->slot_id) return KEEL_HP_INVALID;
+            if (req->pairs[j].slot_id == pair->slot_id) {
+                hp_win_unlock(ctx);
+                return KEEL_HP_INVALID;
+            }
         }
     }
 
     const keel_hp_win_unwind_t *u = &req->unwind;
     if (u->entry_count == 0) {
         if (u->pdata_offset != 0 || u->xdata_offset != 0 || u->xdata_bytes != 0) {
+            hp_win_unlock(ctx);
             return KEEL_HP_INVALID;
         }
     } else {
 #if !defined(_M_X64) && !defined(__x86_64__)
+        hp_win_unlock(ctx);
         return KEEL_HP_UNSUPPORTED;
 #else
         if ((u->pdata_offset & 3u) != 0u ||
             u->entry_count > req->total_bytes / sizeof(RUNTIME_FUNCTION)) {
+            hp_win_unlock(ctx);
             return KEEL_HP_INVALID;
         }
         size_t pdata_bytes = (size_t)u->entry_count * sizeof(RUNTIME_FUNCTION);
         if (!hp_win_range_in_prot(req->segs, req->num_segs, u->pdata_offset, pdata_bytes,
                                   KEEL_HP_PROT_RO)) {
+            hp_win_unlock(ctx);
             return KEEL_HP_INVALID;
         }
         if (u->xdata_bytes > 0) {
             if ((u->xdata_offset & 3u) != 0u || u->xdata_bytes < 4u ||
                 !hp_win_range_in_prot(req->segs, req->num_segs, u->xdata_offset, u->xdata_bytes,
                                       KEEL_HP_PROT_RO)) {
+                hp_win_unlock(ctx);
                 return KEEL_HP_INVALID;
             }
         }
@@ -429,6 +584,7 @@ int keel_hp_win_commit_slab(keel_dev_ctx_t *ctx, const keel_hp_win_commit_t *req
     if (req->transaction != 0) {
         for (size_t i = 0; i < KEEL_HP_MAX_SLABS; ++i) {
             if (ctx->slabs[i].active && ctx->slabs[i].transaction == req->transaction) {
+                hp_win_unlock(ctx);
                 return KEEL_HP_INVALID;
             }
         }
@@ -441,32 +597,31 @@ int keel_hp_win_commit_slab(keel_dev_ctx_t *ctx, const keel_hp_win_commit_t *req
             break;
         }
     }
-    if (!slab) return KEEL_HP_BUDGET_EXCEEDED;
+    if (!slab) {
+        hp_win_unlock(ctx);
+        return KEEL_HP_BUDGET_EXCEEDED;
+    }
 
-    /* Pre-allocate slot descriptors before touching executable protection or SEH. */
+    /* Stage any new slot blocks privately so failed commits leave ctx->blocks
+     * completely untouched (zero leaks, zero lock-free reader races). */
+    struct hp_block *staged_blocks = NULL;
     struct hp_slot **slots = (struct hp_slot **)calloc(req->num_pairs, sizeof(*slots));
     uint32_t *old_sids = (uint32_t *)calloc(req->num_pairs, sizeof(*old_sids));
-    if (!slots || !old_sids) {
-        free(slots);
-        free(old_sids);
-        return KEEL_HP_UNSUPPORTED;
-    }
-    for (uint32_t i = 0; i < req->num_pairs; ++i) {
-        slots[i] = hp_win_slot(ctx, req->pairs[i].slot_id, !ctx->manifest);
-        if (!slots[i] || (ctx->manifest && !slots[i]->symbol)) {
-            free(slots);
-            free(old_sids);
-            return KEEL_HP_INVALID;
-        }
-        old_sids[i] = slots[i]->legacy_slab;
-    }
-
     int err = KEEL_HP_UNSUPPORTED;
     uint8_t *base = NULL;
 #if defined(_M_X64) || defined(__x86_64__)
     PRUNTIME_FUNCTION registered_rt_funcs = NULL;
     size_t registered_rt_bytes = 0;
 #endif
+    if (!slots || !old_sids) goto rollback;
+    for (uint32_t i = 0; i < req->num_pairs; ++i) {
+        slots[i] = hp_win_slot_locked(ctx, &staged_blocks, req->pairs[i].slot_id, !ctx->manifest);
+        if (!slots[i] || (ctx->manifest && !slots[i]->symbol)) {
+            err = KEEL_HP_INVALID;
+            goto rollback;
+        }
+        old_sids[i] = slots[i]->legacy_slab;
+    }
 
     /* Step 1: Allocate writable, non-executable staging memory (strict W^X: never RWX). */
     base = (uint8_t *)VirtualAlloc(NULL, req->total_bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -553,49 +708,71 @@ int keel_hp_win_commit_slab(keel_dev_ctx_t *ctx, const keel_hp_win_commit_t *req
             hp_win_store_ptr(&ctx->direct_slot->entry, entry_addr);
         }
     }
+    /* Publish newly created slot blocks only after their entries are initialized. */
+    while (staged_blocks) {
+        struct hp_block *next = staged_blocks->next;
+        staged_blocks->next = hp_win_load_block_ptr(&ctx->blocks);
+        hp_win_store_block_ptr(&ctx->blocks, staged_blocks);
+        staged_blocks = next;
+    }
+
     ctx->mapped_bytes += req->total_bytes;
     uint64_t new_epoch = hp_win_fetch_add_u64(&ctx->epoch, 1u) + 1u;
     slab->epoch = new_epoch;
 
-    /* Release old slot ownership refs strictly after new entries are published. */
+    /* Release old slot ownership refs strictly after new entries are published.
+     * Mark old_slab retired_pending only once no live slot still references it. */
     for (uint32_t i = 0; i < req->num_pairs; ++i) {
         uint32_t old_sid = old_sids[i];
         if (old_sid != 0 && old_sid != slab->slab_id) {
-            keel_hp_slab_t *old_slab = hp_win_find_slab(ctx, old_sid);
+            keel_hp_slab_t *old_slab = hp_win_find_slab_locked(ctx, old_sid);
             if (old_slab) {
-                old_slab->retired_pending = 1;
-                (void)keel_hp_release_slab_scc(ctx, old_sid);
+                if (!hp_win_has_live_slot_locked(ctx, old_sid)) {
+                    old_slab->retired_pending = 1;
+                }
+                (void)hp_win_release_slab_locked(ctx, old_sid);
             }
         }
     }
+    (void)hp_win_sweep_retired_locked(ctx, 0);
 
     if (out_slab_id) *out_slab_id = slab->slab_id;
     if (out_epoch) *out_epoch = new_epoch;
     if (out_base) *out_base = base;
     free(slots);
     free(old_sids);
+    hp_win_unlock(ctx);
     return KEEL_HP_OK;
 
-rollback:
+rollback: {
+    int ft_deleted = 1;
 #if defined(_M_X64) || defined(__x86_64__)
     if (registered_rt_funcs) {
-        (void)RtlDeleteFunctionTable(registered_rt_funcs);
+        ft_deleted = RtlDeleteFunctionTable(registered_rt_funcs) ? 1 : 0;
     }
 #endif
-    if (base) {
+    if (base && ft_deleted) {
         (void)VirtualFree(base, 0, MEM_RELEASE);
     }
+    hp_win_free_blocks(staged_blocks);
     free(slots);
     free(old_sids);
+    hp_win_unlock(ctx);
     return err;
+}
 }
 
 int keel_hp_win_retire_slab(keel_dev_ctx_t *ctx, uint32_t slab_id) {
-    keel_hp_slab_t *slab = hp_win_find_slab(ctx, slab_id);
-    if (!slab) return -1;
+    if (!ctx) return -1;
+    hp_win_lock(ctx);
+    keel_hp_slab_t *slab = hp_win_find_slab_locked(ctx, slab_id);
+    if (!slab) {
+        hp_win_unlock(ctx);
+        return -1;
+    }
 
     uint32_t unpublished = 0;
-    for (struct hp_block *b = ctx->blocks; b; b = b->next) {
+    for (struct hp_block *b = hp_win_load_block_ptr(&ctx->blocks); b; b = b->next) {
         for (size_t i = 0; i < KEEL_HP_BLOCK_SIZE; ++i) {
             struct hp_slot *s = &b->slots[i];
             if (s->legacy_slab == slab_id) {
@@ -614,22 +791,31 @@ int keel_hp_win_retire_slab(keel_dev_ctx_t *ctx, uint32_t slab_id) {
     }
 
     slab->retired_pending = 1;
-    int destroyed = 0;
+    int result = 0;
     if (unpublished == 0) {
         if (hp_win_load_i32(&slab->scc_refcount) == 0 && !hp_win_direct_busy(ctx)) {
-            hp_win_destroy_slab(ctx, slab);
-            destroyed = 1;
+            if (hp_win_destroy_slab_locked(ctx, slab) != KEEL_HP_OK) {
+                result = -1;
+            } else {
+                result = 1;
+            }
         }
     } else {
         for (uint32_t i = 0; i < unpublished; ++i) {
-            int rc = keel_hp_release_slab_scc(ctx, slab_id);
+            int rc = hp_win_release_slab_locked(ctx, slab_id);
             if (rc == 1) {
-                destroyed = 1;
+                result = 1;
+                break;
+            }
+            if (rc < 0) {
+                result = -1;
                 break;
             }
         }
     }
-    return destroyed;
+    (void)hp_win_sweep_retired_locked(ctx, result < 0 ? slab_id : 0);
+    hp_win_unlock(ctx);
+    return result;
 }
 
 #else /* POSIX */
