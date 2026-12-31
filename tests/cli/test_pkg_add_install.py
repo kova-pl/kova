@@ -466,3 +466,232 @@ def test_tampered_path_fingerprint_rejected_by_install_and_add(tmp_path: Path):
     assert "mismatch" in (res_add.stdout + res_add.stderr).lower()
     assert (app / "mod.kova").read_text(encoding="utf-8") == manifest_before_b
 
+
+def test_r1_preserve_dep_config_comments_and_reject_incompatible_constraints(tmp_path: Path):
+    bare, rev1, rev2 = _make_bare_monorepo(tmp_path, "preserve-sha1", "sha1")
+    app = tmp_path / "app-preserve"
+    app.mkdir()
+    (app / "mod.kova").write_text(
+        f'Mod {{\n'
+        f'  name: "app",\n'
+        f'  version: "0.1.0",\n'
+        f'  deps: {{\n'
+        f'    // keep outer comment\n'
+        f'    alpha: {{ git: "{bare.as_posix()}", tag: "v0.1.0", subdir: "pkgs/alpha", lazy: true, version: "0.1.0", options: {{ debug: true }} /* keep inner */ }},\n'
+        f'  }}\n'
+        f'}}\n',
+        encoding="utf-8",
+    )
+
+    # Re-add with rev1 (v0.1.0): must preserve lazy, options, version, and comments.
+    upgraded = _run_kova(
+        app, "add", str(bare), "--rev", rev1, "--subdir", "pkgs/alpha", "--json"
+    )
+    assert upgraded.returncode == 0, upgraded.stdout + upgraded.stderr
+    text = (app / "mod.kova").read_text(encoding="utf-8")
+    assert rev1 in text
+    assert 'tag: "v0.1.0"' not in text
+    assert "lazy: true" in text
+    assert 'version: "0.1.0"' in text
+    assert "options: { debug: true }" in text
+    assert "// keep outer comment" in text
+    assert "/* keep inner */" in text
+
+    # Incompatible retained version constraint (0.1.0 vs rev2 0.2.0) must fail closed.
+    bad = _run_kova(app, "add", str(bare), "--rev", rev2, "--subdir", "pkgs/alpha")
+    assert bad.returncode != 0
+    assert "version" in (bad.stdout + bad.stderr).lower()
+    assert (app / "mod.kova").read_text(encoding="utf-8") == text
+
+
+def test_r1_offline_path_keeps_offline_strict_and_offline_git_rejects_selectors(tmp_path: Path):
+    bare, rev1, _ = _make_bare_monorepo(tmp_path, "offline-sel", "sha1")
+    local = tmp_path / "local_extra"
+    local.mkdir()
+    (local / "mod.kova").write_text(
+        'Mod { name: "local_extra", version: "0.1.0" }\n', encoding="utf-8"
+    )
+    (local / "local_extra.kova").write_text(
+        "package local_extra\npub fn x() -> i64 { return 0 }\n", encoding="utf-8"
+    )
+
+    app = tmp_path / "app-off-strict"
+    app.mkdir()
+    (app / "mod.kova").write_text(
+        'Mod { name: "app", version: "0.1.0" }\n', encoding="utf-8"
+    )
+
+    added = _run_kova(app, "add", str(bare), "--rev", rev1, "--subdir", "pkgs/alpha")
+    assert added.returncode == 0, added.stdout + added.stderr
+    manifest_locked = (app / "mod.kova").read_text(encoding="utf-8")
+
+    # Offline Git re-add with tag or branch selector must fail closed.
+    bad_tag = _run_kova(
+        app, "add", str(bare), "--tag", "v0.1.0", "--subdir", "pkgs/alpha", "--offline"
+    )
+    assert bad_tag.returncode != 0
+    assert "offline" in (bad_tag.stdout + bad_tag.stderr).lower()
+    assert "tag" in (bad_tag.stdout + bad_tag.stderr).lower()
+
+    bad_branch = _run_kova(
+        app, "add", str(bare), "--branch", "main", "--subdir", "pkgs/alpha", "--offline"
+    )
+    assert bad_branch.returncode != 0
+    assert "offline" in (bad_branch.stdout + bad_branch.stderr).lower()
+    assert "branch" in (bad_branch.stdout + bad_branch.stderr).lower()
+
+    # Exact matching --rev --offline succeeds while cache is warm.
+    ok_rev = _run_kova(
+        app, "add", str(bare), "--rev", rev1, "--subdir", "pkgs/alpha", "--offline"
+    )
+    assert ok_rev.returncode == 0, ok_rev.stdout + ok_rev.stderr
+
+    # Remove .kova-cache: offline --path add must NOT re-clone the Git dep.
+    shutil.rmtree(app / ".kova-cache", ignore_errors=True)
+    bad_path = _run_kova(app, "add", "--path", "../local_extra", "--offline")
+    assert bad_path.returncode != 0
+    assert "offline" in (bad_path.stdout + bad_path.stderr).lower()
+    assert (app / "mod.kova").read_text(encoding="utf-8") == manifest_locked
+
+
+def test_r1_const_manifests_workspace_shorthand_and_workspace_only_install(tmp_path: Path):
+    # 1. Constant-bound manifests (`const mod: Mod = ...` and `pub const mod_info = ...`).
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    (lib / "mod.kova").write_text('Mod { name: "lib", version: "0.1.0" }\n', encoding="utf-8")
+    (lib / "lib.kova").write_text("package lib\npub fn v() -> i64 { return 1 }\n", encoding="utf-8")
+
+    for idx, header in enumerate([
+        'const mod: Mod = { name: "capp1", version: "0.1.0" }\n',
+        'pub const mod_info = { name: "capp2", version: "0.1.0" }\n',
+    ]):
+        capp = tmp_path / f"capp{idx}"
+        capp.mkdir()
+        (capp / "mod.kova").write_text(header, encoding="utf-8")
+        res = _run_kova(capp, "add", "--path", "../lib", "--json")
+        assert res.returncode == 0, f"{header}: {res.stdout + res.stderr}"
+        assert json.loads(res.stdout)["package"] == "lib"
+
+    # 2. Workspace-only root `kova install` + member with `.workspace` / `.workspace("...")` shorthand.
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "mod.kova").write_text(
+        'Workspace {\n'
+        '  members: ["member_a"],\n'
+        '  deps: { lib: { path: "../lib" } }\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    extra = tmp_path / "extra"
+    extra.mkdir()
+    (extra / "mod.kova").write_text('Mod { name: "extra", version: "0.1.0" }\n', encoding="utf-8")
+    (extra / "extra.kova").write_text("package extra\npub fn e() -> i64 { return 2 }\n", encoding="utf-8")
+
+    ma = ws / "member_a"
+    ma.mkdir()
+    (ma / "mod.kova").write_text(
+        'Mod {\n'
+        '  name: "member_a",\n'
+        '  version: "0.1.0",\n'
+        '  deps: { lib: .workspace, aliased: .workspace("lib") }\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    (ma / "member_a.kova").write_text("package member_a\npub fn m() -> i64 { return 0 }\n", encoding="utf-8")
+
+    # kova install at Workspace-only root (no root Mod) succeeds.
+    inst = _run_kova(ws, "install", "--json")
+    assert inst.returncode == 0, inst.stdout + inst.stderr
+    inst_data = json.loads(inst.stdout)
+    assert inst_data["status"] == "ok"
+    assert inst_data["packages"] >= 1
+
+    # Adding a dependency to member_a ending in `.workspace("lib")` preserves shorthand entries.
+    add_sh = _run_kova(ma, "add", "--path", "../../extra", "--json")
+    assert add_sh.returncode == 0, add_sh.stdout + add_sh.stderr
+    ma_text = (ma / "mod.kova").read_text(encoding="utf-8")
+    assert "lib: .workspace" in ma_text
+    assert 'aliased: .workspace("lib")' in ma_text
+    assert "extra:" in ma_text
+
+
+def test_r1_upgrade_drops_obsolete_transitive_dep_and_protects_unaffected(tmp_path: Path):
+    beta = tmp_path / "beta"
+    beta.mkdir()
+    (beta / "mod.kova").write_text('Mod { name: "beta", version: "0.1.0" }\n', encoding="utf-8")
+    (beta / "beta.kova").write_text("package beta\npub fn b() -> i64 { return 5 }\n", encoding="utf-8")
+
+    alpha_v1 = tmp_path / "alpha_v1"
+    alpha_v1.mkdir()
+    (alpha_v1 / "mod.kova").write_text(
+        'Mod { name: "alpha", version: "0.1.0", deps: { beta: { path: "../beta" } } }\n',
+        encoding="utf-8",
+    )
+    (alpha_v1 / "alpha.kova").write_text(
+        "package alpha\nimport beta\npub fn a() -> i64 { return beta.b() }\n", encoding="utf-8"
+    )
+
+    # v0.2.0 drops transitive dependency `beta`.
+    alpha_v2 = tmp_path / "alpha_v2"
+    alpha_v2.mkdir()
+    (alpha_v2 / "mod.kova").write_text('Mod { name: "alpha", version: "0.2.0" }\n', encoding="utf-8")
+    (alpha_v2 / "alpha.kova").write_text("package alpha\npub fn a() -> i64 { return 99 }\n", encoding="utf-8")
+
+    gamma = tmp_path / "gamma"
+    gamma.mkdir()
+    (gamma / "mod.kova").write_text('Mod { name: "gamma", version: "0.1.0" }\n', encoding="utf-8")
+    (gamma / "gamma.kova").write_text("package gamma\npub fn g() -> i64 { return 3 }\n", encoding="utf-8")
+
+    app = tmp_path / "app-trans"
+    app.mkdir()
+    (app / "mod.kova").write_text('Mod { name: "app", version: "0.1.0" }\n', encoding="utf-8")
+
+    assert _run_kova(app, "add", "--path", "../alpha_v1").returncode == 0
+    assert _run_kova(app, "add", "--path", "../gamma").returncode == 0
+    lock1 = json.loads((app / "kova.lock").read_text(encoding="utf-8"))
+    assert {p["name"] for p in lock1["packages"]} == {"alpha", "beta", "gamma"}
+
+    # Upgrading alpha to alpha_v2 must succeed and prune obsolete `beta`, preserving `gamma`.
+    up = _run_kova(app, "add", "--path", "../alpha_v2", "--json")
+    assert up.returncode == 0, up.stdout + up.stderr
+    lock2 = json.loads((app / "kova.lock").read_text(encoding="utf-8"))
+    assert {p["name"] for p in lock2["packages"]} == {"alpha", "gamma"}
+
+    # Tampering unaffected `gamma` fingerprint must still fail closed on `alpha` upgrade.
+    manifest_before_fail = (app / "mod.kova").read_text(encoding="utf-8")
+    for p in lock2["packages"]:
+        if p["name"] == "gamma":
+            p["fingerprint"] = _pkg_fingerprint("gamma", 0x33333333)
+    (app / "kova.lock").write_text(json.dumps(lock2, indent=2) + "\n", encoding="utf-8")
+    bad_up = _run_kova(app, "add", "--path", "../alpha_v1")
+    assert bad_up.returncode != 0
+    assert "mismatch" in (bad_up.stdout + bad_up.stderr).lower()
+    assert (app / "mod.kova").read_text(encoding="utf-8") == manifest_before_fail
+
+
+def test_r1_unreadable_nested_manifest_stops_discovery(tmp_path: Path):
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        return
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    parent_manifest = 'Mod { name: "parent", version: "0.1.0" }\n'
+    (parent / "mod.kova").write_text(parent_manifest, encoding="utf-8")
+
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    (lib / "mod.kova").write_text('Mod { name: "lib", version: "0.1.0" }\n', encoding="utf-8")
+    (lib / "lib.kova").write_text("package lib\npub fn x() -> i64 { return 0 }\n", encoding="utf-8")
+
+    nested = parent / "nested"
+    nested.mkdir()
+    nested_mod = nested / "mod.kova"
+    nested_mod.write_text('Mod { name: "nested", version: "0.1.0" }\n', encoding="utf-8")
+    os.chmod(nested_mod, 0o000)
+    try:
+        res = _run_kova(nested, "add", "--path", "../../lib")
+        assert res.returncode != 0
+        assert "cannot read" in (res.stdout + res.stderr).lower()
+        assert (parent / "mod.kova").read_text(encoding="utf-8") == parent_manifest
+    finally:
+        os.chmod(nested_mod, 0o644)
+

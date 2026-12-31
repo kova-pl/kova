@@ -1112,6 +1112,87 @@ pub fn parse_mod_kova(source: String) -> Result[ModKovaManifest, String] {
     if has_build { out.build_fn_source = prelude + code }
     return Ok(move out)
 }
+
+// Canonical offset of the opening `{` of the root Mod record literal,
+// supporting direct `Mod { ... }` as well as typed/inferred `const` bindings.
+pub fn manifest_package_record_offset(source: String, file: String) -> Result[i64, String] {
+    let mut r = manifest_reader(source, file)
+    defer manifest_reader_destroy(move r)
+    defer { while !r.nodes.is_empty() { let _node = r.nodes.pop() } }
+    manifest_skip(mut r)?
+    let first = manifest_pos(mut r)
+    while manifest_at(mut r, 0) != -1 {
+        let start = manifest_pos(mut r)
+        let mut word = manifest_word(mut r)?
+        let public = word == "pub"
+        if public { word = manifest_word(mut r)? }
+        if !public && word == "lazy" {
+            word = manifest_word(mut r)?
+            if word != "import" { return Err(manifest_error(r.source, r.file, start, "expected lazy import")) }
+        }
+        if !public && ((word == "package" && start == first) || word == "import") {
+            manifest_code_path(mut r, word == "import")?
+            let _semi = manifest_take(mut r, 59)?
+            manifest_skip(mut r)?
+            continue
+        }
+        if word == "comptime" { word = manifest_word(mut r)? }
+        if word == "fn" || word == "enum" {
+            let function = word == "fn"
+            let _name = manifest_word(mut r)?
+            manifest_build_body(mut r, function)?
+            let _semi = manifest_take(mut r, 59)?
+            manifest_skip(mut r)?
+            continue
+        }
+        if public && word != "const" { return Err(manifest_error(r.source, r.file, start, "expected const or build declaration")) }
+        let mut binding = ""
+        let mut typed = false
+        if word == "const" {
+            binding = manifest_word(mut r)?
+            if binding != "mod" && binding != "workspace" && binding != "mod_info" {
+                return Err(manifest_error(r.source, r.file, manifest_pos(mut r), "expected mod_info, mod or workspace declaration"))
+            }
+            typed = manifest_take(mut r, 58)?
+            if typed { word = manifest_word(mut r)? }
+            else {
+                manifest_expect(mut r, 61, "=")?
+                manifest_skip(mut r)?
+                word = if manifest_letter(manifest_at(mut r, 0)) { manifest_word(mut r)? }
+                    else { if binding == "workspace" { "Workspace" } else { "Mod" } }
+            }
+        }
+        if word == "Grant" {
+            let _id = manifest_value(mut r, 0)?
+            let _semi = manifest_take(mut r, 59)?
+            manifest_skip(mut r)?
+            continue
+        }
+        if word != "Mod" && word != "Workspace" { return Err(manifest_error(r.source, r.file, manifest_pos(mut r), "expected Mod, Grant or Workspace literal")) }
+        let is_mod = word == "Mod"
+        if binding != "" && (if is_mod { binding != "mod" && binding != "mod_info" } else { binding != "workspace" }) {
+            return Err(manifest_error(r.source, r.file, manifest_pos(mut r), "manifest type does not match its declaration"))
+        }
+        if typed {
+            manifest_expect(mut r, 61, "=")?
+            manifest_skip(mut r)?
+            if manifest_letter(manifest_at(mut r, 0)) {
+                let literal_type = manifest_word(mut r)?
+                if literal_type != word { return Err(manifest_error(r.source, r.file, manifest_pos(mut r), "manifest type does not match its declaration")) }
+            }
+        }
+        manifest_skip(mut r)?
+        let open = manifest_pos(mut r)
+        let id = manifest_value(mut r, 0)?
+        if is_mod {
+            let _node = manifest_require(mut r, id, 0, "Mod record")?
+            return Ok(open)
+        }
+        let _semi = manifest_take(mut r, 59)?
+        manifest_skip(mut r)?
+    }
+    return Err(manifest_error(r.source, r.file, 0, "missing Mod declaration"))
+}
 // Paths remain relative to the workspace root. Returned option storage is
 // independent, and member keys replace pool defaults without mutating the pool.
 pub fn inherit_workspace_dependency(member: []ManifestDependency, pool: []ManifestDependency) -> Result[ManifestDependency, String] {
