@@ -121,12 +121,43 @@ pub struct ManifestLint {
     pub allow: Vec[String],
 }
 pub struct ManifestGrant { pub via: Vec[String], }
+pub const MANIFEST_CAP_FS: u64 = 1
+pub const MANIFEST_CAP_NET: u64 = 2
+pub const MANIFEST_CAP_ENV: u64 = 4
+pub const MANIFEST_CAP_PROC: u64 = 8
+pub const MANIFEST_CAP_FFI: u64 = 16
+pub const MANIFEST_CAP_UNSAFE: u64 = 32
+pub const MANIFEST_CAP_ALL: u64 = 63
+
+pub fn manifest_capability_bit(name: String) -> u64 {
+    if name == "fs" { return MANIFEST_CAP_FS }
+    if name == "net" { return MANIFEST_CAP_NET }
+    if name == "env" { return MANIFEST_CAP_ENV }
+    if name == "proc" { return MANIFEST_CAP_PROC }
+    if name == "ffi" { return MANIFEST_CAP_FFI }
+    if name == "unsafe" { return MANIFEST_CAP_UNSAFE }
+    return 0
+}
+
+pub fn manifest_capability_label(mask: u64) -> String {
+    let mut out = ""
+    if (mask & MANIFEST_CAP_FS) != 0 { out = out + (if out == "" { "fs" } else { ", fs" }) }
+    if (mask & MANIFEST_CAP_NET) != 0 { out = out + (if out == "" { "net" } else { ", net" }) }
+    if (mask & MANIFEST_CAP_ENV) != 0 { out = out + (if out == "" { "env" } else { ", env" }) }
+    if (mask & MANIFEST_CAP_PROC) != 0 { out = out + (if out == "" { "proc" } else { ", proc" }) }
+    if (mask & MANIFEST_CAP_FFI) != 0 { out = out + (if out == "" { "ffi" } else { ", ffi" }) }
+    if (mask & MANIFEST_CAP_UNSAFE) != 0 { out = out + (if out == "" { "unsafe" } else { ", unsafe" }) }
+    return out
+}
+
 pub struct BuildManifest {
     pub name: String, pub version: String, pub fingerprint: u64, pub min_keel_version: String,
     pub toolchain: String = "",
     pub paths: Vec[String], pub capabilities: Vec[String], pub dependencies: Vec[String], pub links_native: String,
     pub deps: Vec[ManifestDependency], pub build_deps: Vec[ManifestDependency], pub dev_deps: Vec[ManifestDependency],
     pub capability_record: String = "",
+    pub has_capability_ceiling: bool = false,
+    pub capability_ceiling: u64 = 0,
     pub edition: String = "",
     pub allow_experimental: Vec[String],
     pub has_allow_unsafe: bool = false,
@@ -677,27 +708,33 @@ fn manifest_experimental_module(text: String) -> bool {
     return true
 }
 
-fn manifest_capability_block(mut r: ManifestReader, id: i64) -> Result[String, String] {
+fn manifest_capability_block(mut r: ManifestReader, id: i64) -> Result[(String, u64), String] {
     let node = manifest_snapshot(r.nodes.as_slice(), id)
     let mut record = "{"
+    let mut ceiling: u64 = 0
     let mut i = 0
     while i < node.keys.len() {
         let key = node.keys.as_slice()[i]
         let child = node.children.index_get(i)
         let value = manifest_snapshot(r.nodes.as_slice(), child)
-        if !build_text_contains("|net|fs|env|proc|ffi|unsafe|", "|" + key + "|") {
+        let bit = manifest_capability_bit(key)
+        if bit == 0 {
             return Err(manifest_error(r.source, r.file, value.offset, "unknown capability " + key))
         }
         record = record + key + ": "
         if value.kind != 4 {
             let scopes = manifest_strings(mut r, child, false, false, false)?
+            if scopes.len() > 0 { ceiling = ceiling | bit }
             scopes.drop()
             record = record + manifest_text_slice(r.source, value.offset, value.end)
-        } else { record = record + value.text }
+        } else {
+            if value.text == "true" { ceiling = ceiling | bit }
+            record = record + value.text
+        }
         record = record + ","
         i += 1
     }
-    return Ok(record + "}")
+    return Ok((record + "}", ceiling))
 }
 
 // Additional assignments and the reserved table belong to the preceding Mod.
@@ -844,7 +881,10 @@ pub fn manifest_package(mut r: ManifestReader, id: i64, refs: i64) -> Result[Bui
             let v = manifest_snapshot(r.nodes.as_slice(), child)
             if v.kind == 7 { m.links_native = "" } else if v.kind == 8 { m.links_native = v.text } else { m.links_native = manifest_text(mut r, child)? }
         } else if key == "capabilities" && child_kind == 0 {
-            m.capability_record = manifest_capability_block(mut r, child)?
+            let parsed = manifest_capability_block(mut r, child)?
+            m.capability_record = parsed.0
+            m.capability_ceiling = parsed.1
+            m.has_capability_ceiling = true
         } else if key == "capabilities" {
             let list = manifest_require(mut r, child, 1, "capabilities array")?; let mut j = 0
             while j < list.children.len() {

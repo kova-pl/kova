@@ -34,6 +34,7 @@ import host_project_build
 import kova_emit_analysis
 import kova_comptime_check
 import kova_hir_borrow.{hir_validate_unsafe_policy}
+import kova_hir_effects.{hir_validate_capability_ceiling}
 import kova_hir_check_call.{builtin_layout_of_target}
 import build_dag_json.{build_json_text}
 import kova_hir_bmeta.{hir_publish_callables}
@@ -190,11 +191,20 @@ struct QbuildGraphInfo {
     topo_order: DomainVec[u32], user_pkg_ids: DomainVec[u32],
     import_diags: DomainVec[QbuildImportDiag],
     has_allow_unsafe: bool, allow_unsafe_ffi: bool, allow_unsafe_mem: bool,
+    has_capability_ceiling: bool, capability_ceiling: u64,
+    pkg_cap_restricted: DomainMap[u32, bool],
+    pkg_cap_ceiling: DomainMap[u32, u64],
     trusted_pure_ffi_csv: String,
 }
 
 impl Drop for QbuildGraphInfo {
-    fn drop(move self) -> void { self.topo_order.destroy(); self.user_pkg_ids.destroy(); self.import_diags.destroy() }
+    fn drop(move self) -> void {
+        self.topo_order.destroy()
+        self.user_pkg_ids.destroy()
+        self.import_diags.destroy()
+        self.pkg_cap_restricted.destroy()
+        self.pkg_cap_ceiling.destroy()
+    }
 }
 
 fn qbuild_destroy_discovered(pkgs: DomainVec[QbuildDiscoveredPkg]) -> void {
@@ -1875,6 +1885,31 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
 
     let topo = qbuild_compute_topo_order(db) catch err_msg { user_pkg_ids.destroy(); return Err(err_msg) }
     let entry_pid = db.pkg_by_name.get(entry_pkg_name) ?? { 0 }
+    let dep_cap_restricted = DomainMap[String, bool].new()
+    let dep_cap_ceiling = DomainMap[String, u64].new()
+    defer { dep_cap_restricted.destroy(); dep_cap_ceiling.destroy() }
+    for dep in dep_roots {
+        if dep.capability_restricted {
+            let prev = dep_cap_ceiling.get(dep.root) ?? { 63 }
+            let _ = dep_cap_restricted.insert(dep.root, true)
+            let _ = dep_cap_ceiling.insert(dep.root, prev & dep.capability_ceiling)
+        }
+    }
+    let pkg_cap_restricted = DomainMap[u32, bool].new()
+    let pkg_cap_ceiling = DomainMap[u32, u64].new()
+    let mut ci: i64 = 0
+    while ci < discovered.len() {
+        let dp = discovered.index_get(ci)
+        ci += 1
+        let Some(pid) = db.pkg_by_name.get(dp.pkg_name) else { continue }
+        if dp.owner != "" && (dep_cap_restricted.get(dp.owner) ?? { false }) {
+            let _ = pkg_cap_restricted.insert(pid, true)
+            let _ = pkg_cap_ceiling.insert(pid, dep_cap_ceiling.get(dp.owner) ?? { 63 })
+        } else if roots.has_capability_ceiling {
+            let _ = pkg_cap_restricted.insert(pid, true)
+            let _ = pkg_cap_ceiling.insert(pid, roots.capability_ceiling)
+        }
+    }
     graph_ok = true
     return Ok(QbuildGraphInfo {
         entry_file: entry_abs, entry_pkg_id: entry_pid, project_root: copy_string(roots.project_root),
@@ -1883,6 +1918,10 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
         has_allow_unsafe: roots.has_allow_unsafe,
         allow_unsafe_ffi: roots.allow_unsafe_ffi,
         allow_unsafe_mem: roots.allow_unsafe_mem,
+        has_capability_ceiling: roots.has_capability_ceiling,
+        capability_ceiling: roots.capability_ceiling,
+        pkg_cap_restricted: pkg_cap_restricted,
+        pkg_cap_ceiling: pkg_cap_ceiling,
         trusted_pure_ffi_csv: roots.trusted_pure_ffi_csv
     })
 }
@@ -5348,7 +5387,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     // Cross-backend CBPIR comparisons need the complete declaration table. Sparse
     // cached exports can omit or reorder otherwise unused imported methods.
     let parity_dump = emit_cbpir_path != "" && direct_backend != ""
-    let needs_hir = parity_dump || lint_std || !str_eq(emit_analysis_path, "") || validate_tv || inspect || metadata || ends_with(input, ".bmeta") || need_comptime_check_hir || graph.has_allow_unsafe
+    let has_any_cap_ceiling = graph.has_capability_ceiling || graph.pkg_cap_restricted.len() > 0
+    let needs_hir = parity_dump || lint_std || !str_eq(emit_analysis_path, "") || validate_tv || inspect || metadata || ends_with(input, ".bmeta") || need_comptime_check_hir || graph.has_allow_unsafe || has_any_cap_ceiling
     if !str_eq(qdb_cache_dir, "") && !needs_hir {
         let _hydrated = hydrate_db_from_cache(qdb_cache_dir, db, graph.topo_order) catch { 0 }
     }
@@ -5527,6 +5567,48 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             }
         }
         if policy_errors > 0 {
+            if driver_has_option(plan, "--emit-sema-json") {
+                qbuild_sema_json(db, graph, input)
+            } else if check_json { qbuild_check_json(db, rep, graph.import_diags, input, cc_report) }
+            return 1
+        }
+    }
+    if has_any_cap_ceiling {
+        let mut cap_errors: i64 = 0
+        let mut ui: i64 = 0
+        while ui < graph.user_pkg_ids.len() {
+            let pid = graph.user_pkg_ids.index_get(ui)
+            ui += 1
+            if qbuild_is_sysroot_pkg(db, pid) { continue }
+            let rec = db.pkgs.index_get(qdb_i64(pid))
+            if starts_with(rec.pkg_name, "std.") || starts_with(rec.pkg_name, "rt.") ||
+                starts_with(rec.pkg_name, "core.") || starts_with(rec.pkg_name, "x.") { continue }
+            if !(graph.pkg_cap_restricted.get(pid) ?? { false }) { continue }
+            let pkg_ceiling = graph.pkg_cap_ceiling.get(pid) ?? { 63 }
+            let mut he = db.pkg_hirs.index_get(qdb_i64(pid))
+            if !he.has_hir {
+                let _ok = db.query_pkg_hir(pid)
+                he = db.pkg_hirs.index_get(qdb_i64(pid))
+            }
+            if !he.has_hir {
+                let _ = stage1_stderr(rec.pkg_name + ": [E0997] unable to validate capability ceiling: missing package HIR\n")
+                cap_errors += 1
+                continue
+            }
+            let before_count = he.hir.diags.items.len()
+            hir_validate_capability_ceiling(he.hir, true, pkg_ceiling)
+            let mut di: i64 = before_count
+            let emit_human_policy = !check_json && !driver_has_option(plan, "--emit-sema-json")
+            while di < he.hir.diags.items.len() {
+                let d = he.hir.diags.items.index_get(di)
+                if emit_human_policy {
+                    let _ = stage1_stderr(dag_format_diagnostic(db, rec, he.hir, d) + "\n")
+                }
+                if d.severity == HIR_DIAG_ERROR { cap_errors += 1 }
+                di += 1
+            }
+        }
+        if cap_errors > 0 {
             if driver_has_option(plan, "--emit-sema-json") {
                 qbuild_sema_json(db, graph, input)
             } else if check_json { qbuild_check_json(db, rep, graph.import_diags, input, cc_report) }

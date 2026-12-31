@@ -13,6 +13,7 @@ import host_project_build.{host_load_locked_dependency_instances, hpb_slashes}
 import host_hardening.{host_daemon_rss_exceeded}
 import host_platform
 import kova_hir_borrow.{hir_validate_unsafe_policy}
+import kova_hir_effects.{hir_validate_capability_ceiling}
 import kova_hir_model.{HIR_DIAG_ERROR, HirDependencyImport}
 import kova_hir_resolve_exports.{hir_internal_module}
 import kova_query_build.{qbuild_collect_trusted_dirs, qbuild_is_kova_checkout, qbuild_is_sysroot_pkg, qbuild_is_trusted_source, qbuild_package_has_main}
@@ -466,6 +467,8 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
         if roots.allow_unsafe_ffi { allow_bits |= 2 }
         if roots.allow_unsafe_mem { allow_bits |= 4 }
         key = qdb_fnv_mix_u64(key, allow_bits)
+        key = qdb_fnv_mix_u64(key, if roots.has_capability_ceiling { 1 } else { 0 })
+        key = qdb_fnv_mix_u64(key, roots.capability_ceiling)
         for dep in dependencies {
             key = qdb_fnv_mix_str(key, dep.importer + "\n" + dep.alias + "\n" + dep.package + "\n" +
                 dep.instance + "\n" + dep.root + "\n" + dep.entry_file + "\n")
@@ -944,7 +947,7 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
         let mut policy_errors: i64 = 0
         let policy_diags = DomainVec[String].new()
         defer policy_diags.destroy()
-        if roots.has_allow_unsafe && rep.total_errors == 0 {
+        if (roots.has_allow_unsafe || roots.has_capability_ceiling) && rep.total_errors == 0 {
             for dp in discovered {
                 let Some(pid) = state.db.pkg_by_name.get(dp.pkg_name) else { continue }
                 if qbuild_is_sysroot_pkg(state.db, pid) { continue }
@@ -957,12 +960,21 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
                     he = state.db.pkg_hirs.index_get(qdb_i64(pid))
                 }
                 if !he.has_hir {
-                    policy_diags.push(rec.pkg_name + ": [E0980] unable to validate allow_unsafe policy: missing package HIR")
+                    if roots.has_allow_unsafe {
+                        policy_diags.push(rec.pkg_name + ": [E0980] unable to validate allow_unsafe policy: missing package HIR")
+                    } else {
+                        policy_diags.push(rec.pkg_name + ": [E0997] unable to validate capability ceiling: missing package HIR")
+                    }
                     policy_errors += 1
                     continue
                 }
                 let before_count = he.hir.diags.items.len()
-                hir_validate_unsafe_policy(he.hir, true, roots.allow_unsafe_ffi, roots.allow_unsafe_mem)
+                if roots.has_allow_unsafe {
+                    hir_validate_unsafe_policy(he.hir, true, roots.allow_unsafe_ffi, roots.allow_unsafe_mem)
+                }
+                if roots.has_capability_ceiling {
+                    hir_validate_capability_ceiling(he.hir, true, roots.capability_ceiling)
+                }
                 let mut pdi: i64 = before_count
                 while pdi < he.hir.diags.items.len() {
                     let d = he.hir.diags.items.index_get(pdi)

@@ -11,7 +11,8 @@ import std.sys.workspace.{ManifestOption, ManifestEntry, ManifestNode,
     manifest_advance, manifest_skip, manifest_take, manifest_expect, manifest_word, manifest_string,
     manifest_node, manifest_value, manifest_require, manifest_text, manifest_version, manifest_magnitude,
     manifest_uint, manifest_scalar, manifest_fingerprint_valid, manifest_lower_hex, manifest_hash,
-    manifest_http, manifest_package, manifest_end, manifest_package_path_valid, BuildOptionValue}
+    manifest_http, manifest_package, manifest_end, manifest_package_path_valid, BuildOptionValue,
+    manifest_capability_label}
 import runtime_abi.{keel_rt_host_os, keel_rt_host_realpath, has_drive_root, host_path_dirname, host_path_basename, host_path_join, path_relative, path_unc_share_end}
 import session_config.{compile_session_config_from_env}
 import build_options
@@ -1019,6 +1020,27 @@ fn fetch_solver_apply(mut state: FetchState) -> Result[void, String] {
     return Ok(void)
 }
 
+fn fetch_cap_label_nonempty(mask: u64) -> String {
+    let label = manifest_capability_label(mask)
+    return if label == "" { "none" } else { label }
+}
+
+fn fetch_check_capability_ceiling_pair(parent: DomainBuildManifest, child: DomainBuildManifest,
+                                       chain: DomainVec[String]) -> Result[void, String] {
+    if !parent.has_capability_ceiling || !child.has_capability_ceiling { return Ok(void) }
+    let extra = child.capability_ceiling & (parent.capability_ceiling ^ 63)
+    if extra != 0 {
+        let mut path = ""
+        for item in chain { path = path + (if path == "" { "" } else { " -> " }) + item }
+        if path == "" { path = "<root>" }
+        return Err("E0997 capability_ceiling.escalation: dependency `" + child.name +
+            "` declares capability `" + fetch_cap_label_nonempty(extra) +
+            "` denied by workspace capability ceiling `" + fetch_cap_label_nonempty(parent.capability_ceiling) +
+            "` through `" + path + "`")
+    }
+    return Ok(void)
+}
+
 fn fetch_supply_chain_check(domain: DomainBuildManifest, package: DomainBuildManifest,
                             chain: DomainVec[String]) -> Result[void, String] {
     return supply_chain_authorize(domain.capabilities, domain.allow_unsafe, domain.grants,
@@ -1078,6 +1100,8 @@ fn fetch_collect_one(state: FetchState, declaring: String, domain: DomainBuildMa
         return Err("E0985 supply_chain.delegation_unauthorized: package `" + package.name + "` declares Grant, but only the root manifest may authorize capability delegation")
     }
     fetch_supply_chain_check(domain, package, state.grant_chain)?
+    fetch_check_capability_ceiling_pair(domain, package, state.grant_chain)?
+    fetch_check_capability_ceiling_pair(importer, package, state.grant_chain)?
     let compatible = fetch_version_matches(dep.version, package.version)
     let mut i = 0
     while i < state.visiting.len() { if state.visiting.index_get(i) == source { return Err("cyclic dependency at " + source) }; i += 1 }

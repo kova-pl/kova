@@ -3,7 +3,8 @@ package kova_stage1
 import session_config.{CompileSessionConfig}
 import std.text.{replace_all}
 import std.sys.workspace.{ManifestEntry, manifest_path_valid, BuildOptionValue,
-    manifest_reader, manifest_reader_destroy, manifest_take, manifest_word, manifest_value, manifest_require, manifest_end}
+    manifest_reader, manifest_reader_destroy, manifest_take, manifest_word, manifest_value, manifest_require, manifest_end,
+    manifest_capability_label}
 import stage1.storage.manifest.{DomainDependency, DomainBuildManifest, DomainWorkspace, DomainDocument, domain_dependency_release, domain_manifest_new, domain_manifest_release, domain_workspace_release, domain_document_release, domain_parse_document, domain_inherit}
 import std.sys.workspace.governance.{workspace_relative_path, workspace_segment_matches, workspace_selects_package}
 import stage1.storage.manifest.{domain_path_excluded, domain_path_segments, domain_host_allowed}
@@ -65,6 +66,29 @@ fn hpb_walk_dependencies(state: HpbDependencyState, root: String, parsed: FetchM
             i += 1
         }
         group += 1
+    }
+    return Ok(void)
+}
+
+fn hpb_cap_label_nonempty(mask: u64) -> String {
+    let label = manifest_capability_label(mask)
+    return if label == "" { "none" } else { label }
+}
+
+fn hpb_check_capability_ceiling(parent: DomainBuildManifest, child: DomainBuildManifest,
+    chain: DomainVec[String]) -> Result[void, String] {
+    if !parent.has_capability_ceiling || !child.has_capability_ceiling { return Ok(void) }
+    let extra = child.capability_ceiling & (parent.capability_ceiling ^ 63)
+    if extra != 0 {
+        let path = if chain.len() == 0 { "<root>" } else {
+            let mut text = ""
+            for item in chain { text = text + (if text == "" { "" } else { " -> " }) + item }
+            text
+        }
+        return Err("E0997 capability_ceiling.escalation: dependency `" + child.name +
+            "` declares capability `" + hpb_cap_label_nonempty(extra) +
+            "` denied by workspace capability ceiling `" + hpb_cap_label_nonempty(parent.capability_ceiling) +
+            "` through `" + path + "`")
     }
     return Ok(void)
 }
@@ -215,6 +239,8 @@ fn hpb_visit_dependency(state: HpbDependencyState, declaring: String, domain: Do
     }
     supply_chain_authorize(domain.capabilities, domain.allow_unsafe, domain.grants, m.name,
         m.capabilities, m.allow_unsafe, state.grant_chain)?
+    hpb_check_capability_ceiling(domain, m, state.grant_chain)?
+    hpb_check_capability_ceiling(importer, m, state.grant_chain)?
     if let Some(locked) = pin {
         if locked.version != m.version || locked.fingerprint != m.fingerprint {
             return Err("Git package identity differs from lockfile pin: " + dep.alias)
@@ -364,7 +390,9 @@ pub struct DependencyRoot {
     pub alias: String,
     pub package: String,
     pub source: String,
-    pub entry: String
+    pub entry: String,
+    pub capability_restricted: bool,
+    pub capability_ceiling: u64
 }
 
 // The lock solver keeps one source per package. Recover every edge (including
@@ -375,6 +403,74 @@ fn hpb_collect_dependency_roots(root: String, manifest: DomainBuildManifest,
     defer selected.destroy()
     for i in 0..sources.len() {
         let _ = selected.insert(sources.index_get(i).package, i)
+    }
+    let restricted = DomainVec[bool].new()
+    let ceilings = DomainVec[u64].new()
+    defer { restricted.drop(); ceilings.drop() }
+    let mut si: i64 = 0
+    while si <= sources.len() {
+        let owner = if si == 0 { manifest } else { sources.index_get(si - 1).manifest }
+        restricted.push(owner.has_capability_ceiling)
+        ceilings.push(if owner.has_capability_ceiling { owner.capability_ceiling } else { 63 })
+        si += 1
+    }
+    // Capability ceilings flow from consumers to providers. Iterate to a
+    // fixed point so diamonds cannot hide a stricter path behind declaration
+    // ordering.
+    let mut changed = true
+    while changed {
+        changed = false
+        let mut i: i64 = 0
+        while i <= sources.len() {
+            if restricted.index_get(i) {
+                let owner = if i == 0 { manifest } else { sources.index_get(i - 1).manifest }
+                for group in 0..3 {
+                    for dep in hpb_dependency_group(owner, group) {
+                        let Some(idx) = selected.get(dep.package) else { continue }
+                        let provider = idx + 1
+                        if !restricted.index_get(provider) {
+                            let mut rs = restricted
+                            rs.index_set(provider, true)
+                            let mut cs = ceilings
+                            cs.index_set(provider, ceilings.index_get(i))
+                            changed = true
+                        } else {
+                            let next = ceilings.index_get(provider) & ceilings.index_get(i)
+                            if next != ceilings.index_get(provider) {
+                                let mut cs = ceilings
+                                cs.index_set(provider, next)
+                                changed = true
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    let mut i: i64 = 0
+    while i <= sources.len() {
+        if restricted.index_get(i) {
+            let owner = if i == 0 { manifest } else { sources.index_get(i - 1).manifest }
+            for group in 0..3 {
+                for dep in hpb_dependency_group(owner, group) {
+                    let Some(idx) = selected.get(dep.package) else { continue }
+                    let provider = sources.index_get(idx)
+                    if provider.manifest.has_capability_ceiling {
+                        let extra = provider.manifest.capability_ceiling & (ceilings.index_get(i) ^ 63)
+                        if extra != 0 {
+                            return Err("E0997 capability_ceiling.escalation: dependency `" +
+                                provider.manifest.name + "` declares capability `" +
+                                hpb_cap_label_nonempty(extra) +
+                                "` denied by workspace capability ceiling `" +
+                                hpb_cap_label_nonempty(ceilings.index_get(i)) + "`")
+                        }
+                    }
+                    let _ = provider
+                }
+            }
+        }
+        i += 1
     }
     for i in 0..(sources.len() + 1) {
         let importer = if i == 0 { root } else { sources.index_get(i - 1).root }
@@ -387,7 +483,8 @@ fn hpb_collect_dependency_roots(root: String, manifest: DomainBuildManifest,
                 let (_, entry) = hpb_import_paths(provider)?
                 roots.push(DependencyRoot {
                     importer: importer, root: provider.root, alias: dep.alias, package: hpb_import_name(dep.package), source: source,
-                    entry: entry
+                    entry: entry, capability_restricted: restricted.index_get(idx + 1),
+                    capability_ceiling: ceilings.index_get(idx + 1)
                 })
             }
         }
@@ -1155,6 +1252,8 @@ fn hpb_clone_manifest(value: DomainBuildManifest) -> DomainBuildManifest {
     manifest.allow_experimental = value.allow_experimental.clone()
     manifest.has_allow_unsafe = value.has_allow_unsafe
     manifest.allow_unsafe = value.allow_unsafe.clone()
+    manifest.has_capability_ceiling = value.has_capability_ceiling
+    manifest.capability_ceiling = value.capability_ceiling
     manifest.capabilities = value.capabilities.clone()
     manifest.grants = DomainVec[SupplyChainGrant].new()
     for grant in value.grants {
