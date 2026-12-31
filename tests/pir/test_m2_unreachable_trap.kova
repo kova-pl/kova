@@ -1,0 +1,128 @@
+//! Regression test for M2-BUG-9:
+//! - Safe `unreachable()` emits a runtime trap call (`h2c_runtime_trap_sym()`)
+//!   before `CBPIR_OP_UNREACHABLE`.
+//! - `builtin.unreachable()` emits bare `CBPIR_OP_UNREACHABLE` with no trap call.
+package pir_m2_unreachable_trap_tests
+
+import stage1.kova_hir_borrow.{lower_source_to_hir}
+import stage1.kova_hir_pool.{HirTargetLayout, PkgExports}
+import stage1.pir.cbpir_format.{
+    CBPIR_NONE, CBPIR_OP_CALL, CBPIR_OP_UNREACHABLE, CBPIR_OP_WITH_EXPR,
+    CBPIR_XTAG_BLOCK, CbpirPod,
+    cbpir_read_block, cbpir_read_extra_u32, cbpir_read_func, cbpir_read_inst,
+    cbpir_read_pod, cbpir_read_section_dir, cbpir_read_sym_str, cbpir_validate_blob,
+}
+import stage1.pir.cbpir_verify.{cbpir_verify}
+import stage1.pir.hir_to_cbpir.{hir_emit_cbpir}
+import stage1.pir.hir_to_cbpir_builtin.{h2c_runtime_trap_sym}
+import stage1.storage.bytes.{DomainBytes}
+import std.text.{ends_with}
+
+fn u32_i64(v: u32) -> i64 { return builtin.to[i64](v) }
+fn i64_u32(v: i64) -> u32 { return builtin.truncate[u32](builtin.bitcast[u64](v)) }
+
+fn compile_verified(src: String, file: String) -> DomainBytes {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+    let hir = lower_source_to_hir(src, file, 0, empty_exp, HirTargetLayout.host_default())
+    defer hir.destroy()
+    assert_msg(hir.error_count() == 0, file + ": unexpected HIR error")
+    let blob = hir_emit_cbpir(hir, false) catch err {
+        assert_msg(false, file + ": hir_emit_cbpir failed: " + err)
+        return DomainBytes.new()
+    }
+    if let Err(err) = cbpir_validate_blob(blob) {
+        assert_msg(false, file + ": cbpir_validate_blob failed: " + err)
+    }
+    if let Err(err) = cbpir_verify(blob) {
+        assert_msg(false, file + ": cbpir_verify failed: " + err)
+    }
+    return blob
+}
+
+fn find_pod(blob: DomainBytes, suffix: String) -> Result[CbpirPod, String] {
+    let fdir = cbpir_read_section_dir(blob, 6)?
+    let n = builtin.bitcast[i64](fdir.count)
+    for i in 0..n {
+        let fd = cbpir_read_func(blob, i64_u32(i))?
+        let name = cbpir_read_sym_str(blob, fd.name_sym)?
+        if ends_with(name, suffix) && fd.pod_index != CBPIR_NONE {
+            return cbpir_read_pod(blob, fd.pod_index)
+        }
+    }
+    return Err("missing pod " + suffix)
+}
+
+fn scan_block_for_trap(blob: DomainBytes, pod: CbpirPod, blk_idx: u32, trap_sym: String) -> Result[(i64, i64), String] {
+    let blk = cbpir_read_block(blob, pod.blocks_start + blk_idx)?
+    let mut trap_pos: i64 = -1
+    let mut unreach_pos: i64 = -1
+    let n = u32_i64(blk.insts_len)
+    for i in 0..n {
+        let lid = cbpir_read_extra_u32(blob, blk.insts_start + i64_u32(i))?
+        let ins = cbpir_read_inst(blob, pod.insts_start + lid)?
+        if ins.opcode == CBPIR_OP_CALL && ins.op2 != CBPIR_NONE {
+            if (cbpir_read_sym_str(blob, ins.op2)?) == trap_sym { trap_pos = i }
+        } else if ins.opcode == CBPIR_OP_UNREACHABLE {
+            unreach_pos = i
+        }
+    }
+    return Ok((trap_pos, unreach_pos))
+}
+
+@test("M2-BUG-9: safe unreachable() traps before CBPIR_OP_UNREACHABLE while builtin.unreachable() stays bare")
+fn test_safe_vs_builtin_unreachable() -> Result[void, String] {
+    let src = "package m2_unreach\n" +
+        "fn safe_u() {\n" +
+        "    unreachable()\n" +
+        "}\n" +
+        "fn raw_u() {\n" +
+        "    builtin.unreachable()\n" +
+        "}\n"
+    let blob = compile_verified(src, "m2_unreach.kova")
+    defer blob.drop()
+    let trap_sym = h2c_runtime_trap_sym()
+
+    let safe_pod = find_pod(blob, "safe_u")?
+    let mut safe_saw_trap = false
+    let mut safe_saw_unreach = false
+    for bi in 0..u32_i64(safe_pod.blocks_len) {
+        let (tp, up) = scan_block_for_trap(blob, safe_pod, i64_u32(bi), trap_sym)?
+        if tp >= 0 && up > tp {
+            safe_saw_trap = true
+            safe_saw_unreach = true
+        }
+    }
+    if !safe_saw_trap {
+        // Safe unreachable() wraps trap + unreachable inside CBPIR_OP_WITH_EXPR.
+        for li in 0..u32_i64(safe_pod.insts_len) {
+            let ins = cbpir_read_inst(blob, safe_pod.insts_start + i64_u32(li))?
+            if ins.opcode == CBPIR_OP_WITH_EXPR && ins.op1 >= 2 {
+                let tag = cbpir_read_extra_u32(blob, ins.op0)?
+                if tag == CBPIR_XTAG_BLOCK {
+                    let ub = cbpir_read_extra_u32(blob, ins.op0 + 1)?
+                    let (tp, up) = scan_block_for_trap(blob, safe_pod, ub, trap_sym)?
+                    if tp >= 0 && up > tp {
+                        safe_saw_trap = true
+                        safe_saw_unreach = true
+                    }
+                }
+            }
+        }
+    }
+    assert_msg(safe_saw_trap && safe_saw_unreach, "safe unreachable() must emit runtime trap before CBPIR_OP_UNREACHABLE")
+
+    let raw_pod = find_pod(blob, "raw_u")?
+    let mut raw_saw_trap = false
+    let mut raw_saw_unreach = false
+    for li in 0..u32_i64(raw_pod.insts_len) {
+        let ins = cbpir_read_inst(blob, raw_pod.insts_start + i64_u32(li))?
+        if ins.opcode == CBPIR_OP_CALL && ins.op2 != CBPIR_NONE {
+            if (cbpir_read_sym_str(blob, ins.op2)?) == trap_sym { raw_saw_trap = true }
+        } else if ins.opcode == CBPIR_OP_UNREACHABLE {
+            raw_saw_unreach = true
+        }
+    }
+    assert_msg(raw_saw_unreach && !raw_saw_trap, "builtin.unreachable() must emit bare CBPIR_OP_UNREACHABLE with no trap call")
+    return Ok(void)
+}

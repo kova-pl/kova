@@ -66,12 +66,45 @@ fn test_stub() -> Result[void, String] {
     return Ok(void)
 }
 
+@test("ARM64 PageOff12 scales 128-bit SIMD LDR/STR Qt by 16 bytes")
+fn test_slab_simd_q_pageoff12() -> Result[void, String] {
+    let u = ObjUnit.create() catch e { return Err(e.message()) }
+    defer u.destroy()
+    let id = u.intern_sym("vec_sym")
+    let addresses = DomainMap[String, i64].new()
+    defer addresses.drop()
+    let _ = addresses.insert("vec_sym", 0x10004030)
+    for i in 0..8 { u.text.push_byte(0) catch { return Err("oom") } }
+    // LDR Q16, [X16, #0] and STR Q16, [X16, #0]
+    let mut ldr_q: u64 = 0x3dc00210
+    let mut str_q: u64 = 0x3d800210
+    hp_store(u.text, 0, mut ldr_q, 4) catch e { return Err(e.message()) }
+    hp_store(u.text, 4, mut str_q, 4) catch e { return Err(e.message()) }
+    u.text_relocs.push(ObjRelocEntry { offset: 0, sym_id: id, kind: ObjRelocKind.Arm64PageOff12, addend: 0 })
+    u.text_relocs.push(ObjRelocEntry { offset: 4, sym_id: id, kind: ObjRelocKind.Arm64PageOff12, addend: 0 })
+    let b = relocate_slab(u, 16384, 0x10000000, addresses) catch e { return Err(e.message()) }
+    defer b.drop()
+    // Offset 0x30 / 16 == 3 => imm12 field = 3 << 10 = 0x0c00.
+    if hp_word(b, 0) != 0x3dc00e10 || hp_word(b, 4) != 0x3d800e10 {
+        return Err("expected 16-byte scaled LDR/STR Qt imm12=3")
+    }
+    let bad = DomainMap[String, i64].new()
+    defer bad.drop()
+    let _ = bad.insert("vec_sym", 0x10004008)
+    match relocate_slab(u, 16384, 0x10000000, bad) {
+        Ok(img) => { img.drop(); return Err("expected unaligned page offset error for 128-bit Qt") },
+        Err(_) => {},
+    }
+    return Ok(void)
+}
+
 fn main() -> i64 {
     test_diff() catch e { println(e); return 1 }
     test_address_of_sym_id() catch e { println(e); return 1 }
     test_batch() catch e { println(e); return 1 }
     test_stub() catch e { println(e); return 1 }
     test_slab() catch e { println(e); return 1 }
+    test_slab_simd_q_pageoff12() catch e { println(e); return 1 }
     println("PASS M29 hotpatch")
     return 0
 }
