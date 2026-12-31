@@ -421,6 +421,7 @@ struct EffCbExpectation {
     req_tag_bits: u16,
     span: AstSpan,
     target_fn_idx: i64,
+    caller_fn_idx: i64,
 }
 
 struct EffTargetMask {
@@ -508,6 +509,7 @@ struct EffScanState {
     edge_seen: DomainMap[i64, i64],
     edge_via: DomainMap[i64, String],
     cb_checks: DomainVec[EffCbExpectation],
+    cur_owner: DomainVec[i64],
 }
 
 fn eff_mark_alloc(st: EffScanState, fn_idx: i64, reason: String, span: AstSpan) -> void {
@@ -851,6 +853,7 @@ fn eff_record_cb_expectation_depth(hir: TypedHir, st: EffScanState, arg_eid: Exp
                 req_tag_bits: req,
                 span: span,
                 target_fn_idx: targets.index_get(ti),
+                caller_fn_idx: st.cur_owner.index_get(0),
             })
             ti += 1
         }
@@ -876,6 +879,7 @@ fn eff_record_cb_expectation_depth(hir: TypedHir, st: EffScanState, arg_eid: Exp
                 req_tag_bits: unk_req,
                 span: span,
                 target_fn_idx: -1,
+                caller_fn_idx: st.cur_owner.index_get(0),
             })
         }
         return
@@ -1226,6 +1230,8 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
                       drop_by_type_key: DomainMap[String, i64],
                       owner_seen_tys: DomainMap[i64, bool]) -> void {
     let n = hir.funcs.len()
+    let mut cur_owner_slot = st.cur_owner
+    cur_owner_slot.index_set(0, owner_idx)
     let block_work = DomainVec[u32].with_capacity(8)
     let expr_work = DomainVec[u32].with_capacity(16)
     let local_init_expr = DomainMap[i64, u32].with_capacity(8)
@@ -1738,7 +1744,17 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
                     eff_record_cb_expectation(hir, st, e.data1, e.type_id, e.span, local_init_expr, mut_reassigned)
                     expr_work.push(e.data1)
                 }
-            } else if e.kind == HIR_EXPR_TRY || e.kind == HIR_EXPR_CAST {
+            } else if e.kind == HIR_EXPR_TRY {
+                if e.data0 != HIR_NONE { expr_work.push(e.data0) }
+                if e.data1 != HIR_NONE && hir_i64(e.data1) < n {
+                    let conv_idx = hir_i64(e.data1)
+                    eff_add_edge(st, owner_idx, conv_idx, e.span, "try `?` `From.from`", n)
+                    let cfn = hir.funcs.index_get(conv_idx)
+                    let cname = hir.pool.sym_text(cfn.name_sym)
+                    if eff_is_print_name(cname) { eff_mark_io(st, owner_idx, cname, e.span) }
+                    if eff_is_panic_builtin(cname) { eff_mark_panic(st, owner_idx, cname, e.span) }
+                }
+            } else if e.kind == HIR_EXPR_CAST {
                 if e.data0 != HIR_NONE { expr_work.push(e.data0) }
             } else if e.kind == HIR_EXPR_INDEX {
                 if e.data0 != HIR_NONE { expr_work.push(e.data0) }
@@ -2377,18 +2393,64 @@ pub fn hir_propagate_suspend_worklist(edges: DomainVec[HirCallEdge], may_suspend
 fn eff_lookup_impl_trait_effects_of(hir: TypedHir, fn_idx: i64) -> Option[u64] {
     if fn_idx < 0 || fn_idx >= hir.funcs.len() { return None }
     let f = hir.funcs.index_get(fn_idx)
+    if f.is_imported { return None }
     if let Some(raw) = hir.attributes.get("$impl_trait_effects_of$" + hir_fmt_u32(f.def_id)) {
         return Some(eff_parse_u64_str(raw))
     }
     if let Some(orig_id) = hir.mono_origin_fn.get(fn_idx) {
         let oi = hir_i64(orig_id)
         if oi >= 0 && oi < hir.funcs.len() && oi != fn_idx {
-            if let Some(raw) = hir.attributes.get("$impl_trait_effects_of$" + hir_fmt_u32(orig_id)) {
-                return Some(eff_parse_u64_str(raw))
+            let of = hir.funcs.index_get(oi)
+            if !of.is_imported {
+                if let Some(raw) = hir.attributes.get("$impl_trait_effects_of$" + hir_fmt_u32(orig_id)) {
+                    return Some(eff_parse_u64_str(raw))
+                }
             }
         }
     }
     return None
+}
+
+fn hir_origin_allows_suspend_exempt(pkg: String, origin: u8, stage1_source: bool) -> bool {
+    let is_rt_name = str_starts_with(pkg, "rt.") || str_starts_with(pkg, "runtime.")
+    let is_stage1_name = str_eq(pkg, "kova_stage1") || str_starts_with(pkg, "stage1.")
+    if is_rt_name {
+        return origin == HIR_SOURCE_COMPILER || origin == HIR_SOURCE_STD
+    }
+    if is_stage1_name {
+        return origin == HIR_SOURCE_COMPILER || stage1_source
+    }
+    return false
+}
+
+pub fn hir_is_verified_suspend_exempt_pkg(hir: TypedHir) -> bool {
+    let pkg = hir.module.pkg_name
+    if hir.file_sdk_origins.len() > 0 {
+        for origin in hir.file_sdk_origins {
+            // Never exempt a mixed-origin package at package granularity.
+            if !hir_origin_allows_suspend_exempt(pkg, origin, false) {
+                return false
+            }
+        }
+        return true
+    }
+    return hir_origin_allows_suspend_exempt(pkg, hir.module.sdk_origin, hir.module.stage1_source)
+}
+
+pub fn hir_is_verified_suspend_exempt_fn(hir: TypedHir, fn_idx: i64) -> bool {
+    let pkg = hir.module.pkg_name
+    if fn_idx >= 0 && fn_idx < hir.funcs.len() {
+        let f = hir.funcs.index_get(fn_idx)
+        if f.body_id != HIR_NONE && hir_i64(f.body_id) < hir.bodies.len() {
+            let body = hir.bodies.index_get(hir_i64(f.body_id))
+            if hir.file_sdk_origins.len() > 0 {
+                // Trust only this body's verified file origin, never package-wide flags.
+                return hir_origin_allows_suspend_exempt(pkg, body.sdk_origin, false)
+            }
+            return hir_origin_allows_suspend_exempt(pkg, body.sdk_origin, hir.module.stage1_source)
+        }
+    }
+    return hir_is_verified_suspend_exempt_pkg(hir)
 }
 
 // ── Public Pass Entrypoint (Unified 5-Dimensional Effect Lattice) ─────────────
@@ -2420,7 +2482,9 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
         edge_seen: DomainMap[i64, i64].with_capacity(n * 2 + 16),
         edge_via: DomainMap[i64, String].with_capacity(16),
         cb_checks: DomainVec[EffCbExpectation].with_capacity(16),
+        cur_owner: DomainVec[i64].with_capacity(1),
     }
+    st.cur_owner.push(-1)
 
     let empty_sp = eff_empty_span()
     let mut i: i64 = 0
@@ -2707,9 +2771,6 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
         i += 1
     }
 
-    let is_rt_pkg = str_starts_with(hir.module.pkg_name, "rt.") || str_starts_with(hir.module.pkg_name, "runtime.") ||
-        str_eq(hir.module.pkg_name, "kova_stage1") || str_starts_with(hir.module.pkg_name, "stage1.")
-
     i = 0
     while i < n {
         let f = hir.funcs.index_get(i)
@@ -2821,7 +2882,7 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
                     }
                 }
             }
-            if !is_rt_pkg && explicit_no_susp_contract && may_suspend.index_get(i) &&
+            if !hir_is_verified_suspend_exempt_fn(hir, i) && explicit_no_susp_contract && may_suspend.index_get(i) &&
                !reported_susp.index_get(i) && !orig_susp_reported {
                 let (chain, diag_span) = eff_build_call_chain_and_span(
                     hir, i, f.span, st.direct_suspend, st.direct_suspend_reason, st.direct_suspend_span,
@@ -2930,7 +2991,8 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
                     "panicking callable `" + eff_display_fn_name(hir, tidx) +
                     "` passed where `@no_panic fn` is required (call chain: " + chain + ")")
             }
-            if !is_rt_pkg && (chk.req_tag_bits & HIR_FN_KIND_NO_SUSPEND) != 0 && may_suspend.index_get(tidx) && !reported_susp.index_get(tidx) {
+            if !(hir_is_verified_suspend_exempt_fn(hir, tidx) && hir_is_verified_suspend_exempt_fn(hir, chk.caller_fn_idx)) &&
+               (chk.req_tag_bits & HIR_FN_KIND_NO_SUSPEND) != 0 && may_suspend.index_get(tidx) && !reported_susp.index_get(tidx) {
                 let chain = eff_build_call_chain(hir, tidx, st.direct_suspend, st.direct_suspend_reason, fwd_head, fwd_next, fwd_dst, st.edge_via)
                 hir.diags.error("E0971", chk.span,
                     "suspending callable `" + eff_display_fn_name(hir, tidx) +
@@ -2953,7 +3015,7 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
                 hir.diags.error("E0239", chk.span,
                     "callable cannot be statically verified as `@no_panic fn`")
             }
-            if !is_rt_pkg && (chk.req_tag_bits & HIR_FN_KIND_NO_SUSPEND) != 0 {
+            if !hir_is_verified_suspend_exempt_fn(hir, chk.caller_fn_idx) && (chk.req_tag_bits & HIR_FN_KIND_NO_SUSPEND) != 0 {
                 hir.diags.error("E0971", chk.span,
                     "callable cannot be statically verified as `@no_suspend fn`")
             }
