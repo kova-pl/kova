@@ -83,6 +83,9 @@ class Profiles(Scratch):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
+        # The executable's renameat hook must intercept the runtime writer
+        # even when the macOS debug dylib is installed beside the compiler.
+        cls.env["KOVA_DEBUG_STATIC_RT"] = "1"
         cls.run_tool(CC, "-std=c11", "-O2", "-DKPGO_CHECKED", *INCLUDES, "-c", *SOURCES)
         cls.run_tool(CC, "-std=c99", "-O2", "-DKPGO_CHECKED", *INCLUDES, "-c", HERE / "app.c")
         cls.run_tool(KOVA, "build", ROOT / "compiler/pgo/kpgo_export.kova", "--emit-obj",
