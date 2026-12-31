@@ -361,6 +361,13 @@ bool PirLowerer::emit_return(FnCtx& fctx, const PirVal& val, bool run_cleanups, 
     return true;
 }
 
+void PirLowerer::profile_branch(FnCtx& f, uint32_t local, llvm::BranchInst* br) {
+    auto* r = site(f, local, 2);
+    if (!r || !f.counters) return;
+    llvm::IRBuilder<> b(br);
+    increment(f, b, b.CreateSelect(br->getCondition(), b.getInt64(r[0]), b.getInt64(r[0] + 1)));
+}
+
 bool PirLowerer::emit_match(FnCtx& fctx, const CbpirInst& ins, bool is_expr,
                             PirVal& out, std::string& err) {
     if (static_cast<size_t>(ins.op1) + static_cast<size_t>(ins.op2) > view_.extra_u32_count) {
@@ -487,7 +494,7 @@ bool PirLowerer::emit_match(FnCtx& fctx, const CbpirInst& ins, bool is_expr,
             } else {
                 cond = builder_.CreateICmpEQ(tag_val, llvm::ConstantInt::get(tag_val->getType(), pat_tag));
             }
-            builder_.CreateCondBr(cond, arm_bb, next_bb);
+            profile_branch(fctx, arm_inst_id, builder_.CreateCondBr(cond, arm_bb, next_bb));
         }
 
         builder_.SetInsertPoint(arm_bb);
@@ -703,6 +710,7 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
             }
             auto* br = builder_.CreateCondBr(cond.v, fctx.cfg_bbs[ins.op1], fctx.cfg_bbs[ins.op2]);
             attach_branch_weights(br, cond.likelihood);
+            profile_branch(fctx, inst_local, br);
             out = {};
             return true;
         }
@@ -712,6 +720,7 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
         auto* join_bb = llvm::BasicBlock::Create(ctx_, "if.end." + std::to_string(fctx.tmp_counter++), fctx.fn);
         auto* br = builder_.CreateCondBr(cond.v, yes_bb, no_bb);
         attach_branch_weights(br, cond.likelihood);
+        profile_branch(fctx, inst_local, br);
 
         builder_.SetInsertPoint(yes_bb);
         if (ins.op1 != CBPIR_NONE) {
@@ -751,6 +760,7 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
         auto* join_bb = llvm::BasicBlock::Create(ctx_, "ife.end." + std::to_string(fctx.tmp_counter++), fctx.fn);
         auto* br = builder_.CreateCondBr(cond.v, yes_bb, no_bb);
         attach_branch_weights(br, cond.likelihood);
+        profile_branch(fctx, inst_local, br);
 
         builder_.SetInsertPoint(yes_bb);
         PirVal yv{};
@@ -906,6 +916,7 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
         if (!is_block_terminated()) {
             auto* br = builder_.CreateCondBr(cond.v, body_bb, exit_bb);
             attach_branch_weights(br, cond.likelihood);
+            profile_branch(fctx, inst_local, br);
         }
 
         fctx.loops.push_back({head_bb, exit_bb, fctx.cleanups.size(), nullptr, CBPIR_NONE});
@@ -1003,7 +1014,7 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
         } else {
             cond = is_unsigned ? builder_.CreateICmpULT(cur, end_val) : builder_.CreateICmpSLT(cur, end_val);
         }
-        builder_.CreateCondBr(cond, body_bb, exit_bb);
+        profile_branch(fctx, inst_local, builder_.CreateCondBr(cond, body_bb, exit_bb));
 
         const size_t saved_locals = fctx.locals.size();
         fctx.locals.push_back({bind_sym, bind_tid, slot, 8u});
@@ -1113,6 +1124,7 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
         auto* exit_bb = llvm::BasicBlock::Create(ctx_, "prop.end." + std::to_string(fctx.tmp_counter++), fctx.fn);
         auto* br = builder_.CreateCondBr(present, yes_bb, no_bb);
         if (ins.opcode == CBPIR_OP_TRY) attach_branch_weights(br, 1);
+        profile_branch(fctx, inst_local, br);
 
         builder_.SetInsertPoint(no_bb);
         if (ins.opcode == CBPIR_OP_TRY) {

@@ -71,6 +71,77 @@ void apply_kpgo(llvm::Module& module) {
     module.getFunctionList().sort([&](const auto& a, const auto& b) { return tier(a) < tier(b); });
 }
 
+// Shard records are length-prefixed. Copy once to aligned storage, then
+// borrow row slices only during this lowering.
+bool PirLowerer::read_profile() {
+    const auto& p = *config_.pgo;
+    if (p.plan_size < 40 || p.plan_size > (1u << 30)) return false;
+    profile_.resize((p.plan_size + 7) / 8);
+    std::memcpy(profile_.data(), p.plan_bytes, p.plan_size);
+    auto* h = profile_.data();
+    if (h[0] > (1u << 26) || h[1] > (1u << 23) || h[2] > 4096 || h[3] > p.plan_size ||
+        h[2] + h[3] > p.plan_size - 40 || (h[4] && h[4] != 34)) return false;
+    size_t bytes = p.plan_size - h[2] - h[3], end = bytes / 8;
+    if (bytes % 8 || 5 + h[4] > end) return false;
+    for (size_t i = 5 + h[4]; i < end;) {
+        auto* r = h + i;
+        if (end - i < 5 || r[4] > end - i - 5 || r[0] >= view_.func_count) return false;
+        auto pod = view_.funcs[r[0]].pod_index;
+        auto kind = r[2] & 255, n = r[4];
+        if (pod >= view_.pod_count || (kind == 1 ? r[1] != CBPIR_NONE : r[1] >= view_.pods[pod].insts_len) ||
+            kind < 1 || kind > 6 || r[2] > 518 || !n || n > 65536 ||
+            (kind == 1 && n != 1) || (kind == 2 && n != 2) || (kind == 3 && n < 2)) return false;
+        if (p.mode == 1) {
+            if (r[3] >= (kind == 4 ? h[1] : h[0]) || (kind != 4 && n > h[0] - r[3])) return false;
+            for (size_t j = 0; j < n; ++j) if (r[5 + j] >= n) return false;
+        } else if (kind == 4 && (n > 9 || !(n & 1))) return false;
+        if (!sites_[r[0]].emplace((r[1] << 16) | r[2], r + 3).second) return false;
+        i += 5 + n;
+    }
+    return true;
+}
+
+const uint64_t* PirLowerer::site(FnCtx& f, uint32_t local, unsigned kind) {
+    if (!config_.pgo) return nullptr;
+    auto& rows = sites_[f.fn_id];
+    auto it = rows.find((uint64_t(local) << 16) | kind);
+    return it == rows.end() ? nullptr : it->second;
+}
+
+void PirLowerer::increment(FnCtx& f, llvm::IRBuilder<>& b, llvm::Value* offset) {
+    auto* slot = b.CreateGEP(b.getInt64Ty(), f.counters, offset);
+    auto* addr = b.CreateSelect(b.CreateIsNull(f.counters), f.discard, slot);
+    auto* old = b.CreateLoad(b.getInt64Ty(), addr);
+    old->setAtomic(llvm::AtomicOrdering::Monotonic);
+    b.CreateStore(b.CreateAdd(old, b.getInt64(1)), addr)->setAtomic(llvm::AtomicOrdering::Release);
+}
+
+void PirLowerer::profile_entry(FnCtx& f) {
+    auto* r = site(f, CBPIR_NONE, 1);
+    if (!r || config_.pgo->mode != 1) return;
+    auto& b = builder_;
+    auto* tls = mod_.getNamedGlobal("kpgo_tls");
+    if (!tls) tls = new llvm::GlobalVariable(mod_, b.getPtrTy(), false, llvm::GlobalValue::ExternalLinkage,
+                                            nullptr, "kpgo_tls", nullptr, llvm::GlobalValue::GeneralDynamicTLSModel);
+    f.counters = b.CreateLoad(b.getPtrTy(), tls, "kpgo.base");
+    f.discard = b.CreateAlloca(b.getInt64Ty());
+    b.CreateStore(b.getInt64(0), f.discard);
+    increment(f, b, b.getInt64(r[0]));
+}
+
+void PirLowerer::profile_start() {
+    auto* h = profile_.data();
+    if (!h[2] || !h[3]) return;
+    auto& b = builder_;
+    auto* s = reinterpret_cast<const char*>(config_.pgo->plan_bytes + config_.pgo->plan_size - h[2] - h[3]);
+    auto* cfg = llvm::ConstantStruct::getAnon({b.CreateGlobalString({s, h[2]}),
+        b.CreateGlobalString({s + h[2], h[3]}), b.getInt32(h[3]), b.getInt32(64), b.getInt32(h[0]),
+        b.getInt32(h[1]), llvm::ConstantPointerNull::get(b.getPtrTy()), b.getInt32(0),
+        b.getInt32(0), b.getInt32(0), b.getInt8(1)});
+    auto* global = new llvm::GlobalVariable(mod_, cfg->getType(), true, llvm::GlobalValue::PrivateLinkage, cfg);
+    b.CreateCall(get_runtime_fn("kpgo_start", b.getInt1Ty(), {b.getPtrTy()}), {global});
+}
+
 namespace {
 
 const llvm::Value* strip_ptr_base(const llvm::Value* p) noexcept {
@@ -1754,6 +1825,7 @@ bool PirLowerer::lower_pod(uint32_t fn_id, const CbpirPod& pod, std::string& err
     fctx.entry_bb = llvm::BasicBlock::Create(ctx_, "entry", fn);
     builder_.SetInsertPoint(fctx.entry_bb);
     dwarf_.set_location(builder_, fctx.sp, fctx.fn_file_id, fn_line, 1u, fctx.fn_file_id);
+    if (config_.pgo) profile_entry(fctx);
     // Bind parameters
     unsigned llvm_arg = 0u;
     if (fctx.is_dps_sret) {
@@ -1929,6 +2001,7 @@ bool PirLowerer::emit_entry_wrapper(std::string& err) {
     if (sp) dwarf_.set_location(builder_, sp, 0u, 1u, 1u, 0u);
     builder_.CreateCall(set_args, {main_fn->getArg(0), main_fn->getArg(1)});
     builder_.CreateCall(boot, {});
+    if (config_.pgo && config_.pgo->mode == 1) profile_start();
     llvm::CallInst* status = builder_.CreateCall(entry_fn, {});
     builder_.CreateCall(shutdown, {});
     if (entry_fn->getReturnType()->isIntegerTy(64)) {
@@ -2227,6 +2300,7 @@ static void mark_lifetimes(llvm::Function& f) {
 
 bool PirLowerer::run(std::string& err) {
     if (!validate_tables(err)) return false;
+    if (config_.pgo && !read_profile()) { err = "invalid kpgo shard rows"; return false; }
     init_memory_metadata();
     if (!types_.define_named_types(err)) return false;
     if (!predeclare_functions(err)) return false;

@@ -1571,7 +1571,7 @@ Status kova_llvm_bridge_cgu_load_ir(kova_llvm_bridge_cgu* cgu, const char* ir, s
 
 Status lower_pir_impl(kova_llvm_bridge_cgu* cgu, const uint8_t* pir_blob, size_t pir_size,
                       const kova_llvm_bridge_pir_options* options,
-                      const CguAnalysisV1* analysis, Error* error) {
+                      const CguAnalysisV1* analysis, const kova_llvm_bridge_pgo_plan_v2* pgo, Error* error) {
     return call_bridge(error, [&]() -> Status {
         if (!cgu)
             return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "lower_pir requires a CGU");
@@ -1594,6 +1594,7 @@ Status lower_pir_impl(kova_llvm_bridge_cgu* cgu, const uint8_t* pir_blob, size_t
 
         kova::pir::PirLowerConfig cfg;
         cfg.analysis = analysis;
+        cfg.pgo = pgo;
         cfg.opt_level = options->opt_level;
         cfg.flags = options->flags;
         cfg.sanitizer = options->sanitizer;
@@ -1660,12 +1661,21 @@ Status lower_pir_impl(kova_llvm_bridge_cgu* cgu, const uint8_t* pir_blob, size_t
 }
 Status kova_llvm_bridge_cgu_lower_pir(kova_llvm_bridge_cgu* cgu, const uint8_t* pir_blob, size_t pir_size,
                                       const kova_llvm_bridge_pir_options* options, Error* error) {
-    return lower_pir_impl(cgu, pir_blob, pir_size, options, nullptr, error);
+    return lower_pir_impl(cgu, pir_blob, pir_size, options, nullptr, nullptr, error);
+}
+kova_llvm_bridge_status kova_llvm_bridge_cgu_lower_pir_profiled(
+    kova_llvm_bridge_cgu *cgu, const uint8_t *pir_blob, size_t pir_size,
+    const kova_llvm_bridge_pir_options *options, const CguAnalysisV1 *analysis,
+    const kova_llvm_bridge_pgo_plan_v2 *pgo,
+    kova_llvm_bridge_error *error) {
+    if (!pgo || pgo->abi_version != 2 || pgo->mode > 3 || (pgo->mode && (!pgo->plan_bytes || !pgo->plan_size)))
+        return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "invalid PGO plan");
+    return lower_pir_impl(cgu, pir_blob, pir_size, options, analysis, pgo->mode ? pgo : nullptr, error);
 }
 Status kova_llvm_bridge_cgu_lower_pir_analyzed(kova_llvm_bridge_cgu* cgu, const uint8_t* pir_blob,
                                                size_t pir_size, const kova_llvm_bridge_pir_options* options,
                                                const CguAnalysisV1* analysis, Error* error) {
-    return lower_pir_impl(cgu, pir_blob, pir_size, options, analysis, error);
+    return lower_pir_impl(cgu, pir_blob, pir_size, options, analysis, nullptr, error);
 }
 
 Status kova_llvm_bridge_cgu_load_portable_bitcode(kova_llvm_bridge_cgu* cgu, const char* path, Error* error) {

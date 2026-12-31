@@ -2082,6 +2082,7 @@ bool PirLowerer::lower_expr_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_
         auto* exit_bb = llvm::BasicBlock::Create(ctx_, "logic.end." + std::to_string(fctx.tmp_counter++), fctx.fn);
         auto* br = is_and ? builder_.CreateCondBr(lhs.v, rhs_bb, short_bb)
                           : builder_.CreateCondBr(lhs.v, short_bb, rhs_bb);
+        profile_branch(fctx, fctx.cur_inst_local, br);
         attach_branch_weights(br, lhs.likelihood);
 
         builder_.SetInsertPoint(short_bb);

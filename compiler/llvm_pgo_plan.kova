@@ -1,0 +1,136 @@
+//! The wire is little endian u64 words followed by two length-delimited
+//! byte strings. No pointers into the matcher survive synchronous lowering.
+package kova_stage1
+
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
+import stage1.pir.cbpir_pgo.{CbpirPgoSite, PgoCatalog}
+import stage1.pir.cbpir_pgo_hash.{Frame}
+import stage1.pir.cbpir_pgo_plan.{CbpirPgoPlan, PgoEvidence, cbpir_pgo_layout}
+import stage1.pgo.kpgo_codec_v2.{put}
+
+pub struct LlvmPgoPlan {
+    pub mode: u32,
+    pub bytes: DomainBytes,
+}
+
+// Global offsets in canonical catalog order, shared by all package plans.
+pub struct PgoImage {
+    pub mode: u32,
+    pub offsets: DomainMap[String, i64],
+    pub counters: i64,
+    pub caches: i64,
+    pub path: String,
+    pub catalog: String,
+    pub summary: String,
+}
+
+fn row(out: Frame, id: u32, site: CbpirPgoSite, aux: i64, size: i64) {
+    out.number(builtin.to[u64](id), 8)
+    out.number(builtin.to[u64](site.pod_local_inst), 8)
+    out.number(builtin.to[u64](site.kind) | (builtin.to[u64](site.subsite) << 8), 8)
+    put(out, aux, 8)
+    put(out, size, 8)
+}
+
+// Invert canonical-to-source order. A switch has its default first,
+// a folded literal match has its default last in the CBPIR arm vector.
+fn edge_order(cat: PgoCatalog, site: CbpirPgoSite) -> DomainVec[i64] {
+    let order = DomainVec[i64].new()
+    let n = builtin.to[i64](site.edge_count)
+    for i in 0..n { order.push(i) }
+    if site.kind == 3 {
+        let folded = cat.permutation.index_get(site.permutation_start) != 0
+        for i in 0..n {
+            let raw = builtin.to[i64](cat.permutation.index_get(site.permutation_start + i))
+            let _ = order.set(if folded { (raw + 1) % n } else { raw }, i)
+        }
+    }
+    return order
+}
+
+fn weighted(out: Frame, cat: PgoCatalog, plan: CbpirPgoPlan, e: PgoEvidence, id: u32) {
+    let mut peak: u64 = 0
+    for i in 0..e.count {
+        let n = plan.counts.index_get(e.first + i)
+        if n > peak { peak = n }
+    }
+    if peak == 0 { return }
+    let divisor = (peak - 1) / 4294967295 + 1
+    let order = edge_order(cat, e.site)
+    defer order.drop()
+    row(out, id, e.site, 0, e.count)
+    for i in 0..e.count {
+        let n = plan.counts.index_get(e.first + order.index_get(i))
+        out.number(if n > 0 && n < divisor { 1 } else { n / divisor }, 8)
+    }
+}
+
+pub fn llvm_pgo_shard(image: PgoImage, cat: PgoCatalog, plan: CbpirPgoPlan,
+                      ids: Option[DomainVec[u32]], entry: bool) -> Result[LlvmPgoPlan, String] {
+    if plan.catalog_digest != cat.digest { return Err("kpgo: stale shard plan") }
+    let members = DomainMap[i64, bool].new()
+    defer members.drop()
+    if let Some(shard) = ids {
+        for id in shard { let _ = members.insert(builtin.to[i64](id), true) }
+    }
+    let path = if entry { image.path } else { "" }
+    let catalog = if entry { image.catalog } else { "" }
+    let out = Frame.start("")
+    put(out, image.counters, 8)
+    put(out, image.caches, 8)
+    put(out, path.len(), 8)
+    put(out, catalog.len(), 8)
+    put(out, image.summary.len() / 8, 8)
+    out.raw(image.summary)
+    let targets = DomainMap[String, u32].new()
+    defer targets.drop()
+    for f in cat.functions { let _ = targets.insert(f.sym_hash, f.id) }
+    let tiers = DomainMap[i64, i64].new()
+    defer tiers.drop()
+    let layout = cbpir_pgo_layout(cat, plan, 0xffffffff)?
+    defer layout.drop()
+    for place in layout { let _ = tiers.insert(builtin.to[i64](place.id), place.tier) }
+    if image.mode == 1 {
+        for site in cat.sites {
+            let f = cat.functions.index_get(builtin.to[i64](site.function_index))
+            if ids.is_some() && !members.contains(builtin.to[i64](f.id)) { continue }
+            let offset = image.offsets.get(site.key) ?? { continue }
+            let order = edge_order(cat, site)
+            defer order.drop()
+            row(out, f.id, site, offset, order.len())
+            for edge in order { put(out, edge, 8) }
+        }
+    } else {
+        for e in plan.evidence {
+            if e.absent || e.count == 0 || (image.mode == 2 && e.source != 1) { continue }
+            let site = e.site
+            let f = cat.functions.index_get(builtin.to[i64](site.function_index))
+            if ids.is_some() && !members.contains(builtin.to[i64](f.id)) { continue }
+            if site.kind == 1 {
+                row(out, f.id, site, tiers.index_get(builtin.to[i64](f.id)), 1)
+                out.number(plan.counts.index_get(e.first), 8)
+            } else if site.kind == 2 || site.kind == 3 {
+                if e.count != builtin.to[i64](site.edge_count) { return Err("kpgo: edge shape changed") }
+                weighted(out, cat, plan, e, f.id)
+            } else if site.kind == 4 && e.target_count > 0 {
+                let values = Frame.start("")
+                defer values.drop()
+                for j in e.target_offset..e.target_offset + e.target_count {
+                    let t = plan.targets.index_get(j)
+                    if let Some(id) = targets.get(t.sym_hash) {
+                        values.number(builtin.to[u64](id), 8)
+                        values.number(t.calls, 8)
+                    }
+                }
+                row(out, f.id, site, 0, 1 + values.bytes.len() / 8)
+                out.number(plan.counts.index_get(e.first), 8)
+                out.raw(values.snapshot())
+            }
+        }
+    }
+    out.raw(path)
+    out.raw(catalog)
+    return Ok(LlvmPgoPlan { mode: image.mode, bytes: out.bytes })
+}
