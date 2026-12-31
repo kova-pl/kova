@@ -1,0 +1,190 @@
+// Driver-independent service over a prepared, frozen module. A new graph is
+// built for every resolution, even when solver work can be retained.
+package stage1.verify.proof_service
+
+import stage1.kova_hir_model.{TypedHir, HirContract}
+import stage1.kova_hir_pool.{hir_i64}
+import stage1.kova_hir_proof_index.{ModuleProofIndex, SummaryKind}
+import stage1.kova_syntax_arena.{SyntaxTokenStream}
+import stage1.storage.vec.{DomainVec}
+import stage1.verify.proof_api.{VerifiedFactTable, VerifiedFactV1}
+import stage1.verify.proof_session.{ProofSession, FunctionProof, PROOF_ENCODING_VERSION, proof_key,
+    verify_function, verify_vc, publish_facts}
+import stage1.verify.proof_encap
+import stage1.verify.proof_registry
+import stage1.verify.proof_store.{proof_object, put_object, publish_graph, cache_enabled}
+import stage1.verify.semantic_hir.{ComponentPlan, component_plans}
+import stage1.verify.semantic_closure.{semantic_field}
+import std.crypto.{blake3_hex}
+import std.fmt.{Buf, fmt_i64}
+
+pub struct ProofRequest {
+    pub compiler_digest: String,
+    pub solver_digest: String,
+    pub solver_version: String,
+    pub allow_solver: bool,
+    pub include_candidates: bool,
+}
+
+pub struct ProofBatch {
+    pub evaluations: DomainVec[CertificateEvaluation],
+    pub admitted: DomainVec[VerifiedFactV1],
+    pub rejected: DomainVec[String],
+    pub required: i64,
+    pub solved: i64,
+    pub reused: i64,
+    pub partial: bool,
+}
+
+struct Grounding {
+    binding: CertificateBinding,
+    proofs: DomainVec[FunctionProof],
+    vcs: DomainVec[String],
+}
+
+fn environment(session: ProofSession, request: ProofRequest, index: ModuleProofIndex) -> Result[ContextDigest, String] {
+    if session.solver == "" || request.solver_version == "" || request.solver_version == "unknown" ||
+       session.target == "" || session.policy == "" || request.compiler_digest == "" || request.solver_digest == "" {
+        return Err("incomplete proof context")
+    }
+    let t = index.target
+    return Ok(ContextDigest { toolchain_version: request.compiler_digest, proof_format: PROOF_ENCODING_VERSION,
+        target_triple: t.triple, solver_id: semantic_field(session.solver) + semantic_field(request.solver_digest) +
+            semantic_field(request.solver_version),
+        semantics_version: semantic_field(session.policy) + semantic_field(session.target) +
+            semantic_field(t.abi_digest) + semantic_field(t.data_layout_digest) + semantic_field(t.arithmetic_semantics) +
+            semantic_field(t.assertion_profile) + f"/{session.unroll}/{session.rlimit}/{t.pointer_bits}" })
+}
+
+fn ground(hir: TypedHir, contracts: DomainVec[HirContract], index: ModuleProofIndex,
+          streams: DomainVec[SyntaxTokenStream], session: ProofSession, plan: ComponentPlan,
+          ctx: ContextDigest, mut batch: ProofBatch) -> Result[Grounding, String] {
+    let proofs = DomainVec[FunctionProof].new()
+    let vcs = DomainVec[String].new()
+    let mut keys = Buf.new()
+    defer keys.drop()
+    let mut outcomes = Buf.new()
+    defer outcomes.drop()
+    let mut coverage = Buf.new()
+    defer coverage.drop()
+    // The legacy generator expands ordinary calls. Bind those proofs to
+    // the full implementation closure, in addition to logical assumptions.
+    for member in plan.members {
+        let row = index.functions.index_get(hir_i64(member))
+        let f = hir.funcs.index_get(hir_i64(member))
+        let component = index.components.index_get(hir_i64(row.scc_id))
+        let key = proof_key(session, row.instance.package_id, row.instance.concrete_fn_id,
+            row.instance.concrete_symbol, plan.implementation, plan.identity.contract_digest,
+            plan.measure, blake3_hex(plan.assumptions + component.component_key + context_key(ctx)), plan.frame)
+        let mut proof = verify_function(session, key, hir, f, contracts, row.instance.module_id, streams, false)
+        let bundle = proof.bundle
+        if bundle.unsupported_reason != "" { return Err(bundle.unsupported_reason) }
+        if bundle.proof_mode != "exact" && bundle.proof_mode != "inductive" { return Err("bounded proof") }
+        if bundle.uses_builtin_assume || bundle.trusted_premises.len() > 0 { return Err("trusted premise") }
+        if bundle.goals.len() == 0 { return Err("empty proof") }
+        keys.append(semantic_field(key.format()))
+        coverage.append(semantic_field(row.instance.concrete_fn_id) + semantic_field(bundle.proof_mode) +
+            semantic_field(fmt_i64(bundle.goals.len())))
+        batch.required += bundle.goals.len()
+        let mut decreases = false
+        for i in 0..bundle.goals.len() {
+            let goal = bundle.goals.index_get(i)
+            if goal.kind == "termination" { decreases = true }
+            coverage.append(semantic_field(goal.kind))
+            let _ = verify_vc(session, key, mut proof, hir, f, "", false)
+            batch.solved += 1
+        }
+        if row.recursive && (!decreases || bundle.proof_mode != "inductive") { return Err("ungrounded induction") }
+        for i in 0..bundle.goals.len() {
+            let vc = proof.live_vc(i, session.solver) ?? { return Err("incomplete component proof") }
+            vcs.push(vc)
+            outcomes.append(semantic_field(vc) + semantic_field("proved"))
+        }
+        proofs.push(proof)
+    }
+    let function_key = blake3_hex(keys.finish())
+    let outcome_set = blake3_hex(outcomes.finish())
+    let covered = blake3_hex(coverage.finish())
+    let theorem = theorem_digest(function_key, plan.identity.contract_digest, plan.assumptions, outcome_set, covered)
+    let dep = plan.identity
+    let binding = CertificateBinding { concrete_fn_id: blake3_hex(dep.module_id), function_key: function_key,
+        theorem_digest: theorem, contract_digest: dep.contract_digest, implementation_digest: plan.implementation,
+        assumption_digest: plan.assumptions, outcome_set_digest: outcome_set, coverage_digest: covered,
+        context_digest: context_key(ctx), provider_key: dep.key() }
+    return Ok(Grounding { binding: binding, proofs: proofs, vcs: vcs })
+}
+
+fn persist(root: String, proof: Grounding, client: ProofCertificate, provider: ProviderCertificate) -> bool {
+    let b = proof.binding
+    let head = proof_object("function-result", b.function_key, b.theorem_digest)
+    let coverage = put_object(root, proof_object("coverage", b.function_key, b.coverage_digest)) ?? { return false }
+    head.children.push(coverage)
+    for vc in proof.vcs {
+        let child = put_object(root, proof_object("vc-outcome", vc, "proved")) ?? { return false }
+        head.children.push(child)
+    }
+    let claim = proof_object("client-certificate", b.function_key, proof_cert_to_json(client))
+    let cert = put_object(root, claim) ?? { return false }
+    head.children.push(cert)
+    let refinement = proof_object("provider-certificate", blake3_hex(b.provider_key), provider_cert_to_json(provider))
+    let provider_id = put_object(root, refinement) ?? { return false }
+    head.children.push(provider_id)
+    let id = put_object(root, head) ?? { return false }
+    return publish_graph(root, id) && publish_graph(root, provider_id)
+}
+
+pub fn evaluate_proof_request(hir: TypedHir, contracts: DomainVec[HirContract], index: ModuleProofIndex,
+        request: ProofRequest, streams: DomainVec[SyntaxTokenStream], session: ProofSession) -> Result[ProofBatch, String] {
+    let ctx = environment(session, request, index)?
+    let plans = component_plans(hir, contracts, index)
+    let bounds = VerificationBounds.unrestricted()
+    let mut graph = ResolvedPackageGraph.new(ctx, bounds)
+    resolve_components(mut graph, plans)?
+    let mut batch = ProofBatch { evaluations: DomainVec[CertificateEvaluation].new(),
+        admitted: DomainVec[VerifiedFactV1].new(), rejected: DomainVec[String].new(),
+        required: 0, solved: 0, reused: 0, partial: false }
+    let mut table = VerifiedFactTable.new()
+    // Disk objects are untrusted. Only current-session discharges enter
+    // the independent registry, never a serialized 'discharged' flag.
+    let mut live = session
+    live.root = ""
+    for plan in plans {
+        if !plan.complete || !request.allow_solver {
+            batch.partial = true
+            batch.rejected.push(if !plan.complete { "summary_required" } else { "untrusted_cache" })
+            continue
+        }
+        let proof = ground(hir, contracts, index, streams, live, plan, ctx, mut batch) catch err {
+            batch.partial = true
+            batch.rejected.push(err)
+            continue
+        }
+        let b = proof.binding
+        let client = issue_client_certificate(plan, b, ctx, bounds)?
+        let provider = issue_provider_certificate(plan, b, ctx, bounds)?
+        if cache_enabled(session.root) && !persist(session.root, proof, client, provider) {
+            batch.partial = true
+            batch.rejected.push("unpublished or revoked proof")
+            continue
+        }
+        graph.attest_client(client)?
+        graph.attest_provider(provider)?
+        graph.insert_provider(move provider)?
+        let result = evaluate_certificate(client, b, graph, CertificateUse.Optimization)
+        batch.evaluations.push(result)
+        if !result.optimization_authority {
+            batch.partial = true
+            batch.rejected.push(result.reason)
+            continue
+        }
+        if !request.include_candidates { continue }
+        for j in 0..plan.members.len() {
+            let f = hir.funcs.index_get(hir_i64(plan.members.index_get(j)))
+            let member = proof.proofs.index_get(j)
+            for i in 0..member.bundle.goals.len() {
+                if let Some(fact) = publish_facts(mut table, member, live, hir, f, i, false) { batch.admitted.push(fact) }
+            }
+        }
+    }
+    return Ok(batch)
+}

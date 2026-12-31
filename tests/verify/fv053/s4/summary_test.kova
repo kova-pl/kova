@@ -3,12 +3,20 @@ package fv_s4_summary_test
 import stage1.verify.semantic_closure.{implementation_digest}
 
 import stage1.kova_hir_model
+import stage1.kinds.{TOK_LE, TOK_MINUS}
 import stage1.kova_hir_pool
 import stage1.kova_hir_proof_index
 import stage1.kova_hir_region_effect
 import stage1.kova_syntax_arena.{AstSpan}
 import stage1.storage.vec.{DomainVec}
-import stage1.verify.semantic_hir.{component_plans}
+import stage1.verify.semantic_hir.{component_plans, ComponentPlan}
+import stage1.verify.proof_registry
+import stage1.verify.proof_service
+import stage1.verify.proof_session.{ProofSession}
+import stage1.kova_syntax_arena.{SyntaxTokenStream}
+import std.process.{env_get}
+import stage1.verify.proof_encap
+import std.crypto.{blake3_hex}
 import stage1.verify.termination.{HIR_CONTRACT_DECREASES}
 
 fn span() -> AstSpan { return AstSpan { file_id: 0, tok_start: 0, tok_end: 1, line: 1, col: 1 } }
@@ -36,7 +44,7 @@ fn add_fn(hir: TypedHir, id: u32, name: String) {
         type_param_len: 0,
         param_start: 0,
         param_len: 0,
-        ret_type: HIR_TID_I64,
+        ret_type: HIR_TID_BOOL,
         cbpir_flags: 0,
         effect_flags: 0,
         effects_of_param_mask: 0,
@@ -116,4 +124,126 @@ fn invalidation() {
     let _ = h.exprs.set(1, pred)
     let changed = component_plans(h, h.contracts, index)
     assert(edited.index_get(2).assumptions != changed.index_get(2).assumptions)
+}
+
+fn context() -> ContextDigest {
+    return ContextDigest { toolchain_version: "compiler", proof_format: "smt.v3-fv053", target_triple: "arm64",
+        semantics_version: "checked", solver_id: "z3" }
+}
+
+fn binding(plan: ComponentPlan) -> CertificateBinding {
+    let key = blake3_hex(plan.implementation + plan.identity.contract_digest)
+    let coverage = blake3_hex("complete")
+    let outcomes = blake3_hex("solved")
+    return CertificateBinding { concrete_fn_id: blake3_hex(plan.identity.module_id), function_key: key,
+        theorem_digest: theorem_digest(key, plan.identity.contract_digest, plan.assumptions, outcomes, coverage),
+        contract_digest: plan.identity.contract_digest, implementation_digest: plan.implementation,
+        assumption_digest: plan.assumptions, outcome_set_digest: outcomes, coverage_digest: coverage,
+        context_digest: context_key(context()), provider_key: provider_key(plan.identity.package_id, plan.identity.module_id) }
+}
+
+@test("suspension retains the client, refinement checks identity and independent evidence")
+fn lifecycle() {
+    let h = fixture(2)
+    edge(h, 1, 0)
+    let index = build_module_proof_index(h, h.contracts, target()) catch err { println(err); assert(false); return }
+    let plans = component_plans(h, h.contracts, index)
+    let leaf = plans.index_get(0)
+    let client = plans.index_get(1)
+    let b = binding(client)
+    let bounds = VerificationBounds.unrestricted()
+    let cert = issue_client_certificate(client, b, context(), bounds) catch err { println(err); assert(false); return }
+    let mut graph = ResolvedPackageGraph.new(context(), bounds)
+    graph.attest_client(cert) catch err { println(err); assert(false); return }
+    let missing = evaluate_certificate(cert, b, graph, CertificateUse.Optimization)
+    assert(missing.reason == "Suspended(MissingProvider)" && missing.cache_reusable && !missing.optimization_authority)
+    let provider = issue_provider_certificate(leaf, binding(leaf), context(), bounds) catch err { println(err); assert(false); return }
+    let json = provider_cert_to_json(provider)
+    graph.insert_provider(move provider) catch err { println(err); assert(false); return }
+    let forged = evaluate_certificate(cert, b, graph, CertificateUse.Optimization)
+    assert(!forged.cache_reusable && !forged.optimization_authority)
+    let trusted = provider_cert_from_json(json) catch err { println(err); assert(false); return }
+    graph.attest_provider(trusted) catch err { println(err); assert(false); return }
+    assert(!evaluate_certificate(cert, b, graph, CertificateUse.Optimization).optimization_authority)
+    resolve_components(mut graph, plans) catch err { println(err); assert(false); return }
+    if let Ok(_) = graph.insert_provider(move trusted) { assert(false) }
+    assert(evaluate_certificate(cert, b, graph, CertificateUse.Optimization).optimization_authority)
+    assert(!evaluate_certificate(cert, b, graph, CertificateUse.SolveReuse).optimization_authority)
+    let mut altered = b
+    altered.outcome_set_digest = blake3_hex("forged")
+    assert(!evaluate_certificate(cert, altered, graph, CertificateUse.Optimization).cache_reusable)
+}
+
+fn session() -> ProofSession {
+    return ProofSession { root: env_get("S4_STORE") ?? "", solver: env_get("S4_Z3") ?? "z3",
+        policy: "checked", target: "arm64", timeout_ms: 2000, unroll: 8, rlimit: 0 }
+}
+
+fn request() -> ProofRequest {
+    return ProofRequest { compiler_digest: blake3_hex("compiler"), solver_digest: blake3_hex("solver"),
+        solver_version: "test", allow_solver: true, include_candidates: true }
+}
+
+@test("live solver grounds every member before publishing a certificate")
+fn grounded() {
+    let h = fixture(1)
+    let _ = h.contracts.pop()
+    let one = h.alloc_expr(HIR_EXPR_INT, 0, HIR_TID_I64, span(), h.pool.intern_sym("1"), 0, 0, 0)
+    let two = h.alloc_expr(HIR_EXPR_INT, 0, HIR_TID_I64, span(), h.pool.intern_sym("2"), 0, 0, 0)
+    let mut c = h.contracts.index_get(0)
+    c.expr_id = h.alloc_expr(HIR_EXPR_BINARY, 0, HIR_TID_BOOL, span(), hir_u32(TOK_LE), one, two, 0)
+    c.source_text = "1 <= 2"
+    let _ = h.contracts.set(0, c)
+    let index = build_module_proof_index(h, h.contracts, target()) catch { assert(false); return }
+    let batch = evaluate_proof_request(h, h.contracts, index, request(), DomainVec[SyntaxTokenStream].new(),
+        session()) catch err { println(err); assert(false); return }
+    for msg in batch.rejected { println(msg) }
+    assert(!batch.partial && batch.evaluations.len() == 1 && batch.solved > 0)
+}
+
+// if 1 <= n { next(n - 1) } else { true }, with @decreases(n).
+fn recursive_member(h: TypedHir, id: u32, next: u32) {
+    let pos = hir_i64(id)
+    let sym = h.pool.intern_sym("n")
+    h.params.push(HirParam { name_sym: sym, local_id: id, type_id: HIR_TID_U32, is_mut: false,
+        is_self: false, is_callback: false, is_move: false })
+    h.locals.push(HirLocal { local_id: id, name_sym: sym, type_id: HIR_TID_U32, is_mut: false, is_param: true,
+        is_unique: false, is_tls_ref: false, is_effects_of_cb: false, closure_id: HIR_NONE,
+        field_proj_id: HIR_NONE, loan_owner_local: HIR_NONE, span: span() })
+    let mut f = h.funcs.index_get(pos)
+    f.param_len = 1
+    f.param_start = id
+    let _ = h.funcs.set(pos, f)
+    let mut body = h.bodies.index_get(pos)
+    body.local_start = id
+    body.local_len = 1
+    let _ = h.bodies.set(pos, body)
+    let n = h.alloc_expr(HIR_EXPR_LOCAL, 0, HIR_TID_U32, span(), id, 0, 0, 0)
+    let one = h.alloc_expr(HIR_EXPR_INT, 0, HIR_TID_U32, span(), h.pool.intern_sym("1"), 0, 0, 0)
+    let cond = h.alloc_expr(HIR_EXPR_BINARY, 0, HIR_TID_BOOL, span(), hir_u32(TOK_LE), one, n, 0)
+    let arg = h.alloc_expr(HIR_EXPR_BINARY, 0, HIR_TID_U32, span(), hir_u32(TOK_MINUS), n, one, 0)
+    h.extra_u32.push(arg)
+    let call = h.alloc_expr(HIR_EXPR_CALL, 0, HIR_TID_BOOL, span(), next, id, 1, 0)
+    let branch = hir_u32(h.blocks.len())
+    h.blocks.push(HirBlock { block_id: branch, stmt_start: 0, stmt_len: 0, tail_expr: call, scope_depth: 2, span: span() })
+    let mut block = h.blocks.index_get(pos)
+    block.tail_expr = h.alloc_expr(HIR_EXPR_IF, 0, HIR_TID_BOOL, span(), cond, branch, block.tail_expr, HIR_NONE)
+    let _ = h.blocks.set(pos, block)
+    let mut rank = h.contracts.index_get(2 * pos + 1)
+    rank.expr_id = n
+    rank.source_text = "n"
+    let _ = h.contracts.set(2 * pos + 1, rank)
+}
+
+@test("Z3 discharges decrementing self and mutual calls as two component certificates")
+fn induction() {
+    let h = fixture(3)
+    recursive_member(h, 0, 0)
+    recursive_member(h, 1, 2)
+    recursive_member(h, 2, 1)
+    let index = build_module_proof_index(h, h.contracts, target()) catch err { println(err); assert(false); return }
+    let result = evaluate_proof_request(h, h.contracts, index, request(), DomainVec[SyntaxTokenStream].new(),
+        session()) catch err { println(err); assert(false); return }
+    for msg in result.rejected { println(msg) }
+    assert(!result.partial && result.evaluations.len() == 2 && result.solved >= 3)
 }

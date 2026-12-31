@@ -488,14 +488,25 @@ pub struct FunctionProof {
     key: FunctionKey,
     pub bundle: FnVerifyBundle,
     restored: bool,
+    fresh: bool,
     eligible: bool,
     outcomes: DomainVec[ProofOutcomeV1],
 }
 
 impl FunctionProof {
     fn new(key: FunctionKey, bundle: FnVerifyBundle, restored: bool) -> FunctionProof {
-        return FunctionProof { key: key, bundle: bundle, restored: restored, eligible: true,
+        return FunctionProof { key: key, bundle: bundle, restored: restored, fresh: !restored, eligible: true,
             outcomes: DomainVec[ProofOutcomeV1].new() }
+    }
+
+    // A restored report or an imported VC hit has no solver provenance.
+    pub fn live_vc(self, i: i64, solver: String) -> Option[String] {
+        if !self.fresh || !self.complete() { return None }
+        let outcome = self.outcomes.get(i) ?? { return None }
+        if outcome.solver_id != solver || outcome.verdict != Verdict.Proved ||
+           outcome.trust_mode != TrustMode.ModeA || outcome.coverage != Coverage.Complete ||
+           outcome.proof_kind == ProofKind.Bounded { return None }
+        return Some(outcome.vc_key.format())
     }
 
     pub fn is_restored(self) -> bool { return self.restored }
@@ -556,6 +567,7 @@ pub fn verify_vc_pooled(pool: Z3Pool, session: ProofSession, vc_context: Functio
         solver_id: session.solver, elapsed_ms: result.elapsed_ms, witness_summary: result.error_msg,
         dep_digest: proof.key.dependency_digest() }
     proof.eligible = proof.eligible && mode_a && kind != ProofKind.Bounded && verdict == Verdict.Proved
+    proof.fresh = proof.fresh && !hit && result.error_msg == ""
     proof.outcomes.push(outcome)
     return (result, outcome, hit)
 }
@@ -587,6 +599,7 @@ pub fn verify_vc(session: ProofSession, vc_context: FunctionKey, mut proof: Func
         solver_id: session.solver, elapsed_ms: result.elapsed_ms, witness_summary: result.error_msg,
         dep_digest: proof.key.dependency_digest() }
     proof.eligible = proof.eligible && mode_a && kind != ProofKind.Bounded && verdict == Verdict.Proved
+    proof.fresh = proof.fresh && !hit && result.error_msg == ""
     proof.outcomes.push(outcome)
     return (result, outcome, hit)
 }
@@ -595,7 +608,7 @@ pub fn verify_vc(session: ProofSession, vc_context: FunctionKey, mut proof: Func
 // Independently reconstruct the site and VC before admitting solver evidence.
 pub fn publish_facts(mut table: VerifiedFactTable, proof: FunctionProof, session: ProofSession,
                      hir: TypedHir, f: HirFunc, index: i64, revoked: bool) -> Option[VerifiedFactV1] {
-    if !proof.complete() { return None }
+    if !proof.fresh || !proof.complete() { return None }
     let goal = proof.bundle.goals.index_get(index)
     let outcome = proof.outcomes.index_get(index)
     let site = canonical_evidence_site(hir, f, proof.key, session, goal, session_ptr_bits(hir, session)) ?? { return None }
