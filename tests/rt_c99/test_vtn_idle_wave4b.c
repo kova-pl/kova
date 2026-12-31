@@ -620,6 +620,125 @@ static void test_p0_3_compensation_spare_targeted_wake(void) {
     printf("  [OK] p0_3_compensation_spare_targeted_wake\n");
 }
 
+/* ============================================================
+ * 10. Wave 3+4B Regression: P0 last-searcher handoff with pending legacy timer
+ * ============================================================ */
+typedef struct {
+    keel_ws_sched_t* pool;
+    _Atomic bool armed;
+    _Atomic bool hook_fired;
+    _Atomic bool peer_serviced_timer;
+    _Atomic uint64_t timer_deadline_ns;
+} p04_ctx_t;
+
+#ifdef KOVA_RT_TEST_HOOKS
+static _Atomic(p04_ctx_t*) g_p04_ctx;
+static _Atomic int g_p04_inflight;
+#endif
+
+static uint64_t p04_mock_tick(void* sl, uint64_t now_ns) {
+    (void)now_ns;
+    p04_ctx_t* ctx = (p04_ctx_t*)sl;
+    if (!atomic_load_explicit(&ctx->armed, memory_order_acquire)) return 0u;
+    atomic_store_explicit(&ctx->peer_serviced_timer, true, memory_order_release);
+    return atomic_load_explicit(&ctx->timer_deadline_ns, memory_order_acquire);
+}
+
+static void p04_mock_poll(void* sl) {
+    (void)sl;
+}
+
+#ifdef KOVA_RT_TEST_HOOKS
+static void p04_help_one_miss_hook(ws_worker_t* self) {
+    atomic_fetch_add_explicit(&g_p04_inflight, 1, memory_order_acq_rel);
+    atomic_thread_fence(memory_order_seq_cst);
+    p04_ctx_t* ctx = atomic_load_explicit(&g_p04_ctx, memory_order_acquire);
+    if (!ctx || self->sched != &ctx->pool->ready) goto out;
+    uint64_t s = kova_sched_idle_state_load(self->sched);
+    CHECK(KOVA_IDLE_SEARCHING(s) == 1u);
+    CHECK(KOVA_IDLE_SLEEPING(s) == 2u);
+    kova_wave4b_set_test_hooks(NULL, NULL);
+    /* Publish a legacy timer while num_searching == 1: kova_ws_timer_changed()
+     * suppresses waking the 2 parked peers. On return from help_one() miss,
+     * leave_search_for_work() MUST see next_timer_ns / sl_timer_epoch and wake
+     * a peer to service the timer. */
+    uint64_t dl = keel_monotonic_now_ns() + 50000000ULL; /* +50 ms */
+    atomic_store_explicit(&ctx->timer_deadline_ns, dl, memory_order_release);
+    atomic_store_explicit(&ctx->armed, true, memory_order_release);
+    kova_ws_set_next_timer(ctx->pool, dl);
+    kova_ws_timer_changed(ctx->pool);
+    uint64_t s_after = kova_sched_idle_state_load(self->sched);
+    CHECK(KOVA_IDLE_SEARCHING(s_after) == 1u);
+    CHECK(KOVA_IDLE_SLEEPING(s_after) == 2u);
+    atomic_store_explicit(&ctx->hook_fired, true, memory_order_release);
+out:
+    atomic_fetch_sub_explicit(&g_p04_inflight, 1, memory_order_acq_rel);
+}
+#endif
+
+static void p04_holder(void* arg) {
+    p04_ctx_t* ctx = (p04_ctx_t*)arg;
+    uint64_t limit = keel_monotonic_now_ns() + 2000000000ULL;
+    while (KOVA_IDLE_SLEEPING(kova_sched_idle_state_load(&ctx->pool->ready)) < 2u) {
+        CHECK(keel_monotonic_now_ns() < limit);
+        keel_wait_spin_yield();
+    }
+#ifdef KOVA_RT_TEST_HOOKS
+    atomic_store_explicit(&g_p04_ctx, ctx, memory_order_release);
+    kova_wave4b_set_test_hooks(NULL, p04_help_one_miss_hook);
+    (void)kova_sched_help_one();
+    kova_wave4b_set_test_hooks(NULL, NULL);
+    atomic_store_explicit(&g_p04_ctx, NULL, memory_order_release);
+    atomic_thread_fence(memory_order_seq_cst);
+    while (atomic_load_explicit(&g_p04_inflight, memory_order_acquire) != 0) {
+        keel_wait_spin_yield();
+    }
+    CHECK(atomic_load_explicit(&ctx->hook_fired, memory_order_acquire));
+#else
+    (void)kova_sched_help_one();
+    uint64_t dl = keel_monotonic_now_ns() + 50000000ULL;
+    atomic_store_explicit(&ctx->timer_deadline_ns, dl, memory_order_release);
+    atomic_store_explicit(&ctx->armed, true, memory_order_release);
+    kova_ws_set_next_timer(ctx->pool, dl);
+    kova_ws_timer_changed(ctx->pool);
+#endif
+    while (!atomic_load_explicit(&ctx->peer_serviced_timer, memory_order_acquire)) {
+        CHECK(keel_monotonic_now_ns() < limit);
+        keel_wait_spin_yield();
+    }
+}
+
+static void test_p0_4_help_one_miss_pending_timer_wake(void) {
+    for (int round = 0; round < 16; ++round) {
+        keel_ws_sched_t* pool = keel_ws_sched_create(3, 0);
+        CHECK(pool != NULL);
+        p04_ctx_t ctx = {.pool = pool};
+        atomic_init(&ctx.armed, false);
+        atomic_init(&ctx.hook_fired, false);
+        atomic_init(&ctx.peer_serviced_timer, false);
+        atomic_init(&ctx.timer_deadline_ns, 0u);
+        kova_ws_attach(pool, &ctx, p04_mock_poll, p04_mock_tick);
+        /* Let workers settle with synced epoch and sl_timer_next_ns == 0. */
+        uint64_t limit = keel_monotonic_now_ns() + 2000000000ULL;
+        while (KOVA_IDLE_SLEEPING(kova_sched_idle_state_load(&pool->ready)) < 3u) {
+            CHECK(keel_monotonic_now_ns() < limit);
+            keel_wait_spin_yield();
+        }
+        CHECK(keel_ws_sched_spawn(pool, p04_holder, &ctx) == KEEL_SPAWN_OK);
+        CHECK(keel_ws_sched_wait_idle(pool, keel_monotonic_now_ns() + 5000000000ULL));
+        CHECK(atomic_load(&ctx.peer_serviced_timer));
+        kova_ws_set_next_timer(pool, 0u);
+        kova_ws_detach(pool);
+        check_idle_invariants(&pool->ready);
+        keel_ws_sched_destroy(pool);
+    }
+#ifdef KOVA_RT_TEST_HOOKS
+    printf("  [OK] p0_4_help_one_miss_pending_timer_wake (16 hooked rounds, W=3)\n");
+#else
+    printf("  [OK] p0_4_help_one_miss_pending_timer_wake (16 real-path rounds, W=3)\n");
+#endif
+}
+
 int main(void) {
     printf("test_vtn_idle_wave4b:\n");
     test_sparse_wake_torture(2, 100000u);
@@ -633,6 +752,7 @@ int main(void) {
     test_p0_1_final_probe_last_searcher_handoff();
     test_p0_2_help_one_miss_replacement_wake();
     test_p0_3_compensation_spare_targeted_wake();
+    test_p0_4_help_one_miss_pending_timer_wake();
     printf("ALL test_vtn_idle_wave4b PASS\n");
     return 0;
 }

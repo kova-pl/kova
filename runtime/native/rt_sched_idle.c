@@ -118,8 +118,17 @@ void kova_sched_idle_stop_searching(ws_worker_t* worker) {
 
 static bool idle_any_pending_work(ready_sched_t* sched) {
     if (atomic_load_explicit(&sched->injection.has_tasks, memory_order_acquire) ||
-        atomic_load_explicit(&sched->cleanup.has_tasks, memory_order_acquire)) {
+        atomic_load_explicit(&sched->cleanup.has_tasks, memory_order_acquire) ||
+        atomic_load_explicit(&sched->next_timer_ns, memory_order_acquire) != UINT64_MAX) {
         return true;
+    }
+    if (atomic_load_explicit(&sched->sl_attached, memory_order_acquire)) {
+        uint64_t ep = atomic_load_explicit(&sched->sl_timer_epoch, memory_order_acquire);
+        uint64_t synced = atomic_load_explicit(&sched->sl_timer_synced_epoch, memory_order_acquire);
+        if (ep != synced ||
+            atomic_load_explicit(&sched->sl_timer_next_ns, memory_order_acquire) != 0u) {
+            return true;
+        }
     }
     if (!sched->workers) return false;
     for (size_t i = 0; i < sched->num_workers; ++i) {
