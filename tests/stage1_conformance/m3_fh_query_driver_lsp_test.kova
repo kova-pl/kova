@@ -434,19 +434,85 @@ fn test_r2_upstream_dep_imports_invalidation() {
     assert_msg(db.stats().artifact_recomputes >= 1, "B artifact must recompute after upstream A exports invalidation")
 
     // 2. Mutate upstream A's dependency_imports again at the same revision -> querying B artifact directly must also invalidate!
+    let rev_mid = db.revision()
     db.reset_stats()
     db.pkgs.index_get(0).dependency_imports.push(HirDependencyImport {
         file_id: 0,
         path: "up_alias_2",
         package: "ki_11.up_alias_2"
     })
-    assert_eq(db.revision(), rev_before)
+    assert_eq(db.revision(), rev_mid)
     let _ab3 = db.query_pkg_artifact(pid_b) catch msg {
         assert_msg(false, "direct B artifact after upstream mutation failed: " + msg)
         return
     }
     assert_msg(db.stats().exports_recomputes >= 2, "direct B artifact query must recompute both A and B exports")
     assert_msg(db.stats().artifact_recomputes >= 1, "direct B artifact query must recompute B artifact")
+}
+
+@test("M3-R3-P1: upstream-first query after dependency_imports mutation still invalidates downstream B")
+fn test_r3_upstream_first_mutation_invalidates_downstream() {
+    let db = QueryDb.new(); defer db.destroy()
+    let fa = db.register_file("/virtual/r3_up_a.kova", "package r3_a\npub fn val() -> i64 { return 1 }\n", 0, -1)
+    let fb = db.register_file("/virtual/r3_dn_b.kova", "package r3_b\nimport r3_a\npub fn use_val() -> i64 { return r3_a.val() }\n", 0, -1)
+
+    let files_a = DomainVec[u32].new(); defer files_a.destroy(); files_a.push(fa)
+    let empty_deps = DomainVec[u32].new(); defer empty_deps.destroy()
+    let pid_a = db.register_package("r3_a", files_a, empty_deps)
+
+    let files_b = DomainVec[u32].new(); defer files_b.destroy(); files_b.push(fb)
+    let deps_b = DomainVec[u32].new(); defer deps_b.destroy(); deps_b.push(pid_a)
+    let pid_b = db.register_package("r3_b", files_b, deps_b)
+
+    let _ea = db.query_pkg_exports(pid_a)
+    let _eb = db.query_pkg_exports(pid_b)
+    let _hb = db.query_pkg_hir(pid_b)
+    let _ab = db.query_pkg_artifact(pid_b) catch msg {
+        assert_msg(false, "initial R3 B artifact failed: " + msg)
+        return
+    }
+    let rev_before = db.revision()
+
+    // Mutate A's dependency_imports at the same revision, then query A FIRST.
+    db.reset_stats()
+    db.pkgs.index_get(0).dependency_imports.push(HirDependencyImport {
+        file_id: 0,
+        path: "r3_alias",
+        package: "ki_20.r3_alias"
+    })
+    assert_eq(db.revision(), rev_before)
+    let _ea2 = db.query_pkg_exports(pid_a)
+    assert_msg(db.revision() > rev_before, "recomputing A for !meta_ok must bump revision so downstream B cannot take stale fast path")
+    assert_msg(db.stats().exports_recomputes >= 1, "A exports must recompute")
+    let rev_after_a = db.revision()
+
+    // B's serial exports, hir, and artifact must all revalidate past rev_before.
+    let _eb2 = db.query_pkg_exports(pid_b)
+    assert_eq(db.pkg_exports.index_get(1).meta.verified_at, rev_after_a)
+    let _hb2 = db.query_pkg_hir(pid_b)
+    assert_eq(db.pkg_hirs.index_get(1).meta.verified_at, rev_after_a)
+    let _ab2 = db.query_pkg_artifact(pid_b) catch msg {
+        assert_msg(false, "revalidated R3 B artifact failed: " + msg)
+        return
+    }
+    assert_eq(db.pkg_artifacts.index_get(1).meta.verified_at, rev_after_a)
+
+    // Also verify that if A's export digest actually changes on an upstream-first recompute
+    // at the same revision, B's exports, HIR, and artifact all recompute (never returning stale).
+    let mut a_ee = db.pkg_exports.index_get(0)
+    a_ee.meta.value_digest = a_ee.meta.value_digest + 1
+    let mut em = db.pkg_exports
+    em.index_set(0, a_ee)
+    db.reset_stats()
+    let _eb3 = db.query_pkg_exports(pid_b)
+    assert_msg(db.stats().exports_recomputes >= 1, "B exports must recompute when upstream A export digest changes at same revision")
+    let _hb3 = db.query_pkg_hir(pid_b)
+    assert_msg(db.stats().hir_recomputes >= 1, "B HIR must recompute when upstream A export digest changes at same revision")
+    let _ab3 = db.query_pkg_artifact(pid_b) catch msg {
+        assert_msg(false, "R3 B artifact after export digest change failed: " + msg)
+        return
+    }
+    assert_msg(db.stats().artifact_recomputes >= 1, "B artifact must recompute when upstream A export digest changes at same revision")
 }
 
 @test("M3-R1-P1: POSIX literal backslash filenames remain distinct from slash paths in LSP and QueryDb")
