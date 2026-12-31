@@ -10,6 +10,7 @@
 package std.obs.sinks.otel_sink
 
 import std.obs.clock_calibration.{ClockCalibration}
+import std.task.{TaskMgr}
 import std.collections.{HashSet}
 import std.obs.sinks.otlp_transport.{OtlpTransport, OtlpTransportConfig, OtlpTransportStats, Delivery, transport_ms}
 import std.fmt.{fmt_hex_lower, fmt_i64, fmt_u64}
@@ -35,9 +36,15 @@ fn otel_unix_ns(s: OtelSinkState, mono: u64) -> u64 {
     return epoch
 }
 
+// Legacy offline summaries can preserve untimed monotonic evidence. An
+// explicit replay clock, test_capture and production always require epochs.
+fn valid_time(s: OtelSinkState, tick: u64) -> bool {
+    return s.legacy_summary || otel_unix_ns(s,tick) != 0
+}
+
 fn valid_span_time(s: OtelSinkState, rec: ObsEventRecord) -> bool {
-    return rec.arg0 <= rec.mono_ns && otel_unix_ns(s, rec.mono_ns-rec.arg0) != 0 &&
-        otel_unix_ns(s,rec.mono_ns) != 0
+    return rec.arg0 <= rec.mono_ns && valid_time(s,rec.mono_ns-rec.arg0) &&
+        valid_time(s,rec.mono_ns)
 }
 
 fn otel_write_time(mut b: JsonBuilder, mut s: OtelSinkState, mono: u64) {
@@ -49,6 +56,7 @@ fn otel_write_time(mut b: JsonBuilder, mut s: OtelSinkState, mono: u64) {
 @unique
 struct OtelSinkState {
     clock: ClockCalibration,
+    legacy_summary: bool,
     clock_conversion_loss: u64,
     service_name: String,
     service_version: String,
@@ -332,20 +340,20 @@ pub struct OtelSink {
 
 impl OtelSink {
     pub fn production(service: String, config: OtlpTransportConfig) -> OtelSink {
-        return OtelSink.create(service,"","",true,OTEL_DEFAULT_CARDINALITY_LIMIT,OtlpTransport.new(config))
+        return OtelSink.create(service,"","",true,OTEL_DEFAULT_CARDINALITY_LIMIT,OtlpTransport.new(config),false)
     }
 
     pub fn test_capture(service: String, max_payloads: u32, max_bytes: u64) -> OtelSink {
         return OtelSink.create(service,"","",true,OTEL_DEFAULT_CARDINALITY_LIMIT,
-            OtlpTransport.test_capture(max_payloads,max_bytes))
+            OtlpTransport.test_capture(max_payloads,max_bytes),false)
     }
 
     /// Run on a transport worker, including during idle periods. No lock
     /// is held during DNS, connect, write or response processing on the wire.
-    pub fn deliver_once(self) -> bool {
+    pub fn deliver_once(self, mgr: TaskMgr) -> bool {
         let next = self.state.with_lock(|mut s| -> Option[Delivery] { return s.transport.ready(transport_ms()) })
         let Some(item) = next else { return false }
-        let (status,body,after) = item.send()
+        let (status,body,after) = item.send(mgr)
         self.state.with_lock(|mut s| -> void {
             s.transport.complete(item,status,body,after,transport_ms())
         })
@@ -382,14 +390,14 @@ impl OtelSink {
         cardinality_limit: i64,
     ) -> OtelSink {
         return OtelSink.create(service_name,service_version,deployment_env,enabled,cardinality_limit,
-            OtlpTransport.test_capture(32,8388608))
+            OtlpTransport.test_capture(32,8388608),true)
     }
 
     fn create(service_name: String, service_version: String, deployment_env: String,
-        enabled: bool, cardinality_limit: i64, move transport: OtlpTransport) -> OtelSink {
+        enabled: bool, cardinality_limit: i64, move transport: OtlpTransport, legacy: bool) -> OtelSink {
         let cap = if cardinality_limit > 0 { cardinality_limit } else { OTEL_DEFAULT_CARDINALITY_LIMIT }
         let mut state = OtelSinkState {
-            clock: ClockCalibration.new(), clock_conversion_loss: 0,
+            clock: ClockCalibration.new(), legacy_summary: legacy, clock_conversion_loss: 0,
             service_name: service_name,
             service_version: service_version,
             deployment_env: deployment_env,
@@ -417,6 +425,7 @@ impl OtelSink {
     /// excludes events (including span starts) across a discontinuity.
     pub fn set_replay_clock(self, mono: u64, unix_ns: u64, uncertainty: u64, generation: u64, first_tick: u64) {
         self.state.with_lock(|mut s| -> void {
+            s.legacy_summary = false
             s.clock.pin([mono, unix_ns, uncertainty, generation, first_tick])
         })
     }
@@ -558,7 +567,7 @@ impl ObsExporter for OtelSink {
                     trunc_recs = trunc_recs.wrapping_add(1)
                 }
                 if rec.is_log_record() {
-                    if otel_unix_ns(s,rec.mono_ns) != 0 { log_count += 1 }
+                    if valid_time(s,rec.mono_ns) { log_count += 1 }
                     else { s.clock_conversion_loss += 1 }
                 } else if is_exportable_otel_span(rec) {
                     if valid_span_time(s,rec) { span_count += 1 }
@@ -571,7 +580,7 @@ impl ObsExporter for OtelSink {
 
             let mut metric_count: u64 = 0
             for snap in batch.map_snapshots {
-                if otel_unix_ns(s,snap.captured_ns) != 0 { metric_count += 1 }
+                if valid_time(s,snap.captured_ns) { metric_count += 1 }
                 else { s.clock_conversion_loss += 1 }
             }
             s.skipped_fine_grained = s.skipped_fine_grained.wrapping_add(skipped)
@@ -634,7 +643,7 @@ impl ObsExporter for OtelSink {
                 i = 0
                 while i < batch.records.len() {
                     let (rec, _audit) = sanitize_event_record(batch.records[i], default_redaction)
-                    if rec.is_log_record() && otel_unix_ns(s,rec.mono_ns) != 0 {
+                    if rec.is_log_record() && valid_time(s,rec.mono_ns) {
                         otel_write_log(mut b, mut s, rec)
                     }
                     i += 1
@@ -666,7 +675,7 @@ impl ObsExporter for OtelSink {
                 b.begin_field_array("metrics")
                 i = 0
                 while i < batch.map_snapshots.len() {
-                    if otel_unix_ns(s,batch.map_snapshots[i].captured_ns) != 0 {
+                    if valid_time(s,batch.map_snapshots[i].captured_ns) {
                         otel_write_metric(mut b, mut s, batch.map_snapshots[i])
                     }
                     i += 1
@@ -709,7 +718,7 @@ impl ObsExporter for OtelSink {
                 return Ok(void)
             }
             s.clock.refresh()
-            if otel_unix_ns(s,slice.header.frozen_ns) == 0 {
+            if !valid_time(s,slice.header.frozen_ns) {
                 s.clock_conversion_loss += 1
                 return Ok(void)
             }

@@ -16,3 +16,27 @@ fn bounded_publication() {
     assert(hub.dropped_events() == 2)
     assert(sink.drain_once(1).is_ok())
 }
+
+@test
+fn downstream_loss_and_closed_ingress() {
+    let mut hub = IsolatedObsHub.new(0)
+    defer hub.drop()
+    for _ in 0..8 {
+        let sink = hub.add_sink(NoopObsExporter.new().into_exporter(),1,ObsOverflowPolicy.DropNewest)
+        sink.drop()
+    }
+    let r = ObsEventRecord.span_exit(3,TaskId.root(),1,2,3,0,"",5,20)
+    for _ in 0..260 { assert(hub.emit(r).admitted) }
+    let turn = hub.drain_ingress(1000,0)
+    assert(turn.consumed == 256 && turn.remaining == 4 && turn.dropped == 255*8)
+    assert(hub.drain_ingress(4,0).dropped == 32)
+    for i in 0..8 {
+        let Some(stats) = hub.sink_stats(i) else { assert(false); return }
+        assert(stats.dropped_events == 259)
+    }
+    let Some(move writer) = hub.take_producer() else { assert(false); return }
+    let mut tx = move writer
+    let _ = hub.shutdown_with_timeout(0)
+    assert(!tx.emit(r).admitted)
+    tx.drop()
+}

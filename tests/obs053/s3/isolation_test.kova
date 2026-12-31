@@ -1,0 +1,69 @@
+import rt.atomic.{atomic_load_u64, atomic_store_u64}
+import std.task.{TaskMgr, monotonic_now_ns}
+import std.time.{Deadline}
+import std.obs.causal_graph.{CausalSliceView, ObsBatchView, ObsEventRecord, TaskId}
+import std.obs.exporter.{IsolatedObsHub, NoopObsExporter, ObsExporter, ObsExportErr, ObsOverflowPolicy}
+
+extern "C" fn calloc(count: i64, size: i64) -> i64
+extern "C" fn free(address: i64)
+
+struct Blocked {
+    gate: usize,
+}
+
+impl ObsExporter for Blocked {
+    @no_suspend
+    fn name(self) -> String { return "blocked" }
+    @no_suspend
+    fn export_batch(mut self, batch: ObsBatchView) -> Result[void,ObsExportErr] {
+        atomic_store_u64(self.gate,1,.Release)
+        while atomic_load_u64(self.gate,.Acquire) == 1 {}
+        return Ok(void)
+    }
+    @no_suspend
+    fn export_slice(mut self, slice: CausalSliceView) -> Result[void,ObsExportErr] { return Ok(void) }
+    @no_suspend
+    fn flush(mut self) -> Result[void,ObsExportErr] { return Ok(void) }
+}
+
+@test
+fn blocked_through_shutdown() {
+    let raw = unsafe { calloc(1,8) }
+    defer unsafe { free(raw) }
+    let gate = builtin.lossy_to[usize](raw)
+    atomic_store_u64(gate,0,.Relaxed)
+    let mut hub = IsolatedObsHub.new(64)
+    defer hub.drop()
+    let slow = hub.add_sink(Blocked { gate: gate },2,ObsOverflowPolicy.DropNewest)
+    defer slow.drop()
+    let fast = hub.add_sink(NoopObsExporter.new().into_exporter(),64,ObsOverflowPolicy.DropNewest)
+    defer fast.drop()
+    let mgr = TaskMgr.isolated(1,0)
+    let worker = slow.clone_handle()
+    assert(mgr.spawn(move || { worker.run_worker_loop(1); worker.drop() }).is_ok())
+    let r = ObsEventRecord.span_exit(3,TaskId.root(),1,2,3,0,"",1,20)
+    assert(hub.emit(r).admitted)
+    let _ = hub.drain_ingress(1,0)
+    let deadline = monotonic_now_ns()+3000000000
+    while atomic_load_u64(gate,.Acquire) == 0 && monotonic_now_ns() < deadline {}
+    assert(atomic_load_u64(gate,.Acquire) == 1)
+    let Some(move writer) = hub.take_producer() else { assert(false); return }
+    let producer = TaskMgr.isolated(1,0)
+    assert(producer.spawn(move || {
+        let mut tx = move writer
+        for _ in 0..32 { assert(tx.emit(r).admitted) }
+        tx.drop()
+    }).is_ok())
+    while fast.stats().exported_events < 33 && monotonic_now_ns() < deadline {
+        let _ = hub.drain_ingress(8,0)
+        let _ = fast.drain_once(8)
+    }
+    assert(producer.join(Deadline.at_ns(deadline)))
+    producer.destroy()
+    assert(fast.stats().exported_events == 33 && slow.stats().dropped_events == 30)
+    let report = hub.shutdown_with_timeout(1000000)
+    assert(report.timed_out && report.in_flight_after_shutdown == 1)
+    atomic_store_u64(gate,2,.Release)
+    assert(mgr.join(Deadline.at_ns(monotonic_now_ns()+3000000000)))
+    mgr.destroy()
+}

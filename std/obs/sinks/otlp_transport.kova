@@ -1,10 +1,14 @@
 package std.obs.sinks.otlp_transport
 
 import std.collections.{Vec}
-import std.http.{HttpClient, HttpOperationBudget, HttpLimits, HttpMethod, HttpOutboundRequest, HttpTargetUrl}
+import std.net.{TcpStream}
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.fmt.{fmt_i64}
+import std.task.{TaskMgr, timeout}
 import std.time.{Duration}
 import std.json.{JsonCursor, JsonDecodeErr}
-import std.text.{byte_len, byte_at, byte_slice, to_lower, trim_ascii}
+import std.text.{byte_len, byte_at, byte_slice, starts_with, find_byte_offset, to_lower, trim_ascii}
 import std.task.{monotonic_now_ns}
 
 pub struct OtlpTransportConfig {
@@ -83,23 +87,87 @@ fn retry_after(headers: String) -> u64 {
     return 0
 }
 
+// std.http imports the observation facade. Keep this dependency one-way:
+// the built-in collector connection speaks HTTP/1.0 with Connection: close.
+// Refuse unsupported framing instead of interpreting it as success.
+pub fn http_result(wire: String) -> (i64,String,u64) {
+    let Some(split) = find_byte_offset(wire,"\r\n\r\n",0) else { return (0,"",0) }
+    if split > 16384 || split < 12 || (!starts_with(wire,"HTTP/1.0 ") && !starts_with(wire,"HTTP/1.1 ")) {
+        return (0,"",0)
+    }
+    let Some(code) = decimal(byte_slice(wire,9,12)) else { return (0,"",0) }
+    if code < 100 || code > 599 || (split > 12 && byte_at(wire,12) != 32) { return (0,"",0) }
+    let head = byte_slice(wire,0,split)
+    let body = byte_slice(wire,split+4,byte_len(wire))
+    let status = builtin.lossy_to[i64](code)
+    let after = retry_after(head)
+    let mut offset = 0
+    let mut length = false
+    while let Some(line) = find_byte_offset(head,"\r\n",offset) {
+        offset = line+2
+        let end = find_byte_offset(head,"\r\n",offset) ?? split
+        let header = to_lower(byte_slice(head,offset,end))
+        if starts_with(header,"transfer-encoding:") { return (status,"!",after) }
+        if starts_with(header,"content-length:") {
+            let n = decimal(trim_ascii(byte_slice(header,15,byte_len(header)))) ?? 0xffffffffffffffff
+            if length || n != builtin.lossy_to[u64](byte_len(body)) { return (status,"!",after) }
+            length = true
+        }
+    }
+    return (status,body,after)
+}
+
+fn exchange(host: String, port: u16, request: String, connect_by: u64) -> (i64,String,u64) {
+    let mut socket = TcpStream.connect(host,port) catch { return (0,"",0) }
+    defer socket.close()
+    if transport_ms() >= connect_by { return (0,"",0) }
+    let written = socket.send(request) catch { return (0,"",0) }
+    if written != byte_len(request) { return (0,"",0) }
+    let mut bytes = Bytes.new()
+    defer bytes.drop()
+    while bytes.len() <= 81924 {
+        let chunk = socket.recv_bytes(ByteSize.new(4096)) catch { return (0,"",0) }
+        defer chunk.drop()
+        if chunk.len() == 0 {
+            let wire = bytes.to_str() catch { return (0,"",0) }
+            return http_result(wire)
+        }
+        bytes.append_slice(chunk.as_slice()) catch { return (0,"",0) }
+    }
+    return (0,"",0)
+}
+
 impl Delivery {
-    /// The one-shot HTTP client has a single total deadline. Cap it by
-    /// both configured budgets and the remaining life of the batch.
-    pub fn send(self) -> (i64,String,u64) {
-        let mut ms = self.expires.saturating_sub(transport_ms())
-        let connect = builtin.to[u64](self.config.connect_timeout_ms)
-        let request = builtin.to[u64](self.config.request_timeout_ms)
-        if ms > connect { ms = connect }
-        if ms > request { ms = request }
+    /// Run on a task with a bounded manager. No detached timeout threads.
+    pub fn send(self, mgr: TaskMgr) -> (i64,String,u64) {
+        let cfg = self.config
+        let now = transport_ms()
+        let mut ms = self.expires.saturating_sub(now)
+        let request_ms = builtin.to[u64](cfg.request_timeout_ms)
+        if ms > request_ms { ms = request_ms }
         if ms == 0 { return (0,"",0) }
-        let budget = HttpOperationBudget.for_duration(Duration.from_ms(builtin.lossy_to[i64](ms)))
-            .with_limits(HttpLimits { body_bytes: 65536 })
-        let url = HttpTargetUrl { value: self.config.endpoint + self.path }
-        let post = HttpOutboundRequest.create(HttpMethod.Post).with_content_type("application/json").with_body(self.body)
-        let response = HttpClient.execute_with_budget(url,post,budget) catch { return (0,"",0) }
-        let body = response.body_text() catch { return (response.status,"!",0) }
-        return (response.status,body,retry_after(response.headers))
+        if !starts_with(cfg.endpoint,"http://") || byte_len(cfg.endpoint) > 512 { return (400,"",0) }
+        let authority = byte_slice(cfg.endpoint,7,byte_len(cfg.endpoint))
+        let split = find_byte_offset(authority,":",0) ?? byte_len(authority)
+        if split == 0 { return (400,"",0) }
+        let host = byte_slice(authority,0,split)
+        for i in 0..split {
+            let b = byte_at(host,i)
+            if !(b == 45 || b == 46 || (b >= 48 && b <= 57) || (b >= 65 && b <= 90) ||
+                (b >= 97 && b <= 122)) { return (400,"",0) }
+        }
+        let mut port: u64 = 80
+        if split < byte_len(authority) {
+            port = decimal(byte_slice(authority,split+1,byte_len(authority))) ?? 0
+        }
+        if port == 0 || port > 65535 { return (400,"",0) }
+        let request = "POST " + self.path + " HTTP/1.0\r\nHost: " + authority +
+            "\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " +
+            fmt_i64(byte_len(self.body)) + "\r\n\r\n" + self.body
+        let connect_by = now.saturating_add(builtin.to[u64](cfg.connect_timeout_ms))
+        return timeout(mgr,Duration.from_ms(builtin.lossy_to[i64](ms)),|| {
+            return exchange(host,builtin.truncate[u16](port),request,connect_by)
+        }) catch { (0,"",0) }
     }
 }
 
@@ -179,7 +247,8 @@ impl OtlpTransport {
         let size = builtin.lossy_to[u64](byte_len(body))
         let cfg = self.config
         if self.len() >= builtin.to[i64](cfg.queue_batches) || size > cfg.queue_bytes-self.stats.queued_bytes ||
-            (!self.capture && (size > builtin.to[u64](cfg.batch_bytes) || records > builtin.to[u64](cfg.batch_records) ||
+            (!self.capture && ((path != "/v1/traces" && path != "/v1/logs" && path != "/v1/metrics") ||
+                size > builtin.to[u64](cfg.batch_bytes) || records > builtin.to[u64](cfg.batch_records) ||
                 cfg.max_inflight == 0 || cfg.endpoint == "")) {
             self.stats.refused_records += records
             return false

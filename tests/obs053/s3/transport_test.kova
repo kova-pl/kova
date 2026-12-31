@@ -1,0 +1,126 @@
+import std.net.{tcp_listen_loopback}
+import std.bytes.bytesize.{ByteSize}
+import std.fmt.{fmt_i64}
+import std.task.{TaskMgr, monotonic_now_ns}
+import std.time.{Deadline}
+import std.obs.sinks.otlp_transport.{http_result}
+import std.obs.sinks.otlp_transport.{OtlpTransport, OtlpTransportConfig}
+import std.obs.sinks.otel_sink.{OtelSink}
+import std.obs.causal_graph.{ObsBatchView, ObsMapSnapshot, ObsEventRecord, ObsSeverity, TaskId}
+import std.obs.exporter.{ObsExporter}
+import std.obs.clock_calibration.{ClockCalibration}
+import std.text.{contains}
+
+@test
+fn otlp_retry_and_partial() {
+    let mut q = OtlpTransport.new(OtlpTransportConfig.defaults("http://127.0.0.1:4318"))
+    defer q.drop()
+    assert(q.enqueue("/v1/logs","{}",10,0))
+    let Some(a) = q.ready(0) else { assert(false); return }
+    q.complete(a,429,"",250,0)
+    assert(q.ready(249).is_none())
+    let Some(b) = q.ready(250) else { assert(false); return }
+    q.complete(b,503,"",0,250)
+    assert(q.ready(649).is_none())
+    let Some(c) = q.ready(690) else { assert(false); return }
+    q.complete(c,200,"{\"partialSuccess\":{\"rejectedLogRecords\":\"3\"}}",0,690)
+    assert(q.stats().retries == 2 && q.stats().delivered_records == 7)
+    assert(q.stats().refused_records == 3 && q.stats().queued_bytes == 0)
+    for malformed in ["{","{\"partialSuccess\":{\"rejectedSpans\":-1}}",
+        "{\"partialSuccess\":{\"rejectedSpans\":\"18446744073709551616\"}}",
+        "{\"partialSuccess\":{\"rejectedSpans\":30}}","{}!"] {
+        assert(q.enqueue("/v1/traces","{}",4,700))
+        let Some(item) = q.ready(700) else { assert(false); return }
+        q.complete(item,200,malformed,0,700)
+    }
+    assert(q.stats().failed_records == 20)
+    assert(q.enqueue("/v1/metrics","{}",6,800))
+    let Some(last) = q.ready(800) else { assert(false); return }
+    q.complete(last,200,"{\"partialSuccess\":{\"rejectedDataPoints\":2}}",0,800)
+    assert(q.stats().refused_records == 5 && q.stats().delivered_records == 11)
+}
+
+@test
+fn outage_and_cancel() {
+    let mut config = OtlpTransportConfig.defaults("http://127.0.0.1:4318")
+    config.queue_bytes = 8
+    config.queue_batches = 5
+    let mut q = OtlpTransport.new(config)
+    defer q.drop()
+    for i in 0..18000 {
+        let now = builtin.lossy_to[u64](i)*100
+        let _ = q.enqueue("/v1/logs","{}",1,now)
+        if let Some(req) = q.ready(now) { q.complete(req,0,"",0,now) }
+        assert(q.len() <= 4 && q.stats().queued_bytes <= 8)
+    }
+    assert(q.stats().circuit_open && q.stats().retries > 0)
+    q.cancel()
+    assert(q.stats().failed_records + q.stats().refused_records == 18000)
+    assert(q.stats().queued_bytes == 0 && q.len() == 0)
+}
+
+@test
+fn calibrated_metrics_and_batch_separation() {
+    let mut clock = ClockCalibration.new()
+    clock.pin([20,1000,2,1,1])
+    let (epoch,uncertainty) = clock.convert(10)
+    assert(epoch == 990 && uncertainty == 3)
+    clock.pin([100,20,1,2,100])
+    let (bad,_) = clock.convert(99)
+    assert(bad == 0)
+    let mut sink = OtelSink.test_capture("svc",1,16384)
+    defer sink.drop()
+    let mut prod = OtelSink.production("svc",OtlpTransportConfig.defaults("http://127.0.0.1:1"))
+    defer prod.drop()
+    let task = TaskId.root()
+    let events = [ObsEventRecord.span_exit(2,task,1,2,3,0,"ok",10,130).with_coarse_span(),
+        ObsEventRecord.span_exit(2,task,1,2,4,0,"bad",200,130).with_coarse_span(),
+        ObsEventRecord.log_record(2,ObsSeverity.Info,task,1,2,3,"site","msg",130)]
+    let maps = [ObsMapSnapshot.gauge(1,"load",5,121),ObsMapSnapshot.counter(2,"count",8,122),
+        ObsMapSnapshot.histogram(3,"latency",1,2,2,2,[1,2,3,4],[0,1,0,0,0],123)]
+    let batch = ObsBatchView { batch_seq: 1, records: events[..], map_snapshots: maps[..],
+        dropped_events: 0, flushed_ns: 150 }
+    sink.set_replay_clock(100,1000,1,1,100)
+    prod.set_replay_clock(100,1000,1,1,100)
+    assert(sink.export_batch(batch).is_ok() && prod.export_batch(batch).is_ok())
+    assert(sink.clock_conversion_loss() == 1 && sink.exported_spans() == 1)
+    assert(contains(sink.last_payload(),"\"1021\"") && contains(sink.last_payload(),"\"1022\""))
+    assert(contains(sink.last_payload(),"\"1023\"") && !contains(sink.last_payload(),"bad"))
+    assert(sink.export_batch(batch).is_ok() && sink.payload_count() == 1)
+    assert(prod.payload_count() == 0 && prod.transport_stats().queued_bytes > 0)
+    prod.cancel_transport()
+    assert(prod.transport_stats().failed_records == 5)
+}
+
+@test
+fn loopback_delivery() {
+    let (code,_,delay) = http_result("HTTP/1.1 429 Busy\r\nRetry-After: 2\r\n\r\n")
+    assert(code == 429 && delay == 2000)
+    let mut listener = tcp_listen_loopback() catch { assert(false); return }
+    defer listener.close()
+    let endpoint = "http://127.0.0.1:" + fmt_i64(builtin.to[i64](listener.port))
+    let mut sink = OtelSink.production("loop",OtlpTransportConfig.defaults(endpoint))
+    defer sink.drop()
+    let events = [ObsEventRecord.log_record(1,ObsSeverity.Info,TaskId.root(),1,2,3,"site","hello",111)]
+    let maps: [0]ObsMapSnapshot = []
+    let batch = ObsBatchView { batch_seq: 1, records: events[..], map_snapshots: maps[..],
+        dropped_events: 0, flushed_ns: 150 }
+    sink.set_replay_clock(100,1000,1,1,100)
+    assert(sink.export_batch(batch).is_ok())
+    let mgr = TaskMgr.isolated(3,8)
+    let worker = sink.clone_handle()
+    assert(mgr.spawn(move || {
+        let mut peer = listener.accept() catch { assert(false); return }
+        defer peer.close()
+        let request = peer.recv_bounded(ByteSize.new(4096)) catch { assert(false); return }
+        assert(contains(request,"POST /v1/logs ") && contains(request,"resourceLogs"))
+        let _ = peer.send("HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+    }).is_ok())
+    assert(mgr.spawn(move || {
+        let _ = worker.deliver_once(mgr)
+        worker.drop()
+    }).is_ok())
+    assert(mgr.join(Deadline.at_ns(monotonic_now_ns()+5000000000)))
+    mgr.destroy()
+    assert(sink.transport_stats().delivered_records == 1)
+}
