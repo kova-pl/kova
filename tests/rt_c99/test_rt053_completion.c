@@ -1,5 +1,6 @@
 #include "rt053_fixture.h"
 #include "kova/runtime/rt_io.h"
+#include "kova/runtime/rt_internal.h"
 #include <stdlib.h>
 #include <stdio.h>
 #ifndef _WIN32
@@ -26,7 +27,50 @@ static void *produce(void *raw) {
     return NULL;
 }
 
+#ifndef _WIN32
+extern void keel_wait_op_reset(keel_wait_op_t *);
+extern int32_t keel_wait_op_finish_stackless(keel_wait_op_t *, bool, bool);
+static atomic_int leases, delivery, proceed;
+static void retain_wake(keel_wake_target_t *t) {
+    CHECK(t == (void *)&leases && atomic_fetch_add(&leases, 1) == 0);
+}
+static void release_wake(keel_wake_target_t *t) {
+    CHECK(t == (void *)&leases && atomic_fetch_sub(&leases, 1) == 1);
+}
+static void hold_delivery(keel_wake_target_t *t) {
+    CHECK(t == (void *)&leases && !atomic_exchange(&delivery, 1));
+    while (!atomic_load(&proceed)) {}
+}
+static void *transfer(void *arg) {
+    CHECK(keel_wait_op_try_complete(arg, KEEL_WAIT_COMPLETED, 7, 123));
+    return NULL;
+}
+static void timeout_vs_transfer(void) {
+    static const keel_wake_ops_t ops = {retain_wake, release_wake, hold_delivery};
+    keel_wait_op_t op = {0};
+    keel_wait_op_reset(&op);
+    op.waker = (keel_carrier_waker_t){(void *)&leases, &ops};
+    CHECK(keel_wait_op_begin_park(&op));
+    pthread_t thread;
+    CHECK(!pthread_create(&thread, NULL, transfer, &op));
+    while (!atomic_load(&delivery)) {}
+    CHECK(keel_wait_op_finish_stackless(&op, true, false) == KEEL_WAIT_COMPLETED);
+    CHECK(op.winning_arm == 7 && op.result == 123 && atomic_load(&leases) == 1);
+    atomic_store(&proceed, 1);
+    CHECK(!pthread_join(thread, NULL) && !atomic_load(&leases));
+    atomic_store(&delivery, 0);
+    keel_wait_op_reset(&op);
+    CHECK(keel_wait_op_begin_park(&op));
+    CHECK(keel_wait_op_finish_stackless(&op, true, false) == KEEL_WAIT_TIMED_OUT);
+    CHECK(!keel_wait_op_try_complete(&op, KEEL_WAIT_COMPLETED, 7, 123));
+    CHECK(op.winning_arm == KEEL_WAIT_NO_ARM && !op.result && atomic_load(&delivery));
+}
+#endif
+
 int main(void) {
+#ifndef _WIN32
+    timeout_vs_transfer();
+#endif
     uint64_t wait = (UINT64_C(1) << 46) + 1;
     kova_completion_pool_t *pool = kova_completion_pool_create(4, 1);
     CHECK(pool && !kova_completion_alloc(pool, 3, 0, false));

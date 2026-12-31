@@ -97,6 +97,41 @@ static void withdraw_timer(keel_reactor_t *r) {
     CHECK(atomic_load(&c.refs) == 1);
     completion_release(&c);
 }
+
+static atomic_int entered, resume, dropped;
+static bool hold_producer(kova_io_completion_t *c, void *target) {
+    CHECK(target == &entered && c->source == KOVA_COMPLETION_FD);
+    atomic_store(&entered, 1);
+    while (!atomic_load(&resume)) {}
+    return false;
+}
+static void release_target(kova_io_completion_t *c, void *target) {
+    CHECK(target == &entered && !atomic_load(&c->task));
+    CHECK(!atomic_exchange(&dropped, 1));
+}
+
+static void release_during_publication(void) {
+    keel_reactor_t *r = keel_reactor_create();
+    int fd[2];
+    CHECK(r && !pipe(fd));
+    kova_io_completion_t c;
+    rt053_completion_init(&c, 1, 1, 1);
+    static const kova_completion_binding_t ops = {hold_producer, release_target, NULL};
+    kova_completion_bind(&c, &entered, NULL, 0, &ops);
+    void *handle;
+    CHECK(!kova_reactor_wait_fd_completion(r, fd[0], KEEL_REACTOR_READ, NULL, 0, &c, &handle));
+    CHECK(handle && write(fd[1], "x", 1) == 1);
+    while (!atomic_load(&entered)) {}
+    // The producer can only finish after release returns.
+    keel_reactor_wait_fd_release(handle);
+    CHECK(!atomic_load(&dropped) && !kova_completion_pin(&c));
+    completion_release(&c);
+    atomic_store(&resume, 1);
+    CHECK(!keel_reactor_close_fd(r, fd[0]));
+    close(fd[1]);
+    keel_reactor_destroy(r);
+    CHECK(atomic_load(&dropped) && atomic_load(&c.phase) == KOVA_IO_RETIRED);
+}
 #endif
 
 int main(void) {
@@ -107,6 +142,7 @@ int main(void) {
     reuse_fd(r);
     withdraw_timer(r);
     keel_reactor_destroy(r);
+    release_during_publication();
 #endif
     return 0;
 }
