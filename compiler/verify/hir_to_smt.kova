@@ -47,7 +47,7 @@ import stage1.verify.smt_emit.{
     smt_cast_bv, smt_const_array, smt_conversion_fits, smt_safe_rem, smt_default_scalar, smt_exists_bv64_range,
     smt_forall_bv64_range, smt_implies, smt_ite,
     smt_no_overflow_add, smt_no_overflow_mul, smt_no_overflow_neg,
-    smt_no_overflow_sub, smt_not, smt_or, smt_safe_div, smt_safe_index,
+    smt_no_overflow_sub, smt_not, smt_or, smt_safe_div, smt_safe_index_bits, smt_safe_subslice_bits,
     smt_safe_shift, smt_sanitize_ident, smt_saturating_add, smt_saturating_mul,
     smt_saturating_sub, smt_scalar_sort, smt_sort, smt_type_bool,
     smt_type_bv, smt_type_from_hir_bits, smt_type_unsupported, smt_type_void,
@@ -1924,7 +1924,7 @@ fn eval_builtin_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) -> (SymVa
         ctx = n2
         if ctx.unsupported != "" { return (sym_void(), ctx) }
         let idx_p = smt_cast_bv(iv.expr, iv.ty.bits, iv.ty.signed, false, ctx.target_ptr_bits, false)
-        let inb = smt_safe_index(iv.expr, iv.ty.bits, iv.ty.signed, sv.len_expr)
+        let inb = smt_safe_index_bits(iv.expr, iv.ty.bits, iv.ty.signed, sv.len_expr, ctx.target_ptr_bits)
         let elem_ty = smt_type_bv(sv.ty.elem_bits, sv.ty.elem_signed, "elem")
         let elem_v = if sv.ty.elem_is_bool {
             sym_bool("(select " + sv.expr + " " + idx_p + ")")
@@ -3063,6 +3063,12 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, site: ExprId, c
         let mut input = arg_eid
         let mut lo = ""
         let mut hi = ""
+        let mut lo_raw = ""
+        let mut lo_bits: i64 = 64
+        let mut lo_signed = false
+        let mut hi_raw = ""
+        let mut hi_bits: i64 = 64
+        let mut hi_signed = false
         if pm.is_mut || prow.kind == HIR_TY_SLICE_MUT || prow.kind == HIR_TY_PTR_MUT ||
            (prow.kind == HIR_TY_REF && prow.second != 0) || (ae.flags & HIR_EFLAG_MUT_ARG) != 0 {
             let caller = ctx.call_stack.index_get(ctx.call_stack.len() - 1)
@@ -3073,14 +3079,23 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, site: ExprId, c
             }
             if ae.kind == HIR_EXPR_INDEX && (ae.flags & HIR_EFLAG_SUBSLICE) != 0 {
                 input = ae.data0
-                lo = smt_zero(64)
+                lo_raw = smt_zero(64)
+                lo = lo_raw
                 if ae.data1 != HIR_NONE {
                     let (lv, nl) = eval_expr(ctx, mut caller_st, ae.data1)
                     ctx = nl
+                    if ctx.unsupported != "" { return (sym_void(), ctx) }
+                    lo_raw = lv.expr
+                    lo_bits = lv.ty.bits
+                    lo_signed = lv.ty.signed
                     lo = smt_cast_bv(lv.expr, lv.ty.bits, lv.ty.signed, false, 64, false)
                 }
                 let (hv, nh) = eval_expr(ctx, mut caller_st, ae.data2)
                 ctx = nh
+                if ctx.unsupported != "" { return (sym_void(), ctx) }
+                hi_raw = hv.expr
+                hi_bits = hv.ty.bits
+                hi_signed = hv.ty.signed
                 hi = smt_cast_bv(hv.expr, hv.ty.bits, hv.ty.signed, false, 64, false)
             }
             let key = frame_place_key(ctx.hir, input)
@@ -3092,7 +3107,7 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, site: ExprId, c
         ctx = nc
         if ctx.unsupported != "" { return (sym_void(), ctx) }
         if lo != "" {
-            let safe = smt_and("(bvule " + lo + " " + hi + ")", "(bvule " + hi + " " + av.len_expr + ")")
+            let safe = smt_safe_subslice_bits(lo_raw, lo_bits, lo_signed, hi_raw, hi_bits, hi_signed, av.len_expr, ctx.target_ptr_bits)
             ctx.add_vc("frame_bounds", "safety", "exclusive subrange must fit its owner", ae.span,
                 smt_implies(caller_st.active(), safe))
             ctx.script.uses_ext_arrays = true
@@ -3539,7 +3554,7 @@ fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, Ver
             return (sym_void(), ctx.fail_unsupported("indexing unsupported type `" + bv.ty.type_name + "`"))
         }
         if !ctx.suppress_wd_vcs {
-            let safe = smt_safe_index(iv.expr, iv.ty.bits, iv.ty.signed, bv.len_expr)
+            let safe = smt_safe_index_bits(iv.expr, iv.ty.bits, iv.ty.signed, bv.len_expr, ctx.target_ptr_bits)
             if ctx.in_contract_eval {
                 ctx.add_vc("wd_index_bounds", "well_definedness", "contract well-definedness: slice/array index bounds check", e.span, smt_implies(st.active(), safe))
             } else {
@@ -4851,8 +4866,8 @@ fn eval_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32) -> (SymState, V
             ctx = ni
             if ctx.unsupported != "" { return (st, ctx) }
             let active = st.active()
-            let safe = smt_safe_index(iv.expr, iv.ty.bits, iv.ty.signed, arr_v.len_expr)
-            ctx.add_vc("index_bounds_store", "safety", "slice/array write index bounds check", s.span, smt_implies(active, safe))
+            let safe = smt_safe_index_bits(iv.expr, iv.ty.bits, iv.ty.signed, arr_v.len_expr, ctx.target_ptr_bits)
+            ctx.add_vc("index_bounds_store", "safety", "slice/array write index bounds check", lhs_e.span, smt_implies(active, safe))
             if active != "false" {
                 let idx_p = smt_cast_bv(iv.expr, iv.ty.bits, iv.ty.signed, false, ctx.target_ptr_bits, false)
                 let arr_sort = smt_array_sort_bits(ctx.target_ptr_bits, arr_v.ty.elem_bits, arr_v.ty.elem_is_bool)
