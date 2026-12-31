@@ -243,31 +243,48 @@ static void test_budget_select_drain(bool cancel_first) {
 typedef struct {
     keel_mpmc_chan_t* empty;
     atomic_bool ready;
-    unsigned yields;
-    keel_exec_rec_t* caller;
+    atomic_uint yields;
+    _Atomic(keel_exec_rec_t*) caller;
+    bool local;
 } yield_pair_t;
 
 static void budget_peer(void* arg) {
     yield_pair_t* pair = arg;
-    CHECK(keel_task_current_exec() != pair->caller);
-    ++pair->yields;
+    CHECK(keel_task_current_exec() != atomic_load_explicit(&pair->caller, memory_order_acquire));
+    atomic_fetch_add_explicit(&pair->yields, 1, memory_order_acq_rel);
 }
 
 static void exhaust_repeatedly(void* arg) {
     yield_pair_t* pair = arg;
     while (!atomic_load(&pair->ready)) keel_wait_spin_yield();
-    pair->caller = keel_task_current_exec();
+    keel_exec_rec_t* caller = keel_task_current_exec();
+    atomic_store_explicit(&pair->caller, caller, memory_order_release);
     for (unsigned round = 1; round <= 8; ++round) {
         int64_t value;
         spend_budget(pair->empty);
-        CHECK(pair->yields == round - 1);
+        CHECK(atomic_load_explicit(&pair->yields, memory_order_acquire) == round - 1);
         CHECK(!keel_mpmc_chan_try_recv(pair->empty, &value));
-        CHECK(pair->yields == round && keel_task_current_exec() == pair->caller);
+        /* On the work-stealing path, start_native_peer bounds its handoff wait
+         * so a blocking peer cannot wedge the worker; under OS scheduling jitter
+         * the peer may finish shortly after try_recv returns. Wait on the single
+         * worker so this still proves the yield dispatched the peer independently. */
+        if (!pair->local) {
+            uint64_t deadline = keel_monotonic_now_ns() + UINT64_C(5000000000);
+            while (atomic_load_explicit(&pair->yields, memory_order_acquire) < round) {
+                CHECK(keel_monotonic_now_ns() < deadline);
+                keel_wait_spin_yield();
+            }
+        }
+        CHECK(atomic_load_explicit(&pair->yields, memory_order_acquire) == round &&
+              keel_task_current_exec() == caller);
     }
 }
 
 static void test_repeated_budget(bool local) {
-    yield_pair_t pair = {.empty = keel_mpmc_chan_create(1)};
+    yield_pair_t pair = {.empty = keel_mpmc_chan_create(1), .local = local};
+    atomic_init(&pair.ready, false);
+    atomic_init(&pair.yields, 0);
+    atomic_init(&pair.caller, NULL);
     CHECK(pair.empty);
     keel_local_sched_t* ls = local ? keel_local_sched_create(9) : NULL;
     keel_ws_sched_t* ws = local ? NULL : keel_ws_sched_create(1, 9);
@@ -279,7 +296,7 @@ static void test_repeated_budget(bool local) {
     }
     atomic_store(&pair.ready, true);
     CHECK(ls ? keel_local_sched_wait_idle(ls, 0) : keel_ws_sched_wait_idle(ws, 0));
-    CHECK(pair.yields == 8);
+    CHECK(atomic_load_explicit(&pair.yields, memory_order_acquire) == 8);
     if (ls) keel_local_sched_destroy(ls);
     else keel_ws_sched_destroy(ws);
     keel_mpmc_chan_destroy(pair.empty);

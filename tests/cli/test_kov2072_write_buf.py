@@ -4,15 +4,14 @@ import shutil
 import sys
 import tempfile
 
-from test_kov2069_manager_slots import check
+from test_kov2069_manager_slots import check, copy_compiler
 
 
 def main():
     source = Path(__file__).resolve().parents[2]
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp).resolve()
-        (root / "bin").mkdir()
-        compiler = Path(shutil.copy2(Path(sys.argv[1]).resolve(), root / "bin"))
+        compiler = copy_compiler(sys.argv[1], root / "bin")
         shutil.copytree(source / "std", root / "std")
         path = root / "std/io/write_buf.kova"
         original = path.read_text(encoding="utf-8")

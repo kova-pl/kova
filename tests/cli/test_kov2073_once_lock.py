@@ -4,15 +4,14 @@ import shutil
 import sys
 import tempfile
 
-from test_kov2069_manager_slots import check
+from test_kov2069_manager_slots import check, copy_compiler
 
 
 def main():
     source = Path(__file__).resolve().parents[2]
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder).resolve()
-        (root / "bin").mkdir()
-        compiler = Path(shutil.copy2(sys.argv[1], root / "bin" / Path(sys.argv[1]).name))
+        compiler = copy_compiler(sys.argv[1], root / "bin")
         shutil.copytree(source / "std", root / "std")
         shutil.copytree(source / "runtime", root / "runtime")
         path = root / "std/sync/once_lock.kova"
