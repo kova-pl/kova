@@ -23,10 +23,17 @@ static KovaFrameOwner frame_owner;
 /* A synchronous init owns its arena until guarded teardown. Keep logical
  * charges separate from physical slab usage and from other contexts that
  * share the same owner. Nested block_on calls restore the enclosing chain. */
+typedef struct scoped_heap_frame {
+    struct scoped_heap_frame* next;
+    void* frame;
+    size_t charge;
+} scoped_heap_frame_t;
+
 typedef struct slab_scope {
     struct slab_scope* outer;
     keel_task_ctx_t* ctx;
     uint64_t outstanding;
+    scoped_heap_frame_t* heap_frames;
 } slab_scope_t;
 
 static KEEL_THREAD_LOCAL slab_scope_t* slab_scopes;
@@ -108,9 +115,20 @@ void* keel_task_frame_alloc(keel_task_ctx_t* ctx, size_t bytes, uint32_t* out_fl
     }
     if (ptr == keel_task_ctx_inline_frame(ctx))
         atomic_fetch_add_explicit(&c->inline_live, n, memory_order_relaxed);
-    else if (!ctx || (out_flags && (*out_flags & KEEL_CORO_HDR_HEAP_FALLBACK)))
+    else if (!ctx || (out_flags && (*out_flags & KEEL_CORO_HDR_HEAP_FALLBACK))) {
+        slab_scope_t* scope = slab_scope(ctx);
+        if (scope) {
+            scoped_heap_frame_t* entry = malloc(sizeof(*entry));
+            if (!entry) {
+                free(ptr);
+                atomic_fetch_sub_explicit(&c->frame_live, n, memory_order_relaxed);
+                return NULL;
+            }
+            *entry = (scoped_heap_frame_t){scope->heap_frames, ptr, n};
+            scope->heap_frames = entry;
+        }
         atomic_fetch_add_explicit(&c->heap_live, n, memory_order_relaxed);
-    else {
+    } else {
         slab_scope_t* scope = slab_scope(ctx);
         if (scope) scope->outstanding += n;
     }
@@ -148,6 +166,16 @@ void keel_task_frame_free(keel_task_ctx_t* ctx, void* frame, size_t bytes, uint3
         return;
     }
     if (!ctx || (flags & KEEL_CORO_HDR_HEAP_FALLBACK) != 0) {
+        slab_scope_t* scope = slab_scope(ctx);
+        if (scope) {
+            scoped_heap_frame_t** entry = &scope->heap_frames;
+            while (*entry && (*entry)->frame != frame) entry = &(*entry)->next;
+            if (*entry) {
+                scoped_heap_frame_t* found = *entry;
+                *entry = found->next;
+                free(found);
+            }
+        }
         atomic_fetch_sub_explicit(&c->heap_live, n, memory_order_relaxed);
         free(frame);
         return;
@@ -1005,6 +1033,16 @@ static void block_on_guard_cleanup(void* raw, keel_cleanup_reason_t reason) {
     if (g->destroy_ctx && ctx) {
         g->destroy_ctx = false;
         slab_scopes = g->slabs.outer;
+        while (g->slabs.heap_frames) {
+            scoped_heap_frame_t* entry = g->slabs.heap_frames;
+            g->slabs.heap_frames = entry->next;
+            uint64_t limit;
+            kova_frame_counters_t* c = frame_account(ctx, &limit);
+            atomic_fetch_sub_explicit(&c->frame_live, entry->charge, memory_order_relaxed);
+            atomic_fetch_sub_explicit(&c->heap_live, entry->charge, memory_order_relaxed);
+            free(entry->frame);
+            free(entry);
+        }
         /* A trapping destructor may have skipped frame_free. Only the
          * balance still owned by this arena dies with its storage. */
         if (g->slabs.outstanding) {
