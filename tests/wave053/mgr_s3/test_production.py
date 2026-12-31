@@ -1,0 +1,193 @@
+"""Check the actual std providers and counterexamples in private std copies."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[3]
+KOVA = Path(os.environ["KOVA_BIN"]).resolve()
+Z3 = os.environ.get("Z3_BIN") or shutil.which("z3")
+
+# Each production transition must emit a postcondition and a satisfiable
+# premise check. Ghost declarations alone do not cause verification.
+PROVIDERS = {
+    "contracts/manager_lemmas": {"can_advance", "reserve_slot", "return_slot", "can_enter"},
+    "mem/region_core": {"activate", "advance", "growth", "padding", "chunk", "valid_ref", "release_bytes"},
+    "mem/scope_arena": {"scope_rewind", "scope_invalidate"},
+    "mem/handle_core": {"recycle", "occupied", "add_reader", "add_writer", "owns_lease"},
+    "task/task": {"scope_handoff", "drop_unclaimed"},
+    "task/debt_ticket": {"fits", "charge_amount", "discharge_amount", "rotate_debt"},
+    "io/manager_transfer": {"dma_matches", "dma_return_pin"},
+}
+
+# Change the implementation only. No new premise or weakened specification
+# is injected into the copied source.
+MUTANTS = [
+    ("mem/region_core", "growth", "return 262144", "return 65536"),
+    ("mem/region_core", "chunk", "return bytes + (alignment - 1)", "return bytes"),
+    ("mem/region_core", "activate", "return active + size", "return active"),
+    ("mem/region_core", "padding", "wrapping_sub(address)", "wrapping_add(address)"),
+    ("mem/region_core", "advance", "return pad + bytes", "return bytes"),
+    ("mem/region_core", "release_bytes", "return charged - returned", "return 0"),
+    ("mem/region_core", "valid_ref", "return current != 0 &&", "return"),
+    ("mem/scope_arena", "scope_rewind", "state.completed_used = 0", "state.completed_used = 1"),
+    ("mem/scope_arena", "scope_invalidate", "state.alive = false", "state.alive = true"),
+    ("contracts/manager_lemmas", "can_advance", "return issued != 0 &&", "return"),
+    ("mem/handle_core", "occupied", "4294967296 | generation", "generation"),
+    ("mem/handle_core", "recycle", "4294967295 { return 0 }", "4294967295 { return 1 }"),
+    ("mem/handle_core", "add_reader", "return flags + 4", "return flags"),
+    ("mem/handle_core", "add_writer", "if flags == 1", "if flags != 0"),
+    ("mem/handle_core", "owns_lease", "issuer == owner", "issuer != owner"),
+    ("task/task", "scope_handoff", "children.handle = 0", "children.handle = 1"),
+    ("task/task", "drop_unclaimed", "return initialized && !claimed", "return initialized"),
+    ("contracts/manager_lemmas", "reserve_slot", "return available - 1", "return available"),
+    ("contracts/manager_lemmas", "return_slot", "return available + 1", "return available"),
+    ("contracts/manager_lemmas", "can_enter", "return users <=", "return users <"),
+    ("task/debt_ticket", "charge_amount", "v.outstanding += amount", "v.outstanding += 0"),
+    ("task/debt_ticket", "discharge_amount", "v.retired_outstanding -= amount", "v.retired_outstanding -= 0"),
+    ("task/debt_ticket", "rotate_debt", "v.outstanding = 0", "v.outstanding = 1"),
+    ("task/debt_ticket", "fits", "if amount == 0 || serial", "if serial"),
+    ("io/manager_transfer", "dma_matches", "return receipt == operation", "return receipt != operation"),
+    ("io/manager_transfer", "dma_return_pin", "return !cancelled && !waiter_gone", "return !cancelled"),
+]
+
+
+# Break the concrete call sites while leaving the proved functions intact.
+# Require a specific failed assertion or test result at the witness.
+RUNTIME_MUTANTS = [
+    ("mem/scope_arena", "scope_rewind(mut *st)", "(*st).completed_used = 0",
+     "arena", "(arena_history): assertion failed"),
+    ("mem/object_pool", "(*saved).index, (*saved).previous)", "(*saved).index, 3)",
+     "pool", "(unwind_borrow): assertion failed"),
+    ("mem/blocks", "!__block_slab_claim(self.ctrl_addr)", "true", "pool", "(cow): assertion failed"),
+    ("task/task", "if status == -3 { return Err(SpawnErr.UnresolvedPermit) }",
+     "if status == -3 { return Ok(void) }", "task", "unresolved: pending reservation reported drained"),
+    ("task/debt_ticket", "rotate_debt(mut s.view)", "s.view.revision += 1",
+     "task", "conservation: rotation lost retired debt"),
+    ("io/transfer", "if self.node != 0 { dma_abandon(self.node) }",
+     "if self.node != 0 { let owner = unsafe { ptr_load[DmaOwner](self.node, 0) }; "
+     "__free_state(self.node); drop(move owner) }", "dma", "orphaned: abandoned pin released early"),
+]
+
+
+def copy_sources(root):
+    shutil.copy2(ROOT / "CMakeLists.txt", root)
+    shutil.copytree(ROOT / "std", root / "std")
+    for dependency in ("compiler", "runtime"):
+        (root / dependency).symlink_to(ROOT / dependency, target_is_directory=True)
+
+
+def verify(root, module, function=None):
+    source = root / "std" / (module + ".kova")
+    args = [KOVA, "verify", "--json", "--solver", Z3]
+    if function:
+        args.extend(["--fn", function])
+    env = dict(os.environ, KOVA_SOURCE_ROOT=str(root), KOVA_STD_DIR=str(root / "std"))
+    result = subprocess.run([*args, source], cwd=root, env=env, text=True,
+                            capture_output=True, timeout=300)
+    if result.returncode != (10 if function else 0):
+        raise AssertionError((module, result.returncode, result.stderr[-800:], result.stdout[-800:]))
+    data = json.loads(result.stdout)
+    if data["status"] != ("failed" if function else "proved"):
+        raise AssertionError(data["summary"])
+    if any(row["status"] not in {"proved", "failed"} for row in data["results"]):
+        raise AssertionError(data["summary"])
+    return data["results"]
+
+
+class ProductionTests(unittest.TestCase):
+    def test_providers(self):
+        env = dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std"))
+        models = subprocess.run([KOVA, "check", "std/contracts/manager_models.kova"],
+                                cwd=ROOT, env=env, text=True, capture_output=True, timeout=300)
+        self.assertEqual(models.returncode, 0, models.stderr[-800:])
+        for module, functions in PROVIDERS.items():
+            with self.subTest(module=module):
+                rows = verify(ROOT, module)
+                self.assertTrue(rows)
+                self.assertTrue(all(row["status"] == "proved" for row in rows))
+                for name in functions:
+                    goals = {row["goal"] for row in rows if row["function"] == name}
+                    self.assertIn("premise_consistency", goals, name)
+                    self.assertTrue(any(goal.startswith("ensures") for goal in goals), name)
+
+    def test_mutations(self):
+        self.assertCountEqual(
+            [(module, name) for module, name, _, _ in MUTANTS],
+            [(module, name) for module, names in PROVIDERS.items() for name in names],
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            copy_sources(root)
+            for module, name, before, after in MUTANTS:
+                with self.subTest(function=name):
+                    path = root / "std" / (module + ".kova")
+                    original = path.read_text()
+                    start = original.index("fn " + name + "(")
+                    end = original.index("\n}", start)
+                    body = original[start:end]
+                    self.assertEqual(body.count(before), 1)
+                    path.write_text(original[:start] + body.replace(before, after) + original[end:])
+                    try:
+                        rows = verify(root, module, name)
+                    finally:
+                        path.write_text(original)
+                    self.assertEqual({row["function"] for row in rows}, {name})
+                    self.assertTrue(any(row["goal"] == "premise_consistency" and
+                                        row["status"] == "proved" for row in rows))
+                    failures = [row for row in rows if row["status"] == "failed"]
+                    self.assertTrue(failures)
+                    for row in failures:
+                        self.assertTrue(row["goal"].startswith("ensures"), row["goal"])
+                        self.assertTrue(row["counterexample"])
+
+    def test_runtime_mutations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            copy_sources(root)
+            env = dict(os.environ, KOVA_SOURCE_ROOT=str(root), KOVA_STD_DIR=str(root / "std"),
+                       KOVA_NO_CACHE="1")
+            tests = Path("tests/wave053/mgr_s3")
+            shutil.copytree(ROOT / tests, root / tests)
+            for module, before, after, fixture, witness in RUNTIME_MUTANTS:
+                with self.subTest(module=module):
+                    path = root / "std" / (module + ".kova")
+                    original = path.read_text()
+                    self.assertEqual(original.count(before), 1)
+                    path.write_text(original.replace(before, after, 1))
+                    test = tests / (fixture + "_test.kova")
+                    command = "test"
+                    if fixture in {"task", "dma"}:
+                        # Keep the diagnostic outside the test runner's trap cleanup.
+                        command = "run"
+                        function = witness.split(":")[0]
+                        main = f"""
+fn main() -> i64 {{
+    {function}() catch message {{ println(message); return 1 }}
+    return 0
+}}
+"""
+                        (root / test).write_text((ROOT / test).read_text() + main)
+                    try:
+                        result = subprocess.run([KOVA, command, test],
+                                                cwd=root, env=env, capture_output=True,
+                                                text=True, timeout=300)
+                    finally:
+                        path.write_text(original)
+                    output = result.stdout + result.stderr
+                    self.assertNotEqual(result.returncode, 0, output[-800:])
+                    self.assertNotIn("error[E", output, output[-800:])
+                    if command == "run":
+                        self.assertIn(witness, result.stdout.splitlines(), output[-800:])
+                    else:
+                        self.assertIn("keel runtime trap:", output, output[-800:])
+                        self.assertIn(witness, output, output[-800:])
+
+
+if __name__ == "__main__":
+    unittest.main()

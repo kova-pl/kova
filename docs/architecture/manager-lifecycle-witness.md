@@ -72,3 +72,101 @@ KOVA_BIN=<build>/kova python3 -B -m unittest -v tests/cli/test_kova_manager_life
 # 2. Run via CTest
 ctest --test-dir <build> --output-on-failure -R '^kova_manager_lifecycle_witness$'
 ```
+
+---
+
+## 6. MGR-S3 production lifecycle witnesses
+
+The S3 gate checks 26 named production functions with Z3. Each must emit
+a satisfiable entry check and at least one proved postcondition. The gate
+also runs one mutation per production function and six mutations of
+their callers or cleanup paths. Each proof mutant must have a concrete
+postcondition counterexample. A compiler error, timeout, unsupported
+operation or unrelated trap fails the test.
+
+### What the evidence covers
+
+| Family | Verified production transitions | Runtime evidence |
+| --- | --- | --- |
+| Arena | Growth, aligned cursor deltas, charge arithmetic, generation checks, rewind and invalidation | Ambient restoration on normal and trap exits, slice bounds, stale references and views |
+| Pool | Occupancy fast path, exact generation exhaustion, reader saturation, exclusive writer admission and lease origin | Wrong pool, retirement, raw address reuse, both callback traps, interrupted destruction and CoW |
+| Task | Cleanup ownership handoff and the predicate for dropping an initialized, unclaimed closure | Abandoned permit, unresolved join, closed admission and completion before scoped return |
+| Limit and debt | User count bounds, permit debit and credit, reservation predicate, charge, rotation and discharge | Limiter saturation, queued retirement, capacity across rotation and repeated settlement |
+| DMA | Receipt identity and the condition for returning the pin | Foreign and duplicate receipts, orphan completion, late writes, owner retirement and worker handoff |
+
+The combined witness moves a pinned buffer through a typed pool lease, rotates
+its debt, retires the arena, then submits a worker through a limiter. The
+worker simulates a late device write, receives terminal evidence, discharges
+the orphan and drops its ticket. After drain, the parent checks for exactly
+one worker completion, zero active tasks and zero outstanding debt. The
+completion count distinguishes worker execution from cleanup of an unclaimed
+closure, which would also retire the ticket.
+
+### Ownership and linearization
+
+* Copies of an arena handle refer to one owner. Freshness comes from
+  `keel_resource_next_incarnation`, which issues ranges per thread. Reset
+  advances the checked logical epoch once even when the incarnation jumps.
+  Payload retention excludes chunk headers. Ledger charges include them.
+  Only the arena's contribution can be compared across a shared-ledger call.
+* A pool slot is removed before user destruction. An interrupted `clear`
+  leaves the untouched suffix owned by the surviving pool. During terminal
+  destruction a cleanup node finishes that suffix. Generation zero never
+  reenters the free list. The 64-bit `PoolHandle` is scoped to its issuing
+  pool by convention. Use `LeasePool` and `PoolLease` for checked handoff
+  across owners. Raw addresses authorize no generational optimization.
+* A full slab changes from one shared holder to the exclusive marker by
+  acquire-release CAS. Freeze republishes one shared holder. A failed claim
+  takes the clone path while the source is still alive. Caller-supplied
+  allocation labels are distinct from physical allocation identity.
+* The group lock orders admission, close and the active count. Published
+  unfinished children plus unpublished permits account for the observed
+  count. Cancellation requests do not imply drain. Only a returning native destroy
+  establishes terminal drain before stack unpin. This assumes the native
+  group contract and makes no progress or fairness guarantee.
+* The limiter's available-permit CAS establishes admission. Reserved and
+  held counters describe ownership during handoff. They are sampled
+  independently and cannot establish admission. The publisher's extra
+  reference covers a worker finishing before publish returns.
+* A ledger incarnation distinguishes equal resource and unit identifiers.
+  A live ticket owns a preallocated retirement node. Release CAS transfers
+  it to the ledger queue. Acquire detachment under the mutex reconciles
+  the batch against live serials before snapshots and destruction.
+* Move the transfer to the adapter before submitting to the OS. The waiting
+  task can retain a separate `DmaWaiter`. Dropping it only signals departure.
+  The second of the waiter and completion owner to depart frees the signal.
+  If the adapter itself abandons a transfer, it must deliver the receipt
+  through `DmaTransfer.complete_orphan` on the dropping worker before that
+  worker exits. A missing receipt retains the pin. Use `try_submit` for
+  recoverable node allocation failure. The unsafe final receipt constructor
+  is restricted to terminal OS completions and immediate submission failure.
+
+### Proof limits
+
+S1 type-checks the erased declarations in `manager_models.kova` but emits
+no independent goals for them. The table identifies the actual solver
+coverage. Direct pointer writes, foreign scheduler and allocator calls,
+atomic linearization, callbacks and destructor execution still rely on
+the production runtime and the accompanying witnesses. The suite does
+not certify every exit of every public method or authorize check elision.
+In particular, a native receipt's finality cannot be inferred from an
+operation ID alone. The tests emulate that trusted boundary explicitly.
+
+### Reproduction
+
+Use a freshly built Stage 1 compiler and a private temporary directory.
+From the repository root, with `KOVA_BIN` set to its absolute path, run
+
+```sh
+export KOVA_SOURCE_ROOT="$PWD" KOVA_STD_DIR="$PWD/std"
+for fixture in tests/wave053/mgr_s3/*_test.kova; do
+    timeout 300 "$KOVA_BIN" test "$fixture" || exit 1
+done
+timeout 300 python3 -B tests/wave053/mgr_s3/test_production.py -v
+timeout 300 python3 -B tests/wave053/mgr_s1/test_manager.py -v
+timeout 300 "$KOVA_BIN" run tests/object_storage/kov1959_dma_transfer.kova
+```
+
+The Python tests use `Z3_BIN` or the `z3` executable on PATH. Mutations
+are confined to temporary copies of std. The adapter trace should be
+`SFCTQCTQGH`.

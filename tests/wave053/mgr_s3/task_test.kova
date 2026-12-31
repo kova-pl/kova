@@ -5,19 +5,22 @@ import std.task.debt_ticket.{DebtLedger, UnitV1}
 import std.time.{Deadline}
 
 @test("unpublished permit blocks drain until abandoned")
-fn unresolved() {
+fn unresolved() -> Result[void, String] {
     let mgr = TaskMgr.isolated(2, 4)
     defer mgr.destroy()
     let children = TaskScope.new(mgr, Deadline.none())
-    let permit = children.try_spawn_permit[i64]() catch { assert(false); return }
+    let permit = children.try_spawn_permit[i64]() catch { return Err("setup failed") }
     assert_eq(children.active(), 1)
     assert(!children.close_and_poll())
-    assert(match children.join() { Err(SpawnErr.UnresolvedPermit) => true, _ => false })
+    let pending = match children.join() { Err(SpawnErr.UnresolvedPermit) => true, _ => false }
     permit.drop()
     assert(children.close_and_poll())
     assert(children.join().is_ok())
     assert_eq(children.active(), 0)
     assert(children.try_spawn_permit[i64]().is_err())
+    children.destroy()
+    if !pending { return Err("unresolved: pending reservation reported drained") }
+    return Ok(void)
 }
 
 @test("published children drain before scoped return")
@@ -35,13 +38,14 @@ fn guarded() {
 }
 
 @test("queued retired and current charges reconcile exactly once")
-fn conservation() {
+fn conservation() -> Result[void, String] {
     let ledger = DebtLedger.new(7, UnitV1 { code: 1 }, 12, 12, 0, 10)
     defer ledger.destroy()
-    let Some(old_ticket) = ledger.try_reserve(8) else { assert(false); return }
+    let Some(old_ticket) = ledger.try_reserve(8) else { return Err("setup failed") }
     assert(ledger.rotate())
+    if ledger.snapshot().retired_outstanding != 8 { return Err("conservation: rotation lost retired debt") }
     assert(ledger.try_reserve(5).is_none())
-    let Some(mut current) = ledger.try_reserve(4) else { assert(false); return }
+    let Some(mut current) = ledger.try_reserve(4) else { return Err("setup failed") }
     drop(move old_ticket)
     let after = ledger.snapshot()
     assert_eq(after.retired_outstanding, 0)
@@ -49,4 +53,5 @@ fn conservation() {
     assert(ledger.settle(mut current))
     assert(!ledger.settle(mut current))
     assert_eq(ledger.snapshot().outstanding, 0)
+    return Ok(void)
 }

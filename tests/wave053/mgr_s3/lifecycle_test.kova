@@ -1,0 +1,75 @@
+package manager_lifecycle_test
+
+import std.io.{ArenaDmaBuffer, IoErr, kova_arena_dma_final_completion}
+import std.mem.{ArenaMgr, ByteSize, PoolMgr, ScopeArena}
+import std.mem.manager_transfer.{LeasePool}
+import std.sync.atomic.{SyncAtomicI64, SyncMemoryOrder}
+import std.task.{LimitMgr, TaskManager, TaskMgr, TaskScope}
+import std.task.debt_ticket.{DebtLedger, UnitV1}
+import std.time.{Deadline}
+
+@test("retired debt and pinned storage survive until worker completion")
+fn lifecycle() {
+    let ledger = DebtLedger.new(18, UnitV1 { code: 1 }, 64, 64, 0, 64)
+    defer ledger.destroy()
+    let Some(ticket) = ledger.try_reserve(64) else { assert(false); return }
+    let arena = ArenaMgr.new(ByteSize.b(65536))
+    let buffer = ArenaDmaBuffer.allocate(arena, 64) catch { assert(false); return }
+    let address = buffer.address()
+    let mut leases = LeasePool[ArenaDmaBuffer].new()
+    let lease = leases.insert(move buffer) catch { assert(false); return }
+    let payload = leases.take(move lease) catch { assert(false); return }
+    let mut transfer = (move payload).submit()
+    let _ = transfer.cancel(IoErr.Canceled)
+    assert(ledger.rotate())
+    arena.destroy()
+
+    let mgr = TaskMgr.isolated(1, 4)
+    defer mgr.destroy()
+    let children = TaskScope.new(mgr, Deadline.none())
+    let limiter = LimitMgr.from_scope(move children, 1)
+    let permit = limiter.try_spawn_permit[i64]() catch { assert(false); return }
+    assert(limiter.try_spawn_permit[i64]().is_err())
+    assert_eq(ledger.snapshot().retired_outstanding, 64)
+    // Dropping an unclaimed closure would also retire the ticket.
+    let completions = SyncAtomicI64.new(0)
+    let worker = completions.retain()
+    permit.spawn_with_permit(move || {
+        unsafe { *ptr.from_addr[*mut u8](address + 63) = 37 }
+        assert_eq(unsafe { *ptr.from_addr[*mut u8](address + 63) }, 37)
+        let receipt = unsafe { kova_arena_dma_final_completion(transfer.operation_id()) }
+        match (move transfer).complete(receipt) {
+            Ok(None) => {},
+            _ => assert(false),
+        }
+        drop(move ticket)
+        let _ = worker.fetch_add(1, SyncMemoryOrder.AcqRel)
+    })
+    assert(limiter.join_all(Deadline.none()))
+    assert_eq(completions.load(SyncMemoryOrder.Acquire) catch { -1 }, 1)
+    assert_eq(limiter.active_count(), 0)
+    limiter.destroy()
+    assert_eq(mgr.active(), 0)
+    let after = ledger.snapshot()
+    assert_eq(after.retired_outstanding, 0)
+    assert_eq(after.outstanding, 0)
+}
+
+@test("raw slot occupancy is independent of arena reference validity")
+fn raw_slots() {
+    let pool = PoolMgr.new(16, 1)
+    defer unsafe { pool.destroy() }
+    let raw = pool.alloc_slot()
+    assert(raw != 0)
+    assert_eq(pool.alloc_slot(), 0)
+    assert(!unsafe { pool.free_slot(raw + 1) })
+    assert(unsafe { pool.free_slot(raw) })
+    assert(!unsafe { pool.free_slot(raw) })
+    let mut arena = ScopeArena.new("slots", ByteSize.b(4096)) catch { assert(false); return }
+    let previous = arena.alloc_pod[i64](raw) catch { assert(false); return }
+    arena.reset()
+    let reused = pool.alloc_slot()
+    assert_eq(raw, reused)
+    assert(arena.get(previous).is_err())
+    assert(unsafe { pool.free_slot(reused) })
+}
