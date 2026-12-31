@@ -1,0 +1,285 @@
+// verify_cmd: python3 -B tests/verify/sys_verify_tlc/test_sys_verify.py && python3 -B scripts/check_cpp_loc_guard.py --enforce --limit 15466 && git diff --check
+//! SV-03/07 bridge: lower compiler-emitted `kova.smir.state_machine.v1` SMIR
+//! (or a single machine object) into Option C `kova.system.v1` descriptors.
+package kova_verify
+
+import std.collections.{Vec}
+import std.json.{JsonBuilder}
+import json_ast.{
+    JsonArena, json_parse_doc, j_get, j_at, j_len, j_str, j_get_str, j_get_int,
+    j_kind, J_STR, J_INT, J_ARR, J_OBJ, str_byte,
+}
+
+pub fn is_smir_doc(a: JsonArena) -> bool {
+    if j_get_str(a, a.root, "schema") == "kova.smir.state_machine.v1" {
+        return true
+    }
+    return j_kind(a, j_get(a, a.root, "struct")) == J_STR &&
+        j_kind(a, j_get(a, a.root, "states")) == J_ARR &&
+        j_kind(a, j_get(a, a.root, "transitions")) == J_ARR
+}
+
+fn smir_identifier(s: String) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let c = str_byte(s, i)
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { continue }
+        if i == 0 || (c != 95 && (c < 48 || c > 57)) { return false }
+    }
+    return true
+}
+
+fn smir_has_str(list: []String, target: String) -> bool {
+    for i in 0..list.len() {
+        if list[i] == target { return true }
+    }
+    return false
+}
+
+// Preserve real source coordinates only; never fabricate line 1, col 1.
+fn smir_emit_source(mut b: JsonBuilder, a: JsonArena, node: i64,
+                    fallback_file: String, fallback_line: i64, fallback_col: i64) -> void {
+    let src = j_get(a, node, "source")
+    let mut file = fallback_file
+    let mut line = fallback_line
+    let mut col = fallback_col
+    if j_kind(a, src) == J_OBJ {
+        let sf_node = j_get(a, src, "file")
+        let sl_node = j_get(a, src, "line")
+        let sc_node = j_get(a, src, "col")
+        let sf = j_get_str(a, src, "file")
+        let sl = j_get_int(a, src, "line")
+        let sc = j_get_int(a, src, "col")
+        if j_kind(a, sf_node) == J_STR && sf != "" { file = sf }
+        if j_kind(a, sl_node) == J_INT && sl >= 1 { line = sl }
+        if j_kind(a, sc_node) == J_INT && sc >= 1 { col = sc }
+    }
+    if file == "" || line < 1 || col < 1 {
+        b.field_null("source")
+        return
+    }
+    b.begin_field_object("source")
+    b.field_str("file", file)
+    b.field_i64("line", line)
+    b.field_i64("col", col)
+    b.end_object()
+}
+
+fn smir_select_machine(a: JsonArena, machine_name: String) -> Result[i64, String] {
+    if j_get_str(a, a.root, "schema") != "kova.smir.state_machine.v1" {
+        if machine_name != "" && j_get_str(a, a.root, "struct") != machine_name {
+            return Err("SMIR machine `" + machine_name + "` not found")
+        }
+        return Ok(a.root)
+    }
+    let machines = j_get(a, a.root, "machines")
+    if j_kind(a, machines) != J_ARR || j_len(a, machines) == 0 {
+        return Err("SMIR bundle contains no @state_machine entries")
+    }
+    if machine_name == "" {
+        if j_len(a, machines) > 1 {
+            return Err("multiple @state_machine entries in SMIR; specify --machine <name>")
+        }
+        return Ok(j_at(a, machines, 0))
+    }
+    let mut found: i64 = -1
+    for i in 0..j_len(a, machines) {
+        let m = j_at(a, machines, i)
+        if j_get_str(a, m, "struct") == machine_name {
+            if found >= 0 {
+                return Err("ambiguous @state_machine `" + machine_name + "` in SMIR bundle")
+            }
+            found = m
+        }
+    }
+    if found < 0 {
+        return Err("SMIR machine `" + machine_name + "` not found")
+    }
+    return Ok(found)
+}
+
+pub fn lower_smir_to_system_json(raw: String, machine_name: String,
+                                 fallback_file: String) -> Result[String, String] {
+    let a = json_parse_doc(raw)?
+    if !is_smir_doc(a) {
+        return Err("expected kova.smir.state_machine.v1 bundle or machine object")
+    }
+    let m = smir_select_machine(a, machine_name)?
+    if j_kind(a, m) != J_OBJ { return Err("invalid SMIR machine entry") }
+
+    let struct_name = j_get_str(a, m, "struct")
+    let field_name = j_get_str(a, m, "field")
+    let initial = j_get_str(a, m, "initial")
+    if !smir_identifier(struct_name) { return Err("invalid SMIR struct name") }
+    if !smir_identifier(field_name) || field_name == "all" || field_name == "any" || field_name == "not" {
+        return Err("invalid SMIR state field name")
+    }
+
+    let states_node = j_get(a, m, "states")
+    if j_kind(a, states_node) != J_ARR || j_len(a, states_node) == 0 {
+        return Err("SMIR machine `" + struct_name + "` has empty states")
+    }
+    let mut states = Vec[String].new()
+    for i in 0..j_len(a, states_node) {
+        let sn = j_at(a, states_node, i)
+        if j_kind(a, sn) != J_STR { return Err("SMIR state must be a string") }
+        let label = j_str(a, sn)
+        if !smir_identifier(label) { return Err("invalid SMIR state label `" + label + "`") }
+        if smir_has_str(states.as_slice(), label) {
+            return Err("duplicate SMIR state `" + label + "`")
+        }
+        states.push(label)
+    }
+    if !smir_has_str(states.as_slice(), initial) {
+        return Err("SMIR initial state `" + initial + "` is not in states")
+    }
+
+    let mut terminals = Vec[String].new()
+    let term_node = j_get(a, m, "terminal")
+    if term_node >= 0 {
+        if j_kind(a, term_node) != J_ARR { return Err("SMIR terminal field must be an array") }
+        for i in 0..j_len(a, term_node) {
+            let tn = j_at(a, term_node, i)
+            if j_kind(a, tn) != J_STR { return Err("SMIR terminal entry must be a string") }
+            let tlabel = j_str(a, tn)
+            if !smir_has_str(states.as_slice(), tlabel) {
+                return Err("SMIR terminal state `" + tlabel + "` is not in states")
+            }
+            if !smir_has_str(terminals.as_slice(), tlabel) {
+                terminals.push(tlabel)
+            }
+        }
+    }
+
+    let trans_node = j_get(a, m, "transitions")
+    if j_kind(a, trans_node) != J_ARR ||
+       (j_len(a, trans_node) == 0 && !smir_has_str(terminals.as_slice(), initial)) {
+        return Err("SMIR machine `" + struct_name + "` must declare at least one transition")
+    }
+
+    // Mirror compiler E0294 structural invariants on external SMIR documents.
+    if smir_has_str(terminals.as_slice(), initial) && j_len(a, trans_node) > 0 {
+        return Err("initial state `" + initial + "` in SMIR `" + struct_name +
+            "` cannot be terminal when transitions exist")
+    }
+    for i in 0..j_len(a, trans_node) {
+        let tr = j_at(a, trans_node, i)
+        if j_kind(a, tr) != J_OBJ { return Err("SMIR transition must be an object") }
+        let from_s = j_get_str(a, tr, "from")
+        let to_s = j_get_str(a, tr, "to")
+        if !smir_has_str(states.as_slice(), from_s) || !smir_has_str(states.as_slice(), to_s) {
+            return Err("SMIR transition references unknown state `" + from_s + " -> " + to_s + "`")
+        }
+        if smir_has_str(terminals.as_slice(), from_s) {
+            return Err("terminal state `" + from_s + "` in SMIR `" + struct_name +
+                "` cannot declare outgoing transition to `" + to_s + "`")
+        }
+    }
+
+    let m_src = j_get(a, m, "source")
+    let m_line = if j_kind(a, m_src) == J_OBJ && j_get_int(a, m_src, "line") >= 1 { j_get_int(a, m_src, "line") } else { 0 }
+    let m_col = if j_kind(a, m_src) == J_OBJ && j_get_int(a, m_src, "col") >= 1 { j_get_int(a, m_src, "col") } else { 0 }
+    let m_file = if j_kind(a, m_src) == J_OBJ && j_get_str(a, m_src, "file") != "" {
+        j_get_str(a, m_src, "file")
+    } else {
+        fallback_file + ""
+    }
+
+    let mut b = JsonBuilder.new()
+    b.begin_object()
+    b.field_str("schema", "kova.system.v1")
+    b.field_str("name", struct_name)
+
+    b.begin_field_object("variables")
+    b.begin_field_array(field_name)
+    for i in 0..states.len() {
+        b.elem_str(states.as_slice()[i] + "")
+    }
+    b.end_array()
+    b.end_object()
+
+    b.begin_field_object("init")
+    b.field_str(field_name, initial)
+    b.end_object()
+
+    let mut seen_actions = Vec[String].new()
+    b.begin_field_array("actions")
+    for i in 0..j_len(a, trans_node) {
+        let tr = j_at(a, trans_node, i)
+        let from_s = j_get_str(a, tr, "from")
+        let to_s = j_get_str(a, tr, "to")
+        let act_name = "Step_" + from_s + "_to_" + to_s
+        if smir_has_str(seen_actions.as_slice(), act_name) {
+            return Err("duplicate SMIR transition `" + from_s + " -> " + to_s + "`")
+        }
+        seen_actions.push(act_name + "")
+        b.begin_object()
+        b.field_str("name", act_name)
+        b.begin_field_object("guard")
+        b.field_str(field_name, from_s)
+        b.end_object()
+        b.begin_field_object("set")
+        b.field_str(field_name, to_s)
+        b.end_object()
+        smir_emit_source(mut b, a, tr, m_file, m_line, m_col)
+        b.end_object()
+    }
+    // Keep deadlock checking enabled and add explicit self-loop stuttering
+    // actions exclusively for declared terminal states, so nonterminal states
+    // with no outgoing transition are still caught as real deadlocks.
+    for i in 0..terminals.len() {
+        let term_s = terminals.as_slice()[i] + ""
+        let done_name = "Done_" + term_s
+        if smir_has_str(seen_actions.as_slice(), done_name) {
+            return Err("duplicate SMIR action `" + done_name + "`")
+        }
+        seen_actions.push(done_name + "")
+        b.begin_object()
+        b.field_str("name", done_name)
+        b.begin_field_object("guard")
+        b.field_str(field_name, term_s)
+        b.end_object()
+        b.begin_field_object("set")
+        b.field_str(field_name, term_s)
+        b.end_object()
+        smir_emit_source(mut b, a, m, m_file, m_line, m_col)
+        b.end_object()
+    }
+    b.end_array()
+
+    b.field_bool("deadlock", true)
+
+    b.begin_field_array("invariants")
+    b.begin_object()
+    b.field_str("name", "ValidState")
+    b.begin_field_object("predicate")
+    b.begin_field_array("any")
+    for i in 0..states.len() {
+        b.begin_object()
+        b.field_str(field_name, states.as_slice()[i] + "")
+        b.end_object()
+    }
+    b.end_array()
+    b.end_object()
+    smir_emit_source(mut b, a, m, m_file, m_line, m_col)
+    b.end_object()
+    b.end_array()
+
+    if terminals.len() > 0 {
+        b.begin_field_array("cover")
+        for i in 0..terminals.len() {
+            let term_s = terminals.as_slice()[i] + ""
+            b.begin_object()
+            b.field_str("name", "Reach_" + term_s)
+            b.begin_field_object("predicate")
+            b.field_str(field_name, term_s)
+            b.end_object()
+            smir_emit_source(mut b, a, m, m_file, m_line, m_col)
+            b.end_object()
+        }
+        b.end_array()
+    }
+
+    b.end_object()
+    return Ok(b.finish() + "\n")
+}
