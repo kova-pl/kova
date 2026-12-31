@@ -10,6 +10,9 @@
 #ifdef KOVA_RT_TEST_HOOKS
 #include <pthread.h>
 
+extern uint64_t kova_sl_pressure_depth(void*, uint64_t*, uint64_t*);
+extern uint64_t kova_sl_pressure_frames(void*);
+
 static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 static rt053_hook_t stop;
@@ -124,6 +127,11 @@ static void exercise(int op, rt053_hook_t point, unsigned leases, bool delay) {
     }
     CHECK(kova_tc_phase(kova_sl_tc_load(owner)) == (early ? KOVA_TC_ARMING : KOVA_TC_PARKED));
     CHECK(atomic_load(&((keel_sl_task_layout_t*)owner)->run.state) == (early ? 2 : 0));
+    void* raw = (void*)(uintptr_t)((keel_sl_task_layout_t*)owner)->sched;
+    uint64_t held, registered;
+    CHECK(kova_sl_pressure_depth(raw, &held, &registered) == !early);
+    CHECK(!held && registered == 1);
+    if (!immediate) CHECK(kova_sl_pressure_frames(raw) == ((sizeof(p) + 15u) & ~15u));
     int64_t val = 0;
     CHECK(kova_chan1_try_op(p.channel, !op, false, 42, &val) == 1);
     if (op) CHECK(val == 17);
@@ -137,14 +145,19 @@ static void exercise(int op, rt053_hook_t point, unsigned leases, bool delay) {
     while (leases) {
         CHECK(kova_tc_phase(kova_sl_tc_load(owner)) == KOVA_TC_READY_HELD);
         CHECK(published == 1 && !p.results);
+        CHECK(!kova_sl_pressure_depth(raw, &held, &registered) && held == 1 && !registered);
         CHECK(kova_sl_tc_cancel_lease_release(owner, generation) == (--leases == 0));
         if (!leases) {
-            void* raw = (void*)(uintptr_t)((keel_sl_task_layout_t*)owner)->sched;
             kova_sl_publish_claimed(raw, owner, generation, KOVA_READY_NOTIFY);
         }
     }
     CHECK(keel_sl_sched_wait_idle(sched, 0) == 1);
 
+    CHECK(!kova_sl_pressure_depth(raw, &held, &registered) && !held && !registered);
+    CHECK(!kova_sl_pressure_frames(raw));
+    keel_sl_sched_layout_t* layout = raw;
+    CHECK(!atomic_load(&layout->active) && !atomic_load(&layout->cleanup_count));
+    CHECK(!atomic_load(&layout->ready_count));
     CHECK(generation && published == (immediate ? 1 : 2) && p.results == 1 && p.status == 1);
     if (!op) CHECK(p.value == 42);
     if (op == 2) kova_chan1_finish_permit(p.channel, false, 0);

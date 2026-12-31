@@ -104,9 +104,16 @@ typedef struct sl_live_task_shard {
 } sl_live_task_shard_t;
 _Static_assert(_Alignof(sl_live_task_shard_t) == 64, "live task shard alignment");
 
+typedef struct {
+    kova_frame_counters_t frames;
+    kova_park_stripe_t stripes[64];
+} sl_pressure_t;
+
 struct kova_task_slot {
     kova_task_sched_sidecar_t hot;
     kova_task_slot_meta_t meta;
+    sl_pressure_t* pressure;
+    uint64_t frame_bytes;
     kova_task_slot_t* next;
     void* task;
 };
@@ -127,6 +134,7 @@ typedef struct {
     sl_live_task_shard_t* live_shards;
     size_t live_shard_count;
     keel_lightlock_t slot_gate;
+    sl_pressure_t* pressure;
     sl_slot_page_t* pages;
     uint32_t page_count;
     kova_task_slot_t* free_slots;
@@ -1673,6 +1681,90 @@ static void sl_live_shards_destroy(sl_sched_platform_t* sp) {
     sp->live_shard_count = 0u;
 }
 
+static bool sl_pressure_init(sl_sched_platform_t* sp) {
+    sl_pressure_t* pressure = keel_task_aligned_alloc(sizeof(*pressure));
+    if (!pressure) return false;
+    memset(pressure, 0, sizeof(*pressure));
+    for (unsigned i = 0; i < 64; ++i) {
+        if (!keel_lightlock_init(&pressure->stripes[i].gate)) {
+            while (i) keel_lightlock_destroy(&pressure->stripes[--i].gate);
+            keel_task_aligned_free(pressure);
+            return false;
+        }
+    }
+    sp->pressure = pressure;
+    return true;
+}
+
+static kova_park_stripe_t* sl_stripe(sl_task_platform_t* p) {
+    kova_task_slot_t* slot = p->sched_slot;
+    return slot ? &slot->pressure->stripes[slot->meta.slot_index & 63u] : NULL;
+}
+
+void kova_sl_registration(void* task, bool enter) {
+    kova_park_stripe_t* stripe = sl_stripe(((sl_task_view_t*)task)->platform);
+    if (!stripe) return;
+    keel_lightlock_lock(&stripe->gate);
+    if (enter) ++stripe->registered;
+    else if (stripe->registered) --stripe->registered;
+    else keel_rt_fatal_trap("registration underflow");
+    keel_lightlock_unlock(&stripe->gate);
+}
+
+/* Legacy transitions are serialized by S_GATE. */
+void kova_sl_legacy_idle(void* task, bool enter) {
+    kova_park_stripe_t* stripe = sl_stripe(((sl_task_view_t*)task)->platform);
+    if (!stripe) return;
+    keel_lightlock_lock(&stripe->gate);
+    if (enter) ++stripe->parked;
+    else if (stripe->parked) --stripe->parked;
+    else keel_rt_fatal_trap("legacy park underflow");
+    keel_lightlock_unlock(&stripe->gate);
+}
+
+uint64_t kova_sl_pressure_depth(void* sched, uint64_t* held, uint64_t* registered) {
+    sl_pressure_t* pressure = sl_sched_platform_from_view(sched)->pressure;
+    uint64_t parked = 0, h = 0, r = 0;
+    for (unsigned i = 0; i < 64; ++i) keel_lightlock_lock(&pressure->stripes[i].gate);
+    for (unsigned i = 0; i < 64; ++i) {
+        parked += pressure->stripes[i].parked;
+        h += pressure->stripes[i].ready_held;
+        r += pressure->stripes[i].registered;
+    }
+    for (unsigned i = 64; i; --i) keel_lightlock_unlock(&pressure->stripes[i-1].gate);
+    if (held) *held = h;
+    if (registered) *registered = r;
+    return parked;
+}
+
+uint64_t kova_sl_pressure_frames(void* sched) {
+    sl_pressure_t* pressure = sl_sched_platform_from_view(sched)->pressure;
+    return atomic_load_explicit(&pressure->frames.frame_live, memory_order_acquire);
+}
+
+/* The poll owner alone can inspect the linked frames. Publish logical
+ * occupancy at handoff, never traverse a running task from the reader. */
+static void sl_frame_snapshot(sl_task_platform_t* p, bool retire) {
+    kova_task_slot_t* slot = p->sched_slot;
+    if (!slot) return;
+    uint64_t bytes = 0;
+    if (!retire && p->ctx.is_m23_frame) {
+        for (keel_async_frame_hdr_t* h = p->ctx.frame_head; h; h = h->parent) {
+            void* base = (char*)h - offsetof(keel_coro_frame_hdr_t, async_hdr);
+            if (base != (void*)&p->ctx.wait_op)
+                bytes += ((uint64_t)h->frame_size + 15u) & ~UINT64_C(15);
+        }
+    }
+    if (bytes == slot->frame_bytes) return;
+    kova_frame_counters_t* frames = &slot->pressure->frames;
+    uint64_t delta = bytes - slot->frame_bytes;
+    slot->frame_bytes = bytes;
+    uint64_t live = atomic_fetch_add_explicit(&frames->frame_live, delta, memory_order_release) + delta;
+    uint64_t peak = atomic_load_explicit(&frames->frame_peak, memory_order_relaxed);
+    while (live > peak && !atomic_compare_exchange_weak_explicit(
+        &frames->frame_peak, &peak, live, memory_order_relaxed, memory_order_relaxed)) {}
+}
+
 void* kova_sl_sched_alloc(size_t bytes, size_t workers) {
     const size_t offset = (bytes + _Alignof(sl_sched_platform_t) - 1) &
                           ~(size_t)(_Alignof(sl_sched_platform_t) - 1);
@@ -1708,7 +1800,9 @@ void* kova_sl_sched_alloc(size_t bytes, size_t workers) {
         free(view);
         return NULL;
     }
-    if (!keel_lightlock_init(&platform->slot_gate)) {
+    bool slots_ready = keel_lightlock_init(&platform->slot_gate);
+    if (!slots_ready || !sl_pressure_init(platform)) {
+        if (slots_ready) keel_lightlock_destroy(&platform->slot_gate);
         sl_live_shards_destroy(platform);
         sl_tw_pools_destroy(platform->tw_pools, platform->tw_pool_count);
         sl_task_slab_pool_destroy(platform->slab_pool);
@@ -1764,6 +1858,7 @@ static kova_task_slot_t* sl_slot_take(sl_sched_platform_t* sp) {
     keel_lightlock_unlock(&sp->slot_gate);
     if (slot) {
         uint64_t gen = slot->hot.slot_generation + 1;
+        slot->pressure = sp->pressure;
         slot->hot = (kova_task_sched_sidecar_t){.slot_generation = gen,
             .home_worker = KOVA_WORKER_INVALID, .last_worker = KOVA_WORKER_INVALID};
         atomic_init(&slot->meta.incarnation, gen);
@@ -1789,6 +1884,8 @@ void kova_sl_sched_free(void* sched) {
     if (!sched) return;
     sl_sched_platform_t* platform = sl_sched_platform_from_view(sched);
     sl_reclaim_slots(platform, SIZE_MAX);
+    for (unsigned i = 0; i < 64; ++i) keel_lightlock_destroy(&platform->pressure->stripes[i].gate);
+    keel_task_aligned_free(platform->pressure);
     while (platform->pages) {
         sl_slot_page_t* page = platform->pages;
         platform->pages = page->next;
@@ -2043,6 +2140,7 @@ static void sl_recycle_final(sl_task_view_t* view) {
 
 void kova_sl_task_recycle(sl_task_view_t* view) {
     if (!view) return;
+    sl_frame_snapshot(view->platform, true);
     kova_task_slot_t* slot = view->platform->sched_slot;
     if (!slot || atomic_fetch_sub_explicit(&slot->meta.refs, 1, memory_order_acq_rel) == 1)
         sl_recycle_final(view);
@@ -2141,6 +2239,7 @@ void kova_sl_bind_ctx(sl_task_view_t* view) {
 }
 
 void kova_sl_unbind_ctx(sl_task_view_t* view) {
+    sl_frame_snapshot(view->platform, false);
     uint8_t* bp = g_sl_inline_budget_ptr;
     if (bp) *bp = ((keel_sl_task_layout_t*)view)->run.budget;
     sl_task_platform_t* platform = view->platform;
@@ -3600,6 +3699,32 @@ int32_t kova_sl_tc_abort_arm(void* task, uint64_t expected_gen) {
     }
 }
 
+/* Save the stripe before relinquishing ownership. No task access may
+ * follow a successful CAS that lets a producer publish the task. */
+static bool sl_depth_cas(sl_task_platform_t* p, uint64_t* cur, uint64_t next) {
+    uint32_t from = kova_tc_phase(*cur), to = kova_tc_phase(next);
+    bool commit = from == KOVA_TC_ARMING && to == KOVA_TC_PARKED;
+    if (from == to || (from != KOVA_TC_PARKED && from != KOVA_TC_READY_HELD &&
+                       to != KOVA_TC_PARKED && to != KOVA_TC_READY_HELD))
+        return tc_cas(&p->ctrl, cur, next);
+    kova_park_stripe_t* stripe = sl_stripe(p);
+    if (stripe) keel_lightlock_lock(&stripe->gate);
+    bool won = commit
+        ? atomic_compare_exchange_weak_explicit(&p->ctrl, cur, next,
+                                                memory_order_seq_cst, memory_order_acquire)
+        : tc_cas(&p->ctrl, cur, next);
+    if (stripe) {
+        if (won) {
+            if (from == KOVA_TC_PARKED) --stripe->parked;
+            if (from == KOVA_TC_READY_HELD) --stripe->ready_held;
+            if (to == KOVA_TC_PARKED) ++stripe->parked;
+            if (to == KOVA_TC_READY_HELD) ++stripe->ready_held;
+        }
+        keel_lightlock_unlock(&stripe->gate);
+    }
+    return won;
+}
+
 int32_t kova_sl_tc_commit_park(void* task, uint64_t expected_gen) {
     sl_task_platform_t* p = sl_plat(task);
     if (!p) return KOVA_TC_PARK_FALLBACK;
@@ -3614,9 +3739,7 @@ int32_t kova_sl_tc_commit_park(void* task, uint64_t expected_gen) {
         uint64_t gen = kova_tc_gen(cur);
         if (phase == KOVA_TC_ARMING) {
             uint64_t desired = kova_tc_pack(KOVA_TC_PARKED, creq, inflight, gen);
-            if (atomic_compare_exchange_weak_explicit(&p->ctrl, &cur, desired,
-                                                      memory_order_seq_cst,
-                                                      memory_order_acquire)) {
+            if (sl_depth_cas(p, &cur, desired)) {
                 W2_INC(g_w2_tc_park_atomic);
                 return KOVA_TC_PARK_PARKED;
             }
@@ -3625,7 +3748,7 @@ int32_t kova_sl_tc_commit_park(void* task, uint64_t expected_gen) {
         if (phase == KOVA_TC_EARLY_NOTIFIED) {
             uint32_t next_phase = (inflight == 0u) ? KOVA_TC_SCHEDULED : KOVA_TC_READY_HELD;
             uint64_t desired = kova_tc_pack(next_phase, creq, inflight, gen);
-            if (tc_cas(&p->ctrl, &cur, desired)) {
+            if (sl_depth_cas(p, &cur, desired)) {
                 W2_INC(g_w2_tc_park_atomic);
                 if (next_phase == KOVA_TC_READY_HELD) {
                     W2_INC(g_w2_tc_ready_held);
@@ -3652,7 +3775,7 @@ int32_t kova_sl_tc_yield_to_scheduled(void* task) {
         uint32_t next_phase = (inflight == 0u) ? KOVA_TC_SCHEDULED : KOVA_TC_READY_HELD;
         uint64_t desired = kova_tc_pack(next_phase, kova_tc_cancel_req(cur),
                                         inflight, kova_tc_gen(cur));
-        if (tc_cas(&p->ctrl, &cur, desired)) {
+        if (sl_depth_cas(p, &cur, desired)) {
             if (next_phase == KOVA_TC_READY_HELD) {
                 W2_INC(g_w2_tc_ready_held);
                 return KOVA_TC_PARK_HELD;
@@ -3677,7 +3800,7 @@ int32_t kova_sl_tc_wake_gen(void* task, uint64_t gen) {
         uint64_t cur_gen = kova_tc_gen(cur);
         if (phase == KOVA_TC_ARMING) {
             uint64_t desired = kova_tc_pack(KOVA_TC_EARLY_NOTIFIED, creq, inflight, cur_gen);
-            if (tc_cas(&p->ctrl, &cur, desired)) {
+            if (sl_depth_cas(p, &cur, desired)) {
                 W2_INC(g_w2_tc_wake_atomic);
                 W2_INC(g_w2_tc_early_notified);
                 return KOVA_TC_WAKE_EARLY;
@@ -3687,7 +3810,7 @@ int32_t kova_sl_tc_wake_gen(void* task, uint64_t gen) {
         if (phase == KOVA_TC_PARKED) {
             uint32_t next_phase = (inflight == 0u) ? KOVA_TC_SCHEDULED : KOVA_TC_READY_HELD;
             uint64_t desired = kova_tc_pack(next_phase, creq, inflight, cur_gen);
-            if (tc_cas(&p->ctrl, &cur, desired)) {
+            if (sl_depth_cas(p, &cur, desired)) {
                 W2_INC(g_w2_tc_wake_atomic);
                 if (next_phase == KOVA_TC_READY_HELD) {
                     W2_INC(g_w2_tc_ready_held);
@@ -3716,7 +3839,7 @@ int32_t kova_sl_tc_cancel_request(void* task, bool* out_got_lease, uint64_t* out
             if (inflight >= KOVA_TC_INFLIGHT_MAX) {
                 if (!creq) {
                     uint64_t desired = cur | KOVA_TC_CANCEL_REQ;
-                    if (!tc_cas(&p->ctrl, &cur, desired)) {
+                    if (!sl_depth_cas(p, &cur, desired)) {
                         continue;
                     }
                 }
@@ -3725,7 +3848,7 @@ int32_t kova_sl_tc_cancel_request(void* task, bool* out_got_lease, uint64_t* out
                 return KOVA_TC_CANCEL_OVERFLOW;
             }
             uint64_t desired = kova_tc_pack(phase, true, inflight + 1u, gen);
-            if (tc_cas(&p->ctrl, &cur, desired)) {
+            if (sl_depth_cas(p, &cur, desired)) {
                 RT053_HOOK(RT053_H_CANCEL_LEASE, task, gen);
                 W2_INC(g_w2_tc_cancel_leases);
                 if (out_got_lease) *out_got_lease = true;
@@ -3739,7 +3862,7 @@ int32_t kova_sl_tc_cancel_request(void* task, bool* out_got_lease, uint64_t* out
             return KOVA_TC_CANCEL_ALREADY;
         }
         uint64_t desired = cur | KOVA_TC_CANCEL_REQ;
-        if (tc_cas(&p->ctrl, &cur, desired)) {
+        if (sl_depth_cas(p, &cur, desired)) {
             if (out_gen) *out_gen = gen;
             return KOVA_TC_CANCEL_FLAGGED;
         }
@@ -3762,7 +3885,7 @@ bool kova_sl_tc_cancel_lease_release(void* task, uint64_t expected_gen) {
         uint32_t next_phase = publish ? KOVA_TC_SCHEDULED : phase;
         uint64_t desired = kova_tc_pack(next_phase, kova_tc_cancel_req(cur),
                                         next_inflight, kova_tc_gen(cur));
-        if (tc_cas(&p->ctrl, &cur, desired)) {
+        if (sl_depth_cas(p, &cur, desired)) {
             return publish;
         }
     }
@@ -3777,7 +3900,7 @@ bool kova_sl_tc_begin_complete(void* task) {
         if (phase == KOVA_TC_COMPLETING || phase == KOVA_TC_DONE) return false;
         uint64_t desired = kova_tc_pack(KOVA_TC_COMPLETING, kova_tc_cancel_req(cur),
                                         kova_tc_inflight(cur), kova_tc_gen(cur));
-        if (tc_cas(&p->ctrl, &cur, desired)) {
+        if (sl_depth_cas(p, &cur, desired)) {
             return true;
         }
     }

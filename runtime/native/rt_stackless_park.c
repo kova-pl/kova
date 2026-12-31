@@ -1097,6 +1097,8 @@ void kova_chan1_destroy(void* ch) {
     free(c);
 }
 
+extern void kova_sl_registration(void* task, bool enter);
+
 static inline void ch1_q_push(kova_chan1_node_t** head, kova_chan1_node_t** tail, kova_chan1_node_t* n) {
     n->prev = *tail;
     n->next = NULL;
@@ -1104,6 +1106,7 @@ static inline void ch1_q_push(kova_chan1_node_t** head, kova_chan1_node_t** tail
     else *head = n;
     *tail = n;
     n->linked = 1u;
+    if (n->kind == KOVA_CH1_NODE_COMPACT) kova_sl_registration(n->task_view, true);
 }
 
 static inline void ch1_q_unlink(kova_chan1_node_t** head, kova_chan1_node_t** tail, kova_chan1_node_t* n) {
@@ -1115,6 +1118,7 @@ static inline void ch1_q_unlink(kova_chan1_node_t** head, kova_chan1_node_t** ta
     n->prev = NULL;
     n->next = NULL;
     n->linked = 0u;
+    if (n->kind == KOVA_CH1_NODE_COMPACT) kova_sl_registration(n->task_view, false);
 }
 
 /* Copy everything needed by the producer before publishing outcome.
