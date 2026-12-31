@@ -900,12 +900,15 @@ fn collect_witness(solver: String, smt2: String, params: DomainVec[SmtParamInfo]
             bits: 64, signed: false, is_bool: false, kind: "trace", file: "", line: 0, col: 0 })
     }
     if inputs.len() == 0 { return }
-    let Some(pos) = find_byte_offset(smt2, "(check-sat)", 0) else { return }
+    let mut edits = ScriptEdits {}
+    let (mode, _) = scan_script(smt2, 0, mut edits)
+    if mode == "reject" { return }
+    let pos = edits.check_offset
     let prefix = byte_slice(smt2, 0, pos) + definitions
     let mut evidence = WitnessEvidence { original: DomainVec[CounterexampleBinding].new() }
     let mut score = ModelScore { tuple: DomainVec[u64].new() }
     defer score.tuple.drop()
-    evidence.status = read_model(solver, prefix + byte_slice(smt2, pos, byte_len(smt2)), inputs,
+    evidence.status = read_model(solver, prefix + "(check-sat)\n", inputs,
         extraction, evidence.original, mut score)
     evidence.extraction_ms = extraction.elapsed_ms()
     if evidence.status == "available" {
@@ -928,6 +931,7 @@ struct ScriptEdits {
     prefix: String = "",
     cursor: i64 = 0,
     has_limit: bool = false,
+    check_offset: i64 = -1,
 }
 
 pub fn classify_script(script: String) -> (String, String) {
@@ -1051,6 +1055,7 @@ fn scan_script(smt2: String, limit: i64, mut edits: ScriptEdits) -> (String, Str
         if c != 40 {
             return ("reject", "unexpected token outside command")
         }
+        let command_start = i
         let mut value_start: i64 = 0
         let mut nested = false
         let mut depth: i64 = 0
@@ -1183,6 +1188,7 @@ fn scan_script(smt2: String, limit: i64, mut edits: ScriptEdits) -> (String, Str
         }
         if top_head == "check-sat" {
             if nested || top_tok_count != 1 { return ("reject", "malformed check-sat") }
+            edits.check_offset = command_start
             check_sat_count += 1
         }
         if top_head == "set-option" {
