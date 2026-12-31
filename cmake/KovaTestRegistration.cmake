@@ -883,6 +883,22 @@ foreach(_suite IN ITEMS
 endforeach()
 kova_add_verify_suite(fv_sync_bmc "${Python3_EXECUTABLE}" -B -m unittest discover
     -s tests/verify/fv_sync_bmc -t tests/verify)
+# Keep test names available to the suite label lists even without a solver.
+find_program(KOVA_Z3_EXE z3)
+execute_process(COMMAND "${Python3_EXECUTABLE}" -B -c "import z3"
+    RESULT_VARIABLE _kova_z3_import ERROR_QUIET)
+if(NOT _kova_z3_import EQUAL 0)
+    set_tests_properties(kova_verify_fv_borrow_pattern kova_verify_fv_pir_cleanup
+        kova_verify_fv_tv_backend kova_verify_fv_sync_bmc PROPERTIES DISABLED TRUE)
+endif()
+# The Linux and Windows Actions runners install the CLI after restoring CTest.
+if(NOT KOVA_Z3_EXE AND NOT (DEFINED ENV{GITHUB_ACTIONS} AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")))
+    set(_kova_missing_z3_cli TRUE)
+    set_tests_properties(kova_verify_fv_std_codecs PROPERTIES DISABLED TRUE)
+    if(WIN32)
+        set_tests_properties(kova_verify_p0_eval_once PROPERTIES DISABLED TRUE)
+    endif()
+endif()
 if(UNIX)
     kova_add_verify_suite(vt_runtime "${Python3_EXECUTABLE}" -B
         tests/verify/vt_runtime/run.py "${CMAKE_CURRENT_BINARY_DIR}")
@@ -1280,6 +1296,9 @@ foreach(_bmc_ticket IN ITEMS 1924 1927 1928 1929 1930 1931 1932 1933 1934 1935 1
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_native_test_runtime_env}"
         TIMEOUT 300)
+    if(_kova_missing_z3_cli AND _bmc_ticket MATCHES "^(1929|193[023456])$")
+        set_tests_properties(kova_kov${_bmc_ticket}_bmc PROPERTIES DISABLED TRUE)
+    endif()
 endforeach()
 add_test(NAME kova_kov2110_closure_views
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_kov2110_closure_views.py")

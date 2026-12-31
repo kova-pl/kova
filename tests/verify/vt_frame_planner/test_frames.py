@@ -163,6 +163,7 @@ class LayoutTests(unittest.TestCase):
         self.assertLess(timings["total_wall_us"] - start, 1_000_000)
 
 
+@unittest.skipIf(sys.platform == "win32", "drive.c links the POSIX shared runtime with rpath")
 class CleanupTests(unittest.TestCase):
     def check_drops(self, source, entry, initialized, early_drops, result):
         """Compare snapshots immediately before and after each cancellation."""
