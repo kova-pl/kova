@@ -730,6 +730,34 @@ class SivTraitCoherenceCliTests(unittest.TestCase):
             self.assertEqual(doc["summary"]["root_namespace"], "main_ns")
             self.assertEqual(doc["summary"]["impls"][0]["canonical_key"][0], oracle.package_symbol("multi_pkg", "lib_ns.LibTr"))
 
+    def test_source_e0721_preserves_non_src_package_relative_dir(self):
+        # [R6 P1] Overlapping impls in `<pkg>/dir1/a.kova` and `<pkg>/dir1/b.kova` must
+        # report `dir1/a.kova` and `dir1/b.kova` relative to the manifest root (NOT bare basenames).
+        with tempfile.TemporaryDirectory(prefix="siv-rel-dir1-") as tmp:
+            root = Path(tmp)
+            (root / "dir1").mkdir(parents=True)
+            (root / "mod.kova").write_text(
+                'Mod { name: "rel_pkg", version: "1.0.0", paths: ["dir1"] }\n',
+                encoding="utf-8",
+            )
+            (root / "dir1/a.kova").write_text(
+                "package rel_ns\n"
+                "pub trait Tr { fn f(self) -> i64 }\n"
+                "pub struct T { pub x: i64 }\n"
+                "impl Tr for T { fn f(self) -> i64 { return 1 } }\n",
+                encoding="utf-8",
+            )
+            (root / "dir1/b.kova").write_text(
+                "package rel_ns\n"
+                "impl Tr for T { fn f(self) -> i64 { return 2 } }\n",
+                encoding="utf-8",
+            )
+            res = self.run_kova("check", str(root / "dir1/a.kova"), cwd=root)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("E0721", res.stderr)
+            self.assertIn("dir1/a.kova:4:1", res.stderr, res.stderr)
+            self.assertIn("dir1/b.kova:2:1", res.stderr, res.stderr)
+
     def test_json_check_reports_bmeta_missing_package_id_e0891(self):
         # [R4 P1 #6] Coherence-enabled header missing `summary.package_id` must emit
         # structured JSON diagnostics containing `E0891` and the artifact path.

@@ -3667,13 +3667,10 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
     // Emit all source trait-impl overlap conflicts in deterministic canonical origin order.
     let mut head_file_names = DomainMap[i64, String].with_capacity(asts.len() + 1)
     defer head_file_names.destroy()
-    // Normalize paths relative to the package root (stripping longest common dir across
-    // source files or falling back to `src/...`), and strip `ki_<64-hex>.` BEFORE sorting.
+    // Normalize each file path against its actual package root (walking upward to
+    // the nearest `mod.kova`, or falling back to `src/...` / basename when no manifest exists),
+    // never against the common ancestor of whichever ASTs happen to be loaded.
     let mut afi: i64 = 0
-    let mut raw_paths = DomainVec[String].with_capacity(asts.len() + 1)
-    defer raw_paths.destroy()
-    let mut common_root = ""
-    let mut have_common = false
     while afi < asts.len() {
         let a_ar = asts.index_get(afi)
         let raw_path = if afi < streams.len() && !str_eq(streams.index_get(afi).file, "") {
@@ -3690,55 +3687,40 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
             norm_p = norm_p + if ch == 92 { "/" } else { str_slice(raw_path, pi, pi + 1) }
             pi += 1
         }
-        raw_paths.push(norm_p)
-        // Compute parent dir of norm_p for common-root stripping across non-`src` layouts.
-        let mut last_slash: i64 = -1
-        let mut sl: i64 = 0
-        while sl < str_len(norm_p) {
-            if str_at(norm_p, sl) == 47 { last_slash = sl }
-            sl += 1
-        }
-        if last_slash > 0 {
-            let dir_p = str_slice(norm_p, 0, last_slash)
-            if !have_common {
-                common_root = dir_p
-                have_common = true
-            } else {
-                let lim = if str_len(common_root) < str_len(dir_p) { str_len(common_root) } else { str_len(dir_p) }
-                let mut ci: i64 = 0
-                let mut cut: i64 = 0
-                while ci < lim && str_at(common_root, ci) == str_at(dir_p, ci) {
-                    if str_at(common_root, ci) == 47 { cut = ci }
-                    ci += 1
-                }
-                if ci == str_len(common_root) && (ci == str_len(dir_p) || str_at(dir_p, ci) == 47) {
-                    cut = ci
-                }
-                common_root = if cut > 0 { str_slice(common_root, 0, cut) } else { "" }
-            }
-        }
-        afi += 1
-    }
-    afi = 0
-    while afi < asts.len() {
-        let a_ar = asts.index_get(afi)
-        let norm_p = raw_paths.index_get(afi)
         let nlen = str_len(norm_p)
         let mut rel_p = a_ar.source_name
-        if have_common && common_root != "" && nlen > str_len(common_root) + 1 &&
-           str_starts_with(norm_p, common_root + "/") {
-            rel_p = str_slice(norm_p, str_len(common_root) + 1, nlen)
-        }
-        // Also prefer `src/...` when files live under a `src/` root and common_root climbed above it.
-        let mut si_p: i64 = 0
-        while si_p + 5 <= nlen {
-            if str_slice(norm_p, si_p, si_p + 5) == "/src/" {
-                rel_p = str_slice(norm_p, si_p + 1, nlen)
+        let mut pkg_root = ""
+        let mut walk = norm_p
+        let mut depth: i64 = 0
+        while depth < 16 {
+            let mut last_slash: i64 = -1
+            let mut sl: i64 = 0
+            while sl < str_len(walk) {
+                if str_at(walk, sl) == 47 { last_slash = sl }
+                sl += 1
             }
-            si_p += 1
+            if last_slash <= 0 { break }
+            let dir_p = str_slice(walk, 0, last_slash)
+            if unsafe { keel_file_exists(dir_p + "/mod.kova") } != 0 {
+                pkg_root = dir_p
+                break
+            }
+            walk = dir_p
+            depth += 1
         }
-        if str_starts_with(norm_p, "src/") {
-            rel_p = norm_p
+        if pkg_root != "" && nlen > str_len(pkg_root) + 1 && str_starts_with(norm_p, pkg_root + "/") {
+            rel_p = str_slice(norm_p, str_len(pkg_root) + 1, nlen)
+        } else {
+            let mut si_p: i64 = 0
+            while si_p + 5 <= nlen {
+                if str_slice(norm_p, si_p, si_p + 5) == "/src/" {
+                    rel_p = str_slice(norm_p, si_p + 1, nlen)
+                }
+                si_p += 1
+            }
+            if str_starts_with(norm_p, "src/") {
+                rel_p = norm_p
+            }
         }
         let _ = head_file_names.insert(hir_i64(builtin.to[u32](a_ar.file_id)), rel_p)
         afi += 1
