@@ -12,6 +12,9 @@ extern void *kova_parking_new(void);
 extern void kova_rg_task_depths(kova_resource_group_t *,
                                 kova_resource_group_snapshot_t *, uint64_t *,
                                 uint64_t *);
+bool kova_rg_matches_scheduler(kova_resource_group_t *g, void *scheduler) {
+  return g->shared->scheduler == scheduler;
+}
 void *kova_rg_parking(kova_resource_group_t *g) {
   while (g->parent)
     g = g->parent;

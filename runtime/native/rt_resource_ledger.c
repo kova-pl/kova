@@ -401,7 +401,7 @@ reject:
   return false;
 }
 extern uint64_t keel_monotonic_now_ns(void);
-extern kova_resource_group_t *kova_rg_current(void);
+extern int32_t kova_rg_current_checked(kova_resource_group_t **);
 
 // One second of burst. Carry fractional tokens across calls so frequent
 // unsuccessful probes cannot postpone the next refill indefinitely.
@@ -516,7 +516,9 @@ void *kova_ring_alloc(size_t bytes, size_t logical) {
   if (bytes > SIZE_MAX - sizeof(void *))
     return NULL;
   bytes += sizeof(void *);
-  kova_resource_group_t *g = kova_rg_current();
+  kova_resource_group_t *g;
+  if (kova_rg_current_checked(&g))
+    return NULL;
   kova_resource_request_t r = {.amount = {[KOVA_RES_CHANNEL_STORAGE] = logical},
                                .physical_bytes = bytes};
   kova_resource_txn_t *t = g ? kova_txn_new(g, &r) : NULL;
@@ -561,7 +563,9 @@ static keel_lightlock_t compact_gate = KEEL_LIGHTLOCK_INIT;
 extern void *kova_chan1_create(bool);
 extern void kova_chan1_destroy(void *);
 void *kova_owned_chan1_create(bool permits) {
-  kova_resource_group_t *g = kova_rg_current();
+  kova_resource_group_t *g;
+  if (kova_rg_current_checked(&g))
+    return NULL;
   if (!g)
     return kova_chan1_create(permits);
   compact_owner_t *o = malloc(sizeof(*o));

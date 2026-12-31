@@ -31,7 +31,10 @@ typedef struct binding {
     void *slot;
     void **word;
     kova_task_sched_sidecar_t *hot;
-    kova_resource_txn_t *task;
+    kova_resource_group_t *owner;
+    kova_resource_txn_t *task, *physical;
+    size_t bytes;
+    bool cached;
     size_t inline_bytes;
 } binding_t;
 // Membership is stable under the stripe gates. Read the actual committed
@@ -130,23 +133,89 @@ static binding_t *binding_find(keel_async_slab_t *arena, bool take) {
     keel_lightlock_unlock(&binding_lock);
     return b;
 }
-static binding_t *bind_group(keel_task_ctx_t *ctx, kova_resource_group_t *g) {
-    binding_t *b = calloc(1, sizeof(*b));
+// The allocator owns one token per block. Prepare before allocation (or
+// on cache pop), admit before publication, evict on allocation failure.
+// Cache pop must preserve the issuing group, block address and size.
+enum { SPAWN_OVERLOADED = 1, TASK_PLATFORM_BYTES = 768 };
+extern bool kova_rg_matches_scheduler(kova_resource_group_t *, void *);
+extern void kova_rg_lock(void);
+extern void kova_rg_unlock(void);
+extern kova_frame_counters_t *kova_rg_frames(kova_resource_group_t *);
+
+static void block_cached(binding_t *b, bool cached) {
+    kova_rg_lock();
+    for (kova_resource_group_t *g = b->owner; g; g = g->parent)
+        kova_rg_frames(g)->retained_cache += cached ? b->bytes : 0 - b->bytes;
+    b->cached = cached;
+    kova_rg_unlock();
+}
+
+void kova_task_block_evict(void **token) {
+    binding_t *b = *token;
     if (!b)
-        return NULL;
-    b->arena = &ctx->arena;
-    b->view = ctx->sched_task_view;
-    b->word = &b->slot;
-    // The platform word at +736 is slab_next only while cached.
-    if (ctx->sched_task_view)
-        b->word = (void **)((char *)ctx + 736);
+        return;
+    *token = NULL;
+    if (b->cached)
+        block_cached(b, false);
+    kova_txn_end(b->task);
+    kova_txn_end(b->physical);
+    free(b);
+}
+
+int32_t kova_task_prepare(kova_resource_group_t *g, size_t bytes, void **token) {
+    if (!g || !token)
+        return SPAWN_OVERLOADED;
+    binding_t *b = *token;
+    if (b && (!b->cached || b->task || b->owner != g || b->bytes != bytes))
+        return SPAWN_OVERLOADED;
     kova_resource_request_t r = {.amount = {[KOVA_RES_TASK_RECORD] = 1, [KOVA_RES_LIVE_TASK] = 1}};
-    b->task = kova_txn_new(g, &r);
-    if (!b->task || !(b->hot = kova_slot_bind(g, b->word, 0))) {
-        kova_txn_end(b->task);
-        free(b);
-        return NULL;
+    kova_resource_txn_t *task = kova_txn_new(g, &r);
+    if (!task)
+        return SPAWN_OVERLOADED;
+    if (!b) {
+        b = calloc(1, sizeof(*b));
+        if (b && bytes)
+            b->physical = kova_txn_new(g, &(kova_resource_request_t){.physical_bytes = bytes});
+        if (!b || (bytes && !b->physical)) {
+            kova_txn_end(task);
+            free(b);
+            return SPAWN_OVERLOADED;
+        }
+        b->owner = g;
+        b->bytes = bytes;
+        *token = b;
     }
+    b->task = task;
+    return 0;
+}
+
+static size_t task_bytes(keel_task_ctx_t *ctx) {
+    // Standalone contexts have no scheduler allocation. For native tasks
+    // the platform immediately follows the aligned task view.
+    return ctx->sched_task_view ? (uintptr_t)ctx - (uintptr_t)ctx->sched_task_view + TASK_PLATFORM_BYTES : 0;
+}
+
+int32_t kova_task_admit(keel_task_ctx_t *ctx, void **token) {
+    binding_t *b = token ? *token : NULL;
+    if (!ctx || !b || !b->task || ctx->arena.current || ctx->inline_frame_in_use ||
+        binding_find(&ctx->arena, false) || task_bytes(ctx) != b->bytes ||
+        (b->cached && b->view != ctx->sched_task_view))
+        return SPAWN_OVERLOADED;
+    keel_sl_task_layout_t *view = ctx->sched_task_view;
+    if (view && view->sched && !kova_rg_matches_scheduler(b->owner, (void *)(uintptr_t)view->sched))
+        return SPAWN_OVERLOADED;
+    b->arena = &ctx->arena;
+    b->view = view;
+    // The platform word at +736 is slab_next only while cached.
+    b->word = b->view ? (void **)((char *)ctx + 736) : &b->slot;
+    b->hot = kova_slot_bind(b->owner, b->word, 0);
+    if (!b->hot)
+        return SPAWN_OVERLOADED;
+    *token = NULL;
+    if (b->cached)
+        block_cached(b, false);
+    else if (b->physical)
+        kova_resource_commit(b->physical);
     kova_resource_commit(b->task);
     park_membership(b, true);
     keel_lightlock_lock(&binding_lock);
@@ -155,47 +224,85 @@ static binding_t *bind_group(keel_task_ctx_t *ctx, kova_resource_group_t *g) {
     *head = b;
     atomic_fetch_add(&bound, 1);
     keel_lightlock_unlock(&binding_lock);
-    return b;
+    return 0;
+}
+
+static int32_t bind_group(keel_task_ctx_t *ctx, kova_resource_group_t *g) {
+    void *token = NULL;
+    int32_t rc = kova_task_prepare(g, task_bytes(ctx), &token);
+    if (!rc)
+        rc = kova_task_admit(ctx, &token);
+    kova_task_block_evict(&token);
+    return rc;
 }
 bool kova_rg_bind_current(uint64_t id, uint64_t gen) {
     keel_task_ctx_t *ctx = keel_sl_current_ctx();
-    if (!ctx || binding_find(&ctx->arena, false) || ctx->arena.current || ctx->inline_frame_in_use)
+    if (!ctx)
         return false;
     kova_resource_group_t *g = kova_rg_get(id, gen);
     if (!g)
         return false;
-    bool ok = bind_group(ctx, g) != NULL;
+    bool ok = bind_group(ctx, g) == 0;
     kova_rg_put(id, gen);
     return ok;
 }
-kova_resource_group_t *kova_rg_current(void) {
+
+// A null owner is unmanaged only on success. Never turn failed admission
+// into an unmetered allocation on a legacy lazy-binding path.
+int32_t kova_rg_current_checked(kova_resource_group_t **out) {
+    *out = NULL;
     keel_task_ctx_t *ctx = keel_sl_current_ctx();
     if (!ctx)
-        return NULL;
+        return 0;
     binding_t *b = binding_find(&ctx->arena, false);
     if (!b && ctx->sched_task_view) {
         keel_sl_task_layout_t *t = ctx->sched_task_view;
         kova_resource_group_t *g = kova_rg_root((void *)(uintptr_t)t->sched);
         if (g) {
-            b = bind_group(ctx, g);
+            int32_t rc = bind_group(ctx, g);
             kova_rg_put(g->id, g->generation);
-            if (!b)
-                keel_rt_fatal_trap("resource group task admission failed");
+            if (rc)
+                return rc;
+            b = binding_find(&ctx->arena, false);
         }
     }
-    return b ? b->hot->group : NULL;
+    *out = b ? b->owner : NULL;
+    return 0;
 }
+
+static void retire_binding(binding_t *b) {
+    park_membership(b, false);
+    if (b->inline_bytes) {
+        kova_frame_delta(b->owner, b->inline_bytes, false, true);
+        b->inline_bytes = 0;
+    }
+    if (!kova_slot_unbind(b->word, b->hot->slot_generation))
+        keel_rt_fatal_trap("busy resource slot");
+    kova_txn_end(b->task);
+    b->task = NULL;
+}
+
+// At final task retirement, hand the physical ticket back to the slab
+// cache before destroying the arena. A failed cache push must evict it.
+bool kova_task_block_cache(keel_task_ctx_t *ctx, void **token) {
+    if (!ctx || !ctx->sched_task_view || !token || *token)
+        return false;
+    binding_t *b = binding_find(&ctx->arena, true);
+    if (!b)
+        return false;
+    retire_binding(b);
+    block_cached(b, true);
+    *token = b;
+    return true;
+}
+
 void kova_arena_retire(keel_async_slab_t *arena) {
     binding_t *b = binding_find(arena, true);
     if (!b)
         return;
-    park_membership(b,false);
-    if (b->inline_bytes)
-        kova_frame_delta(b->hot->group, b->inline_bytes, false, true);
-    if (!kova_slot_unbind(b->word, b->hot->slot_generation))
-        keel_rt_fatal_trap("busy resource slot");
-    kova_txn_end(b->task);
-    free(b);
+    retire_binding(b);
+    void *token = b;
+    kova_task_block_evict(&token);
 }
 
 void *kova_heap_frame_alloc(kova_resource_group_t *g, size_t bytes, kova_resource_txn_t **out) {
@@ -270,11 +377,13 @@ KEEL_WASM_ABI void* keel_async_frame_alloc(size_t bytes) {
     keel_task_ctx_t* ctx = keel_sl_current_ctx();
     if (ctx) {
         if (bytes > SIZE_MAX - 15) keel_rt_fatal_trap("frame size overflow");
-        kova_resource_group_t *g = kova_rg_current();
+        kova_resource_group_t *g;
+        if (kova_rg_current_checked(&g))
+            return NULL;
         bool inlined = g && keel_task_ctx_inline_frame(ctx) && !ctx->inline_frame_in_use &&
                        minimum <= KEEL_TASK_INLINE_FRAME_BYTES;
         size_t n = (minimum + 15) & ~(size_t)15;
-        if (inlined && !kova_frame_delta(g, n, true, true)) keel_rt_fatal_trap("inline frame budget");
+        if (inlined && !kova_frame_delta(g, n, true, true)) return NULL;
         uint32_t flags = 0;
         frame = keel_task_frame_alloc(ctx, bytes, &flags);
         if (inlined) {

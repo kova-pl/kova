@@ -18,7 +18,7 @@ int64_t keel_net_recv_buffer(int64_t fd, int64_t buf) { (void)fd; (void)buf; abo
 #include "kova_pal_io.h"
 #include "kova_pal_net.h"
 #include "rt_resource_internal.h"
-extern kova_resource_group_t *kova_rg_current(void);
+extern int32_t kova_rg_current_checked(kova_resource_group_t **);
 extern bool kova_fd_prepare_for_owner(kova_resource_group_t *, void **);
 extern bool kova_fd_prepare(void **);
 extern int64_t kova_fd_publish(void *, int64_t);
@@ -513,7 +513,10 @@ int64_t kova_pal_net_open_for_owner(kova_resource_group_t *owner, const struct a
 }
 
 int64_t kova_pal_net_open_gen(const struct addrinfo *addr, bool udp, int64_t listener, uint64_t *issued) {
-    return kova_pal_net_open_for_owner(kova_rg_current(), addr, udp, listener, issued);
+    kova_resource_group_t *g;
+    if (kova_rg_current_checked(&g))
+        return addr ? -1 : -5;
+    return kova_pal_net_open_for_owner(g, addr, udp, listener, issued);
 }
 
 int64_t kova_pal_net_open(const struct addrinfo *addr, bool udp, int64_t listener) {

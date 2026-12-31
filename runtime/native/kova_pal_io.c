@@ -15,7 +15,7 @@
 #include "kova/runtime/rt_internal.h"
 #include "rt_resource_internal.h"
 #include <stdlib.h>
-extern kova_resource_group_t *kova_rg_current(void);
+extern int32_t kova_rg_current_checked(kova_resource_group_t **);
 extern kova_resource_txn_t *kova_txn_new(kova_resource_group_t *, const kova_resource_request_t *);
 extern void kova_txn_end(kova_resource_txn_t *);
 extern kova_resource_ticket_t *kova_txn_ticket(kova_resource_txn_t *, unsigned);
@@ -52,7 +52,8 @@ bool kova_fd_prepare_for_owner(kova_resource_group_t *g, void **out) {
     return true;
 }
 bool kova_fd_prepare(void **out) {
-    return kova_fd_prepare_for_owner(kova_rg_current(), out);
+    kova_resource_group_t *g;
+    return !kova_rg_current_checked(&g) && kova_fd_prepare_for_owner(g, out);
 }
 int64_t kova_fd_publish_gen(void *pending, int64_t fd, uint64_t *issued) {
     if (issued)
@@ -96,7 +97,9 @@ uint64_t kova_fd_generation(int64_t fd) {
 // A detached worker may have no task context. Borrow the descriptor's
 // issuing group under the registry gate until the I/O ticket takes over.
 static int io_begin(int64_t fd, int32_t *size, bool datagram, bool probe, void **out) {
-    kova_resource_group_t *g = kova_rg_current();
+    kova_resource_group_t *g;
+    if (kova_rg_current_checked(&g))
+        return -1;
     if (g || !atomic_load(&owned_count))
         return kova_io_reserve(g, size, datagram, probe, out);
     keel_lightlock_lock(&fd_gate);

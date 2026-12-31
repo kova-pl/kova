@@ -53,7 +53,7 @@ extern void kova_commit_chunk(kova_resource_txn_t *);
 extern void kova_txn_end(kova_resource_txn_t *);
 extern bool kova_frame_delta(kova_resource_group_t *, size_t, bool, bool);
 extern kova_frame_counters_t *kova_rg_frames(kova_resource_group_t *);
-extern kova_resource_group_t *kova_rg_current(void);
+extern int32_t kova_rg_current_checked(kova_resource_group_t **);
 extern void kova_arena_retire(keel_async_slab_t *);
 
 typedef struct {
@@ -253,7 +253,9 @@ rollback:
 void *keel_async_slab_alloc(keel_async_slab_t *slab, size_t bytes) {
     keel_task_ctx_t *ctx = keel_sl_current_ctx();
     chunk_owner_t *o = slab ? token(slab->current) : NULL;
-    kova_resource_group_t *g = o ? o->group : (ctx && slab == &ctx->arena ? kova_rg_current() : NULL);
+    kova_resource_group_t *g = o ? o->group : NULL;
+    if (!o && ctx && slab == &ctx->arena && kova_rg_current_checked(&g))
+        return NULL;
     void *ptr = kova_owned_slab_alloc(slab, bytes, (struct kova_resource_owner *)g);
     if (!ptr && g)
         sl_budget_trap();

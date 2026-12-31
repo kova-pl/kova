@@ -229,7 +229,69 @@ static void test_packet(uint64_t rate, int32_t capacity) {
   assert(!kova_pal_socket_close(sender));
 }
 
+extern int32_t kova_task_prepare(kova_resource_group_t *, size_t, void **);
+extern int32_t kova_task_admit(keel_task_ctx_t *, void **);
+extern bool kova_task_block_cache(keel_task_ctx_t *, void **);
+extern void kova_task_block_evict(void **);
+extern int32_t kova_rg_current_checked(kova_resource_group_t **);
+
+static void test_admission(void) {
+  kova_resource_group_config_t config = {.weight = 1, .max_parallelism = 1};
+  kova_resource_group_handle_t h;
+  assert(!kova_rg_create(&h, 0, 0, &config, &h));
+  kova_resource_group_t *g = kova_rg_get(h.id, h.generation);
+  void *block = NULL;
+  kova_sl_slab_stats_t stats;
+  kova_sl_slab_stats_read(&stats);
+  size_t bytes = stats.task_alloc_bytes;
+  assert(kova_rg_limit(g, KOVA_RES_TASK_RECORD, 0));
+  assert(kova_task_prepare(g, bytes, &block) == 1 && !block);
+  assert(kova_rg_limit(g, KOVA_RES_TASK_RECORD, 1));
+  assert(kova_rg_limit(g, KOVA_RES_COUNT, bytes - 1));
+  assert(kova_task_prepare(g, bytes, &block) == 1 && !block);
+  assert(kova_rg_limit(g, KOVA_RES_COUNT, UINT64_MAX));
+  assert(!kova_task_prepare(g, bytes, &block));
+  kova_task_block_evict(&block); // Allocation failure rolls back both tickets.
+  assert(kova_rg_limit(g, KOVA_RES_LIVE_TASK, 0));
+  keel_sl_task_layout_t *view = kova_sl_task_alloc(256);
+  assert(view);
+  keel_task_ctx_t *ctx = (void *)((char *)view + 256);
+  view->sched = (uintptr_t)&h;
+  keel_sl_swap_ctx(ctx);
+  kova_resource_group_t *owner;
+  assert(kova_rg_current_checked(&owner) == 1 && !owner);
+  assert(!kova_ring_alloc(8, 8) && kova_pal_socket_open(false) < 0);
+  assert(!keel_async_frame_alloc(16));
+  keel_sl_swap_ctx(NULL);
+  assert(kova_rg_limit(g, KOVA_RES_LIVE_TASK, 1));
+  assert(!kova_task_prepare(g, bytes, &block));
+  assert(!kova_task_admit(ctx, &block) && !block);
+  kova_resource_group_snapshot_t s;
+  assert(kova_rg_snapshot(h.id, h.generation, &s));
+  uint64_t total = s.physical_committed;
+  assert(total > bytes && !s.retained_cache); // Also includes the sidecar page.
+  assert(kova_rg_limit(g, KOVA_RES_COUNT, total));
+  assert(kova_task_block_cache(ctx, &block));
+  assert(kova_rg_snapshot(h.id, h.generation, &s) && s.retained_cache == bytes &&
+         s.physical_committed == total);
+  assert(kova_task_prepare(g, bytes + 1, &block) == 1);
+  assert(!kova_task_prepare(g, bytes, &block));
+  assert(!kova_task_admit(ctx, &block) && !block);
+  assert(kova_rg_snapshot(h.id, h.generation, &s) && !s.retained_cache &&
+         s.physical_committed == total);
+  assert(kova_task_block_cache(ctx, &block));
+  view->sched = 0;
+  kova_sl_task_free((struct sl_task_view *)view);
+  kova_task_block_evict(&block);
+  kova_task_block_evict(&block);
+  assert(kova_rg_snapshot(h.id, h.generation, &s) && !s.retained_cache &&
+         s.physical_committed == total - bytes);
+  kova_rg_put(h.id, h.generation);
+  kova_rg_release(h.id, h.generation);
+}
+
 int main(void) {
+  test_admission();
   test_packet(1024, 4096);
   test_packet(UINT64_MAX, 131072);
   test_tcp_probe();
