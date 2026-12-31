@@ -1,12 +1,34 @@
 #include "rt_run_budget.h"
 #include "rt_stackless_internal.h"
+#include <stdlib.h>
 
 /* Workers keep their estimate across task migrations. The active budget
  * belongs to the dispatch stack, including when a nested driver takes over. */
 static KEEL_THREAD_LOCAL uint64_t checkpoint_ns;
 static KEEL_THREAD_LOCAL kova_run_budget_t* active;
 
+/* The sealed inline helper decrements clock_countdown exactly once per
+ * fast checkpoint. Fold those calls into the dispatch count at each reset
+ * and at exit. A slow checkpoint bypasses the inline decrement. */
+typedef struct calibration {
+    struct calibration* parent;
+    uint64_t checkpoints;
+    uint16_t countdown;
+} calibration_t;
+
+static KEEL_THREAD_LOCAL calibration_t root;
+static KEEL_THREAD_LOCAL calibration_t* calibration;
+
+static uint64_t checkpoints(const kova_run_budget_t* b) {
+    if (!calibration || active != b || !b->level) return 0;
+    uint16_t start = calibration->countdown;
+    return calibration->checkpoints +
+           (start > b->clock_countdown ? start - b->clock_countdown : 0);
+}
+
 #ifdef KOVA_RT_TEST_HOOKS
+uint64_t kova_run_test_checkpoints(void) { return checkpoints(active); }
+uint64_t kova_run_test_estimate(void) { return checkpoint_ns; }
 static KEEL_THREAD_LOCAL uint64_t (*clock_override)(bool);
 void kova_run_test_clock(uint64_t (*clock)(bool)) {
     clock_override = clock;
@@ -67,6 +89,12 @@ kova_run_budget_t* kova_run_enter(kova_run_budget_t* b, void* task,
             b->wall_end_ns = add_time(wall, slice);
         }
     }
+    if (b->level) {
+        calibration_t* sample = calibration ? malloc(sizeof(*sample)) : &root;
+        if (!sample) keel_rt_fatal_trap("out of memory nesting run calibration");
+        *sample = (calibration_t){.parent = calibration, .countdown = b->clock_countdown};
+        calibration = sample;
+    }
     active = b;
     return previous;
 }
@@ -81,7 +109,7 @@ static uint64_t measured(kova_run_budget_t* b, uint64_t wall, uint64_t cpu) {
     return cpu - b->cpu_start_ns;
 }
 
-static void calibrate(uint64_t elapsed, uint32_t checks) {
+static void calibrate(uint64_t elapsed, uint64_t checks) {
     if (!checks || elapsed == UINT64_MAX) return;
     uint64_t sample = elapsed / checks;
     if (!sample) sample = 1;
@@ -94,6 +122,12 @@ static void calibrate(uint64_t elapsed, uint32_t checks) {
 }
 
 uint64_t kova_run_leave(kova_run_budget_t* b, kova_run_budget_t* previous) {
+    uint64_t checks = b->level ? checkpoints(b) : 0;
+    if (b->level) {
+        calibration_t* sample = calibration;
+        calibration = sample->parent;
+        if (sample != &root) free(sample);
+    }
     active = previous;
     if (!b->level && (!previous || !previous->level)) return 0;
     uint64_t cpu = now(true);
@@ -104,12 +138,12 @@ uint64_t kova_run_leave(kova_run_budget_t* b, kova_run_budget_t* previous) {
     }
     if (!b->level) return 0;
     uint64_t start = b->next_clock_check_ns;
-    if (wall >= start && wall != UINT64_MAX && b->fuel < KOVA_RUN_INITIAL_FUEL)
-        calibrate(wall - start, KOVA_RUN_INITIAL_FUEL - b->fuel);
+    if (wall >= start && wall != UINT64_MAX)
+        calibrate(wall - start, checks);
     return measured(b, wall, cpu);
 }
 
-static bool check(kova_run_budget_t* b, uint32_t caps, uint64_t wall, bool io_due) {
+static bool check(kova_run_budget_t* b, uint32_t caps, uint64_t wall, bool io_due, uint64_t checks) {
     keel_task_ctx_t* ctx = keel_sl_current_ctx();
     if (ctx && ctx->sched_task_view != b->task) ctx = NULL;
     KovaExecutionMeter* m = b->meter;
@@ -139,15 +173,28 @@ static bool check(kova_run_budget_t* b, uint32_t caps, uint64_t wall, bool io_du
     uint64_t interval = (b->wall_end_ns - wall) / 4;
     if (interval > 5000) interval = 5000;
     uint64_t estimate = checkpoint_ns;
-    if (!estimate && b->fuel < KOVA_RUN_INITIAL_FUEL && wall > b->next_clock_check_ns)
-        estimate = (wall - b->next_clock_check_ns) / (KOVA_RUN_INITIAL_FUEL - b->fuel);
+    if (!estimate && checks && wall > b->next_clock_check_ns)
+        estimate = (wall - b->next_clock_check_ns) / checks;
     uint64_t count = interval / (estimate ? estimate : 1);
     b->clock_countdown = count > 32 ? 32 : count ? (uint16_t)count : 1;
     return false;
 }
 
+static bool probe(kova_run_budget_t* b, uint32_t caps, uint64_t wall, bool io_due, bool checkpoint) {
+    uint64_t checks = checkpoints(b) + checkpoint;
+    bool due = check(b, caps, wall, io_due, checks);
+    if (b->level && active == b) {
+        calibration->checkpoints = checks;
+        calibration->countdown = b->clock_countdown;
+    }
+    return due;
+}
+
 bool kova_run_budget_slow(kova_run_budget_t* b, uint32_t caps) {
-    return b && check(b, caps, b->level ? now(false) : 0, false);
+    /* Both slow branches of the sealed helper bypass the decrement.
+     * A forced clock probe between checkpoints has neither condition. */
+    return b && probe(b, caps, b->level ? now(false) : 0, false,
+                      !b->fuel || b->clock_countdown <= 1);
 }
 
 bool kova_io_slice_due(kova_run_budget_t* b, uint64_t started_ns) {
@@ -155,5 +202,5 @@ bool kova_io_slice_due(kova_run_budget_t* b, uint64_t started_ns) {
     bool expired = wall == UINT64_MAX || wall < started_ns || wall - started_ns >= KOVA_TCP_TURN_NS;
     if (!b) return expired;
     if (b->fuel) --b->fuel;
-    return check(b, KOVA_CAP_YIELD | KOVA_CAP_CANCEL, wall, expired);
+    return probe(b, KOVA_CAP_YIELD | KOVA_CAP_CANCEL, wall, expired, true);
 }

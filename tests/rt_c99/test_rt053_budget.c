@@ -69,6 +69,8 @@ static void hard_fuel(void) {
 
 #ifdef KOVA_RT_TEST_HOOKS
 extern void kova_run_test_clock(uint64_t (*clock)(bool));
+extern uint64_t kova_run_test_checkpoints(void);
+extern uint64_t kova_run_test_estimate(void);
 static uint64_t cpu;
 
 static uint64_t sample(bool thread) {
@@ -87,22 +89,36 @@ static void calibration(void) {
     rt053_clock_set(2600);
     cpu += 800;
     for (int i = 0; i < 16; ++i) CHECK(!kova_run_budget_due(&b, 1, CAPS));
-    CHECK(b.clock_countdown == 32);
+    CHECK(b.clock_countdown == 32 && kova_run_test_checkpoints() == 16);
     CHECK(kova_run_leave(&b, NULL) == 800);
     CHECK(!kova_run_enter(&b, &b, &lease, NULL));
     rt053_clock_set(17000);
     cpu += 1000;
     CHECK(!kova_run_budget_due(&b, 16, CAPS));
     CHECK(!kova_run_budget_slow(&b, CAPS));
-    CHECK(b.clock_countdown == 14);
+    CHECK(b.clock_countdown == 14 && b.fuel == 112);
+    CHECK(kova_run_test_checkpoints() == 1);
     CHECK(kova_run_leave(&b, NULL) == 1000);
-    /* The 100 and 900 ns samples give an EWMA of 200 ns. */
+    /* One weighted call took 14400 ns. (7 * 100 + 14400) / 8 = 1887. */
+    CHECK(kova_run_test_estimate() == 1887);
     CHECK(!kova_run_enter(&b, &b, &lease, NULL));
     cpu += 1;
-    CHECK(!kova_run_budget_slow(&b, CAPS) && b.clock_countdown == 25);
+    CHECK(!kova_run_budget_slow(&b, CAPS) && b.clock_countdown == 2);
     cpu += 50000;
     CHECK(kova_run_budget_slow(&b, CAPS));
     CHECK(kova_run_leave(&b, NULL) == 50001);
+
+    /* Cold calibration must also count zero-cost calls and ignore weight. */
+    kova_run_test_clock(sample);
+    CHECK(!kova_run_enter(&b, &b, &lease, NULL));
+    rt053_clock_set(19000);
+    cpu += 100;
+    CHECK(!kova_run_budget_due(&b, 16, CAPS));
+    CHECK(!kova_run_budget_due(&b, 0, CAPS));
+    CHECK(!kova_run_budget_slow(&b, CAPS));
+    CHECK(kova_run_test_checkpoints() == 2 && b.clock_countdown == 4);
+    CHECK(kova_run_leave(&b, NULL) == 100);
+    CHECK(kova_run_test_estimate() == 1000);
 }
 
 static void quality(void) {
