@@ -61,7 +61,7 @@ class Slice(unittest.TestCase):
         nested = concat.replace('x + "right"', 'x + (x + "right")')
         self.assertNotEqual(digest(nested, 1), digest(nested.replace('"right"', '"other"'), 1))
 
-        globals_src = "let mut left: i64 = 0\nlet mut right: i64 = 0\n" + src
+        globals_src = "@thread_local\nlet mut left: i64 = 0\n@thread_local\nlet mut right: i64 = 0\n" + src
         for op in ("=", "+="):
             write = globals_src.replace("fn main() {", f"fn main() {{ left {op} 1\n")
             self.assertNotEqual(digest(write, 1), digest(write.replace(f"left {op}", f"right {op}"), 1))
