@@ -57,6 +57,7 @@ def compiler_package_layer(module):
         "direct_backend",
         "pkg/solver",
         "opt/coff_x86_64_writer",
+        "opt/dwarf5_ehframe_writer",
         "opt/elf64_direct_writer",
         "direct_aarch64",
         "direct_wasm32",

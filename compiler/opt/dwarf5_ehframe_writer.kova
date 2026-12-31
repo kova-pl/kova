@@ -8,19 +8,93 @@ import elf64_direct_writer.{
     R_X86_64_32, R_X86_64_64, R_X86_64_PC32, binary_buffer, binary_cstring,
     binary_le, binary_name_valid, binary_patch_le, binary_zeroes, build_elf64_relocatable,
 }
+import stage1.direct_common.direct_frame.{
+    DWARF_ARM64_SP, DWARF_X64_RSP, ObjFrameEvent, ObjFrameEventKind,
+}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
+import std.text.{byte_at, byte_slice}
+
+pub struct ResolvedDebugTables {
+    pub dirs: DomainVec[String],
+    pub files: DomainVec[String],
+    pub file_dir_indices: DomainVec[i64],
+}
+
+impl ResolvedDebugTables {
+    pub fn destroy(self) {
+        self.dirs.drop()
+        self.files.drop()
+        self.file_dir_indices.drop()
+    }
+}
+
+fn find_or_push_dir(dirs: DomainVec[String], dir: String) -> i64 {
+    for i in 0..dirs.len() {
+        if dirs.index_get(i) == dir { return i }
+    }
+    let idx = dirs.len()
+    dirs.push(dir)
+    return idx
+}
+
+fn last_path_sep(path: String) -> i64 {
+    let mut i = path.len() - 1
+    while i >= 0 {
+        let b = byte_at(path, i)
+        if b == 47 || b == 92 { return i } // '/' or '\\'
+        i -= 1
+    }
+    return -1
+}
+
+// Resolve directory and per-file directory index tables from `debug_dirs` + `debug_files`.
+// Index 0 is always reserved for the default compilation directory (first `raw_dirs` entry,
+// or `"."` when `raw_dirs` is empty) so bare filenames always resolve to index 0 regardless
+// of file ordering. Directory-qualified entries split on the last `/` or `\`.
+pub fn resolve_debug_tables(raw_dirs: DomainVec[String], raw_files: DomainVec[String]) -> ResolvedDebugTables {
+    let dirs = DomainVec[String].new()
+    let files = DomainVec[String].new()
+    let file_dir_indices = DomainVec[i64].new()
+    if raw_dirs.len() > 0 {
+        for i in 0..raw_dirs.len() {
+            let _ = find_or_push_dir(dirs, raw_dirs.index_get(i))
+        }
+    } else {
+        dirs.push(".")
+    }
+    for i in 0..raw_files.len() {
+        let full = raw_files.index_get(i)
+        let sep = last_path_sep(full)
+        if sep >= 0 && sep + 1 < full.len() {
+            let dir = if sep == 0 { "/" } else { byte_slice(full, 0, sep) }
+            let base = byte_slice(full, sep + 1, full.len())
+            let di = find_or_push_dir(dirs, dir)
+            files.push(base)
+            file_dir_indices.push(di)
+        } else {
+            files.push(full)
+            file_dir_indices.push(0)
+        }
+    }
+    return ResolvedDebugTables { dirs: dirs, files: files, file_dir_indices: file_dir_indices }
+}
 
 pub enum DwarfError { InvalidSource, InvalidFunction, InvalidLine, InvalidLocal, Object(ElfError) }
 
 pub struct DwarfLine {
     pub pc: i64, // Absolute offset within .text.
     pub line: i64,
+    pub file: i64 = 0,
 }
 
 pub struct DwarfLocal {
     pub name: String,
     pub rbp_offset: i64,
+    pub parameter: bool = false,
+    pub dwarf_reg: Option[i32] = None,
+    pub file: i64 = -1,
+    pub line: i64 = 0,
 }
 
 pub struct DwarfFunction {
@@ -31,6 +105,20 @@ pub struct DwarfFunction {
     pub locals: DomainVec[DwarfLocal],
     // First .text PC after restoring the caller's frame (e.g. the final ret).
     pub frame_restored_at: Option[i64],
+    pub decl_file: i64 = -1,
+    pub decl_line: i64 = 0,
+    pub events_start: i64 = 0,
+    pub events_len: i64 = 0,
+    pub uses_frame_ptr: bool = true,
+}
+
+pub struct EhFrameSpan {
+    pub offset: i64,
+    pub size: i64,
+    pub events_start: i64,
+    pub events_len: i64,
+    pub frame_restored_at: Option[i64] = None,
+    pub uses_frame_ptr: bool = true,
 }
 
 pub struct DwarfLocation {
@@ -149,6 +237,126 @@ pub fn build_debug_elf64_object(directory: String, file: String, text: DomainByt
     defer debug.destroy()
     return Ok(build_elf64_relocatable(ElfMachine.X86_64, file, text, definitions, externals,
         text_relocations, debug.sections) catch error { return Err(DwarfError.Object(error)) })
+}
+
+fn validate_eh_spans(machine: ElfMachine, text_size: i64, spans: DomainVec[EhFrameSpan],
+    events: DomainVec[ObjFrameEvent]) -> Result[void, DwarfError] {
+    if text_size < 0 { return Err(DwarfError.InvalidFunction) }
+    let arm = machine == ElfMachine.AArch64
+    let mut end: i64 = 0
+    for i in 0..spans.len() {
+        let span = spans.index_get(i)
+        let min_sz: i64 = if arm { 4 } else { 1 }
+        if span.offset < end || span.offset > text_size || span.size < min_sz ||
+            (arm && (span.offset % 4 != 0 || span.size % 4 != 0)) ||
+            span.size > 2147483647 || span.size > text_size - span.offset ||
+            span.events_start < 0 || span.events_len < 0 ||
+            span.events_start > events.len() || span.events_len > events.len() - span.events_start {
+            return Err(DwarfError.InvalidFunction)
+        }
+        end = span.offset + span.size
+        if let Some(restored) = span.frame_restored_at {
+            let prologue_size: i64 = if arm { 8 } else { 4 }
+            if restored <= span.offset + prologue_size || restored >= end || (arm && restored % 4 != 0) {
+                return Err(DwarfError.InvalidFunction)
+            }
+        }
+    }
+    return Ok(void)
+}
+
+fn validate_multifile_dwarf(machine: ElfMachine, directories: DomainVec[String], files: DomainVec[String],
+    file_dir_indices: DomainVec[i64], text_size: i64, functions: DomainVec[DwarfFunction],
+    events: DomainVec[ObjFrameEvent], emit_debug_info: bool) -> Result[void, DwarfError] {
+    if text_size < 0 { return Err(DwarfError.InvalidFunction) }
+    let effective_dirs = if directories.len() > 0 { directories.len() } else { 1 }
+    if emit_debug_info && files.len() > 0 {
+        for i in 0..directories.len() {
+            if !binary_name_valid(directories.index_get(i)) { return Err(DwarfError.InvalidSource) }
+        }
+        for i in 0..files.len() {
+            if !binary_name_valid(files.index_get(i)) { return Err(DwarfError.InvalidSource) }
+            if i < file_dir_indices.len() {
+                let di = file_dir_indices.index_get(i)
+                if di < 0 || di >= effective_dirs { return Err(DwarfError.InvalidSource) }
+            }
+        }
+    }
+    let arm = machine == ElfMachine.AArch64
+    let min_sz: i64 = if arm { 4 } else { 1 }
+    let mut end: i64 = 0
+    for i in 0..functions.len() {
+        let function = functions.index_get(i)
+        if function.offset < end || function.offset > text_size || function.size < min_sz ||
+            (arm && (function.offset % 4 != 0 || function.size % 4 != 0)) ||
+            function.size > 2147483647 || function.size > text_size - function.offset ||
+            !binary_name_valid(function.name) ||
+            function.events_start < 0 || function.events_len < 0 ||
+            function.events_start > events.len() || function.events_len > events.len() - function.events_start {
+            return Err(DwarfError.InvalidFunction)
+        }
+        end = function.offset + function.size
+        if let Some(restored) = function.frame_restored_at {
+            let prologue_size: i64 = if arm { 8 } else { 4 }
+            if restored <= function.offset + prologue_size || restored >= end || (arm && restored % 4 != 0) {
+                return Err(DwarfError.InvalidFunction)
+            }
+        }
+        if emit_debug_info && files.len() > 0 {
+            if function.decl_file >= files.len() || function.decl_file < -1 || function.decl_line < 0 {
+                return Err(DwarfError.InvalidSource)
+            }
+            let mut previous_pc = function.offset - 1
+            for j in 0..function.lines.len() {
+                let row = function.lines.index_get(j)
+                if row.pc <= previous_pc || row.pc >= end || row.line <= 0 || row.line > 4294967295 ||
+                    row.file < 0 || row.file >= files.len() {
+                    return Err(DwarfError.InvalidLine)
+                }
+                previous_pc = row.pc
+            }
+            for j in 0..function.locals.len() {
+                let local = function.locals.index_get(j)
+                if !binary_name_valid(local.name) || local.file >= files.len() || local.file < -1 || local.line < 0 {
+                    return Err(DwarfError.InvalidLocal)
+                }
+                if let Some(r) = local.dwarf_reg {
+                    if r < 0 { return Err(DwarfError.InvalidLocal) }
+                }
+            }
+        }
+    }
+    return Ok(void)
+}
+
+// Build `.eh_frame` independently of debug-info emission.
+pub fn build_eh_frame_sections(machine: ElfMachine, text_size: i64, spans: DomainVec[EhFrameSpan],
+    events: DomainVec[ObjFrameEvent]) -> Result[DwarfSections, DwarfError] {
+    validate_eh_spans(machine, text_size, spans, events)?
+    let dwarf = DwarfSections { sections: DomainVec[ElfExtraSection].new() }
+    let frame = dwarf.add(".eh_frame", ELF_ALLOC, 8) catch error {
+        dwarf.destroy()
+        return Err(DwarfError.Object(error))
+    }
+    encode_eh_frame_from_events(frame, machine, spans, events) catch error {
+        dwarf.destroy()
+        return Err(DwarfError.Object(error))
+    }
+    return Ok(dwarf)
+}
+
+// Build `.eh_frame` (always) plus optional multi-file DWARF5 debug sections.
+pub fn build_elf_dwarf5_multifile_sections(machine: ElfMachine, directories: DomainVec[String],
+    files: DomainVec[String], file_dir_indices: DomainVec[i64], text_size: i64,
+    functions: DomainVec[DwarfFunction], events: DomainVec[ObjFrameEvent],
+    emit_debug_info: bool) -> Result[DwarfSections, DwarfError] {
+    validate_multifile_dwarf(machine, directories, files, file_dir_indices, text_size, functions, events, emit_debug_info)?
+    let dwarf = DwarfSections { sections: DomainVec[ElfExtraSection].new() }
+    encode_dwarf_multifile(dwarf, machine, directories, files, file_dir_indices, text_size, functions, events, emit_debug_info) catch error {
+        dwarf.destroy()
+        return Err(DwarfError.Object(error))
+    }
+    return Ok(dwarf)
 }
 
 fn append_uleb(out: DomainBytes, value: u64) -> Result[void, ElfError] {
@@ -312,16 +520,70 @@ fn encode_lines(line: ElfExtraSection, machine: ElfMachine, directory: String, f
 }
 
 fn cfi_advance(out: DomainBytes, delta: i64) -> Result[void, ElfError] {
+    if delta <= 0 { return Ok(void) }
     let distance = builtin.lossy_to[u64](delta)
     if delta < 64 { return binary_le(out, 0x40 | distance, 1) } // DW_CFA_advance_loc.
+    if delta <= 255 {
+        binary_le(out, 2, 1)? // DW_CFA_advance_loc1.
+        return binary_le(out, distance, 1)
+    }
+    if delta <= 65535 {
+        binary_le(out, 3, 1)? // DW_CFA_advance_loc2.
+        return binary_le(out, distance, 2)
+    }
     binary_le(out, 4, 1)? // DW_CFA_advance_loc4.
     return binary_le(out, distance, 4)
 }
 
-fn encode_eh_frame(frame: ElfExtraSection, machine: ElfMachine, functions: DomainVec[DwarfFunction]) -> Result[void, ElfError] {
-    let out = frame.data
-    let arm = machine == ElfMachine.AArch64
-    let prel32 = if arm { R_AARCH64_PREL32 } else { R_X86_64_PC32 }
+fn cfi_def_cfa(out: DomainBytes, reg: i32, offset: i32) -> Result[void, ElfError] {
+    if reg < 0 || offset < 0 { return Err(ElfError.InvalidSymbol) }
+    binary_le(out, 0x0c, 1)? // DW_CFA_def_cfa
+    append_uleb(out, builtin.lossy_to[u64](reg))?
+    return append_uleb(out, builtin.lossy_to[u64](offset))
+}
+
+fn cfi_def_cfa_offset(out: DomainBytes, offset: i32) -> Result[void, ElfError] {
+    if offset < 0 { return Err(ElfError.InvalidSymbol) }
+    binary_le(out, 0x0e, 1)? // DW_CFA_def_cfa_offset
+    return append_uleb(out, builtin.lossy_to[u64](offset))
+}
+
+fn cfi_def_cfa_register(out: DomainBytes, reg: i32) -> Result[void, ElfError] {
+    if reg < 0 { return Err(ElfError.InvalidSymbol) }
+    binary_le(out, 0x0d, 1)? // DW_CFA_def_cfa_register
+    return append_uleb(out, builtin.lossy_to[u64](reg))
+}
+
+fn cfi_offset(out: DomainBytes, dwarf_reg: i32, cfa_offset: i32) -> Result[void, ElfError] {
+    if dwarf_reg < 0 { return Err(ElfError.InvalidSymbol) }
+    let off = builtin.to[i64](cfa_offset)
+    if off % 8 != 0 { return Err(ElfError.InvalidSymbol) }
+    if off <= 0 {
+        let factored = builtin.lossy_to[u64]((-off) / 8)
+        if dwarf_reg < 64 {
+            binary_le(out, 0x80 | builtin.lossy_to[u64](dwarf_reg), 1)? // DW_CFA_offset
+            return append_uleb(out, factored)
+        }
+        binary_le(out, 0x05, 1)? // DW_CFA_offset_extended
+        append_uleb(out, builtin.lossy_to[u64](dwarf_reg))?
+        return append_uleb(out, factored)
+    }
+    // Positive CFA offset: DW_CFA_offset_extended_sf with data alignment factor -8.
+    binary_le(out, 0x11, 1)?
+    append_uleb(out, builtin.lossy_to[u64](dwarf_reg))?
+    return append_sleb(out, off / -8)
+}
+
+fn cfi_restore(out: DomainBytes, dwarf_reg: i32) -> Result[void, ElfError] {
+    if dwarf_reg < 0 { return Err(ElfError.InvalidSymbol) }
+    if dwarf_reg < 64 {
+        return binary_le(out, 0xc0 | builtin.lossy_to[u64](dwarf_reg), 1) // DW_CFA_restore
+    }
+    binary_le(out, 0x06, 1)? // DW_CFA_restore_extended
+    return append_uleb(out, builtin.lossy_to[u64](dwarf_reg))
+}
+
+fn encode_eh_frame_cie(out: DomainBytes, arm: bool) -> Result[void, ElfError] {
     binary_zeroes(out, 8)? // Length and .eh_frame CIE ID (zero).
     binary_le(out, 1, 1)?
     binary_cstring(out, "zR")?
@@ -335,38 +597,397 @@ fn encode_eh_frame(frame: ElfExtraSection, machine: ElfMachine, functions: Domai
         for byte in [16, 1, 0x1b, 0x0c, 7, 8, 0x90, 1] { binary_le(out, builtin.lossy_to[u64](byte), 1)? }
     }
     binary_zeroes(out, (8 - out.len() % 8) % 8)?
-    length32(out, 0)?
-    for i in 0..functions.len() {
-        let function = functions.index_get(i)
+    return length32(out, 0)
+}
+
+fn map_xmm_to_dwarf_reg(arm: bool, reg: i32) -> i32 {
+    if arm {
+        if reg >= 0 && reg < 32 { return 64 + reg }
+        return reg
+    }
+    if reg >= 0 && reg < 16 { return 17 + reg }
+    return reg
+}
+
+fn encode_legacy_fde_cfi(out: DomainBytes, arm: bool, offset: i64, size: i64,
+    frame_restored_at: Option[i64], uses_frame_ptr: bool) -> Result[void, ElfError] {
+    if !uses_frame_ptr { return Ok(void) }
+    if arm {
+        if size < 8 { return Ok(void) }
+        // stp x29,x30 saves them at CFA-16/-8, then mov x29,sp.
+        for byte in [0x44, 0x0e, 16, 0x9d, 2, 0x9e, 1, 0x44, 0x0d, 29] {
+            binary_le(out, builtin.lossy_to[u64](byte), 1)?
+        }
+        if let Some(restored) = frame_restored_at {
+            cfi_advance(out, restored - offset - 8)?
+            binary_le(out, 0xdedd001f0c, 5)? // def_cfa sp+0, restore x29 and x30.
+        }
+    } else {
+        if size < 4 { return Ok(void) }
+        // push rbp sets rsp+16 and rbp at CFA-16, then mov rbp,rsp.
+        for byte in [0x41, 0x0e, 16, 0x86, 2, 0x43, 0x0d, 6] {
+            binary_le(out, builtin.lossy_to[u64](byte), 1)?
+        }
+        if let Some(restored) = frame_restored_at {
+            cfi_advance(out, restored - offset - 4)?
+            binary_le(out, 0xc608070c, 4)? // def_cfa rsp+8, restore rbp.
+        }
+    }
+    return Ok(void)
+}
+
+pub fn encode_events_fde_cfi_bytes(out: DomainBytes, arm: bool, span_size: i64,
+    events: DomainVec[ObjFrameEvent], start: i64, count: i64) -> Result[void, ElfError] {
+    return encode_events_fde_cfi(out, arm, span_size, events, start, count)
+}
+
+pub fn encode_legacy_fde_cfi_bytes(out: DomainBytes, arm: bool, offset: i64, size: i64,
+    frame_restored_at: Option[i64], uses_frame_ptr: bool) -> Result[void, ElfError] {
+    return encode_legacy_fde_cfi(out, arm, offset, size, frame_restored_at, uses_frame_ptr)
+}
+
+fn encode_events_fde_cfi(out: DomainBytes, arm: bool, span_size: i64,
+    events: DomainVec[ObjFrameEvent], start: i64, count: i64) -> Result[void, ElfError] {
+    let sp_reg: i32 = if arm { DWARF_ARM64_SP } else { DWARF_X64_RSP }
+    let mut cur_pc: i64 = 0
+    let mut cfa_reg: i32 = sp_reg
+    let mut cfa_off: i32 = if arm { 0 } else { 8 }
+    let mut sp_cfa_off: i32 = cfa_off
+    let saved_regs = DomainVec[i32].new()
+    defer saved_regs.drop()
+    let saved_offs = DomainVec[i32].new()
+    defer saved_offs.drop()
+    let saved_sp_offs = DomainVec[i32].new()
+    defer saved_sp_offs.drop()
+
+    for i in 0..count {
+        let ev = events.index_get(start + i)
+        let pc = builtin.to[i64](ev.code_off)
+        if pc < cur_pc || pc > span_size { return Err(ElfError.InvalidSymbol) }
+        if pc > cur_pc {
+            cfi_advance(out, pc - cur_pc)?
+            cur_pc = pc
+        }
+        match ev.kind {
+            ObjFrameEventKind.DefCfa(reg, off) => {
+                cfi_def_cfa(out, reg, off)?
+                cfa_reg = reg
+                cfa_off = off
+                if reg == sp_reg { sp_cfa_off = off }
+            },
+            ObjFrameEventKind.DefCfaOffset(off) => {
+                cfi_def_cfa_offset(out, off)?
+                cfa_off = off
+                if cfa_reg == sp_reg { sp_cfa_off = off }
+            },
+            ObjFrameEventKind.DefCfaRegister(reg) => {
+                cfi_def_cfa_register(out, reg)?
+                cfa_reg = reg
+            },
+            ObjFrameEventKind.SaveReg(reg, off) => {
+                cfi_offset(out, reg, off)?
+            },
+            ObjFrameEventKind.RestoreReg(reg) => {
+                cfi_restore(out, reg)?
+            },
+            ObjFrameEventKind.RememberState => {
+                binary_le(out, 0x0a, 1)? // DW_CFA_remember_state
+                saved_regs.push(cfa_reg)
+                saved_offs.push(cfa_off)
+                saved_sp_offs.push(sp_cfa_off)
+            },
+            ObjFrameEventKind.RestoreState => {
+                if saved_regs.len() == 0 { return Err(ElfError.InvalidSymbol) }
+                binary_le(out, 0x0b, 1)? // DW_CFA_restore_state
+                cfa_reg = saved_regs.pop() ?? sp_reg
+                cfa_off = saved_offs.pop() ?? 0
+                sp_cfa_off = saved_sp_offs.pop() ?? 0
+            },
+            ObjFrameEventKind.PushNonVol(reg) => {
+                sp_cfa_off += 8
+                if cfa_reg == sp_reg {
+                    cfa_off = sp_cfa_off
+                    cfi_def_cfa_offset(out, cfa_off)?
+                }
+                cfi_offset(out, reg, -sp_cfa_off)?
+            },
+            ObjFrameEventKind.AllocStack(bytes) => {
+                if bytes < 0 { return Err(ElfError.InvalidSymbol) }
+                sp_cfa_off += bytes
+                if cfa_reg == sp_reg {
+                    cfa_off = sp_cfa_off
+                    cfi_def_cfa_offset(out, cfa_off)?
+                }
+            },
+            ObjFrameEventKind.SetFpReg(reg, scaled_off) => {
+                let target_off = sp_cfa_off - scaled_off
+                if target_off == cfa_off {
+                    cfi_def_cfa_register(out, reg)?
+                } else {
+                    cfi_def_cfa(out, reg, target_off)?
+                    cfa_off = target_off
+                }
+                cfa_reg = reg
+            },
+            ObjFrameEventKind.SaveNonVol(reg, stack_off) => {
+                let rel_cfa = if stack_off < 0 { stack_off } else { stack_off - sp_cfa_off }
+                cfi_offset(out, reg, rel_cfa)?
+            },
+            ObjFrameEventKind.SaveXmm128(reg, stack_off) => {
+                let rel_cfa = if stack_off < 0 { stack_off } else { stack_off - sp_cfa_off }
+                cfi_offset(out, map_xmm_to_dwarf_reg(arm, reg), rel_cfa)?
+            },
+        }
+    }
+    return Ok(void)
+}
+
+pub fn encode_eh_frame_from_events(frame: ElfExtraSection, machine: ElfMachine,
+    spans: DomainVec[EhFrameSpan], events: DomainVec[ObjFrameEvent]) -> Result[void, ElfError] {
+    let out = frame.data
+    let arm = machine == ElfMachine.AArch64
+    let prel32 = if arm { R_AARCH64_PREL32 } else { R_X86_64_PC32 }
+    encode_eh_frame_cie(out, arm)?
+    for i in 0..spans.len() {
+        let span = spans.index_get(i)
         let start = out.len()
         if start > 0xffffffff - 4 { return Err(ElfError.TooLarge) }
         binary_zeroes(out, 4)?
         binary_le(out, builtin.lossy_to[u64](start + 4), 4)? // Backwards distance to CIE.
-        relocated_field(frame, 4, ".text", prel32, function.offset)?
-        binary_le(out, builtin.lossy_to[u64](function.size), 4)?
-        if arm {
-            // Empty augmentation; stp x29,x30 saves them at CFA-16/-8, then mov x29,sp.
-            for byte in [0, 0x44, 0x0e, 16, 0x9d, 2, 0x9e, 1, 0x44, 0x0d, 29] {
-                binary_le(out, builtin.lossy_to[u64](byte), 1)?
-            }
-            if let Some(restored) = function.frame_restored_at {
-                cfi_advance(out, restored - function.offset - 8)?
-                binary_le(out, 0xdedd001f0c, 5)? // def_cfa sp+0, restore x29 and x30.
-            }
+        relocated_field(frame, 4, ".text", prel32, span.offset)?
+        binary_le(out, builtin.lossy_to[u64](span.size), 4)?
+        binary_zeroes(out, 1)? // Empty augmentation data length.
+        if span.events_len > 0 {
+            encode_events_fde_cfi(out, arm, span.size, events, span.events_start, span.events_len)?
         } else {
-            // Empty augmentation; push rbp sets rsp+16 and rbp at CFA-16, then mov rbp,rsp.
-            for byte in [0, 0x41, 0x0e, 16, 0x86, 2, 0x43, 0x0d, 6] {
-                binary_le(out, builtin.lossy_to[u64](byte), 1)?
-            }
-            if let Some(restored) = function.frame_restored_at {
-                cfi_advance(out, restored - function.offset - 4)?
-                binary_le(out, 0xc608070c, 4)? // def_cfa rsp+8, restore rbp.
-            }
+            encode_legacy_fde_cfi(out, arm, span.offset, span.size, span.frame_restored_at, span.uses_frame_ptr)?
         }
         binary_zeroes(out, (8 - out.len() % 8) % 8)?
         length32(out, start)?
     }
     return binary_zeroes(out, 4) // Unwind table terminator.
+}
+
+fn encode_eh_frame(frame: ElfExtraSection, machine: ElfMachine, functions: DomainVec[DwarfFunction]) -> Result[void, ElfError] {
+    let spans = DomainVec[EhFrameSpan].new()
+    defer spans.drop()
+    let empty_events = DomainVec[ObjFrameEvent].new()
+    defer empty_events.drop()
+    for i in 0..functions.len() {
+        let function = functions.index_get(i)
+        spans.push(EhFrameSpan {
+            offset: function.offset,
+            size: function.size,
+            events_start: 0,
+            events_len: 0,
+            frame_restored_at: function.frame_restored_at,
+            uses_frame_ptr: function.uses_frame_ptr,
+        })
+    }
+    return encode_eh_frame_from_events(frame, machine, spans, empty_events)
+}
+
+fn encode_local_location(expr: DomainBytes, local: DwarfLocal) -> Result[void, ElfError] {
+    expr.clear()
+    if let Some(reg) = local.dwarf_reg {
+        if reg < 0 { return Err(ElfError.InvalidSymbol) }
+        if reg < 32 {
+            return binary_le(expr, 0x50 + builtin.lossy_to[u64](reg), 1) // DW_OP_reg0..31
+        }
+        binary_le(expr, 0x90, 1)? // DW_OP_regx
+        return append_uleb(expr, builtin.lossy_to[u64](reg))
+    }
+    binary_le(expr, 0x91, 1)? // DW_OP_fbreg
+    return append_sleb(expr, local.rbp_offset)
+}
+
+fn encode_abbrev_multifile(out: DomainBytes) -> Result[void, ElfError] {
+    for byte in [
+        // 1: Compile unit: name, comp_dir, stmt_list, low_pc, high_pc.
+        1, 0x11, 1, 0x03, 0x08, 0x1b, 0x08, 0x10, 0x17, 0x11, 0x01, 0x12, 0x07, 0, 0,
+        // 2: Subprogram with children: name, low_pc, high_pc, frame_base, decl_file, decl_line.
+        2, 0x2e, 1, 0x03, 0x08, 0x11, 0x01, 0x12, 0x07, 0x40, 0x18, 0x3a, 0x0f, 0x3b, 0x0f, 0, 0,
+        // 3: Variable: name, type (ref4), location (exprloc), decl_file, decl_line.
+        3, 0x34, 0, 0x03, 0x08, 0x49, 0x13, 0x02, 0x18, 0x3a, 0x0f, 0x3b, 0x0f, 0, 0,
+        // 4: Base type: name, encoding (data1), byte_size (data1).
+        4, 0x24, 0, 0x03, 0x08, 0x3e, 0x0b, 0x0b, 0x0b, 0, 0,
+        // 5: Subprogram without children: name, low_pc, high_pc, frame_base, decl_file, decl_line.
+        5, 0x2e, 0, 0x03, 0x08, 0x11, 0x01, 0x12, 0x07, 0x40, 0x18, 0x3a, 0x0f, 0x3b, 0x0f, 0, 0,
+        // 6: Formal parameter: name, type (ref4), location (exprloc), decl_file, decl_line.
+        6, 0x05, 0, 0x03, 0x08, 0x49, 0x13, 0x02, 0x18, 0x3a, 0x0f, 0x3b, 0x0f, 0, 0,
+        0,
+    ] {
+        binary_le(out, builtin.lossy_to[u64](byte), 1)?
+    }
+    return Ok(void)
+}
+
+fn encode_info_multifile(info: ElfExtraSection, machine: ElfMachine, comp_dir: String, primary_file: String,
+    text_size: i64, functions: DomainVec[DwarfFunction]) -> Result[void, ElfError] {
+    let out = info.data
+    let arm = machine == ElfMachine.AArch64
+    let abs32 = if arm { R_AARCH64_ABS32 } else { R_X86_64_32 }
+    let abs64 = if arm { R_AARCH64_ABS64 } else { R_X86_64_64 }
+    binary_zeroes(out, 4)?
+    binary_le(out, 5, 2)?
+    binary_le(out, 1, 1)? // DW_UT_compile.
+    binary_le(out, 8, 1)? // Address size.
+    relocated_field(info, 4, ".debug_abbrev", abs32, 0)?
+
+    binary_le(out, 1, 1)?
+    binary_cstring(out, primary_file)?
+    binary_cstring(out, comp_dir)?
+    relocated_field(info, 4, ".debug_line", abs32, 0)?
+    relocated_field(info, 8, ".text", abs64, 0)?
+    binary_le(out, builtin.lossy_to[u64](text_size), 8)?
+
+    let i64_ref = out.len()
+    binary_le(out, 4, 1)?
+    binary_cstring(out, "i64")?
+    binary_le(out, 5, 1)? // DW_ATE_signed.
+    binary_le(out, 8, 1)?
+    let expr = binary_buffer(16)?
+    defer expr.drop()
+
+    for i in 0..functions.len() {
+        let function = functions.index_get(i)
+        let has_locals = function.locals.len() != 0
+        binary_le(out, if has_locals { 2 } else { 5 }, 1)?
+        binary_cstring(out, function.name)?
+        relocated_field(info, 8, ".text", abs64, function.offset)?
+        binary_le(out, builtin.lossy_to[u64](function.size), 8)?
+        binary_le(out, if arm { 0x6d01 } else { 0x5601 }, 2)? // DW_OP_reg29 (x29) or DW_OP_reg6 (rbp).
+        let fn_file: u64 = if function.decl_file >= 0 { builtin.lossy_to[u64](function.decl_file) } else { 0 }
+        let fn_line: u64 = if function.decl_line > 0 { builtin.lossy_to[u64](function.decl_line) } else { 0 }
+        append_uleb(out, fn_file)?
+        append_uleb(out, fn_line)?
+        for j in 0..function.locals.len() {
+            let local = function.locals.index_get(j)
+            binary_le(out, if local.parameter { 6 } else { 3 }, 1)?
+            binary_cstring(out, local.name)?
+            if i64_ref > 0xffffffff { return Err(ElfError.TooLarge) }
+            binary_le(out, builtin.lossy_to[u64](i64_ref), 4)?
+            encode_local_location(expr, local)?
+            append_uleb(out, builtin.lossy_to[u64](expr.len()))?
+            out.append_bytes(expr) catch { return Err(ElfError.OutOfMemory) }
+            let loc_file: u64 = if local.file >= 0 { builtin.lossy_to[u64](local.file) } else { fn_file }
+            let loc_line: u64 = if local.line > 0 { builtin.lossy_to[u64](local.line) } else { fn_line }
+            append_uleb(out, loc_file)?
+            append_uleb(out, loc_line)?
+        }
+        if has_locals { binary_zeroes(out, 1)? } // End subprogram children.
+    }
+    binary_zeroes(out, 1)? // End compile unit children.
+    return length32(out, 0)
+}
+
+fn encode_lines_multifile(line: ElfExtraSection, machine: ElfMachine, directories: DomainVec[String],
+    files: DomainVec[String], file_dir_indices: DomainVec[i64],
+    functions: DomainVec[DwarfFunction]) -> Result[void, ElfError] {
+    let out = line.data
+    let abs64 = if machine == ElfMachine.AArch64 { R_AARCH64_ABS64 } else { R_X86_64_64 }
+    binary_zeroes(out, 4)?
+    binary_le(out, 5, 2)?
+    binary_le(out, 8, 1)? // Address size.
+    binary_zeroes(out, 1)? // Segment selector size.
+    let header_length = out.len()
+    binary_zeroes(out, 4)?
+    for byte in [1, 1, 1, 251, 14, 13, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1] {
+        binary_le(out, builtin.lossy_to[u64](byte), 1)?
+    }
+    // Directory entry format: (DW_LNCT_path, DW_FORM_string).
+    binary_le(out, 0x080101, 3)?
+    if directories.len() > 0 {
+        append_uleb(out, builtin.lossy_to[u64](directories.len()))?
+        for i in 0..directories.len() {
+            binary_cstring(out, directories.index_get(i))?
+        }
+    } else {
+        append_uleb(out, 1)?
+        binary_cstring(out, ".")?
+    }
+    // File entry format: (DW_LNCT_path, DW_FORM_string), (DW_LNCT_directory_index, DW_FORM_udata).
+    binary_le(out, 0x0f02080102, 5)?
+    append_uleb(out, builtin.lossy_to[u64](files.len()))?
+    for i in 0..files.len() {
+        binary_cstring(out, files.index_get(i))?
+        let dir_idx: u64 = if i < file_dir_indices.len() && file_dir_indices.index_get(i) >= 0 {
+            builtin.lossy_to[u64](file_dir_indices.index_get(i))
+        } else { 0 }
+        append_uleb(out, dir_idx)?
+    }
+    length32(out, header_length)?
+
+    for i in 0..functions.len() {
+        let function = functions.index_get(i)
+        if function.lines.len() == 0 { continue }
+        let mut pc = function.lines.index_get(0).pc
+        let mut line_number: i64 = 1
+        let mut current_file: i64 = -1
+        binary_le(out, 0x020900, 3)? // DW_LNE_set_address.
+        relocated_field(line, 8, ".text", abs64, pc)?
+        for j in 0..function.lines.len() {
+            let row = function.lines.index_get(j)
+            if row.file != current_file {
+                binary_le(out, 4, 1)? // DW_LNS_set_file.
+                append_uleb(out, builtin.lossy_to[u64](row.file))?
+                current_file = row.file
+            }
+            if row.pc != pc {
+                binary_le(out, 2, 1)? // DW_LNS_advance_pc.
+                append_uleb(out, builtin.lossy_to[u64](row.pc - pc))?
+                pc = row.pc
+            }
+            if row.line != line_number {
+                binary_le(out, 3, 1)? // DW_LNS_advance_line.
+                append_sleb(out, row.line - line_number)?
+                line_number = row.line
+            }
+            binary_le(out, 1, 1)? // DW_LNS_copy.
+        }
+        binary_le(out, 2, 1)?
+        append_uleb(out, builtin.lossy_to[u64](function.offset + function.size - pc))?
+        binary_le(out, 0x010100, 3)? // DW_LNE_end_sequence.
+    }
+    return length32(out, 0)
+}
+
+fn encode_dwarf_multifile(dwarf: DwarfSections, machine: ElfMachine, directories: DomainVec[String],
+    files: DomainVec[String], file_dir_indices: DomainVec[i64], text_size: i64,
+    functions: DomainVec[DwarfFunction], events: DomainVec[ObjFrameEvent],
+    emit_debug_info: bool) -> Result[void, ElfError] {
+    let spans = DomainVec[EhFrameSpan].new()
+    defer spans.drop()
+    for i in 0..functions.len() {
+        let function = functions.index_get(i)
+        spans.push(EhFrameSpan {
+            offset: function.offset,
+            size: function.size,
+            events_start: function.events_start,
+            events_len: function.events_len,
+            frame_restored_at: function.frame_restored_at,
+            uses_frame_ptr: function.uses_frame_ptr,
+        })
+    }
+    let frame = dwarf.add(".eh_frame", ELF_ALLOC, 8)?
+    encode_eh_frame_from_events(frame, machine, spans, events)?
+    if !emit_debug_info || files.len() == 0 { return Ok(void) }
+    let abbrev = dwarf.add(".debug_abbrev", 0, 1)?
+    encode_abbrev_multifile(abbrev.data)?
+    let line = dwarf.add(".debug_line", 0, 1)?
+    encode_lines_multifile(line, machine, directories, files, file_dir_indices, functions)?
+    let info = dwarf.add(".debug_info", 0, 1)?
+    let comp_dir = if directories.len() > 0 { directories.index_get(0) } else { "." }
+    let primary_di = if file_dir_indices.len() > 0 && file_dir_indices.index_get(0) >= 0 &&
+        file_dir_indices.index_get(0) < directories.len() {
+        file_dir_indices.index_get(0)
+    } else { 0 }
+    let primary_file = if primary_di == 0 {
+        files.index_get(0)
+    } else {
+        directories.index_get(primary_di) + "/" + files.index_get(0)
+    }
+    return encode_info_multifile(info, machine, comp_dir, primary_file, text_size, functions)
 }
 
 fn encode_dwarf(dwarf: DwarfSections, machine: ElfMachine, directory: String, file: String, text_size: i64,
