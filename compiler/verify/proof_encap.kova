@@ -1,0 +1,1781 @@
+//! RFC 0064 Proof Encapsulation & Cross-Package Conditional Proof Certificates.
+//!
+//! Separates logical contract identity (`AbstractContractDescriptor` -> canonical
+//! SHA-256 `contract_digest`) from implementation evidence (`ProviderCertificate`
+//! and `ProofCertificate`), distinguishing cached reusable proofs from currently
+//! usable/discharged proofs under a resolved package graph.
+package stage1.verify.proof_encap
+
+import std.collections.{HashMap, Vec}
+import std.crypto.{sha256_hex}
+import std.fmt.{Buf, fmt_i64}
+import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
+import std.text.{byte_at, byte_len}
+
+pub const PROOF_ENCAP_SCHEMA_VERSION: i64 = 1
+pub const PROOF_ENCAP_DOMAIN: String = "kova.rfc0064.v1"
+
+const COLOR_WHITE: i64 = 0
+const COLOR_GRAY: i64 = 1
+const COLOR_BLACK: i64 = 2
+
+// ---------------------------------------------------------------------------
+// Canonical length-prefixed encoding & deterministic ordering helpers
+// ---------------------------------------------------------------------------
+
+// Lexicographical byte comparison (avoids String relational operators for 0.5.0 seed).
+pub fn str_less(a: String, b: String) -> bool {
+    let na = byte_len(a)
+    let nb = byte_len(b)
+    let limit = if na < nb { na } else { nb }
+    let mut i: i64 = 0
+    while i < limit {
+        let ca = byte_at(a, i)
+        let cb = byte_at(b, i)
+        if ca != cb { return ca < cb }
+        i += 1
+    }
+    return na < nb
+}
+
+fn sort_string_indices(values: Vec[String]) -> Vec[i64] {
+    let s = values.as_slice()
+    let mut order = Vec[i64].with_capacity(s.len())
+    let mut i: i64 = 0
+    while i < s.len() {
+        order.push(i)
+        i += 1
+    }
+    let mut a: i64 = 1
+    while a < order.len() {
+        let cur = order.index_get(a)
+        let mut j = a
+        while j > 0 && str_less(s[cur], s[order.index_get(j - 1)]) {
+            let prev = order.index_get(j - 1)
+            order.index_set(j, prev)
+            j -= 1
+        }
+        order.index_set(j, cur)
+        a += 1
+    }
+    return move order
+}
+
+pub fn encode_field(value: String) -> String {
+    return fmt_i64(byte_len(value)) + ":" + value
+}
+
+pub fn encode_bool(value: bool) -> String {
+    if value { return "1" }
+    return "0"
+}
+
+pub fn encode_tagged(tag: String, value: String) -> String {
+    return encode_field(tag) + encode_field(value)
+}
+
+pub fn encode_sorted_list(tag: String, values: Vec[String]) -> String {
+    let s = values.as_slice()
+    let order = sort_string_indices(values)
+    let mut out = Buf.new()
+    defer out.drop()
+    out.append(encode_field(fmt_i64(order.len())))
+    let mut i: i64 = 0
+    while i < order.len() {
+        out.append(encode_field(s[order.index_get(i)]))
+        i += 1
+    }
+    return encode_tagged(tag, out.finish())
+}
+
+pub fn encode_ordered_list(tag: String, values: Vec[String]) -> String {
+    let s = values.as_slice()
+    let mut out = Buf.new()
+    defer out.drop()
+    out.append(encode_field(fmt_i64(s.len())))
+    let mut i: i64 = 0
+    while i < s.len() {
+        out.append(encode_field(s[i]))
+        i += 1
+    }
+    return encode_tagged(tag, out.finish())
+}
+
+pub fn provider_key(package_id: String, module_id: String) -> String {
+    return encode_field(package_id) + encode_field(module_id)
+}
+
+// ---------------------------------------------------------------------------
+// Core proof-encapsulation types
+// ---------------------------------------------------------------------------
+
+pub enum SolverStatus {
+    Proved,
+    Unknown,
+    Failed,
+    Refuted,
+}
+
+pub fn solver_status_name(status: SolverStatus) -> String {
+    match status {
+        SolverStatus.Proved => { return "Proved" },
+        SolverStatus.Unknown => { return "Unknown" },
+        SolverStatus.Failed => { return "Failed" },
+        SolverStatus.Refuted => { return "Refuted" },
+    }
+}
+
+pub fn parse_solver_status(text: String) -> Result[SolverStatus, String] {
+    if text == "Proved" { return Ok(SolverStatus.Proved) }
+    if text == "Unknown" { return Ok(SolverStatus.Unknown) }
+    if text == "Failed" { return Ok(SolverStatus.Failed) }
+    if text == "Refuted" { return Ok(SolverStatus.Refuted) }
+    return Err("invalid solver_status: " + text)
+}
+
+pub struct VerificationBounds {
+    pub max_pages: i64,
+    pub max_generations: i64,
+    pub max_threads: i64,
+    pub max_steps: i64,
+    pub unbounded: bool,
+}
+
+impl VerificationBounds {
+    pub fn bounded(max_pages: i64, max_generations: i64, max_threads: i64, max_steps: i64) -> VerificationBounds {
+        return VerificationBounds {
+            max_pages: max_pages,
+            max_generations: max_generations,
+            max_threads: max_threads,
+            max_steps: max_steps,
+            unbounded: false,
+        }
+    }
+
+    pub fn unrestricted() -> VerificationBounds {
+        return VerificationBounds {
+            max_pages: 0,
+            max_generations: 0,
+            max_threads: 0,
+            max_steps: 0,
+            unbounded: true,
+        }
+    }
+
+    pub fn is_valid(self) -> bool {
+        return self.max_pages >= 0 &&
+            self.max_generations >= 0 &&
+            self.max_threads >= 0 &&
+            self.max_steps >= 0
+    }
+
+    // Bounded evidence NEVER upgrades to unrestricted induction.
+    pub fn covers(self, required: VerificationBounds) -> bool {
+        if !self.is_valid() || !required.is_valid() {
+            return false
+        }
+        if required.unbounded {
+            return self.unbounded
+        }
+        if self.unbounded {
+            return true
+        }
+        return self.max_pages >= required.max_pages &&
+            self.max_generations >= required.max_generations &&
+            self.max_threads >= required.max_threads &&
+            self.max_steps >= required.max_steps
+    }
+
+    // Least upper bound (join) used to propagate parent obligations into dependencies.
+    // Callers MUST validate both inputs with is_valid() before calling join().
+    pub fn join(self, other: VerificationBounds) -> VerificationBounds {
+        if self.unbounded || other.unbounded {
+            return VerificationBounds.unrestricted()
+        }
+        return VerificationBounds {
+            max_pages: if self.max_pages >= other.max_pages { self.max_pages } else { other.max_pages },
+            max_generations: if self.max_generations >= other.max_generations { self.max_generations } else { other.max_generations },
+            max_threads: if self.max_threads >= other.max_threads { self.max_threads } else { other.max_threads },
+            max_steps: if self.max_steps >= other.max_steps { self.max_steps } else { other.max_steps },
+            unbounded: false,
+        }
+    }
+
+    pub fn eq(self, other: VerificationBounds) -> bool {
+        return self.unbounded == other.unbounded &&
+            self.max_pages == other.max_pages &&
+            self.max_generations == other.max_generations &&
+            self.max_threads == other.max_threads &&
+            self.max_steps == other.max_steps
+    }
+
+    pub fn canonical_encoding(self) -> String {
+        return encode_tagged("unbounded", encode_bool(self.unbounded)) +
+            encode_tagged("max_pages", fmt_i64(self.max_pages)) +
+            encode_tagged("max_generations", fmt_i64(self.max_generations)) +
+            encode_tagged("max_threads", fmt_i64(self.max_threads)) +
+            encode_tagged("max_steps", fmt_i64(self.max_steps))
+    }
+
+    pub fn digest(self) -> String {
+        return sha256_hex(PROOF_ENCAP_DOMAIN + "/bounds" + self.canonical_encoding())
+    }
+}
+
+pub struct ContextDigest {
+    pub toolchain_version: String,
+    pub proof_format: String,
+    pub target_triple: String,
+    pub semantics_version: String,
+    pub solver_id: String,
+}
+
+impl ContextDigest {
+    pub fn canonical_encoding(self) -> String {
+        return encode_tagged("proof_format", self.proof_format) +
+            encode_tagged("semantics_version", self.semantics_version) +
+            encode_tagged("solver_id", self.solver_id) +
+            encode_tagged("target_triple", self.target_triple) +
+            encode_tagged("toolchain_version", self.toolchain_version)
+    }
+
+    pub fn digest(self) -> String {
+        return sha256_hex(PROOF_ENCAP_DOMAIN + "/context" + self.canonical_encoding())
+    }
+
+    pub fn compatible_with(self, other: ContextDigest) -> bool {
+        return self.toolchain_version != "" &&
+            self.proof_format != "" &&
+            self.target_triple != "" &&
+            self.semantics_version != "" &&
+            self.digest() == other.digest()
+    }
+}
+
+pub struct LogicalDependency {
+    pub package_id: String,
+    pub module_id: String,
+    pub contract_digest: String,
+    pub required_bounds: VerificationBounds,
+}
+
+impl LogicalDependency {
+    pub fn key(self) -> String {
+        return provider_key(self.package_id, self.module_id)
+    }
+
+    pub fn canonical_encoding(self) -> String {
+        return encode_tagged("contract_digest", self.contract_digest) +
+            encode_tagged("module_id", self.module_id) +
+            encode_tagged("package_id", self.package_id) +
+            encode_tagged("required_bounds", self.required_bounds.canonical_encoding())
+    }
+
+    pub fn digest(self) -> String {
+        return sha256_hex(PROOF_ENCAP_DOMAIN + "/dep" + self.canonical_encoding())
+    }
+}
+
+pub struct AbstractTypeIdentity {
+    pub name: String,
+    pub noncopyable: bool,
+    pub linear_token: bool,
+    pub ownership_flags: String,
+}
+
+impl AbstractTypeIdentity {
+    pub fn canonical_encoding(self) -> String {
+        return encode_tagged("linear_token", encode_bool(self.linear_token)) +
+            encode_tagged("name", self.name) +
+            encode_tagged("noncopyable", encode_bool(self.noncopyable)) +
+            encode_tagged("ownership_flags", self.ownership_flags)
+    }
+}
+
+pub struct GhostDefinition {
+    pub name: String,
+    pub signature: String,
+    pub is_transparent: bool,
+    pub body: String,
+}
+
+impl GhostDefinition {
+    // Opaque ghost definitions exclude their private body from the public contract digest.
+    pub fn contract_encoding(self) -> String {
+        let mut out = encode_tagged("is_transparent", encode_bool(self.is_transparent)) +
+            encode_tagged("name", self.name) +
+            encode_tagged("signature", self.signature)
+        if self.is_transparent {
+            out = out + encode_tagged("body", self.body)
+        }
+        return out
+    }
+}
+
+pub struct AbstractContractDescriptor {
+    pub package_id: String,
+    pub module_id: String,
+    pub preconditions: Vec[String],
+    pub postconditions: Vec[String],
+    pub abstract_invariants: Vec[String],
+    pub transition_guarantees: Vec[String],
+    pub framing_effects: Vec[String],
+    pub abstract_types: Vec[AbstractTypeIdentity],
+    pub ghost_defs: Vec[GhostDefinition],
+    pub concurrency_assumptions: Vec[String],
+    pub memory_model_assumptions: Vec[String],
+    pub layout_assumptions: Vec[String],
+    pub arithmetic_semantics: String,
+    pub verification_semantics: String,
+    pub imported_dependencies: Vec[LogicalDependency],
+}
+
+pub fn compute_contract_digest(desc: AbstractContractDescriptor) -> String {
+    let mut type_items = Vec[String].with_capacity(desc.abstract_types.len())
+    let types_s = desc.abstract_types.as_slice()
+    let mut ti: i64 = 0
+    while ti < types_s.len() {
+        type_items.push(types_s[ti].canonical_encoding())
+        ti += 1
+    }
+
+    let mut ghost_items = Vec[String].with_capacity(desc.ghost_defs.len())
+    let ghosts_s = desc.ghost_defs.as_slice()
+    let mut gi: i64 = 0
+    while gi < ghosts_s.len() {
+        ghost_items.push(ghosts_s[gi].contract_encoding())
+        gi += 1
+    }
+
+    let mut dep_items = Vec[String].with_capacity(desc.imported_dependencies.len())
+    let deps_s = desc.imported_dependencies.as_slice()
+    let mut di: i64 = 0
+    while di < deps_s.len() {
+        dep_items.push(deps_s[di].canonical_encoding())
+        di += 1
+    }
+
+    let mut out = Buf.new()
+    defer out.drop()
+    out.append(PROOF_ENCAP_DOMAIN + "/contract")
+    out.append(encode_sorted_list("abstract_invariants", desc.abstract_invariants))
+    out.append(encode_sorted_list("abstract_types", type_items))
+    out.append(encode_tagged("arithmetic_semantics", desc.arithmetic_semantics))
+    out.append(encode_sorted_list("concurrency_assumptions", desc.concurrency_assumptions))
+    out.append(encode_sorted_list("framing_effects", desc.framing_effects))
+    out.append(encode_sorted_list("ghost_defs", ghost_items))
+    out.append(encode_sorted_list("imported_dependencies", dep_items))
+    out.append(encode_sorted_list("layout_assumptions", desc.layout_assumptions))
+    out.append(encode_sorted_list("memory_model_assumptions", desc.memory_model_assumptions))
+    out.append(encode_tagged("module_id", desc.module_id))
+    out.append(encode_tagged("package_id", desc.package_id))
+    out.append(encode_sorted_list("postconditions", desc.postconditions))
+    out.append(encode_sorted_list("preconditions", desc.preconditions))
+    out.append(encode_sorted_list("transition_guarantees", desc.transition_guarantees))
+    out.append(encode_tagged("verification_semantics", desc.verification_semantics))
+    return sha256_hex(out.finish())
+}
+
+fn encode_dep_list(tag: String, deps: Vec[LogicalDependency]) -> String {
+    let deps_s = deps.as_slice()
+    let mut dep_items = Vec[String].with_capacity(deps_s.len())
+    let mut i: i64 = 0
+    while i < deps_s.len() {
+        dep_items.push(deps_s[i].canonical_encoding())
+        i += 1
+    }
+    return encode_sorted_list(tag, dep_items)
+}
+
+// Canonical binding digest for ProofCertificate.evidence_digest.
+pub fn compute_client_evidence_digest(
+    theorem_digest: String,
+    assumptions: Vec[LogicalDependency],
+    verification_context: ContextDigest,
+    bounds: VerificationBounds,
+    solver_status: SolverStatus,
+) -> String {
+    let mut out = Buf.new()
+    defer out.drop()
+    out.append(PROOF_ENCAP_DOMAIN + "/client-evidence")
+    out.append(encode_dep_list("assumptions", assumptions))
+    out.append(encode_tagged("bounds", bounds.canonical_encoding()))
+    out.append(encode_tagged("solver_status", solver_status_name(solver_status)))
+    out.append(encode_tagged("theorem_digest", theorem_digest))
+    out.append(encode_tagged("verification_context", verification_context.canonical_encoding()))
+    return sha256_hex(out.finish())
+}
+
+// Canonical binding digest for ProviderCertificate.refinement_evidence_digest.
+pub fn compute_provider_evidence_digest(
+    contract_digest: String,
+    implementation_digest: String,
+    dependencies: Vec[LogicalDependency],
+    verification_context: ContextDigest,
+    bounds: VerificationBounds,
+    solver_status: SolverStatus,
+) -> String {
+    let mut out = Buf.new()
+    defer out.drop()
+    out.append(PROOF_ENCAP_DOMAIN + "/provider-evidence")
+    out.append(encode_tagged("bounds", bounds.canonical_encoding()))
+    out.append(encode_tagged("contract_digest", contract_digest))
+    out.append(encode_dep_list("dependencies", dependencies))
+    out.append(encode_tagged("implementation_digest", implementation_digest))
+    out.append(encode_tagged("solver_status", solver_status_name(solver_status)))
+    out.append(encode_tagged("verification_context", verification_context.canonical_encoding()))
+    return sha256_hex(out.finish())
+}
+
+pub struct ProviderCertificate {
+    pub package_id: String,
+    pub module_id: String,
+    pub contract_digest: String,
+    pub implementation_digest: String,
+    pub refinement_evidence_digest: String,
+    pub verification_context: ContextDigest,
+    pub bounds: VerificationBounds,
+    pub solver_status: SolverStatus,
+    pub discharged: bool,
+    pub dependencies: Vec[LogicalDependency],
+}
+
+impl ProviderCertificate {
+    pub fn key(self) -> String {
+        return provider_key(self.package_id, self.module_id)
+    }
+}
+
+pub struct ProofCertificate {
+    pub theorem_digest: String,
+    pub assumptions: Vec[LogicalDependency],
+    pub verification_context: ContextDigest,
+    pub bounds: VerificationBounds,
+    pub evidence_digest: String,
+    pub solver_status: SolverStatus,
+}
+
+// ---------------------------------------------------------------------------
+// Recursive soundness evaluator (fail-closed)
+// ---------------------------------------------------------------------------
+
+pub enum SuspendReason {
+    MissingProvider,
+    UndischargedProvider,
+    SolverUnknown,
+    BoundsInsufficient,
+}
+
+pub enum InvalidationReason {
+    ContractChanged,
+    ContextMismatch,
+    EvidenceInvalid,
+    DependencyCycle,
+}
+
+pub enum CertDecision {
+    Accepted,
+    Suspended(SuspendReason),
+    Invalidated(InvalidationReason),
+}
+
+pub fn is_accepted(decision: CertDecision) -> bool {
+    match decision {
+        CertDecision.Accepted => { return true },
+        _ => { return false },
+    }
+}
+
+// Distinguishes reusable cached proofs from permanently invalidated proofs.
+pub fn is_cached_proof_reusable(decision: CertDecision) -> bool {
+    match decision {
+        CertDecision.Invalidated(_) => { return false },
+        _ => { return true },
+    }
+}
+
+pub fn suspend_reason_name(reason: SuspendReason) -> String {
+    match reason {
+        SuspendReason.MissingProvider => { return "MissingProvider" },
+        SuspendReason.UndischargedProvider => { return "UndischargedProvider" },
+        SuspendReason.SolverUnknown => { return "SolverUnknown" },
+        SuspendReason.BoundsInsufficient => { return "BoundsInsufficient" },
+    }
+}
+
+pub fn invalidation_reason_name(reason: InvalidationReason) -> String {
+    match reason {
+        InvalidationReason.ContractChanged => { return "ContractChanged" },
+        InvalidationReason.ContextMismatch => { return "ContextMismatch" },
+        InvalidationReason.EvidenceInvalid => { return "EvidenceInvalid" },
+        InvalidationReason.DependencyCycle => { return "DependencyCycle" },
+    }
+}
+
+pub fn decision_to_string(decision: CertDecision) -> String {
+    match decision {
+        CertDecision.Accepted => { return "Accepted" },
+        CertDecision.Suspended(r) => { return "Suspended(" + suspend_reason_name(r) + ")" },
+        CertDecision.Invalidated(r) => { return "Invalidated(" + invalidation_reason_name(r) + ")" },
+    }
+}
+
+// Trusted verifier-maintained attestation store. Acceptance requires BOTH
+// canonical claim digest matching AND an independent attestation recorded here.
+pub struct EvidenceRegistry {
+    client_claims: HashMap[String, String],
+    provider_claims: HashMap[String, String],
+    provider_discharged: HashMap[String, bool],
+}
+
+impl EvidenceRegistry {
+    pub fn new() -> EvidenceRegistry {
+        return EvidenceRegistry {
+            client_claims: HashMap[String, String].new(),
+            provider_claims: HashMap[String, String].new(),
+            provider_discharged: HashMap[String, bool].new(),
+        }
+    }
+
+    pub fn attest_client_evidence(
+        mut self,
+        evidence_digest: String,
+        theorem_digest: String,
+        assumptions: Vec[LogicalDependency],
+        verification_context: ContextDigest,
+        bounds: VerificationBounds,
+        solver_status: SolverStatus,
+    ) -> Result[void, String] {
+        if theorem_digest == "" || evidence_digest == "" {
+            return Err("client evidence requires non-empty theorem_digest and evidence_digest")
+        }
+        if !bounds.is_valid() {
+            return Err("client evidence has invalid verification bounds")
+        }
+        let claim = compute_client_evidence_digest(
+            theorem_digest,
+            assumptions,
+            verification_context,
+            bounds,
+            solver_status,
+        )
+        if evidence_digest != claim {
+            return Err("client evidence_digest does not match canonical claim")
+        }
+        if let Some(existing) = self.client_claims.get(evidence_digest) {
+            if existing[0] != claim {
+                return Err("conflicting client evidence attestation")
+            }
+            return Ok(void)
+        }
+        let _ = self.client_claims.insert(evidence_digest, claim)
+        return Ok(void)
+    }
+
+    pub fn verify_client_evidence(self, evidence_digest: String, expected_claim: String) -> bool {
+        if evidence_digest == "" || expected_claim == "" || evidence_digest != expected_claim {
+            return false
+        }
+        if let Some(recorded) = self.client_claims.get(evidence_digest) {
+            return recorded[0] == expected_claim
+        }
+        return false
+    }
+
+    pub fn attest_provider_evidence(
+        mut self,
+        evidence_digest: String,
+        contract_digest: String,
+        implementation_digest: String,
+        dependencies: Vec[LogicalDependency],
+        verification_context: ContextDigest,
+        bounds: VerificationBounds,
+        solver_status: SolverStatus,
+        discharged: bool,
+    ) -> Result[void, String] {
+        if contract_digest == "" || implementation_digest == "" || evidence_digest == "" {
+            return Err("provider evidence requires non-empty digests")
+        }
+        if !bounds.is_valid() {
+            return Err("provider evidence has invalid verification bounds")
+        }
+        if discharged {
+            match solver_status {
+                SolverStatus.Proved => {},
+                _ => { return Err("cannot attest non-Proved provider as discharged") },
+            }
+        }
+        let claim = compute_provider_evidence_digest(
+            contract_digest,
+            implementation_digest,
+            dependencies,
+            verification_context,
+            bounds,
+            solver_status,
+        )
+        if evidence_digest != claim {
+            return Err("provider refinement_evidence_digest does not match canonical claim")
+        }
+        if let Some(existing) = self.provider_claims.get(evidence_digest) {
+            if existing[0] != claim {
+                return Err("conflicting provider evidence attestation")
+            }
+        } else {
+            let _ = self.provider_claims.insert(evidence_digest, claim)
+        }
+        let _ = self.provider_discharged.insert(evidence_digest, discharged)
+        return Ok(void)
+    }
+
+    pub fn verify_provider_discharged(self, evidence_digest: String, expected_claim: String) -> bool {
+        if evidence_digest == "" || expected_claim == "" || evidence_digest != expected_claim {
+            return false
+        }
+        let claim_ok = if let Some(recorded) = self.provider_claims.get(evidence_digest) {
+            recorded[0] == expected_claim
+        } else {
+            false
+        }
+        if !claim_ok { return false }
+        if let Some(d) = self.provider_discharged.get(evidence_digest) {
+            return d[0]
+        }
+        return false
+    }
+}
+
+pub struct ResolvedPackageGraph {
+    pub context: ContextDigest,
+    pub required_bounds: VerificationBounds,
+    pub resolved_impls: HashMap[String, String],
+    pub providers: HashMap[String, ProviderCertificate],
+    pub evidence_registry: EvidenceRegistry,
+}
+
+impl ResolvedPackageGraph {
+    pub fn new(context: ContextDigest, required_bounds: VerificationBounds) -> ResolvedPackageGraph {
+        return ResolvedPackageGraph {
+            context: context,
+            required_bounds: required_bounds,
+            resolved_impls: HashMap[String, String].new(),
+            providers: HashMap[String, ProviderCertificate].new(),
+            evidence_registry: EvidenceRegistry.new(),
+        }
+    }
+
+    // Sets the authoritative resolved implementation identity for a package/module.
+    pub fn resolve_package_impl(mut self, package_id: String, module_id: String, implementation_digest: String) -> void {
+        let key = provider_key(package_id, module_id)
+        let _ = self.resolved_impls.insert(key, implementation_digest)
+    }
+
+    pub fn resolved_impl(self, package_id: String, module_id: String) -> Option[[]String] {
+        return self.resolved_impls.get(provider_key(package_id, module_id))
+    }
+
+    pub fn attest_client(mut self, cert: ProofCertificate) -> Result[void, String] {
+        return self.evidence_registry.attest_client_evidence(
+            cert.evidence_digest,
+            cert.theorem_digest,
+            cert.assumptions,
+            cert.verification_context,
+            cert.bounds,
+            cert.solver_status,
+        )
+    }
+
+    pub fn attest_provider(mut self, cert: ProviderCertificate) -> Result[void, String] {
+        return self.evidence_registry.attest_provider_evidence(
+            cert.refinement_evidence_digest,
+            cert.contract_digest,
+            cert.implementation_digest,
+            cert.dependencies,
+            cert.verification_context,
+            cert.bounds,
+            cert.solver_status,
+            cert.discharged,
+        )
+    }
+
+    // Rejects conflicting duplicate provider registrations for the same package/module.
+    // NEVER auto-populates resolved_impls: authoritative resolution must come from
+    // resolve_package_impl(...).
+    pub fn insert_provider(mut self, move cert: ProviderCertificate) -> Result[void, String] {
+        if cert.package_id == "" || cert.module_id == "" || cert.implementation_digest == "" {
+            return Err("provider missing package_id, module_id, or implementation_digest")
+        }
+        let key = cert.key()
+        if self.providers.contains(key) {
+            return Err("duplicate provider identity: " + cert.package_id + "::" + cert.module_id)
+        }
+        if let Some(existing_impl) = self.resolved_impls.get(key) {
+            if existing_impl[0] != cert.implementation_digest {
+                return Err("provider implementation_digest does not match resolved graph identity")
+            }
+        }
+        let _ = self.providers.insert(key, move cert)
+        return Ok(void)
+    }
+
+    // Explicit resolution transition validated against authoritative resolved_impls.
+    pub fn replace_provider(mut self, move cert: ProviderCertificate) -> Result[void, String] {
+        if cert.package_id == "" || cert.module_id == "" || cert.implementation_digest == "" {
+            return Err("provider missing package_id, module_id, or implementation_digest")
+        }
+        let key = cert.key()
+        let expected = self.resolved_impls.get(key) ?? {
+            return Err("no authoritative resolved implementation for " + cert.package_id + "::" + cert.module_id)
+        }
+        if expected[0] != cert.implementation_digest {
+            return Err("replacement provider implementation_digest mismatches resolved graph")
+        }
+        let _ = self.providers.insert(key, move cert)
+        return Ok(void)
+    }
+
+    pub fn get_provider(self, package_id: String, module_id: String) -> Option[[]ProviderCertificate] {
+        return self.providers.get(provider_key(package_id, module_id))
+    }
+}
+
+fn combine_failure(current: CertDecision, candidate: CertDecision) -> CertDecision {
+    match current {
+        CertDecision.Accepted => { return candidate },
+        CertDecision.Invalidated(_) => { return current },
+        CertDecision.Suspended(_) => {
+            match candidate {
+                CertDecision.Invalidated(_) => { return candidate },
+                _ => { return current },
+            }
+        },
+    }
+}
+
+fn check_provider_deps(
+    deps: Vec[LogicalDependency],
+    graph: ResolvedPackageGraph,
+    parent_required: VerificationBounds,
+    mut colors: HashMap[String, i64],
+    mut validated_bounds: HashMap[String, VerificationBounds],
+) -> CertDecision {
+    let deps_s = deps.as_slice()
+    let mut best = CertDecision.Accepted
+    let mut i: i64 = 0
+    while i < deps_s.len() {
+        let sub = discharge_dependency(deps_s[i], graph, parent_required, colors, validated_bounds)
+        best = combine_failure(best, sub)
+        match best {
+            CertDecision.Invalidated(InvalidationReason.DependencyCycle) => { return best },
+            _ => {},
+        }
+        i += 1
+    }
+    return best
+}
+
+fn discharge_dependency(
+    dep: LogicalDependency,
+    graph: ResolvedPackageGraph,
+    parent_required: VerificationBounds,
+    mut colors: HashMap[String, i64],
+    mut validated_bounds: HashMap[String, VerificationBounds],
+) -> CertDecision {
+    let key = dep.key()
+    let provider_view = graph.providers.get(key) ?? {
+        return CertDecision.Suspended(SuspendReason.MissingProvider)
+    }
+
+    // Cycle check (DFS gray/black coloring, fail-closed).
+    let existing_color = if let Some(cv) = colors.get(key) { cv[0] } else { COLOR_WHITE }
+    if existing_color == COLOR_GRAY {
+        return CertDecision.Invalidated(InvalidationReason.DependencyCycle)
+    }
+
+    // Exact logical contract identity match (RFC 0064 §B2).
+    if provider_view[0].contract_digest == "" || dep.contract_digest == "" {
+        return CertDecision.Invalidated(InvalidationReason.EvidenceInvalid)
+    }
+    if provider_view[0].contract_digest != dep.contract_digest {
+        return CertDecision.Invalidated(InvalidationReason.ContractChanged)
+    }
+
+    // Provider refinement evidence must be cryptographically bound to contract,
+    // implementation, dependencies, context, bounds, and solver status.
+    if provider_view[0].implementation_digest == "" || provider_view[0].refinement_evidence_digest == "" {
+        return CertDecision.Invalidated(InvalidationReason.EvidenceInvalid)
+    }
+    let expected_prov_ev = compute_provider_evidence_digest(
+        provider_view[0].contract_digest,
+        provider_view[0].implementation_digest,
+        provider_view[0].dependencies,
+        provider_view[0].verification_context,
+        provider_view[0].bounds,
+        provider_view[0].solver_status,
+    )
+    if provider_view[0].refinement_evidence_digest != expected_prov_ev {
+        return CertDecision.Invalidated(InvalidationReason.EvidenceInvalid)
+    }
+
+    // Forged `discharged = true` without trusted verifier registry attestation -> EvidenceInvalid!
+    if provider_view[0].discharged {
+        if !graph.evidence_registry.verify_provider_discharged(
+            provider_view[0].refinement_evidence_digest,
+            expected_prov_ev,
+        ) {
+            return CertDecision.Invalidated(InvalidationReason.EvidenceInvalid)
+        }
+    }
+
+    // Verification context must match the resolved graph context.
+    if !provider_view[0].verification_context.compatible_with(graph.context) {
+        return CertDecision.Invalidated(InvalidationReason.ContextMismatch)
+    }
+
+    // Validate incoming bounds BEFORE calling join() so negative dimensions are never masked.
+    let mut local = CertDecision.Accepted
+    let bounds_ok = dep.required_bounds.is_valid() &&
+        parent_required.is_valid() &&
+        provider_view[0].bounds.is_valid()
+    let effective_required = if dep.required_bounds.is_valid() && parent_required.is_valid() {
+        dep.required_bounds.join(parent_required)
+    } else if parent_required.is_valid() {
+        parent_required
+    } else {
+        VerificationBounds.unrestricted()
+    }
+    if !bounds_ok {
+        local = combine_failure(local, CertDecision.Suspended(SuspendReason.BoundsInsufficient))
+    }
+
+    // Accumulate local suspensions WITHOUT short-circuiting descendant checks,
+    // so transitive invalidations (contract changes / cycles) ALWAYS dominate.
+    match provider_view[0].solver_status {
+        SolverStatus.Unknown => {
+            local = combine_failure(local, CertDecision.Suspended(SuspendReason.SolverUnknown))
+        },
+        SolverStatus.Failed => {
+            local = combine_failure(local, CertDecision.Suspended(SuspendReason.UndischargedProvider))
+        },
+        SolverStatus.Refuted => {
+            local = combine_failure(local, CertDecision.Suspended(SuspendReason.UndischargedProvider))
+        },
+        SolverStatus.Proved => {},
+    }
+
+    if !provider_view[0].discharged {
+        local = combine_failure(local, CertDecision.Suspended(SuspendReason.UndischargedProvider))
+    }
+
+    // Authoritative resolved implementation identity must exist independently and match.
+    if let Some(ri) = graph.resolved_impls.get(key) {
+        if ri[0] != provider_view[0].implementation_digest {
+            local = combine_failure(local, CertDecision.Suspended(SuspendReason.UndischargedProvider))
+        }
+    } else {
+        local = combine_failure(local, CertDecision.Suspended(SuspendReason.MissingProvider))
+    }
+
+    if bounds_ok && !provider_view[0].bounds.covers(effective_required) {
+        local = combine_failure(local, CertDecision.Suspended(SuspendReason.BoundsInsufficient))
+    }
+
+    // Reuse memoized black result ONLY when previously validated bounds cover effective_required!
+    if existing_color == COLOR_BLACK && bounds_ok {
+        if let Some(cb) = validated_bounds.get(key) {
+            if cb[0].covers(effective_required) {
+                return local
+            }
+        }
+    }
+
+    let _ = colors.insert(key, COLOR_GRAY)
+    let dep_decision = check_provider_deps(
+        provider_view[0].dependencies,
+        graph,
+        effective_required,
+        colors,
+        validated_bounds,
+    )
+    let combined = combine_failure(local, dep_decision)
+    if is_accepted(combined) {
+        let _ = colors.insert(key, COLOR_BLACK)
+        let merged_bounds = if let Some(prev) = validated_bounds.get(key) {
+            prev[0].join(effective_required)
+        } else {
+            effective_required
+        }
+        let _ = validated_bounds.insert(key, merged_bounds)
+        return CertDecision.Accepted
+    }
+    let _ = colors.insert(key, COLOR_WHITE)
+    let _ = validated_bounds.remove(key)
+    return combined
+}
+
+// Soundness rule (RFC 0064 §B2):
+// Accept(P, G) <=> ValidEvidence(P) && CompatibleContext(P, G) && CoveredBounds(P, G)
+//                  && forall a in Assumptions(P): MatchLogicalIdentity(a, G) && Discharged(a, G)
+pub fn accept_proof_certificate(cert: ProofCertificate, graph: ResolvedPackageGraph) -> CertDecision {
+    // ValidEvidence(P): cryptographically bind theorem, assumptions, context, bounds, solver status
+    // AND verify attestation against the trusted EvidenceRegistry.
+    if cert.theorem_digest == "" || cert.evidence_digest == "" {
+        return CertDecision.Invalidated(InvalidationReason.EvidenceInvalid)
+    }
+    let expected_ev = compute_client_evidence_digest(
+        cert.theorem_digest,
+        cert.assumptions,
+        cert.verification_context,
+        cert.bounds,
+        cert.solver_status,
+    )
+    if cert.evidence_digest != expected_ev {
+        return CertDecision.Invalidated(InvalidationReason.EvidenceInvalid)
+    }
+    if !graph.evidence_registry.verify_client_evidence(cert.evidence_digest, expected_ev) {
+        return CertDecision.Invalidated(InvalidationReason.EvidenceInvalid)
+    }
+    match cert.solver_status {
+        SolverStatus.Failed => { return CertDecision.Invalidated(InvalidationReason.EvidenceInvalid) },
+        SolverStatus.Refuted => { return CertDecision.Invalidated(InvalidationReason.EvidenceInvalid) },
+        _ => {},
+    }
+
+    // CompatibleContext(P, G)
+    if !cert.verification_context.compatible_with(graph.context) {
+        return CertDecision.Invalidated(InvalidationReason.ContextMismatch)
+    }
+
+    // Validate bounds BEFORE calling join(), and accumulate local suspension so
+    // descendant invalidations still dominate.
+    let mut local = CertDecision.Accepted
+    match cert.solver_status {
+        SolverStatus.Unknown => {
+            local = combine_failure(local, CertDecision.Suspended(SuspendReason.SolverUnknown))
+        },
+        _ => {},
+    }
+    let bounds_ok = cert.bounds.is_valid() && graph.required_bounds.is_valid()
+    if !bounds_ok || !cert.bounds.covers(graph.required_bounds) {
+        local = combine_failure(local, CertDecision.Suspended(SuspendReason.BoundsInsufficient))
+    }
+
+    let parent_required = if bounds_ok {
+        graph.required_bounds.join(cert.bounds)
+    } else {
+        VerificationBounds.unrestricted()
+    }
+    let mut colors = HashMap[String, i64].new()
+    let mut validated_bounds = HashMap[String, VerificationBounds].new()
+    let dep_decision = check_provider_deps(
+        cert.assumptions,
+        graph,
+        parent_required,
+        colors,
+        validated_bounds,
+    )
+    return combine_failure(local, dep_decision)
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic canonical JSON codec (schema_version: 1)
+// ---------------------------------------------------------------------------
+
+fn json_err_msg(err: JsonDecodeErr) -> String {
+    match err {
+        JsonDecodeErr.UnexpectedEof => { return "unexpected eof" },
+        JsonDecodeErr.InvalidSyntax => { return "invalid syntax" },
+        JsonDecodeErr.InvalidEscape => { return "invalid escape" },
+        JsonDecodeErr.InvalidNumber => { return "invalid number" },
+        JsonDecodeErr.TypeMismatch => { return "type mismatch" },
+        JsonDecodeErr.MissingField => { return "missing field" },
+        JsonDecodeErr.TrailingGarbage => { return "trailing garbage" },
+        JsonDecodeErr.MaxDepthExceeded => { return "max depth exceeded" },
+    }
+}
+
+fn write_bounds_field(mut b: JsonBuilder, key: String, bounds: VerificationBounds) -> void {
+    b.begin_field_object(key)
+    b.field_i64("max_generations", bounds.max_generations)
+    b.field_i64("max_pages", bounds.max_pages)
+    b.field_i64("max_steps", bounds.max_steps)
+    b.field_i64("max_threads", bounds.max_threads)
+    b.field_bool("unbounded", bounds.unbounded)
+    b.end_object()
+}
+
+fn write_context_field(mut b: JsonBuilder, key: String, ctx: ContextDigest) -> void {
+    b.begin_field_object(key)
+    b.field_str("proof_format", ctx.proof_format)
+    b.field_str("semantics_version", ctx.semantics_version)
+    b.field_str("solver_id", ctx.solver_id)
+    b.field_str("target_triple", ctx.target_triple)
+    b.field_str("toolchain_version", ctx.toolchain_version)
+    b.end_object()
+}
+
+fn write_dep_elem(mut b: JsonBuilder, dep: LogicalDependency) -> void {
+    b.begin_object()
+    b.field_str("contract_digest", dep.contract_digest)
+    b.field_str("module_id", dep.module_id)
+    b.field_str("package_id", dep.package_id)
+    write_bounds_field(b, "required_bounds", dep.required_bounds)
+    b.end_object()
+}
+
+fn next_field(cursor: JsonCursor, ctx: String) -> Result[Option[String], String] {
+    match cursor.next_object_field() {
+        Ok(v) => { return Ok(v) },
+        Err(e) => { return Err(ctx + ": " + json_err_msg(e)) },
+    }
+}
+
+fn skip_field(cursor: JsonCursor, ctx: String) -> Result[void, String] {
+    match cursor.skip_value() {
+        Ok(_) => { return Ok(void) },
+        Err(e) => { return Err(ctx + ": " + json_err_msg(e)) },
+    }
+}
+
+fn expect_array(cursor: JsonCursor, ctx: String) -> Result[void, String] {
+    match cursor.expect_array_start() {
+        Ok(_) => { return Ok(void) },
+        Err(e) => { return Err(ctx + ": " + json_err_msg(e)) },
+    }
+}
+
+fn record_key(mut seen: HashMap[String, i64], key: String, ctx: String) -> Result[void, String] {
+    if seen.contains(key) {
+        return Err(ctx + ": duplicate field " + key)
+    }
+    let _ = seen.insert(key, 1)
+    return Ok(void)
+}
+
+fn next_elem(cursor: JsonCursor, ctx: String) -> Result[bool, String] {
+    match cursor.next_array_elem() {
+        Ok(v) => { return Ok(v) },
+        Err(e) => { return Err(ctx + ": " + json_err_msg(e)) },
+    }
+}
+
+fn read_str_field(cursor: JsonCursor, ctx: String) -> Result[String, String] {
+    match cursor.read_string() {
+        Ok(s) => { return Ok(s) },
+        Err(e) => { return Err(ctx + ": " + json_err_msg(e)) },
+    }
+}
+
+fn read_i64_field(cursor: JsonCursor, ctx: String) -> Result[i64, String] {
+    match cursor.read_i64() {
+        Ok(v) => { return Ok(v) },
+        Err(e) => { return Err(ctx + ": " + json_err_msg(e)) },
+    }
+}
+
+fn read_bool_field(cursor: JsonCursor, ctx: String) -> Result[bool, String] {
+    match cursor.read_bool() {
+        Ok(v) => { return Ok(v) },
+        Err(e) => { return Err(ctx + ": " + json_err_msg(e)) },
+    }
+}
+
+fn write_sorted_str_array(mut b: JsonBuilder, key: String, values: Vec[String]) -> void {
+    let s = values.as_slice()
+    let order = sort_string_indices(values)
+    b.begin_field_array(key)
+    let mut i: i64 = 0
+    while i < order.len() {
+        b.elem_str(s[order.index_get(i)])
+        i += 1
+    }
+    b.end_array()
+}
+
+fn write_deps_field(mut b: JsonBuilder, key: String, deps: Vec[LogicalDependency]) -> void {
+    // Emit in canonical sorted order by canonical encoding.
+    let deps_s = deps.as_slice()
+    let mut order = Vec[i64].with_capacity(deps_s.len())
+    let mut i: i64 = 0
+    while i < deps_s.len() {
+        order.push(i)
+        i += 1
+    }
+    let mut a: i64 = 1
+    while a < order.len() {
+        let cur_idx = order.index_get(a)
+        let cur_key = deps_s[cur_idx].canonical_encoding()
+        let mut j = a
+        while j > 0 && str_less(cur_key, deps_s[order.index_get(j - 1)].canonical_encoding()) {
+            let prev = order.index_get(j - 1)
+            order.index_set(j, prev)
+            j -= 1
+        }
+        order.index_set(j, cur_idx)
+        a += 1
+    }
+    b.begin_field_array(key)
+    let mut k: i64 = 0
+    while k < order.len() {
+        write_dep_elem(b, deps_s[order.index_get(k)])
+        k += 1
+    }
+    b.end_array()
+}
+
+fn read_bounds(cursor: JsonCursor) -> Result[VerificationBounds, String] {
+    if let Err(e) = cursor.expect_object_start() { return Err("bounds: " + json_err_msg(e)) }
+    let mut max_pages: i64 = 0
+    let mut max_generations: i64 = 0
+    let mut max_threads: i64 = 0
+    let mut max_steps: i64 = 0
+    let mut unbounded = false
+    let mut has_pages = false
+    let mut has_gens = false
+    let mut has_threads = false
+    let mut has_steps = false
+    let mut has_unbounded = false
+    let mut seen = HashMap[String, i64].new()
+    while true {
+        let Some(field) = (next_field(cursor, "bounds field")?) else { break }
+        record_key(seen, field, "bounds")?
+        if field == "max_pages" {
+            max_pages = read_i64_field(cursor, "max_pages")?
+            has_pages = true
+        } else if field == "max_generations" {
+            max_generations = read_i64_field(cursor, "max_generations")?
+            has_gens = true
+        } else if field == "max_threads" {
+            max_threads = read_i64_field(cursor, "max_threads")?
+            has_threads = true
+        } else if field == "max_steps" {
+            max_steps = read_i64_field(cursor, "max_steps")?
+            has_steps = true
+        } else if field == "unbounded" {
+            unbounded = read_bool_field(cursor, "unbounded")?
+            has_unbounded = true
+        } else {
+            skip_field(cursor, "bounds skip")?
+        }
+    }
+    if !has_pages || !has_gens || !has_threads || !has_steps || !has_unbounded {
+        return Err("bounds missing required field")
+    }
+    let bounds = VerificationBounds {
+        max_pages: max_pages,
+        max_generations: max_generations,
+        max_threads: max_threads,
+        max_steps: max_steps,
+        unbounded: unbounded,
+    }
+    if !bounds.is_valid() {
+        return Err("bounds contains negative dimension")
+    }
+    return Ok(bounds)
+}
+
+fn read_context(cursor: JsonCursor) -> Result[ContextDigest, String] {
+    if let Err(e) = cursor.expect_object_start() { return Err("context: " + json_err_msg(e)) }
+    let mut toolchain_version = ""
+    let mut proof_format = ""
+    let mut target_triple = ""
+    let mut semantics_version = ""
+    let mut solver_id = ""
+    let mut has_toolchain = false
+    let mut has_format = false
+    let mut has_target = false
+    let mut has_semantics = false
+    let mut has_solver = false
+    let mut seen = HashMap[String, i64].new()
+    while true {
+        let Some(field) = (next_field(cursor, "context field")?) else { break }
+        record_key(seen, field, "context")?
+        if field == "toolchain_version" {
+            toolchain_version = read_str_field(cursor, "toolchain_version")?
+            has_toolchain = true
+        } else if field == "proof_format" {
+            proof_format = read_str_field(cursor, "proof_format")?
+            has_format = true
+        } else if field == "target_triple" {
+            target_triple = read_str_field(cursor, "target_triple")?
+            has_target = true
+        } else if field == "semantics_version" {
+            semantics_version = read_str_field(cursor, "semantics_version")?
+            has_semantics = true
+        } else if field == "solver_id" {
+            solver_id = read_str_field(cursor, "solver_id")?
+            has_solver = true
+        } else {
+            skip_field(cursor, "context skip")?
+        }
+    }
+    if !has_toolchain || !has_format || !has_target || !has_semantics || !has_solver {
+        return Err("context missing required field")
+    }
+    return Ok(ContextDigest {
+        toolchain_version: toolchain_version,
+        proof_format: proof_format,
+        target_triple: target_triple,
+        semantics_version: semantics_version,
+        solver_id: solver_id,
+    })
+}
+
+fn read_dep(cursor: JsonCursor) -> Result[LogicalDependency, String] {
+    if let Err(e) = cursor.expect_object_start() { return Err("dep: " + json_err_msg(e)) }
+    let mut package_id = ""
+    let mut module_id = ""
+    let mut contract_digest = ""
+    let mut required_bounds = VerificationBounds.bounded(0, 0, 0, 0)
+    let mut has_pkg = false
+    let mut has_mod = false
+    let mut has_contract = false
+    let mut has_bounds = false
+    let mut seen = HashMap[String, i64].new()
+    while true {
+        let Some(field) = (next_field(cursor, "dep field")?) else { break }
+        record_key(seen, field, "dep")?
+        if field == "package_id" {
+            package_id = read_str_field(cursor, "package_id")?
+            has_pkg = true
+        } else if field == "module_id" {
+            module_id = read_str_field(cursor, "module_id")?
+            has_mod = true
+        } else if field == "contract_digest" {
+            contract_digest = read_str_field(cursor, "contract_digest")?
+            has_contract = true
+        } else if field == "required_bounds" {
+            required_bounds = read_bounds(cursor)?
+            has_bounds = true
+        } else {
+            skip_field(cursor, "dep skip")?
+        }
+    }
+    if !has_pkg || !has_mod || !has_contract || !has_bounds {
+        return Err("dep missing required field")
+    }
+    return Ok(LogicalDependency {
+        package_id: package_id,
+        module_id: module_id,
+        contract_digest: contract_digest,
+        required_bounds: required_bounds,
+    })
+}
+
+fn read_deps_array(cursor: JsonCursor) -> Result[Vec[LogicalDependency], String] {
+    if let Err(e) = cursor.expect_array_start() { return Err("deps array: " + json_err_msg(e)) }
+    let mut out = Vec[LogicalDependency].new()
+    while next_elem(cursor, "deps elem")? {
+        let dep = read_dep(cursor)?
+        out.push(move dep)
+    }
+    return Ok(move out)
+}
+
+fn read_str_array(cursor: JsonCursor) -> Result[Vec[String], String] {
+    if let Err(e) = cursor.expect_array_start() { return Err("str array: " + json_err_msg(e)) }
+    let mut out = Vec[String].new()
+    while next_elem(cursor, "str elem")? {
+        out.push(read_str_field(cursor, "str value")?)
+    }
+    return Ok(move out)
+}
+
+pub fn proof_cert_to_json(cert: ProofCertificate) -> String {
+    let mut b = JsonBuilder.new()
+    defer b.close()
+    b.begin_object()
+    b.field_i64("schema_version", PROOF_ENCAP_SCHEMA_VERSION)
+    write_deps_field(b, "assumptions", cert.assumptions)
+    write_bounds_field(b, "bounds", cert.bounds)
+    b.field_str("evidence_digest", cert.evidence_digest)
+    b.field_str("solver_status", solver_status_name(cert.solver_status))
+    b.field_str("theorem_digest", cert.theorem_digest)
+    write_context_field(b, "verification_context", cert.verification_context)
+    b.end_object()
+    return b.finish()
+}
+
+pub fn proof_cert_from_json(json: String) -> Result[ProofCertificate, String] {
+    let cursor = JsonCursor.new(json)
+    if let Err(e) = cursor.expect_object_start() { return Err("proof_cert: " + json_err_msg(e)) }
+    let mut schema_version: i64 = 0
+    let mut has_schema = false
+    let mut theorem_digest = ""
+    let mut has_theorem = false
+    let mut evidence_digest = ""
+    let mut has_evidence = false
+    let mut solver_status = SolverStatus.Unknown
+    let mut has_status = false
+    let mut bounds = VerificationBounds.bounded(0, 0, 0, 0)
+    let mut has_bounds = false
+    let mut context = ContextDigest {
+        toolchain_version: "",
+        proof_format: "",
+        target_triple: "",
+        semantics_version: "",
+        solver_id: "",
+    }
+    let mut has_context = false
+    let mut assumptions = Vec[LogicalDependency].new()
+    let mut has_assumptions = false
+    let mut seen = HashMap[String, i64].new()
+    while true {
+        let Some(field) = (next_field(cursor, "proof_cert field")?) else { break }
+        record_key(seen, field, "proof_cert")?
+        if field == "schema_version" {
+            schema_version = read_i64_field(cursor, "schema_version")?
+            has_schema = true
+        } else if field == "theorem_digest" {
+            theorem_digest = read_str_field(cursor, "theorem_digest")?
+            has_theorem = true
+        } else if field == "evidence_digest" {
+            evidence_digest = read_str_field(cursor, "evidence_digest")?
+            has_evidence = true
+        } else if field == "solver_status" {
+            let text = read_str_field(cursor, "solver_status")?
+            solver_status = parse_solver_status(text)?
+            has_status = true
+        } else if field == "bounds" {
+            bounds = read_bounds(cursor)?
+            has_bounds = true
+        } else if field == "verification_context" {
+            context = read_context(cursor)?
+            has_context = true
+        } else if field == "assumptions" {
+            assumptions = read_deps_array(cursor)?
+            has_assumptions = true
+        } else {
+            skip_field(cursor, "proof_cert skip")?
+        }
+    }
+    if let Err(e) = cursor.expect_eof() { return Err("proof_cert eof: " + json_err_msg(e)) }
+    if !has_schema || schema_version != PROOF_ENCAP_SCHEMA_VERSION {
+        return Err("unsupported schema_version")
+    }
+    if !has_theorem || !has_evidence || !has_status || !has_bounds || !has_context || !has_assumptions {
+        return Err("proof_cert missing required field")
+    }
+    return Ok(ProofCertificate {
+        theorem_digest: theorem_digest,
+        assumptions: move assumptions,
+        verification_context: context,
+        bounds: bounds,
+        evidence_digest: evidence_digest,
+        solver_status: solver_status,
+    })
+}
+
+pub fn provider_cert_to_json(cert: ProviderCertificate) -> String {
+    let mut b = JsonBuilder.new()
+    defer b.close()
+    b.begin_object()
+    b.field_i64("schema_version", PROOF_ENCAP_SCHEMA_VERSION)
+    write_bounds_field(b, "bounds", cert.bounds)
+    b.field_str("contract_digest", cert.contract_digest)
+    write_deps_field(b, "dependencies", cert.dependencies)
+    b.field_bool("discharged", cert.discharged)
+    b.field_str("implementation_digest", cert.implementation_digest)
+    b.field_str("module_id", cert.module_id)
+    b.field_str("package_id", cert.package_id)
+    b.field_str("refinement_evidence_digest", cert.refinement_evidence_digest)
+    b.field_str("solver_status", solver_status_name(cert.solver_status))
+    write_context_field(b, "verification_context", cert.verification_context)
+    b.end_object()
+    return b.finish()
+}
+
+pub fn provider_cert_from_json(json: String) -> Result[ProviderCertificate, String] {
+    let cursor = JsonCursor.new(json)
+    if let Err(e) = cursor.expect_object_start() { return Err("provider_cert: " + json_err_msg(e)) }
+    let mut schema_version: i64 = 0
+    let mut has_schema = false
+    let mut package_id = ""
+    let mut has_pkg = false
+    let mut module_id = ""
+    let mut has_mod = false
+    let mut contract_digest = ""
+    let mut has_contract = false
+    let mut implementation_digest = ""
+    let mut has_impl = false
+    let mut refinement_evidence_digest = ""
+    let mut has_ref = false
+    let mut discharged = false
+    let mut has_discharged = false
+    let mut solver_status = SolverStatus.Unknown
+    let mut has_status = false
+    let mut bounds = VerificationBounds.bounded(0, 0, 0, 0)
+    let mut has_bounds = false
+    let mut context = ContextDigest {
+        toolchain_version: "",
+        proof_format: "",
+        target_triple: "",
+        semantics_version: "",
+        solver_id: "",
+    }
+    let mut has_context = false
+    let mut dependencies = Vec[LogicalDependency].new()
+    let mut has_deps = false
+    let mut seen = HashMap[String, i64].new()
+    while true {
+        let Some(field) = (next_field(cursor, "provider_cert field")?) else { break }
+        record_key(seen, field, "provider_cert")?
+        if field == "schema_version" {
+            schema_version = read_i64_field(cursor, "schema_version")?
+            has_schema = true
+        } else if field == "package_id" {
+            package_id = read_str_field(cursor, "package_id")?
+            has_pkg = true
+        } else if field == "module_id" {
+            module_id = read_str_field(cursor, "module_id")?
+            has_mod = true
+        } else if field == "contract_digest" {
+            contract_digest = read_str_field(cursor, "contract_digest")?
+            has_contract = true
+        } else if field == "implementation_digest" {
+            implementation_digest = read_str_field(cursor, "implementation_digest")?
+            has_impl = true
+        } else if field == "refinement_evidence_digest" {
+            refinement_evidence_digest = read_str_field(cursor, "refinement_evidence_digest")?
+            has_ref = true
+        } else if field == "discharged" {
+            discharged = read_bool_field(cursor, "discharged")?
+            has_discharged = true
+        } else if field == "solver_status" {
+            let text = read_str_field(cursor, "solver_status")?
+            solver_status = parse_solver_status(text)?
+            has_status = true
+        } else if field == "bounds" {
+            bounds = read_bounds(cursor)?
+            has_bounds = true
+        } else if field == "verification_context" {
+            context = read_context(cursor)?
+            has_context = true
+        } else if field == "dependencies" {
+            dependencies = read_deps_array(cursor)?
+            has_deps = true
+        } else {
+            skip_field(cursor, "provider_cert skip")?
+        }
+    }
+    if let Err(e) = cursor.expect_eof() { return Err("provider_cert eof: " + json_err_msg(e)) }
+    if !has_schema || schema_version != PROOF_ENCAP_SCHEMA_VERSION {
+        return Err("unsupported schema_version")
+    }
+    if !has_pkg || !has_mod || !has_contract || !has_impl || !has_ref ||
+        !has_discharged || !has_status || !has_bounds || !has_context || !has_deps {
+        return Err("provider_cert missing required field")
+    }
+    return Ok(ProviderCertificate {
+        package_id: package_id,
+        module_id: module_id,
+        contract_digest: contract_digest,
+        implementation_digest: implementation_digest,
+        refinement_evidence_digest: refinement_evidence_digest,
+        verification_context: context,
+        bounds: bounds,
+        solver_status: solver_status,
+        discharged: discharged,
+        dependencies: move dependencies,
+    })
+}
+
+pub fn contract_descriptor_to_json(desc: AbstractContractDescriptor) -> String {
+    let mut b = JsonBuilder.new()
+    defer b.close()
+    b.begin_object()
+    b.field_i64("schema_version", PROOF_ENCAP_SCHEMA_VERSION)
+    write_sorted_str_array(b, "abstract_invariants", desc.abstract_invariants)
+
+    // Canonical order for abstract_types by canonical_encoding.
+    let types_s = desc.abstract_types.as_slice()
+    let mut t_order = Vec[i64].with_capacity(types_s.len())
+    let mut ti: i64 = 0
+    while ti < types_s.len() { t_order.push(ti); ti += 1 }
+    let mut ta: i64 = 1
+    while ta < t_order.len() {
+        let cur = t_order.index_get(ta)
+        let cur_k = types_s[cur].canonical_encoding()
+        let mut tj = ta
+        while tj > 0 && str_less(cur_k, types_s[t_order.index_get(tj - 1)].canonical_encoding()) {
+            let prev = t_order.index_get(tj - 1)
+            t_order.index_set(tj, prev)
+            tj -= 1
+        }
+        t_order.index_set(tj, cur)
+        ta += 1
+    }
+    b.begin_field_array("abstract_types")
+    let mut tk: i64 = 0
+    while tk < t_order.len() {
+        let ti_idx = t_order.index_get(tk)
+        b.begin_object()
+        b.field_bool("linear_token", types_s[ti_idx].linear_token)
+        b.field_str("name", types_s[ti_idx].name)
+        b.field_bool("noncopyable", types_s[ti_idx].noncopyable)
+        b.field_str("ownership_flags", types_s[ti_idx].ownership_flags)
+        b.end_object()
+        tk += 1
+    }
+    b.end_array()
+
+    b.field_str("arithmetic_semantics", desc.arithmetic_semantics)
+    write_sorted_str_array(b, "concurrency_assumptions", desc.concurrency_assumptions)
+    write_sorted_str_array(b, "framing_effects", desc.framing_effects)
+
+    // Canonical order for ghost_defs by contract_encoding.
+    let ghosts_s = desc.ghost_defs.as_slice()
+    let mut g_order = Vec[i64].with_capacity(ghosts_s.len())
+    let mut gi: i64 = 0
+    while gi < ghosts_s.len() { g_order.push(gi); gi += 1 }
+    let mut ga: i64 = 1
+    while ga < g_order.len() {
+        let cur = g_order.index_get(ga)
+        let cur_k = ghosts_s[cur].contract_encoding()
+        let mut gj = ga
+        while gj > 0 && str_less(cur_k, ghosts_s[g_order.index_get(gj - 1)].contract_encoding()) {
+            let prev = g_order.index_get(gj - 1)
+            g_order.index_set(gj, prev)
+            gj -= 1
+        }
+        g_order.index_set(gj, cur)
+        ga += 1
+    }
+    b.begin_field_array("ghost_defs")
+    let mut gk: i64 = 0
+    while gk < g_order.len() {
+        let gi_idx = g_order.index_get(gk)
+        b.begin_object()
+        if ghosts_s[gi_idx].is_transparent {
+            b.field_str("body", ghosts_s[gi_idx].body)
+        } else {
+            b.field_str("body", "")
+        }
+        b.field_bool("is_transparent", ghosts_s[gi_idx].is_transparent)
+        b.field_str("name", ghosts_s[gi_idx].name)
+        b.field_str("signature", ghosts_s[gi_idx].signature)
+        b.end_object()
+        gk += 1
+    }
+    b.end_array()
+
+    write_deps_field(b, "imported_dependencies", desc.imported_dependencies)
+    write_sorted_str_array(b, "layout_assumptions", desc.layout_assumptions)
+    write_sorted_str_array(b, "memory_model_assumptions", desc.memory_model_assumptions)
+    b.field_str("module_id", desc.module_id)
+    b.field_str("package_id", desc.package_id)
+    write_sorted_str_array(b, "postconditions", desc.postconditions)
+    write_sorted_str_array(b, "preconditions", desc.preconditions)
+    write_sorted_str_array(b, "transition_guarantees", desc.transition_guarantees)
+    b.field_str("verification_semantics", desc.verification_semantics)
+    b.end_object()
+    return b.finish()
+}
+
+fn read_abstract_type(cursor: JsonCursor) -> Result[AbstractTypeIdentity, String] {
+    if let Err(e) = cursor.expect_object_start() { return Err("abstract_type: " + json_err_msg(e)) }
+    let mut name = ""
+    let mut noncopyable = false
+    let mut linear_token = false
+    let mut ownership_flags = ""
+    let mut has_name = false
+    let mut has_nc = false
+    let mut has_lt = false
+    let mut has_flags = false
+    let mut seen = HashMap[String, i64].new()
+    while true {
+        let Some(field) = (next_field(cursor, "abstract_type field")?) else { break }
+        record_key(seen, field, "abstract_type")?
+        if field == "name" {
+            name = read_str_field(cursor, "name")?
+            has_name = true
+        } else if field == "noncopyable" {
+            noncopyable = read_bool_field(cursor, "noncopyable")?
+            has_nc = true
+        } else if field == "linear_token" {
+            linear_token = read_bool_field(cursor, "linear_token")?
+            has_lt = true
+        } else if field == "ownership_flags" {
+            ownership_flags = read_str_field(cursor, "ownership_flags")?
+            has_flags = true
+        } else {
+            skip_field(cursor, "abstract_type skip")?
+        }
+    }
+    if !has_name || !has_nc || !has_lt || !has_flags {
+        return Err("abstract_type missing required field")
+    }
+    return Ok(AbstractTypeIdentity {
+        name: name,
+        noncopyable: noncopyable,
+        linear_token: linear_token,
+        ownership_flags: ownership_flags,
+    })
+}
+
+fn read_ghost_def(cursor: JsonCursor) -> Result[GhostDefinition, String] {
+    if let Err(e) = cursor.expect_object_start() { return Err("ghost_def: " + json_err_msg(e)) }
+    let mut name = ""
+    let mut signature = ""
+    let mut is_transparent = false
+    let mut body = ""
+    let mut has_name = false
+    let mut has_sig = false
+    let mut has_trans = false
+    let mut has_body = false
+    let mut seen = HashMap[String, i64].new()
+    while true {
+        let Some(field) = (next_field(cursor, "ghost_def field")?) else { break }
+        record_key(seen, field, "ghost_def")?
+        if field == "name" {
+            name = read_str_field(cursor, "name")?
+            has_name = true
+        } else if field == "signature" {
+            signature = read_str_field(cursor, "signature")?
+            has_sig = true
+        } else if field == "is_transparent" {
+            is_transparent = read_bool_field(cursor, "is_transparent")?
+            has_trans = true
+        } else if field == "body" {
+            body = read_str_field(cursor, "body")?
+            has_body = true
+        } else {
+            skip_field(cursor, "ghost_def skip")?
+        }
+    }
+    if !has_name || !has_sig || !has_trans || !has_body {
+        return Err("ghost_def missing required field")
+    }
+    return Ok(GhostDefinition {
+        name: name,
+        signature: signature,
+        is_transparent: is_transparent,
+        body: body,
+    })
+}
+
+pub fn contract_descriptor_from_json(json: String) -> Result[AbstractContractDescriptor, String] {
+    let cursor = JsonCursor.new(json)
+    if let Err(e) = cursor.expect_object_start() { return Err("contract: " + json_err_msg(e)) }
+    let mut schema_version: i64 = 0
+    let mut has_schema = false
+    let mut package_id = ""
+    let mut has_pkg = false
+    let mut module_id = ""
+    let mut has_mod = false
+    let mut arithmetic_semantics = ""
+    let mut has_arith = false
+    let mut verification_semantics = ""
+    let mut has_ver_sem = false
+    let mut preconditions = Vec[String].new()
+    let mut has_pre = false
+    let mut postconditions = Vec[String].new()
+    let mut has_post = false
+    let mut abstract_invariants = Vec[String].new()
+    let mut has_inv = false
+    let mut transition_guarantees = Vec[String].new()
+    let mut has_trans = false
+    let mut framing_effects = Vec[String].new()
+    let mut has_effects = false
+    let mut concurrency_assumptions = Vec[String].new()
+    let mut has_conc = false
+    let mut memory_model_assumptions = Vec[String].new()
+    let mut has_mem = false
+    let mut layout_assumptions = Vec[String].new()
+    let mut has_layout = false
+    let mut abstract_types = Vec[AbstractTypeIdentity].new()
+    let mut has_types = false
+    let mut ghost_defs = Vec[GhostDefinition].new()
+    let mut has_ghosts = false
+    let mut imported_dependencies = Vec[LogicalDependency].new()
+    let mut has_deps = false
+    let mut seen = HashMap[String, i64].new()
+    while true {
+        let Some(field) = (next_field(cursor, "contract field")?) else { break }
+        record_key(seen, field, "contract")?
+        if field == "schema_version" {
+            schema_version = read_i64_field(cursor, "schema_version")?
+            has_schema = true
+        } else if field == "package_id" {
+            package_id = read_str_field(cursor, "package_id")?
+            has_pkg = true
+        } else if field == "module_id" {
+            module_id = read_str_field(cursor, "module_id")?
+            has_mod = true
+        } else if field == "arithmetic_semantics" {
+            arithmetic_semantics = read_str_field(cursor, "arithmetic_semantics")?
+            has_arith = true
+        } else if field == "verification_semantics" {
+            verification_semantics = read_str_field(cursor, "verification_semantics")?
+            has_ver_sem = true
+        } else if field == "preconditions" {
+            preconditions = read_str_array(cursor)?
+            has_pre = true
+        } else if field == "postconditions" {
+            postconditions = read_str_array(cursor)?
+            has_post = true
+        } else if field == "abstract_invariants" {
+            abstract_invariants = read_str_array(cursor)?
+            has_inv = true
+        } else if field == "transition_guarantees" {
+            transition_guarantees = read_str_array(cursor)?
+            has_trans = true
+        } else if field == "framing_effects" {
+            framing_effects = read_str_array(cursor)?
+            has_effects = true
+        } else if field == "concurrency_assumptions" {
+            concurrency_assumptions = read_str_array(cursor)?
+            has_conc = true
+        } else if field == "memory_model_assumptions" {
+            memory_model_assumptions = read_str_array(cursor)?
+            has_mem = true
+        } else if field == "layout_assumptions" {
+            layout_assumptions = read_str_array(cursor)?
+            has_layout = true
+        } else if field == "abstract_types" {
+            expect_array(cursor, "abstract_types")?
+            while next_elem(cursor, "abstract_types elem")? {
+                let t = read_abstract_type(cursor)?
+                abstract_types.push(t)
+            }
+            has_types = true
+        } else if field == "ghost_defs" {
+            expect_array(cursor, "ghost_defs")?
+            while next_elem(cursor, "ghost_defs elem")? {
+                let g = read_ghost_def(cursor)?
+                ghost_defs.push(g)
+            }
+            has_ghosts = true
+        } else if field == "imported_dependencies" {
+            imported_dependencies = read_deps_array(cursor)?
+            has_deps = true
+        } else {
+            skip_field(cursor, "contract skip")?
+        }
+    }
+    if let Err(e) = cursor.expect_eof() { return Err("contract eof: " + json_err_msg(e)) }
+    if !has_schema || schema_version != PROOF_ENCAP_SCHEMA_VERSION {
+        return Err("unsupported schema_version")
+    }
+    if !has_pkg || !has_mod || !has_arith || !has_ver_sem || !has_pre || !has_post ||
+        !has_inv || !has_trans || !has_effects || !has_conc || !has_mem || !has_layout ||
+        !has_types || !has_ghosts || !has_deps {
+        return Err("contract missing required field")
+    }
+    return Ok(AbstractContractDescriptor {
+        package_id: package_id,
+        module_id: module_id,
+        preconditions: move preconditions,
+        postconditions: move postconditions,
+        abstract_invariants: move abstract_invariants,
+        transition_guarantees: move transition_guarantees,
+        framing_effects: move framing_effects,
+        abstract_types: move abstract_types,
+        ghost_defs: move ghost_defs,
+        concurrency_assumptions: move concurrency_assumptions,
+        memory_model_assumptions: move memory_model_assumptions,
+        layout_assumptions: move layout_assumptions,
+        arithmetic_semantics: arithmetic_semantics,
+        verification_semantics: verification_semantics,
+        imported_dependencies: move imported_dependencies,
+    })
+}

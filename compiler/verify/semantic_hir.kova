@@ -16,6 +16,15 @@ import stage1.kova_syntax_arena.{AstSpan, SyntaxTokenStream, lex_syntax_source}
 import stage1.storage.map.{DomainMap, DomainSet}
 import stage1.storage.vec.{DomainVec}
 import std.text.{contains}
+import stage1.kova_hir_proof_index.{ModuleProofIndex, ProofTarget, SccSummary, SummaryKind}
+import stage1.kova_hir_region_effect.{HirVisit, WriteSetSummary, RegionRootKind, effect_walk, empty_write_set, walk_hir_effects, encode_hir_trace, finalize_effect_digest}
+import stage1.kova_hir_model.{HIR_CONTRACT_REQUIRES, HIR_CONTRACT_ENSURES}
+import stage1.verify.termination.{HIR_CONTRACT_DECREASES}
+import stage1.verify.proof_encap.{AbstractContractDescriptor, AbstractTypeIdentity, GhostDefinition, LogicalDependency, VerificationBounds, compute_contract_digest}
+import stage1.verify.semantic_closure.{implementation_digest}
+import stage1.build_dag_json.{build_less}
+import std.collections.{Vec}
+import std.crypto.{blake3_hex}
 import stage1.verify.smt_emit.{smt_type_from_hir}
 import stage1.verify.hir_to_smt.{VerifyVcGoal, HIR_CONTRACT_LOOP_INVARIANT}
 import stage1.verify.semantic_closure.{SemanticGraph, semantic_field}
@@ -360,4 +369,172 @@ pub fn theory_diagnostic(hir: TypedHir, f: HirFunc, streams: DomainVec[SyntaxTok
     let detail = out.finish()
     if detail == "" { return "" }
     return ". Possible cost:" + detail + ". Strengthen operand bounds or split the obligation."
+}
+
+// Indexed by the S1 condensation order, never by a source location. Internal
+// calls do not become logical dependencies of their own induction hypothesis.
+pub struct ComponentPlan {
+    pub identity: LogicalDependency,
+    pub kind: SummaryKind,
+    pub members: DomainVec[u32],
+    pub dependencies: DomainVec[LogicalDependency],
+    pub implementation: String,
+    pub frame: String,
+    pub measure: String,
+    pub assumptions: String,
+    pub inline_cost: i64,
+    pub complete: bool,
+}
+
+fn descriptor(pkg: String, module_id: String, t: ProofTarget) -> AbstractContractDescriptor {
+    let mut layout = Vec[String].new()
+    layout.push(t.abi_digest)
+    layout.push(t.data_layout_digest)
+    layout.push(f"{t.triple}/{t.byte_order}/{t.pointer_bits}/{t.pointer_align}")
+    let mut memory = Vec[String].new()
+    memory.push("kova.memory.v1")
+    return AbstractContractDescriptor {
+        package_id: pkg, module_id: module_id, preconditions: Vec[String].new(), postconditions: Vec[String].new(),
+        abstract_invariants: Vec[String].new(), transition_guarantees: Vec[String].new(),
+        framing_effects: Vec[String].new(), abstract_types: Vec[AbstractTypeIdentity].new(),
+        ghost_defs: Vec[GhostDefinition].new(), concurrency_assumptions: Vec[String].new(),
+        memory_model_assumptions: move memory, layout_assumptions: move layout,
+        arithmetic_semantics: t.arithmetic_semantics, verification_semantics: "smt.v3-fv053/" + t.assertion_profile,
+        imported_dependencies: Vec[LogicalDependency].new(),
+    }
+}
+
+fn predicate_digest(hir: TypedHir, index: ModuleProofIndex, c: HirContract,
+                    mut desc: AbstractContractDescriptor) -> Result[String, String] {
+    let f = hir.funcs.index_get(hir_i64(c.owner_id))
+    let body = hir.bodies.get(hir_i64(f.body_id)) ?? { return Err("missing predicate owner") }
+    let mut walk = effect_walk()
+    walk.direct_only = true
+    let mut effects = empty_write_set()
+    walk_hir_effects(hir, c.owner_id, walk, HirVisit { kind: 0, id: c.expr_id },
+        DomainVec[WriteSetSummary].new(), mut effects)
+    let mut encoded = Buf.new()
+    defer encoded.drop()
+    if !effects.complete || !encode_hir_trace(hir, walk, hir_i64(body.local_start), mut encoded) {
+        return Err("incomplete typed predicate")
+    }
+    for id in walk.callees {
+        let dep = index.functions.get(hir_i64(id)) ?? { return Err("unresolved contract dependency") }
+        let component = index.components.index_get(hir_i64(dep.scc_id))
+        if !component.complete { return Err("incomplete transparent definition") }
+        desc.ghost_defs.push(GhostDefinition { name: dep.instance.concrete_fn_id,
+            signature: dep.instance.signature_digest, is_transparent: true, body: component.component_key })
+    }
+    return Ok(blake3_hex(encoded.finish()))
+}
+
+fn plan_component(hir: TypedHir, index: ModuleProofIndex, scc: SccSummary,
+                  annotations: DomainMap[i64, DomainVec[HirContract]], plans: DomainVec[ComponentPlan]) -> ComponentPlan {
+    let first = index.functions.index_get(hir_i64(scc.members.index_get(0))).instance
+    let mut names = Buf.new()
+    defer names.drop()
+    for id in scc.members { names.append(semantic_field(index.functions.index_get(hir_i64(id)).instance.concrete_fn_id)) }
+    let subject = if scc.recursive { blake3_hex(names.finish()) } else { first.concrete_fn_id }
+    let module_id = first.module_id + "/fv/" + subject
+    let mut desc = descriptor(first.package_id, module_id, index.target)
+    let mut bodies = Buf.new()
+    defer bodies.drop()
+    let mut frames = Buf.new()
+    defer frames.drop()
+    let mut measures = Buf.new()
+    defer measures.drop()
+    let mut complete = scc.complete
+    let mut opaque = true
+    let mut cost: i64 = 0
+    for id in scc.members {
+        let row = index.functions.index_get(hir_i64(id))
+        let key = row.instance.concrete_fn_id
+        let f = hir.funcs.index_get(hir_i64(id))
+        cost += row.expressions.len()
+        complete = complete && row.complete && row.instance.complete && row.effects.complete &&
+            row.instance.package_id == first.package_id && row.instance.module_id == first.module_id
+        bodies.append(key + semantic_field(row.body_digest))
+        frames.append(key + semantic_field(row.effects.digest))
+        desc.abstract_types.push(AbstractTypeIdentity { name: key, noncopyable: false, linear_token: false,
+            ownership_flags: row.instance.signature_digest + f"/{f.cbpir_flags}/{f.effect_flags}" })
+        for inv in row.invariant_dependencies { desc.abstract_invariants.push(key + inv) }
+        let mut public_effects = row.effects
+        public_effects.effects = empty_write_set().effects
+        for effect in row.effects.effects {
+            if let RegionRootKind.Local = effect.root_kind { continue }
+            public_effects.effects.push(effect)
+        }
+        finalize_effect_digest(hir, id, mut public_effects)
+        desc.framing_effects.push(key + public_effects.digest)
+        desc.concurrency_assumptions.push(key + f"/suspend={row.effects.may_suspend}/escape={row.effects.may_escape}")
+        desc.transition_guarantees.push(key + f"/normal/abort={row.effects.may_abort}")
+        let mut post = false
+        let mut decreases = false
+        if let Some(items) = annotations.get(hir_i64(id)) {
+            for i in 0..items.len() {
+                let c = items.index_get(i)
+                let predicate = predicate_digest(hir, index, c, mut desc) catch { complete = false; continue }
+                let ordered = key + semantic_field(fmt_i64(i)) + predicate
+                if c.kind == HIR_CONTRACT_REQUIRES { desc.preconditions.push(ordered) }
+                else if c.kind == HIR_CONTRACT_ENSURES { desc.postconditions.push(ordered); post = true }
+                else if c.kind == HIR_CONTRACT_DECREASES {
+                    desc.transition_guarantees.push(ordered)
+                    measures.append(ordered)
+                    decreases = true
+                } else { complete = false }
+            }
+        }
+        if scc.recursive && (!post || !decreases) { complete = false }
+        opaque = opaque && post
+    }
+    let own_cost = cost
+    let deps = DomainVec[LogicalDependency].new()
+    let digests = DomainVec[String].new()
+    for other in scc.outgoing {
+        let child = plans.index_get(hir_i64(other))
+        complete = complete && child.complete
+        let dep = child.identity
+        deps.push(dep)
+        desc.imported_dependencies.push(dep)
+        digests.push(dep.digest())
+        if let SummaryKind.ExactBody = child.kind {
+            cost += child.inline_cost
+            if child.inline_cost > 256 || cost - own_cost > 2048 { complete = false }
+        }
+    }
+    digests.sort_by(build_less)
+    let mut inputs = Buf.new()
+    defer inputs.drop()
+    for digest in digests { inputs.append(semantic_field(digest)) }
+    let assumptions = blake3_hex(inputs.finish())
+    let frame = blake3_hex(frames.finish())
+    let implementation = implementation_digest(subject, blake3_hex(bodies.finish()), assumptions,
+        index.target.data_layout_digest, frame)
+    // Exact summaries expose their bodies. Never treat an inlined dependency
+    // as opaque just because a provider certificate happens to be present.
+    if !opaque {
+        desc.ghost_defs.push(GhostDefinition { name: subject, signature: first.signature_digest,
+            is_transparent: true, body: implementation })
+    }
+    let identity = LogicalDependency { package_id: first.package_id, module_id: module_id,
+        contract_digest: compute_contract_digest(desc), required_bounds: VerificationBounds.unrestricted() }
+    return ComponentPlan { identity: identity, members: scc.members, dependencies: deps,
+        kind: if !complete { SummaryKind.Unsupported } else if scc.recursive { SummaryKind.RecursiveComponent }
+              else if opaque { SummaryKind.AbstractContract } else { SummaryKind.ExactBody },
+        implementation: implementation, frame: frame, measure: blake3_hex(measures.finish()),
+        assumptions: assumptions, inline_cost: cost, complete: complete }
+}
+
+pub fn component_plans(hir: TypedHir, contracts: DomainVec[HirContract],
+                       index: ModuleProofIndex) -> DomainVec[ComponentPlan] {
+    let annotations = DomainMap[i64, DomainVec[HirContract]].new()
+    for c in contracts {
+        if c.kind == HIR_CONTRACT_INVARIANT || c.kind == HIR_CONTRACT_LOOP_INVARIANT { continue }
+        let id = hir_i64(c.owner_id)
+        if !annotations.contains(id) { let _ = annotations.insert(id, DomainVec[HirContract].new()) }
+        annotations.index_get(id).push(c)
+    }
+    let plans = DomainVec[ComponentPlan].with_capacity(index.components.len())
+    for scc in index.components { plans.push(plan_component(hir, index, scc, annotations, plans)) }
+    return plans
 }
