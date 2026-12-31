@@ -1,5 +1,3 @@
-// Train-only worker shards. Each slot has one writer. The process collector
-// retains the shard after thread exit and snapshots it before domain shutdown.
 #include "kova/runtime/rt_core.h"
 #include "kova/runtime/rt_perf_counters.h"
 #include <stdatomic.h>
@@ -7,6 +5,125 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "kpgo_internal.h"
+
+_Thread_local kpgo_tls_state kpgo_tls;
+kpgo_mapping *kpgo_current;
+static atomic_flag registration = ATOMIC_FLAG_INIT;
+static uint32_t generation;
+
+void kpgo_lock(void) {
+    while (atomic_flag_test_and_set_explicit(&registration, memory_order_acquire)) {}
+}
+
+void kpgo_unlock(void) {
+    atomic_flag_clear_explicit(&registration, memory_order_release);
+}
+
+static uint64_t aligned(uint64_t n, uint64_t a) {
+    return (n + a - 1) & ~(a - 1);
+}
+
+bool kpgo_open(kpgo_mapping *m, const kpgo_config *cfg) {
+    uint16_t endian = 1;
+    if (!cfg || !cfg->output || !*cfg->output || !cfg->catalog || cfg->catalog_bytes < 160 ||
+        !cfg->workers || (cfg->symbol_count && !cfg->symbols) || *(uint8_t *)&endian != 1) return false;
+    const uint8_t *catalog = cfg->catalog;
+    uint64_t limit = cfg->limit_bytes ? cfg->limit_bytes : 256u << 20;
+    uint64_t dict = aligned(sizeof(kpgo_header) + (uint64_t)cfg->catalog_bytes, 8);
+    uint64_t dir = aligned(dict + (uint64_t)cfg->symbol_count * sizeof(kpgo_symbol), 64);
+    uint64_t stride = aligned(sizeof(kpgo_shard) + 8ull * cfg->counters + 80ull * cfg->icp_sites, 64);
+    if (dir > KPGO_MAX_BYTES || stride > KPGO_MAX_BYTES) return false;
+    uint64_t span = stride * cfg->workers;
+    uint64_t size = dir + 3 * span + 128;
+    if (size > limit || size > KPGO_MAX_BYTES) {
+        fprintf(stderr, "kpgo: requested mapping exceeds memory limit\n");
+        return false;
+    }
+    if (kova_train_validate_v2(catalog, cfg->catalog_bytes, cfg->counters, cfg->icp_sites)) return false;
+    uint32_t functions;
+    memcpy(&functions, catalog + 24, 4);
+    for (uint32_t i = 0; i < cfg->symbol_count; ++i) {
+        const kpgo_symbol *s = &cfg->symbols[i];
+        if (!s->address || s->reserved || s->function >= functions ||
+            (i && s[-1].address >= s->address)) return false;
+    }
+    kpgo_lock();
+    uint64_t id;
+    if (kpgo_current) { kpgo_unlock(); return false; }
+    m->bytes = (uint32_t)size;
+    if (!kpgo_map(m, cfg->output, &id)) { kpgo_unlock(); return false; }
+    kpgo_header *h = m->header;
+    memcpy(h->magic, "KPR2", 4);
+    h->version = 2;
+    h->endian = 1;
+    h->width = 8;
+    memcpy(h->build, catalog + 112, 32);
+    memcpy(h->compatibility, catalog + 48, 32);
+    memcpy(h->digest, catalog + 80, 32);
+    h->workers = cfg->workers;
+    h->counters = cfg->counters;
+    h->icp_sites = cfg->icp_sites;
+    h->descriptors = sizeof(*h);
+    h->catalog_bytes = cfg->catalog_bytes;
+    h->symbols = cfg->symbol_count;
+    h->directory = (uint32_t)dir;
+    h->stride = (uint32_t)stride;
+    h->snapshots = (uint32_t)(dir + span);
+    h->bytes = m->bytes;
+    h->run_id = id;
+    memcpy(h + 1, catalog, h->catalog_bytes);
+    if (h->symbols) memcpy((char *)h + dict, cfg->symbols, h->symbols * sizeof(kpgo_symbol));
+    h->checksum = kpgo_hash(kpgo_hash(KPGO_FNV, h, offsetof(kpgo_header, checksum)),
+                            h + 1, dir - sizeof(*h));
+    if (memcmp(h + 1, catalog, h->catalog_bytes) || !kpgo_sync(m, true)) {
+        kpgo_unmap(m);
+        kpgo_unlock();
+        return false;
+    }
+    ++generation;
+    atomic_store_explicit(&h->state, KPGO_ACTIVE, memory_order_release);
+    kpgo_current = m;
+    kpgo_unlock();
+    return true;
+}
+
+bool kpgo_worker_enter(void) {
+    kpgo_lock();
+    kpgo_header *h = kpgo_current ? kpgo_current->header : NULL;
+    if (!h || atomic_load(&h->state) != KPGO_ACTIVE) {
+        kpgo_unlock();
+        return false;
+    }
+    if (kpgo_tls.base && kpgo_tls.generation == generation) {
+        kpgo_unlock();
+        return true;
+    }
+    uint32_t id = (uint32_t)atomic_load(&h->allocated);
+    if (id == h->workers) {
+        atomic_store(&h->lost, KPGO_LOSS);
+        kpgo_tls = (kpgo_tls_state){0};
+        kpgo_unlock();
+        return false;
+    }
+    kpgo_shard *s = kpgo_at(h, id);
+    kpgo_tls = (kpgo_tls_state){s->data, (kpgo_icp_cache *)(s->data + h->counters),
+                                id, generation, &s->flags};
+    atomic_store_explicit(&s->owner, id + 1, memory_order_release);
+    atomic_store_explicit(&h->allocated, id + 1, memory_order_release);
+    kpgo_unlock();
+    return true;
+}
+
+void kpgo_detach(void) {
+    kpgo_lock();
+    if (kpgo_current) kpgo_unmap(kpgo_current);
+    kpgo_tls = (kpgo_tls_state){0};
+    kpgo_current = NULL;
+    kpgo_unlock();
+}
+
+// Legacy v1 entry points for modules emitted by kpgo_ir.
 
 typedef struct sample {
     const char *key;

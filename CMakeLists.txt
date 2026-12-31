@@ -20,9 +20,23 @@ if(TARGET kova AND NOT _keel_compiler_only AND NOT CMAKE_CROSSCOMPILING)
             compiler/pgo/kpgo_export.kova --emit-obj --export-only --release -o "${kpgo_export_obj}"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         DEPENDS "${_keel_stage1_exe}" compiler/pgo/kpgo_export.kova compiler/pgo/kpgo_codec.kova
+            compiler/pgo/kpgo_raw.kova compiler/pgo/kpgo_codec_v2.kova
+            compiler/pir/cbpir_pgo_hash.kova
         VERBATIM)
-    add_library(kova_train STATIC runtime/obs/kpgo.c "${kpgo_export_obj}")
-    target_include_directories(kova_train PRIVATE runtime/abi/include)
+    if(WIN32)
+        set(kpgo_mapping runtime/obs/kpgo_mapping_win.c)
+    else()
+        set(kpgo_mapping runtime/obs/kpgo_mapping.c)
+    endif()
+    add_library(kova_train STATIC runtime/obs/kpgo.c ${kpgo_mapping} "${kpgo_export_obj}")
+    target_compile_features(kova_train PRIVATE c_std_11)
+    if(WIN32)
+        target_link_libraries(kova_train PRIVATE advapi32)
+    else()
+        find_package(Threads REQUIRED)
+        target_link_libraries(kova_train PRIVATE Threads::Threads)
+    endif()
+    target_include_directories(kova_train PUBLIC runtime/abi/include)
     set_target_properties(kova_train PROPERTIES PREFIX "lib" SUFFIX ".a")
     add_dependencies(kova kova_train)
     install(TARGETS kova_train ARCHIVE DESTINATION lib)
