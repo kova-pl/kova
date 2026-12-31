@@ -159,6 +159,11 @@ const BLOCK: u8 = 1
 const STMT: u8 = 2
 const WRITE: u8 = 3
 const CALL: u8 = 4
+pub const VISIT_PATTERN: u8 = 5
+pub const VISIT_FIELD: u8 = 6
+pub const VISIT_ARM: u8 = 7
+pub const VISIT_ARM_BODY: u8 = 8
+pub const VISIT_MATCH_END: u8 = 9
 
 // Reuse the traversal stack and trace storage for every body in a module.
 pub struct EffectWalk {
@@ -287,12 +292,16 @@ fn walk_expr(hir: TypedHir, w: EffectWalk, owner: u32, id: u32, e: HirExpr, mut 
     } else if k == HIR_EXPR_MATCH {
         let mut i = hir_i64(e.data2)
         if hir_i64(e.data1) + i * 3 > hir.extra_u32.len() { incomplete(mut out, "missing arms"); return }
+        schedule(w, VISIT_MATCH_END, 0)
         while i > 0 {
             i -= 1
             let start = hir_i64(e.data1) + i * 3
             schedule(w, EXPR, hir.extra_u32.index_get(start + 2))
+            schedule(w, VISIT_ARM_BODY, 0)
             let guard = hir.extra_u32.index_get(start + 1)
             if guard != HIR_NONE { schedule(w, EXPR, guard) }
+            schedule(w, VISIT_PATTERN, hir.extra_u32.index_get(start))
+            schedule(w, VISIT_ARM, hir_u32(i))
         }
         schedule(w, EXPR, e.data0)
     } else if k == HIR_EXPR_ARRAY_LIT || k == HIR_EXPR_TUPLE_LIT || k == HIR_EXPR_TEMPLATE {
@@ -328,7 +337,7 @@ pub fn walk_hir_effects(hir: TypedHir, owner: u32, w: EffectWalk, start: HirVisi
     w.callees.clear()
     w.stack.clear()
     w.stack.push(start)
-    let mut fuel = 4 * (hir.exprs.len() + hir.stmts.len() + hir.blocks.len() + hir.extra_u32.len() + 1)
+    let mut fuel = 4 * (hir.pats.len() + hir.exprs.len() + hir.stmts.len() + hir.blocks.len() + hir.extra_u32.len() + 1)
     while w.stack.len() > 0 {
         fuel -= 1
         if fuel < 0 { incomplete(mut out, "cyclic or exhausted traversal"); break }
@@ -336,6 +345,24 @@ pub fn walk_hir_effects(hir: TypedHir, owner: u32, w: EffectWalk, start: HirVisi
         let id = hir_i64(item.id)
         if item.kind == WRITE { record_place(hir, owner, item.id, RegionAccess.Write, mut out) }
         else if item.kind == CALL { call_effects(hir, w, owner, hir.exprs.index_get(id), summaries, mut out) }
+        else if item.kind == VISIT_PATTERN {
+            let p = hir.pats.get(id) ?? { incomplete(mut out, "missing pattern"); continue }
+            w.trace.push(item)
+            if p.kind == HIR_PAT_VARIANT {
+                schedule_list(hir, w, VISIT_PATTERN, p.data1, builtin.to[u32](p.flags), mut out)
+            } else if p.kind == HIR_PAT_TUPLE || p.kind == HIR_PAT_SLICE || p.kind == HIR_PAT_OR {
+                schedule_list(hir, w, VISIT_PATTERN, p.data0, p.data1, mut out)
+            } else if p.kind == HIR_PAT_STRUCT {
+                let mut n = builtin.to[i64](p.flags)
+                if hir_i64(p.data0) + n * 2 > hir.extra_u32.len() { incomplete(mut out, "missing fields"); continue }
+                while n > 0 {
+                    n -= 1
+                    let pos = hir_i64(p.data0) + n * 2
+                    schedule(w, VISIT_PATTERN, hir.extra_u32.index_get(pos + 1))
+                    schedule(w, VISIT_FIELD, hir.extra_u32.index_get(pos))
+                }
+            } else if p.kind >= HIR_PAT_ERROR { incomplete(mut out, "unsupported pattern") }
+        } else if item.kind > VISIT_PATTERN { w.trace.push(item) }
         else if item.kind == BLOCK {
             let b = hir.blocks.get(id) ?? { incomplete(mut out, "missing block"); continue }
             w.trace.push(item)
