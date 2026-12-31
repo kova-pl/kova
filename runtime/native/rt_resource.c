@@ -1,0 +1,206 @@
+#include "rt_sched_fair.h"
+#include "task_envelope.h"
+#include <string.h>
+
+struct kova_group_shared {
+  void *scheduler;
+  void *pages;
+  kova_frame_counters_t frames;
+};
+
+extern void kova_slots_destroy(void *);
+typedef struct {
+  kova_resource_group_t *group;
+  uint64_t generation;
+} entry_t;
+static entry_t *registry;
+static size_t capacity;
+static keel_lightlock_t guard = KEEL_LIGHTLOCK_INIT;
+
+void kova_rg_lock(void) { keel_lightlock_lock(&guard); }
+void kova_rg_unlock(void) { keel_lightlock_unlock(&guard); }
+
+static kova_resource_group_t *lookup(uint64_t id, uint64_t gen) {
+  if (!id || id > capacity || registry[id - 1].generation != gen)
+    return NULL;
+  return registry[id - 1].group;
+}
+
+kova_resource_group_t *kova_rg_get(uint64_t id, uint64_t gen) {
+  kova_rg_lock();
+  kova_resource_group_t *g = lookup(id, gen);
+  if (g)
+    atomic_fetch_add_explicit(&g->refs, 1, memory_order_relaxed);
+  kova_rg_unlock();
+  return g;
+}
+bool kova_rg_retain(uint64_t id, uint64_t gen) {
+  return kova_rg_get(id, gen) != NULL;
+}
+
+static void dispose(kova_resource_group_t *g) {
+  if (g->workers) {
+    for (uint32_t i = 0; i < g->worker_count; i++)
+      keel_task_aligned_free(atomic_load(&g->workers[i]));
+    free(g->workers);
+  }
+  if (g->shared)
+    kova_slots_destroy(g->shared->pages);
+  keel_task_aligned_free(g->shared);
+  keel_task_aligned_free(g);
+}
+
+void kova_rg_release(uint64_t id, uint64_t gen) {
+  kova_rg_lock();
+  kova_resource_group_t *g = lookup(id, gen);
+  while (g &&
+         atomic_fetch_sub_explicit(&g->refs, 1, memory_order_acq_rel) == 1) {
+    registry[g->id - 1].group = NULL;
+    atomic_store(&g->lifecycle, KOVA_GROUP_RETIRED);
+    kova_resource_group_t *parent = g->parent;
+    kova_rg_unlock();
+    dispose(g);
+    kova_rg_lock();
+    g = parent;
+  }
+  kova_rg_unlock();
+}
+
+bool kova_rg_open_locked(kova_resource_group_t *g) {
+  for (; g; g = g->parent)
+    if (atomic_load(&g->lifecycle) != KOVA_GROUP_OPEN)
+      return false;
+  return true;
+}
+int32_t kova_rg_create(void *scheduler, uint64_t id, uint64_t gen,
+                       const void *config, void *out) {
+  const kova_resource_group_config_t *c = config;
+  if (!scheduler || !out || !c || !c->weight || c->weight > 65535 ||
+      !c->max_parallelism || c->cleanup_bps > 10000 || (!id && gen))
+    return -1;
+  kova_resource_group_t *p = id ? kova_rg_get(id, gen) : NULL;
+  if (id && !p)
+    return -1;
+  kova_resource_group_t *g = keel_task_aligned_alloc(sizeof(*g));
+  if (!g)
+    goto fail;
+  memset(g, 0, sizeof(*g));
+  g->worker_count = p ? p->worker_count : c->max_parallelism;
+  if (g->worker_count > UINT16_MAX)
+    goto fail;
+  g->workers = calloc(g->worker_count, sizeof(*g->workers));
+  g->shared = keel_task_aligned_alloc(sizeof(*g->shared));
+  if (g->shared)
+    memset(g->shared, 0, sizeof(*g->shared));
+  if (!g->workers || !g->shared)
+    goto fail;
+  g->shared->scheduler = scheduler;
+  g->parent = p;
+  g->depth = p ? p->depth + 1 : 1;
+  g->weight = c->weight;
+  g->max_parallelism = c->max_parallelism;
+  g->cpu_rate_ns = c->cpu_rate_ns;
+  g->cpu_burst_ns = c->cpu_burst_ns;
+  g->deadline_rate_ns = c->deadline_rate_ns;
+  g->io_bytes_per_sec = c->io_bytes_per_sec;
+  g->io_ops_per_sec = c->io_ops_per_sec;
+  g->cleanup_bps = c->cleanup_bps;
+  g->flags = c->flags;
+  atomic_init(&g->refs, 1);
+  atomic_init(&g->lifecycle, KOVA_GROUP_OPEN);
+  kova_rg_lock();
+  if (p && (p->shared->scheduler != scheduler ||
+            g->depth > KOVA_GROUP_MAX_DEPTH || !kova_rg_open_locked(p)))
+    goto reject;
+  size_t i = 0;
+  for (; i < capacity; i++) {
+    if (!p && registry[i].group && !registry[i].group->parent &&
+        registry[i].group->shared->scheduler == scheduler &&
+        kova_rg_open_locked(registry[i].group))
+      goto reject;
+  }
+  for (i = 0; i < capacity; i++)
+    if (!registry[i].group && registry[i].generation != UINT64_MAX)
+      break;
+  if (i == capacity) {
+    if (capacity > SIZE_MAX / sizeof(entry_t) - 64)
+      goto reject;
+    entry_t *next = realloc(registry, (capacity + 64) * sizeof(*next));
+    if (!next)
+      goto reject;
+    registry = next;
+    memset(registry + i, 0, 64 * sizeof(*next));
+    capacity += 64;
+  }
+  g->id = i + 1;
+  g->generation = ++registry[i].generation;
+  registry[i].group = g;
+  *(kova_resource_group_handle_t *)out =
+      (kova_resource_group_handle_t){g->id, g->generation};
+  kova_rg_unlock();
+  return 0;
+reject:
+  kova_rg_unlock();
+fail:
+  if (g)
+    dispose(g);
+  if (p)
+    kova_rg_release(id, gen);
+  return -1;
+}
+
+int32_t kova_rg_close(uint64_t id, uint64_t gen) {
+  kova_rg_lock();
+  kova_resource_group_t *g = lookup(id, gen);
+  if (g && atomic_load(&g->lifecycle) == KOVA_GROUP_OPEN) {
+    atomic_store(&g->lifecycle, KOVA_GROUP_CLOSING);
+    atomic_store(&g->lifecycle, KOVA_GROUP_DRAINING);
+  }
+  int result = g ? 0 : -1;
+  kova_rg_unlock();
+  return result;
+}
+
+bool kova_rg_snapshot(uint64_t id, uint64_t gen, void *out) {
+  if (!out)
+    return false;
+  kova_rg_lock();
+  kova_resource_group_t *g = lookup(id, gen);
+  if (g)
+    *(kova_resource_group_snapshot_t *)out =
+        (kova_resource_group_snapshot_t){.id = id, .generation = gen};
+  bool ok = g != NULL;
+  kova_rg_unlock();
+  return ok;
+}
+
+// Worker cells belong to the group. A caller pins the group for the entire
+// borrow, including publication, so empty cells cannot create reference cycles.
+kova_worker_group_state_t *kova_rg_worker(kova_resource_group_t *g,
+                                          uint32_t i) {
+  if (i >= g->worker_count)
+    return NULL;
+  kova_worker_group_state_t *s =
+      atomic_load_explicit(&g->workers[i], memory_order_acquire);
+  if (s)
+    return s;
+  kova_worker_group_state_t *candidate =
+      keel_task_aligned_alloc(sizeof(*candidate));
+  if (!candidate)
+    return NULL;
+  *candidate = (kova_worker_group_state_t){.group = g,
+                                           .worker_index = i,
+                                           .observed_generation = g->generation,
+                                           .active_heap_index = UINT32_MAX};
+  if (atomic_compare_exchange_strong_explicit(&g->workers[i], &s, candidate,
+                                              memory_order_acq_rel,
+                                              memory_order_acquire))
+    return candidate;
+  keel_task_aligned_free(candidate);
+  return s;
+}
+void **kova_rg_pages(kova_resource_group_t *g) {
+  while (g->parent)
+    g = g->parent;
+  return &g->shared->pages;
+}
