@@ -77,6 +77,7 @@ import kova_syntax_expr.{parse_expr, syntax_parser_from_stream}
 import runtime_abi.{
     host_path_dirname, host_path_join, keel_remove_dir, keel_remove_file,
     keel_rt_host_dir_close, keel_rt_host_dir_next, keel_rt_host_dir_open,
+    keel_rt_host_resolve_leaf,
 }
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.map.{DomainMap, DomainSet}
@@ -1292,7 +1293,21 @@ fn replay_trap_matches_entry_requires(report: VerifyReport, fn_name: String, com
 // (keel_remove_file/keel_remove_dir from kova_rt) so the Stage1 self-link stays
 // free of std.fs externs (keel_fs_stream_read) that are absent under
 // KOVA_BOOTSTRAP_WITHOUT_RT_CORE.
-fn replay_remove_tree(path: String) -> void {
+fn replay_is_symlink(path: String) -> bool {
+    if path == "" || path == "/" || path == "\\" { return false }
+    let mut status = DomainBytes.try_with_capacity(4) catch { return true }
+    defer status.drop()
+    let is_link = unsafe { builtin.ptr_cast[*mut i32](status.as_mut_ptr()) }
+    unsafe { *is_link = 0 }
+    let _ = unsafe { keel_rt_host_resolve_leaf(path, is_link) }
+    return unsafe { *is_link } != 0
+}
+
+pub fn replay_remove_tree(path: String) -> void {
+    if replay_is_symlink(path) {
+        let _removed = unsafe { keel_remove_file(path) }
+        return
+    }
     let directory = unsafe { keel_rt_host_dir_open(path) }
     if directory == 0 {
         let _removed = unsafe { keel_remove_file(path) }
@@ -1319,6 +1334,10 @@ fn replay_remove_tree(path: String) -> void {
     while i < names.len() {
         let child = host_path_join(path, names.index_get(i))
         i += 1
+        if replay_is_symlink(child) {
+            let _removed = unsafe { keel_remove_file(child) }
+            continue
+        }
         let child_dir = unsafe { keel_rt_host_dir_open(child) }
         if child_dir != 0 {
             unsafe { keel_rt_host_dir_close(child_dir) }
@@ -1362,7 +1381,7 @@ fn verify_wave_a_find_prior_summary(dir: String, module_path: String,
     return None
 }
 
-fn verify_wave_a_evict_cache_dir(dir: String, keep_key: String, max_entries: i64) -> void {
+pub fn verify_wave_a_evict_cache_dir(dir: String, keep_key: String, max_entries: i64) -> void {
     if max_entries <= 0 { return }
     let names = DomainVec[String].new()
     defer names.destroy()
@@ -1376,7 +1395,7 @@ fn verify_wave_a_evict_cache_dir(dir: String, keep_key: String, max_entries: i64
         i += 1
         if name == keep_name || !starts_with(name, "fwa_") { continue }
         let removed = unsafe { keel_remove_file(host_path_join(dir, name)) }
-        if removed != 0 { excess -= 1 }
+        if removed == 0 { excess -= 1 }
     }
 }
 

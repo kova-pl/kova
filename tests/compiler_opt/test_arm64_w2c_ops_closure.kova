@@ -1,0 +1,614 @@
+//! Regression tests for W2-C ARM64 direct backend opcode & safety fallback closure:
+//! 1. `enc_rbit_32`/`enc_rbit_64`/`enc_clz_32`/`enc_clz_64` encodings & `CBPIR_INTOP_CTZ`
+//!    lowering for 8/16/32/64/128-bit integers (including sentinel bits & `op1=0` safety).
+//! 2. `i128`/`u128` wrapping, checked (`Option[T]`), saturating, and trapping multiplication.
+//! 3. Checked `char` Unicode scalar casts (including `i128`/`u128` high-limb check & float fallback).
+//! 4. `frem` (`CBPIR_OP_REM` on `f32`/`f64`) lowering via `fmodf`/`fmod` with Darwin `_` prefixing
+//!    and live FP temp non-aliasing.
+//! 5. Darwin ARM64 variadic C call guard (`DirectError.Fallback` when `argc > fixed`).
+
+package compiler_opt_arm64_w2c_ops_closure_tests
+
+import stage1.direct_aarch64.arm64_isa.{
+    CodeBuf, Reg, X0, X1, X2, X3, X4, X5, X6, X7, X16, X17, enc_clz_32, enc_clz_64, enc_rbit_32,
+    enc_rbit_64,
+}
+import stage1.direct_aarch64.arm64_lower.{direct_aarch64_lower_raw}
+import stage1.direct_aarch64.arm64_lower_ops.{
+    CleanupEntry, EvalVal, FnLowerCtx, LocalSlot, LoopLabels, PhiIncoming, emit_aapcs64_call_seq,
+    emit_binary_expr,
+}
+import stage1.direct_aarch64.arm64_regalloc.{Operand, RegAlloc}
+import stage1.direct_common.direct_cbpir.{CbpirCursor}
+import stage1.direct_common.direct_obj.{ObjUnit}
+import stage1.direct_common.direct_types.{DirectError, DirectLowerOptions, DirectTarget}
+import stage1.pir.cbpir_format.{
+    CBPIR_BLKF_ENTRY, CBPIR_FLAG_NO_OVERFLOW, CBPIR_INTOP_CHECKED_MUL, CBPIR_INTOP_CTZ,
+    CBPIR_INTOP_SATURATING_MUL, CBPIR_INTOP_WRAPPING_MUL, CBPIR_NONE, CBPIR_OP_CAST,
+    CBPIR_OP_INTOP, CBPIR_OP_MUL, CBPIR_OP_PARAM, CBPIR_OP_REM, CBPIR_OP_RETURN, CBPIR_OP_VAR, CBPIR_TY_CHAR,
+    CBPIR_TY_F32, CBPIR_TY_F64, CBPIR_TY_I8, CBPIR_TY_I16, CBPIR_TY_I32, CBPIR_TY_I64,
+    CBPIR_TY_I128, CBPIR_TY_OPT, CBPIR_TY_U8, CBPIR_TY_U16, CBPIR_TY_U32, CBPIR_TY_U64,
+    CBPIR_TY_U128, CBPIR_TY_VOID, CbpirBlock, CbpirField, CbpirFuncDecl, CbpirInst,
+    CbpirInternPool, CbpirPod, CbpirType,
+}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+
+fn le_word(bytes: DomainBytes, off: i64, width: i64) -> u64 {
+    let mut val: u64 = 0
+    for i in 0..width {
+        let b = bytes.at(off + i) ?? 0
+        val = val | (builtin.to[u64](b) << builtin.bitcast[u64](i * 8))
+    }
+    return val
+}
+
+fn prim_type(kind: u8) -> CbpirType {
+    return CbpirType {
+        kind: kind, flags: 0, tag_bits: 0, align: 0, name_sym: CBPIR_NONE,
+        pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE,
+        extra_start: 0, extra_len: 0,
+    }
+}
+
+fn opt_type(payload_tid: u32) -> CbpirType {
+    return CbpirType {
+        kind: CBPIR_TY_OPT, flags: 0, tag_bits: 0, align: 0, name_sym: CBPIR_NONE,
+        pkg_fp_sym: CBPIR_NONE, first: payload_tid, second: CBPIR_NONE,
+        extra_start: 0, extra_len: 0,
+    }
+}
+
+fn elf64_text_range(elf: DomainBytes) -> (i64, i64) {
+    let shoff = builtin.bitcast[i64](le_word(elf, 40, 8))
+    let text_off = builtin.bitcast[i64](le_word(elf, shoff + 64 + 24, 8))
+    let text_sz = builtin.bitcast[i64](le_word(elf, shoff + 64 + 32, 8))
+    return (text_off, text_sz)
+}
+
+fn bytes_contain_ascii(bytes: DomainBytes, needle: String) -> bool {
+    let nb = needle.as_bytes()
+    if nb.len() == 0 { return true }
+    if nb.len() > bytes.len() { return false }
+    let limit = bytes.len() - nb.len()
+    for i in 0..(limit + 1) {
+        let mut ok = true
+        for j in 0..nb.len() {
+            let b = bytes.at(i + j) ?? 0
+            if b != nb[j] { ok = false; break }
+        }
+        if ok { return true }
+    }
+    return false
+}
+
+fn lower_pool(pool: CbpirInternPool, target: DirectTarget, source_name: String) -> Result[DomainBytes, DirectError] {
+    let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false) catch err {
+        return Err(DirectError.InvalidCbpir(err))
+    }
+    defer blob.drop()
+    let addr = unsafe { builtin.lossy_to[i64](builtin.addr(blob.as_mut_ptr())) }
+    return direct_aarch64_lower_raw(addr, blob.len(), DirectLowerOptions {
+        target: target, source_name: source_name, emit_entry: false,
+        export_only: false, shard_fns: None,
+    })
+}
+
+fn lower_ctz_elf(src_kind: u8, ret_kind: u8, op1_val: u32) -> Result[DomainBytes, DirectError] {
+    let pool = CbpirInternPool.create() catch err { return Err(DirectError.InvalidCbpir(err)) }
+    defer pool.destroy()
+    let t_void = pool.intern_type("void", prim_type(CBPIR_TY_VOID)) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let t_src = pool.intern_type("src", prim_type(src_kind)) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let t_ret = pool.intern_type("ret", prim_type(ret_kind)) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let s_fn = pool.intern_sym("ctz_fn") catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let s_x = pool.intern_sym("x") catch err { return Err(DirectError.InvalidCbpir(err)) }
+    pool.fields.push(CbpirField { name_sym: s_x, type_id: t_src, align: 0, flags: 0 })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_PARAM, flags: 0, result_id: 0, type_id: t_src, op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_INTOP, flags: 0, result_id: 1, type_id: t_ret, op0: 0, op1: op1_val, op2: CBPIR_INTOP_CTZ, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 1, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    let b0 = pool.push_extra(0) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let _ = pool.push_extra(1) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let _ = pool.push_extra(2) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    pool.blocks.push(CbpirBlock { insts_start: b0, insts_len: 3, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_fn, link_sym: s_fn, export_sym: CBPIR_NONE, ret_type: t_ret,
+        params_start: 0, params_len: 1, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: 0, pod_index: 0, effect_mask: 0,
+    })
+    pool.pods.push(CbpirPod {
+        fn_id: 0, blocks_start: 0, blocks_len: 1, insts_start: 0, insts_len: 3,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE,
+        entry_block: 0, reserved: 0,
+    })
+    return lower_pool(pool, DirectTarget.LinuxAarch64, "ctz.kova")
+}
+
+fn lower_i128_mul_elf(kind: u8, mode: u32, is_binop: bool, flags: u16) -> Result[DomainBytes, DirectError] {
+    let pool = CbpirInternPool.create() catch err { return Err(DirectError.InvalidCbpir(err)) }
+    defer pool.destroy()
+    let t_void = pool.intern_type("void", prim_type(CBPIR_TY_VOID)) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let t_val = pool.intern_type("val128", prim_type(kind)) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let t_ret = if !is_binop && mode == CBPIR_INTOP_CHECKED_MUL {
+        pool.intern_type("opt128", opt_type(t_val)) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    } else { t_val }
+    let s_fn = pool.intern_sym("mul128_fn") catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let s_a = pool.intern_sym("a") catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let s_b = pool.intern_sym("b") catch err { return Err(DirectError.InvalidCbpir(err)) }
+    pool.fields.push(CbpirField { name_sym: s_a, type_id: t_val, align: 0, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: s_b, type_id: t_val, align: 0, flags: 0 })
+    if is_binop {
+        // Use CBPIR_OP_VAR so the function lowers in structured mode where implicit
+        // CBPIR_OP_MUL overflow checking is active (`!fctx.is_raw_ssa`).
+        pool.insts.push(CbpirInst { opcode: CBPIR_OP_VAR, flags: 0, result_id: 0, type_id: t_val, op0: s_a, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+        pool.insts.push(CbpirInst { opcode: CBPIR_OP_VAR, flags: 0, result_id: 1, type_id: t_val, op0: s_b, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+        pool.insts.push(CbpirInst { opcode: CBPIR_OP_MUL, flags: flags, result_id: 2, type_id: t_ret, op0: 0, op1: 1, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+        pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 2, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+        let b0 = pool.push_extra(3) catch err { return Err(DirectError.InvalidCbpir(err)) }
+        pool.blocks.push(CbpirBlock { insts_start: b0, insts_len: 1, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+    } else {
+        pool.insts.push(CbpirInst { opcode: CBPIR_OP_PARAM, flags: 0, result_id: 0, type_id: t_val, op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+        pool.insts.push(CbpirInst { opcode: CBPIR_OP_PARAM, flags: 0, result_id: 1, type_id: t_val, op0: 1, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+        pool.insts.push(CbpirInst { opcode: CBPIR_OP_INTOP, flags: flags, result_id: 2, type_id: t_ret, op0: 0, op1: 1, op2: mode, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+        pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 2, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+        let b0 = pool.push_extra(0) catch err { return Err(DirectError.InvalidCbpir(err)) }
+        let _ = pool.push_extra(1) catch err { return Err(DirectError.InvalidCbpir(err)) }
+        let _ = pool.push_extra(2) catch err { return Err(DirectError.InvalidCbpir(err)) }
+        let _ = pool.push_extra(3) catch err { return Err(DirectError.InvalidCbpir(err)) }
+        pool.blocks.push(CbpirBlock { insts_start: b0, insts_len: 4, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+    }
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_fn, link_sym: s_fn, export_sym: CBPIR_NONE, ret_type: t_ret,
+        params_start: 0, params_len: 2, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: 0, pod_index: 0, effect_mask: 0,
+    })
+    pool.pods.push(CbpirPod {
+        fn_id: 0, blocks_start: 0, blocks_len: 1, insts_start: 0, insts_len: 4,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE,
+        entry_block: 0, reserved: 0,
+    })
+    return lower_pool(pool, DirectTarget.LinuxAarch64, "mul128.kova")
+}
+
+fn lower_char_cast_elf(src_kind: u8) -> Result[DomainBytes, DirectError] {
+    let pool = CbpirInternPool.create() catch err { return Err(DirectError.InvalidCbpir(err)) }
+    defer pool.destroy()
+    let t_void = pool.intern_type("void", prim_type(CBPIR_TY_VOID)) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let t_src = pool.intern_type("src", prim_type(src_kind)) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let t_char = pool.intern_type("char", prim_type(CBPIR_TY_CHAR)) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let s_fn = pool.intern_sym("to_char") catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let s_x = pool.intern_sym("x") catch err { return Err(DirectError.InvalidCbpir(err)) }
+    pool.fields.push(CbpirField { name_sym: s_x, type_id: t_src, align: 0, flags: 0 })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_PARAM, flags: 0, result_id: 0, type_id: t_src, op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_CAST, flags: 0, result_id: 1, type_id: t_char, op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 1, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    let b0 = pool.push_extra(0) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let _ = pool.push_extra(1) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let _ = pool.push_extra(2) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    pool.blocks.push(CbpirBlock { insts_start: b0, insts_len: 3, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_fn, link_sym: s_fn, export_sym: CBPIR_NONE, ret_type: t_char,
+        params_start: 0, params_len: 1, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: 0, pod_index: 0, effect_mask: 0,
+    })
+    pool.pods.push(CbpirPod {
+        fn_id: 0, blocks_start: 0, blocks_len: 1, insts_start: 0, insts_len: 3,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE,
+        entry_block: 0, reserved: 0,
+    })
+    return lower_pool(pool, DirectTarget.LinuxAarch64, "char_cast.kova")
+}
+
+fn lower_frem_obj(fp_kind: u8, target: DirectTarget) -> Result[DomainBytes, DirectError] {
+    let pool = CbpirInternPool.create() catch err { return Err(DirectError.InvalidCbpir(err)) }
+    defer pool.destroy()
+    let t_void = pool.intern_type("void", prim_type(CBPIR_TY_VOID)) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let t_fp = pool.intern_type("fp", prim_type(fp_kind)) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let s_fn = pool.intern_sym("fp_rem") catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let s_a = pool.intern_sym("a") catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let s_b = pool.intern_sym("b") catch err { return Err(DirectError.InvalidCbpir(err)) }
+    pool.fields.push(CbpirField { name_sym: s_a, type_id: t_fp, align: 0, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: s_b, type_id: t_fp, align: 0, flags: 0 })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_PARAM, flags: 0, result_id: 0, type_id: t_fp, op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_PARAM, flags: 0, result_id: 1, type_id: t_fp, op0: 1, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_REM, flags: 0, result_id: 2, type_id: t_fp, op0: 0, op1: 1, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 2, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    let b0 = pool.push_extra(0) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let _ = pool.push_extra(1) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let _ = pool.push_extra(2) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let _ = pool.push_extra(3) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    pool.blocks.push(CbpirBlock { insts_start: b0, insts_len: 4, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_fn, link_sym: s_fn, export_sym: CBPIR_NONE, ret_type: t_fp,
+        params_start: 0, params_len: 2, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: 0, pod_index: 0, effect_mask: 0,
+    })
+    pool.pods.push(CbpirPod {
+        fn_id: 0, blocks_start: 0, blocks_len: 1, insts_start: 0, insts_len: 4,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE,
+        entry_block: 0, reserved: 0,
+    })
+    return lower_pool(pool, target, "frem.kova")
+}
+
+@test("arm64 W2-C: RBIT/CLZ encodings and CTZ lowering across 8/16/32/64/128-bit widths")
+fn test_arm64_rbit_clz_and_ctz() -> Result[void, String] {
+    // Verified bit-for-bit against Apple clang + objdump on arm64.
+    assert_msg(enc_rbit_32(X0, X1) == 0x5ac00020, "rbit w0, w1 encoding")
+    assert_msg(enc_rbit_64(X2, X3) == 0xdac00062, "rbit x2, x3 encoding")
+    assert_msg(enc_clz_32(X4, X5) == 0x5ac010a4, "clz w4, w5 encoding")
+    assert_msg(enc_clz_64(X6, X7) == 0xdac010e6, "clz x6, x7 encoding")
+    assert_msg(enc_rbit_32(X16, X17) == 0x5ac00230, "rbit w16, w17 encoding")
+    assert_msg(enc_clz_32(X16, X16) == 0x5ac01210, "clz w16, w16 encoding")
+    assert_msg(enc_rbit_64(X0, X0) == 0xdac00000, "rbit x0, x0 encoding")
+    assert_msg(enc_clz_64(X0, X0) == 0xdac01000, "clz x0, x0 encoding")
+
+    // Verify CodeBuf emission matches pure encoder helpers.
+    let cb = CodeBuf.with_capacity(64) catch err { return Err(err.message()) }
+    defer cb.destroy()
+    cb.rbit_32(X0, X1)
+    cb.rbit_64(X2, X3)
+    cb.clz_32(X4, X5)
+    cb.clz_64(X6, X7)
+    assert_msg(le_word(cb.buf, 0, 4) == 0x5ac00020, "CodeBuf.rbit_32")
+    assert_msg(le_word(cb.buf, 4, 4) == 0xdac00062, "CodeBuf.rbit_64")
+    assert_msg(le_word(cb.buf, 8, 4) == 0x5ac010a4, "CodeBuf.clz_32")
+    assert_msg(le_word(cb.buf, 12, 4) == 0xdac010e6, "CodeBuf.clz_64")
+
+    // u8 CTZ with op1=0 (matching hir_to_cbpir_builtin.kova) sets sentinel bit 8 (0x100).
+    let elf_u8 = lower_ctz_elf(CBPIR_TY_U8, CBPIR_TY_I32, 0) catch err { return Err(err.message()) }
+    defer elf_u8.drop()
+    let (o8, s8) = elf64_text_range(elf_u8)
+    let mut saw_movz_100 = false
+    let mut saw_rbit32 = false
+    let mut saw_clz32 = false
+    let mut p: i64 = 0
+    while p + 4 <= s8 {
+        let w = le_word(elf_u8, o8 + p, 4)
+        if w == (0x52800000 | (0x100 << 5) | 17) { saw_movz_100 = true }
+        if (w & 0xfffffc00) == 0x5ac00000 { saw_rbit32 = true }
+        if (w & 0xfffffc00) == 0x5ac01000 { saw_clz32 = true }
+        p += 4
+    }
+    assert_msg(saw_movz_100, "ctz u8 must emit sentinel 0x100")
+    assert_msg(saw_rbit32 && saw_clz32, "ctz u8 must emit 32-bit RBIT + CLZ")
+
+    // u16 CTZ sets sentinel bit 16 (0x10000 = movz w17, #1, lsl #16).
+    let elf_u16 = lower_ctz_elf(CBPIR_TY_U16, CBPIR_TY_I32, CBPIR_NONE) catch err { return Err(err.message()) }
+    defer elf_u16.drop()
+    let (o16, s16) = elf64_text_range(elf_u16)
+    let mut saw_movz_10000 = false
+    p = 0
+    while p + 4 <= s16 {
+        let w = le_word(elf_u16, o16 + p, 4)
+        if w == (0x52800000 | (1 << 21) | (1 << 5) | 17) { saw_movz_10000 = true }
+        p += 4
+    }
+    assert_msg(saw_movz_10000, "ctz u16 must emit sentinel 0x10000")
+
+    // i8/i16/u32/i32/u64/i64/u128/i128 all lower cleanly without Fallback.
+    let elf_i8 = lower_ctz_elf(CBPIR_TY_I8, CBPIR_TY_I32, 0) catch err { return Err(err.message()) }
+    elf_i8.drop()
+    let elf_i16 = lower_ctz_elf(CBPIR_TY_I16, CBPIR_TY_I32, 0) catch err { return Err(err.message()) }
+    elf_i16.drop()
+    let elf_u32 = lower_ctz_elf(CBPIR_TY_U32, CBPIR_TY_U32, 0) catch err { return Err(err.message()) }
+    defer elf_u32.drop()
+    let (o32, s32) = elf64_text_range(elf_u32)
+    saw_rbit32 = false
+    saw_clz32 = false
+    p = 0
+    while p + 4 <= s32 {
+        let w = le_word(elf_u32, o32 + p, 4)
+        if (w & 0xfffffc00) == 0x5ac00000 { saw_rbit32 = true }
+        if (w & 0xfffffc00) == 0x5ac01000 { saw_clz32 = true }
+        p += 4
+    }
+    assert_msg(saw_rbit32 && saw_clz32, "ctz u32 must emit 32-bit RBIT + CLZ")
+
+    let elf_i32 = lower_ctz_elf(CBPIR_TY_I32, CBPIR_TY_I32, 0) catch err { return Err(err.message()) }
+    elf_i32.drop()
+
+    let elf_u64 = lower_ctz_elf(CBPIR_TY_U64, CBPIR_TY_I32, 0) catch err { return Err(err.message()) }
+    defer elf_u64.drop()
+    let (o64, s64) = elf64_text_range(elf_u64)
+    let mut saw_rbit64 = false
+    let mut saw_clz64 = false
+    p = 0
+    while p + 4 <= s64 {
+        let w = le_word(elf_u64, o64 + p, 4)
+        if (w & 0xfffffc00) == 0xdac00000 { saw_rbit64 = true }
+        if (w & 0xfffffc00) == 0xdac01000 { saw_clz64 = true }
+        p += 4
+    }
+    assert_msg(saw_rbit64 && saw_clz64, "ctz u64 must emit 64-bit RBIT + CLZ")
+
+    let elf_i64 = lower_ctz_elf(CBPIR_TY_I64, CBPIR_TY_I64, 0) catch err { return Err(err.message()) }
+    elf_i64.drop()
+    let elf_u128 = lower_ctz_elf(CBPIR_TY_U128, CBPIR_TY_I32, 0) catch err { return Err(err.message()) }
+    defer elf_u128.drop()
+    let (o128, s128) = elf64_text_range(elf_u128)
+    let mut rbit64_cnt: i64 = 0
+    let mut clz64_cnt: i64 = 0
+    p = 0
+    while p + 4 <= s128 {
+        let w = le_word(elf_u128, o128 + p, 4)
+        if (w & 0xfffffc00) == 0xdac00000 { rbit64_cnt += 1 }
+        if (w & 0xfffffc00) == 0xdac01000 { clz64_cnt += 1 }
+        p += 4
+    }
+    assert_msg(rbit64_cnt >= 2 && clz64_cnt >= 2, "ctz u128 must emit two 64-bit RBIT+CLZ pairs")
+    let elf_i128 = lower_ctz_elf(CBPIR_TY_I128, CBPIR_TY_I32, 0) catch err { return Err(err.message()) }
+    elf_i128.drop()
+    return Ok(void)
+}
+
+@test("arm64 W2-C: i128/u128 wrapping, checked, saturating, and trapping multiplication")
+fn test_arm64_i128_mul_variants() -> Result[void, String] {
+    let wrap_i = lower_i128_mul_elf(CBPIR_TY_I128, CBPIR_INTOP_WRAPPING_MUL, false, 0) catch err { return Err(err.message()) }
+    wrap_i.drop()
+    let wrap_u = lower_i128_mul_elf(CBPIR_TY_U128, CBPIR_INTOP_WRAPPING_MUL, false, 0) catch err { return Err(err.message()) }
+    wrap_u.drop()
+    let bin_wrap = lower_i128_mul_elf(CBPIR_TY_I128, 0, true, CBPIR_FLAG_NO_OVERFLOW) catch err { return Err(err.message()) }
+    bin_wrap.drop()
+    let bin_trap = lower_i128_mul_elf(CBPIR_TY_I128, 0, true, 0) catch err { return Err(err.message()) }
+    defer bin_trap.drop()
+    assert_msg(bytes_contain_ascii(bin_trap, "arithmetic overflow"), "trapping i128 mul emits overflow trap")
+
+    let chk_i = lower_i128_mul_elf(CBPIR_TY_I128, CBPIR_INTOP_CHECKED_MUL, false, 0) catch err { return Err(err.message()) }
+    defer chk_i.drop()
+    let (oci, sci) = elf64_text_range(chk_i)
+    let mut saw_umulh = false
+    let mut saw_cset = false
+    let mut saw_csel = false
+    let mut p: i64 = 0
+    while p + 4 <= sci {
+        let w = le_word(chk_i, oci + p, 4)
+        if (w & 0xffe0fc00) == 0x9bc07c00 { saw_umulh = true }
+        if (w & 0xffff0fe0) == 0x1a9f07e0 { saw_cset = true }
+        if (w & 0xffe00c00) == 0x9a800000 { saw_csel = true }
+        p += 4
+    }
+    assert_msg(saw_umulh && saw_cset && saw_csel, "checked i128 mul must emit UMULH + CSET + CSEL")
+
+    let chk_u = lower_i128_mul_elf(CBPIR_TY_U128, CBPIR_INTOP_CHECKED_MUL, false, 0) catch err { return Err(err.message()) }
+    chk_u.drop()
+
+    let sat_i = lower_i128_mul_elf(CBPIR_TY_I128, CBPIR_INTOP_SATURATING_MUL, false, 0) catch err { return Err(err.message()) }
+    defer sat_i.drop()
+    let (osi, ssi) = elf64_text_range(sat_i)
+    let mut saw_sign_eor_x16 = false
+    p = 0
+    while p + 4 <= ssi {
+        let w = le_word(sat_i, osi + p, 4)
+        // eor x16, x1, x3 == 0xca030030
+        if w == 0xca030030 { saw_sign_eor_x16 = true }
+        p += 4
+    }
+    assert_msg(saw_sign_eor_x16, "saturating i128 mul must preserve product sign mask in x16")
+
+    let sat_u = lower_i128_mul_elf(CBPIR_TY_U128, CBPIR_INTOP_SATURATING_MUL, false, 0) catch err { return Err(err.message()) }
+    sat_u.drop()
+    return Ok(void)
+}
+
+@test("arm64 W2-C: checked char casts enforce Unicode scalar bounds and reject floats")
+fn test_arm64_checked_char_cast() -> Result[void, String] {
+    let elf_i32 = lower_char_cast_elf(CBPIR_TY_I32) catch err { return Err(err.message()) }
+    defer elf_i32.drop()
+    assert_msg(bytes_contain_ascii(elf_i32, "invalid unicode scalar value in char cast"), "char trap message present")
+    let (o, s) = elf64_text_range(elf_i32)
+    let mut saw_d800 = false
+    let mut saw_cmp_7ff = false
+    let mut p: i64 = 0
+    while p + 4 <= s {
+        let w = le_word(elf_i32, o + p, 4)
+        // movz x17, #0xd800
+        if w == (0xd2800000 | (0xd800 << 5) | 17) { saw_d800 = true }
+        // cmp x17, #0x7ff (subs xzr, x17, #0x7ff)
+        if w == (0xf100001f | (0x7ff << 10) | (17 << 5)) { saw_cmp_7ff = true }
+        p += 4
+    }
+    assert_msg(saw_d800 && saw_cmp_7ff, "char cast must check surrogate window [0xD800..0xDFFF]")
+
+    let elf_u8 = lower_char_cast_elf(CBPIR_TY_U8) catch err { return Err(err.message()) }
+    elf_u8.drop()
+    let elf_u64 = lower_char_cast_elf(CBPIR_TY_U64) catch err { return Err(err.message()) }
+    elf_u64.drop()
+    let elf_i128 = lower_char_cast_elf(CBPIR_TY_I128) catch err { return Err(err.message()) }
+    elf_i128.drop()
+    let elf_u128 = lower_char_cast_elf(CBPIR_TY_U128) catch err { return Err(err.message()) }
+    elf_u128.drop()
+
+    match lower_char_cast_elf(CBPIR_TY_F64) {
+        Ok(b) => { b.drop(); return Err("expected Fallback for f64 -> char cast") },
+        Err(e) => { assert_msg(e.is_fallback(), "f64 -> char must return DirectError.Fallback") },
+    }
+    return Ok(void)
+}
+
+@test("arm64 W2-C: frem lowers via fmod/fmodf with OS symbol naming and non-aliasing")
+fn test_arm64_frem_lowering() -> Result[void, String] {
+    let elf_f64 = lower_frem_obj(CBPIR_TY_F64, DirectTarget.LinuxAarch64) catch err { return Err(err.message()) }
+    defer elf_f64.drop()
+    assert_msg(bytes_contain_ascii(elf_f64, "fmod"), "ELF64 frem f64 must reference fmod")
+
+    let elf_f32 = lower_frem_obj(CBPIR_TY_F32, DirectTarget.LinuxAarch64) catch err { return Err(err.message()) }
+    defer elf_f32.drop()
+    assert_msg(bytes_contain_ascii(elf_f32, "fmodf"), "ELF64 frem f32 must reference fmodf")
+
+    let macho_f64 = lower_frem_obj(CBPIR_TY_F64, DirectTarget.MacOsArm64) catch err { return Err(err.message()) }
+    defer macho_f64.drop()
+    assert_msg(bytes_contain_ascii(macho_f64, "_fmod"), "Mach-O frem f64 must reference _fmod")
+
+    let macho_f32 = lower_frem_obj(CBPIR_TY_F32, DirectTarget.MacOsArm64) catch err { return Err(err.message()) }
+    defer macho_f32.drop()
+    assert_msg(bytes_contain_ascii(macho_f32, "_fmodf"), "Mach-O frem f32 must reference _fmodf")
+
+    // Verify emit_binary_expr handles swapped live FP pool registers without aliasing.
+    let pool = CbpirInternPool.create() catch err { return Err(err) }
+    defer pool.destroy()
+    let t_f64 = pool.intern_type("f64", prim_type(CBPIR_TY_F64)) catch err { return Err(err) }
+    let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false) catch err { return Err(err) }
+    defer blob.drop()
+    let cur = CbpirCursor.open_bytes(blob) catch err { return Err(err.message()) }
+    let unit = ObjUnit.create() catch err { return Err(err.message()) }
+    defer unit.destroy()
+    let code = CodeBuf.with_capacity(128) catch err { return Err(err.message()) }
+    let ra = RegAlloc.new()
+    let ep_lbl = code.new_label()
+    let fn_state = DomainVec[i64].with_capacity(1)
+    fn_state.push(0)
+    let fn_sym_ids = DomainVec[u32].new()
+    defer fn_sym_ids.drop()
+    let vtable_sym_ids = DomainVec[u32].new()
+    defer vtable_sym_ids.drop()
+    let mut fctx = FnLowerCtx {
+        fn_id: 0,
+        pod: CbpirPod {
+            fn_id: 0, blocks_start: 0, blocks_len: 0, insts_start: 0, insts_len: 0,
+            spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0,
+            decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0,
+        },
+        ret_type: t_f64, is_raw_ssa: false, is_macos: true, code: code, ra: ra,
+        epilogue_lbl: ep_lbl, cleanups: DomainVec[CleanupEntry].new(),
+        shield_cleanup: false, cleanup_cancelled: None, ret_slot: None,
+        locals: DomainVec[LocalSlot].new(), loops: DomainVec[LoopLabels].new(),
+        param_slots: DomainVec[i32].new(), param_types: DomainVec[u32].new(),
+        ssa_ops: DomainVec[Option[EvalVal]].new(), live_reg_ssa: DomainVec[i64].new(),
+        result_to_inst: DomainVec[u32].new(), cfg_labels: DomainVec[u32].new(),
+        phi_edges: DomainVec[PhiIncoming].new(), phi_pred_offsets: DomainVec[i64].new(),
+        phi_edge_order: DomainVec[i64].new(), fn_state: fn_state,
+        fn_sym_ids: fn_sym_ids, vtable_sym_ids: vtable_sym_ids,
+    }
+    defer fctx.destroy()
+    let Some(fa) = fctx.ra.alloc_fp() else { return Err("alloc_fp a failed") }
+    let Some(fb) = fctx.ra.alloc_fp() else { return Err("alloc_fp b failed") }
+    let ins = CbpirInst {
+        opcode: CBPIR_OP_REM, flags: 0, result_id: 0, type_id: t_f64,
+        op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    }
+    let _ = emit_binary_expr(
+        cur, fctx, unit, ins,
+        EvalVal { op: Operand.FReg(fb, true), type_id: t_f64 },
+        EvalVal { op: Operand.FReg(fa, true), type_id: t_f64 },
+    ) catch err { return Err(err.message()) }
+    assert_msg(fctx.code.relocs.len() == 1, "frem must emit exactly one BL reloc")
+    let sym = unit.syms.index_get(builtin.to[i64](fctx.code.relocs.index_get(0).sym_id))
+    assert_msg(sym.name == "fmod", "unit sym for f64 frem must be unprefixed 'fmod'")
+    return Ok(void)
+}
+
+fn check_vararg_call(cur: CbpirCursor, is_macos: bool, is_extern_c: bool,
+                     t_i64: u32, name: String, argc: i64) -> Result[void, DirectError] {
+    let unit = ObjUnit.create()?
+    defer unit.destroy()
+    let code = CodeBuf.with_capacity(128)?
+    let ra = RegAlloc.new()
+    let ep_lbl = code.new_label()
+    let fn_state = DomainVec[i64].with_capacity(1)
+    fn_state.push(0)
+    let fn_sym_ids = DomainVec[u32].new()
+    defer fn_sym_ids.drop()
+    let vtable_sym_ids = DomainVec[u32].new()
+    defer vtable_sym_ids.drop()
+    let mut fctx = FnLowerCtx {
+        fn_id: 0,
+        pod: CbpirPod {
+            fn_id: 0, blocks_start: 0, blocks_len: 0, insts_start: 0, insts_len: 0,
+            spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0,
+            decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0,
+        },
+        ret_type: t_i64, is_raw_ssa: false, is_macos: is_macos, code: code, ra: ra,
+        epilogue_lbl: ep_lbl, cleanups: DomainVec[CleanupEntry].new(),
+        shield_cleanup: false, cleanup_cancelled: None, ret_slot: None,
+        locals: DomainVec[LocalSlot].new(), loops: DomainVec[LoopLabels].new(),
+        param_slots: DomainVec[i32].new(), param_types: DomainVec[u32].new(),
+        ssa_ops: DomainVec[Option[EvalVal]].new(), live_reg_ssa: DomainVec[i64].new(),
+        result_to_inst: DomainVec[u32].new(), cfg_labels: DomainVec[u32].new(),
+        phi_edges: DomainVec[PhiIncoming].new(), phi_pred_offsets: DomainVec[i64].new(),
+        phi_edge_order: DomainVec[i64].new(), fn_state: fn_state,
+        fn_sym_ids: fn_sym_ids, vtable_sym_ids: vtable_sym_ids,
+    }
+    defer fctx.destroy()
+    let args = DomainVec[EvalVal].new()
+    defer args.drop()
+    for i in 0..argc {
+        args.push(EvalVal { op: Operand.Imm(i, 8, true), type_id: t_i64 })
+    }
+    let sym = unit.intern_sym(name)
+    let _ = emit_aapcs64_call_seq(cur, fctx, unit, args, is_extern_c, false, Some(sym), None, t_i64)?
+    return Ok(void)
+}
+
+@test("arm64 W2-C: Darwin variadic C calls fail closed with DirectError.Fallback")
+fn test_arm64_variadic_guard() -> Result[void, String] {
+    let pool = CbpirInternPool.create() catch err { return Err(err) }
+    defer pool.destroy()
+    let t_i64 = pool.intern_type("i64", prim_type(CBPIR_TY_I64)) catch err { return Err(err) }
+    let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false) catch err { return Err(err) }
+    defer blob.drop()
+    let cur = CbpirCursor.open_bytes(blob) catch err { return Err(err.message()) }
+
+    // Darwin extern "C" calls with variadic args MUST return DirectError.Fallback.
+    match check_vararg_call(cur, true, true, t_i64, "printf", 2) {
+        Ok(_) => { return Err("expected Fallback for Darwin printf(fmt, x)") },
+        Err(e) => { assert_msg(e.is_fallback(), "Darwin printf must Fallback") },
+    }
+    match check_vararg_call(cur, true, true, t_i64, "snprintf", 4) {
+        Ok(_) => { return Err("expected Fallback for Darwin snprintf(buf, n, fmt, x)") },
+        Err(e) => { assert_msg(e.is_fallback(), "Darwin snprintf must Fallback") },
+    }
+    match check_vararg_call(cur, true, true, t_i64, "openat", 4) {
+        Ok(_) => { return Err("expected Fallback for Darwin openat(dfd, path, flags, mode)") },
+        Err(e) => { assert_msg(e.is_fallback(), "Darwin openat with mode must Fallback") },
+    }
+    match check_vararg_call(cur, true, true, t_i64, "open", 3) {
+        Ok(_) => { return Err("expected Fallback for Darwin open(path, flags, mode)") },
+        Err(e) => { assert_msg(e.is_fallback(), "Darwin open with mode must Fallback") },
+    }
+    match check_vararg_call(cur, true, true, t_i64, "fcntl", 3) {
+        Ok(_) => { return Err("expected Fallback for Darwin fcntl(fd, cmd, arg)") },
+        Err(e) => { assert_msg(e.is_fallback(), "Darwin fcntl with arg must Fallback") },
+    }
+    match check_vararg_call(cur, true, true, t_i64, "keel_format_snprintf", 4) {
+        Ok(_) => { return Err("expected Fallback for Darwin keel_format_snprintf(buf, n, fmt, x)") },
+        Err(e) => { assert_msg(e.is_fallback(), "Darwin keel_format_snprintf must Fallback") },
+    }
+    match check_vararg_call(cur, true, true, t_i64, "syslog", 3) {
+        Ok(_) => { return Err("expected Fallback for Darwin syslog(priority, fmt, val)") },
+        Err(e) => { assert_msg(e.is_fallback(), "Darwin syslog with vararg must Fallback") },
+    }
+    match check_vararg_call(cur, true, true, t_i64, "sem_open", 3) {
+        Ok(_) => { return Err("expected Fallback for Darwin sem_open(name, oflag, mode)") },
+        Err(e) => { assert_msg(e.is_fallback(), "Darwin sem_open with vararg must Fallback") },
+    }
+    match check_vararg_call(cur, true, true, t_i64, "warn", 2) {
+        Ok(_) => { return Err("expected Fallback for Darwin warn(fmt, val)") },
+        Err(e) => { assert_msg(e.is_fallback(), "Darwin warn with vararg must Fallback") },
+    }
+    match check_vararg_call(cur, true, true, t_i64, "warnx", 2) {
+        Ok(_) => { return Err("expected Fallback for Darwin warnx(fmt, val)") },
+        Err(e) => { assert_msg(e.is_fallback(), "Darwin warnx with vararg must Fallback") },
+    }
+    match check_vararg_call(cur, true, true, t_i64, "err", 3) {
+        Ok(_) => { return Err("expected Fallback for Darwin err(eval, fmt, val)") },
+        Err(e) => { assert_msg(e.is_fallback(), "Darwin err with vararg must Fallback") },
+    }
+    match check_vararg_call(cur, true, true, t_i64, "execl", 3) {
+        Ok(_) => { return Err("expected Fallback for Darwin execl(path, arg0, arg1)") },
+        Err(e) => { assert_msg(e.is_fallback(), "Darwin execl with vararg must Fallback") },
+    }
+    match check_vararg_call(cur, true, true, t_i64, "syscall", 2) {
+        Ok(_) => { return Err("expected Fallback for Darwin syscall(num, arg)") },
+        Err(e) => { assert_msg(e.is_fallback(), "Darwin syscall with vararg must Fallback") },
+    }
+
+    // Non-variadic arity on Darwin and register-passed Linux calls remain allowed.
+    check_vararg_call(cur, true, true, t_i64, "open", 2) catch err { return Err(err.message()) }
+    check_vararg_call(cur, true, true, t_i64, "openat", 3) catch err { return Err(err.message()) }
+    check_vararg_call(cur, true, true, t_i64, "syslog", 2) catch err { return Err(err.message()) }
+    check_vararg_call(cur, true, true, t_i64, "warn", 1) catch err { return Err(err.message()) }
+    check_vararg_call(cur, false, true, t_i64, "openat", 4) catch err { return Err(err.message()) }
+    check_vararg_call(cur, false, true, t_i64, "printf", 2) catch err { return Err(err.message()) }
+    check_vararg_call(cur, false, true, t_i64, "syslog", 3) catch err { return Err(err.message()) }
+    return Ok(void)
+}

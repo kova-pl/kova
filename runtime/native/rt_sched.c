@@ -126,6 +126,7 @@ static keel_task_stats_t admission_stats(admission_t* admission) {
 
 static bool ready_queue_init(ready_queue_t* queue) {
     atomic_init(&queue->has_tasks, false);
+    atomic_init(&queue->len, 0u);
     return keel_lightlock_init(&queue->gate);
 }
 
@@ -138,7 +139,9 @@ void kova_sched_ready_push(ready_queue_t* queue, ready_task_t* task, bool at_hea
     else queue->head = task;
     if (task->next) task->next->prev = task;
     else queue->tail = task;
-    if (was_empty) atomic_store_explicit(&queue->has_tasks, true, memory_order_relaxed);
+    size_t prev_len = atomic_load_explicit(&queue->len, memory_order_relaxed);
+    atomic_store_explicit(&queue->len, prev_len + 1u, memory_order_relaxed);
+    if (was_empty) atomic_store_explicit(&queue->has_tasks, true, memory_order_release);
     keel_lightlock_unlock(&queue->gate);
 }
 
@@ -146,7 +149,7 @@ ready_task_t* kova_sched_ready_pop(ready_queue_t* queue, bool at_head) {
     /* Empty victims are common when readiness wakes go to the injection
      * queue. Skip locking empty queues, while keeping all link accesses
      * under the gate. A push sets the flag before publishing its work epoch. */
-    if (!atomic_load_explicit(&queue->has_tasks, memory_order_relaxed)) return NULL;
+    if (!atomic_load_explicit(&queue->has_tasks, memory_order_acquire)) return NULL;
     keel_lightlock_lock(&queue->gate);
     ready_task_t* task = at_head ? queue->head : queue->tail;
     if (task) {
@@ -155,10 +158,41 @@ ready_task_t* kova_sched_ready_pop(ready_queue_t* queue, bool at_head) {
         if (task->next) task->next->prev = task->prev;
         else queue->tail = task->prev;
         task->prev = task->next = NULL;
+        size_t prev_len = atomic_load_explicit(&queue->len, memory_order_relaxed);
+        atomic_store_explicit(&queue->len, prev_len ? prev_len - 1u : 0u, memory_order_relaxed);
         if (!queue->head) atomic_store_explicit(&queue->has_tasks, false, memory_order_relaxed);
     }
     keel_lightlock_unlock(&queue->gate);
     return task;
+}
+
+size_t kova_sched_ready_pop_batch(ready_queue_t* queue, ready_task_t** out,
+                                  size_t max_items, size_t num_workers) {
+    if (!max_items || !atomic_load_explicit(&queue->has_tasks, memory_order_acquire)) return 0u;
+    keel_lightlock_lock(&queue->gate);
+    size_t avail = atomic_load_explicit(&queue->len, memory_order_relaxed);
+    if (!queue->head || !avail) {
+        keel_lightlock_unlock(&queue->gate);
+        return 0u;
+    }
+    /* Amortized external batch drain: min(max_items, max(1, global_len / W)). */
+    size_t want = num_workers ? (avail / num_workers) : avail;
+    if (want < 1u) want = 1u;
+    if (want > max_items) want = max_items;
+    size_t count = 0u;
+    while (count < want && queue->head) {
+        ready_task_t* task = queue->head;
+        queue->head = task->next;
+        if (queue->head) queue->head->prev = NULL;
+        else queue->tail = NULL;
+        task->prev = task->next = NULL;
+        out[count++] = task;
+    }
+    size_t rem = avail > count ? avail - count : 0u;
+    atomic_store_explicit(&queue->len, rem, memory_order_relaxed);
+    if (!queue->head) atomic_store_explicit(&queue->has_tasks, false, memory_order_relaxed);
+    keel_lightlock_unlock(&queue->gate);
+    return count;
 }
 
 static bool ready_sched_init(ready_sched_t* sched, size_t max_tasks) {
@@ -173,6 +207,14 @@ static bool ready_sched_init(ready_sched_t* sched, size_t max_tasks) {
     atomic_init(&sched->park.sleepers, 0);
     atomic_init(&sched->in_flight_wakes, 0);
     atomic_init(&sched->next_timer_ns, UINT64_MAX);
+    atomic_init(&sched->sl_attached, false);
+    atomic_init(&sched->sl_timer_epoch, 0u);
+    atomic_init(&sched->sl_timer_synced_epoch, 0u);
+    atomic_init(&sched->sl_timer_next_ns, 0u);
+    atomic_init(&sched->idle_state, 0u);
+    atomic_init(&sched->idle_linear_scans, 0u);
+    atomic_init(&sched->stopped, false);
+    if (!keel_lightlock_init(&sched->idle_sleep_gate)) goto fail;
     atomic_init(&sched->obs_query_epoch, 0);
     atomic_init(&sched->obs_request_tag, 0);
     /* Failed entropy disables resource edges for this scheduler. */
@@ -206,6 +248,7 @@ static void ready_sched_destroy(ready_sched_t* sched) {
     }
     keel_lightlock_destroy(&sched->cleanup.gate);
     keel_lightlock_destroy(&sched->injection.gate);
+    keel_lightlock_destroy(&sched->idle_sleep_gate);
     kova_sched_admission_destroy(&sched->admission);
 }
 
@@ -331,6 +374,9 @@ void kova_ws_attach(keel_ws_sched_t* pool, void* sl, void (*poll)(void*),
     sched->stackless = sl;
     sched->poll = poll;
     sched->tick = tick;
+    atomic_store_explicit(&sched->sl_attached, sl != NULL, memory_order_release);
+    atomic_store_explicit(&sched->sl_timer_next_ns, 0u, memory_order_release);
+    atomic_fetch_add_explicit(&sched->sl_timer_epoch, 1u, memory_order_release);
     keel_os_mutex_unlock(&sched->admission.gate);
 }
 
@@ -339,12 +385,13 @@ void kova_ws_detach(keel_ws_sched_t* pool) {
 }
 
 void kova_ws_timer_changed(keel_ws_sched_t* pool) {
+    atomic_fetch_add_explicit(&pool->ready.sl_timer_epoch, 1u, memory_order_release);
     kova_sched_publish_work_fast(&pool->ready, false);
 }
 
 static void workers_stop(ready_sched_t* sched, size_t started) {
     keel_os_mutex_lock(&sched->admission.gate);
-    sched->stopped = true;
+    atomic_store_explicit(&sched->stopped, true, memory_order_release);
     kova_sched_publish_work_fast(sched, true);
     keel_os_mutex_unlock(&sched->admission.gate);
     for (size_t i = 0; i < started; ++i) keel_os_thread_join(sched->workers[i].thread);
@@ -368,6 +415,11 @@ static bool worker_init(ws_worker_t* worker, ready_sched_t* sched, size_t index,
     worker->pinned_head = 0;
     worker->pinned_count = 0;
     worker->poll_epoch = 0;
+    worker->global_poll_interval = KOVA_GLOBAL_POLL_INIT;
+    worker->global_poll_countdown = KOVA_GLOBAL_POLL_INIT;
+    worker->ewma_dispatch_ns = 0u;
+    worker->poll_window_start_ns = 0u;
+    worker->poll_window_dispatches = 0u;
     atomic_init(&worker->dispatch_count, 0);
     atomic_init(&worker->idle_wait_count, 0);
     atomic_init(&worker->steal_batch_calls, 0);

@@ -60,6 +60,18 @@ void kova_sched_idle_wait(ws_worker_t* worker, uint32_t epoch, uint64_t deadline
 void kova_sched_idle_cancel(ws_worker_t* worker) {
     kova_sched_park_end(&worker->sched->park);
 }
+
+bool kova_sched_idle_cancel_for_loop(ws_worker_t* worker) {
+    kova_sched_idle_cancel(worker);
+    return false;
+}
+
+bool kova_sched_idle_try_search(ws_worker_t* worker) { (void)worker; return true; }
+void kova_sched_idle_stop_searching(ws_worker_t* worker) { (void)worker; }
+void kova_sched_idle_leave_search_for_work(ws_worker_t* worker) { (void)worker; }
+bool kova_sched_idle_take_was_last_searcher(ws_worker_t* worker) { (void)worker; return false; }
+uint64_t kova_sched_idle_state_load(const ready_sched_t* sched) { (void)sched; return 0u; }
+uint64_t kova_sched_idle_linear_scans(const ready_sched_t* sched) { (void)sched; return 0u; }
 #endif
 
 #ifndef KOVA_SCHED_TPC
