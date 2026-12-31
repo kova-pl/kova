@@ -1,6 +1,6 @@
 package std.contracts.manager_models
 
-import std.contracts.axioms.GhostSet
+import std.contracts.axioms.{GhostSet, GhostMap}
 
 // Indexed by the owner, shared by all copies of its Manager handle.
 @ghost
@@ -53,4 +53,46 @@ pub fn arena_reclaim(mut a: ArenaModel, incarnation: u64, retained: u64, returne
     a.incarnation = incarnation
     a.alive = incarnation != 0
     if a.alive { a.logical_epoch += 1 }
+}
+
+@ghost
+pub struct PoolModel {
+    pub free: GhostSet[u64],
+    pub capacity: u64,
+    pub issued_slots: u64,
+    pub live_count: u64,
+    pub retired_count: u64,
+    pub occupied: GhostSet[u64],
+    pub retired: GhostSet[u64],
+    pub generation: GhostMap[u64, u32],
+    pub readers: GhostMap[u64, u64],
+    pub writer: GhostSet[u64],
+    pub leases: GhostMap[u64, u64],
+    pub allocation_id: GhostMap[u64, u64],
+}
+
+@ghost @pure
+pub fn pool_valid(p: PoolModel, i: u64) -> bool {
+    return p.live_count <= p.issued_slots && p.retired_count <= p.issued_slots - p.live_count &&
+        p.issued_slots <= p.capacity && p.occupied.is_disjoint(p.retired) &&
+        p.free.is_disjoint(p.occupied) && p.free.is_disjoint(p.retired) &&
+        (!p.occupied.contains(i) || p.generation.get(i) != 0) &&
+        (!p.retired.contains(i) || p.generation.get(i) == 0) &&
+        (!p.writer.contains(i) || p.readers.get(i) == 0)
+}
+
+@ghost
+@requires(p.occupied.contains(i) && !p.free.contains(i) && !p.retired.contains(i))
+@requires(p.readers.get(i) == 0 && !p.writer.contains(i))
+pub fn pool_release(mut p: PoolModel, i: u64, next: u32) {
+    p.occupied = p.occupied.remove(i)
+    p.live_count -= 1
+    p.leases = p.leases.insert(i, 0)
+    p.generation = p.generation.insert(i, next)
+    if next == 0 {
+        p.retired = p.retired.insert(i)
+        p.retired_count += 1
+    } else {
+        p.free = p.free.insert(i)
+    }
 }

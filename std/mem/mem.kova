@@ -25,7 +25,9 @@ pub fn __drain_scope_pool() -> void {
 // Current modal lowering reads ArenaMgr.handle as a runtime ABI word.
 type ArenaWord = i64
 
+@no_alloc @no_suspend
 extern "C" fn keel_cleanup_register_owned(node: usize, cleanup: extern "C" fn(usize, i32), owner: usize)
+@no_alloc @no_suspend
 extern "C" fn keel_cleanup_remove(node: usize)
 extern "C" fn keel_mem_current() -> usize
 extern "C" fn keel_arena_create(budget: i64) -> ArenaWord
@@ -799,6 +801,7 @@ impl PoolMgr {
     pub fn create(slot_size: i64, slot_count: i64) -> PoolMgr { return PoolMgr.new(slot_size, slot_count) }
 
     @no_suspend
+    @manager_exit_lemma(kind: "acquire", owner: "self", writes: "self.state")
     pub fn alloc_slot(self) -> i64 {
         let state = pool_state(self.state.raw())
         if state.free_head < 0 { return 0 }
@@ -820,6 +823,7 @@ impl PoolMgr {
     }
 
     @no_suspend
+    @manager_exit_lemma(kind: "release", owner: "self", writes: "self.state")
     pub fn free_slot(self, pointer: i64) -> bool {
         let state = pool_state(self.state.raw())
         if state.slot_size <= 0 || pointer < state.base ||
@@ -1210,6 +1214,14 @@ fn __block_slab_initialized_len(ctrl: i64) -> i64 {
     return mem_state_load(ctrl + 16)
 }
 
+// The high bit denotes an exclusive Block. No shared retain can cross the
+// successful CAS. Freeze republishes one reader, drop consumes this marker.
+const BLOCK_EXCLUSIVE: u64 = 9223372036854775808
+
+fn __block_slab_claim(ctrl: i64) -> bool {
+    return atomic_cmpxchg_u64_raw(builtin.lossy_to[usize](ctrl + 24), 1, BLOCK_EXCLUSIVE, 0)
+}
+
 fn __block_slab_ref_count(ctrl: i64) -> i64 {
     if ctrl == 0 { return 0 }
     return builtin.lossy_to[i64](atomic_load_u64(builtin.lossy_to[usize](ctrl + 24), .Acquire))
@@ -1220,7 +1232,7 @@ fn __block_slab_retain(ctrl: i64) -> i64 {
     let count = builtin.lossy_to[usize](ctrl + 24)
     while true {
         let refs = atomic_load_u64(count, .Relaxed)
-        if builtin.lossy_to[i64](refs) <= 0 { return 0 }
+        assert_msg(refs > 0 && refs < BLOCK_EXCLUSIVE - 1, "invalid slab retain")
         if atomic_cmpxchg_u64_raw(count, refs, refs + 1, 0) {
             return builtin.lossy_to[i64](refs + 1)
         }
@@ -1231,7 +1243,7 @@ fn __block_slab_release[T](ctrl: i64, initialized_len: i64) -> bool {
     if ctrl == 0 { return false }
     // Adding the unsigned representation of -1 performs an acq_rel decrement.
     let previous = atomic_fetch_add_u64(builtin.lossy_to[usize](ctrl + 24), 18446744073709551615)
-    if previous != 1 { return false }
+    if previous != 1 && previous != BLOCK_EXCLUSIVE { return false }
     // Only the last owner may destroy elements, including those outside its slice.
     let data = __block_slab_data_addr(ctrl)
     let mut i = initialized_len
