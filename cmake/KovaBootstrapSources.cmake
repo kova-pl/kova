@@ -163,7 +163,7 @@ set(_keel_public_exe "${_keel_public_alias}")
 set(_keel_public_copy_dep "${_keel_stage1_exe}")
 set(_keel_compiler_only_bridge_install "")
 if(KOVA_GENERATED_QUERY_FINGERPRINTS OR
-   ((KOVA_USE_EXACT_DEPFILE OR KOVA_COMPILER_OBS_LITE) AND NOT _keel_compiler_only))
+   ((KOVA_USE_EXACT_DEPFILE OR KOVA_COMPILER_OBS_LITE OR KEEL_BOOTSTRAP_FROM_SEED) AND NOT _keel_compiler_only))
     # Ninja reserves the root-level kova node for the phony target on Unix.
     set(_keel_public_dir "${CMAKE_CURRENT_BINARY_DIR}/self-hosted-bin")
     set(_keel_public_exe "${_keel_public_dir}/kova${CMAKE_EXECUTABLE_SUFFIX}")
