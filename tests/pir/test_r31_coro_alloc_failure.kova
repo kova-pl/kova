@@ -21,7 +21,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_FN_NO_SUSPEND, CBPIR_FN_SL_ENTRY, CBPIR_MOD_HAS_CORO, CBPIR_NONE,
     CBPIR_OP_ADD, CBPIR_OP_ADDR_LOCAL, CBPIR_OP_ALLOCA, CBPIR_OP_BITCAST,
     CBPIR_OP_BRANCH, CBPIR_OP_CALL, CBPIR_OP_CONST, CBPIR_OP_DYN_CALL,
-    CBPIR_OP_FIELD, CBPIR_OP_LOAD, CBPIR_OP_LT, CBPIR_OP_NE, CBPIR_OP_RETURN,
+    CBPIR_OP_FIELD, CBPIR_OP_LE, CBPIR_OP_LOAD, CBPIR_OP_LT, CBPIR_OP_NE, CBPIR_OP_RETURN,
     CBPIR_OP_STORE, CBPIR_OP_SUB, CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_SWITCH,
     CBPIR_OP_UNREACHABLE, CBPIR_OP_VAR,
     CBPIR_TY_BOOL, CBPIR_TY_DYN, CBPIR_TY_I64, CBPIR_TY_STRING, CBPIR_TY_VOID,
@@ -120,15 +120,40 @@ fn assert_sl_init_alloc_guard(blob: DomainBytes, fn_name: String) -> Result[void
     let init_fd = cbpir_read_func(blob, cf_u32(init_id))?
     let pod = cbpir_read_pod(blob, init_fd.pod_index)?
 
-    // Entry block (block 0): must allocate via keel_task_frame_alloc, compare != null,
-    // branch to (ok_bb, fail_bb), and perform zero frame field accesses or frame bitcasts.
+    // Entry block (block 0): must guard reservation size against u32::MAX BEFORE
+    // alignment arithmetic, allocation, frame writes, or ctx publication.
     let entry_blk = cbpir_read_block(blob, pod.blocks_start)?
+    let mut saw_size_le = false
+    let mut size_ok_bb = CBPIR_NONE
+    let mut size_fail_bb = CBPIR_NONE
+    for k in 0..cf_i64(entry_blk.insts_len) {
+        let local_id = cbpir_read_extra_u32(blob, entry_blk.insts_start + cf_u32(k))?
+        let ins = cbpir_read_inst(blob, pod.insts_start + local_id)?
+        if ins.opcode == CBPIR_OP_LE {
+            saw_size_le = true
+        } else if ins.opcode == CBPIR_OP_BRANCH {
+            size_ok_bb = ins.op1
+            size_fail_bb = ins.op2
+        } else if ins.opcode == CBPIR_OP_CALL || ins.opcode == CBPIR_OP_FIELD ||
+                  ins.opcode == CBPIR_OP_ADDR_LOCAL || ins.opcode == CBPIR_OP_BITCAST ||
+                  ins.opcode == CBPIR_OP_STORE {
+            return Err(fn_name + "$sl_init: entry block must guard frame size before alloc or frame access")
+        }
+    }
+    assert_msg(saw_size_le, fn_name + "$sl_init: entry block must check frame size <= u32::MAX")
+    assert_msg(size_ok_bb != CBPIR_NONE && size_fail_bb != CBPIR_NONE && size_ok_bb != size_fail_bb,
+        fn_name + "$sl_init: entry block must branch to distinct size_ok and size_fail blocks")
+    assert_trap_block(blob, pod, size_fail_bb, fn_name + "$sl_init size_fail")?
+
+    // size_ok_bb: must allocate via keel_task_frame_alloc, compare != null,
+    // branch to (ok_bb, fail_bb), and perform zero frame field accesses or frame bitcasts.
+    let alloc_blk = cbpir_read_block(blob, pod.blocks_start + size_ok_bb)?
     let mut saw_alloc = false
     let mut saw_ne = false
     let mut ok_bb = CBPIR_NONE
     let mut fail_bb = CBPIR_NONE
-    for k in 0..cf_i64(entry_blk.insts_len) {
-        let local_id = cbpir_read_extra_u32(blob, entry_blk.insts_start + cf_u32(k))?
+    for k in 0..cf_i64(alloc_blk.insts_len) {
+        let local_id = cbpir_read_extra_u32(blob, alloc_blk.insts_start + cf_u32(k))?
         let ins = cbpir_read_inst(blob, pod.insts_start + local_id)?
         if ins.opcode == CBPIR_OP_CALL && fn_name_of(blob, ins.op2) == "keel_task_frame_alloc" {
             saw_alloc = true
@@ -138,13 +163,13 @@ fn assert_sl_init_alloc_guard(blob: DomainBytes, fn_name: String) -> Result[void
             ok_bb = ins.op1
             fail_bb = ins.op2
         } else if ins.opcode == CBPIR_OP_FIELD || ins.opcode == CBPIR_OP_ADDR_LOCAL || ins.opcode == CBPIR_OP_BITCAST {
-            return Err(fn_name + "$sl_init: entry block must not cast or access frame fields before alloc check")
+            return Err(fn_name + "$sl_init: alloc block must not cast or access frame fields before alloc check")
         }
     }
-    assert_msg(saw_alloc, fn_name + "$sl_init: entry block must call keel_task_frame_alloc")
-    assert_msg(saw_ne, fn_name + "$sl_init: entry block must check allocated pointer != null")
+    assert_msg(saw_alloc, fn_name + "$sl_init: size_ok block must call keel_task_frame_alloc")
+    assert_msg(saw_ne, fn_name + "$sl_init: size_ok block must check allocated pointer != null")
     assert_msg(ok_bb != CBPIR_NONE && fail_bb != CBPIR_NONE && ok_bb != fail_bb,
-        fn_name + "$sl_init: entry block must branch to distinct ok and fail blocks")
+        fn_name + "$sl_init: size_ok block must branch to distinct ok and fail blocks")
 
     assert_trap_block(blob, pod, fail_bb, fn_name + "$sl_init alloc_fail")?
 
