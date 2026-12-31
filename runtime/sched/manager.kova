@@ -115,8 +115,9 @@ extern "C" fn keel_local_sched_destroy(sched: usize)
 extern "C" fn keel_ws_sched_wait_idle(sched: usize, deadline: u64) -> bool
 extern "C" fn keel_local_sched_wait_idle(sched: usize, deadline: u64) -> bool
 extern "C" fn keel_ws_sched_num_workers(sched: usize) -> usize
-extern "C" fn keel_ws_sched_spawn(sched: usize, entry: usize, arg: usize) -> i32
-extern "C" fn keel_local_sched_spawn(sched: usize, entry: usize, arg: usize) -> i32
+extern "C" fn kova_sched_consume_op()
+extern "C" fn kova_ws_sched_spawn_no_charge(sched: usize, entry: usize, arg: usize) -> i32
+extern "C" fn kova_local_sched_spawn_no_charge(sched: usize, entry: usize, arg: usize) -> i32
 extern "C" fn kova_sched_admission_slots(sched: usize, isolated: bool) -> usize
 extern "C" fn kova_sl_share_admission(sl: usize, slots: usize)
 extern "C" fn kova_sl_attach(pool: usize, max_tasks: usize) -> usize
@@ -135,7 +136,7 @@ extern "C" fn keel_cancel_is_canceled(cancel: usize) -> bool
 extern "C" fn kova_sched_select_cancel_deadline(cancel: usize) -> i64
 extern "C" fn keel_offload_pool_create(workers: usize, capacity: usize) -> usize
 extern "C" fn keel_offload_pool_destroy(pool: usize)
-extern "C" fn keel_sched_prepare_spawn(ws: usize, local: usize, entry: VthreadEntry, arg: usize, reservation: usize) -> i32
+extern "C" fn kova_sched_prepare_spawn_no_charge(ws: usize, local: usize, entry: VthreadEntry, arg: usize, reservation: usize) -> i32
 extern "C" fn keel_sched_commit_spawn(reservation: usize)
 extern "C" fn keel_sched_abort_spawn(reservation: usize)
 extern "C" fn kova_vscope_create_managed(manager: i64, deadline: i64) -> usize
@@ -645,14 +646,19 @@ fn manager_offload(handle: i64, entry: usize, arg: i64) -> i64 {
 
 @export("keel_vthread_spawn_native")
 fn manager_spawn_native(handle: i64, entry: usize, arg: usize) -> i64 {
+    if handle <= 0 || entry == 0 { return SHUTTING_DOWN }
+    // Charge cooperative op budget BEFORE acquiring any manager ref or
+    // admission lease so a yield inside kova_sched_consume_op() cannot
+    // deadlock a peer calling keel_vthread_close() or keel_vthread_destroy().
+    unsafe { kova_sched_consume_op() }
     let manager = manager_acquire(handle)
     defer manager_release(manager)
-    if manager == 0 || entry == 0 || !manager_admission_enter(manager) { return SHUTTING_DOWN }
+    if manager == 0 || !manager_admission_enter(manager) { return SHUTTING_DOWN }
     defer manager_admission_leave(manager)
     unsafe {
         let sched = manager_sched(manager)
-        return (if manager_isolated(manager) { keel_ws_sched_spawn(sched, entry, arg) }
-            else { keel_local_sched_spawn(sched, entry, arg) }) as i64
+        return (if manager_isolated(manager) { kova_ws_sched_spawn_no_charge(sched, entry, arg) }
+            else { kova_local_sched_spawn_no_charge(sched, entry, arg) }) as i64
     }
 }
 
@@ -717,13 +723,17 @@ fn prepare_native_abi(handle: i64, entry: usize, arg: usize, reservation: usize)
 }
 
 fn prepare_native(handle: i64, callback: VthreadEntry, arg: usize, reservation: usize) -> i32 {
+    if handle <= 0 || unsafe { keel_task_is_cancelled() } { return 2 }
+    // Charge cooperative op budget BEFORE acquiring any manager ref or
+    // admission lease so a yield cannot deadlock a peer closing/destroying.
+    unsafe { kova_sched_consume_op() }
     let manager = manager_acquire(handle)
     defer manager_release(manager)
     if manager == 0 || unsafe { keel_task_is_cancelled() } || !manager_admission_enter(manager) { return 2 }
     defer manager_admission_leave(manager)
     let sched = manager_sched(manager)
     let isolated = manager_isolated(manager)
-    return unsafe { keel_sched_prepare_spawn(if isolated { sched } else { 0 },
+    return unsafe { kova_sched_prepare_spawn_no_charge(if isolated { sched } else { 0 },
         if isolated { 0 } else { sched }, callback, arg, reservation) }
 }
 

@@ -111,7 +111,9 @@ static void* mp_spawn_worker(void* arg) {
 static void test_multi_producer_spawn_and_slab_conservation(int64_t workers, uint32_t producers,
                                                             uint32_t per_thread, bool use_frame) {
     kova_sl_slab_stats_reset();
-    int64_t manager = keel_vthread_isolated_create(workers, 0);
+    uint64_t total = (uint64_t)producers * (uint64_t)per_thread;
+    /* Size max_tasks explicitly so the conservation test never triggers valid overload. */
+    int64_t manager = keel_vthread_isolated_create(workers, (int64_t)total);
     CHECK(manager > 0);
 
     _Atomic uint32_t ready = 0u;
@@ -143,7 +145,6 @@ static void test_multi_producer_spawn_and_slab_conservation(int64_t workers, uin
     free(ctxs);
 
     CHECK(keel_vthread_join(manager, 0) == 1);
-    uint64_t total = (uint64_t)producers * (uint64_t)per_thread;
     CHECK(accepted == total);
     CHECK(atomic_load_explicit(&counter.count, memory_order_acquire) == total);
     CHECK(keel_vthread_active(manager) == 0);
@@ -548,9 +549,72 @@ static void test_independent_concurrent_managers(void) {
     printf("PASS independent_concurrent_managers\n");
 }
 
+typedef struct {
+    int64_t manager;
+    counter_t ran;
+    _Atomic int peer_closed;
+    _Atomic int saw_shutdown;
+    _Atomic int spawned_ok;
+    bool use_prepare;
+} yield_close_ctx_t;
+
+static void peer_close_entry(void* arg) {
+    yield_close_ctx_t* yc = (yield_close_ctx_t*)arg;
+    keel_vthread_close(yc->manager);
+    atomic_store_explicit(&yc->peer_closed, 1, memory_order_release);
+}
+
+static void budget_spawner_entry(void* arg) {
+    yield_close_ctx_t* yc = (yield_close_ctx_t*)arg;
+    /* Exceed the 128-op cooperative budget while spawning native tasks on a
+     * local manager. Previously, holding M_ADMISSION across consume_op()
+     * deadlocked when the peer called keel_vthread_close() during yield. */
+    for (int i = 0; i < 200; ++i) {
+        if (yc->use_prepare) {
+            int64_t permit = keel_vthread_spawn_prepare(yc->manager, 8, 8);
+            if (permit > 0) {
+                keel_vthread_spawn_permit_abort(permit);
+                atomic_fetch_add_explicit(&yc->spawned_ok, 1, memory_order_relaxed);
+            } else {
+                CHECK(permit == -KEEL_SPAWN_SHUTTING_DOWN);
+                atomic_store_explicit(&yc->saw_shutdown, 1, memory_order_release);
+                break;
+            }
+        } else {
+            int64_t st = keel_vthread_spawn_native(yc->manager, native_noop_entry, &yc->ran);
+            if (st == KEEL_SPAWN_OK) {
+                atomic_fetch_add_explicit(&yc->spawned_ok, 1, memory_order_relaxed);
+            } else {
+                CHECK(st == KEEL_SPAWN_SHUTTING_DOWN);
+                atomic_store_explicit(&yc->saw_shutdown, 1, memory_order_release);
+                break;
+            }
+        }
+    }
+}
+
+static void test_local_native_spawn_budget_yield_vs_peer_close(void) {
+    for (int mode = 0; mode < 2; ++mode) {
+        yield_close_ctx_t yc = {0};
+        yc.manager = keel_vthread_local_create(512);
+        yc.use_prepare = (mode == 1);
+        CHECK(yc.manager > 0);
+        CHECK(keel_vthread_spawn_native(yc.manager, budget_spawner_entry, &yc) == KEEL_SPAWN_OK);
+        CHECK(keel_vthread_spawn_native(yc.manager, peer_close_entry, &yc) == KEEL_SPAWN_OK);
+        int64_t deadline = (int64_t)keel_monotonic_now_ns() + 5000000000LL;
+        CHECK(keel_vthread_join(yc.manager, deadline) == 1);
+        CHECK(atomic_load_explicit(&yc.peer_closed, memory_order_acquire) == 1);
+        CHECK(atomic_load_explicit(&yc.saw_shutdown, memory_order_acquire) == 1);
+        CHECK(atomic_load_explicit(&yc.spawned_ok, memory_order_acquire) > 0);
+        CHECK(keel_vthread_destroy_checked(yc.manager) == 0);
+    }
+    printf("PASS local_native_spawn_budget_yield_vs_peer_close (spawn + prepare)\n");
+}
+
 int main(void) {
     printf("test_vt_manager_admission:\n");
     test_local_manager_smoke();
+    test_local_native_spawn_budget_yield_vs_peer_close();
     test_multi_producer_spawn_and_slab_conservation(1, 4, 2000u, false);
     test_multi_producer_spawn_and_slab_conservation(3, 6, 2000u, false);
     test_multi_producer_spawn_and_slab_conservation(6, 8, 2000u, true);
