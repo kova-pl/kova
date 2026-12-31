@@ -9,7 +9,7 @@ import rt.atomic.{atomic_load_u64, atomic_store_u64, atomic_fetch_add_u64, atomi
 import std.internal.opaque.{OpaqueHandle}
 import std.internal.rt.{keel_monotonic_now_ns, keel_task_ambient_cancel}
 import std.internal.sync.{keel_sync_import_handle, share_for_task}
-import std.internal.task.{deadline_ns as task_deadline_ns, is_canceled as task_is_canceled}
+import std.internal.task.{deadline_ns as task_deadline_ns}
 import std.mem.{__alloc_state, __free_state}
 import std.time.{Deadline}
 
@@ -21,6 +21,8 @@ extern "C" fn keel_completion_signal(completion: i64) -> void
 extern "C" fn keel_completion_wait(completion: i64, cancel: *mut void, deadline_ns: i64) -> i32
 @no_suspend
 extern "C" fn keel_cancel_is_canceled(cancel: *mut void) -> bool
+@no_suspend
+extern "C" fn keel_task_is_canceled() -> bool
 
 extern "C" fn keel_vthread_chan_close(channel: i64) -> void
 extern "C" fn keel_vthread_chan_try_recv(channel: i64, slot: i64) -> i64
@@ -350,12 +352,14 @@ fn oneshot_cell_release(base: i64) -> void {
     }
 }
 
-// Match runtime/sync/mpmc_wait.kova interruption checks before claiming a send
-// slot or consuming a ready value. Returns 0 when runnable, 2 when canceled,
-// or 3 when the effective ambient/shield deadline has expired.
+// Match runtime/sync/waiters.kova interrupted_locked() precedence: check
+// explicit task/ambient cancellation (keel_task_is_canceled, NOT the
+// deadline-conflating keel_task_is_cancelled wrapper) before deadline expiry,
+// so expired unshielded ambient deadlines return SyncErr.Timeout rather than
+// SyncErr.Canceled. All checks respect cancel_shield and cleanup_depth.
 @no_suspend
 fn oneshot_check_interrupted() -> i64 {
-    if task_is_canceled() {
+    if unsafe { keel_task_is_canceled() } {
         return 2
     }
     let cancel = unsafe { keel_task_ambient_cancel() }

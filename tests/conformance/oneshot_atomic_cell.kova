@@ -375,6 +375,40 @@ fn canceled_and_expired_fast_paths() {
     s5.destroy()
     assert_eq(rx_res.load(SyncMemoryOrder.Acquire) catch { -1 }, 1)
     assert_eq(rx_drops.load(SyncMemoryOrder.Acquire) catch { -1 }, 1)
+
+    // 6. Expired UNSHIELDED ambient TaskScope deadline must return Timeout (not Canceled)
+    //    and preserve cell state for both send and recv.
+    let shot_amb_empty = Oneshot[i64].new()
+    defer shot_amb_empty.destroy()
+    let shot_amb_ready = Oneshot[i64].new()
+    defer shot_amb_ready.destroy()
+    assert(shot_amb_ready.send(123).is_ok())
+    let amb_send_to = SyncAtomicI64.new(0)
+    let amb_recv_to = SyncAtomicI64.new(0)
+    let dl = monotonic_now_ns() + 2000000
+    let s6 = TaskScope.new(mgr, Deadline.at_ns(dl))
+    let asto = amb_send_to.retain()
+    let arto = amb_recv_to.retain()
+    assert(s6.spawn(move || {
+        while monotonic_now_ns() <= dl {}
+        if is_timeout(shot_amb_empty.send(999)) {
+            with_cancel_shield(Duration.from_ms(100), || {
+                let _ = asto.fetch_add(1, SyncMemoryOrder.AcqRel)
+            })
+        }
+        if is_timeout_i64(shot_amb_ready.recv()) {
+            with_cancel_shield(Duration.from_ms(100), || {
+                let _ = arto.fetch_add(1, SyncMemoryOrder.AcqRel)
+            })
+        }
+    }).is_ok())
+    let _ = s6.join()
+    s6.destroy()
+    assert_eq(amb_send_to.load(SyncMemoryOrder.Acquire) catch { -1 }, 1)
+    assert_eq(amb_recv_to.load(SyncMemoryOrder.Acquire) catch { -1 }, 1)
+    assert(shot_amb_empty.send(55).is_ok())
+    assert_eq(shot_amb_empty.recv() catch { -1 }, 55)
+    assert_eq(shot_amb_ready.recv() catch { -1 }, 123)
 }
 
 @test("oneshot concurrent send/recv and drop-race stress")
