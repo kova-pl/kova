@@ -170,6 +170,12 @@ cmake -S . -B "$b" -DKOVA_PGO_RUNTIME=use \
 cmake --build "$b" --target kova_rt_core_use
 ```
 
+The archive planner takes its v2 target from a map produced by the same
+compiler at the default native debug settings. For other deployment settings,
+pass `-DKOVA_PGO_TARGET_MAP=/absolute/path/to/app.kpgo.map` to both CMake
+configurations. This binds training and use to the same application target,
+including its runtime, CPU, calling convention and proof configuration.
+
 Link the application with `kova_rt_selected_core` in the core position.
 For manual linkage substitute the selected archive for the normal core.
 Only training needs `libkova_train.a`. Stage-1 itself keeps the normal

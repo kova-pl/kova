@@ -582,10 +582,16 @@ function(kova_profile_runtime mode)
         set(profile_code "let profile = read_raw(\"input.kpgo\")?")
         set(profile_input "${dir}/input.kpgo")
     endif()
-    execute_process(COMMAND "${KOVA_PGO_CLANG}" -dumpmachine OUTPUT_VARIABLE triple
-        OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
-    if(_kova_rt_target_args)
-        string(REPLACE "--target=" "" triple "${_kova_rt_target_args}")
+    # The native planner is built by the application compiler. Use its
+    # resolved target, or the deployment map for non-default build flags.
+    set(KOVA_PGO_TARGET_MAP "" CACHE FILEPATH "Application attribution map for runtime training and use")
+    set(map_args)
+    set(map_output)
+    if(KOVA_PGO_TARGET_MAP)
+        configure_file("${KOVA_PGO_TARGET_MAP}" "${dir}/target.map" COPYONLY)
+    else()
+        set(map_args "--pgo-map=target.map")
+        set(map_output "${dir}/target.map")
     endif()
     set(units "")
     set(manifest "coverage=partial root-entries-only\narchive=libkova_rt_core_${mode}.a\n")
@@ -655,13 +661,15 @@ endif()
     endif()
     file(CONFIGURE OUTPUT "${dir}/members.txt" CONTENT "@manifest@" @ONLY)
     file(CONFIGURE OUTPUT "${dir}/plan.kova" CONTENT [=[
-import stage1.pgo.kpgo_catalog.{kpgo_target}
+import stage1.pgo.kpgo_attribution.{attribution_open}
 import stage1.pgo.kpgo_raw.{runtime_unit, runtime_catalog}
 import stage1.pgo.kpgo_recover.{read_raw}
 import stage1.storage.vec.{DomainVec}
 
 fn plan() -> Result[void, String] {
-    let t = kpgo_target("@triple@", "1", @CMAKE_SIZEOF_VOID_P@, "", "", "", "", "")
+    let deployment = attribution_open(read_raw("target.map")?)?
+    defer deployment.destroy()
+    let t = deployment.catalog.target
     @profile_code@
     let parts = DomainVec[String].new()
     defer parts.drop()
@@ -674,12 +682,12 @@ pub fn main() -> i32 {
     return 0
 }
 ]=] @ONLY)
-    add_custom_command(OUTPUT "${tool}"
-        COMMAND ${env} "${producer}" build --opt=0 plan.kova -o "${tool}"
+    add_custom_command(OUTPUT "${tool}" ${map_output}
+        COMMAND ${env} "${producer}" build --opt=0 plan.kova ${map_args} -o "${tool}"
         DEPENDS "${producer}" "${dir}/plan.kova" ${_keel_stage1_sources} ${tool_deps}
         WORKING_DIRECTORY "${dir}" VERBATIM)
     add_custom_command(OUTPUT "${dir}/runtime.kpgo" "${dir}/offsets.c" ${reports} ${patches}
-        COMMAND "${tool}" DEPENDS "${tool}" ${inputs} ${profile_input}
+        COMMAND "${tool}" DEPENDS "${tool}" "${dir}/target.map" ${inputs} ${profile_input}
         WORKING_DIRECTORY "${dir}" VERBATIM)
     set_source_files_properties(${objects} PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
     set(lib "kova_rt_core_${mode}")
