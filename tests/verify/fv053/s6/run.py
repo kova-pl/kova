@@ -146,6 +146,23 @@ fn main() {}
             self.assertEqual(name in out.read_text(),
                              any(name in row["backend_location"] for row in doc["rows"]))
 
+    def test_layered_release(self):
+        self.source.write_text("package sample\nfn main() {}\n")
+        out = self.root / "bundle"
+        result = subprocess.run(
+            [KOVA, "build", "--target=wasm32-unknown-unknown", "--release",
+             "--wasm-chunks=layered", "-o", out, self.source],
+            capture_output=True, text=True, timeout=240,
+            env=dict(os.environ, KOVA_GLOBAL_CACHE_DIR=str(self.root / "cache")))
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        doc = json.loads(Path(str(out) + ".kova.opt-evidence.json").read_text())
+        members = sorted(p for p in out.iterdir() if p.name != "importmap.json")
+        self.assertTrue(any(p.suffix == ".wasm" for p in members))
+        expected = framed("kova.wasm-bundle.v1", digest((out / "importmap.json").read_bytes()),
+                          *(field for p in members for field in (p.name, digest(p.read_bytes()))))
+        self.assertEqual(doc["artifact_digest"], expected)
+        self.assertEqual(doc["build_id"], "blake3:" + expected)
+
     def test_linked_file(self):
         doc, _ = self.build("sample", 2, "--release")
         self.assertTrue(doc["build_id"])

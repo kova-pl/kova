@@ -84,6 +84,7 @@ import stage1.pir.cbpir_format.{
 }
 import stage1.storage.text.{domain_split}
 import stage1.storage.bytes.{DomainBytes, domain_byte_string}
+import stage1.verify.proof_api.{key_field}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import std.alloc.{Layout, SystemAllocator}
@@ -3609,7 +3610,7 @@ fn qbuild_wasm_link(inputs: DomainVec[String], name: String,
 
 fn qbuild_wasm_bundle(objects: DomainVec[String], output: String, options: LilBackendOptions,
                       roots: LilRoots, db: QueryDb, packages: DomainVec[QbuildWasmPackage],
-                      entry: u32, base: QbuildStaticBase, cache: String) -> Result[void, String] {
+                      entry: u32, base: QbuildStaticBase, cache: String, members: DomainVec[String]) -> Result[void, String] {
     let providers = base.providers
     let chunks = DomainVec[QbuildWasmChunk].new()
     defer {
@@ -3747,7 +3748,10 @@ fn qbuild_wasm_bundle(objects: DomainVec[String], output: String, options: LilBa
         let data = qbuild_wasm_bind(raw, id, providers, deps, needed)?
         defer data.drop()
         let file = name + "." + str_slice(sha256_hex_bytes(domain_byte_string(data)), 0, 16) + ".wasm"
-        if output != "" { qbuild_write_file_bytes(host_path_join(output, file), data)? }
+        if output != "" {
+            qbuild_write_file_bytes(host_path_join(output, file), data)?
+            members.push(file)
+        }
         for chunk in chunks {
             if deps.contains(chunk.id) {
                 for dep in chunk.preload { deps.insert(dep, true) }
@@ -3794,6 +3798,7 @@ fn qbuild_wasm_bundle(objects: DomainVec[String], output: String, options: LilBa
         let data = qbuild_read_file_bytes(source)?
         defer data.drop()
         qbuild_write_file_bytes(host_path_join(output, file), data)?
+        members.push(file)
     }
     let external = if runtime_ids == "" { "" } else { "\"runtime\":[" + runtime_ids + "]," }
     let manifest = "{" + external + "\"entry\":" + bmeta_quote(entry_id) + ",\"imports\":{" + imports + "},\"preload\":{" + preload + "},\"integrity\":{" + integrity + "}}\n"
@@ -5149,19 +5154,51 @@ fn qbuild_tv_options(cfg: QbuildBackendConfig, target: LilTarget, is_entry: bool
 
 const QBUILD_EVIDENCE_SUFFIX: String = ".kova.opt-evidence.json"
 
+// Domain-separated, length-framed BLAKE3 identity. External modules are
+// covered by the import map. Only members of this build enter the digest.
+fn qbuild_bundle_identity(tmp: String, members: DomainVec[String]) -> Result[DomainBytes, String] {
+    let map_bytes = qbuild_read_file_bytes(host_path_join(tmp, "importmap.json"))?
+    defer map_bytes.drop()
+    let mut identity = key_field("kova.wasm-bundle.v1") + key_field(qbuild_link_content_digest(map_bytes))
+    members.sort_by(|a: String, b: String| { return str_less(a, b) })
+    for file in members {
+        let data = qbuild_read_file_bytes(host_path_join(tmp, file))?
+        defer data.drop()
+        identity = identity + key_field(file) + key_field(qbuild_link_content_digest(data))
+    }
+    let bytes = DomainBytes.from_str(identity) catch { return Err("cannot allocate bundle identity") }
+    return Ok(bytes)
+}
+
+fn qbuild_install_bundle(dir: String, output: String, members: DomainVec[String]) -> Result[void, String] {
+    if !qbuild_ensure_dir(output) { return Err("cannot create Wasm bundle directory " + output) }
+    let parent = scan_path_dirname(output)
+    let fs = OsFs.open(if parent == "" { "." } else { parent }) catch { return Err("cannot open bundle parent") }
+    defer fs.destroy()
+    let dest = scan_path_basename(output) + "/"
+    let src = scan_path_basename(dir) + "/" + dest
+    // Keep previously published chunks usable until the map switches.
+    for file in members {
+        fs.rename(src + file, dest + file) catch { return Err("cannot install Wasm member " + file) }
+    }
+    fs.rename(src + "importmap.json", dest + "importmap.json") catch { return Err("cannot install Wasm import map") }
+    return Ok(void)
+}
+
 // The caller holds the canonical output lock through both swaps and cache publication.
 // Never derive a build ID or digest from a path another build can replace.
 fn qbuild_install_artifact(dir: String, tmp: String, output: String, e: ArtifactEvidence,
                            cfg: QbuildBackendConfig, exe: String, llvm_only: bool,
-                           record: bool) -> Result[Option[QueryFileStat], String] {
+                           record: bool, bundle: Option[DomainVec[String]]) -> Result[Option[QueryFileStat], String] {
     let staged = tmp + QBUILD_EVIDENCE_SUFFIX
     let sidecar = output + QBUILD_EVIDENCE_SUFFIX
     if record {
-        let bytes = qbuild_read_file_bytes(tmp)?
+        let bytes = if let Some(files) = bundle { qbuild_bundle_identity(tmp, files)? }
+                    else { qbuild_read_file_bytes(tmp)? }
         defer bytes.drop()
         let compiler = hfc_file_digest_cached(exe, "")?
         let json = artifact_manifest(e, tmp, bytes, compiler, qbuild_resolve_direct_triple(cfg.target_triple),
-            cfg.codegen_mode, llvm_only)?
+            cfg.codegen_mode, llvm_only || bundle.is_some())?
         let data = DomainBytes.from_str(json + "\n") catch { return Err("cannot allocate evidence manifest") }
         defer data.drop()
         qbuild_write_file_bytes(staged, data)?
@@ -5171,7 +5208,10 @@ fn qbuild_install_artifact(dir: String, tmp: String, output: String, e: Artifact
         let _ = unsafe { keel_remove_file(sidecar) }
         if scan_file_exists(sidecar) { return Err("cannot retire prior evidence: " + sidecar) }
     }
-    let installed = qbuild_atomic_install_output(dir, tmp, output)?
+    let installed: Option[QueryFileStat] = if let Some(files) = bundle {
+        qbuild_install_bundle(dir, output, files)?
+        None
+    } else { qbuild_atomic_install_output(dir, tmp, output)? }
     if record { let _ = qbuild_atomic_install_output(dir, staged, sidecar)? }
     return Ok(installed)
 }
@@ -5956,7 +5996,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                 let lock = qbuild_output_lock_acquire(qbuild_canonical_output_path(output_early)) catch err { return qbuild_err(err) }
                 defer qbuild_output_lock_release(lock)
                 let _ = qbuild_install_artifact(dir, tmp, output_early, manifest, cfg, exe_path_early,
-                    true, record_evidence) catch err { return qbuild_err(err) }
+                    true, record_evidence, None) catch err { return qbuild_err(err) }
             } else if !stage1_stdout(rendered) { return qbuild_err("cannot write LLVM output") }
         } else {
             if !qbuild_ensure_dir(emit_llvm_dir) { return qbuild_err("cannot create LLVM emission directory") }
@@ -6287,7 +6327,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         let pub_lock = qbuild_output_lock_acquire(out_abs) catch lerr { return qbuild_err(lerr) }
         defer qbuild_output_lock_release(pub_lock)
         installed_out_st = qbuild_install_artifact(stage_dir, tmp_out, output, manifest, cfg, exe_path_early,
-            false, record_evidence) catch ierr { return qbuild_err(ierr) }
+            false, record_evidence, None) catch ierr { return qbuild_err(ierr) }
         allow_cache_publish = installed_out_st.is_some()
         // Remove the sibling staging dir before recording parent dir mtimes in the no-op manifest.
         qbuild_cleanup_staged_dir(stage_dir)
@@ -6320,7 +6360,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         let pub_lock = qbuild_output_lock_acquire(out_abs) catch lerr { return qbuild_err(lerr) }
         defer qbuild_output_lock_release(pub_lock)
         installed_out_st = qbuild_install_artifact(stage_dir, tmp_out, output, manifest, cfg, exe_path_early,
-            false, record_evidence) catch ierr { return qbuild_err(ierr) }
+            false, record_evidence, None) catch ierr { return qbuild_err(ierr) }
         allow_cache_publish = installed_out_st.is_some()
         // Remove the sibling staging dir before recording parent dir mtimes in the no-op manifest.
         qbuild_cleanup_staged_dir(stage_dir)
@@ -6338,8 +6378,20 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         }
     } else if wasm_layered {
         let started_ns = unsafe { keel_monotonic_now_ns() }
-        qbuild_wasm_bundle(objects, if check_bundle { "" } else { output }, backend_opts, roots, db, packages, graph.entry_pkg_id, base,
-            if cfg.no_cache { "" } else { cas_root }) catch lerr { return qbuild_err(lerr) }
+        let members = DomainVec[String].new()
+        defer members.drop()
+        let (dir, tmp) = if check_bundle { ("", "") } else {
+            qbuild_make_staged_output(output, link_fp) catch err { return qbuild_err(err) }
+        }
+        defer qbuild_cleanup_staged_dir(dir)
+        qbuild_wasm_bundle(objects, tmp, backend_opts, roots, db, packages, graph.entry_pkg_id, base,
+            if cfg.no_cache { "" } else { cas_root }, members) catch lerr { return qbuild_err(lerr) }
+        if !check_bundle {
+            let lock = qbuild_output_lock_acquire(out_abs) catch err { return qbuild_err(err) }
+            defer qbuild_output_lock_release(lock)
+            let _ = qbuild_install_artifact(dir, tmp, output, manifest, cfg, exe_path_early,
+                false, record_evidence, Some(members)) catch err { return qbuild_err(err) }
+        }
         host_set_build_timing_metric(timings, 5, (unsafe { keel_monotonic_now_ns() } - started_ns) / 1000)
     } else {
         let (stage_dir, tmp_out) = qbuild_make_staged_output(output, link_fp) catch serr { return qbuild_err(serr) }
@@ -6358,7 +6410,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         let pub_lock = qbuild_output_lock_acquire(out_abs) catch lerr { return qbuild_err(lerr) }
         defer qbuild_output_lock_release(pub_lock)
         installed_out_st = qbuild_install_artifact(stage_dir, tmp_out, output, manifest, cfg, exe_path_early,
-            false, record_evidence) catch ierr {
+            false, record_evidence, None) catch ierr {
             return qbuild_err(ierr)
         }
         allow_cache_publish = installed_out_st.is_some()
