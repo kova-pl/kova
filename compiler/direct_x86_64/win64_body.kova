@@ -391,6 +391,17 @@ fn block(b: Win64Body, id: u32) -> Result[Win64Slot, DirectError] {
     return Ok(tail)
 }
 
+fn entry_terminated(b: Win64Body) -> Result[bool, DirectError] {
+    let row = b.cur.block_row(u32_to_i64(b.pod.blocks_start) + u32_to_i64(b.pod.entry_block))?
+    let last = if row.tail_inst != CBPIR_NONE {
+        result_index(b.values, row.tail_inst)
+    } else if row.insts_len != 0 {
+        u32_to_i64(b.cur.extra_at(u32_to_i64(row.insts_start) + u32_to_i64(row.insts_len) - 1)?)
+    } else { return Ok(false) }
+    let op = (b.cur.inst_row(u32_to_i64(b.pod.insts_start) + last)?).opcode
+    return Ok(op == CBPIR_OP_RETURN || op == CBPIR_OP_UNREACHABLE)
+}
+
 fn win64_trap_if(b: Win64Body, fault: X64Cond, kind: u64, message: String) -> Result[void, DirectError] {
     let c = b.code
     let ok = c.new_label()
@@ -1331,6 +1342,8 @@ fn function(cur: CbpirCursor, unit: ObjUnit, f: CbpirFuncDecl, pod: CbpirPod, al
         locals: locals, exit_label: c.new_label(), ret: ret, hidden: hidden, failure: failure,
         allow_internal_weak: allow_internal_weak, sl_entry: (f.flags & CBPIR_FN_SL_ENTRY) != 0 }
     let _ = block(b, pod.entry_block)?
+    // Outlining inserts the cold arms between the continuation and epilogue.
+    if cold.len() > 0 && !(entry_terminated(b)?) { c.jmp_label(b.exit_label) }
     x64_place_cold(c, cold)?
     c.bind_label(b.exit_label)
     if b.profile.is_some() { x64_relax(c)? }

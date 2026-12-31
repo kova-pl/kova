@@ -81,8 +81,14 @@ fn check_multi_source(cat: PgoCatalog, t: Target) -> Result[void, String] {
     return Ok(void)
 }
 
+const CHOOSE: u8 = 0
+const TRAP: u8 = 1
+const IMPLICIT_VOID: u8 = 2
+
 // choose(flag, left, right) = (if flag { left + left + 111 } else { right + right + 222 }) + 333
-fn exercise(target: DirectTarget, triple: String, arm: bool, hot: bool, raw: bool) -> Result[void, String] {
+fn exercise(target: DirectTarget, triple: String, arm: bool, hot: bool, fixture: u8) -> Result[void, String] {
+    let raw = fixture == TRAP
+    let implicit = fixture == IMPLICIT_VOID
     let p = CbpirInternPool.create()?
     defer p.destroy()
     let pkg = p.intern_sym("app")?
@@ -125,18 +131,19 @@ fn exercise(target: DirectTarget, triple: String, arm: bool, hot: bool, raw: boo
         p.insts.push(ins(CBPIR_OP_IF_EXPR, 11, 0, 1, 2))
         p.insts.push(ins(CBPIR_OP_CONST, 12, p.intern_const_scalar(333, CBPIR_CONST_INT, 1)?, 0, 0))
         p.insts.push(ins(CBPIR_OP_ADD, 13, 11, 12, 0))
-        p.insts.push(ins(CBPIR_OP_RETURN, CBPIR_NONE, 13, 0, 0))
-        let start = p.push_extra(14)?
+        // The void variant ends with the addition as a continuation statement.
+        if !implicit { p.insts.push(ins(CBPIR_OP_RETURN, CBPIR_NONE, 13, 0, 0)) }
+        let start = p.push_extra(if implicit { 13 } else { 14 })?
         for i in 0..3 {
             p.blocks.push(CbpirBlock { insts_start: start, insts_len: if i == 0 { 1 } else { 0 },
                 tail_inst: if i == 0 { CBPIR_NONE } else if i == 1 { 5 } else { 10 },
                 flags: if i == 0 { 1 } else { 0 }, cleanups_start: 0, cleanups_len: 0 })
         }
     }
-    p.funcs.push(CbpirFuncDecl { name_sym: name, link_sym: name, export_sym: name, ret_type: 1,
+    p.funcs.push(CbpirFuncDecl { name_sym: name, link_sym: name, export_sym: name, ret_type: if implicit { 0 } else { 1 },
         params_start: 0, params_len: 3, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
         flags: 0, pod_index: 0, effect_mask: 0 })
-    p.pods.push(CbpirPod { fn_id: 0, blocks_start: 0, blocks_len: if raw { 4 } else { 3 }, insts_start: 0, insts_len: if raw { 6 } else { 15 },
+    p.pods.push(CbpirPod { fn_id: 0, blocks_start: 0, blocks_len: if raw { 4 } else { 3 }, insts_start: 0, insts_len: builtin.lossy_to[u32](p.insts.len()),
         spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0 })
     let blob = p.serialize(0, pkg, CBPIR_NONE, false)?
     defer blob.drop()
@@ -212,13 +219,14 @@ fn verify() -> Result[void, String] {
     assert(frequency_weight(18446744073709551615, 1) == 4096)
     assert(add_score(9223372036854775806, 7) == 9223372036854775807)
     for i in 0..2 {
-        exercise(DirectTarget.MacOsArm64, "aarch64-apple-darwin", true, i == 0, false)?
-        exercise(DirectTarget.LinuxAarch64, "aarch64-unknown-linux-gnu", true, i == 0, false)?
-        exercise(DirectTarget.LinuxX86_64, "x86_64-unknown-linux-gnu", false, i == 0, false)?
-        exercise(DirectTarget.WindowsX86_64, "x86_64-pc-windows-msvc", false, i == 0, false)?
+        exercise(DirectTarget.MacOsArm64, "aarch64-apple-darwin", true, i == 0, CHOOSE)?
+        exercise(DirectTarget.LinuxAarch64, "aarch64-unknown-linux-gnu", true, i == 0, CHOOSE)?
+        exercise(DirectTarget.LinuxX86_64, "x86_64-unknown-linux-gnu", false, i == 0, CHOOSE)?
+        exercise(DirectTarget.WindowsX86_64, "x86_64-pc-windows-msvc", false, i == 0, CHOOSE)?
     }
-    exercise(DirectTarget.LinuxAarch64, "aarch64-unknown-linux-gnu", true, false, true)?
-    exercise(DirectTarget.LinuxX86_64, "x86_64-unknown-linux-gnu", false, false, true)?
+    exercise(DirectTarget.LinuxAarch64, "aarch64-unknown-linux-gnu", true, false, TRAP)?
+    exercise(DirectTarget.LinuxX86_64, "x86_64-unknown-linux-gnu", false, false, TRAP)?
+    exercise(DirectTarget.WindowsX86_64, "x86_64-pc-windows-msvc", false, true, IMPLICIT_VOID)?
     return Ok(void)
 }
 

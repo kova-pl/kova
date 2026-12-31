@@ -43,15 +43,16 @@ class Native(unittest.TestCase):
         cls.work = Path(tmp.name)
         exe = cls.work / "native"
         cls.invoke(KOVA, "build", "--opt=0", HERE / "native.kova", "-o", exe)
-        cls.objects = []
+        cls.objects = {}
         for legacy in (False, True):
             lines = cls.invoke(exe, legacy=legacy).splitlines()
-            if len(lines) != 20:
+            if len(lines) != 22:
                 raise AssertionError("missing native objects")
-            for line in lines:
-                obj = cls.work / f"{len(cls.objects)}.o"
+            for i, line in enumerate(lines):
+                obj = cls.work / f"{int(legacy)}-{i}.o"
                 obj.write_bytes(bytes.fromhex(line))
-                cls.objects.append(obj)
+                key = i + 20 * legacy if i < 20 else ("void", legacy, i % 2)
+                cls.objects[key] = obj
 
     def inspect_obj(self, tool, index, *args):
         path = shutil.which("llvm-" + tool, path=TOOLS)
@@ -99,6 +100,23 @@ class Native(unittest.TestCase):
             self.assertNotRegex(asm[asm.index(jump):asm.index("0xde")], r"\b(?:b|jmp)\s+0x")
             self.assertLess(asm.index("0xde"), asm.index(trap))
             self.assertLess(self.code(i-1).index(trap), self.code(i-1).index("0xde"))
+
+    def test_legacy_win64_implicit_exit(self):
+        asm = self.code(("void", True, 1))
+        cold = re.search(r"\bje\s+0x([0-9a-f]+)", asm)
+        self.assertIsNotNone(cold, asm)
+        start = re.search(rf"(?m)^\s*{cold[1]}:", asm)
+        self.assertIsNotNone(start, asm)
+        continuation = asm.index("$0x14d")
+        self.assertLess(continuation, start.start())
+        # The last instruction before the outlined arm must skip to the epilogue.
+        jump = re.search(r"\bjmp\s+0x([0-9a-f]+)[^\n]*\n?\Z", asm[continuation:start.start()])
+        self.assertIsNotNone(jump, asm)
+        exit_pc = re.search(rf"(?m)^\s*{jump[1]}:", asm)
+        self.assertIsNotNone(exit_pc, asm)
+        self.assertLess(start.start(), asm.index("$0xde"))
+        self.assertLess(asm.index("$0xde"), exit_pc.start())
+        self.assertRegex(asm[exit_pc.start():], r"(?s)^\s*[0-9a-f]+:\s+(?:addq|leaq|popq|leave).*\bretq")
 
     def test_metadata(self):
         for i in (1, 3, 5, 9, 11, 13, 17, 19):
