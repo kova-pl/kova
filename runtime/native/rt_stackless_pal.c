@@ -1894,6 +1894,7 @@ static kova_task_slot_t* sl_slot_take(sl_sched_platform_t* sp) {
     if (slot) {
         uint64_t gen = slot->hot.slot_generation + 1;
         slot->pressure = sp->pressure;
+        slot->frame_bytes = 0;
         slot->hot = (kova_task_sched_sidecar_t){.slot_generation = gen,
             .home_worker = KOVA_WORKER_INVALID, .last_worker = KOVA_WORKER_INVALID};
         atomic_init(&slot->meta.incarnation, gen);
@@ -2141,35 +2142,26 @@ static void sl_recycle_final(sl_task_view_t* view) {
     RT053_HOOK(RT053_H_PRE_RECYCLE, view, kova_tc_gen(kova_sl_tc_load(view)));
     sl_task_platform_t* platform = view->platform;
     void* sched = (void*)(uintptr_t)((keel_sl_task_layout_t*)view)->sched;
-    sl_task_slab_pool_t* pool = sched ? sl_sched_platform_from_view(sched)->slab_pool : NULL;
+    sl_sched_platform_t* sp = sched ? sl_sched_platform_from_view(sched) : NULL;
+    sl_task_slab_pool_t* pool = sp ? sp->slab_pool : NULL;
+    if (sp && platform->live_linked) {
+        if (!pool) {
+            kova_sl_live_reg_remove(sched, view);
+        } else if (KEEL_UNLIKELY(platform->ever_atomic != 0u)) {
+            /* Pair with retire_all's seq_cst enum_active++ -> load(ctrl).
+             * A resumed atomic task may already have switched back to legacy. */
+            atomic_thread_fence(memory_order_seq_cst);
+            sl_live_task_shard_t* shard = &sp->live_shards[platform->live_shard];
+            if (KEEL_UNLIKELY(atomic_load_explicit(&shard->enum_active, memory_order_acquire)))
+                kova_sl_live_reg_remove(sched, view);
+        }
+    }
+    /* A pinned enumerator can still use the slot during cancellation. */
     if (platform->sched_slot) {
-        sl_slot_put(sl_sched_platform_from_view(sched), platform->sched_slot);
+        sl_slot_put(sp, platform->sched_slot);
         platform->sched_slot = NULL;
     }
-    if (pool && platform && platform->live_linked) {
-        /* P0-2(b): Gate on sticky ever_atomic (never cleared until recycle)
-         * because sl_chan1_wait_resume resets wait_mode to LEGACY before exit. */
-        if (KEEL_UNLIKELY(platform->ever_atomic != 0u)) {
-            if (sched) {
-                sl_sched_platform_t* sp = sl_sched_platform_from_view(sched);
-                /* Paired with retire_all's seq_cst enum_active++ -> load(ctrl):
-                 * only ever_atomic tasks can ever be pinned by retire_all. */
-                atomic_thread_fence(memory_order_seq_cst);
-                sl_live_task_shard_t* shard = &sp->live_shards[platform->live_shard];
-                if (KEEL_UNLIKELY(atomic_load_explicit(&shard->enum_active, memory_order_acquire) != 0u)) {
-                    kova_sl_live_reg_remove(sched, view);
-                }
-            }
-        }
-        if (sl_task_slab_free_raw(pool, view)) {
-            return;
-        }
-    } else if (pool && sl_task_slab_free_raw(pool, view)) {
-        return;
-    }
-    if (platform && platform->live_linked) {
-        if (sched) kova_sl_live_reg_remove(sched, view);
-    }
+    if (pool && sl_task_slab_free_raw(pool, view)) return;
     keel_task_aligned_free(view);
 }
 
