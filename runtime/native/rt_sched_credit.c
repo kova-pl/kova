@@ -215,6 +215,8 @@ void kova_credit_settle(kova_run_lease_t *lease, uint64_t now, uint64_t actual) 
             settle_bucket(bucket(g, KOVA_CPU_ORDINARY), now, reserved, actual);
         if (lease->flags & CREDIT_WALL_SAMPLE)
             g->shared->conservative_wall_samples = add_sat(g->shared->conservative_wall_samples, 1);
+        if (lease->flags & KOVA_CREDIT_COMPENSATION)
+            stats->compensation_cpu_ns = add_sat(stats->compensation_cpu_ns, actual);
         stats->cpu_actual_ns = add_sat(stats->cpu_actual_ns, actual);
         if (actual > reserved)
             stats->cpu_overshoot_ns = add_sat(stats->cpu_overshoot_ns, actual - reserved);
@@ -315,4 +317,38 @@ void kova_fair_settle(ws_worker_t *worker, kova_run_lease_t *lease,
         actual = end_wall_ns > lease->start_wall_ns ? end_wall_ns - lease->start_wall_ns : 0;
     }
     kova_credit_settle(lease, end_wall_ns, actual);
+}
+
+static kova_credit_worker_t *worker_state(ws_worker_t *worker) {
+    ready_sched_t *sched = worker->sched;
+    kova_credit_worker_t *states = (void *)(sched->workers + sched->num_workers);
+    return &states[worker->index];
+}
+
+void kova_credit_worker_init(ws_worker_t *worker) {
+    atomic_init(&worker_state(worker)->runnable, 0);
+}
+
+void kova_credit_worker_destroy(ws_worker_t *worker) {
+    if (kova_credit_pending(worker))
+        keel_rt_fatal_trap("managed work remains after scheduler drain");
+}
+
+bool kova_credit_pending(ws_worker_t *worker) {
+    return atomic_load_explicit(&worker_state(worker)->runnable, memory_order_acquire) != 0;
+}
+
+/* Count once before initial publication and consume only on grant. Batch
+ * moves, steals and throttled requeues all retain the same logical owner. */
+void kova_credit_publish(ready_task_t *task) {
+    if (task->sched->local_obs) return;
+    ws_worker_t *home = &task->sched->workers[task->obs_owner->worker_id];
+    atomic_fetch_add_explicit(&worker_state(home)->runnable, 1, memory_order_release);
+}
+
+void kova_credit_taken(ready_task_t *task) {
+    if (task->sched->local_obs) return;
+    ws_worker_t *home = &task->sched->workers[task->obs_owner->worker_id];
+    if (!atomic_fetch_sub_explicit(&worker_state(home)->runnable, 1, memory_order_acq_rel))
+        keel_rt_fatal_trap("native runnable count underflow");
 }

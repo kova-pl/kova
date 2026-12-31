@@ -319,6 +319,7 @@ static void ready_sched_commit_locked(ready_task_t* task) {
     if (task->group) atomic_store_explicit(&task->resource_ticket.state, KOVA_TICKET_COMMITTED,
                                            memory_order_release);
     kova_sched_obs_register(obs, task);
+    if (task->group) kova_credit_publish(task);
     ++sched->admission.stats.spawned_total;
     if (sched->chaos) {
         task->sim_id = sched->admission.stats.spawned_total;
@@ -473,7 +474,10 @@ static bool worker_init(ws_worker_t* worker, ready_sched_t* sched, size_t index,
         goto fail_tw;
     if (!kova_sched_mail_init(worker)) goto fail_tw;
     if (!kova_sched_idle_init(worker)) goto fail_mail;
-    if (kova_sched_obs_init(&worker->obs, sched, (uint32_t)index)) return true;
+    if (kova_sched_obs_init(&worker->obs, sched, (uint32_t)index)) {
+        kova_credit_worker_init(worker);
+        return true;
+    }
 
     kova_sched_idle_destroy(worker);
 fail_mail:
@@ -498,6 +502,7 @@ static void workers_destroy(ready_sched_t* sched, size_t count) {
             keel_task_aligned_free(worker->timer_wheel);
             worker->timer_wheel = NULL;
         }
+        kova_credit_worker_destroy(worker);
         kova_sched_obs_destroy(&worker->obs);
         kova_sched_idle_destroy(worker);
         kova_sched_mail_destroy(worker);
@@ -525,8 +530,9 @@ keel_ws_sched_t* kova_ws_create_with_options(size_t num_workers, size_t max_task
     }
     kova_sl_refresh_stall_env();
     size_t initialized = 0, started = 0;
-    if (sched->num_workers > UINT32_MAX || sched->num_workers > SIZE_MAX / sizeof(ws_worker_t)) goto fail;
-    size_t bytes = sched->num_workers * sizeof(ws_worker_t);
+    const size_t per_worker = sizeof(ws_worker_t) + sizeof(kova_credit_worker_t);
+    if (sched->num_workers > UINT32_MAX || sched->num_workers > SIZE_MAX / per_worker) goto fail;
+    size_t bytes = sched->num_workers * per_worker;
     sched->workers = keel_task_aligned_alloc(bytes);
     if (!sched->workers) goto fail;
     memset(sched->workers, 0, bytes);

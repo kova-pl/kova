@@ -1,4 +1,5 @@
 #include "rt_sched_sysmon.h"
+#include "rt_sched_credit.h"
 
 #include <string.h>
 
@@ -110,7 +111,6 @@ void kova_sched_compensate(void* arg) {
     while (!atomic_load(&m->stopping)) {
         ready_task_t* task = evacuate(spare, &remaining, &streak);
         if (task) {
-            quiet = 0;
             kova_sched_sysmon_progress(&physical, true);
             if ((uintptr_t)task & SL_TAG) {
                 keel_sl_task_layout_t* sl = (void*)((uintptr_t)task & ~SL_TAG);
@@ -119,11 +119,17 @@ void kova_sched_compensate(void* arg) {
                 spare->dispatch_pinned = sl->run.pin == (uintptr_t)&physical;
                 spare->dispatch_envelope = (void*)(uintptr_t)sl->envelope;
             }
-            kova_sched_dispatch_task(m->sched, NULL, task);
+            /* A steal is only a queue claim. A denied lease is returned to
+             * ingress and must not keep an otherwise idle spare spinning. */
+            bool ran = kova_sched_dispatch_spare(&physical, task);
             spare->dispatch_envelope = NULL;
             spare->dispatch_pinned = false;
             kova_sched_sysmon_progress(&physical, false);
-            continue;
+            if (ran) {
+                quiet = 0;
+                continue;
+            }
+            remaining = 0;
         }
         uint64_t now = keel_monotonic_now_ns();
         if (!quiet) quiet = now;

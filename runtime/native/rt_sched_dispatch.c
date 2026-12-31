@@ -131,17 +131,26 @@ static void dispatch_native(ready_sched_t* sched, keel_sched_obs_worker_t* runni
  * whole dispatch, including unmanaged and stackless peers, from the caller. */
 static KEEL_THREAD_LOCAL kova_run_lease_t* active_lease;
 
-static void dispatch_claim(ready_sched_t* sched, keel_sched_obs_worker_t* running,
-                           ready_task_t* task) {
+static bool dispatch_claim(ready_sched_t* sched, keel_sched_obs_worker_t* running,
+                           ready_task_t* task, bool compensation) {
     if ((uintptr_t)task & SL_TAG) {
         sched->poll((void*)((uintptr_t)task & ~SL_TAG));
-        return;
+        return true;
     }
+    if (task->sched != sched || (compensation && task->owner_only))
+        keel_rt_fatal_trap("invalid native dispatch owner");
     if (!task->group) {
         dispatch_native(sched, running, task, NULL);
-        return;
+        return true;
     }
 
+    /* The physical carrier does not own the ticket. A spare and a nested
+     * helper must charge exactly the same generation as the submitter. */
+    kova_resource_ticket_t* ticket = &task->resource_ticket;
+    if (ticket->owner != task->group || ticket->generation != task->group->generation ||
+        ticket->resource_id != task->group->id || ticket->serial != task->task_id ||
+        atomic_load_explicit(&ticket->state, memory_order_acquire) != KOVA_TICKET_COMMITTED)
+        keel_rt_fatal_trap("invalid native dispatch ticket");
     kova_run_lease_t lease;
     bool cleanup = task->admission_lane != KEEL_ADMISSION_NORMAL;
     if (!kova_credit_reserve(task->group, cleanup ? KOVA_CPU_CLEANUP : KOVA_CPU_ORDINARY,
@@ -154,23 +163,30 @@ static void dispatch_claim(ready_sched_t* sched, keel_sched_obs_worker_t* runnin
         kova_sched_ready_push(cleanup ? &sched->cleanup : &sched->injection, task, false);
         kova_sched_publish_work_fast(sched, false);
         keel_os_mutex_unlock(&sched->admission.gate);
-        keel_wait_spin_yield();
-        return;
+        if (!compensation) keel_wait_spin_yield();
+        return false;
     }
+    kova_credit_taken(task);
+    if (compensation) lease.flags |= KOVA_CREDIT_COMPENSATION;
     active_lease = &lease;
     dispatch_native(sched, running, task, &lease);
     active_lease = NULL;
+    return true;
+}
+
+bool kova_sched_dispatch_spare(ws_worker_t* physical, ready_task_t* task) {
+    return dispatch_claim(physical->sched, NULL, task, true);
 }
 
 void kova_sched_dispatch_task(ready_sched_t* sched, keel_sched_obs_worker_t* running, ready_task_t* task) {
     kova_run_lease_t* parent = active_lease;
     if (!parent) {
-        dispatch_claim(sched, running, task);
+        dispatch_claim(sched, running, task, false);
         return;
     }
     uint64_t wall = keel_monotonic_now_ns(), cpu = kova_credit_thread_cpu_ns();
     active_lease = NULL;
-    dispatch_claim(sched, running, task);
+    dispatch_claim(sched, running, task, false);
     active_lease = parent;
     uint64_t end = kova_credit_thread_cpu_ns();
     parent->start_wall_ns += keel_monotonic_now_ns() - wall;

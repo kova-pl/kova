@@ -1,6 +1,6 @@
 #include "rt_sched_internal.h"
 #include "rt_sched_credit.h"
-#include "rt053_fixture.h"
+#include "rt_sched_sysmon.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -102,9 +102,86 @@ static void cleanup_under_zero_credit(void) {
     kova_credit_destroy(&root);
 }
 
+typedef struct {
+    keel_ws_sched_t *pool;
+    kova_resource_group_t *group;
+    atomic_bool blocked, release, normal, cleanup;
+} spare_case_t;
+
+static void block_carrier(void *arg) {
+    spare_case_t *test = arg;
+    kova_sched_blocking_enter();
+    atomic_store(&test->blocked, true);
+    while (!atomic_load(&test->release)) keel_wait_spin_yield();
+    kova_sched_blocking_leave();
+}
+
+static void verify_spare(void *arg) {
+    spare_case_t *test = arg;
+    check_owner(test->group);
+    CHECK(kova_running_spare && kova_running_spare->physical);
+    ws_worker_t *logical = &test->pool->ready.workers[0];
+    CHECK(kova_sched_active_worker() == logical && kova_running_spare->physical != logical);
+    ready_task_t *task = kova_sched_current_ready_task();
+    if (task->admission_lane) {
+        CHECK(task->resource_ticket.kind == KOVA_RES_CLEANUP);
+        CHECK(!atomic_exchange(&test->cleanup, true));
+    } else {
+        CHECK(task->resource_ticket.kind == KOVA_RES_LIVE_TASK);
+        CHECK(!atomic_exchange(&test->normal, true));
+    }
+}
+
+static void compensation(void) {
+    kova_group_shared_t root_state, state;
+    kova_resource_group_t root = policy(NULL, 1), g = policy(&root, 2);
+    root.max_parallelism = 1;
+    CHECK(kova_credit_init(&root, &root_state, 0) && kova_credit_init(&g, &state, 0));
+    kova_run_lease_t held;
+    CHECK(kova_credit_reserve(&root, KOVA_CPU_ORDINARY, 50000, 0, &held));
+    keel_sched_options_t options = {.compensation_limit = 1};
+    spare_case_t test = {.pool = kova_ws_create_with_options(1, 2, &options), .group = &g};
+    CHECK(test.pool && keel_ws_sched_spawn(test.pool, block_carrier, &test) == KEEL_SPAWN_OK);
+    while (!atomic_load(&test.blocked)) keel_wait_spin_yield();
+    void *normal, *cleanup;
+    CHECK(kova_sched_prepare_group(test.pool, NULL, &g, 0, verify_spare, &test,
+                                   &normal) == KEEL_SPAWN_OK);
+    keel_sched_commit_spawn(normal);
+    /* Wait for an actual rejection, independently of monitor sampling time. */
+    for (;;) {
+        keel_lightlock_lock(&root_state.cpu.gate);
+        bool rejected = root_state.stats[0].throttle_count != 0;
+        keel_lightlock_unlock(&root_state.cpu.gate);
+        if (rejected) break;
+        keel_wait_spin_yield();
+    }
+    CHECK(kova_credit_pending(&test.pool->ready.workers[0]));
+    CHECK(kova_sched_prepare_group(test.pool, NULL, &g, KEEL_CLEANUP_IO_DRAIN, verify_spare,
+                                   &test, &cleanup) == KEEL_SPAWN_OK);
+    keel_sched_commit_spawn(cleanup);
+    while (!atomic_load(&test.cleanup)) keel_wait_spin_yield();
+    CHECK(!atomic_load(&test.normal));
+    kova_credit_settle(&held, keel_monotonic_now_ns(), 0);
+    while (!atomic_load(&test.normal)) keel_wait_spin_yield();
+    atomic_store(&test.release, true);
+    CHECK(keel_ws_sched_wait_idle(test.pool, 0));
+    CHECK(!kova_credit_pending(&test.pool->ready.workers[0]));
+    CHECK(keel_ws_sched_stats(test.pool).completed_total == 3);
+    keel_ws_sched_destroy(test.pool);
+    CHECK(!state.live_tasks && !state.cleanup_tasks && !root_state.cpu.running && g.refs == 1);
+    CHECK(state.stats[0].cpu_actual_ns && state.stats[KOVA_CPU_CLEANUP].cpu_actual_ns);
+    CHECK(state.stats[0].compensation_cpu_ns == state.stats[0].cpu_actual_ns);
+    CHECK(root_state.stats[0].compensation_cpu_ns == state.stats[0].cpu_actual_ns);
+    CHECK(state.stats[KOVA_CPU_CLEANUP].compensation_cpu_ns ==
+          state.stats[KOVA_CPU_CLEANUP].cpu_actual_ns);
+    kova_credit_destroy(&g);
+    kova_credit_destroy(&root);
+}
+
 int main(void) {
+    compensation();
     admission_and_reuse();
     cleanup_under_zero_credit();
-    puts("s4 native: tickets, retirement, nested dispatch, cleanup passed");
+    puts("s4 native: tickets, retirement, nested dispatch, cleanup, compensation passed");
     return 0;
 }
