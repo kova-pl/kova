@@ -9,7 +9,8 @@ enum {
     KOVA_CPU_MAX_NS = 100000,
     KOVA_CPU_CLEANUP_NS = 10000,
     KOVA_CPU_PERIOD_NS = 1000000000,
-    KOVA_CREDIT_COMPENSATION = 1u << 1
+    KOVA_CREDIT_COMPENSATION = 1u << 1,
+    KOVA_CREDIT_EMERGENCY = 1u << 2
 };
 
 typedef enum {
@@ -18,7 +19,7 @@ typedef enum {
 
 typedef struct {
     uint64_t cpu_reserved_ns, cpu_actual_ns, cpu_overshoot_ns, cpu_refunded_ns;
-    uint64_t compensation_cpu_ns; /* subset of cpu_actual_ns */
+    uint64_t emergency_cpu_ns, compensation_cpu_ns; /* subset of cpu_actual_ns */
     uint64_t throttle_count, throttle_ns, throttle_start_ns;
     bool throttled;
 } kova_credit_stats_t;
@@ -45,6 +46,8 @@ void kova_credit_destroy(kova_resource_group_t *group);
  * reference to the single dispatch owner. Never copy or requeue a live lease. */
 bool kova_credit_reserve(kova_resource_group_t *group, kova_cpu_lane_t lane,
                          uint64_t quantum_ns, uint64_t now_ns, kova_run_lease_t *out);
+bool kova_credit_emergency(kova_resource_group_t *group, uint64_t now_ns, kova_run_lease_t *out);
+void kova_sched_cleanup_scope(keel_coro_fn_t fn, void *arg);
 void kova_credit_settle(kova_run_lease_t *lease, uint64_t now_ns, uint64_t actual_ns);
 
 /* Native admission uses the scheduler's existing two-phase spawn protocol.

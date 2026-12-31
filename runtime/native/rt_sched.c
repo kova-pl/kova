@@ -57,7 +57,7 @@ void keel_sched_run_cleanup_inline(uint8_t lane, keel_coro_fn_t fn, void* arg) {
      * when the scheduler is closing or another callback holds this lane. */
     bool reserved = lane != KEEL_ADMISSION_NORMAL &&
         keel_wait_cleanup_reserve_acquire(slots, lane) == KEEL_ADMIT_CLEANUP_RESERVE;
-    fn(arg);
+    kova_sched_cleanup_scope(fn, arg);
     if (reserved && !keel_wait_cleanup_reserve_release(slots, lane))
         keel_rt_fatal_trap("scheduler cleanup release without a slot");
 }
@@ -598,7 +598,7 @@ keel_spawn_err_t kova_ws_sched_spawn_no_charge(keel_ws_sched_t* sched, keel_coro
 
 void keel_ws_sched_run_cleanup(keel_ws_sched_t* sched, uint8_t lane, keel_coro_fn_t fn, void* arg) {
     if (lane == KEEL_ADMISSION_NORMAL || ready_sched_spawn(sched, NULL, fn, arg, lane, NULL) != KEEL_SPAWN_OK)
-        fn(arg);
+        kova_sched_cleanup_scope(fn, arg);
 }
 
 bool keel_ws_sched_wait_idle(keel_ws_sched_t* sched, uint64_t deadline_ns) {
@@ -649,7 +649,7 @@ keel_spawn_err_t kova_local_sched_spawn_no_charge(keel_local_sched_t* sched, kee
 
 void keel_local_sched_run_cleanup(keel_local_sched_t* sched, uint8_t lane, keel_coro_fn_t fn, void* arg) {
     if (lane == KEEL_ADMISSION_NORMAL || ready_sched_spawn(NULL, sched, fn, arg, lane, NULL) != KEEL_SPAWN_OK)
-        fn(arg);
+        kova_sched_cleanup_scope(fn, arg);
 }
 
 void keel_local_sched_destroy(keel_local_sched_t* sched) {

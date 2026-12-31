@@ -212,6 +212,34 @@ bool kova_credit_reserve(kova_resource_group_t *group, kova_cpu_lane_t lane,
     return admitted;
 }
 
+/* Emergency cleanup cannot depend on tokens or admission slots. A
+ * zero-reservation lease charges all actual CPU to cleanup (including debt)
+ * and still occupies exactly one execution slot along the entire path. */
+bool kova_credit_emergency(kova_resource_group_t *group, uint64_t now, kova_run_lease_t *out) {
+    credit_path_t path;
+    path_lock(&path, group);
+    for (unsigned i = 0; i < path.count; ++i) {
+        kova_resource_group_t *g = path.nodes[i];
+        if (g->shared->active_running >= g->max_parallelism) {
+            path_unlock(&path);
+            return false;
+        }
+    }
+    for (unsigned i = 0; i < path.count; ++i) {
+        kova_group_shared_t *s = path.nodes[i]->shared;
+        ++s->active_running;
+        ++s->cleanup.running;
+    }
+    atomic_fetch_add_explicit(&group->refs, 1, memory_order_relaxed);
+    *out = (kova_run_lease_t){
+        .group = group, .group_generation = group->generation,
+        .lease_id = ++group->shared->next_lease_id, .start_wall_ns = now,
+        .dispatch_limit_ns = UINT64_MAX, .lane = KOVA_CPU_CLEANUP, .flags = KOVA_CREDIT_EMERGENCY
+    };
+    path_unlock(&path);
+    return true;
+}
+
 static void settle_bucket(bucket_t b, uint64_t now, uint64_t reserved, uint64_t actual) {
     kova_cpu_authority_t *a = b.authority;
     refill(b, now);
@@ -244,6 +272,8 @@ void kova_credit_settle(kova_run_lease_t *lease, uint64_t now, uint64_t actual) 
             settle_bucket(bucket(g, KOVA_CPU_ORDINARY), now, reserved, actual);
         if (lease->flags & CREDIT_WALL_SAMPLE)
             g->shared->conservative_wall_samples = add_sat(g->shared->conservative_wall_samples, 1);
+        if (lease->flags & KOVA_CREDIT_EMERGENCY)
+            stats->emergency_cpu_ns = add_sat(stats->emergency_cpu_ns, actual);
         if (lease->flags & KOVA_CREDIT_COMPENSATION)
             stats->compensation_cpu_ns = add_sat(stats->compensation_cpu_ns, actual);
         stats->cpu_actual_ns = add_sat(stats->cpu_actual_ns, actual);

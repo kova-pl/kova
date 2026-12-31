@@ -81,11 +81,29 @@ static void resume_lease(suspended_lease_t saved) {
     uint32_t flags = lease->flags & KOVA_CREDIT_COMPENSATION;
     kova_cpu_lane_t lane = lease->lane;
     uint64_t quantum = lane == KOVA_CPU_CLEANUP ? KOVA_CPU_CLEANUP_NS : KOVA_CPU_BASE_NS;
-    while (!kova_credit_reserve(saved.group, lane, quantum, keel_monotonic_now_ns(), lease))
+    bool emergency = lease->flags & KOVA_CREDIT_EMERGENCY;
+    while (!(emergency ? kova_credit_emergency(saved.group, keel_monotonic_now_ns(), lease)
+                       : kova_credit_reserve(saved.group, lane, quantum, keel_monotonic_now_ns(), lease)))
         keel_wait_spin_yield();
     lease->flags |= flags;
     lease->start_cpu_ns = kova_credit_thread_cpu_ns();
     active_lease = lease;
+}
+
+void kova_sched_cleanup_scope(keel_coro_fn_t fn, void* arg) {
+    if (!active_lease || (active_lease->flags & KOVA_CREDIT_EMERGENCY)) {
+        fn(arg);
+        return;
+    }
+    suspended_lease_t parent = suspend_lease();
+    kova_run_lease_t emergency = {
+        .lane = KOVA_CPU_CLEANUP,
+        .flags = KOVA_CREDIT_EMERGENCY | (parent.frame->flags & KOVA_CREDIT_COMPENSATION)
+    };
+    resume_lease((suspended_lease_t){&emergency, parent.group});
+    fn(arg);
+    suspend_lease();
+    resume_lease(parent);
 }
 
 /* The carrier invokes this per-record hook outside its gate, before

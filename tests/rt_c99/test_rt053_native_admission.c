@@ -163,6 +163,59 @@ static void deferred_cleanup(void) {
     kova_credit_destroy(&g);
 }
 
+typedef struct {
+    kova_group_shared_t *state;
+    uint64_t ordinary_at_entry;
+    unsigned calls;
+} inline_case_t;
+
+static void emergency_work(void *arg) {
+    inline_case_t *test = arg;
+    kova_group_shared_t *s = test->state;
+    CHECK(s->active_running == 1 && s->cleanup.running == 1 && !s->cpu.running);
+    test->ordinary_at_entry = s->stats[KOVA_CPU_ORDINARY].cpu_actual_ns;
+    ++test->calls;
+    uint64_t until = keel_monotonic_now_ns() + 100000;
+    while (keel_monotonic_now_ns() < until) {}
+}
+
+static void exhaust_cleanup(void *arg) {
+    inline_case_t *test = arg;
+    ready_task_t *task = kova_sched_current_ready_task();
+    keel_local_sched_t *local = (keel_local_sched_t *)task->sched;
+    void *slots[2];
+    for (unsigned i = 0; i < 2; ++i)
+        CHECK(kova_sched_prepare_group(NULL, local, task->group, KEEL_CLEANUP_IO_DRAIN,
+                                       never_run, NULL, &slots[i]) == KEEL_SPAWN_OK);
+    keel_local_sched_run_cleanup(local, KEEL_CLEANUP_IO_DRAIN, emergency_work, test);
+    CHECK(test->calls == 1 && test->ordinary_at_entry == test->state->stats[0].cpu_actual_ns);
+    keel_sched_run_cleanup_inline(KEEL_CLEANUP_RESOURCE_RELEASE, emergency_work, test);
+    CHECK(test->calls == 2 && test->ordinary_at_entry == test->state->stats[0].cpu_actual_ns);
+    CHECK(test->state->cpu.running == 1 && !test->state->cleanup.running);
+    for (unsigned i = 0; i < 2; ++i) keel_sched_abort_spawn(slots[i]);
+}
+
+static void inline_cleanup(void) {
+    kova_group_shared_t root_state, state;
+    kova_resource_group_t root = policy(NULL, 1), g = policy(&root, 2);
+    root.max_parallelism = 1;
+    CHECK(kova_credit_init(&root, &root_state, 0) && kova_credit_init(&g, &state, 0));
+    keel_local_sched_t *local = keel_local_sched_create(1);
+    inline_case_t test = {.state = &state};
+    void *parent;
+    CHECK(local && kova_sched_prepare_group(NULL, local, &g, 0, exhaust_cleanup, &test,
+                                           &parent) == KEEL_SPAWN_OK);
+    keel_sched_commit_spawn(parent);
+    CHECK(keel_local_sched_wait_idle(local, 0));
+    kova_credit_stats_t stats = state.stats[KOVA_CPU_CLEANUP];
+    CHECK(stats.emergency_cpu_ns && stats.cpu_actual_ns == stats.emergency_cpu_ns);
+    CHECK(root_state.stats[KOVA_CPU_CLEANUP].emergency_cpu_ns == stats.emergency_cpu_ns);
+    CHECK(!state.active_running && !state.cleanup_tasks && g.refs == 1);
+    keel_local_sched_destroy(local);
+    kova_credit_destroy(&g);
+    kova_credit_destroy(&root);
+}
+
 static void cleanup_under_zero_credit(void) {
     kova_group_shared_t root_state, state;
     kova_resource_group_t root = policy(NULL, 1), g = policy(&root, 2);
@@ -286,6 +339,7 @@ static void compensation(void) {
 }
 
 int main(void) {
+    inline_cleanup();
     deferred_cleanup();
     single_slot_dependency();
     compensation();
