@@ -8,6 +8,8 @@ import stage1.pgo.kpgo_codec_v2.{
 }
 import stage1.pir.cbpir_pgo_hash.{Frame, pgo_digest}
 import stage1.storage.artifact.{publish_profile}
+import stage1.storage.bytes.{DomainBytes}
+import std.mem.buffer.{buffer_copy}
 import std.bytes.{Bytes}
 import std.bytes.bytesize.{ByteSize}
 import std.fs.{OsFs, ScopedTempFile}
@@ -119,10 +121,17 @@ pub fn read_raw(path: String) -> Result[String, String] {
     defer fs.destroy()
     let bytes = fs.read_bytes(byte_slice(path, split_at(path), path.len()), ByteSize.new(536870912))
         catch { return Err("kpgo: cannot read training file") }
-    let f = Frame.start("")
-    defer f.drop()
-    for b in bytes.as_slice() { f.bytes.push_byte(b) catch { return Err("kpgo: raw allocation") } }
-    return Ok(f.snapshot())
+    // Do not grow an arena buffer one byte at a time for a 256 MiB image.
+    // The source is a live, immutable byte slice for the duration of the copy.
+    let src = bytes.as_slice()
+    if src.len() == 0 { return Err("kpgo: empty training file") }
+    let buf = DomainBytes.owned_with_capacity(src.len()) catch { return Err("kpgo: raw allocation") }
+    defer buf.drop()
+    let dst = unsafe { builtin.lossy_to[i64](builtin.addr(buf.as_mut_ptr())) }
+    let base = unsafe { builtin.lossy_to[i64](builtin.addr(src.as_ptr())) }
+    buffer_copy(dst, base, src.len())
+    buf.set_len(src.len())
+    return Ok(buf.to_str_raw() catch { return Err("kpgo: raw snapshot") })
 }
 
 pub fn publish_raw(input: String, output: String, recovering: bool) -> Result[void, String] {

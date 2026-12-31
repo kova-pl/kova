@@ -137,6 +137,13 @@ class Profiles(Scratch):
                 self.verify(self.output, workers=5 if mode == "threaded" else 1,
                             loss=mode == "capacity", overflow=mode == "overflow")
 
+    def test_sparse_capacity(self):
+        raw = self.train("large")
+        self.assertGreater(len(raw), 16 << 20)
+        self.verify(self.output)
+        self.run_tool("./recover-bin")
+        self.verify(self.recovered, recovered=True)
+
     def test_crash(self):
         self.train("normal")
         before = self.output.read_bytes()

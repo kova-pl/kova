@@ -48,6 +48,10 @@ int32_t train_fixture(void) {
     const kpgo_symbol symbols[] = {{0x1122334455667788ULL, 0, 0}};
     kpgo_config config = {"profile.kpgo", catalog, (uint32_t)n, 1, 77, 1, symbols, 1, 0, 2};
     if (!strcmp(mode, "threaded")) config.workers = 5;
+    if (!strcmp(mode, "large")) {
+        config.workers = 8192;
+        config.interval_ms = 60000;
+    }
     if (!strcmp(mode, "early") || !strcmp(mode, "notify")) config.interval_ms = 60000;
     if (!kpgo_start(&config)) return 1;
     kpgo_tls_state t = kpgo_tls;
@@ -73,7 +77,7 @@ int32_t train_fixture(void) {
         kpgo_increment(t, 0);
         return 0;
     }
-    if (!strcmp(mode, "normal")) return 0;
+    if (!strcmp(mode, "normal") || !strcmp(mode, "large")) return 0;
     struct sigaction sa = {0};
     sa.sa_handler = request;
     sigemptyset(&sa.sa_mask);
