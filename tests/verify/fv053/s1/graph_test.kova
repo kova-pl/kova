@@ -3,6 +3,7 @@ package fv_s1_graph_test
 import stage1.kova_hir_model
 import stage1.kova_hir_pool
 import stage1.kova_hir_proof_index
+import stage1.kova_hir_region_effect
 import stage1.kova_syntax_arena.{AstSpan}
 import stage1.storage.vec.{DomainVec}
 import stage1.verify.termination.{hir_fn_is_recursive, hir_fn_can_reach}
@@ -115,4 +116,36 @@ fn rewritten_target() {
     edge(h, 0, 2)
     let g = module_call_graph(h)
     assert(g.targets.len() == 1 && g.targets.index_get(0) == 2)
+}
+
+@test("standalone loops require resolved callees and final digests include abort effects")
+fn loop_effects() {
+    let h = TypedHir.new("pkg")
+    add_fn(h, 0, "caller")
+    add_fn(h, 1, "callee")
+    let call = h.alloc_expr(HIR_EXPR_CALL, 0, HIR_TID_I64, span(), 1, 0, 0, 0)
+    let panic_call = h.alloc_expr(HIR_EXPR_CALL, HIR_EFLAG_BUILTIN, HIR_TID_I64, span(),
+        HIR_NONE, 0, 0, h.pool.intern_sym("panic"))
+    let cond = h.alloc_expr(HIR_EXPR_BOOL, 0, HIR_TID_BOOL, span(), 1, 0, 0, 0)
+    let loop_id = h.alloc_stmt(HIR_STMT_WHILE, 0, HIR_TID_I64, span(), cond, 2, 0, 0)
+    h.extra_u32.push(loop_id)
+    for i in 0..2 {
+        let id = hir_u32(i)
+        h.blocks.push(HirBlock { block_id: id, stmt_start: 0, stmt_len: 1 - id,
+            tail_expr: if i == 0 { HIR_NONE } else { panic_call }, scope_depth: 0, span: span() })
+        h.bodies.push(HirBody { body_id: id, sdk_origin: 0, fn_id: id, root_block: id, local_start: 0, local_len: 0,
+            drop_start: 0, drop_len: 0, cfg_block_count: 0, has_defer: false, has_errdefer: false, may_suspend: false,
+            is_poly_witness: false, allow_arena_growth: false, allow_unbounded_arena: false })
+    }
+    h.blocks.push(HirBlock { block_id: 2, stmt_start: 0, stmt_len: 0, tail_expr: call, scope_depth: 1, span: span() })
+    let summaries = DomainVec[WriteSetSummary].new()
+    assert(!summarize_loop_effects(h, 0, loop_id, summaries).complete)
+    let target = ProofTarget { triple: "arm64", pointer_bytes: 8, pointer_bits: 64, pointer_align: 8,
+        byte_order: "little", data_layout_digest: "layout", arithmetic_semantics: "checked",
+        assertion_profile: "full", abi_digest: "abi" }
+    let index = build_module_proof_index(h, DomainVec[HirContract].new(), target) catch { assert(false); return }
+    for i in 0..2 { summaries.push(index.functions.index_get(i).effects) }
+    let resolved = summarize_loop_effects(h, 0, loop_id, summaries)
+    assert(resolved.complete && resolved.may_abort)
+    assert(summaries.index_get(0).may_abort && summaries.index_get(0).digest == resolved.digest)
 }

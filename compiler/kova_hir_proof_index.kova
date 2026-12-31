@@ -173,7 +173,8 @@ fn seal_call_graph(hir: TypedHir, analyses: DomainVec[FunctionAnalysis]) -> HirC
         prev.push(head.get(caller) ?? -1)
         if caller < n { let _ = head.set(caller, i) }
     }
-    let w = effect_walk()
+    let mut w = effect_walk()
+    w.direct_only = true
     let empty = DomainVec[WriteSetSummary].new()
     let mut scratch = empty_write_set()
     offsets.push(0)
@@ -346,7 +347,24 @@ fn component_row(id: u32, recursive: bool) -> SccSummary {
         incoming: DomainVec[u32].new(), recursive: recursive, component_key: "", complete: true }
 }
 
-fn finish_components(index: ModuleProofIndex, graph: HirCallGraph) {
+// Parameter writes are mapped to actual places during direct collection.
+// Global places cross call boundaries unchanged, including through recursion.
+fn collect_globals(summary: WriteSetSummary, globals: DomainVec[RegionEffect]) {
+    for i in 0..summary.effects.len() {
+        let e = summary.effects.index_get(i)
+        if e.root_kind != RegionRootKind.Global { continue }
+        let mut found = false
+        for j in 0..globals.len() {
+            let g = globals.index_get(j)
+            if g.site_expr == e.site_expr && g.access == e.access { found = true; break }
+        }
+        if !found { globals.push(e) }
+    }
+}
+
+fn finish_components(hir: TypedHir, index: ModuleProofIndex, graph: HirCallGraph) {
+    let globals = DomainVec[RegionEffect].new()
+    defer globals.drop()
     let scc = graph.components
     let seen = DomainVec[u32].with_capacity(scc.recursive.len())
     let keys = DomainVec[String].new()
@@ -358,6 +376,7 @@ fn finish_components(index: ModuleProofIndex, graph: HirCallGraph) {
     for i in 0..scc.recursive.len() {
         let cid = hir_u32(i)
         let mut c = component_row(cid, scc.recursive.index_get(i))
+        globals.clear()
         keys.clear()
         buf.clear()
         for j in hir_i64(scc.offsets.index_get(i))..hir_i64(scc.offsets.index_get(i + 1)) {
@@ -378,10 +397,11 @@ fn finish_components(index: ModuleProofIndex, graph: HirCallGraph) {
             row.recursive = c.recursive
             row.callees.clear()
             c.complete = c.complete && row.complete
+            collect_globals(row.effects, globals)
             abort = abort || row.effects.may_abort
             suspend = suspend || row.effects.may_suspend
             escape = escape || row.effects.may_escape
-            buf.append(key_field(key) + key_field(row.body_digest) + key_field(row.effects.digest))
+            buf.append(key_field(key) + key_field(row.body_digest))
             for d in 0..row.invariant_dependencies.len() { buf.append(key_field(row.invariant_dependencies.index_get(d))) }
             for k in hir_i64(graph.offsets.index_get(v))..hir_i64(graph.offsets.index_get(v + 1)) {
                 let dest = graph.targets.index_get(k)
@@ -398,6 +418,7 @@ fn finish_components(index: ModuleProofIndex, graph: HirCallGraph) {
                 let dep = index.components.index_get(oi)
                 dep.incoming.push(cid)
                 c.complete = c.complete && dep.complete
+                collect_globals(child.effects, globals)
                 abort = abort || child.effects.may_abort
                 suspend = suspend || child.effects.may_suspend
                 escape = escape || child.effects.may_escape
@@ -405,8 +426,6 @@ fn finish_components(index: ModuleProofIndex, graph: HirCallGraph) {
             }
             let _ = index.functions.set(v, row)
         }
-        c.component_key = blake3_hex(buf.finish())
-        index.components.push(c)
         for j in 0..c.members.len() {
             let v = hir_i64(c.members.index_get(j))
             let mut row = index.functions.index_get(v)
@@ -418,8 +437,23 @@ fn finish_components(index: ModuleProofIndex, graph: HirCallGraph) {
                 row.effects.complete = false
                 row.effects.incomplete_reason = "incomplete component"
             }
+            let mut effects = row.effects
+            for k in 0..globals.len() {
+                let g = globals.index_get(k)
+                let mut found = false
+                for t in 0..effects.effects.len() {
+                    let e = effects.effects.index_get(t)
+                    if e.site_expr == g.site_expr && e.access == g.access { found = true; break }
+                }
+                if !found { record_place(hir, row.fn_id, g.site_expr, g.access, mut effects) }
+            }
+            finalize_effect_digest(hir, row.fn_id, mut effects)
+            buf.append(key_field(effects.digest))
+            row.effects = effects
             let _ = index.functions.set(v, row)
         }
+        c.component_key = blake3_hex(buf.finish())
+        index.components.push(c)
     }
 }
 
@@ -435,7 +469,8 @@ pub fn build_module_proof_index(hir: TypedHir, contracts: DomainVec[HirContract]
         concrete_by_id: DomainMap[String, u32].with_capacity(hir.funcs.len()),
         expr_owner: DomainMap[i64, u32].new(), stmt_owner: DomainMap[i64, u32].new(), target: target,
     }
-    let w = effect_walk()
+    let mut w = effect_walk()
+    w.direct_only = true
     let empty = DomainVec[WriteSetSummary].new()
     for i in 0..hir.funcs.len() {
         let f = hir.funcs.index_get(i)
@@ -456,7 +491,7 @@ pub fn build_module_proof_index(hir: TypedHir, contracts: DomainVec[HirContract]
         index.functions.push(row)
     }
     let graph = if let Some(existing) = cached_graph(hir) { existing } else { seal_call_graph(hir, index.functions) }
-    finish_components(index, graph)
+    finish_components(hir, index, graph)
     return Ok(index)
 }
 

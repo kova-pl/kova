@@ -88,7 +88,7 @@ fn incomplete(mut out: WriteSetSummary, reason: String) {
     out.complete = false
 }
 
-fn record_place(hir: TypedHir, owner: u32, site: u32, access: RegionAccess, mut out: WriteSetSummary) {
+pub fn record_place(hir: TypedHir, owner: u32, site: u32, access: RegionAccess, mut out: WriteSetSummary) {
     let first = out.projections.len()
     let mut id = site
     while true {
@@ -167,13 +167,14 @@ pub const VISIT_MATCH_END: u8 = 9
 
 // Reuse the traversal stack and trace storage for every body in a module.
 pub struct EffectWalk {
+    pub direct_only: bool,
     stack: DomainVec[HirVisit],
     pub trace: DomainVec[HirVisit],
     pub callees: DomainVec[u32],
 }
 
 pub fn effect_walk() -> EffectWalk {
-    return EffectWalk { stack: DomainVec[HirVisit].new(), trace: DomainVec[HirVisit].new(),
+    return EffectWalk { direct_only: false, stack: DomainVec[HirVisit].new(), trace: DomainVec[HirVisit].new(),
         callees: DomainVec[u32].new() }
 }
 
@@ -235,7 +236,7 @@ fn call_effects(hir: TypedHir, w: EffectWalk, owner: u32, e: HirExpr,
             let effect = child.effects.index_get(j)
             if effect.root_kind == RegionRootKind.Global { record_place(hir, owner, effect.site_expr, effect.access, mut out) }
         }
-    } else if f.is_imported || f.is_extern || f.body_id == HIR_NONE { incomplete(mut out, "missing summary") }
+    } else if !w.direct_only || f.is_imported || f.is_extern || f.body_id == HIR_NONE { incomplete(mut out, "missing summary") }
 }
 
 fn walk_stmt(hir: TypedHir, w: EffectWalk, s: HirStmt, mut out: WriteSetSummary) {
@@ -378,8 +379,13 @@ pub fn walk_hir_effects(hir: TypedHir, owner: u32, w: EffectWalk, start: HirVisi
             walk_expr(hir, w, owner, item.id, e, mut out)
         }
     }
+    if !w.direct_only { finalize_effect_digest(hir, owner, mut out) }
+}
+
+pub fn finalize_effect_digest(hir: TypedHir, owner: u32, mut out: WriteSetSummary) {
     let mut buf = Buf.new()
     defer buf.drop()
+    buf.append(if out.complete { "1" } else { "0" })
     buf.append(key_field(out.incomplete_reason))
     buf.append(if out.may_abort { "1" } else { "0" })
     buf.append(if out.may_escape { "1" } else { "0" })
