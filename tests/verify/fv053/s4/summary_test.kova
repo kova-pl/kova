@@ -407,3 +407,34 @@ fn contract_mutant() {
     assert(changed.partial && changed.reused == 0 && changed.evaluations.len() == 1)
     assert(changed.rejected.index_get(0) == "call obligation not discharged")
 }
+
+@test("changing a warm loop invariant invalidates the entry proof")
+fn loop_entry_mutant() {
+    let h = fixture(1)
+    let _ = h.contracts.pop()
+    let cond = h.alloc_expr(HIR_EXPR_BOOL, 0, HIR_TID_BOOL, span(), 0, 0, 0, 0)
+    let bound = number(h, "1")
+    let inv = h.alloc_expr(HIR_EXPR_BINARY, 0, HIR_TID_BOOL, span(), hir_u32(TOK_LE), bound, number(h, "2"), 0)
+    h.blocks.push(HirBlock { block_id: 1, stmt_start: 0, stmt_len: 0, tail_expr: HIR_NONE, scope_depth: 2, span: span() })
+    let mut block = h.blocks.index_get(0)
+    block.stmt_len = 1
+    let _ = h.blocks.set(0, block)
+    h.extra_u32.push(0)
+    h.stmts.push(HirStmt { kind: HIR_STMT_WHILE, flags: 0, type_id: HIR_TID_VOID, span: span(),
+        data0: cond, data1: 1, data2: HIR_NONE, data3: HIR_NONE })
+    h.contracts.push(HirContract { kind: HIR_CONTRACT_LOOP_INVARIANT, owner_id: 0, expr_id: inv,
+        result_local: HIR_NONE, span: span(), source_text: "1 <= 2", reason: "" })
+    let ws = ProofWorkspace.new()
+    let streams = DomainVec[SyntaxTokenStream].new()
+    let before = build_module_proof_index(h, h.contracts, target()) catch { assert(false); return }
+    let first = evaluate_incremental(ws, h, h.contracts, before, request(), streams, session()) catch { assert(false); return }
+    assert(!first.partial && first.solved > 0)
+    let warm = evaluate_incremental(ws, h, h.contracts, before, request(), streams, session()) catch { assert(false); return }
+    assert(warm.reused == first.required && warm.solved == 0)
+    let mut predicate = h.exprs.index_get(hir_i64(bound))
+    predicate.data0 = h.pool.intern_sym("3")
+    let _ = h.exprs.set(hir_i64(bound), predicate)
+    let after = build_module_proof_index(h, h.contracts, target()) catch { assert(false); return }
+    let failed = evaluate_incremental(ws, h, h.contracts, after, request(), streams, session()) catch { assert(false); return }
+    assert(failed.partial && failed.reused == 0 && failed.solved > 0 && failed.evaluations.len() == 0)
+}

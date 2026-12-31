@@ -381,6 +381,7 @@ pub struct ComponentPlan {
     pub members: DomainVec[u32],
     pub dependencies: DomainVec[LogicalDependency],
     pub implementation: String,
+    pub expanded: String,
     pub body: String,
     pub frame: String,
     pub measure: String,
@@ -408,14 +409,14 @@ fn descriptor(pkg: String, module_id: String, t: ProofTarget) -> AbstractContrac
     }
 }
 
-fn predicate_digest(hir: TypedHir, index: ModuleProofIndex, c: HirContract,
+fn predicate_digest(hir: TypedHir, index: ModuleProofIndex, c: HirContract, owner: u32,
                     mut desc: AbstractContractDescriptor) -> Result[String, String] {
-    let f = hir.funcs.index_get(hir_i64(c.owner_id))
+    let f = hir.funcs.index_get(hir_i64(owner))
     let body = hir.bodies.get(hir_i64(f.body_id)) ?? { return Err("missing predicate owner") }
     let mut walk = effect_walk()
     walk.direct_only = true
     let mut effects = empty_write_set()
-    walk_hir_effects(hir, c.owner_id, walk, HirVisit { kind: 0, id: c.expr_id },
+    walk_hir_effects(hir, owner, walk, HirVisit { kind: 0, id: c.expr_id },
         DomainVec[WriteSetSummary].new(), mut effects)
     let mut encoded = Buf.new()
     defer encoded.drop()
@@ -429,6 +430,10 @@ fn predicate_digest(hir: TypedHir, index: ModuleProofIndex, c: HirContract,
         let dep = index.functions.get(hir_i64(id)) ?? { return Err("unresolved contract dependency") }
         let component = index.components.index_get(hir_i64(dep.scc_id))
         if !component.complete { return Err("incomplete transparent definition") }
+        if c.kind == HIR_CONTRACT_LOOP_INVARIANT {
+            encoded.append(semantic_field(component.component_key))
+            continue
+        }
         desc.ghost_defs.push(GhostDefinition { name: dep.instance.concrete_fn_id,
             signature: dep.instance.signature_digest, is_transparent: true, body: component.component_key })
     }
@@ -448,7 +453,8 @@ pub fn assumption_digest(deps: []LogicalDependency) -> String {
 }
 
 fn plan_component(hir: TypedHir, index: ModuleProofIndex, scc: SccSummary,
-                  annotations: DomainMap[i64, DomainVec[HirContract]], plans: DomainVec[ComponentPlan]) -> ComponentPlan {
+                  annotations: DomainMap[i64, DomainVec[HirContract]],
+                  loops: DomainMap[i64, DomainVec[HirContract]], plans: DomainVec[ComponentPlan]) -> ComponentPlan {
     let first = index.functions.index_get(hir_i64(scc.members.index_get(0))).instance
     let mut names = Buf.new()
     defer names.drop()
@@ -485,6 +491,15 @@ fn plan_component(hir: TypedHir, index: ModuleProofIndex, scc: SccSummary,
         complete = complete && row.complete && row.instance.complete && row.effects.complete &&
             row.instance.package_id == first.package_id && row.instance.module_id == first.module_id
         bodies.append(key + semantic_field(row.body_digest))
+        // Invariants belong to statements, not functions. Use the structural
+        // position within this member, never the arena-global statement ID.
+        for pos in 0..row.statements.len() {
+            let items = loops.get(hir_i64(row.statements.index_get(pos))) ?? { continue }
+            for inv in items {
+                let digest = predicate_digest(hir, index, inv, id, mut desc) catch { complete = false; continue }
+                bodies.append(semantic_field(f"loop/{pos}") + digest)
+            }
+        }
         frames.append(key + semantic_field(row.effects.digest))
         desc.abstract_types.push(AbstractTypeIdentity { name: key, noncopyable: false, linear_token: false,
             ownership_flags: row.instance.signature_digest + f"/{f.cbpir_flags}/{f.effect_flags}" })
@@ -506,7 +521,7 @@ fn plan_component(hir: TypedHir, index: ModuleProofIndex, scc: SccSummary,
             for i in 0..items.len() {
                 let c = items.index_get(i)
                 clauses.push(c)
-                let predicate = predicate_digest(hir, index, c, mut desc) catch { complete = false; continue }
+                let predicate = predicate_digest(hir, index, c, id, mut desc) catch { complete = false; continue }
                 let ordered = key + semantic_field(fmt_i64(i)) + predicate
                 if c.kind == HIR_CONTRACT_REQUIRES { desc.preconditions.push(ordered) }
                 else if c.kind == HIR_CONTRACT_ENSURES { desc.postconditions.push(ordered); post = true }
@@ -520,10 +535,14 @@ fn plan_component(hir: TypedHir, index: ModuleProofIndex, scc: SccSummary,
         if scc.recursive && (!post || !decreases) { complete = false }
         opaque = opaque && post
     }
+    let mut expanded = Buf.new()
+    defer expanded.drop()
+    expanded.append(scc.component_key)
     let own_cost = cost
     let deps = DomainVec[LogicalDependency].new()
     for other in scc.outgoing {
         let child = plans.index_get(hir_i64(other))
+        expanded.append(child.expanded)
         complete = complete && child.complete
         normal = normal && child.normal_return
         let dep = child.identity
@@ -550,20 +569,27 @@ fn plan_component(hir: TypedHir, index: ModuleProofIndex, scc: SccSummary,
     return ComponentPlan { identity: identity, subject: subject, clauses: clauses, members: scc.members, dependencies: deps,
         kind: if !complete { SummaryKind.Unsupported } else if scc.recursive { SummaryKind.RecursiveComponent }
               else if opaque { SummaryKind.AbstractContract } else { SummaryKind.ExactBody },
-        implementation: implementation, body: body, frame: frame, measure: blake3_hex(measures.finish()),
+        implementation: implementation, expanded: blake3_hex(expanded.finish() + implementation), body: body, frame: frame, measure: blake3_hex(measures.finish()),
         assumptions: assumptions, inline_cost: cost, normal_return: normal, complete: complete }
 }
 
 pub fn component_plans(hir: TypedHir, contracts: DomainVec[HirContract],
                        index: ModuleProofIndex) -> DomainVec[ComponentPlan] {
     let annotations = DomainMap[i64, DomainVec[HirContract]].new()
+    let loops = DomainMap[i64, DomainVec[HirContract]].new()
     for c in contracts {
-        if c.kind == HIR_CONTRACT_INVARIANT || c.kind == HIR_CONTRACT_LOOP_INVARIANT { continue }
+        if c.kind == HIR_CONTRACT_INVARIANT { continue }
+        if c.kind == HIR_CONTRACT_LOOP_INVARIANT {
+            let stmt = hir_i64(c.owner_id)
+            if !loops.contains(stmt) { let _ = loops.insert(stmt, DomainVec[HirContract].new()) }
+            loops.index_get(stmt).push(c)
+            continue
+        }
         let id = hir_i64(c.owner_id)
         if !annotations.contains(id) { let _ = annotations.insert(id, DomainVec[HirContract].new()) }
         annotations.index_get(id).push(c)
     }
     let plans = DomainVec[ComponentPlan].with_capacity(index.components.len())
-    for scc in index.components { plans.push(plan_component(hir, index, scc, annotations, plans)) }
+    for scc in index.components { plans.push(plan_component(hir, index, scc, annotations, loops, plans)) }
     return plans
 }
