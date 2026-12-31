@@ -10,6 +10,18 @@ static KEEL_THREAD_LOCAL ws_worker_t* current_worker;
 static KEEL_THREAD_LOCAL ready_sched_t* g_ticking_sched;
 static _Atomic bool g_sl_stall_warn_enabled;
 
+#ifdef KOVA_RT_TEST_HOOKS
+typedef void (*kova_wave4b_hook_fn_t)(ws_worker_t* worker);
+static _Atomic(kova_wave4b_hook_fn_t) g_wave4b_pre_prepare_hook;
+static _Atomic(kova_wave4b_hook_fn_t) g_wave4b_help_one_miss_hook;
+
+void kova_wave4b_set_test_hooks(kova_wave4b_hook_fn_t pre_prepare,
+                                kova_wave4b_hook_fn_t help_one_miss) {
+    atomic_store_explicit(&g_wave4b_pre_prepare_hook, pre_prepare, memory_order_release);
+    atomic_store_explicit(&g_wave4b_help_one_miss_hook, help_one_miss, memory_order_release);
+}
+#endif
+
 void kova_sl_refresh_stall_env(void) {
     const char* env = getenv("KEEL_OBS_FLIGHT_RECORDER");
     if (env && strcmp(env, "1") == 0) {
@@ -969,6 +981,13 @@ static ready_task_t* worker_wait_for_work(ws_worker_t* worker) {
             kova_sched_idle_stop_searching(worker);
             return NULL;
         }
+#ifdef KOVA_RT_TEST_HOOKS
+        {
+            kova_wave4b_hook_fn_t hook = atomic_load_explicit(&g_wave4b_pre_prepare_hook,
+                                                              memory_order_acquire);
+            if (hook) hook(worker);
+        }
+#endif
         uint32_t epoch = kova_sched_idle_prepare(worker);
         if (atomic_load_explicit(&sched->stopped, memory_order_acquire)) {
             kova_sched_idle_cancel(worker);
@@ -1145,6 +1164,13 @@ bool kova_sched_help_one(void) {
     bool stolen = false;
     bool saturated = atomic_load_explicit(&sched->native_workers, memory_order_relaxed) == sched->num_workers;
     ready_task_t* task = worker ? worker_take(worker, &stolen, saturated, false) : kova_sched_local_take(sched);
+#ifdef KOVA_RT_TEST_HOOKS
+    if (worker && !task) {
+        kova_wave4b_hook_fn_t hook = atomic_load_explicit(&g_wave4b_help_one_miss_hook,
+                                                          memory_order_acquire);
+        if (hook) hook(worker);
+    }
+#endif
     if (worker) {
         /* P0-2 fix: always perform last-searcher handoff on both hit AND miss
          * so help_one() never silently drops the sole search token. */
