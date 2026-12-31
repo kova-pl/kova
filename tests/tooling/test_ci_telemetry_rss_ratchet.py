@@ -18,6 +18,19 @@ def report(rss=100.0):
                 "cgu_lower_us", "llvm_opt_us", "link_us")}}
 
 
+def monorepo_report(cold_rss=320.0, leaf_rss=180.0):
+    return {
+        "packages": 20,
+        "source_lines": 1800,
+        "repeat": 1,
+        "peak_rss_mib": max(cold_rss, leaf_rss),
+        "cold": {"wall_ms": 1400.0, "peak_rss_mib": cold_rss},
+        "leaf_body_edit": {"wall_ms": 420.0, "peak_rss_mib": leaf_rss},
+        "root_interface_edit": {"wall_ms": 750.0, "peak_rss_mib": leaf_rss},
+        "worktree2_cold": {"wall_ms": 380.0, "peak_rss_mib": leaf_rss},
+    }
+
+
 class TelemetryRatchetTests(unittest.TestCase):
     def invoke(self, payload, *extra):
         with tempfile.TemporaryDirectory() as directory:
@@ -51,6 +64,86 @@ class TelemetryRatchetTests(unittest.TestCase):
             result = subprocess.run([sys.executable, str(SCRIPT), "--timings-json", str(invalid)],
                                     text=True, capture_output=True, check=False)
             self.assertEqual(result.returncode, 2)
+
+    def test_monorepo_json_passes_and_fails_ratchet(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "monorepo.json"
+            path.write_text(json.dumps(monorepo_report(cold_rss=512.0, leaf_rss=256.0)), encoding="utf-8")
+            ok = subprocess.run(
+                [sys.executable, str(SCRIPT), "--monorepo-json", str(path), "--max-rss-mib", "2048.0"],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertIn("Peak RSS | 512.0 MiB", ok.stdout)
+
+            fail = subprocess.run(
+                [sys.executable, str(SCRIPT), "--monorepo-json", str(path), "--max-rss-mib", "400.0"],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(fail.returncode, 1)
+            self.assertIn("Monorepo Peak RSS ratchet exceeded", fail.stderr)
+
+    def test_aggregate_rss_cmd_passes_fails_and_propagates_exit(self):
+        ok = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "--max-rss-mib",
+                "12288.0",
+                "--aggregate-rss-cmd",
+                "--",
+                sys.executable,
+                "-c",
+                "print('hello-agg')",
+            ],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn("hello-agg", ok.stdout)
+        self.assertIn("Peak aggregate RSS |", ok.stdout)
+
+        fail_rss = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "--max-rss-mib",
+                "0.1",
+                "--aggregate-rss-cmd",
+                "--",
+                sys.executable,
+                "-c",
+                "x = bytearray(2 * 1024 * 1024); print(len(x))",
+            ],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(fail_rss.returncode, 1)
+        self.assertIn("Aggregate Peak RSS ratchet exceeded", fail_rss.stderr)
+
+        fail_exit = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "--max-rss-mib",
+                "12288.0",
+                "--aggregate-rss-cmd",
+                "--",
+                sys.executable,
+                "-c",
+                "import sys; sys.exit(7)",
+            ],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(fail_exit.returncode, 7)
 
 
 if __name__ == "__main__":
