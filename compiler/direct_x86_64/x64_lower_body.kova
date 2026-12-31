@@ -48,7 +48,8 @@ import stage1.direct_x86_64.x64_promote.{
 }
 import stage1.direct_x86_64.x64_sysv_plan.{x64_plan_unified_func}
 import stage1.pir.cbpir_format.{
-    CBPIR_FIELDF_SCOPED_MUT, CBPIR_FN_BORROW_MUT_SELF, CBPIR_IF_AUX_A, CBPIR_IF_SCOPED,
+    CBPIR_FIELDF_SCOPED_MUT, CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_DPS_SRET,
+    CBPIR_IF_AUX_A, CBPIR_IF_SCOPED,
     CBPIR_NONE, CBPIR_OP_ADD, CBPIR_OP_ADDRESS_OF,
     CBPIR_OP_ADDR_LOCAL, CBPIR_OP_AGGREGATE, CBPIR_OP_ALIGNOF, CBPIR_OP_ALLOCA,
     CBPIR_OP_ATOMIC_CMPXCHG, CBPIR_OP_ATOMIC_FENCE, CBPIR_OP_ATOMIC_LOAD,
@@ -1536,6 +1537,9 @@ pub fn x64_lower_func_body_full[C: X64CallEmitter](
     if fd.pod_index == CBPIR_NONE {
         return Err(DirectError.Fallback("direct_x86_64: function has no pod body"))
     }
+    if (fd.flags & CBPIR_FN_DPS_SRET) != 0 {
+        return Err(DirectError.Fallback("direct_x86_64: explicit dps_sret"))
+    }
     let pod = cur.pod_row(u32_to_i64(fd.pod_index))?
     let f_sym = unit.intern_sym(func_name)
     let chkstk_sym = unit.intern_sym("__chkstk")
@@ -1575,7 +1579,10 @@ pub fn x64_lower_func_body_full[C: X64CallEmitter](
         let pf = cur.field_row(pstart + pi)?
         let is_byref = (pi == 0 && (fd.flags & CBPIR_FN_BORROW_MUT_SELF) != 0) ||
             (pf.flags & CBPIR_FIELDF_SCOPED_MUT) != 0
-        param_is_byref.push(is_byref)
+        if is_byref {
+            return Err(DirectError.Fallback("direct_x86_64: mutable aggregate/byref parameter"))
+        }
+        param_is_byref.push(false)
         let play = cur.type_layout_for_abi(pf.type_id, abi)?
         if !is_byref && (play.is_void || play.size <= 0) {
             ctx.param_slots.push(0)
@@ -1713,6 +1720,9 @@ pub fn x64_lower_func_body[C: X64CallEmitter](
     let fd = cur.func_row(fn_id)?
     if fd.pod_index == CBPIR_NONE {
         return Err(DirectError.Fallback("direct_x86_64: function has no pod body"))
+    }
+    if (fd.flags & CBPIR_FN_DPS_SRET) != 0 {
+        return Err(DirectError.Fallback("direct_x86_64: explicit dps_sret"))
     }
     // Fail closed on non-scalar/aggregate/sret return shapes (incl. zero-sized non-void aggregates)
     // until W2-A wires x64_abi.kova.
