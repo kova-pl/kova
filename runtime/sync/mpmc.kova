@@ -84,13 +84,13 @@ pub fn kova_channel_wait_order(ch: usize) -> *mut u64 {
     return unsafe { ptr.from_addr[*mut u64](ch + builtin.size_of[KovaChannelPeer]() as usize) }
 }
 
-extern "C" fn malloc(bytes: usize) -> usize
-extern "C" fn free(address: usize)
+extern "C" fn kova_ring_alloc(bytes: usize, logical: usize) -> usize
+extern "C" fn kova_ring_free(address: usize)
 extern "C" fn memset(address: usize, fill: i32, count: usize) -> usize
 extern "C" fn keel_rt_fatal_trap(message: String)
 extern "C" fn kova_chan1_is(ch: usize) -> bool
-extern "C" fn kova_chan1_create(permits: bool) -> usize
-extern "C" fn kova_chan1_destroy(ch: usize)
+extern "C" fn kova_owned_chan1_create(permits: bool) -> usize
+extern "C" fn kova_owned_chan1_destroy(ch: usize)
 
 const CACHE_LINE: usize = 64
 const MAX_SIZE: usize = 18446744073709551615
@@ -99,7 +99,7 @@ const MAX_SIZE: usize = 18446744073709551615
 // allocation. Both Windows and POSIX can release it through the same ABI.
 fn channel_alloc(bytes: usize) -> usize {
     let word = builtin.size_of[usize]() as usize
-    let base = unsafe { malloc(bytes + CACHE_LINE - 1 + word) }
+    let base = unsafe { kova_ring_alloc(bytes + CACHE_LINE - 1 + word, bytes) }
     if base == 0 { return 0 }
     let aligned = (base + word + CACHE_LINE - 1) & ~(CACHE_LINE - 1)
     unsafe { ptr_store[usize](builtin.lossy_to[i64](aligned - word), 0, base) }
@@ -107,7 +107,7 @@ fn channel_alloc(bytes: usize) -> usize {
 }
 
 fn channel_free(ch: usize) {
-    unsafe { free(ptr_load[usize](builtin.lossy_to[i64](ch - builtin.size_of[usize]() as usize), 0)) }
+    unsafe { kova_ring_free(ptr_load[usize](builtin.lossy_to[i64](ch - builtin.size_of[usize]() as usize), 0)) }
 }
 
 
@@ -164,7 +164,7 @@ pub fn mpmc_activate_permits_locked(ch: usize) {
 
 pub fn mpmc_create(capacity: u64, permits: bool) -> usize {
     if capacity > CAPACITY_LIMIT { return 0 }
-    if capacity == 1 { return unsafe { kova_chan1_create(permits) } }
+    if capacity == 1 { return unsafe { kova_owned_chan1_create(permits) } }
     let mut size: u64 = 0
     if capacity != 0 || permits {
         size = 1
@@ -203,7 +203,7 @@ pub fn mpmc_create(capacity: u64, permits: bool) -> usize {
 fn mpmc_destroy(ch: usize) {
     if ch == 0 { return }
     if unsafe { kova_chan1_is(ch) } {
-        unsafe { kova_chan1_destroy(ch) }
+        unsafe { kova_owned_chan1_destroy(ch) }
         return
     }
     unsafe {
