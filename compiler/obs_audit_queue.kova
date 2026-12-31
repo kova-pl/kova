@@ -26,7 +26,7 @@ const AUDIT_WAITING: u8 = 0
 const AUDIT_CLAIMED: u8 = 1
 const AUDIT_CANCELED: u8 = 2
 const AUDIT_RELEASED: u8 = 3
-struct AuditCursor { published: u64, completed: u64, stopping: bool, poisoned: bool, ready: bool, }
+struct AuditCursor { attempt: i64, published: u64, completed: u64, stopping: bool, poisoned: bool, ready: bool, }
 struct AuditQueue {
     monitor: ObsdMonitor, items: i64, acks: i64, cursor: i64, path: String, recovery: i64,
 }
@@ -35,12 +35,12 @@ struct AuditWriter { queue: AuditQueue, thread: usize, context: i64, }
 fn obs_audit_queue(path: String) -> AuditQueue {
     let recovery = __alloc_state(128 * builtin.size_of[InterruptedLease]())
     assert_msg(recovery != 0, "obsd recovery table")
-    for i in 0..128 { unsafe { ptr_store[InterruptedLease](recovery, i, InterruptedLease { expires: 0, target: [0; 256], key: [0; 32] }) } }
+    for i in 0..128 { unsafe { ptr_store[InterruptedLease](recovery, i, InterruptedLease { attempt: 0, expires: 0, target: [0; 256], key: [0; 32] }) } }
     let items = __alloc_state(1024 * builtin.size_of[AuditItem]())
     let acks = __alloc_state(1024 * builtin.size_of[AuditAck]())
     let cursor = __alloc_state(builtin.size_of[AuditCursor]())
     assert_msg(items != 0 && acks != 0 && cursor != 0, "obsd audit queue allocation")
-    unsafe { ptr_store[AuditCursor](cursor, 0, AuditCursor { published: 0, completed: 0, stopping: false, poisoned: false, ready: false }) }
+    unsafe { ptr_store[AuditCursor](cursor, 0, AuditCursor { attempt: 0, published: 0, completed: 0, stopping: false, poisoned: false, ready: false }) }
     return AuditQueue { monitor: obsd_monitor(), items: items, acks: acks, cursor: cursor, path: path, recovery: recovery }
 }
 fn obs_audit_writer(path: String) -> AuditWriter {
@@ -211,7 +211,7 @@ fn obs_audit_drain(queue: AuditQueue) -> bool {
 // close during startup. A matching authenticated retry consults the native
 // ledger. Other keys must wait for reconciliation or the maximum lease TTL
 // plus the one-second admission budget. Socket generations are independent.
-struct InterruptedLease { expires: i64, target: [256]u8, key: [32]u8, }
+struct InterruptedLease { attempt: i64, expires: i64, target: [256]u8, key: [32]u8, }
 fn obs_recovery_matches(entry: InterruptedLease, target: String) -> bool {
     if byte_len(target) >= 256 || entry.target[byte_len(target)] != 0 { return false }
     for j in 0..byte_len(target) { if builtin.to[i64](entry.target[j]) != byte_at(target, j) { return false } }
@@ -223,6 +223,15 @@ fn obs_recovery_same_key(entry: InterruptedLease, key: String) -> bool {
     return true
 }
 impl AuditQueue {
+    // Client request IDs can repeat, including across daemon restarts.
+    fn next_attempt(self) -> i64 {
+        self.monitor.lock(); defer self.monitor.unlock()
+        let mut state = unsafe { ptr_load[AuditCursor](self.cursor, 0) }
+        let now = unsafe { keel_wall_now_ns() }
+        state.attempt = if now > state.attempt { now } else { state.attempt + 1 }
+        unsafe { ptr_store[AuditCursor](self.cursor, 0, state) }
+        return state.attempt
+    }
     fn permits(self, target: String, key: String) -> bool {
         let deadline = obsd_now() + 200000000
         self.monitor.lock(); defer self.monitor.unlock()
@@ -239,11 +248,11 @@ impl AuditQueue {
         }
         return true
     }
-    fn reconciled(self, target: String, key: String) {
+    fn reconciled(self, target: String, key: String, attempt: i64) {
         self.monitor.lock(); defer self.monitor.unlock()
         for i in 0..128 {
             let mut entry = unsafe { ptr_load[InterruptedLease](self.recovery, i) }
-            if entry.expires != 0 && obs_recovery_matches(entry, target) && obs_recovery_same_key(entry, key) {
+            if entry.expires != 0 && (attempt == 0 || entry.attempt == attempt) && obs_recovery_matches(entry, target) && obs_recovery_same_key(entry, key) {
                 entry.expires = 0
                 unsafe { ptr_store[InterruptedLease](self.recovery, i, entry) }
             }
@@ -257,7 +266,21 @@ fn obs_recover_line(queue: AuditQueue, line: String) -> bool {
     let Some(status) = json_get_string(line, "status") catch { return false } else { return false }
     let Some(timestamp) = json_get_i64(line, "timestamp_ns") catch { return false } else { return false }
     if byte_len(target) >= 256 || byte_len(key) != 32 || timestamp < 0 || timestamp > 9223371975854775807 { return false }
-    if status != "pending" { queue.reconciled(target, key); return true }
+    // A new pending retry takes over the same guard. Only its own
+    // authoritative outcome can release it. Legacy lines have no proof
+    // of pairing, so an old pending remains guarded until retry or expiry.
+    let attempt = (json_get_i64(line, "attempt_id") catch { return false }) ?? 0
+    if attempt < 0 || attempt >= 9223371975854775807 { return false }
+    if status != "pending" {
+        if attempt != 0 && status == "ok" { queue.reconciled(target, key, attempt) }
+        return true
+    }
+    queue.monitor.lock(); defer queue.monitor.unlock()
+    let mut cursor = unsafe { ptr_load[AuditCursor](queue.cursor, 0) }
+    if attempt > cursor.attempt {
+        cursor.attempt = attempt
+        unsafe { ptr_store[AuditCursor](queue.cursor, 0, cursor) }
+    }
     let now = unsafe { keel_wall_now_ns() }
     if timestamp + 61000000000 <= now { return true }
     let mut index = -1
@@ -267,7 +290,7 @@ fn obs_recover_line(queue: AuditQueue, line: String) -> bool {
         if obs_recovery_matches(old, target) && obs_recovery_same_key(old, key) { index = i; break }
     }
     if index < 0 { return false }
-    let mut entry = InterruptedLease { expires: timestamp + 61000000000, target: [0; 256], key: [0; 32] }
+    let mut entry = InterruptedLease { attempt: attempt, expires: timestamp + 61000000000, target: [0; 256], key: [0; 32] }
     for j in 0..byte_len(target) { entry.target[j] = builtin.truncate[u8](byte_at(target, j)) }
     for j in 0..32 { entry.key[j] = builtin.truncate[u8](byte_at(key, j)) }
     unsafe { ptr_store[InterruptedLease](queue.recovery, index, entry) }

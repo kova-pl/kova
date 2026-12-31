@@ -309,6 +309,30 @@ class ConcurrentDaemon(wire.ObsdMtlsTests):
             self.close_probe(port, target, lease)
             self.close_probe(port, target, self.open_probe(port, target, "next"))
 
+    def test_s5_restart_failed_retry(self):
+        target = self.start_target(self.uds, "alpha.sock", 17)
+        audit = self.work / "failed-retry"
+        port, daemon = self.launch_daemon(audit)
+        lease = self.open_probe(port, target, "interrupted")
+        daemon.close()
+        pending, success = wire.audit_records(audit.read_bytes())
+        self.assertEqual(pending["attempt_id"], success["attempt_id"])
+        # Reproduce loss of the terminal record and a subsequent failed
+        # authenticated retry, with the same client request ID.
+        retry = dict(pending, attempt_id=pending["attempt_id"] + 1)
+        records = [pending, retry, dict(retry, status="unavailable"),
+                   dict(retry, status="bad_request"), success]
+        audit.write_text("".join(json.dumps(row) + "\n" for row in records))
+        for _ in range(2):
+            port, daemon = self.launch_daemon(audit)
+            self.open_probe(port, target, "other", status="denied")
+            self.assertEqual(wire.audit_records(audit.read_bytes()), records)
+            daemon.close()
+        port = self.start_daemon(audit)
+        self.assertEqual(self.open_probe(port, target, "interrupted"), lease)
+        self.close_probe(port, target, lease)
+        self.close_probe(port, target, self.open_probe(port, target, "other"))
+
     def test_s5_audit_outage(self):
         target = self.start_target(self.uds, "alpha.sock", 17)
         audit = self.work / "locked"
