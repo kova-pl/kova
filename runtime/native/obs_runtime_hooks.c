@@ -520,15 +520,15 @@ int64_t kova_obs_shadow_observe_i64(int64_t op_id_in, int64_t check_mode, int64_
             }
             return checked_result;
         }
-        uint64_t ticket = ++w->seq;
-        kova_shadow_emit_event(op_id, 1, KOVA_OBS_EV_CHECK_PASS, ticket, 1, 1);
         uint64_t t1 = keel_monotonic_now_ns();
         kova_shadow_charge(w, t1 >= t0 ? (t1 - t0) : 1ULL);
+        uint64_t ticket = ++w->seq;
+        kova_shadow_emit_event(op_id, 1, KOVA_OBS_EV_CHECK_PASS, ticket, 1, 1);
     }
     return checked_result;
 }
 
-int64_t kova_obs_shadow_observe_bounds(int64_t op_id_in, int64_t check_mode, int64_t idx) {
+int64_t kova_obs_shadow_observe_bounds(int64_t op_id_in, int64_t check_mode, int64_t idx, int64_t len) {
     if (op_id_in <= 0) return idx;
     uint32_t op_id = (uint32_t)op_id_in;
     kova_shadow_window_t *w = &g_shadow_win;
@@ -546,17 +546,19 @@ int64_t kova_obs_shadow_observe_bounds(int64_t op_id_in, int64_t check_mode, int
         }
         return idx;
     }
-    bool diverged = false;
+    // Real runtime bounds validation: negative index, negative length, or idx >= len
+    // indicates a genuine divergence from an `in_bounds` proof obligation!
+    bool diverged = (len < 0 || idx < 0 || idx >= len);
     const char *force_div = getenv("KOVA_OBS_SHADOW_FORCE_DIVERGE_OP");
     if (check_mode == KOVA_OBS_CHECK_SHADOW_MODE && force_div && *force_div &&
         strtoull(force_div, NULL, 10) == (unsigned long long)op_id) {
         diverged = true;
     }
+    uint64_t t1 = keel_monotonic_now_ns();
+    kova_shadow_charge(w, t1 >= t0 ? (t1 - t0) : 1ULL);
     uint64_t ticket = ++w->seq;
     kova_shadow_emit_event(op_id, 2,
         diverged ? KOVA_OBS_EV_SHADOW_DIVERGENCE : KOVA_OBS_EV_CHECK_PASS,
         ticket, 1, 1);
-    uint64_t t1 = keel_monotonic_now_ns();
-    kova_shadow_charge(w, t1 >= t0 ? (t1 - t0) : 1ULL);
     return idx;
 }

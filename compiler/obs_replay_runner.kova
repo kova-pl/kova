@@ -20,6 +20,7 @@ pub struct ReplayOptions {
     pub requested: String = "R2",
     pub adapter: String = "",
     pub artifact: String = "",
+    pub capture_bundle: String = "",
     pub repeats: u64 = 2,
 }
 
@@ -61,24 +62,40 @@ fn wake_is_hex64(s: String) -> bool {
     return true
 }
 
-// Verify the SUT executable actually links the production wake transition
-// entrypoint (`kova_replay_wake_decision_v1`) rather than being an unrelated
-// synthetic constant-output worker.
-fn wake_bytes_contain_symbol(bytes: DomainBytes, needle: String) -> bool {
-    let n = bytes.len()
-    let m = needle.len()
-    if m == 0 || n < m { return false }
-    let nb = needle.as_bytes()
-    let first = nb[0]
-    let mut i: i64 = 0
-    while i <= n - m {
-        let b0 = bytes.at(i) ?? 0
-        if b0 == first {
-            let mut j: i64 = 1
-            while j < m && (bytes.at(i + j) ?? 0) == nb[j] { j += 1 }
-            if j == m { return true }
+// Verify the SUT executable's real symbol table (via `nm`) defines an exported
+// text symbol `T _kova_replay_wake_decision_v1` / `T kova_replay_wake_decision_v1`
+// rather than merely containing the text as a string literal in `.rodata`.
+fn wake_symbol_table_exports_transition(program: String) -> bool {
+    let dir = scratch_directory()
+    if dir == "" { return false }
+    let output = dir + "/nm_out"
+    defer { unsafe { let _ = keel_remove_file(output); let _ = keel_remove_dir(dir) } }
+    let argv = DomainVec[String].new()
+    defer argv.drop()
+    let env = DomainVec[HpsEnvironment].new()
+    defer env.drop()
+    argv.push("-c")
+    argv.push("/usr/bin/nm -gU \"$1\" >nm_out 2>/dev/null || /usr/bin/nm \"$1\" >nm_out 2>/dev/null")
+    argv.push("nm_check")
+    argv.push(program)
+    if hps_start("/bin/sh", dir, argv, env, false, false) != 0 { return false }
+    let txt = hfc_read_text(output, 4194304) catch { return false }
+    let lines = build_cache_lines(txt) catch { return false }
+    defer lines.drop()
+    for line in lines {
+        let n = line.len()
+        let b = line.as_bytes()
+        // nm format: `<addr> T _kova_replay_wake_decision_v1` or `<addr> T kova_replay_wake_decision_v1`
+        let mut i: i64 = 0
+        while i + 3 < n {
+            if b[i] == 32 && (b[i + 1] == 84 || b[i + 1] == 116) && b[i + 2] == 32 {
+                let sym = str_slice(line, i + 3, n)
+                if sym == "_kova_replay_wake_decision_v1" || sym == "kova_replay_wake_decision_v1" {
+                    return true
+                }
+            }
+            i += 1
         }
-        i += 1
     }
     return false
 }
@@ -170,26 +187,36 @@ pub fn run_wake(raw: String, identity: String, options: ReplayOptions, emit: Str
         defer bytes.drop()
         let digest = sha256_hex_bytes(domain_byte_string(bytes))
         if digest != replay_field(sut, "artifact_digest") { return Ok(3) }
-        // Authenticate capture provenance lineage for concrete R3/R4 execution.
+        // Authenticate capture provenance against the REAL sealed capture file on disk!
         let prov = replay_field(raw, "capture_provenance")
         if prov == "" { return Ok(4) }
         let prov_bundle = replay_field(prov, "bundle_sha256")
         let prov_build = replay_field(prov, "build_id")
         let prov_epoch = replay_field(prov, "code_epoch")
         let prov_seal = replay_field(prov, "sealed_capture_digest")
-        if !wake_is_hex64(prov_bundle) || prov_build != build || prov_epoch != f"{epoch}" {
+        let cap_path_raw = if options.capture_bundle != "" { options.capture_bundle }
+            else { replay_field(prov, "bundle_path") }
+        if cap_path_raw == "" || !wake_is_hex64(prov_bundle) || prov_build != build || prov_epoch != f"{epoch}" {
             return Ok(4)
         }
-        let expected_seal = sha256_hex("kova.capture.seal.v1|" + prov_bundle + "|" + build + "|" +
+        let cap_canon = hfc_canonical(cap_path_raw)
+        let cap_bytes = hfc_read_bytes(cap_canon, 16777216) catch { return Ok(4) }
+        defer cap_bytes.drop()
+        let actual_bundle_sha = sha256_hex_bytes(domain_byte_string(cap_bytes))
+        if actual_bundle_sha != prov_bundle { return Ok(3) }
+        // Verify the sealed capture artifact on disk binds the same build_id & code_epoch!
+        let cap_text = hfc_read_text(cap_canon, 16777216) catch { return Ok(4) }
+        if replay_field(cap_text, "build_id") != build || replay_field(cap_text, "code_epoch") != f"{epoch}" {
+            return Ok(3)
+        }
+        let expected_seal = sha256_hex("kova.capture.seal.v1|" + actual_bundle_sha + "|" + build + "|" +
             f"{epoch}" + "|" + WAKE_ADAPTER + "|" + digest)
         if prov_seal != expected_seal { return Ok(3) }
-        // Require trusted registered adapter/build identity AND linked production entrypoint.
+        // Require trusted registered adapter/build/artifact identity AND real symbol table export.
         let reg_entry = host_env_get("KOVA_REPLAY_WAKE_REGISTRY")
         let expected_reg = WAKE_ADAPTER + "|" + build + "|" + digest
-        let reg_ok = if reg_entry != "" { reg_entry == expected_reg }
-            else { host_env_get("KOVA_REPLAY_WAKE_SHA256") == digest }
-        if !reg_ok { return Ok(7) }
-        if !wake_bytes_contain_symbol(bytes, "kova_replay_wake_decision_v1") { return Ok(4) }
+        if reg_entry != expected_reg { return Ok(7) }
+        if !wake_symbol_table_exports_transition(program) { return Ok(4) }
         verified_artifact_digest = digest
         let mut run: u64 = 0
         while run < options.repeats {

@@ -14,7 +14,10 @@ import kova_hir_model
 import kova_hir_pool
 import kova_query_graph
 import stage1.verify.proof_api
-import stage1.verify.obs_quarantine.{QuarantinePolicy, quarantine_store_load}
+import stage1.verify.obs_quarantine.{
+    QuarantinePolicy, QuarantineStoreLock, quarantine_store_load,
+    quarantine_store_load_unlocked, quarantine_store_lock_shared,
+}
 import stage1.storage.vec.{DomainVec}
 import std.crypto.{sha256_hex}
 
@@ -60,24 +63,28 @@ pub fn build_load_obs_quarantine(store_dir: String, explicit: bool) -> ObsQuaran
     }
 }
 
-pub fn build_revalidate_obs_quarantine(
+pub fn build_lock_and_revalidate_obs_quarantine(
     store_dir: String,
     expected_gen: u64,
     expected_digest: String,
-) -> Result[void, String] {
-    if store_dir == "" { return Ok(void) }
-    let current = quarantine_store_load(store_dir) catch msg {
+) -> Result[QuarantineStoreLock, String] {
+    let lk = quarantine_store_lock_shared(store_dir) catch msg {
+        return Err("quarantine store lock failed before artifact publication (" + msg + "); aborting publish")
+    }
+    let current = quarantine_store_load_unlocked(store_dir) catch msg {
+        lk.release()
         return Err("quarantine store became invalid before artifact publication (" + msg + "); aborting publish")
     }
     let cur_gen = current.generation
     let cur_digest = current.policy_digest
     current.destroy()
     if cur_gen != expected_gen || cur_digest != expected_digest {
+        lk.release()
         return Err("quarantine policy changed during build (loaded generation=" +
             f"{expected_gen}" + ", current generation=" + f"{cur_gen}" +
             "); aborting publication of potentially revoked proof plan")
     }
-    return Ok(void)
+    return Ok(lk)
 }
 
 pub fn build_prove_package(db: QueryDb, pid: u32, solver: String) -> Result[i64, String] {

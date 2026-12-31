@@ -170,6 +170,18 @@ def extract_llvm_fn(ir: str, name_fragment: str) -> str:
     return "\n".join(body)
 
 
+def make_sealed_capture_bundle(path: Path, *, build_id: str, code_epoch: int) -> tuple[Path, str]:
+    """Write a real sealed capture bundle manifest on disk and return (path, sha256)."""
+    bundle = {
+        "schema": "kova.capture.bundle.v1",
+        "build_id": build_id,
+        "code_epoch": code_epoch,
+        "adapter_id": WAKE_ADAPTER_ID,
+    }
+    path.write_text(json.dumps(bundle, separators=(",", ":")) + "\n", encoding="utf-8")
+    return path, sha256_file(path)
+
+
 def make_wake_capsule_v2(
     *,
     artifact_digest: str,
@@ -184,6 +196,8 @@ def make_wake_capsule_v2(
     operation_id: int = 7,
     subject: int = 42,
     witness_digest: str = "",
+    capture_bundle_path: Path | None = None,
+    capture_bundle_sha: str = "",
     include_capture_provenance: bool = True,
     tamper_seal: bool = False,
 ) -> dict:
@@ -206,7 +220,11 @@ def make_wake_capsule_v2(
                 "kind": 4097,
             },
         ]
-    bundle_sha = hashlib.sha256(f"bundle:{build_id}:{code_epoch}:{operation_id}".encode()).hexdigest()
+    bundle_sha = capture_bundle_sha or (
+        sha256_file(capture_bundle_path)
+        if capture_bundle_path is not None and capture_bundle_path.is_file()
+        else hashlib.sha256(f"bundle:{build_id}:{code_epoch}:{operation_id}".encode()).hexdigest()
+    )
     seal_preimage = (
         f"kova.capture.seal.v1|{bundle_sha}|{build_id}|{code_epoch}|{WAKE_ADAPTER_ID}|{artifact_digest}"
     )
@@ -249,12 +267,15 @@ def make_wake_capsule_v2(
     if witness_digest:
         doc["witness_digest"] = witness_digest
     if include_capture_provenance:
-        doc["capture_provenance"] = {
+        prov: dict = {
             "bundle_sha256": bundle_sha,
             "build_id": build_id,
             "code_epoch": code_epoch,
             "sealed_capture_digest": seal,
         }
+        if capture_bundle_path is not None:
+            prov["bundle_path"] = str(capture_bundle_path)
+        doc["capture_provenance"] = prov
     canon = json.dumps(doc, separators=(",", ":"))
     doc["content_digest"] = hashlib.sha256(canon.encode("utf-8")).hexdigest()
     return doc
@@ -422,13 +443,31 @@ fn main() -> i64 {
     let argv = args()
     let a = argv.as_slice()
     if a.len() < 10 || a.len() % 2 != 0 { return 2 }
-    // Synthetic constant-output worker that never calls WakeReplayAdapter or
-    // production kova_replay_wake_decision_v1. MUST be rejected for R3/R4!
+    // Synthetic constant-output worker that deliberately embeds the literal
+    // string "kova_replay_wake_decision_v1" in rodata, yet NEVER exports the
+    // real symbol in its symbol table. Must STILL be rejected by nm check!
+    let decoy = "kova_replay_wake_decision_v1"
+    if decoy.len() == 0 { return 9 }
     let mut i: i64 = 8
     while i < a.len() {
         println("2")
         i += 2
     }
+    return 0
+}
+"""
+
+REAL_DIVERGENCE_PROBE_SOURCE = """\
+package main
+
+extern "C" fn kova_obs_shadow_observe_bounds(op_id: i64, check_mode: i64, idx: i64, len: i64) -> i64
+extern "C" fn kova_obs_shadow_observe_i64(op_id: i64, check_mode: i64, op_kind: i64, lhs: i64, rhs: i64, res: i64) -> i64
+
+fn main() -> i64 {
+    // 1. Genuine out-of-bounds divergence (idx=5 >= len=4) with ZERO env fault injection!
+    let _ = unsafe { kova_obs_shadow_observe_bounds(1, 3, 5, 4) }
+    // 2. Genuine signed i64 addition overflow divergence (INT64_MAX + 1) with ZERO env fault injection!
+    let _ = unsafe { kova_obs_shadow_observe_i64(2, 3, 7, 9223372036854775807, 1, 0) }
     return 0
 }
 """
@@ -622,6 +661,14 @@ def run_reconciliation_suite(kova: Path, build_dir: Path) -> int:
         assert_eq(r.returncode, 0, f"build wake_synthetic.kova failed:\n{r.stdout}\n{r.stderr}")
         synth_digest = sha256_file(synth_exe)
 
+        # Sealed capture bundle files on disk for Build A (epoch 1) and Build B (epoch 2).
+        cap_bundle_a, cap_bundle_a_sha = make_sealed_capture_bundle(
+            td / "sealed_capture_build_a.json", build_id=BUILD_ID_A, code_epoch=1
+        )
+        cap_bundle_b, cap_bundle_b_sha = make_sealed_capture_bundle(
+            td / "sealed_capture_build_b.json", build_id=BUILD_ID_B, code_epoch=2
+        )
+
         # ── Case 1: Valid transcript without adapter -> R2 ───────────────────
         cap_r2 = write_json(
             td / "cap_r2.json",
@@ -629,6 +676,8 @@ def run_reconciliation_suite(kova: Path, build_dir: Path) -> int:
                 artifact_digest=correct_digest,
                 build_id=BUILD_ID_A,
                 operation_id=root_row["operation_id"],
+                capture_bundle_path=cap_bundle_a,
+                capture_bundle_sha=cap_bundle_a_sha,
             ),
         )
         r = run_cmd([str(kova), "obs", "replay", str(cap_r2), "--fidelity=R2", "--json"])
@@ -649,6 +698,7 @@ def run_reconciliation_suite(kova: Path, build_dir: Path) -> int:
                 "--fidelity=R3",
                 f"--adapter={WAKE_ADAPTER_ID}",
                 f"--sut-artifact={correct_wake_exe}",
+                f"--capture-bundle={cap_bundle_a}",
                 f"--emit-regression={reg_kova}",
                 "--json",
             ],
@@ -677,6 +727,8 @@ def run_reconciliation_suite(kova: Path, build_dir: Path) -> int:
                 artifact_digest=faulty_digest,
                 build_id=BUILD_ID_A,
                 operation_id=root_row["operation_id"],
+                capture_bundle_path=cap_bundle_a,
+                capture_bundle_sha=cap_bundle_a_sha,
             ),
         )
         r = run_cmd(
@@ -700,10 +752,16 @@ def run_reconciliation_suite(kova: Path, build_dir: Path) -> int:
         passed += 1
         print("[PASS] 03/21 Faulty production wake_decision revision -> R4 via WakeReplayAdapter")
 
-        # R1-Finding #10 Negative Tests: synthetic constant-output worker & bad capture provenance!
+        # R1/R2-Finding #10 Negative Tests: synthetic constant-output worker (even with
+        # decoy rodata string!), tampered on-disk capture file, & bad capture provenance!
         cap_synth = write_json(
             td / "cap_synth.json",
-            make_wake_capsule_v2(artifact_digest=synth_digest, build_id=BUILD_ID_A),
+            make_wake_capsule_v2(
+                artifact_digest=synth_digest,
+                build_id=BUILD_ID_A,
+                capture_bundle_path=cap_bundle_a,
+                capture_bundle_sha=cap_bundle_a_sha,
+            ),
         )
         r_synth = run_cmd(
             [
@@ -715,7 +773,22 @@ def run_reconciliation_suite(kova: Path, build_dir: Path) -> int:
             ],
             env={"KOVA_REPLAY_WAKE_REGISTRY": f"{WAKE_ADAPTER_ID}|{BUILD_ID_A}|{synth_digest}"},
         )
-        assert_eq(r_synth.returncode, 4, f"Synthetic worker must be rejected (exit 4): {r_synth.stdout}\n{r_synth.stderr}")
+        assert_eq(r_synth.returncode, 4, f"Synthetic worker with decoy string must be rejected by nm (exit 4): {r_synth.stdout}\n{r_synth.stderr}")
+
+        tampered_bundle = td / "tampered_bundle_disk.json"
+        tampered_bundle.write_text('{"schema":"kova.capture.bundle.v1","build_id":"tampered","code_epoch":1}\n', encoding="utf-8")
+        r_tamp_disk = run_cmd(
+            [
+                str(kova), "obs", "replay", str(cap_r2),
+                "--fidelity=R3",
+                f"--adapter={WAKE_ADAPTER_ID}",
+                f"--sut-artifact={correct_wake_exe}",
+                f"--capture-bundle={tampered_bundle}",
+                "--json",
+            ],
+            env={"KOVA_REPLAY_WAKE_REGISTRY": f"{WAKE_ADAPTER_ID}|{BUILD_ID_A}|{correct_digest}"},
+        )
+        assert_eq(r_tamp_disk.returncode, 3, f"Tampered on-disk capture bundle must be rejected (exit 3): {r_tamp_disk.stdout}")
 
         cap_no_prov = write_json(
             td / "cap_no_prov.json",
@@ -742,6 +815,8 @@ def run_reconciliation_suite(kova: Path, build_dir: Path) -> int:
             make_wake_capsule_v2(
                 artifact_digest=correct_digest,
                 build_id=BUILD_ID_A,
+                capture_bundle_path=cap_bundle_a,
+                capture_bundle_sha=cap_bundle_a_sha,
                 tamper_seal=True,
             ),
         )
@@ -756,7 +831,7 @@ def run_reconciliation_suite(kova: Path, build_dir: Path) -> int:
             env={"KOVA_REPLAY_WAKE_REGISTRY": f"{WAKE_ADAPTER_ID}|{BUILD_ID_A}|{correct_digest}"},
         )
         assert_eq(r_bs.returncode, 3, f"Tampered capture seal must be rejected (exit 3): {r_bs.stdout}")
-        print("[PASS] R1-10 Synthetic constant worker & unauthenticated/tampered capture provenance rejected")
+        print("[PASS] R2-10 Synthetic worker (with decoy rodata) rejected by nm; on-disk capture bundle verified")
 
         # ── Case 4: Different failure at same site -> R3, signature mismatch ─
         cap_diff = write_json(
@@ -765,6 +840,8 @@ def run_reconciliation_suite(kova: Path, build_dir: Path) -> int:
                 artifact_digest=faulty_digest,
                 build_id=BUILD_ID_A,
                 expected_failure_code="DUPLICATE_ENQUEUE",
+                capture_bundle_path=cap_bundle_a,
+                capture_bundle_sha=cap_bundle_a_sha,
             ),
         )
         r = run_cmd(
@@ -795,6 +872,8 @@ def run_reconciliation_suite(kova: Path, build_dir: Path) -> int:
                 expected_failure_code="TOTALLY_DIFFERENT_EXPECTATION",
                 expected_predicate="unrelated_predicate",
                 expected_cause_ticket=9999,
+                capture_bundle_path=cap_bundle_a,
+                capture_bundle_sha=cap_bundle_a_sha,
             ),
         )
         r = run_cmd(
@@ -1131,7 +1210,34 @@ def run_reconciliation_suite(kova: Path, build_dir: Path) -> int:
         ])
         assert_eq(r_vc.returncode, 0, f"Mismatched ledger VC key must not quarantine: {r_vc.stdout}\n{r_vc.stderr}")
         assert_eq(json.loads(r_vc.stdout)["summary"]["quarantined_total"], 0, "Mismatched VC key -> 0 quarantines")
-        print("[PASS] R1-06 Tampered op-dict, duplicate op_id, missing epoch, fact conflict & VC mismatch rejected")
+
+        # R2-06: Empty receipt_digest or empty pco_facts in ledger MUST fail closed!
+        empty_rcpt_ledger = copy.deepcopy(base_ledger)
+        empty_rcpt_ledger["facts"][0]["receipt_digest"] = ""
+        empty_rcpt_path = write_json(td / "empty_rcpt_ledger.json", empty_rcpt_ledger)
+        r_er = run_cmd([
+            str(kova), "verify", "reconcile",
+            "--ledger", str(empty_rcpt_path),
+            "--op-dict", str(op_dict_path),
+            "--obs", str(obs_valid_for_vc_check),
+            "--json",
+        ])
+        assert_eq(r_er.returncode, 0, f"R2-06 empty ledger receipt_digest must not quarantine: {r_er.stderr}")
+        assert_eq(json.loads(r_er.stdout)["summary"]["quarantined_total"], 0, "R2-06 empty receipt_digest -> 0 quarantines")
+
+        empty_pco_ledger = copy.deepcopy(base_ledger)
+        empty_pco_ledger["facts"][0]["pco_facts"] = []
+        empty_pco_path = write_json(td / "empty_pco_ledger.json", empty_pco_ledger)
+        r_epco = run_cmd([
+            str(kova), "verify", "reconcile",
+            "--ledger", str(empty_pco_path),
+            "--op-dict", str(op_dict_path),
+            "--obs", str(obs_valid_for_vc_check),
+            "--json",
+        ])
+        assert_eq(r_epco.returncode, 0, f"R2-06 empty ledger pco_facts must not quarantine: {r_epco.stderr}")
+        assert_eq(json.loads(r_epco.stdout)["summary"]["quarantined_total"], 0, "R2-06 empty pco_facts -> 0 quarantines")
+        print("[PASS] R2-06 Tampered op-dict, duplicate op_id, missing epoch, fact conflict, VC mismatch & empty ledger auth rejected")
 
         # ── Case 11: Missing premise -> Inconclusive (bound via op-dict!) ────
         obs_missing_premise = write_json(
@@ -1668,7 +1774,44 @@ def run_reconciliation_suite(kova: Path, build_dir: Path) -> int:
         (gap_store / "generations" / "1" / "manifest.json").unlink()
         r_gap = run_cmd([str(kova), "verify", "reconcile", "--quarantine-store", str(gap_store), "--json"])
         assert_eq(r_gap.returncode, 2, f"R1-04 incomplete history must fail: {r_gap.stderr}")
-        print("[PASS] R1-04 Store rollback, empty current pointer, and incomplete history all rejected fail-closed")
+
+        # R2-04: Failed commit after staging generations/3 must clean up uncommitted gen dir and NEVER leave head > current!
+        fail_commit_store = td / "fail_commit_store"
+        shutil.copytree(qstore, fail_commit_store)
+        # Keep generations/ & witnesses/ writable (0755) so staging generations/3/* succeeds,
+        # while making root dir read-only (0555) so atomic publish of `current` fails!
+        (fail_commit_store / ".store.lock").touch(exist_ok=True)
+        os.chmod(fail_commit_store / "generations", 0o755)
+        if (fail_commit_store / "witnesses").exists():
+            os.chmod(fail_commit_store / "witnesses", 0o755)
+        os.chmod(fail_commit_store, 0o555)
+        try:
+            r_fc_store = run_cmd([
+                str(kova), "verify", "reconcile",
+                "--quarantine-store", str(fail_commit_store),
+                "--op-dict", str(op_dict_path),
+                "--obs", str(obs_unrel_c),
+                "--json",
+            ])
+        finally:
+            os.chmod(fail_commit_store, 0o755)
+        assert_eq(r_fc_store.returncode, 2, f"R2-04 failed current publish must fail cleanly: {r_fc_store.stdout}\n{r_fc_store.stderr}")
+        assert_true("cannot atomically publish quarantine `current` pointer" in r_fc_store.stderr or "cannot" in r_fc_store.stderr, f"R2-04 expected current publish failure: {r_fc_store.stderr}")
+        assert_eq((fail_commit_store / "current").read_text(encoding="utf-8").strip(), "2", "R2-04 current stays 2 after failed commit")
+        assert_eq((fail_commit_store / "head").read_text(encoding="utf-8").strip(), "2", "R2-04 head stays 2 after failed commit (never head > current)")
+        assert_true(not (fail_commit_store / "generations" / "3").exists(), "R2-04 uncommitted generations/3 cleaned up on write failure")
+        # Verify store still loads cleanly at gen 2 after failed commit!
+        r_after_fail = run_cmd([
+            str(kova), "build", str(pco_src),
+            "--use-verified-facts=live",
+            f"--quarantine-store={fail_commit_store}",
+            "--emit-llvm",
+            "--prove-stats",
+            "-o", str(td / "after_fail.ll"),
+        ], env=rt_env)
+        assert_eq(r_after_fail.returncode, 0, f"R2-04 store must still load cleanly after failed commit: {r_after_fail.stderr}")
+        assert_true("pco-stats: elided=1" in r_after_fail.stderr, f"R2-04 expected gen-2 elided=1 after rollback cleanup: {r_after_fail.stderr}")
+        print("[PASS] R2-04 Store rollback, empty current, incomplete history rejected & failed commit cleans up cleanly")
 
         # ── Case 16: Same-build recovery receipt -> Reject (exit 12) ─────────
         # First run a concrete R3 replay for BUILD_ID_B bound to preserved_wit_sha & root_row!
@@ -1680,6 +1823,8 @@ def run_reconciliation_suite(kova: Path, build_dir: Path) -> int:
                 code_epoch=2,
                 operation_id=root_row["operation_id"],
                 witness_digest=preserved_wit_sha,
+                capture_bundle_path=cap_bundle_b,
+                capture_bundle_sha=cap_bundle_b_sha,
             ),
         )
         r_rep_b = run_cmd(
@@ -1707,6 +1852,8 @@ def run_reconciliation_suite(kova: Path, build_dir: Path) -> int:
                 code_epoch=2,
                 operation_id=root_row["operation_id"],
                 witness_digest=preserved_wit_sha,
+                capture_bundle_path=cap_bundle_b,
+                capture_bundle_sha=cap_bundle_b_sha,
             ),
         )
         r_rep_r4_b = run_cmd(
@@ -1732,6 +1879,8 @@ def run_reconciliation_suite(kova: Path, build_dir: Path) -> int:
                 code_epoch=1,
                 operation_id=root_row["operation_id"],
                 witness_digest=preserved_wit_sha,
+                capture_bundle_path=cap_bundle_a,
+                capture_bundle_sha=cap_bundle_a_sha,
             ),
         )
         r_rep_a_wit = run_cmd(
@@ -1862,6 +2011,8 @@ def run_reconciliation_suite(kova: Path, build_dir: Path) -> int:
                 code_epoch=2,
                 operation_id=unrel_row["operation_id"],
                 witness_digest=preserved_wit_sha,
+                capture_bundle_path=cap_bundle_b,
+                capture_bundle_sha=cap_bundle_b_sha,
             ),
         )
         r_wop_rep = run_cmd(
@@ -1895,6 +2046,8 @@ def run_reconciliation_suite(kova: Path, build_dir: Path) -> int:
                 build_id=BUILD_ID_B,
                 code_epoch=2,
                 operation_id=root_row["operation_id"],
+                capture_bundle_path=cap_bundle_b,
+                capture_bundle_sha=cap_bundle_b_sha,
             ),
         )
         r_nw_rep = run_cmd(
@@ -1931,7 +2084,124 @@ def run_reconciliation_suite(kova: Path, build_dir: Path) -> int:
         ])
         assert_eq(r_blk.returncode, 12, f"R1-01f replay-reproduced must block recovery: {r_blk.stdout}")
         assert_eq(json.loads(r_blk.stdout)["recoveries"][0]["outcome"], "rejected_replay_reproduced", "R1-01f outcome")
-        print("[PASS] R1-01 Recovery rejects omitted, build-mismatched, R2, wrong-op, unbound-witness, and reproducing replay")
+
+        # R2-01g: Unconditional recovery binding checks — missing artifact_digest, missing code_epoch,
+        # omitted --op-dict, and witness belonging to a DIFFERENT quarantined fact!
+        rec_no_art = write_json(
+            td / "rec_no_art.json",
+            make_recovery(
+                receipt_id="rec-no-art",
+                build_id=BUILD_ID_B,
+                target_fact_ids=[root_row["fact_id"], cons_row["fact_id"]],
+                target_functions=["root_op", "consumer_op"],
+                salt="no-art",
+                code_epoch=2,
+                operation_id=root_row["operation_id"],
+                witness_digest=preserved_wit_sha,
+            ),
+        )
+        r_na = run_cmd([
+            str(kova), "verify", "reconcile",
+            "--quarantine-store", str(qstore),
+            "--op-dict", str(op_dict_path),
+            "--replay-report", str(r3_build_b_report_path),
+            "--recover", str(rec_no_art),
+            "--json",
+        ])
+        assert_eq(r_na.returncode, 12, f"R2-01g missing artifact_digest must reject: {r_na.stdout}")
+        assert_eq(json.loads(r_na.stdout)["recoveries"][0]["outcome"], "rejected_replay_artifact_mismatch", "R2-01g artifact outcome")
+
+        rec_no_ep = write_json(
+            td / "rec_no_ep.json",
+            make_recovery(
+                receipt_id="rec-no-ep",
+                build_id=BUILD_ID_B,
+                target_fact_ids=[root_row["fact_id"], cons_row["fact_id"]],
+                target_functions=["root_op", "consumer_op"],
+                salt="no-ep",
+                artifact_digest=correct_digest,
+                operation_id=root_row["operation_id"],
+                witness_digest=preserved_wit_sha,
+            ),
+        )
+        r_ne_rec = run_cmd([
+            str(kova), "verify", "reconcile",
+            "--quarantine-store", str(qstore),
+            "--op-dict", str(op_dict_path),
+            "--replay-report", str(r3_build_b_report_path),
+            "--recover", str(rec_no_ep),
+            "--json",
+        ])
+        assert_eq(r_ne_rec.returncode, 12, f"R2-01g missing code_epoch must reject: {r_ne_rec.stdout}")
+        assert_eq(json.loads(r_ne_rec.stdout)["recoveries"][0]["outcome"], "rejected_replay_epoch_mismatch", "R2-01g epoch outcome")
+
+        r_no_dict = run_cmd([
+            str(kova), "verify", "reconcile",
+            "--quarantine-store", str(qstore),
+            "--replay-report", str(r3_build_b_report_path),
+            "--recover", str(rec_valid),
+            "--json",
+        ])
+        assert_eq(r_no_dict.returncode, 12, f"R2-01g omitted --op-dict must reject: {r_no_dict.stdout}")
+        assert_eq(json.loads(r_no_dict.stdout)["recoveries"][0]["outcome"], "rejected_replay_operation_mismatch", "R2-01g no-op-dict outcome")
+
+        # Cross-fact witness test on conc_store (which has witnesses for BOTH root_op and unrelated_op):
+        # Supplying unrelated_op's witness_digest to recover root_op MUST FAIL!
+        conc_ledger_3 = json.loads((conc_store / "generations" / "3" / "ledger.json").read_text(encoding="utf-8"))
+        unrel_wit_sha = next(
+            w["raw_witness_sha256"]
+            for w in conc_ledger_3["preserved_witnesses"]
+            if w["witness_id"] == "wit-unrel-conc"
+        )
+        cap_wrong_wit = write_json(
+            td / "cap_r3_wrong_fact_wit.json",
+            make_wake_capsule_v2(
+                artifact_digest=correct_digest,
+                build_id=BUILD_ID_B,
+                code_epoch=2,
+                operation_id=root_row["operation_id"],
+                witness_digest=unrel_wit_sha,
+                capture_bundle_path=cap_bundle_b,
+                capture_bundle_sha=cap_bundle_b_sha,
+            ),
+        )
+        r_ww_rep = run_cmd(
+            [
+                str(kova), "obs", "replay", str(cap_wrong_wit),
+                "--fidelity=R3",
+                f"--adapter={WAKE_ADAPTER_ID}",
+                f"--sut-artifact={correct_wake_exe}",
+                "--json",
+            ],
+            env={"KOVA_REPLAY_WAKE_REGISTRY": f"{WAKE_ADAPTER_ID}|{BUILD_ID_B}|{correct_digest}"},
+        )
+        assert_eq(r_ww_rep.returncode, 0, f"Wrong-fact-wit replay failed: {r_ww_rep.stderr}")
+        ww_report_path = write_json(td / "replay_r3_wrong_fact_wit.json", json.loads(r_ww_rep.stdout))
+        rec_wrong_wit = write_json(
+            td / "rec_wrong_fact_wit.json",
+            make_recovery(
+                receipt_id="rec-wrong-wit",
+                build_id=BUILD_ID_B,
+                target_fact_ids=[root_row["fact_id"], cons_row["fact_id"]],
+                target_functions=["root_op", "consumer_op"],
+                salt="wrong-wit",
+                artifact_digest=correct_digest,
+                code_epoch=2,
+                operation_id=root_row["operation_id"],
+                witness_digest=unrel_wit_sha,
+            ),
+        )
+        r_xw = run_cmd([
+            str(kova), "verify", "reconcile",
+            "--quarantine-store", str(conc_store),
+            "--op-dict", str(op_dict_path),
+            "--replay-report", str(ww_report_path),
+            "--recover", str(rec_wrong_wit),
+            "--json",
+        ])
+        assert_eq(r_xw.returncode, 12, f"R2-01g cross-fact witness must reject: {r_xw.stdout}")
+        assert_eq(json.loads(r_xw.stdout)["recoveries"][0]["outcome"], "rejected_replay_witness_mismatch", "R2-01g cross-fact witness outcome")
+        print("[PASS] R2-01 Unconditional recovery binding (artifact, epoch, op-dict, target-specific witness) verified")
 
         # Now recover with valid post-fix receipt + bound Build-B R3 non-reproducing concrete replay report!
         r_rec = run_cmd([
@@ -2098,9 +2368,32 @@ def run_reconciliation_suite(kova: Path, build_dir: Path) -> int:
         d_div = json.loads(r_div_rec.stdout)
         assert_eq(d_div["verdict"], "QUARANTINED", "R1-08 SHADOW_DIVERGENCE verdict")
         assert_eq(d_div["summary"]["quarantined_direct"], 1, "R1-08 SHADOW_DIVERGENCE direct quarantine")
+
+        # Run 3 (R2-08): Genuine out-of-bounds (idx=5 >= len=4) AND genuine signed i64 overflow
+        # (INT64_MAX + 1) trigger REAL SHADOW_DIVERGENCE (0x1204) with ZERO env fault injection!
+        real_div_src = td / "real_div_probe.kova"
+        real_div_src.write_text(REAL_DIVERGENCE_PROBE_SOURCE, encoding="utf-8")
+        real_div_exe = td / "real_div_probe"
+        r_rd_bld = run_cmd([str(kova), "build", "--release", str(real_div_src), "-o", str(real_div_exe)], env=rt_env)
+        assert_eq(r_rd_bld.returncode, 0, f"R2-08 real divergence probe build failed: {r_rd_bld.stderr}")
+        ev_real_div = td / "real_div_events.jsonl"
+        r_rd_run = run_cmd(
+            [str(real_div_exe)],
+            env={
+                "KOVA_OBS_CHECK_EVENTS_FILE": str(ev_real_div),
+                "KOVA_OBS_SHADOW_SAMPLE_EVERY_N": "1",
+            },
+        )
+        assert_eq(r_rd_run.returncode, 0, f"R2-08 real divergence probe failed: {r_rd_run.stderr}")
+        real_divs = [json.loads(ln) for ln in ev_real_div.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert_eq(len(real_divs), 2, f"R2-08 expected 2 genuine divergence events: {real_divs}")
+        assert_eq(real_divs[0]["check_kind"], 2, "R2-08 bounds check_kind == 2")
+        assert_eq(real_divs[0]["check_outcome"], 0x1204, "R2-08 genuine OOB emits SHADOW_DIVERGENCE (0x1204)")
+        assert_eq(real_divs[1]["check_kind"], 1, "R2-08 arith check_kind == 1")
+        assert_eq(real_divs[1]["check_outcome"], 0x1204, "R2-08 genuine overflow emits SHADOW_DIVERGENCE (0x1204)")
         print(
-            f"[PASS] R1-08 Real shadow/canary runtime hooks: {len(pass_events)} CHECK_PASS, "
-            f"{len(exhausted_events)} BUDGET_EXHAUSTED (0x1205), and SHADOW_DIVERGENCE (0x1204) -> QUARANTINED"
+            f"[PASS] R2-08 Real shadow/canary runtime hooks: {len(pass_events)} CHECK_PASS, "
+            f"{len(exhausted_events)} BUDGET_EXHAUSTED (0x1205), genuine OOB + overflow SHADOW_DIVERGENCE (0x1204) -> QUARANTINED"
         )
 
     assert_eq(passed, 21, "Total §30 cases executed")

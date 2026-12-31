@@ -65,7 +65,8 @@ import stage1.rts.hir_capture.{rts_analyze_hir_with_body_hashes, RtsBodyHash}
 import stage1.rts.sidecars.{digest_to_hex, RtsNodeDigest, RtsSidecarV1}
 import stage1.rts.dep_graph.{rts_pir_body_digest}
 import stage1.rts.test_cas.{IoManifestDigestEntry, ShadowTestOutcome, TestCasStore, hash_toolchain_id, load_package_rts, load_shadow_counters, parse_shadow_test_outcomes, persist_package_rts}
-import driver_build.{build_load_obs_quarantine, build_prove_package, build_prove_packages, build_revalidate_obs_quarantine, build_validate_translation}
+import driver_build.{build_load_obs_quarantine, build_lock_and_revalidate_obs_quarantine, build_prove_package, build_prove_packages, build_validate_translation}
+import stage1.verify.obs_quarantine.{QuarantineStoreLock}
 import stage1.verify.z3_runner.{z3_resolve_solver}
 import stage1.pir.pco_verified_facts.{pco_parse_verified_facts_json}
 import stage1.pir.pir_range_bce.{pir_proof_stats}
@@ -5951,10 +5952,18 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             }
         }
     }
+    // Hold the quarantine store reader lock across revalidation AND all
+    // artifact publication (CBPIR, LLVM IR, object files, and native executable
+    // bundle install) so a concurrent quarantine cannot land between check and publish.
+    let mut q_pub_lock: Option[QuarantineStoreLock] = None
+    defer {
+        if let Some(qlk) = q_pub_lock { qlk.release() }
+    }
     if has_pco_facts && obs_q_state.active && !obs_q_state.invalid && resolved_qstore != "" {
-        build_revalidate_obs_quarantine(resolved_qstore, obs_q_state.generation, obs_q_state.policy_digest) catch rerr {
+        let qlk = build_lock_and_revalidate_obs_quarantine(resolved_qstore, obs_q_state.generation, obs_q_state.policy_digest) catch rerr {
             return qbuild_err(rerr)
         }
+        q_pub_lock = Some(qlk)
     }
     if !str_eq(emit_cbpir_path, "") {
         let entry_art = db.pkg_artifacts.index_get(qdb_i64(graph.entry_pkg_id))
@@ -6378,13 +6387,9 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                 return qbuild_err(lerr)
             }
         }
-        // Hold the per-canonical-output publication lock across executable install,
+        // Hold the per-canonical-output publication lock (while still holding
+        // `q_pub_lock` on the quarantine store) across executable install,
         // sidecar/sym swaps, identity verification, and cache/manifest writes.
-        if has_pco_facts && obs_q_state.active && !obs_q_state.invalid && resolved_qstore != "" {
-            build_revalidate_obs_quarantine(resolved_qstore, obs_q_state.generation, obs_q_state.policy_digest) catch rerr {
-                return qbuild_err(rerr)
-            }
-        }
         let pub_lock = qbuild_output_lock_acquire(out_abs) catch lerr { return qbuild_err(lerr) }
         defer qbuild_output_lock_release(pub_lock)
         installed_out_st = qbuild_publish_staged_bundle(stage_dir, tmp_out, output, want_sidecar) catch ierr {

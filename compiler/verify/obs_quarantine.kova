@@ -560,10 +560,6 @@ fn q_validate_monotonic_head(fs: ArtifactRoot, current_gen: u64) -> Result[void,
             return Err("quarantine store rollback detected: `current`=" + fmt_u64(current_gen) +
                 " < monotonic `head`=" + fmt_u64(head_gen))
         }
-        if current_gen != head_gen {
-            return Err("quarantine store `current`=" + fmt_u64(current_gen) +
-                " disagrees with monotonic `head`=" + fmt_u64(head_gen))
-        }
     }
     return Ok(void)
 }
@@ -693,6 +689,10 @@ fn q_load_unlocked(store_dir: String) -> Result[QuarantinePolicy, String] {
     policy.dedup_keys.drop()
     policy.dedup_keys = dedup
     return Ok(policy)
+}
+
+pub fn quarantine_store_load_unlocked(store_dir: String) -> Result[QuarantinePolicy, String] {
+    return q_load_unlocked(store_dir)
 }
 
 pub fn quarantine_store_load(store_dir: String) -> Result[QuarantinePolicy, String] {
@@ -916,20 +916,41 @@ pub fn quarantine_store_commit(input: QuarantineStoreCommitInput) -> Result[Quar
     if !fs.mkdir_all(gen_dir) {
         return Err("cannot create quarantine generation directory `" + gen_dir + "`")
     }
-    if !fs.write_atomic(gen_dir + "/ledger.json", ledger_json) { return Err("cannot write ledger.json") }
-    if !fs.write_atomic(gen_dir + "/quarantine.json", policy_json) { return Err("cannot write quarantine.json") }
-    if !fs.write_atomic(gen_dir + "/effective-facts.json", eff_facts_json) { return Err("cannot write effective-facts.json") }
-    if !fs.write_atomic(gen_dir + "/operation-dictionary.json", op_dict_json) { return Err("cannot write operation-dictionary.json") }
-    if !fs.write_atomic(gen_dir + "/report.json", report_json) { return Err("cannot write report.json") }
-    if !fs.write_atomic(gen_dir + "/manifest.json", manifest_json) { return Err("cannot write manifest.json") }
-
-    // Atomically publish durable monotonic watermark `head` and `current` pointer last.
-    if !fs.write_atomic("head", fmt_u64(next_gen) + "\n") {
-        return Err("cannot atomically publish quarantine monotonic `head` watermark")
+    // Stage all generation files first; on ANY write failure, clean up the
+    // uncommitted generation directory before releasing the lock so partial
+    // state or `head > current` can never brick subsequent loads.
+    let mut stage_err = ""
+    if !fs.write_atomic(gen_dir + "/ledger.json", ledger_json) { stage_err = "cannot write ledger.json" }
+    else if !fs.write_atomic(gen_dir + "/quarantine.json", policy_json) { stage_err = "cannot write quarantine.json" }
+    else if !fs.write_atomic(gen_dir + "/effective-facts.json", eff_facts_json) { stage_err = "cannot write effective-facts.json" }
+    else if !fs.write_atomic(gen_dir + "/operation-dictionary.json", op_dict_json) { stage_err = "cannot write operation-dictionary.json" }
+    else if !fs.write_atomic(gen_dir + "/report.json", report_json) { stage_err = "cannot write report.json" }
+    else if !fs.write_atomic(gen_dir + "/manifest.json", manifest_json) { stage_err = "cannot write manifest.json" }
+    if stage_err != "" {
+        let _ = fs.remove(gen_dir + "/ledger.json")
+        let _ = fs.remove(gen_dir + "/quarantine.json")
+        let _ = fs.remove(gen_dir + "/effective-facts.json")
+        let _ = fs.remove(gen_dir + "/operation-dictionary.json")
+        let _ = fs.remove(gen_dir + "/report.json")
+        let _ = fs.remove(gen_dir + "/manifest.json")
+        let _ = fs.remove(gen_dir)
+        return Err(stage_err)
     }
+
+    // Atomically publish `current` FIRST; if `current` fails, remove the
+    // uncommitted generation directory so `current == head == prev_gen`.
     if !fs.write_atomic("current", fmt_u64(next_gen) + "\n") {
+        let _ = fs.remove(gen_dir + "/ledger.json")
+        let _ = fs.remove(gen_dir + "/quarantine.json")
+        let _ = fs.remove(gen_dir + "/effective-facts.json")
+        let _ = fs.remove(gen_dir + "/operation-dictionary.json")
+        let _ = fs.remove(gen_dir + "/report.json")
+        let _ = fs.remove(gen_dir + "/manifest.json")
+        let _ = fs.remove(gen_dir)
         return Err("cannot atomically publish quarantine `current` pointer")
     }
+    // Advance durable monotonic watermark `head` ONLY AFTER `current` succeeds.
+    let _ = fs.write_atomic("head", fmt_u64(next_gen) + "\n")
 
     return Ok(QuarantineStoreCommitResult {
         generation: next_gen,

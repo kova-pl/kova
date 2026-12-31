@@ -419,7 +419,7 @@ int64_t keel_fs_os_cache_lock(int64_t fs, const char *path, int64_t exclusive) {
     int64_t handle = keel_pal_fs_open_child(parent, base, PAL_FS_READ | PAL_FS_WRITE | PAL_FS_CREATE | PAL_FS_LOCK);
     if (parent != view->root->fd) seed_close(parent);
     if (handle < 0) return 0;
-    if (keel_pal_fs_lock(handle, exclusive ? 2 : 1) != 0) {
+    if (keel_pal_fs_lock(handle, exclusive ? 1 : 0) != 0) {
         seed_close(handle);
         return 0;
     }

@@ -2563,56 +2563,67 @@ fn driver_verify_reconcile_cli(argv: DomainVec[String], out: fn(String) -> bool,
         } else if replay_build_id == "" || replay_build_id != r.build_id {
             rej_out = "rejected_replay_build_mismatch"
             rej_det = "replay report build_id `" + replay_build_id + "` does not match recovery candidate build_id `" + r.build_id + "`"
-        } else if replay_artifact_digest.len() != 64 || (r.artifact_digest != "" && replay_artifact_digest != r.artifact_digest) {
+        } else if replay_artifact_digest.len() != 64 || r.artifact_digest.len() != 64 || replay_artifact_digest != r.artifact_digest {
             rej_out = "rejected_replay_artifact_mismatch"
-            rej_det = "replay report missing valid 64-hex artifact_digest or disagrees with recovery candidate artifact_digest"
-        } else if replay_code_epoch == "" || (r.code_epoch != "" && replay_code_epoch != r.code_epoch) {
+            rej_det = "recovery requires matching 64-hex `artifact_digest` on both recovery receipt and replay report"
+        } else if replay_code_epoch == "" || r.code_epoch == "" || replay_code_epoch != r.code_epoch {
             rej_out = "rejected_replay_epoch_mismatch"
-            rej_det = "replay report code_epoch `" + replay_code_epoch + "` missing or disagrees with recovery candidate code_epoch `" + r.code_epoch + "`"
-        } else if replay_operation_id == 0 || (r.operation_id > 0 && replay_operation_id != r.operation_id) {
+            rej_det = "recovery requires matching non-empty `code_epoch` on both recovery receipt and replay report"
+        } else if replay_operation_id == 0 || r.operation_id == 0 || replay_operation_id != r.operation_id {
             rej_out = "rejected_replay_operation_mismatch"
-            rej_det = "replay report operation_id missing or disagrees with recovery target operation"
+            rej_det = "recovery requires matching non-zero `operation_id` on both recovery receipt and replay report"
+        } else if op_dict_rows.len() == 0 || r.target_fact_ids.len() == 0 {
+            rej_out = "rejected_replay_operation_mismatch"
+            rej_det = "recovery requires authenticated --op-dict and target_fact_ids binding replay operation_id to target fact"
         } else {
-            // Check op-dict binding if --op-dict is supplied: replay_operation_id must target one of r.target_fact_ids.
-            if op_dict_rows.len() > 0 && r.target_fact_ids.len() > 0 {
-                let want_op = fmt_i64(builtin.to[i64](replay_operation_id))
-                let mut op_fact = ""
-                for row in op_dict_rows {
-                    if build_json_raw(row, "operation_id") == want_op {
-                        op_fact = build_json_text(row, "fact_id")
-                        break
-                    }
-                }
-                let mut op_in_targets = false
-                for tf in r.target_fact_ids {
-                    if tf == op_fact { op_in_targets = true; break }
-                }
-                if op_fact == "" || !op_in_targets {
-                    rej_out = "rejected_replay_operation_mismatch"
-                    rej_det = "replay report operation_id does not resolve to any target fact in recovery receipt"
+            // Unconditionally verify replay_operation_id maps via --op-dict to one of r.target_fact_ids.
+            let want_op = fmt_i64(builtin.to[i64](replay_operation_id))
+            let mut op_fact = ""
+            for row in op_dict_rows {
+                if build_json_raw(row, "operation_id") == want_op {
+                    op_fact = build_json_text(row, "fact_id")
+                    break
                 }
             }
-            // Check preserved witness lineage binding when the ledger holds preserved witnesses.
-            if rej_out == "" && ledger.preserved_witnesses.len() > 0 {
-                let mut witness_bound = false
-                for pw in ledger.preserved_witnesses {
-                    let pw_sha = pw.raw_witness_sha256
-                    if pw_sha == "" { continue }
-                    if replay_witness_digest == pw_sha || replay_capture_digest == pw_sha {
-                        witness_bound = true
-                        break
-                    }
-                    for rf in replay_evidence_refs {
-                        if rf == pw_sha { witness_bound = true; break }
-                    }
-                    if witness_bound { break }
-                }
-                if r.witness_digest != "" && replay_witness_digest != r.witness_digest {
-                    witness_bound = false
-                }
-                if !witness_bound {
+            let mut op_in_targets = false
+            for tf in r.target_fact_ids {
+                if tf == op_fact { op_in_targets = true; break }
+            }
+            if op_fact == "" || !op_in_targets {
+                rej_out = "rejected_replay_operation_mismatch"
+                rej_det = "replay report operation_id does not resolve to any target fact in recovery receipt"
+            }
+            // Unconditionally bind witness_digest specifically to the quarantined
+            // target fact(s) being recovered (never just "any witness in the store").
+            if rej_out == "" {
+                if replay_witness_digest.len() != 64 || r.witness_digest.len() != 64 ||
+                   replay_witness_digest != r.witness_digest {
                     rej_out = "rejected_replay_witness_mismatch"
-                    rej_det = "replay report is not bound to any preserved quarantine witness digest"
+                    rej_det = "recovery requires matching 64-hex `witness_digest` on both recovery receipt and replay report"
+                } else {
+                    let mut target_has_witness = false
+                    let mut witness_bound_to_target = false
+                    for tf in r.target_fact_ids {
+                        for lf in ledger.facts {
+                            if lf.fact_id != tf { continue }
+                            for wid in lf.quarantine_witness_ids {
+                                target_has_witness = true
+                                for pw in ledger.preserved_witnesses {
+                                    if pw.witness_id == wid && pw.raw_witness_sha256 == replay_witness_digest {
+                                        witness_bound_to_target = true
+                                        break
+                                    }
+                                }
+                                if witness_bound_to_target { break }
+                            }
+                            if witness_bound_to_target { break }
+                        }
+                        if witness_bound_to_target { break }
+                    }
+                    if !target_has_witness || !witness_bound_to_target {
+                        rej_out = "rejected_replay_witness_mismatch"
+                        rej_det = "replay report witness_digest does not match any preserved witness attached to the target quarantined fact"
+                    }
                 }
             }
         }
