@@ -23,9 +23,12 @@ import stage1.direct_x86_64.x64_isa.{
 }
 import stage1.direct_x86_64.x64_sysv_plan.{
     X64UnifiedCallPlan, X64UnifiedParamMode, X64_PARAM_IDX_ENV, x64_plan_unified_call,
+    x64_plan_unified_func,
 }
 import stage1.pir.cbpir_format.{
-    CBPIR_FN_EXTERN, CBPIR_FN_SL_ENTRY, CBPIR_NONE, CBPIR_TYF_STRUCT_C, CBPIR_TY_ARRAY,
+    CBPIR_FIELDF_SCOPED_MUT, CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_COMPACT_RESULT,
+    CBPIR_FN_DPS_SRET, CBPIR_FN_EXTERN, CBPIR_FN_SL_ENTRY, CBPIR_NONE, CBPIR_TYF_STRUCT_C,
+    CBPIR_TYF_TRANSPARENT, CBPIR_TY_ARRAY,
     CBPIR_TY_BOOL, CBPIR_TY_BYTES, CBPIR_TY_F32, CBPIR_TY_F64, CBPIR_TY_I128, CBPIR_TY_I16,
     CBPIR_TY_I32, CBPIR_TY_I64, CBPIR_TY_I8, CBPIR_TY_STRING, CBPIR_TY_STRUCT, CBPIR_TY_U8,
     CBPIR_TY_VOID, CbpirConst, CbpirField, CbpirFuncDecl, CbpirInternPool, CbpirType,
@@ -194,18 +197,27 @@ fn test_x64_text_and_structs() -> Result[void, String] {
     assert_eq(sysv_fca_txt_ns.shadow_bytes, 0)
     assert_eq(sysv_fca_txt_ns.outgoing_stack_bytes, 16)
 
-    // %keel.text on SysV C -> MemoryByVal param + Sret return
+    // %keel.text on SysV C -> single pointer (1 GPR param + RAX return, per pir_lower_rt.cpp:532)
     let sysv_c_txt = plan_ok(cur, DirectAbi.SysVAmd64, X64SigKind.CAbi, false, false, p_txt, empty, t_bytes, false)?
     defer sysv_c_txt.destroy()
-    assert_msg(sysv_c_txt.has_sret, "SysV C Bytes return must be sret")
-    assert_param_mode(sysv_c_txt.params.index_get(0).mode, X64UnifiedParamMode.MemoryByVal, "SysV C text MemoryByVal")
-    assert_eq(sysv_c_txt.params.index_get(0).mem_size, 24)
+    assert_msg(!sysv_c_txt.has_sret, "SysV C Bytes return is single pointer in RAX")
+    assert_eq(sysv_c_txt.ret_leaves.len(), 1)
+    assert_msg(match sysv_c_txt.ret_leaves.index_get(0).leaf.kind { X64FcaLeafKind.Ptr => true, _ => false }, "SysV C Bytes ret is Ptr")
+    expect_opt_gpr(sysv_c_txt.ret_leaves.index_get(0).gpr, reg_rax().raw, "SysV C Bytes ret in RAX")
+    assert_param_mode(sysv_c_txt.params.index_get(0).mode, X64UnifiedParamMode.DirectLeaf, "SysV C text DirectLeaf ptr")
+    assert_eq(sysv_c_txt.params.index_get(0).size, 8)
+    expect_gpr(sysv_c_txt.param_leaves.index_get(0), reg_rdi().raw, "SysV C text ptr in RDI")
+    expect_gpr(sysv_c_txt.param_leaves.index_get(1), reg_rsi().raw, "SysV C arg after text in RSI")
 
-    // %keel.text on Win64 C -> IndirectPtr param + Sret return; Win64 FCA -> 7 slots
+    // %keel.text on Win64 C -> single pointer (1 GPR slot + RAX return); Win64 FCA -> 7 slots
     let win_c_txt = plan_ok(cur, DirectAbi.Win64, X64SigKind.CAbi, false, false, p_txt, empty, t_bytes, false)?
     defer win_c_txt.destroy()
-    assert_msg(win_c_txt.has_sret, "Win64 C Bytes return must be sret")
-    assert_param_mode(win_c_txt.params.index_get(0).mode, X64UnifiedParamMode.IndirectPtr, "Win64 C text IndirectPtr")
+    assert_msg(!win_c_txt.has_sret, "Win64 C Bytes return is single pointer in RAX")
+    assert_eq(win_c_txt.ret_leaves.len(), 1)
+    expect_opt_gpr(win_c_txt.ret_leaves.index_get(0).gpr, reg_rax().raw, "Win64 C Bytes ret in RAX")
+    assert_param_mode(win_c_txt.params.index_get(0).mode, X64UnifiedParamMode.DirectLeaf, "Win64 C text DirectLeaf ptr")
+    expect_gpr(win_c_txt.param_leaves.index_get(0), reg_rcx().raw, "Win64 C text ptr in RCX")
+    expect_gpr(win_c_txt.param_leaves.index_get(1), reg_rdx().raw, "Win64 C arg after text in RDX")
     assert_eq(win_c_txt.shadow_bytes, 32)
     assert_eq(win_c_txt.callee_first_stack_arg_rsp_offset(), 40)
 
@@ -538,6 +550,147 @@ fn test_x64_boundaries_varargs_and_fallbacks() -> Result[void, String] {
     assert_msg(!lil_fn_uses_c_abi(fd_sl) && lil_fn_uses_llvm_fca(fd_sl) && !x64_uses_c_abi(fd_sl), "SL_ENTRY uses FCA")
     assert_msg(match x64_sig_kind_from_flags(fd_sl.flags) { X64SigKind.LlvmFca => true, _ => false }, "SL_ENTRY uses FCA")
     assert_msg(match x64_sig_kind_from_flags(fd_ext.flags) { X64SigKind.CAbi => true, _ => false }, "extern uses C ABI")
+
+    return Ok(void)
+}
+
+@test("x64 dual-ABI R1 parity: mut by-ref, DPS/compact, void i8 slot, transparent FP, 12B partial eb, vararg edges")
+fn test_x64_r1_parity_fixes() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    let t_void = pool.intern_type("void", prim(CBPIR_TY_VOID))?
+    let t_i8 = pool.intern_type("i8", prim(CBPIR_TY_I8))?
+    let t_i32 = pool.intern_type("i32", prim(CBPIR_TY_I32))?
+    let t_i64 = pool.intern_type("i64", prim(CBPIR_TY_I64))?
+    let t_f32 = pool.intern_type("f32", prim(CBPIR_TY_F32))?
+    let t_f64 = pool.intern_type("f64", prim(CBPIR_TY_F64))?
+    let t_str = pool.intern_type("String", prim(CBPIR_TY_STRING))?
+    let t_i64x3 = push_c_struct_n(pool, "I64x3", t_i64, 3)?
+    let t_i32x3 = push_c_struct_n(pool, "I32x3", t_i32, 3)?
+    let t_empty = push_c_struct_n(pool, "Empty", t_void, 0)?
+
+    // @transparent struct WrapF64(f64) and WrapStr(String)
+    let wf_start = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: pool.intern_sym("v")?, type_id: t_f64, align: 0, flags: 0 })
+    let mut wf_ty = prim(CBPIR_TY_STRUCT)
+    wf_ty.flags = CBPIR_TYF_TRANSPARENT; wf_ty.extra_start = wf_start; wf_ty.extra_len = 1
+    let t_wrap_f64 = pool.intern_type("WrapF64", wf_ty)?
+
+    let ws_start = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: pool.intern_sym("s")?, type_id: t_str, align: 0, flags: 0 })
+    let mut ws_ty = prim(CBPIR_TY_STRUCT)
+    ws_ty.flags = CBPIR_TYF_TRANSPARENT; ws_ty.extra_start = ws_start; ws_ty.extra_len = 1
+    let t_wrap_str = pool.intern_type("WrapStr", ws_ty)?
+
+    // Fields for mut self / scoped_mut function
+    let mf_start = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: pool.intern_sym("self")?, type_id: t_i64x3, align: 0, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: pool.intern_sym("m")?, type_id: t_str, align: 0, flags: CBPIR_FIELDF_SCOPED_MUT })
+    pool.fields.push(CbpirField { name_sym: pool.intern_sym("x")?, type_id: t_i64, align: 0, flags: 0 })
+
+    let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false)?
+    defer blob.drop()
+    let cur = CbpirCursor.open_bytes(blob) catch err { return Err(err.message()) }
+    let empty = DomainVec[u32].new(); defer empty.drop()
+
+    // P0 #2: BORROW_MUT_SELF + SCOPED_MUT pass as 1 pointer each (not flattened FCA leaves).
+    let fd_mut = CbpirFuncDecl {
+        name_sym: 0, link_sym: 0, export_sym: CBPIR_NONE, ret_type: t_void,
+        params_start: mf_start, params_len: 3, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_BORROW_MUT_SELF, pod_index: CBPIR_NONE, effect_mask: 0,
+    }
+    let pm = x64_plan_unified_func(cur, DirectAbi.SysVAmd64, fd_mut, false) catch err { return Err(err.message()) }
+    defer pm.destroy()
+    assert_param_mode(pm.params.index_get(0).mode, X64UnifiedParamMode.IndirectPtr, "borrow_mut self -> ptr")
+    assert_param_mode(pm.params.index_get(1).mode, X64UnifiedParamMode.IndirectPtr, "scoped_mut String -> ptr")
+    expect_gpr(pm.param_leaves.index_get(0), reg_rdi().raw, "self ptr -> RDI")
+    expect_gpr(pm.param_leaves.index_get(1), reg_rsi().raw, "scoped_mut ptr -> RSI")
+    expect_gpr(pm.param_leaves.index_get(2), reg_rdx().raw, "x -> RDX")
+
+    // P0 #3: DPS_SRET honors hidden sret in RDI; COMPACT_RESULT returns Fallback.
+    let fd_dps = CbpirFuncDecl {
+        name_sym: 0, link_sym: 0, export_sym: CBPIR_NONE, ret_type: t_i64x3,
+        params_start: mf_start + 2, params_len: 1, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_DPS_SRET, pod_index: CBPIR_NONE, effect_mask: 0,
+    }
+    let pd = x64_plan_unified_func(cur, DirectAbi.SysVAmd64, fd_dps, false) catch err { return Err(err.message()) }
+    defer pd.destroy()
+    assert_msg(pd.has_sret, "DPS_SRET must set has_sret")
+    expect_opt_gpr(pd.sret_gpr, reg_rdi().raw, "DPS_SRET -> RDI")
+    expect_gpr(pd.param_leaves.index_get(0), reg_rsi().raw, "DPS_SRET shifts arg 0 to RSI")
+
+    let fd_compact = CbpirFuncDecl {
+        name_sym: 0, link_sym: 0, export_sym: CBPIR_NONE, ret_type: t_i64,
+        params_start: 0, params_len: 0, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_COMPACT_RESULT, pod_index: CBPIR_NONE, effect_mask: 0,
+    }
+    let rc_cmp = x64_plan_unified_func(cur, DirectAbi.SysVAmd64, fd_compact, false)
+    assert_msg(match rc_cmp { Err(DirectError.Fallback(_)) => true, Ok(p) => { p.destroy(); false }, _ => false },
+        "COMPACT_RESULT must return Fallback")
+
+    // P0 #4: FCA void param consumes 1 i8 placeholder slot; genuinely empty struct consumes 0.
+    let pv = DomainVec[u32].new(); defer pv.drop()
+    pv.push(t_void); pv.push(t_empty); pv.push(t_i64)
+    let pvoid = plan_ok(cur, DirectAbi.SysVAmd64, X64SigKind.LlvmFca, false, false, pv, empty, t_void, true)?
+    defer pvoid.destroy()
+    assert_param_mode(pvoid.params.index_get(0).mode, X64UnifiedParamMode.DirectLeaf, "void param uses i8 placeholder")
+    assert_eq(pvoid.params.index_get(0).size, 1)
+    assert_param_mode(pvoid.params.index_get(1).mode, X64UnifiedParamMode.Void, "empty struct uses 0 slots")
+    expect_gpr(pvoid.param_leaves.index_get(0), reg_rdi().raw, "void i8 placeholder -> RDI")
+    expect_gpr(pvoid.param_leaves.index_get(1), reg_rsi().raw, "i64 after void -> RSI")
+
+    // P1 #5: Win64 variadic call duplicates BOTH fixed and variadic register-resident FP args.
+    let wf = DomainVec[u32].new(); defer wf.drop()
+    wf.push(t_f64)
+    let wva = DomainVec[u32].new(); defer wva.drop()
+    wva.push(t_f32)
+    let wdup = plan_ok(cur, DirectAbi.Win64, X64SigKind.CAbi, true, false, wf, wva, t_void, false)?
+    defer wdup.destroy()
+    assert_param_mode(wdup.params.index_get(0).mode, X64UnifiedParamMode.VariadicFpDual, "Win64 fixed f64 duplicated")
+    expect_opt_xmm(wdup.params.index_get(0).dual_xmm, xmm_0().raw, "fixed f64 XMM0")
+    expect_opt_gpr(wdup.params.index_get(0).dual_gpr, reg_rcx().raw, "fixed f64 RCX")
+    assert_eq(wdup.params.index_get(0).promoted_size, 8)
+    assert_param_mode(wdup.params.index_get(1).mode, X64UnifiedParamMode.VariadicFpDual, "Win64 va f32 duplicated")
+    expect_opt_xmm(wdup.params.index_get(1).dual_xmm, xmm_1().raw, "va f32 XMM1")
+    expect_opt_gpr(wdup.params.index_get(1).dual_gpr, reg_rdx().raw, "va f32 RDX")
+    assert_eq(wdup.params.index_get(1).promoted_size, 8)
+
+    // P1 #6: SysV spilled variadic f32/i8 promote width BEFORE stack assignment (8B / 4B).
+    let sf = DomainVec[u32].new(); defer sf.drop()
+    for _ in 0..6 { sf.push(t_i64) }
+    for _ in 0..8 { sf.push(t_f64) }
+    let sva = DomainVec[u32].new(); defer sva.drop()
+    sva.push(t_f32); sva.push(t_i8)
+    let ssp = plan_ok(cur, DirectAbi.SysVAmd64, X64SigKind.CAbi, true, false, sf, sva, t_void, false)?
+    defer ssp.destroy()
+    assert_eq(ssp.params.index_get(14).mem_size, 8)
+    assert_eq(ssp.params.index_get(15).mem_size, 4)
+
+    // P1 #7: Win64 C @transparent FP/text wrappers unwrap before classification.
+    let pw = DomainVec[u32].new(); defer pw.drop()
+    pw.push(t_wrap_f64); pw.push(t_wrap_str)
+    let wtr = plan_ok(cur, DirectAbi.Win64, X64SigKind.CAbi, false, false, pw, empty, t_wrap_f64, false)?
+    defer wtr.destroy()
+    assert_msg(wtr.ret_leaves.index_get(0).is_xmm, "Win64 C @transparent(f64) returns in XMM0")
+    expect_opt_xmm(wtr.ret_leaves.index_get(0).xmm, xmm_0().raw, "Win64 C @transparent(f64) XMM0")
+    expect_xmm(wtr.param_leaves.index_get(0), xmm_0().raw, "Win64 C @transparent(f64) param XMM0")
+    expect_gpr(wtr.param_leaves.index_get(1), reg_rdx().raw, "Win64 C @transparent(String) param ptr RDX")
+
+    // P1 #8: SysV C 12B struct `{i32, i32, i32}` partial 2nd eightbyte has size 4 (not 8).
+    let p12 = DomainVec[u32].new(); defer p12.drop()
+    p12.push(t_i32x3)
+    let s12 = plan_ok(cur, DirectAbi.SysVAmd64, X64SigKind.CAbi, false, false, p12, empty, t_i32x3, false)?
+    defer s12.destroy()
+    assert_eq(s12.param_leaf_meta.index_get(0).size, 8)
+    assert_eq(s12.param_leaf_meta.index_get(1).size, 4)
+    assert_eq(s12.ret_leaves.index_get(0).leaf.size, 8)
+    assert_eq(s12.ret_leaves.index_get(1).leaf.size, 4)
+
+    // P1 #9: nonempty vararg_param_tids with is_variadic=false returns Fallback.
+    let bad_va = DomainVec[u32].new(); defer bad_va.drop()
+    bad_va.push(t_i64)
+    expect_fallback(cur, DirectAbi.SysVAmd64, X64SigKind.CAbi, false, false, empty, bad_va, t_void, false, "non-variadic C with varargs")?
+    expect_fallback(cur, DirectAbi.SysVAmd64, X64SigKind.LlvmFca, false, false, empty, bad_va, t_void, true, "non-variadic FCA with varargs")?
 
     return Ok(void)
 }
