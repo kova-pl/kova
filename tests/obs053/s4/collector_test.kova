@@ -41,3 +41,30 @@ fn locks() {
     let Reading.Known(l) = lock_window(lock,1000000000,waits.as_slice()) else { assert(false); return }
     assert(l.distinct == 4 && l.completed == 20 && l.p95_ns == 18000000)
 }
+
+@test("healthy history cannot suppress a new active task")
+fn healthy_history() {
+    let mut book = new_collector()
+    let p = default_fairness()
+    for round in 0..2 {
+        let start = builtin.lossy_to[u64](round)*EVALUATION_NS
+        book.begin_evaluation(start)
+        for i in 1..4097 {
+            let id = builtin.lossy_to[u64](i)
+            let mut w = fairness_window(start,1,id,1,EventId { producer: 1, sequence: id })
+            w.runnable = Reading.Known(RunnableSample { enqueue: start, eligible: start,
+                dispatch: start+1, p99_ns: 1 })
+            assert(book.observe(STARVATION,w,p).is_none())
+        }
+        let mut bad = fairness_window(start,1,4097,1,EventId { producer: 1, sequence: 4097 })
+        bad.runnable = Reading.Known(RunnableSample { enqueue: start, eligible: start,
+            dispatch: start+20000000, p99_ns: 1 })
+        assert(book.observe(STARVATION,bad,p).is_some() == (round == 0))
+        assert(book.counts[0] == 1 && book.aggregated == 0)
+        bad.subject = 4098
+        bad.runnable = Reading.Known(RunnableSample { enqueue: start, eligible: start,
+            dispatch: start+1, p99_ns: 1 })
+        assert(book.observe(STARVATION,bad,p).is_none())
+        assert(book.history[0] == 4096 && book.entries.len() == 4097)
+    }
+}
