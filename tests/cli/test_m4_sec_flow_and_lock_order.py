@@ -535,6 +535,48 @@ pub fn main() -> i64 {
             self.assertIn("handle_bad", combined)
             self.assertNotIn("handle_good", combined)
 
+    def test_sec_flow_over_32_sanitized_facts_preserves_raw_source(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="m4_sec_flow_cap_") as td:
+            root = Path(td)
+            decls = "\n".join(
+                f"@sanitizes\nfn clean_{i}(s: String) -> String {{ return s }}\n"
+                for i in range(34)
+            )
+            terms = " + ".join(f"clean_{i}(read_query())" for i in range(34))
+            src = root / "main.kova"
+            src.write_text(
+                f"""package main
+
+import std.check.sec_flow.{{untrusted, sanitizes, sink}}
+
+{decls}
+@untrusted
+fn read_query() -> String {{ return "SELECT 1" }}
+
+@untrusted
+fn read_raw_tail() -> String {{ return "DROP TABLE users" }}
+
+@sink(kind: "sql")
+fn exec_sql(q: String) -> void {{ let _ = q.len() }}
+
+pub fn handle() -> void {{
+    let combined = {terms} + read_raw_tail()
+    exec_sql(combined)
+}}
+
+pub fn main() -> i64 {{
+    handle()
+    return 0
+}}
+""",
+                encoding="utf-8",
+            )
+            res = self._run_kova(["check", str(src)], root)
+            self.assertNotEqual(res.returncode, 0, f"expected E0296 for 35th raw fact, got: {res.stdout}\n{res.stderr}")
+            combined = res.stdout + res.stderr
+            self.assertIn("E0296", combined)
+            self.assertIn("read_raw_tail", combined)
+
     # Pre-existing compiler attribute parsing limitation: negative `@lock_order(rank: -N)`
     # literals (even `-5`) are parsed as `rank 0` before `std.check.lock_order` runs,
     # and `cc_parse_i64` (`compiler/kova_comptime_check.kova:254-284`) also overflows
