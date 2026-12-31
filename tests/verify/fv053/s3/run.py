@@ -14,6 +14,10 @@ with tempfile.TemporaryDirectory() as tmp:
 import sys, time
 from pathlib import Path
 job = int(sys.stdin.read().split('; ')[1].splitlines()[0])
+if job == 12:
+    print("unsat")
+    print("unexpected diagnostic", file=sys.stderr)
+    sys.exit()
 if job == 10:
     print("unsat")
     print("sat")

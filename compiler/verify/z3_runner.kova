@@ -568,6 +568,11 @@ pub fn z3_run_with_budgets(solver: String, smt2: String, need_model: bool,
             counterexample: ce
         }
     }
+    if stderr_s != "" {
+        return Z3RunResult { status: VERIFY_STATUS_SOLVER_ERROR, raw_verdict: "malformed",
+            raw_output: raw_trimmed, error_msg: "unsolicited solver stderr: " + z3_truncate_raw(stderr_s),
+            elapsed_ms: deadline.elapsed_ms(), counterexample: ce }
+    }
     let verdict = z3_first_verdict_token(stdout_s)
     if verdict == "unsat" {
         if code != 0 {
@@ -576,16 +581,6 @@ pub fn z3_run_with_budgets(solver: String, smt2: String, need_model: bool,
                 raw_verdict: "malformed",
                 raw_output: raw_trimmed,
                 error_msg: "solver exited with non-zero status " + fmt_i64(code) + " despite unsat output",
-                elapsed_ms: deadline.elapsed_ms(),
-                counterexample: ce
-            }
-        }
-        if z3_has_error_expr(stderr_s) {
-            return Z3RunResult {
-                status: VERIFY_STATUS_SOLVER_ERROR,
-                raw_verdict: "malformed",
-                raw_output: raw_trimmed,
-                error_msg: "solver emitted error on stderr despite unsat output: " + z3_truncate_raw(stderr_s),
                 elapsed_ms: deadline.elapsed_ms(),
                 counterexample: ce
             }
@@ -620,16 +615,6 @@ pub fn z3_run_with_budgets(solver: String, smt2: String, need_model: bool,
                 counterexample: ce
             }
         }
-        if z3_has_error_expr(stderr_s) {
-            return Z3RunResult {
-                status: VERIFY_STATUS_SOLVER_ERROR,
-                raw_verdict: "malformed",
-                raw_output: raw_trimmed,
-                error_msg: "solver emitted error on stderr despite sat output: " + z3_truncate_raw(stderr_s),
-                elapsed_ms: deadline.elapsed_ms(),
-                counterexample: ce
-            }
-        }
         if let Some(bad) = z3_validate_stdout_lines(stdout_s, "sat", false) {
             return Z3RunResult {
                 status: VERIFY_STATUS_SOLVER_ERROR,
@@ -649,12 +634,12 @@ pub fn z3_run_with_budgets(solver: String, smt2: String, need_model: bool,
         return sat
     }
     if verdict == "timeout" {
-        let is_rlim = z3_reason_indicates_rlimit(stdout_s) || z3_reason_indicates_rlimit(stderr_s)
+        let is_rlim = z3_reason_indicates_rlimit(stdout_s)
         return Z3RunResult {
             status: VERIFY_STATUS_TIMEOUT,
             raw_verdict: if is_rlim { "rlimit" } else { "timeout" },
             raw_output: raw_trimmed,
-            error_msg: if stderr_s != "" { trim(stderr_s) } else if is_rlim { "solver resource limit (rlimit) exceeded" } else { "solver timed out after " + fmt_i64(timeout_ms) + " ms" },
+            error_msg: if is_rlim { "solver resource limit (rlimit) exceeded" } else { "solver timed out after " + fmt_i64(timeout_ms) + " ms" },
             elapsed_ms: deadline.elapsed_ms(),
             counterexample: ce
         }
@@ -670,16 +655,6 @@ pub fn z3_run_with_budgets(solver: String, smt2: String, need_model: bool,
                 counterexample: ce
             }
         }
-        if z3_has_error_expr(stderr_s) {
-            return Z3RunResult {
-                status: VERIFY_STATUS_SOLVER_ERROR,
-                raw_verdict: "malformed",
-                raw_output: raw_trimmed,
-                error_msg: "solver emitted error on stderr despite unknown output: " + z3_truncate_raw(stderr_s),
-                elapsed_ms: deadline.elapsed_ms(),
-                counterexample: ce
-            }
-        }
         if let Some(bad) = z3_validate_stdout_lines(stdout_s, "unknown", true) {
             return Z3RunResult {
                 status: VERIFY_STATUS_SOLVER_ERROR,
@@ -690,8 +665,8 @@ pub fn z3_run_with_budgets(solver: String, smt2: String, need_model: bool,
                 counterexample: ce
             }
         }
-        if z3_reason_indicates_timeout(stdout_s) || z3_reason_indicates_timeout(stderr_s) {
-            let is_rlim = z3_reason_indicates_rlimit(stdout_s) || z3_reason_indicates_rlimit(stderr_s)
+        if z3_reason_indicates_timeout(stdout_s) {
+            let is_rlim = z3_reason_indicates_rlimit(stdout_s)
             return Z3RunResult {
                 status: VERIFY_STATUS_TIMEOUT,
                 raw_verdict: if is_rlim { "rlimit" } else { "timeout" },
@@ -702,7 +677,7 @@ pub fn z3_run_with_budgets(solver: String, smt2: String, need_model: bool,
             }
         }
         if let Ok((c2, out2, err2, to2)) = z3_exec_stdin(solver, smt2 + "\n(get-info :reason-unknown)\n", deadline) {
-            if !to2 && (c2 != 0 || z3_has_error_expr(out2) || z3_has_error_expr(err2)) {
+            if !to2 && (c2 != 0 || z3_has_error_expr(out2) || err2 != "") {
                 let edet = if trim(err2) != "" { z3_truncate_raw(err2) } else { z3_truncate_raw(out2) }
                 return Z3RunResult {
                     status: VERIFY_STATUS_SOLVER_ERROR,
@@ -740,12 +715,12 @@ pub fn z3_run_with_budgets(solver: String, smt2: String, need_model: bool,
             status: VERIFY_STATUS_UNKNOWN,
             raw_verdict: "unknown",
             raw_output: raw_trimmed,
-            error_msg: if stderr_s != "" { trim(stderr_s) } else { "solver returned unknown" },
+            error_msg: "solver returned unknown",
             elapsed_ms: deadline.elapsed_ms(),
             counterexample: ce
         }
     }
-    let detail = if stderr_s != "" { trim(stderr_s) } else if stdout_s != "" { raw_trimmed } else { "empty solver output" }
+    let detail = if stdout_s != "" { raw_trimmed } else { "empty solver output" }
     return Z3RunResult {
         status: VERIFY_STATUS_SOLVER_ERROR,
         raw_verdict: "malformed",
@@ -804,7 +779,7 @@ fn read_model(solver: String, query: String, params: DomainVec[SmtParamInfo], de
     let (code, output, errors, timed) = z3_exec_stdin(solver, smt_append_model_query(query, params), deadline)
         catch { return "unavailable" }
     if timed { return "timeout" }
-    if code != 0 || z3_has_error_expr(output) || z3_has_error_expr(errors) { return "malformed" }
+    if code != 0 || z3_has_error_expr(output) || errors != "" { return "malformed" }
     if z3_first_verdict_token(output) != "sat" { return "unavailable" }
     let mut pos: i64 = 0
     if !consume(output, mut pos, "sat") || !consume(output, mut pos, "(") { return "malformed" }
@@ -901,7 +876,7 @@ fn minimize_witness(solver: String, prefix: String, params: DomainVec[SmtParamIn
         catch { return }
     evidence.replay_ms = replay.elapsed_ms()
     if timed { evidence.replay = "timeout"; return }
-    if code != 0 || z3_has_error_expr(errors) { return }
+    if code != 0 || errors != "" { return }
     if trim(output) != "sat" {
         if trim(output) == "unsat" { evidence.replay = "model_divergence" }
         return
