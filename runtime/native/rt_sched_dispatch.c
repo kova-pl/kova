@@ -8,11 +8,6 @@
 static KEEL_THREAD_LOCAL ready_task_t* obs_task;
 KEEL_THREAD_LOCAL keel_sched_obs_worker_t* kova_sched_obs_running;
 
-ready_task_t* kova_sched_current_ready_task(void) {
-    ready_task_t* task = obs_task;
-    return task && keel_task_current_exec() == task->rec ? task : NULL;
-}
-
 /* Charge before taking locks or publishing borrowed state. The counter
  * travels with the task and is replenished on each actual dispatch. */
 void kova_sched_consume_op(void) {
@@ -90,6 +85,17 @@ static void resume_lease(suspended_lease_t saved) {
     active_lease = lease;
 }
 
+/* Both direct native yields and the operation budget enter through
+ * current_ready_task, even when help_one finds no peer. Renew before
+ * returning control to the callback. Park helpers already suspended. */
+ready_task_t* kova_sched_current_ready_task(void) {
+    ready_task_t* task = obs_task;
+    if (!task || keel_task_current_exec() != task->rec) return NULL;
+    if (active_lease && keel_monotonic_now_ns() >= active_lease->dispatch_limit_ns)
+        resume_lease(suspend_lease());
+    return task;
+}
+
 void kova_sched_cleanup_scope(keel_coro_fn_t fn, void* arg) {
     if (!active_lease || (active_lease->flags & KOVA_CREDIT_EMERGENCY)) {
         fn(arg);
@@ -162,10 +168,7 @@ static void dispatch_native(ready_sched_t* sched, keel_sched_obs_worker_t* runni
     bool finished = true;
     if (lease) kova_legacy_dispatch(rec, help_parked);
     else finished = keel_exec_dispatch(rec);
-    if (lease) {
-        uint64_t cpu = kova_credit_thread_cpu_ns();
-        kova_fair_settle(NULL, lease, keel_monotonic_now_ns(), cpu);
-    }
+    if (lease) suspend_lease();
     keel_heartbeat_leave(previous);
     if (running) atomic_store_explicit(&running->running_since_mono_ns, 0, memory_order_release);
     keel_carrier_warn_stall(now);
@@ -237,7 +240,6 @@ static bool dispatch_claim(ready_sched_t* sched, keel_sched_obs_worker_t* runnin
     if (compensation) lease.flags |= KOVA_CREDIT_COMPENSATION;
     active_lease = &lease;
     dispatch_native(sched, running, task, &lease);
-    active_lease = NULL;
     return true;
 }
 

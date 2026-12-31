@@ -363,12 +363,13 @@ static keel_spawn_err_t ready_sched_spawn_impl(kova_resource_group_t* group,
     if (!ws && !local) return KEEL_SPAWN_SHUTTING_DOWN;
     if (!lane && charge_op) kova_sched_consume_op();
     ready_sched_t* sched = ws ? &ws->ready : &local->ready;
-    keel_os_mutex_lock(&sched->admission.gate);
-    ready_task_t* task;
+    /* Lease renewal may wait for credit. Do it before admission.gate. */
     if (!group) {
         ready_task_t* parent = kova_sched_current_ready_task();
         if (parent && parent->sched == sched) group = parent->group;
     }
+    keel_os_mutex_lock(&sched->admission.gate);
+    ready_task_t* task;
     keel_spawn_err_t status = ready_sched_prepare_locked(sched, fn, arg, lane, group, &task);
     if (status == KEEL_SPAWN_OVERLOADED && !lane) ++sched->admission.overload_rejections;
     if (status == KEEL_SPAWN_OK) {

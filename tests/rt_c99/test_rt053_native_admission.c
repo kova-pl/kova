@@ -63,7 +63,7 @@ static void admission_and_reuse(void) {
     CHECK(keel_local_sched_wait_idle(local, 0));
     CHECK(keel_local_sched_stats(local).completed_total == 2);
     CHECK(g.refs == 1 && !state.live_tasks && !root_state.live_tasks);
-    CHECK(state.stats[0].cpu_actual_ns > 37 && state.next_lease_id == 4);
+    CHECK(state.stats[0].cpu_actual_ns > 37 && state.next_lease_id >= 4);
     CHECK(root_state.stats[0].cpu_actual_ns == state.stats[0].cpu_actual_ns);
     keel_local_sched_destroy(local);
     kova_credit_destroy(&g);
@@ -216,6 +216,38 @@ static void inline_cleanup(void) {
     kova_credit_destroy(&root);
 }
 
+static void cross_budget(void *arg) {
+    kova_group_shared_t *s = arg;
+    for (unsigned i = 0; i < 3; ++i) {
+        uint64_t id = s->next_lease_id;
+        uint64_t actual = s->stats[0].cpu_actual_ns;
+        uint64_t until = keel_monotonic_now_ns() + KOVA_CPU_BASE_NS;
+        while (keel_monotonic_now_ns() < until) {}
+        if (!i) keel_coro_yield();
+        else if (i == 1) CHECK(!kova_sched_help_one());
+        else kova_sched_consume_op();
+        CHECK(s->next_lease_id > id && s->stats[0].cpu_actual_ns > actual);
+        CHECK(s->active_running == 1 && s->cpu.outstanding_ns && !s->cpu.debt_ns);
+    }
+}
+
+static void cooperative_renewal(void) {
+    kova_group_shared_t state;
+    kova_resource_group_t g = policy(NULL, 1);
+    g.max_parallelism = 1;
+    g.cpu_burst_ns = KOVA_CPU_MIN_NS;
+    CHECK(kova_credit_init(&g, &state, 0));
+    keel_local_sched_t *local = keel_local_sched_create(1);
+    void *parent;
+    CHECK(local && kova_sched_prepare_group(NULL, local, &g, 0, cross_budget, &state,
+                                           &parent) == KEEL_SPAWN_OK);
+    keel_sched_commit_spawn(parent);
+    CHECK(keel_local_sched_wait_idle(local, 0));
+    CHECK(!state.cpu.outstanding_ns && !state.active_running && g.refs == 1);
+    keel_local_sched_destroy(local);
+    kova_credit_destroy(&g);
+}
+
 static void cleanup_under_zero_credit(void) {
     kova_group_shared_t root_state, state;
     kova_resource_group_t root = policy(NULL, 1), g = policy(&root, 2);
@@ -339,6 +371,7 @@ static void compensation(void) {
 }
 
 int main(void) {
+    cooperative_renewal();
     inline_cleanup();
     deferred_cleanup();
     single_slot_dependency();
