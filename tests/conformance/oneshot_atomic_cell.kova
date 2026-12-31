@@ -7,7 +7,7 @@ package tests.conformance.oneshot_atomic_cell
 import std.collections.{Vec}
 import std.sync.{Mutex, Oneshot, OneshotReceiver, OneshotSender, SyncErr, oneshot}
 import std.sync.atomic.{Ordering, SyncAtomicI64, SyncMemoryOrder}
-import std.task.{TaskMgr, TaskScope, cancel_current, scope, with_cancel_shield}
+import std.task.{TaskMgr, TaskScope, cancel_current, monotonic_now_ns, with_cancel_shield}
 import std.time.{Deadline, Duration}
 
 @unique
@@ -38,6 +38,27 @@ fn is_closed(res: Result[void, SyncErr]) -> bool {
 fn is_closed_i64(res: Result[i64, SyncErr]) -> bool {
     return match res {
         Err(SyncErr.Closed) => true,
+        _ => false,
+    }
+}
+
+fn is_canceled(res: Result[void, SyncErr]) -> bool {
+    return match res {
+        Err(SyncErr.Canceled) => true,
+        _ => false,
+    }
+}
+
+fn is_timeout(res: Result[void, SyncErr]) -> bool {
+    return match res {
+        Err(SyncErr.Timeout) => true,
+        _ => false,
+    }
+}
+
+fn is_timeout_i64(res: Result[i64, SyncErr]) -> bool {
+    return match res {
+        Err(SyncErr.Timeout) => true,
         _ => false,
     }
 }
@@ -218,11 +239,142 @@ fn receiver_cancellation() {
     }).is_ok())
     assert(s.spawn(move || {
         h.cancel()
-        drop(move tx)
     }).is_ok())
     let _ = s.join()
     s.destroy()
-    let _ = saw_canceled.load(SyncMemoryOrder.Acquire)
+    // Keep sender alive until join finishes so cancellation (not close) is guaranteed.
+    drop(move tx)
+    assert_eq(saw_canceled.load(SyncMemoryOrder.Acquire) catch { -1 }, 1)
+}
+
+@test("oneshot canceled and expired fast paths preserve cell state and ownership")
+fn canceled_and_expired_fast_paths() {
+    let mgr = TaskMgr.isolated(2, 32)
+    defer mgr.destroy()
+
+    // 1. Already-canceled send on empty legacy Oneshot leaves it EMPTY and drops payload once.
+    let drops = SyncAtomicI64.new(0)
+    let shot_empty = Oneshot[DropProbe].new()
+    defer shot_empty.destroy()
+    let send_canceled = SyncAtomicI64.new(0)
+    let s1 = TaskScope.new(mgr, Deadline.none())
+    let d1 = drops.retain()
+    let sc1 = send_canceled.retain()
+    assert(s1.spawn(move || {
+        cancel_current()
+        if is_canceled(shot_empty.send(DropProbe { id: 1, drops: d1 })) {
+            with_cancel_shield(Duration.from_ms(100), || {
+                let _ = sc1.fetch_add(1, SyncMemoryOrder.AcqRel)
+            })
+        }
+    }).is_ok())
+    assert(s1.join().is_ok())
+    s1.destroy()
+    assert_eq(send_canceled.load(SyncMemoryOrder.Acquire) catch { -1 }, 1)
+    assert_eq(drops.load(SyncMemoryOrder.Acquire) catch { -1 }, 1)
+    // Subsequent uncanceled send + recv must succeed on the same cell.
+    assert(shot_empty.send(DropProbe { id: 2, drops: drops.retain() }).is_ok())
+    match shot_empty.recv() {
+        Ok(move p) => assert_eq(p.id, 2),
+        Err(_) => assert_msg(false, "empty oneshot should accept uncanceled send"),
+    }
+    assert_eq(drops.load(SyncMemoryOrder.Acquire) catch { -1 }, 2)
+
+    // 2. Already-canceled recv on ready legacy Oneshot leaves VALUE intact for another receiver.
+    let shot_ready = Oneshot[i64].new()
+    defer shot_ready.destroy()
+    assert(shot_ready.send(42).is_ok())
+    let recv_canceled = SyncAtomicI64.new(0)
+    let s2 = TaskScope.new(mgr, Deadline.none())
+    let rc2 = recv_canceled.retain()
+    assert(s2.spawn(move || {
+        cancel_current()
+        if is_canceled_i64(shot_ready.recv()) {
+            with_cancel_shield(Duration.from_ms(100), || {
+                let _ = rc2.fetch_add(1, SyncMemoryOrder.AcqRel)
+            })
+        }
+    }).is_ok())
+    assert(s2.join().is_ok())
+    s2.destroy()
+    assert_eq(recv_canceled.load(SyncMemoryOrder.Acquire) catch { -1 }, 1)
+    match shot_ready.recv() {
+        Ok(v) => assert_eq(v, 42),
+        Err(_) => assert_msg(false, "ready oneshot value must remain unconsumed after canceled recv"),
+    }
+
+    // 3. Expired shield deadline blocks fast-path send and recv with Timeout, preserving state.
+    let shot_dl = Oneshot[i64].new()
+    defer shot_dl.destroy()
+    let send_to = SyncAtomicI64.new(0)
+    let recv_to = SyncAtomicI64.new(0)
+    let s3 = TaskScope.new(mgr, Deadline.none())
+    let sto = send_to.retain()
+    let rto = recv_to.retain()
+    assert(s3.spawn(move || {
+        with_cancel_shield(Duration.from_ns(1), || {
+            let start = monotonic_now_ns()
+            while monotonic_now_ns() <= start {}
+            if is_timeout(shot_dl.send(99)) {
+                let _ = sto.fetch_add(1, SyncMemoryOrder.AcqRel)
+            }
+        })
+        assert(shot_dl.send(77).is_ok())
+        with_cancel_shield(Duration.from_ns(1), || {
+            let start = monotonic_now_ns()
+            while monotonic_now_ns() <= start {}
+            if is_timeout_i64(shot_dl.recv()) {
+                let _ = rto.fetch_add(1, SyncMemoryOrder.AcqRel)
+            }
+        })
+        match shot_dl.recv() {
+            Ok(v) => assert_eq(v, 77),
+            Err(_) => assert_msg(false, "value must remain unconsumed after timed-out recv"),
+        }
+    }).is_ok())
+    assert(s3.join().is_ok())
+    s3.destroy()
+    assert_eq(send_to.load(SyncMemoryOrder.Acquire) catch { -1 }, 1)
+    assert_eq(recv_to.load(SyncMemoryOrder.Acquire) catch { -1 }, 1)
+
+    // 4. Canceled OneshotSender.send closes cell so waiting OneshotReceiver gets Closed.
+    let (tx_c, rx_c) = oneshot[i64]()
+    let tx_res = SyncAtomicI64.new(0)
+    let s4 = TaskScope.new(mgr, Deadline.none())
+    let tr = tx_res.retain()
+    assert(s4.spawn(move || {
+        cancel_current()
+        if is_canceled(tx_c.send(5)) {
+            with_cancel_shield(Duration.from_ms(100), || {
+                let _ = tr.fetch_add(1, SyncMemoryOrder.AcqRel)
+            })
+        }
+    }).is_ok())
+    assert(s4.join().is_ok())
+    s4.destroy()
+    assert_eq(tx_res.load(SyncMemoryOrder.Acquire) catch { -1 }, 1)
+    assert(is_closed_i64(rx_c.recv()))
+
+    // 5. Canceled OneshotReceiver.recv on ready cell drops payload exactly once.
+    let rx_drops = SyncAtomicI64.new(0)
+    let (tx_d, rx_d) = oneshot[DropProbe]()
+    assert(tx_d.send(DropProbe { id: 9, drops: rx_drops.retain() }).is_ok())
+    let rx_res = SyncAtomicI64.new(0)
+    let s5 = TaskScope.new(mgr, Deadline.none())
+    let rr = rx_res.retain()
+    assert(s5.spawn(move || {
+        let r = match { cancel_current(); rx_d.recv() } {
+            Err(SyncErr.Canceled) => 1,
+            _ => 0,
+        }
+        with_cancel_shield(Duration.from_ms(100), || {
+            let _ = rr.fetch_add(r, SyncMemoryOrder.AcqRel)
+        })
+    }).is_ok())
+    assert(s5.join().is_ok())
+    s5.destroy()
+    assert_eq(rx_res.load(SyncMemoryOrder.Acquire) catch { -1 }, 1)
+    assert_eq(rx_drops.load(SyncMemoryOrder.Acquire) catch { -1 }, 1)
 }
 
 @test("oneshot concurrent send/recv and drop-race stress")
