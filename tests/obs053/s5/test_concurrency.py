@@ -346,6 +346,32 @@ class ConcurrentDaemon(wire.ObsdMtlsTests):
         self.close_probe(port, target, lease)
         self.close_probe(port, target, self.open_probe(port, target, "other"))
 
+    def test_s5_startup_audit_contention(self):
+        target = self.start_target(self.uds, "alpha.sock", 17)
+        audit = self.work / "startup"
+        with audit.open("wb") as log:
+            fcntl.flock(log, fcntl.LOCK_EX)
+            with ThreadPoolExecutor(1) as pool:
+                starting = pool.submit(self.start_daemon, audit)
+                time.sleep(0.15)
+                try:
+                    self.assertFalse(starting.done(), "published readiness before recovery")
+                finally:
+                    fcntl.flock(log, fcntl.LOCK_UN)
+                port = starting.result(timeout=3)
+        self.close_probe(port, target, self.open_probe(port, target, "recovered"))
+        self.assertEqual([r["status"] for r in wire.audit_records(audit.read_bytes())],
+                         ["pending", "ok", "ok"])
+
+    def test_s5_startup_audit_lock_timeout(self):
+        audit = self.work / "busy"
+        with audit.open("wb") as log:
+            fcntl.flock(log, fcntl.LOCK_EX)
+            result = wire.run(self.daemon_command(self.uds, audit, 800, 64), self.work, timeout=4)
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn(b"listening", result.stdout)
+        self.assertIn(b"audit recovery lock timed out", result.stderr)
+
     def test_s5_audit_outage(self):
         target = self.start_target(self.uds, "alpha.sock", 17)
         audit = self.work / "locked"
