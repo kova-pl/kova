@@ -2587,62 +2587,116 @@ fn qbuild_cleanup_staged_dir(stage_dir: String) -> void {
     }
 }
 
-fn qbuild_install_staged_sym(stage_dir: String, tmp_out: String, output: String) -> Result[void, String] {
+fn qbuild_publish_staged_bundle(stage_dir: String, tmp_out: String, output: String,
+                                want_sidecar: bool) -> Result[Option[QueryFileStat], String] {
+    let built_st = query_stat_file(tmp_out)
+    if !built_st.exists || built_st.size <= 0 {
+        return Err("linked output missing: " + tmp_out)
+    }
     let parent_raw = scan_path_dirname(output)
     let parent = if str_eq(parent_raw, "") { "." } else { parent_raw }
     let stage_name = scan_path_basename(stage_dir)
     let out_name = scan_path_basename(output)
     let dir_fs = OsFs.open(parent) catch {
-        return Err("cannot open output directory for symbol sidecar: " + parent)
+        return Err("cannot open output directory: " + parent)
     }
     defer dir_fs.destroy()
-    for suffix in [".kprb", ".kova_sym"] {
-        if scan_file_exists(tmp_out + suffix) {
-            dir_fs.rename(stage_name + "/" + out_name + suffix, out_name + suffix) catch {
-                return Err("failed to install " + suffix + " for " + output)
-            }
-        } else if scan_file_exists(output + suffix) && unsafe { keel_remove_file(output + suffix) } != 0 {
-            return Err("failed to remove stale " + suffix + " for " + output)
-        }
-    }
-    return Ok(void)
-}
 
-fn qbuild_install_staged_sidecar(stage_dir: String, output: String) -> Result[void, String] {
-    let parent_raw = scan_path_dirname(output)
-    let parent = if str_eq(parent_raw, "") { "." } else { parent_raw }
-    let stage_name = scan_path_basename(stage_dir)
-    let out_name = scan_path_basename(output)
-    let suffix = if host_os() == "macos" || host_os() == "darwin" { ".dSYM" } else { ".debug" }
-    let src_rel = stage_name + "/" + out_name + suffix
-    let dst_rel = out_name + suffix
-    let dir_fs = OsFs.open(parent) catch {
-        return Err("cannot open output directory for release sidecar: " + parent)
-    }
-    defer dir_fs.destroy()
-    if str_eq(suffix, ".dSYM") {
-        let backup_rel = out_name + ".dSYM.bak-" + i64_text(unsafe { keel_monotonic_now_ns() })
-        let had_existing = scan_dir_exists(output + suffix)
+    let is_macos = host_os() == "macos" || host_os() == "darwin"
+    let sidecar_suffix = if is_macos { ".dSYM" } else { ".debug" }
+    let suffixes: [4]String = ["", ".kprb", ".kova_sym", sidecar_suffix]
+    let is_dirs: [4]bool = [false, false, false, is_macos]
+    let has_staged: [4]bool = [
+        true,
+        scan_file_exists(tmp_out + ".kprb"),
+        scan_file_exists(tmp_out + ".kova_sym"),
+        if !want_sidecar { false } else if is_macos { scan_dir_exists(tmp_out + sidecar_suffix) } else { scan_file_exists(tmp_out + sidecar_suffix) },
+    ]
+    let slot_count: i64 = if want_sidecar { 4 } else { 3 }
+    let mut backed_up: [4]bool = [false; 4]
+    let mut placed: [4]bool = [false; 4]
+    let mut fail_msg = ""
+    let mut fail_at: i64 = -1
+
+    let mut i: i64 = 0
+    while i < slot_count {
+        let suf = suffixes[i]
+        let is_dir = is_dirs[i]
+        let dst_abs = output + suf
+        let dst_rel = out_name + suf
+        let src_rel = stage_name + "/" + out_name + suf
+        let bak_rel = stage_name + "/.bak-" + out_name + suf
+
+        if !is_dir && scan_dir_exists(dst_abs) {
+            fail_msg = if has_staged[i] { "failed to install " + suf + " for " + output }
+                else { "failed to remove stale " + suf + " for " + output }
+            fail_at = i
+            break
+        }
+        if is_dir && scan_file_exists(dst_abs) {
+            fail_msg = "failed to install release sidecar for " + output
+            fail_at = i
+            break
+        }
+        let had_existing = if is_dir { scan_dir_exists(dst_abs) } else { scan_file_exists(dst_abs) }
         if had_existing {
-            dir_fs.rename(dst_rel, backup_rel) catch {
-                return Err("failed to back up existing sidecar for " + output)
+            dir_fs.rename(dst_rel, bak_rel) catch {
+                fail_msg = if has_staged[i] { "failed to back up existing " + dst_abs }
+                    else { "failed to remove stale " + suf + " for " + output }
+                fail_at = i
+                break
             }
+            backed_up[i] = true
         }
-        dir_fs.rename(src_rel, dst_rel) catch {
-            if had_existing {
-                dir_fs.rename(backup_rel, dst_rel) catch {}
+        if has_staged[i] {
+            dir_fs.rename(src_rel, dst_rel) catch {
+                fail_msg = if str_eq(suf, "") { "failed to rename staged output to " + output }
+                    else if i == 3 { "failed to install release sidecar for " + output }
+                    else { "failed to install " + suf + " for " + output }
+                fail_at = i
+                break
             }
-            return Err("failed to install release sidecar for " + output)
+            placed[i] = true
+        } else if i == 3 {
+            fail_msg = "failed to install release sidecar for " + output
+            fail_at = i
+            break
         }
-        if had_existing {
-            dir_fs.remove_all(backup_rel) catch {}
+        i += 1
+    }
+
+    if !str_eq(fail_msg, "") {
+        let mut j = fail_at
+        while j >= 0 {
+            let suf = suffixes[j]
+            let dst_rel = out_name + suf
+            let src_rel = stage_name + "/" + out_name + suf
+            let bak_rel = stage_name + "/.bak-" + out_name + suf
+            if placed[j] {
+                dir_fs.rename(dst_rel, src_rel) catch {
+                    dir_fs.remove_all(dst_rel) catch {}
+                }
+            }
+            if backed_up[j] {
+                dir_fs.rename(bak_rel, dst_rel) catch {}
+            }
+            j -= 1
         }
-        return Ok(void)
+        return Err(fail_msg)
     }
-    dir_fs.rename(src_rel, dst_rel) catch {
-        return Err("failed to install release sidecar for " + output)
+
+    let installed_st = query_stat_file(output)
+    let same_file = query_stat_has_trusted_identity(built_st) &&
+        query_stat_has_trusted_identity(installed_st) &&
+        built_st.device == installed_st.device &&
+        built_st.inode == installed_st.inode &&
+        built_st.size == installed_st.size &&
+        built_st.mtime_ns == installed_st.mtime_ns &&
+        built_st.mode == installed_st.mode
+    if same_file {
+        return Ok(Some(installed_st))
     }
-    return Ok(void)
+    return Ok(None)
 }
 
 // Atomically installs `tmp_out` onto `output` and returns `Some(installed_st)` ONLY
@@ -6274,20 +6328,10 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         // sidecar/sym swaps, identity verification, and cache/manifest writes.
         let pub_lock = qbuild_output_lock_acquire(out_abs) catch lerr { return qbuild_err(lerr) }
         defer qbuild_output_lock_release(pub_lock)
-        installed_out_st = qbuild_atomic_install_output(stage_dir, tmp_out, output) catch ierr {
+        installed_out_st = qbuild_publish_staged_bundle(stage_dir, tmp_out, output, want_sidecar) catch ierr {
             return qbuild_err(ierr)
         }
         allow_cache_publish = installed_out_st.is_some()
-        // Always install sidecars, clean up the staging dir, and refresh obs index once the
-        // locked executable swap succeeds; gate only cache/manifest writes on trusted stat identity.
-        qbuild_install_staged_sym(stage_dir, tmp_out, output) catch serr {
-            return qbuild_err(serr)
-        }
-        if want_sidecar {
-            qbuild_install_staged_sidecar(stage_dir, output) catch serr {
-                return qbuild_err(serr)
-            }
-        }
         qbuild_cleanup_staged_dir(stage_dir)
         if link_kind == 1 {
             if obs_mode == "off" {
