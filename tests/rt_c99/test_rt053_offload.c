@@ -128,6 +128,55 @@ static void queued_retirement(bool timeout) {
     completion_release(&c);
 }
 
+static atomic_int timer_blocked, release_timer;
+static void block_timer(void *arg) {
+    (void)arg;
+    atomic_store(&timer_blocked, 1);
+    while (!atomic_load(&release_timer)) {}
+}
+
+static void expired_promotion(void) {
+    atomic_store(&started, 0);
+    atomic_store(&resume, 0);
+    kova_offload_limits_t limits = {1, 1, 4, 65536, UINT64_C(30000000000)};
+    keel_offload_pool_t *pool = kova_offload_pool_create_with_limits(&limits);
+    atomic_int running = 0, queued = 0, valid = 0;
+    void *a, *b, *timer, *expired, *next, *extra;
+    kova_io_completion_t c, d;
+    rt053_completion_init(&c, 1, 1, 1);
+    rt053_completion_init(&d, 1, 2, 1);
+    CHECK(pool && !arm(pool, stalled, &running, &a));
+    while (!atomic_load(&started)) {}
+    CHECK(!arm(pool, unexpected, &queued, &b));
+    CHECK(!kova_offload_submit_sized(pool, unexpected, &timer_blocked, NULL, true, 1,
+          keel_monotonic_now_ns() + 50000000, block_timer, NULL, &c, &timer));
+    while (!atomic_load(&timer_blocked)) {}
+    uint64_t deadline = keel_monotonic_now_ns() + 50000000;
+    CHECK(!kova_offload_submit_sized(pool, unexpected, NULL, NULL, true, 0, deadline,
+          NULL, NULL, &d, &expired));
+    CHECK(!arm(pool, unexpected, &valid, &next));
+    while (keel_monotonic_now_ns() < deadline) {}
+    CHECK(kova_offload_cancel_async(b));
+    int32_t status;
+    CHECK(kova_offload_poll_async(expired, &status, NULL) && status == KEEL_IO_WOULD_BLOCK);
+    // The valid follower must already occupy the one queue slot.
+    CHECK(kova_offload_arm_async(pool, (void *)(uintptr_t)unexpected, NULL, NULL, false,
+          ready, &valid, &extra) == KEEL_IO_WOULD_BLOCK && !extra);
+    CHECK(kova_offload_cancel_async(next));
+    atomic_store(&release_timer, 1);
+    kova_offload_release_async(timer);
+    kova_offload_release_async(expired);
+    kova_offload_release_async(next);
+    kova_offload_release_async(b);
+    atomic_store(&resume, 1);
+    while (!atomic_load(&running)) {}
+    kova_offload_release_async(a);
+    keel_offload_pool_destroy(pool);
+    CHECK(!atomic_load(&executed));
+    completion_release(&c);
+    completion_release(&d);
+}
+
 int main(void) {
     kova_offload_limits_t limits = {0, 1, 1, 65536, 500000000};
     CHECK(!kova_offload_pool_create_with_limits(&limits));
@@ -161,6 +210,7 @@ int main(void) {
     pool = kova_offload_pool_create_with_limits(&limits);
     CHECK(pool && arm(pool, unexpected, &queued, &extra) == KEEL_IO_LIMIT_EXCEEDED && !extra);
     keel_offload_pool_destroy(pool);
+    expired_promotion();
     queued_retirement(false);
     queued_retirement(true);
     owned(true);

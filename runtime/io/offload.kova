@@ -220,6 +220,10 @@ fn deadline_worker(address: usize) {
         let gate = (*pool).gate
         keel_os_mutex_lock(gate)
         while !(*pool).stopping || (*pool).timer_count != 0 {
+            if can_promote(pool) {
+                promote(address, pool)
+                continue
+            }
             let deadline: u64 = if (*pool).timer_count == 0 { 0 } else { due(pool, 1) }
             if deadline == 0 || deadline > keel_monotonic_now_ns() {
                 let _ = keel_os_cond_wait((*pool).notify_done, gate, deadline)
@@ -250,15 +254,34 @@ fn refund(job: *mut Job) {
     }
 }
 
+fn can_promote(pool: *mut Pool) -> bool {
+    return unsafe { (*pool).admission.head != 0 && (*pool).queue.count < (*pool).capacity }
+}
+
+// Enter and return with the gate held. Callers must commit their own job's
+// transition first. Expired heads are claimed here and delivered unlocked.
 fn promote(address: usize, pool: *mut Pool) {
     unsafe {
-        let first = (*pool).admission.head
-        if first != 0 && (*pool).queue.count < (*pool).capacity {
-            remove(at[Job](first))
+        let gate = (*pool).gate
+        let mut visits = 0
+        while visits < 32 && can_promote(pool) {
+            visits += 1
+            let first = (*pool).admission.head
+            let job = at[Job](first)
+            remove(job)
+            if expired((*job).admission_deadline_ns) {
+                let plan = finish_and_claim_notify(job, IO_WOULD_BLOCK, 0)
+                keel_os_mutex_unlock(gate)
+                deliver_notify(pool, job, plan)
+                keel_os_mutex_lock(gate)
+                continue
+            }
             put[i32](first + JOB_PHASE, QUEUED)
             push(address + POOL_QUEUE, first)
             keel_os_cond_signal((*pool).available)
         }
+        // Hand the remaining FIFO prefix to the independent deadline worker.
+        if can_promote(pool) { keel_os_cond_broadcast((*pool).notify_done) }
     }
 }
 
@@ -416,8 +439,8 @@ fn cancel_job(address: usize) {
         put[bool](address + JOB_CANCELED, true)
         if waiting(job) {
             remove(job)
-            promote(owner, pool)
             plan = finish_and_claim_notify(job, IO_CANCELED, 0)
+            promote(owner, pool)
             fire = true
         } else if (*job).phase == RUNNING && (*job).completion != 0 {
             // Inputs remain charged until the worker exits. The consumer
@@ -440,7 +463,11 @@ fn worker(address: usize) {
         let gate = (*pool).gate
         keel_os_mutex_lock(gate)
         while true {
-            while (*pool).queue.head == 0 && !(*pool).stopping {
+            while (*pool).queue.head == 0 && (!(*pool).stopping || (*pool).admission.head != 0) {
+                if can_promote(pool) {
+                    promote(address, pool)
+                    continue
+                }
                 let _ = keel_os_cond_wait((*pool).available, gate, 0)
             }
             let first = (*pool).queue.head
@@ -450,11 +477,11 @@ fn worker(address: usize) {
             if owned { hold_job(first) }
             remove(job)
             disarm(pool, job)
-            promote(address, pool)
             let mut result: i64 = 0
             let mut status = IO_WOULD_BLOCK
             if !expired((*job).admission_deadline_ns) {
                 put[i32](first + JOB_PHASE, RUNNING)
+                promote(address, pool)
                 let callback = *at[Blocking](first + JOB_CALLBACK)
                 let arg = (*job).arg
                 keel_os_mutex_unlock(gate)
@@ -466,6 +493,7 @@ fn worker(address: usize) {
             }
             let free_now = !owned && (*job).detached
             let plan = finish_and_claim_notify(job, status, result)
+            if status == IO_WOULD_BLOCK && !(*job).returned { promote(address, pool) }
             if free_now {
                 let users = at[usize](address + POOL_USERS)
                 *users = *users - 1
@@ -595,7 +623,7 @@ fn admit(pool: *mut Pool, job: *mut Job, wait_admission: bool) -> i32 {
         if deadline <= now { return IO_WOULD_BLOCK }
         let bytes = (*job).pending_bytes
         if bytes > (*pool).limits.max_pending_bytes - (*pool).pending_bytes { return IO_LIMIT_EXCEEDED }
-        let queued = (*pool).queue.count < (*pool).capacity
+        let queued = (*pool).admission.head == 0 && (*pool).queue.count < (*pool).capacity
         if !queued && (!wait_admission || (*pool).admission.count >= (*pool).limits.max_admission_waiters) {
             return IO_WOULD_BLOCK
         }
@@ -633,9 +661,9 @@ fn park_job(pool: *mut Pool, job: *mut Job) {
         if waiting(job) {
             refund(job)
             remove(job)
-            promote((*job).pool, pool)
             put[i32](address + JOB_PHASE, DONE)
             put[i32](address + JOB_STATUS, IO_WOULD_BLOCK)
+            promote((*job).pool, pool)
         } else if (*job).phase == RUNNING {
             // The worker still borrows the argument. Drain it before return.
             keel_coro_disarm_waker((*job).waker)
@@ -851,12 +879,12 @@ pub fn offload_cancel_async(job_addr: usize) -> bool {
         if waiting(job) {
             refund(job)
             remove(job)
-            promote(owner, pool)
             put[i32](job_addr + JOB_PHASE, DONE)
             put[i32](job_addr + JOB_STATUS, IO_CANCELED)
             put[i64](job_addr + JOB_RESULT, 0)
             put[usize](job_addr + JOB_NOTIFY_CB, 0)
             done = true
+            promote(owner, pool)
         }
         keel_os_mutex_unlock(gate)
         return done
@@ -882,9 +910,9 @@ fn release_async_impl(job_addr: usize) -> bool {
         if waiting(job) {
             refund(job)
             remove(job)
-            promote(owner, pool)
             put[i32](job_addr + JOB_PHASE, DONE)
             free_now = true
+            promote(owner, pool)
         } else if (*job).phase == DONE {
             free_now = true
         } else {
