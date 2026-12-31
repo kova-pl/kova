@@ -8,7 +8,7 @@
 #include "rt_lightlock.h"
 #include "rt_stackless_internal.h"
 #include "rt_execution_facts.h"
-#include "rt_resource_internal.h"
+#include "rt_run_budget.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -389,36 +389,28 @@ static void sl_withdraw_wait(keel_task_ctx_t* ctx) {
     cancel(arg);
 }
 
-static int64_t sl_iso_drop_entry(void* raw) {
-    sl_iso_step_arg_t* a = raw;
-    return a->frame->destroy_fn(a->frame, a->ctx);
+typedef struct {
+    keel_task_ctx_t* ctx;
+    kova_m23_mode_t mode;
+    const kova_m23_hooks_t* hooks;
+    kova_run_budget_t* budget;
+    bool dropping;
+    bool was_unsafe;
+} sl_drive_state_t;
+
+static void sl_drop_leave(sl_drive_state_t* state) {
+    const kova_m23_hooks_t* hooks = state->hooks;
+    state->dropping = false;
+    if (hooks && hooks->drop_leave) hooks->drop_leave(hooks->opaque);
+    if (state->budget && !state->was_unsafe) state->budget->flags &= ~KOVA_RUN_UNSAFE;
 }
 
-static int32_t sl_drop(keel_task_ctx_t* ctx, keel_coro_frame_hdr_t* f,
-                       const kova_m23_hooks_t* hooks) {
-    if (!hooks) return f->destroy_fn(f, ctx);
-    if (hooks->drop_enter) hooks->drop_enter(hooks->opaque);
-    keel_task_cold_t* cold = keel_task_ctx_cold_ro(ctx);
-    int64_t result;
-    if (cold && cold->isolation.isolation_top) {
-        /* A cleanup-stack guard would obstruct the destructor's own pops. */
-        sl_iso_step_arg_t arg = {f, ctx};
-        keel_trap_info_t trap;
-        if (!keel_rt_isolate_poll_step(sl_iso_drop_entry, &arg, sl_iso_step_decide,
-                                       NULL, &result, &trap, cold->block_on_cleanup_floor)) {
-            if (hooks->drop_leave) hooks->drop_leave(hooks->opaque);
-            keel_trap_rethrow(&trap);
-        }
-    } else {
-        result = f->destroy_fn(f, ctx);
-    }
-    if (hooks->drop_leave) hooks->drop_leave(hooks->opaque);
-    return (int32_t)result;
-}
-
-int32_t kova_sl_m23_drive(keel_task_ctx_t* ctx, kova_m23_mode_t mode,
-                          const kova_m23_hooks_t* hooks) {
-    if (!ctx) return KEEL_POLL_READY;
+static int64_t drive_frames(void* raw) {
+    sl_drive_state_t* state = raw;
+    keel_task_ctx_t* ctx = state->ctx;
+    kova_m23_mode_t mode = state->mode;
+    const kova_m23_hooks_t* hooks = state->hooks;
+    kova_run_budget_t* budget = state->budget;
     while (ctx->active_frame) {
         keel_coro_frame_hdr_t* f = ctx->active_frame;
         bool cancelling = (f->flags & KEEL_CORO_HDR_CANCELLING) != 0;
@@ -427,6 +419,11 @@ int32_t kova_sl_m23_drive(keel_task_ctx_t* ctx, kova_m23_mode_t mode,
         bool safe = !ctx->ctx_frame.shared_write_lock_depth && !ctx->park_kind &&
                     !keel_task_ctx_has_park_cancel(ctx);
         bool due = kova_sl_poll_due(ctx);
+        if (!due && budget) {
+            uint32_t caps = safe ? KOVA_CAP_YIELD : 0;
+            if (mode == KOVA_M23_RUN && resume) caps |= KOVA_CAP_CANCEL;
+            due = kova_run_budget_due(budget, 1, caps);
+        }
         if (!due && resume && hooks && hooks->before_resume)
             due = hooks->before_resume(hooks->opaque, safe && !ctx->cleanup_depth &&
                                        !ctx->draining_frames && mode == KOVA_M23_RUN);
@@ -480,7 +477,14 @@ int32_t kova_sl_m23_drive(keel_task_ctx_t* ctx, kova_m23_mode_t mode,
         keel_async_frame_hdr_t* parent_hdr = f->async_hdr.parent;
         keel_coro_frame_hdr_t* parent = frame_parent(f);
         if (f->destroy_fn) {
-            int32_t st = sl_drop(ctx, f, hooks);
+            if (budget) {
+                state->was_unsafe = (budget->flags & KOVA_RUN_UNSAFE) != 0;
+                budget->flags |= KOVA_RUN_UNSAFE;
+            }
+            if (hooks && hooks->drop_enter) hooks->drop_enter(hooks->opaque);
+            state->dropping = true;
+            int32_t st = f->destroy_fn(f, ctx);
+            sl_drop_leave(state);
             if (st == KEEL_POLL_PENDING) return st;
             if (st == KEEL_POLL_TAILCALL) continue;
         }
@@ -494,12 +498,50 @@ int32_t kova_sl_m23_drive(keel_task_ctx_t* ctx, kova_m23_mode_t mode,
     return KEEL_POLL_READY;
 }
 
-bool kova_execution_hooks(KovaDriveMeter*, kova_m23_hooks_t*);
+void kova_execution_hooks(KovaDriveMeter*, kova_m23_hooks_t*);
+kova_run_budget_t* kova_run_current(void*);
+kova_run_budget_t* kova_run_enter(kova_run_budget_t*, void*, kova_run_lease_t*, KovaExecutionMeter*);
+uint64_t kova_run_leave(kova_run_budget_t*, kova_run_budget_t*);
+
+int32_t kova_sl_m23_drive(keel_task_ctx_t* ctx, kova_m23_mode_t mode,
+                          const kova_m23_hooks_t* hooks) {
+    if (!ctx || !ctx->active_frame) return KEEL_POLL_READY;
+    void* task = ctx->sched_task_view;
+    sl_drive_state_t state = {.ctx = ctx, .mode = mode, .hooks = hooks};
+    kova_run_budget_t local;
+    kova_run_budget_t* previous = NULL;
+    if (task) {
+        state.budget = kova_run_current(task);
+        if (!state.budget) {
+            previous = kova_run_enter(&local, task, NULL, hooks ? kova_execution_meter(ctx) : NULL);
+            state.budget = &local;
+        }
+    }
+
+    /* Resume isolation handles timeouts inside the loop. This outer guard
+     * only restores stack-owned bindings on a nonlocal exit to a caller.
+     * It must not push a cleanup node above a suspended frame's guards. */
+    keel_task_cold_t* cold = keel_task_ctx_cold_ro(ctx);
+    int64_t status;
+    bool ok = true;
+    keel_trap_info_t trap;
+    if ((hooks || state.budget) && cold && cold->isolation.isolation_top) {
+        ok = keel_rt_isolate_poll_step(drive_frames, &state, sl_iso_step_decide, NULL,
+                                       &status, &trap, cold->block_on_cleanup_floor);
+    } else {
+        status = drive_frames(&state);
+    }
+    if (state.dropping) sl_drop_leave(&state);
+    if (state.budget == &local) kova_run_leave(&local, previous);
+    if (!ok) keel_trap_rethrow(&trap);
+    return (int32_t)status;
+}
 
 static int32_t sl_drive(keel_task_ctx_t* ctx, kova_m23_mode_t mode) {
     kova_m23_hooks_t hooks;
-    KovaDriveMeter drive = {.ctx = ctx};
-    return kova_sl_m23_drive(ctx, mode, kova_execution_hooks(&drive, &hooks) ? &hooks : NULL);
+    KovaDriveMeter drive = {.ctx = ctx, .meter = kova_execution_meter(ctx)};
+    if (drive.meter) kova_execution_hooks(&drive, &hooks);
+    return kova_sl_m23_drive(ctx, mode, drive.meter ? &hooks : NULL);
 }
 
 int32_t keel_sl_trampoline_run(keel_task_ctx_t* ctx) {

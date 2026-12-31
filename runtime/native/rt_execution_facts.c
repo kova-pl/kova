@@ -82,7 +82,7 @@ enum { DEFERRED_CLEANUP = 1 };
 static KEEL_THREAD_LOCAL uintptr_t bound_task;
 static KEEL_THREAD_LOCAL KovaExecutionMeter* bound_meter;
 
-static KovaExecutionMeter* current(keel_task_ctx_t* ctx) {
+KovaExecutionMeter* kova_execution_meter(keel_task_ctx_t* ctx) {
     if (!ctx || !ctx->sched_task_view) return NULL;
     uintptr_t task = (uintptr_t)ctx->sched_task_view;
     if (task == bound_task) return bound_meter;
@@ -108,7 +108,7 @@ bool kova_execution_attach(uintptr_t task, KovaExecutionMeter* meter) {
     return true;
 }
 
-static uint64_t sample(bool thread) {
+uint64_t kova_execution_clock(bool thread) {
 #if defined(__APPLE__)
     /* Darwin returns zero on failure. A zero sample at thread startup
      * is ambiguous, so conservatively invalidate that interval too. */
@@ -164,8 +164,8 @@ void kova_execution_phase(uintptr_t task, KovaExecutionPhase next) {
     }
     bool wall = waiting(m->phase) || waiting(next);
     bool thread = (m->phase && !waiting(m->phase)) || (next && !waiting(next));
-    uint64_t cpu = thread ? sample(true) : UINT64_MAX;
-    kova_meter_transition(m, next, wall ? sample(false) : UINT64_MAX, cpu);
+    uint64_t cpu = thread ? kova_execution_clock(true) : UINT64_MAX;
+    kova_meter_transition(m, next, wall ? kova_execution_clock(false) : UINT64_MAX, cpu);
     if (next == KOVA_FINISHED) {
         __atomic_store_n(metadata_link(task), 0, __ATOMIC_RELEASE);
         free(slot);
@@ -180,7 +180,7 @@ uint32_t kova_execution_pause(uintptr_t task) {
     KovaExecutionMeter* m = slot->meter;
     KovaExecutionPhase saved = m->phase;
     if (saved != KOVA_RUNNING && saved != KOVA_CLEANUP && saved != KOVA_DROP) return 0;
-    kova_meter_transition(m, KOVA_PAUSED, 0, sample(true));
+    kova_meter_transition(m, KOVA_PAUSED, 0, kova_execution_clock(true));
     if (bound_task == task) {
         bound_task = 0;
         bound_meter = NULL;
@@ -202,7 +202,7 @@ static void deferred_cleanup(uintptr_t task, bool entering) {
     KovaExecutionMeter* m = slot->meter;
     // Drop already includes cleanup. Keep its narrower interval intact.
     if (m->phase == (entering ? KOVA_RUNNING : KOVA_CLEANUP))
-        kova_meter_transition(m, entering ? KOVA_CLEANUP : KOVA_RUNNING, 0, sample(true));
+        kova_meter_transition(m, entering ? KOVA_CLEANUP : KOVA_RUNNING, 0, kova_execution_clock(true));
 }
 
 void kova_execution_park_begin(void* task) {
@@ -222,7 +222,7 @@ bool kova_execution_ready_snapshot(uintptr_t task, KovaExecutionFactsViewV1* out
 }
 
 bool kova_execution_read(KovaExecutionFactsViewV1* out) {
-    KovaExecutionMeter* m = current(keel_sl_current_ctx());
+    KovaExecutionMeter* m = kova_execution_meter(keel_sl_current_ctx());
     if (!m || !out) return false;
     *out = m->view;
     return true;
@@ -230,7 +230,7 @@ bool kova_execution_read(KovaExecutionFactsViewV1* out) {
 
 bool kova_execution_due(uint64_t cost, uint64_t epoch, uint32_t caps) {
     keel_task_ctx_t* ctx = keel_sl_current_ctx();
-    KovaExecutionMeter* m = current(ctx);
+    KovaExecutionMeter* m = kova_execution_meter(ctx);
     if (!m) return false;
     if (ctx->cleanup_depth || ctx->draining_frames || ctx->park_kind ||
         keel_task_ctx_has_park_cancel(ctx) || ctx->ctx_frame.shared_write_lock_depth)
@@ -241,7 +241,7 @@ bool kova_execution_due(uint64_t cost, uint64_t epoch, uint32_t caps) {
 static bool before_resume(void* raw, bool safe) {
     KovaDriveMeter* drive = raw;
     KovaExecutionMeter* m = drive->meter;
-    if (safe && m->quantum && !m->view.fuel) return true;
+    if (safe && m->phase == KOVA_RUNNING && m->quantum && !m->view.fuel) return true;
     if (!drive->ctx->active_frame->resume_fn) return false;
     kova_meter_checkpoint(m, 1, 0, safe ? KOVA_CAP_POLL | KOVA_CAP_YIELD : 0);
     return false;
@@ -250,19 +250,16 @@ static bool before_resume(void* raw, bool safe) {
 static void drop_enter(void* raw) {
     KovaDriveMeter* drive = raw;
     drive->saved = drive->meter->phase;
-    kova_meter_transition(drive->meter, KOVA_DROP, 0, sample(true));
+    kova_meter_transition(drive->meter, KOVA_DROP, 0, kova_execution_clock(true));
 }
 
 static void drop_leave(void* raw) {
     KovaDriveMeter* drive = raw;
-    kova_meter_transition(drive->meter, drive->saved, 0, sample(true));
+    kova_meter_transition(drive->meter, drive->saved, 0, kova_execution_clock(true));
 }
 
-bool kova_execution_hooks(KovaDriveMeter* drive, kova_m23_hooks_t* hooks) {
-    drive->meter = current(drive->ctx);
-    if (!drive->meter) return false;
+void kova_execution_hooks(KovaDriveMeter* drive, kova_m23_hooks_t* hooks) {
     *hooks = (kova_m23_hooks_t){drive, before_resume, drop_enter, drop_leave};
-    return true;
 }
 
 int32_t kova_execution_step(struct sl_task_view* task) {
