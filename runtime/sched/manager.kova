@@ -593,6 +593,16 @@ extern "C" fn kova_sl_local_step_until(sl: usize, deadline: u64, cleanup: bool) 
 extern "C" fn kova_sl_local_next_deadline(sl: usize) -> u64
 extern "C" fn kova_local_next_deadline(sched: usize) -> u64
 
+extern "C" fn kova_sl_local_submitted(sl: usize)
+
+@export("kova_vthread_local_stackless")
+fn local_stackless(handle: i64) -> usize {
+    let manager = manager_acquire(handle)
+    defer manager_release(manager)
+    if manager == 0 || manager_isolated(manager) || !manager_can_drain(manager) { return 0 }
+    return manager_stackless(manager)
+}
+
 @export("kova_vthread_next_deadline")
 fn manager_next_deadline(handle: i64) -> u64 {
     let manager = manager_acquire(handle)
@@ -717,7 +727,9 @@ fn manager_spawn_stackless(handle: i64, entry: usize, arg: usize) -> i64 {
     defer manager_admission_leave(manager)
     let sl = manager_enable_stackless(manager)
     if sl == 0 { return OVERLOADED }
-    return unsafe { keel_sl_sched_spawn(sl, entry, arg) } as i64
+    let status = unsafe { keel_sl_sched_spawn(sl, entry, arg) }
+    if status == 0 && !manager_isolated(manager) { unsafe { kova_sl_local_submitted(sl) } }
+    return status as i64
 }
 
 @export("keel_vthread_pressure_snapshot")
@@ -979,7 +991,9 @@ fn vthread_spawn_stackless_frame(handle: i64, init_fn: usize, arg: usize, out: u
     defer manager_admission_leave(manager)
     let sl = manager_enable_stackless(manager)
     if sl == 0 { return 1 }
-    return unsafe { keel_sl_sched_spawn_frame(sl, init_fn, arg, out) }
+    let status = unsafe { keel_sl_sched_spawn_frame(sl, init_fn, arg, out) }
+    if status == 0 && !manager_isolated(manager) { unsafe { kova_sl_local_submitted(sl) } }
+    return status
 }
 
 @export("kova_vthread_poll_idle")

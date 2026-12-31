@@ -11,6 +11,100 @@ static void record(void* payload) {
     now += (uintptr_t)payload;
 }
 
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    unsigned step;
+} receiver_t;
+
+static int64_t channel, slot, result;
+static atomic_bool receiving, received;
+static atomic_uint signals;
+
+static bool signal_owner(keel_reactor_t* reactor) {
+    atomic_fetch_add(&signals, 1);
+    return kova_reactor_local_signal(reactor);
+}
+
+static int32_t read_channel(keel_coro_frame_hdr_t* hdr, keel_task_ctx_t* ctx) {
+    assert(kova_tpc_current_id() == 0);
+    if (!((receiver_t*)hdr)->step++) {
+        assert(keel_sl_chan_recv_init(ctx, channel, slot, &result));
+        atomic_store(&receiving, true);
+        return KEEL_POLL_TAILCALL;
+    }
+    assert(result == KEEL_WAIT_OK && keel_vthread_slot_value(slot) == 73);
+    atomic_store(&received, true);
+    hdr->flags |= KEEL_CORO_HDR_COMPLETED;
+    return KEEL_POLL_READY;
+}
+
+static int32_t drop(keel_coro_frame_hdr_t* hdr, keel_task_ctx_t* ctx) {
+    keel_task_frame_free(ctx, hdr, hdr->async_hdr.frame_size, hdr->flags);
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* init(keel_task_ctx_t* ctx, void* arg, void* out) {
+    uint32_t flags = 0;
+    receiver_t* frame = keel_task_frame_alloc(ctx, sizeof(*frame), &flags);
+    assert(frame);
+    *frame = (receiver_t){0};
+    keel_coro_frame_link(ctx, &frame->hdr, read_channel, drop, "local.channel", sizeof(*frame), flags);
+    return &frame->hdr;
+}
+
+static void launch(void* unused) {
+    assert(!keel_vthread_spawn_stackless_frame(kova_tpc_local_manager(), init, NULL, NULL));
+}
+
+static void channel_wake(void) {
+    channel = keel_vthread_chan_create(1);
+    slot = keel_vthread_slot_create();
+    kova_tpc_group_t* g = kova_tpc_start_with_signal(1, 1, false, signal_owner);
+    assert(g && !kova_tpc_send(g, 0, launch, NULL, NULL));
+    while (!atomic_load(&receiving) || !kova_tpc_waiting(kova_tpc_endpoint(g, 0)))
+        keel_wait_spin_yield();
+    unsigned before = atomic_load(&signals);
+    assert(keel_vthread_chan_send(channel, 73) == KEEL_WAIT_OK);
+    while (!atomic_load(&received)) keel_wait_spin_yield();
+    assert(atomic_load(&signals) > before);
+    assert(kova_tpc_join(g));
+    kova_tpc_destroy(g);
+    keel_vthread_chan_destroy(channel);
+    keel_vthread_slot_destroy(slot);
+}
+
+static atomic_bool entered, unbinding, returned;
+static atomic_uint forwards;
+
+static void held_wake(void* handle) {
+    assert(handle);
+    atomic_fetch_add(&forwards, 1);
+    atomic_store(&entered, true);
+    while (!atomic_load(&unbinding)) keel_wait_spin_yield();
+    atomic_store(&returned, true);
+}
+
+static void notify(void* handle) {
+    kova_sl_local_submitted(handle);
+}
+
+static void endpoint_lifetime(void) {
+    keel_sl_sched_t* sl = keel_sl_sched_create_local(1);
+    assert(sl && kova_sl_local_next_deadline(sl) == UINT64_MAX);
+    assert(kova_sl_local_bind_wake(sl, held_wake, sl));
+    assert(!kova_sl_local_bind_wake(sl, held_wake, sl));
+    keel_os_thread_t producer;
+    assert(keel_os_thread_start(&producer, notify, sl));
+    while (!atomic_load(&entered)) keel_wait_spin_yield();
+    atomic_store(&unbinding, true);
+    kova_sl_local_unbind_wake(sl);
+    assert(atomic_load(&returned));
+    keel_os_thread_join(producer);
+    notify(sl);
+    assert(atomic_load(&forwards) == 1);
+    keel_sl_sched_destroy(sl);
+}
+
 int main(void) {
     int64_t manager = keel_vthread_local_create(4);
     assert(manager && kova_vthread_next_deadline(manager) == UINT64_MAX);
@@ -45,5 +139,7 @@ int main(void) {
     assert(calls == 70);
     kova_tpc_release_endpoint(shard);
     keel_local_sched_destroy(owner);
+    endpoint_lifetime();
+    channel_wake();
     puts("manager deadline, legacy pump and bounded mail turns passed");
 }

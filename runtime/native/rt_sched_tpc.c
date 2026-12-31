@@ -23,11 +23,19 @@ typedef struct {
     message_t message;
 } slot_t;
 
-struct keel_sched_tpc {
+typedef struct {
     slot_t* slots;
     uint32_t capacity;
-    _Atomic uint64_t head, tail, publishers;
-    atomic_bool waiting;
+    _Atomic uint64_t head, tail;
+} ring_t;
+
+struct keel_sched_tpc {
+    ring_t lanes[KOVA_TPC_LANES];
+    uint32_t capacity, rotation;
+    _Atomic uint32_t ordinary;
+    _Atomic uint64_t publishers, epoch;
+    atomic_bool waiting, signal_failed;
+    void* bound;
     keel_local_sched_t* local;
     bool poll_failed, was_owner_only;
     int64_t manager;
@@ -86,14 +94,26 @@ keel_sched_tpc_t* kova_tpc_endpoint(kova_tpc_group_t* g, uint32_t id) {
 }
 
 static bool mailbox_init(keel_sched_tpc_t* s, uint32_t capacity) {
-    s->slots = calloc(capacity, sizeof(slot_t));
-    if (!s->slots) return false;
+    // One allocation, independent ticket sequences. Control and completion
+    // each have an urgent turn in reserve even at ordinary saturation.
+    size_t count = 32 + 2 * (size_t)capacity;
+    slot_t* slots = calloc(count, sizeof(*slots));
+    if (!slots) return false;
+    for (size_t i = 0; i < count; ++i) atomic_init(&slots[i].ready, false);
+    for (unsigned i = 0; i < KOVA_TPC_LANES; ++i) {
+        ring_t* ring = &s->lanes[i];
+        ring->capacity = i < KOVA_TPC_NORMAL ? 16 : capacity;
+        ring->slots = slots;
+        slots += ring->capacity;
+        atomic_init(&ring->head, 0);
+        atomic_init(&ring->tail, 0);
+    }
     s->capacity = capacity;
-    atomic_init(&s->head, 0);
-    atomic_init(&s->tail, 0);
+    atomic_init(&s->ordinary, 0);
+    atomic_init(&s->epoch, 0);
     atomic_init(&s->publishers, 0);
     atomic_init(&s->waiting, false);
-    for (uint32_t i = 0; i < capacity; ++i) atomic_init(&s->slots[i].ready, false);
+    atomic_init(&s->signal_failed, false);
     return true;
 }
 
@@ -103,13 +123,34 @@ bool kova_tpc_waiting(keel_sched_tpc_t* s) {
 
 static void wake_owner(keel_sched_tpc_t* s) {
     kova_tpc_signal_fn signal = s->group ? s->group->signal : kova_reactor_local_signal;
-    if (!signal(s->reactor)) atomic_store(&s->waiting, true);
+    bool ok = signal(s->reactor);
+    atomic_store(&s->signal_failed, !ok);
+    if (!ok) atomic_store(&s->waiting, true);
+}
+
+static void published(void* owner) {
+    keel_sched_tpc_t* s = owner;
+    atomic_fetch_add_explicit(&s->epoch, 1, memory_order_seq_cst);
+    if (atomic_exchange_explicit(&s->waiting, false, memory_order_seq_cst)) wake_owner(s);
+}
+
+#ifdef KOVA_RT_TEST_HOOKS
+static KEEL_THREAD_LOCAL void (*reserved)(uint32_t);
+void kova_tpc_on_reserve(void (*hook)(uint32_t)) { reserved = hook; }
+#endif
+
+static bool admit_ordinary(keel_sched_tpc_t* s) {
+    uint32_t n = atomic_load(&s->ordinary);
+    do {
+        if (n >= s->capacity) return false;
+    } while (!atomic_compare_exchange_weak(&s->ordinary, &n, n + 1));
+    return true;
 }
 
 // The high bit seals admission. Lower bits pin the reactor through the
 // final control wake, including a producer preempted after reserving a slot.
-static int32_t publish(keel_sched_tpc_t* s, message_t message) {
-    if (!s || !message.run) return KOVA_TPC_INVALID;
+static int32_t publish(keel_sched_tpc_t* s, uint32_t lane, message_t message) {
+    if (!s || !message.run || lane >= KOVA_TPC_LANES) return KOVA_TPC_INVALID;
     uint64_t refs = atomic_load(&s->publishers);
     do {
         if (refs & CLOSED_BIT) return KOVA_TPC_CLOSED;
@@ -117,41 +158,56 @@ static int32_t publish(keel_sched_tpc_t* s, message_t message) {
 
     int32_t status = KOVA_TPC_CLOSED;
     if (!s->group || !atomic_load(&s->group->stopping)) {
-        uint64_t ticket = atomic_load(&s->tail);
+        ring_t* ring = &s->lanes[lane];
+        bool ordinary = lane >= KOVA_TPC_NORMAL;
         status = KOVA_TPC_FULL;
-        for (;;) {
-            uint64_t head = atomic_load(&s->head);
-            if (ticket - head >= s->capacity) {
-                if (ticket == atomic_load(&s->tail)) break;
-                ticket = atomic_load(&s->tail);
-                continue;
+        if (!ordinary || admit_ordinary(s)) {
+            uint64_t ticket = atomic_load(&ring->tail);
+            for (;;) {
+                uint64_t head = atomic_load(&ring->head);
+                if (ticket - head >= ring->capacity) {
+                    if (ticket == atomic_load(&ring->tail)) break;
+                    ticket = atomic_load(&ring->tail);
+                    continue;
+                }
+                if (!atomic_compare_exchange_weak(&ring->tail, &ticket, ticket + 1)) continue;
+#ifdef KOVA_RT_TEST_HOOKS
+                if (reserved) reserved(lane);
+#endif
+                slot_t* slot = &ring->slots[ticket % ring->capacity];
+                slot->message = message;
+                atomic_store_explicit(&slot->ready, true, memory_order_release);
+                published(s);
+                status = KOVA_TPC_ACCEPTED;
+                break;
             }
-            if (!atomic_compare_exchange_weak(&s->tail, &ticket, ticket + 1)) continue;
-            slot_t* slot = &s->slots[ticket % s->capacity];
-            slot->message = message;
-            // Pair with register-then-recheck in drive. Only the first
-            // publication since registration needs to enter the kernel.
-            atomic_store(&slot->ready, true);
-            if (atomic_exchange(&s->waiting, false)) wake_owner(s);
-            status = KOVA_TPC_ACCEPTED;
-            break;
+            if (ordinary && status != KOVA_TPC_ACCEPTED) atomic_fetch_sub(&s->ordinary, 1);
         }
     }
     atomic_fetch_sub(&s->publishers, 1);
     return status;
 }
 
+int32_t kova_tpc_send_lane(kova_tpc_group_t* g, uint32_t id, uint32_t lane,
+                           keel_coro_fn_t run, keel_coro_fn_t discard, void* payload) {
+    return publish(kova_tpc_endpoint(g, id), lane, (message_t){run, discard, payload});
+}
+
 int32_t kova_tpc_send(kova_tpc_group_t* g, uint32_t id, keel_coro_fn_t run,
                       keel_coro_fn_t discard, void* payload) {
-    return publish(kova_tpc_endpoint(g, id), (message_t){run, discard, payload});
+    return kova_tpc_send_lane(g, id, KOVA_TPC_NORMAL, run, discard, payload);
 }
 
 bool kova_sched_shard_submit(keel_sched_tpc_t* s, keel_coro_fn_t entry, void* arg) {
-    return publish(s, (message_t){entry, NULL, arg}) == KOVA_TPC_ACCEPTED;
+    return publish(s, KOVA_TPC_NORMAL, (message_t){entry, NULL, arg}) == KOVA_TPC_ACCEPTED;
 }
 
 static bool pending(keel_sched_tpc_t* s) {
-    return atomic_load(&s->slots[atomic_load(&s->head) % s->capacity].ready);
+    for (unsigned i = 0; i < KOVA_TPC_LANES; ++i) {
+        ring_t* ring = &s->lanes[i];
+        if (atomic_load(&ring->slots[atomic_load(&ring->head) % ring->capacity].ready)) return true;
+    }
+    return false;
 }
 
 #ifdef KOVA_RT_TEST_HOOKS
@@ -171,24 +227,47 @@ static uint64_t phase_end(uint64_t budget) {
     return UINT64_MAX - now < budget ? UINT64_MAX : now + budget;
 }
 
-static void receive(keel_sched_tpc_t* s) {
-    uint64_t end = phase_end(20000);
-    for (unsigned n = 0; n < 32 && turn_now() < end; ++n) {
-        uint64_t head = atomic_load(&s->head);
-        slot_t* slot = &s->slots[head % s->capacity];
-        if (!atomic_load(&slot->ready)) break;
+static void receive(keel_sched_tpc_t* s, bool urgent) {
+    static const uint8_t order[] = {KOVA_TPC_CONTROL, KOVA_TPC_COMPLETION, KOVA_TPC_NORMAL,
+                                    KOVA_TPC_COMPLETION, KOVA_TPC_NORMAL, KOVA_TPC_BACKGROUND};
+    unsigned width = urgent ? 2 : sizeof(order);
+    unsigned cursor = s->rotation % width;
+    unsigned limit = urgent ? 16 : 32;
+    uint64_t end = phase_end(urgent ? 10000 : 20000);
+    unsigned missed = 0;
+    while (limit && missed < width && turn_now() < end) {
+        unsigned lane = order[cursor];
+        cursor = (cursor + 1) % width;
+        ring_t* ring = &s->lanes[lane];
+        uint64_t head = atomic_load(&ring->head);
+        slot_t* slot = &ring->slots[head % ring->capacity];
+        if (!atomic_load_explicit(&slot->ready, memory_order_acquire)) {
+            ++missed;
+            continue;
+        }
+        if (turn_now() >= end) break;
+        missed = 0;
+        --limit;
         message_t m = slot->message;
         atomic_store(&slot->ready, false);
-        atomic_store(&s->head, head + 1);
+        atomic_store(&ring->head, head + 1);
+        if (lane >= KOVA_TPC_NORMAL) atomic_fetch_sub(&s->ordinary, 1);
         bool cancel = m.discard && s->group && atomic_load(&s->group->cancel);
         (cancel ? m.discard : m.run)(m.payload);
         if (turn_now() >= end) break;
     }
+    if (!urgent) s->rotation = (s->rotation + 1) % width;
 }
 
 static int64_t pump(keel_sched_tpc_t* s) {
+    if (!s->local) {
+        if (!s->bound) {
+            void* sl = kova_vthread_local_stackless(s->manager);
+            if (sl && kova_sl_local_bind_wake(sl, published, s)) s->bound = sl;
+        }
+        return kova_tpc_pump(s->manager, phase_end(25000), s->bound != NULL);
+    }
     uint64_t end = phase_end(25000);
-    if (!s->local) return kova_tpc_pump(s->manager, end, false);
     unsigned n = 0;
     for (; n < 32 && turn_now() < end; ++n) {
         int32_t step = kova_local_sched_step(s->local);
@@ -230,7 +309,8 @@ bool kova_tpc_io_step(void) {
 int32_t kova_sched_shard_drive(keel_sched_tpc_t* s, uint64_t deadline_ns) {
     if (!s || current != s || s->driving || s->in_wait || (s->local && s->local->draining)) return -1;
     s->driving = true;
-    receive(s);
+    receive(s, true);
+    receive(s, false);
     int64_t delay = pump(s);
     if (delay == -2) { s->driving = false; return -1; }
     uint64_t ns = delay < 0 ? IDLE_POLL_NS : (uint64_t)delay;
@@ -239,7 +319,8 @@ int32_t kova_sched_shard_drive(keel_sched_tpc_t* s, uint64_t deadline_ns) {
         if (cleaned < 0) { s->driving = false; return -1; }
         if (cleaned) ns = 0;
     }
-    if (ns) atomic_store(&s->waiting, true);
+    uint64_t epoch = atomic_load_explicit(&s->epoch, memory_order_acquire);
+    if (ns) atomic_store_explicit(&s->waiting, true, memory_order_seq_cst);
     uint64_t refs = atomic_load(&s->publishers);
     bool mail = pending(s);
     uint64_t next = s->local ? kova_local_next_deadline(s->local)
@@ -247,6 +328,8 @@ int32_t kova_sched_shard_drive(keel_sched_tpc_t* s, uint64_t deadline_ns) {
     if (deadline_ns && deadline_ns < next) next = deadline_ns;
     uint64_t left = kova_precise_delay(turn_now(), next, mail);
     if (left < ns) ns = left;
+    if (epoch != atomic_load_explicit(&s->epoch, memory_order_seq_cst)) ns = 0;
+    if (atomic_load(&s->signal_failed) && delay >= 0 && ns > 100000) ns = 100000;
     bool done = refs == CLOSED_BIT && !mail && delay == -1;
     if (mail || (refs & CLOSED_BIT && refs != CLOSED_BIT)) ns = 0;
     if (!done && !s->poll_failed && !kova_reactor_local_turn(s->reactor, ns)) {
@@ -267,7 +350,7 @@ keel_sched_tpc_t* kova_sched_shard_create(keel_local_sched_t* owner, uint32_t id
     keel_sched_tpc_t* s = calloc(1, sizeof(*s));
     if (!s) return NULL;
     if (!mailbox_init(s, 256) || !(s->reactor = kova_reactor_local_create())) {
-        free(s->slots);
+        free(s->lanes[0].slots);
         free(s);
         return NULL;
     }
@@ -303,7 +386,7 @@ void kova_sched_shard_close(keel_sched_tpc_t* s) {
 
 void kova_tpc_release_endpoint(keel_sched_tpc_t* s) {
     if (s && !s->group && atomic_load(&s->publishers) == CLOSED_BIT && current != s) {
-        free(s->slots);
+        free(s->lanes[0].slots);
         free(s);
     }
 }
@@ -327,6 +410,7 @@ static void carrier(void* arg) {
 
     if (s->manager) {
         while (kova_sched_shard_drive(s, 0) > 0) {}
+        if (s->bound) kova_sl_local_unbind_wake(s->bound);
         keel_vthread_destroy(s->manager);
     }
     // Always seal admission and drain active publishers (even on error exit)
@@ -382,7 +466,7 @@ bool kova_tpc_join(kova_tpc_group_t* g) {
 
 void kova_tpc_destroy(kova_tpc_group_t* g) {
     if (!join_carriers(g)) return;
-    for (uint32_t i = 0; i < g->count && g->shards[i].slots; ++i) free(g->shards[i].slots);
+    for (uint32_t i = 0; i < g->count && g->shards[i].lanes[0].slots; ++i) free(g->shards[i].lanes[0].slots);
     keel_os_cond_destroy(&g->changed);
     keel_os_mutex_destroy(&g->gate);
     free(g);
