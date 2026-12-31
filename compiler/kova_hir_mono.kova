@@ -20,6 +20,50 @@ import stage1.abi_flags.{
 }
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
+import stage1.diagnostics.origin.{
+    diagnostic_origin_chain_from_json,
+    diagnostic_origin_chain_json,
+    diagnostic_origin_chain_new,
+    diagnostic_origin_chain_push,
+    diagnostic_origin_frame,
+}
+
+fn mono_origin_attr_key(fn_id: u32) -> String {
+    return "$diag_origin$" + hir_fmt_u32(fn_id)
+}
+
+fn mono_instantiation_origin_json(hir: TypedHir, gen_fid: DefId, orig_f: HirFunc,
+    targs: DomainVec[u32], call_span: AstSpan, caller_fid: DefId) -> String {
+    let base = if caller_fid != HIR_NONE {
+        hir.attributes.get(mono_origin_attr_key(caller_fid)) ?? ""
+    } else { "" }
+    let mut provider = if orig_f.is_imported {
+        hir.generic_providers.get(hir_i64(gen_fid)) ?? ""
+    } else {
+        hir.module.pkg_name
+    }
+    if provider == "" {
+        provider = hir.attributes.get("$fn_pkg$" + hir_fmt_i64(hir_i64(gen_fid))) ?? ""
+    }
+    if provider == "" || str_eq(provider, hir.module.pkg_name) { return base }
+    let mut chain = if base != "" {
+        diagnostic_origin_chain_from_json(base) catch { diagnostic_origin_chain_new() }
+    } else {
+        diagnostic_origin_chain_new()
+    }
+    let args = DomainVec[String].with_capacity(targs.len())
+    let mut arg_index: i64 = 0
+    while arg_index < targs.len() {
+        args.push(hir.pool.canonical_type_key(targs.index_get(arg_index)))
+        arg_index += 1
+    }
+    let frame_span = if call_span.line > 0 { call_span } else { orig_f.span }
+    let frame = diagnostic_origin_frame(provider, hir.pool.sym_text(orig_f.name_sym), frame_span, args)
+    let _kept = diagnostic_origin_chain_push(chain, frame)
+    let encoded = diagnostic_origin_chain_json(chain)
+    chain.destroy()
+    return encoded
+}
 
 // ── Expression-Position Type Argument Helpers (Used by Check & Mono) ──────────
 
@@ -2693,6 +2737,12 @@ fn hir_mono_with_checker_from(hir: TypedHir, upstream_hirs: DomainVec[TypedHir],
             targs.push(hir.extra_u32.index_get(tstart + ti))
             ti += 1
         }
+        let instantiation_span = if call_eid != HIR_NONE && hir_i64(call_eid) < hir.exprs.len() {
+            hir.exprs.index_get(hir_i64(call_eid)).span
+        } else { orig_f.span }
+        let origin_json = mono_instantiation_origin_json(hir, gen_fid, orig_f, targs,
+            instantiation_span, caller_fid)
+        let origin_diag_start = hir.diags.items.len()
         let has_eff = orig_f.effects_of_param_mask != 0
         let missing_body = orig_f.body_id == HIR_NONE || hir_i64(orig_f.body_id) >= hir.bodies.len()
         let mut upstream_no_body = false
@@ -2710,6 +2760,7 @@ fn hir_mono_with_checker_from(hir: TypedHir, upstream_hirs: DomainVec[TypedHir],
         // Leave the call and its effects_of mask intact for effect checking.
         if missing_body && orig_f.is_imported && has_eff && tlen == 0 && !orig_f.is_generic &&
            hir.attributes.contains("$published_effects$" + hir.pool.sym_text(orig_f.link_sym)) {
+            hir.diags.attach_origin_range(origin_diag_start, origin_json, orig_f.span)
             targs.destroy()
             continue
         }
@@ -2719,6 +2770,7 @@ fn hir_mono_with_checker_from(hir: TypedHir, upstream_hirs: DomainVec[TypedHir],
             // while preserving E0202 + call-site poisoning for explicit call sites (`call_eid != HIR_NONE`).
             if call_eid == HIR_NONE && orig_f.is_imported && orig_f.is_method &&
                str_eq(hir.pool.sym_text(orig_f.name_sym), "drop") {
+                hir.diags.attach_origin_range(origin_diag_start, origin_json, orig_f.span)
                 targs.destroy()
                 continue
             }
@@ -2737,6 +2789,7 @@ fn hir_mono_with_checker_from(hir: TypedHir, upstream_hirs: DomainVec[TypedHir],
             hir.diags.error("E0202", err_span,
                 "cannot monomorphize generic function `" + hir.pool.sym_text(orig_f.name_sym) + "`: missing function body for " + hir.pool.sym_text(orig_f.link_sym))
             mono_poison_call_expr(hir, call_eid)
+            hir.diags.attach_origin_range(origin_diag_start, origin_json, orig_f.span)
             targs.destroy()
             continue
         }
@@ -3137,6 +3190,13 @@ fn hir_mono_with_checker_from(hir: TypedHir, upstream_hirs: DomainVec[TypedHir],
             sync_cb_locals.destroy()
             susp_cb_locals.destroy()
         }
+        if spec_fid != HIR_NONE && origin_json != "" {
+            let origin_key = mono_origin_attr_key(spec_fid)
+            if !hir.attributes.contains(origin_key) {
+                let _old = hir.attributes.insert(origin_key, origin_json)
+            }
+        }
+        hir.diags.attach_origin_range(origin_diag_start, origin_json, orig_f.span)
         targs.destroy()
 
         // Rewrite call site to target the concrete specialized function & record caller -> spec_fid edge!

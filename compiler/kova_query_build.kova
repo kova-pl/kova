@@ -7,6 +7,11 @@
 package kova_stage1
 
 import stage1.pgo.kpgo_codec.{kpgo_index, KpgoCounts, KpgoIndex}
+import stage1.diagnostics.origin.{
+    diagnostic_origin_chain_from_json,
+    diagnostic_origin_chain_json_with_files,
+    diagnostic_origin_chain_primary_span,
+}
 import stage1.diagnostics.repair.{diagnostic_recipe_hint}
 import stage1.pgo.kpgo_ir.{kpgo_instrument, kpgo_annotate}
 import direct_backend.{
@@ -4434,6 +4439,33 @@ fn qbuild_loan_site(kind: String, file: String, span: AstSpan) -> String {
         ",\"col\":" + fmt_u64(builtin.to[u64](span.col)) + "}"
 }
 
+fn qbuild_origin_primary_span(origin_json: String) -> Option[AstSpan] {
+    if origin_json == "" { return None }
+    match diagnostic_origin_chain_from_json(origin_json) {
+        Ok(chain) => {
+            let span = diagnostic_origin_chain_primary_span(chain)
+            chain.destroy()
+            return span
+        },
+        Err(_) => { return None },
+    }
+}
+
+fn qbuild_origin_json(db: QueryDb, d: HirDiag) -> String {
+    if d.origin == "" { return "" }
+    let chain = diagnostic_origin_chain_from_json(d.origin) catch { return "" }
+    let files = DomainVec[String].with_capacity(db.files.len())
+    let mut i: i64 = 0
+    while i < db.files.len() {
+        files.push(db.files.index_get(i).path)
+        i += 1
+    }
+    let encoded = diagnostic_origin_chain_json_with_files(chain, files)
+    files.destroy()
+    chain.destroy()
+    return ",\"origin_chain\":" + encoded
+}
+
 fn qbuild_boundary_json(db: QueryDb, hir: TypedHir, d: HirDiag) -> String {
     if d.reason == "" { return "" }
     let mut out = ",\"reason\":" + bmeta_quote(d.reason) + ",\"operation\":" + bmeta_quote(d.operation)
@@ -4480,10 +4512,15 @@ fn qbuild_check_json(db: QueryDb, rep: DagExecReport, import_diags: DomainVec[Qb
             let d = he.hir.diags.items.index_get(j)
             let severity = if d.severity == HIR_DIAG_ERROR { "error" } else { "warning" }
             if d.severity == HIR_DIAG_ERROR { emitted_errors += 1 }
-            let eff_span = if hir_is_synthetic_span(d.span) {
+            let mut eff_span = if hir_is_synthetic_span(d.span) {
                 he.hir.resolve_synthetic_origin(d.span) ?? { d.span }
             } else {
                 d.span
+            }
+            if d.origin != "" && (eff_span.line == 0 || hir_is_synthetic_span(eff_span)) {
+                if let Some(origin_span) = qbuild_origin_primary_span(d.origin) {
+                    eff_span = origin_span
+                }
             }
             let dfid = builtin.to[i64](eff_span.file_id)
             let mut dfile = ""
@@ -4519,6 +4556,7 @@ fn qbuild_check_json(db: QueryDb, rep: DagExecReport, import_diags: DomainVec[Qb
                 ",\"end_line\":" + i64_text(dline) + ",\"end_col\":" + i64_text(dcol) +
                 ",\"package\":" + bmeta_quote(db.pkgs.index_get(pid).pkg_name) +
                 ",\"message\":" + bmeta_quote(d.msg) + related + qbuild_boundary_json(db, he.hir, d) +
+                qbuild_origin_json(db, d) +
                 (if dhint != "" { ",\"hint\":" + bmeta_quote(dhint) } else { "" }) + "}")
         }
     }

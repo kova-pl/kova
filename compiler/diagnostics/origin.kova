@@ -119,6 +119,11 @@ pub fn diagnostic_origin_chain_is_truncated(chain: DiagnosticOriginChain) -> boo
     return chain.truncated > 0
 }
 
+pub fn diagnostic_origin_chain_primary_span(chain: DiagnosticOriginChain) -> Option[AstSpan] {
+    if chain.frames.len() == 0 { return None }
+    return Some(chain.frames.index_get(chain.frames.len() - 1).span)
+}
+
 fn poc_span_line(span: AstSpan) -> i64 {
     if span.line == 0 { return 1 }
     return builtin.to[i64](span.line)
@@ -153,6 +158,10 @@ fn poc_frame_file(frame: InstantiationFrame, file_paths: DomainVec[String]) -> S
         if path != "" { return path }
     }
     return "<file:" + fmt_i64(file_id) + ">"
+}
+
+pub fn diagnostic_origin_frame_file(frame: InstantiationFrame, file_paths: DomainVec[String]) -> String {
+    return poc_frame_file(frame, file_paths)
 }
 
 pub fn diagnostic_origin_frame_render(frame: InstantiationFrame) -> String {
@@ -221,10 +230,7 @@ fn poc_push_span_json(mut json: JsonBuilder, span: AstSpan) -> void {
     json.end_object()
 }
 
-pub fn diagnostic_origin_frame_json(frame: InstantiationFrame) -> String {
-    let mut json = JsonBuilder.create()
-    defer json.close()
-    json.begin_object()
+fn poc_push_frame_fields(mut json: JsonBuilder, frame: InstantiationFrame, file_path: String) -> void {
     json.field_str("package_id", frame.package_id)
     json.field_str("symbol_name", frame.symbol_name)
     poc_push_span_json(mut json, frame.span)
@@ -235,7 +241,14 @@ pub fn diagnostic_origin_frame_json(frame: InstantiationFrame) -> String {
         index += 1
     }
     json.end_array()
-    json.field_str("file_path", frame.file_path)
+    json.field_str("file_path", file_path)
+}
+
+pub fn diagnostic_origin_frame_json(frame: InstantiationFrame) -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    poc_push_frame_fields(mut json, frame, frame.file_path)
     json.end_object()
     return json.finish()
 }
@@ -252,17 +265,28 @@ pub fn diagnostic_origin_chain_json(chain: DiagnosticOriginChain) -> String {
     while index < chain.frames.len() {
         let frame = chain.frames.index_get(index)
         json.begin_object()
-        json.field_str("package_id", frame.package_id)
-        json.field_str("symbol_name", frame.symbol_name)
-        poc_push_span_json(mut json, frame.span)
-        json.begin_field_array("generic_args")
-        let mut arg_index: i64 = 0
-        while arg_index < frame.generic_args.len() {
-            json.elem_str(frame.generic_args.index_get(arg_index))
-            arg_index += 1
-        }
-        json.end_array()
-        json.field_str("file_path", frame.file_path)
+        poc_push_frame_fields(mut json, frame, frame.file_path)
+        json.end_object()
+        index += 1
+    }
+    json.end_array()
+    json.end_object()
+    return json.finish()
+}
+
+pub fn diagnostic_origin_chain_json_with_files(chain: DiagnosticOriginChain, file_paths: DomainVec[String]) -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_str("schema", DIAGNOSTIC_ORIGIN_SCHEMA)
+    json.field_i64("max_depth", chain.max_depth)
+    json.field_i64("truncated_frames", chain.truncated)
+    json.begin_field_array("frames")
+    let mut index: i64 = 0
+    while index < chain.frames.len() {
+        let frame = chain.frames.index_get(index)
+        json.begin_object()
+        poc_push_frame_fields(mut json, frame, poc_frame_file(frame, file_paths))
         json.end_object()
         index += 1
     }
