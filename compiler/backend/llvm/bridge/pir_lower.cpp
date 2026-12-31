@@ -19,6 +19,7 @@
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/Metadata.h>
+#include <llvm/IR/ProfileSummary.h>
 #include <llvm/Support/Alignment.h>
 
 #include <algorithm>
@@ -37,40 +38,6 @@ namespace kova::pir {
 
 using namespace kova::cbpir;
 
-// Consume the private annotations from the K1 anchor pass before verification.
-void apply_kpgo(llvm::Module& module) {
-    llvm::MDBuilder md(module.getContext());
-    auto word = [](llvm::MDNode* node, unsigned i) -> uint32_t {
-        auto* n = llvm::mdconst::dyn_extract_or_null<llvm::ConstantInt>(node->getOperand(i));
-        return n && n->getBitWidth() == 32 ? n->getZExtValue() : 0;
-    };
-    for (auto& fn : module) {
-        if (auto* hint = fn.getMetadata("kova.pgo")) {
-            auto flag = hint->getNumOperands() == 1 ? word(hint, 0) : 0;
-            fn.setMetadata("kova.pgo", nullptr);
-            if (flag == CBPIR_FN_HOT && !fn.hasFnAttribute(llvm::Attribute::Cold))
-                fn.addFnAttr(llvm::Attribute::Hot);
-            if (flag == CBPIR_FN_COLD && !fn.hasFnAttribute(llvm::Attribute::Hot))
-                fn.addFnAttr(llvm::Attribute::Cold);
-        }
-        for (auto& block : fn) {
-            auto* br = llvm::dyn_cast_or_null<llvm::BranchInst>(block.getTerminator());
-            if (!br || !br->isConditional()) continue;
-            auto* hint = br->getMetadata("kova.pgo");
-            if (!hint || hint->getNumOperands() != 2) continue;
-            auto yes = word(hint, 0), no = word(hint, 1);
-            br->setMetadata("kova.pgo", nullptr);
-            if (yes || no) br->setMetadata(llvm::LLVMContext::MD_prof, md.createBranchWeights(yes, no));
-        }
-    }
-    // Stable within each tier, including the single-CGU and IR dump paths.
-    auto tier = [](const llvm::Function& fn) {
-        if (fn.hasFnAttribute(llvm::Attribute::Hot)) return 0;
-        return fn.hasFnAttribute(llvm::Attribute::Cold) ? 2 : 1;
-    };
-    module.getFunctionList().sort([&](const auto& a, const auto& b) { return tier(a) < tier(b); });
-}
-
 // Shard records are length-prefixed. Copy once to aligned storage, then
 // borrow row slices only during this lowering.
 bool PirLowerer::read_profile() {
@@ -82,7 +49,18 @@ bool PirLowerer::read_profile() {
     if (h[0] > (1u << 26) || h[1] > (1u << 23) || h[2] > 4096 || h[3] > p.plan_size ||
         h[2] + h[3] > p.plan_size - 40 || (h[4] && h[4] != 34)) return false;
     size_t bytes = p.plan_size - h[2] - h[3], end = bytes / 8;
-    if (bytes % 8 || 5 + h[4] > end) return false;
+    if (bytes % 8 || 5 + h[4] > end || (p.mode == 1 && h[4])) return false;
+    if (h[4]) {
+        auto kind = p.mode == 2 ? llvm::ProfileSummary::PSK_Instr : llvm::ProfileSummary::PSK_Sample;
+        std::vector<llvm::ProfileSummaryEntry> detail;
+        auto* a = h + 5;
+        for (unsigned i = 7; i < 34; i += 3) {
+            if (a[i] > 1000000 || a[i+2] > a[4]) return false;
+            detail.emplace_back(a[i], a[i+1], a[i+2]);
+        }
+        llvm::ProfileSummary summary(kind, detail, a[0], a[1], a[2], a[3], a[4], a[5], a[6] != 0);
+        mod_.setProfileSummary(summary.getMD(ctx_), kind);
+    }
     for (size_t i = 5 + h[4]; i < end;) {
         auto* r = h + i;
         if (end - i < 5 || r[4] > end - i - 5 || r[0] >= view_.func_count) return false;
@@ -93,8 +71,13 @@ bool PirLowerer::read_profile() {
             (kind == 1 && n != 1) || (kind == 2 && n != 2) || (kind == 3 && n < 2)) return false;
         if (p.mode == 1) {
             if (r[3] >= (kind == 4 ? h[1] : h[0]) || (kind != 4 && n > h[0] - r[3])) return false;
-            for (size_t j = 0; j < n; ++j) if (r[5 + j] >= n) return false;
-        } else if (kind == 4 && (n > 9 || !(n & 1))) return false;
+            for (size_t j = 0; j < n; ++j) if (kind != 1 && r[5 + j] >= n) return false;
+        } else if (kind == 4) {
+            if (n > 9 || !(n & 1)) return false;
+            for (size_t j = 1; j < n; j += 2) if (r[5+j] >= view_.func_count) return false;
+        } else if (kind == 2 || kind == 3) {
+            for (size_t j = 0; j < n; ++j) if (r[5+j] > UINT32_MAX) return false;
+        }
         if (!sites_[r[0]].emplace((r[1] << 16) | r[2], r + 3).second) return false;
         i += 5 + n;
     }
@@ -118,7 +101,16 @@ void PirLowerer::increment(FnCtx& f, llvm::IRBuilder<>& b, llvm::Value* offset) 
 
 void PirLowerer::profile_entry(FnCtx& f) {
     auto* r = site(f, CBPIR_NONE, 1);
-    if (!r || config_.pgo->mode != 1) return;
+    if (!r) return;
+    if (config_.pgo->mode != 1) {
+        if (config_.pgo->mode == 2) f.fn->setEntryCount(r[2]);
+        using A = llvm::Attribute;
+        if (!f.fn->hasFnAttribute(A::Cold) && r[0] == 0) f.fn->addFnAttr(A::Hot);
+        if (!f.fn->hasFnAttribute(A::Hot) && r[0] == 3) f.fn->addFnAttr(A::Cold);
+        if (mod_.getTargetTriple().isOSBinFormatELF() && !f.fn->hasSection())
+            f.fn->setSection((llvm::Twine(r[0] == 0 ? ".text.hot." : r[0] == 3 ? ".text.unlikely." : ".text.") + f.fn->getName()).str());
+        return;
+    }
     auto& b = builder_;
     auto* tls = mod_.getNamedGlobal("kpgo_tls");
     if (!tls) tls = new llvm::GlobalVariable(mod_, b.getPtrTy(), false, llvm::GlobalValue::ExternalLinkage,
@@ -131,15 +123,43 @@ void PirLowerer::profile_entry(FnCtx& f) {
 
 void PirLowerer::profile_start() {
     auto* h = profile_.data();
-    if (!h[2] || !h[3]) return;
+    if (!h[3]) return;
     auto& b = builder_;
     auto* s = reinterpret_cast<const char*>(config_.pgo->plan_bytes + config_.pgo->plan_size - h[2] - h[3]);
-    auto* cfg = llvm::ConstantStruct::getAnon({b.CreateGlobalString({s, h[2]}),
+    // The runtime binary-searches relocated addresses, not link-time IDs.
+    llvm::Constant* dict = llvm::ConstantPointerNull::get(b.getPtrTy());
+    std::vector<llvm::Constant*> symbols;
+    for (auto& [id, rows] : sites_) {
+        auto it = rows.find((uint64_t(CBPIR_NONE) << 16) | 1);
+        if (h[1] && it != rows.end() && funcs_[id] && funcs_[id]->hasAddressTaken())
+            symbols.push_back(llvm::ConstantStruct::getAnon({llvm::ConstantExpr::getPtrToInt(funcs_[id], b.getInt64Ty()),
+                                                            b.getInt32(it->second[2]), b.getInt32(0)}));
+    }
+    if (!symbols.empty()) {
+        auto* ty = llvm::ArrayType::get(symbols[0]->getType(), symbols.size());
+        dict = new llvm::GlobalVariable(mod_, ty, false, llvm::GlobalValue::PrivateLinkage, llvm::ConstantArray::get(ty, symbols));
+        auto* ptr = b.getPtrTy();
+        auto* cmp = llvm::Function::Create(llvm::FunctionType::get(b.getInt32Ty(), {ptr, ptr}, false),
+                                           llvm::GlobalValue::InternalLinkage, "kpgo.cmp", mod_);
+        llvm::IRBuilder<> c(llvm::BasicBlock::Create(ctx_, "entry", cmp));
+        auto load = [&](unsigned i) { return c.CreateLoad(c.getInt64Ty(), cmp->getArg(i)); };
+        c.CreateRet(c.CreateSelect(c.CreateICmpULT(load(0), load(1)), c.getInt32(-1), c.getInt32(1)));
+        auto* size = b.getInt64Ty();
+        b.CreateCall(get_runtime_fn("qsort", b.getVoidTy(), {ptr, size, size, ptr}), {dict, b.getInt64(symbols.size()), b.getInt64(16), cmp});
+    }
+    llvm::Value* path = b.CreateGlobalString(h[2] ? llvm::StringRef(s, h[2]) : "default.kpgo");
+    auto* cfg = llvm::ConstantStruct::getAnon({llvm::cast<llvm::Constant>(path),
         b.CreateGlobalString({s + h[2], h[3]}), b.getInt32(h[3]), b.getInt32(64), b.getInt32(h[0]),
-        b.getInt32(h[1]), llvm::ConstantPointerNull::get(b.getPtrTy()), b.getInt32(0),
+        b.getInt32(h[1]), dict, b.getInt32(symbols.size()),
         b.getInt32(0), b.getInt32(0), b.getInt8(1)});
     auto* global = new llvm::GlobalVariable(mod_, cfg->getType(), true, llvm::GlobalValue::PrivateLinkage, cfg);
-    b.CreateCall(get_runtime_fn("kpgo_start", b.getInt1Ty(), {b.getPtrTy()}), {global});
+    llvm::Value* config = global;
+    if (!h[2]) {
+        auto* value = b.CreateCall(get_runtime_fn("getenv", b.getPtrTy(), {b.getPtrTy()}), {b.CreateGlobalString("KOVA_PGO_OUT")});
+        config = b.CreateAlloca(cfg->getType());
+        b.CreateStore(b.CreateInsertValue(cfg, b.CreateSelect(b.CreateIsNull(value), path, value), {0}), config);
+    }
+    b.CreateCall(get_runtime_fn("kpgo_start", b.getInt1Ty(), {b.getPtrTy()}), {config});
 }
 
 namespace {

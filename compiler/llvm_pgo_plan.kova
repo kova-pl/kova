@@ -8,7 +8,7 @@ import stage1.storage.map.{DomainMap}
 import stage1.pir.cbpir_pgo.{CbpirPgoSite, PgoCatalog}
 import stage1.pir.cbpir_pgo_hash.{Frame}
 import stage1.pir.cbpir_pgo_plan.{CbpirPgoPlan, PgoEvidence, cbpir_pgo_layout}
-import stage1.pgo.kpgo_codec_v2.{put}
+import stage1.pgo.kpgo_codec_v2.{put, checked_sum}
 
 pub struct LlvmPgoPlan {
     pub mode: u32,
@@ -19,6 +19,7 @@ pub struct LlvmPgoPlan {
 pub struct PgoImage {
     pub mode: u32,
     pub offsets: DomainMap[String, i64],
+    pub indices: DomainMap[String, i64],
     pub counters: i64,
     pub caches: i64,
     pub path: String,
@@ -100,11 +101,12 @@ pub fn llvm_pgo_shard(image: PgoImage, cat: PgoCatalog, plan: CbpirPgoPlan,
             let order = edge_order(cat, site)
             defer order.drop()
             row(out, f.id, site, offset, order.len())
-            for edge in order { put(out, edge, 8) }
+            if site.kind == 1 { put(out, image.indices.index_get(f.sym_hash), 8) }
+            else { for edge in order { put(out, edge, 8) } }
         }
     } else {
         for e in plan.evidence {
-            if e.absent || e.count == 0 || (image.mode == 2 && e.source != 1) { continue }
+            if !eligible(e, image.mode) { continue }
             let site = e.site
             let f = cat.functions.index_get(builtin.to[i64](site.function_index))
             if ids.is_some() && !members.contains(builtin.to[i64](f.id)) { continue }
@@ -115,6 +117,9 @@ pub fn llvm_pgo_shard(image: PgoImage, cat: PgoCatalog, plan: CbpirPgoPlan,
                 if e.count != builtin.to[i64](site.edge_count) { return Err("kpgo: edge shape changed") }
                 weighted(out, cat, plan, e, f.id)
             } else if site.kind == 4 && e.target_count > 0 {
+                let total = plan.counts.index_get(e.first)
+                let unknown = plan.counts.index_get(e.first + 1)
+                if total < 1000 || unknown > total / 10 || plan.targets.index_get(e.target_offset).calls < total - total / 5 { continue }
                 let values = Frame.start("")
                 defer values.drop()
                 for j in e.target_offset..e.target_offset + e.target_count {
@@ -124,6 +129,7 @@ pub fn llvm_pgo_shard(image: PgoImage, cat: PgoCatalog, plan: CbpirPgoPlan,
                         values.number(t.calls, 8)
                     }
                 }
+                if values.bytes.len() == 0 { continue }
                 row(out, f.id, site, 0, 1 + values.bytes.len() / 8)
                 out.number(plan.counts.index_get(e.first), 8)
                 out.raw(values.snapshot())
@@ -133,4 +139,66 @@ pub fn llvm_pgo_shard(image: PgoImage, cat: PgoCatalog, plan: CbpirPgoPlan,
     out.raw(path)
     out.raw(catalog)
     return Ok(LlvmPgoPlan { mode: image.mode, bytes: out.bytes })
+}
+
+fn eligible(e: PgoEvidence, mode: u32) -> bool {
+    if e.absent || e.count == 0 || e.lost != 0 { return false }
+    if mode == 2 { return e.source == 1 }
+    return e.source == 2 && e.observations > 0
+}
+
+fn higher(a: u64, b: u64) -> bool { return a > b }
+
+// Branch successors partition their source. Do not count loop totals or
+// indirect histograms again. All CGUs receive this identical distribution.
+pub fn llvm_profile_summary(plans: DomainVec[CbpirPgoPlan], mode: u32, expected: i64) -> Result[String, String] {
+    let counts = DomainVec[u64].new()
+    defer counts.drop()
+    let mut entries: i64 = 0
+    let mut peak: u64 = 0
+    let mut internal: u64 = 0
+    let mut total: u64 = 0
+    for plan in plans {
+        for e in plan.evidence {
+            if !eligible(e, mode) || e.site.kind > 3 { continue }
+            if e.site.kind == 1 { entries += 1 }
+            for j in 0..e.count {
+                let n = plan.counts.index_get(e.first + j)
+                if e.site.kind != 1 && n > internal { internal = n }
+                if e.site.kind == 1 && n > peak { peak = n }
+                total = checked_sum(total, n)?
+                counts.push(n)
+            }
+        }
+    }
+    if total == 0 { return Ok("") }
+    counts.sort_by(higher)
+    let out = Frame.start("")
+    defer out.drop()
+    out.number(total, 8)
+    out.number(counts.index_get(0), 8)
+    out.number(internal, 8)
+    out.number(peak, 8)
+    put(out, counts.len(), 8)
+    put(out, entries, 8)
+    put(out, if entries < expected { 1 } else { 0 }, 8)
+    let mut mass: u64 = 0
+    let mut end: i64 = 0
+    for cutoff in [10000, 100000, 500000, 900000, 950000, 990000, 999000, 999900, 999999] {
+        let c = builtin.lossy_to[u64](cutoff)
+        let goal = (total / 1000000) * c + ((total % 1000000) * c + 999999) / 1000000
+        while mass < goal {
+            mass += counts.index_get(end)
+            end += 1
+        }
+        let threshold = counts.index_get(end - 1)
+        while end < counts.len() && counts.index_get(end) == threshold {
+            mass += threshold
+            end += 1
+        }
+        out.number(c, 8)
+        out.number(threshold, 8)
+        put(out, end, 8)
+    }
+    return Ok(out.snapshot())
 }

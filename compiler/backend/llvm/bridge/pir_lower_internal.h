@@ -26,7 +26,7 @@
 
 namespace kova::pir {
 
-void apply_kpgo(llvm::Module& module);
+
 
 inline bool vectorization_remarks_requested(const char* value) noexcept {
     if (!value || !*value) return false;
@@ -387,8 +387,10 @@ private:
     const uint64_t* site(FnCtx&, uint32_t, unsigned);
     void profile_entry(FnCtx&);
     void profile_start();
+    void profile_call(FnCtx&, llvm::CallInst*);
+    void profile_switch(FnCtx&, uint32_t, llvm::SwitchInst*);
     void increment(FnCtx&, llvm::IRBuilder<>&, llvm::Value*);
-    void profile_branch(FnCtx&, uint32_t, llvm::BranchInst*);
+    void profile_branch(FnCtx&, uint32_t, llvm::CondBrInst*);
     struct FnCtx {
         llvm::Value *counters = nullptr, *discard = nullptr;
         uint32_t fn_id = cbpir::CBPIR_NONE;

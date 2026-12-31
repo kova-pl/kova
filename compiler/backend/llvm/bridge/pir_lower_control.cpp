@@ -361,11 +361,30 @@ bool PirLowerer::emit_return(FnCtx& fctx, const PirVal& val, bool run_cleanups, 
     return true;
 }
 
-void PirLowerer::profile_branch(FnCtx& f, uint32_t local, llvm::BranchInst* br) {
+void PirLowerer::profile_branch(FnCtx& f, uint32_t local, llvm::CondBrInst* br) {
     auto* r = site(f, local, 2);
-    if (!r || !f.counters) return;
+    if (!r) return;
+    if (!f.counters) {
+        br->setMetadata(llvm::LLVMContext::MD_prof, llvm::MDBuilder(ctx_).createBranchWeights(r[2], r[3]));
+        return;
+    }
     llvm::IRBuilder<> b(br);
     increment(f, b, b.CreateSelect(br->getCondition(), b.getInt64(r[0]), b.getInt64(r[0] + 1)));
+}
+
+void PirLowerer::profile_switch(FnCtx& f, uint32_t local, llvm::SwitchInst* sw) {
+    auto* r = site(f, local, 3);
+    if (!r || r[1] != sw->getNumSuccessors()) return;
+    llvm::IRBuilder<> b(sw);
+    llvm::Value* offset = b.getInt64(r[0] + r[2]);
+    llvm::SmallVector<uint32_t, 8> weights{uint32_t(r[2])};
+    for (auto item : sw->cases()) {
+        auto w = r[2 + item.getSuccessorIndex()];
+        if (f.counters) offset = b.CreateSelect(b.CreateICmpEQ(sw->getCondition(), item.getCaseValue()), b.getInt64(r[0] + w), offset);
+        else weights.push_back(w);
+    }
+    if (f.counters) increment(f, b, offset);
+    else sw->setMetadata(llvm::LLVMContext::MD_prof, llvm::MDBuilder(ctx_).createBranchWeights(weights));
 }
 
 bool PirLowerer::emit_match(FnCtx& fctx, const CbpirInst& ins, bool is_expr,
@@ -415,6 +434,9 @@ bool PirLowerer::emit_match(FnCtx& fctx, const CbpirInst& ins, bool is_expr,
             nullable_ptr, llvm::ConstantPointerNull::get(types_.ptr_type()));
     }
 
+    llvm::SwitchInst* dispatch = nullptr;
+    if (site(fctx, fctx.cur_inst_local, 3) && tag_val->getType()->isIntegerTy())
+        dispatch = builder_.CreateSwitch(tag_val, exit_bb, ins.op2 - 1);
     bool any_live = false;
     for (uint32_t ai = 0; ai < ins.op2; ++ai) {
         uint32_t arm_inst_id = view_.extra_u32[ins.op1 + ai];
@@ -462,7 +484,10 @@ bool PirLowerer::emit_match(FnCtx& fctx, const CbpirInst& ins, bool is_expr,
             eu_mem_tid = view_.extra_u32[st->extra_start + pat_member];
         }
 
-        if (pat_kind == CBPIR_PAT_DEFAULT || pat_kind == CBPIR_PAT_NONE) {
+        if (dispatch) {
+            if (pat_kind == CBPIR_PAT_DEFAULT) dispatch->setDefaultDest(arm_bb);
+            else dispatch->addCase(llvm::ConstantInt::get(llvm::cast<llvm::IntegerType>(tag_val->getType()), pat_tag), arm_bb);
+        } else if (pat_kind == CBPIR_PAT_DEFAULT || pat_kind == CBPIR_PAT_NONE) {
             builder_.CreateBr(arm_bb);
         } else {
             next_bb = llvm::BasicBlock::Create(ctx_, "match.next." + std::to_string(fctx.tmp_counter++), fctx.fn);
@@ -634,9 +659,11 @@ bool PirLowerer::emit_match(FnCtx& fctx, const CbpirInst& ins, bool is_expr,
         fctx.cleanups.resize(saved_cleanups);
         fctx.locals.resize(saved_locals);
 
+        if (dispatch) continue;
         if (!next_bb) break; // default arm terminates dispatch
         builder_.SetInsertPoint(next_bb);
     }
+    if (dispatch) profile_switch(fctx, fctx.cur_inst_local, dispatch);
 
     if (!is_block_terminated()) {
         builder_.CreateBr(exit_bb);
@@ -843,6 +870,7 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
                 }
                 sw->addCase(llvm::ConstantInt::get(ity, view_.consts[cid].bits_or_off), fctx.cfg_bbs[blk]);
             }
+            profile_switch(fctx, inst_local, sw);
             out = {};
             return true;
         }
@@ -865,6 +893,7 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
             sw->addCase(llvm::ConstantInt::get(ity, view_.consts[cid].bits_or_off), cbb);
             case_bbs.push_back({cbb, blk});
         }
+        profile_switch(fctx, inst_local, sw);
         bool any_live = false;
         for (const auto& [cbb, blk] : case_bbs) {
             builder_.SetInsertPoint(cbb);
