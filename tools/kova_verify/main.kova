@@ -13,6 +13,7 @@ import sys_receipt.{prepare_keeping, receipt_with_repro, bind_receipt}
 import tlc_runner.{Budget, incomplete, doctor, check_model, decimal}
 import sys_model.{load_model_with_opts, resolve_descriptor_path, quote}
 import smir_bridge.{lower_smir_to_system_json}
+import sim_sut_adapter.{replay_lock, validate_map}
 import sim_repro.{emit_sim_repro}
 
 @derive(Error)
@@ -27,7 +28,8 @@ fn failure(code: String, message: String) -> Report[VerifyError] {
 }
 
 fn usage() -> String {
-    return "kova-verify doctor\n" +
+    return "kova-verify sim-replay <model> <log> <sut-map>\n" +
+        "kova-verify doctor\n" +
         "kova-verify validate [model] [--analysis file] [--machine name] [--source-file path]\n" +
         "kova-verify lower-smir <smir.json> [--machine name] [--source-file path] [--out path]\n" +
         "kova-verify check [model] [--analysis file] [--machine name] [--source-file path] [--out dir] [--emit-only] [--publish-smir] " +
@@ -39,7 +41,7 @@ fn usage() -> String {
 
 fn is_reserved_evidence_name(name: String) -> bool {
     let reserved: []String = ["System.tla", "System.cfg", "sourcemap.json", "manifest.json",
-        "tlc.log", "diagnostics.json", "receipt.json", "binding.json", "evidence.json", "smir.json", ".kova-verify.lock"]
+        "tlc.log", "diagnostics.json", "receipt.json", "binding.json", "evidence.json", "replay.json", "smir.json", ".kova-verify.lock"]
     for i in 0..reserved.len() {
         if name == reserved[i] { return true }
     }
@@ -166,6 +168,16 @@ fn run(argv: []String) -> Result[i64, Report[VerifyError]] {
         }
         return Ok(0)
     }
+    if argv.len() == 5 && argv[1] == "sim-replay" {
+        let model = load_model_with_opts(argv[2],"","","") catch msg { return Err(failure("SV_MODEL",msg)) }
+        let files = render(model)
+        let log = read_to_string(argv[3]) catch { return Err(failure("SV_TRACE","cannot read trace")) }
+        let raw = read_to_string(argv[4]) catch { return Err(failure("SV_MAP","cannot read map")) }
+        let diag = diagnose(log,files.mapping) catch msg { return Err(failure("SV_TRACE",msg)) }
+        let replay = replay_lock(raw,model,files,diag) catch msg { return Err(failure("SV_REPLAY",msg)) }
+        println(replay)
+        return Ok(0)
+    }
     if argv.len() >= 2 && argv[1] == "sim-repro" {
         if argv.len() < 4 { return Err(failure("SV_USAGE", usage())) }
         let mut model_name = ""
@@ -210,6 +222,7 @@ fn run(argv: []String) -> Result[i64, Report[VerifyError]] {
     let mut analysis = ""
     let mut machine = ""
     let mut source_file = ""
+    let mut sut_map = ""
     let mut sim_repro_out = ""
     let mut protected_paths = Vec[String].new()
     let mut publish_smir = false
@@ -228,6 +241,11 @@ fn run(argv: []String) -> Result[i64, Report[VerifyError]] {
         else if argv[i] == "--emit-only" { emit_only = true }
         else if argv[i] == "--publish-smir" { publish_smir = true }
         else if argv[i] == "--out" && i + 1 < argv.len() { i += 1; dir = argv[i] + "" }
+        else if argv[i] == "--sut-map" && i + 1 < argv.len() {
+            i += 1
+            sut_map = read_to_string(argv[i]) catch { return Err(failure("SV_MAP","cannot read map")) }
+            if sut_map == "" { return Err(failure("SV_MAP","empty map")) }
+        }
         else if argv[i] == "--emit-sim-repro" && i + 1 < argv.len() { i += 1; sim_repro_out = argv[i] + "" }
         else if argv[i] == "--protect-path" && i + 1 < argv.len() { i += 1; protected_paths.push(argv[i] + "") }
         else if argv[i] == "--workers" && i + 1 < argv.len() { i += 1; workers = decimal(argv[i], 64) }
@@ -269,6 +287,8 @@ fn run(argv: []String) -> Result[i64, Report[VerifyError]] {
     }
     let model = load_model_with_opts(resolved_input_file, analysis, machine, source_file) catch msg { return Err(failure("SV_MODEL", msg)) }
     let files = render(model)
+    let mut refinement = ""
+    if sut_map != "" { refinement = validate_map(sut_map,model,files) catch msg { return Err(failure("SV_MAP",msg)) } }
     emit(dir, files) catch msg { return Err(failure("SV_EMIT", msg)) }
     let budget = Budget { workers: workers, timeout_ms: timeout_ms, cancel: cancel }
     let result = if emit_only { incomplete("EMITTED_ONLY", "") } else { check_model(files, budget) }
@@ -276,10 +296,15 @@ fn run(argv: []String) -> Result[i64, Report[VerifyError]] {
         save(dir, "tlc.log", result.log) catch msg { return Err(failure("SV_OUTPUT", msg)) }
     }
     let mut diag = ""
+    let mut replay = ""
     let mut repro_text = ""
     if result.level == "COUNTEREXAMPLE" {
         diag = diagnose(result.log, files.mapping) catch msg { return Err(failure("SV_TRACE", msg)) }
         save(dir, "diagnostics.json", diag) catch msg { return Err(failure("SV_OUTPUT", msg)) }
+        if sut_map != "" {
+            replay = replay_lock(sut_map,model,files,diag) catch msg { return Err(failure("SV_REPLAY",msg)) }
+            save(dir,"replay.json",replay) catch msg { return Err(failure("SV_OUTPUT",msg)) }
+        }
         if sim_repro_out != "" {
             validate_repro_destination(sim_repro_out, dir, path, resolved_input_file, protected_paths.as_slice()) catch msg {
                 return Err(failure("SV_OUTPUT", msg))
@@ -289,7 +314,7 @@ fn run(argv: []String) -> Result[i64, Report[VerifyError]] {
         }
     }
     let record = receipt_with_repro(model, files, budget, result, diag, sim_repro_out, repro_text)
-    let (binding, graph) = bind_receipt(model, files, budget, result, diag, record, "")
+    let (binding, graph) = bind_receipt(model, files, budget, result, diag, record, refinement, replay) catch msg { return Err(failure("SV_GRAPH",msg)) }
     save(dir, "binding.json", binding) catch msg { return Err(failure("SV_OUTPUT", msg)) }
     save(dir, "evidence.json", graph) catch msg { return Err(failure("SV_OUTPUT", msg)) }
     save(dir, "receipt.json", record) catch msg { return Err(failure("SV_OUTPUT", msg)) }

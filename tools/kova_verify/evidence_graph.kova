@@ -2,32 +2,88 @@
 package kova_verify
 
 import std.crypto.{blake3_hex}
-import std.text.{byte_slice}
+import std.text.{byte_slice, byte_at}
+import json_ast.{json_parse_doc, j_get_str}
 import std.fmt.{fmt_i64}
 import std.json.{JsonBuilder}
 
 fn frame(s: String) -> String { return fmt_i64(s.len()) + ":" + s }
 
 pub fn tlc_graph(level: String, model: String, binding: String, domain: String,
-                 assumptions: String, property: String, tool: String) -> String {
+                 assumptions: String, property: String, tool: String, replay: String, mapping: String) -> Result[String,String] {
     let mut status = "Inconclusive"
     if level == "FINITE_MODEL_CHECKED" { status = "FiniteChecked" }
     if level == "COUNTEREXAMPLE" { status = "Refuted" }
     if level == "UNAVAILABLE" { status = "Unavailable" }
     if level == "TOOL_ERROR" { status = "Error" }
+    let (id,node) = encode_evidence("TLC",status,"finite_model",model,binding,domain,assumptions,property,tool,"")
+    let mut nodes = frame(node)
+    let mut items = node
+    let mut edge = ""
+    let mut root = id
+    if replay != "" {
+        let r = json_parse_doc(replay)?
+        let result = j_get_str(r,r.root,"status")
+        let sim_status = if result == "reproduced" { "Reproduced" } else {
+            if result == "diverged" { "Diverged" } else { "Inconclusive" }
+        }
+        let (rid,rnode) = encode_evidence("SimUniverse",sim_status,"implementation_replay",model,replay,
+            domain,assumptions,property,tool,j_get_str(r,r.root,"implementation_digest"))
+        root = rid
+        for i in 0..64 {
+            if byte_at(rid,i) == byte_at(id,i) { continue }
+            if byte_at(rid,i) < byte_at(id,i) {
+                nodes = frame(rnode) + nodes
+                items = rnode + "," + items
+            } else {
+                nodes += frame(rnode)
+                items += "," + rnode
+            }
+            break
+        }
+        let mut e = JsonBuilder.new()
+        defer e.close()
+        e.begin_object()
+        e.field_str("source",rid)
+        e.field_str("target",id)
+        e.field_str("relation","Replays")
+        e.field_str("mapping_digest",mapping)
+        e.field_bool("required",true)
+        e.end_object()
+        edge = e.finish()
+    }
+    let edges = if edge == "" { "" } else { frame(edge) }
+    let digest = blake3_hex(frame("kova.veg.graph.v1") + frame(frame(root)) + frame(nodes) + frame(edges))
+    let mut graph = JsonBuilder.new()
+    defer graph.close()
+    graph.begin_object()
+    graph.field_str("schema","kova.verification-evidence-graph.v1")
+    graph.begin_field_array("roots")
+    graph.elem_str(root)
+    graph.end_array()
+    graph.field_raw("nodes","[" + items + "]")
+    graph.field_raw("edges","[" + edge + "]")
+    graph.field_str("graph_digest",digest)
+    graph.end_object()
+    return Ok(graph.finish())
+}
+
+fn encode_evidence(engine: String, status: String, kind: String, model: String, binding: String,
+                   domain: String, assumptions: String, property: String, tool: String,
+                   implementation: String) -> (String,String) {
     let mut n = JsonBuilder.new()
     defer n.close()
     n.begin_object()
-    n.field_str("engine","TLC")
+    n.field_str("engine",engine)
     n.field_str("status",status)
-    n.field_str("claim_kind","finite_model")
+    n.field_str("claim_kind",kind)
     n.field_str("subject_digest",model)
     n.begin_field_object("binding")
     n.field_str("package_id","")
     n.field_str("concrete_fn_id","")
     n.field_str("operation_id","")
     n.field_str("contract_digest",property)
-    n.field_str("implementation_digest","")
+    n.field_str("implementation_digest",implementation)
     n.field_str("target_digest","")
     n.field_str("artifact_digest","")
     n.field_str("build_id","")
@@ -43,7 +99,5 @@ pub fn tlc_graph(level: String, model: String, binding: String, domain: String,
     let body = n.finish()
     let id = blake3_hex(frame("kova.veg.node.v1") + frame(body))
     let node = "{\"id\":\"" + id + "\"," + byte_slice(body,1,body.len())
-    let digest = blake3_hex(frame("kova.veg.graph.v1") + frame(frame(id)) + frame(frame(node)) + frame(""))
-    return "{\"schema\":\"kova.verification-evidence-graph.v1\",\"roots\":[\"" + id +
-        "\"],\"nodes\":[" + node + "],\"edges\":[],\"graph_digest\":\"" + digest + "\"}"
+    return (id,node)
 }

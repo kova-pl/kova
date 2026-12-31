@@ -1,0 +1,356 @@
+package kova_verify
+
+import std.collections.{Vec}
+import std.testing.sim.{SimUniverse, DecisionLog, STEP_TASK}
+import std.time.{Duration, now_mono_ns}
+import std.crypto.{blake3_hex, sha256_hex}
+import std.json.{JsonBuilder}
+import std.fmt.{fmt_i64, fmt_u64}
+import broken_lock.{BrokenLock}
+import json_ast.{JsonArena, json_parse_doc, j_get, j_get_str, j_get_int, j_at, j_len, j_kind, J_OBJ}
+import sys_model.{SystemModel}
+import tla_emit.{Artifacts}
+
+pub struct SimValue {
+    pub name: String,
+    pub type_name: String,
+    pub canonical_value: String,
+}
+
+pub struct SimAction {
+    pub number: i64,
+    pub action: String,
+    pub actor: i64,
+    pub arguments: Vec[SimValue],
+    pub logical_time_ns: i64,
+    pub decision_start: i64,
+    pub decision_count: i64,
+}
+
+pub struct SimObservation {
+    pub state: Vec[SimValue],
+    pub enabled_actions: Vec[String],
+    pub implementation_state_digest: String,
+    pub event_digest: String,
+    pub error: String,
+}
+
+pub struct SimExecution {
+    pub accepted: bool,
+    pub executed_action: String,
+    pub executed_actor: i64,
+    pub event_count: i64,
+    pub event_digest: String,
+    pub reason: String,
+}
+
+pub trait SimSutAdapter {
+    fn adapter_id(self) -> String
+    fn implementation_digest(self) -> String
+    fn refinement_map_digest(self) -> String
+
+    fn reset(
+        mut self,
+        seed: u64,
+        sim: SimUniverse,
+    ) -> Result[void, String]
+
+    fn apply(
+        mut self,
+        action: SimAction,
+        sim: SimUniverse,
+        log: DecisionLog,
+    ) -> Result[SimExecution, String]
+
+    fn observe(
+        self,
+    ) -> Result[SimObservation, String]
+
+    fn property_holds(
+        self,
+        operator: String,
+    ) -> Result[bool, String]
+
+    fn quiescent(
+        self,
+    ) -> Result[bool, String]
+}
+pub struct SimTraceState {
+    pub number: i64,
+    pub incoming_action: String,
+    pub expected: Vec[SimValue],
+    pub source: String,
+}
+
+pub struct SimTrace {
+    pub model: String,
+    pub violation_kind: String,
+    pub operator: String,
+    pub states: Vec[SimTraceState],
+    pub back_to_state: i64,
+    pub close_action: String,
+    pub model_digest: String,
+    pub diagnostic_digest: String,
+    pub refinement_map_digest: String,
+}
+
+pub struct ReplayBudget {
+    pub max_steps: i64,
+    pub max_events: i64,
+    pub max_decisions: i64,
+    pub timeout_ms: i64,
+}
+
+struct LockAdapter {
+    fixed: bool,
+    lock: BrokenLock,
+    mapping: String,
+    node: i64,
+    event: String,
+}
+
+fn boolean(name: String, value: bool) -> SimValue {
+    return SimValue { name:name, type_name:"bool", canonical_value:if value { "TRUE" } else { "FALSE" } }
+}
+
+impl SimSutAdapter for LockAdapter {
+    pub fn adapter_id(self) -> String {
+        return if self.fixed { "broken_lock.FixedLockAdapter" } else { "broken_lock.BrokenLockAdapter" }
+    }
+    pub fn implementation_digest(self) -> String {
+        return sha256_hex("be56b925bec2ce9c5874078413173b86c1cf3f996f3304c760ce6422ffc3cbef" + ":" + self.adapter_id())
+    }
+    pub fn refinement_map_digest(self) -> String { return self.mapping }
+    pub fn reset(mut self, seed: u64, sim: SimUniverse) -> Result[void,String] {
+        self.lock = BrokenLock { alice:false, bob:false }
+        self.event = ""
+        self.node = sim.spawn_node() ?? -1
+        if self.node < 0 { return Err("cannot start lock actor") }
+        return Ok(())
+    }
+    pub fn apply(mut self, action: SimAction, sim: SimUniverse, log: DecisionLog) -> Result[SimExecution,String] {
+        let mut accepted = false
+        if action.action == "A_TakeAlice" { accepted = self.lock.take_alice() }
+        else if action.action == "A_TakeBob" {
+            if self.fixed { accepted = self.lock.take_bob_fixed() }
+            else { accepted = self.lock.take_bob() }
+        } else if action.action == "A_Release" { accepted = self.lock.release() }
+        else { return Err("unmapped action") }
+        if !log.push(STEP_TASK,builtin.bitcast[u64](action.actor),builtin.bitcast[u64](action.number)) ||
+            !sim.send(self.node,self.node,Duration.from_ns(1),Duration.zero(),action.actor) {
+            return Err("cannot schedule lock event")
+        }
+        self.event = blake3_hex(action.action + fmt_i64(action.actor) + fmt_i64(action.number))
+        return Ok(SimExecution { accepted:accepted, executed_action:action.action, executed_actor:action.actor,
+            event_count:1, event_digest:self.event, reason:"" })
+    }
+    pub fn observe(self) -> Result[SimObservation,String] {
+        let mut values = Vec[SimValue].new()
+        values.push(boolean("alice",self.lock.alice))
+        values.push(boolean("bob",self.lock.bob))
+        let mut enabled = Vec[String].new()
+        if !self.lock.alice && !self.lock.bob { enabled.push("A_TakeAlice") }
+        if !self.lock.bob && (!self.fixed || !self.lock.alice) { enabled.push("A_TakeBob") }
+        if self.lock.alice || self.lock.bob { enabled.push("A_Release") }
+        let digest = blake3_hex(values[0].canonical_value + ":" + values[1].canonical_value)
+        return Ok(SimObservation { state:move values, enabled_actions:move enabled,
+            implementation_state_digest:digest, event_digest:self.event, error:"" })
+    }
+    pub fn property_holds(self, operator: String) -> Result[bool,String] {
+        if operator == "I_Exclusive" { return Ok(self.lock.exclusive()) }
+        if operator == "L_FreeAgain" { return Ok(!self.lock.alice && !self.lock.bob) }
+        return Err("unmapped property")
+    }
+    pub fn quiescent(self) -> Result[bool,String] { return Ok(true) }
+}
+
+fn enabled(obs: SimObservation, action: String) -> bool {
+    for a in obs.enabled_actions.as_slice() { if a == action { return true } }
+    return false
+}
+
+fn matches_state(s: SimTraceState, o: SimObservation) -> bool {
+    if o.error != "" || o.state.len() != s.expected.len() { return false }
+    for i in 0..o.state.len() {
+        if o.state[i].name != s.expected[i].name || o.state[i].type_name != s.expected[i].type_name ||
+            o.state[i].canonical_value != s.expected[i].canonical_value { return false }
+    }
+    return true
+}
+
+pub struct ImplementationReplayReceipt {
+    pub status: String,
+    pub states_checked: i64,
+    pub transitions_executed: i64,
+    pub first_divergence: i64,
+    pub trace_digest: String,
+    pub decision_digest: String,
+    pub deterministic: bool,
+}
+
+fn run_once[A: SimSutAdapter](mut adapter: A, trace: SimTrace, seed: u64,
+    budget: ReplayBudget) -> Result[ImplementationReplayReceipt,String] {
+    let sim = SimUniverse.new(seed,Duration.from_ms(0))
+    defer sim.destroy()
+    let log = DecisionLog.new()
+    defer log.destroy()
+    let start = now_mono_ns()
+    adapter.reset(seed,sim)?
+    let mut actual = ""
+    let mut count = 0
+    let mut events = 0
+    let mut mismatch = -1
+    for i in 0..trace.states.len() {
+        if now_mono_ns() - start >= budget.timeout_ms * 1000000 { return Err("replay timed out") }
+        if i > 0 {
+            let name = trace.states[i].incoming_action
+            let prev = adapter.observe()?
+            if !enabled(prev,name) { mismatch = i; break }
+            let actor = if name == "A_TakeAlice" { 1 } else { if name == "A_TakeBob" { 2 } else { 0 } }
+            let action = SimAction { number:i, action:name, actor:actor, arguments:Vec[SimValue].new(),
+                logical_time_ns:i, decision_start:log.len(), decision_count:1 }
+            if log.len() >= budget.max_decisions || log.len() >= 256 || events >= budget.max_events {
+                return Err("replay capacity exceeded")
+            }
+            let ex = adapter.apply(action,sim,log)?
+            let drained = sim.run_until_idle()
+            if ex.event_count != drained || drained < 0 || drained > budget.max_events - events ||
+                log.len() != action.decision_start + action.decision_count { return Err("scheduler budget mismatch") }
+            events += drained
+            if !ex.accepted || ex.executed_actor != actor || ex.executed_action != name { mismatch = i; break }
+            count += 1
+        }
+        let obs = adapter.observe()?
+        actual += obs.implementation_state_digest + obs.event_digest + fmt_u64(sim.trace_hash())
+        if !matches_state(trace.states[i],obs) { mismatch = i; break }
+    }
+    let mut status = "diverged"
+    if trace.violation_kind == "LIVENESS" {
+        // v1 diagnostics lack closing-action and fairness witnesses.
+        status = "inconclusive_liveness_replay"
+    } else if mismatch < 0 {
+        if trace.violation_kind == "INVARIANT" && !adapter.property_holds(trace.operator)? {
+            status = "reproduced"
+        } else if trace.violation_kind == "DEADLOCK" {
+            let end = adapter.observe()?
+            if adapter.quiescent()? && end.enabled_actions.len() == 0 && sim.run_until_idle() == 0 { status = "reproduced" }
+        }
+        if status == "diverged" { mismatch = count }
+    }
+    return Ok(ImplementationReplayReceipt { status:status, states_checked:if mismatch < 0 { count+1 } else { mismatch },
+        transitions_executed:count, first_divergence:mismatch, trace_digest:blake3_hex(actual),
+        decision_digest:blake3_hex(log.format_json()), deterministic:false })
+}
+
+pub fn replay_implementation_trace[A: SimSutAdapter](mut adapter: A, trace: SimTrace, seed: u64,
+    budget: ReplayBudget) -> Result[ImplementationReplayReceipt,String] {
+    if trace.states.len() == 0 || trace.states.len()-1 > budget.max_steps ||
+        trace.refinement_map_digest == "" || trace.refinement_map_digest != adapter.refinement_map_digest() ||
+        trace.model_digest == "" || trace.diagnostic_digest == "" { return Err("invalid replay binding or budget") }
+    let mut first = run_once(mut adapter,trace,seed,budget)?
+    let second = run_once(mut adapter,trace,seed,budget)?
+    first.deterministic = first.trace_digest == second.trace_digest && first.decision_digest == second.decision_digest &&
+        first.status == second.status && first.first_divergence == second.first_divergence
+    if !first.deterministic { first.status = "inconclusive_nondeterministic" }
+    return Ok(first)
+}
+
+// Resolve only the symbols compiled into this registry. Unknown identifiers,
+// alternate actors and partial variable projections fail before dispatch.
+fn variable(a: JsonArena, vars: i64, key: String, name: String) -> bool {
+    let v = j_get(a,vars,key)
+    return j_len(a,v) == 2 && j_get_str(a,v,"observation") == name && j_get_str(a,v,"type") == "bool"
+}
+fn method(a: JsonArena, actions: i64, key: String, name: String, actor: i64) -> bool {
+    let v = j_get(a,actions,key)
+    return j_len(a,v) == 2 && j_get_str(a,v,"method") == name && j_get(a,v,"actor") >= 0 &&
+        j_get_int(a,v,"actor") == actor
+}
+
+fn resolve_lock(raw: String, m: SystemModel, files: Artifacts) -> Result[LockAdapter,String] {
+    let a = json_parse_doc(raw)?
+    let id = j_get_str(a,a.root,"adapter")
+    let fixed = id == "broken_lock.FixedLockAdapter"
+    let adapter = LockAdapter { fixed:fixed, mapping:blake3_hex(raw), lock:BrokenLock { alice:false,bob:false }, node:-1,event:"" }
+    let vars = j_get(a,a.root,"variables")
+    let actions = j_get(a,a.root,"actions")
+    let properties = j_get(a,a.root,"properties")
+    if j_get_str(a,a.root,"schema") != "kova.sim.sut-map.v1" || m.name != "BrokenLock" ||
+        j_get_str(a,a.root,"model") != m.name || j_get_str(a,a.root,"adapter") != adapter.adapter_id() ||
+        j_get_str(a,a.root,"implementation_package") != "broken_lock" ||
+        j_get_str(a,a.root,"implementation_digest") != adapter.implementation_digest() ||
+        j_get_str(a,a.root,"model_sha256") != sha256_hex(files.module) ||
+        j_get_str(a,a.root,"sourcemap_sha256") != sha256_hex(files.mapping) ||
+        j_len(a,vars) != 2 || !variable(a,vars,"v_alice","alice") || !variable(a,vars,"v_bob","bob") ||
+        j_len(a,actions) != 3 || !method(a,actions,"A_TakeAlice","take_alice",1) ||
+        !method(a,actions,"A_TakeBob",if fixed { "take_bob_fixed" } else { "take_bob" },2) ||
+        !method(a,actions,"A_Release","release",0) || j_len(a,properties) != 1 ||
+        j_get_str(a,properties,"I_Exclusive") != "exclusive" { return Err("unresolved or stale SUT map") }
+    return Ok(adapter)
+}
+
+pub fn validate_map(raw: String, m: SystemModel, files: Artifacts) -> Result[String,String] {
+    let a = resolve_lock(raw,m,files)?
+    return Ok(a.mapping)
+}
+
+fn expected(a: JsonArena, v: i64, name: String) -> Result[SimValue,String] {
+    let value = j_get_str(a,v,"v_" + name)
+    if value != "TRUE" && value != "FALSE" { return Err("expected boolean observation") }
+    return Ok(boolean(name,value == "TRUE"))
+}
+
+pub fn replay_lock(raw: String, m: SystemModel, files: Artifacts, diagnostic: String) -> Result[String,String] {
+    let mut adapter = resolve_lock(raw,m,files)?
+    let a = json_parse_doc(diagnostic)?
+    let states = j_get(a,a.root,"states")
+    let kind = j_get_str(a,a.root,"kind")
+    let op = j_get_str(a,a.root,"operator")
+    let back = j_get_int(a,a.root,"back_to_state")
+    if j_get_str(a,a.root,"schema") != "kova.tlc.diagnostic.v1" || j_len(a,states) < 1 ||
+        back < 0 || back > j_len(a,states) || (kind != "LIVENESS" && back != 0) ||
+        (kind == "INVARIANT" && op != "I_Exclusive") { return Err("invalid lock trace") }
+    let mut steps = Vec[SimTraceState].new()
+    for i in 0..j_len(a,states) {
+        let st = j_at(a,states,i)
+        let v = j_get(a,st,"values")
+        let name = j_get_str(a,st,"action")
+        if j_get_int(a,st,"number") != i+1 || (i == 0 && name != "Init") ||
+            (i > 0 && name != "A_TakeAlice" && name != "A_TakeBob" && name != "A_Release" &&
+             !(kind == "LIVENESS" && name == "Stuttering")) { return Err("unmapped trace step") }
+        let mut vals = Vec[SimValue].new()
+        if kind != "LIVENESS" || j_len(a,v) != 0 {
+            if j_kind(a,v) != J_OBJ || j_len(a,v) != 2 { return Err("incomplete state") }
+            vals.push(expected(a,v,"alice")?)
+            vals.push(expected(a,v,"bob")?)
+        }
+        steps.push(SimTraceState { number:i+1, incoming_action:name, expected:move vals, source:sha256_hex(files.mapping) })
+    }
+    let trace = SimTrace { model:m.name, violation_kind:kind, operator:op, states:move steps,
+        back_to_state:back, close_action:"", model_digest:blake3_hex(files.module),
+        diagnostic_digest:blake3_hex(diagnostic), refinement_map_digest:adapter.mapping }
+    let budget = ReplayBudget { max_steps:256,max_events:256,max_decisions:256,timeout_ms:5000 }
+    let r = replay_implementation_trace(mut adapter,trace,1,budget)?
+    let mut j = JsonBuilder.new()
+    defer j.close()
+    j.begin_object()
+    j.field_str("schema","kova.sim.implementation-replay.v1")
+    j.field_str("status",r.status)
+    j.field_str("adapter_id",adapter.adapter_id())
+    j.field_str("implementation_digest",adapter.implementation_digest())
+    j.field_str("model_digest",trace.model_digest)
+    j.field_str("diagnostic_digest",trace.diagnostic_digest)
+    j.field_str("refinement_map_digest",trace.refinement_map_digest)
+    j.field_i64("seed",1)
+    j.field_i64("states_checked",r.states_checked)
+    j.field_i64("transitions_executed",r.transitions_executed)
+    if r.first_divergence < 0 { j.field_null("first_divergence") } else { j.field_i64("first_divergence",r.first_divergence) }
+    j.field_bool("property_violation_observed",r.status == "reproduced")
+    j.field_bool("cycle_closed",false)
+    j.field_bool("fairness_checked",false)
+    j.field_str("trace_digest",r.trace_digest)
+    j.field_str("decision_digest",r.decision_digest)
+    j.field_bool("deterministic",r.deterministic)
+    j.end_object()
+    return Ok(j.finish())
+}
