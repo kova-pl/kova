@@ -7,7 +7,7 @@ import stage1.pir.cbpir_format.{
     CbpirFuncDecl, CbpirPod, CbpirSpan, CbpirType,
     CbpirBlock, CbpirInst, CbpirInternPool, CBPIR_NONE, CBPIR_MEM_POP, CBPIR_MEM_PUSH,
     CBPIR_OP_FIELD, CBPIR_OP_MEM_OP, CBPIR_OP_WITH_EXPR, CBPIR_XTAG_VALUE, CBPIR_XTAG_BLOCK,
-    CBPIR_OP_VAR, CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_BIT_OR,
+    CBPIR_OP_VAR, CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_BIT_OR, CBPIR_OP_COPY, CBPIR_OP_EXPR_STMT,
 }
 import stage1.pir.cleanup_verify.{verify_manager_cleanup, verify_manager_split_cleanup}
 import stage1.pir.pir_coro_split.{split_with_evidence}
@@ -55,6 +55,54 @@ fn check_cleanup() -> Result[void, String] {
     assert(verify_manager_cleanup(plan, pool, pool.insts, pool.blocks, 0, 0, 4).is_err())
     ins.index_set(3, instruction(3, CBPIR_OP_SUSPEND_YIELD, 0, 0, 0))
     ins.index_set(2, instruction(2, CBPIR_OP_MEM_OP, args, 2, CBPIR_MEM_POP))
+    assert(verify_manager_cleanup(plan, pool, pool.insts, pool.blocks, 0, 0, 4).is_err())
+    ins.index_set(2, instruction(2, CBPIR_OP_MEM_OP, args, 2, CBPIR_MEM_PUSH))
+
+    // A value outside the old numeric interval is legal. Its operands
+    // still execute as part of the body, even under a wrapper.
+    let indirect = pool.push_extra(CBPIR_XTAG_VALUE)?
+    let _ = pool.push_extra(5)?
+    ins.index_set(3, instruction(3, CBPIR_OP_EXPR_STMT, indirect, 2, 0))
+    ins.push(instruction(5, CBPIR_OP_COPY, 0, 0, 0))
+    verify_manager_cleanup(plan, pool, pool.insts, pool.blocks, 0, 0, 4)?
+    ins.index_set(5, instruction(5, CBPIR_OP_COPY, 2, 0, 0))
+    assert(verify_manager_cleanup(plan, pool, pool.insts, pool.blocks, 0, 0, 4).is_err())
+    ins.index_set(5, instruction(5, CBPIR_OP_MEM_OP, 0, 0, CBPIR_MEM_POP))
+    assert(verify_manager_cleanup(plan, pool, pool.insts, pool.blocks, 0, 0, 4).is_err())
+
+    // An unreachable WITH_EXPR cannot legitimize a push executed directly
+    // by the body. Restore its ownership edge and check the nested control.
+    let child = pool.push_extra(CBPIR_XTAG_VALUE)?
+    let _ = pool.push_extra(5)?
+    let _ = pool.push_extra(CBPIR_XTAG_BLOCK)?
+    let _ = pool.push_extra(1)?
+    pool.blocks.push(CbpirBlock { insts_start: 0, insts_len: 0, tail_inst: CBPIR_NONE,
+        cleanups_start: 0, cleanups_len: 0, flags: 0 })
+    ins.index_set(5, instruction(5, CBPIR_OP_MEM_OP, args, 2, CBPIR_MEM_PUSH))
+    ins.push(instruction(6, CBPIR_OP_WITH_EXPR, child, 4, 0))
+    assert(verify_manager_cleanup(plan, pool, pool.insts, pool.blocks, 0, 0, 4).is_err())
+    let mut words = pool.extra_u32
+    words.index_set(builtin.to[i64](indirect + 1), 6)
+    verify_manager_cleanup(plan, pool, pool.insts, pool.blocks, 0, 0, 4)?
+    // An incoming edge from an unreachable wrapper does not establish reachability.
+    ins.index_set(3, instruction(3, CBPIR_OP_COPY, 0, 0, 0))
+    ins.push(instruction(7, CBPIR_OP_EXPR_STMT, indirect, 2, 0))
+    assert(verify_manager_cleanup(plan, pool, pool.insts, pool.blocks, 0, 0, 4).is_err())
+    ins.index_set(7, instruction(7, CBPIR_OP_COPY, 0, 0, 0))
+    ins.index_set(3, instruction(3, CBPIR_OP_EXPR_STMT, indirect, 2, 0))
+    ins.index_set(5, instruction(5, CBPIR_OP_COPY, 0, 0, 0))
+    assert(verify_manager_cleanup(plan, pool, pool.insts, pool.blocks, 0, 0, 4).is_err())
+    ins.index_set(5, instruction(5, CBPIR_OP_MEM_OP, args, 2, CBPIR_MEM_PUSH))
+    let mut blocks = pool.blocks
+    let mut inner = blocks.index_get(1)
+    inner.tail_inst = 5
+    blocks.index_set(1, inner)
+    assert(verify_manager_cleanup(plan, pool, pool.insts, pool.blocks, 0, 0, 4).is_err())
+    inner.tail_inst = CBPIR_NONE
+    blocks.index_set(1, inner)
+    ins.index_set(7, instruction(7, CBPIR_OP_WITH_EXPR, child, 4, 0))
+    assert(verify_manager_cleanup(plan, pool, pool.insts, pool.blocks, 0, 0, 4).is_err())
+    ins.index_set(7, instruction(7, CBPIR_OP_MEM_OP, args, 2, CBPIR_MEM_PUSH))
     assert(verify_manager_cleanup(plan, pool, pool.insts, pool.blocks, 0, 0, 4).is_err())
     return Ok(void)
 }
