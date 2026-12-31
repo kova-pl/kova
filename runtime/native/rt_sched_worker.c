@@ -454,6 +454,10 @@ void kova_ws_get_batch_metrics(keel_ws_sched_t* pool, kova_ws_batch_metrics_t* o
     }
 }
 
+ws_worker_t* kova_ws_current_worker_fast(void) {
+    return current_worker;
+}
+
 ws_worker_t* kova_sched_active_worker(void) {
     /* Compensation carriers share a logical worker, never its deque bottom. */
     ready_task_t* task = kova_sched_current_ready_task();
@@ -518,6 +522,22 @@ void kova_ws_submit(keel_ws_sched_t* pool, keel_sl_task_layout_t* task, bool wak
         return;
     }
     if (!owner && local) {
+        if (wake && w->dispatching && w->lifo_enabled && !sched->edf && !sched->sysmon) {
+            if (!w->lifo_slot) {
+                w->lifo_slot = sl_item(task);
+                if (sched->num_workers == 1) ++w->local_publish_elided;
+                return;
+            }
+            ready_task_t* prev = w->lifo_slot;
+            w->lifo_slot = sl_item(task);
+            kova_sl_wave2_stat_inc_lifo_evict();
+            if (!kova_sched_deque_push(&w->deque, (uintptr_t)prev)) {
+                kova_sched_mail_push(w, KEEL_MAIL_STEALABLE,
+                                     (keel_sl_task_layout_t*)((uintptr_t)prev & ~SL_TAG));
+            }
+            kova_sched_idle_publish(sched, w, false);
+            return;
+        }
         ready_task_t* empty = NULL;
         bool placed_run_next = wake && atomic_compare_exchange_strong_explicit(
             &w->run_next, &empty, sl_item(task),
@@ -858,20 +878,66 @@ void kova_sched_worker_main(void* arg) {
 
     keel_heartbeat_attach();
     current_worker = worker;
+    kova_sl_set_inline_budget(&worker->inline_budget, &worker->inline_handoff);
     for (;;) {
         kova_sched_obs_boundary(&worker->obs);
         ready_task_t* task = worker_wait_for_work(worker);
         if (!task) break;
-        /* Count occupied worker stacks, never queued jobs or reservations. */
-        bool native = !((uintptr_t)task & SL_TAG);
-        if (native) atomic_fetch_add_explicit(&sched->native_workers, 1, memory_order_relaxed);
-        if (sched->sysmon) kova_sched_sysmon_progress(worker, true);
-        worker->dispatching = true;
-        kova_sched_dispatch_task(sched, &worker->obs, task);
-        worker->dispatching = false;
-        if (sched->sysmon) kova_sched_sysmon_progress(worker, false);
-        if (native) atomic_fetch_sub_explicit(&sched->native_workers, 1, memory_order_relaxed);
+        worker->lifo_enabled = true;
+        worker->lifo_streak = 0u;
+        worker->inline_handoff = false;
+        worker->inline_budget = (uint8_t)KOVA_COOP_BUDGET_INIT;
+        worker->next_driver_check_ns = 0u;
+        for (;;) {
+            /* Count occupied worker stacks, never queued jobs or reservations. */
+            bool native = !((uintptr_t)task & SL_TAG);
+            if (native) atomic_fetch_add_explicit(&sched->native_workers, 1, memory_order_relaxed);
+            if (sched->sysmon) kova_sched_sysmon_progress(worker, true);
+            worker->dispatching = true;
+            kova_sched_dispatch_task(sched, &worker->obs, task);
+            worker->dispatching = false;
+            if (sched->sysmon) kova_sched_sysmon_progress(worker, false);
+            if (native) atomic_fetch_sub_explicit(&sched->native_workers, 1, memory_order_relaxed);
+
+            if (__builtin_expect(!worker->lifo_slot, 1)) break;
+            bool need_service = (worker->lifo_streak >= KOVA_MAX_LIFO_POLLS_PER_TICK) ||
+                                (worker->inline_budget == 0u) ||
+                                (atomic_load_explicit(&sched->next_timer_ns, memory_order_relaxed) != UINT64_MAX);
+            if (!need_service && worker->timer_wheel && worker->timer_wheel->initialized) {
+                uint64_t tw_hint = kova_timer_wheel_next_deadline(worker->timer_wheel);
+                if (tw_hint != UINT64_MAX ||
+                    atomic_load_explicit(&worker->timer_wheel->remote_head, memory_order_acquire) != NULL) {
+                    if (!worker->next_driver_check_ns) {
+                        worker->next_driver_check_ns = keel_monotonic_now_ns() + KOVA_DRIVER_CHECK_INTERVAL_NS;
+                    }
+                    uint64_t now = keel_monotonic_now_ns();
+                    if (now >= tw_hint || now >= worker->next_driver_check_ns) {
+                        need_service = true;
+                    }
+                }
+            }
+            if (need_service || !worker->lifo_enabled) {
+                ready_task_t* leftover = worker->lifo_slot;
+                worker->lifo_slot = NULL;
+                worker->lifo_enabled = false;
+                if (!kova_sched_deque_push(&worker->deque, (uintptr_t)leftover)) {
+                    kova_sched_mail_push(worker, KEEL_MAIL_STEALABLE,
+                                         (keel_sl_task_layout_t*)((uintptr_t)leftover & ~SL_TAG));
+                }
+                kova_sched_idle_publish(sched, worker, false);
+                break;
+            }
+            task = worker->lifo_slot;
+            worker->lifo_slot = NULL;
+            ++worker->lifo_streak;
+            ++worker->lifo_inline_dispatches;
+            worker->inline_handoff = true;
+            kova_sl_wave2_stat_inc_lifo_inline();
+            worker_count_dispatch(worker, false);
+        }
+        worker->inline_handoff = false;
     }
+    kova_sl_set_inline_budget(NULL, NULL);
     current_worker = NULL;
     keel_heartbeat_detach();
 }

@@ -8,6 +8,9 @@ import rt.sync.carrier_queue.{WaitRegistration, WaitNodeLinks, node_done, queue_
 import rt.sync.os_mutex.{keel_os_mutex_lock, keel_os_mutex_unlock}
 import rt.sync.storage.{cancel_registry}
 
+extern "C" fn kova_chan1_is(ch: usize) -> bool
+extern "C" fn kova_chan1_generic_cancel(ch: usize, op: usize, wait_node: usize)
+
 pub const WAIT_PENDING: i32 = 0
 pub const WAIT_READY: i32 = 1
 pub const WAIT_CANCELED: i32 = 2
@@ -50,6 +53,7 @@ pub const WAITER_ARM: usize = 96
 pub const WAITER_RETIRE: usize = 104
 pub const WAITER_HINT: usize = 112
 pub const WAITER_PREDICATE: usize = 120
+const WAITER_KIND: usize = 160
 
 pub extern "C" fn keel_wait_op_outcome(op: usize) -> i32
 pub extern "C" fn keel_wait_op_claim_locked(op: usize, status: i32, arm: usize, result: usize) -> Wake
@@ -266,6 +270,13 @@ pub fn pump_unlock(source: usize, owner: usize) {
 pub fn unregister(waiter: usize) {
     let node = read[usize](waiter + WAITER_NODE)
     if atomic_load_u8(node_done(node), .Acquire) != 0 { return }
+    if read[u16](waiter + WAITER_KIND) == 6 {
+        let ch = read[usize](waiter + WAITER_OWNER)
+        if unsafe { kova_chan1_is(ch) } {
+            unsafe { kova_chan1_generic_cancel(ch, 0, node) }
+            return
+        }
+    }
     let source = read[usize](waiter + WAITER_SOURCE)
     source_lock(source)
     if atomic_load_u8(node_done(node), .Relaxed) == 0 {

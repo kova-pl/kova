@@ -111,8 +111,11 @@ typedef struct {
 } admission_t;
 
 enum {
-    KOVA_STEAL_BATCH_MAX = 16,
-    KOVA_MAIL_BATCH_MAX  = 8,
+    KOVA_STEAL_BATCH_MAX          = 16,
+    KOVA_MAIL_BATCH_MAX           = 8,
+    KOVA_MAX_LIFO_POLLS_PER_TICK  = 3,
+    KOVA_COOP_BUDGET_INIT         = 128,
+    KOVA_DRIVER_CHECK_INTERVAL_NS = 150000ULL,
 };
 
 enum {
@@ -209,6 +212,14 @@ typedef struct {
      * thieves may claim it with an exchange when the deque is empty. */
     _Atomic(ready_task_t*) run_next;
     uint32_t pops, run_next_streak;
+    /* Owner-local bounded inline LIFO slot (worker-exclusive, non-atomic). */
+    ready_task_t* lifo_slot;
+    uint32_t lifo_streak;
+    bool lifo_enabled;
+    bool inline_handoff;
+    uint8_t inline_budget;
+    uint64_t lifo_inline_dispatches;
+    uint64_t next_driver_check_ns;
     bool dispatching; /* Owner-only: true strictly while inside kova_sched_dispatch_task. */
     uint64_t local_publish_elided;
     keel_sched_mail_t* mail;
