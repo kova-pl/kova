@@ -16,6 +16,7 @@
 } while (0)
 
 extern keel_sl_sched_t* kova_sl_attach(keel_ws_sched_t* pool, size_t max_tasks);
+extern void kova_ws_submit(keel_ws_sched_t* pool, keel_sl_task_layout_t* task, bool wake);
 
 static void test_edf_try_steal_order(void) {
     ready_sched_t sched = {.num_workers = 2};
@@ -49,37 +50,45 @@ static void test_edf_try_steal_order(void) {
     kova_sched_idle_destroy(&workers[0]);
 }
 
+static uint32_t route_all_to_worker0(void* ctx, const keel_sched_submit_view_t* view);
+
 static void test_edf_no_duplicate_idle_publish(void) {
-    ready_sched_t sched = {.num_workers = 2};
-    ws_worker_t workers[2] = {{.sched = &sched, .index = 0}, {.sched = &sched, .index = 1}};
-    sched.workers = workers;
+    keel_ws_sched_t ws = {0};
+    ready_sched_t* sched = &ws.ready;
+    sched->num_workers = 2;
+    ws_worker_t workers[2] = {{.sched = sched, .index = 0}, {.sched = sched, .index = 1}};
+    sched->workers = workers;
     CHECK(kova_sched_idle_init(&workers[0]) && kova_sched_idle_init(&workers[1]));
-    CHECK(kova_sched_policy_init(&sched, &(keel_sched_options_t){.flags = 1}));
+    keel_sched_policy_t pol = {
+        .abi_version = 1,
+        .struct_size = sizeof(pol),
+        .choose_target = route_all_to_worker0,
+    };
+    CHECK(kova_sched_policy_init(sched, &(keel_sched_options_t){.flags = 1, .policy = &pol}));
 
     /* Simulate both workers parked in idle wait. */
     atomic_store_explicit(&workers[0].idle->word, KOVA_IDLE_PARKED, memory_order_release);
     atomic_store_explicit(&workers[1].idle->word, KOVA_IDLE_PARKED, memory_order_release);
 
+    /* Real kova_ws_submit must enqueue on worker 0's EDF queue and emit exactly
+     * ONE idle wakeup on worker 0 (zero duplicate wakeups, zero sibling wakes). */
     keel_sl_task_layout_t task = {.sched_deadline_ns = 100};
-    CHECK(kova_sched_edf_enqueue(&workers[0], &task));
-    /* Enqueue itself must not publish a duplicate wakeup before kova_ws_submit. */
-    CHECK(atomic_load_explicit(&workers[0].idle->wake_calls, memory_order_acquire) == 0);
-    CHECK(atomic_load_explicit(&workers[1].idle->wake_calls, memory_order_acquire) == 0);
-
-    /* Single publish from submit wakes only target worker 0, never sibling worker 1. */
-    kova_sched_idle_publish(&sched, &workers[0], false);
+    kova_ws_submit(&ws, &task, false);
     CHECK(atomic_load_explicit(&workers[0].idle->wake_calls, memory_order_acquire) == 1);
     CHECK(atomic_load_explicit(&workers[1].idle->wake_calls, memory_order_acquire) == 0);
 
     CHECK(kova_sched_edf_try_take(&workers[0]) == &task);
-    kova_sched_policy_destroy(&sched);
+    kova_sched_policy_destroy(sched);
     kova_sched_idle_destroy(&workers[1]);
     kova_sched_idle_destroy(&workers[0]);
 }
 
 typedef struct {
+    keel_ws_sched_t* pool;
     _Atomic int blocker_entered;
     _Atomic int edf_task_ran;
+    _Atomic int64_t blocker_worker;
+    _Atomic int64_t stealee_worker;
 } edf_steal_sync_t;
 
 typedef struct {
@@ -96,6 +105,9 @@ static uint32_t route_all_to_worker0(void* ctx, const keel_sched_submit_view_t* 
 static int32_t edf_blocker_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
     (void)ctx;
     edf_frame_t* f = (edf_frame_t*)h;
+    atomic_store_explicit(&f->sync->blocker_worker,
+                          kova_ws_physical_worker_index(f->sync->pool),
+                          memory_order_release);
     atomic_store_explicit(&f->sync->blocker_entered, 1, memory_order_release);
     /* Hold worker 0 until worker 1 steals and runs the EDF task queued on worker 0. */
     uint64_t deadline = keel_monotonic_now_ns() + 5000000000ULL;
@@ -109,6 +121,9 @@ static int32_t edf_blocker_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx
 static int32_t edf_stealee_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
     (void)ctx;
     edf_frame_t* f = (edf_frame_t*)h;
+    atomic_store_explicit(&f->sync->stealee_worker,
+                          kova_ws_physical_worker_index(f->sync->pool),
+                          memory_order_release);
     atomic_store_explicit(&f->sync->edf_task_ran, 1, memory_order_release);
     return KEEL_POLL_READY;
 }
@@ -153,7 +168,12 @@ static void test_edf_cross_worker_steal_live(void) {
     keel_sl_sched_t* sl = kova_sl_attach(pool, 64);
     CHECK(sl != NULL);
 
-    edf_steal_sync_t sync = {0};
+    edf_steal_sync_t sync = {
+        .pool = pool,
+        .blocker_worker = -1,
+        .stealee_worker = -1,
+    };
+    const uint64_t steals_before = keel_ws_sched_stats(pool).steal_count;
     /* First task runs on worker 0 and blocks until the second EDF task completes. */
     CHECK(keel_sl_sched_spawn_frame(sl, edf_blocker_init, &sync, NULL) == 0);
     uint64_t deadline = keel_monotonic_now_ns() + 5000000000ULL;
@@ -161,6 +181,7 @@ static void test_edf_cross_worker_steal_live(void) {
         CHECK(keel_monotonic_now_ns() < deadline);
         keel_carrier_yield();
     }
+    CHECK(atomic_load_explicit(&sync.blocker_worker, memory_order_acquire) == 0);
 
     /* Second task is routed to worker 0's EDF queue; worker 1 must steal it via worker_take. */
     CHECK(keel_sl_sched_spawn_frame(sl, edf_stealee_init, &sync, NULL) == 0);
@@ -171,6 +192,11 @@ static void test_edf_cross_worker_steal_live(void) {
     }
 
     CHECK(keel_sl_sched_wait_idle(sl, 0) == 1);
+    const int64_t bw = atomic_load_explicit(&sync.blocker_worker, memory_order_acquire);
+    const int64_t sw = atomic_load_explicit(&sync.stealee_worker, memory_order_acquire);
+    const uint64_t steals_after = keel_ws_sched_stats(pool).steal_count;
+    CHECK(bw == 0 && sw == 1 && sw != bw);
+    CHECK(steals_after > steals_before);
     keel_sl_sched_destroy(sl);
     keel_ws_sched_destroy(pool);
 }

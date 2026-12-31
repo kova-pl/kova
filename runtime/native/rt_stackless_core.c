@@ -25,15 +25,15 @@ void* keel_task_frame_alloc(keel_task_ctx_t* ctx, size_t bytes, uint32_t* out_fl
         return ptr;
     }
     if (out_flags) *out_flags &= ~KEEL_CORO_HDR_HEAP_FALLBACK;
-    if (ctx->inline_frame_enabled && ctx->inline_frame_ptr &&
-        !ctx->inline_frame_in_use && minimum <= KEEL_TASK_INLINE_FRAME_BYTES &&
-        (((uintptr_t)ctx->inline_frame_ptr) & (_Alignof(max_align_t) - 1u)) == 0u) {
+    void* inline_ptr = keel_task_ctx_inline_frame(ctx);
+    if (inline_ptr && !ctx->inline_frame_in_use && minimum <= KEEL_TASK_INLINE_FRAME_BYTES &&
+        (((uintptr_t)inline_ptr) & (_Alignof(max_align_t) - 1u)) == 0u) {
         ctx->inline_frame_in_use = 1u;
         kova_sl_inline_frame_record(true, false);
         keel_perf_record_frame_size(minimum);
-        return ctx->inline_frame_ptr;
+        return inline_ptr;
     }
-    if (ctx->inline_frame_enabled && ctx->inline_frame_ptr) {
+    if (inline_ptr) {
         kova_sl_inline_frame_record(false, false);
     }
     if (ctx->arena.limit == 0 && ctx->arena.current == NULL) {
@@ -46,7 +46,8 @@ void* keel_task_frame_alloc(keel_task_ctx_t* ctx, size_t bytes, uint32_t* out_fl
 
 void keel_task_frame_free(keel_task_ctx_t* ctx, void* frame, size_t bytes, uint32_t flags) {
     if (!frame) return;
-    if (ctx && ctx->inline_frame_ptr && frame == ctx->inline_frame_ptr) {
+    void* inline_ptr = keel_task_ctx_inline_frame(ctx);
+    if (inline_ptr && frame == inline_ptr) {
         if (!ctx->inline_frame_in_use)
             keel_rt_fatal_trap("double free of inline coroutine frame");
         ctx->inline_frame_in_use = 0u;
@@ -145,9 +146,13 @@ int32_t keel_sl_trampoline_cancel(keel_task_ctx_t* ctx) {
         ctx->frame_head = &f->async_hdr;
         keel_async_frame_hdr_t* parent_hdr = f->async_hdr.parent;
         keel_coro_frame_hdr_t* parent = frame_parent(f);
-        if (!(f->flags & KEEL_CORO_HDR_CANCELLING) && has_cancelling_ancestor(f)) {
-            /* Tailcalled async-cleanup child frame above a cancelling frame:
-             * resume it via resume_fn rather than destroying it prematurely. */
+        const bool in_active_cleanup = (ctx->cleanup_depth != 0u || ctx->draining_frames != 0u);
+        if (!(f->flags & KEEL_CORO_HDR_CANCELLING) &&
+            (in_active_cleanup || has_cancelling_ancestor(f))) {
+            /* Active async-cleanup continuation (normal-return async defer with
+             * draining_frames/cleanup_depth > 0, or tailcalled cleanup child above
+             * a cancelling frame): resume it via resume_fn rather than destroying
+             * it prematurely. */
             int32_t st = f->resume_fn ? f->resume_fn(f, ctx) : KEEL_POLL_READY;
             if (st == KEEL_POLL_PENDING) return KEEL_POLL_PENDING;
             if (st == KEEL_POLL_TAILCALL) continue;
@@ -350,7 +355,7 @@ static void drain_cancel_frames(keel_task_ctx_t* ctx, keel_sl_sync_wait_t* sw,
         }
 
         if (!ok) {
-            if (ctx->park_cancel_fn) {
+            if (keel_task_ctx_has_park_cancel(ctx)) {
                 void (*cancel_fn)(void*) = ctx->park_cancel_fn;
                 void* cancel_arg = ctx->park_cancel_arg;
                 ctx->park_cancel_fn = NULL;
@@ -433,17 +438,18 @@ static void block_on_guard_cleanup(void* raw, keel_cleanup_reason_t reason) {
     }
 
     if (ctx) {
+        bool has_cancel = keel_task_ctx_has_park_cancel(ctx);
         bool need_ctx_cleanup = !passthrough &&
                                 ((reason != KEEL_CLEANUP_NORMAL) ||
                                  ctx->active_frame != NULL ||
                                  ctx->frame_head != NULL ||
-                                 ctx->park_cancel_fn != NULL ||
+                                 has_cancel ||
                                  ctx->park_kind != KEEL_SL_PARK_NONE ||
                                  ctx->cleanup_top != g->inner_cleanup_base ||
                                  g->chained_outer_cleanup);
         bool need_passthrough_drain = passthrough &&
                                       (ctx->active_frame != NULL ||
-                                       ctx->park_cancel_fn != NULL ||
+                                       has_cancel ||
                                        ctx->park_kind != KEEL_SL_PARK_NONE);
         if (need_ctx_cleanup || need_passthrough_drain) {
             keel_task_ctx_t* saved_tls = keel_sl_swap_ctx(ctx);
@@ -457,7 +463,7 @@ static void block_on_guard_cleanup(void* raw, keel_cleanup_reason_t reason) {
                     keel_task_ctx_isolation(ctx)->isolation_top = g->prev_ctx_isolation_top;
                 }
             }
-            if (ctx->park_cancel_fn) {
+            if (keel_task_ctx_has_park_cancel(ctx)) {
                 void (*cancel_fn)(void*) = ctx->park_cancel_fn;
                 void* cancel_arg = ctx->park_cancel_arg;
                 ctx->park_cancel_fn = NULL;
@@ -749,6 +755,9 @@ static void block_on_run_guarded(keel_task_ctx_t* ctx, keel_sl_sync_wait_t* sw,
         }
     }
 
+extern void kova_ws_flush_lifo_slot(void);
+
+    kova_ws_flush_lifo_slot();
     keel_sl_sync_wait_set(ctx, sw);
     ctx->is_sync_block_on = 1;
     if (root_frame) {

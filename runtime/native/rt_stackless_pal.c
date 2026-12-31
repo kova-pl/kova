@@ -60,9 +60,9 @@ typedef struct sl_task_slab_pool {
 } sl_task_slab_pool_t;
 
 typedef struct {
-    void* task;
     _Atomic size_t claimed;
     _Atomic uint32_t gen;
+    _Atomic uint32_t wait_reg_gen;
 } sl_wait_target_t;
 
 typedef struct sl_tw_sleep_pool sl_tw_sleep_pool_t;
@@ -71,6 +71,24 @@ static void sl_tw_pools_destroy(sl_tw_sleep_pool_t** pools, size_t count);
 
 /* Kova owns the record and queues. Keep C-owned storage in the same
  * allocation so that the scheduler needs no additional task allocations. */
+#define SL_LIVE_CHUNK_CAP 1024u
+
+typedef struct sl_live_chunk {
+    struct sl_live_chunk* next;
+    _Atomic(void*) slots[SL_LIVE_CHUNK_CAP];
+} sl_live_chunk_t;
+
+typedef struct sl_live_task_shard {
+    _Alignas(64) keel_lightlock_t lock;
+    sl_live_chunk_t* head;
+    sl_live_chunk_t* tail;
+    size_t tail_used;
+    sl_live_chunk_t* scan_chunk;
+    size_t scan_idx;
+    _Alignas(64) _Atomic uint32_t enum_active;
+} sl_live_task_shard_t;
+_Static_assert(_Alignof(sl_live_task_shard_t) == 64, "live task shard alignment");
+
 typedef struct {
     keel_os_mutex_t gate;
     kova_sched_park_t park;
@@ -79,6 +97,8 @@ typedef struct {
     sl_task_slab_pool_t* slab_pool;
     sl_tw_sleep_pool_t** tw_pools;
     size_t tw_pool_count;
+    sl_live_task_shard_t* live_shards;
+    size_t live_shard_count;
 } sl_sched_platform_t;
 
 typedef struct {
@@ -89,21 +109,39 @@ typedef struct {
 } sl_sched_view_t;
 
 typedef struct {
-    keel_task_ctx_t ctx;
-    _Alignas(max_align_t) uint8_t inline_frame[KEEL_TASK_INLINE_FRAME_BYTES];
-    struct keel_cancel_owner* inherited_cancel;
-    struct keel_cancel_state* saved_cancel;
-    keel_task_envelope_64b_t* saved_envelope;
-    keel_exec_rec_t* bound_carrier;
-    sl_wait_target_t wake_target;
-    _Atomic uint32_t wait_reg_gen;
-    _Atomic(void*) tw_sleep_entry;
-    bool started;
-    sl_task_slab_pool_t* slab_pool;
-    void* slab_next;
-    int32_t slab_owner_idx;
-    uint32_t slab_in_cache;
+    union {
+        keel_task_ctx_t ctx;                                                  /*   0..479 payload (bytes 480..511 are trailing alignment pad) */
+        struct {
+            uint8_t _ctx_bytes[KEEL_TASK_CTX_PAYLOAD_BYTES];                  /*   0..479 */
+            _Alignas(max_align_t) uint8_t inline_frame[KEEL_TASK_INLINE_FRAME_BYTES]; /* 480..671 (192B) */
+            struct keel_cancel_owner* inherited_cancel;                       /* 672..679 */
+            struct keel_cancel_state* saved_cancel;                           /* 680..687 */
+            keel_task_envelope_64b_t* saved_envelope;                         /* 688..695 */
+            keel_exec_rec_t* bound_carrier;                                   /* 696..703 */
+            sl_wait_target_t wake_target;                                     /* 704..719 (claimed, gen, wait_reg_gen) */
+            _Atomic(void*) tw_sleep_entry;                                    /* 720..727 */
+            /* Wave 2/3: 64-bit generation-protected atomic task control word. */
+            _Alignas(8) _Atomic uint64_t ctrl;                                /* 728..735 */
+            void* slab_next;                                                  /* 736..743 */
+            _Atomic uint8_t wait_mode;                                        /* 744 */
+            uint8_t ever_atomic;                                              /* 745 */
+            _Atomic uint8_t force_destroy;                                    /* 746 */
+            bool started;                                                     /* 747 */
+            int16_t slab_owner_idx;                                           /* 748..749 */
+            uint8_t slab_in_cache;                                            /* 750 */
+            /* Persistent across slab recycle (cleared only on fresh alloc). */
+            uint8_t live_linked;                                              /* 751 */
+            _Atomic uint32_t enum_refs;                                       /* 752..755 */
+            uint16_t live_shard;                                              /* 756..757 */
+            uint16_t live_pad;                                                /* 758..759 */
+            _Atomic(void*)* live_slot_ptr;                                    /* 760..767 */
+        };
+    };
 } sl_task_platform_t;
+_Static_assert(offsetof(sl_task_platform_t, inline_frame) == KEEL_TASK_CTX_PAYLOAD_BYTES,
+               "inline_frame must immediately follow keel_task_ctx_t payload (480B)");
+_Static_assert(sizeof(sl_task_platform_t) == 768u,
+               "sl_task_platform_t fits 12 cache lines (1024B total task alloc)");
 
 typedef struct sl_task_view {
     keel_timer_node_t timer;
@@ -348,7 +386,7 @@ static void sl_task_unwind_cleanup(keel_task_ctx_t* ctx, keel_cleanup_reason_t r
 
 void keel_task_ctx_destroy(keel_task_ctx_t* ctx) {
     if (!ctx) return;
-    if (ctx->park_cancel_fn) {
+    if (keel_task_ctx_has_park_cancel(ctx)) {
         void (*cancel_fn)(void*) = ctx->park_cancel_fn;
         void* cancel_arg = ctx->park_cancel_arg;
         ctx->park_cancel_fn = NULL;
@@ -756,6 +794,7 @@ void* kova_sl_sched_raw_ptr(uintptr_t handle) {
 
 #define TASK_PLATFORM_OFFSET(n) (((n) + KEEL_TASK_ENVELOPE_BYTES - 1) & ~(size_t)(KEEL_TASK_ENVELOPE_BYTES - 1))
 #define TASK_ALLOCATION(n) (TASK_PLATFORM_OFFSET(n) + sizeof(sl_task_platform_t))
+_Static_assert(TASK_ALLOCATION(KOVA_T_BYTES) == 1024u, "task allocation fits exact 1024B Darwin bucket");
 _Static_assert(TASK_ALLOCATION(KOVA_T_BYTES) == TASK_ALLOCATION(232), "preserve task allocation size");
 
 #define KEEL_TASK_SLAB_EXT_MAG_CAP 64u
@@ -953,6 +992,15 @@ static void sl_spill_push_chain(sl_task_slab_pool_t* pool, void* head, void* tai
     keel_lightlock_unlock(&pool->spill_gate);
     if (pushed) atomic_fetch_add_explicit(&g_slab_spill_pushes, pushed, memory_order_relaxed);
     if (overflow) {
+        for (void* cur = overflow; cur; ) {
+            sl_task_view_t* v = (sl_task_view_t*)cur;
+            sl_task_platform_t* tp = sl_task_platform_of(v);
+            if (tp->live_linked) {
+                void* sched = (void*)(uintptr_t)((keel_sl_task_layout_t*)v)->sched;
+                if (sched) kova_sl_live_reg_remove(sched, v);
+            }
+            cur = tp->slab_next;
+        }
         uint64_t freed = sl_free_task_chain(overflow);
         atomic_fetch_add_explicit(&g_slab_overflow_frees, freed, memory_order_relaxed);
     }
@@ -1270,6 +1318,60 @@ void kova_sl_slab_stats_read(kova_sl_slab_stats_t* out) {
     };
 }
 
+static bool sl_live_shards_init(sl_sched_platform_t* sp, size_t workers) {
+    size_t count = 4u * sl_next_pow2(workers ? workers : 1u);
+    size_t bytes = count * sizeof(sl_live_task_shard_t);
+    void* mem = NULL;
+#if defined(_WIN32)
+    mem = _aligned_malloc(bytes, _Alignof(sl_live_task_shard_t));
+#else
+    if (posix_memalign(&mem, _Alignof(sl_live_task_shard_t), bytes) != 0) mem = NULL;
+#endif
+    if (!mem) return false;
+    memset(mem, 0, bytes);
+    sl_live_task_shard_t* shards = (sl_live_task_shard_t*)mem;
+    for (size_t i = 0; i < count; ++i) {
+        if (!keel_lightlock_init(&shards[i].lock)) {
+            for (size_t j = 0; j < i; ++j) keel_lightlock_destroy(&shards[j].lock);
+#if defined(_WIN32)
+            _aligned_free(mem);
+#else
+            free(mem);
+#endif
+            return false;
+        }
+        atomic_init(&shards[i].enum_active, 0u);
+    }
+    sp->live_shards = shards;
+    sp->live_shard_count = count;
+    return true;
+}
+
+static void sl_live_shards_destroy(sl_sched_platform_t* sp) {
+    if (!sp->live_shards) return;
+    for (size_t i = 0; i < sp->live_shard_count; ++i) {
+        sl_live_chunk_t* ch = sp->live_shards[i].head;
+        while (ch) {
+            sl_live_chunk_t* next = ch->next;
+            free(ch);
+            ch = next;
+        }
+        sp->live_shards[i].head = NULL;
+        sp->live_shards[i].tail = NULL;
+        sp->live_shards[i].tail_used = 0u;
+        sp->live_shards[i].scan_chunk = NULL;
+        sp->live_shards[i].scan_idx = 0u;
+        keel_lightlock_destroy(&sp->live_shards[i].lock);
+    }
+#if defined(_WIN32)
+    _aligned_free(sp->live_shards);
+#else
+    free(sp->live_shards);
+#endif
+    sp->live_shards = NULL;
+    sp->live_shard_count = 0u;
+}
+
 void* kova_sl_sched_alloc(size_t bytes, size_t workers) {
     const size_t offset = (bytes + _Alignof(sl_sched_platform_t) - 1) &
                           ~(size_t)(_Alignof(sl_sched_platform_t) - 1);
@@ -1295,6 +1397,16 @@ void* kova_sl_sched_alloc(size_t bytes, size_t workers) {
         free(view);
         return NULL;
     }
+    if (!sl_live_shards_init(platform, workers)) {
+        sl_tw_pools_destroy(platform->tw_pools, platform->tw_pool_count);
+        platform->tw_pools = NULL;
+        platform->tw_pool_count = 0u;
+        sl_task_slab_pool_destroy(platform->slab_pool);
+        platform->slab_pool = NULL;
+        keel_os_mutex_destroy(&platform->gate);
+        free(view);
+        return NULL;
+    }
     atomic_init(&platform->park.epoch, 0);
     atomic_init(&platform->park.sleepers, 0);
     atomic_init(&platform->handle, 0u);
@@ -1311,6 +1423,7 @@ void kova_sl_sched_bind_pool(void* sched, void* pool) {
 void kova_sl_sched_free(void* sched) {
     if (!sched) return;
     sl_sched_platform_t* platform = sl_sched_platform_from_view(sched);
+    sl_live_shards_destroy(platform);
     sl_tw_pools_destroy(platform->tw_pools, platform->tw_pool_count);
     platform->tw_pools = NULL;
     platform->tw_pool_count = 0u;
@@ -1332,23 +1445,32 @@ void* kova_sl_task_alloc_for_sched(void* sched, size_t bytes) {
     if (pool) {
         view = sl_task_slab_alloc_raw(pool, &owner_idx);
     }
+    bool from_slab = (view != NULL);
     if (!view) {
         view = keel_task_aligned_alloc(allocation);
         if (!view) return NULL;
     }
-    /* Zero every observable field while skipping the 192B inline_frame payload. */
+    /* Zero every observable field while skipping the 192B inline_frame payload
+     * and preserving slab-persistent live_reg membership across recycles. */
     memset(view, 0, offset + offsetof(sl_task_platform_t, inline_frame));
     sl_task_platform_t* platform = (void*)((char*)view + offset);
+    view->platform = platform; /* Keep platform pointer valid for concurrent retire_all scans. */
     memset((char*)platform + offsetof(sl_task_platform_t, inherited_cancel), 0,
-           sizeof(sl_task_platform_t) - offsetof(sl_task_platform_t, inherited_cancel));
+           offsetof(sl_task_platform_t, live_linked) - offsetof(sl_task_platform_t, inherited_cancel));
     atomic_init(&((keel_sl_task_layout_t*)view)->mail_next, 0);
-    platform->slab_pool = pool;
+    ((keel_sl_task_layout_t*)view)->sched = (uint64_t)(uintptr_t)sched;
     platform->slab_next = NULL;
-    platform->slab_owner_idx = owner_idx;
+    platform->slab_owner_idx = (int16_t)owner_idx;
     platform->slab_in_cache = 0u;
+    if (!from_slab) {
+        atomic_init(&platform->enum_refs, 0u);
+        platform->live_linked = 0u;
+        platform->live_shard = 0u;
+        platform->live_pad = 0u;
+        platform->live_slot_ptr = NULL;
+    }
     keel_task_ctx_t* ctx = &platform->ctx;
     ctx->sched_task_view = view;
-    ctx->inline_frame_ptr = platform->inline_frame;
     ctx->inline_frame_enabled = 1u;
     ctx->inline_frame_in_use = 0u;
     const keel_context_frame_t* parent = keel_current_frame();
@@ -1369,11 +1491,13 @@ void* kova_sl_task_alloc_for_sched(void* sched, size_t bytes) {
     ctx->ctx_frame.deadline_ns = 0;
     platform->inherited_cancel = kova_task_inherit_cancel(keel_task_ambient_cancel());
     ctx->ctx_frame.cancel_state = (struct keel_cancel_state*)platform->inherited_cancel;
-    platform->wake_target.task = view;
     atomic_init(&platform->wake_target.claimed, 0);
     atomic_init(&platform->wake_target.gen, 0);
-    atomic_init(&platform->wait_reg_gen, 0);
+    atomic_init(&platform->wake_target.wait_reg_gen, 0);
     atomic_init(&platform->tw_sleep_entry, NULL);
+    atomic_store_explicit(&platform->ctrl, kova_tc_pack(KOVA_TC_SCHEDULED, false, 0u, 1ULL),
+                          memory_order_release);
+    atomic_store_explicit(&platform->wait_mode, KOVA_WAIT_MODE_LEGACY, memory_order_release);
     keel_async_slab_init(&ctx->arena, KEEL_ASYNC_FRAME_LIMIT);
     view->platform = platform;
     view->slab = &ctx->arena;
@@ -1400,7 +1524,7 @@ void kova_sl_task_release(sl_task_view_t* view) {
     if (ctx->draining_frames || ctx->cleanup_depth)
         keel_rt_fatal_trap("task retired with active deferred cleanup");
     sl_task_unwind_cleanup(ctx, KEEL_CLEANUP_CANCEL);
-    if (ctx->park_cancel_fn) {
+    if (keel_task_ctx_has_park_cancel(ctx)) {
         void (*cancel_fn)(void*) = ctx->park_cancel_fn;
         void* cancel_arg = ctx->park_cancel_arg;
         ctx->park_cancel_fn = NULL;
@@ -1423,9 +1547,31 @@ void kova_sl_task_release(sl_task_view_t* view) {
 void kova_sl_task_recycle(sl_task_view_t* view) {
     if (!view) return;
     sl_task_platform_t* platform = view->platform;
-    sl_task_slab_pool_t* pool = platform ? platform->slab_pool : NULL;
-    if (pool && sl_task_slab_free_raw(pool, view)) {
+    void* sched = (void*)(uintptr_t)((keel_sl_task_layout_t*)view)->sched;
+    sl_task_slab_pool_t* pool = sched ? sl_sched_platform_from_view(sched)->slab_pool : NULL;
+    if (pool && platform && platform->live_linked) {
+        /* P0-2(b): Gate on sticky ever_atomic (never cleared until recycle)
+         * because sl_chan1_wait_resume resets wait_mode to LEGACY before exit. */
+        if (KEEL_UNLIKELY(platform->ever_atomic != 0u)) {
+            if (sched) {
+                sl_sched_platform_t* sp = sl_sched_platform_from_view(sched);
+                /* Paired with retire_all's seq_cst enum_active++ -> load(ctrl):
+                 * only ever_atomic tasks can ever be pinned by retire_all. */
+                atomic_thread_fence(memory_order_seq_cst);
+                sl_live_task_shard_t* shard = &sp->live_shards[platform->live_shard];
+                if (KEEL_UNLIKELY(atomic_load_explicit(&shard->enum_active, memory_order_acquire) != 0u)) {
+                    kova_sl_live_reg_remove(sched, view);
+                }
+            }
+        }
+        if (sl_task_slab_free_raw(pool, view)) {
+            return;
+        }
+    } else if (pool && sl_task_slab_free_raw(pool, view)) {
         return;
+    }
+    if (platform && platform->live_linked) {
+        if (sched) kova_sl_live_reg_remove(sched, view);
     }
     keel_task_aligned_free(view);
 }
@@ -1493,10 +1639,29 @@ keel_execution_stats_t keel_execution_stats(void) {
     };
 }
 
+static KEEL_THREAD_LOCAL uint8_t* g_sl_inline_budget_ptr;
+static KEEL_THREAD_LOCAL bool* g_sl_inline_handoff_ptr;
+
+void kova_sl_set_inline_budget(uint8_t* budget_ptr, bool* handoff_ptr) {
+    g_sl_inline_budget_ptr = budget_ptr;
+    g_sl_inline_handoff_ptr = handoff_ptr;
+}
+
 void kova_sl_bind_ctx(sl_task_view_t* view) {
-    ((keel_sl_task_layout_t*)view)->run.budget = 128;
+    uint8_t* bp = g_sl_inline_budget_ptr;
+    bool* hp = g_sl_inline_handoff_ptr;
+    if (bp && hp && *hp) {
+        ((keel_sl_task_layout_t*)view)->run.budget = *bp;
+    } else {
+        ((keel_sl_task_layout_t*)view)->run.budget = (uint8_t)KOVA_COOP_BUDGET_INIT;
+        if (bp) *bp = (uint8_t)KOVA_COOP_BUDGET_INIT;
+    }
     sl_task_platform_t* platform = view->platform;
     keel_task_ctx_t* ctx = &platform->ctx;
+    /* P0 #4: Retire/reset any completed atomic timer state at the common
+     * dispatch boundary before ANY coroutine body runs (including direct
+     * keel_sl_park_commit(..., KEEL_SL_PARK_TIMER, ...) callers). */
+    kova_sl_task_tw_resume_atomic(ctx);
     platform->bound_carrier = keel_task_current_exec();
     ctx->saved_ctx = keel_sl_swap_ctx(ctx);
     platform->saved_envelope = keel_task_envelope_swap(&ctx->envelope);
@@ -1504,6 +1669,8 @@ void kova_sl_bind_ctx(sl_task_view_t* view) {
 }
 
 void kova_sl_unbind_ctx(sl_task_view_t* view) {
+    uint8_t* bp = g_sl_inline_budget_ptr;
+    if (bp) *bp = ((keel_sl_task_layout_t*)view)->run.budget;
     sl_task_platform_t* platform = view->platform;
     keel_task_ctx_t* ctx = &platform->ctx;
     if (ctx->cleanup_depth) {
@@ -1537,9 +1704,15 @@ bool kova_sl_task_is_m23(sl_task_view_t* view) {
 int32_t kova_sl_task_step_m23(sl_task_view_t* view) {
     keel_task_ctx_t* ctx = &view->platform->ctx;
     if (!ctx->m23_started) {
+        keel_sl_init_fn_t init_fn = ctx->init_fn;
+        void* init_arg = ctx->init_arg;
+        void* init_out = ctx->init_out;
+        ctx->park_cancel_fn = NULL;
+        ctx->park_cancel_arg = NULL;
+        ctx->park_deadline_ns = 0ULL;
         ctx->m23_started = 1;
-        if (ctx->init_fn) {
-            keel_coro_frame_hdr_t* root = ctx->init_fn(ctx, ctx->init_arg, ctx->init_out);
+        if (init_fn) {
+            keel_coro_frame_hdr_t* root = init_fn(ctx, init_arg, init_out);
             if (root) {
                 ctx->active_frame = root;
                 ctx->frame_head = &root->async_hdr;
@@ -1551,6 +1724,12 @@ int32_t kova_sl_task_step_m23(sl_task_view_t* view) {
 
 extern bool kova_sl_scope_child_abort_unstarted(keel_sl_init_fn_t init_fn, void* raw_desc);
 
+bool kova_sl_task_in_cleanup(sl_task_view_t* view) {
+    if (!view) return false;
+    const keel_task_ctx_t* ctx = &view->platform->ctx;
+    return ctx->draining_frames != 0u || ctx->cleanup_depth != 0u;
+}
+
 void kova_sl_task_unwind_cleanup(sl_task_view_t* view) {
     if (!view) return;
     sl_task_unwind_cleanup(&view->platform->ctx, KEEL_CLEANUP_CANCEL);
@@ -1559,8 +1738,12 @@ void kova_sl_task_unwind_cleanup(sl_task_view_t* view) {
 int32_t kova_sl_task_cancel_m23(sl_task_view_t* view) {
     if (!view) return KEEL_POLL_READY;
     keel_task_ctx_t* ctx = &view->platform->ctx;
-    sl_task_unwind_cleanup(ctx, KEEL_CLEANUP_CANCEL);
-    if (ctx->park_cancel_fn) {
+    const bool in_cleanup = (ctx->draining_frames != 0u || ctx->cleanup_depth != 0u);
+    /* M5-BUG-1: Do NOT unwind ctx->cleanup_top before keel_sl_trampoline_cancel!
+     * Active task-local/context bindings must remain live while compiler-generated
+     * frame destructors execute deferred pops and dependent defers; any remaining
+     * orphaned native cleanups are unwound after frame destruction returns READY. */
+    if (!in_cleanup && keel_task_ctx_has_park_cancel(ctx)) {
         void (*cancel_fn)(void*) = ctx->park_cancel_fn;
         void* cancel_arg = ctx->park_cancel_arg;
         ctx->park_cancel_fn = NULL;
@@ -1569,11 +1752,12 @@ int32_t kova_sl_task_cancel_m23(sl_task_view_t* view) {
     }
     if (!ctx->is_m23_frame) return KEEL_POLL_READY;
     if (!ctx->m23_started) {
-        ctx->m23_started = 1;
         keel_sl_init_fn_t init_fn = ctx->init_fn;
         void* init_arg = ctx->init_arg;
-        ctx->init_fn = NULL;
-        ctx->init_arg = NULL;
+        ctx->park_cancel_fn = NULL;
+        ctx->park_cancel_arg = NULL;
+        ctx->park_deadline_ns = 0ULL;
+        ctx->m23_started = 1;
         (void)kova_sl_scope_child_abort_unstarted(init_fn, init_arg);
     }
     const int32_t status = keel_sl_trampoline_cancel(ctx);
@@ -1606,13 +1790,16 @@ uint32_t kova_sl_task_park_kind(sl_task_view_t* view) {
 }
 
 uint64_t kova_sl_task_park_deadline(sl_task_view_t* view) {
-    return view ? view->platform->ctx.park_deadline_ns : 0;
+    if (!view) return 0;
+    keel_task_ctx_t* ctx = &view->platform->ctx;
+    return (!ctx->is_m23_frame || ctx->m23_started) ? ctx->park_deadline_ns : 0;
 }
 
 void kova_sl_task_clear_park(sl_task_view_t* view) {
     if (!view) return;
-    view->platform->ctx.park_kind = KEEL_SL_PARK_NONE;
-    view->platform->ctx.park_deadline_ns = 0;
+    keel_task_ctx_t* ctx = &view->platform->ctx;
+    ctx->park_kind = KEEL_SL_PARK_NONE;
+    if (!ctx->is_m23_frame || ctx->m23_started) ctx->park_deadline_ns = 0;
 }
 
 const keel_async_frame_hdr_t* kova_sl_task_frame_head(sl_task_view_t* view) {
@@ -1657,6 +1844,7 @@ enum {
 };
 
 #define SL_TW_SLAB_CAP 256u
+#define SL_TW_GEN_ATOMIC_BIT (1ULL << 63)
 
 typedef struct sl_tw_sleep_entry sl_tw_sleep_entry_t;
 
@@ -1666,10 +1854,11 @@ struct sl_tw_sleep_entry {
     void* task_view;
     sl_tw_sleep_pool_t* pool;
     sl_tw_sleep_entry_t* free_next;
-    uint32_t wake_gen;
+    uint64_t wake_gen; /* Legacy 32-bit gen, or (ctrl_gen | SL_TW_GEN_ATOMIC_BIT) */
     _Atomic uint32_t detach_state;
     _Atomic uint32_t refs;
 };
+_Static_assert(sizeof(sl_tw_sleep_entry_t) == 144u, "sl_tw_sleep_entry_t keeps 144B size");
 
 typedef struct sl_tw_sleep_slab {
     struct sl_tw_sleep_slab* next;
@@ -1827,7 +2016,11 @@ static sl_tw_sleep_entry_t* sl_tw_sleep_alloc(sl_tw_sleep_pool_t* pool) {
 
 static void sl_tw_sleep_drop(sl_tw_sleep_entry_t* e) {
     if (!e) return;
-    if (atomic_fetch_sub_explicit(&e->refs, 1u, memory_order_acq_rel) != 1u) return;
+    uint32_t prev = atomic_fetch_sub_explicit(&e->refs, 1u, memory_order_acq_rel);
+    if (prev == 0u) {
+        keel_rt_fatal_trap("sl_tw_sleep_entry refcount underflow");
+    }
+    if (prev != 1u) return;
     sl_tw_sleep_pool_t* pool = e->pool;
     if (!pool) {
         free(e);
@@ -1871,7 +2064,25 @@ static void sl_tw_sleep_fire(kova_tw_entry_t* tw, void* raw) {
     void* slot = kova_sl_sched_reg_acquire(e->sched_handle, &sched);
     if (slot && sched) {
         atomic_fetch_add_explicit(&g_sl_tw_fired, 1u, memory_order_relaxed);
-        kova_sl_timer_wheel_wake(sched, e->task_view, e->wake_gen);
+        if ((e->wake_gen & SL_TW_GEN_ATOMIC_BIT) != 0ULL) {
+            uint64_t ctrl_gen = e->wake_gen & ~SL_TW_GEN_ATOMIC_BIT;
+            void* task = e->task_view;
+            sl_task_platform_t* p = ((sl_task_view_t*)task)->platform;
+            int32_t wres = kova_sl_tc_wake_gen(task, ctrl_gen);
+            void* cur = e;
+            if (p && atomic_compare_exchange_strong_explicit(&p->tw_sleep_entry, &cur, NULL,
+                                                             memory_order_acq_rel,
+                                                             memory_order_acquire)) {
+                sl_tw_sleep_drop(e);
+            }
+            atomic_store_explicit(&e->detach_state, SL_TW_DETACH_DONE, memory_order_release);
+            if (wres == KOVA_TC_WAKE_PUBLISH) {
+                kova_sl_ready_publish_atomic(sched, task, true);
+            }
+            kova_sl_sched_reg_release(slot);
+            return;
+        }
+        kova_sl_timer_wheel_wake(sched, e->task_view, (uint32_t)e->wake_gen);
         kova_sl_sched_reg_release(slot);
     }
     atomic_store_explicit(&e->detach_state, SL_TW_DETACH_DONE, memory_order_release);
@@ -1880,6 +2091,118 @@ static void sl_tw_sleep_fire(kova_tw_entry_t* tw, void* raw) {
 static void sl_tw_sleep_reclaim(kova_tw_entry_t* tw, void* raw) {
     (void)tw;
     sl_tw_sleep_drop((sl_tw_sleep_entry_t*)raw);
+}
+
+/* Wave 3: Batched WakeList[32] timer expiration callback.
+ * Acquires sched_reg ONCE per same-scheduler batch, wakes atomic tasks with ZERO
+ * S_GATE locks, clears tw_sleep_entry + marks DONE before publishing, and issues
+ * ONE batched deque submit + at most ONE idle notification per 32-entry batch! */
+static void kova_sl_tw_fire_batch(kova_tw_entry_t** entries, size_t count) {
+    sl_tw_sleep_entry_t* active[KOVA_TW_WAKE_BATCH_CAP];
+    size_t active_n = 0;
+    for (size_t i = 0; i < count; ++i) {
+        kova_tw_entry_t* tw = entries[i];
+        if (tw->on_fire != sl_tw_sleep_fire) {
+            if (tw->on_fire) tw->on_fire(tw, tw->arg);
+            continue;
+        }
+        sl_tw_sleep_entry_t* e = (sl_tw_sleep_entry_t*)tw->arg;
+        uint32_t expected = SL_TW_DETACH_ACTIVE;
+        if (atomic_compare_exchange_strong_explicit(&e->detach_state, &expected,
+                                                    SL_TW_DETACH_FIRING,
+                                                    memory_order_acq_rel,
+                                                    memory_order_acquire)) {
+            active[active_n++] = e;
+        }
+    }
+    if (!active_n) return;
+
+    uint64_t total_fired = 0;
+    bool handled[KOVA_TW_WAKE_BATCH_CAP];
+    memset(handled, 0, active_n * sizeof(bool));
+
+    for (size_t i = 0; i < active_n; ++i) {
+        if (handled[i]) continue;
+        uintptr_t group_handle = active[i]->sched_handle;
+        void* sched = NULL;
+        void* slot = kova_sl_sched_reg_acquire(group_handle, &sched);
+        if (!slot || !sched) {
+            for (size_t j = i; j < active_n; ++j) {
+                if (!handled[j] && active[j]->sched_handle == group_handle) {
+                    handled[j] = true;
+                    atomic_store_explicit(&active[j]->detach_state, SL_TW_DETACH_DONE,
+                                          memory_order_release);
+                }
+            }
+            if (slot) kova_sl_sched_reg_release(slot);
+            continue;
+        }
+        void* pub_tasks[KOVA_TW_WAKE_BATCH_CAP];
+        size_t pub_n = 0;
+        for (size_t j = i; j < active_n; ++j) {
+            if (handled[j] || active[j]->sched_handle != group_handle) continue;
+            handled[j] = true;
+            sl_tw_sleep_entry_t* e = active[j];
+            ++total_fired;
+            if ((e->wake_gen & SL_TW_GEN_ATOMIC_BIT) != 0ULL) {
+                uint64_t ctrl_gen = e->wake_gen & ~SL_TW_GEN_ATOMIC_BIT;
+                void* task = e->task_view;
+                sl_task_platform_t* p = ((sl_task_view_t*)task)->platform;
+                int32_t wres = kova_sl_tc_wake_gen(task, ctrl_gen);
+                void* cur = e;
+                if (p && atomic_compare_exchange_strong_explicit(&p->tw_sleep_entry, &cur, NULL,
+                                                                 memory_order_acq_rel,
+                                                                 memory_order_acquire)) {
+                    sl_tw_sleep_drop(e);
+                }
+                atomic_store_explicit(&e->detach_state, SL_TW_DETACH_DONE, memory_order_release);
+                if (wres == KOVA_TC_WAKE_PUBLISH) {
+                    pub_tasks[pub_n++] = task;
+                }
+            } else {
+                kova_sl_timer_wheel_wake(sched, e->task_view, (uint32_t)e->wake_gen);
+                atomic_store_explicit(&e->detach_state, SL_TW_DETACH_DONE, memory_order_release);
+            }
+        }
+        if (pub_n) {
+            kova_sl_ready_publish_batch_atomic(sched, pub_tasks, pub_n);
+        }
+        kova_sl_sched_reg_release(slot);
+    }
+    if (total_fired) {
+        atomic_fetch_add_explicit(&g_sl_tw_fired, total_fired, memory_order_relaxed);
+    }
+}
+
+static void sl_tw_atomic_cancel_cb(void* raw_task) {
+    void* task = raw_task;
+    if (!task) return;
+    uint64_t gen = kova_sl_task_get_active_gen(task);
+    uintptr_t pending = kova_sl_task_tw_take_locked(task);
+    if (pending) kova_sl_task_tw_finish_detach(pending);
+    if (gen != 0ULL) {
+        kova_sl_wait_wake_ctrl(task, gen, 0);
+    }
+}
+
+void kova_sl_task_tw_resume_atomic(keel_task_ctx_t* ctx) {
+    if (!ctx || !ctx->sched_task_view) return;
+    void* task = ctx->sched_task_view;
+    sl_task_platform_t* p = ((sl_task_view_t*)task)->platform;
+    if (!p) return;
+    if (atomic_load_explicit(&p->wait_mode, memory_order_acquire) != KOVA_WAIT_MODE_ATOMIC ||
+        !keel_task_ctx_has_park_cancel(ctx) ||
+        ctx->park_cancel_fn != sl_tw_atomic_cancel_cb) {
+        return;
+    }
+    kova_sl_tc_drain_leases(task);
+    if (atomic_load_explicit(&p->tw_sleep_entry, memory_order_acquire) != NULL) {
+        uintptr_t pending = kova_sl_task_tw_take_locked(task);
+        if (pending) kova_sl_task_tw_finish_detach(pending);
+    }
+    ctx->park_cancel_fn = NULL;
+    ctx->park_cancel_arg = NULL;
+    kova_sl_task_set_wait_mode(task, KOVA_WAIT_MODE_LEGACY, 0ULL);
 }
 
 bool kova_sl_task_tw_arm(void* sched, void* task, uint64_t deadline_ns) {
@@ -1892,6 +2215,7 @@ bool kova_sl_task_tw_arm(void* sched, void* task, uint64_t deadline_ns) {
     if (widx < 0) return false;
     kova_timer_wheel_t* tw = kova_ws_worker_timer_wheel(sv->pool, (size_t)widx);
     if (!tw) return false;
+    if (!tw->on_fire_batch) tw->on_fire_batch = kova_sl_tw_fire_batch;
     uint64_t now = keel_monotonic_now_ns();
     if (deadline_ns <= now) return false;
     uint64_t delta = deadline_ns - now;
@@ -1913,7 +2237,7 @@ bool kova_sl_task_tw_arm(void* sched, void* task, uint64_t deadline_ns) {
     e->tw.arg = e;
     e->sched_handle = sched_handle;
     e->task_view = task;
-    e->wake_gen = gen;
+    e->wake_gen = (uint64_t)gen;
     atomic_init(&e->detach_state, SL_TW_DETACH_ACTIVE);
     atomic_init(&e->refs, 2u);
     atomic_store_explicit(&p->tw_sleep_entry, e, memory_order_release);
@@ -1928,62 +2252,101 @@ bool kova_sl_task_tw_has_entry(void* task) {
     return p && atomic_load_explicit(&p->tw_sleep_entry, memory_order_acquire) != NULL;
 }
 
-/* Strictly called under S_GATE! Retires ACTIVE (via nonblocking cancel) or
- * already-DONE entries immediately and clears p->tw_sleep_entry. Leaves an
- * in-flight FIRING entry untouched for kova_sl_task_tw_take_locked. */
+#define SL_TW_CLAIMED_SENTINEL ((void*)(uintptr_t)1)
+
+/* Strictly called under S_GATE (nonblocking)! Uses SL_TW_CLAIMED_SENTINEL to
+ * acquire exclusive transient ownership of p->tw_sleep_entry so legacy detach
+ * and atomic abort/take can NEVER double-drop the task-side reference.
+ * Leaves an in-flight FIRING entry restored for take_locked/finish_detach. */
 bool kova_sl_task_tw_detach_locked(void* task) {
     if (!task) return false;
-    sl_task_platform_t* p = ((sl_task_view_t*)task)->platform;
+    sl_task_platform_t* p = sl_task_platform_of((sl_task_view_t*)task);
     if (!p) return false;
-    sl_tw_sleep_entry_t* e = atomic_load_explicit(&p->tw_sleep_entry, memory_order_acquire);
-    if (!e) return false;
-    uint32_t expected = SL_TW_DETACH_ACTIVE;
-    if (atomic_compare_exchange_strong_explicit(&e->detach_state, &expected,
-                                                SL_TW_DETACH_DETACHED,
-                                                memory_order_acq_rel,
-                                                memory_order_acquire)) {
-        atomic_store_explicit(&p->tw_sleep_entry, NULL, memory_order_release);
-        if (kova_timer_wheel_cancel(&e->tw)) {
-            atomic_fetch_add_explicit(&g_sl_tw_canceled, 1u, memory_order_relaxed);
+    for (;;) {
+        void* raw = atomic_load_explicit(&p->tw_sleep_entry, memory_order_acquire);
+        if (!raw || raw == SL_TW_CLAIMED_SENTINEL) return false;
+        if (!atomic_compare_exchange_weak_explicit(&p->tw_sleep_entry, &raw,
+                                                   SL_TW_CLAIMED_SENTINEL,
+                                                   memory_order_acq_rel,
+                                                   memory_order_acquire)) {
+            continue;
         }
-        sl_tw_sleep_drop(e);
-        return true;
+        sl_tw_sleep_entry_t* e = (sl_tw_sleep_entry_t*)raw;
+        uint32_t expected = SL_TW_DETACH_ACTIVE;
+        if (atomic_compare_exchange_strong_explicit(&e->detach_state, &expected,
+                                                    SL_TW_DETACH_DETACHED,
+                                                    memory_order_acq_rel,
+                                                    memory_order_acquire)) {
+            uint64_t wake_gen = e->wake_gen;
+            atomic_store_explicit(&p->tw_sleep_entry, NULL, memory_order_release);
+            if (kova_timer_wheel_cancel(&e->tw)) {
+                atomic_fetch_add_explicit(&g_sl_tw_canceled, 1u, memory_order_relaxed);
+            }
+            sl_tw_sleep_drop(e);
+            /* P0 #1: If a legacy S_GATE cancel detached an atomic-mode timer,
+             * wake the task through the atomic control protocol so it can never
+             * stay stranded in KOVA_TC_PARKED. */
+            if ((wake_gen & SL_TW_GEN_ATOMIC_BIT) != 0ULL) {
+                kova_sl_wait_wake_ctrl(task, wake_gen & ~SL_TW_GEN_ATOMIC_BIT, 0);
+            }
+            return true;
+        }
+        if (expected == SL_TW_DETACH_DONE) {
+            atomic_store_explicit(&p->tw_sleep_entry, NULL, memory_order_release);
+            sl_tw_sleep_drop(e);
+            return true;
+        }
+        if (expected == SL_TW_DETACH_FIRING) {
+            atomic_store_explicit(&p->tw_sleep_entry, e, memory_order_release);
+            return false;
+        }
+        keel_rt_fatal_trap("duplicate timer entry detach in detach_locked");
+        return false;
     }
-    if (expected == SL_TW_DETACH_DONE) {
-        atomic_store_explicit(&p->tw_sleep_entry, NULL, memory_order_release);
-        sl_tw_sleep_drop(e);
-        return true;
-    }
-    return false;
 }
 
-/* Strictly called under S_GATE on completion/destroy paths (or sole-owner
- * standalone release). Atomically takes sole ownership of the task-side ref:
+/* Atomically claims sole permanent ownership of the task-side ref (spinning
+ * briefly if detach_locked transiently holds SL_TW_CLAIMED_SENTINEL):
  * ACTIVE/DONE are dropped immediately and return 0; FIRING returns the handle
  * so the caller waits outside S_GATE via kova_sl_task_tw_finish_detach. */
 uintptr_t kova_sl_task_tw_take_locked(void* task) {
     if (!task) return 0u;
-    sl_task_platform_t* p = ((sl_task_view_t*)task)->platform;
+    sl_task_platform_t* p = sl_task_platform_of((sl_task_view_t*)task);
     if (!p) return 0u;
-    sl_tw_sleep_entry_t* e = atomic_exchange_explicit(&p->tw_sleep_entry, NULL,
-                                                      memory_order_acq_rel);
-    if (!e) return 0u;
-    uint32_t expected = SL_TW_DETACH_ACTIVE;
-    if (atomic_compare_exchange_strong_explicit(&e->detach_state, &expected,
-                                                SL_TW_DETACH_DETACHED,
-                                                memory_order_acq_rel,
-                                                memory_order_acquire)) {
-        if (kova_timer_wheel_cancel(&e->tw)) {
-            atomic_fetch_add_explicit(&g_sl_tw_canceled, 1u, memory_order_relaxed);
+    for (;;) {
+        void* raw = atomic_load_explicit(&p->tw_sleep_entry, memory_order_acquire);
+        if (!raw) return 0u;
+        if (raw == SL_TW_CLAIMED_SENTINEL) {
+            keel_wait_spin_pause();
+            continue;
         }
-        sl_tw_sleep_drop(e);
+        if (!atomic_compare_exchange_weak_explicit(&p->tw_sleep_entry, &raw, NULL,
+                                                   memory_order_acq_rel,
+                                                   memory_order_acquire)) {
+            continue;
+        }
+        sl_tw_sleep_entry_t* e = (sl_tw_sleep_entry_t*)raw;
+        uint32_t expected = SL_TW_DETACH_ACTIVE;
+        if (atomic_compare_exchange_strong_explicit(&e->detach_state, &expected,
+                                                    SL_TW_DETACH_DETACHED,
+                                                    memory_order_acq_rel,
+                                                    memory_order_acquire)) {
+            if (kova_timer_wheel_cancel(&e->tw)) {
+                atomic_fetch_add_explicit(&g_sl_tw_canceled, 1u, memory_order_relaxed);
+            }
+            sl_tw_sleep_drop(e);
+            return 0u;
+        }
+        if (expected == SL_TW_DETACH_DONE) {
+            sl_tw_sleep_drop(e);
+            return 0u;
+        }
+        if (expected == SL_TW_DETACH_FIRING) {
+            return (uintptr_t)e;
+        }
+        keel_rt_fatal_trap("duplicate timer entry detach in take_locked");
         return 0u;
     }
-    if (expected == SL_TW_DETACH_DONE) {
-        sl_tw_sleep_drop(e);
-        return 0u;
-    }
-    return (uintptr_t)e;
 }
 
 /* Strictly called OUTSIDE S_GATE after kova_sl_task_tw_take_locked. */
@@ -1995,6 +2358,38 @@ void kova_sl_task_tw_finish_detach(uintptr_t pending) {
         keel_wait_spin_pause();
     }
     sl_tw_sleep_drop(e);
+}
+
+/* Test-only helper: arms a real pooled sl_tw_sleep_entry_t (refs=2) onto tw
+ * so unit tests can deterministically race detach_locked / take_locked / tick. */
+bool kova_sl_task_tw_test_arm(void* sched, void* task, kova_timer_wheel_t* tw,
+                              uint64_t deadline_ns, bool atomic_mode) {
+    if (!sched || !task || !tw) return false;
+    sl_sched_platform_t* sp = sl_sched_platform_from_view(sched);
+    if (!sp->tw_pools || !sp->tw_pools[0]) return false;
+    uintptr_t sched_handle = kova_sl_sched_handle(sched);
+    if (!sched_handle) return false;
+    sl_task_platform_t* p = sl_task_platform_of((sl_task_view_t*)task);
+    if (!p || atomic_load_explicit(&p->tw_sleep_entry, memory_order_acquire) != NULL) return false;
+    if (!tw->on_fire_batch) tw->on_fire_batch = kova_sl_tw_fire_batch;
+    sl_tw_sleep_entry_t* e = sl_tw_sleep_alloc(sp->tw_pools[0]);
+    if (!e) return false;
+    uint64_t now = keel_monotonic_now_ns();
+    e->tw = (kova_tw_entry_t){0};
+    e->tw.on_fire = sl_tw_sleep_fire;
+    e->tw.on_reclaim = sl_tw_sleep_reclaim;
+    e->tw.arg = e;
+    e->sched_handle = sched_handle;
+    e->task_view = task;
+    e->wake_gen = atomic_mode ? (1ULL | SL_TW_GEN_ATOMIC_BIT) : 1ULL;
+    atomic_init(&e->detach_state, SL_TW_DETACH_ACTIVE);
+    atomic_init(&e->refs, 2u);
+    kova_timer_wheel_insert_owner(tw, &e->tw, deadline_ns, now);
+    atomic_store_explicit(&p->tw_sleep_entry, e, memory_order_release);
+    if (atomic_mode) {
+        kova_sl_task_set_wait_mode(task, KOVA_WAIT_MODE_ATOMIC, 1ULL);
+    }
+    return true;
 }
 
 void kova_sl_tw_stats_read(uint64_t* armed, uint64_t* fired, uint64_t* canceled) {
@@ -2041,12 +2436,12 @@ static uint32_t sl_next_nonzero_gen(_Atomic uint32_t* slot) {
 uint32_t kova_sl_task_begin_wait_gen(keel_task_ctx_t* ctx) {
     if (!ctx || !ctx->sched_task_view) return 0u;
     sl_task_view_t* view = (sl_task_view_t*)ctx->sched_task_view;
-    return sl_next_nonzero_gen(&view->platform->wait_reg_gen);
+    return sl_next_nonzero_gen(&view->platform->wake_target.wait_reg_gen);
 }
 
 uint32_t kova_sl_task_begin_wait_gen_task(sl_task_view_t* view) {
     if (!view || !view->platform) return 0u;
-    return sl_next_nonzero_gen(&view->platform->wait_reg_gen);
+    return sl_next_nonzero_gen(&view->platform->wake_target.wait_reg_gen);
 }
 
 void kova_sl_task_invalidate_wait_gen(keel_task_ctx_t* ctx, uint32_t expected_gen) {
@@ -2054,7 +2449,7 @@ void kova_sl_task_invalidate_wait_gen(keel_task_ctx_t* ctx, uint32_t expected_ge
     sl_task_view_t* view = (sl_task_view_t*)ctx->sched_task_view;
     uint32_t next = expected_gen + 1u;
     if (next == 0u) next = 1u;
-    (void)atomic_compare_exchange_strong_explicit(&view->platform->wait_reg_gen,
+    (void)atomic_compare_exchange_strong_explicit(&view->platform->wake_target.wait_reg_gen,
                                                   &expected_gen, next,
                                                   memory_order_acq_rel,
                                                   memory_order_relaxed);
@@ -2062,7 +2457,7 @@ void kova_sl_task_invalidate_wait_gen(keel_task_ctx_t* ctx, uint32_t expected_ge
 
 uint32_t kova_sl_task_wait_gen(sl_task_view_t* view) {
     return view && view->platform
-        ? atomic_load_explicit(&view->platform->wait_reg_gen, memory_order_acquire)
+        ? atomic_load_explicit(&view->platform->wake_target.wait_reg_gen, memory_order_acquire)
         : 0u;
 }
 
@@ -2082,7 +2477,8 @@ static void sl_wait_release(keel_wake_target_t* target) {
 
 static void sl_wait_wake(keel_wake_target_t* target) {
     sl_wait_target_t* wake = (void*)target;
-    sl_task_view_t* view = wake->task;
+    sl_task_platform_t* plat = (sl_task_platform_t*)((char*)wake - offsetof(sl_task_platform_t, wake_target));
+    sl_task_view_t* view = (sl_task_view_t*)((char*)plat - TASK_PLATFORM_OFFSET(KOVA_T_BYTES));
     uint32_t gen = atomic_load_explicit(&wake->gen, memory_order_acquire);
     keel_wait_gate_lock(&view->wait->gate);
     keel_wait_outcome_t outcome = keel_wait_op_outcome(view->wait);
@@ -2533,3 +2929,1072 @@ void KEEL_ENTRY_FALLBACK(int64_t entry, int64_t arg) {
     keel_trap("virtual-thread spawn requires keel_vthread_entry");
 }
 #undef KEEL_ENTRY_FALLBACK
+
+/* ============================================================
+ * Wave 2: 64-bit Atomic Task Control Word, Sharded Live-Task
+ * Registry, and S_GATE-Free Park/Wake/Cancel Bridge
+ * ============================================================ */
+
+static _Atomic bool g_w2_stats_enabled;
+static _Atomic uint64_t g_w2_gate_park;
+static _Atomic uint64_t g_w2_gate_wake;
+static _Atomic uint64_t g_w2_gate_resume_drain;
+static _Atomic uint64_t g_w2_tc_park_atomic;
+static _Atomic uint64_t g_w2_tc_wake_atomic;
+static _Atomic uint64_t g_w2_tc_early_notified;
+static _Atomic uint64_t g_w2_tc_ready_held;
+static _Atomic uint64_t g_w2_tc_cancel_leases;
+static _Atomic uint64_t g_w2_tc_cancel_overflows;
+static _Atomic uint64_t g_w2_tc_stale_wakes;
+static _Atomic uint64_t g_w2_tc_gen_exhaustions;
+static _Atomic uint64_t g_w2_live_reg_inserts;
+static _Atomic uint64_t g_w2_live_reg_removes;
+static _Atomic uint64_t g_w2_chan1_fast_hits;
+static _Atomic uint64_t g_w2_chan1_compact_parks;
+static _Atomic uint64_t g_w2_chan1_direct_handoffs;
+static _Atomic uint64_t g_w2_chan1_generic_waits;
+static _Atomic uint64_t g_w2_lifo_inline_dispatches;
+static _Atomic uint64_t g_w2_lifo_evictions;
+
+#define W2_INC(counter)                                                                  \
+    do {                                                                                 \
+        if (KEEL_UNLIKELY(atomic_load_explicit(&g_w2_stats_enabled,                      \
+                                               memory_order_relaxed))) {                 \
+            atomic_fetch_add_explicit(&(counter), 1u, memory_order_relaxed);             \
+        }                                                                                \
+    } while (0)
+
+void kova_sl_wave2_stats_enable(bool enabled) {
+    atomic_store_explicit(&g_w2_stats_enabled, enabled, memory_order_release);
+}
+
+void kova_sl_wave2_stats_reset(void) {
+    atomic_store_explicit(&g_w2_stats_enabled, true, memory_order_release);
+    atomic_store_explicit(&g_w2_gate_park, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_w2_gate_wake, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_w2_gate_resume_drain, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_w2_tc_park_atomic, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_w2_tc_wake_atomic, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_w2_tc_early_notified, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_w2_tc_ready_held, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_w2_tc_cancel_leases, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_w2_tc_cancel_overflows, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_w2_tc_stale_wakes, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_w2_tc_gen_exhaustions, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_w2_live_reg_inserts, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_w2_live_reg_removes, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_w2_chan1_fast_hits, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_w2_chan1_compact_parks, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_w2_chan1_direct_handoffs, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_w2_chan1_generic_waits, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_w2_lifo_inline_dispatches, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_w2_lifo_evictions, 0u, memory_order_relaxed);
+}
+
+void kova_sl_wave2_stats_read(kova_sl_wave2_stats_t* out) {
+    if (!out) return;
+    *out = (kova_sl_wave2_stats_t){
+        .sched_gate_park = atomic_load_explicit(&g_w2_gate_park, memory_order_relaxed),
+        .sched_gate_wake = atomic_load_explicit(&g_w2_gate_wake, memory_order_relaxed),
+        .sched_gate_resume_drain = atomic_load_explicit(&g_w2_gate_resume_drain, memory_order_relaxed),
+        .tc_park_atomic = atomic_load_explicit(&g_w2_tc_park_atomic, memory_order_relaxed),
+        .tc_wake_atomic = atomic_load_explicit(&g_w2_tc_wake_atomic, memory_order_relaxed),
+        .tc_early_notified = atomic_load_explicit(&g_w2_tc_early_notified, memory_order_relaxed),
+        .tc_ready_held = atomic_load_explicit(&g_w2_tc_ready_held, memory_order_relaxed),
+        .tc_cancel_leases = atomic_load_explicit(&g_w2_tc_cancel_leases, memory_order_relaxed),
+        .tc_cancel_overflows = atomic_load_explicit(&g_w2_tc_cancel_overflows, memory_order_relaxed),
+        .tc_stale_wakes = atomic_load_explicit(&g_w2_tc_stale_wakes, memory_order_relaxed),
+        .tc_gen_exhaustions = atomic_load_explicit(&g_w2_tc_gen_exhaustions, memory_order_relaxed),
+        .live_reg_inserts = atomic_load_explicit(&g_w2_live_reg_inserts, memory_order_relaxed),
+        .live_reg_removes = atomic_load_explicit(&g_w2_live_reg_removes, memory_order_relaxed),
+        .chan1_fast_hits = atomic_load_explicit(&g_w2_chan1_fast_hits, memory_order_relaxed),
+        .chan1_compact_parks = atomic_load_explicit(&g_w2_chan1_compact_parks, memory_order_relaxed),
+        .chan1_direct_handoffs = atomic_load_explicit(&g_w2_chan1_direct_handoffs, memory_order_relaxed),
+        .chan1_generic_waits = atomic_load_explicit(&g_w2_chan1_generic_waits, memory_order_relaxed),
+        .lifo_inline_dispatches = atomic_load_explicit(&g_w2_lifo_inline_dispatches, memory_order_relaxed),
+        .lifo_evictions = atomic_load_explicit(&g_w2_lifo_evictions, memory_order_relaxed),
+    };
+}
+
+void kova_sl_wave2_stat_inc_gate_park(void) { W2_INC(g_w2_gate_park); }
+void kova_sl_wave2_stat_inc_gate_wake(void) { W2_INC(g_w2_gate_wake); }
+void kova_sl_wave2_stat_inc_gate_resume_drain(void) { W2_INC(g_w2_gate_resume_drain); }
+void kova_sl_wave2_stat_inc_lifo_inline(void) { W2_INC(g_w2_lifo_inline_dispatches); }
+void kova_sl_wave2_stat_inc_lifo_evict(void) { W2_INC(g_w2_lifo_evictions); }
+void kova_sl_wave2_stat_inc_chan1_fast(void) { W2_INC(g_w2_chan1_fast_hits); }
+void kova_sl_wave2_stat_inc_chan1_compact_park(void) { W2_INC(g_w2_chan1_compact_parks); }
+void kova_sl_wave2_stat_inc_chan1_handoff(void) { W2_INC(g_w2_chan1_direct_handoffs); }
+void kova_sl_wave2_stat_inc_chan1_generic(void) { W2_INC(g_w2_chan1_generic_waits); }
+
+static inline sl_task_platform_t* sl_plat(void* task) {
+    return task ? sl_task_platform_of((sl_task_view_t*)task) : NULL;
+}
+
+void kova_sl_tc_init(void* task, bool scheduled) {
+    sl_task_platform_t* p = sl_plat(task);
+    if (!p) return;
+    uint32_t phase = scheduled ? KOVA_TC_SCHEDULED : KOVA_TC_RUNNING;
+    atomic_store_explicit(&p->ctrl, kova_tc_pack(phase, false, 0u, 1ULL), memory_order_release);
+}
+
+uint64_t kova_sl_tc_load(void* task) {
+    sl_task_platform_t* p = sl_plat(task);
+    return p ? atomic_load_explicit(&p->ctrl, memory_order_acquire) : 0ULL;
+}
+
+bool kova_sl_tc_claim_scheduled(void* task) {
+    sl_task_platform_t* p = sl_plat(task);
+    if (!p) return false;
+    uint64_t cur = atomic_load_explicit(&p->ctrl, memory_order_acquire);
+    for (;;) {
+        if (kova_tc_phase(cur) != KOVA_TC_SCHEDULED) return false;
+        if (kova_tc_inflight(cur) != 0u) return false;
+        uint64_t desired = kova_tc_pack(KOVA_TC_RUNNING, kova_tc_cancel_req(cur),
+                                        0u, kova_tc_gen(cur));
+        if (atomic_compare_exchange_weak_explicit(&p->ctrl, &cur, desired,
+                                                  memory_order_acquire,
+                                                  memory_order_acquire)) {
+            return true;
+        }
+    }
+}
+
+uint64_t kova_sl_tc_begin_arm(void* task, bool* out_cancel_req) {
+    sl_task_platform_t* p = sl_plat(task);
+    if (out_cancel_req) *out_cancel_req = false;
+    if (!p) return 0ULL;
+    uint64_t cur = atomic_load_explicit(&p->ctrl, memory_order_acquire);
+    for (;;) {
+        uint32_t ph = kova_tc_phase(cur);
+        /* P0-7(a): Allow re-arming from EARLY_NOTIFIED (e.g. stale wake before next wait). */
+        if (ph != KOVA_TC_RUNNING && ph != KOVA_TC_EARLY_NOTIFIED) return 0ULL;
+        uint64_t gen = kova_tc_gen(cur);
+        /* P1-4: Fail closed one step early so abort_arm always has room to bump gen. */
+        if (gen >= KOVA_TC_GEN_MAX - 1ULL) {
+            W2_INC(g_w2_tc_gen_exhaustions);
+            return 0ULL;
+        }
+        uint64_t next_gen = gen + 1ULL;
+        bool creq = kova_tc_cancel_req(cur);
+        uint64_t desired = kova_tc_pack(KOVA_TC_ARMING, creq, 0u, next_gen);
+        if (atomic_compare_exchange_weak_explicit(&p->ctrl, &cur, desired,
+                                                  memory_order_acq_rel,
+                                                  memory_order_acquire)) {
+            if (out_cancel_req) *out_cancel_req = creq;
+            return next_gen;
+        }
+    }
+}
+
+int32_t kova_sl_tc_abort_arm(void* task, uint64_t expected_gen) {
+    sl_task_platform_t* p = sl_plat(task);
+    if (!p) return KOVA_TC_ABORT_STALE;
+    uint64_t cur = atomic_load_explicit(&p->ctrl, memory_order_acquire);
+    for (;;) {
+        if (kova_tc_gen(cur) != expected_gen) return KOVA_TC_ABORT_STALE;
+        uint32_t phase = kova_tc_phase(cur);
+        if (phase != KOVA_TC_ARMING && phase != KOVA_TC_EARLY_NOTIFIED) {
+            return KOVA_TC_ABORT_STALE;
+        }
+        if (kova_tc_inflight(cur) != 0u) return KOVA_TC_ABORT_HELD;
+        if (expected_gen >= KOVA_TC_GEN_MAX) {
+            W2_INC(g_w2_tc_gen_exhaustions);
+            return KOVA_TC_ABORT_EXHAUSTED;
+        }
+        uint64_t desired = kova_tc_pack(KOVA_TC_RUNNING, kova_tc_cancel_req(cur),
+                                        0u, expected_gen + 1ULL);
+        if (atomic_compare_exchange_weak_explicit(&p->ctrl, &cur, desired,
+                                                  memory_order_acq_rel,
+                                                  memory_order_acquire)) {
+            return KOVA_TC_ABORT_OK;
+        }
+    }
+}
+
+int32_t kova_sl_tc_commit_park(void* task, uint64_t expected_gen) {
+    sl_task_platform_t* p = sl_plat(task);
+    if (!p) return KOVA_TC_PARK_FALLBACK;
+    uint64_t cur = atomic_load_explicit(&p->ctrl, memory_order_acquire);
+    for (;;) {
+        if (expected_gen != 0ULL && kova_tc_gen(cur) != expected_gen) {
+            return KOVA_TC_PARK_FALLBACK;
+        }
+        uint32_t phase = kova_tc_phase(cur);
+        uint32_t inflight = kova_tc_inflight(cur);
+        bool creq = kova_tc_cancel_req(cur);
+        uint64_t gen = kova_tc_gen(cur);
+        if (phase == KOVA_TC_ARMING) {
+            uint64_t desired = kova_tc_pack(KOVA_TC_PARKED, creq, inflight, gen);
+            if (atomic_compare_exchange_weak_explicit(&p->ctrl, &cur, desired,
+                                                      memory_order_seq_cst,
+                                                      memory_order_acquire)) {
+                W2_INC(g_w2_tc_park_atomic);
+                return KOVA_TC_PARK_PARKED;
+            }
+            continue;
+        }
+        if (phase == KOVA_TC_EARLY_NOTIFIED) {
+            uint32_t next_phase = (inflight == 0u) ? KOVA_TC_SCHEDULED : KOVA_TC_READY_HELD;
+            uint64_t desired = kova_tc_pack(next_phase, creq, inflight, gen);
+            if (atomic_compare_exchange_weak_explicit(&p->ctrl, &cur, desired,
+                                                      memory_order_acq_rel,
+                                                      memory_order_acquire)) {
+                W2_INC(g_w2_tc_park_atomic);
+                if (next_phase == KOVA_TC_READY_HELD) {
+                    W2_INC(g_w2_tc_ready_held);
+                    return KOVA_TC_PARK_HELD;
+                }
+                return KOVA_TC_PARK_RESCHEDULE;
+            }
+            continue;
+        }
+        return KOVA_TC_PARK_FALLBACK;
+    }
+}
+
+int32_t kova_sl_tc_yield_to_scheduled(void* task) {
+    sl_task_platform_t* p = sl_plat(task);
+    if (!p) return KOVA_TC_PARK_FALLBACK;
+    uint64_t cur = atomic_load_explicit(&p->ctrl, memory_order_acquire);
+    for (;;) {
+        uint32_t phase = kova_tc_phase(cur);
+        uint32_t inflight = kova_tc_inflight(cur);
+        if (phase != KOVA_TC_RUNNING && phase != KOVA_TC_EARLY_NOTIFIED) {
+            return KOVA_TC_PARK_FALLBACK;
+        }
+        uint32_t next_phase = (inflight == 0u) ? KOVA_TC_SCHEDULED : KOVA_TC_READY_HELD;
+        uint64_t desired = kova_tc_pack(next_phase, kova_tc_cancel_req(cur),
+                                        inflight, kova_tc_gen(cur));
+        if (atomic_compare_exchange_weak_explicit(&p->ctrl, &cur, desired,
+                                                  memory_order_acq_rel,
+                                                  memory_order_acquire)) {
+            if (next_phase == KOVA_TC_READY_HELD) {
+                W2_INC(g_w2_tc_ready_held);
+                return KOVA_TC_PARK_HELD;
+            }
+            return KOVA_TC_PARK_RESCHEDULE;
+        }
+    }
+}
+
+int32_t kova_sl_tc_wake_gen(void* task, uint64_t gen) {
+    sl_task_platform_t* p = sl_plat(task);
+    if (!p) return KOVA_TC_WAKE_STALE;
+    uint64_t cur = atomic_load_explicit(&p->ctrl, memory_order_acquire);
+    for (;;) {
+        if (gen != 0ULL && kova_tc_gen(cur) != gen) {
+            W2_INC(g_w2_tc_stale_wakes);
+            return KOVA_TC_WAKE_STALE;
+        }
+        uint32_t phase = kova_tc_phase(cur);
+        uint32_t inflight = kova_tc_inflight(cur);
+        bool creq = kova_tc_cancel_req(cur);
+        uint64_t cur_gen = kova_tc_gen(cur);
+        if (phase == KOVA_TC_ARMING) {
+            uint64_t desired = kova_tc_pack(KOVA_TC_EARLY_NOTIFIED, creq, inflight, cur_gen);
+            if (atomic_compare_exchange_weak_explicit(&p->ctrl, &cur, desired,
+                                                      memory_order_acq_rel,
+                                                      memory_order_acquire)) {
+                W2_INC(g_w2_tc_wake_atomic);
+                W2_INC(g_w2_tc_early_notified);
+                return KOVA_TC_WAKE_EARLY;
+            }
+            continue;
+        }
+        if (phase == KOVA_TC_PARKED) {
+            uint32_t next_phase = (inflight == 0u) ? KOVA_TC_SCHEDULED : KOVA_TC_READY_HELD;
+            uint64_t desired = kova_tc_pack(next_phase, creq, inflight, cur_gen);
+            if (atomic_compare_exchange_weak_explicit(&p->ctrl, &cur, desired,
+                                                      memory_order_acq_rel,
+                                                      memory_order_acquire)) {
+                W2_INC(g_w2_tc_wake_atomic);
+                if (next_phase == KOVA_TC_READY_HELD) {
+                    W2_INC(g_w2_tc_ready_held);
+                    return KOVA_TC_WAKE_HELD;
+                }
+                return KOVA_TC_WAKE_PUBLISH;
+            }
+            continue;
+        }
+        return KOVA_TC_WAKE_NOOP;
+    }
+}
+
+int32_t kova_sl_tc_cancel_request(void* task, bool* out_got_lease, uint64_t* out_gen) {
+    sl_task_platform_t* p = sl_plat(task);
+    if (out_got_lease) *out_got_lease = false;
+    if (out_gen) *out_gen = 0ULL;
+    if (!p) return KOVA_TC_CANCEL_ALREADY;
+    uint64_t cur = atomic_load_explicit(&p->ctrl, memory_order_acquire);
+    for (;;) {
+        uint32_t phase = kova_tc_phase(cur);
+        uint32_t inflight = kova_tc_inflight(cur);
+        bool creq = kova_tc_cancel_req(cur);
+        uint64_t gen = kova_tc_gen(cur);
+        if (phase == KOVA_TC_ARMING || phase == KOVA_TC_PARKED) {
+            if (inflight >= KOVA_TC_INFLIGHT_MAX) {
+                if (!creq) {
+                    uint64_t desired = cur | KOVA_TC_CANCEL_REQ;
+                    if (!atomic_compare_exchange_weak_explicit(&p->ctrl, &cur, desired,
+                                                               memory_order_acq_rel,
+                                                               memory_order_acquire)) {
+                        continue;
+                    }
+                }
+                W2_INC(g_w2_tc_cancel_overflows);
+                if (out_gen) *out_gen = gen;
+                return KOVA_TC_CANCEL_OVERFLOW;
+            }
+            uint64_t desired = kova_tc_pack(phase, true, inflight + 1u, gen);
+            if (atomic_compare_exchange_weak_explicit(&p->ctrl, &cur, desired,
+                                                      memory_order_acq_rel,
+                                                      memory_order_acquire)) {
+                W2_INC(g_w2_tc_cancel_leases);
+                if (out_got_lease) *out_got_lease = true;
+                if (out_gen) *out_gen = gen;
+                return KOVA_TC_CANCEL_LEASED;
+            }
+            continue;
+        }
+        if (creq) {
+            if (out_gen) *out_gen = gen;
+            return KOVA_TC_CANCEL_ALREADY;
+        }
+        uint64_t desired = cur | KOVA_TC_CANCEL_REQ;
+        if (atomic_compare_exchange_weak_explicit(&p->ctrl, &cur, desired,
+                                                  memory_order_acq_rel,
+                                                  memory_order_acquire)) {
+            if (out_gen) *out_gen = gen;
+            return KOVA_TC_CANCEL_FLAGGED;
+        }
+    }
+}
+
+bool kova_sl_tc_cancel_lease_release(void* task, uint64_t expected_gen) {
+    (void)expected_gen;
+    sl_task_platform_t* p = sl_plat(task);
+    if (!p) return false;
+    uint64_t cur = atomic_load_explicit(&p->ctrl, memory_order_acquire);
+    for (;;) {
+        uint32_t inflight = kova_tc_inflight(cur);
+        if (inflight == 0u) keel_rt_fatal_trap("task cancel lease underflow");
+        uint32_t next_inflight = inflight - 1u;
+        uint32_t phase = kova_tc_phase(cur);
+        bool publish = (next_inflight == 0u && phase == KOVA_TC_READY_HELD);
+        uint32_t next_phase = publish ? KOVA_TC_SCHEDULED : phase;
+        uint64_t desired = kova_tc_pack(next_phase, kova_tc_cancel_req(cur),
+                                        next_inflight, kova_tc_gen(cur));
+        if (atomic_compare_exchange_weak_explicit(&p->ctrl, &cur, desired,
+                                                  memory_order_acq_rel,
+                                                  memory_order_acquire)) {
+            return publish;
+        }
+    }
+}
+
+bool kova_sl_tc_begin_complete(void* task) {
+    sl_task_platform_t* p = sl_plat(task);
+    if (!p) return false;
+    uint64_t cur = atomic_load_explicit(&p->ctrl, memory_order_acquire);
+    for (;;) {
+        uint32_t phase = kova_tc_phase(cur);
+        if (phase == KOVA_TC_COMPLETING || phase == KOVA_TC_DONE) return false;
+        uint64_t desired = kova_tc_pack(KOVA_TC_COMPLETING, kova_tc_cancel_req(cur),
+                                        kova_tc_inflight(cur), kova_tc_gen(cur));
+        if (atomic_compare_exchange_weak_explicit(&p->ctrl, &cur, desired,
+                                                  memory_order_acq_rel,
+                                                  memory_order_acquire)) {
+            return true;
+        }
+    }
+}
+
+void kova_sl_tc_finish_complete(void* task) {
+    sl_task_platform_t* p = sl_plat(task);
+    if (!p) return;
+    uint64_t cur = atomic_load_explicit(&p->ctrl, memory_order_acquire);
+    for (;;) {
+        uint64_t desired = kova_tc_pack(KOVA_TC_DONE, kova_tc_cancel_req(cur),
+                                        kova_tc_inflight(cur), kova_tc_gen(cur));
+        if (atomic_compare_exchange_weak_explicit(&p->ctrl, &cur, desired,
+                                                  memory_order_release,
+                                                  memory_order_acquire)) {
+            return;
+        }
+    }
+}
+
+void kova_sl_tc_drain_leases(void* task) {
+    sl_task_platform_t* p = sl_plat(task);
+    if (!p) return;
+    while (kova_tc_inflight(atomic_load_explicit(&p->ctrl, memory_order_acquire)) != 0u) {
+        keel_wait_spin_yield();
+    }
+}
+
+bool kova_sl_tc_is_cancel_requested(void* task) {
+    sl_task_platform_t* p = sl_plat(task);
+    return p ? kova_tc_cancel_req(atomic_load_explicit(&p->ctrl, memory_order_acquire)) : false;
+}
+
+void kova_sl_tc_test_set_gen(void* task, uint64_t gen) {
+    sl_task_platform_t* p = sl_plat(task);
+    if (!p) return;
+    uint64_t cur = atomic_load_explicit(&p->ctrl, memory_order_acquire);
+    atomic_store_explicit(&p->ctrl,
+                          kova_tc_pack(kova_tc_phase(cur), kova_tc_cancel_req(cur),
+                                       kova_tc_inflight(cur), gen),
+                          memory_order_release);
+}
+
+void kova_sl_tc_test_set_inflight(void* task, uint32_t inflight) {
+    sl_task_platform_t* p = sl_plat(task);
+    if (!p) return;
+    uint64_t cur = atomic_load_explicit(&p->ctrl, memory_order_acquire);
+    atomic_store_explicit(&p->ctrl,
+                          kova_tc_pack(kova_tc_phase(cur), kova_tc_cancel_req(cur),
+                                       inflight, kova_tc_gen(cur)),
+                          memory_order_release);
+}
+
+void kova_sl_tc_force_scheduled_locked(void* task) {
+    sl_task_platform_t* p = sl_plat(task);
+    if (!p) return;
+    uint64_t cur = atomic_load_explicit(&p->ctrl, memory_order_acquire);
+    for (;;) {
+        uint64_t desired = kova_tc_pack(KOVA_TC_SCHEDULED, kova_tc_cancel_req(cur),
+                                        0u, kova_tc_gen(cur));
+        if (atomic_compare_exchange_weak_explicit(&p->ctrl, &cur, desired,
+                                                  memory_order_release,
+                                                  memory_order_acquire)) {
+            return;
+        }
+    }
+}
+
+void kova_sl_tc_force_parked_locked(void* task) {
+    sl_task_platform_t* p = sl_plat(task);
+    if (!p) return;
+    uint64_t cur = atomic_load_explicit(&p->ctrl, memory_order_acquire);
+    for (;;) {
+        uint64_t desired = kova_tc_pack(KOVA_TC_PARKED, kova_tc_cancel_req(cur),
+                                        kova_tc_inflight(cur), kova_tc_gen(cur));
+        if (atomic_compare_exchange_weak_explicit(&p->ctrl, &cur, desired,
+                                                  memory_order_release,
+                                                  memory_order_acquire)) {
+            return;
+        }
+    }
+}
+
+void kova_sl_tc_force_notified_locked(void* task) {
+    sl_task_platform_t* p = sl_plat(task);
+    if (!p) return;
+    uint64_t cur = atomic_load_explicit(&p->ctrl, memory_order_acquire);
+    for (;;) {
+        uint32_t ph = kova_tc_phase(cur);
+        /* P0 #1: If legacy sl_wake_locked raced with atomic timer park and
+         * observes KOVA_TC_PARKED, transition PARKED -> SCHEDULED/READY_HELD
+         * and publish once (legacy T_STATE is RUNNING so sl_wake_locked will
+         * not push it separately). */
+        if (ph == KOVA_TC_PARKED) {
+            uint32_t inflight = kova_tc_inflight(cur);
+            uint32_t next_phase = (inflight == 0u) ? KOVA_TC_SCHEDULED : KOVA_TC_READY_HELD;
+            uint64_t desired = kova_tc_pack(next_phase, true, inflight, kova_tc_gen(cur));
+            if (atomic_compare_exchange_weak_explicit(&p->ctrl, &cur, desired,
+                                                      memory_order_acq_rel,
+                                                      memory_order_acquire)) {
+                if (next_phase == KOVA_TC_SCHEDULED) {
+                    void* sched = (void*)(uintptr_t)((keel_sl_task_layout_t*)task)->sched;
+                    if (sched) kova_sl_ready_publish_atomic(sched, task, true);
+                }
+                return;
+            }
+            continue;
+        }
+        if (ph != KOVA_TC_RUNNING && ph != KOVA_TC_ARMING) return;
+        uint64_t desired = kova_tc_pack(KOVA_TC_EARLY_NOTIFIED, kova_tc_cancel_req(cur),
+                                        kova_tc_inflight(cur), kova_tc_gen(cur));
+        if (atomic_compare_exchange_weak_explicit(&p->ctrl, &cur, desired,
+                                                  memory_order_acq_rel,
+                                                  memory_order_acquire)) {
+            return;
+        }
+    }
+}
+
+void kova_sl_task_set_wait_mode(void* task, uint8_t mode, uint64_t active_gen) {
+    (void)active_gen;
+    sl_task_platform_t* p = sl_plat(task);
+    if (!p) return;
+    if (mode == KOVA_WAIT_MODE_ATOMIC) p->ever_atomic = 1u;
+    atomic_store_explicit(&p->wait_mode, mode, memory_order_release);
+}
+
+uint8_t kova_sl_task_get_wait_mode(void* task) {
+    sl_task_platform_t* p = sl_plat(task);
+    return p ? atomic_load_explicit(&p->wait_mode, memory_order_acquire) : KOVA_WAIT_MODE_LEGACY;
+}
+
+uint64_t kova_sl_task_get_active_gen(void* task) {
+    sl_task_platform_t* p = sl_plat(task);
+    if (!p || atomic_load_explicit(&p->wait_mode, memory_order_acquire) != KOVA_WAIT_MODE_ATOMIC) {
+        return 0ULL;
+    }
+    return kova_tc_gen(atomic_load_explicit(&p->ctrl, memory_order_acquire));
+}
+
+extern void kova_ws_submit(keel_ws_sched_t* pool, keel_sl_task_layout_t* task, bool wake);
+
+void kova_sl_ready_publish_atomic(void* sched, void* task, bool wake) {
+    if (!sched || !task) return;
+    keel_sl_sched_layout_t* s = (keel_sl_sched_layout_t*)sched;
+    keel_sl_task_layout_t* t = (keel_sl_task_layout_t*)task;
+    void* pool = (void*)(uintptr_t)s->pool;
+    if (!pool) return;
+    atomic_fetch_add_explicit(&s->ready_count, 1u, memory_order_relaxed);
+    if (atomic_load_explicit(&t->run.destroying, memory_order_acquire) != 0u) {
+        atomic_fetch_add_explicit(&s->cleanup_count, 1u, memory_order_relaxed);
+    }
+    kova_ws_submit((keel_ws_sched_t*)pool, t, wake);
+}
+
+void kova_sl_ready_publish_batch_atomic(void* sched, void** tasks, size_t count) {
+    if (!sched || !tasks || !count) return;
+    keel_sl_sched_layout_t* s = (keel_sl_sched_layout_t*)sched;
+    void* pool = (void*)(uintptr_t)s->pool;
+    if (!pool) return;
+    atomic_fetch_add_explicit(&s->ready_count, count, memory_order_relaxed);
+    size_t destroying_n = 0;
+    for (size_t i = 0; i < count; ++i) {
+        keel_sl_task_layout_t* t = (keel_sl_task_layout_t*)tasks[i];
+        if (atomic_load_explicit(&t->run.destroying, memory_order_acquire) != 0u) {
+            ++destroying_n;
+        }
+    }
+    if (destroying_n) {
+        atomic_fetch_add_explicit(&s->cleanup_count, destroying_n, memory_order_relaxed);
+    }
+    kova_ws_submit_batch((keel_ws_sched_t*)pool, (keel_sl_task_layout_t**)tasks, count);
+}
+
+void kova_sl_wait_wake_ctrl(void* task, uint64_t gen, int32_t status) {
+    if (!task) return;
+    keel_sl_task_layout_t* t = (keel_sl_task_layout_t*)task;
+    void* sched = (void*)(uintptr_t)t->sched;
+    if (!sched) return;
+    if (status != 0) {
+        atomic_store_explicit(&t->status, (int64_t)status, memory_order_release);
+    }
+    int32_t res = kova_sl_tc_wake_gen(task, gen);
+    if (res == KOVA_TC_WAKE_PUBLISH) {
+        kova_sl_ready_publish_atomic(sched, task, true);
+    }
+}
+
+bool kova_sl_task_is_force_destroy(void* task) {
+    if (!task) return false;
+    sl_task_platform_t* p = sl_plat(task);
+    keel_sl_task_layout_t* t = (keel_sl_task_layout_t*)task;
+    if (p && atomic_load_explicit(&p->force_destroy, memory_order_acquire) != 0u) return true;
+    if (atomic_load_explicit(&t->run.destroying, memory_order_acquire) != 0u) return true;
+    void* sched = (void*)(uintptr_t)t->sched;
+    if (sched) {
+        const uint64_t shutdown_bit = (1ULL << 63);
+        if ((atomic_load_explicit(&((keel_sl_sched_layout_t*)sched)->active,
+                                  memory_order_acquire) & shutdown_bit) != 0u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool kova_sl_task_cancel_atomic(void* task, bool force_destroy) {
+    if (!task) return false;
+    sl_task_platform_t* p = sl_plat(task);
+    if (!p) return false;
+    keel_sl_task_layout_t* t = (keel_sl_task_layout_t*)task;
+    void* sched = (void*)(uintptr_t)t->sched;
+    if (!sched) return false;
+    uint32_t ph_check = kova_tc_phase(atomic_load_explicit(&p->ctrl, memory_order_acquire));
+    if (ph_check == KOVA_TC_COMPLETING || ph_check == KOVA_TC_DONE) return false;
+    /* P0-4: NEVER mutate t->run.destroying here (keeps S_CLEANUP_COUNT exact and
+     * preserves cooperative cancel vs forced shutdown destroy semantics). */
+    if (force_destroy) {
+        atomic_store_explicit(&p->force_destroy, 1u, memory_order_release);
+    }
+    atomic_store_explicit(&p->ctx.canceled, 1u, memory_order_release);
+    bool got_lease = false;
+    uint64_t gen = 0ULL;
+    int32_t cr = kova_sl_tc_cancel_request(task, &got_lease, &gen);
+    if (cr == KOVA_TC_CANCEL_OVERFLOW) return false;
+    if (got_lease) {
+        /* M5-BUG-2: While holding the cancel lease, ctx->draining_frames and
+         * ctx->cleanup_depth are immutable. Do not interrupt an in-progress
+         * normal-return async defer's wait registration. */
+        const bool in_cleanup = (p->ctx.draining_frames != 0u || p->ctx.cleanup_depth != 0u);
+        if (!in_cleanup && keel_task_ctx_has_park_cancel(&p->ctx) &&
+            atomic_load_explicit(&p->wait_mode, memory_order_acquire) == KOVA_WAIT_MODE_ATOMIC) {
+            void (*cancel_fn)(void*) = p->ctx.park_cancel_fn;
+            void* cancel_arg = p->ctx.park_cancel_arg;
+            cancel_fn(cancel_arg);
+        }
+        if (kova_sl_tc_cancel_lease_release(task, gen)) {
+            kova_sl_ready_publish_atomic(sched, task, true);
+        }
+        return true;
+    }
+    /* Task is RUNNING, EARLY_NOTIFIED, READY_HELD, SCHEDULED, COMPLETING, or DONE.
+     * Sticky CANCEL_REQ is set; active execution will observe canceled/force_destroy. */
+    return true;
+}
+
+/* P0 #2: Atomically close cancel-lease admission via abort_arm loop BEFORE
+ * clearing park_cancel_fn/arg, detaching the timer, or resetting wait_mode.
+ * Returns true if the task was rescheduled/handled, false only on fallback. */
+static bool sl_tw_abort_arm_safe(void* sched, void* task, uint64_t gen,
+                                 keel_task_ctx_t* ctx, bool has_timer,
+                                 uint64_t fallback_deadline, bool reschedule_on_ok) {
+    for (;;) {
+        int32_t ar = kova_sl_tc_abort_arm(task, gen);
+        if (ar == KOVA_TC_ABORT_OK) {
+            if (has_timer) {
+                uintptr_t pending = kova_sl_task_tw_take_locked(task);
+                if (pending) kova_sl_task_tw_finish_detach(pending);
+                ctx->park_cancel_fn = NULL;
+                ctx->park_cancel_arg = NULL;
+                kova_sl_task_set_wait_mode(task, KOVA_WAIT_MODE_LEGACY, 0ULL);
+            }
+            if (reschedule_on_ok) {
+                int32_t yr = kova_sl_tc_yield_to_scheduled(task);
+                if (yr == KOVA_TC_PARK_RESCHEDULE) {
+                    kova_sl_ready_publish_atomic(sched, task, true);
+                }
+                return true;
+            }
+            if (fallback_deadline != 0ULL) {
+                ctx->park_kind = KEEL_SL_PARK_TIMER;
+                ctx->park_deadline_ns = fallback_deadline;
+            }
+            return false;
+        }
+        if (ar == KOVA_TC_ABORT_HELD) {
+            /* Active cancel lease still holds callback access — keep callback,
+             * timer entry, and ATOMIC mode valid until the lease exits! */
+            keel_wait_spin_yield();
+            continue;
+        }
+        if (ar == KOVA_TC_ABORT_EXHAUSTED) {
+            kova_sl_tc_drain_leases(task);
+            if (has_timer) {
+                uintptr_t pending = kova_sl_task_tw_take_locked(task);
+                if (pending) kova_sl_task_tw_finish_detach(pending);
+                ctx->park_cancel_fn = NULL;
+                ctx->park_cancel_arg = NULL;
+                kova_sl_task_set_wait_mode(task, KOVA_WAIT_MODE_LEGACY, 0ULL);
+            }
+            if (fallback_deadline != 0ULL) {
+                ctx->park_kind = KEEL_SL_PARK_TIMER;
+                ctx->park_deadline_ns = fallback_deadline;
+            }
+            return false;
+        }
+        return true;
+    }
+}
+
+bool kova_sl_task_try_park_atomic(void* sched, void* task, uint32_t park_kind) {
+    if (!sched || !task) return false;
+    sl_task_platform_t* p = sl_plat(task);
+    if (!p) return false;
+    keel_task_ctx_t* ctx = &p->ctx;
+    uint8_t mode = atomic_load_explicit(&p->wait_mode, memory_order_acquire);
+    uint64_t armed_gen = (mode == KOVA_WAIT_MODE_ATOMIC)
+        ? kova_tc_gen(atomic_load_explicit(&p->ctrl, memory_order_acquire))
+        : 0ULL;
+    uint64_t deadline = (!ctx->is_m23_frame || ctx->m23_started) ? ctx->park_deadline_ns : 0ULL;
+
+    if (mode == KOVA_WAIT_MODE_ATOMIC && armed_gen != 0ULL && deadline == 0ULL &&
+        (park_kind == KEEL_SL_PARK_WAIT_OP || park_kind == KEEL_SL_PARK_YIELD)) {
+        /* Clear owner-only park metadata BEFORE relinquishing execution ownership. */
+        ctx->park_kind = KEEL_SL_PARK_NONE;
+        ctx->park_deadline_ns = 0ULL;
+        /* P0-1: StoreLoad-ordered shutdown check strictly BEFORE commit_park
+         * relinquishes ownership of task and sched! */
+        atomic_thread_fence(memory_order_seq_cst);
+        const uint64_t shutdown_bit = (1ULL << 63);
+        if ((atomic_load_explicit(&((keel_sl_sched_layout_t*)sched)->active,
+                                  memory_order_acquire) & shutdown_bit) != 0u) {
+            (void)kova_sl_task_cancel_atomic(task, true);
+        }
+        int32_t res = kova_sl_tc_commit_park(task, armed_gen);
+        if (res == KOVA_TC_PARK_PARKED || res == KOVA_TC_PARK_HELD) {
+            /* Ownership relinquished — NEVER touch task or sched after this! */
+            return true;
+        }
+        if (res == KOVA_TC_PARK_RESCHEDULE) {
+            kova_sl_ready_publish_atomic(sched, task, true);
+            return true;
+        }
+        return false;
+    }
+    /* Wave 3: Atomic (zero-S_GATE) timer sleep park on owner worker's 256ms wheel.
+     * P1 #5: Never overwrite a caller-provided park_cancel_fn. */
+    if (park_kind == KEEL_SL_PARK_TIMER && deadline != 0ULL &&
+        mode == KOVA_WAIT_MODE_LEGACY &&
+        !keel_task_ctx_has_park_cancel(ctx) &&
+        ctx->cancel_shield_depth == 0u && ctx->cleanup_depth == 0u &&
+        atomic_load_explicit(&ctx->canceled, memory_order_acquire) == 0u &&
+        !kova_sl_tc_is_cancel_requested(task) &&
+        !kova_sl_task_is_force_destroy(task)) {
+        keel_sl_task_layout_t* t = (keel_sl_task_layout_t*)task;
+        if (atomic_load_explicit(&t->run.wait_linked, memory_order_acquire) == 0u &&
+            atomic_load_explicit(&t->run.wait_armed, memory_order_acquire) == 0u &&
+            atomic_load_explicit(&p->tw_sleep_entry, memory_order_acquire) == NULL) {
+            sl_sched_view_t* sv = (sl_sched_view_t*)sched;
+            uintptr_t sched_handle = sv->pool ? kova_sl_sched_handle(sched) : 0u;
+            int64_t widx = (sv->pool && sched_handle) ? kova_ws_physical_worker_index(sv->pool) : -1;
+            kova_timer_wheel_t* tw = (widx >= 0) ? kova_ws_worker_timer_wheel(sv->pool, (size_t)widx) : NULL;
+            if (tw) {
+                uint64_t now = keel_monotonic_now_ns();
+                if (deadline > now && (deadline - now) <= KOVA_TW_HORIZON_NS) {
+                    sl_sched_platform_t* sp = sl_sched_platform_from_view(sched);
+                    if (sp->tw_pools && (size_t)widx < sp->tw_pool_count && sp->tw_pools[widx]) {
+                        if (!tw->on_fire_batch) tw->on_fire_batch = kova_sl_tw_fire_batch;
+                        bool cancel_req = false;
+                        uint64_t gen = kova_sl_tc_begin_arm(task, &cancel_req);
+                        if (gen != 0ULL && !cancel_req) {
+                            sl_tw_sleep_entry_t* e = sl_tw_sleep_alloc(sp->tw_pools[widx]);
+                            if (!e) {
+                                return sl_tw_abort_arm_safe(sched, task, gen, ctx, false,
+                                                            deadline, false);
+                            }
+                            e->tw = (kova_tw_entry_t){0};
+                            e->tw.on_fire = sl_tw_sleep_fire;
+                            e->tw.on_reclaim = sl_tw_sleep_reclaim;
+                            e->tw.arg = e;
+                            e->sched_handle = sched_handle;
+                            e->task_view = task;
+                            e->wake_gen = gen | SL_TW_GEN_ATOMIC_BIT;
+                            atomic_init(&e->detach_state, SL_TW_DETACH_ACTIVE);
+                            atomic_init(&e->refs, 2u);
+                            ctx->park_kind = KEEL_SL_PARK_NONE;
+                            ctx->park_deadline_ns = 0ULL;
+                            ctx->park_cancel_fn = sl_tw_atomic_cancel_cb;
+                            ctx->park_cancel_arg = task;
+                            /* Insert BEFORE publishing tw_sleep_entry and wait_mode == ATOMIC
+                             * so neither detach_locked nor cancel_atomic can ever observe
+                             * an uninitialized/IDLE wheel entry. */
+                            kova_timer_wheel_insert_owner(tw, &e->tw, deadline, now);
+                            atomic_store_explicit(&p->tw_sleep_entry, e, memory_order_release);
+                            atomic_fetch_add_explicit(&g_sl_tw_armed, 1u, memory_order_relaxed);
+                            kova_sl_task_set_wait_mode(task, KOVA_WAIT_MODE_ATOMIC, gen);
+                            atomic_thread_fence(memory_order_seq_cst);
+                            const uint64_t shutdown_bit = (1ULL << 63);
+                            bool shutdown_now = (atomic_load_explicit(
+                                &((keel_sl_sched_layout_t*)sched)->active,
+                                memory_order_acquire) & shutdown_bit) != 0u;
+                            if (shutdown_now) {
+                                atomic_store_explicit(&p->force_destroy, 1u, memory_order_release);
+                                atomic_store_explicit(&ctx->canceled, 1u, memory_order_release);
+                            }
+                            if (shutdown_now ||
+                                kova_sl_tc_is_cancel_requested(task) ||
+                                atomic_load_explicit(&ctx->canceled, memory_order_acquire) != 0u) {
+                                return sl_tw_abort_arm_safe(sched, task, gen, ctx, true,
+                                                            deadline, true);
+                            }
+                            int32_t res = kova_sl_tc_commit_park(task, gen);
+                            if (res == KOVA_TC_PARK_PARKED || res == KOVA_TC_PARK_HELD) {
+                                return true;
+                            }
+                            if (res == KOVA_TC_PARK_RESCHEDULE) {
+                                /* Phase is now SCHEDULED with inflight == 0; no new lease possible. */
+                                uintptr_t pending = kova_sl_task_tw_take_locked(task);
+                                if (pending) kova_sl_task_tw_finish_detach(pending);
+                                ctx->park_cancel_fn = NULL;
+                                ctx->park_cancel_arg = NULL;
+                                kova_sl_task_set_wait_mode(task, KOVA_WAIT_MODE_LEGACY, 0ULL);
+                                kova_sl_ready_publish_atomic(sched, task, true);
+                                return true;
+                            }
+                            return sl_tw_abort_arm_safe(sched, task, gen, ctx, true,
+                                                        deadline, false);
+                        }
+                        if (gen != 0ULL) {
+                            (void)sl_tw_abort_arm_safe(sched, task, gen, ctx, false,
+                                                       deadline, false);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (park_kind == KEEL_SL_PARK_YIELD && mode == KOVA_WAIT_MODE_LEGACY &&
+        armed_gen == 0ULL) {
+        /* P1-3: Never skip sl_detach_parked_locked when linked/armed/timer-wheel attached. */
+        keel_sl_task_layout_t* t = (keel_sl_task_layout_t*)task;
+        if (atomic_load_explicit(&t->run.wait_linked, memory_order_acquire) != 0u ||
+            atomic_load_explicit(&t->run.wait_armed, memory_order_acquire) != 0u ||
+            kova_sl_task_tw_has_entry(task)) {
+            return false;
+        }
+        ctx->park_kind = KEEL_SL_PARK_NONE;
+        ctx->park_deadline_ns = 0ULL;
+        int32_t res = kova_sl_tc_yield_to_scheduled(task);
+        if (res == KOVA_TC_PARK_RESCHEDULE) {
+            atomic_store_explicit((_Atomic uint32_t*)&t->run.state,
+                                  1u /* SCHEDULED */, memory_order_release);
+            kova_sl_ready_publish_atomic(sched, task, false);
+            return true;
+        }
+        if (res == KOVA_TC_PARK_HELD) return true;
+        return false;
+    }
+    return false;
+}
+
+bool kova_sl_tc_complete_direct(void* task) {
+    sl_task_platform_t* p = sl_plat(task);
+    if (!p) return false;
+    uint64_t cur = atomic_load_explicit(&p->ctrl, memory_order_relaxed);
+    if (kova_tc_phase(cur) == KOVA_TC_RUNNING && kova_tc_inflight(cur) == 0u) {
+        uint64_t desired = kova_tc_pack(KOVA_TC_DONE, kova_tc_cancel_req(cur),
+                                        0u, kova_tc_gen(cur));
+        if (atomic_compare_exchange_strong_explicit(&p->ctrl, &cur, desired,
+                                                    memory_order_release,
+                                                    memory_order_acquire)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static inline uint32_t sl_live_hash(const void* task, size_t shard_count) {
+    uint64_t x = (uint64_t)(uintptr_t)task >> 6;
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return (uint32_t)(x & (shard_count - 1u));
+}
+
+size_t kova_sl_live_reg_shard_count(void* sched) {
+    if (!sched) return 0u;
+    return sl_sched_platform_from_view(sched)->live_shard_count;
+}
+
+static sl_live_chunk_t* sl_live_chunk_append(sl_live_task_shard_t* shard) {
+    sl_live_chunk_t* ch = (sl_live_chunk_t*)calloc(1, sizeof(*ch));
+    if (!ch) return NULL;
+    if (shard->tail) shard->tail->next = ch;
+    else shard->head = ch;
+    shard->tail = ch;
+    return ch;
+}
+
+static KEEL_THREAD_LOCAL uint32_t g_live_rr;
+
+static inline size_t sl_live_slot_perm(size_t logical) {
+    /* Spread consecutive inserts across all 128 cache lines of a 1024-slot chunk
+     * before reusing a second slot on the same 64B cache line. */
+    return ((logical & 127u) << 3) | ((logical >> 7) & 7u);
+}
+
+void kova_sl_live_reg_insert(void* sched, void* task) {
+    if (!sched || !task) return;
+    sl_sched_platform_t* sp = sl_sched_platform_from_view(sched);
+    sl_task_platform_t* tp = sl_plat(task);
+    if (!sp->live_shards || sp->live_shard_count == 0u || !tp) return;
+    /* Slab-recycled tasks stay registered across their scheduler's lifetime. */
+    if (KEEL_LIKELY(tp->live_linked != 0u)) return;
+    size_t mask = sp->live_shard_count - 1u;
+    uint32_t base = (g_live_rr++) & (uint32_t)mask;
+    uint32_t idx = base;
+    sl_live_task_shard_t* shard = &sp->live_shards[idx];
+    bool locked = false;
+    for (size_t probe = 0; probe < 4u && probe < sp->live_shard_count; ++probe) {
+        idx = (uint32_t)((base + probe) & mask);
+        shard = &sp->live_shards[idx];
+        if (keel_lightlock_trylock(&shard->lock)) {
+            locked = true;
+            break;
+        }
+    }
+    if (!locked) {
+        idx = base;
+        shard = &sp->live_shards[idx];
+        keel_lightlock_lock(&shard->lock);
+    }
+    if (!tp->live_linked) {
+        _Atomic(void*)* found = NULL;
+        /* Fast path 1: O(1) bump into tail chunk with cache-line-spread slot index. */
+        if (shard->tail && shard->tail_used < SL_LIVE_CHUNK_CAP) {
+            found = &shard->tail->slots[sl_live_slot_perm(shard->tail_used++)];
+        } else {
+            /* Fast path 2: reuse a freed slot starting at scan cursor (bounded O(1): 8 lines). */
+            sl_live_chunk_t* sc = shard->scan_chunk ? shard->scan_chunk : shard->head;
+            size_t pos = shard->scan_idx;
+            if (sc) {
+                for (size_t checked = 0; checked < 8u; ++checked) {
+                    size_t phys = sl_live_slot_perm(pos);
+                    if (atomic_load_explicit(&sc->slots[phys], memory_order_acquire) == NULL) {
+                        found = &sc->slots[phys];
+                        if (++pos == SL_LIVE_CHUNK_CAP) {
+                            pos = 0u;
+                            sc = sc->next ? sc->next : shard->head;
+                        }
+                        shard->scan_chunk = sc;
+                        shard->scan_idx = pos;
+                        break;
+                    }
+                    if (++pos == SL_LIVE_CHUNK_CAP) {
+                        pos = 0u;
+                        sc = sc->next ? sc->next : shard->head;
+                    }
+                }
+                if (!found) {
+                    shard->scan_chunk = sc;
+                    shard->scan_idx = pos;
+                }
+            }
+            if (!found) {
+                sl_live_chunk_t* ch = sl_live_chunk_append(shard);
+                if (!ch) {
+                    keel_lightlock_unlock(&shard->lock);
+                    keel_rt_fatal_trap("out of memory growing live task registry shard");
+                    return;
+                }
+                if (!shard->scan_chunk) {
+                    shard->scan_chunk = ch;
+                    shard->scan_idx = 0u;
+                }
+                shard->tail_used = 1u;
+                found = &ch->slots[sl_live_slot_perm(0u)];
+            }
+        }
+        atomic_store_explicit(found, task, memory_order_release);
+        tp->live_shard = idx;
+        tp->live_slot_ptr = found;
+        tp->live_linked = 1u;
+        W2_INC(g_w2_live_reg_inserts);
+    }
+    keel_lightlock_unlock(&shard->lock);
+}
+
+void kova_sl_live_reg_remove(void* sched, void* task) {
+    if (!sched || !task) return;
+    sl_sched_platform_t* sp = sl_sched_platform_from_view(sched);
+    sl_task_platform_t* tp = sl_plat(task);
+    if (!sp->live_shards || sp->live_shard_count == 0u || !tp) return;
+    _Atomic(void*)* slot_ptr = tp->live_slot_ptr;
+    if (!slot_ptr || !tp->live_linked) return;
+    uint32_t idx = tp->live_shard;
+    if (idx >= sp->live_shard_count) return;
+    sl_live_task_shard_t* shard = &sp->live_shards[idx];
+    tp->live_slot_ptr = NULL;
+    tp->live_linked = 0u;
+    /* Lock-free removal: store(NULL) then seq_cst fence before reading enum_active. */
+    atomic_store_explicit(slot_ptr, NULL, memory_order_release);
+    atomic_thread_fence(memory_order_seq_cst);
+    W2_INC(g_w2_live_reg_removes);
+    if (KEEL_UNLIKELY(atomic_load_explicit(&shard->enum_active, memory_order_acquire) != 0u)) {
+        /* Synchronize with any concurrent retire_all scanning this shard. */
+        keel_lightlock_lock(&shard->lock);
+        keel_lightlock_unlock(&shard->lock);
+        while (atomic_load_explicit(&tp->enum_refs, memory_order_acquire) != 0u) {
+            keel_wait_spin_yield();
+        }
+    }
+}
+
+size_t kova_sl_live_reg_count(void* sched) {
+    if (!sched) return 0u;
+    sl_sched_platform_t* sp = sl_sched_platform_from_view(sched);
+    if (!sp->live_shards) return 0u;
+    size_t total = 0u;
+    for (size_t i = 0; i < sp->live_shard_count; ++i) {
+        sl_live_task_shard_t* shard = &sp->live_shards[i];
+        keel_lightlock_lock(&shard->lock);
+        for (sl_live_chunk_t* ch = shard->head; ch; ch = ch->next) {
+            for (size_t k = 0; k < SL_LIVE_CHUNK_CAP; ++k) {
+                    void* cur = atomic_load_explicit(&ch->slots[k], memory_order_acquire);
+                if (cur) {
+                    sl_task_platform_t* tp = sl_task_platform_of((sl_task_view_t*)cur);
+                    if (kova_tc_phase(atomic_load_explicit(&tp->ctrl, memory_order_acquire)) != KOVA_TC_DONE) {
+                        ++total;
+                    }
+                }
+            }
+        }
+        keel_lightlock_unlock(&shard->lock);
+    }
+    return total;
+}
+
+void kova_sl_live_reg_retire_all(void* sched) {
+    if (!sched) return;
+    sl_sched_platform_t* sp = sl_sched_platform_from_view(sched);
+    if (!sp->live_shards) return;
+    enum { BATCH_CAP = 64 };
+    for (size_t i = 0; i < sp->live_shard_count; ++i) {
+        sl_live_task_shard_t* shard = &sp->live_shards[i];
+        atomic_fetch_add_explicit(&shard->enum_active, 1u, memory_order_seq_cst);
+        atomic_thread_fence(memory_order_seq_cst);
+        sl_live_chunk_t* cur_chunk = NULL;
+        size_t cur_idx = 0u;
+        bool initialized_cursor = false;
+        for (;;) {
+            void* batch[BATCH_CAP];
+            size_t n = 0u;
+            bool more = false;
+            keel_lightlock_lock(&shard->lock);
+            if (!initialized_cursor) {
+                cur_chunk = shard->head;
+                cur_idx = 0u;
+                initialized_cursor = true;
+            }
+            while (cur_chunk && !more) {
+                while (cur_idx < SL_LIVE_CHUNK_CAP) {
+                    void* cur = atomic_load_explicit(&cur_chunk->slots[cur_idx], memory_order_acquire);
+                    if (cur) {
+                        /* Compute fixed-offset platform directly (never NULL even across slab reuse). */
+                        sl_task_platform_t* tp = sl_task_platform_of((sl_task_view_t*)cur);
+                        keel_sl_task_layout_t* t = (keel_sl_task_layout_t*)cur;
+                        uint64_t ctrl = atomic_load_explicit(&tp->ctrl, memory_order_seq_cst);
+                        uint32_t ph = kova_tc_phase(ctrl);
+                        uint8_t destr = atomic_load_explicit(&t->run.destroying,
+                                                             memory_order_acquire);
+                        uint8_t fdestr = atomic_load_explicit(&tp->force_destroy,
+                                                              memory_order_acquire);
+                        if (!destr && !fdestr && ph != KOVA_TC_COMPLETING && ph != KOVA_TC_DONE &&
+                            atomic_load_explicit(&tp->wait_mode, memory_order_acquire) == KOVA_WAIT_MODE_ATOMIC) {
+                            if (n < BATCH_CAP) {
+                                atomic_fetch_add_explicit(&tp->enum_refs, 1u, memory_order_relaxed);
+                                batch[n++] = cur;
+                            } else {
+                                more = true;
+                                break;
+                            }
+                        }
+                    }
+                    ++cur_idx;
+                }
+                if (!more) {
+                    cur_chunk = cur_chunk->next;
+                    cur_idx = 0u;
+                }
+            }
+            /* Release shard lock BEFORE calling any cancellation callbacks! */
+            keel_lightlock_unlock(&shard->lock);
+            if (n == 0u) break;
+            for (size_t j = 0; j < n; ++j) {
+                (void)kova_sl_task_cancel_atomic(batch[j], true);
+                atomic_fetch_sub_explicit(&sl_task_platform_of((sl_task_view_t*)batch[j])->enum_refs, 1u, memory_order_release);
+            }
+            if (!more) break;
+        }
+        atomic_fetch_sub_explicit(&shard->enum_active, 1u, memory_order_release);
+    }
+}

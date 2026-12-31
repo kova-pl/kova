@@ -1,3 +1,4 @@
+#include "kova/runtime/rt_types.h"
 #include "rt_sched_internal.h"
 #include "rt_stackless_internal.h"
 
@@ -22,23 +23,23 @@
 /* ============================================================
  * Checkpoint 1: M5-BUG-9 layout + wait_phase latch tests
  * ============================================================ */
-_Static_assert(sizeof(keel_task_ctx_t) == 512, "keel_task_ctx_t must stay 512 bytes");
-_Static_assert(offsetof(keel_task_ctx_t, wait_status) == 288, "wait_status @ +288");
-_Static_assert(offsetof(keel_task_ctx_t, wait_result) == 296, "wait_result @ +296");
-_Static_assert(offsetof(keel_task_ctx_t, park_kind) == 320, "park_kind @ +320");
-_Static_assert(offsetof(keel_task_ctx_t, wait_phase) == 321, "wait_phase @ +321");
-_Static_assert(offsetof(keel_task_ctx_t, is_m23_frame) == 322, "is_m23_frame @ +322");
-_Static_assert(offsetof(keel_task_ctx_t, m23_started) == 323, "m23_started @ +323");
-_Static_assert(offsetof(keel_task_ctx_t, draining_frames) == 324, "draining_frames @ +324");
-_Static_assert(offsetof(keel_task_ctx_t, cleanup_depth) == 328, "cleanup_depth @ +328");
-_Static_assert(offsetof(keel_task_ctx_t, cancelled_exit) == 332, "cancelled_exit @ +332");
-_Static_assert(offsetof(keel_task_ctx_t, is_sync_block_on) == 333, "is_sync_block_on @ +333");
-_Static_assert(offsetof(keel_task_ctx_t, inline_frame_in_use) == 334, "inline_frame_in_use @ +334");
-_Static_assert(offsetof(keel_task_ctx_t, inline_frame_enabled) == 335, "inline_frame_enabled @ +335");
-_Static_assert(offsetof(keel_task_ctx_t, single_wait) == 336, "single_wait @ +336");
-_Static_assert(offsetof(keel_task_ctx_t, inline_frame_ptr) == 344, "inline_frame_ptr @ +344");
-_Static_assert(offsetof(keel_task_ctx_t, wait_op) == 352, "wait_op @ +352");
-_Static_assert(offsetof(keel_task_ctx_t, wait_node) == 456, "wait_node @ +456");
+_Static_assert(sizeof(keel_task_ctx_t) == 512, "keel_task_ctx_t padded to 64B envelope alignment");
+_Static_assert(offsetof(keel_task_ctx_t, wait_node) + sizeof(keel_carrier_wait_node_t) == 480, "TaskLocalCtx payload == 480B");
+_Static_assert(offsetof(keel_task_ctx_t, wait_status) == 264, "wait_status @ +264");
+_Static_assert(offsetof(keel_task_ctx_t, wait_result) == 272, "wait_result @ +272");
+_Static_assert(offsetof(keel_task_ctx_t, park_kind) == 296, "park_kind @ +296");
+_Static_assert(offsetof(keel_task_ctx_t, wait_phase) == 297, "wait_phase @ +297");
+_Static_assert(offsetof(keel_task_ctx_t, is_m23_frame) == 298, "is_m23_frame @ +298");
+_Static_assert(offsetof(keel_task_ctx_t, m23_started) == 299, "m23_started @ +299");
+_Static_assert(offsetof(keel_task_ctx_t, draining_frames) == 300, "draining_frames @ +300");
+_Static_assert(offsetof(keel_task_ctx_t, cleanup_depth) == 304, "cleanup_depth @ +304");
+_Static_assert(offsetof(keel_task_ctx_t, cancelled_exit) == 308, "cancelled_exit @ +308");
+_Static_assert(offsetof(keel_task_ctx_t, is_sync_block_on) == 309, "is_sync_block_on @ +309");
+_Static_assert(offsetof(keel_task_ctx_t, inline_frame_in_use) == 310, "inline_frame_in_use @ +310");
+_Static_assert(offsetof(keel_task_ctx_t, inline_frame_enabled) == 311, "inline_frame_enabled @ +311");
+_Static_assert(offsetof(keel_task_ctx_t, single_wait) == 312, "single_wait @ +312");
+_Static_assert(offsetof(keel_task_ctx_t, wait_op) == 320, "wait_op @ +320");
+_Static_assert(offsetof(keel_task_ctx_t, wait_node) == 424, "wait_node @ +424");
 
 typedef struct {
     keel_task_ctx_t* ctx;
@@ -1385,6 +1386,10 @@ typedef struct {
     _Atomic int park_cancel_calls;
     _Atomic int inner_parked;
     _Atomic int cleanup_parked;
+    _Atomic int saw_wait_linked;
+    _Atomic int grandparent_resumes;
+    _Atomic int grandparent_destroys;
+    _Atomic int parent_in_cleanup_resumed;
     _Atomic(keel_task_ctx_t*) parked_ctx;
     _Atomic uint32_t parked_gen;
     int park_on_cleanup;
@@ -1539,12 +1544,16 @@ static void* m5_bug2_waker_thread(void* raw) {
         CHECK(keel_monotonic_now_ns() < dl);
         sched_yield();
     }
-    /* Brief yield so sl_destroy_idle commits T_STATE = IDLE + sl_wait_link. */
-    struct timespec ts = {0, 2000000};
-    nanosleep(&ts, NULL);
     keel_task_ctx_t* ctx = atomic_load_explicit(&st->parked_ctx, memory_order_acquire);
     uint32_t gen = atomic_load_explicit(&st->parked_gen, memory_order_acquire);
     CHECK(ctx != NULL && ctx->sched_task_view != NULL && gen != 0u);
+    keel_sl_task_layout_t* task = (keel_sl_task_layout_t*)ctx->sched_task_view;
+    while (atomic_load_explicit(&task->run.wait_linked, memory_order_acquire) == 0u) {
+        CHECK(keel_monotonic_now_ns() < dl);
+        sched_yield();
+    }
+    CHECK(atomic_load_explicit(&task->run.wait_linked, memory_order_acquire) == 1u);
+    atomic_store_explicit(&st->saw_wait_linked, 1, memory_order_release);
     CHECK(kova_sl_wait_wake_gen(ctx->sched_task_view, 0, gen) == 1);
     return NULL;
 }
@@ -1565,6 +1574,7 @@ static void test_m5_bug2bc_sched_async_cleanup_and_local_wait_link(void) {
         CHECK(pthread_create(&waker, NULL, m5_bug2_waker_thread, &st) == 0);
         keel_sl_sched_destroy(sched);
         CHECK(pthread_join(waker, NULL) == 0);
+        CHECK(atomic_load(&st.saw_wait_linked) == 1);
         CHECK(atomic_load(&st.park_cancel_calls) == 1);
         CHECK(atomic_load(&st.cleanup_resumes) == 2);
         CHECK(atomic_load(&st.cleanup_destroys) == 1);
@@ -1587,6 +1597,7 @@ static void test_m5_bug2bc_sched_async_cleanup_and_local_wait_link(void) {
         CHECK(pthread_create(&waker, NULL, m5_bug2_waker_thread, &st) == 0);
         keel_sl_sched_destroy(sched);
         CHECK(pthread_join(waker, NULL) == 0);
+        CHECK(atomic_load(&st.saw_wait_linked) == 1);
         CHECK(atomic_load(&st.park_cancel_calls) == 1);
         CHECK(atomic_load(&st.cleanup_resumes) == 2);
         CHECK(atomic_load(&st.cleanup_destroys) == 1);
@@ -1596,6 +1607,237 @@ static void test_m5_bug2bc_sched_async_cleanup_and_local_wait_link(void) {
     }
 
     printf("  [OK] m5_bug2bc_sched_async_cleanup_and_local_wait_link\n");
+}
+
+/* ============================================================================
+ * M5-BUG-1 R1 P0: Suspended task with active task-local `with` binding
+ * ============================================================================ */
+
+typedef struct {
+    _Atomic int entered;
+    _Atomic int destroy_saw_binding;
+    _Atomic int destroy_cleared_after_pop;
+    _Atomic int outer_orphan_ran;
+    _Atomic int seq;
+    _Atomic int pop_seq;
+    _Atomic int orphan_seq;
+} m5_bug1_tl_state_t;
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    m5_bug1_tl_state_t* st;
+    keel_cleanup_node_t orphan_node;
+    int64_t binding;
+    int pushed;
+} m5_bug1_tl_frame_t;
+
+static void m5_bug1_tl_orphan_cb(void* raw, keel_cleanup_reason_t reason) {
+    (void)reason;
+    m5_bug1_tl_state_t* st = (m5_bug1_tl_state_t*)raw;
+    int ord = atomic_fetch_add_explicit(&st->seq, 1, memory_order_acq_rel) + 1;
+    atomic_store_explicit(&st->orphan_seq, ord, memory_order_release);
+    atomic_fetch_add_explicit(&st->outer_orphan_ran, 1, memory_order_acq_rel);
+}
+
+static int32_t m5_bug1_tl_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    m5_bug1_tl_frame_t* f = (m5_bug1_tl_frame_t*)h;
+    if (!f->pushed) {
+        f->pushed = 1;
+        /* Push an outer raw native cleanup node, then a task-local binding on top. */
+        keel_cleanup_push(&f->orphan_node, KEEL_CLEANUP_KIND_DEFER, m5_bug1_tl_orphan_cb, f->st);
+        keel_str_t val = keel_str_from_static("req-m5b", 7);
+        f->binding = keel_task_local_push(2, (int64_t)(intptr_t)&val);
+        CHECK(f->binding != 0);
+        atomic_store_explicit(&f->st->entered, 1, memory_order_release);
+    }
+    return keel_sl_park_commit(ctx, KEEL_SL_PARK_WAIT_OP, 0, NULL, NULL);
+}
+
+static int32_t m5_bug1_tl_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    m5_bug1_tl_frame_t* f = (m5_bug1_tl_frame_t*)h;
+    keel_str_t got = {0};
+    bool found = keel_task_local_get(2, (int64_t)(intptr_t)&got);
+    if (found && keel_str_len(got) == 7 && memcmp(keel_str_data(&got), "req-m5b", 7) == 0) {
+        atomic_store_explicit(&f->st->destroy_saw_binding, 1, memory_order_release);
+    }
+    if (found) keel_str_release(got);
+    /* Compiler-generated destructor calls keel_task_local_pop: must NOT trap! */
+    int64_t binding = f->binding;
+    f->binding = 0;
+    keel_task_local_pop(binding);
+    int ord = atomic_fetch_add_explicit(&f->st->seq, 1, memory_order_acq_rel) + 1;
+    atomic_store_explicit(&f->st->pop_seq, ord, memory_order_release);
+    keel_str_t after = {0};
+    if (!keel_task_local_get(2, (int64_t)(intptr_t)&after)) {
+        atomic_store_explicit(&f->st->destroy_cleared_after_pop, 1, memory_order_release);
+    } else {
+        keel_str_release(after);
+    }
+    uint32_t flags = h->flags;
+    keel_task_frame_free(ctx, f, sizeof(*f), flags);
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* m5_bug1_tl_init(keel_task_ctx_t* ctx, void* arg, void* out) {
+    (void)out;
+    uint32_t flags = 0;
+    m5_bug1_tl_frame_t* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
+    CHECK(f != NULL);
+    memset(f, 0, sizeof(*f));
+    f->st = (m5_bug1_tl_state_t*)arg;
+    keel_coro_frame_link(ctx, &f->hdr, m5_bug1_tl_resume, m5_bug1_tl_destroy,
+                         "m5_bug1_tl", sizeof(*f), flags);
+    return &f->hdr;
+}
+
+static void test_m5_bug1_task_local_with_no_double_pop(void) {
+    m5_bug1_tl_state_t st = {0};
+    keel_sl_sched_t* sched = keel_sl_sched_create(2, 16);
+    CHECK(sched != NULL);
+    CHECK(keel_sl_sched_spawn_frame(sched, m5_bug1_tl_init, &st, NULL) == 0);
+    uint64_t dl = keel_monotonic_now_ns() + 5000000000ULL;
+    while (!atomic_load_explicit(&st.entered, memory_order_acquire)) {
+        CHECK(keel_monotonic_now_ns() < dl);
+        sched_yield();
+    }
+    keel_sl_sched_destroy(sched);
+    CHECK(atomic_load(&st.destroy_saw_binding) == 1);
+    CHECK(atomic_load(&st.destroy_cleared_after_pop) == 1);
+    CHECK(atomic_load(&st.outer_orphan_ran) == 1);
+    /* Task-local pop inside destroy_fn happened strictly BEFORE outer orphan unwind! */
+    CHECK(atomic_load(&st.pop_seq) == 1 && atomic_load(&st.orphan_seq) == 2);
+    printf("  [OK] m5_bug1_task_local_with_no_double_pop\n");
+}
+
+/* ============================================================================
+ * M5-BUG-2 R1 P0: Shutdown during suspended normal-return async defer
+ * ============================================================================ */
+
+static int32_t m5_bug2d_grandparent_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    (void)ctx;
+    m5_bug2_frame_t* f = (m5_bug2_frame_t*)h;
+    atomic_fetch_add_explicit(&f->st->grandparent_resumes, 1, memory_order_acq_rel);
+    return KEEL_POLL_READY;
+}
+
+static int32_t m5_bug2d_grandparent_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    m5_bug2_frame_t* f = (m5_bug2_frame_t*)h;
+    atomic_fetch_add_explicit(&f->st->grandparent_destroys, 1, memory_order_acq_rel);
+    uint32_t flags = h->flags;
+    keel_task_frame_free(ctx, f, sizeof(*f), flags);
+    return KEEL_POLL_READY;
+}
+
+static int32_t m5_bug2d_defer_child_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    m5_bug2_frame_t* f = (m5_bug2_frame_t*)h;
+    int n = atomic_fetch_add_explicit(&f->st->cleanup_resumes, 1, memory_order_acq_rel) + 1;
+    if (n == 1) {
+        int32_t rc = keel_sl_park_commit(ctx, KEEL_SL_PARK_WAIT_OP, 0,
+                                         m5_bug2_park_cancel_cb, f->st);
+        uint32_t gen = ctx->sched_task_view ? kova_sl_task_wait_gen(ctx->sched_task_view) : 0u;
+        atomic_store_explicit(&f->st->parked_ctx, ctx, memory_order_release);
+        atomic_store_explicit(&f->st->parked_gen, gen, memory_order_release);
+        atomic_store_explicit(&f->st->cleanup_parked, 1, memory_order_release);
+        return rc;
+    }
+    CHECK(atomic_load_explicit(&f->st->park_cancel_calls, memory_order_acquire) == 0);
+    keel_sl_park_clear(ctx);
+    return KEEL_POLL_READY;
+}
+
+static int32_t m5_bug2d_normal_parent_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    m5_bug2_frame_t* f = (m5_bug2_frame_t*)h;
+    int n = atomic_fetch_add_explicit(&f->st->parent_resumes, 1, memory_order_acq_rel) + 1;
+    if (n == 1) {
+        /* Normal-return path enters async defer (NO KEEL_CORO_HDR_CANCELLING set!). */
+        keel_sl_cleanup_claim();
+        keel_sl_cleanup_enter();
+        uint32_t cflags = 0;
+        m5_bug2_frame_t* child = keel_task_frame_alloc(ctx, sizeof(*child), &cflags);
+        CHECK(child != NULL);
+        memset(child, 0, sizeof(*child));
+        child->st = f->st;
+        keel_coro_frame_link(ctx, &child->hdr, m5_bug2d_defer_child_resume, m5_bug2_cleanup_destroy,
+                             "m5_bug2d_defer_child", sizeof(*child), cflags);
+        return KEEL_POLL_TAILCALL;
+    }
+    /* Resumed after async defer child finished: close cleanup claim/depth cleanly. */
+    atomic_store_explicit(&f->st->parent_in_cleanup_resumed, 1, memory_order_release);
+    keel_sl_cleanup_leave();
+    keel_sl_cleanup_finish();
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* m5_bug2d_init(keel_task_ctx_t* ctx, void* arg, void* out) {
+    (void)out;
+    m5_bug2_state_t* st = (m5_bug2_state_t*)arg;
+    uint32_t gflags = 0;
+    m5_bug2_frame_t* gp = keel_task_frame_alloc(ctx, sizeof(*gp), &gflags);
+    CHECK(gp != NULL);
+    memset(gp, 0, sizeof(*gp));
+    gp->st = st;
+    keel_coro_frame_link(ctx, &gp->hdr, m5_bug2d_grandparent_resume, m5_bug2d_grandparent_destroy,
+                         "m5_bug2d_gp", sizeof(*gp), gflags);
+
+    uint32_t pflags = 0;
+    m5_bug2_frame_t* parent = keel_task_frame_alloc(ctx, sizeof(*parent), &pflags);
+    CHECK(parent != NULL);
+    memset(parent, 0, sizeof(*parent));
+    parent->st = st;
+    keel_coro_frame_link(ctx, &parent->hdr, m5_bug2d_normal_parent_resume, m5_bug2_parent_destroy,
+                         "m5_bug2d_parent", sizeof(*parent), pflags);
+    return &parent->hdr;
+}
+
+static void test_m5_bug2d_shutdown_during_normal_async_defer(void) {
+    /* 1. Pooled scheduler */
+    {
+        m5_bug2_state_t st = {0};
+        keel_sl_sched_t* sched = keel_sl_sched_create(2, 16);
+        CHECK(sched != NULL);
+        CHECK(keel_sl_sched_spawn_frame(sched, m5_bug2d_init, &st, NULL) == 0);
+        uint64_t dl = keel_monotonic_now_ns() + 5000000000ULL;
+        while (!atomic_load_explicit(&st.cleanup_parked, memory_order_acquire)) {
+            CHECK(keel_monotonic_now_ns() < dl);
+            sched_yield();
+        }
+        pthread_t waker;
+        CHECK(pthread_create(&waker, NULL, m5_bug2_waker_thread, &st) == 0);
+        keel_sl_sched_destroy(sched);
+        CHECK(pthread_join(waker, NULL) == 0);
+        CHECK(atomic_load(&st.saw_wait_linked) == 1);
+        CHECK(atomic_load(&st.park_cancel_calls) == 0);
+        CHECK(atomic_load(&st.cleanup_resumes) == 2);
+        CHECK(atomic_load(&st.cleanup_destroys) == 1);
+        CHECK(atomic_load(&st.parent_in_cleanup_resumed) == 1);
+        CHECK(atomic_load(&st.parent_destroys) == 1);
+        CHECK(atomic_load(&st.grandparent_resumes) == 0);
+        CHECK(atomic_load(&st.grandparent_destroys) == 1);
+    }
+
+    /* 2. Local scheduler */
+    {
+        m5_bug2_state_t st = {0};
+        keel_sl_sched_t* sched = keel_sl_sched_create_local(16);
+        CHECK(sched != NULL);
+        CHECK(keel_sl_sched_spawn_frame(sched, m5_bug2d_init, &st, NULL) == 0);
+        (void)keel_sl_sched_wait_idle(sched, keel_monotonic_now_ns() + 20000000ULL);
+        CHECK(atomic_load_explicit(&st.cleanup_parked, memory_order_acquire) == 1);
+        pthread_t waker;
+        CHECK(pthread_create(&waker, NULL, m5_bug2_waker_thread, &st) == 0);
+        keel_sl_sched_destroy(sched);
+        CHECK(pthread_join(waker, NULL) == 0);
+        CHECK(atomic_load(&st.saw_wait_linked) == 1);
+        CHECK(atomic_load(&st.park_cancel_calls) == 0);
+        CHECK(atomic_load(&st.cleanup_resumes) == 2);
+        CHECK(atomic_load(&st.cleanup_destroys) == 1);
+        CHECK(atomic_load(&st.parent_in_cleanup_resumed) == 1);
+        CHECK(atomic_load(&st.parent_destroys) == 1);
+        CHECK(atomic_load(&st.grandparent_resumes) == 0);
+        CHECK(atomic_load(&st.grandparent_destroys) == 1);
+    }
+
+    printf("  [OK] m5_bug2d_shutdown_during_normal_async_defer\n");
 }
 
 int main(void) {
@@ -1618,8 +1860,10 @@ int main(void) {
     test_r2_p0_2_nested_block_on_offload_lifetime();
     test_r2_p0_3_nested_block_on_contended_lock();
     test_m5_bug1_sched_destroy_unwinds_cleanup_top();
+    test_m5_bug1_task_local_with_no_double_pop();
     test_m5_bug2a_trampoline_cancel_resumes_async_cleanup_child();
     test_m5_bug2bc_sched_async_cleanup_and_local_wait_link();
+    test_m5_bug2d_shutdown_during_normal_async_defer();
     printf("ALL test_vt_micro_m5 PASS\n");
     return 0;
 }

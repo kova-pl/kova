@@ -1,0 +1,134 @@
+package tests.wave052.std_w3.s10_fmt_int_test
+
+import std.bytes.{Bytes}
+import std.fmt.{fmt_hex_lower, fmt_hex_upper, fmt_i128, fmt_i64, fmt_u128, fmt_u64}
+import std.testing.{assert, assert_eq}
+
+extern "C" fn keel_rt_audit_alloc_total() -> i64
+
+fn ref_hex_u64(v: u64, upper: bool) -> String {
+    if v == 0 { return "0" }
+    let mut buf: [16]u8 = [0; 16]
+    let mut idx: i64 = 16
+    let mut n = v
+    while n != 0 {
+        idx -= 1
+        let d = builtin.truncate[u8](n % 16)
+        buf[idx] = if d < 10 { 48 + d } else if upper { 55 + d } else { 87 + d }
+        n /= 16
+    }
+    let mut out = Bytes.from_slice(buf[idx..])
+    defer out.drop()
+    return out.to_str() catch { "" }
+}
+
+fn ref_u128_dec(v: u128) -> String {
+    if v == 0 { return "0" }
+    let mut buf: [39]u8 = [0; 39]
+    let mut idx: i64 = 39
+    let mut n = v
+    while n != 0 {
+        idx -= 1
+        buf[idx] = 48 + builtin.truncate[u8](n % 10)
+        n /= 10
+    }
+    let mut out = Bytes.from_slice(buf[idx..])
+    defer out.drop()
+    return out.to_str() catch { "" }
+}
+
+fn ref_i128_dec(v: i128) -> String {
+    if v >= 0 { return ref_u128_dec(builtin.bitcast[u128](v)) }
+    return "-" + ref_u128_dec(builtin.bitcast[u128](-(v + 1)) + 1)
+}
+
+@test
+fn s10_exhaustive_boundaries_and_powers_of_two() -> void {
+    let i64_min: i64 = -9223372036854775807 - 1
+    let i64_max: i64 = 9223372036854775807
+    let u64_max: u64 = 18446744073709551615
+    let u128_max: u128 = 340282366920938463463374607431768211455
+    let i128_max: i128 = 170141183460469231731687303715884105727
+    let i128_min: i128 = -170141183460469231731687303715884105727 - 1
+
+    let a0 = unsafe { keel_rt_audit_alloc_total() }
+    assert_eq(fmt_hex_lower(0), "0")
+    assert_eq(fmt_hex_upper(0), "0")
+    assert_eq(fmt_hex_lower(1), "1")
+    assert_eq(fmt_hex_upper(1), "1")
+    assert_eq(fmt_hex_lower(-1), "ffffffffffffffff")
+    assert_eq(fmt_hex_upper(-1), "FFFFFFFFFFFFFFFF")
+    assert_eq(fmt_hex_lower(i64_min), "8000000000000000")
+    assert_eq(fmt_hex_upper(i64_min), "8000000000000000")
+    assert_eq(fmt_hex_lower(i64_max), "7fffffffffffffff")
+    assert_eq(fmt_hex_upper(i64_max), "7FFFFFFFFFFFFFFF")
+    assert_eq(fmt_u64(0), "0")
+    assert_eq(fmt_u64(1), "1")
+    assert_eq(fmt_u64(u64_max), "18446744073709551615")
+    assert_eq(fmt_i64(i64_min), "-9223372036854775808")
+    assert_eq(fmt_i64(i64_max), "9223372036854775807")
+
+    assert_eq(fmt_u128(0), "0")
+    assert_eq(fmt_u128(1), "1")
+    assert_eq(fmt_u128(18446744073709551615), "18446744073709551615")
+    assert_eq(fmt_u128(18446744073709551616), "18446744073709551616")
+    assert_eq(fmt_u128(u128_max), "340282366920938463463374607431768211455")
+
+    assert_eq(fmt_i128(0), "0")
+    assert_eq(fmt_i128(1), "1")
+    assert_eq(fmt_i128(-1), "-1")
+    assert_eq(fmt_i128(i128_max), "170141183460469231731687303715884105727")
+    assert_eq(fmt_i128(i128_min), "-170141183460469231731687303715884105728")
+    let a1 = unsafe { keel_rt_audit_alloc_total() }
+    assert_eq(a1 - a0, 0)
+
+    // Powers of 2 for u64/i64 hex
+    let mut k: u64 = 0
+    while k < 64 {
+        let p: u64 = 1 << k
+        let ip = builtin.bitcast[i64](p)
+        assert_eq(fmt_hex_lower(ip), ref_hex_u64(p, false))
+        assert_eq(fmt_hex_upper(ip), ref_hex_u64(p, true))
+        if p > 0 {
+            let pm1 = p - 1
+            let ipm1 = builtin.bitcast[i64](pm1)
+            assert_eq(fmt_hex_lower(ipm1), ref_hex_u64(pm1, false))
+            assert_eq(fmt_hex_upper(ipm1), ref_hex_u64(pm1, true))
+        }
+        k += 1
+    }
+
+    // Powers of 2 (and +/-1 neighbors) for u128 and i128
+    let mut j: u32 = 0
+    while j < 128 {
+        let p: u128 = (1 as u128) << j
+        assert_eq(fmt_u128(p), ref_u128_dec(p))
+        assert_eq(fmt_u128(p - 1), ref_u128_dec(p - 1))
+        if j < 127 {
+            let sp = builtin.bitcast[i128](p)
+            assert_eq(fmt_i128(sp), ref_i128_dec(sp))
+            assert_eq(fmt_i128(-sp), ref_i128_dec(-sp))
+            assert_eq(fmt_i128(-sp - 1), ref_i128_dec(-sp - 1))
+        }
+        j += 1
+    }
+}
+
+@test
+fn s10_randomized_differential() -> void {
+    let mut s1: u64 = 0x243f6a8885a308d3
+    let mut s2: u64 = 0x13198a2e03707344
+    let mut i: i64 = 0
+    while i < 512 {
+        s1 = s1.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        s2 = s2.wrapping_mul(2862933555777941757).wrapping_add(3037000493)
+        let iv = builtin.bitcast[i64](s1)
+        assert_eq(fmt_hex_lower(iv), ref_hex_u64(s1, false))
+        assert_eq(fmt_hex_upper(iv), ref_hex_u64(s1, true))
+        let uv128: u128 = ((s1 as u128) << 64) | (s2 as u128)
+        let iv128: i128 = builtin.bitcast[i128](uv128)
+        assert_eq(fmt_u128(uv128), ref_u128_dec(uv128))
+        assert_eq(fmt_i128(iv128), ref_i128_dec(iv128))
+        i += 1
+    }
+}

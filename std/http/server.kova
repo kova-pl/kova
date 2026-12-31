@@ -7,7 +7,7 @@ import std.sync.{LockSlot}
 import std.obs.trace.{TraceParent, TraceState, trace_id, span_id, parse_traceparent, format_traceparent, parse_tracestate, format_tracestate}
 import std.obs.logging.task_fields.{TaskLogFields}
 import std.time.{Deadline}
-import std.task.{AdmissionHandle, TaskMgr, TaskScope, TaskScopeHandle, SpawnErr, monotonic_now_ns, scope}
+import std.task.{AdmissionHandle, LocalPermit, TaskMgr, TaskScope, TaskScopeHandle, SpawnErr, monotonic_now_ns, scope}
 import std.obs.fields.{LogFields, with_log_fields}
 import std.crypto.random.{random_hex}
 import std.collections.{Vec}
@@ -111,6 +111,29 @@ impl HttpServer {
             Some(admission.clone()), handler)
     }
 
+    // Suspendable handler variant of `serve_with_shutdown`. Consumes and
+    // closes the listener on every exit path. The manager and handler state
+    // must live until connection workers return.
+    pub fn serve_async_with_shutdown[H: HttpAsyncPeerHandler + Send + Sync](move self, shutdown: ServerShutdown,
+        manager: TaskMgr, timeouts: HttpTimeouts, handler: H) -> Result[void, HttpErr] {
+        let HttpServer { listener, limits } = move self
+        let mut closing = listener
+        defer closing.close()
+        return http_serve_listener_fd_admitted_async(closing.fd, limits, None, shutdown, manager, timeouts,
+            None, handler)
+    }
+
+    // Suspendable handler variant of `serve_with_admission`. Consumes and
+    // closes the listener on every exit path.
+    pub fn serve_async_with_admission[H: HttpAsyncPeerHandler + Send + Sync](move self, shutdown: ServerShutdown,
+        manager: TaskMgr, timeouts: HttpTimeouts, admission: AdmissionHandle, handler: H) -> Result[void, HttpErr] {
+        let HttpServer { listener, limits } = move self
+        let mut closing = listener
+        defer closing.close()
+        return http_serve_listener_fd_admitted_async(closing.fd, limits, None, shutdown, manager, timeouts,
+            Some(admission.clone()), handler)
+    }
+
     pub fn accept_request(self) -> Result[HttpConn, HttpErr] {
         let conn = self.accept_conn()?
         let next = conn.next_request() catch error {
@@ -186,6 +209,30 @@ impl HttpsServer {
             manager, timeouts, Some(admission.clone()), handler)
     }
 
+    // Suspendable handler variant of `serve_with_shutdown` for HTTPS. Consumes
+    // and closes the listener on every exit path.
+    pub fn serve_async_with_shutdown[H: HttpAsyncPeerHandler + Send + Sync](move self, shutdown: ServerShutdown,
+        manager: TaskMgr, timeouts: HttpTimeouts, handler: H) -> Result[void, HttpErr] {
+        let HttpsServer { server: move server, config } = move self
+        let HttpServer { listener, limits } = move server
+        let mut closing = listener
+        defer closing.close()
+        return http_serve_listener_fd_admitted_async(closing.fd, limits, Some(config),
+            shutdown, manager, timeouts, None, handler)
+    }
+
+    // Suspendable handler variant of `serve_with_admission` for HTTPS. Consumes
+    // and closes the listener on every exit path.
+    pub fn serve_async_with_admission[H: HttpAsyncPeerHandler + Send + Sync](move self, shutdown: ServerShutdown,
+        manager: TaskMgr, timeouts: HttpTimeouts, admission: AdmissionHandle, handler: H) -> Result[void, HttpErr] {
+        let HttpsServer { server: move server, config } = move self
+        let HttpServer { listener, limits } = move server
+        let mut closing = listener
+        defer closing.close()
+        return http_serve_listener_fd_admitted_async(closing.fd, limits, Some(config),
+            shutdown, manager, timeouts, Some(admission.clone()), handler)
+    }
+
     pub fn close(mut self) -> void {
         self.server.close()
     }
@@ -256,6 +303,13 @@ pub trait HttpPeerHandler {
     fn handle(self, move request: HttpRequest, scope: RequestScope) -> Result[HttpResponse, HttpErr]
 }
 
+// Suspendable HTTP request handler contract. Unlike `HttpPeerHandler`, `handle`
+// omits `@no_suspend`, allowing handlers to await channels, locks, timers,
+// outbound I/O, or child tasks while other admitted connections run concurrently.
+pub trait HttpAsyncPeerHandler {
+    fn handle(self, move request: HttpRequest, scope: RequestScope) -> Result[HttpResponse, HttpErr]
+}
+
 fn http_accept_tls_peer(peer: i64, config: TlsServerConfig) -> Result[HttpKeepAliveConn, HttpErr] {
     let stream = TcpStream.__from_fd_value(keel_http_peer_fd(peer))
     let tls = TlsStream.accept(stream, config) catch error {
@@ -273,6 +327,23 @@ fn http_handshake_config(mut config: TlsServerConfig, timeout_ns: u64) -> TlsSer
         else { now + builtin.bitcast[i64](timeout_ns) }
     if config.deadline_ns == 0 || until < config.deadline_ns { config.deadline_ns = until }
     return config
+}
+
+fn http_dispatch_async[H: HttpAsyncPeerHandler + Send + Sync](manager: TaskMgr, move request: HttpRequest,
+    trace: Option[HttpTraceContext], handler: H) -> HttpResponse {
+    let mut children = TaskScope.new(manager, Deadline.none())
+    defer children.destroy()
+    let children_handle = children.handle()
+    let Some(incoming) = Some(move request) else {
+        return HttpResponse.internal_error("request already dispatched")
+    }
+    let result = handler.handle(move incoming, RequestScope { tasks: children_handle, trace: trace }) catch {
+        return HttpResponse.internal_error("Internal Server Error")
+    }
+    children.join() catch {
+        return HttpResponse.internal_error("Internal Server Error")
+    }
+    return result
 }
 
 fn http_dispatch[H: HttpPeerHandler + Send + Sync](manager: TaskMgr, move request: HttpRequest, trace: Option[HttpTraceContext],
@@ -297,45 +368,108 @@ fn http_admission_rejected(limit: i64) -> HttpResponse {
         .with_header("Retry-After", "1").with_header("Connection", "close")
 }
 
-fn http_serve_exchange_admitted[H: HttpPeerHandler + Send + Sync](mut conn: HttpKeepAliveConn, manager: TaskMgr,
-    admission: Option[AdmissionHandle], handler: H) -> bool {
+// Shared private request-lifecycle helpers used by both synchronous
+// (`HttpPeerHandler`) and suspendable (`HttpAsyncPeerHandler`) dispatch paths.
+fn http_exchange_budget(limit: i64) -> Option[i64] {
+    if limit < 0 { return None }
+    let budget = if limit > (9223372036854775807 - 262144) / 4 { 9223372036854775807 } else { limit * 4 + 262144 }
+    return Some(budget)
+}
+
+fn http_acquire_admission(mut conn: HttpKeepAliveConn, admission: Option[AdmissionHandle],
+    limit: i64) -> Result[Option[LocalPermit], void] {
+    return match admission {
+        Some(handle) => {
+            let lease = handle.try_acquire() catch {
+                let mut rejected = http_admission_rejected(limit)
+                conn.respond(mut rejected, false) catch { return Err(void) }
+                return Err(void)
+            }
+            Ok(Some(move lease))
+        },
+        None => Ok(None),
+    }
+}
+
+fn http_complete_exchange(mut conn: HttpKeepAliveConn, move response: HttpResponse,
+    trace: Option[HttpTraceContext], move permit: Option[LocalPermit]) -> bool {
+    let mut traced = http_trace_response(move response, trace)
+    let keep_alive = match conn.respond(mut traced, true) {
+        Ok(_) => (conn.socket.request_flags() & HTTP_FLAG_KEEP_ALIVE) != 0,
+        Err(_) => false,
+    }
+    match move permit {
+        Some(move lease) => lease.complete(),
+        None => {},
+    }
+    return keep_alive
+}
+
+fn http_open_accepted_conn(move pending: PendingHttpPeer, tls: Option[TlsServerConfig],
+    limits: HttpLimits, timeouts: HttpTimeouts) -> Option[HttpKeepAliveConn] {
+    // Both open paths consume the peer, including on handshake/allocation errors.
+    let PendingHttpPeer { raw: peer } = move pending
+    let accepted = match tls {
+        Some(config) => http_accept_tls_peer(peer, http_handshake_config(config, timeouts.read_header_ns)),
+        None => HttpSocket.open_peer(peer, 0),
+    } catch { return None }
+    let conn = accepted.with_limits(limits)
+    conn.set_timeouts(timeouts)
+    return Some(move conn)
+}
+
+fn http_listener_abort(shutdown: ServerShutdown, move peers: TaskScope) -> void {
+    shutdown.signal(Deadline.at_ns(monotonic_now_ns()))
+    shutdown.wait_drained() catch {}
+    peers.join() catch {}
+    peers.destroy()
+}
+
+fn http_listener_finish(shutdown: ServerShutdown, move peers: TaskScope) -> Result[void, HttpErr] {
+    let drained = shutdown.wait_drained()
+    peers.join() catch error {
+        peers.destroy()
+        return Err(http_spawn_error(error))
+    }
+    peers.destroy()
+    return drained
+}
+
+// Per-request arena (no per-connection reuse) -> parse -> admission -> dispatch
+// -> trace/respond -> single-path permit completion.
+fn http_serve_exchange_admitted_async[H: HttpAsyncPeerHandler + Send + Sync](mut conn: HttpKeepAliveConn,
+    manager: TaskMgr, admission: Option[AdmissionHandle], handler: H) -> bool {
     let limit = conn.socket.limits.body_bytes
-    if limit < 0 { return false }
+    let Some(budget) = http_exchange_budget(limit) else { return false }
     let readable = conn.wait_readable() catch { return false }
     if !readable { return false }
-    let budget = if limit > (9223372036854775807 - 262144) / 4 { 9223372036854775807 } else { limit * 4 + 262144 }
     let Some(arena) = ArenaMgr.try_create(ByteSize.b(builtin.lossy_to[u64](budget))) else { return false }
     defer arena.destroy()
     with (mem: arena) {
         let next = conn.next_request() catch { return false }
         let Some(move request) = next else { return false }
         let trace = http_request_trace(request.headers)
-        let permit = match admission {
-            Some(handle) => {
-                let lease = handle.try_acquire() catch {
-                    let mut rejected = http_admission_rejected(limit)
-                    conn.respond(mut rejected, false) catch { return false }
-                    return false
-                }
-                Some(move lease)
-            },
-            None => None,
-        }
+        let permit = http_acquire_admission(mut conn, admission, limit) catch { return false }
+        let response = http_dispatch_async(manager, move request, trace, handler)
+        return http_complete_exchange(mut conn, move response, trace, move permit)
+    }
+}
+
+fn http_serve_exchange_admitted[H: HttpPeerHandler + Send + Sync](mut conn: HttpKeepAliveConn, manager: TaskMgr,
+    admission: Option[AdmissionHandle], handler: H) -> bool {
+    let limit = conn.socket.limits.body_bytes
+    let Some(budget) = http_exchange_budget(limit) else { return false }
+    let readable = conn.wait_readable() catch { return false }
+    if !readable { return false }
+    let Some(arena) = ArenaMgr.try_create(ByteSize.b(builtin.lossy_to[u64](budget))) else { return false }
+    defer arena.destroy()
+    with (mem: arena) {
+        let next = conn.next_request() catch { return false }
+        let Some(move request) = next else { return false }
+        let trace = http_request_trace(request.headers)
+        let permit = http_acquire_admission(mut conn, admission, limit) catch { return false }
         let response = http_dispatch(manager, move request, trace, handler)
-        let mut traced = http_trace_response(move response, trace)
-        let responded = conn.respond(mut traced, true) catch {
-            match move permit {
-                Some(move lease) => lease.complete(),
-                None => {},
-            }
-            return false
-        }
-        let _ = responded
-        match move permit {
-            Some(move lease) => lease.complete(),
-            None => {},
-        }
-        return (conn.socket.request_flags() & HTTP_FLAG_KEEP_ALIVE) != 0
+        return http_complete_exchange(mut conn, move response, trace, move permit)
     }
 }
 
@@ -369,16 +503,16 @@ impl Drop for PendingHttpPeer {
     fn drop(move self) { unsafe { keel_http_peer_close(self.raw) } }
 }
 
+fn http_serve_peer_async[H: HttpAsyncPeerHandler + Send + Sync](move pending: PendingHttpPeer,
+    tls: Option[TlsServerConfig], limits: HttpLimits, manager: TaskMgr, timeouts: HttpTimeouts,
+    admission: Option[AdmissionHandle], handler: H) -> void {
+    let Some(mut conn) = http_open_accepted_conn(move pending, tls, limits, timeouts) else { return }
+    while http_serve_exchange_admitted_async(mut conn, manager, admission, handler) {}
+}
+
 fn http_serve_peer[H: HttpPeerHandler + Send + Sync](move pending: PendingHttpPeer, tls: Option[TlsServerConfig], limits: HttpLimits, manager: TaskMgr,
     timeouts: HttpTimeouts, admission: Option[AdmissionHandle], handler: H) -> void {
-    // Both open paths consume the peer, including on handshake/allocation errors.
-    let PendingHttpPeer { raw: peer } = move pending
-    let mut accepted = match tls {
-        Some(config) => http_accept_tls_peer(peer, http_handshake_config(config, timeouts.read_header_ns)),
-        None => HttpSocket.open_peer(peer, 0),
-    } catch { return }
-    let mut conn = accepted.with_limits(limits)
-    conn.set_timeouts(timeouts)
+    let Some(mut conn) = http_open_accepted_conn(move pending, tls, limits, timeouts) else { return }
     while http_serve_exchange_admitted(mut conn, manager, admission, handler) {}
 }
 
@@ -388,6 +522,30 @@ fn http_spawn_error(error: SpawnErr) -> HttpErr {
         SpawnErr.Canceled => HttpErr.Canceled,
         _ => HttpErr.Network(NetErr.IoFailed),
     }
+}
+
+fn http_admit_peers_fd_async[H: HttpAsyncPeerHandler + Send + Sync](listener_fd: i64, limits: HttpLimits,
+    tls: Option[TlsServerConfig], shutdown: ServerShutdown, manager: TaskMgr, peers: TaskScope,
+    timeouts: HttpTimeouts, admission: Option[AdmissionHandle], handler: H) -> Result[void, HttpErr] {
+    while true {
+        let peer = shutdown.accept_peer(listener_fd)?
+        if peer == 0 { return Ok(void) }
+        let pending = PendingHttpPeer { raw: peer }
+        let scoped = match admission {
+            Some(handle) => Some(handle.__scoped()),
+            None => None,
+        }
+        peers.spawn(move || {
+            let peer_admission = match scoped {
+                Some(source) => Some(source.retain()),
+                None => None,
+            }
+            http_serve_peer_async(move pending, tls, limits, manager, timeouts, peer_admission, handler)
+        }) catch error {
+            if error != SpawnErr.Overloaded { return Err(http_spawn_error(error)) }
+        }
+    }
+    return Ok(void)
 }
 
 fn http_admit_peers_fd[H: HttpPeerHandler + Send + Sync](listener_fd: i64, limits: HttpLimits, tls: Option[TlsServerConfig], shutdown: ServerShutdown, manager: TaskMgr,
@@ -425,24 +583,27 @@ fn http_serve_listener_fd[H: HttpPeerHandler + Send + Sync](listener_fd: i64, li
     return http_serve_listener_fd_admitted(listener_fd, limits, tls, shutdown, manager, timeouts, None, handler)
 }
 
+fn http_serve_listener_fd_admitted_async[H: HttpAsyncPeerHandler + Send + Sync](listener_fd: i64, limits: HttpLimits,
+    tls: Option[TlsServerConfig], shutdown: ServerShutdown, manager: TaskMgr, timeouts: HttpTimeouts,
+    admission: Option[AdmissionHandle], handler: H) -> Result[void, HttpErr] {
+    let mut peers = TaskScope.new(manager, Deadline.none())
+    let admitted = http_admit_peers_fd_async(listener_fd, limits, tls, shutdown, manager, peers, timeouts, admission, handler)
+    admitted catch error {
+        http_listener_abort(shutdown, move peers)
+        return Err(error)
+    }
+    return http_listener_finish(shutdown, move peers)
+}
+
 fn http_serve_listener_fd_admitted[H: HttpPeerHandler + Send + Sync](listener_fd: i64, limits: HttpLimits, tls: Option[TlsServerConfig], shutdown: ServerShutdown, manager: TaskMgr,
     timeouts: HttpTimeouts, admission: Option[AdmissionHandle], handler: H) -> Result[void, HttpErr] {
     let mut peers = TaskScope.new(manager, Deadline.none())
     let admitted = http_admit_peers_fd(listener_fd, limits, tls, shutdown, manager, peers, timeouts, admission, handler)
     admitted catch error {
-        shutdown.signal(Deadline.at_ns(monotonic_now_ns()))
-        shutdown.wait_drained() catch {}
-        peers.join() catch {}
-        peers.destroy()
+        http_listener_abort(shutdown, move peers)
         return Err(error)
     }
-    let drained = shutdown.wait_drained()
-    peers.join() catch error {
-        peers.destroy()
-        return Err(http_spawn_error(error))
-    }
-    peers.destroy()
-    return drained
+    return http_listener_finish(shutdown, move peers)
 }
 
 fn http_serve_listener[H: HttpPeerHandler + Send + Sync](mut server: HttpServer, tls: Option[TlsServerConfig], shutdown: ServerShutdown, manager: TaskMgr,

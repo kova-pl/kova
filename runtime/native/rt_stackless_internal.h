@@ -86,39 +86,57 @@ struct keel_task_ctx {
     keel_task_local_t*        task_local;         /* +208 immutable refcounted task-local snapshot */
     struct keel_vscope*       vthread_scope;      /* +216 active structured TaskScope */
 
-    /* M23 entry closure & sync block_on wait target. */
-    keel_sl_init_fn_t         init_fn;            /* +224 */
-    void*                     init_arg;           /* +232 */
-    void*                     init_out;           /* +240 */
+    /* M23 entry closure & park state (strictly stage-disjoint: init_* is read and
+     * cleared before m23_started transitions 0 -> 1; park_* is written only after). */
+    union {
+        struct {
+            keel_sl_init_fn_t         init_fn;            /* +224 */
+            void*                     init_arg;           /* +232 */
+            void*                     init_out;           /* +240 */
+        };
+        struct {
+            void                    (*park_cancel_fn)(void*); /* +224 optional cancel hook */
+            void*                     park_cancel_arg;    /* +232 argument for park_cancel_fn */
+            uint64_t                  park_deadline_ns;   /* +240 deadline for TIMER / WAIT_OP / REACTOR */
+        };
+    };
     _Atomic(keel_sl_sync_wait_t*) sync_wait;      /* +248 */
     struct keel_task_ctx*     saved_ctx;          /* +256 previous TLS ctx saved on bind */
 
     /* Hot park & cancellation scalars. */
-    void                    (*park_cancel_fn)(void*); /* +264 optional cancel hook on task destroy */
-    void*                     park_cancel_arg;    /* +272 argument for park_cancel_fn */
-    uint64_t                  park_deadline_ns;   /* +280 deadline for KEEL_SL_PARK_TIMER / WAIT_OP / REACTOR */
-    _Atomic int64_t           wait_status;        /* +288 latched wait status / outcome */
-    _Atomic int64_t           wait_result;        /* +296 latched wait payload / fd / byte count */
-    uint64_t                  cancel_shield_deadline; /* +304 */
-    _Atomic uint32_t          canceled;           /* +312 */
-    uint32_t                  cancel_shield_depth;/* +316 */
-    uint8_t                   park_kind;          /* +320 keel_sl_park_kind_t */
-    _Atomic uint8_t           wait_phase;         /* +321 KEEL_SL_WAIT_* completion latch */
-    uint8_t                   is_m23_frame;       /* +322 1 when task runs M23 2-arg $sl_init/$sl_resume */
-    uint8_t                   m23_started;        /* +323 1 after init_fn has been invoked */
-    uint32_t                  draining_frames;    /* +324 active managed defer frame count */
-    uint32_t                  cleanup_depth;      /* +328 nested cleanup shield depth */
-    uint8_t                   cancelled_exit;     /* +332 latched cancellation bit during cleanup */
-    uint8_t                   is_sync_block_on;   /* +333 1 when driven by keel_sl_block_on_frame */
-    uint8_t                   inline_frame_in_use;/* +334 1 when 192B inline frame slot is occupied */
-    uint8_t                   inline_frame_enabled;/* +335 1 when inline_frame_ptr backs a 192B slot */
-    sl_waitop_frame_t*        single_wait;        /* +336 lazy standalone single-wait frame (owner-only alloc) */
-    void*                     inline_frame_ptr;   /* +344 private max_align_t-aligned 192B buffer (or NULL) */
+    _Atomic int64_t           wait_status;        /* +264 latched wait status / outcome */
+    _Atomic int64_t           wait_result;        /* +272 latched wait payload / fd / byte count */
+    uint64_t                  cancel_shield_deadline; /* +280 */
+    _Atomic uint32_t          canceled;           /* +288 */
+    uint32_t                  cancel_shield_depth;/* +292 */
+    uint8_t                   park_kind;          /* +296 keel_sl_park_kind_t */
+    _Atomic uint8_t           wait_phase;         /* +297 KEEL_SL_WAIT_* completion latch */
+    uint8_t                   is_m23_frame;       /* +298 1 when task runs M23 2-arg $sl_init/$sl_resume */
+    uint8_t                   m23_started;        /* +299 1 after init_fn has been invoked */
+    uint32_t                  draining_frames;    /* +300 active managed defer frame count */
+    uint32_t                  cleanup_depth;      /* +304 nested cleanup shield depth */
+    uint8_t                   cancelled_exit;     /* +308 latched cancellation bit during cleanup */
+    uint8_t                   is_sync_block_on;   /* +309 1 when driven by keel_sl_block_on_frame */
+    uint8_t                   inline_frame_in_use;/* +310 1 when 192B inline frame slot is occupied */
+    uint8_t                   inline_frame_enabled;/* +311 1 when inline_frame immediately follows ctx */
+    sl_waitop_frame_t*        single_wait;        /* +312 lazy standalone single-wait frame (owner-only alloc) */
 
     /* Reusable wait registration primitives (addresses exposed via sl_task_view_t). */
-    keel_wait_op_t            wait_op;            /* +352 (104B) */
-    keel_carrier_wait_node_t  wait_node;          /* +456 (56B) */
+    keel_wait_op_t            wait_op;            /* +320 (104B) */
+    keel_carrier_wait_node_t  wait_node;          /* +424 (56B) */
 };
+
+#define KEEL_TASK_CTX_PAYLOAD_BYTES 480u
+
+static inline void* keel_task_ctx_inline_frame(const keel_task_ctx_t* ctx) {
+    return (ctx && ctx->inline_frame_enabled)
+        ? (void*)((const uint8_t*)ctx + KEEL_TASK_CTX_PAYLOAD_BYTES)
+        : NULL;
+}
+
+static inline bool keel_task_ctx_has_park_cancel(const keel_task_ctx_t* ctx) {
+    return ctx && (!ctx->is_m23_frame || ctx->m23_started) && ctx->park_cancel_fn != NULL;
+}
 
 static inline void keel_sl_wait_phase_begin(keel_task_ctx_t* ctx) {
     if (!ctx) return;
@@ -255,25 +273,24 @@ _Static_assert(offsetof(keel_task_ctx_t, ctx_frame) == 64, "TaskLocalCtx.ctx_fra
 _Static_assert(offsetof(keel_task_ctx_t, ctx_frame_ptr) == 112, "TaskLocalCtx.ctx_frame_ptr @ +112");
 _Static_assert(offsetof(keel_task_ctx_t, cold) == 120, "TaskLocalCtx.cold @ +120");
 _Static_assert(offsetof(keel_task_ctx_t, envelope) == 128, "TaskLocalCtx.envelope @ +128");
-_Static_assert(offsetof(keel_task_ctx_t, wait_status) == 288, "TaskLocalCtx.wait_status @ +288");
-_Static_assert(offsetof(keel_task_ctx_t, wait_result) == 296, "TaskLocalCtx.wait_result @ +296");
-_Static_assert(offsetof(keel_task_ctx_t, cancel_shield_deadline) == 304, "TaskLocalCtx.cancel_shield_deadline @ +304");
-_Static_assert(offsetof(keel_task_ctx_t, canceled) == 312, "TaskLocalCtx.canceled @ +312");
-_Static_assert(offsetof(keel_task_ctx_t, cancel_shield_depth) == 316, "TaskLocalCtx.cancel_shield_depth @ +316");
-_Static_assert(offsetof(keel_task_ctx_t, park_kind) == 320, "TaskLocalCtx.park_kind @ +320");
-_Static_assert(offsetof(keel_task_ctx_t, wait_phase) == 321, "TaskLocalCtx.wait_phase @ +321");
-_Static_assert(offsetof(keel_task_ctx_t, is_m23_frame) == 322, "TaskLocalCtx.is_m23_frame @ +322");
-_Static_assert(offsetof(keel_task_ctx_t, m23_started) == 323, "TaskLocalCtx.m23_started @ +323");
-_Static_assert(offsetof(keel_task_ctx_t, draining_frames) == 324, "TaskLocalCtx.draining_frames @ +324");
-_Static_assert(offsetof(keel_task_ctx_t, cleanup_depth) == 328, "TaskLocalCtx.cleanup_depth @ +328");
-_Static_assert(offsetof(keel_task_ctx_t, cancelled_exit) == 332, "TaskLocalCtx.cancelled_exit @ +332");
-_Static_assert(offsetof(keel_task_ctx_t, is_sync_block_on) == 333, "TaskLocalCtx.is_sync_block_on @ +333");
-_Static_assert(offsetof(keel_task_ctx_t, inline_frame_in_use) == 334, "TaskLocalCtx.inline_frame_in_use @ +334");
-_Static_assert(offsetof(keel_task_ctx_t, inline_frame_enabled) == 335, "TaskLocalCtx.inline_frame_enabled @ +335");
-_Static_assert(offsetof(keel_task_ctx_t, single_wait) == 336, "TaskLocalCtx.single_wait @ +336");
-_Static_assert(offsetof(keel_task_ctx_t, inline_frame_ptr) == 344, "TaskLocalCtx.inline_frame_ptr @ +344");
-_Static_assert(offsetof(keel_task_ctx_t, wait_op) == 352, "TaskLocalCtx.wait_op @ +352");
-_Static_assert(offsetof(keel_task_ctx_t, wait_node) == 456, "TaskLocalCtx.wait_node @ +456");
+_Static_assert(offsetof(keel_task_ctx_t, wait_status) == 264, "TaskLocalCtx.wait_status @ +264");
+_Static_assert(offsetof(keel_task_ctx_t, wait_result) == 272, "TaskLocalCtx.wait_result @ +272");
+_Static_assert(offsetof(keel_task_ctx_t, cancel_shield_deadline) == 280, "TaskLocalCtx.cancel_shield_deadline @ +280");
+_Static_assert(offsetof(keel_task_ctx_t, canceled) == 288, "TaskLocalCtx.canceled @ +288");
+_Static_assert(offsetof(keel_task_ctx_t, cancel_shield_depth) == 292, "TaskLocalCtx.cancel_shield_depth @ +292");
+_Static_assert(offsetof(keel_task_ctx_t, park_kind) == 296, "TaskLocalCtx.park_kind @ +296");
+_Static_assert(offsetof(keel_task_ctx_t, wait_phase) == 297, "TaskLocalCtx.wait_phase @ +297");
+_Static_assert(offsetof(keel_task_ctx_t, is_m23_frame) == 298, "TaskLocalCtx.is_m23_frame @ +298");
+_Static_assert(offsetof(keel_task_ctx_t, m23_started) == 299, "TaskLocalCtx.m23_started @ +299");
+_Static_assert(offsetof(keel_task_ctx_t, draining_frames) == 300, "TaskLocalCtx.draining_frames @ +300");
+_Static_assert(offsetof(keel_task_ctx_t, cleanup_depth) == 304, "TaskLocalCtx.cleanup_depth @ +304");
+_Static_assert(offsetof(keel_task_ctx_t, cancelled_exit) == 308, "TaskLocalCtx.cancelled_exit @ +308");
+_Static_assert(offsetof(keel_task_ctx_t, is_sync_block_on) == 309, "TaskLocalCtx.is_sync_block_on @ +309");
+_Static_assert(offsetof(keel_task_ctx_t, inline_frame_in_use) == 310, "TaskLocalCtx.inline_frame_in_use @ +310");
+_Static_assert(offsetof(keel_task_ctx_t, inline_frame_enabled) == 311, "TaskLocalCtx.inline_frame_enabled @ +311");
+_Static_assert(offsetof(keel_task_ctx_t, single_wait) == 312, "TaskLocalCtx.single_wait @ +312");
+_Static_assert(offsetof(keel_task_ctx_t, wait_op) == 320, "TaskLocalCtx.wait_op @ +320");
+_Static_assert(offsetof(keel_task_ctx_t, wait_node) == 424, "TaskLocalCtx.wait_node @ +424");
 _Static_assert(sizeof(_Atomic int64_t) == 8 && _Alignof(_Atomic int64_t) == 8, "atomic wait payload layout");
 _Static_assert(sizeof(_Atomic uint8_t) == 1 && _Alignof(_Atomic uint8_t) == 1, "atomic wait_phase layout");
 _Static_assert(KEEL_SL_PARK_NONE >= 0 && KEEL_SL_PARK_NONE <= UINT8_MAX, "park_kind NONE fits u8");
@@ -282,11 +299,23 @@ _Static_assert(KEEL_SL_PARK_TIMER >= 0 && KEEL_SL_PARK_TIMER <= UINT8_MAX, "park
 _Static_assert(KEEL_SL_PARK_WAIT_OP >= 0 && KEEL_SL_PARK_WAIT_OP <= UINT8_MAX, "park_kind WAIT_OP fits u8");
 _Static_assert(KEEL_SL_PARK_REACTOR >= 0 && KEEL_SL_PARK_REACTOR <= UINT8_MAX, "park_kind REACTOR fits u8");
 _Static_assert(KEEL_SL_PARK_OFFLOAD >= 0 && KEEL_SL_PARK_OFFLOAD <= UINT8_MAX, "park_kind OFFLOAD fits u8");
-_Static_assert(sizeof(keel_task_ctx_t) == 512, "hot TaskLocalCtx fits 8 cache lines");
+_Static_assert(offsetof(keel_task_ctx_t, wait_node) + sizeof(keel_carrier_wait_node_t) == KEEL_TASK_CTX_PAYLOAD_BYTES,
+               "TaskLocalCtx payload ends at 480B (bytes 480..511 reused for inline_frame)");
+_Static_assert(sizeof(keel_task_ctx_t) == 512, "TaskLocalCtx padded to 64B envelope alignment");
 
 /* The stackless Kova implementation addresses these records by byte offset.
  * Keep a C mirror beside the constants in runtime/coro/stackless.kova so a
  * change to either side fails during compilation. */
+#if !defined(KEEL_LIKELY)
+#if defined(__GNUC__) || defined(__clang__)
+#define KEEL_LIKELY(x)   __builtin_expect(!!(x), 1)
+#define KEEL_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define KEEL_LIKELY(x)   (x)
+#define KEEL_UNLIKELY(x) (x)
+#endif
+#endif
+
 typedef struct keel_sl_sched_layout {
     uint64_t gate;
     uint64_t park;
@@ -296,7 +325,7 @@ typedef struct keel_sl_sched_layout {
     uint64_t ready_tail;
     uint64_t wait_head;
     uint64_t wait_tail;
-    uint64_t active;
+    _Atomic uint64_t active;
     uint64_t spawned;
     uint64_t completed;
     uint64_t limit;
@@ -306,7 +335,10 @@ typedef struct keel_sl_sched_layout {
     uint8_t draining;
     uint8_t reserved[5];
     uint64_t owner;
-    uint64_t ready_count, rejected_cap, admission, cleanup_count, parked_count;
+    _Atomic uint64_t ready_count;
+    uint64_t rejected_cap, admission;
+    _Atomic uint64_t cleanup_count;
+    uint64_t parked_count;
     uint64_t in_flight_submits, drain_wakes;
 } keel_sl_sched_layout_t;
 
@@ -319,9 +351,9 @@ typedef struct keel_run_header {
     _Atomic uint32_t state;
     uint8_t budget;
     uint8_t timer_armed;
-    uint8_t wait_armed;
-    uint8_t destroying;
-    uint8_t wait_linked;
+    _Atomic uint8_t wait_armed;
+    _Atomic uint8_t destroying;
+    _Atomic uint8_t wait_linked;
     uint8_t reserved_link[3];
     _Atomic uint32_t obs_wait_gen;
     uint64_t pin;
@@ -351,7 +383,7 @@ typedef struct keel_sl_task_layout {
     uint64_t frame_head;
     uint64_t carrier;
     uint64_t deadline;
-    uint64_t status;
+    _Atomic int64_t status;
     uint64_t wait_channel;
     keel_run_header_t run;
     uint64_t reactor_timer;
@@ -445,6 +477,180 @@ static inline uint32_t kova_sl_task_wake_gen(const keel_task_ctx_t* ctx) {
 _Static_assert(offsetof(keel_sl_reactor_node_layout_t, handle) == 0, "ReactorNode.handle @ +0");
 _Static_assert(offsetof(keel_sl_reactor_node_layout_t, slot) == 8, "ReactorNode.slot @ +8");
 _Static_assert(offsetof(keel_sl_reactor_node_layout_t, next) == 16, "ReactorNode.next @ +16");
+
+/* ============================================================
+ * Wave 2: 64-bit Generation-Protected Atomic Task Control Word
+ *
+ * Layout:
+ *   bits  0..3  (4 bits) : phase (KOVA_TC_*)
+ *   bit   4     (1 bit)  : cancel_requested (sticky)
+ *   bits  5..15 (11 bits): cancel_inflight (active cancel leases, max 2047)
+ *   bits 16..63 (48 bits): wait_generation (monotonic, fail-closed at MAX)
+ * ============================================================ */
+#define KOVA_TC_PHASE_MASK      0xFULL
+#define KOVA_TC_CANCEL_REQ      (1ULL << 4)
+#define KOVA_TC_INFLIGHT_SHIFT  5u
+#define KOVA_TC_INFLIGHT_ONE    (1ULL << 5)
+#define KOVA_TC_INFLIGHT_MASK   (0x7FFULL << 5)
+#define KOVA_TC_INFLIGHT_MAX    2047u
+#define KOVA_TC_GEN_SHIFT       16u
+#define KOVA_TC_GEN_ONE         (1ULL << 16)
+#define KOVA_TC_GEN_MASK        0xFFFFFFFFFFFFULL
+#define KOVA_TC_GEN_MAX         0xFFFFFFFFFFFFULL
+
+enum {
+    KOVA_TC_RUNNING        = 0u,
+    KOVA_TC_ARMING         = 1u,
+    KOVA_TC_EARLY_NOTIFIED = 2u,
+    KOVA_TC_PARKED         = 3u,
+    KOVA_TC_READY_HELD     = 4u,
+    KOVA_TC_SCHEDULED      = 5u,
+    KOVA_TC_COMPLETING     = 6u,
+    KOVA_TC_DONE           = 7u,
+};
+
+enum {
+    KOVA_TC_PARK_PARKED     = 0,
+    KOVA_TC_PARK_RESCHEDULE = 1,
+    KOVA_TC_PARK_HELD       = 2,
+    KOVA_TC_PARK_FALLBACK   = 3,
+};
+
+enum {
+    KOVA_TC_WAKE_STALE   = 0,
+    KOVA_TC_WAKE_NOOP    = 1,
+    KOVA_TC_WAKE_EARLY   = 2,
+    KOVA_TC_WAKE_HELD    = 3,
+    KOVA_TC_WAKE_PUBLISH = 4,
+};
+
+enum {
+    KOVA_TC_ABORT_OK        = 0,
+    KOVA_TC_ABORT_HELD      = 1,
+    KOVA_TC_ABORT_STALE     = 2,
+    KOVA_TC_ABORT_EXHAUSTED = 3,
+};
+
+enum {
+    KOVA_TC_CANCEL_FLAGGED  = 0,
+    KOVA_TC_CANCEL_ALREADY  = 1,
+    KOVA_TC_CANCEL_LEASED   = 2,
+    KOVA_TC_CANCEL_OVERFLOW = 3,
+};
+
+enum {
+    KOVA_WAIT_MODE_LEGACY = 0u,
+    KOVA_WAIT_MODE_ATOMIC = 1u,
+};
+
+static inline uint32_t kova_tc_phase(uint64_t w) { return (uint32_t)(w & KOVA_TC_PHASE_MASK); }
+static inline bool kova_tc_cancel_req(uint64_t w) { return (w & KOVA_TC_CANCEL_REQ) != 0ULL; }
+static inline uint32_t kova_tc_inflight(uint64_t w) {
+    return (uint32_t)((w & KOVA_TC_INFLIGHT_MASK) >> KOVA_TC_INFLIGHT_SHIFT);
+}
+static inline uint64_t kova_tc_gen(uint64_t w) { return (w >> KOVA_TC_GEN_SHIFT) & KOVA_TC_GEN_MASK; }
+static inline uint64_t kova_tc_pack(uint32_t phase, bool cancel_req, uint32_t inflight, uint64_t gen) {
+    return ((uint64_t)(phase & KOVA_TC_PHASE_MASK)) |
+           (cancel_req ? KOVA_TC_CANCEL_REQ : 0ULL) |
+           (((uint64_t)(inflight & KOVA_TC_INFLIGHT_MAX)) << KOVA_TC_INFLIGHT_SHIFT) |
+           ((gen & KOVA_TC_GEN_MASK) << KOVA_TC_GEN_SHIFT);
+}
+
+typedef struct kova_sl_wave2_stats {
+    uint64_t sched_gate_park;
+    uint64_t sched_gate_wake;
+    uint64_t sched_gate_resume_drain;
+    uint64_t tc_park_atomic;
+    uint64_t tc_wake_atomic;
+    uint64_t tc_early_notified;
+    uint64_t tc_ready_held;
+    uint64_t tc_cancel_leases;
+    uint64_t tc_cancel_overflows;
+    uint64_t tc_stale_wakes;
+    uint64_t tc_gen_exhaustions;
+    uint64_t live_reg_inserts;
+    uint64_t live_reg_removes;
+    uint64_t chan1_fast_hits;
+    uint64_t chan1_compact_parks;
+    uint64_t chan1_direct_handoffs;
+    uint64_t chan1_generic_waits;
+    uint64_t lifo_inline_dispatches;
+    uint64_t lifo_evictions;
+} kova_sl_wave2_stats_t;
+
+void kova_sl_wave2_stats_reset(void);
+void kova_sl_wave2_stats_enable(bool enabled);
+void kova_sl_wave2_stats_read(kova_sl_wave2_stats_t* out);
+void kova_sl_wave2_stat_inc_gate_park(void);
+void kova_sl_wave2_stat_inc_gate_wake(void);
+void kova_sl_wave2_stat_inc_gate_resume_drain(void);
+void kova_sl_wave2_stat_inc_lifo_inline(void);
+void kova_sl_wave2_stat_inc_lifo_evict(void);
+void kova_sl_wave2_stat_inc_chan1_fast(void);
+void kova_sl_wave2_stat_inc_chan1_compact_park(void);
+void kova_sl_wave2_stat_inc_chan1_handoff(void);
+void kova_sl_wave2_stat_inc_chan1_generic(void);
+
+/* 64-bit task control word operations (implemented in rt_stackless_pal.c). */
+void kova_sl_tc_init(void* task, bool scheduled);
+uint64_t kova_sl_tc_load(void* task);
+bool kova_sl_tc_claim_scheduled(void* task);
+uint64_t kova_sl_tc_begin_arm(void* task, bool* out_cancel_req);
+int32_t kova_sl_tc_abort_arm(void* task, uint64_t expected_gen);
+int32_t kova_sl_tc_commit_park(void* task, uint64_t expected_gen);
+int32_t kova_sl_tc_wake_gen(void* task, uint64_t gen);
+int32_t kova_sl_tc_cancel_request(void* task, bool* out_got_lease, uint64_t* out_gen);
+bool kova_sl_tc_cancel_lease_release(void* task, uint64_t expected_gen);
+bool kova_sl_tc_begin_complete(void* task);
+void kova_sl_tc_finish_complete(void* task);
+bool kova_sl_tc_complete_direct(void* task);
+void kova_sl_tc_drain_leases(void* task);
+bool kova_sl_tc_is_cancel_requested(void* task);
+int32_t kova_sl_tc_yield_to_scheduled(void* task);
+void kova_sl_tc_test_set_gen(void* task, uint64_t gen);
+void kova_sl_tc_test_set_inflight(void* task, uint32_t inflight);
+void kova_sl_tc_force_scheduled_locked(void* task);
+void kova_sl_tc_force_parked_locked(void* task);
+void kova_sl_tc_force_notified_locked(void* task);
+
+void kova_sl_task_set_wait_mode(void* task, uint8_t mode, uint64_t active_gen);
+uint8_t kova_sl_task_get_wait_mode(void* task);
+uint64_t kova_sl_task_get_active_gen(void* task);
+void kova_sl_wait_wake_ctrl(void* task, uint64_t gen, int32_t status);
+bool kova_sl_task_cancel_atomic(void* task, bool force_destroy);
+bool kova_sl_task_is_force_destroy(void* task);
+bool kova_sl_task_try_park_atomic(void* sched, void* task, uint32_t park_kind);
+void kova_sl_ready_publish_atomic(void* sched, void* task, bool wake);
+void kova_sl_ready_publish_batch_atomic(void* sched, void** tasks, size_t count);
+void kova_sl_task_tw_resume_atomic(keel_task_ctx_t* ctx);
+void kova_sl_tc_wake_count_hint(void);
+
+/* Sharded live-task ownership registry (4 * next_pow2(W) shards). */
+void kova_sl_live_reg_insert(void* sched, void* task);
+void kova_sl_live_reg_remove(void* sched, void* task);
+size_t kova_sl_live_reg_count(void* sched);
+size_t kova_sl_live_reg_shard_count(void* sched);
+void kova_sl_live_reg_retire_all(void* sched);
+void kova_sl_set_inline_budget(uint8_t* budget_ptr, bool* handoff_ptr);
+
+/* Capacity-1 specialized channel (implemented in rt_stackless_park.c). */
+bool kova_chan1_is(const void* ch);
+void kova_chan1_lock(void* ch);
+void kova_chan1_unlock(void* ch);
+void* kova_chan1_create(bool permits);
+void kova_chan1_destroy(void* ch);
+void kova_chan1_close(void* ch);
+void kova_chan1_finish_permit(void* ch, bool send, int64_t value);
+int32_t kova_chan1_try_op(void* ch, bool send, bool reserve, int64_t value, int64_t* out_slot);
+int32_t kova_chan1_generic_probe(void* ch, void* waiter, void* limits, void* winner, void* probe_op);
+void kova_chan1_generic_register(void* ch, void* waiter);
+void kova_chan1_generic_cancel(void* ch, void* op, void* wait_node);
+keel_coro_frame_hdr_t* kova_chan1_sl_wait(keel_task_ctx_t* ctx, void* ch, int64_t value,
+                                          int64_t* slot, bool send, bool reserve,
+                                          void* cancel, int64_t deadline,
+                                          int32_t* out, int64_t* wide);
+int32_t kova_chan1_wait_blocking(void* ch, int64_t value, int64_t* out_slot,
+                                 bool send, bool reserve, void* cancel, int64_t deadline);
 #endif
 
 keel_scope_stacks_t* keel_task_ctx_scopes(keel_task_ctx_t* ctx);

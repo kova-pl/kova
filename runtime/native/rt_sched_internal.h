@@ -111,14 +111,19 @@ typedef struct {
 } admission_t;
 
 enum {
-    KOVA_STEAL_BATCH_MAX = 16,
-    KOVA_MAIL_BATCH_MAX  = 8,
+    KOVA_STEAL_BATCH_MAX          = 16,
+    KOVA_MAIL_BATCH_MAX           = 8,
+    KOVA_MAX_LIFO_POLLS_PER_TICK  = 3,
+    KOVA_COOP_BUDGET_INIT         = 128,
+    KOVA_DRIVER_CHECK_INTERVAL_NS = 150000ULL,
 };
 
 enum {
-    KOVA_TW_SLOTS      = 256u,
-    KOVA_TW_TICK_NS    = 1000000ULL,
-    KOVA_TW_HORIZON_NS = KOVA_TW_SLOTS * KOVA_TW_TICK_NS,
+    KOVA_TW_SLOTS              = 256u,
+    KOVA_TW_TICK_NS            = 1000000ULL,
+    KOVA_TW_HORIZON_NS         = KOVA_TW_SLOTS * KOVA_TW_TICK_NS,
+    KOVA_TW_WAKE_BATCH_CAP     = 32u,
+    KOVA_TW_MAX_BATCHES_PER_TICK = 4u,
 };
 
 enum {
@@ -130,6 +135,7 @@ enum {
 
 typedef struct kova_tw_entry kova_tw_entry_t;
 typedef void (*kova_tw_cb_t)(kova_tw_entry_t* entry, void* arg);
+typedef void (*kova_tw_batch_cb_t)(kova_tw_entry_t** entries, size_t count);
 
 struct kova_tw_entry {
     keel_timer_node_t overflow_node; /* Must remain at offset +0 for radix heap casts. */
@@ -162,7 +168,9 @@ typedef struct kova_timer_wheel {
     _Alignas(64) _Atomic(kova_tw_entry_t*) remote_head;
     _Atomic uint64_t remote_min_ns;
     _Atomic uint64_t next_deadline_ns;
+    kova_tw_batch_cb_t on_fire_batch;
     bool initialized;
+    bool more_due;
     uint64_t owner_inserts;
     uint64_t remote_inserts;
     uint64_t overflow_inserts;
@@ -209,6 +217,14 @@ typedef struct {
      * thieves may claim it with an exchange when the deque is empty. */
     _Atomic(ready_task_t*) run_next;
     uint32_t pops, run_next_streak;
+    /* Owner-local bounded inline LIFO slot (worker-exclusive, non-atomic). */
+    ready_task_t* lifo_slot;
+    uint32_t lifo_streak;
+    bool lifo_enabled;
+    bool inline_handoff;
+    uint8_t inline_budget;
+    uint64_t lifo_inline_dispatches;
+    uint64_t next_driver_check_ns;
     bool dispatching; /* Owner-only: true strictly while inside kova_sched_dispatch_task. */
     uint64_t local_publish_elided;
     keel_sched_mail_t* mail;
@@ -304,6 +320,7 @@ bool kova_sched_edf_remove(ws_worker_t* worker, keel_sl_task_layout_t* task);
 bool kova_sched_sysmon_register(ready_sched_t* sched, uint32_t limit);
 void kova_sched_sysmon_progress(ws_worker_t* worker, bool running);
 void kova_sched_sysmon_stop(ready_sched_t* sched);
+void kova_ws_flush_lifo_slot(void);
 
 /* Native callbacks and stackless continuations use the same deque.
  * Tag opaque queue values only. Untag before accessing either payload. */
@@ -356,7 +373,10 @@ void kova_timer_wheel_insert_remote(kova_timer_wheel_t* tw, kova_tw_entry_t* ent
                                     uint64_t deadline_ns);
 bool kova_timer_wheel_cancel(kova_tw_entry_t* entry);
 size_t kova_timer_wheel_tick(kova_timer_wheel_t* tw, uint64_t now_ns);
+size_t kova_timer_wheel_tick_budgeted(kova_timer_wheel_t* tw, uint64_t now_ns,
+                                      size_t max_batches, bool* out_more_due);
 size_t kova_timer_wheel_drain(kova_timer_wheel_t* tw);
+void kova_ws_submit_batch(keel_ws_sched_t* pool, keel_sl_task_layout_t** tasks, size_t count);
 uint64_t kova_timer_wheel_next_deadline(const kova_timer_wheel_t* tw);
 kova_timer_wheel_t* kova_ws_worker_timer_wheel(keel_ws_sched_t* pool, size_t index);
 void kova_ws_timer_wheel_schedule_remote(keel_ws_sched_t* pool, size_t index,
