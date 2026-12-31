@@ -73,6 +73,7 @@ pub const BAD_EDGE: u32 = 4
 pub const LOST: u32 = 8
 
 // -1 means absent and -2 ambiguous. Never silently choose a duplicate.
+@inline(always)
 pub fn unique_row(previous: i64, row: i64) -> i64 {
     if previous == -1 { return row }
     return -2
@@ -81,6 +82,7 @@ pub fn unique_row(previous: i64, row: i64) -> i64 {
 pub struct WaitPair {
     pub begin: i64, pub winner: i64, pub runnable: i64,
     pub acquire: i64, pub contend: i64, pub flags: u32,
+    pub holder: i64, pub release: i64,
 }
 
 pub struct IntervalPair {
@@ -137,22 +139,17 @@ pub fn row_numbers(n: i64) -> Vec[i64] {
     return move rows
 }
 
-// Stable LSD byte passes. Skip constant bytes and already ordered columns.
+// Stable LSD byte passes. Skip constant bytes.
 // Keys stay in decoder order. Only the permutation moves.
 pub fn radix_word(order: []mut i64, scratch: []mut i64, keys: []u64) {
     let n = order.len()
     if n < 2 { return }
     let first = keys[order[0]]
     let mut varying: u64 = 0
-    let mut previous = first
-    let mut ordered = true
     for i in 1..n {
         let word = keys[order[i]]
         varying |= word ^ first
-        if word < previous { ordered = false }
-        previous = word
     }
-    if ordered { return }
     let mut shift: u64 = 0
     while varying != 0 {
         if (varying & 255) != 0 {
@@ -180,6 +177,7 @@ pub fn radix_word(order: []mut i64, scratch: []mut i64, keys: []u64) {
     }
 }
 
+@inline(always)
 fn column(e: IndexedEvent, field: i64) -> u64 {
     return match field {
         0 => e.id.sequence, 1 => e.id.producer, 2 => e.time,
@@ -190,21 +188,45 @@ fn column(e: IndexedEvent, field: i64) -> u64 {
     }
 }
 
-fn group(rows: []IndexedEvent, order: []mut i64, tmp: []mut i64, keys: []mut u64, lo: i64, hi: i64) {
-    for field in lo..hi {
-        for i in 0..rows.len() { keys[i] = column(rows[i],field) }
-        radix_word(order,tmp,keys)
-    }
+// A single sequential scan identifies absent optional tables and constant
+// columns before gathering any keys from the wide event rows.
+struct Columns {
+    task_process: u64, resource_process: u64, trace_hi: u64,
+    span: u64, ticket: u64, hold: u64, ready: u64,
 }
 
+fn present(rows: []IndexedEvent) -> Columns {
+    let mut c = Columns { task_process: 0, resource_process: 0, trace_hi: 0,
+        span: 0, ticket: 0, hold: 0, ready: 0 }
+    for i in 0..rows.len() {
+        c.task_process |= rows[i].task.process
+        c.resource_process |= rows[i].resource.process
+        c.trace_hi |= rows[i].trace.hi
+        c.span |= rows[i].span_id
+        c.ticket |= rows[i].ticket
+        c.hold |= rows[i].hold_gen
+        c.ready |= rows[i].enqueue_ticket
+    }
+    return c
+}
+
+@inline(always)
+fn group(rows: []IndexedEvent, order: []mut i64, tmp: []mut i64, keys: []mut u64, field: i64) {
+    for i in 0..rows.len() { keys[i] = column(rows[i],field) }
+    radix_word(order,tmp,keys)
+}
+
+@inline(always)
 pub fn same_task(a: TaskKey, b: TaskKey) -> bool {
     return a.task == b.task && a.incarnation == b.incarnation && a.process == b.process
 }
 
+@inline(always)
 pub fn same_resource(a: ResourceKey, b: ResourceKey) -> bool {
     return a.id == b.id && a.incarnation == b.incarnation && a.process == b.process
 }
 
+@inline(always)
 fn same_group(a: IndexedEvent, b: IndexedEvent, field: i64) -> bool {
     if column(a,field) != column(b,field) { return false }
     if field == 13 { return a.trace.hi == b.trace.hi && a.trace.lo == b.trace.lo }
@@ -212,26 +234,29 @@ fn same_group(a: IndexedEvent, b: IndexedEvent, field: i64) -> bool {
     return same_resource(a.resource,b.resource)
 }
 
-fn pairs(rows: []IndexedEvent, tmp: []mut i64, keys: []mut u64, field: i64,
+fn pairs(rows: []IndexedEvent, base: []i64, present_key: u64, tmp: []mut i64, keys: []mut u64, field: i64,
          mut slots: Vec[i64], mut waits: Vec[WaitPair]) -> Vec[IntervalPair] {
-    let mut ids = Vec[i64].new()
+    if present_key == 0 { return Vec[IntervalPair].new() }
+    // Start from the already grouped task/resource/trace permutation.
+    // Stable grouping by the generation or ticket keeps equal tuples adjacent.
+    let mut ids = Vec[i64].with_capacity(rows.len())
     defer ids.drop()
-    for i in 0..rows.len() {
-        let e = rows[i]
-        if field == 11 {
-            if e.kind >= PARK && e.kind <= WINNER && e.kind != RELEASE { ids.push(i) }
-        } else if column(e,field) != 0 { ids.push(i) }
+    for i in 0..rows.len() { keys[i] = column(rows[i],field) }
+    if field == 11 {
+        for i in base {
+            let kind = rows[i].kind
+            if kind >= PARK && kind <= WINNER && kind != RELEASE { ids.push(i) }
+        }
+    } else {
+        for i in base { if keys[i] != 0 { ids.push(i) } }
     }
-    let mut result = Vec[IntervalPair].new()
-    if ids.len() == 0 { return move result }
-    group(rows,ids.as_mut_slice(),tmp,keys,field,field+1)
-    let start: i64 = if field == 13 { 9 } else if field == 11 || field == 15 { 3 } else { 6 }
-    group(rows,ids.as_mut_slice(),tmp,keys,start,if start == 9 { 11 } else { start+3 })
+    let mut result = Vec[IntervalPair].with_capacity(if field == 11 { 0 } else { ids.len() })
+    radix_word(ids.as_mut_slice(),tmp,keys)
     let order = ids.as_slice()
     let mut i: i64 = 0
     while i < order.len() {
         let first = order[i]
-        let mut p = WaitPair { begin: -1, winner: -1, runnable: -1, acquire: -1, contend: -1, flags: 0 }
+        let mut p = WaitPair { begin: -1, winner: -1, runnable: -1, acquire: -1, contend: -1, flags: 0, holder: -1, release: -1 }
         while i < order.len() && same_group(rows[first],rows[order[i]],field) {
             let j = order[i]
             let kind = rows[j].kind
@@ -264,6 +289,7 @@ fn pairs(rows: []IndexedEvent, tmp: []mut i64, keys: []mut u64, field: i64,
     return move result
 }
 
+@inline(always)
 fn same_id(a: EventId, b: EventId) -> bool {
     return a.producer == b.producer && a.sequence == b.sequence
 }
@@ -272,7 +298,7 @@ fn same_id(a: EventId, b: EventId) -> bool {
 // indexes the compact list of referencing rows.
 fn references(rows: []IndexedEvent, mut parents: Vec[i64], mut gaps: Vec[u32]) -> Vec[i64] {
     let n = rows.len()
-    let mut refs = Vec[i64].new()
+    let mut refs = Vec[i64].with_capacity(n/3)
     defer refs.drop()
     for i in 0..n {
         gaps.push(rows[i].gaps)
@@ -393,31 +419,40 @@ pub fn index_capture(move events: Vec[IndexedEvent]) -> CaptureIndex {
     let mut gaps = Vec[u32].with_capacity(n)
     let ids = references(rows,mut parents,mut gaps)
     let mut offsets = Vec[i64].with_capacity(n+1)
-    let mut targets = Vec[i64].new()
+    let mut targets = Vec[i64].with_capacity(n)
     adjacency(parents.as_mut_slice(),gaps.as_mut_slice(),ids.as_slice(),mut offsets,mut targets)
     let mut tmp = row_numbers(n)
     defer tmp.drop()
     let mut keys = Vec[u64].with_capacity(n)
     defer keys.drop()
     let mut slots = Vec[i64].with_capacity(n)
-    let mut waits = Vec[WaitPair].new()
+    let mut waits = Vec[WaitPair].with_capacity(n/3)
     for _ in 0..n {
         keys.push(0)
         slots.push(-1)
     }
+    let cols = present(rows)
     let mut tasks = copy_order(ids.as_slice())
-    group(rows,tasks.as_mut_slice(),tmp.as_mut_slice(),keys.as_mut_slice(),2,3)
+    group(rows,tasks.as_mut_slice(),tmp.as_mut_slice(),keys.as_mut_slice(),2)
     let mut traces = copy_order(tasks.as_slice())
     let mut resources = copy_order(tasks.as_slice())
-    group(rows,tasks.as_mut_slice(),tmp.as_mut_slice(),keys.as_mut_slice(),3,6)
-    group(rows,resources.as_mut_slice(),tmp.as_mut_slice(),keys.as_mut_slice(),6,9)
-    group(rows,traces.as_mut_slice(),tmp.as_mut_slice(),keys.as_mut_slice(),9,11)
-    let empty = pairs(rows,tmp.as_mut_slice(),keys.as_mut_slice(),11,mut slots,mut waits)
+    group(rows,tasks.as_mut_slice(),tmp.as_mut_slice(),keys.as_mut_slice(),3)
+    group(rows,tasks.as_mut_slice(),tmp.as_mut_slice(),keys.as_mut_slice(),4)
+    if cols.task_process != 0 { group(rows,tasks.as_mut_slice(),tmp.as_mut_slice(),keys.as_mut_slice(),5) }
+    group(rows,resources.as_mut_slice(),tmp.as_mut_slice(),keys.as_mut_slice(),6)
+    group(rows,resources.as_mut_slice(),tmp.as_mut_slice(),keys.as_mut_slice(),7)
+    if cols.resource_process != 0 { group(rows,resources.as_mut_slice(),tmp.as_mut_slice(),keys.as_mut_slice(),8) }
+    group(rows,traces.as_mut_slice(),tmp.as_mut_slice(),keys.as_mut_slice(),9)
+    if cols.trace_hi != 0 { group(rows,traces.as_mut_slice(),tmp.as_mut_slice(),keys.as_mut_slice(),10) }
+    let empty = pairs(rows,tasks.as_slice(),1,tmp.as_mut_slice(),keys.as_mut_slice(),11,mut slots,mut waits)
     empty.drop()
-    let ops = pairs(rows,tmp.as_mut_slice(),keys.as_mut_slice(),12,mut slots,mut waits)
-    let spans = pairs(rows,tmp.as_mut_slice(),keys.as_mut_slice(),13,mut slots,mut waits)
-    let holds = pairs(rows,tmp.as_mut_slice(),keys.as_mut_slice(),14,mut slots,mut waits)
-    let ready = pairs(rows,tmp.as_mut_slice(),keys.as_mut_slice(),15,mut slots,mut waits)
+    let ops = pairs(rows,resources.as_slice(),cols.ticket,tmp.as_mut_slice(),keys.as_mut_slice(),12,mut slots,mut waits)
+    let spans = pairs(rows,traces.as_slice(),cols.span,tmp.as_mut_slice(),keys.as_mut_slice(),13,mut slots,mut waits)
+    let holds = pairs(rows,resources.as_slice(),cols.hold,tmp.as_mut_slice(),keys.as_mut_slice(),14,mut slots,mut waits)
+    let ready = pairs(rows,tasks.as_slice(),cols.ready,tmp.as_mut_slice(),keys.as_mut_slice(),15,mut slots,mut waits)
+    if cols.hold != 0 {
+        ownership(rows,resources.as_slice(),slots.as_slice(),gaps.as_slice(),waits.as_mut_slice(),tmp.as_mut_slice())
+    }
     return CaptureIndex { event_rows: move events, event_order: move ids,
         task_rows: move tasks, resource_rows: move resources, trace_rows: move traces,
         wait_rows: move waits, wait_slot: move slots, operations: move ops, spans: move spans,
@@ -473,33 +508,49 @@ impl Drop for WaitVerdict {
     }
 }
 
-// The holder at the park boundary is context only. Follow that exact
-// acquisition to release, never a replacement owner later in the wait.
-fn ownership(index: CaptureIndex, row: i64, pair: WaitPair) -> (i64,i64) {
-    let events = index.event_rows.as_slice()
-    let wait = events[row]
-    if pair.contend == -2 || index.gap_flags.as_slice()[row] != 0 { return (-1,-1) }
-    let resource = if pair.contend >= 0 { events[pair.contend].resource } else { wait.resource }
-    if resource.id == 0 { return (-1,-1) }
+// Walk each resource lifecycle once. Associate an owner with the
+// contention (the park target may be hashed) or with a direct park.
+// Verify that the same hold still overlaps the committed park.
+fn ownership(rows: []IndexedEvent, order: []i64, slots: []i64, gaps: []u32,
+             waits: []mut WaitPair, releases: []mut i64) {
     let mut owner: i64 = -1
-    for i in index.resource_rows.as_slice() {
-        let e = events[i]
-        if !same_resource(e.resource,resource) { continue }
-        if e.time <= wait.time {
-            if index.gap_flags.as_slice()[i] != 0 || e.kind == RELEASE { owner = -1 }
-            else if e.kind == ACQUIRE {
-                owner = if e.task.task != 0 && !same_task(e.task,wait.task) &&
-                    e.hold_gen != 0 && (wait.hold_gen == 0 || wait.hold_gen == e.hold_gen) { i } else { -1 }
+    for i in order {
+        let e = rows[i]
+        if owner >= 0 && !same_resource(e.resource,rows[owner].resource) { owner = -1 }
+        if gaps[i] != 0 || e.kind == RELEASE || e.kind == ACQUIRE {
+            if owner >= 0 {
+                releases[owner] = if gaps[i] == 0 && e.kind == RELEASE && same_task(rows[owner].task,e.task) &&
+                    rows[owner].hold_gen == e.hold_gen { i } else { -2 }
+                owner = -1
             }
-        } else if owner >= 0 {
-            if index.gap_flags.as_slice()[i] != 0 || e.kind == ACQUIRE { return (-1,-1) }
-            if e.kind == RELEASE {
-                if same_task(events[owner].task,e.task) && events[owner].hold_gen == e.hold_gen { return (owner,i) }
-                return (-1,-1)
+            if e.kind == ACQUIRE && gaps[i] == 0 && e.hold_gen != 0 && e.task.task != 0 && e.resource.id != 0 {
+                owner = i
+                releases[i] = -1
             }
+            continue
         }
+        if owner < 0 || (e.kind != PARK && e.kind != CONTEND) { continue }
+        let slot = slots[i]
+        let pair = waits[slot]
+        if pair.contend == -2 || pair.begin == -2 || (pair.contend >= 0 && pair.contend != i) { continue }
+        let park = if pair.begin >= 0 { pair.begin } else { i }
+        let wait = rows[park]
+        if gaps[park] != 0 || e.time > wait.time || same_task(rows[owner].task,wait.task) ||
+            (wait.hold_gen != 0 && wait.hold_gen != rows[owner].hold_gen) ||
+            (wait.time == rows[owner].time && rows[owner].id.producer != wait.id.producer) { continue }
+        waits[slot].holder = owner
     }
-    return (owner,-1)
+    for j in 0..waits.len() {
+        let w = waits[j]
+        if w.holder < 0 { continue }
+        let end = releases[w.holder]
+        let park = if w.begin >= 0 { w.begin } else { w.contend }
+        if end == -2 || (end >= 0 && (rows[end].time < rows[park].time ||
+            (rows[end].time == rows[park].time && (rows[end].id.producer != rows[park].id.producer ||
+            rows[end].id.sequence <= rows[park].id.sequence)))) {
+            waits[j].holder = -1
+        } else { waits[j].release = end }
+    }
 }
 
 // Normalized timestamps use nanoseconds. The KOBS adapter converts native
@@ -525,7 +576,8 @@ pub fn wait_verdict(index: CaptureIndex, row: i64, drift: bool, task_hint: bool)
             v.duration_grade = EvidenceGrade.Confirmed
         }
     }
-    let (holder,release) = ownership(index,row,p)
+    let holder = p.holder
+    let release = p.release
     if holder >= 0 && !clock_bad {
         let t = events[holder].task
         v.observed_resource_holder = Some(TaskIdentity { task_id64: t.task,

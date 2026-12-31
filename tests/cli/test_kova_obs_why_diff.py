@@ -179,6 +179,9 @@ class KovaObsWhyDiffTests(unittest.TestCase):
         self.assertEqual(cand_data["confidence"], "medium")
         self.assertEqual(cand_data["coverage"], "partial")
         self.assertTrue(cand_data["missing_wakeup"])
+        self.assertEqual(cand_data["observed_resource_holder"]["task_id64"], "202")
+        self.assertIsNone(cand_data["confirmed_wake_origin"])
+        self.assertIsNone(cand_data["confirmed_wait_duration"])
         self.assertEqual(cand_data["root_blocker_task_id"], "0")
         self.assertNotEqual(cand_data["classification"], "confirmed_causal")
         self.assert_all_traceable(cand_data, "missing_wake_candidate.kobs", BUILD_ID_A.hex())
@@ -429,8 +432,8 @@ class KovaObsWhyDiffTests(unittest.TestCase):
                        env=dict(self.env, KOVA_OBS_RING_DIR=str(dir_a), KOVA_OBS_RING_SLOTS="4096"))
         subprocess.run([exe], check=True, timeout=120,
                        env=dict(self.env, KOVA_OBS_RING_DIR=str(dir_b), KOVA_OBS_RING_SLOTS="4096"))
-        kobs_a, = dir_a.glob("kova_obs_*.kobs")
-        kobs_b, = dir_b.glob("kova_obs_*.kobs")
+        kobs_a, = dir_a.glob("kova_obs_*.kobs*")
+        kobs_b, = dir_b.glob("kova_obs_*.kobs*")
 
         why_out = json.loads(self.run_obs("why", kobs_a, "--stuck", "--json").stdout)
         self.assertEqual(why_out["classification"], "candidate")
@@ -439,6 +442,8 @@ class KovaObsWhyDiffTests(unittest.TestCase):
         self.assertEqual(why_out["root_blocker_task_id"], "202")
         self.assertFalse(why_out["missing_wakeup"])
         self.assertFalse(why_out["clock_drift_detected"])
+        self.assertIsNone(why_out["confirmed_wake_origin"])
+        self.assertEqual(why_out["observed_resource_holder"]["task_id64"], "202")
         self.assertGreaterEqual(len(why_out["explanations"]), 3)
         self.assertEqual(why_out["explanations"][0]["evidence_ref"]["wait_gen"], "7")
 

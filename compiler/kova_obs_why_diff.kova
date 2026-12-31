@@ -11,7 +11,7 @@
 package kova_stage1
 
 import kova_obs_core.{
-    KovaObsHeader, KovaObsIdentity, KovaObsRecord, kova_obs_decode,
+    KovaObsHeader, KovaObsIdentity, KovaObsRecord, kova_obs_decode, kova_obs_header,
     kova_obs_event_name, kova_obs_wire_identity,
 }
 import kova_obs_index.{kowd_build_index}
@@ -115,6 +115,17 @@ fn kowd_ticks_to_ns_signed(from_ticks: u64, to_ticks: u64, rate: u64) -> i64 {
 }
 
 pub fn kova_obs_probe_compat(bundle: String, data: []u8) -> KovaObsCompatHeader {
+    // Frozen recordings may wrap v3 frames in a checked KBND directory.
+    // Probe with the same worker selection and integrity checks as decode.
+    if data.len() >= 64 && obs_read_le(data,0,4) == 0x444e424b {
+        if let Ok(h) = kova_obs_header(data) {
+            return KovaObsCompatHeader { valid_magic: true, abi_major: 3, abi_minor: 0,
+                header_bytes: 256, slot_bytes: 32, registry_version: h.registry_version,
+                machine: h.identity.machine, build_id_kind: h.identity.kind, build_id: h.identity.id,
+                run_id: h.run_id, worker_id: h.worker_id, dropped_events: h.dropped_events,
+                clock_kind: h.clock_kind, flags: h.flags, bundle: bundle }
+        }
+    }
     if data.len() < 128 || obs_read_le(data, 0, 4) != 0x53424f4b {
         return KovaObsCompatHeader {
             valid_magic: false, abi_major: 0, abi_minor: 0, header_bytes: 0,
@@ -224,6 +235,7 @@ fn kowd_analyze_recording(
     for i in 0..n {
         let ev = events.index_get(i)
         let seq = h.first_seq + builtin.lossy_to[u64](i)
+        if ev.kind == 1 && (ev.flags & 0x1000) != 0 { clock_drift = true }
         if have_prev && ev.ticks < prev_ticks {
             let d = kowd_ticks_to_ns_signed(prev_ticks, ev.ticks, h.ticks_per_second)
             clock_drift = true
@@ -678,6 +690,8 @@ fn kowd_analyze_recording(
     }
 
     if clock_drift {
+        confirmed_waits = 0
+        unresolved_waits = wait_count
         classification = "clock_drift_degraded"
         confidence = "low"
         let denrich = resolve(drift_site)
@@ -711,7 +725,7 @@ fn kowd_analyze_recording(
         build_id: h.identity.id,
         run_id: h.run_id,
         worker_id: h.worker_id,
-        schema_major: 2,
+        schema_major: h.registry_version,
         schema_minor: 0,
         registry_version: h.registry_version,
         mode: mode,
@@ -831,17 +845,18 @@ pub fn kova_obs_render_diff_pair(
     if !bc.valid_magic { return Err("invalid base .kobs recording") }
     if !hc.valid_magic { return Err("invalid head .kobs recording") }
 
+    let header_bytes: u64 = if bc.abi_major == 3 { 256 } else { 128 }
     let mut incompat = ""
     if bc.abi_major != hc.abi_major || bc.abi_minor != hc.abi_minor ||
-        bc.abi_major != 2 || bc.abi_minor != 0 ||
-        bc.header_bytes != 128 || hc.header_bytes != 128 ||
+        (bc.abi_major != 2 && bc.abi_major != 3) || bc.abi_minor != 0 ||
+        bc.header_bytes != header_bytes || hc.header_bytes != header_bytes ||
         bc.slot_bytes != 32 || hc.slot_bytes != 32 {
         incompat = "incompatible_schema_version"
-    } else if bc.registry_version != hc.registry_version || bc.registry_version != 2 {
+    } else if bc.registry_version != hc.registry_version || bc.registry_version != bc.abi_major {
         incompat = "incompatible_registry_version"
     } else if bc.build_id == "" || hc.build_id == "" {
         incompat = "missing_build_identity"
-    } else if bc.build_id != hc.build_id || bc.build_id_kind != hc.build_id_kind {
+    } else if bc.build_id != hc.build_id || bc.build_id_kind != hc.build_id_kind || bc.machine != hc.machine {
         incompat = "incompatible_build_version"
     }
 
@@ -914,7 +929,7 @@ pub fn kova_obs_render_diff_pair(
 
     if format == "text" {
         let text = f"obs_diff  compatible=true  classification={cls}  confidence={conf}  coverage={cov}" +
-            "\nbuild_id=" + kowd_quote(bs.build_id) + f"  schema=2.0  clock_drift={drift}" +
+            "\nbuild_id=" + kowd_quote(bs.build_id) + f"  schema={bc.abi_major}.0  clock_drift={drift}" +
             f"\ndelta: wait_count={d_waits} confirmed_waits={d_confirmed} unresolved_waits={d_unresolved} lock_contentions={d_contentions} wait_us={wait_us_delta_json} alloc_bytes={d_alloc}" +
             "\nbase_ref: bundle=" + kowd_quote(bs.bundle) + f" seq={bs.primary_seq} event={bs.primary_event} task={bs.target_task}" +
             "\nhead_ref: bundle=" + kowd_quote(hs.bundle) + f" seq={hs.primary_seq} event={hs.primary_event} task={hs.target_task}"
@@ -963,7 +978,7 @@ pub fn kova_obs_render_diff_pair(
     let head_json = "{\"v\":2,\"schema\":\"kova.obs-diff.v2\",\"kind\":\"obs_diff\",\"compatible\":true,\"refused\":false," +
         "\"numeric_delta_emitted\":true,\"numeric_delta_forbidden\":false,\"reason\":\"compatible\"," +
         "\"build_id\":" + kowd_quote(bs.build_id) +
-        ",\"schema_version\":\"2.0\",\"registry_version\":2" +
+        f",\"schema_version\":\"{bc.abi_major}.0\",\"registry_version\":{bc.registry_version}" +
         ",\"classification\":" + kowd_quote(cls) +
         ",\"confidence\":" + kowd_quote(conf) +
         ",\"coverage\":" + kowd_quote(cov) +
