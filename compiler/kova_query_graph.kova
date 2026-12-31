@@ -815,12 +815,12 @@ impl QueryDb {
             let dcopy = qdb_dedup_deps_u32_vec(dep_pkg_ids, existing)
             let files_same_set = qdb_u32_set_eq(rec.file_ids, fcopy)
             let files_changed = !files_same_set
-            let file_order_changed = files_same_set && !qdb_u32_vecs_equal_ordered(rec.file_ids, fcopy)
+            let order_changed = files_same_set && !qdb_u32_vecs_equal_ordered(rec.file_ids, fcopy)
             let deps_changed = !qdb_u32_set_eq(rec.dep_pkg_ids, dcopy)
             rec.file_ids.destroy()
             rec.dep_pkg_ids.destroy()
             rec.file_ids = fcopy
-            rec.file_order_changed = file_order_changed
+            rec.file_order_changed = rec.file_order_changed || order_changed
             rec.dep_pkg_ids = dcopy
             let mut pm = self.pkgs
             pm.index_set(idx, rec)
@@ -1100,6 +1100,12 @@ impl QueryDb {
             let plan = self.query_pco_plan(key.id) ?? { return None }
             return Some(if key.kind == QK_PROOF_FACTS { plan.facts_digest } else { plan.plan_digest })
         }
+        if key.kind == QK_DEPENDENCY_IMPORTS {
+            if idx < 0 || idx >= self.pkgs.len() { return None }
+            let d = query_dependency_imports_digest(self.pkgs.index_get(idx).dependency_imports)
+            if d == 0 { return None }
+            return Some(d)
+        }
         if key.kind == QK_PKG_ARTIFACT {
             if idx < 0 || idx >= self.pkg_artifacts.len() { return None }
             let e = self.pkg_artifacts.index_get(idx)
@@ -1124,8 +1130,11 @@ impl QueryDb {
         let idx = qdb_i64(pkg_id)
         if idx < 0 || idx >= self.pkgs.len() || deps.len() == 0 { return false }
         let rec = self.pkgs.index_get(idx)
+        if rec.file_order_changed { return false }
         let upstream = self.collect_upstream_packages(pkg_id)
         defer upstream.destroy()
+        let cur_dep_imports_digest = query_dependency_imports_digest(rec.dependency_imports)
+        let mut matched_dep_imports = false
 
         let mut i: i64 = 0
         while i < deps.len() {
@@ -1136,6 +1145,9 @@ impl QueryDb {
                 if !qdb_vec_contains_u32(upstream, dep.key.id) { return false }
             } else if dep.key.kind == QK_PROOF_FACTS || dep.key.kind == QK_PCO_PLAN {
                 if dep.key.id != pkg_id { return false }
+            } else if dep.key.kind == QK_DEPENDENCY_IMPORTS {
+                if dep.key.id != pkg_id || cur_dep_imports_digest == 0 { return false }
+                matched_dep_imports = true
             } else {
                 return false
             }
@@ -1143,6 +1155,7 @@ impl QueryDb {
             if cur != dep.digest { return false }
             i += 1
         }
+        if cur_dep_imports_digest != 0 && !matched_dep_imports { return false }
 
         let mut fi: i64 = 0
         while fi < rec.file_ids.len() {
@@ -1584,6 +1597,10 @@ impl QueryDb {
             }
         }
 
+        let dep_imports_digest = query_dependency_imports_digest(rec.dependency_imports)
+        if dep_imports_digest != 0 {
+            deps.push(QueryDep { key: DepKey { kind: QK_DEPENDENCY_IMPORTS, id: pkg_id }, digest: dep_imports_digest })
+        }
         let file_origins = self.file_sdk_origins(rec)
         let mut hir = lower_package_hir_with_file_origins(asts, merged_deps, upstream_hirs, self.config().target, self.sdk_origin(rec), file_origins, Some(rec.dependency_imports))
         let on_demand_hirs = DomainVec[TypedHir].with_capacity(4)
