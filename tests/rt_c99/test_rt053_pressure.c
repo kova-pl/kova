@@ -106,6 +106,9 @@ static void migrate(void *arg) {
   keel_async_frame_free(frame, 128);
   keel_sl_swap_ctx(NULL);
 }
+extern void *kova_task_transition_begin(keel_task_ctx_t *);
+extern void kova_task_transition_end(void *);
+extern bool kova_scheduler_snapshot(void *, kova_resource_group_snapshot_t *, uint64_t *);
 static void test_park(kova_resource_group_handle_t h) {
   keel_sl_task_layout_t *t = kova_sl_task_alloc(256);
   assert(t);
@@ -117,29 +120,42 @@ static void test_park(kova_resource_group_handle_t h) {
   assert(keel_os_thread_start(&th, migrate, ctx));
   keel_os_thread_join(th);
   kova_resource_group_snapshot_t s;
+  void *cookie = kova_task_transition_begin(ctx);
+  assert(cookie);
   atomic_store(&t->run.state, 2);
   atomic_store(&t->run.wait_linked, 1);
+  kova_task_transition_end(cookie);
   assert(kova_rg_snapshot(h.id, h.generation, &s) && s.running == 1 &&
          !s.parked);
+  cookie = kova_task_transition_begin(ctx);
   atomic_store(&t->run.wait_linked, 0);
   atomic_store(&t->run.state, 0);
+  kova_task_transition_end(cookie);
   assert(kova_rg_snapshot(h.id, h.generation, &s) && s.parked == 1);
+  cookie = kova_task_transition_begin(ctx);
   assert(kova_sl_tc_claim_scheduled(t));
   uint64_t gen = kova_sl_tc_begin_arm(t, NULL);
   assert(gen);
   kova_sl_task_set_wait_mode(t, KOVA_WAIT_MODE_ATOMIC, gen);
+  kova_task_transition_end(cookie);
   assert(kova_rg_snapshot(h.id, h.generation, &s) && !s.parked);
+  cookie = kova_task_transition_begin(ctx);
   assert(kova_sl_tc_commit_park(t, gen) == KOVA_TC_PARK_PARKED);
+  kova_task_transition_end(cookie);
   assert(kova_rg_snapshot(h.id, h.generation, &s) && s.parked == 1);
+  cookie = kova_task_transition_begin(ctx);
   kova_sl_tc_test_set_inflight(t, 1);
   assert(kova_sl_tc_wake_gen(t, gen) == KOVA_TC_WAKE_HELD);
+  kova_task_transition_end(cookie);
   kova_resource_group_t *g = kova_rg_get(h.id, h.generation);
   uint64_t held = 0;
   s = (kova_resource_group_snapshot_t){0};
   kova_rg_task_depths(g, &s, NULL, &held);
   assert(!s.parked && held == 1);
   kova_rg_put(h.id, h.generation);
+  cookie = kova_task_transition_begin(ctx);
   assert(kova_sl_tc_cancel_lease_release(t, gen));
+  kova_task_transition_end(cookie);
   kova_sl_task_free((struct sl_task_view *)t);
 }
 
@@ -353,6 +369,11 @@ int main(void) {
   }
   assert(kova_rg_snapshot(a.id, a.generation, &s) &&
          s.frame_bytes_live == 1280);
+  uint64_t peak;
+  assert(kova_scheduler_snapshot(&a, &s, &peak) && s.frame_bytes_live == 1280 &&
+         peak == 1280 && !s.parked);
+  assert(kova_scheduler_snapshot(&b, &s, &peak) && s.frame_bytes_live == 12288 &&
+         peak == 12320);
   for (int i = 0; i < 10; i++) {
     keel_sl_swap_ctx(&tasks[i].ctx);
     keel_async_frame_free(frames[i], 127);

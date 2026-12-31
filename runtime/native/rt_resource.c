@@ -9,15 +9,13 @@ struct kova_group_shared {
 };
 
 extern void *kova_parking_new(void);
-extern void kova_rg_task_depths(kova_resource_group_t *,
+extern void kova_rg_task_depths_locked(kova_resource_group_t *,
                                 kova_resource_group_snapshot_t *, uint64_t *,
                                 uint64_t *);
 bool kova_rg_matches_scheduler(kova_resource_group_t *g, void *scheduler) {
   return g->shared->scheduler == scheduler;
 }
 void *kova_rg_parking(kova_resource_group_t *g) {
-  while (g->parent)
-    g = g->parent;
   return g->shared->parking;
 }
 extern void kova_ledger_retire(kova_resource_ledger_t *);
@@ -143,7 +141,7 @@ int32_t kova_rg_create(void *scheduler, uint64_t id, uint64_t gen,
   if (!g->workers || !g->shared || !g->ledger)
     goto fail;
   g->shared->scheduler = scheduler;
-  if (!p && !(g->shared->parking = kova_parking_new()))
+  if (!(g->shared->parking = kova_parking_new()))
     goto fail;
   g->parent = p;
   g->depth = p ? p->depth + 1 : 1;
@@ -214,22 +212,24 @@ int32_t kova_rg_close(uint64_t id, uint64_t gen) {
   return result;
 }
 
+static void snapshot_locked(kova_resource_group_t *g,
+                            kova_resource_group_snapshot_t *out) {
+  *out = (kova_resource_group_snapshot_t){.id = g->id, .generation = g->generation};
+  kova_rg_task_depths_locked(g, out, NULL, NULL);
+  kova_ledger_snapshot_locked(g, out);
+  out->retained_cache = g->shared->frames.retained_cache;
+  out->pending_reclaim = g->shared->frames.pending_reclaim;
+}
 bool kova_rg_snapshot(uint64_t id, uint64_t gen, void *out) {
   if (!out)
     return false;
-  kova_resource_group_t *g = kova_rg_get(id, gen);
-  if (!g)
-    return false;
-  kova_resource_group_snapshot_t snap = {.id = id, .generation = gen};
-  kova_rg_task_depths(g, &snap, NULL, NULL);
   kova_rg_lock();
-  kova_ledger_snapshot_locked(g, &snap);
-  snap.retained_cache = g->shared->frames.retained_cache;
-  snap.pending_reclaim = g->shared->frames.pending_reclaim;
+  kova_resource_group_t *g = lookup(id, gen);
+  bool found = g != NULL;
+  if (found)
+    snapshot_locked(g, out);
   kova_rg_unlock();
-  *(kova_resource_group_snapshot_t *)out = snap;
-  kova_rg_put(id, gen);
-  return true;
+  return found;
 }
 
 // Worker cells belong to the group. A caller pins the group for the entire
@@ -269,10 +269,7 @@ kova_frame_counters_t *kova_rg_frames(kova_resource_group_t *g) {
 struct kova_resource_owner *kova_rg_owner(kova_resource_group_t *g) {
   return (struct kova_resource_owner *)g;
 }
-kova_resource_group_t *kova_rg_root(void *scheduler) {
-  if (!atomic_load(&roots))
-    return NULL;
-  kova_rg_lock();
+static kova_resource_group_t *root_locked(void *scheduler) {
   kova_resource_group_t *root = NULL;
   for (size_t i = 0; i < capacity; i++) {
     kova_resource_group_t *g = registry[i].group;
@@ -280,8 +277,32 @@ kova_resource_group_t *kova_rg_root(void *scheduler) {
         (!root || kova_rg_open_locked(g)))
       root = g;
   }
+  return root;
+}
+kova_resource_group_t *kova_rg_root(void *scheduler) {
+  if (!atomic_load(&roots))
+    return NULL;
+  kova_rg_lock();
+  kova_resource_group_t *root = root_locked(scheduler);
   if (root)
     atomic_fetch_add(&root->refs, 1);
   kova_rg_unlock();
   return root;
+}
+
+// Call with the live scheduler pointer while its registry slot is pinned.
+bool kova_scheduler_snapshot(void *scheduler, kova_resource_group_snapshot_t *out,
+                             uint64_t *frame_peak) {
+  if (!scheduler || !out)
+    return false;
+  kova_rg_lock();
+  kova_resource_group_t *g = root_locked(scheduler);
+  bool found = g != NULL;
+  if (found) {
+    snapshot_locked(g, out);
+    if (frame_peak)
+      *frame_peak = g->shared->frames.frame_peak;
+  }
+  kova_rg_unlock();
+  return found;
 }

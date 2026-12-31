@@ -25,7 +25,8 @@ extern void kova_txn_end(kova_resource_txn_t *);
 // Key the binding by arena, never carrier TLS. Only the task owner uses a
 // borrowed binding. Retirement removes it before the task can be recycled.
 typedef struct binding {
-    struct binding *next, *park_next, **park_prev;
+    struct binding *next;
+    unsigned committed;
     keel_sl_task_layout_t *view;
     keel_async_slab_t *arena;
     void *slot;
@@ -37,82 +38,89 @@ typedef struct binding {
     bool cached;
     size_t inline_bytes;
 } binding_t;
-// Membership is stable under the stripe gates. Read the actual committed
-// phase, never infer parking from registration or timer membership. Until
-// scheduler transitions share these gates the scan is a per-task sample.
+// All committed depth changes and ledger publication share the registry
+// gate. Snapshots never infer a phase from a live task or wait-list scan.
 typedef struct {
-    kova_park_stripe_t counts;
-    binding_t *head;
-} park_bucket_t;
+    kova_park_stripe_t stripe[KOVA_PARK_STRIPES];
+    uint64_t running, runnable;
+} parking_t;
+extern void kova_rg_lock(void);
+extern void kova_rg_unlock(void);
 extern void *kova_rg_parking(kova_resource_group_t *);
 extern void kova_rg_put(uint64_t, uint64_t);
 extern uint32_t kova_slot_index(kova_task_sched_sidecar_t *);
 void *kova_parking_new(void) {
-    size_t bytes = sizeof(park_bucket_t) * KOVA_PARK_STRIPES;
-    void *p = keel_task_aligned_alloc(bytes);
+    parking_t *p = keel_task_aligned_alloc(sizeof(*p));
     if (p)
-        memset(p, 0, bytes);
+        memset(p, 0, sizeof(*p));
     return p;
 }
-static void park_membership(binding_t *b, bool add) {
-    if (!b->view)
-        return;
-    park_bucket_t *table = kova_rg_parking(b->hot->group);
-    park_bucket_t *bucket = &table[kova_slot_index(b->hot) & (KOVA_PARK_STRIPES - 1)];
-    keel_lightlock_lock(&bucket->counts.gate);
-    if (add) {
-        b->park_next = bucket->head;
-        b->park_prev = &bucket->head;
-        bucket->head = b;
-        if (b->park_next)
-            b->park_next->park_prev = &b->park_next;
-    } else {
-        *b->park_prev = b->park_next;
-        if (b->park_next)
-            b->park_next->park_prev = b->park_prev;
-    }
-    keel_lightlock_unlock(&bucket->counts.gate);
-}
-void kova_rg_task_depths(kova_resource_group_t *g, kova_resource_group_snapshot_t *out, uint64_t *registered,
-                         uint64_t *held) {
-    park_bucket_t *table = kova_rg_parking(g);
-    for (unsigned i = 0; i < KOVA_PARK_STRIPES; i++)
-        keel_lightlock_lock(&table[i].counts.gate);
-    for (unsigned i = 0; i < KOVA_PARK_STRIPES; i++) {
-        kova_park_stripe_t *s = &table[i].counts;
-        s->parked = s->ready_held = s->registered = 0;
-        for (binding_t *b = table[i].head; b; b = b->park_next) {
-            kova_resource_group_t *owner = b->hot->group;
-            while (owner && owner != g)
-                owner = owner->parent;
-            if (!owner)
-                continue;
-            keel_sl_task_layout_t *t = b->view;
-            s->registered += atomic_load_explicit(&t->run.wait_linked, memory_order_acquire) != 0;
-            if (kova_sl_task_get_wait_mode(t) == KOVA_WAIT_MODE_ATOMIC) {
-                unsigned phase = kova_tc_phase(kova_sl_tc_load(t));
-                s->parked += phase == KOVA_TC_PARKED;
-                s->ready_held += phase == KOVA_TC_READY_HELD;
-                out->runnable += phase == KOVA_TC_SCHEDULED;
-                out->running +=
-                    phase == KOVA_TC_RUNNING || phase == KOVA_TC_ARMING || phase == KOVA_TC_EARLY_NOTIFIED;
-            } else {
-                // Legacy poll states in runtime/coro/stackless.kova.
-                enum { IDLE, SCHEDULED, RUNNING, NOTIFIED };
-                unsigned state = atomic_load_explicit(&t->run.state, memory_order_acquire);
-                s->parked += state == IDLE;
-                out->runnable += state == SCHEDULED;
-                out->running += state == RUNNING || state == NOTIFIED;
-            }
+
+enum { RUNNING = 1, RUNNABLE = 2, PARKED = 4, HELD = 8, REGISTERED = 16 };
+
+static unsigned committed_state(keel_sl_task_layout_t *t) {
+    unsigned state = atomic_load_explicit(&t->run.wait_linked, memory_order_acquire) ? REGISTERED : 0;
+    if (kova_sl_task_get_wait_mode(t) == KOVA_WAIT_MODE_ATOMIC) {
+        switch (kova_tc_phase(kova_sl_tc_load(t))) {
+        case KOVA_TC_PARKED: return state | PARKED;
+        case KOVA_TC_READY_HELD: return state | HELD;
+        case KOVA_TC_SCHEDULED: return state | RUNNABLE;
+        case KOVA_TC_RUNNING:
+        case KOVA_TC_ARMING:
+        case KOVA_TC_EARLY_NOTIFIED: return state | RUNNING;
+        default: return state;
         }
-        out->parked += s->parked;
-        if (registered)
-            *registered += s->registered;
-        if (held)
-            *held += s->ready_held;
     }
-    for (unsigned i = KOVA_PARK_STRIPES; i; i--)
-        keel_lightlock_unlock(&table[i - 1].counts.gate);
+    switch (atomic_load_explicit(&t->run.state, memory_order_acquire)) {
+    case 0: return state | PARKED;   // Legacy IDLE
+    case 1: return state | RUNNABLE; // SCHEDULED
+    case 2:
+    case 3: return state | RUNNING;  // RUNNING or NOTIFIED
+    default: return state;
+    }
+}
+
+static int depth_delta(unsigned next, unsigned old, unsigned bit) {
+    return !!(next & bit) - !!(old & bit);
+}
+
+static void publish_depth_locked(binding_t *b, unsigned next) {
+    unsigned old = b->committed;
+    if (old == next)
+        return;
+    unsigned index = kova_slot_index(b->hot) & (KOVA_PARK_STRIPES - 1);
+    for (kova_resource_group_t *g = b->owner; g; g = g->parent) {
+        parking_t *table = kova_rg_parking(g);
+        kova_park_stripe_t *s = &table->stripe[index];
+        s->registered += depth_delta(next, old, REGISTERED);
+        s->parked += depth_delta(next, old, PARKED);
+        s->ready_held += depth_delta(next, old, HELD);
+        table->running += depth_delta(next, old, RUNNING);
+        table->runnable += depth_delta(next, old, RUNNABLE);
+    }
+    b->committed = next;
+}
+
+void kova_rg_task_depths_locked(kova_resource_group_t *g, kova_resource_group_snapshot_t *out,
+                                uint64_t *registered, uint64_t *held) {
+    parking_t *table = kova_rg_parking(g);
+    out->running = table->running;
+    out->runnable = table->runnable;
+    out->parked = 0;
+    if (registered) *registered = 0;
+    if (held) *held = 0;
+    for (unsigned i = 0; i < KOVA_PARK_STRIPES; i++) {
+        kova_park_stripe_t *s = &table->stripe[i];
+        out->parked += s->parked;
+        if (registered) *registered += s->registered;
+        if (held) *held += s->ready_held;
+    }
+}
+void kova_rg_task_depths(kova_resource_group_t *g, kova_resource_group_snapshot_t *out,
+                         uint64_t *registered, uint64_t *held) {
+    kova_rg_lock();
+    kova_rg_task_depths_locked(g, out, registered, held);
+    kova_rg_unlock();
 }
 
 static binding_t *bindings[256];
@@ -133,13 +141,32 @@ static binding_t *binding_find(keel_async_slab_t *arena, bool take) {
     keel_lightlock_unlock(&binding_lock);
     return b;
 }
+// S1 brackets just the state/registration mutation (including a failed CAS)
+// with these hooks. No callback or other resource operation inside the pair.
+// A null cookie is the unmanaged fast path and needs no unlock.
+void *kova_task_transition_begin(keel_task_ctx_t *ctx) {
+    if (!ctx || !atomic_load(&bound))
+        return NULL;
+    kova_rg_lock();
+    binding_t *b = binding_find(&ctx->arena, false);
+    if (b && b->view)
+        return b;
+    kova_rg_unlock();
+    return NULL;
+}
+void kova_task_transition_end(void *cookie) {
+    binding_t *b = cookie;
+    if (b) {
+        publish_depth_locked(b, committed_state(b->view));
+        kova_rg_unlock();
+    }
+}
+
 // The allocator owns one token per block. Prepare before allocation (or
 // on cache pop), admit before publication, evict on allocation failure.
 // Cache pop must preserve the issuing group, block address and size.
 enum { SPAWN_OVERLOADED = 1, TASK_PLATFORM_BYTES = 768 };
 extern bool kova_rg_matches_scheduler(kova_resource_group_t *, void *);
-extern void kova_rg_lock(void);
-extern void kova_rg_unlock(void);
 extern kova_frame_counters_t *kova_rg_frames(kova_resource_group_t *);
 
 static void block_cached(binding_t *b, bool cached) {
@@ -217,13 +244,16 @@ int32_t kova_task_admit(keel_task_ctx_t *ctx, void **token) {
     else if (b->physical)
         kova_resource_commit(b->physical);
     kova_resource_commit(b->task);
-    park_membership(b, true);
+    kova_rg_lock();
+    if (b->view)
+        publish_depth_locked(b, committed_state(b->view));
     keel_lightlock_lock(&binding_lock);
     binding_t **head = &bindings[((uintptr_t)b->arena >> 6) & 255];
     b->next = *head;
     *head = b;
     atomic_fetch_add(&bound, 1);
     keel_lightlock_unlock(&binding_lock);
+    kova_rg_unlock();
     return 0;
 }
 
@@ -271,7 +301,9 @@ int32_t kova_rg_current_checked(kova_resource_group_t **out) {
 }
 
 static void retire_binding(binding_t *b) {
-    park_membership(b, false);
+    kova_rg_lock();
+    publish_depth_locked(b, 0);
+    kova_rg_unlock();
     if (b->inline_bytes) {
         kova_frame_delta(b->owner, b->inline_bytes, false, true);
         b->inline_bytes = 0;
