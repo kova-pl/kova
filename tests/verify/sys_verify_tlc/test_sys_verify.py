@@ -503,8 +503,8 @@ esac
         empty_log = self.root / "empty.log"
         empty_log.write_text("Error: Deadlock reached.\n", encoding="utf-8")
         self.assertEqual(self.invoke("sim-repro", empty_log, mapping, code=2)["code"], "SV_TRACE")
-        for marker in ("Back to state 0", "Back to state -1", "Back to state abc",
-                       "Back to state 2x", "Back to state 99999999999",
+        for marker in ("Back to state", "Back to state   ", "Back to state 0", "Back to state -1",
+                       "Back to state abc", "Back to state 2x", "Back to state 99999999999",
                        "Back to state 1\nBack to state 1"):
             with self.subTest(marker=marker):
                 mlog = self.root / "bad_marker.log"
@@ -596,6 +596,22 @@ esac
                     "SV_OUTPUT",
                 )
         self.assertFalse(fresh_out.exists())
+        # Symlink after `..` traversal through a missing directory must still resolve and block overwrite.
+        actual_dir = self.root / "actual" / "src"
+        actual_dir.mkdir(parents=True)
+        actual_model = actual_dir / "model.kova"
+        actual_model.write_text("// protected\n", encoding="utf-8")
+        alias_dir = self.root / "alias"
+        alias_dir.symlink_to(self.root / "actual", target_is_directory=True)
+        missing_out = self.root / "fresh_sym"
+        symlink_repro = str(missing_out / ".." / "alias" / "src" / "model.kova")
+        self.assertEqual(
+            self.invoke("check", MODEL, "--out", missing_out, "--emit-only",
+                        "--emit-sim-repro", symlink_repro, "--protect-path", actual_model, code=2)["code"],
+            "SV_OUTPUT",
+        )
+        self.assertFalse(missing_out.exists())
+        self.assertEqual(actual_model.read_text(encoding="utf-8"), "// protected\n")
 
         # check --emit-sim-repro emits repro only on COUNTEREXAMPLE and hashes it in receipt.json.
         emitted_repro = self.root / "should_not_exist.kova"
