@@ -105,6 +105,51 @@ static void admission(void) {
     kova_execution_set_diagnostic_capacity(4096);
 }
 
+// Stop the real compact channel poll after it returns pending, while its
+// task is still ARMING. The main thread must complete the wake before park.
+static struct {
+    keel_mpmc_chan_t* channel;
+    keel_coro_resume_fn_t resume;
+    atomic_bool armed, sent;
+    int64_t value;
+    int32_t status;
+} early;
+
+static int32_t intercept(keel_coro_frame_hdr_t* frame, keel_task_ctx_t* ctx) {
+    KovaExecutionFactsViewV1 facts;
+    assert(kova_execution_read(&facts) && facts.task_id);
+    frame->resume_fn = early.resume;
+    assert(early.resume(frame, ctx) == KEEL_POLL_PENDING);
+    early.armed = true;
+    while (!early.sent) sched_yield();
+    return KEEL_POLL_PENDING;
+}
+
+static keel_coro_frame_hdr_t* receive(keel_task_ctx_t* ctx, void* arg, void* out) {
+    (void)arg;
+    (void)out;
+    keel_coro_frame_hdr_t* frame = keel_sl_mpmc_chan_recv_wait_init(
+        ctx, early.channel, &early.value, NULL, 0, &early.status);
+    assert(frame);
+    early.resume = frame->resume_fn;
+    frame->resume_fn = intercept;
+    return frame;
+}
+
+static void diagnostic_early_wake(void) {
+    keel_sl_sched_t* sched = keel_sl_sched_create(2, 8);
+    early.channel = keel_mpmc_chan_create(1);
+    assert(sched && early.channel && !keel_sl_sched_spawn_frame(sched, receive, NULL, NULL));
+    uint64_t deadline = keel_monotonic_now_ns() + 5000000000ULL;
+    while (!early.armed) assert(keel_monotonic_now_ns() < deadline);
+    assert(keel_mpmc_chan_try_send(early.channel, 73));
+    early.sent = true;
+    assert(keel_sl_sched_wait_idle(sched, deadline));
+    keel_sl_sched_destroy(sched);
+    assert(early.status == 1 && early.value == 73);
+    keel_mpmc_chan_destroy(early.channel);
+}
+
 static void simulated_io(void) {
     keel_io_loop_t* loop = keel_io_loop_create_simulated();
     assert(loop);
@@ -253,6 +298,7 @@ int main(void) {
     edges();
     heartbeat();
     verify();
+    diagnostic_early_wake();
     kova_obs_ring_test_reset();
     return 0;
 }

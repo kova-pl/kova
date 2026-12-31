@@ -3481,6 +3481,15 @@ int32_t kova_sl_tc_abort_arm(void* task, uint64_t expected_gen) {
     }
 }
 
+/* Only the poll owner (before commit) and the ready publisher (before
+ * submission) may update the meter. PARKED and READY_HELD transfer ownership. */
+static void sl_atomic_phase(keel_sl_task_layout_t* t, KovaExecutionPhase phase) {
+    if (t->run.facts) {
+        keel_task_envelope_64b_t* e = (void*)(uintptr_t)t->envelope;
+        kova_execution_phase_v2((uintptr_t)t, e->task_id_gen, phase);
+    }
+}
+
 int32_t kova_sl_tc_commit_park(void* task, uint64_t expected_gen) {
     sl_task_platform_t* p = sl_plat(task);
     if (!p) return KOVA_TC_PARK_FALLBACK;
@@ -3847,6 +3856,7 @@ void kova_sl_ready_publish_atomic(void* sched, void* task, bool wake) {
     if (atomic_load_explicit(&t->run.destroying, memory_order_acquire) != 0u) {
         atomic_fetch_add_explicit(&s->cleanup_count, 1u, memory_order_relaxed);
     }
+    sl_atomic_phase(t, KOVA_READY);
     obs_sl_enqueue(task, 0, t->sched_reserved[0]);
     t->sched_reserved[0] = 0;
     kova_ws_submit((keel_ws_sched_t*)pool, t, wake);
@@ -3861,6 +3871,7 @@ void kova_sl_ready_publish_batch_atomic(void* sched, void** tasks, size_t count)
     size_t destroying_n = 0;
     for (size_t i = 0; i < count; ++i) {
         keel_sl_task_layout_t* t = (keel_sl_task_layout_t*)tasks[i];
+        sl_atomic_phase(t, KOVA_READY);
         obs_sl_enqueue(t, 0, t->sched_reserved[0]);
         t->sched_reserved[0] = 0;
         if (atomic_load_explicit(&t->run.destroying, memory_order_acquire) != 0u) {
@@ -4030,6 +4041,7 @@ bool kova_sl_task_try_park_atomic(void* sched, void* task, uint32_t park_kind) {
                                   memory_order_acquire) & shutdown_bit) != 0u) {
             (void)kova_sl_task_cancel_atomic(task, true);
         }
+        sl_atomic_phase(t_layout, KOVA_PARKED);
         int32_t res = kova_sl_tc_commit_park(task, armed_gen);
         if (res == KOVA_TC_PARK_PARKED || res == KOVA_TC_PARK_HELD) {
             /* Ownership relinquished — NEVER touch task or sched after this! */
@@ -4109,6 +4121,7 @@ bool kova_sl_task_try_park_atomic(void* sched, void* task, uint32_t park_kind) {
                                 return sl_tw_abort_arm_safe(sched, task, gen, ctx, true,
                                                             deadline, true);
                             }
+                            sl_atomic_phase(t, KOVA_PARKED);
                             int32_t res = kova_sl_tc_commit_park(task, gen);
                             if (res == KOVA_TC_PARK_PARKED || res == KOVA_TC_PARK_HELD) {
                                 return true;
@@ -4146,6 +4159,7 @@ bool kova_sl_task_try_park_atomic(void* sched, void* task, uint32_t park_kind) {
         }
         ctx->park_kind = KEEL_SL_PARK_NONE;
         ctx->park_deadline_ns = 0ULL;
+        sl_atomic_phase(t, KOVA_READY);
         int32_t res = kova_sl_tc_yield_to_scheduled(task);
         if (res == KOVA_TC_PARK_RESCHEDULE) {
             atomic_store_explicit((_Atomic uint32_t*)&t->run.state,
