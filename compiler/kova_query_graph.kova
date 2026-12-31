@@ -14,6 +14,7 @@ import kova_hir_model
 import kova_hir_mono
 import kova_hir_borrow
 import kova_query_model
+import optimization_evidence.{ManagerDecision, OptimizationEvidenceManifestV1, optimization_digest}
 import stage1.pir.manager_guard.{ManagerGuard, manager_guard}
 import stage1.verify.proof_session.{ProofSession, verify_function, verify_vc, proof_key, proof_frame}
 import stage1.verify.manager_provider.{ManagerEvidence, MANAGER_SEMANTICS, resolve_managers, prepare_managers, discharge_managers}
@@ -2485,12 +2486,47 @@ impl QueryDb {
         let ctx = self.query_proof_context(pid)
         let rows = DomainVec[PcoEvidence].new()
         defer rows.drop()
+        let decisions = DomainVec[ManagerDecision].new()
+        defer decisions.drop()
         let release = !self.config().emit_contracts && manager_release()
         for body in he.hir.bodies {
-            build_prove_body(he.hir, ctx, body, solver, rows, release)
+            build_prove_body(he.hir, ctx, body, solver, rows, release, decisions)
         }
-        if !self.publish_verifier_rows(pid, rows) { return 0 }
+        if !self.publish_verifier_rows(pid, rows) { rows.clear() }
+        if !decisions.is_empty() && !self.audit_manager_plan(pid, ctx, decisions, rows) {
+            self.clear_proof_facts(pid)
+            return 0
+        }
         return rows.len()
+    }
+
+    fn audit_manager_plan(self, pid: u32, ctx: PcoContext, entries: DomainVec[ManagerDecision],
+                          rows: DomainVec[PcoEvidence]) -> bool {
+        let paths = DomainVec[String].new()
+        defer paths.drop()
+        let idx = qdb_i64(pid)
+        for id in self.pkgs.index_get(idx).file_ids { paths.push(self.files.index_get(qdb_i64(id)).path) }
+        let hir = self.pkg_hirs.index_get(idx).hir
+        let baseline = query_encode_pkg_cbpir_ext(hir, paths, self.config().emit_contracts) catch { return false }
+        defer baseline.drop()
+        let input = optimization_digest(baseline)
+        let mut output = input
+        let mut digest = query_hash_blake3_hex("pco/v1" + query_hash_blake3_hex("facts/v1" + ctx.dependency_digest))
+        if !rows.is_empty() {
+            // Materialize the exact artifact before reporting a successful
+            // consumption. A failed lowering revokes the entire snapshot.
+            if let Ok(_) = self.query_pkg_artifact(pid) {
+                let plan = self.query_pco_plan(pid) ?? { return false }
+                digest = plan.receipt
+                output = optimization_digest(self.pkg_artifacts.index_get(idx).cbpir_bytes)
+            } else {
+                self.clear_proof_facts(pid)
+                rows.clear()
+            }
+        }
+        let manifest = OptimizationEvidenceManifestV1 { context: ctx, pco_plan_digest: digest,
+            input_cbpir_digest: input, output_cbpir_digest: output, entries: entries }
+        return manifest.emit(rows)
     }
 
     fn publish_verifier_rows(self, pid: u32, rows: DomainVec[PcoEvidence]) -> bool {
@@ -2533,11 +2569,17 @@ fn build_obligations(hir: TypedHir, ctx: PcoContext, fid: u32, eid: u32,
 }
 
 fn build_prove_body(hir: TypedHir, ctx: PcoContext, body: HirBody, solver: String,
-                    rows: DomainVec[PcoEvidence], release: bool) {
-    if release && !hir.manager_contracts.is_empty() {
+                    rows: DomainVec[PcoEvidence], release: bool, decisions: DomainVec[ManagerDecision]) {
+    if !hir.manager_contracts.is_empty() {
         if let Some(guard) = manager_guard(hir, ctx, body) {
-            let result = prove_manager(hir, ctx, body, guard, solver)
-            if let Ok(row) = result { rows.push(row) }
+            let mut reason = "unvalidated_lowering"
+            if release {
+                match prove_manager(hir, ctx, body, guard, solver) {
+                    Ok(row) => { rows.push(row); reason = "" },
+                    Err(rejection) => { reason = rejection },
+                }
+            }
+            decisions.push(ManagerDecision { guard: guard, rejection: reason })
             return
         }
     }
