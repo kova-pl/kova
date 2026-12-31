@@ -1,6 +1,10 @@
 #include "rt_sched_mail.h"
 #include "rt_sched_sysmon.h"
 
+/* Publishers only set READY. CLAIMED protects the single consumer cursor,
+ * including when a thief assists a worker blocked inside user code. */
+enum { READY = 1, CLAIMED = 2 };
+
 static size_t load(ws_worker_t* w) {
     return atomic_load_explicit(&w->completion_inbox.depth, memory_order_relaxed) +
            kova_fair_load(w) + kova_sched_deque_depth((uintptr_t)&w->deque) +
@@ -69,6 +73,7 @@ bool kova_completion_route(ready_sched_t* s, keel_sl_task_layout_t* task) {
     if (hot && (!hot->group || hot->group->lifecycle == KOVA_GROUP_RETIRED)) return false;
     ws_worker_t* w = target(s, task, hot);
     if (!w || atomic_load_explicit(&s->stopped, memory_order_acquire)) return false;
+    bool pinned = task->run.pin != 0;
     kova_queue_transition(hot, KOVA_QUEUE_NONE, KOVA_QUEUE_COMPLETION_INBOX);
     if (hot && !hot->ready_since_ns) hot->ready_since_ns = keel_monotonic_now_ns();
     kova_completion_inbox_t* q = &w->completion_inbox;
@@ -78,24 +83,30 @@ bool kova_completion_route(ready_sched_t* s, keel_sl_task_layout_t* task) {
     atomic_store_explicit(&task->mail_next, 0, memory_order_relaxed);
     uintptr_t prev = atomic_exchange_explicit(&q->incoming, link, memory_order_acq_rel);
     kova_mail_link(prev, link);
-    atomic_exchange_explicit(&q->pending, 1, memory_order_acq_rel);
-    kova_sched_idle_publish(s, w, true);
+    atomic_fetch_or_explicit(&q->pending, READY, memory_order_release);
+    kova_sched_idle_publish(s, w, pinned);
     return true;
 }
 
 size_t kova_completion_drain(ws_worker_t* w) {
     kova_completion_inbox_t* q = &w->completion_inbox;
-    if (!atomic_load_explicit(&q->pending, memory_order_acquire)) return 0;
-    /* Clear before probing. A producer paused between exchange and link
-     * will rearm and signal when it resumes, so GAP cannot block peers. */
-    atomic_exchange_explicit(&q->pending, 0, memory_order_acq_rel);
+    if (atomic_load_explicit(&q->pending, memory_order_acquire) != READY) return 0;
+    uint32_t expected = READY;
+    if (!atomic_compare_exchange_strong_explicit(&q->pending, &expected, CLAIMED,
+                                                  memory_order_acq_rel, memory_order_relaxed))
+        return 0;
+    bool gap = false;
     uint64_t start = keel_monotonic_now_ns();
     size_t n = 0;
     bool notified = false;
     do {
         uintptr_t link = kova_mail_consume(&q->incoming, &q->consumer_head,
                                            (_Atomic uintptr_t*)q->consumer_tail);
-        if (link == KOVA_MAIL_EMPTY || link == KOVA_MAIL_GAP) return n;
+        if (link == KOVA_MAIL_GAP || link == KOVA_MAIL_EMPTY) {
+            /* A producer paused before its link will signal after resuming. */
+            gap = true;
+            break;
+        }
         uint32_t depth = atomic_fetch_sub_explicit(&q->depth, 1, memory_order_relaxed);
         if (depth > q->max_depth) q->max_depth = depth;
         ++q->consumed;
@@ -112,6 +123,7 @@ size_t kova_completion_drain(ws_worker_t* w) {
                     keel_rt_fatal_trap("no eligible worker for admitted completion");
                 break; /* The reroute may have selected another inbox. */
             }
+            if (!movable) kova_sched_idle_publish(w->sched, w, true);
             if (movable && !notified && w->sched->num_workers > 1) {
                 kova_sched_idle_publish(w->sched, NULL, false);
                 notified = true;
@@ -123,7 +135,10 @@ size_t kova_completion_drain(ws_worker_t* w) {
             kova_sched_idle_publish(w->sched, w, lane == KEEL_MAIL_PINNED);
         }
     } while (n < COMPLETION_DRAIN_MAX && keel_monotonic_now_ns() - start < COMPLETION_DRAIN_NS);
-    if (atomic_load_explicit(&q->depth, memory_order_acquire))
-        atomic_exchange_explicit(&q->pending, 1, memory_order_acq_rel);
+    if (!gap && atomic_load_explicit(&q->depth, memory_order_acquire))
+        atomic_fetch_or_explicit(&q->pending, READY, memory_order_relaxed);
+    /* Replace a notification spent by a peer while we held the cursor. */
+    if (atomic_fetch_and_explicit(&q->pending, ~CLAIMED, memory_order_acq_rel) & READY)
+        kova_sched_idle_publish(w->sched, NULL, false);
     return n;
 }

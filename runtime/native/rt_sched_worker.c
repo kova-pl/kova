@@ -1170,6 +1170,12 @@ static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen, bool native,
         }
         ws_worker_t* target = &sched->workers[victim];
         task = NULL;
+        /* Ingest on behalf of the owner. Only movable lanes can be taken
+         * here, and a managed continuation still needs a fair claim. */
+        if (kova_completion_drain(target) && native) {
+            task = kova_fair_pick(worker, keel_monotonic_now_ns(), stolen);
+            if (task) return task;
+        }
         if (sched->edf) {
             keel_sl_task_layout_t* edf_task = kova_sched_edf_try_steal(target);
             if (edf_task) task = sl_item(edf_task);

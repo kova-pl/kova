@@ -255,7 +255,57 @@ static void promotion(void* arg) {
     *(bool*)arg = true;
 }
 
+typedef struct {
+    _Atomic(ws_worker_t*) blocked;
+    atomic_bool done;
+    uint64_t limit;
+} rescue_t;
+
+static uint32_t blocked_target(void* ctx, const keel_sched_submit_view_t* view) {
+    rescue_t* r = ctx;
+    ws_worker_t* owner = atomic_load(&r->blocked);
+    return owner ? owner->index : view->default_target;
+}
+
+static void block_native(void* arg) {
+    rescue_t* r = arg;
+    atomic_store(&r->blocked, kova_sched_active_worker());
+    while (!atomic_load(&r->done)) {
+        CHECK(keel_monotonic_now_ns() < r->limit);
+        keel_wait_spin_yield();
+    }
+}
+
+static void rescue_poll(void* arg) {
+    keel_sl_task_layout_t* task = arg;
+    rescue_t* r = (void*)task->arg;
+    CHECK(atomic_load(&r->blocked) != kova_sched_active_worker());
+    CHECK(!atomic_exchange(&r->done, true));
+}
+
+static void rescue_blocked_worker(void) {
+    rescue_t r = {.limit = keel_monotonic_now_ns() + 5000000000ULL};
+    keel_sched_policy_t route = {.abi_version = KEEL_SCHED_POLICY_ABI_VERSION,
+        .struct_size = sizeof(route), .context = &r, .choose_target = blocked_target};
+    keel_sched_options_t options = {.policy = &route};
+    keel_ws_sched_t* ws = kova_ws_create_with_options(2, 8, &options);
+    CHECK(ws);
+    ws->ready.poll = rescue_poll;
+    CHECK(keel_ws_sched_spawn(ws, block_native, &r) == KEEL_SPAWN_OK);
+    ws_worker_t* owner;
+    while (!(owner = atomic_load(&r.blocked)))
+        CHECK(keel_monotonic_now_ns() < r.limit);
+    ws_worker_t* peer = &ws->ready.workers[1-owner->index];
+    while (!atomic_load(&peer->sleeping)) CHECK(keel_monotonic_now_ns() < r.limit);
+    keel_sl_task_layout_t task = {.arg = (uintptr_t)&r};
+    CHECK(kova_completion_route(&ws->ready, &task));
+    CHECK(keel_ws_sched_wait_idle(ws, r.limit) && r.done);
+    CHECK(owner->completion_inbox.published == 1 && owner->completion_inbox.consumed == 1);
+    keel_ws_sched_destroy(ws);
+}
+
 int main(void) {
+    rescue_blocked_worker();
     bool promoted = false;
     keel_ws_sched_t* ws = keel_ws_sched_create(1, 1);
     CHECK(ws && keel_ws_sched_spawn(ws, promotion, &promoted) == KEEL_SPAWN_OK);
