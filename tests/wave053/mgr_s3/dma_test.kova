@@ -1,0 +1,82 @@
+package manager_dma_test
+
+import std.io.{ArenaDmaBuffer, DmaTransfer, IoErr, kova_arena_dma_final_completion}
+import std.mem.{ArenaMgr, ByteSize, __arena_handle}
+import std.task.{TaskMgr}
+import std.time.{Deadline}
+
+@repr(.c)
+struct ChunkStats {
+    used_bytes: i64,
+    live_objects: i64,
+    active_borrows: i32,
+}
+
+extern "C" fn keel_chunk_mgr_stats(arena: i64) -> ChunkStats
+
+fn pins(arena: ArenaMgr) -> i32 {
+    return unsafe { keel_chunk_mgr_stats(__arena_handle(arena)) }.active_borrows
+}
+
+@test("abandoned transfers keep their pins through out-of-order completion")
+fn orphaned() {
+    let arena = ArenaMgr.new(ByteSize.b(65536))
+    defer arena.destroy()
+    let a = ArenaDmaBuffer.allocate(arena, 32) catch { assert(false); return }
+    let b = ArenaDmaBuffer.allocate(arena, 64) catch { assert(false); return }
+    let first = (move a).submit()
+    let mut second = (move b).submit()
+    let first_id = first.operation_id()
+    let second_id = second.operation_id()
+    assert(!DmaTransfer.complete_orphan(unsafe { kova_arena_dma_final_completion(first_id) }))
+    drop(move first)
+    let _ = second.cancel(IoErr.Canceled)
+    drop(move second)
+    assert_eq(pins(arena), 2)
+    let done = unsafe { kova_arena_dma_final_completion(first_id) }
+    assert(DmaTransfer.complete_orphan(done))
+    assert(!DmaTransfer.complete_orphan(done))
+    assert_eq(pins(arena), 1)
+    assert(DmaTransfer.complete_orphan(unsafe { kova_arena_dma_final_completion(second_id) }))
+    assert_eq(pins(arena), 0)
+}
+
+@test("detached waiter cannot unpin or reclaim late device writes")
+fn late_write() {
+    let arena = ArenaMgr.new(ByteSize.b(65536))
+    let buf = ArenaDmaBuffer.allocate(arena, 64) catch { assert(false); return }
+    let address = buf.address()
+    let mut owner = (move buf).submit()
+    let Some(waiter) = owner.register_waiter() else { assert(false); return }
+    assert(owner.register_waiter().is_none())
+    drop(move waiter)
+    assert_eq(pins(arena), 1)
+    arena.destroy()
+    unsafe { *ptr.from_addr[*mut u8](address + 63) = 89 }
+    let receipt = unsafe { kova_arena_dma_final_completion(owner.operation_id()) }
+    match (move owner).complete(receipt) {
+        Ok(None) => {},
+        _ => assert(false),
+    }
+}
+
+@test("a separate completion worker can resolve an abandoned waiter")
+fn cross_worker() {
+    let mgr = TaskMgr.isolated(1, 4)
+    defer mgr.destroy()
+    let arena = ArenaMgr.new(ByteSize.b(65536))
+    defer arena.destroy()
+    let buf = ArenaDmaBuffer.allocate(arena, 64) catch { assert(false); return }
+    let mut owner = (move buf).submit()
+    let Some(waiter) = owner.register_waiter() else { assert(false); return }
+    drop(move waiter)
+    assert(mgr.spawn(move || {
+        let receipt = unsafe { kova_arena_dma_final_completion(owner.operation_id()) }
+        match (move owner).complete(receipt) {
+            Ok(None) => {},
+            _ => assert(false),
+        }
+    }).is_ok())
+    assert(mgr.join(Deadline.none()))
+    assert_eq(pins(arena), 0)
+}

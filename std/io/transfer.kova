@@ -2,8 +2,9 @@
 
 package std.io
 
+import manager_transfer
 import std.internal.rt.{keel_resource_next_incarnation}
-import std.mem.{ArenaMgr}
+import std.mem.{ArenaMgr, __alloc_state, __free_state}
 
 extern "C" fn keel_mem_current() -> usize
 extern "C" fn keel_chunk_mgr_alloc_bytes(handle: usize, bytes: usize) -> usize
@@ -48,6 +49,7 @@ impl ArenaDmaBuffer {
     }
 
     // Keep the arena handle live through allocation and pin admission.
+    @manager_exit_lemma(kind: "acquire", owner: "arena")
     pub fn allocate(arena: ArenaMgr, size: usize) -> Result[ArenaDmaBuffer, IoErr] {
         if size == 0 { return Err(IoErr.InvalidInput) }
         let handle = with (mem: arena) { unsafe { keel_mem_current() } }
@@ -62,14 +64,27 @@ impl ArenaDmaBuffer {
     pub fn address(self) -> usize { return builtin.addr(self.data) }
     pub fn len(self) -> usize { return self.size }
 
-    // Move the buffer into the completion owner before handing its address
-    // to the kernel. The owner must retain the transfer through completion.
+    // Transfer the node to the OS adapter before submitting to the device.
+    // Until a final receipt, even dropping this handle cannot unpin.
+    @manager_exit_lemma(kind: "submit", owner: "self")
     pub fn submit(move self) -> DmaTransfer {
-        return DmaTransfer {
-            buffer: move self,
-            operation: unsafe { keel_resource_next_incarnation() },
-            phase: DmaTransferState.Submitted,
+        return (move self).try_submit() catch buffer {
+            (move buffer).drop()
+            assert_msg(false, "DMA: cannot allocate completion owner")
+            return DmaTransfer { signal: 0, node: 0, operation: 0, phase: DmaTransferState.OrphanQuiesced }
         }
+    }
+
+    /// On registry allocation failure no device has been given the address.
+    @manager_exit_lemma(kind: "submit", owner: "self")
+    pub fn try_submit(move self) -> Result[DmaTransfer, ArenaDmaBuffer] {
+        let node = __alloc_state(builtin.size_of[DmaOwner]())
+        if node == 0 { return Err(move self) }
+        let operation = unsafe { keel_resource_next_incarnation() }
+        unsafe { ptr_store[DmaOwner](node, 0, DmaOwner {
+            next: 0, operation: operation, buffer: move self,
+        }) }
+        return Ok(DmaTransfer { signal: 0, node: node, operation: operation, phase: DmaTransferState.Submitted })
     }
 }
 
@@ -83,9 +98,17 @@ impl Drop for ArenaDmaBuffer {
 @unique
 @experimental(reason: "Asynchronous I/O interfaces may change")
 pub struct DmaTransfer {
-    buffer: ArenaDmaBuffer,
+    signal: i64,
+    node: i64,
     operation: u64,
     phase: DmaTransferState,
+}
+
+impl Drop for DmaTransfer {
+    fn drop(move self) -> void {
+        let _ = dma_depart(self.signal)
+        if self.node != 0 { dma_abandon(self.node) }
+    }
 }
 
 impl DmaTransfer {
@@ -94,26 +117,37 @@ impl DmaTransfer {
 
     // Request cancellation in the OS adapter after detaching the waiter.
     // The completion owner still holds the buffer and its pin.
+    @manager_exit_lemma(kind: "cancel", owner: "self", writes: "self.phase")
     pub fn cancel(mut self, error: IoErr) -> IoTransferErr[ArenaDmaBuffer] {
         self.phase = DmaTransferState.OrphanedCanceling
         return IoTransferErr[ArenaDmaBuffer].CanceledInFlight(error)
     }
 
+    /// Deliver the terminal OS receipt on the worker that dropped the transfer.
+    /// A foreign, still-attached or already completed operation is untouched.
+    @manager_exit_lemma(kind: "complete", owner: "completion")
+    pub fn complete_orphan(completion: DmaCompletion) -> bool {
+        let node = dma_take_orphan(completion)
+        if node == 0 { return false }
+        let owner = unsafe { ptr_load[DmaOwner](node, 0) }
+        __free_state(node)
+        drop(move owner)
+        return true
+    }
+
+    @manager_exit_lemma(kind: "complete", owner: "self")
     pub fn complete(move self, completion: DmaCompletion) -> Result[Option[ArenaDmaBuffer], DmaTransfer] {
-        if completion.operation != self.operation { return Err(move self) }
-        let orphaned = match self.phase {
-            DmaTransferState.OrphanedCanceling => true,
-            _ => false,
+        if !dma_matches(self.operation, completion.operation) { return Err(move self) }
+        let DmaTransfer { signal, node, operation: _operation, phase } = move self
+        let owner = unsafe { ptr_load[DmaOwner](node, 0) }
+        __free_state(node)
+        let DmaOwner { next: _next, operation: _id, buffer: move buffer } = move owner
+        let cancelled = match phase { .OrphanedCanceling => true, _ => false }
+        if !dma_return_pin(cancelled, dma_depart(signal)) {
+            (move buffer).drop()
+            return Ok(None)
         }
-        let phase = if orphaned { DmaTransferState.OrphanQuiesced } else { DmaTransferState.CompletedReady }
-        let DmaTransfer { buffer: move buffer, operation: _id, phase: _submitted } = move self
-        match phase {
-            DmaTransferState.OrphanQuiesced => {
-                (move buffer).drop()
-                return Ok(None)
-            },
-            _ => { return Ok(Some(move buffer)) },
-        }
+        return Ok(Some(move buffer))
     }
 
     // A failed submission or final I/O error can return the owned buffer if

@@ -1,0 +1,103 @@
+//! A submitted buffer lives in a stable completion node. The adapter can
+//! move its unique transfer to any worker before kernel submission. Should
+//! it abandon that owner, the dropping worker inherits the final receipt.
+package std.io
+
+import rt.atomic.{atomic_exchange_u64, atomic_store_u64}
+import std.mem.{__alloc_state, __free_state}
+
+@unique
+struct DmaOwner {
+    next: i64,
+    operation: u64,
+    buffer: ArenaDmaBuffer,
+}
+
+@thread_local
+let mut dma_orphans: i64 = 0
+
+@inline(always) @pure @no_suspend
+@manager_exit_lemma(kind: "complete", owner: "operation")
+@ensures(result == (operation != 0 && operation == receipt))
+fn dma_matches(operation: u64, receipt: u64) -> bool {
+    if operation == 0 { return false }
+    return receipt == operation
+}
+
+// No allocation, yield or user code during handoff. Only the adapter thread
+// that inherited the orphan can take it from this fallback list.
+@no_suspend
+fn dma_abandon(node: i64) {
+    unsafe {
+        let entry = ptr.from_addr[*mut DmaOwner](builtin.lossy_to[usize](node))
+        (*entry).next = dma_orphans
+        dma_orphans = node
+    }
+}
+
+@no_suspend
+fn dma_take_orphan(receipt: DmaCompletion) -> i64 {
+    let mut previous: i64 = 0
+    let mut node = dma_orphans
+    while node != 0 {
+        unsafe {
+            let entry = ptr.from_addr[*mut DmaOwner](builtin.lossy_to[usize](node))
+            if dma_matches((*entry).operation, receipt.operation) {
+                if previous == 0 { dma_orphans = (*entry).next }
+                else {
+                    let prev = ptr.from_addr[*mut DmaOwner](builtin.lossy_to[usize](previous))
+                    (*prev).next = (*entry).next
+                }
+                return node
+            }
+            previous = node
+            node = (*entry).next
+        }
+    }
+    return 0
+}
+
+// Exactly two owners, each exchanges once. The first publishes departure.
+// The second sees it with acquire semantics and frees the cell. A waiter
+// has no access to the buffer or to the completion node.
+@unique
+pub struct DmaWaiter {
+    signal: i64,
+}
+
+impl Drop for DmaWaiter {
+    fn drop(move self) {
+        let _ = dma_depart(self.signal)
+    }
+}
+
+fn dma_depart(signal: i64) -> bool {
+    if signal == 0 { return false }
+    if atomic_exchange_u64(builtin.lossy_to[usize](signal), 1) == 0 { return false }
+    __free_state(signal)
+    return true
+}
+
+@inline(always) @pure @no_suspend
+@manager_exit_lemma(kind: "complete", owner: "cancelled")
+@ensures(result == (!cancelled && !waiter_gone))
+fn dma_return_pin(cancelled: bool, waiter_gone: bool) -> bool {
+    return !cancelled && !waiter_gone
+}
+
+impl DmaTransfer {
+    /// Register before kernel submission. Move the transfer to the adapter
+    /// and keep only this cancellation handle on the waiting task.
+    pub fn register_waiter(mut self) -> Option[DmaWaiter] {
+        if self.signal != 0 { return None }
+        match self.phase {
+            .Submitted => {},
+            _ => return None,
+        }
+        let signal = __alloc_state(8)
+        if signal == 0 { return None }
+        atomic_store_u64(builtin.lossy_to[usize](signal), 0, .Relaxed)
+        self.signal = signal
+        return Some(DmaWaiter { signal: signal })
+    }
+}
