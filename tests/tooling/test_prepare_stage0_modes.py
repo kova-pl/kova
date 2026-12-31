@@ -27,9 +27,7 @@ class BootstrapSourceModesTest(unittest.TestCase):
             ("std/fs/mem/mem.kova", b".name.eq(name.as_bytes())", b".name.eq_slice(name.as_bytes())"),
             ("std/compress/lz4.kova", b"out.eq(expected)", b"out.eq_slice(expected)"),
         ):
-            expected = (ROOT / name).read_bytes()
-            if operator_equality:
-                expected = expected.replace(original, adapted)
+            expected = (ROOT / name).read_bytes().replace(original, adapted)
             self.assertEqual((staged / name).read_bytes(), expected, name)
         self.assertTrue((staged / "rt/atomic.kova").is_file())
         self.assertTrue((staged / "stage1/kova_s1.kova").is_file())

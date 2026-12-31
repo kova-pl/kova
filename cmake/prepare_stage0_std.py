@@ -454,19 +454,33 @@ def apply_seed_key_adapters(destination):
         rewrite_seed_key_adapters(destination / name)
 
 
+def rewrite_seed_bytes_equality(destination):
+    # Pre-0.5.1 compilers (both the 0.5.0 bitcode seed and the 2026-12-24
+    # nightly in bootstrap.lock) give inherent Bytes.eq([]u8) and
+    # PartialEq.eq(Bytes) the same canonical CBPIR name_sym ("Bytes.eq"),
+    # causing CGU orphan detection to drop Bytes.$tr$PartialEq$eq$sl_sync_thunk.
+    # Rename the slice overload and its staged callers in both staging modes.
+    for name, call, replacement, count in (
+        ("std/bytes/bytes.kova", "fn eq(self, other: []u8)", "fn eq_slice(self, other: []u8)", 1),
+        ("std/fs/mem/mem.kova", ".name.eq(name.as_bytes())", ".name.eq_slice(name.as_bytes())", 1),
+        ("std/compress/lz4.kova", "out.eq(expected)", "out.eq_slice(expected)", 2),
+    ):
+        path = destination / name
+        source = path.read_text(encoding="utf-8")
+        if source.count(call) != count:
+            raise ValueError(f"expected {count} occurrences of {call} in {name}")
+        with path.open("w", encoding="utf-8", newline="\n") as stream:
+            stream.write(source.replace(call, replacement))
+
+
 def rewrite_seed_0_5_0_equality(destination):
     # The 0.5.0 seed type-checks PartialEq.eq but emits a pointer-valued
     # $unresolved_call for primitive keys in both generic probe methods.
     # Use the equality operator (also the body of their PartialEq impls)
     # inside the existing short circuit so hash misses never compare keys.
-    # The seed also emits a single link name for Bytes.eq([]u8) and
-    # PartialEq.eq(Bytes). Rename the slice overload and its staged callers.
     for name, call, replacement, count in (
         ("compiler/storage/map.kova", "key.eq(entry.key)", "key == entry.key", 1),
         ("std/collections/map.kova", "(*slot_ptr).key.eq(key)", "(*slot_ptr).key == key", 1),
-        ("std/bytes/bytes.kova", "fn eq(self, other: []u8)", "fn eq_slice(self, other: []u8)", 1),
-        ("std/fs/mem/mem.kova", ".name.eq(name.as_bytes())", ".name.eq_slice(name.as_bytes())", 1),
-        ("std/compress/lz4.kova", "out.eq(expected)", "out.eq_slice(expected)", 2),
     ):
         path = destination / name
         source = path.read_text(encoding="utf-8")
@@ -483,6 +497,7 @@ def stage_seed_distribution(source, destination):
         shutil.copy2(source / "CMakeLists.txt", destination / "CMakeLists.txt")
     apply_seed_manifest_default(destination)
     apply_seed_key_adapters(destination)
+    rewrite_seed_bytes_equality(destination)
     # The seed resolves stage1 and rt relative to the selected std root.
     link_source((destination / "compiler").resolve(), destination / "stage1")
     link_source((destination / "runtime").resolve(), destination / "rt")
