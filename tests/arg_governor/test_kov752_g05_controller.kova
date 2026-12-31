@@ -77,3 +77,56 @@ fn g05_self_busy_no_throttle_anti_zero_drain_guard_emergency_and_3s_linear_recov
     assert(c_lock.time_to_first_result_ms < c_share.time_to_first_result_ms)
     assert(c_lock.mean_flow_time_ms < c_share.mean_flow_time_ms)
 }
+
+@test("g05_cap_shrink_bumps_target_gen_and_zero_divisor_guards")
+fn g05_cap_shrink_bumps_target_gen_and_zero_divisor_guards() {
+    let init = ControllerState {
+        state_kind: CTRL_NORMAL,
+        target_gen: 3,
+        desired_cpu_milli: 8000,
+        min_progress_floor_milli: 400,
+        last_shrink_ms: 0,
+        low_pressure_streak_ms: 0,
+        allow_new_heavy_admissions: true,
+        last_reason: REASON_CTRL_NOMINAL,
+    }
+    let calm = HostPressureSnapshot {
+        sample_quality: QUALITY_VALID,
+        window_ms: 250,
+        effective_cpu_capacity_milli: 10000,
+        domain_total_busy_milli: 2000,
+        managed_busy_milli: 2000,
+        external_busy_milli: 0,
+        mem_pressure_grade: PRESS_NOMINAL,
+        mem_available_bytes: 4294967296,
+        swap_out_delta_bytes: 0,
+        io_stall_permille: 0,
+        thermal_grade: PRESS_NOMINAL,
+        conservative_hold_expansion: false,
+    }
+
+    // Tightening effective cap from 8000 -> 4000 must bump target_gen!
+    let shrunk = g05_step_feedback_controller(init, calm, 4000, 800, 0, 2000, 500)
+    assert_eq(shrunk.state_kind, CTRL_NORMAL)
+    assert_eq(shrunk.desired_cpu_milli, 4000)
+    assert_eq(shrunk.target_gen, 4)
+
+    // Unchanged cap on next tick must keep target_gen stable.
+    let steady = g05_step_feedback_controller(shrunk, calm, 4000, 800, 0, 2500, 500)
+    assert_eq(steady.desired_cpu_milli, 4000)
+    assert_eq(steady.target_gen, 4)
+
+    // Non-positive pool_cpu_milli / task_cpu_milli / num_tasks must never divide by zero.
+    let z1 = g05_compare_share_vs_lock_batch(4, 1000, 200, 0, false, 11)
+    assert_eq(z1.mode_tag, 11)
+    assert_eq(z1.makespan_ms, 0)
+    let z2 = g05_compare_share_vs_lock_batch(4, 0, 200, 4000, true, 12)
+    assert_eq(z2.mode_tag, 12)
+    assert_eq(z2.makespan_ms, 0)
+    let z3 = g05_compare_share_vs_lock_batch(4, 1000, 200, -100, true, 13)
+    assert_eq(z3.mode_tag, 13)
+    assert_eq(z3.time_to_first_result_ms, 0)
+    let z4 = g05_compare_share_vs_lock_batch(0, 1000, 200, 4000, false, 14)
+    assert_eq(z4.mode_tag, 14)
+    assert_eq(z4.mean_flow_time_ms, 0)
+}

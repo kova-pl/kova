@@ -31,24 +31,20 @@ fn c3_native_fast_snapshot_matches_llvm_cov_line_and_branch_counts() {
     assert_eq(br0.true_hits, 7)
     assert_eq(br0.false_hits, 3)
 
-    // Check line specificity: line 1 -> 10, line 2 -> 10, line 3 (then) -> 7, line 5 (else) -> 3!
-    let mut found_l3 = false
-    let mut found_l5 = false
-    let mut i: i64 = 0
-    while i < snap.line_hits.len() {
-        let lh = snap.line_hits.index_get(i)
-        if lh.line == 3 {
-            assert_eq(lh.hits, 7)
-            found_l3 = true
-        }
-        if lh.line == 5 {
-            assert_eq(lh.hits, 3)
-            found_l5 = true
-        }
-        i = i + 1
-    }
-    assert_eq(found_l3, true)
-    assert_eq(found_l5, true)
+    // Exact line_hits sequence: line 6 is excluded by inner REGION_SKIPPED(6..6)!
+    assert_eq(snap.line_hits.len(), 6)
+    assert_eq(snap.line_hits.index_get(0).line, 1)
+    assert_eq(snap.line_hits.index_get(0).hits, 10)
+    assert_eq(snap.line_hits.index_get(1).line, 2)
+    assert_eq(snap.line_hits.index_get(1).hits, 10)
+    assert_eq(snap.line_hits.index_get(2).line, 3)
+    assert_eq(snap.line_hits.index_get(2).hits, 7)
+    assert_eq(snap.line_hits.index_get(3).line, 4)
+    assert_eq(snap.line_hits.index_get(3).hits, 10)
+    assert_eq(snap.line_hits.index_get(4).line, 5)
+    assert_eq(snap.line_hits.index_get(4).hits, 3)
+    assert_eq(snap.line_hits.index_get(5).line, 7)
+    assert_eq(snap.line_hits.index_get(5).hits, 10)
 
     cov_destroy_fast_snapshot(snap)
     phys.drop()
@@ -247,4 +243,72 @@ fn test_c3_shard_pattern_case_and_paths() {
         cov_expand_shard_pattern("cov%", 42, 777),
         "cov%"
     )
+}
+
+@test("c3_skipped_region_tie_break_and_skipped_only")
+fn c3_skipped_region_tie_break_and_skipped_only() {
+    let phys = DomainVec[i64].new()
+    phys.push(9)
+
+    // Case 1: Same-line tie (span == 1) with REGION_CODE before REGION_SKIPPED -> REGION_CODE wins!
+    let exprs1 = DomainVec[CounterBinaryExpr].new()
+    let regs1 = DomainVec[SourceRegion].new()
+    regs1.push(SourceRegion {
+        kind: REGION_CODE, file_id: 0, line_start: 4, col_start: 1, line_end: 4, col_end: 10,
+        primary_counter: cov_counter_ref(0), secondary_counter: COUNTER_TAG_ZERO, ssa_once_binding_id: 0,
+    })
+    regs1.push(SourceRegion {
+        kind: REGION_SKIPPED, file_id: 0, line_start: 4, col_start: 11, line_end: 4, col_end: 25,
+        primary_counter: COUNTER_TAG_ZERO, secondary_counter: COUNTER_TAG_ZERO, ssa_once_binding_id: 0,
+    })
+    let plan1 = FunctionCoveragePlan {
+        file_id: 0, num_physical_counters: 1, next_ssa_temp_id: 0, structural_func_hash: 1,
+        exprs: exprs1, regions: regs1,
+    }
+    let snap1 = cov_evaluate_fast_fn_snapshot("tie_code_first", plan1, phys)
+    assert_eq(snap1.line_hits.len(), 1)
+    assert_eq(snap1.line_hits.index_get(0).line, 4)
+    assert_eq(snap1.line_hits.index_get(0).hits, 9)
+    cov_destroy_fast_snapshot(snap1)
+    cov_destroy_fn_plan(plan1)
+
+    // Case 2: Same-line tie (span == 1) with REGION_SKIPPED before REGION_CODE -> REGION_CODE still wins!
+    let exprs2 = DomainVec[CounterBinaryExpr].new()
+    let regs2 = DomainVec[SourceRegion].new()
+    regs2.push(SourceRegion {
+        kind: REGION_SKIPPED, file_id: 0, line_start: 4, col_start: 11, line_end: 4, col_end: 25,
+        primary_counter: COUNTER_TAG_ZERO, secondary_counter: COUNTER_TAG_ZERO, ssa_once_binding_id: 0,
+    })
+    regs2.push(SourceRegion {
+        kind: REGION_CODE, file_id: 0, line_start: 4, col_start: 1, line_end: 4, col_end: 10,
+        primary_counter: cov_counter_ref(0), secondary_counter: COUNTER_TAG_ZERO, ssa_once_binding_id: 0,
+    })
+    let plan2 = FunctionCoveragePlan {
+        file_id: 0, num_physical_counters: 1, next_ssa_temp_id: 0, structural_func_hash: 2,
+        exprs: exprs2, regions: regs2,
+    }
+    let snap2 = cov_evaluate_fast_fn_snapshot("tie_skipped_first", plan2, phys)
+    assert_eq(snap2.line_hits.len(), 1)
+    assert_eq(snap2.line_hits.index_get(0).line, 4)
+    assert_eq(snap2.line_hits.index_get(0).hits, 9)
+    cov_destroy_fast_snapshot(snap2)
+    cov_destroy_fn_plan(plan2)
+
+    // Case 3: Only REGION_SKIPPED with no REGION_CODE -> produces 0 line hits!
+    let exprs3 = DomainVec[CounterBinaryExpr].new()
+    let regs3 = DomainVec[SourceRegion].new()
+    regs3.push(SourceRegion {
+        kind: REGION_SKIPPED, file_id: 0, line_start: 2, col_start: 1, line_end: 2, col_end: 20,
+        primary_counter: COUNTER_TAG_ZERO, secondary_counter: COUNTER_TAG_ZERO, ssa_once_binding_id: 0,
+    })
+    let plan3 = FunctionCoveragePlan {
+        file_id: 0, num_physical_counters: 1, next_ssa_temp_id: 0, structural_func_hash: 3,
+        exprs: exprs3, regions: regs3,
+    }
+    let snap3 = cov_evaluate_fast_fn_snapshot("skipped_only", plan3, phys)
+    assert_eq(snap3.line_hits.len(), 0)
+    cov_destroy_fast_snapshot(snap3)
+    cov_destroy_fn_plan(plan3)
+
+    phys.drop()
 }
