@@ -143,7 +143,16 @@ static void test_park(kova_resource_group_handle_t h) {
   kova_sl_task_free((struct sl_task_view *)t);
 }
 
+static bool retry_socket(int64_t rc, uint64_t deadline) {
+  if (rc != -3 && rc != -2)
+    return false;
+  assert(keel_monotonic_now_ns() < deadline);
+  keel_wait_spin_yield();
+  return true;
+}
+
 static void test_tcp_probe(void) {
+  uint64_t deadline = keel_monotonic_now_ns() + 5000000000ULL;
   int64_t listener = kova_pal_socket_open(false);
   assert(listener >= 0 && kova_pal_socket_bind(listener, 0, true));
   int64_t sender = kova_pal_socket_open(false);
@@ -153,12 +162,12 @@ static void test_tcp_probe(void) {
   int64_t receiver;
   do {
     receiver = kova_pal_socket_accept(listener);
-  } while (receiver == -3 || receiver == -2);
+  } while (retry_socket(receiver, deadline));
   assert(receiver >= 0 && kova_pal_socket_send(sender, "x", 1, 0) == 1);
   char c;
   do {
     rc = kova_pal_socket_recv(receiver, &c, 1, true, false);
-  } while (rc == -3 || rc == -2);
+  } while (retry_socket(rc, deadline));
   assert(rc == 1);
   kova_resource_group_config_t config = {.weight = 1, .max_parallelism = 1,
       .io_bytes_per_sec = 1, .io_ops_per_sec = 1};
@@ -200,11 +209,18 @@ static void test_packet(uint64_t rate, int32_t capacity) {
   assert(kova_rg_bind_current(h.id, h.generation));
   char *buf = malloc(capacity);
   assert(buf);
-  assert(kova_pal_socket_recv(receiver, buf, capacity, false, true) == 64);
-  assert(buf[0] == 42);
+  uint64_t deadline = keel_monotonic_now_ns() + 5000000000ULL;
+  int64_t rc;
+  do {
+    rc = kova_pal_socket_recv(receiver, buf, capacity, false, true);
+  } while (retry_socket(rc, deadline));
+  assert(rc == 64 && buf[0] == 42);
   const uint8_t addr[] = {127, 0, 0, 1};
-  assert(kova_pal_dns_recvfrom(receiver, 4, addr, kova_pal_socket_port(sender),
-                               (uint8_t *)buf, capacity) == 64);
+  do {
+    rc = kova_pal_dns_recvfrom(receiver, 4, addr, kova_pal_socket_port(sender),
+                               (uint8_t *)buf, capacity);
+  } while (retry_socket(rc, deadline));
+  assert(rc == 64);
   free(buf);
   keel_async_slab_destroy(&ctx.arena);
   keel_sl_swap_ctx(NULL);
