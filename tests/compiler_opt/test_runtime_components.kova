@@ -1,0 +1,291 @@
+package compiler_opt_runtime_components_tests
+
+import stage1.build.runtime_components.{
+    ComponentKind, RuntimeComponentGraph, RuntimeComponentNode, RuntimeLinkRequest,
+    compute_topological_link_order, parse_runtime_target, resolve_runtime_component_graph,
+}
+import stage1.storage.vec.{DomainVec}
+import std.json.{JsonCursor}
+import std.text.{contains}
+
+fn find_arg_index(args: DomainVec[String], needle: String) -> i64 {
+    let mut i: i64 = 0
+    while i < args.len() {
+        if args.index_get(i) == needle { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn find_order_index(order: DomainVec[String], needle: String) -> i64 {
+    return find_arg_index(order, needle)
+}
+
+fn verify_json_valid(json: String) {
+    let mut cur = JsonCursor.new(json)
+    cur.skip_ws()
+    let res = cur.skip_value()
+    assert_msg(res.is_ok(), "exported runtime component manifest must be valid JSON")
+}
+
+@test("KOV-2174 macOS ARM64 static and debug-dylib runtime graphs")
+fn test_macos_arm64() {
+    let static_req = RuntimeLinkRequest {
+        triple: "aarch64-apple-darwin",
+        compact_rt: true,
+        include_tls: true,
+        include_crypto: true,
+        lib_dir: "/opt/kova/lib",
+    }
+    let g = resolve_runtime_component_graph(static_req) catch {
+        assert_msg(false, "macOS static graph failed")
+        return
+    }
+    defer g.destroy()
+    assert_eq(g.target.os, "macos")
+    assert_eq(g.target.arch, "aarch64")
+    assert_eq(g.allocator, "system")
+    assert_eq(g.crt_mode, "libSystem")
+    assert(g.has_component("rt"))
+    assert(g.has_component("rt_core"))
+    assert(g.has_component("rt_compact"))
+    assert(g.has_component("rt_crypto"))
+    assert(g.has_component("rt_tls"))
+    assert(g.has_system_lib("-lSystem"))
+    assert(g.has_system_lib("-framework Security"))
+    assert(find_order_index(g.link_order, "rt_compact") < find_order_index(g.link_order, "rt"))
+    assert(find_order_index(g.link_order, "rt") < find_order_index(g.link_order, "rt_core"))
+    assert(find_arg_index(g.linker_args, "Security.framework") == -1)
+    assert(find_arg_index(g.linker_args, "/opt/kova/lib/libkova_rt.a") >= 0)
+    let json = g.to_json()
+    assert(contains(json, "\"schema_version\":1"))
+    assert(contains(json, "\"aarch64-apple-darwin\""))
+    verify_json_valid(json)
+
+    // Determinism check: identical request produces byte-identical JSON.
+    let g2 = resolve_runtime_component_graph(static_req) catch { return }
+    defer g2.destroy()
+    assert_eq(json, g2.to_json())
+
+    // Debug dylib fast-link mode replaces rt static archive with libkova_rt.dylib.
+    let dbg = resolve_runtime_component_graph(RuntimeLinkRequest {
+        triple: "aarch64-apple-darwin",
+        debug_dylib: true,
+        include_crypto: true,
+    }) catch {
+        assert_msg(false, "macOS debug dylib graph failed")
+        return
+    }
+    defer dbg.destroy()
+    assert(dbg.has_dll("libkova_rt.dylib"))
+    assert(!dbg.has_component("rt_core"))
+    assert(find_arg_index(dbg.linker_args, "libkova_rt.dylib") >= 0)
+}
+
+@test("KOV-2174 Linux static-musl selects mimalloc and static TLS with zero DLLs")
+fn test_linux_static_musl() {
+    let g = resolve_runtime_component_graph(RuntimeLinkRequest {
+        triple: "x86_64-unknown-linux-musl",
+        include_tls: true,
+        include_crypto: true,
+    }) catch {
+        assert_msg(false, "linux musl graph failed")
+        return
+    }
+    defer g.destroy()
+    assert(g.target.is_static_musl)
+    assert_eq(g.allocator, "mimalloc")
+    assert_eq(g.crt_mode, "musl")
+    assert(g.has_component("mimalloc"))
+    assert(g.has_component("rt_tls"))
+    assert(g.has_component("rt"))
+    assert(g.has_component("rt_core"))
+    assert(g.has_component("rt_crypto"))
+    assert_eq(g.dll_manifest.len(), 0)
+    assert(find_order_index(g.link_order, "mimalloc") < find_order_index(g.link_order, "rt"))
+    assert(find_order_index(g.link_order, "rt_tls") < find_order_index(g.link_order, "rt"))
+    assert(find_arg_index(g.linker_args, "keel_mem_sys_pal_alloc") >= 0)
+    assert(find_arg_index(g.linker_args, "libkova_rt_tls_static.a") >= 0)
+    assert(g.has_system_lib("-lc"))
+    assert(g.has_system_lib("libcompiler_rt.a"))
+    verify_json_valid(g.to_json())
+
+    // ARM64 static-musl via libc_mode override on gnu triple.
+    let g_arm = resolve_runtime_component_graph(RuntimeLinkRequest {
+        triple: "aarch64-unknown-linux-gnu",
+        libc_mode: "musl",
+        size_opt: true,
+    }) catch {
+        assert_msg(false, "linux arm64 musl size_opt failed")
+        return
+    }
+    defer g_arm.destroy()
+    assert(g_arm.target.is_static_musl)
+    assert_eq(g_arm.target.arch, "aarch64")
+    assert_eq(g_arm.allocator, "system")
+    assert(!g_arm.has_component("mimalloc"))
+}
+
+@test("KOV-2174 Linux glibc shared library hides archives and exports DLL manifest")
+fn test_linux_glibc() {
+    let g = resolve_runtime_component_graph(RuntimeLinkRequest {
+        triple: "x86_64-unknown-linux-gnu",
+        shared_lib: true,
+        include_tls: true,
+        include_crypto: true,
+    }) catch {
+        assert_msg(false, "linux glibc shared graph failed")
+        return
+    }
+    defer g.destroy()
+    assert(!g.target.is_static_musl)
+    assert_eq(g.crt_mode, "glibc")
+    assert(g.has_system_lib("-lpthread"))
+    assert(g.has_system_lib("-ldl"))
+    assert(g.has_system_lib("-lm"))
+    assert(g.has_system_lib("-lc"))
+    assert(g.has_dll("libc.so.6"))
+    assert(g.has_dll("libssl.so.3"))
+    assert(g.has_dll("libcrypto.so.3"))
+    assert(find_arg_index(g.linker_args, "--exclude-libs=libkova_rt.a") >= 0)
+    assert(find_arg_index(g.linker_args, "libssl.so.3") == -1)
+    verify_json_valid(g.to_json())
+}
+
+@test("KOV-2174 Windows MSVC static CRT and system-ucrt DLL manifests")
+fn test_windows_msvc() {
+    let g_static = resolve_runtime_component_graph(RuntimeLinkRequest {
+        triple: "x86_64-pc-windows-msvc",
+        crt_mode: "static",
+        allocator_mode: "mimalloc",
+        include_tls: true,
+    }) catch {
+        assert_msg(false, "windows static graph failed")
+        return
+    }
+    defer g_static.destroy()
+    assert_eq(g_static.crt_mode, "static")
+    assert_eq(g_static.allocator, "mimalloc")
+    assert(g_static.has_system_lib("libcmt.lib"))
+    assert(g_static.has_system_lib("libvcruntime.lib"))
+    assert(g_static.has_system_lib("libucrt.lib"))
+    assert(g_static.has_system_lib("ws2_32.lib"))
+    assert(g_static.has_system_lib("secur32.lib"))
+    assert(!g_static.has_dll("ucrtbase.dll"))
+    assert(g_static.has_dll("kernel32.dll"))
+    assert(g_static.has_dll("ws2_32.dll"))
+    assert(g_static.has_dll("secur32.dll"))
+    assert(find_arg_index(g_static.linker_args, "/include:keel_mem_sys_pal_alloc") >= 0)
+    verify_json_valid(g_static.to_json())
+
+    let g_ucrt = resolve_runtime_component_graph(RuntimeLinkRequest {
+        triple: "x86_64-pc-windows-msvc",
+        crt_mode: "system-ucrt",
+        include_tls: false,
+    }) catch {
+        assert_msg(false, "windows system-ucrt graph failed")
+        return
+    }
+    defer g_ucrt.destroy()
+    assert_eq(g_ucrt.crt_mode, "system-ucrt")
+    assert(g_ucrt.has_system_lib("msvcrt.lib"))
+    assert(g_ucrt.has_dll("ucrtbase.dll"))
+    assert(g_ucrt.has_dll("vcruntime140.dll"))
+    assert(!g_ucrt.has_dll("secur32.dll"))
+}
+
+@test("KOV-2174 Android Bionic and WASM32/WASI-P2/WASM64 targets")
+fn test_android_and_wasm() {
+    let g_and = resolve_runtime_component_graph(RuntimeLinkRequest {
+        triple: "aarch64-linux-android28",
+        shared_lib: true,
+    }) catch {
+        assert_msg(false, "android graph failed")
+        return
+    }
+    defer g_and.destroy()
+    assert(g_and.target.is_android)
+    assert_eq(g_and.target.api_level, 28)
+    assert_eq(g_and.crt_mode, "bionic")
+    assert(g_and.has_dll("liblog.so"))
+    assert(find_arg_index(g_and.linker_args, "lib/android/arm64-v8a/libkova_rt_pic.a") >= 0)
+    assert(find_arg_index(g_and.linker_args, "--exclude-libs=libkova_rt_pic.a") >= 0)
+    verify_json_valid(g_and.to_json())
+
+    let g_wasi = resolve_runtime_component_graph(RuntimeLinkRequest {
+        triple: "wasm32-unknown-wasip2",
+        use_wasm_micro: true,
+    }) catch {
+        assert_msg(false, "wasip2 graph failed")
+        return
+    }
+    defer g_wasi.destroy()
+    assert(g_wasi.target.is_wasm)
+    assert(g_wasi.target.is_wasip2)
+    assert(g_wasi.has_component("rt_wasip2"))
+    assert(g_wasi.has_component("rt"))
+    assert(g_wasi.has_component("rt_math"))
+    assert_eq(g_wasi.dll_manifest.len(), 0)
+    assert_eq(g_wasi.system_libs.len(), 0)
+    assert(find_order_index(g_wasi.link_order, "rt_wasip2") < find_order_index(g_wasi.link_order, "rt"))
+    verify_json_valid(g_wasi.to_json())
+
+    let g_w64 = resolve_runtime_component_graph(RuntimeLinkRequest {
+        triple: "wasm64-unknown-unknown",
+    }) catch {
+        assert_msg(false, "wasm64 graph failed")
+        return
+    }
+    defer g_w64.destroy()
+    assert(g_w64.has_component("rt_core"))
+    assert(find_arg_index(g_w64.linker_args, "libkova_rt_core_wasm64.a") >= 0)
+}
+
+@test("KOV-2174 rejects invalid combinations and detects dependency cycles")
+fn test_validation_and_cycles() {
+    assert(resolve_runtime_component_graph(RuntimeLinkRequest {
+        triple: "aarch64-linux-android24",
+        allocator_mode: "mimalloc",
+    }).is_err())
+    assert(resolve_runtime_component_graph(RuntimeLinkRequest {
+        triple: "wasm32-unknown-unknown",
+        allocator_mode: "mimalloc",
+    }).is_err())
+    assert(resolve_runtime_component_graph(RuntimeLinkRequest {
+        triple: "aarch64-apple-darwin",
+        crt_mode: "system-ucrt",
+    }).is_err())
+    assert(resolve_runtime_component_graph(RuntimeLinkRequest {
+        triple: "x86_64-unknown-linux-musl",
+        sanitizer: 1,
+    }).is_err())
+    assert(resolve_runtime_component_graph(RuntimeLinkRequest {
+        triple: "aarch64-apple-darwin",
+        compact_rt: true,
+        shared_lib: true,
+    }).is_err())
+    assert(parse_runtime_target("aarch64-linux-android19", "").is_err())
+
+    // Explicit cycle detection test.
+    let mut nodes = DomainVec[RuntimeComponentNode].new()
+    let a = RuntimeComponentNode {
+        id: "a", kind: ComponentKind.StaticArchive, artifact_name: "a.a", artifact_path: "a.a",
+        required: true, force_extract_symbol: "", hidden_in_shared: false, rescan_group: false,
+        deps: DomainVec[String].new(), system_libs: DomainVec[String].new(), dll_deps: DomainVec[String].new(),
+    }
+    a.deps.push("b")
+    let b = RuntimeComponentNode {
+        id: "b", kind: ComponentKind.StaticArchive, artifact_name: "b.a", artifact_path: "b.a",
+        required: true, force_extract_symbol: "", hidden_in_shared: false, rescan_group: false,
+        deps: DomainVec[String].new(), system_libs: DomainVec[String].new(), dll_deps: DomainVec[String].new(),
+    }
+    b.deps.push("a")
+    nodes.push(a)
+    nodes.push(b)
+    defer {
+        a.destroy()
+        b.destroy()
+        nodes.drop()
+    }
+    assert(compute_topological_link_order(nodes).is_err())
+}

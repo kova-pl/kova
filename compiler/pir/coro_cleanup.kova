@@ -1,0 +1,404 @@
+//! Multi-Word Coroutine Cleanup Bitmap Planner (`KOV-2171`).
+//!
+//! Removes any hard 64 cleanup-site ceiling from lowered coroutine frames while
+//! keeping zero layout overhead for the common fast-path (`<= 64` cleanup sites):
+//! - Word 0 always lives inline in the frozen frame header at field index
+//!   `CLEANUP_INLINE_FIELD` (9, `+56`, `u64`).
+//! - Functions with `0..=64` cleanup/defer sites use exactly 1 word (`extra_frame_bytes == 0`).
+//! - Functions with `> 64` cleanup/defer sites expand cleanly to `N = ceil(sites / 64)`
+//!   `u64` words, placing overflow words `1..N-1` contiguously after payload slots at
+//!   `overflow_field_base + (word_idx - 1)`.
+package stage1.pir.coro_cleanup
+
+import stage1.storage.vec.{DomainVec}
+import std.fmt.{fmt_i64}
+
+pub const CLEANUP_WORD_BITS: i64 = 64
+pub const CLEANUP_WORD_BITS_U32: u32 = 64
+pub const CLEANUP_WORD_BYTES: i64 = 8
+pub const CLEANUP_WORD_ALIGN: u32 = 8
+
+// Frozen @repr(.c) frame header layout indices (matches `pir_coro_frame`).
+pub const CLEANUP_INLINE_FIELD: u32 = 9
+pub const CLEANUP_FIRST_PAYLOAD_FIELD: u32 = 10
+
+const CLEANUP_MAX_FIELD_IDX: i64 = 0xfffffffe
+
+pub struct CleanupSlotAddress {
+    pub site_idx: u32,
+    pub word_idx: u32,
+    pub bit_offset: u32,
+    pub mask: u64,
+    pub frame_field_idx: u32,
+    pub is_inline_word: bool,
+}
+
+pub struct CleanupWordLayout {
+    pub word_idx: u32,
+    pub frame_field_idx: u32,
+    pub first_site: u32,
+    pub site_count: u32,
+    pub valid_mask: u64,
+    pub is_inline: bool,
+}
+
+pub struct CleanupBitmapPlan {
+    pub site_count: i64,
+    pub word_count: i64,
+    pub overflow_word_count: i64,
+    pub inline_fast_path: bool,
+    pub payload_slot_count: i64,
+    pub inline_field_idx: u32,
+    pub overflow_field_base: u32,
+    pub extra_frame_bytes: i64,
+    pub words: DomainVec[CleanupWordLayout],
+}
+
+pub fn cleanup_word_count(sites: i64) -> i64 {
+    if sites <= 0 { return 1 }
+    return 1 + (sites - 1) / CLEANUP_WORD_BITS
+}
+
+pub fn cleanup_overflow_word_count(sites: i64) -> i64 {
+    return cleanup_word_count(sites) - 1
+}
+
+pub fn cleanup_word_index(site: u32) -> u32 {
+    return site / CLEANUP_WORD_BITS_U32
+}
+
+pub fn cleanup_bit_offset(site: u32) -> u32 {
+    return site % CLEANUP_WORD_BITS_U32
+}
+
+pub fn cleanup_site_mask(site: u32) -> u64 {
+    let one: u64 = 1
+    return one << builtin.to[u64](cleanup_bit_offset(site))
+}
+
+pub fn cleanup_valid_bits_mask(count_in_word: i64) -> u64 {
+    if count_in_word <= 0 { return 0 }
+    if count_in_word >= CLEANUP_WORD_BITS { return 0xffffffffffffffff }
+    let one: u64 = 1
+    return (one << builtin.bitcast[u64](count_in_word)) - one
+}
+
+fn cc_u32(v: i64) -> Result[u32, String] {
+    if v < 0 || v > CLEANUP_MAX_FIELD_IDX {
+        return Err("coro_cleanup: index out of u32 field range: " + fmt_i64(v))
+    }
+    return Ok(builtin.truncate[u32](builtin.bitcast[u64](v)))
+}
+
+fn cc_i64(v: u32) -> i64 {
+    return builtin.to[i64](v)
+}
+
+impl CleanupBitmapPlan {
+    pub fn build(site_count: i64, payload_slot_count: i64) -> Result[CleanupBitmapPlan, String] {
+        if payload_slot_count < 0 {
+            return Err("coro_cleanup: payload_slot_count cannot be negative")
+        }
+        let base_i64 = cc_i64(CLEANUP_FIRST_PAYLOAD_FIELD) + payload_slot_count
+        let overflow_base = cc_u32(base_i64)?
+        return CleanupBitmapPlan.build_with_fields(site_count, CLEANUP_INLINE_FIELD, overflow_base)
+    }
+
+    pub fn build_with_fields(site_count: i64, inline_field_idx: u32,
+                             overflow_field_base: u32) -> Result[CleanupBitmapPlan, String] {
+        if site_count < 0 {
+            return Err("coro_cleanup: site_count cannot be negative")
+        }
+        if site_count > CLEANUP_MAX_FIELD_IDX {
+            return Err("coro_cleanup: site_count exceeds u32 capacity")
+        }
+        let word_count = cleanup_word_count(site_count)
+        let overflow_count = word_count - 1
+        if overflow_count > 0 {
+            let last_overflow = cc_i64(overflow_field_base) + overflow_count - 1
+            if last_overflow > CLEANUP_MAX_FIELD_IDX {
+                return Err("coro_cleanup: overflow field index exceeds u32 capacity")
+            }
+            if cc_i64(inline_field_idx) >= cc_i64(overflow_field_base) &&
+               cc_i64(inline_field_idx) <= last_overflow {
+                return Err("coro_cleanup: inline cleanup field overlaps overflow word range")
+            }
+        }
+        let payload_slots = if cc_i64(overflow_field_base) >= cc_i64(CLEANUP_FIRST_PAYLOAD_FIELD) {
+            cc_i64(overflow_field_base) - cc_i64(CLEANUP_FIRST_PAYLOAD_FIELD)
+        } else {
+            0
+        }
+        let mut words = DomainVec[CleanupWordLayout].with_capacity(word_count)
+        let mut w: i64 = 0
+        while w < word_count {
+            let is_inline = w == 0
+            let field_idx = if is_inline {
+                inline_field_idx
+            } else {
+                cc_u32(cc_i64(overflow_field_base) + w - 1)?
+            }
+            let first_site_i64 = w * CLEANUP_WORD_BITS
+            let remaining = site_count - first_site_i64
+            let in_word = if remaining <= 0 {
+                0
+            } else if remaining > CLEANUP_WORD_BITS {
+                CLEANUP_WORD_BITS
+            } else {
+                remaining
+            }
+            let word_u32 = cc_u32(w)?
+            let first_u32 = cc_u32(first_site_i64)?
+            let count_u32 = cc_u32(in_word)?
+            words.push(CleanupWordLayout {
+                word_idx: word_u32,
+                frame_field_idx: field_idx,
+                first_site: first_u32,
+                site_count: count_u32,
+                valid_mask: cleanup_valid_bits_mask(in_word),
+                is_inline: is_inline,
+            })
+            w += 1
+        }
+        return Ok(CleanupBitmapPlan {
+            site_count: site_count,
+            word_count: word_count,
+            overflow_word_count: overflow_count,
+            inline_fast_path: site_count <= CLEANUP_WORD_BITS,
+            payload_slot_count: payload_slots,
+            inline_field_idx: inline_field_idx,
+            overflow_field_base: overflow_field_base,
+            extra_frame_bytes: overflow_count * CLEANUP_WORD_BYTES,
+            words: words,
+        })
+    }
+
+    pub fn destroy(self) {
+        self.words.drop()
+    }
+
+    pub fn field_for_word(self, word_idx: u32) -> Result[u32, String] {
+        let wi = cc_i64(word_idx)
+        if wi >= self.words.len() {
+            return Err("coro_cleanup: word index out of range: " + fmt_i64(wi))
+        }
+        return Ok(self.words.index_get(wi).frame_field_idx)
+    }
+
+    pub fn valid_mask_for_word(self, word_idx: u32) -> Result[u64, String] {
+        let wi = cc_i64(word_idx)
+        if wi >= self.words.len() {
+            return Err("coro_cleanup: word index out of range: " + fmt_i64(wi))
+        }
+        return Ok(self.words.index_get(wi).valid_mask)
+    }
+
+    pub fn field_for_site(self, site: u32) -> Result[u32, String] {
+        let addr = self.address_of(site)?
+        return Ok(addr.frame_field_idx)
+    }
+
+    pub fn address_of(self, site: u32) -> Result[CleanupSlotAddress, String] {
+        let si = cc_i64(site)
+        if si >= self.site_count {
+            return Err("coro_cleanup: cleanup site out of range: " + fmt_i64(si))
+        }
+        let wi = cleanup_word_index(site)
+        let bit_off = cleanup_bit_offset(site)
+        let mask = cleanup_site_mask(site)
+        let word = self.words.index_get(cc_i64(wi))
+        return Ok(CleanupSlotAddress {
+            site_idx: site,
+            word_idx: wi,
+            bit_offset: bit_off,
+            mask: mask,
+            frame_field_idx: word.frame_field_idx,
+            is_inline_word: word.is_inline,
+        })
+    }
+
+    pub fn init_zero_fields(self) -> DomainVec[u32] {
+        let mut out = DomainVec[u32].with_capacity(self.word_count)
+        let mut i: i64 = 0
+        while i < self.words.len() {
+            out.push(self.words.index_get(i).frame_field_idx)
+            i += 1
+        }
+        return out
+    }
+
+    pub fn word_drain_order_lifo(self) -> DomainVec[u32] {
+        let mut out = DomainVec[u32].with_capacity(self.word_count)
+        let mut i = self.words.len() - 1
+        while i >= 0 {
+            out.push(self.words.index_get(i).word_idx)
+            i -= 1
+        }
+        return out
+    }
+
+    pub fn drain_order_lifo(self) -> DomainVec[u32] {
+        let mut out = DomainVec[u32].with_capacity(if self.site_count > 0 { self.site_count } else { 1 })
+        let mut i = self.site_count - 1
+        while i >= 0 {
+            out.push(builtin.truncate[u32](builtin.bitcast[u64](i)))
+            i -= 1
+        }
+        return out
+    }
+
+    pub fn verify_layout_invariants(self) -> Result[void, String] {
+        let expected_words = cleanup_word_count(self.site_count)
+        if self.word_count != expected_words || self.words.len() != expected_words {
+            return Err("coro_cleanup: word_count mismatch")
+        }
+        if self.overflow_word_count != expected_words - 1 {
+            return Err("coro_cleanup: overflow_word_count mismatch")
+        }
+        let expected_fast = self.site_count <= CLEANUP_WORD_BITS
+        if self.inline_fast_path != expected_fast {
+            return Err("coro_cleanup: inline_fast_path flag mismatch")
+        }
+        if expected_fast && self.extra_frame_bytes != 0 {
+            return Err("coro_cleanup: fast-path plan must have zero extra frame bytes")
+        }
+        if self.extra_frame_bytes != self.overflow_word_count * CLEANUP_WORD_BYTES {
+            return Err("coro_cleanup: extra_frame_bytes mismatch")
+        }
+        let mut covered: i64 = 0
+        let mut i: i64 = 0
+        while i < self.words.len() {
+            let w = self.words.index_get(i)
+            if cc_i64(w.word_idx) != i {
+                return Err("coro_cleanup: non-contiguous word_idx")
+            }
+            if i == 0 {
+                if !w.is_inline || w.frame_field_idx != self.inline_field_idx {
+                    return Err("coro_cleanup: word 0 must be inline")
+                }
+            } else {
+                let expected_field = cc_i64(self.overflow_field_base) + i - 1
+                if w.is_inline || cc_i64(w.frame_field_idx) != expected_field {
+                    return Err("coro_cleanup: overflow word field mismatch")
+                }
+            }
+            let expected_mask = cleanup_valid_bits_mask(cc_i64(w.site_count))
+            if w.valid_mask != expected_mask {
+                return Err("coro_cleanup: valid_mask mismatch")
+            }
+            if cc_i64(w.first_site) != i * CLEANUP_WORD_BITS {
+                return Err("coro_cleanup: first_site mismatch")
+            }
+            covered += cc_i64(w.site_count)
+            i += 1
+        }
+        if covered != self.site_count {
+            return Err("coro_cleanup: word site coverage mismatch")
+        }
+        return Ok(void)
+    }
+}
+
+pub fn cleanup_bitmap_new_state(plan: CleanupBitmapPlan) -> DomainVec[u64] {
+    let mut state = DomainVec[u64].with_capacity(plan.word_count)
+    let mut i: i64 = 0
+    while i < plan.word_count {
+        let zero: u64 = 0
+        state.push(zero)
+        i += 1
+    }
+    return state
+}
+
+pub fn cleanup_bitmap_set(plan: CleanupBitmapPlan, mut words: DomainVec[u64], site: u32) -> Result[void, String] {
+    let addr = plan.address_of(site)?
+    let wi = cc_i64(addr.word_idx)
+    if wi >= words.len() {
+        return Err("coro_cleanup: bitmap state shorter than plan")
+    }
+    let cur = words.index_get(wi)
+    words.index_set(wi, cur | addr.mask)
+    return Ok(void)
+}
+
+pub fn cleanup_bitmap_clear(plan: CleanupBitmapPlan, mut words: DomainVec[u64], site: u32) -> Result[void, String] {
+    let addr = plan.address_of(site)?
+    let wi = cc_i64(addr.word_idx)
+    if wi >= words.len() {
+        return Err("coro_cleanup: bitmap state shorter than plan")
+    }
+    let cur = words.index_get(wi)
+    words.index_set(wi, cur & ~addr.mask)
+    return Ok(void)
+}
+
+pub fn cleanup_bitmap_test(plan: CleanupBitmapPlan, words: DomainVec[u64], site: u32) -> Result[bool, String] {
+    let addr = plan.address_of(site)?
+    let wi = cc_i64(addr.word_idx)
+    if wi >= words.len() {
+        return Err("coro_cleanup: bitmap state shorter than plan")
+    }
+    let zero: u64 = 0
+    return Ok((words.index_get(wi) & addr.mask) != zero)
+}
+
+pub fn cleanup_bitmap_is_empty(words: DomainVec[u64]) -> bool {
+    let zero: u64 = 0
+    let mut i: i64 = 0
+    while i < words.len() {
+        if words.index_get(i) != zero { return false }
+        i += 1
+    }
+    return true
+}
+
+pub fn cleanup_bitmap_popcount(words: DomainVec[u64]) -> i64 {
+    let zero: u64 = 0
+    let one: u64 = 1
+    let mut total: i64 = 0
+    let mut i: i64 = 0
+    while i < words.len() {
+        let mut v = words.index_get(i)
+        while v != zero {
+            v = v & (v - one)
+            total += 1
+        }
+        i += 1
+    }
+    return total
+}
+
+// Drain every active cleanup site in strict LIFO order, clearing each word
+// atomically as sites are popped so repeated drains are guaranteed no-ops.
+pub fn cleanup_bitmap_drain_lifo(plan: CleanupBitmapPlan, mut words: DomainVec[u64]) -> DomainVec[u32] {
+    let mut drained = DomainVec[u32].with_capacity(if plan.site_count > 0 { plan.site_count } else { 1 })
+    let zero: u64 = 0
+    let one: u64 = 1
+    let mut wi = plan.word_count - 1
+    while wi >= 0 {
+        if wi >= words.len() {
+            wi -= 1
+            continue
+        }
+        let wlayout = plan.words.index_get(wi)
+        let mut val = words.index_get(wi) & wlayout.valid_mask
+        if val == zero {
+            words.index_set(wi, zero)
+            wi -= 1
+            continue
+        }
+        let mut bit = cc_i64(wlayout.site_count) - 1
+        while bit >= 0 {
+            let mask = one << builtin.bitcast[u64](bit)
+            if (val & mask) != zero {
+                val = val & ~mask
+                let site_i64 = cc_i64(wlayout.first_site) + bit
+                drained.push(builtin.truncate[u32](builtin.bitcast[u64](site_i64)))
+            }
+            bit -= 1
+        }
+        words.index_set(wi, zero)
+        wi -= 1
+    }
+    return drained
+}
