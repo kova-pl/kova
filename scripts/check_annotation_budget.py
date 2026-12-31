@@ -51,6 +51,8 @@ CORE_BUILTIN_REGISTRY: frozenset[str] = frozenset({
 SIDECAR_NAMESPACE_REGISTRY: frozenset[str] = frozenset({
     "assumes",
     "budget",
+    "closed",
+    "comptime_check",
     "contract",
     "decreases",
     "ensures",
@@ -60,9 +62,12 @@ SIDECAR_NAMESPACE_REGISTRY: frozenset[str] = frozenset({
     "mut_global",
     "no_io",
     "no_panic",
+    "obs_probe",
     "observes",
+    "open",
     "pure_api",
     "requires",
+    "should_panic",
     "state_machine",
     "trusted_premise",
 })

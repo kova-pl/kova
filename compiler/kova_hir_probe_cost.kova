@@ -1,0 +1,223 @@
+//! Conservative cost proof over typed HIR, independent of effect propagation.
+package stage1.kova_hir_probe_cost
+
+import stage1.kinds.{TOK_EQEQ, TOK_SHL, TOK_SHR, TOK_SHL_EQ, TOK_SHR_EQ}
+import stage1.runtime_abi
+import stage1.kova_hir_model
+import stage1.kova_hir_pool
+import stage1.kova_syntax_arena.{AST_FLAG_INCLUSIVE}
+
+pub fn eff_const_nonneg_i64(hir: TypedHir, expr_id: u32) -> Option[i64] {
+    if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return None }
+    let e = hir.exprs.index_get(hir_i64(expr_id))
+    if e.kind != HIR_EXPR_INT { return None }
+    let text = hir.pool.sym_text(e.data0)
+    let n = str_len(text)
+    if n == 0 { return None }
+    let mut base: i64 = 10
+    let mut i: i64 = 0
+    if n >= 2 && str_at(text, 0) == 48 {
+        let p = str_at(text, 1)
+        if p == 120 || p == 88 { base = 16; i = 2 }
+        else if p == 98 || p == 66 { base = 2; i = 2 }
+        else if p == 111 || p == 79 { base = 8; i = 2 }
+    }
+    let mut val: i64 = 0
+    let mut saw_digit = false
+    while i < n {
+        let ch = str_at(text, i)
+        if ch == 95 { i += 1; continue }
+        let d = if ch >= 48 && ch <= 57 { ch - 48 }
+            else if ch >= 97 && ch <= 102 { ch - 87 }
+            else if ch >= 65 && ch <= 70 { ch - 55 }
+            else { return None }
+        if d >= base { return None }
+        if val > (9223372036854775807 - d) / base { return None }
+        val = val * base + d
+        saw_digit = true
+        i += 1
+    }
+    if !saw_digit { return None }
+    return Some(val)
+}
+
+// The bridge traps on an unsigned comparison against the LHS width.
+// A nonnegative literal below that width also survives count coercion.
+pub fn probe_unproven_shift(h: TypedHir, op: i64, lhs: u32, rhs: u32) -> bool {
+    if op != TOK_SHL && op != TOK_SHR && op != TOK_SHL_EQ && op != TOK_SHR_EQ { return false }
+    if hir_i64(lhs) >= h.exprs.len() { return true }
+    let tid = h.exprs.index_get(hir_i64(lhs)).type_id
+    if hir_i64(tid) >= h.pool.types.len() { return true }
+    let width = hir_int_bit_width(h.pool.type_row(tid).kind,h.module.target_ptr_size)
+    let Some(count) = eff_const_nonneg_i64(h,rhs) else { return true }
+    return count >= width
+}
+
+pub struct ProbeBound {
+    pub units: i64 = 0, pub reads: i64 = 0, pub nodes: i64 = 0,
+    pub bytes: i64 = 0, pub depth: i64 = 0, pub stack: i64 = 0,
+}
+
+pub fn probe_cost_valid(c: ProbeBound) -> bool {
+    return c.units <= 128 && c.reads <= 16 && c.nodes <= 16 &&
+        c.bytes <= 256 && c.depth <= 4 && c.stack <= 256
+}
+
+fn unknown_cost() -> ProbeBound { return ProbeBound { units: 129 } }
+fn larger(a: i64, b: i64) -> i64 { return if a > b { a } else { b } }
+
+// All operands are checked before composition, so even a rejected product
+// fits in i64. Stack and depth are peaks, never summed across siblings.
+fn compose(a: ProbeBound, b: ProbeBound, branch: bool) -> ProbeBound {
+    if !probe_cost_valid(a) || !probe_cost_valid(b) { return unknown_cost() }
+    return ProbeBound {
+        units: if branch { larger(a.units,b.units) } else { a.units+b.units },
+        reads: if branch { larger(a.reads,b.reads) } else { a.reads+b.reads },
+        nodes: if branch { larger(a.nodes,b.nodes) } else { a.nodes+b.nodes },
+        bytes: if branch { larger(a.bytes,b.bytes) } else { a.bytes+b.bytes },
+        depth: larger(a.depth,b.depth), stack: larger(a.stack,b.stack),
+    }
+}
+
+fn seq(a: ProbeBound, b: ProbeBound) -> ProbeBound { return compose(a,b,false) }
+
+fn probe_width(t: u32) -> i64 {
+    if t == HIR_TID_VOID { return 0 }
+    if t == HIR_TID_BOOL || t == HIR_TID_I8 || t == HIR_TID_U8 { return 1 }
+    if t == HIR_TID_I16 || t == HIR_TID_U16 { return 2 }
+    if t == HIR_TID_I32 || t == HIR_TID_U32 || t == HIR_TID_F32 || t == HIR_TID_CHAR { return 4 }
+    if t == HIR_TID_I128 || t == HIR_TID_U128 { return 16 }
+    if t <= HIR_TID_CHAR { return 8 }
+    return 257
+}
+
+// Bound scalar-field aggregates independently of field reordering. Round
+// each member up to the largest supported scalar alignment, including tail
+// padding. Other layouts require a proof before admission.
+fn probe_param_width(h: TypedHir, tid: u32, depth: i64) -> i64 {
+    if tid <= HIR_TID_CHAR { return probe_width(tid) }
+    if depth > 32 || hir_i64(tid) >= h.pool.types.len() { return 257 }
+    let row = h.pool.type_row(tid)
+    if row.kind == HIR_TY_ARRAY {
+        let elem = probe_param_width(h,row.first,depth+1)
+        if elem > 256 || row.second > 256 { return 257 }
+        return elem*hir_i64(row.second)
+    }
+    if row.kind != HIR_TY_STRUCT || row.align > 16 || hir_i64(row.def_id) >= h.types.len() { return 257 }
+    let td = h.types.index_get(hir_i64(row.def_id))
+    if td.kind != HIR_TY_STRUCT || td.align > 16 || td.field_len > 16 ||
+       hir_i64(td.field_start)+hir_i64(td.field_len) > h.fields.len() { return 257 }
+    let mut size: i64 = 0
+    for i in 0..hir_i64(td.field_len) {
+        let field = h.fields.index_get(hir_i64(td.field_start)+i)
+        let width = probe_param_width(h,field.type_id,depth+1)
+        if field.align > 16 || width > 256 { return 257 }
+        size += ((width+15)/16)*16
+        if size > 256 { return 257 }
+    }
+    return size
+}
+
+fn probe_expr(h: TypedHir, id: u32, depth: i64, fuel: i64) -> ProbeBound {
+    if id == HIR_NONE { return ProbeBound {} }
+    if fuel <= 0 { return unknown_cost() }
+    let original = h.exprs.index_get(hir_i64(id))
+    let e = hir_scalar_comparison(h,original,TOK_EQEQ)
+    // Lower only resolved standard scalar comparisons as primitives.
+    // Preserve the effect scan of the original operator call.
+    if e.kind != original.kind {
+        let mut exprs = h.exprs
+        exprs.index_set(hir_i64(id),e)
+    }
+    let k = e.kind
+    let one = ProbeBound { units: 1 }
+    let n = fuel - 1
+    if k == HIR_EXPR_BLOCK { return probe_block(h,e.data0,depth,n) }
+    if k == HIR_EXPR_IF {
+        let arms = compose(probe_block(h,e.data1,depth,n),probe_expr(h,e.data2,depth,n),true)
+        return seq(ProbeBound { units: 3 },seq(probe_expr(h,e.data0,depth,n),arms))
+    }
+    if probe_width(e.type_id) > 16 { return unknown_cost() }
+    if k == HIR_EXPR_LOCAL || k == HIR_EXPR_INT || k == HIR_EXPR_BOOL ||
+       k == HIR_EXPR_FLOAT || k == HIR_EXPR_CHAR || k == HIR_EXPR_VOID { return one }
+    if k == HIR_EXPR_BINARY {
+        if probe_unproven_shift(h,hir_i64(e.data0),e.data1,e.data2) { return unknown_cost() }
+        return seq(one,seq(probe_expr(h,e.data1,depth,n),probe_expr(h,e.data2,depth,n)))
+    }
+    if k == HIR_EXPR_UNARY { return seq(one,probe_expr(h,e.data1,depth,n)) }
+    if k == HIR_EXPR_CAST { return seq(one,probe_expr(h,e.data0,depth,n)) }
+    if k == HIR_EXPR_FIELD || k == HIR_EXPR_INDEX {
+        let mut c = ProbeBound { units: 1, bytes: probe_width(e.type_id) }
+        if k == HIR_EXPR_INDEX {
+            c.nodes = 1
+            c = seq(c,probe_expr(h,e.data1,depth,n))
+        } else { c.reads = 1 }
+        let base = h.exprs.index_get(hir_i64(e.data0))
+        if base.kind != HIR_EXPR_LOCAL { return unknown_cost() }
+        return seq(one,c)
+    }
+    if k == HIR_EXPR_CALL || k == HIR_EXPR_METHOD_CALL {
+        if (e.flags & (HIR_EFLAG_BUILTIN | HIR_EFLAG_TRAIT_METHOD)) != 0 || e.data2 > 128 { return unknown_cost() }
+        let mut c = one
+        for i in 0..hir_i64(e.data2) {
+            c = seq(c,probe_expr(h,h.extra_u32.index_get(hir_i64(e.data1)+i),depth,n))
+        }
+        return seq(c,probe_function(h,hir_i64(e.data0),depth+1))
+    }
+    return unknown_cost()
+}
+
+fn probe_block(h: TypedHir, id: u32, depth: i64, fuel: i64) -> ProbeBound {
+    if fuel <= 0 || id == HIR_NONE { return unknown_cost() }
+    let b = h.blocks.index_get(hir_i64(id))
+    let mut c = ProbeBound {}
+    let n = fuel - 1
+    for i in 0..hir_i64(b.stmt_len) {
+        let s = h.stmts.index_get(hir_i64(h.extra_u32.index_get(hir_i64(b.stmt_start)+i)))
+        if s.kind == HIR_STMT_FOR {
+            let Some(lo) = eff_const_nonneg_i64(h,s.data0) else { return unknown_cost() }
+            let Some(hi) = eff_const_nonneg_i64(h,s.data2) else { return unknown_cost() }
+            if hi < lo || hi-lo > 16 { return unknown_cost() }
+            let trips = hi-lo + (if (s.flags & AST_FLAG_INCLUSIVE) != 0 { 1 } else { 0 })
+            let body = probe_block(h,s.data1,depth,n)
+            if !probe_cost_valid(body) || trips > 16 { return unknown_cost() }
+            // Range initialization, final test, then test/step and one traversal per trip.
+            c = seq(c,ProbeBound { units: 3+trips*(2+body.units), nodes: trips*(1+body.nodes),
+                reads: trips*body.reads, bytes: trips*body.bytes, stack: body.stack, depth: body.depth })
+        } else if s.kind == HIR_STMT_RETURN || s.kind == HIR_STMT_EXPR {
+            c = seq(c,probe_expr(h,s.data0,depth,n))
+            c = seq(c,ProbeBound { units: 1 })
+        } else if s.kind == HIR_STMT_LET && s.data3 == HIR_NONE {
+            c = seq(c,seq(ProbeBound { units: 3 },probe_expr(h,s.data1,depth,n)))
+        } else if s.kind == HIR_STMT_ASSIGN {
+            if probe_unproven_shift(h,hir_i64(s.data0),s.data1,s.data2) { return unknown_cost() }
+            c = seq(c,seq(ProbeBound { units: 1 },seq(probe_expr(h,s.data1,depth,n),probe_expr(h,s.data2,depth,n))))
+        } else if s.kind != HIR_STMT_EMPTY { return unknown_cost() }
+        if !probe_cost_valid(c) { return unknown_cost() }
+    }
+    return seq(c,probe_expr(h,b.tail_expr,depth,n))
+}
+
+// Every recursive cycle necessarily exceeds the four-frame path limit.
+fn probe_function(h: TypedHir, idx: i64, depth: i64) -> ProbeBound {
+    if depth > 4 || idx >= h.funcs.len() { return unknown_cost() }
+    let f = h.funcs.index_get(idx)
+    if f.is_extern || f.is_imported || f.body_id == HIR_NONE || f.is_generic { return unknown_cost() }
+    let b = h.bodies.index_get(hir_i64(f.body_id))
+    let mut frame: i64 = 0
+    for i in 0..hir_i64(b.local_len) {
+        let l = h.locals.index_get(hir_i64(b.local_start)+i)
+        let width = if l.is_param { probe_param_width(h,l.type_id,0) } else { probe_width(l.type_id) }
+        if width > 256 { return unknown_cost() }
+        frame += ((width+7)/8)*8
+        if frame > 256 { return unknown_cost() }
+    }
+    let mut c = probe_block(h,b.root_block,depth,128)
+    c.stack += frame
+    c.depth += 1
+    return c
+}
+
+pub fn probe_cost(h: TypedHir, idx: i64) -> ProbeBound {
+    return probe_function(h,idx,1)
+}
