@@ -19,6 +19,14 @@ import std.collections.{HashMap, Vec}
 import std.fmt.{fmt_i64}
 import stage1.storage.text.{domain_split}
 import std.text.{contains, copy_string, trim}
+import stage1.workspace.graph.{
+    WorkspaceGraph,
+    WorkspaceGraphError,
+    WorkspacePackageSpec,
+    build_workspace_graph,
+    workspace_package_spec,
+}
+import stage1.workspace.resolve.{PackageResolvePlan, build_workspace_resolve_plan}
 
 extern "C" fn keel_str_byte_at_known(s: String, len: i64, idx: i64) -> i64
 
@@ -969,6 +977,51 @@ pub fn build_package_dag(db: QueryDb, specs: DomainVec[PkgSourceSpec]) -> Result
         topo_order: topo,
         scan_time_ns: if elapsed < 0 { 0 } else { elapsed }
     })
+}
+
+/// Non-breaking adapter: expose the query database package DAG through the
+/// immutable canonical WorkspaceGraph. Existing callers may adopt this while
+/// `build_package_dag` remains available for its incremental query metadata.
+pub fn build_query_workspace_graph(db: QueryDb) -> Result[WorkspaceGraph, WorkspaceGraphError] {
+    let specs = DomainVec[WorkspacePackageSpec].with_capacity(db.pkgs.len())
+    let mut package_index: i64 = 0
+    while package_index < db.pkgs.len() {
+        let record = db.pkgs.index_get(package_index)
+        let spec = workspace_package_spec(record.pkg_name, "", "")
+        let mut dep_index: i64 = 0
+        while dep_index < record.dep_pkg_ids.len() {
+            let dep_id = qdb_i64(record.dep_pkg_ids.index_get(dep_index))
+            if dep_id >= 0 && dep_id < db.pkgs.len() {
+                let dep_name = db.pkgs.index_get(dep_id).pkg_name
+                if dep_name != "" { spec.dependencies.push(dep_name) }
+            }
+            dep_index += 1
+        }
+        specs.push(spec)
+        package_index += 1
+    }
+    let result = build_workspace_graph(specs)
+    package_index = 0
+    while package_index < specs.len() {
+        specs.index_get(package_index).dependencies.destroy()
+        package_index += 1
+    }
+    specs.destroy()
+    return result
+}
+
+pub fn build_query_package_resolve_plan(db: QueryDb, root_names: DomainVec[String]) -> Result[PackageResolvePlan, WorkspaceGraphError] {
+    let graph = build_query_workspace_graph(db)?
+    defer graph.destroy()
+    let plan = build_workspace_resolve_plan(graph, root_names) catch error {
+        return Err(WorkspaceGraphError {
+            code: "workspace.query_resolve",
+            message: error,
+            cycle_ids: DomainVec[u32].new(),
+            cycle_path: DomainVec[String].new(),
+        })
+    }
+    return Ok(plan)
 }
 
 // ── Pure Path, Directory, `mod.kova`, and Multi-File Package Discovery ────────

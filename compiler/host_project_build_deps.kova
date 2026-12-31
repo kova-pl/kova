@@ -11,6 +11,14 @@ import std.text.{split_vec, copy_string}
 import std.crypto.{blake3_hex}
 import runtime_abi
 import host_platform
+import stage1.workspace.graph.{
+    WorkspaceGraph,
+    WorkspaceGraphError,
+    WorkspacePackageSpec,
+    build_workspace_graph,
+    workspace_package_depend,
+    workspace_package_spec,
+}
 import llvm_ir_lower.{
     LilBackendOptions, LilBlobInput, host_create_llvm_backend, host_kir_status,
     lil_backend_build_cbpir, lil_backend_destroy, host_native_musl_libdir, host_prelink_elf,
@@ -346,6 +354,51 @@ pub struct LockedDependency {
     pub digest: String,
     pub revision: String,
     pub subdir: String,
+}
+
+fn hpb_graph_spec_index(mut specs: DomainVec[WorkspacePackageSpec], by_name: DomainMap[String, i64],
+    name: String, root: String, version: String) -> i64 {
+    if let Some(index) = by_name.get(name) { return index }
+    let index = specs.len()
+    specs.push(workspace_package_spec(name, root, version))
+    let _old = by_name.insert(name, index)
+    return index
+}
+
+/// Non-breaking adapter: project locked dependency edges into the immutable
+/// workspace graph while the existing build planner migrates incrementally.
+pub fn hpb_locked_dependency_workspace_graph(root_package: String, root_root: String,
+    locked: DomainVec[LockedDependency]) -> Result[WorkspaceGraph, WorkspaceGraphError] {
+    let specs = DomainVec[WorkspacePackageSpec].with_capacity(locked.len() + 2)
+    let by_name = DomainMap[String, i64].with_capacity(locked.len() + 2)
+    defer by_name.destroy()
+
+    if root_package != "" {
+        let _root_index = hpb_graph_spec_index(specs, by_name, root_package, root_root, "")
+    }
+    let mut index: i64 = 0
+    while index < locked.len() {
+        let dependency = locked.index_get(index)
+        if dependency.package != "" {
+            let _package_index = hpb_graph_spec_index(specs, by_name, dependency.package,
+                dependency.root, dependency.version)
+        }
+        let importer = if dependency.importer != "" { dependency.importer } else { root_package }
+        if importer != "" && dependency.package != "" {
+            let importer_index = hpb_graph_spec_index(specs, by_name, importer, "", "")
+            workspace_package_depend(specs.index_get(importer_index), dependency.package)
+        }
+        index += 1
+    }
+
+    let result = build_workspace_graph(specs)
+    index = 0
+    while index < specs.len() {
+        specs.index_get(index).dependencies.destroy()
+        index += 1
+    }
+    specs.destroy()
+    return result
 }
 
 pub fn host_load_locked_dependency_instances(input: String) -> Result[(bool, String, DomainVec[LockedDependency]), String] {

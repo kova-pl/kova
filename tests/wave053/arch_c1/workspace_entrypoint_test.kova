@@ -1,0 +1,113 @@
+//! KOV-2172: Incremental adoption adapters for host builds and the query engine.
+package wave053_arch_c1_workspace_entrypoint_test
+
+import stage1.host_project_build_deps.{
+    LockedDependency,
+    hpb_locked_dependency_workspace_graph,
+}
+import stage1.kova_query_graph.{QueryDb}
+import stage1.kova_query_scan.{
+    build_query_package_resolve_plan,
+    build_query_workspace_graph,
+}
+import stage1.storage.vec.{DomainVec}
+import stage1.workspace.resolve.{build_workspace_resolve_plan}
+
+fn locked_dep(package_name: String, importer: String, root: String, version: String) -> LockedDependency {
+    return LockedDependency {
+        root: root,
+        entry_file: root + "/mod.kova",
+        package: package_name,
+        importer: importer,
+        alias: package_name,
+        instance: package_name + "@" + version,
+        version: version,
+        source: "path:dep",
+        digest: "digest",
+        revision: "",
+        subdir: "",
+    }
+}
+
+@test("locked host dependencies project into canonical workspace graph")
+fn test_host_locked_dependency_graph() {
+    let locked = DomainVec[LockedDependency].new()
+    locked.push(locked_dep("dep.leaf", "app", "/host/dep_leaf", "0.2.0"))
+    locked.push(locked_dep("dep.mid", "app", "/host/dep_mid", "0.1.0"))
+    locked.push(locked_dep("dep.leaf", "dep.mid", "/host/dep_leaf", "0.2.0"))
+    let graph = hpb_locked_dependency_workspace_graph("app", "/host/app", locked) catch {
+        locked.destroy()
+        assert_msg(false, "host locked dependency graph build failed")
+        return
+    }
+    assert_eq(graph.package_count(), 3)
+    assert_eq(graph.edge_count(), 3)
+    assert(graph.has_edge(0, 1))
+    assert(graph.has_edge(0, 2))
+    assert(graph.has_edge(2, 1))
+    assert_eq(graph.package_name(0), "app")
+    assert_eq(graph.package_name(1), "dep.leaf")
+    assert_eq(graph.package_name(2), "dep.mid")
+    assert_eq(graph.topo_order.index_get(0), 1)
+    assert_eq(graph.topo_order.index_get(1), 2)
+    assert_eq(graph.topo_order.index_get(2), 0)
+
+    let roots = DomainVec[String].new()
+    roots.push("app")
+    let plan = build_workspace_resolve_plan(graph, roots) catch {
+        roots.destroy()
+        graph.destroy()
+        locked.destroy()
+        assert_msg(false, "host resolve plan failed")
+        return
+    }
+    assert_eq(plan.package_count(), 3)
+    assert_eq(plan.edges.len(), 3)
+    plan.destroy()
+    roots.destroy()
+    graph.destroy()
+    locked.destroy()
+}
+
+@test("query database package dependencies project into workspace graph")
+fn test_query_workspace_graph() {
+    let db = QueryDb.new()
+    defer db.destroy()
+    let no_files = DomainVec[u32].new()
+    let no_deps = DomainVec[u32].new()
+    let app = db.register_package("app", no_files, no_deps)
+    let leaf = db.register_package("leaf", no_files, no_deps)
+    let app_deps = DomainVec[u32].new()
+    app_deps.push(leaf)
+    db.set_package_deps_for_scan(app, app_deps)
+    db.rebuild_reverse_deps()
+    app_deps.destroy()
+    no_files.destroy()
+    no_deps.destroy()
+
+    let graph = build_query_workspace_graph(db) catch {
+        assert_msg(false, "query workspace graph build failed")
+        return
+    }
+    assert_eq(graph.package_count(), 2)
+    assert_eq(graph.package_name(0), "app")
+    assert_eq(graph.package_name(1), "leaf")
+    assert(graph.has_edge(0, 1))
+    assert_eq(graph.topo_order.index_get(0), 1)
+    assert_eq(graph.topo_order.index_get(1), 0)
+
+    let roots = DomainVec[String].new()
+    roots.push("app")
+    let plan = build_query_package_resolve_plan(db, roots) catch {
+        roots.destroy()
+        graph.destroy()
+        assert_msg(false, "query resolve plan failed")
+        return
+    }
+    assert_eq(plan.package_count(), 2)
+    assert_eq(plan.package_names.index_get(0), "leaf")
+    assert_eq(plan.package_names.index_get(1), "app")
+    plan.destroy()
+    roots.destroy()
+    graph.destroy()
+}
