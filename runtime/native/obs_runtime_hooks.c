@@ -7,18 +7,23 @@ uint64_t obs_next_incarnation(void) {
 
 #include <kova/runtime/kova_obs_v3.h>
 extern uint64_t keel_monotonic_now_ns(void);
+#if !defined(_WIN32)
+__attribute__((weak)) bool kova_obs_active(void) { return false; }
+__attribute__((weak)) bool kova_obs_legacy(void) { return false; }
+__attribute__((weak)) bool kova_obs_is_elevated(void) { return false; }
+__attribute__((weak))
+void kova_obs_runtime_write_at(uint64_t now, uintptr_t record, uintptr_t id, uintptr_t ext) {
+    (void)now; (void)record; (void)id; (void)ext;
+}
+#else
 extern bool kova_obs_active(void);
 extern bool kova_obs_legacy(void);
+extern bool kova_obs_is_elevated(void);
 extern void kova_obs_runtime_write_at(uint64_t, uintptr_t, uintptr_t, uintptr_t);
-#if !defined(_WIN32)
-#pragma weak kova_obs_runtime_write_at
 #endif
 
 static void obs_write(uint64_t now, kova_obs_record_t record, const obs_identity_v3_t* id,
                       const obs_extension_v3_t* ext) {
-#if !defined(_WIN32)
-    if (!kova_obs_runtime_write_at) return; // bootstrap without Kova runtime
-#endif
     kova_obs_runtime_write_at(now, (uintptr_t)&record, (uintptr_t)id, (uintptr_t)ext);
 }
 
@@ -60,7 +65,6 @@ void obs_wait_event(uint16_t kind, const keel_task_envelope_64b_t* target,
 
 static _Thread_local obs_poll_frame_t* polling;
 static _Thread_local uint64_t poll_sequence, omitted;
-extern bool kova_obs_is_elevated(void);
 uint64_t obs_poll_omitted(void) { return omitted; }
 
 void obs_poll_enter(obs_poll_frame_t* f, uint64_t started, uint32_t site) {

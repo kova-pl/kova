@@ -957,27 +957,28 @@ struct HocReplayEvent {
 }
 
 fn hoc_replay_strip_json_ws(s: String) -> String {
-    let mut out = ""
     let n = str_len(s)
+    let b = DomainBytes.owned_with_capacity(n) catch { return s }
+    defer b.drop()
     let mut in_str = false
     let mut escaped = false
     let mut i: i64 = 0
     while i < n {
         let ch = str_at(s, i)
         if in_str {
-            out = out + str_slice(s, i, i + 1)
+            let _ = b.push_byte(builtin.lossy_to[u8](ch))
             if escaped { escaped = false }
             else if ch == 92 { escaped = true }
             else if ch == 34 { in_str = false }
         } else if ch == 34 {
             in_str = true
-            out = out + "\""
+            let _ = b.push_byte(34)
         } else if ch != 32 && ch != 9 && ch != 10 && ch != 13 {
-            out = out + str_slice(s, i, i + 1)
+            let _ = b.push_byte(builtin.lossy_to[u8](ch))
         }
         i += 1
     }
-    return out
+    return b.to_str_raw() catch { return s }
 }
 
 fn hoc_replay_json_quote_str(s: String) -> String {
@@ -994,19 +995,25 @@ fn hoc_replay_json_quote_str(s: String) -> String {
 fn hoc_replay_canonical_without_digest(raw_text: String) -> Result[String, String] {
     let cursor = JsonCursor.create(raw_text)
     cursor.expect_object_start() catch { return Err("invalid capsule JSON: expected object") }
-    let mut out = "{"
+    let out = DomainBytes.owned_with_capacity(str_len(raw_text)) catch { return Err("out of memory canonicalizing capsule") }
+    defer out.drop()
+    let _ = out.push_byte(123)
     let mut first = true
     while true {
         let fk = cursor.next_object_field() catch { return Err("invalid capsule JSON field") }
         let Some(k) = fk else { break }
         let raw_val = cursor.read_raw_value() catch { return Err("invalid capsule JSON value") }
         if k == "content_digest" || k == "digest" || k == "sha256" || k == "content_sha256" { continue }
-        if !first { out = out + "," }
+        if !first { let _ = out.push_byte(44) }
         first = false
-        out = out + hoc_replay_json_quote_str(k) + ":" + hoc_replay_strip_json_ws(raw_val)
+        let _ = out.append_str(hoc_replay_json_quote_str(k))
+        let _ = out.push_byte(58)
+        let _ = out.append_str(hoc_replay_strip_json_ws(raw_val))
     }
     cursor.expect_eof() catch { return Err("trailing content in capsule JSON") }
-    return Ok(out + "}")
+    let _ = out.push_byte(125)
+    let res = out.to_str_raw() catch { return Err("cannot finalize canonical capsule") }
+    return Ok(res)
 }
 
 fn hoc_replay_hash_str(h_in: u64, s: String) -> u64 {

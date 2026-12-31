@@ -1,13 +1,48 @@
 package kova_stage1
 
 import obs_session_pool
+import obs_manifest_cache
+import obs_mtls
 import obs_audit
 import runtime_abi
 import rt.sys.mod.{HostOsKind}
 import std.json.{json_get_string, json_get_i64}
 import std.bytes.{Bytes}
 import std.mem.{ArenaMgr, ByteSize, __alloc_state, __free_state}
-import std.text.{byte_at, byte_len, contains}
+import std.text.{byte_at, byte_len, byte_slice, contains}
+
+fn obsd_audit_trusted(info: ObsdIdentity) -> bool {
+    return (info.mode & 0xf000) == 0x8000 && info.owner == unsafe { keel_rt_host_euid() } && (info.mode & 18) == 0
+}
+fn obsd_audit(path: String, record: String) -> bool {
+    if !obs_mtls_c_text(path) || !obs_mtls_c_text(record) || byte_at(record, byte_len(record) - 1) != 10 { return false }
+    for i in 0..byte_len(record) - 1 { if byte_at(record, i) == 10 { return false } }
+    return obsd_commit_batch(path, record) >= 0
+}
+fn obsd_commit_batch(path: String, batch: String) -> i64 {
+    if !obs_mtls_c_text(batch) { return -1 }
+    return obsd_with_audit(path, |parent: i32, fd: i32, current: AuditCurrent| -> i64 {
+        return obs_audit_commit(parent, fd, batch, current, obs_audit_sync)
+    })
+}
+type AuditCurrent = fn() -> bool
+fn obsd_with_audit(path: String, operation: fn(i32, i32, fn() -> bool) -> i64) -> i64 {
+    if !obs_mtls_c_text(path) { return -1 }
+    let mut slash = -1
+    for i in 0..byte_len(path) { if byte_at(path, i) == 47 { slash = i } }
+    let name = byte_slice(path, slash + 1, byte_len(path)); if name == "" || name == "." || name == ".." { return -1 }
+    // Pin the trusted parent and compare path and descriptor under the lock.
+    let Some(directory) = obsd_directory(host_path_dirname(path)) else { return -1 }; defer { unsafe { keel_rt_host_dir_close(directory.handle) } }
+    let parent = unsafe { keel_rt_host_dir_fd(directory.handle) }; let fd = unsafe { keel_rt_host_audit_open(parent, name) }
+    if fd < 0 { return -1 }; defer { let _closed = unsafe { keel_rt_host_close(fd) } }
+    let Some(info) = obsd_identity("", fd, false) else { return -1 }
+    if !obsd_audit_trusted(info) || !obsd_directory_current(directory) { return -1 }
+    let current: fn() -> bool = || -> bool {
+        let Some(leaf) = obsd_identity(path, -1, false) else { return false }
+        return obsd_same(info, leaf) && obsd_directory_current(directory)
+    }
+    return operation(parent, fd, current)
+}
 
 pub struct AuditItem {
     pub audit_seq: u64, pub request_id: u64, pub session: SessionToken,
