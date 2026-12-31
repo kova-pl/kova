@@ -4788,6 +4788,41 @@ fn qbuild_check_json(db: QueryDb, rep: DagExecReport, import_diags: DomainVec[Qb
     println(buf_as_str(out))
 }
 
+fn qbuild_rts_toolchain_id(db: QueryDb, graph: QbuildGraphInfo) -> String {
+    let mut sys_entries = DomainVec[String].new()
+    defer sys_entries.destroy()
+    for pid in graph.topo_order {
+        if !qbuild_is_sysroot_pkg(db, pid) { continue }
+        let idx = qdb_i64(pid)
+        let rec = db.pkgs.index_get(idx)
+        let entry = buf_new()
+        buf_push_str(entry, rec.pkg_name + "|files:")
+        for fid in rec.file_ids {
+            let f = db.files.index_get(qdb_i64(fid))
+            buf_push_str(entry, f.path + "=" + fmt_u64(f.content_hash) + ",")
+        }
+        let ex = db.pkg_exports.index_get(idx)
+        if ex.has_exports {
+            buf_push_str(entry, "|exp:" + fmt_u64(ex.exports.exports_digest))
+        }
+        let art = db.pkg_artifacts.index_get(idx)
+        if art.has_artifact {
+            buf_push_str(entry, "|bpir:" + fmt_u64(art.cbpir_digest))
+        }
+        let text = copy_string(buf_as_str(entry))
+        unsafe { keel_buf_free(entry) }
+        sys_entries.push(text)
+    }
+    scan_sort_str_vec(sys_entries)
+    let out = buf_new()
+    defer { unsafe { keel_buf_free(out) } }
+    buf_push_str(out, "kova-zero-kir-hir")
+    for e in sys_entries {
+        buf_push_str(out, "|sys:" + e)
+    }
+    return "kova-zero-kir-hir|" + blake3_hex(buf_as_str(out))
+}
+
 fn qbuild_rts_workspace_fingerprint(db: QueryDb, graph: QbuildGraphInfo) -> String {
     // Hash the workspace once so each node consumes a fixed-size dependency.
     let out = buf_new()
@@ -4922,7 +4957,7 @@ fn qbuild_rts_cli_plan(
         nodes.as_slice(),
         cas,
         io_digests.as_slice(),
-        hash_toolchain_id("kova-zero-kir-hir"),
+        hash_toolchain_id(qbuild_rts_toolchain_id(db, graph)),
         outcomes.as_slice(),
         counters.change_groups_verified,
         counters.cumulative_verified_skips,
