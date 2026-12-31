@@ -326,6 +326,32 @@ fn records(s: String, p: Profile, start: i64) -> Result[void, String] {
     return Ok(void)
 }
 
+fn channel_flags(source: i64) -> i64 {
+    if source == 5 { return 5 } // recovered exact
+    if source == 1 { return 1 }
+    return 2
+}
+
+fn evidence_flags(p: Profile) -> i64 {
+    let mut flags = p.flags & 48 // incomplete attribution and overflow
+    if p.runs.len() > 1 { flags = flags | 8 }
+    for i in 0..p.runs.len() { flags = flags | channel_flags(p.runs.index_get(i).source) }
+    for i in 0..p.slow.len() { flags = flags | channel_flags(p.slow.index_get(i).source) }
+    for i in 0..p.sites.len() {
+        let r = p.sites.index_get(i)
+        flags = flags | channel_flags(r.source)
+        if r.kind == 4 {
+            // Evictions and intermediate reductions are producer facts.
+            // Unresolved addresses alone can also contribute to other.
+            if p.runs.len() > 1 || le(r.payload, 8, 8) != 0 { flags = flags | (p.flags & 64) }
+            if p.runs.len() > 1 && le(r.payload, 16, 1) == 4 && le(r.payload, 8, 8) != 0 {
+                flags = flags | 64
+            }
+        }
+    }
+    return flags
+}
+
 pub fn kpgo_decode_v2(s: String, expected: Option[Target]) -> Result[Profile, String] {
     if s.len() < KPGO_HEADER || s.len() > KPGO_MAX || part(s, 0, 4) != "KPGO" ||
         small(s, 4, 2) != 2 || small(s, 6, 2) != KPGO_HEADER || small(s, 8, 4) >= 128 ||
@@ -354,6 +380,10 @@ pub fn kpgo_decode_v2(s: String, expected: Option[Target]) -> Result[Profile, St
     p.flags = small(s, 8, 4)
     p.dropped = le(s, 144, 8)
     records(s, p, start) catch err { p.destroy(); return Err(err) }
+    if p.flags != evidence_flags(p) {
+        p.destroy()
+        return Err("kpgo: inconsistent evidence flags")
+    }
     return Ok(p)
 }
 
@@ -393,7 +423,7 @@ pub fn kpgo_encode_v2(p: Profile) -> Result[String, String] {
     defer f.drop()
     put(f, 2, 2)
     put(f, KPGO_HEADER, 2)
-    put(f, p.flags, 4)
+    put(f, evidence_flags(p), 4)
     put(f, 2, 2)
     put(f, 1, 1)
     put(f, t.pointer_bytes, 1)

@@ -21,7 +21,7 @@ def read(data):
 
     magic, v, h, flags, anchor, endian, width, size = take("4sHHIHBBQ")
     if (magic, v, h, flags, anchor, endian, width, size) != (
-        b"KPGO", 2, 160, 72, 2, 1, 8, len(data)
+        b"KPGO", 2, 160, 0x01 | 0x08 | 0x40, 2, 1, 8, len(data)
     ):
         raise ValueError("header")
     if take("IIIIHHI") != (1, 6, 5, 1, 7, 2, 1):
@@ -52,8 +52,9 @@ def read(data):
             targets = [take("32sQ") for _ in range(n)]
             if n > 4 or targets != sorted(targets, key=lambda r: (-r[1], r[0])):
                 raise ValueError("ICP ordering")
-            counts = [total, other, *(x[1] for x in targets)]
-            if sum(counts[1:]) != total:
+            row["targets"] = [dict(sym_hash=name.hex(), calls=calls) for name, calls in targets]
+            counts = [total, other]
+            if other + sum(calls for _, calls in targets) != total:
                 raise ValueError("ICP conservation")
         elif kind == 6:
             counts = take("3Q")
@@ -69,7 +70,7 @@ def read(data):
     if take("BBHIII12Q") != (0, 1, 0, 0xffffffff, 0xffffffff, 0, *([0] * 12)) or pos != len(data):
         raise ValueError("unknown measurements")
     return dict(schema="kova.kpgo-plan.fixture.v2", package=pkg.decode(),
-                symbol=symbol.decode(), source=1, sites=sites)
+                symbol=symbol.decode(), source=1, flags=flags, sites=sites)
 
 
 class Bridge(unittest.TestCase):
