@@ -461,6 +461,16 @@ def _collect_runtime_sources(repo_root: Path, abi: str) -> list[tuple[Path, list
         "runtime/native/rt_sched_compensate.c",
     ]
 
+    # Match the optional RT053 providers in KovaRuntimeTargets.cmake.
+    for provider in (
+        "run_budget", "resource", "resource_ledger", "task_sidecar", "reclaim",
+        "sched_credit", "sched_fair", "completion_inbox", "completion",
+        "completion_pool", "sched_precise", "latency",
+    ):
+        rel = f"runtime/native/rt_{provider}.c"
+        if (repo_root / rel).is_file():
+            sys_files.append(rel)
+
     provider_defs: list[str] = []
     for provider in ("mail", "idle", "tpc", "policy", "sysmon"):
         rel = f"runtime/native/rt_sched_{provider}.c"

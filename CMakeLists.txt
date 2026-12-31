@@ -1,6 +1,9 @@
 cmake_minimum_required(VERSION 3.20)
 project(kova VERSION 0.5.0 LANGUAGES NONE)
 
+option(KOVA_RT053_TESTS "Build runtime 0.5.3 verification targets" OFF)
+option(KOVA_RT053_TEST_HOOKS "Enable deterministic runtime test hooks" OFF)
+
 # The project implementation is organized into focused CMake modules.
 include(cmake/KovaProject.cmake)
 
@@ -28,12 +31,6 @@ if(TARGET kova AND NOT _keel_compiler_only AND NOT CMAKE_CROSSCOMPILING)
     install(TARGETS kova_train ARCHIVE DESTINATION lib)
 endif()
 
-if(TARGET kova_rt_sys_objects)
-    target_sources(kova_rt_sys_objects PRIVATE runtime/native/rt_execution_facts.c)
-endif()
-if(TARGET kova_rt_shared)
-    target_sources(kova_rt_shared PRIVATE runtime/native/rt_execution_facts.c)
-endif()
 if(TARGET test_vtn_abi)
     function(kova_execution_test name)
         add_executable(g11_1b_${name} tests/g11/1b/${name}.c)
@@ -51,6 +48,11 @@ if(TARGET kova_rt_core AND _keel_runtime_compiler AND NOT _keel_compiler_only)
     set(_facts_object "${CMAKE_CURRENT_BINARY_DIR}/metered_stackless${CMAKE_C_OUTPUT_EXTENSION}")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS runtime/coro/stackless.kova)
     file(READ runtime/coro/stackless.kova _facts_source)
+    string(REGEX MATCHALL "const METERED: bool = false" _facts_matches "${_facts_source}")
+    list(LENGTH _facts_matches _facts_count)
+    if(NOT _facts_count EQUAL 1 OR NOT _facts_source MATCHES "(^|\n)const METERED: bool = false(\r?\n|$)")
+        message(FATAL_ERROR "Expected exactly one default METERED declaration in stackless.kova")
+    endif()
     string(REPLACE "const METERED: bool = false" "const METERED: bool = true"
         _facts_source "${_facts_source}")
     file(GENERATE OUTPUT "${_facts_root}" CONTENT "${_facts_source}")
@@ -84,4 +86,12 @@ if(TARGET g11_1b_stackless)
     endforeach()
     target_compile_definitions(g11_1b_metered PRIVATE METERED)
     target_link_libraries(g11_1b_metered PRIVATE kova_rt_metered)
+endif()
+
+# Register after both stackless implementations and the preview CTest filter.
+if(KOVA_RT053_TESTS)
+    if(NOT TARGET kova_rt_metered OR NOT COMMAND kova_register_rt053_tests)
+        message(FATAL_ERROR "RT053 tests require the native runtime and both stackless objects")
+    endif()
+    kova_register_rt053_tests()
 endif()

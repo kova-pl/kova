@@ -32,7 +32,7 @@ function(kova_add_sanitizer_runtime)
     endif()
 
     # Recompile the real native C sources instead of reusing uninstrumented
-    # objects. This archive is only for the smoke executable: the compiler's
+    # objects. This archive is only for runtime tests: the compiler's
     # embedded linker and the separately built Wasm archives keep their runtime.
     add_library(kova_rt_sanitizer STATIC)
     foreach(objects IN ITEMS kova_rt_core_objects kova_rt_sys_objects)
@@ -45,6 +45,9 @@ function(kova_add_sanitizer_runtime)
         target_compile_options(kova_rt_sanitizer PRIVATE
             "$<TARGET_PROPERTY:${objects},COMPILE_OPTIONS>")
     endforeach()
+    if(_keel_rt_arch_object)
+        target_sources(kova_rt_sanitizer PRIVATE "${_keel_rt_arch_object}")
+    endif()
     if(_kova_blake3_asm_objects)
         target_sources(kova_rt_sanitizer PRIVATE ${_kova_blake3_asm_objects})
     endif()
@@ -57,15 +60,45 @@ function(kova_add_sanitizer_runtime)
         "-fsanitize=${KEEL_RUNTIME_SANITIZER}" -fno-omit-frame-pointer -g)
     target_compile_options(kova_rt_sanitizer PRIVATE -fno-sanitize-recover=all)
     target_link_options(kova_rt_sanitizer INTERFACE "-fsanitize=${KEEL_RUNTIME_SANITIZER}")
-    target_link_libraries(kova_rt_sanitizer PUBLIC ${_keel_rt_system_libraries})
+    target_link_libraries(kova_rt_sanitizer PUBLIC ${_keel_rt_system_libraries} kova_crypto_rt)
     if(COMMAND kova_attach_native_compress_sanitizer_target)
         kova_attach_native_compress_sanitizer_target(kova_rt_sanitizer kova_compress_rt_san
             SANITIZER_FLAGS "-fsanitize=${KEEL_RUNTIME_SANITIZER}" -fno-omit-frame-pointer -g -fno-sanitize-recover=all)
     endif()
 
+    if(KOVA_RT053_TESTS)
+        get_property(required GLOBAL PROPERTY KOVA_RT053_REQUIRED_PROVIDERS)
+        foreach(provider IN LISTS required)
+            if(NOT provider IN_LIST _rt053_providers)
+                message(FATAL_ERROR "Missing RT053 sanitizer provider: rt_${provider}.c")
+            endif()
+        endforeach()
+        get_property(tests GLOBAL PROPERTY KOVA_RT053_SANITIZER_TESTS)
+        set_tests_properties(${tests} PROPERTIES ENVIRONMENT "${sanitizer_environment}")
+        target_sources(kova_rt_sanitizer PRIVATE ${kova_obs_sources})
+
+        # Only the recompiled C objects receive -fsanitize. Report external
+        # inputs separately so this cannot certify mixed-language coverage.
+        set(coverage "mixed_language_coverage=incomplete\n")
+        string(APPEND coverage
+            "native:${KEEL_RUNTIME_SANITIZER} $<JOIN:$<TARGET_OBJECTS:kova_rt_sanitizer>,\nnative:${KEEL_RUNTIME_SANITIZER} >\n")
+        foreach(obj IN LISTS _kova_rt_objects _keel_flight_objects _facts_object)
+            string(APPEND coverage "generated:unverified ${obj}\n")
+        endforeach()
+        foreach(obj IN LISTS _keel_rt_arch_object _kova_blake3_asm_objects)
+            string(APPEND coverage "assembly:uninstrumented ${obj}\n")
+        endforeach()
+        file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/rt053-coverage-$<CONFIG>.txt"
+            CONTENT "${coverage}")
+    endif()
+
     add_executable(kova_runtime_sanitizer_smoke "${CMAKE_SOURCE_DIR}/tests/dwu/027/runtime_smoke.c")
     target_compile_definitions(kova_runtime_sanitizer_smoke PRIVATE ${expect_sanitizer})
-    target_link_libraries(kova_runtime_sanitizer_smoke PRIVATE kova_rt_sanitizer)
+    if(COMMAND kova_link_test_runtime_archive AND TARGET kova_rt_core)
+        kova_link_test_runtime_archive(kova_runtime_sanitizer_smoke kova_rt_sanitizer)
+    else()
+        target_link_libraries(kova_runtime_sanitizer_smoke PRIVATE kova_rt_sanitizer)
+    endif()
     add_test(NAME kova_runtime_sanitizer_smoke COMMAND kova_runtime_sanitizer_smoke)
     set_tests_properties(kova_runtime_sanitizer_smoke PROPERTIES
         LABELS "runtime;sanitizer;dwu-027"
