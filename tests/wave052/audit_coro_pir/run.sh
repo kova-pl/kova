@@ -80,11 +80,31 @@ for OPT in 0 2; do
         echo "PASS [coro_resume_trap_ir_O${OPT}]: all 5 checked-arithmetic trap paths present"
     fi
 
-    KOVA_DEBUG_BACKEND=llvm "$KOVA_BIN" build "$OPT_FLAG" "$DIR/bce_trap_prefix_probe.kova" -o "$TMP/bce_trap_O${OPT}"
-    expect_ok "bce_valid_idx_O${OPT}" "33" "$TMP/bce_trap_O${OPT}" 2
-    expect_trap "bce_trap_custom_oob_O${OPT}" "bounds" "$TMP/bce_trap_O${OPT}" 4
+    cc -c "$DIR/trap_stub.c" -o "$TMP/trap_stub.o"
+    ar rcs "$TMP/libtrap_stub.a" "$TMP/trap_stub.o"
+    KOVA_DEBUG_BACKEND=llvm "$KOVA_BIN" build "$OPT_FLAG" "$DIR/bce_trap_prefix_probe.kova" --link-lib="$TMP/libtrap_stub.a" -o "$TMP/bce_trap_O${OPT}"
+    expect_ok "bce_custom_valid_idx_O${OPT}" "33" "$TMP/bce_trap_O${OPT}" 0 2
+    expect_trap "bce_trap_custom_oob_O${OPT}" "bounds" "$TMP/bce_trap_O${OPT}" 0 4
+    expect_ok "bce_extern_valid_idx_O${OPT}" "33" "$TMP/bce_trap_O${OPT}" 1 2
+    expect_trap "bce_trap_extern_oob_O${OPT}" "bounds" "$TMP/bce_trap_O${OPT}" 1 4
 
     KOVA_DEBUG_BACKEND=llvm "$KOVA_BIN" build "$OPT_FLAG" "$DIR/private_large_agg_dps_test.kova" -o "$TMP/dps_big_O${OPT}"
     expect_ok "private_large_agg_dps_O${OPT}" "ok sx=1720 sy=3320" "$TMP/dps_big_O${OPT}"
+
+    if [[ "$OPT" -eq 0 ]]; then
+        KOVA_DEBUG_BACKEND=llvm "$KOVA_BIN" build -O0 --emit-llvm "$DIR/private_large_agg_dps_test.kova" -o "$TMP/dps_big.ll"
+        make_big_ir="$(awk '/^define .*@.*make_private_big\(/,/^}/' "$TMP/dps_big.ll")"
+        if [[ "$make_big_ir" != *"__dps.out"* ]]; then
+            echo "FAIL [private_large_agg_direct_dps_ir]: make_private_big missing __dps.out in LLVM IR" >&2
+            echo "$make_big_ir" >&2
+            exit 1
+        fi
+        if [[ "$make_big_ir" == *"__large.sret"* ]]; then
+            echo "FAIL [private_large_agg_direct_dps_ir]: make_private_big fell back to __large.sret" >&2
+            echo "$make_big_ir" >&2
+            exit 1
+        fi
+        echo "PASS [private_large_agg_direct_dps_ir]: make_private_big uses direct __dps.out (no __large.sret)"
+    fi
 done
 echo "ALL audit_coro_pir checks PASSED"

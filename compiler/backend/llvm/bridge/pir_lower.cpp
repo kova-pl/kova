@@ -637,13 +637,15 @@ bool PirLowerer::predeclare_functions(std::string& err) {
         const bool compact_res = local_abi && types_.is_compact_result_eligible(i, err);
         if (!err.empty()) return false;
         // Separate external PACKAGE_ABI from private internal >64B DPS sret optimization.
-        // Private defined functions with no external visibility, exports, or address taken
-        // agree across every shard and match Direct Native's >64B ptr/sret convention directly,
-        // avoiding post-hoc rewrite_large_aggregates copies and reloads.
+        // hir_to_cbpir sets WEAK_ODR on ordinary private package-local functions; exclude
+        // only coalesced mono specs, pub/exported/imported/runtime/alwaysinline/pinned/
+        // multiversion/sl/addr-taken functions so private >64B returns emit direct
+        // __dps.out lowering cleanly across every shard and match Direct Native sret ABI.
         const bool is_private_internal = f.pod_index != CBPIR_NONE && !is_addr_taken(i) &&
             !is_sl_entry && !uses_c_abi(f) && f.export_sym == CBPIR_NONE &&
+            !((f.flags & CBPIR_FN_WEAK_ODR) && is_mono_spec(i)) &&
             (f.flags & (CBPIR_FN_IS_PUB | CBPIR_FN_IMPORTED | CBPIR_FN_RUNTIME |
-                        CBPIR_FN_ALWAYSINLINE | CBPIR_FN_WEAK_ODR | CBPIR_FN_PINNED |
+                        CBPIR_FN_ALWAYSINLINE | CBPIR_FN_PINNED |
                         CBPIR_FN_MULTIVERSION)) == 0u;
         const bool large_result = (!(f.flags & CBPIR_FN_PACKAGE_ABI) || is_private_internal) &&
             !is_addr_taken(i) && !uses_c_abi(f) && !compact_res && f.export_sym == CBPIR_NONE &&
