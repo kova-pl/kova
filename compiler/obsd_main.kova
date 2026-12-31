@@ -2,6 +2,7 @@ package kova_stage1
 
 import obs_client
 import obs_session_pool
+import obs_manifest_cache
 import obs_protocol.{ObsStubFrameHeader}
 import obs_audit
 import obs_agent_stream
@@ -157,7 +158,14 @@ fn obsd_discover(directory: ObsdDirectory, limit: i64) -> Result[ObsServerDiscov
     return obs_server_discover(next, eligible, limit)
 }
 fn obsd_exchange(directory: ObsdDirectory, name: String, header: ObsStubFrameHeader, payload: []u8, deadline: u64) -> Option[ObsFrame] {
+    let Some(key) = obsd_socket_key(directory, name) else { return None }
+    return obsd_exchange_pinned(directory, name, header, payload, deadline, key)
+}
+fn obsd_exchange_pinned(directory: ObsdDirectory, name: String, header: ObsStubFrameHeader, payload: []u8, deadline: u64, key: TargetGeneration) -> Option[ObsFrame] {
     let Some(move identity_owner) = obsd_socket_identity(directory, name) else { return None }
+    if obs_read_le(identity_owner.as_slice(), 0, 8) != key.socket_device ||
+        obs_read_le(identity_owner.as_slice(), 8, 8) != key.socket_inode ||
+        obs_read_le(identity_owner.as_slice(), 16, 8) != builtin.to[u64](key.owner) { return None }
     let mut identity = move identity_owner
     let Some(move wire_owner) = obs_encode_payload(header, payload) else { return None }
     let mut wire = move wire_owner
@@ -169,6 +177,8 @@ fn obsd_exchange(directory: ObsdDirectory, name: String, header: ObsStubFrameHea
     let Some(move reply_owner) = obs_uds_exchange(unsafe { keel_rt_host_dir_fd(directory.handle) }, name, mut identity, mut wire, timeout) else { return None }
     let mut reply = move reply_owner
     if !obsd_directory_current(directory) || builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) >= deadline { return None }
+    let Some(current) = obsd_socket_key(directory, name) else { return None }
+    if !obsd_same_socket(key, current) { return None }
     return obs_decode_frame(mut reply)
 }
 fn obsd_audit_trusted(info: ObsdIdentity) -> bool {
@@ -219,50 +229,66 @@ fn obsd_route_once(move config: ObsServerConfig, peer: String, mut request: ObsF
     defer obs_server_destroy(move server)
     return Ok(kova_obs_server_route(mut server, peer, mut request, maximum))
 }
-fn obsd_dispatch(directory: ObsdDirectory, options: ObsdOptions, peer: String, mut request: ObsFrame, deadline: u64, targets: ObsdTargets) -> Option[ObsFrame] {
+fn obsd_dispatch(directory: ObsdDirectory, options: ObsdOptions, peer: String, mut request: ObsFrame, deadline: u64, targets: ObsdTargets, manifests: ObsdDiscovery) -> Option[ObsFrame] {
     let Some(permission) = obsd_authorize(peer) else { return None }
     let id = ObsRequestId { opcode: request.opcode, request_id: request.request_id }
-    let exchange: fn(String, ObsFrame) -> Option[ObsFrame] = |name: String, frame: ObsFrame| -> Option[ObsFrame] {
-        let exchange_deadline = builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) + 1000000000
-        let until = if exchange_deadline < deadline { exchange_deadline } else { deadline }
-        let header = ObsStubFrameHeader { opcode: frame.opcode, flags: frame.flags, request_id: frame.request_id, status: frame.status }
-        return obsd_exchange(directory, name, header, frame.payload.as_slice(), until)
-    }
     let audit: fn(String) -> bool = |record: String| -> bool { return obsd_audit(options.audit_log, record) }
-    let mut config = ObsServerConfig { targets: Vec[ObsServerTarget].new(), authorize: obsd_authorize, exchange: exchange, audit: audit }
     let finish: fn(i64) -> Option[ObsFrame] = |status: i64| -> Option[ObsFrame] {
         let _logged = audit(obs_server_audit_record(peer, "", id, obs_status_name(status)))
         return obs_server_reply(id, status)
     }
     if !obs_server_allowed(permission, request.opcode) { return finish(OBS_DENIED) }
     if request.flags == OBS_SERVER_CLUSTER_OVERVIEW {
+        if request.opcode != 2 || request.status != OBS_OK || request.payload.len() != 8 { return finish(OBS_BAD_REQUEST) }
+        let bound = obsd_now() + 200000000
+        let until = if bound < deadline { bound } else { deadline }
         targets.monitor.lock()
         let found = obsd_discover(directory, options.max_instances)
         targets.monitor.unlock()
         let mut discovery = move found catch { return finish(OBS_UNAVAILABLE) }; defer discovery.names.drop()
-        return obs_server_catalog(mut config, mut discovery, peer, mut request, options.max_tokens, deadline)
+        for name in discovery.names.as_slice() {
+            if let Some(key) = obsd_socket_key(directory, name) {
+                let _ = manifests.start(name, key, id.request_id, until, false)
+            }
+        }
+        // Consume completed tickets even when an earlier target timed out.
+        let catalog: fn(String, ObsFrame) -> Option[ObsFrame] = |name: String, frame: ObsFrame| -> Option[ObsFrame] {
+            let Some(key) = obsd_socket_key(directory, name) else { return None }
+            let Some(ticket) = manifests.start(name, key, frame.request_id, until, false) else { return None }
+            let Some(item) = manifests.finish(ticket, until) else { return None }
+            return obsd_public_manifest(item, frame.request_id)
+        }
+        let mut config = ObsServerConfig { targets: Vec[ObsServerTarget].new(), authorize: obsd_authorize, exchange: catalog, audit: audit }
+        return obs_server_catalog(mut config, mut discovery, peer, mut request, options.max_tokens, 0)
     }
     if request.flags != OBS_SERVER_INSTANCE_ROUTE || request.payload.len() < 2 { return finish(OBS_BAD_REQUEST) }
     let size = builtin.lossy_to[i64](obs_read_le(request.payload.as_slice(), 0, 1)); if size < 1 || request.payload.len() < 1 + size { return finish(OBS_BAD_REQUEST) }
     let bytes = request.payload.slice_copy(1, 1 + size) catch { return None }; defer bytes.drop()
     let name = bytes.to_str() catch { return finish(OBS_BAD_REQUEST) }
     if !obs_server_instance(name) { return finish(OBS_BAD_REQUEST) }
-    let Some(move socket) = obsd_socket_identity(directory, name) else { return finish(OBS_UNAVAILABLE) }
-    let permit = targets.acquire(obs_read_le(socket.as_slice(), 0, 8), obs_read_le(socket.as_slice(), 8, 8), request.opcode, deadline)
+    let Some(key) = obsd_socket_key(directory, name) else { return finish(OBS_UNAVAILABLE) }
+    let permit = targets.acquire(key.socket_device, key.socket_inode, request.opcode, deadline)
     if permit == -2 { return finish(OBS_UNAVAILABLE) }
     defer targets.release(permit)
-    let mut empty = Bytes.try_with_capacity(0) catch { return None }
-    let mut manifest_req = ObsFrame { opcode: 1, flags: 0, request_id: request.request_id, status: OBS_OK, payload: move empty }
-    let Some(move manifest) = kova_obs_server_dispatch(name, mut manifest_req, options.max_tokens, exchange) else { return finish(OBS_UNAVAILABLE) }; defer manifest.payload.drop()
-    if manifest.opcode != 1 || manifest.request_id != request.request_id || manifest.status != OBS_OK || manifest.flags != 0 || manifest.payload.len() != 256 { return finish(OBS_UNAVAILABLE) }
-    let build = manifest.payload.slice_copy(0, 32) catch { return None }; config.targets.push(ObsServerTarget { instance: name, build_id: move build })
+    let Some(ticket) = manifests.start(name, key, id.request_id, deadline, id.opcode != 1) else { return finish(OBS_UNAVAILABLE) }
+    let Some(item) = manifests.finish(ticket, deadline) else { return finish(OBS_UNAVAILABLE) }
+    let exchange: fn(String, ObsFrame) -> Option[ObsFrame] = |target: String, frame: ObsFrame| -> Option[ObsFrame] {
+        if target != name { return None }
+        if frame.opcode == 1 { return obsd_public_manifest(item, frame.request_id) }
+        let header = ObsStubFrameHeader { opcode: frame.opcode, flags: frame.flags, request_id: frame.request_id, status: frame.status }
+        return obsd_exchange_pinned(directory, target, header, frame.payload.as_slice(), deadline, item.key)
+    }
+    let mut config = ObsServerConfig { targets: Vec[ObsServerTarget].new(), authorize: obsd_authorize, exchange: exchange, audit: audit }
+    let mut build = Bytes.try_with_capacity(32) catch { return None }
+    for i in 0..32 { build.push_byte(item.key.build_id[i]) catch { return None } }
+    config.targets.push(ObsServerTarget { instance: name, build_id: move build })
     return obsd_route_once(move config, peer, mut request, options.max_tokens) catch { return finish(OBS_UNAVAILABLE) }
 }
 fn obsd_accept_recoverable(error: ObsMtlsErr) -> bool {
     return error == ObsMtlsErr.Idle || error == ObsMtlsErr.AcceptRetry || error == ObsMtlsErr.Rejected || error == ObsMtlsErr.Identity
 }
 struct ObsdService {
-    sessions: ObsdSessions, directory: ObsdDirectory, options: ObsdOptions, targets: ObsdTargets, routes: ObsdRoutes,
+    sessions: ObsdSessions, directory: ObsdDirectory, options: ObsdOptions, targets: ObsdTargets, routes: ObsdRoutes, manifests: ObsdDiscovery,
 }
 extern "C" fn memcpy(dst: i64, src: i64, n: i64) -> i64
 fn obsd_budget(request: ObsFrame, expires: u64) -> RequestBudget {
@@ -330,21 +356,21 @@ fn obsd_request(context: i64, token: SessionToken, cancel: bool) {
         payload.set_len(job.length)
     }
     let mut request = ObsFrame { opcode: job.opcode, flags: job.flags, status: job.status, request_id: job.id, payload: move payload }
-    let Some(move owner) = obsd_dispatch(service.directory, service.options, session.peer_cn, mut request, until, service.targets) else { return }
+    let Some(move owner) = obsd_dispatch(service.directory, service.options, session.peer_cn, mut request, until, service.targets, service.manifests) else { return }
     let mut reply = move owner
     if reply.payload.len() > builtin.to[i64](job.budget.max_response_bytes) { return }
     obs_mtls_send(mut session, mut reply, until) catch { return }
 }
+extern "C" fn kova_tcp_step_accept(fd: i64) -> i64
 fn obsd_serve(listener: ObsMtlsListener, directory: ObsdDirectory, options: ObsdOptions, watcher: i64) -> i64 {
     let limits = obsd_pool_defaults()
-    let manager = unsafe { keel_vthread_isolated_create(1, 1) }
-    if manager == 0 { return 1 }
-    defer { unsafe { keel_vthread_destroy(manager) } }
     let context = __alloc_state(builtin.size_of[ObsdService]())
     if context == 0 { return 1 }
     defer __free_state(context)
     let sessions = obsd_sessions(builtin.to[i64](limits.sessions)); defer sessions.destroy()
     let targets = obsd_targets(); defer targets.destroy()
+    let manifests = obsd_discovery(directory, builtin.to[i64](limits.discovery_workers)); defer manifests.destroy()
+    if manifests.lane == 0 { return 1 }
     let routes = ObsdRoutes {
         interactive: obsd_lane(builtin.to[i64](limits.interactive_workers), 32, context, 8388608, obsd_request),
         capture: obsd_lane(builtin.to[i64](limits.capture_workers) - 1, 11, context, 8388608, obsd_request),
@@ -355,18 +381,28 @@ fn obsd_serve(listener: ObsMtlsListener, directory: ObsdDirectory, options: Obsd
     defer routes.destroy()
     if routes.interactive == 0 || routes.capture == 0 || routes.control == 0 || routes.bulk == 0 ||
         routes.requests == 0 || routes.payloads == 0 { return 1 }
-    unsafe { ptr_store[ObsdService](context, 0, ObsdService { sessions: sessions, directory: directory, options: options, routes: routes, targets: targets }) }
+    unsafe { ptr_store[ObsdService](context, 0, ObsdService { sessions: sessions, directory: directory, options: options, routes: routes, targets: targets, manifests: manifests }) }
     let handshakes = obsd_lane(builtin.to[i64](limits.handshakes), sessions.count, context, limits.session_bytes, obsd_handshake)
     if handshakes == 0 { return 1 }
     defer obsd_lane_join(handshakes, -1)
+    // Drain a burst without a reactor scope or a signal wait per connection.
+    // The nonblocking step never occupies a handshake worker.
+    let mut burst = 0
     while true {
-        if obsd_shutdown_poll(watcher) > 0 { return 0 }
-        let deadline = obsd_now() + 50000000
-        let stream = obs_mtls_accept_on(manager, listener.fd, deadline)
+        if burst >= sessions.count {
+            if obsd_shutdown_poll(watcher) > 0 { return 0 }
+            burst = 0
+        }
+        let stream = unsafe { kova_tcp_step_accept(listener.fd) }
         if stream < 0 {
-            if stream == -2 || obsd_now() >= deadline { continue }
+            if stream == -2 || stream == -3 || obs_mtls_accept_retry(unsafe { keel_rt_host_socket_error() }) {
+                if obsd_shutdown_poll(watcher) > 0 { return 0 }
+                burst = 0
+                continue
+            }
             return if obsd_shutdown_poll(watcher) > 0 { 0 } else { 1 }
         }
+        burst += 1
         let Some(token) = sessions.claim(stream) else { unsafe { keel_tcp_close(stream) }; continue }
         if !obsd_submit(handshakes, token) { unsafe { keel_tcp_close(stream) }; sessions.release(token) }
     }

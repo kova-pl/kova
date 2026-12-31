@@ -263,10 +263,10 @@ pub fn obs_server_discover(next: fn() -> Result[Option[String], ObsMtlsErr], eli
     }
     return Ok(ObsServerDiscovery { names: move names, limited: limited, unavailable: unavailable })
 }
-fn obs_server_catalog_json(status: i64, discovered: i64, missing: String, mut rows: Vec[String]) -> String {
+fn obs_server_catalog_json(status: i64, discovered: i64, missing: String, details: String, mut rows: Vec[String]) -> String {
     let mut instances = ""
     for row in rows.as_slice() { if instances != "" { instances = instances + "," }; instances = instances + row }
-    let prefix = "{\"schema_version\":1,\"build_id\":null,\"status\":" + obs_agent_quote(obs_status_name(status)) +
+    let prefix = "{" + details + "\"schema_version\":1,\"build_id\":null,\"status\":" + obs_agent_quote(obs_status_name(status)) +
         f",\"coverage\":{{\"discovered\":{discovered},\"missing\":[" + missing +
         "]},\"budget\":{\"tokenizer_id\":\"byte_bounded\",\"bytes_used\":"
     let suffix = "},\"guardrails\":{},\"data\":{\"instances\":[" + instances + "]},\"cursor\":null}"
@@ -301,11 +301,12 @@ pub fn obs_server_catalog(mut config: ObsServerConfig, mut discovery: ObsServerD
     let cap = if max_tokens > OBS_MAX_PAYLOAD { OBS_MAX_PAYLOAD } else { max_tokens }
     let budget = if requested < builtin.lossy_to[u64](cap) { builtin.lossy_to[i64](requested) } else { cap }
     let mut rows = Vec[String].new(); defer rows.drop()
-    let denied = obs_server_catalog_json(OBS_DENIED, 0, "\"token_budget\"", mut rows)
+    let denied = obs_server_catalog_json(OBS_DENIED, 0, "\"token_budget\"", "", mut rows)
     // An empty successful catalog can fit even when the denial envelope cannot.
-    let minimum = obs_server_catalog_json(OBS_OK, discovery.names.len(), "", mut rows)
+    let minimum = obs_server_catalog_json(OBS_OK, discovery.names.len(), "", "", mut rows)
     if byte_len(minimum) > budget { return finish(OBS_DENIED, "") }
     let mut missing_target = false; let mut row_bytes = 0
+    let mut missing_rows = ""; let mut participating = 0
     for i in 0..discovery.names.len() {
         let name = discovery.names.as_slice()[i]
         let mut available = false; let mut build_id = "null"
@@ -320,7 +321,11 @@ pub fn obs_server_catalog(mut config: ObsServerConfig, mut discovery: ObsServerD
                 }
             }
         }
-        if !available { missing_target = true }
+        if !available {
+            missing_target = true
+            if missing_rows != "" { missing_rows = missing_rows + "," }
+            missing_rows = missing_rows + "{\"instance\":" + obs_agent_quote(name) + ",\"reason\":\"unavailable\"}"
+        } else { participating += 1 }
         let row = "{\"instance_id\":" + obs_agent_quote(name) + ",\"build_id\":" + build_id +
             ",\"status\":" + obs_agent_quote(if available { "ok" } else { "unavailable" }) +
             ",\"coverage\":{\"manifest\":" + (if available { "true" } else { "false" }) +
@@ -335,7 +340,12 @@ pub fn obs_server_catalog(mut config: ObsServerConfig, mut discovery: ObsServerD
         if missing_target { missing = obs_server_missing(missing, "manifest") }
         if rows.len() < discovery.names.len() { missing = obs_server_missing(missing, "token_budget") }
         let status = if discovery.unavailable && discovery.names.len() == 0 { OBS_UNAVAILABLE } else { if missing == "" { OBS_OK } else { OBS_PARTIAL } }
-        let json = obs_server_catalog_json(status, discovery.names.len(), missing, mut rows)
+        let mut details = ""
+        if missing_target && rows.len() == discovery.names.len() {
+            details = "\"schema\":\"kova.obs.catalog.v3\",\"expected\":" + f"{discovery.names.len()},\"participating\":{participating}," +
+                "\"missing\":[" + missing_rows + "],"
+        }
+        let json = obs_server_catalog_json(status, discovery.names.len(), missing, details, mut rows)
         if byte_len(json) <= budget { return finish(status, json) }
         if rows.len() == 0 { return finish(OBS_DENIED, if byte_len(denied) <= budget { denied } else { "" }) }
         let _last = rows.pop()
