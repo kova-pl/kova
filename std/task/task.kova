@@ -1034,20 +1034,20 @@ impl TaskManager for LimitMgr {
 
     pub fn join_all(self, deadline: Deadline) -> bool {
         let bound = scope_deadline_ns(deadline)
-        let limit = Deadline.at_ns(bound)
+        let limit = if bound == 0 { Deadline.none() } else { Deadline.at_ns(bound) }
         if self.scope == 0 { return self.inner.join(limit) }
         // Unpublished permits count as active but cannot be pumped.
         if !unsafe { kova_vscope_close(builtin.lossy_to[usize](self.scope)) } { return false }
         // A recursive yield can run an owner-only child inline and prevent
         // the parent from observing its deadline. A drained scope needs no drive.
-        if bound != 0 && !unsafe { kova_vthread_can_wait_bounded(self.inner.handle) } {
+        if limit.as_ns() != 0 && !unsafe { kova_vthread_can_wait_bounded(self.inner.handle) } {
             if !unsafe { keel_vthread_scope_poll(self.scope) } { return false }
         }
         while !unsafe { keel_vthread_scope_poll(self.scope) } {
-            if bound != 0 && monotonic_now_ns() >= bound { return false }
+            if limit.expired() { return false }
             let progress = self.inner.pump(1)
             if progress < 0 {
-                if bound == 0 { break }
+                if limit.as_ns() == 0 { break }
                 unsafe { keel_coro_yield() }
             } else if progress == 0 {
                 unsafe { keel_rt_host_sleep_ms(1) }
@@ -1057,7 +1057,7 @@ impl TaskManager for LimitMgr {
         if status == -3 { return false } // Unresolved permit needs its owner.
         // Scope exit can precede the final post-poll lease callback.
         while self.active_count() != 0 {
-            if bound != 0 && monotonic_now_ns() >= bound { return false }
+            if limit.expired() { return false }
             unsafe { keel_coro_yield() }
         }
         return status == 0

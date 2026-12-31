@@ -53,6 +53,49 @@ impl RateLimiter {
     }
 }
 
+enum GateDecision {
+    Admitted,
+    BreakerOpen,
+    RateLimited,
+}
+
+struct ComposedGate {
+    breaker: CircuitBreaker,
+    bucket: RateLimiter,
+}
+
+impl ComposedGate {
+    fn new(threshold: i64, cooldown_ms: i64, capacity: i64, refill_per_ms: i64, start_ms: i64) -> ComposedGate {
+        return ComposedGate {
+            breaker: CircuitBreaker.new(threshold, cooldown_ms),
+            bucket: RateLimiter.new(capacity, refill_per_ms, start_ms),
+        }
+    }
+
+    // Shared admission path: check breaker state BEFORE consuming any rate-limit token.
+    fn try_admit(mut self, now_ms: i64) -> GateDecision {
+        if !self.breaker.allow_request() {
+            return GateDecision.BreakerOpen
+        }
+        if !self.bucket.allow(now_ms) {
+            return GateDecision.RateLimited
+        }
+        return GateDecision.Admitted
+    }
+}
+
+fn is_admitted(d: GateDecision) -> bool {
+    return match d { GateDecision.Admitted => true, _ => false }
+}
+
+fn is_breaker_open(d: GateDecision) -> bool {
+    return match d { GateDecision.BreakerOpen => true, _ => false }
+}
+
+fn is_rate_limited(d: GateDecision) -> bool {
+    return match d { GateDecision.RateLimited => true, _ => false }
+}
+
 fn is_closed(s: CircuitState) -> bool {
     return match s { CircuitState.Closed => true, _ => false }
 }
@@ -248,35 +291,44 @@ fn test_mq_pull_concurrency_and_spawn_with_permit() {
 
 @test("KOV-2164: circuit-breaker + rate-limit composition, shutdown drain, and deadline alignment")
 fn test_breaker_ratelimit_shutdown_and_deadline_alignment() {
-    // 1. Compose CircuitBreaker with RateLimiter: tripped breaker rejects fast
-    //    without spending rate-limit tokens; recovery allows HalfOpen probe.
-    let mut breaker = CircuitBreaker.new(2, 0)
-    let mut bucket = RateLimiter.new(2, 1, 100)
+    // 1. Compose CircuitBreaker with RateLimiter via a shared admission path:
+    //    tripped breaker rejects fast WITHOUT spending rate-limit tokens;
+    //    recovery admits exactly one HalfOpen probe and rejects a second concurrent probe.
+    let mut gate = ComposedGate.new(2, 0, 3, 0, 100)
 
-    assert(is_closed(breaker.state))
-    // Two admitted requests spend the 2 tokens and fail, tripping the breaker.
-    assert(breaker.allow_request())
-    assert(bucket.allow(100))
-    breaker.record_failure()
-    assert(breaker.allow_request())
-    assert(bucket.allow(100))
-    breaker.record_failure()
-    assert(is_open(breaker.state))
+    assert(is_closed(gate.breaker.state))
+    assert(is_admitted(gate.try_admit(100)))
+    assert_eq(gate.bucket.tokens, 2)
+    gate.breaker.record_failure()
+    assert(is_admitted(gate.try_admit(100)))
+    assert_eq(gate.bucket.tokens, 1)
+    gate.breaker.record_failure()
+    assert(is_open(gate.breaker.state))
 
-    // Cooldown 0 allows HalfOpen probe and closes on success.
-    assert(!breaker.allow_request() || is_half_open(breaker.state))
-    breaker.record_success()
-    assert(is_closed(breaker.state))
+    // Cooldown 0: first probe MUST be admitted and enter HalfOpen (no false-positive reject).
+    assert(is_admitted(gate.try_admit(100)))
+    assert(is_half_open(gate.breaker.state))
+    assert_eq(gate.bucket.tokens, 0)
+    // Second concurrent probe while HalfOpen MUST be rejected as BreakerOpen.
+    assert(is_breaker_open(gate.try_admit(100)))
+    assert_eq(gate.bucket.tokens, 0)
+    // Probe succeeds -> breaker returns to Closed; exhausted bucket then yields RateLimited.
+    gate.breaker.record_success()
+    assert(is_closed(gate.breaker.state))
+    assert(is_rate_limited(gate.try_admit(100)))
 
-    // With long cooldown, Open breaker rejects BEFORE touching rate limiter tokens.
-    let mut breaker2 = CircuitBreaker.new(1, 60_000)
-    let mut bucket2 = RateLimiter.new(1, 0, 1000)
-    assert(breaker2.allow_request())
-    breaker2.record_failure()
-    assert(is_open(breaker2.state))
-    assert(!breaker2.allow_request())
-    assert(bucket2.allow(1000))
-    assert(!bucket2.allow(1000))
+    // Long cooldown: Open breaker rejects via shared path WITHOUT consuming remaining tokens.
+    let mut gate2 = ComposedGate.new(1, 60_000, 2, 0, 1000)
+    assert(is_admitted(gate2.try_admit(1000)))
+    assert_eq(gate2.bucket.tokens, 1)
+    gate2.breaker.record_failure()
+    assert(is_open(gate2.breaker.state))
+    assert(is_breaker_open(gate2.try_admit(1000)))
+    assert_eq(gate2.bucket.tokens, 1)
+    assert(is_breaker_open(gate2.try_admit(1000)))
+    assert_eq(gate2.bucket.tokens, 1)
+    assert(gate2.bucket.allow(1000))
+    assert(!gate2.bucket.allow(1000))
 
     // 2. Shutdown drain rejects new admissions and drains every live permit exactly once.
     let mut adm = AdmissionMgr.new_with_adaptive(AdaptiveConfig {
@@ -301,32 +353,82 @@ fn test_breaker_ratelimit_shutdown_and_deadline_alignment() {
     assert_eq(handle.snapshot().inflight, 0)
     assert_eq(handle.snapshot().progress_seq, 2)
 
-    // 3. Inline nested TaskScope.new and LimitMgr.join_all clamp to enclosing scope deadline.
+    // 3a. Unscoped LimitMgr.join_all(Deadline.none()) preserves the zero sentinel
+    //     and waits for genuinely outstanding work instead of expiring immediately.
+    let u_mgr = TaskMgr.isolated(2, 4)
+    let u_lim = LimitMgr.new(u_mgr, 1)
+    let u_started = Completion.create()
+    let u_gate = Completion.create()
+    let u_done_box = __alloc_state(8)
+    defer {
+        u_started.destroy()
+        u_gate.destroy()
+        __free_state(u_done_box)
+    }
+    let u_done_addr = builtin.lossy_to[usize](u_done_box)
+    atomic_store_i64(u_done_addr, 0, .Relaxed)
+
+    assert(u_lim.spawn(move || {
+        u_started.complete()
+        assert(u_gate.wait_until(deadline_after_ms(3000)).is_ok())
+        atomic_store_i64(u_done_addr, 1, .Release)
+    }).is_ok())
+    assert(u_started.wait_until(deadline_after_ms(2000)).is_ok())
+
+    let releaser = TaskMgr.isolated(1, 2)
+    defer releaser.destroy()
+    assert(releaser.spawn(move || {
+        let wait_until = Deadline.after(Duration.from_ms(20))
+        while !wait_until.expired() {
+            unsafe { keel_coro_yield() }
+        }
+        u_gate.complete()
+    }).is_ok())
+
+    assert(u_lim.join_all(Deadline.none()))
+    assert_eq(atomic_load_i64(u_done_addr, .Acquire), 1)
+    assert_eq(u_lim.active(), 0)
+    assert(releaser.join(deadline_after_ms(2000)))
+    u_lim.destroy()
+
+    // 3b. Pre-existing scope with long deadline (10s) wrapped in LimitMgr BEFORE
+    //     entering an enclosing 80ms scope: join_all(long_dl) itself MUST clamp to
+    //     the outer 80ms deadline and report joined == false within < 3000ms.
     let mgr = TaskMgr.isolated(2, 4)
     defer mgr.destroy()
     let block_ch = Channel[i64].new(1)
     defer block_ch.destroy()
     let child_started = Completion.create()
     defer child_started.destroy()
+    let obs_box = __alloc_state(16)
+    defer __free_state(obs_box)
+    let join_res_addr = builtin.lossy_to[usize](obs_box)
+    let join_ms_addr = builtin.lossy_to[usize](obs_box + 8)
+    atomic_store_i64(join_res_addr, -1, .Relaxed)
+    atomic_store_i64(join_ms_addr, -1, .Relaxed)
 
-    let t0 = monotonic_now_ns()
     let short_dl = Deadline.after(Duration.from_ms(80))
     let long_dl = Deadline.after(Duration.from_secs(10))
 
-    let outer = scope[bool](mgr, short_dl, |_outer_scope| {
-        let nested = TaskScope.new(mgr, long_dl)
-        assert(nested.spawn(move || {
-            child_started.complete()
-            let _ = block_ch.recv()
-        }).is_ok())
-        assert(child_started.wait_until(deadline_after_ms(2000)).is_ok())
-        let lim = LimitMgr.from_scope(move nested, 2)
-        defer lim.destroy()
-        // join_all with 10s deadline MUST clamp to enclosing 80ms scope deadline!
+    let pre_scope = TaskScope.new(mgr, long_dl)
+    assert(pre_scope.spawn(move || {
+        child_started.complete()
+        let _ = block_ch.recv()
+    }).is_ok())
+    assert(child_started.wait_until(deadline_after_ms(2000)).is_ok())
+    let lim = LimitMgr.from_scope(move pre_scope, 2)
+
+    let _outer = scope[void](mgr, short_dl, |_outer_scope| {
+        let t0 = monotonic_now_ns()
         let joined = lim.join_all(long_dl)
-        return joined
+        let elapsed_ms = (monotonic_now_ns() - t0) / 1_000_000
+        atomic_store_i64(join_res_addr, if joined { 1 } else { 0 }, .Release)
+        atomic_store_i64(join_ms_addr, elapsed_ms, .Release)
     })
-    let elapsed_ms = (monotonic_now_ns() - t0) / 1_000_000
-    assert(match outer { Err(SpawnErr.TimedOut) => true, _ => false })
-    assert(elapsed_ms < 3000)
+    assert(block_ch.send(1).is_ok())
+    lim.destroy()
+
+    assert_eq(atomic_load_i64(join_res_addr, .Acquire), 0)
+    let join_elapsed_ms = atomic_load_i64(join_ms_addr, .Acquire)
+    assert(join_elapsed_ms >= 0 && join_elapsed_ms < 3000)
 }
