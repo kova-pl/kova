@@ -4527,6 +4527,14 @@ static int32_t sl_task_sleep_deadline_sync(keel_task_ctx_t* ctx, uint64_t deadli
             unbounded = false;
         }
     }
+    const keel_cancel_state_t* ambient = keel_task_ambient_cancel();
+    if (ambient && ambient->deadline_ns > 0) {
+        uint64_t adl = (uint64_t)ambient->deadline_ns;
+        if (unbounded || adl < deadline_ns) {
+            deadline_ns = adl;
+            unbounded = false;
+        }
+    }
     keel_cancel_state_t* cs = keel_task_io_cancel();
     if (cs) {
         sl_sync_sleep_waiter_t w;

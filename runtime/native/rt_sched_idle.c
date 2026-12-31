@@ -63,32 +63,38 @@ static inline uint64_t idle_search_cap(size_t workers) {
     return workers <= 1u ? 1u : (uint64_t)(workers / 2u);
 }
 
-static inline void idle_hier_set_sleep_locked(ready_sched_t* sched, size_t index) {
+static inline bool idle_hier_set_sleep_bit_locked(ready_sched_t* sched, size_t index) {
     size_t w = index >> 6;
     uint64_t bit = 1ULL << (index & 63u);
     uint64_t cur = atomic_load_explicit(&sched->idle_hier_words[w], memory_order_relaxed);
-    if (cur & bit) return;
+    if (cur & bit) return false;
     uint64_t next = cur | bit;
     atomic_store_explicit(&sched->idle_hier_words[w], next, memory_order_release);
     if (cur == 0ULL) {
         uint64_t sum = atomic_load_explicit(&sched->idle_hier_summary, memory_order_relaxed);
         atomic_store_explicit(&sched->idle_hier_summary, sum | (1ULL << w), memory_order_release);
     }
-    atomic_fetch_add_explicit(&sched->idle_state, KOVA_IDLE_SLEEP_ONE, memory_order_acq_rel);
+    return true;
 }
 
-static inline void idle_hier_clear_sleep_locked(ready_sched_t* sched, size_t index) {
+static inline bool idle_hier_clear_sleep_bit_locked(ready_sched_t* sched, size_t index) {
     size_t w = index >> 6;
     uint64_t bit = 1ULL << (index & 63u);
     uint64_t cur = atomic_load_explicit(&sched->idle_hier_words[w], memory_order_relaxed);
-    if (!(cur & bit)) return;
+    if (!(cur & bit)) return false;
     uint64_t next = cur & ~bit;
     atomic_store_explicit(&sched->idle_hier_words[w], next, memory_order_release);
     if (next == 0ULL) {
         uint64_t sum = atomic_load_explicit(&sched->idle_hier_summary, memory_order_relaxed);
         atomic_store_explicit(&sched->idle_hier_summary, sum & ~(1ULL << w), memory_order_release);
     }
-    atomic_fetch_sub_explicit(&sched->idle_state, KOVA_IDLE_SLEEP_ONE, memory_order_acq_rel);
+    return true;
+}
+
+static inline void idle_hier_clear_sleep_locked(ready_sched_t* sched, size_t index) {
+    if (idle_hier_clear_sleep_bit_locked(sched, index)) {
+        atomic_fetch_sub_explicit(&sched->idle_state, KOVA_IDLE_SLEEP_ONE, memory_order_acq_rel);
+    }
 }
 
 static inline bool idle_hier_find_from(const ready_sched_t* sched, size_t start, size_t* out_idx) {
@@ -293,13 +299,19 @@ uint32_t kova_sched_idle_prepare(ws_worker_t* worker) {
         idle->is_searching = false;
         idle->in_sleep_mask = true;
         if (idle_is_hier(sched)) {
-            idle_hier_set_sleep_locked(sched, worker->index);
-            if (dec_search) {
-                uint64_t prev = atomic_fetch_sub_explicit(&sched->idle_state, KOVA_IDLE_SEARCH_ONE,
-                                                          memory_order_acq_rel);
-                dropped_last = (KOVA_IDLE_SEARCHING(prev) == 1u);
+            bool added_sleep = idle_hier_set_sleep_bit_locked(sched, worker->index);
+            uint64_t cur = atomic_load_explicit(&sched->idle_state, memory_order_acquire);
+            for (;;) {
+                uint64_t next = cur;
+                if (added_sleep) next += KOVA_IDLE_SLEEP_ONE;
+                dropped_last = dec_search && (KOVA_IDLE_SEARCHING(cur) == 1u);
+                if (dec_search && KOVA_IDLE_SEARCHING(cur) > 0u) next -= KOVA_IDLE_SEARCH_ONE;
+                if (atomic_compare_exchange_weak_explicit(&sched->idle_state, &cur, next,
+                                                          memory_order_acq_rel, memory_order_acquire)) {
+                    idle->was_last_searcher = dropped_last;
+                    break;
+                }
             }
-            idle->was_last_searcher = dropped_last;
         } else {
             uint64_t bit = 1ULL << worker->index;
             uint64_t cur = atomic_load_explicit(&sched->idle_state, memory_order_acquire);
@@ -502,9 +514,12 @@ void kova_sched_idle_publish(ready_sched_t* sched, ws_worker_t* target, bool bro
             if (KOVA_IDLE_SEARCHING(s) > 0u || KOVA_IDLE_SLEEPING(s) == 0u) break;
             size_t idx = 0u;
             if (!idle_hier_find_from(sched, start, &idx)) break;
-            idle_hier_clear_sleep_locked(sched, idx);
-            atomic_fetch_add_explicit(&sched->idle_state, KOVA_IDLE_SEARCH_ONE,
-                                      memory_order_acq_rel);
+            uint64_t next = s - KOVA_IDLE_SLEEP_ONE + KOVA_IDLE_SEARCH_ONE;
+            if (!atomic_compare_exchange_strong_explicit(&sched->idle_state, &s, next,
+                                                         memory_order_acq_rel, memory_order_acquire)) {
+                continue;
+            }
+            (void)idle_hier_clear_sleep_bit_locked(sched, idx);
             bool need_wake = false;
             if (notify_reserve(sched->workers[idx].idle, KOVA_IDLE_REDIRECT, &need_wake)) {
                 if (need_wake) wake_target = &sched->workers[idx];

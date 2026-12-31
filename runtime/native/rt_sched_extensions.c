@@ -50,6 +50,7 @@ uint32_t kova_sched_idle_prepare(ws_worker_t* worker) {
 
 void kova_sched_idle_publish(ready_sched_t* sched, ws_worker_t* target, bool broadcast) {
     (void)target;
+    atomic_fetch_add_explicit(&sched->wakeup_gen, 1u, memory_order_release);
     kova_sched_park_publish(&sched->park, broadcast ? SIZE_MAX : 1);
 }
 
@@ -72,6 +73,11 @@ void kova_sched_idle_leave_search_for_work(ws_worker_t* worker) { (void)worker; 
 bool kova_sched_idle_take_was_last_searcher(ws_worker_t* worker) { (void)worker; return false; }
 uint64_t kova_sched_idle_state_load(const ready_sched_t* sched) { (void)sched; return 0u; }
 uint64_t kova_sched_idle_linear_scans(const ready_sched_t* sched) { (void)sched; return 0u; }
+bool kova_sched_idle_hier_is_sleeping(const ready_sched_t* sched, size_t index) {
+    (void)sched;
+    (void)index;
+    return false;
+}
 #endif
 
 #ifndef KOVA_SCHED_TPC

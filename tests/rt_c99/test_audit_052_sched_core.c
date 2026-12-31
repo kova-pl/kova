@@ -151,6 +151,16 @@ static void test_rs2_sync_sleep_inherited_cancel(void) {
     CHECK(keel_task_is_cancelled());
     CHECK(keel_task_sleep_ns((int64_t)(20 * NS_PER_MS)) == (int32_t)KEEL_IO_CANCELED);
 
+    /* Case 4b (R1 #4): Active passive ambient deadline wakes sleep_forever promptly! */
+    keel_cancel_state_t cs4b = {0};
+    cs4b.deadline_ns = (int64_t)(keel_monotonic_now_ns() + 15 * NS_PER_MS);
+    frame->cancel_state = &cs4b;
+    t0 = keel_monotonic_now_ns();
+    int32_t st4b = keel_task_sleep_forever();
+    uint64_t el4b = keel_monotonic_now_ns() - t0;
+    CHECK(st4b == (int32_t)KEEL_IO_CANCELED);
+    CHECK(el4b >= 10 * NS_PER_MS && el4b < 400 * NS_PER_MS);
+
     /* Case 5: Uncanceled sleep succeeds. */
     keel_cancel_state_t cs5 = {0};
     frame->cancel_state = &cs5;

@@ -336,7 +336,7 @@ static size_t tw_collect_slot_batch(kova_timer_wheel_t* tw, unsigned slot_idx, u
         kova_tw_entry_t* next = cur->next;
         uint32_t st = atomic_load_explicit(&cur->state, memory_order_acquire);
         if (st != KOVA_TW_STATE_ARMED) {
-            uint64_t wns = tw_entry_wake_ns(cur);
+            uint64_t wns = tw_min_u64(cur->deadline_ns, tw_entry_wake_ns(cur));
             if (tw_slot_unlink(tw, slot_idx, cur, wns)) *wheel_dirty = true;
             reclaim_batch[(*reclaim_n)++] = cur;
             ++tw->canceled_reclaimed;
@@ -344,7 +344,7 @@ static size_t tw_collect_slot_batch(kova_timer_wheel_t* tw, unsigned slot_idx, u
                 tw_flush_reclaim_batch(reclaim_batch, reclaim_n);
             }
         } else if (cur->deadline_ns <= now_ns) {
-            uint64_t wns = tw_entry_wake_ns(cur);
+            uint64_t wns = tw_min_u64(cur->deadline_ns, tw_entry_wake_ns(cur));
             if (tw_slot_unlink(tw, slot_idx, cur, wns)) *wheel_dirty = true;
             due_batch[(*due_n)++] = cur;
             if (*due_n == KOVA_TW_WAKE_BATCH_CAP) {
