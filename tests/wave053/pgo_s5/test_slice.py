@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -82,6 +83,20 @@ class Feedback(unittest.TestCase):
     def test_native_feedback(self):
         (self.work / "counters").write_bytes(self.native())
 
+        # Minimal Mach-O with two different dispatch owners at 256 and
+        # duplicate entries for one unambiguous symbol at 272.
+        image = bytearray(384)
+        struct.pack_into("<6I", image, 0, 0xfeedfacf, 0x100000c, 0, 2, 3, 200)
+        struct.pack_into("<II16s", image, 32, 0x19, 152, b"__TEXT")
+        struct.pack_into("<I", image, 96, 1)
+        struct.pack_into("<16s16sQQ", image, 104, b"__text", b"__TEXT", 256, 32)
+        struct.pack_into("<II16s", image, 184, 0x1b, 24, b"folded")
+        names = b"_work\0_work$sl_resume\0"
+        struct.pack_into("<6I", image, 208, 2, 24, 232, 4, 296, len(names))
+        image[296:296 + len(names)] = names
+        for i, name in enumerate((0, 6, 0, 0)):
+            struct.pack_into("<IBBHQ", image, 232 + i * 16, name, 14, 1, 0, 256 + i // 2 * 16)
+        (self.work / "folded").write_bytes(image)
         exe = self.work / "feedback"
         self.invoke(KOVA, "build", "--opt=0", HERE / "feedback.kova", "-o", exe)
         obs, summary, match, off, fallback, quality, stale, lost = map(json.loads, self.invoke(exe).splitlines())

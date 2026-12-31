@@ -580,11 +580,18 @@ pub fn kova_obs_extract_image(d: []u8, workspace_root: String) -> Result[KovaObs
     while i < rows.len() {
         let r = rows[i]
         i += 1
-        while i < rows.len() && rows[i].start == r.start { i += 1 }
+        // Repeated entries for one symbol (e.g. dynsym and symtab) are
+        // harmless. Distinct aliases cannot identify a unique owner. Keep
+        // the range with an empty name, which native readers never emit.
+        let mut ambiguous = false
+        while i < rows.len() && rows[i].start == r.start {
+            if rows[i].name != r.name { ambiguous = true }
+            i += 1
+        }
         let end = if i < rows.len() && rows[i].start < r.end { rows[i].start } else { r.end }
         if end <= r.start || end > 4294967295 { continue }
         let mut file_idx: u32 = 0
-        if r.source.file != "" {
+        if !ambiguous && r.source.file != "" {
             if !paths.contains(r.source.file) {
                 let _ = paths.insert(r.source.file, builtin.lossy_to[u32](doc.files.len()))
                 doc.files.push(kova_obs_sidecar_sanitize_path(r.source.file, workspace_root))
@@ -592,8 +599,8 @@ pub fn kova_obs_extract_image(d: []u8, workspace_root: String) -> Result[KovaObs
             file_idx = paths.index_get(r.source.file)
         }
         doc.rvas.push(KovaObsSymRva { rva_start: builtin.lossy_to[u32](r.start), rva_end: builtin.lossy_to[u32](end),
-            fn_idx: builtin.lossy_to[u32](doc.functions.len()), file_idx: file_idx, line: r.source.line })
-        doc.functions.push(kova_obs_sidecar_sanitize_path(r.name, workspace_root))
+            fn_idx: builtin.lossy_to[u32](doc.functions.len()), file_idx: file_idx, line: if ambiguous { 0 } else { r.source.line } })
+        doc.functions.push(if ambiguous { "" } else { kova_obs_sidecar_sanitize_path(r.name, workspace_root) })
     }
     return Ok(move doc)
 }
