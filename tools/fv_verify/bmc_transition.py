@@ -164,6 +164,15 @@ def lower(document, obligations=None):
     return bmc_model.validate(dict(model, actions=actions, source_map=spans)), inputs
 
 
+def format_int_literal(value, ty):
+    """Format a validated integer constant as a typed Kova literal expression."""
+    low, high = bounds(ty)
+    require(type(value) is int and low <= value <= high)
+    if ty.startswith("i") and value == low:
+        return f"(({low + 1} as {ty}) - (1 as {ty}))"
+    return f"({value} as {ty})"
+
+
 def contract_function(index, clause, types, rows):
     """Recheck the entire truth table through native HirContract and its WD VCs.
 
@@ -182,7 +191,7 @@ def contract_function(index, clause, types, rows):
         if op in ("input", "old"):
             return names[op, args[0]]
         if op == "const":
-            return str(args[1]).lower() if args[0] == "bool" else f"({args[1]} as {args[0]})"
+            return str(args[1]).lower() if args[0] == "bool" else format_int_literal(args[1], args[0])
         if op == "neg":
             return f"(-{render(args[0])})"
         left, right = map(render, args)
@@ -192,9 +201,9 @@ def contract_function(index, clause, types, rows):
 
     table = []
     for env, enabled, after in rows:
-        terms = [f"{name} == {env[key]}" for key, name in names.items()]
+        terms = [f"{name} == {format_int_literal(env[key], types[key])}" for key, name in names.items()]
         terms.append("enabled" if enabled else "!enabled")
-        terms.extend(f"v{i} == {after[k]}" for i, k in enumerate(fields))
+        terms.extend(f"v{i} == {format_int_literal(after[k], types['old', k])}" for i, k in enumerate(fields))
         table.append("(" + " && ".join(terms) + ")")
     checks = [f"enabled == {render(clause['requires'])}"]
     for i, k in enumerate(fields):

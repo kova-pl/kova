@@ -7,7 +7,7 @@ import time
 import unittest
 
 from tools.fv_verify.bmc_schedule import Schedule
-from tools.fv_verify.bmc_solver import solve, Failure
+from tools.fv_verify.bmc_solver import solve, Failure, parse_solver_version
 
 
 Z3 = shutil.which(os.environ.get("Z3_BIN") or "z3")
@@ -63,3 +63,19 @@ while read line; do [ "$line" = "(check-sat)" ] && break; done
                           lambda: reason == "cancelled" and time.monotonic() - start > .1)
                 with self.assertRaises(ProcessLookupError):
                     os.kill(int(pid.read_text(encoding="utf-8")), 0)
+
+    def test_parse_solver_version_decorated(self):
+        for raw, expected in (
+            ('(:version "4.13.4")\n', "4.13.4"),
+            ('(:version "4.13.4 - build hashcode 564c9e0b")\n', "4.13.4 - build hashcode 564c9e0b"),
+            ('(:version "5.4.1-rc1")\n', "5.4.1-rc1"),
+            ('(:version "5.5.0 - 64 bit")\r\n', "5.5.0 - 64 bit"),
+            ('(:version "4.13.4 (build 1234)")\n', "4.13.4 (build 1234)"),
+            ('(:version "4.13.4 - build: abc123")\n', "4.13.4 - build: abc123"),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(parse_solver_version(raw), expected)
+        for bad in ('(:version "")\n', '(:version "abc")\n', '(:version "4.13.4") extra\n'):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(Failure, "solver_error"):
+                    parse_solver_version(bad)

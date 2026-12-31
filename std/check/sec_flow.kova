@@ -35,10 +35,13 @@ pub struct sink {
 }
 
 @pure
-fn list_contains(items: Vec[String], needle: String) -> bool {
+fn safe_item_has_id(safe_items: Vec[ItemInfo], fn_id: i64) -> bool {
+    if fn_id < 0 {
+        return false
+    }
     let mut i: i64 = 0
-    while i < items.len() {
-        if items[i] == needle {
+    while i < safe_items.len() {
+        if safe_items[i].id == fn_id {
             return true
         }
         i += 1
@@ -47,15 +50,26 @@ fn list_contains(items: Vec[String], needle: String) -> bool {
 }
 
 @pure
-fn path_has_any(path: Vec[String], allowed: Vec[String]) -> bool {
+fn any_id_is_safe(ids: Vec[i64], safe_items: Vec[ItemInfo]) -> bool {
     let mut i: i64 = 0
-    while i < path.len() {
-        if list_contains(allowed, path[i]) {
+    while i < ids.len() {
+        if safe_item_has_id(safe_items, ids[i]) {
             return true
         }
         i += 1
     }
     return false
+}
+
+@pure
+fn is_flow_safe(flow_sink_id: i64, flow_caller_id: i64, flow_path_fn_ids: Vec[i64], safe_items: Vec[ItemInfo]) -> bool {
+    if safe_item_has_id(safe_items, flow_sink_id) {
+        return true
+    }
+    if safe_item_has_id(safe_items, flow_caller_id) {
+        return true
+    }
+    return any_id_is_safe(flow_path_fn_ids, safe_items)
 }
 
 @pure
@@ -90,11 +104,11 @@ fn is_secret_leak_sink(fn_name: String, pkg_name: String) -> bool {
 }
 
 @pure
-fn check_secret_flows_for(ctx: AnalysisCtx, attr: String, safe_fns: Vec[String]) -> void {
+fn check_secret_flows_for(ctx: AnalysisCtx, attr: String, safe_items: Vec[ItemInfo]) -> void {
     let flows = ctx.value_flows_to_calls(attr)
     let mut i: i64 = 0
     while i < flows.len() {
-        if !path_has_any(flows[i].path, safe_fns) && is_secret_leak_sink(flows[i].sink_fn_name, flows[i].sink_package) {
+        if !is_flow_safe(flows[i].sink_fn_id, flows[i].caller_fn_id, flows[i].path_fn_ids, safe_items) && is_secret_leak_sink(flows[i].sink_fn_name, flows[i].sink_package) {
             let mut notes = Vec[String].new()
             notes.push(format_chain(flows[i].path))
             notes.push("help: route @" + attr + " value through a @redacts or @declassifies function before calling `" + flows[i].sink_fn_name + "`")
@@ -142,35 +156,29 @@ fn find_sink_kind(ctx: AnalysisCtx, sink_items: Vec[ItemInfo], fn_id: i64, fn_na
 @pure
 @no_io
 pub fn check_sec_flow(ctx: AnalysisCtx) -> void {
-    let mut safe_secret_fns = Vec[String].new()
+    let mut safe_secret_items = Vec[ItemInfo].new()
     let redact_items = ctx.items_with_attr("redacts")
     let mut i: i64 = 0
     while i < redact_items.len() {
-        safe_secret_fns.push(redact_items[i].name)
+        safe_secret_items.push(redact_items[i])
         i += 1
     }
     let declass_items = ctx.items_with_attr("declassifies")
     i = 0
     while i < declass_items.len() {
-        safe_secret_fns.push(declass_items[i].name)
+        safe_secret_items.push(declass_items[i])
         i += 1
     }
 
-    check_secret_flows_for(ctx, "secret", safe_secret_fns)
-    check_secret_flows_for(ctx, "sensitive", safe_secret_fns)
+    check_secret_flows_for(ctx, "secret", safe_secret_items)
+    check_secret_flows_for(ctx, "sensitive", safe_secret_items)
 
-    let mut sanitizers = Vec[String].new()
     let san_items = ctx.items_with_attr("sanitizes")
-    i = 0
-    while i < san_items.len() {
-        sanitizers.push(san_items[i].name)
-        i += 1
-    }
     let sink_items = ctx.items_with_attr("sink")
     let untrusted_flows = ctx.value_flows_to_calls("untrusted")
     i = 0
     while i < untrusted_flows.len() {
-        if !path_has_any(untrusted_flows[i].path, sanitizers) {
+        if !is_flow_safe(untrusted_flows[i].sink_fn_id, untrusted_flows[i].caller_fn_id, untrusted_flows[i].path_fn_ids, san_items) {
             let skind = find_sink_kind(ctx, sink_items, untrusted_flows[i].sink_fn_id, untrusted_flows[i].sink_fn_name)
             if skind != "" {
                 let mut notes = Vec[String].new()
