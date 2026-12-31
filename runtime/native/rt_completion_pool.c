@@ -113,9 +113,7 @@ kova_io_completion_t *kova_completion_alloc(kova_completion_pool_t *p, uint64_t 
 void kova_completion_retire(kova_io_completion_t *c) {
     if (atomic_load_explicit(&c->refs, memory_order_acquire)) abort();
     kova_completion_detach(c);
-    if (atomic_load_explicit(&c->phase, memory_order_acquire) == KOVA_IO_REGISTERED)
-        publish_completion(c, c->slot_generation, c->wait_generation, KEEL_IO_CANCELED, 0,
-                           KOVA_COMPLETION_CANCEL);
+    if (atomic_load_explicit(&c->phase, memory_order_acquire) != KOVA_IO_RESULT_PUBLISHED) abort();
     atomic_store_explicit(&c->phase, KOVA_IO_RETIRED, memory_order_release);
     if (!(c->flags & POOLED)) return; /* caller-owned storage */
     completion_page_t *page = (void *)((char *)(c - c->pool_index) -

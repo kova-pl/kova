@@ -1,6 +1,7 @@
 #include "rt053_fixture.h"
 #include "kova/runtime/rt_io.h"
 #include "kova/runtime/rt_internal.h"
+#include "rt_stackless_internal.h"
 #include <stdlib.h>
 #include <stdio.h>
 #ifndef _WIN32
@@ -67,7 +68,41 @@ static void timeout_vs_transfer(void) {
 }
 #endif
 
+static bool valid_task(kova_io_completion_t *c, void *task) {
+    return c->slot_generation == 8 && kova_tc_gen(kova_sl_tc_load(task)) == c->wait_generation;
+}
+static void unbind(kova_io_completion_t *c, void *task) {
+    CHECK(task && !atomic_load(&c->task));
+}
+
+static void task_generation(void) {
+    void *task = kova_sl_task_alloc(offsetof(keel_sl_task_layout_t, bytes));
+    CHECK(task && kova_sl_tc_claim_scheduled(task));
+    kova_sl_tc_test_set_gen(task, UINT64_C(1) << 46);
+    bool canceled;
+    uint64_t gen = kova_sl_tc_begin_arm(task, &canceled);
+    CHECK(gen == (UINT64_C(1) << 46) + 1 && !canceled);
+    static const kova_completion_binding_t ops = {valid_task, unbind, NULL};
+    kova_io_completion_t old, current;
+    rt053_completion_init(&old, 1, 8, gen);
+    kova_completion_bind(&old, task, NULL, 7, &ops);
+    CHECK(kova_sl_tc_abort_arm(task, gen) == KOVA_TC_ABORT_OK);
+    uint64_t next = kova_sl_tc_begin_arm(task, &canceled);
+    CHECK(next > gen && !kova_completion_pin(&old));
+    CHECK(publish_completion(&old, 8, gen, 0, 1, KOVA_COMPLETION_TIMER) == KOVA_PUBLISH_STALE);
+    CHECK(kova_tc_phase(kova_sl_tc_load(task)) == KOVA_TC_ARMING);
+    completion_release(&old);
+    rt053_completion_init(&current, 1, 8, next);
+    kova_completion_bind(&current, task, NULL, 7, &ops);
+    CHECK(publish_completion(&current, 8, next, 0, 2, KOVA_COMPLETION_FD) == KOVA_PUBLISH_EARLY);
+    CHECK(kova_tc_phase(kova_sl_tc_load(task)) == KOVA_TC_EARLY_NOTIFIED);
+    CHECK(kova_sl_tc_abort_arm(task, next) == KOVA_TC_ABORT_OK);
+    completion_release(&current);
+    kova_sl_task_free(task);
+}
+
 int main(void) {
+    task_generation();
 #ifndef _WIN32
     timeout_vs_transfer();
 #endif

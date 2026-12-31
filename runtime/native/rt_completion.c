@@ -14,8 +14,17 @@ void completion_retain(kova_io_completion_t *c) {
 }
 
 void completion_release(kova_io_completion_t *c) {
-    uint32_t refs = atomic_fetch_sub_explicit(&c->refs, 1, memory_order_acq_rel);
-    if (!refs) abort();
+    uint32_t refs = atomic_load_explicit(&c->refs, memory_order_acquire);
+    do {
+        if (!refs) abort();
+        // The last owner settles abandonment while it still has a reference.
+        if (refs == 1 && atomic_load_explicit(&c->phase, memory_order_acquire) == KOVA_IO_REGISTERED) {
+            kova_completion_detach(c);
+            publish_completion(c, c->slot_generation, c->wait_generation, KEEL_IO_CANCELED, 0,
+                               KOVA_COMPLETION_CANCEL);
+        }
+    } while (!atomic_compare_exchange_weak_explicit(&c->refs, &refs, refs - 1,
+                memory_order_acq_rel, memory_order_acquire));
     if (refs == 1) kova_completion_retire(c);
 }
 
@@ -46,15 +55,25 @@ void kova_completion_unpin(kova_io_completion_t *c) {
 }
 
 /* Each pin is covered by the caller's producer reference. */
-void *kova_completion_pin(kova_io_completion_t *c) {
+static void *try_pin(kova_io_completion_t *c, kova_publish_result_t *failure) {
     uint32_t pins = atomic_load_explicit(&c->bindings, memory_order_acquire);
     do {
         if (pins >= KOVA_BIND_MASK) return NULL;
     } while (!atomic_compare_exchange_weak_explicit(&c->bindings, &pins, pins + 1,
                                                     memory_order_acq_rel, memory_order_acquire));
     void *task = (void *)atomic_load_explicit(&c->task, memory_order_acquire);
-    if (!task) kova_completion_unpin(c);
-    return task;
+    if (task) {
+        const kova_completion_binding_t *binding = (void *)c->registration;
+        if (binding->validate(c, task)) return task;
+        *failure = KOVA_PUBLISH_STALE;
+    }
+    kova_completion_unpin(c);
+    return NULL;
+}
+
+void *kova_completion_pin(kova_io_completion_t *c) {
+    kova_publish_result_t failure;
+    return try_pin(c, &failure);
 }
 
 bool kova_completion_read(kova_io_completion_t *c, int32_t *status, int64_t *result) {
@@ -79,20 +98,18 @@ kova_publish_result_t publish_completion(kova_io_completion_t *c, uint64_t slot,
     c->completed_ns = keel_monotonic_now_ns();
     atomic_store_explicit(&c->phase, KOVA_IO_RESULT_PUBLISHED, memory_order_release);
 
-    void *task = kova_completion_pin(c);
-    if (!task) return KOVA_PUBLISH_DETACHED;
+    kova_publish_result_t failure = KOVA_PUBLISH_DETACHED;
+    void *task = try_pin(c, &failure);
+    if (!task) return failure;
     const kova_completion_binding_t *binding = (void *)c->registration;
-    int32_t wake = KOVA_TC_WAKE_STALE;
-    if (binding->validate(c, task)) {
-        if (binding->deliver) {
-            bool delivered = binding->deliver(c, task);
-            kova_completion_unpin(c);
-            return delivered ? KOVA_PUBLISH_QUEUED : KOVA_PUBLISH_STALE;
-        }
-        wake = kova_sl_tc_wake_gen(task, wait);
-        if (wake == KOVA_TC_WAKE_PUBLISH)
-            kova_sl_ready_publish_atomic((void *)c->scheduler, task, true);
+    if (binding->deliver) {
+        bool delivered = binding->deliver(c, task);
+        kova_completion_unpin(c);
+        return delivered ? KOVA_PUBLISH_QUEUED : KOVA_PUBLISH_STALE;
     }
+    int32_t wake = kova_sl_tc_wake_gen(task, wait);
+    if (wake == KOVA_TC_WAKE_PUBLISH)
+        kova_sl_ready_publish_atomic((void *)c->scheduler, task, true);
     kova_completion_unpin(c);
     if (wake == KOVA_TC_WAKE_PUBLISH) return KOVA_PUBLISH_QUEUED;
     if (wake == KOVA_TC_WAKE_EARLY) return KOVA_PUBLISH_EARLY;

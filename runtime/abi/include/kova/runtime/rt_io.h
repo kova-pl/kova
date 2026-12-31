@@ -26,7 +26,9 @@ void kova_completion_detach(kova_io_completion_t *c);
 
 /* Install before exposing a producer. Ownership of the target and scheduler
  * leases transfers to the binding. validate checks slot, incarnation and
- * attachment. drop clears that attachment and releases both leases. */
+ * attachment. drop clears that attachment and releases both leases.
+ * Keep this table live through drop. Each successful pin needs an unpin
+ * before releasing the reference that covers it. */
 typedef struct {
     bool (*validate)(kova_io_completion_t *, void *);
     void (*drop)(kova_io_completion_t *, void *);
