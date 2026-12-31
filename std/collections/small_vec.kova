@@ -84,7 +84,11 @@ impl[T, const N: usize] SmallVec[T, N] {
     }
 
     pub fn try_push_observed(mut self, move value: T, observer: CollectionObserver) -> Result[void, CapacityRejected[T]] {
-        self.reserve_observed(self.len() + 1, observer) catch kind {
+        let target = checked_reserve_target(self.len(), 1, 9223372036854775807) catch kind {
+            observer.reject(CollectionResourceOp.CapacityRejected)
+            return Err(CapacityRejected[T] { kind: kind, value: move value })
+        }
+        self.reserve_observed(target, observer) catch kind {
             return Err(CapacityRejected[T] { kind: kind, value: move value })
         }
         return self.push_reserved(move value)
@@ -183,13 +187,27 @@ impl[T, const N: usize] SmallVec[T, N] {
 
     pub fn shrink_to_fit_observed(mut self, observer: CollectionObserver) -> void {
         if !self.spilled() || self.len() == self.capacity() { return }
-        let started = observer.begin()
-        if !self.shrink_to_inline() {
-            let mut compact = Vec[T].with_capacity(self.len())
-            while let Some(move item) = self.heap.pop() { compact.push(move item) }
-            compact.reverse()
-            self.heap = move compact
+        if self.len() <= self.inline_capacity() {
+            let started = observer.begin()
+            let _ = self.shrink_to_inline()
+            observer.complete(CollectionResourceOp.Compact, started)
+            return
         }
+        if !observer.permits_elements[T](self.len()) {
+            observer.reject(CollectionResourceOp.BudgetRejected)
+            return
+        }
+        let started = observer.begin()
+        let mut compact = Vec[T].new()
+        compact.try_reserve_total(self.len()) catch kind {
+            observer.reject(if kind == CollectionErrorKind.AllocationFailed {
+                CollectionResourceOp.AllocationRejected
+            } else { CollectionResourceOp.CapacityRejected })
+            return
+        }
+        while let Some(move item) = self.heap.pop() { compact.push(move item) }
+        compact.reverse()
+        self.heap = move compact
         observer.complete(CollectionResourceOp.Compact, started)
     }
 
