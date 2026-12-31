@@ -28,6 +28,7 @@ import stage1.hir_facts.borrow_views.{
 }
 import stage1.hir_facts.fact_contract.{FACT_UNK_INDIRECT_OR_DYN, FACT_UNK_RECURSIVE_OR_GENERIC, FACT_UNK_PRECONDITION}
 import stage1.storage.vec.{DomainVec}
+import stage1.storage.region.{ScopeArena}
 import stage1.storage.map.{DomainMap}
 import std.text.{contains, starts_with}
 
@@ -260,33 +261,6 @@ impl BorrowState {
                 bp_i += 1
             }
         }
-        let starts = DomainVec[i64].with_capacity(count + 1)
-        let names = DomainVec[SymId].new()
-        let owners = DomainVec[i64].new()
-        for li in 0..count {
-            starts.push(names.len())
-            let local = hir.locals.index_get(hir_i64(body.local_start) + li)
-            // A dyn type's def_id indexes traits, never the struct table.
-            let lrow = hir.pool.type_row(local.type_id)
-            if lrow.kind != HIR_TY_STRUCT && lrow.kind != HIR_TY_TUPLE { continue }
-            if !local.is_unique && hir_is_proven_copy_in_fn(hir, body.fn_id, local.type_id) { continue }
-            let did = lrow.def_id
-            if lrow.kind == HIR_TY_STRUCT && did != HIR_NONE && hir_i64(did) < hir.types.len() {
-                let td = hir.types.index_get(hir_i64(did))
-                for fi in 0..hir_i64(td.field_len) {
-                    names.push(hir.fields.index_get(hir_i64(td.field_start) + fi).name_sym)
-                    owners.push(li)
-                    states.push(if local.is_param { OWN_ALIVE } else { OWN_UNINIT })
-                }
-            } else if lrow.kind == HIR_TY_TUPLE {
-                for ti in 0..hir_i64(lrow.extra_len) {
-                    names.push(hir.pool.intern_sym(hir_fmt_u32(hir_u32(ti))))
-                    owners.push(li)
-                    states.push(if local.is_param { OWN_ALIVE } else { OWN_UNINIT })
-                }
-            }
-        }
-        starts.push(names.len())
         let edge_from = DomainVec[i64].with_capacity(64)
         let edge_to = DomainVec[i64].with_capacity(64)
         let events = DomainVec[HirLifetimeEvent].with_capacity(32)
@@ -305,7 +279,8 @@ impl BorrowState {
                 slots: states, callbacks: DomainVec[ClosureLink].with_capacity(8),
                 loans: DomainVec[LocalId].with_capacity(16),
             },
-            field_starts: starts, field_names: names, field_owners: owners,
+            field_starts: DomainVec[i64].with_capacity(count + 1),
+            field_names: DomainVec[SymId].new(), field_owners: DomainVec[i64].new(),
             decl_loop_depth: ldepths,
             active_locals: DomainVec[LocalId].with_capacity(16),
             active_defers: DomainVec[DeferredExit].with_capacity(4),
@@ -369,6 +344,40 @@ impl BorrowState {
             container_escape_holder: DomainVec[LocalId].with_capacity(4),
             container_escape_owner: DomainVec[LocalId].with_capacity(4)
         }
+    }
+
+    // Tuple field names are interned in the HIR pool. Format them in
+    // the package domain even when the slot tables use body scratch.
+    fn init_fields(self, hir: TypedHir, body: HirBody) -> void {
+        let count = hir_i64(body.local_len)
+        let starts = self.field_starts
+        let names = self.field_names
+        let owners = self.field_owners
+        let states = self.own_states.slots
+        for li in 0..count {
+            starts.push(names.len())
+            let local = hir.locals.index_get(hir_i64(body.local_start) + li)
+            // A dyn type's def_id indexes traits, never the struct table.
+            let lrow = hir.pool.type_row(local.type_id)
+            if lrow.kind != HIR_TY_STRUCT && lrow.kind != HIR_TY_TUPLE { continue }
+            if !local.is_unique && hir_is_proven_copy_in_fn(hir, body.fn_id, local.type_id) { continue }
+            let did = lrow.def_id
+            if lrow.kind == HIR_TY_STRUCT && did != HIR_NONE && hir_i64(did) < hir.types.len() {
+                let td = hir.types.index_get(hir_i64(did))
+                for fi in 0..hir_i64(td.field_len) {
+                    names.push(hir.fields.index_get(hir_i64(td.field_start) + fi).name_sym)
+                    owners.push(li)
+                    states.push(if local.is_param { OWN_ALIVE } else { OWN_UNINIT })
+                }
+            } else if lrow.kind == HIR_TY_TUPLE {
+                for ti in 0..hir_i64(lrow.extra_len) {
+                    names.push(hir.pool.intern_sym(hir_fmt_u32(hir_u32(ti))))
+                    owners.push(li)
+                    states.push(if local.is_param { OWN_ALIVE } else { OWN_UNINIT })
+                }
+            }
+        }
+        starts.push(names.len())
     }
 
     fn destroy(self) -> void {
@@ -7067,6 +7076,16 @@ fn check_call_escape_and_container_loans(hir: TypedHir, bs: BorrowState, e: HirE
 
 fn check_call_mut_slice_aliasing(hir: TypedHir, bs: BorrowState, e: HirExpr, a_start: i64, a_len: i64) -> void {
     if a_len < 2 { return }
+    // The overlap test requires at least one mutable slice. Most calls
+    // have none, so avoid building place paths for those calls.
+    let mut first_mut: i64 = 0
+    while first_mut < a_len {
+        let arg = hir.extra_u32.index_get(a_start + first_mut)
+        if arg != HIR_NONE && hir_i64(arg) < hir.exprs.len() &&
+           hir_type_contains_mut_slice(hir, hir.exprs.index_get(hir_i64(arg)).type_id) { break }
+        first_mut += 1
+    }
+    if first_mut == a_len { return }
     let places = DomainVec[LoanedPlace].with_capacity(a_len + 2)
     let place_arg_idx = DomainVec[i64].with_capacity(a_len + 2)
     let is_mut_sl = DomainVec[bool].with_capacity(a_len + 2)
@@ -9252,7 +9271,9 @@ fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         let binding = hir.closure_binding(ci)
         // The lifted body owns its captures independently of the caller.
         // Walk its deferred moves too, so PIR clears the local drop flags.
-        let mut inner = BorrowState.new(hir, hir.bodies.index_get(hir_i64(bs.body_id)), bs.target)
+        let closure_body = hir.bodies.index_get(hir_i64(bs.body_id))
+        let mut inner = BorrowState.new(hir, closure_body, bs.target)
+        inner.init_fields(hir, closure_body)
         inner.in_closure = true
         inner.closure_depth = bs.closure_depth + 1
         let mut cdi: i64 = 0
@@ -11530,7 +11551,11 @@ fn check_borrows(input: TypedHir, target: HirTargetLayout) -> TypedHir {
         let mut body = hir.bodies.index_get(bi)
         let f = hir.funcs.index_get(hir_i64(body.fn_id))
         let drop_start = hir_u32(hir.drops.len())
-        let mut bs = BorrowState.new(hir, body, target)
+        // CFG, loan and ownership tables die with this body. Keep the
+        // walk itself in package storage for diagnostics and attributes.
+        let scratch = ScopeArena.new_pass("hir.borrow.body")
+        let mut bs = with (mem: scratch.mgr()) { BorrowState.new(hir, body, target) }
+        bs.init_fields(hir, body)
         let template = hir.mono_origin_fn.get(hir_i64(body.fn_id)) ?? body.fn_id
         hir.module.sdk_origin = if hir.attributes.contains("$std_body$" + hir_fmt_u32(template)) {
             HIR_SOURCE_STD

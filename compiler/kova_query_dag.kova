@@ -85,6 +85,9 @@ pub struct DagExecOptions {
     pub cache_dir: String, // optional disk cache dir for JIT Red-Green hydration across cold CLI runs
     pub frontend_delay_pkg_id: i64, // optional test hook (-1 = disabled): busy-spin loops for slow sibling simulation
     pub frontend_delay_iters: i64,
+    // One-shot builds retain each active package separately. Incremental
+    // callers keep their existing workspace/worker ownership by default.
+    pub frontend_arenas: Option[DomainVec[ArenaMgr]],
     pub worker_arenas_addr: i64, // optional per-worker ArenaMgr array (count >= workers) for thread-safe arena isolation
     pub lazy_bpir: bool, // defer reading/validating .bpir blobs for disk-hydrated green packages until actually lowered
     pub has_active_filter: bool, // when true, execute only packages reachable from `active_roots`
@@ -108,6 +111,7 @@ impl DagExecOptions {
             cache_dir: "",
             frontend_delay_pkg_id: -1,
             frontend_delay_iters: 0,
+            frontend_arenas: None,
             worker_arenas_addr: 0,
             lazy_bpir: false,
             has_active_filter: false,
@@ -242,6 +246,8 @@ struct DagPkgInput {
 }
 
 struct DagPkgFrontendOutput {
+    frontend_arena: Option[ArenaMgr],
+    hir_arena: Option[ArenaMgr],
     was_green: bool,
     upstream_verified_green: bool,
     hydrated_from_disk: bool,
@@ -283,6 +289,7 @@ struct DagPkgBackendOutput {
 }
 
 struct DagSharedContext {
+    scope_frontend: bool,
     pkg_count: i64,
     target_jobs: u64,
     cgu_count: i64,
@@ -974,7 +981,10 @@ fn dag_hydrate_template_hir_on_demand(shared: DagSharedContext, target_pid: u32)
     }
 
     // Collect transitive upstream exports for `target_pid` (all ancestors are already finished in the DAG!)
-    let mut u_merged = PkgExports.new("")
+    // Only the merged tables are temporary. Their strings belong to
+    // upstream packages and the lowered HIR stays in the frontend arena.
+    let merge_region = ScopeArena.new_pass("qdag.merge")
+    let mut u_merged = with (mem: merge_region.mgr()) { PkgExports.new("") }
     u_merged.verified_std_mem = u_in.verified_std_mem
     defer u_merged.destroy()
     let u_dep_q = u_in.upstream
@@ -1016,8 +1026,6 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
     let inp_stride = builtin.size_of[DagPkgInput]()
     let fe_out_stride = builtin.size_of[DagPkgFrontendOutput]()
     let be_out_stride = builtin.size_of[DagPkgBackendOutput]()
-    let file_in_stride = builtin.size_of[DagFileInput]()
-    let file_out_stride = builtin.size_of[DagFileOutput]()
     let inp = unsafe { ptr_load[DagPkgInput](shared.pkg_inputs_addr + pkg_id * inp_stride, 0) }
     let fe_out_addr = shared.pkg_fe_outputs_addr + pkg_id * fe_out_stride
     let be_out_addr = shared.pkg_be_outputs_addr + pkg_id * be_out_stride
@@ -1080,7 +1088,6 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
             )
         }
     }
-    let body_only_candidate = body_only_with_exports || body_only_cold_identity
 
     // 1.5. Just-in-time disk cache hydration (enables Red-Green Early Cutoff even across cold CLI builds!)
     if !inp.pco.is_some() && inp.prev_hir_errors == 0 && dag_try_hydrate_from_disk_worker(shared, inp, fe_out_addr, fe_out, be_out_addr) {
@@ -1101,10 +1108,67 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
         if sink == 0 { fe_out.parsed_files += 0 }
     }
 
+    // Both serial and parallel workers take this path. Keep cached CGU
+    // handles and artifact dependencies in the longer-lived worker domain.
+    let deps = DomainVec[QueryDep].with_capacity(inp.file_len + inp.upstream_len + 1)
+    if shared.scope_frontend {
+        let arena = ScopeArena.new_package("qdag.frontend").into_raw()
+        fe_out.frontend_arena = Some(arena)
+        with (mem: arena) {
+            dag_lower_frontend(shared, inp, mut fe_out, deps)
+        }
+    } else {
+        dag_lower_frontend(shared, inp, mut fe_out, deps)
+    }
+    fe_out.rechecked_fns = if (body_only_with_exports && fe_out.exports_green_cutoff) || body_only_cold_identity {
+        inp.body_changed_fns
+    } else { 0 }
+    fe_out.has_new_deps = true
+    fe_out.new_deps = deps
+    fe_out.frontend_done_ns = unsafe { keel_monotonic_now_ns() }
+    unsafe { ptr_store[DagPkgFrontendOutput](fe_out_addr, 0, fe_out) }
+
+    // Leave active frontend gauge BEFORE enqueuing backend & dependents
+    let _ = atomic_fetch_add_u64(dag_hdr_field(shared.hdr_addr, 5), 18446744073709551615)
+
+    // Front+Back Pipelined Overlap: immediately enqueue backend job onto SAME pool!
+    if shared.emit_artifacts || shared.has_ready_cb {
+        dag_enqueue_job(shared.be_slots_addr, dag_hdr_field(shared.hdr_addr, 2), inp.pkg_id)
+    } else {
+        let _ = atomic_fetch_add_u64(dag_hdr_field(shared.hdr_addr, 4), 1)
+    }
+
+    // Wake any downstream packages whose last pending dep was this package
+    dag_release_dependents(shared, inp)
+    let _ = atomic_fetch_add_u64(dag_hdr_field(shared.hdr_addr, 4), 1)
+}
+
+// A missing generic template can force several complete lowerings. Only
+// the last HIR escapes. ASTs and hydrated providers live across attempts.
+fn dag_lower_hir_attempt(shared: DagSharedContext, inp: DagPkgInput, asts: DomainVec[AstArena],
+                         merged: PkgExports, upstream: DomainVec[TypedHir], mut out: DagPkgFrontendOutput) -> TypedHir {
+    if !shared.scope_frontend {
+        return lower_package_hir_with_file_origins(asts, merged, upstream, shared.target_layout, inp.sdk_origin,
+            dag_collect_file_sdk_origins(shared, inp), Some(inp.dependency_imports))
+    }
+    if let Some(previous) = out.hir_arena { previous.destroy() }
+    let arena = ScopeArena.new_package("qdag.hir").into_raw()
+    out.hir_arena = Some(arena)
+    return with (mem: arena) {
+        lower_package_hir_with_file_origins(asts, merged, upstream, shared.target_layout, inp.sdk_origin,
+            dag_collect_file_sdk_origins(shared, inp), Some(inp.dependency_imports))
+    }
+}
+
+fn dag_lower_frontend(shared: DagSharedContext, inp: DagPkgInput, mut fe_out: DagPkgFrontendOutput,
+                      deps: DomainVec[QueryDep]) -> void {
+    let inp_stride = builtin.size_of[DagPkgInput]()
+    let fe_out_stride = builtin.size_of[DagPkgFrontendOutput]()
+    let file_in_stride = builtin.size_of[DagFileInput]()
+    let file_out_stride = builtin.size_of[DagFileOutput]()
     // Parse only dirty files of this package; reuse cached AstArena for unchanged files
     let asts = DomainVec[AstArena].with_capacity(inp.file_len)
     let ast_digests = DomainVec[u64].with_capacity(inp.file_len)
-    let deps = DomainVec[QueryDep].with_capacity(inp.file_len + inp.upstream_len + 1)
 
     let mut fi: i64 = 0
     while fi < inp.file_len {
@@ -1141,7 +1205,10 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
     }
 
     // Assemble thread-local merged `PkgExports` from direct + transitive upstream packages
-    let mut merged_deps = PkgExports.new("")
+    // Only the merged tables are temporary. Their strings belong to
+    // upstream packages and the lowered HIR stays in the frontend arena.
+    let merge_region = ScopeArena.new_pass("qdag.merge")
+    let mut merged_deps = with (mem: merge_region.mgr()) { PkgExports.new("") }
     merged_deps.verified_std_mem = inp.verified_std_mem
     defer merged_deps.destroy()
     let dep_q = inp.upstream
@@ -1186,9 +1253,7 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
 
     // Isolated per-package HIR lowering with on-demand generic template hydration
     // for green/disk-hydrated upstream providers (ZERO shared mutable state!)
-    let file_origins = dag_collect_file_sdk_origins(shared, inp)
-    let mut hir = lower_package_hir_with_file_origins(asts, merged_deps, upstream_hirs, shared.target_layout, inp.sdk_origin,
-        file_origins, Some(inp.dependency_imports))
+    let mut hir = dag_lower_hir_attempt(shared, inp, asts, merged_deps, upstream_hirs, mut fe_out)
     let on_demand_hirs = DomainVec[TypedHir].with_capacity(4)
     let mut tpl_iter: i64 = 0
     while tpl_iter < dep_q.len() + 1 {
@@ -1216,9 +1281,7 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
         missing_pids.drop()
         if !added_any { break }
         hir.destroy()
-        let file_origins2 = dag_collect_file_sdk_origins(shared, inp)
-        hir = lower_package_hir_with_file_origins(asts, merged_deps, upstream_hirs, shared.target_layout, inp.sdk_origin,
-            file_origins2, Some(inp.dependency_imports))
+        hir = dag_lower_hir_attempt(shared, inp, asts, merged_deps, upstream_hirs, mut fe_out)
         tpl_iter += 1
     }
     let mut odi: i64 = 0
@@ -1258,31 +1321,6 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
     fe_out.new_hir = Some(hir)
     fe_out.new_hir_digest = hir_digest
     fe_out.error_count = hir.error_count()
-    // Record body-change count when the declaration index stayed stable
-    // (and exports stayed stable whenever previous exports were available).
-    fe_out.rechecked_fns = if (body_only_with_exports && fe_out.exports_green_cutoff) || body_only_cold_identity {
-        inp.body_changed_fns
-    } else {
-        0
-    }
-    fe_out.has_new_deps = true
-    fe_out.new_deps = deps
-    fe_out.frontend_done_ns = unsafe { keel_monotonic_now_ns() }
-    unsafe { ptr_store[DagPkgFrontendOutput](fe_out_addr, 0, fe_out) }
-
-    // Leave active frontend gauge BEFORE enqueuing backend & dependents
-    let _ = atomic_fetch_add_u64(dag_hdr_field(shared.hdr_addr, 5), 18446744073709551615)
-
-    // Front+Back Pipelined Overlap: immediately enqueue backend job onto SAME pool!
-    if shared.emit_artifacts || shared.has_ready_cb {
-        dag_enqueue_job(shared.be_slots_addr, dag_hdr_field(shared.hdr_addr, 2), inp.pkg_id)
-    } else {
-        let _ = atomic_fetch_add_u64(dag_hdr_field(shared.hdr_addr, 4), 1)
-    }
-
-    // Wake any downstream packages whose last pending dep was this package
-    dag_release_dependents(shared, inp)
-    let _ = atomic_fetch_add_u64(dag_hdr_field(shared.hdr_addr, 4), 1)
 }
 
 fn dag_exec_backend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64) -> void {
@@ -2007,6 +2045,8 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
                 final_exports_digest: 0,
                 has_new_exports: false,
                 new_exports: PkgExports.empty(),
+                frontend_arena: None,
+                hir_arena: None,
                 new_hir: None,
                 new_hir_digest: 0,
                 error_count: 0,
@@ -2059,6 +2099,7 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
     }
     unsafe {
         ptr_store[DagSharedContext](shared_addr, 0, DagSharedContext {
+            scope_frontend: opts.frontend_arenas.is_some(),
             pkg_count: n,
             target_jobs: builtin.bitcast[u64](active_count * 2),
             cgu_count: cfg.cgu_count,
@@ -2139,6 +2180,11 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
         let rec = db.pkgs.index_get(i)
         let fe_out = unsafe { ptr_load[DagPkgFrontendOutput](pkg_fe_outputs_addr + i * pkg_fe_out_stride, 0) }
         let be_out = unsafe { ptr_load[DagPkgBackendOutput](pkg_be_outputs_addr + i * pkg_be_out_stride, 0) }
+        // Only the joining thread mutates the build's owner list.
+        if let Some(owners) = opts.frontend_arenas {
+            if let Some(arena) = fe_out.hir_arena { owners.push(arena) }
+            if let Some(arena) = fe_out.frontend_arena { owners.push(arena) }
+        }
         total_cas_hits += be_out.cas_hits
         total_cas_misses += be_out.cas_misses
         let max_i64: i64 = 9223372036854775807

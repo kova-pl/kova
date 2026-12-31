@@ -3501,11 +3501,10 @@ fn finalize_generic_call_mono(hir: TypedHir, cur_st: FnCheckState, eid: ExprId,
 
 fn comparison_impl_applies(hir: TypedHir, ctx: HirResolveContext, caller: DefId, actual: TypeId,
                       im: HirImplDef, args: DomainVec[u32], subst: DomainVec[u32],
-                      active: DomainVec[u32]) -> bool {
+                      active: DomainVec[u32], bindings: DomainMap[i64, TypeId]) -> bool {
     if hir_i64(im.trait_arg_len) != args.len() { return false }
     let head = hir.impl_head_types.get(hir_i64(im.def_id)) ?? im.target_type_id
     if hir.pool.is_error_or_unknown(head) { return false }
-    let bindings = DomainMap[i64, TypeId].with_capacity(4)
     if !hir_match_impl_head_rec(hir.pool, head, actual, bindings) { return false }
     for i in 0..args.len() {
         let pat = hir.extra_u32.index_get(hir_i64(im.trait_arg_start) + i)
@@ -3537,13 +3536,18 @@ pub fn resolve_comparison_target(hir: TypedHir, ctx: HirResolveContext, caller: 
     ensure_impl_bounds_indexed(hir, ctx)
     let active = DomainVec[u32].with_capacity(4)
     let args = DomainVec[u32].with_capacity(0)
+    // A failed match may leave partial bindings. Reuse the storage, but
+    // give each candidate (and each recursive resolution) a fresh state.
+    let bindings = DomainMap[i64, TypeId].with_capacity(4)
+    let subst = DomainVec[u32].with_capacity(2)
     let mut candidate = HIR_NONE
     let mut ii = ctx.impls_by_trait_head.get(hir_i64(tid)) ?? -1
     while ii >= 0 {
         let im = hir.impls.index_get(ii)
         ii = ctx.impls_by_trait_next.index_get(ii)
-        let subst = DomainVec[u32].with_capacity(2)
-        if !comparison_impl_applies(hir, ctx, caller, ty, im, args, subst, active) { continue }
+        bindings.clear()
+        subst.clear()
+        if !comparison_impl_applies(hir, ctx, caller, ty, im, args, subst, active, bindings) { continue }
         if candidate != HIR_NONE {
             hir.diags.error("E0202", span, "ambiguous " + capability + " implementations for " + hir.pool.canonical_type_key(ty) +
                 " (candidates at " + hir_impl_location(hir, candidate) + " and " + hir_impl_location(hir, im.def_id) + ")")

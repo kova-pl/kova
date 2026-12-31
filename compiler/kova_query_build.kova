@@ -5530,6 +5530,13 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         }
     }
 
+    // ASTs and typed HIR borrow package storage until the last frontend query.
+    // Register cleanup before the database so it also runs last on errors.
+    let frontend_arenas = DomainVec[ArenaMgr].new()
+    defer {
+        for arena in frontend_arenas { arena.destroy() }
+        frontend_arenas.drop()
+    }
     let mut wa_alloc = SystemAllocator.create()
     let mut worker_cnt: i64 = 1
     let mut worker_arenas_addr: i64 = 0
@@ -5749,6 +5756,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         exec_opts.active_roots = graph.user_pkg_ids
     }
     exec_opts.worker_arenas_addr = worker_arenas_addr
+    exec_opts.frontend_arenas = Some(frontend_arenas)
     exec_opts.emit_artifacts = need_artifacts
     exec_opts.emit_contracts = emit_contracts
     exec_opts.lint_std = lint_std
@@ -6031,6 +6039,18 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         }
         qbuild_emit_trace("check", "", rep, 0, 0, sess.zero_kir_trace)
         return 0
+    }
+
+    // Cache writes, inspection and validation are finished. Lazy BPIR
+    // lookup still needs export digests, so keep those databases intact.
+    let mut eager = true
+    for artifact in db.pkg_artifacts {
+        if artifact.has_artifact && artifact.cbpir_bytes.len() == 0 { eager = false; break }
+    }
+    if eager {
+        db.release_frontend()
+        for arena in frontend_arenas { arena.destroy() }
+        frontend_arenas.clear()
     }
 
     let objects = DomainVec[String].new()

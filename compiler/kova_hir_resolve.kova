@@ -1620,7 +1620,18 @@ pub fn hir_validate_derived_impl(asts: DomainVec[AstArena], streams: DomainVec[S
         trait_params, method_params, has_meta)
 }
 
+// Imported methods repeatedly compare the same owner types. Keep this
+// cache local to hydration, before later passes can update type rows.
+fn hir_import_type_key(hir: TypedHir, keys: DomainMap[u32, String], tid: TypeId) -> String {
+    if let Some(key) = keys.get(tid) { return key }
+    let key = hir.pool.canonical_type_key(tid)
+    let _ = keys.insert(tid, key)
+    return key
+}
+
 fn hir_hydrate_imported_impls(hir: TypedHir, ctx: HirResolveContext, imports: PkgExports, private_only: bool) {
+    let type_keys = DomainMap[u32, String].new()
+    defer type_keys.drop()
     let mut i: i64 = 0
     while i < imports.impls.len() {
         let eim = imports.impls.index_get(i)
@@ -1631,8 +1642,8 @@ fn hir_hydrate_imported_impls(hir: TypedHir, ctx: HirResolveContext, imports: Pk
         let owner_tid = if trow.def_id != HIR_NONE && hir_i64(trow.def_id) < hir.types.len() {
             hir.types.index_get(hir_i64(trow.def_id)).type_id
         } else { target_tid }
-        let target_key = hir.pool.canonical_type_key(target_tid)
-        let owner_key = hir.pool.canonical_type_key(owner_tid)
+        let target_key = hir_import_type_key(hir, type_keys, target_tid)
+        let owner_key = hir_import_type_key(hir, type_keys, owner_tid)
         let short_tr = hir_last_dot_segment(eim.trait_name)
         let mut tr_id = HIR_NONE
         if !str_eq(short_tr, eim.trait_name) {
@@ -1697,7 +1708,7 @@ fn hir_hydrate_imported_impls(hir: TypedHir, ctx: HirResolveContext, imports: Pk
                 str_eq(hir.pool.sym_text(existing_impl.trait_sym), eim.trait_name)
             }
             if (existing_head == target_tid ||
-                hir.pool.canonical_type_key(existing_head) == target_key) &&
+                hir_import_type_key(hir, type_keys, existing_head) == target_key) &&
                same_trait &&
                hir_i64(existing_impl.trait_arg_len) == imp_targs.len() {
                 let mut args_same = true
@@ -1744,7 +1755,7 @@ fn hir_hydrate_imported_impls(hir: TypedHir, ctx: HirResolveContext, imports: Pk
                 while fi < hir.funcs.len() {
                     let f = hir.funcs.index_get(fi)
                     if f.is_imported && f.is_method && f.impl_id == HIR_NONE &&
-                       (f.owner_type_id == owner_tid || hir.pool.canonical_type_key(f.owner_type_id) == owner_key) {
+                       (f.owner_type_id == owner_tid || hir_import_type_key(hir, type_keys, f.owner_type_id) == owner_key) {
                         let fn_str = hir.pool.sym_text(f.name_sym)
                         if str_eq(fn_str, enc_exact_pfx + mname) || str_eq(fn_str, enc_raw_pfx + mname) ||
                            str_eq(fn_str, enc_short_exact_pfx + mname) || str_eq(fn_str, enc_short_raw_pfx + mname) {
@@ -1760,7 +1771,7 @@ fn hir_hydrate_imported_impls(hir: TypedHir, ctx: HirResolveContext, imports: Pk
                     while fi < hir.funcs.len() {
                         let f = hir.funcs.index_get(fi)
                         if f.is_imported && f.is_method && f.impl_id == HIR_NONE &&
-                           (f.owner_type_id == owner_tid || hir.pool.canonical_type_key(f.owner_type_id) == owner_key) &&
+                           (f.owner_type_id == owner_tid || hir_import_type_key(hir, type_keys, f.owner_type_id) == owner_key) &&
                            str_eq(hir.pool.sym_text(f.name_sym), mname) {
                             matched_fi = fi
                             break
@@ -1785,7 +1796,7 @@ fn hir_hydrate_imported_impls(hir: TypedHir, ctx: HirResolveContext, imports: Pk
             while fi < hir.funcs.len() {
                 let f = hir.funcs.index_get(fi)
                 if f.is_imported && f.is_method && f.impl_id == HIR_NONE &&
-                   (f.owner_type_id == owner_tid || hir.pool.canonical_type_key(f.owner_type_id) == owner_key) {
+                   (f.owner_type_id == owner_tid || hir_import_type_key(hir, type_keys, f.owner_type_id) == owner_key) {
                     let fn_str = hir.pool.sym_text(f.name_sym)
                     if str_eq(fn_str, enc_exact_pfx + mname) || str_eq(fn_str, enc_raw_pfx + mname) ||
                        str_eq(fn_str, enc_short_exact_pfx + mname) || str_eq(fn_str, enc_short_raw_pfx + mname) {
@@ -1800,7 +1811,7 @@ fn hir_hydrate_imported_impls(hir: TypedHir, ctx: HirResolveContext, imports: Pk
                 while fi < hir.funcs.len() {
                     let f = hir.funcs.index_get(fi)
                     if f.is_imported && f.is_method && f.impl_id == HIR_NONE &&
-                       (f.owner_type_id == owner_tid || hir.pool.canonical_type_key(f.owner_type_id) == owner_key) &&
+                       (f.owner_type_id == owner_tid || hir_import_type_key(hir, type_keys, f.owner_type_id) == owner_key) &&
                        str_eq(hir.pool.sym_text(f.name_sym), mname) {
                         matched_fi = fi
                         break
