@@ -1840,17 +1840,19 @@ bool PirLowerer::emit_invoke(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std
         builder_.CreateCondBr(builder_.CreateIsNull(env), plain, captured);
         builder_.SetInsertPoint(plain);
         auto* plain_call = invoke();
+        auto* plain_end = builder_.GetInsertBlock();
         builder_.CreateBr(join);
         builder_.SetInsertPoint(captured);
         args.insert(args.begin(), env);
         arg_tys.insert(arg_tys.begin(), types_.ptr_type());
         auto* cap_call = invoke();
+        auto* cap_end = builder_.GetInsertBlock();
         builder_.CreateBr(join);
         builder_.SetInsertPoint(join);
         if (!ret_ty->isVoidTy()) {
             auto* phi = builder_.CreatePHI(ret_ty, 2);
-            phi->addIncoming(plain_call, plain);
-            phi->addIncoming(cap_call, captured);
+            phi->addIncoming(plain_call, plain_end);
+            phi->addIncoming(cap_call, cap_end);
             result = phi;
         }
     }

@@ -90,6 +90,24 @@ class Consumption(unittest.TestCase):
         self.assertIn("kova_llvm_bridge_cgu_lower_pir_profiled(",
                       (compiler / "llvm_lower_cgu.kova").read_text())
 
+    def test_capturing_closure(self):
+        source = self.work / "closure.kova"
+        source.write_text("""
+@inline(.never)
+fn apply(f: fn(i64) -> i64, x: i64) -> i64 { return f(x) }
+fn main() {
+    for i in 0..8 {
+        let add = |x: i64| -> i64 { return i + x }
+        assert(apply(add, 7) == i + 7)
+    }
+}
+""")
+        self.train(source)
+        ir = self.build(source, "train.ll", "--obs=train", "--emit-llvm").read_text()
+        self.assertIn("inv.cap", ir)
+        self.assertRegex(ir, r"phi .*kpgo.done.*kpgo.done")
+        self.invoke(self.build(source, "app", "--pgo-use=test.kpgo"))
+
     def test_switch_and_promotion(self):
         source = HERE / "indirect.kova"
         self.train(source)

@@ -123,7 +123,7 @@ void PirLowerer::profile_entry(FnCtx& f) {
     }
     auto& b = builder_;
     auto* tls = mod_.getNamedGlobal("kpgo_tls");
-    if (!tls) tls = new llvm::GlobalVariable(mod_, b.getPtrTy(), false, llvm::GlobalValue::ExternalLinkage,
+    if (!tls) tls = new llvm::GlobalVariable(mod_, llvm::ArrayType::get(b.getPtrTy(), 6), false, llvm::GlobalValue::ExternalLinkage,
                                             nullptr, "kpgo_tls", nullptr, llvm::GlobalValue::GeneralDynamicTLSModel);
     f.counters = b.CreateLoad(b.getPtrTy(), tls, "kpgo.base");
     f.discard = b.CreateAlloca(b.getInt64Ty());
