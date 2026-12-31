@@ -241,6 +241,16 @@ static void test_bounded_owners(keel_obs_shm_header_t* mapping) {
     ++first->version;
     assert(!flight_held(first, (uintptr_t)locks, &observed));
     ++first->version;
+    flight_collect_edges();
+    first->hold_site = 789;
+    assert(flight_held(first, (uintptr_t)locks, &observed));
+    assert(observed.site_id == 789 && observed.observed_owner == 10);
+    flight_track(r, (uintptr_t)locks, 50, KEEL_FLIGHT_MUTEX_WAIT, 123, 0, 10);
+    keel_obs_flight_comutex(locks, 50, KEEL_FLIGHT_MUTEX_PARK);
+    flight_collect_edges();
+    assert(mapping->lock_edge_count == 1 && mapping->lock_edges[0].hold_site_id == 789 &&
+           mapping->lock_edges[0].wait_site_id == 123);
+    keel_obs_flight_comutex(locks, 50, KEEL_FLIGHT_MUTEX_RETIRE);
     uint64_t previous = first->resource_gen;
     for (unsigned i = 0; i < 4; ++i)
         keel_obs_flight_comutex(locks+i, 10+i, KEEL_FLIGHT_MUTEX_RELEASE);

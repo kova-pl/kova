@@ -512,6 +512,7 @@ static bool flight_held(obs_lock_cell_t* c, uintptr_t key, obs_lock_lifecycle_t*
     e->observed_owner = c->owner_task;
     e->resource_gen = c->resource_gen;
     e->hold_gen = c->hold_gen;
+    e->site_id = c->hold_site;
     return e->observed_owner && e->resource_gen && v == atomic_load(&c->version);
 }
 
@@ -551,6 +552,7 @@ static void flight_track(flight_registry_t* r, uintptr_t key, uint64_t task,
         }
         if (!flight_held(c, key, &e) || (generation && e.resource_gen != generation) ||
             (expected && expected != e.observed_owner)) return;
+        e.site_id = site; // Wait events carry the waiting site, not the hold site.
         e.wait_gen = flight_next_id();
         r->waiter[index] = task;
         atomic_store(wait, e.wait_gen);
@@ -664,7 +666,7 @@ static void flight_collect_edges(void) {
         if (r->parked[i] != e->wait_gen) continue;
         if (hdr->lock_edge_count < KEEL_OBS_MAX_LOCK_EDGES)
             hdr->lock_edges[hdr->lock_edge_count++] = (keel_obs_shm_lock_edge_t){
-                .valid=1, .resource_id=(uint32_t)e->resource_id, .hold_site_id=c->hold_site,
+                .valid=1, .resource_id=(uint32_t)e->resource_id, .hold_site_id=held.site_id,
                 .wait_site_id=e->site_id, .owner_task_id_gen=e->observed_owner, .waiter_task_id_gen=e->task_id};
     }
     atomic_fetch_add(&hdr->seqlock, 1);
