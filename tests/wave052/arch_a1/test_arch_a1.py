@@ -71,14 +71,18 @@ class ArchA1CguAnalysisTests(unittest.TestCase):
             self.assertRegex(c_hdr, rf"KOVA_CGU_AN_EDGE_{name}\s*=\s*{val}u")
 
     def test_six_stackless_suffixes_preserved(self) -> None:
+        fmt_src = (ROOT / "compiler/pir/cbpir_format.kova").read_text(encoding="utf-8")
+        wire_src = (ROOT / "compiler/backend/llvm/bridge/cbpir_wire.h").read_text(encoding="utf-8")
         kova_src = (ROOT / "compiler/llvm_cgu_analysis.kova").read_text(encoding="utf-8")
         cpp_src = (ROOT / "compiler/backend/llvm/bridge/pir_lower.cpp").read_text(encoding="utf-8")
         for suf in (
-            "$sl_raw_init", "$sl_sync_thunk", "$sl_destroy",
-            "$sl_resume", "$sl_vinit", "$sl_init",
+            "$sl_init_in_place", "$sl_raw_init", "$sl_sync_thunk",
+            "$sl_destroy", "$sl_resume", "$sl_vinit", "$sl_init",
         ):
-            self.assertIn(f'"{suf}"', kova_src)
-            self.assertIn(f'"{suf}"', cpp_src)
+            self.assertIn(f'"{suf}"', fmt_src)
+            self.assertIn(f'"{suf}"', wire_src)
+        self.assertIn("cbpir_strip_sl_parent_name(", kova_src)
+        self.assertIn("cbpir_sl_parent_name(", cpp_src)
 
     def test_shared_once_per_module_lifecycle_in_llvm_lower_cgu(self) -> None:
         src = (ROOT / "compiler/llvm_lower_cgu.kova").read_text(encoding="utf-8")

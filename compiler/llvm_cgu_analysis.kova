@@ -9,12 +9,12 @@ import stage1.pir.cbpir_format.{
     CBPIR_IF_AUX_A, CBPIR_NONE, CBPIR_OP_ADDRESS_OF, CBPIR_OP_BLOCK, CBPIR_OP_CALL,
     CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CLOSURE, CBPIR_OP_FN_ADDR, CBPIR_OP_JUMP,
     CBPIR_OP_MUST_TAIL_CALL, CBPIR_OP_PARAM, CBPIR_OP_PHI, CBPIR_OP_SPAWN_CLOSURE,
-    CBPIR_XTAG_BINDING, CBPIR_XTAG_SYM,
+    CBPIR_XTAG_BINDING, CBPIR_XTAG_SYM, cbpir_strip_sl_parent_name,
 }
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import std.alloc.{Layout, SystemAllocator}
-import std.text.{byte_len, byte_slice, contains, ends_with}
+import std.text.{contains}
 
 pub const CGU_AN_FLAG_ADDRESS_TAKEN: u32 = 1
 pub const CGU_AN_FLAG_MONO_SPEC: u32 = 2
@@ -83,17 +83,6 @@ impl CguAnalysisOwner {
 }
 
 fn cgu_an_u32_to_i64(v: u32) -> i64 { return builtin.to[i64](v) }
-
-fn cgu_an_strip_sl_suffix(name: String) -> String {
-    let n = byte_len(name)
-    if n > 12 && ends_with(name, "$sl_raw_init") { return byte_slice(name, 0, n - 12) }
-    if n > 14 && ends_with(name, "$sl_sync_thunk") { return byte_slice(name, 0, n - 14) }
-    if n > 11 && ends_with(name, "$sl_destroy") { return byte_slice(name, 0, n - 11) }
-    if n > 10 && ends_with(name, "$sl_resume") { return byte_slice(name, 0, n - 10) }
-    if n > 9 && ends_with(name, "$sl_vinit") { return byte_slice(name, 0, n - 9) }
-    if n > 8 && ends_with(name, "$sl_init") { return byte_slice(name, 0, n - 8) }
-    return ""
-}
 
 fn cgu_an_is_mono_spec(name: String) -> bool {
     return contains(name, "$m$") || contains(name, "$eff_sync") || contains(name, "$eff_susp_")
@@ -262,13 +251,13 @@ pub fn build_cgu_analysis(blob_addr: i64, blob_len: i64) -> Result[CguAnalysisOw
         }
     }
 
-    // Stackless parent -> child mapping preserving all six suffix rules.
+    // Stackless parent -> child mapping via authoritative CBPIR role bits (incl. $sl_init_in_place).
     for i in 0..fc {
         let f = cur.func_row(i) catch e { return Err(e.message()) }
         if (f.flags & CBPIR_FN_SL_ENTRY) == 0 { continue }
         let nidx = cgu_an_u32_to_i64(f.name_sym)
         if f.name_sym == CBPIR_NONE || nidx < 0 || nidx >= sc { continue }
-        let base_name = cgu_an_strip_sl_suffix(sym_strs.index_get(nidx))
+        let base_name = cbpir_strip_sl_parent_name(sym_strs.index_get(nidx), f.effect_mask)
         if base_name == "" { continue }
         if let Some(parent_id) = sym_to_fn.get(base_name) {
             sl_parent.index_set(i, parent_id)

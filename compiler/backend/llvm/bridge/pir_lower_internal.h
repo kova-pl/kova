@@ -386,6 +386,7 @@ private:
         llvm::DISubprogram* sp = nullptr;
         uint32_t fn_file_id = 0;
         bool is_raw_ssa = false;
+        bool needs_checked_arith = true;
         bool is_dps_sret = false;
         bool is_compact_result = false;
         llvm::Value* dps_out_ptr = nullptr;
@@ -517,6 +518,7 @@ private:
     std::vector<bool> fn_is_dps_sret_;
     std::vector<bool> fn_is_compact_res_;
     std::vector<bool> fn_expands_mut_slice_;
+    std::vector<bool> fn_requires_raw_ssa_;
     std::unordered_map<uint32_t, llvm::GlobalVariable*> tls_globals_;
     std::unordered_map<uint32_t, PirPlace> tls_by_sym_;
     std::unordered_map<uint32_t, PirPlace> rodata_by_sym_;

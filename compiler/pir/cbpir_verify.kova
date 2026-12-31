@@ -14,6 +14,8 @@ import stage1.pir.cbpir_places.{cbpir_verify_cleanup}
 import stage1.pir.cbpir_format.{
     CBPIR_FN_COMPACT_RESULT, CBPIR_FN_DPS_SRET, CBPIR_FN_HAS_DEFER, CBPIR_FN_MAY_SUSPEND,
     CBPIR_FN_NO_SUSPEND, CBPIR_FN_SL_ENTRY,
+    CBPIR_SL_ROLE_DESTROY, CBPIR_SL_ROLE_INIT_IN_PLACE, CBPIR_SL_ROLE_NONE, CBPIR_SL_ROLE_RESUME,
+    cbpir_fn_sl_role, cbpir_sl_role_from_name,
     CBPIR_GLOBALF_SUSPEND_VTABLE, CBPIR_GLOBAL_RODATA, CBPIR_GLOBAL_TLS, CBPIR_GLOBAL_VTABLE,
     CBPIR_IF_AGG_PARTIAL, CBPIR_IF_AUX_A, CBPIR_IF_HAS_CLEANUPS, CBPIR_IF_SCOPED,
     CBPIR_OP_NOP, CBPIR_OP_BOX_OP, CBPIR_BOX_FREE,
@@ -667,12 +669,20 @@ pub fn cbpir_verify_detailed_with_value_index_stats(blob: DomainBytes) -> (Cbpir
             any_suspend_fn = true
             rep.suspend_fn_count += 1
         }
+        let explicit_role = cbpir_fn_sl_role(fd.effect_mask)
+        if explicit_role != CBPIR_SL_ROLE_NONE && (fd.flags & CBPIR_FN_SL_ENTRY) == 0 {
+            rep = ver_add_err(rep, "cbpir_verify: func " + fmt_i64(i) + " carries CBPIR_SL_ROLE without CBPIR_FN_SL_ENTRY")
+        }
         if (fd.flags & CBPIR_FN_SL_ENTRY) != 0 {
             if (fd.flags & (CBPIR_FN_DPS_SRET | CBPIR_FN_COMPACT_RESULT)) != 0 {
                 rep = ver_add_err(rep, "cbpir_verify: SL_ENTRY func " + fmt_i64(i) + " must not set DPS_SRET/COMPACT_RESULT")
             }
             let fname = cbpir_read_sym_str(blob, fd.name_sym) catch { "" }
-            if ver_ends_with(fname, "$sl_resume") || ver_ends_with(fname, "$sl_destroy") {
+            let role = if explicit_role != CBPIR_SL_ROLE_NONE { explicit_role } else { cbpir_sl_role_from_name(fname) }
+            if role == CBPIR_SL_ROLE_INIT_IN_PLACE && fd.params_len < 3 {
+                rep = ver_add_err(rep, "cbpir_verify: " + fname + " ($sl_init_in_place) must take at least 3 params (ctx, out, storage)")
+            }
+            if role == CBPIR_SL_ROLE_RESUME || role == CBPIR_SL_ROLE_DESTROY {
                 if fd.params_len != 2 {
                     rep = ver_add_err(rep, "cbpir_verify: " + fname + " must take 2 params (frame, ctx)")
                 } else {

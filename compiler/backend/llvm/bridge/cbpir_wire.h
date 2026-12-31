@@ -168,6 +168,27 @@ inline constexpr uint32_t CBPIR_FN_MV_ARM64_SVE      = 1u << 30;
 inline constexpr uint32_t CBPIR_FN_MV_TARGET_MASK    = 127u << 24;
 inline constexpr uint32_t CBPIR_FN_FAST_MATH       = 1u << 22;
 inline constexpr uint32_t CBPIR_FN_OPTSIZE         = 1u << 23;
+// Authoritative metadata packed in CbpirFuncDecl::effect_mask high bits.
+inline constexpr uint64_t CBPIR_WIRE_SHARED_MONO = 1ull << 63, CBPIR_WIRE_NORETURN = 1ull << 59;
+inline constexpr uint64_t CBPIR_SL_ROLE_SHIFT = 60u, CBPIR_SL_ROLE_MASK = 7ull << 60;
+enum CbpirSlRole : uint8_t {
+    CBPIR_SL_ROLE_NONE = 0u, CBPIR_SL_ROLE_INIT = 1u, CBPIR_SL_ROLE_INIT_IN_PLACE = 2u,
+    CBPIR_SL_ROLE_RAW_INIT = 3u, CBPIR_SL_ROLE_VINIT = 4u, CBPIR_SL_ROLE_SYNC_THUNK = 5u,
+    CBPIR_SL_ROLE_RESUME = 6u, CBPIR_SL_ROLE_DESTROY = 7u,
+};
+inline constexpr uint8_t cbpir_fn_sl_role(uint64_t m) noexcept { return uint8_t((m & CBPIR_SL_ROLE_MASK) >> CBPIR_SL_ROLE_SHIFT); }
+inline constexpr bool cbpir_fn_is_noreturn(uint64_t m) noexcept { return (m & CBPIR_WIRE_NORETURN) != 0u; }
+inline constexpr bool cbpir_is_canonical_trap_name(std::string_view n) noexcept {
+    return n == "keel_trap" || n == "keel_trap_with_kind" || n == "keel_rt_fatal_trap";
+}
+inline constexpr std::string_view cbpir_sl_parent_name(std::string_view n, uint64_t m) noexcept {
+    static constexpr size_t kL[8] = {0, 8, 17, 12, 9, 14, 10, 11};
+    static constexpr std::string_view kS[7] = {"$sl_init", "$sl_init_in_place", "$sl_raw_init", "$sl_vinit", "$sl_sync_thunk", "$sl_resume", "$sl_destroy"};
+    if (uint8_t r = cbpir_fn_sl_role(m)) return (r < 8 && n.size() > kL[r]) ? n.substr(0, n.size() - kL[r]) : std::string_view{};
+    for (size_t i = 0; i < 7; ++i)
+        if (n.size() > kS[i].size() && n.substr(n.size() - kS[i].size()) == kS[i]) return n.substr(0, n.size() - kS[i].size());
+    return {};
+}
 
 // ---------------------------------------------------------------------------
 // Block Flags (CbpirBlock::flags)
