@@ -1,6 +1,7 @@
 package kova_stage1
 
 import obs_client
+import obs_session_pool
 import obs_protocol.{ObsStubFrameHeader}
 import obs_audit
 import obs_agent_stream
@@ -9,7 +10,7 @@ import obs_server
 import runtime_abi
 import std.bytes.{Bytes}
 import std.collections.{Vec}
-import std.mem.{ByteSize, ArenaMgr}
+import std.mem.{ByteSize, ArenaMgr, __alloc_state, __free_state}
 import std.text.{byte_at, byte_len, byte_slice, starts_with}
 
 pub struct ObsdOptions {
@@ -251,20 +252,54 @@ fn obsd_dispatch(directory: ObsdDirectory, options: ObsdOptions, peer: String, m
 fn obsd_accept_recoverable(error: ObsMtlsErr) -> bool {
     return error == ObsMtlsErr.Idle || error == ObsMtlsErr.AcceptRetry || error == ObsMtlsErr.Rejected || error == ObsMtlsErr.Identity
 }
-fn obsd_serve(listener: ObsMtlsListener, directory: ObsdDirectory, options: ObsdOptions) -> bool {
-    let poll_deadline = builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) + 250000000
-    let mut session = obs_mtls_accept_with_handshake_timeout(listener, poll_deadline, 1000000000) catch error {
-        if obsd_accept_recoverable(error) { return true }
-        obs_mtls_debug("TCP accept failed")
-        return false
-    }
+struct ObsdService {
+    sessions: ObsdSessions, directory: ObsdDirectory, options: ObsdOptions, routing: ObsdMonitor,
+}
+fn obsd_handshake(context: i64, token: SessionToken, cancel: bool) {
+    let service = unsafe { ptr_load[ObsdService](context, 0) }
+    let Some(slot) = service.sessions.lookup(token) else { return }
+    defer service.sessions.release(token)
+    let now = obsd_now()
+    if cancel || now >= slot.expires { unsafe { keel_tcp_close(slot.stream) }; return }
+    let deadline = if now + 1000000000 < slot.expires { now + 1000000000 } else { slot.expires }
+    let mut session = obs_mtls_authenticate(slot.stream, service.options.tls, deadline) catch { return }
     defer obs_mtls_session_destroy(mut session)
-    let deadline = builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) + 1000000000
-    let mut request = obs_mtls_receive(mut session, deadline) catch { obs_mtls_debug("could not receive request frame"); return true }; defer request.payload.drop()
-    let Some(move reply_owner) = obsd_dispatch(directory, options, session.peer_cn, mut request, deadline) else { obs_mtls_debug("could not dispatch request frame"); return true }
+    let mut request = obs_mtls_receive(mut session, deadline) catch { return }
+    defer request.payload.drop()
+    // Serialize the shared directory cursor until routing owns distinct lanes.
+    service.routing.lock()
+    let response = obsd_dispatch(service.directory, service.options, session.peer_cn, mut request, slot.expires)
+    service.routing.unlock()
+    let Some(move reply_owner) = move response else { return }
     let mut reply = move reply_owner
-    obs_mtls_send(mut session, mut reply, builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) + 1000000000) catch { obs_mtls_debug("could not send reply frame"); return true }
-    return true
+    obs_mtls_send(mut session, mut reply, slot.expires) catch { return }
+}
+fn obsd_serve(listener: ObsMtlsListener, directory: ObsdDirectory, options: ObsdOptions, watcher: i64) -> i64 {
+    let limits = obsd_pool_defaults()
+    let manager = unsafe { keel_vthread_isolated_create(1, 1) }
+    if manager == 0 { return 1 }
+    defer { unsafe { keel_vthread_destroy(manager) } }
+    let context = __alloc_state(builtin.size_of[ObsdService]())
+    if context == 0 { return 1 }
+    defer __free_state(context)
+    let sessions = obsd_sessions(builtin.to[i64](limits.sessions)); defer sessions.destroy()
+    let routing = obsd_monitor(); defer routing.destroy()
+    unsafe { ptr_store[ObsdService](context, 0, ObsdService { sessions: sessions, directory: directory, options: options, routing: routing }) }
+    let handshakes = obsd_lane(builtin.to[i64](limits.handshakes), sessions.count, context, 8388608, obsd_handshake)
+    if handshakes == 0 { return 1 }
+    defer obsd_lane_join(handshakes, -1)
+    while true {
+        if obsd_shutdown_poll(watcher) > 0 { return 0 }
+        let deadline = obsd_now() + 50000000
+        let stream = obs_mtls_accept_on(manager, listener.fd, deadline)
+        if stream < 0 {
+            if stream == -2 || obsd_now() >= deadline { continue }
+            return if obsd_shutdown_poll(watcher) > 0 { 0 } else { 1 }
+        }
+        let Some(token) = sessions.claim(stream) else { unsafe { keel_tcp_close(stream) }; continue }
+        if !obsd_submit(handshakes, token) { unsafe { keel_tcp_close(stream) }; sessions.release(token) }
+    }
+    return 0
 }
 pub fn obsd_run(arguments: []String) -> i64 {
     if arguments.len() == 2 && (arguments[1] == "--version" || arguments[1] == "-V") {
@@ -288,13 +323,7 @@ pub fn obsd_run(arguments: []String) -> i64 {
     let mut listener = obs_mtls_listen(options.host, options.port, options.tls) catch { unsafe { keel_eprintln("kova-obsd: cannot listen") }; return 1 }; defer obs_mtls_listener_destroy(mut listener)
     println(f"kova-obsd listening on port {obs_mtls_port(listener)}")
     if unsafe { fflush(0) } != 0 { return 1 }
-    while true {
-        if obsd_shutdown_poll(watcher) > 0 { return 0 }
-        let arena = ArenaMgr.create(ByteSize.b(8388608)); let mut healthy = true
-        with (mem: arena) { healthy = obsd_serve(listener, directory, options) }
-        arena.destroy(); if !healthy { return if obsd_shutdown_poll(watcher) > 0 { 0 } else { 1 } }
-    }
-    return 0
+    return obsd_serve(listener, directory, options, watcher)
 }
 fn main() -> i64 {
     let arena = ArenaMgr.create(ByteSize.b(67108864)); defer arena.destroy()
