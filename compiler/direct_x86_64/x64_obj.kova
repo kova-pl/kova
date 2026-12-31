@@ -24,13 +24,14 @@ import stage1.opt.coff_x86_64_writer.{
 }
 import stage1.opt.dwarf5_ehframe_writer.{
     DwarfError, DwarfFunction, DwarfLine, DwarfLocal, build_elf_dwarf5_multifile_sections,
+    resolve_debug_tables,
 }
 import stage1.opt.elf64_direct_writer.{
     ELF_ALLOC, ELF_BIND_GLOBAL, ELF_BIND_LOCAL, ELF_BIND_WEAK, ELF_FUNC, ELF_OBJECT, ELF_WRITE,
-    ElfError, ElfExtraSection, ElfMachine, ElfRelocation, ElfSymbolEx,
+    ElfError, ElfExternalEx, ElfExtraSection, ElfMachine, ElfRelocation, ElfSymbolEx,
     R_X86_64_32, R_X86_64_64, R_X86_64_GOTPCREL, R_X86_64_GOTPCRELX,
     R_X86_64_PC32, R_X86_64_PLT32, R_X86_64_REX_GOTPCRELX,
-    STV_DEFAULT, STV_HIDDEN, STV_INTERNAL, STV_PROTECTED, build_elf64_relocatable_ex,
+    STV_DEFAULT, STV_HIDDEN, STV_INTERNAL, STV_PROTECTED, build_elf64_relocatable_full,
 }
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
@@ -135,6 +136,9 @@ fn push_u32_le(buf: DomainBytes, v: u32) -> Result[void, DirectError] {
     return Ok(void)
 }
 
+const UWOP_SAVE_NONVOL_FAR: u8 = 5
+const UWOP_SAVE_XMM128_FAR: u8 = 9
+
 // Map System V AMD64 DWARF register numbers to Win64 SEH register numbers.
 fn dwarf_x64_reg_to_win64(dwarf_reg: i32) -> Result[u8, DirectError] {
     return match dwarf_reg {
@@ -158,24 +162,93 @@ fn dwarf_x64_reg_to_win64(dwarf_reg: i32) -> Result[u8, DirectError] {
     }
 }
 
+// Map Win64 SEH register numbers back to System V AMD64 DWARF register numbers.
+fn win64_reg_to_dwarf_x64(wreg: u8) -> Result[i32, DirectError] {
+    return match wreg {
+        0 => Ok(0),   // RAX
+        1 => Ok(2),   // RCX
+        2 => Ok(1),   // RDX
+        3 => Ok(3),   // RBX
+        4 => Ok(7),   // RSP
+        5 => Ok(6),   // RBP
+        6 => Ok(4),   // RSI
+        7 => Ok(5),   // RDI
+        8 => Ok(8),
+        9 => Ok(9),
+        10 => Ok(10),
+        11 => Ok(11),
+        12 => Ok(12),
+        13 => Ok(13),
+        14 => Ok(14),
+        15 => Ok(15),
+        _ => Err(DirectError.Encode("unsupported Win64 SEH GPR number for DWARF x64")),
+    }
+}
+
+// Translate legacy `ObjUnwindOp`s recorded in `ObjUnit.unwind_ops` into ordered `ObjFrameEvent`s.
+pub fn translate_win64_ops_to_frame_events(info: ObjUnwindInfo, ops: DomainVec[ObjUnwindOp],
+                                           out_events: DomainVec[ObjFrameEvent]) -> Result[void, DirectError] {
+    let op_start = u32_to_i64(info.ops_start)
+    let op_len = u32_to_i64(info.ops_len)
+    if op_start < 0 || op_len < 0 || op_start > ops.len() || op_len > ops.len() - op_start {
+        return Err(DirectError.Encode("x64 legacy unwind_ops slice out of bounds"))
+    }
+    for i in 0..op_len {
+        let uop = ops.index_get(op_start + i)
+        let code_off = builtin.truncate[i32](builtin.to[i64](uop.code_offset))
+        if uop.op == UNWIND_OP_PUSH_NONVOL {
+            let dreg = win64_reg_to_dwarf_x64(uop.reg_or_info & 15)?
+            out_events.push(ObjFrameEvent { code_off: code_off, kind: ObjFrameEventKind.PushNonVol(dreg) })
+        } else if uop.op == UNWIND_OP_ALLOC_SMALL {
+            let bytes = builtin.truncate[i32](builtin.to[i64]((uop.reg_or_info & 15) + 1) * 8)
+            out_events.push(ObjFrameEvent { code_off: code_off, kind: ObjFrameEventKind.AllocStack(bytes) })
+        } else if uop.op == UNWIND_OP_ALLOC_LARGE {
+            let sz = u32_to_i64(uop.imm)
+            if sz > 2147483647 { return Err(DirectError.Encode("x64 legacy AllocStack exceeds i32 range")) }
+            out_events.push(ObjFrameEvent { code_off: code_off, kind: ObjFrameEventKind.AllocStack(builtin.truncate[i32](sz)) })
+        } else if uop.op == UNWIND_OP_SET_FPREG {
+            let dreg = win64_reg_to_dwarf_x64(info.frame_reg & 15)?
+            let scaled = builtin.truncate[i32](builtin.to[i64](info.frame_offset & 15) * 16)
+            out_events.push(ObjFrameEvent { code_off: code_off, kind: ObjFrameEventKind.SetFpReg(dreg, scaled) })
+        } else if uop.op == UNWIND_OP_SAVE_NONVOL {
+            let sz = u32_to_i64(uop.imm)
+            if sz > 2147483647 { return Err(DirectError.Encode("x64 legacy SaveNonVol exceeds i32 range")) }
+            let dreg = win64_reg_to_dwarf_x64(uop.reg_or_info & 15)?
+            out_events.push(ObjFrameEvent { code_off: code_off, kind: ObjFrameEventKind.SaveNonVol(dreg, builtin.truncate[i32](sz)) })
+        } else if uop.op == UNWIND_OP_SAVE_XMM128 {
+            let sz = u32_to_i64(uop.imm)
+            if sz > 2147483647 { return Err(DirectError.Encode("x64 legacy SaveXmm128 exceeds i32 range")) }
+            let xmm = builtin.truncate[i32](builtin.to[i64](uop.reg_or_info & 15))
+            out_events.push(ObjFrameEvent { code_off: code_off, kind: ObjFrameEventKind.SaveXmm128(xmm, builtin.truncate[i32](sz)) })
+        }
+    }
+    return Ok(void)
+}
+
 // Translate ordered `ObjFrameEvent` Win64 SEH events into `ObjUnwindOp` entries.
+// DWARF-only events (`DefCfa*`, `SaveReg`, `RestoreReg`, `RememberState`, `RestoreState`)
+// are filtered BEFORE checking Win64's u8 prologue code_offset limit.
 pub fn translate_frame_events_to_win64_ops(events: DomainVec[ObjFrameEvent], start: i64, count: i64,
                                            out_ops: DomainVec[ObjUnwindOp]) -> Result[void, DirectError] {
     for i in 0..count {
         let ev = events.index_get(start + i)
-        if ev.code_off < 0 || ev.code_off > 255 {
-            return Err(DirectError.Encode("win64 prologue code_off out of u8 range"))
-        }
-        let code_off = builtin.truncate[u8](builtin.bitcast[u64](builtin.to[i64](ev.code_off)))
         match ev.kind {
             ObjFrameEventKind.PushNonVol(dreg) => {
+                if ev.code_off < 0 || ev.code_off > 255 {
+                    return Err(DirectError.Encode("win64 prologue code_off out of u8 range"))
+                }
+                let code_off = builtin.truncate[u8](builtin.bitcast[u64](builtin.to[i64](ev.code_off)))
                 let wreg = dwarf_x64_reg_to_win64(dreg)?
                 out_ops.push(ObjUnwindOp { code_offset: code_off, op: UNWIND_OP_PUSH_NONVOL, reg_or_info: wreg, imm: 0 })
             },
             ObjFrameEventKind.AllocStack(bytes) => {
+                if ev.code_off < 0 || ev.code_off > 255 {
+                    return Err(DirectError.Encode("win64 prologue code_off out of u8 range"))
+                }
                 if bytes < 0 || (bytes & 7) != 0 {
                     return Err(DirectError.Encode("win64 AllocStack must be non-negative 8-byte aligned"))
                 }
+                let code_off = builtin.truncate[u8](builtin.bitcast[u64](builtin.to[i64](ev.code_off)))
                 if bytes >= 8 && bytes <= 128 {
                     let info = builtin.truncate[u8](builtin.bitcast[u64](builtin.to[i64](bytes / 8 - 1)))
                     out_ops.push(ObjUnwindOp { code_offset: code_off, op: UNWIND_OP_ALLOC_SMALL, reg_or_info: info, imm: 0 })
@@ -185,21 +258,33 @@ pub fn translate_frame_events_to_win64_ops(events: DomainVec[ObjFrameEvent], sta
                 }
             },
             ObjFrameEventKind.SetFpReg(dreg, _off) => {
+                if ev.code_off < 0 || ev.code_off > 255 {
+                    return Err(DirectError.Encode("win64 prologue code_off out of u8 range"))
+                }
+                let code_off = builtin.truncate[u8](builtin.bitcast[u64](builtin.to[i64](ev.code_off)))
                 let wreg = dwarf_x64_reg_to_win64(dreg)?
                 out_ops.push(ObjUnwindOp { code_offset: code_off, op: UNWIND_OP_SET_FPREG, reg_or_info: wreg, imm: 0 })
             },
             ObjFrameEventKind.SaveNonVol(dreg, off) => {
+                if ev.code_off < 0 || ev.code_off > 255 {
+                    return Err(DirectError.Encode("win64 prologue code_off out of u8 range"))
+                }
                 if off < 0 || (off & 7) != 0 {
                     return Err(DirectError.Encode("win64 SaveNonVol offset must be non-negative 8-byte aligned"))
                 }
+                let code_off = builtin.truncate[u8](builtin.bitcast[u64](builtin.to[i64](ev.code_off)))
                 let wreg = dwarf_x64_reg_to_win64(dreg)?
                 let imm = builtin.truncate[u32](builtin.bitcast[u64](builtin.to[i64](off)))
                 out_ops.push(ObjUnwindOp { code_offset: code_off, op: UNWIND_OP_SAVE_NONVOL, reg_or_info: wreg, imm: imm })
             },
             ObjFrameEventKind.SaveXmm128(xmm, off) => {
+                if ev.code_off < 0 || ev.code_off > 255 {
+                    return Err(DirectError.Encode("win64 prologue code_off out of u8 range"))
+                }
                 if xmm < 0 || xmm > 15 || off < 0 || (off & 15) != 0 {
                     return Err(DirectError.Encode("win64 SaveXmm128 reg or offset invalid"))
                 }
+                let code_off = builtin.truncate[u8](builtin.bitcast[u64](builtin.to[i64](ev.code_off)))
                 let wreg = builtin.truncate[u8](builtin.bitcast[u64](builtin.to[i64](xmm)))
                 let imm = builtin.truncate[u32](builtin.bitcast[u64](builtin.to[i64](off)))
                 out_ops.push(ObjUnwindOp { code_offset: code_off, op: UNWIND_OP_SAVE_XMM128, reg_or_info: wreg, imm: imm })
@@ -264,15 +349,35 @@ pub fn encode_win64_xdata(unit: ObjUnit, out_xdata: DomainBytes,
                 push_u8(codes, uop.code_offset)?
                 push_u8(codes, UNWIND_OP_SET_FPREG)?
             } else if uop.op == UNWIND_OP_SAVE_NONVOL {
-                push_u8(codes, uop.code_offset)?
-                push_u8(codes, ((uop.reg_or_info & 15) << 4) | UNWIND_OP_SAVE_NONVOL)?
-                let scaled = u32_to_i64(uop.imm) / 8
-                push_u16_le(codes, builtin.truncate[u16](builtin.bitcast[u64](scaled)))?
+                let off = u32_to_i64(uop.imm)
+                if (off & 7) != 0 {
+                    return Err(DirectError.Encode("win64 SaveNonVol offset must be 8-byte aligned"))
+                }
+                let scaled = off / 8
+                if scaled <= 65535 {
+                    push_u8(codes, uop.code_offset)?
+                    push_u8(codes, ((uop.reg_or_info & 15) << 4) | UNWIND_OP_SAVE_NONVOL)?
+                    push_u16_le(codes, builtin.truncate[u16](builtin.bitcast[u64](scaled)))?
+                } else {
+                    push_u8(codes, uop.code_offset)?
+                    push_u8(codes, ((uop.reg_or_info & 15) << 4) | UWOP_SAVE_NONVOL_FAR)?
+                    push_u32_le(codes, uop.imm)?
+                }
             } else if uop.op == UNWIND_OP_SAVE_XMM128 {
-                push_u8(codes, uop.code_offset)?
-                push_u8(codes, ((uop.reg_or_info & 15) << 4) | UNWIND_OP_SAVE_XMM128)?
-                let scaled = u32_to_i64(uop.imm) / 16
-                push_u16_le(codes, builtin.truncate[u16](builtin.bitcast[u64](scaled)))?
+                let off = u32_to_i64(uop.imm)
+                if (off & 15) != 0 {
+                    return Err(DirectError.Encode("win64 SaveXmm128 offset must be 16-byte aligned"))
+                }
+                let scaled = off / 16
+                if scaled <= 65535 {
+                    push_u8(codes, uop.code_offset)?
+                    push_u8(codes, ((uop.reg_or_info & 15) << 4) | UNWIND_OP_SAVE_XMM128)?
+                    push_u16_le(codes, builtin.truncate[u16](builtin.bitcast[u64](scaled)))?
+                } else {
+                    push_u8(codes, uop.code_offset)?
+                    push_u8(codes, ((uop.reg_or_info & 15) << 4) | UWOP_SAVE_XMM128_FAR)?
+                    push_u32_le(codes, uop.imm)?
+                }
             }
             oi -= 1
         }
@@ -333,7 +438,8 @@ pub fn serialize_x64_object(target: DirectTarget, unit: ObjUnit,
 // ---------------------------------------------------------------------------
 pub struct Elf64X64Emitter {}
 
-fn build_x64_dwarf_functions(unit: ObjUnit, out_fns: DomainVec[DwarfFunction]) {
+fn build_x64_dwarf_functions(unit: ObjUnit, out_fns: DomainVec[DwarfFunction],
+                             out_events: DomainVec[ObjFrameEvent]) -> Result[void, DirectError] {
     let emit_debug = unit.debug_files.len() > 0
     for i in 0..unit.unwind_infos.len() {
         let frame = unit.unwind_infos.index_get(i)
@@ -377,6 +483,21 @@ fn build_x64_dwarf_functions(unit: ObjUnit, out_fns: DomainVec[DwarfFunction]) {
                 }
             }
         }
+        let ev_start = out_events.len()
+        if frame.frame_events_len > 0 {
+            let fs = u32_to_i64(frame.frame_events_start)
+            let fc = u32_to_i64(frame.frame_events_len)
+            for k in 0..fc {
+                out_events.push(unit.frame_events.index_get(fs + k))
+            }
+        } else if frame.ops_len > 0 {
+            translate_win64_ops_to_frame_events(frame, unit.unwind_ops, out_events) catch err {
+                lines.drop()
+                locals.drop()
+                return Err(err)
+            }
+        }
+        let ev_len = out_events.len() - ev_start
         out_fns.push(DwarfFunction {
             name: unit.syms.index_get(u32_to_i64(frame.func_sym_id)).name,
             offset: begin,
@@ -386,11 +507,12 @@ fn build_x64_dwarf_functions(unit: ObjUnit, out_fns: DomainVec[DwarfFunction]) {
             frame_restored_at: None,
             decl_file: decl_file,
             decl_line: decl_line,
-            events_start: u32_to_i64(frame.frame_events_start),
-            events_len: u32_to_i64(frame.frame_events_len),
+            events_start: ev_start,
+            events_len: ev_len,
             uses_frame_ptr: frame.uses_frame_ptr,
         })
     }
+    return Ok(void)
 }
 
 fn destroy_x64_dwarf_functions(fns: DomainVec[DwarfFunction]) {
@@ -406,7 +528,7 @@ impl X64ObjEmitter for Elf64X64Emitter {
     fn emit_object(self, unit: ObjUnit, source: String) -> Result[DomainBytes, DirectError] {
         let defs = DomainVec[ElfSymbolEx].new()
         defer defs.drop()
-        let externs = DomainVec[String].new()
+        let externs = DomainVec[ElfExternalEx].new()
         defer externs.drop()
         let text_relocs = DomainVec[ElfRelocation].new()
         defer text_relocs.drop()
@@ -420,7 +542,12 @@ impl X64ObjEmitter for Elf64X64Emitter {
         for i in 0..unit.syms.len() {
             let sym = unit.syms.index_get(i)
             match sym.kind {
-                ObjSymKind.ExternUndef => { externs.push(sym.name) },
+                ObjSymKind.ExternUndef => {
+                    externs.push(ElfExternalEx {
+                        name: sym.name,
+                        visibility: elf_visibility(sym.visibility),
+                    })
+                },
                 _ => {
                     let kind: u8 = match sym.kind {
                         ObjSymKind.LocalFunc => ELF_FUNC,
@@ -474,13 +601,15 @@ impl X64ObjEmitter for Elf64X64Emitter {
         if unit.unwind_infos.len() > 0 {
             let dwarf_fns = DomainVec[DwarfFunction].new()
             defer destroy_x64_dwarf_functions(dwarf_fns)
-            build_x64_dwarf_functions(unit, dwarf_fns)
-            let file_dirs = DomainVec[i64].new()
-            defer file_dirs.drop()
-            let emit_debug = unit.debug_files.len() > 0
+            let synth_events = DomainVec[ObjFrameEvent].new()
+            defer synth_events.drop()
+            build_x64_dwarf_functions(unit, dwarf_fns, synth_events)?
+            let tables = resolve_debug_tables(unit.debug_dirs, unit.debug_files)
+            defer tables.destroy()
+            let emit_debug = tables.files.len() > 0
             let debug_secs = build_elf_dwarf5_multifile_sections(
-                ElfMachine.X86_64, unit.debug_dirs, unit.debug_files, file_dirs,
-                unit.text.len(), dwarf_fns, unit.frame_events, emit_debug,
+                ElfMachine.X86_64, tables.dirs, tables.files, tables.file_dir_indices,
+                unit.text.len(), dwarf_fns, synth_events, emit_debug,
             ) catch err {
                 return Err(dwarf_error_to_direct(err, "x64 elf64 dwarf5/eh_frame"))
             }
@@ -488,7 +617,7 @@ impl X64ObjEmitter for Elf64X64Emitter {
             for i in 0..debug_secs.sections.len() {
                 extras.push(debug_secs.sections.index_get(i))
             }
-            let out = build_elf64_relocatable_ex(
+            let out = build_elf64_relocatable_full(
                 ElfMachine.X86_64, src_name, unit.text, defs, externs, text_relocs, extras,
             ) catch err {
                 return Err(elf_error_to_direct(err, "x64 elf64 writer"))
@@ -496,7 +625,7 @@ impl X64ObjEmitter for Elf64X64Emitter {
             return Ok(out)
         }
 
-        let out = build_elf64_relocatable_ex(
+        let out = build_elf64_relocatable_full(
             ElfMachine.X86_64, src_name, unit.text, defs, externs, text_relocs, extras,
         ) catch err {
             return Err(elf_error_to_direct(err, "x64 elf64 writer"))

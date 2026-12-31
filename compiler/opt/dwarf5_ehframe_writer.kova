@@ -13,6 +13,68 @@ import stage1.direct_common.direct_frame.{
 }
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
+import std.text.{byte_at, byte_slice}
+
+pub struct ResolvedDebugTables {
+    pub dirs: DomainVec[String],
+    pub files: DomainVec[String],
+    pub file_dir_indices: DomainVec[i64],
+}
+
+impl ResolvedDebugTables {
+    pub fn destroy(self) {
+        self.dirs.drop()
+        self.files.drop()
+        self.file_dir_indices.drop()
+    }
+}
+
+fn find_or_push_dir(dirs: DomainVec[String], dir: String) -> i64 {
+    for i in 0..dirs.len() {
+        if dirs.index_get(i) == dir { return i }
+    }
+    let idx = dirs.len()
+    dirs.push(dir)
+    return idx
+}
+
+fn last_path_sep(path: String) -> i64 {
+    let mut i = path.len() - 1
+    while i >= 0 {
+        let b = byte_at(path, i)
+        if b == 47 || b == 92 { return i } // '/' or '\\'
+        i -= 1
+    }
+    return -1
+}
+
+// Resolve directory and per-file directory index tables from `debug_dirs` + `debug_files`.
+// When a file entry contains a directory prefix (`/` or `\`), splits it into `(dir, base)`
+// and matches or inserts `dir` in the directory table so DWARF5 preserves per-file dirs.
+pub fn resolve_debug_tables(raw_dirs: DomainVec[String], raw_files: DomainVec[String]) -> ResolvedDebugTables {
+    let dirs = DomainVec[String].new()
+    let files = DomainVec[String].new()
+    let file_dir_indices = DomainVec[i64].new()
+    for i in 0..raw_dirs.len() {
+        let _ = find_or_push_dir(dirs, raw_dirs.index_get(i))
+    }
+    for i in 0..raw_files.len() {
+        let full = raw_files.index_get(i)
+        let sep = last_path_sep(full)
+        if sep >= 0 && sep + 1 < full.len() {
+            let dir = if sep == 0 { "/" } else { byte_slice(full, 0, sep) }
+            let base = byte_slice(full, sep + 1, full.len())
+            let di = find_or_push_dir(dirs, dir)
+            files.push(base)
+            file_dir_indices.push(di)
+        } else {
+            let di = if dirs.len() > 0 { 0 } else { find_or_push_dir(dirs, ".") }
+            files.push(full)
+            file_dir_indices.push(di)
+        }
+    }
+    return ResolvedDebugTables { dirs: dirs, files: files, file_dir_indices: file_dir_indices }
+}
 
 pub enum DwarfError { InvalidSource, InvalidFunction, InvalidLine, InvalidLocal, Object(ElfError) }
 
@@ -621,12 +683,11 @@ fn encode_events_fde_cfi(out: DomainBytes, arm: bool, span_size: i64,
                 saved_sp_offs.push(sp_cfa_off)
             },
             ObjFrameEventKind.RestoreState => {
+                if saved_regs.len() == 0 { return Err(ElfError.InvalidSymbol) }
                 binary_le(out, 0x0b, 1)? // DW_CFA_restore_state
-                if saved_regs.len() > 0 {
-                    cfa_reg = saved_regs.pop() ?? sp_reg
-                    cfa_off = saved_offs.pop() ?? 0
-                    sp_cfa_off = saved_sp_offs.pop() ?? 0
-                }
+                cfa_reg = saved_regs.pop() ?? sp_reg
+                cfa_off = saved_offs.pop() ?? 0
+                sp_cfa_off = saved_sp_offs.pop() ?? 0
             },
             ObjFrameEventKind.PushNonVol(reg) => {
                 sp_cfa_off += 8

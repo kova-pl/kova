@@ -6,8 +6,10 @@
 package stage1.direct_aarch64.arm64_obj
 
 import stage1.direct_common.direct_frame.{
+    ARM64_FP_CFA_OFFSET, ARM64_LR_CFA_OFFSET,
+    DWARF_ARM64_FP, DWARF_ARM64_LR,
     DWARF_ARM64_V8, DWARF_ARM64_V15, DWARF_ARM64_X19, DWARF_ARM64_X28,
-    ObjFrameEventKind, arm64_compact_unwind_encoding,
+    ObjFrameEventKind, arm64_compact_unwind_encoding, arm64_saved_pair_cfa_offsets,
 }
 import stage1.direct_common.direct_obj.{
     ObjDebugLoc, ObjRelocEntry, ObjRelocKind, ObjSection, ObjSymDef, ObjSymKind, ObjSymVisibility,
@@ -16,13 +18,14 @@ import stage1.direct_common.direct_obj.{
 import stage1.direct_common.direct_types.{DirectError, DirectTarget, align_up, i64_to_u32, u32_to_i64}
 import stage1.opt.dwarf5_ehframe_writer.{
     DwarfError, DwarfFunction, DwarfLine, DwarfLocal, build_elf_dwarf5_multifile_sections,
+    resolve_debug_tables,
 }
 import stage1.opt.elf64_direct_writer.{
     ELF_ALLOC, ELF_BIND_GLOBAL, ELF_BIND_LOCAL, ELF_BIND_WEAK, ELF_FUNC, ELF_OBJECT, ELF_WRITE,
-    ElfError, ElfExtraSection, ElfMachine, ElfRelocation, ElfSymbolEx,
+    ElfError, ElfExternalEx, ElfExtraSection, ElfMachine, ElfRelocation, ElfSymbolEx,
     R_AARCH64_ABS64, R_AARCH64_ADD_ABS_LO12_NC, R_AARCH64_ADR_GOT_PAGE, R_AARCH64_ADR_PREL_PG_HI21,
     R_AARCH64_CALL26, R_AARCH64_JUMP26, R_AARCH64_LD64_GOT_LO12_NC, R_AARCH64_PREL32,
-    STV_DEFAULT, STV_HIDDEN, STV_INTERNAL, STV_PROTECTED, build_elf64_relocatable_ex,
+    STV_DEFAULT, STV_HIDDEN, STV_INTERNAL, STV_PROTECTED, build_elf64_relocatable_full,
 }
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
@@ -162,44 +165,90 @@ pub fn macho_compact_unwind_reloc(offset: i64, macho_sym_idx: u32, out: DomainBy
     return Ok(void)
 }
 
-fn popcount_u32(value: u32) -> i32 {
-    let mut rem = value
-    let mut count: i32 = 0
-    while rem != 0 {
-        rem = rem & (rem - (1 as u32))
-        count += 1
+pub const ARM64_CU_MODE_DWARF: u32 = 0x03000000
+
+// Return `k` in `0..=max_pairs` when `mask == (1 << (2*k)) - 1` (complete consecutive pairs from 0).
+// Returns -1 for singleton registers, gaps, or out-of-range masks.
+fn consecutive_pair_count(mask: u32, max_pairs: i32) -> i32 {
+    for k in 0..(max_pairs + 1) {
+        let bits = builtin.truncate[u32](k * 2)
+        let expected: u32 = if bits == 0 { 0 } else { ((1 as u32) << bits) - (1 as u32) }
+        if mask == expected { return builtin.truncate[i32](k) }
     }
-    return count
+    return -1
 }
 
+// Derive Apple ARM64 `__compact_unwind` encoding strictly from canonical frame-pointer
+// prologue rules: complete consecutive pairs starting at x19/x20 and d8/d9 with canonical
+// CFA-relative offsets `-(24 + 16*j)` and `-(32 + 16*j)`. Unrepresentable layouts fall back
+// to `UNWIND_ARM64_MODE_DWARF` (0x03000000).
 pub fn derive_arm64_compact_unwind(unit: ObjUnit, frame: ObjUnwindInfo) -> u32 {
+    if !frame.uses_frame_ptr { return ARM64_CU_MODE_DWARF }
     if frame.frame_events_len > 0 {
         let start = u32_to_i64(frame.frame_events_start)
         let count = u32_to_i64(frame.frame_events_len)
+        if start < 0 || count < 0 || start > unit.frame_events.len() || count > unit.frame_events.len() - start {
+            return ARM64_CU_MODE_DWARF
+        }
+        let reg_offs = DomainVec[i32].new()
+        defer reg_offs.drop()
+        for _ in 0..18 { reg_offs.push(0) }
         let mut gpr_bits: u32 = 0
         let mut fp_bits: u32 = 0
         for i in 0..count {
             let ev = unit.frame_events.index_get(start + i)
-            let reg: i32 = match ev.kind {
-                ObjFrameEventKind.SaveReg(r, _) => r,
-                ObjFrameEventKind.SaveNonVol(r, _) => r,
-                ObjFrameEventKind.SaveXmm128(r, _) => if r >= 0 && r < 32 { 64 + r } else { r },
-                _ => -1,
-            }
-            if reg >= DWARF_ARM64_X19 && reg <= DWARF_ARM64_X28 {
-                let bit = builtin.truncate[u32](reg - DWARF_ARM64_X19)
-                gpr_bits = gpr_bits | ((1 as u32) << bit)
-            } else if reg >= DWARF_ARM64_V8 && reg <= DWARF_ARM64_V15 {
-                let bit = builtin.truncate[u32](reg - DWARF_ARM64_V8)
-                fp_bits = fp_bits | ((1 as u32) << bit)
+            match ev.kind {
+                ObjFrameEventKind.SaveReg(reg, off) => {
+                    if reg == DWARF_ARM64_FP {
+                        if off != ARM64_FP_CFA_OFFSET { return ARM64_CU_MODE_DWARF }
+                    } else if reg == DWARF_ARM64_LR {
+                        if off != ARM64_LR_CFA_OFFSET { return ARM64_CU_MODE_DWARF }
+                    } else if reg >= DWARF_ARM64_X19 && reg <= DWARF_ARM64_X28 {
+                        let slot = builtin.to[i64](reg - DWARF_ARM64_X19)
+                        let bit = (1 as u32) << builtin.truncate[u32](slot)
+                        if (gpr_bits & bit) != 0 && reg_offs.index_get(slot) != off { return ARM64_CU_MODE_DWARF }
+                        gpr_bits = gpr_bits | bit
+                        let mut ro = reg_offs
+                        ro.index_set(slot, off)
+                    } else if reg >= DWARF_ARM64_V8 && reg <= DWARF_ARM64_V15 {
+                        let idx = builtin.to[i64](reg - DWARF_ARM64_V8)
+                        let slot = 10 + idx
+                        let bit = (1 as u32) << builtin.truncate[u32](idx)
+                        if (fp_bits & bit) != 0 && reg_offs.index_get(slot) != off { return ARM64_CU_MODE_DWARF }
+                        fp_bits = fp_bits | bit
+                        let mut ro = reg_offs
+                        ro.index_set(slot, off)
+                    } else {
+                        return ARM64_CU_MODE_DWARF
+                    }
+                },
+                ObjFrameEventKind.SaveNonVol(_, _) => { return ARM64_CU_MODE_DWARF },
+                ObjFrameEventKind.SaveXmm128(_, _) => { return ARM64_CU_MODE_DWARF },
+                _ => {},
             }
         }
-        let gpr_pairs = (popcount_u32(gpr_bits) + 1) / 2
-        let fp_pairs = (popcount_u32(fp_bits) + 1) / 2
+        let gpr_pairs = consecutive_pair_count(gpr_bits, 5)
+        let fp_pairs = consecutive_pair_count(fp_bits, 4)
+        if gpr_pairs < 0 || fp_pairs < 0 { return ARM64_CU_MODE_DWARF }
+        for k in 0..gpr_pairs {
+            let (cfa0, cfa1) = arm64_saved_pair_cfa_offsets(builtin.truncate[i32](k))
+            let base = k * 2
+            if reg_offs.index_get(base) != cfa0 || reg_offs.index_get(base + 1) != cfa1 {
+                return ARM64_CU_MODE_DWARF
+            }
+        }
+        for k in 0..fp_pairs {
+            let (cfa0, cfa1) = arm64_saved_pair_cfa_offsets(gpr_pairs + builtin.truncate[i32](k))
+            let base = 10 + k * 2
+            if reg_offs.index_get(base) != cfa0 || reg_offs.index_get(base + 1) != cfa1 {
+                return ARM64_CU_MODE_DWARF
+            }
+        }
         return arm64_compact_unwind_encoding(gpr_pairs, fp_pairs)
     }
-    let gpr_pairs = (popcount_u32(builtin.to[u32](frame.saved_gpr_mask)) + 1) / 2
-    let fp_pairs = (popcount_u32(builtin.to[u32](frame.saved_xmm_mask)) + 1) / 2
+    let gpr_pairs = consecutive_pair_count(builtin.to[u32](frame.saved_gpr_mask), 5)
+    let fp_pairs = consecutive_pair_count(builtin.to[u32](frame.saved_xmm_mask), 4)
+    if gpr_pairs < 0 || fp_pairs < 0 { return ARM64_CU_MODE_DWARF }
     return arm64_compact_unwind_encoding(gpr_pairs, fp_pairs)
 }
 
@@ -280,9 +329,11 @@ fn dwarf_info(unit: ObjUnit, sections: DomainVec[MachSection]) -> Result[void, D
     put_le(out, 8, 1)?
     put_zeroes(out, 4)? // abbreviation offset
     put_le(out, 1, 1)?
-    let _ = append_cstr(out, unit.debug_files.index_get(0))?
-    let comp_dir = if unit.debug_dirs.len() > 0 { unit.debug_dirs.index_get(0) } else { "." }
-    let _ = append_cstr(out, comp_dir)?
+    let tables = resolve_debug_tables(unit.debug_dirs, unit.debug_files)
+    defer tables.destroy()
+    let _ = append_cstr(out, tables.files.index_get(0))?
+    let di0 = tables.file_dir_indices.index_get(0)
+    let _ = append_cstr(out, tables.dirs.index_get(di0))?
     put_zeroes(out, 4)? // stmt_list
     text_address(info, 0)?
     put_le(out, builtin.bitcast[u64](unit.text.len()), 8)?
@@ -338,21 +389,18 @@ fn dwarf_lines(unit: ObjUnit, sections: DomainVec[MachSection]) -> Result[void, 
     for byte in [1, 1, 1, 251, 14, 13, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1] {
         put_le(out, builtin.lossy_to[u64](byte), 1)?
     }
-    put_le(out, 0x010801, 3)? // path/string
-    if unit.debug_dirs.len() > 0 {
-        append_uleb(out, builtin.bitcast[u64](unit.debug_dirs.len()))?
-        for i in 0..unit.debug_dirs.len() {
-            let _ = append_cstr(out, unit.debug_dirs.index_get(i))?
-        }
-    } else {
-        append_uleb(out, 1)?
-        let _ = append_cstr(out, ".")?
+    let tables = resolve_debug_tables(unit.debug_dirs, unit.debug_files)
+    defer tables.destroy()
+    put_le(out, 0x080101, 3)? // 1 format entry: DW_LNCT_path (1), DW_FORM_string (8)
+    append_uleb(out, builtin.bitcast[u64](tables.dirs.len()))?
+    for i in 0..tables.dirs.len() {
+        let _ = append_cstr(out, tables.dirs.index_get(i))?
     }
     put_le(out, 0x0f02080102, 5)? // path/string, directory index/udata
-    append_uleb(out, builtin.bitcast[u64](unit.debug_files.len()))?
-    for i in 0..unit.debug_files.len() {
-        let _ = append_cstr(out, unit.debug_files.index_get(i))?
-        put_zeroes(out, 1)?
+    append_uleb(out, builtin.bitcast[u64](tables.files.len()))?
+    for i in 0..tables.files.len() {
+        let _ = append_cstr(out, tables.files.index_get(i))?
+        append_uleb(out, builtin.lossy_to[u64](tables.file_dir_indices.index_get(i)))?
     }
     length32(out, header)?
     let mut j: i64 = 0
@@ -851,13 +899,17 @@ fn build_elf_dwarf_functions(unit: ObjUnit, out_fns: DomainVec[DwarfFunction]) {
                 }
             }
         }
+        let mut restored_at: Option[i64] = None
+        if frame.frame_events_len == 0 && frame.uses_frame_ptr && (end - begin) >= 16 && (end - begin) % 4 == 0 {
+            restored_at = Some(end - 4)
+        }
         out_fns.push(DwarfFunction {
             name: unit.syms.index_get(u32_to_i64(frame.func_sym_id)).name,
             offset: begin,
             size: end - begin,
             lines: lines,
             locals: locals,
-            frame_restored_at: None,
+            frame_restored_at: restored_at,
             decl_file: decl_file,
             decl_line: decl_line,
             events_start: u32_to_i64(frame.frame_events_start),
@@ -880,7 +932,7 @@ impl Arm64ObjEmitter for Elf64Arm64Emitter {
     fn emit_object(self, unit: ObjUnit, source: String) -> Result[DomainBytes, DirectError] {
         let defs = DomainVec[ElfSymbolEx].new()
         defer defs.drop()
-        let externs = DomainVec[String].new()
+        let externs = DomainVec[ElfExternalEx].new()
         defer externs.drop()
         let text_relocs = DomainVec[ElfRelocation].new()
         defer text_relocs.drop()
@@ -894,7 +946,12 @@ impl Arm64ObjEmitter for Elf64Arm64Emitter {
         for i in 0..unit.syms.len() {
             let sym = unit.syms.index_get(i)
             match sym.kind {
-                ObjSymKind.ExternUndef => { externs.push(sym.name) },
+                ObjSymKind.ExternUndef => {
+                    externs.push(ElfExternalEx {
+                        name: sym.name,
+                        visibility: elf_visibility(sym.visibility),
+                    })
+                },
                 _ => {
                     let kind: u8 = match sym.kind {
                         ObjSymKind.LocalFunc => ELF_FUNC,
@@ -954,11 +1011,11 @@ impl Arm64ObjEmitter for Elf64Arm64Emitter {
             let dwarf_fns = DomainVec[DwarfFunction].new()
             defer destroy_elf_dwarf_functions(dwarf_fns)
             build_elf_dwarf_functions(unit, dwarf_fns)
-            let file_dirs = DomainVec[i64].new()
-            defer file_dirs.drop()
-            let emit_debug = unit.debug_files.len() > 0
+            let tables = resolve_debug_tables(unit.debug_dirs, unit.debug_files)
+            defer tables.destroy()
+            let emit_debug = tables.files.len() > 0
             let debug_secs = build_elf_dwarf5_multifile_sections(
-                ElfMachine.AArch64, unit.debug_dirs, unit.debug_files, file_dirs,
+                ElfMachine.AArch64, tables.dirs, tables.files, tables.file_dir_indices,
                 unit.text.len(), dwarf_fns, unit.frame_events, emit_debug,
             ) catch err {
                 return Err(dwarf_error_to_direct(err, "arm64 elf64 dwarf5/eh_frame"))
@@ -967,7 +1024,7 @@ impl Arm64ObjEmitter for Elf64Arm64Emitter {
             for i in 0..debug_secs.sections.len() {
                 extras.push(debug_secs.sections.index_get(i))
             }
-            let out = build_elf64_relocatable_ex(
+            let out = build_elf64_relocatable_full(
                 ElfMachine.AArch64, src_name, unit.text, defs, externs, text_relocs, extras,
             ) catch err {
                 return Err(elf_error_to_direct(err, "arm64 elf64 writer"))
@@ -975,7 +1032,7 @@ impl Arm64ObjEmitter for Elf64Arm64Emitter {
             return Ok(out)
         }
 
-        let out = build_elf64_relocatable_ex(
+        let out = build_elf64_relocatable_full(
             ElfMachine.AArch64, src_name, unit.text, defs, externs, text_relocs, extras,
         ) catch err {
             return Err(elf_error_to_direct(err, "arm64 elf64 writer"))

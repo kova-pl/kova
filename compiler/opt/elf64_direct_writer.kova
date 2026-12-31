@@ -78,6 +78,11 @@ pub struct ElfRelocation {
     pub addend: i64,
 }
 
+pub struct ElfExternalEx {
+    pub name: String,
+    pub visibility: u8 = STV_DEFAULT,
+}
+
 // Additional file-backed PROGBITS, including DWARF and unwind sections.
 pub struct ElfExtraSection {
     pub name: String,
@@ -273,6 +278,17 @@ pub fn build_elf64_relocatable(machine: ElfMachine, source: String, text: Domain
 pub fn build_elf64_relocatable_ex(machine: ElfMachine, source: String, text: DomainBytes,
     definitions: DomainVec[ElfSymbolEx], externals: DomainVec[String], text_relocations: DomainVec[ElfRelocation],
     extras: DomainVec[ElfExtraSection]) -> Result[DomainBytes, ElfError] {
+    let externs_ex = DomainVec[ElfExternalEx].new()
+    defer externs_ex.drop()
+    for i in 0..externals.len() {
+        externs_ex.push(ElfExternalEx { name: externals.index_get(i), visibility: STV_DEFAULT })
+    }
+    return build_elf64_relocatable_full(machine, source, text, definitions, externs_ex, text_relocations, extras)
+}
+
+pub fn build_elf64_relocatable_full(machine: ElfMachine, source: String, text: DomainBytes,
+    definitions: DomainVec[ElfSymbolEx], externals: DomainVec[ElfExternalEx], text_relocations: DomainVec[ElfRelocation],
+    extras: DomainVec[ElfExtraSection]) -> Result[DomainBytes, ElfError] {
     let out = binary_buffer(ELF_HEADER_SIZE)?
     encode_elf_ex(out, machine, source, text, definitions, externals, text_relocations, extras) catch error {
         out.drop()
@@ -282,7 +298,7 @@ pub fn build_elf64_relocatable_ex(machine: ElfMachine, source: String, text: Dom
 }
 
 fn encode_elf_ex(out: DomainBytes, machine: ElfMachine, source: String, text: DomainBytes,
-    definitions: DomainVec[ElfSymbolEx], externals: DomainVec[String], text_relocations: DomainVec[ElfRelocation],
+    definitions: DomainVec[ElfSymbolEx], externals: DomainVec[ElfExternalEx], text_relocations: DomainVec[ElfRelocation],
     extras: DomainVec[ElfExtraSection]) -> Result[void, ElfError] {
     if !binary_name_valid(source) { return Err(ElfError.InvalidName) }
     if extras.len() >= 0xff00 - 6 { return Err(ElfError.TooLarge) }
@@ -373,11 +389,12 @@ fn encode_elf_ex(out: DomainBytes, machine: ElfMachine, source: String, text: Do
     i = 0
     while i < externals.len() {
         let external = externals.index_get(i)
-        if !binary_name_valid(external) { return Err(ElfError.InvalidName) }
-        if !symbols.contains(external) {
-            let name = append_string(strings, external)?
-            let _ = symbols.insert(external, builtin.lossy_to[u64](symtab.len() / SYMBOL_SIZE))
-            append_symbol(symtab, name, 0x10, 0, 0, 0, 0)? // STB_GLOBAL, SHN_UNDEF.
+        if !binary_name_valid(external.name) { return Err(ElfError.InvalidName) }
+        if external.visibility > STV_PROTECTED { return Err(ElfError.InvalidSymbol) }
+        if !symbols.contains(external.name) {
+            let name = append_string(strings, external.name)?
+            let _ = symbols.insert(external.name, builtin.lossy_to[u64](symtab.len() / SYMBOL_SIZE))
+            append_symbol(symtab, name, 0x10, builtin.to[u64](external.visibility), 0, 0, 0)? // STB_GLOBAL, SHN_UNDEF.
         }
         i += 1
     }
