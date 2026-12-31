@@ -83,3 +83,9 @@ assert failures(rank) == [("stalled", "loop_termination_decreases")]
 
 shrink = verify("effects/shrink.kova", expected="failed")
 assert failures(shrink) == [("shrink", "index_bounds")], failures(shrink)
+
+repeat = differential("places/repeat_test.kova")
+for fn in ("empty", "repeated"):
+    assert sum(v["function"] == fn and v["goal"] == "overflow_add" for v in repeat) == 1
+trap = verify("places/repeat_trap.kova", expected="failed")
+assert failures(trap) == [("empty_trap", "div_by_zero")], failures(trap)
