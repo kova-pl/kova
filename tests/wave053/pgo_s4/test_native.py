@@ -96,6 +96,7 @@ class Native(unittest.TestCase):
         for i, jump, trap in ((17, "cbnz", "brk"), (19, "jne", "ud2")):
             asm = self.code(i)
             self.assertLess(asm.index(jump), asm.index("0xde"))
+            self.assertNotRegex(asm[asm.index(jump):asm.index("0xde")], r"\b(?:b|jmp)\s+0x")
             self.assertLess(asm.index("0xde"), asm.index(trap))
             self.assertLess(self.code(i-1).index(trap), self.code(i-1).index("0xde"))
 
