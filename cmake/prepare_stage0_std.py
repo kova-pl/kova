@@ -363,6 +363,8 @@ def rewrite_seed_key_adapters(path):
 def apply_seed_manifest_default(destination):
     workspace = destination / "std/sys/workspace/workspace.kova"
     source = workspace.read_text(encoding="utf-8")
+    if "lint: None" in source:
+        return
     ctor = "return BuildManifest {"
     if source.count(ctor) != 1:
         raise ValueError("expected one BuildManifest constructor in Tier 0")
@@ -398,6 +400,13 @@ def adapt_seed_tasks(directory):
                             "if pressure > 0 && state.policy.max_reclaim_backlog > 0 &&")
     with admission.open("w", encoding="utf-8", newline="\n") as stream:
         stream.write(source)
+
+    # KOV-2183B structured concurrency modules use 0.5.2 send/scoped callable
+    # syntax and are not imported by Stage-0 compiler sources.
+    for extra in ("join.kova", "join_set.kova", "race.kova", "supervisor.kova"):
+        extra_path = directory / extra
+        if extra_path.exists():
+            extra_path.unlink()
 
 
 def apply_seed_key_adapters(destination):
