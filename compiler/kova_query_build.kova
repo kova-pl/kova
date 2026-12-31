@@ -5147,21 +5147,33 @@ fn qbuild_tv_options(cfg: QbuildBackendConfig, target: LilTarget, is_entry: bool
     }
 }
 
-fn qbuild_write_evidence(e: ArtifactEvidence, path: String, cfg: QbuildBackendConfig,
-                         exe: String, llvm_only: bool) -> Result[void, String] {
-    let bytes = qbuild_read_file_bytes(path)?
-    defer bytes.drop()
-    let compiler = hfc_file_digest_cached(exe, "")?
-    let json = artifact_manifest(e, path, bytes, compiler, qbuild_resolve_direct_triple(cfg.target_triple),
-        cfg.codegen_mode, llvm_only)?
-    let sidecar = path + ".kova.opt-evidence.json"
-    let data = DomainBytes.from_str(json + "\n") catch { return Err("cannot allocate evidence manifest") }
-    defer data.drop()
-    let (dir, tmp) = qbuild_make_staged_output(sidecar, blake3_hex(json))?
-    defer qbuild_cleanup_staged_dir(dir)
-    qbuild_write_file_bytes(tmp, data)?
-    let _ = qbuild_atomic_install_output(dir, tmp, sidecar)?
-    return Ok(void)
+const QBUILD_EVIDENCE_SUFFIX: String = ".kova.opt-evidence.json"
+
+// The caller holds the canonical output lock through both swaps and cache publication.
+// Never derive a build ID or digest from a path another build can replace.
+fn qbuild_install_artifact(dir: String, tmp: String, output: String, e: ArtifactEvidence,
+                           cfg: QbuildBackendConfig, exe: String, llvm_only: bool,
+                           record: bool) -> Result[Option[QueryFileStat], String] {
+    let staged = tmp + QBUILD_EVIDENCE_SUFFIX
+    let sidecar = output + QBUILD_EVIDENCE_SUFFIX
+    if record {
+        let bytes = qbuild_read_file_bytes(tmp)?
+        defer bytes.drop()
+        let compiler = hfc_file_digest_cached(exe, "")?
+        let json = artifact_manifest(e, tmp, bytes, compiler, qbuild_resolve_direct_triple(cfg.target_triple),
+            cfg.codegen_mode, llvm_only)?
+        let data = DomainBytes.from_str(json + "\n") catch { return Err("cannot allocate evidence manifest") }
+        defer data.drop()
+        qbuild_write_file_bytes(staged, data)?
+    }
+    // A failed second rename must never leave stale evidence next to new bytes.
+    if scan_file_exists(sidecar) {
+        let _ = unsafe { keel_remove_file(sidecar) }
+        if scan_file_exists(sidecar) { return Err("cannot retire prior evidence: " + sidecar) }
+    }
+    let installed = qbuild_atomic_install_output(dir, tmp, output)?
+    if record { let _ = qbuild_atomic_install_output(dir, staged, sidecar)? }
+    return Ok(installed)
 }
 
 fn qbuild_render_package_ll(db: QueryDb, pid: u32, is_entry: bool, target: LilTarget,
@@ -5936,10 +5948,13 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             if llvm_only && plan.output_specified {
                 let ir = DomainBytes.from_str(rendered) catch { return qbuild_err("cannot allocate LLVM output") }
                 defer ir.drop()
-                qbuild_write_file_bytes(output_early, ir) catch err { return qbuild_err(err) }
-                if record_evidence {
-                    qbuild_write_evidence(manifest, output_early, cfg, exe_path_early, true) catch err { return qbuild_err(err) }
-                }
+                let (dir, tmp) = qbuild_make_staged_output(output_early, "") catch err { return qbuild_err(err) }
+                defer qbuild_cleanup_staged_dir(dir)
+                qbuild_write_file_bytes(tmp, ir) catch err { return qbuild_err(err) }
+                let lock = qbuild_output_lock_acquire(qbuild_canonical_output_path(output_early)) catch err { return qbuild_err(err) }
+                defer qbuild_output_lock_release(lock)
+                let _ = qbuild_install_artifact(dir, tmp, output_early, manifest, cfg, exe_path_early,
+                    true, record_evidence) catch err { return qbuild_err(err) }
             } else if !stage1_stdout(rendered) { return qbuild_err("cannot write LLVM output") }
         } else {
             if !qbuild_ensure_dir(emit_llvm_dir) { return qbuild_err("cannot create LLVM emission directory") }
@@ -6269,7 +6284,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         qbuild_write_file_bytes(tmp_out, obj_bytes) catch werr { return qbuild_err(werr) }
         let pub_lock = qbuild_output_lock_acquire(out_abs) catch lerr { return qbuild_err(lerr) }
         defer qbuild_output_lock_release(pub_lock)
-        installed_out_st = qbuild_atomic_install_output(stage_dir, tmp_out, output) catch ierr { return qbuild_err(ierr) }
+        installed_out_st = qbuild_install_artifact(stage_dir, tmp_out, output, manifest, cfg, exe_path_early,
+            false, record_evidence) catch ierr { return qbuild_err(ierr) }
         allow_cache_publish = installed_out_st.is_some()
         // Remove the sibling staging dir before recording parent dir mtimes in the no-op manifest.
         qbuild_cleanup_staged_dir(stage_dir)
@@ -6301,7 +6317,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         }
         let pub_lock = qbuild_output_lock_acquire(out_abs) catch lerr { return qbuild_err(lerr) }
         defer qbuild_output_lock_release(pub_lock)
-        installed_out_st = qbuild_atomic_install_output(stage_dir, tmp_out, output) catch ierr { return qbuild_err(ierr) }
+        installed_out_st = qbuild_install_artifact(stage_dir, tmp_out, output, manifest, cfg, exe_path_early,
+            false, record_evidence) catch ierr { return qbuild_err(ierr) }
         allow_cache_publish = installed_out_st.is_some()
         // Remove the sibling staging dir before recording parent dir mtimes in the no-op manifest.
         qbuild_cleanup_staged_dir(stage_dir)
@@ -6338,7 +6355,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         // sidecar/sym swaps, identity verification, and cache/manifest writes.
         let pub_lock = qbuild_output_lock_acquire(out_abs) catch lerr { return qbuild_err(lerr) }
         defer qbuild_output_lock_release(pub_lock)
-        installed_out_st = qbuild_atomic_install_output(stage_dir, tmp_out, output) catch ierr {
+        installed_out_st = qbuild_install_artifact(stage_dir, tmp_out, output, manifest, cfg, exe_path_early,
+            false, record_evidence) catch ierr {
             return qbuild_err(ierr)
         }
         allow_cache_publish = installed_out_st.is_some()
@@ -6375,9 +6393,6 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                 qbuild_write_noop_manifest(cas_root, mf_key_post, output, db, graph, cfg, link_kind, libraries_str, sess.rt_lib, rep.total_pkgs, objects.len(), installed_out_st)
             }
         }
-    }
-    if record_evidence {
-        qbuild_write_evidence(manifest, output, cfg, exe_path_early, false) catch err { return qbuild_err(err) }
     }
     if !str_eq(emit_depfile_path, "") {
         let df_buf = buf_new()

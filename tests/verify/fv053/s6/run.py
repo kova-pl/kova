@@ -1,4 +1,5 @@
 """Build and independently check FV-S6 sidecars with KOVA_BIN and Z3."""
+import concurrent.futures
 import ctypes
 import json
 import os
@@ -108,6 +109,27 @@ class SidecarTests(unittest.TestCase):
         doc, log = self.build("fold.ll", 0, "--emit-llvm")
         self.assertIn("PCO: retaining checks after", log)
         self.assertEqual(doc["coverage"]["lowered_llvm_ir"], "uncovered")
+
+    def test_concurrent_publication(self):
+        out = self.root / "shared.ll"
+
+        def publish(name):
+            src = self.root / f"{name}.kova"
+            src.write_text(SOURCE.replace("safe", name))
+            result = subprocess.run(
+                [KOVA, "build", "--use-verified-facts=live", "--emit-llvm",
+                 "--opt=0", "-o", out, src], capture_output=True, timeout=240,
+                env=dict(os.environ, KOVA_GLOBAL_CACHE_DIR=str(self.root / name)))
+            self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+
+        names = ("first_candidate", "second_candidate")
+        with concurrent.futures.ThreadPoolExecutor(2) as workers:
+            list(workers.map(publish, names))
+        doc = json.loads(Path(str(out) + ".kova.opt-evidence.json").read_text())
+        self.assertEqual(doc["artifact_digest"], digest(out.read_bytes()))
+        for name in names:
+            self.assertEqual(name in out.read_text(),
+                             any(name in row["backend_location"] for row in doc["rows"]))
 
     def test_linked_file(self):
         doc, _ = self.build("sample", 2, "--release")
