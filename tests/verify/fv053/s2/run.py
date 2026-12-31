@@ -37,3 +37,8 @@ for target in ("wasm32-unknown-unknown", "aarch64-apple-darwin"):
         ("u128_word_truncation", "index_bounds"),
     ], failures(results)
     assert any(v["goal"] == "div_by_zero" for v in results)
+
+bounded = differential("loops/frontier_test.kova", "--unroll", "3")
+assert all(v["proof_mode"] == "bounded" for v in bounded)
+bad = verify("loops/negative.kova", "--unroll", "3", expected="failed")
+assert failures(bad) == [("exceeds", "bounded_unroll_limit"), ("guard_traps", "div_by_zero")], failures(bad)

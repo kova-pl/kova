@@ -301,6 +301,7 @@ struct SymState {
     broken: String,
     continued: String,
     aborted: String,
+    bound_exhausted: String,
     has_ret: bool,
     ret_val: SymVal,
 }
@@ -315,6 +316,7 @@ impl SymState {
             broken: "false",
             continued: "false",
             aborted: "false",
+            bound_exhausted: "false",
             has_ret: false,
             ret_val: sym_void(),
         }
@@ -337,6 +339,7 @@ impl SymState {
             broken: self.broken,
             continued: self.continued,
             aborted: self.aborted,
+            bound_exhausted: self.bound_exhausted,
             has_ret: self.has_ret,
             ret_val: self.ret_val,
         }
@@ -384,7 +387,7 @@ impl SymState {
     }
 
     fn active(self) -> String {
-        return smt_and(self.flow_path(), smt_not(self.aborted))
+        return smt_and(self.flow_path(), smt_and(smt_not(self.aborted), smt_not(self.bound_exhausted)))
     }
 }
 
@@ -401,6 +404,7 @@ fn copy_state_into(mut dst: SymState, src: SymState) -> void {
     dst.broken = src.broken
     dst.continued = src.continued
     dst.aborted = src.aborted
+    dst.bound_exhausted = src.bound_exhausted
     dst.has_ret = src.has_ret
     dst.ret_val = src.ret_val
 }
@@ -1422,6 +1426,7 @@ fn merge_states(mut ctx: VerifyCtx, cond: String, then_st: SymState, else_st: Sy
     let (abt_s, n2c) = if then_st.aborted == else_st.aborted || abt_e == "true" || abt_e == "false" { (abt_e, ctx) } else { ctx.bind_ssa("abt_flag", "Bool", abt_e) }
     ctx = n2c
     out.aborted = abt_s
+    out.bound_exhausted = smt_ite(cond, then_st.bound_exhausted, else_st.bound_exhausted)
 
     // Merge all variables present in then_st and else_st.
     let mut i: i64 = 0
@@ -3650,6 +3655,7 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, site: ExprId, c
     if ctx.unsupported != "" { return (sym_void(), ctx) }
     ctx = apply_frame(ctx, mut caller_st, end_st, slots)
     if ctx.unsupported != "" { return (sym_void(), ctx) }
+    caller_st.bound_exhausted = smt_or(caller_st.bound_exhausted, smt_and(caller_st.active(), end_st.bound_exhausted))
     caller_st.aborted = smt_or(caller_st.aborted, smt_and(caller_st.active(), end_st.aborted))
 
     let ret_ty = smt_type_from_hir_bits(ctx.hir, callee.ret_type, ctx.target_ptr_bits)
@@ -4733,8 +4739,8 @@ fn eval_while_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32, s: HirStm
         // Only constrain subsequent VCs. A final iteration either skips
         // the body or exits from it. Preserve returned values/flags for the
         // function's ordinary @ensures checks, consuming only this loop's break.
-        let exits_body = smt_or(body_end.returned, smt_or(body_end.broken, body_end.aborted))
-        let exit_head = smt_or(smt_not(cond_pre.expr), smt_or(head.aborted, exits_body))
+        let exits_body = smt_or(body_end.returned, smt_or(body_end.broken, smt_or(body_end.aborted, body_end.bound_exhausted)))
+        let exit_head = smt_or(smt_not(cond_pre.expr), smt_or(head.aborted, smt_or(head.bound_exhausted, exits_body)))
         ctx.script.add_assert(smt_implies(active, smt_and(inv_pre, exit_head)))
         body_end.broken = "false"
         let (exited, n5) = merge_states(ctx, step_path, body_end, head, st.path_cond)
@@ -4752,63 +4758,107 @@ fn eval_while_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32, s: HirStm
         return (joined, n6)
     }
 
-    // Bounded unrolling mode (explicitly labeled as bounded — never claims unbounded proof!).
-    ctx.proof_mode = "bounded"
-    let outer_path = st.path_cond
-    let outer_broken = st.broken
-    let outer_continued = st.continued
-    let mut cur_st = st
-    cur_st.path_cond = cur_st.active()
-    cur_st.broken = "false"
-    cur_st.continued = "false"
-    let (mut step_sym, ns0) = ctx.bind_ssa("bstep", "(_ BitVec 64)", "(_ bv0 64)")
-    ctx = ns0
-    ctx.bounded_step_sym = step_sym
-    let mut iter: i64 = 0
-    while iter < ctx.unroll_bound {
-        let rank_head = cur_st.clone_state()
-        defer rank_head.destroy()
-        let (cv, n1) = eval_expr(ctx, mut cur_st, s.data0)
-        ctx = n1
-        if ctx.unsupported != "" { return (cur_st, ctx) }
-        let guard = smt_and(cur_st.active(), cv.expr)
-        let (next_step, ns1) = ctx.bind_ssa("bstep", "(_ BitVec 64)", smt_ite(guard, "(bvadd " + step_sym + " (_ bv1 64))", step_sym))
-        ctx = ns1
-        step_sym = next_step
-        ctx.bounded_step_sym = step_sym
-        let mut body_in = cur_st.clone_state()
-        body_in.path_cond = guard
-        body_in.continued = "false"
-        let before = DomainVec[String].with_capacity(2)
-        ctx = loop_rank(ctx, rank_head, stmt_id, guard, before, false)
-        if ctx.unsupported != "" { body_in.destroy(); return (cur_st, ctx) }
-        let (_bv, mut body_out, n2) = eval_block(ctx, body_in, s.data1)
-        ctx = n2
-        if ctx.unsupported != "" { body_out.destroy(); return (cur_st, ctx) }
-        body_out.continued = "false"
-        ctx = loop_rank(ctx, body_out, stmt_id, body_out.active(), before, true)
-        let (merged, n3) = merge_states(ctx, guard, body_out, cur_st, cur_st.path_cond)
-        ctx = n3
-        body_out.destroy()
-        cur_st.destroy()
-        cur_st = merged
-        iter += 1
+    return eval_bounded_while(ctx, st, stmt_id, s)
+}
+
+struct LoopFrontier {
+    exits: SymState,
+    exit_mask: String,
+    live_mask: String,
+    exhausted_mask: String,
+}
+
+// Each transition partitions the old live mask into two complements.
+// Only the successor is ever fed back to the guard.
+fn accumulate_loop_exit(mut ctx: VerifyCtx, mut frontier: LoopFrontier, candidate: SymState,
+                        successor: String, consume_break: bool) -> VerifyCtx {
+    let mask = smt_and(frontier.live_mask, smt_not(successor))
+    frontier.live_mask = successor
+    if mask == "false" { return ctx }
+    let mut exit = candidate.clone_state()
+    exit.path_cond = mask
+    if consume_break { exit.broken = "false" }
+    let union = smt_or(frontier.exit_mask, mask)
+    if frontier.exit_mask == "false" {
+        frontier.exits = exit
+    } else {
+        let (merged, nc) = merge_states(ctx, mask, exit, frontier.exits, union)
+        ctx = nc
+        frontier.exits = merged
     }
-    // Check whether the loop can still continue beyond `unroll_bound`!
-    let (after_c, n4) = eval_expr(ctx, mut cur_st, s.data0)
-    ctx = n4
-    if ctx.unsupported != "" { return (cur_st, ctx) }
-    ctx.add_vc(
-        "bounded_unroll_limit",
-        "bounded_check",
-        "while loop without @loop_invariant must terminate within " + fmt_i64(ctx.unroll_bound) + " iterations (add @loop_invariant for full inductive proof)",
-        s.span,
-        smt_implies(cur_st.active(), smt_not(after_c.expr)),
-    )
-    cur_st.path_cond = outer_path
-    cur_st.broken = outer_broken
-    cur_st.continued = outer_continued
-    return (cur_st, ctx)
+    frontier.exit_mask = union
+    return ctx
+}
+
+fn loop_mask(mut ctx: VerifyCtx, mask: String) -> (String, VerifyCtx) {
+    if mask == "false" || mask == "true" { return (mask, ctx) }
+    return ctx.bind_ssa("live", "Bool", mask)
+}
+
+fn eval_bounded_while(mut ctx: VerifyCtx, st: SymState, stmt_id: u32, s: HirStmt) -> (SymState, VerifyCtx) {
+    ctx.proof_mode = "bounded"
+    let saved_step = ctx.bounded_step_sym
+    let entry = st.active()
+    let bypass = smt_and(st.path_cond, smt_not(entry))
+    let mut frontier = LoopFrontier {
+        exits: st.clone_state(), exit_mask: bypass, live_mask: entry, exhausted_mask: "false",
+    }
+    frontier.exits.path_cond = bypass
+    let mut head = st.clone_state()
+    head.broken = "false"
+    head.continued = "false"
+    let mut t: i64 = 0
+    while frontier.live_mask != "false" && t <= ctx.unroll_bound {
+        head.path_cond = frontier.live_mask
+        let rank_head = head.clone_state()
+        let (step, ns) = ctx.bind_ssa("bstep", "(_ BitVec 64)", smt_bv_i64(t, 64))
+        ctx = ns
+        ctx.bounded_step_sym = step
+        let (guard, ng) = eval_expr(ctx, mut head, s.data0)
+        ctx = ng
+        if ctx.unsupported != "" { break }
+        if head.broken != "false" || head.continued != "false" {
+            ctx = ctx.fail_unsupported("nonlocal control in while guard")
+            break
+        }
+        let (enter, ne) = loop_mask(ctx, smt_and(head.active(), guard.expr))
+        ctx = ne
+        // Terminal guard outcomes and the false edge have identical storage.
+        ctx = accumulate_loop_exit(ctx, mut frontier, head, enter, false)
+        if t == ctx.unroll_bound {
+            ctx.add_vc("bounded_unroll_limit", "bounded_check",
+                "while loop without @loop_invariant must terminate within " + fmt_i64(t) + " iterations (add @loop_invariant for full inductive proof)",
+                s.span, smt_not(enter))
+            frontier.exhausted_mask = enter
+            break
+        }
+        if enter == "false" { break }
+        head.path_cond = enter
+        t += 1
+        let (body_step, nb) = ctx.bind_ssa("bstep", "(_ BitVec 64)", smt_bv_i64(t, 64))
+        ctx = nb
+        ctx.bounded_step_sym = body_step
+        let before = DomainVec[String].with_capacity(2)
+        defer before.drop()
+        ctx = loop_rank(ctx, rank_head, stmt_id, enter, before, false)
+        if ctx.unsupported != "" { break }
+        let (_v, mut body, nc) = eval_block(ctx, head, s.data1)
+        ctx = nc
+        if ctx.unsupported != "" { break }
+        body.continued = "false"
+        let (back, nm) = loop_mask(ctx, body.active())
+        ctx = nm
+        ctx = accumulate_loop_exit(ctx, mut frontier, body, back, true)
+        ctx = loop_rank(ctx, body, stmt_id, back, before, true)
+        if ctx.unsupported != "" { break }
+        body.broken = "false"
+        head = body
+    }
+    ctx.bounded_step_sym = saved_step
+    let mut out = frontier.exits
+    out.path_cond = st.path_cond
+    out.bound_exhausted = smt_or(out.bound_exhausted, frontier.exhausted_mask)
+    return (out, ctx)
 }
 
 fn eval_for_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32, s: HirStmt) -> (SymState, VerifyCtx) {
@@ -4819,6 +4869,7 @@ fn eval_for_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32, s: HirStmt)
         return (st, ctx.fail_unsupported("collection `for-in` loop not yet supported; use indexed range `for i in 0..n`"))
     }
     ctx.proof_mode = "bounded"
+    let saved_step = ctx.bounded_step_sym
     let (sv, n1) = eval_expr(ctx, mut st, s.data0)
     ctx = n1
     let (ev, n2) = eval_expr(ctx, mut st, s.data2)
@@ -4895,6 +4946,8 @@ fn eval_for_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32, s: HirStmt)
         s.span,
         smt_implies(cur_st.active(), smt_not(after_cond)),
     )
+    ctx.bounded_step_sym = saved_step
+    cur_st.bound_exhausted = smt_or(cur_st.bound_exhausted, smt_and(cur_st.active(), after_cond))
     cur_st.path_cond = outer_path
     cur_st.broken = outer_broken
     cur_st.continued = outer_continued
@@ -6521,12 +6574,13 @@ fn build_body_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id: u32, 
 
     // Postconditions and their WD checks run only after a normal exit.
     let fallthrough_guard = end_st.active()
-    let fn_aborted = end_st.aborted
+    let fn_aborted = smt_or(end_st.aborted, end_st.bound_exhausted)
     end_st.path_cond = smt_not(fn_aborted)
     end_st.returned = "false"
     end_st.broken = "false"
     end_st.continued = "false"
     end_st.aborted = "false"
+    end_st.bound_exhausted = "false"
     let body_axiom_count = ctx.used_axioms.len()
 
     // 4. Emit `@ensures` postcondition VCs (preserving typed `HirExpr` across conjunction splitting,
