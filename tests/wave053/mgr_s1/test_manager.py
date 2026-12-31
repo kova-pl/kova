@@ -153,6 +153,9 @@ class ManagerTests(unittest.TestCase):
         failures = {r["goal"] for r in results if r["status"] == "failed" and r["counterexample"]}
         self.assertEqual(failures, {"manager_ensures_break", "manager_ensures_continue"})
 
+    def test_function_unwind(self):
+        self.assert_exit_failure("bare_unwind", "unwind")
+
     def test_unwind_counterexample(self):
         results = verify(HERE / "invalid_provider.kova", "--fn", "unprotected_unwind", expected=10)
         # An unreachable_trap failure alone does not demonstrate cleanup or contract checking.

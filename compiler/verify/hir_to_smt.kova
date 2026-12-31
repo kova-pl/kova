@@ -333,14 +333,6 @@ impl SymState {
         return None
     }
 
-    // Call only after recording the safety VC on the pre-trap path.
-    fn abort_unless(mut self, safe: String, in_ghost: bool) {
-        // Ghost arithmetic still has a safety VC, but cannot trap at runtime.
-        if in_ghost { return }
-        // Avoid duplicating the accumulated abort expression at each operation.
-        self.aborted = smt_or(self.aborted, smt_and(self.flow_path(), smt_not(safe)))
-    }
-
     fn flow_path(self) -> String {
         return smt_and(self.path_cond, smt_and(smt_not(self.returned),
             smt_and(smt_not(self.broken), smt_not(self.continued))))
@@ -1651,7 +1643,7 @@ fn eval_binary_op(mut ctx: VerifyCtx, mut st: SymState, op: i64, lv: SymVal, rv:
             } else {
                 ctx.add_vc("overflow_add", "safety", "integer addition overflow check", span, smt_implies(active, safe))
             }
-            st.abort_unless(safe, ctx.in_ghost_eval)
+            ctx = abort_unless(ctx, mut st, safe, span)
         }
         return (sym_scalar("(bvadd " + lv.expr + " " + rhs_aligned + ")", rty, res_tid), ctx)
     }
@@ -1663,7 +1655,7 @@ fn eval_binary_op(mut ctx: VerifyCtx, mut st: SymState, op: i64, lv: SymVal, rv:
             } else {
                 ctx.add_vc("overflow_sub", "safety", "integer subtraction overflow check", span, smt_implies(active, safe))
             }
-            st.abort_unless(safe, ctx.in_ghost_eval)
+            ctx = abort_unless(ctx, mut st, safe, span)
         }
         return (sym_scalar("(bvsub " + lv.expr + " " + rhs_aligned + ")", rty, res_tid), ctx)
     }
@@ -1679,7 +1671,7 @@ fn eval_binary_op(mut ctx: VerifyCtx, mut st: SymState, op: i64, lv: SymVal, rv:
             } else {
                 ctx.add_vc("overflow_mul", "safety", "integer multiplication overflow check", span, smt_implies(active, safe))
             }
-            st.abort_unless(safe, ctx.in_ghost_eval)
+            ctx = abort_unless(ctx, mut st, safe, span)
         }
         return (sym_scalar("(bvmul " + lv.expr + " " + rhs_aligned + ")", rty, res_tid), ctx)
     }
@@ -1691,7 +1683,7 @@ fn eval_binary_op(mut ctx: VerifyCtx, mut st: SymState, op: i64, lv: SymVal, rv:
             } else {
                 ctx.add_vc("div_by_zero", "safety", "division by zero / signed min overflow check", span, smt_implies(active, safe))
             }
-            st.abort_unless(safe, ctx.in_ghost_eval)
+            ctx = abort_unless(ctx, mut st, safe, span)
         }
         let sop = if signed { "bvsdiv" } else { "bvudiv" }
         let quotient = "(" + sop + " " + lv.expr + " " + rhs_aligned + ")"
@@ -1708,7 +1700,7 @@ fn eval_binary_op(mut ctx: VerifyCtx, mut st: SymState, op: i64, lv: SymVal, rv:
             } else {
                 ctx.add_vc("rem_by_zero", "safety", "remainder by zero check", span, smt_implies(active, safe))
             }
-            st.abort_unless(safe, ctx.in_ghost_eval)
+            ctx = abort_unless(ctx, mut st, safe, span)
         }
         let sop = if signed { "bvsrem" } else { "bvurem" }
         return (sym_scalar("(" + sop + " " + lv.expr + " " + rhs_aligned + ")", rty, res_tid), ctx)
@@ -1734,7 +1726,7 @@ fn eval_binary_op(mut ctx: VerifyCtx, mut st: SymState, op: i64, lv: SymVal, rv:
             } else {
                 ctx.add_vc("shift_bounds", "safety", "shift count bounds check", span, smt_implies(active, in_range))
             }
-            st.abort_unless(in_range, ctx.in_ghost_eval)
+            ctx = abort_unless(ctx, mut st, in_range, span)
         }
         let sop = if op == V_TOK_SHL { "bvshl" } else if signed { "bvashr" } else { "bvlshr" }
         let shifted = "(" + sop + " " + lv.expr + " " + rhs_aligned + ")"
@@ -1853,7 +1845,7 @@ fn eval_builtin_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) -> (SymVa
                 ctx.add_vc("wd_unreachable_" + bname, "well_definedness", "contract well-definedness: " + bname + " must be unreachable", e.span, smt_not(active))
             } else {
                 ctx.add_vc("unreachable_" + bname, "safety", bname + " must be unreachable", e.span, smt_not(active))
-            st.aborted = smt_or(st.aborted, active)
+                ctx = abort_unless(ctx, mut st, "false", e.span)
             }
         }
         return (sym_void(), ctx)
@@ -1993,7 +1985,7 @@ fn eval_builtin_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) -> (SymVa
             } else {
                 ctx.add_vc("narrow", "safety", "checked conversion out of range", e.span, smt_implies(conversion_path, fits))
             }
-            st.abort_unless(fits, ctx.in_ghost_eval)
+            ctx = abort_unless(ctx, mut st, fits, e.span)
         }
         return (payload, ctx)
     }
@@ -3424,6 +3416,17 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, site: ExprId, c
     return (final_val, ctx)
 }
 
+// Dispatch before masking the failing path. Nested with blocks share this
+// single unwind, and a function contract needs no ambient binding.
+fn abort_unless(mut ctx: VerifyCtx, mut st: SymState, safe: String, span: AstSpan) -> VerifyCtx {
+    if ctx.in_ghost_eval { return ctx }
+    if !ctx.in_contract_eval && (ctx.frames.len() > 0 || has_manager_owner(ctx)) {
+        ctx = drain_manager(ctx, st, EXIT_UNWIND, smt_and(st.active(), smt_not(safe)), 0, span)
+    }
+    st.aborted = smt_or(st.aborted, smt_and(st.flow_path(), smt_not(safe)))
+    return ctx
+}
+
 fn manager_interrupt(mut ctx: VerifyCtx, st: SymState, kind: u16, guard: String, span: AstSpan) -> VerifyCtx {
     let entry = ctx.entry_state
     let olds = ctx.old_vals
@@ -3538,7 +3541,6 @@ fn eval_manager(mut ctx: VerifyCtx, mut st: SymState, id: u32, e: HirExpr) -> (S
     ctx = n4
     if ctx.unsupported == "" {
         ctx = drain_manager(ctx, after, EXIT_NORMAL, after.active(), depth, e.span)
-        ctx = drain_manager(ctx, after, EXIT_UNWIND, smt_and(guard, after.aborted), depth, e.span)
         let top = ctx.frames.index_get(depth)
         ctx.add_vc("manager_cleanup_coverage_" + fmt_i64(hir_i64(id)), "safety",
             "E1821 manager_missing_exit: every successful push must have a matching pop", e.span,
@@ -3656,7 +3658,7 @@ fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, Ver
                 } else {
                     ctx.add_vc("overflow_neg", "safety", "integer negation overflow check", e.span, smt_implies(st.active(), safe))
                 }
-                st.abort_unless(safe, ctx.in_ghost_eval)
+                ctx = abort_unless(ctx, mut st, safe, e.span)
             }
             return (sym_scalar("(bvneg " + v1.expr + ")", v1.ty, e.type_id), ctx)
         }
