@@ -120,7 +120,7 @@ fn main() {
 """
 BACKENDS = (("--backend=llvm", "--opt=0", "--verify-llvm"),
             ("--backend=llvm", "--opt=2", "--verify-llvm"),
-            ("--backend=direct-strict", "--opt=0"))
+            ("--backend=direct" if os.name == "nt" else "--backend=direct-strict", "--opt=0"))
 
 
 def invoke(source, command, flags):

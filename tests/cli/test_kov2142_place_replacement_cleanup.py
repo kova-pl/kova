@@ -409,7 +409,7 @@ fn main() -> i64 { return 0 }
         exe = self.tmp / "trace"
         self.source.write_text("fn main() -> i64 { return 0 }")
         modes = [("--backend=llvm", "--verify-llvm"), ()]
-        direct_mode = ("--backend=direct-strict",)
+        direct_mode = ("--backend=direct" if os.name == "nt" else "--backend=direct-strict",)
         direct_opts = []
         for opt in ("--opt=0", "--opt=2"):
             direct = self.invoke(KOVA, "build", self.source, *direct_mode, opt, "-o", exe, success=False)

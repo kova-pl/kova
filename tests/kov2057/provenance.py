@@ -61,7 +61,7 @@ enum Second { A = 90, B { id: i64 } }
     for row, (recipe, methods, line, col) in zip(subject, expected):
         assert row["recipe"] == recipe and row["methods"] == methods
         assert row["trait"] == ("std.hash." if recipe == "Hash" else "std.cmp.") + recipe
-        assert row["file"] == str(path) and row["owner_visibility"] == "public"
+        assert Path(row["file"]).resolve() == path.resolve() and row["owner_visibility"] == "public"
         assert (row["line"], row["column"]) == (line, col)
         assert row["members"] == [dict(name="field", index=0, line=5, column=25)]
     hidden = next(row for row in rows if row["owner"] == "main.Hidden")

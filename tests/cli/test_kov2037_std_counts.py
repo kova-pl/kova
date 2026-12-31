@@ -17,7 +17,7 @@ class SignedCounts(unittest.TestCase):
         paths.extend([ROOT / "std/bytes/bytes.kova", ROOT / "std/fmt/buf.kova"])
         declarations = []
         for path in paths:
-            for line in path.read_text().splitlines():
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
                 if re.search(r"pub fn (try_)?reserve(_total)?\(", line) or (
                     path.name == "buf.kova" and "with_capacity(capacity:" in line
                 ):
@@ -39,7 +39,7 @@ fn main() {{
 }}
 """)
                 result = subprocess.run([KOVA, "check", path], cwd=ROOT,
-                                        capture_output=True, text=True, timeout=30)
+                                        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("E0202", result.stdout + result.stderr)
 
