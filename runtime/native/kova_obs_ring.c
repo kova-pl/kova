@@ -693,7 +693,6 @@ void kova_obs_unbind_v3(void) {
 static int bind_index(uint32_t id, kova_obs_producer_key_t *out, bool indexed) {
     if (!obs_enter()) return KOVA_OBS_CLOSED;
     if (indexed && obs.legacy) {
-        kova_obs_unbind_v3();
         obs_leave();
         return KOVA_OBS_INCOMPATIBLE_POOL;
     }

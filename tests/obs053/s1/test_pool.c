@@ -18,6 +18,7 @@ static void legacy_exclusion(void) {
     assert(kova_obs_ring_init(7, NULL));
     // Sparse ID 1 occupies physical slot 0. Indexed binding would claim slot 1.
     assert(kova_obs_ring_acquire_worker(1));
+    assert(kova_obs_bind_v3(1, NULL) == KOVA_OBS_INCOMPATIBLE_POOL);
     pthread_t thread;
     assert(!pthread_create(&thread, NULL, mixed_binding, NULL));
     kova_obs_emit(2, 0, 0, 0, 42, 0);
@@ -26,6 +27,35 @@ static void legacy_exclusion(void) {
     kova_obs_freeze_summary_t summary;
     assert(kova_obs_ring_freeze(0, 0, &summary));
     assert(summary.workers == 1 && summary.retained == 1);
+
+    kova_obs_reader_t *reader;
+    assert(!kova_obs_reader_acquire(&reader));
+    assert(kova_obs_reader_count(reader) == 1);
+    obs_segment_t *pinned = reader->dir->items[0];
+    assert(pinned->writer_index == 0 && pinned->frame.base.worker_id == 1);
+    assert(atomic_load(&pinned->state) == OBS_SEG_HELD);
+    // Fill every spare while the reader holds the original directory.
+    for (uint32_t i = 2; i < obs.depth; ++i) {
+        kova_obs_emit(2, 0, 0, 0, i, 0);
+        assert(kova_obs_ring_freeze(0, 0, &summary));
+        if (i == 2) assert(atomic_load(&pinned->state) == OBS_SEG_HELD);
+    }
+    uint64_t deadline = kova_obs_mono_ns() + 1000000000;
+    while (atomic_load(&pinned->state) != OBS_SEG_RETIRED) {
+        assert(kova_obs_mono_ns() < deadline);
+        obs_sleep();
+    }
+    assert(!kova_obs_ring_freeze(0, 0, &summary));
+    assert(atomic_load(&obs.writers[0].failed) == atomic_load(&ctrl.request));
+    assert(atomic_load(&pinned->state) == OBS_SEG_RETIRED);
+    kova_obs_record_t rec;
+    assert(kova_obs_reader_record(reader, 0, 0, &rec) && rec.arg0 == 42);
+    kova_obs_reader_release(reader);
+    deadline = kova_obs_mono_ns() + 1000000000;
+    while (atomic_load(&pinned->state) != OBS_SEG_FREE) {
+        assert(kova_obs_mono_ns() < deadline);
+        obs_sleep();
+    }
     kova_obs_ring_test_reset();
 }
 
