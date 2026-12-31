@@ -158,13 +158,15 @@ fn seal_call_graph(hir: TypedHir, analyses: DomainVec[FunctionAnalysis]) -> HirC
     let n = hir.funcs.len()
     let head = DomainVec[i64].with_capacity(n)
     let prev = DomainVec[i64].with_capacity(hir.call_edges.len())
+    let rewritten = DomainVec[u32].with_capacity(n)
+    defer rewritten.drop()
     let seen = DomainVec[u32].with_capacity(n)
     defer head.drop()
     defer prev.drop()
     defer seen.drop()
     let offsets = DomainVec[u32].with_capacity(n + 1)
     let targets = DomainVec[u32].with_capacity(hir.call_edges.len())
-    for i in 0..n { head.push(-1); seen.push(HIR_NONE) }
+    for i in 0..n { head.push(-1); seen.push(HIR_NONE); rewritten.push(HIR_NONE) }
     for i in 0..hir.call_edges.len() {
         let edge = hir.call_edges.index_get(i)
         let caller = hir_i64(edge.caller_fn_id)
@@ -190,9 +192,20 @@ fn seal_call_graph(hir: TypedHir, analyses: DomainVec[FunctionAnalysis]) -> HirC
                 for j in 0..w.callees.len() { append_target(owner, w.callees.index_get(j), seen, targets) }
             }
         }
+        // A specialization supersedes its typed template edge. Any live
+        // executable call to that template was already added above.
+        for j in hir_i64(offsets.index_get(i))..targets.len() {
+            if let Some(meta) = hir.concrete_instances.get(hir_i64(targets.index_get(j))) {
+                let _ = rewritten.set(hir_i64(meta.origin_fn), owner)
+            }
+        }
         let mut cursor = head.index_get(i)
         while cursor >= 0 {
-            append_target(owner, hir.call_edges.index_get(cursor).callee_fn_id, seen, targets)
+            let dest = hir.call_edges.index_get(cursor).callee_fn_id
+            if hir_i64(dest) < n && (rewritten.index_get(hir_i64(dest)) != owner ||
+                !hir.funcs.index_get(hir_i64(dest)).is_generic) {
+                append_target(owner, dest, seen, targets)
+            }
             cursor = prev.index_get(cursor)
         }
         offsets.push(hir_u32(targets.len()))
