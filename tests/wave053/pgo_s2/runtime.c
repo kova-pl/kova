@@ -53,6 +53,7 @@ int main(void) {
     assert(kpgo_open(&m, &cfg));
     struct stat st;
     assert(!stat(m.path, &st) && !(st.st_mode & 077) && st.st_size == m.header->bytes);
+    assert(kpgo_timer_start(&m, 1));
     pthread_t threads[4];
     for (int i = 0; i < 4; ++i) assert(!pthread_create(&threads[i], NULL, worker, NULL));
     for (int i = 0; i < 4; ++i) assert(!pthread_join(threads[i], NULL));
@@ -61,6 +62,15 @@ int main(void) {
         kpgo_word *p = kpgo_at(m.header, i)->data;
         assert(p[0] == 100000 && p[1] == 94000 && p[2] == 6000);
     }
+    kpgo_timer_stop();
+    assert(kpgo_checkpoint(&m, false));
+    kpgo_at(m.header, 0)->data[1] = 1;
+    assert(kpgo_checkpoint(&m, true));
+    kpgo_header *h = m.header;
+    uint32_t snap = h->snapshots + ((h->sequence - 1) & 1) * (64 + h->workers * h->stride);
+    uint64_t *words = (uint64_t *)((char *)h + snap + 64);
+    assert(words[1] == KPGO_OVERFLOW && words[4] == UINT64_MAX);
+    assert(words[3] == 100000 && words[5] == 6000);
     pid_t child = fork();
     assert(child >= 0);
     if (!child) {
