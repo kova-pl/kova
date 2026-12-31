@@ -1,0 +1,53 @@
+package manager_cleanup_test
+
+import stage1.kova_hir_model.{ManagerCleanupPlan, MANAGER_ARENA}
+import stage1.pir.cbpir_format.{
+    CbpirBlock, CbpirInst, CbpirInternPool, CBPIR_NONE, CBPIR_MEM_POP, CBPIR_MEM_PUSH,
+    CBPIR_OP_FIELD, CBPIR_OP_MEM_OP, CBPIR_OP_WITH_EXPR, CBPIR_XTAG_VALUE, CBPIR_XTAG_BLOCK,
+    CBPIR_OP_VAR, CBPIR_OP_SUSPEND_YIELD,
+}
+import stage1.pir.cleanup_verify.{verify_manager_cleanup}
+
+fn instruction(id: u32, op: u16, a: u32, b: u32, c: u32) -> CbpirInst {
+    return CbpirInst { opcode: op, flags: 0, result_id: id, type_id: 0,
+        op0: a, op1: b, op2: c, span_id: 0, scope_id: 0 }
+}
+
+@test("reject an omitted, reordered, duplicated or unregistered Manager cleanup")
+fn check_cleanup() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    let mut plan = ManagerCleanupPlan { boundary_id: 1, entry_expr: 2, binding_class: MANAGER_ARENA,
+        body_block: 0, exit_mask: 127 }
+    let handle = pool.intern_sym("handle")?
+    let args = pool.push_extra(CBPIR_XTAG_VALUE)?
+    let _ = pool.push_extra(1)?
+    let scope = pool.push_extra(CBPIR_XTAG_VALUE)?
+    let _ = pool.push_extra(2)?
+    let _ = pool.push_extra(CBPIR_XTAG_BLOCK)?
+    let _ = pool.push_extra(0)?
+    let body = pool.push_extra(3)?
+    pool.blocks.push(CbpirBlock { insts_start: body, insts_len: 1, tail_inst: CBPIR_NONE,
+        cleanups_start: 0, cleanups_len: 0, flags: 0 })
+    pool.insts.push(instruction(0, CBPIR_OP_VAR, 0, 0, 0))
+    pool.insts.push(instruction(1, CBPIR_OP_FIELD, 0, 0, handle))
+    pool.insts.push(instruction(2, CBPIR_OP_MEM_OP, args, 2, CBPIR_MEM_PUSH))
+    pool.insts.push(instruction(3, CBPIR_OP_SUSPEND_YIELD, 0, 0, 0))
+    pool.insts.push(instruction(4, CBPIR_OP_WITH_EXPR, scope, 4, 0))
+    verify_manager_cleanup(plan, pool, pool.insts, pool.blocks, 0, 0, 4)?
+    plan.exit_mask = 95
+    assert(verify_manager_cleanup(plan, pool, pool.insts, pool.blocks, 0, 0, 4).is_err())
+    plan.exit_mask = 127
+    let mut ins = pool.insts
+    ins.index_set(4, instruction(4, CBPIR_OP_WITH_EXPR, scope + 2, 2, 0))
+    assert(verify_manager_cleanup(plan, pool, pool.insts, pool.blocks, 0, 0, 4).is_err())
+    ins.index_set(4, instruction(4, CBPIR_OP_WITH_EXPR, scope, 4, 0))
+    ins.index_set(3, instruction(3, CBPIR_OP_MEM_OP, 0, 0, CBPIR_MEM_POP))
+    assert(verify_manager_cleanup(plan, pool, pool.insts, pool.blocks, 0, 0, 4).is_err())
+    ins.index_set(3, instruction(3, CBPIR_OP_MEM_OP, args, 2, CBPIR_MEM_PUSH))
+    assert(verify_manager_cleanup(plan, pool, pool.insts, pool.blocks, 0, 0, 4).is_err())
+    ins.index_set(3, instruction(3, CBPIR_OP_SUSPEND_YIELD, 0, 0, 0))
+    ins.index_set(2, instruction(2, CBPIR_OP_MEM_OP, args, 2, CBPIR_MEM_POP))
+    assert(verify_manager_cleanup(plan, pool, pool.insts, pool.blocks, 0, 0, 4).is_err())
+    return Ok(void)
+}
