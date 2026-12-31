@@ -3,6 +3,7 @@
 package stage1.direct_aarch64.arm64_lower_ops
 
 import stage1.direct_common.direct_pgo.{ColdRange}
+import stage1.direct_common.direct_tv.{direct_registers, direct_needs_check, direct_note_interval}
 import stage1.direct_aarch64.arm64_abi.{
     AbiLeaf, abi_stack, abi_transfer, abi_value, adjust_sp, indirect_c_struct, is_large_kova_agg, kova_copy,
     unwrap_transparent_c_struct,
@@ -257,7 +258,7 @@ fn trap_if(fctx: FnLowerCtx, unit: ObjUnit, fault: Cond, reason: i64) -> Result[
 // and CBPIR_FLAG_NO_OVERFLOW always exempts.
 fn check_arithmetic(_fctx: FnLowerCtx, ins: CbpirInst, is_uns: bool) -> bool {
     let sign_flag = if is_uns { CBPIR_IF_NUW } else { CBPIR_IF_NSW }
-    return (ins.flags & (sign_flag | CBPIR_FLAG_NO_OVERFLOW)) == 0
+    return direct_needs_check(ins.flags, sign_flag)
 }
 
 fn extend_constant(value: i64, bits: i64, uns: bool) -> i64 {
@@ -529,7 +530,14 @@ pub fn emit_binary_expr(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
     let dst = fctx.ra.alloc_gp() ?? X16
     fctx.ra.clobber_gp(dst)
 
-    if checked {
+    let record = (ins.flags & CBPIR_FLAG_NO_OVERFLOW) != 0 && (op == CBPIR_OP_ADD || op == CBPIR_OP_SUB)
+    if record && lhs_l.size >= 4 {
+        let rm = fctx.ra.materialize_gp(fctx.code, rhs.op, X17)
+        let start = fctx.code.buf.len()
+        if op == CBPIR_OP_ADD { fctx.code.add_reg(dst, rn, rm, is64) }
+        else { fctx.code.sub_reg(dst, rn, rm, is64) }
+        direct_note_interval(unit, start, fctx.code.buf.len(), op, lhs_l.size * 8, !is_uns, ins.result_id, direct_registers(dst.raw, rn.raw, rm.raw))
+    } else if checked {
         let rm = fctx.ra.materialize_gp(fctx.code, rhs.op, X17)
         checked_binary(fctx, unit, op, dst, rn, rm, lhs_l.size, is_uns)?
     } else if op == CBPIR_OP_ADD {

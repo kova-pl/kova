@@ -680,6 +680,10 @@ pub fn cbpir_unpack_atomic_ord(flags: u16) -> u16 {
 // InternPool & Flat Binary Builder
 // ---------------------------------------------------------------------------
 pub struct CbpirInternPool {
+    // Transient, keyed by global instruction index. Never part of v1.
+    // Lowering-only absolute instruction links, never serialized.
+    pub split_checks: DomainMap[i64, i64],
+    pub check_certificates: DomainMap[i64, String],
     pub strtab: DomainBytes,
     pub syms: DomainVec[CbpirSym],
     sym_index: DomainMap[String, u32],
@@ -811,6 +815,8 @@ impl CbpirInternPool {
             scopes.drop(); spans.drop(); consts.drop(); extra_u32.drop(); insts.drop(); blocks.drop(); pods.drop(); funcs.drop(); globals.drop(); variants.drop(); fields.drop(); types.drop(); syms.drop(); strtab.drop(); return Err("cbpir: oom files")
         }
         return Ok(CbpirInternPool {
+            split_checks: DomainMap[i64, i64].new(),
+            check_certificates: DomainMap[i64, String].new(),
             strtab: strtab,
             syms: syms,
             sym_index: DomainMap[String, u32].with_capacity(cbpir_max_cap(c_syms * 2, 128)),
@@ -833,6 +839,8 @@ impl CbpirInternPool {
     }
 
     pub fn destroy(self) {
+        self.split_checks.drop()
+        self.check_certificates.drop()
         self.strtab.drop()
         self.syms.drop()
         self.sym_index.drop()
@@ -2344,4 +2352,34 @@ pub fn cbpir_validate_probes(pool: CbpirInternPool) -> Result[void,String] {
         }
     }
     return Ok(void)
+}
+
+// 0x0200 is shared by verified payload extraction and integer arithmetic.
+// Keep one decoder for evidence collection and both backend validators.
+pub fn cbpir_operation_kind(op: u16, aux: u32) -> String {
+    if op == CBPIR_OP_ADD { return "add" }
+    if op == CBPIR_OP_SUB { return "sub" }
+    if op == CBPIR_OP_MUL { return "mul" }
+    if op == CBPIR_OP_NEG { return "neg" }
+    if op == CBPIR_OP_UPDATE {
+        if aux == CBPIR_UPD_ADD { return "update.add" }
+        if aux == CBPIR_UPD_SUB { return "update.sub" }
+        if aux == CBPIR_UPD_MUL { return "update.mul" }
+    }
+    if op == CBPIR_OP_ARRAY_GET || op == CBPIR_OP_SLICE_INDEX { return "index" }
+    if op == CBPIR_OP_EXTRACT && aux == 1 { return "option.some" }
+    return ""
+}
+
+pub fn cbpir_removed_operation(ins: CbpirInst) -> String {
+    if ins.opcode == CBPIR_OP_EXTRACT {
+        if (ins.flags & CBPIR_IF_VERIFIED) == 0 || ins.op0 == CBPIR_NONE || ins.op2 != 0 { return "" }
+        return cbpir_operation_kind(ins.opcode, ins.op1)
+    }
+    let kind = cbpir_operation_kind(ins.opcode, ins.op2)
+    if kind == "index" {
+        if ins.op1 != 4 || (ins.flags & CBPIR_FLAG_INBOUNDS) == 0 { return "" }
+    } else if (ins.flags & CBPIR_FLAG_NO_OVERFLOW) == 0 || (ins.flags & CBPIR_IF_FP) != 0 ||
+        (ins.opcode == CBPIR_OP_UPDATE && ins.op1 != 4) { return "" }
+    return kind
 }

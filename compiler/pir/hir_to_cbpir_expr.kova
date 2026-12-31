@@ -59,7 +59,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_MEM_PUSH, CBPIR_OP_MEM_OP, CBPIR_OP_WHILE, CBPIR_OP_WITH_EXPR, CBPIR_OP_WRAP,
     CBPIR_PAT_DEFAULT, CBPIR_PAT_ERR, CBPIR_PAT_INT, CBPIR_PAT_NONE_OPT, CBPIR_PAT_OK,
     CBPIR_PAT_SOME, CBPIR_PAT_VARIANT,
-    CBPIR_TY_ARRAY, CBPIR_TY_DYN, CBPIR_TY_ENUM, CBPIR_TY_ERRUNION, CBPIR_TY_F32, CBPIR_TY_I128, CBPIR_TY_OPT, CBPIR_TY_PTR, CBPIR_TY_PTR_MUT, CBPIR_TY_REF, CBPIR_TY_RES, CBPIR_TY_SLICE, CBPIR_TY_SLICE_MUT, CBPIR_TY_STRING, CBPIR_TY_STRUCT, CBPIR_TY_TRAIT, CBPIR_TY_U128,
+    CBPIR_TY_I8, CBPIR_TY_USIZE, CBPIR_TY_ARRAY, CBPIR_TY_DYN, CBPIR_TY_ENUM, CBPIR_TY_ERRUNION, CBPIR_TY_F32, CBPIR_TY_I128, CBPIR_TY_OPT, CBPIR_TY_PTR, CBPIR_TY_PTR_MUT, CBPIR_TY_REF, CBPIR_TY_RES, CBPIR_TY_SLICE, CBPIR_TY_SLICE_MUT, CBPIR_TY_STRING, CBPIR_TY_STRUCT, CBPIR_TY_TRAIT, CBPIR_TY_U128,
     CBPIR_XTAG_BINDING, CBPIR_XTAG_BLOCK, CBPIR_XTAG_CONST, CBPIR_XTAG_SYM,
     CBPIR_XTAG_TYPE, CBPIR_XTAG_VALUE,
 }
@@ -898,7 +898,8 @@ fn h2c_lower_expr_with_tail_type(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u
                     let mut observation: u32 = 0
                     let mut u_plan = SiteCheckPlan {}
                     if op == H2C_TOK_MINUS {
-                        u_plan = pco_take(ctx.hir, pb.hir_fn_id, expr_id, false)
+                        u_op = CBPIR_OP_NEG
+                        u_plan = pco_take(ctx, pb, expr_id, u_op, 0)
                         u_fl = h2c_numeric_flags(ctx, cb_ty) | u_plan.flags
                         observation = u_plan.operation_id
                     }
@@ -932,7 +933,7 @@ fn h2c_lower_expr_with_tail_type(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u
             } else {
                 let lhs_ty = h2c_map_ty(ctx, ctx.hir.exprs.index_get(hir_i64(e.data1)).type_id)
                 let bin_op = h2c_bin_opcode(op, lhs_ty, ctx.pool)
-                let plan = pco_take(ctx.hir, pb.hir_fn_id, expr_id, false)
+                let plan = pco_take(ctx, pb, expr_id, bin_op, 0)
                 let bfl = h2c_numeric_flags(ctx, lhs_ty) | plan.flags
                 // Only unproven counts need the pre-coercion guard. The
                 // bridge still checks the final count against the LHS width.
@@ -1063,7 +1064,7 @@ fn h2c_lower_expr_with_tail_type(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u
                     let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
                     let _ = ctx.pool.push_extra(idx_id)?
                     let iop: u16 = if bkind == CBPIR_TY_ARRAY { CBPIR_OP_ARRAY_GET } else { CBPIR_OP_SLICE_INDEX }
-                    let plan = pco_take(ctx.hir, pb.hir_fn_id, expr_id, false)
+                    let plan = pco_take(ctx, pb, expr_id, iop, 0)
                     let mut eff_idx = idx_id
                     if plan.operation_id > 0 && (plan.check_mode == SiteCheckMode.CheckedCanary || plan.check_mode == SiteCheckMode.ShadowChecked) {
                         let idx_ty = h2c_map_ty(ctx, ctx.hir.exprs.index_get(hir_i64(e.data1)).type_id)
@@ -1503,7 +1504,8 @@ fn h2c_lower_expr_with_tail_type(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u
         pb.in_consuming_return = false
         if h2c_is_unreachable_inst(ctx, pb, lhs_id) {
             out_id = lhs_id
-        } else if e.kind == HIR_EXPR_ORELSE && pco_take(ctx.hir, pb.hir_fn_id, expr_id, false).flags != 0 {
+        } else if e.kind == HIR_EXPR_ORELSE && h2c_option_payload(ctx, pb, lhs_id, cb_ty) &&
+                  pco_take(ctx, pb, expr_id, CBPIR_OP_EXTRACT, 1).flags != 0 {
             out_id = pb.emit_val(CBPIR_OP_EXTRACT, CBPIR_IF_VERIFIED, cb_ty, lhs_id, 1, 0, e.span)
         } else if e.kind == HIR_EXPR_TRY && ctx.emit_contract_checks && pb.has_ensures && pb.hir_fn_id != HIR_NONE {
             // Route `?` early return through `@ensures` checks before returning `Err`/`None`.
@@ -2604,6 +2606,13 @@ fn h2c_lower_expr_with_tail_type(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u
                     let call_op: u16 = if has_callee { CBPIR_OP_CALL_RESOLVED } else { CBPIR_OP_CALL }
                     let mut cfl: u16 = 0
                     let mut op2 = cb_callee
+                    if has_callee && ctx.routes.len() != 0 && e.kind == HIR_EXPR_CALL {
+                        let edge = f"{pb.fn_id}/{expr_id}/{cb_callee}"
+                        if let Some(target) = ctx.routes.get(edge) {
+                            let _ = ctx.routed.insert(f"{pb.fn_id}/{pb.insts.len()}", expr_id)
+                            op2 = target
+                        }
+                    }
                     if !has_callee {
                         cfl = CBPIR_IF_AUX_A
                         op2 = ctx.pool.intern_sym("$unresolved_call")?
@@ -2730,3 +2739,11 @@ fn h2c_lower_expr_with_tail_type(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u
 }
 
 
+
+fn h2c_option_payload(ctx: H2cCtx, pb: PodBuilder, lhs: u32, payload: u32) -> bool {
+    let left = pb.insts.get(hir_i64(lhs)) ?? { return false }
+    let opt = ctx.pool.types.get(hir_i64(left.type_id)) ?? { return false }
+    let inner = ctx.pool.types.get(hir_i64(payload)) ?? { return false }
+    return opt.kind == CBPIR_TY_OPT && opt.first == payload &&
+        inner.kind >= CBPIR_TY_I8 && inner.kind <= CBPIR_TY_USIZE
+}

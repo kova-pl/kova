@@ -1,8 +1,8 @@
-//! Opt-in native proof production for build. The old verifier has no HIR IDs
-//! on VC records. Only accept a closed expression grammar for which there is
-//! a one-to-one traversal in the verifier's evaluation order.
+//! Compiler-owned proof publication and translation validation.
 package kova_stage1
 
+import proof_environment.{build_proof_environment}
+import stage1.verify.proof_admission.{CompilerProofEnvironment}
 import driver_stdio.{bmeta_quote}
 import host_project_build_link.{hpb_native_target_matches}
 import llvm_ir_lower.{LilLowerOptions}
@@ -93,6 +93,23 @@ pub fn build_prove_package(db: QueryDb, pid: u32, solver: String) -> Result[i64,
     return Ok(count)
 }
 
+pub fn build_admit_package(db: QueryDb, pid: u32, env: CompilerProofEnvironment, stats: bool) -> Result[i64, String] {
+    let snapshot = db.publish_admitted_proof_bundle(pid, env) ?? { return Ok(0) }
+    defer snapshot.drop()
+    let count = snapshot.len()
+    if count > 0 { let _ = db.query_pkg_artifact(pid)? }
+    if stats {
+        let _ = stage1_stderr(f"pco-solver: solved={snapshot.solved} reused={snapshot.reused} retained={snapshot.candidates - count}\n")
+        for i in 0..snapshot.len() {
+            let row = snapshot.diagnostic(i)
+            let fact = row.evidence.fact
+            let _ = stage1_stderr("pco-site: function=" + fact.function_key.format() +
+                " vc=" + fact.proof_vc_key.format() + " site=" + fact.site_key.format() + "\n")
+        }
+    }
+    return Ok(count)
+}
+
 pub fn build_prove_packages(
     db: QueryDb,
     pids: DomainVec[u32],
@@ -129,7 +146,7 @@ pub fn tv_validate_llvm(db: QueryDb, pid: u32, blob: DomainBytes, opts: LilLower
     let expected = query_encode_with_plan(he.hir, paths, db.config().emit_contracts, plan)?
     defer expected.drop()
     if let Some(p) = plan {
-        return tv_validate_artifact(expected, p.receipt, p.rows.len(), blob, opts, ir)
+        return tv_validate_artifact(expected, p.receipt, p.fact_count(), blob, opts, ir)
     }
     return tv_validate_artifact(expected, "", 0, blob, opts, ir)
 }
@@ -156,7 +173,7 @@ pub fn tv_validate_pgo_llvm(db: QueryDb, pid: u32, blob: DomainBytes, opts: LilL
     let expected = query_encode_with_plan(he.hir, paths, db.config().emit_contracts, plan)?
     defer expected.drop()
     if let Some(p) = plan {
-        return tv_validate_pgo_replay(expected, p.receipt, p.rows.len(), blob, opts, reference,
+        return tv_validate_pgo_replay(expected, p.receipt, p.fact_count(), blob, opts, reference,
             pgo_plan, mode, profiled, optimized_object)
     }
     return tv_validate_pgo_replay(expected, "", 0, blob, opts, reference, pgo_plan, mode,

@@ -8,14 +8,15 @@ import stage1.kova_hir_model.{
 }
 import stage1.kova_hir_pool.{HIR_NONE, HIR_TID_BOOL, HIR_TID_I32, HIR_TID_I64, HIR_TID_U64, hir_u32}
 import stage1.kova_syntax_arena.{AstSpan, SyntaxTokenStream}
-import stage1.pir.cbpir_emit.{pco_site}
+import stage1.pir.cbpir_emit.{pco_indexed_site}
 import stage1.pir.hir_to_cbpir_agg.{H2C_TOK_MINUS, H2C_TOK_PLUS, H2C_TOK_STAR}
 import stage1.pir.pco_plan.{PcoContext, pco_function}
 import stage1.storage.vec.{DomainVec}
-import stage1.verify.hir_to_smt.{VerifyVcGoal}
-import stage1.verify.proof_api.{VerifiedFactTable}
+import stage1.verify.hir_to_smt.{VcOrigin, VerifyVcGoal}
+import stage1.verify.proof_api.{VcKey, VerifiedFactTable, ObligationClass}
+import std.collections.{Vec}
 import stage1.verify.proof_session.{
-    ProofSession, pco_function_key, pco_operation_site, proof_key, publish_facts,
+    PROOF_ENCODING_VERSION, ProofSession, pco_operation_site, proof_key, publish_facts,
     verify_function, verify_vc,
 }
 import stage1.verify.smt_emit.{SmtParamInfo}
@@ -44,14 +45,19 @@ fn mk_goal(name: String, fact_kind: String, span: AstSpan) -> VerifyVcGoal {
 
 fn assert_site_parity(hir: TypedHir, f: HirFunc, ctx: PcoContext,
                       eid: u32, goal_name: String, fact_kind: String, span: AstSpan) {
-    let g = mk_goal(goal_name, fact_kind, span)
-    let ps = pco_operation_site(
-        hir, f, g,
-        ctx.source_digest, ctx.dependency_digest, ctx.target, ctx.config, 64,
-    ) ?? { assert_msg(false, "pco_operation_site returned None for " + goal_name); return }
-    let ce = pco_site(hir, ctx, f.def_id, eid, false) ?? {
-        assert_msg(false, "cbpir_emit.pco_site returned None for " + goal_name)
-        return
+    let mut g = mk_goal(goal_name, fact_kind, span)
+    let key = pco_function(ctx, hir.module.pkg_name, hir.pool.sym_text(f.link_sym), f.def_id)
+    let op = if goal_name == "overflow_add" { "add" } else if goal_name == "overflow_sub" { "sub" }
+        else if goal_name == "overflow_mul" { "mul" } else if goal_name == "overflow_neg" { "neg" } else { "index" }
+    let operation = "fixture:" + op + "/" + goal_name
+    g.origin = Some(VcOrigin { owner_fn_id: f.def_id, expr_id: eid, stmt_id: HIR_NONE,
+        site_ordinal: 0, operation_kind: op, operation_id: operation, instance_id: "fixture",
+        path_digest: "path", obligation_class: ObligationClass.RuntimeSafety })
+    let ps = pco_operation_site(hir, f, key, g) ?? {
+        assert_msg(false, "pco_operation_site returned None for " + goal_name); return
+    }
+    let ce = pco_indexed_site(hir, key, f.def_id, eid, false, operation, "path") ?? {
+        assert_msg(false, "pco_indexed_site returned None for " + goal_name); return
     }
     assert_eq(ps.function_key.format(), ce.function_key.format())
     assert_eq(ps.operation_id, ce.operation_id)
@@ -134,13 +140,6 @@ fn parity() {
         config: "release",
         pointer_bytes: 8,
     }
-    let fn_ce = pco_function(ctx, hir.module.pkg_name, "kova_fn_parity_pkg__ops", f.def_id)
-    let fn_ps = pco_function_key(
-        hir.module.pkg_name, "kova_fn_parity_pkg__ops", f.def_id,
-        ctx.source_digest, ctx.dependency_digest, ctx.target, ctx.config,
-    )
-    assert_eq(fn_ps.format(), fn_ce.format())
-
     assert_site_parity(hir, f, ctx, 4, "overflow_add", "proved_no_overflow", sp_add)
     assert_site_parity(hir, f, ctx, 5, "overflow_sub", "proved_no_overflow", sp_sub)
     assert_site_parity(hir, f, ctx, 6, "overflow_mul", "proved_no_overflow", sp_mul)
@@ -234,17 +233,19 @@ fn publish_facts_matches_cbpir_emit() {
         assert_msg(false, "publish_facts returned None for proved overflow_add")
         return
     }
-    let ctx = PcoContext {
-        source_digest: key.format(),
-        dependency_digest: key.dependency_digest(),
-        target: session.target,
-        config: session.policy,
-        pointer_bytes: 8,
-    }
-    let expected = pco_site(hir, ctx, f.def_id, 5, false) ?? {
-        assert_msg(false, "cbpir_emit.pco_site returned None for expr 5")
+    let goal = proof.bundle.goals.index_get(add_goal_idx)
+    let origin = goal.origin ?? { assert(false); return }
+    assert_eq(origin.expr_id, 5)
+    let expected = pco_indexed_site(hir, key, f.def_id, 5, false, origin.operation_id, origin.path_digest) ?? {
+        assert_msg(false, "pco_indexed_site returned None for expr 5")
         return
     }
+    let empty = Vec[String].new()
+    let vc = VcKey.new(expected, goal.kind, goal.semantic_smt, empty, empty, PROOF_ENCODING_VERSION, session.policy)
+    assert_eq(published.function_key.format(), expected.function_key.format())
+    assert_eq(published.proof_vc_key.format(), vc.format())
+    let changed = VcKey.new(expected, goal.kind, goal.semantic_smt, empty, empty, PROOF_ENCODING_VERSION, "changed")
+    assert(changed.format() != vc.format())
     assert_eq(published.site_key.format(), expected.format())
     assert_eq(published.site_key.operation_id, expected.operation_id)
     assert_eq(published.site_key.operation_kind, expected.operation_kind)

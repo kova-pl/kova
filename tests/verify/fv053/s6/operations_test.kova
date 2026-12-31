@@ -1,0 +1,353 @@
+package fv053_operations_test
+
+import stage1.direct_common.direct_tv
+import stage1.pir.cbpir_format
+import stage1.pir.optimization_evidence.{EvidenceTrace}
+import stage1.pir.range_certificate.{certified_range_mark}
+import stage1.pir.hir_to_cbpir.{h2c_private_entry, hir_emit_cbpir, hir_emit_cbpir_with_options}
+import stage1.pir.cbpir_emit.{pco_slot, PCO_VIEW}
+import stage1.kova_hir_borrow.{lower_source_to_hir}
+import stage1.kova_hir_pool.{PkgExports, HirTargetLayout, hir_u32, hir_i64}
+import stage1.kova_hir_model.{HIR_EXPR_ORELSE, HIR_STMT_ASSIGN, HIR_EXPR_BINARY, HIR_EXPR_UNARY, HirConcreteInstance}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
+import stage1.pir.abi_consistency_gate.{AbiOptions, abi_consistency_gate}
+import std.text.{contains}
+import stage1.verify.proof_api.{TvCoverage}
+
+@test("native intervals bind width, arithmetic, flags, branch and full object")
+fn direct_bytes() {
+    let obj = DomainBytes.owned_with_capacity(12) catch { assert(false); return }
+    defer obj.drop()
+    let bytes: [12]u8 = [0x4c, 1, 0xd0, 0x0f, 0x81, 2, 0, 0, 0, 0x0f, 0x0b, 9]
+    for b in bytes { obj.push_byte(b) catch { assert(false); return } }
+    assert(direct_decode(obj, "x86_64", 0, 11, CBPIR_OP_ADD, 64, true, true))
+    assert(!direct_decode(obj, "x86_64", 0, 11, CBPIR_OP_ADD, 32, true, true))
+    assert(!direct_decode(obj, "x86_64", 0, 11, CBPIR_OP_ADD, 64, false, true))
+    let site = DirectSite { architecture: "x86_64", operation_id: "op", symbol: "caller",
+        function_offset: 0, registers: direct_registers(0, 0, 10), section: ".text",
+        offset: 0, end: 11, opcode: CBPIR_OP_ADD, width: 64, signed: true, checked: true }
+    // Correct instruction bytes without an object owner cannot earn a receipt.
+    if let TvCoverage.Uncovered = direct_record_operation(obj, site).validation {} else { assert(false) }
+}
+
+@test("ARM64 add and sub have distinct encodings and register widths")
+fn arm_bytes() {
+    let code = DomainBytes.owned_with_capacity(4) catch { assert(false); return }
+    defer code.drop()
+    let bytes: [4]u8 = [0x00, 0x00, 0x01, 0x8b]
+    for b in bytes { code.push_byte(b) catch { assert(false); return } }
+    assert(direct_decode(code, "aarch64", 0, 4, CBPIR_OP_ADD, 64, true, false))
+    assert(!direct_decode(code, "aarch64", 0, 4, CBPIR_OP_ADD, 32, true, false))
+    assert(!direct_decode(code, "aarch64", 0, 4, CBPIR_OP_SUB, 64, true, false))
+    assert(!direct_decode(code, "aarch64", 0, 4, CBPIR_OP_ADD, 64, true, true))
+}
+
+@test("discharged declarations keep parameter ABI and clear all publication flags")
+fn private_entry() {
+    let visible = CBPIR_FN_IS_PUB | CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED | CBPIR_FN_PACKAGE_ABI | CBPIR_FN_WEAK_ODR
+    let fd = CbpirFuncDecl { name_sym: 0, link_sym: 1, export_sym: 2, ret_type: 3, params_start: 4, params_len: 5,
+        decl_span: 6, tls_dtor_fn: CBPIR_NONE, flags: visible | CBPIR_FN_DPS_SRET, pod_index: 7, effect_mask: 8 }
+    let clone = h2c_private_entry(fd, 9)
+    assert_eq(clone.flags, CBPIR_FN_DPS_SRET)
+    assert_eq(clone.export_sym, CBPIR_NONE)
+    assert_eq(clone.link_sym, 9)
+    assert_eq(clone.params_start, fd.params_start)
+    assert_eq(clone.params_len, fd.params_len)
+    assert_eq(clone.ret_type, fd.ret_type)
+    assert_eq(clone.effect_mask, fd.effect_mask)
+    assert_eq(builtin.size_of[CbpirFuncDecl](), 48)
+    assert_eq(CBPIR_VERSION, 1)
+}
+
+@test("option proof consumes the exact expression only and leaves sibling fallback")
+fn option_sites() {
+    let exports = PkgExports.new("")
+    defer exports.destroy()
+    let src = "package sample\npub fn read(o: Option[i64]) -> i64 { return (o ?? { 42 }) + (o ?? { 21 }) }"
+    let h = lower_source_to_hir(src, "sample.kova", 0, exports, HirTargetLayout.host_default())
+    defer h.destroy()
+    assert_eq(h.error_count(), 0)
+    let fid = h.bodies.index_get(0).fn_id
+    for mode in 0..3 {
+        let _ = h.attributes.insert(PCO_VIEW, "enabled")
+        for i in 0..h.exprs.len() {
+            if h.exprs.index_get(i).kind != HIR_EXPR_ORELSE { continue }
+            if mode != 0 {
+                let _ = h.attributes.insert(pco_slot(fid, hir_u32(i), false), if mode == 1 { "nonnull" } else { "option.some" })
+            }
+            break
+        }
+        let blob = hir_emit_cbpir(h, false) catch err { assert_msg(false, err); return }
+        defer blob.drop()
+        let (pool, _) = cbpir_decode_to_pool(blob) catch err { assert_msg(false, err); return }
+        defer pool.destroy()
+        let mut verified: i64 = 0
+        let mut checked: i64 = 0
+        let mut reads: i64 = 0
+        for ins in pool.insts {
+            if ins.opcode == CBPIR_OP_VAR { reads += 1 }
+            if ins.opcode == CBPIR_OP_ORELSE { checked += 1 }
+            if ins.opcode == CBPIR_OP_EXTRACT {
+                assert_eq(ins.op1, 1)
+                assert(cbpir_removed_operation(ins) == "option.some")
+                verified += 1
+            }
+        }
+        assert_eq(reads, 2)
+        assert_eq(verified, if mode == 2 { 1 } else { 0 })
+        assert_eq(verified + checked, 2)
+    }
+}
+
+@test("statement and expression slots are distinct, missing range certificate retains bounds")
+fn update_sites() {
+    let exports = PkgExports.new("")
+    defer exports.destroy()
+    let src = "package sample\npub fn read(a: []i64, i: i64) -> i64 { let mut x = a[i]; x += 1; x -= 1; x *= 2; return x }"
+    let h = lower_source_to_hir(src, "sample.kova", 0, exports, HirTargetLayout.host_default())
+    defer h.destroy()
+    assert_eq(h.error_count(), 0)
+    let fid = h.bodies.index_get(0).fn_id
+    let _ = h.attributes.insert(PCO_VIEW, "enabled")
+    for i in 0..h.stmts.len() {
+        if h.stmts.index_get(i).kind == HIR_STMT_ASSIGN {
+            let _ = h.attributes.insert(pco_slot(fid, hir_u32(i), true), "update.sub")
+            let _ = h.attributes.insert(pco_slot(fid, hir_u32(i), false), "update.mul")
+        }
+    }
+    let blob = hir_emit_cbpir(h, false) catch err { assert_msg(false, err); return }
+    defer blob.drop()
+    let (pool, _) = cbpir_decode_to_pool(blob) catch err { assert_msg(false, err); return }
+    defer pool.destroy()
+    let mut updates: i64 = 0
+    let mut accesses: i64 = 0
+    for pod in pool.pods {
+        for i in 0..hir_i64(pod.insts_len) {
+            let at = hir_i64(pod.insts_start) + i
+            let ins = pool.insts.index_get(at)
+            if ins.opcode == CBPIR_OP_UPDATE {
+                assert((cbpir_removed_operation(ins) == "update.sub") == (ins.op2 == CBPIR_UPD_SUB))
+                updates += 1
+            }
+            if ins.opcode == CBPIR_OP_SLICE_INDEX {
+                certified_range_mark(pool, pod, at, CBPIR_FLAG_INBOUNDS)
+                assert_eq(pool.insts.index_get(at).flags & CBPIR_FLAG_INBOUNDS, 0)
+                accesses += 1
+            }
+        }
+    }
+    assert_eq(updates, 3)
+    assert_eq(accesses, 1)
+    let trace = EvidenceTrace.new()
+    defer trace.drop()
+    if let Ok(_) = trace.snapshot(pool, 0) { assert(false) }
+    if let Ok(_) = trace.reconcile(0) { assert(false) }
+}
+
+@test("only the matching arithmetic kind at the selected sibling consumes a slot")
+fn arithmetic_sites() {
+    let exports = PkgExports.new("")
+    defer exports.destroy()
+    let ops: [4]String = ["add", "sub", "mul", "neg"]
+    let terms: [4]String = ["x + x", "x - x", "x * x", "-x"]
+    for k in 0..4 {
+        let src = "package sample\npub fn f(x: i64) -> i64 { let a = " + terms[k] + "; return " + terms[k] + " }"
+        let h = lower_source_to_hir(src, "sample.kova", 0, exports, HirTargetLayout.host_default())
+        defer h.destroy()
+        assert_eq(h.error_count(), 0)
+        let fid = h.bodies.index_get(0).fn_id
+        let _ = h.attributes.insert(PCO_VIEW, "enabled")
+        let mut first = true
+        for i in 0..h.exprs.len() {
+            let kind = h.exprs.index_get(i).kind
+            if kind != HIR_EXPR_BINARY && kind != HIR_EXPR_UNARY { continue }
+            let _ = h.attributes.insert(pco_slot(fid, hir_u32(i), false), if first { "" + ops[k] } else { "" + ops[(k + 1) % 4] })
+            first = false
+        }
+        let bytes = hir_emit_cbpir(h, false) catch err { assert_msg(false, err); return }
+        defer bytes.drop()
+        let (pool, _) = cbpir_decode_to_pool(bytes) catch err { assert_msg(false, err); return }
+        defer pool.destroy()
+        let mut seen: i64 = 0
+        for ins in pool.insts {
+            if cbpir_operation_kind(ins.opcode, ins.op2) == ops[k] {
+                assert((cbpir_removed_operation(ins) == ops[k]) == (seen == 0))
+                seen += 1
+            }
+        }
+        assert_eq(seen, 2)
+    }
+}
+
+@test("compound store index and arithmetic use independent proof slots")
+fn store_sites() {
+    let exports = PkgExports.new("")
+    defer exports.destroy()
+    let src = "package sample\npub fn store(a: []mut i64, i: i64) { a[i] += 1 }"
+    let h = lower_source_to_hir(src, "sample.kova", 0, exports, HirTargetLayout.host_default())
+    defer h.destroy()
+    assert_eq(h.error_count(), 0)
+    let fid = h.bodies.index_get(0).fn_id
+    let _ = h.attributes.insert(PCO_VIEW, "enabled")
+    for mode in 0..4 {
+        for i in 0..h.stmts.len() {
+            let st = h.stmts.index_get(i)
+            if st.kind != HIR_STMT_ASSIGN { continue }
+            if mode % 2 == 1 { let _ = h.attributes.insert(pco_slot(fid, st.data1, false), "index") }
+            if mode >= 2 { let _ = h.attributes.insert(pco_slot(fid, hir_u32(i), true), "update.add") }
+        }
+        let blob = hir_emit_cbpir(h, false) catch err { assert_msg(false, err); return }
+        defer blob.drop()
+        let (pool, _) = cbpir_decode_to_pool(blob) catch err { assert_msg(false, err); return }
+        defer pool.destroy()
+        let mut indexes: i64 = 0
+        let mut updates: i64 = 0
+        for ins in pool.insts {
+            if ins.opcode == CBPIR_OP_SLICE_INDEX {
+                assert((cbpir_removed_operation(ins) == "index") == (mode % 2 == 1))
+                indexes += 1
+            }
+            if ins.opcode == CBPIR_OP_UPDATE {
+                assert((cbpir_removed_operation(ins) == "update.add") == (mode >= 2))
+                updates += 1
+            }
+        }
+        assert_eq(indexes, 1)
+        assert_eq(updates, 1)
+    }
+}
+
+@test("private concrete call redirects to one ABI-compatible clone and leaves checked original")
+fn clone_route() {
+    let exports = PkgExports.new("")
+    defer exports.destroy()
+    let src = "package sample\n@requires(x < 100) fn inc(x: i64) -> i64 { return x + 1 }\npub fn caller() -> i64 { return inc(5) }"
+    let h = lower_source_to_hir(src, "sample.kova", 0, exports, HirTargetLayout.host_default())
+    defer h.destroy()
+    assert_eq(h.error_count(), 0)
+    let fid = h.bodies.index_get(0).fn_id
+    let _ = h.concrete_instances.insert(hir_i64(fid), HirConcreteInstance { origin_fn: fid,
+        concrete_fn: fid, type_arg_start: 0, type_arg_len: 0, effect_mask: 0,
+        has_effect_specialization: false, implementation_id: "fixture", complete: true })
+    let _ = h.attributes.insert(PCO_VIEW, "enabled")
+    for i in 0..h.exprs.len() {
+        if h.exprs.index_get(i).kind == HIR_EXPR_BINARY {
+            let _ = h.attributes.insert(pco_slot(fid, hir_u32(i), false), "add")
+        }
+    }
+    let files = DomainVec[String].new()
+    defer files.drop()
+    let blob = hir_emit_cbpir_with_options(h, files, false, false) catch err { assert_msg(false, err); return }
+    defer blob.drop()
+    let table = DomainMap[String, String].new()
+    defer table.drop()
+    let base = builtin.lossy_to[i64](builtin.addr(blob.as_mut_ptr()))
+    abi_consistency_gate(table, base, blob.len(), AbiOptions { target: HirTargetLayout.host_default().triple,
+        optimized: true, sharded: true, shared: false, package_object: false, export_only: false }) catch err {
+        assert_msg(false, err); return
+    }
+    let (pool, _) = cbpir_decode_to_pool(blob) catch err { assert_msg(false, err); return }
+    defer pool.destroy()
+    let mut clone = CBPIR_NONE
+    for i in 0..pool.funcs.len() {
+        let fd = pool.funcs.index_get(i)
+        if !contains(pool.sym_str(fd.link_sym), "$fv$") { continue }
+        assert_eq(clone, CBPIR_NONE)
+        assert_eq(fd.export_sym, CBPIR_NONE)
+        assert_eq(fd.flags & (CBPIR_FN_PACKAGE_ABI | CBPIR_FN_IS_PUB | CBPIR_FN_WEAK_ODR), 0)
+        clone = hir_u32(i)
+    }
+    assert(clone != CBPIR_NONE)
+    let mut calls: i64 = 0
+    let mut adds: i64 = 0
+    for pod in pool.pods {
+        for i in 0..hir_i64(pod.insts_len) {
+            let ins = pool.insts.index_get(hir_i64(pod.insts_start) + i)
+            if ins.opcode == CBPIR_OP_CALL_RESOLVED && ins.op2 == clone { calls += 1 }
+            if ins.opcode == CBPIR_OP_ADD {
+                assert((cbpir_removed_operation(ins) == "add") == (pod.fn_id == clone))
+                adds += 1
+            }
+        }
+    }
+    assert_eq(calls, 1)
+    assert_eq(adds, 2)
+}
+
+@test("phase reconciliation rejects silent disappearance, orphans and wrong totals")
+fn phase_inventory() {
+    let exports = PkgExports.new("")
+    defer exports.destroy()
+    let src = "package sample\npub fn f(x: i64) -> i64 { return x - x }"
+    let h = lower_source_to_hir(src, "sample.kova", 0, exports, HirTargetLayout.host_default())
+    defer h.destroy()
+    let blob = hir_emit_cbpir(h, false) catch err { assert_msg(false, err); return }
+    defer blob.drop()
+    for mode in 0..4 {
+        let (pool, _) = cbpir_decode_to_pool(blob) catch err { assert_msg(false, err); return }
+        defer pool.destroy()
+        let trace = EvidenceTrace.new()
+        defer trace.drop()
+        for phase in 0..6 {
+            if phase == 2 && mode == 1 || phase == 3 && mode == 2 || phase == 5 && mode == 3 {
+                let mut ops = pool.insts
+                for i in 0..ops.len() {
+                    let mut ins = ops.index_get(i)
+                    if ins.opcode != CBPIR_OP_SUB { continue }
+                    if mode == 1 { ins.opcode = CBPIR_OP_COPY }
+                    else { ins.flags = ins.flags | CBPIR_FLAG_NO_OVERFLOW }
+                    ops.index_set(i, ins)
+                }
+                if let Ok(_) = trace.snapshot(pool, phase) { assert(false) }
+                break
+            }
+            trace.snapshot(pool, phase) catch err { assert_msg(false, err); return }
+        }
+        if mode == 0 { trace.reconcile(0) catch err { assert_msg(false, err); return } }
+        if let Ok(_) = trace.reconcile(1) { assert(false) }
+    }
+}
+
+@test("chained admission routes only the discharged caller to the discharged callee")
+fn chained_routes() {
+    let exports = PkgExports.new("")
+    defer exports.destroy()
+    let src = "package sample\n@requires(x < 100) fn leaf(x: i64) -> i64 { return x + 1 }\n@requires(y < 100) fn middle(y: i64) -> i64 { return leaf(y) + 1 }\npub fn caller() -> i64 { return middle(5) }"
+    let h = lower_source_to_hir(src, "sample.kova", 0, exports, HirTargetLayout.host_default())
+    defer h.destroy()
+    assert_eq(h.error_count(), 0)
+    let _ = h.attributes.insert(PCO_VIEW, "enabled")
+    for owner in 0..2 {
+        let fid = h.bodies.index_get(owner).fn_id
+        let _ = h.concrete_instances.insert(hir_i64(fid), HirConcreteInstance { origin_fn: fid,
+            concrete_fn: fid, type_arg_start: 0, type_arg_len: 0, effect_mask: 0,
+            has_effect_specialization: false, implementation_id: "fixture", complete: true })
+        for i in 0..h.exprs.len() {
+            if h.exprs.index_get(i).kind == HIR_EXPR_BINARY {
+                let _ = h.attributes.insert(pco_slot(fid, hir_u32(i), false), "add")
+            }
+        }
+    }
+    let files = DomainVec[String].new()
+    defer files.drop()
+    let blob = hir_emit_cbpir_with_options(h, files, false, false) catch err { assert_msg(false, err); return }
+    defer blob.drop()
+    let (pool, _) = cbpir_decode_to_pool(blob) catch err { assert_msg(false, err); return }
+    defer pool.destroy()
+    let mut calls: i64 = 0
+    for pod in pool.pods {
+        let from_name = pool.sym_str(pool.funcs.index_get(hir_i64(pod.fn_id)).link_sym)
+        if !contains(from_name, "middle") { continue }
+        for i in 0..hir_i64(pod.insts_len) {
+            let ins = pool.insts.index_get(hir_i64(pod.insts_start) + i)
+            if ins.opcode != CBPIR_OP_CALL_RESOLVED { continue }
+            let to_name = pool.sym_str(pool.funcs.index_get(hir_i64(ins.op2)).link_sym)
+            assert(contains(to_name, "leaf"))
+            assert(contains(from_name, "$fv$") == contains(to_name, "$fv$"))
+            calls += 1
+        }
+    }
+    assert_eq(calls, 2)
+}

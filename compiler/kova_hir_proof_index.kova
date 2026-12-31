@@ -1,0 +1,489 @@
+package stage1.kova_hir_proof_index
+
+import stage1.build_dag_json.{build_less}
+import std.crypto.{blake3_hex}
+import std.fmt.{Buf, fmt_u64}
+import stage1.verify.proof_api.{key_field, VerificationCoverage}
+import kova_hir_model
+import kova_hir_pool
+import kova_hir_coherence
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
+import kova_hir_region_effect
+import kova_hir_invariant_index
+
+pub struct ProofTarget {
+    pub triple: String,
+    pub pointer_bytes: u32,
+    pub pointer_bits: i64,
+    pub pointer_align: u32,
+    pub byte_order: String,
+    pub data_layout_digest: String,
+    pub arithmetic_semantics: String,
+    pub assertion_profile: String,
+    pub abi_digest: String,
+}
+
+pub struct ConcreteFnIdentity {
+    pub package_id: String,
+    pub module_id: String,
+    pub origin_symbol: String,
+    pub concrete_symbol: String,
+    pub concrete_type_args: DomainVec[String],
+    pub effect_mask: u64,
+    pub impl_digest: String,
+    pub signature_digest: String,
+    pub concrete_fn_id: String,
+    pub complete: bool,
+}
+
+pub struct FunctionAnalysis {
+    pub fn_id: u32,
+    pub instance: ConcreteFnIdentity,
+    pub expressions: DomainVec[u32],
+    pub statements: DomainVec[u32],
+    pub callees: DomainVec[u32],
+    pub callers: DomainVec[u32],
+    pub scc_id: u32,
+    pub recursive: bool,
+    pub effects: WriteSetSummary,
+    pub invariant_dependencies: DomainVec[String],
+    pub direct_logical_dependencies: DomainVec[String],
+    pub body_digest: String,
+    pub complete: bool,
+}
+
+pub struct SccSummary {
+    pub id: u32,
+    pub members: DomainVec[u32],
+    pub outgoing: DomainVec[u32],
+    pub incoming: DomainVec[u32],
+    pub recursive: bool,
+    pub component_key: String,
+    pub complete: bool,
+}
+
+pub struct ModuleProofIndex {
+    pub functions: DomainVec[FunctionAnalysis],
+    pub components: DomainVec[SccSummary],
+    pub invariants: InvariantIndex,
+    pub concrete_by_id: DomainMap[String, u32],
+    pub expr_owner: DomainMap[i64, u32],
+    pub stmt_owner: DomainMap[i64, u32],
+    pub target: ProofTarget,
+}
+
+fn proof_audit(hir: TypedHir, deps: DomainVec[SivDependency]) -> Result[SivAuditResult, String] {
+    let names = DomainMap[String, String].new()
+    let files = DomainMap[i64, String].new()
+    defer names.drop()
+    defer files.drop()
+    let records = siv_collect_hir_impls_recs(hir, hir.module.pkg_name, names, names, files, files, "")?
+    defer records.drop()
+    return siv_proof_closure(records, deps)
+}
+
+pub fn concrete_fn_identity(hir: TypedHir, f: HirFunc, package_id: String,
+                            module_id: String, binding_digest: String) -> Result[ConcreteFnIdentity, String] {
+    let audit = proof_audit(hir, DomainVec[SivDependency].new())?
+    defer audit.legal_impls.drop()
+    let id = audited_identity(hir, f, package_id, module_id, audit, hir.contracts)?
+    if binding_digest != "" && binding_digest != id.impl_digest { return Err("conflicting binding") }
+    return Ok(id)
+}
+
+fn audited_identity(hir: TypedHir, f: HirFunc, package_id: String, module_id: String,
+                    audit: SivAuditResult, contracts: DomainVec[HirContract]) -> Result[ConcreteFnIdentity, String] {
+    let symbol = hir.pool.sym_text(f.link_sym)
+    let mut origin = symbol
+    let mut mask: u64 = 0
+    let mut specialized = false
+    let mut base = f
+    let args = DomainVec[String].new()
+    let mut encoded = Buf.new()
+    defer encoded.drop()
+    if let Some(meta) = hir.concrete_instances.get(hir_i64(f.def_id)) {
+        if !meta.complete || meta.concrete_fn != f.def_id { return Err("invalid concrete instance") }
+        base = hir.funcs.get(hir_i64(meta.origin_fn)) ?? { return Err("missing origin") }
+        origin = hir.pool.sym_text(base.link_sym)
+        mask = meta.effect_mask
+        specialized = meta.has_effect_specialization
+        for i in 0..hir_i64(meta.type_arg_len) {
+            let tid = hir.concrete_instance_args.get(hir_i64(meta.type_arg_start) + i) ?? { return Err("missing argument") }
+            let key = siv_signature_type(hir, tid, false)?
+            args.push(key)
+            encoded.append(key_field(key))
+        }
+    } else if hir.mono_origin_fn.contains(hir_i64(f.def_id)) {
+        return Err("missing specialization metadata")
+    }
+    let signature = siv_signature_digest(hir, f, specialized, false)?
+    let mut binding = ""
+    let mut requires_binding = false
+    if base.impl_id != HIR_NONE || f.impl_id != HIR_NONE {
+        if f.impl_id != HIR_NONE && base.impl_id != f.impl_id { return Err("conflicting implementation") }
+        let im = hir.impls.get(hir_i64(base.impl_id)) ?? { return Err("missing implementation") }
+        requires_binding = im.trait_sym != HIR_NONE
+        if requires_binding && !f.is_generic {
+            let contract = siv_contract_digest(signature, base.def_id, f.def_id, contracts)
+            if let Ok(resolved) = siv_bind_hir_method(hir, audit, f, contract) {
+                binding = resolved.binding_digest
+            }
+            if let Some(instance) = hir.concrete_instances.get(hir_i64(f.def_id)) {
+                let mut updated = instance
+                updated.implementation_id = binding
+                let _ = hir.concrete_instances.insert(hir_i64(f.def_id), updated)
+            }
+        }
+    }
+    let id = blake3_hex("kova.fv053.instance.v1" + key_field(package_id) + key_field(module_id) +
+        key_field(origin) + key_field(symbol) + key_field(encoded.finish()) + key_field(fmt_u64(mask)) +
+        key_field(binding) + key_field(signature))
+    return Ok(ConcreteFnIdentity {
+        package_id: package_id, module_id: module_id, origin_symbol: origin, concrete_symbol: symbol,
+        concrete_type_args: args, effect_mask: mask, impl_digest: binding, signature_digest: signature,
+        concrete_fn_id: id, complete: !f.is_generic && symbol != "" && origin != "" &&
+            package_id != "" && module_id != "" && (!requires_binding || binding != ""),
+    })
+}
+
+fn cached_graph(hir: TypedHir) -> Option[HirCallGraph] {
+    if let Some(graph) = hir.proof_graph.first() {
+        if graph.components.component.len() == hir.funcs.len() && graph.edge_count == hir.call_edges.len() &&
+           graph.body_count == hir.bodies.len() && graph.expr_count == hir.exprs.len() &&
+           graph.stmt_count == hir.stmts.len() { return Some(graph) }
+    }
+    return None
+}
+
+fn append_target(owner: u32, target: u32, seen: DomainVec[u32], targets: DomainVec[u32]) {
+    let i = hir_i64(target)
+    if i >= seen.len() || seen.index_get(i) == owner { return }
+    let _ = seen.set(i, owner)
+    targets.push(target)
+}
+
+// The typed call edges can be interleaved by instantiation. Bucket them once
+// by caller, then merge with executable edges using a dense generation stamp.
+fn seal_call_graph(hir: TypedHir, analyses: DomainVec[FunctionAnalysis]) -> HirCallGraph {
+    let n = hir.funcs.len()
+    let head = DomainVec[i64].with_capacity(n)
+    let prev = DomainVec[i64].with_capacity(hir.call_edges.len())
+    let rewritten = DomainVec[u32].with_capacity(n)
+    defer rewritten.drop()
+    let seen = DomainVec[u32].with_capacity(n)
+    defer head.drop()
+    defer prev.drop()
+    defer seen.drop()
+    let offsets = DomainVec[u32].with_capacity(n + 1)
+    let targets = DomainVec[u32].with_capacity(hir.call_edges.len())
+    for i in 0..n { head.push(-1); seen.push(HIR_NONE); rewritten.push(HIR_NONE) }
+    for i in 0..hir.call_edges.len() {
+        let edge = hir.call_edges.index_get(i)
+        let caller = hir_i64(edge.caller_fn_id)
+        prev.push(head.get(caller) ?? -1)
+        if caller < n { let _ = head.set(caller, i) }
+    }
+    let mut w = effect_walk()
+    w.direct_only = true
+    let empty = DomainVec[WriteSetSummary].new()
+    let mut scratch = empty_write_set()
+    offsets.push(0)
+    for i in 0..n {
+        let owner = hir_u32(i)
+        if let Some(row) = analyses.get(i) {
+            for j in 0..row.callees.len() { append_target(owner, row.callees.index_get(j), seen, targets) }
+        } else if let Some(f) = hir.funcs.get(i) {
+            if let Some(body) = hir.bodies.get(hir_i64(f.body_id)) {
+                scratch.effects.clear()
+                scratch.projections.clear()
+                scratch.written_roots.clear()
+                scratch.read_roots.clear()
+                scratch.invalidated_roots.clear()
+                walk_hir_effects(hir, owner, w, HirVisit { kind: 1, id: body.root_block }, empty, mut scratch)
+                for j in 0..w.callees.len() { append_target(owner, w.callees.index_get(j), seen, targets) }
+            }
+        }
+        // A specialization supersedes its typed template edge. Any live
+        // executable call to that template was already added above.
+        for j in hir_i64(offsets.index_get(i))..targets.len() {
+            if let Some(meta) = hir.concrete_instances.get(hir_i64(targets.index_get(j))) {
+                let _ = rewritten.set(hir_i64(meta.origin_fn), owner)
+            }
+        }
+        let mut cursor = head.index_get(i)
+        while cursor >= 0 {
+            let dest = hir.call_edges.index_get(cursor).callee_fn_id
+            if hir_i64(dest) < n && (rewritten.index_get(hir_i64(dest)) != owner ||
+                !hir.funcs.index_get(hir_i64(dest)).is_generic) {
+                append_target(owner, dest, seen, targets)
+            }
+            cursor = prev.index_get(cursor)
+        }
+        offsets.push(hir_u32(targets.len()))
+    }
+    let mut components = hir_components(offsets, targets)
+    if let Some(prior) = hir.proof_graph.first() { components.passes += prior.components.passes }
+    let graph = HirCallGraph { components: components, targets: targets, offsets: offsets,
+        edge_count: hir.call_edges.len(), body_count: hir.bodies.len(), expr_count: hir.exprs.len(), stmt_count: hir.stmts.len() }
+    hir.proof_graph.clear()
+    hir.proof_graph.push(graph)
+    return graph
+}
+
+pub fn module_call_graph(hir: TypedHir) -> HirCallGraph {
+    if let Some(graph) = cached_graph(hir) { return graph }
+    return seal_call_graph(hir, DomainVec[FunctionAnalysis].new())
+}
+
+pub fn same_recursive_component(index: ModuleProofIndex, caller: u32, callee: u32) -> bool {
+    let a = index.functions.get(hir_i64(caller)) ?? { return false }
+    let b = index.functions.get(hir_i64(callee)) ?? { return false }
+    return a.recursive && a.scc_id == b.scc_id
+}
+
+fn new_analysis(f: HirFunc, identity: ConcreteFnIdentity) -> FunctionAnalysis {
+    return FunctionAnalysis { fn_id: f.def_id, instance: identity,
+        expressions: DomainVec[u32].new(), statements: DomainVec[u32].new(),
+        callees: DomainVec[u32].new(), callers: DomainVec[u32].new(),
+        scc_id: HIR_NONE, recursive: false, effects: empty_write_set(),
+        invariant_dependencies: DomainVec[String].new(), direct_logical_dependencies: DomainVec[String].new(),
+        body_digest: "", complete: identity.complete }
+}
+
+fn note_owner(owners: DomainMap[i64, u32], id: i64, owner: u32) {
+    // Shared nodes retain all memberships in FunctionAnalysis.
+    let previous = owners.get(id) ?? owner
+    let _ = owners.insert(id, if previous == owner { owner } else { HIR_NONE })
+}
+
+fn note_type(index: ModuleProofIndex, hir: TypedHir, tid: TypeId, mut row: FunctionAnalysis) {
+    if tid == HIR_NONE { return }
+    let key = invariant_type_key(hir, tid)
+    let summary = invariant_summary(index.invariants, key) ?? { row.complete = false; return }
+    if let InvariantDiscovery.Incomplete(_, _, _) = summary.discovery { row.complete = false }
+    if summary.has_known_invariant || summary.recursive_scc != "" {
+        row.invariant_dependencies.push(summary.dependency_digest)
+    }
+}
+
+fn analyze_body(index: ModuleProofIndex, hir: TypedHir, f: HirFunc, w: EffectWalk,
+                empty: DomainVec[WriteSetSummary], mut row: FunctionAnalysis) {
+    let body = hir.bodies.get(hir_i64(f.body_id)) ?? { row.complete = false; return }
+    let mut effects = row.effects
+    walk_hir_effects(hir, f.def_id, w, HirVisit { kind: 1, id: body.root_block }, empty, mut effects)
+    row.effects = effects
+    row.complete = row.complete && effects.complete
+    row.callees.extend(w.callees)
+    note_type(index, hir, f.ret_type, mut row)
+    for i in 0..hir_i64(f.param_len) {
+        note_type(index, hir, hir.params.index_get(hir_i64(f.param_start) + i).type_id, mut row)
+    }
+    let mut buf = Buf.new()
+    defer buf.drop()
+    for i in 0..hir_i64(body.local_len) {
+        let local = hir.locals.index_get(hir_i64(body.local_start) + i)
+        note_type(index, hir, local.type_id, mut row)
+        buf.append(key_field(hir.pool.canonical_type_key(local.type_id)))
+        buf.append(f"{local.is_mut}/{local.is_param}/{local.is_unique}/")
+    }
+    for j in 0..w.trace.len() {
+        let visit = w.trace.index_get(j)
+        let id = hir_i64(visit.id)
+        if visit.kind == VISIT_PATTERN {
+            note_type(index, hir, hir.pats.index_get(id).type_id, mut row)
+        } else if visit.kind == 2 {
+            note_owner(index.stmt_owner, id, f.def_id)
+            row.statements.push(visit.id)
+        } else if visit.kind == 0 {
+            note_owner(index.expr_owner, id, f.def_id)
+            row.expressions.push(visit.id)
+            note_type(index, hir, hir.exprs.index_get(id).type_id, mut row)
+        }
+    }
+    if !encode_hir_trace(hir, w, hir_i64(body.local_start), mut buf) { row.complete = false }
+    row.body_digest = blake3_hex(buf.finish())
+}
+
+fn component_row(id: u32, recursive: bool) -> SccSummary {
+    return SccSummary { id: id, members: DomainVec[u32].new(), outgoing: DomainVec[u32].new(),
+        incoming: DomainVec[u32].new(), recursive: recursive, component_key: "", complete: true }
+}
+
+// Parameter writes are mapped to actual places during direct collection.
+// Global places cross call boundaries unchanged, including through recursion.
+fn collect_globals(summary: WriteSetSummary, globals: DomainVec[RegionEffect]) {
+    for i in 0..summary.effects.len() {
+        let e = summary.effects.index_get(i)
+        if e.root_kind != RegionRootKind.Global { continue }
+        let mut found = false
+        for j in 0..globals.len() {
+            let g = globals.index_get(j)
+            if g.site_expr == e.site_expr && g.access == e.access { found = true; break }
+        }
+        if !found { globals.push(e) }
+    }
+}
+
+fn finish_components(hir: TypedHir, index: ModuleProofIndex, graph: HirCallGraph) {
+    let globals = DomainVec[RegionEffect].new()
+    defer globals.drop()
+    let scc = graph.components
+    let seen = DomainVec[u32].with_capacity(scc.recursive.len())
+    let keys = DomainVec[String].new()
+    defer seen.drop()
+    defer keys.drop()
+    let mut buf = Buf.new()
+    defer buf.drop()
+    for i in 0..scc.recursive.len() { seen.push(HIR_NONE) }
+    for i in 0..scc.recursive.len() {
+        let cid = hir_u32(i)
+        let mut c = component_row(cid, scc.recursive.index_get(i))
+        globals.clear()
+        keys.clear()
+        buf.clear()
+        for j in hir_i64(scc.offsets.index_get(i))..hir_i64(scc.offsets.index_get(i + 1)) {
+            let member = scc.members.index_get(j)
+            keys.push(index.functions.index_get(hir_i64(member)).instance.concrete_fn_id)
+        }
+        keys.sort_by(build_less)
+        let mut abort = false
+        let mut suspend = false
+        let mut escape = false
+        for j in 0..keys.len() {
+            let key = keys.index_get(j)
+            let member = index.concrete_by_id.index_get(key)
+            c.members.push(member)
+            let v = hir_i64(member)
+            let mut row = index.functions.index_get(v)
+            row.scc_id = cid
+            row.recursive = c.recursive
+            row.callees.clear()
+            c.complete = c.complete && row.complete
+            collect_globals(row.effects, globals)
+            abort = abort || row.effects.may_abort
+            suspend = suspend || row.effects.may_suspend
+            escape = escape || row.effects.may_escape
+            buf.append(key_field(key) + key_field(row.body_digest))
+            for d in 0..row.invariant_dependencies.len() { buf.append(key_field(row.invariant_dependencies.index_get(d))) }
+            for k in hir_i64(graph.offsets.index_get(v))..hir_i64(graph.offsets.index_get(v + 1)) {
+                let dest = graph.targets.index_get(k)
+                let child = index.functions.index_get(hir_i64(dest))
+                row.callees.push(dest)
+                child.callers.push(member)
+                row.direct_logical_dependencies.push(child.instance.concrete_fn_id)
+                buf.append(key_field(child.instance.concrete_fn_id))
+                let other = scc.component.index_get(hir_i64(dest))
+                let oi = hir_i64(other)
+                if other == cid || seen.index_get(oi) == cid { continue }
+                let _ = seen.set(oi, cid)
+                c.outgoing.push(other)
+                let dep = index.components.index_get(oi)
+                dep.incoming.push(cid)
+                c.complete = c.complete && dep.complete
+                collect_globals(child.effects, globals)
+                abort = abort || child.effects.may_abort
+                suspend = suspend || child.effects.may_suspend
+                escape = escape || child.effects.may_escape
+                buf.append(key_field(dep.component_key))
+            }
+            let _ = index.functions.set(v, row)
+        }
+        for j in 0..c.members.len() {
+            let v = hir_i64(c.members.index_get(j))
+            let mut row = index.functions.index_get(v)
+            row.complete = c.complete
+            row.effects.may_abort = abort
+            row.effects.may_suspend = suspend
+            row.effects.may_escape = escape
+            if !c.complete && row.effects.complete {
+                row.effects.complete = false
+                row.effects.incomplete_reason = "incomplete component"
+            }
+            let mut effects = row.effects
+            for k in 0..globals.len() {
+                let g = globals.index_get(k)
+                let mut found = false
+                for t in 0..effects.effects.len() {
+                    let e = effects.effects.index_get(t)
+                    if e.site_expr == g.site_expr && e.access == g.access { found = true; break }
+                }
+                if !found { record_place(hir, row.fn_id, g.site_expr, g.access, mut effects) }
+            }
+            finalize_effect_digest(hir, row.fn_id, mut effects)
+            buf.append(key_field(effects.digest))
+            row.effects = effects
+            let _ = index.functions.set(v, row)
+        }
+        c.component_key = blake3_hex(buf.finish())
+        index.components.push(c)
+    }
+}
+
+pub fn build_module_proof_index(hir: TypedHir, contracts: DomainVec[HirContract],
+                                target: ProofTarget) -> Result[ModuleProofIndex, String] {
+    return build_module_proof_index_with_dependencies(hir, contracts, target, DomainVec[SivDependency].new())
+}
+
+pub fn build_module_proof_index_with_dependencies(hir: TypedHir, contracts: DomainVec[HirContract],
+        target: ProofTarget, deps: DomainVec[SivDependency]) -> Result[ModuleProofIndex, String] {
+    let audit = proof_audit(hir, deps)?
+    defer audit.legal_impls.drop()
+    if target.pointer_bits != hir_i64(target.pointer_bytes) * 8 || (target.pointer_bytes != 4 && target.pointer_bytes != 8) ||
+       (hir.module.target_ptr_size != 0 && hir.module.target_ptr_size != target.pointer_bytes) {
+        return Err("inconsistent verification target")
+    }
+    let index = ModuleProofIndex {
+        functions: DomainVec[FunctionAnalysis].with_capacity(hir.funcs.len()),
+        components: DomainVec[SccSummary].new(), invariants: build_invariant_index(hir, contracts)?,
+        concrete_by_id: DomainMap[String, u32].with_capacity(hir.funcs.len()),
+        expr_owner: DomainMap[i64, u32].new(), stmt_owner: DomainMap[i64, u32].new(), target: target,
+    }
+    let mut w = effect_walk()
+    w.direct_only = true
+    let empty = DomainVec[WriteSetSummary].new()
+    for i in 0..hir.funcs.len() {
+        let f = hir.funcs.index_get(i)
+        let pkg = hir.generic_providers.get(i) ?? hir.module.pkg_name
+        let module_id = if hir.module.local_namespace == "" || f.is_imported { pkg } else { hir.module.local_namespace }
+        let identity = audited_identity(hir, f, pkg, module_id, audit, contracts) catch {
+            if !f.is_generic { return Err("invalid concrete signature: " + hir.pool.sym_text(f.link_sym)) }
+            // Unspecialized templates are retained for dense indexing only.
+            let name = hir.pool.sym_text(f.link_sym)
+            ConcreteFnIdentity { package_id: pkg, module_id: module_id, origin_symbol: name, concrete_symbol: name,
+                concrete_type_args: DomainVec[String].new(), effect_mask: 0, impl_digest: "", signature_digest: "",
+                concrete_fn_id: blake3_hex("template" + key_field(pkg) + key_field(name)), complete: false }
+        }
+        if index.concrete_by_id.contains(identity.concrete_fn_id) { return Err("duplicate instance") }
+        let _ = index.concrete_by_id.insert(identity.concrete_fn_id, hir_u32(i))
+        let mut row = new_analysis(f, identity)
+        analyze_body(index, hir, f, w, empty, mut row)
+        index.functions.push(row)
+    }
+    let graph = if let Some(existing) = cached_graph(hir) { existing } else { seal_call_graph(hir, index.functions) }
+    finish_components(hir, index, graph)
+    return Ok(index)
+}
+
+pub enum SummaryKind {
+    ExactBody,
+    AbstractContract,
+    RecursiveComponent,
+    TrustedExternal,
+    Unsupported,
+}
+
+pub struct FunctionSummary {
+    pub concrete_fn_id: String,
+    pub kind: SummaryKind,
+    pub contract_digest: String,
+    pub implementation_digest: String,
+    pub frame_digest: String,
+    pub measure_digest: String,
+    pub requires_ids: DomainVec[u32],
+    pub ensures_ids: DomainVec[u32],
+    pub effects: WriteSetSummary,
+    pub coverage: VerificationCoverage,
+    pub evidence_digest: String,
+    pub discharged: bool,
+}

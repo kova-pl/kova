@@ -30,6 +30,7 @@ package stage1.verify.verify_obs_conflict
 
 import stage1.build_dag_json.{build_canonical_json, build_json_raw, build_json_text}
 import stage1.verify.evidence_graph.{VerificationEvidenceGraph, quarantine, pco_authorized}
+import stage1.verify.proof_store.{lookup_graph, proof_object, put_object, publish_graph, valid_digest}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import stage1.verify.obs_binding.{ObservationBinding}
@@ -1459,6 +1460,31 @@ fn verify_compute_receipt_digest_legacy_v1(
     return sha256_hex(payload)
 }
 
+// Keep the compiler's projection beside the durable revocation references.
+// The receipt and projection must agree before a subject can be reconciled.
+pub fn store_receipt_operations(root: String, receipt_json: String, facts: String) -> bool {
+    let receipt = verify_parse_receipt_json(receipt_json) catch { return false }
+    defer receipt.destroy()
+    if receipt.verified_fact_digest == "" || receipt.verified_fact_digest != projected_fact_digest(facts) {
+        return false
+    }
+    let object = proof_object("receipt-facts", receipt.receipt_digest, facts)
+    defer object.children.drop()
+    let id = put_object(root, object) ?? { return false }
+    return publish_graph(root, id)
+}
+
+pub fn resolve_receipt_operations(root: String, receipt_json: String) -> Result[String, String] {
+    let receipt = verify_parse_receipt_json(receipt_json)?
+    defer receipt.destroy()
+    let error = "cannot persist proof quarantine: receipt has no matching compiler-owned operation records"
+    if receipt.verified_fact_digest == "" { return Err(error) }
+    let record = lookup_graph(root, "receipt-facts", receipt.receipt_digest) ?? { return Err(error) }
+    defer record.children.drop()
+    if projected_fact_digest(record.data) != receipt.verified_fact_digest { return Err(error) }
+    return Ok(record.data)
+}
+
 pub fn conflict_seed_from_verify_artifacts(
     receipt_json: String,
     facts_json: String,
@@ -2301,6 +2327,10 @@ pub fn conflict_apply_observation(
     let mut fidx = if obs.fact_id != "" { ledger_find_fact_index(ledger, obs.fact_id) } else { -1 }
     if fidx < 0 && obs.fact_id == "" && obs.fn_name != "" {
         fidx = ledger_find_fact_by_fn_goal(ledger, obs.fn_name, obs.goal_name)
+    }
+    if fidx == -1 && obs.fact_id.len() > 3 && byte_slice(obs.fact_id, 0, 3) == "fn:" {
+        // Legacy receipt observations identify an unambiguous target by name.
+        fidx = ledger_find_fact_by_fn_goal(ledger, byte_slice(obs.fact_id, 3, obs.fact_id.len()), obs.goal_name)
     }
     if fidx < 0 {
         dec.fact_id = if obs.fact_id != "" { obs.fact_id } else { obs.fn_name }
@@ -4027,4 +4057,22 @@ pub fn conflict_apply_graph(ledger: ConflictLedger, graph: VerificationEvidenceG
     }
     conflict_propagate_quarantine(ledger)
     return Ok(())
+}
+
+// Persist only negative authority. Reconciliation has already excluded stale
+// builds, probe gaps and unsatisfied premises, and propagated quarantine.
+pub fn revoke_conflicting_operations(root: String, report: ConflictReconcileReport) -> bool {
+    if report.contradictions_count == 0 { return true }
+    if root == "" { return false }
+    for fact in report.ledger.facts {
+        if fact.status != "quarantined_direct" && fact.status != "quarantined_transitive" { continue }
+        if fact.pco_facts.len() == 0 { return false }
+        for item in fact.pco_facts {
+            if !valid_digest(item.vc_key) || !valid_digest(item.site_key) { return false }
+            let obj = proof_object("revocation", item.vc_key, item.site_key + "/" + fact.quarantine_build_id)
+            let id = put_object(root, obj) ?? { return false }
+            if !publish_graph(root, id) { return false }
+        }
+    }
+    return true
 }

@@ -1,0 +1,160 @@
+//! Replay the straight-line induction rule from the structured pod. No
+//! optimizer environment, range facts or proposed flags are inputs.
+package stage1.pir.range_certificate
+
+import stage1.pir.cbpir_format
+import stage1.pir.cbpir_places.{cbpir_index_writes}
+import stage1.verify.proof_api.{RangeCertificate}
+import stage1.storage.vec.{DomainVec}
+import std.collections.{Vec}
+import std.crypto.{blake3_hex}
+import std.fmt.{Buf}
+
+fn n(x: u32) -> i64 { return builtin.to[i64](x) }
+
+fn operand(pool: CbpirInternPool, ins: CbpirInst, offset: i64, tag: u32) -> u32 {
+    let at = n(ins.op0) + offset
+    if offset + 2 > n(ins.op1) || at + 2 > pool.extra_u32.len() ||
+        pool.extra_u32.index_get(at) != tag { return CBPIR_NONE }
+    return pool.extra_u32.index_get(at + 1)
+}
+
+fn literal(pool: CbpirInternPool, ins: CbpirInst, ty: u32, bits: u64) -> bool {
+    if ins.opcode != CBPIR_OP_CONST || ins.type_id != ty { return false }
+    let c = pool.consts.get(n(ins.op0)) ?? { return false }
+    return c.type_id == ty && c.len_or_hi == CBPIR_CONST_INT && c.bits_or_off == bits
+}
+
+fn derive_range(pool: CbpirInternPool, pod: CbpirPod, at: i64, flag: u16) -> Option[RangeCertificate] {
+    let base = n(pod.insts_start)
+    if pod.blocks_len != 2 || pod.entry_block >= 2 || at < base || at >= base + n(pod.insts_len) { return None }
+    let insts = DomainVec[CbpirInst].new()
+    let blocks = DomainVec[CbpirBlock].new()
+    let fields = DomainVec[u32].new()
+    defer insts.drop()
+    defer blocks.drop()
+    defer fields.drop()
+    let mut image = Buf.new()
+    defer image.drop()
+    image.append(f"{pod.fn_id}/{pod.entry_block}/")
+    for i in 0..n(pod.insts_len) {
+        let ins = pool.insts.index_get(base + i)
+        let op = ins.opcode
+        if op != CBPIR_OP_VAR && op != CBPIR_OP_CONST && op != CBPIR_OP_LET && op != CBPIR_OP_RETURN &&
+            op != CBPIR_OP_UPDATE && op != CBPIR_OP_SET && op != CBPIR_OP_SLICE_INDEX && op != CBPIR_OP_SLICE_LEN &&
+            op != CBPIR_OP_LT && op != CBPIR_OP_WHILE && op != CBPIR_OP_CAST { return None }
+        if ins.result_id != CBPIR_NONE && n(ins.result_id) != i { return None }
+        image.append(f"{op}/{ins.flags}/{ins.type_id}/{ins.op0}/{ins.op1}/{ins.op2}/")
+        if op == CBPIR_OP_CONST {
+            let c = pool.consts.get(n(ins.op0)) ?? { return None }
+            image.append(f"{c.type_id}/{c.bits_or_off}/{c.len_or_hi}/")
+        }
+        if op == CBPIR_OP_UPDATE || op == CBPIR_OP_SET || op == CBPIR_OP_WHILE ||
+            op == CBPIR_OP_SLICE_INDEX || op == CBPIR_OP_SLICE_LEN {
+            if n(ins.op0) + n(ins.op1) > pool.extra_u32.len() { return None }
+            for j in 0..n(ins.op1) { image.append(f"{pool.extra_u32.index_get(n(ins.op0) + j)}/") }
+        }
+        insts.push(ins)
+    }
+    for i in 0..2 {
+        let block = pool.blocks.index_get(n(pod.blocks_start) + i)
+        if block.cleanups_len != 0 { return None }
+        image.append(f"b{i}/{block.tail_inst}/")
+        for j in 0..n(block.insts_len) {
+            let id = pool.extra_u32.index_get(n(block.insts_start) + j)
+            if id >= pod.insts_len { return None }
+            image.append(f"{id}/")
+        }
+        blocks.push(block)
+    }
+    let root = blocks.index_get(n(pod.entry_block))
+    if root.insts_len < 2 { return None }
+    let last = n(root.insts_start) + n(root.insts_len) - 1
+    let loop_id = pool.extra_u32.index_get(last)
+    let loop_ins = insts.index_get(n(loop_id))
+    if loop_ins.opcode != CBPIR_OP_WHILE || operand(pool, loop_ins, 2, CBPIR_XTAG_BLOCK) != 1 - pod.entry_block { return None }
+    let guard = operand(pool, loop_ins, 0, CBPIR_XTAG_VALUE)
+    let cmp = insts.get(n(guard)) ?? { return None }
+    if cmp.opcode != CBPIR_OP_LT || (cmp.flags & (CBPIR_IF_UNSIGNED | CBPIR_IF_FP)) != 0 { return None }
+    let iv = insts.get(n(cmp.op0)) ?? { return None }
+    let limit = insts.get(n(cmp.op1)) ?? { return None }
+    if iv.opcode != CBPIR_OP_VAR || limit.opcode != CBPIR_OP_SLICE_LEN || limit.type_id != iv.type_id ||
+        pool.types.index_get(n(iv.type_id)).kind != CBPIR_TY_I64 { return None }
+    let slice = insts.get(n(operand(pool, limit, 0, CBPIR_XTAG_VALUE))) ?? { return None }
+    if slice.opcode != CBPIR_OP_VAR || slice.op0 == iv.op0 { return None }
+    let init = insts.index_get(n(pool.extra_u32.index_get(last - 1)))
+    if init.opcode != CBPIR_OP_LET || init.op0 != iv.op0 || init.op2 != iv.type_id { return None }
+    let zero = insts.get(n(init.op1)) ?? { return None }
+    if !literal(pool, zero, iv.type_id, 0) { return None }
+    let body = blocks.index_get(1 - n(pod.entry_block))
+    if body.insts_len != 2 || body.tail_inst != CBPIR_NONE { return None }
+    let first = insts.index_get(n(pool.extra_u32.index_get(n(body.insts_start))))
+    if first.opcode != CBPIR_OP_LET && first.opcode != CBPIR_OP_UPDATE { return None }
+    if first.opcode == CBPIR_OP_LET && (first.op0 == iv.op0 || first.op0 == slice.op0) { return None }
+    let step_id = pool.extra_u32.index_get(n(body.insts_start) + 1)
+    let step = insts.index_get(n(step_id))
+    if step.opcode != CBPIR_OP_UPDATE || step.op2 != CBPIR_UPD_ADD ||
+       operand(pool, step, 0, CBPIR_XTAG_SYM) != iv.op0 { return None }
+    let one = insts.get(n(operand(pool, step, 2, CBPIR_XTAG_VALUE))) ?? { return None }
+    // The signed i64 length is at most INT64_MAX. Strict comparison gives
+    // i <= INT64_MAX-1 at this unique, unconditional update.
+    if !literal(pool, one, iv.type_id, 1) { return None }
+    let writes = cbpir_index_writes(insts, blocks, pool.extra_u32, fields)
+    defer writes.drop()
+    for i in 0..insts.len() {
+        let ins = insts.index_get(i)
+        if ins.opcode == CBPIR_OP_SET {
+            let write = writes.get(builtin.truncate[u32](i)) ?? { return None }
+            if write.root == iv.op0 || write.root == slice.op0 { return None }
+        }
+        if ins.opcode == CBPIR_OP_UPDATE && i != n(step_id) {
+            let dst = operand(pool, ins, 0, CBPIR_XTAG_SYM)
+            if dst == CBPIR_NONE || dst == iv.op0 || dst == slice.op0 { return None }
+        }
+    }
+    if flag == CBPIR_FLAG_NO_OVERFLOW {
+        if at != base + n(step_id) { return None }
+    } else if flag == CBPIR_FLAG_INBOUNDS {
+        let mut use = if first.opcode == CBPIR_OP_LET { first.op1 } else { operand(pool, first, 2, CBPIR_XTAG_VALUE) }
+        let rhs = insts.get(n(use)) ?? { return None }
+        if rhs.opcode == CBPIR_OP_CAST { use = rhs.op0 }
+        let access = insts.get(n(use)) ?? { return None }
+        if at != base + n(use) || access.opcode != CBPIR_OP_SLICE_INDEX { return None }
+        let arr = insts.get(n(operand(pool, access, 0, CBPIR_XTAG_VALUE))) ?? { return None }
+        let idx = insts.get(n(operand(pool, access, 2, CBPIR_XTAG_VALUE))) ?? { return None }
+        if arr.opcode != CBPIR_OP_VAR || arr.op0 != slice.op0 || idx.opcode != CBPIR_OP_VAR ||
+           idx.op0 != iv.op0 || idx.type_id != iv.type_id { return None }
+    } else { return None }
+    let digest = blake3_hex(image.finish())
+    let mut guards = Vec[String].new()
+    guards.push(f"{loop_id}/{guard}")
+    let operation = f"{pod.fn_id}/{at - base}/{flag}"
+    return Some(RangeCertificate { operation_id: operation, rule: "slice.unit.i64", source_pod_digest: digest,
+        induction_variable: f"{iv.op0}", initial_value: "0", step: "1", lower_bound: "0",
+        upper_bound: f"len({slice.op0})", comparison_kind: "slt", bit_width: 64, signedness: true,
+        dominating_guards: move guards, invalidating_writes_digest: blake3_hex(digest + f"/{writes.len()}"),
+        conclusion_digest: blake3_hex("range/v1/" + digest + operation) })
+}
+
+pub fn verify_range_certificate(pool: CbpirInternPool, pod: CbpirPod, at: i64, flag: u16,
+                                cert: RangeCertificate) -> bool {
+    let fresh = derive_range(pool, pod, at, flag) ?? { return false }
+    return cert.operation_id == fresh.operation_id && cert.source_pod_digest == fresh.source_pod_digest &&
+        cert.rule == fresh.rule && cert.induction_variable == fresh.induction_variable &&
+        cert.initial_value == fresh.initial_value && cert.step == fresh.step && cert.lower_bound == fresh.lower_bound &&
+        cert.upper_bound == fresh.upper_bound && cert.comparison_kind == fresh.comparison_kind &&
+        cert.bit_width == fresh.bit_width && cert.signedness == fresh.signedness &&
+        cert.dominating_guards.len() == 1 && cert.dominating_guards.as_slice()[0] == fresh.dominating_guards.as_slice()[0] &&
+        cert.invalidating_writes_digest == fresh.invalidating_writes_digest && cert.conclusion_digest == fresh.conclusion_digest
+}
+
+pub fn certified_range_mark(pool: CbpirInternPool, pod: CbpirPod, at: i64, flag: u16) {
+    let mut ins = pool.insts.get(at) ?? { return }
+    if (ins.flags & flag) != 0 { return }
+    let cert = derive_range(pool, pod, at, flag) ?? { return }
+    if !verify_range_certificate(pool, pod, at, flag, cert) { return }
+    let _ = pool.check_certificates.insert(at, "RangeBCE/" + cert.conclusion_digest)
+    ins.flags = ins.flags | flag
+    let mut table = pool.insts
+    table.index_set(at, ins)
+}

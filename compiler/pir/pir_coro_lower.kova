@@ -5,7 +5,7 @@
 package stage1.pir.pir_coro_lower
 
 import stage1.pir.cbpir_format.{
-    CBPIR_CONST_INT, CBPIR_FIELDF_SCOPED_MUT, CBPIR_FLAG_INBOUNDS, CBPIR_FLAG_NO_OVERFLOW, CBPIR_FN_BORROW_MUT_SELF, CBPIR_GLOBALF_SUSPEND_VTABLE,
+    CBPIR_CONST_INT, CBPIR_FIELDF_SCOPED_MUT, CBPIR_FLAG_INBOUNDS, CBPIR_FN_BORROW_MUT_SELF, CBPIR_GLOBALF_SUSPEND_VTABLE,
     CBPIR_GLOBAL_VTABLE, CBPIR_IF_AUX_A,
     CBPIR_IF_DYN_SYNC, CBPIR_IF_SCOPED, CBPIR_IF_UNSIGNED, CBPIR_MEM_CTX_PUSH, CBPIR_MEM_PUSH, CBPIR_NONE,
     CBPIR_OP_ADD, CBPIR_OP_ADDRESS_OF, CBPIR_OP_ADDR_LOCAL, CBPIR_OP_AGGREGATE,
@@ -149,7 +149,7 @@ fn emit_cleanup_action(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
     } else if kind == CORO_CLEANUP_CTX_POP && blk_local != CBPIR_NONE {
         let hdr_ptr = b.field_ptr(rctx.fp, blk_local, abi.t_ctx_hdr, abi.t_ptr_ctx_hdr)
         let frame_p = b.emit(CBPIR_OP_BITCAST, 0, abi.t_ptr_void, hdr_ptr, 0, 0)
-        let cl_u64 = b.emit(CBPIR_OP_ADD, CBPIR_FLAG_NO_OVERFLOW, abi.t_u64, b.emit(CBPIR_OP_CAST, 0, abi.t_u64, frame_p, 0, 0), b.c_scalar(pool, 16, abi.t_u64)?, 0)
+        let cl_u64 = b.emit(CBPIR_OP_ADD, 0, abi.t_u64, b.emit(CBPIR_OP_CAST, 0, abi.t_u64, frame_p, 0, 0), b.c_scalar(pool, 16, abi.t_u64)?, 0)
         let cl_p = b.emit(CBPIR_OP_CAST, 0, abi.t_ptr_void, cl_u64, 0, 0)
         let cargs = DomainVec[u32].with_capacity(2); defer cargs.drop()
         cargs.push(frame_p); cargs.push(cl_p)
@@ -351,11 +351,12 @@ const CORO_TRAP_KIND_BOUNDS: u64 = 2
 
 fn emit_coro_bounds_check(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
                           mut b: RawPodBuilder, idx_u64: u32, len_u64: u32,
-                          msg: String) -> Result[void, String] {
+                          source: u32, msg: String) -> Result[void, String] {
     if b.is_term() { return Ok(void) }
     let in_bounds = b.emit(CBPIR_OP_LT, CBPIR_IF_UNSIGNED, abi.t_bool, idx_u64, len_u64, 0)
     let ok_bb = b.new_block()
     let trap_bb = b.new_block()
+    let _ = b.checks.insert(in_bounds, source)
     b.branch(in_bounds, ok_bb, trap_bb, abi.t_void)
     b.set_block(trap_bb)
     let kind_v = b.c_scalar(pool, CORO_TRAP_KIND_BOUNDS, abi.t_i32)?
@@ -535,18 +536,18 @@ fn lower_place_addr(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
             let len_u64 = b.emit(CBPIR_OP_EXTRACT, 0, abi.t_u64, bv, 1, 0)
             if idx_is_128 {
                 let len_128 = b.emit(CBPIR_OP_CAST, 0, idx_tid, len_u64, 0, 0)
-                emit_coro_bounds_check(pool, abi, rt, mut b, idx_v, len_128, "slice index out of bounds")?
+                emit_coro_bounds_check(pool, abi, rt, mut b, idx_v, len_128, rctx.orig_pod.insts_start + local, "slice index out of bounds")?
                 idx_u64 = b.emit(CBPIR_OP_CAST, 0, abi.t_u64, idx_v, 0, 0)
             } else {
                 idx_u64 = b.emit(CBPIR_OP_CAST, 0, abi.t_u64, idx_v, 0, 0)
-                emit_coro_bounds_check(pool, abi, rt, mut b, idx_u64, len_u64, "slice index out of bounds")?
+                emit_coro_bounds_check(pool, abi, rt, mut b, idx_u64, len_u64, rctx.orig_pod.insts_start + local, "slice index out of bounds")?
             }
         } else {
             idx_u64 = b.emit(CBPIR_OP_CAST, 0, abi.t_u64, idx_v, 0, 0)
         }
         let elem_sz = b.emit(CBPIR_OP_SIZEOF, 0, abi.t_u64, ins.type_id, 0, 0)
-        let byte_off = b.emit(CBPIR_OP_MUL, CBPIR_FLAG_NO_OVERFLOW, abi.t_u64, idx_u64, elem_sz, 0)
-        let elem_u64 = b.emit(CBPIR_OP_ADD, CBPIR_FLAG_NO_OVERFLOW, abi.t_u64, base_u64, byte_off, 0)
+        let byte_off = b.emit(CBPIR_OP_MUL, 0, abi.t_u64, idx_u64, elem_sz, 0)
+        let elem_u64 = b.emit(CBPIR_OP_ADD, 0, abi.t_u64, base_u64, byte_off, 0)
         let e_pty = coro_intern_ptr_mut(pool, ins.type_id)?
         let elem_p = b.emit(CBPIR_OP_CAST, 0, e_pty, elem_u64, 0, 0)
         return Ok((elem_p, ins.type_id))
@@ -594,10 +595,10 @@ fn lower_place_addr(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
                     let len_u64 = b.c_scalar(pool, arr_len, abi.t_u64)?
                     if idx_is_128 {
                         let len_128 = b.emit(CBPIR_OP_CAST, 0, idx_tid, len_u64, 0, 0)
-                        emit_coro_bounds_check(pool, abi, rt, mut b, idx_v, len_128, "fixed array index is out of bounds")?
+                        emit_coro_bounds_check(pool, abi, rt, mut b, idx_v, len_128, rctx.orig_pod.insts_start + local, "fixed array index is out of bounds")?
                     } else {
                         idx_u64 = b.emit(CBPIR_OP_CAST, 0, abi.t_u64, idx_v, 0, 0)
-                        emit_coro_bounds_check(pool, abi, rt, mut b, idx_u64, len_u64, "fixed array index is out of bounds")?
+                        emit_coro_bounds_check(pool, abi, rt, mut b, idx_u64, len_u64, rctx.orig_pod.insts_start + local, "fixed array index is out of bounds")?
                     }
                 }
             }
@@ -606,8 +607,8 @@ fn lower_place_addr(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
             idx_u64 = b.emit(CBPIR_OP_CAST, 0, abi.t_u64, idx_v, 0, 0)
         }
         let elem_sz = b.emit(CBPIR_OP_SIZEOF, 0, abi.t_u64, ins.type_id, 0, 0)
-        let byte_off = b.emit(CBPIR_OP_MUL, CBPIR_FLAG_NO_OVERFLOW, abi.t_u64, idx_u64, elem_sz, 0)
-        let elem_u64 = b.emit(CBPIR_OP_ADD, CBPIR_FLAG_NO_OVERFLOW, abi.t_u64, base_u64, byte_off, 0)
+        let byte_off = b.emit(CBPIR_OP_MUL, 0, abi.t_u64, idx_u64, elem_sz, 0)
+        let elem_u64 = b.emit(CBPIR_OP_ADD, 0, abi.t_u64, base_u64, byte_off, 0)
         let e_pty = coro_intern_ptr_mut(pool, ins.type_id)?
         let elem_p = b.emit(CBPIR_OP_CAST, 0, e_pty, elem_u64, 0, 0)
         return Ok((elem_p, ins.type_id))
@@ -1170,6 +1171,7 @@ fn lower_inst_in_resume(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
                     } else { b.emit(CBPIR_OP_LOAD, 0, bm.val_tid, p, 0, 0) }
                 } else { cur0 }
                 let nv = b.emit(upd_to_binop(pool, ins.op2, bm.val_tid), ins.flags, bm.val_tid, cur, rhs_v, 0)
+                let _ = b.checks.insert(nv, rctx.orig_pod.insts_start + local)
                 let _ = b.emit_void(CBPIR_OP_STORE, 0, abi.t_void, p, nv, 0)
             } else if let Some(fidx) = plan.local_slots.get(key) {
                 let sl = plan.slot_at(fidx)
@@ -1187,6 +1189,7 @@ fn lower_inst_in_resume(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
                     } else { b.load_field(rctx.fp, fidx, sl.type_id) }
                 } else { cur0 }
                 let nv = b.emit(upd_to_binop(pool, ins.op2, sl.type_id), ins.flags, sl.type_id, cur, rhs_v, 0)
+                let _ = b.checks.insert(nv, rctx.orig_pod.insts_start + local)
                 b.store_field(rctx.fp, fidx, sl.type_id, sl.ptr_type_id, nv, abi.t_void)
             } else { return Err("pir_coro_lower: no matching UPDATE slot for " + pool.sym_str(t_pay)) }
         } else {
@@ -1217,6 +1220,7 @@ fn lower_inst_in_resume(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
                 } else { b.emit(CBPIR_OP_LOAD, 0, pl.1, dst_p, 0, 0) }
             } else { cur0 }
             let nv = b.emit(upd_to_binop(pool, ins.op2, pl.1), ins.flags, pl.1, cur, rhs_v, 0)
+            let _ = b.checks.insert(nv, rctx.orig_pod.insts_start + local)
             let _ = b.emit_void(CBPIR_OP_STORE, 0, abi.t_void, dst_p, nv, 0)
         }
         return Ok(CBPIR_NONE)
@@ -1644,7 +1648,7 @@ fn lower_match_in_resume(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns
                     if tb == 8 { 1 } else if tb == 16 { 2 } else if tb == 64 { 8 } else { 4 }
                 } else { 4 }
                 let tmp_u64 = b.emit(CBPIR_OP_CAST, 0, abi.t_u64, scrut_ptr, 0, 0)
-                enum_base_u64 = b.emit(CBPIR_OP_ADD, CBPIR_FLAG_NO_OVERFLOW, abi.t_u64, tmp_u64, b.c_scalar(pool, builtin.bitcast[u64](tag_bytes), abi.t_u64)?, 0)
+                enum_base_u64 = b.emit(CBPIR_OP_ADD, 0, abi.t_u64, tmp_u64, b.c_scalar(pool, builtin.bitcast[u64](tag_bytes), abi.t_u64)?, 0)
                 pay_off_v = b.c_scalar(pool, 0, abi.t_u64)?
             }
             let mut cur = mpos + 4
@@ -1669,7 +1673,7 @@ fn lower_match_in_resume(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns
                             let pv = b.emit(CBPIR_OP_EXTRACT, 0, payload, sc_cur, index, 0)
                             b.store_field(rctx.fp, bf, payload, bsl.ptr_type_id, pv, abi.t_void)
                         } else if is_enum_or_eu {
-                            let fp_u64 = b.emit(CBPIR_OP_ADD, CBPIR_FLAG_NO_OVERFLOW, abi.t_u64, enum_base_u64, pay_off_v, 0)
+                            let fp_u64 = b.emit(CBPIR_OP_ADD, 0, abi.t_u64, enum_base_u64, pay_off_v, 0)
                             let fp_t = b.emit(CBPIR_OP_CAST, 0, bsl.ptr_type_id, fp_u64, 0, 0)
                             b.store_field(rctx.fp, bf, bsl.type_id, bsl.ptr_type_id, b.emit(CBPIR_OP_LOAD, 0, bsl.type_id, fp_t, 0, 0), abi.t_void)
                         } else if pat_kind == CBPIR_PAT_DEFAULT {
@@ -1682,10 +1686,10 @@ fn lower_match_in_resume(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns
                             b.c_scalar(pool, 8, abi.t_u64)?
                         } else {
                             let sz_v = b.emit(CBPIR_OP_SIZEOF, 0, abi.t_u64, ftid, 0, 0)
-                            let p7 = b.emit(CBPIR_OP_ADD, CBPIR_FLAG_NO_OVERFLOW, abi.t_u64, sz_v, b.c_scalar(pool, 7, abi.t_u64)?, 0)
+                            let p7 = b.emit(CBPIR_OP_ADD, 0, abi.t_u64, sz_v, b.c_scalar(pool, 7, abi.t_u64)?, 0)
                             b.emit(CBPIR_OP_BIT_AND, 0, abi.t_u64, p7, b.c_scalar(pool, 0xFFFFFFFFFFFFFFF8, abi.t_u64)?, 0)
                         }
-                        pay_off_v = b.emit(CBPIR_OP_ADD, CBPIR_FLAG_NO_OVERFLOW, abi.t_u64, pay_off_v, step_v, 0)
+                        pay_off_v = b.emit(CBPIR_OP_ADD, 0, abi.t_u64, pay_off_v, step_v, 0)
                     }
                     cur += 3
                 } else { cur += 2 }
@@ -1762,7 +1766,7 @@ fn lower_for_in_resume(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
         b.branch(done, exit_bb, inc_bb, abi.t_void)
         b.set_block(inc_bb)
     }
-    let ni = b.emit(CBPIR_OP_ADD, CBPIR_FLAG_NO_OVERFLOW, idx_sl.type_id, cur, b.c_scalar(pool, 1, idx_sl.type_id)?, 0)
+    let ni = b.emit(CBPIR_OP_ADD, 0, idx_sl.type_id, cur, b.c_scalar(pool, 1, idx_sl.type_id)?, 0)
     b.store_field(rctx.fp, idx_f, idx_sl.type_id, idx_sl.ptr_type_id, ni, abi.t_void)
     b.jump(head_bb, abi.t_void); b.set_block(exit_bb)
     return Ok(CBPIR_NONE)
@@ -2167,7 +2171,11 @@ fn lower_non_suspend_expr(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFn
         let nes = cf_u32(pool.extra_u32.len())
         for i in 0..nw.len() { let _ = pool.push_extra(nw.index_get(i))? }
         if coro_is_void_ty(pool, ins.type_id) { return Ok(b.emit_void(op, ins.flags, ins.type_id, nes, cf_u32(nw.len()), ins.op2)) }
-        return Ok(b.emit(op, ins.flags, ins.type_id, nes, cf_u32(nw.len()), ins.op2))
+        let emitted = b.emit(op, ins.flags, ins.type_id, nes, cf_u32(nw.len()), ins.op2)
+        if op == CBPIR_OP_SLICE_INDEX || op == CBPIR_OP_ARRAY_GET {
+            let _ = b.checks.insert(emitted, rctx.orig_pod.insts_start + cf_u32(li))
+        }
+        return Ok(emitted)
     }
     if op == CBPIR_OP_AGGREGATE {
         let cnt = cf_i64(ins.op1)

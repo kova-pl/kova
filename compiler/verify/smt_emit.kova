@@ -14,6 +14,8 @@ import stage1.kova_hir_pool.{
     HIR_TY_U128, HIR_TY_U16, HIR_TY_U32, HIR_TY_U64, HIR_TY_U8, HIR_TY_USIZE, HIR_TY_VOID,
     TypeId, hir_i64,
 }
+import stage1.verify.smt_dag.{FormulaArena, parse_formula, render_formula, frame}
+import std.crypto.{blake3_hex}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import std.fmt.{Buf, fmt_i64, fmt_u64}
@@ -802,8 +804,31 @@ pub struct SmtDecl {
 struct SmtProduct {
     lhs: String,
     rhs: String,
-    bits: i64,
-    signed: bool,
+    safe: String,
+}
+
+struct Division {
+    num: String,
+    quotient: String,
+}
+
+struct ArithmeticLemmaIndex {
+    products: DomainMap[String, DomainVec[SmtProduct]],
+    divisions: DomainMap[String, DomainVec[Division]],
+    seen: DomainMap[String, bool],
+    emitted_pairs: DomainMap[String, bool],
+}
+
+fn factor_key(bits: i64, signed: bool, factor: String) -> String {
+    let sign = if signed { "s" } else { "u" }
+    return sign + fmt_i64(bits) + frame(factor)
+}
+
+fn bucket[T](index: DomainMap[String, DomainVec[T]], key: String) -> DomainVec[T] {
+    if let Some(items) = index.get(key) { return items }
+    let items = DomainVec[T].new()
+    let _ = index.insert(key, items)
+    return items
 }
 
 struct SmtFunDecl {
@@ -812,9 +837,20 @@ struct SmtFunDecl {
     ret_sort: String,
 }
 
+struct FormulaFragment {
+    term: String,
+    digest: String,
+}
+
 pub struct SmtScript {
-    products: DomainVec[SmtProduct],
-    max_quotients: DomainVec[String],
+    dag: FormulaArena,
+    fragments: DomainMap[String, FormulaFragment],
+    pub fallback_fragments: DomainVec[String],
+    prefix: DomainVec[String],
+    decl_index: DomainMap[String, i64],
+    fun_decl_index: DomainMap[String, i64],
+    pub declaration_error: DomainVec[String],
+    lemmas: ArithmeticLemmaIndex,
     pub uses_arrays: bool,
     pub uses_ext_arrays: bool,
     pub rlimit: i64,
@@ -828,8 +864,19 @@ pub struct SmtScript {
 impl SmtScript {
     pub fn new() -> SmtScript {
         return SmtScript {
-            products: DomainVec[SmtProduct].with_capacity(4),
-            max_quotients: DomainVec[String].with_capacity(2),
+            dag: FormulaArena.new(),
+            fragments: DomainMap[String, FormulaFragment].new(),
+            fallback_fragments: DomainVec[String].new(),
+            prefix: DomainVec[String].new(),
+            decl_index: DomainMap[String, i64].new(),
+            fun_decl_index: DomainMap[String, i64].new(),
+            declaration_error: DomainVec[String].new(),
+            lemmas: ArithmeticLemmaIndex {
+                products: DomainMap[String, DomainVec[SmtProduct]].new(),
+                divisions: DomainMap[String, DomainVec[Division]].new(),
+                seen: DomainMap[String, bool].new(),
+                emitted_pairs: DomainMap[String, bool].new(),
+            },
             uses_arrays: false,
             uses_ext_arrays: false,
             rlimit: 0,
@@ -842,51 +889,107 @@ impl SmtScript {
     }
 
     pub fn destroy(self) -> void {
+        self.dag.destroy()
+        self.fragments.drop()
+        self.fallback_fragments.drop()
+        self.prefix.drop()
+        self.decl_index.drop()
+        self.fun_decl_index.drop()
+        self.declaration_error.drop()
+        for i in 0..self.lemmas.products.len() { self.lemmas.products.iter_get(i).value.drop() }
+        for i in 0..self.lemmas.divisions.len() { self.lemmas.divisions.iter_get(i).value.drop() }
+        self.lemmas.products.drop()
+        self.lemmas.divisions.drop()
+        self.lemmas.seen.drop()
+        self.lemmas.emitted_pairs.drop()
+        self.decls.drop()
+        self.fun_decls.drop()
+        self.comments.drop()
+        self.asserts.drop()
+        self.params.drop()
+    }
+
+    fn formula(self, text: String) -> FormulaFragment {
+        if let Some(fragment) = self.fragments.get(text) { return fragment }
+        if self.fragments.len() >= 262144 { return FormulaFragment { term: text, digest: blake3_hex(text) } }
+        if let Ok(root) = parse_formula(self.dag, text) {
+            let term = render_formula(self.dag, root) catch { text }
+            let fragment = FormulaFragment { term: term, digest: self.dag.nodes.index_get(root as i64).structural_hash }
+            let _ = self.fragments.insert(text, fragment)
+            return fragment
+        }
+        self.fallback_fragments.push(text)
+        let opaque = FormulaFragment { term: text, digest: blake3_hex("opaque:" + text) }
+        let _ = self.fragments.insert(text, opaque)
+        return opaque
+    }
+
+    fn conflict(self, name: String) -> void {
+        if self.declaration_error.len() == 0 {
+            self.declaration_error.push("conflicting SMT declaration: " + name)
+        }
     }
 
     // Instantiate only ground BV identities, never facts about which path
     // was taken. Matching earlier terms merely limits the cost of the hints.
     pub fn note_product(self, lhs: String, rhs: String, bits: i64, signed: bool, safe: String) -> void {
-        self.products.push(SmtProduct { lhs: lhs, rhs: rhs, bits: bits, signed: signed })
-        if self.max_quotients.len() == 0 { return }
-        // For a >= 0 and b > 0, a <= floor(MAX / b) implies a*b fits.
-        // Keep the original double-width overflow VC even with this lemma.
-        let max_val = if signed { smt_signed_max(bits) } else { smt_unsigned_max(bits) }
-        let div_op = if signed { "bvsdiv" } else { "bvudiv" }
-        let le = if signed { "bvsle" } else { "bvule" }
-        let gt = if signed { "bvsgt" } else { "bvugt" }
-        let zero = smt_zero(bits)
-        for j in 0..2 {
-            let a = if j == 0 { lhs } else { rhs }
-            let b = if j == 0 { rhs } else { lhs }
-            let limit = "(" + div_op + " " + max_val + " " + b + ")"
-            for k in 0..self.max_quotients.len() {
-                if self.max_quotients.index_get(k) != limit { continue }
-                let positive = "(" + gt + " " + b + " " + zero + ")"
-                let nonneg = if signed { "(bvsge " + a + " " + zero + ")" } else { "true" }
-                let bound = "(" + le + " " + a + " " + limit + ")"
-                self.add_assert(smt_implies(smt_and(positive, smt_and(nonneg, bound)), safe))
-                break
+        if self.lemma_budget_exhausted() { return }
+        let product = SmtProduct { lhs: lhs, rhs: rhs, safe: safe }
+        let identity = "p" + factor_key(bits, signed, lhs) + frame(rhs)
+        if self.lemmas.seen.contains(identity) { return }
+        let _ = self.lemmas.seen.insert(identity, true)
+        for orientation in 0..2 {
+            if orientation == 1 && lhs == rhs { break }
+            let den = if orientation == 0 { rhs } else { lhs }
+            let key = factor_key(bits, signed, den)
+            bucket[SmtProduct](self.lemmas.products, key).push(product)
+            if let Some(divisions) = self.lemmas.divisions.get(key) {
+                for division in divisions {
+                    self.emit_pair(product, division, den, bits, signed)
+                    if self.lemma_budget_exhausted() { return }
+                }
             }
         }
     }
 
     pub fn note_division(self, num: String, den: String, bits: i64, signed: bool, quotient: String) -> void {
-        let max_val = if signed { smt_signed_max(bits) } else { smt_unsigned_max(bits) }
-        if num == max_val { self.max_quotients.push(quotient) }
-        for k in 0..self.products.len() {
-            let p = self.products.index_get(k)
-            if p.bits != bits || p.signed != signed || (den != p.rhs && den != p.lhs) { continue }
-            let factor = if den == p.rhs { p.lhs } else { p.rhs }
-            // A positive divisor and an exact product give a representable,
-            // integral quotient, so truncation toward zero changes nothing.
-            let gt = if signed { "bvsgt" } else { "bvugt" }
-            let positive = "(" + gt + " " + den + " " + smt_zero(bits) + ")"
-            let exact = smt_no_overflow_mul(p.lhs, p.rhs, bits, signed)
-            let matches = "(= " + num + " (bvmul " + p.lhs + " " + p.rhs + "))"
-            self.add_assert(smt_implies(smt_and(positive, smt_and(exact, matches)),
-                "(= " + quotient + " " + factor + ")"))
+        if self.lemma_budget_exhausted() { return }
+        let key = factor_key(bits, signed, den)
+        let identity = "d" + key + frame(num)
+        if self.lemmas.seen.contains(identity) { return }
+        let _ = self.lemmas.seen.insert(identity, true)
+        let division = Division { num: num, quotient: quotient }
+        bucket[Division](self.lemmas.divisions, key).push(division)
+        if let Some(products) = self.lemmas.products.get(key) {
+            for product in products {
+                self.emit_pair(product, division, den, bits, signed)
+                if self.lemma_budget_exhausted() { return }
+            }
         }
+    }
+
+    pub fn lemma_budget_exhausted(self) -> bool {
+        return self.lemmas.emitted_pairs.len() >= 4096
+    }
+
+    fn emit_pair(self, p: SmtProduct, d: Division, den: String, bits: i64, signed: bool) -> void {
+        let key = factor_key(bits, signed, den) + frame(p.lhs) + frame(p.rhs) + frame(d.num)
+        if self.lemmas.emitted_pairs.contains(key) { return }
+        let _ = self.lemmas.emitted_pairs.insert(key, true)
+        let factor = if den == p.rhs { p.lhs } else { p.rhs }
+        let gt = if signed { "bvsgt" } else { "bvugt" }
+        let positive = "(" + gt + " " + den + " " + smt_zero(bits) + ")"
+        let max_val = if signed { smt_signed_max(bits) } else { smt_unsigned_max(bits) }
+        if d.num == max_val {
+            let le = if signed { "bvsle" } else { "bvule" }
+            let nonneg = if signed { "(bvsge " + factor + " " + smt_zero(bits) + ")" } else { "true" }
+            let bound = "(" + le + " " + factor + " " + d.quotient + ")"
+            self.add_assert(smt_implies(smt_and(positive, smt_and(nonneg, bound)), p.safe))
+        }
+        let exact = smt_no_overflow_mul(p.lhs, p.rhs, bits, signed)
+        let matches = "(= " + d.num + " (bvmul " + p.lhs + " " + p.rhs + "))"
+        self.add_assert(smt_implies(smt_and(positive, smt_and(exact, matches)),
+            "(= " + d.quotient + " " + factor + ")"))
     }
 
     pub fn add_comment(self, line: String) -> void {
@@ -894,26 +997,38 @@ impl SmtScript {
     }
 
     pub fn add_decl(self, name: String, sort: String) -> void {
-        let mut i: i64 = 0
-        while i < self.decls.len() {
-            if self.decls.index_get(i).name == name { return }
-            i += 1
+        if self.fun_decl_index.contains(name) { self.conflict(name); return }
+        if let Some(i) = self.decl_index.get(name) {
+            if self.decls.index_get(i).sort != sort { self.conflict(name) }
+            return
         }
+        let _ = self.decl_index.insert(name, self.decls.len())
         self.decls.push(SmtDecl { name: name, sort: sort })
     }
 
     pub fn add_fun_decl(self, name: String, arg_sorts: String, ret_sort: String) -> void {
-        let mut i: i64 = 0
-        while i < self.fun_decls.len() {
-            if self.fun_decls.index_get(i).name == name { return }
-            i += 1
+        if self.decl_index.contains(name) { self.conflict(name); return }
+        if let Some(i) = self.fun_decl_index.get(name) {
+            let prior = self.fun_decls.index_get(i)
+            if prior.arg_sorts != arg_sorts || prior.ret_sort != ret_sort { self.conflict(name) }
+            return
         }
+        let _ = self.fun_decl_index.insert(name, self.fun_decls.len())
         self.fun_decls.push(SmtFunDecl { name: name, arg_sorts: arg_sorts, ret_sort: ret_sort })
     }
 
     pub fn add_assert(self, expr: String) -> void {
         if expr == "true" { return }
-        self.asserts.push(expr)
+        let term = self.formula(expr)
+        let prior = self.prefix.last() ?? blake3_hex("assert-prefix-v1")
+        self.prefix.push(blake3_hex(frame(prior) + frame(term.digest)))
+        self.asserts.push(term.term)
+    }
+
+    pub fn formula_digest(self, count: i64, goal: String, theory_digest: String) -> String {
+        let limit = if count < 0 || count > self.prefix.len() { self.prefix.len() } else { count }
+        let prefix = self.prefix.get(limit - 1) ?? blake3_hex("assert-prefix-v1")
+        return blake3_hex(frame(prefix) + frame(self.formula(goal).digest) + frame(theory_digest))
     }
 
     pub fn add_param(self, info: SmtParamInfo) -> void {
@@ -934,6 +1049,7 @@ impl SmtScript {
             out.append("\n")
             i += 1
         }
+        if self.lemma_budget_exhausted() { out.append("; lemma_budget_exhausted\n") }
         self.append_commands(mut out, goal_expr, assert_limit, true)
         return out.finish()
     }
@@ -942,6 +1058,7 @@ impl SmtScript {
     // complete declared atoms, never substrings, quoted symbols or literals.
     pub fn render_semantic_prefix(self, goal_expr: String, assert_limit: i64) -> String {
         let names = DomainMap[String, String].new()
+        defer names.drop()
         let mut out = Buf.new()
         for i in 0..self.decls.len() {
             let _ = names.insert(self.decls.index_get(i).name, "$decl" + fmt_i64(i))
@@ -976,6 +1093,12 @@ impl SmtScript {
 
     fn append_commands(self, mut out: Buf, goal_expr: String, assert_limit: i64, display: bool) -> void {
         let mut i: i64 = 0
+        if let Some(err) = self.declaration_error.first() {
+            out.append("; encoding error: ")
+            out.append(err)
+            out.append("\n(kova-encoding-error)\n")
+            return
+        }
         let mut needs_abv = self.uses_arrays
         while i < self.decls.len() {
             if contains(self.decls.index_get(i).sort, "(Array ") {
@@ -1064,7 +1187,7 @@ impl SmtScript {
         }
         if display { out.append("; Verification condition (unsat => proved, sat => counterexample)\n") }
         out.append("(assert (not ")
-        out.append(goal_expr)
+        out.append(self.formula(goal_expr).term)
         out.append("))\n")
         out.append("(check-sat)\n")
     }

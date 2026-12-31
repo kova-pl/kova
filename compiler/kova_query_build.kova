@@ -6,6 +6,8 @@
 //! Debug ORC JITLink!
 package kova_stage1
 
+import artifact_evidence
+import proof_environment.{proof_triple, proof_layout, proof_semantics, proof_cache_root, build_proof_environment, compiler_proof_environment}
 import std.fs.{OsFs}
 import stage1.diagnostics.origin.{
     diagnostic_origin_chain_from_json,
@@ -85,7 +87,8 @@ import stage1.rts.hir_capture.{rts_analyze_hir_with_body_hashes, RtsBodyHash}
 import stage1.rts.sidecars.{digest_to_hex, RtsNodeDigest, RtsSidecarV1}
 import stage1.rts.dep_graph.{rts_pir_body_digest}
 import stage1.rts.test_cas.{IoManifestDigestEntry, ShadowTestOutcome, TestCasStore, hash_toolchain_id, load_package_rts, load_shadow_counters, parse_shadow_test_outcomes, persist_package_rts}
-import driver_build.{build_load_obs_quarantine, build_lock_and_revalidate_obs_quarantine, build_prove_package, build_prove_packages, build_validate_pgo_translation, build_validate_translation, tv_validate_llvm}
+import driver_build.{build_admit_package, build_load_obs_quarantine, build_lock_and_revalidate_obs_quarantine, build_prove_package, build_prove_packages, build_validate_pgo_translation, build_validate_translation, tv_validate_llvm}
+import host_frontend_cache.{hfc_file_digest_cached}
 import llvm_ir_tv.{PgoReplayMode}
 import stage1.verify.obs_quarantine.{QuarantineStoreLock}
 import stage1.verify.z3_runner.{z3_resolve_solver}
@@ -104,6 +107,7 @@ import stage1.pir.cbpir_format.{
 }
 import stage1.storage.text.{domain_split}
 import stage1.storage.bytes.{DomainBytes, domain_byte_string}
+import stage1.verify.proof_api.{key_field}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import std.alloc.{Layout, SystemAllocator}
@@ -1853,6 +1857,8 @@ fn qbuild_output_lock_root() -> String {
     return host_path_join(base, "kova-pub-locks")
 }
 
+extern "C" fn keel_rt_host_sleep_ms(ms: i64)
+
 // Single host-wide canonical lock path keyed solely by canonical output path,
 // independent of `KOVA_CACHE_DIR`, `TMPDIR`/`TEMP`, and cwd. Fails closed.
 fn qbuild_output_lock_acquire(out_abs: String) -> Result[QbuildOutputLock, String] {
@@ -1866,8 +1872,15 @@ fn qbuild_output_lock_acquire(out_abs: String) -> Result[QbuildOutputLock, Strin
     let fs = BuildCacheFs.open(lock_root) catch {
         return Err("failed to acquire output publication lock directory: " + lock_root)
     }
-    let key = blake3_hex(out_abs)
-    let lock = unsafe { keel_fs_os_cache_lock(fs.handle, key + ".lock", 1) }
+    let key = blake3_hex(out_abs) + ".lock"
+    // The host primitive is nonblocking. Allow a concurrent publisher to
+    // finish installing its sidecars, but bound the wait on a broken lock.
+    let mut lock: i64 = 0
+    for attempt in 0..501 {
+        if attempt > 0 { unsafe { keel_rt_host_sleep_ms(10) } }
+        lock = unsafe { keel_fs_os_cache_lock(fs.handle, key, 1) }
+        if lock != 0 { break }
+    }
     if lock == 0 {
         fs.destroy()
         return Err("failed to acquire output publication lock for " + out_abs)
@@ -1909,6 +1922,9 @@ pub fn qbuild_make_staged_output(output: String, link_fp: String) -> Result[(Str
 
 pub fn qbuild_cleanup_staged_dir(stage_dir: String) -> void {
     if str_eq(stage_dir, "") { return }
+    // Keep any unrecovered backups for manual recovery.
+    if scan_file_exists(stage_dir + "/.prev-artifact.bak") || scan_dir_exists(stage_dir + "/.prev-artifact.bak") ||
+       scan_file_exists(stage_dir + "/.prev-evidence.bak") || scan_dir_exists(stage_dir + "/.prev-evidence.bak") { return }
     let parent_raw = scan_path_dirname(stage_dir)
     let parent = if str_eq(parent_raw, "") { "." } else { parent_raw }
     let stage_name = scan_path_basename(stage_dir)
@@ -3072,7 +3088,7 @@ fn qbuild_wasm_link(inputs: DomainVec[String], name: String,
 
 fn qbuild_wasm_bundle(objects: DomainVec[String], output: String, options: LilBackendOptions,
                       roots: LilRoots, db: QueryDb, packages: DomainVec[QbuildWasmPackage],
-                      entry: u32, base: QbuildStaticBase, cache: String) -> Result[void, String] {
+                      entry: u32, base: QbuildStaticBase, cache: String, members: DomainVec[String]) -> Result[void, String] {
     let providers = base.providers
     let chunks = DomainVec[QbuildWasmChunk].new()
     defer {
@@ -3210,7 +3226,10 @@ fn qbuild_wasm_bundle(objects: DomainVec[String], output: String, options: LilBa
         let data = qbuild_wasm_bind(raw, id, providers, deps, needed)?
         defer data.drop()
         let file = name + "." + str_slice(sha256_hex_bytes(domain_byte_string(data)), 0, 16) + ".wasm"
-        if output != "" { qbuild_write_file_bytes(host_path_join(output, file), data)? }
+        if output != "" {
+            qbuild_write_file_bytes(host_path_join(output, file), data)?
+            members.push(file)
+        }
         for chunk in chunks {
             if deps.contains(chunk.id) {
                 for dep in chunk.preload { deps.insert(dep, true) }
@@ -3257,6 +3276,7 @@ fn qbuild_wasm_bundle(objects: DomainVec[String], output: String, options: LilBa
         let data = qbuild_read_file_bytes(source)?
         defer data.drop()
         qbuild_write_file_bytes(host_path_join(output, file), data)?
+        members.push(file)
     }
     let external = if runtime_ids == "" { "" } else { "\"runtime\":[" + runtime_ids + "]," }
     let manifest = "{" + external + "\"entry\":" + bmeta_quote(entry_id) + ",\"imports\":{" + imports + "},\"preload\":{" + preload + "},\"integrity\":{" + integrity + "}}\n"
@@ -4894,6 +4914,129 @@ fn qbuild_wire_json(hir: TypedHir, pkg: String) -> String {
     return json + "]}"
 }
 
+fn qbuild_tv_options(cfg: QbuildBackendConfig, target: LilTarget, is_entry: bool) -> LilLowerOptions {
+    return LilLowerOptions {
+        target: target, cpu: cfg.env.cpu, obs_mode: cfg.obs_mode,
+        entry: is_entry && !cfg.shared && !cfg.export_only && cfg.freestanding_archive == "",
+        wasm_layered: cfg.wasm_layered, freestanding_archive: cfg.freestanding_archive,
+        line_tables: cfg.wasm_debug || cfg.sanitizer != 0, sanitizer: cfg.sanitizer,
+        coro_mode: cfg.coro_mode,
+        optimized: cfg.opt_level > 0, size_level: cfg.opt_level,
+        split_dwarf_name: "", export_only: cfg.export_only, package_object: !is_entry,
+        coff_executable: false, bench_profile: false, tls_pic: false,
+    }
+}
+
+const QBUILD_EVIDENCE_SUFFIX: String = ".kova.opt-evidence.json"
+
+// Domain-separated, length-framed BLAKE3 identity. External modules are
+// covered by the import map. Only members of this build enter the digest.
+fn qbuild_bundle_identity(tmp: String, members: DomainVec[String]) -> Result[DomainBytes, String] {
+    let map_bytes = qbuild_read_file_bytes(host_path_join(tmp, "importmap.json"))?
+    defer map_bytes.drop()
+    let mut identity = key_field("kova.wasm-bundle.v1") + key_field(qbuild_link_content_digest(map_bytes))
+    members.sort_by(|a: String, b: String| { return str_less(a, b) })
+    for file in members {
+        let data = qbuild_read_file_bytes(host_path_join(tmp, file))?
+        defer data.drop()
+        identity = identity + key_field(file) + key_field(qbuild_link_content_digest(data))
+    }
+    let bytes = DomainBytes.from_str(identity) catch { return Err("cannot allocate bundle identity") }
+    return Ok(bytes)
+}
+
+// Restore both names even if one restoration fails. Backups remain in the staging
+// directory on failure so the caller can report that manual recovery is needed.
+fn qbuild_rollback_artifact(fs: OsFs, out_name: String, side_name: String,
+                            out_backup: String, side_backup: String,
+                            had_output: bool, had_sidecar: bool, remove_output: bool) -> bool {
+    let mut ok = true
+    if remove_output {
+        fs.remove_all(out_name) catch { ok = false }
+    }
+    if had_output {
+        fs.rename(out_backup, out_name) catch { ok = false }
+    }
+    if had_sidecar {
+        fs.rename(side_backup, side_name) catch { ok = false }
+    }
+    return ok
+}
+
+// The caller holds the canonical output lock through both swaps and cache publication.
+// Never derive a build ID or digest from a path another build can replace.
+fn qbuild_install_artifact(dir: String, tmp: String, output: String, e: ArtifactEvidence,
+                           cfg: QbuildBackendConfig, exe: String, llvm_only: bool,
+                           record: bool, bundle: Option[DomainVec[String]]) -> Result[Option[QueryFileStat], String] {
+    let staged = tmp + QBUILD_EVIDENCE_SUFFIX
+    defer { let _ = unsafe { keel_remove_file(staged) } }
+    let sidecar = output + QBUILD_EVIDENCE_SUFFIX
+    if record {
+        let bytes = if let Some(files) = bundle { qbuild_bundle_identity(tmp, files)? }
+                    else { qbuild_read_file_bytes(tmp)? }
+        defer bytes.drop()
+        let compiler = hfc_file_digest_cached(exe, "")?
+        let json = artifact_manifest(e, tmp, bytes, compiler, qbuild_resolve_direct_triple(cfg.target_triple),
+            cfg.codegen_mode, llvm_only || bundle.is_some())?
+        let data = DomainBytes.from_str(json + "\n") catch { return Err("cannot allocate evidence manifest") }
+        defer data.drop()
+        qbuild_write_file_bytes(staged, data)?
+    }
+    let parent_raw = scan_path_dirname(output)
+    let parent = if parent_raw == "" { "." } else { parent_raw }
+    let fs = OsFs.open(parent) catch { return Err("cannot open output directory: " + parent) }
+    defer fs.destroy()
+    let out_name = scan_path_basename(output)
+    let side_name = out_name + QBUILD_EVIDENCE_SUFFIX
+    let stage_name = scan_path_basename(dir)
+    if out_name == ".prev-artifact.bak" || out_name == ".prev-evidence.bak" ||
+       side_name == ".prev-artifact.bak" || side_name == ".prev-evidence.bak" {
+        return Err("output name conflicts with publication backup: " + output)
+    }
+    let out_backup = stage_name + "/.prev-artifact.bak"
+    let side_backup = stage_name + "/.prev-evidence.bak"
+    let had_sidecar = fs.exists(side_name)
+    let had_output = fs.exists(out_name)
+    if had_sidecar {
+        fs.rename(side_name, side_backup) catch { return Err("cannot back up prior evidence: " + sidecar) }
+    }
+    if had_output {
+        fs.rename(out_name, out_backup) catch {
+            if had_sidecar {
+                fs.rename(side_backup, side_name) catch { return Err("cannot restore prior evidence from " + dir + "/.prev-evidence.bak") }
+            }
+            return Err("cannot back up prior artifact: " + output)
+        }
+    }
+    let installed: Option[QueryFileStat] = if bundle.is_some() {
+        fs.rename(stage_name + "/" + out_name, out_name) catch {
+            if !qbuild_rollback_artifact(fs, out_name, side_name, out_backup, side_backup, had_output, had_sidecar, false) {
+                return Err("cannot restore prior artifact and evidence after bundle install failure; backups in " + dir)
+            }
+            return Err("cannot install Wasm bundle " + output)
+        }
+        None
+    } else {
+        qbuild_atomic_install_output(dir, tmp, output) catch err {
+            if !qbuild_rollback_artifact(fs, out_name, side_name, out_backup, side_backup, had_output, had_sidecar, false) {
+                return Err("cannot restore prior artifact and evidence after install failure; backups in " + dir + ": " + err)
+            }
+            return Err(err)
+        }
+    }
+    if record {
+        let _ = qbuild_atomic_install_output(dir, staged, sidecar) catch err {
+            if !qbuild_rollback_artifact(fs, out_name, side_name, out_backup, side_backup, had_output, had_sidecar, true) {
+                return Err("cannot restore prior artifact and evidence after evidence install failure; backups in " + dir + ": " + err)
+            }
+            return Err(err)
+        }
+    }
+    if had_output { fs.remove_all(out_backup) catch {} }
+    if had_sidecar { fs.remove_all(side_backup) catch {} }
+    return Ok(installed)
+}
+
 fn qbuild_render_package_ll(db: QueryDb, pid: u32, is_entry: bool, target: LilTarget,
                             cfg: QbuildBackendConfig, validate: bool) -> Result[String, String] {
     let art = db.pkg_artifacts.index_get(qdb_i64(pid))
@@ -5119,11 +5262,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     } else { emit_cbpir_raw }
     let raw_target_triple = driver_option(plan, "--target") ?? { plan.session.target_triple }
     let mut resolved_analysis_triple = raw_target_triple
-    let mut resolved_ptr_bytes: i64 = if starts_with(raw_target_triple, "wasm32") ||
-        starts_with(raw_target_triple, "i386") || starts_with(raw_target_triple, "i586") ||
-        starts_with(raw_target_triple, "i686") || starts_with(raw_target_triple, "armv") ||
-        starts_with(raw_target_triple, "arm-") || starts_with(raw_target_triple, "thumb") ||
-        starts_with(raw_target_triple, "riscv32") { 4 } else { 8 }
+    let mut layout = proof_layout(proof_triple(raw_target_triple))
+    let mut resolved_ptr_bytes = qdb_i64(layout.ptr_size)
     if emit_analysis_path != "" {
         let (norm_triple, ptr_b) = analysis_resolve_target(raw_target_triple) catch terr {
             let _ = stage1_stderr("kova: error: " + terr + "\n")
@@ -5131,6 +5271,9 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         }
         resolved_analysis_triple = norm_triple
         resolved_ptr_bytes = ptr_b
+        layout = proof_layout(norm_triple)
+        layout.ptr_size = qdb_u32(ptr_b)
+        layout.ptr_align = layout.ptr_size
     }
     let target_triple = if raw_target_triple == "" || raw_target_triple == "native" {
         ""
@@ -5218,10 +5361,25 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let profiling = pgo_use.is_some() || obs_mode == "train"
     // JSON remains diagnostic interchange. Only live typed evidence may
     // authorize a rewrite. Never derive an optimization key from the file.
-    let has_pco_facts = driver_option(plan, "--use-verified-facts") == Some("live")
-    let validate_tv = has_pco_facts || driver_has_option(plan, "--verify-llvm")
-    if let Some(path) = driver_option(plan, "--use-verified-facts") {
-        if !has_pco_facts {
+    let evidence = driver_option(plan, "--use-verified-facts")
+    let live = evidence == Some("live")
+    let reuse = evidence.is_none() && plan.command == "build" && driver_has_option(plan, "--release") &&
+        !sess.no_cache && !profiling
+    let proof_root = if sess.no_cache { "" } else { proof_cache_root(live) }
+    let exe_raw_early = if !str_eq(compiler_exe, "") { compiler_exe } else { unsafe { keel_rt_host_executable() } }
+    let exe_real_early = unsafe { keel_rt_host_realpath(exe_raw_early) }
+    let exe_path_early = if !str_eq(exe_real_early, "") { exe_real_early } else { exe_raw_early }
+    let proof_env = if live || reuse {
+        build_proof_environment(layout, sess.share_generics, hfc_file_digest_cached(exe_path_early, "") catch { "" },
+            proof_root, "", live)
+    } else { None }
+    let has_pco_facts = live || proof_env.is_some()
+    // Admission requires operation coverage even for ephemeral run/test binaries.
+    let mut record_evidence = (has_pco_facts && !profiling) || (plan.command == "build" && !sess.bootstrap_without_rt_core && !profiling &&
+        (prove_stats || opt_level > 0 || driver_has_option(plan, "--release") || driver_has_option(plan, "--verify-llvm")))
+    let mut validate_tv = live || driver_has_option(plan, "--verify-llvm")
+    if let Some(path) = evidence {
+        if !live && path != "off" {
             let resolved = qbuild_session_path(plan, path)
             let raw = qbuild_read_profile(qbuild_canonical_output_path(resolved)) catch err {
                 return qbuild_err("--use-verified-facts " + path + ": " + err)
@@ -5233,7 +5391,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             let _ = stage1_stderr("PCO: unvalidated JSON ignored. Use --use-verified-facts=live for native verification.\n")
         }
     }
-    let pco_key = if has_pco_facts { "\npco-live-v1" } else { "" }
+    let pco_key = if has_pco_facts { "\npco-fv053-v2" } else { "" }
     let explicit_qstore = driver_option(plan, "--quarantine-store") ?? { "" }
     let obs_check_mode = driver_option(plan, "--obs-check-mode") ?? { "" }
     let emit_op_dict_path = driver_option(plan, "--emit-op-dict") ?? { "" }
@@ -5311,9 +5469,6 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         "\ncgus=" + sess.cgu_count +
         (if is_wasm_target { "\nwasm-chunks=" + chunks + "\nwasm-archive=" + archive + (if wasm_debug { "\nwasm-debug" } else { "" }) } else { "" })
     let is_test_cmd = plan.command == "test"
-    let exe_raw_early = if !str_eq(compiler_exe, "") { compiler_exe } else { unsafe { keel_rt_host_executable() } }
-    let exe_real_early = unsafe { keel_rt_host_realpath(exe_raw_early) }
-    let exe_path_early = if !str_eq(exe_real_early, "") { exe_real_early } else { exe_raw_early }
     let exe_st_early = query_stat_file(exe_path_early)
     let compiler_id = if let Ok(exe_bytes) = qbuild_read_file_bytes(exe_path_early) {
         let dig = qbuild_link_content_digest(exe_bytes)
@@ -5339,7 +5494,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     // verify the cached build manifest (output stat + source dir mtimes + source file size/mtime/racy-hash + flags).
     // Profile use must match the catalog and compute the order digest before
     // consulting the link cache. Only unprofiled builds can skip discovery.
-    let cache_link = obs_mode != "train" && !validate_tv && link_kind_early != 4 && !no_cache && !str_eq(cas_root, "")
+    let cache_link = !record_evidence && !has_pco_facts && obs_mode != "train" && !validate_tv && link_kind_early != 4 && !no_cache && !str_eq(cas_root, "")
     let cache_manifest = cache_link && !profiling
     if plan.command == "build" && !prove_stats && !driver_has_option(plan, "--emit-llvm") && cache_manifest &&
        str_eq(emit_analysis_path, "") &&
@@ -5394,13 +5549,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
 
     let mut qdb_cfg = QueryDbConfig.default_config()
     qdb_cfg.emit_contracts = is_test_cmd || opt_level == 0
-    qdb_cfg.target = HirTargetLayout {
-        trusted_pure_ffi_csv: "",
-        triple: if emit_analysis_path != "" { resolved_analysis_triple } else { qbuild_resolve_direct_triple(target_triple) },
-        ptr_size: qdb_u32(resolved_ptr_bytes),
-        ptr_align: qdb_u32(resolved_ptr_bytes),
-        max_copy_bytes: 64
-    }
+    qdb_cfg.target = layout
     let policy = query_semantic_policy_fingerprint(
             env_get("KOVA_ASPECT_MODE") ?? "",
             env_get("KOVA_REQUIRE_TYPE_OPENNESS") ?? "",
@@ -5411,7 +5560,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let cache_target = proof_cache_target + obs_q_key + obs_cm_key
     qdb_cfg.cache_salt = query_hash_fnv64(cache_target)
     qdb_cfg.proof_config_salt = query_hash_fnv64(proof_cache_target)
-    if !str_eq(emit_analysis_path, "") || validate_tv {
+    if !str_eq(emit_analysis_path, "") || validate_tv || has_pco_facts || record_evidence {
         qdb_cfg.max_artifact_entries = 0
         qdb_cfg.max_ast_entries = 0
         qdb_cfg.max_hir_entries = 0
@@ -5558,7 +5707,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     // cached exports can omit or reorder otherwise unused imported methods.
     let parity_dump = emit_cbpir_path != "" && direct_backend != ""
     let has_any_cap_ceiling = graph.has_capability_ceiling || graph.pkg_cap_restricted.len() > 0
-    let needs_hir = parity_dump || lint_std || !str_eq(emit_analysis_path, "") || validate_tv || inspect || metadata || ends_with(input, ".bmeta") || need_comptime_check_hir || graph.has_allow_unsafe || has_any_cap_ceiling
+    let needs_hir = record_evidence || has_pco_facts || parity_dump || lint_std || !str_eq(emit_analysis_path, "") || validate_tv || inspect || metadata || ends_with(input, ".bmeta") || need_comptime_check_hir || graph.has_allow_unsafe || has_any_cap_ceiling
     if !str_eq(qdb_cache_dir, "") && !needs_hir {
         let _hydrated = hydrate_db_from_cache(qdb_cache_dir, db, graph.topo_order) catch { 0 }
     }
@@ -5645,7 +5794,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     // to cold recompilation instead of failing late during object collection,
     // while keeping lazy BPIR hydration for pure check commands.
     exec_opts.lazy_bpir = !need_artifacts
-    if need_objects && !whole_program_prune && !validate_tv && !profiling {
+    if need_objects && !whole_program_prune && !validate_tv && !profiling && !has_pco_facts && !record_evidence {
         exec_opts.has_lower_cb = true
         exec_opts.lower_cb = qbuild_lower_pkg_cb
         exec_opts.lower_ctx = cfg_addr
@@ -5794,49 +5943,86 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     }
     let proofs = DomainVec[String].new()
     defer proofs.drop()
+    let mut any_manager_pkg = false
     if has_pco_facts {
-        if obs_q_state.active || obs_check_mode != "" {
-            db.set_obs_quarantine(obs_q_state.policy, obs_q_state.invalid, obs_check_mode)
+        for pid in graph.user_pkg_ids {
+            if qbuild_is_sysroot_pkg(db, pid) { continue }
+            let he = db.pkg_hirs.index_get(qdb_i64(pid))
+            if he.has_hir && !he.hir.manager_contracts.is_empty() {
+                any_manager_pkg = true
+                break
+            }
         }
-        let mut consumed: i64 = 0
-        if obs_q_state.invalid {
-            let _ = stage1_stderr("PCO: invalid quarantine store (" + obs_q_state.error + "), retaining checks\n")
+    }
+    let use_obs_mgr_pipeline = obs_q_state.active || obs_q_state.invalid || obs_check_mode != "" || emit_op_dict_path != "" || any_manager_pkg
+    if use_obs_mgr_pipeline { record_evidence = false }
+    let mut consumed: i64 = 0
+    if has_pco_facts {
+        if use_obs_mgr_pipeline {
+            if obs_q_state.active || obs_check_mode != "" {
+                db.set_obs_quarantine(obs_q_state.policy, obs_q_state.invalid, obs_check_mode)
+            }
+            if obs_q_state.invalid {
+                let _ = stage1_stderr("PCO: invalid quarantine store (" + obs_q_state.error + "), retaining checks\n")
+                for pid in graph.user_pkg_ids {
+                    if qbuild_is_sysroot_pkg(db, pid) { continue }
+                    let _ = db.query_pkg_artifact(pid) catch err { return qbuild_err(err) }
+                }
+            } else if let Some(solver) = z3_resolve_solver("") {
+                let prove_pids = DomainVec[u32].with_capacity(graph.user_pkg_ids.len())
+                defer prove_pids.drop()
+                for pid in graph.user_pkg_ids {
+                    if qbuild_is_sysroot_pkg(db, pid) { continue }
+                    prove_pids.push(pid)
+                }
+                let (count, dict_json, fail_reason) = build_prove_packages(db, prove_pids, solver) catch err { return qbuild_err(err) }
+                consumed = count
+                if fail_reason != "" {
+                    let _ = stage1_stderr("PCO: " + fail_reason + "\n")
+                    cfg.codegen_mode = cfg.codegen_mode + "\npco-fail-closed=" + blake3_hex(fail_reason)
+                }
+                for pid in prove_pids {
+                    if let Some(snapshot) = db.query_pco_plan(pid) {
+                        cfg.codegen_mode = cfg.codegen_mode + "\npco=" + snapshot.receipt
+                        proofs.push(snapshot.receipt)
+                    }
+                }
+                if emit_op_dict_path != "" {
+                    let dict_bytes = DomainBytes.from_str(dict_json) catch { return qbuild_err("cannot allocate operation dictionary") }
+                    defer dict_bytes.drop()
+                    qbuild_write_file_bytes(emit_op_dict_path, dict_bytes) catch err { return qbuild_err(err) }
+                }
+            } else {
+                let _ = stage1_stderr("PCO: solver unavailable, retaining checks\n")
+                for pid in graph.user_pkg_ids {
+                    if qbuild_is_sysroot_pkg(db, pid) { continue }
+                    let _ = build_prove_package(db, pid, "") catch err { return qbuild_err(err) }
+                }
+            }
+        } else if let Some(initial) = proof_env {
+            // Discovery has now resolved the package FFI policy. Bind the same
+            // effective target to every package and the object/link cache keys.
+            let mut env = compiler_proof_environment(db.config().target, sess.share_generics, proof_root,
+                initial.request.compiler_digest, initial.session.solver, initial.request.solver_digest,
+                initial.request.solver_version, live, "default", 8, 0, 10000)
+            env.guarded = db.config().emit_contracts
             for pid in graph.user_pkg_ids {
                 if qbuild_is_sysroot_pkg(db, pid) { continue }
-                let _ = db.query_pkg_artifact(pid) catch err { return qbuild_err(err) }
-            }
-        } else if let Some(solver) = z3_resolve_solver("") {
-            let prove_pids = DomainVec[u32].with_capacity(graph.user_pkg_ids.len())
-            defer prove_pids.drop()
-            for pid in graph.user_pkg_ids {
-                if qbuild_is_sysroot_pkg(db, pid) { continue }
-                prove_pids.push(pid)
-            }
-            let (count, dict_json, fail_reason) = build_prove_packages(db, prove_pids, solver) catch err { return qbuild_err(err) }
-            consumed = count
-            if fail_reason != "" {
-                let _ = stage1_stderr("PCO: " + fail_reason + "\n")
-                cfg.codegen_mode = cfg.codegen_mode + "\npco-fail-closed=" + blake3_hex(fail_reason)
-            }
-            for pid in prove_pids {
+                let count = build_admit_package(db, pid, env, prove_stats) catch err {
+                    if !record_evidence { return qbuild_err(err) }
+                    let _ = stage1_stderr("PCO: retaining checks after " + err + "\n")
+                    artifact_retry_checked(db, pid) catch retry { return qbuild_err("checked lowering failed: " + retry) }
+                    cfg.codegen_mode = cfg.codegen_mode + "\npco-checked=" + f"{pid}"
+                    continue
+                }
+                consumed += count
+                if count > 0 { validate_tv = true }
                 if let Some(snapshot) = db.query_pco_plan(pid) {
-                    cfg.codegen_mode = cfg.codegen_mode + "\npco=" + snapshot.receipt
+                    cfg.codegen_mode = cfg.codegen_mode + "\npco-v2=" + snapshot.receipt
                     proofs.push(snapshot.receipt)
                 }
             }
-            if emit_op_dict_path != "" {
-                let dict_bytes = DomainBytes.from_str(dict_json) catch { return qbuild_err("cannot allocate operation dictionary") }
-                defer dict_bytes.drop()
-                qbuild_write_file_bytes(emit_op_dict_path, dict_bytes) catch err { return qbuild_err(err) }
-            }
-        } else {
-            let _ = stage1_stderr("PCO: solver unavailable, retaining checks\n")
-            for pid in graph.user_pkg_ids {
-                if qbuild_is_sysroot_pkg(db, pid) { continue }
-                let _ = build_prove_package(db, pid, "") catch err { return qbuild_err(err) }
-            }
-        }
-        if prove_stats { let _ = stage1_stderr(f"pco-stats: elided={consumed}\n") }
+        } else { let _ = stage1_stderr("PCO: solver unavailable, retaining checks\n") }
     } else if obs_q_state.active {
         obs_q_state.policy.destroy()
     }
@@ -5899,7 +6085,40 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         let _ = stage1_stderr(coh_err_msg)
         return 1
     }
+    let ll_target = LilTarget {
+        kind: if str_starts_with(target_triple, "wasm64") { 3 } else if is_wasm_target { 2 } else { 1 },
+        triple: target_triple,
+        data_layout: ""
+    }
+    let mut manifest = ArtifactEvidence.new()
+    defer manifest.drop()
+    // Diagnostic IR does not change the backend producing the executable or object.
+    let direct_output = need_objects && qbuild_direct_eligible(cfg) && qbuild_direct_mode(cfg) != DirectMode.Off
+    if record_evidence && need_artifacts {
+        for pid in graph.user_pkg_ids {
+            if qbuild_is_sysroot_pkg(db, pid) || (llvm_only && pid != graph.entry_pkg_id) { continue }
+            let opts = qbuild_tv_options(cfg, ll_target, !library_object && pid == graph.entry_pkg_id)
+            let native_target = if direct_output && !cfg.hot_reload &&
+                !cfg.export_only && emit_obj && graph.user_pkg_ids.len() == 1 {
+                cfg.max_cgus = 1
+                abi_target
+            } else { "" }
+            artifact_collect(mut manifest, db, pid, opts, direct_output, native_target) catch err {
+                let _ = stage1_stderr("PCO: retaining checks after " + err + "\n")
+                if db.pkg_hirs.index_get(qdb_i64(pid)).hir.attributes.contains("$fv.checked") {
+                    return qbuild_err("checked evidence reconciliation failed: " + err)
+                }
+                if let Some(p) = db.query_pco_plan(pid) { consumed -= p.fact_count() }
+                artifact_retry_checked(db, pid) catch retry { return qbuild_err("checked lowering failed: " + retry) }
+                cfg.codegen_mode = cfg.codegen_mode + "\npco-checked=" + f"{pid}"
+                artifact_collect(mut manifest, db, pid, opts, direct_output, native_target) catch second {
+                    return qbuild_err("checked evidence reconciliation failed: " + second)
+                }
+            }
+        }
+    }
     if prove_stats {
+        if has_pco_facts { let _ = stage1_stderr(f"pco-stats: elided={consumed}\n") }
         let entry = db.pkg_artifacts.index_get(qdb_i64(graph.entry_pkg_id))
         if !entry.has_artifact { return qbuild_err("missing CBPIR artifact for --prove-stats") }
         let stats = pir_proof_stats(entry.cbpir_bytes) catch err { return qbuild_err(err) }
@@ -6001,17 +6220,12 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         if !entry_art.has_artifact { return qbuild_err("missing CBPIR artifact for --emit-cbpir") }
         qbuild_write_file_bytes(emit_cbpir_path, entry_art.cbpir_bytes) catch werr { return qbuild_err(werr) }
     }
-    let ll_target = LilTarget {
-        kind: if str_starts_with(target_triple, "wasm64") { 3 } else if is_wasm_target { 2 } else { 1 },
-        triple: target_triple,
-        data_layout: ""
-    }
     // Validation covers the rendered module, never the linked binary. Audit
     // live dependencies too, even when only the entry IR is being saved.
     if validate_tv && (emit_llvm || need_objects) {
         if !emit_llvm && qbuild_direct_tag(cfg) != "llvm" {
             if profiling { return qbuild_err("TV: profiled direct object output is uncovered") }
-            let _ = stage1_stderr("TV: direct object output is uncovered\n")
+            if manifest.objects.is_empty() { let _ = stage1_stderr("TV: direct object output is uncovered\n") }
         } else if !emit_llvm || sess.emit_llvm_dir == "" {
             for pid in graph.user_pkg_ids {
                 let entry = pid == graph.entry_pkg_id
@@ -6028,7 +6242,13 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             if llvm_only && plan.output_specified {
                 let ir = DomainBytes.from_str(rendered) catch { return qbuild_err("cannot allocate LLVM output") }
                 defer ir.drop()
-                qbuild_write_file_bytes(output_early, ir) catch err { return qbuild_err(err) }
+                let (dir, tmp) = qbuild_make_staged_output(output_early, "") catch err { return qbuild_err(err) }
+                defer qbuild_cleanup_staged_dir(dir)
+                qbuild_write_file_bytes(tmp, ir) catch err { return qbuild_err(err) }
+                let lock = qbuild_output_lock_acquire(qbuild_canonical_output_path(output_early)) catch err { return qbuild_err(err) }
+                defer qbuild_output_lock_release(lock)
+                let _ = qbuild_install_artifact(dir, tmp, output_early, manifest, cfg, exe_path_early,
+                    true, record_evidence, None) catch err { return qbuild_err(err) }
             } else if !stage1_stdout(rendered) { return qbuild_err("cannot write LLVM output") }
         } else {
             if !qbuild_ensure_dir(emit_llvm_dir) { return qbuild_err("cannot create LLVM emission directory") }
@@ -6287,6 +6507,14 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         return host_run_inherited_with_env(exe_path, plan.args_start, if !str_eq(graph.project_root, "") { graph.project_root } else { "" }, sess.obs_runtime_dir, sanitize_mem, sanitize_quarantine, asan_opts_override)
     }
 
+    if manifest.objects.len() > 0 {
+        if objects.len() != 1 || manifest.objects.len() != 1 { return qbuild_err("unexpected native evidence shard") }
+        let published = qbuild_read_file_bytes(objects.index_get(0)) catch err { return qbuild_err(err) }
+        defer published.drop()
+        if blake3_hex_bytes(domain_byte_string(published)) != manifest.objects.index_get(0) {
+            return qbuild_err("native receipt does not match produced object")
+        }
+    }
     let output = output_early
     let link_kind: u32 = link_kind_early
     let out_abs = qbuild_canonical_output_path(output)
@@ -6372,7 +6600,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         qbuild_write_file_bytes(tmp_out, obj_bytes) catch werr { return qbuild_err(werr) }
         let pub_lock = qbuild_output_lock_acquire(out_abs) catch lerr { return qbuild_err(lerr) }
         defer qbuild_output_lock_release(pub_lock)
-        installed_out_st = qbuild_atomic_install_output(stage_dir, tmp_out, output) catch ierr { return qbuild_err(ierr) }
+        installed_out_st = qbuild_install_artifact(stage_dir, tmp_out, output, manifest, cfg, exe_path_early,
+            false, record_evidence, None) catch ierr { return qbuild_err(ierr) }
         allow_cache_publish = installed_out_st.is_some()
         // Remove the sibling staging dir before recording parent dir mtimes in the no-op manifest.
         qbuild_cleanup_staged_dir(stage_dir)
@@ -6404,7 +6633,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         }
         let pub_lock = qbuild_output_lock_acquire(out_abs) catch lerr { return qbuild_err(lerr) }
         defer qbuild_output_lock_release(pub_lock)
-        installed_out_st = qbuild_atomic_install_output(stage_dir, tmp_out, output) catch ierr { return qbuild_err(ierr) }
+        installed_out_st = qbuild_install_artifact(stage_dir, tmp_out, output, manifest, cfg, exe_path_early,
+            false, record_evidence, None) catch ierr { return qbuild_err(ierr) }
         allow_cache_publish = installed_out_st.is_some()
         // Remove the sibling staging dir before recording parent dir mtimes in the no-op manifest.
         qbuild_cleanup_staged_dir(stage_dir)
@@ -6422,8 +6652,20 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         }
     } else if wasm_layered {
         let started_ns = unsafe { keel_monotonic_now_ns() }
-        qbuild_wasm_bundle(objects, if check_bundle { "" } else { output }, backend_opts, roots, db, packages, graph.entry_pkg_id, base,
-            if cfg.no_cache { "" } else { cas_root }) catch lerr { return qbuild_err(lerr) }
+        let members = DomainVec[String].new()
+        defer members.drop()
+        let (dir, tmp) = if check_bundle { ("", "") } else {
+            qbuild_make_staged_output(output, link_fp) catch err { return qbuild_err(err) }
+        }
+        defer qbuild_cleanup_staged_dir(dir)
+        qbuild_wasm_bundle(objects, tmp, backend_opts, roots, db, packages, graph.entry_pkg_id, base,
+            if cfg.no_cache { "" } else { cas_root }, members) catch lerr { return qbuild_err(lerr) }
+        if !check_bundle {
+            let lock = qbuild_output_lock_acquire(out_abs) catch err { return qbuild_err(err) }
+            defer qbuild_output_lock_release(lock)
+            let _ = qbuild_install_artifact(dir, tmp, output, manifest, cfg, exe_path_early,
+                false, record_evidence, Some(members)) catch err { return qbuild_err(err) }
+        }
         host_set_build_timing_metric(timings, 5, (unsafe { keel_monotonic_now_ns() } - started_ns) / 1000)
     } else {
         let (stage_dir, tmp_out) = qbuild_make_staged_output(output, link_fp) catch serr { return qbuild_err(serr) }
@@ -6442,8 +6684,34 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         // sidecar/sym swaps, identity verification, and cache/manifest writes.
         let pub_lock = qbuild_output_lock_acquire(out_abs) catch lerr { return qbuild_err(lerr) }
         defer qbuild_output_lock_release(pub_lock)
-        installed_out_st = qbuild_publish_staged_bundle(stage_dir, tmp_out, output, want_sidecar) catch ierr {
-            return qbuild_err(ierr)
+        installed_out_st = if !record_evidence && (want_sidecar || scan_file_exists(tmp_out + ".kprb")) {
+            qbuild_publish_staged_bundle(stage_dir, tmp_out, output, want_sidecar) catch ierr {
+                return qbuild_err(ierr)
+            }
+        } else {
+            let st_res = qbuild_install_artifact(stage_dir, tmp_out, output, manifest, cfg, exe_path_early,
+                false, record_evidence, None) catch ierr {
+                return qbuild_err(ierr)
+            }
+            if want_sidecar {
+                let is_macos = host_os() == "macos" || host_os() == "darwin"
+                let side_suf = if is_macos { ".dSYM" } else { ".debug" }
+                if (is_macos && scan_dir_exists(tmp_out + side_suf)) || (!is_macos && scan_file_exists(tmp_out + side_suf)) {
+                    let parent_raw = scan_path_dirname(output)
+                    let parent = if str_eq(parent_raw, "") { "." } else { parent_raw }
+                    if let Ok(dfs) = OsFs.open(parent) {
+                        defer dfs.destroy()
+                        let dst_rel = scan_path_basename(output) + side_suf
+                        let src_rel = scan_path_basename(stage_dir) + "/" + dst_rel
+                        dfs.remove_all(dst_rel) catch {}
+                        dfs.rename(src_rel, dst_rel) catch {}
+                    }
+                }
+            }
+            if scan_file_exists(tmp_out + ".kprb") {
+                let _ = qbuild_atomic_install_output(stage_dir, tmp_out + ".kprb", output + ".kprb") catch { None }
+            }
+            st_res
         }
         allow_cache_publish = installed_out_st.is_some()
         qbuild_cleanup_staged_dir(stage_dir)

@@ -7,6 +7,10 @@
 //! dual-source overlap diagnostics (E0721), and `.bmeta` wire validation (E0890/E0891).
 package stage1.kova_hir_coherence
 
+import std.crypto.{blake3_hex}
+import std.fmt.{Buf, fmt_u64}
+import std.collections.{Vec}
+import stage1.verify.proof_api.{key_field, key_list}
 import kova_syntax_arena.{AstSpan}
 import kova_hir_pool
 import kova_hir_model
@@ -360,6 +364,7 @@ fn siv_starts_with(text: String, prefix: String) -> bool {
 // ── First-Order Receiver Term Parser & Unification (Separate Side/Var Keys) ──
 
 struct SivTermNode {
+    subtree_start: i64,
     is_var: bool,
     var_id: i64,
     side: i64,
@@ -410,7 +415,7 @@ fn siv_parse_term_at(text: String, start: i64, side: i64, depth: i64,
         let vraw = build_str_slice(text, vstart, pos)
         let vid = siv_parse_nonneg_int(vraw)?
         let idx = nodes.len()
-        nodes.push(SivTermNode { is_var: true, var_id: vid, side: side, name: "", arg_start: 0, arg_len: 0 })
+        nodes.push(SivTermNode { subtree_start: idx, is_var: true, var_id: vid, side: side, name: "", arg_start: 0, arg_len: 0 })
         return Ok((idx, pos))
     }
     if ch != 91 { return Err("E0891: invalid receiver term") }
@@ -423,12 +428,12 @@ fn siv_parse_term_at(text: String, start: i64, side: i64, depth: i64,
     pos = build_json_ws(text, pos + 1)
     if build_str_at(text, pos) != 91 { return Err("E0891: expected receiver argument array") }
     pos = build_json_ws(text, pos + 1)
-    let arg_ids = DomainVec[i64].new()
-    defer arg_ids.drop()
+    let subtree_start = nodes.len()
+    let mut count: i64 = 0
     if build_str_at(text, pos) != 93 {
         while true {
-            let (child_idx, next_pos) = siv_parse_term_at(text, pos, side, depth + 1, nodes, children)?
-            arg_ids.push(child_idx)
+            let (_, next_pos) = siv_parse_term_at(text, pos, side, depth + 1, nodes, children)?
+            count += 1
             pos = build_json_ws(text, next_pos)
             if build_str_at(text, pos) == 93 { pos += 1; break }
             if build_str_at(text, pos) != 44 { return Err("E0891: expected comma in receiver arguments") }
@@ -441,15 +446,19 @@ fn siv_parse_term_at(text: String, start: i64, side: i64, depth: i64,
     if build_str_at(text, pos) != 93 { return Err("E0891: expected closing bracket for receiver term") }
     pos += 1
     let astart = children.len()
-    let mut ai: i64 = 0
-    while ai < arg_ids.len() {
-        children.push(arg_ids.index_get(ai))
-        ai += 1
+    // Nodes are in postorder. Jump over each subtree to recover direct children.
+    for i in 0..count { children.push(0) }
+    let mut cursor = nodes.len()
+    let mut remaining = count
+    while remaining > 0 {
+        remaining -= 1
+        let _ = children.set(astart + remaining, cursor - 1)
+        cursor = nodes.index_get(cursor - 1).subtree_start
     }
     let idx = nodes.len()
     nodes.push(SivTermNode {
         is_var: false, var_id: 0, side: side, name: name,
-        arg_start: astart, arg_len: arg_ids.len(),
+        subtree_start: subtree_start, arg_start: astart, arg_len: count,
     })
     return Ok((idx, pos))
 }
@@ -605,6 +614,58 @@ fn siv_term_to_canonical(idx: i64, nodes: DomainVec[SivTermNode], children: Doma
 
 // ── Canonical Impl Record Representation & Wire Codec ────────────────────────
 
+pub fn siv_signature_type(hir: TypedHir, tid: TypeId, template: bool) -> Result[String, String] {
+    if hir_i64(tid) >= hir.pool.type_count() { return Err("missing concrete type") }
+    let row = hir.pool.type_row(tid)
+    if row.kind == HIR_TY_UNKNOWN || row.kind == HIR_TY_ERROR || row.kind == HIR_TY_INVALID ||
+       row.kind == HIR_TY_INFER || (!template && hir_type_contains_param(hir.pool, tid)) {
+        return Err("unresolved concrete type")
+    }
+    return Ok(hir.pool.canonical_type_key(tid))
+}
+
+pub fn siv_signature_digest(hir: TypedHir, f: HirFunc, specialized: bool, template: bool) -> Result[String, String] {
+    let mut sig = Buf.new()
+    defer sig.drop()
+    sig.append(key_field(fmt_u64(f.effect_flags)) + key_field(fmt_u64(f.effects_of_param_mask)))
+    sig.append(if specialized { "1" } else { "0" })
+    sig.append(key_field(if f.owner_type_id == HIR_NONE { "" } else { siv_signature_type(hir, f.owner_type_id, template)? }))
+    sig.append(key_field(siv_signature_type(hir, f.ret_type, template)?))
+    for i in 0..hir_i64(f.param_len) {
+        let pm = hir.params.get(hir_i64(f.param_start) + i) ?? { return Err("missing parameter") }
+        sig.append(if pm.is_mut { "1" } else { "0" })
+        sig.append(if pm.is_move { "1" } else { "0" })
+        sig.append(if pm.is_self { "1" } else { "0" })
+        sig.append(key_field(siv_signature_type(hir, pm.type_id, template)?))
+    }
+    return Ok(blake3_hex(sig.finish()))
+}
+
+pub fn siv_contract_digest(signature: String, origin: DefId, concrete: DefId, contracts: DomainVec[HirContract]) -> String {
+    let mut contract = Buf.new()
+    defer contract.drop()
+    contract.append(key_field(signature))
+    for i in 0..contracts.len() {
+        let c = contracts.index_get(i)
+        if c.kind == HIR_CONTRACT_INVARIANT || (c.owner_id != origin && c.owner_id != concrete) { continue }
+        contract.append(key_field(hir_fmt_u32(c.kind)) + key_field(c.source_text) + key_field(c.reason))
+    }
+    return blake3_hex(contract.finish())
+}
+
+fn siv_template_contract(hir: TypedHir, f: HirFunc, contracts: DomainVec[HirContract]) -> Result[String, String] {
+    let signature = siv_signature_digest(hir, f, false, true)?
+    return Ok(siv_contract_digest(signature, f.def_id, f.def_id, contracts))
+}
+
+// Local proof evidence. The v1 coherence wire format carries only impl heads.
+struct SivMethod {
+    pub name: String,
+    pub origin_fn: DefId,
+    pub is_generic: bool,
+    pub template_contract_digest: String,
+}
+
 pub struct SivImplRecord {
     pub name: String,
     pub trait_disp: String,
@@ -622,6 +683,7 @@ pub struct SivImplRecord {
     pub canonical_key_hash: String,
     pub trait_sym: String,
     pub receiver_term_json: String,
+    methods: DomainVec[SivMethod],
 }
 
 pub fn siv_make_impl_record(name: String, trait_disp: String, type_disp: String,
@@ -649,6 +711,7 @@ pub fn siv_make_impl_record(name: String, trait_disp: String, type_disp: String,
         canonical_key_hash: key_hash,
         trait_sym: trait_sym,
         receiver_term_json: receiver_term_json,
+        methods: DomainVec[SivMethod].new(),
     }
 }
 
@@ -882,6 +945,7 @@ pub fn siv_decode_impl_record(raw: String) -> Result[SivImplRecord, String] {
         canonical_key_hash: expected_hash,
         trait_sym: trait_sym,
         receiver_term_json: recv_json,
+        methods: DomainVec[SivMethod].new(),
     })
 }
 
@@ -943,6 +1007,7 @@ pub fn siv_decode_summary_impls(summary: String, require_canonical: bool) -> Res
         file: "", line: 1, column: 1, end_line: 1, end_column: 1,
         canonical_impl_id: "", canonical_key: "", canonical_key_hash: "",
         trait_sym: "", receiver_term_json: "",
+        methods: DomainVec[SivMethod].new(),
     }
     while c.next_array_elem() catch { out.drop(); return Err("E0891: malformed `summary.impls` array") } {
         let elem = c.read_raw_value() catch { out.drop(); return Err("E0891: malformed `summary.impls` entry") }
@@ -1019,34 +1084,32 @@ pub fn siv_audit_impl_records(records: DomainVec[SivImplRecord]) -> Result[SivAu
     let mut ok = false
     defer { if !ok { legal.drop() } }
 
+    let nodes_v = DomainVec[SivTermNode].new()
+    let kids_v = DomainVec[i64].new()
+    let next_var = DomainVec[i64].new()
+    defer nodes_v.drop()
+    defer kids_v.drop()
+    defer next_var.drop()
     let mut i: i64 = 0
     while i < records.len() {
         let rec = records.index_get(i)
-        // Re-verify canonical ownership symbols before trusting trait_pkg / type_pkg.
-        let nodes_v = DomainVec[SivTermNode].new()
-        let kids_v = DomainVec[i64].new()
-        let parsed_root = siv_parse_term_at(rec.receiver_term_json, 0, 0, 0, nodes_v, kids_v) catch err {
-            nodes_v.drop()
-            kids_v.drop()
-            return Err(err)
-        }
-        let (ridx, rend) = parsed_root
-        if build_json_ws(rec.receiver_term_json, rend) != build_str_len(rec.receiver_term_json) {
-            nodes_v.drop()
-            kids_v.drop()
-            return Err("E0891: trailing bytes in canonical receiver term")
-        }
+        nodes_v.clear()
+        kids_v.clear()
+        next_var.clear()
+        next_var.push(0)
+        let (ridx, rend) = siv_parse_term_at(rec.receiver_term_json, 0, 0, 0, nodes_v, kids_v)?
         let rnode = nodes_v.index_get(ridx)
-        if rnode.is_var {
-            nodes_v.drop()
-            kids_v.drop()
-            return Err("E0891: receiver root must be a nominal `$pkg.` constructor")
+        if rend != rec.receiver_term_json.len() || rnode.is_var {
+            return Err("E0891: invalid nominal receiver")
         }
-        let own_res = siv_verify_ownership_symbols(rec.trait_pkg, rec.type_pkg, rec.trait_sym, rnode.name)
-        nodes_v.drop()
-        kids_v.drop()
-        own_res?
-
+        siv_validate_term_tree(ridx, nodes_v, kids_v, next_var)?
+        siv_verify_ownership_symbols(rec.trait_pkg, rec.type_pkg, rec.trait_sym, rnode.name)?
+        let canonical = siv_term_to_canonical(ridx, nodes_v, kids_v)
+        let key = "[" + siv_canonical_json_str(rec.trait_sym) + "," + canonical + "]"
+        if rec.receiver_term_json != canonical || rec.canonical_key != key ||
+           rec.canonical_key_hash != siv_fnv1a64_hex(key) {
+            return Err("E0891: inconsistent receiver key")
+        }
         let exp_id = siv_canonical_impl_id(rec.impl_pkg, rec.file, rec.line, rec.column, rec.end_line, rec.end_column)
         if !build_str_eq(rec.canonical_impl_id, exp_id) {
             return Err("E0891: canonical_impl_id does not match record origin")
@@ -1399,6 +1462,8 @@ pub fn siv_collect_hir_impls_recs(hir: TypedHir, impl_pkg: String,
     let recs = DomainVec[SivImplRecord].new()
     let mut ok = false
     defer { if !ok { recs.drop() } }
+    let vars = DomainVec[i64].new()
+    defer vars.drop()
     let mut ii: i64 = 0
     while ii < hir.impls.len() {
         let im = hir.impls.index_get(ii)
@@ -1428,12 +1493,8 @@ pub fn siv_collect_hir_impls_recs(hir: TypedHir, impl_pkg: String,
         let qtrait_name = siv_qualify_decl_name(raw_trait_pkg, trait_root_ns, trait_name)
         let type_name = hir.pool.sym_text(td.name_sym)
         let trait_sym = siv_package_symbol(trait_pkg, qtrait_name)
-        let vars = DomainVec[i64].new()
-        let recv_json = siv_encode_term_json(hir, target_tid, impl_pkg, pkg_id_map, root_ns_map, vars, 0, "") catch err {
-            vars.drop()
-            return Err(err)
-        }
-        vars.drop()
+        vars.clear()
+        let recv_json = siv_encode_term_json(hir, target_tid, impl_pkg, pkg_id_map, root_ns_map, vars, 0, "")?
         let fidx = hir_i64(builtin.to[u32](im.span.file_id))
         let raw_path = file_paths.get(fidx) ?? (impl_pkg + ".kova")
         let file = siv_normalize_origin_file(raw_path, pkg_root)
@@ -1445,10 +1506,24 @@ pub fn siv_collect_hir_impls_recs(hir: TypedHir, impl_pkg: String,
             (line, col)
         }
         let disp_name = trait_name + " for " + type_name
-        recs.push(siv_make_impl_record(disp_name, trait_name, type_name,
+        let record = siv_make_impl_record(disp_name, trait_name, type_name,
             trait_pkg, type_pkg, impl_pkg,
             file, line, col, end_line, end_col,
-            trait_sym, recv_json))
+            trait_sym, recv_json)
+        // Only the impl's method slots confer membership. Lowered instances also
+        // carry impl_id, but are not themselves declarations in this table.
+        for mi in 0..hir_i64(im.method_len) {
+            let fid = hir.extra_u32.get(hir_i64(im.method_start) + mi) ?? { return Err("missing impl method slot") }
+            let f = hir.funcs.get(hir_i64(fid)) ?? { return Err("missing impl method") }
+            if f.def_id != fid || f.impl_id != im.def_id || f.name_sym == HIR_NONE {
+                return Err("invalid impl method")
+            }
+            record.methods.push(SivMethod {
+                name: hir.pool.sym_text(f.name_sym), origin_fn: fid, is_generic: f.is_generic,
+                template_contract_digest: siv_template_contract(hir, f, hir.contracts)?,
+            })
+        }
+        recs.push(record)
     }
     siv_sort_records_by_sort_key(recs)
     ok = true
@@ -1564,4 +1639,169 @@ pub fn siv_audit_records_json(records_json: String) -> Result[SivAuditResult, St
     let res = siv_audit_impl_records(recs)
     recs.drop()
     return res
+}
+
+pub struct SivDependency {
+    pub summary: String,
+    pub package_id: String,
+    pub allowed_packages: DomainMap[String, bool],
+}
+
+pub struct SivBinding {
+    pub binding_digest: String,
+    pub provenance_digest: String,
+}
+
+// Audit local siv_collect_hir_impls_recs output and all artifacts together.
+pub fn siv_proof_closure(local: DomainVec[SivImplRecord],
+                         dependencies: DomainVec[SivDependency]) -> Result[SivAuditResult, String] {
+    let all = local.clone()
+    defer all.drop()
+    for i in 0..dependencies.len() {
+        let dep = dependencies.index_get(i)
+        if dep.package_id == "" { return Err("missing defining package") }
+        let (_, records) = siv_decode_summary_impls(dep.summary, true)?
+        for j in 0..records.len() {
+            let record = records.index_get(j)
+            if record.impl_pkg != dep.package_id && !(dep.allowed_packages.get(record.impl_pkg) ?? false) {
+                return Err("unexpected implementation package")
+            }
+            all.push(record)
+        }
+        records.drop()
+    }
+    let audit = siv_audit_impl_records(all)?
+    if audit.orphan_count != 0 || audit.overlap_count != 0 { return Err(audit.diagnostics) }
+    return Ok(audit)
+}
+
+fn siv_audited_method(audit: SivAuditResult, canonical_key: String, receiver: String,
+                      method: String) -> Result[(SivImplRecord, SivMethod), String] {
+    if audit.orphan_count != 0 || audit.overlap_count != 0 || method == "" {
+        return Err("unvalidated_dispatch")
+    }
+    let nodes = DomainVec[SivTermNode].new()
+    let children = DomainVec[i64].new()
+    defer nodes.drop()
+    defer children.drop()
+    let (root, end) = siv_parse_term_at(receiver, 0, 0, 0, nodes, children)?
+    if end != receiver.len() || siv_term_to_canonical(root, nodes, children) != receiver {
+        return Err("invalid receiver")
+    }
+    for i in 0..nodes.len() {
+        if nodes.index_get(i).is_var { return Err("unresolved receiver") }
+    }
+    let mut found: i64 = -1
+    for i in 0..audit.legal_impls.len() {
+        let rec = audit.legal_impls.index_get(i)
+        if rec.canonical_key == canonical_key {
+            if found >= 0 || !siv_receiver_terms_overlap(rec.receiver_term_json, receiver)? {
+                return Err("unvalidated_dispatch")
+            }
+            found = i
+        }
+    }
+    if found < 0 { return Err("unvalidated_dispatch") }
+    let rec = audit.legal_impls.index_get(found)
+    let mut slot: i64 = -1
+    for i in 0..rec.methods.len() {
+        if rec.methods.index_get(i).name != method { continue }
+        if slot >= 0 { return Err("ambiguous impl method") }
+        slot = i
+    }
+    if slot < 0 { return Err("unvalidated_dispatch") }
+    return Ok((rec, rec.methods.index_get(slot)))
+}
+
+fn siv_method_binding(rec: SivImplRecord, entry: SivMethod, receiver: String,
+                      trait_args: Vec[String], contract: String) -> SivBinding {
+    // The full audited key and provider identify the impl semantically.
+    // canonical_impl_id includes source coordinates and belongs in provenance.
+    return SivBinding {
+        binding_digest: blake3_hex(key_field("kova.fv053.siv.binding.v2") +
+            key_field(rec.canonical_key) + key_field(rec.impl_pkg) + key_field(receiver) +
+            key_field(entry.name) + key_list(trait_args) +
+            key_field(entry.template_contract_digest) + key_field(contract)),
+        provenance_digest: blake3_hex(key_field("kova.fv053.siv.origin.v1") +
+            key_field(rec.canonical_impl_id) + key_field(siv_record_to_json(rec))),
+    }
+}
+
+// A digest alone cannot establish a specialization. Those require concrete HIR.
+pub fn siv_bind_method(audit: SivAuditResult, canonical_key: String, receiver: String,
+                       method: String, trait_args: Vec[String], contract: String) -> Result[SivBinding, String] {
+    let (rec, entry) = siv_audited_method(audit, canonical_key, receiver, method)?
+    if entry.is_generic || entry.template_contract_digest != contract { return Err("unvalidated_dispatch") }
+    return Ok(siv_method_binding(rec, entry, receiver, trait_args, contract))
+}
+
+// Reconstruct both contracts from HIR. A specialization may have a different
+// signature, but must trace back to the very method captured by the audit.
+pub fn siv_bind_hir_method(hir: TypedHir, audit: SivAuditResult, f: HirFunc,
+                           contract: String) -> Result[SivBinding, String] {
+    let idx = hir_i64(f.def_id)
+    let actual = hir.funcs.get(idx) ?? { return Err("missing concrete method") }
+    if actual.def_id != f.def_id || actual.is_generic || actual.name_sym != f.name_sym ||
+       actual.link_sym != f.link_sym || actual.impl_id != f.impl_id { return Err("invalid concrete method") }
+    let args = DomainVec[u32].new()
+    defer args.drop()
+    let mut origin = actual
+    let mut specialized = false
+    if let Some(meta) = hir.concrete_instances.get(idx) {
+        if !meta.complete || meta.concrete_fn != f.def_id ||
+           (hir.mono_origin_fn.get(idx) ?? meta.origin_fn) != meta.origin_fn { return Err("invalid method origin") }
+        origin = hir.funcs.get(hir_i64(meta.origin_fn)) ?? { return Err("missing method origin") }
+        if origin.def_id != meta.origin_fn { return Err("invalid method origin") }
+        specialized = meta.has_effect_specialization
+        for i in 0..hir_i64(meta.type_arg_len) {
+            let tid = hir.concrete_instance_args.get(hir_i64(meta.type_arg_start) + i) ?? { return Err("missing argument") }
+            let _ = siv_signature_type(hir, tid, false)?
+            args.push(tid)
+        }
+    } else if hir.mono_origin_fn.contains(idx) {
+        return Err("missing specialization metadata")
+    }
+    if actual.impl_id != HIR_NONE && actual.impl_id != origin.impl_id { return Err("conflicting implementation") }
+    let im = hir.impls.get(hir_i64(origin.impl_id)) ?? { return Err("missing implementation") }
+    let trait_id = hir.impl_trait_ids.get(hir_i64(im.def_id)) ?? { return Err("missing trait") }
+    let tr = hir.traits.get(hir_i64(trait_id)) ?? { return Err("missing trait") }
+    let pkg = hir.module.pkg_name
+    let provider = if im.is_imported { hir.pool.sym_text(im.defining_pkg_sym) } else { pkg }
+    let raw = hir.attributes.get("$tr_pkg$" + hir_fmt_u32(trait_id)) ?? (if tr.is_imported { "" } else { pkg })
+    if raw == "" || provider == "" { return Err("missing dispatch package") }
+    let packages = DomainMap[String, String].new()
+    let roots = DomainMap[String, String].new()
+    let vars = DomainVec[i64].new()
+    defer packages.drop()
+    defer roots.drop()
+    defer vars.drop()
+    let symbol = siv_package_symbol(siv_resolve_canonical_pkg(hir, raw, pkg, packages), hir.pool.sym_text(tr.name_sym))
+    let head = hir.impl_head_types.get(hir_i64(im.def_id)) ?? im.target_type_id
+    let pattern = siv_encode_term_json(hir, head, pkg, packages, roots, vars, 0, "")?
+    let receiver = hir_subst_type_list(hir, head, args)
+    vars.clear()
+    let term = siv_encode_term_json(hir, receiver, pkg, packages, roots, vars, 0, "")?
+    let mut trait_args = Vec[String].new()
+    let single = im.trait_arg_len == 0 && im.trait_arg_type_id != HIR_NONE
+    let count = if single { 1 } else { hir_i64(im.trait_arg_len) }
+    for i in 0..count {
+        let tid = if single { im.trait_arg_type_id } else {
+            hir.extra_u32.get(hir_i64(im.trait_arg_start) + i) ?? { return Err("missing trait argument") }
+        }
+        let concrete = hir_subst_type_list(hir, tid, args)
+        if hir_type_contains_param(hir.pool, concrete) { return Err("unresolved trait argument") }
+        trait_args.push(hir.pool.canonical_type_key(concrete))
+    }
+    let key = "[" + siv_canonical_json_str(symbol) + "," + pattern + "]"
+    let (rec, entry) = siv_audited_method(audit, key, term, hir.pool.sym_text(origin.name_sym))?
+    if rec.impl_pkg != provider || entry.origin_fn != origin.def_id || entry.is_generic != origin.is_generic ||
+       entry.template_contract_digest != siv_template_contract(hir, origin, hir.contracts)? {
+        return Err("unvalidated_dispatch")
+    }
+    let signature = siv_signature_digest(hir, actual, specialized, false)?
+    let concrete = siv_contract_digest(signature, origin.def_id, actual.def_id, hir.contracts)
+    if concrete != contract || (!entry.is_generic && concrete != entry.template_contract_digest) {
+        return Err("unvalidated_dispatch")
+    }
+    return Ok(siv_method_binding(rec, entry, term, trait_args, concrete))
 }

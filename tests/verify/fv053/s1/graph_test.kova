@@ -1,0 +1,151 @@
+package fv_s1_graph_test
+
+import stage1.kova_hir_model
+import stage1.kova_hir_pool
+import stage1.kova_hir_proof_index
+import stage1.kova_hir_region_effect
+import stage1.kova_syntax_arena.{AstSpan}
+import stage1.storage.vec.{DomainVec}
+import stage1.verify.termination.{hir_fn_is_recursive, hir_fn_can_reach}
+
+fn span() -> AstSpan { return AstSpan { file_id: 0, tok_start: 0, tok_end: 1, line: 1, col: 1 } }
+
+fn add_fn(hir: TypedHir, id: u32, name: String) {
+    let name_sym = hir.pool.intern_sym(name)
+    let link_sym = name_sym
+    let f = HirFunc {
+        is_header: false,
+        def_id: id,
+        name_sym: name_sym,
+        link_sym: link_sym,
+        export_sym: HIR_NONE,
+        owner_type_id: HIR_NONE,
+        impl_id: HIR_NONE,
+        is_pub: true,
+        is_imported: false,
+        is_method: false,
+        is_extern: false,
+        is_const_fn: false,
+        is_comptime: false,
+        is_generic: false,
+        is_poly_witness: false,
+        type_param_start: 0,
+        type_param_len: 0,
+        param_start: 0,
+        param_len: 0,
+        ret_type: HIR_TID_I64,
+        cbpir_flags: 0,
+        effect_flags: 0,
+        effects_of_param_mask: 0,
+        body_id: id,
+        span: AstSpan { file_id: 0, tok_start: 0, tok_end: 1, line: 1, col: 1 },
+    }
+    hir.funcs.push(f)
+}
+
+fn edge(h: TypedHir, a: u32, b: u32) {
+    h.call_edges.push(HirCallEdge { caller_fn_id: a, callee_fn_id: b, span: span() })
+}
+
+@test("100000 vertices and 300000 edges share one iterative SCC pass")
+fn stress() {
+    let h = TypedHir.new("pkg")
+    let n: i64 = 100000
+    h.funcs.reserve(n)
+    h.call_edges.reserve(3 * n)
+    for i in 0..n {
+        let id = hir_u32(i)
+        add_fn(h, id, "stress")
+        for j in 1..4 { edge(h, id, hir_u32((i + j) % n)) }
+    }
+    let g = module_call_graph(h)
+    assert(g.targets.len() == 3 * n && g.components.recursive.len() == 1)
+    assert(g.components.passes == 1 && g.components.members.len() == n)
+    for i in 0..n { assert(hir_fn_can_reach(h, hir_u32(i), 0)) }
+    assert(h.proof_graph.len() == 1)
+    assert(module_call_graph(h).components.passes == 1)
+}
+
+@test("body and typed edges merge, ownership is per function, DAG runs bottom up")
+fn module_index() {
+    let h = TypedHir.new("pkg")
+    let arg = h.alloc_expr(HIR_EXPR_CALL, 0, HIR_TID_I64, span(), 1, 0, 0, 0)
+    for i in 0..3 {
+        let id = hir_u32(i)
+        add_fn(h, id, hir_fmt_i64(i))
+        h.blocks.push(HirBlock { block_id: id, stmt_start: 0, stmt_len: 0,
+            tail_expr: if i < 2 { arg } else { HIR_NONE }, scope_depth: 1, span: span() })
+        h.bodies.push(HirBody { body_id: id, sdk_origin: 0, fn_id: id, root_block: id, local_start: 0, local_len: 0,
+            drop_start: 0, drop_len: 0, cfg_block_count: 0, has_defer: false, has_errdefer: false, may_suspend: false,
+            is_poly_witness: false, allow_arena_growth: false, allow_unbounded_arena: false })
+    }
+    edge(h, 0, 1)
+    edge(h, 1, 2)
+    edge(h, 2, 1)
+    let target = ProofTarget { triple: "arm64", pointer_bytes: 8, pointer_bits: 64, pointer_align: 8,
+        byte_order: "little", data_layout_digest: "layout", arithmetic_semantics: "checked",
+        assertion_profile: "full", abi_digest: "abi" }
+    let index = build_module_proof_index(h, DomainVec[HirContract].new(), target) catch err { println(err); assert(false); return }
+    assert(index.expr_owner.index_get(0) == HIR_NONE)
+    assert(index.functions.index_get(0).expressions.len() == 1 && index.functions.index_get(1).expressions.len() == 1)
+    assert(index.functions.index_get(0).callees.len() == 1)
+    assert(index.components.len() == 2 && index.components.index_get(0).incoming.len() == 1)
+    assert(same_recursive_component(index, 1, 2) && !same_recursive_component(index, 0, 1))
+    assert(hir_fn_is_recursive(h, 1) && !hir_fn_is_recursive(h, 0))
+    assert(hir_fn_can_reach(h, 0, 2) && !hir_fn_can_reach(h, 2, 0))
+}
+
+@test("rewritten calls supersede typed generic edges")
+fn rewritten_target() {
+    let h = TypedHir.new("pkg")
+    add_fn(h, 0, "caller")
+    add_fn(h, 1, "template")
+    add_fn(h, 2, "concrete")
+    let mut generic = h.funcs.index_get(1)
+    generic.is_generic = true
+    let _ = h.funcs.set(1, generic)
+    let _ = h.concrete_instances.insert(2, HirConcreteInstance { origin_fn: 1, concrete_fn: 2,
+        type_arg_start: 0, type_arg_len: 0, effect_mask: 0, has_effect_specialization: false,
+        implementation_id: "", complete: true })
+    let call = h.alloc_expr(HIR_EXPR_CALL, 0, HIR_TID_I64, span(), 2, 0, 0, 0)
+    h.blocks.push(HirBlock { block_id: 0, stmt_start: 0, stmt_len: 0, tail_expr: call, scope_depth: 0, span: span() })
+    h.bodies.push(HirBody { body_id: 0, sdk_origin: 0, fn_id: 0, root_block: 0, local_start: 0, local_len: 0,
+        drop_start: 0, drop_len: 0, cfg_block_count: 0, has_defer: false, has_errdefer: false, may_suspend: false,
+        is_poly_witness: false, allow_arena_growth: false, allow_unbounded_arena: false })
+    edge(h, 0, 1)
+    edge(h, 0, 2)
+    let g = module_call_graph(h)
+    assert(g.targets.len() == 1 && g.targets.index_get(0) == 2)
+}
+
+@test("standalone loops require resolved callees and final digests include abort effects")
+fn loop_effects() {
+    let h = TypedHir.new("pkg")
+    add_fn(h, 0, "caller")
+    add_fn(h, 1, "callee")
+    let call = h.alloc_expr(HIR_EXPR_CALL, 0, HIR_TID_I64, span(), 1, 0, 0, 0)
+    let panic_call = h.alloc_expr(HIR_EXPR_CALL, HIR_EFLAG_BUILTIN, HIR_TID_I64, span(),
+        HIR_NONE, 0, 0, h.pool.intern_sym("panic"))
+    let cond = h.alloc_expr(HIR_EXPR_BOOL, 0, HIR_TID_BOOL, span(), 1, 0, 0, 0)
+    let loop_id = h.alloc_stmt(HIR_STMT_WHILE, 0, HIR_TID_I64, span(), cond, 2, 0, 0)
+    h.extra_u32.push(loop_id)
+    for i in 0..2 {
+        let id = hir_u32(i)
+        h.blocks.push(HirBlock { block_id: id, stmt_start: 0, stmt_len: 1 - id,
+            tail_expr: if i == 0 { HIR_NONE } else { panic_call }, scope_depth: 0, span: span() })
+        h.bodies.push(HirBody { body_id: id, sdk_origin: 0, fn_id: id, root_block: id, local_start: 0, local_len: 0,
+            drop_start: 0, drop_len: 0, cfg_block_count: 0, has_defer: false, has_errdefer: false, may_suspend: false,
+            is_poly_witness: false, allow_arena_growth: false, allow_unbounded_arena: false })
+    }
+    h.blocks.push(HirBlock { block_id: 2, stmt_start: 0, stmt_len: 0, tail_expr: call, scope_depth: 1, span: span() })
+    let summaries = DomainVec[WriteSetSummary].new()
+    assert(!summarize_loop_effects(h, 0, loop_id, summaries).complete)
+    let target = ProofTarget { triple: "arm64", pointer_bytes: 8, pointer_bits: 64, pointer_align: 8,
+        byte_order: "little", data_layout_digest: "layout", arithmetic_semantics: "checked",
+        assertion_profile: "full", abi_digest: "abi" }
+    let index = build_module_proof_index(h, DomainVec[HirContract].new(), target) catch { assert(false); return }
+    for i in 0..2 { summaries.push(index.functions.index_get(i).effects) }
+    let resolved = summarize_loop_effects(h, 0, loop_id, summaries)
+    assert(resolved.complete && resolved.may_abort)
+    assert(summaries.index_get(0).may_abort && summaries.index_get(0).digest == resolved.digest)
+}

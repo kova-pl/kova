@@ -1,0 +1,127 @@
+//! A proof under @requires is conditional. Bind the entry guarantee to the
+//! operation plan independently of premise satisfiability.
+package stage1.verify.entry_authority
+
+import stage1.kova_hir_model
+import stage1.kova_hir_pool.{hir_i64, HIR_NONE}
+import stage1.kova_hir_proof_index.{ModuleProofIndex}
+import stage1.storage.map.{DomainSet}
+import stage1.storage.vec.{DomainVec}
+import stage1.verify.proof_api.{EntryAuthorityKind, key_field}
+import stage1.verify.proof_session.{ProofSession}
+import stage1.verify.hir_to_smt.{hir_build_fn_vcs_with_target}
+import std.crypto.{blake3_hex}
+
+pub struct EntryPlan {
+    pub kind: EntryAuthorityKind,
+    pub digest: String,
+    pub callers: DomainVec[i64],
+}
+
+fn executable_predicate(hir: TypedHir, id: u32, depth: i64) -> bool {
+    if depth > 64 { return false }
+    let e = hir.exprs.get(hir_i64(id)) ?? { return false }
+    if e.kind == HIR_EXPR_INT || e.kind == HIR_EXPR_BOOL { return true }
+    if e.kind == HIR_EXPR_LOCAL {
+        let local = hir.locals.get(hir_i64(e.data0)) ?? { return false }
+        return local.is_param && !local.is_mut
+    }
+    if e.kind == HIR_EXPR_UNARY { return executable_predicate(hir, e.data1, depth + 1) }
+    return e.kind == HIR_EXPR_BINARY && executable_predicate(hir, e.data1, depth + 1) &&
+        executable_predicate(hir, e.data2, depth + 1)
+}
+
+// A private symbol can still escape the call graph. Reject address-taking,
+// unresolved dispatch, exports and ungrounded cycles. A monomorphization is
+// eligible only at its own private link symbol, never at the template.
+fn closed_entry(hir: TypedHir, fid: u32) -> bool {
+    let f = hir.funcs.index_get(hir_i64(fid))
+    if f.is_pub || f.is_extern || f.is_imported || f.is_method || f.export_sym != HIR_NONE ||
+       f.link_sym == HIR_NONE || hir.pool.sym_text(f.name_sym) == "main" { return false }
+    for e in hir.exprs {
+        if e.kind == HIR_EXPR_FN_REF && e.data0 == fid { return false }
+        if e.kind == HIR_EXPR_INDIRECT_CALL { return false }
+    }
+    return true
+}
+
+// Collect the exact incoming edges before asking FV-S4 for their proofs.
+// The result is only a request until all of those components have passed
+// certificate acceptance. No caller can supply an edge or a verdict.
+pub fn entry_plan(hir: TypedHir, contracts: DomainVec[HirContract], index: ModuleProofIndex,
+                  fid: u32, session: ProofSession, guarded: bool) -> Option[EntryPlan] {
+    let root = index.functions.index_get(hir_i64(fid))
+    if root.invariant_dependencies.len() > 0 { return None }
+    let mut digest = blake3_hex("entry/v1" + root.instance.concrete_fn_id + session.policy)
+    let callers = DomainVec[i64].new()
+    let pending = DomainVec[u32].new()
+    defer pending.drop()
+    pending.push(fid)
+    let seen = DomainSet[i64].create()
+    defer seen.drop()
+    let mut pos: i64 = 0
+    while pos < pending.len() {
+        let id = pending.index_get(pos)
+        pos += 1
+        if !seen.insert(hir_i64(id)) { continue }
+        let row = index.functions.index_get(hir_i64(id))
+        if !row.complete || row.invariant_dependencies.len() > 0 { return None }
+        let mut clauses: i64 = 0
+        let mut executable = guarded
+        for c in contracts {
+            if c.owner_id != id { continue }
+            if c.kind == HIR_CONTRACT_TRUSTED_PREMISE { return None }
+            if c.kind != HIR_CONTRACT_REQUIRES { continue }
+            clauses += 1
+            digest = blake3_hex(digest + key_field(c.source_text))
+            executable = executable && executable_predicate(hir, c.expr_id, 0)
+        }
+        if clauses == 0 { continue }
+        if executable && id == fid {
+            return Some(EntryPlan { kind: EntryAuthorityKind.RuntimeGuard,
+                digest: blake3_hex("guard/" + digest), callers: callers })
+        }
+        if !closed_entry(hir, id) || row.recursive || row.callers.len() == 0 { return None }
+        let name = hir.pool.sym_text(hir.funcs.index_get(hir_i64(id)).name_sym)
+        for parent in row.callers {
+            let caller = index.functions.index_get(hir_i64(parent))
+            if !caller.complete || caller.recursive { return None }
+            let bundle = hir_build_fn_vcs_with_target(hir, contracts, parent, caller.instance.module_id,
+                session.unroll, session.rlimit, index.target.pointer_bits)
+            defer bundle.destroy()
+            if bundle.unsupported_reason != "" || bundle.proof_mode != "exact" ||
+               bundle.trusted_premises.len() > 0 || bundle.uses_builtin_assume || bundle.used_axioms.len() > 0 { return None }
+            let mut edges: i64 = 0
+            for eid in caller.expressions {
+                let e = hir.exprs.index_get(hir_i64(eid))
+                if e.kind != HIR_EXPR_CALL || e.data0 != id || (e.flags & HIR_EFLAG_BUILTIN) != 0 { continue }
+                edges += 1
+                let mut count: i64 = 0
+                for goal in bundle.goals {
+                    if goal.goal_name != "call_requires_" + name { continue }
+                    let origin = goal.origin ?? { return None }
+                    if origin.owner_fn_id != parent || origin.expr_id != eid { continue }
+                    count += 1
+                    digest = blake3_hex(digest + caller.instance.concrete_fn_id + caller.body_digest +
+                        key_field(origin.operation_id) + key_field(origin.path_digest) + blake3_hex(goal.semantic_smt))
+                }
+                if count != clauses { return None }
+            }
+            if edges == 0 { return None }
+            callers.push(hir_i64(caller.scc_id))
+            pending.push(parent)
+        }
+    }
+    if callers.len() == 0 {
+        return Some(EntryPlan { kind: EntryAuthorityKind.Unconditional, digest: digest, callers: callers })
+    }
+    if let Some(instance) = hir.concrete_instances.get(hir_i64(fid)) {
+        let template = hir.funcs.get(hir_i64(instance.origin_fn)) ?? { return None }
+        let f = hir.funcs.index_get(hir_i64(fid))
+        if !instance.complete || f.link_sym == template.link_sym { return None }
+        return Some(EntryPlan { kind: EntryAuthorityKind.InternalSpecialization,
+            digest: blake3_hex("private/" + digest + key_field(hir.pool.sym_text(f.link_sym))), callers: callers })
+    }
+    return Some(EntryPlan { kind: EntryAuthorityKind.AllCallersDischarged,
+        digest: blake3_hex("callers/" + digest), callers: callers })
+}

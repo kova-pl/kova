@@ -1873,7 +1873,8 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
                         nty = mono_subst_type(hir, mctx, cf.ret_type)
                         nty_overridden = true
                     }
-                    if !(cf.is_generic && !cf.is_extern && cf.type_param_len > 0 && impl_targs == HIR_NONE) {
+                    // Queued impls get their edge when the concrete target is installed.
+                    if impl_targs == HIR_NONE && !(cf.is_generic && !cf.is_extern && cf.type_param_len > 0) {
                         hir.call_edges.push(HirCallEdge {
                             caller_fn_id: mctx.spec_fn_id,
                             callee_fn_id: concrete_fid,
@@ -1944,7 +1945,8 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
                         nty = mono_subst_type(hir, mctx, cf.ret_type)
                         nty_overridden = true
                     }
-                    if !(cf.is_generic && !cf.is_extern && cf.type_param_len > 0 && impl_targs == HIR_NONE) {
+                    // Queued impls get their edge when the concrete target is installed.
+                    if impl_targs == HIR_NONE && !(cf.is_generic && !cf.is_extern && cf.type_param_len > 0) {
                         hir.call_edges.push(HirCallEdge {
                             caller_fn_id: mctx.spec_fn_id,
                             callee_fn_id: concrete_fid,
@@ -2931,7 +2933,7 @@ fn hir_mono_with_checker_from(hir: TypedHir, upstream_hirs: DomainVec[TypedHir],
                 link_sym: hir.pool.intern_sym(spec_link),
                 export_sym: HIR_NONE,
                 owner_type_id: spec_owner,
-                impl_id: HIR_NONE,
+                impl_id: orig_f.impl_id,
                 is_pub: false,
                 is_imported: upstream,
                 is_method: spec_owner != HIR_NONE,
@@ -2953,6 +2955,14 @@ fn hir_mono_with_checker_from(hir: TypedHir, upstream_hirs: DomainVec[TypedHir],
             })
             let origin_fid = hir.mono_origin_fn.get(hir_i64(gen_fid)) ?? gen_fid
             let _ = hir.mono_origin_fn.insert(hir_i64(spec_fid), origin_fid)
+            let arg_base = hir_u32(hir.concrete_instance_args.len())
+            for ai in 0..targs.len() { hir.concrete_instance_args.push(targs.index_get(ai)) }
+            let _ = hir.concrete_instances.insert(hir_i64(spec_fid), HirConcreteInstance {
+                origin_fn: origin_fid, concrete_fn: spec_fid,
+                type_arg_start: arg_base, type_arg_len: hir_u32(targs.len()),
+                effect_mask: eff_susp_mask, has_effect_specialization: has_eff,
+                implementation_id: "", complete: true,
+            })
 
             if !upstream {
                 let orig_body = hir.bodies.index_get(hir_i64(orig_f.body_id))
@@ -3159,6 +3169,7 @@ fn hir_mono_with_checker_from(hir: TypedHir, upstream_hirs: DomainVec[TypedHir],
             }
             let mut es = hir.exprs
             es.index_set(hir_i64(call_eid), ce)
+            hir.proof_graph.clear()
             if caller_fid != HIR_NONE {
                 hir.call_edges.push(HirCallEdge {
                     caller_fn_id: caller_fid,

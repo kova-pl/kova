@@ -27,9 +27,9 @@ import stage1.verify.manager_provider.{MANAGER_SEMANTICS, ManagerEvidence, resol
 import stage1.verify.proof_encap.{ContextDigest, PROOF_ENCAP_DOMAIN}
 import stage1.verify_cache.{read_proved, publish_proved}
 import stage1.verify.repro.{collection_queries, decode_arguments, ReproSite, repro_site, replay_source, ReproResult}
-import stage1.verify.proof_api.{VerifiedFactTable}
-import stage1.verify.evidence_fallback.{verify_is_rule_revoked}
-import stage1.verify.proof_session.{publish_facts, ProofSession, proof_annotations, proof_frame, proof_key, verify_function, save_function, open_session_pool, close_session_pool, verify_vc_pooled}
+import stage1.verify.proof_api.{VerifiedFactTable, ProofKind, VerificationCoverage, DimensionVerdict}
+import stage1.verify.proof_admission.{ProofSnapshot}
+import stage1.verify.proof_session.{ProofExecution, ProofSession, proof_annotations, proof_frame, proof_key, verify_function, save_function, open_session_pool, close_session_pool, verify_vc_pooled}
 import stage1.verify.semantic_closure.{SemanticGraph, proof_dependencies, semantic_field}
 import stage1.kova_syntax_arena.{SyntaxTokenStream}
 import stage1.verify.semantic_hir.{theory_diagnostic, proof_expression, proof_symbol}
@@ -37,16 +37,17 @@ import stage1.verify.semantic_hir.{theory_diagnostic, proof_expression, proof_sy
 import runtime_abi.{host_path_join}
 import stage1.kova_hir_model.{HIR_EFF_GHOST, HirContract, HirFunc, TypedHir}
 import stage1.kova_hir_pool.{HIR_NONE, hir_i64}
-import stage1.storage.map.{DomainMap}
+import stage1.storage.map.{DomainMap, DomainSet}
 import stage1.storage.vec.{DomainVec}
 import stage1.verify.hir_to_smt.{
     BuiltinAssumeRecord, DebugGuardRecord, FnParamSpec, FnVerifyBundle,
     TrustedPremiseRecord, UsedAxiomRecord, VERIFY_AXIOM_KERNEL_VERSION,
     VerifyVcGoal,
-    hir_fn_has_contracts,
+    reduce_coverage, hir_fn_has_contracts, hir_fn_fingerprint,
 }
 import stage1.verify.smt_emit.{smt_sanitize_ident}
 import stage1.verify.verify_receipt.{
+    dimension_name, coverage_json, coverage_binding, write_solver_telemetry,
     projected_fact_digest, FrameworkEvidence, empty_framework_evidence, write_framework_fields, framework_digest, format_framework_text,
     ParsedVerifyReceipt, VERIFY_RECEIPT_SCHEMA, VERIFY_VERIFIER_VERSION,
     VerifyIdentity, VerifyInvalidation, VerifyLiveCounts,
@@ -57,6 +58,8 @@ import stage1.verify.verify_receipt.{
     verify_fmt_tcb_axiom_line, verify_fmt_tcb_tep_line,
     verify_parse_receipt_json, verify_parse_receipt_json_for_check, verify_write_shared_receipt_fields,
 }
+import stage1.verify.z3_scheduler.{SolverTelemetry, solver_telemetry, budget_for, scheduler_config, script_class}
+import stage1.verify.z3_pool.{z3_smt2_classify}
 import stage1.verify.z3_runner.{
     CounterexampleBinding,
     VERIFY_STATUS_EMITTED, VERIFY_STATUS_FAILED, VERIFY_STATUS_MISSING_SOLVER,
@@ -151,6 +154,7 @@ pub fn verify_exit_code_for_verdict(v: i64) -> i64 {
 }
 
 pub struct VerifyOptions {
+    pub all_concrete: bool = false,
     pub emit_repro_dir: String = "",
     pub target_triple: String = "",
     pub revoked_rules: DomainVec[String],
@@ -228,6 +232,7 @@ impl TargetReplayReport {
 }
 
 pub struct VerifyTargetReport {
+    pub coverage: VerificationCoverage,
     pub fn_name: String,
     pub ret_type: String,
     pub file: String,
@@ -293,6 +298,7 @@ impl PcoFnFactsReport {
 }
 
 pub struct VerifyGoalReport {
+    pub operation_id: String = "",
     pub vc_key: String = "",
     pub repro_site: ReproSite = ReproSite {},
     pub replay_source: String = "",
@@ -332,6 +338,13 @@ impl VerifyGoalReport {
 }
 
 pub struct VerifyReport {
+    pub telemetry: SolverTelemetry,
+    pub solver_ms: i64 = 0,
+    pub model_ms: i64 = 0,
+    pub shrink_ms: i64 = 0,
+    pub cached_goals: i64 = 0,
+    pub admission_solved: i64 = 0,
+    pub admission_reused: i64 = 0,
     pub cache_root: String = "",
     pub compiler_digest: String = "",
     pub solver_digest: String = "",
@@ -400,6 +413,7 @@ pub struct VerifyReport {
 impl VerifyReport {
     pub fn new() -> VerifyReport {
         return VerifyReport {
+            telemetry: solver_telemetry(),
             framework: empty_framework_evidence(),
             exit_code: VERIFY_EXIT_OK,
             solver_resolved: "",
@@ -621,13 +635,21 @@ pub fn verify_selected(hir: TypedHir, f: HirFunc, contracts: DomainVec[HirContra
     if opts.fn_filter != "" { return verify_fn_matches_exact_filter(hir, f.def_id, name, opts.fn_filter) }
     return (f.effect_flags & HIR_EFF_GHOST) == 0 &&
         (opts.pattern_filter == "" || verify_pattern_matches(opts.pattern_filter, name)) &&
-        hir_fn_has_contracts(contracts, f.def_id, hir, loop_owners)
+        (opts.all_concrete || hir_fn_has_contracts(contracts, f.def_id, hir, loop_owners))
+}
+
+fn goal_dimension(status: i64) -> DimensionVerdict {
+    if status == VERIFY_STATUS_PROVED { return DimensionVerdict.Proved }
+    if status == VERIFY_STATUS_FAILED { return DimensionVerdict.Failed }
+    if status == VERIFY_STATUS_TIMEOUT { return DimensionVerdict.Timeout }
+    if status == VERIFY_STATUS_UNKNOWN { return DimensionVerdict.Unknown }
+    return DimensionVerdict.Error
 }
 
 pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                       loop_owners: DomainMap[i64, u32], graph: SemanticGraph,
                       file_paths: DomainVec[String], streams: DomainVec[SyntaxTokenStream], opts: VerifyOptions,
-                      mut facts: VerifiedFactTable, source: String, target: String, external: String,
+                      execution: Option[ProofExecution], source: String, target: String, external: String,
                       file_digest: fn(String) -> String,
                       write_file: fn(String, String) -> Result[void, String],
                       mut report: VerifyReport) -> VerifyReport {
@@ -684,7 +706,8 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
         semantic_field(VERIFY_AXIOM_KERNEL_VERSION) + sha256_hex(report.axioms_source) +
         f"{unroll}/{opts.rlimit}/" + external)
     let mut session = ProofSession { root: report.cache_root, solver: report.solver_resolved,
-        policy: policy, target: target, timeout_ms: timeout_ms, unroll: unroll, rlimit: opts.rlimit }
+        policy: policy, target: target, timeout_ms: timeout_ms, unroll: unroll, rlimit: opts.rlimit,
+        execution: execution }
     let manager_context = ContextDigest { toolchain_version: VERIFY_VERIFIER_VERSION + report.compiler_digest,
         proof_format: PROOF_ENCAP_DOMAIN, target_triple: target, semantics_version: MANAGER_SEMANTICS,
         solver_id: report.solver_digest + report.solver_version }
@@ -705,12 +728,14 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
     }
 
     let components = DomainMap[String, String].new()
+    let mut facts = VerifiedFactTable.new()
     let mut fi: i64 = 0
     while fi < hir.funcs.len() {
         let f = hir.funcs.index_get(fi)
         let fid = f.def_id
         fi += 1
         if !verify_selected(hir, f, contracts, loop_owners, opts) { continue }
+        if let Some(run) = execution { run.select(fid) }
         let fname = hir.pool.sym_text(f.name_sym)
         let fpath = verify_file_for_id(file_paths, f.span.file_id)
         let generic = f.is_generic && f.type_param_len > 0
@@ -775,6 +800,8 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
             }
         }
         let bundle = proof.bundle
+        let statuses = DomainVec[DimensionVerdict].new()
+        defer statuses.drop()
         let restored = proof.is_restored()
         if restored { report.function_hits += 1 }
         report.target_fn_fingerprints.push(semantic_field(symbol))
@@ -940,6 +967,7 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                 replay: TargetReplayReport.not_run(),
             })
             report.targets.push(VerifyTargetReport {
+                coverage: reduce_coverage(bundle, statuses),
                 fn_name: fname,
                 ret_type: bundle.ret_type_name,
                 file: fpath,
@@ -1052,6 +1080,25 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
             let st_code = if contradictory { VERIFY_STATUS_FAILED }
                 else if premise && zres.status == VERIFY_STATUS_FAILED { VERIFY_STATUS_PROVED }
                 else { zres.status }
+            statuses.push(goal_dimension(st_code))
+            if restored || vc_hit { report.cached_goals += 1 }
+            else if zres.raw_verdict == "rejected" { report.telemetry.rejected += 1 }
+            else {
+                let (mode, _) = z3_smt2_classify(g.smt2)
+                let budget = budget_for(scheduler_config(pool.max_workers), script_class(g.smt2))
+                report.telemetry.launched += 1
+                report.telemetry.completed += 1
+                report.telemetry.max_running = 1
+                if budget.memory_mib > report.telemetry.peak_reserved_mib { report.telemetry.peak_reserved_mib = budget.memory_mib }
+                if mode != "pool" { report.telemetry.fallback += 1 }
+                if st_code == VERIFY_STATUS_TIMEOUT { report.telemetry.timed_out += 1 }
+                if st_code == VERIFY_STATUS_SOLVER_ERROR { report.telemetry.poisoned += 1 }
+                report.solver_ms += zres.elapsed_ms
+                if let Some(w) = zres.witness {
+                    report.model_ms += w.extraction_ms
+                    report.shrink_ms += w.shrink_ms
+                }
+            }
             let raw_v = zres.raw_verdict
             let raw_out = zres.raw_output
             let el_ms = zres.elapsed_ms
@@ -1101,6 +1148,7 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
             } else { ReproSite {} }
             report.results.push(VerifyGoalReport {
                 repro: ReproResult {},
+                operation_id: if let Some(origin) = g.origin { origin.operation_id } else { "" },
                 vc_key: outcome.vc_key.format(), repro_site: site,
                 // The entry snapshot belongs to file zero. A later read could
                 // replay a different revision from the one the solver saw.
@@ -1175,7 +1223,24 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
         } else {
             "unproved"
         }
+        // Legacy report records omit origins. Regenerate the inventory before
+        // projecting cached results, without granting authority to the cache.
+        let coverage = if restored && execution.is_none() {
+            let current = verify_function(session, key, hir, f, contracts, fpath, streams, false)
+            defer current.destroy()
+            let mut matches = current.bundle.goals.len() == bundle.goals.len()
+            if matches {
+                for j in 0..bundle.goals.len() {
+                    let a = bundle.goals.index_get(j)
+                    let b = current.bundle.goals.index_get(j)
+                    if a.kind != b.kind || a.semantic_smt != b.semantic_smt || a.goal_name != b.goal_name { matches = false }
+                }
+            }
+            if !matches { statuses.clear() }
+            reduce_coverage(current.bundle, statuses)
+        } else { reduce_coverage(bundle, statuses) }
         report.targets.push(VerifyTargetReport {
+            coverage: coverage,
             fn_name: fname,
             ret_type: bundle.ret_type_name,
             file: fpath,
@@ -1198,12 +1263,12 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
             trusted_entry_points: target_teps,
         })
 
-        if accepted { save_function(session, proof) }
+        if accepted { save_function(session, proof, f) }
         let fn_pco_facts = DomainVec[PcoFactItem].new()
         // Keep the legacy function fingerprint for inlined/synthetic goals.
         // Only a uniquely resolved operation below can populate its facts.
         let mut has_safety_candidate = false
-        if accepted && proof.complete() &&
+        if accepted && proof.complete() && (managers.dependency != "" || session.execution.is_none()) &&
            (managers.dependency == "" || managers.permission == Permission.Optimize) {
             for i in 0..bundle.goals.len() {
                 let goal = bundle.goals.index_get(i)
@@ -1233,12 +1298,56 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                 facts: fn_pco_facts,
             })
         } else {
+            fn_pco_facts.drop()
         }
         proof.destroy()
     }
 
     let v = verify_compute_verdict(report)
     report.exit_code = verify_exit_code_for_verdict(v)
+    return report
+}
+
+// Project only accepted operations from the invocation's proof batch.
+pub fn verify_project_admission(hir: TypedHir, contracts: DomainVec[HirContract], files: DomainVec[String],
+                                snapshot: ProofSnapshot, mut facts: VerifiedFactTable,
+                                mut report: VerifyReport) -> VerifyReport {
+    report.admission_solved += snapshot.solved
+    report.admission_reused += snapshot.reused
+    let groups = DomainMap[i64, i64].new()
+    defer groups.drop()
+    let projected = DomainMap[String, String].new()
+    defer projected.drop()
+    for i in 0..snapshot.len() {
+        let row = snapshot.diagnostic(i)
+        let item = row.evidence.fact
+        let fid = hir_i64(row.evidence.function_id)
+        let f = hir.funcs.index_get(fid)
+        let path = verify_file_for_id(files, f.span.file_id)
+        if !groups.contains(fid) {
+            let _ = groups.insert(fid, report.pco_functions.len())
+            report.pco_functions.push(PcoFnFactsReport { fn_name: hir.pool.sym_text(f.name_sym),
+                function_identity: item.function_key.format(), file: path,
+                fn_hir_fingerprint: hir_fn_fingerprint(hir, contracts, f.def_id),
+                proof_mode: if row.evidence.outcome.proof_kind == ProofKind.Exact { "exact" } else { "inductive" },
+                facts: DomainVec[PcoFactItem].new() })
+        }
+        report.pco_functions.index_get(groups.index_get(fid)).facts.push(PcoFactItem {
+            site_key: item.site_key.format(), vc_key: item.proof_vc_key.format(),
+            bit_width: item.bit_width, signedness: item.signedness, target_id: item.target_id,
+            fact_kind: row.predicate, vc_goal: row.goal, file: path, line: row.line, col: row.col,
+            expr_fingerprint: row.fingerprint })
+        let _ = projected.insert(semantic_field(item.site_key.operation_id) + semantic_field(row.goal),
+            item.proof_vc_key.format())
+        let _ = facts.insert(move item)
+    }
+    for i in 0..report.results.len() {
+        let mut result = report.results.index_get(i)
+        if result.operation_id == "" { continue }
+        let vc = projected.get(semantic_field(result.operation_id) + semantic_field(result.goal_name)) ?? { continue }
+        result.vc_key = vc
+        let _ = report.results.set(i, result)
+    }
     return report
 }
 
@@ -1385,7 +1494,16 @@ pub fn verify_format_human(report: VerifyReport) -> String {
     let mut count: i64 = 0
     for group in report.pco_functions { count += group.facts.len() }
     let facts = if count == 0 { "" } else { f"Verified safety facts: {count}\n" }
-    return verify_solver_text(report) + facts + format_framework_text(report.framework)
+    let mut details = ""
+    for t in report.targets {
+        let c = t.coverage
+        details = details + "Coverage " + t.fn_name + " functional=" + dimension_name(c.functional.verdict) +
+            " safety=" + dimension_name(c.runtime_safety.verdict) + " termination=" + dimension_name(c.termination.verdict) +
+            " cleanup=" + dimension_name(c.cleanup_order.verdict) + " resources=" + dimension_name(c.resource_effects.verdict) +
+            " concurrency=" + dimension_name(c.concurrency.verdict) + "\n"
+    }
+    let telemetry = f"Solver launched={report.telemetry.launched} cached={report.cached_goals} admission_solved={report.admission_solved} admission_reused={report.admission_reused}\n"
+    return verify_solver_text(report) + facts + details + telemetry + format_framework_text(report.framework)
 }
 
 fn verify_solver_text(report: VerifyReport) -> String {
@@ -1692,6 +1810,7 @@ fn verify_write_tcb_and_evidence(mut jb: JsonBuilder, report: VerifyReport, fact
         ti += 1
         jb.begin_object()
         jb.field_str("function", t.fn_name)
+        jb.field_raw("coverage", coverage_json(t.coverage))
         jb.field_str("ret_type", t.ret_type)
         jb.field_str("file", t.file)
         jb.field_i64("line", t.line)
@@ -1749,6 +1868,8 @@ fn verify_write_tcb_and_evidence(mut jb: JsonBuilder, report: VerifyReport, fact
 }
 
 fn verify_write_summary_and_audits(mut jb: JsonBuilder, report: VerifyReport) -> void {
+    write_solver_telemetry(jb, report.telemetry, report.solver_ms, report.model_ms, report.shrink_ms,
+        report.cached_goals, report.admission_solved, report.admission_reused)
     jb.begin_field_object("summary")
     jb.field_i64("functions", report.functions_checked)
     jb.field_i64("goals_total", report.goals_total)
@@ -1917,7 +2038,7 @@ fn verify_compute_report_tcb_evidence_digest(report: VerifyReport, fact_digest: 
             t.verdict, t.raw_verdict, t.solver_version, t.goals_total, t.goals_proved,
             t.goals_failed, t.trusted_premise_count, t.builtin_assume_count,
             t.debug_guard_count, t.model_divergence, t_ax_syms, t.trusted_entry_points,
-        ))
+        ) + coverage_binding(coverage_json(t.coverage)))
     }
 
     let dg_lines = DomainVec[String].with_capacity(report.debug_guards.len())

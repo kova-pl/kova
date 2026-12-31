@@ -4,6 +4,9 @@ package stage1.pir.pco_plan
 
 import stage1.storage.map.{DomainMap}
 import stage1.verify.proof_api
+import stage1.kova_hir_proof_index.{ConcreteFnIdentity, ProofTarget}
+import stage1.storage.vec.{DomainVec}
+import std.crypto.{blake3_hex}
 import std.collections.{Vec}
 import std.crypto.{blake3_hex}
 import std.fmt.{fmt_i64}
@@ -19,9 +22,9 @@ pub struct PcoContext {
 // Until per-declaration dependency summaries are available use the complete
 // package source (including contracts, measures and borrow inputs). This loses
 // reuse on unrelated edits but cannot retain an old entry assumption.
-pub fn pco_function(ctx: PcoContext, pkg: String, link: String, fid: u32) -> FunctionKey {
+pub fn pco_function(ctx: PcoContext, pkg: String, link: String, _fid: u32) -> FunctionKey {
     return FunctionKey.new(ProofInputV1 {
-        package_identity: pkg, function_id: fmt_i64(builtin.to[i64](fid)), function_name: link,
+        package_identity: pkg, function_id: link, function_name: link,
         concrete_type_args: Vec[String].new(), body_digest: ctx.source_digest,
         contract_digest: ctx.source_digest, measure_digest: ctx.source_digest,
         dependency_digest: ctx.dependency_digest, frame_digest: ctx.source_digest,
@@ -272,4 +275,64 @@ pub fn shadow_sample(id: u32, incarnation: u64, occurrence: u64) -> bool {
     if occurrence == 0 { return true }
     let salt = builtin.to[u64](id) ^ incarnation ^ (incarnation >> 32)
     return ((occurrence ^ salt ^ (salt >> 10)) & 1023) == 0
+}
+
+pub enum EntryVariant {
+    Original,
+    Guarded,
+    DischargedInternal,
+}
+
+pub struct EntryVariantPlan {
+    pub hir_fn_id: u32,
+    pub variant: EntryVariant,
+    pub original_symbol: String,
+    pub variant_symbol: String,
+    pub argument_abi_digest: String,
+    pub assumptions_digest: String,
+    pub guard_digest: String,
+    pub allowed_call_sites: DomainVec[String],
+    pub authorized_operations: DomainVec[String],
+}
+
+pub fn pco_target_config(target: ProofTarget) -> String {
+    return blake3_hex(key_field(target.triple) + key_field(fmt_i64(builtin.to[i64](target.pointer_bytes))) +
+        key_field(fmt_i64(target.pointer_bits)) + key_field(fmt_i64(builtin.to[i64](target.pointer_align))) +
+        key_field(target.byte_order) + key_field(target.data_layout_digest) + key_field(target.arithmetic_semantics) +
+        key_field(target.assertion_profile) + key_field(target.abi_digest))
+}
+
+// Driver supplies the logical dependency, contract and measure digests.
+// Both lowering and proof production use the same V1 field ordering.
+pub fn pco_concrete_function(instance: ConcreteFnIdentity, target: ProofTarget, body: String,
+                             contract: String, measure: String, dependencies: String,
+                             frame: String) -> Result[FunctionKey, String] {
+    if !instance.complete || instance.concrete_fn_id == "" || target.triple == "" ||
+       (target.pointer_bytes != 4 && target.pointer_bytes != 8) ||
+       target.pointer_bits != builtin.to[i64](target.pointer_bytes) * 8 ||
+       target.pointer_align == 0 || target.byte_order == "" || target.data_layout_digest == "" ||
+       target.arithmetic_semantics == "" || target.assertion_profile == "" || target.abi_digest == "" ||
+       body == "" || contract == "" || measure == "" || dependencies == "" || frame == "" {
+        return Err("incomplete concrete proof input")
+    }
+    let mut args = Vec[String].new()
+    for i in 0..instance.concrete_type_args.len() { args.push(instance.concrete_type_args.index_get(i)) }
+    return Ok(FunctionKey.new(ProofInputV1 {
+        package_identity: instance.package_id, function_id: instance.concrete_fn_id,
+        function_name: instance.concrete_symbol, concrete_type_args: move args, body_digest: body,
+        contract_digest: contract, measure_digest: measure, dependency_digest: dependencies,
+        frame_digest: frame, target_id: target.triple, target_config: pco_target_config(target),
+    }))
+}
+
+pub fn pco_build_op_site_key(function_key: FunctionKey, op: OperationIdentity, predicate: Option[FactKind]) -> SiteKey {
+    return SiteKey { function_key: function_key, operation_id: op.operation_id, operation_kind: op.operation_kind,
+        fact_kind: predicate, operand_identity: op.operand_identity, type_identity: op.type_identity,
+        bit_width: op.bit_width, signedness: op.signedness, control_flow_context: op.control_flow_context }
+}
+
+pub fn pco_plan_digest(target_config: String, artifact_input: String, entry_authority: String,
+                       generation: i64, sorted_admitted: Vec[String]) -> String {
+    return blake3_hex(key_field("kova.pco.plan.v2") + key_field(target_config) + key_field(artifact_input) +
+        key_field(entry_authority) + key_field(fmt_i64(generation)) + key_list(sorted_admitted))
 }

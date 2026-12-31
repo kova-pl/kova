@@ -1,6 +1,7 @@
 //! Conservative PIR range facts for monotone induction variables and indexing.
 package stage1.pir.pir_range_bce
 
+import stage1.pir.range_certificate.{certified_range_mark}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.map.{DomainMap}
 import stage1.pir.cbpir_format.{
@@ -174,13 +175,6 @@ fn rb_limit_bound(pool: CbpirInternPool, pod: CbpirPod,
     return ok && value >= 0 && value <= 9223372036854775807 - step
 }
 
-fn rb_mark(pool: CbpirInternPool, index: i64, flag: u16) {
-    if index < 0 || index >= pool.insts.len() { return }
-    let mut inst_ref = pool.insts
-    let mut ins = inst_ref.index_get(index)
-    ins.flags = ins.flags | flag
-    let _ = inst_ref.set(index, ins)
-}
 
 fn rb_tag_stride(tag: u32) -> i64 {
     return if tag == CBPIR_XTAG_BINDING { 3 } else { 2 }
@@ -588,7 +582,7 @@ fn rb_mark_loop_access(pool: CbpirInternPool, pod: CbpirPod, index: DomainMap[u3
     if access.opcode == CBPIR_OP_SLICE_INDEX &&
        rb_same_local(pool, pod, index, rb_tag_value(pool, access.op0, 0), slice_id) &&
        rb_same_local(pool, pod, index, rb_tag_value(pool, access.op0, 2), iv_id) {
-        rb_mark(pool, at, CBPIR_FLAG_INBOUNDS)
+        certified_range_mark(pool, pod, at, CBPIR_FLAG_INBOUNDS)
     }
 }
 
@@ -633,7 +627,7 @@ fn rb_analyze_while(pool: CbpirInternPool, pod: CbpirPod,
         if guard_step < 0 || guard_step > 1024 { return }
         // For a positive offset, i + c is evaluated before the comparison.
         // The loop condition alone cannot prove that this addition is safe.
-        if guard_step == 0 { rb_mark(pool, ci, CBPIR_FLAG_NO_OVERFLOW) }
+        if guard_step == 0 { certified_range_mark(pool, pod, ci, CBPIR_FLAG_NO_OVERFLOW) }
     } else {
         rb_mark_loop_access(pool, pod, index, body, iv_id, iv_sym, slice_id)
     }
@@ -662,7 +656,7 @@ fn rb_analyze_while(pool: CbpirInternPool, pod: CbpirPod,
                 }
             }
             if index_ok {
-                rb_mark(pool, global_i, CBPIR_FLAG_INBOUNDS)
+                certified_range_mark(pool, pod, global_i, CBPIR_FLAG_INBOUNDS)
             }
         } else if body_ins.opcode == CBPIR_OP_UPDATE && body_ins.op2 == CBPIR_UPD_ADD {
             let target_tag = rb_tag(pool, body_ins.op0, 0)
@@ -671,13 +665,13 @@ fn rb_analyze_while(pool: CbpirInternPool, pod: CbpirPod,
                 let rhs_id = rb_tag_value(pool, body_ins.op0, 2)
                 let (ok, step) = rb_const(pool, pod, index, rhs_id)
                 if ok && step > 0 && step <= 1024 && (step == 1 || rb_limit_bound(pool, pod, index, limit_id, step)) {
-                    rb_mark(pool, global_i, CBPIR_FLAG_NO_OVERFLOW)
+                    certified_range_mark(pool, pod, global_i, CBPIR_FLAG_NO_OVERFLOW)
                 }
             }
         } else if body_ins.opcode == CBPIR_OP_ADD {
             let (ok, step) = rb_add_of(pool, pod, index, body_ins.result_id, iv_id)
             if ok && step > 0 && step <= 1024 && (step == 1 || rb_limit_bound(pool, pod, index, limit_id, step)) {
-                rb_mark(pool, global_i, CBPIR_FLAG_NO_OVERFLOW)
+                certified_range_mark(pool, pod, global_i, CBPIR_FLAG_NO_OVERFLOW)
             }
         }
         // The guard describes the old value, including for a subsequent tail.
