@@ -2,6 +2,7 @@ package fv053_operations_test
 
 import stage1.direct_aarch64.arm64_lower.{arm64_object_bytes}
 import stage1.direct_common.direct_types.{DirectLowerOptions, DirectTarget}
+import stage1.direct_backend.{direct_emit_recorded}
 import stage1.direct_common.direct_tv
 import stage1.pir.cbpir_format
 import stage1.pir.optimization_evidence.{EvidenceTrace}
@@ -16,7 +17,7 @@ import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 import stage1.pir.abi_consistency_gate.{AbiOptions, abi_consistency_gate}
 import std.text.{contains}
-import stage1.verify.proof_api.{TvCoverage}
+import stage1.verify.proof_api.{TvCoverage, DirectOperationReceipt}
 
 @test("native intervals bind width, arithmetic, flags, branch and full object")
 fn direct_bytes() {
@@ -416,4 +417,36 @@ fn chained_routes() {
         }
     }
     assert_eq(calls, 2)
+}
+
+@test("SysV and Win64 record repeated operations at distinct finalized PCs")
+fn x64_intervals() -> Result[void, String] {
+    let exports = PkgExports.new("")
+    defer exports.destroy()
+    let src = "package sample\npub fn twice(x: i64, y: i64) -> i64 { return (x - y) - y }"
+    let h = lower_source_to_hir(src, "sample.kova", 0, exports, HirTargetLayout.host_default())
+    defer h.destroy()
+    let fid = h.bodies.index_get(0).fn_id
+    let _ = h.attributes.insert(PCO_VIEW, "enabled")
+    for i in 0..h.exprs.len() {
+        if h.exprs.index_get(i).kind == HIR_EXPR_BINARY {
+            let _ = h.attributes.insert(pco_slot(fid, hir_u32(i), false), "sub")
+        }
+    }
+    let blob = hir_emit_cbpir(h, false)?
+    defer blob.drop()
+    for target in [DirectTarget.LinuxX86_64, DirectTarget.WindowsX86_64] {
+        let receipts = DomainVec[DirectOperationReceipt].new()
+        defer receipts.drop()
+        let obj = direct_emit_recorded(blob, DirectLowerOptions { target: target, source_name: "sample.kova",
+            emit_entry: false, export_only: false, shard_fns: None }, receipts) catch err {
+            return Err(err.message_for(target.error_prefix()))
+        }
+        defer obj.drop()
+        assert_eq(receipts.len(), 2)
+        for r in receipts { assert(r.validation == TvCoverage.Validated) }
+        assert(receipts.index_get(0).operation_id != receipts.index_get(1).operation_id)
+        assert(receipts.index_get(0).end_offset <= receipts.index_get(1).start_offset)
+    }
+    return Ok(void)
 }
