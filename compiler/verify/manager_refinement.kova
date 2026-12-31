@@ -1,0 +1,86 @@
+//! KOV-1825. This protocol grants no ambient storage authority.
+package stage1.verify.manager_refinement
+
+import stage1.kova_hir_model.{TypedHir, HirFunc, ManagerContract, HIR_EXPR_UNSAFE,
+    HIR_EFLAG_CALL_LOCAL_UNSAFE, HIR_EXPR_CALL, HIR_EXPR_METHOD_CALL, HIR_EXPR_GLOBAL}
+import stage1.kova_hir_pool.{HIR_NONE, hir_i64, HIR_TY_PTR, HIR_TY_PTR_MUT}
+import stage1.verify.proof_encap.{VerificationBounds}
+import stage1.verify.manager_tcb.{PremiseReceipt, reviewed}
+
+pub enum Permission { Denied, ContractOnly, Optimize }
+
+pub fn refinement_permission(mode: String, evidence: VerificationBounds, caller: VerificationBounds,
+                             required: VerificationBounds, audits: []PremiseReceipt) -> Permission {
+    if !evidence.is_valid() || !caller.is_valid() || !required.is_valid() ||
+       !evidence.covers(caller.join(required)) { return Permission.Denied }
+    if audits.len() > 0 {
+        for i in 0..audits.len() {
+            if !reviewed(audits[i]) { return Permission.Denied }
+        }
+        if mode != "exact" && mode != "inductive" { return Permission.Denied }
+        return Permission.ContractOnly
+    }
+    if mode == "bounded" && !evidence.unbounded { return Permission.ContractOnly }
+    if evidence.unbounded && (mode == "exact" || mode == "inductive") { return Permission.Optimize }
+    return Permission.Denied
+}
+
+pub struct ProviderChecklist {
+    pub established: bool,
+    pub owner: bool,
+    pub provenance: bool,
+    pub arithmetic: bool,
+    pub aliases: bool,
+    pub mutations: bool,
+    pub cleanup: bool,
+    pub drops: bool,
+    pub suspension: bool,
+    pub transfer: bool,
+    pub framing: bool,
+    pub exposure: bool,
+    pub dependencies: bool,
+    pub nonvacuous: bool,
+}
+
+impl ProviderChecklist {
+    pub fn complete(self) -> bool {
+        return self.established && self.owner && self.provenance && self.arithmetic &&
+            self.aliases && self.mutations && self.cleanup && self.drops && self.suspension &&
+            self.transfer && self.framing && self.exposure && self.dependencies && self.nonvacuous
+    }
+}
+
+// The safe state-machine subset inherits S1's frame, type, alias and exit
+// checks. Outside it require explicit refinement instead of treating an
+// unsupported primitive, destructor or suspend point as a no-op.
+pub fn unsafe_gap(hir: TypedHir, f: HirFunc, m: ManagerContract) -> String {
+    let mut private_body = false
+    let mut raw = false
+    for e in hir.exprs {
+        if e.span.file_id != f.span.file_id || e.span.tok_start < f.span.tok_start ||
+           e.span.tok_end > f.span.tok_end { continue }
+        if e.kind == HIR_EXPR_UNSAFE { private_body = true }
+        if (e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL) &&
+           (e.flags & HIR_EFLAG_CALL_LOCAL_UNSAFE) != 0 { private_body = true; raw = true }
+        if e.type_id != HIR_NONE {
+            let k = hir.pool.type_row(e.type_id).kind
+            if k == HIR_TY_PTR || k == HIR_TY_PTR_MUT { raw = true }
+        }
+        if e.kind == HIR_EXPR_GLOBAL { raw = true }
+    }
+    if !private_body { return "" }
+    let body = hir.bodies.index_get(hir_i64(f.body_id))
+    if raw { return "raw address provenance or mutation has no reviewed refinement" }
+    if body.may_suspend { return "unsafe authority may cross suspension" }
+    if body.drop_len != 0 || body.has_defer || body.has_errdefer { return "unsafe cleanup not discharged" }
+    if m.owner_param == HIR_NONE || m.kind == 2 { return "constructor needs fresh identity evidence" }
+    if hir_i64(m.owner_def) < hir.types.len() {
+        let td = hir.types.index_get(hir_i64(m.owner_def))
+        for i in 0..hir_i64(td.field_len) {
+            if !hir.fields.index_get(hir_i64(td.field_start) + i).is_pub {
+                return "private representation needs a public abstraction"
+            }
+        }
+    }
+    return ""
+}

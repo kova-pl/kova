@@ -6,13 +6,17 @@ import stage1.kova_hir_model
 import stage1.kova_hir_pool.{HIR_NONE, hir_i64}
 import stage1.storage.map.{DomainMap, DomainSet}
 import stage1.storage.vec.{DomainVec}
+import stage1.verify.hir_to_smt.{FnVerifyBundle}
+import stage1.verify.manager_refinement.{Permission, ProviderChecklist, refinement_permission, unsafe_gap}
+import stage1.verify.manager_tcb.{PremiseReceipt, approved_review, receipt_digest, reviewed, review_key}
+import stage1.verify.manager_transfer.{check_transfer_body}
 import stage1.verify.proof_encap
 import stage1.verify.proof_session.{FunctionProof, proof_frame}
 import stage1.verify.semantic_closure.{SemanticGraph}
-import stage1.verify.semantic_hir.{proof_symbol}
+import stage1.verify.semantic_hir.{proof_symbol, proof_expression}
 import std.collections.{Vec}
 import std.crypto.{sha256_hex}
-import std.text.{byte_slice, find_byte_offset}
+import std.text.{byte_slice, find_byte_offset, contains, ends_with}
 
 pub const MANAGER_SEMANTICS: String = "manager-boundary/v1"
 
@@ -145,6 +149,9 @@ struct Binding {
     claim: LogicalDependency,
     implementation: String,
     imports: DomainVec[LogicalDependency],
+    plan: String,
+    transfer_valid: bool,
+    unsafe_error: String,
 }
 
 pub struct ManagerProofEnvironment {
@@ -153,6 +160,8 @@ pub struct ManagerProofEnvironment {
     pub dependency: String,
     pub error: String,
     pub imports_provider: bool,
+    receipts: DomainVec[PremiseReceipt],
+    pub permission: Permission,
 }
 
 fn package_for(hir: TypedHir, f: HirFunc) -> String {
@@ -205,7 +214,8 @@ pub fn resolve_managers(hir: TypedHir, root: HirFunc, contracts: DomainVec[HirCo
                         verification: ContextDigest, policy: String) -> ManagerProofEnvironment {
     let requested = VerificationBounds.unrestricted()
     let mut env = ManagerProofEnvironment { graph: ResolvedPackageGraph.new(verification, requested),
-        bindings: DomainVec[Binding].new(), dependency: "", error: "", imports_provider: false }
+        bindings: DomainVec[Binding].new(), receipts: DomainVec[PremiseReceipt].new(),
+        permission: Permission.Denied, dependency: "", error: "", imports_provider: false }
     if hir.manager_contracts.is_empty() { return move env }
     let symbol = proof_symbol(hir, root)
     let scope = reachable(graph, symbol)
@@ -248,8 +258,10 @@ pub fn resolve_managers(hir: TypedHir, root: HirFunc, contracts: DomainVec[HirCo
                 plan, contract + specialization, "", policy, verification.target_triple)
             env.graph.resolve_package_impl(pkg, op, implementation)
             let claim = LogicalDependency { package_id: pkg, module_id: op, contract_digest: contract,
-                required_bounds: requested }
-            env.bindings.push(Binding { fid: f.def_id, claim: claim, implementation: implementation, imports: imports })
+                required_bounds: VerificationBounds.bounded(0, 0, 0, 0) }
+            env.bindings.push(Binding { fid: f.def_id, claim: claim, implementation: implementation,
+                imports: imports, plan: plan, transfer_valid: check_transfer_body(hir, f, m, contracts),
+                unsafe_error: unsafe_gap(hir, f, m) })
             env.dependency = sha256_hex(env.dependency + claim.digest() + implementation + plan)
             let _ = done.insert(op)
         }
@@ -266,17 +278,96 @@ pub struct ManagerEvidence {
     pub contract: String,
     pub implementation: String,
     pub evidence: String,
+    pub mode: String,
+    pub bounds: VerificationBounds,
+    pub optimize: bool,
+}
+
+// This runs before submitting any client script. Even an otherwise valid
+// provider audit cannot authorize inlining private assumptions in a caller.
+pub fn prepare_managers(mut env: ManagerProofEnvironment, hir: TypedHir, bundle: FnVerifyBundle,
+                        policy: String, receipts: DomainVec[PremiseReceipt]) -> String {
+    if env.dependency == "" { return "" }
+    if bundle.uses_builtin_assume { env.error = "E1825 builtin assumption in Manager proof" }
+    for b in env.bindings {
+        if !b.transfer_valid { env.error = "E1825 unresolved linear handoff" }
+        if b.unsafe_error != "" { env.error = "E1825 " + b.unsafe_error }
+    }
+    if bundle.trusted_premises.len() == 0 { return env.error }
+    let mut vcs = ""
+    for g in bundle.goals { vcs = sha256_hex(vcs + encode_field(g.goal_name) + sha256_hex(g.semantic_smt)) }
+    for tp in bundle.trusted_premises {
+        let mut pkg = hir.module.pkg_name
+        let mut implementation = env.dependency
+        let mut operation = tp.fn_name
+        for b in env.bindings {
+            let f = hir.funcs.index_get(hir_i64(b.fid))
+            if hir.pool.sym_text(f.name_sym) != tp.origin_fn || f.span.file_id != tp.span.file_id ||
+               tp.span.tok_start < f.span.tok_start || tp.span.tok_start >= f.span.tok_end { continue }
+            pkg = b.claim.package_id
+            operation = b.claim.module_id
+            implementation = b.implementation
+        }
+        let open = find_byte_offset(tp.expr, "(", 0) ?? 0
+        let primitive = if open > 0 { byte_slice(tp.expr, 0, open) } else { tp.origin_fn }
+        let mut r = PremiseReceipt { provider: pkg, operation: operation,
+            premise_digest: sha256_hex("manager-premise/v1" + proof_expression(tp.expr)),
+            implementation_digest: implementation, primitive: primitive, reason: tp.reason,
+            target: env.graph.context.target_triple, review_record: "", policy_digest: policy,
+            source_site: f"{tp.span.file_id}/{tp.span.line}/{tp.span.col}/" + tp.call_chain,
+            dependent_vcs: vcs }
+        r.review_record = approved_review(review_key(r))
+        receipts.push(r)
+        env.receipts.push(r)
+        let digest = receipt_digest(r)
+        env.dependency = sha256_hex(env.dependency + digest)
+        if env.imports_provider || tp.propagated || !reviewed(r) {
+            env.error = "E1825 unreviewed or propagated private Manager premise"
+        }
+    }
+    return env.error
+}
+
+fn cleanup_covered(hir: TypedHir, f: HirFunc, bundle: FnVerifyBundle) -> bool {
+    for i in 0..hir.exprs.len() {
+        let e = hir.exprs.index_get(i)
+        if e.span.file_id != f.span.file_id || e.span.tok_start < f.span.tok_start ||
+           e.span.tok_end > f.span.tok_end || e.kind != HIR_EXPR_WITH || e.data1 == 0 { continue }
+        let mut seen = false
+        for g in bundle.goals {
+            if g.fn_name == hir.pool.sym_text(f.name_sym) && g.kind == "safety" &&
+               contains(g.goal_name, "manager_exit_") && ends_with(g.goal_name, f"_{i}") { seen = true }
+        }
+        if !seen { return false }
+    }
+    return true
 }
 
 // The solver checked the entire S1 bundle in fresh, independent entry
 // contexts. Require the exact provider's consistency witness as well as
 // postconditions. Never attest an exported script or a restored record.
 pub fn discharge_managers(mut env: ManagerProofEnvironment, hir: TypedHir, proof: FunctionProof,
-                          theorem: String, results: DomainVec[ManagerEvidence]) -> bool {
+                          theorem: String, unroll: i64, results: DomainVec[ManagerEvidence]) -> bool {
     if env.dependency == "" { return true }
-    if env.error != "" || !proof.complete() || proof.is_restored() || !proof.matches(theorem) { return false }
+    if env.error != "" || !proof.solved() || proof.bundle.uses_builtin_assume || !proof.matches(theorem) { return false }
     let verification = env.graph.context
+    let mode = proof.bundle.proof_mode
+    // S1 emits bounded_check as a VC, including the post-unroll loop
+    // guard. Only its successful discharge establishes this invocation.
+    if mode == "bounded" {
+        let mut limit = false
+        for goal in proof.bundle.goals {
+            if goal.kind == "bounded_check" { limit = true }
+        }
+        if !limit || unroll <= 0 { return false }
+        env.graph.required_bounds = VerificationBounds.bounded(0, 0, 0, unroll)
+    }
     let coverage = env.graph.required_bounds
+    let mut audits = Vec[PremiseReceipt].new()
+    for r in env.receipts { audits.push(r) }
+    if audits.len() != proof.bundle.trusted_premises.len() { return false }
+    env.permission = refinement_permission(mode, coverage, coverage, VerificationBounds.bounded(0, 0, 0, 0), audits.as_slice())
+    if env.permission == Permission.Denied { return false }
     let mut assumptions = Vec[LogicalDependency].new()
     for b in env.bindings {
         let f = hir.funcs.index_get(hir_i64(b.fid))
@@ -288,12 +379,46 @@ pub fn discharge_managers(mut env: ManagerProofEnvironment, hir: TypedHir, proof
                g.span.tok_end == f.span.tok_end { entry = true }
             if g.kind == "ensures" { post = true }
         }
-        if !entry || !post { return false }
+        let Some(m) = hir.manager_contracts.get(hir_i64(f.def_id)) else { return false }
+        let body = hir.bodies.index_get(hir_i64(f.body_id))
+        // S1 emits a frame VC for every untouched root and rejects
+        // unresolved writes. Check the declared roots again at admission.
+        let mut writes = hir_i64(m.footprint_start) + hir_i64(m.footprint_len) <= hir.manager_roots.len()
+        if writes {
+            for i in 0..hir_i64(m.footprint_len) {
+                let root = hir.manager_roots.index_get(hir_i64(m.footprint_start) + i)
+                if root.param == HIR_NONE { writes = writes && m.owner_param == HIR_NONE }
+                else if root.param >= f.param_len || root.type_id == HIR_NONE { writes = false }
+            }
+        }
+        let mut dependency_closure = true
+        for dep in b.imports {
+            if !env.graph.get_provider(dep.package_id, dep.module_id).is_some() { dependency_closure = false }
+        }
+        let checked = ProviderChecklist {
+            established: post && m.operation_def == f.def_id,
+            owner: m.owner_param < f.param_len || m.kind == 2 || m.kind == 12,
+            provenance: b.unsafe_error == "", arithmetic: proof.solved(),
+            aliases: b.unsafe_error == "" && hir.diags.error_count() == 0,
+            mutations: writes,
+            cleanup: b.plan != "" && cleanup_covered(hir, f, proof.bundle),
+            drops: b.unsafe_error == "" && body.fn_id == f.def_id,
+            suspension: b.unsafe_error == "" && (!body.may_suspend || m.exit_mask == 127),
+            transfer: b.transfer_valid, framing: proof.bundle.unsupported_reason == "",
+            exposure: b.claim.contract_digest != "" && b.unsafe_error == "",
+            dependencies: dependency_closure && env.graph.resolved_impl(b.claim.package_id, b.claim.module_id).is_some(),
+            nonvacuous: entry && post }
+        if !checked.complete() { return false }
+        let mut implementation = b.implementation
+        if audits.len() > 0 {
+            implementation = sha256_hex("manager-audited/v1" + implementation + env.dependency)
+            env.graph.resolve_package_impl(b.claim.package_id, b.claim.module_id, implementation)
+        }
         let deps = copy_dependencies(b.imports)
-        let evidence = compute_provider_evidence_digest(b.claim.contract_digest, b.implementation,
+        let evidence = compute_provider_evidence_digest(b.claim.contract_digest, implementation,
             deps, verification, coverage, SolverStatus.Proved)
         let cert = ProviderCertificate { package_id: b.claim.package_id, module_id: b.claim.module_id,
-            contract_digest: b.claim.contract_digest, implementation_digest: b.implementation,
+            contract_digest: b.claim.contract_digest, implementation_digest: implementation,
             refinement_evidence_digest: evidence, verification_context: verification, bounds: coverage,
             solver_status: SolverStatus.Proved, discharged: true, dependencies: move deps }
         if env.graph.attest_provider(cert).is_err() || env.graph.insert_provider(move cert).is_err() { return false }
@@ -306,7 +431,8 @@ pub fn discharge_managers(mut env: ManagerProofEnvironment, hir: TypedHir, proof
     for b in env.bindings {
         let Some(c) = env.graph.get_provider(b.claim.package_id, b.claim.module_id) else { return false }
         results.push(ManagerEvidence { operation: b.claim.module_id, contract: b.claim.contract_digest,
-            implementation: b.implementation, evidence: c[0].refinement_evidence_digest })
+            implementation: c[0].implementation_digest, evidence: c[0].refinement_evidence_digest,
+            mode: mode, bounds: coverage, optimize: env.permission == Permission.Optimize })
     }
     return true
 }

@@ -20,7 +20,8 @@
 //!   INFRA_ERROR   | infra_error   |  2   | Invalid CLI usage, compile/contract error, missing solver, solver crash, or I/O error
 package stage1.verify.verify_driver
 
-import stage1.verify.manager_provider.{MANAGER_SEMANTICS, ManagerEvidence, resolve_managers, discharge_managers}
+import stage1.verify.manager_tcb.{PremiseReceipt, write_receipt}
+import stage1.verify.manager_provider.{MANAGER_SEMANTICS, ManagerEvidence, resolve_managers, prepare_managers, discharge_managers}
 import stage1.verify.proof_encap.{ContextDigest, PROOF_ENCAP_DOMAIN}
 import stage1.verify_cache.{read_proved, publish_proved}
 import stage1.verify.repro.{collection_queries, decode_arguments, ReproSite, repro_site, replay_source, ReproResult}
@@ -382,6 +383,7 @@ pub struct VerifyReport {
     pub skipped_keys: DomainVec[String],
     pub source_file_digests: DomainVec[String],
     pub target_fn_fingerprints: DomainVec[String],
+    pub manager_receipts: DomainVec[PremiseReceipt],
     pub manager_evidence: DomainVec[ManagerEvidence],
     pub dep_digests: DomainVec[String],
     pub lock_digests: DomainVec[String],
@@ -440,6 +442,7 @@ impl VerifyReport {
             skipped_keys: DomainVec[String].with_capacity(8),
             source_file_digests: DomainVec[String].with_capacity(4),
             target_fn_fingerprints: DomainVec[String].with_capacity(16),
+            manager_receipts: DomainVec[PremiseReceipt].new(),
             manager_evidence: DomainVec[ManagerEvidence].new(),
             dep_digests: DomainVec[String].with_capacity(8),
             lock_digests: DomainVec[String].with_capacity(8),
@@ -737,11 +740,13 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
         let vc_context = proof_key(session, package_id, symbol, fname, "canonical-vc", contract, measure, deps, frame)
         let mut proof = verify_function(session, key, hir, f, contracts, fpath, streams,
             !export_only && !checking_receipt && opts.emit_smt2_dir == "")
+        let gap = prepare_managers(mut managers, hir, proof.bundle, policy, report.manager_receipts)
+        if gap != "" && proof.bundle.unsupported_reason == "" { proof.bundle.unsupported_reason = gap }
         let bundle = proof.bundle
         let restored = proof.is_restored()
         if restored { report.function_hits += 1 }
         report.target_fn_fingerprints.push(semantic_field(symbol))
-        report.dep_digests.push(semantic_field(symbol) + cone + session.manager_dependency)
+        report.dep_digests.push(semantic_field(symbol) + cone + managers.dependency)
         if let Some(root) = graph.nodes.get(symbol) {
             for part in root.parts { report.source_file_digests.push(part.digest) }
         }
@@ -1096,8 +1101,8 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
             })
         }
 
-        let accepted = fn_all_proved && discharge_managers(mut managers, hir, proof, key.format(), report.manager_evidence)
-        if fn_all_proved && !accepted && managers.imports_provider {
+        let accepted = fn_all_proved && discharge_managers(mut managers, hir, proof, key.format(), unroll, report.manager_evidence)
+        if fn_all_proved && !accepted {
             fn_all_proved = false
             fn_goals_unknown += 1
             report.goals_unknown += 1
@@ -1903,10 +1908,20 @@ pub fn verify_format_json(report: VerifyReport) -> String {
     defer jb.close()
     jb.begin_object()
     jb.field_str("schema", "kova.verify.v1")
+    jb.begin_field_array("manager_tcb")
+    for r in report.manager_receipts { write_receipt(mut jb, r) }
+    jb.end_array()
     jb.begin_field_array("manager_certificates")
     for item in report.manager_evidence {
         jb.begin_object()
         jb.field_str("operation", item.operation)
+        jb.field_str("proof_class", item.mode)
+        jb.field_bool("pco_eligible", item.optimize)
+        jb.field_bool("unbounded", item.bounds.unbounded)
+        jb.field_i64("max_pages", item.bounds.max_pages)
+        jb.field_i64("max_generations", item.bounds.max_generations)
+        jb.field_i64("max_threads", item.bounds.max_threads)
+        jb.field_i64("max_steps", item.bounds.max_steps)
         jb.field_str("contract_digest", item.contract)
         jb.field_str("implementation_digest", item.implementation)
         jb.field_str("refinement_evidence_digest", item.evidence)

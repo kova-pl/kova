@@ -1,0 +1,154 @@
+//! Linear handoff trace checker. The program counter determines the sole
+//! release authority. In particular, reserving a slot never publishes it.
+package stage1.verify.manager_transfer
+
+import stage1.kinds.{TOK_EQ, TOK_EQEQ, TOK_NE}
+import stage1.kova_hir_model.{TypedHir, HirFunc, HirContract, ManagerContract, HIR_CONTRACT_REQUIRES,
+    HIR_EXPR_BINARY, HIR_EXPR_FIELD, HIR_EXPR_LOCAL, HIR_EXPR_INT, HIR_STMT_ASSIGN}
+import stage1.kova_hir_pool.{hir_i64, HIR_NONE, HIR_TID_U64, HIR_TID_I64}
+import stage1.storage.vec.{DomainVec}
+
+pub enum Route { PoolToOwned, OwnedToPool, SpawnPermit, Rebind }
+pub enum Authority { Source, Transaction, Destination, Released }
+pub enum Step {
+    ReservationFailed, Reserve, ArmCleanup, Move, Recycle, Initialize, Commit,
+    Rollback, ConsumeOnFailure, Release, CancelWorker, ReleaseAccounting,
+}
+
+pub struct Handoff {
+    pub route: Route,
+    pub source: i64,
+    pub destination: i64,
+    pub coalesced: bool = false,
+    pub release_owners: i64 = 1,
+    pub leases: i64 = 0,
+    pub move_and_drop_known: bool,
+    pub owned_transferable: bool,
+    pub valid_generation: bool,
+    pub consuming_failure: bool = false,
+    pub payload: i64,
+    pub receiver_payload: i64,
+    pub backing: i64,
+    pub receiver_backing: i64,
+    pub source_start: i64 = 0,
+    pub receiver_start: i64 = 0,
+    pub size: i64 = 0,
+}
+
+fn disjoint(h: Handoff) -> bool {
+    // Subtract ordered nonnegative addresses. Never wrap an end address.
+    if h.source_start < 0 || h.receiver_start < 0 || h.size <= 0 ||
+       h.source_start > 9223372036854775807 - h.size ||
+       h.receiver_start > 9223372036854775807 - h.size { return false }
+    if h.source_start < h.receiver_start { return h.receiver_start - h.source_start >= h.size }
+    return h.source_start - h.receiver_start >= h.size
+}
+
+pub fn check_handoff(h: Handoff, trace: []Step) -> Option[Authority] {
+    if h.release_owners != 1 || h.leases != 0 || h.source <= 0 || h.destination <= 0 ||
+       (h.source == h.destination && !h.coalesced) || !h.move_and_drop_known ||
+       !h.owned_transferable || h.payload <= 0 || h.backing <= 0 || trace.len() == 0 { return None }
+    let task = h.route == Route.SpawnPermit
+    let pool = h.route == Route.PoolToOwned || h.route == Route.OwnedToPool
+    if pool && !h.valid_generation { return None }
+    if trace[0] == Step.ReservationFailed && trace.len() == 1 { return Some(Authority.Source) }
+    if trace[0] != Step.Reserve { return None }
+    let mut owner = Authority.Source
+    let mut armed = false
+    let mut recycled = false
+    let mut initialized = false
+    let mut accounted = false
+    for i in 1..trace.len() {
+        let event = trace[i]
+        if event == Step.ArmCleanup && owner == Authority.Source && !armed {
+            armed = true
+        } else if event == Step.Move && owner == Authority.Source && armed {
+            owner = Authority.Transaction
+        } else if event == Step.Rollback && !recycled && i + 1 == trace.len() &&
+                  (owner == Authority.Source || owner == Authority.Transaction) {
+            return Some(Authority.Source)
+        } else if event == Step.ConsumeOnFailure && owner == Authority.Transaction &&
+                  h.consuming_failure && !task && i + 1 == trace.len() {
+            return Some(Authority.Released)
+        } else if event == Step.Recycle && h.route == Route.PoolToOwned &&
+                  owner == Authority.Transaction && !recycled {
+            recycled = true
+        } else if event == Step.Initialize && owner == Authority.Transaction && !initialized &&
+                  h.route != Route.Rebind {
+            initialized = true
+        } else if event == Step.Commit && owner == Authority.Transaction {
+            if h.payload != h.receiver_payload || h.receiver_backing <= 0 { return None }
+            if h.route == Route.PoolToOwned && !recycled { return None }
+            if (h.route == Route.OwnedToPool || task) && !initialized { return None }
+            if pool {
+                if !disjoint(h) { return None }
+            } else if h.backing != h.receiver_backing { return None }
+            // Publish the slot / commit the permit and disarm cleanup atomically.
+            armed = false
+            owner = Authority.Destination
+        } else if owner == Authority.Destination && (event == Step.Release ||
+                  (task && event == Step.CancelWorker)) {
+            owner = Authority.Released
+        } else if task && event == Step.ReleaseAccounting && owner == Authority.Released && !accounted {
+            accounted = true
+        } else { return None }
+    }
+    if armed || owner == Authority.Source || (task && !accounted) { return None }
+    return Some(owner)
+}
+
+fn place(hir: TypedHir, f: HirFunc, id: u32) -> String {
+    let mut e = hir.exprs.index_get(hir_i64(id))
+    let mut path = ""
+    while e.kind == HIR_EXPR_FIELD {
+        path = "." + hir.pool.sym_text(e.data1) + path
+        e = hir.exprs.index_get(hir_i64(e.data0))
+    }
+    if e.kind != HIR_EXPR_LOCAL { return "" }
+    for i in 0..hir_i64(f.param_len) {
+        let p = hir.params.index_get(hir_i64(f.param_start) + i)
+        if p.local_id == e.data0 && p.is_mut { return hir.pool.sym_text(p.name_sym) + path }
+    }
+    return ""
+}
+
+fn zero(hir: TypedHir, id: u32) -> bool {
+    let e = hir.exprs.index_get(hir_i64(id))
+    return e.kind == HIR_EXPR_INT && hir.pool.sym_text(e.data0) == "0"
+}
+
+// Recognize the concrete, non-fallible integer authority refinement. Only
+// two adjacent stores under exclusive borrows are atomic in this model.
+// Other representations need an explicit transaction trace.
+pub fn check_transfer_body(hir: TypedHir, f: HirFunc, m: ManagerContract,
+                           contracts: DomainVec[HirContract]) -> bool {
+    if m.transfer_len == 0 { return m.kind != 10 && m.kind != 11 }
+    // Spawn requires a real permit trace. Integer stores cannot model it.
+    if m.kind == 11 { return false }
+    if m.transfer_len != 1 || hir_i64(f.body_id) >= hir.bodies.len() { return false }
+    let edge = hir.manager_transfers.index_get(hir_i64(m.transfer_start))
+    let src = edge.source
+    let dst = edge.destination
+    if src.param != m.owner_param || src.param == dst.param || src.type_id != dst.type_id ||
+       (src.type_id != HIR_TID_U64 && src.type_id != HIR_TID_I64) { return false }
+    let body = hir.bodies.index_get(hir_i64(f.body_id))
+    if body.may_suspend || body.has_defer || body.has_errdefer || body.drop_len != 0 { return false }
+    let block = hir.blocks.index_get(hir_i64(body.root_block))
+    if block.stmt_len != 2 || block.tail_expr != HIR_NONE { return false }
+    let first = hir.stmts.index_get(hir_i64(hir.extra_u32.index_get(hir_i64(block.stmt_start))))
+    let last = hir.stmts.index_get(hir_i64(hir.extra_u32.index_get(hir_i64(block.stmt_start) + 1)))
+    if first.kind != HIR_STMT_ASSIGN || last.kind != HIR_STMT_ASSIGN ||
+       hir_i64(first.data0) != TOK_EQ || hir_i64(last.data0) != TOK_EQ ||
+       place(hir, f, first.data1) != dst.path || place(hir, f, first.data2) != src.path ||
+       place(hir, f, last.data1) != src.path || !zero(hir, last.data2) { return false }
+    let mut live = false
+    let mut free = false
+    for c in contracts {
+        if c.kind != HIR_CONTRACT_REQUIRES || c.owner_id != f.def_id { continue }
+        let e = hir.exprs.index_get(hir_i64(c.expr_id))
+        if e.kind != HIR_EXPR_BINARY || !zero(hir, e.data2) { continue }
+        if hir_i64(e.data0) == TOK_NE && place(hir, f, e.data1) == src.path { live = true }
+        if hir_i64(e.data0) == TOK_EQEQ && place(hir, f, e.data1) == dst.path { free = true }
+    }
+    return live && free
+}
