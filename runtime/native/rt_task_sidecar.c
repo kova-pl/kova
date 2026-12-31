@@ -10,10 +10,6 @@ extern void kova_rg_put(uint64_t, uint64_t);
 extern kova_worker_group_state_t *kova_rg_worker(kova_resource_group_t *,
                                                  uint32_t);
 
-struct kova_task_slot {
-  kova_task_sched_sidecar_t hot;
-  kova_task_slot_meta_t meta;
-};
 uint32_t kova_slot_index(kova_task_sched_sidecar_t *hot) {
   return ((kova_task_slot_t *)hot)->meta.slot_index;
 }
@@ -31,7 +27,7 @@ void kova_slots_destroy(void *pages) {
   }
 }
 
-// The caller supplies the live task's slab_next word before publication.
+// The binding owns this word until the last resource reference retires.
 kova_task_sched_sidecar_t *kova_slot_bind(kova_resource_group_t *g, void **word,
                                           uint16_t worker) {
   if (!word || *word || !kova_rg_worker(g, worker))

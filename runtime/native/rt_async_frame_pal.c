@@ -31,7 +31,7 @@ typedef struct binding {
     keel_sl_task_layout_t *view;
     keel_async_slab_t *arena;
     void *slot;
-    void **word;
+    kova_task_slot_t **live;
     kova_task_sched_sidecar_t *hot;
     kova_resource_group_t *owner;
     kova_resource_txn_t *task, *physical;
@@ -234,12 +234,17 @@ int32_t kova_task_admit(keel_task_ctx_t *ctx, void **token) {
         return SPAWN_OVERLOADED;
     b->arena = &ctx->arena;
     b->view = view;
-    // The platform word at +736 is slab_next only while cached.
-    b->word = b->view ? (void **)((char *)ctx + 736) : &b->slot;
-    b->hot = kova_slot_bind(b->owner, b->word, 0);
+    // Scheduler slots keep their own generation, pins and pressure stripe.
+    // A standalone context has no such slot and borrows the ledger slot.
+    b->live = view ? (kova_task_slot_t **)((char *)ctx + 736) : NULL;
+    b->hot = kova_slot_bind(b->owner, &b->slot, 0);
     if (!b->hot)
         return SPAWN_OVERLOADED;
-    if (view) view->sched_flags |= KOVA_SCHED_SIDECAR;
+    if (view) {
+        if (!*b->live) *b->live = b->slot;
+        (*b->live)->hot.group = b->owner;
+        view->sched_flags |= KOVA_SCHED_SIDECAR;
+    }
     *token = NULL;
     if (b->cached)
         block_cached(b, false);
@@ -320,8 +325,12 @@ static void retire_binding(binding_t *b) {
         kova_frame_delta(b->owner, b->inline_bytes, false, true);
         b->inline_bytes = 0;
     }
-    if (b->view) b->view->sched_flags &= ~KOVA_SCHED_SIDECAR;
-    if (!kova_slot_unbind(b->word, b->hot->slot_generation))
+    if (b->view) {
+        b->view->sched_flags &= ~KOVA_SCHED_SIDECAR;
+        if (*b->live == b->slot) *b->live = NULL;
+        else (*b->live)->hot.group = NULL;
+    }
+    if (!kova_slot_unbind(&b->slot, b->hot->slot_generation))
         keel_rt_fatal_trap("busy resource slot");
     kova_txn_end(b->task);
     b->task = NULL;
@@ -416,6 +425,16 @@ void kova_task_frame_free_checked(keel_task_ctx_t *ctx, void *frame, size_t byte
         return;
     // Preserve the native cleanup unwind before releasing the charge.
     bool inlined = ctx && frame == keel_task_ctx_inline_frame(ctx);
+    // Managed heap and slab frames bypass keel_task_frame_alloc. Returning
+    // them through its counters would debit the default owner twice.
+    if (!inlined && ctx && (heap || binding_find(&ctx->arena, false))) {
+        bool cancel = (flags & KEEL_CORO_HDR_CANCELLING) != 0;
+        keel_task_ctx_unwind_frame_cleanups(ctx, frame, bytes,
+            cancel ? KEEL_CLEANUP_CANCEL : KEEL_CLEANUP_NORMAL, !cancel);
+        if (heap) kova_heap_frame_free(frame, heap);
+        else keel_async_slab_free(&ctx->arena, frame, bytes);
+        return;
+    }
     keel_task_frame_free(ctx, frame, bytes, flags);
     if (inlined) {
         binding_t *b = binding_find(&ctx->arena, false);

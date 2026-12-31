@@ -355,20 +355,16 @@ add_library(kova_rt_sys_objects OBJECT
     runtime/native/rt_debug.c
 )
 # The shared and sanitizer builds snapshot this source list. Discover only
-# integrated providers, before either snapshot, and keep Android in sync.
+# required providers before either snapshot, and keep Android in sync.
 set(_rt053_s2 run_budget)
 set(_rt053_s3 resource resource_ledger task_sidecar reclaim)
 set(_rt053_s4 sched_credit)
 set(_rt053_s5 sched_fair completion_inbox)
 set(_rt053_s6 completion completion_pool)
 set(_rt053_s7 sched_precise)
-set(_rt053_s8 latency)
-foreach(provider IN LISTS _rt053_s2 _rt053_s3 _rt053_s4 _rt053_s5 _rt053_s6 _rt053_s7 _rt053_s8)
-    file(GLOB provider_source CONFIGURE_DEPENDS "runtime/native/rt_${provider}.c")
-    if(provider_source)
-        target_sources(kova_rt_sys_objects PRIVATE "${provider_source}")
-        list(APPEND _rt053_providers "${provider}")
-    endif()
+foreach(provider IN LISTS _rt053_s2 _rt053_s3 _rt053_s4 _rt053_s5 _rt053_s6 _rt053_s7)
+    target_sources(kova_rt_sys_objects PRIVATE "runtime/native/rt_${provider}.c")
+    list(APPEND _rt053_providers "${provider}")
 endforeach()
 if(KOVA_RT053_TEST_HOOKS)
     target_compile_definitions(kova_rt_sys_objects PRIVATE KOVA_RT_TEST_HOOKS=1)

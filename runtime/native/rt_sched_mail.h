@@ -2,6 +2,10 @@
 
 #include "rt_sched_internal.h"
 
+#ifdef KOVA_TSAN_GENERATED_MAIL
+#include <sanitizer/tsan_interface.h>
+#endif
+
 /* Links are addresses of mail_next, so the permanent stub needs only a
  * single word. A queue cannot move after initialization. */
 typedef struct {
@@ -22,6 +26,11 @@ static inline uintptr_t kova_mail_exchange(kova_mail_queue_t* queue, uintptr_t l
 }
 
 static inline void kova_mail_link(uintptr_t prev, uintptr_t link) {
+    // The matching acquire of *prev is inside generated rt.sched.mail.
+    // Identify that handoff by its unique in-flight node, not the lane.
+#ifdef KOVA_TSAN_GENERATED_MAIL
+    __tsan_release((void*)link);
+#endif
     atomic_store_explicit((_Atomic uintptr_t*)prev, link, memory_order_release);
 }
 
@@ -40,6 +49,9 @@ static inline uintptr_t kova_mail_poll(kova_mail_queue_t* queue) {
 }
 
 static inline keel_sl_task_layout_t* kova_mail_task(uintptr_t link) {
+#ifdef KOVA_TSAN_GENERATED_MAIL
+    __tsan_acquire((void*)link);
+#endif
     return (keel_sl_task_layout_t*)(link - offsetof(keel_sl_task_layout_t, mail_next));
 }
 

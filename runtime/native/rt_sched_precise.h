@@ -20,6 +20,7 @@ typedef struct {
  * Zero capacity selects the default. The owner must retire all tickets
  * before destroy. A successful arm borrows entry through on_reclaim. */
 bool kova_precise_init(ws_worker_t* owner, uint32_t capacity);
+void kova_precise_shutdown(ws_worker_t* owner);
 bool kova_precise_destroy(ws_worker_t* owner);
 keel_io_err_t kova_precise_arm(ws_worker_t* owner, kova_tw_entry_t* entry,
                                uint64_t deadline, uint64_t now, bool remote,

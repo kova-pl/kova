@@ -520,6 +520,8 @@ void kova_execution_ready_begin(void *task);
 bool kova_sl_delivery_retain(void *task, uint64_t gen);
 void kova_sl_delivery_release(void *task, uint64_t gen);
 
+void kova_sl_registration(void *task, bool enter);
+bool kova_sl_channel_pending(keel_task_ctx_t *ctx);
 int32_t kova_sl_channel_arm_atomic(
     void *task,
     int64_t channel,

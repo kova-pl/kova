@@ -151,6 +151,14 @@ KOVA_RT_OFFSET(kova_task_slot_meta_t, slot_index, 56);
 KOVA_RT_OFFSET(kova_task_slot_meta_t, next_free, 60);
 
 typedef struct kova_task_slot kova_task_slot_t;
+struct kova_task_slot {
+    kova_task_sched_sidecar_t hot;
+    kova_task_slot_meta_t meta;
+    struct sl_pressure* pressure;
+    uint64_t frame_bytes;
+    kova_task_slot_t* next;
+    void* task;
+};
 
 /* Allocate these separately with cache-line alignment. Stripe depth changes
  * at park/held commitment, independently of wait-list registration. */

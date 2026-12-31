@@ -808,7 +808,7 @@ function(kova_register_rt053_tests)
         add_dependencies(rt053_all rt053_s${n})
     endforeach()
 
-    # New slices can land independently. Only register known sources on disk.
+    # Every sealed slice must be represented in the acceptance matrix.
     set(dir "${CMAKE_CURRENT_SOURCE_DIR}/tests/rt_c99")
     file(GLOB sources CONFIGURE_DEPENDS "${dir}/test_rt053_*.c" "${dir}/rt053_fixture.c")
     if("${dir}/rt053_fixture.c" IN_LIST sources)
@@ -847,7 +847,7 @@ function(kova_register_rt053_tests)
     set(s8 latency integration shutdown)
     foreach(n RANGE 1 8)
         foreach(name IN LISTS s${n})
-            if("${dir}/test_rt053_${name}.c" IN_LIST sources)
+            if(n LESS 8 OR "${dir}/test_rt053_${name}.c" IN_LIST sources)
                 kova_rt053_test(s${n} ${name} "${dir}/test_rt053_${name}.c")
             endif()
         endforeach()

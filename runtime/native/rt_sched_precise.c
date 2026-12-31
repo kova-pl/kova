@@ -27,7 +27,7 @@ typedef struct {
     keel_os_mutex_t gate;
     timer_slot_t *slots, *free, *head, *tail;
     uint32_t reserved;
-    bool prefer_pending;
+    bool prefer_pending, closed;
     uint64_t (*clock)(void);
     kova_precise_item_t items[];
 } timer_pool_t;
@@ -231,7 +231,7 @@ keel_io_err_t kova_precise_arm(ws_worker_t* w, kova_tw_entry_t* e, uint64_t dead
     timer_pool_t* p = pool_of(q);
     keel_os_mutex_lock(&p->gate);
     timer_slot_t* s = p->free;
-    if (!s || q->sequence == UINT64_MAX) {
+    if (p->closed || !s || q->sequence == UINT64_MAX) {
         ++q->rejected;
         keel_os_mutex_unlock(&p->gate);
         return KEEL_IO_LIMIT_EXCEEDED;
@@ -336,4 +336,23 @@ bool kova_precise_service(ws_worker_t* w, uint64_t now) {
     bool more = p->head || (q->count && q->items[0].deadline_ns <= now);
     keel_os_mutex_unlock(&p->gate);
     return more;
+}
+
+// After worker join, cancel every live generation before running callbacks.
+// Keep the wheel and idle notification storage alive until all links retire.
+void kova_precise_shutdown(ws_worker_t* w) {
+    timer_pool_t* p = pool_of(&w->precise);
+    keel_os_mutex_lock(&p->gate);
+    p->closed = true;
+    for (uint32_t i = 0; i < w->precise.capacity && p->reserved; ++i) {
+        timer_slot_t* s = &p->slots[i];
+        if (s->meta.location < REMOTE_PENDING || s->meta.location >= FIRING) continue;
+        kova_timer_wheel_cancel(s->target);
+        if (s->meta.location != REMOTE_PENDING && !(s->meta.flags & CANCEL_QUEUED)) {
+            s->meta.flags |= CANCEL_QUEUED;
+            enqueue(p, s);
+        }
+    }
+    keel_os_mutex_unlock(&p->gate);
+    while (kova_precise_service(w, 0)) {}
 }

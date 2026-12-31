@@ -1,6 +1,7 @@
 #include "rt_sched_internal.h"
 #include "rt_sched_tpc.h"
 #include "rt_sched_credit.h"
+#include "rt_sched_precise.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -511,13 +512,16 @@ static bool worker_init(ws_worker_t* worker, ready_sched_t* sched, size_t index,
     if (!kova_timer_wheel_init(worker->timer_wheel, keel_monotonic_now_ns()))
         goto fail_tw;
     if (!kova_sched_mail_init(worker)) goto fail_tw;
-    if (!kova_sched_idle_init(worker)) goto fail_mail;
+    if (!kova_precise_init(worker, 0)) goto fail_mail;
+    if (!kova_sched_idle_init(worker)) goto fail_precise;
     if (kova_sched_obs_init(&worker->obs, sched, (uint32_t)index)) {
         kova_credit_worker_init(worker);
         return true;
     }
 
     kova_sched_idle_destroy(worker);
+fail_precise:
+    kova_precise_destroy(worker);
 fail_mail:
     kova_sched_mail_destroy(worker);
 fail_tw:
@@ -535,11 +539,13 @@ static void workers_destroy(ready_sched_t* sched, size_t count) {
     if (sched->policy || sched->edf) kova_sched_policy_destroy(sched);
     for (size_t i = 0; i < count; ++i) {
         ws_worker_t* worker = &sched->workers[i];
+        kova_precise_shutdown(worker);
         if (worker->timer_wheel) {
             kova_timer_wheel_destroy(worker->timer_wheel);
             keel_task_aligned_free(worker->timer_wheel);
             worker->timer_wheel = NULL;
         }
+        kova_precise_destroy(worker);
         kova_credit_worker_destroy(worker);
         kova_sched_obs_destroy(&worker->obs);
         kova_sched_idle_destroy(worker);
