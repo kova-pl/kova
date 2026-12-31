@@ -2,7 +2,7 @@
 // built for every resolution, even when solver work can be retained.
 package stage1.verify.proof_service
 
-import stage1.kova_hir_model.{TypedHir, HirFunc, HirContract, HIR_STMT_RETURN, HIR_EXPR_INT, HIR_EXPR_BOOL, HIR_EXPR_LOCAL, HIR_EXPR_CALL,
+import stage1.kova_hir_model.{TypedHir, HirFunc, HirContract, HIR_STMT_RETURN, HIR_STMT_LET, HIR_STMT_EXPR, HIR_PAT_BIND, HIR_EXPR_INT, HIR_EXPR_BOOL, HIR_EXPR_LOCAL, HIR_EXPR_CALL,
     HIR_EXPR_BINARY, HIR_EXPR_UNARY, HIR_CONTRACT_REQUIRES, HIR_CONTRACT_ENSURES}
 import stage1.kinds.{TOK_EQEQ, TOK_NE, TOK_BANG, TOK_GE, TOK_LE, TOK_PLUS, TOK_MINUS, TOK_ANDAND, TOK_OROR}
 import stage1.storage.map.{DomainMap, DomainSet}
@@ -176,7 +176,7 @@ fn persist(root: String, plan: ComponentPlan, proof: Grounding, client: ProofCer
     return Some(id)
 }
 
-// A direct, total scalar call has no writable regions, cleanup or abort
+// Supported scalar calls have no writable regions, cleanup or abort
 // successor. Evaluate actuals once in the caller environment. The immutable
 // argument vector is also the old-state snapshot. Unsupported expressions,
 // effects and frames must use the body-dependent verifier.
@@ -194,26 +194,79 @@ fn scalar_sort(tid: u32) -> String {
 struct CallFrame {
     script: SmtScript,
     goals: DomainVec[CallObligation],
+    index: ModuleProofIndex,
+    plans: DomainVec[ComponentPlan],
+    plan: ComponentPlan,
+    locals: DomainMap[i64, String],
+}
+
+struct ScalarScope {
+    args: DomainVec[String],
+    result_local: u32 = HIR_NONE,
+    result: String = "",
+    body: bool = false,
 }
 
 // Limit the summary language to total Boolean operations and checked i64
 // arithmetic. Emit well-definedness at the frozen prefix of each clause.
-fn scalar_term(hir: TypedHir, f: HirFunc, id: u32, args: DomainVec[String],
-             result_local: u32, frame: CallFrame, path: String, depth: i64) -> Option[String] {
+fn scalar_term(hir: TypedHir, f: HirFunc, id: u32, scope: ScalarScope,
+             frame: CallFrame, path: String, depth: i64) -> Option[String] {
     if depth > 64 { return None }
     let e = hir.exprs.get(hir_i64(id)) ?? { return None }
     if scalar_sort(e.type_id) == "" { return None }
     if e.kind == HIR_EXPR_INT { return smt_bv_from_lit(hir.pool.sym_text(e.data0), 64) }
     if e.kind == HIR_EXPR_BOOL { return Some(if e.data0 == 0 { "false" } else { "true" }) }
     if e.kind == HIR_EXPR_LOCAL {
-        if result_local != HIR_NONE && e.data0 == result_local { return Some("call_result") }
-        for i in 0..args.len() {
-            if hir.params.index_get(hir_i64(f.param_start) + i).local_id == e.data0 { return args.get(i) }
+        if e.data0 == HIR_NONE { return None }
+        if e.data0 == scope.result_local { return Some(scope.result) }
+        for i in 0..scope.args.len() {
+            if hir.params.index_get(hir_i64(f.param_start) + i).local_id == e.data0 { return scope.args.get(i) }
         }
+        if scope.body { return frame.locals.get(hir_i64(e.data0)) }
         return None
     }
+    if scope.body && e.kind == HIR_EXPR_CALL && e.flags == 0 {
+        let callee = hir.funcs.get(hir_i64(e.data0)) ?? { return None }
+        if !pure_scalar(hir, callee, frame.index) || e.data2 != callee.param_len || e.type_id != callee.ret_type { return None }
+        let child = frame.plans.index_get(hir_i64(frame.index.functions.index_get(hir_i64(e.data0)).scc_id))
+        if !child.complete || !child.normal_return { return None }
+        let mut known = false
+        for dep in frame.plan.dependencies {
+            if dep.key() == child.identity.key() && dep.contract_digest == child.identity.contract_digest { known = true; break }
+        }
+        if !known { return None }
+        let actuals = DomainVec[String].new()
+        for i in 0..hir_i64(e.data2) {
+            let arg = hir.extra_u32.get(hir_i64(e.data1) + i) ?? { return None }
+            actuals.push(scalar_term(hir, f, arg, scope, frame, path, depth + 1) ?? { return None })
+        }
+        let script = frame.script
+        let params = ScalarScope { args: actuals }
+        for c in child.clauses {
+            if c.kind == HIR_CONTRACT_REQUIRES {
+                let pre = scalar_term(hir, callee, c.expr_id, params, frame, path, depth + 1) ?? { return None }
+                let guard = smt_implies(path, pre)
+                frame.goals.push(CallObligation { script: script.render_base(guard), premise: false })
+                script.add_assert(guard)
+            } else if c.kind != HIR_CONTRACT_ENSURES { return None }
+        }
+        // Each evaluation has its own unconstrained result. A skipped
+        // short-circuit operand contributes no unconditional assumptions.
+        let name = "call_" + fmt_i64(script.decls.len())
+        script.add_decl(name, scalar_sort(callee.ret_type))
+        let mut post = false
+        for c in child.clauses {
+            if c.kind != HIR_CONTRACT_ENSURES { continue }
+            let output = ScalarScope { args: actuals, result_local: c.result_local, result: name }
+            let term = scalar_term(hir, callee, c.expr_id, output, frame, path, depth + 1) ?? { return None }
+            script.add_assert(smt_implies(path, term))
+            post = true
+        }
+        if !post { return None }
+        return Some(name)
+    }
     if e.kind != HIR_EXPR_UNARY && e.kind != HIR_EXPR_BINARY { return None }
-    let a = scalar_term(hir, f, e.data1, args, result_local, frame, path, depth + 1) ?? { return None }
+    let a = scalar_term(hir, f, e.data1, scope, frame, path, depth + 1) ?? { return None }
     let op = hir_i64(e.data0)
     if e.kind == HIR_EXPR_UNARY {
         if op == TOK_BANG { return Some(smt_not(a)) }
@@ -221,7 +274,7 @@ fn scalar_term(hir: TypedHir, f: HirFunc, id: u32, args: DomainVec[String],
     }
     let right_path = if op == TOK_ANDAND { smt_and(path, a) }
         else if op == TOK_OROR { smt_and(path, smt_not(a)) } else { path }
-    let b = scalar_term(hir, f, e.data2, args, result_local, frame, right_path, depth + 1) ?? { return None }
+    let b = scalar_term(hir, f, e.data2, scope, frame, right_path, depth + 1) ?? { return None }
     if op == TOK_PLUS || op == TOK_MINUS {
         let safe = if op == TOK_PLUS { smt_no_overflow_add(a, b, 64, true) }
             else { smt_no_overflow_sub(a, b, 64, true) }
@@ -260,24 +313,11 @@ fn pure_scalar(hir: TypedHir, f: HirFunc, index: ModuleProofIndex) -> bool {
 
 fn call_obligations(hir: TypedHir, index: ModuleProofIndex, plans: DomainVec[ComponentPlan],
                     plan: ComponentPlan) -> Option[DomainVec[CallObligation]] {
-    if plan.members.len() != 1 || plan.dependencies.len() != 1 { return None }
+    if plan.members.len() != 1 || plan.dependencies.len() == 0 { return None }
     let caller = hir.funcs.index_get(hir_i64(plan.members.index_get(0)))
     if !pure_scalar(hir, caller, index) { return None }
     let body = hir.bodies.index_get(hir_i64(caller.body_id))
     let block = hir.blocks.index_get(hir_i64(body.root_block))
-    let mut tail = block.tail_expr
-    if block.stmt_len == 1 && tail == HIR_NONE {
-        let sid = hir.extra_u32.index_get(hir_i64(block.stmt_start))
-        let stmt = hir.stmts.index_get(hir_i64(sid))
-        if stmt.kind != HIR_STMT_RETURN { return None }
-        tail = stmt.data0
-    } else if block.stmt_len != 0 { return None }
-    let call = hir.exprs.get(hir_i64(tail)) ?? { return None }
-    if call.kind != HIR_EXPR_CALL || call.flags != 0 { return None }
-    let callee = hir.funcs.get(hir_i64(call.data0)) ?? { return None }
-    if !pure_scalar(hir, callee, index) || call.data2 != callee.param_len { return None }
-    let child = plans.index_get(hir_i64(index.functions.index_get(hir_i64(call.data0)).scc_id))
-    if !child.complete || !child.normal_return || child.identity.contract_digest != plan.dependencies.index_get(0).contract_digest { return None }
     let script = SmtScript.new()
     defer script.destroy()
     let inputs = DomainVec[String].new()
@@ -288,38 +328,42 @@ fn call_obligations(hir: TypedHir, index: ModuleProofIndex, plans: DomainVec[Com
         inputs.push(name)
     }
     let goals = DomainVec[CallObligation].new()
-    let frame = CallFrame { goals: goals, script: script }
+    let frame = CallFrame { goals: goals, script: script, plans: plans, index: index,
+        plan: plan, locals: DomainMap[i64, String].new() }
+    let entry = ScalarScope { args: inputs }
     for c in plan.clauses {
         if c.kind == HIR_CONTRACT_REQUIRES {
-            script.add_assert(scalar_term(hir, caller, c.expr_id, inputs, HIR_NONE, frame, "true", 0) ?? { return None })
+            script.add_assert(scalar_term(hir, caller, c.expr_id, entry, frame, "true", 0) ?? { return None })
         } else if c.kind != HIR_CONTRACT_ENSURES { return None }
     }
     if script.asserts.len() > 0 {
         goals.push(CallObligation { script: script.render_base("false"), premise: true })
     }
-    let actuals = DomainVec[String].new()
-    for i in 0..hir_i64(call.data2) {
-        let id = hir.extra_u32.index_get(hir_i64(call.data1) + i)
-        actuals.push(scalar_term(hir, caller, id, inputs, HIR_NONE, frame, "true", 0) ?? { return None })
+    let scope = ScalarScope { args: inputs, body: true }
+    let mut tail = block.tail_expr
+    for i in 0..hir_i64(block.stmt_len) {
+        let sid = hir.extra_u32.get(hir_i64(block.stmt_start) + i) ?? { return None }
+        let stmt = hir.stmts.get(hir_i64(sid)) ?? { return None }
+        if stmt.flags != 0 { return None }
+        if stmt.kind == HIR_STMT_RETURN && i + 1 == hir_i64(block.stmt_len) && tail == HIR_NONE {
+            tail = stmt.data0
+        } else if stmt.kind == HIR_STMT_EXPR {
+            let _ = scalar_term(hir, caller, stmt.data0, scope, frame, "true", 0) ?? { return None }
+        } else if stmt.kind == HIR_STMT_LET && stmt.data3 == HIR_NONE {
+            let pat = hir.pats.get(hir_i64(stmt.data0)) ?? { return None }
+            if pat.kind != HIR_PAT_BIND || scalar_sort(pat.type_id) == "" { return None }
+            let value = scalar_term(hir, caller, stmt.data1, scope, frame, "true", 0) ?? { return None }
+            let name = "let_" + fmt_i64(script.decls.len())
+            script.add_decl(name, scalar_sort(pat.type_id))
+            script.add_assert("(= " + name + " " + value + ")")
+            let _ = frame.locals.insert(hir_i64(pat.local_id), name)
+        } else { return None }
     }
-    for c in child.clauses {
-        if c.kind == HIR_CONTRACT_REQUIRES {
-            let pre = scalar_term(hir, callee, c.expr_id, actuals, HIR_NONE, frame, "true", 0) ?? { return None }
-            goals.push(CallObligation { script: script.render_base(pre), premise: false })
-            script.add_assert(pre)
-        } else if c.kind != HIR_CONTRACT_ENSURES { return None }
-    }
-    script.add_decl("call_result", scalar_sort(callee.ret_type))
-    let mut post = false
-    for c in child.clauses {
-        if c.kind != HIR_CONTRACT_ENSURES { continue }
-        script.add_assert(scalar_term(hir, callee, c.expr_id, actuals, c.result_local, frame, "true", 0) ?? { return None })
-        post = true
-    }
-    if !post { return None }
+    let result = scalar_term(hir, caller, tail, scope, frame, "true", 0) ?? { return None }
     for c in plan.clauses {
         if c.kind != HIR_CONTRACT_ENSURES { continue }
-        let goal = scalar_term(hir, caller, c.expr_id, inputs, c.result_local, frame, "true", 0) ?? { return None }
+        let output = ScalarScope { args: inputs, result_local: c.result_local, result: result }
+        let goal = scalar_term(hir, caller, c.expr_id, output, frame, "true", 0) ?? { return None }
         goals.push(CallObligation { script: script.render_base(goal), premise: false })
     }
     if goals.len() == 0 { return None }
@@ -339,6 +383,17 @@ impl ProofWorkspace {
     }
 }
 
+// Bind the actual substitution and assertion order as well as HIR identity.
+fn call_digest(goals: DomainVec[CallObligation]) -> String {
+    let mut terms = Buf.new()
+    defer terms.drop()
+    for goal in goals {
+        terms.append(if goal.premise { "sat" } else { "unsat" })
+        terms.append(semantic_field(goal.script))
+    }
+    return blake3_hex(terms.finish())
+}
+
 fn summary_proof(plan: ComponentPlan, goals: DomainVec[CallObligation], ctx: ContextDigest,
                  session: ProofSession, discharged: DomainSet[String], mut batch: ProofBatch) -> Result[Grounding, String] {
     let vcs = DomainVec[String].new()
@@ -349,7 +404,7 @@ fn summary_proof(plan: ComponentPlan, goals: DomainVec[CallObligation], ctx: Con
     defer coverage.drop()
     let dep = plan.identity
     let key = proof_key(session, dep.package_id, plan.subject, dep.module_id, plan.implementation,
-        dep.contract_digest, plan.measure, blake3_hex(plan.assumptions + context_key(ctx)), plan.frame)
+        dep.contract_digest, plan.measure, blake3_hex(plan.assumptions + context_key(ctx) + call_digest(goals)), plan.frame)
     batch.required += goals.len()
     for i in 0..goals.len() {
         let goal = goals.index_get(i)
@@ -384,7 +439,7 @@ fn resolved_proof(workspace: ProofWorkspace, hir: TypedHir, contracts: DomainVec
         request: ProofRequest, root: String, shared: DomainSet[String], mut batch: ProofBatch) -> Result[Grounding, String] {
     let goals = call_obligations(hir, index, plans, plan)
     if plan.needs_summary && goals.is_none() { return Err("summary_required") }
-    let dependency = if goals.is_some() { plan.assumptions } else { plan.expanded }
+    let dependency = if let Some(items) = goals { plan.assumptions + call_digest(items) } else { plan.expanded }
     let lookup = blake3_hex(context_key(ctx) + plan.subject + plan.implementation + plan.identity.contract_digest +
         plan.measure + plan.frame + dependency + semantic_field(root))
     if let Some(saved) = workspace.receipts.get(lookup) {

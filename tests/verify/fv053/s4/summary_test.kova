@@ -497,3 +497,29 @@ fn imported_refinement() {
     assert(!active.partial && active.reused == pending.required && active.solved == 0)
     assert(active.evaluations.index_get(0).optimization_authority)
 }
+
+@test("two independent non-tail calls reuse at least 99 percent after a private edit")
+fn multi_call_reuse() {
+    let h = forwarding_module(101)
+    // f1 is a second provider. Each client compares two independent results.
+    let mut second = h.blocks.index_get(1)
+    second.tail_expr = h.alloc_expr(HIR_EXPR_BOOL, 0, HIR_TID_BOOL, span(), 1, 0, 0, 0)
+    let _ = h.blocks.set(1, second)
+    for i in 2..102 {
+        let mut block = h.blocks.index_get(i)
+        let rhs = h.alloc_expr(HIR_EXPR_CALL, 0, HIR_TID_BOOL, span(), 1, 0, 0, 0)
+        block.tail_expr = h.alloc_expr(HIR_EXPR_BINARY, 0, HIR_TID_BOOL, span(), hir_u32(TOK_EQEQ), block.tail_expr, rhs, 0)
+        let _ = h.blocks.set(i, block)
+    }
+    let mut s = session()
+    s.root = ""
+    let ws = ProofWorkspace.new()
+    let streams = DomainVec[SyntaxTokenStream].new()
+    let before = build_module_proof_index(h, h.contracts, target()) catch { assert(false); return }
+    let cold = evaluate_incremental(ws, h, h.contracts, before, request(), streams, s) catch { assert(false); return }
+    assert(!cold.partial && cold.evaluations.len() == 102 && cold.shared == 99)
+    edit_provider(h)
+    let after = build_module_proof_index(h, h.contracts, target()) catch { assert(false); return }
+    let warm = evaluate_incremental(ws, h, h.contracts, after, request(), streams, s) catch { assert(false); return }
+    assert(!warm.partial && warm.reused * 100 >= warm.required * 99 && warm.solved == 1)
+}
