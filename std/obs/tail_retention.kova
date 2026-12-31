@@ -1,5 +1,6 @@
 package std.obs.tail_retention
 
+import std.obs.causal_graph.{ObsSeverity, severity_code, OBS_FLAG_LOG_RECORD, OBS_FLAG_FROZEN_TRIGGER, OBS_FLAG_USER_PROBE}
 import std.collections.{Vec}
 import std.obs.projected_event.{ProjectedEvent}
 
@@ -197,10 +198,11 @@ impl TailRetention {
         self.captures.push(Capture { trigger: t, until_ns: t.trigger_ns.saturating_add(post),
             start: self.evidence.len(), records: 0, truncated: false,
             missing_prehistory: true, missing_dependencies: false })
+        let until = self.capture(index).until_ns
         let start = t.trigger_ns.saturating_sub(self.policy.pre_trigger_ns)
         for i in 0..self.history.len() {
             let p = self.history.as_slice()[(self.head+i)%self.history.len()]
-            if p.trace_hi != t.trace_hi || p.trace_lo != t.trace_lo || p.mono_ns > t.trigger_ns { continue }
+            if p.trace_hi != t.trace_hi || p.trace_lo != t.trace_lo || p.mono_ns > until { continue }
             if p.mono_ns <= start { self.captures.as_mut_slice()[index].missing_prehistory = false }
             if p.mono_ns >= start && (self.level < 4 || p.mono_ns == t.trigger_ns) { self.append(index,p) }
         }
@@ -218,7 +220,7 @@ impl TailRetention {
             if found { continue }
             for j in 0..self.history.len() {
                 let r = self.history.as_slice()[(self.head+j)%self.history.len()]
-                if r.mono_ns >= start && r.mono_ns <= t.trigger_ns && r.task_id == peer {
+                if r.mono_ns >= start && r.mono_ns <= until && r.task_id == peer {
                     self.append(index,r)
                     found = true
                 }
@@ -277,7 +279,9 @@ impl TailRetention {
     }
 
     pub fn observe(mut self, p: ProjectedEvent, enabled: bool) {
-        if !enabled || (self.level >= 2 && (p.flags & 16) != 0 && (p.flags & 8) == 0) { return }
+        let priority_zero = (p.flags & OBS_FLAG_FROZEN_TRIGGER) != 0 ||
+            ((p.flags & OBS_FLAG_LOG_RECORD) != 0 && p.severity >= severity_code(ObsSeverity.Error))
+        if !enabled || (self.level >= 2 && (p.flags & OBS_FLAG_USER_PROBE) != 0 && !priority_zero) { return }
         let limit = self.capacity()/2
         if limit == 0 { self.gaps += 1; return }
         if self.history.len() < limit { self.history.push(p) }
@@ -292,7 +296,7 @@ impl TailRetention {
         }
         let mut t = TailTrigger { trace_hi: p.trace_hi, trace_lo: p.trace_lo, trigger_ns: p.mono_ns,
             operation_id: p.site_id, priority: 0, reason: 0, observed_ns: p.arg0 }
-        if (p.flags & 8) != 0 { let _ = self.trigger(t,true) }
+        if priority_zero { let _ = self.trigger(t,true) }
         if p.kind == 1 && p.op == 2 && p.arg0 <= p.mono_ns {
             if p.arg0 >= self.policy.timeout_threshold_ns {
                 t.priority = 1

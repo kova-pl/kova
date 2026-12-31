@@ -1,3 +1,5 @@
+import std.obs.redaction.{RedactionPolicy}
+import std.obs.causal_graph.{ObsSeverity}
 import std.obs.exporter.{IsolatedObsHub, NoopObsExporter, ObsOverflowPolicy}
 import std.obs.causal_graph.{ObsEventRecord, TaskId}
 
@@ -39,4 +41,25 @@ fn downstream_loss_and_closed_ingress() {
     let _ = hub.shutdown_with_timeout(0)
     assert(!tx.emit(r).admitted)
     tx.drop()
+}
+
+@test
+fn strict_tail_drops_private_and_deep_scalars() {
+    let mut hub = IsolatedObsHub.new(2)
+    defer hub.drop()
+    let keys = ["customer_id","kova.deep.value","status"]
+    assert(hub.register_site(7,"site",keys[..]))
+    let mut policy = RedactionPolicy.strict_conservative()
+    policy.max_attr_depth = 2
+    hub.set_redaction_policy(policy)
+    let r = ObsEventRecord.log_record(7,ObsSeverity.Error,TaskId.root(),1,2,3,"site","failure",100)
+        .with_attr_u64("customer_id",123).with_attr_i64("kova.deep.value",42).with_attr_u64("status",200)
+    assert(hub.emit(r).admitted)
+    assert(hub.drain_ingress(1,0).consumed == 1)
+    hub.with_control(|mut c| -> void {
+        assert(c.tail.active() == 1 && c.tail.records(0).len() == 1)
+        let p = c.tail.records(0)[0]
+        assert(p.attr_count == 1 && p.attrs[0].key_id == 3 && p.attrs[0].scalar == 200)
+        assert(p.attrs[1].scalar == 0 && p.attrs[2].scalar == 0)
+    })
 }

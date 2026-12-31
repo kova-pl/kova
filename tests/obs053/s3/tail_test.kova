@@ -1,6 +1,6 @@
 import std.obs.control_plane.{ObsControlPlane, CompileGate}
 import std.obs.tail_retention.{TailTrigger}
-import std.obs.causal_graph.{ObsEventKind, ObsEventRecord, TaskId}
+import std.obs.causal_graph.{ObsSeverity, ObsEventKind, ObsEventRecord, TaskId}
 import std.obs.projected_event.{SiteDictionary, Suppression}
 
 fn trigger(op: u32, tick: u64) -> TailTrigger {
@@ -22,6 +22,7 @@ fn tail_priority_and_gates() {
     }
     assert(c.tail.active() == 1)
     assert(c.tail.capture(0).trigger.priority == 3 && c.tail.capture(0).missing_prehistory)
+    assert(c.tail.records(0).len() == 1 && c.tail.records(0)[0].mono_ns == 3100000000)
     c.signal_pressure(ObsEventKind.Span,8600,4100000000)
     c.tail_pressure_window(0)
     assert(c.tail.active() == 0 && c.tail.gaps > 0)
@@ -44,4 +45,18 @@ fn tail_priority_and_gates() {
     assert(c.tail.level == 3)
     c.tail_pressure_window(0)
     assert(c.tail.level == 2)
+}
+
+@test
+fn error_log_retained_under_pressure() {
+    let mut c = ObsControlPlane.new()
+    defer c.drop()
+    let mut dict = SiteDictionary.new()
+    let mut audit = Suppression.empty()
+    c.signal_pressure(ObsEventKind.Span,8600,4100000000)
+    c.tail_pressure_window(0)
+    let r = ObsEventRecord.log_record(7,ObsSeverity.Error,TaskId.root(),1,2,3,"site","failure",4200000000)
+    c.retain(dict.project(r,mut audit))
+    assert(c.tail.active() == 1 && c.tail.capture(0).trigger.priority == 0)
+    assert(c.tail.records(0).len() == 1)
 }
