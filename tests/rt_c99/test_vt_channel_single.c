@@ -388,6 +388,195 @@ static void test_zero_sgate_pingpong(void) {
            (unsigned long long)s.lifo_inline_dispatches);
 }
 
+static void* recv_once_thread(void* raw) {
+    struct { void* ch; _Atomic int* started; _Atomic int32_t* st; _Atomic int64_t* val; }* a = raw;
+    atomic_store_explicit(a->started, 1, memory_order_release);
+    int64_t v = -1;
+    int32_t s = keel_mpmc_chan_recv_wait(a->ch, &v, NULL, 0);
+    atomic_store_explicit(a->val, v, memory_order_relaxed);
+    atomic_store_explicit(a->st, s, memory_order_release);
+    return NULL;
+}
+
+static void* send_once_thread(void* raw) {
+    struct { void* ch; int64_t val; _Atomic int* started; _Atomic int32_t* st; }* a = raw;
+    atomic_store_explicit(a->started, 1, memory_order_release);
+    int32_t s = keel_mpmc_chan_send_wait(a->ch, a->val, NULL, 0);
+    atomic_store_explicit(a->st, s, memory_order_release);
+    return NULL;
+}
+
+static void test_r1_p0_5_permit_and_close_drain(void) {
+    /* P0-5(a): permit.abort() with queued receiver R + queued sender S(99). */
+    void* ch = kova_chan1_create(true);
+    CHECK(ch != NULL);
+    CHECK(kova_chan1_try_op(ch, true, true, 0, NULL) == 1); /* reserve permit */
+    struct { void* ch; _Atomic int* started; _Atomic int32_t* st; _Atomic int64_t* val; } ra;
+    struct { void* ch; int64_t val; _Atomic int* started; _Atomic int32_t* st; } sa;
+    _Atomic int r_started = 0, s_started = 0;
+    _Atomic int32_t r_st = 0, s_st = 0;
+    _Atomic int64_t r_val = -1;
+    ra.ch = ch; ra.started = &r_started; ra.st = &r_st; ra.val = &r_val;
+    sa.ch = ch; sa.val = 99; sa.started = &s_started; sa.st = &s_st;
+    pthread_t tr, ts;
+    CHECK(pthread_create(&tr, NULL, recv_once_thread, &ra) == 0);
+    CHECK(pthread_create(&ts, NULL, send_once_thread, &sa) == 0);
+    while (!atomic_load(&r_started) || !atomic_load(&s_started)) keel_rt_host_sleep_ms(1);
+    keel_rt_host_sleep_ms(5);
+    kova_chan1_finish_permit(ch, false, 0); /* abort permit */
+    pthread_join(tr, NULL);
+    pthread_join(ts, NULL);
+    CHECK(atomic_load(&r_st) == 1 && atomic_load(&r_val) == 99);
+    CHECK(atomic_load(&s_st) == 1);
+    kova_chan1_destroy(ch);
+
+    /* P0-5(b): permit.send(77) after close() with 2 queued receivers R1, R2. */
+    void* ch2 = kova_chan1_create(true);
+    CHECK(kova_chan1_try_op(ch2, true, true, 0, NULL) == 1);
+    _Atomic int r1s = 0, r2s = 0;
+    _Atomic int32_t r1st = 0, r2st = 0;
+    _Atomic int64_t r1v = -1, r2v = -1;
+    ra.ch = ch2; ra.started = &r1s; ra.st = &r1st; ra.val = &r1v;
+    struct { void* ch; _Atomic int* started; _Atomic int32_t* st; _Atomic int64_t* val; } ra2 =
+        { ch2, &r2s, &r2st, &r2v };
+    pthread_t tr1, tr2;
+    CHECK(pthread_create(&tr1, NULL, recv_once_thread, &ra) == 0);
+    CHECK(pthread_create(&tr2, NULL, recv_once_thread, &ra2) == 0);
+    while (!atomic_load(&r1s) || !atomic_load(&r2s)) keel_rt_host_sleep_ms(1);
+    keel_rt_host_sleep_ms(5);
+    kova_chan1_close(ch2);
+    kova_chan1_finish_permit(ch2, true, 77);
+    pthread_join(tr1, NULL);
+    pthread_join(tr2, NULL);
+    int ready_n = (atomic_load(&r1st) == 1) + (atomic_load(&r2st) == 1);
+    int closed_n = (atomic_load(&r1st) == 4) + (atomic_load(&r2st) == 4);
+    CHECK(ready_n == 1 && closed_n == 1);
+    CHECK((atomic_load(&r1st) == 1 ? atomic_load(&r1v) : atomic_load(&r2v)) == 77);
+    kova_chan1_destroy(ch2);
+
+    /* P0-5(c): >16 waiters (32) drained on close after permit abort. */
+    void* ch3 = kova_chan1_create(true);
+    CHECK(kova_chan1_try_op(ch3, true, true, 0, NULL) == 1);
+    enum { WAITERS = 32 };
+    struct { void* ch; _Atomic int* started; _Atomic int32_t* st; _Atomic int64_t* val; } rargs[WAITERS];
+    _Atomic int ws[WAITERS];
+    _Atomic int32_t wst[WAITERS];
+    _Atomic int64_t wv[WAITERS];
+    pthread_t wth[WAITERS];
+    for (int i = 0; i < WAITERS; ++i) {
+        atomic_init(&ws[i], 0);
+        atomic_init(&wst[i], 0);
+        atomic_init(&wv[i], -1);
+        rargs[i].ch = ch3; rargs[i].started = &ws[i]; rargs[i].st = &wst[i]; rargs[i].val = &wv[i];
+        CHECK(pthread_create(&wth[i], NULL, recv_once_thread, &rargs[i]) == 0);
+    }
+    for (int i = 0; i < WAITERS; ++i) while (!atomic_load(&ws[i])) keel_rt_host_sleep_ms(1);
+    keel_rt_host_sleep_ms(10);
+    kova_chan1_close(ch3);
+    kova_chan1_finish_permit(ch3, false, 0); /* Must drain ALL 32 waiters, not just 16! */
+    for (int i = 0; i < WAITERS; ++i) {
+        pthread_join(wth[i], NULL);
+        CHECK(atomic_load(&wst[i]) == 4);
+    }
+    kova_chan1_destroy(ch3);
+    printf("  [OK] r1_p0_5_permit_and_close_drain (abort_rs, send_after_close, drain32)\n");
+}
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    void* ch;
+    int64_t val;
+    int64_t status;
+    bool shielded;
+    _Atomic int* parked;
+    _Atomic(void*)* task_out;
+    _Atomic int64_t* out_val;
+    _Atomic int64_t* out_st;
+} shield_wait_frame_t;
+
+static int32_t shield_wait_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    shield_wait_frame_t* f = (shield_wait_frame_t*)h;
+    if (h->state == 0) {
+        h->state = 1;
+        if (f->shielded) ctx->cancel_shield_depth += 1u;
+        atomic_store_explicit(f->task_out, ctx->sched_task_view, memory_order_release);
+        atomic_store_explicit(f->parked, 1, memory_order_release);
+        if (keel_sl_chan_recv_init(ctx, (int64_t)(uintptr_t)f->ch,
+                                   (int64_t)(uintptr_t)&f->val, &f->status)) {
+            return KEEL_POLL_TAILCALL;
+        }
+    }
+    if (f->shielded && ctx->cancel_shield_depth > 0u) ctx->cancel_shield_depth -= 1u;
+    atomic_store_explicit(f->out_val, f->val, memory_order_relaxed);
+    atomic_store_explicit(f->out_st, f->status, memory_order_release);
+    h->resume_fn = NULL;
+    h->state = 0xFFFFFFFFu;
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    return KEEL_POLL_READY;
+}
+
+static int32_t shield_wait_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
+    return KEEL_POLL_READY;
+}
+
+typedef struct {
+    void* ch;
+    bool shielded;
+    _Atomic int* parked;
+    _Atomic(void*)* task_out;
+    _Atomic int64_t* out_val;
+    _Atomic int64_t* out_st;
+} shield_wait_arg_t;
+
+static keel_coro_frame_hdr_t* shield_wait_init(keel_task_ctx_t* ctx, void* raw, void* out) {
+    (void)out;
+    shield_wait_arg_t* a = (shield_wait_arg_t*)raw;
+    uint32_t flags = 0;
+    shield_wait_frame_t* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
+    CHECK(f != NULL);
+    f->ch = a->ch;
+    f->val = -1;
+    f->status = 0;
+    f->shielded = a->shielded;
+    f->parked = a->parked;
+    f->task_out = a->task_out;
+    f->out_val = a->out_val;
+    f->out_st = a->out_st;
+    keel_coro_frame_link(ctx, &f->hdr, shield_wait_resume, shield_wait_destroy,
+                         "test.shield_wait", sizeof(*f), flags);
+    return &f->hdr;
+}
+
+static void test_r1_p0_4_coop_cancel_shield_chan1(void) {
+    extern int32_t kova_sl_wait_wake_cancel(void* task);
+    void* ch = keel_mpmc_chan_create(1);
+    void* sched = keel_sl_sched_create(2, 16);
+    CHECK(ch && sched);
+
+    /* Shielded task ignores cooperative cancel until value arrives. */
+    _Atomic int parked = 0;
+    _Atomic(void*) task_ptr = NULL;
+    _Atomic int64_t val = -1, st = -1;
+    shield_wait_arg_t a = { ch, true, &parked, &task_ptr, &val, &st };
+    CHECK(keel_sl_sched_spawn_frame(sched, (void*)shield_wait_init, &a, NULL) == 0);
+    while (!atomic_load(&parked)) keel_rt_host_sleep_ms(1);
+    keel_rt_host_sleep_ms(5);
+    void* t = atomic_load(&task_ptr);
+    CHECK(t != NULL);
+    CHECK(kova_sl_wait_wake_cancel(t) == 1);
+    CHECK(atomic_load_explicit(&((keel_sl_task_layout_t*)t)->run.destroying, memory_order_acquire) == 0u);
+    keel_rt_host_sleep_ms(5);
+    CHECK(atomic_load(&st) == -1); /* Still shielded and parked! */
+    CHECK(keel_mpmc_chan_send_wait(ch, 555, NULL, 0) == 1);
+    CHECK(keel_sl_sched_wait_idle(sched, 0) == 1);
+    CHECK(atomic_load(&st) == 1 && atomic_load(&val) == 555);
+
+    keel_sl_sched_destroy(sched);
+    keel_mpmc_chan_destroy(ch);
+    printf("  [OK] r1_p0_4_coop_cancel_shield_chan1\n");
+}
+
 int main(void) {
     printf("test_vt_channel_single\n");
     test_basic_drain_on_close();
@@ -396,6 +585,8 @@ int main(void) {
     test_select_winner_first();
     test_shutdown_discovers_parked_chan1_tasks();
     test_zero_sgate_pingpong();
+    test_r1_p0_5_permit_and_close_drain();
+    test_r1_p0_4_coop_cancel_shield_chan1();
     printf("PASS test_vt_channel_single\n");
     return 0;
 }

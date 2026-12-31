@@ -782,8 +782,11 @@ static void block_on_run_guarded(keel_task_ctx_t* ctx, keel_sl_sync_wait_t* sw,
     keel_cleanup_pop(&guard_node);
 }
 
+extern void kova_ws_flush_lifo_slot(void);
+
 void keel_sl_block_on_frame(keel_task_ctx_t* ctx, keel_coro_frame_hdr_t* root_frame) {
     if (!ctx) return;
+    kova_ws_flush_lifo_slot();
     keel_sl_sync_wait_t* sw = sync_wait_create();
     if (!sw) keel_rt_fatal_trap("failed to initialize sync block_on wait");
     block_on_run_guarded(ctx, sw, root_frame, NULL, NULL, NULL, false);

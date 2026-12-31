@@ -241,7 +241,7 @@ extern "C" fn kova_sl_task_try_park_atomic(sched: usize, task: usize, park_kind:
 extern "C" fn kova_sl_live_reg_insert(sched: usize, task: usize)
 extern "C" fn kova_sl_live_reg_remove(sched: usize, task: usize)
 extern "C" fn kova_sl_live_reg_retire_all(sched: usize)
-extern "C" fn kova_sl_task_cancel_atomic(task: usize) -> bool
+extern "C" fn kova_sl_task_cancel_atomic(task: usize, force_destroy: bool) -> bool
 extern "C" fn kova_sl_task_get_wait_mode(task: usize) -> u8
 extern "C" fn kova_sl_wave2_stat_inc_gate_park()
 extern "C" fn kova_sl_wave2_stat_inc_gate_wake()
@@ -635,7 +635,7 @@ fn sl_wait_cancel_drain(sched: usize, task: usize) {
 fn sl_wait_wake_cancel(task: usize) -> i32 {
     if task == 0 { return 0 }
     if unsafe { kova_sl_task_get_wait_mode(task) } == 1 {
-        return if unsafe { kova_sl_task_cancel_atomic(task) } { 1 } else { 0 }
+        return if unsafe { kova_sl_task_cancel_atomic(task, false) } { 1 } else { 0 }
     }
     let sched = sl_read[usize](task, T_SCHED)
     if sched == 0 { return 0 }
@@ -862,6 +862,9 @@ fn sl_complete(sched: usize, task: usize) {
     let _ = atomic_fetch_add_usize(sched + S_COMPLETED, 1)
     if METERED { sl_retire_locked(sched) }
     sl_unlock(sched)
+    if METERED {
+        unsafe { kova_sl_live_reg_remove(sched, task) }
+    }
     if !METERED {
         unsafe {
             kova_sl_live_reg_remove(sched, task)
@@ -1023,7 +1026,7 @@ pub fn park_decision(state: u32, kind: u32, wait: bool, timer: bool) -> u32 {
 fn sl_run(task: usize) {
     let sched = sl_read[usize](task, T_SCHED)
     let is_local = sl_read[bool](sched, S_LOCAL)
-    if is_local {
+    if is_local || atomic_load_u32(task + T_CANCEL_INFLIGHT, .Acquire) != 0 {
         unsafe { kova_sl_wave2_stat_inc_gate_resume_drain() }
         sl_wait_cancel_drain(sched, task)
     }
@@ -1080,7 +1083,7 @@ fn sl_run(task: usize) {
     }
 
     let park_kind = unsafe { sl_ffi_kova_sl_task_park_kind(task) }
-    if !is_local && unsafe { kova_sl_task_try_park_atomic(sched, task, park_kind) } {
+    if !is_local && !METERED && unsafe { kova_sl_task_try_park_atomic(sched, task, park_kind) } {
         if METERED && saved != 0 { sl_charge(previous_task, saved) }
         return
     }
@@ -1347,6 +1350,11 @@ fn sl_destroy_idle(sched: usize, task: usize, armed: bool) {
         if !reclaim_decision(cancel_status == PENDING, park_kind, frames) {
             sl_ffi_kova_sl_unbind_ctx(task)
             sl_set_current(previous)
+            if !sl_read[bool](sched, S_LOCAL) && !METERED && park_kind != 0 &&
+                kova_sl_task_try_park_atomic(sched, task, park_kind) {
+                if METERED && saved != 0 { sl_charge(previous_task, saved) }
+                return
+            }
             sl_lock(sched)
             sl_ffi_kova_sl_task_clear_park(task)
             if sl_state(task) == NOTIFIED || park_kind == 1 || park_kind == 0 {
@@ -1359,6 +1367,9 @@ fn sl_destroy_idle(sched: usize, task: usize, armed: bool) {
                     sl_write[u64](task, T_DEADLINE, park_deadline)
                     sl_ffi_kova_timer_insert(sl_read[usize](sched, S_TIMERS), task, park_deadline)
                 }
+                if !sl_read[bool](sched, S_LOCAL) {
+                    kova_sl_tc_force_parked_locked(task)
+                }
             }
             let _ = sl_publish_next_timer(sched)
             sl_signal(sched)
@@ -1367,6 +1378,11 @@ fn sl_destroy_idle(sched: usize, task: usize, armed: bool) {
             return
         }
         atomic_store_u32(task + T_STATE, CANCELLED, .Release)
+        let direct_done = if !sl_read[bool](sched, S_LOCAL) { kova_sl_tc_complete_direct(task) } else { true }
+        if !direct_done {
+            let _ = kova_sl_tc_begin_complete(task)
+            kova_sl_tc_drain_leases(task)
+        }
         // A sender could claim a wake between the first drain and the
         // cancellation hooks unlinking the last waiter. Keep the task and
         // scheduler alive until delivery releases that final reference.
@@ -1391,6 +1407,10 @@ fn sl_destroy_idle(sched: usize, task: usize, armed: bool) {
         atomic_fetch_add_i64_ordered((unsafe { kova_sl_stat_storage() }) + G_ACTIVE, -1, .AcqRel)
         if METERED { sl_retire_locked(sched) }
         sl_unlock(sched)
+        if !direct_done { kova_sl_tc_finish_complete(task) }
+        if METERED {
+            kova_sl_live_reg_remove(sched, task)
+        }
         if !METERED {
             kova_sl_live_reg_remove(sched, task)
             sl_ffi_kova_sl_task_free(task)

@@ -363,6 +363,57 @@ static void test_sharded_live_reg(void) {
     printf("  [OK] sharded_live_reg\n");
 }
 
+static void test_r1_p0_regressions(void) {
+    /* P0-2(a): Slab overflow (> 1024 + 256*W) must unlink from live_reg before free. */
+    void* s = kova_sl_sched_alloc(176, 1);
+    CHECK(s != NULL);
+    enum { BURST = 2400 };
+    void* tasks[BURST];
+    for (int i = 0; i < BURST; ++i) {
+        tasks[i] = kova_sl_task_alloc_for_sched(s, 256);
+        CHECK(tasks[i] != NULL);
+        ((keel_sl_task_layout_t*)tasks[i])->sched = (uintptr_t)s;
+        kova_sl_task_set_wait_mode(tasks[i], KOVA_WAIT_MODE_ATOMIC, 1ULL);
+        kova_sl_live_reg_insert(s, tasks[i]);
+    }
+    for (int i = 0; i < BURST; ++i) {
+        (void)kova_sl_tc_claim_scheduled(tasks[i]);
+        CHECK(kova_sl_tc_complete_direct(tasks[i]));
+        kova_sl_task_free(tasks[i]);
+    }
+    CHECK(kova_sl_live_reg_count(s) == 0u);
+    kova_sl_live_reg_retire_all(s); /* Must never UAF on overflow-freed tasks! */
+
+    /* P0-7(a) + P1-4: begin_arm from EARLY_NOTIFIED + fail-closed at GEN_MAX-1. */
+    void* t = kova_sl_task_alloc_for_sched(s, 256);
+    ((keel_sl_task_layout_t*)t)->sched = (uintptr_t)s;
+    kova_sl_tc_init(t, false);
+    kova_sl_tc_force_notified_locked(t);
+    CHECK(kova_tc_phase(kova_sl_tc_load(t)) == KOVA_TC_EARLY_NOTIFIED);
+    bool creq = false;
+    uint64_t g = kova_sl_tc_begin_arm(t, &creq);
+    CHECK(g != 0ULL && kova_tc_phase(kova_sl_tc_load(t)) == KOVA_TC_ARMING);
+    CHECK(kova_sl_tc_abort_arm(t, g) == KOVA_TC_ABORT_OK);
+
+    kova_sl_tc_test_set_gen(t, KOVA_TC_GEN_MAX - 1ULL);
+    CHECK(kova_sl_tc_begin_arm(t, &creq) == 0ULL);
+    kova_sl_tc_test_set_gen(t, KOVA_TC_GEN_MAX);
+    kova_sl_tc_force_notified_locked(t);
+    CHECK(kova_sl_tc_abort_arm(t, KOVA_TC_GEN_MAX) == KOVA_TC_ABORT_EXHAUSTED);
+
+    /* P0-4: cooperative cancel vs force_destroy never mutates t->run.destroying. */
+    kova_sl_tc_init(t, false);
+    CHECK(kova_sl_task_cancel_atomic(t, false));
+    CHECK(atomic_load_explicit(&((keel_sl_task_layout_t*)t)->run.destroying, memory_order_acquire) == 0u);
+    CHECK(!kova_sl_task_is_force_destroy(t));
+    CHECK(kova_sl_task_cancel_atomic(t, true));
+    CHECK(atomic_load_explicit(&((keel_sl_task_layout_t*)t)->run.destroying, memory_order_acquire) == 0u);
+    CHECK(kova_sl_task_is_force_destroy(t));
+    kova_sl_task_free(t);
+    kova_sl_sched_free(s);
+    printf("  [OK] r1_p0_regressions (slab_overflow=%d early_notified gen_max coop_cancel)\n", BURST);
+}
+
 int main(void) {
     printf("test_vt_park_linearization\n");
     test_tc_bit_layout_and_boundaries();
@@ -374,6 +425,7 @@ int main(void) {
     test_park_wake_cancel_4thread_race(100000);
 #endif
     test_sharded_live_reg();
+    test_r1_p0_regressions();
     printf("PASS test_vt_park_linearization\n");
     return 0;
 }

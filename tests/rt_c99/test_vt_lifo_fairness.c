@@ -196,6 +196,19 @@ static keel_coro_frame_hdr_t* bg_init(keel_task_ctx_t* ctx, void* raw, void* out
     return &f->hdr;
 }
 
+static void native_pp_entry(void* raw) {
+    struct native_pp_arg { void* in; void* out; _Atomic int* stop; int n; }* a = raw;
+    for (int i = 1; i <= a->n; ++i) {
+        CHECK(keel_mpmc_chan_send_wait(a->in, i, NULL, 0) == 1);
+        int64_t v = -1;
+        CHECK(keel_mpmc_chan_recv_wait(a->out, &v, NULL, 0) == 1);
+        CHECK(v == i);
+    }
+    atomic_store_explicit(a->stop, 1, memory_order_release);
+    keel_mpmc_chan_close(a->in);
+    keel_mpmc_chan_close(a->out);
+}
+
 int main(void) {
     printf("test_vt_lifo_fairness\n");
     void* req = keel_mpmc_chan_create(1);
@@ -249,6 +262,29 @@ int main(void) {
            (long long)atomic_load(&rtts),
            (unsigned long long)elapsed_ms,
            (unsigned long long)s.lifo_inline_dispatches);
+
+    /* P0-3: Native coro waking stackless peer on W=1 must never strand peer in lifo_slot. */
+    keel_ws_sched_t* ws = keel_ws_sched_create(1, 16);
+    CHECK(ws != NULL);
+    extern void* kova_sl_attach(uintptr_t pool, size_t max_tasks);
+    void* sl_sched = kova_sl_attach((uintptr_t)ws, 16);
+    CHECK(sl_sched != NULL);
+    void* c_in = keel_mpmc_chan_create(1);
+    void* c_out = keel_mpmc_chan_create(1);
+    CHECK(c_in && c_out);
+    _Atomic int n_stop = 0;
+    _Atomic int64_t n_rtts = 0;
+    pp_arg_t a_sl = { c_in, c_out, &n_stop, &n_rtts, false };
+    CHECK(keel_sl_sched_spawn_frame(sl_sched, (void*)pp_init, &a_sl, NULL) == 0);
+    struct native_pp_arg { void* in; void* out; _Atomic int* stop; int n; } np = { c_in, c_out, &n_stop, 200 };
+    CHECK(keel_ws_sched_spawn(ws, native_pp_entry, &np) == KEEL_SPAWN_OK);
+    CHECK(keel_ws_sched_wait_idle(ws, (int64_t)(keel_monotonic_now_ns() + 5000000000ULL)) == 1);
+    CHECK(keel_sl_sched_wait_idle(sl_sched, (int64_t)(keel_monotonic_now_ns() + 5000000000ULL)) == 1);
+    keel_sl_sched_destroy(sl_sched);
+    keel_ws_sched_destroy(ws);
+    keel_mpmc_chan_destroy(c_in);
+    keel_mpmc_chan_destroy(c_out);
+    printf("  [OK] native_coro_lifo_no_deadlock (n=200)\n");
     printf("PASS test_vt_lifo_fairness\n");
     return 0;
 }

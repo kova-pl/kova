@@ -1089,15 +1089,31 @@ static void ch1_deliver_wakes(const kova_ch1_wake_t* wakes, size_t count) {
     }
 }
 
+void kova_chan1_lock(void* ch) {
+    kova_chan1_t* c = (kova_chan1_t*)ch;
+    if (c) keel_lightlock_lock(&c->lock);
+}
+
+void kova_chan1_unlock(void* ch) {
+    kova_chan1_t* c = (kova_chan1_t*)ch;
+    if (c) keel_lightlock_unlock(&c->lock);
+}
+
 static void ch1_finish_generic_node_locked(kova_chan1_gen_node_t* g) {
-    if (g->generic_node) {
-        uint8_t* wn = (uint8_t*)g->generic_node;
+    /* P0-6(a): Invoke retire_fn strictly BEFORE publishing wn->done = 1 (release)
+     * so the waiter cannot free the waiter struct while retire_fn still accesses it. */
+    void (*retire_fn)(void*) = g->retire_fn;
+    void* waiter = g->generic_waiter;
+    uint8_t* wn = (uint8_t*)g->generic_node;
+    if (wn) {
         *(uintptr_t*)(wn + KOVA_WN_PREV) = 0u;
         *(uintptr_t*)(wn + KOVA_WN_QUEUE) = 0u;
-        atomic_store_explicit((_Atomic uint8_t*)(wn + KOVA_WN_DONE), 1u, memory_order_release);
     }
-    if (g->retire_fn && g->generic_waiter) {
-        g->retire_fn(g->generic_waiter);
+    if (retire_fn && waiter) {
+        retire_fn(waiter);
+    }
+    if (wn) {
+        atomic_store_explicit((_Atomic uint8_t*)(wn + KOVA_WN_DONE), 1u, memory_order_release);
     }
 }
 
@@ -1167,8 +1183,8 @@ static void ch1_pump_senders_locked(kova_chan1_t* c, kova_ch1_wake_t* wakes,
         if (used >= 1ULL) break;
         if (c->flags & KOVA_CH1_CLOSED) break;
         kova_chan1_node_t* s = c->send_head;
-        ch1_q_unlink(&c->send_head, &c->send_tail, s);
         if (s->is_reserve) {
+            ch1_q_unlink(&c->send_head, &c->send_tail, s);
             if (s->kind == KOVA_CH1_NODE_GENERIC) {
                 kova_chan1_gen_node_t* g = (kova_chan1_gen_node_t*)s;
                 kova_ch1_wake_t wk = {0};
@@ -1199,9 +1215,16 @@ static void ch1_pump_senders_locked(kova_chan1_t* c, kova_ch1_wake_t* wakes,
             };
             continue;
         }
+        /* P0-5(a): For direct senders, prefer handing off directly to a waiting
+         * receiver (using address-ordered dual op lock for generic/generic pairs)
+         * before buffering into c->slot so receivers never strand. */
         if (s->kind == KOVA_CH1_NODE_COMPACT) {
-            c->slot = s->value;
-            c->flags |= KOVA_CH1_OCCUPIED;
+            ch1_q_unlink(&c->send_head, &c->send_tail, s);
+            bool handed = ch1_handoff_to_recv_locked(c, s->value, wakes, wake_count, max_wakes);
+            if (!handed) {
+                c->slot = s->value;
+                c->flags |= KOVA_CH1_OCCUPIED;
+            }
             atomic_store_explicit(&s->outcome, SL_WAIT_READY, memory_order_release);
             wakes[(*wake_count)++] = (kova_ch1_wake_t){
                 .is_generic = 0u,
@@ -1210,29 +1233,155 @@ static void ch1_pump_senders_locked(kova_chan1_t* c, kova_ch1_wake_t* wakes,
                 .status = SL_WAIT_READY,
             };
             kova_sl_wave2_stat_inc_chan1_handoff();
+            if (handed) continue;
             break;
         }
         kova_chan1_gen_node_t* g = (kova_chan1_gen_node_t*)s;
-        kova_ch1_wake_t wk = {0};
-        void* op = g->generic_op;
-        bool won = false;
-        if (op) {
-            kova_wait_op_lock(op);
-            if (keel_wait_op_outcome((keel_wait_op_t*)op) == SL_WAIT_PENDING) {
+        void* sop = g->generic_op;
+        if (!sop) {
+            ch1_q_unlink(&c->send_head, &c->send_tail, s);
+            bool handed = ch1_handoff_to_recv_locked(c, g->base.value, wakes, wake_count, max_wakes);
+            if (!handed) {
                 c->slot = g->base.value;
                 c->flags |= KOVA_CH1_OCCUPIED;
-                wk.is_generic = 1u;
-                wk.waker = keel_wait_op_claim_locked((keel_wait_op_t*)op, (keel_wait_outcome_t)SL_WAIT_READY, g->generic_arm, 0u);
-                won = true;
             }
-            kova_wait_op_unlock(op);
+            atomic_store_explicit(&g->base.outcome, SL_WAIT_READY, memory_order_release);
             ch1_finish_generic_node_locked(g);
-        } else {
+            free(g);
+            if (handed) continue;
+            break;
+        }
+        /* Generic sender with select op: try waiting receivers first with dual-op locking. */
+        if (*wake_count + 2u > max_wakes) break;
+        bool s_done = false;
+        bool handed = false;
+        kova_chan1_node_t* r = c->recv_head;
+        while (r && *wake_count + 2u <= max_wakes) {
+            kova_chan1_node_t* next_r = r->next;
+            if (r->kind == KOVA_CH1_NODE_COMPACT) {
+                kova_wait_op_lock(sop);
+                if (keel_wait_op_outcome((keel_wait_op_t*)sop) != SL_WAIT_PENDING) {
+                    kova_wait_op_unlock(sop);
+                    ch1_q_unlink(&c->send_head, &c->send_tail, s);
+                    ch1_finish_generic_node_locked(g);
+                    free(g);
+                    s_done = true;
+                    break;
+                }
+                ch1_q_unlink(&c->send_head, &c->send_tail, s);
+                ch1_q_unlink(&c->recv_head, &c->recv_tail, r);
+                if (r->out_slot) *r->out_slot = g->base.value;
+                atomic_store_explicit(&r->outcome, SL_WAIT_READY, memory_order_release);
+                keel_carrier_waker_t sw = keel_wait_op_claim_locked((keel_wait_op_t*)sop, (keel_wait_outcome_t)SL_WAIT_READY, g->generic_arm, 0u);
+                kova_wait_op_unlock(sop);
+                ch1_finish_generic_node_locked(g);
+                free(g);
+                wakes[(*wake_count)++] = (kova_ch1_wake_t){
+                    .is_generic = 0u,
+                    .task_view = r->task_view,
+                    .wait_gen = r->wait_gen,
+                    .status = SL_WAIT_READY,
+                };
+                if (sw.target) wakes[(*wake_count)++] = (kova_ch1_wake_t){ .is_generic = 1u, .waker = sw };
+                kova_sl_wave2_stat_inc_chan1_handoff();
+                s_done = true;
+                handed = true;
+                break;
+            }
+            kova_chan1_gen_node_t* rg = (kova_chan1_gen_node_t*)r;
+            void* rop = rg->generic_op;
+            if (rop == sop) {
+                r = next_r;
+                continue;
+            }
+            if (!rop) {
+                kova_wait_op_lock(sop);
+                if (keel_wait_op_outcome((keel_wait_op_t*)sop) != SL_WAIT_PENDING) {
+                    kova_wait_op_unlock(sop);
+                    ch1_q_unlink(&c->send_head, &c->send_tail, s);
+                    ch1_finish_generic_node_locked(g);
+                    free(g);
+                    s_done = true;
+                    break;
+                }
+                ch1_q_unlink(&c->send_head, &c->send_tail, s);
+                ch1_q_unlink(&c->recv_head, &c->recv_tail, r);
+                if (rg->base.out_slot) *rg->base.out_slot = g->base.value;
+                atomic_store_explicit(&rg->base.outcome, SL_WAIT_READY, memory_order_release);
+                keel_carrier_waker_t sw = keel_wait_op_claim_locked((keel_wait_op_t*)sop, (keel_wait_outcome_t)SL_WAIT_READY, g->generic_arm, 0u);
+                kova_wait_op_unlock(sop);
+                ch1_finish_generic_node_locked(rg);
+                free(rg);
+                ch1_finish_generic_node_locked(g);
+                free(g);
+                if (sw.target) wakes[(*wake_count)++] = (kova_ch1_wake_t){ .is_generic = 1u, .waker = sw };
+                s_done = true;
+                handed = true;
+                break;
+            }
+            /* Dual-op address-ordered lock under c->lock. */
+            if ((uintptr_t)sop < (uintptr_t)rop) {
+                kova_wait_op_lock(sop);
+                kova_wait_op_lock(rop);
+            } else {
+                kova_wait_op_lock(rop);
+                kova_wait_op_lock(sop);
+            }
+            bool s_ok = (keel_wait_op_outcome((keel_wait_op_t*)sop) == SL_WAIT_PENDING);
+            bool r_ok = (keel_wait_op_outcome((keel_wait_op_t*)rop) == SL_WAIT_PENDING);
+            if (!s_ok) {
+                ch1_q_unlink(&c->send_head, &c->send_tail, s);
+                kova_wait_op_unlock(rop);
+                kova_wait_op_unlock(sop);
+                ch1_finish_generic_node_locked(g);
+                free(g);
+                s_done = true;
+                break;
+            }
+            if (!r_ok) {
+                ch1_q_unlink(&c->recv_head, &c->recv_tail, r);
+                kova_wait_op_unlock(rop);
+                kova_wait_op_unlock(sop);
+                ch1_finish_generic_node_locked(rg);
+                free(rg);
+                r = next_r;
+                continue;
+            }
+            ch1_q_unlink(&c->send_head, &c->send_tail, s);
+            ch1_q_unlink(&c->recv_head, &c->recv_tail, r);
+            if (rg->base.out_slot) *rg->base.out_slot = g->base.value;
+            keel_carrier_waker_t rw = keel_wait_op_claim_locked((keel_wait_op_t*)rop, (keel_wait_outcome_t)SL_WAIT_READY, rg->generic_arm, 0u);
+            keel_carrier_waker_t sw = keel_wait_op_claim_locked((keel_wait_op_t*)sop, (keel_wait_outcome_t)SL_WAIT_READY, g->generic_arm, 0u);
+            kova_wait_op_unlock(rop);
+            kova_wait_op_unlock(sop);
+            ch1_finish_generic_node_locked(rg);
+            free(rg);
+            ch1_finish_generic_node_locked(g);
+            free(g);
+            if (rw.target) wakes[(*wake_count)++] = (kova_ch1_wake_t){ .is_generic = 1u, .waker = rw };
+            if (sw.target) wakes[(*wake_count)++] = (kova_ch1_wake_t){ .is_generic = 1u, .waker = sw };
+            s_done = true;
+            handed = true;
+            break;
+        }
+        if (s_done) {
+            if (handed) continue;
+            continue;
+        }
+        /* No waiting receiver matched; buffer sender's value into c->slot. */
+        ch1_q_unlink(&c->send_head, &c->send_tail, s);
+        kova_ch1_wake_t wk = {0};
+        bool won = false;
+        kova_wait_op_lock(sop);
+        if (keel_wait_op_outcome((keel_wait_op_t*)sop) == SL_WAIT_PENDING) {
             c->slot = g->base.value;
             c->flags |= KOVA_CH1_OCCUPIED;
+            wk.is_generic = 1u;
+            wk.waker = keel_wait_op_claim_locked((keel_wait_op_t*)sop, (keel_wait_outcome_t)SL_WAIT_READY, g->generic_arm, 0u);
             won = true;
-            ch1_finish_generic_node_locked(g);
         }
+        kova_wait_op_unlock(sop);
+        ch1_finish_generic_node_locked(g);
         free(g);
         if (won && wk.waker.target) wakes[(*wake_count)++] = wk;
         if (won) break;
@@ -1320,21 +1469,41 @@ static int32_t ch1_try_locked(kova_chan1_t* c, bool send, bool reserve,
     return SL_WAIT_PENDING;
 }
 
-void kova_chan1_close(void* ch) {
-    kova_chan1_t* c = (kova_chan1_t*)ch;
-    if (!c) return;
+static inline bool ch1_has_closed_waiters_locked(const kova_chan1_t* c) {
+    if ((c->flags & KOVA_CH1_CLOSED) == 0u) return false;
+    return (c->send_head != NULL) ||
+           (((c->flags & KOVA_CH1_OCCUPIED) == 0u) && c->reserved == 0ULL && c->recv_head != NULL);
+}
+
+static void ch1_drain_closed_all(kova_chan1_t* c) {
     for (;;) {
         kova_ch1_wake_t wakes[16];
         size_t n = 0u;
         keel_lightlock_lock(&c->lock);
-        c->flags |= KOVA_CH1_CLOSED;
+        if (!ch1_has_closed_waiters_locked(c)) {
+            keel_lightlock_unlock(&c->lock);
+            return;
+        }
         ch1_drain_closed_locked(c, wakes, &n, 16u);
-        bool more = (c->send_head != NULL) ||
-                    (((c->flags & KOVA_CH1_OCCUPIED) == 0u) && c->reserved == 0ULL && c->recv_head != NULL);
+        bool more = ch1_has_closed_waiters_locked(c);
         keel_lightlock_unlock(&c->lock);
         ch1_deliver_wakes(wakes, n);
-        if (!more) break;
+        if (!more) return;
     }
+}
+
+void kova_chan1_close(void* ch) {
+    kova_chan1_t* c = (kova_chan1_t*)ch;
+    if (!c) return;
+    kova_ch1_wake_t wakes[16];
+    size_t n = 0u;
+    keel_lightlock_lock(&c->lock);
+    c->flags |= KOVA_CH1_CLOSED;
+    ch1_drain_closed_locked(c, wakes, &n, 16u);
+    bool more = ch1_has_closed_waiters_locked(c);
+    keel_lightlock_unlock(&c->lock);
+    ch1_deliver_wakes(wakes, n);
+    if (more) ch1_drain_closed_all(c);
 }
 
 void kova_chan1_finish_permit(void* ch, bool send, int64_t value) {
@@ -1342,6 +1511,7 @@ void kova_chan1_finish_permit(void* ch, bool send, int64_t value) {
     if (!c) return;
     kova_ch1_wake_t wakes[16];
     size_t n = 0u;
+    bool more_closed = false;
     keel_lightlock_lock(&c->lock);
     if (c->reserved == 0ULL) {
         keel_lightlock_unlock(&c->lock);
@@ -1358,6 +1528,9 @@ void kova_chan1_finish_permit(void* ch, bool send, int64_t value) {
         if (!ch1_handoff_to_recv_locked(c, value, wakes, &n, 16u)) {
             c->slot = value;
             c->flags |= KOVA_CH1_OCCUPIED;
+        } else if ((c->flags & KOVA_CH1_CLOSED) != 0u) {
+            /* P0-5(b): After handing off to R1 on a closed channel, drain R2+! */
+            ch1_drain_closed_locked(c, wakes, &n, 16u);
         }
     } else {
         ch1_pump_senders_locked(c, wakes, &n, 16u);
@@ -1365,8 +1538,10 @@ void kova_chan1_finish_permit(void* ch, bool send, int64_t value) {
             ch1_drain_closed_locked(c, wakes, &n, 16u);
         }
     }
+    more_closed = ch1_has_closed_waiters_locked(c);
     keel_lightlock_unlock(&c->lock);
     ch1_deliver_wakes(wakes, n);
+    if (more_closed) ch1_drain_closed_all(c);
 }
 
 int32_t kova_chan1_try_op(void* ch, bool send, bool reserve, int64_t value, int64_t* out_slot) {
@@ -1376,8 +1551,10 @@ int32_t kova_chan1_try_op(void* ch, bool send, bool reserve, int64_t value, int6
     size_t n = 0u;
     keel_lightlock_lock(&c->lock);
     int32_t st = ch1_try_locked(c, send, reserve, value, out_slot, wakes, &n, 16u);
+    bool more_closed = ch1_has_closed_waiters_locked(c);
     keel_lightlock_unlock(&c->lock);
     ch1_deliver_wakes(wakes, n);
+    if (more_closed) ch1_drain_closed_all(c);
     return st;
 }
 
@@ -1593,8 +1770,10 @@ int32_t kova_chan1_generic_probe(void* ch, void* waiter, void* limits, void* win
     size_t n = 0u;
     keel_lightlock_lock(&c->lock);
     int32_t st = ch1_try_locked(c, send, reserve, val, out_slot, wakes, &n, 16u);
+    bool more_closed = ch1_has_closed_waiters_locked(c);
     keel_lightlock_unlock(&c->lock);
     ch1_deliver_wakes(wakes, n);
+    if (more_closed) ch1_drain_closed_all(c);
     if (st != SL_WAIT_PENDING && winner) *(size_t*)winner = arm;
     return st;
 }
@@ -1621,13 +1800,16 @@ void kova_chan1_generic_register(void* ch, void* waiter) {
     /* Mandatory registration-time recheck under c->lock with winner-first op claim. */
     int32_t st = ch1_try_for_op_locked(c, send, reserve, val, out_slot, op, arm, &self_wk, wakes, &n, 16u);
     if (st != SL_WAIT_PENDING) {
+        bool more_closed = ch1_has_closed_waiters_locked(c);
         *(uintptr_t*)(wn + KOVA_WN_PREV) = 0u;
         *(uintptr_t*)(wn + KOVA_WN_QUEUE) = 0u;
-        atomic_store_explicit((_Atomic uint8_t*)(wn + KOVA_WN_DONE), 1u, memory_order_release);
+        /* P0-6(a): Invoke retire_fn strictly BEFORE publishing wn->done = 1. */
         if (retire_fn) retire_fn(waiter);
+        atomic_store_explicit((_Atomic uint8_t*)(wn + KOVA_WN_DONE), 1u, memory_order_release);
         keel_lightlock_unlock(&c->lock);
         if (self_wk.waker.target && n < 16u) wakes[n++] = self_wk;
         ch1_deliver_wakes(wakes, n);
+        if (more_closed) ch1_drain_closed_all(c);
         return;
     }
     kova_chan1_gen_node_t* g = (kova_chan1_gen_node_t*)calloc(1, sizeof(*g));
@@ -1687,11 +1869,13 @@ int32_t kova_chan1_wait_blocking(void* ch, int64_t value, int64_t* out_slot,
     if (reserve && !c->permits) return 6;
     kova_ch1_wake_t wakes[16];
     size_t n = 0u;
-    if (!cancel && deadline == 0) {
+    if (!cancel && deadline == 0 && keel_task_shield_state().deadline_ns == 0) {
         keel_lightlock_lock(&c->lock);
         int32_t st = ch1_try_locked(c, send, reserve, value, out_slot, wakes, &n, 16u);
+        bool more_closed = ch1_has_closed_waiters_locked(c);
         keel_lightlock_unlock(&c->lock);
         ch1_deliver_wakes(wakes, n);
+        if (more_closed) ch1_drain_closed_all(c);
         if (st != SL_WAIT_PENDING) {
             kova_sl_wave2_stat_inc_chan1_fast();
             return st;
@@ -1708,9 +1892,7 @@ static void kova_chan1_cancel_cb(void* arg) {
     if (!cw) return;
     kova_chan1_t* c = (kova_chan1_t*)cw->ch;
     if (!c) return;
-    bool force_destroy = cw->node.task_view &&
-        atomic_load_explicit((_Atomic uint8_t*)&((keel_sl_task_layout_t*)cw->node.task_view)->run.destroying,
-                             memory_order_acquire) != 0u;
+    bool force_destroy = cw->node.task_view && kova_sl_task_is_force_destroy(cw->node.task_view);
     if (cw->node.shielded && !force_destroy) return;
     bool removed = false;
     keel_lightlock_lock(&c->lock);
@@ -1726,12 +1908,21 @@ static void kova_chan1_cancel_cb(void* arg) {
     }
 }
 
+static void ch1_drain_abort_arm(void* task_view, uint64_t wait_gen) {
+    for (;;) {
+        int32_t ar = kova_sl_tc_abort_arm(task_view, wait_gen);
+        if (ar != KOVA_TC_ABORT_HELD) break;
+        keel_wait_spin_yield();
+    }
+}
+
 static int32_t sl_chan1_wait_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
     sl_chan1_wait_t* cw = (sl_chan1_wait_t*)h;
+    kova_chan1_t* c = (kova_chan1_t*)cw->ch;
+    void* task_view = cw->node.task_view;
     int32_t st = atomic_load_explicit(&cw->node.outcome, memory_order_acquire);
     if (st == SL_WAIT_PENDING) {
         if (!cw->node.shielded && sl_effective_canceled(ctx)) {
-            kova_chan1_t* c = (kova_chan1_t*)cw->ch;
             keel_lightlock_lock(&c->lock);
             if (cw->node.linked) {
                 if (cw->node.is_send) ch1_q_unlink(&c->send_head, &c->send_tail, &cw->node);
@@ -1742,7 +1933,8 @@ static int32_t sl_chan1_wait_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* c
                 st = atomic_load_explicit(&cw->node.outcome, memory_order_acquire);
             }
             keel_lightlock_unlock(&c->lock);
-        } else {
+        } else if (h->state == 0) {
+            /* Initial arm already transitioned ctrl -> ARMING in kova_chan1_sl_wait. */
             h->state = 1;
             h->async_hdr.suspend_point = 1;
             ctx->park_kind = KEEL_SL_PARK_WAIT_OP;
@@ -1751,23 +1943,60 @@ static int32_t sl_chan1_wait_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* c
             ctx->park_cancel_arg = cw;
             kova_sl_note_suspend();
             return KEEL_POLL_PENDING;
+        } else {
+            /* P0-7(b): Re-park after a non-terminal wake (e.g. shielded cancel / spurious wake):
+             * re-check outcome and transition RUNNING/EARLY_NOTIFIED -> ARMING under c->lock! */
+            keel_lightlock_lock(&c->lock);
+            st = atomic_load_explicit(&cw->node.outcome, memory_order_acquire);
+            if (st == SL_WAIT_PENDING && task_view) {
+                bool creq = false;
+                uint64_t new_gen = kova_sl_tc_begin_arm(task_view, &creq);
+                if (new_gen == 0ULL) {
+                    if (cw->node.linked) {
+                        if (cw->node.is_send) ch1_q_unlink(&c->send_head, &c->send_tail, &cw->node);
+                        else ch1_q_unlink(&c->recv_head, &c->recv_tail, &cw->node);
+                    }
+                    st = SL_WAIT_CLOSED;
+                    atomic_store_explicit(&cw->node.outcome, st, memory_order_release);
+                    keel_lightlock_unlock(&c->lock);
+                } else if (!cw->node.shielded && (creq || sl_effective_canceled(ctx))) {
+                    if (cw->node.linked) {
+                        if (cw->node.is_send) ch1_q_unlink(&c->send_head, &c->send_tail, &cw->node);
+                        else ch1_q_unlink(&c->recv_head, &c->recv_tail, &cw->node);
+                    }
+                    cw->node.wait_gen = new_gen;
+                    st = SL_WAIT_CANCELED;
+                    atomic_store_explicit(&cw->node.outcome, st, memory_order_release);
+                    keel_lightlock_unlock(&c->lock);
+                } else {
+                    cw->node.wait_gen = new_gen;
+                    ctx->park_cancel_fn = kova_chan1_cancel_cb;
+                    ctx->park_cancel_arg = cw;
+                    kova_sl_task_set_wait_mode(task_view, KOVA_WAIT_MODE_ATOMIC, new_gen);
+                    keel_lightlock_unlock(&c->lock);
+                    h->state = 1;
+                    h->async_hdr.suspend_point = 1;
+                    ctx->park_kind = KEEL_SL_PARK_WAIT_OP;
+                    ctx->park_deadline_ns = 0ULL;
+                    kova_sl_note_suspend();
+                    return KEEL_POLL_PENDING;
+                }
+            } else {
+                keel_lightlock_unlock(&c->lock);
+            }
         }
     }
-    /* Wait completed synchronously or after wake! */
-    void* task_view = cw->node.task_view;
+    /* P0-7(c): Drain active cancel leases strictly BEFORE clearing park_cancel_fn/arg or wait_mode! */
     uint64_t wait_gen = cw->node.wait_gen;
+    if (task_view) {
+        ch1_drain_abort_arm(task_view, wait_gen);
+    }
     if (ctx->park_cancel_arg == cw) {
         ctx->park_cancel_fn = NULL;
         ctx->park_cancel_arg = NULL;
         keel_sl_park_clear(ctx);
     }
     if (task_view) {
-        /* If aborted before ever parking (h->state == 0), transition ARMING/EARLY_NOTIFIED -> RUNNING. */
-        if (h->state == 0) {
-            while (kova_sl_tc_abort_arm(task_view, wait_gen) == KOVA_TC_ABORT_HELD) {
-                keel_wait_spin_yield();
-            }
-        }
         kova_sl_task_set_wait_mode(task_view, KOVA_WAIT_MODE_LEGACY, 0ULL);
     }
     if (cw->out) *cw->out = st;
@@ -1791,20 +2020,17 @@ static int32_t sl_chan1_wait_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* 
         }
         keel_lightlock_unlock(&c->lock);
     }
+    /* P0-7(c): Drain active cancel leases strictly BEFORE clearing park_cancel_fn/arg or wait_mode! */
+    if (cw->node.task_view) {
+        ch1_drain_abort_arm(cw->node.task_view, cw->node.wait_gen);
+    }
     if (owner && owner->park_cancel_arg == cw) {
         owner->park_cancel_fn = NULL;
         owner->park_cancel_arg = NULL;
         keel_sl_park_clear(owner);
     }
     if (cw->node.task_view) {
-        uint64_t wait_gen = cw->node.wait_gen;
         kova_sl_task_set_wait_mode(cw->node.task_view, KOVA_WAIT_MODE_LEGACY, 0ULL);
-        uint32_t ph = kova_tc_phase(kova_sl_tc_load(cw->node.task_view));
-        if (ph == KOVA_TC_ARMING || ph == KOVA_TC_EARLY_NOTIFIED) {
-            while (kova_sl_tc_abort_arm(cw->node.task_view, wait_gen) == KOVA_TC_ABORT_HELD) {
-                keel_wait_spin_yield();
-            }
-        }
     }
     if ((h->flags & KEEL_CORO_HDR_EMBEDDED_CHAN1) == 0u) {
         keel_task_frame_free(owner, h, h->async_hdr.frame_size, h->flags);
@@ -1835,8 +2061,8 @@ keel_coro_frame_hdr_t* kova_chan1_sl_wait(keel_task_ctx_t* ctx, void* ch, int64_
         if (wide) *wide = 6;
         return NULL;
     }
-    /* Route cancel-token / deadline waits through generic waitop frame. */
-    if (cancel != NULL || deadline != 0) {
+    /* P1-2: Route cancel-token, deadline, or timed cancel-shield waits through generic waitop frame. */
+    if (cancel != NULL || deadline != 0 || (ctx && ctx->cancel_shield_deadline != 0ULL)) {
         sl_waitop_frame_t* f = single_wait(ctx);
         int32_t st = kova_sl_arm_mpmc_chan(ch, value, slot, send, reserve, cancel, deadline,
                                            &ctx->wait_op, ctx, f->state, &f->deadline_ns);
@@ -1850,8 +2076,10 @@ keel_coro_frame_hdr_t* kova_chan1_sl_wait(keel_task_ctx_t* ctx, void* ch, int64_
     keel_lightlock_lock(&c->lock);
     int32_t st = ch1_try_locked(c, send, reserve, value, slot, wakes, &n, 16u);
     if (st != SL_WAIT_PENDING) {
+        bool more_closed = ch1_has_closed_waiters_locked(c);
         keel_lightlock_unlock(&c->lock);
         ch1_deliver_wakes(wakes, n);
+        if (more_closed) ch1_drain_closed_all(c);
         kova_sl_wave2_stat_inc_chan1_fast();
         if (st == SL_WAIT_READY) kova_sl_record_ready();
         if (out) *out = st;
@@ -1931,13 +2159,12 @@ keel_coro_frame_hdr_t* kova_chan1_sl_wait(keel_task_ctx_t* ctx, void* ch, int64_
         if (wide) *wide = SL_WAIT_CLOSED;
         return NULL;
     }
-    if (creq && !shielded) {
-        while (kova_sl_tc_abort_arm(task_view, gen) == KOVA_TC_ABORT_HELD) {
-            keel_wait_spin_yield();
-        }
+    if ((creq || (!shielded && sl_effective_canceled(ctx))) && !shielded) {
+        /* Unlock c->lock BEFORE draining cancel leases to avoid ABBA with kova_chan1_cancel_cb. */
+        keel_lightlock_unlock(&c->lock);
+        ch1_drain_abort_arm(task_view, gen);
         ctx->park_cancel_fn = NULL;
         ctx->park_cancel_arg = NULL;
-        keel_lightlock_unlock(&c->lock);
         if ((flags & KEEL_CORO_HDR_EMBEDDED_CHAN1) == 0u) {
             keel_task_frame_free(ctx, cw, sizeof(*cw), flags);
         }

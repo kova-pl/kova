@@ -170,10 +170,11 @@ bool kova_sched_edf_enqueue(ws_worker_t* worker, keel_sl_task_layout_t* task) {
     bool empty = !q->count && !q->cleanup.head && !q->queue[NORMAL].head &&
                  !q->queue[HIGH].head && !q->queue[BACKGROUND].head;
     bool accepted = true;
-    if (task->sched_deadline_ns && !task->run.destroying) {
+    bool destroying = atomic_load_explicit(&task->run.destroying, memory_order_acquire) != 0u;
+    if (task->sched_deadline_ns && !destroying) {
         accepted = heap_push(q, task);
     } else {
-        unsigned lane = task->run.destroying ? CLEANUP :
+        unsigned lane = destroying ? CLEANUP :
                         task->sched_priority <= BACKGROUND ? task->sched_priority : NORMAL;
         fifo_t* queue = fifo(q, lane);
         task->run.next_ready = 0;

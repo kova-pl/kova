@@ -280,6 +280,16 @@ _Static_assert(sizeof(keel_task_ctx_t) == 512, "hot TaskLocalCtx fits 8 cache li
 /* The stackless Kova implementation addresses these records by byte offset.
  * Keep a C mirror beside the constants in runtime/coro/stackless.kova so a
  * change to either side fails during compilation. */
+#if !defined(KEEL_LIKELY)
+#if defined(__GNUC__) || defined(__clang__)
+#define KEEL_LIKELY(x)   __builtin_expect(!!(x), 1)
+#define KEEL_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define KEEL_LIKELY(x)   (x)
+#define KEEL_UNLIKELY(x) (x)
+#endif
+#endif
+
 typedef struct keel_sl_sched_layout {
     uint64_t gate;
     uint64_t park;
@@ -289,7 +299,7 @@ typedef struct keel_sl_sched_layout {
     uint64_t ready_tail;
     uint64_t wait_head;
     uint64_t wait_tail;
-    uint64_t active;
+    _Atomic uint64_t active;
     uint64_t spawned;
     uint64_t completed;
     uint64_t limit;
@@ -299,7 +309,10 @@ typedef struct keel_sl_sched_layout {
     uint8_t draining;
     uint8_t reserved[5];
     uint64_t owner;
-    uint64_t ready_count, rejected_cap, admission, cleanup_count, parked_count;
+    _Atomic uint64_t ready_count;
+    uint64_t rejected_cap, admission;
+    _Atomic uint64_t cleanup_count;
+    uint64_t parked_count;
     uint64_t in_flight_submits, drain_wakes;
 } keel_sl_sched_layout_t;
 
@@ -313,7 +326,7 @@ typedef struct keel_run_header {
     uint8_t budget;
     uint8_t timer_armed;
     uint8_t wait_armed;
-    uint8_t destroying;
+    _Atomic uint8_t destroying;
     uint8_t wait_linked;
     uint8_t reserved_link[3];
     _Atomic uint32_t obs_wait_gen;
@@ -344,7 +357,7 @@ typedef struct keel_sl_task_layout {
     uint64_t frame_head;
     uint64_t carrier;
     uint64_t deadline;
-    uint64_t status;
+    _Atomic int64_t status;
     uint64_t wait_channel;
     keel_run_header_t run;
     uint64_t reactor_timer;
@@ -486,9 +499,10 @@ enum {
 };
 
 enum {
-    KOVA_TC_ABORT_OK    = 0,
-    KOVA_TC_ABORT_HELD  = 1,
-    KOVA_TC_ABORT_STALE = 2,
+    KOVA_TC_ABORT_OK        = 0,
+    KOVA_TC_ABORT_HELD      = 1,
+    KOVA_TC_ABORT_STALE     = 2,
+    KOVA_TC_ABORT_EXHAUSTED = 3,
 };
 
 enum {
@@ -577,7 +591,8 @@ void kova_sl_task_set_wait_mode(void* task, uint8_t mode, uint64_t active_gen);
 uint8_t kova_sl_task_get_wait_mode(void* task);
 uint64_t kova_sl_task_get_active_gen(void* task);
 void kova_sl_wait_wake_ctrl(void* task, uint64_t gen, int32_t status);
-bool kova_sl_task_cancel_atomic(void* task);
+bool kova_sl_task_cancel_atomic(void* task, bool force_destroy);
+bool kova_sl_task_is_force_destroy(void* task);
 bool kova_sl_task_try_park_atomic(void* sched, void* task, uint32_t park_kind);
 void kova_sl_ready_publish_atomic(void* sched, void* task, bool wake);
 void kova_sl_tc_wake_count_hint(void);
@@ -592,6 +607,8 @@ void kova_sl_set_inline_budget(uint8_t* budget_ptr, bool* handoff_ptr);
 
 /* Capacity-1 specialized channel (implemented in rt_stackless_park.c). */
 bool kova_chan1_is(const void* ch);
+void kova_chan1_lock(void* ch);
+void kova_chan1_unlock(void* ch);
 void* kova_chan1_create(bool permits);
 void kova_chan1_destroy(void* ch);
 void kova_chan1_close(void* ch);

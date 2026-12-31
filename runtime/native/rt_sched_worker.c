@@ -454,6 +454,24 @@ void kova_ws_get_batch_metrics(keel_ws_sched_t* pool, kova_ws_batch_metrics_t* o
     }
 }
 
+static void worker_flush_lifo_slot(ws_worker_t* worker) {
+    if (!worker || !worker->lifo_slot) return;
+    ready_task_t* leftover = worker->lifo_slot;
+    worker->lifo_slot = NULL;
+    if (!kova_sched_deque_push(&worker->deque, (uintptr_t)leftover)) {
+        kova_sched_mail_push(worker, KEEL_MAIL_STEALABLE,
+                             (keel_sl_task_layout_t*)((uintptr_t)leftover & ~SL_TAG));
+    }
+    kova_sched_idle_publish(worker->sched, worker, false);
+}
+
+void kova_ws_flush_lifo_slot(void) {
+    ws_worker_t* w = current_worker;
+    if (!w) return;
+    w->lifo_enabled = false;
+    worker_flush_lifo_slot(w);
+}
+
 ws_worker_t* kova_ws_current_worker_fast(void) {
     return current_worker;
 }
@@ -883,7 +901,7 @@ void kova_sched_worker_main(void* arg) {
         kova_sched_obs_boundary(&worker->obs);
         ready_task_t* task = worker_wait_for_work(worker);
         if (!task) break;
-        worker->lifo_enabled = true;
+        worker->lifo_enabled = !((uintptr_t)task & SL_TAG) ? false : true;
         worker->lifo_streak = 0u;
         worker->inline_handoff = false;
         worker->inline_budget = (uint8_t)KOVA_COOP_BUDGET_INIT;
@@ -893,13 +911,14 @@ void kova_sched_worker_main(void* arg) {
             bool native = !((uintptr_t)task & SL_TAG);
             if (native) atomic_fetch_add_explicit(&sched->native_workers, 1, memory_order_relaxed);
             if (sched->sysmon) kova_sched_sysmon_progress(worker, true);
-            worker->dispatching = true;
+            worker->lifo_enabled = !native && (worker->lifo_streak < KOVA_MAX_LIFO_POLLS_PER_TICK);
+            worker->dispatching = !native;
             kova_sched_dispatch_task(sched, &worker->obs, task);
             worker->dispatching = false;
             if (sched->sysmon) kova_sched_sysmon_progress(worker, false);
             if (native) atomic_fetch_sub_explicit(&sched->native_workers, 1, memory_order_relaxed);
 
-            if (__builtin_expect(!worker->lifo_slot, 1)) break;
+            if (KEEL_LIKELY(!worker->lifo_slot)) break;
             bool need_service = (worker->lifo_streak >= KOVA_MAX_LIFO_POLLS_PER_TICK) ||
                                 (worker->inline_budget == 0u) ||
                                 (atomic_load_explicit(&sched->next_timer_ns, memory_order_relaxed) != UINT64_MAX);
@@ -917,14 +936,8 @@ void kova_sched_worker_main(void* arg) {
                 }
             }
             if (need_service || !worker->lifo_enabled) {
-                ready_task_t* leftover = worker->lifo_slot;
-                worker->lifo_slot = NULL;
                 worker->lifo_enabled = false;
-                if (!kova_sched_deque_push(&worker->deque, (uintptr_t)leftover)) {
-                    kova_sched_mail_push(worker, KEEL_MAIL_STEALABLE,
-                                         (keel_sl_task_layout_t*)((uintptr_t)leftover & ~SL_TAG));
-                }
-                kova_sched_idle_publish(sched, worker, false);
+                worker_flush_lifo_slot(worker);
                 break;
             }
             task = worker->lifo_slot;
@@ -1006,6 +1019,7 @@ bool kova_sched_help_one(void) {
     ready_sched_t* sched = caller->sched;
     ws_worker_t* worker = sched->local_obs ? NULL : current_worker;
     if (worker) {
+        worker_flush_lifo_slot(worker);
         (void)tick_worker_wheel(worker);
         keel_os_mutex_lock(&sched->admission.gate);
         tick_stackless_locked(sched);
@@ -1024,8 +1038,19 @@ bool kova_sched_help_one(void) {
         return true;
     }
     if (worker) worker_count_dispatch(worker, stolen);
+    bool saved_lifo = worker ? worker->lifo_enabled : false;
+    bool saved_disp = worker ? worker->dispatching : false;
+    if (worker) {
+        worker->lifo_enabled = false;
+        worker->dispatching = false;
+    }
     ++depth;
     kova_sched_dispatch_task(sched, kova_sched_obs_running, task);
     --depth;
+    if (worker) {
+        worker_flush_lifo_slot(worker);
+        worker->lifo_enabled = saved_lifo;
+        worker->dispatching = saved_disp;
+    }
     return true;
 }

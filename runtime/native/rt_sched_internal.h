@@ -314,6 +314,7 @@ bool kova_sched_edf_remove(ws_worker_t* worker, keel_sl_task_layout_t* task);
 bool kova_sched_sysmon_register(ready_sched_t* sched, uint32_t limit);
 void kova_sched_sysmon_progress(ws_worker_t* worker, bool running);
 void kova_sched_sysmon_stop(ready_sched_t* sched);
+void kova_ws_flush_lifo_slot(void);
 
 /* Native callbacks and stackless continuations use the same deque.
  * Tag opaque queue values only. Untag before accessing either payload. */
