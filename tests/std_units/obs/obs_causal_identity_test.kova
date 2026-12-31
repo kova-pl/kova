@@ -133,3 +133,84 @@ fn test_causal_identity_strict_correlation() {
     events.drop()
     symbols.drop()
 }
+
+@test("correlate_causal_recording prefers parent SpanOp.Enter when out-of-order and reports Wait/Wake BuildIdMismatch")
+fn test_causal_span_enter_preference_and_wait_build_mismatch() {
+    let build_a = BuildIdentity.new("build-sha-1111aaaa", "epoch-1", 0x1000)
+    let build_b = BuildIdentity.new("build-sha-2222bbbb", "epoch-2", 0x2000)
+    let dom = DomainId.new(10)
+    let task_a = TaskId.from_parts(201, 1)
+    let task_b = TaskId.from_parts(202, 1)
+
+    let mut symbols = Vec[SourceLocEntry].new()
+    let mut events = Vec[RecordedCausalEvent].new()
+
+    // (a) Parent Span Exit (101) arrives BEFORE Parent Span Enter (102); child Span (103) must link to 102!
+    let mut parent_exit = ObsEventRecord.span_exit(100, task_a, 1, 2, 6001, 0, "parent_op", 500, 1_500)
+    parent_exit.domain_id = dom
+    events.push(RecordedCausalEvent.new(101, 0, build_a.build_id, 0, 0, 1, 1, parent_exit))
+
+    let mut parent_enter = ObsEventRecord.span_enter(100, task_a, 1, 2, 6001, 0, "parent_op", 1_000)
+    parent_enter.domain_id = dom
+    events.push(RecordedCausalEvent.new(102, 0, build_a.build_id, 0, 0, 1, 2, parent_enter))
+
+    let mut child_enter = ObsEventRecord.span_enter(101, task_a, 1, 2, 6002, 6001, "child_op", 1_200)
+    child_enter.domain_id = dom
+    events.push(RecordedCausalEvent.new(103, 0, build_a.build_id, 0, 0, 1, 3, child_enter))
+
+    // (b) Parent Span with ONLY Exit (201) and no Enter: child Span (202) falls back to 201.
+    let mut only_exit = ObsEventRecord.span_exit(100, task_a, 1, 2, 7001, 0, "exit_only", 100, 2_000)
+    only_exit.domain_id = dom
+    events.push(RecordedCausalEvent.new(201, 0, build_a.build_id, 0, 0, 1, 4, only_exit))
+
+    let mut fallback_child = ObsEventRecord.span_enter(101, task_a, 1, 2, 7002, 7001, "fallback_child", 1_900)
+    fallback_child.domain_id = dom
+    events.push(RecordedCausalEvent.new(202, 0, build_a.build_id, 0, 0, 1, 5, fallback_child))
+
+    // (c) Cross-build WaitBegin (build_b) vs Wake (build_a) on same resource_id=8801 -> BuildIdMismatch + rejection!
+    let mut wait_other_build = ObsEventRecord.wait_edge(101, task_a, task_b, WaitWakeOp.LockContended, 8801, 1, "cross_lock", 3_000)
+    wait_other_build.domain_id = dom
+    events.push(RecordedCausalEvent.new(301, 0, build_b.build_id, 0, 8801, 1, 6, wait_other_build))
+
+    let mut wake_build_a = ObsEventRecord.wake_edge(101, task_a, task_b, 8801, 50, "cross_lock", 3_100)
+    wake_build_a.domain_id = dom
+    events.push(RecordedCausalEvent.new(302, 0, build_a.build_id, 0, 8801, 1, 7, wake_build_a))
+
+    // (d) Same-build Wake with no WaitBegin on resource_id=8802 -> MissingWaitBegin!
+    let mut wake_missing = ObsEventRecord.wake_edge(101, task_a, task_b, 8802, 50, "missing_lock", 3_200)
+    wake_missing.domain_id = dom
+    events.push(RecordedCausalEvent.new(303, 0, build_a.build_id, 0, 8802, 1, 8, wake_missing))
+
+    let report = correlate_causal_recording(events.as_slice(), symbols.as_slice())
+
+    // (a) Child 103 MUST connect to Enter 102, NEVER Exit 101!
+    assert(report.has_edge_kind(102, 103, CausalEdgeKind.SpanParentChild))
+    assert(!report.has_edge(101, 103))
+
+    // (b) Fallback child 202 connects to Exit 201 when no Enter exists.
+    assert(report.has_edge_kind(201, 202, CausalEdgeKind.SpanParentChild))
+
+    // (c) & (d) Verify exact gap reasons and reused_resource_rejections counter.
+    assert(report.reused_resource_rejections >= 1)
+    let mut saw_302_build_mismatch = false
+    let mut saw_303_missing_wait = false
+    let mut gi: i64 = 0
+    while gi < report.gaps.len() {
+        let g = report.gaps[gi]
+        if g.child_event_id == 302 && g.expected_parent_id == 8801 {
+            assert_eq(causal_gap_reason_name(g.reason), "build_id_mismatch")
+            saw_302_build_mismatch = true
+        }
+        if g.child_event_id == 303 && g.expected_parent_id == 8802 {
+            assert_eq(causal_gap_reason_name(g.reason), "missing_wait_begin")
+            saw_303_missing_wait = true
+        }
+        gi += 1
+    }
+    assert(saw_302_build_mismatch)
+    assert(saw_303_missing_wait)
+
+    drop(move report)
+    events.drop()
+    symbols.drop()
+}

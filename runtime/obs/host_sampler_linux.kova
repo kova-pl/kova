@@ -122,6 +122,41 @@ pub fn classify_carrier_spin_and_skew(
     return WD_RUNNING
 }
 
+// Exact overflow-free floor((r * 10000) / d) for 0 <= r < d, d > 0 without u128.
+@no_alloc
+@no_suspend
+fn mul_div_10000_u64(r: u64, d: u64) -> u64 {
+    if r == 0 {
+        return 0
+    }
+    if r <= 1844674407370955 {
+        return (r * 10000) / d
+    }
+    // 10000 == 0x2710 (14 bits: MSB = 8192).
+    let mut q: u64 = 0
+    let mut rem: u64 = 0
+    let mut bit: u64 = 8192
+    while bit > 0 {
+        q = q + q
+        if rem >= d - rem {
+            rem = rem - (d - rem)
+            q = q + 1
+        } else {
+            rem = rem + rem
+        }
+        if (10000 & bit) != 0 {
+            if rem >= d - r {
+                rem = rem - (d - r)
+                q = q + 1
+            } else {
+                rem = rem + r
+            }
+        }
+        bit = bit >> 1
+    }
+    return q
+}
+
 // R-Frag low-frequency summary: separates true live-object leak from allocator retained pages.
 @no_alloc
 @no_suspend
@@ -134,10 +169,12 @@ pub fn reconcile_allocator_fragmentation(
     } else {
         0
     }
-    let ratio_bps: u32 = if allocator_resident_bytes > 0 {
-        builtin.lossy_to[u32]((frag * 10000) / allocator_resident_bytes)
-    } else {
+    let ratio_bps: u32 = if allocator_resident_bytes == 0 {
         0
+    } else if frag == allocator_resident_bytes {
+        10000
+    } else {
+        builtin.lossy_to[u32](mul_div_10000_u64(frag, allocator_resident_bytes))
     }
     // >= 30% retained gap with bounded active bytes indicates allocator page retention fragmentation.
     let is_frag = ratio_bps >= 3000 && frag >= 1048576
@@ -156,5 +193,18 @@ pub fn cgroup_quota_ratio_bps(quota_us: i64, period_us: i64) -> i64 {
     if quota_us <= 0 || period_us <= 0 {
         return -1
     }
-    return (quota_us * 10000) / period_us
+    let max_i64: i64 = 9223372036854775807
+    let q = quota_us / period_us
+    if q > 922337203685477 {
+        return max_i64
+    }
+    let r = quota_us % period_us
+    let frac = builtin.lossy_to[i64](
+        mul_div_10000_u64(builtin.lossy_to[u64](r), builtin.lossy_to[u64](period_us))
+    )
+    let base = q * 10000
+    if base > max_i64 - frac {
+        return max_i64
+    }
+    return base + frac
 }

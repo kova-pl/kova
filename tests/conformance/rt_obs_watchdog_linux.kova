@@ -3,7 +3,7 @@ package tests.conformance.rt_obs_watchdog_linux
 import rt.obs.host_sampler_linux.{
     LinuxHostPressureWindow, WorkerHeartbeatScalar,
     WD_RUNNING, WD_STALLED_OVER_5MS, WD_HOST_PREEMPTED, WD_SAMPLER_STALLED,
-    classify_worker_stall,
+    cgroup_quota_ratio_bps, classify_worker_stall, reconcile_allocator_fragmentation,
 }
 
 @test("watchdog separates a stalled worker from host pressure and sampler delay")
@@ -27,4 +27,30 @@ fn test_stall_classification() {
     host.psi_cpu_some_bps = 2500
     assert(classify_worker_stall(hb, 6000000, 1000000, host) == WD_HOST_PREEMPTED)
     assert(classify_worker_stall(hb, 51000001, 1000000, host) == WD_SAMPLER_STALLED)
+}
+
+@test("reconcile_allocator_fragmentation and cgroup_quota_ratio_bps handle extreme 64-bit boundaries without overflow")
+fn test_frag_and_cgroup_ratio_overflow_boundaries() {
+    let f_all = reconcile_allocator_fragmentation(0, 2_000_000_000_000_000)
+    assert_eq(f_all.fragmentation_ratio_bps, 10000)
+    assert(f_all.is_retained_page_frag)
+
+    let f_half = reconcile_allocator_fragmentation(1_000_000_000_000_000, 2_000_000_000_000_000)
+    assert_eq(f_half.fragmentation_ratio_bps, 5000)
+    assert(f_half.is_retained_page_frag)
+
+    let f_max = reconcile_allocator_fragmentation(1, 18446744073709551615)
+    assert_eq(f_max.fragmentation_ratio_bps, 9999)
+    assert(f_max.is_retained_page_frag)
+
+    let f_zero = reconcile_allocator_fragmentation(0, 0)
+    assert_eq(f_zero.fragmentation_ratio_bps, 0)
+    assert(!f_zero.is_retained_page_frag)
+
+    assert_eq(cgroup_quota_ratio_bps(1_000_000_000_000_000, 100_000), 100_000_000_000_000)
+    assert_eq(cgroup_quota_ratio_bps(9_223_372_036_854_775_807, 1), 9_223_372_036_854_775_807)
+    assert_eq(cgroup_quota_ratio_bps(0, 100_000), -1)
+    assert_eq(cgroup_quota_ratio_bps(-5, 100_000), -1)
+    assert_eq(cgroup_quota_ratio_bps(100_000, 0), -1)
+    assert_eq(cgroup_quota_ratio_bps(100_000, -1), -1)
 }
