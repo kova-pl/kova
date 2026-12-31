@@ -12,13 +12,13 @@ import stage1.verify.manager_refinement.{Permission, ProviderChecklist, refineme
 import stage1.verify.manager_tcb.{PremiseReceipt, approved_review, receipt_digest, reviewed, review_key}
 import stage1.verify.manager_transfer.{check_transfer_body}
 import stage1.verify.proof_encap
-import stage1.verify.proof_session.{FunctionProof, proof_frame}
+import stage1.verify.proof_session.{FunctionProof, ProofSession, manager_record, proof_frame}
 import stage1.verify.termination.{hir_fn_is_recursive}
 import stage1.verify.semantic_closure.{SemanticGraph}
 import stage1.verify.semantic_hir.{proof_symbol, proof_expression}
 import std.collections.{Vec}
 import std.crypto.{sha256_hex}
-import std.os.{env_get}
+import std.process.{env_get}
 import std.text.{parse_i64, byte_slice, find_byte_offset, contains, ends_with}
 
 pub const MANAGER_SEMANTICS: String = "manager-boundary/v2"
@@ -164,6 +164,8 @@ pub struct ManagerProofEnvironment {
     pub dependency: String,
     pub error: String,
     pub imports_provider: bool,
+    pub record: String = "",
+    pub restored: bool = false,
     receipts: DomainVec[PremiseReceipt],
     pub permission: Permission,
     theorem: String,
@@ -457,12 +459,12 @@ fn cleanup_covered(hir: TypedHir, f: HirFunc, bundle: FnVerifyBundle) -> bool {
 // contexts. Require the exact provider's consistency witness as well as
 // postconditions. Never attest an exported script or a restored record.
 pub fn discharge_managers(mut env: ManagerProofEnvironment, hir: TypedHir, proof: FunctionProof,
-                          theorem: String, unroll: i64, results: DomainVec[ManagerEvidence]) -> bool {
+                          theorem: String, session: ProofSession, results: DomainVec[ManagerEvidence]) -> bool {
     if env.dependency == "" { return true }
     if env.error != "" || !proof.solved() || proof.bundle.uses_builtin_assume || !proof.matches(theorem) { return false }
     let verification = env.graph.context
     let mode = proof.bundle.proof_mode
-    let Some(coverage) = solver_coverage(proof.bundle, unroll) else { return false }
+    let Some(coverage) = solver_coverage(proof.bundle, session.unroll) else { return false }
     let mut audits = Vec[PremiseReceipt].new()
     for r in env.receipts { audits.push(r) }
     if audits.len() != proof.bundle.trusted_premises.len() { return false }
@@ -527,6 +529,10 @@ pub fn discharge_managers(mut env: ManagerProofEnvironment, hir: TypedHir, proof
     let client = ProofCertificate { theorem_digest: env.theorem, assumptions: move assumptions,
         verification_context: verification, bounds: coverage, evidence_digest: evidence, solver_status: SolverStatus.Proved }
     if env.graph.attest_client(client).is_err() || !is_accepted(accept_proof_certificate(client, env.graph)) { return false }
+    let (record, restored) = manager_record(session, proof, client, env.graph, env.receipts)
+    if record == "" { return false }
+    env.record = record
+    env.restored = restored
     for b in env.bindings {
         let Some(c) = env.graph.get_provider(b.claim.package_id, b.claim.module_id) else { return false }
         results.push(ManagerEvidence { operation: b.claim.module_id, contract: b.claim.contract_digest,

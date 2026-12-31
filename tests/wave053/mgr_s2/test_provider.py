@@ -159,6 +159,42 @@ exec "{}" "$@"
                               first["verifier_version"], status=10)
         self.assertIn("revoked Manager", revoked["results"][0]["detail"])
 
+    def test_persisted_graph_and_receipt_require_live_matches(self):
+        receipt = self.path.with_suffix(".receipt.json")
+        cold = self.verify(PROVIDER, "caller", "--emit-receipt", receipt)
+        self.assertEqual(cold["manager_cache_hits"], 0)
+        saved = receipt.read_text()
+        record, = json.loads(saved)["manager_proofs"]
+        provider, = record["providers"]
+        self.assertTrue(provider["discharged"])
+        self.assertEqual(record["premises"], [])
+        self.assertEqual(self.verify(PROVIDER)["manager_cache_hits"], 1)
+        cache = Path(self.env["KOVA_VERIFY_CACHE_DIR"])
+        entry, = [p for p in cache.glob("*.proof") if b"kova.manager.proof.v1" in p.read_bytes()]
+        original = entry.read_bytes()
+        entry.write_bytes(original.replace(b'"discharged":true', b'"discharged":false'))
+        self.assertEqual(self.verify(PROVIDER)["manager_cache_hits"], 0)
+        self.assertEqual(entry.read_bytes(), original)
+        for digest in (provider["implementation_digest"], record["client"]["evidence_digest"]):
+            receipt.write_text(saved.replace(digest, "0" * 64))
+            invalid = self.verify(PROVIDER, "caller", "--check-receipt", receipt, status=11)
+            self.assertIn("Manager certificate", json.dumps(invalid))
+        receipt.write_text(saved.replace('"premises":[]', '"premises":[{}]'))
+        self.verify(PROVIDER, "caller", "--check-receipt", receipt, status=11)
+
+    def test_reviewed_premise_array_round_trip(self):
+        self.approve(self.verify(UNSAFE, "release", status=10)["manager_tcb"][0])
+        receipt = self.path.with_suffix(".receipt.json")
+        cold = self.verify(UNSAFE, "release", "--emit-receipt", receipt)
+        warm = self.verify(UNSAFE, "release")
+        self.assertEqual(warm["manager_cache_hits"], 1)
+        self.assertEqual(warm["manager_tcb"], cold["manager_tcb"])
+        saved = receipt.read_text()
+        self.assertEqual(json.loads(saved)["manager_proofs"][0]["premises"], cold["manager_tcb"])
+        self.verify(UNSAFE, "release", "--check-receipt", receipt)
+        receipt.write_text(saved.replace("audit-17", "audit-18"))
+        self.verify(UNSAFE, "release", "--check-receipt", receipt, status=11)
+
     def test_premises_never_enter_client_solver(self):
         for name in ("release", "caller"):
             report = self.verify(UNSAFE, name, status=10)

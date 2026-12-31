@@ -2,6 +2,9 @@
 //! no mutable access to the authoritative registry or implementation map.
 package stage1.verify.manager_certificate_io
 
+import stage1.build_dag_json.{BuildJsonCursor, build_json_raw, build_canonical_json}
+import stage1.verify.manager_tcb.{PremiseReceipt, reviewed, write_receipt}
+import std.json.{JsonBuilder}
 import stage1.verify.proof_encap
 import stage1.verify.proof_api.{SiteKey, VerifiedFactTable}
 import stage1.storage.vec.{DomainVec}
@@ -72,4 +75,72 @@ pub fn revoke_changed(mut facts: VerifiedFactTable, sites: DomainVec[ManagerPubl
         }
     }
     return changed
+}
+
+// A single atomic target record. Premises preserve multiplicity and order,
+// including distinct uses of the same reviewed primitive.
+pub fn premise_array(items: DomainVec[PremiseReceipt]) -> String {
+    let mut out = JsonBuilder.new()
+    defer out.close()
+    out.begin_array()
+    for r in items { write_receipt(mut out, r) }
+    out.end_array()
+    return out.finish()
+}
+
+pub fn encode_manager_record(client: ProofCertificate, graph: ResolvedPackageGraph,
+                             items: DomainVec[PremiseReceipt]) -> String {
+    let mut out = JsonBuilder.new()
+    defer out.close()
+    out.begin_object()
+    out.field_str("schema", "kova.manager.proof.v1")
+    out.field_raw("client", proof_cert_to_json(client))
+    out.begin_field_array("providers")
+    for dep in client.assumptions.as_slice() {
+        let Some(p) = graph.get_provider(dep.package_id, dep.module_id) else { return "" }
+        out.elem_raw(provider_cert_to_json(p[0]))
+    }
+    out.end_array()
+    out.field_raw("premises", premise_array(items))
+    out.end_object()
+    return out.finish()
+}
+
+// Restore only after live discharge. The graph and reviewed premise list
+// are invocation-owned. No disk data can populate either trust source.
+pub fn restore_manager_record(raw: String, client: ProofCertificate, graph: ResolvedPackageGraph,
+                              items: DomainVec[PremiseReceipt]) -> bool {
+    if raw == "" || build_json_raw(raw, "premises") != premise_array(items) { return false }
+    for r in items { if !reviewed(r) { return false } }
+    let c = build_json_raw(raw, "client")
+    if !is_accepted(check_cached_client(c, client.theorem_digest, graph)) { return false }
+    let providers = BuildJsonCursor.create(build_json_raw(raw, "providers"))
+    defer providers.close()
+    providers.expect_array_start() catch { return false }
+    for dep in client.assumptions.as_slice() {
+        if !(providers.next_array_elem() catch { return false }) { return false }
+        let p = providers.read_raw_value() catch { return false }
+        if !matches_live_provider(p, dep, graph) { return false }
+    }
+    if providers.next_array_elem() catch { return false } { return false }
+    // Reject duplicates, unknown fields, alternate encodings and suffixes.
+    return raw == encode_manager_record(client, graph, items)
+}
+
+pub fn record_array(records: DomainVec[String]) -> String {
+    let mut out = JsonBuilder.new()
+    defer out.close()
+    out.begin_array()
+    for raw in records { out.elem_raw(raw) }
+    out.end_array()
+    return out.finish()
+}
+
+// Compare with the independently validated canonical records from this run.
+pub fn matches_manager_receipt(raw: String, records: DomainVec[String], items: DomainVec[PremiseReceipt]) -> bool {
+    if records.is_empty() && items.is_empty() && build_json_raw(raw, "manager_proofs") == "" &&
+       build_json_raw(raw, "manager_tcb") == "" { return true }
+    if build_canonical_json(raw).is_err() { return false }
+    return build_json_raw(raw, "manager_proofs") == record_array(records) &&
+        build_json_raw(raw, "manager_tcb") == premise_array(items)
 }

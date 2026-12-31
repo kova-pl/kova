@@ -1,6 +1,9 @@
 //! Proof service shared by native verification and incremental consumers.
 package stage1.verify.proof_session
 
+import stage1.verify.manager_certificate_io.{encode_manager_record, restore_manager_record}
+import stage1.verify.manager_tcb.{PremiseReceipt}
+import stage1.verify.proof_encap.{ProofCertificate, ResolvedPackageGraph}
 import stage1.verify_cache.{read_proved, publish_proved}
 import stage1.kova_hir_model.{TypedHir, HirFunc, HirContract, HIR_CONTRACT_INVARIANT, HIR_CONTRACT_LOOP_INVARIANT, HIR_EFLAG_SUBSLICE, HIR_EXPR_BINARY, HIR_EXPR_INDEX, HIR_EXPR_UNARY}
 import stage1.kova_hir_pool.{hir_fmt_u32, hir_i64, hir_u32, HIR_NONE}
@@ -152,6 +155,20 @@ fn encode_axioms(mut out: Buf, items: DomainVec[UsedAxiomRecord]) {
         out.append(semantic_field(item.axiom_id) + semantic_field(item.symbol) +
             semantic_field(item.family) + semantic_field(item.source_loc) + semantic_field(item.kernel_version))
     }
+}
+
+// Unsigned Manager records can restore the certified projection, never
+// solver outcomes. Even a valid record requires fresh registry attestations.
+pub fn manager_record(session: ProofSession, proof: FunctionProof, client: ProofCertificate,
+                      graph: ResolvedPackageGraph, premises: DomainVec[PremiseReceipt]) -> (String, bool) {
+    if session.manager_dependency == "" || !proof.solved() { return ("", false) }
+    let key = "manager:v1:" + proof.key.format()
+    let cached = read_proved(session.root, key)
+    if restore_manager_record(cached, client, graph, premises) { return (cached, true) }
+    let raw = encode_manager_record(client, graph, premises)
+    if !restore_manager_record(raw, client, graph, premises) { return ("", false) }
+    let _ = publish_proved(session.root, key, raw)
+    return (raw, false)
 }
 
 pub fn save_function(session: ProofSession, proof: FunctionProof) {

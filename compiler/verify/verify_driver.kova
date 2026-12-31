@@ -20,7 +20,7 @@
 //!   INFRA_ERROR   | infra_error   |  2   | Invalid CLI usage, compile/contract error, missing solver, solver crash, or I/O error
 package stage1.verify.verify_driver
 
-import stage1.verify.manager_certificate_io.{ManagerPublication, revoke_changed}
+import stage1.verify.manager_certificate_io.{ManagerPublication, revoke_changed, matches_manager_receipt, record_array, premise_array}
 import stage1.verify.manager_refinement.{Permission}
 import stage1.verify.manager_tcb.{PremiseReceipt, write_receipt}
 import stage1.verify.manager_provider.{MANAGER_SEMANTICS, ManagerEvidence, resolve_managers, prepare_managers, discharge_managers}
@@ -388,6 +388,8 @@ pub struct VerifyReport {
     pub manager_sites: DomainVec[ManagerPublication],
     pub manager_receipts: DomainVec[PremiseReceipt],
     pub manager_evidence: DomainVec[ManagerEvidence],
+    pub manager_records: DomainVec[String],
+    pub manager_hits: i64 = 0,
     pub outstanding_managers: i64 = 0,
     pub dep_digests: DomainVec[String],
     pub lock_digests: DomainVec[String],
@@ -447,6 +449,7 @@ impl VerifyReport {
             source_file_digests: DomainVec[String].with_capacity(4),
             target_fn_fingerprints: DomainVec[String].with_capacity(16),
             manager_sites: DomainVec[ManagerPublication].new(),
+            manager_records: DomainVec[String].new(),
             manager_receipts: DomainVec[PremiseReceipt].new(),
             manager_evidence: DomainVec[ManagerEvidence].new(),
             dep_digests: DomainVec[String].with_capacity(8),
@@ -1130,8 +1133,13 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
             })
         }
 
-        let accepted = fn_all_proved && discharge_managers(mut managers, hir, proof, key.format(), unroll, report.manager_evidence)
-        if accepted && managers.dependency != "" { report.outstanding_managers -= 1 }
+        let accepted = fn_all_proved && discharge_managers(mut managers, hir, proof, key.format(), session, report.manager_evidence)
+        if accepted && managers.dependency != "" {
+            report.outstanding_managers -= 1
+            report.manager_records.push(managers.record)
+            report.cert_entries.push("manager-proof:" + sha256_hex(managers.record))
+            if managers.restored { report.manager_hits += 1 }
+        }
         if accepted && managers.permission == Permission.Optimize { session.accepted_manager_key = key.format() }
         if fn_all_proved && !accepted {
             fn_all_proved = false
@@ -1314,6 +1322,10 @@ pub fn verify_finalize_report(
                         cached, report.invalidation, report.identity, live,
                         report.axioms_source, live_ax_pairs, report.stale_reasons, report.affected_targets,
                     )
+                    if !matches_manager_receipt(raw, report.manager_records, report.manager_receipts) {
+                        report.stale_reasons.push("Manager certificate or premise array mismatch")
+                        fresh = false
+                    }
                     if report.outstanding_managers != 0 {
                         report.stale_reasons.push("Manager discharge missing or failed")
                         fresh = false
@@ -1327,6 +1339,7 @@ pub fn verify_finalize_report(
                     }
                     if !fresh {
                         report.manager_evidence.clear()
+                        report.manager_records.clear()
                         report.is_stale = true
                         report.receipt_fresh = false
                     } else {
@@ -1970,6 +1983,7 @@ pub fn verify_format_json(report: VerifyReport) -> String {
         jb.end_object()
     }
     jb.end_array()
+    jb.field_i64("manager_cache_hits", report.manager_hits)
     jb.field_i64("function_cache_hits", report.function_hits)
     jb.field_i64("vc_cache_hits", report.vc_hits)
     write_framework_fields(jb, report.framework)
@@ -2335,6 +2349,10 @@ pub fn verify_format_receipt_json(report: VerifyReport) -> String {
     defer jb.close()
     jb.begin_object()
     jb.field_str("schema", VERIFY_RECEIPT_SCHEMA)
+    if !report.manager_records.is_empty() || !report.manager_receipts.is_empty() {
+        jb.field_raw("manager_proofs", record_array(report.manager_records))
+        jb.field_raw("manager_tcb", premise_array(report.manager_receipts))
+    }
     write_framework_fields(jb, report.framework)
     jb.field_str("framework_digest", framework_digest(report.framework, rdigest))
     jb.field_str("verifier_version", report.identity.verifier_version)

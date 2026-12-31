@@ -69,7 +69,13 @@ digest of each evaluated provider. Client evidence binds the theorem to the assu
 bounds. A private edit behind a modular summary can preserve both client digests while changing
 the implementation and refinement evidence. The provider must be proved again.
 
-Manager targets bypass ordinary function and solver cache hits. The final
+Manager targets bypass ordinary function and solver cache hits. The proof
+session persists a separate `kova.manager.proof.v1` record for each target.
+The record contains the canonical client and provider certificates and an
+ordered premise array. A warm `manager_cache_hits` count means a record
+matched independent live attestations. Corrupt or obsolete local records are
+replaced only after successful discharge. Receipts contain `manager_proofs`
+and `manager_tcb` arrays. Missing or mismatched arrays invalidate replay. The final
 function and verification-condition keys incorporate the live dependency
 digest, including implementation, cleanup, policy, target, verification
 semantics, bounds and expected provider evidence. Receipts bind this digest
