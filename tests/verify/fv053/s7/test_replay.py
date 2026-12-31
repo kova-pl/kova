@@ -73,6 +73,17 @@ class Replay(unittest.TestCase):
             incomplete = self.invoke("sim-replay", model, log, path)
             self.assertEqual(incomplete["status"], "inconclusive_liveness_replay")
 
+    def test_protect_analysis(self):
+        original = b'{"schema":"keel.analysis.v1"}'
+        for name in ("binding.json", "receipt.json", "smir.json", "evidence.json", "analysis.json"):
+            path = self.out / name
+            path.write_bytes(original)
+            extra = ["--emit-sim-repro", path] if name == "analysis.json" else []
+            error = self.invoke("check", MODEL, "--out", self.out, "--analysis", path,
+                                "--emit-only", *extra, code=2)
+            self.assertEqual(error["code"], "SV_OUTPUT")
+            self.assertEqual(path.read_bytes(), original)
+
     def test_protect_mapping(self):
         original = (HERE / "broken.json").read_bytes()
         for name in ("binding.json", "evidence.json", "replay.json", "receipt.json"):
