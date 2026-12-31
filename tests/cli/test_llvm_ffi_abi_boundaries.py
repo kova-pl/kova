@@ -1035,5 +1035,108 @@ int main(void) {
             self.assertEqual(run_res.returncode, 0)
 
 
+    def test_c_abi_indirect_narrow_unsigned_and_bool_extension(self) -> None:
+        """M2-BUG-3: indirect extern "C" fnptr calls zero-extend bool/u8/u16 and sign-extend i8/i16."""
+        if not self.cc:
+            self.skipTest("C compiler not available")
+
+        c_helper = """\
+#include <stdbool.h>
+#include <stdint.h>
+
+typedef int64_t (*narrow_cb_t)(bool, uint8_t, uint16_t, int8_t, int16_t);
+
+static int64_t c_check_narrow(bool b, uint8_t u8v, uint16_t u16v, int8_t i8v, int16_t i16v) {
+    if ((uint8_t)b != 1u) return -1001;
+    if (u8v != 255u) return -1002;
+    if (u16v != 65535u) return -1003;
+    if (i8v != -1) return -1004;
+    if (i16v != -1) return -1005;
+    return (int64_t)b + (int64_t)u8v + (int64_t)u16v + (int64_t)i8v + (int64_t)i16v;
+}
+
+narrow_cb_t c_get_narrow_cb(void) {
+    return c_check_narrow;
+}
+"""
+        kova_src = """\
+package c_abi_indirect_narrow
+
+type NarrowCb = extern "C" fn(bool, u8, u16, i8, i16) -> i64
+
+extern "C" fn c_get_narrow_cb() -> NarrowCb
+
+fn main() {
+    let cb: NarrowCb = unsafe { c_get_narrow_cb() }
+    let res = unsafe { cb(true, 255, 65535, -1, -1) }
+    // 1 + 255 + 65535 - 1 - 1 = 65789
+    assert_eq(res, 65789)
+    println("c_abi_indirect_narrow_ok")
+}
+"""
+        with tempfile.TemporaryDirectory(prefix="kova-ffi-narrowcb-") as tmp:
+            work = Path(tmp).resolve()
+            c_file = work / "helper.c"
+            c_obj = work / "helper.o"
+            k_file = work / "c_abi_indirect_narrow.kova"
+            c_file.write_text(c_helper, encoding="utf-8")
+            k_file.write_text(kova_src, encoding="utf-8")
+            _compile_c_obj(self.cc, c_file, c_obj, opt="-O2")
+            env = _build_env(work, self.kova)
+
+            ir = self._run_kova(
+                ["check", str(k_file), "--emit-llvm", "--opt=0", "--target=x86_64-unknown-linux-gnu"],
+                work,
+                env,
+            ).stdout
+            # Narrow extension attrs must be preserved on SysV/Darwin/Wasm indirect extern "C" calls
+            # (pir_lower_rt.cpp disables them on Linux AArch64 and Win64): bool/u8/u16 zeroext, i8/i16 signext.
+            self.assertRegex(
+                ir,
+                r"call i64 %\w+\(i1 zeroext true, i8 zeroext -1, i16 zeroext -1, i8 signext (-1|%\w+), i16 signext (-1|%\w+)\)",
+                f"Expected zeroext/signext attrs on indirect C-ABI fnptr call:\n{ir}",
+            )
+
+            # Mismatched arity on indirect extern "C" fnptr call must be rejected.
+            bad_file = work / "c_abi_indirect_bad_arity.kova"
+            bad_file.write_text(
+                'package bad_arity\n'
+                'type NarrowCb = extern "C" fn(bool, u8, u16, i8, i16) -> i64\n'
+                'extern "C" fn c_get_narrow_cb() -> NarrowCb\n'
+                'fn main() {\n'
+                '    let cb: NarrowCb = unsafe { c_get_narrow_cb() }\n'
+                '    let _ = unsafe { cb(true, 1) }\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            bad_res = subprocess.run(
+                [str(self.kova), "check", str(bad_file)],
+                cwd=work,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertNotEqual(bad_res.returncode, 0, "mismatched-arity C-ABI fnptr call must be rejected")
+
+            for opt in ("0", "2", "3"):
+                out_bin = work / f"narrow_cb_O{opt}{EXE}"
+                self._run_kova(
+                    [
+                        "build",
+                        str(k_file),
+                        f"--opt={opt}",
+                        "--verify-llvm",
+                        f"--link-lib={c_obj}",
+                        "-o",
+                        str(out_bin),
+                    ],
+                    work,
+                    env,
+                )
+                run_res = subprocess.run([str(out_bin)], cwd=work, capture_output=True, text=True, timeout=30)
+                self.assertEqual(run_res.returncode, 0, f"-O{opt} failed: {run_res.stdout}\n{run_res.stderr}")
+                self.assertIn("c_abi_indirect_narrow_ok", run_res.stdout)
+
 if __name__ == "__main__":
     unittest.main()

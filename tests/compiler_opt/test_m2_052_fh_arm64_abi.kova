@@ -1,0 +1,489 @@
+//! Focused regression tests for 0.5.2 M2 ARM64 ABI fixes:
+//! - M2-BUG-1: `niche_opt` enums (`Option[bool]`, `Option[UnitEnum]`) do not set
+//!   `boolean = true` (avoiding `and_imm1` corruption of `None (2)` -> `Some(false) (0)`)
+//!   and preserve `standalone = !in_aggregate` for Darwin ARM64 1B/2B stack slots.
+//! - M2-BUG-4: `abi_value` and `indirect_c_struct` unwrap `CBPIR_TYF_TRANSPARENT`
+//!   single non-ZST field structs for external C ABI so narrow-int signedness,
+//!   Darwin ARM64 1B/2B stack slots, and transparent `String` match LLVM/Clang.
+
+package compiler_opt_m2_052_fh_arm64_abi_tests
+
+import stage1.direct_aarch64.arm64_abi.{
+    AbiLeaf, abi_stack, abi_stack_slot, abi_transfer, abi_value, indirect_c_struct,
+}
+import stage1.direct_aarch64.arm64_isa.{CodeBuf}
+import stage1.direct_aarch64.arm64_lower.{direct_aarch64_lower_raw}
+import stage1.direct_common.direct_cbpir.{CbpirCursor}
+import stage1.direct_common.direct_types.{DirectLowerOptions, DirectTarget}
+import stage1.pir.cbpir_format.{
+    CBPIR_BLKF_ENTRY, CBPIR_CONST_INT, CBPIR_FN_EXTERN, CBPIR_NONE,
+    CBPIR_OP_CALL, CBPIR_OP_RETURN, CBPIR_OP_VAR,
+    CBPIR_TY_ARRAY, CBPIR_TY_BOOL, CBPIR_TY_BYTES, CBPIR_TY_ENUM, CBPIR_TY_F32,
+    CBPIR_TY_I8, CBPIR_TY_I64, CBPIR_TY_OPT, CBPIR_TY_STRING, CBPIR_TY_STRUCT,
+    CBPIR_TY_U8, CBPIR_TY_U16, CBPIR_TY_U64, CBPIR_TY_VOID, CBPIR_TYF_TRANSPARENT,
+    CbpirBlock, CbpirField, CbpirFuncDecl, CbpirInst, CbpirInternPool, CbpirPod, CbpirType,
+}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+import std.fmt.{fmt_i64}
+
+fn le_u32(bytes: DomainBytes, off: i64) -> u32 {
+    let mut val: u32 = 0
+    for i in 0..4 {
+        let b = bytes.at(off + i) ?? 0
+        val = val | (builtin.to[u32](b) << builtin.truncate[u32](i * 8))
+    }
+    return val
+}
+
+fn has_and_imm1(bytes: DomainBytes) -> bool {
+    let count = bytes.len() / 4
+    for i in 0..count {
+        let inst = le_u32(bytes, i * 4)
+        if (inst & 0xfffffc00) == 0x92400000 {
+            return true
+        }
+    }
+    return false
+}
+
+fn prim_type(kind: u8) -> CbpirType {
+    return CbpirType {
+        kind: kind, flags: 0, tag_bits: 0, align: 0, name_sym: CBPIR_NONE,
+        pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE,
+        extra_start: 0, extra_len: 0,
+    }
+}
+
+fn struct_type(name_sym: u32, flags: u8, extra_start: u32, extra_len: u32) -> CbpirType {
+    return CbpirType {
+        kind: CBPIR_TY_STRUCT, flags: flags, tag_bits: 0, align: 0, name_sym: name_sym,
+        pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE,
+        extra_start: extra_start, extra_len: extra_len,
+    }
+}
+
+fn array_type(elem_tid: u32, len_cid: u32) -> CbpirType {
+    return CbpirType {
+        kind: CBPIR_TY_ARRAY, flags: 0, tag_bits: 0, align: 0, name_sym: CBPIR_NONE,
+        pkg_fp_sym: CBPIR_NONE, first: elem_tid, second: len_cid,
+        extra_start: 0, extra_len: 0,
+    }
+}
+
+fn bytes_contain_ascii(haystack: DomainBytes, needle: String) -> bool {
+    let n = haystack.len()
+    let m = needle.len()
+    if m == 0 || m > n { return false }
+    let nb = needle.as_bytes()
+    let mut i: i64 = 0
+    while i + m <= n {
+        let mut ok = true
+        for j in 0..m {
+            if (haystack.at(i + j) ?? 0) != nb[j] {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+        i += 1
+    }
+    return false
+}
+
+fn enum_type(name_sym: u32, tag_bits: u16) -> CbpirType {
+    return CbpirType {
+        kind: CBPIR_TY_ENUM, flags: 0, tag_bits: tag_bits, align: 0, name_sym: name_sym,
+        pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE,
+        extra_start: 0, extra_len: 0,
+    }
+}
+
+fn niche_opt_type(inner_tid: u32, tag_bits: u16) -> CbpirType {
+    return CbpirType {
+        kind: CBPIR_TY_OPT, flags: 0, tag_bits: tag_bits, align: 0, name_sym: CBPIR_NONE,
+        pkg_fp_sym: CBPIR_NONE, first: inner_tid, second: CBPIR_NONE,
+        extra_start: 0, extra_len: 0,
+    }
+}
+
+fn run_m2_bug1_niche_opt_checks() -> Result[void, String] {
+    let pool = CbpirInternPool.create() catch err { return Err(err) }
+    defer pool.destroy()
+
+    let t_bool = pool.intern_type("bool", prim_type(CBPIR_TY_BOOL)) catch err { return Err(err) }
+    let t_u8 = pool.intern_type("u8", prim_type(CBPIR_TY_U8)) catch err { return Err(err) }
+    let t_i64 = pool.intern_type("i64", prim_type(CBPIR_TY_I64)) catch err { return Err(err) }
+    let s_e8 = pool.intern_sym("UnitEnum8") catch err { return Err(err) }
+    let s_e16 = pool.intern_sym("UnitEnum16") catch err { return Err(err) }
+    let s_holder = pool.intern_sym("OptHolder") catch err { return Err(err) }
+    let s_f0 = pool.intern_sym("opt") catch err { return Err(err) }
+    let s_f1 = pool.intern_sym("pad") catch err { return Err(err) }
+
+    let t_e8 = pool.intern_type("UnitEnum8", enum_type(s_e8, 8)) catch err { return Err(err) }
+    let t_e16 = pool.intern_type("UnitEnum16", enum_type(s_e16, 16)) catch err { return Err(err) }
+    let t_opt_bool = pool.intern_type("Option[bool]", niche_opt_type(t_bool, 1)) catch err { return Err(err) }
+    let t_opt_e8 = pool.intern_type("Option[UnitEnum8]", niche_opt_type(t_e8, 1)) catch err { return Err(err) }
+    let t_opt_e16 = pool.intern_type("Option[UnitEnum16]", niche_opt_type(t_e16, 2)) catch err { return Err(err) }
+
+    let f_start = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_f0, type_id: t_opt_bool, align: 0, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: s_f1, type_id: t_u8, align: 0, flags: 0 })
+    let t_holder = pool.intern_type("OptHolder", struct_type(s_holder, 0, f_start, 2)) catch err { return Err(err) }
+
+    let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false) catch err { return Err(err) }
+    defer blob.drop()
+    let cur = CbpirCursor.open_bytes(blob) catch err { return Err(err.message()) }
+
+    // 1. Top-level Option[bool]: boolean MUST be false, standalone MUST be true, Darwin slot 1B.
+    let leaves = DomainVec[AbiLeaf].new()
+    defer leaves.drop()
+    abi_value(cur, leaves, t_opt_bool, 0, false, false) catch err { return Err(err.message()) }
+    if leaves.len() != 1 {
+        return Err("Option[bool] expected 1 leaf, got " + fmt_i64(leaves.len()))
+    }
+    let l0 = leaves.index_get(0)
+    if l0.size != 1 || l0.fp || l0.boolean || l0.signed || !l0.standalone {
+        return Err("Option[bool] leaf attributes wrong")
+    }
+    let slot0 = abi_stack_slot(l0, true)
+    if slot0.size != 1 || slot0.align != 1 || slot0.width != 1 {
+        return Err("Option[bool] Darwin stack slot should be 1/1/1")
+    }
+
+    // 2. Incoming register and stack transfers for Option[bool] MUST NOT emit `and_imm1`.
+    let reg_code = CodeBuf.with_capacity(64) catch err { return Err(err.message()) }
+    defer reg_code.destroy()
+    abi_transfer(reg_code, leaves, true, true, 0, false)
+    if has_and_imm1(reg_code.buf) {
+        return Err("Option[bool] register transfer must not emit and_imm1")
+    }
+
+    let stack_leaves = DomainVec[AbiLeaf].new()
+    defer stack_leaves.drop()
+    for i in 0..8 {
+        abi_value(cur, stack_leaves, t_i64, builtin.truncate[i32](i * 8), false, false) catch err {
+            return Err(err.message())
+        }
+    }
+    abi_value(cur, stack_leaves, t_opt_bool, 64, false, false) catch err { return Err(err.message()) }
+    let stk_code = CodeBuf.with_capacity(128) catch err { return Err(err.message()) }
+    defer stk_code.destroy()
+    abi_transfer(stk_code, stack_leaves, true, true, 0, false)
+    if has_and_imm1(stk_code.buf) {
+        return Err("Option[bool] stack transfer must not emit and_imm1")
+    }
+
+    // 3. Option[bool] inside a struct: boolean MUST still be false, standalone MUST be false.
+    let agg_leaves = DomainVec[AbiLeaf].new()
+    defer agg_leaves.drop()
+    abi_value(cur, agg_leaves, t_holder, 0, false, false) catch err { return Err(err.message()) }
+    if agg_leaves.len() != 2 {
+        return Err("OptHolder expected 2 leaves, got " + fmt_i64(agg_leaves.len()))
+    }
+    let a0 = agg_leaves.index_get(0)
+    if a0.size != 1 || a0.boolean || a0.standalone {
+        return Err("OptHolder.opt leaf should be non-boolean, non-standalone 1B")
+    }
+
+    // 4. Option[UnitEnum8] and Option[UnitEnum16]: standalone Darwin 1B/2B stack slots.
+    let e8_leaves = DomainVec[AbiLeaf].new()
+    defer e8_leaves.drop()
+    abi_value(cur, e8_leaves, t_opt_e8, 0, false, false) catch err { return Err(err.message()) }
+    if e8_leaves.len() != 1 { return Err("Option[UnitEnum8] expected 1 leaf") }
+    let le8 = e8_leaves.index_get(0)
+    if le8.size != 1 || le8.boolean || !le8.standalone {
+        return Err("Option[UnitEnum8] leaf attributes wrong")
+    }
+    let se8 = abi_stack_slot(le8, true)
+    if se8.size != 1 || se8.align != 1 || se8.width != 1 {
+        return Err("Option[UnitEnum8] Darwin stack slot should be 1/1/1")
+    }
+
+    let e16_leaves = DomainVec[AbiLeaf].new()
+    defer e16_leaves.drop()
+    abi_value(cur, e16_leaves, t_opt_e16, 0, false, false) catch err { return Err(err.message()) }
+    if e16_leaves.len() != 1 { return Err("Option[UnitEnum16] expected 1 leaf") }
+    let le16 = e16_leaves.index_get(0)
+    if le16.size != 2 || le16.boolean || !le16.standalone {
+        return Err("Option[UnitEnum16] leaf attributes wrong")
+    }
+    let se16 = abi_stack_slot(le16, true)
+    if se16.size != 2 || se16.align != 2 || se16.width != 2 {
+        return Err("Option[UnitEnum16] Darwin stack slot should be 2/2/2")
+    }
+    return Ok(void)
+}
+
+fn run_m2_bug4_transparent_c_abi_checks() -> Result[void, String] {
+    let pool = CbpirInternPool.create() catch err { return Err(err) }
+    defer pool.destroy()
+
+    let t_void = pool.intern_type("void", prim_type(CBPIR_TY_VOID)) catch err { return Err(err) }
+    let t_bool = pool.intern_type("bool", prim_type(CBPIR_TY_BOOL)) catch err { return Err(err) }
+    let t_i8 = pool.intern_type("i8", prim_type(CBPIR_TY_I8)) catch err { return Err(err) }
+    let t_u16 = pool.intern_type("u16", prim_type(CBPIR_TY_U16)) catch err { return Err(err) }
+    let t_str = pool.intern_type("String", prim_type(CBPIR_TY_STRING)) catch err { return Err(err) }
+
+    let s_wi8 = pool.intern_sym("WrapI8") catch err { return Err(err) }
+    let s_wu16 = pool.intern_sym("WrapU16") catch err { return Err(err) }
+    let s_wbool = pool.intern_sym("WrapBool") catch err { return Err(err) }
+    let s_nested = pool.intern_sym("NestedI8") catch err { return Err(err) }
+    let s_wstr = pool.intern_sym("WrapStr") catch err { return Err(err) }
+    let s_plain = pool.intern_sym("PlainI8") catch err { return Err(err) }
+    let s_z = pool.intern_sym("z") catch err { return Err(err) }
+    let s_v = pool.intern_sym("v") catch err { return Err(err) }
+
+    let f_wi8 = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_v, type_id: t_i8, align: 0, flags: 0 })
+    let t_wi8 = pool.intern_type("WrapI8", struct_type(s_wi8, CBPIR_TYF_TRANSPARENT, f_wi8, 1)) catch err { return Err(err) }
+
+    let f_wu16 = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_z, type_id: t_void, align: 0, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: s_v, type_id: t_u16, align: 0, flags: 0 })
+    let t_wu16 = pool.intern_type("WrapU16", struct_type(s_wu16, CBPIR_TYF_TRANSPARENT, f_wu16, 2)) catch err { return Err(err) }
+
+    let f_wbool = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_v, type_id: t_bool, align: 0, flags: 0 })
+    let t_wbool = pool.intern_type("WrapBool", struct_type(s_wbool, CBPIR_TYF_TRANSPARENT, f_wbool, 1)) catch err { return Err(err) }
+
+    let f_nested = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_v, type_id: t_wi8, align: 0, flags: 0 })
+    let t_nested = pool.intern_type("NestedI8", struct_type(s_nested, CBPIR_TYF_TRANSPARENT, f_nested, 1)) catch err { return Err(err) }
+
+    let f_wstr = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_v, type_id: t_str, align: 0, flags: 0 })
+    let t_wstr = pool.intern_type("WrapStr", struct_type(s_wstr, CBPIR_TYF_TRANSPARENT, f_wstr, 1)) catch err { return Err(err) }
+
+    let f_plain = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_v, type_id: t_i8, align: 0, flags: 0 })
+    let t_plain = pool.intern_type("PlainI8", struct_type(s_plain, 0, f_plain, 1)) catch err { return Err(err) }
+
+    let t_u64 = pool.intern_type("u64", prim_type(CBPIR_TY_U64)) catch err { return Err(err) }
+    let t_f32 = pool.intern_type("f32", prim_type(CBPIR_TY_F32)) catch err { return Err(err) }
+    let t_bytes = pool.intern_type("Bytes", prim_type(CBPIR_TY_BYTES)) catch err { return Err(err) }
+    let c3 = pool.intern_const_scalar(3, CBPIR_CONST_INT, t_u64) catch err { return Err(err) }
+    let c4 = pool.intern_const_scalar(4, CBPIR_CONST_INT, t_u64) catch err { return Err(err) }
+    let t_arr3_u64 = pool.intern_type("[3]u64", array_type(t_u64, c3)) catch err { return Err(err) }
+    let t_arr4_f32 = pool.intern_type("[4]f32", array_type(t_f32, c4)) catch err { return Err(err) }
+    let s_warr3 = pool.intern_sym("WrapArr3U64") catch err { return Err(err) }
+    let s_warr4 = pool.intern_sym("WrapArr4F32") catch err { return Err(err) }
+    let s_wbytes = pool.intern_sym("WrapBytes") catch err { return Err(err) }
+    let f_warr3 = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_v, type_id: t_arr3_u64, align: 0, flags: 0 })
+    let t_warr3 = pool.intern_type("WrapArr3U64", struct_type(s_warr3, CBPIR_TYF_TRANSPARENT, f_warr3, 1)) catch err { return Err(err) }
+    let f_warr4 = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_v, type_id: t_arr4_f32, align: 0, flags: 0 })
+    let t_warr4 = pool.intern_type("WrapArr4F32", struct_type(s_warr4, CBPIR_TYF_TRANSPARENT, f_warr4, 1)) catch err { return Err(err) }
+    let f_wbytes = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_v, type_id: t_bytes, align: 0, flags: 0 })
+    let t_wbytes = pool.intern_type("WrapBytes", struct_type(s_wbytes, CBPIR_TYF_TRANSPARENT, f_wbytes, 1)) catch err { return Err(err) }
+
+    let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false) catch err { return Err(err) }
+    defer blob.drop()
+    let cur = CbpirCursor.open_bytes(blob) catch err { return Err(err.message()) }
+
+    // 1. Transparent i8: signed=true, size=1, standalone=true, Darwin 1B slot.
+    let l_wi8 = DomainVec[AbiLeaf].new()
+    defer l_wi8.drop()
+    abi_value(cur, l_wi8, t_wi8, 0, true, false) catch err { return Err(err.message()) }
+    if l_wi8.len() != 1 { return Err("WrapI8 expected 1 leaf") }
+    let a_i8 = l_wi8.index_get(0)
+    if a_i8.size != 1 || !a_i8.signed || a_i8.boolean || !a_i8.standalone {
+        return Err("WrapI8 external ABI leaf should unwrap to standalone signed i8")
+    }
+    let s_i8 = abi_stack_slot(a_i8, true)
+    if s_i8.size != 1 || s_i8.align != 1 || s_i8.width != 1 {
+        return Err("WrapI8 Darwin stack slot should be 1/1/1")
+    }
+
+    // 2. Transparent { void, u16 }: ignores ZST, unwraps to standalone unsigned u16, Darwin 2B slot.
+    let l_wu16 = DomainVec[AbiLeaf].new()
+    defer l_wu16.drop()
+    abi_value(cur, l_wu16, t_wu16, 0, true, false) catch err { return Err(err.message()) }
+    if l_wu16.len() != 1 { return Err("WrapU16 expected 1 leaf") }
+    let a_u16 = l_wu16.index_get(0)
+    if a_u16.size != 2 || a_u16.signed || a_u16.boolean || !a_u16.standalone {
+        return Err("WrapU16 external ABI leaf should unwrap to standalone unsigned u16")
+    }
+    let s_u16 = abi_stack_slot(a_u16, true)
+    if s_u16.size != 2 || s_u16.align != 2 || s_u16.width != 2 {
+        return Err("WrapU16 Darwin stack slot should be 2/2/2")
+    }
+
+    // 3. Transparent bool: unwraps to standalone boolean leaf.
+    let l_wbool = DomainVec[AbiLeaf].new()
+    defer l_wbool.drop()
+    abi_value(cur, l_wbool, t_wbool, 0, true, false) catch err { return Err(err.message()) }
+    if l_wbool.len() != 1 { return Err("WrapBool expected 1 leaf") }
+    let a_bool = l_wbool.index_get(0)
+    if a_bool.size != 1 || !a_bool.boolean || a_bool.signed || !a_bool.standalone {
+        return Err("WrapBool external ABI leaf should unwrap to standalone bool")
+    }
+
+    // 4. Nested transparent struct unwraps transitively to i8.
+    let l_nested = DomainVec[AbiLeaf].new()
+    defer l_nested.drop()
+    abi_value(cur, l_nested, t_nested, 0, true, false) catch err { return Err(err.message()) }
+    if l_nested.len() != 1 { return Err("NestedI8 expected 1 leaf") }
+    let a_nested = l_nested.index_get(0)
+    if a_nested.size != 1 || !a_nested.signed || !a_nested.standalone {
+        return Err("NestedI8 external ABI leaf should unwrap transitively to signed i8")
+    }
+
+    // 5. Transparent String wrapper is passed as a single C pointer, not indirect struct.
+    let ind = indirect_c_struct(cur, t_wstr) catch err { return Err(err.message()) }
+    if ind { return Err("WrapStr must not be classified as indirect C struct") }
+    let l_wstr = DomainVec[AbiLeaf].new()
+    defer l_wstr.drop()
+    abi_value(cur, l_wstr, t_wstr, 0, true, false) catch err { return Err(err.message()) }
+    if l_wstr.len() != 1 || l_wstr.index_get(0).size != 8 {
+        return Err("WrapStr external ABI leaf should be 1x8B GP pointer")
+    }
+
+    // 6. Non-transparent struct { i8 } stays a C struct (non-standalone GP leaf, not signed i8).
+    let l_plain = DomainVec[AbiLeaf].new()
+    defer l_plain.drop()
+    abi_value(cur, l_plain, t_plain, 0, true, false) catch err { return Err(err.message()) }
+    if l_plain.len() != 1 { return Err("PlainI8 expected 1 leaf") }
+    let a_plain = l_plain.index_get(0)
+    if a_plain.signed || a_plain.standalone {
+        return Err("PlainI8 (non-transparent) must not unwrap to standalone signed i8")
+    }
+
+    // 7. Transparent Bytes wrapper is passed as a single C pointer, not indirect struct.
+    if (indirect_c_struct(cur, t_wbytes) catch err { return Err(err.message()) }) {
+        return Err("WrapBytes must not be classified as indirect C struct")
+    }
+    let l_wbytes = DomainVec[AbiLeaf].new()
+    defer l_wbytes.drop()
+    abi_value(cur, l_wbytes, t_wbytes, 0, true, false) catch err { return Err(err.message()) }
+    if l_wbytes.len() != 1 || l_wbytes.index_get(0).size != 8 {
+        return Err("WrapBytes external ABI leaf should be 1x8B GP pointer")
+    }
+
+    // 8. Transparent [3]u64 (24B non-HFA) MUST be indirect on both Darwin and Linux AAPCS64.
+    if !(indirect_c_struct(cur, t_warr3) catch err { return Err(err.message()) }) {
+        return Err("WrapArr3U64 (24B non-HFA array wrapper) must be classified as indirect C aggregate")
+    }
+    let l_warr3 = DomainVec[AbiLeaf].new()
+    defer l_warr3.drop()
+    match abi_value(cur, l_warr3, t_warr3, 0, true, false) {
+        Ok(_) => return Err("WrapArr3U64 direct abi_value must reject unstaged indirect C aggregate"),
+        Err(_) => {},
+    }
+
+    // 9. Transparent [4]f32 (16B HFA) MUST pass directly in 4 FP regs on both Darwin and Linux AAPCS64.
+    if (indirect_c_struct(cur, t_warr4) catch err { return Err(err.message()) }) {
+        return Err("WrapArr4F32 (16B HFA array wrapper) must not be indirect")
+    }
+    let l_warr4 = DomainVec[AbiLeaf].new()
+    defer l_warr4.drop()
+    abi_value(cur, l_warr4, t_warr4, 0, true, false) catch err { return Err(err.message()) }
+    if l_warr4.len() != 4 {
+        return Err("WrapArr4F32 expected 4 FP leaves, got " + fmt_i64(l_warr4.len()))
+    }
+    for i in 0..4 {
+        let fl = l_warr4.index_get(i)
+        if !fl.fp || fl.size != 4 { return Err("WrapArr4F32 leaf must be 4B FP") }
+    }
+    if abi_stack(l_warr4, true, false) != 0 || abi_stack(l_warr4, false, false) != 0 {
+        return Err("WrapArr4F32 must fit in FP registers on both Darwin and Linux AAPCS64")
+    }
+    return Ok(void)
+}
+
+fn lower_transparent_text_extern_call(target: DirectTarget, text_kind: u8) -> Result[DomainBytes, String] {
+    let pool = CbpirInternPool.create() catch err { return Err(err) }
+    defer pool.destroy()
+    let t_void = pool.intern_type("void", prim_type(CBPIR_TY_VOID)) catch err { return Err(err) }
+    let t_txt = pool.intern_type("txt", prim_type(text_kind)) catch err { return Err(err) }
+    let s_wrap = pool.intern_sym("WrapTxt") catch err { return Err(err) }
+    let s_v = pool.intern_sym("v") catch err { return Err(err) }
+    let f_w = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_v, type_id: t_txt, align: 0, flags: 0 })
+    let t_wrap = pool.intern_type("WrapTxt", struct_type(s_wrap, CBPIR_TYF_TRANSPARENT, f_w, 1)) catch err { return Err(err) }
+
+    let s_callee = pool.intern_sym("c_echo_wrap_txt") catch err { return Err(err) }
+    let s_caller = pool.intern_sym("call_echo") catch err { return Err(err) }
+    let s_arg = pool.intern_sym("s") catch err { return Err(err) }
+
+    let p_callee = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_arg, type_id: t_wrap, align: 0, flags: 0 })
+    let p_caller = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_arg, type_id: t_wrap, align: 0, flags: 0 })
+
+    let call_args = pool.push_extra(0) catch err { return Err(err) }
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_VAR, flags: 0, result_id: 0, type_id: t_wrap, op0: s_arg, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_CALL, flags: 0, result_id: 1, type_id: t_wrap, op0: call_args, op1: 1, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 1, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    let b0 = pool.push_extra(2) catch err { return Err(err) }
+    pool.blocks.push(CbpirBlock { insts_start: b0, insts_len: 1, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_callee, link_sym: s_callee, export_sym: CBPIR_NONE, ret_type: t_wrap,
+        params_start: p_callee, params_len: 1, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_EXTERN, pod_index: CBPIR_NONE, effect_mask: 0,
+    })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_caller, link_sym: s_caller, export_sym: CBPIR_NONE, ret_type: t_wrap,
+        params_start: p_caller, params_len: 1, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: 0, pod_index: 0, effect_mask: 0,
+    })
+    pool.pods.push(CbpirPod {
+        fn_id: 1, blocks_start: 0, blocks_len: 1, insts_start: 0, insts_len: 3,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE,
+        entry_block: 0, reserved: 0,
+    })
+    let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false) catch err { return Err(err) }
+    defer blob.drop()
+    let addr = unsafe { builtin.lossy_to[i64](builtin.addr(blob.as_mut_ptr())) }
+    let res = direct_aarch64_lower_raw(addr, blob.len(), DirectLowerOptions {
+        target: target, source_name: "wrap_txt.kova", emit_entry: false,
+        export_only: false, shard_fns: None,
+    }) catch err { return Err(err.message()) }
+    return Ok(res)
+}
+
+fn run_transparent_text_call_checks() -> Result[void, String] {
+    let str_darwin = lower_transparent_text_extern_call(DirectTarget.MacOsArm64, CBPIR_TY_STRING)?
+    defer str_darwin.drop()
+    if !bytes_contain_ascii(str_darwin, "keel_str_value_cstr") {
+        return Err("Darwin WrapString extern C arg must call keel_str_value_cstr")
+    }
+    if !bytes_contain_ascii(str_darwin, "keel_str_value_borrow_cstr") {
+        return Err("Darwin WrapString extern C return must call keel_str_value_borrow_cstr")
+    }
+    let bytes_linux = lower_transparent_text_extern_call(DirectTarget.LinuxAarch64, CBPIR_TY_BYTES)?
+    defer bytes_linux.drop()
+    if !bytes_contain_ascii(bytes_linux, "keel_str_value_cstr") {
+        return Err("Linux WrapBytes extern C arg must call keel_str_value_cstr")
+    }
+    if !bytes_contain_ascii(bytes_linux, "keel_str_value_borrow_cstr") {
+        return Err("Linux WrapBytes extern C return must call keel_str_value_borrow_cstr")
+    }
+    return Ok(void)
+}
+
+@test
+fn test_m2_bug1_niche_opt_arm64_abi() {
+    match run_m2_bug1_niche_opt_checks() {
+        Ok(_) => {},
+        Err(msg) => assert(false, msg),
+    }
+}
+
+@test
+fn test_m2_bug4_transparent_struct_arm64_abi() {
+    match run_m2_bug4_transparent_c_abi_checks() {
+        Ok(_) => {},
+        Err(msg) => assert(false, msg),
+    }
+}
+
+@test
+fn test_m2_bug4_transparent_text_c_abi_conversion() {
+    match run_transparent_text_call_checks() {
+        Ok(_) => {},
+        Err(msg) => assert(false, msg),
+    }
+}

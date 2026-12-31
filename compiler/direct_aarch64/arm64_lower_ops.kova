@@ -4,6 +4,7 @@ package stage1.direct_aarch64.arm64_lower_ops
 
 import stage1.direct_aarch64.arm64_abi.{
     AbiLeaf, abi_stack, abi_transfer, abi_value, adjust_sp, indirect_c_struct, is_large_kova_agg, kova_copy,
+    unwrap_transparent_c_struct,
 }
 import stage1.direct_common.direct_cbpir.{CbpirCursor, TaggedArg}
 import stage1.direct_common.direct_obj.{ObjUnit}
@@ -796,6 +797,8 @@ pub fn emit_aapcs64_call_seq(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUn
     let results = DomainVec[AbiLeaf].new()
     defer results.drop()
     let rl = cur.type_layout(ret_tid)?
+    let ret_eff_tid = if is_extern_c { unwrap_transparent_c_struct(cur, ret_tid)? } else { ret_tid }
+    let ret_eff_is_text = is_extern_c && ret_eff_tid != CBPIR_NONE && cur.is_text(ret_eff_tid)
     let rs = if rl.is_void { builtin.truncate[i32](0) } else { fctx.ra.alloc_slot(align_up(rl.size, 8), rl.align) }
     let c_sret = is_extern_c && (indirect_c_struct(cur, ret_tid)?)
     let k_sret = !is_extern_c && large_abi && (is_large_kova_agg(cur, ret_tid)?)
@@ -809,7 +812,9 @@ pub fn emit_aapcs64_call_seq(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUn
     for i in 0..args.len() {
         let av = args.index_get(i)
         let l = cur.type_layout(av.type_id)?
-        let slot = if is_extern_c && l.is_text {
+        let eff_arg_tid = if is_extern_c { unwrap_transparent_c_struct(cur, av.type_id)? } else { av.type_id }
+        let eff_arg_is_text = is_extern_c && eff_arg_tid != CBPIR_NONE && cur.is_text(eff_arg_tid)
+        let slot = if eff_arg_is_text {
             emit_text_as_cstr_slot(fctx, unit, av.op)
         } else if av.type_id == CBPIR_NONE {
             let s = fctx.ra.alloc_slot(8, 8)
@@ -857,7 +862,7 @@ pub fn emit_aapcs64_call_seq(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUn
     adjust_sp(fctx.code, bias, false)
     fctx.ra.invalidate_cache()
     if rl.is_void { return Ok(EvalVal { op: Operand.Void, type_id: ret_tid }) }
-    if is_extern_c && rl.is_text {
+    if ret_eff_is_text {
         fctx.code.mov_reg(X1, X0, true)
         fctx.code.compute_addr(X0, SP, builtin.to[i64](rs))
         fctx.code.bl_sym(unit.intern_sym("keel_str_value_borrow_cstr"))
