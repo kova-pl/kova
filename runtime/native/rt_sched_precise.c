@@ -247,7 +247,7 @@ keel_io_err_t kova_precise_arm(ws_worker_t* w, kova_tw_entry_t* e, uint64_t dead
     else insert(w, s, now);
     publish_min(q);
     keel_os_mutex_unlock(&p->gate);
-    if (remote && w->sched) kova_sched_idle_publish(w->sched, w, false);
+    if (remote && w->sched) kova_sched_idle_publish(w->sched, w, true);
     return KEEL_IO_OK;
 }
 
@@ -263,7 +263,7 @@ bool kova_precise_cancel(ws_worker_t* w, kova_precise_ticket_t ticket) {
         publish_min(&w->precise);
     }
     keel_os_mutex_unlock(&p->gate);
-    if (won && w->sched) kova_sched_idle_publish(w->sched, w, false);
+    if (won && w->sched) kova_sched_idle_publish(w->sched, w, true);
     return won;
 }
 

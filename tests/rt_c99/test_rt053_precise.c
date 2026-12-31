@@ -1,3 +1,4 @@
+#include "rt_sched_idle.h"
 #include "rt_sched_precise.h"
 #undef NDEBUG
 #include <assert.h>
@@ -23,6 +24,46 @@ static kova_precise_ticket_t ticket;
 static void remote_cancel(void* unused) {
     while (!atomic_load(&go)) keel_wait_spin_yield();
     assert(kova_precise_cancel(&owner, ticket));
+}
+
+static void park_owner(void* arg) {
+    ws_worker_t* w = arg;
+    uint32_t epoch = kova_sched_idle_prepare(w);
+    kova_sched_idle_wait(w, epoch, keel_monotonic_now_ns() + 5000000000ULL);
+    kova_sched_idle_cancel(w);
+}
+
+static void targeted_wake(void) {
+    ws_worker_t workers[2] = {0};
+    ready_sched_t sched = {.workers = workers, .num_workers = 2};
+    for (unsigned i = 0; i < 2; ++i) {
+        workers[i].sched = &sched;
+        workers[i].index = i;
+        assert(kova_sched_idle_init(workers + i));
+    }
+    assert(kova_precise_init(workers, 1));
+    assert(kova_sched_idle_try_search(workers + 1));
+    kova_tw_entry_t entry = {0};
+    kova_precise_ticket_t t;
+    for (unsigned i = 0; i < 2; ++i) {
+        keel_os_thread_t thread;
+        assert(keel_os_thread_start(&thread, park_owner, workers));
+        uint64_t limit = keel_monotonic_now_ns() + 5000000000ULL;
+        while ((atomic_load(&workers->idle->word) & KOVA_IDLE_MASK) != KOVA_IDLE_PARKED) {
+            assert(keel_monotonic_now_ns() < limit);
+            keel_wait_spin_yield();
+        }
+        if (!i) assert(!kova_precise_arm(workers, &entry, 100, 0, true, &t));
+        else assert(kova_precise_cancel(workers, t));
+        assert((atomic_load(&workers->idle->word) & KOVA_IDLE_MASK) != KOVA_IDLE_PARKED);
+        keel_os_thread_join(thread);
+        assert(!kova_precise_service(workers, 1));
+        assert(atomic_load(&workers->precise.next_ns) == (i ? UINT64_MAX : 100));
+    }
+    kova_sched_idle_stop_searching(workers + 1);
+    assert(kova_precise_destroy(workers));
+    kova_sched_idle_destroy(workers);
+    kova_sched_idle_destroy(workers + 1);
 }
 
 static void promotion(void) {
@@ -121,6 +162,7 @@ int main(void) {
     while (kova_precise_service(&w, 40)) {}
     assert(fires == 77 && reclaims == 97);
     assert(kova_precise_destroy(&w));
+    targeted_wake();
     promotion();
     puts("precise order, quota, cancellation, reuse and remote admission passed");
 }
