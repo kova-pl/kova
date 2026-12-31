@@ -14,6 +14,16 @@ import kova_hir_model
 import kova_hir_mono
 import kova_hir_borrow
 import kova_query_model
+import stage1.pir.manager_guard.{ManagerGuard, manager_guard}
+import stage1.verify.proof_session.{ProofSession, verify_function, verify_vc, proof_key, proof_frame}
+import stage1.verify.manager_provider.{ManagerEvidence, MANAGER_SEMANTICS, resolve_managers, prepare_managers, discharge_managers}
+import stage1.verify.manager_tcb.{PremiseReceipt}
+import stage1.verify.proof_encap.{ContextDigest, PROOF_ENCAP_DOMAIN}
+import stage1.verify.semantic_closure.{SemanticGraph}
+import stage1.verify.semantic_hir.{proof_symbol}
+import stage1.verify.smt_emit.{SmtParamInfo}
+import stage1.verify.verify_receipt.{VERIFY_VERIFIER_VERSION}
+import stage1.verify.z3_runner.{z3_probe_solver_version}
 import stage1.pir.pco_plan.{PcoContext, PcoEvidence}
 import stage1.pir.cbpir_emit.{pco_prepare, pco_site}
 import stage1.verify.proof_api
@@ -2468,7 +2478,9 @@ impl QueryDb {
         let ctx = self.query_proof_context(pid)
         let rows = DomainVec[PcoEvidence].new()
         defer rows.drop()
-        for body in he.hir.bodies { build_prove_body(he.hir, ctx, body, solver, rows) }
+        for body in he.hir.bodies {
+            build_prove_body(he.hir, ctx, body, solver, rows, !self.config().emit_contracts)
+        }
         if !self.publish_verifier_rows(pid, rows) { return 0 }
         return rows.len()
     }
@@ -2513,7 +2525,14 @@ fn build_obligations(hir: TypedHir, ctx: PcoContext, fid: u32, eid: u32,
 }
 
 fn build_prove_body(hir: TypedHir, ctx: PcoContext, body: HirBody, solver: String,
-                    rows: DomainVec[PcoEvidence]) {
+                    rows: DomainVec[PcoEvidence], release: bool) {
+    if release && !hir.manager_contracts.is_empty() {
+        if let Some(guard) = manager_guard(hir, ctx, body) {
+            let result = prove_manager(hir, ctx, body, guard, solver)
+            if let Ok(row) = result { rows.push(row) }
+            return
+        }
+    }
     let fid = body.fn_id
     let f = hir.funcs.index_get(hir_i64(fid))
     if f.is_generic || f.is_imported || body.may_suspend || body.has_defer || body.has_errdefer { return }
@@ -2570,3 +2589,95 @@ fn build_prove_body(hir: TypedHir, ctx: PcoContext, body: HirBody, solver: Strin
 }
 
 fn proof_key_less(a: String, b: String) -> bool { return str_less(a, b) }
+
+// Only the closed comparison grammar in manager_guard has a leaf closure.
+// Bind the complete package and its imports even for this leaf. Reuse the
+// verifier's live ProofSession, checklist, graph attestation and acceptance.
+// There is no entry point accepting a deserialized certificate or outcome.
+fn prove_manager(hir: TypedHir, ctx: PcoContext, body: HirBody, guard: ManagerGuard,
+                 solver: String) -> Result[PcoEvidence, String] {
+    if guard.rejection != "" { return Err(guard.rejection) }
+    let f = hir.funcs.index_get(hir_i64(guard.provider))
+    for c in hir.contracts {
+        if c.owner_id == body.fn_id || c.owner_id == f.def_id {
+            if c.kind == HIR_CONTRACT_TRUSTED_PREMISE { return Err("trusted_dependency") }
+            if c.owner_id == body.fn_id || c.kind != HIR_CONTRACT_ENSURES { return Err("provider_suspended") }
+        }
+    }
+    let symbol = proof_symbol(hir, f)
+    let graph = SemanticGraph.new()
+    defer graph.destroy()
+    let components = DomainMap[String, String].new()
+    defer components.drop()
+    let _ = graph.add(symbol, hir.module.pkg_name, ctx.dependency_digest + guard.theorem)
+    let cone = graph.digest(symbol, components) catch { return Err("provider_suspended") }
+    let version = z3_probe_solver_version(solver)
+    if version == "" || version == "unknown" { return Err("provider_suspended") }
+    let policy = query_hash_blake3_hex("manager-pco/v1/" + ctx.config + solver + version)
+    let context = ContextDigest { toolchain_version: VERIFY_VERIFIER_VERSION, proof_format: PROOF_ENCAP_DOMAIN,
+        target_triple: ctx.target, semantics_version: MANAGER_SEMANTICS, solver_id: solver + version }
+    let mut env = resolve_managers(hir, f, hir.contracts, graph, components, context, policy)
+    if env.error != "" || env.dependency == "" { return Err("provider_suspended") }
+    let mut session = ProofSession { root: "", solver: solver, target: ctx.target, policy: policy,
+        timeout_ms: 1000, unroll: 8, rlimit: 0, manager_dependency: env.dependency }
+    let streams = DomainVec[SyntaxTokenStream].new()
+    defer streams.drop()
+    let mut proof = verify_function(session, guard.site.function_key, hir, f, hir.contracts,
+        hir.module.pkg_name, streams, false)
+    defer proof.destroy()
+    if proof.bundle.uses_builtin_assume || !proof.bundle.trusted_premises.is_empty() ||
+       !proof.bundle.used_axioms.is_empty() || !proof.bundle.debug_guards.is_empty() { return Err("trusted_dependency") }
+    let receipts = DomainVec[PremiseReceipt].new()
+    defer receipts.drop()
+    if proof.bundle.proof_mode != "exact" || proof.bundle.unsupported_reason != "" ||
+       prepare_managers(mut env, hir, proof.bundle, policy, 8, receipts) != "" { return Err("provider_suspended") }
+    session.manager_dependency = env.dependency
+    let key = proof_key(session, hir.module.pkg_name, symbol, hir.pool.sym_text(f.name_sym),
+        cone, ctx.source_digest, "", ctx.dependency_digest, proof_frame(hir, f))
+    if !proof.bind_manager_key(key) { return Err("provider_suspended") }
+    let mut entry_sat = false
+    for goal in proof.bundle.goals {
+        let (result, outcome, hit) = verify_vc(session, key, mut proof, hir, f, "", false)
+        defer result.destroy()
+        if hit || outcome.verdict != Verdict.Proved || outcome.proof_kind != ProofKind.Exact {
+            return Err("provider_suspended")
+        }
+        if goal.kind == "premise_consistency" {
+            if result.raw_verdict != "sat" { return Err("provider_suspended") }
+            entry_sat = true
+        }
+    }
+    let providers = DomainVec[ManagerEvidence].new()
+    defer providers.drop()
+    if !entry_sat || !proof.complete() || !discharge_managers(mut env, hir, proof, key.format(), session, providers) ||
+       providers.len() != 1 { return Err("provider_suspended") }
+    let provider = providers.index_get(0)
+    if !provider.optimize || provider.operation != symbol { return Err("trusted_dependency") }
+
+    // This exact path must be reachable, independently of the provider's
+    // entry check. Aliased operands are constrained in the prefix.
+    let params = DomainVec[SmtParamInfo].new()
+    defer params.drop()
+    let prefix = z3_run_smt2(solver, guard.prefix + "(check-sat)\n", false, params, 1000)
+    defer prefix.destroy()
+    let consistent = prefix.status == VERIFY_STATUS_FAILED && prefix.raw_verdict == "sat"
+    if !consistent { return Err("provider_suspended") }
+    let script = guard.prefix + "(assert (not " + guard.theorem + "))\n(check-sat)\n"
+    let solved = z3_run_smt2(solver, script, false, params, 1000)
+    defer solved.destroy()
+    if solved.status != VERIFY_STATUS_PROVED { return Err("provider_suspended") }
+    let mut deps = Vec[String].new()
+    deps.push(provider.contract)
+    deps.push(provider.evidence)
+    deps.push(env.dependency)
+    let vc = VcDescriptorV1.new(guard.guard_id, guard.site, guard.site.operation_kind, script,
+        move deps, Vec[String].new(), "manager-pco/v1", policy, 1000)
+    let fact = VerifiedFactV1.from_vc(vc, true) ?? { return Err("unvalidated_lowering") }
+    let outcome = ProofOutcomeV1 { vc_key: vc.vc_key, verdict: Verdict.Proved,
+        proof_kind: ProofKind.Exact, coverage: Coverage.Complete, trust_mode: TrustMode.ModeA,
+        solver_id: solver, elapsed_ms: solved.elapsed_ms, witness_summary: "", dep_digest: ctx.dependency_digest }
+    return Ok(PcoEvidence { function_id: body.fn_id, hir_site_id: guard.second, fact: fact,
+        outcome: outcome, premises_consistent: consistent, contract_digest: provider.contract,
+        provider_graph: env.dependency, provider_evidence: provider.evidence,
+        cleanup_digest: query_hash_blake3_hex("no-cleanup/v1/" + guard.identity.path_digest + provider.implementation) })
+}

@@ -31,6 +31,10 @@ pub struct PcoEvidence {
     pub hir_site_id: u32,
     pub fact: VerifiedFactV1,
     pub outcome: ProofOutcomeV1,
+    pub provider_evidence: String = "",
+    pub provider_graph: String = "",
+    pub contract_digest: String = "",
+    pub cleanup_digest: String = "",
     pub premises_consistent: bool,
 }
 
@@ -43,9 +47,87 @@ pub fn pco_accept(table: VerifiedFactTable, evidence: PcoEvidence,
     // reject all overflow facts for other pointer widths at this boundary.
     if ctx.pointer_bytes != 8 && expected.fact_kind == Some(FactKind.NoOverflow) { return false }
     let kind = expected.fact_kind ?? { return false }
+    if manager_operation(kind) != "" && (!manager_abi(kind, expected.operation_kind,
+        expected.bit_width, expected.signedness, ctx.pointer_bytes) || evidence.provider_evidence == "" ||
+        evidence.provider_graph == "" || evidence.contract_digest == "" || evidence.cleanup_digest == "" ||
+        evidence.outcome.proof_kind != ProofKind.Exact) { return false }
     if evidence.fact.site_key.format() != expected.format() || evidence.fact.fact_kind != kind { return false }
     let row = table.lookup(expected) ?? { return false }
     if row[0].proof_vc_key.format() != evidence.fact.proof_vc_key.format() { return false }
     return check_evidence(row[0], evidence.outcome, expected, ctx.target,
         evidence.outcome.dep_digest == ctx.dependency_digest, evidence.premises_consistent).eligible
+}
+
+// All keys, including the original arithmetic keys, pass through this
+// constructor. Do not change the wire spelling of the non-Manager fields.
+pub fn pco_build_site_key(ctx: PcoContext, pkg: String, link: String, fid: u32, body: u32,
+                          operation: String, op: String, kind: FactKind, operands: String,
+                          types: String, bits: i64, signed: bool,
+                          manager: Option[ManagerGuardIdentity]) -> Option[SiteKey] {
+    if bits <= 0 || link == "" { return None }
+    let mut args = operands
+    let mut ty = types
+    let mut flow = f"body:{body}/" + ctx.source_digest
+    if let Some(m) = manager {
+        if !manager_abi(kind, op, bits, signed, ctx.pointer_bytes) ||
+            m.owner_version < 0 || m.footprint_version < 0 || m.owner == "" || m.resource == "" ||
+            m.operands == "" || m.sub_operation == "" || m.manager_type == "" || m.resource_type == "" ||
+            m.boundary_digest == "" || m.path_digest == "" || m.frontier_digest == "" { return None }
+        args = m.operand_key()
+        ty = m.type_key()
+        flow = flow + m.flow_key()
+    } else if manager_operation(kind) != "" { return None }
+    return Some(SiteKey { function_key: pco_function(ctx, pkg, link, fid),
+        operation_id: operation, operation_kind: op, fact_kind: Some(kind),
+        operand_identity: args, type_identity: ty, bit_width: bits,
+        signedness: signed, control_flow_context: flow })
+}
+
+pub fn manager_abi(kind: FactKind, op: String, bits: i64, signed: bool, bytes: u32) -> bool {
+    if signed || op == "" || manager_operation(kind) != op || (bytes != 4 && bytes != 8) { return false }
+    if kind == FactKind.LiveHandle { return bits == 32 }
+    if kind == FactKind.DisjointRegion { return bits == 8 * builtin.to[i64](bytes) }
+    return bits == 64
+}
+
+pub enum ManagerEvent {
+    Reset, Destroy, Remove, Reuse, BorrowMutation, Spend, Rotate, Transfer,
+    AliasWrite, Suspend, Ffi, Revoke,
+}
+
+// One lattice cell per (owner, resource, predicate, ordered operands).
+// Unresolved aliases and calls are applied to every potentially overlapping
+// cell. A killed value cannot become valid again by reusing a counter.
+pub struct ManagerState {
+    pub kind: FactKind,
+    pub identity: String,
+    pub version: i64 = 0,
+    pub footprint: i64 = 0,
+    pub rejection: String = "",
+}
+
+impl ManagerState {
+    pub fn invalidate(mut self, event: ManagerEvent) {
+        let mut reason = "alias_interference"
+        if event == ManagerEvent.Reset || event == ManagerEvent.Destroy {
+            if self.kind != FactKind.ValidEpoch && self.kind != FactKind.DisjointRegion { return }
+            reason = "stale_epoch"
+        } else if event == ManagerEvent.Remove || event == ManagerEvent.Reuse {
+            if self.kind != FactKind.LiveHandle { return }
+            reason = "stale_epoch"
+        } else if event == ManagerEvent.Spend || event == ManagerEvent.Rotate {
+            if self.kind != FactKind.BudgetReserved { return }
+            reason = "reservation_consumed"
+        } else if event == ManagerEvent.Revoke { reason = "provider_suspended" }
+        if event == ManagerEvent.AliasWrite || event == ManagerEvent.Ffi ||
+           event == ManagerEvent.BorrowMutation || event == ManagerEvent.Suspend { self.footprint += 1 }
+        self.version += 1
+        if self.rejection == "" { self.rejection = reason }
+    }
+
+    pub fn intersect(mut self, other: ManagerState) {
+        if self.kind != other.kind || self.identity != other.identity ||
+           self.version != other.version || self.footprint != other.footprint ||
+           other.rejection != "" { self.invalidate(ManagerEvent.AliasWrite) }
+    }
 }
