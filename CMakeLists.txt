@@ -20,7 +20,7 @@ if(TARGET kova AND NOT _keel_compiler_only AND NOT CMAKE_CROSSCOMPILING)
             compiler/pgo/kpgo_export.kova --emit-obj --export-only --release -o "${kpgo_export_obj}"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         DEPENDS "${_keel_stage1_exe}" compiler/pgo/kpgo_export.kova compiler/pgo/kpgo_codec.kova
-            compiler/pgo/kpgo_raw.kova compiler/pgo/kpgo_codec_v2.kova
+            compiler/pgo/kpgo_raw.kova compiler/pgo/kpgo_recover.kova compiler/pgo/kpgo_codec_v2.kova
             compiler/pir/cbpir_pgo_hash.kova
         VERBATIM)
     if(WIN32)

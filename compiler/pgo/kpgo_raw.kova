@@ -7,6 +7,7 @@ import stage1.pir.cbpir_pgo_hash.{Frame, pgo_before}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import std.text.{byte_at}
+import std.internal.rt.{byte_slice_raw}
 
 pub fn raw_catalog(wire: String, counters: i64, caches: i64) -> Result[Profile, String] {
     let p = kpgo_decode_v2(wire, None)?
@@ -16,7 +17,8 @@ pub fn raw_catalog(wire: String, counters: i64, caches: i64) -> Result[Profile, 
     for i in 0..p.sites.len() {
         let row = p.sites.index_get(i)
         if row.source != 1 || row.quality != 0 || row.observations != 0 || row.lost != 0 { valid = false }
-        if row.kind == 4 { sites += 1 } else { words += edge_count(row) }
+        if row.kind == 4 { sites += 1 }
+        words += edge_count(row)
         for j in 0..row.payload.len() {
             if row.kind == 3 && j < 4 { continue }
             if row.kind == 6 && j == 24 { continue }
@@ -62,7 +64,7 @@ fn heavier(a: Candidate, b: Candidate) -> bool {
     return pgo_before(a.digest, b.digest)
 }
 
-pub struct Distribution { payload: String, approximate: bool }
+pub struct Distribution { pub payload: String, pub approximate: bool }
 
 pub fn raw_icp(v: RawView, p: Profile, offset: i64) -> Result[Distribution, String] {
     let counts = DomainMap[String, u64].new()
@@ -73,7 +75,11 @@ pub fn raw_icp(v: RawView, p: Profile, offset: i64) -> Result[Distribution, Stri
         let shard = v.first + i * v.stride
         if le(v.data, shard, 8) == 0 { continue }
         let pos = shard + offset
+        if (le(v.data, shard + 16, 8) & 1) != 0 { return Err("kpgo: interrupted update") }
         let n = le(v.data, pos, 8)
+        if n == 18446744073709551615 && le(v.data, shard + 8, 8) != 0 {
+            return Err("kpgo: counter overflow")
+        }
         total = checked_sum(total, n)?
         let evicted = le(v.data, pos + 72, 8)
         if evicted > n / 5 { return Err("kpgo: invalid eviction count") }
@@ -118,4 +124,89 @@ pub fn raw_icp(v: RawView, p: Profile, offset: i64) -> Result[Distribution, Stri
         f.number(target.count, 8)
     }
     return Ok(Distribution { payload: f.snapshot(), approximate: approx || ranks.len() > 4 })
+}
+
+const BASIS: u64 = 14695981039346656037
+
+fn hash(data: String, initial: u64, start: i64, end: i64) -> u64 {
+    let mut h = initial
+    let bytes = data.as_bytes()
+    for i in start..end { h = (h ^ builtin.to[u64](bytes[i])).wrapping_mul(1099511628211) }
+    return h
+}
+
+fn align(n: i64, multiple: i64) -> i64 { return ((n + multiple - 1) / multiple) * multiple }
+
+pub struct Training {
+    pub view: RawView,
+    pub catalog: Profile,
+    pub counters: i64,
+    pub snapshot: i64,
+    pub loss: bool,
+}
+
+pub fn raw_open(s: String, recovering: bool) -> Result[Training, String] {
+    if s.len() < 192 || s.len() > 536870912 || byte_slice_raw(s, 0, 4) != "KPR2" ||
+        small(s, 4, 2) != 2 || byte_at(s, 6) != 1 || byte_at(s, 7) != 8 ||
+        small(s, 116, 4) != 192 || small(s, 140, 4) != s.len() ||
+        le(s, 160, 8) < 1 || le(s, 160, 8) > 4 || (!recovering && le(s, 160, 8) != 2) {
+        return Err("kpgo: invalid KPR2 header or state")
+    }
+    let workers = small(s, 104, 4)
+    let counters = small(s, 108, 4)
+    let sites = small(s, 112, 4)
+    let end = 192 + small(s, 120, 4)
+    let dict = align(end, 8)
+    let symbols = small(s, 124, 4)
+    let dir = align(dict + symbols * 16, 64)
+    let stride = align(24 + counters * 8 + sites * 80, 64)
+    if end < 352 || workers < 1 || stride > s.len() || dir != small(s, 128, 4) ||
+        stride != small(s, 132, 4) || le(s, 176, 8) > builtin.bitcast[u64](workers) {
+        return Err("kpgo: invalid shard ranges")
+    }
+    let span = workers * stride
+    if dir + span != small(s, 136, 4) || dir + 3 * span + 128 != s.len() ||
+        hash(s, hash(s, BASIS, 0, 152), 192, dir) != le(s, 152, 8) ||
+        byte_slice_raw(s, 8, 40) != byte_slice_raw(s, 304, 336) ||
+        byte_slice_raw(s, 40, 104) != byte_slice_raw(s, 240, 304) {
+        return Err("kpgo: raw catalog binding")
+    }
+    let mut prior: u64 = 0
+    for i in 0..symbols {
+        let pos = dict + i * 16
+        if le(s, pos, 8) <= prior || le(s, pos + 8, 8) >= le(s, 216, 4) {
+            return Err("kpgo: raw dictionary")
+        }
+        prior = le(s, pos, 8)
+    }
+
+    // The commit word, not the advisory sequence in the header, decides
+    // which complete prefix survived. The other slot can be torn anywhere.
+    let mut best: u64 = 0
+    let mut snap: i64 = 0
+    for slot in 0..2 {
+        let pos = dir + span + slot * (64 + span)
+        let seq = le(s, pos, 8)
+        if seq <= best || seq % 2 == builtin.bitcast[u64](slot) { continue }
+        if hash(s, hash(s, BASIS, pos, pos + 8), pos + 16, pos + 64 + span) == le(s, pos + 8, 8) {
+            best = seq
+            snap = pos
+        }
+    }
+    if (!recovering && best != le(s, 168, 8)) || (best == 0 && (!recovering || le(s, 168, 8) != 0)) {
+        return Err("kpgo: missing valid checkpoint")
+    }
+    let first = if snap == 0 { dir } else { snap + 64 }
+    for i in 0..workers {
+        let pos = first + stride * i
+        let owner = le(s, pos, 8)
+        if (owner != 0 && owner != builtin.bitcast[u64](i + 1)) || le(s, pos + 8, 8) > 1 ||
+            (snap != 0 && (le(s, pos + 16, 8) & 1) != 0) {
+            return Err("kpgo: invalid shard")
+        }
+    }
+    let cat = raw_catalog(byte_slice_raw(s, 192, end), counters, sites)?
+    let view = RawView { data: s, dictionary: dict, symbols: symbols, first: first, workers: workers, stride: stride }
+    return Ok(Training { view: view, catalog: cat, counters: counters, snapshot: snap,
+        loss: snap == 0 || le(s, snap + 16, 8) != 0 })
 }

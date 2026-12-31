@@ -14,6 +14,7 @@
 bool keel_rt_on_flush(keel_shutdown_fn fn, void *ctx) { (void)fn; (void)ctx; return true; }
 void keel_perf_counters_snapshot(keel_perf_counters_t *s) { memset(s, 0, sizeof(*s)); }
 int32_t kova_train_export(void) { abort(); }
+int32_t kova_train_export_v2(const char *raw, const char *path) { (void)raw; (void)path; return 0; }
 int32_t kova_train_validate_v2(const void *p, int64_t n, int64_t words, int64_t sites) {
     return n < 160 || memcmp(p, "KPGO", 4) || words != 3 || sites != 1;
 }

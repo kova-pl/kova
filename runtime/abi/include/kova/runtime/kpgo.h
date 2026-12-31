@@ -38,6 +38,10 @@ typedef struct {
     uint32_t symbol_count, limit_bytes, interval_ms;
 } kpgo_config;
 
+// Start after domain bootstrap. Finish only after joining the instrumented
+// workers. The registered shutdown hook also finishes an active run.
+bool kpgo_start(const kpgo_config *config);
+bool kpgo_finish(void);
 bool kpgo_worker_enter(void);
 
 static inline void kpgo_increment(kpgo_tls_state worker, uint32_t offset) {

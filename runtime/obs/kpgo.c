@@ -234,3 +234,51 @@ void kova_train_register(const char *path, const char *target, const char *build
         abort();
     }
 }
+
+// One v2 image per process. Start and finish are domain lifecycle calls,
+// serialized by the owner. Worker entry is concurrent with collection.
+static kpgo_mapping training;
+static char destination[KPGO_PATH];
+extern int32_t kova_train_export_v2(const char *raw, const char *path);
+
+bool kpgo_finish(void) {
+    kpgo_lock();
+    kpgo_header *h = training.header;
+    if (!h || atomic_load(&h->state) != KPGO_ACTIVE) {
+        kpgo_unlock();
+        return false;
+    }
+    atomic_store(&h->state, KPGO_FINALIZING);
+    kpgo_unlock();
+    kpgo_timer_stop();
+    bool ok = kpgo_checkpoint(&training, true) &&
+              !kova_train_export_v2(training.path, destination);
+    atomic_store(&h->state, ok ? KPGO_COMPLETE : KPGO_PARTIAL);
+    ok = kpgo_sync(&training, true) && ok;
+    kpgo_detach();
+    if (!ok) fprintf(stderr, "kpgo: finalization failed, recover %s\n", training.path);
+    return ok;
+}
+
+static void finish_training(keel_domain_t *domain, keel_shutdown_phase_t phase, void *ctx) {
+    (void)domain;
+    (void)phase;
+    if (training.header && (uintptr_t)ctx == generation) (void)kpgo_finish();
+}
+
+bool kpgo_start(const kpgo_config *config) {
+    if (!kpgo_open(&training, config)) {
+        fprintf(stderr, "kpgo: cannot initialize exact training mapping\n");
+        return false;
+    }
+    // Successful mapping creation already checked room for the raw suffix.
+    memcpy(destination, config->output, strlen(config->output) + 1);
+    if (kpgo_worker_enter() && kpgo_timer_start(&training, config->interval_ms)) {
+        if (keel_rt_on_flush(finish_training, (void *)(uintptr_t)generation)) return true;
+        kpgo_timer_stop();
+    }
+    atomic_store(&training.header->state, KPGO_PARTIAL);
+    kpgo_detach();
+    fprintf(stderr, "kpgo: cannot start checkpoint writer or register shutdown hook\n");
+    return false;
+}
