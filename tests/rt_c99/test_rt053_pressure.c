@@ -47,6 +47,54 @@ static void test_pal(kova_resource_group_handle_t a) {
   kova_io_end(io, -1);
   kova_rg_release(a.id, a.generation);
 }
+extern void kova_rg_task_depths(kova_resource_group_t *,
+                                kova_resource_group_snapshot_t *, uint64_t *,
+                                uint64_t *);
+static void migrate(void *arg) {
+  keel_task_ctx_t *ctx = arg;
+  keel_sl_swap_ctx(ctx);
+  void *frame = keel_async_frame_alloc(128);
+  assert(frame == keel_task_ctx_inline_frame(ctx));
+  keel_async_frame_free(frame, 128);
+  keel_sl_swap_ctx(NULL);
+}
+static void test_park(kova_resource_group_handle_t h) {
+  keel_sl_task_layout_t *t = kova_sl_task_alloc(256);
+  assert(t);
+  keel_task_ctx_t *ctx = (keel_task_ctx_t *)((char *)t + 256);
+  keel_sl_swap_ctx(ctx);
+  assert(kova_rg_bind_current(h.id, h.generation));
+  keel_sl_swap_ctx(NULL);
+  keel_os_thread_t th;
+  assert(keel_os_thread_start(&th, migrate, ctx));
+  keel_os_thread_join(th);
+  kova_resource_group_snapshot_t s;
+  atomic_store(&t->run.state, 2);
+  atomic_store(&t->run.wait_linked, 1);
+  assert(kova_rg_snapshot(h.id, h.generation, &s) && s.running == 1 &&
+         !s.parked);
+  atomic_store(&t->run.wait_linked, 0);
+  atomic_store(&t->run.state, 0);
+  assert(kova_rg_snapshot(h.id, h.generation, &s) && s.parked == 1);
+  assert(kova_sl_tc_claim_scheduled(t));
+  uint64_t gen = kova_sl_tc_begin_arm(t, NULL);
+  assert(gen);
+  kova_sl_task_set_wait_mode(t, KOVA_WAIT_MODE_ATOMIC, gen);
+  assert(kova_rg_snapshot(h.id, h.generation, &s) && !s.parked);
+  assert(kova_sl_tc_commit_park(t, gen) == KOVA_TC_PARK_PARKED);
+  assert(kova_rg_snapshot(h.id, h.generation, &s) && s.parked == 1);
+  kova_sl_tc_test_set_inflight(t, 1);
+  assert(kova_sl_tc_wake_gen(t, gen) == KOVA_TC_WAKE_HELD);
+  kova_resource_group_t *g = kova_rg_get(h.id, h.generation);
+  uint64_t held = 0;
+  s = (kova_resource_group_snapshot_t){0};
+  kova_rg_task_depths(g, &s, NULL, &held);
+  assert(!s.parked && held == 1);
+  kova_rg_release(h.id, h.generation);
+  assert(kova_sl_tc_cancel_lease_release(t, gen));
+  kova_sl_task_free((struct sl_task_view *)t);
+}
+
 int main(void) {
   kova_resource_group_config_t c = {.weight = 1,
                                     .max_parallelism = 1,
@@ -88,6 +136,7 @@ int main(void) {
          s.frame_bytes_live == 12320 && s.physical_committed == physical + 32);
   kova_heap_frame_free(heap, ticket);
   assert(!kova_rg_frames(g)->heap_live);
+  test_park(a);
   union task {
     keel_task_ctx_t ctx;
     unsigned char data[KEEL_TASK_CTX_PAYLOAD_BYTES + 192];

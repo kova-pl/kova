@@ -13,6 +13,9 @@ struct kova_task_slot {
   kova_task_sched_sidecar_t hot;
   kova_task_slot_meta_t meta;
 };
+uint32_t kova_slot_index(kova_task_sched_sidecar_t *hot) {
+  return ((kova_task_slot_t *)hot)->meta.slot_index;
+}
 typedef struct page {
   struct page *next;
   uint32_t index, head;
