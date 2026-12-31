@@ -1,0 +1,204 @@
+package manager_pco_unit_test
+
+import stage1.pir.pco_plan.{ManagerEvent, ManagerState, PcoContext, PcoEvidence, manager_abi, pco_accept, pco_build_site_key}
+import stage1.verify.proof_api.{Coverage, FactKind, ManagerGuardIdentity, ProofKind, ProofOutcomeV1, SiteKey, TrustMode, VcDescriptorV1, Verdict, VerifiedFactTable, VerifiedFactV1, manager_operation, predicate_name}
+import std.collections.{Vec}
+
+fn ctx(ptr_bytes: u32) -> PcoContext {
+    return PcoContext {
+        source_digest: "src-digest-v1",
+        dependency_digest: "dep-digest-v1",
+        target: "aarch64-apple-darwin",
+        config: "release",
+        pointer_bytes: ptr_bytes,
+    }
+}
+
+fn guard_identity(version: i64, footprint: i64) -> ManagerGuardIdentity {
+    return ManagerGuardIdentity {
+        owner: "0",
+        resource: "1",
+        operands: "/0/1",
+        owner_version: version,
+        footprint_version: footprint,
+        sub_operation: "contract-digest-v1",
+        manager_type: "u64",
+        resource_type: "u64",
+        type_arguments: "",
+        boundary_digest: "boundary-v1",
+        path_digest: "path-v1",
+        frontier_digest: "frontier-v1",
+    }
+}
+
+fn manager_evidence(site: SiteKey, deps: String, consistent: bool) -> Option[PcoEvidence] {
+    let vc = VcDescriptorV1.new("guard-v1", site, site.operation_kind, "(assert true)",
+        Vec[String].new(), Vec[String].new(), "manager-pco/v1", "policy-v1", 1000)
+    let fact = VerifiedFactV1.from_vc(vc, true) ?? { return None }
+    let outcome = ProofOutcomeV1 {
+        vc_key: vc.vc_key,
+        verdict: Verdict.Proved,
+        proof_kind: ProofKind.Exact,
+        coverage: Coverage.Complete,
+        trust_mode: TrustMode.ModeA,
+        solver_id: "z3",
+        elapsed_ms: 1,
+        witness_summary: "",
+        dep_digest: deps,
+    }
+    return Some(PcoEvidence {
+        function_id: 1,
+        hir_site_id: 42,
+        fact: fact,
+        outcome: outcome,
+        provider_evidence: "provider-ev-v1",
+        provider_graph: "provider-graph-v1",
+        contract_digest: "contract-v1",
+        cleanup_digest: "cleanup-v1",
+        premises_consistent: consistent,
+    })
+}
+
+@test("all four Manager FactKinds have canonical names, operations, ABI widths and SiteKeys")
+fn fact_kinds_and_site_keys() {
+    assert_eq(predicate_name(Some(FactKind.ValidEpoch)), "valid_epoch")
+    assert_eq(predicate_name(Some(FactKind.LiveHandle)), "live_handle")
+    assert_eq(predicate_name(Some(FactKind.BudgetReserved)), "budget_reserved")
+    assert_eq(predicate_name(Some(FactKind.DisjointRegion)), "disjoint_region")
+
+    assert_eq(manager_operation(FactKind.ValidEpoch), "manager.epoch")
+    assert_eq(manager_operation(FactKind.LiveHandle), "manager.live")
+    assert_eq(manager_operation(FactKind.BudgetReserved), "manager.budget")
+    assert_eq(manager_operation(FactKind.DisjointRegion), "manager.disjoint")
+    assert_eq(manager_operation(FactKind.InBounds), "")
+
+    assert(manager_abi(FactKind.ValidEpoch, "manager.epoch", 64, false, 8))
+    assert(manager_abi(FactKind.LiveHandle, "manager.live", 32, false, 8))
+    assert(manager_abi(FactKind.BudgetReserved, "manager.budget", 64, false, 8))
+    assert(manager_abi(FactKind.DisjointRegion, "manager.disjoint", 64, false, 8))
+    assert(manager_abi(FactKind.DisjointRegion, "manager.disjoint", 32, false, 4))
+
+    // Reject signed predicates, non-positive widths, wrong widths, or mismatched operations.
+    assert(!manager_abi(FactKind.ValidEpoch, "manager.epoch", 64, true, 8))
+    assert(!manager_abi(FactKind.ValidEpoch, "manager.epoch", 0, false, 8))
+    assert(!manager_abi(FactKind.ValidEpoch, "manager.epoch", 32, false, 8))
+    assert(!manager_abi(FactKind.LiveHandle, "manager.live", 64, false, 8))
+    assert(!manager_abi(FactKind.BudgetReserved, "manager.budget", 32, false, 8))
+    assert(!manager_abi(FactKind.DisjointRegion, "manager.disjoint", 32, false, 8))
+    assert(!manager_abi(FactKind.DisjointRegion, "manager.epoch", 64, false, 8))
+
+    let id = guard_identity(0, 0)
+    let epoch = pco_build_site_key(ctx(8), "pkg", "caller", 1, 0, "expr:5", "manager.epoch",
+        FactKind.ValidEpoch, "", "", 64, false, Some(id))
+    let live = pco_build_site_key(ctx(8), "pkg", "caller", 1, 0, "expr:6", "manager.live",
+        FactKind.LiveHandle, "", "", 32, false, Some(id))
+    let budget = pco_build_site_key(ctx(8), "pkg", "caller", 1, 0, "expr:7", "manager.budget",
+        FactKind.BudgetReserved, "", "", 64, false, Some(id))
+    let disjoint = pco_build_site_key(ctx(8), "pkg", "caller", 1, 0, "expr:8", "manager.disjoint",
+        FactKind.DisjointRegion, "", "", 64, false, Some(id))
+    assert(epoch.is_some() && live.is_some() && budget.is_some() && disjoint.is_some())
+
+    // Manager FactKinds cannot construct a SiteKey without ManagerGuardIdentity.
+    assert(!pco_build_site_key(ctx(8), "pkg", "caller", 1, 0, "expr:5", "manager.epoch",
+        FactKind.ValidEpoch, "a/b", "u64", 64, false, None).is_some())
+    // Version bump changes canonical SiteKey digest.
+    let bumped = pco_build_site_key(ctx(8), "pkg", "caller", 1, 0, "expr:5", "manager.epoch",
+        FactKind.ValidEpoch, "", "", 64, false, Some(guard_identity(1, 0))) ?? { assert(false); return }
+    let base = epoch ?? { assert(false); return }
+    assert(bumped.format() != base.format())
+}
+
+@test("owner-state version invalidation table and CFG join intersection")
+fn state_invalidation_and_join() {
+    let mut e1 = ManagerState { kind: FactKind.ValidEpoch, identity: "/0/1" }
+    e1.invalidate(ManagerEvent.Reset)
+    assert_eq(e1.version, 1)
+    assert_eq(e1.rejection, "stale_epoch")
+
+    let mut d1 = ManagerState { kind: FactKind.DisjointRegion, identity: "/0/1/2/3" }
+    d1.invalidate(ManagerEvent.Destroy)
+    assert_eq(d1.version, 1)
+    assert_eq(d1.rejection, "stale_epoch")
+
+    let mut h1 = ManagerState { kind: FactKind.LiveHandle, identity: "/0/1/2/3/4/5/6" }
+    h1.invalidate(ManagerEvent.Remove)
+    assert_eq(h1.rejection, "stale_epoch")
+    let mut h2 = ManagerState { kind: FactKind.LiveHandle, identity: "/0/1/2/3/4/5/6" }
+    h2.invalidate(ManagerEvent.Reuse)
+    assert_eq(h2.rejection, "stale_epoch")
+
+    let mut b1 = ManagerState { kind: FactKind.BudgetReserved, identity: "/0/1/2/3" }
+    b1.invalidate(ManagerEvent.Spend)
+    assert_eq(b1.rejection, "reservation_consumed")
+    let mut b2 = ManagerState { kind: FactKind.BudgetReserved, identity: "/0/1/2/3" }
+    b2.invalidate(ManagerEvent.Rotate)
+    assert_eq(b2.rejection, "reservation_consumed")
+
+    for ev in [ManagerEvent.BorrowMutation, ManagerEvent.Transfer, ManagerEvent.AliasWrite,
+               ManagerEvent.Suspend, ManagerEvent.Ffi] {
+        let mut s = ManagerState { kind: FactKind.ValidEpoch, identity: "/0/1" }
+        s.invalidate(ev)
+        assert_eq(s.version, 1)
+        assert_eq(s.rejection, "alias_interference")
+    }
+    let mut f_check = ManagerState { kind: FactKind.ValidEpoch, identity: "/0/1" }
+    f_check.invalidate(ManagerEvent.Ffi)
+    assert_eq(f_check.footprint, 1)
+
+    let mut rev = ManagerState { kind: FactKind.LiveHandle, identity: "/0/1" }
+    rev.invalidate(ManagerEvent.Revoke)
+    assert_eq(rev.rejection, "provider_suspended")
+
+    // CFG join intersection retains identical live cells and invalidates any divergence.
+    let mut left = ManagerState { kind: FactKind.ValidEpoch, identity: "/0/1", version: 2, footprint: 1 }
+    let same = ManagerState { kind: FactKind.ValidEpoch, identity: "/0/1", version: 2, footprint: 1 }
+    left.intersect(same)
+    assert_eq(left.rejection, "")
+    assert_eq(left.version, 2)
+
+    let mut diff_ver = ManagerState { kind: FactKind.ValidEpoch, identity: "/0/1", version: 2, footprint: 1 }
+    let right_ver = ManagerState { kind: FactKind.ValidEpoch, identity: "/0/1", version: 3, footprint: 1 }
+    diff_ver.intersect(right_ver)
+    assert_eq(diff_ver.rejection, "alias_interference")
+
+    let mut diff_fp = ManagerState { kind: FactKind.ValidEpoch, identity: "/0/1", version: 2, footprint: 1 }
+    let right_fp = ManagerState { kind: FactKind.ValidEpoch, identity: "/0/1", version: 2, footprint: 2 }
+    diff_fp.intersect(right_fp)
+    assert_eq(diff_fp.rejection, "alias_interference")
+
+    let mut rejected_pred = ManagerState { kind: FactKind.ValidEpoch, identity: "/0/1", version: 2, footprint: 1 }
+    let bad_right = ManagerState { kind: FactKind.ValidEpoch, identity: "/0/1", version: 2, footprint: 1, rejection: "stale_epoch" }
+    rejected_pred.intersect(bad_right)
+    assert_eq(rejected_pred.rejection, "alias_interference")
+}
+
+@test("pco_accept enforces provider evidence, premise consistency, and live revocation")
+fn manager_acceptance_and_revocation() {
+    let c = ctx(8)
+    let site = pco_build_site_key(c, "pkg", "caller", 1, 0, "expr:42", "manager.epoch",
+        FactKind.ValidEpoch, "", "", 64, false, Some(guard_identity(0, 0))) ?? { assert(false); return }
+    let ev = manager_evidence(site, c.dependency_digest, true) ?? { assert(false); return }
+    let mut table = VerifiedFactTable.new()
+    let f0 = ev.fact
+    assert(table.insert(move f0))
+    assert(pco_accept(table, ev, site, c))
+
+    for i in 0..5 {
+        let mut bad = ev
+        if i == 0 { bad.provider_evidence = "" }
+        if i == 1 { bad.provider_graph = "" }
+        if i == 2 { bad.contract_digest = "" }
+        if i == 3 { bad.cleanup_digest = "" }
+        if i == 4 { bad.premises_consistent = false }
+        assert(!pco_accept(table, bad, site, c))
+    }
+
+    let mut bounded = ev
+    let mut out = bounded.outcome
+    out.proof_kind = ProofKind.Bounded
+    bounded.outcome = out
+    assert(!pco_accept(table, bounded, site, c))
+
+    assert(table.revoke(site))
+    assert(!pco_accept(table, ev, site, c))
+}
