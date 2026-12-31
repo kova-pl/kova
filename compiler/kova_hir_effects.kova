@@ -1738,7 +1738,17 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
                     eff_record_cb_expectation(hir, st, e.data1, e.type_id, e.span, local_init_expr, mut_reassigned)
                     expr_work.push(e.data1)
                 }
-            } else if e.kind == HIR_EXPR_TRY || e.kind == HIR_EXPR_CAST {
+            } else if e.kind == HIR_EXPR_TRY {
+                if e.data0 != HIR_NONE { expr_work.push(e.data0) }
+                if e.data1 != HIR_NONE && hir_i64(e.data1) < n {
+                    let conv_idx = hir_i64(e.data1)
+                    eff_add_edge(st, owner_idx, conv_idx, e.span, "try `?` `From.from`", n)
+                    let cfn = hir.funcs.index_get(conv_idx)
+                    let cname = hir.pool.sym_text(cfn.name_sym)
+                    if eff_is_print_name(cname) { eff_mark_io(st, owner_idx, cname, e.span) }
+                    if eff_is_panic_builtin(cname) { eff_mark_panic(st, owner_idx, cname, e.span) }
+                }
+            } else if e.kind == HIR_EXPR_CAST {
                 if e.data0 != HIR_NONE { expr_work.push(e.data0) }
             } else if e.kind == HIR_EXPR_INDEX {
                 if e.data0 != HIR_NONE { expr_work.push(e.data0) }
@@ -2377,18 +2387,35 @@ pub fn hir_propagate_suspend_worklist(edges: DomainVec[HirCallEdge], may_suspend
 fn eff_lookup_impl_trait_effects_of(hir: TypedHir, fn_idx: i64) -> Option[u64] {
     if fn_idx < 0 || fn_idx >= hir.funcs.len() { return None }
     let f = hir.funcs.index_get(fn_idx)
+    if f.is_imported { return None }
     if let Some(raw) = hir.attributes.get("$impl_trait_effects_of$" + hir_fmt_u32(f.def_id)) {
         return Some(eff_parse_u64_str(raw))
     }
     if let Some(orig_id) = hir.mono_origin_fn.get(fn_idx) {
         let oi = hir_i64(orig_id)
         if oi >= 0 && oi < hir.funcs.len() && oi != fn_idx {
-            if let Some(raw) = hir.attributes.get("$impl_trait_effects_of$" + hir_fmt_u32(orig_id)) {
-                return Some(eff_parse_u64_str(raw))
+            let of = hir.funcs.index_get(oi)
+            if !of.is_imported {
+                if let Some(raw) = hir.attributes.get("$impl_trait_effects_of$" + hir_fmt_u32(orig_id)) {
+                    return Some(eff_parse_u64_str(raw))
+                }
             }
         }
     }
     return None
+}
+
+pub fn hir_is_verified_suspend_exempt_pkg(hir: TypedHir) -> bool {
+    let pkg = hir.module.pkg_name
+    let is_rt_name = str_starts_with(pkg, "rt.") || str_starts_with(pkg, "runtime.")
+    let is_stage1_name = str_eq(pkg, "kova_stage1") || str_starts_with(pkg, "stage1.")
+    if is_rt_name {
+        return hir.module.sdk_origin == HIR_SOURCE_COMPILER || hir.module.sdk_origin == HIR_SOURCE_STD
+    }
+    if is_stage1_name {
+        return hir.module.stage1_source || hir.module.sdk_origin == HIR_SOURCE_COMPILER
+    }
+    return false
 }
 
 // ── Public Pass Entrypoint (Unified 5-Dimensional Effect Lattice) ─────────────
@@ -2707,8 +2734,7 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
         i += 1
     }
 
-    let is_rt_pkg = str_starts_with(hir.module.pkg_name, "rt.") || str_starts_with(hir.module.pkg_name, "runtime.") ||
-        str_eq(hir.module.pkg_name, "kova_stage1") || str_starts_with(hir.module.pkg_name, "stage1.")
+    let is_rt_pkg = hir_is_verified_suspend_exempt_pkg(hir)
 
     i = 0
     while i < n {

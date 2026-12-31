@@ -344,241 +344,127 @@ fn analyze_assign_place(hir: TypedHir, st: FnCheckState, eid: ExprId) -> AssignP
     return assign_place_err("cannot assign to non-mutable expression")
 }
 
-fn hir_type_contains_mut_slice_c(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
-    if depth > 4 || tid == HIR_NONE { return false }
-    let r = hir.pool.type_row(tid)
-    if r.kind == HIR_TY_SLICE_MUT { return true }
-    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT {
-        return hir_type_contains_mut_slice_c(hir, r.first, depth + 1)
-    }
-    if r.kind == HIR_TY_RES {
-        return hir_type_contains_mut_slice_c(hir, r.first, depth + 1) ||
-            hir_type_contains_mut_slice_c(hir, r.second, depth + 1)
-    }
-    if r.kind == HIR_TY_TUPLE {
-        let mut i: i64 = 0
-        while i < hir_i64(r.extra_len) {
-            if hir_type_contains_mut_slice_c(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), depth + 1) {
-                return true
-            }
-            i += 1
+const CHECK_TYPE_WALK_MAX_DEPTH: i64 = 64
+const CHECK_TYPE_WALK_MAX_NODES: i64 = 1024
+const CQ_MUT_SLICE: i64 = 0
+const CQ_ANY_SLICE: i64 = 1
+const CQ_RO_SLICE: i64 = 2
+const CQ_MUT_SLICE_VIEW: i64 = 3
+
+// Cycle-aware iterative type reachability walk.
+// Fails CLOSED (`return true`) if depth or node budget is exhausted.
+fn check_type_query_walk(hir: TypedHir, root_tid: TypeId, kind: i64) -> bool {
+    if root_tid == HIR_NONE { return false }
+    let work_tid = DomainVec[u32].with_capacity(16)
+    let work_depth = DomainVec[i64].with_capacity(16)
+    let seen = DomainMap[u32, bool].with_capacity(16)
+    work_tid.push(root_tid)
+    work_depth.push(0)
+    while work_tid.len() > 0 {
+        let tid = work_tid.pop() ?? HIR_NONE
+        let depth = work_depth.pop() ?? 0
+        if tid == HIR_NONE || seen.contains(tid) { continue }
+        if depth > CHECK_TYPE_WALK_MAX_DEPTH || seen.len() >= CHECK_TYPE_WALK_MAX_NODES {
+            return true
         }
-        return false
-    }
-    if r.kind == HIR_TY_STRUCT {
-        let def_id = if r.def_id != HIR_NONE { r.def_id } else { hir_base_type_def_id(hir, tid) }
-        if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
-            let td = hir.types.index_get(hir_i64(def_id))
-            let targs = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
-            let mut ai: i64 = 0
-            while ai < hir_i64(r.extra_len) {
-                targs.push(hir.pool.extra_at(r.extra_start + hir_u32(ai)))
-                ai += 1
-            }
-            let mut fi: i64 = 0
-            while fi < hir_i64(td.field_len) {
-                let fidx = hir_i64(td.field_start) + fi
-                if fidx >= hir.fields.len() { break }
-                let fd = hir.fields.index_get(fidx)
-                let fty = if targs.len() > 0 { hir_subst_type_list(hir, fd.type_id, targs) } else { fd.type_id }
-                if hir_type_contains_mut_slice_c(hir, fty, depth + 1) {
-                    return true
-                }
-                fi += 1
-            }
+        let _ = seen.insert(tid, true)
+        let r = hir.pool.type_row(tid)
+        if kind == CQ_MUT_SLICE || kind == CQ_MUT_SLICE_VIEW {
+            if r.kind == HIR_TY_SLICE_MUT { return true }
+        } else if kind == CQ_ANY_SLICE {
+            if r.kind == HIR_TY_SLICE || r.kind == HIR_TY_SLICE_MUT { return true }
+        } else if kind == CQ_RO_SLICE {
+            if r.kind == HIR_TY_SLICE { return true }
         }
-        return false
-    }
-    if r.kind == HIR_TY_ENUM {
-        let def_id = if r.def_id != HIR_NONE { r.def_id } else { hir_base_type_def_id(hir, tid) }
-        if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
-            let td = hir.types.index_get(hir_i64(def_id))
-            let targs = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
-            let mut ai: i64 = 0
-            while ai < hir_i64(r.extra_len) {
-                targs.push(hir.pool.extra_at(r.extra_start + hir_u32(ai)))
-                ai += 1
+        if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT {
+            work_tid.push(r.first)
+            work_depth.push(depth + 1)
+        } else if r.kind == HIR_TY_RES {
+            work_tid.push(r.first)
+            work_depth.push(depth + 1)
+            work_tid.push(r.second)
+            work_depth.push(depth + 1)
+        } else if r.kind == HIR_TY_TUPLE {
+            let mut i: i64 = 0
+            while i < hir_i64(r.extra_len) {
+                work_tid.push(hir.pool.extra_at(r.extra_start + hir_u32(i)))
+                work_depth.push(depth + 1)
+                i += 1
             }
-            let mut vi: i64 = 0
-            while vi < hir_i64(td.variant_len) {
-                let vidx = hir_i64(td.variant_start) + vi
-                if vidx >= hir.variants.len() { break }
-                let vd = hir.variants.index_get(vidx)
-                let mut pi: i64 = 0
-                while pi < hir_i64(vd.payload_len) {
-                    let pidx = hir_i64(vd.payload_start) + pi
-                    if pidx >= hir.extra_u32.len() { break }
-                    let raw_pty = hir.extra_u32.index_get(pidx)
-                    let pty = if targs.len() > 0 { hir_subst_type_list(hir, raw_pty, targs) } else { raw_pty }
-                    if hir_type_contains_mut_slice_c(hir, pty, depth + 1) {
+        } else if r.kind == HIR_TY_STRUCT {
+            let def_id = if r.def_id != HIR_NONE { r.def_id } else { hir_base_type_def_id(hir, tid) }
+            if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
+                let td = hir.types.index_get(hir_i64(def_id))
+                if kind == CQ_MUT_SLICE_VIEW {
+                    let sname = hir.pool.sym_text(td.name_sym)
+                    if str_eq(sname, "ChunksMut") || str_starts_with(sname, "ChunksMut$m$") {
                         return true
                     }
-                    pi += 1
+                } else {
+                    let targs = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
+                    let mut ai: i64 = 0
+                    while ai < hir_i64(r.extra_len) {
+                        targs.push(hir.pool.extra_at(r.extra_start + hir_u32(ai)))
+                        ai += 1
+                    }
+                    let mut fi: i64 = 0
+                    while fi < hir_i64(td.field_len) {
+                        let fidx = hir_i64(td.field_start) + fi
+                        if fidx >= hir.fields.len() { break }
+                        let fd = hir.fields.index_get(fidx)
+                        let fty = if targs.len() > 0 { hir_subst_type_list(hir, fd.type_id, targs) } else { fd.type_id }
+                        work_tid.push(fty)
+                        work_depth.push(depth + 1)
+                        fi += 1
+                    }
                 }
-                vi += 1
+            }
+        } else if r.kind == HIR_TY_ENUM && kind != CQ_MUT_SLICE_VIEW {
+            let def_id = if r.def_id != HIR_NONE { r.def_id } else { hir_base_type_def_id(hir, tid) }
+            if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
+                let td = hir.types.index_get(hir_i64(def_id))
+                let targs = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
+                let mut ai: i64 = 0
+                while ai < hir_i64(r.extra_len) {
+                    targs.push(hir.pool.extra_at(r.extra_start + hir_u32(ai)))
+                    ai += 1
+                }
+                let mut vi: i64 = 0
+                while vi < hir_i64(td.variant_len) {
+                    let vidx = hir_i64(td.variant_start) + vi
+                    if vidx >= hir.variants.len() { break }
+                    let vd = hir.variants.index_get(vidx)
+                    let mut pi: i64 = 0
+                    while pi < hir_i64(vd.payload_len) {
+                        let pidx = hir_i64(vd.payload_start) + pi
+                        if pidx >= hir.extra_u32.len() { break }
+                        let raw_pty = hir.extra_u32.index_get(pidx)
+                        let pty = if targs.len() > 0 { hir_subst_type_list(hir, raw_pty, targs) } else { raw_pty }
+                        work_tid.push(pty)
+                        work_depth.push(depth + 1)
+                        pi += 1
+                    }
+                    vi += 1
+                }
             }
         }
-        return false
     }
     return false
+}
+
+fn hir_type_contains_mut_slice_c(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
+    let _ = depth
+    return check_type_query_walk(hir, tid, CQ_MUT_SLICE)
 }
 
 fn hir_type_contains_any_slice_c(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
-    if depth > 4 || tid == HIR_NONE { return false }
-    let r = hir.pool.type_row(tid)
-    if r.kind == HIR_TY_SLICE || r.kind == HIR_TY_SLICE_MUT { return true }
-    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT {
-        return hir_type_contains_any_slice_c(hir, r.first, depth + 1)
-    }
-    if r.kind == HIR_TY_RES {
-        return hir_type_contains_any_slice_c(hir, r.first, depth + 1) ||
-            hir_type_contains_any_slice_c(hir, r.second, depth + 1)
-    }
-    if r.kind == HIR_TY_TUPLE {
-        let mut i: i64 = 0
-        while i < hir_i64(r.extra_len) {
-            if hir_type_contains_any_slice_c(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), depth + 1) {
-                return true
-            }
-            i += 1
-        }
-        return false
-    }
-    if r.kind == HIR_TY_STRUCT {
-        let def_id = if r.def_id != HIR_NONE { r.def_id } else { hir_base_type_def_id(hir, tid) }
-        if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
-            let td = hir.types.index_get(hir_i64(def_id))
-            let targs = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
-            let mut ai: i64 = 0
-            while ai < hir_i64(r.extra_len) {
-                targs.push(hir.pool.extra_at(r.extra_start + hir_u32(ai)))
-                ai += 1
-            }
-            let mut fi: i64 = 0
-            while fi < hir_i64(td.field_len) {
-                let fidx = hir_i64(td.field_start) + fi
-                if fidx >= hir.fields.len() { break }
-                let fd = hir.fields.index_get(fidx)
-                let fty = if targs.len() > 0 { hir_subst_type_list(hir, fd.type_id, targs) } else { fd.type_id }
-                if hir_type_contains_any_slice_c(hir, fty, depth + 1) {
-                    return true
-                }
-                fi += 1
-            }
-        }
-        return false
-    }
-    if r.kind == HIR_TY_ENUM {
-        let def_id = if r.def_id != HIR_NONE { r.def_id } else { hir_base_type_def_id(hir, tid) }
-        if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
-            let td = hir.types.index_get(hir_i64(def_id))
-            let targs = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
-            let mut ai: i64 = 0
-            while ai < hir_i64(r.extra_len) {
-                targs.push(hir.pool.extra_at(r.extra_start + hir_u32(ai)))
-                ai += 1
-            }
-            let mut vi: i64 = 0
-            while vi < hir_i64(td.variant_len) {
-                let vidx = hir_i64(td.variant_start) + vi
-                if vidx >= hir.variants.len() { break }
-                let vd = hir.variants.index_get(vidx)
-                let mut pi: i64 = 0
-                while pi < hir_i64(vd.payload_len) {
-                    let pidx = hir_i64(vd.payload_start) + pi
-                    if pidx >= hir.extra_u32.len() { break }
-                    let raw_pty = hir.extra_u32.index_get(pidx)
-                    let pty = if targs.len() > 0 { hir_subst_type_list(hir, raw_pty, targs) } else { raw_pty }
-                    if hir_type_contains_any_slice_c(hir, pty, depth + 1) {
-                        return true
-                    }
-                    pi += 1
-                }
-                vi += 1
-            }
-        }
-        return false
-    }
-    return false
+    let _ = depth
+    return check_type_query_walk(hir, tid, CQ_ANY_SLICE)
 }
 
 fn hir_type_contains_ro_slice_c(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
-    if depth > 4 || tid == HIR_NONE { return false }
-    let r = hir.pool.type_row(tid)
-    if r.kind == HIR_TY_SLICE { return true }
-    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT {
-        return hir_type_contains_ro_slice_c(hir, r.first, depth + 1)
-    }
-    if r.kind == HIR_TY_RES {
-        return hir_type_contains_ro_slice_c(hir, r.first, depth + 1) ||
-            hir_type_contains_ro_slice_c(hir, r.second, depth + 1)
-    }
-    if r.kind == HIR_TY_TUPLE {
-        let mut i: i64 = 0
-        while i < hir_i64(r.extra_len) {
-            if hir_type_contains_ro_slice_c(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), depth + 1) {
-                return true
-            }
-            i += 1
-        }
-        return false
-    }
-    if r.kind == HIR_TY_STRUCT {
-        let def_id = if r.def_id != HIR_NONE { r.def_id } else { hir_base_type_def_id(hir, tid) }
-        if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
-            let td = hir.types.index_get(hir_i64(def_id))
-            let targs = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
-            let mut ai: i64 = 0
-            while ai < hir_i64(r.extra_len) {
-                targs.push(hir.pool.extra_at(r.extra_start + hir_u32(ai)))
-                ai += 1
-            }
-            let mut fi: i64 = 0
-            while fi < hir_i64(td.field_len) {
-                let fidx = hir_i64(td.field_start) + fi
-                if fidx >= hir.fields.len() { break }
-                let fd = hir.fields.index_get(fidx)
-                let fty = if targs.len() > 0 { hir_subst_type_list(hir, fd.type_id, targs) } else { fd.type_id }
-                if hir_type_contains_ro_slice_c(hir, fty, depth + 1) {
-                    return true
-                }
-                fi += 1
-            }
-        }
-        return false
-    }
-    if r.kind == HIR_TY_ENUM {
-        let def_id = if r.def_id != HIR_NONE { r.def_id } else { hir_base_type_def_id(hir, tid) }
-        if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
-            let td = hir.types.index_get(hir_i64(def_id))
-            let targs = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
-            let mut ai: i64 = 0
-            while ai < hir_i64(r.extra_len) {
-                targs.push(hir.pool.extra_at(r.extra_start + hir_u32(ai)))
-                ai += 1
-            }
-            let mut vi: i64 = 0
-            while vi < hir_i64(td.variant_len) {
-                let vidx = hir_i64(td.variant_start) + vi
-                if vidx >= hir.variants.len() { break }
-                let vd = hir.variants.index_get(vidx)
-                let mut pi: i64 = 0
-                while pi < hir_i64(vd.payload_len) {
-                    let pidx = hir_i64(vd.payload_start) + pi
-                    if pidx >= hir.extra_u32.len() { break }
-                    let raw_pty = hir.extra_u32.index_get(pidx)
-                    let pty = if targs.len() > 0 { hir_subst_type_list(hir, raw_pty, targs) } else { raw_pty }
-                    if hir_type_contains_ro_slice_c(hir, pty, depth + 1) {
-                        return true
-                    }
-                    pi += 1
-                }
-                vi += 1
-            }
-        }
-        return false
-    }
-    return false
+    let _ = depth
+    return check_type_query_walk(hir, tid, CQ_RO_SLICE)
 }
 
 fn hir_call_arg_is_borrowable_c(hir: TypedHir, call_e: HirExpr, arg_idx: i64, arg_eid: ExprId) -> bool {
@@ -693,37 +579,8 @@ fn hir_unwrap_borrow_source_local(hir: TypedHir, expr_id: ExprId, depth: i64) ->
 }
 
 fn hir_type_is_mut_slice_view_c(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
-    if depth > 4 || tid == HIR_NONE { return false }
-    let r = hir.pool.type_row(tid)
-    if r.kind == HIR_TY_SLICE_MUT { return true }
-    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT {
-        return hir_type_is_mut_slice_view_c(hir, r.first, depth + 1)
-    }
-    if r.kind == HIR_TY_RES {
-        return hir_type_is_mut_slice_view_c(hir, r.first, depth + 1) ||
-            hir_type_is_mut_slice_view_c(hir, r.second, depth + 1)
-    }
-    if r.kind == HIR_TY_TUPLE {
-        let mut i: i64 = 0
-        while i < hir_i64(r.extra_len) {
-            if hir_type_is_mut_slice_view_c(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), depth + 1) {
-                return true
-            }
-            i += 1
-        }
-        return false
-    }
-    if r.kind == HIR_TY_STRUCT {
-        let def_id = if r.def_id != HIR_NONE { r.def_id } else { hir_base_type_def_id(hir, tid) }
-        if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
-            let sname = hir.pool.sym_text(hir.types.index_get(hir_i64(def_id)).name_sym)
-            if str_eq(sname, "ChunksMut") || str_starts_with(sname, "ChunksMut$m$") {
-                return true
-            }
-        }
-        return false
-    }
-    return false
+    let _ = depth
+    return check_type_query_walk(hir, tid, CQ_MUT_SLICE_VIEW)
 }
 
 fn hir_init_loan_owner_local(hir: TypedHir, init_e: ExprId) -> LocalId {
@@ -2477,7 +2334,7 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
                 bs.index_set(hir_i64(f.body_id), b)
             }
             if emit_diags && ((f.effect_flags & HIR_EFF_NO_SUSPEND) != 0 || (f.cbpir_flags & CBPIR_FN_NO_SUSPEND) != 0) {
-                let is_rt_pkg = str_starts_with(hir.module.pkg_name, "rt.") || str_starts_with(hir.module.pkg_name, "runtime.") || (str_eq(hir.module.pkg_name, "kova_stage1") && str_starts_with(hir.pool.sym_text(f.name_sym), "$closure_fn_"))
+                let is_rt_pkg = hir_is_verified_suspend_exempt_pkg(hir)
                 if !is_rt_pkg {
                     let (chain, diag_span) = build_suspend_call_chain_and_span(hir, f.def_id, f.span, direct_susp, direct_reasons, direct_spans, may_susp)
                     hir.diags.error(if published_effect_call(hir, diag_span) { "E0914" } else { "E0971" }, diag_span,
