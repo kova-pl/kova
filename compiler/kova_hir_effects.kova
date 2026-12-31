@@ -2405,17 +2405,57 @@ fn eff_lookup_impl_trait_effects_of(hir: TypedHir, fn_idx: i64) -> Option[u64] {
     return None
 }
 
-pub fn hir_is_verified_suspend_exempt_pkg(hir: TypedHir) -> bool {
-    let pkg = hir.module.pkg_name
+fn hir_origin_allows_suspend_exempt(pkg: String, origin: u8, stage1_source: bool) -> bool {
     let is_rt_name = str_starts_with(pkg, "rt.") || str_starts_with(pkg, "runtime.")
     let is_stage1_name = str_eq(pkg, "kova_stage1") || str_starts_with(pkg, "stage1.")
     if is_rt_name {
-        return hir.module.sdk_origin == HIR_SOURCE_COMPILER || hir.module.sdk_origin == HIR_SOURCE_STD
+        return origin == HIR_SOURCE_COMPILER || origin == HIR_SOURCE_STD
     }
     if is_stage1_name {
-        return hir.module.stage1_source || hir.module.sdk_origin == HIR_SOURCE_COMPILER
+        return origin == HIR_SOURCE_COMPILER || stage1_source
     }
     return false
+}
+
+pub fn hir_is_verified_suspend_exempt_pkg(hir: TypedHir) -> bool {
+    let pkg = hir.module.pkg_name
+    if hir.file_sdk_origins.len() > 0 {
+        for origin in hir.file_sdk_origins {
+            // Never exempt a mixed-origin package at package granularity.
+            if !hir_origin_allows_suspend_exempt(pkg, origin, false) {
+                return false
+            }
+        }
+        return true
+    }
+    return hir_origin_allows_suspend_exempt(pkg, hir.module.sdk_origin, hir.module.stage1_source)
+}
+
+pub fn hir_is_verified_suspend_exempt_fn(hir: TypedHir, fn_idx: i64) -> bool {
+    let pkg = hir.module.pkg_name
+    if fn_idx >= 0 && fn_idx < hir.funcs.len() {
+        let f = hir.funcs.index_get(fn_idx)
+        if f.body_id != HIR_NONE && hir_i64(f.body_id) < hir.bodies.len() {
+            let body = hir.bodies.index_get(hir_i64(f.body_id))
+            if hir.file_sdk_origins.len() > 0 {
+                // Trust only this body's verified file origin, never package-wide flags.
+                return hir_origin_allows_suspend_exempt(pkg, body.sdk_origin, false)
+            }
+            return hir_origin_allows_suspend_exempt(pkg, body.sdk_origin, hir.module.stage1_source)
+        }
+    }
+    return hir_is_verified_suspend_exempt_pkg(hir)
+}
+
+fn eff_is_suspend_exempt_span(hir: TypedHir, span: AstSpan) -> bool {
+    if hir.file_sdk_origins.len() > 0 {
+        let fid = hir_i64(builtin.to[u32](span.file_id))
+        if fid >= 0 && fid < hir.file_sdk_origins.len() {
+            return hir_origin_allows_suspend_exempt(hir.module.pkg_name, hir.file_sdk_origins.index_get(fid), false)
+        }
+        return false
+    }
+    return hir_is_verified_suspend_exempt_pkg(hir)
 }
 
 // ── Public Pass Entrypoint (Unified 5-Dimensional Effect Lattice) ─────────────
@@ -2734,8 +2774,6 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
         i += 1
     }
 
-    let is_rt_pkg = hir_is_verified_suspend_exempt_pkg(hir)
-
     i = 0
     while i < n {
         let f = hir.funcs.index_get(i)
@@ -2847,7 +2885,7 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
                     }
                 }
             }
-            if !is_rt_pkg && explicit_no_susp_contract && may_suspend.index_get(i) &&
+            if !hir_is_verified_suspend_exempt_fn(hir, i) && explicit_no_susp_contract && may_suspend.index_get(i) &&
                !reported_susp.index_get(i) && !orig_susp_reported {
                 let (chain, diag_span) = eff_build_call_chain_and_span(
                     hir, i, f.span, st.direct_suspend, st.direct_suspend_reason, st.direct_suspend_span,
@@ -2956,7 +2994,8 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
                     "panicking callable `" + eff_display_fn_name(hir, tidx) +
                     "` passed where `@no_panic fn` is required (call chain: " + chain + ")")
             }
-            if !is_rt_pkg && (chk.req_tag_bits & HIR_FN_KIND_NO_SUSPEND) != 0 && may_suspend.index_get(tidx) && !reported_susp.index_get(tidx) {
+            if !(hir_is_verified_suspend_exempt_fn(hir, tidx) && eff_is_suspend_exempt_span(hir, chk.span)) &&
+               (chk.req_tag_bits & HIR_FN_KIND_NO_SUSPEND) != 0 && may_suspend.index_get(tidx) && !reported_susp.index_get(tidx) {
                 let chain = eff_build_call_chain(hir, tidx, st.direct_suspend, st.direct_suspend_reason, fwd_head, fwd_next, fwd_dst, st.edge_via)
                 hir.diags.error("E0971", chk.span,
                     "suspending callable `" + eff_display_fn_name(hir, tidx) +
@@ -2979,7 +3018,7 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
                 hir.diags.error("E0239", chk.span,
                     "callable cannot be statically verified as `@no_panic fn`")
             }
-            if !is_rt_pkg && (chk.req_tag_bits & HIR_FN_KIND_NO_SUSPEND) != 0 {
+            if !eff_is_suspend_exempt_span(hir, chk.span) && (chk.req_tag_bits & HIR_FN_KIND_NO_SUSPEND) != 0 {
                 hir.diags.error("E0971", chk.span,
                     "callable cannot be statically verified as `@no_suspend fn`")
             }

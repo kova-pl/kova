@@ -142,6 +142,62 @@ class TestAuditFeHir(unittest.TestCase):
         run2 = subprocess.run([str(out_bin)], timeout=TIMEOUT_SEC)
         self.assertEqual(run2.returncode, 42, "stale generic method body reused after provider edit")
 
+    def test_fs1_inline_method_array_tuple_literal_change_invalidates_consumer(self) -> None:
+        prov = self.tmp / "prov_inl"
+        cons = self.tmp / "cons_inl"
+        prov.mkdir()
+        cons.mkdir()
+        (prov / "mod.kova").write_text('Mod { name: "fs1inl", version: "0.1.0" }\n', encoding="utf-8")
+        (prov / "lib.kova").write_text(
+            "package fs1inl\n"
+            "pub struct PairWrap { pub dummy: i64 }\n"
+            "impl PairWrap {\n"
+            "    @inline(always)\n"
+            "    pub fn tup(self) -> (i64, i64) { return (11, 22) }\n"
+            "    @inline(always)\n"
+            "    pub fn arr(self) -> [i64; 2] { return [3, 4] }\n"
+            "}\n"
+            "pub fn make_pw() -> PairWrap { return PairWrap { dummy: 0 } }\n",
+            encoding="utf-8",
+        )
+        (cons / "mod.kova").write_text(
+            'Mod { name: "fs1inlcons", version: "0.1.0", deps: { fs1inl: { path: "../prov_inl" } } }\n',
+            encoding="utf-8",
+        )
+        (cons / "main.kova").write_text(
+            "import fs1inl\n"
+            "pub fn main() -> i64 {\n"
+            "    let p = fs1inl.make_pw()\n"
+            "    let t = p.tup()\n"
+            "    let a = p.arr()\n"
+            "    return t.0 + a[1]\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        out_bin = self.tmp / "fs1inl_bin"
+        r1 = run_kova("build", "main.kova", "-o", str(out_bin), cwd=cons)
+        self.assertEqual(r1.returncode, 0, combined(r1))
+        run1 = subprocess.run([str(out_bin)], timeout=TIMEOUT_SEC)
+        self.assertEqual(run1.returncode, 15)
+
+        # Edit ONLY literal elements inside the array and tuple returns.
+        (prov / "lib.kova").write_text(
+            "package fs1inl\n"
+            "pub struct PairWrap { pub dummy: i64 }\n"
+            "impl PairWrap {\n"
+            "    @inline(always)\n"
+            "    pub fn tup(self) -> (i64, i64) { return (40, 22) }\n"
+            "    @inline(always)\n"
+            "    pub fn arr(self) -> [i64; 2] { return [3, 9] }\n"
+            "}\n"
+            "pub fn make_pw() -> PairWrap { return PairWrap { dummy: 0 } }\n",
+            encoding="utf-8",
+        )
+        r2 = run_kova("build", "main.kova", "-o", str(out_bin), cwd=cons)
+        self.assertEqual(r2.returncode, 0, combined(r2))
+        run2 = subprocess.run([str(out_bin)], timeout=TIMEOUT_SEC)
+        self.assertEqual(run2.returncode, 49, "stale @inline(always) array/tuple method reused after literal edit")
+
     # ── F-S2: `?` implicit From conversion respects effect contracts ──
     def test_fs2_try_implicit_from_checks_effects(self) -> None:
         src = self.tmp / "fs2_effects.kova"
@@ -234,6 +290,24 @@ class TestAuditFeHir(unittest.TestCase):
         )
         r_rec = run_kova("check", str(src_rec))
         self.assertEqual(r_rec.returncode, 0, combined(r_rec))
+
+    def test_fs3_deep_inline_array_borrow_escape_fails_closed(self) -> None:
+        # Exceed BORROW_TYPE_WALK_MAX_DEPTH (64) with nested structs wrapping
+        # both a borrow view and an inline array. Returning a borrow of the
+        # parameter's inline array must be rejected (BQ_ARRAY fails closed).
+        depth = 68
+        lines = ["struct L0 { view: []i64, arr: [i64; 2] }"]
+        for i in range(1, depth + 1):
+            lines.append(f"struct L{i} {{ v: L{i - 1} }}")
+        chain = ".v" * depth
+        lines.append(f"fn escape_arr(x: L{depth}) -> []i64 {{ return x{chain}.arr.as_slice() }}")
+        lines.append("pub fn main() -> void {}")
+        src = self.tmp / "fs3_deep_array_escape.kova"
+        src.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        r = run_kova("check", str(src))
+        out = combined(r)
+        self.assertNotEqual(r.returncode, 0, "depth-68 inline array borrow escape must fail closed:\n" + out)
+        self.assertIn("error[E", out, out)
 
     # ── F-S5: spoofed package names cannot bypass @no_suspend ──
     def test_fs5_spoofed_rt_pkg_cannot_bypass_no_suspend(self) -> None:
