@@ -858,6 +858,16 @@ keel_cancel_state_t* keel_task_stackless_cancel(void) {
     return keel_task_ctx_task_cancel(sl_ctx);
 }
 
+keel_cancel_state_t* keel_task_stackless_cancel_retain(void) {
+    keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
+    if (!sl_ctx || sl_ctx->cancel_shield_depth || sl_ctx->cleanup_depth) return NULL;
+    return keel_task_ctx_task_cancel_retain(sl_ctx);
+}
+
+void keel_task_stackless_cancel_release(keel_cancel_state_t* state) {
+    keel_task_ctx_task_cancel_release(state);
+}
+
 keel_cancel_state_t* keel_task_io_cancel(void) {
     static keel_cancel_state_t cleanup_cancel = {.shielded = true, .deadline_ns = 0};
     keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();

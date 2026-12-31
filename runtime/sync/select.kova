@@ -31,7 +31,12 @@ const ORDERED_SENTINEL: i32 = 5
 struct SelectRegistration { waiter: Waiter, transfer: Transfer, cancellation: WaitCancellation }
 
 @repr(.c)
-struct SelectFrame { slot: [13]usize, request: WaitRequest, overall: WaitCancellation }
+struct SelectFrame {
+    slot: [13]usize,
+    request: WaitRequest,
+    overall: WaitCancellation,
+    task_cancel: WaitCancellation,
+}
 
 const RECV_ARM: i32 = 0
 const SEND_ARM: i32 = 1
@@ -248,9 +253,14 @@ fn select_park(arms: usize, count: usize, limits: WaitLimits, cancel: usize, reg
     let cancellation_offset = transfer_offset + (builtin.size_of[Transfer]() as usize)
     let request = op + builtin.size_of[[13]usize]() as usize
     let whole = request + builtin.size_of[WaitRequest]() as usize
+    let task_cancel_reg = whole + builtin.size_of[WaitCancellation]() as usize
     write[WaitRequest](request, WaitRequest { op: op, limits: limits })
     write[usize](op + OP_USER, request)
     subscribe_wait(whole, request, limits.cancel_arm, cancel)
+    let sl_cancel = unsafe { keel_task_stackless_cancel() }
+    if sl_cancel != 0 && sl_cancel != cancel {
+        subscribe_wait(task_cancel_reg, request, limits.cancel_arm, sl_cancel)
+    }
     if limits.count != 0 {
         let mut i: usize = 0
         while i < count {
@@ -292,6 +302,7 @@ fn select_park(arms: usize, count: usize, limits: WaitLimits, cancel: usize, reg
         unsubscribe_wait(waiter + cancellation_offset)
         i += 1
     }
+    unsubscribe_wait(task_cancel_reg)
     unsubscribe_wait(whole)
     let op_arm = read[usize](op + OP_WINNER)
     let winner = if op_arm != NO_ARM { op_arm }
@@ -330,7 +341,8 @@ pub fn select_wait(arms: usize, count: usize, cancel: *mut void, deadline: i64, 
         else { unsafe { builtin.addr(builtin.stack_addr(stack)) } }
     if registrations == 0 { return WAIT_CLOSED }
     let mut frame = SelectFrame { slot: [0; 13], request: WaitRequest { op: 0, limits: limits },
-        overall: WaitCancellation { request: 0, arm: 0, subscription: [0; 7] } }
+        overall: WaitCancellation { request: 0, arm: 0, subscription: [0; 7] },
+        task_cancel: WaitCancellation { request: 0, arm: 0, subscription: [0; 7] } }
     let outcome = select_park(resources, length, limits, cancel_address, registrations, winner,
         unsafe { builtin.addr(builtin.stack_addr(frame)) })
     if dynamic { unsafe { free(registrations) } }
