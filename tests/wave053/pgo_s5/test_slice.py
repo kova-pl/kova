@@ -36,6 +36,64 @@ class Feedback(unittest.TestCase):
             self.assertIn(error.encode(), log)
         return result.stdout
 
+    def build_map(self, *flags):
+        (self.work / "app.kova").write_text(
+            'package app\n@export("work")\npub fn work(n: i32) -> i32 { return n + 1 }\n'
+            'fn main() -> i32 { return work(0) - 1 }\n')
+        self.invoke(KOVA, "build", "app.kova", *flags, "--pgo-map", "app.map", "-o", "app")
+        return (self.work / "app.map").read_bytes()
+
+    def capture(self, data, dropped=0, mismatch=False):
+        nr, = struct.unpack_from("<I", data, 148)
+        ranges = list(struct.iter_unpack("<III", data[160:160 + 12 * nr]))
+        loc = next(start for start, _, owner in ranges if owner != 0xffffffff)
+        # The worker retains sequences [5,7) in a three-slot ring. The
+        # merged dump instead reserves slot zero for the redundant epoch.
+        wire = bytearray(128 + 3 * 32)
+        struct.pack_into("<4sHH", wire, 0, b"KOBS", 2, 128)
+        wire[8:12] = data[16:20]
+        struct.pack_into("<IQ", wire, 12, 2, struct.unpack_from("<I", data, 12)[0])
+        wire[24:56] = data[20:52]
+        if mismatch:
+            wire[24] ^= 1
+        seq = 2 + dropped if dropped else 3
+        struct.pack_into("<QQ", wire, 56, 10**9, seq)
+        struct.pack_into("<IIQHHI", wire, 104, 7 if dropped else 0xffffffff, 3, dropped, 32, 1, 1)
+        if not dropped:
+            struct.pack_into("<H", wire, 132, 1)
+        for i in range(2):
+            struct.pack_into("<IHHIIQQ", wire, 128 + (seq - 2 + i) % 3 * 32,
+                             i * 123, 0x1001 + i, 0, 42, 0x80000000 | loc, i * 123, 1)
+        (self.work / "poll.kobs").write_bytes(wire)
+        name = f"poll{dropped}.kpgo"
+        output = self.invoke(KOVA, "pgo", "from-obs", "--map", "app.map", "--symbols", "app.kova_sym",
+                             "--kobs", "poll.kobs", "--out", name, "--report", "coverage.json",
+                             error="KOBS build mismatch" if mismatch else None)
+        if mismatch:
+            return
+        result = json.loads(output)
+        self.assertEqual(result, json.loads((self.work / "coverage.json").read_text()))
+        self.assertEqual((result["attributed"], result["unknown"], result["poll_elapsed_ns"]), (1, 0, 123))
+        self.assertEqual(result["lost"], dropped)
+        return name
+
+    def test_kobs_cli(self):
+        data = self.build_map()
+        self.capture(data, mismatch=True)
+        self.assertFalse((self.work / "poll0.kpgo").exists())
+        for loss in (0, 5):
+            name = self.capture(data, loss)
+            summary = json.loads(self.invoke(KOVA, "pgo", "inspect", name))
+            self.assertEqual(summary["functions"], 1)
+            self.assertEqual(summary["top"][0]["observations"], 1)
+            self.assertEqual(summary["dropped"], loss)
+            self.assertEqual(bool(summary["flags"] & 16), bool(loss))
+        self.invoke(KOVA, "pgo", "merge", "--input", "poll0.kpgo", "--input", "poll5.kpgo",
+                    "--out", "combined")
+        diff = json.loads(self.invoke(KOVA, "pgo", "diff", "poll0.kpgo", "combined"))
+        self.assertEqual(diff["dropped"], [0, 5])
+        self.assertGreater(diff["changed"], 0)
+
     def test_aliases(self):
         (self.work / "sub").mkdir()
         names = ["./result.kpgo", "sub/../result.kpgo"]
@@ -48,9 +106,9 @@ class Feedback(unittest.TestCase):
         self.assertFalse((self.work / "result.kpgo").exists())
         app = self.work / "app.kova"
         app.write_text("fn main() {}\n")
-        for dest in ("./app", "app.kova_sym", "sub/../app.cbpir", "app.kova", "input"):
+        for dest in ("./app", "app.kova_sym", "sub/../app.cbpir", "app.kova", "input.kpgo"):
             self.invoke(KOVA, "build", app, "-o", "app", "--emit-cbpir", "app.cbpir",
-                        "--pgo-map", dest, "--pgo-use", "input", "--pgo-report", "report",
+                        "--pgo-map", dest, "--pgo-use", "input.kpgo", "--pgo-report", "report",
                         error="output aliases")
         self.assertEqual(app.read_text(), "fn main() {}\n")
         self.assertFalse((self.work / "app").exists())
