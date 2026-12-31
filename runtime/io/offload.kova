@@ -32,6 +32,17 @@ extern "C" fn keel_os_cond_signal(cond: *mut void)
 const QUEUED: i32 = 1
 const RUNNING: i32 = 2
 const DONE: i32 = 3
+const ADMISSION_WAIT: i32 = 4
+const IO_LIMIT_EXCEEDED: i32 = 3
+
+@repr(.c)
+pub struct OffloadLimits {
+    pub max_running: usize,
+    pub max_queued: usize,
+    pub max_admission_waiters: usize,
+    pub max_pending_bytes: u64,
+    pub max_wait_ns: u64,
+}
 
 @repr(.c)
 struct Queue { head: usize, tail: usize, count: usize }
@@ -55,6 +66,10 @@ struct Job {
     subscription: usize,
     detached: bool,
     notify_in_flight: bool,
+    enqueue_ns: u64,
+    admission_deadline_ns: u64,
+    pending_bytes: u64,
+    timer_index: usize,
 }
 
 struct NotifyPlan {
@@ -77,6 +92,12 @@ struct Pool {
     queue: Queue,
     admission: Queue,
     notify_done: *mut void,
+    limits: OffloadLimits,
+    pending_bytes: u64,
+    timers: usize,
+    timer_count: usize,
+    timer_thread: usize,
+    timer_started: bool,
 }
 
 const JOB_PREV: usize = 8
@@ -129,11 +150,97 @@ fn remove(job: *mut Job) {
     }
 }
 
+// The pool gate protects a one-based min-heap. Queue removal disarms the
+// timer before any notification can make the job reclaimable.
+fn entry(pool: *mut Pool, i: usize) -> *mut usize {
+    return unsafe { at[usize]((*pool).timers + i * builtin.size_of[usize]() as usize) }
+}
+
+fn due(pool: *mut Pool, i: usize) -> u64 {
+    return unsafe { (*at[Job](*entry(pool, i))).admission_deadline_ns }
+}
+
+fn place(pool: *mut Pool, i: usize, address: usize) {
+    unsafe {
+        let location = entry(pool, i)
+        *location = address
+        let job = at[Job](address)
+        (*job).timer_index = i
+    }
+}
+
+fn repair(pool: *mut Pool, index: usize, job: *mut Job) {
+    unsafe {
+        let mut i = index
+        let deadline = (*job).admission_deadline_ns
+        while i > 1 && deadline < due(pool, i / 2) {
+            place(pool, i, *entry(pool, i / 2))
+            i = i / 2
+        }
+        while i >= index && i * 2 <= (*pool).timer_count {
+            let mut child = i * 2
+            if child < (*pool).timer_count && due(pool, child + 1) < due(pool, child) { child += 1 }
+            if due(pool, child) >= deadline { break }
+            place(pool, i, *entry(pool, child))
+            i = child
+        }
+        place(pool, i, builtin.addr(job))
+    }
+}
+
+fn disarm(pool: *mut Pool, job: *mut Job) {
+    unsafe {
+        let index = (*job).timer_index
+        if index == 0 { return }
+        let last = (*pool).timer_count
+        (*pool).timer_count = last - 1
+        (*job).timer_index = 0
+        if index != last { repair(pool, index, at[Job](*entry(pool, last))) }
+    }
+}
+
+fn deadline_worker(address: usize) {
+    let pool = at[Pool](address)
+    unsafe {
+        let gate = (*pool).gate
+        keel_os_mutex_lock(gate)
+        while !(*pool).stopping || (*pool).timer_count != 0 {
+            let deadline: u64 = if (*pool).timer_count == 0 { 0 } else { due(pool, 1) }
+            if deadline == 0 || deadline > keel_monotonic_now_ns() {
+                let _ = keel_os_cond_wait((*pool).notify_done, gate, deadline)
+                continue
+            }
+            let job = at[Job](*entry(pool, 1))
+            remove(job)
+            let plan = finish_and_claim_notify(job, IO_WOULD_BLOCK, 0)
+            promote(address, pool)
+            keel_os_mutex_unlock(gate)
+            deliver_notify(pool, job, plan)
+            keel_os_mutex_lock(gate)
+        }
+        keel_os_mutex_unlock(gate)
+    }
+}
+
+fn waiting(job: *mut Job) -> bool {
+    return unsafe { (*job).phase == QUEUED || (*job).phase == ADMISSION_WAIT }
+}
+
+fn refund(job: *mut Job) {
+    unsafe {
+        let pool = at[Pool]((*job).pool)
+        disarm(pool, job)
+        (*pool).pending_bytes -= (*job).pending_bytes
+        (*job).pending_bytes = 0
+    }
+}
+
 fn promote(address: usize, pool: *mut Pool) {
     unsafe {
         let first = (*pool).admission.head
         if first != 0 && (*pool).queue.count < (*pool).capacity {
             remove(at[Job](first))
+            put[i32](first + JOB_PHASE, QUEUED)
             push(address + POOL_QUEUE, first)
             keel_os_cond_signal((*pool).available)
         }
@@ -142,6 +249,7 @@ fn promote(address: usize, pool: *mut Pool) {
 
 fn finish_and_claim_notify(job: *mut Job, status: i32, result: i64) -> NotifyPlan {
     let address = builtin.addr(job)
+    refund(job)
     put[i32](address + JOB_PHASE, DONE)
     put[i32](address + JOB_STATUS, status)
     put[i64](address + JOB_RESULT, result)
@@ -191,7 +299,7 @@ fn cancel_job(address: usize) {
         let mut fire = false
         keel_os_mutex_lock(gate)
         put[bool](address + JOB_CANCELED, true)
-        if (*job).phase == QUEUED {
+        if waiting(job) {
             remove(job)
             promote(owner, pool)
             plan = finish_and_claim_notify(job, IO_CANCELED, 0)
@@ -217,10 +325,11 @@ fn worker(address: usize) {
             if first == 0 { break }
             let job = at[Job](first)
             remove(job)
+            disarm(pool, job)
             promote(address, pool)
             let mut result: i64 = 0
             let mut status = IO_WOULD_BLOCK
-            if !expired((*job).deadline) {
+            if !expired((*job).admission_deadline_ns) {
                 put[i32](first + JOB_PHASE, RUNNING)
                 let callback = *at[Blocking](first + JOB_CALLBACK)
                 let arg = (*job).arg
@@ -259,6 +368,7 @@ pub fn pool_destroy(address: usize) {
         keel_os_mutex_lock(gate)
         put[bool](address + POOL_STOPPING, true)
         keel_os_cond_broadcast((*pool).available)
+        keel_os_cond_broadcast((*pool).notify_done)
         let users = at[usize](address + POOL_USERS)
         let drain = at[Wake](address + POOL_DRAIN)
         wait_for_users(gate, users, drain)
@@ -269,6 +379,8 @@ pub fn pool_destroy(address: usize) {
             keel_os_thread_join(thread)
             i += 1
         }
+        if (*pool).timer_started { keel_os_thread_join((*pool).timer_thread) }
+        free((*pool).timers)
         keel_os_cond_destroy((*pool).notify_done)
         free(builtin.addr((*pool).notify_done))
         keel_os_cond_destroy((*pool).available)
@@ -280,8 +392,26 @@ pub fn pool_destroy(address: usize) {
 }
 
 pub fn pool_create(workers: usize, capacity: usize) -> usize {
+    return pool_create_with_limits(OffloadLimits {
+        max_running: workers, max_queued: capacity,
+        max_admission_waiters: if capacity < 1024 { capacity } else { 1024 },
+        max_pending_bytes: 67108864, max_wait_ns: 100000000,
+    })
+}
+
+@export("kova_offload_pool_create_with_limits")
+pub fn pool_create_limits(raw: usize) -> usize {
+    if raw == 0 { return 0 }
+    return pool_create_with_limits(unsafe { *at[OffloadLimits](raw) })
+}
+
+pub fn pool_create_with_limits(limits: OffloadLimits) -> usize {
+    let workers = limits.max_running
+    let capacity = limits.max_queued
     let width = builtin.size_of[usize]() as usize
-    if workers == 0 || capacity == 0 || workers > builtin.lossy_to[usize](INFINITE) / width { return 0 }
+    let max_count = builtin.lossy_to[usize](INFINITE) / width
+    if workers == 0 || capacity == 0 || workers > max_count || capacity >= max_count ||
+        limits.max_admission_waiters >= max_count - capacity || limits.max_wait_ns == 0 { return 0 }
     unsafe {
         let address = calloc(1, builtin.size_of[Pool]() as usize)
         if address == 0 { return 0 }
@@ -302,7 +432,17 @@ pub fn pool_create(workers: usize, capacity: usize) -> usize {
         let empty = Queue { head: 0, tail: 0, count: 0 }
         put[Pool](address, Pool { gate: gate, available: available, drain: Wake { target: 0, ops: 0 },
             workers: threads, started: 0, capacity: capacity, users: 0, stopping: false,
-            queue: empty, admission: empty, notify_done: notify_done })
+            queue: empty, admission: empty, notify_done: notify_done,
+            limits: limits, pending_bytes: 0, timers: 0, timer_count: 0, timer_thread: 0, timer_started: false })
+        let pool = at[Pool](address)
+        (*pool).timers = calloc(1 + capacity + limits.max_admission_waiters, width)
+        let mut timer_thread: usize = 0
+        if (*pool).timers == 0 || !keel_os_thread_start(builtin.stack_addr(timer_thread), deadline_worker, address) {
+            pool_destroy(address)
+            return 0
+        }
+        (*pool).timer_thread = timer_thread
+        (*pool).timer_started = true
         let mut i: usize = 0
         while i < workers {
             let thread = at[usize](threads + i * width)
@@ -317,29 +457,45 @@ pub fn pool_create(workers: usize, capacity: usize) -> usize {
     }
 }
 
-fn enqueue(pool: *mut Pool, job: *mut Job, wait_admission: bool) -> bool {
-    let address = builtin.addr(job)
+fn admit(pool: *mut Pool, job: *mut Job, wait_admission: bool) -> i32 {
     unsafe {
-        let owner = (*job).pool
-        let mut status = IO_WOULD_BLOCK
-        if (*job).canceled { status = IO_CANCELED }
-        else if (*pool).stopping { status = IO_CLOSED }
-        else if !expired((*job).deadline) {
-            if (*pool).queue.count < (*pool).capacity {
-                put[i32](address + JOB_PHASE, QUEUED)
-                push(owner + POOL_QUEUE, address)
-                keel_os_cond_signal((*pool).available)
-                return true
-            }
-            if wait_admission {
-                put[i32](address + JOB_PHASE, QUEUED)
-                push(owner + POOL_ADMISSION, address)
-                return true
-            }
+        if (*pool).stopping { return IO_CLOSED }
+        if (*job).canceled { return IO_CANCELED }
+        let now = keel_monotonic_now_ns()
+        let limit = (*pool).limits.max_wait_ns
+        let cutoff = if INFINITE - now < limit { INFINITE } else { now + limit }
+        let caller = (*job).deadline
+        let deadline = if caller != 0 && caller < cutoff { caller } else { cutoff }
+        if deadline <= now { return IO_WOULD_BLOCK }
+        let bytes = (*job).pending_bytes
+        if bytes > (*pool).limits.max_pending_bytes - (*pool).pending_bytes { return IO_LIMIT_EXCEEDED }
+        let queued = (*pool).queue.count < (*pool).capacity
+        if !queued && (!wait_admission || (*pool).admission.count >= (*pool).limits.max_admission_waiters) {
+            return IO_WOULD_BLOCK
         }
-        put[i32](address + JOB_STATUS, status)
-        return false
+        (*job).enqueue_ns = now
+        (*job).admission_deadline_ns = deadline
+        (*pool).pending_bytes += bytes
+        let index = (*pool).timer_count + 1
+        (*pool).timer_count = index
+        repair(pool, index, job)
+        if (*job).timer_index == 1 { keel_os_cond_broadcast((*pool).notify_done) }
+        if queued {
+            (*job).phase = QUEUED
+            push((*job).pool + POOL_QUEUE, builtin.addr(job))
+            keel_os_cond_signal((*pool).available)
+        } else {
+            (*job).phase = ADMISSION_WAIT
+            push((*job).pool + POOL_ADMISSION, builtin.addr(job))
+        }
+        return IO_OK
     }
+}
+
+fn enqueue(pool: *mut Pool, job: *mut Job, wait_admission: bool) -> bool {
+    let status = admit(pool, job, wait_admission)
+    if status != IO_OK { put[i32](builtin.addr(job) + JOB_STATUS, status) }
+    return status == IO_OK
 }
 
 fn park_job(pool: *mut Pool, job: *mut Job) {
@@ -348,7 +504,8 @@ fn park_job(pool: *mut Pool, job: *mut Job) {
         let address = builtin.addr(job)
         let gate = (*pool).gate
         keel_os_mutex_lock(gate)
-        if (*job).phase == QUEUED {
+        if waiting(job) {
+            refund(job)
             remove(job)
             promote((*job).pool, pool)
             put[i32](address + JOB_PHASE, DONE)
@@ -384,7 +541,8 @@ fn run(address: usize, callback: usize, arg: usize, cancel: usize,
         }
         let mut local = Job { pool: address, prev: 0, next: 0, queue: 0, callback: callback,
             arg: arg, waker: waker, deadline: deadline, result: 0, phase: 0, status: IO_OTHER, canceled: false,
-            notify_cb: 0, notify_ctx: 0, subscription: 0, detached: false, notify_in_flight: false }
+            notify_cb: 0, notify_ctx: 0, subscription: 0, detached: false, notify_in_flight: false,
+            enqueue_ns: 0, admission_deadline_ns: 0, pending_bytes: builtin.size_of[Job]() as u64, timer_index: 0 }
         let job = builtin.stack_addr(local)
         let pool = at[Pool](address)
         let gate = (*pool).gate
@@ -456,7 +614,8 @@ pub fn offload_arm_async(address: usize, callback: usize, arg: usize, cancel: us
             arg: arg, waker: Wake { target: 0, ops: 0 }, deadline: deadline, result: 0,
             phase: 0, status: IO_OTHER, canceled: false,
             notify_cb: notify_cb, notify_ctx: notify_ctx, subscription: 0, detached: false,
-            notify_in_flight: false }
+            notify_in_flight: false,
+            enqueue_ns: 0, admission_deadline_ns: 0, pending_bytes: builtin.size_of[Job]() as u64, timer_index: 0 }
         let pool = at[Pool](address)
         let gate = (*pool).gate
         keel_os_mutex_lock(gate)
@@ -520,7 +679,8 @@ pub fn offload_cancel_async(job_addr: usize) -> bool {
         keel_os_mutex_lock(gate)
         put[bool](job_addr + JOB_CANCELED, true)
         let mut done = (*job).phase == DONE
-        if (*job).phase == QUEUED {
+        if waiting(job) {
+            refund(job)
             remove(job)
             promote(owner, pool)
             put[i32](job_addr + JOB_PHASE, DONE)
@@ -549,7 +709,8 @@ fn release_async_impl(job_addr: usize) -> bool {
         }
         let mut free_now = false
         let mut detached = false
-        if (*job).phase == QUEUED {
+        if waiting(job) {
+            refund(job)
             remove(job)
             promote(owner, pool)
             put[i32](job_addr + JOB_PHASE, DONE)

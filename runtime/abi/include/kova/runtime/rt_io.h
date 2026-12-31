@@ -208,7 +208,10 @@ typedef int64_t (*keel_blocking_fn_t)(void* arg);
 typedef struct keel_offload_pool keel_offload_pool_t;
 
 /* Capacity counts queued jobs, in addition to the running jobs. Both
- * dimensions must be nonzero. */
+ * dimensions must be nonzero. Admission waits default to min(capacity,
+ * 1024), pending storage to 64 MiB and time in either queue to 100 ms.
+ * The explicit constructor accepts the internal kova_offload_limits_t. */
+keel_offload_pool_t* kova_offload_pool_create_with_limits(const void *limits);
 keel_offload_pool_t* keel_offload_pool_create(size_t workers, size_t capacity);
 /* Close admission and drain accepted work. Exclude new API calls during
  * destruction and call from outside the pool and its waiting tasks. */
