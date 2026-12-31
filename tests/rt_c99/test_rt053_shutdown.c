@@ -13,7 +13,7 @@ static atomic_uint ready, admitted, ran, deliveries, reclaimed, drops;
 static atomic_bool go, retired;
 static atomic_uint lane_admitted[KOVA_TPC_LANES], lane_done[KOVA_TPC_LANES];
 static keel_sl_task_layout_t messages[N+1];
-static kova_tw_entry_t timers[N];
+static kova_tw_entry_t timers[N], ordinary[N];
 static _Atomic(kova_latency_sample_t*) transfer;
 static kova_latency_snapshot_t totals;
 
@@ -56,7 +56,18 @@ static void arm(void* arg) {
         timers[i].on_reclaim = reclaim;
         uint64_t now = keel_monotonic_now_ns();
         kova_precise_ticket_t t;
-        assert(!kova_precise_arm(w, &timers[i], now + UINT64_C(60000000000), now, true, &t));
+        uint64_t deadline = now + UINT64_C(60000000000);
+        /* Exercise the ordinary drain on every host, including CI machines
+         * with a nanosecond PAL. Rejected precise entries remain unowned. */
+        ordinary[i].on_reclaim = reclaim;
+        kova_ws_timer_wheel_schedule_remote(pool, w->index, ordinary+i, deadline);
+        if (i % 3 == 0) assert(kova_timer_wheel_cancel(ordinary+i));
+        int rc = kova_precise_arm(w, timers+i, deadline, now, true, &t);
+        if (kova_pal_timer_capability() != KOVA_NANOSECOND_WAIT) {
+            assert(rc == KEEL_IO_OTHER && !atomic_load(&timers[i].state));
+            continue;
+        }
+        assert(rc == KEEL_IO_OK);
         if (i % 3 == 0) assert(kova_precise_cancel(w, t));
     }
 }
@@ -174,7 +185,7 @@ int main(void) {
     assert(admitted == ran && stats.completed_total == 2 + ran && stats.spawned_total == stats.completed_total);
     for (int i = 0; i < 2; ++i) assert(!pool->ready.workers[i].completion_inbox.depth);
     keel_ws_sched_destroy(pool);
-    assert(reclaimed == N);
+    assert(reclaimed == (kova_pal_timer_capability() == KOVA_NANOSECOND_WAIT ? 2*N : N));
     atomic_store(&retired, true);
     keel_os_thread_join(threads[4]);
     for (int i = 0; i < 2; ++i) {
