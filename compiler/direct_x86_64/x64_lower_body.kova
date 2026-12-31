@@ -13,7 +13,7 @@
 package stage1.direct_x86_64.x64_lower_body
 
 import stage1.direct_common.direct_cbpir.{
-    CbpirCursor, StructPhysicalField, TaggedArg,
+    CbpirCursor, StructPhysicalField, TaggedArg, enum_tag_size, variant_stride,
 }
 import stage1.direct_common.direct_obj.{ObjRelocEntry, ObjUnit}
 import stage1.direct_common.direct_types.{DirectAbi, DirectError, i64_to_u32, u32_to_i64}
@@ -38,7 +38,7 @@ import stage1.direct_x86_64.x64_lower_ops.{
     X64CallEmitter, x64_alloc_val_slot, x64_emit_atomic, x64_emit_binary_ex,
     x64_emit_cast, x64_emit_const, x64_emit_extract, x64_emit_insert,
     x64_emit_intop, x64_emit_unary, x64_load_i128, x64_materialize_to_slot,
-    x64_memcpy_reg, x64_ptr_elem_type, x64_store_gp_slot, x64_store_i128_slot,
+    x64_memcpy_rbp, x64_zero_rbp, x64_memcpy_reg, x64_ptr_elem_type, x64_store_gp_slot, x64_store_i128_slot,
     x64_update_kind_to_binop, x64_val_load_gp, x64_zst_val,
 }
 import stage1.direct_x86_64.x64_promote.{
@@ -59,6 +59,10 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CAST, CBPIR_OP_CLOSURE, CBPIR_OP_CONST,
     CBPIR_OP_CONTINUE, CBPIR_OP_COPY, CBPIR_OP_DEFER, CBPIR_OP_DEREF, CBPIR_OP_DIV,
     CBPIR_OP_ENUM_CTOR, CBPIR_OP_EQ, CBPIR_OP_EXPR_STMT, CBPIR_OP_EXTRACT, CBPIR_OP_FIELD, CBPIR_OP_FN_ADDR,
+    CBPIR_OP_MATCH, CBPIR_OP_MATCH_ARM, CBPIR_OP_WRAP, CBPIR_OP_CATCH, CBPIR_OP_ORELSE, CBPIR_OP_TRY,
+    CBPIR_TY_ENUM, CBPIR_TY_ERRUNION, CBPIR_TY_RES, CBPIR_TY_OPT, CBPIR_TY_DYN,
+    CBPIR_PAT_DEFAULT, CBPIR_PAT_NONE, CBPIR_PAT_VARIANT, CBPIR_PAT_ERRUNION, CBPIR_PAT_SOME,
+    CBPIR_PAT_NONE_OPT, CBPIR_PAT_OK, CBPIR_PAT_ERR, CBPIR_WRAP_NONE, CBPIR_WRAP_ERR,
     CBPIR_OP_FOR, CBPIR_OP_GE, CBPIR_OP_GT, CBPIR_OP_IF_EXPR, CBPIR_OP_INSERT,
     CBPIR_OP_INTOP, CBPIR_OP_INVOKE, CBPIR_OP_JUMP, CBPIR_OP_LE, CBPIR_OP_LET,
     CBPIR_OP_LOAD, CBPIR_OP_LOG_AND, CBPIR_OP_LOG_OR, CBPIR_OP_LT, CBPIR_OP_MUL,
@@ -714,6 +718,268 @@ fn emit_switch_compare(code: X64CodeBuf, sel_slot: i64, sel_sz: i64, sel_signed:
     }
 }
 
+fn slot_value(ctx: X64BodyCtx, tid: u32, off: i64) -> Result[X64Val, DirectError] {
+    let l = ctx.cur.type_layout_for_abi(tid, ctx.abi)?
+    if l.size == 0 { return Ok(x64_zst_val(tid)) }
+    return Ok(X64Val { loc: X64ValLoc.StackSlot(off, l.size, l.is_signed, l.is_float), type_id: tid })
+}
+
+fn store_value(ctx: X64BodyCtx, v: X64Val, tid: u32, off: i64) -> Result[void, DirectError] {
+    let l = ctx.cur.type_layout_for_abi(tid, ctx.abi)?
+    if l.size > 0 {
+        x64_materialize_to_slot(ctx.code, ctx.unit, ctx.abi, ctx.frame, v, off, l.size, l.is_float)
+    }
+    return Ok(void)
+}
+
+fn bind_payload(ctx: X64BodyCtx, sym: u32, tid: u32, off: i64) -> Result[void, DirectError] {
+    let l = ctx.cur.type_layout_for_abi(tid, ctx.abi)?
+    if sym != CBPIR_NONE && !l.is_void {
+        let home = ctx.frame.alloc_slot(l.size, l.align)
+        x64_memcpy_rbp(ctx.code, home, off, l.size)
+        ctx.locals.push(X64Local { name_sym: sym, type_id: tid, slot_off: home,
+            size: l.size, is_signed: l.is_signed, is_float: l.is_float })
+    }
+    return Ok(void)
+}
+
+fn sum_value(ctx: X64BodyCtx, tid: u32, kind: u32, v: X64Val) -> Result[X64Val, DirectError] {
+    let cur = ctx.cur
+    let t = cur.type_row(tid)?
+    let l = cur.type_layout_for_abi(tid, ctx.abi)?
+    let dst = ctx.frame.alloc_slot(l.size, l.align)
+    x64_zero_rbp(ctx.code, dst, l.size)
+    if kind == CBPIR_WRAP_NONE {
+        if cur.niche_opt(tid) {
+            let Some(probe) = cur.niche_probe(t.first)? else { return Err(DirectError.InvalidCbpir("missing option niche")) }
+            ctx.code.mov_ri64(reg_rax(), builtin.bitcast[u64](probe.2))
+            ctx.code.store_mem(reg_rax(), reg_rbp(), dst + probe.0, probe.1)
+        }
+    } else {
+        let failure = kind == CBPIR_WRAP_ERR
+        let pos = cur.sum_offset_for_abi(tid, failure, ctx.abi)?
+        if !failure && pos != 0 {
+            ctx.code.mov_ri64(reg_rax(), 1)
+            ctx.code.store_mem(reg_rax(), reg_rbp(), dst, 1)
+        }
+        store_value(ctx, v, if failure { t.second } else { t.first }, dst + pos)?
+    }
+    return slot_value(ctx, tid, dst)
+}
+
+// Branch on a logical tag. Nullable pointers and niche options encode None
+// in the payload itself, so the normal one-byte tag load would be invalid.
+fn branch_tag(ctx: X64BodyCtx, tid: u32, src: i64, tag: i64, hit: u32) -> Result[void, DirectError] {
+    let cur = ctx.cur
+    let t = cur.type_row(tid)?
+    let l = cur.type_layout_for_abi(tid, ctx.abi)?
+    if cur.niche_opt(tid) || cur.nullable_opt(tid) {
+        let probe = if cur.niche_opt(tid) {
+            cur.niche_probe(t.first)? ?? { return Err(DirectError.InvalidCbpir("missing option niche")) }
+        } else {
+            (if (cur.type_row(t.first)?).kind == CBPIR_TY_DYN { 8 } else { 0 }, 8, 0)
+        }
+        ctx.code.load_mem(reg_rax(), reg_rbp(), src + probe.0, probe.1, false)
+        ctx.code.mov_ri64(reg_rcx(), builtin.bitcast[u64](probe.2))
+        ctx.code.alu_rr(ALU_CMP, reg_rax(), reg_rcx(), 64)
+        ctx.code.jcc_label(if tag == 0 { X64Cond.E } else { X64Cond.Ne }, hit)
+    } else {
+        let width = if t.kind == CBPIR_TY_ENUM { enum_tag_size(t.tag_bits) }
+            else if t.kind == CBPIR_TY_ERRUNION { 4 }
+            else if t.kind == CBPIR_TY_OPT || t.kind == CBPIR_TY_RES { 1 }
+            else if l.is_scalar { l.size }
+            else { return Err(DirectError.Fallback("unsupported match discriminant")) }
+        emit_switch_compare(ctx.code, src, width, l.is_signed, tag, hit)
+    }
+    return Ok(void)
+}
+
+// Only compare live payloads. A byte comparison would inspect padding and
+// inactive data, and would give the wrong answers for NaNs and signed zero.
+fn equal_sum(ctx: X64BodyCtx, ins: CbpirInst, lhs: X64Val, rhs: X64Val) -> Result[X64Val, DirectError] {
+    let t = ctx.cur.type_row(lhs.type_id)?
+    let l = ctx.cur.type_layout_for_abi(lhs.type_id, ctx.abi)?
+    let a = ctx.frame.alloc_slot(l.size, l.align)
+    let b = ctx.frame.alloc_slot(l.size, l.align)
+    store_value(ctx, lhs, lhs.type_id, a)?
+    store_value(ctx, rhs, rhs.type_id, b)?
+    let c = ctx.code
+    let result = ctx.frame.alloc_slot(1, 1)
+    if t.kind == CBPIR_TY_ENUM {
+        for i in 0..u32_to_i64(t.extra_len) {
+            if (ctx.cur.variant_row(u32_to_i64(t.extra_start) + i)?).params_len != 0 {
+                return Err(DirectError.Fallback("enum equality with payload"))
+            }
+        }
+        let width = enum_tag_size(t.tag_bits)
+        c.load_mem(reg_rax(), reg_rbp(), a, width, false)
+        c.load_mem(reg_rcx(), reg_rbp(), b, width, false)
+        c.alu_rr(ALU_CMP, reg_rax(), reg_rcx(), 64)
+        c.setcc_zx64(if ins.opcode == CBPIR_OP_EQ { X64Cond.E } else { X64Cond.Ne }, reg_rax())
+    } else {
+        let some = c.new_label()
+        let payload = c.new_label()
+        let different = c.new_label()
+        let done = c.new_label()
+        branch_tag(ctx, lhs.type_id, a, 1, some)?
+        branch_tag(ctx, rhs.type_id, b, 1, different)?
+        c.mov_ri64(reg_rax(), if ins.opcode == CBPIR_OP_EQ { 1 } else { 0 })
+        c.jmp_label(done)
+        c.bind_label(some)
+        branch_tag(ctx, rhs.type_id, b, 1, payload)?
+        c.bind_label(different)
+        c.mov_ri64(reg_rax(), if ins.opcode == CBPIR_OP_EQ { 0 } else { 1 })
+        c.jmp_label(done)
+        c.bind_label(payload)
+        let off = ctx.cur.sum_offset_for_abi(lhs.type_id, false, ctx.abi)?
+        let av = slot_value(ctx, t.first, a + off)?
+        let bv = slot_value(ctx, t.first, b + off)?
+        let cmp = x64_emit_binary_ex(ctx.cur, ctx.unit, c, ctx.frame, ctx.abi, ins, av, bv, ctx.full_abi)?
+        x64_val_load_gp(c, ctx.unit, ctx.abi, cmp, reg_rax())
+        c.bind_label(done)
+    }
+    c.store_mem(reg_rax(), reg_rbp(), result, 1)
+    return slot_value(ctx, ins.type_id, result)
+}
+
+fn lower_match[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C, ins: CbpirInst) -> Result[X64Val, DirectError] {
+    let cur = ctx.cur
+    let v = eval_val(ctx, call_em, ins.op0)?
+    if ctx.is_terminated() { return Ok(x64_void_val()) }
+    let t = cur.type_row(v.type_id)?
+    let l = cur.type_layout_for_abi(v.type_id, ctx.abi)?
+    let src = ctx.frame.alloc_slot(l.size, l.align)
+    store_value(ctx, v, v.type_id, src)?
+    let rl = cur.type_layout_for_abi(ins.type_id, ctx.abi)?
+    let dst = ctx.frame.alloc_slot(rl.size, rl.align)
+    let done = ctx.code.new_label()
+    let mut live = false
+    for i in 0..u32_to_i64(ins.op2) {
+        let id = cur.extra_at(u32_to_i64(ins.op1) + i)?
+        let arm = cur.inst_row(u32_to_i64(ctx.pod.insts_start) + u32_to_i64(id))?
+        if arm.opcode != CBPIR_OP_MATCH_ARM { return Err(DirectError.InvalidCbpir("invalid match arm")) }
+        let pat = arm.op1
+        let meta = u32_to_i64(arm.op2)
+        let tag = u32_to_i64(cur.extra_at(meta)?) | (u32_to_i64(cur.extra_at(meta + 1)?) << 32)
+        let member = cur.extra_at(meta + 2)?
+        let count = u32_to_i64(cur.extra_at(meta + 3)?)
+        let next = ctx.code.new_label()
+        let fallback = pat == CBPIR_PAT_DEFAULT || pat == CBPIR_PAT_NONE
+        let mut inner = v.type_id
+        let mut pos: i64 = 0
+        let mut variant = pat == CBPIR_PAT_VARIANT
+        if !fallback {
+            let hit = ctx.code.new_label()
+            let expected = if pat == CBPIR_PAT_OK || pat == CBPIR_PAT_SOME { 1 }
+                else if pat == CBPIR_PAT_ERR || pat == CBPIR_PAT_NONE_OPT { 0 }
+                else if pat == CBPIR_PAT_ERRUNION && member != CBPIR_NONE { u32_to_i64(member) }
+                else { tag }
+            branch_tag(ctx, v.type_id, src, expected, hit)?
+            ctx.code.jmp_label(next)
+            ctx.code.bind_label(hit)
+            if pat == CBPIR_PAT_ERRUNION && member < t.extra_len {
+                inner = cur.extra_at(u32_to_i64(t.extra_start) + u32_to_i64(member))?
+                pos = 4
+                variant = (cur.type_row(inner)?).kind == CBPIR_TY_ENUM
+                if variant {
+                    let nested = ctx.code.new_label()
+                    branch_tag(ctx, inner, src + pos, tag, nested)?
+                    ctx.code.jmp_label(next)
+                    ctx.code.bind_label(nested)
+                }
+            } else if pat == CBPIR_PAT_OK || pat == CBPIR_PAT_SOME || pat == CBPIR_PAT_ERR {
+                inner = if pat == CBPIR_PAT_ERR { t.second } else { t.first }
+                pos = cur.sum_offset_for_abi(v.type_id, pat == CBPIR_PAT_ERR, ctx.abi)?
+            }
+        }
+        let saved = ctx.locals.len()
+        let mut cursor = meta + 4
+        if variant { pos += enum_tag_size((cur.type_row(inner)?).tag_bits) }
+        for _ in 0..count {
+            if (cur.extra_at(cursor)?) != CBPIR_XTAG_BINDING { cursor += 2; continue }
+            let sym = cur.extra_at(cursor + 1)?
+            let mut tid = cur.extra_at(cursor + 2)?
+            cursor += 3
+            if tid == CBPIR_NONE && !variant { tid = inner }
+            if tid == CBPIR_NONE { return Err(DirectError.InvalidCbpir("missing variant payload type")) }
+            let pl = cur.type_layout_for_abi(tid, ctx.abi)?
+            if pos + pl.size > l.size { return Err(DirectError.InvalidCbpir("match payload exceeds scrutinee")) }
+            bind_payload(ctx, sym, tid, src + pos)?
+            if !variant { break }
+            pos += variant_stride(pl.size)
+        }
+        let av = if (arm.flags & CBPIR_IF_AUX_A) != 0 { eval_val(ctx, call_em, arm.op0)? }
+            else { lower_structured_block(ctx, call_em, arm.op0, !rl.is_void)? }
+        if !ctx.is_terminated() {
+            store_value(ctx, av, ins.type_id, dst)?
+            ctx.code.jmp_label(done)
+            live = true
+        }
+        while ctx.locals.len() > saved { let _ = ctx.locals.pop() }
+        ctx.code.bind_label(next)
+        ctx.set_terminated(false)
+        if fallback { break }
+    }
+    ctx.code.bind_label(done)
+    ctx.set_terminated(!live)
+    return slot_value(ctx, ins.type_id, dst)
+}
+
+fn lower_propagate[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C, ins: CbpirInst) -> Result[X64Val, DirectError] {
+    let cur = ctx.cur
+    let args = DomainVec[TaggedArg].new()
+    defer args.drop()
+    cur.parse_tagged_args(ins.op0, ins.op1, args)?
+    if args.len() == 0 { return Err(DirectError.InvalidCbpir("missing propagation operand")) }
+    let v = eval_val(ctx, call_em, args.index_get(0).payload)?
+    if ctx.is_terminated() { return Ok(x64_void_val()) }
+    let t = cur.type_row(v.type_id)?
+    let l = cur.type_layout_for_abi(v.type_id, ctx.abi)?
+    let src = ctx.frame.alloc_slot(l.size, l.align)
+    store_value(ctx, v, v.type_id, src)?
+    let ok = cur.type_layout_for_abi(t.first, ctx.abi)?
+    let dst = ctx.frame.alloc_slot(ok.size, ok.align)
+    let yes = ctx.code.new_label()
+    let done = ctx.code.new_label()
+    branch_tag(ctx, v.type_id, src, 1, yes)?
+    if ins.opcode == CBPIR_OP_TRY {
+        if args.len() > 1 && args.index_get(1).tag == CBPIR_XTAG_VALUE {
+            let _ = eval_val(ctx, call_em, args.index_get(1).payload)?
+        }
+        if !ctx.is_terminated() {
+            let failure = if t.kind == CBPIR_TY_RES {
+                let err = slot_value(ctx, t.second, src + cur.sum_offset_for_abi(v.type_id, true, ctx.abi)?)?
+                sum_value(ctx, ctx.ret_type, CBPIR_WRAP_ERR, err)?
+            } else { sum_value(ctx, ctx.ret_type, CBPIR_WRAP_NONE, x64_void_val())? }
+            emit_return_val(ctx, call_em, failure)?
+        }
+    } else {
+        let saved = ctx.locals.len()
+        let mut handler = CBPIR_NONE
+        for i in 1..args.len() {
+            let a = args.index_get(i)
+            if a.tag == CBPIR_XTAG_BLOCK { handler = a.payload }
+            if ins.opcode == CBPIR_OP_CATCH && (a.tag == CBPIR_XTAG_SYM || a.tag == CBPIR_XTAG_BINDING) {
+                bind_payload(ctx, a.payload, t.second, src + cur.sum_offset_for_abi(v.type_id, true, ctx.abi)?)?
+            }
+        }
+        let last = args.index_get(args.len() - 1)
+        let fb = if handler != CBPIR_NONE { lower_structured_block(ctx, call_em, handler, !ok.is_void)? }
+            else if args.len() > 1 && last.tag == CBPIR_XTAG_VALUE { eval_val(ctx, call_em, last.payload)? }
+            else { x64_void_val() }
+        while ctx.locals.len() > saved { let _ = ctx.locals.pop() }
+        if !ctx.is_terminated() {
+            store_value(ctx, fb, t.first, dst)?
+            ctx.code.jmp_label(done)
+        }
+    }
+    ctx.set_terminated(false)
+    ctx.code.bind_label(yes)
+    x64_memcpy_rbp(ctx.code, dst, src + cur.sum_offset_for_abi(v.type_id, false, ctx.abi)?, ok.size)
+    ctx.code.bind_label(done)
+    return slot_value(ctx, t.first, dst)
+}
+
 fn lower_inst[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
                                  inst_local: u32, is_stmt: bool) -> Result[X64Val, DirectError] {
     let cur = ctx.cur
@@ -739,6 +1005,52 @@ fn lower_inst[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
         let result = lower_structured_block(ctx, call_em, body, need_tail)?
         if need_tail && !ctx.is_terminated() { cache_ssa(ctx, inst_local, result) }
         return Ok(result)
+    }
+    if op == CBPIR_OP_MATCH { return lower_match(ctx, call_em, ins) }
+    if op == CBPIR_OP_TRY || op == CBPIR_OP_CATCH || op == CBPIR_OP_ORELSE {
+        return lower_propagate(ctx, call_em, ins)
+    }
+    if op == CBPIR_OP_WRAP {
+        let v = eval_val(ctx, call_em, ins.op0)?
+        if !ctx.is_terminated() && ins.op2 != CBPIR_NONE { let _ = eval_val(ctx, call_em, ins.op2)? }
+        if ctx.is_terminated() { return Ok(x64_void_val()) }
+        return sum_value(ctx, ins.type_id, ins.op1, v)
+    }
+    if op == CBPIR_OP_ENUM_CTOR {
+        let args = DomainVec[TaggedArg].new()
+        defer args.drop()
+        cur.parse_tagged_args(ins.op0, ins.op1, args)?
+        let t = cur.type_row(ins.type_id)?
+        let width = enum_tag_size(t.tag_bits)
+        let l = cur.type_layout_for_abi(ins.type_id, ctx.abi)?
+        let s = ctx.frame.alloc_slot(l.size, l.align)
+        x64_zero_rbp(c, s, l.size)
+        if args.len() < 3 || args.index_get(2).tag != CBPIR_XTAG_CONST {
+            return Err(DirectError.InvalidCbpir("missing enum tag"))
+        }
+        let tag = builtin.bitcast[i64]((cur.const_row(args.index_get(2).payload)?).bits_or_off)
+        let mut matched = false
+        for vi in 0..u32_to_i64(t.extra_len) {
+            let variant = cur.variant_row(u32_to_i64(t.extra_start) + vi)?
+            if u32_to_i64(variant.tag) == tag && variant.name_sym == args.index_get(1).payload &&
+               u32_to_i64(variant.params_len) == args.len() - 3 {
+                matched = true
+                break
+            }
+        }
+        if !matched { return Err(DirectError.InvalidCbpir("invalid enum variant or payload count")) }
+        c.mov_ri64(reg_rax(), builtin.bitcast[u64](tag))
+        c.store_mem(reg_rax(), reg_rbp(), s, width)
+        let mut pos = width
+        for i in 3..args.len() {
+            let v = eval_val(ctx, call_em, args.index_get(i).payload)?
+            if ctx.is_terminated() { return Ok(x64_void_val()) }
+            let vl = cur.type_layout_for_abi(v.type_id, ctx.abi)?
+            if pos + vl.size > l.size { return Err(DirectError.InvalidCbpir("enum payload overflow")) }
+            store_value(ctx, v, v.type_id, s + pos)?
+            pos += variant_stride(vl.size)
+        }
+        return slot_value(ctx, ins.type_id, s)
     }
     if op == CBPIR_OP_BRANCH_HINT { return eval_val(ctx, call_em, ins.op0) }
     if op == CBPIR_OP_EXPR_STMT {
@@ -884,7 +1196,11 @@ fn lower_inst[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
     if (op >= CBPIR_OP_ADD && op <= CBPIR_OP_LT) || (op >= CBPIR_OP_REM && op <= CBPIR_OP_SHR) {
         let lhs = eval_val(ctx, call_em, ins.op0)?
         let rhs = eval_val(ctx, call_em, ins.op1)?
-        let out = x64_emit_binary_ex(cur, ctx.unit, c, ctx.frame, ctx.abi, ins, lhs, rhs, ctx.full_abi)?
+        let kind = (cur.type_row(lhs.type_id)?).kind
+        let out = if (op == CBPIR_OP_EQ || op == CBPIR_OP_NE) &&
+            (kind == CBPIR_TY_OPT || kind == CBPIR_TY_ENUM) {
+            equal_sum(ctx, ins, lhs, rhs)?
+        } else { x64_emit_binary_ex(cur, ctx.unit, c, ctx.frame, ctx.abi, ins, lhs, rhs, ctx.full_abi)? }
         cache_ssa(ctx, inst_local, out)
         return Ok(out)
     }
