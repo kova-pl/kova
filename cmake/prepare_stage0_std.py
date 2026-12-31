@@ -262,6 +262,7 @@ def seed_compiler_source(name, text):
     # The handle-based constructors are fallible. Keep each caller's error type.
     if "Bytes.new()" in text:
         constructor = {
+            "autofix.kova": "Bytes.create() catch { continue }",
             "build_dag.kova": 'Bytes.create() catch { assert_msg(false, "out of memory"); return build_bytes() }',
             "direct_wasm32.kova": 'Bytes.create() catch { return Err("cannot allocate Wasm function") }',
             "doc_tags.kova": "Bytes.owned_with_capacity(0) catch { unreachable() }",
