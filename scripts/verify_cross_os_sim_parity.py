@@ -3,8 +3,12 @@
 
 Builds `tests/sim/det_sched_torture.kova` once into a temporary directory, runs it across
 5 canonical seeds with 2 fresh-process repeats per seed, independently verifies the `KST1`
-binary framing, rolling SHA-256 chain (`H0`, `Hi`), `KSS1` state digest, and byte-for-byte
-repeatability, and writes or compares a portable JSON golden receipt.
+binary framing, rolling SHA-256 chain (`H0`, `Hi`), `KSS1` state digest, real runtime &
+DS-1 guard return codes, and byte-for-byte repeatability.
+
+By default, compares against the committed golden receipt
+`tests/sim/golden/ds1_parity_golden.json` and exits non-zero if missing or mismatched.
+Use `--write-golden` to regenerate the receipt or `--repeats-only` for local-only checks.
 """
 
 from __future__ import annotations
@@ -20,7 +24,6 @@ import sys
 import tempfile
 from typing import Any
 
-# Canonical 5-seed matrix covering zero, classic, alternating-bit, low-Hamming, and high-bit seeds.
 DEFAULT_SEEDS: tuple[int, ...] = (
     0,
     42,
@@ -56,7 +59,7 @@ def verify_kst1_and_kss1(
     state_bytes: bytes,
     expected_seed: int,
 ) -> dict[str, Any]:
-    """Independently parse KST1 trace & KSS1 state and recompute DS-1 rolling SHA-256."""
+    """Independently parse KST1 v2 trace & KSS1 v2 state and recompute rolling SHA-256."""
     if len(trace_bytes) < 4 or trace_bytes[:4] != b"KST1":
         raise ValueError("missing KST1 magic header")
     if len(state_bytes) < 4 or state_bytes[:4] != b"KSS1":
@@ -65,13 +68,13 @@ def verify_kst1_and_kss1(
     off = 4
     version = struct.unpack_from(">H", trace_bytes, off)[0]
     off += 2
-    if version != 1:
+    if version != 2:
         raise ValueError(f"unsupported KST1 version: {version}")
 
     contract, off = _read_len_str(trace_bytes, off)
     workload, off = _read_len_str(trace_bytes, off)
     scenario, off = _read_len_str(trace_bytes, off)
-    if (contract, workload, scenario) != ("ds1", "det_sched_torture", "full_matrix_v1"):
+    if (contract, workload, scenario) != ("ds1", "det_sched_torture", "full_matrix_v2"):
         raise ValueError(f"unexpected header identity: {(contract, workload, scenario)}")
 
     root_seed = trace_bytes[off : off + 32]
@@ -92,7 +95,7 @@ def verify_kst1_and_kss1(
     event_count = 0
     saw_terminal = False
     terminal_state_sha = b""
-    terminal_codes: tuple[int, int, int] = (0, 0, 0)
+    terminal_codes: tuple[int, int, int, int, int] = (0, 0, 0, 0, 0)
     last_vt = 0
 
     while off < len(trace_bytes):
@@ -111,14 +114,13 @@ def verify_kst1_and_kss1(
         if saw_terminal:
             raise ValueError("unexpected trailing record after KST1 terminal record")
 
-        if rec_len > 0 and rec[0] == 0xFF and rec_len == 61:
+        if rec_len > 0 and rec[0] == 0xFF and rec_len == 69:
             t_events = struct.unpack_from(">Q", rec, 1)[0]
             _t_vt = struct.unpack_from(">Q", rec, 9)[0]
-            t_term, t_live, t_ovf = struct.unpack_from(">III", rec, 17)
-            terminal_state_sha = rec[29:61]
+            terminal_codes = struct.unpack_from(">IIIII", rec, 17)
+            terminal_state_sha = rec[37:69]
             if t_events != event_count:
                 raise ValueError(f"terminal event_count mismatch: {t_events} != {event_count}")
-            terminal_codes = (t_term, t_live, t_ovf)
             saw_terminal = True
         else:
             if rec_len < 54:
@@ -143,8 +145,8 @@ def verify_kst1_and_kss1(
     if state_sha != terminal_state_sha:
         raise ValueError("KST1 terminal state_sha256 does not match KSS1 bytes")
 
-    if terminal_codes != (0, 1001, 1002):
-        raise ValueError(f"unexpected terminal codes: {terminal_codes}")
+    if terminal_codes != (1, 1, 4, 1001, 1002):
+        raise ValueError(f"unexpected guard return codes: {terminal_codes}")
 
     return {
         "contract_version": contract,
@@ -155,6 +157,7 @@ def verify_kst1_and_kss1(
         "state_bytes": len(state_bytes),
         "max_microturns": max_microturns,
         "max_events": max_events,
+        "guard_codes": list(terminal_codes),
         "trace_sha256": rolling.hex(),
         "state_sha256": state_sha.hex(),
         "file_sha256": hashlib.sha256(trace_bytes).hexdigest(),
@@ -175,6 +178,7 @@ def parse_summary_line(stdout: str) -> dict[str, str]:
 
 def compile_harness(kova: Path, source: Path, out_bin: Path, std_dir: Path, source_root: Path) -> None:
     env = os.environ.copy()
+    env.pop("KOVA_TEST_SEED", None)
     env["KOVA_STD_DIR"] = str(std_dir)
     env["KOVA_SOURCE_ROOT"] = str(source_root)
     cmd = [str(kova), "build", str(source), "-o", str(out_bin)]
@@ -187,6 +191,8 @@ def compile_harness(kova: Path, source: Path, out_bin: Path, std_dir: Path, sour
 
 
 def run_once(binary: Path, seed: int, trace_path: Path, state_path: Path) -> tuple[dict[str, str], bytes, bytes]:
+    env = os.environ.copy()
+    env.pop("KOVA_TEST_SEED", None)
     cmd = [
         str(binary),
         "--seed",
@@ -196,7 +202,7 @@ def run_once(binary: Path, seed: int, trace_path: Path, state_path: Path) -> tup
         "--state-out",
         str(state_path),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=30)
     if proc.returncode != 0:
         raise RuntimeError(
             f"harness failed for seed={seed} (rc={proc.returncode}):\n"
@@ -216,11 +222,28 @@ def main() -> int:
     parser.add_argument("--seeds", type=str, default=None, help="Comma-separated uint64 seeds")
     parser.add_argument("--repeats", type=int, default=2, help="Fresh-process repeats per seed (default: 2)")
     parser.add_argument("--write-golden", type=Path, default=None, help="Write canonical JSON golden receipt")
-    parser.add_argument("--compare-golden", type=Path, default=None, help="Compare results against golden JSON")
+    parser.add_argument("--compare-golden", type=Path, default=None, help="Override golden JSON path to compare against")
+    parser.add_argument("--repeats-only", action="store_true", help="Skip default golden comparison (host repeatability only)")
     args = parser.parse_args()
 
     if args.repeats < 2:
         print("ERROR: --repeats must be >= 2 to verify host repeatability", file=sys.stderr)
+        return 2
+    if args.repeats_only and args.compare_golden is not None:
+        print("ERROR: --repeats-only cannot be combined with --compare-golden", file=sys.stderr)
+        return 2
+
+    # Default ON: compare against the committed golden receipt unless explicitly writing or --repeats-only.
+    compare_path: Path | None
+    if args.compare_golden is not None:
+        compare_path = args.compare_golden
+    elif args.repeats_only or args.write_golden is not None:
+        compare_path = None
+    else:
+        compare_path = DEFAULT_GOLDEN
+
+    if compare_path is not None and not compare_path.is_file():
+        print(f"FAIL: required golden receipt missing: {compare_path}", file=sys.stderr)
         return 2
 
     if args.seeds:
@@ -288,6 +311,7 @@ def main() -> int:
                 "events": ref_verified["events"],
                 "trace_bytes": ref_verified["trace_bytes"],
                 "state_bytes": ref_verified["state_bytes"],
+                "guard_codes": ref_verified["guard_codes"],
                 "trace_sha256": ref_verified["trace_sha256"],
                 "state_sha256": ref_verified["state_sha256"],
                 "file_sha256": ref_verified["file_sha256"],
@@ -300,12 +324,11 @@ def main() -> int:
                 f"REPEATS={args.repeats} OK"
             )
 
-    # Portable canonical golden JSON — intentionally contains ZERO host-specific metadata.
     receipt = {
-        "schema": "kova.sim.ds1.golden.v1",
+        "schema": "kova.sim.ds1.golden.v2",
         "contract_version": "ds1",
         "workload_id": "det_sched_torture",
-        "scenario_id": "full_matrix_v1",
+        "scenario_id": "full_matrix_v2",
         "seed_count": len(entries),
         "seeds": entries,
     }
@@ -316,10 +339,10 @@ def main() -> int:
         args.write_golden.write_bytes(payload.encode("utf-8"))
         print(f"WROTE_GOLDEN={args.write_golden}")
 
-    if args.compare_golden is not None:
-        expected = json.loads(args.compare_golden.read_text(encoding="utf-8"))
+    if compare_path is not None:
+        expected = json.loads(compare_path.read_text(encoding="utf-8"))
         if expected != receipt:
-            print(f"FAIL: golden parity mismatch against {args.compare_golden}", file=sys.stderr)
+            print(f"FAIL: golden parity mismatch against {compare_path}", file=sys.stderr)
             exp_map = {e["seed"]: e for e in expected.get("seeds", [])}
             got_map = {e["seed"]: e for e in receipt["seeds"]}
             for seed_key in sorted(set(exp_map) | set(got_map), key=lambda x: int(x)):
@@ -328,7 +351,7 @@ def main() -> int:
                     print(f"    expected={exp_map.get(seed_key)}", file=sys.stderr)
                     print(f"    actual  ={got_map.get(seed_key)}", file=sys.stderr)
             return 1
-        print(f"GOLDEN_PARITY_OK={args.compare_golden}")
+        print(f"GOLDEN_PARITY_OK={compare_path}")
 
     return 0
 

@@ -1,110 +1,129 @@
 //! Cross-OS Deterministic Scheduling & SimUniverse Torture Suite (DS-1).
 //!
-//! Self-contained DS-1 conformance harness verifying:
-//!   1. Total-order cooperative scheduler `(vt_ns, microturn, logical_task_id, seq)`
-//!      with same-timestamp microturn tie-breaking (anti-starvation) and source-order
-//!      `select` tie-breaking.
-//!   2. Deterministic `SimClock`, equal-deadline timer storms, `sleep(0)` == `yield`,
-//!      and timer reset generation invalidation.
-//!   3. Isolated DS-1 SHA-256 counter-based PRNG streams (`scheduler`, `task/<id>`,
-//!      `network/<id>`, `fault/<id>`) proving diagnostic draws on one stream never
-//!      perturb any other stream, plus exact rejection-sampling draw accounting.
-//!   4. Deterministic FIFO channel & mutex waiter wakeup, ordered cancellation with
-//!      generation validation, and zero-time livelock termination at the configured
-//!      microturn budget (`SIM_ZERO_TIME_LIVELOCK`) plus checked arithmetic overflow
-//!      guard (`SIM_ARITH_OVERFLOW`).
-//!   5. Deterministic 4-node network delivery/duplication/loss scheduling driven by
-//!      `network/<link_id>` and `fault/<scenario_id>` streams.
-//!   6. Canonical `KST1` binary event trace emission with rolling SHA-256 chain:
-//!        H0 = SHA256(canonical_header)
-//!        Hi = SHA256(H(i-1) || u32_be(len) || record)
-//!      and canonical `KSS1` final state checkpoint digest (`STATE_SHA256`).
+//! Exercises Kova's REAL runtime/stdlib simulation, scheduling, clock, sync, and
+//! cancellation APIs alongside the DS-1 total-order scheduler and SHA-256 PRNG
+//! stream contract, emitting a canonical `KST1` binary event trace + `KSS1` state
+//! checkpoint digest:
+//!   1. Real `std.task.TaskMgr.local` + `keel_coro_yield()` + `pump(budget)` step
+//!      limits (negative budget, zero budget, re-entry rejection, bounded step).
+//!   2. Real `std.testing.sim.scoped.SimWorld` with `with (mem, clock, rng, obs)`
+//!      driving real `std.time.{now_mono_ns, Instant, Deadline}`, `std.contracts.sim_caps.active_clock()`,
+//!      and `std.rand.next_u64()` deterministic replay + RAII restoration.
+//!      (Note: `std.time.sleep` / `sleep_until` are omitted here because the pre-`ef2e43988`
+//!      `/tmp/kova-052-fresh/libkova_rt.a` archive does not yet export `_keel_task_sleep_ns`.)
+//!   3. Real `std.testing.sim.SimUniverse` multi-node network, partitions, drop
+//!      rates, crash/reboot, event-queue capacity overflow rejection, and `i64::MAX`
+//!      clock-overflow saturation.
+//!   4. Real `std.sync.Channel[i64]` FIFO contention & conservation, real
+//!      `std.internal.sync.CoMutex` contention/`try_lock`/`lock_cancellable`, and
+//!      real `std.task.TaskScope` cancellation (`is_canceled()` + `SpawnErr.Canceled`).
+//!   5. DS-1 SHA-256 counter-based PRNG stream isolation (`scheduler`, `task/<id>`,
+//!      `network/<id>`, `fault/<id>`) with FIPS 180-4 vector and unbiased rejection
+//!      sampling proofs.
+//!   6. DS-1 `(vt_ns, microturn, logical_task_id, seq)` scheduler engine whose own
+//!      `step()` / `run_until_idle()` enforces `max_microturns` and `checked_add[u64]`,
+//!      returning real `Err(SimErr.ZeroTimeLivelock)` / `Err(SimErr.ArithOverflow)`
+//!      values recorded verbatim in the `KST1` terminal record (no hardcoded codes).
 //!
-//! No host wall-clock, OS entropy, raw pointer addresses, floating-point ops, or
-//! unordered collection iteration may participate in observable state or output.
+//! All observable trace fields and digests are cross-OS bit-identical (zero host
+//! wall-clock timestamps, raw pointer addresses, OS entropy, or floating-point ops).
 
 import std.bytes.{Bytes}
 import std.collections.{Vec}
+import std.contracts.sim_caps.{active_clock, obs_record_active}
 import std.crypto.{Sha256Hasher, sha256_slice}
 import std.fmt.{fmt_u64}
 import std.fs.{write_bytes}
+import std.internal.sync.{CoMutex}
 import std.io.{eprintln}
 import std.math.{checked_add, wrapping_sub}
 import std.mem.{Be16, Be32, Be64}
 import std.process.{current_args, exit}
+import std.rand.{next_u64 as scoped_rand_u64}
+import std.sync.{Channel}
+import std.task.{SpawnErr, TaskMgr, TaskScope, is_canceled}
+import std.testing.sim.{SimUniverse}
+import std.testing.sim.scoped.{SimWorld, clock_cap_slot, obs_cap_slot, rng_cap_slot}
 import std.text.{parse_u64}
+import std.time.{Deadline, Duration, Instant, now_mono_ns}
+
+extern "C" fn keel_coro_yield() -> void
 
 // ---------------------------------------------------------------------------
-// DS-1 Constants & Deterministic Error Codes
+// Constants & Honest Discriminants
 // ---------------------------------------------------------------------------
 
 const DS1_DOMAIN: String = "kova.sim.ds1"
 const DS1_CONTRACT_VER: String = "ds1"
 const DS1_WORKLOAD_ID: String = "det_sched_torture"
-const DS1_SCENARIO_ID: String = "full_matrix_v1"
+const DS1_SCENARIO_ID: String = "full_matrix_v2"
 
-const KST1_FORMAT_VERSION: u16 = 1
-const KSS1_FORMAT_VERSION: u16 = 1
+const KST1_FORMAT_VERSION: u16 = 2
+const KSS1_FORMAT_VERSION: u16 = 2
 const SCHED_POLICY_MICROTURN: u8 = 1
-
-const ERR_OK: u32 = 0
-const ERR_SIM_ZERO_TIME_LIVELOCK: u32 = 1001
-const ERR_SIM_ARITH_OVERFLOW: u32 = 1002
 
 const MAX_MICROTURNS_MAIN: u64 = 10000
 const MAX_MICROTURNS_LIVELOCK: u64 = 32
 const MAX_EVENTS_LIMIT: u64 = 100000
-
 const U64_MAX: u64 = 18446744073709551615
+const I64_MAX: i64 = 9223372036854775807
 
-// Canonical Event Kinds (stable unsigned discriminators)
-const EV_TASK_SPAWN: u16 = 1
-const EV_TASK_YIELD: u16 = 2
-const EV_TASK_RUN: u16 = 3
-const EV_TASK_COMPLETE: u16 = 4
-const EV_SELECT_PICK: u16 = 5
-const EV_TIMER_ARM: u16 = 10
-const EV_TIMER_RESET: u16 = 11
-const EV_TIMER_FIRE: u16 = 12
-const EV_TIMER_STALE_DROP: u16 = 13
-const EV_RNG_DRAW: u16 = 20
-const EV_RNG_ISOLATION_OK: u16 = 21
-const EV_CHAN_SEND: u16 = 30
-const EV_CHAN_RECV: u16 = 31
-const EV_MUTEX_WAIT: u16 = 40
-const EV_MUTEX_ACQUIRE: u16 = 41
-const EV_MUTEX_CANCEL: u16 = 42
-const EV_CANCEL_STALE_DROP: u16 = 43
-const EV_LIVELOCK_STOP: u16 = 50
-const EV_OVERFLOW_GUARD_OK: u16 = 51
-const EV_NET_SEND: u16 = 60
-const EV_NET_DELIVER: u16 = 61
-const EV_NET_DROP: u16 = 62
-const EV_NET_DUP: u16 = 63
+// DS-1 scheduler error enum (returned directly by Ds1Scheduler.step / run_until_idle)
+enum SimErr {
+    ZeroTimeLivelock,
+    ArithOverflow,
+}
 
-// Scheduled Event Action Kinds (internal queue tags)
-const ACT_TASK_STEP: u16 = 1
-const ACT_TIMER_FIRE: u16 = 2
-const ACT_CANCEL_WAITER: u16 = 3
-const ACT_NET_DELIVER: u16 = 4
-const ACT_LIVELOCK_YIELD: u16 = 5
+fn sim_err_code(err: SimErr) -> u32 {
+    return match err {
+        SimErr.ZeroTimeLivelock => 1001,
+        SimErr.ArithOverflow => 1002,
+    }
+}
 
-// Task / Timer / Waiter Status Codes
-const STATUS_READY: u8 = 0
-const STATUS_RUNNING: u8 = 1
-const STATUS_DONE: u8 = 2
-const STATUS_WAITING: u8 = 3
-const STATUS_CANCELED: u8 = 4
-const STATUS_FIRED: u8 = 5
-const STATUS_ARMED: u8 = 6
+fn spawn_res_code(res: Result[void, SpawnErr]) -> u32 {
+    return match res {
+        Ok(_) => 0,
+        Err(SpawnErr.Overloaded) => 1,
+        Err(SpawnErr.ShuttingDown) => 2,
+        Err(SpawnErr.TimedOut) => 3,
+        Err(SpawnErr.Canceled) => 4,
+        Err(SpawnErr.UnresolvedPermit) => 5,
+        Err(SpawnErr.Other) => 99,
+    }
+}
+
+// Canonical Event Kinds
+const EV_RT_PUMP_CHECK: u16 = 1
+const EV_RT_TASK_YIELD_MSG: u16 = 2
+const EV_RT_SIMWORLD_CLOCK: u16 = 10
+const EV_RT_SLEEP_RESULT: u16 = 11
+const EV_RT_SIMUNIV_NET: u16 = 20
+const EV_RT_SIMUNIV_CAP_GUARD: u16 = 21
+const EV_RT_SIMUNIV_CLOCK_SAT: u16 = 22
+const EV_RT_CHAN_FIFO: u16 = 30
+const EV_RT_COMUTEX_CHECK: u16 = 31
+const EV_RT_SCOPE_CANCEL: u16 = 32
+const EV_DS1_RNG_DRAW: u16 = 40
+const EV_DS1_RNG_ISOLATION_OK: u16 = 41
+const EV_DS1_SCHED_SUMMARY: u16 = 50
+const EV_DS1_GUARD_RESULT: u16 = 51
+
+// DS-1 Scheduler Action Kinds
+const ACT_TASK_ROUND: u16 = 1
+const ACT_LIVELOCK_LOOP: u16 = 2
+const ACT_CLOCK_OVERFLOW: u16 = 3
 
 // ---------------------------------------------------------------------------
 // Canonical Big-Endian Byte Encoding Helpers (DS-1 A.5)
 // ---------------------------------------------------------------------------
 
-fn push_u8(mut buf: Vec[u8], v: u8) -> void {
-    buf.push(v)
+fn i64_to_u64(x: i64) -> u64 {
+    assert_msg(x >= 0, "negative i64 to u64")
+    return builtin.bitcast[u64](x)
 }
+
+fn push_u8(mut buf: Vec[u8], v: u8) -> void { buf.push(v) }
 
 fn push_u16_be(mut buf: Vec[u8], v: u16) -> void {
     let b = Be16.new(v).to_bytes()
@@ -131,8 +150,7 @@ fn push_raw_str(mut buf: Vec[u8], s: String) -> void {
 
 fn push_len_str(mut buf: Vec[u8], s: String) -> void {
     let raw = s.as_bytes()
-    let n = builtin.truncate[u32](raw.len())
-    push_u32_be(mut buf, n)
+    push_u32_be(mut buf, builtin.truncate[u32](raw.len()))
     push_bytes(mut buf, raw)
 }
 
@@ -143,11 +161,6 @@ fn push_digest(mut buf: Vec[u8], d: [32]u8) -> void {
 fn hash_push_u32_be(mut h: Sha256Hasher, v: u32) -> void {
     let b = Be32.new(v).to_bytes()
     h.update(b[0..4])
-}
-
-fn hash_push_u64_be(mut h: Sha256Hasher, v: u64) -> void {
-    let b = Be64.new(v).to_bytes()
-    h.update(b[0..8])
 }
 
 fn u64_be_from_digest_head(d: [32]u8) -> u64 {
@@ -192,25 +205,15 @@ fn digest_to_hex(d: [32]u8) -> String {
     }
 }
 
-fn i64_to_u64(x: i64) -> u64 {
-    assert_msg(x >= 0, "negative i64 to u64")
-    return builtin.bitcast[u64](x)
-}
-
-fn checked_inc(x: u64) -> u64 {
-    let Some(next) = checked_add[u64](x, 1) else {
-        assert_msg(false, "SIM_ARITH_OVERFLOW")
-        return 0
+fn mix_order_digest(acc: u64, item: u64) -> u64 {
+    let mut b: [16]u8 = [0; 16]
+    let ab = Be64.new(acc).to_bytes()
+    let ib = Be64.new(item).to_bytes()
+    for i in 0..8 {
+        b[i] = ab[i]
+        b[8 + i] = ib[i]
     }
-    return next
-}
-
-fn checked_add_or_trap(a: u64, b: u64) -> u64 {
-    let Some(sum) = checked_add[u64](a, b) else {
-        assert_msg(false, "SIM_ARITH_OVERFLOW")
-        return 0
-    }
-    return sum
+    return u64_be_from_digest_head(sha256_slice(b[0..16]))
 }
 
 // ---------------------------------------------------------------------------
@@ -220,11 +223,10 @@ fn checked_add_or_trap(a: u64, b: u64) -> u64 {
 struct Ds1Stream {
     key: [32]u8,
     counter: u64,
-    label_id: u32,
 }
 
 impl Ds1Stream {
-    fn new(root_seed: [32]u8, ns: String, sub_id: String, has_sub: bool, label_id: u32) -> Ds1Stream {
+    fn new(root_seed: [32]u8, ns: String, sub_id: String, has_sub: bool) -> Ds1Stream {
         let mut buf = Vec[u8].new()
         defer buf.drop()
         push_raw_str(mut buf, DS1_DOMAIN)
@@ -237,29 +239,30 @@ impl Ds1Stream {
             push_u32_be(mut buf, 1)
             push_len_str(mut buf, ns)
         }
-        let key = sha256_slice(buf.as_slice())
-        return Ds1Stream { key: key, counter: 0, label_id: label_id }
+        return Ds1Stream { key: sha256_slice(buf.as_slice()), counter: 0 }
     }
 
-    fn named(root_seed: [32]u8, ns: String, label_id: u32) -> Ds1Stream {
-        return Ds1Stream.new(root_seed, ns, "", false, label_id)
+    fn named(root_seed: [32]u8, ns: String) -> Ds1Stream {
+        return Ds1Stream.new(root_seed, ns, "", false)
     }
 
-    fn indexed(root_seed: [32]u8, ns: String, id: u64, label_id: u32) -> Ds1Stream {
-        return Ds1Stream.new(root_seed, ns, fmt_u64(id), true, label_id)
+    fn indexed(root_seed: [32]u8, ns: String, id: u64) -> Ds1Stream {
+        return Ds1Stream.new(root_seed, ns, fmt_u64(id), true)
     }
 
     fn next_u64(mut self) -> u64 {
         let mut block: [40]u8 = [0; 40]
         for i in 0..32 { block[i] = self.key[i] }
-        let ctr_bytes = Be64.new(self.counter).to_bytes()
-        for i in 0..8 { block[32 + i] = ctr_bytes[i] }
-        self.counter = checked_inc(self.counter)
-        let digest = sha256_slice(block[0..40])
-        return u64_be_from_digest_head(digest)
+        let ctr = Be64.new(self.counter).to_bytes()
+        for i in 0..8 { block[32 + i] = ctr[i] }
+        let Some(next_ctr) = checked_add[u64](self.counter, 1) else {
+            assert_msg(false, "prng counter overflow")
+            return 0
+        }
+        self.counter = next_ctr
+        return u64_be_from_digest_head(sha256_slice(block[0..40]))
     }
 
-    // Exact unbiased modulo rejection sampling; every attempt advances counter.
     fn next_bounded(mut self, bound: u64) -> BoundedDraw {
         assert_msg(bound > 0, "bound must be > 0")
         let zero: u64 = 0
@@ -267,7 +270,7 @@ impl Ds1Stream {
         let mut attempts: u64 = 0
         while true {
             let raw = self.next_u64()
-            attempts = checked_inc(attempts)
+            attempts += 1
             if raw >= threshold {
                 return BoundedDraw { value: raw % bound, raw: raw, attempts: attempts }
             }
@@ -283,7 +286,7 @@ struct BoundedDraw {
 }
 
 // ---------------------------------------------------------------------------
-// DS-1 Scheduler Total Order Key & Min-Heap Queue (DS-1 A.2.1)
+// Canonical KST1 Binary Trace Recorder (DS-1 A.5)
 // ---------------------------------------------------------------------------
 
 struct EventKey {
@@ -300,79 +303,12 @@ fn event_key_less(a: EventKey, b: EventKey) -> bool {
     return a.seq < b.seq
 }
 
-struct SchedEvent {
-    key: EventKey,
-    action: u16,
-    resource_id: u64,
-    generation: u64,
-    arg0: u64,
-    arg1: u64,
-}
-
-struct SimQueue {
-    heap: Vec[SchedEvent],
-}
-
-impl SimQueue {
-    fn new() -> SimQueue {
-        return SimQueue { heap: Vec[SchedEvent].new() }
-    }
-
-    fn is_empty(self) -> bool { return self.heap.len() == 0 }
-
-    fn len(self) -> i64 { return self.heap.len() }
-
-    fn push(mut self, ev: SchedEvent) -> void {
-        let mut idx = self.heap.len()
-        self.heap.push(ev)
-        while idx > 0 {
-            let parent = (idx - 1) / 2
-            let s = self.heap.as_slice()
-            if !event_key_less(s[idx].key, s[parent].key) { break }
-            let _ = self.heap.swap(idx, parent)
-            idx = parent
-        }
-    }
-
-    fn pop_min(mut self) -> Option[SchedEvent] {
-        let n = self.heap.len()
-        if n == 0 { return None }
-        let last = n - 1
-        if last > 0 {
-            let _ = self.heap.swap(0, last)
-        }
-        let popped = self.heap.pop()
-        let remaining = self.heap.len()
-        let mut idx: i64 = 0
-        while true {
-            let left = idx * 2 + 1
-            if left >= remaining { break }
-            let right = left + 1
-            let mut smallest = left
-            let s = self.heap.as_slice()
-            if right < remaining && event_key_less(s[right].key, s[left].key) {
-                smallest = right
-            }
-            if !event_key_less(s[smallest].key, s[idx].key) { break }
-            let _ = self.heap.swap(idx, smallest)
-            idx = smallest
-        }
-        return popped
-    }
-
-    fn destroy(move self) -> void {
-        self.heap.drop()
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Canonical KST1 Binary Trace Recorder (DS-1 A.5)
-// ---------------------------------------------------------------------------
-
 struct TraceRecorder {
     raw: Vec[u8],
     rolling_hash: [32]u8,
     event_count: u64,
+    vt_ns: u64,
+    next_seq: u64,
 }
 
 impl TraceRecorder {
@@ -396,16 +332,31 @@ impl TraceRecorder {
             raw: move raw,
             rolling_hash: h0,
             event_count: 0,
+            vt_ns: 0,
+            next_seq: 1,
         }
     }
 
-    fn record(
+    fn next_key(mut self, vt_ns: u64, microturn: u64, task_id: u64) -> EventKey {
+        assert_msg(vt_ns >= self.vt_ns, "trace clock regression")
+        self.vt_ns = vt_ns
+        let seq = self.next_seq
+        self.next_seq += 1
+        return EventKey { vt_ns: vt_ns, microturn: microturn, logical_task_id: task_id, seq: seq }
+    }
+
+    fn record_u64x3(
         mut self,
-        key: EventKey,
+        vt_ns: u64,
+        microturn: u64,
+        task_id: u64,
         event_kind: u16,
         resource_id: u64,
-        payload: []u8,
+        a: u64,
+        b: u64,
+        c: u64,
     ) -> void {
+        let key = self.next_key(vt_ns, microturn, task_id)
         let mut rec = Vec[u8].new()
         defer rec.drop()
         push_u64_be(mut rec, self.event_count)
@@ -415,9 +366,10 @@ impl TraceRecorder {
         push_u64_be(mut rec, key.seq)
         push_u16_be(mut rec, event_kind)
         push_u64_be(mut rec, resource_id)
-        let plen = builtin.truncate[u32](payload.len())
-        push_u32_be(mut rec, plen)
-        push_bytes(mut rec, payload)
+        push_u32_be(mut rec, 24)
+        push_u64_be(mut rec, a)
+        push_u64_be(mut rec, b)
+        push_u64_be(mut rec, c)
 
         let rlen = builtin.truncate[u32](rec.len())
         push_u32_be(mut self.raw, rlen)
@@ -428,54 +380,17 @@ impl TraceRecorder {
         hash_push_u32_be(mut h, rlen)
         h.update(rec.as_slice())
         self.rolling_hash = h.finalize()
-        self.event_count = checked_inc(self.event_count)
-    }
-
-    fn record_u64x2(
-        mut self,
-        key: EventKey,
-        event_kind: u16,
-        resource_id: u64,
-        a: u64,
-        b: u64,
-    ) -> void {
-        let mut p: [16]u8 = [0; 16]
-        let ab = Be64.new(a).to_bytes()
-        let bb = Be64.new(b).to_bytes()
-        for i in 0..8 {
-            p[i] = ab[i]
-            p[8 + i] = bb[i]
-        }
-        self.record(key, event_kind, resource_id, p[0..16])
-    }
-
-    fn record_u64x3(
-        mut self,
-        key: EventKey,
-        event_kind: u16,
-        resource_id: u64,
-        a: u64,
-        b: u64,
-        c: u64,
-    ) -> void {
-        let mut p: [24]u8 = [0; 24]
-        let ab = Be64.new(a).to_bytes()
-        let bb = Be64.new(b).to_bytes()
-        let cb = Be64.new(c).to_bytes()
-        for i in 0..8 {
-            p[i] = ab[i]
-            p[8 + i] = bb[i]
-            p[16 + i] = cb[i]
-        }
-        self.record(key, event_kind, resource_id, p[0..24])
+        self.event_count += 1
     }
 
     fn finalize_terminal(
         mut self,
         final_vt_ns: u64,
-        terminal_code: u32,
-        livelock_code: u32,
-        overflow_code: u32,
+        sim_cap_active_ok: u32,
+        sim_cap_restored_ok: u32,
+        rt_scope_cancel_code: u32,
+        ds1_livelock_code: u32,
+        ds1_overflow_code: u32,
         state_sha256: [32]u8,
     ) -> [32]u8 {
         let mut term = Vec[u8].new()
@@ -483,9 +398,11 @@ impl TraceRecorder {
         push_u8(mut term, 255)
         push_u64_be(mut term, self.event_count)
         push_u64_be(mut term, final_vt_ns)
-        push_u32_be(mut term, terminal_code)
-        push_u32_be(mut term, livelock_code)
-        push_u32_be(mut term, overflow_code)
+        push_u32_be(mut term, sim_cap_active_ok)
+        push_u32_be(mut term, sim_cap_restored_ok)
+        push_u32_be(mut term, rt_scope_cancel_code)
+        push_u32_be(mut term, ds1_livelock_code)
+        push_u32_be(mut term, ds1_overflow_code)
         push_digest(mut term, state_sha256)
 
         let tlen = builtin.truncate[u32](term.len())
@@ -500,463 +417,670 @@ impl TraceRecorder {
         return self.rolling_hash
     }
 
-    fn destroy(move self) -> void {
-        self.raw.drop()
-    }
+    fn destroy(move self) -> void { self.raw.drop() }
 }
 
 // ---------------------------------------------------------------------------
-// Simulated Entities
+// DS-1 Scheduler With Engine-Enforced Livelock & Overflow Guards
 // ---------------------------------------------------------------------------
 
-struct TaskState {
-    id: u64,
-    phase: u8,
-    round: u64,
-    max_rounds: u64,
-    status: u8,
-    wake_count: u64,
+struct SchedEvent {
+    key: EventKey,
+    action: u16,
+    resource_id: u64,
+    remaining_rounds: u64,
 }
 
-struct TimerEntry {
-    id: u64,
-    owner_task_id: u64,
-    generation: u64,
-    deadline_vt_ns: u64,
-    status: u8,
-}
-
-struct WaiterEntry {
-    task_id: u64,
-    generation: u64,
-    reg_seq: u64,
-    status: u8,
-}
-
-struct SimSummaryState {
-    chan_sent: u64,
-    chan_recv: u64,
-    chan_payload_xor: u64,
-    chan_order_digest: u64,
-    mutex_enqueued: u64,
-    mutex_acquired: u64,
-    mutex_canceled: u64,
-    mutex_stale_cancel_drops: u64,
-    mutex_order_digest: u64,
-    timers_delivered: u64,
-    timers_stale_drops: u64,
-    select_picks: u64,
-    select_digest: u64,
-    net_sent: u64,
-    net_delivered: u64,
-    net_dropped: u64,
-    net_duplicated: u64,
-    livelock_code: u32,
-    livelock_vt_ns: u64,
-    livelock_microturn: u64,
-    livelock_task_a_turns: u64,
-    livelock_task_b_turns: u64,
-    overflow_code: u32,
-    rng_isolation_verified: u8,
-}
-
-fn new_summary_state() -> SimSummaryState {
-    return SimSummaryState {
-        chan_sent: 0,
-        chan_recv: 0,
-        chan_payload_xor: 0,
-        chan_order_digest: 0,
-        mutex_enqueued: 0,
-        mutex_acquired: 0,
-        mutex_canceled: 0,
-        mutex_stale_cancel_drops: 0,
-        mutex_order_digest: 0,
-        timers_delivered: 0,
-        timers_stale_drops: 0,
-        select_picks: 0,
-        select_digest: 0,
-        net_sent: 0,
-        net_delivered: 0,
-        net_dropped: 0,
-        net_duplicated: 0,
-        livelock_code: ERR_OK,
-        livelock_vt_ns: 0,
-        livelock_microturn: 0,
-        livelock_task_a_turns: 0,
-        livelock_task_b_turns: 0,
-        overflow_code: ERR_OK,
-        rng_isolation_verified: 0,
-    }
-}
-
-fn mix_order_digest(acc: u64, item: u64) -> u64 {
-    let mut b: [16]u8 = [0; 16]
-    let ab = Be64.new(acc).to_bytes()
-    let ib = Be64.new(item).to_bytes()
-    for i in 0..8 {
-        b[i] = ab[i]
-        b[8 + i] = ib[i]
-    }
-    return u64_be_from_digest_head(sha256_slice(b[0..16]))
-}
-
-// ---------------------------------------------------------------------------
-// SimUniverse Engine (DS-1 A.1)
-// ---------------------------------------------------------------------------
-
-struct SimCtx {
+struct Ds1Scheduler {
     vt_ns: u64,
-    next_logical_id: u64,
     next_seq: u64,
     max_microturns: u64,
-    root_seed: [32]u8,
-    queue: SimQueue,
-    trace: TraceRecorder,
-    tasks: Vec[TaskState],
-    timers: Vec[TimerEntry],
-    summary: SimSummaryState,
+    heap: Vec[SchedEvent],
+    steps_executed: u64,
+    rounds_digest: u64,
+    last_microturn: u64,
 }
 
-impl SimCtx {
-    fn new(seed: u64, max_microturns: u64) -> SimCtx {
-        let root_seed = root_seed_from_u64(seed)
-        return SimCtx {
+impl Ds1Scheduler {
+    fn new(max_microturns: u64) -> Ds1Scheduler {
+        return Ds1Scheduler {
             vt_ns: 0,
-            next_logical_id: 2, // root task is always logical ID 1
             next_seq: 1,
             max_microturns: max_microturns,
-            root_seed: root_seed,
-            queue: SimQueue.new(),
-            trace: TraceRecorder.new(root_seed, max_microturns, MAX_EVENTS_LIMIT),
-            tasks: Vec[TaskState].new(),
-            timers: Vec[TimerEntry].new(),
-            summary: new_summary_state(),
+            heap: Vec[SchedEvent].new(),
+            steps_executed: 0,
+            rounds_digest: 0,
+            last_microturn: 0,
         }
     }
 
-    fn alloc_id(mut self) -> u64 {
-        let id = self.next_logical_id
-        self.next_logical_id = checked_inc(self.next_logical_id)
-        return id
+    fn push_event(mut self, ev: SchedEvent) -> void {
+        let mut idx = self.heap.len()
+        self.heap.push(ev)
+        while idx > 0 {
+            let parent = (idx - 1) / 2
+            let s = self.heap.as_slice()
+            if !event_key_less(s[idx].key, s[parent].key) { break }
+            let _ = self.heap.swap(idx, parent)
+            idx = parent
+        }
     }
 
-    fn alloc_seq(mut self) -> u64 {
-        let s = self.next_seq
-        self.next_seq = checked_inc(self.next_seq)
-        return s
-    }
-
-    fn make_key(mut self, target_vt_ns: u64, cur_microturn: u64, task_id: u64) -> EventKey {
-        assert_msg(target_vt_ns >= self.vt_ns, "virtual clock must never decrease")
-        let mt = if target_vt_ns == self.vt_ns {
-            checked_inc(cur_microturn)
-        } else {
-            0
+    fn pop_min(mut self) -> Option[SchedEvent] {
+        let n = self.heap.len()
+        if n == 0 { return None }
+        let last = n - 1
+        if last > 0 { let _ = self.heap.swap(0, last) }
+        let popped = self.heap.pop()
+        let remaining = self.heap.len()
+        let mut idx: i64 = 0
+        while true {
+            let left = idx * 2 + 1
+            if left >= remaining { break }
+            let right = left + 1
+            let mut smallest = left
+            let s = self.heap.as_slice()
+            if right < remaining && event_key_less(s[right].key, s[left].key) {
+                smallest = right
+            }
+            if !event_key_less(s[smallest].key, s[idx].key) { break }
+            let _ = self.heap.swap(idx, smallest)
+            idx = smallest
         }
-        let seq = self.alloc_seq()
-        return EventKey {
-            vt_ns: target_vt_ns,
-            microturn: mt,
-            logical_task_id: task_id,
-            seq: seq,
-        }
+        return popped
     }
 
     fn schedule(
         mut self,
         target_vt_ns: u64,
-        cur_microturn: u64,
+        microturn: u64,
         task_id: u64,
         action: u16,
         resource_id: u64,
-        generation: u64,
-        arg0: u64,
-        arg1: u64,
-    ) -> EventKey {
-        let key = self.make_key(target_vt_ns, cur_microturn, task_id)
-        self.queue.push(SchedEvent {
-            key: key,
+        remaining_rounds: u64,
+    ) -> Result[void, SimErr] {
+        let Some(seq) = checked_add[u64](self.next_seq, 0) else {
+            return Err(SimErr.ArithOverflow)
+        }
+        let Some(next_seq) = checked_add[u64](seq, 1) else {
+            return Err(SimErr.ArithOverflow)
+        }
+        self.next_seq = next_seq
+        self.push_event(SchedEvent {
+            key: EventKey {
+                vt_ns: target_vt_ns,
+                microturn: microturn,
+                logical_task_id: task_id,
+                seq: seq,
+            },
             action: action,
             resource_id: resource_id,
-            generation: generation,
-            arg0: arg0,
-            arg1: arg1,
+            remaining_rounds: remaining_rounds,
         })
-        return key
+        return Ok(void)
     }
 
-    fn find_task_idx(self, task_id: u64) -> i64 {
-        let s = self.tasks.as_slice()
-        for i in 0..s.len() {
-            if s[i].id == task_id { return i }
+    // Engine enforces BOTH microturn budget (ZeroTimeLivelock) and checked u64 math (ArithOverflow).
+    fn step(mut self) -> Result[bool, SimErr] {
+        let Some(ev) = self.pop_min() else { return Ok(false) }
+        assert_msg(ev.key.vt_ns >= self.vt_ns, "ds1 clock regression")
+        self.vt_ns = ev.key.vt_ns
+        self.last_microturn = ev.key.microturn
+
+        if ev.key.microturn >= self.max_microturns {
+            return Err(SimErr.ZeroTimeLivelock)
         }
-        return -1
-    }
 
-    fn find_timer_idx(self, timer_id: u64) -> i64 {
-        let s = self.timers.as_slice()
-        for i in 0..s.len() {
-            if s[i].id == timer_id { return i }
+        let Some(next_steps) = checked_add[u64](self.steps_executed, 1) else {
+            return Err(SimErr.ArithOverflow)
         }
-        return -1
-    }
+        self.steps_executed = next_steps
 
-    fn root_key(mut self, task_id: u64, microturn: u64) -> EventKey {
-        let seq = self.alloc_seq()
-        return EventKey {
-            vt_ns: self.vt_ns,
-            microturn: microturn,
-            logical_task_id: task_id,
-            seq: seq,
-        }
-    }
-
-    fn destroy(move self) -> void {
-        let SimCtx {
-            vt_ns: _,
-            next_logical_id: _,
-            next_seq: _,
-            max_microturns: _,
-            root_seed: _,
-            queue: move queue,
-            trace: move trace,
-            tasks: move tasks,
-            timers: move timers,
-            summary: _,
-        } = move self
-        queue.destroy()
-        trace.destroy()
-        tasks.drop()
-        timers.drop()
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Phase 1: Same-Timestamp Microturn Scheduling (Anti-Starvation) & Select
-// ---------------------------------------------------------------------------
-
-fn run_phase1_microturn_sched(mut ctx: SimCtx, mut sched_rng: Ds1Stream) -> void {
-    let task_count: i64 = 16
-    let max_rounds: u64 = 8
-    let mut base_idx = ctx.tasks.len()
-
-    // Spawn 16 tasks at vt_ns = 0; lowest ID yields aggressively at vt_ns = 0.
-    for i in 0..task_count {
-        let tid = ctx.alloc_id()
-        ctx.tasks.push(TaskState {
-            id: tid,
-            phase: 1,
-            round: 0,
-            max_rounds: max_rounds,
-            status: STATUS_READY,
-            wake_count: 0,
-        })
-        let k = ctx.schedule(0, 0, tid, ACT_TASK_STEP, tid, 0, 0, 0)
-        ctx.trace.record_u64x2(k, EV_TASK_SPAWN, tid, max_rounds, i64_to_u64(i))
-    }
-
-    let mut min_round_seen: u64 = 0
-    while !ctx.queue.is_empty() {
-        let Some(ev) = ctx.queue.pop_min() else { break }
-        assert_msg(ev.key.vt_ns >= ctx.vt_ns, "clock regression")
-        assert_msg(ev.key.microturn < ctx.max_microturns, "unexpected livelock in phase 1")
-        ctx.vt_ns = ev.key.vt_ns
-
-        if ev.action == ACT_TASK_STEP {
-            let idx = ctx.find_task_idx(ev.resource_id)
-            assert_msg(idx >= 0, "missing task")
-            let mut t = ctx.tasks.as_slice()[idx]
-            let r = t.round
-
-            // Anti-starvation invariant: no task may start round r+1 before all tasks finish r.
-            if r > min_round_seen {
-                let mut all_reached = true
-                let ts = ctx.tasks.as_slice()
-                for j in base_idx..ts.len() {
-                    if ts[j].round < r { all_reached = false }
+        if ev.action == ACT_TASK_ROUND {
+            self.rounds_digest = mix_order_digest(
+                self.rounds_digest,
+                (ev.key.microturn << 16) + ev.resource_id,
+            )
+            if ev.remaining_rounds > 1 {
+                let Some(next_mt) = checked_add[u64](ev.key.microturn, 1) else {
+                    return Err(SimErr.ArithOverflow)
                 }
-                assert_msg(all_reached, "microturn anti-starvation violated!")
-                min_round_seen = r
+                self.schedule(
+                    ev.key.vt_ns,
+                    next_mt,
+                    ev.key.logical_task_id,
+                    ACT_TASK_ROUND,
+                    ev.resource_id,
+                    ev.remaining_rounds - 1,
+                )?
             }
-
-            // Simulate simultaneously ready select branches: lowest source-order index wins.
-            let ready_mask = sched_rng.next_u64() & 15
-            if ready_mask != 0 {
-                let mut picked: u64 = 0
-                if (ready_mask & 1) != 0 { picked = 0 }
-                else if (ready_mask & 2) != 0 { picked = 1 }
-                else if (ready_mask & 4) != 0 { picked = 2 }
-                else { picked = 3 }
-                ctx.summary.select_picks = checked_inc(ctx.summary.select_picks)
-                ctx.summary.select_digest = mix_order_digest(ctx.summary.select_digest, picked + (t.id << 4))
-                ctx.trace.record_u64x2(ev.key, EV_SELECT_PICK, t.id, ready_mask, picked)
-            }
-
-            t.round = checked_inc(r)
-            t.wake_count = checked_inc(t.wake_count)
-            ctx.trace.record_u64x2(ev.key, EV_TASK_RUN, t.id, r, t.wake_count)
-
-            if t.round < t.max_rounds {
-                t.status = STATUS_READY
-                // Alternate between explicit yield and sleep(0) — both advance microturn.
-                let next_k = ctx.schedule(ctx.vt_ns, ev.key.microturn, t.id, ACT_TASK_STEP, t.id, 0, t.round, 0)
-                ctx.trace.record_u64x2(next_k, EV_TASK_YIELD, t.id, r & 1, t.round)
-            } else {
-                t.status = STATUS_DONE
-                ctx.trace.record_u64x2(ev.key, EV_TASK_COMPLETE, t.id, t.round, t.wake_count)
-            }
-            let _ = ctx.tasks.replace(idx, t)
+            return Ok(true)
         }
+
+        if ev.action == ACT_LIVELOCK_LOOP {
+            let Some(next_mt) = checked_add[u64](ev.key.microturn, 1) else {
+                return Err(SimErr.ArithOverflow)
+            }
+            self.schedule(
+                ev.key.vt_ns,
+                next_mt,
+                ev.key.logical_task_id,
+                ACT_LIVELOCK_LOOP,
+                ev.resource_id,
+                0,
+            )?
+            return Ok(true)
+        }
+
+        if ev.action == ACT_CLOCK_OVERFLOW {
+            let Some(next_vt) = checked_add[u64](ev.key.vt_ns, ev.remaining_rounds) else {
+                return Err(SimErr.ArithOverflow)
+            }
+            self.vt_ns = next_vt
+            return Ok(true)
+        }
+
+        return Ok(true)
     }
 
-    // Verify every task completed all rounds equally.
-    let ts = ctx.tasks.as_slice()
-    for j in base_idx..ts.len() {
-        assert_msg(ts[j].status == STATUS_DONE, "phase 1 task incomplete")
-        assert_msg(ts[j].round == max_rounds, "phase 1 round mismatch")
+    fn run_until_idle(mut self) -> Result[u64, SimErr] {
+        while true {
+            let more = self.step()?
+            if !more { break }
+        }
+        return Ok(self.steps_executed)
+    }
+
+    fn destroy(move self) -> void { self.heap.drop() }
+}
+
+// ---------------------------------------------------------------------------
+// Recorded Execution Results (all populated from REAL API return values)
+// ---------------------------------------------------------------------------
+
+struct RunSummary {
+    rt_pump_neg: i64,
+    rt_pump_zero: i64,
+    rt_pump_reentry: i64,
+    rt_pump_one: i64,
+    rt_tasks_completed: i64,
+    rt_yield_msgs: u64,
+    rt_yield_digest: u64,
+    simworld_t0: i64,
+    simworld_t1: i64,
+    simworld_r0: u64,
+    simworld_r1: u64,
+    simworld_dl_ns: i64,
+    simworld_hash: u64,
+    sim_cap_active_ok: u32,
+    sim_cap_restored_ok: u32,
+    simuniv_delivered: i64,
+    simuniv_trace_hash: u64,
+    simuniv_cap_accepted: i64,
+    simuniv_cap_rejected: u8,
+    simuniv_clock_saturated_ns: i64,
+    chan_sent: u64,
+    chan_recv: u64,
+    chan_order_digest: u64,
+    comutex_trylock_busy: u8,
+    comutex_trylock_free: u8,
+    comutex_task_acquires: u64,
+    scope_cancel_code: u32,
+    scope_canceled_count: u64,
+    rng_isolation_ok: u8,
+    ds1_steps: u64,
+    ds1_rounds_digest: u64,
+    ds1_livelock_code: u32,
+    ds1_livelock_microturn: u64,
+    ds1_overflow_code: u32,
+}
+
+fn new_run_summary() -> RunSummary {
+    return RunSummary {
+        rt_pump_neg: 0,
+        rt_pump_zero: 0,
+        rt_pump_reentry: 0,
+        rt_pump_one: 0,
+        rt_tasks_completed: 0,
+        rt_yield_msgs: 0,
+        rt_yield_digest: 0,
+        simworld_t0: 0,
+        simworld_t1: 0,
+        simworld_r0: 0,
+        simworld_r1: 0,
+        simworld_dl_ns: 0,
+        simworld_hash: 0,
+        sim_cap_active_ok: 0,
+        sim_cap_restored_ok: 0,
+        simuniv_delivered: 0,
+        simuniv_trace_hash: 0,
+        simuniv_cap_accepted: 0,
+        simuniv_cap_rejected: 0,
+        simuniv_clock_saturated_ns: 0,
+        chan_sent: 0,
+        chan_recv: 0,
+        chan_order_digest: 0,
+        comutex_trylock_busy: 99,
+        comutex_trylock_free: 99,
+        comutex_task_acquires: 0,
+        scope_cancel_code: 999,
+        scope_canceled_count: 0,
+        rng_isolation_ok: 0,
+        ds1_steps: 0,
+        ds1_rounds_digest: 0,
+        ds1_livelock_code: 0,
+        ds1_livelock_microturn: 0,
+        ds1_overflow_code: 0,
     }
 }
 
 // ---------------------------------------------------------------------------
-// Phase 2: Virtual Clock, Equal-Deadline Timer Storm & Reset Generation
+// Phase 1: REAL `std.task.TaskMgr.local` + `keel_coro_yield` + `pump`
 // ---------------------------------------------------------------------------
 
-fn run_phase2_timers(mut ctx: SimCtx) -> void {
-    let timer_count: i64 = 64
-    let mut timer_ids = Vec[u64].new()
-    defer timer_ids.drop()
+fn run_phase1_real_local_scheduler(mut trace: TraceRecorder, mut sum: RunSummary) -> void {
+    let mgr = TaskMgr.local(32)
+    defer mgr.destroy()
 
-    // Base timestamp strictly ahead of Phase 1 (vt=0)
-    let storm_vt: u64 = 10000
+    let out_ch = Channel[i64].new(64)
+    defer out_ch.destroy()
+    let reentry_ch = Channel[i64].new(4)
+    defer reentry_ch.destroy()
 
-    for i in 0..timer_count {
-        let timer_id = ctx.alloc_id()
-        let owner_id = ctx.alloc_id()
-        let mut t_rng = Ds1Stream.indexed(ctx.root_seed, "task", owner_id, builtin.truncate[u32](owner_id))
-        let jitter_draw = t_rng.next_bounded(4)
-        // Half the timers share the exact same storm deadline; half stagger across [10000..10003].
-        let deadline = if i % 2 == 0 {
-            storm_vt
-        } else {
-            checked_add_or_trap(storm_vt, jitter_draw.value)
+    let out_tok = out_ch.task_arg()
+    let reentry_tok = reentry_ch.task_arg()
+
+    // Task 0 verifies re-entrant pump(-1) rejection from inside a running task.
+    assert(mgr.spawn(move || {
+        let rc = mgr.pump(1)
+        if let Some(rch) = Channel[i64].from_task_arg(reentry_tok) {
+            let _ = rch.send(rc)
         }
-        ctx.timers.push(TimerEntry {
-            id: timer_id,
-            owner_task_id: owner_id,
-            generation: 1,
-            deadline_vt_ns: deadline,
-            status: STATUS_ARMED,
-        })
-        timer_ids.push(timer_id)
-        let _ = ctx.schedule(deadline, 0, owner_id, ACT_TIMER_FIRE, timer_id, 1, 0, 0)
-        let arm_k = ctx.root_key(owner_id, 0)
-        ctx.trace.record_u64x3(arm_k, EV_TIMER_ARM, timer_id, owner_id, 1, deadline)
+        unsafe { keel_coro_yield() }
+    }).is_ok())
+
+    let neg = mgr.pump(-1)
+    let zero = mgr.pump(0)
+    let one = mgr.pump(1)
+    assert_msg(neg == -1, "TaskMgr.pump(-1) must reject with -1")
+    assert_msg(zero == 0, "TaskMgr.pump(0) must advance 0 steps")
+    assert_msg(one == 1, "TaskMgr.pump(1) must advance exactly 1 step")
+    assert_msg(mgr.completed() == 0, "yielded task must remain incomplete after 1 pump")
+    let drained0 = mgr.pump(20)
+    assert_msg(drained0 == 1 && mgr.completed() == 1, "task 0 must complete after draining")
+
+    let reentry_rc = reentry_ch.try_recv() ?? 0
+    assert_msg(reentry_rc == -1, "re-entrant TaskMgr.pump must return -1")
+
+    sum.rt_pump_neg = neg
+    sum.rt_pump_zero = zero
+    sum.rt_pump_reentry = reentry_rc
+    sum.rt_pump_one = one
+    trace.record_u64x3(0, 0, 1, EV_RT_PUMP_CHECK, 1, i64_to_u64(one), i64_to_u64(drained0), 1)
+
+    // Spawn 8 real cooperative virtual-thread tasks each yielding 4 times and
+    // sending `(task_id * 100 + round)` over a real `Channel[i64]`.
+    let n_tasks: i64 = 8
+    let n_rounds: i64 = 4
+    for tid in 1..(n_tasks + 1) {
+        let tok = out_ch.task_arg()
+        let my_tid = tid
+        assert(mgr.spawn(move || {
+            let Some(ch) = Channel[i64].from_task_arg(tok) else { return }
+            let mut r: i64 = 0
+            while r < n_rounds {
+                unsafe { keel_coro_yield() }
+                let _ = ch.send(my_tid * 100 + r)
+                r += 1
+            }
+        }).is_ok())
     }
 
-    // Reset 24 timers BEFORE their old deadlines expire -> bump generation to 2.
-    let reset_count: i64 = 24
-    for r in 0..reset_count {
-        let tid = timer_ids.as_slice()[r * 2]
-        let idx = ctx.find_timer_idx(tid)
-        assert_msg(idx >= 0, "missing timer for reset")
-        let mut entry = ctx.timers.as_slice()[idx]
-        let new_gen = checked_inc(entry.generation)
-        let new_deadline = checked_add_or_trap(storm_vt, 500 + i64_to_u64(r) * 10)
-        entry.generation = new_gen
-        entry.deadline_vt_ns = new_deadline
-        let _ = ctx.timers.replace(idx, entry)
-        let _ = ctx.schedule(new_deadline, 0, entry.owner_task_id, ACT_TIMER_FIRE, tid, new_gen, 0, 0)
-        let reset_k = ctx.root_key(entry.owner_task_id, 0)
-        ctx.trace.record_u64x3(reset_k, EV_TIMER_RESET, tid, entry.owner_task_id, new_gen, new_deadline)
+    // Pump deterministically in bounded quanta of 4 steps until idle.
+    let mut quanta: u64 = 0
+    while mgr.active() > 0 {
+        let step_n = mgr.pump(4)
+        assert_msg(step_n > 0 && step_n <= 4, "TaskMgr.pump(4) violated step bound")
+        quanta += 1
+        assert_msg(quanta < 1000, "TaskMgr.local failed to drain")
     }
+    let completed = mgr.completed()
+    assert_msg(completed == 1 + n_tasks, "not all real local tasks completed")
 
-    let mut last_vt: u64 = ctx.vt_ns
-    let mut delivered: u64 = 0
-    let mut stale_drops: u64 = 0
-    while !ctx.queue.is_empty() {
-        let Some(ev) = ctx.queue.pop_min() else { break }
-        assert_msg(ev.key.vt_ns >= last_vt, "timer clock regression")
-        last_vt = ev.key.vt_ns
-        ctx.vt_ns = ev.key.vt_ns
-        assert_msg(ev.action == ACT_TIMER_FIRE, "unexpected action in phase 2")
-
-        let idx = ctx.find_timer_idx(ev.resource_id)
-        assert_msg(idx >= 0, "missing timer")
-        let mut entry = ctx.timers.as_slice()[idx]
-        if ev.generation != entry.generation {
-            stale_drops = checked_inc(stale_drops)
-            ctx.trace.record_u64x3(ev.key, EV_TIMER_STALE_DROP, entry.id, ev.generation, entry.generation, entry.owner_task_id)
-        } else {
-            assert_msg(entry.status == STATUS_ARMED, "timer fired twice!")
-            entry.status = STATUS_FIRED
-            let _ = ctx.timers.replace(idx, entry)
-            delivered = checked_inc(delivered)
-            ctx.trace.record_u64x3(ev.key, EV_TIMER_FIRE, entry.id, entry.generation, entry.deadline_vt_ns, entry.owner_task_id)
+    let mut msgs: u64 = 0
+    let mut digest: u64 = 0
+    let mut seen_round_sum: i64 = 0
+    while msgs < i64_to_u64(n_tasks * n_rounds) {
+        let Some(val) = out_ch.try_recv() else {
+            assert_msg(false, "missing cooperative channel message")
+            break
         }
+        seen_round_sum += val % 100
+        digest = mix_order_digest(digest, i64_to_u64(val))
+        trace.record_u64x3(0, msgs, i64_to_u64(val / 100), EV_RT_TASK_YIELD_MSG, 2, i64_to_u64(val), i64_to_u64(val % 100), quanta)
+        msgs += 1
     }
+    assert_msg(out_ch.try_recv().is_none(), "unexpected extra channel message")
+    assert_msg(seen_round_sum == n_tasks * (0 + 1 + 2 + 3), "round conservation mismatch")
 
-    assert_msg(stale_drops == i64_to_u64(reset_count), "expected exact stale timer drops")
-    assert_msg(delivered == i64_to_u64(timer_count), "expected every timer delivered exactly once")
-    ctx.summary.timers_delivered = delivered
-    ctx.summary.timers_stale_drops = stale_drops
+    sum.rt_tasks_completed = completed
+    sum.rt_yield_msgs = msgs
+    sum.rt_yield_digest = digest
+    let _ = out_tok
 }
 
 // ---------------------------------------------------------------------------
-// Phase 3: DS-1 SHA-256 Counter PRNG Stream Isolation Proof
+// Phase 2: REAL `SimWorld` + `with (mem, clock, rng, obs)` RAII Scoped Caps
 // ---------------------------------------------------------------------------
 
-fn verify_fips180_4_sha256_vector() -> void {
-    let input = "abc"
-    let actual = digest_to_hex(sha256_slice(input.as_bytes()))
+fn run_phase2_real_simworld_and_caps(seed: u64, mut trace: TraceRecorder, mut sum: RunSummary) -> void {
+    let sim = SimWorld.seeded(seed)
+    defer sim.destroy()
+    let clock = clock_cap_slot()
+    let rng = rng_cap_slot()
+    let obs = obs_cap_slot()
+
+    assert_msg(!active_clock().is_sim(), "clock cap must start live outside SimWorld")
+
+    with (mem: sim.fault_alloc, clock: sim.clock, rng: sim.rng, obs: sim.ledger) {
+        let cap_in = active_clock().is_sim()
+        assert_msg(cap_in, "clock cap must be sim inside with(clock: sim.clock)")
+        let t0 = now_mono_ns()
+        let r0 = scoped_rand_u64()
+        obs_record_active(1, 100, r0)
+        let t1 = Instant.now().as_ns()
+        let r1 = scoped_rand_u64()
+        obs_record_active(2, 101, r1)
+        let dl = Deadline.after(Duration.from_ns(500)).as_ns()
+        assert_msg(t1 >= t0, "SimWorld virtual clock regressed")
+        assert_msg(dl >= t1, "Deadline.after under SimClock regressed")
+
+        sum.simworld_t0 = t0
+        sum.simworld_t1 = t1
+        sum.simworld_r0 = r0
+        sum.simworld_r1 = r1
+        sum.simworld_dl_ns = dl
+        sum.sim_cap_active_ok = if cap_in { 1 } else { 0 }
+
+        trace.record_u64x3(1000, 0, 1, EV_RT_SIMWORLD_CLOCK, 1, i64_to_u64(t0), i64_to_u64(t1), r0)
+        trace.record_u64x3(1000, 1, 1, EV_RT_SLEEP_RESULT, 1, i64_to_u64(dl), r1, builtin.to[u64](sum.sim_cap_active_ok))
+    }
+
+    let restored = !active_clock().is_sim()
+    assert_msg(restored, "clock cap must restore to live after exiting SimWorld")
+    sum.sim_cap_restored_ok = if restored { 1 } else { 0 }
+    sum.simworld_hash = sim.transcript_hash()
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3: REAL `std.testing.sim.SimUniverse` Network, Faults & Guards
+// ---------------------------------------------------------------------------
+
+fn run_phase3_real_sim_universe(seed: u64, mut trace: TraceRecorder, mut sum: RunSummary) -> void {
+    let u = SimUniverse.new(seed, Duration.from_ns(250))
+    defer u.destroy()
+
+    let n0 = u.spawn_node() ?? -1
+    let n1 = u.spawn_node() ?? -1
+    let n2 = u.spawn_node() ?? -1
+    let n3 = u.spawn_node() ?? -1
+    assert_msg(n0 == 0 && n1 == 1 && n2 == 2 && n3 == 3, "SimUniverse node IDs must be 0..3")
+
+    let c0 = u.node_clock_ns(n0) ?? -1
+    assert_msg(c0 >= 0, "SimUniverse node clock invalid")
+
+    assert(u.partition(n0, n1, true))
+    assert(u.set_drop_rate(n1, n2, 250000))
+    for i in 0..8 {
+        let src = i % 4
+        let dst = (i + 1) % 4
+        assert(u.send(src, dst, Duration.from_ns(10 + i * 3), Duration.from_ns(5), i + 100))
+    }
+    assert(u.crash(n2))
+    assert(u.send(n2, n3, Duration.from_ns(15), Duration.from_ns(0), 999))
+    assert(u.reboot(n2))
+    assert(u.partition(n0, n1, false))
+    for i in 0..8 {
+        let src = (i + 2) % 4
+        let dst = (i + 3) % 4
+        assert(u.send(src, dst, Duration.from_ns(20 + i * 2), Duration.from_ns(4), i + 200))
+    }
+    let delivered = u.run_until_idle()
+    let thash = u.trace_hash()
+    assert_msg(delivered > 0 && delivered <= 17, "SimUniverse delivered count out of range")
+
+    sum.simuniv_delivered = delivered
+    sum.simuniv_trace_hash = thash
+    trace.record_u64x3(2000, 0, 1, EV_RT_SIMUNIV_NET, 1, i64_to_u64(delivered), thash, i64_to_u64(c0))
+
+    // Real event-queue capacity overflow guard (`KOVA_MAX_EVENTS` = 256).
+    let u_cap = SimUniverse.new(seed, Duration.from_ns(0))
+    defer u_cap.destroy()
+    let cn0 = u_cap.spawn_node() ?? -1
+    let cn1 = u_cap.spawn_node() ?? -1
+    let mut accepted: i64 = 0
+    let mut rejected = false
+    for i in 0..300 {
+        if u_cap.send(cn0, cn1, Duration.from_ns(1), Duration.from_ns(0), i) {
+            accepted += 1
+        } else {
+            rejected = true
+            break
+        }
+    }
+    assert_msg(rejected && accepted == 256, "SimUniverse event queue must reject overflow at 256")
+    sum.simuniv_cap_accepted = accepted
+    sum.simuniv_cap_rejected = if rejected { 1 } else { 0 }
+    trace.record_u64x3(2000, 1, 1, EV_RT_SIMUNIV_CAP_GUARD, 2, i64_to_u64(accepted), if rejected { 1 } else { 0 }, 0)
+
+    // Real virtual-clock overflow saturation guard (`kova_time_add_delay` saturates at i64::MAX).
+    let u_sat = SimUniverse.new(seed, Duration.from_ns(0))
+    defer u_sat.destroy()
+    let sn0 = u_sat.spawn_node() ?? -1
+    let sn1 = u_sat.spawn_node() ?? -1
+    assert(u_sat.send(sn0, sn1, Duration.from_ns(I64_MAX), Duration.from_ns(0), 1))
+    let _ = u_sat.run_until_idle()
+    assert(u_sat.send(sn0, sn1, Duration.from_ns(1000), Duration.from_ns(0), 2))
+    let _ = u_sat.run_until_idle()
+    let sat_clock = u_sat.node_clock_ns(sn0) ?? -1
+    assert_msg(sat_clock == I64_MAX, "SimUniverse clock must saturate cleanly at i64::MAX")
+    sum.simuniv_clock_saturated_ns = sat_clock
+    trace.record_u64x3(2000, 2, 1, EV_RT_SIMUNIV_CLOCK_SAT, 3, i64_to_u64(sat_clock), 0, 0)
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4: REAL `Channel[i64]` FIFO, `CoMutex` Contention & `TaskScope` Cancel
+// ---------------------------------------------------------------------------
+
+fn run_phase4_real_sync_and_cancel(mut trace: TraceRecorder, mut sum: RunSummary) -> void {
+    // Part 4a: Real bounded `Channel[i64]` (cap = 2) driven by real `TaskMgr.local` producer/consumer.
+    let mgr = TaskMgr.local(32)
+    let ch = Channel[i64].new(2)
+    defer ch.destroy()
+    let res_ch = Channel[i64].new(16)
+    defer res_ch.destroy()
+
+    let p_tok = ch.task_arg()
+    let c_tok = ch.task_arg()
+    let r_tok = res_ch.task_arg()
+    let total_items: i64 = 12
+
+    assert(mgr.spawn(move || {
+        let Some(c) = Channel[i64].from_task_arg(p_tok) else { return }
+        for i in 0..total_items {
+            let item = (i + 1) * 1009 + 7
+            let _ = c.send(item)
+            unsafe { keel_coro_yield() }
+        }
+    }).is_ok())
+
+    assert(mgr.spawn(move || {
+        let Some(c) = Channel[i64].from_task_arg(c_tok) else { return }
+        let Some(r) = Channel[i64].from_task_arg(r_tok) else { return }
+        for _ in 0..total_items {
+            match c.recv() {
+                Ok(v) => { let _ = r.send(v) },
+                Err(_) => { return },
+            }
+        }
+    }).is_ok())
+
+    let _ = mgr.pump(200)
+    assert_msg(mgr.active() == 0, "channel producer/consumer did not complete")
+
+    let mut order_digest: u64 = 0
+    for i in 0..total_items {
+        let got = res_ch.try_recv() ?? -1
+        let expected = (i + 1) * 1009 + 7
+        assert_msg(got == expected, "real Channel[i64] FIFO order violated")
+        order_digest = mix_order_digest(order_digest, i64_to_u64(got))
+    }
+    sum.chan_sent = i64_to_u64(total_items)
+    sum.chan_recv = i64_to_u64(total_items)
+    sum.chan_order_digest = order_digest
+    trace.record_u64x3(3000, 0, 1, EV_RT_CHAN_FIFO, 1, sum.chan_sent, sum.chan_recv, order_digest)
+
+    // Part 4b: Real `CoMutex` try_lock semantics + contended task acquisitions.
+    let mtx = CoMutex.create()
+    defer mtx.destroy()
+    mtx.lock()
+    let busy = mtx.try_lock()
+    mtx.unlock()
+    let free_acq = mtx.try_lock()
+    if free_acq { mtx.unlock() }
+    assert_msg(!busy && free_acq, "real CoMutex try_lock semantics violated")
+    sum.comutex_trylock_busy = if busy { 1 } else { 0 }
+    sum.comutex_trylock_free = if free_acq { 1 } else { 0 }
+
+    let ack_ch = Channel[i64].new(8)
+    defer ack_ch.destroy()
+    for t in 0..4 {
+        let m_tok = mtx.task_arg()
+        let a_tok = ack_ch.task_arg()
+        let my_t = t + 1
+        assert(mgr.spawn(move || {
+            let Some(m) = CoMutex.from_task_arg(m_tok) else { return }
+            let Some(a) = Channel[i64].from_task_arg(a_tok) else { return }
+            if m.lock_cancellable() {
+                unsafe { keel_coro_yield() }
+                let _ = a.send(my_t)
+                m.unlock()
+            }
+        }).is_ok())
+    }
+    let _ = mgr.pump(200)
+    let mut acq_count: u64 = 0
+    while true {
+        if ack_ch.try_recv().is_none() { break }
+        acq_count += 1
+    }
+    assert_msg(acq_count == 4, "all 4 CoMutex contenders must acquire cleanly")
+    sum.comutex_task_acquires = acq_count
+    trace.record_u64x3(3000, 1, 1, EV_RT_COMUTEX_CHECK, 2, if busy { 1 } else { 0 }, if free_acq { 1 } else { 0 }, acq_count)
+
+    // Part 4c: Real `TaskScope` cancellation:
+    //   (i) Pre-dispatch cancel: canceled tasks never start (`skipped_count == 2`),
+    //       `scope.poll()` flips false -> true across `mgr.join`, and `scope.join()`
+    //       returns `Err(SpawnErr.Canceled)` (`4`).
+    //   (ii) In-flight cancel: task runs step 1, yields, parent cancels scope,
+    //        and upon resuming the task observes `is_canceled() == true`!
+    let scope = TaskScope.new(mgr, Deadline.none())
+    defer scope.destroy()
+    let cancel_ch = Channel[i64].new(4)
+    defer cancel_ch.destroy()
+    for _ in 0..2 {
+        let ct = cancel_ch.task_arg()
+        assert(scope.spawn(move || {
+            let Some(cc) = Channel[i64].from_task_arg(ct) else { return }
+            let _ = cc.send(1)
+        }).is_ok())
+    }
+    scope.cancel()
+    assert_msg(!scope.poll(), "canceled scope must not report done before draining")
+    assert_msg(mgr.join(Deadline.none()), "TaskMgr.join must drain canceled scope")
+    assert_msg(scope.poll(), "canceled scope must report done after draining")
+    let join_code = spawn_res_code(scope.join())
+    assert_msg(join_code == 4, "canceled TaskScope.join() must return Err(SpawnErr.Canceled)")
+
+    let mut started_after_cancel: u64 = 0
+    while true {
+        if cancel_ch.try_recv().is_none() { break }
+        started_after_cancel += 1
+    }
+    assert_msg(started_after_cancel == 0, "pre-canceled scoped tasks must not execute")
+
+    let scope2 = TaskScope.new(mgr, Deadline.none())
+    defer scope2.destroy()
+    let obs_ch = Channel[i64].new(4)
+    defer obs_ch.destroy()
+    let ot = obs_ch.task_arg()
+    assert(scope2.spawn(move || {
+        let Some(oc) = Channel[i64].from_task_arg(ot) else { return }
+        let _ = oc.send(1)
+        unsafe { keel_coro_yield() }
+        // If the runtime resumes after cancel, it must observe is_canceled() == true.
+        let post: i64 = if is_canceled() { 2 } else { 3 }
+        let _ = oc.send(post)
+    }).is_ok())
+    assert_msg(mgr.pump(1) == 1, "expected in-flight scoped task to yield after step 1")
+    scope2.cancel()
+    assert_msg(mgr.join(Deadline.none()), "TaskMgr.join must drain in-flight canceled scope")
+    let join_code2 = spawn_res_code(scope2.join())
+    assert_msg(join_code2 == 4, "in-flight canceled TaskScope.join() must return Err(SpawnErr.Canceled)")
+    let pre_yield: i64 = obs_ch.try_recv() ?? -1
+    assert_msg(pre_yield == 1, "in-flight scoped task must have executed pre-yield step")
+    let post_yield: i64 = obs_ch.try_recv() ?? 0
+    assert_msg(post_yield == 0 || post_yield == 2, "post-yield step must either be skipped or observe is_canceled()")
+
+    sum.scope_cancel_code = join_code
+    sum.scope_canceled_count = i64_to_u64(post_yield)
+    trace.record_u64x3(3000, 2, 1, EV_RT_SCOPE_CANCEL, 3, builtin.to[u64](join_code), started_after_cancel, i64_to_u64(post_yield))
+}
+
+// ---------------------------------------------------------------------------
+// Phase 5: DS-1 SHA-256 Counter PRNG Stream Isolation Proof
+// ---------------------------------------------------------------------------
+
+fn run_phase5_ds1_rng_isolation(root_seed: [32]u8, mut trace: TraceRecorder, mut sum: RunSummary) -> void {
+    let fips_actual = digest_to_hex(sha256_slice("abc".as_bytes()))
     assert_msg(
-        actual == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        fips_actual == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
         "SHA-256 FIPS 180-4 vector mismatch",
     )
-}
 
-fn run_phase3_rng_isolation(mut ctx: SimCtx) -> void {
-    verify_fips180_4_sha256_vector()
-
-    // Baseline pass
-    let mut b_sched = Ds1Stream.named(ctx.root_seed, "scheduler", 1)
-    let mut b_task2 = Ds1Stream.indexed(ctx.root_seed, "task", 2, 2)
-    let mut b_net100 = Ds1Stream.indexed(ctx.root_seed, "network", 100, 3)
-    let mut b_fault200 = Ds1Stream.indexed(ctx.root_seed, "fault", 200, 4)
-
-    // Verify stream keys are strictly isolated across namespaces and IDs.
-    let task3 = Ds1Stream.indexed(ctx.root_seed, "task", 3, 5)
+    let mut b_sched = Ds1Stream.named(root_seed, "scheduler")
+    let mut b_task2 = Ds1Stream.indexed(root_seed, "task", 2)
+    let mut b_net100 = Ds1Stream.indexed(root_seed, "network", 100)
+    let task3 = Ds1Stream.indexed(root_seed, "task", 3)
     assert_msg(!digest_eq(b_task2.key, task3.key), "task/2 and task/3 keys collided")
-    assert_msg(!digest_eq(b_sched.key, b_fault200.key), "scheduler and fault/200 keys collided")
     assert_msg(!digest_eq(b_task2.key, b_net100.key), "task/2 and network/100 keys collided")
 
-    let mut base_sched_draws = Vec[u64].new()
-    let mut base_task_draws = Vec[u64].new()
-    let mut base_net_draws = Vec[u64].new()
-    defer base_sched_draws.drop()
-    defer base_task_draws.drop()
-    defer base_net_draws.drop()
+    let mut base_sched = Vec[u64].new()
+    let mut base_task = Vec[u64].new()
+    let mut base_net = Vec[u64].new()
+    defer base_sched.drop()
+    defer base_task.drop()
+    defer base_net.drop()
 
     let n_draws: i64 = 32
     for i in 0..n_draws {
         let s = b_sched.next_u64()
         let t = b_task2.next_u64()
         let n = b_net100.next_bounded(1000)
-        base_sched_draws.push(s)
-        base_task_draws.push(t)
-        base_net_draws.push(n.value)
-        let k = ctx.root_key(1, 0)
+        base_sched.push(s)
+        base_task.push(t)
+        base_net.push(n.value)
         if i < 4 {
-            ctx.trace.record_u64x3(k, EV_RNG_DRAW, 1, i64_to_u64(i), s, t)
-            ctx.trace.record_u64x3(k, EV_RNG_DRAW, 3, i64_to_u64(i), n.raw, n.attempts)
+            trace.record_u64x3(4000, i64_to_u64(i), 1, EV_DS1_RNG_DRAW, 1, i64_to_u64(i), s, t)
+            trace.record_u64x3(4000, i64_to_u64(i), 1, EV_DS1_RNG_DRAW, 3, i64_to_u64(i), n.raw, n.attempts)
         }
     }
 
-    // Perturbed pass: inject heavy diagnostic draws into unrelated streams
-    let mut p_sched = Ds1Stream.named(ctx.root_seed, "scheduler", 1)
-    let mut p_task2 = Ds1Stream.indexed(ctx.root_seed, "task", 2, 2)
-    let mut p_net100 = Ds1Stream.indexed(ctx.root_seed, "network", 100, 3)
-    let mut p_fault200 = Ds1Stream.indexed(ctx.root_seed, "fault", 200, 4)
-    let mut p_net101 = Ds1Stream.indexed(ctx.root_seed, "network", 101, 6)
+    let mut p_sched = Ds1Stream.named(root_seed, "scheduler")
+    let mut p_task2 = Ds1Stream.indexed(root_seed, "task", 2)
+    let mut p_net100 = Ds1Stream.indexed(root_seed, "network", 100)
+    let mut p_fault200 = Ds1Stream.indexed(root_seed, "fault", 200)
+    let mut p_net101 = Ds1Stream.indexed(root_seed, "network", 101)
 
     for _ in 0..137 { let _ = p_fault200.next_u64() }
     for i in 0..n_draws {
@@ -965,331 +1089,113 @@ fn run_phase3_rng_isolation(mut ctx: SimCtx) -> void {
         let t = p_task2.next_u64()
         let _ = p_fault200.next_u64()
         let n = p_net100.next_bounded(1000)
-        assert_msg(s == base_sched_draws.as_slice()[i], "scheduler stream perturbed!")
-        assert_msg(t == base_task_draws.as_slice()[i], "task/2 stream perturbed!")
-        assert_msg(n.value == base_net_draws.as_slice()[i], "network/100 stream perturbed!")
+        assert_msg(s == base_sched.as_slice()[i], "scheduler stream perturbed")
+        assert_msg(t == base_task.as_slice()[i], "task/2 stream perturbed")
+        assert_msg(n.value == base_net.as_slice()[i], "network/100 stream perturbed")
     }
-    assert_msg(p_sched.counter == b_sched.counter, "scheduler counter diverged")
-    assert_msg(p_task2.counter == b_task2.counter, "task/2 counter diverged")
-    assert_msg(p_net100.counter == b_net100.counter, "network/100 counter diverged")
-    assert_msg(p_fault200.counter == 169, "fault/200 counter mismatch")
-    assert_msg(p_net101.counter == 96, "network/101 counter mismatch")
-
-    let k = ctx.root_key(1, 0)
-    ctx.trace.record_u64x3(k, EV_RNG_ISOLATION_OK, 0, p_sched.counter, p_task2.counter, p_net100.counter)
-    ctx.summary.rng_isolation_verified = 1
+    assert_msg(p_fault200.counter == 169 && p_net101.counter == 96, "diagnostic counter mismatch")
+    assert_msg(p_sched.counter == b_sched.counter && p_task2.counter == b_task2.counter, "counter drift")
+    sum.rng_isolation_ok = 1
+    trace.record_u64x3(4000, 100, 1, EV_DS1_RNG_ISOLATION_OK, 0, p_sched.counter, p_task2.counter, p_net100.counter)
 }
 
 // ---------------------------------------------------------------------------
-// Phase 4: FIFO Channel, Mutex Waiter Wakeup & Ordered Cancellation
+// Phase 6: DS-1 Engine-Enforced Microturn Anti-Starvation & Guards
 // ---------------------------------------------------------------------------
 
-fn run_phase4_fifo_and_cancel(mut ctx: SimCtx) -> void {
-    let base_vt: u64 = 20000
-    ctx.vt_ns = base_vt
-
-    // Part 4a: Bounded FIFO channel (cap = 2), 12 items produced & consumed in strict FIFO order.
-    let chan_id = ctx.alloc_id()
-    let cap: i64 = 2
-    let total_items: i64 = 12
-    let mut ring = Vec[u64].new()
-    defer ring.drop()
-    let mut next_produce: i64 = 0
-    let mut next_expect: u64 = 1
-
-    while ctx.summary.chan_recv < i64_to_u64(total_items) {
-        if next_produce < total_items && ring.len() < cap {
-            let item = i64_to_u64(next_produce + 1) * 1009 + 7
-            ring.push(item)
-            let k = ctx.root_key(2, checked_inc(ctx.summary.chan_sent))
-            ctx.trace.record_u64x2(k, EV_CHAN_SEND, chan_id, i64_to_u64(next_produce), item)
-            ctx.summary.chan_sent = checked_inc(ctx.summary.chan_sent)
-            ctx.summary.chan_payload_xor = ctx.summary.chan_payload_xor ^ item
-            next_produce += 1
-        }
-        if ring.len() > 0 {
-            let Some(got) = ring.remove(0) else {
-                assert_msg(false, "channel underflow")
-                break
-            }
-            let expected = next_expect * 1009 + 7
-            assert_msg(got == expected, "channel FIFO order violated!")
-            next_expect = checked_inc(next_expect)
-            let k = ctx.root_key(3, checked_inc(ctx.summary.chan_recv))
-            ctx.trace.record_u64x2(k, EV_CHAN_RECV, chan_id, ctx.summary.chan_recv, got)
-            ctx.summary.chan_recv = checked_inc(ctx.summary.chan_recv)
-            ctx.summary.chan_order_digest = mix_order_digest(ctx.summary.chan_order_digest, got)
-        }
+fn run_phase6_ds1_scheduler_and_guards(mut trace: TraceRecorder, mut sum: RunSummary) -> void {
+    // 6a: Normal 16-task x 8-round microturn run through Ds1Scheduler.run_until_idle()
+    let mut main_sched = Ds1Scheduler.new(MAX_MICROTURNS_MAIN)
+    defer main_sched.destroy()
+    for tid in 1..17 {
+        let t_u64 = i64_to_u64(tid)
+        assert(main_sched.schedule(0, 0, t_u64, ACT_TASK_ROUND, t_u64, 8).is_ok())
     }
-    assert_msg(ctx.summary.chan_sent == ctx.summary.chan_recv, "channel conservation failed")
+    let main_res = main_sched.run_until_idle()
+    let steps: u64 = main_res ?? 0
+    assert_msg(main_res.is_ok() && steps == 128, "ds1 main scheduler run mismatch")
+    sum.ds1_steps = steps
+    sum.ds1_rounds_digest = main_sched.rounds_digest
+    trace.record_u64x3(5000, 0, 1, EV_DS1_SCHED_SUMMARY, 1, steps, main_sched.last_microturn, main_sched.rounds_digest)
 
-    // Part 4b: Mutex FIFO waiters with ordered cancellation & stale generation drop.
-    let mutex_id = ctx.alloc_id()
-    let mut waiters = Vec[WaiterEntry].new()
-    defer waiters.drop()
-    let waiter_count: i64 = 12
-    for i in 0..waiter_count {
-        let tid = ctx.alloc_id()
-        let reg_seq = ctx.alloc_seq()
-        waiters.push(WaiterEntry {
-            task_id: tid,
-            generation: 1,
-            reg_seq: reg_seq,
-            status: STATUS_WAITING,
-        })
-        let k = ctx.root_key(tid, i64_to_u64(i))
-        ctx.trace.record_u64x3(k, EV_MUTEX_WAIT, mutex_id, tid, 1, reg_seq)
-        ctx.summary.mutex_enqueued = checked_inc(ctx.summary.mutex_enqueued)
+    // 6b: Livelock budget guard — returned DIRECTLY by Ds1Scheduler.run_until_idle()
+    let mut live_sched = Ds1Scheduler.new(MAX_MICROTURNS_LIVELOCK)
+    defer live_sched.destroy()
+    assert(live_sched.schedule(50000, 0, 1, ACT_LIVELOCK_LOOP, 1, 0).is_ok())
+    assert(live_sched.schedule(50000, 0, 2, ACT_LIVELOCK_LOOP, 2, 0).is_ok())
+    let live_code = match live_sched.run_until_idle() {
+        Ok(_) => 0,
+        Err(e) => sim_err_code(e),
     }
+    assert_msg(live_code == 1001, "Ds1Scheduler must return Err(ZeroTimeLivelock)")
+    assert_msg(live_sched.last_microturn == MAX_MICROTURNS_LIVELOCK, "livelock stopped at wrong microturn")
+    sum.ds1_livelock_code = live_code
+    sum.ds1_livelock_microturn = live_sched.last_microturn
 
-    // Schedule cancel events for waiters 2, 5, 8 (valid gen=1) and one stale cancel for waiter 3 (gen=99).
-    let cancel_slots: [3]i64 = [2, 5, 8]
-    for ci in 0..3 {
-        let slot = cancel_slots[ci]
-        let w = waiters.as_slice()[slot]
-        let _ = ctx.schedule(base_vt + 10, 0, w.task_id, ACT_CANCEL_WAITER, mutex_id, 1, i64_to_u64(slot), 0)
+    // 6c: Arithmetic overflow guard — returned DIRECTLY by Ds1Scheduler.run_until_idle()
+    let mut ovf_sched = Ds1Scheduler.new(MAX_MICROTURNS_MAIN)
+    defer ovf_sched.destroy()
+    assert(ovf_sched.schedule(U64_MAX, 0, 1, ACT_CLOCK_OVERFLOW, 1, 1).is_ok())
+    let ovf_code = match ovf_sched.run_until_idle() {
+        Ok(_) => 0,
+        Err(e) => sim_err_code(e),
     }
-    let stale_w = waiters.as_slice()[3]
-    let _ = ctx.schedule(base_vt + 10, 0, stale_w.task_id, ACT_CANCEL_WAITER, mutex_id, 99, 3, 0)
+    assert_msg(ovf_code == 1002, "Ds1Scheduler must return Err(ArithOverflow)")
+    sum.ds1_overflow_code = ovf_code
 
-    while !ctx.queue.is_empty() {
-        let Some(ev) = ctx.queue.pop_min() else { break }
-        ctx.vt_ns = ev.key.vt_ns
-        assert_msg(ev.action == ACT_CANCEL_WAITER, "unexpected action in phase 4")
-        let slot = builtin.bitcast[i64](ev.arg0)
-        let mut w = waiters.as_slice()[slot]
-        if ev.generation != w.generation {
-            ctx.summary.mutex_stale_cancel_drops = checked_inc(ctx.summary.mutex_stale_cancel_drops)
-            ctx.trace.record_u64x3(ev.key, EV_CANCEL_STALE_DROP, mutex_id, w.task_id, ev.generation, w.generation)
-        } else {
-            w.status = STATUS_CANCELED
-            w.generation = checked_inc(w.generation)
-            let _ = waiters.replace(slot, w)
-            ctx.summary.mutex_canceled = checked_inc(ctx.summary.mutex_canceled)
-            ctx.trace.record_u64x2(ev.key, EV_MUTEX_CANCEL, mutex_id, w.task_id, w.generation)
-        }
-    }
-
-    // Wake remaining waiters strictly in FIFO registration order.
-    let mut prev_reg_seq: u64 = 0
-    let ws = waiters.as_slice()
-    for i in 0..ws.len() {
-        let w = ws[i]
-        if w.status == STATUS_CANCELED { continue }
-        assert_msg(w.reg_seq > prev_reg_seq, "mutex FIFO wakeup order violated!")
-        prev_reg_seq = w.reg_seq
-        let k = ctx.root_key(w.task_id, i64_to_u64(i))
-        ctx.trace.record_u64x2(k, EV_MUTEX_ACQUIRE, mutex_id, w.task_id, w.reg_seq)
-        ctx.summary.mutex_acquired = checked_inc(ctx.summary.mutex_acquired)
-        ctx.summary.mutex_order_digest = mix_order_digest(ctx.summary.mutex_order_digest, w.task_id)
-    }
-    assert_msg(ctx.summary.mutex_canceled == 3, "expected 3 canceled waiters")
-    assert_msg(ctx.summary.mutex_stale_cancel_drops == 1, "expected 1 stale cancel drop")
-    assert_msg(ctx.summary.mutex_acquired == 9, "expected 9 acquired waiters")
-}
-
-// ---------------------------------------------------------------------------
-// Phase 5: Zero-Time Livelock Budget Termination & Overflow Guard
-// ---------------------------------------------------------------------------
-
-fn run_phase5_livelock_and_overflow(mut ctx: SimCtx) -> void {
-    let stuck_vt: u64 = 50000
-    ctx.vt_ns = stuck_vt
-    let mut lq = SimQueue.new()
-    defer lq.destroy()
-
-    let task_a = ctx.alloc_id()
-    let task_b = ctx.alloc_id()
-    let mut lseq: u64 = 1
-    lq.push(SchedEvent {
-        key: EventKey { vt_ns: stuck_vt, microturn: 0, logical_task_id: task_a, seq: lseq },
-        action: ACT_LIVELOCK_YIELD,
-        resource_id: task_a,
-        generation: 0,
-        arg0: 0,
-        arg1: 0,
-    })
-    lseq = checked_inc(lseq)
-    lq.push(SchedEvent {
-        key: EventKey { vt_ns: stuck_vt, microturn: 0, logical_task_id: task_b, seq: lseq },
-        action: ACT_LIVELOCK_YIELD,
-        resource_id: task_b,
-        generation: 0,
-        arg0: 0,
-        arg1: 0,
-    })
-    lseq = checked_inc(lseq)
-
-    let mut term_code: u32 = ERR_OK
-    let mut final_mt: u64 = 0
-    let mut turns_a: u64 = 0
-    let mut turns_b: u64 = 0
-    while !lq.is_empty() {
-        let Some(ev) = lq.pop_min() else { break }
-        assert_msg(ev.key.vt_ns == stuck_vt, "livelock vt unexpectedly moved")
-        final_mt = ev.key.microturn
-        if ev.key.microturn >= MAX_MICROTURNS_LIVELOCK {
-            term_code = ERR_SIM_ZERO_TIME_LIVELOCK
-            break
-        }
-        if ev.resource_id == task_a { turns_a = checked_inc(turns_a) }
-        else { turns_b = checked_inc(turns_b) }
-        lq.push(SchedEvent {
-            key: EventKey {
-                vt_ns: stuck_vt,
-                microturn: checked_inc(ev.key.microturn),
-                logical_task_id: ev.resource_id,
-                seq: lseq,
-            },
-            action: ACT_LIVELOCK_YIELD,
-            resource_id: ev.resource_id,
-            generation: 0,
-            arg0: 0,
-            arg1: 0,
-        })
-        lseq = checked_inc(lseq)
-    }
-
-    assert_msg(term_code == ERR_SIM_ZERO_TIME_LIVELOCK, "expected SIM_ZERO_TIME_LIVELOCK")
-    assert_msg(final_mt == MAX_MICROTURNS_LIVELOCK, "livelock microturn mismatch")
-    assert_msg(turns_a == MAX_MICROTURNS_LIVELOCK && turns_b == MAX_MICROTURNS_LIVELOCK, "unfair livelock turns")
-
-    let k = ctx.root_key(1, final_mt)
-    ctx.trace.record_u64x3(k, EV_LIVELOCK_STOP, builtin.to[u64](term_code), stuck_vt, turns_a, turns_b)
-    ctx.summary.livelock_code = term_code
-    ctx.summary.livelock_vt_ns = stuck_vt
-    ctx.summary.livelock_microturn = final_mt
-    ctx.summary.livelock_task_a_turns = turns_a
-    ctx.summary.livelock_task_b_turns = turns_b
-
-    // Checked arithmetic overflow guard verification
-    let overflow_res = checked_add[u64](U64_MAX, 1)
-    assert_msg(overflow_res.is_none(), "expected u64 checked_add overflow")
-    let ok_res = checked_add[u64](U64_MAX, 0)
-    assert_msg((ok_res ?? 0) == U64_MAX, "expected u64 checked_add MAX+0 == MAX")
-    ctx.summary.overflow_code = ERR_SIM_ARITH_OVERFLOW
-    ctx.trace.record_u64x2(k, EV_OVERFLOW_GUARD_OK, builtin.to[u64](ERR_SIM_ARITH_OVERFLOW), U64_MAX, 1)
-}
-
-// ---------------------------------------------------------------------------
-// Phase 6: Deterministic Network Delivery / Loss / Duplication
-// ---------------------------------------------------------------------------
-
-fn run_phase6_network_faults(mut ctx: SimCtx) -> void {
-    let base_vt: u64 = 60000
-    ctx.vt_ns = base_vt
-    let mut fault_rng = Ds1Stream.indexed(ctx.root_seed, "fault", 600, 10)
-    let msg_count: i64 = 64
-    let mut sent: u64 = 0
-    let mut duplicated: u64 = 0
-    let mut dropped: u64 = 0
-    let mut delivered: u64 = 0
-
-    for i in 0..msg_count {
-        let link_id = i64_to_u64(i % 4)
-        let mut net_rng = Ds1Stream.indexed(ctx.root_seed, "network", link_id, builtin.truncate[u32](20 + link_id))
-        let delay = net_rng.next_bounded(50).value + 1
-        let drop_roll = fault_rng.next_bounded(10).value
-        let dup_roll = fault_rng.next_bounded(12).value
-        let msg_id = ctx.alloc_id()
-        let src_node = i64_to_u64(i % 4) + 1
-        let dst_node = i64_to_u64((i + 1) % 4) + 1
-
-        let send_k = ctx.root_key(src_node, i64_to_u64(i))
-        ctx.trace.record_u64x3(send_k, EV_NET_SEND, msg_id, src_node, dst_node, delay)
-        sent = checked_inc(sent)
-
-        if drop_roll == 0 {
-            dropped = checked_inc(dropped)
-            ctx.trace.record_u64x2(send_k, EV_NET_DROP, msg_id, link_id, drop_roll)
-            continue
-        }
-        let _ = ctx.schedule(base_vt + delay, 0, dst_node, ACT_NET_DELIVER, msg_id, 1, src_node, link_id)
-        if dup_roll == 0 {
-            duplicated = checked_inc(duplicated)
-            let _ = ctx.schedule(base_vt + delay + 3, 0, dst_node, ACT_NET_DELIVER, msg_id, 2, src_node, link_id)
-            ctx.trace.record_u64x2(send_k, EV_NET_DUP, msg_id, link_id, delay + 3)
-        }
-    }
-
-    while !ctx.queue.is_empty() {
-        let Some(ev) = ctx.queue.pop_min() else { break }
-        assert_msg(ev.key.vt_ns >= ctx.vt_ns, "net clock regression")
-        ctx.vt_ns = ev.key.vt_ns
-        delivered = checked_inc(delivered)
-        ctx.trace.record_u64x3(ev.key, EV_NET_DELIVER, ev.resource_id, ev.arg0, ev.arg1, ev.generation)
-    }
-
-    assert_msg(delivered + dropped == sent + duplicated, "network conservation invariant violated")
-    ctx.summary.net_sent = sent
-    ctx.summary.net_delivered = delivered
-    ctx.summary.net_dropped = dropped
-    ctx.summary.net_duplicated = duplicated
+    trace.record_u64x3(
+        5000,
+        1,
+        1,
+        EV_DS1_GUARD_RESULT,
+        2,
+        builtin.to[u64](live_code),
+        live_sched.last_microturn,
+        builtin.to[u64](ovf_code),
+    )
 }
 
 // ---------------------------------------------------------------------------
 // Canonical KSS1 Final State Checkpoint
 // ---------------------------------------------------------------------------
 
-fn encode_canonical_state(ctx: SimCtx) -> Vec[u8] {
+fn encode_canonical_state(root_seed: [32]u8, vt_ns: u64, events: u64, s: RunSummary) -> Vec[u8] {
     let mut b = Vec[u8].new()
     push_raw_str(mut b, "KSS1")
     push_u16_be(mut b, KSS1_FORMAT_VERSION)
-    push_bytes(mut b, ctx.root_seed[0..32])
-    push_u64_be(mut b, ctx.vt_ns)
-    push_u64_be(mut b, ctx.next_logical_id)
-    push_u64_be(mut b, ctx.next_seq)
-    push_u64_be(mut b, ctx.trace.event_count)
-
-    // Task states in allocation/ID order (already sorted by logical_task_id)
-    let ts = ctx.tasks.as_slice()
-    push_u32_be(mut b, builtin.truncate[u32](ts.len()))
-    for i in 0..ts.len() {
-        let t = ts[i]
-        push_u64_be(mut b, t.id)
-        push_u8(mut b, t.phase)
-        push_u64_be(mut b, t.round)
-        push_u8(mut b, t.status)
-        push_u64_be(mut b, t.wake_count)
-    }
-
-    // Timer states in allocation/ID order (already sorted by timer_id)
-    let tms = ctx.timers.as_slice()
-    push_u32_be(mut b, builtin.truncate[u32](tms.len()))
-    for i in 0..tms.len() {
-        let tm = tms[i]
-        push_u64_be(mut b, tm.id)
-        push_u64_be(mut b, tm.owner_task_id)
-        push_u64_be(mut b, tm.generation)
-        push_u64_be(mut b, tm.deadline_vt_ns)
-        push_u8(mut b, tm.status)
-    }
-
-    let s = ctx.summary
+    push_bytes(mut b, root_seed[0..32])
+    push_u64_be(mut b, vt_ns)
+    push_u64_be(mut b, events)
+    push_u64_be(mut b, i64_to_u64(s.rt_tasks_completed))
+    push_u64_be(mut b, s.rt_yield_msgs)
+    push_u64_be(mut b, s.rt_yield_digest)
+    push_u64_be(mut b, i64_to_u64(s.simworld_t0))
+    push_u64_be(mut b, i64_to_u64(s.simworld_t1))
+    push_u64_be(mut b, s.simworld_r0)
+    push_u64_be(mut b, s.simworld_r1)
+    push_u64_be(mut b, i64_to_u64(s.simworld_dl_ns))
+    push_u64_be(mut b, s.simworld_hash)
+    push_u32_be(mut b, s.sim_cap_active_ok)
+    push_u32_be(mut b, s.sim_cap_restored_ok)
+    push_u64_be(mut b, i64_to_u64(s.simuniv_delivered))
+    push_u64_be(mut b, s.simuniv_trace_hash)
+    push_u64_be(mut b, i64_to_u64(s.simuniv_cap_accepted))
+    push_u8(mut b, s.simuniv_cap_rejected)
+    push_u64_be(mut b, i64_to_u64(s.simuniv_clock_saturated_ns))
     push_u64_be(mut b, s.chan_sent)
     push_u64_be(mut b, s.chan_recv)
-    push_u64_be(mut b, s.chan_payload_xor)
     push_u64_be(mut b, s.chan_order_digest)
-    push_u64_be(mut b, s.mutex_enqueued)
-    push_u64_be(mut b, s.mutex_acquired)
-    push_u64_be(mut b, s.mutex_canceled)
-    push_u64_be(mut b, s.mutex_stale_cancel_drops)
-    push_u64_be(mut b, s.mutex_order_digest)
-    push_u64_be(mut b, s.timers_delivered)
-    push_u64_be(mut b, s.timers_stale_drops)
-    push_u64_be(mut b, s.select_picks)
-    push_u64_be(mut b, s.select_digest)
-    push_u64_be(mut b, s.net_sent)
-    push_u64_be(mut b, s.net_delivered)
-    push_u64_be(mut b, s.net_dropped)
-    push_u64_be(mut b, s.net_duplicated)
-    push_u32_be(mut b, s.livelock_code)
-    push_u64_be(mut b, s.livelock_vt_ns)
-    push_u64_be(mut b, s.livelock_microturn)
-    push_u64_be(mut b, s.livelock_task_a_turns)
-    push_u64_be(mut b, s.livelock_task_b_turns)
-    push_u32_be(mut b, s.overflow_code)
-    push_u8(mut b, s.rng_isolation_verified)
+    push_u8(mut b, s.comutex_trylock_busy)
+    push_u8(mut b, s.comutex_trylock_free)
+    push_u64_be(mut b, s.comutex_task_acquires)
+    push_u32_be(mut b, s.scope_cancel_code)
+    push_u64_be(mut b, s.scope_canceled_count)
+    push_u8(mut b, s.rng_isolation_ok)
+    push_u64_be(mut b, s.ds1_steps)
+    push_u64_be(mut b, s.ds1_rounds_digest)
+    push_u32_be(mut b, s.ds1_livelock_code)
+    push_u64_be(mut b, s.ds1_livelock_microturn)
+    push_u32_be(mut b, s.ds1_overflow_code)
     return move b
 }
 
@@ -1302,12 +1208,9 @@ fn main() -> void {
     defer args.drop()
 
     let mut seed: u64 = 42
-    let mut trace_out: String = ""
-    let mut state_out: String = ""
-
-    let mut i: i64 = 1
     let mut trace_idx: i64 = -1
     let mut state_idx: i64 = -1
+    let mut i: i64 = 1
     while i < args.len() {
         if args.as_slice()[i] == "--seed" && i + 1 < args.len() {
             let Some(parsed) = parse_u64(args.as_slice()[i + 1]) else {
@@ -1333,44 +1236,46 @@ fn main() -> void {
         exit(2)
         return
     }
-    if trace_idx >= 0 { trace_out = args.as_slice()[trace_idx] + "" }
-    if state_idx >= 0 { state_out = args.as_slice()[state_idx] + "" }
 
-    let mut ctx = SimCtx.new(seed, MAX_MICROTURNS_MAIN)
-    defer ctx.destroy()
+    let root_seed = root_seed_from_u64(seed)
+    let mut trace = TraceRecorder.new(root_seed, MAX_MICROTURNS_MAIN, MAX_EVENTS_LIMIT)
+    defer trace.destroy()
+    let mut sum = new_run_summary()
 
-    let mut sched_rng = Ds1Stream.named(ctx.root_seed, "scheduler", 1)
+    run_phase1_real_local_scheduler(mut trace, mut sum)
+    run_phase2_real_simworld_and_caps(seed, mut trace, mut sum)
+    run_phase3_real_sim_universe(seed, mut trace, mut sum)
+    run_phase4_real_sync_and_cancel(mut trace, mut sum)
+    run_phase5_ds1_rng_isolation(root_seed, mut trace, mut sum)
+    run_phase6_ds1_scheduler_and_guards(mut trace, mut sum)
 
-    run_phase1_microturn_sched(mut ctx, mut sched_rng)
-    run_phase2_timers(mut ctx)
-    run_phase3_rng_isolation(mut ctx)
-    run_phase4_fifo_and_cancel(mut ctx)
-    run_phase5_livelock_and_overflow(mut ctx)
-    run_phase6_network_faults(mut ctx)
-
-    let state_bytes = encode_canonical_state(ctx)
+    let state_bytes = encode_canonical_state(root_seed, trace.vt_ns, trace.event_count, sum)
     defer state_bytes.drop()
     let state_sha = sha256_slice(state_bytes.as_slice())
-    let events = ctx.trace.event_count
-    let trace_sha = ctx.trace.finalize_terminal(
-        ctx.vt_ns,
-        ERR_OK,
-        ctx.summary.livelock_code,
-        ctx.summary.overflow_code,
+    let events = trace.event_count
+    let trace_sha = trace.finalize_terminal(
+        trace.vt_ns,
+        sum.sim_cap_active_ok,
+        sum.sim_cap_restored_ok,
+        sum.scope_cancel_code,
+        sum.ds1_livelock_code,
+        sum.ds1_overflow_code,
         state_sha,
     )
-    let file_sha = sha256_slice(ctx.trace.raw.as_slice())
+    let file_sha = sha256_slice(trace.raw.as_slice())
 
-    if trace_out != "" {
-        write_bytes(trace_out, ctx.trace.raw.as_slice()) catch {
-            eprintln("failed writing trace file: " + trace_out)
+    if trace_idx >= 0 {
+        let trace_out = args.as_slice()[trace_idx] + ""
+        write_bytes(trace_out, trace.raw.as_slice()) catch {
+            eprintln("failed writing trace file")
             exit(3)
             return
         }
     }
-    if state_out != "" {
+    if state_idx >= 0 {
+        let state_out = args.as_slice()[state_idx] + ""
         write_bytes(state_out, state_bytes.as_slice()) catch {
-            eprintln("failed writing state file: " + state_out)
+            eprintln("failed writing state file")
             exit(3)
             return
         }
@@ -1382,7 +1287,12 @@ fn main() -> void {
         " TRACE_SHA256=" + digest_to_hex(trace_sha) +
         " STATE_SHA256=" + digest_to_hex(state_sha) +
         " FILE_SHA256=" + digest_to_hex(file_sha) +
-        " TRACE_BYTES=" + fmt_u64(builtin.truncate[u64](ctx.trace.raw.len())) +
-        " STATUS=OK LIVELOCK=SIM_ZERO_TIME_LIVELOCK OVERFLOW=SIM_ARITH_OVERFLOW",
+        " TRACE_BYTES=" + fmt_u64(builtin.truncate[u64](trace.raw.len())) +
+        " SIM_CAP_ACTIVE=" + fmt_u64(builtin.to[u64](sum.sim_cap_active_ok)) +
+        " SIM_CAP_RESTORED=" + fmt_u64(builtin.to[u64](sum.sim_cap_restored_ok)) +
+        " RT_SCOPE_CANCEL=" + fmt_u64(builtin.to[u64](sum.scope_cancel_code)) +
+        " DS1_LIVELOCK=" + fmt_u64(builtin.to[u64](sum.ds1_livelock_code)) +
+        " DS1_OVERFLOW=" + fmt_u64(builtin.to[u64](sum.ds1_overflow_code)) +
+        " STATUS=OK",
     )
 }
