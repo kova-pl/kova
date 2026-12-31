@@ -15,6 +15,71 @@ static void fire(kova_tw_entry_t* e, void* arg) {
 }
 static void reclaim(kova_tw_entry_t* e, void* arg) { ++reclaims; }
 
+static uint64_t now;
+static uint64_t virtual_clock(void) { return now; }
+static atomic_bool go;
+static ws_worker_t owner;
+static kova_precise_ticket_t ticket;
+static void remote_cancel(void* unused) {
+    while (!atomic_load(&go)) keel_wait_spin_yield();
+    assert(kova_precise_cancel(&owner, ticket));
+}
+
+static void promotion(void) {
+    kova_timer_wheel_t wheel;
+    kova_tw_entry_t entry = {.on_fire = fire, .on_reclaim = reclaim};
+    assert(kova_timer_wheel_init(&wheel, 0));
+    owner.timer_wheel = &wheel;
+    assert(kova_precise_init(&owner, 1));
+#ifdef KOVA_RT_TEST_HOOKS
+    kova_precise_set_clock(&owner, virtual_clock);
+#else
+    now = keel_monotonic_now_ns();
+#endif
+    uint64_t d = now + 5750000;
+    uint64_t key = (d - 2000000) / 1000000 * 1000000;
+    assert(!kova_precise_arm(&owner, &entry, d, now, false, &ticket));
+    assert(kova_timer_wheel_next_deadline(&wheel) == key);
+    assert(kova_precise_arm(&owner, &entry, d, now, false, &ticket) == KEEL_IO_LIMIT_EXCEEDED);
+    now = key;
+    kova_timer_wheel_tick(&wheel, now);
+    assert(owner.precise.promoted == 1 && atomic_load(&owner.precise.next_ns) == d);
+    assert(!kova_precise_service(&owner, d - 1));
+    assert(fires == 77 && reclaims == 97);
+    assert(!kova_precise_service(&owner, d));
+    assert(fires == 78 && reclaims == 98);
+
+    now = d;
+    d += 500000000;
+    assert(!kova_precise_arm(&owner, &entry, d, now, false, &ticket));
+    assert(wheel.overflow_count == 1 && kova_precise_cancel(&owner, ticket));
+    while (kova_precise_service(&owner, now)) {}
+    assert(!wheel.overflow_count && reclaims == 99);
+    assert(!kova_precise_arm(&owner, &entry, d, now, false, &ticket));
+    now = d + 1;
+    kova_timer_wheel_tick(&wheel, now);
+#ifdef KOVA_RT_TEST_HOOKS
+    assert(owner.precise.late_promotions == 1);
+#else
+    while (kova_precise_service(&owner, now)) {}
+#endif
+    assert(fires == 79 && reclaims == 100);
+    for (unsigned i = 0; i < 32; ++i) {
+        atomic_store(&go, false);
+        assert(!kova_precise_arm(&owner, &entry, now + 6000000, now, false, &ticket));
+        keel_os_thread_t thread;
+        assert(keel_os_thread_start(&thread, remote_cancel, NULL));
+        now += 4000000;
+        atomic_store(&go, true);
+        kova_timer_wheel_tick(&wheel, now);
+        keel_os_thread_join(thread);
+        while (kova_precise_service(&owner, now)) {}
+        assert(!wheel.count && fires == 79 && reclaims == 101+i);
+    }
+    assert(kova_precise_destroy(&owner));
+    kova_timer_wheel_destroy(&wheel);
+}
+
 int main(void) {
     assert(kova_precise_delay(8, 7, false) == 0);
     assert(kova_precise_delay(8, UINT64_MAX, false) == UINT64_MAX);
@@ -56,5 +121,6 @@ int main(void) {
     while (kova_precise_service(&w, 40)) {}
     assert(fires == 77 && reclaims == 97);
     assert(kova_precise_destroy(&w));
+    promotion();
     puts("precise order, quota, cancellation, reuse and remote admission passed");
 }

@@ -1,4 +1,6 @@
 #include "rt_sched_precise.h"
+#include "rt_sched_mail.h"
+#include <stdlib.h>
 
 uint64_t kova_precise_delay(uint64_t now, uint64_t next, bool more_due) {
     if (more_due) return 0;
@@ -6,14 +8,14 @@ uint64_t kova_precise_delay(uint64_t now, uint64_t next, bool more_due) {
     return next <= now ? 0 : next - now;
 }
 
-#include "rt_sched_mail.h"
-#include <stdlib.h>
-
+enum { PROMOTION_RELEASED = 1 };
 enum { FREE_SLOT, REMOTE_PENDING, FAR_WHEEL, FAR_RADIX, PRECISE, FIRING, CANCELED, RETIRED };
 
 typedef struct timer_slot {
     kova_tw_entry_t link;
     kova_tw_entry_t* target;
+    ws_worker_t* owner;
+    uint64_t promotion_generation;
     kova_precise_meta_t meta;
     struct timer_slot* next;
 } timer_slot_t;
@@ -25,6 +27,7 @@ typedef struct {
     keel_os_mutex_t gate;
     timer_slot_t *slots, *free, *head, *tail;
     uint32_t reserved;
+    uint64_t (*clock)(void);
     kova_precise_item_t items[];
 } timer_pool_t;
 
@@ -62,8 +65,7 @@ static void sift(kova_precise_queue_t* q, uint32_t i, kova_precise_item_t item) 
     place(q, i, item);
 }
 
-static void insert(kova_precise_queue_t* q, timer_slot_t* slot, uint64_t now) {
-    (void)now;
+static void insert_near(kova_precise_queue_t* q, timer_slot_t* slot) {
     slot->meta.location = PRECISE;
     uint32_t index = q->count++;
     sift(q, index, (kova_precise_item_t){slot->meta.raw_deadline_ns,
@@ -89,6 +91,98 @@ static void enqueue(timer_pool_t* p, timer_slot_t* s) {
     p->tail = s;
 }
 
+/* A separate wheel registration keeps the raw deadline and terminal
+ * CAS on the target intact. Wheel dispatch owns only the promotion. */
+static void promotion_reclaim(kova_tw_entry_t*, void*);
+
+static void insert(ws_worker_t* w, timer_slot_t* s, uint64_t now) {
+    uint64_t d = s->meta.raw_deadline_ns;
+    uint64_t key = d > KOVA_PRECISE_HORIZON_NS ? d - KOVA_PRECISE_HORIZON_NS : 0;
+    key -= key % KOVA_TW_TICK_NS;
+    if (key <= now || !w->timer_wheel || !w->timer_wheel->initialized) {
+        insert_near(&w->precise, s);
+        return;
+    }
+    s->owner = w;
+    s->promotion_generation = s->meta.timer_generation;
+    s->link = (kova_tw_entry_t){.on_reclaim = promotion_reclaim, .arg = s};
+    kova_timer_wheel_insert_owner(w->timer_wheel, &s->link, key, now);
+    s->meta.location = s->link.in_overflow ? FAR_RADIX : FAR_WHEEL;
+}
+
+static bool promote(ws_worker_t* w, kova_tw_entry_t* link) {
+    if (link->on_reclaim != promotion_reclaim) return false;
+    timer_slot_t* s = link->arg;
+    kova_precise_queue_t* q = &w->precise;
+    timer_pool_t* p = pool_of(q);
+    uint64_t now = p->clock();
+    bool late = false;
+    keel_os_mutex_lock(&p->gate);
+    s->meta.flags |= PROMOTION_RELEASED;
+    if (s->promotion_generation == s->meta.timer_generation &&
+        atomic_load(&s->target->state) == KOVA_TW_STATE_ARMED) {
+        insert_near(q, s);
+        ++q->promoted;
+        late = now >= s->meta.raw_deadline_ns;
+        if (late) ++q->late_promotions;
+        publish_min(q);
+    }
+    // A canceled target already has an owner removal request.
+    keel_os_mutex_unlock(&p->gate);
+    if (late) (void)kova_precise_service(w, now);
+    return true;
+}
+
+static void promotion_reclaim(kova_tw_entry_t* link, void* arg) {
+    timer_slot_t* s = arg;
+    ws_worker_t* w = s->owner;
+    if (atomic_load(&link->state) == KOVA_TW_STATE_FIRED) {
+        // Standalone wheel without physical worker TLS.
+        (void)promote(w, link);
+    } else {
+        // Shutdown drain owns the detached link.
+        timer_pool_t* p = pool_of(&w->precise);
+        s->meta.flags |= PROMOTION_RELEASED;
+        kova_precise_cancel(w, (kova_precise_ticket_t){(uint32_t)(s - p->slots),
+                                                      s->promotion_generation});
+        (void)kova_precise_service(w, p->clock());
+    }
+}
+
+/* Owner-only counterpart of tw_slot_push. Invalidate the lazy wheel
+ * minimum and request a refresh on the next tick. Never raise its hint
+ * across a concurrent legacy remote insertion. */
+static void unlink_far(kova_timer_wheel_t* tw, kova_tw_entry_t* e) {
+    if (e->in_overflow) {
+        if (kova_timer_remove(&tw->overflow, &e->overflow_node)) --tw->overflow_count;
+        e->in_overflow = 0;
+    } else if (e->in_wheel) {
+        unsigned i = e->slot, word = i / 64;
+        uint64_t bit = UINT64_C(1) << (i % 64);
+        kova_tw_slot_t* slot = &tw->slots[i];
+        if (e->prev) e->prev->next = e->next;
+        else slot->head = e->next;
+        if (e->next) e->next->prev = e->prev;
+        else slot->tail = e->prev;
+        e->in_wheel = 0;
+        --tw->count;
+        if (slot->head) tw->slot_dirty[word] |= bit;
+        else {
+            slot->min_ns = UINT64_MAX;
+            tw->occupied[word] &= ~bit;
+            tw->slot_dirty[word] &= ~bit;
+        }
+        tw->wheel_min_dirty = true;
+    } else return; // Already detached by wheel dispatch or shutdown.
+    atomic_store(&tw->next_deadline_ns, 0);
+}
+
+#ifdef KOVA_RT_TEST_HOOKS
+void kova_precise_set_clock(ws_worker_t* w, uint64_t (*clock)(void)) {
+    pool_of(&w->precise)->clock = clock;
+}
+#endif
+
 static void dispatch_due(ws_worker_t* w, uint64_t now) {
     if (atomic_load_explicit(&w->precise.next_ns, memory_order_acquire) <= now)
         (void)kova_precise_service(w, now);
@@ -109,9 +203,10 @@ bool kova_precise_init(ws_worker_t* w, uint32_t capacity) {
         p->slots[i].next = p->free;
         p->free = &p->slots[i];
     }
+    p->clock = keel_monotonic_now_ns;
     w->precise = (kova_precise_queue_t){.items=p->items, .capacity=capacity};
     atomic_init(&w->precise.next_ns, UINT64_MAX);
-    if (w->mail) kova_worker_timer_hooks(w)->dispatch_due = dispatch_due;
+    if (w->mail) *kova_worker_timer_hooks(w) = (kova_timer_hooks_t){promote, dispatch_due};
     return true;
 }
 
@@ -149,7 +244,7 @@ keel_io_err_t kova_precise_arm(ws_worker_t* w, kova_tw_entry_t* e, uint64_t dead
     e->deadline_ns = deadline;
     atomic_store_explicit(&e->state, KOVA_TW_STATE_ARMED, memory_order_release);
     if (remote) enqueue(p, s);
-    else insert(q, s, now);
+    else insert(w, s, now);
     publish_min(q);
     keel_os_mutex_unlock(&p->gate);
     if (remote && w->sched) kova_sched_idle_publish(w->sched, w, false);
@@ -183,10 +278,15 @@ bool kova_precise_service(ws_worker_t* w, uint64_t now) {
         if (n && keel_monotonic_now_ns() - start >= 10000) break;
         timer_slot_t* s = p->head;
         if (s) {
+            // A different callback can reenter service while the wheel
+            // still owns this proxy in a detached batch.
+            if ((s->meta.location == FAR_WHEEL || s->meta.location == FAR_RADIX) &&
+                !s->link.in_wheel && !s->link.in_overflow &&
+                !(s->meta.flags & PROMOTION_RELEASED)) break;
             p->head = s->next;
             if (!p->head) p->tail = NULL;
             if (atomic_load(&s->target->state) == KOVA_TW_STATE_ARMED) {
-                insert(q, s, now);
+                insert(w, s, now);
                 continue;
             }
         } else {
@@ -194,6 +294,8 @@ bool kova_precise_service(ws_worker_t* w, uint64_t now) {
             s = slot_of(q->items[0]);
         }
         if (s->meta.location == PRECISE) remove_slot(q, s);
+        else if (s->meta.location == FAR_WHEEL || s->meta.location == FAR_RADIX)
+            unlink_far(w->timer_wheel, &s->link);
         uint32_t armed = KOVA_TW_STATE_ARMED;
         s->meta.location = atomic_compare_exchange_strong(&s->target->state, &armed,
                                   KOVA_TW_STATE_FIRED) ? FIRING : CANCELED;
