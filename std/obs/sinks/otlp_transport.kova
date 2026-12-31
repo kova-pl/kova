@@ -5,8 +5,8 @@ import std.net.{TcpStream}
 import std.bytes.{Bytes}
 import std.bytes.bytesize.{ByteSize}
 import std.fmt.{fmt_i64}
-import std.task.{TaskMgr, timeout}
-import std.time.{Duration}
+import std.task.{TaskMgr, timeout_until}
+import std.time.{Deadline}
 import std.json.{JsonCursor, JsonDecodeErr}
 import std.text.{byte_len, byte_at, byte_slice, starts_with, find_byte_offset, to_lower, trim_ascii}
 import std.task.{monotonic_now_ns}
@@ -55,6 +55,7 @@ pub struct Delivery {
     due: u64,
     expires: u64,
     busy: bool,
+    cancelled: bool,
     config: OtlpTransportConfig,
 }
 
@@ -117,10 +118,15 @@ pub fn http_result(wire: String) -> (i64,String,u64) {
     return (status,body,after)
 }
 
-fn exchange(host: String, port: u16, request: String, connect_by: u64) -> (i64,String,u64) {
-    let mut socket = TcpStream.connect(host,port) catch { return (0,"",0) }
-    defer socket.close()
-    if transport_ms() >= connect_by { return (0,"",0) }
+// The timeout scope also owns a late successful connect if cancellation wins.
+@unique
+struct Connection { socket: TcpStream }
+
+impl Drop for Connection {
+    fn drop(move self) { let mut socket = self.socket; socket.close() }
+}
+
+fn exchange(socket: TcpStream, request: String) -> (i64,String,u64) {
     let written = socket.send(request) catch { return (0,"",0) }
     if written != byte_len(request) { return (0,"",0) }
     let mut bytes = Bytes.new()
@@ -164,9 +170,21 @@ impl Delivery {
         let request = "POST " + self.path + " HTTP/1.0\r\nHost: " + authority +
             "\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " +
             fmt_i64(byte_len(self.body)) + "\r\n\r\n" + self.body
-        let connect_by = now.saturating_add(builtin.to[u64](cfg.connect_timeout_ms))
-        return timeout(mgr,Duration.from_ms(builtin.lossy_to[i64](ms)),|| {
-            return exchange(host,builtin.truncate[u16](port),request,connect_by)
+        let request_by = now.saturating_add(ms)
+        let connect_ms = builtin.to[u64](cfg.connect_timeout_ms)
+        let connect_by = now.saturating_add(if connect_ms < ms { connect_ms } else { ms })
+        if transport_ms() >= connect_by { return (0,"",0) }
+        let connect_deadline = Deadline.at_ns(builtin.lossy_to[i64](connect_by)*1000000)
+        let connected = timeout_until(mgr,connect_deadline,|| -> Option[Connection] {
+            let stream = TcpStream.connect(host,builtin.truncate[u16](port)) catch { return None }
+            return Some(Connection { socket: stream })
+        }) catch { return (0,"",0) }
+        let Some(move conn) = connected else { return (0,"",0) }
+        defer conn.drop()
+        let socket = conn.socket
+        let request_deadline = Deadline.at_ns(builtin.lossy_to[i64](request_by)*1000000)
+        return timeout_until(mgr,request_deadline,|| {
+            return exchange(socket,request)
         }) catch { (0,"",0) }
     }
 }
@@ -255,7 +273,7 @@ impl OtlpTransport {
         }
         self.next += 1
         self.pending.push(Delivery { id: self.next, path: path, body: body, count: records, attempts: 0,
-            due: now, expires: now.saturating_add(builtin.to[u64](cfg.retry_ttl_ms)), busy: false, config: cfg })
+            due: now, expires: now.saturating_add(builtin.to[u64](cfg.retry_ttl_ms)), busy: false, cancelled: false, config: cfg })
         self.stats.queued_bytes += size
         return true
     }
@@ -267,10 +285,19 @@ impl OtlpTransport {
     }
 
     pub fn cancel(mut self) {
-        for item in self.pending.as_slice() { self.stats.failed_records += item.count }
-        self.pending.clear()
-        self.stats.queued_bytes = 0
-        self.inflight = 0
+        // Busy entries own real sockets outside the lock. Keep their ids,
+        // byte budget and reservations until the corresponding completion.
+        let mut i = self.len()
+        while i > 0 {
+            i -= 1
+            let mut item = self.pending.as_slice()[i]
+            if item.cancelled { continue }
+            self.stats.failed_records += item.count
+            if item.busy {
+                item.cancelled = true
+                let _ = self.pending.set(i,item)
+            } else { self.retire(i) }
+        }
     }
 
     pub fn ready(mut self, now: u64) -> Option[Delivery] {
@@ -299,6 +326,7 @@ impl OtlpTransport {
             let mut item = self.pending.as_slice()[i]
             if item.id != sent.id || !item.busy || item.attempts != sent.attempts { continue }
             self.inflight -= 1
+            if item.cancelled { self.retire(i); return }
             let transient = status == 0 || status == 429 || status == 502 || status == 503 || status == 504
             if transient {
                 self.failures += 1
