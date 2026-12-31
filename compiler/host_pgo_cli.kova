@@ -63,8 +63,12 @@ fn pgo_against(compiler: String, source: String, wire: String) -> Result[String,
     let args = DomainVec[String].new()
     defer args.drop()
     for x in [compiler, "build", source, "--emit-obj", "-o", dir + "/app.o"] { args.push(x) }
-    let plan = driver_parse_cli(args)
+    let mut plan = driver_parse_cli(args)
     defer driver_plan_destroy(plan)
+    plan.session = compile_session_from_plan(plan)
+    let manifest = DomainBytes.owned_with_capacity(512) catch { return Err("kpgo: target allocation") }
+    defer manifest.drop()
+    plan.pgo_manifest = Some(manifest)
     let path = dir + "/app.cbpir"
     plan.options.push(DriverOption { name: "--emit-cbpir", value: path })
     if driver_plan_status(plan) != DRIVER_SUCCESS || stage1_dispatch_compiler(None, plan) != 0 {
@@ -72,7 +76,7 @@ fn pgo_against(compiler: String, source: String, wire: String) -> Result[String,
     }
     let cat = pgo_catalog_file(path)?
     defer cat.destroy()
-    return profile_match_report(wire, cat, false, 70, false, "safe")
+    return profile_match_report(wire, pgo_resolved_target(manifest)?, cat, false, 70, false, "safe")
 }
 
 fn pgo_number(value: String) -> Result[i64, String] {
@@ -101,10 +105,10 @@ fn pgo_inspect(argv: DomainVec[String], diff: bool) -> Result[String, String] {
         else if key != "--format" || value != "json" { return Err(PGO_HELP) }
     }
     let wire = read_raw(argv.index_get(first - 1))?
+    if against != "" { return pgo_against(argv.index_get(0), against, wire) }
     let p = kpgo_decode_v2(wire, None)?
     defer p.destroy()
     if base != "" { return profile_diff(p, read_raw(base)?) }
-    if against != "" { return pgo_against(argv.index_get(0), against, wire) }
     return Ok(profile_summary(p, top, bmeta_quote))
 }
 
@@ -299,11 +303,9 @@ pub fn pgo_build(mut plan: DriverCommandPlan, compile: fn(DriverCommandPlan) -> 
     let mut json = ""
     let mut wire = ""
     if profile != "" {
-        let checked = kpgo_decode_v2(profile, Some(target))?
-        checked.destroy()
         let minimum = driver_unsigned(driver_option(plan, "--pgo-min-match") ?? { "70" }) ?? { 70 }
         let level = driver_option(plan, "--pgo-feedback") ?? { "safe" }
-        json = profile_match_report(profile, cat, strict, builtin.lossy_to[i64](minimum), runtime, level)?
+        json = profile_match_report(profile, target, cat, strict, builtin.lossy_to[i64](minimum), runtime, level)?
     }
     if map != "" {
         wire = kova_obs_pgo_map(read_raw(tmp)?, read_raw(tmp + ".kova_sym")?, cat, target)?

@@ -94,6 +94,14 @@ class Feedback(unittest.TestCase):
         self.assertEqual(diff["dropped"], [0, 5])
         self.assertGreater(diff["changed"], 0)
 
+    def test_against(self):
+        profile = self.capture(self.build_map())
+        match = json.loads(self.invoke(KOVA, "pgo", "inspect", profile, "--against", "app.kova"))
+        self.assertEqual(match["overall"]["matched_fns"], 1)
+        foreign = self.capture(self.build_map("--coro-mode=stackless"))
+        self.invoke(KOVA, "pgo", "inspect", foreign, "--against", "app.kova",
+                    error="incompatible target")
+
     def test_target_semantics(self):
         profile = self.capture(self.build_map())
         args = ("--pgo-use", profile, "--pgo-report", "report", "-o", "candidate")
