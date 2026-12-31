@@ -3,6 +3,7 @@
 package stage1.pir.cbpir_pgo_hash
 
 import stage1.pir.cbpir_format.{
+    CBPIR_OP_MATCH_ARM, CBPIR_PAT_INT, CBPIR_PAT_BOOL, CBPIR_PAT_DEFAULT,
     CBPIR_NONE, CBPIR_IF_AUX_A, CBPIR_IF_SCOPED, CbpirView, CbpirPod, CbpirInst,
     cbpir_view_block, cbpir_view_extra_u32, cbpir_view_inst, cbpir_view_type,
     cbpir_view_global, cbpir_cleanup_count, cbpir_cleanup_row,
@@ -41,6 +42,7 @@ pub struct PgoCfg {
     pub offsets: DomainVec[i64],
     pub permutation: DomainVec[u32],
     pub cases: DomainVec[i64],
+    pub folded: DomainVec[bool],
 }
 
 impl PgoCfg {
@@ -54,6 +56,7 @@ impl PgoCfg {
         self.offsets.drop()
         self.permutation.drop()
         self.cases.drop()
+        self.folded.drop()
     }
 }
 
@@ -109,6 +112,49 @@ fn switch_operands(v: CbpirView, p: CbpirPod, ins: CbpirInst, g: PgoCfg) -> Resu
     return Ok(void)
 }
 
+// Only disjoint, unbound literal arms with a final fallback are equivalent
+// to one switch. Preserve the original decision chain in all other cases.
+fn literal_match(v: CbpirView, p: CbpirPod, ins: CbpirInst, g: PgoCfg) -> Result[bool, String] {
+    if ins.op2 < 2 || ins.op2 > 65536 || ins.op0 >= p.insts_len { return Ok(false) }
+    let selector = cbpir_view_inst(v, p.insts_start + ins.op0)?
+    let ty = cbpir_view_type(v, selector.type_id)?
+    let signed = (ty.kind >= 3 && ty.kind <= 7) || ty.kind == 13
+    let sign: u64 = if signed { 0x8000000000000000 } else { 0 }
+    let rows = DomainVec[Case].new()
+    defer rows.drop()
+    let count = builtin.to[i64](ins.op2)
+    let mut fallback = CBPIR_NONE
+    for i in 0..count {
+        let id = pgo_extra(v, ins.op1, i)?
+        if id >= p.insts_len { return Err("pgo: invalid arm") }
+        let arm = cbpir_view_inst(v, p.insts_start + id)?
+        if arm.opcode != CBPIR_OP_MATCH_ARM || pgo_extra(v, arm.op2, 3)? != 0 { return Ok(false) }
+        if i == count - 1 {
+            if arm.op1 != CBPIR_PAT_DEFAULT { return Ok(false) }
+            fallback = id
+        } else {
+            if arm.op1 != CBPIR_PAT_INT && arm.op1 != CBPIR_PAT_BOOL { return Ok(false) }
+            let lo = pgo_extra(v, arm.op2, 0)?
+            let hi = pgo_extra(v, arm.op2, 1)?
+            let bits = builtin.to[u64](lo) | (builtin.to[u64](hi) << 32)
+            rows.push(Case { literal: lo, destination: id, original: narrow(i), rank: bits ^ sign })
+        }
+    }
+    rows.sort_by(earlier)
+    for i in 1..rows.len() {
+        if rows.index_get(i - 1).rank == rows.index_get(i).rank { return Ok(false) }
+    }
+    put(g.operands, VALUE, fallback)
+    g.permutation.push(narrow(count - 1))
+    for i in 0..rows.len() {
+        let row = rows.index_get(i)
+        let _ = g.folded.set(builtin.to[i64](row.destination), true)
+        put(g.operands, VALUE, row.destination)
+        g.permutation.push(row.original)
+    }
+    return Ok(true)
+}
+
 // v1 tagged slices have a third type word only on binding declarations.
 fn tagged(v: CbpirView, xs: DomainVec[Operand], start: u32, count: i64, bindings: bool) -> Result[void, String] {
     let mut k: i64 = 0
@@ -159,7 +205,10 @@ fn unpack(v: CbpirView, p: CbpirPod, ins: CbpirInst, g: PgoCfg) -> Result[void, 
         put(xs, target, c)
     } else if op == 59 {
         put(xs, VALUE, a)
-        for k in 0..builtin.to[i64](c) { put(xs, VALUE, pgo_extra(v, b, k)?) }
+        let folded = literal_match(v, p, ins, g)?
+        if !folded {
+            for k in 0..builtin.to[i64](c) { put(xs, VALUE, pgo_extra(v, b, k)?) }
+        }
     } else if op == 60 {
         put(xs, if aux { VALUE } else { BLOCK }, a)
         put(xs, LITERAL, b)
@@ -220,6 +269,7 @@ fn walk(v: CbpirView, p: CbpirPod, g: PgoCfg) -> Result[void, String] {
     defer sparse.drop()
     for i in 0..builtin.to[i64](p.insts_len) {
         let ins = cbpir_view_inst(v, p.insts_start + narrow(i))?
+        g.folded.push(false)
         if ins.result_id != CBPIR_NONE && ins.result_id >= p.insts_len {
             let _ = sparse.insert(builtin.to[i64](ins.result_id), narrow(i))
         }
@@ -336,7 +386,7 @@ pub fn pgo_cfg(v: CbpirView, p: CbpirPod) -> Result[PgoCfg, String] {
     let g = PgoCfg { order: DomainVec[u32].new(), blocks: DomainVec[u32].new(),
         numbers: DomainVec[u32].new(), definitions: DomainVec[u32].new(), loops: DomainVec[bool].new(),
         operands: DomainVec[Operand].new(), offsets: DomainVec[i64].new(),
-        permutation: DomainVec[u32].new(), cases: DomainVec[i64].new() }
+        permutation: DomainVec[u32].new(), cases: DomainVec[i64].new(), folded: DomainVec[bool].new() }
     walk(v, p, g) catch err { g.destroy(); return Err(err) }
     return Ok(g)
 }
