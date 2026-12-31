@@ -32,6 +32,9 @@ pub struct PcoEvidence {
     pub fact: VerifiedFactV1,
     pub outcome: ProofOutcomeV1,
     pub premises_consistent: bool,
+    pub operation_id: u32 = 0,
+    pub policy_generation: u64 = 0,
+    pub check_mode: SiteCheckMode = SiteCheckMode.VerifiedElision,
 }
 
 // Populate a fresh table for each lowering. Duplicate publication is an
@@ -48,4 +51,61 @@ pub fn pco_accept(table: VerifiedFactTable, evidence: PcoEvidence,
     if row[0].proof_vc_key.format() != evidence.fact.proof_vc_key.format() { return false }
     return check_evidence(row[0], evidence.outcome, expected, ctx.target,
         evidence.outcome.dep_digest == ctx.dependency_digest, evidence.premises_consistent).eligible
+}
+
+pub enum SiteCheckMode {
+    Checked,
+    VerifiedElision,
+    CheckedCanary,
+    ShadowChecked,
+    QuarantinedChecked,
+}
+
+pub struct SiteCheckPlan {
+    pub operation_id: u32 = 0,
+    pub check_mode: SiteCheckMode = SiteCheckMode.Checked,
+    pub fact_digest: String = "",
+    pub policy_generation: u64 = 0,
+    pub flags: u16 = 0,
+}
+
+pub const CHECK_CANARY: u16 = 0x1200
+pub const CHECK_PASS: u16 = 0x1201
+pub const CHECK_FAIL: u16 = 0x1202
+pub const PREMISE_UNKNOWN: u16 = 0x1203
+pub const SHADOW_DIVERGENCE: u16 = 0x1204
+pub const CHECK_BUDGET_EXHAUSTED: u16 = 0x1205
+
+// One instance per worker. Charge elapsed time even for failed attempts.
+// Budget admission never controls whether the checked instruction executes.
+pub struct ShadowWindow {
+    pub start_ns: u64 = 0,
+    pub spent_ns: u64 = 0,
+    pub count: u32 = 0,
+}
+
+impl ShadowWindow {
+    pub fn admit(mut self, now: u64, projection_bytes: u32) -> bool {
+        if now < self.start_ns || projection_bytes > 64 { return false }
+        if now - self.start_ns >= 100000000 {
+            self.start_ns = now
+            self.spent_ns = 0
+            self.count = 0
+        }
+        if self.count >= 256 || self.spent_ns >= 100000 { return false }
+        self.count += 1
+        return true
+    }
+
+    pub fn charge(mut self, elapsed: u64) {
+        if elapsed >= 100000 { self.spent_ns = 100000 }
+        else { self.spent_ns += elapsed }
+    }
+}
+
+pub fn shadow_sample(id: u32, incarnation: u64, occurrence: u64) -> bool {
+    if id == 0 { return false }
+    if occurrence == 0 { return true }
+    let salt = builtin.to[u64](id) ^ incarnation ^ (incarnation >> 32)
+    return ((occurrence ^ salt ^ (salt >> 10)) & 1023) == 0
 }
