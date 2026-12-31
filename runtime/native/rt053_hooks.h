@@ -19,7 +19,7 @@ typedef struct {
     uint64_t generation;
     uint32_t source;
     uint16_t owner;
-    uint8_t valid_mask;
+    KOVA_RT_ATOMIC(uint8_t) valid_mask;
     uint8_t flags;
     uint64_t sequence;
 } kova_latency_sample_t;

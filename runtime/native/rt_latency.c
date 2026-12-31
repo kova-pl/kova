@@ -87,7 +87,7 @@ void kova_latency_stamp(kova_latency_sample_t* s, kova_latency_stage_t stage, ui
     if (!s || (unsigned)stage > KOVA_T7_RESUMED) return;
     s->t[stage] = ns;
     // A cancel wake can overtake a provider writing a disjoint stage.
-    __atomic_fetch_or(&s->valid_mask, 1u << stage, __ATOMIC_RELAXED);
+    atomic_fetch_or_explicit(&s->valid_mask, (uint8_t)(1u << stage), memory_order_relaxed);
 }
 
 void kova_latency_now(kova_latency_sample_t* s, kova_latency_stage_t stage) {

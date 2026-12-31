@@ -16,6 +16,7 @@ static void produce(void* arg) {
         kova_latency_sample_t* s = kova_latency_begin(d, 8, 10, n);
         assert(s);
         for (unsigned j = 0; j < 8; ++j) kova_latency_stamp(s, j, 10 * j);
+        assert(atomic_load_explicit(&s->valid_mask, memory_order_relaxed) == UINT8_MAX);
         kova_latency_finish(s, true);
     }
     atomic_fetch_add(&done, 1);
