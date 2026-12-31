@@ -63,11 +63,55 @@ static void admission_and_reuse(void) {
     CHECK(keel_local_sched_wait_idle(local, 0));
     CHECK(keel_local_sched_stats(local).completed_total == 2);
     CHECK(g.refs == 1 && !state.live_tasks && !root_state.live_tasks);
-    CHECK(state.stats[0].cpu_actual_ns > 37 && state.stats[0].cpu_reserved_ns == 150000);
+    CHECK(state.stats[0].cpu_actual_ns > 37 && state.next_lease_id == 4);
     CHECK(root_state.stats[0].cpu_actual_ns == state.stats[0].cpu_actual_ns);
     keel_local_sched_destroy(local);
     kova_credit_destroy(&g);
     kova_credit_destroy(&root);
+}
+
+typedef struct {
+    kova_resource_group_t *group;
+    keel_ws_sched_t *pool;
+    keel_carrier_waker_t wake;
+} dependency_t;
+
+static void wake_parent(void *arg) {
+    dependency_t *test = arg;
+    check_owner(test->group);
+    CHECK(test->group->shared->cpu.running == 1);
+    keel_waker_wake(test->wake);
+}
+
+static void await_child(void *arg) {
+    dependency_t *test = arg;
+    test->wake = keel_coro_arm_waker();
+    CHECK(test->wake.target);
+    CHECK(keel_ws_sched_spawn(test->pool, wake_parent, test) == KEEL_SPAWN_OK);
+    CHECK(keel_coro_park_with_waker(test->wake, keel_monotonic_now_ns() + 2ULL * KOVA_CPU_PERIOD_NS));
+    keel_coro_disarm_waker(test->wake);
+    keel_waker_release(test->wake);
+    check_owner(test->group);
+    CHECK(test->group->shared->cpu.running == 1);
+}
+
+static void single_slot_dependency(void) {
+    kova_group_shared_t state;
+    kova_resource_group_t g = policy(NULL, 1);
+    g.max_parallelism = 1;
+    g.cpu_burst_ns = KOVA_CPU_BASE_NS;
+    CHECK(kova_credit_init(&g, &state, 0));
+    dependency_t test = {.group = &g, .pool = keel_ws_sched_create(1, 2)};
+    void *parent;
+    CHECK(test.pool && kova_sched_prepare_group(test.pool, NULL, &g, 0, await_child, &test,
+                                                &parent) == KEEL_SPAWN_OK);
+    keel_sched_commit_spawn(parent);
+    CHECK(keel_ws_sched_wait_idle(test.pool, 0));
+    CHECK(keel_ws_sched_stats(test.pool).completed_total == 2);
+    CHECK(state.next_lease_id >= 3 && !state.cpu.running && !state.cpu.outstanding_ns);
+    CHECK(g.refs == 1);
+    keel_ws_sched_destroy(test.pool);
+    kova_credit_destroy(&g);
 }
 
 static void cleanup_under_zero_credit(void) {
@@ -179,6 +223,7 @@ static void compensation(void) {
 }
 
 int main(void) {
+    single_slot_dependency();
     compensation();
     admission_and_reuse();
     cleanup_under_zero_credit();
