@@ -1,13 +1,11 @@
 // verify_cmd: KOVA_CGU_JOBS=2 cmake --build build-perf3 --target kova -j 2 && KOVA_BIN=build-perf3/kova python3 -B tests/verify/perf3_llvm_opt/test_perf3.py && python3 -B scripts/check_cpp_loc_guard.py --enforce --limit 15466 && python3 -B scripts/audit_stage1_boundaries.py
 #include "pir_lower_internal.h"
 
-#include <llvm/IR/Attributes.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/GlobalVariable.h>
-#include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Intrinsics.h>
@@ -17,14 +15,8 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
-#include <cstring>
 #include <limits>
 #include <optional>
-#include <string>
-#include <string_view>
-#include <unordered_map>
-#include <unordered_set>
-#include <vector>
 
 namespace kova::pir {
 
@@ -435,7 +427,24 @@ bool PirLowerer::emit_match(FnCtx& fctx, const CbpirInst& ins, bool is_expr,
     }
 
     llvm::SwitchInst* dispatch = nullptr;
-    if (site(fctx, fctx.cur_inst_local, 3) && tag_val->getType()->isIntegerTy())
+    // A profile row cannot certify arm shape. Compare constants at the selector width.
+    auto literal_match = [&] {
+        std::unordered_set<llvm::Constant*> tags;
+        for (uint32_t i = 0; i < ins.op2; ++i) {
+            auto id = view_.extra_u32[ins.op1 + i];
+            if (id >= fctx.pod->insts_len) return false;
+            const auto& arm = view_.insts[fctx.pod->insts_start + id];
+            if (arm.opcode != CBPIR_OP_MATCH_ARM || size_t(arm.op2) + 4 > view_.extra_u32_count) return false;
+            auto* meta = view_.extra_u32 + arm.op2;
+            if (meta[3]) return false;
+            if (i + 1 == ins.op2) return arm.op1 == CBPIR_PAT_DEFAULT;
+            if (arm.op1 != CBPIR_PAT_INT && arm.op1 != CBPIR_PAT_BOOL) return false;
+            if (!tags.insert(llvm::ConstantInt::get(tag_val->getType(), meta[0] | (uint64_t(meta[1]) << 32))).second) return false;
+        }
+        return false;
+    };
+    if (auto* row = site(fctx, fctx.cur_inst_local, 3);
+        row && ins.op2 >= 2 && row[1] == ins.op2 && tag_val->getType()->isIntegerTy() && literal_match())
         dispatch = builder_.CreateSwitch(tag_val, exit_bb, ins.op2 - 1);
     bool any_live = false;
     for (uint32_t ai = 0; ai < ins.op2; ++ai) {
