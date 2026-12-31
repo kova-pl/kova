@@ -1,0 +1,204 @@
+"""Native v2 training and offline recovery. All subprocesses belong to this test."""
+import os
+from pathlib import Path
+import shutil
+import signal
+import struct
+import subprocess
+import tempfile
+import unittest
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+CC = os.environ.get("CC", "clang")
+KOVA = os.environ.get("KOVA_BIN")
+OBS = ROOT / "runtime/obs"
+SOURCES = sorted(OBS.glob("kpgo*.c"))
+INCLUDES = ["-I" + str(ROOT / "runtime/abi/include"), "-I" + str(OBS)]
+ADDRESS = struct.pack("<Q", 0x1122334455667788)
+
+
+def u64(data, offset):
+    return struct.unpack_from("<Q", data, offset)[0]
+
+
+def u32(data, offset):
+    return struct.unpack_from("<I", data, offset)[0]
+
+
+class Scratch(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory(dir=os.environ.get("KOVA_TEST_TMPDIR"))
+        cls.addClassCleanup(tmp.cleanup)
+        cls.work = Path(tmp.name)
+        cls.env = dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KEEL_SOURCE_ROOT=str(ROOT),
+                       KOVA_CGU_JOBS="2", TMPDIR=tmp.name, TSAN_OPTIONS="halt_on_error=1")
+
+    @classmethod
+    def run_tool(cls, *args, expected=0, mode="normal"):
+        with (cls.work / "command.log").open("w+b") as log:
+            proc = subprocess.run(args, cwd=cls.work, env=dict(cls.env, KPGO_TEST=mode),
+                                  stdout=log, stderr=subprocess.STDOUT, timeout=270)
+            if proc.returncode != expected:
+                log.seek(max(0, log.tell() - 5000))
+                raise AssertionError((args, proc.returncode, log.read().decode(errors="replace")))
+
+
+class Native(Scratch):
+    def test_runtime(self):
+        for opts in ([], ["-DKPGO_CHECKED", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"],
+                     ["-DKPGO_CHECKED", "-fsanitize=thread"]):
+            with self.subTest(opts=opts):
+                self.run_tool(CC, "-std=c99", "-Wall", "-Wextra", "-Werror", "-g", "-O2",
+                              *opts, *INCLUDES, HERE / "runtime.c", *SOURCES, "-pthread", "-o", "runtime")
+                self.run_tool("./runtime")
+
+    def test_hot_branch(self):
+        self.run_tool(CC, "-std=c99", "-O3", "-S", *INCLUDES, HERE / "inline.c", "-o", "branch.s")
+        body = (self.work / "branch.s").read_text()
+        self.assertNotRegex(body, r"(?mi)^\s*(?:callq?|blx?|blr)\s")
+        self.assertRegex(body, r"(?mi)^\s*(?:add\w*|inc\w*)\s")
+
+    @unittest.skipUnless(shutil.which("x86_64-w64-mingw32-gcc"), "requires MinGW")
+    def test_win32(self):
+        self.run_tool("x86_64-w64-mingw32-gcc", "-std=c11", "-Werror", *INCLUDES,
+                      "-fsyntax-only", *SOURCES)
+
+
+@unittest.skipUnless(KOVA, "set KOVA_BIN to an existing Stage-1 compiler")
+class Profiles(Scratch):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.run_tool(CC, "-std=c11", "-O2", "-DKPGO_CHECKED", *INCLUDES, "-c", *SOURCES)
+        cls.run_tool(CC, "-std=c99", "-O2", "-DKPGO_CHECKED", *INCLUDES, "-c", HERE / "app.c")
+        cls.run_tool(KOVA, "build", ROOT / "compiler/pgo/kpgo_export.kova", "--emit-obj",
+                     "--export-only", "--release", "-o", "export.o")
+        cls.run_tool("ar", "rcs", "libtest.a", *sorted(cls.work.glob("*.o")))
+        for name in ("catalog", "recover", "app"):
+            libs = ["--link-lib=" + str(cls.work / "libtest.a")] if name == "app" else []
+            cls.run_tool(KOVA, "build", "--opt=0", HERE / (name + ".kova"), *libs, "-o", name + "-bin")
+        cls.run_tool("./catalog-bin")
+        cls.output = cls.work / "profile.kpgo"
+        cls.raw = cls.work / "input.raw"
+        cls.recovered = cls.work / "recovered.kpgo"
+
+    def train(self, mode, status=0):
+        self.run_tool("./app-bin", mode=mode, expected=status)
+        [path] = self.work.glob("profile.kpgo.raw.*")
+        self.assertFalse(path.stat().st_mode & 0o077)
+        path.replace(self.raw)
+        data = self.raw.read_bytes()
+        self.assertEqual(data[:4], b"KPR2")
+        if mode == "publishing":
+            self.assertIn(u64(data, 160), (2, 3))
+        else:
+            self.assertEqual(u64(data, 160), 3 if status == 0 else 1)
+        return data
+
+    def verify(self, path, recovered=False, workers=1, early=False, overflow=False, loss=False):
+        data = path.read_bytes()
+        self.assertEqual(data[:6], b"KPGO\x02\0")
+        self.assertEqual(len(data), u64(data, 16))
+        self.assertNotIn(ADDRESS, data)
+        flags = 65 | (20 if recovered else 0) | (48 if overflow else 0) | (16 if loss else 0)
+        self.assertEqual(u32(data, 8), flags)
+        pos = 160 + sum(struct.unpack_from("<HH", data, 40))
+        source = 5 if recovered else 1
+        self.assertEqual(data[pos + 100], source)
+        pos += 112
+        pos += 108 + sum(struct.unpack_from("<HH", data, pos + 104))
+        rows = {}
+        for _ in range(u32(data, 28)):
+            self.assertEqual(data[pos + 9], source)
+            end = pos + 48 + u32(data, pos + 12)
+            rows[data[pos + 8]] = data[pos + 48:end]
+            pos = end
+        if overflow:
+            self.assertNotIn(1, rows)
+        else:
+            self.assertEqual(u64(rows[1], 0), workers)
+        self.assertEqual(struct.unpack("<QQ", rows[2]), (94, 6))
+        self.assertEqual(struct.unpack("<IQQ", rows[3]), (2, 50, 50))
+        self.assertEqual(struct.unpack_from("<QQQ", rows[4]), (99 + workers, 6, 1))
+        self.assertEqual(u64(rows[4], 56), 93 + workers)
+        self.assertEqual(struct.unpack("<QQQ", rows[5]), (1, 0, 1))
+        self.assertEqual(struct.unpack_from("<QQQH", rows[6]), (2, 64, 64, 65))
+        self.assertEqual((u64(rows[6], 26), u64(rows[6], 26 + 7 * 8)), (1, 1))
+        self.assertEqual(u32(data, 36), int(not early))
+        if not early:
+            self.assertEqual(struct.unpack_from("<BBH", data, pos), (0, source, 31))
+
+    def test_orderly(self):
+        for mode in ("normal", "threaded", "capacity", "overflow"):
+            with self.subTest(mode=mode):
+                self.train(mode)
+                self.verify(self.output, workers=5 if mode == "threaded" else 1,
+                            loss=mode == "capacity", overflow=mode == "overflow")
+
+    def test_crash(self):
+        self.train("normal")
+        before = self.output.read_bytes()
+        for mode, code in (("kill", -signal.SIGKILL), ("term", -signal.SIGTERM), ("abnormal", 35)):
+            for _ in range(100):
+                raw = self.train(mode, code)
+                self.assertGreaterEqual(u64(raw, 168), 2)
+                self.assertEqual(self.output.read_bytes(), before)
+                self.run_tool("./recover-bin")
+                self.verify(self.recovered, recovered=True)
+
+    def test_interrupted_publication(self):
+        self.train("normal")
+        for _ in range(100):
+            self.train("publishing", -signal.SIGKILL)
+            self.verify(self.output)
+            self.run_tool("./recover-bin")
+            self.verify(self.recovered, recovered=True)
+
+    def test_archive_planning(self):
+        ir_dir = self.work / "ir"
+        self.env["KOVA_EMIT_LLVM_DIR"] = str(ir_dir)
+        try:
+            self.run_tool(KOVA, "build", ROOT / "runtime/sync/wait_core_exports.kova",
+                          "--emit-obj", "--export-only", "--shared", "--opt=0",
+                          "--emit-cbpir", "wait.pir", "--emit-llvm", "-o", "wait.o")
+        finally:
+            del self.env["KOVA_EMIT_LLVM_DIR"]
+        entry = sorted(ir_dir.glob("pkg_*.ll"))[-1]
+        for stem in ("wait", "use", "excluded"):
+            shutil.copyfile(entry, self.work / (stem + ".ll"))
+        self.run_tool(KOVA, "build", "--opt=0", HERE / "archive.kova", "-o", "archive")
+        self.run_tool("./archive")
+        train = (self.work / "wait.patched.ll").read_text()
+        self.assertEqual(train.count("store atomic i64 %kpgo.next"), 10)
+        self.assertNotIn("call void @kova_train", train)
+        use = (self.work / "use.patched.ll").read_text()
+        self.assertIn("function_entry_count", use)
+        self.assertNotIn("@kpgo_", use)
+        self.assertNotIn("@kpgo_", (self.work / "excluded.patched.ll").read_text())
+
+    def test_prefix_and_rejection(self):
+        self.train("early", 33)
+        self.run_tool("./recover-bin")
+        self.verify(self.recovered, recovered=True, early=True)
+        raw = self.train("notify", 35)
+        first = u32(raw, 136)
+        size = (len(raw) - first) // 2
+        latest = first + ((u64(raw, 168) - 1) % 2) * size
+        torn = bytearray(raw)
+        torn[latest + 24] ^= 1
+        self.raw.write_bytes(torn)
+        self.run_tool("./recover-bin")
+        self.verify(self.recovered, recovered=True)
+        before = self.recovered.read_bytes()
+        torn[first + (first + size - latest) + 24] ^= 1
+        for bad in (torn, raw[:200], raw[:220] + bytes([raw[220] ^ 1]) + raw[221:],
+                    raw[:104] + b"\xff" * 8 + raw[112:]):
+            self.raw.write_bytes(bad)
+            self.run_tool("./recover-bin", expected=1)
+            self.assertEqual(self.recovered.read_bytes(), before)
+
+
+if __name__ == "__main__":
+    unittest.main()
