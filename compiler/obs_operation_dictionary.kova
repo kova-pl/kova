@@ -59,11 +59,22 @@ pub fn operation_json(d: OperationDescriptor) -> String {
 }
 
 // Assign once over the entire build, before partitioning by package.
+// Preserves caller-assigned stable non-zero `operation_id`s so subtractive
+// quarantine never renumbers surviving operations.
 pub fn operation_rows(items: DomainVec[OperationDescriptor]) -> Result[DomainVec[String], String] {
     if items.len() > 1000000 { return Err("too many proof operations") }
     items.sort_by(operation_less)
     let rows = DomainVec[String].new()
     let mut prior = ""
+    let mut any_assigned = false
+    let mut any_unassigned = false
+    for item in items {
+        if item.operation_id > 0 { any_assigned = true } else { any_unassigned = true }
+    }
+    if any_assigned && any_unassigned {
+        rows.drop()
+        return Err("mixed assigned and unassigned operation IDs")
+    }
     for i in 0..items.len() {
         let mut d = items.index_get(i)
         if d.site_key == prior || d.vc_key == "" || d.build_id == "" || d.proof_receipt == "" {
@@ -71,8 +82,20 @@ pub fn operation_rows(items: DomainVec[OperationDescriptor]) -> Result[DomainVec
             return Err("ambiguous or incomplete proof identity")
         }
         prior = d.site_key
-        d.operation_id = builtin.lossy_to[u32](i+1)
-        let _ = items.set(i, d)
+        if !any_assigned {
+            d.operation_id = builtin.lossy_to[u32](i + 1)
+            let _ = items.set(i, d)
+        } else {
+            // Reject duplicate pre-assigned operation IDs.
+            let mut j: i64 = 0
+            while j < i {
+                if items.index_get(j).operation_id == d.operation_id {
+                    rows.drop()
+                    return Err("duplicate operation_id in operation dictionary")
+                }
+                j += 1
+            }
+        }
         rows.push(operation_json(d))
     }
     return Ok(rows)

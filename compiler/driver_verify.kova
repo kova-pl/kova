@@ -82,15 +82,18 @@ import runtime_abi.{
 import stage1.build_dag_json.{
     build_canonical_json, build_json_array, build_json_flag, build_json_raw, build_json_text,
 }
-import stage1.storage.bytes.{DomainBytes}
+import stage1.obs_operation_dictionary.{kop3_encode}
+import stage1.storage.bytes.{DomainBytes, domain_byte_string}
 import stage1.storage.map.{DomainMap, DomainSet}
 import stage1.storage.vec.{DomainVec}
 import stage1.verify.g2_scan.{verify_scan_g2}
 import stage1.verify.hir_to_smt.{HIR_CONTRACT_LOOP_INVARIANT}
 import stage1.verify.obs_binding.{CheckedEvent, ObservationBinding, bind_checked_event}
 import stage1.verify.obs_quarantine.{
-    QuarantineStoreCommitInput, quarantine_dedup_key, quarantine_store_commit,
-    quarantine_store_has_current, quarantine_store_load_ledger,
+    QuarantineStoreCommitInput, QuarantineStoreLock, QuarantineStoreState,
+    quarantine_dedup_key, quarantine_store_commit, quarantine_store_has_current,
+    quarantine_store_load_ledger, quarantine_store_load_ledger_unlocked,
+    quarantine_store_lock_exclusive, quarantine_store_probe,
 }
 import stage1.verify.proof_api.{VerifiedFactTable}
 import stage1.verify.repro.{regression_test, matches_obligation, emit_repro}
@@ -117,7 +120,7 @@ import stage1.verify.verify_obs_conflict.{
 }
 import stage1.verify.semantic_closure.{SemanticGraph, semantic_external, semantic_field}
 import stage1.verify.semantic_hir.{proof_collect, proof_collect_file, proof_expression, proof_symbol}
-import std.crypto.{blake3_hex, sha256_hex}
+import std.crypto.{blake3_hex, sha256_hex, sha256_hex_bytes}
 import std.fmt.{fmt_i64}
 import std.mem.buffer.{buffer_slice}
 import std.process.{Cmd, env_get}
@@ -1982,6 +1985,7 @@ fn driver_verify_reconcile_cli(argv: DomainVec[String], out: fn(String) -> bool,
     let mut emit_evidence_v3_path = ""
     let mut incident_id = ""
     let mut cli_capture_digest = ""
+    let mut expected_generation_str = ""
     let obs_paths = DomainVec[String].with_capacity(4)
     let recover_paths = DomainVec[String].with_capacity(4)
 
@@ -2140,15 +2144,62 @@ fn driver_verify_reconcile_cli(argv: DomainVec[String], out: fn(String) -> bool,
             if !ok { return driver_write("kova verify reconcile: error: missing value for --capture-digest\n", err, DRIVER_USAGE) }
             i = next_i; cli_capture_digest = val; continue
         }
+        if arg == "--expected-generation" || starts_with(arg, "--expected-generation=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--expected-generation")
+            if !ok { return driver_write("kova verify reconcile: error: missing value for --expected-generation\n", err, DRIVER_USAGE) }
+            i = next_i; expected_generation_str = val; continue
+        }
         return driver_write("kova verify reconcile: error: unknown option `" + arg + "`\n", err, DRIVER_USAGE)
     }
 
-    let store_has_existing = quarantine_store_dir != "" && quarantine_store_has_current(quarantine_store_dir)
-    if ledger_path == "" && receipt_path == "" && facts_path == "" && !store_has_existing {
-        return driver_write("kova verify reconcile: error: expected --ledger <path>, --receipt/--facts, or initialized --quarantine-store <dir>\n" + driver_verify_reconcile_usage(), err, DRIVER_USAGE)
+    let mut has_expected_gen = false
+    let mut cli_expected_gen: u64 = 0
+    if expected_generation_str != "" {
+        let eg = parse_i64(expected_generation_str) ?? -1
+        if eg < 0 {
+            return driver_write("kova verify reconcile: error: invalid --expected-generation `" + expected_generation_str + "`\n", err, DRIVER_USAGE)
+        }
+        has_expected_gen = true
+        cli_expected_gen = builtin.lossy_to[u64](eg)
     }
+
+    let has_seeding_flags = ledger_path != "" || receipt_path != "" || facts_path != ""
     if ledger_path != "" && (receipt_path != "" || facts_path != "") {
         return driver_write("kova verify reconcile: error: --ledger cannot be combined with --receipt/--facts seeding\n", err, DRIVER_USAGE)
+    }
+
+    // Hold exclusive store lock across probe -> load -> reconcile -> commit so
+    // concurrent reconcilers serialize cleanly without lost updates or overwrites.
+    let mut has_store_lock = false
+    let mut store_lock_opt: Option[QuarantineStoreLock] = None
+    defer {
+        if let Some(lk) = store_lock_opt { lk.release() }
+    }
+    let mut store_has_existing = false
+    if quarantine_store_dir != "" {
+        let pre_probe = quarantine_store_probe(quarantine_store_dir) catch perr {
+            return driver_write("kova verify reconcile: error: invalid --quarantine-store `" + quarantine_store_dir + "`: " + perr + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+        }
+        let _ = pre_probe
+        let lk = quarantine_store_lock_exclusive(quarantine_store_dir) catch lerr {
+            return driver_write("kova verify reconcile: error: " + lerr + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+        }
+        store_lock_opt = Some(lk)
+        has_store_lock = true
+        let locked_probe = quarantine_store_probe(quarantine_store_dir) catch perr {
+            return driver_write("kova verify reconcile: error: invalid --quarantine-store `" + quarantine_store_dir + "`: " + perr + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+        }
+        store_has_existing = (locked_probe == QuarantineStoreState.Initialized)
+    }
+    let _ = has_store_lock
+
+    if !has_seeding_flags && !store_has_existing {
+        return driver_write("kova verify reconcile: error: expected --ledger <path>, --receipt/--facts, or initialized --quarantine-store <dir>\n" + driver_verify_reconcile_usage(), err, DRIVER_USAGE)
+    }
+    // RFC §21.4: Permit --ledger / --receipt / --facts seeding ONLY during initial
+    // store creation. Re-seeding an already-initialized store would wipe active quarantines.
+    if store_has_existing && has_seeding_flags {
+        return driver_write("kova verify reconcile: error: cannot re-seed already-initialized --quarantine-store `" + quarantine_store_dir + "` with --ledger/--receipt/--facts; omit seeding flags to reconcile against the store's current ledger\n", err, VERIFY_CONFLICT_EXIT_USAGE)
     }
 
     let mut existing_store_gen: u64 = 0
@@ -2157,18 +2208,19 @@ fn driver_verify_reconcile_cli(argv: DomainVec[String], out: fn(String) -> bool,
     let mut store_ledger_opt = false
     let mut store_ledger = ConflictLedger.new()
     if store_has_existing {
-        let (sgen, sledger, sdedup) = quarantine_store_load_ledger(quarantine_store_dir) catch serr {
+        let (sgen, sledger, sdedup) = quarantine_store_load_ledger_unlocked(quarantine_store_dir) catch serr {
             return driver_write("kova verify reconcile: error: invalid --quarantine-store `" + quarantine_store_dir + "`: " + serr + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
         }
         existing_store_gen = sgen
         for dk in sdedup { let _ = existing_dedup.insert(dk) }
         sdedup.drop()
-        if ledger_path == "" && receipt_path == "" && facts_path == "" {
-            store_ledger = sledger
-            store_ledger_opt = true
-        } else {
-            sledger.destroy()
-        }
+        store_ledger = sledger
+        store_ledger_opt = true
+    }
+    if has_expected_gen && cli_expected_gen != existing_store_gen {
+        if store_ledger_opt { store_ledger.destroy() }
+        return driver_write("kova verify reconcile: error: stale --expected-generation " + f"{cli_expected_gen}" +
+            " (current store generation is " + f"{existing_store_gen}" + ")\n", err, VERIFY_CONFLICT_EXIT_USAGE)
     }
 
     let ledger_res: Result[ConflictLedger, String] = if store_ledger_opt {
@@ -2211,20 +2263,74 @@ fn driver_verify_reconcile_cli(argv: DomainVec[String], out: fn(String) -> bool,
             ledger.destroy()
             return driver_write("kova verify reconcile: error: invalid --op-dict `" + op_dict_path + "`: " + derr + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
         }
-        op_dict_digest = build_json_text(op_dict_canon, "dictionary_digest")
-        if op_dict_digest == "" { op_dict_digest = sha256_hex(op_dict_canon) }
+        if build_json_text(op_dict_canon, "schema") != "kova.obs.op_dict.v1" {
+            ledger.destroy()
+            return driver_write("kova verify reconcile: error: invalid --op-dict schema (expected `kova.obs.op_dict.v1`)\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+        }
+        let declared_digest = build_json_text(op_dict_canon, "dictionary_digest")
+        if declared_digest.len() != 64 {
+            ledger.destroy()
+            return driver_write("kova verify reconcile: error: invalid --op-dict: missing or malformed 64-hex `dictionary_digest`\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+        }
+        let top_bid = build_json_text(op_dict_canon, "build_id")
+        let top_epoch = build_json_raw(op_dict_canon, "code_epoch")
         let parsed_rows = build_json_array(build_json_raw(op_dict_canon, "rows")) catch rerr {
             ledger.destroy()
             return driver_write("kova verify reconcile: error: invalid --op-dict rows: " + rerr + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
         }
-        for row in parsed_rows { op_dict_rows.push(row) }
+        let seen_op_ids = DomainSet[String].new()
+        defer seen_op_ids.drop()
+        for row in parsed_rows {
+            let oid_raw = build_json_raw(row, "operation_id")
+            let oid_val = parse_i64(oid_raw) ?? 0
+            if oid_val <= 0 {
+                parsed_rows.drop(); ledger.destroy()
+                return driver_write("kova verify reconcile: error: invalid --op-dict: non-positive operation_id `" + oid_raw + "`\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+            }
+            if seen_op_ids.contains(oid_raw) {
+                parsed_rows.drop(); ledger.destroy()
+                return driver_write("kova verify reconcile: error: invalid --op-dict: duplicate operation_id `" + oid_raw + "`\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+            }
+            let _ = seen_op_ids.insert(oid_raw)
+            if top_bid != "" && build_json_text(row, "build_id") != top_bid {
+                parsed_rows.drop(); ledger.destroy()
+                return driver_write("kova verify reconcile: error: invalid --op-dict: row build_id disagrees with dictionary build_id\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+            }
+            if top_epoch != "" && build_json_raw(row, "code_epoch") != top_epoch {
+                parsed_rows.drop(); ledger.destroy()
+                return driver_write("kova verify reconcile: error: invalid --op-dict: row code_epoch disagrees with dictionary code_epoch\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+            }
+            op_dict_rows.push(row)
+        }
         parsed_rows.drop()
+        // Authenticate the dictionary's canonical KOP3 digest against the rows!
+        let kop3 = kop3_encode(op_dict_rows, 16777216) catch kerr {
+            ledger.destroy()
+            return driver_write("kova verify reconcile: error: invalid --op-dict canonical KOP3 encoding: " + kerr + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+        }
+        defer kop3.drop()
+        let actual_digest = sha256_hex_bytes(domain_byte_string(kop3))
+        if actual_digest != declared_digest {
+            ledger.destroy()
+            return driver_write("kova verify reconcile: error: tampered --op-dict: dictionary_digest mismatch (declared=" +
+                declared_digest + ", actual=" + actual_digest + ")\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+        }
+        op_dict_digest = actual_digest
     }
 
     let mut ev3 = EvidenceV3Context.empty()
     ev3.incident_id = incident_id
     ev3.capture_digest = cli_capture_digest
     let mut replay_raw = ""
+    let mut replay_schema = ""
+    let mut replay_build_id = ""
+    let mut replay_code_epoch = ""
+    let mut replay_capture_digest = ""
+    let mut replay_artifact_digest = ""
+    let mut replay_witness_digest = ""
+    let mut replay_operation_id: u32 = 0
+    let replay_evidence_refs = DomainVec[String].new()
+    defer replay_evidence_refs.drop()
     if replay_report_path != "" {
         replay_raw = driver_tool_read(replay_report_path) catch rerr {
             ledger.destroy()
@@ -2233,6 +2339,14 @@ fn driver_verify_reconcile_cli(argv: DomainVec[String], out: fn(String) -> bool,
         let rep_canon = build_canonical_json(replay_raw) catch rerr {
             ledger.destroy()
             return driver_write("kova verify reconcile: error: invalid --replay-report `" + replay_report_path + "`: " + rerr + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+        }
+        replay_schema = build_json_text(rep_canon, "schema")
+        let cap_obj = build_json_raw(rep_canon, "capture")
+        if cap_obj != "" {
+            replay_build_id = build_json_text(cap_obj, "build_id")
+            replay_code_epoch = build_json_text(cap_obj, "code_epoch")
+            if replay_code_epoch == "" { replay_code_epoch = build_json_raw(cap_obj, "code_epoch") }
+            replay_capture_digest = build_json_text(cap_obj, "digest")
         }
         let nested = build_json_raw(rep_canon, "replay")
         let scope = if nested != "" { nested } else { rep_canon }
@@ -2244,15 +2358,36 @@ fn driver_verify_reconcile_cli(argv: DomainVec[String], out: fn(String) -> bool,
         ev3.replay_failure_reproduced = build_json_flag(scope, "failure_reproduced")
         ev3.replay_deterministic = build_json_flag(scope, "deterministic")
         ev3.replay_adapter_id = build_json_text(scope, "adapter_id")
+        replay_artifact_digest = build_json_text(scope, "artifact_digest")
+        replay_witness_digest = build_json_text(scope, "witness_digest")
+        let rop = parse_i64(build_json_raw(scope, "operation_id")) ?? 0
+        if rop > 0 { replay_operation_id = builtin.lossy_to[u32](rop) }
+        let refs_raw = build_json_raw(rep_canon, "evidence_refs")
+        if refs_raw != "" {
+            if let Ok(arr) = build_json_array(refs_raw) {
+                for rf in arr {
+                    // Elements may be strings (quoted) or objects with digest field.
+                    let rd = build_json_text(rf, "digest")
+                    if rd != "" {
+                        replay_evidence_refs.push(rd)
+                    } else if rf.len() >= 2 && rf.as_bytes()[0] == 34 && rf.as_bytes()[rf.len() - 1] == 34 {
+                        replay_evidence_refs.push(byte_slice(rf, 1, rf.len() - 1))
+                    }
+                }
+                arr.drop()
+            }
+        }
     }
 
     let observations = DomainVec[ObsObservationRecord].with_capacity(4)
+    let obs_dedup_candidates = DomainVec[String].with_capacity(4)
     let kobs_list = DomainVec[KobsHeaderSummary].with_capacity(4)
     let recoveries = DomainVec[RecoveryReceiptInput].with_capacity(4)
     let new_dedup_keys = DomainVec[String].new()
     defer {
         let mut oi: i64 = 0
         while oi < observations.len() { observations.index_get(oi).destroy(); oi += 1 }
+        obs_dedup_candidates.drop()
         let mut ri: i64 = 0
         while ri < recoveries.len() { recoveries.index_get(ri).destroy(); ri += 1 }
         new_dedup_keys.drop()
@@ -2287,7 +2422,9 @@ fn driver_verify_reconcile_cli(argv: DomainVec[String], out: fn(String) -> bool,
             if first_witness_digest == "" && item.has_witness && item.witness.raw_witness_sha256 != "" {
                 first_witness_digest = item.witness.raw_witness_sha256
             }
-            // Bind compact operation_id telemetry through the operation dictionary when supplied.
+            // Bind compact operation_id telemetry through the authenticated operation dictionary.
+            // Never silently substitute missing code_epoch or capture_digest, and reject
+            // conflicting explicit fact_id / build_id against the matched dictionary row.
             if op_dict_path != "" && item.operation_id > 0 {
                 let mut matched_row = ""
                 let want_id = fmt_i64(builtin.to[i64](item.operation_id))
@@ -2298,7 +2435,10 @@ fn driver_verify_reconcile_cli(argv: DomainVec[String], out: fn(String) -> bool,
                     }
                 }
                 if matched_row != "" {
-                    let row_epoch = parse_i64(build_json_raw(matched_row, "code_epoch")) ?? 0
+                    let row_fact_id = build_json_text(matched_row, "fact_id")
+                    let row_build_id = build_json_text(matched_row, "build_id")
+                    let explicit_conflict = (item.fact_id != "" && item.fact_id != row_fact_id) ||
+                        (item.build_id != "" && item.build_id != row_build_id)
                     let ev = CheckedEvent {
                         operation_id: item.operation_id,
                         event_id: if item.witness_event != "" { item.witness_event } else { item.observation_id },
@@ -2307,32 +2447,35 @@ fn driver_verify_reconcile_cli(argv: DomainVec[String], out: fn(String) -> bool,
                         ticket: item.ticket,
                         attempt: item.attempt,
                         aux: (item.premise_known_mask & 1) | ((item.premise_pass_mask & 1) << 1),
-                        code_epoch: if item.code_epoch != 0 { item.code_epoch } else { builtin.lossy_to[u64](row_epoch) },
-                        identity_valid: item.identity_valid,
+                        code_epoch: item.code_epoch,
+                        identity_valid: item.identity_valid && !explicit_conflict,
                     }
-                    let cap_d = if item.capture_digest != "" { item.capture_digest } else { sha256_hex(raw_obs) }
-                    if let Some(bound) = bind_checked_event(matched_row, op_dict_digest, cap_d, ev) {
+                    if let Some(bound) = bind_checked_event(matched_row, op_dict_digest, item.capture_digest, ev) {
                         item.has_binding = true
                         item.binding = bound
-                        if item.fact_id == "" { item.fact_id = build_json_text(matched_row, "fact_id") }
-                        if item.build_id == "" { item.build_id = build_json_text(matched_row, "build_id") }
+                        if item.fact_id == "" { item.fact_id = row_fact_id }
+                        if item.build_id == "" { item.build_id = row_build_id }
                     } else {
                         item.has_binding = true
                         item.binding = ObservationBinding {
                             operation_id: item.operation_id,
                             operation_dictionary_digest: op_dict_digest,
+                            build_id: row_build_id, fact_id: row_fact_id,
                             site_key: "", vc_key: "", fact_receipt: "",
-                            code_epoch: item.code_epoch, capture_digest: cap_d,
+                            code_epoch: item.code_epoch, capture_digest: item.capture_digest,
                             witness_event: ev.event_id, check_kind: item.check_kind,
                             check_outcome: ev.kind, premise_known_mask: 0, premise_pass_mask: 0,
                             required_planes: 1, evidence_complete: false,
                         }
+                        if item.fact_id == "" { item.fact_id = row_fact_id }
+                        if item.build_id == "" { item.build_id = row_build_id }
                     }
                 } else {
                     item.has_binding = true
                     item.binding = ObservationBinding {
                         operation_id: item.operation_id,
                         operation_dictionary_digest: op_dict_digest,
+                        build_id: "", fact_id: "",
                         site_key: "", vc_key: "", fact_receipt: "",
                         code_epoch: item.code_epoch, capture_digest: item.capture_digest,
                         witness_event: item.witness_event, check_kind: item.check_kind,
@@ -2342,7 +2485,9 @@ fn driver_verify_reconcile_cli(argv: DomainVec[String], out: fn(String) -> bool,
                 }
             }
 
-            // RFC §21.3 step 4: Deduplicate incidents by (capture_digest, witness_event, fact_id).
+            // RFC §21.3 step 4: Deduplicate ONLY already-classified terminal incidents
+            // by (capture_digest, witness_event, fact_id). Incomplete probe_gap events
+            // are never added to `existing_dedup`, so upgraded complete evidence proceeds.
             let cap_key = if item.capture_digest != "" { item.capture_digest }
                 else if item.has_witness && item.witness.raw_witness_sha256 != "" { item.witness.raw_witness_sha256 }
                 else { sha256_hex(raw_obs) }
@@ -2351,7 +2496,6 @@ fn driver_verify_reconcile_cli(argv: DomainVec[String], out: fn(String) -> bool,
                 else { item.observation_id }
             let f_key = if item.fact_id != "" { item.fact_id } else { item.fn_name }
             let dkey = quarantine_dedup_key(cap_key, ev_key, f_key)
-            new_dedup_keys.push(dkey)
             if quarantine_store_dir != "" && existing_dedup.contains(dkey) {
                 item.destroy()
                 continue
@@ -2363,6 +2507,7 @@ fn driver_verify_reconcile_cli(argv: DomainVec[String], out: fn(String) -> bool,
                 cli_kobs
             }
             observations.push(item)
+            obs_dedup_candidates.push(dkey)
             kobs_list.push(item_kobs)
         }
     }
@@ -2386,32 +2531,114 @@ fn driver_verify_reconcile_cli(argv: DomainVec[String], out: fn(String) -> bool,
         }
     }
 
-    // RFC §21.6: If concrete replay still reproduces the old failure on the
-    // candidate fix, refuse to clear quarantine.
-    let replay_blocks_recovery = replay_report_path != "" && ev3.replay_failure_reproduced && recoveries.len() > 0
+    // RFC §21.6: Validate concrete replay recovery evidence bound to the preserved
+    // witness, candidate build, artifact digest, epoch, and operation before
+    // applying recovery. Missing, incomplete, mismatched, or reproducing replay
+    // evidence blocks quarantine clearance.
     let active_recoveries = DomainVec[RecoveryReceiptInput].new()
-    defer active_recoveries.drop()
-    if !replay_blocks_recovery {
-        for r in recoveries { active_recoveries.push(r) }
+    let rejected_replay_recoveries = DomainVec[RecoveryDecisionRecord].new()
+    defer {
+        active_recoveries.drop()
+        rejected_replay_recoveries.drop()
     }
-
-    let mut report = conflict_reconcile(ledger, observations, kobs_list, active_recoveries)
-    defer report.destroy()
-    if replay_blocks_recovery {
-        for r in recoveries {
-            let fid = if r.target_fact_ids.len() > 0 { r.target_fact_ids.index_get(0) } else { "<unspecified>" }
-            report.recoveries.push(RecoveryDecisionRecord {
+    let require_replay_evidence = (quarantine_store_dir != "" || replay_report_path != "") && recoveries.len() > 0
+    for r in recoveries {
+        if !require_replay_evidence {
+            active_recoveries.push(r)
+            continue
+        }
+        let fid = if r.target_fact_ids.len() > 0 { r.target_fact_ids.index_get(0) } else { "<unspecified>" }
+        let mut rej_out = ""
+        let mut rej_det = ""
+        if replay_report_path == "" {
+            rej_out = "rejected_missing_replay_evidence"
+            rej_det = "quarantine store recovery requires validated --replay-report bound to candidate build, artifact, epoch, operation, and preserved witness"
+        } else if ev3.replay_failure_reproduced {
+            rej_out = "rejected_replay_reproduced"
+            rej_det = "concrete replay still reproduced the failure on the candidate build; quarantine preserved"
+        } else if replay_schema != "kova.evidence.v3" || !ev3.replay_sut_executed ||
+                  !ev3.replay_deterministic || ev3.replay_achieved != "R3" {
+            rej_out = "rejected_incomplete_replay_evidence"
+            rej_det = "recovery requires deterministic concrete R3 replay evidence (`sut_executed=true`, `achieved=R3`, `failure_reproduced=false`)"
+        } else if replay_build_id == "" || replay_build_id != r.build_id {
+            rej_out = "rejected_replay_build_mismatch"
+            rej_det = "replay report build_id `" + replay_build_id + "` does not match recovery candidate build_id `" + r.build_id + "`"
+        } else if replay_artifact_digest.len() != 64 || (r.artifact_digest != "" && replay_artifact_digest != r.artifact_digest) {
+            rej_out = "rejected_replay_artifact_mismatch"
+            rej_det = "replay report missing valid 64-hex artifact_digest or disagrees with recovery candidate artifact_digest"
+        } else if replay_code_epoch == "" || (r.code_epoch != "" && replay_code_epoch != r.code_epoch) {
+            rej_out = "rejected_replay_epoch_mismatch"
+            rej_det = "replay report code_epoch `" + replay_code_epoch + "` missing or disagrees with recovery candidate code_epoch `" + r.code_epoch + "`"
+        } else if replay_operation_id == 0 || (r.operation_id > 0 && replay_operation_id != r.operation_id) {
+            rej_out = "rejected_replay_operation_mismatch"
+            rej_det = "replay report operation_id missing or disagrees with recovery target operation"
+        } else {
+            // Check op-dict binding if --op-dict is supplied: replay_operation_id must target one of r.target_fact_ids.
+            if op_dict_rows.len() > 0 && r.target_fact_ids.len() > 0 {
+                let want_op = fmt_i64(builtin.to[i64](replay_operation_id))
+                let mut op_fact = ""
+                for row in op_dict_rows {
+                    if build_json_raw(row, "operation_id") == want_op {
+                        op_fact = build_json_text(row, "fact_id")
+                        break
+                    }
+                }
+                let mut op_in_targets = false
+                for tf in r.target_fact_ids {
+                    if tf == op_fact { op_in_targets = true; break }
+                }
+                if op_fact == "" || !op_in_targets {
+                    rej_out = "rejected_replay_operation_mismatch"
+                    rej_det = "replay report operation_id does not resolve to any target fact in recovery receipt"
+                }
+            }
+            // Check preserved witness lineage binding when the ledger holds preserved witnesses.
+            if rej_out == "" && ledger.preserved_witnesses.len() > 0 {
+                let mut witness_bound = false
+                for pw in ledger.preserved_witnesses {
+                    let pw_sha = pw.raw_witness_sha256
+                    if pw_sha == "" { continue }
+                    if replay_witness_digest == pw_sha || replay_capture_digest == pw_sha {
+                        witness_bound = true
+                        break
+                    }
+                    for rf in replay_evidence_refs {
+                        if rf == pw_sha { witness_bound = true; break }
+                    }
+                    if witness_bound { break }
+                }
+                if r.witness_digest != "" && replay_witness_digest != r.witness_digest {
+                    witness_bound = false
+                }
+                if !witness_bound {
+                    rej_out = "rejected_replay_witness_mismatch"
+                    rej_det = "replay report is not bound to any preserved quarantine witness digest"
+                }
+            }
+        }
+        if rej_out != "" {
+            rejected_replay_recoveries.push(RecoveryDecisionRecord {
                 receipt_id: r.receipt_id,
                 fact_id: fid,
                 accepted: false,
-                outcome: "rejected_replay_reproduced",
-                detail: "concrete replay still reproduced the failure on the candidate build; quarantine preserved",
+                outcome: rej_out,
+                detail: rej_det,
                 prior_build_id: "",
                 new_build_id: r.build_id,
                 receipt_digest: r.receipt_digest,
                 invalidation_digest: r.invalidation_digest,
-                preserved_witness_count: report.ledger.preserved_witnesses.len(),
+                preserved_witness_count: ledger.preserved_witnesses.len(),
             })
+        } else {
+            active_recoveries.push(r)
+        }
+    }
+
+    let mut report = conflict_reconcile(ledger, observations, kobs_list, active_recoveries)
+    defer report.destroy()
+    if rejected_replay_recoveries.len() > 0 {
+        for rr in rejected_replay_recoveries {
+            report.recoveries.push(rr)
             report.recovery_rejected_count += 1
         }
         report.verdict = "RECOVERY_REJECTED"
@@ -2419,9 +2646,19 @@ fn driver_verify_reconcile_cli(argv: DomainVec[String], out: fn(String) -> bool,
         report.exit_code = VERIFY_CONFLICT_EXIT_QUARANTINED
     }
 
+    // Record dedup keys ONLY for terminal/complete observation decisions (never probe_gap / unknown_fact).
+    let mut di: i64 = 0
+    while di < report.decisions.len() && di < obs_dedup_candidates.len() {
+        let dec = report.decisions.index_get(di)
+        if dec.classification != "probe_gap" && dec.classification != "unknown_fact" {
+            new_dedup_keys.push(obs_dedup_candidates.index_get(di))
+        }
+        di += 1
+    }
+
     if quarantine_store_dir != "" {
         let rep_json_for_store = conflict_format_json(report)
-        let has_changes = observations.len() > 0 || active_recoveries.len() > 0 || existing_store_gen == 0
+        let has_changes = new_dedup_keys.len() > 0 || report.recovery_accepted_count > 0 || existing_store_gen == 0
         let commit_res = quarantine_store_commit(QuarantineStoreCommitInput {
             store_dir: quarantine_store_dir,
             ledger: report.ledger,
@@ -2432,6 +2669,9 @@ fn driver_verify_reconcile_cli(argv: DomainVec[String], out: fn(String) -> bool,
             witness_replay_json: replay_raw,
             witness_digest: first_witness_digest,
             has_new_changes: has_changes,
+            expected_base_generation: existing_store_gen,
+            allow_recovery_clear: report.recovery_accepted_count > 0,
+            hold_lock: false,
         }) catch cerr {
             return driver_write("kova verify reconcile: error: failed to commit --quarantine-store `" + quarantine_store_dir + "`: " + cerr + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
         }

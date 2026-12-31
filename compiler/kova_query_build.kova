@@ -65,7 +65,7 @@ import stage1.rts.hir_capture.{rts_analyze_hir_with_body_hashes, RtsBodyHash}
 import stage1.rts.sidecars.{digest_to_hex, RtsNodeDigest, RtsSidecarV1}
 import stage1.rts.dep_graph.{rts_pir_body_digest}
 import stage1.rts.test_cas.{IoManifestDigestEntry, ShadowTestOutcome, TestCasStore, hash_toolchain_id, load_package_rts, load_shadow_counters, parse_shadow_test_outcomes, persist_package_rts}
-import driver_build.{build_load_obs_quarantine, build_prove_package, build_validate_translation}
+import driver_build.{build_load_obs_quarantine, build_prove_package, build_prove_packages, build_revalidate_obs_quarantine, build_validate_translation}
 import stage1.verify.z3_runner.{z3_resolve_solver}
 import stage1.pir.pco_verified_facts.{pco_parse_verified_facts_json}
 import stage1.pir.pir_range_bce.{pir_proof_stats}
@@ -5534,14 +5534,16 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         ptr_align: qdb_u32(resolved_ptr_bytes),
         max_copy_bytes: 64
     }
-    let cache_target = compiler_id + "\n" + qbuild_resolve_direct_triple(target_triple) +
+    let proof_cache_target = compiler_id + "\n" + qbuild_resolve_direct_triple(target_triple) +
         "\n" + query_semantic_policy_fingerprint(
             env_get("KOVA_ASPECT_MODE") ?? "",
             env_get("KOVA_REQUIRE_TYPE_OPENNESS") ?? "",
             query_cleanup_verify_enabled(),
             sess.share_generics,
-        ) + obs_q_key + obs_cm_key
+        )
+    let cache_target = proof_cache_target + obs_q_key + obs_cm_key
     qdb_cfg.cache_salt = query_hash_fnv64(cache_target)
+    qdb_cfg.proof_config_salt = query_hash_fnv64(proof_cache_target)
     if !str_eq(emit_analysis_path, "") || validate_tv {
         qdb_cfg.max_artifact_entries = 0
         qdb_cfg.max_ast_entries = 0
@@ -5597,6 +5599,9 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         } else { "" }
         st_cfg.config.cache_salt = query_hash_fnv64(
             cache_target + "\n" + graph.trusted_pure_ffi_csv + allow_unsafe_salt
+        )
+        st_cfg.config.proof_config_salt = query_hash_fnv64(
+            proof_cache_target + "\n" + graph.trusted_pure_ffi_csv + allow_unsafe_salt
         )
         let mut st_box = db.state
         st_box.index_set(0, st_cfg)
@@ -5848,16 +5853,24 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                 let _ = db.query_pkg_artifact(pid) catch err { return qbuild_err(err) }
             }
         } else if let Some(solver) = z3_resolve_solver("") {
+            let prove_pids = DomainVec[u32].with_capacity(graph.user_pkg_ids.len())
+            defer prove_pids.drop()
             for pid in graph.user_pkg_ids {
                 if qbuild_is_sysroot_pkg(db, pid) { continue }
-                let count = build_prove_package(db, pid, solver) catch err { return qbuild_err(err) }
-                consumed += count
+                prove_pids.push(pid)
+            }
+            let (count, dict_json, fail_reason) = build_prove_packages(db, prove_pids, solver) catch err { return qbuild_err(err) }
+            consumed = count
+            if fail_reason != "" {
+                let _ = stage1_stderr("PCO: " + fail_reason + "\n")
+                cfg.codegen_mode = cfg.codegen_mode + "\npco-fail-closed=" + blake3_hex(fail_reason)
+            }
+            for pid in prove_pids {
                 if let Some(snapshot) = db.query_pco_plan(pid) {
                     cfg.codegen_mode = cfg.codegen_mode + "\npco=" + snapshot.receipt
                 }
             }
             if emit_op_dict_path != "" {
-                let dict_json = db.build_obs_operation_dictionary_json(graph.entry_pkg_id, "", 1) catch err { return qbuild_err(err) }
                 let dict_bytes = DomainBytes.from_str(dict_json) catch { return qbuild_err("cannot allocate operation dictionary") }
                 defer dict_bytes.drop()
                 qbuild_write_file_bytes(emit_op_dict_path, dict_bytes) catch err { return qbuild_err(err) }
@@ -5936,6 +5949,11 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             if !pr.was_green {
                 match flush_pkg_to_cache(qdb_cache_dir, db, pr.pkg_id) { Ok(_) => {}, Err(_) => {} }
             }
+        }
+    }
+    if has_pco_facts && obs_q_state.active && !obs_q_state.invalid && resolved_qstore != "" {
+        build_revalidate_obs_quarantine(resolved_qstore, obs_q_state.generation, obs_q_state.policy_digest) catch rerr {
+            return qbuild_err(rerr)
         }
     }
     if !str_eq(emit_cbpir_path, "") {
@@ -6362,6 +6380,11 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         }
         // Hold the per-canonical-output publication lock across executable install,
         // sidecar/sym swaps, identity verification, and cache/manifest writes.
+        if has_pco_facts && obs_q_state.active && !obs_q_state.invalid && resolved_qstore != "" {
+            build_revalidate_obs_quarantine(resolved_qstore, obs_q_state.generation, obs_q_state.policy_digest) catch rerr {
+                return qbuild_err(rerr)
+            }
+        }
         let pub_lock = qbuild_output_lock_acquire(out_abs) catch lerr { return qbuild_err(lerr) }
         defer qbuild_output_lock_release(pub_lock)
         installed_out_st = qbuild_publish_staged_bundle(stage_dir, tmp_out, output, want_sidecar) catch ierr {

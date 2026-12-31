@@ -1,4 +1,14 @@
 #include "obs_runtime_hooks.h"
+#include <inttypes.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#if defined(_MSC_VER)
+#define KOVA_OBS_TLS __declspec(thread)
+#else
+#define KOVA_OBS_TLS _Thread_local
+#endif
 
 uint64_t obs_next_incarnation(void) {
     static _Atomic uint64_t next = 1;
@@ -7,7 +17,7 @@ uint64_t obs_next_incarnation(void) {
 
 #include <kova/runtime/kova_obs_v3.h>
 extern uint64_t keel_monotonic_now_ns(void);
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(_MSC_VER)
 __attribute__((weak)) bool kova_obs_active(void) { return false; }
 __attribute__((weak)) bool kova_obs_legacy(void) { return false; }
 __attribute__((weak)) bool kova_obs_is_elevated(void) { return false; }
@@ -357,4 +367,196 @@ emit:
     if (data.owner) e.flags |= OBS_OWNER;
     uint16_t kind = action == 3 ? OBS_RELEASE : action == 2 ? OBS_RETIRE : OBS_LOCK + (action == 0);
     obs_edge(kind, &id, data.hold, data.owner, e);
+}
+
+/* ── Bounded Shadow & Canary Observation Hooks (RFC §20.3) ──────────────── */
+
+enum {
+    KOVA_OBS_CHECK_CANARY_MODE = 2,
+    KOVA_OBS_CHECK_SHADOW_MODE = 3,
+    KOVA_OBS_EV_CHECK_CANARY = 0x1200,
+    KOVA_OBS_EV_CHECK_PASS = 0x1201,
+    KOVA_OBS_EV_CHECK_FAIL = 0x1202,
+    KOVA_OBS_EV_SHADOW_DIVERGENCE = 0x1204,
+    KOVA_OBS_EV_CHECK_BUDGET_EXHAUSTED = 0x1205,
+};
+
+typedef struct {
+    uint64_t start_ns;
+    uint64_t spent_ns;
+    uint32_t count;
+    uint32_t exhausted_emitted;
+    uint64_t occurrence;
+    uint64_t incarnation;
+    uint64_t seq;
+} kova_shadow_window_t;
+
+static KOVA_OBS_TLS kova_shadow_window_t g_shadow_win;
+
+static bool kova_shadow_sample(uint32_t op_id, uint64_t incarnation, uint64_t occurrence) {
+    if (op_id == 0) return false;
+    if (occurrence == 0) return true;
+    const char *env_every = getenv("KOVA_OBS_SHADOW_SAMPLE_EVERY_N");
+    uint64_t mask = 1023;
+    if (env_every && *env_every) {
+        unsigned long long n = strtoull(env_every, NULL, 10);
+        if (n <= 1) return true;
+        mask = (uint64_t)(n - 1);
+    }
+    uint64_t salt = (uint64_t)op_id ^ incarnation ^ (incarnation >> 32);
+    return ((occurrence ^ salt ^ (salt >> 10)) & mask) == 0;
+}
+
+static bool kova_shadow_admit(kova_shadow_window_t *w, uint64_t now, uint32_t projection_bytes) {
+    if (now < w->start_ns || projection_bytes > 64) return false;
+    if (w->start_ns == 0 || now - w->start_ns >= 100000000ULL) {
+        w->start_ns = now;
+        w->spent_ns = 0;
+        w->count = 0;
+        w->exhausted_emitted = 0;
+    }
+    if (w->count >= 256 || w->spent_ns >= 100000ULL) return false;
+    w->count += 1;
+    return true;
+}
+
+static void kova_shadow_charge(kova_shadow_window_t *w, uint64_t elapsed) {
+    if (elapsed >= 100000ULL || w->spent_ns >= 100000ULL - elapsed) {
+        w->spent_ns = 100000ULL;
+    } else {
+        w->spent_ns += elapsed;
+    }
+}
+
+static void kova_shadow_emit_event(uint32_t op_id, uint16_t check_kind, uint16_t outcome,
+                                   uint64_t ticket, uint64_t premise_known, uint64_t premise_pass) {
+    uint64_t aux = (premise_known & 1ULL) | ((premise_pass & 1ULL) << 1);
+    obs_runtime_event(outcome, keel_carrier_current_owner_id(), op_id, ticket, aux, check_kind);
+    const char *sink = getenv("KOVA_OBS_CHECK_EVENTS_FILE");
+    if (sink && *sink) {
+        FILE *f = fopen(sink, "ab");
+        if (f) {
+            fprintf(f,
+                "{\"operation_id\":%" PRIu32 ",\"check_kind\":%" PRIu16 ",\"check_outcome\":%" PRIu16
+                ",\"ticket\":%" PRIu64 ",\"attempt\":%" PRIu64
+                ",\"premise_known_mask\":%" PRIu64 ",\"premise_pass_mask\":%" PRIu64
+                ",\"witness_event\":\"rt-ev-%" PRIu64 "\",\"identity_valid\":true}\n",
+                op_id, check_kind, outcome, ticket, ticket, premise_known, premise_pass, ticket);
+            fclose(f);
+        }
+    }
+}
+
+static bool kova_ref_arith_i64(int64_t op_kind, int64_t lhs, int64_t rhs, int64_t *out) {
+#if defined(__GNUC__) || defined(__clang__)
+    if (op_kind == 7) return !__builtin_add_overflow(lhs, rhs, out);
+    if (op_kind == 8) return !__builtin_sub_overflow(lhs, rhs, out);
+    if (op_kind == 9) return !__builtin_mul_overflow(lhs, rhs, out);
+    if (op_kind == 40) return !__builtin_sub_overflow((int64_t)0, lhs, out);
+#else
+    if (op_kind == 7) {
+        if ((rhs > 0 && lhs > INT64_MAX - rhs) || (rhs < 0 && lhs < INT64_MIN - rhs)) return false;
+        *out = lhs + rhs; return true;
+    }
+    if (op_kind == 8) {
+        if ((rhs < 0 && lhs > INT64_MAX + rhs) || (rhs > 0 && lhs < INT64_MIN + rhs)) return false;
+        *out = lhs - rhs; return true;
+    }
+    if (op_kind == 9) {
+        if (lhs == 0 || rhs == 0) { *out = 0; return true; }
+        if (lhs == -1 && rhs == INT64_MIN) return false;
+        if (rhs == -1 && lhs == INT64_MIN) return false;
+        int64_t p = (int64_t)((uint64_t)lhs * (uint64_t)rhs);
+        if (p / rhs != lhs) return false;
+        *out = p; return true;
+    }
+    if (op_kind == 40) {
+        if (lhs == INT64_MIN) return false;
+        *out = -lhs; return true;
+    }
+#endif
+    *out = 0;
+    return false;
+}
+
+int64_t kova_obs_shadow_observe_i64(int64_t op_id_in, int64_t check_mode, int64_t op_kind,
+                                    int64_t lhs, int64_t rhs, int64_t checked_result) {
+    if (op_id_in <= 0) return checked_result;
+    uint32_t op_id = (uint32_t)op_id_in;
+    kova_shadow_window_t *w = &g_shadow_win;
+    if (w->incarnation == 0) w->incarnation = obs_next_incarnation();
+    uint64_t occ = w->occurrence++;
+    if (check_mode == KOVA_OBS_CHECK_SHADOW_MODE) {
+        if (!kova_shadow_sample(op_id, w->incarnation, occ)) return checked_result;
+        uint64_t t0 = keel_monotonic_now_ns();
+        if (!kova_shadow_admit(w, t0, 24)) {
+            if (!w->exhausted_emitted) {
+                w->exhausted_emitted = 1;
+                uint64_t ticket = ++w->seq;
+                kova_shadow_emit_event(op_id, 1, KOVA_OBS_EV_CHECK_BUDGET_EXHAUSTED, ticket, 0, 0);
+            }
+            return checked_result;
+        }
+        int64_t ref_val = 0;
+        bool ref_ok = kova_ref_arith_i64(op_kind, lhs, rhs, &ref_val);
+        bool diverged = (!ref_ok || ref_val != checked_result);
+        const char *force_div = getenv("KOVA_OBS_SHADOW_FORCE_DIVERGE_OP");
+        if (force_div && *force_div && strtoull(force_div, NULL, 10) == (unsigned long long)op_id) {
+            diverged = true;
+        }
+        uint64_t t1 = keel_monotonic_now_ns();
+        kova_shadow_charge(w, t1 >= t0 ? (t1 - t0) : 1ULL);
+        uint64_t ticket = ++w->seq;
+        kova_shadow_emit_event(op_id, 1,
+            diverged ? KOVA_OBS_EV_SHADOW_DIVERGENCE : KOVA_OBS_EV_CHECK_PASS,
+            ticket, 1, 1);
+    } else if (check_mode == KOVA_OBS_CHECK_CANARY_MODE) {
+        uint64_t t0 = keel_monotonic_now_ns();
+        if (!kova_shadow_admit(w, t0, 16)) {
+            if (!w->exhausted_emitted) {
+                w->exhausted_emitted = 1;
+                uint64_t ticket = ++w->seq;
+                kova_shadow_emit_event(op_id, 1, KOVA_OBS_EV_CHECK_BUDGET_EXHAUSTED, ticket, 0, 0);
+            }
+            return checked_result;
+        }
+        uint64_t ticket = ++w->seq;
+        kova_shadow_emit_event(op_id, 1, KOVA_OBS_EV_CHECK_PASS, ticket, 1, 1);
+        uint64_t t1 = keel_monotonic_now_ns();
+        kova_shadow_charge(w, t1 >= t0 ? (t1 - t0) : 1ULL);
+    }
+    return checked_result;
+}
+
+int64_t kova_obs_shadow_observe_bounds(int64_t op_id_in, int64_t check_mode, int64_t idx) {
+    if (op_id_in <= 0) return idx;
+    uint32_t op_id = (uint32_t)op_id_in;
+    kova_shadow_window_t *w = &g_shadow_win;
+    if (w->incarnation == 0) w->incarnation = obs_next_incarnation();
+    uint64_t occ = w->occurrence++;
+    if (check_mode == KOVA_OBS_CHECK_SHADOW_MODE && !kova_shadow_sample(op_id, w->incarnation, occ)) {
+        return idx;
+    }
+    uint64_t t0 = keel_monotonic_now_ns();
+    if (!kova_shadow_admit(w, t0, 16)) {
+        if (!w->exhausted_emitted) {
+            w->exhausted_emitted = 1;
+            uint64_t ticket = ++w->seq;
+            kova_shadow_emit_event(op_id, 2, KOVA_OBS_EV_CHECK_BUDGET_EXHAUSTED, ticket, 0, 0);
+        }
+        return idx;
+    }
+    bool diverged = false;
+    const char *force_div = getenv("KOVA_OBS_SHADOW_FORCE_DIVERGE_OP");
+    if (check_mode == KOVA_OBS_CHECK_SHADOW_MODE && force_div && *force_div &&
+        strtoull(force_div, NULL, 10) == (unsigned long long)op_id) {
+        diverged = true;
+    }
+    uint64_t ticket = ++w->seq;
+    kova_shadow_emit_event(op_id, 2,
+        diverged ? KOVA_OBS_EV_SHADOW_DIVERGENCE : KOVA_OBS_EV_CHECK_PASS,
+        ticket, 1, 1);
+    uint64_t t1 = keel_monotonic_now_ns();
+    kova_shadow_charge(w, t1 >= t0 ? (t1 - t0) : 1ULL);
+    return idx;
 }

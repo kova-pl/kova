@@ -17,7 +17,7 @@ import kova_query_model
 import stage1.pir.pco_plan.{PcoContext, PcoEvidence, SiteCheckMode}
 import stage1.pir.cbpir_emit.{pco_prepare, pco_site}
 import stage1.obs_operation_dictionary.{OperationDescriptor, operation_rows, kop3_encode}
-import stage1.verify.obs_quarantine.{QuarantinePolicy, quarantine_matches_row}
+import stage1.verify.obs_quarantine.{QuarantinePolicy, quarantine_matches_row, quarantine_resolve_live_rows}
 import stage1.verify.proof_api
 import stage1.verify.hir_to_smt.{hir_build_fn_vcs}
 import stage1.verify.z3_runner.{z3_run_smt2, VERIFY_STATUS_PROVED, VERIFY_STATUS_FAILED}
@@ -25,7 +25,7 @@ import std.collections.{Vec}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.bytes.{DomainBytes, domain_byte_string}
-import std.crypto.{sha256_hex_bytes}
+import std.crypto.{sha256_hex, sha256_hex_bytes}
 import std.fmt.{fmt_i64, fmt_u64}
 import std.text.{starts_with, ends_with}
 import stage1.build_dag_json.{build_json_text, build_json_raw, build_canonical_json, build_quote}
@@ -2445,7 +2445,8 @@ impl QueryDb {
         for dep in upstream {
             closure = query_hash_blake3_hex(closure + proof_source(self, dep))
         }
-        let config = query_u64_hex(cfg.cache_salt) + "/" + fmt_i64(qdb_i64(t.ptr_size)) + "/" +
+        let psalt = if cfg.proof_config_salt != 0 { cfg.proof_config_salt } else { cfg.cache_salt }
+        let config = query_u64_hex(psalt) + "/" + fmt_i64(qdb_i64(t.ptr_size)) + "/" +
             fmt_i64(qdb_i64(t.ptr_align)) + "/" + fmt_i64(qdb_i64(t.max_copy_bytes)) +
             (if cfg.emit_contracts { "/checked/" } else { "/release/" }) + t.trusted_pure_ffi_csv
         return PcoContext { source_digest: source, dependency_digest: closure, target: t.triple, config: config, pointer_bytes: t.ptr_size }
@@ -2519,27 +2520,97 @@ impl QueryDb {
         return false
     }
 
-    // Only this boundary produces rows, directly from the current HIR and the
-    // verifier's own goals and solver results. No external row enters it.
-    pub fn publish_verified_proof_bundle(self, pid: u32, solver: String) -> i64 {
-        self.clear_proof_facts(pid)
-        self.clear_pkg_artifact(qdb_i64(pid))
-        if self.obs_quarantine_invalid() { return 0 }
-        if !self.query_pkg_hir(pid) { return 0 }
-        let he = self.pkg_hirs.index_get(qdb_i64(pid))
-        if !he.has_hir || he.error_count != 0 { return 0 }
-        let ctx = self.query_proof_context(pid)
-        let raw_rows = DomainVec[PcoEvidence].new()
-        defer raw_rows.drop()
-        for body in he.hir.bodies { build_prove_body(he.hir, ctx, body, solver, raw_rows) }
-        if raw_rows.len() == 0 { return 0 }
+    // Build-wide two-phase verified proof bundle publication (RFC §20.1 & §21.5):
+    // 1. Prove all participating packages.
+    // 2. Assign stable build-wide operation IDs (1..N) ONCE across all participating
+    //    packages BEFORE quarantine filtering so surviving operations are never renumbered.
+    // 3. Serialize the complete build-wide operation dictionary covering all participating packages.
+    // 4. Resolve EVERY active quarantine entry against the complete live build; fail closed
+    //    (0 elisions across all packages) if ANY active quarantine entry cannot be mapped.
+    // 5. Publish surviving per-package proof plans preserving exact build-wide operation IDs.
+    pub fn publish_build_verified_proof_bundles(
+        self,
+        pids: DomainVec[u32],
+        solver: String,
+        build_id: String,
+        code_epoch: u64,
+    ) -> Result[(i64, String, String), String] {
+        for pid in pids {
+            self.clear_proof_facts(pid)
+            self.clear_pkg_artifact(qdb_i64(pid))
+        }
+        if self.obs_quarantine_invalid() {
+            return Ok((0, "{\"schema\":\"kova.obs.op_dict.v1\",\"build_id\":" + build_quote(build_id) +
+                ",\"code_epoch\":" + fmt_u64(code_epoch) + ",\"dictionary_digest\":\"\",\"rows\":[]}\n",
+                self.state.index_get(0).obs_quarantine_policy.error))
+        }
 
-        // Assign deterministic build-local operation IDs (1..N) by canonical
-        // (site_key, vc_key) order before applying subtractive quarantine.
-        let sorted_keys = DomainVec[String].with_capacity(raw_rows.len())
+        // Phase 1: Prove all participating user packages.
+        let all_pids = DomainVec[u32].new()
+        let all_rows = DomainVec[PcoEvidence].new()
+        let all_site_keys = DomainVec[String].new()
+        let all_vc_keys = DomainVec[String].new()
+        let all_fn_names = DomainVec[String].new()
+        let all_link_names = DomainVec[String].new()
+        let all_pkg_names = DomainVec[String].new()
+        let pkg_receipts = DomainMap[i64, String].new()
+        let pkg_src_digests = DomainMap[i64, String].new()
+        let pkg_dep_digests = DomainMap[i64, String].new()
+        defer {
+            all_pids.drop(); all_rows.drop()
+            all_site_keys.drop(); all_vc_keys.drop()
+            all_fn_names.drop(); all_link_names.drop(); all_pkg_names.drop()
+            pkg_receipts.drop(); pkg_src_digests.drop(); pkg_dep_digests.drop()
+        }
+
+        for pid in pids {
+            if !self.query_pkg_hir(pid) { continue }
+            let he = self.pkg_hirs.index_get(qdb_i64(pid))
+            if !he.has_hir || he.error_count != 0 { continue }
+            let ctx = self.query_proof_context(pid)
+            let pkg_rows = DomainVec[PcoEvidence].new()
+            defer pkg_rows.drop()
+            for body in he.hir.bodies { build_prove_body(he.hir, ctx, body, solver, pkg_rows) }
+            if pkg_rows.len() == 0 { continue }
+            let pid_k = qdb_i64(pid)
+            let _ = pkg_src_digests.insert(pid_k, ctx.source_digest)
+            let _ = pkg_dep_digests.insert(pid_k, ctx.dependency_digest)
+            // Compute canonical pre-filter package receipt for dictionary binding.
+            let rkeys = DomainVec[String].with_capacity(pkg_rows.len())
+            defer rkeys.drop()
+            for row in pkg_rows {
+                rkeys.push(row.fact.site_key.format() + "\x1f" + row.outcome.vc_key.format() +
+                    "\x1f" + row.outcome.dep_digest + "\x1f" + ctx.target)
+            }
+            rkeys.sort_by(proof_key_less)
+            let mut rblob = "kova.pco.v2\n" + ctx.source_digest + "\n" + ctx.dependency_digest + "\n" + ctx.target + "\n" + ctx.config + "\n"
+            for rk in rkeys { rblob = rblob + rk + "\n" }
+            let _ = pkg_receipts.insert(pid_k, sha256_hex(rblob))
+
+            for item in pkg_rows {
+                let f = he.hir.funcs.index_get(hir_i64(item.function_id))
+                all_pids.push(pid)
+                all_rows.push(item)
+                all_site_keys.push(item.fact.site_key.format())
+                all_vc_keys.push(item.outcome.vc_key.format())
+                all_fn_names.push(he.hir.pool.sym_text(f.name_sym))
+                all_link_names.push(he.hir.pool.sym_text(f.link_sym))
+                all_pkg_names.push(he.hir.module.pkg_name)
+            }
+        }
+
+        let st = self.state.index_get(0)
+        if all_rows.len() == 0 {
+            let empty_dict = "{\"schema\":\"kova.obs.op_dict.v1\",\"build_id\":" + build_quote(build_id) +
+                ",\"code_epoch\":" + fmt_u64(code_epoch) + ",\"dictionary_digest\":\"\",\"rows\":[]}\n"
+            return Ok((0, empty_dict, ""))
+        }
+
+        // Phase 2: Assign stable build-wide operation IDs (1..N) ONCE across all packages.
+        let sorted_keys = DomainVec[String].with_capacity(all_rows.len())
         defer sorted_keys.drop()
-        for row in raw_rows {
-            sorted_keys.push(row.fact.site_key.format() + "\x1f" + row.outcome.vc_key.format())
+        for i in 0..all_rows.len() {
+            sorted_keys.push(all_site_keys.index_get(i) + "\x1f" + all_vc_keys.index_get(i))
         }
         sorted_keys.sort_by(proof_key_less)
         let op_ids = DomainMap[String, u32].with_capacity(sorted_keys.len() + 1)
@@ -2548,7 +2619,80 @@ impl QueryDb {
             let _ = op_ids.insert(sorted_keys.index_get(i), builtin.lossy_to[u32](i + 1))
         }
 
-        let st = self.state.index_get(0)
+        // Phase 3: Build complete build-wide operation dictionary BEFORE quarantine filtering.
+        let first_pid = all_pids.index_get(0)
+        let fallback_bid = pkg_receipts.get(qdb_i64(first_pid)) ?? ""
+        let bid = if build_id != "" { build_id } else { fallback_bid }
+        let dict_items = DomainVec[OperationDescriptor].with_capacity(all_rows.len())
+        defer dict_items.drop()
+        for i in 0..all_rows.len() {
+            let row = all_rows.index_get(i)
+            let pid_k = qdb_i64(all_pids.index_get(i))
+            let sk = row.fact.site_key
+            let site_str = all_site_keys.index_get(i)
+            let vc_str = all_vc_keys.index_get(i)
+            let fn_name = all_fn_names.index_get(i)
+            let pkg_name = all_pkg_names.index_get(i)
+            let oid = op_ids.get(site_str + "\x1f" + vc_str) ?? 0
+            let fk = if row.fact.fact_kind == FactKind.InBounds { "in_bounds" }
+                else if row.fact.fact_kind == FactKind.IsSome { "is_some" } else { "no_overflow" }
+            dict_items.push(OperationDescriptor {
+                operation_id: oid,
+                function_name: fn_name,
+                dependencies: "[]",
+                package_name: pkg_name,
+                function_key: sk.function_key.format(),
+                site_key: site_str,
+                vc_key: vc_str,
+                fact_id: "fact:" + pkg_name + "::" + fn_name + ":" + sk.operation_id,
+                operation_kind: sk.operation_kind,
+                fact_kind: fk,
+                operand_identity: sk.operand_identity,
+                type_identity: sk.type_identity,
+                bit_width: builtin.lossy_to[u32](sk.bit_width),
+                signedness: sk.signedness,
+                source_digest: pkg_src_digests.get(pid_k) ?? "",
+                dependency_digest: pkg_dep_digests.get(pid_k) ?? "",
+                proof_receipt: pkg_receipts.get(pid_k) ?? "",
+                build_id: bid,
+                code_epoch: code_epoch,
+            })
+        }
+        let json_rows = operation_rows(dict_items)?
+        defer json_rows.drop()
+        let kop3 = kop3_encode(json_rows, 16777216)?
+        defer kop3.drop()
+        let dict_digest = sha256_hex_bytes(domain_byte_string(kop3))
+        let mut dict_out = "{\"schema\":\"kova.obs.op_dict.v1\",\"build_id\":" + build_quote(bid) +
+            ",\"code_epoch\":" + fmt_u64(code_epoch) +
+            ",\"dictionary_digest\":" + build_quote(dict_digest) +
+            ",\"rows\":["
+        for i in 0..json_rows.len() {
+            if i > 0 { dict_out = dict_out + "," }
+            dict_out = dict_out + json_rows.index_get(i)
+        }
+        dict_out = dict_out + "]}\n"
+
+        // Phase 4: Resolve EVERY active quarantine entry against the complete live build.
+        // If ANY active entry cannot be mapped to the live build, FAIL CLOSED (0 elisions).
+        let row_quarantined = DomainVec[bool].with_capacity(all_rows.len())
+        defer row_quarantined.drop()
+        for _ in 0..all_rows.len() { row_quarantined.push(false) }
+        if st.obs_quarantine_active {
+            let res = quarantine_resolve_live_rows(
+                st.obs_quarantine_policy,
+                all_site_keys, all_vc_keys, all_fn_names, all_link_names, all_pkg_names,
+            )
+            defer res.destroy()
+            if !res.valid {
+                return Ok((0, dict_out, res.error))
+            }
+            for i in 0..res.row_quarantined.len() {
+                let _ = row_quarantined.set(i, res.row_quarantined.index_get(i))
+            }
+        }
+
+        // Phase 5: Subtractive filtering and per-package publication with exact build-wide IDs.
         let policy_gen = st.obs_quarantine_policy.generation
         let mode = if st.obs_canary_mode == "canary" {
             SiteCheckMode.CheckedCanary
@@ -2560,30 +2704,34 @@ impl QueryDb {
             SiteCheckMode.VerifiedElision
         }
 
-        // RFC §21.5: Filter quarantined operations BEFORE `pco_prepare`.
-        // Quarantine is strictly subtractive and can never add proof authority.
-        let rows = DomainVec[PcoEvidence].with_capacity(raw_rows.len())
-        defer rows.drop()
-        for item in raw_rows {
-            let f = he.hir.funcs.index_get(hir_i64(item.function_id))
-            let fn_name = he.hir.pool.sym_text(f.name_sym)
-            let link_name = he.hir.pool.sym_text(f.link_sym)
-            let site_key = item.fact.site_key.format()
-            let vc_key = item.outcome.vc_key.format()
-            if st.obs_quarantine_active && quarantine_matches_row(
-                st.obs_quarantine_policy, site_key, vc_key, fn_name, link_name, he.hir.module.pkg_name,
-            ) {
-                continue
+        let mut total_published: i64 = 0
+        for pid in pids {
+            let pkg_surviving = DomainVec[PcoEvidence].new()
+            defer pkg_surviving.drop()
+            for i in 0..all_rows.len() {
+                if all_pids.index_get(i) != pid { continue }
+                if row_quarantined.index_get(i) { continue }
+                let mut updated = all_rows.index_get(i)
+                let oid = op_ids.get(all_site_keys.index_get(i) + "\x1f" + all_vc_keys.index_get(i)) ?? 0
+                updated.operation_id = oid
+                updated.policy_generation = policy_gen
+                updated.check_mode = mode
+                pkg_surviving.push(updated)
             }
-            let mut updated = item
-            updated.operation_id = op_ids.get(site_key + "\x1f" + vc_key) ?? 0
-            updated.policy_generation = policy_gen
-            updated.check_mode = mode
-            rows.push(updated)
+            if pkg_surviving.len() > 0 && self.publish_verifier_rows(pid, pkg_surviving) {
+                total_published += pkg_surviving.len()
+            }
         }
-        if rows.len() == 0 { return 0 }
-        if !self.publish_verifier_rows(pid, rows) { return 0 }
-        return rows.len()
+        return Ok((total_published, dict_out, ""))
+    }
+
+    // Single-package convenience wrapper (retains compatibility for direct callers).
+    pub fn publish_verified_proof_bundle(self, pid: u32, solver: String) -> i64 {
+        let one = DomainVec[u32].with_capacity(1)
+        defer one.drop()
+        one.push(pid)
+        let (count, _, _) = self.publish_build_verified_proof_bundles(one, solver, "", 1) catch { return 0 }
+        return count
     }
 
     pub fn build_obs_operation_dictionary_json(self, pid: u32, build_id: String, code_epoch: u64) -> Result[String, String] {

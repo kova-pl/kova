@@ -10,7 +10,7 @@ import build_cas.{build_cache_unsigned, build_cache_lines}
 import driver_stdio.{bmeta_quote}
 import stage1.diagnostics.replay_capsule.{replay_field}
 import stage1.storage.vec.{DomainVec}
-import stage1.storage.bytes.{domain_byte_string}
+import stage1.storage.bytes.{DomainBytes, domain_byte_string}
 import std.testing.replay_sut.{WAKE_ADAPTER, WakeOracle, ReplayOracle, ReplayObservation}
 import std.crypto.{sha256_hex_bytes, sha256_hex}
 import std.json.{JsonCursor}
@@ -50,6 +50,37 @@ fn wake_run(program: String, inputs: DomainVec[String]) -> Result[String, String
 
 fn wake_number(raw: String, field: String) -> Result[u64, String] {
     return build_cache_unsigned(replay_field(raw, field))
+}
+
+fn wake_is_hex64(s: String) -> bool {
+    if s.len() != 64 { return false }
+    for b in s.as_bytes() {
+        let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+        if !ok { return false }
+    }
+    return true
+}
+
+// Verify the SUT executable actually links the production wake transition
+// entrypoint (`kova_replay_wake_decision_v1`) rather than being an unrelated
+// synthetic constant-output worker.
+fn wake_bytes_contain_symbol(bytes: DomainBytes, needle: String) -> bool {
+    let n = bytes.len()
+    let m = needle.len()
+    if m == 0 || n < m { return false }
+    let nb = needle.as_bytes()
+    let first = nb[0]
+    let mut i: i64 = 0
+    while i <= n - m {
+        let b0 = bytes.at(i) ?? 0
+        if b0 == first {
+            let mut j: i64 = 1
+            while j < m && (bytes.at(i + j) ?? 0) == nb[j] { j += 1 }
+            if j == m { return true }
+        }
+        i += 1
+    }
+    return false
 }
 
 fn wake_single(raw: String) -> Result[String, String] {
@@ -124,11 +155,13 @@ pub fn run_wake(raw: String, identity: String, options: ReplayOptions, emit: Str
         }
     }
     if seq < 2 || replay_field(raw, "back_to_state") != "" { return Ok(4) }
+    let witness_digest = replay_field(raw, "witness_digest")
     let mut achieved = "R2"
     let mut reproduced = false
     let mut actual = "null"
     let mut failure = ""
     let mut observation_digest = ""
+    let mut verified_artifact_digest = ""
     let concrete = options.requested == "R3" || options.requested == "R4"
     if concrete {
         if options.adapter != WAKE_ADAPTER || options.artifact == "" { return Ok(4) }
@@ -137,7 +170,27 @@ pub fn run_wake(raw: String, identity: String, options: ReplayOptions, emit: Str
         defer bytes.drop()
         let digest = sha256_hex_bytes(domain_byte_string(bytes))
         if digest != replay_field(sut, "artifact_digest") { return Ok(3) }
-        if host_env_get("KOVA_REPLAY_WAKE_SHA256") != digest { return Ok(7) }
+        // Authenticate capture provenance lineage for concrete R3/R4 execution.
+        let prov = replay_field(raw, "capture_provenance")
+        if prov == "" { return Ok(4) }
+        let prov_bundle = replay_field(prov, "bundle_sha256")
+        let prov_build = replay_field(prov, "build_id")
+        let prov_epoch = replay_field(prov, "code_epoch")
+        let prov_seal = replay_field(prov, "sealed_capture_digest")
+        if !wake_is_hex64(prov_bundle) || prov_build != build || prov_epoch != f"{epoch}" {
+            return Ok(4)
+        }
+        let expected_seal = sha256_hex("kova.capture.seal.v1|" + prov_bundle + "|" + build + "|" +
+            f"{epoch}" + "|" + WAKE_ADAPTER + "|" + digest)
+        if prov_seal != expected_seal { return Ok(3) }
+        // Require trusted registered adapter/build identity AND linked production entrypoint.
+        let reg_entry = host_env_get("KOVA_REPLAY_WAKE_REGISTRY")
+        let expected_reg = WAKE_ADAPTER + "|" + build + "|" + digest
+        let reg_ok = if reg_entry != "" { reg_entry == expected_reg }
+            else { host_env_get("KOVA_REPLAY_WAKE_SHA256") == digest }
+        if !reg_ok { return Ok(7) }
+        if !wake_bytes_contain_symbol(bytes, "kova_replay_wake_decision_v1") { return Ok(4) }
+        verified_artifact_digest = digest
         let mut run: u64 = 0
         while run < options.repeats {
             let output = wake_run(program, args) catch { return Ok(7) }
@@ -173,13 +226,21 @@ pub fn run_wake(raw: String, identity: String, options: ReplayOptions, emit: Str
         }
         if emit != "" { driver_tool_write(emit, regression + "    sut.finish() catch { return 6 }\n    return 0\n}\n")? }
     }
+    let refs_json = if witness_digest != "" {
+        "[" + bmeta_quote(identity) + "," + bmeta_quote(witness_digest) + "]"
+    } else {
+        "[" + bmeta_quote(identity) + "]"
+    }
     println("{\"schema\":\"kova.evidence.v3\",\"incident_id\":" + bmeta_quote(incident) +
         ",\"capture\":{\"build_id\":" + bmeta_quote(build) + ",\"code_epoch\":\"" + f"{epoch}" +
         "\",\"digest\":\"" + identity + "\"},\"coverage\":{},\"replay\":{\"requested\":" + bmeta_quote(options.requested) +
         ",\"achieved\":" + bmeta_quote(achieved) + ",\"adapter_id\":" + bmeta_quote(WAKE_ADAPTER) +
+        ",\"artifact_digest\":" + bmeta_quote(verified_artifact_digest) +
+        ",\"operation_id\":" + f"{op}" +
+        ",\"witness_digest\":" + bmeta_quote(witness_digest) +
         ",\"sut_executed\":" + f"{concrete}" + ",\"deterministic\":true,\"state_after\":" + actual +
         ",\"failure_code\":" + bmeta_quote(failure) + ",\"observation_digest\":" + bmeta_quote(observation_digest) +
-        ",\"failure_reproduced\":" + f"{reproduced}" + "},\"evidence_refs\":[" + bmeta_quote(identity) + "],\"truncated\":false}")
+        ",\"failure_reproduced\":" + f"{reproduced}" + "},\"evidence_refs\":" + refs_json + ",\"truncated\":false}")
     if options.requested == "R4" && !reproduced { return Ok(5) }
     return Ok(0)
 }

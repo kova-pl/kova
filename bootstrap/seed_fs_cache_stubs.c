@@ -244,7 +244,27 @@ static int64_t seed_open_parent_dir(keel_osfs_t *fs, const char *path, size_t le
 
 static void seed_remove_tree(int64_t parent, const char *name) {
 #if defined(_WIN32)
-    (void)parent; (void)name;
+    int64_t child = keel_pal_fs_open_child(parent, name, PAL_FS_DIR);
+    if (child >= 0) {
+        uintptr_t cursor = keel_pal_fs_scan(child);
+        if (cursor) {
+            int kind = 0;
+            const char *entry;
+            while ((entry = keel_pal_fs_scan_next(cursor, &kind))) {
+                if (strcmp(entry, ".") == 0 || strcmp(entry, "..") == 0) continue;
+                seed_remove_tree(child, entry);
+            }
+            keel_pal_fs_scan_close(cursor);
+        }
+        (void)keel_pal_fs_unlink(child, parent, name, true);
+        seed_close(child);
+    } else {
+        int64_t f = keel_pal_fs_open_child(parent, name, PAL_FS_DELETE);
+        if (f >= 0) {
+            (void)keel_pal_fs_unlink(f, parent, name, false);
+            seed_close(f);
+        }
+    }
 #else
     if (unlinkat((int)parent, name, 0) == 0) return;
     if (errno == ENOENT) return;
@@ -365,7 +385,12 @@ int64_t keel_fs_os_rename(int64_t fs, const char *from, const char *to) {
         return -to_parent;
     }
 #if defined(_WIN32)
-    int status = KEEL_IO_CLOSED;
+    int64_t src_file = keel_pal_fs_open_child(from_parent, from_base, PAL_FS_DELETE);
+    int status = KEEL_IO_NOT_FOUND;
+    if (src_file >= 0) {
+        status = keel_pal_fs_rename(src_file, from_parent, from_base, to_parent, to_base, false);
+        seed_close(src_file);
+    }
 #else
     int status = renameat((int)from_parent, from_base, (int)to_parent, to_base) == 0 ? 0 : keel_pal_fs_errno();
 #endif
@@ -387,13 +412,19 @@ int64_t keel_fs_os_materialize(int64_t from, const char *source, int64_t to, con
 int64_t keel_fs_os_cache_lock(int64_t fs, const char *path, int64_t exclusive) {
     keel_osfs_t *view = keel_osfs_acquire_handle(fs);
     if (!view || !path || !*path) return 0;
-#if defined(_WIN32)
-    (void)exclusive;
-    return 0;
-#else
     char base[1024];
     int64_t parent = seed_open_parent_dir(view, path, strlen(path), base, 1);
     if (parent < 0) return 0;
+#if defined(_WIN32)
+    int64_t handle = keel_pal_fs_open_child(parent, base, PAL_FS_READ | PAL_FS_WRITE | PAL_FS_CREATE | PAL_FS_LOCK);
+    if (parent != view->root->fd) seed_close(parent);
+    if (handle < 0) return 0;
+    if (keel_pal_fs_lock(handle, exclusive ? 2 : 1) != 0) {
+        seed_close(handle);
+        return 0;
+    }
+    return handle;
+#else
     int fd = openat((int)parent, base, O_CREAT | O_RDWR | O_CLOEXEC, 0644);
     if (parent != view->root->fd) seed_close(parent);
     if (fd < 0) return 0;

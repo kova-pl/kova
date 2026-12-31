@@ -134,6 +134,39 @@ pub struct QuarantineStoreCommitInput {
     pub witness_replay_json: String,
     pub witness_digest: String,
     pub has_new_changes: bool,
+    pub expected_base_generation: u64 = 0,
+    pub allow_recovery_clear: bool = false,
+    pub hold_lock: bool = true,
+}
+
+pub enum QuarantineStoreState {
+    Absent,
+    Initialized,
+    Corrupt,
+}
+
+pub struct QuarantineStoreLock {
+    pub fs: ArtifactRoot,
+    pub lock_handle: i64,
+}
+
+impl QuarantineStoreLock {
+    pub fn release(self) -> void {
+        self.fs.unlock(self.lock_handle)
+        self.fs.destroy()
+    }
+}
+
+pub struct QuarantineLiveResolution {
+    pub valid: bool,
+    pub error: String,
+    pub row_quarantined: DomainVec[bool],
+}
+
+impl QuarantineLiveResolution {
+    pub fn destroy(self) -> void {
+        self.row_quarantined.drop()
+    }
 }
 
 pub struct QuarantineStoreCommitResult {
@@ -461,17 +494,147 @@ fn q_validate_hex64(s: String) -> bool {
     return true
 }
 
-pub fn quarantine_store_load(store_dir: String) -> Result[QuarantinePolicy, String] {
+fn q_scan_max_generation(fs: ArtifactRoot) -> Result[(u64, u64), String] {
+    if !fs.entry_exists("generations") {
+        return Ok((0, 0))
+    }
+    if !fs.is_dir("generations") {
+        return Err("quarantine store `generations` entry is not a directory")
+    }
+    let Some(gdirs) = fs.dirs("generations", 100000) else {
+        return Err("cannot scan quarantine store `generations` directory")
+    }
+    defer gdirs.drop()
+    let mut max_gen: u64 = 0
+    let mut count: u64 = 0
+    for name in gdirs {
+        let parsed = parse_i64(name) ?? {
+            return Err("corrupt quarantine store: non-numeric generation directory `" + name + "`")
+        }
+        if parsed <= 0 {
+            return Err("corrupt quarantine store: non-positive generation directory `" + name + "`")
+        }
+        let g = builtin.lossy_to[u64](parsed)
+        if fmt_u64(g) != name {
+            return Err("corrupt quarantine store: non-canonical generation directory `" + name + "`")
+        }
+        if g > max_gen { max_gen = g }
+        count += 1
+    }
+    // Verify history completeness: every generation 1..max_gen must exist with a manifest.
+    if max_gen > 0 {
+        if count != max_gen {
+            return Err("corrupt quarantine store: incomplete generation history (expected " +
+                fmt_u64(max_gen) + " generations, found " + fmt_u64(count) + ")")
+        }
+        let mut g: u64 = 1
+        while g <= max_gen {
+            let mpath = "generations/" + fmt_u64(g) + "/manifest.json"
+            if !fs.entry_exists(mpath) || fs.file_size(mpath) <= 0 {
+                return Err("corrupt quarantine store: missing or empty `" + mpath + "`")
+            }
+            g += 1
+        }
+    }
+    return Ok((max_gen, count))
+}
+
+fn q_validate_monotonic_head(fs: ArtifactRoot, current_gen: u64) -> Result[void, String] {
+    let (max_disk_gen, _) = q_scan_max_generation(fs)?
+    if current_gen < max_disk_gen {
+        return Err("quarantine store rollback detected: `current`=" + fmt_u64(current_gen) +
+            " < highest committed generation=" + fmt_u64(max_disk_gen))
+    }
+    if current_gen > max_disk_gen {
+        return Err("quarantine store `current`=" + fmt_u64(current_gen) +
+            " exceeds existing generation history=" + fmt_u64(max_disk_gen))
+    }
+    if fs.entry_exists("head") {
+        let head_raw = fs.read_to_string("head", 1024) catch {
+            return Err("unreadable quarantine store monotonic `head` watermark")
+        }
+        let head_gen = q_parse_current_gen(head_raw) catch herr {
+            return Err("corrupt quarantine store `head` watermark: " + herr)
+        }
+        if current_gen < head_gen {
+            return Err("quarantine store rollback detected: `current`=" + fmt_u64(current_gen) +
+                " < monotonic `head`=" + fmt_u64(head_gen))
+        }
+        if current_gen != head_gen {
+            return Err("quarantine store `current`=" + fmt_u64(current_gen) +
+                " disagrees with monotonic `head`=" + fmt_u64(head_gen))
+        }
+    }
+    return Ok(void)
+}
+
+pub fn quarantine_store_probe(store_dir: String) -> Result[QuarantineStoreState, String] {
+    if store_dir == "" { return Err("empty quarantine store path") }
+    let fs = ArtifactRoot.open(store_dir) catch {
+        return Ok(QuarantineStoreState.Absent)
+    }
+    defer fs.destroy()
+    let has_cur = fs.entry_exists("current")
+    let has_head = fs.entry_exists("head")
+    let (max_disk_gen, _) = q_scan_max_generation(fs) catch err {
+        return Err(err)
+    }
+    if !has_cur && !has_head && max_disk_gen == 0 {
+        return Ok(QuarantineStoreState.Absent)
+    }
+    if !has_cur {
+        return Err("corrupt quarantine store: missing `current` pointer over existing store history (max_gen=" +
+            fmt_u64(max_disk_gen) + ")")
+    }
+    let cur_raw = fs.read_to_string("current", 1024) catch {
+        return Err("unreadable quarantine store `current` pointer")
+    }
+    let gen = q_parse_current_gen(cur_raw)?
+    q_validate_monotonic_head(fs, gen)?
+    return Ok(QuarantineStoreState.Initialized)
+}
+
+pub fn quarantine_store_lock_exclusive(store_dir: String) -> Result[QuarantineStoreLock, String] {
+    let fs = q_ensure_root(store_dir)?
+    let handle = fs.lock_exclusive(".store.lock")
+    if handle == 0 {
+        fs.destroy()
+        return Err("failed to acquire exclusive lock on quarantine store `" + store_dir + "`")
+    }
+    return Ok(QuarantineStoreLock { fs: fs, lock_handle: handle })
+}
+
+pub fn quarantine_store_lock_shared(store_dir: String) -> Result[QuarantineStoreLock, String] {
+    let fs = ArtifactRoot.open(store_dir) catch {
+        return Err("cannot open quarantine store `" + store_dir + "`")
+    }
+    let mut handle = fs.lock_shared(".store.lock")
+    if handle == 0 {
+        // Fall back to blocking lock if a writer currently holds the store lock.
+        handle = fs.lock_exclusive(".store.lock")
+    }
+    if handle == 0 {
+        fs.destroy()
+        return Err("failed to acquire lock on quarantine store `" + store_dir + "`")
+    }
+    return Ok(QuarantineStoreLock { fs: fs, lock_handle: handle })
+}
+
+fn q_load_unlocked(store_dir: String) -> Result[QuarantinePolicy, String] {
     if store_dir == "" { return Err("empty quarantine store path") }
     let fs = ArtifactRoot.open(store_dir) catch {
         return Err("cannot open quarantine store `" + store_dir + "`")
     }
     defer fs.destroy()
 
-    let cur_raw = fs.read_to_string("current", 1024) catch {
+    if !fs.entry_exists("current") {
         return Err("missing quarantine store `current` pointer in `" + store_dir + "`")
     }
+    let cur_raw = fs.read_to_string("current", 1024) catch {
+        return Err("unreadable quarantine store `current` pointer in `" + store_dir + "`")
+    }
     let gen = q_parse_current_gen(cur_raw)?
+    q_validate_monotonic_head(fs, gen)?
     let gen_dir = "generations/" + fmt_u64(gen)
 
     let manifest_raw = fs.read_to_string(gen_dir + "/manifest.json", MAX_STORE_FILE_BYTES) catch {
@@ -484,6 +647,10 @@ pub fn quarantine_store_load(store_dir: String) -> Result[QuarantinePolicy, Stri
     let m_gen = q_parse_u64_field(manifest_canon, "generation")?
     if m_gen != gen {
         return Err("quarantine manifest generation mismatch")
+    }
+    let m_prev = q_parse_u64_field(manifest_canon, "previous_generation")?
+    if m_prev + 1 != gen {
+        return Err("quarantine manifest previous_generation chain broken")
     }
     let expected_policy_digest = build_json_text(manifest_canon, "policy_digest")
     let expected_ledger_digest = build_json_text(manifest_canon, "ledger_digest")
@@ -528,15 +695,24 @@ pub fn quarantine_store_load(store_dir: String) -> Result[QuarantinePolicy, Stri
     return Ok(policy)
 }
 
-pub fn quarantine_store_has_current(store_dir: String) -> bool {
-    if store_dir == "" { return false }
-    let fs = ArtifactRoot.open(store_dir) catch { return false }
+pub fn quarantine_store_load(store_dir: String) -> Result[QuarantinePolicy, String] {
+    if store_dir == "" { return Err("empty quarantine store path") }
+    let fs = ArtifactRoot.open(store_dir) catch {
+        return Err("cannot open quarantine store `" + store_dir + "`")
+    }
     defer fs.destroy()
-    return fs.file_size("current") > 0
+    let lk = fs.lock_shared(".store.lock")
+    defer fs.unlock(lk)
+    return q_load_unlocked(store_dir)
 }
 
-pub fn quarantine_store_load_ledger(store_dir: String) -> Result[(u64, ConflictLedger, DomainVec[String]), String] {
-    let pol = quarantine_store_load(store_dir)?
+pub fn quarantine_store_has_current(store_dir: String) -> bool {
+    let st = quarantine_store_probe(store_dir) catch { return false }
+    return st == QuarantineStoreState.Initialized
+}
+
+pub fn quarantine_store_load_ledger_unlocked(store_dir: String) -> Result[(u64, ConflictLedger, DomainVec[String]), String] {
+    let pol = q_load_unlocked(store_dir)?
     let gen = pol.generation
     let dedup = q_sort_dedup(pol.dedup_keys)
     pol.destroy()
@@ -555,6 +731,12 @@ pub fn quarantine_store_load_ledger(store_dir: String) -> Result[(u64, ConflictL
         return Err(err)
     }
     return Ok((gen, ledger, dedup))
+}
+
+pub fn quarantine_store_load_ledger(store_dir: String) -> Result[(u64, ConflictLedger, DomainVec[String]), String] {
+    let lk = quarantine_store_lock_shared(store_dir)?
+    defer lk.release()
+    return quarantine_store_load_ledger_unlocked(store_dir)
 }
 
 fn q_ensure_root(store_dir: String) -> Result[ArtifactRoot, String] {
@@ -589,23 +771,52 @@ fn q_ensure_root(store_dir: String) -> Result[ArtifactRoot, String] {
     return Err("cannot create quarantine store `" + store_dir + "`")
 }
 
+fn q_policy_contains_fact(policy: QuarantinePolicy, fact_id: String) -> bool {
+    for d in policy.direct {
+        if d.fact_id == fact_id { return true }
+    }
+    for t in policy.transitive {
+        if t.fact_id == fact_id { return true }
+    }
+    return false
+}
+
 pub fn quarantine_store_commit(input: QuarantineStoreCommitInput) -> Result[QuarantineStoreCommitResult, String] {
     let fs = q_ensure_root(input.store_dir)?
     defer fs.destroy()
+    let mut lk: i64 = 0
+    if input.hold_lock {
+        lk = fs.lock_exclusive(".store.lock")
+        if lk == 0 {
+            return Err("failed to acquire exclusive lock on quarantine store `" + input.store_dir + "`")
+        }
+    }
+    defer fs.unlock(lk)
 
     let mut prev_gen: u64 = 0
     let mut prev_policy_digest = ""
     let mut prev_ledger_digest = ""
     let existing_dedup = DomainVec[String].new()
     defer existing_dedup.drop()
+    let mut has_existing_policy = false
+    let mut existing_policy = QuarantinePolicy.empty()
+    defer existing_policy.destroy()
 
-    if fs.file_size("current") > 0 {
-        let existing = quarantine_store_load(input.store_dir)?
-        prev_gen = existing.generation
-        prev_policy_digest = existing.policy_digest
-        prev_ledger_digest = existing.ledger_digest
-        for k in existing.dedup_keys { existing_dedup.push(k) }
-        existing.destroy()
+    let probe = quarantine_store_probe(input.store_dir)?
+    if probe == QuarantineStoreState.Initialized {
+        let loaded = q_load_unlocked(input.store_dir)?
+        prev_gen = loaded.generation
+        prev_policy_digest = loaded.policy_digest
+        prev_ledger_digest = loaded.ledger_digest
+        for k in loaded.dedup_keys { existing_dedup.push(k) }
+        existing_policy.destroy()
+        existing_policy = loaded
+        has_existing_policy = true
+    }
+
+    if prev_gen != input.expected_base_generation {
+        return Err("stale quarantine base generation: expected " + fmt_u64(input.expected_base_generation) +
+            ", found " + fmt_u64(prev_gen))
     }
 
     let ledger_json = conflict_format_ledger_json(input.ledger)
@@ -635,8 +846,29 @@ pub fn quarantine_store_commit(input: QuarantineStoreCommitInput) -> Result[Quar
     }
 
     let next_gen: u64 = prev_gen + 1
+    let gen_dir = "generations/" + fmt_u64(next_gen)
+    if fs.entry_exists(gen_dir + "/manifest.json") || fs.entry_exists(gen_dir + "/quarantine.json") {
+        return Err("refusing to overwrite existing immutable quarantine generation `" + fmt_u64(next_gen) + "`")
+    }
+
     let policy = quarantine_build_policy(input.ledger, next_gen, prev_gen)
     defer policy.destroy()
+
+    // Monotonic quarantine preservation: never drop an existing direct or transitive
+    // quarantine unless an accepted recovery explicitly authorized it.
+    if has_existing_policy && !input.allow_recovery_clear {
+        for d in existing_policy.direct {
+            if !q_policy_contains_fact(policy, d.fact_id) {
+                return Err("refusing to clear active direct quarantine `" + d.fact_id + "` without accepted recovery")
+            }
+        }
+        for t in existing_policy.transitive {
+            if !q_policy_contains_fact(policy, t.fact_id) {
+                return Err("refusing to clear active transitive quarantine `" + t.fact_id + "` without accepted recovery")
+            }
+        }
+    }
+
     let policy_json = quarantine_format_policy_json(policy)
     let eff_facts_json = conflict_format_effective_facts_json(input.ledger)
     let op_dict_json = if input.op_dict_json != "" { input.op_dict_json } else { "{\"schema\":\"kova.obs.op_dict.v1\",\"rows\":[]}\n" }
@@ -661,12 +893,12 @@ pub fn quarantine_store_commit(input: QuarantineStoreCommitInput) -> Result[Quar
     if input.witness_digest != "" && q_validate_hex64(input.witness_digest) {
         let wdir = "witnesses/" + input.witness_digest
         if !fs.mkdir_all(wdir) { return Err("cannot create witness directory `" + wdir + "`") }
-        if input.witness_obs_json != "" && fs.file_size(wdir + "/observation.json") == 0 {
+        if input.witness_obs_json != "" && !fs.entry_exists(wdir + "/observation.json") {
             if !fs.write_atomic(wdir + "/observation.json", input.witness_obs_json) {
                 return Err("cannot write immutable witness observation")
             }
         }
-        if input.witness_replay_json != "" && fs.file_size(wdir + "/replay.json") == 0 {
+        if input.witness_replay_json != "" && !fs.entry_exists(wdir + "/replay.json") {
             if !fs.write_atomic(wdir + "/replay.json", input.witness_replay_json) {
                 return Err("cannot write immutable witness replay")
             }
@@ -675,13 +907,12 @@ pub fn quarantine_store_commit(input: QuarantineStoreCommitInput) -> Result[Quar
     for w in input.ledger.preserved_witnesses {
         if w.raw_witness_sha256 != "" && q_validate_hex64(w.raw_witness_sha256) && w.raw_witness_json != "" {
             let wdir = "witnesses/" + w.raw_witness_sha256
-            if fs.mkdir_all(wdir) && fs.file_size(wdir + "/observation.json") == 0 {
+            if fs.mkdir_all(wdir) && !fs.entry_exists(wdir + "/observation.json") {
                 let _ = fs.write_atomic(wdir + "/observation.json", w.raw_witness_json + "\n")
             }
         }
     }
 
-    let gen_dir = "generations/" + fmt_u64(next_gen)
     if !fs.mkdir_all(gen_dir) {
         return Err("cannot create quarantine generation directory `" + gen_dir + "`")
     }
@@ -692,7 +923,10 @@ pub fn quarantine_store_commit(input: QuarantineStoreCommitInput) -> Result[Quar
     if !fs.write_atomic(gen_dir + "/report.json", report_json) { return Err("cannot write report.json") }
     if !fs.write_atomic(gen_dir + "/manifest.json", manifest_json) { return Err("cannot write manifest.json") }
 
-    // Atomically publish the new generation pointer last.
+    // Atomically publish durable monotonic watermark `head` and `current` pointer last.
+    if !fs.write_atomic("head", fmt_u64(next_gen) + "\n") {
+        return Err("cannot atomically publish quarantine monotonic `head` watermark")
+    }
     if !fs.write_atomic("current", fmt_u64(next_gen) + "\n") {
         return Err("cannot atomically publish quarantine `current` pointer")
     }
@@ -707,23 +941,148 @@ pub fn quarantine_store_commit(input: QuarantineStoreCommitInput) -> Result[Quar
     })
 }
 
-fn q_fn_matches(entry_fn: String, fn_name: String, link_name: String, pkg_name: String) -> bool {
-    if entry_fn == "" { return false }
-    if entry_fn == fn_name || entry_fn == link_name { return true }
-    if pkg_name != "" && (entry_fn == pkg_name + "::" + fn_name || entry_fn == pkg_name + "." + fn_name) {
-        return true
-    }
-    if ends_with(entry_fn, "::" + fn_name) || ends_with(entry_fn, "." + fn_name) {
-        return true
+fn q_str_contains_sep(s: String) -> bool {
+    let raw = s.as_bytes()
+    let mut i: i64 = 0
+    while i < raw.len() {
+        if raw[i] == 46 { return true }
+        if raw[i] == 58 && i + 1 < raw.len() && raw[i + 1] == 58 { return true }
+        i += 1
     }
     return false
 }
 
-// Conservative subtractive matcher (RFC §21.5):
-// - Matches exact `site_key` or `vc_key` when present.
-// - Also matches by logical function identity so edits that renumber HIR
-//   expressions cannot silently clear an active quarantine.
-// - Fails closed (returns true) on an invalid policy or ambiguous empty entry.
+fn q_fact_pkg_prefix(fact_id: String) -> String {
+    // Parse package from `fact:<pkg>::<fn>:...`
+    if !starts_with(fact_id, "fact:") { return "" }
+    let raw = fact_id.as_bytes()
+    let mut i: i64 = 5
+    while i + 1 < raw.len() {
+        if raw[i] == 58 && raw[i + 1] == 58 {
+            return byte_slice(fact_id, 5, i)
+        }
+        i += 1
+    }
+    return ""
+}
+
+fn q_qualified_fn_matches(fact_id: String, entry_fn: String, fn_name: String, link_name: String, pkg_name: String) -> bool {
+    if entry_fn == "" { return false }
+    if entry_fn == link_name { return true }
+    if pkg_name != "" && (entry_fn == pkg_name + "::" + fn_name || entry_fn == pkg_name + "." + fn_name) {
+        return true
+    }
+    // If entry_fn carries an explicit package qualifier, never strip it to match another package.
+    if q_str_contains_sep(entry_fn) {
+        return false
+    }
+    // Unqualified function name: require package match when fact_id encodes package identity.
+    let fact_pkg = q_fact_pkg_prefix(fact_id)
+    if fact_pkg != "" && pkg_name != "" && fact_pkg != pkg_name {
+        return false
+    }
+    return entry_fn == fn_name
+}
+
+fn q_resolve_entry_indices(
+    fact_id: String,
+    site_key: String,
+    vc_key: String,
+    entry_fn: String,
+    live_site_keys: DomainVec[String],
+    live_vc_keys: DomainVec[String],
+    live_fn_names: DomainVec[String],
+    live_link_names: DomainVec[String],
+    live_pkg_names: DomainVec[String],
+    out_flags: DomainVec[bool],
+) -> Result[void, String] {
+    if site_key == "" && vc_key == "" && entry_fn == "" {
+        return Err("ambiguous empty quarantine entry `" + fact_id + "`")
+    }
+    let n = live_site_keys.len()
+    // 1. Exact (site_key, vc_key) match.
+    let mut matched: i64 = 0
+    if site_key != "" && vc_key != "" {
+        for i in 0..n {
+            if live_site_keys.index_get(i) == site_key && live_vc_keys.index_get(i) == vc_key {
+                let _ = out_flags.set(i, true)
+                matched += 1
+            }
+        }
+        if matched > 0 { return Ok(void) }
+    }
+    // 2. Exact site_key or vc_key match.
+    if site_key != "" || vc_key != "" {
+        for i in 0..n {
+            let sm = site_key != "" && live_site_keys.index_get(i) == site_key
+            let vm = vc_key != "" && live_vc_keys.index_get(i) == vc_key
+            if sm || vm {
+                let _ = out_flags.set(i, true)
+                matched += 1
+            }
+        }
+        if matched > 0 { return Ok(void) }
+    }
+    // 3. Unambiguous qualified function remapping (never match across packages).
+    let matched_pkgs = DomainVec[String].new()
+    defer matched_pkgs.drop()
+    for i in 0..n {
+        if q_qualified_fn_matches(fact_id, entry_fn, live_fn_names.index_get(i),
+                                  live_link_names.index_get(i), live_pkg_names.index_get(i)) {
+            let _ = out_flags.set(i, true)
+            let p = live_pkg_names.index_get(i)
+            if !q_vec_contains(matched_pkgs, p) { matched_pkgs.push(p) }
+            matched += 1
+        }
+    }
+    if matched == 0 {
+        return Err("active quarantine entry `" + fact_id + "` could not be mapped to any live operation (retaining all checks)")
+    }
+    if matched_pkgs.len() > 1 && !q_str_contains_sep(entry_fn) && q_fact_pkg_prefix(fact_id) == "" {
+        return Err("unqualified quarantine entry `" + fact_id + "` ambiguously matches multiple packages (retaining all checks)")
+    }
+    return Ok(void)
+}
+
+// Resolve EVERY active quarantine entry against the complete live operation set
+// across all participating packages before publishing any proof plan (RFC §21.5).
+// Fails closed (valid=false, all rows marked quarantined) if ANY active entry
+// cannot be unambiguously mapped to the live build.
+pub fn quarantine_resolve_live_rows(
+    policy: QuarantinePolicy,
+    live_site_keys: DomainVec[String],
+    live_vc_keys: DomainVec[String],
+    live_fn_names: DomainVec[String],
+    live_link_names: DomainVec[String],
+    live_pkg_names: DomainVec[String],
+) -> QuarantineLiveResolution {
+    let n = live_site_keys.len()
+    let flags = DomainVec[bool].with_capacity(n)
+    for _ in 0..n { flags.push(false) }
+    if !policy.valid {
+        for i in 0..n { let _ = flags.set(i, true) }
+        return QuarantineLiveResolution { valid: false, error: policy.error, row_quarantined: flags }
+    }
+    if policy.direct.len() == 0 && policy.transitive.len() == 0 {
+        return QuarantineLiveResolution { valid: true, error: "", row_quarantined: flags }
+    }
+    for d in policy.direct {
+        q_resolve_entry_indices(d.fact_id, d.site_key, d.vc_key, d.fn_name,
+            live_site_keys, live_vc_keys, live_fn_names, live_link_names, live_pkg_names, flags) catch err {
+            for i in 0..n { let _ = flags.set(i, true) }
+            return QuarantineLiveResolution { valid: false, error: err, row_quarantined: flags }
+        }
+    }
+    for t in policy.transitive {
+        q_resolve_entry_indices(t.fact_id, t.site_key, t.vc_key, t.fn_name,
+            live_site_keys, live_vc_keys, live_fn_names, live_link_names, live_pkg_names, flags) catch err {
+            for i in 0..n { let _ = flags.set(i, true) }
+            return QuarantineLiveResolution { valid: false, error: err, row_quarantined: flags }
+        }
+    }
+    return QuarantineLiveResolution { valid: true, error: "", row_quarantined: flags }
+}
+
 pub fn quarantine_matches_row(
     policy: QuarantinePolicy,
     site_key: String,
@@ -737,13 +1096,13 @@ pub fn quarantine_matches_row(
         if d.site_key == "" && d.vc_key == "" && d.fn_name == "" { return true }
         if d.site_key != "" && d.site_key == site_key { return true }
         if d.vc_key != "" && d.vc_key == vc_key { return true }
-        if q_fn_matches(d.fn_name, fn_name, link_name, pkg_name) { return true }
+        if q_qualified_fn_matches(d.fact_id, d.fn_name, fn_name, link_name, pkg_name) { return true }
     }
     for t in policy.transitive {
         if t.site_key == "" && t.vc_key == "" && t.fn_name == "" { return true }
         if t.site_key != "" && t.site_key == site_key { return true }
         if t.vc_key != "" && t.vc_key == vc_key { return true }
-        if q_fn_matches(t.fn_name, fn_name, link_name, pkg_name) { return true }
+        if q_qualified_fn_matches(t.fact_id, t.fn_name, fn_name, link_name, pkg_name) { return true }
     }
     return false
 }
