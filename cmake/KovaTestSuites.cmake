@@ -853,9 +853,10 @@ function(kova_register_rt053_tests)
         endforeach()
     endforeach()
 
-    set(existing vt_timer_batch audit_052_sched_core)
+    set(existing vt_timer_batch)
     if(NOT WIN32)
-        list(APPEND existing vt_park_linearization vt_channel_single)
+        # test_audit_052_sched_core.c uses C11 aligned_alloc(), unsupported by the MSVC CRT.
+        list(APPEND existing audit_052_sched_core vt_park_linearization vt_channel_single)
     endif()
     foreach(name IN LISTS existing)
         kova_rt053_test(existing existing_${name} "${dir}/test_${name}.c")
