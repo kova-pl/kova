@@ -4,7 +4,7 @@ package kova_stage1
 
 import runtime_abi
 import build_dag.{build_less}
-import driver_cli.{DRIVER_SUCCESS, DRIVER_FAILURE, DRIVER_USAGE, driver_write, driver_unsigned}
+import driver_cli.{DRIVER_SUCCESS, DRIVER_FAILURE, DRIVER_USAGE, driver_write, driver_positive_i64_bounded}
 import host_platform.{host_os, hps_absolute, hps_canonical, hps_create_directory, hps_path, hps_real, hps_regular, driver_tool_read, driver_tool_write}
 import build_cas.{BuildCacheFs, keel_fs_os_cache_lock}
 import process.{scratch_directory}
@@ -329,6 +329,7 @@ fn discover_list_names(path: String) -> Result[Vec[String], String] {
     if directory == 0 { return Err("cannot enumerate " + path) }
     defer { unsafe { keel_rt_host_dir_close(directory) } }
     let mut result = Bytes.try_with_capacity(8) catch { return Err("cannot allocate directory cursor") }
+    defer result.drop()
     let kind = unsafe { builtin.ptr_cast[*mut i64](result.as_mut_ptr()) }
     while true {
         let name = unsafe { keel_rt_host_dir_next(directory, kind) }
@@ -345,6 +346,7 @@ fn discover_is_symlink(path: String) -> bool {
     let clean = discover_strip_trailing_sep(path)
     if clean == "" || clean == "/" { return false }
     let mut status = Bytes.try_with_capacity(4) catch { return false }
+    defer status.drop()
     let is_link = unsafe { builtin.ptr_cast[*mut i32](status.as_mut_ptr()) }
     unsafe { *is_link = 0 }
     let _ = unsafe { keel_rt_host_resolve_leaf(clean, is_link) }
@@ -519,12 +521,9 @@ fn discover_parse_shard(value: String) -> Option[(i64, i64)] {
     if find_byte_offset(value, "/", slash + 1).is_some() { return None }
     let left = str_slice(value, 0, slash)
     let right = str_slice(value, slash + 1, str_len(value))
-    let Some(idx_u) = driver_unsigned(left) else { return None }
-    let Some(tot_u) = driver_unsigned(right) else { return None }
-    if idx_u > 9223372036854775807 || tot_u > 9223372036854775807 { return None }
-    let idx = builtin.lossy_to[i64](idx_u)
-    let tot = builtin.lossy_to[i64](tot_u)
-    if idx < 1 || tot < 1 || idx > tot { return None }
+    let Some(idx) = driver_positive_i64_bounded(left, 9223372036854775807) else { return None }
+    let Some(tot) = driver_positive_i64_bounded(right, 9223372036854775807) else { return None }
+    if idx > tot { return None }
     return Some((idx, tot))
 }
 
@@ -580,9 +579,10 @@ fn discover_parse_options(argv: []String) -> Result[DiscoverOptions, String] {
             else if name == "--compiler" { opts.compiler = value }
             else if name == "--filter" { opts.filter_glob = value }
             else if name == "--parallel" {
-                let Some(n) = driver_unsigned(value) else { return Err("argument --parallel: must be a positive integer") }
-                if n < 1 || n > 9223372036854775807 { return Err("argument --parallel: must be a positive integer") }
-                opts.parallel = builtin.lossy_to[i64](n)
+                let Some(n) = driver_positive_i64_bounded(value, 9223372036854775807) else {
+                    return Err("argument --parallel: must be a positive integer")
+                }
+                opts.parallel = n
             } else if name == "--timeout" {
                 let Some((ms, txt)) = discover_parse_positive_timeout_ms(value) else {
                     return Err("argument --timeout: must be a positive number")
@@ -726,6 +726,7 @@ fn discover_take_slot_str(ptr: i64, len: i64) -> String {
     let mut alloc = SystemAllocator.create()
     defer alloc.free(ptr, Layout { size: len, align: 1 })
     let mut b = Bytes.try_with_capacity(len) catch { return "" }
+    defer b.drop()
     let dst = unsafe { builtin.lossy_to[i64](builtin.addr(b.as_mut_ptr())) }
     let _ = unsafe { memcpy(dst, ptr, len) }
     b.set_len(len)

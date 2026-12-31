@@ -676,3 +676,65 @@ fn test_verify_rts_shadow_gate_positive_and_negative_cli() -> void {
     check(SHADOW_GATE_GRADUATION_SKIPS == 10000, "graduation threshold is 10,000")
     println("[PASS] test_verify_rts_shadow_gate_positive_and_negative_cli")
 }
+
+@test
+fn test_rts_execute_cli_plan_persists_io_digest_in_pass_receipt() -> void {
+    let d1 = rts_pir_body_digest("io_mod.t_io", "body_io_v1") catch { check(false, "d1"); return }
+    let sig_d = rts_decl_digest("sig") catch { check(false, "sig"); return }
+    let mut pods = DomainVec[RtsPirPod].new()
+    pods.push(RtsPirPod { symbol: "io_mod.t_io", body_digest: d1, signature_digest: sig_d, insts_start: 0, insts_len: 0 })
+    let mut test_syms = DomainVec[String].new()
+    test_syms.push("io_mod.t_io")
+    let cfg = RtsAnalysisConfig {
+        module_name: "io_mod",
+        test_symbols: move test_syms,
+        trait_impls: DomainVec[RtaTraitImpl].new(),
+        globals: DomainVec[RtaGlobalBinding].new(),
+        extra_taints: DomainVec[RtsTaintOverride].new()
+    }
+    let out = analyze_pir_rts(
+        RtsPirModule { module_name: "io_mod", pods: move pods, insts: DomainVec[RtsPirInst].new(), decl_reads: DomainVec[RtsDeclRead].new() },
+        move cfg,
+    ) catch { check(false, "analyze failed"); return }
+    let nodes = out.rts.nodes.as_slice()
+    let tc = hash_toolchain_id("kova-0.5.2")
+    let io_v1 = rts_decl_digest("io_manifest_v1") catch { check(false, "io_v1"); return }
+    let io_v2 = rts_decl_digest("io_manifest_v2") catch { check(false, "io_v2"); return }
+
+    let mut io_entries_v1 = Vec[IoManifestDigestEntry].new()
+    defer io_entries_v1.drop()
+    io_entries_v1.push(IoManifestDigestEntry { test_symbol: "io_mod.t_io", digest: io_v1 })
+
+    let mut io_entries_v2 = Vec[IoManifestDigestEntry].new()
+    defer io_entries_v2.drop()
+    io_entries_v2.push(IoManifestDigestEntry { test_symbol: "io_mod.t_io", digest: io_v2 })
+
+    let mut outcomes = Vec[ShadowTestOutcome].new()
+    defer outcomes.drop()
+    outcomes.push(ShadowTestOutcome { test_symbol: "io_mod.t_io", actual_passed: true })
+
+    let mut args = Vec[String].new()
+    defer args.drop()
+    args.push("test")
+    args.push("--verify-rts")
+    args.push("--json")
+    let opts = rts_parse_test_cli_args(args.as_slice()) catch { check(false, "parse args"); return }
+
+    let mut cas = TestCasStore.new()
+    let _first = rts_execute_cli_plan(opts, "io_mod", nodes, mut cas, io_entries_v1.as_slice(), tc, outcomes.as_slice(), 0, 0, 0, 0) catch {
+        check(false, "first cli plan")
+        return
+    }
+    let hit_plan = cas.plan_affected("io_mod", nodes, io_entries_v1.as_slice(), tc) catch {
+        check(false, "hit plan")
+        return
+    }
+    check(hit_plan.predicted_skips.len() == 1 && hit_plan.selected_runs.len() == 0, "matching io_digest must hit stored PASS receipt")
+
+    let miss_plan = cas.plan_affected("io_mod", nodes, io_entries_v2.as_slice(), tc) catch {
+        check(false, "miss plan")
+        return
+    }
+    check(miss_plan.predicted_skips.len() == 0 && miss_plan.selected_runs.len() == 1, "changed io_digest must miss stored PASS receipt")
+    println("[PASS] test_rts_execute_cli_plan_persists_io_digest_in_pass_receipt")
+}

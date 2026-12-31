@@ -27,6 +27,10 @@ pub struct Job {
     client: i32,
     slot: i32,
     pid: i64,
+    stdout_tail_bits: u64,
+    stdout_tail_len: i64,
+    stderr_tail_bits: u64,
+    stderr_tail_len: i64,
 }
 
 pub struct Scheduler {
@@ -74,13 +78,19 @@ fn scheduler_release(pool: Scheduler, i: i64, response: String) {
     let _ = pool.jobs.pop()
 }
 
+fn scheduler_replace_root(text: String, from_root: String, to_root: String) -> String {
+    if from_root == "" || from_root == to_root { return text }
+    return replace_all(text, from_root, to_root)
+}
+
 fn scheduler_rewrite_response(response: String, from_root: String, to_root: String) -> String {
+    if from_root == "" || from_root == to_root { return response }
     let decoded = daemon_decode_exec_response(response) catch { return response }
     if !decoded.ok {
-        return daemon_encode_error_response(replace_all(decoded.error, from_root, to_root))
+        return daemon_encode_error_response(scheduler_replace_root(decoded.error, from_root, to_root))
     }
-    let stdout = replace_all(decoded.stdout, from_root, to_root)
-    let stderr = replace_all(decoded.stderr, from_root, to_root)
+    let stdout = scheduler_replace_root(decoded.stdout, from_root, to_root)
+    let stderr = scheduler_replace_root(decoded.stderr, from_root, to_root)
     return daemon_encode_exec_response(decoded.exit_code, stdout, stderr, decoded.elapsed_us)
 }
 
@@ -145,6 +155,8 @@ pub fn scheduler_enqueue(pool: Scheduler, arena: ArenaMgr, req: DaemonRequest, r
             request: bytes, key: copy_string(key), emitted: false, workspace: copy_string(root), llvm: llvm,
             priority: if req.op == "dev_build" { 0 } else if cmd == "test" { 2 } else { 1 },
             client: fd, slot: -1, pid: if follower { -1 } else { 0 },
+            stdout_tail_bits: 0, stdout_tail_len: 0,
+            stderr_tail_bits: 0, stderr_tail_len: 0,
         })
     }
     return true
@@ -262,9 +274,171 @@ pub fn scheduler_interest(pool: Scheduler) {
     }
 }
 
+pub fn scheduler_utf8_complete_len(data: DomainBytes, length: i64) -> i64 {
+    let mut tail = length - 1
+    while tail >= 0 && length - 1 - tail < 4 {
+        let byte = builtin.to[i64](data.at(tail) ?? { 0 })
+        if byte < 128 { return length }
+        if byte >= 192 {
+            let width = if byte < 224 { 2 } else if byte < 240 { 3 } else if byte < 248 { 4 } else { 1 }
+            if length - tail < width { return tail }
+            return length
+        }
+        tail -= 1
+    }
+    return length
+}
+
+pub fn scheduler_pack_utf8_tail(data: DomainBytes, start: i64, end: i64) -> (u64, i64) {
+    let mut bits: u64 = 0
+    let mut count: i64 = 0
+    let mut i = start
+    while i < end && count < 3 {
+        let b = builtin.to[u64](data.at(i) ?? { 0 })
+        bits = bits | (b << builtin.lossy_to[u64](count * 8))
+        count += 1
+        i += 1
+    }
+    return (bits, count)
+}
+
+pub fn scheduler_unpack_utf8_tail(out: DomainBytes, bits: u64, len: i64) -> bool {
+    let mut i: i64 = 0
+    while i < len {
+        let b = builtin.truncate[u8]((bits >> builtin.lossy_to[u64](i * 8)) & 255)
+        out.push_byte(b) catch { return false }
+        i += 1
+    }
+    return true
+}
+
+fn scheduler_set_tail(pool: Scheduler, j: i64, is_stdout: bool, bits: u64, len: i64) {
+    let mut updated = pool.jobs.index_get(j)
+    if is_stdout {
+        updated.stdout_tail_bits = bits
+        updated.stdout_tail_len = len
+    } else {
+        updated.stderr_tail_bits = bits
+        updated.stderr_tail_len = len
+    }
+    pool.jobs.set(j, updated)
+}
+
+fn scheduler_clear_and_flush_tail(pool: Scheduler, j: i64, kind: u8, is_stdout: bool, bits: u64, len: i64) {
+    if len <= 0 { return }
+    if let Ok(tail_buf) = DomainBytes.try_with_capacity(len) {
+        defer tail_buf.drop()
+        if scheduler_unpack_utf8_tail(tail_buf, bits, len) {
+            let _ = scheduler_forward_raw(pool, j, kind, tail_buf, 0, tail_buf.len())
+        }
+    }
+    scheduler_set_tail(pool, j, is_stdout, 0, 0)
+}
+
+fn scheduler_forward_raw(pool: Scheduler, j: i64, kind: u8, payload: DomainBytes, start: i64, length: i64) -> i64 {
+    let job = pool.jobs.index_get(j)
+    let mut active_followers: i64 = 0
+    if job.key == "" { return 0 }
+    let mut k: i64 = 0
+    while k < pool.jobs.len() {
+        let mut other = pool.jobs.index_get(k)
+        if other.key == job.key && other.pid == -1 && other.client >= 0 {
+            if length > 0 {
+                let follower_deadline = daemon_deadline_ms(500)
+                let sent = daemon_send_header(other.client, kind, length, follower_deadline) &&
+                    host_uds_transfer(other.client, payload, start, length, true, follower_deadline)
+                if !sent {
+                    host_uds_close(other.client)
+                    other.client = -1
+                    pool.jobs.set(k, other)
+                } else {
+                    active_followers += 1
+                }
+            } else {
+                active_followers += 1
+            }
+        }
+        k += 1
+    }
+    return active_followers
+}
+
+fn scheduler_forward_chunk(pool: Scheduler, j: i64, kind: u8, payload: DomainBytes, complete_len: i64) -> i64 {
+    let job = pool.jobs.index_get(j)
+    if job.key == "" { return 0 }
+    if complete_len <= 0 {
+        return scheduler_forward_raw(pool, j, kind, payload, 0, 0)
+    }
+    let slice_res = if complete_len == payload.len() {
+        Ok(payload)
+    } else {
+        payload.slice_owned(0, complete_len)
+    }
+    let Ok(prefix) = slice_res else {
+        return scheduler_forward_raw(pool, j, kind, payload, 0, complete_len)
+    }
+    let owned_prefix = complete_len != payload.len()
+    defer { if owned_prefix { prefix.drop() } }
+    let chunk_res = prefix.to_str_raw()
+    let Ok(chunk) = chunk_res else {
+        return scheduler_forward_raw(pool, j, kind, prefix, 0, complete_len)
+    }
+    let mut active_followers: i64 = 0
+    let mut k: i64 = 0
+    while k < pool.jobs.len() {
+        let mut other = pool.jobs.index_get(k)
+        if other.key == job.key && other.pid == -1 && other.client >= 0 {
+            let need_rewrite = job.workspace != "" && job.workspace != other.workspace
+            if !need_rewrite {
+                let follower_deadline = daemon_deadline_ms(500)
+                let sent = daemon_send_header(other.client, kind, complete_len, follower_deadline) &&
+                    host_uds_transfer(other.client, prefix, 0, complete_len, true, follower_deadline)
+                if !sent {
+                    host_uds_close(other.client)
+                    other.client = -1
+                    pool.jobs.set(k, other)
+                } else {
+                    active_followers += 1
+                }
+            } else {
+                let forwarded = scheduler_replace_root(chunk, job.workspace, other.workspace)
+                let forwarded_bytes = DomainBytes.owned_from_str(forwarded) catch {
+                    let follower_deadline = daemon_deadline_ms(500)
+                    let sent = daemon_send_header(other.client, kind, complete_len, follower_deadline) &&
+                        host_uds_transfer(other.client, prefix, 0, complete_len, true, follower_deadline)
+                    if !sent {
+                        host_uds_close(other.client)
+                        other.client = -1
+                        pool.jobs.set(k, other)
+                    } else {
+                        active_followers += 1
+                    }
+                    k += 1
+                    continue
+                }
+                let forwarded_len = forwarded_bytes.len()
+                let follower_deadline = daemon_deadline_ms(500)
+                let sent = daemon_send_header(other.client, kind, forwarded_len, follower_deadline) &&
+                    host_uds_transfer(other.client, forwarded_bytes, 0, forwarded_len, true, follower_deadline)
+                forwarded_bytes.drop()
+                if !sent {
+                    host_uds_close(other.client)
+                    other.client = -1
+                    pool.jobs.set(k, other)
+                } else {
+                    active_followers += 1
+                }
+            }
+        }
+        k += 1
+    }
+    return active_followers
+}
+
 fn scheduler_stream(pool: Scheduler, j: i64, fd: i32, kind: u8, drain: bool) -> bool {
     let mut buf = DomainBytes.try_with_capacity(32768) catch { return false }
     defer buf.drop()
+    let is_stdout = kind == KD_STDOUT_CHUNK
     while true {
         let n = unsafe { kd_chunk(fd, buf.as_mut_ptr(), 32768) }
         if n <= 0 { break }
@@ -281,41 +455,52 @@ fn scheduler_stream(pool: Scheduler, j: i64, fd: i32, kind: u8, drain: bool) -> 
                 pool.jobs.set(j, job)
             }
         }
-        let chunk = buf.to_str_raw() catch { "" }
         let mut active_followers: i64 = 0
         if job.key != "" {
-            let mut k: i64 = 0
-            while k < pool.jobs.len() {
-                let mut other = pool.jobs.index_get(k)
-                if other.key == job.key && other.pid == -1 && other.client >= 0 {
-                    if chunk != "" {
-                        let forwarded = replace_all(chunk, job.workspace, other.workspace)
-                        let forwarded_bytes = DomainBytes.owned_from_str(forwarded) catch {
-                            active_followers += 1
-                            k += 1
-                            continue
-                        }
-                        let forwarded_len = forwarded_bytes.len()
-                        let follower_deadline = daemon_deadline_ms(500)
-                        let sent = daemon_send_header(other.client, kind, forwarded_len, follower_deadline) &&
-                            host_uds_transfer(other.client, forwarded_bytes, 0, forwarded_len, true, follower_deadline)
-                        forwarded_bytes.drop()
-                        if !sent {
-                            host_uds_close(other.client)
-                            other.client = -1
-                            pool.jobs.set(k, other)
-                        } else {
-                            active_followers += 1
-                        }
-                    } else {
-                        active_followers += 1
-                    }
+            let prev_bits = if is_stdout { job.stdout_tail_bits } else { job.stderr_tail_bits }
+            let prev_len = if is_stdout { job.stdout_tail_len } else { job.stderr_tail_len }
+            if prev_len > 0 {
+                let mut combined = DomainBytes.try_with_capacity(prev_len + n) catch {
+                    scheduler_clear_and_flush_tail(pool, j, kind, is_stdout, prev_bits, prev_len)
+                    active_followers = scheduler_forward_raw(pool, j, kind, buf, 0, n)
+                    if job.client < 0 && active_followers == 0 { return false }
+                    if !drain { break }
+                    continue
                 }
-                k += 1
+                defer combined.drop()
+                let _ = scheduler_unpack_utf8_tail(combined, prev_bits, prev_len)
+                combined.append_range(buf, 0, n) catch {
+                    scheduler_clear_and_flush_tail(pool, j, kind, is_stdout, prev_bits, prev_len)
+                    active_followers = scheduler_forward_raw(pool, j, kind, buf, 0, n)
+                    if job.client < 0 && active_followers == 0 { return false }
+                    if !drain { break }
+                    continue
+                }
+                let complete_len = scheduler_utf8_complete_len(combined, combined.len())
+                let (next_bits, next_len) = if complete_len < combined.len() {
+                    scheduler_pack_utf8_tail(combined, complete_len, combined.len())
+                } else { (0, 0) }
+                scheduler_set_tail(pool, j, is_stdout, next_bits, next_len)
+                active_followers = scheduler_forward_chunk(pool, j, kind, combined, complete_len)
+            } else {
+                let complete_len = scheduler_utf8_complete_len(buf, n)
+                let (next_bits, next_len) = if complete_len < n {
+                    scheduler_pack_utf8_tail(buf, complete_len, n)
+                } else { (0, 0) }
+                scheduler_set_tail(pool, j, is_stdout, next_bits, next_len)
+                active_followers = scheduler_forward_chunk(pool, j, kind, buf, complete_len)
             }
         }
         if job.client < 0 && active_followers == 0 { return false }
         if !drain { break }
+    }
+    if drain {
+        let job = pool.jobs.index_get(j)
+        let tail_bits = if is_stdout { job.stdout_tail_bits } else { job.stderr_tail_bits }
+        let tail_len = if is_stdout { job.stdout_tail_len } else { job.stderr_tail_len }
+        if tail_len > 0 && job.key != "" {
+            scheduler_clear_and_flush_tail(pool, j, kind, is_stdout, tail_bits, tail_len)
+        }
     }
     return true
 }
