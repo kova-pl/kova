@@ -1,5 +1,5 @@
 package graph_test
-import stage1.verify.verify_obs_conflict.{ConflictLedger, ProofFactRecord, conflict_apply_graph}
+import stage1.verify.verify_obs_conflict.{ConflictLedger, EmbeddedPcoFact, ProofFactRecord, conflict_apply_graph}
 import std.fs.{read_to_string}
 import stage1.verify.evidence_graph.{empty_graph, graph_json, parse_graph, graph_digest,
     EvidenceNode, EvidenceBinding, EvidenceEngine, EvidenceStatus, EvidenceEdge, EvidenceRelation,
@@ -200,4 +200,40 @@ fn required_artifact_must_remain_valid() -> void {
         g.graph_digest = graph_digest(g) catch { assert(false); return }
         assert(pco_authorized(g,root,maps) == (invalid == 0))
     }
+}
+
+@test
+fn admission_requires_exact_ledger_identity() {
+    let mut g = empty_graph()
+    g.nodes.push(node(EvidenceEngine.RFC0064,EvidenceStatus.Proved))
+    g.nodes.push(node(EvidenceEngine.SMT,EvidenceStatus.Proved))
+    let root = g.nodes[0].id
+    g.roots.push(root + "")
+    g.edges.push(edge(root,g.nodes[1].id,EvidenceRelation.Authorizes))
+    g.graph_digest = graph_digest(g) catch { assert(false); return }
+    let maps: []String = []
+    assert(pco_authorized(g,root,maps))
+    let ledger = ConflictLedger.new()
+    defer ledger.destroy()
+    for i in 0..8 {
+        let mut f = ProofFactRecord.empty()
+        f.fact_id = "op"
+        f.build_id = "build"
+        f.build_generation = "epoch"
+        f.status = "active"
+        f.proof_root_id = if i == 1 { "" } else { root + "" }
+        f.receipt_digest = if i == 2 { "other" } else { "receipt" }
+        f.package_id = "pkg"
+        f.concrete_fn_id = if i == 3 { "other" } else { "f" }
+        f.contract_digest = if i == 4 { "other" } else { "contract" }
+        f.implementation_digest = if i == 5 { "other" } else { "impl" }
+        f.target_digest = if i == 6 { "other" } else { "cpu" }
+        f.artifact_digest = if i == 7 { "" } else { "a" }
+        f.pco_facts.push(EmbeddedPcoFact { fact:"bound", vc_goal:"goal", file:"f",
+            line:1, col:1, expr_fingerprint:"expr" })
+        ledger.facts.push(f)
+    }
+    conflict_apply_graph(ledger,g,maps) catch { assert(false); return }
+    assert(ledger.facts.index_get(0).status == "active")
+    for i in 1..8 { assert(ledger.facts.index_get(i).status == "quarantined_direct") }
 }
