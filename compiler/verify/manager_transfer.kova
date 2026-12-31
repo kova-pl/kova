@@ -3,8 +3,9 @@
 package stage1.verify.manager_transfer
 
 import stage1.kinds.{TOK_EQ, TOK_EQEQ, TOK_NE}
-import stage1.kova_hir_model.{TypedHir, HirFunc, HirContract, ManagerContract, HIR_CONTRACT_REQUIRES,
-    HIR_EXPR_BINARY, HIR_EXPR_FIELD, HIR_EXPR_LOCAL, HIR_EXPR_INT, HIR_STMT_ASSIGN}
+import stage1.kova_hir_model
+import stage1.verify.manager_boundary.{manager_plan, EXIT_NORMAL, EXIT_ERROR, EXIT_CANCEL, EXIT_UNWIND}
+import std.collections.{Vec}
 import stage1.kova_hir_pool.{hir_i64, HIR_NONE, HIR_TID_U64, HIR_TID_I64}
 import stage1.storage.vec.{DomainVec}
 
@@ -117,49 +118,215 @@ fn zero(hir: TypedHir, id: u32) -> bool {
     return e.kind == HIR_EXPR_INT && hir.pool.sym_text(e.data0) == "0"
 }
 
-// Recognize the concrete, non-fallible integer authority refinement. Only
-// two adjacent stores under exclusive borrows are atomic in this model.
-// Other representations need an explicit transaction trace.
-pub fn check_transfer_body(hir: TypedHir, f: HirFunc, m: ManagerContract,
-                           contracts: DomainVec[HirContract]) -> bool {
-    if m.transfer_len == 0 {
-        // A spawn accounting transition can update only its counters.
-        // Never infer child ownership from a borrowed callback or a move.
-        if m.kind == 11 {
-            if m.callback_param != HIR_NONE { return false }
-            for i in 0..hir_i64(f.param_len) {
-                let p = hir.params.index_get(hir_i64(f.param_start) + i)
-                if p.is_move || hir.pool.is_callable(p.type_id) { return false }
-            }
-        }
-        return m.kind != 10
+// A state-machine refinement over exclusive scalar cells. The symbolic
+// addresses are offsets in the product of disjoint mut parameters, never
+// claims about the layout of a heap allocation.
+struct Protocol {
+    handoff: Handoff,
+    src: String,
+    dst: String,
+    generation: String,
+    initialized: String,
+    accounting: String,
+}
+
+fn requires_zero(hir: TypedHir, f: HirFunc, contracts: DomainVec[HirContract],
+                 path: String, op: i64) -> bool {
+    for c in contracts {
+        if c.kind != HIR_CONTRACT_REQUIRES || c.owner_id != f.def_id { continue }
+        let e = hir.exprs.index_get(hir_i64(c.expr_id))
+        if e.kind == HIR_EXPR_BINARY && hir_i64(e.data0) == op &&
+           place(hir, f, e.data1) == path && zero(hir, e.data2) { return true }
     }
-    // Spawn requires a real permit trace. Integer stores cannot model it.
-    if m.kind == 11 { return false }
-    if m.transfer_len != 1 || hir_i64(f.body_id) >= hir.bodies.len() { return false }
+    return false
+}
+
+// Reject unknown state (particularly hidden loans, backing or destructors).
+// Match the representation structurally, not by the spelling of its type.
+fn cells(hir: TypedHir, p: HirParam, token: String, pool: bool, init: bool, task: bool) -> bool {
+    let id = hir.pool.type_row(p.type_id).def_id
+    if !p.is_mut || hir_i64(id) >= hir.types.len() { return false }
+    let td = hir.types.index_get(hir_i64(id))
+    let mut count: i64 = 1
+    if pool { count += 2 }
+    if init || task { count += 1 }
+    if hir_i64(td.field_len) != count { return false }
+    for i in 0..count {
+        let field = hir.fields.index_get(hir_i64(td.field_start) + i)
+        if field.type_id != HIR_TID_I64 && field.type_id != HIR_TID_U64 { return false }
+        let name = hir.pool.sym_text(field.name_sym)
+        if token == hir.pool.sym_text(p.name_sym) + "." + name { continue }
+        if pool && (name == "generation" || name == "leases") { continue }
+        if init && name == "initialized" { continue }
+        if task && name == "accounted" { continue }
+        return false
+    }
+    return true
+}
+
+fn protocol(hir: TypedHir, f: HirFunc, m: ManagerContract, contracts: DomainVec[HirContract]) -> Option[Protocol] {
     let edge = hir.manager_transfers.index_get(hir_i64(m.transfer_start))
     let src = edge.source
     let dst = edge.destination
     if src.param != m.owner_param || src.param == dst.param || src.type_id != dst.type_id ||
-       (src.type_id != HIR_TID_U64 && src.type_id != HIR_TID_I64) { return false }
-    let body = hir.bodies.index_get(hir_i64(f.body_id))
-    if body.may_suspend || body.has_defer || body.has_errdefer || body.drop_len != 0 { return false }
-    let block = hir.blocks.index_get(hir_i64(body.root_block))
-    if block.stmt_len != 2 || block.tail_expr != HIR_NONE { return false }
-    let first = hir.stmts.index_get(hir_i64(hir.extra_u32.index_get(hir_i64(block.stmt_start))))
-    let last = hir.stmts.index_get(hir_i64(hir.extra_u32.index_get(hir_i64(block.stmt_start) + 1)))
-    if first.kind != HIR_STMT_ASSIGN || last.kind != HIR_STMT_ASSIGN ||
-       hir_i64(first.data0) != TOK_EQ || hir_i64(last.data0) != TOK_EQ ||
-       place(hir, f, first.data1) != dst.path || place(hir, f, first.data2) != src.path ||
-       place(hir, f, last.data1) != src.path || !zero(hir, last.data2) { return false }
-    let mut live = false
-    let mut free = false
-    for c in contracts {
-        if c.kind != HIR_CONTRACT_REQUIRES || c.owner_id != f.def_id { continue }
-        let e = hir.exprs.index_get(hir_i64(c.expr_id))
-        if e.kind != HIR_EXPR_BINARY || !zero(hir, e.data2) { continue }
-        if hir_i64(e.data0) == TOK_NE && place(hir, f, e.data1) == src.path { live = true }
-        if hir_i64(e.data0) == TOK_EQEQ && place(hir, f, e.data1) == dst.path { free = true }
+       (src.type_id != HIR_TID_U64 && src.type_id != HIR_TID_I64) ||
+       !requires_zero(hir, f, contracts, src.path, TOK_NE) ||
+       !requires_zero(hir, f, contracts, dst.path, TOK_EQEQ) { return None }
+    let a = hir.params.index_get(hir_i64(f.param_start + src.param))
+    let b = hir.params.index_get(hir_i64(f.param_start + dst.param))
+    let from = hir.pool.sym_text(a.name_sym)
+    let to = hir.pool.sym_text(b.name_sym)
+    let outbound = cells(hir, a, src.path, true, false, false)
+    let inbound = cells(hir, b, dst.path, true, true, false)
+    let task = cells(hir, b, dst.path, false, false, true)
+    if (!outbound && !cells(hir, a, src.path, false, false, false)) ||
+       (!inbound && !task && !cells(hir, b, dst.path, false, false, false)) ||
+       (outbound && (inbound || task)) { return None }
+    if m.kind != 10 && !(m.kind == 11 && task) && !(m.kind == 9 && outbound) &&
+       !(m.kind == 5 && inbound) { return None }
+    let pool = if outbound { from } else { to }
+    if (outbound || inbound) && (!requires_zero(hir, f, contracts, pool + ".generation", TOK_NE) ||
+        !requires_zero(hir, f, contracts, pool + ".leases", TOK_EQEQ)) { return None }
+    if inbound && !requires_zero(hir, f, contracts, to + ".initialized", TOK_EQEQ) { return None }
+    if task && !requires_zero(hir, f, contracts, to + ".accounted", TOK_EQEQ) { return None }
+    let route = if outbound { Route.PoolToOwned } else if inbound { Route.OwnedToPool }
+        else if task { Route.SpawnPermit } else { Route.Rebind }
+    let source = hir_i64(a.local_id) + 1
+    let destination = hir_i64(b.local_id) + 1
+    // Payload equality is established only by a direct place-to-place
+    // store below. Both cells are primitive words with trivial drop.
+    let h = Handoff { route: route, source: source, destination: destination,
+        move_and_drop_known: true, owned_transferable: true, valid_generation: outbound || inbound,
+        payload: source, receiver_payload: source, backing: source,
+        receiver_backing: if outbound || inbound { destination } else { source },
+        source_start: source * 8, receiver_start: destination * 8, size: 8 }
+    return Some(Protocol { handoff: h, src: src.path, dst: dst.path,
+        generation: from + ".generation", initialized: to + ".initialized", accounting: to + ".accounted" })
+}
+
+enum Phase { Empty, Staged, Revoked, Published, Dropped, Settled, RolledBack }
+
+// Only straight-line scalar stores can run between staging and publication.
+// Staging keeps the source live as rollback storage. An error branch has
+// to clear the private destination before returning to the caller.
+fn store_step(hir: TypedHir, f: HirFunc, p: Protocol, s: HirStmt, phase: Phase,
+              steps: DomainVec[Step]) -> Option[Phase] {
+    if hir_i64(s.data0) != TOK_EQ { return None }
+    let target = place(hir, f, s.data1)
+    let route = p.handoff.route
+    if phase == Phase.Empty && target == p.dst && place(hir, f, s.data2) == p.src {
+        steps.push(Step.Reserve)
+        steps.push(Step.ArmCleanup)
+        steps.push(Step.Move)
+        return Some(Phase.Staged)
     }
-    return live && free
+    let clear = zero(hir, s.data2)
+    if phase == Phase.Staged && clear {
+        if target == p.dst {
+            steps.push(Step.Rollback)
+            return Some(Phase.RolledBack)
+        }
+        if target != p.src { return None }
+        if route != Route.Rebind { return Some(Phase.Revoked) }
+        steps.push(Step.Commit)
+        return Some(Phase.Published)
+    }
+    if phase == Phase.Revoked {
+        let rhs = hir.exprs.index_get(hir_i64(s.data2))
+        let set = rhs.kind == HIR_EXPR_INT && hir.pool.sym_text(rhs.data0) == "1"
+        if route == Route.PoolToOwned && target == p.generation && clear {
+            steps.push(Step.Recycle)
+        } else if set && ((route == Route.OwnedToPool && target == p.initialized) ||
+                          (route == Route.SpawnPermit && target == p.accounting)) {
+            steps.push(Step.Initialize)
+        } else { return None }
+        steps.push(Step.Commit)
+        return Some(Phase.Published)
+    }
+    if route == Route.SpawnPermit && clear {
+        if phase == Phase.Published && target == p.dst {
+            steps.push(Step.Release)
+            return Some(Phase.Dropped)
+        }
+        if phase == Phase.Dropped && target == p.accounting {
+            steps.push(Step.ReleaseAccounting)
+            return Some(Phase.Settled)
+        }
+    }
+    return None
+}
+
+fn exit_valid(p: Protocol, steps: DomainVec[Step], phase: Phase, kind: u16, mask: u16) -> bool {
+    if (mask & kind) == 0 { return false }
+    let mut trace = Vec[Step].new()
+    for s in steps { trace.push(s) }
+    if phase == Phase.Empty { trace.push(Step.ReservationFailed) }
+    let Some(owner) = check_handoff(p.handoff, trace.as_slice()) else { return false }
+    if kind != EXIT_NORMAL { return owner == Authority.Source || (kind != EXIT_ERROR && owner == Authority.Released) }
+    if p.handoff.route == Route.SpawnPermit { return owner == Authority.Released }
+    return owner == Authority.Destination
+}
+
+// A conditional is an early-exit branch. Check its own trace and keep the
+// pre-branch state for fallthrough. Unknown effects/control flow fail closed.
+fn trace_block(hir: TypedHir, f: HirFunc, p: Protocol, id: u32, steps: DomainVec[Step],
+               start: Phase, mask: u16, depth: i64, branch: bool) -> Option[Phase] {
+    if depth > 32 { return None }
+    let block = hir.blocks.index_get(hir_i64(id))
+    let mut phase = start
+    for i in 0..hir_i64(block.stmt_len) {
+        let s = hir.stmts.index_get(hir_i64(hir.extra_u32.index_get(hir_i64(block.stmt_start) + i)))
+        if s.kind == HIR_STMT_ASSIGN {
+            phase = store_step(hir, f, p, s, phase, steps) ?? { return None }
+            continue
+        }
+        if s.kind == HIR_STMT_RETURN {
+            let mut kind = EXIT_NORMAL
+            if s.data0 != HIR_NONE {
+                let ret = hir.exprs.index_get(hir_i64(s.data0))
+                if ret.kind != HIR_EXPR_ENUM_CTOR || ret.data2 != 1 ||
+                   hir.exprs.index_get(hir_i64(ret.data1)).kind != HIR_EXPR_INT { return None }
+                let tag = hir.pool.sym_text(ret.data0)
+                if tag == "Err" { kind = EXIT_ERROR } else if tag != "Ok" { return None }
+            }
+            if !exit_valid(p, steps, phase, kind, mask) { return None }
+            return Some(phase)
+        }
+        if s.kind != HIR_STMT_EXPR { return None }
+        let e = hir.exprs.index_get(hir_i64(s.data0))
+        if e.kind == HIR_EXPR_IF && e.data2 == HIR_NONE &&
+           hir.exprs.index_get(hir_i64(e.data0)).kind == HIR_EXPR_LOCAL {
+            if !trace_block(hir, f, p, e.data1, steps.clone(), phase, mask, depth + 1, true).is_some() { return None }
+        } else if e.kind == HIR_EXPR_WITH && e.data1 != 0 && !branch &&
+                  hir.exprs.index_get(hir_i64(e.data2)).kind == HIR_EXPR_LOCAL {
+            let Some(plan) = manager_plan(hir, s.data0) else { return None }
+            phase = trace_block(hir, f, p, plan.body_block, steps, phase, mask & plan.exit_mask, depth + 1, false) ?? { return None }
+        } else if e.kind == HIR_EXPR_SUSPEND && e.data2 == 0 {
+            if !exit_valid(p, steps, phase, EXIT_CANCEL, mask) { return None }
+        } else if e.kind == HIR_EXPR_CALL && (e.flags & HIR_EFLAG_BUILTIN) != 0 &&
+                  hir.pool.sym_text(e.data3) == "trap" && e.data2 == 0 {
+            if !exit_valid(p, steps, phase, EXIT_UNWIND, mask) { return None }
+            return Some(phase)
+        } else { return None }
+    }
+    if branch || block.tail_expr != HIR_NONE { return None }
+    if depth == 0 && !exit_valid(p, steps, phase, EXIT_NORMAL, mask) { return None }
+    return Some(phase)
+}
+
+pub fn check_transfer_body(hir: TypedHir, f: HirFunc, m: ManagerContract,
+                           contracts: DomainVec[HirContract]) -> bool {
+    if m.kind == 11 || m.transfer_len != 0 {
+        if m.callback_param != HIR_NONE { return false }
+        for i in 0..hir_i64(f.param_len) {
+            let p = hir.params.index_get(hir_i64(f.param_start) + i)
+            if p.is_move || hir.pool.is_callable(p.type_id) { return false }
+        }
+    }
+    if m.transfer_len == 0 { return m.kind != 10 }
+    if m.transfer_len != 1 || hir_i64(f.body_id) >= hir.bodies.len() { return false }
+    let body = hir.bodies.index_get(hir_i64(f.body_id))
+    if body.has_defer || body.has_errdefer || body.drop_len != 0 { return false }
+    let Some(p) = protocol(hir, f, m, contracts) else { return false }
+    return trace_block(hir, f, p, body.root_block, DomainVec[Step].new(), Phase.Empty, m.exit_mask, 0, false).is_some()
 }

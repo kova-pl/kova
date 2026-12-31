@@ -180,6 +180,52 @@ exec "{}" "$@"
             bad = self.verify(TRANSFER.replace(absent, ""), "handoff", status=10)
             self.assertIn("linear handoff", bad["results"][0]["detail"])
 
+    def test_transaction_routes_and_rollback(self):
+        for kind, sender, receiver, guard, publish in (
+            ("detach", "Pool", "Owned", "a", "a.generation = 0"),
+            ("acquire", "Owned", "Slot", "b", "b.initialized = 1"),
+            ("spawn", "ParentScope", "ChildScope", "", "b.accounted = 1\n    b.token = 0\n    b.accounted = 0"),
+        ):
+            with self.subTest(kind=kind):
+                extra = "a.generation" if kind == "detach" else (
+                    "b.initialized" if kind == "acquire" else "b.accounted")
+                requires = (f"@requires({guard}.leases == 0)\n@requires({guard}.generation != 0)"
+                            if guard else "@requires(b.accounted == 0)")
+                if kind == "acquire":
+                    requires += "\n@requires(b.initialized == 0)"
+                source = f"""package provider
+import std.contracts.{{old}}
+import std.mem.{{ArenaMgr}}
+pub struct Owned {{ pub token: i64 }}
+pub struct Pool {{ pub token: i64, pub generation: i64, pub leases: i64 }}
+pub struct Slot {{ pub token: i64, pub generation: i64, pub leases: i64, pub initialized: i64 }}
+pub struct ParentScope {{ pub token: i64 }}
+pub struct ChildScope {{ pub token: i64, pub accounted: i64 }}
+
+@manager_exit_lemma(kind: "{kind}", owner: "a", writes: "a.token,b.token,{extra}", transfers: "a.token->b.token")
+@requires(a.token != 0)
+@requires(b.token == 0)
+{requires}
+@ensures(boundary_exit() != BoundaryExit.Cancel || b.token == 0)
+@ensures(boundary_exit() != BoundaryExit.Error || a.token == old(a.token))
+pub fn handoff(mut a: {sender}, mut b: {receiver}, fail: bool, arena: ArenaMgr) -> Result[i64, i64] {{
+    with (mem: arena) {{ yield() }}
+    b.token = a.token
+    if fail {{ b.token = 0; return Err(1) }}
+    a.token = 0
+    {publish}
+    return Ok(0)
+}}
+"""
+                good = self.verify(source, "handoff")
+                self.assertTrue(good["manager_certificates"])
+                for bad in (source.replace("b.token = 0; ", ""), source.replace(publish, ""),
+                            source.replace("a.token = 0", ""),
+                            source.replace("if fail", "yield()\n    if fail"),
+                            source.replace("if fail", "if fail { trap() }\n    if fail")):
+                    rejected = self.verify(bad, "handoff", status=10)
+                    self.assertIn("linear handoff", rejected["results"][0]["detail"])
+
     def test_bounded_proofs_do_not_authorize_optimization(self):
         source = (ROOT / "tests/wave053/mgr_s1/exits.kova").read_text()
         row, = self.verify(source, "loop_edges")["manager_certificates"]

@@ -76,11 +76,15 @@ does not establish the transitive closure. The client decision controls use.
 
 The handoff checker models reservation, armed cleanup, a transaction owner,
 and commit or rollback. Pool moves require disjoint storage, and a permit
-transfer must settle worker cleanup before accounting is released. The live
-HIR recognizer accepts a narrower integer-token handoff under exclusive
-borrows. It requires a live sender, an empty receiver, and adjacent stores
-that copy the token and clear the sender. A spawn accounting update without
-a transfer, moved parameter or callback conveys no child ownership.
+transfer must settle worker cleanup before accounting is released. The live HIR checker models exclusive integer cells. A pool
+slot has a nonzero generation and no leases. Detach retires the generation.
+Insertion starts with an uninitialized slot and publishes its initialized bit.
+A scope permit must be accounted, released and then settled. The checker
+forks traces at early errors, suspension and traps, using the enclosing cleanup
+plans. An error after staging must clear the receiver while the source is
+still live. Unsupported control flow, implicit drop and callbacks with
+unmodeled ownership fail admission. These checks cover scalar authority
+transitions only. They grant no authority over raw heap storage.
 
 ## Regression coverage
 
