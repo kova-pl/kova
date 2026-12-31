@@ -1,11 +1,11 @@
 //! Keep each evidence channel in its native unit, including in comparisons.
 package stage1.pgo.kpgo_inspect
 
-import stage1.pgo.kpgo_codec_v2.{Profile, Site, function_less, kpgo_decode_v2, le}
+import stage1.pgo.kpgo_codec_v2.{Profile, Site, Slow, function_less, kpgo_decode_v2, le}
 import stage1.pgo.kpgo_feedback.{feedback_report}
 import stage1.pgo.kpgo_match.{Coverage, kpgo_match}
 import stage1.pir.cbpir_pgo.{PgoCatalog}
-import stage1.pir.cbpir_pgo_hash.{Frame}
+import stage1.pir.cbpir_pgo_hash.{Frame, pgo_before}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import std.fmt.{fmt_i64, fmt_u64}
@@ -53,6 +53,22 @@ pub fn profile_summary(p: Profile, top: i64, quote: fn(String) -> String) -> Str
     return f.snapshot()
 }
 
+// Function indices are local to each sorted profile. Package records
+// reference the first function, which may change between captures.
+fn slow_before(p: Profile, x: Slow, b: Profile, y: Slow) -> bool {
+    if x.scope != y.scope { return x.scope < y.scope }
+    if x.scope != 0 {
+        let a = p.functions.index_get(x.function)
+        let old = b.functions.index_get(y.function)
+        if a.pkg != old.pkg { return pgo_before(a.pkg, old.pkg) }
+        if x.scope >= 2 && (a.signature != old.signature || a.cfg != old.cfg) {
+            return function_less(a, old)
+        }
+    }
+    if x.ordinal != y.ordinal { return x.ordinal < y.ordinal }
+    return x.source < y.source
+}
+
 pub fn profile_diff(p: Profile, baseline: String) -> Result[String, String] {
     let b = kpgo_decode_v2(baseline, Some(p.target))?
     defer b.destroy()
@@ -70,15 +86,33 @@ pub fn profile_diff(p: Profile, baseline: String) -> Result[String, String] {
             let x = p.sites.index_get(a.first + k)
             let y = b.sites.index_get(old.first + k)
             if x.ordinal != y.ordinal || x.source != y.source || x.kind != y.kind || x.shape != y.shape ||
-                x.observations != y.observations || x.lost != y.lost || x.payload != y.payload {
+                x.quality != y.quality || x.observations != y.observations || x.lost != y.lost || x.payload != y.payload {
                 changed += 1
                 break
             }
         }
     }
+    let mut same_key = 0
+    let mut slow_changed = 0
+    j = 0
+    for i in 0..p.slow.len() {
+        let x = p.slow.index_get(i)
+        while j < b.slow.len() && slow_before(b, b.slow.index_get(j), p, x) { j += 1 }
+        if j == b.slow.len() || slow_before(p, x, b, b.slow.index_get(j)) { continue }
+        let y = b.slow.index_get(j)
+        same_key += 1
+        if x.known != y.known || x.values != y.values { slow_changed += 1 }
+    }
+    let added = p.slow.len() - same_key
+    let removed = b.slow.len() - same_key
+    let metadata = if p.flags != b.flags || p.dropped != b.dropped { 1 } else { 0 }
     return Ok("{\"schema\":\"kova.kpgo-diff.v2\",\"matched\":" + fmt_i64(matched) +
         ",\"added\":" + fmt_i64(p.functions.len() - matched) + ",\"removed\":" +
-        fmt_i64(b.functions.len() - matched) + ",\"changed\":" + fmt_i64(changed) + "}")
+        fmt_i64(b.functions.len() - matched) + ",\"changed\":" + fmt_i64(changed + slow_changed + added + removed + metadata) +
+        ",\"functions_changed\":" + fmt_i64(changed) + ",\"slow_changed\":" + fmt_i64(slow_changed) +
+        ",\"slow_added\":" + fmt_i64(added) + ",\"slow_removed\":" + fmt_i64(removed) +
+        ",\"flags\":[" + fmt_i64(b.flags) + "," + fmt_i64(p.flags) +
+        "],\"dropped\":[" + fmt_u64(b.dropped) + "," + fmt_u64(p.dropped) + "]}")
 }
 
 fn percent(x: Option[f64]) -> String {

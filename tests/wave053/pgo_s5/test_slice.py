@@ -84,7 +84,11 @@ class Feedback(unittest.TestCase):
 
         exe = self.work / "feedback"
         self.invoke(KOVA, "build", "--opt=0", HERE / "feedback.kova", "-o", exe)
-        obs, summary, match, off, stale, lost = map(json.loads, self.invoke(exe).splitlines())
+        obs, summary, match, off, fallback, quality, stale, lost = map(json.loads, self.invoke(exe).splitlines())
+        self.assertEqual((fallback["changed"], fallback["slow_changed"]), (1, 1))
+        self.assertEqual(quality["slow_changed"], 2)
+        self.assertEqual(quality["flags"][0] ^ quality["flags"][1], 16)
+        self.assertEqual(quality["dropped"], [0, 7])
         self.assertEqual((obs["attributed"], obs["unknown"]), (0, 2))
         self.assertEqual((obs["poll_elapsed_ns"], obs["unknown_poll_elapsed_ns"]), (0, 165))
         for key in ("cpu_ns", "entries", "branch_probability"):
