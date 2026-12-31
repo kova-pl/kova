@@ -12,7 +12,7 @@ pub struct ObsdPoolLimits {
 pub struct SessionToken { pub slot: u32, pub generation: u32, }
 
 pub fn obsd_pool_defaults() -> ObsdPoolLimits {
-    return ObsdPoolLimits { sessions: 64, handshakes: 8, interactive_workers: 8,
+    return ObsdPoolLimits { sessions: 64, handshakes: 16, interactive_workers: 8,
         capture_workers: 4, bulk_workers: 2, discovery_workers: 8, audit_entries: 1024,
         session_bytes: 1048576, total_bytes: 536870912 }
 }
@@ -22,7 +22,7 @@ const OBSD_WORK_BYTES: u64 = 8388608
 const OBSD_DISCOVERY_BYTES: u64 = 1048576
 
 // Reserve full arenas even for idle slots. Framing scratch is active on at
-// most eight slots and queued requests use only 64 KiB of each reservation.
+// most sixteen slots and queued requests use only 64 KiB of each reservation.
 // The fixed allowance covers the audit ring, writer, manifests and lane data.
 // Leave the index service its entire allowance even without an open index.
 fn obsd_pool_fits(limits: ObsdPoolLimits) -> bool {
@@ -139,6 +139,41 @@ fn obsd_lane_join(address: i64, started: i64) {
     for i in 0..count { unsafe { keel_os_thread_join(ptr_load[usize](lane.threads, i)) } }
     lane.monitor.destroy()
     __free_state(lane.threads); __free_state(lane.cursor); __free_state(address)
+}
+
+// The acceptor owns these tokens until enough data is available for a
+// TLS record header. FIONREAD reports one on empty sockets on this PAL.
+// Keep eight additional carriers for stalls later in TLS or request framing.
+extern "C" fn kova_pal_socket_readable(fd: i64) -> usize
+struct ObsdGreeting { token: SessionToken, stream: i64, deadline: u64, }
+struct ObsdGreetings { entries: [64]ObsdGreeting, count: i64, }
+fn obsd_greetings() -> ObsdGreetings {
+    let empty = ObsdGreeting { token: SessionToken { slot: 0, generation: 0 }, stream: -1, deadline: 0 }
+    return ObsdGreetings { entries: [empty; 64], count: 0 }
+}
+impl ObsdGreetings {
+    fn add(mut self, token: SessionToken, stream: i64) {
+        self.entries[self.count] = ObsdGreeting { token: token, stream: stream, deadline: obsd_now() + 1000000000 }
+        self.count += 1
+    }
+    fn dispatch(mut self, sessions: ObsdSessions, lane: i64) {
+        let now = obsd_now()
+        let mut kept = 0
+        for i in 0..self.count {
+            let pending = self.entries[i]
+            if lane != 0 && now < pending.deadline {
+                if unsafe { kova_pal_socket_readable(pending.stream) } < 5 {
+                    self.entries[kept] = pending
+                    kept += 1
+                    continue
+                }
+                if obsd_submit(lane, pending.token) { continue }
+            }
+            unsafe { keel_tcp_close(pending.stream) }
+            sessions.release(pending.token)
+        }
+        self.count = kept
+    }
 }
 
 struct ObsdSlot { generation: u32, stream: i64, expires: u64, }

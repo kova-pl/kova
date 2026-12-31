@@ -445,15 +445,19 @@ fn obsd_serve(listener: ObsMtlsListener, directory: ObsdDirectory, options: Obsd
     defer obsd_lane_join(handshakes, -1)
     // Drain a burst without a reactor scope or a signal wait per connection.
     // The nonblocking step never occupies a handshake worker.
+    let mut greetings = obsd_greetings()
+    defer greetings.dispatch(sessions, 0)
     let mut burst = 0
     while true {
         if burst >= sessions.count {
+            greetings.dispatch(sessions, handshakes)
             if obsd_shutdown_poll(watcher) > 0 { return 0 }
             burst = 0
         }
         let stream = unsafe { kova_tcp_step_accept(listener.fd) }
         if stream < 0 {
             if stream == -2 || stream == -3 || obs_mtls_accept_retry(unsafe { keel_rt_host_socket_error() }) {
+                greetings.dispatch(sessions, handshakes)
                 if obsd_shutdown_poll(watcher) > 0 { return 0 }
                 burst = 0
                 continue
@@ -462,7 +466,7 @@ fn obsd_serve(listener: ObsMtlsListener, directory: ObsdDirectory, options: Obsd
         }
         burst += 1
         let Some(token) = sessions.claim(stream) else { unsafe { keel_tcp_close(stream) }; continue }
-        if !obsd_submit(handshakes, token) { unsafe { keel_tcp_close(stream) }; sessions.release(token) }
+        greetings.add(token, stream)
     }
     return 0
 }

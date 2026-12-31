@@ -191,6 +191,15 @@ class ConcurrentDaemon(wire.ObsdMtlsTests):
         self.port, daemon = self.launch_daemon(self.work / "sessions")
         with ExitStack() as stack:
             stalled = [stack.enter_context(socket.create_connection((wire.HOST, self.port))) for _ in range(8)]
+            time.sleep(0.04)
+            samples = [self.timed(wire.catalog_request(i, 8192)) for i in range(3)]
+            self.assertLess(max(samples), 0.200, samples)
+            self.assertFalse(select.select(stalled, [], [], 0)[0])
+            for client in stalled:
+                client.sendall(b"\x16\x03\x01\x01\x00")
+            time.sleep(0.04)
+            self.assertLess(self.timed(wire.catalog_request(4, 8192)), 0.200)
+            self.assertFalse(select.select(stalled, [], [], 0)[0])
             with ThreadPoolExecutor(56) as pool:
                 frames = [wire.catalog_request(i, 8192) for i in range(56)]
                 results = list(pool.map(self.exchange, frames))
