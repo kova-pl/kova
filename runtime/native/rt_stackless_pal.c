@@ -1969,7 +1969,11 @@ static sl_tw_sleep_entry_t* sl_tw_sleep_alloc(sl_tw_sleep_pool_t* pool) {
 
 static void sl_tw_sleep_drop(sl_tw_sleep_entry_t* e) {
     if (!e) return;
-    if (atomic_fetch_sub_explicit(&e->refs, 1u, memory_order_acq_rel) != 1u) return;
+    uint32_t prev = atomic_fetch_sub_explicit(&e->refs, 1u, memory_order_acq_rel);
+    if (prev == 0u) {
+        keel_rt_fatal_trap("sl_tw_sleep_entry refcount underflow");
+    }
+    if (prev != 1u) return;
     sl_tw_sleep_pool_t* pool = e->pool;
     if (!pool) {
         free(e);
@@ -2201,69 +2205,101 @@ bool kova_sl_task_tw_has_entry(void* task) {
     return p && atomic_load_explicit(&p->tw_sleep_entry, memory_order_acquire) != NULL;
 }
 
-/* Strictly called under S_GATE! Retires ACTIVE (via nonblocking cancel) or
- * already-DONE entries immediately and clears p->tw_sleep_entry. Leaves an
- * in-flight FIRING entry untouched for kova_sl_task_tw_take_locked. */
+#define SL_TW_CLAIMED_SENTINEL ((void*)(uintptr_t)1)
+
+/* Strictly called under S_GATE (nonblocking)! Uses SL_TW_CLAIMED_SENTINEL to
+ * acquire exclusive transient ownership of p->tw_sleep_entry so legacy detach
+ * and atomic abort/take can NEVER double-drop the task-side reference.
+ * Leaves an in-flight FIRING entry restored for take_locked/finish_detach. */
 bool kova_sl_task_tw_detach_locked(void* task) {
     if (!task) return false;
-    sl_task_platform_t* p = ((sl_task_view_t*)task)->platform;
+    sl_task_platform_t* p = sl_task_platform_of((sl_task_view_t*)task);
     if (!p) return false;
-    sl_tw_sleep_entry_t* e = atomic_load_explicit(&p->tw_sleep_entry, memory_order_acquire);
-    if (!e) return false;
-    uint32_t expected = SL_TW_DETACH_ACTIVE;
-    if (atomic_compare_exchange_strong_explicit(&e->detach_state, &expected,
-                                                SL_TW_DETACH_DETACHED,
-                                                memory_order_acq_rel,
-                                                memory_order_acquire)) {
-        uint64_t wake_gen = e->wake_gen;
-        atomic_store_explicit(&p->tw_sleep_entry, NULL, memory_order_release);
-        if (kova_timer_wheel_cancel(&e->tw)) {
-            atomic_fetch_add_explicit(&g_sl_tw_canceled, 1u, memory_order_relaxed);
+    for (;;) {
+        void* raw = atomic_load_explicit(&p->tw_sleep_entry, memory_order_acquire);
+        if (!raw || raw == SL_TW_CLAIMED_SENTINEL) return false;
+        if (!atomic_compare_exchange_weak_explicit(&p->tw_sleep_entry, &raw,
+                                                   SL_TW_CLAIMED_SENTINEL,
+                                                   memory_order_acq_rel,
+                                                   memory_order_acquire)) {
+            continue;
         }
-        sl_tw_sleep_drop(e);
-        /* P0 #1: If a legacy S_GATE cancel detached an atomic-mode timer,
-         * wake the task through the atomic control protocol so it can never
-         * stay stranded in KOVA_TC_PARKED. */
-        if ((wake_gen & SL_TW_GEN_ATOMIC_BIT) != 0ULL) {
-            kova_sl_wait_wake_ctrl(task, wake_gen & ~SL_TW_GEN_ATOMIC_BIT, 0);
+        sl_tw_sleep_entry_t* e = (sl_tw_sleep_entry_t*)raw;
+        uint32_t expected = SL_TW_DETACH_ACTIVE;
+        if (atomic_compare_exchange_strong_explicit(&e->detach_state, &expected,
+                                                    SL_TW_DETACH_DETACHED,
+                                                    memory_order_acq_rel,
+                                                    memory_order_acquire)) {
+            uint64_t wake_gen = e->wake_gen;
+            atomic_store_explicit(&p->tw_sleep_entry, NULL, memory_order_release);
+            if (kova_timer_wheel_cancel(&e->tw)) {
+                atomic_fetch_add_explicit(&g_sl_tw_canceled, 1u, memory_order_relaxed);
+            }
+            sl_tw_sleep_drop(e);
+            /* P0 #1: If a legacy S_GATE cancel detached an atomic-mode timer,
+             * wake the task through the atomic control protocol so it can never
+             * stay stranded in KOVA_TC_PARKED. */
+            if ((wake_gen & SL_TW_GEN_ATOMIC_BIT) != 0ULL) {
+                kova_sl_wait_wake_ctrl(task, wake_gen & ~SL_TW_GEN_ATOMIC_BIT, 0);
+            }
+            return true;
         }
-        return true;
+        if (expected == SL_TW_DETACH_DONE) {
+            atomic_store_explicit(&p->tw_sleep_entry, NULL, memory_order_release);
+            sl_tw_sleep_drop(e);
+            return true;
+        }
+        if (expected == SL_TW_DETACH_FIRING) {
+            atomic_store_explicit(&p->tw_sleep_entry, e, memory_order_release);
+            return false;
+        }
+        keel_rt_fatal_trap("duplicate timer entry detach in detach_locked");
+        return false;
     }
-    if (expected == SL_TW_DETACH_DONE) {
-        atomic_store_explicit(&p->tw_sleep_entry, NULL, memory_order_release);
-        sl_tw_sleep_drop(e);
-        return true;
-    }
-    return false;
 }
 
-/* Strictly called under S_GATE on completion/destroy paths (or sole-owner
- * standalone release). Atomically takes sole ownership of the task-side ref:
+/* Atomically claims sole permanent ownership of the task-side ref (spinning
+ * briefly if detach_locked transiently holds SL_TW_CLAIMED_SENTINEL):
  * ACTIVE/DONE are dropped immediately and return 0; FIRING returns the handle
  * so the caller waits outside S_GATE via kova_sl_task_tw_finish_detach. */
 uintptr_t kova_sl_task_tw_take_locked(void* task) {
     if (!task) return 0u;
-    sl_task_platform_t* p = ((sl_task_view_t*)task)->platform;
+    sl_task_platform_t* p = sl_task_platform_of((sl_task_view_t*)task);
     if (!p) return 0u;
-    sl_tw_sleep_entry_t* e = atomic_exchange_explicit(&p->tw_sleep_entry, NULL,
-                                                      memory_order_acq_rel);
-    if (!e) return 0u;
-    uint32_t expected = SL_TW_DETACH_ACTIVE;
-    if (atomic_compare_exchange_strong_explicit(&e->detach_state, &expected,
-                                                SL_TW_DETACH_DETACHED,
-                                                memory_order_acq_rel,
-                                                memory_order_acquire)) {
-        if (kova_timer_wheel_cancel(&e->tw)) {
-            atomic_fetch_add_explicit(&g_sl_tw_canceled, 1u, memory_order_relaxed);
+    for (;;) {
+        void* raw = atomic_load_explicit(&p->tw_sleep_entry, memory_order_acquire);
+        if (!raw) return 0u;
+        if (raw == SL_TW_CLAIMED_SENTINEL) {
+            keel_wait_spin_pause();
+            continue;
         }
-        sl_tw_sleep_drop(e);
+        if (!atomic_compare_exchange_weak_explicit(&p->tw_sleep_entry, &raw, NULL,
+                                                   memory_order_acq_rel,
+                                                   memory_order_acquire)) {
+            continue;
+        }
+        sl_tw_sleep_entry_t* e = (sl_tw_sleep_entry_t*)raw;
+        uint32_t expected = SL_TW_DETACH_ACTIVE;
+        if (atomic_compare_exchange_strong_explicit(&e->detach_state, &expected,
+                                                    SL_TW_DETACH_DETACHED,
+                                                    memory_order_acq_rel,
+                                                    memory_order_acquire)) {
+            if (kova_timer_wheel_cancel(&e->tw)) {
+                atomic_fetch_add_explicit(&g_sl_tw_canceled, 1u, memory_order_relaxed);
+            }
+            sl_tw_sleep_drop(e);
+            return 0u;
+        }
+        if (expected == SL_TW_DETACH_DONE) {
+            sl_tw_sleep_drop(e);
+            return 0u;
+        }
+        if (expected == SL_TW_DETACH_FIRING) {
+            return (uintptr_t)e;
+        }
+        keel_rt_fatal_trap("duplicate timer entry detach in take_locked");
         return 0u;
     }
-    if (expected == SL_TW_DETACH_DONE) {
-        sl_tw_sleep_drop(e);
-        return 0u;
-    }
-    return (uintptr_t)e;
 }
 
 /* Strictly called OUTSIDE S_GATE after kova_sl_task_tw_take_locked. */
@@ -2275,6 +2311,38 @@ void kova_sl_task_tw_finish_detach(uintptr_t pending) {
         keel_wait_spin_pause();
     }
     sl_tw_sleep_drop(e);
+}
+
+/* Test-only helper: arms a real pooled sl_tw_sleep_entry_t (refs=2) onto tw
+ * so unit tests can deterministically race detach_locked / take_locked / tick. */
+bool kova_sl_task_tw_test_arm(void* sched, void* task, kova_timer_wheel_t* tw,
+                              uint64_t deadline_ns, bool atomic_mode) {
+    if (!sched || !task || !tw) return false;
+    sl_sched_platform_t* sp = sl_sched_platform_from_view(sched);
+    if (!sp->tw_pools || !sp->tw_pools[0]) return false;
+    uintptr_t sched_handle = kova_sl_sched_handle(sched);
+    if (!sched_handle) return false;
+    sl_task_platform_t* p = sl_task_platform_of((sl_task_view_t*)task);
+    if (!p || atomic_load_explicit(&p->tw_sleep_entry, memory_order_acquire) != NULL) return false;
+    if (!tw->on_fire_batch) tw->on_fire_batch = kova_sl_tw_fire_batch;
+    sl_tw_sleep_entry_t* e = sl_tw_sleep_alloc(sp->tw_pools[0]);
+    if (!e) return false;
+    uint64_t now = keel_monotonic_now_ns();
+    e->tw = (kova_tw_entry_t){0};
+    e->tw.on_fire = sl_tw_sleep_fire;
+    e->tw.on_reclaim = sl_tw_sleep_reclaim;
+    e->tw.arg = e;
+    e->sched_handle = sched_handle;
+    e->task_view = task;
+    e->wake_gen = atomic_mode ? (1ULL | SL_TW_GEN_ATOMIC_BIT) : 1ULL;
+    atomic_init(&e->detach_state, SL_TW_DETACH_ACTIVE);
+    atomic_init(&e->refs, 2u);
+    kova_timer_wheel_insert_owner(tw, &e->tw, deadline_ns, now);
+    atomic_store_explicit(&p->tw_sleep_entry, e, memory_order_release);
+    if (atomic_mode) {
+        kova_sl_task_set_wait_mode(task, KOVA_WAIT_MODE_ATOMIC, 1ULL);
+    }
+    return true;
 }
 
 void kova_sl_tw_stats_read(uint64_t* armed, uint64_t* fired, uint64_t* canceled) {
@@ -3563,11 +3631,12 @@ bool kova_sl_task_try_park_atomic(void* sched, void* task, uint32_t park_kind) {
                             ctx->park_deadline_ns = 0ULL;
                             ctx->park_cancel_fn = sl_tw_atomic_cancel_cb;
                             ctx->park_cancel_arg = task;
+                            /* Insert BEFORE publishing tw_sleep_entry and wait_mode == ATOMIC
+                             * so neither detach_locked nor cancel_atomic can ever observe
+                             * an uninitialized/IDLE wheel entry. */
+                            kova_timer_wheel_insert_owner(tw, &e->tw, deadline, now);
                             atomic_store_explicit(&p->tw_sleep_entry, e, memory_order_release);
                             atomic_fetch_add_explicit(&g_sl_tw_armed, 1u, memory_order_relaxed);
-                            /* Insert BEFORE exposing wait_mode == ATOMIC so a remote
-                             * cancel_atomic never observes an uninitialized/IDLE wheel entry. */
-                            kova_timer_wheel_insert_owner(tw, &e->tw, deadline, now);
                             kova_sl_task_set_wait_mode(task, KOVA_WAIT_MODE_ATOMIC, gen);
                             atomic_thread_fence(memory_order_seq_cst);
                             const uint64_t shutdown_bit = (1ULL << 63);

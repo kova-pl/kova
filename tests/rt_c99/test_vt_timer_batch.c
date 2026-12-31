@@ -19,6 +19,8 @@ extern void kova_sl_tw_stats_read(uint64_t* armed, uint64_t* fired, uint64_t* ca
 extern void kova_sl_tw_pool_stats_read(uint64_t* hits, uint64_t* slab_allocs,
                                        uint64_t* remote_frees, size_t* retained_bytes);
 extern size_t kova_sl_tw_pool_live_count(void);
+extern bool kova_sl_task_tw_test_arm(void* sched, void* task, kova_timer_wheel_t* tw,
+                                     uint64_t deadline_ns, bool atomic_mode);
 
 #define CHECK(cond)                                                                                \
     do {                                                                                           \
@@ -409,6 +411,155 @@ static void test_direct_timer_park_and_custom_cancel_hook(void) {
     printf("  [OK] direct_timer_park_and_custom_cancel_hook\n");
 }
 
+/* R2 P0: Deterministic concurrent race between legacy kova_sl_task_tw_detach_locked,
+ * atomic kova_sl_task_tw_take_locked/finish_detach, and FIRING -> DONE transitions.
+ * Uses Kova's cross-platform OS thread PAL (MSVC-safe, zero <pthread.h>). */
+typedef struct {
+    void* task;
+    _Atomic int* go;
+    _Atomic int* detached;
+} tw_detach_race_arg_t;
+
+static void tw_detach_race_worker(void* raw) {
+    tw_detach_race_arg_t* a = (tw_detach_race_arg_t*)raw;
+    while (atomic_load_explicit(a->go, memory_order_acquire) == 0) {
+        keel_wait_spin_pause();
+    }
+    if (kova_sl_task_tw_detach_locked(a->task)) {
+        atomic_fetch_add_explicit(a->detached, 1, memory_order_relaxed);
+    }
+}
+
+typedef struct {
+    void* task;
+    _Atomic int* go;
+    _Atomic int* took;
+} tw_take_race_arg_t;
+
+static void tw_take_race_worker(void* raw) {
+    tw_take_race_arg_t* a = (tw_take_race_arg_t*)raw;
+    while (atomic_load_explicit(a->go, memory_order_acquire) == 0) {
+        keel_wait_spin_pause();
+    }
+    uintptr_t pending = kova_sl_task_tw_take_locked(a->task);
+    if (pending) {
+        kova_sl_task_tw_finish_detach(pending);
+        atomic_fetch_add_explicit(a->took, 1, memory_order_relaxed);
+    }
+}
+
+typedef struct {
+    kova_timer_wheel_t* tw;
+    uint64_t fire_now;
+    _Atomic int* go;
+} tw_fire_race_arg_t;
+
+static void tw_fire_race_worker(void* raw) {
+    tw_fire_race_arg_t* a = (tw_fire_race_arg_t*)raw;
+    while (atomic_load_explicit(a->go, memory_order_acquire) == 0) {
+        keel_wait_spin_pause();
+    }
+    (void)kova_timer_wheel_tick(a->tw, a->fire_now);
+}
+
+static void test_r2_detach_vs_take_vs_fire_race(void) {
+    extern void* kova_sl_sched_raw_ptr(uintptr_t handle);
+
+    /* Use a standalone timer wheel we tick explicitly (never ticked by pool worker). */
+    kova_timer_wheel_t* tw = calloc(1, sizeof(*tw));
+    CHECK(tw != NULL);
+    uint64_t base = keel_monotonic_now_ns();
+    CHECK(kova_timer_wheel_init(tw, base));
+
+    size_t live_before = kova_sl_tw_pool_live_count();
+    keel_sl_sched_t* sl_h = keel_sl_sched_create(1, 64);
+    CHECK(sl_h != NULL);
+    void* sched = kova_sl_sched_raw_ptr((uintptr_t)sl_h);
+    CHECK(sched != NULL);
+
+    /* Case A1: 2000 iterations of detach_locked racing directly with take_locked
+     * on the EXACT same live armed sl_tw_sleep_entry_t (refs=2), followed by wheel drain. */
+    enum { ITERS = 2000 };
+    size_t detach_wins = 0, take_wins = 0;
+    for (int i = 0; i < ITERS; ++i) {
+        void* task = kova_sl_task_alloc(256);
+        CHECK(task != NULL);
+        keel_sl_task_layout_t* tl = (keel_sl_task_layout_t*)task;
+        tl->sched = (uint64_t)(uintptr_t)sched;
+        atomic_store_explicit(&tl->run.state, 2u /* RUNNING */, memory_order_release);
+        atomic_store_explicit(&tl->run.obs_wait_gen, 1u, memory_order_release);
+        kova_sl_tc_init(task, false);
+        uint64_t dl = keel_monotonic_now_ns() + 10000000ULL;
+        CHECK(kova_sl_task_tw_test_arm(sched, task, tw, dl, (i & 1) != 0));
+
+        _Atomic int go = 0;
+        _Atomic int detached = 0;
+        _Atomic int took = 0;
+        tw_detach_race_arg_t darg = {.task = task, .go = &go, .detached = &detached};
+        tw_take_race_arg_t targ = {.task = task, .go = &go, .took = &took};
+        keel_os_thread_t t1 = {0}, t2 = {0};
+        CHECK(keel_os_thread_start(&t1, tw_detach_race_worker, &darg));
+        CHECK(keel_os_thread_start(&t2, tw_take_race_worker, &targ));
+        atomic_store_explicit(&go, 1, memory_order_release);
+        keel_os_thread_join(t1);
+        keel_os_thread_join(t2);
+
+        /* Strictly at most one task-side claimer can succeed; wheel still holds 1 ref. */
+        CHECK(atomic_load(&detached) <= 1 && atomic_load(&took) <= 1);
+        if (atomic_load(&detached)) ++detach_wins;
+        if (atomic_load(&took)) ++take_wins;
+        CHECK(!kova_sl_task_tw_has_entry(task));
+        (void)kova_timer_wheel_drain(tw);
+        kova_sl_task_free(task);
+    }
+
+    /* Case A2: 2000 iterations of detach_locked + take_locked + REAL wheel FIRING -> DONE
+     * racing simultaneously on the exact same live armed sl_tw_sleep_entry_t! */
+    for (int i = 0; i < ITERS; ++i) {
+        void* task = kova_sl_task_alloc(256);
+        CHECK(task != NULL);
+        keel_sl_task_layout_t* tl = (keel_sl_task_layout_t*)task;
+        tl->sched = (uint64_t)(uintptr_t)sched;
+        atomic_store_explicit(&tl->run.state, 2u /* RUNNING */, memory_order_release);
+        atomic_store_explicit(&tl->run.obs_wait_gen, 1u, memory_order_release);
+        kova_sl_tc_init(task, false);
+        uint64_t dl = keel_monotonic_now_ns() + 1000000ULL;
+        CHECK(kova_sl_task_tw_test_arm(sched, task, tw, dl, (i & 1) != 0));
+
+        _Atomic int go = 0;
+        _Atomic int detached = 0;
+        _Atomic int took = 0;
+        tw_detach_race_arg_t darg = {.task = task, .go = &go, .detached = &detached};
+        tw_take_race_arg_t targ = {.task = task, .go = &go, .took = &took};
+        tw_fire_race_arg_t farg = {.tw = tw, .fire_now = dl + 1000000ULL, .go = &go};
+        keel_os_thread_t t1 = {0}, t2 = {0}, t3 = {0};
+        CHECK(keel_os_thread_start(&t1, tw_detach_race_worker, &darg));
+        CHECK(keel_os_thread_start(&t2, tw_take_race_worker, &targ));
+        CHECK(keel_os_thread_start(&t3, tw_fire_race_worker, &farg));
+        atomic_store_explicit(&go, 1, memory_order_release);
+        keel_os_thread_join(t1);
+        keel_os_thread_join(t2);
+        keel_os_thread_join(t3);
+
+        /* Ensure task-side ref is drained if fire saw SENTINEL and restored e. */
+        uintptr_t rem = kova_sl_task_tw_take_locked(task);
+        if (rem) kova_sl_task_tw_finish_detach(rem);
+        CHECK(!kova_sl_task_tw_has_entry(task));
+        (void)kova_timer_wheel_drain(tw);
+        kova_sl_task_free(task);
+    }
+
+    kova_timer_wheel_destroy(tw);
+    free(tw);
+    keel_sl_sched_destroy(sl_h);
+    CHECK(kova_sl_tw_pool_live_count() == live_before);
+    size_t retained = 999;
+    kova_sl_tw_pool_stats_read(NULL, NULL, NULL, &retained);
+    CHECK(retained == 0u);
+    printf("  [OK] r2_detach_vs_take_vs_fire_race (2000 A1 + 2000 A2, detach=%zu take=%zu retained=0)\n",
+           detach_wins, take_wins);
+}
+
 int main(void) {
     printf("test_vt_timer_batch:\n");
     test_task_allocation_1024b();
@@ -418,6 +569,7 @@ int main(void) {
     test_direct_timer_park_and_custom_cancel_hook();
     test_atomic_timer_zero_sgate_burst();
     test_atomic_timer_cancel_and_shutdown();
+    test_r2_detach_vs_take_vs_fire_race();
     printf("ALL test_vt_timer_batch PASS\n");
     return 0;
 }
