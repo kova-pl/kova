@@ -966,6 +966,9 @@ if(KOVA_STATIC_TOOLCHAIN AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     keel_apply_host_link_options(kova_rt_sync_tests)
 endif()
 kova_add_runtime_test(io_fs)
+if(WIN32)
+    kova_add_runtime_test(replace_missing)
+endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(kova_rt_io_fs_tests PRIVATE
         LINKER:--wrap=keel_pal_fs_open_beneath
