@@ -218,7 +218,7 @@ fn main() -> i64 {
     assert rc == 0, report
 
 
-@pytest.mark.parametrize("extra_args", [[], ["--sanitize=mem"]])
+@pytest.mark.parametrize("extra_args", [[], ["--opt=2"], ["--release"], ["--sanitize=mem"]])
 def test_inline_trap_joins_started_workers_before_free(tmp_path, extra_args):
     source = tmp_path / "main.kova"
     pool = (ROOT / "std/task/native.kova").read_text()
@@ -241,6 +241,7 @@ import local_pool.{WorkerScope, native_workers, work_next}
 import std.err.{isolate}
 import std.alloc.{Layout, SystemAllocator}
 import rt.atomic.{MemoryOrder, atomic_load_u64, atomic_store_u64}
+import std.task.{monotonic_now_ns}
 
 fn main() -> i64 {
     let mut allocator = SystemAllocator.new()
@@ -263,6 +264,10 @@ fn main() -> i64 {
                 if ticket < 0 { break }
                 ticks += 1
             }
+            // Deterministic post-cancel work much longer than isolate unwind so an
+            // unjoined worker reliably misses the caller's post-isolate assertion.
+            let delay_start = monotonic_now_ns()
+            while monotonic_now_ns() - delay_start < 50000000 {}
             atomic_store_u64(builtin.lossy_to[usize](scope.context + 8), builtin.lossy_to[u64](ticks), MemoryOrder.Release)
             atomic_store_u64(builtin.lossy_to[usize](scope.context + 16), 1, MemoryOrder.Release)
             return

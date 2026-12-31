@@ -1,7 +1,7 @@
 package tests.std_units.task
 
 import std.sync.{Channel}
-import std.task.{LimitMgr, SpawnErr, TaskMgr, TaskScope, cancel_current, scope, with_cancel_shield}
+import std.task.{LimitMgr, SpawnErr, TaskMgr, TaskScope, cancel_current, monotonic_now_ns, scope, with_cancel_shield}
 import std.time.{Deadline, Duration}
 
 @test
@@ -186,4 +186,108 @@ fn test_limit_mgr_spawn_cancellation_and_discard_safety() -> void {
 
     assert_eq(seen_err.try_recv() ?? 0, 1)
     outer.destroy()
+}
+
+@test
+fn test_limit_mgr_destroy_with_inflight_local_and_isolated() -> void {
+    // TaskMgr.local with in-flight tasks: destroy() retires via limit_retire_inner
+    // without busy-wait deadlocking and reclaims LimitState cleanly.
+    let local_out = Channel[i64].create(8)
+    defer local_out.destroy()
+    let lim_local = LimitMgr.new(TaskMgr.local(4), 2)
+    lim_local.spawn(move || {
+        local_out.send(11) catch { assert_msg(false, "send local destroy inflight 1") }
+    }) catch {
+        assert_msg(false, "spawn local destroy inflight 1")
+    }
+    lim_local.spawn(move || {
+        local_out.send(22) catch { assert_msg(false, "send local destroy inflight 2") }
+    }) catch {
+        assert_msg(false, "spawn local destroy inflight 2")
+    }
+    lim_local.destroy()
+    let local_sum = (local_out.try_recv() ?? 0) + (local_out.try_recv() ?? 0)
+    assert_eq(local_sum, 33)
+
+    // TaskMgr.isolated with active in-flight tasks when destroy() begins:
+    // exercises concurrent limit_exit and deferred free_on_zero teardown.
+    let started = Channel[i64].create(8)
+    defer started.destroy()
+    let iso_out = Channel[i64].create(8)
+    defer iso_out.destroy()
+    let lim_iso = LimitMgr.new(TaskMgr.isolated(2, 8), 4)
+    let mut i: i64 = 1
+    while i <= 4 {
+        let val = i * 10
+        lim_iso.spawn(move || {
+            started.send(1) catch {}
+            let t0 = monotonic_now_ns()
+            while monotonic_now_ns() - t0 < 5000000 {}
+            iso_out.send(val) catch { assert_msg(false, "send isolated destroy inflight") }
+        }) catch {
+            assert_msg(false, "spawn isolated destroy inflight")
+        }
+        i += 1
+    }
+    let _ = started.recv() catch { 0 }
+    lim_iso.destroy()
+    let mut iso_sum: i64 = 0
+    let mut k: i64 = 0
+    while k < 4 {
+        iso_sum += iso_out.try_recv() ?? 0
+        k += 1
+    }
+    assert_eq(iso_sum, 100)
+}
+
+@test
+fn test_limit_mgr_scope_drop_with_inflight_local_and_isolated() -> void {
+    // Scope-exit auto-drop on TaskMgr.local with in-flight tasks.
+    let local_out = Channel[i64].create(8)
+    defer local_out.destroy()
+    {
+        let lim_local = LimitMgr.new(TaskMgr.local(4), 2)
+        lim_local.spawn(move || {
+            local_out.send(5) catch { assert_msg(false, "send local drop inflight 1") }
+        }) catch {
+            assert_msg(false, "spawn local drop inflight 1")
+        }
+        lim_local.spawn(move || {
+            local_out.send(9) catch { assert_msg(false, "send local drop inflight 2") }
+        }) catch {
+            assert_msg(false, "spawn local drop inflight 2")
+        }
+    }
+    let local_sum = (local_out.try_recv() ?? 0) + (local_out.try_recv() ?? 0)
+    assert_eq(local_sum, 14)
+
+    // Scope-exit auto-drop on TaskMgr.isolated with active in-flight tasks.
+    let started = Channel[i64].create(8)
+    defer started.destroy()
+    let iso_out = Channel[i64].create(8)
+    defer iso_out.destroy()
+    {
+        let lim_iso = LimitMgr.new(TaskMgr.isolated(2, 8), 4)
+        let mut i: i64 = 1
+        while i <= 4 {
+            let val = i * 3
+            lim_iso.spawn(move || {
+                started.send(1) catch {}
+                let t0 = monotonic_now_ns()
+                while monotonic_now_ns() - t0 < 5000000 {}
+                iso_out.send(val) catch { assert_msg(false, "send isolated drop inflight") }
+            }) catch {
+                assert_msg(false, "spawn isolated drop inflight")
+            }
+            i += 1
+        }
+        let _ = started.recv() catch { 0 }
+    }
+    let mut iso_sum: i64 = 0
+    let mut k: i64 = 0
+    while k < 4 {
+        iso_sum += iso_out.try_recv() ?? 0
+        k += 1
+    }
+    assert_eq(iso_sum, 30)
 }

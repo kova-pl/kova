@@ -91,19 +91,13 @@ pub fn native_workers() -> extern "C" fn(i64, i64, i64, extern "C" fn(*mut void)
         let queue = work_queue(count)
         if queue == 0 { return false }
         let destroy = work_destroy()
-        defer { unsafe { destroy(queue) } }
         let mut allocator = SystemAllocator.new()
         let layout = Layout { size: stride * workers, align: 8 }
-        let batch = allocator.alloc(layout) catch { return false }
-        defer allocator.free(batch, layout)
-        let mut started: i64 = 0
-        defer {
-            for i in 0..started {
-                let handle = batch + i * stride + builtin.size_of[WorkerScope]()
-                let thread = unsafe { ptr_load[usize](handle, 0) }
-                if thread != 0 { unsafe { keel_os_thread_join(thread) } }
-            }
+        let batch = allocator.alloc(layout) catch {
+            unsafe { destroy(queue) }
+            return false
         }
+        let mut started: i64 = 0
         let inline_trampoline: extern "C" fn(*mut void) -> void = |raw: *mut void| {
             unsafe {
                 let ctx = ptr.from_addr[*mut InlineWorkerCtx](builtin.addr(raw))
@@ -139,6 +133,15 @@ pub fn native_workers() -> extern "C" fn(i64, i64, i64, extern "C" fn(*mut void)
                 }
             }
         }
+        // Join all started workers and release batch/queue explicitly before
+        // trapping: assert_msg unwinds via isolate without running defers.
+        for i in 0..started {
+            let handle = batch + i * stride + builtin.size_of[WorkerScope]()
+            let thread = unsafe { ptr_load[usize](handle, 0) }
+            if thread != 0 { unsafe { keel_os_thread_join(thread) } }
+        }
+        allocator.free(batch, layout)
+        unsafe { destroy(queue) }
         if trapped {
             assert_msg(false, "native worker callback trapped")
         }
