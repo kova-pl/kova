@@ -1,4 +1,5 @@
 #include "rt_sched_internal.h"
+#include "rt_sched_credit.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -195,8 +196,13 @@ size_t kova_sched_ready_pop_batch(ready_queue_t* queue, ready_task_t** out,
     return count;
 }
 
-static bool ready_sched_init(ready_sched_t* sched, size_t max_tasks) {
+static bool ready_sched_init(ready_sched_t* sched, size_t max_tasks, size_t workers) {
     if (!kova_sched_admission_init(&sched->admission, max_tasks)) return false;
+    /* Divide the dedicated floor across cancellation, I/O and release.
+     * These limits are immutable once the scheduler becomes visible. */
+    uint64_t slots = workers > 16 ? 2 * (uint64_t)workers : 32;
+    for (unsigned i = 1; i < KEEL_ADMISSION_LANES; ++i)
+        sched->admission.slots.lanes[i].limit = (slots + i - 1) / (KEEL_ADMISSION_LANES - 1);
     ready_queue_t* queues[] = {&sched->injection, &sched->cleanup};
     size_t initialized = 0;
     for (; initialized < sizeof(queues) / sizeof(*queues); ++initialized)
@@ -268,7 +274,7 @@ void kova_sched_publish_work_fast(ready_sched_t* sched, bool broadcast) {
 }
 
 static keel_spawn_err_t ready_sched_prepare_locked(ready_sched_t* sched, keel_coro_fn_t fn, void* arg,
-                                                   uint8_t lane,
+                                                   uint8_t lane, kova_resource_group_t* group,
                                                    ready_task_t** out) {
     admission_t* admission = &sched->admission;
     keel_spawn_err_t status = kova_sched_admission_acquire(admission, lane);
@@ -291,6 +297,12 @@ static keel_spawn_err_t ready_sched_prepare_locked(ready_sched_t* sched, keel_co
     task->sched = sched;
     task->admission_lane = lane;
     task->task_id = keel_exec_owner_id(task->rec);
+    if (group && !kova_credit_admit(task, group)) {
+        keel_exec_dispose(task->rec);
+        free(task);
+        kova_sched_admission_release(admission, lane);
+        return KEEL_SPAWN_OVERLOADED;
+    }
     task->active_link = &sched->active;
     task->active_next = sched->active;
     if (sched->active) sched->active->active_link = &task->active_next;
@@ -304,6 +316,8 @@ static void ready_sched_commit_locked(ready_task_t* task) {
     ready_sched_t* sched = task->sched;
     keel_sched_obs_worker_t* obs = sched->local_obs;
     if (!obs) obs = &sched->workers[sched->admission.stats.spawned_total % sched->num_workers].obs;
+    if (task->group) atomic_store_explicit(&task->resource_ticket.state, KOVA_TICKET_COMMITTED,
+                                           memory_order_release);
     kova_sched_obs_register(obs, task);
     ++sched->admission.stats.spawned_total;
     if (sched->chaos) {
@@ -316,7 +330,8 @@ static void ready_sched_commit_locked(ready_task_t* task) {
     kova_sched_publish_work_fast(sched, false);
 }
 
-static keel_spawn_err_t ready_sched_spawn_impl(keel_ws_sched_t* ws, keel_local_sched_t* local,
+static keel_spawn_err_t ready_sched_spawn_impl(kova_resource_group_t* group,
+                                              keel_ws_sched_t* ws, keel_local_sched_t* local,
                                               keel_coro_fn_t fn, void* arg, uint8_t lane,
                                               void** reservation, bool charge_op) {
     if (!ws && !local) return KEEL_SPAWN_SHUTTING_DOWN;
@@ -324,7 +339,11 @@ static keel_spawn_err_t ready_sched_spawn_impl(keel_ws_sched_t* ws, keel_local_s
     ready_sched_t* sched = ws ? &ws->ready : &local->ready;
     keel_os_mutex_lock(&sched->admission.gate);
     ready_task_t* task;
-    keel_spawn_err_t status = ready_sched_prepare_locked(sched, fn, arg, lane, &task);
+    if (!group) {
+        ready_task_t* parent = kova_sched_current_ready_task();
+        if (parent && parent->sched == sched) group = parent->group;
+    }
+    keel_spawn_err_t status = ready_sched_prepare_locked(sched, fn, arg, lane, group, &task);
     if (status == KEEL_SPAWN_OVERLOADED && !lane) ++sched->admission.overload_rejections;
     if (status == KEEL_SPAWN_OK) {
         /* Only raw local C peers can use a compensation carrier. Managed
@@ -337,10 +356,17 @@ static keel_spawn_err_t ready_sched_spawn_impl(keel_ws_sched_t* ws, keel_local_s
     return status;
 }
 
+keel_spawn_err_t kova_sched_prepare_group(keel_ws_sched_t* ws, keel_local_sched_t* local,
+    kova_resource_group_t* group, uint8_t lane, keel_coro_fn_t fn, void* arg, void** reservation) {
+    if (!group || !reservation || lane >= KEEL_ADMISSION_LANES || (ws != NULL) == (local != NULL))
+        return KEEL_SPAWN_OVERLOADED;
+    return ready_sched_spawn_impl(group, ws, local, fn, arg, lane, reservation, true);
+}
+
 static keel_spawn_err_t ready_sched_spawn(keel_ws_sched_t* ws, keel_local_sched_t* local,
                                           keel_coro_fn_t fn, void* arg, uint8_t lane,
                                           void** reservation) {
-    return ready_sched_spawn_impl(ws, local, fn, arg, lane, reservation, true);
+    return ready_sched_spawn_impl(NULL, ws, local, fn, arg, lane, reservation, true);
 }
 
 /* The manager destroys its stackless scheduler before this ledger's owner. */
@@ -352,14 +378,14 @@ keel_cleanup_reserve_t* kova_sched_admission_slots(void* scheduler, bool isolate
 
 keel_spawn_err_t keel_sched_prepare_spawn(keel_ws_sched_t* ws, keel_local_sched_t* local,
                                           keel_coro_fn_t fn, void* arg, void** reservation) {
-    return ready_sched_spawn_impl(ws, local, fn, arg, KEEL_ADMISSION_NORMAL, reservation, true);
+    return ready_sched_spawn_impl(NULL, ws, local, fn, arg, KEEL_ADMISSION_NORMAL, reservation, true);
 }
 
 /* Called by manager.kova AFTER charging kova_sched_consume_op() outside any
  * manager refcount or admission lease, preventing cooperative-yield deadlock. */
 keel_spawn_err_t kova_sched_prepare_spawn_no_charge(keel_ws_sched_t* ws, keel_local_sched_t* local,
                                                     keel_coro_fn_t fn, void* arg, void** reservation) {
-    return ready_sched_spawn_impl(ws, local, fn, arg, KEEL_ADMISSION_NORMAL, reservation, false);
+    return ready_sched_spawn_impl(NULL, ws, local, fn, arg, KEEL_ADMISSION_NORMAL, reservation, false);
 }
 
 void keel_sched_commit_spawn(void* reservation) {
@@ -492,12 +518,12 @@ keel_ws_sched_t* kova_ws_create_with_options(size_t num_workers, size_t max_task
     keel_ws_sched_t* manager = calloc(1, sizeof(*manager));
     if (!manager) return NULL;
     ready_sched_t* sched = &manager->ready;
-    if (!ready_sched_init(sched, max_tasks)) {
+    sched->num_workers = num_workers ? num_workers : default_workers();
+    if (!ready_sched_init(sched, max_tasks, sched->num_workers)) {
         free(manager);
         return NULL;
     }
     kova_sl_refresh_stall_env();
-    sched->num_workers = num_workers ? num_workers : default_workers();
     size_t initialized = 0, started = 0;
     if (sched->num_workers > UINT32_MAX || sched->num_workers > SIZE_MAX / sizeof(ws_worker_t)) goto fail;
     size_t bytes = sched->num_workers * sizeof(ws_worker_t);
@@ -532,11 +558,11 @@ fail:
 }
 
 keel_spawn_err_t keel_ws_sched_spawn(keel_ws_sched_t* sched, keel_coro_fn_t fn, void* arg) {
-    return ready_sched_spawn_impl(sched, NULL, fn, arg, KEEL_ADMISSION_NORMAL, NULL, true);
+    return ready_sched_spawn_impl(NULL, sched, NULL, fn, arg, KEEL_ADMISSION_NORMAL, NULL, true);
 }
 
 keel_spawn_err_t kova_ws_sched_spawn_no_charge(keel_ws_sched_t* sched, keel_coro_fn_t fn, void* arg) {
-    return ready_sched_spawn_impl(sched, NULL, fn, arg, KEEL_ADMISSION_NORMAL, NULL, false);
+    return ready_sched_spawn_impl(NULL, sched, NULL, fn, arg, KEEL_ADMISSION_NORMAL, NULL, false);
 }
 
 void keel_ws_sched_run_cleanup(keel_ws_sched_t* sched, uint8_t lane, keel_coro_fn_t fn, void* arg) {
@@ -569,7 +595,7 @@ size_t keel_ws_sched_num_workers(const keel_ws_sched_t* sched) { return sched ? 
 keel_local_sched_t* keel_local_sched_create(size_t max_tasks) {
     keel_local_sched_t* sched = calloc(1, sizeof(*sched));
     if (!sched) return NULL;
-    if (!ready_sched_init(&sched->ready, max_tasks)) goto fail;
+    if (!ready_sched_init(&sched->ready, max_tasks, 1)) goto fail;
     if (!kova_sched_obs_init(&sched->obs, &sched->ready, 0)) {
         ready_sched_destroy(&sched->ready);
         goto fail;
@@ -583,11 +609,11 @@ fail:
 }
 
 keel_spawn_err_t keel_local_sched_spawn(keel_local_sched_t* sched, keel_coro_fn_t fn, void* arg) {
-    return ready_sched_spawn_impl(NULL, sched, fn, arg, KEEL_ADMISSION_NORMAL, NULL, true);
+    return ready_sched_spawn_impl(NULL, NULL, sched, fn, arg, KEEL_ADMISSION_NORMAL, NULL, true);
 }
 
 keel_spawn_err_t kova_local_sched_spawn_no_charge(keel_local_sched_t* sched, keel_coro_fn_t fn, void* arg) {
-    return ready_sched_spawn_impl(NULL, sched, fn, arg, KEEL_ADMISSION_NORMAL, NULL, false);
+    return ready_sched_spawn_impl(NULL, NULL, sched, fn, arg, KEEL_ADMISSION_NORMAL, NULL, false);
 }
 
 void keel_local_sched_run_cleanup(keel_local_sched_t* sched, uint8_t lane, keel_coro_fn_t fn, void* arg) {

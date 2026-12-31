@@ -1,6 +1,11 @@
 #include "rt_sched_credit.h"
 
+#include "rt_sched_internal.h"
+
 #include <string.h>
+#include <time.h>
+
+enum { CREDIT_WALL_SAMPLE = 1 };
 
 static uint64_t add_sat(uint64_t a, uint64_t b) {
     return b > UINT64_MAX - a ? UINT64_MAX : a + b;
@@ -41,9 +46,17 @@ bool kova_credit_init(kova_resource_group_t *group, kova_group_shared_t *shared,
     shared->cpu.available_ns = group->cpu_rate_ns ? group->cpu_burst_ns : 0;
     shared->deadline.available_ns = group->deadline_rate_ns ? KOVA_CPU_BASE_NS : 0;
     shared->cleanup.available_ns = KOVA_CPU_CLEANUP_NS;
-    shared->cleanup_rate_ns = (uint64_t)KOVA_CPU_PERIOD_NS * group->cleanup_bps / 10000;
+    /* Keep an independent floor even at zero ordinary rate. Divide before
+     * multiplying so a full uint32_t worker count fits in uint64_t. */
+    uint64_t capacity = (uint64_t)group->max_parallelism * KOVA_CPU_PERIOD_NS;
+    if (group->cpu_rate_ns < capacity) capacity = group->cpu_rate_ns;
+    if (capacity < KOVA_CPU_PERIOD_NS) capacity = KOVA_CPU_PERIOD_NS;
+    shared->cleanup_rate_ns = (capacity / 10000) * group->cleanup_bps +
+                              (capacity % 10000) * group->cleanup_bps / 10000;
     shared->cpu.last_refill_ns = shared->deadline.last_refill_ns =
         shared->cleanup.last_refill_ns = now_ns;
+    shared->cleanup_slots = ((uint64_t)group->max_parallelism + 1) / 2;
+    if (shared->cleanup_slots < 2) shared->cleanup_slots = 2;
     group->shared = shared;
     return true;
 }
@@ -200,6 +213,8 @@ void kova_credit_settle(kova_run_lease_t *lease, uint64_t now, uint64_t actual) 
         settle_bucket(bucket(g, lane), now, reserved, actual);
         if (lane == KOVA_CPU_DEADLINE)
             settle_bucket(bucket(g, KOVA_CPU_ORDINARY), now, reserved, actual);
+        if (lease->flags & CREDIT_WALL_SAMPLE)
+            g->shared->conservative_wall_samples = add_sat(g->shared->conservative_wall_samples, 1);
         stats->cpu_actual_ns = add_sat(stats->cpu_actual_ns, actual);
         if (actual > reserved)
             stats->cpu_overshoot_ns = add_sat(stats->cpu_overshoot_ns, actual - reserved);
@@ -209,4 +224,95 @@ void kova_credit_settle(kova_run_lease_t *lease, uint64_t now, uint64_t actual) 
     lease->group = NULL;
     path_unlock(&path);
     atomic_fetch_sub_explicit(&group->refs, 1, memory_order_release);
+}
+
+/* Admission.gate is outermost. The registered cleanup lanes are still
+ * authoritative for the scheduler, independent of the group slots here. */
+bool kova_credit_admit(ready_task_t *task, kova_resource_group_t *group) {
+    if (!group->shared) return false;
+    bool cleanup = task->admission_lane != KEEL_ADMISSION_NORMAL;
+    credit_path_t path;
+    path_lock(&path, group);
+    for (unsigned i = 0; i < path.count; ++i) {
+        kova_resource_group_t *g = path.nodes[i];
+        uint32_t state = atomic_load_explicit(&g->lifecycle, memory_order_acquire);
+        if (state == KOVA_GROUP_RETIRED ||
+            (cleanup ? g->shared->cleanup_tasks >= g->shared->cleanup_slots
+                     : state != KOVA_GROUP_OPEN || !g->cpu_rate_ns)) {
+            path_unlock(&path);
+            return false;
+        }
+    }
+    for (unsigned i = 0; i < path.count; ++i) {
+        kova_group_shared_t *s = path.nodes[i]->shared;
+        if (cleanup) ++s->cleanup_tasks;
+        else ++s->live_tasks;
+    }
+    atomic_fetch_add_explicit(&group->refs, 1, memory_order_relaxed);
+    task->group = group;
+    task->resource_ticket = (kova_resource_ticket_t){
+        .resource_id = group->id, .generation = group->generation, .amount = 1,
+        .serial = task->task_id, .kind = cleanup ? KOVA_RES_CLEANUP : KOVA_RES_LIVE_TASK,
+        .state = KOVA_TICKET_RESERVED, .owner = group
+    };
+    path_unlock(&path);
+    return true;
+}
+
+void kova_credit_retire(ready_task_t *task, bool completed) {
+    kova_resource_group_t *group = task->group;
+    if (!group) return;
+    kova_resource_ticket_t *ticket = &task->resource_ticket;
+    uint32_t expected = completed ? KOVA_TICKET_COMMITTED : KOVA_TICKET_RESERVED;
+    if (ticket->owner != group || ticket->generation != group->generation ||
+        !atomic_compare_exchange_strong(&ticket->state, &expected,
+            completed ? KOVA_TICKET_SETTLED : KOVA_TICKET_ROLLED_BACK))
+        keel_rt_fatal_trap("invalid native resource ticket retirement");
+    credit_path_t path;
+    path_lock(&path, group);
+    for (unsigned i = 0; i < path.count; ++i) {
+        kova_group_shared_t *s = path.nodes[i]->shared;
+        if (ticket->kind == KOVA_RES_CLEANUP) --s->cleanup_tasks;
+        else --s->live_tasks;
+    }
+    path_unlock(&path);
+    ticket->owner = NULL;
+    task->group = NULL;
+    atomic_fetch_sub_explicit(&group->refs, 1, memory_order_release);
+}
+
+/* Match rt_execution_facts.c's private sample(true) without entering the
+ * optional task-meter lookup. UINT64_MAX denotes a missing sample. */
+uint64_t kova_credit_thread_cpu_ns(void) {
+#if defined(__APPLE__)
+    uint64_t ns = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+    return ns ? ns : UINT64_MAX;
+#elif defined(_WIN32)
+    FILETIME created, exited, kernel, user;
+    if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user))
+        return UINT64_MAX;
+    uint64_t k = ((uint64_t)kernel.dwHighDateTime << 32) | kernel.dwLowDateTime;
+    uint64_t u = ((uint64_t)user.dwHighDateTime << 32) | user.dwLowDateTime;
+    return (k + u) * 100;
+#elif defined(CLOCK_THREAD_CPUTIME_ID)
+    struct timespec ts;
+    if (!clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts))
+        return (uint64_t)ts.tv_sec * KOVA_CPU_PERIOD_NS + (uint64_t)ts.tv_nsec;
+    return UINT64_MAX;
+#else
+    return UINT64_MAX;
+#endif
+}
+
+void kova_fair_settle(ws_worker_t *worker, kova_run_lease_t *lease,
+                      uint64_t end_wall_ns, uint64_t end_cpu_ns) {
+    (void)worker;
+    uint64_t actual;
+    if (end_cpu_ns != UINT64_MAX && end_cpu_ns > lease->start_cpu_ns) {
+        actual = end_cpu_ns - lease->start_cpu_ns;
+    } else {
+        lease->flags |= CREDIT_WALL_SAMPLE;
+        actual = end_wall_ns > lease->start_wall_ns ? end_wall_ns - lease->start_wall_ns : 0;
+    }
+    kova_credit_settle(lease, end_wall_ns, actual);
 }

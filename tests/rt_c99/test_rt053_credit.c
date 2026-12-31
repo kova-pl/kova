@@ -119,7 +119,28 @@ static void hierarchy_limits(void) {
     kova_credit_destroy(&root);
 }
 
+static void cleanup_and_clock_quality(void) {
+    kova_group_shared_t state;
+    kova_resource_group_t g = policy(NULL, 0, 0);
+    CHECK(kova_credit_init(&g, &state, 0));
+    kova_run_lease_t lease;
+    CHECK(!kova_credit_reserve(&g, KOVA_CPU_ORDINARY, 50000, 0, &lease));
+    CHECK(kova_credit_reserve(&g, KOVA_CPU_CLEANUP, 10000, 0, &lease));
+    lease.start_cpu_ns = 77;
+    kova_fair_settle(NULL, &lease, 12000, 77);
+    CHECK(state.cleanup.debt_ns == 2000 && !state.cpu.debt_ns);
+    CHECK(!kova_credit_reserve(&g, KOVA_CPU_CLEANUP, 10000, 75999, &lease));
+    CHECK(kova_credit_reserve(&g, KOVA_CPU_CLEANUP, 10000, 76000, &lease));
+    CHECK(lease.reserved_cpu_ns == 2000);
+    lease.start_cpu_ns = 4000;
+    kova_fair_settle(NULL, &lease, 78000, 4200);
+    CHECK(state.conservative_wall_samples == 1);
+    CHECK(state.stats[KOVA_CPU_CLEANUP].cpu_actual_ns == 12200);
+    kova_credit_destroy(&g);
+}
+
 int main(void) {
+    cleanup_and_clock_quality();
     concurrent_burst();
     debt_and_refill();
     hierarchy_limits();

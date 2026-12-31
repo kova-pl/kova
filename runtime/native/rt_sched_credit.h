@@ -1,6 +1,7 @@
 #pragma once
 
 #include "rt_sched_fair.h"
+#include "kova/runtime/rt_internal.h"
 
 enum {
     KOVA_CPU_BASE_NS = 50000,
@@ -29,6 +30,8 @@ struct kova_group_shared {
     kova_credit_stats_t stats[3];
     uint64_t next_lease_id;
     uint64_t cleanup_rate_ns;
+    uint64_t live_tasks, cleanup_tasks, cleanup_slots;
+    uint64_t conservative_wall_samples;
 };
 
 bool kova_credit_init(kova_resource_group_t *group, kova_group_shared_t *shared,
@@ -40,3 +43,12 @@ void kova_credit_destroy(kova_resource_group_t *group);
 bool kova_credit_reserve(kova_resource_group_t *group, kova_cpu_lane_t lane,
                          uint64_t quantum_ns, uint64_t now_ns, kova_run_lease_t *out);
 void kova_credit_settle(kova_run_lease_t *lease, uint64_t now_ns, uint64_t actual_ns);
+
+/* Native admission uses the scheduler's existing two-phase spawn protocol.
+ * The caller holds a live group until prepare returns. Child spawns inherit
+ * this owner, including on a compensation carrier. */
+keel_spawn_err_t kova_sched_prepare_group(keel_ws_sched_t *ws, keel_local_sched_t *local,
+    kova_resource_group_t *group, uint8_t lane, keel_coro_fn_t fn, void *arg, void **reservation);
+bool kova_credit_admit(ready_task_t *task, kova_resource_group_t *group);
+void kova_credit_retire(ready_task_t *task, bool completed);
+uint64_t kova_credit_thread_cpu_ns(void);

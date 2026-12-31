@@ -1,4 +1,5 @@
 #include "rt_sched_internal.h"
+#include "rt_sched_credit.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -33,6 +34,7 @@ static void ready_task_retire(ready_task_t* task, bool completed) {
     ready_sched_t* sched = task->sched;
     keel_os_mutex_lock(&sched->admission.gate);
     kova_sched_finish_handoff_locked(task);
+    kova_credit_retire(task, completed);
     *task->active_link = task->active_next;
     if (task->active_next) task->active_next->active_link = task->active_link;
     kova_sched_retire_locked(&sched->admission, task->admission_lane, completed);
@@ -53,11 +55,8 @@ void keel_sched_abort_spawn(void* reservation) {
     ready_task_retire(task, false);
 }
 
-void kova_sched_dispatch_task(ready_sched_t* sched, keel_sched_obs_worker_t* running, ready_task_t* task) {
-    if ((uintptr_t)task & SL_TAG) {
-        sched->poll((void*)((uintptr_t)task & ~SL_TAG));
-        return;
-    }
+static void dispatch_native(ready_sched_t* sched, keel_sched_obs_worker_t* running,
+                            ready_task_t* task, kova_run_lease_t* lease) {
     keel_exec_rec_t* rec = task->rec;
     keel_sim_chaos_t* chaos = sched->chaos;
     const uint64_t sim_id = task->sim_id;
@@ -87,7 +86,15 @@ void kova_sched_dispatch_task(ready_sched_t* sched, keel_sched_obs_worker_t* run
     }
     keel_heartbeat_snapshot_t previous = keel_heartbeat_enter(now, site, sites);
     keel_sched_carrier_hb128_step(keel_carrier_hb128_current(), site);
+    if (lease) {
+        lease->start_wall_ns = keel_monotonic_now_ns();
+        lease->start_cpu_ns = kova_credit_thread_cpu_ns();
+    }
     bool finished = keel_exec_dispatch(rec);
+    if (lease) {
+        uint64_t cpu = kova_credit_thread_cpu_ns();
+        kova_fair_settle(NULL, lease, keel_monotonic_now_ns(), cpu);
+    }
     keel_heartbeat_leave(previous);
     if (running) atomic_store_explicit(&running->running_since_mono_ns, 0, memory_order_release);
     keel_carrier_warn_stall(now);
@@ -118,6 +125,59 @@ void kova_sched_dispatch_task(ready_sched_t* sched, keel_sched_obs_worker_t* run
         keel_exec_dispose(rec);
         ready_task_retire(task, true);
     }
+}
+
+/* A synchronous helper runs on the caller's thread clock. Exclude its
+ * whole dispatch, including unmanaged and stackless peers, from the caller. */
+static KEEL_THREAD_LOCAL kova_run_lease_t* active_lease;
+
+static void dispatch_claim(ready_sched_t* sched, keel_sched_obs_worker_t* running,
+                           ready_task_t* task) {
+    if ((uintptr_t)task & SL_TAG) {
+        sched->poll((void*)((uintptr_t)task & ~SL_TAG));
+        return;
+    }
+    if (!task->group) {
+        dispatch_native(sched, running, task, NULL);
+        return;
+    }
+
+    kova_run_lease_t lease;
+    bool cleanup = task->admission_lane != KEEL_ADMISSION_NORMAL;
+    if (!kova_credit_reserve(task->group, cleanup ? KOVA_CPU_CLEANUP : KOVA_CPU_ORDINARY,
+                             cleanup ? KOVA_CPU_CLEANUP_NS : KOVA_CPU_BASE_NS,
+                             keel_monotonic_now_ns(), &lease)) {
+        /* A native helper may be holding a borrowed handoff pointer. End
+         * that borrow before returning the unleased item to shared ingress. */
+        keel_os_mutex_lock(&sched->admission.gate);
+        kova_sched_finish_handoff_locked(task);
+        kova_sched_ready_push(cleanup ? &sched->cleanup : &sched->injection, task, false);
+        kova_sched_publish_work_fast(sched, false);
+        keel_os_mutex_unlock(&sched->admission.gate);
+        keel_wait_spin_yield();
+        return;
+    }
+    active_lease = &lease;
+    dispatch_native(sched, running, task, &lease);
+    active_lease = NULL;
+}
+
+void kova_sched_dispatch_task(ready_sched_t* sched, keel_sched_obs_worker_t* running, ready_task_t* task) {
+    kova_run_lease_t* parent = active_lease;
+    if (!parent) {
+        dispatch_claim(sched, running, task);
+        return;
+    }
+    uint64_t wall = keel_monotonic_now_ns(), cpu = kova_credit_thread_cpu_ns();
+    active_lease = NULL;
+    dispatch_claim(sched, running, task);
+    active_lease = parent;
+    uint64_t end = kova_credit_thread_cpu_ns();
+    parent->start_wall_ns += keel_monotonic_now_ns() - wall;
+    if (parent->start_cpu_ns <= cpu && cpu <= end && end != UINT64_MAX)
+        parent->start_cpu_ns += end - cpu;
+    else
+        parent->start_cpu_ns = UINT64_MAX;
 }
 
 /* R-Spin (KOV-1315-ext): Work-stealing carrier single-writer 128B heartbeat counter update. */
