@@ -2245,7 +2245,7 @@ fn decode_arm(b: []u8, locs: []LocationDecl, event: i64) -> Result[TargetInst,St
     if word == 0xd5033fbf { return Ok(recorded_fence(TargetOpKind.ArmDmbSy,event)) }
     if word == 0xd5033fdf { return Ok(recorded_fence(TargetOpKind.ArmIsb,event)) }
     let rt = word & 31
-    if rt >= 8 { return Err("unsupported ARM data register") }
+    if rt == 31 || (rt >= 8 && rt < 8+locs.len()) { return Err("unsupported ARM data register") }
     let mov = word & 0xffe00000
     if mov == 0x52800000 || mov == 0xd2800000 {
         let width = if mov == 0x52800000 { BitWidth.B32 } else { BitWidth.B64 }
@@ -2267,25 +2267,61 @@ fn decode_arm(b: []u8, locs: []LocationDecl, event: i64) -> Result[TargetInst,St
         let op = if code == 0x39400000 { TargetOpKind.ArmLdr } else { TargetOpKind.ArmLdar }
         return Ok(make_target_inst(op,loc,widths[size],reg,"",0,false,event))
     }
+    if code == 0x085ffc00 || code == 0x085f7c00 {
+        let op = if code == 0x085ffc00 { TargetOpKind.ArmLdaxr } else { TargetOpKind.ArmLdxr }
+        return Ok(make_target_inst(op,loc,widths[size],reg,"",0,false,event))
+    }
+    let exclusive = code & 0x3fe0fc00
+    if exclusive == 0x0800fc00 || exclusive == 0x08007c00 {
+        let status = (word >> 16) & 31
+        if status == rt || status >= 8 { return Err("unsupported exclusive status register") }
+        let op = if exclusive == 0x0800fc00 { TargetOpKind.ArmStlxr } else { TargetOpKind.ArmStxr }
+        let mut inst = make_target_inst(op,loc,widths[size],"",reg,0,false,event)
+        inst.status_reg = "w" + fmt_i64(status)
+        return Ok(inst)
+    }
     return Err("unsupported recorded ARM opcode")
 }
 
-fn decode_x86(b: []u8, locs: []LocationDecl, event: i64) -> Result[TargetInst,String] {
+// Original SysV recorder reserves both argument registers even for single-location tests.
+fn sysv_layout(t: TargetProgram, digest: String) -> bool {
+    return t.arch == TargetArch.X86_64 && digest == blake3_hex("rdi=x,rsi=y") &&
+        t.locations.len() >= 1 && t.locations.len() <= 2 && t.locations[0].name == "x" &&
+        (t.locations.len() == 1 || t.locations[1].name == "y")
+}
+
+fn decode_x86(b: []u8, locs: []LocationDecl, event: i64, sysv: bool) -> Result[TargetInst,String] {
     if b.len() == 3 && b[0] == 0x0f && b[1] == 0xae {
         if b[2] == 0xf0 { return Ok(recorded_fence(TargetOpKind.X86Mfence,event)) }
         if b[2] == 0xe8 { return Ok(recorded_fence(TargetOpKind.X86Lfence,event)) }
         if b[2] == 0xf8 { return Ok(recorded_fence(TargetOpKind.X86Sfence,event)) }
     }
-    let locked = b.len() == 5 && b[0] == 0xf0 && b[2] == 0x0f
-    if !locked && b.len() != 3 { return Err("invalid x86 interval") }
-    let rex = b[if locked { 1 } else { 0 }]
+    let regs32: []String = ["eax","ecx","edx","ebx","esp","ebp","esi","edi"]
+    let regs64: []String = ["rax","rcx","rdx","rbx","rsp","rbp","rsi","rdi"]
+    if sysv && ((b.len() == 5 && b[0] >= 0xb8 && b[0] <= 0xbb) || (b.len() == 6 && b[0] == 0xc7)) {
+        let i = b.len()-4
+        let imm = builtin.to[i64](b[i]) + 256*builtin.to[i64](b[i+1]) +
+            65536*builtin.to[i64](b[i+2]) + 16777216*builtin.to[i64](b[i+3])
+        if i == 1 {
+            let dst = regs32[builtin.to[i64](b[0])-184] + ""
+            return Ok(make_target_inst(TargetOpKind.X86MovImm,"",BitWidth.B32,dst,"",imm,true,event))
+        }
+        let index = 7-builtin.to[i64](b[1])
+        if index < 0 || index >= locs.len() { return Err("invalid immediate store") }
+        return Ok(make_target_inst(TargetOpKind.X86MovStore,locs[index].name,BitWidth.B32,"","",imm,true,event))
+    }
+    let length = if sysv { 2 } else { 3 }
+    let locked = b.len() == length+2 && b[0] == 0xf0 && b[length-1] == 0x0f
+    if !locked && b.len() != length { return Err("invalid x86 interval") }
+    let rex = if sysv { 0x41 } else { builtin.to[i64](b[if locked { 1 } else { 0 }]) }
     if rex != 0x41 && rex != 0x49 { return Err("unsupported REX prefix") }
     let code = b[b.len()-2]
     let modrm = builtin.to[i64](b[b.len()-1])
-    let base = modrm & 7
-    if modrm >= 64 || base == 4 || base == 5 || base >= locs.len() { return Err("unbound x86 address") }
-    let regs32: []String = ["eax","ecx","edx","ebx","esp","ebp","esi","edi"]
-    let regs64: []String = ["rax","rcx","rdx","rbx","rsp","rbp","rsi","rdi"]
+    let rm = modrm & 7
+    let base = if sysv { 7-rm } else { rm }
+    if modrm >= 64 || rm == 4 || rm == 5 || base >= locs.len() || (sysv && modrm >= 48) {
+        return Err("unbound x86 address")
+    }
     let reg = if rex == 0x49 { regs64[modrm >> 3] + "" } else { regs32[modrm >> 3] + "" }
     let w = if rex == 0x49 { BitWidth.B64 } else { BitWidth.B32 }
     let loc = locs[base].name + ""
@@ -2313,7 +2349,8 @@ pub fn record_atomic_binding(source: LitmusProgram, t: TargetProgram,
 fn from_record(a: AtomicArtifact, source: LitmusProgram, t: TargetProgram,
                bounds: EvalBounds) -> Result[AtomicArtifactBinding,String] {
     let provenance = provenance_digest(a)?
-    if recorded_addresses(t)? != a.address_digest { return Err("unverified address layout") }
+    let sysv = sysv_layout(t,a.address_digest)
+    if !sysv && recorded_addresses(t)? != a.address_digest { return Err("unverified address layout") }
     if !starts_with(a.target_triple,target_arch_name(t.arch) + "-") || t.threads.len() != source.threads.len() ||
         t.threads.len() == 0 || t.threads.len() > 64 { return Err("target architecture or topology mismatch") }
     let mut index = 0
@@ -2333,7 +2370,7 @@ fn from_record(a: AtomicArtifact, source: LitmusProgram, t: TargetProgram,
             let bytes = a.linked_text.as_slice()[span.start..span.end]
             let machine = match t.arch {
                 TargetArch.AArch64 => { decode_arm(bytes,t.locations.as_slice(),span.source_event_id)? }
-                TargetArch.X86_64 => { decode_x86(bytes,t.locations.as_slice(),span.source_event_id)? }
+                TargetArch.X86_64 => { decode_x86(bytes,t.locations.as_slice(),span.source_event_id,sysv)? }
             }
             let decoded = instruction_digest(machine)
             if decoded != instruction_digest(inst) { return Err("instruction disagrees with machine bytes") }
