@@ -43,11 +43,15 @@ class AuditQueryCacheContractsTest(unittest.TestCase):
         self.assertIn("str_len(raw) == st_after.size", reg)
         self.assertIn("entry.has_identity = true", reg)
         self.assertIn("fn qbuild_atomic_install_output(", qbuild)
-        self.assertIn("fn qbuild_write_link_cache_verified(", qbuild)
+        self.assertIn("fn qbuild_output_lock_acquire(", qbuild)
         self.assertIn("Some(verified_out_st)", qbuild)
-        self.assertIn("lil_write_release_sidecar(tmp_out)", qbuild)
+        self.assertIn("lil_write_release_sidecar_for(tmp_out, output)", qbuild)
         self.assertNotIn("lil_write_release_sidecar(output)", qbuild)
         self.assertIn("fn qbuild_install_staged_sidecar(", qbuild)
+        self.assertIn("-> Result[void, String]", qbuild)
+        lll = (REPO_ROOT / "compiler/llvm_lower_link.kova").read_text(encoding="utf-8")
+        self.assertIn("pub fn lil_write_release_sidecar_for(", lll)
+        self.assertIn("pub fn lil_release_sidecar_commands_for(", lll)
 
     def test_fs7_daemon_active_reachability_contracts(self) -> None:
         daemon = (REPO_ROOT / "compiler/driver_daemon_query.kova").read_text(encoding="utf-8")

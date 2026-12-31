@@ -1437,9 +1437,10 @@ pub fn lil_object_scratch(prefix: String, options: LilBackendOptions) -> String 
 // diagnostics must never turn a successful executable link into a failure.
 pub fn kova_obs_emit_symbols(output: String, mode: String) {
     let path = output + ".kova_sym"
+    let is_staged = str_starts_with(host_path_basename(host_path_dirname(output)), ".kova-stage-")
     if mode == "off" {
         let _ = unsafe { keel_remove_file(path) }
-        kova_obs_record_symbols(output, KovaObsSymHeader { build_id: [0; 32] }, "")
+        if !is_staged { kova_obs_record_symbols(output, KovaObsSymHeader { build_id: [0; 32] }, "") }
         return
     }
     let mut doc = kova_obs_extract_exe_sym_doc(output, unsafe { keel_rt_host_realpath(".") }) catch { return }
@@ -1449,13 +1450,15 @@ pub fn kova_obs_emit_symbols(output: String, mode: String) {
     let fs = BuildCacheFs.open(host_path_dirname(path)) catch { return }
     defer fs.destroy()
     if unsafe { keel_fs_os_write_bytes_atomic(fs.handle, host_path_basename(path), data.runtime_handle()) } == 0 {
-        kova_obs_record_symbols(output, doc.hdr, if doc.hdr.build_id_kind == 3 { ".pdb" } else { "" })
+        if !is_staged {
+            kova_obs_record_symbols(output, doc.hdr, if doc.hdr.build_id_kind == 3 { ".pdb" } else { "" })
+        }
     }
 }
 
 // Reuse the original header after stripping, when the executable no
 // longer has the symbols needed to regenerate a complete table.
-fn kova_obs_index_header(output: String, debug_suffix: String) {
+pub fn kova_obs_index_header(output: String, debug_suffix: String) {
     let fs = BuildCacheFs.open(host_path_dirname(output)) catch { return }
     defer fs.destroy()
     let bytes = fs.read_range(host_path_basename(output) + ".kova_sym", 0, 80) catch { return }
@@ -1698,10 +1701,37 @@ pub fn lil_symbol_tool_path(path: String) -> String {
     return path
 }
 
-pub fn lil_release_sidecar_commands(os: String, executable: String, first_args: DomainVec[String],
-                                    second_args: DomainVec[String]) -> Result[String, String] {
-    if executable == "" { return Err("release symbol sidecar requires a non-empty executable path") }
-    let safe_exec = lil_symbol_tool_path(executable)
+fn lil_sidecar_basename(path: String) -> String {
+    let n = str_len(path)
+    let mut i = n
+    while i > 0 {
+        i -= 1
+        let ch = str_at(path, i)
+        if ch == 47 || ch == 92 { return str_slice(path, i + 1, n) }
+    }
+    return path
+}
+
+fn lil_sidecar_dirname(path: String) -> String {
+    let n = str_len(path)
+    let mut i = n
+    while i > 0 {
+        i -= 1
+        let ch = str_at(path, i)
+        if ch == 47 || ch == 92 {
+            if i == 0 { return "/" }
+            return str_slice(path, 0, i)
+        }
+    }
+    return ""
+}
+
+pub fn lil_release_sidecar_commands_for(os: String, staged_executable: String, final_output: String,
+                                        first_args: DomainVec[String], second_args: DomainVec[String]) -> Result[String, String] {
+    if staged_executable == "" || final_output == "" {
+        return Err("release symbol sidecar requires a non-empty executable path")
+    }
+    let safe_exec = lil_symbol_tool_path(staged_executable)
     if os == "macos" || os == "darwin" {
         let sidecar = safe_exec + ".dSYM"
         first_args.push("-o")
@@ -1713,7 +1743,15 @@ pub fn lil_release_sidecar_commands(os: String, executable: String, first_args: 
         return Ok(".dSYM")
     }
     if os == "linux" {
-        let sidecar = safe_exec + ".debug"
+        let staged_dir = lil_sidecar_dirname(safe_exec)
+        let final_base = lil_sidecar_basename(final_output)
+        let sidecar = if staged_dir == "" {
+            final_base + ".debug"
+        } else if staged_dir == "/" {
+            "/" + final_base + ".debug"
+        } else {
+            staged_dir + "/" + final_base + ".debug"
+        }
         first_args.push("--only-keep-debug")
         first_args.push("--")
         first_args.push(safe_exec)
@@ -1727,26 +1765,35 @@ pub fn lil_release_sidecar_commands(os: String, executable: String, first_args: 
     return Err("release line-table sidecars require a Mach-O or ELF executable")
 }
 
-pub fn lil_write_release_sidecar(executable: String) -> Result[void, String] {
+pub fn lil_release_sidecar_commands(os: String, executable: String, first_args: DomainVec[String],
+                                    second_args: DomainVec[String]) -> Result[String, String] {
+    return lil_release_sidecar_commands_for(os, executable, executable, first_args, second_args)
+}
+
+pub fn lil_write_release_sidecar_for(staged_executable: String, final_output: String) -> Result[void, String] {
     let os = unsafe { keel_rt_host_os() }
     let first_args = DomainVec[String].new()
     defer first_args.drop()
     let second_args = DomainVec[String].new()
     defer second_args.drop()
-    let suffix = lil_release_sidecar_commands(os, executable, first_args, second_args)?
+    let suffix = lil_release_sidecar_commands_for(os, staged_executable, final_output, first_args, second_args)?
     if os == "macos" || os == "darwin" {
         let dsymutil = lil_symbol_tool("dsymutil", "")
         let strip = lil_symbol_tool("llvm-strip", "strip")
         lil_symbol_command(dsymutil, first_args)?
         lil_symbol_command(strip, second_args)?
-        kova_obs_index_header(executable, suffix)
+        if staged_executable == final_output { kova_obs_index_header(staged_executable, suffix) }
         return Ok(void)
     }
     let objcopy = lil_symbol_tool("llvm-objcopy", "objcopy")
     lil_symbol_command(objcopy, first_args)?
     lil_symbol_command(objcopy, second_args)?
-    kova_obs_index_header(executable, suffix)
+    if staged_executable == final_output { kova_obs_index_header(staged_executable, suffix) }
     return Ok(void)
+}
+
+pub fn lil_write_release_sidecar(executable: String) -> Result[void, String] {
+    return lil_write_release_sidecar_for(executable, executable)
 }
 
 fn lil_symbol_command(tool: String, args: DomainVec[String]) -> Result[void, String] {
