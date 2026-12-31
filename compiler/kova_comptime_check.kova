@@ -196,6 +196,25 @@ struct CcIndex {
     file_path_to_pkg: HashMap[String, String],
 }
 
+impl CcIndex {
+    fn destroy(self) -> void {
+        self.items.destroy()
+        self.attr_entries.destroy()
+        self.attr_args.destroy()
+        self.allow_entries.destroy()
+        self.imports.destroy()
+        self.call_edges.destroy()
+        self.sccs.destroy()
+        self.scc_fn_ids.destroy()
+        self.scc_fn_names.destroy()
+        self.fn_effects.destroy()
+        self.lock_acqs.destroy()
+        self.checker_entries.destroy()
+        self.checkers.destroy()
+        self.checker_triggers.destroy()
+    }
+}
+
 // ── String & Parsing Helpers ──────────────────────────────────────────────────
 
 const CC_TOK_SLASH: i64 = 47
@@ -2932,6 +2951,17 @@ struct CcVm {
     diags: DomainVec[CcDiag],
 }
 
+impl CcVm {
+    fn destroy(self) -> void {
+        self.vec_owners.destroy()
+        self.vec_elems.destroy()
+        self.objs.destroy()
+        self.obj_field_names.destroy()
+        self.obj_field_vals.destroy()
+        self.diags.destroy()
+    }
+}
+
 fn cc_val_void() -> CcVal { return CcVal { tag: CC_VAL_VOID, ival: 0, bval: false, sval: "", list_id: -1, obj_id: -1 } }
 fn cc_val_int(v: i64) -> CcVal { return CcVal { tag: CC_VAL_INT, ival: v, bval: false, sval: "", list_id: -1, obj_id: -1 } }
 fn cc_val_bool(v: bool) -> CcVal { return CcVal { tag: CC_VAL_BOOL, ival: 0, bval: v, sval: "", list_id: -1, obj_id: -1 } }
@@ -3374,11 +3404,29 @@ fn cc_vm_eval_expr(
         if op == TOK_MINUS { return (cc_val_int(lv.ival - rv.ival), CC_FLOW_NONE) }
         if op == TOK_STAR { return (cc_val_int(lv.ival * rv.ival), CC_FLOW_NONE) }
         if op == CC_TOK_SLASH {
-            if rv.ival == 0 { return (cc_val_int(0), CC_FLOW_NONE) }
+            if rv.ival == 0 {
+                vm.aborted = true
+                vm.abort_reason = "division by zero in @comptime_check"
+                return (cc_val_void(), CC_FLOW_ABORT)
+            }
+            if lv.ival == HIR_CONST_I64_MIN && rv.ival == -1 {
+                vm.aborted = true
+                vm.abort_reason = "integer overflow in @comptime_check division"
+                return (cc_val_void(), CC_FLOW_ABORT)
+            }
             return (cc_val_int(lv.ival / rv.ival), CC_FLOW_NONE)
         }
         if op == CC_TOK_PERCENT {
-            if rv.ival == 0 { return (cc_val_int(0), CC_FLOW_NONE) }
+            if rv.ival == 0 {
+                vm.aborted = true
+                vm.abort_reason = "division by zero in @comptime_check"
+                return (cc_val_void(), CC_FLOW_ABORT)
+            }
+            if lv.ival == HIR_CONST_I64_MIN && rv.ival == -1 {
+                vm.aborted = true
+                vm.abort_reason = "integer overflow in @comptime_check remainder"
+                return (cc_val_void(), CC_FLOW_ABORT)
+            }
             return (cc_val_int(lv.ival % rv.ival), CC_FLOW_NONE)
         }
         let equality = op == TOK_EQEQ || op == TOK_NE
@@ -3849,7 +3897,9 @@ fn run_comptime_checks_inner(db: QueryDb, input_path: String, deps: DomainVec[Lo
     let dir = if entry == "" || scan_dir_exists(entry) { entry } else { cc_dir_of(entry) }
     let entry_dir = if dir == "" || ends_with(dir, "/") { dir } else { dir + "/" }
     let mut toml_enabled = cc_read_enabled_checks_from_toml(input_path)
+    defer toml_enabled.destroy()
     let mut idx = cc_build_index(db)
+    defer idx.destroy()
     let mut pins = DomainVec[CcRulePin].new()
     defer pins.destroy()
     let config_error = cc_load_pins(project, mut pins)
@@ -4056,8 +4106,10 @@ fn run_comptime_checks_inner(db: QueryDb, input_path: String, deps: DomainVec[Lo
             obj_field_vals: DomainVec[CcVal].new(),
             diags: DomainVec[CcDiag].new()
         }
+        defer vm.destroy()
 
         let mut init_args = DomainVec[CcVal].new()
+        defer init_args.destroy()
         init_args.push(cc_val_ctx())
         report.executed_checkers += 1
         let _ = cc_vm_call_fn(db, mut idx, he.hir, mut vm, desc.fn_def_id, mut init_args)

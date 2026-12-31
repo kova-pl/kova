@@ -848,16 +848,74 @@ pub fn mono_x_pat(dst: TypedHir, src: TypedHir, xctx: CrossImportCtx, pat_id: Pa
     return dst.alloc_pat(p.kind, p.flags, nty, nlid, p.span, d0, d1)
 }
 
-pub fn mono_x_expr_list(dst: TypedHir, src: TypedHir, xctx: CrossImportCtx, start: i64, len: i64) -> u32 {
+fn mono_x_closure_type(dst: TypedHir, src: TypedHir, xctx: CrossImportCtx, src_tid: TypeId,
+                       new_closure_id: u32, is_send: bool, is_sync: bool) -> TypeId {
+    if src_tid == HIR_NONE { return HIR_NONE }
+    let r = src.pool.type_row(src_tid)
+    if r.kind != HIR_TY_CLOSURE {
+        return mono_x_type(dst, src, xctx, src_tid)
+    }
+    let ps = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
+    defer ps.destroy()
+    let mut i: i64 = 0
+    while i < hir_i64(r.extra_len) {
+        ps.push(mono_x_type(dst, src, xctx, src.pool.extra_at(r.extra_start + hir_u32(i))))
+        i += 1
+    }
+    let ret_ty = mono_x_type(dst, src, xctx, r.first)
+    return dst.pool.intern_closure_type(new_closure_id, r.tag_bits, ps, ret_ty, is_send, is_sync,
+        (r.sema_flags & HIR_TSEMA_TRANSFER_PARAMS) != 0, (r.sema_flags & HIR_TSEMA_COPY) != 0)
+}
+
+fn mono_x_field_proj(dst: TypedHir, src: TypedHir, xctx: CrossImportCtx,
+                     fproj_map: DomainMap[i64, u32], src_pid: u32) -> u32 {
+    if src_pid == HIR_NONE || hir_i64(src_pid) >= src.field_projs.len() { return HIR_NONE }
+    if let Some(existing) = fproj_map.get(hir_i64(src_pid)) { return existing }
+    let sp = src.field_projs.index_get(hir_i64(src_pid))
+    let hops = DomainVec[u32].with_capacity(hir_i64(sp.hop_len))
+    defer hops.destroy()
+    let mut hi: i64 = 0
+    while hi < hir_i64(sp.hop_len) {
+        hops.push(mono_x_sym(dst, src, src.extra_u32.index_get(hir_i64(sp.hop_start) + hi)))
+        hi += 1
+    }
+    let h_start = dst.push_extra_vec(hops)
+    let new_pid = hir_u32(dst.field_projs.len())
+    let root_tid = mono_x_type(dst, src, xctx, sp.root_type_id)
+    let leaf_tid = mono_x_type(dst, src, xctx, sp.leaf_type_id)
+    dst.field_projs.push(HirFieldProjInfo {
+        proj_id: new_pid,
+        root_type_id: root_tid,
+        leaf_type_id: leaf_tid,
+        hop_start: h_start,
+        hop_len: hir_u32(hops.len()),
+        has_invariant_root: sp.has_invariant_root,
+        has_unique_leaf: dst.pool.is_unique(leaf_tid),
+        all_hops_visible: sp.all_hops_visible,
+        is_cross_pkg_root: sp.is_cross_pkg_root,
+        span: sp.span
+    })
+    let _ = fproj_map.insert(hir_i64(src_pid), new_pid)
+    return new_pid
+}
+
+fn mono_x_expr_list_in(dst: TypedHir, src: TypedHir, xctx: CrossImportCtx,
+                       fproj_map: DomainMap[i64, u32], start: i64, len: i64) -> u32 {
     if len <= 0 { return 0 }
     let items = DomainVec[u32].with_capacity(len)
     defer items.destroy()
     let mut i: i64 = 0
     while i < len {
-        items.push(mono_x_expr(dst, src, xctx, src.extra_u32.index_get(start + i)))
+        items.push(mono_x_expr_in(dst, src, xctx, fproj_map, src.extra_u32.index_get(start + i)))
         i += 1
     }
     return dst.push_extra_vec(items)
+}
+
+pub fn mono_x_expr_list(dst: TypedHir, src: TypedHir, xctx: CrossImportCtx, start: i64, len: i64) -> u32 {
+    let fproj_map = DomainMap[i64, u32].with_capacity(4)
+    defer fproj_map.destroy()
+    return mono_x_expr_list_in(dst, src, xctx, fproj_map, start, len)
 }
 
 // Method names alone cannot identify a trait contract across packages.
@@ -872,9 +930,20 @@ fn mono_x_same_trait(dst: TypedHir, dst_id: DefId, src: TypedHir, src_id: DefId)
 }
 
 pub fn mono_x_expr(dst: TypedHir, src: TypedHir, xctx: CrossImportCtx, expr_id: ExprId) -> ExprId {
+    let fproj_map = DomainMap[i64, u32].with_capacity(4)
+    defer fproj_map.destroy()
+    return mono_x_expr_in(dst, src, xctx, fproj_map, expr_id)
+}
+
+fn mono_x_expr_in(dst: TypedHir, src: TypedHir, xctx: CrossImportCtx,
+                  fproj_map: DomainMap[i64, u32], expr_id: ExprId) -> ExprId {
     if expr_id == HIR_NONE || hir_i64(expr_id) >= src.exprs.len() { return HIR_NONE }
     let e = src.exprs.index_get(hir_i64(expr_id))
-    let nty = mono_x_type(dst, src, xctx, e.type_id)
+    let mut nty: TypeId = HIR_TID_UNKNOWN
+    let mut nty_overridden = false
+    if !(e.kind == HIR_EXPR_CLOSURE && hir_i64(e.data0) < src.closures.len()) {
+        nty = mono_x_type(dst, src, xctx, e.type_id)
+    }
     let mut nflags = e.flags
     let mut d0 = e.data0
     let mut d1 = e.data1
@@ -892,39 +961,47 @@ pub fn mono_x_expr(dst: TypedHir, src: TypedHir, xctx: CrossImportCtx, expr_id: 
     } else if e.kind == HIR_EXPR_FN_REF {
         d0 = mono_x_func(dst, src, xctx, e.data0)
     } else if e.kind == HIR_EXPR_UNARY {
-        d1 = mono_x_expr(dst, src, xctx, e.data1)
+        d1 = mono_x_expr_in(dst, src, xctx, fproj_map, e.data1)
     } else if e.kind == HIR_EXPR_BINARY {
-        d1 = mono_x_expr(dst, src, xctx, e.data1)
-        d2 = mono_x_expr(dst, src, xctx, e.data2)
+        d1 = mono_x_expr_in(dst, src, xctx, fproj_map, e.data1)
+        d2 = mono_x_expr_in(dst, src, xctx, fproj_map, e.data2)
     } else if e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH || e.kind == HIR_EXPR_INDEX {
-        d0 = mono_x_expr(dst, src, xctx, e.data0)
-        if e.data1 != HIR_NONE { d1 = mono_x_expr(dst, src, xctx, e.data1) }
+        d0 = mono_x_expr_in(dst, src, xctx, fproj_map, e.data0)
+        if e.data1 != HIR_NONE { d1 = mono_x_expr_in(dst, src, xctx, fproj_map, e.data1) }
         if e.kind == HIR_EXPR_CATCH && e.data2 != HIR_NONE { d2 = mono_x_local(xctx, e.data2) }
         if e.kind == HIR_EXPR_INDEX && (e.flags & HIR_EFLAG_SUBSLICE) != 0 && e.data2 != HIR_NONE {
-            d2 = mono_x_expr(dst, src, xctx, e.data2)
+            d2 = mono_x_expr_in(dst, src, xctx, fproj_map, e.data2)
         }
     } else if e.kind == HIR_EXPR_TRY || e.kind == HIR_EXPR_NEW {
-        d0 = mono_x_expr(dst, src, xctx, e.data0)
+        d0 = mono_x_expr_in(dst, src, xctx, fproj_map, e.data0)
         if e.kind == HIR_EXPR_TRY {
             if e.data1 != HIR_NONE { d1 = mono_x_func(dst, src, xctx, e.data1) }
             if e.data2 != HIR_NONE { d2 = mono_x_type(dst, src, xctx, e.data2) }
             if e.data3 != HIR_NONE { d3 = mono_x_type(dst, src, xctx, e.data3) }
         }
     } else if e.kind == HIR_EXPR_CAST {
-        d0 = mono_x_expr(dst, src, xctx, e.data0)
+        d0 = mono_x_expr_in(dst, src, xctx, fproj_map, e.data0)
         d1 = mono_x_type(dst, src, xctx, e.data1)
     } else if e.kind == HIR_EXPR_FIELD {
-        d0 = mono_x_expr(dst, src, xctx, e.data0)
+        d0 = mono_x_expr_in(dst, src, xctx, fproj_map, e.data0)
         d1 = mono_x_sym(dst, src, e.data1)
+    } else if e.kind == HIR_EXPR_FIELD_PROJ {
+        d0 = mono_x_field_proj(dst, src, xctx, fproj_map, e.data0)
+        d1 = mono_x_type(dst, src, xctx, e.data1)
+        d2 = mono_x_type(dst, src, xctx, e.data2)
+    } else if e.kind == HIR_EXPR_FIELD_COMPOSE {
+        d0 = mono_x_field_proj(dst, src, xctx, fproj_map, e.data0)
+        d1 = mono_x_expr_in(dst, src, xctx, fproj_map, e.data1)
+        d2 = mono_x_expr_in(dst, src, xctx, fproj_map, e.data2)
     } else if e.kind == HIR_EXPR_STRUCT_LIT {
         d0 = mono_x_type_def(dst, src, xctx, e.data0)
-        d1 = mono_x_expr_list(dst, src, xctx, hir_i64(e.data1), hir_i64(e.data2))
+        d1 = mono_x_expr_list_in(dst, src, xctx, fproj_map, hir_i64(e.data1), hir_i64(e.data2))
     } else if e.kind == HIR_EXPR_ARRAY_LIT && (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
-        d2 = mono_x_expr(dst, src, xctx, e.data2)
+        d2 = mono_x_expr_in(dst, src, xctx, fproj_map, e.data2)
     } else if e.kind == HIR_EXPR_ARRAY_LIT || e.kind == HIR_EXPR_TUPLE_LIT {
-        d0 = mono_x_expr_list(dst, src, xctx, hir_i64(e.data0), hir_i64(e.data1))
+        d0 = mono_x_expr_list_in(dst, src, xctx, fproj_map, hir_i64(e.data0), hir_i64(e.data1))
     } else if e.kind == HIR_EXPR_TEMPLATE {
-        d0 = mono_x_expr_list(dst, src, xctx, hir_i64(e.data0), hir_i64(e.data1))
+        d0 = mono_x_expr_list_in(dst, src, xctx, fproj_map, hir_i64(e.data0), hir_i64(e.data1))
         if e.data3 > 0 {
             let sp = DomainVec[u32].with_capacity(hir_i64(e.data3))
             let mut si: i64 = 0
@@ -942,20 +1019,20 @@ pub fn mono_x_expr(dst: TypedHir, src: TypedHir, xctx: CrossImportCtx, expr_id: 
             (src_row.kind == HIR_TY_RES && (str_eq(vname, "Ok") || str_eq(vname, "Err")))
         d0 = dst.pool.intern_sym(vname)
         if e.data2 > 1 {
-            d1 = mono_x_expr_list(dst, src, xctx, hir_i64(e.data1), hir_i64(e.data2))
+            d1 = mono_x_expr_list_in(dst, src, xctx, fproj_map, hir_i64(e.data1), hir_i64(e.data2))
         } else if (e.data2 == 1 || is_builtin_payload) &&
            e.data1 != HIR_NONE && hir_i64(e.data1) < src.exprs.len() {
-            d1 = mono_x_expr(dst, src, xctx, e.data1)
+            d1 = mono_x_expr_in(dst, src, xctx, fproj_map, e.data1)
         } else if e.data2 == 0 && src_row.kind == HIR_TY_ENUM && src_row.def_id != HIR_NONE && e.data1 == src_row.def_id {
             d1 = mono_x_type_def(dst, src, xctx, e.data1)
         }
     } else if e.kind == HIR_EXPR_IF {
-        d0 = mono_x_expr(dst, src, xctx, e.data0)
-        d1 = mono_x_block(dst, src, xctx, e.data1)
-        if e.data2 != HIR_NONE { d2 = mono_x_expr(dst, src, xctx, e.data2) }
+        d0 = mono_x_expr_in(dst, src, xctx, fproj_map, e.data0)
+        d1 = mono_x_block_in(dst, src, xctx, fproj_map, e.data1)
+        if e.data2 != HIR_NONE { d2 = mono_x_expr_in(dst, src, xctx, fproj_map, e.data2) }
         if e.data3 != HIR_NONE { d3 = mono_x_pat(dst, src, xctx, e.data3) }
     } else if e.kind == HIR_EXPR_MATCH {
-        d0 = mono_x_expr(dst, src, xctx, e.data0)
+        d0 = mono_x_expr_in(dst, src, xctx, fproj_map, e.data0)
         let alen = hir_i64(e.data2)
         let triples = DomainVec[u32].with_capacity(alen * 3)
         let mut ai: i64 = 0
@@ -964,23 +1041,23 @@ pub fn mono_x_expr(dst: TypedHir, src: TypedHir, xctx: CrossImportCtx, expr_id: 
             let ge = src.extra_u32.index_get(hir_i64(e.data1) + ai * 3 + 1)
             let be = src.extra_u32.index_get(hir_i64(e.data1) + ai * 3 + 2)
             triples.push(mono_x_pat(dst, src, xctx, pid))
-            triples.push(if ge != HIR_NONE { mono_x_expr(dst, src, xctx, ge) } else { HIR_NONE })
-            triples.push(mono_x_expr(dst, src, xctx, be))
+            triples.push(if ge != HIR_NONE { mono_x_expr_in(dst, src, xctx, fproj_map, ge) } else { HIR_NONE })
+            triples.push(mono_x_expr_in(dst, src, xctx, fproj_map, be))
             ai += 1
         }
         d1 = dst.push_extra_vec(triples)
         triples.destroy()
     } else if e.kind == HIR_EXPR_WITH || e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE || e.kind == HIR_EXPR_GHOST {
         if e.kind == HIR_EXPR_WITH && e.data1 != 0 && e.data2 != HIR_NONE {
-            d2 = mono_x_expr(dst, src, xctx, e.data2)
+            d2 = mono_x_expr_in(dst, src, xctx, fproj_map, e.data2)
         }
-        d0 = mono_x_block(dst, src, xctx, e.data0)
+        d0 = mono_x_block_in(dst, src, xctx, fproj_map, e.data0)
     } else if e.kind == HIR_EXPR_SUSPEND {
         d0 = mono_x_sym(dst, src, e.data0)
-        d1 = mono_x_expr_list(dst, src, xctx, hir_i64(e.data1), hir_i64(e.data2))
+        d1 = mono_x_expr_list_in(dst, src, xctx, fproj_map, hir_i64(e.data1), hir_i64(e.data2))
     } else if e.kind == HIR_EXPR_INDIRECT_CALL {
-        d0 = mono_x_expr(dst, src, xctx, e.data0)
-        d1 = mono_x_expr_list(dst, src, xctx, hir_i64(e.data1), hir_i64(e.data2))
+        d0 = mono_x_expr_in(dst, src, xctx, fproj_map, e.data0)
+        d1 = mono_x_expr_list_in(dst, src, xctx, fproj_map, hir_i64(e.data1), hir_i64(e.data2))
         d3 = mono_x_local(xctx, e.data3)
         // Clear any upstream `HIR_EFLAG_DYN_SYNC` stamp unless the callee type is explicitly
         // `@no_suspend` or `extern "C"`, so downstream `propagate_suspend_effects` re-evaluates
@@ -997,15 +1074,15 @@ pub fn mono_x_expr(dst: TypedHir, src: TypedHir, xctx: CrossImportCtx, expr_id: 
             nflags = nflags & ~HIR_EFLAG_DYN_SYNC
         }
     } else if e.kind == HIR_EXPR_FIELD_OP {
-        d0 = mono_x_expr(dst, src, xctx, e.data0)
-        d1 = mono_x_expr(dst, src, xctx, e.data1)
-        if e.data2 != HIR_NONE { d2 = mono_x_expr(dst, src, xctx, e.data2) }
+        d0 = mono_x_expr_in(dst, src, xctx, fproj_map, e.data0)
+        d1 = mono_x_expr_in(dst, src, xctx, fproj_map, e.data1)
+        if e.data2 != HIR_NONE { d2 = mono_x_expr_in(dst, src, xctx, fproj_map, e.data2) }
     } else if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL {
         let alen = hir_i64(e.data2)
         let args = DomainVec[u32].with_capacity(alen + 1)
         let mut ai: i64 = 0
         while ai < alen {
-            args.push(mono_x_expr(dst, src, xctx, src.extra_u32.index_get(hir_i64(e.data1) + ai)))
+            args.push(mono_x_expr_in(dst, src, xctx, fproj_map, src.extra_u32.index_get(hir_i64(e.data1) + ai)))
             ai += 1
         }
         if (e.flags & HIR_EFLAG_BUILTIN_HAS_TARG) != 0 {
@@ -1101,164 +1178,188 @@ pub fn mono_x_expr(dst: TypedHir, src: TypedHir, xctx: CrossImportCtx, expr_id: 
         return new_eid
     } else if e.kind == HIR_EXPR_CLOSURE && hir_i64(e.data0) < src.closures.len() {
         if let Some(existing_cl) = xctx.closure_map.get(hir_i64(e.data0)) {
+            let existing_ci = dst.closures.index_get(hir_i64(existing_cl))
             d0 = existing_cl
+            d2 = existing_ci.env_struct_type_id
+            d3 = existing_ci.lifted_fn_id
+            nty = existing_ci.closure_type_id
+            nty_overridden = true
+            if e.data1 != HIR_NONE { d1 = mono_x_expr_in(dst, src, xctx, fproj_map, e.data1) }
         } else {
-        let scl = src.closures.index_get(hir_i64(e.data0))
-        let slf = src.funcs.index_get(hir_i64(scl.lifted_fn_id))
-        let new_cl_id = hir_u32(dst.closures.len())
-        let new_env_name = "$closure_env_" + hir_fmt_u32(new_cl_id)
-        let new_env_def_id = hir_u32(dst.types.len())
-        let new_f_start = dst.begin_closure_environment(scl.span)
-        let new_cap_start = hir_u32(dst.captures.len())
-        let mut cki: i64 = 0
-        while cki < hir_i64(scl.capture_len) {
-            let scap = src.captures.index_get(hir_i64(scl.capture_start) + cki)
-            let cty = mono_x_type(dst, src, xctx, scap.type_id)
-            let csym = mono_x_sym(dst, src, scap.name_sym)
-            let storage = mono_x_type(dst, src, xctx, scap.env_type_id)
-            let place_start = hir_u32(dst.capture_places.len())
-            for pi in 0..hir_i64(scap.place_len) {
-                let mut place = src.capture_places.index_get(hir_i64(scap.place_start) + pi)
-                place.local_id = mono_x_local(xctx, place.local_id)
-                place.type_id = mono_x_type(dst, src, xctx, place.type_id)
-                let start = hir_u32(dst.capture_steps.len())
-                for si in 0..hir_i64(place.step_len) {
-                    let mut step = src.capture_steps.index_get(hir_i64(place.step_start) + si)
-                    if step.kind == PROJ_FIELD { step.sym_or_local = mono_x_sym(dst, src, step.sym_or_local) }
-                    if step.kind == PROJ_INDEX_LOCAL { step.sym_or_local = mono_x_local(xctx, step.sym_or_local) }
-                    // Expression identities are body-local. Keep constant bounds and
-                    // treat dynamic bounds as unknown instead of cloning side effects.
-                    if step.kind == PROJ_INDEX_DYNAMIC || step.kind == PROJ_SUBSLICE { step.sym_or_local = HIR_NONE }
-                    dst.capture_steps.push(step)
+            // Clone closure body first (bottom-up) so inner closures are registered
+            // in xctx.closure_map before building the outer closure's lifted fn & type.
+            if e.data1 != HIR_NONE { d1 = mono_x_expr_in(dst, src, xctx, fproj_map, e.data1) }
+            let scl = src.closures.index_get(hir_i64(e.data0))
+            let slf = src.funcs.index_get(hir_i64(scl.lifted_fn_id))
+            let new_cl_id = hir_u32(dst.closures.len())
+            let new_env_name = "$closure_env_" + hir_fmt_u32(new_cl_id)
+            let new_env_def_id = hir_u32(dst.types.len())
+            let new_f_start = dst.begin_closure_environment(scl.span)
+            let new_cap_start = hir_u32(dst.captures.len())
+            let mut cki: i64 = 0
+            while cki < hir_i64(scl.capture_len) {
+                let scap = src.captures.index_get(hir_i64(scl.capture_start) + cki)
+                let cty = mono_x_type(dst, src, xctx, scap.type_id)
+                let csym = mono_x_sym(dst, src, scap.name_sym)
+                let storage = mono_x_type(dst, src, xctx, scap.env_type_id)
+                let place_start = hir_u32(dst.capture_places.len())
+                for pi in 0..hir_i64(scap.place_len) {
+                    let mut place = src.capture_places.index_get(hir_i64(scap.place_start) + pi)
+                    place.local_id = mono_x_local(xctx, place.local_id)
+                    place.type_id = mono_x_type(dst, src, xctx, place.type_id)
+                    let start = hir_u32(dst.capture_steps.len())
+                    for si in 0..hir_i64(place.step_len) {
+                        let mut step = src.capture_steps.index_get(hir_i64(place.step_start) + si)
+                        if step.kind == PROJ_FIELD { step.sym_or_local = mono_x_sym(dst, src, step.sym_or_local) }
+                        if step.kind == PROJ_INDEX_LOCAL { step.sym_or_local = mono_x_local(xctx, step.sym_or_local) }
+                        // Expression identities are body-local. Keep constant bounds and
+                        // treat dynamic bounds as unknown instead of cloning side effects.
+                        if step.kind == PROJ_INDEX_DYNAMIC || step.kind == PROJ_SUBSLICE { step.sym_or_local = HIR_NONE }
+                        dst.capture_steps.push(step)
+                    }
+                    place.step_start = start
+                    dst.capture_places.push(place)
                 }
-                place.step_start = start
-                dst.capture_places.push(place)
+                dst.captures.push(HirCapture {
+                    local_id: mono_x_local(xctx, scap.local_id),
+                    name_sym: csym,
+                    type_id: cty,
+                    by_move: scap.by_move,
+                    by_mut: scap.by_mut,
+                    is_unique: dst.pool.is_unique(cty),
+                    is_consumed: scap.is_consumed,
+                    mode: scap.mode,
+                    copy_capability: scap.copy_capability,
+                    env_type_id: storage,
+                    place_start: place_start,
+                    place_len: scap.place_len,
+                    span: scap.span
+                })
+                dst.fields.push(HirFieldDef {
+                    name_sym: csym,
+                    type_id: storage,
+                    is_pub: false,
+                    align: 8,
+                    cbpir_flags: 0,
+                    has_default: false,
+                    span: scl.span
+                })
+                cki += 1
             }
-            dst.captures.push(HirCapture {
-                local_id: mono_x_local(xctx, scap.local_id),
-                name_sym: csym,
-                type_id: cty,
-                by_move: scap.by_move,
-                by_mut: scap.by_mut,
-                is_unique: dst.pool.is_unique(cty),
-                is_consumed: scap.is_consumed,
-                mode: scap.mode,
-                copy_capability: scap.copy_capability,
-                env_type_id: storage,
-                place_start: place_start,
-                place_len: scap.place_len,
-                span: scap.span
-            })
-            dst.fields.push(HirFieldDef {
-                name_sym: csym,
-                type_id: storage,
+            let senv_row = src.pool.type_row(scl.env_struct_type_id)
+            let new_env_tid = dst.pool.intern_nominal(HIR_TY_STRUCT, dst.module.pkg_name, new_env_name, new_env_def_id, 0, 8, senv_row.sema_flags)
+            dst.types.push(HirTypeDef {
+                origin_col: 0, origin_file: "", origin_line: 0,
+                def_id: new_env_def_id,
+                name_sym: dst.pool.intern_sym(new_env_name),
+                pkg_sym: dst.module.pkg_sym,
+                type_id: new_env_tid,
+                kind: HIR_TY_STRUCT,
                 is_pub: false,
-                align: 8,
+                is_imported: false,
                 cbpir_flags: 0,
-                has_default: false,
+                align: 8,
+                sema_flags: senv_row.sema_flags,
+                type_param_start: 0,
+                type_param_len: 0,
+                field_start: new_f_start,
+                field_len: 1 + hir_finish_env_fields(dst, scl.invoke_mode, scl.capture_len, scl.span),
+                variant_start: 0,
+                variant_len: 0,
                 span: scl.span
             })
-            cki += 1
-        }
-        let senv_row = src.pool.type_row(scl.env_struct_type_id)
-        let new_env_tid = dst.pool.intern_nominal(HIR_TY_STRUCT, dst.module.pkg_name, new_env_name, new_env_def_id, 0, 8, senv_row.sema_flags)
-        dst.types.push(HirTypeDef {
-            origin_col: 0, origin_file: "", origin_line: 0,
-            def_id: new_env_def_id,
-            name_sym: dst.pool.intern_sym(new_env_name),
-            pkg_sym: dst.module.pkg_sym,
-            type_id: new_env_tid,
-            kind: HIR_TY_STRUCT,
-            is_pub: false,
-            is_imported: false,
-            cbpir_flags: 0,
-            align: 8,
-            sema_flags: senv_row.sema_flags,
-            type_param_start: 0,
-            type_param_len: 0,
-            field_start: new_f_start,
-            field_len: 1 + hir_finish_env_fields(dst, scl.invoke_mode, scl.capture_len, scl.span),
-            variant_start: 0,
-            variant_len: 0,
-            span: scl.span
-        })
-        let new_lf_id = hir_u32(dst.funcs.len())
-        let new_lf_sym = dst.pool.intern_sym("$closure_fn_" + hir_fmt_u32(new_cl_id))
-        let new_lp_start = hir_u32(dst.params.len())
-        let mut lpi: i64 = 0
-        while lpi < hir_i64(slf.param_len) {
-            let sp = src.params.index_get(hir_i64(slf.param_start) + lpi)
-            let pty = if lpi == 0 && sp.is_self {
-                dst.pool.intern_ptr(new_env_tid, sp.is_mut)
-            } else {
-                mono_x_type(dst, src, xctx, sp.type_id)
+            let new_lf_id = hir_u32(dst.funcs.len())
+            let new_lf_sym = dst.pool.intern_sym("$closure_fn_" + hir_fmt_u32(new_cl_id))
+            let new_lp_start = hir_u32(dst.params.len())
+            let mut lpi: i64 = 0
+            while lpi < hir_i64(slf.param_len) {
+                let sp = src.params.index_get(hir_i64(slf.param_start) + lpi)
+                let pty = if lpi == 0 && sp.is_self {
+                    dst.pool.intern_ptr(new_env_tid, sp.is_mut)
+                } else {
+                    mono_x_type(dst, src, xctx, sp.type_id)
+                }
+                let plid = if sp.local_id != HIR_NONE { mono_x_local(xctx, sp.local_id) } else { HIR_NONE }
+                dst.params.push(HirParam {
+                    name_sym: mono_x_sym(dst, src, sp.name_sym),
+                    type_id: pty,
+                    is_mut: sp.is_mut,
+                    is_move: sp.is_move,
+                    is_self: sp.is_self,
+                    is_callback: dst.pool.is_callable(pty),
+                    local_id: plid
+                })
+                lpi += 1
             }
-            let plid = if sp.local_id != HIR_NONE { mono_x_local(xctx, sp.local_id) } else { HIR_NONE }
-            dst.params.push(HirParam {
-                name_sym: mono_x_sym(dst, src, sp.name_sym),
-                type_id: pty,
-                is_mut: sp.is_mut,
-                is_move: sp.is_move,
-                is_self: sp.is_self,
-                is_callback: dst.pool.is_callable(pty),
-                local_id: plid
+            dst.funcs.push(HirFunc {
+                is_header: false,
+                def_id: new_lf_id,
+                name_sym: new_lf_sym,
+                link_sym: new_lf_sym,
+                export_sym: HIR_NONE,
+                owner_type_id: new_env_tid,
+                impl_id: HIR_NONE,
+                is_pub: false,
+                is_imported: false,
+                is_method: false,
+                is_const_fn: slf.is_const_fn,
+                is_extern: false,
+                is_comptime: false,
+                is_generic: false,
+                is_poly_witness: false,
+                type_param_start: 0,
+                type_param_len: 0,
+                param_start: new_lp_start,
+                param_len: slf.param_len,
+                ret_type: mono_x_type(dst, src, xctx, slf.ret_type),
+                cbpir_flags: slf.cbpir_flags,
+                effect_flags: slf.effect_flags,
+                effects_of_param_mask: 0,
+                body_id: HIR_NONE,
+                span: slf.span
             })
-            lpi += 1
+            let src_cl_ty = if scl.closure_type_id != HIR_NONE { scl.closure_type_id } else { e.type_id }
+            let new_cl_ty = mono_x_closure_type(dst, src, xctx, src_cl_ty, new_cl_id, scl.is_send, scl.is_sync)
+            dst.closures.push(HirClosureInfo {
+                closure_id: new_cl_id,
+                owner_fn_id: mono_x_func(dst, src, xctx, scl.owner_fn_id),
+                lifted_fn_id: new_lf_id,
+                env_struct_type_id: new_env_tid,
+                closure_type_id: new_cl_ty,
+                capture_mode: scl.capture_mode,
+                invoke_mode: scl.invoke_mode,
+                suspend_mode: scl.suspend_mode,
+                transfer_mode: scl.transfer_mode,
+                consumes_unique_capture: scl.consumes_unique_capture,
+                is_send: scl.is_send,
+                is_sync: scl.is_sync,
+                may_suspend: scl.may_suspend,
+                capture_start: new_cap_start,
+                capture_len: scl.capture_len,
+                span: scl.span
+            })
+            let _ = xctx.closure_map.insert(hir_i64(e.data0), new_cl_id)
+            d0 = new_cl_id
+            d2 = new_env_tid
+            d3 = new_lf_id
+            nty = new_cl_ty
+            nty_overridden = true
         }
-        dst.funcs.push(HirFunc {
-            is_header: false,
-            def_id: new_lf_id,
-            name_sym: new_lf_sym,
-            link_sym: new_lf_sym,
-            export_sym: HIR_NONE,
-            owner_type_id: new_env_tid,
-            impl_id: HIR_NONE,
-            is_pub: false,
-            is_imported: false,
-            is_method: false,
-            is_const_fn: slf.is_const_fn,
-            is_extern: false,
-            is_comptime: false,
-            is_generic: false,
-            is_poly_witness: false,
-            type_param_start: 0,
-            type_param_len: 0,
-            param_start: new_lp_start,
-            param_len: slf.param_len,
-            ret_type: mono_x_type(dst, src, xctx, slf.ret_type),
-            cbpir_flags: slf.cbpir_flags,
-            effect_flags: slf.effect_flags,
-            effects_of_param_mask: 0,
-            body_id: HIR_NONE,
-            span: slf.span
-        })
-        dst.closures.push(HirClosureInfo {
-            closure_id: new_cl_id,
-            owner_fn_id: mono_x_func(dst, src, xctx, scl.owner_fn_id),
-            lifted_fn_id: new_lf_id,
-            env_struct_type_id: new_env_tid,
-            closure_type_id: nty,
-            capture_mode: scl.capture_mode,
-            invoke_mode: scl.invoke_mode,
-            suspend_mode: scl.suspend_mode,
-            transfer_mode: scl.transfer_mode,
-            consumes_unique_capture: scl.consumes_unique_capture,
-            is_send: scl.is_send,
-            is_sync: scl.is_sync,
-            may_suspend: scl.may_suspend,
-            capture_start: new_cap_start,
-            capture_len: scl.capture_len,
-            span: scl.span
-        })
-        let _ = xctx.closure_map.insert(hir_i64(e.data0), new_cl_id)
-        d0 = new_cl_id
-        }
-        if e.data1 != HIR_NONE { d1 = mono_x_expr(dst, src, xctx, e.data1) }
+    }
+    if !nty_overridden && e.kind == HIR_EXPR_CLOSURE {
+        nty = mono_x_type(dst, src, xctx, e.type_id)
     }
     return dst.alloc_expr(e.kind, nflags, nty, e.span, d0, d1, d2, d3)
 }
 
 pub fn mono_x_stmt(dst: TypedHir, src: TypedHir, xctx: CrossImportCtx, stmt_id: StmtId) -> StmtId {
+    let fproj_map = DomainMap[i64, u32].with_capacity(4)
+    defer fproj_map.destroy()
+    return mono_x_stmt_in(dst, src, xctx, fproj_map, stmt_id)
+}
+
+fn mono_x_stmt_in(dst: TypedHir, src: TypedHir, xctx: CrossImportCtx,
+                  fproj_map: DomainMap[i64, u32], stmt_id: StmtId) -> StmtId {
     if stmt_id == HIR_NONE || hir_i64(stmt_id) >= src.stmts.len() { return HIR_NONE }
     let s = src.stmts.index_get(hir_i64(stmt_id))
     let nty = mono_x_type(dst, src, xctx, s.type_id)
@@ -1268,44 +1369,51 @@ pub fn mono_x_stmt(dst: TypedHir, src: TypedHir, xctx: CrossImportCtx, stmt_id: 
     let mut d3 = s.data3
     if s.kind == HIR_STMT_LET {
         d0 = mono_x_pat(dst, src, xctx, s.data0)
-        d1 = mono_x_expr(dst, src, xctx, s.data1)
+        d1 = mono_x_expr_in(dst, src, xctx, fproj_map, s.data1)
         d2 = mono_x_local(xctx, s.data2)
-        if s.data3 != HIR_NONE { d3 = mono_x_block(dst, src, xctx, s.data3) }
+        if s.data3 != HIR_NONE { d3 = mono_x_block_in(dst, src, xctx, fproj_map, s.data3) }
     } else if s.kind == HIR_STMT_ASSIGN {
-        d1 = mono_x_expr(dst, src, xctx, s.data1)
-        d2 = mono_x_expr(dst, src, xctx, s.data2)
+        d1 = mono_x_expr_in(dst, src, xctx, fproj_map, s.data1)
+        d2 = mono_x_expr_in(dst, src, xctx, fproj_map, s.data2)
     } else if s.kind == HIR_STMT_EXPR || s.kind == HIR_STMT_DEFER || s.kind == HIR_STMT_ERRDEFER {
-        d0 = mono_x_expr(dst, src, xctx, s.data0)
+        d0 = mono_x_expr_in(dst, src, xctx, fproj_map, s.data0)
     } else if s.kind == HIR_STMT_TRUSTED_PREMISE {
-        d0 = mono_x_expr(dst, src, xctx, s.data0)
+        d0 = mono_x_expr_in(dst, src, xctx, fproj_map, s.data0)
         d1 = mono_x_sym(dst, src, s.data1)
         d2 = mono_x_sym(dst, src, s.data2)
     } else if s.kind == HIR_STMT_RETURN {
-        if s.data0 != HIR_NONE { d0 = mono_x_expr(dst, src, xctx, s.data0) }
+        if s.data0 != HIR_NONE { d0 = mono_x_expr_in(dst, src, xctx, fproj_map, s.data0) }
     } else if s.kind == HIR_STMT_WHILE {
-        d0 = mono_x_expr(dst, src, xctx, s.data0)
-        d1 = mono_x_block(dst, src, xctx, s.data1)
+        d0 = mono_x_expr_in(dst, src, xctx, fproj_map, s.data0)
+        d1 = mono_x_block_in(dst, src, xctx, fproj_map, s.data1)
         if s.data2 != HIR_NONE { d2 = mono_x_pat(dst, src, xctx, s.data2) }
     } else if s.kind == HIR_STMT_FOR {
-        d0 = mono_x_expr(dst, src, xctx, s.data0)
-        d1 = mono_x_block(dst, src, xctx, s.data1)
-        if s.data2 != HIR_NONE { d2 = mono_x_expr(dst, src, xctx, s.data2) }
+        d0 = mono_x_expr_in(dst, src, xctx, fproj_map, s.data0)
+        d1 = mono_x_block_in(dst, src, xctx, fproj_map, s.data1)
+        if s.data2 != HIR_NONE { d2 = mono_x_expr_in(dst, src, xctx, fproj_map, s.data2) }
         d3 = mono_x_local(xctx, s.data3)
     }
     return dst.alloc_stmt(s.kind, s.flags, nty, s.span, d0, d1, d2, d3)
 }
 
 pub fn mono_x_block(dst: TypedHir, src: TypedHir, xctx: CrossImportCtx, blk_id: u32) -> u32 {
+    let fproj_map = DomainMap[i64, u32].with_capacity(4)
+    defer fproj_map.destroy()
+    return mono_x_block_in(dst, src, xctx, fproj_map, blk_id)
+}
+
+fn mono_x_block_in(dst: TypedHir, src: TypedHir, xctx: CrossImportCtx,
+                   fproj_map: DomainMap[i64, u32], blk_id: u32) -> u32 {
     if blk_id == HIR_NONE || hir_i64(blk_id) >= src.blocks.len() { return HIR_NONE }
     let b = src.blocks.index_get(hir_i64(blk_id))
     let stmts_out = DomainVec[u32].with_capacity(hir_i64(b.stmt_len))
     defer stmts_out.destroy()
     let mut i: i64 = 0
     while i < hir_i64(b.stmt_len) {
-        stmts_out.push(mono_x_stmt(dst, src, xctx, src.extra_u32.index_get(hir_i64(b.stmt_start) + i)))
+        stmts_out.push(mono_x_stmt_in(dst, src, xctx, fproj_map, src.extra_u32.index_get(hir_i64(b.stmt_start) + i)))
         i += 1
     }
-    let new_tail = if b.tail_expr != HIR_NONE { mono_x_expr(dst, src, xctx, b.tail_expr) } else { HIR_NONE }
+    let new_tail = if b.tail_expr != HIR_NONE { mono_x_expr_in(dst, src, xctx, fproj_map, b.tail_expr) } else { HIR_NONE }
     let st_start = dst.push_extra_vec(stmts_out)
     let new_bid = hir_u32(dst.blocks.len())
     dst.blocks.push(HirBlock {
@@ -1433,21 +1541,42 @@ pub fn mono_import_src_func_body(dst: TypedHir, src: TypedHir, src_fid: DefId, d
         allow_arena_growth: sb.allow_arena_growth,
         allow_unbounded_arena: sb.allow_unbounded_arena
     })
-    let new_root = mono_x_block(dst, src, xctx, sb.root_block)
-    // Backfill local closure_ids after all closure expressions in the body have been cloned
+    let field_proj_map = DomainMap[i64, u32].with_capacity(4)
+    defer field_proj_map.destroy()
+    let new_root = mono_x_block_in(dst, src, xctx, field_proj_map, sb.root_block)
+    // Backfill local closure_ids and field_proj_ids after all expressions in the body have been cloned
     let mut cli: i64 = 0
     while cli < hir_i64(sb.local_len) {
         let olid = sb.local_start + hir_u32(cli)
         let oloc = src.locals.index_get(hir_i64(olid))
-        if oloc.closure_id != HIR_NONE {
-            if let Some(mapped_cl) = xctx.closure_map.get(hir_i64(oloc.closure_id)) {
-                let nlid = mono_x_local(xctx, olid)
-                if nlid != HIR_NONE {
-                    let mut nl = dst.locals.index_get(hir_i64(nlid))
+        let nlid = mono_x_local(xctx, olid)
+        if nlid != HIR_NONE {
+            let mut nl = dst.locals.index_get(hir_i64(nlid))
+            let mut changed = false
+            if oloc.closure_id != HIR_NONE {
+                if let Some(mapped_cl) = xctx.closure_map.get(hir_i64(oloc.closure_id)) {
                     nl.closure_id = mapped_cl
-                    let mut ls_ref = dst.locals
-                    ls_ref.index_set(hir_i64(nlid), nl)
+                    if oloc.type_id != HIR_NONE && src.pool.type_row(oloc.type_id).kind == HIR_TY_CLOSURE &&
+                       hir_i64(mapped_cl) < dst.closures.len() {
+                        let cl_ty = dst.closures.index_get(hir_i64(mapped_cl)).closure_type_id
+                        if cl_ty != HIR_NONE {
+                            nl.type_id = cl_ty
+                            nl.is_unique = dst.pool.is_unique(cl_ty)
+                        }
+                    }
+                    changed = true
                 }
+            }
+            if oloc.field_proj_id != HIR_NONE {
+                let mapped_fp = mono_x_field_proj(dst, src, xctx, field_proj_map, oloc.field_proj_id)
+                if mapped_fp != HIR_NONE {
+                    nl.field_proj_id = mapped_fp
+                    changed = true
+                }
+            }
+            if changed {
+                let mut ls_ref = dst.locals
+                ls_ref.index_set(hir_i64(nlid), nl)
             }
         }
         cli += 1
@@ -1471,7 +1600,7 @@ pub fn mono_import_src_func_body(dst: TypedHir, src: TypedHir, src_fid: DefId, d
         let oc = src.contracts.index_get(ci)
         if (oc.kind == HIR_CONTRACT_REQUIRES || oc.kind == HIR_CONTRACT_ENSURES || oc.kind == HIR_CONTRACT_TRUSTED_PREMISE) && oc.owner_id == src_fid {
             let new_res = if oc.result_local != HIR_NONE { mono_x_local(xctx, oc.result_local) } else { HIR_NONE }
-            let new_expr = mono_x_expr(dst, src, xctx, oc.expr_id)
+            let new_expr = mono_x_expr_in(dst, src, xctx, field_proj_map, oc.expr_id)
             dst.contracts.push(HirContract {
                 kind: oc.kind,
                 owner_id: dst_fid,
