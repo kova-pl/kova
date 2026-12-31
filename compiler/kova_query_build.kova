@@ -65,7 +65,7 @@ import stage1.rts.hir_capture.{rts_analyze_hir_with_body_hashes, RtsBodyHash}
 import stage1.rts.sidecars.{digest_to_hex, RtsNodeDigest, RtsSidecarV1}
 import stage1.rts.dep_graph.{rts_pir_body_digest}
 import stage1.rts.test_cas.{IoManifestDigestEntry, ShadowTestOutcome, TestCasStore, hash_toolchain_id, load_package_rts, load_shadow_counters, parse_shadow_test_outcomes, persist_package_rts}
-import driver_build.{build_prove_package, build_validate_translation}
+import driver_build.{build_load_obs_quarantine, build_prove_package, build_validate_translation}
 import stage1.verify.z3_runner.{z3_resolve_solver}
 import stage1.pir.pco_verified_facts.{pco_parse_verified_facts_json}
 import stage1.pir.pir_range_bce.{pir_proof_stats}
@@ -5378,6 +5378,25 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         }
     }
     let pco_key = if has_pco_facts { "\npco-live-v1" } else { "" }
+    let explicit_qstore = driver_option(plan, "--quarantine-store") ?? { "" }
+    let obs_check_mode = driver_option(plan, "--obs-check-mode") ?? { "" }
+    let emit_op_dict_path = driver_option(plan, "--emit-op-dict") ?? { "" }
+    if obs_check_mode != "" && obs_check_mode != "elide" && obs_check_mode != "checked" &&
+       obs_check_mode != "canary" && obs_check_mode != "shadow" {
+        return qbuild_err("invalid --obs-check-mode `" + obs_check_mode + "` (expected elide|checked|canary|shadow)")
+    }
+    let resolved_qstore = if explicit_qstore != "" {
+        qbuild_canonical_output_path(qbuild_session_path(plan, explicit_qstore))
+    } else if has_pco_facts {
+        let base_dir = if scan_dir_exists(input) { input } else { scan_path_dirname(input) }
+        let auto_dir = scan_path_join(base_dir, ".kova/verify/obs")
+        if scan_dir_exists(auto_dir) { auto_dir } else { "" }
+    } else { "" }
+    let obs_q_state = build_load_obs_quarantine(resolved_qstore, explicit_qstore != "")
+    let obs_q_key = if obs_q_state.active {
+        "\nobs-quarantine=" + obs_q_state.policy_digest + "\nobs-quarantine-gen=" + i64_text(builtin.lossy_to[i64](obs_q_state.generation))
+    } else { "" }
+    let obs_cm_key = if obs_check_mode != "" { "\nobs-check-mode=" + obs_check_mode } else { "" }
     let libraries_str = copy_string(buf_as_str(libraries_buf))
     let libc_mode = driver_option(plan, "--libc") ?? { "" }
 
@@ -5431,7 +5450,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         (if crt_mode != "" { "\ncrt=" + crt_mode } else { "" }) +
         (if allocator_mode != "" { "\nalloc=" + allocator_mode } else { "" }) +
         "\ncpu=" + resolved_cpu + (if cpu_profile == "" { "" } else { ":" + cpu_profile }) + "\nobs_mode=" + obs_mode + (if obs_mode == "off" { "\nobs_elision=2" } else if obs_mode == "train" { "\nkpgo-v1-r5=" + blake3_hex(pgo_profile) } else { "" }) + "\nsan_mode=" + sanitizer_str + "\nmerge_off=" + sess.no_merge_functions +
-        pgo_key + pco_key +
+        pgo_key + pco_key + obs_q_key + obs_cm_key +
         "\nprofile=" + sess.bench_profile_build +
         "\ncgus=" + sess.cgu_count +
         (if is_wasm_target { "\nwasm-chunks=" + chunks + "\nwasm-archive=" + archive + (if wasm_debug { "\nwasm-debug" } else { "" }) } else { "" })
@@ -5521,7 +5540,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             env_get("KOVA_REQUIRE_TYPE_OPENNESS") ?? "",
             query_cleanup_verify_enabled(),
             sess.share_generics,
-        )
+        ) + obs_q_key + obs_cm_key
     qdb_cfg.cache_salt = query_hash_fnv64(cache_target)
     if !str_eq(emit_analysis_path, "") || validate_tv {
         qdb_cfg.max_artifact_entries = 0
@@ -5818,8 +5837,17 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         }
     }
     if has_pco_facts {
+        if obs_q_state.active || obs_check_mode != "" {
+            db.set_obs_quarantine(obs_q_state.policy, obs_q_state.invalid, obs_check_mode)
+        }
         let mut consumed: i64 = 0
-        if let Some(solver) = z3_resolve_solver("") {
+        if obs_q_state.invalid {
+            let _ = stage1_stderr("PCO: invalid quarantine store (" + obs_q_state.error + "), retaining checks\n")
+            for pid in graph.user_pkg_ids {
+                if qbuild_is_sysroot_pkg(db, pid) { continue }
+                let _ = db.query_pkg_artifact(pid) catch err { return qbuild_err(err) }
+            }
+        } else if let Some(solver) = z3_resolve_solver("") {
             for pid in graph.user_pkg_ids {
                 if qbuild_is_sysroot_pkg(db, pid) { continue }
                 let count = build_prove_package(db, pid, solver) catch err { return qbuild_err(err) }
@@ -5828,8 +5856,16 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                     cfg.codegen_mode = cfg.codegen_mode + "\npco=" + snapshot.receipt
                 }
             }
+            if emit_op_dict_path != "" {
+                let dict_json = db.build_obs_operation_dictionary_json(graph.entry_pkg_id, "", 1) catch err { return qbuild_err(err) }
+                let dict_bytes = DomainBytes.from_str(dict_json) catch { return qbuild_err("cannot allocate operation dictionary") }
+                defer dict_bytes.drop()
+                qbuild_write_file_bytes(emit_op_dict_path, dict_bytes) catch err { return qbuild_err(err) }
+            }
         } else { let _ = stage1_stderr("PCO: solver unavailable, retaining checks\n") }
         if prove_stats { let _ = stage1_stderr(f"pco-stats: elided={consumed}\n") }
+    } else if obs_q_state.active {
+        obs_q_state.policy.destroy()
     }
     if plan.command == "check" && !driver_has_option(plan, "--syntax-only") {
         cc_report = run_comptime_checks(db, input, locked_dep_roots)

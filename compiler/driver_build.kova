@@ -7,17 +7,61 @@ import driver_stdio.{bmeta_quote}
 import host_project_build_link.{hpb_native_target_matches}
 import llvm_ir_lower.{LilLowerOptions}
 import llvm_ir_tv.{tv_resolve_effective_target, tv_validate_artifact}
+import stage1.storage.artifact.{ArtifactRoot}
 import stage1.storage.bytes.{DomainBytes}
 import std.fmt.{fmt_i64}
 import kova_hir_model
 import kova_hir_pool
 import kova_query_graph
 import stage1.verify.proof_api
+import stage1.verify.obs_quarantine.{QuarantinePolicy, quarantine_store_load}
 import stage1.storage.vec.{DomainVec}
+import std.crypto.{sha256_hex}
+
+pub struct ObsQuarantineBuildState {
+    pub active: bool,
+    pub invalid: bool,
+    pub generation: u64,
+    pub policy_digest: String,
+    pub error: String,
+    pub policy: QuarantinePolicy,
+}
+
+// Resolve one immutable quarantine generation before codegen keys or PCO
+// publication. An invalid or unreadable configured store fails closed so all
+// runtime checks are preserved.
+pub fn build_load_obs_quarantine(store_dir: String, explicit: bool) -> ObsQuarantineBuildState {
+    if store_dir == "" {
+        return ObsQuarantineBuildState {
+            active: false, invalid: false, generation: 0,
+            policy_digest: "", error: "", policy: QuarantinePolicy.empty(),
+        }
+    }
+    if !explicit {
+        if let Ok(fs) = ArtifactRoot.open(store_dir) {
+            fs.destroy()
+        } else {
+            return ObsQuarantineBuildState {
+                active: false, invalid: false, generation: 0,
+                policy_digest: "", error: "", policy: QuarantinePolicy.empty(),
+            }
+        }
+    }
+    let loaded = quarantine_store_load(store_dir) catch msg {
+        return ObsQuarantineBuildState {
+            active: true, invalid: true, generation: 0,
+            policy_digest: "invalid-" + sha256_hex(store_dir + ":" + msg),
+            error: msg, policy: QuarantinePolicy.invalid(msg),
+        }
+    }
+    return ObsQuarantineBuildState {
+        active: true, invalid: false, generation: loaded.generation,
+        policy_digest: loaded.policy_digest, error: "", policy: loaded,
+    }
+}
 
 pub fn build_prove_package(db: QueryDb, pid: u32, solver: String) -> Result[i64, String] {
     let count = db.publish_verified_proof_bundle(pid, solver)
-    if count == 0 { return Ok(0) }
     let _ = db.query_pkg_artifact(pid)?
     return Ok(count)
 }
