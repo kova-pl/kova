@@ -8,14 +8,14 @@ import stage1.kova_hir_proof_index.{ModuleProofIndex, ProofTarget, build_module_
 import stage1.kova_syntax_arena.{SyntaxTokenStream}
 import stage1.storage.map.{DomainSet, DomainMap}
 import stage1.storage.vec.{DomainVec}
-import stage1.pir.cbpir_emit.{pco_site, pco_slot, PCO_VIEW}
+import stage1.pir.cbpir_emit.{pco_indexed_site, pco_slot, PCO_VIEW}
 import stage1.pir.pco_plan.{PcoContext, PcoEvidence, pco_accept}
 import stage1.verify.proof_api
 import stage1.verify.proof_service.{ProofRequest, evaluate_proof_request, proof_environment}
 import stage1.verify.entry_authority.{EntryPlan, entry_plan}
 import stage1.verify.proof_store.{operation_quarantined}
 import stage1.verify.proof_registry.{context_key}
-import stage1.verify.proof_session.{ProofSession, proof_key, verify_function, PROOF_ENCODING_VERSION}
+import stage1.verify.proof_session.{ProofSession, proof_key, verify_function, pco_operation_site, PROOF_ENCODING_VERSION}
 import stage1.verify.semantic_hir.{component_plans}
 import stage1.verify.hir_to_smt.{validated_pco_origin, coverage_eligible, reduce_coverage}
 import std.collections.{Vec}
@@ -106,7 +106,9 @@ pub fn prepare_snapshot(hir: TypedHir, snapshot: ProofSnapshot, contracts: bool,
         let item = row.diagnostic.evidence
         let op = item.fact.site_key.operation_kind
         let stmt = op == "update.add" || op == "update.sub" || op == "update.mul"
-        let expected = pco_site(hir, row.context, item.function_id, item.hir_site_id, stmt) ?? { return false }
+        let site = item.fact.site_key
+        let expected = pco_indexed_site(hir, site.function_key, item.function_id, item.hir_site_id, stmt,
+            site.operation_id, site.control_flow_context) ?? { return false }
         let mut table = VerifiedFactTable.new()
         let fact = item.fact
         if !table.insert(move fact) || !pco_accept(table, item, expected, row.context) { return false }
@@ -134,8 +136,6 @@ pub fn admit_operations(hir: TypedHir, contracts: DomainVec[HirContract], env: C
     let candidates = DomainMap[i64, EntryPlan].new()
     defer candidates.drop()
     defer wanted.drop()
-    let probe = PcoContext { source_digest: "", dependency_digest: "", target: session.target,
-        config: session.policy, pointer_bytes: env.target.pointer_bytes }
     for row in index.functions {
         let fid = row.fn_id
         let f = hir.funcs.index_get(hir_i64(fid))
@@ -145,8 +145,10 @@ pub fn admit_operations(hir: TypedHir, contracts: DomainVec[HirContract], env: C
         let body = hir.bodies.index_get(hir_i64(f.body_id))
         if body.has_defer || body.has_errdefer || body.may_suspend { continue }
         let before = snapshot.candidates
+        let probe = proof_key(session, row.instance.package_id, row.instance.concrete_fn_id,
+            row.instance.concrete_symbol, "", "", "", "", "")
         for eid in row.expressions {
-            if pco_site(hir, probe, fid, eid, false).is_some() { snapshot.candidates += 1 }
+            if pco_indexed_site(hir, probe, fid, eid, false, "", "").is_some() { snapshot.candidates += 1 }
         }
         if snapshot.candidates == before { continue }
         let entry = entry_plan(hir, contracts, index, fid, session, env.guarded) ?? { continue }
@@ -212,7 +214,7 @@ pub fn admit_operations(hir: TypedHir, contracts: DomainVec[HirContract], env: C
             for goal in bundle.goals {
                 let origin = validated_pco_origin(bundle, goal) ?? { continue }
                 if origin.owner_fn_id != fid || origin.expr_id == HIR_NONE { continue }
-                let site = pco_site(hir, context, fid, origin.expr_id, false) ?? { continue }
+                let site = pco_operation_site(hir, f, key, goal) ?? { continue }
                 if site.operation_kind != origin.operation_kind ||
                    (context.pointer_bytes != 8 && site.fact_kind == Some(FactKind.NoOverflow)) { continue }
                 let empty = Vec[String].new()

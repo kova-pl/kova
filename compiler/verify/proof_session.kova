@@ -7,8 +7,9 @@ import stage1.storage.artifact.{ArtifactRoot}
 import std.process.{env_get}
 import stage1.verify.proof_store.{cache_enabled, valid_digest}
 import stage1.verify_cache.{read_proved, publish_proved}
-import stage1.kova_hir_model.{TypedHir, HirFunc, HirContract, HIR_CONTRACT_INVARIANT, HIR_CONTRACT_LOOP_INVARIANT, HIR_EFLAG_SUBSLICE, HIR_EXPR_BINARY, HIR_EXPR_INDEX, HIR_EXPR_UNARY}
-import stage1.kova_hir_pool.{hir_fmt_u32, hir_i64, hir_u32, HIR_NONE}
+import stage1.kova_hir_model.{TypedHir, HirFunc, HirContract, HIR_CONTRACT_INVARIANT, HIR_CONTRACT_LOOP_INVARIANT}
+import stage1.kova_hir_pool.{hir_i64, hir_u32, HIR_NONE}
+import stage1.pir.cbpir_emit.{pco_indexed_site}
 import stage1.kova_syntax_arena.{AstSpan, SyntaxTokenStream}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
@@ -31,30 +32,10 @@ import std.crypto.{blake3_hex, hmac_sha256_hex, constant_time_eq, random_hex}
 import std.text.{byte_slice, find_byte_offset, parse_i64}
 
 // Bump whenever SMT encoding semantics change so stale cached proofs are invalidated.
-pub const PROOF_ENCODING_VERSION: String = "smt.v3-fv053"
+pub const PROOF_ENCODING_VERSION: String = "smt.v4-fv053"
 
 fn fn_cache_key(key: FunctionKey) -> String {
     return "fn:" + PROOF_ENCODING_VERSION + ":" + key.format()
-}
-
-fn canonical_pco_op(goal_name: String) -> String {
-    if goal_name == "overflow_add" { return "add" }
-    if goal_name == "overflow_sub" { return "sub" }
-    if goal_name == "overflow_mul" { return "mul" }
-    if goal_name == "overflow_neg" { return "neg" }
-    if goal_name == "div_by_zero" { return "div" }
-    if goal_name == "rem_by_zero" { return "rem" }
-    if goal_name == "index_bounds" || goal_name == "index_bounds_store" { return "index" }
-    return ""
-}
-
-fn op_token_matches(goal_name: String, tok: i64) -> bool {
-    if goal_name == "overflow_add" { return tok == 43 }
-    if goal_name == "overflow_sub" || goal_name == "overflow_neg" { return tok == 45 }
-    if goal_name == "overflow_mul" { return tok == 42 }
-    if goal_name == "div_by_zero" { return tok == 47 }
-    if goal_name == "rem_by_zero" { return tok == 37 }
-    return false
 }
 
 fn session_ptr_bits(hir: TypedHir, session: ProofSession) -> i64 {
@@ -394,99 +375,17 @@ fn solve_vc(session: ProofSession, vc_context: FunctionKey, goal: VerifyVcGoal,
     return (result, false)
 }
 
-pub fn pco_function_key(pkg: String, link: String, fid: u32,
-                        source_digest: String, dependency_digest: String,
-                        target_id: String, target_config: String) -> FunctionKey {
-    return FunctionKey.new(ProofInputV1 {
-        package_identity: pkg,
-        function_id: fmt_i64(builtin.to[i64](fid)),
-        function_name: link,
-        concrete_type_args: Vec[String].new(),
-        body_digest: source_digest,
-        contract_digest: source_digest,
-        measure_digest: source_digest,
-        dependency_digest: dependency_digest,
-        frame_digest: source_digest,
-        target_id: target_id,
-        target_config: target_config,
-    })
-}
-
-// An operation is identified within its module/function using canonical HIR
-// expression ID, operator name, operand HIR IDs, canonical type keys, and body
-// control-flow context matching `stage1.pir.cbpir_emit.pco_site` bit-for-bit.
-// Spans only join a goal to its producer. Ambiguous or synthetic operations
-// carry no rewrite authority.
-fn operation_site_for_context(hir: TypedHir, f: HirFunc, key: FunctionKey, ctx_digest: String,
-                              goal: VerifyVcGoal, ptr_bits: i64) -> Option[SiteKey] {
-    let kind = if goal.pco_fact_kind == "proved_no_overflow" { FactKind.NoOverflow }
-        else if goal.pco_fact_kind == "proved_in_bounds" { FactKind.InBounds }
-        else if goal.pco_fact_kind == "proved_nonzero_div" { FactKind.NonZeroDiv }
-        else { return None }
-    let op_name = canonical_pco_op(goal.goal_name)
-    if op_name == "" { return None }
-    let mut position: i64 = -1
-    let mut selected: Option[SiteKey] = None
-    for e in hir.exprs {
-        position += 1
-        if e.span.file_id != f.span.file_id || e.span.tok_start < f.span.tok_start ||
-            e.span.tok_end > f.span.tok_end { continue }
-        if e.span.file_id != goal.span.file_id || e.span.tok_start != goal.span.tok_start ||
-            e.span.tok_end != goal.span.tok_end { continue }
-        let mut tid = e.type_id
-        let mut base_tid = e.type_id
-        let mut lhs: u32 = HIR_NONE
-        let mut rhs: u32 = HIR_NONE
-        if e.kind == HIR_EXPR_INDEX && (e.flags & HIR_EFLAG_SUBSLICE) == 0 &&
-            kind == FactKind.InBounds && hir_i64(e.data0) < hir.exprs.len() &&
-            hir_i64(e.data1) < hir.exprs.len() {
-            lhs = e.data0
-            rhs = e.data1
-            base_tid = hir.exprs.index_get(hir_i64(lhs)).type_id
-            tid = hir.exprs.index_get(hir_i64(rhs)).type_id
-        } else if e.kind == HIR_EXPR_BINARY && kind != FactKind.InBounds &&
-            op_token_matches(goal.goal_name, hir_i64(e.data0)) &&
-            hir_i64(e.data1) < hir.exprs.len() {
-            lhs = e.data1
-            rhs = e.data2
-            base_tid = hir.exprs.index_get(hir_i64(lhs)).type_id
-        } else if e.kind == HIR_EXPR_UNARY && goal.goal_name == "overflow_neg" &&
-            op_token_matches(goal.goal_name, hir_i64(e.data0)) &&
-            hir_i64(e.data1) < hir.exprs.len() {
-            lhs = e.data1
-            rhs = HIR_NONE
-            base_tid = hir.exprs.index_get(hir_i64(lhs)).type_id
-        } else { continue }
-        if selected.is_some() { return None }
-        let ty = smt_type_from_hir_bits(hir, tid, ptr_bits)
-        let eid = hir_u32(position)
-        let op_id = "expr:" + hir_fmt_u32(eid)
-        let operands = hir_fmt_u32(lhs) + "/" + hir_fmt_u32(rhs)
-        let type_id = hir.pool.canonical_type_key(base_tid) + "/" + hir.pool.canonical_type_key(tid)
-        let cf_ctx = "body:" + hir_fmt_u32(f.body_id) + "/" + ctx_digest
-        selected = Some(SiteKey { function_key: key, operation_id: op_id,
-            operation_kind: op_name, fact_kind: Some(kind), operand_identity: operands,
-            type_identity: type_id, bit_width: ty.bits, signedness: ty.signed,
-            control_flow_context: cf_ctx })
-    }
-    return selected
-}
-
-fn operation_site(hir: TypedHir, f: HirFunc, key: FunctionKey, goal: VerifyVcGoal, ptr_bits: i64) -> Option[SiteKey] {
-    return operation_site_for_context(hir, f, key, key.format(), goal, ptr_bits)
-}
-
-// Produces a `SiteKey` bit-for-bit identical to `stage1.pir.cbpir_emit.pco_site`.
-pub fn pco_operation_site(hir: TypedHir, f: HirFunc, goal: VerifyVcGoal,
-                          source_digest: String, dependency_digest: String,
-                          target_id: String, target_config: String,
-                          ptr_bits: i64) -> Option[SiteKey] {
-    if f.is_imported || f.is_generic || f.body_id == HIR_NONE || f.link_sym == HIR_NONE { return None }
-    let link = hir.pool.sym_text(f.link_sym)
-    if link == "" { return None }
-    let fn_key = pco_function_key(hir.module.pkg_name, link, f.def_id,
-        source_digest, dependency_digest, target_id, target_config)
-    return operation_site_for_context(hir, f, fn_key, source_digest, goal, ptr_bits)
+// The solver and the lowering view use the same typed site. Source spans
+// remain diagnostic, and dependent or inlined goals cannot authorize this body.
+pub fn pco_operation_site(hir: TypedHir, f: HirFunc, key: FunctionKey, goal: VerifyVcGoal) -> Option[SiteKey] {
+    let origin = goal.origin ?? { return None }
+    if origin.owner_fn_id != f.def_id || origin.instance_id == "" || origin.operation_id == "" ||
+       origin.path_digest == "" || origin.site_ordinal != 0 { return None }
+    let stmt = origin.stmt_id != HIR_NONE
+    let id = if stmt { origin.stmt_id } else { origin.expr_id }
+    let site = pco_indexed_site(hir, key, f.def_id, id, stmt, origin.operation_id, origin.path_digest) ?? { return None }
+    if site.operation_kind != origin.operation_kind { return None }
+    return Some(site)
 }
 
 pub struct FunctionProof {
@@ -526,20 +425,8 @@ impl FunctionProof {
     }
 }
 
-fn canonical_evidence_site(hir: TypedHir, f: HirFunc, key: FunctionKey,
-                           session: ProofSession, goal: VerifyVcGoal,
-                           ptr_bits: i64) -> Option[SiteKey] {
-    if let Some(site) = pco_operation_site(
-        hir, f, goal, key.format(), key.dependency_digest(),
-        session.target, session.policy, ptr_bits,
-    ) {
-        return Some(site)
-    }
-    return operation_site(hir, f, key, goal, ptr_bits)
-}
-
-fn evidence_site(hir: TypedHir, f: HirFunc, key: FunctionKey, session: ProofSession, goal: VerifyVcGoal, ptr_bits: i64) -> SiteKey {
-    if let Some(site) = canonical_evidence_site(hir, f, key, session, goal, ptr_bits) { return site }
+fn evidence_site(hir: TypedHir, f: HirFunc, key: FunctionKey, goal: VerifyVcGoal) -> SiteKey {
+    if let Some(site) = pco_operation_site(hir, f, key, goal) { return site }
     return SiteKey { function_key: key, operation_id: blake3_hex(goal.semantic_smt),
         operation_kind: goal.kind, fact_kind: None, operand_identity: "", type_identity: "",
         bit_width: 0, signedness: false, control_flow_context: goal.proof_mode }
@@ -650,7 +537,7 @@ pub fn body_descriptor(goal: VerifyVcGoal) -> String {
 }
 
 fn record_verified(session: ProofSession, mut proof: FunctionProof, hir: TypedHir, f: HirFunc, goal: VerifyVcGoal) {
-    let site = evidence_site(hir, f, proof.key, session, goal, session_ptr_bits(hir, session))
+    let site = evidence_site(hir, f, proof.key, goal)
     let empty = Vec[String].new()
     proof.outcomes.push(ProofOutcomeV1 {
         vc_key: VcKey.new(site, goal.kind, goal.semantic_smt, empty, empty, PROOF_ENCODING_VERSION, session.policy),
@@ -737,8 +624,7 @@ pub fn verify_vc_pooled(pool: Z3Pool, session: ProofSession, vc_context: Functio
             if premise { Verdict.Proved } else { Verdict.Counterexample }
         } else if result.status == VERIFY_STATUS_TIMEOUT { Verdict.Timeout }
         else if result.status == VERIFY_STATUS_UNKNOWN { Verdict.Unknown } else { Verdict.Error }
-    let ptr_bits = session_ptr_bits(hir, session)
-    let site = evidence_site(hir, f, proof.key, session, goal, ptr_bits)
+    let site = evidence_site(hir, f, proof.key, goal)
     let empty = Vec[String].new()
     let outcome = ProofOutcomeV1 {
         vc_key: VcKey.new(site, goal.kind, goal.semantic_smt, empty, empty, PROOF_ENCODING_VERSION, session.policy),
@@ -769,8 +655,7 @@ pub fn verify_vc(session: ProofSession, vc_context: FunctionKey, mut proof: Func
             if premise { Verdict.Proved } else { Verdict.Counterexample }
         } else if result.status == VERIFY_STATUS_TIMEOUT { Verdict.Timeout }
         else if result.status == VERIFY_STATUS_UNKNOWN { Verdict.Unknown } else { Verdict.Error }
-    let ptr_bits = session_ptr_bits(hir, session)
-    let site = evidence_site(hir, f, proof.key, session, goal, ptr_bits)
+    let site = evidence_site(hir, f, proof.key, goal)
     let empty = Vec[String].new()
     let outcome = ProofOutcomeV1 {
         vc_key: VcKey.new(site, goal.kind, goal.semantic_smt, empty, empty, PROOF_ENCODING_VERSION, session.policy),
@@ -791,7 +676,7 @@ pub fn publish_facts(mut table: VerifiedFactTable, proof: FunctionProof, session
     if !proof.fresh || !proof.complete() { return None }
     let goal = proof.bundle.goals.index_get(index)
     let outcome = proof.outcomes.index_get(index)
-    let site = canonical_evidence_site(hir, f, proof.key, session, goal, session_ptr_bits(hir, session)) ?? { return None }
+    let site = pco_operation_site(hir, f, proof.key, goal) ?? { return None }
     let descriptor = VcDescriptorV1.new(goal.goal_name, site, goal.kind, goal.semantic_smt,
         Vec[String].new(), Vec[String].new(), PROOF_ENCODING_VERSION, session.policy, session.timeout_ms)
     let fact = VerifiedFactV1.from_vc(descriptor, true) ?? { return None }

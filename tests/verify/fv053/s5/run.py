@@ -21,6 +21,7 @@ pub fn caller() -> i64 { return inc(5) }
 fn main() {}
 """
 LIVE = "--use-verified-facts=live"
+REORDERED = SAMPLE.replace("package sample\n", "package sample\nfn unrelated() -> i64 { return 42 }\n", 1)
 
 
 class Project:
@@ -98,6 +99,13 @@ def invalidation(project, identity, live, target):
     assert original == live
 
 
+def allocation_order(project, live):
+    project.src.write_text(REORDERED)
+    shifted, _, _ = project.build("--opt=0", elided=2, counts=(0, 4, 0))
+    assert shifted == live
+    project.src.write_text(SAMPLE)
+
+
 def no_authority(project):
     # Opt level zero preserves the overflow intrinsic even for x - x.
     _, ir, log = project.build("--opt=0", LIVE, elided=0, Z3_BIN=str(project.root / "absent"))
@@ -171,11 +179,13 @@ def conflict(project, identity, live):
     assert decision["classification"] == "same_build_contradiction"
     assert decision["quarantine_triggered"]
     project.build("--opt=0", LIVE, elided=1, KEEL_NO_CACHE="1")
-    for args in ([], [LIVE]):
-        sites, ir, _ = project.build("--opt=0", *args, elided=1)
-        assert sites == live - {identity}
-        assert ir.count("call { i64, i1 } @llvm.ssub.with.overflow") == 1
-        assert "sub nsw i64" in ir
+    for source in (SAMPLE, REORDERED):
+        project.src.write_text(source)
+        for args in ([], [LIVE]):
+            sites, ir, _ = project.build("--opt=0", *args, elided=1)
+            assert sites == live - {identity}
+            assert ir.count("call { i64, i1 } @llvm.ssub.with.overflow") == 1
+            assert "sub nsw i64" in ir
 
 
 def entry(project):
@@ -204,6 +214,7 @@ if __name__ == "__main__":
         project = Project(Path(tmp))
         identity, live, target = reuse(project)
         invalidation(project, identity, live, target)
+        allocation_order(project, live)
         no_authority(project)
         fabricated_snapshot(project)
         conflict(project, identity, live)
