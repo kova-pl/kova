@@ -43,6 +43,7 @@ void __wrap_keel_rt_domain_shutdown(void) {}
 keel_context_frame_t *keel_current_frame(void) { static keel_context_frame_t frame; return &frame; }
 keel_task_ctx_t *keel_sl_current_ctx(void) { return NULL; }
 keel_task_cold_t *keel_task_ctx_cold(keel_task_ctx_t *ctx) { (void)ctx; abort(); }
+void keel_task_ctx_record_frame_cleanup(keel_task_ctx_t *ctx, keel_cleanup_node_t *prev) { (void)ctx; (void)prev; abort(); }
 keel_scope_stacks_t *keel_task_ctx_scopes(keel_task_ctx_t *ctx) { (void)ctx; abort(); }
 keel_exec_rec_t *keel_carrier_bound(void) { return NULL; }
 keel_cleanup_node_t **keel_carrier_cleanup_slot(keel_exec_rec_t *rec) { (void)rec; abort(); }

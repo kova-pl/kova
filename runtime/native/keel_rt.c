@@ -262,7 +262,7 @@ static const keel_isolation_state_t* current_isolation_state_ro(void) {
 }
 
 static keel_isolation_state_t* current_isolation_state(void) {
-#if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
+#if !defined(KEEL_WASM_MINIMAL)
     keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
     if (sl_ctx) return keel_task_ctx_isolation(sl_ctx);
 #endif
