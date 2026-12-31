@@ -313,135 +313,74 @@ fn z3_first_verdict_token(stdout_s: String) -> String {
     return ""
 }
 
-fn z3_parse_hex_u64(hex: String) -> Option[u64] {
-    let n = byte_len(hex)
-    if n == 0 { return None }
-    let mut acc: u64 = 0
-    let mut i: i64 = 0
-    while i < n {
-        let c = byte_at(hex, i)
-        let mut d: i64 = -1
-        if c >= 48 && c <= 57 { d = c - 48 }
-        else if c >= 97 && c <= 102 { d = 10 + (c - 97) }
-        else if c >= 65 && c <= 70 { d = 10 + (c - 65) }
-        else { return None }
-        acc = (acc << 4) | builtin.lossy_to[u64](d)
-        i += 1
-    }
-    return Some(acc)
+fn width_mask(bits: i64) -> u128 {
+    let high = (1 as u128) << (bits - 1)
+    return high | (high - 1)
 }
 
-fn z3_parse_bin_u64(bin: String) -> Option[u64] {
-    let n = byte_len(bin)
-    if n == 0 { return None }
-    let mut acc: u64 = 0
-    let mut i: i64 = 0
-    while i < n {
-        let c = byte_at(bin, i)
-        if c == 48 { acc = acc << 1 }
-        else if c == 49 { acc = (acc << 1) | 1 }
-        else { return None }
-        i += 1
-    }
-    return Some(acc)
-}
-
-fn z3_parse_dec_u64(dec: String) -> Option[u64] {
-    let n = byte_len(dec)
-    if n == 0 { return None }
-    let max_u64: u64 = 18446744073709551615
-    let mut acc: u64 = 0
-    let mut i: i64 = 0
-    while i < n {
-        let c = byte_at(dec, i)
-        if c < 48 || c > 57 { return None }
-        let ud: u64 = builtin.lossy_to[u64](c - 48)
-        if acc > (max_u64 - ud) / 10 { return None }
-        acc = acc * 10 + ud
-        i += 1
-    }
-    return Some(acc)
-}
-
-fn z3_parse_bv_indexed_u64(t: String) -> Option[u64] {
+fn parse_literal(t: String, bits: i64) -> Option[u128] {
+    if bits < 1 || bits > 128 { return None }
     let n = byte_len(t)
-    if n < 9 || !starts_with(t, "(_ bv") || byte_at(t, n - 1) != 41 {
-        return None
+    let mut start: i64 = 2
+    let mut end = n
+    let mut radix: u128 = 16
+    if starts_with(t, "#x") {
+        if (n - 2) * 4 != bits { return None }
+    } else if starts_with(t, "#b") {
+        if n - 2 != bits { return None }
+        radix = 2
+    } else if starts_with(t, "(_ bv") {
+        let suffix = " " + fmt_i64(bits) + ")"
+        if !ends_with(t, suffix) { return None }
+        start = 5
+        end -= byte_len(suffix)
+        if end <= start || (end > start + 1 && byte_at(t, start) == 48) { return None }
+        radix = 10
+    } else { return None }
+    let limit = width_mask(bits)
+    let mut value: u128 = 0
+    for i in start..end {
+        let c = byte_at(t, i)
+        let mut digit: i64 = 0
+        if c >= 48 && c <= 57 { digit = c - 48 }
+        else if c >= 97 && c <= 102 { digit = c - 87 }
+        else if c >= 65 && c <= 70 { digit = c - 55 }
+        else { return None }
+        let d = digit as u128
+        if d >= radix || d > limit || value > (limit - d) / radix { return None }
+        value = value * radix + d
     }
-    let mut i: i64 = 5
-    let val_start = i
-    while i < n - 1 && byte_at(t, i) >= 48 && byte_at(t, i) <= 57 {
-        i += 1
+    return Some(value)
+}
+
+fn decimal(number: u128) -> String {
+    let mut value = number
+    let mut text = ""
+    while value >= 10 {
+        text = fmt_u64(builtin.truncate[u64](value % 10)) + text
+        value = value / 10
     }
-    if i == val_start { return None }
-    let val_str = byte_slice(t, val_start, i)
-    if i >= n - 1 || !z3_is_ws(byte_at(t, i)) { return None }
-    while i < n - 1 && z3_is_ws(byte_at(t, i)) {
-        i += 1
+    return fmt_u64(builtin.truncate[u64](value)) + text
+}
+
+fn magnitude(value: u128, bits: i64, signed: bool) -> u128 {
+    if signed && value >= (1 as u128) << (bits - 1) {
+        return (width_mask(bits) - value) + 1
     }
-    let w_start = i
-    while i < n - 1 && byte_at(t, i) >= 48 && byte_at(t, i) <= 57 {
-        i += 1
-    }
-    if i == w_start { return None }
-    while i < n - 1 && z3_is_ws(byte_at(t, i)) {
-        i += 1
-    }
-    if i != n - 1 { return None }
-    return z3_parse_dec_u64(val_str)
+    return value
+}
+
+fn decoded_literal(value: u128, bits: i64, signed: bool) -> String {
+    let sign = if signed && value >= (1 as u128) << (bits - 1) { "-" } else { "" }
+    let mag = magnitude(value, bits, signed)
+    return sign + decimal(mag)
 }
 
 pub fn z3_decode_bv_value(raw_val: String, bits: i64, signed: bool, is_bool: bool) -> String {
     let t = trim(raw_val)
-    if is_bool {
-        if t == "true" || t == "false" { return t }
-        return t
-    }
-    let mut uval: u64 = 0
-    let mut parsed = false
-    if starts_with(t, "#x") {
-        if let Some(v) = z3_parse_hex_u64(byte_slice(t, 2, byte_len(t))) {
-            uval = v
-            parsed = true
-        }
-    } else if starts_with(t, "#b") {
-        if let Some(v) = z3_parse_bin_u64(byte_slice(t, 2, byte_len(t))) {
-            uval = v
-            parsed = true
-        }
-    } else if starts_with(t, "(_ bv") {
-        if let Some(v) = z3_parse_bv_indexed_u64(t) {
-            uval = v
-            parsed = true
-        }
-    }
-    if !parsed { return t }
-    if !signed {
-        if bits == 8 { return fmt_u64(uval & 255) }
-        if bits == 16 { return fmt_u64(uval & 65535) }
-        if bits == 32 { return fmt_u64(uval & 4294967295) }
-        return fmt_u64(uval)
-    }
-    if bits == 8 {
-        if uval >= 128 {
-            return "-" + fmt_u64(256 - (uval & 255))
-        }
-        return fmt_u64(uval & 255)
-    }
-    if bits == 16 {
-        if uval >= 32768 {
-            return "-" + fmt_u64(65536 - (uval & 65535))
-        }
-        return fmt_u64(uval & 65535)
-    }
-    if bits == 32 {
-        if uval >= 2147483648 {
-            return "-" + fmt_u64(4294967296 - (uval & 4294967295))
-        }
-        return fmt_u64(uval & 4294967295)
-    }
-    let sval: i64 = builtin.bitcast[i64](uval)
-    return fmt_i64(sval)
+    if is_bool { return t }
+    let Some(value) = parse_literal(t, bits) else { return t }
+    return decoded_literal(value, bits, signed)
 }
 
 fn z3_is_ws(c: i64) -> bool {
@@ -733,37 +672,27 @@ pub fn z3_run_with_budgets(solver: String, smt2: String, need_model: bool,
 
 // A model query is a separate one-shot solve. Never copy solver text into a
 // replay assertion until its literal and exact width have been validated.
-fn model_literal(raw: String, p: SmtParamInfo) -> Option[u64] {
+fn model_literal(raw: String, p: SmtParamInfo) -> Option[u128] {
     if p.is_bool {
         if raw == "true" { return Some(1) }
         if raw == "false" { return Some(0) }
         return None
     }
-    if p.bits < 1 || p.bits > 64 { return None }
-    let n = byte_len(raw)
-    if starts_with(raw, "#x") && (n - 2) * 4 == p.bits {
-        return z3_parse_hex_u64(byte_slice(raw, 2, n))
-    }
-    if starts_with(raw, "#b") && n - 2 == p.bits {
-        return z3_parse_bin_u64(byte_slice(raw, 2, n))
-    }
-    if let Some(v) = z3_parse_bv_indexed_u64(raw) {
-        if raw == "(_ bv" + fmt_u64(v) + " " + fmt_i64(p.bits) + ")" &&
-            (p.bits == 64 || v < (1 as u64) << p.bits) { return Some(v) }
-    }
-    return None
+    return parse_literal(raw, p.bits)
 }
 
 struct ModelScore {
-    trace: u64 = 0,
+    trace: u128 = 0,
+    carry: i64 = 0,
     sum: u128 = 0,
     nonzero: i64 = 0,
-    tuple: DomainVec[u64],
+    tuple: DomainVec[u128],
     fixed: String = "",
 }
 
 fn improves(candidate: ModelScore, original: ModelScore) -> bool {
     if candidate.trace != original.trace { return candidate.trace < original.trace }
+    if candidate.carry != original.carry { return candidate.carry < original.carry }
     if candidate.sum != original.sum { return candidate.sum < original.sum }
     if candidate.nonzero != original.nonzero { return candidate.nonzero < original.nonzero }
     for i in 0..original.tuple.len() {
@@ -783,11 +712,20 @@ fn read_model(solver: String, query: String, params: DomainVec[SmtParamInfo], de
     if z3_first_verdict_token(output) != "sat" { return "unavailable" }
     let mut pos: i64 = 0
     if !consume(output, mut pos, "sat") || !consume(output, mut pos, "(") { return "malformed" }
+    let mut partial = false
     for p in params {
         if deadline.remaining_ms() == 0 { return "timeout" }
         let raw = next_value(output, mut pos, p.smt_name) ?? { return "malformed" }
-        let value = model_literal(raw, p) ?? { return "malformed" }
-        let decoded = z3_decode_bv_value(raw, p.bits, p.signed, p.is_bool)
+        if raw == "" { return "malformed" }
+        let Some(value) = model_literal(raw, p) else {
+            if !p.is_bool && (p.bits < 1 || p.bits > 128 ||
+                (starts_with(raw, "(") && !starts_with(raw, "(_ bv"))) {
+                partial = true
+                continue
+            }
+            return "malformed"
+        }
+        let decoded = if p.is_bool { raw } else { decoded_literal(value, p.bits, p.signed) }
         bindings.push(CounterexampleBinding { name: p.kova_name, kova_type: p.kova_type,
             value: decoded, kind: p.kind, file: p.file, line: p.line, col: p.col })
         if p.kind == "result" { continue }
@@ -795,14 +733,17 @@ fn read_model(solver: String, query: String, params: DomainVec[SmtParamInfo], de
         if p.kind == "trace" { score.trace = value; continue }
         score.tuple.push(value)
         if value != 0 { score.nonzero += 1 }
-        let wide = value as u128
-        if p.signed && starts_with(decoded, "-") {
-            score.sum += ((1 as u128) << p.bits) - wide
-        } else { score.sum += wide }
+        let mag = if p.is_bool { value } else { magnitude(value, p.bits, p.signed) }
+        let space = width_mask(128) - score.sum
+        if mag > space {
+            score.carry += 1
+            score.sum = mag - space - 1
+        } else { score.sum += mag }
     }
     if !consume(output, mut pos, ")") { return "malformed" }
     skip_space(output, mut pos)
     if pos != byte_len(output) { return "malformed" }
+    if partial { return "partial" }
     return "available"
 }
 
@@ -821,12 +762,12 @@ fn objectives(params: DomainVec[SmtParamInfo], numeric: bool) -> String {
         let zero = "(_ bv0 " + fmt_i64(bits) + ")"
         let encoded = if p.is_bool { "(ite " + sym + " #b1 #b0)" } else { sym }
         let mag = if p.signed { "(ite (bvslt " + sym + " " + zero + ") (bvneg " + sym + ") " + sym + ")" } else { encoded }
-        sum = sum + " ((_ zero_extend " + fmt_i64(128 - bits) + ") " + mag + ")"
+        sum = sum + " ((_ zero_extend " + fmt_i64(192 - bits) + ") " + mag + ")"
         nonzero = nonzero + " (ite (= " + encoded + " " + zero + ") (_ bv0 64) (_ bv1 64))"
         tuple = tuple + "(minimize " + encoded + ")\n"
     }
     if sum == "" { return trace }
-    return trace + "(minimize (bvadd (_ bv0 128)" + sum + "))\n(minimize (bvadd (_ bv0 64)" + nonzero + "))\n" + tuple
+    return trace + "(minimize (bvadd (_ bv0 192)" + sum + "))\n(minimize (bvadd (_ bv0 64)" + nonzero + "))\n" + tuple
 }
 
 // Large aggregate objectives can exhaust Z3's resource limit. Try a
@@ -854,7 +795,7 @@ fn minimize_witness(solver: String, prefix: String, params: DomainVec[SmtParamIn
     if opts == "" { return }
     let candidate = DomainVec[CounterexampleBinding].new()
     defer candidate.drop()
-    let mut score = ModelScore { tuple: DomainVec[u64].new() }
+    let mut score = ModelScore { tuple: DomainVec[u128].new() }
     defer score.tuple.drop()
     evidence.shrink_queries = 1
     let mut state = read_model(solver, prefix + opts + "(check-sat)\n", params, shrink, candidate, mut score)
@@ -906,7 +847,7 @@ fn collect_witness(solver: String, smt2: String, params: DomainVec[SmtParamInfo]
     let pos = edits.check_offset
     let prefix = byte_slice(smt2, 0, pos) + definitions
     let mut evidence = WitnessEvidence { original: DomainVec[CounterexampleBinding].new() }
-    let mut score = ModelScore { tuple: DomainVec[u64].new() }
+    let mut score = ModelScore { tuple: DomainVec[u128].new() }
     defer score.tuple.drop()
     evidence.status = read_model(solver, prefix + "(check-sat)\n", inputs,
         extraction, evidence.original, mut score)
@@ -919,6 +860,9 @@ fn collect_witness(solver: String, smt2: String, params: DomainVec[SmtParamInfo]
             minimize_witness(solver, prefix, inputs, numeric, score, budget, memory, result.counterexample, mut evidence)
             if evidence.replay == "model_divergence" { result.error_msg = "model_divergence: original witness retained" }
         }
+    } else if evidence.status == "partial" {
+        result.counterexample.extend(evidence.original)
+        result.error_msg = "counterexample model extraction: partial"
     } else {
         evidence.original.clear()
         result.error_msg = "counterexample model extraction: " + evidence.status

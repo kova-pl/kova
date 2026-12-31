@@ -77,3 +77,30 @@ fn aggregate() {
     assert_eq(result.counterexample.index_get(0).value, "1")
     for i in 1..12 { assert_eq(result.counterexample.index_get(i).value, "0") }
 }
+
+@test("full width signed and unsigned models survive partial extraction")
+fn wide_model() {
+    let params = DomainVec[SmtParamInfo].new()
+    defer params.drop()
+    for i in 0..2 {
+        let name = if i == 0 { "x" } else { "y" }
+        params.push(SmtParamInfo { smt_name: name, kova_name: name, kova_type: if i == 0 { "i128" } else { "u128" },
+            bits: 128, signed: i == 0, is_bool: false, kind: "param", file: "", line: 1, col: 1 })
+    }
+    let script = "(declare-const x (_ BitVec 128))(declare-const y (_ BitVec 128))" +
+        "(assert (= x #x80000000000000000000000000000000))(assert (= y #xffffffffffffffffffffffffffffffff))"
+    for i in 0..2 {
+        if i == 1 {
+            params.push(SmtParamInfo { smt_name: "z", kova_name: "z", kova_type: "array",
+                bits: 0, signed: false, is_bool: false, kind: "param", file: "", line: 1, col: 1 })
+        }
+        let result = z3_run_with_budgets("z3", script + "(declare-const z (Array Bool Bool))(check-sat)",
+            true, params, VcDeadline.new(1000), WitnessBudget {}, "", false, 128)
+        defer result.destroy()
+        let Some(e) = result.witness else { assert(false); return }
+        assert_eq(e.status, if i == 0 { "available" } else { "partial" })
+        assert_eq(result.counterexample.len(), 2)
+        assert_eq(result.counterexample.index_get(0).value, "-170141183460469231731687303715884105728")
+        assert_eq(result.counterexample.index_get(1).value, "340282366920938463463374607431768211455")
+    }
+}
