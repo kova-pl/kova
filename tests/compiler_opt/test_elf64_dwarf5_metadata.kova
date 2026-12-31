@@ -375,6 +375,8 @@ fn test_macho_compact_unwind_and_dwarf_reg() {
     let f1 = unit.define_func("f_1_0", true, 16, 16)
     let ev1 = DomainVec[ObjFrameEvent].new()
     defer ev1.drop()
+    ev1.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_FP, -16) })
+    ev1.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_LR, -8) })
     ev1.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_X19, -24) })
     ev1.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_X20, -32) })
     unit.add_unwind_with_events(ObjUnwindInfo {
@@ -387,6 +389,8 @@ fn test_macho_compact_unwind_and_dwarf_reg() {
     let f2 = unit.define_func("f_2_1", true, 32, 16)
     let ev2 = DomainVec[ObjFrameEvent].new()
     defer ev2.drop()
+    ev2.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_FP, -16) })
+    ev2.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_LR, -8) })
     ev2.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_X19, -24) })
     ev2.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_X20, -32) })
     ev2.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_X21, -40) })
@@ -465,22 +469,48 @@ fn test_macho_compact_unwind_and_dwarf_reg() {
     assert_eq(macho.at(header_off + 1) ?? 0, 1 as u8) // DW_LNCT_path
     assert_eq(macho.at(header_off + 2) ?? 0, 8 as u8) // DW_FORM_string
 
-    // Negative compact unwind checks: unrepresentable layouts must fall back to DWARF (0x03000000).
+    // Negative compact unwind checks: unrepresentable layouts must fall back to DWARF (0x03000000)
+    // AND trigger __TEXT,__eh_frame emission in MachOArm64Emitter.
     let bad_u = ObjUnit.create() catch { assert_msg(false, "create bad unit"); return }
     defer bad_u.destroy()
+    binary_zeroes(bad_u.text, 16) catch { assert_msg(false, "zero bad_u text"); return }
     let bf = bad_u.define_func("bad_cu", true, 0, 16)
+    let ev_no_fp = DomainVec[ObjFrameEvent].new()
+    defer ev_no_fp.drop()
+    ev_no_fp.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_LR, -8) })
+    bad_u.add_unwind_with_events(ObjUnwindInfo {
+        func_sym_id: bf, begin_offset: 0, end_offset: 16, prolog_size: 8, frame_bytes: 16,
+        saved_gpr_mask: 0, saved_xmm_mask: 0, uses_frame_ptr: true, frame_reg: 29, frame_offset: 0,
+        uses_chkstk: false, ops_start: 0, ops_len: 0,
+    }, empty_ops, ev_no_fp)
+    assert_eq(derive_arm64_compact_unwind(bad_u, bad_u.unwind_infos.index_get(0)), ARM64_CU_MODE_DWARF)
+
+    let ev_no_lr = DomainVec[ObjFrameEvent].new()
+    defer ev_no_lr.drop()
+    ev_no_lr.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_FP, -16) })
+    bad_u.add_unwind_with_events(ObjUnwindInfo {
+        func_sym_id: bf, begin_offset: 0, end_offset: 16, prolog_size: 8, frame_bytes: 16,
+        saved_gpr_mask: 0, saved_xmm_mask: 0, uses_frame_ptr: true, frame_reg: 29, frame_offset: 0,
+        uses_chkstk: false, ops_start: 0, ops_len: 0,
+    }, empty_ops, ev_no_lr)
+    assert_eq(derive_arm64_compact_unwind(bad_u, bad_u.unwind_infos.index_get(1)), ARM64_CU_MODE_DWARF)
+
     let ev_single = DomainVec[ObjFrameEvent].new()
     defer ev_single.drop()
+    ev_single.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_FP, -16) })
+    ev_single.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_LR, -8) })
     ev_single.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_X19, -24) })
     bad_u.add_unwind_with_events(ObjUnwindInfo {
         func_sym_id: bf, begin_offset: 0, end_offset: 16, prolog_size: 8, frame_bytes: 32,
         saved_gpr_mask: 0, saved_xmm_mask: 0, uses_frame_ptr: true, frame_reg: 29, frame_offset: 0,
         uses_chkstk: false, ops_start: 0, ops_len: 0,
     }, empty_ops, ev_single)
-    assert_eq(derive_arm64_compact_unwind(bad_u, bad_u.unwind_infos.index_get(0)), ARM64_CU_MODE_DWARF)
+    assert_eq(derive_arm64_compact_unwind(bad_u, bad_u.unwind_infos.index_get(2)), ARM64_CU_MODE_DWARF)
 
     let ev_gap = DomainVec[ObjFrameEvent].new()
     defer ev_gap.drop()
+    ev_gap.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_FP, -16) })
+    ev_gap.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_LR, -8) })
     ev_gap.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_X21, -24) })
     ev_gap.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_X22, -32) })
     bad_u.add_unwind_with_events(ObjUnwindInfo {
@@ -488,10 +518,12 @@ fn test_macho_compact_unwind_and_dwarf_reg() {
         saved_gpr_mask: 0, saved_xmm_mask: 0, uses_frame_ptr: true, frame_reg: 29, frame_offset: 0,
         uses_chkstk: false, ops_start: 0, ops_len: 0,
     }, empty_ops, ev_gap)
-    assert_eq(derive_arm64_compact_unwind(bad_u, bad_u.unwind_infos.index_get(1)), ARM64_CU_MODE_DWARF)
+    assert_eq(derive_arm64_compact_unwind(bad_u, bad_u.unwind_infos.index_get(3)), ARM64_CU_MODE_DWARF)
 
     let ev_off = DomainVec[ObjFrameEvent].new()
     defer ev_off.drop()
+    ev_off.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_FP, -16) })
+    ev_off.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_LR, -8) })
     ev_off.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_X19, -40) })
     ev_off.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_X20, -48) })
     bad_u.add_unwind_with_events(ObjUnwindInfo {
@@ -499,17 +531,27 @@ fn test_macho_compact_unwind_and_dwarf_reg() {
         saved_gpr_mask: 0, saved_xmm_mask: 0, uses_frame_ptr: true, frame_reg: 29, frame_offset: 0,
         uses_chkstk: false, ops_start: 0, ops_len: 0,
     }, empty_ops, ev_off)
-    assert_eq(derive_arm64_compact_unwind(bad_u, bad_u.unwind_infos.index_get(2)), ARM64_CU_MODE_DWARF)
+    assert_eq(derive_arm64_compact_unwind(bad_u, bad_u.unwind_infos.index_get(4)), ARM64_CU_MODE_DWARF)
 
     let ev_fp_single = DomainVec[ObjFrameEvent].new()
     defer ev_fp_single.drop()
+    ev_fp_single.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_FP, -16) })
+    ev_fp_single.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_LR, -8) })
     ev_fp_single.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_V8, -24) })
     bad_u.add_unwind_with_events(ObjUnwindInfo {
         func_sym_id: bf, begin_offset: 0, end_offset: 16, prolog_size: 8, frame_bytes: 32,
         saved_gpr_mask: 0, saved_xmm_mask: 0, uses_frame_ptr: true, frame_reg: 29, frame_offset: 0,
         uses_chkstk: false, ops_start: 0, ops_len: 0,
     }, empty_ops, ev_fp_single)
-    assert_eq(derive_arm64_compact_unwind(bad_u, bad_u.unwind_infos.index_get(3)), ARM64_CU_MODE_DWARF)
+    assert_eq(derive_arm64_compact_unwind(bad_u, bad_u.unwind_infos.index_get(5)), ARM64_CU_MODE_DWARF)
+
+    let bad_macho = serialize_arm64_object(DirectTarget.MacOsArm64, bad_u, "bad_cu.kova") catch {
+        assert_msg(false, "emit fallback macho with __eh_frame"); return
+    }
+    defer bad_macho.drop()
+    assert_msg(find_macho_section(bad_macho, "__eh_frame") != None, "Mach-O fallback emits __TEXT,__eh_frame")
+    // First FDE sits directly after the 24-byte CIE (0x18).
+    assert_eq(find_macho_compact_unwind_encoding(bad_macho, 0), Some(ARM64_CU_MODE_DWARF | (0x18 as u32)))
 
     assert_eq(derive_arm64_compact_unwind(bad_u, ObjUnwindInfo {
         func_sym_id: bf, begin_offset: 0, end_offset: 16, prolog_size: 8, frame_bytes: 32,
@@ -727,20 +769,48 @@ fn test_r1_regressions() {
     assert_eq(xdata.at(21) ?? 0, 0x34 as u8)
     assert_eq(read_le(xdata, 22, 2), 4)
 
-    // 5. Multi-directory path splitting resolves distinct dirs and per-file indices.
+    // 5. Multi-directory path splitting reserves index 0 for default dir (`.` or raw_dirs[0])
+    //    so bare filenames always resolve to index 0 regardless of order.
     let raw_dirs = DomainVec[String].new()
     defer raw_dirs.drop()
-    let raw_files = DomainVec[String].new()
-    defer raw_files.drop()
-    raw_files.push("dir_a/main.kova")
-    raw_files.push("dir_b/sub.kova")
-    let tables = resolve_debug_tables(raw_dirs, raw_files)
-    defer tables.destroy()
-    assert_eq(tables.dirs.len(), 2)
-    assert_eq(tables.dirs.index_get(0), "dir_a")
-    assert_eq(tables.dirs.index_get(1), "dir_b")
-    assert_eq(tables.files.index_get(0), "main.kova")
-    assert_eq(tables.files.index_get(1), "sub.kova")
-    assert_eq(tables.file_dir_indices.index_get(0), 0)
-    assert_eq(tables.file_dir_indices.index_get(1), 1)
+    let raw_files_a = DomainVec[String].new()
+    defer raw_files_a.drop()
+    raw_files_a.push("dir_a/main.kova")
+    raw_files_a.push("bare.kova")
+    let tables_a = resolve_debug_tables(raw_dirs, raw_files_a)
+    defer tables_a.destroy()
+    assert_eq(tables_a.dirs.len(), 2)
+    assert_eq(tables_a.dirs.index_get(0), ".")
+    assert_eq(tables_a.dirs.index_get(1), "dir_a")
+    assert_eq(tables_a.files.index_get(0), "main.kova")
+    assert_eq(tables_a.files.index_get(1), "bare.kova")
+    assert_eq(tables_a.file_dir_indices.index_get(0), 1)
+    assert_eq(tables_a.file_dir_indices.index_get(1), 0)
+
+    let raw_files_b = DomainVec[String].new()
+    defer raw_files_b.drop()
+    raw_files_b.push("bare.kova")
+    raw_files_b.push("dir_a/main.kova")
+    let tables_b = resolve_debug_tables(raw_dirs, raw_files_b)
+    defer tables_b.destroy()
+    assert_eq(tables_b.dirs.len(), 2)
+    assert_eq(tables_b.dirs.index_get(0), ".")
+    assert_eq(tables_b.dirs.index_get(1), "dir_a")
+    assert_eq(tables_b.file_dir_indices.index_get(0), 0)
+    assert_eq(tables_b.file_dir_indices.index_get(1), 1)
+
+    // 6. x86_64 ELF64 rejects out-of-bounds frame_events slice cleanly.
+    let oob_x = ObjUnit.create() catch { assert_msg(false, "alloc oob_x"); return }
+    defer oob_x.destroy()
+    binary_zeroes(oob_x.text, 16) catch { assert_msg(false, "zero oob_x"); return }
+    let ox_f = oob_x.define_func("oob_fn", true, 0, 16)
+    oob_x.unwind_infos.push(ObjUnwindInfo {
+        func_sym_id: ox_f, begin_offset: 0, end_offset: 16, prolog_size: 4, frame_bytes: 0,
+        saved_gpr_mask: 0, saved_xmm_mask: 0, uses_frame_ptr: true, frame_reg: 5, frame_offset: 0,
+        uses_chkstk: false, ops_start: 0, ops_len: 0, frame_events_start: 9, frame_events_len: 2,
+    })
+    match serialize_x64_object(DirectTarget.LinuxX86_64, oob_x, "oob.kova") {
+        Ok(b) => { b.drop(); assert_msg(false, "expected Err on out-of-bounds x64 frame_events slice") },
+        Err(_) => {},
+    }
 }

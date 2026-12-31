@@ -18,7 +18,7 @@ import stage1.direct_common.direct_obj.{
 import stage1.direct_common.direct_types.{DirectError, DirectTarget, align_up, i64_to_u32, u32_to_i64}
 import stage1.opt.dwarf5_ehframe_writer.{
     DwarfError, DwarfFunction, DwarfLine, DwarfLocal, build_elf_dwarf5_multifile_sections,
-    resolve_debug_tables,
+    encode_events_fde_cfi_bytes, encode_legacy_fde_cfi_bytes, resolve_debug_tables,
 }
 import stage1.opt.elf64_direct_writer.{
     ELF_ALLOC, ELF_BIND_GLOBAL, ELF_BIND_LOCAL, ELF_BIND_WEAK, ELF_FUNC, ELF_OBJECT, ELF_WRITE,
@@ -195,14 +195,18 @@ pub fn derive_arm64_compact_unwind(unit: ObjUnit, frame: ObjUnwindInfo) -> u32 {
         for _ in 0..18 { reg_offs.push(0) }
         let mut gpr_bits: u32 = 0
         let mut fp_bits: u32 = 0
+        let mut seen_fp_save = false
+        let mut seen_lr_save = false
         for i in 0..count {
             let ev = unit.frame_events.index_get(start + i)
             match ev.kind {
                 ObjFrameEventKind.SaveReg(reg, off) => {
                     if reg == DWARF_ARM64_FP {
                         if off != ARM64_FP_CFA_OFFSET { return ARM64_CU_MODE_DWARF }
+                        seen_fp_save = true
                     } else if reg == DWARF_ARM64_LR {
                         if off != ARM64_LR_CFA_OFFSET { return ARM64_CU_MODE_DWARF }
+                        seen_lr_save = true
                     } else if reg >= DWARF_ARM64_X19 && reg <= DWARF_ARM64_X28 {
                         let slot = builtin.to[i64](reg - DWARF_ARM64_X19)
                         let bit = (1 as u32) << builtin.truncate[u32](slot)
@@ -227,6 +231,7 @@ pub fn derive_arm64_compact_unwind(unit: ObjUnit, frame: ObjUnwindInfo) -> u32 {
                 _ => {},
             }
         }
+        if !seen_fp_save || !seen_lr_save { return ARM64_CU_MODE_DWARF }
         let gpr_pairs = consecutive_pair_count(gpr_bits, 5)
         let fp_pairs = consecutive_pair_count(fp_bits, 4)
         if gpr_pairs < 0 || fp_pairs < 0 { return ARM64_CU_MODE_DWARF }
@@ -252,12 +257,106 @@ pub fn derive_arm64_compact_unwind(unit: ObjUnit, frame: ObjUnwindInfo) -> u32 {
     return arm64_compact_unwind_encoding(gpr_pairs, fp_pairs)
 }
 
+fn reverse_macho_relocs(relocs: DomainBytes) -> Result[void, DirectError] {
+    let count = relocs.len() / 8
+    let mut lo: i64 = 0
+    let mut hi: i64 = count - 1
+    while lo < hi {
+        let a = lo * 8
+        let b = hi * 8
+        for k in 0..8 {
+            let va = relocs.at(a + k) ?? 0
+            let vb = relocs.at(b + k) ?? 0
+            relocs.set(a + k, vb) catch { return Err(DirectError.Encode("reloc reverse failed")) }
+            relocs.set(b + k, va) catch { return Err(DirectError.Encode("reloc reverse failed")) }
+        }
+        lo += 1
+        hi -= 1
+    }
+    return Ok(void)
+}
+
 fn compact_unwind(unit: ObjUnit, sections: DomainVec[MachSection], symbols: DomainVec[u32]) -> Result[void, DirectError] {
     if unit.unwind_infos.len() == 0 { return Ok(void) }
     let sec = add_section(sections, "__LD", "__compact_unwind")?
+    let mut needs_eh = false
+    let encs = DomainVec[u32].new()
+    defer encs.drop()
     for i in 0..unit.unwind_infos.len() {
         let frame = unit.unwind_infos.index_get(i)
         let enc = derive_arm64_compact_unwind(unit, frame)
+        if enc == ARM64_CU_MODE_DWARF { needs_eh = true }
+        encs.push(enc)
+    }
+
+    // Emit __TEXT,__eh_frame whenever any function falls back to ARM64_CU_MODE_DWARF.
+    let eh_fde_offs = DomainVec[u32].new()
+    defer eh_fde_offs.drop()
+    if needs_eh {
+        let eh = add_section(sections, "__TEXT", "__eh_frame")?
+        // CIE: version=1, "zR", code_align=1, data_align=-8, ra=30, aug_len=1,
+        // DW_EH_PE_absptr (0x00), DW_CFA_def_cfa sp+0.
+        put_zeroes(eh.data, 8)?
+        put_le(eh.data, 1, 1)?
+        let _ = append_cstr(eh.data, "zR")?
+        append_uleb(eh.data, 1)?
+        append_sleb(eh.data, -8)?
+        for byte in [30, 1, 0x00, 0x0c, 31, 0] {
+            put_le(eh.data, builtin.lossy_to[u64](byte), 1)?
+        }
+        put_zeroes(eh.data, (8 - eh.data.len() % 8) % 8)?
+        length32(eh.data, 0)?
+
+        for i in 0..unit.unwind_infos.len() {
+            if encs.index_get(i) != ARM64_CU_MODE_DWARF {
+                eh_fde_offs.push(0)
+                continue
+            }
+            let frame = unit.unwind_infos.index_get(i)
+            let fde_off = eh.data.len()
+            if fde_off > 0x00ffffff {
+                return Err(DirectError.Encode("Mach-O __eh_frame FDE offset exceeds 24-bit compact unwind field"))
+            }
+            eh_fde_offs.push(i64_to_u32(fde_off))
+            put_zeroes(eh.data, 4)?
+            put_le(eh.data, builtin.lossy_to[u64](fde_off + 4), 4)? // Backwards distance to CIE.
+            text_address(eh, frame.begin_offset)?
+            put_le(eh.data, builtin.bitcast[u64](frame.end_offset - frame.begin_offset), 8)?
+            put_zeroes(eh.data, 1)? // Empty augmentation data.
+            if frame.frame_events_len > 0 {
+                let fs = u32_to_i64(frame.frame_events_start)
+                let fc = u32_to_i64(frame.frame_events_len)
+                if fs < 0 || fc < 0 || fs > unit.frame_events.len() || fc > unit.frame_events.len() - fs {
+                    return Err(DirectError.Encode("Mach-O arm64 frame_events slice out of bounds"))
+                }
+                encode_events_fde_cfi_bytes(
+                    eh.data, true, frame.end_offset - frame.begin_offset,
+                    unit.frame_events, fs, fc,
+                ) catch err {
+                    return Err(elf_error_to_direct(err, "macho arm64 __eh_frame"))
+                }
+            } else {
+                let sz = frame.end_offset - frame.begin_offset
+                let restored: Option[i64] = if frame.uses_frame_ptr && sz >= 16 && sz % 4 == 0 {
+                    Some(frame.end_offset - 4)
+                } else { None }
+                encode_legacy_fde_cfi_bytes(eh.data, true, frame.begin_offset, sz, restored, frame.uses_frame_ptr) catch err {
+                    return Err(elf_error_to_direct(err, "macho arm64 __eh_frame legacy"))
+                }
+            }
+            put_zeroes(eh.data, (8 - eh.data.len() % 8) % 8)?
+            length32(eh.data, fde_off)?
+        }
+        put_zeroes(eh.data, 4)? // Unwind table terminator.
+        reverse_macho_relocs(eh.relocs)?
+    }
+
+    for i in 0..unit.unwind_infos.len() {
+        let frame = unit.unwind_infos.index_get(i)
+        let mut enc = encs.index_get(i)
+        if enc == ARM64_CU_MODE_DWARF {
+            enc = ARM64_CU_MODE_DWARF | (eh_fde_offs.index_get(i) & 0x00ffffff)
+        }
         put_zeroes(sec.data, 8)?
         put_le(sec.data, builtin.bitcast[u64](frame.end_offset - frame.begin_offset), 4)?
         put_le(sec.data, builtin.to[u64](enc), 4)?
@@ -331,9 +430,14 @@ fn dwarf_info(unit: ObjUnit, sections: DomainVec[MachSection]) -> Result[void, D
     put_le(out, 1, 1)?
     let tables = resolve_debug_tables(unit.debug_dirs, unit.debug_files)
     defer tables.destroy()
-    let _ = append_cstr(out, tables.files.index_get(0))?
     let di0 = tables.file_dir_indices.index_get(0)
-    let _ = append_cstr(out, tables.dirs.index_get(di0))?
+    let primary_file = if di0 == 0 {
+        tables.files.index_get(0)
+    } else {
+        tables.dirs.index_get(di0) + "/" + tables.files.index_get(0)
+    }
+    let _ = append_cstr(out, primary_file)?
+    let _ = append_cstr(out, tables.dirs.index_get(0))?
     put_zeroes(out, 4)? // stmt_list
     text_address(info, 0)?
     put_le(out, builtin.bitcast[u64](unit.text.len()), 8)?
@@ -732,7 +836,12 @@ impl Arm64ObjEmitter for MachOArm64Emitter {
                 patch_le(out, s_at + 56, builtin.bitcast[u64](reloc_offset), 4)
                 patch_le(out, s_at + 60, builtin.bitcast[u64](sec.relocs.len() / 8), 4)
             }
-            patch_le(out, s_at + 64, 0x02000000, 4) // S_ATTR_DEBUG
+            let sec_flags: u64 = if sec.name == "__eh_frame" {
+                0x6800000b // S_COALESCED | S_ATTR_NO_TOC | S_ATTR_STRIP_STATIC_SYMS | S_ATTR_LIVE_SUPPORT
+            } else {
+                0x02000000 // S_ATTR_DEBUG
+            }
+            patch_le(out, s_at + 64, sec_flags, 4)
             offset = align_up(offset + sec.data.len(), 8)
             reloc_offset += sec.relocs.len()
             s_at += 80

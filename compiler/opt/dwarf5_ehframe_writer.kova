@@ -49,14 +49,19 @@ fn last_path_sep(path: String) -> i64 {
 }
 
 // Resolve directory and per-file directory index tables from `debug_dirs` + `debug_files`.
-// When a file entry contains a directory prefix (`/` or `\`), splits it into `(dir, base)`
-// and matches or inserts `dir` in the directory table so DWARF5 preserves per-file dirs.
+// Index 0 is always reserved for the default compilation directory (first `raw_dirs` entry,
+// or `"."` when `raw_dirs` is empty) so bare filenames always resolve to index 0 regardless
+// of file ordering. Directory-qualified entries split on the last `/` or `\`.
 pub fn resolve_debug_tables(raw_dirs: DomainVec[String], raw_files: DomainVec[String]) -> ResolvedDebugTables {
     let dirs = DomainVec[String].new()
     let files = DomainVec[String].new()
     let file_dir_indices = DomainVec[i64].new()
-    for i in 0..raw_dirs.len() {
-        let _ = find_or_push_dir(dirs, raw_dirs.index_get(i))
+    if raw_dirs.len() > 0 {
+        for i in 0..raw_dirs.len() {
+            let _ = find_or_push_dir(dirs, raw_dirs.index_get(i))
+        }
+    } else {
+        dirs.push(".")
     }
     for i in 0..raw_files.len() {
         let full = raw_files.index_get(i)
@@ -68,9 +73,8 @@ pub fn resolve_debug_tables(raw_dirs: DomainVec[String], raw_files: DomainVec[St
             files.push(base)
             file_dir_indices.push(di)
         } else {
-            let di = if dirs.len() > 0 { 0 } else { find_or_push_dir(dirs, ".") }
             files.push(full)
-            file_dir_indices.push(di)
+            file_dir_indices.push(0)
         }
     }
     return ResolvedDebugTables { dirs: dirs, files: files, file_dir_indices: file_dir_indices }
@@ -632,6 +636,16 @@ fn encode_legacy_fde_cfi(out: DomainBytes, arm: bool, offset: i64, size: i64,
     return Ok(void)
 }
 
+pub fn encode_events_fde_cfi_bytes(out: DomainBytes, arm: bool, span_size: i64,
+    events: DomainVec[ObjFrameEvent], start: i64, count: i64) -> Result[void, ElfError] {
+    return encode_events_fde_cfi(out, arm, span_size, events, start, count)
+}
+
+pub fn encode_legacy_fde_cfi_bytes(out: DomainBytes, arm: bool, offset: i64, size: i64,
+    frame_restored_at: Option[i64], uses_frame_ptr: bool) -> Result[void, ElfError] {
+    return encode_legacy_fde_cfi(out, arm, offset, size, frame_restored_at, uses_frame_ptr)
+}
+
 fn encode_events_fde_cfi(out: DomainBytes, arm: bool, span_size: i64,
     events: DomainVec[ObjFrameEvent], start: i64, count: i64) -> Result[void, ElfError] {
     let sp_reg: i32 = if arm { DWARF_ARM64_SP } else { DWARF_X64_RSP }
@@ -964,7 +978,15 @@ fn encode_dwarf_multifile(dwarf: DwarfSections, machine: ElfMachine, directories
     encode_lines_multifile(line, machine, directories, files, file_dir_indices, functions)?
     let info = dwarf.add(".debug_info", 0, 1)?
     let comp_dir = if directories.len() > 0 { directories.index_get(0) } else { "." }
-    let primary_file = files.index_get(0)
+    let primary_di = if file_dir_indices.len() > 0 && file_dir_indices.index_get(0) >= 0 &&
+        file_dir_indices.index_get(0) < directories.len() {
+        file_dir_indices.index_get(0)
+    } else { 0 }
+    let primary_file = if primary_di == 0 {
+        files.index_get(0)
+    } else {
+        directories.index_get(primary_di) + "/" + files.index_get(0)
+    }
     return encode_info_multifile(info, machine, comp_dir, primary_file, text_size, functions)
 }
 
