@@ -1,0 +1,70 @@
+package main
+
+import std.time.{Duration, Deadline, SleepErr, sleep, sleep_until, now_mono_ns}
+import std.task.{TaskMgr, TimeoutErr, timeout, timeout_until, scope, cancel_current}
+import std.testing.sim.scoped.{SimWorld, clock_cap_slot}
+
+fn main() -> void {
+    let sim = SimWorld.seeded(42)
+    defer sim.destroy()
+    let clock = clock_cap_slot()
+    let mgr = TaskMgr.isolated(1, 0)
+    defer mgr.destroy()
+
+    let t0 = now_mono_ns()
+    with (clock: sim.clock) {
+        // Zero/negative sleep returns Ok(void) immediately under sim clock.
+        assert(sleep(Duration.zero()).is_ok())
+        assert(sleep(Duration.from_ns(-5)).is_ok())
+
+        // Non-zero sleep fails closed with Unsupported (never sleeps real time!).
+        match sleep(Duration.from_secs(60)) {
+            Err(SleepErr.Unsupported) => {},
+            _ => { assert_msg(false, "sim sleep(60s) must return Unsupported") },
+        }
+
+        // Unbounded sleep_until fails closed with Unsupported under sim clock.
+        match sleep_until(Deadline.none()) {
+            Err(SleepErr.Unsupported) => {},
+            _ => { assert_msg(false, "sim sleep_until(none) must return Unsupported") },
+        }
+
+        // Future deadline sleep_until fails closed with Unsupported.
+        match sleep_until(Deadline.after(Duration.from_secs(60))) {
+            Err(SleepErr.Unsupported) => {},
+            _ => { assert_msg(false, "sim sleep_until(+60s) must return Unsupported") },
+        }
+
+        // Already-expired deadline returns Ok(void) immediately.
+        assert(sleep_until(Deadline.at_ns(1)).is_ok())
+
+        // timeout and timeout_until fail closed with Unsupported under sim clock.
+        match timeout[i64](mgr, Duration.from_secs(60), || { return 1 }) {
+            Err(TimeoutErr.Unsupported) => {},
+            _ => { assert_msg(false, "sim timeout(60s) must return Unsupported") },
+        }
+        match timeout_until[i64](mgr, Deadline.after(Duration.from_secs(60)), || { return 1 }) {
+            Err(TimeoutErr.Unsupported) => {},
+            _ => { assert_msg(false, "sim timeout_until(+60s) must return Unsupported") },
+        }
+        // timeout(0) still rejects as TimedOut without invoking body.
+        match timeout[i64](mgr, Duration.zero(), || { return 1 }) {
+            Err(TimeoutErr.TimedOut) => {},
+            _ => { assert_msg(false, "sim timeout(0) must return TimedOut") },
+        }
+        // Cancellation still wins over Unsupported under sim clock.
+        let sc = scope[void](mgr, Deadline.none(), |children| {
+            let _ = children.spawn(move || {
+                cancel_current()
+                match sleep(Duration.from_secs(60)) {
+                    Err(SleepErr.Canceled) => {},
+                    _ => { assert_msg(false, "canceled sim sleep must return Canceled") },
+                }
+            })
+        })
+        assert(sc.is_ok())
+    }
+    let elapsed = now_mono_ns() - t0
+    assert(elapsed < 500000000)
+    print("ALL KOV-2183A SIM-CLOCK TESTS PASSED\n")
+}

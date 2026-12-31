@@ -274,9 +274,21 @@ static inline bool sl_effective_canceled(const keel_task_ctx_t* ctx) {
     return false;
 }
 
+static inline uint64_t sl_effective_shield_deadline_ns(const keel_task_ctx_t* ctx) {
+    (void)ctx;
+    keel_cancel_shield_state_t sh = keel_task_shield_state();
+    return (sh.depth != 0) ? sh.deadline_ns : 0;
+}
+
+static inline bool sl_shield_expired(const keel_task_ctx_t* ctx, uint64_t shield_dl) {
+    (void)ctx;
+    return shield_dl != 0 && keel_monotonic_now_ns() >= shield_dl;
+}
+
 typedef struct {
     keel_coro_frame_hdr_t hdr;
     uint64_t deadline_ns;
+    uint64_t shield_deadline_ns;
     int32_t* out;
 } sl_sleep_frame_t;
 
@@ -293,10 +305,22 @@ static int32_t sl_sleep_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
         h->flags |= KEEL_CORO_HDR_COMPLETED;
         return KEEL_POLL_READY;
     }
-    if (keel_monotonic_now_ns() < f->deadline_ns) {
+    uint64_t now = keel_monotonic_now_ns();
+    if (f->shield_deadline_ns != 0 && now >= f->shield_deadline_ns) {
+        keel_sl_park_clear(ctx);
+        if (f->out) *f->out = (int32_t)KEEL_IO_CANCELED;
+        h->resume_fn = NULL;
+        h->state = 0xFFFFFFFFu;
+        h->flags |= KEEL_CORO_HDR_COMPLETED;
+        return KEEL_POLL_READY;
+    }
+    if (now < f->deadline_ns) {
+        uint64_t park_dl = (f->shield_deadline_ns != 0 && f->shield_deadline_ns < f->deadline_ns)
+            ? f->shield_deadline_ns
+            : f->deadline_ns;
         h->state = 1;
         h->async_hdr.suspend_point = 1;
-        return keel_sl_park_commit(ctx, KEEL_SL_PARK_TIMER, f->deadline_ns, NULL, NULL);
+        return keel_sl_park_commit(ctx, KEEL_SL_PARK_TIMER, park_dl, NULL, NULL);
     }
     keel_sl_park_clear(ctx);
     if (f->out) *f->out = sl_effective_canceled(ctx) ? (int32_t)KEEL_IO_CANCELED : 0;
@@ -319,13 +343,14 @@ keel_coro_frame_hdr_t* keel_sl_sleep_init(keel_task_ctx_t* ctx, int64_t ns, int3
         if (out) *out = 10; /* IO_OTHER */
         return NULL;
     }
+    uint64_t shield_dl = sl_effective_shield_deadline_ns(ctx);
+    if (sl_effective_canceled(ctx) || sl_shield_expired(ctx, shield_dl)) {
+        if (out) *out = (int32_t)KEEL_IO_CANCELED;
+        return NULL;
+    }
     if (ns == 0) {
         kova_sl_record_ready();
         if (out) *out = 0;
-        return NULL;
-    }
-    if (sl_effective_canceled(ctx)) {
-        if (out) *out = (int32_t)KEEL_IO_CANCELED;
         return NULL;
     }
     uint64_t now = keel_monotonic_now_ns();
@@ -338,6 +363,7 @@ keel_coro_frame_hdr_t* keel_sl_sleep_init(keel_task_ctx_t* ctx, int64_t ns, int3
         return NULL;
     }
     f->deadline_ns = dl;
+    f->shield_deadline_ns = shield_dl;
     f->out = out;
     keel_coro_frame_link(ctx, &f->hdr, sl_sleep_resume, sl_sleep_destroy, "keel.sl.sleep", sizeof(*f), flags);
     return &f->hdr;
@@ -4331,4 +4357,248 @@ keel_coro_frame_hdr_t* keel_sl_vscope_join_i64_init(keel_task_ctx_t* ctx, int64_
     if (!wf) { if (out) *out = -1; return NULL; }
     keel_coro_frame_hdr_t* child = keel_sl_vscope_join_init(ctx, scope, &wf->tmp_out);
     return sl_widen_finish(ctx, wf, child);
+}
+
+/* ============================================================
+ * KOV-2183A: Synchronous Task Sleep & Unbounded Cancel-Only Wait
+ * ============================================================ */
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <errno.h>
+#include <time.h>
+#endif
+
+#define SL_SLEEP_NS_PER_SEC UINT64_C(1000000000)
+#define SL_SLEEP_MAX_SLICE_NS (UINT64_C(3600) * SL_SLEEP_NS_PER_SEC)
+#define SL_SLEEP_POLL_SLICE_NS UINT64_C(10000000)
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    sl_wake_ref_t wake;
+    keel_cancel_subscription_t* sub;
+    uint64_t shield_deadline_ns;
+    bool park_unlinked;
+    int32_t* out;
+} sl_sleep_forever_frame_t;
+
+static void sl_sleep_forever_unsub(sl_sleep_forever_frame_t* f) {
+    if (!f || !f->sub) return;
+    keel_cancel_subscription_t* sub = f->sub;
+    f->sub = NULL;
+    keel_cancel_unsubscribe(sub);
+}
+
+static void sl_sleep_forever_park_unlink(sl_sleep_forever_frame_t* f, keel_task_ctx_t* ctx) {
+    if (!f || f->park_unlinked) return;
+    f->park_unlinked = true;
+    kova_sl_task_invalidate_wait_gen(ctx, f->wake.gen);
+    keel_sl_wait_phase_reset(ctx);
+    kova_sl_ctx_park_unlink(ctx);
+}
+
+static void sl_sleep_forever_cancel_cb(void* arg) {
+    sl_wake_ref_t* ref = (sl_wake_ref_t*)arg;
+    if (ref) sl_park_notify_gen(ref->ctx, (int64_t)KEEL_IO_CANCELED, 0, ref->gen);
+}
+
+static void sl_sleep_forever_cancel_hook(void* arg) {
+    sl_sleep_forever_unsub((sl_sleep_forever_frame_t*)arg);
+}
+
+static int32_t sl_sleep_forever_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    sl_sleep_forever_frame_t* f = (sl_sleep_forever_frame_t*)h;
+    if (sl_effective_canceled(ctx) || sl_shield_expired(ctx, f->shield_deadline_ns)) {
+        sl_sleep_forever_unsub(f);
+        keel_sl_park_clear(ctx);
+        sl_sleep_forever_park_unlink(f, ctx);
+        if (f->out) *f->out = (int32_t)KEEL_IO_CANCELED;
+        h->resume_fn = NULL;
+        h->state = 0xFFFFFFFFu;
+        h->flags |= KEEL_CORO_HDR_COMPLETED;
+        return KEEL_POLL_READY;
+    }
+    h->state = 1;
+    h->async_hdr.suspend_point = 1;
+    /* Deadline is 0 when unshielded (cancellation-only, no timer entry),
+     * or the bounded shield deadline so a finite shield always wakes. */
+    return keel_sl_park_commit(ctx, KEEL_SL_PARK_WAIT_OP, f->shield_deadline_ns,
+                               sl_sleep_forever_cancel_hook, f);
+}
+
+static int32_t sl_sleep_forever_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    sl_sleep_forever_frame_t* f = (sl_sleep_forever_frame_t*)h;
+    if (ctx && ctx->park_cancel_arg == f) keel_sl_park_clear(ctx);
+    sl_sleep_forever_unsub(f);
+    sl_sleep_forever_park_unlink(f, ctx);
+    keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
+    return KEEL_POLL_READY;
+}
+
+keel_coro_frame_hdr_t* keel_sl_sleep_forever_init(keel_task_ctx_t* ctx, int32_t* out) {
+    if (!ctx) {
+        if (out) *out = (int32_t)KEEL_IO_OTHER;
+        return NULL;
+    }
+    uint64_t shield_dl = sl_effective_shield_deadline_ns(ctx);
+    if (sl_effective_canceled(ctx) || sl_shield_expired(ctx, shield_dl)) {
+        if (out) *out = (int32_t)KEEL_IO_CANCELED;
+        return NULL;
+    }
+    keel_cancel_state_t* cs = keel_task_io_cancel();
+    if (!cs) {
+        if (out) *out = (int32_t)KEEL_IO_OTHER;
+        return NULL;
+    }
+    uint32_t flags = 0;
+    sl_sleep_forever_frame_t* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
+    if (!f) {
+        if (out) *out = (int32_t)KEEL_IO_OTHER;
+        return NULL;
+    }
+    f->wake = (sl_wake_ref_t){ctx, kova_sl_task_begin_wait_gen(ctx)};
+    f->sub = NULL;
+    f->shield_deadline_ns = shield_dl;
+    f->park_unlinked = false;
+    f->out = out;
+    kova_sl_ctx_park_link(ctx);
+    keel_sl_wait_phase_begin(ctx);
+    keel_cancel_subscription_t* sub = keel_cancel_subscribe(cs, sl_sleep_forever_cancel_cb, &f->wake);
+    if (!sub) {
+        sl_sleep_forever_park_unlink(f, ctx);
+        keel_task_frame_free(ctx, f, sizeof(*f), flags);
+        if (out) {
+            *out = (sl_effective_canceled(ctx) || sl_shield_expired(ctx, shield_dl))
+                ? (int32_t)KEEL_IO_CANCELED
+                : (int32_t)KEEL_IO_OTHER;
+        }
+        return NULL;
+    }
+    f->sub = sub;
+    keel_coro_frame_link(ctx, &f->hdr, sl_sleep_forever_resume, sl_sleep_forever_destroy,
+                         "keel.sl.sleep_forever", sizeof(*f), flags);
+    return &f->hdr;
+}
+
+typedef struct {
+    keel_os_mutex_t gate;
+    keel_os_cond_t cond;
+    bool canceled;
+} sl_sync_sleep_waiter_t;
+
+static void sl_sync_sleep_cancel_cb(void* arg) {
+    sl_sync_sleep_waiter_t* w = (sl_sync_sleep_waiter_t*)arg;
+    keel_os_mutex_lock(&w->gate);
+    w->canceled = true;
+    keel_os_cond_signal(&w->cond);
+    keel_os_mutex_unlock(&w->gate);
+}
+
+static void sl_os_sleep_slice(uint64_t ns) {
+    if (ns == 0) return;
+#if defined(_WIN32)
+    uint64_t ms = ns / UINT64_C(1000000) + (ns % UINT64_C(1000000) != 0);
+    if (ms > UINT64_C(60000)) ms = UINT64_C(60000);
+    Sleep((DWORD)ms);
+#else
+    if (ns > SL_SLEEP_MAX_SLICE_NS) ns = SL_SLEEP_MAX_SLICE_NS;
+    struct timespec req;
+    req.tv_sec = (time_t)(ns / SL_SLEEP_NS_PER_SEC);
+    req.tv_nsec = (long)(ns % SL_SLEEP_NS_PER_SEC);
+    (void)nanosleep(&req, NULL);
+#endif
+}
+
+static int32_t sl_task_sleep_deadline_sync(keel_task_ctx_t* ctx, uint64_t deadline_ns, bool unbounded) {
+    uint64_t shield_dl = sl_effective_shield_deadline_ns(ctx);
+    if (shield_dl != 0) {
+        if (unbounded || shield_dl < deadline_ns) {
+            deadline_ns = shield_dl;
+            unbounded = false;
+        }
+    }
+    keel_cancel_state_t* cs = (ctx || keel_task_current_exec()) ? keel_task_io_cancel() : NULL;
+    if (cs) {
+        sl_sync_sleep_waiter_t w;
+        w.canceled = false;
+        if (keel_os_mutex_init(&w.gate)) {
+            if (keel_os_cond_init(&w.cond)) {
+                keel_cancel_subscription_t* sub = keel_cancel_subscribe(cs, sl_sync_sleep_cancel_cb, &w);
+                if (sub || (!sl_effective_canceled(ctx) && !sl_shield_expired(ctx, shield_dl))) {
+                    keel_os_mutex_lock(&w.gate);
+                    while (!w.canceled && !sl_effective_canceled(ctx) &&
+                           !sl_shield_expired(ctx, shield_dl)) {
+                        if (!unbounded) {
+                            uint64_t now = keel_monotonic_now_ns();
+                            if (now >= deadline_ns) break;
+                            uint64_t rem = deadline_ns - now;
+                            uint64_t step = rem > SL_SLEEP_MAX_SLICE_NS ? SL_SLEEP_MAX_SLICE_NS : rem;
+                            uint64_t step_dl = step > UINT64_MAX - now ? UINT64_MAX : now + step;
+                            (void)keel_os_cond_wait(&w.cond, &w.gate, step_dl);
+                        } else {
+                            (void)keel_os_cond_wait(&w.cond, &w.gate, 0);
+                        }
+                    }
+                    keel_os_mutex_unlock(&w.gate);
+                    if (sub) keel_cancel_unsubscribe(sub);
+                    keel_os_cond_destroy(&w.cond);
+                    keel_os_mutex_destroy(&w.gate);
+                    return (sl_effective_canceled(ctx) || sl_shield_expired(ctx, shield_dl))
+                        ? (int32_t)KEEL_IO_CANCELED
+                        : 0;
+                }
+                keel_os_cond_destroy(&w.cond);
+                keel_os_mutex_destroy(&w.gate);
+                return (int32_t)KEEL_IO_CANCELED;
+            }
+            keel_os_mutex_destroy(&w.gate);
+        }
+        /* Fall through to bounded slice wait if mutex/cond initialization failed. */
+    }
+    for (;;) {
+        if (sl_effective_canceled(ctx) || sl_shield_expired(ctx, shield_dl)) {
+            return (int32_t)KEEL_IO_CANCELED;
+        }
+        if (!unbounded) {
+            uint64_t now = keel_monotonic_now_ns();
+            if (now >= deadline_ns) break;
+            uint64_t rem = deadline_ns - now;
+            if (ctx && rem > SL_SLEEP_POLL_SLICE_NS) rem = SL_SLEEP_POLL_SLICE_NS;
+            sl_os_sleep_slice(rem);
+        } else {
+            sl_os_sleep_slice(SL_SLEEP_POLL_SLICE_NS);
+        }
+    }
+    return (sl_effective_canceled(ctx) || sl_shield_expired(ctx, shield_dl))
+        ? (int32_t)KEEL_IO_CANCELED
+        : 0;
+}
+
+bool keel_task_sleep_supported(void) { return true; }
+
+int32_t keel_task_sleep_ns(int64_t ns) {
+    if (ns < 0) return (int32_t)KEEL_IO_OTHER;
+    keel_task_ctx_t* ctx = keel_sl_current_ctx();
+    uint64_t shield_dl = sl_effective_shield_deadline_ns(ctx);
+    if (sl_effective_canceled(ctx) || sl_shield_expired(ctx, shield_dl)) {
+        return (int32_t)KEEL_IO_CANCELED;
+    }
+    if (ns == 0) return 0;
+    uint64_t now = keel_monotonic_now_ns();
+    uint64_t dur = (uint64_t)ns;
+    uint64_t dl = dur > UINT64_MAX - now ? UINT64_MAX : now + dur;
+    return sl_task_sleep_deadline_sync(ctx, dl, false);
+}
+
+int32_t keel_task_sleep_forever(void) {
+    keel_task_ctx_t* ctx = keel_sl_current_ctx();
+    uint64_t shield_dl = sl_effective_shield_deadline_ns(ctx);
+    if (sl_effective_canceled(ctx) || sl_shield_expired(ctx, shield_dl)) {
+        return (int32_t)KEEL_IO_CANCELED;
+    }
+    return sl_task_sleep_deadline_sync(ctx, 0, true);
 }

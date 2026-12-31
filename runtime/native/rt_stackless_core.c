@@ -90,6 +90,107 @@ void keel_coro_frame_link(keel_task_ctx_t* ctx, keel_coro_frame_hdr_t* frame,
     }
 }
 
+/* ============================================================
+ * KOV-2183A: Intrusive Per-Scope Cooperative Trap Isolation Registry
+ * Matches the 24-byte prefix of `@repr(.c) struct TimeoutState` in std/task/task.kova.
+ * Zero heap allocation on register/unregister (OOM-proof).
+ * ============================================================ */
+typedef struct sl_timeout_trap_node {
+    _Atomic int64_t trapped;
+    uintptr_t scope_handle;
+    struct sl_timeout_trap_node* next;
+} sl_timeout_trap_node_t;
+
+_Static_assert(offsetof(sl_timeout_trap_node_t, trapped) == 0, "TimeoutState.trapped @ +0");
+_Static_assert(offsetof(sl_timeout_trap_node_t, scope_handle) == 8, "TimeoutState.scope_handle @ +8");
+_Static_assert(offsetof(sl_timeout_trap_node_t, next) == 16, "TimeoutState.next @ +16");
+_Static_assert(sizeof(sl_timeout_trap_node_t) == 24, "TimeoutState intrusive prefix is 24B");
+
+static keel_lightlock_t g_timeout_trap_lock;
+static _Atomic uint32_t g_timeout_trap_count;
+static sl_timeout_trap_node_t* g_timeout_trap_head;
+
+bool keel_task_timeout_trap_register(int64_t scope_handle, int64_t node_addr) {
+    if (!scope_handle || !node_addr) return false;
+    sl_timeout_trap_node_t* node = (sl_timeout_trap_node_t*)(uintptr_t)node_addr;
+    atomic_init(&node->trapped, 0);
+    node->scope_handle = (uintptr_t)scope_handle;
+    keel_lightlock_lock(&g_timeout_trap_lock);
+    node->next = g_timeout_trap_head;
+    g_timeout_trap_head = node;
+    atomic_fetch_add_explicit(&g_timeout_trap_count, 1u, memory_order_release);
+    keel_lightlock_unlock(&g_timeout_trap_lock);
+    return true;
+}
+
+void keel_task_timeout_trap_unregister(int64_t scope_handle) {
+    if (!scope_handle) return;
+    if (atomic_load_explicit(&g_timeout_trap_count, memory_order_acquire) == 0u) return;
+    uintptr_t target = (uintptr_t)scope_handle;
+    keel_lightlock_lock(&g_timeout_trap_lock);
+    sl_timeout_trap_node_t** pp = &g_timeout_trap_head;
+    while (*pp) {
+        if ((*pp)->scope_handle == target) {
+            sl_timeout_trap_node_t* removed = *pp;
+            *pp = removed->next;
+            removed->next = NULL;
+            atomic_fetch_sub_explicit(&g_timeout_trap_count, 1u, memory_order_release);
+            break;
+        }
+        pp = &(*pp)->next;
+    }
+    keel_lightlock_unlock(&g_timeout_trap_lock);
+}
+
+static bool sl_timeout_trap_has_scope(uintptr_t scope_handle) {
+    if (!scope_handle) return false;
+    if (atomic_load_explicit(&g_timeout_trap_count, memory_order_acquire) == 0u) return false;
+    bool found = false;
+    keel_lightlock_lock(&g_timeout_trap_lock);
+    for (sl_timeout_trap_node_t* e = g_timeout_trap_head; e != NULL; e = e->next) {
+        if (e->scope_handle == scope_handle) {
+            found = true;
+            break;
+        }
+    }
+    keel_lightlock_unlock(&g_timeout_trap_lock);
+    return found;
+}
+
+static bool sl_timeout_trap_mark(uintptr_t scope_handle) {
+    if (!scope_handle) return false;
+    if (atomic_load_explicit(&g_timeout_trap_count, memory_order_acquire) == 0u) return false;
+    bool marked = false;
+    keel_lightlock_lock(&g_timeout_trap_lock);
+    for (sl_timeout_trap_node_t* e = g_timeout_trap_head; e != NULL; e = e->next) {
+        if (e->scope_handle == scope_handle) {
+            atomic_store_explicit(&e->trapped, 1, memory_order_release);
+            marked = true;
+            break;
+        }
+    }
+    keel_lightlock_unlock(&g_timeout_trap_lock);
+    return marked;
+}
+
+typedef struct {
+    keel_coro_frame_hdr_t* frame;
+    keel_task_ctx_t* ctx;
+} sl_iso_step_arg_t;
+
+static int64_t sl_iso_step_entry(void* raw) {
+    sl_iso_step_arg_t* a = (sl_iso_step_arg_t*)raw;
+    return a->frame->resume_fn ? a->frame->resume_fn(a->frame, a->ctx) : KEEL_POLL_READY;
+}
+
+static keel_trap_decision_t sl_iso_step_decide(void* ctx, const keel_trap_info_t* info,
+                                               bool holding_shared_lock) {
+    (void)ctx;
+    (void)info;
+    return holding_shared_lock ? KEEL_TRAP_DECISION_POISON_AND_ABORT
+                               : KEEL_TRAP_DECISION_ISOLATE_TASK;
+}
+
 static inline keel_coro_frame_hdr_t* frame_parent(const keel_coro_frame_hdr_t* f) {
     keel_async_frame_hdr_t* parent_hdr = f->async_hdr.parent;
     return parent_hdr
@@ -120,7 +221,41 @@ int32_t keel_sl_trampoline_run(keel_task_ctx_t* ctx) {
             if (dst == KEEL_POLL_PENDING) return KEEL_POLL_PENDING;
             if (dst == KEEL_POLL_TAILCALL) continue;
         } else {
-            int32_t st = f->resume_fn ? f->resume_fn(f, ctx) : KEEL_POLL_READY;
+            int32_t st = KEEL_POLL_READY;
+            const uintptr_t scope_key = (uintptr_t)ctx->vthread_scope;
+            if (f->resume_fn && sl_timeout_trap_has_scope(scope_key)) {
+                sl_iso_step_arg_t iso_arg = {.frame = f, .ctx = ctx};
+                int64_t iso_st = KEEL_POLL_READY;
+                keel_trap_info_t trap_info = {0};
+                keel_task_cold_t* cold_ro = keel_task_ctx_cold_ro(ctx);
+                keel_cleanup_node_t* step_floor = cold_ro ? cold_ro->block_on_cleanup_floor : NULL;
+                bool ok = keel_rt_isolate_poll_step(sl_iso_step_entry, &iso_arg,
+                                                    sl_iso_step_decide, NULL,
+                                                    &iso_st, &trap_info, step_floor);
+                if (!ok) {
+                    if (!sl_timeout_trap_mark(scope_key)) {
+                        keel_trap_rethrow(&trap_info);
+                    }
+                    if (ctx->park_cancel_fn) {
+                        void (*cancel_fn)(void*) = ctx->park_cancel_fn;
+                        void* cancel_arg = ctx->park_cancel_arg;
+                        ctx->park_cancel_fn = NULL;
+                        ctx->park_cancel_arg = NULL;
+                        cancel_fn(cancel_arg);
+                    }
+                    ctx->park_kind = KEEL_SL_PARK_NONE;
+                    ctx->park_deadline_ns = 0;
+                    for (keel_coro_frame_hdr_t* cur = ctx->active_frame;
+                         cur != NULL;
+                         cur = frame_parent(cur)) {
+                        cur->flags |= KEEL_CORO_HDR_CANCELLING;
+                    }
+                    return keel_sl_trampoline_cancel(ctx);
+                }
+                st = (int32_t)iso_st;
+            } else {
+                st = f->resume_fn ? f->resume_fn(f, ctx) : KEEL_POLL_READY;
+            }
             if (st == KEEL_POLL_PENDING) return KEEL_POLL_PENDING;
             if (st == KEEL_POLL_TAILCALL) continue;
             /* KEEL_POLL_READY: capture parent BEFORE destroy_fn frees f. */
@@ -429,6 +564,8 @@ typedef struct {
     uint32_t prev_ctx_shield_depth;
     uint64_t prev_ctx_shield_deadline;
     int64_t prev_ctx_shield_cancel_deadline;
+    keel_cleanup_node_t* prev_block_on_floor;
+    bool saved_block_on_floor;
     bool destroy_ctx;
     bool swapped;
     bool cleaned;
@@ -540,6 +677,11 @@ static void block_on_guard_cleanup(void* raw, keel_cleanup_reason_t reason) {
                 }
             }
             g->inherited_cancel_ctx = false;
+        }
+        if (g->saved_block_on_floor) {
+            keel_task_cold_t* cold_ro = keel_task_ctx_cold_ro(ctx);
+            if (cold_ro) cold_ro->block_on_cleanup_floor = g->prev_block_on_floor;
+            g->saved_block_on_floor = false;
         }
         if (g->swapped) {
             g->swapped = false;
@@ -721,6 +863,12 @@ static void block_on_run_guarded(keel_task_ctx_t* ctx, keel_sl_sync_wait_t* sw,
         guard.inner_cleanup_base = &guard_node;
         guard.tail_node = NULL;
         guard.chained_outer_cleanup = false;
+        keel_task_cold_t* cold = keel_task_ctx_cold(ctx);
+        if (cold) {
+            guard.prev_block_on_floor = cold->block_on_cleanup_floor;
+            cold->block_on_cleanup_floor = &guard_node;
+            guard.saved_block_on_floor = true;
+        }
     }
 
     if (outer_lock_depth > 0) {

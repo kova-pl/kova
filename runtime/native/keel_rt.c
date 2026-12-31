@@ -164,6 +164,8 @@ typedef struct keel_isolation_frame {
     void* handler_ctx;
     keel_trap_info_t* trap_out;
     keel_trap_unwind_fn unwind;
+    keel_cleanup_node_t* cleanup_floor;
+    bool has_cleanup_mark;
     uintptr_t detached_nodes[KEEL_ISOLATION_DETACHED_CAPACITY];
     size_t detached_count;
     keel_detached_cleanup_block_t* detached_overflow;
@@ -330,9 +332,26 @@ __declspec(noinline)
 __attribute__((noinline))
 #endif
 #endif
+static keel_cleanup_node_t* enclosing_cleanup_floor(keel_isolation_frame_t* prev,
+                                                    keel_cleanup_node_t* extra_floor) {
+    keel_cleanup_node_t* iso_floor = NULL;
+    for (keel_isolation_frame_t* p = prev; p; p = p->prev) {
+        keel_cleanup_node_t* candidate = p->has_cleanup_mark ? &p->cleanup_mark : p->cleanup_floor;
+        if (!candidate) continue;
+        iso_floor = candidate;
+        break;
+    }
+    if (!iso_floor && !extra_floor) return NULL;
+    for (keel_cleanup_node_t* n = *cleanup_slot(); n; n = n->prev) {
+        if (n == iso_floor || n == extra_floor) return n;
+    }
+    return NULL;
+}
+
 static bool isolate_call(keel_isolated_fn fn, void* arg, keel_trap_handler_fn legacy,
                          keel_trap_decide_fn decide, void* ctx, int64_t* volatile result_out,
-                         keel_trap_info_t* trap_out, keel_trap_unwind_fn unwind) {
+                         keel_trap_info_t* trap_out, keel_trap_unwind_fn unwind,
+                         bool push_cleanup_mark, keel_cleanup_node_t* cleanup_floor) {
     if (result_out) *result_out = 0;
     if (trap_out) *trap_out = (keel_trap_info_t){0};
     if (!fn) return true;
@@ -347,6 +366,10 @@ static bool isolate_call(keel_isolated_fn fn, void* arg, keel_trap_handler_fn le
     frame.handler_ctx = ctx;
     frame.trap_out = trap_out;
     frame.unwind = unwind;
+    frame.cleanup_floor = push_cleanup_mark
+        ? NULL
+        : enclosing_cleanup_floor(frame.prev, cleanup_floor);
+    frame.has_cleanup_mark = push_cleanup_mark;
     frame.detached_count = 0;
     frame.detached_overflow = NULL;
     frame.trapped = false;
@@ -360,11 +383,15 @@ static bool isolate_call(keel_isolated_fn fn, void* arg, keel_trap_handler_fn le
         if (keel_trap_save_regs(&frame.regs)) return false;
 #endif
     }
-    keel_cleanup_push(&frame.cleanup_mark, KEEL_CLEANUP_KIND_DEFER, NULL, NULL);
+    if (push_cleanup_mark) {
+        keel_cleanup_push(&frame.cleanup_mark, KEEL_CLEANUP_KIND_DEFER, NULL, NULL);
+    }
     state->isolation_top = &frame;
     int64_t result = fn(arg);
     state->isolation_top = frame.prev;
-    keel_cleanup_remove(&frame.cleanup_mark);
+    if (push_cleanup_mark) {
+        keel_cleanup_remove(&frame.cleanup_mark);
+    }
     if (frame.trapped) {
         free_detached_cleanup_blocks(&frame);
         return false;
@@ -376,12 +403,23 @@ static bool isolate_call(keel_isolated_fn fn, void* arg, keel_trap_handler_fn le
 bool keel_rt_isolate_call(keel_isolated_fn fn, void* arg,
                           keel_trap_decide_fn decide, void* decide_ctx,
                           int64_t* result_out, keel_trap_info_t* trap_out) {
-    return isolate_call(fn, arg, NULL, decide, decide_ctx, result_out, trap_out, NULL);
+    return isolate_call(fn, arg, NULL, decide, decide_ctx, result_out, trap_out, NULL, true, NULL);
+}
+
+/* Poll-safe isolation for stackless trampoline steps: does NOT inject a
+ * temporary cleanup marker above surviving suspended guards, preserving LIFO
+ * cleanup-pop order across polls while unwinding to `cleanup_floor` on trap. */
+bool keel_rt_isolate_poll_step(keel_isolated_fn fn, void* arg,
+                               keel_trap_decide_fn decide, void* decide_ctx,
+                               int64_t* result_out, keel_trap_info_t* trap_out,
+                               keel_cleanup_node_t* cleanup_floor) {
+    return isolate_call(fn, arg, NULL, decide, decide_ctx, result_out, trap_out, NULL,
+                        false, cleanup_floor);
 }
 
 bool keel_rt_isolate_call_unwind(keel_isolated_fn fn, void* arg, keel_trap_unwind_fn unwind) {
     if (!unwind) keel_rt_fatal_trap("missing trap unwind callback");
-    return isolate_call(fn, arg, NULL, NULL, NULL, NULL, NULL, unwind);
+    return isolate_call(fn, arg, NULL, NULL, NULL, NULL, NULL, unwind, true, NULL);
 }
 
 int64_t keel_rt_trap_try_call(keel_isolated_fn fn, void* arg,
@@ -389,7 +427,7 @@ int64_t keel_rt_trap_try_call(keel_isolated_fn fn, void* arg,
                              int64_t* volatile trapped_out) {
     if (trapped_out) *trapped_out = 0;
     int64_t result;
-    bool ok = isolate_call(fn, arg, on_trap, NULL, handler_ctx, &result, NULL, NULL);
+    bool ok = isolate_call(fn, arg, on_trap, NULL, handler_ctx, &result, NULL, NULL, true, NULL);
     if (!ok && trapped_out) *trapped_out = 1;
     return result;
 }
@@ -567,9 +605,12 @@ static _Noreturn void raise_trap_info(keel_trap_info_t info) {
     info.message = state->last_trap;
 
     keel_cleanup_node_t* ffi_floor = recover ? NULL : active_ffi_cleanup_floor();
+    keel_cleanup_node_t* unwind_floor = recover
+        ? (target->has_cleanup_mark ? &target->cleanup_mark : target->cleanup_floor)
+        : ffi_floor;
     state->unwinding_trap = true;
     const bool tracked = cleanup_unwind_to(
-        recover ? &target->cleanup_mark : ffi_floor, KEEL_CLEANUP_TRAP,
+        unwind_floor, KEEL_CLEANUP_TRAP,
         recover && target->unwind ? target : NULL);
     if (!tracked) {
         /* Language destructors need exact identities. Finish runtime rollback before exiting. */
@@ -590,7 +631,9 @@ static _Noreturn void raise_trap_info(keel_trap_info_t info) {
             keel_rt_fatal_trap("trap unwind callback returned");
         }
         state->isolation_top = target->prev;
-        keel_cleanup_pop(&target->cleanup_mark);
+        if (target->has_cleanup_mark) {
+            keel_cleanup_pop(&target->cleanup_mark);
+        }
 #if defined(_WIN32)
         target->recovering = true;
 #endif
