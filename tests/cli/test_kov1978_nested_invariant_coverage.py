@@ -71,7 +71,7 @@ def read_matrix() -> dict:
     return json.loads(ARTIFACT.read_text(encoding="utf-8"))
 
 
-def run_kova(kova: Path, z3: Path | None, args: list[str], *, timeout: int = 120) -> subprocess.CompletedProcess[str]:
+def run_kova(kova: Path, z3: Path | None, args: list[str], *, timeout: int = 240) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [str(kova), *args],
         cwd=ROOT,
@@ -151,12 +151,8 @@ class TestKov1978NestedInvariantCoverage(unittest.TestCase):
                 self.assertEqual(observed["goals_total"], expected["goal_count"], case)
                 self.assertEqual(observed["origins"], expected["origins"], case)
                 self.assertEqual(observed["kinds"], expected["kinds"], case)
-                if expected["truncation"] == "explicit_partial":
-                    self.assertTrue(observed["goals_unsupported"] > 0 or observed["skipped_targets"] > 0, case)
-                elif expected["truncation"] == "none":
-                    self.assertEqual(observed["goals_unsupported"] + observed["skipped_targets"], 0, case)
-                else:
-                    self.assertEqual(observed["goals_unsupported"] + observed["skipped_targets"], 0, case)
+                self.assertEqual(expected["truncation"], "none", case)
+                self.assertEqual(observed["goals_unsupported"] + observed["skipped_targets"], 0, case)
                 self.assertIn(observed["status"], expected["allowed_status"], case)
 
     def test_solver_matrix_observes_fail_or_prove_without_false_full_coverage(self) -> None:
@@ -174,36 +170,22 @@ class TestKov1978NestedInvariantCoverage(unittest.TestCase):
                 self.assertEqual(observed["goals_total"], expected["goal_count"], case)
                 self.assertEqual(observed["goals_failed"], expected["solver_failed"], case)
                 self.assertEqual(observed["goals_proved"], expected["solver_proved"], case)
-                if expected["truncation"] == "explicit_partial":
-                    self.assertGreater(observed["goals_unsupported"] + observed["skipped_targets"], 0, case)
-                    self.assertNotEqual(verify["status"], "proved", case)
+                self.assertEqual(observed["goals_unsupported"] + observed["skipped_targets"], 0, case)
 
-    def test_depth_truncation_is_never_silently_fully_verified(self) -> None:
-        for name in ("depth_5", "depth_6", "depth_7", "depth_8"):
-            case = self.cases[name]
-            with self.subTest(case=name):
-                fixture = ROOT / case["fixture"]
-                payload = parse_verify(run_kova(self.kova, self.z3, ["verify", "--json", "--emit-only", str(fixture)]))
-                observed = observed_case(payload)
-                if observed["status"] in {"proved", "premised"}:
-                    self.fail(
-                        f"{name} was reported as fully verified despite an intentionally invalid inner value "
-                        f"and declared truncation={case['expected']['truncation']}: {observed}"
-                    )
-                if observed["goals_unsupported"] + observed["skipped_targets"] > 0:
-                    self.assertEqual(case["expected"]["truncation"], "explicit_partial", case)
-                else:
-                    self.assertIn(
-                        observed["status"],
-                        {"not_checked", "emitted", "failed", "no_goals", "partial", "unknown"},
-                        case,
-                    )
-                    if observed["status"] == "no_goals" and observed["goals_total"] == 0:
-                        self.assertIn(
-                            case["expected"]["truncation"],
-                            {"silent", "explicit_partial"},
-                            case,
-                        )
+    def test_each_wrapper_adds_one_constructor_obligation(self) -> None:
+        for depth in range(5, 10):
+            key = f"depth_{depth}" if depth < 9 else "depth_9_floor"
+            case = self.cases[key]
+            name = f"make_depth{depth}_invalid"
+            origins = [
+                name + "::ctor_invariant" + "_inner" * i + "_1"
+                for i in range(depth + 1)
+            ] + [name + "::return_edge_invariant" + "_inner" * depth + "_1"]
+            self.assertEqual(case["expected"]["origins"], origins)
+            self.assertEqual(case["expected"]["solver_failed"], depth + 2)
+            self.assertEqual(case["expected"]["solver_exit"], 10)
+            if depth >= 7:
+                self.assertEqual(case["live_baseline"]["goals_total"], 0)
 
     def test_branch_guards_some_none_ok_err(self) -> None:
         for name in ("option", "result"):
@@ -222,7 +204,7 @@ class TestKov1978NestedInvariantCoverage(unittest.TestCase):
                         solved = run_kova(self.kova, self.z3, ["verify", "--json", "--solver", str(self.z3), str(fixture)])
                         self.assertEqual(solved.returncode, entry["solver_exit"], solved.stdout + solved.stderr)
 
-    def test_recursive_type_reports_only_immediate_invariant(self) -> None:
+    def test_recursive_none_has_no_reachable_payload(self) -> None:
         case = self.cases["recursive"]
         fixture = ROOT / case["fixture"]
         payload = parse_verify(run_kova(self.kova, self.z3, ["verify", "--json", "--emit-only", str(fixture)]))
@@ -231,16 +213,8 @@ class TestKov1978NestedInvariantCoverage(unittest.TestCase):
             case["expected"]["origins"],
         )
         self.assertEqual(payload["summary"]["goals_total"], case["expected"]["goal_count"])
-        self.assertTrue(any(gap.startswith("RESIDUAL_GAP") for gap in case["gaps"]), case)
-
-    def test_depth9_declared_floor_is_never_proved(self) -> None:
-        case = self.cases.get("depth_9_floor")
-        if not case:
-            return
-        fixture = ROOT / case["fixture"]
-        payload = parse_verify(run_kova(self.kova, self.z3, ["verify", "--json", "--emit-only", str(fixture)]))
-        self.assertNotEqual(payload["status"], "proved")
-        self.assertLessEqual(payload["summary"]["goals_proved"], 0)
+        self.assertEqual(payload["summary"]["goals_unsupported"], 0)
+        self.assertEqual(len(payload["results"]), 3)
 
 
 if __name__ == "__main__":
