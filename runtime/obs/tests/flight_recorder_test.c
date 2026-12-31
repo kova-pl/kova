@@ -219,6 +219,77 @@ static void test_edge_removal_during_fatal(keel_obs_shm_header_t* mapping) {
     }
 }
 
+static void test_bounded_owners(keel_obs_shm_header_t* mapping) {
+    _Alignas(8) unsigned char locks[8] = {0};
+    flight_registry_t* r = atomic_load(&process_flight_writer)->registry;
+    assert(r && r->version == 2);
+    uint64_t before = r->lock_tracking_overflow;
+    for (unsigned i = 0; i < 5; ++i)
+        keel_obs_flight_comutex(locks+i, 10+i, KEEL_FLIGHT_MUTEX_ACQUIRE);
+    assert(r->lock_tracking_overflow == before + 1);
+    obs_lock_cell_t* first = NULL;
+    unsigned held = 0;
+    for (size_t i = 0; i < sizeof(r->cells) / sizeof(r->cells[0]); ++i) {
+        obs_lock_cell_t* c = r->cells+i;
+        if (c->state != OBS_LOCK_HELD) continue;
+        assert(c->owner_task >= 10 && c->owner_task < 14);
+        if (c->owner_task == 10) first = c;
+        ++held;
+    }
+    assert(first && held == 4);
+    obs_lock_lifecycle_t observed;
+    ++first->version;
+    assert(!flight_held(first, (uintptr_t)locks, &observed));
+    ++first->version;
+    uint64_t previous = first->resource_gen;
+    for (unsigned i = 0; i < 4; ++i)
+        keel_obs_flight_comutex(locks+i, 10+i, KEEL_FLIGHT_MUTEX_RELEASE);
+    flight_collect_edges();
+
+    // Keep the waiter parked across address reuse. Even the same owner and
+    // hold number must not make an old wait refer to the new lock.
+    keel_obs_flight_comutex(locks, 0, KEEL_FLIGHT_MUTEX_INIT);
+    keel_obs_flight_comutex(locks, 10, KEEL_FLIGHT_MUTEX_ACQUIRE);
+    keel_obs_flight_comutex(locks, 11, KEEL_FLIGHT_MUTEX_WAIT);
+    keel_obs_flight_comutex(locks, 11, KEEL_FLIGHT_MUTEX_PARK);
+    flight_collect_edges();
+    assert(mapping->lock_edge_count == 1 && first->hold_gen == 1);
+    assert(first->resource_gen != previous);
+    previous = first->resource_gen;
+    keel_obs_flight_comutex(locks, 10, KEEL_FLIGHT_MUTEX_RELEASE);
+    keel_obs_flight_comutex(locks, 0, KEEL_FLIGHT_MUTEX_INIT);
+    keel_obs_flight_comutex(locks, 10, KEEL_FLIGHT_MUTEX_ACQUIRE);
+    flight_collect_edges();
+    assert(first->resource_gen != previous && first->hold_gen == 1);
+    assert(r->waits[11] && !mapping->lock_edge_count);
+    previous = first->resource_gen;
+    keel_obs_flight_comutex(locks, 11, KEEL_FLIGHT_MUTEX_RETIRE);
+    keel_obs_flight_comutex(locks, 10, KEEL_FLIGHT_MUTEX_RELEASE);
+
+    // Neither a stopped collector nor a publisher interrupted on its fatal
+    // guard can participate in an application lock's progress.
+    assert(!observe_fatal_guard(&flight_fatal_busy, memory_order_acquire));
+    for (unsigned i = 0; i < 1000000; ++i) {
+        keel_obs_flight_comutex(locks, 0, KEEL_FLIGHT_MUTEX_INIT);
+        keel_obs_flight_comutex(locks, 10, KEEL_FLIGHT_MUTEX_ACQUIRE);
+        assert(flight_held(first, (uintptr_t)locks, &observed));
+        assert(observed.resource_gen != previous && observed.hold_gen == 1);
+        previous = observed.resource_gen;
+        if (!(i % 256)) {
+            keel_obs_flight_comutex(locks, 11, KEEL_FLIGHT_MUTEX_WAIT);
+            keel_obs_flight_comutex(locks, 11, KEEL_FLIGHT_MUTEX_PARK);
+            keel_obs_flight_comutex(locks, 11, KEEL_FLIGHT_MUTEX_RETIRE);
+            assert(!r->waits[11]);
+        }
+        keel_obs_flight_comutex(locks, 10, KEEL_FLIGHT_MUTEX_RELEASE);
+        assert(first->state == OBS_LOCK_FREE);
+    }
+    atomic_flag_clear_explicit(&flight_fatal_busy, memory_order_release);
+    assert(r->lock_tracking_overflow > before + 1);
+    flight_collect_edges();
+    assert(!mapping->lock_edge_count);
+}
+
 static void test_process_recorder(const char* dir, const char* path) {
     assert(unsetenv("KEEL_OBS_FLIGHT_RECORDER") == 0);
     keel_obs_flight_start();
@@ -228,6 +299,7 @@ static void test_process_recorder(const char* dir, const char* path) {
     assert(fd >= 0);
     test_fatal_during_secondary_close(mapping);
     test_edge_removal_during_fatal(mapping);
+    test_bounded_owners(mapping);
     flight_start_watchdog(mapping);
     const int wake = flight_watchdog_wake;
     assert(wake >= 0);

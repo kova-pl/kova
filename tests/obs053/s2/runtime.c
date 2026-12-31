@@ -1,0 +1,258 @@
+// Run with run.sh against the same archives as the metered M23 suite.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include "rt_execution_facts.h"
+#include "rt_sched_tpc.h"
+#include "kova_obs_internal.h"
+#include "kova/runtime/rt_sync.h"
+#include <assert.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdlib.h>
+
+_Static_assert(sizeof(keel_task_envelope_64b_t) == 64, "task envelope");
+_Static_assert(offsetof(keel_sl_task_layout_t, bytes) == 256, "task platform offset");
+extern int32_t kova_sl_local_step(keel_sl_sched_t*);
+extern uint32_t kova_replay_wake_decision_v1(uint32_t);
+static const uint64_t high = UINT64_C(0x100000007);
+
+static keel_sched_obs_worker_t cursor;
+static atomic_bool done;
+static _Atomic uint32_t observed_generation;
+static void* scan(void* unused) {
+    (void)unused;
+    uint32_t generation = 0;
+    do {
+        keel_obs_entity_snap_t s;
+        if (kova_sched_obs_read_cell(&cursor, 0, UINT64_MAX, 0, &s)) {
+            assert(s.entity_id && s.generation >= generation && s.worker_id == 37);
+            generation = s.generation;
+            observed_generation = generation;
+        }
+    } while (!done);
+    return NULL;
+}
+
+static void lifetime(void) {
+    ready_sched_t* scheduler = calloc(1, sizeof(*scheduler));
+    assert(scheduler && kova_sched_obs_init(&cursor, scheduler, 37));
+    ready_task_t* tasks = calloc(513, sizeof(*tasks));
+    assert(tasks);
+    for (unsigned i = 0; i < 513; ++i) kova_sched_obs_register(&cursor, tasks+i);
+    assert(cursor.slots == 512 && cursor.missed_slots == 1 && !tasks[512].obs_slot);
+    uint64_t cutoff = cursor.births;
+    for (unsigned i = 0; i < 513; ++i) kova_sched_obs_retire(tasks+i);
+    free(tasks);
+    pthread_t thread;
+    assert(!pthread_create(&thread, NULL, scan, NULL));
+    for (unsigned i = 0; i < 20000; ++i) {
+        ready_task_t* task = calloc(1, sizeof(*task));
+        assert(task);
+        kova_sched_obs_register(&cursor, task);
+        assert(task->obs_slot == cursor.cells);
+        keel_obs_entity_snap_t s;
+        assert(!kova_sched_obs_read_cell(&cursor, 0, cutoff, 0, &s));
+        // Require the reader to observe repeated reuse while leaving the
+        // intervening retire/free cycles unsynchronized with its scans.
+        if (i % 256 == 0)
+            while (observed_generation < task->progress.generation) sched_yield();
+        kova_sched_obs_retire(task);
+        free(task);
+        assert(!kova_sched_obs_read_cell(&cursor, 0, UINT64_MAX, 0, &s));
+    }
+    done = true;
+    assert(!pthread_join(thread, NULL));
+    kova_sched_obs_destroy(&cursor);
+    free(scheduler);
+}
+
+static void* run(void* arg) {
+    ++*(int*)arg;
+    return NULL;
+}
+
+static void admission(void) {
+    int count = 0;
+    keel_sl_sched_t* sched = keel_sl_sched_create_local(1);
+    assert(sched);
+    KovaExecutionMeter meter = {0};
+    kova_execution_set_diagnostic_capacity(0);
+    uint64_t missing = kova_execution_missing_count();
+    assert(kova_sl_spawn_metered(sched, (uintptr_t)run, &count, NULL, false, &meter));
+    assert(!keel_sl_sched_stats(sched).active && !count);
+    assert(!keel_sl_sched_spawn(sched, run, &count));
+    assert(kova_sl_local_step(sched) == 1 && count == 1);
+    kova_meter_init(&meter, 17, 5, 0);
+    assert(!kova_sl_spawn_metered(sched, (uintptr_t)run, &count, NULL, false, &meter));
+    assert(kova_sl_local_step(sched) == 1 && count == 2);
+    assert(kova_execution_missing_count() == missing + 2);
+    assert(!keel_sl_sched_stats(sched).active && meter.phase == KOVA_FINISHED);
+    keel_sl_sched_destroy(sched);
+    kova_execution_set_diagnostic_capacity(1);
+    uintptr_t key = (uintptr_t)&count;
+    assert(kova_execution_attach_v2(key, NULL, 17, high, KOVA_METER_DIAGNOSTIC) == KOVA_METER_ATTACHED);
+    kova_execution_set_diagnostic_capacity(0);
+    assert(kova_execution_attached(key, high));
+    kova_execution_phase_v2(key, high, KOVA_FINISHED);
+    assert(!kova_execution_attached(key, high));
+    kova_execution_set_diagnostic_capacity(1);
+    assert(kova_execution_attach_v2(key, NULL, 18, high+1, KOVA_METER_DIAGNOSTIC) == KOVA_METER_ATTACHED);
+    kova_execution_phase_v2(key, high, KOVA_FINISHED);
+    assert(kova_execution_attached(key, high+1));
+    kova_execution_phase_v2(key, high+1, KOVA_FINISHED);
+    assert(!kova_execution_attached(key, high+1));
+    kova_execution_set_diagnostic_capacity(4096);
+}
+
+static void simulated_io(void) {
+    keel_io_loop_t* loop = keel_io_loop_create_simulated();
+    assert(loop);
+    keel_io_result_t result = {3, KEEL_IO_OK};
+    keel_iobuf_t* buf = keel_iobuf_alloc(4);
+    keel_inflight_io_t* io = keel_io_submit_read(loop, 0, &buf, 0);
+    assert(io && !buf);
+    uint64_t old = keel_io_inflight_id(io);
+    keel_io_cancel_inflight(io);
+    assert(keel_io_sim_post_cqe(loop, old, result));
+    assert(keel_io_reap_orphans(loop) == 1);
+    buf = keel_iobuf_alloc(4);
+    io = keel_io_submit_read(loop, 0, &buf, 0);
+    assert(io && !buf);
+    uint64_t next = keel_io_inflight_id(io);
+    assert(next != old && next % 64 == old % 64);
+    assert(!keel_io_sim_post_cqe(loop, old, result));
+    assert(keel_io_sim_post_cqe(loop, next, result));
+    assert(!keel_io_sim_post_cqe(loop, next, result));
+    keel_io_reap_orphans(loop);
+    assert(!keel_io_await_inflight(io, &result, &buf));
+    assert(result.transferred == 3 && keel_iobuf_free(buf));
+    assert(keel_io_loop_destroy(loop));
+}
+
+static atomic_bool started, release;
+static void block_owner(void* unused) {
+    (void)unused;
+    assert(!kova_obs_bind_v3(1, NULL));
+    started = true;
+    while (!release) sched_yield();
+}
+static void discard(void* arg) { ++*(int*)arg; }
+static void unexpected(void* arg) { (void)arg; abort(); }
+
+static void mailbox(void) {
+    int discarded = 0;
+    kova_tpc_group_t* g = kova_tpc_start(1, 8, false);
+    assert(g && !kova_tpc_send(g, 0, block_owner, NULL, NULL));
+    while (!started) sched_yield();
+    assert(!kova_tpc_send(g, 0, discard, NULL, &discarded));
+    assert(!kova_tpc_send(g, 0, unexpected, discard, &discarded));
+    kova_tpc_cancel_pending(g);
+    release = true;
+    kova_tpc_shutdown(g);
+    assert(kova_tpc_join(g));
+    assert(discarded == 2);
+    kova_tpc_destroy(g);
+}
+
+static void edges(void) {
+    obs_identity_v3_t id = obs_task_identity(high, NULL);
+    uint16_t delivery = obs_enqueue(id, 11, 2, 1, 123, 42, 1);
+    assert(delivery);
+    obs_transfer(delivery, 7, 37, 1, 1);
+    obs_dequeue(delivery);
+    obs_mutex(123, high+1, 81, 1, 0, 0);
+    obs_mutex(123, high, 81, 2, 1, 43);
+    obs_mutex(123, high+1, 81, 1, 3, 0);
+    obs_mutex(123, high, 81, 3, 0, 0);
+    obs_mutex(123, high, 81, 3, 3, 0);
+    obs_episode(OBS_ARENA, 99, high, 1024, 1024, 1);
+    obs_episode(OBS_ARENA + 1, 99, high, 0, 1024, 2);
+    obs_episode(OBS_CANCEL, 100, high, 1, 0, 2);
+    obs_episode(OBS_CANCEL + 1, 100, high, 0, 0, 2);
+    keel_mpmc_chan_t* ch = keel_mpmc_chan_create(2);
+    int64_t v;
+    assert(ch && keel_mpmc_chan_try_send(ch, 41) && keel_mpmc_chan_try_recv(ch, &v) && v == 41);
+    assert(!keel_mpmc_chan_try_recv(ch, &v));
+    keel_mpmc_chan_destroy(ch);
+    simulated_io();
+    mailbox();
+}
+
+static void verify(void) {
+    uint32_t pairs = 0;
+    unsigned canceled_io = 0, canceled_mail = 0, missing = 0;
+    bool full = false, duration = false;
+    obs_segment_t* source = obs.writers[0].segments[0];
+    for (unsigned w = 0; w < 2; ++w) {
+        obs_segment_t* s = obs.writers[w].segments[0];
+        for (uint32_t i = 0; i < s->frame.record_count; ++i) {
+            uint16_t k = s->records[i].event_kind;
+            obs_extension_v3_t e = s->ext[i];
+            if (k == 0x100f) {
+                assert(s->ids[i].task_id64 && s->ids[i].incarnation);
+                ++missing;
+            }
+            if (s->ids[i].task_id64 == high) {
+                assert(s->ids[i].token == s->records[i].task_id && s->ids[i].incarnation == high);
+                full = true;
+            }
+            if (k == 0x100c && s->records[i].loc_id == 222)
+                duration = s->records[i].arg0 == 80000;
+            if (k < OBS_SPAWN || k > OBS_CANCEL+1 || !(k & 1)) continue;
+            assert((e.flags & (OBS_TERMINAL|OBS_TICKET)) == (OBS_TERMINAL|OBS_TICKET));
+            if (!(e.flags & (OBS_CANCELLED | OBS_WIN))) continue;
+            unsigned matches = 0;
+            for (uint32_t j = 0; j < source->frame.record_count; ++j) {
+                obs_extension_v3_t b = source->ext[j];
+                if (source->records[j].event_kind == k-1 && b.op_ticket == e.op_ticket &&
+                    b.resource_incarnation == e.resource_incarnation && b.wait_gen == e.wait_gen)
+                    ++matches;
+            }
+            assert(matches == 1);
+            if (e.flags & OBS_CANCELLED) {
+                assert(!(e.flags & OBS_WIN));
+                if (k == OBS_TPC+1) ++canceled_mail;
+                if (k == OBS_IO+1) ++canceled_io;
+                continue;
+            }
+            pairs |= 1u << ((k - OBS_SPAWN) / 2);
+        }
+    }
+    assert(full && duration && missing == 2);
+    assert(pairs == (1u << ((OBS_CANCEL - OBS_SPAWN) / 2 + 1)) - 1);
+    assert(canceled_io == 1 && canceled_mail == 1);
+}
+
+static void heartbeat(void) {
+    obs_poll_frame_t outer, inner;
+    uint64_t now = keel_monotonic_now_ns();
+    obs_poll_enter(&outer, now, 222);
+    outer.identity = obs_task_identity(high, NULL);
+    obs_live_publish(&outer, now);
+    obs_live_sample_t sample;
+    unsigned i = 0;
+    while (i < OBS_LIVE_CAPACITY && !obs_live_read(i, now+999, &sample)) ++i;
+    assert(i < OBS_LIVE_CAPACITY && sample.task_id64 == high && sample.lower_bound_ns == 999);
+    obs_poll_enter(&inner, now+10000, 111);
+    obs_poll_leave(now+30000, 0);
+    assert(obs_live_read(i, now+30001, &sample));
+    assert(sample.task_id64 == high && sample.poll_seq == outer.sequence && sample.site_id == 222);
+    assert(obs_poll_leave(now+100000, 0) == high);
+    assert(!obs_live_read(i, now+100001, &sample));
+}
+
+int main(void) {
+    lifetime();
+    assert(kova_replay_wake_decision_v1(0) == 1 && kova_replay_wake_decision_v1(1) == 1);
+    assert(kova_replay_wake_decision_v1(2) == 3 && kova_replay_wake_decision_v1(3) == 3);
+    kova_obs_config_v3_t cfg = {.abi_size=sizeof(cfg), .expected_producers=2,
+        .slots_per_segment=256, .segments_per_producer=4, .max_readers=1};
+    assert(!kova_obs_init_v3(&cfg, 123, NULL) && !kova_obs_bind_v3(0, NULL));
+    admission();
+    edges();
+    heartbeat();
+    verify();
+    kova_obs_ring_test_reset();
+    return 0;
+}
