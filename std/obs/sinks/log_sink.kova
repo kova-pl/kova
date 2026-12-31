@@ -511,7 +511,7 @@ impl ObsExporter for LogSink {
     fn export_batch(mut self, batch: ObsBatchView) -> Result[void, ObsExportErr] {
         // Snapshot immutable formatting config under lock, then format and invoke
         // any user callback OUTSIDE the lock to prevent callback reentrancy deadlocks.
-        let cfg = self.state.with_lock(|mut s| -> LogSinkConfigSnapshot {
+        let Some(cfg) = self.state.with_lock_panic_safe(|mut s| -> LogSinkConfigSnapshot {
             s.dropped_reported = batch.dropped_events
             return LogSinkConfigSnapshot {
                 format: s.format,
@@ -520,7 +520,9 @@ impl ObsExporter for LogSink {
                 has_callback: s.has_callback,
                 callback: s.callback,
             }
-        })
+        }) else {
+            return Err(ObsExportErr.TimedOut)
+        }
 
         let default_redaction = RedactionPolicy.default()
         let mut rendered = Vec[String].with_capacity(batch.records.len())
@@ -547,38 +549,46 @@ impl ObsExporter for LogSink {
             return Ok(void)
         }
         let lines_view = rendered.as_slice()
-        self.state.with_lock(|mut s| -> void {
+        let Some(_) = self.state.with_lock_panic_safe(|mut s| -> void {
             let mut j: i64 = 0
             while j < lines_view.len() {
                 s.lines.push(lines_view[j])
                 s.written_records = s.written_records.wrapping_add(1)
                 j += 1
             }
-        })
+        }) else {
+            return Err(ObsExportErr.TimedOut)
+        }
         return Ok(void)
     }
 
     @no_suspend
     fn export_slice(mut self, slice: CausalSliceView) -> Result[void, ObsExportErr] {
         let line = format_slice_summary(slice)
-        let (has_cb, cb) = self.state.with_lock(|mut s| -> (bool, LogLineCallback) {
+        let Some((has_cb, cb)) = self.state.with_lock_panic_safe(|mut s| -> (bool, LogLineCallback) {
             return (s.has_callback, s.callback)
-        })
+        }) else {
+            return Err(ObsExportErr.TimedOut)
+        }
         if has_cb {
             cb(line)?
         }
-        self.state.with_lock(|mut s| -> void {
+        let Some(_) = self.state.with_lock_panic_safe(|mut s| -> void {
             s.lines.push(line)
             s.written_slices = s.written_slices.wrapping_add(1)
-        })
+        }) else {
+            return Err(ObsExportErr.TimedOut)
+        }
         return Ok(void)
     }
 
     @no_suspend
     fn flush(mut self) -> Result[void, ObsExportErr] {
-        self.state.with_lock(|mut s| -> void {
+        let Some(_) = self.state.with_lock_panic_safe(|mut s| -> void {
             s.flushes = s.flushes.wrapping_add(1)
-        })
+        }) else {
+            return Err(ObsExportErr.TimedOut)
+        }
         return Ok(void)
     }
 }

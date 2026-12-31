@@ -458,7 +458,7 @@ impl ObsExporter for OtelSink {
     @no_suspend
     fn export_batch(mut self, batch: ObsBatchView) -> Result[void, ObsExportErr] {
         let default_redaction = RedactionPolicy.default()
-        let res = self.state.with_lock(|mut s| -> Result[void, ObsExportErr] {
+        let res = self.state.with_lock_panic_safe(|mut s| -> Result[void, ObsExportErr] {
             if !s.enabled {
                 s.disabled_skipped_batches = s.disabled_skipped_batches.wrapping_add(1)
                 return Ok(void)
@@ -583,13 +583,16 @@ impl ObsExporter for OtelSink {
             s.exported_metrics = s.exported_metrics.wrapping_add(metric_count)
             return Ok(void)
         })
-        return res
+        return match res {
+            Some(inner) => inner,
+            None => Err(ObsExportErr.TimedOut),
+        }
     }
 
     @no_suspend
     fn export_slice(mut self, slice: CausalSliceView) -> Result[void, ObsExportErr] {
         let safe_reason = sanitize_message(slice.header.trigger_reason, RedactionPolicy.default()).value
-        let res = self.state.with_lock(|mut s| -> Result[void, ObsExportErr] {
+        let res = self.state.with_lock_panic_safe(|mut s| -> Result[void, ObsExportErr] {
             if !s.enabled {
                 s.disabled_skipped_batches = s.disabled_skipped_batches.wrapping_add(1)
                 return Ok(void)
@@ -629,14 +632,19 @@ impl ObsExporter for OtelSink {
             s.exported_slices = s.exported_slices.wrapping_add(1)
             return Ok(void)
         })
-        return res
+        return match res {
+            Some(inner) => inner,
+            None => Err(ObsExportErr.TimedOut),
+        }
     }
 
     @no_suspend
     fn flush(mut self) -> Result[void, ObsExportErr] {
-        self.state.with_lock(|mut s| -> void {
+        let Some(_) = self.state.with_lock_panic_safe(|mut s| -> void {
             s.flushes = s.flushes.wrapping_add(1)
-        })
+        }) else {
+            return Err(ObsExportErr.TimedOut)
+        }
         return Ok(void)
     }
 }

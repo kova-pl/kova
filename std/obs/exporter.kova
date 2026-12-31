@@ -63,7 +63,7 @@ fn sink_spin_payload_ptr[T](payload_addr: i64) -> *mut T {
 /// Non-suspending cross-thread refcounted handle guarded by an atomic TTAS spinlock.
 /// Reserved strictly for internal built-in sinks whose critical sections are pure
 /// `@no_suspend` in-memory operations (never user callbacks, I/O, or blocking waits).
-@doc(hidden)
+@internal
 @unique
 pub struct SinkSpinHandle[T] {
     cell: i64,
@@ -115,6 +115,29 @@ impl[T] SinkSpinHandle[T] {
         defer atomic_store_u64(lock_addr, 0, .Release)
         let payload = sink_spin_payload_ptr[T](sink_spin_load_i64(self.cell, SINK_SPIN_OFF_PAYLOAD))
         return unsafe { f(mut *payload) }
+    }
+
+    @inline(always)
+    @effects_of(f)
+    pub fn try_with_lock[R](self, f: fn(mut T) -> R) -> Option[R] {
+        let lock_addr = sink_spin_word(self.cell, SINK_SPIN_OFF_LOCK)
+        if !atomic_cmpxchg_u64_raw(lock_addr, 0, 1, 0) {
+            return None
+        }
+        defer atomic_store_u64(lock_addr, 0, .Release)
+        let payload = sink_spin_payload_ptr[T](sink_spin_load_i64(self.cell, SINK_SPIN_OFF_PAYLOAD))
+        return Some(unsafe { f(mut *payload) })
+    }
+
+    /// Use non-blocking `try_with_lock` during `FlushReason.FatalPanic` so an independent
+    /// thread holding a sink spinlock can never block or bypass the panic-flush deadline.
+    @inline(always)
+    @effects_of(f)
+    pub fn with_lock_panic_safe[R](self, f: fn(mut T) -> R) -> Option[R] {
+        if is_in_panic_flush() {
+            return self.try_with_lock[R](f)
+        }
+        return Some(self.with_lock[R](f))
     }
 }
 
@@ -332,6 +355,17 @@ fn exporter_callback_depth_slot() -> Local[i64] {
 @no_suspend
 pub fn is_in_exporter_callback() -> bool {
     return exporter_callback_depth_slot().get_or(0) > 0
+}
+
+fn panic_flush_depth_slot() -> Local[i64] {
+    return Local[i64].named("std.obs.exporter.panic_flush_depth")
+}
+
+/// Returns true while executing inside a `FlushReason.FatalPanic` flush scope.
+@internal
+@no_suspend
+pub fn is_in_panic_flush() -> bool {
+    return panic_flush_depth_slot().get_or(0) > 0
 }
 
 @no_suspend
@@ -1391,6 +1425,18 @@ impl ObsPipeline {
         let mut failed_hooks: i64 = 0
         let mut succeeded_hooks: i64 = 0
 
+        let is_panic_flush = match reason {
+            FlushReason.FatalPanic => true,
+            _ => false,
+        }
+        let pf_prev = if is_panic_flush { panic_flush_depth_slot().get_or(0) } else { 0 }
+        let pf_bind = if is_panic_flush { panic_flush_depth_slot().__push(pf_prev + 1) } else { 0 }
+        defer {
+            if is_panic_flush {
+                Local[i64].__pop(pf_bind)
+            }
+        }
+
         // Drain channel-by-channel in bounded chunks while checking the timeout deadline.
         let ch_count = self.channels.len()
         let mut keep_draining = true
@@ -1418,6 +1464,10 @@ impl ObsPipeline {
                         Err(ObsExportErr.Cancelled) => {},
                         Err(_) => { failed_hooks += 1 },
                     }
+                    if deadline_ns > 0 && monotonic_u64() >= deadline_ns {
+                        timed_out = true
+                        break
+                    }
                 }
                 idx += 1
             }
@@ -1427,6 +1477,9 @@ impl ObsPipeline {
         // Drain any remaining map snapshots / frozen slices if still within budget.
         if !timed_out && (self.pending_maps.len() > 0 || self.pending_slices.len() > 0) {
             let _ = self.drain_batch(self.ring_cap, monotonic_u64())
+            if deadline_ns > 0 && monotonic_u64() >= deadline_ns {
+                timed_out = true
+            }
         }
 
         // Flush each non-cancelled channel if budget remains.
@@ -1461,6 +1514,11 @@ impl ObsPipeline {
                             flush_errors = flush_errors.wrapping_add(1)
                             failed_hooks += 1
                         },
+                    }
+                    if deadline_ns > 0 && monotonic_u64() >= deadline_ns {
+                        channels[i].timed_out_count = channels[i].timed_out_count.wrapping_add(1)
+                        timed_out = true
+                        break
                     }
                     i += 1
                 }
@@ -1892,6 +1950,10 @@ fn run_flush_snapshot_panic_bounded(move snap: FlushSnapshot, timeout_ns: u64) -
     let mut reentry_rej: u64 = 0
     let mut timed_out = false
 
+    let pf_prev = panic_flush_depth_slot().get_or(0)
+    let pf_bind = panic_flush_depth_slot().__push(pf_prev + 1)
+    defer Local[i64].__pop(pf_bind)
+
     let FlushSnapshot { hooks: move hooks, pipelines: move pipelines } = move snap
     let mut i: i64 = 0
     while i < hooks.len() {
@@ -1914,6 +1976,10 @@ fn run_flush_snapshot_panic_bounded(move snap: FlushSnapshot, timeout_ns: u64) -
                 reentry_rej = reentry_rej.wrapping_add(1)
             },
             Err(_) => { failed += 1 },
+        }
+        if deadline_ns > 0 && monotonic_u64() >= deadline_ns {
+            timed_out = true
+            break
         }
         i += 1
     }
@@ -1941,7 +2007,7 @@ fn run_flush_snapshot_panic_bounded(move snap: FlushSnapshot, timeout_ns: u64) -
         exported = exported.wrapping_add(exp_n)
         unexported = unexported.wrapping_add(unexp_n)
         reentry_rej = reentry_rej.wrapping_add(re_n)
-        if to_flag { timed_out = true }
+        if to_flag || (deadline_ns > 0 && monotonic_u64() >= deadline_ns) { timed_out = true }
         handle.drop()
         p_i += 1
     }

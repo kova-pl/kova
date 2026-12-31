@@ -27,7 +27,8 @@ import std.obs.exporter.{
     FlushReason, ObsExportErr, ObsExporter, ObsOverflowPolicy, ObsPipeline,
     PipelineFlushGuard, SyncFlushRegistry, register_pipeline_for_sync_flush,
     register_sync_flush_hook, registered_flush_hook_count, sync_flush_on_exit,
-    sync_flush_on_panic, unregister_pipeline_flush, unregister_sync_flush_hook,
+    sync_flush_on_panic, sync_flush_on_panic_bounded, unregister_pipeline_flush,
+    unregister_sync_flush_hook,
     with_sync_flush_registry,
 }
 import std.obs.logging.fields.{LogFields, with_log_fields}
@@ -131,7 +132,7 @@ impl ObsExporter for MockHttpJsonExporter {
 
     @no_suspend
     fn export_batch(mut self, batch: ObsBatchView) -> Result[void, ObsExportErr] {
-        let res = self.state.with_lock(|mut s| -> Result[void, ObsExportErr] {
+        let res = self.state.try_with_lock(|mut s| -> Result[void, ObsExportErr] {
             if s.fail_next {
                 s.fail_next = false
                 return Err(ObsExportErr.IoFailed)
@@ -165,7 +166,7 @@ impl ObsExporter for MockHttpJsonExporter {
 
     @no_suspend
     fn export_slice(mut self, slice: CausalSliceView) -> Result[void, ObsExportErr] {
-        let res = self.state.with_lock(|mut s| -> Result[void, ObsExportErr] {
+        let res = self.state.try_with_lock(|mut s| -> Result[void, ObsExportErr] {
             let mut b = JsonBuilder.new()
             b.begin_object()
             b.field_str("method", "POST")
@@ -186,7 +187,7 @@ impl ObsExporter for MockHttpJsonExporter {
 
     @no_suspend
     fn flush(mut self) -> Result[void, ObsExportErr] {
-        let res = self.state.with_lock(|mut s| -> void {
+        let res = self.state.try_with_lock(|mut s| -> void {
             s.flushes = s.flushes.wrapping_add(1)
         })
         return match res {
@@ -658,15 +659,17 @@ fn test_logging_facade_and_exit_panic_sync_flush() {
         assert(cb_token != 0)
         assert_eq(registered_flush_hook_count(), base_hooks + 1)
 
-        // Reentrant callback unregistering cb_token during sync_flush_on_exit() MUST NOT UAF or deadlock!
+        // Reentrant callback invoking sync_flush_on_panic_bounded during sync_flush_on_exit()
+        // MUST NOT deadlock or reenter; unregistering cb_token afterwards cleans up cleanly.
         let reent_token = register_sync_flush_hook(|_reason| -> Result[void, ObsExportErr] {
-            let _ = unregister_sync_flush_hook(cb_token)
-            return Ok(void)
+            let inner = sync_flush_on_panic_bounded(10_000_000)
+            return if inner.reentry_rejected == 1 { Ok(void) } else { Err(ObsExportErr.ReentrantFlush) }
         })
         assert(reent_token != 0)
         let reent_rep = sync_flush_on_exit()
         assert_eq(reent_rep.hooks_invoked, 2)
         assert_eq(reent_rep.hooks_failed, 0)
+        assert(unregister_sync_flush_hook(cb_token))
         assert(unregister_sync_flush_hook(reent_token))
         assert_eq(registered_flush_hook_count(), base_hooks)
 

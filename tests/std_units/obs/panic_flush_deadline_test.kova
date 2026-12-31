@@ -1,0 +1,159 @@
+//! Regression tests for bounded panic-flush deadline rechecks and spinlock safety.
+
+package tests.std_units.obs.panic_flush_deadline_test
+
+import std.err.{isolate}
+import std.mem.{SharedHandle}
+import std.obs.causal_graph.{BoundaryOp, CausalSliceView, ObsBatchView, ObsEventRecord, TaskId}
+import std.obs.exporter.{
+    BoundedFlushReport, FlushGuarantee, FlushReason, ObsExportErr, ObsExporter, ObsPipeline,
+    SyncFlushRegistry, forced_termination_flush_report, is_in_exporter_callback,
+    register_pipeline_for_sync_flush, register_sync_flush_hook, sync_flush_on_panic_bounded,
+    with_sync_flush_registry,
+}
+import std.obs.sinks.otel_sink.{OtelSink}
+import std.task.{monotonic_now_ns}
+
+@no_suspend
+fn now_u64() -> u64 {
+    let raw = monotonic_now_ns()
+    return if raw > 0 { builtin.lossy_to[u64](raw) } else { 0 }
+}
+
+@no_suspend
+fn spin_ns(ns: u64) -> void {
+    let target = now_u64().saturating_add(ns)
+    while now_u64() < target {}
+}
+
+struct DeadlineOverrunFinalSink {
+    overrun_ns: u64,
+}
+
+impl ObsExporter for DeadlineOverrunFinalSink {
+    @no_suspend
+    fn name(self) -> String { return "test.deadline_overrun_final_sink" }
+
+    @no_suspend
+    fn export_batch(mut self, _batch: ObsBatchView) -> Result[void, ObsExportErr] {
+        return Ok(void)
+    }
+
+    @no_suspend
+    fn export_slice(mut self, _slice: CausalSliceView) -> Result[void, ObsExportErr] {
+        return Ok(void)
+    }
+
+    @no_suspend
+    fn flush(mut self) -> Result[void, ObsExportErr] {
+        spin_ns(self.overrun_ns)
+        return Ok(void)
+    }
+}
+
+struct TrappingPanicSink {}
+
+impl ObsExporter for TrappingPanicSink {
+    @no_suspend
+    fn name(self) -> String { return "test.trapping_panic_sink" }
+
+    @no_suspend
+    fn export_batch(mut self, _batch: ObsBatchView) -> Result[void, ObsExportErr] {
+        return Ok(void)
+    }
+
+    @no_suspend
+    fn export_slice(mut self, _slice: CausalSliceView) -> Result[void, ObsExportErr] {
+        return Ok(void)
+    }
+
+    @no_suspend
+    fn flush(mut self) -> Result[void, ObsExportErr] {
+        assert_msg(false, "EXPORTER_FLUSH_TRAP_MUST_NOT_REPLACE_PANIC")
+        return Ok(void)
+    }
+}
+
+@test("panic flush rechecks deadline after final exporter returns Ok")
+fn test_panic_flush_deadline_recheck_final_exporter() {
+    let pipe = SharedHandle[ObsPipeline].new(
+        ObsPipeline.new(8).add(DeadlineOverrunFinalSink { overrun_ns: 15_000_000 }),
+    )
+    defer pipe.drop()
+    let rep = pipe.try_with_lock(|mut p| -> BoundedFlushReport {
+        return p.flush_with_timeout(FlushReason.FatalPanic, 2_000_000)
+    }) catch {
+        forced_termination_flush_report(0)
+    }
+    assert(rep.timed_out)
+    let is_best_effort = match rep.guarantee {
+        FlushGuarantee.BestEffortTimedOut => true,
+        _ => false,
+    }
+    assert(is_best_effort)
+    assert(rep.elapsed_ns >= 2_000_000)
+}
+
+@test("panic flush rechecks deadline after hook callback returns Ok")
+fn test_panic_flush_deadline_recheck_hook() {
+    let reg = SyncFlushRegistry.new_shared()
+    defer reg.drop()
+    with_sync_flush_registry[void](reg, || {
+        let tok = register_sync_flush_hook(|_reason| -> Result[void, ObsExportErr] {
+            spin_ns(15_000_000)
+            return Ok(void)
+        })
+        assert(tok != 0)
+        let rep = isolate[BoundedFlushReport](|| {
+            return sync_flush_on_panic_bounded(2_000_000)
+        })
+        match rep {
+            Ok(r) => {
+                assert(r.timed_out)
+                let is_best_effort = match r.guarantee {
+                    FlushGuarantee.BestEffortTimedOut => true,
+                    _ => false,
+                }
+                assert(is_best_effort)
+                assert(r.elapsed_ns >= 2_000_000)
+            },
+            Err(_) => assert(false),
+        }
+    })
+}
+
+@test("panic flush preserves original panic message and unwinds callback depth")
+fn test_panic_flush_preserves_original_panic_and_otel_flushes() {
+    let otel = OtelSink.new("svc", "1.0", "test")
+    let otel_view = otel.clone_handle()
+    let mut pipe = ObsPipeline.new(8).add(otel.into_exporter()).add(TrappingPanicSink {})
+    let _ = pipe.emit(ObsEventRecord.boundary_event(1, TaskId.root(), BoundaryOp.Io, "app", "ev", 1, 0, 1, 100))
+    let shared_pipe = SharedHandle[ObsPipeline].new(move pipe)
+    let reg = SyncFlushRegistry.new_shared()
+    defer reg.drop()
+    defer shared_pipe.drop()
+
+    with_sync_flush_registry[void](reg, || {
+        let _ = register_pipeline_for_sync_flush(shared_pipe)
+        let caught = isolate[void](|| {
+            let inner = isolate[void](|| {
+                assert_msg(false, "ORIGINAL_PANIC_PRESERVED_OVER_EXPORTER_TRAP")
+            })
+            match inner {
+                Ok(_) => {},
+                Err(trap) => {
+                    let _ = isolate[void](|| {
+                        let _ = sync_flush_on_panic_bounded(50_000_000)
+                    })
+                    assert_msg(false, trap.message)
+                },
+            }
+        })
+        match caught {
+            Err(info) => assert_eq(info.message, "ORIGINAL_PANIC_PRESERVED_OVER_EXPORTER_TRAP"),
+            Ok(_) => assert(false),
+        }
+    })
+    assert(!is_in_exporter_callback())
+    assert_eq(otel_view.flush_count(), 1)
+}
