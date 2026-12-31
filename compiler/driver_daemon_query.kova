@@ -23,6 +23,7 @@ import kova_query_scan
 import kova_std_sysroot
 import runtime_abi
 import stage1.storage.map.{DomainMap}
+import stage1.storage.region.{ScopeArena}
 import stage1.storage.vec.{DomainVec}
 import std.alloc.{Layout, SystemAllocator}
 import std.mem.{ArenaMgr}
@@ -146,7 +147,7 @@ pub fn workspace_query(mut workspaces: DomainVec[WorkspaceDb], compiler: String,
         let _ = workspaces.pop()
         workspace_drop(victim)
     }
-    let workspace_arena = ArenaMgr.unbounded()
+    let workspace_arena = ScopeArena.new_package("daemon.workspace").into_raw()
     // Keep only compact per-workspace metadata; QueryDb owns the authoritative
     // incremental state and full check responses are never mirrored here.
     let cache = with (mem: workspace_arena) { flat_cas_new() }
@@ -256,7 +257,6 @@ pub fn daemon_query_state_destroy(state: DaemonQueryState) {
         let mut alloc = SystemAllocator.create()
         alloc.free(state.worker_arenas_addr, daemon_worker_layout())
     }
-    qmeta.destroy()
 }
 
 pub fn daemon_query_hydrate_sysroot(state: DaemonQueryState, bundle_path: String) -> bool {
@@ -322,9 +322,7 @@ fn daemon_query_detect_cycle(db: QueryDb) -> Option[String] {
     let n = db.pkgs.len()
     if n <= 1 { return None }
     let in_deg = DomainVec[i64].with_capacity(n)
-    defer in_deg.destroy()
     let ready = DomainVec[i64].with_capacity(n)
-    defer ready.destroy()
     let mut i: i64 = 0
     while i < n {
         let deg = db.pkgs.index_get(i).dep_pkg_ids.len()
@@ -351,11 +349,9 @@ fn daemon_query_detect_cycle(db: QueryDb) -> Option[String] {
     }
     if visited == n { return None }
     let active = DomainVec[bool].with_capacity(n)
-    defer active.destroy()
     i = 0
     while i < n { active.push(in_deg.index_get(i) > 0); i += 1 }
     let cycle_ids = find_deterministic_cycle(n, db, active)
-    defer cycle_ids.destroy()
     let mut msg = "[E0152] cyclic package import:"
     i = 0
     while i < cycle_ids.len() {
@@ -380,12 +376,8 @@ fn daemon_query_destroy_discovered(pkgs: DomainVec[DiscoveredPkg]) {
         let p = pkgs.index_get(i)
         let file_ids = p.file_ids
         let imports = p.imports
-        file_ids.destroy()
-        imports.destroy()
-        p.deps.destroy()
         i += 1
     }
-    pkgs.destroy()
 }
 
 fn daemon_query_register_or_refresh_file(db: QueryDb, path: String, target: String) -> Result[(u32, String), String] {
@@ -445,8 +437,7 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
         }
         defer dependencies.drop()
         let roots = scan_discover_search_roots_locked(resolved_input, "", locked, root_entry)
-        defer roots.destroy()
-        // The DAG includes every registered package. Retire the old graph when
+            // The DAG includes every registered package. Retire the old graph when
         // a binding changes, including removed edges and same-content moves.
         let mut key = query_hash_fnv64(roots.mod_name + "\n" + root_entry)
         // Lookup order matters. Only the explicit prefix participates in
@@ -493,13 +484,9 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
         let queue = DomainVec[String].with_capacity(16)
         defer queue.drop()
         let visited = DomainMap[String, bool].with_capacity(16)
-        defer visited.destroy()
         let scanned_pkg_dirs = DomainMap[String, bool].with_capacity(16)
-        defer scanned_pkg_dirs.destroy()
         let import_file_map = DomainMap[String, String].with_capacity(16)
-        defer import_file_map.destroy()
         let file_pkg_map = DomainMap[String, String].with_capacity(16)
-        defer file_pkg_map.destroy()
         queue.push(entry_abs)
         let _ = visited.insert(entry_abs, true)
 
@@ -510,12 +497,9 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
         let mut discovered = DomainVec[DiscoveredPkg].with_capacity(8)
         defer daemon_query_destroy_discovered(discovered)
         let disc_by_name = DomainMap[String, i64].with_capacity(8)
-        defer disc_by_name.destroy()
 
         let trusted_dirs = DomainVec[String].with_capacity(8)
-        defer trusted_dirs.destroy()
         let std_env_dirs = DomainVec[String].with_capacity(4)
-        defer std_env_dirs.destroy()
         qbuild_collect_trusted_dirs(compiler, roots, trusted_dirs, std_env_dirs)
         let exe = scan_trust_path(unsafe { keel_rt_host_realpath(keel_rt_host_executable()) })
         let dist = host_executable_distribution(exe)
@@ -531,16 +515,12 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
         }
         let sdk_root = if roots.std_dir == "" { "" } else { scan_normalize_path(unsafe { keel_rt_host_realpath(roots.std_dir) }) }
         let external = DomainMap[String, bool].with_capacity(8)
-        defer external.destroy()
         let trusted_files = DomainMap[u32, bool].with_capacity(64)
-        defer trusted_files.destroy()
         let import_policy_diags = DomainVec[String].new()
         let mut import_policy_returned = false
-        defer { if !import_policy_returned { import_policy_diags.destroy() } }
-        let mut entry_pkg_name = ""
+            let mut entry_pkg_name = ""
 
         let experimental = DomainMap[String, String].with_capacity(8)
-        defer experimental.destroy()
         // Hydrated providers share a sentinel and never enter the source queue.
         for provider in state.db.experimental_sysroot_packages {
             let _ = experimental.insert(provider, provider)
@@ -598,7 +578,6 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
                 if !scanned_pkg_dirs.contains(dir_key) {
                     let _ = scanned_pkg_dirs.insert(dir_key, true)
                     let sibs = DomainVec[String].with_capacity(8)
-                    defer sibs.destroy()
                     scan_collect_pkg_siblings(cur_path, declared, include_tests, sibs)
                     let mut si: i64 = 0
                     while si < sibs.len() {
@@ -639,7 +618,6 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
                 }
                 drec.imports.push(imp)
                 let resolved_files = DomainVec[String].with_capacity(4)
-                defer resolved_files.destroy()
                 let imp_key = pname + "\n" + imp
                 let bound = scan_bound_import(roots, dependencies, importer, imp, include_tests, resolved_files) catch err {
                     hdr.destroy()
@@ -705,9 +683,7 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
         // Existing records borrow their vectors from the DB, proposed records
         // borrow theirs from discovered. Only the outer vector is owned here.
         let mut proposed = DomainVec[PkgRecord].with_capacity(state.db.pkgs.len() + discovered.len())
-        defer proposed.destroy()
         let names = DomainMap[String, u32].with_capacity(state.db.pkgs.len() + discovered.len())
-        defer names.destroy()
         for rec in state.db.pkgs {
             proposed.push(rec)
             let _ = names.insert(rec.pkg_name, rec.pkg_id)
@@ -720,13 +696,9 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
             discovered.index_get(idx).file_ids.push(qdb_u32(file_base + qdb_i64(header.file_id)))
         }
         let empty_imports = DomainVec[HirDependencyImport].new()
-        defer empty_imports.destroy()
         let empty_rdeps = DomainVec[u32].new()
-        defer empty_rdeps.destroy()
         let alias_to_pid = DomainMap[String, u32].with_capacity(discovered.len() + 8)
-        defer alias_to_pid.destroy()
         let alias_ambig = DomainMap[String, bool].with_capacity(8)
-        defer alias_ambig.destroy()
         let mut pi: i64 = 0
         while pi < discovered.len() {
             let dp = discovered.index_get(pi)
@@ -811,7 +783,6 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
             pi += 1
         }
         let inputs = DomainVec[FileTextEntry].new()
-        defer inputs.destroy()
         if !headers.files.is_empty() {
             for file in state.db.files { inputs.push(file) }
             for header in headers.files { inputs.push(header) }
@@ -943,7 +914,6 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
 
         let mut policy_errors: i64 = 0
         let policy_diags = DomainVec[String].new()
-        defer policy_diags.destroy()
         if roots.has_allow_unsafe && rep.total_errors == 0 {
             for dp in discovered {
                 let Some(pid) = state.db.pkg_by_name.get(dp.pkg_name) else { continue }
@@ -1067,7 +1037,7 @@ pub fn workspace_dehydrate_idle(mut workspaces: DomainVec[WorkspaceDb], now_ns: 
             let victim_arena = ws.arena
             let victim_cas = ws.flat_cas
             // Reclaim ws.arena by moving tiny metadata into a fresh arena before destroying the old one.
-            let fresh_arena = ArenaMgr.unbounded()
+            let fresh_arena = ScopeArena.new_package("daemon.workspace.dehydrated").into_raw()
             let (fresh_key, fresh_cas, fresh_exe, fresh_entry, fresh_sysroot_key) = with (mem: fresh_arena) {
                 (
                     WorkspaceKey {
@@ -1175,8 +1145,8 @@ pub fn daemon_query_render_check_output(resp: DaemonQueryCheckResponse, json_mod
 pub fn daemon_query_check_standalone(compiler_exe: String, cwd: String, entry_path: String,
                                      sysroot_override: String, target: String, json_mode: bool,
                                      out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
-    let arena = ArenaMgr.unbounded()
-    defer arena.destroy()
+    let region = ScopeArena.new_request("daemon.query.standalone")
+    let arena = region.mgr()
     return with (mem: arena) {
         let mut state = daemon_query_state_for_bundle(compiler_exe, sysroot_override)
         defer daemon_query_state_destroy(state)

@@ -1,0 +1,128 @@
+package compiler_opt_scope_arena_region_tests
+
+import std.bytes.bytesize.{ByteSize}
+import stage1.storage.region.{ScopeArena, RegionKind, RegionStats, REGION_BUDGET_PACKAGE, REGION_BUDGET_PASS, REGION_BUDGET_REQUEST}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
+
+fn scope_arena_early_return(trigger_early: bool) -> i64 {
+    let region = ScopeArena.new_pass_with_budget("test.pass.early", ByteSize.b(4 * 1024 * 1024))
+    assert(region.label() == "test.pass.early")
+    assert(region.budget_bytes() == 4 * 1024 * 1024)
+    return with (mem: region.mgr()) {
+        let xs = DomainVec[i64].with_capacity(64)
+        let mut i: i64 = 0
+        while i < 32 {
+            xs.push(i * 2)
+            i += 1
+        }
+        if trigger_early {
+            // `region` drops deterministically on early return without `defer .destroy()`.
+            return xs.index_get(10)
+        }
+        let mut sum: i64 = 0
+        let mut j: i64 = 0
+        while j < xs.len() {
+            sum += xs.index_get(j)
+            j += 1
+        }
+        sum
+    }
+}
+
+@test("scope_arena_raii_drop_and_early_return")
+fn test_scope_arena_raii_drop_and_early_return() {
+    assert(scope_arena_early_return(true) == 20)
+    assert(scope_arena_early_return(false) == 992)
+
+    let pkg = ScopeArena.new_package("test.pkg")
+    assert(pkg.budget_bytes() == builtin.lossy_to[i64](REGION_BUDGET_PACKAGE))
+    match pkg.kind() {
+        .Package => {},
+        _ => { assert_msg(false, "expected RegionKind.Package") },
+    }
+
+    let req = ScopeArena.new_request("test.req")
+    assert(req.budget_bytes() == builtin.lossy_to[i64](REGION_BUDGET_REQUEST))
+    match req.kind() {
+        .Request => {},
+        _ => { assert_msg(false, "expected RegionKind.Request") },
+    }
+    // Explicit consuming close before scope exit.
+    req.close()
+}
+
+@test("scope_arena_region_stats_telemetry")
+fn test_scope_arena_region_stats_telemetry() {
+    let mut region = ScopeArena.new_pass_with_budget("test.stats", ByteSize.b(8 * 1024 * 1024))
+    let before: RegionStats = region.stats()
+    assert(before.live_bytes >= 0)
+    assert(before.reserved_bytes >= 0)
+    assert(before.peak_reserved_bytes >= before.reserved_bytes)
+
+    with (mem: region.mgr()) {
+        let xs = DomainVec[i64].with_capacity(256)
+        let mut i: i64 = 0
+        while i < 256 {
+            xs.push(i)
+            i += 1
+        }
+        let map = DomainMap[i64, i64].with_capacity(64)
+        let mut k: i64 = 0
+        while k < 32 {
+            let _ = map.upsert(k, k * 3)
+            k += 1
+        }
+    }
+
+    let after = region.record_peak()
+    assert(after.live_bytes > before.live_bytes)
+    assert(after.reserved_bytes >= after.live_bytes)
+    assert(after.peak_reserved_bytes >= after.reserved_bytes)
+    assert(after.allocation_count >= 1)
+}
+
+@test("scope_arena_nested_pass_region_cleanup")
+fn test_scope_arena_nested_pass_region_cleanup() {
+    let pkg = ScopeArena.new_package_with_budget("test.parent.pkg", ByteSize.b(16 * 1024 * 1024))
+    let parent_result = with (mem: pkg.mgr()) {
+        let parent_items = DomainVec[i64].with_capacity(16)
+        parent_items.push(100)
+        parent_items.push(200)
+
+        // Requesting 64 MiB nested pass under a 16 MiB parent clamps to 16 MiB.
+        let mut pass_sum: i64 = 0
+        if true {
+            let child = pkg.new_nested_pass("test.child.pass", ByteSize.b(64 * 1024 * 1024))
+            assert(child.budget_bytes() == 16 * 1024 * 1024)
+            match child.kind() {
+                .Pass => {},
+                _ => { assert_msg(false, "expected RegionKind.Pass") },
+            }
+            pass_sum = with (mem: child.mgr()) {
+                let scratch = DomainVec[i64].with_capacity(128)
+                let mut i: i64 = 0
+                while i < 10 {
+                    scratch.push(i + 1)
+                    i += 1
+                }
+                let mut acc: i64 = 0
+                for v in scratch { acc += v }
+                acc
+            }
+            let child_stats = child.stats()
+            assert(child_stats.live_bytes > 0)
+            // `child` drops deterministically here without affecting `pkg`.
+        }
+
+        // Default child pass helper also respects parent budget cap.
+        let child2 = pkg.new_child_pass("test.child.default")
+        assert(child2.budget_bytes() <= pkg.budget_bytes())
+        assert(child2.budget_bytes() <= builtin.lossy_to[i64](REGION_BUDGET_PASS))
+        child2.close()
+
+        // Parent arena allocations remain intact after nested pass cleanup.
+        parent_items.index_get(0) + parent_items.index_get(1) + pass_sum
+    }
+    assert(parent_result == 355)
+}

@@ -42,7 +42,6 @@ impl ScannedSourceIdentity {
 
 impl ScannedPackageHeader {
     pub fn destroy(self) -> void {
-        self.imports.destroy()
     }
 }
 
@@ -504,7 +503,6 @@ impl PkgSourceSpec {
     }
 
     pub fn destroy(self) -> void {
-        self.files.destroy()
     }
 }
 
@@ -516,7 +514,6 @@ pub struct DagError {
 
 impl DagError {
     pub fn destroy(self) -> void {
-        self.cycle_pkgs.destroy()
     }
 }
 
@@ -539,9 +536,6 @@ impl PkgDagPlan {
             self.waves.index_get(i).pkg_ids.destroy()
             i += 1
         }
-        self.waves.destroy()
-        self.pkg_names.destroy()
-        self.topo_order.destroy()
     }
 
     pub fn pkg_count(self) -> i64 {
@@ -585,7 +579,6 @@ pub fn qscan_sort_u32_vec(v: DomainVec[u32]) -> void {
 
 pub fn resolve_import_to_pkg(imp: String, pkg_by_name: DomainMap[String, u32]) -> Option[u32] {
     let empty_aliases = DomainMap[String, u32].with_capacity(1)
-    defer empty_aliases.destroy()
     return resolve_import_to_pkg_with_aliases(imp, pkg_by_name, empty_aliases)
 }
 
@@ -659,9 +652,7 @@ pub fn vec_contains_u32(v: DomainVec[u32], target: u32) -> bool {
 pub fn find_deterministic_cycle(n: i64, db: QueryDb, active: DomainVec[bool]) -> DomainVec[u32] {
     // 0 = unvisited, 1 = on stack, 2 = done
     let color = DomainVec[i64].with_capacity(n)
-    defer color.destroy()
     let parent = DomainVec[i64].with_capacity(n)
-    defer parent.destroy()
     let mut i: i64 = 0
     while i < n {
         color.push(0)
@@ -674,9 +665,7 @@ pub fn find_deterministic_cycle(n: i64, db: QueryDb, active: DomainVec[bool]) ->
 
     // Iterative DFS over active nodes in ascending `pkg_id` order
     let stack_node = DomainVec[i64].with_capacity(n)
-    defer stack_node.destroy()
     let stack_edge = DomainVec[i64].with_capacity(n)
-    defer stack_edge.destroy()
 
     let mut start: i64 = 0
     while start < n {
@@ -703,7 +692,6 @@ pub fn find_deterministic_cycle(n: i64, db: QueryDb, active: DomainVec[bool]) ->
                 if vc == 1 {
                     // Found deterministic cycle v -> ... -> u -> v!
                     let rev = DomainVec[u32].with_capacity(8)
-                    defer rev.destroy()
                     rev.push(qdb_u32(v))
                     let mut cur = u
                     while cur != v && cur >= 0 {
@@ -741,7 +729,6 @@ pub fn build_package_dag(db: QueryDb, specs: DomainVec[PkgSourceSpec]) -> Result
 
     // 1. Scan all package headers + sort canonically by package name
     let resolved_names = DomainVec[String].with_capacity(n)
-    defer resolved_names.destroy()
     let raw_imports_per_spec = DomainVec[DomainVec[String]].with_capacity(n)
     defer {
         let mut ri: i64 = 0
@@ -749,10 +736,8 @@ pub fn build_package_dag(db: QueryDb, specs: DomainVec[PkgSourceSpec]) -> Result
             raw_imports_per_spec.index_get(ri).destroy()
             ri += 1
         }
-        raw_imports_per_spec.destroy()
     }
     let order = DomainVec[i64].with_capacity(n)
-    defer order.destroy()
 
     let mut i: i64 = 0
     while i < n {
@@ -800,7 +785,6 @@ pub fn build_package_dag(db: QueryDb, specs: DomainVec[PkgSourceSpec]) -> Result
     // 2. Register files & packages in deterministic sorted order into `db`
     let pkg_names = DomainVec[String].with_capacity(n)
     let spec_to_pid = DomainVec[u32].with_capacity(n)
-    defer spec_to_pid.destroy()
     i = 0
     while i < n { spec_to_pid.push(0); i += 1 }
     let mut s2p = spec_to_pid
@@ -815,8 +799,6 @@ pub fn build_package_dag(db: QueryDb, specs: DomainVec[PkgSourceSpec]) -> Result
         while fi < sp.files.len() {
             let f = sp.files.index_get(fi)
             let fid = db.try_register_file(f.path, f.content, f.mtime_ns, f.size) catch msg {
-                fids.destroy()
-                pkg_names.destroy()
                 return Err(DagError { code: "file_limit", message: msg, cycle_pkgs: DomainVec[String].new() })
             }
             fids.push(fid)
@@ -824,8 +806,6 @@ pub fn build_package_dag(db: QueryDb, specs: DomainVec[PkgSourceSpec]) -> Result
         }
         let empty_deps = DomainVec[u32].new()
         let pid = db.register_package(pname, fids, empty_deps)
-        fids.destroy()
-        empty_deps.destroy()
         s2p.index_set(si, pid)
         pkg_names.push(pname)
         i += 1
@@ -833,9 +813,7 @@ pub fn build_package_dag(db: QueryDb, specs: DomainVec[PkgSourceSpec]) -> Result
 
     // 3. Resolve package edges (including unique short leaf aliases) & update `db` dependency graph
     let leaf_aliases = DomainMap[String, u32].with_capacity(n + 4)
-    defer leaf_aliases.destroy()
     let leaf_ambiguous = DomainMap[String, bool].with_capacity(8)
-    defer leaf_ambiguous.destroy()
     i = 0
     while i < n {
         let si = order.index_get(i)
@@ -868,7 +846,6 @@ pub fn build_package_dag(db: QueryDb, specs: DomainVec[PkgSourceSpec]) -> Result
         }
         qscan_sort_u32_vec(deps)
         db.set_package_deps_for_scan(pid, deps)
-        deps.destroy()
         i += 1
     }
     db.rebuild_reverse_deps()
@@ -876,9 +853,7 @@ pub fn build_package_dag(db: QueryDb, specs: DomainVec[PkgSourceSpec]) -> Result
     // 4. Kahn topological waves (Wave 0 leaves -> Wave K root) + cycle detection
     let total_pkgs = db.pkgs.len()
     let in_deg = DomainVec[i64].with_capacity(total_pkgs)
-    defer in_deg.destroy()
     let cur_wave = DomainVec[u32].with_capacity(total_pkgs)
-    defer cur_wave.destroy()
     let mut idm = in_deg
 
     i = 0
@@ -921,21 +896,18 @@ pub fn build_package_dag(db: QueryDb, specs: DomainVec[PkgSourceSpec]) -> Result
             cur_wave.push(next_wave.index_get(wi))
             wi += 1
         }
-        next_wave.destroy()
         widx += 1
     }
 
     if topo.len() < total_pkgs {
         // Clean up partial plan allocations before returning deterministic cycle error
         let active = DomainVec[bool].with_capacity(total_pkgs)
-        defer active.destroy()
         i = 0
         while i < total_pkgs {
             active.push(in_deg.index_get(i) > 0)
             i += 1
         }
         let cyc_ids = find_deterministic_cycle(total_pkgs, db, active)
-        defer cyc_ids.destroy()
         let cyc_names = DomainVec[String].with_capacity(cyc_ids.len())
         let mb = buf_new()
         buf_push_str(mb, "cyclic package import detected: ")
@@ -952,9 +924,6 @@ pub fn build_package_dag(db: QueryDb, specs: DomainVec[PkgSourceSpec]) -> Result
             waves.index_get(wi).pkg_ids.destroy()
             wi += 1
         }
-        waves.destroy()
-        pkg_names.destroy()
-        topo.destroy()
         return Err(DagError {
             code: "E0152",
             message: buf_as_str(mb),
@@ -1070,7 +1039,6 @@ fn scan_normalize_path_impl(path: String, trust: bool) -> String {
     let prefix_len = if drive_rooted { 3 } else if drive { 2 } else if unc { 2 } else if rooted { 1 } else { 0 }
     let min_parts: i64 = if unc { 2 } else { 0 }
     let mut parts = DomainVec[String].with_capacity(8)
-    defer parts.destroy()
     let mut part_count: i64 = 0
     let mut start = prefix_len
     let mut j = prefix_len
@@ -1284,9 +1252,6 @@ pub struct ScannedModManifest {
 
 impl ScannedModManifest {
     pub fn destroy(self) -> void {
-        self.paths.destroy()
-        self.source_dirs.destroy()
-        self.allow_experimental.destroy()
     }
 }
 
@@ -1579,9 +1544,6 @@ pub fn scan_experimental_binding(consumer: String, roots: QuerySearchRoots, pack
 
 impl QuerySearchRoots {
     pub fn destroy(self) -> void {
-        self.source_dirs.destroy()
-        self.allow_experimental.destroy()
-        self.x_dirs.destroy()
     }
 }
 
@@ -1621,7 +1583,6 @@ fn scan_resolve_global_cache_root(sess: CompileSessionConfig) -> String {
 fn scan_add_dependency_cache_dirs(root: String, dirs: DomainVec[String], global: bool) -> void {
     if str_eq(root, "") || !scan_dir_exists(root) { return }
     let names = DomainVec[String].with_capacity(16)
-    defer names.destroy()
     if !scan_list_dir_names(root, names) { return }
     for name in names {
         let first = scan_path_join(root, name)
@@ -1631,13 +1592,11 @@ fn scan_add_dependency_cache_dirs(root: String, dirs: DomainVec[String], global:
         }
         if name != "p" || !scan_dir_exists(first) { continue }
         let shards = DomainVec[String].with_capacity(16)
-        defer shards.destroy()
         if !scan_list_dir_names(first, shards) { continue }
         for shard in shards {
             let shard_dir = scan_path_join(first, shard)
             if !scan_dir_exists(shard_dir) { continue }
             let packages = DomainVec[String].with_capacity(16)
-            defer packages.destroy()
             if !scan_list_dir_names(shard_dir, packages) { continue }
             for package in packages {
                 let package_dir = scan_path_join(shard_dir, package)
@@ -1878,7 +1837,6 @@ pub fn scan_discover_search_roots_locked(entry_or_dir: String, compiler_exe: Str
 
 pub fn scan_collect_dir_kova_files(dir: String, expected: String, include_tests: bool, out_files: DomainVec[String]) -> bool {
     let names = DomainVec[String].with_capacity(8)
-    defer names.destroy()
     if !scan_list_dir_names(dir, names) { return false }
     let mut found = false
     let mut i: i64 = 0
@@ -2037,7 +1995,6 @@ fn scan_collect_top_level_types(path: String, out: DomainVec[String]) -> void {
 fn scan_has_conflicting_type(primary_types: DomainVec[String], spath: String) -> bool {
     if primary_types.len() == 0 { return false }
     let stypes = DomainVec[String].with_capacity(4)
-    defer stypes.destroy()
     scan_collect_top_level_types(spath, stypes)
     let mut i: i64 = 0
     while i < stypes.len() {
@@ -2053,10 +2010,8 @@ pub fn scan_collect_pkg_siblings(file_path: String, pkg_name: String, include_te
     let dir = scan_path_dirname(file_path)
     if str_eq(dir, "") { return }
     let names = DomainVec[String].with_capacity(8)
-    defer names.destroy()
     if !scan_list_dir_names(dir, names) { return }
     let primary_types = DomainVec[String].with_capacity(4)
-    defer primary_types.destroy()
     let mut primary_scanned = false
     let mut i: i64 = 0
     while i < names.len() {
@@ -2161,7 +2116,6 @@ pub fn scan_resolve_import_files_from(imp: String, cur_dir: String, roots: Query
     if !str_eq(cur_dir, "") && !scan_starts_with(imp, "std.") && !scan_starts_with(imp, "x.") &&
        !scan_starts_with(imp, "rt.") && !scan_starts_with(imp, "stage1.") {
         let names = DomainVec[String].with_capacity(8)
-        defer names.destroy()
         if scan_list_dir_names(cur_dir, names) {
             let mut ni: i64 = 0
             while ni < names.len() {
@@ -2310,7 +2264,6 @@ pub struct ScannedImportSpec {
 
 impl ScannedImportSpec {
     pub fn destroy(self) -> void {
-        self.symbols.destroy()
     }
 }
 
@@ -2326,7 +2279,6 @@ impl ScannedPackageDetail {
             self.imports.index_get(i).destroy()
             i += 1
         }
-        self.imports.destroy()
     }
 }
 
@@ -2480,7 +2432,6 @@ pub fn scan_package_imports_detailed(src: String) -> ScannedPackageDetail {
                         symbols: syms
                     })
                 } else {
-                    syms.destroy()
                 }
                 i = cur_pos
                 continue
@@ -2517,10 +2468,6 @@ struct StdFileEntry {
 
 impl StdFileEntry {
     fn destroy(self) -> void {
-        self.defs.destroy()
-        self.inherent_impls.destroy()
-        self.trait_impl_traits.destroy()
-        self.trait_impl_types.destroy()
     }
 }
 
@@ -2542,10 +2489,6 @@ impl StdDirDemand {
             self.files.index_get(i).destroy()
             i += 1
         }
-        self.files.destroy()
-        self.defined_traits.destroy()
-        self.all_defs.destroy()
-        self.seen_idents.destroy()
     }
 }
 
@@ -2791,9 +2734,6 @@ impl StdDemandState {
             self.dirs.index_get(i).destroy()
             i += 1
         }
-        self.dirs.destroy()
-        self.dir_idx.destroy()
-        self.file_pkg_cache.destroy()
     }
 
     pub fn peek_pkg_name(self, path: String) -> String {
@@ -2818,7 +2758,6 @@ impl StdDemandState {
         let all_defs = DomainMap[String, bool].with_capacity(32)
         let seen_idents = DomainMap[String, bool].with_capacity(64)
         let names = DomainVec[String].with_capacity(8)
-        defer names.destroy()
         if scan_list_dir_names(dir, names) {
             let mut i: i64 = 0
             while i < names.len() {
@@ -3096,7 +3035,6 @@ pub fn scan_openness_bindings(decls: String, types: String, path: String) -> Res
     if arena.root == AST_NONE || arena.error_count() != 0 { return Err(invalid) }
     let root = arena.node(arena.root)
     let names = DomainMap[String, bool].with_capacity(8)
-    defer names.destroy()
     for i in 0..qdb_i64(root.data2) {
         let decl = arena.node(arena.extra_at(root.data1 + qdb_u32(i)))
         if (decl.flags & AST_FLAG_PUB) == 0 || (decl.kind != AST_STRUCT_DECL && decl.kind != AST_ENUM_DECL) { continue }
@@ -3170,7 +3108,6 @@ pub fn scan_register_input(db: QueryDb, path: String, raw: String, mtime: i64,
 
 pub fn query_package_identity(db: QueryDb, rec: PkgRecord) -> String {
     let memo = DomainMap[u32, String].with_capacity(16)
-    defer memo.destroy()
     return scan_package_identity(db.files, db.pkgs, rec, memo)
 }
 
@@ -3258,7 +3195,6 @@ pub fn scan_validate_header_graph(files: DomainVec[FileTextEntry], pkgs: DomainV
                 let key = build_json_text(pin, "key")
                 let Some(pid) = by_name.get(key) else { return Err("missing metadata dependency " + name) }
                 let memo = DomainMap[u32, String].with_capacity(16)
-                defer memo.destroy()
                 if !vec_contains_u32(rec.dep_pkg_ids, pid) ||
                    scan_package_identity(files, pkgs, pkgs.index_get(qdb_i64(pid)), memo) != expected {
                     return Err("metadata dependency identity mismatch for " + name)
@@ -3320,7 +3256,6 @@ pub fn scan_bound_import(roots: QuerySearchRoots, deps: DomainVec[LockedDependen
                 let real = unsafe { keel_rt_host_realpath(path) }
                 let key = if real == "" { path } else { real }
                 if first != "" && key != first {
-                    candidates.destroy()
                     return Err("ambiguous project import `" + imp + "`")
                 }
                 if first == "" {
@@ -3328,7 +3263,6 @@ pub fn scan_bound_import(roots: QuerySearchRoots, deps: DomainVec[LockedDependen
                     for candidate in candidates { files.push(copy_string(candidate)) }
                 }
             }
-            candidates.destroy()
             i += 1
         }
         return Ok(first != "")
@@ -3504,7 +3438,6 @@ pub fn scan_load_package_graph_into_db(
                         queue.push(spath)
                     }
                 }
-                sibs.destroy()
             } else {
                 let dir_key = copy_string(cur_dir_sib + "\n" + pname)
                 if !scanned_pkg_dirs.contains(dir_key) {
@@ -3520,7 +3453,6 @@ pub fn scan_load_package_graph_into_db(
                             queue.push(spath)
                         }
                     }
-                    sibs.destroy()
                 }
             }
         }
@@ -3553,7 +3485,6 @@ pub fn scan_load_package_graph_into_db(
             let same_pkg = scan_resolve_same_package_import(imp, cur_dir, declared, include_tests, resolved_files)
             let bound = if same_pkg { false } else {
                 scan_bound_import(roots, locked_deps, importer, imp, include_tests, resolved_files) catch err {
-                    resolved_files.destroy()
                     hdr.destroy()
                     std_demand.destroy()
                     roots.destroy()
@@ -3600,7 +3531,6 @@ pub fn scan_load_package_graph_into_db(
                                     queue.push(dpath)
                                 }
                             }
-                            demanded.destroy()
                         }
                     }
                 }
@@ -3619,7 +3549,6 @@ pub fn scan_load_package_graph_into_db(
                     }
                 }
             }
-            resolved_files.destroy()
         }
         hdr.destroy()
     }
@@ -3660,7 +3589,6 @@ pub fn scan_load_package_graph_into_db(
         qscan_sort_u32_vec(fids)
         let pid = db.register_package(pname, fids, empty_deps)
         scan_register_leaf_alias(pname, pid, alias_to_pid, alias_ambig)
-        fids.destroy()
         i += 1
     }
 
@@ -3717,14 +3645,9 @@ pub fn scan_load_package_graph_into_db(
         }
         qscan_sort_u32_vec(dep_pids)
         let _ = db.register_package(pname, fids, dep_pids)
-        fids.destroy()
-        dep_pids.destroy()
         i += 1
     }
 
-    alias_ambig.destroy()
-    alias_to_pid.destroy()
-    empty_deps.destroy()
     std_demand.destroy()
     roots.destroy()
     scan_validate_headers(db)?
@@ -3829,7 +3752,6 @@ pub fn scan_load_workspace_packages_into_db(
                         queue.push(spath)
                     }
                 }
-                sibs.destroy()
             } else {
                 let dir_key = copy_string(cur_dir_sib + "\n" + pname)
                 if !scanned_pkg_dirs.contains(dir_key) {
@@ -3845,7 +3767,6 @@ pub fn scan_load_workspace_packages_into_db(
                             queue.push(spath)
                         }
                     }
-                    sibs.destroy()
                 }
             }
         }
@@ -3878,7 +3799,6 @@ pub fn scan_load_workspace_packages_into_db(
             let same_pkg = scan_resolve_same_package_import(imp, cur_dir, declared, include_tests, resolved_files)
             let bound = if same_pkg { false } else {
                 scan_bound_import(roots, locked_deps, importer, imp, include_tests, resolved_files) catch err {
-                    resolved_files.destroy()
                     hdr.destroy()
                     std_demand.destroy()
                     roots.destroy()
@@ -3925,7 +3845,6 @@ pub fn scan_load_workspace_packages_into_db(
                                     queue.push(dpath)
                                 }
                             }
-                            demanded.destroy()
                         }
                     }
                 }
@@ -3944,7 +3863,6 @@ pub fn scan_load_workspace_packages_into_db(
                     }
                 }
             }
-            resolved_files.destroy()
         }
         hdr.destroy()
     }
@@ -3985,7 +3903,6 @@ pub fn scan_load_workspace_packages_into_db(
         qscan_sort_u32_vec(fids)
         let pid = db.register_package(pname, fids, empty_deps)
         scan_register_leaf_alias(pname, pid, alias_to_pid, alias_ambig)
-        fids.destroy()
         i += 1
     }
 
@@ -4046,14 +3963,9 @@ pub fn scan_load_workspace_packages_into_db(
         if workspace_pkgs.contains(pname) {
             ws_pids.push(my_pid)
         }
-        fids.destroy()
-        dep_pids.destroy()
         i += 1
     }
 
-    alias_ambig.destroy()
-    alias_to_pid.destroy()
-    empty_deps.destroy()
     std_demand.destroy()
     roots.destroy()
     scan_validate_headers(db)?

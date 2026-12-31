@@ -37,6 +37,8 @@ class CompilerMemHygieneTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("DomainBytes.try_with_capacity=0/0", result.stdout)
         self.assertIn("DomainVec_owned_escape=0/0", result.stdout)
+        self.assertIn("ArenaMgr.unbounded=0/0", result.stdout)
+        self.assertIn("Domain_destroy=0/0", result.stdout)
         self.assertIn("driver_raw_host_close=0/0", result.stdout)
 
     def test_blocks_domain_bytes_try_with_capacity(self):
@@ -53,6 +55,10 @@ class CompilerMemHygieneTests(unittest.TestCase):
                     "// DomainBytes.try_with_capacity(16)\n"
                     "/* ArenaMgr.unbounded() */\n"
                     'let msg = "DomainVec.try_owned_with_capacity(8) keel_fs_os_destroy(x)"\n'
+                    "fn f() {\n"
+                    "    let xs = DomainVec[i64].new()\n"
+                    "    // xs.destroy()\n"
+                    "}\n"
                 )
             },
             "--arena-unbounded-ceiling",
@@ -66,10 +72,15 @@ class CompilerMemHygieneTests(unittest.TestCase):
         ok_res = self._run_on_tree(
             {
                 "storage/owned.kova": "fn f() { let v = DomainVec.try_owned_with_capacity(4) }\n",
-                "storage/vec.kova": "fn g(v: DomainVec[i64]) { let c = v.try_clone_owned() }\n",
             }
         )
         self.assertEqual(ok_res.returncode, 0, ok_res.stdout + ok_res.stderr)
+
+        bad_vec = self._run_on_tree(
+            {"storage/vec.kova": "fn g(v: DomainVec[i64]) { let c = v.try_clone_owned() }\n"}
+        )
+        self.assertEqual(bad_vec.returncode, 1)
+        self.assertIn("DomainVec owned escape-hatch", bad_vec.stderr)
 
         bad_res = self._run_on_tree(
             {"opt/leak.kova": "fn f() { let v = DomainVec.try_owned_with_capacity(4) }\n"}
@@ -148,6 +159,17 @@ class CompilerMemHygieneTests(unittest.TestCase):
         self.assertEqual(safe_nested.returncode, 0, safe_nested.stdout + safe_nested.stderr)
 
     def test_ratchets_arena_unbounded(self):
+        region_ok = self._run_on_tree(
+            {"storage/region.kova": "fn f() { let a = ArenaMgr.unbounded() }\n"}
+        )
+        self.assertEqual(region_ok.returncode, 0, region_ok.stdout + region_ok.stderr)
+
+        default_bad = self._run_on_tree(
+            {"a.kova": "fn f() { let a = ArenaMgr.unbounded() }\n"}
+        )
+        self.assertEqual(default_bad.returncode, 1)
+        self.assertIn("ArenaMgr.unbounded() outside compiler/storage/region.kova ratchet exceeded", default_bad.stderr)
+
         ok_res = self._run_on_tree(
             {"a.kova": "fn f() { let a = ArenaMgr.unbounded() }\n"},
             "--arena-unbounded-ceiling",
@@ -161,7 +183,43 @@ class CompilerMemHygieneTests(unittest.TestCase):
             "1",
         )
         self.assertEqual(bad_res.returncode, 1)
-        self.assertIn("ArenaMgr.unbounded() ratchet exceeded", bad_res.stderr)
+        self.assertIn("ratchet exceeded", bad_res.stderr)
+
+    def test_blocks_domain_destroy_calls_and_storage_pub_destroy(self):
+        bad_call = self._run_on_tree(
+            {
+                "opt/pass.kova": (
+                    "fn f() {\n"
+                    "    let xs = DomainVec[i64].new()\n"
+                    "    defer xs.destroy()\n"
+                    "}\n"
+                )
+            }
+        )
+        self.assertEqual(bad_call.returncode, 1)
+        self.assertIn("Forbidden Domain*.destroy()", bad_call.stderr)
+
+        bad_pub_def = self._run_on_tree(
+            {
+                "storage/vec.kova": "pub fn destroy(self) -> void {}\n",
+            }
+        )
+        self.assertEqual(bad_pub_def.returncode, 1)
+        self.assertIn("Forbidden Domain*.destroy()", bad_pub_def.stderr)
+
+        ok_non_domain = self._run_on_tree(
+            {
+                "opt/pass.kova": (
+                    "fn f() {\n"
+                    "    let xs = DomainVec[i64].new()\n"
+                    "    xs.clear()\n"
+                    "    let hir = HirPool.new()\n"
+                    "    defer hir.destroy()\n"
+                    "}\n"
+                )
+            }
+        )
+        self.assertEqual(ok_non_domain.returncode, 0, ok_non_domain.stdout + ok_non_domain.stderr)
 
     def test_blocks_raw_host_close_in_drivers_and_ratchets_elsewhere(self):
         driver_bad = self._run_on_tree(
