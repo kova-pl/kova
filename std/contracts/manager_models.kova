@@ -84,6 +84,23 @@ pub fn pool_valid(p: PoolModel, i: u64) -> bool {
         (!p.writer.contains(i) || p.readers.get(i) == 0)
 }
 
+// Fix one slot and an issued handle. Release establishes staleness
+// (issued == current), then every release or reissue preserves it.
+// Zero is the absorbing retired generation, including at saturation.
+@pure
+@requires(issued > 0 && (current == 0 || issued < current || (release && issued == current)))
+@ensures(result == 0 || issued < result)
+@ensures(release || result == current)
+@ensures(!release || current == 0 || current == 4294967295 || result == current + 1)
+@ensures(!release || current != 4294967295 || result == 0)
+@ensures(result != issued && (current != 0 || result == 0))
+pub fn pool_stale_step(issued: u32, current: u32, release: bool) -> u32 {
+    if current == 0 { return 0 }
+    if !release { return current }
+    if current == 4294967295 { return 0 }
+    return current + 1
+}
+
 // The handle supplies the current generation, never its successor.
 // Use the same checked u32 split as handle_core.recycle.
 @requires(p.occupied.contains(i) && !p.free.contains(i) && !p.retired.contains(i))
@@ -97,8 +114,7 @@ pub fn pool_valid(p: PoolModel, i: u64) -> bool {
 @ensures(current < 4294967295 || (p.retired.contains(i) && !p.free.contains(i) &&
     p.generation.get(i) == 0 && p.retired_count == old(p.retired_count) + 1))
 pub fn pool_release(mut p: PoolModel, i: u64, current: u32) {
-    let mut next: u32 = 0
-    if current < 4294967295 { next = current + 1 }
+    let next = pool_stale_step(current, current, true)
     p.live_count -= 1
     if next == 0 { p.retired_count += 1 }
     ghost {

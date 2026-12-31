@@ -23,7 +23,7 @@ Z3 = os.environ.get("Z3_BIN") or shutil.which("z3")
 MODELS = "contracts/manager_models"
 PROVIDERS = {
     MODELS: {"arena_allocate", "arena_reclaim", "dma_cancel", "dma_finish",
-             "pool_release", "pool_reissue", "limit_empty", "limit_acquire",
+             "pool_stale_step", "pool_release", "pool_reissue", "limit_empty", "limit_acquire",
              "limit_publish", "limit_cancel", "limit_release",
              "debt_empty", "debt_issue", "debt_rotate", "queue_retirement",
              "debt_settle", "debt_destroy", "scope_reserve", "scope_initialize",
@@ -65,7 +65,8 @@ MUTANTS = [
     (MODELS, "limit_publish", "n.reserved_ids.remove(id)", "n.reserved_ids.insert(id)"),
     (MODELS, "limit_cancel", "n.reserved -= 1", "n.reserved -= 0"),
     (MODELS, "limit_release", "n.published.remove(id)", "n.published.insert(id)"),
-    (MODELS, "pool_release", "next = current + 1", "next = current"),
+    (MODELS, "pool_stale_step", "if current == 0 { return 0 }", "if current == 0 { return 1 }"),
+    (MODELS, "pool_release", "pool_stale_step(current, current, true)", "current"),
     (MODELS, "pool_reissue", "p.free.remove(i)", "p.free.insert(i)"),
     ("mem/region_core", "growth", "return 262144", "return 65536"),
     ("mem/region_core", "chunk", "return bytes + (alignment - 1)", "return bytes"),
