@@ -118,7 +118,18 @@ static void generated_channel(size_t capacity) {
     keel_mpmc_chan_t *ch = keel_mpmc_chan_create(capacity);
     CHECK(ch);
     int64_t channel = (intptr_t)ch, slot = -1;
-    int32_t status = 0;
+    int32_t status = -1;
+    keel_task_ctx_t *ctx = keel_sl_current_ctx();
+    ctx->cancel_shield_depth = 1;
+    ctx->park_deadline_ns = 12345;
+    for (int canceled = 0; canceled <= 1; ++canceled) {
+        atomic_store(&ctx->canceled, canceled);
+        CHECK(kova_sl_channel_arm_atomic(task, channel, (intptr_t)&slot, false, &status) == 3);
+        CHECK(ctx->park_deadline_ns == 12345 && !ctx->park_cancel_fn && status == -1);
+    }
+    atomic_store(&ctx->canceled, false);
+    ctx->cancel_shield_depth = 0;
+    ctx->park_deadline_ns = 0;
     CHECK(kova_sl_channel_arm_atomic(task, channel, (intptr_t)&slot, false, &status) == 1);
     CHECK(!kova_sl_channel_finish_atomic(task, &slot));
     CHECK(keel_mpmc_chan_try_send(ch, 123));

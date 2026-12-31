@@ -265,7 +265,7 @@ int32_t kova_sl_channel_arm_atomic(void *task, int64_t channel, int64_t argument
                                    bool send, int32_t *status) {
     keel_task_ctx_t *ctx = keel_sl_current_ctx();
     if (!task || !ctx || ctx->sched_task_view != task || ctx->is_m23_frame ||
-        ctx->park_cancel_fn || ctx->cleanup_depth || ctx->draining_frames) return 3;
+        ctx->park_cancel_fn || ctx->cancel_shield_depth || ctx->cleanup_depth || ctx->draining_frames) return 3;
     keel_sl_task_layout_t *t = task;
     keel_sl_sched_layout_t *sched = (void *)(uintptr_t)t->sched;
     if (!sched || sched->local || !sched->pool) return 3;
