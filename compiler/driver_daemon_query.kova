@@ -23,7 +23,7 @@ import kova_query_scan
 import kova_std_sysroot
 import runtime_abi
 import stage1.storage.map.{DomainMap}
-import stage1.storage.region.{ScopeArena, REGION_BUDGET_REQUEST}
+import stage1.storage.region.{ScopeArena, REGION_BUDGET_PACKAGE}
 import stage1.storage.vec.{DomainVec}
 import std.alloc.{Layout, SystemAllocator}
 import std.bytes.bytesize.{ByteSize}
@@ -48,6 +48,8 @@ struct DaemonQueryMeta {
 }
 
 const DAEMON_QUERY_WORKERS: i64 = 4
+const DAEMON_WORKER_MIN_SLOT_BYTES: i64 = 2147483648 // 2 GiB bounded slot budget
+const DAEMON_WORKER_MIN_HEADROOM_BYTES: i64 = 536870912 // 512 MiB per-slot headroom floor
 
 fn daemon_worker_layout() -> Layout {
     return Layout { size: builtin.size_of[ArenaMgr]() * DAEMON_QUERY_WORKERS, align: builtin.align_of[ArenaMgr]() }
@@ -60,11 +62,11 @@ fn daemon_worker_arenas(max_memory_bytes: i64) -> Result[i64, String] {
     let layout = daemon_worker_layout()
     let addr = alloc.alloc(layout) catch { return Err("daemon: cannot allocate worker slots") }
     let base_budget = if max_memory_bytes > 0 { max_memory_bytes } else { 268435456 }
-    let max_req = builtin.lossy_to[i64](REGION_BUDGET_REQUEST)
-    let per_worker = if base_budget < 67108864 {
-        67108864
-    } else if base_budget > max_req {
-        max_req
+    let max_slot = builtin.lossy_to[i64](REGION_BUDGET_PACKAGE)
+    let per_worker = if base_budget < DAEMON_WORKER_MIN_SLOT_BYTES {
+        DAEMON_WORKER_MIN_SLOT_BYTES
+    } else if base_budget > max_slot {
+        max_slot
     } else {
         base_budget
     }
@@ -81,6 +83,22 @@ fn daemon_worker_arenas(max_memory_bytes: i64) -> Result[i64, String] {
         unsafe { ptr_store[ArenaMgr](addr, i, arena) }
     }
     return Ok(addr)
+}
+
+fn daemon_worker_slot_needs_retire(arena: ArenaMgr) -> bool {
+    let lim = arena.limit_bytes()
+    if lim <= 0 { return false }
+    let used = arena.used()
+    return used >= lim / 2 || (lim - used) < DAEMON_WORKER_MIN_HEADROOM_BYTES
+}
+
+fn daemon_worker_arenas_any_low_headroom(state: DaemonQueryState) -> bool {
+    if state.worker_arenas_addr == 0 { return false }
+    for i in 0..DAEMON_QUERY_WORKERS {
+        let arena = unsafe { ptr_load[ArenaMgr](state.worker_arenas_addr, i) }
+        if daemon_worker_slot_needs_retire(arena) { return true }
+    }
+    return false
 }
 
 fn daemon_worker_arenas_used(state: DaemonQueryState) -> i64 {
@@ -131,6 +149,7 @@ pub struct WorkspaceDb {
 }
 
 fn workspace_should_retire(ws: WorkspaceDb) -> bool {
+    if daemon_worker_arenas_any_low_headroom(ws.state) { return true }
     let ws_used = ws.arena.used()
     let worker_used = daemon_worker_arenas_used(ws.state)
     let limit = ws.arena.limit_bytes()
@@ -402,8 +421,8 @@ fn daemon_query_resolve_entry(cwd: String, raw: String) -> String {
     return if abs != "" { abs } else { entry_path }
 }
 
-fn daemon_query_compute_reachable(db: QueryDb, roots: DomainVec[u32]) -> DomainVec[bool] {
-    let n = db.pkgs.len()
+fn daemon_query_compute_reachable_records(pkgs: DomainVec[PkgRecord], roots: DomainVec[u32]) -> DomainVec[bool] {
+    let n = pkgs.len()
     let mut active = DomainVec[bool].with_capacity(n)
     let mut i: i64 = 0
     while i < n { active.push(false); i += 1 }
@@ -423,7 +442,7 @@ fn daemon_query_compute_reachable(db: QueryDb, roots: DomainVec[u32]) -> DomainV
     while head < queue.len() {
         let pid = queue.index_get(head)
         head += 1
-        let rec = db.pkgs.index_get(qdb_i64(pid))
+        let rec = pkgs.index_get(qdb_i64(pid))
         let mut di: i64 = 0
         while di < rec.dep_pkg_ids.len() {
             let dpid = rec.dep_pkg_ids.index_get(di)
@@ -436,6 +455,10 @@ fn daemon_query_compute_reachable(db: QueryDb, roots: DomainVec[u32]) -> DomainV
         }
     }
     return active
+}
+
+fn daemon_query_compute_reachable(db: QueryDb, roots: DomainVec[u32]) -> DomainVec[bool] {
+    return daemon_query_compute_reachable_records(db.pkgs, roots)
 }
 
 fn daemon_query_detect_cycle_active(db: QueryDb, active_roots: DomainVec[u32]) -> Option[String] {
@@ -542,6 +565,11 @@ fn daemon_query_register_or_refresh_file(db: QueryDb, path: String, target: Stri
 
 fn daemon_query_make_error_resp(entry: String, msg: String, state: DaemonQueryState,
                                 started_ns: i64) -> DaemonQueryCheckResponse {
+    return daemon_query_make_error_resp_count(entry, msg, state, started_ns, 0)
+}
+
+fn daemon_query_make_error_resp_count(entry: String, msg: String, state: DaemonQueryState,
+                                      started_ns: i64, active_pkgs: i64) -> DaemonQueryCheckResponse {
     let m = state.qmeta.index_get(0)
     let diags = DomainVec[String].new()
     diags.push(msg)
@@ -549,7 +577,7 @@ fn daemon_query_make_error_resp(entry: String, msg: String, state: DaemonQuerySt
     return DaemonQueryCheckResponse {
         ok: true, error: "", exit_code: 1, entry: entry,
         revision: builtin.bitcast[i64](state.db.revision()),
-        total_pkgs: state.db.pkgs.len(), recomputed_pkgs: 0, green_skipped_pkgs: 0,
+        total_pkgs: active_pkgs, recomputed_pkgs: 0, green_skipped_pkgs: 0,
         exports_green_cutoffs: 0, exports_red_changes: 0, total_errors: 1,
         sysroot_loaded: m.sysroot_loaded, sysroot_modules: m.sysroot_modules,
         elapsed_us: if elapsed_us < 0 { 0 } else { elapsed_us },
@@ -607,7 +635,9 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
                 dep.instance + "\n" + dep.root + "\n" + dep.entry_file + "\n")
         }
         with (mem: server_arena) {
-            if state.dependency_key != key && state.dependency_key != 0 {
+            let needs_reset = (state.dependency_key != key && state.dependency_key != 0) ||
+                daemon_worker_arenas_any_low_headroom(state)
+            if needs_reset {
                 daemon_query_state_destroy(state)
                 state = daemon_query_state_for_bundle(compiler, sysroot_override)
             }
@@ -842,7 +872,7 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
                 DaemonQueryCheckResponse {
                     ok: true, error: "", exit_code: 1, entry: copy_string(entry_abs),
                     revision: builtin.bitcast[i64](state.db.revision()),
-                    total_pkgs: state.db.pkgs.len(), recomputed_pkgs: 0, green_skipped_pkgs: 0,
+                    total_pkgs: discovered.len(), recomputed_pkgs: 0, green_skipped_pkgs: 0,
                     exports_green_cutoffs: 0, exports_red_changes: 0, total_errors: err_cnt,
                     sysroot_loaded: m.sysroot_loaded, sysroot_modules: m.sysroot_modules,
                     elapsed_us: if elapsed_us < 0 { 0 } else { elapsed_us },
@@ -962,9 +992,54 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
             for header in headers.files { inputs.push(header) }
         }
         let files_to_check = if inputs.is_empty() { state.db.files } else { inputs }
-        scan_validate_header_graph(files_to_check, proposed, names) catch msg {
+
+        // Compute the active reachable package set on `proposed` BEFORE header
+        // validation so inactive historical published headers never fail the
+        // current request. Keep `active_proposed` indexed by original pkg_id
+        // (clearing `file_ids` on inactive records) because
+        // `scan_validate_header_graph` indexes `pkgs` by `pkg_id`.
+        let proposed_roots = DomainVec[u32].with_capacity(discovered.len() + 1)
+        defer proposed_roots.drop()
+        if let Some(ep) = names.get(entry_pkg_name) {
+            proposed_roots.push(ep)
+        } else {
+            for dp in discovered {
+                if let Some(pid) = names.get(dp.pkg_name) {
+                    proposed_roots.push(pid)
+                }
+            }
+        }
+        let proposed_reachable = daemon_query_compute_reachable_records(proposed, proposed_roots)
+        defer proposed_reachable.drop()
+        let active_proposed = DomainVec[PkgRecord].with_capacity(proposed.len())
+        defer active_proposed.drop()
+        let active_names = DomainMap[String, u32].with_capacity(discovered.len() + 8)
+        let mut active_proposed_count: i64 = 0
+        let empty_fids = DomainVec[u32].new()
+        defer empty_fids.drop()
+        let mut api: i64 = 0
+        while api < proposed.len() {
+            let rec = proposed.index_get(api)
+            if proposed_reachable.index_get(api) {
+                active_proposed.push(rec)
+                let _ = active_names.insert(rec.pkg_name, rec.pkg_id)
+                active_proposed_count += 1
+            } else {
+                active_proposed.push(PkgRecord {
+                    dependency_imports: rec.dependency_imports,
+                    pkg_id: rec.pkg_id,
+                    pkg_name: rec.pkg_name,
+                    file_ids: empty_fids,
+                    file_order_changed: false,
+                    dep_pkg_ids: rec.dep_pkg_ids,
+                    rdep_pkg_ids: rec.rdep_pkg_ids,
+                })
+            }
+            api += 1
+        }
+        scan_validate_header_graph(files_to_check, active_proposed, active_names) catch msg {
             return with (mem: server_arena) {
-                daemon_query_make_error_resp(copy_string(entry_abs), copy_string(msg), state, started_ns)
+                daemon_query_make_error_resp_count(copy_string(entry_abs), copy_string(msg), state, started_ns, active_proposed_count)
             }
         }
 

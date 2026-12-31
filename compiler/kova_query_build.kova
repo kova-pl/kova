@@ -879,6 +879,7 @@ fn qbuild_register_file_from_disk(db: QueryDb, path: String, target: String) -> 
     let st = query_stat_file(path)
     if !st.exists { return Err("file not found: " + path) }
     let raw = copy_string(unsafe { keel_read_file(path) })
+    let st_after = query_stat_file(path)
     if ends_with(path, ".bmeta") {
         let content = build_json_text(raw, "declarations")
         let summary = build_json_raw(raw, "summary")
@@ -893,7 +894,23 @@ fn qbuild_register_file_from_disk(db: QueryDb, path: String, target: String) -> 
             return Err(FACT_OWNERSHIP_ERROR)
         }
     }
-    return scan_register_input(db, copy_string(path), raw, st.mtime_ns, st.size, target)
+    let (fid, text) = scan_register_input(db, copy_string(path), raw, st.mtime_ns, st.size, target)?
+    if !ends_with(path, ".bmeta") && query_stat_same_identity(st, st_after) {
+        let idx = qdb_i64(fid)
+        if idx >= 0 && idx < db.files.len() {
+            let mut files = db.files
+            let mut entry = files.index_get(idx)
+            entry.size = st.size
+            entry.mtime_ns = st.mtime_ns
+            entry.device = st.device
+            entry.inode = st.inode
+            entry.ctime_ns = st.ctime_ns
+            entry.mode = st.mode
+            entry.has_identity = true
+            files.index_set(idx, entry)
+        }
+    }
+    return Ok((fid, text))
 }
 
 fn qbuild_compute_topo_order(db: QueryDb) -> Result[DomainVec[u32], String] {
@@ -2470,11 +2487,11 @@ fn qbuild_link_cache_rel(output_abs: String) -> String {
 fn qbuild_link_matches_cached(cas_root: String, output: String, output_abs: String, link_fp: String) -> bool {
     if str_eq(cas_root, "") || str_eq(link_fp, "") { return false }
     let out_st = query_stat_file(output)
-    if !out_st.exists || out_st.size <= 0 { return false }
-    let expected = link_fp + "|" + i64_text(out_st.size) + "|" + i64_text(out_st.mtime_ns)
+    if !out_st.exists || out_st.size <= 0 || !query_stat_has_trusted_identity(out_st) { return false }
+    let expected = link_fp + "|idv1|" + query_stat_format_identity(out_st)
     let fs = BuildCacheFs.open(cas_root) catch { return false }
     defer fs.destroy()
-    let data = fs.read_bytes(qbuild_link_cache_rel(output_abs), 512) catch { return false }
+    let data = fs.read_bytes(qbuild_link_cache_rel(output_abs), 1024) catch { return false }
     defer data.drop()
     let stored = data.to_str() catch { return false }
     return str_eq(stored, expected)
@@ -2483,10 +2500,10 @@ fn qbuild_link_matches_cached(cas_root: String, output: String, output_abs: Stri
 fn qbuild_write_link_cache(cas_root: String, output: String, output_abs: String, link_fp: String) -> void {
     if str_eq(cas_root, "") || str_eq(link_fp, "") { return }
     let out_st = query_stat_file(output)
-    if !out_st.exists || out_st.size <= 0 { return }
+    if !out_st.exists || out_st.size <= 0 || !query_stat_has_trusted_identity(out_st) { return }
     let link_dir = host_path_join(cas_root, "m22-link")
     if !qbuild_ensure_dir(link_dir) { return }
-    let payload = link_fp + "|" + i64_text(out_st.size) + "|" + i64_text(out_st.mtime_ns)
+    let payload = link_fp + "|idv1|" + query_stat_format_identity(out_st)
     let bytes = DomainBytes.from_str(payload) catch { return }
     defer bytes.drop()
     let fs = BuildCacheFs.open(cas_root) catch { return }
@@ -2721,8 +2738,10 @@ fn qbuild_try_noop_fastpath(cas_root: String, mf_key: String, output: String, cf
 
     let Some(dir_cnt_u) = qnoop_read_u32(base, 40, payload_end) else { return None }
     let mut pos: i64 = 44
+    let dir_cnt = qdb_i64(dir_cnt_u)
+    if dir_cnt < 0 || dir_cnt > (payload_end - pos) / 12 { return None }
     let mut di: i64 = 0
-    while di < qdb_i64(dir_cnt_u) {
+    while di < dir_cnt {
         let Some((dpath, next_pos)) = qnoop_read_str(data, base, pos, payload_end) else { return None }
         let Some(dmt_u) = qnoop_read_u64(base, next_pos, payload_end) else { return None }
         pos = next_pos + 8
@@ -2734,6 +2753,11 @@ fn qbuild_try_noop_fastpath(cas_root: String, mf_key: String, output: String, cf
     let Some(file_cnt_u) = qnoop_read_u32(base, pos, payload_end) else { return None }
     pos += 4
     let file_cnt = qdb_i64(file_cnt_u)
+    // Each file requires at least 28 bytes (str_len + size + mtime + hash) in the
+    // main table plus 32 bytes in the KID1 trailer; fixed minimum trailer is 40 bytes
+    // (arch_cnt=4 + KID1 magic=4 + out_stamp=32).
+    let rem_after_fcnt = payload_end - pos
+    if rem_after_fcnt < 40 || file_cnt < 0 || file_cnt > (rem_after_fcnt - 40) / 60 { return None }
     let src_paths = DomainVec[String].with_capacity(file_cnt)
     defer src_paths.drop()
     let src_sizes = DomainVec[i64].with_capacity(file_cnt)
@@ -2757,6 +2781,8 @@ fn qbuild_try_noop_fastpath(cas_root: String, mf_key: String, output: String, cf
     }
     let Some(arch_cnt_u) = qnoop_read_u32(base, pos, payload_end) else { return None }
     pos += 4
+    let arch_cnt = qdb_i64(arch_cnt_u)
+    if arch_cnt < 0 || payload_end - pos < 36 || arch_cnt > (payload_end - pos - 36) / 8 { return None }
     let (live_archives, live_dirs, _live_rt, live_uncacheable) = qbuild_resolve_all_link_archives(cfg, link_kind, libraries_str, sess.rt_lib) catch { return None }
     defer { live_archives.drop(); live_dirs.drop() }
     if live_uncacheable || live_archives.len() != qdb_i64(arch_cnt_u) { return None }

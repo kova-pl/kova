@@ -234,6 +234,8 @@ struct DagPkgInput {
     prev_artifact_digest: u64,
     prev_dep_start: i64,
     prev_dep_len: i64,
+    prev_verified_at: u64,
+    prev_exports_revision: u64,
     prev_decl_index: u64,
     current_decl_index: u64,
     body_changed_fns: i64,
@@ -383,22 +385,29 @@ fn dag_check_tail_deps(shared: DagSharedContext, inp: DagPkgInput,
 
 fn dag_pkg_is_green_direct_fast(shared: DagSharedContext, inp: DagPkgInput,
                                 proof_edges: i64, dep_import_edges: i64) -> bool {
+    let inp_stride = builtin.size_of[DagPkgInput]()
     let file_stride = builtin.size_of[DagFileInput]()
     let fe_out_stride = builtin.size_of[DagPkgFrontendOutput]()
     let dep_stride = builtin.size_of[QueryDep]()
 
-    if inp.direct_len > inp.upstream_len { return false }
+    if inp.direct_len > inp.upstream_len || inp.prev_verified_at == 0 { return false }
 
-    // Strong induction: if every direct dependency is verified green in-memory
-    // (not disk-hydrated), its entire transitive upstream closure and digests
-    // are already proven unchanged from the previous revision.
+    // Strong induction: only trust direct-dep green status when every direct
+    // dependency is verified green in-memory AND has a compatible verification
+    // generation (no recompute or re-verification newer than `inp.prev_verified_at`,
+    // closing the deactivate -> edit transitive C -> reactivate A gap).
     let mut di: i64 = 0
     while di < inp.direct_len {
         let dpid = unsafe { ptr_load[u32](shared.direct_deps_addr + (inp.direct_start + di) * builtin.size_of[u32](), 0) }
         let d_idx = qdb_i64(dpid)
         if d_idx < 0 || d_idx >= shared.pkg_count { return false }
+        let d_in = unsafe { ptr_load[DagPkgInput](shared.pkg_inputs_addr + d_idx * inp_stride, 0) }
         let d_out = unsafe { ptr_load[DagPkgFrontendOutput](shared.pkg_fe_outputs_addr + d_idx * fe_out_stride, 0) }
         if !d_out.upstream_verified_green { return false }
+        if d_in.prev_verified_at == 0 || d_in.prev_exports_revision == 0 { return false }
+        if d_in.prev_exports_revision > inp.prev_verified_at || d_in.prev_verified_at > inp.prev_verified_at {
+            return false
+        }
         di += 1
     }
 
@@ -1037,11 +1046,17 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
     }
 
     // A declaration-stable source edit keeps all package signatures intact.
-    // The lowering path below remains the correctness fallback, while this
-    // marker records the exact body set for selective backend/cache work.
-    let body_only_candidate = inp.had_prev_hir && inp.had_prev_exports &&
+    // On a cold CLI run, `hydrate_pkg_identity_from_cache` restores the prior
+    // declaration digest and body hashes even when the previous `.exports`
+    // sidecar could not be hydrated (because the edited file changed the input
+    // digest). Any HIR reuse remains strictly gated by `had_prev_hir`.
+    let body_only_with_exports = inp.had_prev_exports &&
         inp.prev_decl_index != 0 && inp.prev_decl_index == inp.current_decl_index &&
         inp.body_changed_fns > 0 && dag_upstreams_are_unchanged(shared, inp)
+    let body_only_cold_identity = !inp.had_prev_exports && !inp.had_prev_hir &&
+        inp.prev_decl_index != 0 && inp.prev_decl_index == inp.current_decl_index &&
+        inp.body_changed_fns > 0 && (inp.upstream_len == 0 || dag_upstreams_are_unchanged(shared, inp))
+    let body_only_candidate = body_only_with_exports || body_only_cold_identity
 
     // 1.5. Just-in-time disk cache hydration (enables Red-Green Early Cutoff even across cold CLI builds!)
     if !inp.pco.is_some() && inp.prev_hir_errors == 0 && dag_try_hydrate_from_disk_worker(shared, inp, fe_out_addr, fe_out, be_out_addr) {
@@ -1219,8 +1234,13 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
     fe_out.new_hir = Some(hir)
     fe_out.new_hir_digest = hir_digest
     fe_out.error_count = hir.error_count()
-    // Record body-change count only when the declaration index and exports both stayed stable.
-    fe_out.rechecked_fns = if body_only_candidate && fe_out.exports_green_cutoff { inp.body_changed_fns } else { 0 }
+    // Record body-change count when the declaration index stayed stable
+    // (and exports stayed stable whenever previous exports were available).
+    fe_out.rechecked_fns = if (body_only_with_exports && fe_out.exports_green_cutoff) || body_only_cold_identity {
+        inp.body_changed_fns
+    } else {
+        0
+    }
     fe_out.has_new_deps = true
     fe_out.new_deps = deps
     fe_out.frontend_done_ns = unsafe { keel_monotonic_now_ns() }
@@ -1944,6 +1964,8 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
                 prev_artifact_digest: ae.cbpir_digest,
                 prev_dep_start: pd_start,
                 prev_dep_len: prev_dep_len,
+                prev_verified_at: if opts.emit_artifacts && ae.has_artifact { ae.meta.verified_at } else { ee.meta.verified_at },
+                prev_exports_revision: if opts.emit_artifacts && ae.has_artifact { ae.meta.revision } else { ee.meta.revision },
                 prev_decl_index: previous_decl_index.digest,
                 current_decl_index: current_decl_index,
                 body_changed_fns: body_changed_fns

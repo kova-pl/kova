@@ -145,6 +145,81 @@ fn test_a1_500_pkg_chain_warm_green() {
     assert_msg(elapsed_ms < 5000, "warm 500-pkg green check too slow: " + fmt_i64(elapsed_ms) + " ms")
 }
 
+@test("A1-P0: deactivate A -> edit transitive C (B exports unchanged) -> reactivate A must recompute A")
+fn test_a1_p0_false_green_after_inactive_revision() {
+    let db = QueryDb.new()
+    defer db.destroy()
+
+    let src_c_v1 = "package p.c\npub fn c_val() -> i64 { return 1 }\n"
+    let src_c_v2 = "package p.c\npub fn c_val() -> i64 { return 1 }\npub fn c_extra() -> i64 { return 2 }\n"
+    let src_b = "package p.b\nimport p.c\npub fn b_val() -> i64 { return c_val() + 1 }\n"
+    let src_a = "package p.a\nimport p.b\npub fn a_val() -> i64 { return b_val() + 1 }\n"
+
+    let fid_c = db.register_file("p/c.kova", src_c_v1, 1000, builtin.lossy_to[i64](str_len(src_c_v1)))
+    let fid_b = db.register_file("p/b.kova", src_b, 1000, builtin.lossy_to[i64](str_len(src_b)))
+    let fid_a = db.register_file("p/a.kova", src_a, 1000, builtin.lossy_to[i64](str_len(src_a)))
+
+    let fc = DomainVec[u32].new(); fc.push(fid_c)
+    let fb = DomainVec[u32].new(); fb.push(fid_b)
+    let fa = DomainVec[u32].new(); fa.push(fid_a)
+
+    let dc = DomainVec[u32].new()
+    let pid_c = db.register_package("p.c", fc, dc)
+    let d_b = DomainVec[u32].new(); d_b.push(pid_c)
+    let pid_b = db.register_package("p.b", fb, d_b)
+    let d_a = DomainVec[u32].new(); d_a.push(pid_b)
+    let pid_a = db.register_package("p.a", fa, d_a)
+    db.rebuild_reverse_deps()
+
+    // Rev 1: check all 3 packages.
+    let mut opts1 = DagExecOptions.parallel(1)
+    opts1.emit_artifacts = false
+    let rep1 = execute_dag_incremental(db, opts1) catch {
+        assert_msg(false, "rev1 failed")
+        return
+    }
+    defer rep1.destroy()
+    assert_eq(rep1.total_pkgs, 3)
+    assert_eq(rep1.recomputed_pkgs, 3)
+    assert_eq(rep1.total_errors, 0)
+
+    // Rev 2: exclude A, edit C so C's exports digest changes while B's exports stay unchanged.
+    let _ = db.register_file("p/c.kova", src_c_v2, 2000, builtin.lossy_to[i64](str_len(src_c_v2)))
+    let mut opts2 = DagExecOptions.parallel(1)
+    opts2.emit_artifacts = false
+    opts2.has_active_filter = true
+    opts2.active_roots.push(pid_b)
+    let rep2 = execute_dag_incremental(db, opts2) catch {
+        assert_msg(false, "rev2 failed")
+        return
+    }
+    defer rep2.destroy()
+    assert_eq(rep2.total_pkgs, 2)
+    assert_eq(rep2.recomputed_pkgs, 2)
+    assert_eq(rep2.total_errors, 0)
+
+    // Rev 3: reactivate A — B is green, but A's stored transitive C digest is stale!
+    let mut opts3 = DagExecOptions.parallel(1)
+    opts3.emit_artifacts = false
+    opts3.has_active_filter = true
+    opts3.active_roots.push(pid_a)
+    let rep3 = execute_dag_incremental(db, opts3) catch {
+        assert_msg(false, "rev3 failed")
+        return
+    }
+    defer rep3.destroy()
+    assert_eq(rep3.total_pkgs, 3)
+    assert_eq(rep3.total_errors, 0)
+    let mut a_was_green = true
+    let mut ri: i64 = 0
+    while ri < rep3.pkgs.len() {
+        let pr = rep3.pkgs.index_get(ri)
+        if pr.pkg_id == pid_a { a_was_green = pr.was_green }
+        ri += 1
+    }
+    assert_msg(!a_was_green, "A must NOT falsely go green after transitive C changed while A was inactive")
+}
+
 @test("A2: owner-qualified body IDs distinguish same-named impl methods and O(B) diff handles 5000 bodies")
 fn test_a2_owner_qualified_and_linear_diff() {
     let src_v1 = "struct Foo { x: i64 }\n" +
