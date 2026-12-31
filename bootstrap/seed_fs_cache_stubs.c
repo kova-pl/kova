@@ -2,11 +2,13 @@
  * the legacy FS and cache ABI before it can compile the native Kova runtime.
  * These entry points belong exclusively to the private bootstrap link. */
 #include "kova_pal_fs.h"
+#include "kova/runtime/rt_collections.h"
 #include "kova/runtime/rt_core.h"
 #include "kova/runtime/rt_fs.h"
 #include "kova/runtime/rt_host_os.h"
 #include "kova/runtime/rt_keel_abi.h"
 #include "kova/runtime/rt_mem.h"
+#include "kova/runtime/rt_os_crypto.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -406,7 +408,60 @@ int64_t keel_fs_os_rename(int64_t fs, const char *from, const char *to) {
 }
 int64_t keel_fs_cache_crc32(int64_t bytes) { (void)bytes; return -1; }
 int64_t keel_fs_os_cache_publish(int64_t fs, const char *path, const char *digest, int64_t bytes) {
-    (void)fs; (void)path; (void)digest; (void)bytes; return KEEL_IO_CLOSED;
+    /* The seed's generic FS view is read-only. Keep publication confined to
+     * one pinned parent and never expose a partially written cache entry. */
+    if (!keel_cap_require(KEEL_CAP_FS_WRITE)) return KEEL_IO_PERMISSION_DENIED;
+    if (!digest || strlen(digest) != 64 || strspn(digest, "0123456789abcdef") != 64)
+        return KEEL_IO_INVALID_PATH;
+    keel_osfs_t *view = keel_osfs_acquire_handle(fs);
+    if (!view) return KEEL_IO_CLOSED;
+    if (!bytes) return KEEL_IO_OTHER;
+    int64_t len = keel_bytes_len(bytes);
+    char *data = keel_bytes_data(bytes);
+    if (len < 0 || (len && !data)) return KEEL_IO_OTHER;
+    uint64_t nonce;
+    if (keel_crypto_random_bytes((uint8_t*)&nonce, sizeof(nonce))) return KEEL_IO_OTHER;
+    char buf[1024], stage[48];
+    const char *leaf;
+    int64_t parent = seed_open_parent(view, path, buf, sizeof(buf), &leaf);
+    if (parent < 0) return -parent;
+    int64_t fd = -KEEL_IO_WOULD_BLOCK;
+    for (unsigned i = 0; i < 16 && fd == -KEEL_IO_WOULD_BLOCK; ++i) {
+        snprintf(stage, sizeof(stage), ".seed-%016llx-%u.tmp", (unsigned long long)nonce, i);
+        if (strcmp(stage, leaf) == 0) continue;
+        fd = keel_pal_fs_open_child(parent, stage, PAL_FS_WRITE | PAL_FS_CREATE | PAL_FS_EXCLUSIVE);
+    }
+    int status = fd < 0 ? (int)-fd : KEEL_IO_OK;
+    for (int64_t pos = 0; !status && pos < len;) {
+        size_t size = len - pos > INT32_MAX ? INT32_MAX : (size_t)(len - pos);
+#if defined(_WIN32)
+        int64_t n = keel_pal_fs_transfer(fd, pos, data + pos, size, 1);
+#else
+        ssize_t n = write((int)fd, data + pos, size);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) n = -keel_pal_fs_errno();
+#endif
+        if (n <= 0) status = n ? (int)-n : KEEL_IO_OTHER;
+        else pos += n;
+    }
+    const char *sync = getenv("KEEL_CAS_DURABLE_FSYNC");
+    bool durable = sync && strcmp(sync, "1") == 0;
+    if (fd >= 0) {
+        if (!status && durable) status = keel_pal_fs_sync(fd, 0);
+#if defined(_WIN32)
+        if (!status) status = keel_pal_fs_rename(fd, parent, stage, parent, leaf, true);
+        if (status) keel_pal_fs_unlink(fd, parent, stage, false);
+        else status = keel_pal_fs_chmod(fd, 0444);
+#else
+        if (!status && fchmod((int)fd, 0444)) status = keel_pal_fs_errno();
+        if (!status && renameat((int)parent, stage, (int)parent, leaf)) status = keel_pal_fs_errno();
+        if (status) unlinkat((int)parent, stage, 0);
+#endif
+        seed_close(fd);
+        if (!status && durable) status = keel_pal_fs_sync(parent, 3);
+    }
+    if (parent != view->root->fd) seed_close(parent);
+    return status;
 }
 int64_t keel_fs_os_cache_sync_parent(int64_t fs, const char *path) {
     if (!path) return KEEL_IO_INVALID_PATH;
