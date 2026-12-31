@@ -342,3 +342,5 @@ int32_t kova_execution_step(struct sl_task_view* task) {
     }
     return KEEL_POLL_READY;
 }
+
+uint64_t kova_execution_cpu_ns(void) { return sample(true); }

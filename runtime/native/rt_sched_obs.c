@@ -4,8 +4,7 @@
 #include <string.h>
 
 extern bool kova_obs_active(void);
-extern void kova_obs_wait_edge(uint32_t task, uint64_t arg, uint64_t gen, bool waking, uint8_t reason);
-extern void kova_obs_lock_edge(uint16_t kind, uint32_t task, uint32_t loc, uintptr_t lock, uint64_t gen);
+#include "obs_runtime_hooks.h"
 
 bool kova_sched_obs_init(keel_sched_obs_worker_t* worker, ready_sched_t* sched, uint32_t id) {
     worker->sched = sched;
@@ -480,12 +479,11 @@ static void ready_task_parked(void* owner) {
     kova_sched_phase_locked(task, kind == KEEL_OBS_WAIT_IO || kind == KEEL_OBS_WAIT_CHANNEL ? kind : KEEL_OBS_WAIT_PARKED);
     task->progress.since_mono_ns = keel_monotonic_now_ns();
     kova_sched_obs_publish(task);
-    if (kova_obs_active() && task_id > 0 && task_id <= UINT32_MAX) {
+    if (kova_obs_active() && task_id) {
         if (obs_kind == KEEL_OBS_WAIT_LOCK && resource_addr) {
-            kova_obs_lock_edge(0x1009u, (uint32_t)task_id, 0u, resource_addr, wait_gen);
+            obs_runtime_event(0x1009, task_id, 0, target_id, wait_gen, 0);
         }
-        kova_obs_wait_edge((uint32_t)task_id, target_id ? target_id : (uint64_t)resource_addr,
-                           wait_gen, false, (uint8_t)obs_kind);
+        obs_runtime_event(0x1003, task_id, 0, target_id, wait_gen, obs_kind);
     }
 }
 
@@ -507,9 +505,8 @@ void kova_sched_blocked(bool blocked, uint64_t waker_id) {
     task->progress.async_depth = 0;
     memset(task->progress.async_sites, 0, sizeof(task->progress.async_sites));
     kova_sched_obs_publish(task);
-    if (was_parked && kova_obs_active() && task_id > 0 && task_id <= UINT32_MAX) {
-        kova_obs_wait_edge((uint32_t)task_id, waker_id,
-                           wait_gen, true, (uint8_t)obs_kind);
+    if (was_parked && kova_obs_active() && task_id) {
+        obs_runtime_event(0x1004, task_id, 0, waker_id, wait_gen, obs_kind);
     }
 }
 

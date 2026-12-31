@@ -211,3 +211,58 @@ void kova_sched_blocking_leave(void) {
     if (depth) publish_progress(progress, depth == 1 ? KOVA_CARRIER_RUNNING : KOVA_CARRIER_BLOCKED,
                                 depth - 1, false);
 }
+
+#include "obs_runtime_hooks.h"
+
+/* Registry v2 is independent of the 16-entry v1 SHM projection. Retain
+ * storage for process lifetime, returning leases on outermost poll exit. */
+static _Alignas(128) obs_live_poll_t live_polls[OBS_LIVE_CAPACITY];
+static _Atomic uint32_t next_poll_slot;
+static KEEL_THREAD_LOCAL obs_live_poll_t* live_slot;
+
+void obs_live_publish(const obs_poll_frame_t* frame, uint64_t now) {
+    if (frame && !live_slot) {
+        unsigned start = atomic_fetch_add_explicit(&next_poll_slot, 1, memory_order_relaxed);
+        for (unsigned i = 0; i < 16; ++i) {
+            obs_live_poll_t* c = &live_polls[(start + i) % OBS_LIVE_CAPACITY];
+            uint32_t idle = 0;
+            if (atomic_compare_exchange_strong(&c->state, &idle, 2)) {
+                live_slot = c;
+                break;
+            }
+        }
+    }
+    obs_live_poll_t* c = live_slot;
+    if (!c) return;
+    ++c->version;
+    c->last_progress_ns = now;
+    c->task_id64 = frame ? frame->identity.task_id64 : 0;
+    c->incarnation = frame ? frame->identity.incarnation : 0;
+    c->poll_seq = frame ? frame->sequence : 0;
+    c->poll_started_ns = frame ? frame->started + frame->nested : 0;
+    c->cpu_started_ns = frame ? frame->cpu : 0;
+    c->site_id = frame ? frame->site : 0;
+    if (frame) {
+        c->dispatch_seq = frame->sequence;
+        c->state = 1;
+    }
+    ++c->version;
+    if (!frame) {
+        live_slot = NULL;
+        atomic_store_explicit(&c->state, 0, memory_order_release);
+    }
+}
+
+bool obs_live_read(unsigned index, uint64_t now, obs_live_sample_t* out) {
+    if (index >= OBS_LIVE_CAPACITY || !out) return false;
+    obs_live_poll_t* c = &live_polls[index];
+    uint64_t v = c->version;
+    if ((v & 1) || c->state != 1) return false;
+    obs_live_sample_t sample = {.task_id64=c->task_id64, .incarnation=c->incarnation,
+        .poll_seq=c->poll_seq, .poll_started_ns=c->poll_started_ns, .site_id=c->site_id,
+        .cpu_started_ns=c->cpu_started_ns};
+    if (v != c->version || !sample.task_id64 || now < sample.poll_started_ns) return false;
+    sample.lower_bound_ns = now - sample.poll_started_ns;
+    *out = sample;
+    return true;
+}
