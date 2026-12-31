@@ -239,6 +239,7 @@ extern "C" fn kova_sl_task_try_park_atomic(sched: usize, task: usize, park_kind:
 extern "C" fn kova_sl_live_reg_insert(sched: usize, task: usize)
 extern "C" fn kova_sl_live_reg_remove(sched: usize, task: usize)
 extern "C" fn kova_sl_live_reg_retire_all(sched: usize)
+extern "C" fn kova_sl_mark_canceled(task: usize)
 extern "C" fn kova_sl_task_cancel_atomic(task: usize, force_destroy: bool) -> bool
 extern "C" fn kova_sl_task_get_wait_mode(task: usize) -> u8
 extern "C" fn kova_sl_wave2_stat_inc_gate_park()
@@ -639,12 +640,17 @@ fn sl_wait_cancel_drain(sched: usize, task: usize) {
 @export("kova_sl_wait_wake_cancel")
 fn sl_wait_wake_cancel(task: usize) -> i32 {
     if task == 0 { return 0 }
+    unsafe { kova_sl_mark_canceled(task) }
     if unsafe { kova_sl_task_get_wait_mode(task) } == 1 {
         return if unsafe { kova_sl_task_cancel_atomic(task, false) } { 1 } else { 0 }
     }
     let sched = sl_read[usize](task, T_SCHED)
     if sched == 0 { return 0 }
     sl_lock(sched)
+    if unsafe { kova_sl_task_get_wait_mode(task) } == 1 {
+        sl_unlock(sched)
+        return if unsafe { kova_sl_task_cancel_atomic(task, false) } { 1 } else { 0 }
+    }
     if atomic_load_u8(task + T_WAIT_ARMED, .Acquire) != 0 {
         // Increment T_CANCEL_INFLIGHT BEFORE clearing T_WAIT_ARMED so any reader
         // observing T_WAIT_ARMED == 0 with Acquire ordering also observes inflight > 0.
@@ -678,6 +684,12 @@ fn sl_wait_wake_gen(task: usize, status: i32, expected_gen: u32) -> i32 {
     if unsafe { kova_sl_task_wait_gen(ptr.from_addr[*mut SlTaskOpaque](task)) } != expected_gen {
         sl_unlock(sched)
         return 0
+    }
+    if status == CANCEL_WAKE_STATUS { unsafe { kova_sl_mark_canceled(task) } }
+    if unsafe { kova_sl_task_get_wait_mode(task) } == 1 {
+        sl_unlock(sched)
+        if status != CANCEL_WAKE_STATUS { return 0 }
+        return if unsafe { kova_sl_task_cancel_atomic(task, false) } { 1 } else { 0 }
     }
     if status == CANCEL_WAKE_STATUS {
         if atomic_load_u8(task + T_WAIT_ARMED, .Acquire) != 0 {

@@ -13,7 +13,9 @@
 static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 static rt053_hook_t stop;
-static bool reached, proceed, departed;
+static bool reached, proceed, departed, committed;
+static void* delay_until_idle;
+static _Atomic unsigned recycled;
 static _Atomic unsigned published;
 static void* owner;
 static uint64_t generation;
@@ -27,6 +29,21 @@ static void await_flag(bool* flag) {
 
 static void hook(rt053_hook_t point, void* task, uint64_t gen) {
     if (point == RT053_H_PRE_PUBLISH) atomic_fetch_add(&published, 1);
+    if (point == RT053_H_PRE_RECYCLE) atomic_fetch_add(&recycled, 1);
+    if (point == RT053_H_POST_COMMIT) {
+        pthread_mutex_lock(&gate);
+        committed = true;
+        pthread_cond_broadcast(&changed);
+        pthread_mutex_unlock(&gate);
+    }
+    if (point == RT053_H_PRE_WAKE_CAS && delay_until_idle) {
+        pthread_mutex_lock(&gate);
+        proceed = true;
+        pthread_cond_broadcast(&changed);
+        pthread_mutex_unlock(&gate);
+        CHECK(keel_sl_sched_wait_idle(delay_until_idle, 0) == 1);
+        CHECK(!recycled && kova_tc_phase(kova_sl_tc_load(task)) == KOVA_TC_DONE);
+    }
     if (point != stop) return;
     pthread_mutex_lock(&gate);
     owner = task;
@@ -74,14 +91,16 @@ static keel_coro_frame_hdr_t* init(keel_task_ctx_t* ctx, void* arg, void* out) {
     return &p->hdr;
 }
 
-static void exercise(int op, rt053_hook_t point) {
+static void exercise(int op, rt053_hook_t point, unsigned leases, bool delay) {
     Probe p = {.channel = kova_chan1_create(true), .op = op};
     CHECK(p.channel);
     if (op) CHECK(kova_chan1_try_op(p.channel, true, false, 17, NULL) == 1);
     void* sched = keel_sl_sched_create(2, 8);
     CHECK(sched);
     stop = point;
-    published = 0;
+    delay_until_idle = delay ? sched : NULL;
+    committed = false;
+    published = recycled = 0;
     reached = proceed = departed = false;
     rt053_set_hook(hook);
     kova_sl_wave2_stats_reset();
@@ -95,42 +114,93 @@ static void exercise(int op, rt053_hook_t point) {
     pthread_mutex_lock(&gate);
     await_flag(&reached);
     pthread_mutex_unlock(&gate);
-    bool early = point == RT053_H_PRE_COMMIT;
+    bool early = point != RT053_H_POST_COMMIT;
+    bool immediate = point == RT053_H_CHANNEL_LINKED;
+    for (unsigned i = 0; i < leases; ++i) {
+        bool got;
+        uint64_t gen;
+        CHECK(kova_sl_tc_cancel_request(owner, &got, &gen) == KOVA_TC_CANCEL_LEASED);
+        CHECK(got && gen == generation);
+    }
     CHECK(kova_tc_phase(kova_sl_tc_load(owner)) == (early ? KOVA_TC_ARMING : KOVA_TC_PARKED));
     CHECK(atomic_load(&((keel_sl_task_layout_t*)owner)->run.state) == (early ? 2 : 0));
     int64_t val = 0;
     CHECK(kova_chan1_try_op(p.channel, !op, false, 42, &val) == 1);
     if (op) CHECK(val == 17);
-    if (early) CHECK(kova_tc_phase(kova_sl_tc_load(owner)) == KOVA_TC_EARLY_NOTIFIED);
+    if (early && !delay) CHECK(kova_tc_phase(kova_sl_tc_load(owner)) == KOVA_TC_EARLY_NOTIFIED);
     pthread_mutex_lock(&gate);
     proceed = true;
     pthread_cond_broadcast(&changed);
     await_flag(&departed);
+    if (leases) await_flag(&committed);
     pthread_mutex_unlock(&gate);
+    while (leases) {
+        CHECK(kova_tc_phase(kova_sl_tc_load(owner)) == KOVA_TC_READY_HELD);
+        CHECK(published == 1 && !p.results);
+        CHECK(kova_sl_tc_cancel_lease_release(owner, generation) == (--leases == 0));
+        if (!leases) {
+            void* raw = (void*)(uintptr_t)((keel_sl_task_layout_t*)owner)->sched;
+            kova_sl_publish_claimed(raw, owner, generation, KOVA_READY_NOTIFY);
+        }
+    }
     CHECK(keel_sl_sched_wait_idle(sched, 0) == 1);
-    rt053_set_hook(NULL);
-    CHECK(generation && published == 2 && p.results == 1 && p.status == 1);
+
+    CHECK(generation && published == (immediate ? 1 : 2) && p.results == 1 && p.status == 1);
     if (!op) CHECK(p.value == 42);
     if (op == 2) kova_chan1_finish_permit(p.channel, false, 0);
     kova_sl_wave2_stats_t stats;
     kova_sl_wave2_stats_read(&stats);
-    CHECK(!stats.sched_gate_park && !stats.sched_gate_wake && stats.tc_park_atomic == 1);
+    CHECK(!stats.sched_gate_park && !stats.sched_gate_wake && stats.tc_park_atomic == !immediate);
 #ifdef RT053_METER_ATTACHED
-    CHECK(meter.phase == KOVA_FINISHED && meter.view.parked_ns > 0);
+    CHECK(meter.phase == KOVA_FINISHED && (immediate ? meter.view.parked_ns == 0 : meter.view.parked_ns > 0));
 #endif
     keel_sl_sched_destroy(sched);
+    rt053_set_hook(NULL);
+    CHECK(recycled == 1);
     kova_chan1_destroy(p.channel);
 }
 #endif
 
+extern void* kova_sl_sched_alloc(size_t, size_t);
+
+static void boundaries(void) {
+    void* s = kova_sl_sched_alloc(176, 2);
+    void* t = kova_sl_task_alloc_for_sched(s, 256);
+    CHECK(t && kova_sl_tc_claim_scheduled(t));
+    uint64_t old = kova_sl_tc_begin_arm(t, NULL);
+    CHECK(kova_sl_tc_abort_arm(t, old) == KOVA_TC_ABORT_OK);
+    uint64_t gen = kova_sl_tc_begin_arm(t, NULL);
+    kova_sl_wait_wake_ctrl(t, old, 4);
+    kova_sl_wait_wake_ctrl(t, 0, 4);
+    CHECK(!atomic_load(&((keel_sl_task_layout_t*)t)->status));
+    CHECK(kova_tc_phase(kova_sl_tc_load(t)) == KOVA_TC_ARMING);
+    kova_sl_tc_test_set_inflight(t, KOVA_TC_INFLIGHT_MAX);
+    CHECK(kova_sl_tc_cancel_request(t, NULL, NULL) == KOVA_TC_CANCEL_OVERFLOW);
+    CHECK(kova_sl_tc_wake_gen(t, gen) == KOVA_TC_WAKE_EARLY);
+    CHECK(!kova_sl_tc_begin_arm(t, NULL));
+    CHECK(kova_tc_inflight(kova_sl_tc_load(t)) == KOVA_TC_INFLIGHT_MAX);
+    kova_sl_tc_test_set_inflight(t, 0);
+    CHECK(kova_sl_tc_abort_arm(t, gen) == KOVA_TC_ABORT_OK);
+    kova_sl_tc_test_set_gen(t, KOVA_TC_GEN_MAX - 1);
+    CHECK(!kova_sl_tc_begin_arm(t, NULL));
+    CHECK(kova_sl_tc_complete_direct(t));
+    kova_sl_task_free(t);
+    kova_sl_sched_free(s);
+}
+
 int main(void) {
+    boundaries(); /* E11, E13, E14 */
     uint64_t word = kova_tc_pack(KOVA_TC_ARMING, true, 1, KOVA_TC_GEN_MAX);
     CHECK(kova_tc_gen(word) == KOVA_TC_GEN_MAX && kova_tc_inflight(word) == 1);
 #ifdef KOVA_RT_TEST_HOOKS
     kova_sl_wave2_stats_enable(true);
     for (int op = 0; op < 3; ++op) {
-        exercise(op, RT053_H_PRE_COMMIT);
-        exercise(op, RT053_H_POST_COMMIT);
+        exercise(op, RT053_H_CHANNEL_LINKED, 0, false); /* E1 */
+        exercise(op, RT053_H_PRE_COMMIT, 0, false);     /* E2 */
+        exercise(op, RT053_H_POST_COMMIT, 0, false);    /* E3 */
+        exercise(op, RT053_H_PRE_COMMIT, 1, false);     /* E4 */
+        exercise(op, RT053_H_PRE_COMMIT, 2, false);     /* E5 */
+        exercise(op, RT053_H_CHANNEL_LINKED, 0, true);  /* E6, E12 */
     }
 #endif
     return 0;

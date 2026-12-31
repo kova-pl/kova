@@ -3559,6 +3559,7 @@ uint64_t kova_sl_tc_begin_arm(void* task, bool* out_cancel_req) {
         uint32_t ph = kova_tc_phase(cur);
         /* P0-7(a): Allow re-arming from EARLY_NOTIFIED (e.g. stale wake before next wait). */
         if (ph != KOVA_TC_RUNNING && ph != KOVA_TC_EARLY_NOTIFIED) return 0ULL;
+        if (kova_tc_inflight(cur)) return 0ULL;
         uint64_t gen = kova_tc_gen(cur);
         /* P1-4: Fail closed one step early so abort_arm always has room to bump gen. */
         if (gen >= KOVA_TC_GEN_MAX - 1ULL) {
@@ -3569,6 +3570,7 @@ uint64_t kova_sl_tc_begin_arm(void* task, bool* out_cancel_req) {
         bool creq = kova_tc_cancel_req(cur);
         uint64_t desired = kova_tc_pack(KOVA_TC_ARMING, creq, 0u, next_gen);
         if (tc_cas(&p->ctrl, &cur, desired)) {
+            RT053_HOOK(RT053_H_ARM_CAS, task, next_gen);
             if (out_cancel_req) *out_cancel_req = creq;
             return next_gen;
         }
@@ -3724,6 +3726,7 @@ int32_t kova_sl_tc_cancel_request(void* task, bool* out_got_lease, uint64_t* out
             }
             uint64_t desired = kova_tc_pack(phase, true, inflight + 1u, gen);
             if (tc_cas(&p->ctrl, &cur, desired)) {
+                RT053_HOOK(RT053_H_CANCEL_LEASE, task, gen);
                 W2_INC(g_w2_tc_cancel_leases);
                 if (out_got_lease) *out_got_lease = true;
                 if (out_gen) *out_gen = gen;
@@ -3744,12 +3747,14 @@ int32_t kova_sl_tc_cancel_request(void* task, bool* out_got_lease, uint64_t* out
 }
 
 bool kova_sl_tc_cancel_lease_release(void* task, uint64_t expected_gen) {
-    (void)expected_gen;
     sl_task_platform_t* p = sl_plat(task);
     if (!p) return false;
+    RT053_HOOK(RT053_H_LEASE_RELEASE, task, expected_gen);
     uint64_t cur = atomic_load_explicit(&p->ctrl, memory_order_acquire);
     for (;;) {
         uint32_t inflight = kova_tc_inflight(cur);
+        if (kova_tc_gen(cur) != expected_gen)
+            keel_rt_fatal_trap("cancel lease generation mismatch");
         if (inflight == 0u) keel_rt_fatal_trap("task cancel lease underflow");
         uint32_t next_inflight = inflight - 1u;
         uint32_t phase = kova_tc_phase(cur);
@@ -3969,6 +3974,44 @@ void kova_sl_ready_publish_batch_atomic(void* sched, void** tasks, size_t count)
     } else {
         kova_ws_submit_batch(pool, (keel_sl_task_layout_t**)tasks, count);
     }
+}
+
+/* Called with a live registration protected by its producer lock. A pin
+ * covers both the task block and the scheduler until delivery finishes.
+ * Generation invalidation may precede release, so only retain checks it. */
+bool kova_sl_delivery_retain(void* task, uint64_t gen) {
+    sl_task_platform_t* p = sl_plat(task);
+    if (!p || !p->sched_slot || !gen || kova_tc_gen(kova_sl_tc_load(task)) != gen)
+        return false;
+    kova_task_slot_meta_t* m = &p->sched_slot->meta;
+    keel_sl_sched_layout_t* s = (void*)(uintptr_t)((keel_sl_task_layout_t*)task)->sched;
+    atomic_fetch_add_explicit((_Atomic uint64_t*)&s->drain_wakes, 1, memory_order_acq_rel);
+    atomic_fetch_add_explicit(&m->refs, 1, memory_order_relaxed);
+    if (atomic_fetch_add_explicit(&m->delivery_refs, 1, memory_order_relaxed) == UINT32_MAX)
+        keel_rt_fatal_trap("delivery reference overflow");
+    return true;
+}
+
+void kova_sl_delivery_release(void* task, uint64_t gen) {
+    kova_task_slot_t* slot = sl_plat(task)->sched_slot;
+    keel_sl_sched_layout_t* s = (void*)(uintptr_t)((keel_sl_task_layout_t*)task)->sched;
+    if (!gen || !atomic_fetch_sub_explicit(&slot->meta.delivery_refs, 1, memory_order_release))
+        keel_rt_fatal_trap("invalid delivery release");
+    if (atomic_fetch_sub_explicit(&slot->meta.refs, 1, memory_order_acq_rel) == 1) {
+        sl_sched_platform_t* sp = sl_sched_platform_from_view(s);
+        keel_lightlock_lock(&sp->slot_gate);
+        slot->next = sp->reclaim;
+        sp->reclaim = slot;
+        keel_lightlock_unlock(&sp->slot_gate);
+    }
+    atomic_fetch_sub_explicit((_Atomic uint64_t*)&s->drain_wakes, 1, memory_order_release);
+}
+
+void kova_sl_mark_canceled(void* task) {
+    sl_task_platform_t* p = sl_plat(task);
+    atomic_store_explicit(&p->ctx.canceled, 1u, memory_order_release);
+    /* Interlock with begin_arm even when the first mode load sees legacy. */
+    atomic_fetch_or_explicit(&p->ctrl, KOVA_TC_CANCEL_REQ, memory_order_acq_rel);
 }
 
 void kova_sl_wait_wake_ctrl(void* task, uint64_t gen, int32_t status) {
