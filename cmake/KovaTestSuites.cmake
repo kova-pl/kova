@@ -760,6 +760,16 @@ function(kova_link_test_runtime target)
     endif()
 endfunction()
 
+add_executable(kova_obs_header_tests tests/obs053/s1/test_header.c)
+target_include_directories(kova_obs_header_tests PRIVATE runtime/abi/include)
+set_target_properties(kova_obs_header_tests PROPERTIES C_STANDARD 99 C_EXTENSIONS OFF)
+if(MSVC)
+    target_compile_options(kova_obs_header_tests PRIVATE /std:c11 /Za)
+else()
+    target_compile_options(kova_obs_header_tests PRIVATE -std=c99 -pedantic-errors)
+endif()
+add_test(NAME kova_obs_header_tests COMMAND kova_obs_header_tests)
+
 add_executable(kova_obs_safepoint_tests tests/rt_c99/test_kova_obs_safepoint.c)
 target_compile_features(kova_obs_safepoint_tests PRIVATE c_std_11)
 kova_link_test_runtime(kova_obs_safepoint_tests)
@@ -2183,6 +2193,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_tool_dispatch_tests
         kova_hotpatch_v2
         kova_rt_wasm_json_tests
+        kova_obs_header_tests
         kova_obs_ring_tests
         kova_obs_safepoint_tests
         kova_obs_pool_tests

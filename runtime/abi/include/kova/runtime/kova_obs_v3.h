@@ -226,32 +226,35 @@ void kova_obs_crash_publish(
 int kova_obs_crash_flush_best_effort(
     uint64_t deadline_mono_ns);
 
-_Static_assert(sizeof(kova_obs_config_v3_t) == 40, "kova_obs_config_v3_t size");
-_Static_assert(sizeof(kova_obs_producer_key_t) == 16, "kova_obs_producer_key_t size");
-_Static_assert(sizeof(kova_obs_capture_ticket_t) == 32, "kova_obs_capture_ticket_t size");
-_Static_assert(sizeof(kova_obs_capture_result_t) == 48, "kova_obs_capture_result_t size");
-_Static_assert(sizeof(RetainedEpochAnchor) == 32, "RetainedEpochAnchor size");
-_Static_assert(sizeof(ClockDomainCalibration) == 32, "ClockDomainCalibration size");
-_Static_assert(sizeof(kova_obs_header_v3_t) == 256, "kova_obs_header_v3_t size");
-_Static_assert(sizeof(kova_obs_bundle_header_t) == 64, "kova_obs_bundle_header_t size");
-_Static_assert(sizeof(kova_obs_bundle_entry_t) == 32, "kova_obs_bundle_entry_t size");
-_Static_assert(sizeof(obs_coverage_header_t) == 96, "obs_coverage_header_t size");
-_Static_assert(sizeof(obs_coverage_row_t) == 40, "obs_coverage_row_t size");
-_Static_assert(sizeof(obs_identity_v3_t) == 64, "obs_identity_v3_t size");
-_Static_assert(sizeof(obs_extension_v3_t) == 80, "obs_extension_v3_t size");
-_Static_assert(offsetof(kova_obs_header_v3_t, retained) == 128, "retained offset");
-_Static_assert(offsetof(kova_obs_header_v3_t, clock) == 160, "clock offset");
-_Static_assert(offsetof(kova_obs_header_v3_t, process_incarnation) == 192, "process_incarnation offset");
-_Static_assert(offsetof(kova_obs_header_v3_t, segment_gen) == 200, "segment_gen offset");
-_Static_assert(offsetof(kova_obs_header_v3_t, capture_epoch) == 208, "capture_epoch offset");
-_Static_assert(offsetof(kova_obs_header_v3_t, segment_begin_seq) == 216, "segment_begin_seq offset");
-_Static_assert(offsetof(kova_obs_header_v3_t, seal_mono_ns) == 224, "seal_mono_ns offset");
-_Static_assert(offsetof(kova_obs_header_v3_t, binding_gen) == 232, "binding_gen offset");
-_Static_assert(offsetof(kova_obs_header_v3_t, record_count) == 236, "record_count offset");
-_Static_assert(offsetof(kova_obs_header_v3_t, identity_count) == 240, "identity_count offset");
-_Static_assert(offsetof(kova_obs_header_v3_t, extension_count) == 244, "extension_count offset");
-_Static_assert(offsetof(kova_obs_header_v3_t, extension_flags) == 248, "extension_flags offset");
-_Static_assert(offsetof(kova_obs_header_v3_t, header_crc32) == 252, "header_crc32 offset");
+#define KOVA_OBS_ASSERT_PREFIX kova_obs_v3_assert_
+KOVA_OBS_ASSERT(sizeof(kova_obs_config_v3_t) == 40, "kova_obs_config_v3_t size");
+KOVA_OBS_ASSERT(sizeof(kova_obs_producer_key_t) == 16, "kova_obs_producer_key_t size");
+KOVA_OBS_ASSERT(sizeof(kova_obs_capture_ticket_t) == 32, "kova_obs_capture_ticket_t size");
+KOVA_OBS_ASSERT(sizeof(kova_obs_capture_result_t) == 48, "kova_obs_capture_result_t size");
+KOVA_OBS_ASSERT(sizeof(RetainedEpochAnchor) == 32, "RetainedEpochAnchor size");
+KOVA_OBS_ASSERT(sizeof(ClockDomainCalibration) == 32, "ClockDomainCalibration size");
+KOVA_OBS_ASSERT(sizeof(kova_obs_header_v3_t) == 256, "kova_obs_header_v3_t size");
+KOVA_OBS_ASSERT(sizeof(kova_obs_bundle_header_t) == 64, "kova_obs_bundle_header_t size");
+KOVA_OBS_ASSERT(sizeof(kova_obs_bundle_entry_t) == 32, "kova_obs_bundle_entry_t size");
+KOVA_OBS_ASSERT(sizeof(obs_coverage_header_t) == 96, "obs_coverage_header_t size");
+KOVA_OBS_ASSERT(sizeof(obs_coverage_row_t) == 40, "obs_coverage_row_t size");
+KOVA_OBS_ASSERT(sizeof(obs_identity_v3_t) == 64, "obs_identity_v3_t size");
+KOVA_OBS_ASSERT(sizeof(obs_extension_v3_t) == 80, "obs_extension_v3_t size");
+KOVA_OBS_ASSERT(offsetof(kova_obs_header_v3_t, retained) == 128, "retained offset");
+KOVA_OBS_ASSERT(offsetof(kova_obs_header_v3_t, clock) == 160, "clock offset");
+KOVA_OBS_ASSERT(offsetof(kova_obs_header_v3_t, process_incarnation) == 192, "process_incarnation offset");
+KOVA_OBS_ASSERT(offsetof(kova_obs_header_v3_t, segment_gen) == 200, "segment_gen offset");
+KOVA_OBS_ASSERT(offsetof(kova_obs_header_v3_t, capture_epoch) == 208, "capture_epoch offset");
+KOVA_OBS_ASSERT(offsetof(kova_obs_header_v3_t, segment_begin_seq) == 216, "segment_begin_seq offset");
+KOVA_OBS_ASSERT(offsetof(kova_obs_header_v3_t, seal_mono_ns) == 224, "seal_mono_ns offset");
+KOVA_OBS_ASSERT(offsetof(kova_obs_header_v3_t, binding_gen) == 232, "binding_gen offset");
+KOVA_OBS_ASSERT(offsetof(kova_obs_header_v3_t, record_count) == 236, "record_count offset");
+KOVA_OBS_ASSERT(offsetof(kova_obs_header_v3_t, identity_count) == 240, "identity_count offset");
+KOVA_OBS_ASSERT(offsetof(kova_obs_header_v3_t, extension_count) == 244, "extension_count offset");
+KOVA_OBS_ASSERT(offsetof(kova_obs_header_v3_t, extension_flags) == 248, "extension_flags offset");
+KOVA_OBS_ASSERT(offsetof(kova_obs_header_v3_t, header_crc32) == 252, "header_crc32 offset");
+#undef KOVA_OBS_ASSERT_PREFIX
+
 // A snapshot pins only immutable, sealed frames until release.
 int kova_obs_reader_acquire(kova_obs_reader_t **reader);
 void kova_obs_reader_release(kova_obs_reader_t *reader);
