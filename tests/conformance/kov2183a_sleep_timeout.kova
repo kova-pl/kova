@@ -1,8 +1,9 @@
 package main
 
 import std.alloc.{Layout, SystemAllocator}
+import rt.atomic.{atomic_load_i64, atomic_store_i64}
 import std.time.{Duration, Deadline, SleepErr, sleep, sleep_until, now_mono_ns}
-import std.task.{TaskMgr, TimeoutErr, timeout, timeout_until, scope, cancel_current, with_cancel_shield}
+import std.task.{TaskMgr, SpawnErr, TimeoutErr, timeout, timeout_until, scope, cancel_current, with_cancel_shield}
 
 @unique
 struct DropToken {
@@ -288,32 +289,52 @@ fn main() -> void {
 
     // 19. P1 #5 regression: explicit parent cancellation BEFORE deadline while
     // child holds a bounded shield longer than deadline MUST return Canceled,
-    // NOT TimedOut.
+    // NOT TimedOut. Uses synchronized atomics, checked spawn result, and a
+    // bounded readiness deadline.
+    let child_in_shield_u = builtin.lossy_to[usize](child_in_shield_addr)
+    let cancel_shield_u = builtin.lossy_to[usize](cancel_shield_addr)
+    atomic_store_i64(child_in_shield_u, 0, .Relaxed)
     let sc_cancel = scope[void](mgr, Deadline.none(), |parent| {
         let ph = parent.handle()
-        let _ = parent.spawn(move || {
+        let sp = parent.spawn(move || {
             let r = timeout[i64](mgr, Duration.from_ms(20), || {
                 return with_cancel_shield[i64](Duration.from_ms(80), || {
-                    write_i64(child_in_shield_addr, 1)
+                    atomic_store_i64(child_in_shield_u, 1, .Release)
                     let end = now_mono_ns() + 60000000
                     while now_mono_ns() < end {}
                     return 9
                 })
             })
             match r {
-                Err(TimeoutErr.Canceled) => { write_i64(cancel_shield_addr, 1) },
+                Err(TimeoutErr.Canceled) => { atomic_store_i64(cancel_shield_u, 1, .Release) },
                 _ => {},
             }
         })
-        // Wait until child is inside its shield, then explicitly cancel parent
-        // strictly BEFORE the 20ms timeout deadline!
-        while read_i64(child_in_shield_addr) == 0 {
+        assert(sp.is_ok())
+        // Wait until child is inside its shield with a bounded deadline, then
+        // explicitly cancel parent strictly BEFORE the 20ms timeout deadline!
+        let wait_deadline = now_mono_ns() + 2000000000
+        while atomic_load_i64(child_in_shield_u, .Acquire) == 0 {
+            assert_msg(now_mono_ns() < wait_deadline, "timed out waiting for child cancel shield")
             let _ = sleep(Duration.from_ms(1))
         }
         ph.cancel()
     })
     let _ = sc_cancel.is_ok()
-    assert_eq(read_i64(cancel_shield_addr), 1)
+    assert_eq(atomic_load_i64(cancel_shield_u, .Acquire), 1)
+
+    // 20. R3 P1 #3 regression: timeout on a closed manager with a valid future
+    // deadline returns Err(TimeoutErr.Spawn(SpawnErr.ShuttingDown)).
+    let closed_mgr = TaskMgr.isolated(1, 0)
+    defer closed_mgr.destroy()
+    closed_mgr.close()
+    let tr_closed = timeout[i64](closed_mgr, Duration.from_ms(500), || {
+        return 123
+    })
+    match tr_closed {
+        Err(TimeoutErr.Spawn(SpawnErr.ShuttingDown)) => {},
+        _ => { assert_msg(false, "timeout on closed manager must return Spawn(ShuttingDown)") },
+    }
 
     print("ALL KOV-2183A KOVA TESTS PASSED\n")
 }

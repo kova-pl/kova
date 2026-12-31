@@ -1063,6 +1063,9 @@ fn with_task_scope_handle[T](manager: i64, limit: Deadline, body: fn(TaskScope) 
     let handle = unsafe { keel_vthread_scope_create(manager, bound) }
     if handle == 0 {
         __free_state(guard)
+        if bound >= 0 && unsafe { keel_vthread_is_closing(manager) } {
+            return Err(SpawnErr.ShuttingDown)
+        }
         return Err(SpawnErr.Other)
     }
     let mut children = TaskScope { handle: handle, manager: manager, guarded: true }
@@ -1315,6 +1318,8 @@ pub fn par_settled[A: Send, B: Send, E: Send](mgr: TaskMgr, first: fn() -> Resul
 extern "C" fn keel_vthread_is_retired(manager: i64) -> bool
 @no_suspend
 extern "C" fn keel_vthread_is_registered(manager: i64) -> bool
+@no_suspend
+extern "C" fn keel_vthread_is_closing(manager: i64) -> bool
 @no_alloc
 @no_suspend
 extern "C" fn keel_task_sleep_supported() -> bool
@@ -1407,23 +1412,30 @@ fn timeout_slot_destroy[T](storage: i64) -> void {
     };
 }
 
+const TIMEOUT_TRAPPED_OFFSET: i64 = 0
+const TIMEOUT_WINNER_OFFSET: i64 = 24
+
 fn timeout_mark_winner(state_addr: i64, candidate: i64) -> i64 {
     let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](state_addr)) }
-    let mut state = unsafe { ptr_load[TimeoutState](state_addr, 0) }
-    if state.winner == TIMEOUT_OPEN {
-        state.winner = candidate
-        unsafe { ptr_store[TimeoutState](state_addr, 0, state) }
+    // Never load/store the whole TimeoutState while registered: bytes [0..24)
+    // belong exclusively to the C intrusive trap registry.
+    let winner_addr = state_addr + TIMEOUT_WINNER_OFFSET
+    let mut winner = unsafe { ptr_load[i64](winner_addr, 0) }
+    if winner == TIMEOUT_OPEN {
+        winner = candidate
+        unsafe { ptr_store[i64](winner_addr, 0, winner) }
     }
-    let winner = state.winner
     unsafe { keel_sync_resource_unlock(gate) }
     return winner
 }
 
-fn timeout_read_state(state_addr: i64) -> TimeoutState {
+// Call strictly AFTER keel_task_timeout_trap_unregister has returned.
+fn timeout_read_outcome(state_addr: i64) -> (i64, i64) {
     let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](state_addr)) }
-    let state = unsafe { ptr_load[TimeoutState](state_addr, 0) }
+    let trapped = unsafe { ptr_load[i64](state_addr + TIMEOUT_TRAPPED_OFFSET, 0) }
+    let winner = unsafe { ptr_load[i64](state_addr + TIMEOUT_WINNER_OFFSET, 0) }
     unsafe { keel_sync_resource_unlock(gate) }
-    return state
+    return (trapped, winner)
 }
 
 fn timeout_classify_cancel(bound: i64) -> TimeoutErr {
@@ -1468,14 +1480,14 @@ fn timeout_execute[T: Send](
     let cell = timeout_cell[T](slot_addr)
     unsafe { *cell = Some(move value) }
     let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](state_addr)) }
-    let mut state = unsafe { ptr_load[TimeoutState](state_addr, 0) }
-    if state.winner == TIMEOUT_OPEN {
-        if bound != 0 && monotonic_now_ns() >= bound {
-            state.winner = TIMEOUT_TIMED_OUT
+    let winner_addr = state_addr + TIMEOUT_WINNER_OFFSET
+    if unsafe { ptr_load[i64](winner_addr, 0) } == TIMEOUT_OPEN {
+        let next_winner = if bound != 0 && monotonic_now_ns() >= bound {
+            TIMEOUT_TIMED_OUT
         } else {
-            state.winner = TIMEOUT_VALUE
+            TIMEOUT_VALUE
         }
-        unsafe { ptr_store[TimeoutState](state_addr, 0, state) }
+        unsafe { ptr_store[i64](winner_addr, 0, next_winner) }
     }
     unsafe { keel_sync_resource_unlock(gate) }
 }
@@ -1588,9 +1600,8 @@ pub fn timeout_until[T: Send](
         },
     )
 
-    let state = timeout_read_state(state_addr)
-    let winner = state.winner
-    if state.trapped != 0 || winner == TIMEOUT_TRAPPED { return Err(TimeoutErr.Trapped) }
+    let (trapped, winner) = timeout_read_outcome(state_addr)
+    if trapped != 0 || winner == TIMEOUT_TRAPPED { return Err(TimeoutErr.Trapped) }
 
     // Distinguish pre-scope rejection (no drainage occurred) from the native
     // scope join result (which preserves the winning reason recorded before

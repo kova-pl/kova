@@ -150,7 +150,8 @@ typedef struct {
     void* next;
 } test_trap_node_t;
 
-static int32_t run_trap_case(int64_t sleep_before_trap_ns, int64_t* trapped_out, int64_t* destroys_out) {
+static int32_t run_trap_case_mode(int64_t sleep_before_trap_ns, bool same_ctx,
+                                  int64_t* trapped_out, int64_t* destroys_out) {
     keel_task_ctx_t* tctx = keel_task_ctx_create(KEEL_ASYNC_FRAME_LIMIT);
     test_trap_node_t node = {0};
     _Atomic int64_t destroys = 0;
@@ -165,13 +166,20 @@ static int32_t run_trap_case(int64_t sleep_before_trap_ns, int64_t* trapped_out,
     r->destroy_count = &destroys;
     keel_coro_frame_link(tctx, &r->hdr, trap_root_resume, trap_root_destroy,
                          "kov2183a.trap_root", sizeof(*r), fl);
+    keel_task_ctx_t* prev = NULL;
+    if (same_ctx) prev = keel_sl_swap_ctx(tctx);
     keel_sl_block_on_frame(tctx, &r->hdr);
+    if (same_ctx) (void)keel_sl_swap_ctx(prev);
     keel_task_timeout_trap_unregister(fake_scope);
     tctx->vthread_scope = NULL;
     keel_task_ctx_free(tctx);
     if (trapped_out) *trapped_out = atomic_load(&node.trapped);
     if (destroys_out) *destroys_out = atomic_load(&destroys);
     return 0;
+}
+
+static int32_t run_trap_case(int64_t sleep_before_trap_ns, int64_t* trapped_out, int64_t* destroys_out) {
+    return run_trap_case_mode(sleep_before_trap_ns, false, trapped_out, destroys_out);
 }
 
 int main(void) {
@@ -230,6 +238,15 @@ int main(void) {
     assert(trapped == 1 && destroys == 1);
     trapped = 0; destroys = 0;
     (void)run_trap_case(5 * NS_PER_MS, &trapped, &destroys);
+    assert(trapped == 1 && destroys == 1);
+
+    /* R3 P0 #2 regression: same-context keel_sl_block_on_frame inside a
+     * registered timeout scope must not unwind through guard_node. */
+    trapped = 0; destroys = 0;
+    (void)run_trap_case_mode(0, true, &trapped, &destroys);
+    assert(trapped == 1 && destroys == 1);
+    trapped = 0; destroys = 0;
+    (void)run_trap_case_mode(5 * NS_PER_MS, true, &trapped, &destroys);
     assert(trapped == 1 && destroys == 1);
 
     printf("PASS: test_kov2183a_sleep\n");

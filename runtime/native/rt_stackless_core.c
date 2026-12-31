@@ -215,9 +215,11 @@ int32_t keel_sl_trampoline_run(keel_task_ctx_t* ctx) {
                 sl_iso_step_arg_t iso_arg = {.frame = f, .ctx = ctx};
                 int64_t iso_st = KEEL_POLL_READY;
                 keel_trap_info_t trap_info = {0};
+                keel_task_cold_t* cold_ro = keel_task_ctx_cold_ro(ctx);
+                keel_cleanup_node_t* step_floor = cold_ro ? cold_ro->block_on_cleanup_floor : NULL;
                 bool ok = keel_rt_isolate_poll_step(sl_iso_step_entry, &iso_arg,
                                                     sl_iso_step_decide, NULL,
-                                                    &iso_st, &trap_info, NULL);
+                                                    &iso_st, &trap_info, step_floor);
                 if (!ok) {
                     if (!sl_timeout_trap_mark(scope_key)) {
                         keel_trap_rethrow(&trap_info);
@@ -517,6 +519,8 @@ typedef struct {
     uint32_t prev_ctx_shield_depth;
     uint64_t prev_ctx_shield_deadline;
     int64_t prev_ctx_shield_cancel_deadline;
+    keel_cleanup_node_t* prev_block_on_floor;
+    bool saved_block_on_floor;
     bool destroy_ctx;
     bool swapped;
     bool cleaned;
@@ -627,6 +631,11 @@ static void block_on_guard_cleanup(void* raw, keel_cleanup_reason_t reason) {
                 }
             }
             g->inherited_cancel_ctx = false;
+        }
+        if (g->saved_block_on_floor) {
+            keel_task_cold_t* cold_ro = keel_task_ctx_cold_ro(ctx);
+            if (cold_ro) cold_ro->block_on_cleanup_floor = g->prev_block_on_floor;
+            g->saved_block_on_floor = false;
         }
         if (g->swapped) {
             g->swapped = false;
@@ -808,6 +817,12 @@ static void block_on_run_guarded(keel_task_ctx_t* ctx, keel_sl_sync_wait_t* sw,
         guard.inner_cleanup_base = &guard_node;
         guard.tail_node = NULL;
         guard.chained_outer_cleanup = false;
+        keel_task_cold_t* cold = keel_task_ctx_cold(ctx);
+        if (cold) {
+            guard.prev_block_on_floor = cold->block_on_cleanup_floor;
+            cold->block_on_cleanup_floor = &guard_node;
+            guard.saved_block_on_floor = true;
+        }
     }
 
     if (outer_lock_depth > 0) {

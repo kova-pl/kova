@@ -325,13 +325,18 @@ __declspec(noinline)
 __attribute__((noinline))
 #endif
 #endif
-static keel_cleanup_node_t* enclosing_cleanup_floor(keel_isolation_frame_t* prev) {
+static keel_cleanup_node_t* enclosing_cleanup_floor(keel_isolation_frame_t* prev,
+                                                    keel_cleanup_node_t* extra_floor) {
+    keel_cleanup_node_t* iso_floor = NULL;
     for (keel_isolation_frame_t* p = prev; p; p = p->prev) {
         keel_cleanup_node_t* candidate = p->has_cleanup_mark ? &p->cleanup_mark : p->cleanup_floor;
         if (!candidate) continue;
-        for (keel_cleanup_node_t* n = *cleanup_slot(); n; n = n->prev) {
-            if (n == candidate) return candidate;
-        }
+        iso_floor = candidate;
+        break;
+    }
+    if (!iso_floor && !extra_floor) return NULL;
+    for (keel_cleanup_node_t* n = *cleanup_slot(); n; n = n->prev) {
+        if (n == iso_floor || n == extra_floor) return n;
     }
     return NULL;
 }
@@ -356,7 +361,7 @@ static bool isolate_call(keel_isolated_fn fn, void* arg, keel_trap_handler_fn le
     frame.unwind = unwind;
     frame.cleanup_floor = push_cleanup_mark
         ? NULL
-        : (cleanup_floor ? cleanup_floor : enclosing_cleanup_floor(frame.prev));
+        : enclosing_cleanup_floor(frame.prev, cleanup_floor);
     frame.has_cleanup_mark = push_cleanup_mark;
     frame.detached_count = 0;
     frame.detached_overflow = NULL;

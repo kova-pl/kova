@@ -56,6 +56,7 @@ typedef struct keel_task_cold {
     keel_cancel_state_t     task_cancel;
     keel_cancel_state_t     shield_cancel;
     _Atomic uint8_t         task_cancel_notified;
+    keel_cleanup_node_t*    block_on_cleanup_floor;
 } keel_task_cold_t;
 
 enum {
