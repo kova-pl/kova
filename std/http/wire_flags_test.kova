@@ -1,0 +1,62 @@
+//! Regression tests verifying HttpSocket.set_request and set_body_incomplete
+//! preserve deadline flag bits (HTTP_FLAG_SEND_DEADLINE and HTTP_FLAG_CLOSE_DEADLINE).
+
+package std.http
+
+import wire
+import std.net.{tcp_connect_loopback, tcp_listen_loopback}
+
+@test("set_request and set_body_incomplete preserve SEND_DEADLINE and CLOSE_DEADLINE bits")
+fn http_socket_flag_updates_preserve_deadline_bits() {
+    let mut listener = tcp_listen_loopback() catch { assert(false); return }
+    defer listener.close()
+    let mut client = tcp_connect_loopback(listener.port) catch { assert(false); return }
+    defer client.close()
+    let peer = listener.accept() catch { assert(false); return }
+
+    let socket = HttpSocket.open(peer, 0, "127.0.0.1")
+    defer socket.close()
+
+    socket.set_absolute_send_deadline(1234567890)
+    socket.set_close_deadline(9876543210)
+    let initial = socket.request_flags()
+    assert(initial >= 0)
+    assert_eq(initial & HTTP_FLAG_SEND_DEADLINE, HTTP_FLAG_SEND_DEADLINE)
+    assert_eq(initial & HTTP_FLAG_CLOSE_DEADLINE, HTTP_FLAG_CLOSE_DEADLINE)
+
+    // set_request must preserve bits 2, 3, and 4 while updating bits 0 and 1.
+    socket.set_request(true, false)
+    let f1 = socket.request_flags()
+    assert_eq(f1 & HTTP_FLAG_KEEP_ALIVE, HTTP_FLAG_KEEP_ALIVE)
+    assert_eq(f1 & HTTP_FLAG_HEAD_ONLY, 0)
+    assert_eq(f1 & HTTP_FLAG_BODY_INCOMPLETE, 0)
+    assert_eq(f1 & HTTP_FLAG_SEND_DEADLINE, HTTP_FLAG_SEND_DEADLINE)
+    assert_eq(f1 & HTTP_FLAG_CLOSE_DEADLINE, HTTP_FLAG_CLOSE_DEADLINE)
+
+    // set_body_incomplete(true) must preserve bits 0, 1, 3, and 4.
+    socket.set_body_incomplete(true)
+    let f2 = socket.request_flags()
+    assert_eq(f2 & HTTP_FLAG_KEEP_ALIVE, HTTP_FLAG_KEEP_ALIVE)
+    assert_eq(f2 & HTTP_FLAG_HEAD_ONLY, 0)
+    assert_eq(f2 & HTTP_FLAG_BODY_INCOMPLETE, HTTP_FLAG_BODY_INCOMPLETE)
+    assert_eq(f2 & HTTP_FLAG_SEND_DEADLINE, HTTP_FLAG_SEND_DEADLINE)
+    assert_eq(f2 & HTTP_FLAG_CLOSE_DEADLINE, HTTP_FLAG_CLOSE_DEADLINE)
+
+    // Toggling request flags again must keep BODY_INCOMPLETE, SEND_DEADLINE, and CLOSE_DEADLINE.
+    socket.set_request(false, true)
+    let f3 = socket.request_flags()
+    assert_eq(f3 & HTTP_FLAG_KEEP_ALIVE, 0)
+    assert_eq(f3 & HTTP_FLAG_HEAD_ONLY, HTTP_FLAG_HEAD_ONLY)
+    assert_eq(f3 & HTTP_FLAG_BODY_INCOMPLETE, HTTP_FLAG_BODY_INCOMPLETE)
+    assert_eq(f3 & HTTP_FLAG_SEND_DEADLINE, HTTP_FLAG_SEND_DEADLINE)
+    assert_eq(f3 & HTTP_FLAG_CLOSE_DEADLINE, HTTP_FLAG_CLOSE_DEADLINE)
+
+    // set_body_incomplete(false) must clear only bit 2 and preserve bits 0, 1, 3, and 4.
+    socket.set_body_incomplete(false)
+    let f4 = socket.request_flags()
+    assert_eq(f4 & HTTP_FLAG_KEEP_ALIVE, 0)
+    assert_eq(f4 & HTTP_FLAG_HEAD_ONLY, HTTP_FLAG_HEAD_ONLY)
+    assert_eq(f4 & HTTP_FLAG_BODY_INCOMPLETE, 0)
+    assert_eq(f4 & HTTP_FLAG_SEND_DEADLINE, HTTP_FLAG_SEND_DEADLINE)
+    assert_eq(f4 & HTTP_FLAG_CLOSE_DEADLINE, HTTP_FLAG_CLOSE_DEADLINE)
+}

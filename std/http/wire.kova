@@ -274,17 +274,17 @@ impl HttpSocket {
 
     fn set_request(self, keep_alive: bool, head_only: bool) -> void {
         let existing = self.request_flags()
-        let body_incomplete = existing >= 0 && (existing & HTTP_FLAG_BODY_INCOMPLETE) != 0
-        let flags = (if keep_alive { HTTP_FLAG_KEEP_ALIVE } else { 0 }) +
-        (if head_only { HTTP_FLAG_HEAD_ONLY } else { 0 }) +
-        (if body_incomplete { HTTP_FLAG_BODY_INCOMPLETE } else { 0 })
+        if existing < 0 { return }
+        let mut flags = existing & ~(HTTP_FLAG_KEEP_ALIVE | HTTP_FLAG_HEAD_ONLY)
+        if keep_alive { flags = flags | HTTP_FLAG_KEEP_ALIVE }
+        if head_only { flags = flags | HTTP_FLAG_HEAD_ONLY }
         unsafe { keel_http_wire_set_flags(self.handle.raw(), flags) }
     }
 
     fn set_body_incomplete(self, incomplete: bool) -> void {
         let existing = self.request_flags()
         if existing < 0 { return }
-        let base = existing & (HTTP_FLAG_KEEP_ALIVE | HTTP_FLAG_HEAD_ONLY)
+        let base = existing & ~HTTP_FLAG_BODY_INCOMPLETE
         let flags = if incomplete { base | HTTP_FLAG_BODY_INCOMPLETE } else { base }
         unsafe { keel_http_wire_set_flags(self.handle.raw(), flags) }
     }
@@ -955,12 +955,22 @@ impl HttpKeepAliveConn {
         let mut writer = self.begin_chunked(mut response, keep_alive)?
         let mut i = 0
         while i < chunks.len() {
-            let chunk = http_bytes_from_text(chunks[i])?
+            let chunk = http_bytes_from_text(chunks[i]) catch error {
+                self.socket.disconnect()
+                return Err(error)
+            }
             defer chunk.drop()
-            writer.write_chunk(chunk.as_slice())?
+            writer.write_chunk(chunk.as_slice()) catch error {
+                self.socket.disconnect()
+                return Err(error)
+            }
             i += 1
         }
-        return writer.finish()
+        writer.finish() catch error {
+            self.socket.disconnect()
+            return Err(error)
+        }
+        return Ok(void)
     }
 
     pub fn close(self) -> void { self.socket.close() }
