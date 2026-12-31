@@ -144,13 +144,19 @@ static int32_t trap_root_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx)
     return KEEL_POLL_READY;
 }
 
+typedef struct {
+    _Atomic int64_t trapped;
+    uintptr_t scope_handle;
+    void* next;
+} test_trap_node_t;
+
 static int32_t run_trap_case(int64_t sleep_before_trap_ns, int64_t* trapped_out, int64_t* destroys_out) {
     keel_task_ctx_t* tctx = keel_task_ctx_create(KEEL_ASYNC_FRAME_LIMIT);
-    _Atomic int64_t trapped = 0;
+    test_trap_node_t node = {0};
     _Atomic int64_t destroys = 0;
-    int64_t fake_scope = (int64_t)(uintptr_t)&trapped;
+    int64_t fake_scope = (int64_t)(uintptr_t)&node;
     tctx->vthread_scope = (struct keel_vscope*)(uintptr_t)fake_scope;
-    keel_task_timeout_trap_register(fake_scope, (int64_t)(uintptr_t)&trapped);
+    assert(keel_task_timeout_trap_register(fake_scope, (int64_t)(uintptr_t)&node));
 
     uint32_t fl = 0;
     trap_root_t* r = (trap_root_t*)keel_task_frame_alloc(tctx, sizeof(*r), &fl);
@@ -158,12 +164,12 @@ static int32_t run_trap_case(int64_t sleep_before_trap_ns, int64_t* trapped_out,
     r->sleep_out = 0;
     r->destroy_count = &destroys;
     keel_coro_frame_link(tctx, &r->hdr, trap_root_resume, trap_root_destroy,
-                         "kov2183a.trap_root", sizeof(*r), fl | KEEL_CORO_HDR_ISOLATE_TRAPS);
+                         "kov2183a.trap_root", sizeof(*r), fl);
     keel_sl_block_on_frame(tctx, &r->hdr);
     keel_task_timeout_trap_unregister(fake_scope);
     tctx->vthread_scope = NULL;
     keel_task_ctx_free(tctx);
-    if (trapped_out) *trapped_out = atomic_load(&trapped);
+    if (trapped_out) *trapped_out = atomic_load(&node.trapped);
     if (destroys_out) *destroys_out = atomic_load(&destroys);
     return 0;
 }

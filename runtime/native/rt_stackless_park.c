@@ -2890,9 +2890,6 @@ static keel_coro_frame_hdr_t* kova_sl_scope_child_init_common(
     f->out = out ? out : desc.out;
     f->inherited_ledger = desc.ledger;
     f->is_trampoline = is_trampoline;
-    if (kova_sl_timeout_trap_has_scope((uintptr_t)desc.group)) {
-        flags |= KEEL_CORO_HDR_ISOLATE_TRAPS;
-    }
     keel_coro_frame_link(ctx, &f->hdr, sl_scope_child_resume, sl_scope_child_destroy,
                          is_trampoline ? "keel.sl.vscope_trampoline" : "keel.sl.vscope_child",
                          sizeof(*f), flags);

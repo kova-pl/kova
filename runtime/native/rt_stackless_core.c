@@ -71,9 +71,6 @@ void keel_coro_frame_link(keel_task_ctx_t* ctx, keel_coro_frame_hdr_t* frame,
     frame->async_hdr.suspend_point = 0;
     frame->async_hdr.frame_size = frame_size;
     frame->state = 0;
-    if (ctx && ctx->active_frame && (ctx->active_frame->flags & KEEL_CORO_HDR_ISOLATE_TRAPS) != 0u) {
-        flags |= KEEL_CORO_HDR_ISOLATE_TRAPS;
-    }
     frame->flags = flags;
     if (ctx) {
         ctx->active_frame = frame;
@@ -82,57 +79,63 @@ void keel_coro_frame_link(keel_task_ctx_t* ctx, keel_coro_frame_hdr_t* frame,
 }
 
 /* ============================================================
- * KOV-2183A: Per-Scope Cooperative Trap Isolation Registry
+ * KOV-2183A: Intrusive Per-Scope Cooperative Trap Isolation Registry
+ * Matches the 24-byte prefix of `@repr(.c) struct TimeoutState` in std/task/task.kova.
+ * Zero heap allocation on register/unregister (OOM-proof).
  * ============================================================ */
-typedef struct sl_timeout_trap_entry {
+typedef struct sl_timeout_trap_node {
+    _Atomic int64_t trapped;
     uintptr_t scope_handle;
-    uintptr_t trap_flag_addr;
-    struct sl_timeout_trap_entry* next;
-} sl_timeout_trap_entry_t;
+    struct sl_timeout_trap_node* next;
+} sl_timeout_trap_node_t;
+
+_Static_assert(offsetof(sl_timeout_trap_node_t, trapped) == 0, "TimeoutState.trapped @ +0");
+_Static_assert(offsetof(sl_timeout_trap_node_t, scope_handle) == 8, "TimeoutState.scope_handle @ +8");
+_Static_assert(offsetof(sl_timeout_trap_node_t, next) == 16, "TimeoutState.next @ +16");
+_Static_assert(sizeof(sl_timeout_trap_node_t) == 24, "TimeoutState intrusive prefix is 24B");
 
 static keel_lightlock_t g_timeout_trap_lock;
 static _Atomic uint32_t g_timeout_trap_count;
-static sl_timeout_trap_entry_t* g_timeout_trap_head;
+static sl_timeout_trap_node_t* g_timeout_trap_head;
 
-void keel_task_timeout_trap_register(int64_t scope_handle, int64_t trap_flag_addr) {
-    if (!scope_handle || !trap_flag_addr) return;
-    sl_timeout_trap_entry_t* node = malloc(sizeof(*node));
-    if (!node) return;
+bool keel_task_timeout_trap_register(int64_t scope_handle, int64_t node_addr) {
+    if (!scope_handle || !node_addr) return false;
+    sl_timeout_trap_node_t* node = (sl_timeout_trap_node_t*)(uintptr_t)node_addr;
+    atomic_init(&node->trapped, 0);
     node->scope_handle = (uintptr_t)scope_handle;
-    node->trap_flag_addr = (uintptr_t)trap_flag_addr;
     keel_lightlock_lock(&g_timeout_trap_lock);
     node->next = g_timeout_trap_head;
     g_timeout_trap_head = node;
     atomic_fetch_add_explicit(&g_timeout_trap_count, 1u, memory_order_release);
     keel_lightlock_unlock(&g_timeout_trap_lock);
+    return true;
 }
 
 void keel_task_timeout_trap_unregister(int64_t scope_handle) {
     if (!scope_handle) return;
     if (atomic_load_explicit(&g_timeout_trap_count, memory_order_acquire) == 0u) return;
     uintptr_t target = (uintptr_t)scope_handle;
-    sl_timeout_trap_entry_t* removed = NULL;
     keel_lightlock_lock(&g_timeout_trap_lock);
-    sl_timeout_trap_entry_t** pp = &g_timeout_trap_head;
+    sl_timeout_trap_node_t** pp = &g_timeout_trap_head;
     while (*pp) {
         if ((*pp)->scope_handle == target) {
-            removed = *pp;
+            sl_timeout_trap_node_t* removed = *pp;
             *pp = removed->next;
+            removed->next = NULL;
             atomic_fetch_sub_explicit(&g_timeout_trap_count, 1u, memory_order_release);
             break;
         }
         pp = &(*pp)->next;
     }
     keel_lightlock_unlock(&g_timeout_trap_lock);
-    free(removed);
 }
 
-bool kova_sl_timeout_trap_has_scope(uintptr_t scope_handle) {
+static bool sl_timeout_trap_has_scope(uintptr_t scope_handle) {
     if (!scope_handle) return false;
     if (atomic_load_explicit(&g_timeout_trap_count, memory_order_acquire) == 0u) return false;
     bool found = false;
     keel_lightlock_lock(&g_timeout_trap_lock);
-    for (sl_timeout_trap_entry_t* e = g_timeout_trap_head; e != NULL; e = e->next) {
+    for (sl_timeout_trap_node_t* e = g_timeout_trap_head; e != NULL; e = e->next) {
         if (e->scope_handle == scope_handle) {
             found = true;
             break;
@@ -145,19 +148,17 @@ bool kova_sl_timeout_trap_has_scope(uintptr_t scope_handle) {
 static bool sl_timeout_trap_mark(uintptr_t scope_handle) {
     if (!scope_handle) return false;
     if (atomic_load_explicit(&g_timeout_trap_count, memory_order_acquire) == 0u) return false;
-    uintptr_t flag_addr = 0;
+    bool marked = false;
     keel_lightlock_lock(&g_timeout_trap_lock);
-    for (sl_timeout_trap_entry_t* e = g_timeout_trap_head; e != NULL; e = e->next) {
+    for (sl_timeout_trap_node_t* e = g_timeout_trap_head; e != NULL; e = e->next) {
         if (e->scope_handle == scope_handle) {
-            flag_addr = e->trap_flag_addr;
+            atomic_store_explicit(&e->trapped, 1, memory_order_release);
+            marked = true;
             break;
         }
     }
-    if (flag_addr) {
-        atomic_store_explicit((_Atomic int64_t*)flag_addr, 1, memory_order_release);
-    }
     keel_lightlock_unlock(&g_timeout_trap_lock);
-    return flag_addr != 0;
+    return marked;
 }
 
 typedef struct {
@@ -209,13 +210,18 @@ int32_t keel_sl_trampoline_run(keel_task_ctx_t* ctx) {
             if (dst == KEEL_POLL_TAILCALL) continue;
         } else {
             int32_t st = KEEL_POLL_READY;
-            if ((f->flags & KEEL_CORO_HDR_ISOLATE_TRAPS) != 0u && f->resume_fn) {
+            const uintptr_t scope_key = (uintptr_t)ctx->vthread_scope;
+            if (f->resume_fn && sl_timeout_trap_has_scope(scope_key)) {
                 sl_iso_step_arg_t iso_arg = {.frame = f, .ctx = ctx};
                 int64_t iso_st = KEEL_POLL_READY;
-                bool ok = keel_rt_isolate_call(sl_iso_step_entry, &iso_arg,
-                                               sl_iso_step_decide, NULL, &iso_st, NULL);
+                keel_trap_info_t trap_info = {0};
+                bool ok = keel_rt_isolate_poll_step(sl_iso_step_entry, &iso_arg,
+                                                    sl_iso_step_decide, NULL,
+                                                    &iso_st, &trap_info, NULL);
                 if (!ok) {
-                    (void)sl_timeout_trap_mark((uintptr_t)ctx->vthread_scope);
+                    if (!sl_timeout_trap_mark(scope_key)) {
+                        keel_trap_rethrow(&trap_info);
+                    }
                     if (ctx->park_cancel_fn) {
                         void (*cancel_fn)(void*) = ctx->park_cancel_fn;
                         void* cancel_arg = ctx->park_cancel_arg;

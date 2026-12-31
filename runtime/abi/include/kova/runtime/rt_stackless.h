@@ -27,7 +27,6 @@ typedef enum keel_poll_status {
 #define KEEL_CORO_HDR_PINNED        (1u << 2) /* Task pinned to carrier OS thread (affine / !Send / TLS ref) */
 #define KEEL_CORO_HDR_CANCELLING    (1u << 3) /* Frame currently draining cleanups on cancel/destroy */
 #define KEEL_CORO_HDR_COMPLETED     (1u << 4) /* Output already written; destroy only frees storage */
-#define KEEL_CORO_HDR_ISOLATE_TRAPS (1u << 5) /* Isolate synchronous poll-step traps (KOV-2183A timeout) */
 
 typedef enum keel_sl_park_kind {
     KEEL_SL_PARK_NONE     = 0,
@@ -303,8 +302,10 @@ void keel_reactor_wait_fd_release(void* handle);
 /* Unbounded cancellation-only stackless sleep initializer (KOV-2183A). */
 keel_coro_frame_hdr_t* keel_sl_sleep_forever_init(keel_task_ctx_t* ctx, int32_t* out);
 
-/* Per-scope trap-flag registration for structured timeout isolation (KOV-2183A). */
-void keel_task_timeout_trap_register(int64_t scope_handle, int64_t trap_flag_addr);
+/* Per-scope intrusive trap-flag registration for structured timeout isolation (KOV-2183A).
+ * `node_addr` must point to a zero-initialized 24-byte prefix { trapped, scope_handle, next }
+ * that stays live until keel_task_timeout_trap_unregister returns. */
+bool keel_task_timeout_trap_register(int64_t scope_handle, int64_t node_addr);
 void keel_task_timeout_trap_unregister(int64_t scope_handle);
 #endif
 

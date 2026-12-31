@@ -204,8 +204,11 @@ static inline sl_waitop_frame_t* keel_task_ctx_single_wait(keel_task_ctx_t* ctx)
 void kova_sl_inline_frame_record(bool hit, bool is_free);
 uint64_t kova_sl_inline_frame_hits(void);
 
-/* Internal lookup for per-scope timeout trap isolation (KOV-2183A). */
-bool kova_sl_timeout_trap_has_scope(uintptr_t scope_handle);
+/* Poll-safe trap isolation helper implemented in keel_rt.c (KOV-2183A). */
+bool keel_rt_isolate_poll_step(keel_isolated_fn fn, void* arg,
+                               keel_trap_decide_fn decide, void* decide_ctx,
+                               int64_t* result_out, keel_trap_info_t* trap_out,
+                               keel_cleanup_node_t* cleanup_floor);
 
 typedef struct kova_sl_slab_stats {
     uint64_t task_slab_hits;
