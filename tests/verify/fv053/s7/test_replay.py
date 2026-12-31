@@ -73,6 +73,18 @@ class Replay(unittest.TestCase):
             incomplete = self.invoke("sim-replay", model, log, path)
             self.assertEqual(incomplete["status"], "inconclusive_liveness_replay")
 
+    def test_reject_semantic_extensions(self):
+        machine = dict(struct="Lock", field="state", initial="Free", states=["Free", "Held"],
+                       transitions=[{"from": "Free", "to": "Held"}])
+        path = self.out / "smir.json"
+        for bad in (dict(machine, schema="kova.smir.state_machine.v2"), dict(machine, actions=[]),
+                    dict(machine, transitions=[dict(machine["transitions"][0], guard=False)]),
+                    dict(machine, transitions=[dict(machine["transitions"][0], action="take")]),
+                    dict(schema="kova.smir.state_machine.v1", machines=[machine], fairness=True)):
+            path.write_text(json.dumps(bad))
+            self.invoke("validate", path, code=2)
+            self.invoke("lower-smir", path, code=2)
+
     def test_protect_analysis(self):
         original = b'{"schema":"keel.analysis.v1"}'
         for name in ("binding.json", "receipt.json", "smir.json", "evidence.json", "analysis.json"):
