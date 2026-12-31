@@ -1215,6 +1215,17 @@ add_test(NAME kova_stage1_boundary_audit
 set_tests_properties(kova_stage1_boundary_audit PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 60)
 
+add_test(NAME wave053_pgo_s3
+    COMMAND "${Python3_EXECUTABLE}" -B tests/wave053/pgo_s3/test_slice.py -v)
+add_test(NAME kova_kpgo_train
+    COMMAND "${Python3_EXECUTABLE}" -B tests/cli/test_kpgo_train.py -v)
+add_test(NAME kova_kpgo_use
+    COMMAND "${Python3_EXECUTABLE}" -B tests/cli/test_kpgo_use.py -v)
+set_tests_properties(wave053_pgo_s3 kova_kpgo_train kova_kpgo_use PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR};KOVA_CGU_JOBS=2"
+    LABELS "pgo" TIMEOUT 300)
+
 add_test(NAME kova_http_outbound
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_http_outbound.py)
 set_tests_properties(kova_http_outbound PROPERTIES
@@ -2304,6 +2315,9 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_manager_lifecycle_witness
         kova_shared_evidence_interop_tests
         kova_dual_manager_witness
+        wave053_pgo_s3
+        kova_kpgo_train
+        kova_kpgo_use
         kova_bmc_model_v1
         kova_kov1923_small_domain_enum
         kova_kov1924_bmc

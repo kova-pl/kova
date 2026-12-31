@@ -1,7 +1,9 @@
 """Check native KPGO consumption across lowering, optimization and linking."""
+import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -19,21 +21,31 @@ class Consumption(unittest.TestCase):
         self.work = Path(work.name)
         self.env = dict(os.environ, KOVA_CGU_COUNT="1")
 
-    def invoke(self, *args):
+    def invoke(self, *args, error=None):
         result = subprocess.run(args, cwd=self.work, env=self.env, capture_output=True,
                                 text=True, timeout=270)
-        self.assertEqual(result.returncode, 0, (args, result.stderr[-3000:]))
-        return result.stdout
+        if error is not None:
+            self.assertGreater(result.returncode, 0)
+            self.assertIn(error, result.stderr)
+        else:
+            self.assertEqual(result.returncode, 0, (args, result.stderr[-3000:]))
+        return result
+
+    def compile(self, source, output, *flags, error=None):
+        return self.invoke(KOVA, "build", source, "--cpu=generic", "--global-cache-dir",
+                           self.work / "cache", "-o", output, *flags, error=error).stderr
 
     def build(self, source, output, *flags):
-        self.invoke(KOVA, "build", source, "--cpu=generic", "--global-cache-dir",
-                    self.work / "cache", "-o", output, *flags)
+        self.compile(source, output, *flags)
         return self.work / output
 
     def train(self, source, *flags):
-        self.invoke(self.build(source, "train", "--obs=train", "--pgo-profile=test.kpgo", *flags))
+        log = self.compile(source, "train", "--obs=train", "--pgo-profile=test.kpgo", *flags)
+        self.invoke(self.work / "train")
         self.assertEqual((self.work / "test.kpgo").read_bytes()[:6], b"KPGO\x02\x00")
+        return log
 
+    @unittest.skipUnless(shutil.which("nm") and os.name != "nt", "requires native nm text symbols")
     def test_link_order_and_cache(self):
         source = ROOT / "tests/pgo/use.kova"
         self.train(source)
@@ -60,11 +72,103 @@ class Consumption(unittest.TestCase):
         desired = [name for name in order.read_text().splitlines() if name in names]
         self.assertCountEqual(desired[:2], names[:2])
         self.assertEqual(desired[2:], names[2:])
-        symbols = self.invoke("nm", "-n", self.work / "app")
+        symbols = self.invoke("nm", "-n", self.work / "app").stdout
         addresses = {name: int(pc, 16) for pc, name in
                      re.findall(r"^([0-9a-fA-F]+) [Tt] (\S+)$", symbols, re.M)}
         pcs = [addresses[name] for name in desired]
         self.assertEqual(pcs, sorted(set(pcs)))
+
+    def test_layout_planner(self):
+        self.invoke(self.build(HERE / "layout.kova", "layout", "--opt=0"))
+
+    def test_typed_lowering(self):
+        compiler = ROOT / "compiler"
+        driver = (compiler / "kova_query_build.kova").read_text()
+        profile = (compiler / "pgo/kpgo_ir.kova").read_text()
+        self.assertNotRegex(driver + profile, r"\bkpgo_(?:annotate|instrument|index|anchor)\b")
+        self.assertIn("lil_cgu_lower_profiled(", driver)
+        self.assertIn("kova_llvm_bridge_cgu_lower_pir_profiled(",
+                      (compiler / "llvm_lower_cgu.kova").read_text())
+
+    def test_switch_and_promotion(self):
+        source = HERE / "indirect.kova"
+        self.train(source)
+        flags = ("--pgo-use=test.kpgo", "--emit-llvm")
+        ir = self.build(source, "use.ll", *flags).read_text()
+        # CBPIR stores canonical cases. LLVM emitted 8 before 2, default first.
+        switch = re.search(r"switch i64 .*?\[([^]]+)\], !prof !(\d+)", ir)
+        self.assertIsNotNone(switch)
+        cases = re.findall(r"i64 (\d+), label", switch[1])
+        self.assertEqual(cases, ["8", "2"])
+        self.assertIn(f'!{switch[2]} = !{{!"branch_weights", i32 1286, i32 0, i32 214}}', ir)
+        call = re.search(r"call ptr %\S+\(.*\).* !prof !(\d+)", ir)
+        self.assertIsNotNone(call)
+        self.assertRegex(ir, rf'!{call[1]} = !\{{!"VP", i32 0, i64 1500, '
+                             r'i64 -?\d+, i64 1400, i64 -?\d+, i64 100\}')
+        optimized = self.build(source, "opt.ll", *flags, "-O3").read_text()
+        # Restrict the check to the caller. The thunk itself always calls plus.
+        caller = re.search(r'^define .*@"kova_fn_apply\$sl_resume"\(.*\n([\s\S]*?)^}',
+                           optimized, re.M)[1]
+        self.assertIn('icmp eq ptr', caller)
+        self.assertIn('@"kova_fn_plus$sl_sync_thunk"', caller)
+        self.assertRegex(caller, r"call i64 @kova_fn_plus\(")
+        self.assertRegex(caller, r"call ptr %\S+\(ptr ")
+        self.invoke(self.build(source, "app", "-O3", "--pgo-use=test.kpgo"))
+
+    def test_direct_strict(self):
+        source = ROOT / "tests/pgo/use.kova"
+        self.train(source)
+        self.env["KOVA_DIRECT_TRACE"] = "1"
+        flags = ("--backend=direct-strict", "--pgo-layout=off", "--opt=0")
+        self.invoke(self.build(source, "plain", *flags))
+        log = self.compile(source, "app", *flags, "--pgo-use=test.kpgo")
+        self.invoke(self.work / "app")
+        self.assertIn("backend=direct-", log)
+        self.assertNotIn("backend=llvm", log)
+        self.assertNotIn("fallback", log)
+        # Disable the order file to isolate Direct Native branch selection.
+        if sys.platform == "darwin" and os.uname().machine == "arm64":
+            def branches(name):
+                asm = self.invoke("objdump", "-d", self.work / name).stdout
+                choose = asm.split("<_kova_fn_choose>:", 1)[1].split("\n\n", 1)[0]
+                return re.findall(r"\b(cbz|cbnz)\b", choose)
+
+            self.assertGreater(branches("app").count("cbnz"), branches("plain").count("cbnz"))
+
+    def test_verified_lowering(self):
+        src = self.work / "src"
+        src.mkdir()
+        (self.work / "mod.kova").write_text('Mod { name: "app", paths: ["src"] }\n')
+        (src / "helper.kova").write_text(
+            "package helper\npub fn safe(x: i64) -> i64 { return x - x }\n")
+        source = src / "main.kova"
+        source.write_text("package app\nimport helper.{safe}\nfn main() { assert(safe(7) == 0) }\n")
+        live = ("--use-verified-facts=live", "--prove-stats")
+        train = self.train(source, *live)
+        use = self.compile(source, "app", *live, "--pgo-use=test.kpgo")
+        self.invoke(self.work / "app")
+
+        def evidence(log, mode):
+            self.assertIn("pco-stats: elided=1", log)
+            receipts = [json.loads(line) for line in
+                        re.findall(r"^translation-receipt: (.*)$", log, re.M)]
+            proof, = [r for r in receipts if r["consumed_fact_count"]]
+            self.assertTrue(proof["passed"])
+            self.assertEqual(proof["consumed_fact_count"], 1)
+            self.assertGreater(proof["checked_ops"], 0)
+            self.assertEqual(proof["uncovered_ops"], 0)
+            self.assertRegex(log, rf"kpgo-receipt: plan=\w+ input=\w+ output=\w+ mode={mode}")
+            self.assertRegex(log, r"kpgo-object: [0-9a-f]{64} plans=[0-9a-f]{64}")
+            return proof
+
+        self.assertEqual(evidence(train, 1), evidence(use, 2))
+        self.compile(source, "unverified", *live, "--pgo-use=test.kpgo", "--backend=direct-strict",
+                     error="TV: profiled direct object output is uncovered")
+        # Move the proof into a package with uncovered operations.
+        source.write_text("package app\nfn safe(x: i64) -> i64 { return x - x }\n"
+                          "fn main() -> i32 { return builtin.lossy_to[i32](safe(7)) }\n")
+        self.compile(source, "uncovered", *live, "--obs=train",
+                     error="TV: incomplete coverage in proof-consuming package")
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import struct
 import subprocess
 import tempfile
@@ -46,42 +47,74 @@ class KpgoTrain(unittest.TestCase):
         self.invoke(KOVA, "build", "tests/pgo/codec.kova", "-o", self.app)
         self.invoke(self.app)
 
+    def test_inline_branch_counters(self):
+        self.build("--obs=train", "--emit-llvm")
+        ir = self.app.read_text()
+        body = re.search(r"^define .*@kova_fn_choose\(.*?\n([\s\S]*?)^}", ir, re.M)[1]
+        self.assertIn("br i1", body)
+        self.assertIn("load ptr, ptr @kpgo_tls", body)
+        self.assertGreaterEqual(len(re.findall(r"add i64 %\w+, 1\b", body)), 2)
+        self.assertNotRegex(body, r"call .*@(?:kpgo_|kova_train_)")
+
+    def read_profile(self, path):
+        doc = json.loads(self.invoke(KOVA, "pgo", "inspect", path, "--json").stdout)
+        self.assertEqual(doc["schema"], "kova.kpgo-inspect.v2")
+        self.assertEqual((doc["runs"], doc["dropped"]), (1, 0))
+        data = path.read_bytes()
+        self.assertEqual(struct.unpack_from("<4sHH", data), (b"KPGO", 2, 160))
+        self.assertEqual(struct.unpack_from("<Q", data, 16)[0], len(data))
+        nf, ns, runs = struct.unpack_from("<III", data, 24)
+        self.assertEqual((nf, ns), (doc["functions"], doc["sites"]))
+        pos = 160 + sum(struct.unpack_from("<HH", data, 40)) + runs * 112
+        symbols = []
+        for _ in range(nf):
+            pkg, name = struct.unpack_from("<HH", data, pos + 104)
+            pos += 108 + pkg
+            symbols.append(data[pos:pos + name].decode())
+            pos += name
+        rows = []
+        for _ in range(ns):
+            owner, ordinal, kind, source, quality, size = struct.unpack_from("<IIBBHI", data, pos)
+            pos += 48
+            if kind in (1, 2, 5):
+                counts = struct.unpack_from("<" + "Q" * (size // 8), data, pos)
+                rows.append((symbols[owner], ordinal, kind, source, quality, counts))
+            pos += size
+        return data[112:144], rows
+
+    def check_counts(self, path):
+        build, rows = self.read_profile(path)
+        choose = [(kind, counts) for sym, _, kind, src, _, counts in rows
+                  if sym in ("kova_fn_choose", "kova_fn_app__choose") and src == 1]
+        self.assertIn((1, (8,)), choose)
+        self.assertIn((2, (4, 4)), choose)
+        self.assertTrue(any(kind == 5 and counts == (1, 8, 1)
+                            for _, _, kind, _, _, counts in rows))
+        return build, rows
+
     def test_train(self):
-        verify = self.root / "verify"
-        self.invoke(KOVA, "build", "tests/pgo/verify.kova", "-o", verify)
         self.build("--obs=train", f"--pgo-profile={self.profile}")
         self.invoke(self.app, cwd=self.root)
         self.assertFalse(self.fallback.exists())
-        self.invoke(verify, cwd=self.root)
-        data = self.profile.read_bytes()
-        self.assertEqual(struct.unpack_from("<4sHHIIQ", data),
-                         (b"KPGO", 1, 64, 0, 1, len(data) - 64))
-        self.assertEqual(data[56:64], bytes(8))
-        doc = json.loads(data[64:])
-        self.assertEqual(json.dumps(doc, sort_keys=True, separators=(",", ":")).encode(),
-                         data[64:])
-        self.assertNotIn(str(self.root).encode(), data)
-        self.assertEqual(doc["split"], "train")
-        rows = [(doc["sites"][r["site_index"]]["site_kind"], int(r["sampled_calls"]),
-                 int(r["attributed_cost"])) for r in doc["generic_rows"]]
-        self.assertIn(("function", 8, 8), rows)
-        self.assertIn(("generic", 8, 4), rows)
+        self.assertNotIn(str(self.root).encode(), self.profile.read_bytes())
+        expected = self.check_counts(self.profile)
         self.profile.unlink()
         self.invoke(self.app, cwd=self.root)
-        self.assertEqual(data, self.profile.read_bytes())
+        # A new run has its own identity. Catalog, build and counts are stable.
+        self.assertEqual(expected, self.check_counts(self.profile))
         self.build("--obs=train")
         self.invoke(self.app, cwd=self.root)
-        self.assertEqual(data, self.fallback.read_bytes())
+        self.assertEqual(expected, self.check_counts(self.fallback))
         self.fallback.unlink()
         self.build("--obs=train", "-O3")
         self.invoke(self.app, cwd=self.root)
-        self.fallback.replace(self.profile)
-        self.invoke(verify, cwd=self.root)
+        self.check_counts(self.fallback)
+        self.fallback.unlink()
         for mode in ("lite", "off"):
             self.build("--obs=" + mode)
             self.invoke(self.app, cwd=self.root)
             self.assertFalse(self.fallback.exists())
-            self.assertNotIn(b"kova_train_hit", self.app.read_bytes())
+            self.assertNotIn(b"kpgo_start", self.app.read_bytes())
 
     def test_options(self):
         self.build("--obs=train", "--pgo-profile=bad.txt", ok=False)
@@ -100,9 +133,7 @@ class KpgoTrain(unittest.TestCase):
                                PROGRAM.rstrip()[:-1] + "    exit(0)\n}\n")
         self.build("--obs=train")
         self.invoke(self.app, cwd=self.root)
-        doc = json.loads(self.fallback.read_bytes()[64:])
-        self.assertIn(("8", "4"), [(r["sampled_calls"], r["attributed_cost"])
-                                   for r in doc["generic_rows"]])
+        self.check_counts(self.fallback)
 
     def make_project(self):
         src = self.root / "src"
@@ -121,10 +152,10 @@ class KpgoTrain(unittest.TestCase):
         def build_id():
             self.build("--obs=train")
             self.invoke(self.app, cwd=self.root)
-            doc = json.loads(self.fallback.read_bytes()[64:])
+            build, rows = self.read_profile(self.fallback)
             self.fallback.unlink()
-            self.assertIn("helper", {s["anchor"]["pkg_path"] for s in doc["sites"]})
-            return doc["build_id"]
+            self.assertTrue(any("helper" in sym and counts == (1,) for sym, *_, counts in rows))
+            return build
 
         original = build_id()
         helper.write_text(helper.read_text().replace("return 7", "return 8"))
@@ -142,11 +173,15 @@ class KpgoTrain(unittest.TestCase):
                 self.env["KOVA_EMIT_LLVM_DIR"] = str(directory)
                 self.build("--emit-llvm", "--obs=" + mode)
                 modules = [p.read_text() for p in directory.glob("pkg_*.ll")]
-                self.assertEqual(len(modules), 2)
+                self.assertGreaterEqual(len(modules), 2)
                 ir = "".join(modules)
                 self.assertEqual("call i32 @kova_obs_caller_rva(" in ir, mode == "train")
                 if mode == "train":
-                    self.assertTrue(all("call void @kova_train_hit(" in m for m in modules))
-                    self.assertEqual(ir.count("call void @kova_train_register("), 1)
+                    self.assertGreaterEqual(sum("load ptr, ptr @kpgo_tls" in m for m in modules), 2)
+                    self.assertEqual(ir.count("call i1 @kpgo_start("), 1)
                 else:
-                    self.assertNotIn("kova_train_", ir)
+                    self.assertNotIn("@kpgo_", ir)
+
+
+if __name__ == "__main__":
+    unittest.main()
