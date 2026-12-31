@@ -394,17 +394,67 @@ void kova_obs_publish_causal_site(uint32_t site_id, const keel_task_causal_slot_
 #if defined(__linux__)
 /* Standalone flight recorder clients can link the carrier without stackless tasks. */
 #pragma weak keel_stackless_causal_slot
+#pragma weak keel_stackless_causal_slot_peek
+#pragma weak keel_stackless_causal_slot_ensure
+#pragma weak kova_obs_active
 #endif
+extern bool kova_obs_active(void);
 
-keel_task_causal_slot_t* keel_carrier_causal_slot(void) {
+static _Atomic bool g_causal_capture_enabled;
+
+void keel_task_causal_set_capture_enabled(bool enabled) {
+    atomic_store_explicit(&g_causal_capture_enabled, enabled, memory_order_release);
+}
+
+bool keel_obs_causal_capture_active(void) {
+    if (atomic_load_explicit(&g_causal_capture_enabled, memory_order_acquire))
+        return true;
 #if defined(__linux__)
-    if (keel_stackless_causal_slot)
+    if (atomic_load_explicit(&flight_active, memory_order_acquire) != NULL)
+        return true;
+    if (kova_obs_active && kova_obs_active())
+        return true;
+    return false;
+#else
+    return kova_obs_active();
 #endif
-    {
-        keel_task_causal_slot_t* stackless = keel_stackless_causal_slot();
-        if (stackless) return stackless;
+}
+
+keel_task_causal_slot_t* keel_carrier_causal_slot_peek(void) {
+    if (keel_sl_current_ctx() != NULL) {
+#if defined(__linux__)
+        return keel_stackless_causal_slot_peek ? keel_stackless_causal_slot_peek() : NULL;
+#else
+        return keel_stackless_causal_slot_peek();
+#endif
     }
     return bound_rec ? &bound_rec->causal : NULL;
+}
+
+keel_task_causal_slot_t* keel_carrier_causal_slot(void) {
+    if (keel_sl_current_ctx() != NULL) {
+#if defined(__linux__)
+        return keel_stackless_causal_slot ? keel_stackless_causal_slot() : NULL;
+#else
+        return keel_stackless_causal_slot();
+#endif
+    }
+    return bound_rec ? &bound_rec->causal : NULL;
+}
+
+keel_task_causal_slot_t* keel_carrier_causal_slot_ensure(void) {
+    if (keel_sl_current_ctx() != NULL) {
+#if defined(__linux__)
+        return keel_stackless_causal_slot_ensure ? keel_stackless_causal_slot_ensure() : NULL;
+#else
+        return keel_stackless_causal_slot_ensure();
+#endif
+    }
+    return bound_rec ? &bound_rec->causal : NULL;
+}
+
+bool keel_carrier_in_stackless_task(void) {
+    return keel_sl_current_ctx() != NULL;
 }
 
 keel_task_local_t** keel_task_local_current(void) {
@@ -736,7 +786,7 @@ void keel_task_restore_shield(keel_cancel_shield_state_t state) {
     if (sl_ctx) {
         sl_ctx->cancel_shield_depth = state.depth;
         sl_ctx->cancel_shield_deadline = state.deadline_ns;
-        if (state.depth > 0 || keel_task_ctx_cold_ro(sl_ctx)) {
+        if (keel_task_ctx_cold_ro(sl_ctx)) {
             keel_cancel_state_t* shield = keel_task_ctx_shield_cancel(sl_ctx);
             if (shield) {
                 shield->deadline_ns = state.deadline_ns > INT64_MAX ? INT64_MAX : (int64_t)state.deadline_ns;

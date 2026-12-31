@@ -489,7 +489,7 @@ static void block_on_guard_cleanup(void* raw, keel_cleanup_reason_t reason) {
                 ctx->ctx_frame.deadline_ns = g->prev_ctx_deadline_ns;
                 ctx->cancel_shield_depth = g->prev_ctx_shield_depth;
                 ctx->cancel_shield_deadline = g->prev_ctx_shield_deadline;
-                if (keel_task_ctx_cold_ro(ctx) || g->prev_ctx_shield_cancel_deadline != 0) {
+                if (keel_task_ctx_cold_ro(ctx)) {
                     keel_task_ctx_shield_cancel(ctx)->deadline_ns = g->prev_ctx_shield_cancel_deadline;
                 }
             }
@@ -690,7 +690,11 @@ static void block_on_run_guarded(keel_task_ctx_t* ctx, keel_sl_sync_wait_t* sw,
         guard.prev_ctx_shield_depth = ctx->cancel_shield_depth;
         guard.prev_ctx_shield_deadline = ctx->cancel_shield_deadline;
         keel_task_cold_t* cold_ro = keel_task_ctx_cold_ro(ctx);
-        guard.prev_ctx_shield_cancel_deadline = cold_ro ? cold_ro->shield_cancel.deadline_ns : 0;
+        guard.prev_ctx_shield_cancel_deadline =
+            cold_ro ? cold_ro->shield_cancel.deadline_ns
+                    : (ctx->cancel_shield_deadline > (uint64_t)INT64_MAX
+                           ? INT64_MAX
+                           : (int64_t)ctx->cancel_shield_deadline);
         if (outer_frame) {
             if (!ctx->ctx_frame.cancel_state) {
                 ctx->ctx_frame.cancel_state = outer_frame->cancel_state;

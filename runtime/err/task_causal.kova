@@ -36,7 +36,17 @@ struct KovaLegacyAdmission {
 
 @no_alloc
 @no_suspend
+extern "C" fn keel_carrier_causal_slot_peek() -> *mut KovaTaskCausalSlot
+
+@no_suspend
 extern "C" fn keel_carrier_causal_slot() -> *mut KovaTaskCausalSlot
+
+@no_suspend
+extern "C" fn keel_carrier_causal_slot_ensure() -> *mut KovaTaskCausalSlot
+
+@no_alloc
+@no_suspend
+extern "C" fn keel_carrier_in_stackless_task() -> bool
 
 @no_alloc
 @no_suspend
@@ -78,20 +88,45 @@ fn kova_causal_destroy_thread_slot(cell: *mut usize) {
 @no_suspend
 @io
 fn kova_causal_existing_slot() -> *mut KovaTaskCausalSlot {
-    let task = unsafe { keel_carrier_causal_slot() }
+    let task = unsafe { keel_carrier_causal_slot_peek() }
     if builtin.addr(task) != 0 { return task }
+    if unsafe { keel_carrier_in_stackless_task() } {
+        return unsafe { ptr.from_addr[*mut KovaTaskCausalSlot](0) }
+    }
     return unsafe { ptr.from_addr[*mut KovaTaskCausalSlot](kova_causal_thread_slot) }
 }
 
 @no_suspend
 @io
-fn kova_causal_slot() -> *mut KovaTaskCausalSlot {
-    let slot = kova_causal_existing_slot()
-    if builtin.addr(slot) != 0 { return slot }
+fn kova_causal_thread_slot_ensure() -> *mut KovaTaskCausalSlot {
+    let existing = unsafe { ptr.from_addr[*mut KovaTaskCausalSlot](kova_causal_thread_slot) }
+    if builtin.addr(existing) != 0 { return existing }
     let address = unsafe { calloc(1, builtin.lossy_to[usize](builtin.size_of[KovaTaskCausalSlot]())) }
     if address == 0 { unsafe { abort() } }
     kova_causal_thread_slot = address
     return unsafe { ptr.from_addr[*mut KovaTaskCausalSlot](address) }
+}
+
+@no_suspend
+@io
+fn kova_causal_slot_ensure() -> *mut KovaTaskCausalSlot {
+    let task = unsafe { keel_carrier_causal_slot_ensure() }
+    if builtin.addr(task) != 0 { return task }
+    if unsafe { keel_carrier_in_stackless_task() } {
+        return unsafe { ptr.from_addr[*mut KovaTaskCausalSlot](0) }
+    }
+    return kova_causal_thread_slot_ensure()
+}
+
+@no_suspend
+@io
+fn kova_causal_slot_if_active() -> *mut KovaTaskCausalSlot {
+    let slot = unsafe { keel_carrier_causal_slot() }
+    if builtin.addr(slot) != 0 { return slot }
+    if unsafe { keel_carrier_in_stackless_task() } {
+        return unsafe { ptr.from_addr[*mut KovaTaskCausalSlot](0) }
+    }
+    return kova_causal_thread_slot_ensure()
 }
 
 @no_alloc
@@ -200,14 +235,16 @@ fn kova_causal_clear_admissions(slot: *mut KovaTaskCausalSlot) {
 @io
 @export("keel_task_causal_current")
 fn kova_causal_current() -> *const KovaFailureCause {
-    return unsafe { builtin.ptr_cast[*const KovaFailureCause](kova_causal_slot()) }
+    return unsafe { builtin.ptr_cast[*const KovaFailureCause](kova_causal_existing_slot()) }
 }
 
 @no_suspend
 @io
 @export("keel_task_causal_related_occurrence")
 fn kova_causal_related_occurrence() -> u64 {
-    return unsafe { (*kova_causal_slot()).related_occurrence_id }
+    let slot = kova_causal_existing_slot()
+    if builtin.addr(slot) == 0 { return 0 }
+    return unsafe { (*slot).related_occurrence_id }
 }
 
 // Explicit retry boundaries start a new chain and keep the breadcrumb ring.
@@ -215,7 +252,8 @@ fn kova_causal_related_occurrence() -> u64 {
 @io
 @export("keel_task_causal_prepare")
 fn kova_causal_prepare(root: u64) {
-    let slot = kova_causal_slot()
+    let slot = kova_causal_slot_ensure()
+    if builtin.addr(slot) == 0 { return }
     unsafe {
         let mut state = *slot
         state.retry_root = root
@@ -228,7 +266,8 @@ fn kova_causal_prepare(root: u64) {
 @io
 @export("keel_task_causal_retry_enter")
 fn kova_causal_retry_enter() -> u64 {
-    let slot = kova_causal_slot()
+    let slot = kova_causal_slot_ensure()
+    if builtin.addr(slot) == 0 { return 0 }
     unsafe {
         let mut state = *slot
         state.start_next = true
@@ -241,7 +280,8 @@ fn kova_causal_retry_enter() -> u64 {
 @io
 @export("keel_task_causal_retry_leave")
 fn kova_causal_retry_leave(enclosing_root: u64, succeeded: bool) {
-    let slot = kova_causal_slot()
+    let slot = kova_causal_slot_ensure()
+    if builtin.addr(slot) == 0 { return }
     unsafe {
         let mut state = *slot
         state.retry_root = enclosing_root
@@ -273,7 +313,10 @@ fn kova_causal_start(initial_state: KovaTaskCausalSlot, site_id: u32, cause_tag:
 @io
 @export("keel_task_causal_note_site")
 fn kova_causal_note_site(site_id: u32) -> *const KovaTaskCausalSlot {
-    let slot = kova_causal_slot()
+    let slot = kova_causal_slot_if_active()
+    if builtin.addr(slot) == 0 {
+        return unsafe { ptr.from_addr[*const KovaTaskCausalSlot](0) }
+    }
     unsafe {
         let mut state = *slot
         if state.start_next || state.failure.occurrence_id == 0 {
@@ -295,6 +338,7 @@ fn kova_causal_note_site(site_id: u32) -> *const KovaTaskCausalSlot {
 @export("keel_obs_record_err_propagation")
 fn kova_causal_propagation(site_id: u32) {
     let slot = kova_causal_note_site(site_id)
+    if builtin.addr(slot) == 0 { return }
     unsafe { kova_obs_publish_causal_site(site_id, slot) }
 }
 
@@ -302,7 +346,8 @@ fn kova_causal_propagation(site_id: u32) {
 @io
 @export("keel_obs_record_err_origin")
 fn kova_causal_origin(site_id: u32) {
-    let slot = kova_causal_slot()
+    let slot = kova_causal_slot_if_active()
+    if builtin.addr(slot) == 0 { return }
     let state = unsafe { *slot }
     // A manually labeled failure can supply the origin of the next Err once.
     if !state.explicit_origin_pending || state.start_next {
@@ -315,7 +360,8 @@ fn kova_causal_origin(site_id: u32) {
 @io
 @export("keel_task_causal_fail")
 fn kova_causal_fail(site_id: u32, cause_tag: u64, related: u64) -> u64 {
-    let slot = kova_causal_slot()
+    let slot = kova_causal_slot_ensure()
+    if builtin.addr(slot) == 0 { return related }
     unsafe { *slot = kova_causal_start(*slot, site_id, cause_tag, related) }
     kova_causal_propagation(site_id)
     unsafe {
@@ -330,7 +376,8 @@ fn kova_causal_fail(site_id: u32, cause_tag: u64, related: u64) -> u64 {
 @io
 @export("keel_task_causal_ensure_failure")
 fn kova_causal_ensure_failure(site_id: u32, cause_tag: u64) -> u64 {
-    let slot = kova_causal_slot()
+    let slot = kova_causal_slot_ensure()
+    if builtin.addr(slot) == 0 { return 0 }
     let state = unsafe { *slot }
     if state.start_next || state.failure.occurrence_id == 0 {
         let _ = kova_causal_fail(site_id, cause_tag, 0)
@@ -342,7 +389,9 @@ fn kova_causal_ensure_failure(site_id: u32, cause_tag: u64) -> u64 {
 @io
 @export("keel_obs_err_breadcrumb_at")
 fn kova_causal_breadcrumb_site(age: u32) -> u32 {
-    let state = unsafe { *kova_causal_slot() }
+    let slot = kova_causal_existing_slot()
+    if builtin.addr(slot) == 0 { return 0 }
+    let state = unsafe { *slot }
     if age >= state.count { return 0 }
     let index = builtin.to[i64](state.cursor.wrapping_sub(1).wrapping_sub(age) & 3)
     return state.sites[index]
@@ -352,7 +401,9 @@ fn kova_causal_breadcrumb_site(age: u32) -> u32 {
 @io
 @export("keel_task_causal_breadcrumb_occurrence_at")
 fn kova_causal_breadcrumb_occurrence(age: u32) -> u64 {
-    let state = unsafe { *kova_causal_slot() }
+    let slot = kova_causal_existing_slot()
+    if builtin.addr(slot) == 0 { return 0 }
+    let state = unsafe { *slot }
     if age >= state.count { return 0 }
     let index = builtin.to[i64](state.cursor.wrapping_sub(1).wrapping_sub(age) & 3)
     return state.breadcrumb_occurrences[index]

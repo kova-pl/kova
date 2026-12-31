@@ -780,7 +780,7 @@ static sl_waitop_frame_t* single_wait(keel_task_ctx_t* ctx) {
     sl_waitop_frame_t* f = keel_task_ctx_single_wait_ensure(ctx);
     if (!f || f->owner || kova_sl_wait_state_size() > sizeof(f->state))
         keel_rt_fatal_trap("invalid single-resource wait registration");
-    memset(f, 0, sizeof(*f));
+    f->deadline_ns = 0;
     return f;
 }
 
@@ -794,6 +794,8 @@ static keel_coro_frame_hdr_t* single_finish(keel_task_ctx_t* ctx, int32_t status
     }
     sl_waitop_frame_t* f = keel_task_ctx_single_wait_peek(ctx);
     if (!f) keel_rt_fatal_trap("missing single-resource wait frame");
+    memset(&f->hdr, 0, sizeof(f->hdr));
+    memset(&f->out, 0, sizeof(*f) - offsetof(sl_waitop_frame_t, out));
     f->owner = ctx;
     f->wide_out = wide;
     f->uninterruptible = shielded;

@@ -245,6 +245,10 @@ keel_task_cold_t* keel_task_ctx_cold(keel_task_ctx_t* ctx) {
     keel_task_cold_t* fresh = calloc(1, sizeof(*fresh));
     if (!fresh) keel_rt_fatal_trap("out of memory allocating cold task state");
     fresh->shield_cancel.shielded = true;
+    fresh->shield_cancel.deadline_ns =
+        ctx->cancel_shield_deadline > (uint64_t)INT64_MAX
+            ? INT64_MAX
+            : (int64_t)ctx->cancel_shield_deadline;
     atomic_init(&fresh->task_cancel_notified, 0u);
     keel_task_cold_t* expected = NULL;
     if (atomic_compare_exchange_strong_explicit(&ctx->cold, &expected, fresh,
@@ -291,8 +295,6 @@ void keel_task_ctx_init(keel_task_ctx_t* ctx, size_t frame_limit) {
     if (sh.depth > 0) {
         ctx->cancel_shield_depth = sh.depth;
         ctx->cancel_shield_deadline = sh.deadline_ns;
-        keel_cancel_state_t* shield = keel_task_ctx_shield_cancel(ctx);
-        shield->deadline_ns = sh.deadline_ns > INT64_MAX ? INT64_MAX : (int64_t)sh.deadline_ns;
     } else if (parent_sl && parent_sl->cleanup_depth > 0) {
         ctx->cancel_shield_depth = 1;
     }
@@ -369,9 +371,30 @@ uint64_t* keel_stackless_owner_id_slot(void) {
     return ctx ? &ctx->envelope.task_id_gen : NULL;
 }
 
+keel_task_causal_slot_t* keel_stackless_causal_slot_peek(void) {
+    keel_task_ctx_t* ctx = current_bound_ctx();
+    return ctx ? keel_task_ctx_causal_peek(ctx) : NULL;
+}
+
+keel_task_causal_slot_t* keel_stackless_causal_slot_ensure(void) {
+    keel_task_ctx_t* ctx = current_bound_ctx();
+    return ctx ? keel_task_ctx_causal_ensure(ctx) : NULL;
+}
+
+static bool stackless_causal_capture_required(const keel_task_ctx_t* ctx) {
+    if (keel_obs_causal_capture_active()) return true;
+    return ctx->envelope.trace_id_hi != 0u ||
+           ctx->envelope.trace_id_lo != 0u ||
+           ctx->envelope.span_id != 0u;
+}
+
 keel_task_causal_slot_t* keel_stackless_causal_slot(void) {
     keel_task_ctx_t* ctx = current_bound_ctx();
-    return ctx ? keel_task_ctx_causal(ctx) : NULL;
+    if (!ctx) return NULL;
+    keel_task_causal_slot_t* existing = keel_task_ctx_causal_peek(ctx);
+    if (existing) return existing;
+    if (!stackless_causal_capture_required(ctx)) return NULL;
+    return keel_task_ctx_causal_ensure(ctx);
 }
 
 keel_task_local_t** keel_stackless_task_local_slot(void) {

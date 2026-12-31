@@ -180,9 +180,16 @@ static inline keel_isolation_state_t* keel_task_ctx_isolation(keel_task_ctx_t* c
     keel_task_cold_t* cold = keel_task_ctx_cold(ctx);
     return cold ? &cold->isolation : NULL;
 }
-static inline keel_task_causal_slot_t* keel_task_ctx_causal(keel_task_ctx_t* ctx) {
+static inline keel_task_causal_slot_t* keel_task_ctx_causal_peek(const keel_task_ctx_t* ctx) {
+    keel_task_cold_t* cold = keel_task_ctx_cold_ro(ctx);
+    return cold ? &cold->causal : NULL;
+}
+static inline keel_task_causal_slot_t* keel_task_ctx_causal_ensure(keel_task_ctx_t* ctx) {
     keel_task_cold_t* cold = keel_task_ctx_cold(ctx);
     return cold ? &cold->causal : NULL;
+}
+static inline keel_task_causal_slot_t* keel_task_ctx_causal(keel_task_ctx_t* ctx) {
+    return keel_task_ctx_causal_ensure(ctx);
 }
 static inline keel_cancel_state_t* keel_task_ctx_task_cancel(keel_task_ctx_t* ctx) {
     keel_task_cold_t* cold = keel_task_ctx_cold(ctx);
