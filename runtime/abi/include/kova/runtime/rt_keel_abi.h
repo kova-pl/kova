@@ -230,7 +230,7 @@ int64_t keel_fs_os_open(const char* root);
 int64_t keel_fs_os_mkdir_all(int64_t fs, const char* path);
 const char* keel_fs_os_temp_dir(int64_t fs);
 /* Snapshot is owned by the caller until snapshot_drop. A checked replacement
- * advances it to the new inode. Negative status means published but not durable. */
+ * advances it to the new inode. Negative status requires guarded rollback. */
 uintptr_t keel_fs_os_snapshot(int64_t fs, const char* path);
 void keel_fs_os_snapshot_drop(uintptr_t snapshot);
 int32_t keel_fs_os_replace_checked(int64_t fs, const char* path, uintptr_t snapshot,

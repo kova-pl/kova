@@ -401,14 +401,14 @@ int keel_pal_fs_unlink(int64_t opened, int64_t parent, const char *name, bool di
     return error ? win_error(error) : 0;
 }
 
-int keel_pal_fs_rename(int64_t file, int64_t source, const char *from, int64_t parent, const char *to, bool readonly) {
+static int rename_child(int64_t file, int64_t source, const char *from, int64_t parent, const char *to, bool readonly, bool replace) {
     struct { ULONG mode; HANDLE parent; ULONG bytes; wchar_t name[256]; } info = {0};
     int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, to, -1, info.name, 256);
     if (!n) return KEEL_IO_INVALID_PATH;
     int64_t opened = file < 0 ? nt_child(source, from, PAL_FS_DELETE, 1) : file;
     if (opened < 0) return (int)-opened;
     info.bytes = (ULONG)((n - 1) * sizeof(*info.name));
-    info.mode = 1 | 2 | (readonly ? 64 : 0);
+    info.mode = replace ? 1 | 2 | (readonly ? 64 : 0) : 0;
     info.parent = file >= 0 && source == parent ? NULL : HANDLE_OF(parent);
     DWORD error = set_info(HANDLE_OF(opened), &info, sizeof(info), 65);
     if (!info.parent && (error == ERROR_BAD_PATHNAME || unsupported(error))) {
@@ -416,11 +416,27 @@ int keel_pal_fs_rename(int64_t file, int64_t source, const char *from, int64_t p
         error = set_info(HANDLE_OF(opened), &info, sizeof(info), 65);
     }
     if (unsupported(error)) {
-        info.mode = 1;
+        info.mode = replace ? 1 : 0;
         error = set_info(HANDLE_OF(opened), &info, sizeof(info), 10);
     }
     if (file < 0) CloseHandle(HANDLE_OF(opened));
     return error ? win_error(error) : 0;
+}
+
+int keel_pal_fs_rename(int64_t file, int64_t source, const char *from, int64_t parent, const char *to, bool readonly) {
+    return rename_child(file, source, from, parent, to, readonly, true);
+}
+
+int keel_pal_fs_restore_missing(int64_t parent, const char *backup, const char *target,
+                                uint64_t device, uint64_t inode) {
+    int64_t file = nt_child(parent, backup, PAL_FS_DELETE, 1);
+    if (file < 0) return (int)-file;
+    keel_pal_fs_info entry;
+    int status = keel_pal_fs_stat(file, NULL, &entry);
+    if (!status && (entry.device != device || entry.inode != inode)) status = KEEL_IO_WOULD_BLOCK;
+    if (!status) status = rename_child(file, parent, backup, parent, target, false, false);
+    CloseHandle(HANDLE_OF(file));
+    return status;
 }
 
 /* ReplaceFileW needs absolute names. Resolve the pinned parent once and
@@ -463,16 +479,27 @@ int keel_pal_fs_exchange_held(int64_t parent, int64_t held, char *stage, const c
             status = KEEL_IO_WOULD_BLOCK;
     }
     if (!status) {
-        /* The replacement is opened without sharing. Once released, never
-         * unlink either name on error: the backup may already be live. */
         if (held >= 0 && !CloseHandle(HANDLE_OF(held))) status = keel_pal_fs_errno();
         else if (!ReplaceFileW(live, source, saved, 0, NULL, NULL)) {
             DWORD error = GetLastError();
-            /* Windows may have moved the original but failed to install
-             * its replacement. Never overwrite a concurrent save. */
-            if (error == ERROR_UNABLE_TO_MOVE_REPLACEMENT_2)
-                (void)MoveFileExW(saved, live, 0);
-            status = -win_error(error);
+            /* With a backup name only error 1177 moves the original.
+             * A failed immediate restore needs guarded rollback. */
+            bool missing = error == ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 &&
+                           !MoveFileExW(saved, live, 0);
+            if (held >= 0) {
+                /* held was consumed. Remove only the same staging inode. */
+                int64_t fd = nt_child(parent, stage, PAL_FS_DELETE, 1);
+                if (fd >= 0) {
+                    keel_pal_fs_info current;
+                    if (!keel_pal_fs_stat(fd, NULL, &current) &&
+                        current.device == entry.device && current.inode == entry.inode)
+                        (void)keel_pal_fs_unlink(fd, parent, stage, false);
+                    CloseHandle(HANDLE_OF(fd));
+                }
+                stage[0] = 0;
+            }
+            if (missing) memcpy(stage, backup, sizeof(backup));
+            status = missing ? -win_error(error) : win_error(error);
         } else memcpy(stage, backup, sizeof(backup));
     }
     free(dir);

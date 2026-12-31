@@ -131,12 +131,13 @@ class WindowsPublicationTests(unittest.TestCase):
         self.assertEqual(backup.read_bytes(), SOURCE.encode())
         self.assertIn(b"let mut n = n;", self.path.read_bytes())
 
-    def test_sharing_failure_includes_current_file_in_guarded_rollback(self):
+    def test_sharing_failure_leaves_original_without_rollback(self):
         # The Windows CRT permits reads and writes but denies delete sharing.
         with self.path.open("rb"):
             result = self.apply_fix()
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("cannot finish publication", result.stderr)
-        self.assertIn("rollback: concurrent change", result.stderr)
+        self.assertIn("cannot replace", result.stderr)
+        self.assertNotIn("rollback:", result.stderr)
+        self.assertEqual(list(self.path.parent.glob(".kfix-*")), [])
         self.assertEqual(self.path.stat().st_ino, self.original)
         self.assertEqual(self.path.read_bytes(), SOURCE.encode())
