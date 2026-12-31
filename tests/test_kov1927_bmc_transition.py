@@ -2,7 +2,9 @@ import json
 from pathlib import Path
 import unittest
 
-from tools.fv_verify.bmc_transition import Trap, arithmetic, compile_expr, lower
+from tools.fv_verify.bmc_transition import (
+    Trap, arithmetic, compile_expr, contract_function, format_int_literal, lower,
+)
 
 ROOT = Path(__file__).resolve().parent
 
@@ -50,3 +52,25 @@ class TransitionTests(unittest.TestCase):
             doc["contracts"]["step"]["writes"]["count"] = expr
             with self.assertRaises(ValueError):
                 lower(doc)
+
+    def test_format_int_literal_and_contract_function(self):
+        self.assertEqual(format_int_literal(-128, "i8"), "((-127 as i8) - (1 as i8))")
+        self.assertEqual(format_int_literal(-32768, "i16"), "((-32767 as i16) - (1 as i16))")
+        self.assertEqual(format_int_literal(-2147483648, "i32"), "((-2147483647 as i32) - (1 as i32))")
+        self.assertEqual(format_int_literal(-(1 << 63), "i64"), "((-9223372036854775807 as i64) - (1 as i64))")
+        self.assertEqual(format_int_literal((1 << 64) - 1, "u64"), "(18446744073709551615 as u64)")
+        self.assertEqual(format_int_literal(1 << 63, "u64"), "(9223372036854775808 as u64)")
+        for ty, bad in (("i8", -129), ("i64", -(1 << 63) - 1), ("u64", 1 << 64), ("i8", True)):
+            with self.assertRaises(ValueError):
+                format_int_literal(bad, ty)
+        clause = {
+            "requires": ["eq", ["old", "x"], ["const", "i64", -(1 << 63)]],
+            "writes": {"y": ["const", "u64", (1 << 64) - 1]},
+        }
+        types = {("old", "x"): "i64", ("old", "y"): "u64"}
+        rows = [({("old", "x"): -(1 << 63), ("old", "y"): 0}, True, {"x": -(1 << 63), "y": (1 << 64) - 1})]
+        src = contract_function(0, clause, types, rows)
+        self.assertIn("((-9223372036854775807 as i64) - (1 as i64))", src)
+        self.assertIn("(18446744073709551615 as u64)", src)
+        self.assertNotIn("== -9223372036854775808", src)
+        self.assertNotIn("== 18446744073709551615", src)

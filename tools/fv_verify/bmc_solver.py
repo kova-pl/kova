@@ -20,9 +20,10 @@ MAX_OUTPUT_BYTES = 4 * 1024 * 1024
 PENDING_QUEUE_MULTIPLIER = 2
 MEMORY_LIMIT_MIB = 512
 
-# Match Z3 4.x/5.x versions including Windows Z3 5.5.0 suffixes like "5.5.0 - 64 bit".
+# Match Z3 4.x/5.x versions including Windows Z3 5.5.0 suffixes like "5.5.0 - 64 bit"
+# and decorated build strings like "4.13.4 - build hashcode ..." or "5.4.1-rc1".
 _VERSION_RE = re.compile(
-    r'\(:version "([0-9]+(?:\.[0-9]+)*(?:[._+-][0-9A-Za-z._+-]+)?(?:\s*-\s*[0-9A-Za-z._+ -]+)?)"\)'
+    r'\(:version "([0-9]+(?:\.[0-9]+)*(?:[._+-][0-9A-Za-z._+-]+)?(?:\s*-\s*[0-9A-Za-z._+: -]+)?(?:\s*\([0-9A-Za-z._+: -]+\))?)"\)'
 )
 
 APPROVED_SET_OPTIONS = frozenset({

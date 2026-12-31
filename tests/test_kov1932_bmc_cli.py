@@ -8,6 +8,7 @@ import tempfile
 import unittest
 
 from test_kov1927_bmc_transition import contracts
+from tools.fv_verify import bmc_cli
 
 ROOT = Path(__file__).resolve().parents[1]
 KOVA = Path(os.getenv("KOVA_BIN", ROOT / "build/local-dev/kova")).resolve()
@@ -171,3 +172,24 @@ done
             self.invoke(0, "--depth=1", model=path)
             self.assertEqual(self.invoke(10, "--depth=1", "--deadlock", model=path)
                              ["counterexamples"][0]["goal"], "deadlock")
+
+    def test_format_flag_parsing(self):
+        self.assertTrue(bmc_cli.wants_json(["--json", "m.json"]))
+        self.assertTrue(bmc_cli.wants_json(["--format=json", "m.json"]))
+        self.assertTrue(bmc_cli.wants_json(["--format", "json", "m.json"]))
+        self.assertFalse(bmc_cli.wants_json(["--format=text", "m.json"]))
+        self.assertFalse(bmc_cli.wants_json(["--format", "text", "json"]))
+        self.assertFalse(bmc_cli.wants_json(["--format", "text", "--", "--json"]))
+        self.assertFalse(bmc_cli.wants_json(["--format", "--json", "m.json"]))
+        self.assertFalse(bmc_cli.wants_json(["--format"]))
+        with tempfile.TemporaryDirectory() as tmp:
+            model = Path(tmp) / "json"
+            model.write_text("{}", encoding="utf-8")
+            run = subprocess.run(
+                [sys.executable, "-B", ROOT / "tools/fv_verify/bmc_cli.py",
+                 KOVA, "--backend=z3-bmc", "--depth=0", "--format", "text", model],
+                capture_output=True, encoding="utf-8", timeout=60,
+            )
+            self.assertEqual(run.returncode, 2)
+            self.assertTrue(run.stdout.startswith("z3-bmc "), run.stdout)
+            self.assertNotIn('"schema"', run.stdout)

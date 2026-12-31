@@ -149,6 +149,26 @@ def run(compiler, opts):
                 counterexamples=evidence, receipt=record)
 
 
+def wants_json(args):
+    fmt = None
+    use_json_flag = False
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            break
+        if arg == "--json":
+            use_json_flag = True
+        elif arg.startswith("--format="):
+            fmt = arg.partition("=")[2]
+        elif arg == "--format":
+            if i + 1 < len(args):
+                fmt = args[i + 1]
+                i += 1
+        i += 1
+    return use_json_flag or fmt == "json"
+
+
 def main(compiler, args):
     try:
         report = run(compiler, parse(args))
@@ -168,7 +188,7 @@ def main(compiler, args):
     report.update(schema="kova.verify.bmc.v1", backend="z3-bmc", proof_scope="bounded_only",
                   disclaimer="Bounded results are not unbounded proofs.", proved=False,
                   ok=code == 0, exit_code=code, verdict=status.upper())
-    if "--json" in args or "--format=json" in args or "--format" in args and "json" in args:
+    if wants_json(args):
         print(encode(report))
     else:
         print("z3-bmc", report["verdict"], report["disclaimer"])
