@@ -56,6 +56,22 @@ class FhM4VerifyRegressions(unittest.TestCase):
             report,
         )
 
+        # Verify 32-bit wasm32 char slice axiom zero-extends index to 64 bits instead of truncating len.
+        rc32, report32, scripts32 = self.verify(
+            "char_codepoints",
+            extra_args=("--target", "wasm32-unknown-unknown"),
+        )
+        self.assertNotEqual(rc32, 0, report32)
+        self.assertNotRegex(report32, r"\[(TIMEOUT|UNKNOWN|UNSUPPORTED|NOT_CHECKED)\]")
+        self.assertIn("[PROVED] char_slice_unicode_scalar::ensures_1 ", report32)
+        self.assertIn("[FAILED] char_slice_must_allow_above_surrogate::ensures_1 ", report32)
+        slice_scripts32 = [s for name, s in scripts32.items() if "char_slice_unicode_scalar" in name]
+        self.assertTrue(slice_scripts32, scripts32.keys())
+        self.assertTrue(
+            any("(_ zero_extend 32)" in s for s in slice_scripts32),
+            slice_scripts32,
+        )
+
     def test_m4_bug2_nested_invariants(self):
         rc, report, _ = self.verify("nested_invariants")
         self.assertNotEqual(rc, 0, report)
@@ -160,8 +176,18 @@ class FhM4VerifyRegressions(unittest.TestCase):
         self.assertNotEqual(rc, 0, report)
         self.assertNotRegex(report, r"\[(TIMEOUT|UNKNOWN|UNSUPPORTED|NOT_CHECKED)\]")
         self.assertIn("[PROVED] rec_preserves_old::ensures_1 ", report)
-        self.assertIn("[PROVED] rec_guarded_old_div::ensures_1 ", report)
-        self.assertIn("[FAILED] rec_old_mismatch::ensures_1 ", report)
+        self.assertIn("[PROVED] rec_div_nonzero::ensures_1 ", report)
+        self.assertIn("[PROVED] call_rec_div_guarded::ensures_1 ", report)
+        self.assertCountEqual(
+            re.findall(r"\[FAILED\] (\S+)", report),
+            ["rec_old_mismatch::ensures_1"],
+            report,
+        )
+
+    def test_m4_rec_contract_no_decreases_rejected(self):
+        rc, report, _ = self.verify("rec_contract_no_decreases")
+        self.assertNotEqual(rc, 0, report)
+        self.assertIn("has no termination measure", report)
 
     def test_m4_bug8_dead_match_and_inclusive_for(self):
         rc, report, _ = self.verify("dead_match_and_inclusive_for")
