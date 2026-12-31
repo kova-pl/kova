@@ -1371,13 +1371,14 @@ fn lower_raw_ssa_pod(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx) -> R
             if ins.opcode == CBPIR_OP_SWITCH {
                 let sel = eval_val(cur, unit, fctx, ins.op2)?
                 let sl = cur.type_layout(sel.type_id)?
+                let sel_sz: i64 = if sl.size == 16 { 16 } else { 8 }
                 let sel_slot = if sl.size == 16 {
-                    let s = fctx.ra.alloc_slot(16, 16)
+                    let s = fctx.ra.alloc_temp_slot(16, 16)
                     fctx.ra.store_op_to_slot(fctx.code, sel.op, s, 16, false)
                     s
                 } else {
                     let sr = fctx.ra.materialize_gp(fctx.code, sel.op, X16)
-                    let s = fctx.ra.alloc_slot(8, 8)
+                    let s = fctx.ra.alloc_temp_slot(8, 8)
                     fctx.code.str_uoff(sr, SP, builtin.to[i64](s), sl.size)
                     s
                 }
@@ -1404,6 +1405,7 @@ fn lower_raw_ssa_pod(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx) -> R
                     }
                     fctx.code.b_cond_label(Cond.Eq, tlbl)
                 }
+                fctx.ra.free_temp_slot(sel_slot, sel_sz, sel_sz)
                 emit_phi_edge_copies(cur, unit, fctx, a64_i64_u32(bi), def_blk)?
                 fctx.code.b_label(fctx.cfg_labels.index_get(a64_u32_i64(def_blk)))
                 for ci in 0..num_cases {
@@ -1486,7 +1488,7 @@ fn emit_phi_edge_copies(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
         let e = fctx.phi_edges.index_get(ei)
         if e.succ_blk == succ {
             let v = eval_val(cur, unit, fctx, e.val_id)?
-            let tmp = fctx.ra.alloc_slot(if e.size < 8 { 8 } else { e.size }, if e.size >= 16 { 16 } else { 8 })
+            let tmp = fctx.ra.alloc_temp_slot(if e.size < 8 { 8 } else { e.size }, if e.size >= 16 { 16 } else { 8 })
             fctx.ra.store_op_to_slot(fctx.code, v.op, tmp, e.size, e.is_float)
             tmps.push(tmp)
             idxs.push(ei)
@@ -1496,6 +1498,9 @@ fn emit_phi_edge_copies(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
         let e = fctx.phi_edges.index_get(idxs.index_get(k))
         let tmp = tmps.index_get(k)
         fctx.ra.emit_memcpy_sp(fctx.code, e.phi_slot, tmp, e.size)
+        let tsz: i64 = if e.size < 8 { 8 } else { e.size }
+        let tal: i64 = if e.size >= 16 { 16 } else { 8 }
+        fctx.ra.free_temp_slot(tmp, tsz, tal)
     }
     return Ok(void)
 }

@@ -328,11 +328,13 @@ pub fn emit_binary_expr(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
 
     // String concat via runtime `keel_str_value_concat(&out, &lhs, &rhs)`
     if op == CBPIR_OP_STR_CONCAT {
+        let mut ls_tmp = false
         let ls = match lhs.op { Operand.Slot(o, _, _, _) => o, _ => {
-            let s = fctx.ra.alloc_slot(24, 8); fctx.ra.store_op_to_slot(fctx.code, lhs.op, s, 24, false); s
+            let s = fctx.ra.alloc_temp_slot(24, 8); fctx.ra.store_op_to_slot(fctx.code, lhs.op, s, 24, false); ls_tmp = true; s
         }}
+        let mut rs_tmp = false
         let rs = match rhs.op { Operand.Slot(o, _, _, _) => o, _ => {
-            let s = fctx.ra.alloc_slot(24, 8); fctx.ra.store_op_to_slot(fctx.code, rhs.op, s, 24, false); s
+            let s = fctx.ra.alloc_temp_slot(24, 8); fctx.ra.store_op_to_slot(fctx.code, rhs.op, s, 24, false); rs_tmp = true; s
         }}
         let out_s = fctx.ra.alloc_slot(24, 8)
         fctx.spill_ssa_temps()
@@ -340,22 +342,28 @@ pub fn emit_binary_expr(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
         fctx.code.compute_addr(X1, SP, builtin.to[i64](ls))
         fctx.code.compute_addr(X2, SP, builtin.to[i64](rs))
         fctx.code.bl_sym(unit.intern_sym("keel_str_value_concat"))
+        if ls_tmp { fctx.ra.free_temp_slot(ls, 24, 8) }
+        if rs_tmp { fctx.ra.free_temp_slot(rs, 24, 8) }
         fctx.ra.invalidate_cache()
         return Ok(EvalVal { op: Operand.Slot(out_s, 24, false, false), type_id: res_tid })
     }
 
     // String equality via runtime `keel_str_value_eq(&lhs, &rhs)`
     if (op == CBPIR_OP_EQ || op == CBPIR_OP_NE) && lhs_l.is_text {
+        let mut ls_tmp = false
         let ls = match lhs.op { Operand.Slot(o, _, _, _) => o, _ => {
-            let s = fctx.ra.alloc_slot(24, 8); fctx.ra.store_op_to_slot(fctx.code, lhs.op, s, 24, false); s
+            let s = fctx.ra.alloc_temp_slot(24, 8); fctx.ra.store_op_to_slot(fctx.code, lhs.op, s, 24, false); ls_tmp = true; s
         }}
+        let mut rs_tmp = false
         let rs = match rhs.op { Operand.Slot(o, _, _, _) => o, _ => {
-            let s = fctx.ra.alloc_slot(24, 8); fctx.ra.store_op_to_slot(fctx.code, rhs.op, s, 24, false); s
+            let s = fctx.ra.alloc_temp_slot(24, 8); fctx.ra.store_op_to_slot(fctx.code, rhs.op, s, 24, false); rs_tmp = true; s
         }}
         fctx.spill_ssa_temps()
         fctx.code.compute_addr(X0, SP, builtin.to[i64](ls))
         fctx.code.compute_addr(X1, SP, builtin.to[i64](rs))
         fctx.code.bl_sym(unit.intern_sym("keel_str_value_eq"))
+        if ls_tmp { fctx.ra.free_temp_slot(ls, 24, 8) }
+        if rs_tmp { fctx.ra.free_temp_slot(rs, 24, 8) }
         fctx.code.and_imm1(X0, X0)
         if op == CBPIR_OP_NE { fctx.code.eor_imm1(X0, X0) }
         let res_op = fctx.ra.finish_gp_result(fctx.code, X0, 1, false)
@@ -369,19 +377,23 @@ pub fn emit_binary_expr(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
             if lhs_l.size != 4 && lhs_l.size != 8 {
                 return Err(DirectError.Fallback("unsupported fp remainder width"))
             }
+            let mut ls_tmp = false
             let ls = match lhs.op {
                 Operand.Slot(o, _, _, _) => o,
                 _ => {
-                    let s = fctx.ra.alloc_slot(lhs_l.size, lhs_l.size)
+                    let s = fctx.ra.alloc_temp_slot(lhs_l.size, lhs_l.size)
                     fctx.ra.store_op_to_slot(fctx.code, lhs.op, s, lhs_l.size, true)
+                    ls_tmp = true
                     s
                 },
             }
+            let mut rs_tmp = false
             let rs = match rhs.op {
                 Operand.Slot(o, _, _, _) => o,
                 _ => {
-                    let s = fctx.ra.alloc_slot(lhs_l.size, lhs_l.size)
+                    let s = fctx.ra.alloc_temp_slot(lhs_l.size, lhs_l.size)
                     fctx.ra.store_op_to_slot(fctx.code, rhs.op, s, lhs_l.size, true)
+                    rs_tmp = true
                     s
                 },
             }
@@ -390,6 +402,8 @@ pub fn emit_binary_expr(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
             fctx.spill_ssa_temps()
             fctx.code.ldr_fp_uoff(V0, SP, builtin.to[i64](ls), is64)
             fctx.code.ldr_fp_uoff(V1, SP, builtin.to[i64](rs), is64)
+            if ls_tmp { fctx.ra.free_temp_slot(ls, lhs_l.size, lhs_l.size) }
+            if rs_tmp { fctx.ra.free_temp_slot(rs, lhs_l.size, lhs_l.size) }
             // `arm64_obj` prepends `_` once for Mach-O extern symbols; Linux ELF64 keeps `fmod`/`fmodf`.
             let sym = if is64 { "fmod" } else { "fmodf" }
             fctx.code.bl_sym(unit.intern_sym(sym))

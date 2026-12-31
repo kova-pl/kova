@@ -55,7 +55,10 @@ const FS_USES_CHKSTK: i64 = 11
 const FS_ENTRY_CFA_OFF: i64 = 12
 const FS_OUTGOING_BYTES: i64 = 13
 const FS_PROMOTED_GPRS: i64 = 14
-const FS_LEN: i64 = 15
+const FS_SLOTS_REUSED: i64 = 15
+const FS_BYTES_REUSED: i64 = 16
+const FS_LEN: i64 = 17
+const X64_MAX_FREE_SLOTS: i64 = 192 // 64 triples [off, size, align]
 
 pub fn x64_frame_shadow_bytes(abi: DirectAbi) -> i64 {
     return match abi {
@@ -128,6 +131,7 @@ pub struct X64FramePlan {
     pub state: DomainVec[i64],
     pub unwind_ops: DomainVec[ObjUnwindOp],
     pub frame_events: DomainVec[ObjFrameEvent],
+    pub free_slots: DomainVec[i64], // stride 3: [off, size, align]
 }
 
 impl X64FramePlan {
@@ -143,6 +147,10 @@ impl X64FramePlan {
             ops.drop(); state.drop()
             return Err(DirectError.Encode("oom x64_frame frame_events"))
         }
+        let free_slots = DomainVec[i64].try_with_capacity(24) catch {
+            evs.drop(); ops.drop(); state.drop()
+            return Err(DirectError.Encode("oom x64_frame free_slots"))
+        }
         for _ in 0..FS_LEN { state.push(0) }
         // RBP (bit 5) is always anchored as the frame pointer.
         state.index_set(FS_SAVED_GPR_MASK, 0x0020)
@@ -154,6 +162,7 @@ impl X64FramePlan {
             state: state,
             unwind_ops: ops,
             frame_events: evs,
+            free_slots: free_slots,
         }
         // Reserve a dedicated 16-byte scratch slot for parallel-copy PHI cycle breaking.
         let scratch = plan.alloc_slot(16, 16)
@@ -170,6 +179,7 @@ impl X64FramePlan {
         self.state.drop()
         self.unwind_ops.drop()
         self.frame_events.drop()
+        self.free_slots.drop()
     }
 
     pub fn locals_bytes(self) -> i64 { return self.state.index_get(FS_LOCALS_BYTES) }
@@ -221,6 +231,69 @@ impl X64FramePlan {
         self.set_state(FS_LOCALS_BYTES, end)
         return -end
     }
+
+    // Allocate a non-escaping temporary spill slot, reusing a best-fit dead slot from `free_slots`
+    // when available so sequential non-overlapping temporaries do not bloat the stack frame.
+    pub fn alloc_temp_slot(self, size: i64, align: i64) -> i64 {
+        let eff_size = if size <= 0 { 8 } else { size }
+        let mut eff_align = if align <= 0 { 1 } else { align }
+        if eff_align > 16 { eff_align = 16 }
+        let mut fs = self.free_slots
+        let n = fs.len()
+        let mut best_idx: i64 = -1
+        let mut best_size: i64 = 0
+        let mut i: i64 = 0
+        while i + 2 < n {
+            let foff = fs.index_get(i)
+            let fsz = fs.index_get(i + 1)
+            if fsz >= eff_size && ((-foff) % eff_align) == 0 {
+                if best_idx < 0 || fsz < best_size {
+                    best_idx = i
+                    best_size = fsz
+                    if fsz == eff_size { break }
+                }
+            }
+            i += 3
+        }
+        if best_idx >= 0 {
+            let chosen_off = fs.index_get(best_idx)
+            let last = fs.len() - 3
+            if best_idx < last {
+                fs.index_set(best_idx, fs.index_get(last))
+                fs.index_set(best_idx + 1, fs.index_get(last + 1))
+                fs.index_set(best_idx + 2, fs.index_get(last + 2))
+            }
+            let _ = fs.pop()
+            let _ = fs.pop()
+            let _ = fs.pop()
+            self.set_state(FS_SLOTS_REUSED, self.state.index_get(FS_SLOTS_REUSED) + 1)
+            self.set_state(FS_BYTES_REUSED, self.state.index_get(FS_BYTES_REUSED) + eff_size)
+            return chosen_off
+        }
+        return self.alloc_slot(eff_size, eff_align)
+    }
+
+    // Return a dead non-escaping temporary spill slot (negative RBP-relative offset) for reuse.
+    pub fn free_temp_slot(self, off: i64, size: i64, align: i64) {
+        if off >= 0 { return }
+        let eff_size = if size <= 0 { 8 } else { size }
+        let mut eff_align = if align <= 0 { 1 } else { align }
+        if eff_align > 16 { eff_align = 16 }
+        let mut fs = self.free_slots
+        if fs.len() >= X64_MAX_FREE_SLOTS { return }
+        let mut i: i64 = 0
+        while i + 2 < fs.len() {
+            if fs.index_get(i) == off { return }
+            i += 3
+        }
+        fs.push(off)
+        fs.push(eff_size)
+        fs.push(eff_align)
+    }
+
+    pub fn slots_reused(self) -> i64 { return self.state.index_get(FS_SLOTS_REUSED) }
+    pub fn bytes_reused(self) -> i64 { return self.state.index_get(FS_BYTES_REUSED) }
+    pub fn free_slot_count(self) -> i64 { return self.free_slots.len() / 3 }
 
     // Request saving a callee-saved GPR if it belongs to this ABI's non-volatile set.
     pub fn mark_gpr_used(self, reg: X64Reg) {

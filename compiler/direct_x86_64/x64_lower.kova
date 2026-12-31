@@ -80,6 +80,8 @@ pub fn direct_x86_64_lower_shard(blob_addr: i64, blob_len: i64, opts: DirectLowe
 }
 
 // Lower a CBPIR shard onto Linux x86_64 SysV AMD64 via the unified W2-A pipeline.
+// `SPAN_SCOPE` entries already carry resolved 1-based source line numbers, so no
+// redundant re-lexing pass is needed after lowering.
 fn linux_x64_lower_unit(cur: CbpirCursor, unit: ObjUnit, opts: DirectLowerOptions,
                         defines_vtables: bool) -> Result[void, DirectError] {
     return x64_lower_unit_with_abi(cur, unit, opts, defines_vtables, DirectAbi.SysVAmd64, "linux_x64")
@@ -97,12 +99,21 @@ pub fn win64_x64_lower_unit(cur: CbpirCursor, unit: ObjUnit, opts: DirectLowerOp
 fn x64_lower_unit_with_abi(cur: CbpirCursor, unit: ObjUnit, opts: DirectLowerOptions,
                            defines_vtables: bool, abi: DirectAbi,
                            tag: String) -> Result[void, DirectError] {
-    // Populate debug source file table on SysV ELF64 so `x64_obj.kova` emits DWARF5
-    // (`.debug_info`, `.debug_abbrev`, `.debug_line`) alongside `.eh_frame`, carrying
-    // promoted GPR `ObjDebugLoc.DwarfReg(...)` entries. Windows uses COFF SEH instead.
+    // Populate debug source file table from CBPIR FILETAB (section 14) on SysV ELF64 so
+    // `x64_obj.kova` emits DWARF5 (`.debug_info`, `.debug_abbrev`, `.debug_line`) alongside
+    // `.eh_frame`, carrying promoted GPR `ObjDebugLoc.DwarfReg(...)` entries and resolved
+    // source lines. Windows uses COFF SEH instead.
     if abi == DirectAbi.SysVAmd64 {
-        let src_name = if opts.source_name != "" { opts.source_name } else { "module.kova" }
-        unit.debug_files.push(src_name)
+        let dir = 64 + 13 * 24
+        let base = builtin.bitcast[i64](cur.read_u64(dir + 8))
+        let count = builtin.bitcast[i64](cur.read_u64(dir + 16))
+        for i in 0..count {
+            unit.debug_files.push(cur.sym_str(cur.read_u32(base + i * 8))?)
+        }
+        if count == 0 {
+            let src_name = if opts.source_name != "" { opts.source_name } else { "module.kova" }
+            unit.debug_files.push(src_name)
+        }
     }
 
     let single_entry = opts.emit_entry && !opts.export_only && opts.shard_fns.is_none()
