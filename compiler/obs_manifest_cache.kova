@@ -37,6 +37,7 @@ fn obsd_same_generation(a: TargetGeneration, b: TargetGeneration) -> bool {
 // Fixed POD entries outlive both the enumerator and timed-out callers. No
 // pointers to request strings, identity tokens or credentials enter the cache.
 struct ObsdManifest {
+    readers: u32, retired: bool,
     key: TargetGeneration, name: [256]u8, length: i64, data: [256]u8,
     request: u64, deadline: u64, expires: u64, serial: u32, pending: bool, valid: bool, timed_out: bool,
 }
@@ -65,6 +66,8 @@ fn obsd_lookup_worker(context: i64, token: SessionToken, cancel: bool) {
     item.expires = obsd_now() + (if item.valid { 1000000000 } else { 100000000 })
     item.pending = false
     cache.monitor.lock()
+    // Joins and timeouts can change the reader count during UDS I/O.
+    item.readers = unsafe { ptr_load[ObsdManifest](cache.entries, index) }.readers
     unsafe { ptr_store[ObsdManifest](cache.entries, index, item) }
     cache.monitor.wake(); cache.monitor.unlock()
 }
@@ -96,23 +99,37 @@ impl ObsdDiscovery {
         obsd_lane_join(self.lane, -1)
         self.enumerator.destroy(); self.cache.monitor.destroy(); __free_state(self.context); __free_state(self.cache.entries)
     }
-    // One active fetch per socket. A refresh atomically replaces all identity
-    // fields, so old generation tickets cannot observe a replacement.
+    // Catalog fanout starts work speculatively. Only real tickets pin a
+    // completed snapshot, and finish consumes the pin even on timeout.
+    fn prefetch(self, name: String, key: TargetGeneration, id: u64, deadline: u64) {
+        let _ = self.begin(name, key, id, deadline, false, false)
+    }
     fn start(self, name: String, key: TargetGeneration, id: u64, deadline: u64, refresh: bool) -> Option[SessionToken] {
+        return self.begin(name, key, id, deadline, refresh, true)
+    }
+    fn begin(self, name: String, key: TargetGeneration, id: u64, deadline: u64, refresh: bool, pin: bool) -> Option[SessionToken] {
         let cache = self.cache
         cache.monitor.lock(); defer cache.monitor.unlock()
         let mut selected = -1
         let mut oldest: u64 = 18446744073709551615
         for i in 0..128 {
-            let item = unsafe { ptr_load[ObsdManifest](cache.entries, i) }
-            if item.length != 0 && obsd_same_socket(item.key, key) {
+            let mut item = unsafe { ptr_load[ObsdManifest](cache.entries, i) }
+            if !item.retired && item.length != 0 && obsd_same_socket(item.key, key) {
                 if item.pending || (!refresh && item.expires > obsd_now()) {
+                    if pin {
+                        item.readers += 1
+                        unsafe { ptr_store[ObsdManifest](cache.entries, i, item) }
+                    }
                     return Some(SessionToken { slot: builtin.lossy_to[u32](i), generation: item.serial })
                 }
-                selected = i
-                break
+                if item.readers == 0 { selected = i; break }
+                // Keep this serial immutable for outstanding readers. A
+                // refresh publishes a new serial in a different slot.
+                item.retired = true
+                item.expires = 0
+                unsafe { ptr_store[ObsdManifest](cache.entries, i, item) }
             }
-            if !item.pending && item.expires < oldest { selected = i; oldest = item.expires }
+            if !item.pending && item.readers == 0 && item.expires < oldest { selected = i; oldest = item.expires }
         }
         if selected < 0 || obsd_now() >= deadline { return None }
         let mut item = unsafe { ptr_load[ObsdManifest](cache.entries, selected) }
@@ -122,6 +139,8 @@ impl ObsdDiscovery {
         item.key = key
         item.request = id
         item.deadline = deadline
+        item.retired = false
+        item.readers = if pin { 1 } else { 0 }
         item.pending = true
         item.valid = false
         item.timed_out = false
@@ -129,6 +148,7 @@ impl ObsdDiscovery {
         unsafe { ptr_store[ObsdManifest](cache.entries, selected, item) }
         if !obsd_submit(self.lane, token) {
             item.pending = false
+            item.readers = 0
             item.expires = 0
             unsafe { ptr_store[ObsdManifest](cache.entries, selected, item) }
             return None
@@ -140,7 +160,7 @@ impl ObsdDiscovery {
         self.cache.monitor.lock(); defer self.cache.monitor.unlock()
         for i in 0..128 {
             let item = unsafe { ptr_load[ObsdManifest](self.cache.entries, i) }
-            if item.length == 0 || !obsd_same_socket(item.key, key) { continue }
+            if item.retired || item.length == 0 || !obsd_same_socket(item.key, key) { continue }
             if item.timed_out || (item.pending && obsd_now() >= deadline) { return "timeout" }
             return "unavailable"
         }
@@ -150,10 +170,14 @@ impl ObsdDiscovery {
         let cache = self.cache
         cache.monitor.lock(); defer cache.monitor.unlock()
         while true {
-            let item = unsafe { ptr_load[ObsdManifest](cache.entries, builtin.to[i64](ticket.slot)) }
-            if item.serial != ticket.generation { return None }
-            if !item.pending { return if item.valid { Some(item) } else { None } }
-            if obsd_now() >= deadline { return None }
+            let index = builtin.to[i64](ticket.slot)
+            let mut item = unsafe { ptr_load[ObsdManifest](cache.entries, index) }
+            if item.serial != ticket.generation || item.readers == 0 { return None }
+            if !item.pending || obsd_now() >= deadline {
+                item.readers -= 1
+                unsafe { ptr_store[ObsdManifest](cache.entries, index, item) }
+                return if !item.pending && item.valid { Some(item) } else { None }
+            }
             cache.monitor.wait(deadline)
         }
         return None

@@ -362,6 +362,20 @@ class ConcurrentDaemon(wire.ObsdMtlsTests):
         lease = self.open_probe(self.port, target, "retry")
         self.close_probe(self.port, target, lease)
 
+    def test_s5_concurrent_refresh(self):
+        with Targets(self.uds, 1) as targets, ThreadPoolExecutor(8) as pool:
+            self.port = self.start_daemon(self.work / "refresh")
+            name = targets.names[0]
+            body = AUTH + struct.pack("<QII", 1, 0, 1)
+            # Small PollRing requests bypass mutation serialization and
+            # refresh the same socket while other callers consume tickets.
+            frames = [routed(name, 7 if i % 3 else 1, i, body if i % 3 else b"")
+                      for i in range(96)]
+            for frame, reply in zip(frames, pool.map(self.exchange, frames)):
+                self.assertEqual((reply.status, reply.request_id), (wire.OK, frame.request_id))
+            self.assertEqual(targets.calls.count((name, 7)), 64)
+            self.assertGreater(targets.calls.count((name, 1)), 1)
+
     def test_s5_generation(self):
         target = self.start_target(self.work, "w00.sock", 17)
         audit = self.work / "generation"
