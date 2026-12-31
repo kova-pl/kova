@@ -235,16 +235,21 @@ def _sample_windows_tree_rss_mib(root_pid: int) -> tuple[float, bool]:
 
     children: dict[int, list[int]] = {}
     snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
-    if snapshot and snapshot != INVALID_HANDLE_VALUE:
-        try:
-            entry = PROCESSENTRY32W()
-            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
-            ok = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
-            while ok:
-                children.setdefault(int(entry.th32ParentProcessID), []).append(int(entry.th32ProcessID))
-                ok = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
-        finally:
-            kernel32.CloseHandle(snapshot)
+    if not snapshot or snapshot == INVALID_HANDLE_VALUE:
+        return 0.0, False
+    snapshot_populated = False
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        ok = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
+        while ok:
+            snapshot_populated = True
+            children.setdefault(int(entry.th32ParentProcessID), []).append(int(entry.th32ProcessID))
+            ok = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(snapshot)
+    if not snapshot_populated:
+        return 0.0, False
 
     tree_pids: list[int] = []
     stack = [root_pid]
@@ -258,6 +263,8 @@ def _sample_windows_tree_rss_mib(root_pid: int) -> tuple[float, bool]:
         stack.extend(children.get(current, ()))
 
     total_bytes = 0
+    measured_count = 0
+    root_measured = False
     for pid in tree_pids:
         handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, False, pid)
         if not handle:
@@ -268,9 +275,16 @@ def _sample_windows_tree_rss_mib(root_pid: int) -> tuple[float, bool]:
             counters = PROCESS_MEMORY_COUNTERS()
             counters.cb = ctypes.sizeof(PROCESS_MEMORY_COUNTERS)
             if get_mem_info(handle, ctypes.byref(counters), counters.cb):
-                total_bytes += int(max(counters.WorkingSetSize, counters.PeakWorkingSetSize))
+                # Sum simultaneous current WorkingSetSize per live process; never sum
+                # historical PeakWorkingSetSize across processes (double-counts non-simultaneous peaks).
+                total_bytes += int(counters.WorkingSetSize)
+                measured_count += 1
+                if pid == root_pid:
+                    root_measured = True
         finally:
             kernel32.CloseHandle(handle)
+    if measured_count == 0 or (not root_measured and total_bytes <= 0):
+        return 0.0, False
     return total_bytes / (1024.0 * 1024.0), True
 
 

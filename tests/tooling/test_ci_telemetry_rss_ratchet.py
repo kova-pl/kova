@@ -196,6 +196,118 @@ class TelemetryRatchetTests(unittest.TestCase):
             self.assertFalse(available)
             self.assertEqual(rss, 0.0)
 
+    def test_windows_backend_snapshot_failure_and_working_set_only(self):
+        import ctypes
+        import types
+
+        mod = _load_ratchet_module()
+
+        def _make_fake_kernel32(*, snapshot_handle, proc_entries, mem_by_pid):
+            class _Fn:
+                def __init__(self, impl):
+                    self._impl = impl
+                    self.restype = None
+                    self.argtypes = None
+
+                def __call__(self, *args):
+                    return self._impl(*args)
+
+            idx = {"i": 0}
+            closed = []
+
+            def _snapshot(flags, pid):
+                return snapshot_handle
+
+            def _first(snap, entry_ptr):
+                if not proc_entries:
+                    return 0
+                idx["i"] = 1
+                pid, ppid = proc_entries[0]
+                entry = entry_ptr._obj
+                entry.th32ProcessID = pid
+                entry.th32ParentProcessID = ppid
+                return 1
+
+            def _next(snap, entry_ptr):
+                if idx["i"] >= len(proc_entries):
+                    return 0
+                pid, ppid = proc_entries[idx["i"]]
+                idx["i"] += 1
+                entry = entry_ptr._obj
+                entry.th32ProcessID = pid
+                entry.th32ParentProcessID = ppid
+                return 1
+
+            def _open(access, inherit, pid):
+                return pid if pid in mem_by_pid else 0
+
+            def _mem(handle, counters_ptr, size):
+                if handle not in mem_by_pid:
+                    return 0
+                ws, peak_ws = mem_by_pid[handle]
+                c = counters_ptr._obj
+                c.WorkingSetSize = ws
+                c.PeakWorkingSetSize = peak_ws
+                return 1
+
+            def _close(handle):
+                closed.append(handle)
+                return 1
+
+            return types.SimpleNamespace(
+                CreateToolhelp32Snapshot=_Fn(_snapshot),
+                Process32FirstW=_Fn(_first),
+                Process32NextW=_Fn(_next),
+                OpenProcess=_Fn(_open),
+                K32GetProcessMemoryInfo=_Fn(_mem),
+                CloseHandle=_Fn(_close),
+            ), closed
+
+        # 1. Snapshot failure -> unavailable (must NOT return available=True with 0.0).
+        bad_snap, _ = _make_fake_kernel32(
+            snapshot_handle=ctypes.c_void_p(-1).value,
+            proc_entries=[(100, 1)],
+            mem_by_pid={100: (10 * 1024 * 1024, 90 * 1024 * 1024)},
+        )
+        with (
+            mock.patch.object(mod.sys, "platform", "win32"),
+            mock.patch.object(mod.ctypes, "WinDLL", return_value=bad_snap, create=True),
+        ):
+            self.assertEqual(mod._sample_windows_tree_rss_mib(100), (0.0, False))
+
+        # 2. All OpenProcess calls failing -> unavailable.
+        unreadable, _ = _make_fake_kernel32(
+            snapshot_handle=42,
+            proc_entries=[(100, 1)],
+            mem_by_pid={},
+        )
+        with (
+            mock.patch.object(mod.sys, "platform", "win32"),
+            mock.patch.object(mod.ctypes, "WinDLL", return_value=unreadable, create=True),
+        ):
+            self.assertEqual(mod._sample_windows_tree_rss_mib(100), (0.0, False))
+
+        # 3. Simultaneous WorkingSetSize summed; historical PeakWorkingSetSize ignored.
+        good, closed = _make_fake_kernel32(
+            snapshot_handle=99,
+            proc_entries=[(100, 1), (200, 100), (999, 1)],
+            mem_by_pid={
+                100: (10 * 1024 * 1024, 90 * 1024 * 1024),
+                200: (20 * 1024 * 1024, 80 * 1024 * 1024),
+                999: (50 * 1024 * 1024, 50 * 1024 * 1024),
+            },
+        )
+        with (
+            mock.patch.object(mod.sys, "platform", "win32"),
+            mock.patch.object(mod.ctypes, "WinDLL", return_value=good, create=True),
+        ):
+            rss, available = mod._sample_windows_tree_rss_mib(100)
+        self.assertTrue(available)
+        self.assertAlmostEqual(rss, 30.0, places=3)
+        self.assertIn(99, closed)
+        self.assertIn(100, closed)
+        self.assertIn(200, closed)
+
 
 if __name__ == "__main__":
     unittest.main()

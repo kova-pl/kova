@@ -124,6 +124,32 @@ def _sample_daemon_worker_rss_mib(status_info: dict[str, object]) -> tuple[float
     return total_mib, pids
 
 
+def validate_worker_rss_retention(
+    worker_samples_mib: Sequence[float],
+    observed_worker_pids: set[int],
+    *,
+    measured_rounds: int,
+    max_slope_mib_per_round: float = MAX_SLOPE_MIB_PER_ROUND,
+    max_median_delta_mib: float = MAX_MEDIAN_DELTA_MIB,
+    window: int = 10,
+) -> tuple[bool, dict[str, float]]:
+    """Require real worker PID/RSS telemetry before evaluating Gate B worker retention."""
+    if not observed_worker_pids:
+        raise AssertionError("Gate B worker telemetry missing: no worker PIDs observed in daemon status")
+    min_samples = max(2, window, measured_rounds // 2)
+    if len(worker_samples_mib) < min_samples:
+        raise AssertionError(
+            f"Gate B worker telemetry insufficient: got {len(worker_samples_mib)} successful RSS samples "
+            f"(required >= {min_samples} across {measured_rounds} measured rounds; pids={sorted(observed_worker_pids)})"
+        )
+    return evaluate_rss_retention(
+        worker_samples_mib,
+        max_slope_mib_per_round=max_slope_mib_per_round,
+        max_median_delta_mib=max_median_delta_mib,
+        window=window,
+    )
+
+
 class RssRetentionStatisticsTests(unittest.TestCase):
     """Pure-Python unit tests verifying Gate B statistical checks."""
 
@@ -133,6 +159,16 @@ class RssRetentionStatisticsTests(unittest.TestCase):
         self.assertTrue(ok, metrics)
         self.assertLessEqual(metrics["slope_mib_per_round"], MAX_SLOPE_MIB_PER_ROUND)
         self.assertLessEqual(metrics["median_delta_mib"], MAX_MEDIAN_DELTA_MIB)
+
+    def test_missing_worker_telemetry_fails_explicitly(self) -> None:
+        self.assertEqual(_sample_daemon_worker_rss_mib({}), (0.0, []))
+        self.assertEqual(_sample_daemon_worker_rss_mib({"workers": []}), (0.0, []))
+        with self.assertRaisesRegex(AssertionError, "no worker PIDs observed"):
+            validate_worker_rss_retention([], set(), measured_rounds=100)
+        with self.assertRaisesRegex(AssertionError, "worker telemetry insufficient"):
+            validate_worker_rss_retention([32.0] * 10, {1234}, measured_rounds=100)
+        ok, metrics = validate_worker_rss_retention([32.0] * 60, {1234}, measured_rounds=100)
+        self.assertTrue(ok, metrics)
 
     def test_linear_leak_exceeding_slope_fails(self) -> None:
         samples = [100.0 + 0.65 * i for i in range(100)]
@@ -333,7 +369,8 @@ pub fn main() -> i64 {{
 
             if r >= WARMUP_ROUNDS:
                 coord_samples_mib.append(read_process_rss_mib(daemon_pid))
-                worker_samples_mib.append(worker_rss_mib)
+                if wpids and worker_rss_mib > 0.0:
+                    worker_samples_mib.append(worker_rss_mib)
 
         self.assertGreaterEqual(
             max_dehydrate_events,
@@ -349,14 +386,17 @@ pub fn main() -> i64 {{
             f"median_delta <= {MAX_MEDIAN_DELTA_MIB} MiB)",
         )
 
-        if seen_worker_pids:
-            worker_ok, worker_metrics = evaluate_rss_retention(worker_samples_mib)
-            self.assertTrue(
-                worker_ok,
-                f"Gate B daemon worker RSS retention failed (pids={sorted(seen_worker_pids)}): "
-                f"{worker_metrics} (limits: slope <= {MAX_SLOPE_MIB_PER_ROUND} MiB/round, "
-                f"median_delta <= {MAX_MEDIAN_DELTA_MIB} MiB)",
-            )
+        worker_ok, worker_metrics = validate_worker_rss_retention(
+            worker_samples_mib,
+            seen_worker_pids,
+            measured_rounds=MEASURED_ROUNDS,
+        )
+        self.assertTrue(
+            worker_ok,
+            f"Gate B daemon worker RSS retention failed (pids={sorted(seen_worker_pids)}): "
+            f"{worker_metrics} (limits: slope <= {MAX_SLOPE_MIB_PER_ROUND} MiB/round, "
+            f"median_delta <= {MAX_MEDIAN_DELTA_MIB} MiB)",
+        )
 
 
 if __name__ == "__main__":
