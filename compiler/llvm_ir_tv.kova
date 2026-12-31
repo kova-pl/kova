@@ -482,7 +482,306 @@ fn tv_parse_train_const_global(line: String) -> Option[String] {
     return Some(name)
 }
 
+fn tv_strip_hot_cold_prefix(rest: String) -> (String, bool) {
+    if starts_with(rest, "hot ") { return (byte_slice(rest, 4, byte_len(rest)), true) }
+    if starts_with(rest, "cold ") { return (byte_slice(rest, 5, byte_len(rest)), true) }
+    return (rest, false)
+}
+
+fn tv_strip_prof_md(line: String) -> (String, bool) {
+    let marker = ", !prof !"
+    let n = byte_len(line)
+    let mut pos: i64 = -1
+    let mut cur: i64 = 0
+    while let Some(found) = find_byte_offset(line, marker, cur) {
+        pos = found
+        cur = found + 1
+    }
+    if pos < 0 { return (line, false) }
+    let id = byte_slice(line, pos + byte_len(marker), n)
+    if !tv_is_u32_decimal(id) { return (line, false) }
+    return (byte_slice(line, 0, pos), true)
+}
+
+fn tv_strip_define_prof(line: String) -> (String, bool) {
+    if !starts_with(line, "define ") || !ends_with(line, " {") { return (line, false) }
+    let marker = " !prof !"
+    let pos = find_byte_offset(line, marker, 0) ?? { return (line, false) }
+    let id = byte_slice(line, pos + byte_len(marker), byte_len(line) - 2)
+    if !tv_is_u32_decimal(id) { return (line, false) }
+    return (byte_slice(line, 0, pos) + " {", true)
+}
+
+fn tv_is_approved_v2_md_node(line: String) -> bool {
+    if !starts_with(line, "!") || !ends_with(line, "}") { return false }
+    let sep = " = !{"
+    let eq = find_byte_offset(line, sep, 1) ?? { return false }
+    if !tv_is_u32_decimal(byte_slice(line, 1, eq)) { return false }
+    let body = byte_slice(line, eq + byte_len(sep), byte_len(line) - 1)
+    if starts_with(body, "i32 1, !\"keel.abi.fingerprint\", ") { return true }
+    if starts_with(body, "i32 1, !\"ProfileSummary\", !") { return true }
+    if starts_with(body, "!\"ProfileFormat\", ") { return true }
+    if starts_with(body, "!\"TotalCount\", i64 ") { return true }
+    if starts_with(body, "!\"MaxCount\", i64 ") { return true }
+    if starts_with(body, "!\"MaxInternalCount\", i64 ") { return true }
+    if starts_with(body, "!\"MaxFunctionCount\", i64 ") { return true }
+    if starts_with(body, "!\"NumCounts\", i64 ") { return true }
+    if starts_with(body, "!\"NumFunctions\", i64 ") { return true }
+    if starts_with(body, "!\"IsPartialProfile\", i64 ") { return true }
+    if starts_with(body, "!\"PartialProfileRatio\", double ") { return true }
+    if starts_with(body, "!\"DetailedSummary\", !") { return true }
+    if starts_with(body, "!\"function_entry_count\", i64 ") { return true }
+    if starts_with(body, "!\"branch_weights\", i32 ") { return true }
+    if starts_with(body, "!\"VP\", i32 ") { return true }
+    if starts_with(body, "i32 ") && contains(body, ", i64 ") { return true }
+    if starts_with(body, "!") { return true }
+    return false
+}
+
+fn tv_validate_pgo_annotations_v2(reference: String, profiled: String) -> Result[i64, String] {
+    let ref_lines = domain_split(reference, "\n")
+    defer ref_lines.drop()
+    let prof_lines = domain_split(profiled, "\n")
+    defer prof_lines.drop()
+    let mut ref_len = ref_lines.len()
+    if ref_len > 0 && ref_lines.index_get(ref_len - 1) == "" { ref_len -= 1 }
+    let mut prof_len = prof_lines.len()
+    if prof_len > 0 && prof_lines.index_get(prof_len - 1) == "" { prof_len -= 1 }
+    let mut bindings: i64 = 0
+    let mut ri: i64 = 0
+    let mut pi: i64 = 0
+    while ri < ref_len {
+        let r = ref_lines.index_get(ri)
+        if starts_with(r, "!llvm.module.flags = ") {
+            if pi >= prof_len || !starts_with(prof_lines.index_get(pi), "!llvm.module.flags = !{") {
+                return Err("TV: unapproved LLVM difference in PGO annotation replay")
+            }
+            ri += 1
+            pi += 1
+            break
+        }
+        if pi >= prof_len { return Err("TV: PGO annotation replay line count mismatch") }
+        let p = prof_lines.index_get(pi)
+        ri += 1
+        pi += 1
+        if r == p { continue }
+        if starts_with(r, "; Function Attrs: ") && starts_with(p, "; Function Attrs: ") {
+            let (stripped, changed) = tv_strip_hot_cold_prefix(byte_slice(p, 18, byte_len(p)))
+            if changed && stripped == byte_slice(r, 18, byte_len(r)) {
+                bindings += 1
+                continue
+            }
+        }
+        if starts_with(r, "define ") && starts_with(p, "define ") {
+            let (stripped, changed) = tv_strip_define_prof(p)
+            if changed && stripped == r {
+                bindings += 1
+                continue
+            }
+        }
+        if starts_with(r, "attributes #") && starts_with(p, "attributes #") {
+            let br_r = find_byte_offset(r, " = { ", 0) ?? { -1 }
+            let br_p = find_byte_offset(p, " = { ", 0) ?? { -1 }
+            if br_r > 0 && br_r == br_p && byte_slice(r, 0, br_r) == byte_slice(p, 0, br_p) {
+                let (stripped, changed) = tv_strip_hot_cold_prefix(byte_slice(p, br_p + 5, byte_len(p)))
+                if changed && stripped == byte_slice(r, br_r + 5, byte_len(r)) {
+                    continue
+                }
+            }
+        }
+        let (r_base, r_had) = tv_strip_prof_md(r)
+        let (p_base, p_had) = tv_strip_prof_md(p)
+        if p_had && r_base == p_base {
+            if !r_had { bindings += 1 }
+            continue
+        }
+        return Err("TV: unapproved LLVM difference in PGO annotation replay")
+    }
+    while ri < ref_len {
+        let r = ref_lines.index_get(ri)
+        ri += 1
+        if r != "" && !tv_is_approved_v2_md_node(r) {
+            return Err("TV: unapproved trailing LLVM item in PGO annotation reference")
+        }
+    }
+    while pi < prof_len {
+        let p = prof_lines.index_get(pi)
+        pi += 1
+        if p == "" { continue }
+        if !tv_is_approved_v2_md_node(p) {
+            return Err("TV: unapproved trailing LLVM item in PGO annotation replay")
+        }
+    }
+    return Ok(bindings)
+}
+
+fn tv_is_ascii_digit(b: i64) -> bool { return b >= 48 && b <= 57 }
+
+fn tv_is_ident_cont(b: i64) -> bool {
+    return (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 46 || b == 95
+}
+
+fn tv_v2_strip_nosync(line: String) -> String {
+    let idx = find_byte_offset(line, "nosync ", 0) ?? { return line }
+    return byte_slice(line, 0, idx) + byte_slice(line, idx + 7, byte_len(line))
+}
+
+fn tv_v2_ssa_match(ref_line: String, prof_line: String, ssa_map: DomainMap[String, String], commit: bool) -> bool {
+    let rn = byte_len(ref_line)
+    let pn = byte_len(prof_line)
+    let pending_k = DomainVec[String].new()
+    defer pending_k.drop()
+    let pending_v = DomainVec[String].new()
+    defer pending_v.drop()
+    let mut ri: i64 = 0
+    let mut pi: i64 = 0
+    while ri < rn && pi < pn {
+        let rb = byte_at(ref_line, ri)
+        let pb = byte_at(prof_line, pi)
+        if rb == 37 && pb == 37 && ri + 1 < rn && pi + 1 < pn &&
+           tv_is_ascii_digit(byte_at(ref_line, ri + 1)) && tv_is_ascii_digit(byte_at(prof_line, pi + 1)) {
+            let mut re = ri + 1
+            while re < rn && tv_is_ascii_digit(byte_at(ref_line, re)) { re += 1 }
+            let mut pe = pi + 1
+            while pe < pn && tv_is_ascii_digit(byte_at(prof_line, pe)) { pe += 1 }
+            if (re >= rn || !tv_is_ident_cont(byte_at(ref_line, re))) &&
+               (pe >= pn || !tv_is_ident_cont(byte_at(prof_line, pe))) {
+                let r_tok = byte_slice(ref_line, ri, re)
+                let p_tok = byte_slice(prof_line, pi, pe)
+                if let Some(mapped) = ssa_map.get(r_tok) {
+                    if mapped != p_tok { return false }
+                } else {
+                    let mut found = false
+                    for j in 0..pending_k.len() {
+                        if pending_k.index_get(j) == r_tok {
+                            if pending_v.index_get(j) != p_tok { return false }
+                            found = true
+                            break
+                        }
+                    }
+                    if !found {
+                        pending_k.push(r_tok)
+                        pending_v.push(p_tok)
+                    }
+                }
+                ri = re
+                pi = pe
+                continue
+            }
+        }
+        if rb != pb { return false }
+        ri += 1
+        pi += 1
+    }
+    if ri != rn || pi != pn { return false }
+    if commit {
+        for j in 0..pending_k.len() {
+            let _ = ssa_map.insert(pending_k.index_get(j), pending_v.index_get(j))
+        }
+    }
+    return true
+}
+
+fn tv_v2_is_training_probe_line(line: String) -> i64 {
+    // Returns: 0 = not a probe line, 1 = setup/part of probe (0 count), 2 = const-slot atomic store (+1), 3 = branch select (+1 extra slot)
+    if starts_with(line, "  %kpgo.base = ") { return 1 }
+    if contains(line, " = alloca i64, align 8") { return 1 }
+    if starts_with(line, "  store i64 0, ptr %") && ends_with(line, ", align 8") { return 1 }
+    if contains(line, " = select i1 %") && contains(line, ", i64 ") { return 3 }
+    if contains(line, " = getelementptr i64, ptr %kpgo.base, i64 ") { return 1 }
+    if contains(line, " = icmp eq ptr %kpgo.base, null") { return 1 }
+    if contains(line, " = select i1 %") && contains(line, ", ptr %") { return 1 }
+    if contains(line, " = load atomic i64, ptr %") && ends_with(line, " monotonic, align 8") { return 1 }
+    if contains(line, " = add i64 %") && ends_with(line, ", 1") { return 1 }
+    if starts_with(line, "  store atomic i64 %") && ends_with(line, " release, align 8") { return 2 }
+    if contains(line, "call void @kova_kpgo_") || contains(line, "call void @keel_perf_counters_reset()") { return 2 }
+    return 0
+}
+
+fn tv_validate_pgo_training_v2(reference: String, profiled: String) -> Result[i64, String] {
+    let ref_lines = domain_split(reference, "\n")
+    defer ref_lines.drop()
+    let prof_lines = domain_split(profiled, "\n")
+    defer prof_lines.drop()
+    let mut ref_len = ref_lines.len()
+    if ref_len > 0 && ref_lines.index_get(ref_len - 1) == "" { ref_len -= 1 }
+    let mut prof_len = prof_lines.len()
+    if prof_len > 0 && prof_lines.index_get(prof_len - 1) == "" { prof_len -= 1 }
+    let ssa_map = DomainMap[String, String].new()
+    defer ssa_map.drop()
+    let mut ri: i64 = 0
+    let mut pi: i64 = 0
+    let mut probes: i64 = 0
+    let mut in_fn = false
+    while ri < ref_len {
+        let r = ref_lines.index_get(ri)
+        if starts_with(r, "define ") {
+            ssa_map.clear()
+            in_fn = true
+        }
+        while pi < prof_len {
+            let p = prof_lines.index_get(pi)
+            if p == r { break }
+            if !in_fn && (starts_with(p, "@kpgo_tls = external thread_local global ") ||
+                          starts_with(p, "@.kpgo.") || starts_with(p, "@kpgo.") ||
+                          starts_with(p, "declare void @kova_kpgo_") ||
+                          p == "declare void @keel_perf_counters_reset()") {
+                pi += 1
+                continue
+            }
+            if in_fn {
+                // Only consume probe lines if current p doesn't already match r via SSA map.
+                if tv_v2_ssa_match(r, p, ssa_map, false) { break }
+                let kind = tv_v2_is_training_probe_line(p)
+                if kind > 0 {
+                    if kind == 2 || kind == 3 { probes += 1 }
+                    pi += 1
+                    continue
+                }
+            }
+            break
+        }
+        if pi >= prof_len { return Err("TV: unapproved LLVM difference in PGO training replay") }
+        let p = prof_lines.index_get(pi)
+        if p == r {
+            ri += 1
+            pi += 1
+            if r == "}" { in_fn = false }
+            continue
+        }
+        if (starts_with(r, "; Function Attrs: ") && starts_with(p, "; Function Attrs: ")) ||
+           (starts_with(r, "attributes #") && starts_with(p, "attributes #")) {
+            if tv_v2_strip_nosync(r) == p {
+                ri += 1
+                pi += 1
+                continue
+            }
+        }
+        if in_fn && tv_v2_ssa_match(r, p, ssa_map, true) {
+            ri += 1
+            pi += 1
+            if r == "}" { in_fn = false }
+            continue
+        }
+        return Err("TV: unapproved LLVM difference in PGO training replay")
+    }
+    while pi < prof_len {
+        let p = prof_lines.index_get(pi)
+        pi += 1
+        if p == "" { continue }
+        if starts_with(p, "@kpgo_tls = ") || starts_with(p, "@.kpgo.") || starts_with(p, "@kpgo.") ||
+           starts_with(p, "declare void @kova_kpgo_") || p == "declare void @keel_perf_counters_reset()" {
+            continue
+        }
+        return Err("TV: unapproved trailing LLVM item in PGO training replay")
+    }
+    return Ok(probes)
+}
+
 fn tv_validate_pgo_annotations(reference: String, profiled: String) -> Result[i64, String] {
+    if contains(profiled, "!\"ProfileSummary\"") || contains(profiled, "!\"function_entry_count\"") {
+        return tv_validate_pgo_annotations_v2(reference, profiled)
+    }
     let ref_lines = domain_split(reference, "\n")
     defer ref_lines.drop()
     let prof_lines = domain_split(profiled, "\n")
@@ -509,6 +808,9 @@ fn tv_validate_pgo_annotations(reference: String, profiled: String) -> Result[i6
 }
 
 fn tv_validate_pgo_training(reference: String, profiled: String) -> Result[i64, String] {
+    if contains(profiled, "@kpgo_tls = external thread_local global") || contains(profiled, "@kova_kpgo_") {
+        return tv_validate_pgo_training_v2(reference, profiled)
+    }
     let ref_lines = domain_split(reference, "\n")
     defer ref_lines.drop()
     let prof_lines = domain_split(profiled, "\n")

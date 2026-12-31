@@ -4909,22 +4909,24 @@ fn qbuild_render_package_ll(db: QueryDb, pid: u32, is_entry: bool, target: LilTa
         split_dwarf_name: "", export_only: cfg.export_only, package_object: !is_entry,
         coff_executable: false, bench_profile: false, tls_pic: false,
     }
+    let mut ref_opts = opts
+    let mut ref_ll = ""
     if cfg.image.is_none() || validate {
-        let mut reference = opts
-        if cfg.image.is_some() { reference.optimized = false; reference.size_level = 0 }
-        let result = lil_lower_pir_blob_to_ll(art.cbpir_bytes, reference)
+        if cfg.image.is_some() { ref_opts.optimized = false; ref_opts.size_level = 0 }
+        let result = lil_lower_pir_blob_to_ll(art.cbpir_bytes, ref_opts)
         if result.diagnostic != "" { return Err(result.diagnostic) }
+        ref_ll = result.ll
         if validate {
             if cfg.validate_pgo {
-                let checked = tv_validate_llvm(db, pid, art.cbpir_bytes, reference, result.ll)?
+                let checked = tv_validate_llvm(db, pid, art.cbpir_bytes, ref_opts, ref_ll)?
                 if checked.consumed_fact_count > 0 && !checked.passed {
                     return Err("TV: incomplete coverage in proof-consuming package " + pkg)
                 }
             }
-            let receipt = build_validate_translation(db, pid, art.cbpir_bytes, reference, result.ll)?
+            let receipt = build_validate_translation(db, pid, art.cbpir_bytes, ref_opts, ref_ll)?
             let _ = stage1_stderr("translation-receipt: " + receipt + "\n")
         }
-        if cfg.image.is_none() { return Ok(result.ll) }
+        if cfg.image.is_none() { return Ok(ref_ll) }
     }
     let typed = qbuild_profile(cfg, pkg, None, is_entry)?
     let Some(p) = typed else { return Err("kpgo: missing validation plan") }
@@ -4944,9 +4946,16 @@ fn qbuild_render_package_ll(db: QueryDb, pid: u32, is_entry: bool, target: LilTa
         let _ = lil_cgu_lower_profiled(replay, lil_bytes_addr(blob), blob.len(), opts, options,
             cfg.shared, cfg.coro_mode == "stackless", true, None, typed)?
         if actual != lil_cgu_render_ir(replay)? { return Err("TV: profiled LLVM differs from replay") }
-        let _ = stage1_stderr("kpgo-receipt: plan=" + qbuild_link_content_digest(p.bytes) +
+        let pgo_plan = qbuild_link_content_digest(p.bytes)
+        let _ = stage1_stderr("kpgo-receipt: plan=" + pgo_plan +
             " input=" + qbuild_link_content_digest(blob) + " output=" + blake3_hex(actual) +
             " mode=" + i64_text(qdb_i64(p.mode)) + "\n")
+        if cfg.verify_llvm {
+            let pgo_mode = if p.mode == 2 { PgoReplayMode.AnnotationOnly } else { PgoReplayMode.TrainingInstrumented }
+            let pgo_receipt = build_validate_pgo_translation(db, pid, art.cbpir_bytes, ref_opts,
+                ref_ll, pgo_plan, pgo_mode, actual, None)?
+            let _ = stage1_stderr("pgo-translation-receipt: " + pgo_receipt + "\n")
+        }
     }
     if need_opt { lil_cgu_optimize(cgu, cfg.opt_level, cfg.sanitizer)? }
     return lil_cgu_render_ir(cgu)
@@ -5316,6 +5325,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let cfg_early = QbuildBackendConfig {
         pgo_build_id: "",
         pgo_use: pgo_use, validate_pgo: validate_tv && profiling,
+        verify_llvm: driver_has_option(plan, "--verify-llvm"),
         wasm_layered: wasm_layered, wasm_bridge: wasm_bridge, wasm_debug: wasm_debug, freestanding_archive: archive,
         obs_mode: obs_mode, pgo_profile: pgo_profile, codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, size_opt: size_opt, strip_diagnostics: strip_diagnostics, compact_rt: compact_rt, crt_mode: crt_mode, allocator_mode: allocator_mode, libc_mode: libc_mode, rt_cache_id: rt_cache_id, rt_compact_path: rt_compact_path, sanitizer: sanitizer, sanitize_mem: sanitize_mem,
         shared: shared, self_link: self_link, export_only: export_only, release_symbols: release_symbols, max_cgus: 0,
