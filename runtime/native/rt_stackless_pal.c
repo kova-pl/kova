@@ -2172,13 +2172,13 @@ static void sl_recycle_final(sl_task_view_t* view) {
                 kova_sl_live_reg_remove(sched, view);
         }
     }
-    /* A pinned enumerator can still use the slot during cancellation. */
-    if (platform->sched_slot) {
-        sl_slot_put(sp, platform->sched_slot);
-        platform->sched_slot = NULL;
-    }
-    if (pool && sl_task_slab_free_raw(pool, view)) return;
-    keel_task_aligned_free(view);
+    /* Publish slot retirement only after the last slab write. The final
+     * sl_reclaim_slots at scheduler teardown acquires this same gate even
+     * when an attached worker pool stays alive. Never touch view after push. */
+    kova_task_slot_t* slot = platform->sched_slot;
+    platform->sched_slot = NULL;
+    if (!pool || !sl_task_slab_free_raw(pool, view)) keel_task_aligned_free(view);
+    if (slot) sl_slot_put(sp, slot);
 }
 
 void kova_sl_task_recycle(sl_task_view_t* view) {

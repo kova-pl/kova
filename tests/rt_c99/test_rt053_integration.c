@@ -1,0 +1,136 @@
+#include "rt_latency.h"
+#include "rt_sched_mail.h"
+#include "rt_sched_precise.h"
+#undef NDEBUG
+#include <assert.h>
+
+extern keel_sl_sched_t* kova_sl_attach(keel_ws_sched_t*, size_t);
+extern void* kova_sl_sched_reg_acquire(uintptr_t, void**);
+extern void kova_sl_sched_reg_release(void*);
+extern bool kova_rg_bind_current(uint64_t, uint64_t);
+extern bool kova_rg_set_limit(uint64_t, uint64_t, uint32_t, uint64_t);
+extern uint64_t kova_sl_pressure_depth(void*, uint64_t*, uint64_t*);
+
+enum { TASKS = 12 };
+static kova_resource_group_handle_t group;
+static keel_offload_pool_t* offload;
+static kova_latency_snapshot_t stats;
+static atomic_uint finished;
+
+typedef struct {
+    keel_coro_frame_hdr_t frame;
+    keel_mpmc_chan_t* channel;
+    _Atomic(void*) task;
+    uint64_t deadline;
+    int64_t message, result;
+    int32_t status;
+    unsigned step;
+} request_t;
+
+static int64_t compute(void* arg) {
+    request_t* r = arg;
+    return r->message + 1;
+}
+
+static int32_t poll_request(keel_coro_frame_hdr_t* frame, keel_task_ctx_t* ctx) {
+    request_t* r = (void*)frame;
+    switch (r->step++) {
+    case 0:
+        assert(kova_rg_bind_current(group.id, group.generation));
+        assert(keel_sl_chan_recv_arm((intptr_t)r->channel, (intptr_t)&r->message) == KEEL_SL_PENDING);
+        atomic_store(&r->task, ctx->sched_task_view);
+        return KEEL_POLL_PENDING;
+    case 1: {
+        kova_task_sched_sidecar_t* hot = kova_sched_sidecar(ctx->sched_task_view);
+        assert(hot && hot->group->id == group.id && hot->last_worker == kova_sched_active_worker()->index);
+        assert(keel_sl_last_status() == KEEL_WAIT_OK && r->message == 41);
+        r->deadline = keel_monotonic_now_ns() + 5000000;
+        return keel_sl_park_commit(ctx, KEEL_SL_PARK_TIMER, r->deadline, NULL, NULL);
+    }
+    case 2:
+        assert(keel_monotonic_now_ns() >= r->deadline);
+        assert(keel_sl_offload_run_init(ctx, offload, compute, r, NULL, &r->result, &r->status));
+        return KEEL_POLL_TAILCALL;
+    default:
+        assert(r->step == 4 && r->status == KEEL_IO_OK && r->result == 42);
+        atomic_fetch_add(&finished, 1);
+        return KEEL_POLL_READY;
+    }
+}
+
+static keel_coro_frame_hdr_t* init(keel_task_ctx_t* ctx, void* arg, void* out) {
+    request_t* r = arg;
+    keel_coro_frame_link(ctx, &r->frame, poll_request, NULL, "rt053.mixed", sizeof(*r), 0);
+    return &r->frame;
+}
+
+static uint64_t count(unsigned source, unsigned metric) {
+    uint64_t n = 0;
+    for (unsigned i = 0; i < KOVA_LATENCY_BINS; ++i) n += stats.bins[source-1][metric][i];
+    return n;
+}
+
+int main(void) {
+    request_t requests[TASKS] = {0};
+    keel_ws_sched_t* pool = keel_ws_sched_create(2, TASKS);
+    assert(pool);
+    keel_sl_sched_t* sl = kova_sl_attach(pool, TASKS);
+    kova_offload_limits_t limits = {2, TASKS, TASKS, 65536, 5000000000};
+    offload = kova_offload_pool_create_with_limits(&limits);
+    assert(sl && offload);
+    kova_resource_group_config_t cfg = {.weight = 1024, .max_parallelism = 2,
+        .cpu_rate_ns = UINT64_MAX, .deadline_rate_ns = UINT64_MAX};
+    void* raw;
+    void* pin = kova_sl_sched_reg_acquire((uintptr_t)sl, &raw);
+    assert(pin && raw);
+    assert(!kova_rg_create(raw, 0, 0, &cfg, &group));
+    assert(kova_rg_set_limit(group.id, group.generation, KOVA_RES_LIVE_TASK, TASKS));
+    for (unsigned i = 0; i < 2; ++i)
+        assert(kova_latency_configure(kova_worker_latency(pool->ready.workers + i), 0));
+    uint64_t limit = keel_monotonic_now_ns() + UINT64_C(10000000000);
+    for (unsigned i = 0; i < TASKS; ++i) {
+        requests[i].channel = keel_mpmc_chan_create(1);
+        assert(requests[i].channel && !keel_sl_sched_spawn_frame(sl, init, requests+i, NULL));
+    }
+    uint64_t held, registered;
+    while (kova_sl_pressure_depth(raw, &held, &registered) != TASKS) {
+        assert(keel_monotonic_now_ns() < limit);
+        keel_wait_spin_yield();
+    }
+    assert(!held && registered == TASKS);
+    assert(!kova_rg_set_limit(group.id, group.generation, KOVA_RES_LIVE_TASK, TASKS - 1));
+    for (unsigned i = 0; i < TASKS; ++i) {
+        assert(atomic_load(&requests[i].task));
+        assert(keel_mpmc_chan_try_send(requests[i].channel, 41));
+    }
+    assert(keel_sl_sched_wait_idle(sl, limit) && atomic_load(&finished) == TASKS);
+    assert(!kova_sl_pressure_depth(raw, &held, &registered) && !held && !registered);
+    kova_sl_sched_reg_release(pin);
+    keel_sl_sched_destroy(sl);
+    keel_offload_pool_destroy(offload);
+    for (unsigned i = 0; i < TASKS; ++i) {
+        keel_mpmc_chan_close(requests[i].channel);
+        keel_mpmc_chan_destroy(requests[i].channel);
+    }
+    uint64_t published = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        ws_worker_t* w = pool->ready.workers + i;
+        assert(!atomic_load(&w->completion_inbox.depth));
+        assert(w->completion_inbox.published == w->completion_inbox.consumed);
+        published += w->completion_inbox.published;
+        assert(kova_latency_snapshot(kova_worker_latency(w), &stats, true));
+    }
+    assert(published >= TASKS && !stats.clock_errors && !stats.dropped);
+    assert(stats.samples == 3 * TASKS);
+    for (unsigned m = 0; m < KOVA_LAT_METRICS; ++m) assert(count(KOVA_COMPLETION_CHANNEL, m) == TASKS);
+    assert(count(KOVA_COMPLETION_TIMER, KOVA_LAT_END_TO_END) == TASKS);
+    assert(count(KOVA_COMPLETION_OFFLOAD, KOVA_LAT_END_TO_END) == TASKS);
+    keel_ws_sched_destroy(pool);
+    kova_resource_group_snapshot_t snapshot;
+    assert(kova_rg_snapshot(group.id, group.generation, &snapshot));
+    assert(!snapshot.running && !snapshot.runnable && !snapshot.parked && !snapshot.frame_bytes_live);
+    assert(!snapshot.inflight_io && !snapshot.pending_reclaim);
+    assert(kova_rg_set_limit(group.id, group.generation, KOVA_RES_LIVE_TASK, 0));
+    kova_rg_release(group.id, group.generation);
+    return 0;
+}
