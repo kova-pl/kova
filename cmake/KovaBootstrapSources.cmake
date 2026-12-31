@@ -390,6 +390,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         ${_keel_seed_causal_inputs} ${_keel_seed_obs_inputs} ${_keel_seed_cold_inputs} ${_keel_seed_mem_inputs}
         ${_keel_seed_types_inputs} ${_keel_seed_cancel_inputs} ${_keel_seed_sched_inputs}
         ${_keel_seed_io_inputs} ${_keel_seed_fs_cache_inputs} ${_keel_seed_debug_os_inputs})
+    target_sources(kova-seed-boot PRIVATE bootstrap/seed_boot_vthread_stubs.c)
     target_link_libraries(kova-seed-boot PRIVATE ${_keel_static_tls_target} kova_llvm_bridge kova_rt)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_sources(kova-seed-boot PRIVATE bootstrap/seed_flight_compat.c)

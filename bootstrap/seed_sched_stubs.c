@@ -552,12 +552,7 @@ int64_t keel_vthread_scope_join(int64_t handle) {
 
 void keel_vthread_scope_destroy(int64_t handle) { keel_vscope_destroy((keel_vscope_t*)(intptr_t)handle); }
 
-
 /* The seed never drives thread-per-core shards or their local reactors. */
-int64_t keel_vthread_local_create(int64_t max_tasks) { (void)max_tasks; abort(); }
-void keel_vthread_scope_cancel(int64_t scope) { (void)scope; abort(); }
-bool keel_vthread_scope_poll(int64_t scope) { (void)scope; abort(); }
-
 keel_reactor_t* kova_reactor_local_create(void) { abort(); }
 
 bool kova_reactor_local_turn(keel_reactor_t* reactor, uint64_t limit_ns) {
