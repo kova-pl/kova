@@ -40,7 +40,10 @@ class AuditQueryCacheContractsTest(unittest.TestCase):
         self.assertIn("query_stat_has_trusted_identity(out_st)", link_match)
         reg = _fn_body(qbuild, "fn qbuild_register_file_from_disk(")
         self.assertIn("query_stat_same_identity(st, st_after)", reg)
+        self.assertIn("str_len(raw) == st_after.size", reg)
         self.assertIn("entry.has_identity = true", reg)
+        self.assertIn("fn qbuild_atomic_install_output(", qbuild)
+        self.assertIn("fn qbuild_write_link_cache_verified(", qbuild)
 
     def test_fs7_daemon_active_reachability_contracts(self) -> None:
         daemon = (REPO_ROOT / "compiler/driver_daemon_query.kova").read_text(encoding="utf-8")
@@ -68,7 +71,7 @@ class AuditQueryCacheContractsTest(unittest.TestCase):
         self.assertNotIn("fn query_body_hash_at(", qmodel)
         self.assertIn("query_scan_qualified_body_hashes_into(ft.content, ft.path, qualified_bodies)", dag)
         self.assertIn("let body_only_with_exports = inp.had_prev_exports &&", dag)
-        self.assertIn("let body_only_cold_identity = !inp.had_prev_exports && !inp.had_prev_hir &&", dag)
+        self.assertIn("cache_identity_upstreams_match(", dag)
         # A3: lazy Option[TypedHir] + bounded worker arenas with per-slot headroom tracking.
         self.assertIn("new_hir: Option[TypedHir]", dag)
         self.assertIn("new_hir: None,", dag)
@@ -109,6 +112,14 @@ class AuditQueryCacheContractsTest(unittest.TestCase):
             self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
             run1 = subprocess.run([str(out)], timeout=30)
             self.assertEqual(run1.returncode, 11)
+
+            # Confirm second identical build actually writes and hits the no-op manifest (with post-rename ctime).
+            r1b = subprocess.run(
+                [str(KOVA), "build", str(src), "--opt=0", "-o", str(out), "--timings", "--format=json"],
+                cwd=root, env=env_base, text=True, capture_output=True, timeout=30,
+            )
+            self.assertEqual(r1b.returncode, 0, r1b.stdout + r1b.stderr)
+            self.assertIn('"noop_fastpath":true', r1b.stdout)
 
             # Equal-size in-place edit preserving original mtime (ctime still advances on POSIX).
             orig_st = src.stat()
@@ -153,32 +164,138 @@ class AuditQueryCacheContractsTest(unittest.TestCase):
             run4 = subprocess.run([str(out)], timeout=30)
             self.assertEqual(run4.returncode, 22, "tampered output binary bypassed secondary link cache")
 
-            # Malformed no-op manifest with huge file_count must fail closed (cache miss, zero trap).
+            # Malformed no-op manifest with REAL output size/mtime (so execution reaches
+            # the `file_cnt` allocation-bound guard at line 2750+) and huge file_count must
+            # fail closed (cache miss, zero trap).
             noop_dir = cache / "m22-noop"
-            if noop_dir.is_dir():
-                for mf in noop_dir.glob("*.mf"):
-                    buf = bytearray(64)
-                    buf[0:4] = (0x464E514B).to_bytes(4, "little")  # KQNF
-                    buf[4:8] = (3).to_bytes(4, "little")           # version
-                    buf[40:44] = (0).to_bytes(4, "little")         # dir_cnt
-                    buf[44:48] = (0x7FFFFFFF).to_bytes(4, "little")  # bogus file_cnt
-                    # Compute matching FNV prefix checksum
-                    h = 0xCBF29CE484222325
-                    prime = 0x00000100000001B3
-                    mask = (1 << 64) - 1
-                    payload = bytes(buf[:56])
-                    for i in range(8):
-                        h = ((h ^ ((len(payload) >> (i * 8)) & 0xFF)) * prime) & mask
-                    for b in payload:
-                        h = ((h ^ b) * prime) & mask
-                    buf[56:64] = h.to_bytes(8, "little")
-                    mf.write_bytes(bytes(buf))
-                r5 = subprocess.run(
-                    [str(KOVA), "build", str(src), "--opt=0", "-o", str(out), "--timings", "--format=json"],
-                    cwd=root, env=env_aspect, text=True, capture_output=True, timeout=30,
-                )
-                self.assertEqual(r5.returncode, 0, r5.stdout + r5.stderr)
-                self.assertIn('"noop_fastpath":false', r5.stdout)
+            self.assertTrue(noop_dir.is_dir(), "expected m22-noop cache dir to exist")
+            mfs = list(noop_dir.glob("*.mf"))
+            self.assertGreater(len(mfs), 0, "expected at least one .mf manifest")
+            real_out_st = out.stat()
+            for mf in mfs:
+                buf = bytearray(64)
+                buf[0:4] = (0x464E514B).to_bytes(4, "little")  # KQNF
+                buf[4:8] = (3).to_bytes(4, "little")           # version
+                buf[8:16] = real_out_st.st_size.to_bytes(8, "little")
+                buf[16:24] = real_out_st.st_mtime_ns.to_bytes(8, "little")
+                buf[40:44] = (0).to_bytes(4, "little")         # dir_cnt
+                buf[44:48] = (0x7FFFFFFF).to_bytes(4, "little")  # bogus file_cnt
+                # Compute matching FNV prefix checksum
+                h = 0xCBF29CE484222325
+                prime = 0x00000100000001B3
+                mask = (1 << 64) - 1
+                payload = bytes(buf[:56])
+                for i in range(8):
+                    h = ((h ^ ((len(payload) >> (i * 8)) & 0xFF)) * prime) & mask
+                for b in payload:
+                    h = ((h ^ b) * prime) & mask
+                buf[56:64] = h.to_bytes(8, "little")
+                mf.write_bytes(bytes(buf))
+            r5 = subprocess.run(
+                [str(KOVA), "build", str(src), "--opt=0", "-o", str(out), "--timings", "--format=json"],
+                cwd=root, env=env_aspect, text=True, capture_output=True, timeout=30,
+            )
+            self.assertEqual(r5.returncode, 0, r5.stdout + r5.stderr)
+            self.assertIn('"noop_fastpath":false', r5.stdout)
+
+    @unittest.skipUnless(KOVA.is_file(), "built kova binary unavailable")
+    def test_a2_two_pkg_cold_cli_body_edit_respects_upstream_changes(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kova-a2-2pkg-", dir="/tmp") as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            src.mkdir()
+            (root / "mod.kova").write_text('Mod { name: "a2_2pkg", paths: ["src"] }\n', encoding="utf-8")
+            dep = src / "dep.kova"
+            main = src / "main.kova"
+            out = root / "app"
+            cache = root / "cache"
+            dep.write_text("package dep\npub fn dep_val() -> i64 { return 10 }\n", encoding="utf-8")
+            main.write_text(
+                "package main\nimport dep\n"
+                "fn changed(x: i64) -> i64 { return x + 1 }\n"
+                "fn main() -> i64 { return dep_val() + changed(0) }\n",
+                encoding="utf-8",
+            )
+            env = dict(
+                os.environ,
+                KEEL_FRONTEND_CACHE="1",
+                KEEL_CGU_CACHE="1",
+                KEEL_NOOP_FASTPATH="0",
+                KOVA_CACHE_DIR=str(cache),
+                KOVA_STD_DIR=str(REPO_ROOT / "std"),
+                KOVA_SOURCE_ROOT=str(REPO_ROOT),
+                KOVA_BACKEND_RSP="/tmp/kova-052-fresh/keel_backend_libs.rsp",
+                KOVA_RT_LIB="/tmp/kova-052-fresh/libkova_rt.a",
+            )
+            import json
+            b1 = subprocess.run(
+                [str(KOVA), "build", str(main), "--opt=0", "-o", str(out), "--timings", "--format=json"],
+                cwd=root, env=env, text=True, capture_output=True, timeout=30,
+            )
+            self.assertEqual(b1.returncode, 0, b1.stdout + b1.stderr)
+
+            # Edit only one function body in `main` while `dep` stays unchanged -> rechecked_fns == 1.
+            main.write_text(
+                "package main\nimport dep\n"
+                "fn changed(x: i64) -> i64 { return x + 2 }\n"
+                "fn main() -> i64 { return dep_val() + changed(0) }\n",
+                encoding="utf-8",
+            )
+            b2 = subprocess.run(
+                [str(KOVA), "build", str(main), "--opt=0", "-o", str(out), "--timings", "--format=json"],
+                cwd=root, env=env, text=True, capture_output=True, timeout=30,
+            )
+            self.assertEqual(b2.returncode, 0, b2.stdout + b2.stderr)
+            rep2 = json.loads(b2.stdout.splitlines()[-1])
+            self.assertEqual(rep2.get("rechecked_fns"), 1, b2.stdout + b2.stderr)
+
+            # Now edit `dep`'s exported signature AND one body in `main` -> must NOT report selective body-only (0).
+            dep.write_text(
+                "package dep\npub fn dep_val() -> i64 { return 10 }\npub fn dep_extra() -> i64 { return 20 }\n",
+                encoding="utf-8",
+            )
+            main.write_text(
+                "package main\nimport dep\n"
+                "fn changed(x: i64) -> i64 { return x + 3 }\n"
+                "fn main() -> i64 { return dep_val() + changed(0) }\n",
+                encoding="utf-8",
+            )
+            b3 = subprocess.run(
+                [str(KOVA), "build", str(main), "--opt=0", "-o", str(out), "--timings", "--format=json"],
+                cwd=root, env=env, text=True, capture_output=True, timeout=30,
+            )
+            self.assertEqual(b3.returncode, 0, b3.stdout + b3.stderr)
+            rep3 = json.loads(b3.stdout.splitlines()[-1])
+            self.assertEqual(rep3.get("rechecked_fns"), 0, b3.stdout + b3.stderr)
+
+    @unittest.skipUnless(KOVA.is_file(), "built kova binary unavailable")
+    def test_fs7_active_cycle_reports_two_pkgs(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kova-fs7-cyc-", dir="/tmp") as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            src.mkdir()
+            (root / "mod.kova").write_text('Mod { name: "fs7_cyc", paths: ["src"] }\n', encoding="utf-8")
+            (src / "a.kova").write_text("package a\nimport b\npub fn fa() -> i64 { return fb() }\n", encoding="utf-8")
+            (src / "b.kova").write_text("package b\nimport a\npub fn fb() -> i64 { return fa() }\n", encoding="utf-8")
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("KEEL_", "KOVA_"))}
+            env.update(
+                KOVA_SOURCE_ROOT=str(REPO_ROOT),
+                KEEL_SOURCE_ROOT=str(REPO_ROOT),
+                KEEL_INSTALLED_ROOT=str(REPO_ROOT),
+                KOVA_STD_DIR=str(REPO_ROOT / "std"),
+                KOVA_QUERY_CHECK="1",
+                KOVA_BACKEND_RSP="/tmp/kova-052-fresh/keel_backend_libs.rsp",
+                KOVA_RT_LIB="/tmp/kova-052-fresh/libkova_rt.a",
+            )
+            r = subprocess.run(
+                [str(KOVA), "check", str(src / "a.kova"), "--json"],
+                cwd=root, env=env, text=True, capture_output=True, timeout=30,
+            )
+            self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("E0152", r.stdout + r.stderr)
+            import json
+            data = json.loads(r.stdout)
+            self.assertEqual(data["total_pkgs"], 2, r.stdout)
 
 
 if __name__ == "__main__":

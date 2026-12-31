@@ -1053,9 +1053,33 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
     let body_only_with_exports = inp.had_prev_exports &&
         inp.prev_decl_index != 0 && inp.prev_decl_index == inp.current_decl_index &&
         inp.body_changed_fns > 0 && dag_upstreams_are_unchanged(shared, inp)
-    let body_only_cold_identity = !inp.had_prev_exports && !inp.had_prev_hir &&
-        inp.prev_decl_index != 0 && inp.prev_decl_index == inp.current_decl_index &&
-        inp.body_changed_fns > 0 && (inp.upstream_len == 0 || dag_upstreams_are_unchanged(shared, inp))
+    let mut body_only_cold_identity = false
+    if !inp.had_prev_exports && !inp.had_prev_hir &&
+       inp.prev_decl_index != 0 && inp.prev_decl_index == inp.current_decl_index &&
+       inp.body_changed_fns > 0 && !str_eq(shared.cache_dir, "") {
+        let cur_up_names = DomainVec[String].with_capacity(inp.upstream_len)
+        defer cur_up_names.drop()
+        let cur_up_digests = DomainVec[u64].with_capacity(inp.upstream_len)
+        defer cur_up_digests.drop()
+        let mut up_ok = true
+        let mut ui: i64 = 0
+        while ui < inp.upstream_len {
+            let dep_pid = inp.upstream.index_get(ui)
+            let dep_idx = qdb_i64(dep_pid)
+            if dep_idx < 0 || dep_idx >= shared.pkg_count { up_ok = false; break }
+            let dep_in = unsafe { ptr_load[DagPkgInput](shared.pkg_inputs_addr + dep_idx * inp_stride, 0) }
+            let dep_out = unsafe { ptr_load[DagPkgFrontendOutput](shared.pkg_fe_outputs_addr + dep_idx * fe_out_stride, 0) }
+            if dep_out.final_exports_digest == 0 { up_ok = false; break }
+            cur_up_names.push(dep_in.pkg_name)
+            cur_up_digests.push(dep_out.final_exports_digest)
+            ui += 1
+        }
+        if up_ok {
+            body_only_cold_identity = cache_identity_upstreams_match(
+                shared.cache_dir, inp.pkg_name, inp.prev_decl_index, cur_up_names, cur_up_digests,
+            )
+        }
+    }
     let body_only_candidate = body_only_with_exports || body_only_cold_identity
 
     // 1.5. Just-in-time disk cache hydration (enables Red-Green Early Cutoff even across cold CLI builds!)
