@@ -478,10 +478,27 @@ pub fn remove_checked(fs: usize, path: PathView, address: usize, expected_text: 
         return BUSY
     }
     let unlinked = unsafe { keel_pal_fs_unlink(fd, at.parent, qname, false) }
-    if unlinked != OK { return unlinked }
+    if unlinked != OK {
+        let restored = keel_pal_fs_link_exclusive(at.parent, qname, at.leaf)
+        if restored == OK {
+            let _ = unsafe { keel_pal_fs_unlink(-1, at.parent, qname, false) }
+        }
+        return unlinked
+    }
     let synced = sync_parent_dir_fd(at.parent)
     if synced != OK { return -synced }
     return OK
+}
+
+// Unconditionally syncs the parent directory of path (independent of KEEL_CAS_DURABLE_FSYNC).
+pub fn sync_parent_unconditional(id: i64, path: usize) -> i32 {
+    if path == 0 { return INVALID }
+    if !unsafe { keel_cap_require(FS_WRITE) } { return DENIED }
+    let fs = acquire_handle(id)
+    defer release_handle(fs)
+    let target = walk(fs, c_path(path), false, false) catch error { return error }
+    defer walk_close(target)
+    return sync_parent_dir_fd(target.parent)
 }
 
 pub fn rename(id: i64, from: usize, to: usize) -> i32 {

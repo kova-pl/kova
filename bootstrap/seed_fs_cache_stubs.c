@@ -283,6 +283,10 @@ int32_t keel_fs_os_remove_checked(int64_t fs, const char *path, uintptr_t snapsh
     (void)fs; (void)path; (void)snapshot; (void)expected;
     return PAL_FS_UNSUPPORTED;
 }
+int32_t keel_fs_os_sync_parent_durable(int64_t fs, const char *path) {
+    (void)fs; (void)path;
+    return PAL_FS_UNSUPPORTED;
+}
 
 int64_t keel_fs_os_rename(int64_t fs, const char *from, const char *to) {
     (void)fs; (void)from; (void)to; return KEEL_IO_CLOSED;

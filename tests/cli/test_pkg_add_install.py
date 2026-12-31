@@ -744,18 +744,32 @@ def test_r2_tx_journal_recovery_and_frozen_guard(tmp_path: Path):
     def _q(s: str) -> str:
         return json.dumps(s)
 
-    def _make_journal(owner: Path, m_id: str, l_after_id: str) -> str:
+    def _make_journal(
+        owner: Path,
+        m_id: str,
+        l_after_id: str,
+        phase: str = "lock_published",
+        manifest_rel: str = "mod.kova",
+        lock_rel: str = "kova.lock",
+        lock_existed: bool = False,
+        l_before_id: str = "",
+        rb_lock_id: str = "",
+        orig_lock: str = "",
+    ) -> str:
+        existed_lit = "true" if lock_existed else "false"
         return (
             f"{{ owner_root: {_q(str(owner))}"
-            f", manifest_rel: {_q('mod.kova')}"
-            f", lock_rel: {_q('kova.lock')}"
+            f", manifest_rel: {_q(manifest_rel)}"
+            f", lock_rel: {_q(lock_rel)}"
+            f", phase: {_q(phase)}"
             f", manifest_before_id: {_q(m_id)}"
             f", original_manifest: {_q(orig_mod)}"
             f", staged_manifest: {_q(staged_mod)}"
-            f", lock_existed: false"
-            f", lock_before_id: {_q('')}"
+            f", lock_existed: {existed_lit}"
+            f", lock_before_id: {_q(l_before_id)}"
             f", lock_after_id: {_q(l_after_id)}"
-            f", original_lock: {_q('')}"
+            f", rollback_lock_id: {_q(rb_lock_id)}"
+            f", original_lock: {_q(orig_lock)}"
             f", staged_lock: {_q(staged_lock)} }}\n"
         )
 
@@ -807,6 +821,48 @@ def test_r2_tx_journal_recovery_and_frozen_guard(tmp_path: Path):
     assert res_div.returncode != 0
     assert "diverged" in (res_div.stdout + res_div.stderr).lower()
     assert tx_path.is_file()
+
+    # R4 #1: Recovery must reject non-kova.lock lock_rel and unrecognized manifest_rel.
+    mod_path.write_text(orig_mod, encoding="utf-8")
+    m_id2 = _file_identity(mod_path)
+    secret = app / "secret.txt"
+    secret.write_text(staged_lock, encoding="utf-8")
+    s_id = _file_identity(secret)
+    tx_path.write_text(_make_journal(app, m_id2, s_id, lock_rel="secret.txt"), encoding="utf-8")
+    res_bad_lrel = _run_kova(app, "install")
+    assert res_bad_lrel.returncode != 0
+    assert "kova.lock" in (res_bad_lrel.stdout + res_bad_lrel.stderr).lower()
+    assert secret.is_file()
+    tx_path.write_text(_make_journal(app, m_id2, s_id, manifest_rel="rogue/mod.kova"), encoding="utf-8")
+    res_bad_mrel = _run_kova(app, "install")
+    assert res_bad_mrel.returncode != 0
+    assert "unrecognized" in (res_bad_mrel.stdout + res_bad_mrel.stderr).lower()
+
+    # R4 #2: Crash between new lockfile publish and lock_after_id write recovers cleanly.
+    lock_path.write_text(staged_lock, encoding="utf-8")
+    orphan_ino = lock_path.stat().st_ino
+    tx_path.write_text(_make_journal(app, m_id2, "", phase="prepared"), encoding="utf-8")
+    res_mid = _run_kova(app, "install", "--json")
+    assert res_mid.returncode == 0, res_mid.stdout + res_mid.stderr
+    assert not tx_path.exists()
+    assert json.loads(res_mid.stdout)["lockfile_changed"] is True
+    assert lock_path.stat().st_ino != orphan_ino
+
+    # R4 #3: Crash after rollback replace before journal unlink clears journal cleanly.
+    orig_lock_text = '{\n  "lock_version": 1,\n  "packages": [\n  ]\n}\n'
+    lock_path.write_text(orig_lock_text, encoding="utf-8")
+    rb_id = _file_identity(lock_path)
+    tx_path.write_text(
+        _make_journal(
+            app, m_id2, "1:2:3:4:5", phase="rolling_back",
+            lock_existed=True, l_before_id="9:9:9:9:9", rb_lock_id=rb_id, orig_lock=orig_lock_text,
+        ),
+        encoding="utf-8",
+    )
+    res_rb = _run_kova(app, "install")
+    assert res_rb.returncode == 0, res_rb.stdout + res_rb.stderr
+    assert not tx_path.exists()
+    assert lock_path.read_text(encoding="utf-8") == orig_lock_text
 
 
 def test_r3_existing_ws_lock_member_edit_and_nested_manifest_staged_hash(tmp_path: Path):
@@ -869,6 +925,54 @@ def test_r3_existing_ws_lock_member_edit_and_nested_manifest_staged_hash(tmp_pat
     assert add_nested.returncode == 0, add_nested.stdout + add_nested.stderr
     frozen_nested = _run_kova(ws2, "install", "--frozen", "--json")
     assert frozen_nested.returncode == 0, frozen_nested.stdout + frozen_nested.stderr
+
+    # R4 #7: Nested member edit WITH an existing workspace lockfile succeeds.
+    extra2 = tmp_path / "extra2"
+    extra2.mkdir()
+    (extra2 / "mod.kova").write_text('Mod { name: "extra2", version: "0.1.0" }\n', encoding="utf-8")
+    (extra2 / "extra2.kova").write_text("package extra2\npub fn e2() -> i64 { return 8 }\n", encoding="utf-8")
+    add_nested2 = _run_kova(child_a, "add", "--path", "../../../extra2", "--json")
+    assert add_nested2.returncode == 0, add_nested2.stdout + add_nested2.stderr
+    assert _run_kova(ws2, "install", "--frozen").returncode == 0
+
+
+def test_r4_workspace_inherited_dep_closure_on_unrelated_add(tmp_path: Path):
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "mod.kova").write_text('Mod { name: "shared", version: "0.1.0" }\n', encoding="utf-8")
+    (shared / "shared.kova").write_text("package shared\npub fn s() -> i64 { return 1 }\n", encoding="utf-8")
+
+    extra = tmp_path / "extra"
+    extra.mkdir()
+    (extra / "mod.kova").write_text('Mod { name: "extra", version: "0.1.0" }\n', encoding="utf-8")
+    (extra / "extra.kova").write_text("package extra\npub fn e() -> i64 { return 2 }\n", encoding="utf-8")
+
+    ws = tmp_path / "ws_inh"
+    ws.mkdir()
+    (ws / "mod.kova").write_text(
+        'Workspace {\n  members: ["member_a", "member_b"],\n  deps: { shared: { path: "../shared" } }\n}\n',
+        encoding="utf-8",
+    )
+    ma = ws / "member_a"
+    ma.mkdir()
+    (ma / "mod.kova").write_text(
+        'Mod { name: "member_a", version: "0.1.0", deps: { shared: .workspace } }\n',
+        encoding="utf-8",
+    )
+    (ma / "member_a.kova").write_text("package member_a\npub fn a() -> i64 { return 0 }\n", encoding="utf-8")
+
+    mb = ws / "member_b"
+    mb.mkdir()
+    (mb / "mod.kova").write_text(
+        'Mod { name: "member_b", version: "0.1.0", deps: { member_a: { path: "../member_a" } } }\n',
+        encoding="utf-8",
+    )
+    (mb / "member_b.kova").write_text("package member_b\npub fn b() -> i64 { return 0 }\n", encoding="utf-8")
+
+    assert _run_kova(ws, "install").returncode == 0
+    res = _run_kova(mb, "add", "--path", "../../extra", "--json")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert _run_kova(ws, "install", "--frozen").returncode == 0
 
 
 def test_r3_missing_git_cache_fails_closed_for_aliased_closure(tmp_path: Path):

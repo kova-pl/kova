@@ -767,8 +767,16 @@ fn pkg_option_text(value: BuildOptionValue) -> String {
     }
 }
 
+const PKG_FS_UNSUPPORTED: i32 = 15
+
 fn pkg_lock_entry_equal(left: FetchLockEntry, right: FetchLockEntry) -> bool {
-    if left.name != right.name || left.version != right.version || left.hash != right.hash ||
+    return pkg_lock_entry_equal_except(left, right, false, false)
+}
+
+fn pkg_lock_entry_equal_except(left: FetchLockEntry, right: FetchLockEntry,
+    allow_hash: bool, allow_deps: bool) -> bool {
+    if left.name != right.name || left.version != right.version ||
+        (!allow_hash && left.hash != right.hash) ||
         left.url != right.url || left.git_revision != right.git_revision ||
         left.git_object_format != right.git_object_format || left.subdir != right.subdir ||
         left.fingerprint != right.fingerprint || left.lazy != right.lazy ||
@@ -776,7 +784,8 @@ fn pkg_lock_entry_equal(left: FetchLockEntry, right: FetchLockEntry) -> bool {
         return false
     }
     if left.capabilities.len() != right.capabilities.len() ||
-        left.options.len() != right.options.len() || left.dependencies.len() != right.dependencies.len() {
+        left.options.len() != right.options.len() ||
+        (!allow_deps && left.dependencies.len() != right.dependencies.len()) {
         return false
     }
     let mut i = 0
@@ -800,21 +809,23 @@ fn pkg_lock_entry_equal(left: FetchLockEntry, right: FetchLockEntry) -> bool {
         if !found { return false }
         i += 1
     }
-    i = 0
-    while i < left.dependencies.len() {
-        let dep = left.dependencies.index_get(i)
-        let mut found = false
-        let mut j = 0
-        while j < right.dependencies.len() {
-            let other = right.dependencies.index_get(j)
-            if dep.name == other.name && dep.value == other.value {
-                found = true
-                break
+    if !allow_deps {
+        i = 0
+        while i < left.dependencies.len() {
+            let dep = left.dependencies.index_get(i)
+            let mut found = false
+            let mut j = 0
+            while j < right.dependencies.len() {
+                let other = right.dependencies.index_get(j)
+                if dep.name == other.name && dep.value == other.value {
+                    found = true
+                    break
+                }
+                j += 1
             }
-            j += 1
+            if !found { return false }
+            i += 1
         }
-        if !found { return false }
-        i += 1
     }
     return true
 }
@@ -1272,8 +1283,18 @@ fn pkg_collect_all_keep_roots(project_root: String, skip_package: String, keep_r
     return pkg_collect_keep_roots(project_root, skip_package, keep_roots)
 }
 
+fn pkg_is_ancestor_path_dep(lock_root: String, edited_root: String, entry: FetchLockEntry) -> bool {
+    if edited_root == "" || !starts_with(entry.url, "path:") { return false }
+    let rel = byte_slice(entry.url, 5, byte_len(entry.url))
+    let dep_root = host_root_path(if rel == "." { lock_root } else { host_path_join(lock_root, rel) })
+    if dep_root == "" || dep_root == edited_root { return false }
+    let prefix = if ends_with(dep_root, "/") { dep_root } else { dep_root + "/" }
+    return starts_with(edited_root, prefix)
+}
+
 fn pkg_validate_existing_lock_preserved(existing_text: String, resolved_text: String, allow_new: bool,
-    preserved: DomainVec[String], use_preserved: bool, edited_member_package: String) -> Result[void, String] {
+    preserved: DomainVec[String], use_preserved: bool, edited_member_package: String,
+    lock_root: String, edited_root: String) -> Result[void, String] {
     let existing = parse_fetch_lock(existing_text)?
     defer fetch_lock_destroy(existing)
     let resolved = parse_fetch_lock(resolved_text)?
@@ -1306,10 +1327,15 @@ fn pkg_validate_existing_lock_preserved(existing_text: String, resolved_text: St
         }
         let next = resolved.entries.index_get(found)
         if edited_member_package != "" && old.name == edited_member_package {
-            if old.version != next.version || old.fingerprint != next.fingerprint || old.url != next.url ||
-                old.git_revision != next.git_revision || old.git_object_format != next.git_object_format ||
-                old.subdir != next.subdir {
-                return Err("lockfile mismatch for edited workspace member `" + old.name + "@" + old.version + "`: identity or source differs")
+            if !pkg_lock_entry_equal_except(old, next, true, true) {
+                return Err("lockfile mismatch for edited workspace member `" + old.name + "@" + old.version + "`: metadata or source differs")
+            }
+            i += 1
+            continue
+        }
+        if pkg_is_ancestor_path_dep(lock_root, edited_root, old) {
+            if !pkg_lock_entry_equal_except(old, next, true, false) {
+                return Err("lockfile mismatch for ancestor workspace package `" + old.name + "@" + old.version + "`: metadata or dependencies differ")
             }
             i += 1
             continue
@@ -1326,12 +1352,14 @@ struct PkgTxJournal {
     owner_root: String,
     manifest_rel: String,
     lock_rel: String,
+    phase: String,
     manifest_before_id: String,
     original_manifest: String,
     staged_manifest: String,
     lock_existed: bool,
     lock_before_id: String,
     lock_after_id: String,
+    rollback_lock_id: String,
     original_lock: String,
     staged_lock: String,
 }
@@ -1355,16 +1383,39 @@ fn pkg_rel_path_valid(rel: String) -> bool {
     return normalized == rel
 }
 
+fn pkg_manifest_rel_is_project_member(lock_root: String, manifest_rel: String) -> bool {
+    if manifest_rel == "mod.kova" { return true }
+    let workspace = hpb_find_workspace(lock_root) catch { return false }
+    if let Some(w) = workspace {
+        defer domain_workspace_release(w.manifest)
+        let member_roots = DomainVec[String].new()
+        defer member_roots.drop()
+        hpb_workspace_scope(w, HpbWorkspaceScope { libc_mode: "", all: true, packages: "" }, member_roots) catch {
+            return false
+        }
+        let mut i = 0
+        while i < member_roots.len() {
+            let mpath = host_path_join(member_roots.index_get(i), "mod.kova")
+            let mrel = fetch_normal_path(path_relative(lock_root, mpath)) catch { "" }
+            if mrel == manifest_rel { return true }
+            i += 1
+        }
+    }
+    return false
+}
+
 fn pkg_tx_encode(tx: PkgTxJournal) -> String {
     return "{ owner_root: " + pkg_quote(tx.owner_root) +
         ", manifest_rel: " + pkg_quote(tx.manifest_rel) +
         ", lock_rel: " + pkg_quote(tx.lock_rel) +
+        ", phase: " + pkg_quote(tx.phase) +
         ", manifest_before_id: " + pkg_quote(tx.manifest_before_id) +
         ", original_manifest: " + pkg_quote(tx.original_manifest) +
         ", staged_manifest: " + pkg_quote(tx.staged_manifest) +
         ", lock_existed: " + (if tx.lock_existed { "true" } else { "false" }) +
         ", lock_before_id: " + pkg_quote(tx.lock_before_id) +
         ", lock_after_id: " + pkg_quote(tx.lock_after_id) +
+        ", rollback_lock_id: " + pkg_quote(tx.rollback_lock_id) +
         ", original_lock: " + pkg_quote(tx.original_lock) +
         ", staged_lock: " + pkg_quote(tx.staged_lock) + " }\n"
 }
@@ -1375,20 +1426,22 @@ fn pkg_tx_decode(source: String) -> Result[PkgTxJournal, String] {
     let root_id = manifest_value(mut r, 0)?
     let root = manifest_require(mut r, root_id, 0, "transaction journal")?
     let mut tx = PkgTxJournal {
-        owner_root: "", manifest_rel: "", lock_rel: "",
+        owner_root: "", manifest_rel: "", lock_rel: "", phase: "",
         manifest_before_id: "", original_manifest: "", staged_manifest: "",
-        lock_existed: false, lock_before_id: "", lock_after_id: "",
+        lock_existed: false, lock_before_id: "", lock_after_id: "", rollback_lock_id: "",
         original_lock: "", staged_lock: "",
     }
     let mut seen_owner = false
     let mut seen_mrel = false
     let mut seen_lrel = false
+    let mut seen_phase = false
     let mut seen_mbid = false
     let mut seen_orig_m = false
     let mut seen_staged_m = false
     let mut seen_lexisted = false
     let mut seen_lbid = false
     let mut seen_laid = false
+    let mut seen_rbid = false
     let mut seen_orig_l = false
     let mut seen_staged_l = false
     let mut i = 0
@@ -1400,24 +1453,32 @@ fn pkg_tx_decode(source: String) -> Result[PkgTxJournal, String] {
         if key == "owner_root" && kind == 2 { tx.owner_root = text; seen_owner = true }
         else if key == "manifest_rel" && kind == 2 { tx.manifest_rel = text; seen_mrel = true }
         else if key == "lock_rel" && kind == 2 { tx.lock_rel = text; seen_lrel = true }
+        else if key == "phase" && kind == 2 { tx.phase = text; seen_phase = true }
         else if key == "manifest_before_id" && kind == 2 { tx.manifest_before_id = text; seen_mbid = true }
         else if key == "original_manifest" && kind == 2 { tx.original_manifest = text; seen_orig_m = true }
         else if key == "staged_manifest" && kind == 2 { tx.staged_manifest = text; seen_staged_m = true }
         else if key == "lock_existed" && kind == 4 { tx.lock_existed = text == "true"; seen_lexisted = true }
         else if key == "lock_before_id" && kind == 2 { tx.lock_before_id = text; seen_lbid = true }
         else if key == "lock_after_id" && kind == 2 { tx.lock_after_id = text; seen_laid = true }
+        else if key == "rollback_lock_id" && kind == 2 { tx.rollback_lock_id = text; seen_rbid = true }
         else if key == "original_lock" && kind == 2 { tx.original_lock = text; seen_orig_l = true }
         else if key == "staged_lock" && kind == 2 { tx.staged_lock = text; seen_staged_l = true }
         else { return Err("corrupt transaction journal field `" + key + "`") }
         i += 1
     }
-    if !seen_owner || !seen_mrel || !seen_lrel || !seen_mbid || !seen_orig_m ||
-        !seen_staged_m || !seen_lexisted || !seen_lbid || !seen_laid ||
+    if !seen_owner || !seen_mrel || !seen_lrel || !seen_phase || !seen_mbid || !seen_orig_m ||
+        !seen_staged_m || !seen_lexisted || !seen_lbid || !seen_laid || !seen_rbid ||
         !seen_orig_l || !seen_staged_l {
         return Err("corrupt transaction journal: missing required field(s)")
     }
     if tx.owner_root == "" || !pkg_rel_path_valid(tx.manifest_rel) || !pkg_rel_path_valid(tx.lock_rel) {
         return Err("corrupt transaction journal: invalid root or relative path")
+    }
+    if tx.lock_rel != "kova.lock" {
+        return Err("corrupt transaction journal: lock_rel must be `kova.lock`")
+    }
+    if tx.phase != "prepared" && tx.phase != "lock_published" && tx.phase != "rolling_back" {
+        return Err("corrupt transaction journal: invalid phase `" + tx.phase + "`")
     }
     if tx.manifest_before_id == "" {
         return Err("corrupt transaction journal: missing manifest identity")
@@ -1442,18 +1503,21 @@ fn pkg_recover_pending_tx(lock_root: String, allow_write: bool) -> Result[void, 
     if !allow_write {
         return Err("interrupted package transaction journal exists at `" + tx_path + "`; run `kova install` without --frozen/--offline to recover")
     }
-    let tx_text = driver_tool_read(tx_path) catch error {
+    let mut tx_text = driver_tool_read(tx_path) catch error {
         return Err("pending transaction journal exists but is unreadable: " + error)
     }
     let tx_snap = driver_tool_snapshot(tx_path) catch error {
         return Err("pending transaction journal cannot be snapshotted: " + error)
     }
     defer driver_tool_snapshot_drop(tx_snap)
-    let tx = pkg_tx_decode(tx_text) catch error {
+    let mut tx = pkg_tx_decode(tx_text) catch error {
         return Err("pending transaction journal `" + tx_path + "` is invalid: " + error + "; inspect and recover manually")
     }
     if tx.owner_root != lock_root {
         return Err("pending transaction journal `" + tx_path + "` belongs to another project root `" + tx.owner_root + "`; refusing cross-project recovery")
+    }
+    if !pkg_manifest_rel_is_project_member(lock_root, tx.manifest_rel) {
+        return Err("pending transaction journal `" + tx_path + "` targets unrecognized manifest `" + tx.manifest_rel + "`; refusing recovery")
     }
     let manifest_path = host_path_join(lock_root, tx.manifest_rel)
     let lock_path = host_path_join(lock_root, tx.lock_rel)
@@ -1483,9 +1547,15 @@ fn pkg_recover_pending_tx(lock_root: String, allow_write: bool) -> Result[void, 
     } else if l_status < 0 {
         return Err("interrupted transaction in `" + tx_path + "`: cannot inspect lockfile (status " + f"{l_status}" + ")")
     }
-    let lock_matches_after = l_exists && l_text == tx.staged_lock && (tx.lock_after_id == "" || l_id == tx.lock_after_id)
+    let lock_matches_after = l_exists && l_text == tx.staged_lock && (
+        (tx.lock_after_id != "" && l_id == tx.lock_after_id) ||
+        (tx.lock_after_id == "" && (!tx.lock_existed || l_id != tx.lock_before_id))
+    )
     let lock_matches_before = (tx.lock_existed && l_exists && l_text == tx.original_lock &&
-        (tx.lock_before_id == "" || l_id == tx.lock_before_id)) || (!tx.lock_existed && !l_exists)
+        (tx.lock_before_id == "" || l_id == tx.lock_before_id ||
+            (tx.phase == "rolling_back" && ((tx.rollback_lock_id != "" && l_id == tx.rollback_lock_id) ||
+                (tx.rollback_lock_id == "" && l_id != tx.lock_after_id))))) ||
+        (!tx.lock_existed && !l_exists)
     if m_text == tx.staged_manifest && lock_matches_after {
         if driver_tool_sync_parent(manifest_path) != 0 || driver_tool_sync_parent(lock_path) != 0 {
             return Err("interrupted transaction in `" + tx_path + "`: directory sync failed while finalizing recovery; journal retained")
@@ -1507,9 +1577,9 @@ fn pkg_recover_pending_tx(lock_root: String, allow_write: bool) -> Result[void, 
         return Ok(void)
     }
     if m_text == tx.original_manifest && m_id == tx.manifest_before_id && lock_matches_after {
-        if tx.lock_after_id == "" {
-            return Err("interrupted transaction in `" + tx_path + "`: missing recorded lockfile identity; recover manually")
-        }
+        tx.phase = "rolling_back"
+        if tx.lock_after_id == "" { tx.lock_after_id = l_id }
+        tx_text = pkg_tx_update_journal(tx_path, tx_snap, tx_text, tx)?
         let rc = if tx.lock_existed {
             driver_tool_replace(lock_path, l_snap, tx.staged_lock, tx.original_lock)
         } else {
@@ -1517,6 +1587,10 @@ fn pkg_recover_pending_tx(lock_root: String, allow_write: bool) -> Result[void, 
         }
         if rc != 0 {
             return Err("interrupted transaction in `" + tx_path + "`: lockfile recovery failed or was not durable (status " + f"{rc}" + "); journal retained")
+        }
+        if tx.lock_existed {
+            tx.rollback_lock_id = driver_tool_snapshot_identity(l_snap)
+            tx_text = pkg_tx_update_journal(tx_path, tx_snap, tx_text, tx)?
         }
         if driver_tool_sync_parent(manifest_path) != 0 || driver_tool_sync_parent(lock_path) != 0 {
             return Err("interrupted transaction in `" + tx_path + "`: directory sync failed after lockfile recovery; journal retained")
@@ -1542,7 +1616,7 @@ fn pkg_publish_transaction(lock_root: String, manifest_path: String, manifest_sn
     }
     let manifest_rel = fetch_normal_path(path_relative(lock_root, manifest_path))?
     let lock_rel = fetch_normal_path(path_relative(lock_root, lock_path))?
-    if !pkg_rel_path_valid(manifest_rel) || !pkg_rel_path_valid(lock_rel) {
+    if !pkg_rel_path_valid(manifest_rel) || !pkg_rel_path_valid(lock_rel) || lock_rel != "kova.lock" {
         return Err("transaction paths must remain relative to workspace root `" + lock_root + "`")
     }
     let manifest_before_id = driver_tool_snapshot_identity(manifest_snap)
@@ -1555,12 +1629,14 @@ fn pkg_publish_transaction(lock_root: String, manifest_path: String, manifest_sn
         owner_root: lock_root,
         manifest_rel: manifest_rel,
         lock_rel: lock_rel,
+        phase: "prepared",
         manifest_before_id: manifest_before_id,
         original_manifest: original,
         staged_manifest: updated,
         lock_existed: existing_lock_exists,
         lock_before_id: lock_before_id,
         lock_after_id: "",
+        rollback_lock_id: "",
         original_lock: existing_lock_text,
         staged_lock: if write_lock { next_lock_text } else { existing_lock_text },
     }
@@ -1569,7 +1645,7 @@ fn pkg_publish_transaction(lock_root: String, manifest_path: String, manifest_sn
     let tx_snap = tx_created.snapshot
     defer { if tx_snap != 0 { driver_tool_snapshot_drop(tx_snap) } }
     if tx_created.status != 0 {
-        if tx_created.status == 7 {
+        if tx_created.status == PKG_FS_UNSUPPORTED {
             return Err("kova add transactional publication is not yet supported on this platform (exclusive file creation unavailable)")
         }
         if tx_created.status < 0 && tx_snap != 0 {
@@ -1608,7 +1684,9 @@ fn pkg_publish_transaction(lock_root: String, manifest_path: String, manifest_sn
             let created = driver_tool_create_checked(lock_path, next_lock_text)
             new_lock_snap = created.snapshot
             if created.status != 0 {
-                let mut diag = if created.status < 0 {
+                let mut diag = if created.status == PKG_FS_UNSUPPORTED {
+                    "kova add transactional publication is not yet supported on this platform (exclusive file creation unavailable)"
+                } else if created.status < 0 {
                     "failed to finalize new kova.lock (status " + f"{created.status}" + ")"
                 } else {
                     "concurrent creation of kova.lock (status " + f"{created.status}" + "); mod.kova was not modified"
@@ -1634,6 +1712,7 @@ fn pkg_publish_transaction(lock_root: String, manifest_path: String, manifest_sn
             }
             tx.lock_after_id = driver_tool_snapshot_identity(new_lock_snap)
         }
+        tx.phase = "lock_published"
         tx_text = pkg_tx_update_journal(tx_path, tx_snap, tx_text, tx) catch error {
             let mut diag = error
             if existing_lock_exists {
@@ -1805,7 +1884,7 @@ fn pkg_add_command(req: PkgAddRequest, out: fn(String) -> bool, err: fn(String) 
         let allow_new = !req.offline || plan.source_kind == "path"
         let edited_member_pkg = if root != lock_root { project_name } else { "" }
         pkg_validate_existing_lock_preserved(existing_lock_text, outcome.lock_text, allow_new,
-            preserved, use_preserved, edited_member_pkg) catch error {
+            preserved, use_preserved, edited_member_pkg, lock_root, root) catch error {
             return pkg_failure(error, err)
         }
     }
