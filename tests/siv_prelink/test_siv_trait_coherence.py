@@ -249,6 +249,138 @@ class SivTraitCoherenceCliTests(unittest.TestCase):
         self.assertEqual(r2["canonical_key_hash"], "64082576fc751726")
         self.assertNotEqual(r1["canonical_key_hash"], r2["canonical_key_hash"])
 
+    def test_emit_bmeta_const_generic_and_composite_receivers(self):
+        # [P1 #5] Concrete const generic args emit RFC const terms, not unification vars.
+        doc_c = self.emit_bmeta({
+            "buf.kova": (
+                "package buf\n"
+                "pub trait Size { fn size(self) -> i64 }\n"
+                "pub struct Buffer[const N: usize] { pub dummy: i64 }\n"
+                "impl Size for Buffer[4] { fn size(self) -> i64 { return 4 } }\n"
+                "impl Size for Buffer[8] { fn size(self) -> i64 { return 8 } }\n"
+            ),
+        }, "buf.kova")
+        c_impls = doc_c["summary"]["impls"]
+        self.assertEqual(len(c_impls), 2)
+        c_keys = [r["canonical_key"] for r in c_impls]
+        for k in c_keys:
+            arg = k[1][1][0]
+            self.assertEqual(arg[0], "const", f"expected const term, got {arg}")
+        self.assertNotEqual(c_keys[0], c_keys[1])
+
+        # [P1 #6] Generic composite receiver args (slice/array/tuple) preserve binders.
+        doc_comp = self.emit_bmeta({
+            "comp.kova": (
+                "package comp\n"
+                "pub trait Tag { fn tag(self) -> i64 }\n"
+                "pub struct Wrap[T] { pub v: T }\n"
+                "impl[T] Tag for Wrap[[]T] { fn tag(self) -> i64 { return 1 } }\n"
+                "impl[T] Tag for Wrap[(T, i64)] { fn tag(self) -> i64 { return 2 } }\n"
+            ),
+        }, "comp.kova")
+        comp_impls = doc_comp["summary"]["impls"]
+        self.assertEqual(len(comp_impls), 2)
+        comp_args = sorted([r["canonical_key"][1][1][0] for r in comp_impls], key=lambda x: x[0])
+        self.assertEqual(comp_args[0], ["slice", [0]])
+        self.assertEqual(comp_args[1], ["tuple", [0, ["i64", []]]])
+
+    def test_source_three_way_overlap_reports_all_three_pairs(self):
+        with tempfile.TemporaryDirectory(prefix="siv-tri-ov-") as tmp:
+            root = Path(tmp)
+            src = root / "tri.kova"
+            src.write_text(
+                "package tri\n"
+                "pub trait Tr { fn f(self) -> i64 }\n"
+                "pub struct T { pub x: i64 }\n"
+                "impl Tr for T { fn f(self) -> i64 { return 1 } }\n"
+                "impl Tr for T { fn f(self) -> i64 { return 2 } }\n"
+                "impl Tr for T { fn f(self) -> i64 { return 3 } }\n",
+                encoding="utf-8",
+            )
+            res = self.run_kova("check", str(src), cwd=root)
+            self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual(res.stderr.count("error[E0721]"), 3, res.stderr)
+
+    def test_two_separate_dependency_bmeta_headers_overlap_detected_e0721(self):
+        # [P0 #1] Verify a published `.bmeta` dependency header (`owner_a.bmeta`) carrying
+        # a legal canonical impl record is audited together with the consumer's dependency
+        # closure (while keeping `owner_b.kova` so the trait declaration resolves).
+        with tempfile.TemporaryDirectory(prefix="siv-xdep-ov-") as tmp:
+            root = Path(tmp)
+            (root / "owner_b.kova").write_text(
+                "package owner_b\n"
+                "pub trait Tr { fn f(self) -> i64 }\n",
+                encoding="utf-8",
+            )
+            (root / "owner_a.kova").write_text(
+                "package owner_a\n"
+                "import owner_b.{Tr}\n"
+                "pub struct T { pub x: i64 }\n"
+                "impl Tr for T { fn f(self) -> i64 { return 1 } }\n",
+                encoding="utf-8",
+            )
+            res_a = self.run_kova("check", str(root / "owner_a.kova"), "--emit-bmeta", cwd=root)
+            self.assertEqual(res_a.returncode, 0, res_a.stderr)
+            doc_a = json.loads(res_a.stdout)
+            self.assertEqual(doc_a["summary"]["required_extensions"], ["siv_trait_coherence_v1"])
+            self.assertEqual(len(doc_a["summary"]["impls"]), 1)
+            (root / "owner_a.bmeta").write_text(res_a.stdout, encoding="utf-8")
+            (root / "owner_a.kova").unlink()
+            consumer = root / "consumer.kova"
+            consumer.write_text(
+                "package consumer\n"
+                "import owner_a.{T}\n"
+                "import owner_b.{Tr}\n"
+                "impl Tr for T { fn f(self) -> i64 { return 2 } }\n",
+                encoding="utf-8",
+            )
+            res_c = self.run_kova("check", str(consumer), cwd=root)
+            self.assertNotEqual(res_c.returncode, 0, res_c.stdout + res_c.stderr)
+            self.assertTrue("E0720" in res_c.stderr or "E0721" in res_c.stderr, res_c.stderr)
+
+    def test_cross_package_trait_impl_preserves_siv_canonical_trait_pkg(self):
+        # [P0 #4] When `consumer` implements `pkg/v2`'s trait `Tr` for its own local
+        # nominal type `Local`, `trait_pkg` and `canonical_key[0]` must use `pkg/v2`
+        # (never a `ki_<hash>` instance name).
+        with tempfile.TemporaryDirectory(prefix="siv-xpkg-id-") as tmp:
+            root = Path(tmp)
+            dep = root / "dep_v2"
+            (dep / "src").mkdir(parents=True)
+            (dep / "mod.kova").write_text('Mod { name: "pkg/v2", version: "2.0.0" }\n', encoding="utf-8")
+            (dep / "src/lib.kova").write_text(
+                "package dep_v2\n"
+                "pub trait Tr { fn f(self) -> i64 }\n",
+                encoding="utf-8",
+            )
+            app = root / "app"
+            (app / "src").mkdir(parents=True)
+            (app / "mod.kova").write_text(
+                'Mod {\n'
+                '  name: "app",\n'
+                '  version: "1.0.0",\n'
+                '  deps: { v2: { package: "pkg/v2", version: "2.0.0", path: "../dep_v2" } }\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            (app / "src/lib.kova").write_text(
+                "package app\n"
+                "import v2.{Tr}\n"
+                "pub struct Local { pub x: i64 }\n"
+                "impl Tr for Local { fn f(self) -> i64 { return self.x } }\n",
+                encoding="utf-8",
+            )
+            res = self.run_kova("check", str(app / "src/lib.kova"), "--emit-bmeta", cwd=app, timeout=60)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            doc = json.loads(res.stdout)
+            impls = doc["summary"]["impls"]
+            self.assertEqual(len(impls), 1)
+            rec = impls[0]
+            self.assertEqual(rec["trait_pkg"], "pkg/v2")
+            self.assertEqual(rec["type_pkg"], "app")
+            self.assertEqual(rec["impl_pkg"], "app")
+            self.assertEqual(rec["canonical_key"][0], oracle.package_symbol("pkg/v2", "Tr"))
+            self.assertNotIn("ki_", json.dumps(rec))
+
     def test_bmeta_load_validates_coherence_extensions_and_records(self):
         # Verify E0890/E0891/E0720/E0721 through the real compiler bmeta loader
         # when blake3 is available to re-sign the outer envelope digest.

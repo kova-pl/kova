@@ -1,8 +1,10 @@
 //! SIV trait coherence (`siv_trait_coherence_v1`, KOV-1368 / KOV-1540).
-//! Implements RFC canonical JSON encoding, FNV-1a-64 key hashing, package-symbol
-//! formation, origin span validation, first-order receiver pattern unification
-//! with occurs check, orphan checking, diamond deduplication, deterministic
-//! dual-source E0721 diagnostics, and `.bmeta` wire encode/decode validation.
+//! Implements RFC canonical JSON encoding, FNV-1a-64 key hashing, length-prefixed
+//! package symbol formation & strict parsing, origin path/span validation,
+//! first-order receiver pattern unification with separate (side, index) binders
+//! and occurs check, concrete const/composite encoding, orphan checking (E0720),
+//! diamond deduplication with full payload consistency (E0891), deterministic
+//! dual-source overlap diagnostics (E0721), and `.bmeta` wire validation (E0890/E0891).
 package stage1.kova_hir_coherence
 
 import kova_syntax_arena.{AstSpan}
@@ -11,7 +13,7 @@ import kova_hir_model
 import stage1.build_dag_json.{
     build_buf_new, build_buf_push_str, build_buf_push_byte, build_buf_as_str,
     build_i64_text, build_str_at, build_str_len, build_str_slice, build_str_eq,
-    build_json_raw, build_json_text, build_json_ws, build_json_string,
+    build_json_raw, build_json_ws, build_json_string,
     BuildJsonCursor,
 }
 import stage1.storage.vec.{DomainVec}
@@ -92,6 +94,50 @@ pub fn siv_fnv1a64_hex(text: String) -> String {
 pub fn siv_package_symbol(owner: String, name: String) -> String {
     return "$pkg." + build_i64_text(build_str_len(owner)) + "_" + owner +
         build_i64_text(build_str_len(name)) + "_" + name
+}
+
+fn siv_parse_len_prefix(sym: String, start: i64) -> Result[(i64, i64), String] {
+    let n = build_str_len(sym)
+    let mut pos = start
+    if pos >= n { return Err("E0891: truncated package symbol length prefix") }
+    let first = build_str_at(sym, pos)
+    if first < 49 || first > 57 {
+        return Err("E0891: invalid package symbol length prefix in `" + sym + "`")
+    }
+    let mut val: i64 = 0
+    while pos < n {
+        let ch = build_str_at(sym, pos)
+        if ch == 95 { return Ok((val, pos + 1)) }
+        if ch < 48 || ch > 57 {
+            return Err("E0891: non-digit in package symbol length prefix in `" + sym + "`")
+        }
+        let digit = ch - 48
+        if val > (9223372036854775807 - digit) / 10 {
+            return Err("E0891: package symbol length overflow")
+        }
+        val = val * 10 + digit
+        pos += 1
+    }
+    return Err("E0891: missing `_` in package symbol `" + sym + "`")
+}
+
+/// Strictly parse `$pkg.<owner_len>_<owner><name_len>_<name>` and return `(owner, name)`.
+pub fn siv_parse_package_symbol(sym: String) -> Result[(String, String), String] {
+    let n = build_str_len(sym)
+    if n <= 5 || !build_str_eq(build_str_slice(sym, 0, 5), "$pkg.") {
+        return Err("E0891: invalid `$pkg.` symbol `" + sym + "`")
+    }
+    let (owner_len, owner_start) = siv_parse_len_prefix(sym, 5)?
+    if owner_len > n - owner_start {
+        return Err("E0891: truncated owner in package symbol `" + sym + "`")
+    }
+    let owner = build_str_slice(sym, owner_start, owner_start + owner_len)
+    let (name_len, name_start) = siv_parse_len_prefix(sym, owner_start + owner_len)?
+    if name_len != n - name_start {
+        return Err("E0891: invalid name length in package symbol `" + sym + "`")
+    }
+    let name = build_str_slice(sym, name_start, name_start + name_len)
+    return Ok((owner, name))
 }
 
 pub fn siv_canonical_impl_id(impl_pkg: String, file: String, line: i64,
@@ -304,7 +350,14 @@ fn siv_is_lower_hex16(text: String) -> bool {
     return true
 }
 
-// ── First-Order Receiver Term Parser & Unification with Occurs Check ─────────
+fn siv_starts_with(text: String, prefix: String) -> bool {
+    let nt = build_str_len(text)
+    let np = build_str_len(prefix)
+    if nt < np { return false }
+    return build_str_eq(build_str_slice(text, 0, np), prefix)
+}
+
+// ── First-Order Receiver Term Parser & Unification (Separate Side/Var Keys) ──
 
 struct SivTermNode {
     is_var: bool,
@@ -313,6 +366,36 @@ struct SivTermNode {
     name: String,
     arg_start: i64,
     arg_len: i64,
+}
+
+struct SivVarBinding {
+    side: i64,
+    var_id: i64,
+    target_idx: i64,
+}
+
+fn siv_bind_find(bindings: DomainVec[SivVarBinding], side: i64, var_id: i64) -> Option[i64] {
+    let mut i: i64 = 0
+    while i < bindings.len() {
+        let b = bindings.index_get(i)
+        if b.side == side && b.var_id == var_id { return Some(b.target_idx) }
+        i += 1
+    }
+    return None
+}
+
+fn siv_bind_put(bindings: DomainVec[SivVarBinding], side: i64, var_id: i64, target_idx: i64) -> void {
+    let mut i: i64 = 0
+    while i < bindings.len() {
+        let b = bindings.index_get(i)
+        if b.side == side && b.var_id == var_id {
+            let mut bs = bindings
+            bs.set(i, SivVarBinding { side: side, var_id: var_id, target_idx: target_idx })
+            return
+        }
+        i += 1
+    }
+    bindings.push(SivVarBinding { side: side, var_id: var_id, target_idx: target_idx })
 }
 
 fn siv_parse_term_at(text: String, start: i64, side: i64, depth: i64,
@@ -371,18 +454,40 @@ fn siv_parse_term_at(text: String, start: i64, side: i64, depth: i64,
     return Ok((idx, pos))
 }
 
-fn siv_var_key(node: SivTermNode) -> i64 {
-    return node.side * 1000000 + node.var_id
+fn siv_validate_term_tree(idx: i64, nodes: DomainVec[SivTermNode],
+                          children: DomainVec[i64],
+                          next_var: DomainVec[i64]) -> Result[void, String] {
+    let n = nodes.index_get(idx)
+    if n.is_var {
+        let cur = next_var.index_get(0)
+        if n.var_id > cur {
+            return Err("E0891: receiver variables must be numbered consecutively from 0")
+        }
+        if n.var_id == cur {
+            let mut nv = next_var
+            nv.set(0, cur + 1)
+        }
+        return Ok(void)
+    }
+    if siv_starts_with(n.name, "$pkg.") {
+        let _parsed = siv_parse_package_symbol(n.name)?
+    }
+    let mut i: i64 = 0
+    while i < n.arg_len {
+        siv_validate_term_tree(children.index_get(n.arg_start + i), nodes, children, next_var)?
+        i += 1
+    }
+    return Ok(void)
 }
 
-fn siv_resolve_node(idx: i64, nodes: DomainVec[SivTermNode], bindings: DomainMap[i64, i64]) -> i64 {
+fn siv_resolve_node(idx: i64, nodes: DomainVec[SivTermNode],
+                    bindings: DomainVec[SivVarBinding]) -> i64 {
     let mut cur = idx
     let mut steps: i64 = 0
     while steps < 1024 {
         let n = nodes.index_get(cur)
         if !n.is_var { return cur }
-        let k = siv_var_key(n)
-        if let Some(next) = bindings.get(k) {
+        if let Some(next) = siv_bind_find(bindings, n.side, n.var_id) {
             cur = next
             steps += 1
         } else {
@@ -392,14 +497,14 @@ fn siv_resolve_node(idx: i64, nodes: DomainVec[SivTermNode], bindings: DomainMap
     return cur
 }
 
-fn siv_occurs(var_key: i64, term_idx: i64, nodes: DomainVec[SivTermNode],
-              children: DomainVec[i64], bindings: DomainMap[i64, i64]) -> bool {
+fn siv_occurs(side: i64, var_id: i64, term_idx: i64, nodes: DomainVec[SivTermNode],
+              children: DomainVec[i64], bindings: DomainVec[SivVarBinding]) -> bool {
     let r = siv_resolve_node(term_idx, nodes, bindings)
     let n = nodes.index_get(r)
-    if n.is_var { return siv_var_key(n) == var_key }
+    if n.is_var { return n.side == side && n.var_id == var_id }
     let mut i: i64 = 0
     while i < n.arg_len {
-        if siv_occurs(var_key, children.index_get(n.arg_start + i), nodes, children, bindings) {
+        if siv_occurs(side, var_id, children.index_get(n.arg_start + i), nodes, children, bindings) {
             return true
         }
         i += 1
@@ -408,13 +513,13 @@ fn siv_occurs(var_key: i64, term_idx: i64, nodes: DomainVec[SivTermNode],
 }
 
 fn siv_nodes_equal(a_idx: i64, b_idx: i64, nodes: DomainVec[SivTermNode],
-                   children: DomainVec[i64], bindings: DomainMap[i64, i64]) -> bool {
+                   children: DomainVec[i64], bindings: DomainVec[SivVarBinding]) -> bool {
     let a = siv_resolve_node(a_idx, nodes, bindings)
     let b = siv_resolve_node(b_idx, nodes, bindings)
     if a == b { return true }
     let na = nodes.index_get(a)
     let nb = nodes.index_get(b)
-    if na.is_var && nb.is_var { return siv_var_key(na) == siv_var_key(nb) }
+    if na.is_var && nb.is_var { return na.side == nb.side && na.var_id == nb.var_id }
     if na.is_var || nb.is_var { return false }
     if !build_str_eq(na.name, nb.name) || na.arg_len != nb.arg_len { return false }
     let mut i: i64 = 0
@@ -429,7 +534,7 @@ fn siv_nodes_equal(a_idx: i64, b_idx: i64, nodes: DomainVec[SivTermNode],
     return true
 }
 
-/// Exact first-order unification with independent binders per side and occurs check.
+/// Exact first-order unification with separate `(side, var_id)` binders and occurs check.
 pub fn siv_receiver_terms_overlap(left_json: String, right_json: String) -> Result[bool, String] {
     let nodes = DomainVec[SivTermNode].new()
     defer nodes.drop()
@@ -443,7 +548,7 @@ pub fn siv_receiver_terms_overlap(left_json: String, right_json: String) -> Resu
     if build_json_ws(right_json, rend) != build_str_len(right_json) {
         return Err("E0891: trailing bytes in right receiver term")
     }
-    let bindings = DomainMap[i64, i64].new()
+    let bindings = DomainVec[SivVarBinding].new()
     defer bindings.drop()
     let pending_a = DomainVec[i64].new()
     defer pending_a.drop()
@@ -466,9 +571,8 @@ pub fn siv_receiver_terms_overlap(left_json: String, right_json: String) -> Resu
         let na = nodes.index_get(a)
         let nb = nodes.index_get(b)
         if na.is_var {
-            let vk = siv_var_key(na)
-            if siv_occurs(vk, b, nodes, children, bindings) { return Ok(false) }
-            let _ = bindings.insert(vk, b)
+            if siv_occurs(na.side, na.var_id, b, nodes, children, bindings) { return Ok(false) }
+            siv_bind_put(bindings, na.side, na.var_id, b)
         } else {
             if !build_str_eq(na.name, nb.name) || na.arg_len != nb.arg_len { return Ok(false) }
             let mut i: i64 = 0
@@ -497,21 +601,6 @@ fn siv_term_to_canonical(idx: i64, nodes: DomainVec[SivTermNode], children: Doma
     }
     build_buf_push_str(out, "]]")
     return build_buf_as_str(out)
-}
-
-fn siv_canonicalize_receiver_term(raw: String) -> Result[(String, bool), String] {
-    let nodes = DomainVec[SivTermNode].new()
-    defer nodes.drop()
-    let children = DomainVec[i64].new()
-    defer children.drop()
-    let (root_idx, end_pos) = siv_parse_term_at(raw, 0, 0, 0, nodes, children)?
-    if build_json_ws(raw, end_pos) != build_str_len(raw) {
-        return Err("E0891: trailing bytes in receiver term")
-    }
-    let root = nodes.index_get(root_idx)
-    let is_nominal = !root.is_var && build_str_len(root.name) > 5 &&
-        build_str_eq(build_str_slice(root.name, 0, 5), "$pkg.")
-    return Ok((siv_term_to_canonical(root_idx, nodes, children), is_nominal))
 }
 
 // ── Canonical Impl Record Representation & Wire Codec ────────────────────────
@@ -583,7 +672,10 @@ pub fn siv_record_sort_key_less(a: SivImplRecord, b: SivImplRecord) -> bool {
 }
 
 pub fn siv_record_equal(a: SivImplRecord, b: SivImplRecord) -> bool {
-    return build_str_eq(a.trait_pkg, b.trait_pkg) &&
+    return build_str_eq(a.name, b.name) &&
+        build_str_eq(a.trait_disp, b.trait_disp) &&
+        build_str_eq(a.type_disp, b.type_disp) &&
+        build_str_eq(a.trait_pkg, b.trait_pkg) &&
         build_str_eq(a.type_pkg, b.type_pkg) &&
         build_str_eq(a.impl_pkg, b.impl_pkg) &&
         build_str_eq(a.file, b.file) &&
@@ -636,10 +728,29 @@ fn siv_read_required_str(obj: String, field: String) -> Result[String, String] {
     return Ok(decoded.value)
 }
 
+fn siv_verify_ownership_symbols(trait_pkg: String, type_pkg: String,
+                                trait_sym: String, recv_root_sym: String) -> Result[void, String] {
+    let (sym_tr_pkg, _sym_tr_name) = siv_parse_package_symbol(trait_sym)?
+    if !build_str_eq(trait_pkg, sym_tr_pkg) {
+        return Err("E0891: trait_pkg `" + trait_pkg + "` disagrees with canonical_key trait owner `" + sym_tr_pkg + "`")
+    }
+    let (sym_ty_pkg, _sym_ty_name) = siv_parse_package_symbol(recv_root_sym)?
+    if !build_str_eq(type_pkg, sym_ty_pkg) {
+        return Err("E0891: type_pkg `" + type_pkg + "` disagrees with canonical_key receiver owner `" + sym_ty_pkg + "`")
+    }
+    return Ok(void)
+}
+
 /// Strictly decode and verify a single `siv_trait_coherence_v1` record from `summary.impls`.
 pub fn siv_decode_impl_record(raw: String) -> Result[SivImplRecord, String] {
     if build_str_at(build_str_slice(raw, build_json_ws(raw, 0), build_str_len(raw)), 0) != 123 {
         return Err("E0891: canonical impl record must be an object")
+    }
+    let name_disp = siv_read_required_str(raw, "name")?
+    let tr_disp = siv_read_required_str(raw, "trait")?
+    let ty_disp = siv_read_required_str(raw, "type")?
+    if build_str_eq(name_disp, "") || build_str_eq(tr_disp, "") || build_str_eq(ty_disp, "") {
+        return Err("E0891: canonical impl declaration fields `name`, `trait`, `type` must be non-empty")
     }
     let trait_pkg = siv_read_required_str(raw, "trait_pkg")?
     let type_pkg = siv_read_required_str(raw, "type_pkg")?
@@ -676,9 +787,6 @@ pub fn siv_decode_impl_record(raw: String) -> Result[SivImplRecord, String] {
         return Err("E0891: canonical_key[0] must be a trait package symbol string")
     }
     let trait_sym = trait_dec.value
-    if build_str_len(trait_sym) <= 5 || !build_str_eq(build_str_slice(trait_sym, 0, 5), "$pkg.") {
-        return Err("E0891: canonical_key[0] must be a `$pkg.` symbol")
-    }
     kpos = build_json_ws(key_raw, trait_dec.end)
     if build_str_at(key_raw, kpos) != 44 {
         return Err("E0891: canonical_key must contain exactly 2 elements")
@@ -694,12 +802,16 @@ pub fn siv_decode_impl_record(raw: String) -> Result[SivImplRecord, String] {
        build_json_ws(key_raw, after_term + 1) != build_str_len(key_raw) {
         return Err("E0891: canonical_key must contain exactly 2 elements")
     }
-    let recv_json = siv_term_to_canonical(root_idx, nodes_tmp, kids_tmp)
     let root_node = nodes_tmp.index_get(root_idx)
-    if root_node.is_var || build_str_len(root_node.name) <= 5 ||
-       !build_str_eq(build_str_slice(root_node.name, 0, 5), "$pkg.") {
+    if root_node.is_var {
         return Err("E0891: canonical_key receiver root must be a nominal `$pkg.` constructor")
     }
+    let next_var = DomainVec[i64].new()
+    defer next_var.drop()
+    next_var.push(0)
+    siv_validate_term_tree(root_idx, nodes_tmp, kids_tmp, next_var)?
+    siv_verify_ownership_symbols(trait_pkg, type_pkg, trait_sym, root_node.name)?
+    let recv_json = siv_term_to_canonical(root_idx, nodes_tmp, kids_tmp)
     let expected_key = "[" + siv_canonical_json_str(trait_sym) + "," + recv_json + "]"
     let wire_hash = siv_read_required_str(raw, "canonical_key_hash")?
     if !siv_is_lower_hex16(wire_hash) {
@@ -710,39 +822,49 @@ pub fn siv_decode_impl_record(raw: String) -> Result[SivImplRecord, String] {
         return Err("E0891: canonical_key_hash mismatch")
     }
     let sort_raw = build_json_raw(raw, "sort_key")
-    let expected_sort = siv_sort_key_json(expected_hash, expected_key,
-        impl_pkg, file, line, column, end_line, end_column)
     if build_str_eq(sort_raw, "") {
         return Err("E0891: canonical impl record missing `sort_key`")
     }
-    // Compare canonical sort_key elements strictly (handling insignificant JSON whitespace).
+    // Compare decoded sort_key elements directly (zero native buffer leak risk on error).
     let sc = BuildJsonCursor.create(sort_raw)
     defer sc.close()
     sc.expect_array_start() catch { return Err("E0891: sort_key must be an array") }
-    let sbuf = build_buf_new()
-    build_buf_push_byte(sbuf, 91)
     let mut sidx: i64 = 0
+    let mut sort_ok = true
     while sc.next_array_elem() catch { return Err("E0891: malformed sort_key") } {
-        if sidx > 0 { build_buf_push_byte(sbuf, 44) }
-        if sidx < 4 {
-            let sv = sc.read_string() catch { return Err("E0891: sort_key string expected") }
-            build_buf_push_str(sbuf, siv_canonical_json_str(sv))
+        if sidx == 0 {
+            let sv = sc.read_string() catch { return Err("E0891: sort_key[0] string expected") }
+            if !build_str_eq(sv, expected_hash) { sort_ok = false }
+        } else if sidx == 1 {
+            let sv = sc.read_string() catch { return Err("E0891: sort_key[1] string expected") }
+            if !build_str_eq(sv, expected_key) { sort_ok = false }
+        } else if sidx == 2 {
+            let sv = sc.read_string() catch { return Err("E0891: sort_key[2] string expected") }
+            if !build_str_eq(sv, impl_pkg) { sort_ok = false }
+        } else if sidx == 3 {
+            let sv = sc.read_string() catch { return Err("E0891: sort_key[3] string expected") }
+            if !build_str_eq(sv, file) { sort_ok = false }
+        } else if sidx == 4 {
+            let nv = sc.read_raw_value() catch { return Err("E0891: sort_key[4] integer expected") }
+            if siv_parse_pos_int(nv)? != line { sort_ok = false }
+        } else if sidx == 5 {
+            let nv = sc.read_raw_value() catch { return Err("E0891: sort_key[5] integer expected") }
+            if siv_parse_pos_int(nv)? != column { sort_ok = false }
+        } else if sidx == 6 {
+            let nv = sc.read_raw_value() catch { return Err("E0891: sort_key[6] integer expected") }
+            if siv_parse_pos_int(nv)? != end_line { sort_ok = false }
+        } else if sidx == 7 {
+            let nv = sc.read_raw_value() catch { return Err("E0891: sort_key[7] integer expected") }
+            if siv_parse_pos_int(nv)? != end_column { sort_ok = false }
         } else {
-            let nv = sc.read_raw_value() catch { return Err("E0891: sort_key integer expected") }
-            let iv = siv_parse_pos_int(nv)?
-            build_buf_push_str(sbuf, build_i64_text(iv))
+            return Err("E0891: sort_key must contain exactly 8 elements")
         }
         sidx += 1
     }
     sc.expect_eof() catch { return Err("E0891: trailing bytes in sort_key") }
-    build_buf_push_byte(sbuf, 93)
-    let norm_sort = build_buf_as_str(sbuf)
-    if sidx != 8 || !build_str_eq(norm_sort, expected_sort) {
+    if sidx != 8 || !sort_ok {
         return Err("E0891: sort_key mismatch")
     }
-    let name_disp = build_json_text(raw, "name")
-    let tr_disp = build_json_text(raw, "trait")
-    let ty_disp = build_json_text(raw, "type")
     return Ok(SivImplRecord {
         name: name_disp,
         trait_disp: tr_disp,
@@ -880,11 +1002,12 @@ fn siv_sort_records_by_sort_key(recs: DomainVec[SivImplRecord]) -> void {
     }
 }
 
-/// Audit a set of canonical impl records matching the RFC & Python reference oracle:
-/// 1. Check orphan rule (`impl_pkg == trait_pkg || impl_pkg == type_pkg`) -> E0720.
-/// 2. Deduplicate legal records by `canonical_impl_id`; reject mismatched payloads -> E0891.
-/// 3. Sort unique legal records by origin tuple and compare every unordered pair -> E0721.
-/// 4. Return canonical LF-terminated diagnostics and `legal_impls` sorted by `sort_key`.
+/// Audit canonical impl records matching the RFC & Python reference oracle:
+/// 1. Verify ownership fields match length-prefixed symbols in canonical_key -> E0891.
+/// 2. Check orphan rule (`impl_pkg == trait_pkg || impl_pkg == type_pkg`) -> E0720.
+/// 3. Deduplicate legal records by `canonical_impl_id`; reject mismatched payloads -> E0891.
+/// 4. Sort unique legal records by origin tuple and compare every unordered pair -> E0721.
+/// 5. Return canonical LF-terminated diagnostics and `legal_impls` sorted by `sort_key`.
 pub fn siv_audit_impl_records(records: DomainVec[SivImplRecord]) -> Result[SivAuditResult, String] {
     let orphans = DomainVec[SivImplRecord].new()
     defer orphans.drop()
@@ -899,6 +1022,36 @@ pub fn siv_audit_impl_records(records: DomainVec[SivImplRecord]) -> Result[SivAu
     let mut i: i64 = 0
     while i < records.len() {
         let rec = records.index_get(i)
+        // Re-verify canonical ownership symbols before trusting trait_pkg / type_pkg.
+        let nodes_v = DomainVec[SivTermNode].new()
+        let kids_v = DomainVec[i64].new()
+        let parsed_root = siv_parse_term_at(rec.receiver_term_json, 0, 0, 0, nodes_v, kids_v) catch err {
+            nodes_v.drop()
+            kids_v.drop()
+            return Err(err)
+        }
+        let (ridx, rend) = parsed_root
+        if build_json_ws(rec.receiver_term_json, rend) != build_str_len(rec.receiver_term_json) {
+            nodes_v.drop()
+            kids_v.drop()
+            return Err("E0891: trailing bytes in canonical receiver term")
+        }
+        let rnode = nodes_v.index_get(ridx)
+        if rnode.is_var {
+            nodes_v.drop()
+            kids_v.drop()
+            return Err("E0891: receiver root must be a nominal `$pkg.` constructor")
+        }
+        let own_res = siv_verify_ownership_symbols(rec.trait_pkg, rec.type_pkg, rec.trait_sym, rnode.name)
+        nodes_v.drop()
+        kids_v.drop()
+        own_res?
+
+        let exp_id = siv_canonical_impl_id(rec.impl_pkg, rec.file, rec.line, rec.column, rec.end_line, rec.end_column)
+        if !build_str_eq(rec.canonical_impl_id, exp_id) {
+            return Err("E0891: canonical_impl_id does not match record origin")
+        }
+
         if !build_str_eq(rec.impl_pkg, rec.trait_pkg) && !build_str_eq(rec.impl_pkg, rec.type_pkg) {
             if !orphan_seen.contains(rec.canonical_impl_id) {
                 let _ = orphan_seen.insert(rec.canonical_impl_id, true)
@@ -961,7 +1114,7 @@ pub fn siv_audit_impl_records(records: DomainVec[SivImplRecord]) -> Result[SivAu
     })
 }
 
-// ── HIR -> Canonical `siv_trait_coherence_v1` JSON Encoder ───────────────────
+// ── HIR -> Canonical `siv_trait_coherence_v1` Encoder ────────────────────────
 
 fn siv_var_index(vars: DomainVec[i64], param_idx: i64) -> i64 {
     let mut i: i64 = 0
@@ -974,28 +1127,60 @@ fn siv_var_index(vars: DomainVec[i64], param_idx: i64) -> i64 {
     return id
 }
 
+fn siv_resolve_canonical_pkg(hir: TypedHir, raw_pkg: String, impl_pkg: String,
+                             pkg_id_map: DomainMap[String, String]) -> String {
+    if build_str_eq(raw_pkg, "") || build_str_eq(raw_pkg, hir.module.pkg_name) {
+        return impl_pkg
+    }
+    if let Some(mapped) = pkg_id_map.get(raw_pkg) {
+        if !build_str_eq(mapped, "") { return mapped }
+    }
+    if let Some(attr) = hir.attributes.get("$siv_pkg$" + raw_pkg) {
+        if !build_str_eq(attr, "") { return attr }
+    }
+    return raw_pkg
+}
+
+fn siv_encode_const_term(scalar: String, bits: String) -> String {
+    return "[\"const\",[[" + siv_canonical_json_str(scalar) + ",[]],[" +
+        siv_canonical_json_str(bits) + ",[]]]]"
+}
+
 fn siv_encode_term_json(hir: TypedHir, tid: TypeId, impl_pkg: String,
+                        pkg_id_map: DomainMap[String, String],
                         vars: DomainVec[i64], depth: i64) -> Result[String, String] {
     if depth > 64 { return Err("E0891: receiver type nesting limit exceeded") }
     if tid == HIR_NONE { return Ok("[\"void\",[]]") }
     let r = hir.pool.type_row(tid)
     if r.kind == HIR_TY_PARAM {
+        let pname = hir.pool.sym_text(r.name_sym)
+        // Concrete const generic arguments are interned as HIR_TY_PARAM with `$const$N`.
+        // Encode them as RFC const terms BEFORE variable numbering so Buffer[4] != Buffer[8].
+        if siv_starts_with(pname, "$const$") {
+            let bits = build_str_slice(pname, 7, build_str_len(pname))
+            let scalar = if r.tag_bits == 1 && r.second != HIR_NONE {
+                hir.pool.canonical_type_key(r.second)
+            } else {
+                "u32"
+            }
+            return Ok(siv_encode_const_term(scalar, bits))
+        }
         return Ok(build_i64_text(siv_var_index(vars, hir_i64(r.first))))
     }
     if r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM {
-        let mut tpkg = hir.pool.sym_text(r.pkg_sym)
+        let mut raw_pkg = hir.pool.sym_text(r.pkg_sym)
         let mut tname = hir.pool.sym_text(r.name_sym)
         if r.def_id != HIR_NONE && hir_i64(r.def_id) < hir.types.len() {
             let td = hir.types.index_get(hir_i64(r.def_id))
             if !td.is_imported && td.pkg_sym == hir.module.pkg_sym {
-                tpkg = impl_pkg
+                raw_pkg = hir.module.pkg_name
             } else {
                 let dpkg = hir.pool.sym_text(td.pkg_sym)
-                if !build_str_eq(dpkg, "") { tpkg = dpkg }
+                if !build_str_eq(dpkg, "") { raw_pkg = dpkg }
             }
             tname = hir.pool.sym_text(td.name_sym)
         }
-        if build_str_eq(tpkg, "") { tpkg = impl_pkg }
+        let tpkg = siv_resolve_canonical_pkg(hir, raw_pkg, impl_pkg, pkg_id_map)
         let sym = siv_package_symbol(tpkg, tname)
         let out = build_buf_new()
         build_buf_push_byte(out, 91)
@@ -1005,24 +1190,24 @@ fn siv_encode_term_json(hir: TypedHir, tid: TypeId, impl_pkg: String,
         while ai < hir_i64(r.extra_len) {
             if ai > 0 { build_buf_push_byte(out, 44) }
             let arg_tid = hir.pool.extra_at(r.extra_start + hir_u32(ai))
-            build_buf_push_str(out, siv_encode_term_json(hir, arg_tid, impl_pkg, vars, depth + 1)?)
+            build_buf_push_str(out, siv_encode_term_json(hir, arg_tid, impl_pkg, pkg_id_map, vars, depth + 1)?)
             ai += 1
         }
         build_buf_push_str(out, "]]")
         return Ok(build_buf_as_str(out))
     }
     if r.kind == HIR_TY_OPT {
-        let inner = siv_encode_term_json(hir, r.first, impl_pkg, vars, depth + 1)?
+        let inner = siv_encode_term_json(hir, r.first, impl_pkg, pkg_id_map, vars, depth + 1)?
         return Ok("[\"Option\",[" + inner + "]]")
     }
     if r.kind == HIR_TY_RES {
-        let ok_t = siv_encode_term_json(hir, r.first, impl_pkg, vars, depth + 1)?
-        let err_t = siv_encode_term_json(hir, r.second, impl_pkg, vars, depth + 1)?
+        let ok_t = siv_encode_term_json(hir, r.first, impl_pkg, pkg_id_map, vars, depth + 1)?
+        let err_t = siv_encode_term_json(hir, r.second, impl_pkg, pkg_id_map, vars, depth + 1)?
         return Ok("[\"Result\",[" + ok_t + "," + err_t + "]]")
     }
     if r.kind == HIR_TY_ERRUNION {
-        let ok_t = siv_encode_term_json(hir, r.first, impl_pkg, vars, depth + 1)?
-        let err_t = siv_encode_term_json(hir, r.second, impl_pkg, vars, depth + 1)?
+        let ok_t = siv_encode_term_json(hir, r.first, impl_pkg, pkg_id_map, vars, depth + 1)?
+        let err_t = siv_encode_term_json(hir, r.second, impl_pkg, pkg_id_map, vars, depth + 1)?
         return Ok("[\"error_union\",[" + ok_t + "," + err_t + "]]")
     }
     if r.kind == HIR_TY_REF {
@@ -1033,8 +1218,50 @@ fn siv_encode_term_json(hir: TypedHir, tid: TypeId, impl_pkg: String,
         } else {
             "ref"
         }
-        let inner = siv_encode_term_json(hir, r.first, impl_pkg, vars, depth + 1)?
+        let inner = siv_encode_term_json(hir, r.first, impl_pkg, pkg_id_map, vars, depth + 1)?
         return Ok("[" + siv_canonical_json_str(ctor) + ",[" + inner + "]]")
+    }
+    if r.kind == HIR_TY_SLICE {
+        let inner = siv_encode_term_json(hir, r.first, impl_pkg, pkg_id_map, vars, depth + 1)?
+        return Ok("[\"slice\",[" + inner + "]]")
+    }
+    if r.kind == HIR_TY_SLICE_MUT {
+        let inner = siv_encode_term_json(hir, r.first, impl_pkg, pkg_id_map, vars, depth + 1)?
+        return Ok("[\"slice mut\",[" + inner + "]]")
+    }
+    if r.kind == HIR_TY_PTR {
+        let inner = siv_encode_term_json(hir, r.first, impl_pkg, pkg_id_map, vars, depth + 1)?
+        return Ok("[\"ptr\",[" + inner + "]]")
+    }
+    if r.kind == HIR_TY_PTR_MUT {
+        let inner = siv_encode_term_json(hir, r.first, impl_pkg, pkg_id_map, vars, depth + 1)?
+        return Ok("[\"ptr mut\",[" + inner + "]]")
+    }
+    if r.kind == HIR_TY_MAYBE_UNINIT {
+        let inner = siv_encode_term_json(hir, r.first, impl_pkg, pkg_id_map, vars, depth + 1)?
+        return Ok("[\"MaybeUninit\",[" + inner + "]]")
+    }
+    if r.kind == HIR_TY_ARRAY {
+        let inner = siv_encode_term_json(hir, r.first, impl_pkg, pkg_id_map, vars, depth + 1)?
+        let len_term = if (r.second & 3221225472) == 3221225472 {
+            siv_encode_term_json(hir, r.second & 1073741823, impl_pkg, pkg_id_map, vars, depth + 1)?
+        } else {
+            siv_encode_const_term("usize", build_i64_text(hir_i64(r.second)))
+        }
+        return Ok("[\"array\",[" + inner + "," + len_term + "]]")
+    }
+    if r.kind == HIR_TY_TUPLE {
+        let out = build_buf_new()
+        build_buf_push_str(out, "[\"tuple\",[")
+        let mut ti: i64 = 0
+        while ti < hir_i64(r.extra_len) {
+            if ti > 0 { build_buf_push_byte(out, 44) }
+            let elem_tid = hir.pool.extra_at(r.extra_start + hir_u32(ti))
+            build_buf_push_str(out, siv_encode_term_json(hir, elem_tid, impl_pkg, pkg_id_map, vars, depth + 1)?)
+            ti += 1
+        }
+        build_buf_push_str(out, "]]")
+        return Ok(build_buf_as_str(out))
     }
     if r.kind <= HIR_TY_MEM {
         let atom = hir.pool.canonical_type_key(tid)
@@ -1051,14 +1278,15 @@ fn siv_is_derive_placeholder(hir: TypedHir, im: HirImplDef, td: HirTypeDef) -> b
         td.span.tok_end == im.span.tok_end
 }
 
-/// Collect public nominal trait impl records for a package into a sorted JSON array
-/// conforming to `siv_trait_coherence_v1`.
-pub fn siv_collect_hir_impls_json(hir: TypedHir, impl_pkg: String,
+/// Collect public nominal trait impl records for a package as `DomainVec[SivImplRecord]`.
+pub fn siv_collect_hir_impls_recs(hir: TypedHir, impl_pkg: String,
+                                  pkg_id_map: DomainMap[String, String],
                                   file_paths: DomainMap[i64, String],
                                   file_contents: DomainMap[i64, String],
-                                  pkg_root: String) -> Result[String, String] {
+                                  pkg_root: String) -> Result[DomainVec[SivImplRecord], String] {
     let recs = DomainVec[SivImplRecord].new()
-    defer recs.drop()
+    let mut ok = false
+    defer { if !ok { recs.drop() } }
     let mut ii: i64 = 0
     while ii < hir.impls.len() {
         let im = hir.impls.index_get(ii)
@@ -1071,31 +1299,23 @@ pub fn siv_collect_hir_impls_json(hir: TypedHir, impl_pkg: String,
         let td = hir.types.index_get(hir_i64(trow.def_id))
         if siv_is_derive_placeholder(hir, im, td) { continue }
         if !td.is_pub { continue }
-        let mut type_pkg = if !td.is_imported && td.pkg_sym == hir.module.pkg_sym {
-            impl_pkg
+        let raw_type_pkg = if !td.is_imported && td.pkg_sym == hir.module.pkg_sym {
+            hir.module.pkg_name
         } else {
             hir.pool.sym_text(td.pkg_sym)
         }
-        if build_str_eq(type_pkg, "") { type_pkg = impl_pkg }
+        let type_pkg = siv_resolve_canonical_pkg(hir, raw_type_pkg, impl_pkg, pkg_id_map)
         let trait_id = hir.impl_trait_ids.get(hir_i64(im.def_id)) ?? HIR_NONE
         if trait_id == HIR_NONE || hir_i64(trait_id) >= hir.traits.len() { continue }
         let tr = hir.traits.index_get(hir_i64(trait_id))
         if !tr.is_pub { continue }
-        let trait_pkg = if !tr.is_imported {
-            let attr_pkg = hir.attributes.get("$tr_pkg$" + hir_fmt_u32(trait_id)) ?? ""
-            if build_str_eq(attr_pkg, "") || build_str_eq(attr_pkg, hir.module.pkg_name) {
-                impl_pkg
-            } else {
-                attr_pkg
-            }
-        } else {
-            hir.attributes.get("$tr_pkg$" + hir_fmt_u32(trait_id)) ?? impl_pkg
-        }
+        let raw_trait_pkg = hir.attributes.get("$tr_pkg$" + hir_fmt_u32(trait_id)) ?? (if !tr.is_imported { hir.module.pkg_name } else { "" })
+        let trait_pkg = siv_resolve_canonical_pkg(hir, raw_trait_pkg, impl_pkg, pkg_id_map)
         let trait_name = hir.pool.sym_text(tr.name_sym)
         let type_name = hir.pool.sym_text(td.name_sym)
         let trait_sym = siv_package_symbol(trait_pkg, trait_name)
         let vars = DomainVec[i64].new()
-        let recv_json = siv_encode_term_json(hir, target_tid, impl_pkg, vars, 0) catch err {
+        let recv_json = siv_encode_term_json(hir, target_tid, impl_pkg, pkg_id_map, vars, 0) catch err {
             vars.drop()
             return Err(err)
         }
@@ -1117,6 +1337,19 @@ pub fn siv_collect_hir_impls_json(hir: TypedHir, impl_pkg: String,
             trait_sym, recv_json))
     }
     siv_sort_records_by_sort_key(recs)
+    ok = true
+    return Ok(recs)
+}
+
+/// Collect public nominal trait impl records for a package into a sorted JSON array
+/// conforming to `siv_trait_coherence_v1`.
+pub fn siv_collect_hir_impls_json(hir: TypedHir, impl_pkg: String,
+                                  pkg_id_map: DomainMap[String, String],
+                                  file_paths: DomainMap[i64, String],
+                                  file_contents: DomainMap[i64, String],
+                                  pkg_root: String) -> Result[String, String] {
+    let recs = siv_collect_hir_impls_recs(hir, impl_pkg, pkg_id_map, file_paths, file_contents, pkg_root)?
+    defer recs.drop()
     let out = build_buf_new()
     build_buf_push_byte(out, 91)
     let mut ri: i64 = 0
@@ -1129,8 +1362,8 @@ pub fn siv_collect_hir_impls_json(hir: TypedHir, impl_pkg: String,
     return Ok(build_buf_as_str(out))
 }
 
-/// Validate `summary.required_extensions`, `summary.impls`, orphan rules (E0720),
-/// diamond deduplication / consistency (E0891), and overlap rules (E0721).
+/// Validate `summary.required_extensions`, `summary.impls`, ownership symbols (E0891),
+/// orphan rules (E0720), diamond deduplication / consistency (E0891), and overlap rules (E0721).
 /// Legacy summaries without `required_extensions` are accepted as a no-op.
 pub fn siv_validate_summary_coherence(summary: String) -> Result[void, String] {
     let (has_ext, recs) = siv_decode_summary_impls(summary, false)?

@@ -857,9 +857,15 @@ fn hir_unify_deref(hir: TypedHir, term: UnifyTerm, subst: DomainMap[i64, UnifyTe
     return cur
 }
 
+fn hir_is_concrete_const_param(hir: TypedHir, tid: TypeId) -> bool {
+    let r = hir.pool.type_row(tid)
+    return r.kind == HIR_TY_PARAM && str_starts_with(hir.pool.sym_text(r.name_sym), "$const$")
+}
+
 fn hir_unify_occurs(hir: TypedHir, var_key: i64, term: UnifyTerm, subst: DomainMap[i64, UnifyTerm]) -> bool {
     let cur = hir_unify_deref(hir, term, subst)
     if cur.tid == HIR_NONE { return false }
+    if hir_is_concrete_const_param(hir, cur.tid) { return false }
     let r = hir.pool.type_row(cur.tid)
     if r.kind == HIR_TY_PARAM {
         return (cur.side * 100000 + hir_i64(r.first)) == var_key
@@ -911,19 +917,25 @@ fn hir_unify_terms(hir: TypedHir, a: UnifyTerm, b: UnifyTerm, subst: DomainMap[i
     if da.tid == HIR_NONE || db.tid == HIR_NONE { return false }
     let ra = hir.pool.type_row(da.tid)
     let rb = hir.pool.type_row(db.tid)
-    if ra.kind == HIR_TY_PARAM {
+    let a_const = hir_is_concrete_const_param(hir, da.tid)
+    let b_const = hir_is_concrete_const_param(hir, db.tid)
+    if a_const && b_const {
+        return str_eq(hir.pool.sym_text(ra.name_sym), hir.pool.sym_text(rb.name_sym))
+    }
+    if ra.kind == HIR_TY_PARAM && !a_const {
         let ka = da.side * 100000 + hir_i64(ra.first)
-        if rb.kind == HIR_TY_PARAM && (db.side * 100000 + hir_i64(rb.first)) == ka { return true }
+        if rb.kind == HIR_TY_PARAM && !b_const && (db.side * 100000 + hir_i64(rb.first)) == ka { return true }
         if hir_unify_occurs(hir, ka, db, subst) { return false }
         let _ = subst.insert(ka, db)
         return true
     }
-    if rb.kind == HIR_TY_PARAM {
+    if rb.kind == HIR_TY_PARAM && !b_const {
         let kb = db.side * 100000 + hir_i64(rb.first)
         if hir_unify_occurs(hir, kb, da, subst) { return false }
         let _ = subst.insert(kb, da)
         return true
     }
+    if a_const || b_const { return false }
     if da.tid == db.tid { return true }
     if ra.kind != rb.kind { return false }
     if ra.kind <= HIR_TY_UNKNOWN { return da.tid == db.tid }
@@ -3396,38 +3408,32 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 }
                 if !is_orphan && !str_eq(trait_name, "") && !hir.pool.is_error_or_unknown(target_tid) && !any_trait_arg_err {
                     let tgroup = hir_impl_trait_group_key(impl_trait_id, trait_name)
-                    let mut overlaps = false
                     let mut si: i64 = 0
                     while si < seen_impl_heads.len() {
                         let prev = seen_impl_heads.index_get(si)
                         if str_eq(prev.trait_key, tgroup) &&
                            hir_impl_heads_overlap(hir, prev, seen_impl_args, target_tid, trait_args) {
-                            overlaps = true
-                            break
+                            hir.diags.error("E0721", decl.span,
+                                "duplicate implementation of trait `" + trait_name + "` for type `" +
+                                hir.pool.canonical_type_key(target_tid) + "` (candidates at " +
+                                hir_impl_location(hir, prev.impl_id) + " and " +
+                                hir_decl_location(hir.module.pkg_name, decl.span) + ")")
                         }
                         si += 1
                     }
-                    if overlaps {
-                        hir.diags.error("E0721", decl.span,
-                            "duplicate implementation of trait `" + trait_name + "` for type `" +
-                            hir.pool.canonical_type_key(target_tid) + "` (candidates at " +
-                            hir_impl_location(hir, seen_impl_heads.index_get(si).impl_id) + " and " +
-                            hir_decl_location(hir.module.pkg_name, decl.span) + ")")
-                    } else {
-                        let a_start = seen_impl_args.len()
-                        let mut ai: i64 = 0
-                        while ai < trait_args.len() {
-                            seen_impl_args.push(trait_args.index_get(ai))
-                            ai += 1
-                        }
-                        seen_impl_heads.push(SeenImplHead {
-                            impl_id: impl_id,
-                            trait_key: tgroup,
-                            target_tid: target_tid,
-                            arg_start: a_start,
-                            arg_len: trait_args.len()
-                        })
+                    let a_start = seen_impl_args.len()
+                    let mut ai: i64 = 0
+                    while ai < trait_args.len() {
+                        seen_impl_args.push(trait_args.index_get(ai))
+                        ai += 1
                     }
+                    seen_impl_heads.push(SeenImplHead {
+                        impl_id: impl_id,
+                        trait_key: tgroup,
+                        target_tid: target_tid,
+                        arg_start: a_start,
+                        arg_len: trait_args.len()
+                    })
                 }
                 let assoc_start = all_impl_assoc_names.len()
                 let seen_impl_assocs = DomainMap[String, bool].with_capacity(4)
