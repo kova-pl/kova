@@ -227,6 +227,67 @@ static void exercise(int op, rt053_hook_t point, unsigned leases, bool delay) {
 
 extern void* kova_sl_sched_alloc(size_t, size_t);
 
+#ifdef KOVA_RT_TEST_HOOKS
+extern int32_t kova_sl_wait_wake_cancel(void*);
+extern int32_t kova_sl_wait_wake_gen(void*, int32_t, uint32_t);
+extern uint32_t kova_sl_task_begin_wait_gen_task(struct sl_task_view*);
+extern void kova_sl_legacy_idle(void*, bool);
+extern void (*kova_sl_test_cancel_interleave)(void*, bool);
+
+static uint64_t delayed_lease;
+static bool invalidate;
+
+static void switch_to_legacy(void* task, bool draining) {
+    if (draining) {
+        /* The other canceler can drop its lease without taking S_GATE. */
+        CHECK(delayed_lease && kova_tc_inflight(kova_sl_tc_load(task)) == 1);
+        CHECK(!kova_sl_tc_cancel_lease_release(task, delayed_lease));
+        delayed_lease = 0;
+        return;
+    }
+    /* After dispatch chose atomic, resume the owner and park it again
+     * before either canceler increments the lease count. */
+    CHECK(kova_sl_task_get_wait_mode(task) == KOVA_WAIT_MODE_ATOMIC);
+    uint64_t gen = kova_tc_gen(kova_sl_tc_load(task));
+    CHECK(kova_sl_tc_wake_gen(task, gen) == KOVA_TC_WAKE_PUBLISH);
+    CHECK(kova_sl_tc_claim_scheduled(task));
+    kova_sl_task_set_wait_mode(task, KOVA_WAIT_MODE_LEGACY, 0);
+    if (invalidate) CHECK(kova_sl_task_begin_wait_gen_task(task));
+    kova_sl_legacy_idle(task, true);
+    kova_sl_tc_force_parked_locked(task);
+    CHECK(kova_sl_tc_cancel_request(task, NULL, &delayed_lease) == KOVA_TC_CANCEL_LEASED);
+}
+
+static void stale_cancel(bool by_gen, bool change_gen) {
+    keel_sl_sched_layout_t* s = kova_sl_sched_alloc(176, 1);
+    CHECK(s);
+    void* t = kova_sl_task_alloc_for_sched(s, 256);
+    CHECK(t && kova_sl_tc_claim_scheduled(t));
+    uint32_t wait_gen = kova_sl_task_begin_wait_gen_task(t);
+    uint64_t gen = kova_sl_tc_begin_arm(t, NULL);
+    CHECK(wait_gen && gen);
+    kova_sl_task_set_wait_mode(t, KOVA_WAIT_MODE_ATOMIC, gen);
+    CHECK(kova_sl_tc_commit_park(t, gen) == KOVA_TC_PARK_PARKED);
+
+    invalidate = change_gen;
+    kova_sl_test_cancel_interleave = switch_to_legacy;
+    int32_t result = by_gen ? kova_sl_wait_wake_gen(t, -1073741824, wait_gen)
+                            : kova_sl_wait_wake_cancel(t);
+    CHECK(result == !change_gen && s->ready_count == !change_gen);
+    CHECK(delayed_lease && kova_tc_inflight(kova_sl_tc_load(t)) == 1);
+    if (change_gen) CHECK(kova_sl_wait_wake_cancel(t) == 1);
+    CHECK(s->ready_count == 1 && s->ready_head == (uintptr_t)t && s->ready_tail == (uintptr_t)t);
+    /* The workerless queue lets us drive the gated scheduler step directly. */
+    kova_sl_tc_force_scheduled_locked(t);
+    kova_sl_test_cancel_interleave = NULL;
+    CHECK(!delayed_lease && !kova_tc_inflight(kova_sl_tc_load(t)));
+    CHECK(kova_sl_tc_is_cancel_requested(t) && kova_sl_tc_claim_scheduled(t));
+    CHECK(kova_sl_tc_complete_direct(t));
+    kova_sl_task_free(t);
+    kova_sl_sched_free(s);
+}
+#endif
+
 static void boundaries(void) {
     void* s = kova_sl_sched_alloc(176, 2);
     void* t = kova_sl_task_alloc_for_sched(s, 256);
@@ -257,6 +318,9 @@ int main(void) {
     uint64_t word = kova_tc_pack(KOVA_TC_ARMING, true, 1, KOVA_TC_GEN_MAX);
     CHECK(kova_tc_gen(word) == KOVA_TC_GEN_MAX && kova_tc_inflight(word) == 1);
 #ifdef KOVA_RT_TEST_HOOKS
+    stale_cancel(false, false);
+    stale_cancel(true, false);
+    stale_cancel(true, true);
     kova_sl_wave2_stats_enable(true);
     for (int op = 0; op < 3; ++op) {
         scenario = NORMAL;

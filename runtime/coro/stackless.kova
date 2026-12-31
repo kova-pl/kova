@@ -647,14 +647,26 @@ fn sl_wait_wake_cancel(task: usize) -> i32 {
     if task == 0 { return 0 }
     unsafe { kova_sl_mark_canceled(task) }
     if unsafe { kova_sl_task_get_wait_mode(task) } == 1 {
-        return if unsafe { kova_sl_task_cancel_atomic(task, false) } { 1 } else { 0 }
+        if unsafe { kova_sl_task_cancel_atomic(task, false) } { return 1 }
     }
     let sched = sl_read[usize](task, T_SCHED)
     if sched == 0 { return 0 }
     sl_lock(sched)
+    return sl_cancel_locked(sched, task, 0)
+}
+
+// Enter with S_GATE held. A stale atomic canceler drops its lease before
+// falling back here. Revalidate generation after every gap in gate ownership.
+fn sl_cancel_locked(sched: usize, task: usize, expected_gen: u32) -> i32 {
     if unsafe { kova_sl_task_get_wait_mode(task) } == 1 {
         sl_unlock(sched)
-        return if unsafe { kova_sl_task_cancel_atomic(task, false) } { 1 } else { 0 }
+        if unsafe { kova_sl_task_cancel_atomic(task, false) } { return 1 }
+        sl_lock(sched)
+        if unsafe { kova_sl_task_get_wait_mode(task) } == 1 ||
+            (expected_gen != 0 && unsafe { kova_sl_task_wait_gen(ptr.from_addr[*mut SlTaskOpaque](task)) } != expected_gen) {
+            sl_unlock(sched)
+            return 0
+        }
     }
     if atomic_load_u8(task + T_WAIT_ARMED, .Acquire) != 0 {
         // Increment T_CANCEL_INFLIGHT BEFORE clearing T_WAIT_ARMED so any reader
@@ -690,34 +702,13 @@ fn sl_wait_wake_gen(task: usize, status: i32, expected_gen: u32) -> i32 {
         sl_unlock(sched)
         return 0
     }
-    if status == CANCEL_WAKE_STATUS { unsafe { kova_sl_mark_canceled(task) } }
+    if status == CANCEL_WAKE_STATUS {
+        unsafe { kova_sl_mark_canceled(task) }
+        return sl_cancel_locked(sched, task, expected_gen)
+    }
     if unsafe { kova_sl_task_get_wait_mode(task) } == 1 {
         sl_unlock(sched)
-        if status != CANCEL_WAKE_STATUS { return 0 }
-        return if unsafe { kova_sl_task_cancel_atomic(task, false) } { 1 } else { 0 }
-    }
-    if status == CANCEL_WAKE_STATUS {
-        if atomic_load_u8(task + T_WAIT_ARMED, .Acquire) != 0 {
-            let prev_in = atomic_load_u32(task + T_CANCEL_INFLIGHT, .Acquire)
-            atomic_store_u32(task + T_CANCEL_INFLIGHT, prev_in + 1, .Release)
-            atomic_store_u8(task + T_WAIT_ARMED, 0, .Release)
-            let channel = sl_read[i64](task, T_WAIT_CHANNEL)
-            let op = sl_read[usize](task, T_WAIT_OP)
-            let node = sl_read[usize](task, T_WAIT_NODE)
-            sl_unlock(sched)
-            unsafe { keel_mpmc_chan_wait_op_cancel_recv(channel, op, node) }
-            sl_lock(sched)
-            let cur_in = atomic_load_u32(task + T_CANCEL_INFLIGHT, .Acquire)
-            if cur_in > 0 { atomic_store_u32(task + T_CANCEL_INFLIGHT, cur_in - 1, .Release) }
-            sl_unlock(sched)
-            return 1
-        }
-        let state = sl_state(task)
-        if atomic_load_u8(task + T_DESTROYING, .Acquire) == 0 && (state == RUNNING || state == IDLE) {
-            sl_wake_locked(sched, task, 1)
-        }
-        sl_unlock(sched)
-        return 1
+        return 0
     }
     if status != 0 { atomic_store_i64(task + T_STATUS, status as i64, .Release) }
     atomic_store_u8(task + T_WAIT_ARMED, 0, .Release)

@@ -8,6 +8,7 @@
 
 /* Non-fixture executables also link the hook-enabled runtime archive. */
 #ifdef KOVA_RT_TEST_HOOKS
+void (*kova_sl_test_cancel_interleave)(void* task, bool draining);
 #if defined(_MSC_VER)
 void rt053_no_hook(rt053_hook_t point, void* task, uint64_t gen) {
     (void)point; (void)task; (void)gen;
@@ -4163,8 +4164,17 @@ void kova_sl_tc_force_scheduled_locked(void* task) {
     if (!p) return;
     uint64_t cur = atomic_load_explicit(&p->ctrl, memory_order_acquire);
     for (;;) {
-        if (kova_sl_task_get_wait_mode(task) != KOVA_WAIT_MODE_LEGACY || kova_tc_inflight(cur))
+        if (kova_sl_task_get_wait_mode(task) != KOVA_WAIT_MODE_LEGACY)
             keel_rt_fatal_trap("gated transition would overwrite atomic wait");
+        /* A stale atomic canceler releases its lease before taking S_GATE. */
+        if (kova_tc_inflight(cur)) {
+#ifdef KOVA_RT_TEST_HOOKS
+            if (kova_sl_test_cancel_interleave) kova_sl_test_cancel_interleave(task, true);
+#endif
+            keel_wait_spin_yield();
+            cur = atomic_load_explicit(&p->ctrl, memory_order_acquire);
+            continue;
+        }
         uint64_t desired = kova_tc_pack(KOVA_TC_SCHEDULED, kova_tc_cancel_req(cur),
                                         0u, kova_tc_gen(cur));
         if (tc_cas(&p->ctrl, &cur, desired)) {
@@ -4373,18 +4383,27 @@ bool kova_sl_task_cancel_atomic(void* task, bool force_destroy) {
     atomic_store_explicit(&p->ctx.canceled, 1u, memory_order_release);
     bool got_lease = false;
     uint64_t gen = 0ULL;
+#ifdef KOVA_RT_TEST_HOOKS
+    if (kova_sl_test_cancel_interleave) kova_sl_test_cancel_interleave(task, false);
+#endif
     int32_t cr = kova_sl_tc_cancel_request(task, &got_lease, &gen);
     if (cr == KOVA_TC_CANCEL_OVERFLOW) return false;
     if (got_lease) {
+        /* The atomic wait may have resumed and parked under S_GATE since
+         * dispatch. Drop the lease before retrying under that gate. */
+        if (kova_sl_task_get_wait_mode(task) != KOVA_WAIT_MODE_ATOMIC) {
+            uint32_t phase = kova_tc_phase(kova_sl_tc_load(task));
+            if (kova_sl_tc_cancel_lease_release(task, gen))
+                kova_sl_ready_publish_atomic(sched, task, true);
+            return phase == KOVA_TC_COMPLETING || phase == KOVA_TC_DONE;
+        }
         /* M5-BUG-2: While holding the cancel lease, ctx->draining_frames and
          * ctx->cleanup_depth are immutable. Do not interrupt an in-progress
          * normal-return async defer's wait registration. */
         const bool in_cleanup = (p->ctx.draining_frames != 0u ||
                                  p->ctx.cleanup_depth != 0u ||
                                  atomic_load_explicit(&t->run.destroying, memory_order_acquire) == 2u);
-        if (!in_cleanup &&
-            atomic_load_explicit(&p->wait_mode, memory_order_acquire) == KOVA_WAIT_MODE_ATOMIC &&
-            keel_task_ctx_has_park_cancel(&p->ctx)) {
+        if (!in_cleanup && keel_task_ctx_has_park_cancel(&p->ctx)) {
             void (*cancel_fn)(void*) = p->ctx.park_cancel_fn;
             void* cancel_arg = p->ctx.park_cancel_arg;
             cancel_fn(cancel_arg);
