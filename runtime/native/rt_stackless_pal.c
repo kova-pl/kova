@@ -2047,7 +2047,7 @@ void kova_sl_task_set_m23(sl_task_view_t* view, keel_sl_init_fn_t init_fn, void*
 /* The optional recorder must stay out of off-mode links. Read both ABIs
  * before calling user code: even a pending cleanup can release this frame. */
 #if defined(__APPLE__)
-#include <mach-o/ldsyms.h>
+#include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
 #elif defined(_WIN32)
 #include <windows.h>
@@ -2055,9 +2055,12 @@ void kova_sl_task_set_m23(sl_task_view_t* view, keel_sl_init_fn_t init_fn, void*
 static uint32_t sl_dispatch_rva(uintptr_t pc) {
     if (!pc) return 0;
 #if defined(__APPLE__)
-    const uintptr_t base = (uintptr_t)&_mh_execute_header;
+    // The runtime can itself be a dylib. Dispatch RVAs belong to the main image.
+    const struct mach_header_64* image = (const void*)_dyld_get_image_header(0);
+    if (!image) return 0;
+    const uintptr_t base = (uintptr_t)image;
     unsigned long length = 0;
-    if (!getsegmentdata(&_mh_execute_header, "__TEXT", &length) ||
+    if (!getsegmentdata(image, "__TEXT", &length) ||
         pc < base || pc - base >= length) return 0;
 #elif defined(_WIN32)
     const uintptr_t base = (uintptr_t)GetModuleHandleW(NULL);
