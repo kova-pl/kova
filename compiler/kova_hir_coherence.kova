@@ -1161,18 +1161,19 @@ pub fn siv_qualify_decl_name(raw_pkg: String, root_ns: String, decl_name: String
 
 fn siv_u64_dec(value: u64) -> String {
     if value == 0 { return "0" }
-    let digits = DomainVec[i64].new()
-    defer digits.drop()
+    let mut digits: [20]i64 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let mut len: i64 = 0
     let mut n = value
     while n > 0 {
-        digits.push(builtin.lossy_to[i64](n % 10) + 48)
+        digits[len] = builtin.lossy_to[i64](n % 10) + 48
         n = n / 10
+        len += 1
     }
     let out = build_buf_new()
-    let mut i = digits.len()
+    let mut i = len
     while i > 0 {
         i -= 1
-        build_buf_push_byte(out, digits.index_get(i))
+        build_buf_push_byte(out, digits[i])
     }
     return build_buf_as_str(out)
 }
@@ -1195,7 +1196,7 @@ fn siv_parse_signed_i64(raw: String) -> Option[i64] {
         pos += 1
     }
     if neg {
-        return Some(builtin.bitcast[i64](0 - val))
+        return Some(builtin.bitcast[i64]((~val).wrapping_add(1)))
     }
     return Some(builtin.bitcast[i64](val))
 }
@@ -1205,15 +1206,17 @@ fn siv_encode_const_term(scalar: String, bits: String) -> String {
         siv_canonical_json_str(bits) + ",[]]]]"
 }
 
-fn siv_encode_concrete_const(hir: TypedHir, r_tag: u16, r_second: TypeId, suffix: String) -> String {
+fn siv_encode_concrete_const(hir: TypedHir, r_tag: u16, r_second: TypeId, suffix: String, declared_scalar: String) -> String {
     if build_str_eq(suffix, "true") {
         return siv_encode_const_term("bool", "1")
     }
     if build_str_eq(suffix, "false") {
         return siv_encode_const_term("bool", "0")
     }
-    let mut scalar = if r_tag == 1 && r_second != HIR_NONE {
+    let scalar = if r_tag == 1 && r_second != HIR_NONE {
         hir.pool.canonical_type_key(r_second)
+    } else if !build_str_eq(declared_scalar, "") {
+        declared_scalar
     } else if build_str_len(suffix) > 0 && build_str_at(suffix, 0) == 45 {
         "i64"
     } else {
@@ -1235,23 +1238,26 @@ fn siv_encode_concrete_const(hir: TypedHir, r_tag: u16, r_second: TypeId, suffix
 fn siv_encode_term_json(hir: TypedHir, tid: TypeId, impl_pkg: String,
                         pkg_id_map: DomainMap[String, String],
                         root_ns_map: DomainMap[String, String],
-                        vars: DomainVec[i64], depth: i64) -> Result[String, String] {
+                        vars: DomainVec[i64], depth: i64,
+                        declared_scalar: String) -> Result[String, String] {
     if depth > 64 { return Err("E0891: receiver type nesting limit exceeded") }
     if tid == HIR_NONE { return Ok("[\"void\",[]]") }
     let r = hir.pool.type_row(tid)
     if r.kind == HIR_TY_PARAM {
         let pname = hir.pool.sym_text(r.name_sym)
         // Concrete const generic arguments are interned as HIR_TY_PARAM with `$const$N`.
-        // Recover scalar type and normalized unsigned 64-bit decimal bits BEFORE variable numbering.
+        // Use the declared const-parameter scalar type when available and emit unsigned 64-bit bits.
         if siv_starts_with(pname, "$const$") {
             let suffix = build_str_slice(pname, 7, build_str_len(pname))
-            return Ok(siv_encode_concrete_const(hir, r.tag_bits, r.second, suffix))
+            return Ok(siv_encode_concrete_const(hir, r.tag_bits, r.second, suffix, declared_scalar))
         }
         return Ok(build_i64_text(siv_var_index(vars, hir_i64(r.first))))
     }
     if r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM {
         let mut raw_pkg = hir.pool.sym_text(r.pkg_sym)
         let mut tname = hir.pool.sym_text(r.name_sym)
+        let mut tp_start: i64 = 0
+        let mut tp_len: i64 = 0
         if r.def_id != HIR_NONE && hir_i64(r.def_id) < hir.types.len() {
             let td = hir.types.index_get(hir_i64(r.def_id))
             if !td.is_imported && td.pkg_sym == hir.module.pkg_sym {
@@ -1261,6 +1267,8 @@ fn siv_encode_term_json(hir: TypedHir, tid: TypeId, impl_pkg: String,
                 if !build_str_eq(dpkg, "") { raw_pkg = dpkg }
             }
             tname = hir.pool.sym_text(td.name_sym)
+            tp_start = hir_i64(td.type_param_start)
+            tp_len = hir_i64(td.type_param_len)
         }
         let tpkg = siv_resolve_canonical_pkg(hir, raw_pkg, impl_pkg, pkg_id_map)
         let root_ns = root_ns_map.get(tpkg) ?? ""
@@ -1274,24 +1282,32 @@ fn siv_encode_term_json(hir: TypedHir, tid: TypeId, impl_pkg: String,
         while ai < hir_i64(r.extra_len) {
             if ai > 0 { build_buf_push_byte(out, 44) }
             let arg_tid = hir.pool.extra_at(r.extra_start + hir_u32(ai))
-            build_buf_push_str(out, siv_encode_term_json(hir, arg_tid, impl_pkg, pkg_id_map, root_ns_map, vars, depth + 1)?)
+            let mut arg_scalar = ""
+            if ai < tp_len && (tp_start + ai) < hir.extra_u32.len() {
+                let decl_pid = hir.extra_u32.index_get(tp_start + ai)
+                let decl_prow = hir.pool.type_row(decl_pid)
+                if decl_prow.kind == HIR_TY_PARAM && decl_prow.tag_bits == 1 && decl_prow.second != HIR_NONE {
+                    arg_scalar = hir.pool.canonical_type_key(decl_prow.second)
+                }
+            }
+            build_buf_push_str(out, siv_encode_term_json(hir, arg_tid, impl_pkg, pkg_id_map, root_ns_map, vars, depth + 1, arg_scalar)?)
             ai += 1
         }
         build_buf_push_str(out, "]]")
         return Ok(build_buf_as_str(out))
     }
     if r.kind == HIR_TY_OPT {
-        let inner = siv_encode_term_json(hir, r.first, impl_pkg, pkg_id_map, root_ns_map, vars, depth + 1)?
+        let inner = siv_encode_term_json(hir, r.first, impl_pkg, pkg_id_map, root_ns_map, vars, depth + 1, "")?
         return Ok("[\"Option\",[" + inner + "]]")
     }
     if r.kind == HIR_TY_RES {
-        let ok_t = siv_encode_term_json(hir, r.first, impl_pkg, pkg_id_map, root_ns_map, vars, depth + 1)?
-        let err_t = siv_encode_term_json(hir, r.second, impl_pkg, pkg_id_map, root_ns_map, vars, depth + 1)?
+        let ok_t = siv_encode_term_json(hir, r.first, impl_pkg, pkg_id_map, root_ns_map, vars, depth + 1, "")?
+        let err_t = siv_encode_term_json(hir, r.second, impl_pkg, pkg_id_map, root_ns_map, vars, depth + 1, "")?
         return Ok("[\"Result\",[" + ok_t + "," + err_t + "]]")
     }
     if r.kind == HIR_TY_ERRUNION {
-        let ok_t = siv_encode_term_json(hir, r.first, impl_pkg, pkg_id_map, root_ns_map, vars, depth + 1)?
-        let err_t = siv_encode_term_json(hir, r.second, impl_pkg, pkg_id_map, root_ns_map, vars, depth + 1)?
+        let ok_t = siv_encode_term_json(hir, r.first, impl_pkg, pkg_id_map, root_ns_map, vars, depth + 1, "")?
+        let err_t = siv_encode_term_json(hir, r.second, impl_pkg, pkg_id_map, root_ns_map, vars, depth + 1, "")?
         return Ok("[\"error_union\",[" + ok_t + "," + err_t + "]]")
     }
     if r.kind == HIR_TY_REF {
@@ -1302,33 +1318,33 @@ fn siv_encode_term_json(hir: TypedHir, tid: TypeId, impl_pkg: String,
         } else {
             "ref"
         }
-        let inner = siv_encode_term_json(hir, r.first, impl_pkg, pkg_id_map, root_ns_map, vars, depth + 1)?
+        let inner = siv_encode_term_json(hir, r.first, impl_pkg, pkg_id_map, root_ns_map, vars, depth + 1, "")?
         return Ok("[" + siv_canonical_json_str(ctor) + ",[" + inner + "]]")
     }
     if r.kind == HIR_TY_SLICE {
-        let inner = siv_encode_term_json(hir, r.first, impl_pkg, pkg_id_map, root_ns_map, vars, depth + 1)?
+        let inner = siv_encode_term_json(hir, r.first, impl_pkg, pkg_id_map, root_ns_map, vars, depth + 1, "")?
         return Ok("[\"slice\",[" + inner + "]]")
     }
     if r.kind == HIR_TY_SLICE_MUT {
-        let inner = siv_encode_term_json(hir, r.first, impl_pkg, pkg_id_map, root_ns_map, vars, depth + 1)?
+        let inner = siv_encode_term_json(hir, r.first, impl_pkg, pkg_id_map, root_ns_map, vars, depth + 1, "")?
         return Ok("[\"slice mut\",[" + inner + "]]")
     }
     if r.kind == HIR_TY_PTR {
-        let inner = siv_encode_term_json(hir, r.first, impl_pkg, pkg_id_map, root_ns_map, vars, depth + 1)?
+        let inner = siv_encode_term_json(hir, r.first, impl_pkg, pkg_id_map, root_ns_map, vars, depth + 1, "")?
         return Ok("[\"ptr\",[" + inner + "]]")
     }
     if r.kind == HIR_TY_PTR_MUT {
-        let inner = siv_encode_term_json(hir, r.first, impl_pkg, pkg_id_map, root_ns_map, vars, depth + 1)?
+        let inner = siv_encode_term_json(hir, r.first, impl_pkg, pkg_id_map, root_ns_map, vars, depth + 1, "")?
         return Ok("[\"ptr mut\",[" + inner + "]]")
     }
     if r.kind == HIR_TY_MAYBE_UNINIT {
-        let inner = siv_encode_term_json(hir, r.first, impl_pkg, pkg_id_map, root_ns_map, vars, depth + 1)?
+        let inner = siv_encode_term_json(hir, r.first, impl_pkg, pkg_id_map, root_ns_map, vars, depth + 1, "")?
         return Ok("[\"MaybeUninit\",[" + inner + "]]")
     }
     if r.kind == HIR_TY_ARRAY {
-        let inner = siv_encode_term_json(hir, r.first, impl_pkg, pkg_id_map, root_ns_map, vars, depth + 1)?
+        let inner = siv_encode_term_json(hir, r.first, impl_pkg, pkg_id_map, root_ns_map, vars, depth + 1, "")?
         let len_term = if (r.second & 3221225472) == 3221225472 {
-            siv_encode_term_json(hir, r.second & 1073741823, impl_pkg, pkg_id_map, root_ns_map, vars, depth + 1)?
+            siv_encode_term_json(hir, r.second & 1073741823, impl_pkg, pkg_id_map, root_ns_map, vars, depth + 1, "usize")?
         } else if (r.second & 2147483648) != 0 {
             // Direct const generic parameter tag: 2147483648 | param_idx
             let pidx = hir_i64(r.second & 2147483647)
@@ -1345,7 +1361,7 @@ fn siv_encode_term_json(hir: TypedHir, tid: TypeId, impl_pkg: String,
         while ti < hir_i64(r.extra_len) {
             if ti > 0 { build_buf_push_byte(out, 44) }
             let elem_tid = hir.pool.extra_at(r.extra_start + hir_u32(ti))
-            build_buf_push_str(out, siv_encode_term_json(hir, elem_tid, impl_pkg, pkg_id_map, root_ns_map, vars, depth + 1)?)
+            build_buf_push_str(out, siv_encode_term_json(hir, elem_tid, impl_pkg, pkg_id_map, root_ns_map, vars, depth + 1, "")?)
             ti += 1
         }
         build_buf_push_str(out, "]]")
@@ -1406,7 +1422,7 @@ pub fn siv_collect_hir_impls_recs(hir: TypedHir, impl_pkg: String,
         let type_name = hir.pool.sym_text(td.name_sym)
         let trait_sym = siv_package_symbol(trait_pkg, qtrait_name)
         let vars = DomainVec[i64].new()
-        let recv_json = siv_encode_term_json(hir, target_tid, impl_pkg, pkg_id_map, root_ns_map, vars, 0) catch err {
+        let recv_json = siv_encode_term_json(hir, target_tid, impl_pkg, pkg_id_map, root_ns_map, vars, 0, "") catch err {
             vars.drop()
             return Err(err)
         }

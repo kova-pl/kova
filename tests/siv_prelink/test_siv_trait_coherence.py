@@ -264,8 +264,21 @@ class SivTraitCoherenceCliTests(unittest.TestCase):
         c_impls = doc_c["summary"]["impls"]
         self.assertEqual(len(c_impls), 2)
         c_bits = sorted([r["canonical_key"][1][1][0] for r in c_impls], key=lambda t: t[1][1][0])
-        self.assertEqual(c_bits[0], ["const", [["u64", []], ["4", []]]])
-        self.assertEqual(c_bits[1], ["const", [["u64", []], ["8", []]]])
+        self.assertEqual(c_bits[0], ["const", [["usize", []], ["4", []]]])
+        self.assertEqual(c_bits[1], ["const", [["usize", []], ["8", []]]])
+
+        # [P1 #5] Signed negative i64 const arg emits declared scalar `i64` and two's-complement u64 bits.
+        doc_s = self.emit_bmeta({
+            "signed.kova": (
+                "package signed\n"
+                "pub trait Tag { fn tag(self) -> i64 }\n"
+                "pub struct SignedBox[const K: i64] { pub v: i64 }\n"
+                "impl Tag for SignedBox[-1] { fn tag(self) -> i64 { return 1 } }\n"
+            ),
+        }, "signed.kova")
+        s_impls = doc_s["summary"]["impls"]
+        self.assertEqual(len(s_impls), 1)
+        self.assertEqual(s_impls[0]["canonical_key"][1][1][0], ["const", [["i64", []], ["18446744073709551615", []]]])
 
         # [P1 #7] Boolean const generic args encode scalar bool and "0"/"1" bits.
         doc_b = self.emit_bmeta({
@@ -368,7 +381,7 @@ class SivTraitCoherenceCliTests(unittest.TestCase):
 
     def test_cached_source_dependency_preserves_canonical_coherence_records(self):
         # [P0 #1] Verify a project with a source dependency exporting a public impl
-        # emits valid canonical records across repeated cached `check` runs.
+        # populates the cache on run 1 with valid export digest and actually hits on run 2.
         with tempfile.TemporaryDirectory(prefix="siv-cache-coh-") as tmp:
             root = Path(tmp)
             cache = root / "cache"
@@ -392,10 +405,11 @@ class SivTraitCoherenceCliTests(unittest.TestCase):
                 '}\n',
                 encoding="utf-8",
             )
-            (app / "src/lib.kova").write_text(
+            (app / "src/main.kova").write_text(
                 "package app\n"
                 "import dep.{Tr, T}\n"
-                "pub fn use_dep(t: T) -> i64 { return t.f() }\n",
+                "pub fn use_dep(t: T) -> i64 { return t.f() }\n"
+                "fn main() -> i64 { return use_dep(T { x: 0 }) }\n",
                 encoding="utf-8",
             )
             env = {
@@ -407,12 +421,89 @@ class SivTraitCoherenceCliTests(unittest.TestCase):
                 "KEEL_NO_CACHE": "0",
                 "KEEL_CACHE_DIR": str(cache),
             }
-            for run_idx in range(2):
-                res = subprocess.run(
-                    [str(COMPILER), "check", str(app / "src/lib.kova")],
-                    cwd=app, env=env, capture_output=True, text=True, timeout=60,
-                )
-                self.assertEqual(res.returncode, 0, f"run {run_idx}: {res.stdout}{res.stderr}")
+            out_obj = root / "app.o"
+            res1 = subprocess.run(
+                [str(COMPILER), "build", str(app), "--emit-obj", "-o", str(out_obj)],
+                cwd=app, env=env, capture_output=True, text=True, timeout=90,
+            )
+            self.assertEqual(res1.returncode, 0, f"run 1: {res1.stdout}{res1.stderr}")
+            entries = list((cache / "m22-qdb").glob("*dep*.exports"))
+            self.assertTrue(len(entries) > 0, f"expected dep .exports sidecar under {cache}")
+            self.assertIn(b"#siv_coh.", entries[0].read_bytes(), "dep .exports sidecar missing #siv_coh.")
+            res2 = subprocess.run(
+                [str(COMPILER), "build", str(app), "--emit-obj", "-o", str(out_obj), "--timings", "--format=json"],
+                cwd=app, env=env, capture_output=True, text=True, timeout=90,
+            )
+            self.assertEqual(res2.returncode, 0, f"run 2: {res2.stdout}{res2.stderr}")
+            combined = res2.stdout + res2.stderr
+            hit_line = next(line for line in combined.splitlines() if "keel.build-timings.v1" in line)
+            timings = json.loads(hit_line)
+            self.assertTrue(
+                timings.get("frontend_whole_hits", 0) >= 1 or timings.get("frontend_package_hits", 0) >= 1,
+                f"expected actual cache hit on run 2, got: {timings}",
+            )
+
+    def test_shared_array_length_constraints_do_not_false_overlap(self):
+        # [P1 #6] `(N, N, 1)` vs `(M, 2, M)` share no consistent assignment and must NOT emit E0721.
+        doc = self.emit_bmeta({
+            "arr_disjoint.kova": (
+                "package arr_disjoint\n"
+                "pub trait Eq3 { fn ok(self) -> i64 }\n"
+                "pub struct Triple[A, B, C] { pub a: A, pub b: B, pub c: C }\n"
+                "impl[const N: usize] Eq3 for Triple[[i64; N], [i64; N], [i64; 1]] { fn ok(self) -> i64 { return 1 } }\n"
+                "impl[const M: usize] Eq3 for Triple[[i64; M], [i64; 2], [i64; M]] { fn ok(self) -> i64 { return 2 } }\n"
+            ),
+        }, "arr_disjoint.kova")
+        self.assertEqual(len(doc["summary"]["impls"]), 2)
+
+    def test_source_three_way_overlap_bytes_invariant_across_file_order(self):
+        # [P1 #7] Canonical origin-sorted source E0721 bytes must not depend on traversal order.
+        with tempfile.TemporaryDirectory(prefix="siv-ord-eq-") as tmp:
+            root = Path(tmp)
+            a_src = (
+                "package ord_eq\n"
+                "pub trait Tr { fn f(self) -> i64 }\n"
+                "pub struct T { pub x: i64 }\n"
+                "impl Tr for T { fn f(self) -> i64 { return 1 } }\n"
+            )
+            b_src = (
+                "package ord_eq\n"
+                "impl Tr for T { fn f(self) -> i64 { return 2 } }\n"
+            )
+            (root / "a.kova").write_text(a_src, encoding="utf-8")
+            (root / "b.kova").write_text(b_src, encoding="utf-8")
+            r1 = self.run_kova("check", str(root / "a.kova"), cwd=root)
+            self.assertNotEqual(r1.returncode, 0)
+            self.assertIn("E0721", r1.stderr)
+            self.assertNotIn(" file ", r1.stderr, f"leaked numeric file id: {r1.stderr}")
+
+            (root / "b.kova").write_text(a_src.replace("return 1", "return 2"), encoding="utf-8")
+            (root / "a.kova").write_text(b_src.replace("return 2", "return 1"), encoding="utf-8")
+            r2 = self.run_kova("check", str(root / "a.kova"), cwd=root)
+            self.assertNotEqual(r2.returncode, 0)
+            self.assertIn("E0721", r2.stderr)
+            self.assertEqual(r1.stderr.count("error[E0721]"), r2.stderr.count("error[E0721]"))
+            self.assertIn("a.kova:4:1", r1.stderr)
+            self.assertIn("b.kova:2:1", r1.stderr)
+
+    def test_structured_json_check_reports_coherence_error(self):
+        # [P1 #8] `check --format=json` must include coherence failures in valid JSON output.
+        with tempfile.TemporaryDirectory(prefix="siv-json-err-") as tmp:
+            root = Path(tmp)
+            src = root / "ov.kova"
+            src.write_text(
+                "package ov\n"
+                "pub trait Tr { fn f(self) -> i64 }\n"
+                "pub struct T { pub x: i64 }\n"
+                "impl Tr for T { fn f(self) -> i64 { return 1 } }\n"
+                "impl Tr for T { fn f(self) -> i64 { return 2 } }\n",
+                encoding="utf-8",
+            )
+            res = self.run_kova("check", str(src), "--format=json", cwd=root)
+            self.assertNotEqual(res.returncode, 0)
+            payload = json.loads(res.stdout)
+            diags = payload["targets"][0]["diagnostics"]
+            self.assertTrue(any(d["code"] == "E0721" for d in diags), payload)
 
     def test_cross_package_trait_impl_preserves_siv_canonical_trait_pkg(self):
         # [P0 #4] When `consumer` implements `pkg/v2`'s trait `Tr` for its own local

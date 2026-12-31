@@ -8,7 +8,7 @@ import build_workspace_resolver.{workspace_is_source_module}
 import host_project_build.{LockedDependency, host_load_locked_dependency_instances, hpb_import_name, hpb_check_manifest_error}
 import session_config.{compile_session_config_from_env}
 import kova_query_model
-import kova_hir_coherence.{siv_validate_summary_coherence_bound}
+import kova_hir_coherence.{siv_validate_required_extensions, siv_validate_summary_coherence_bound}
 import kova_syntax_decl.{parse_source}
 import kova_syntax_arena.{AST_NONE, AST_STRUCT_DECL, AST_ENUM_DECL, AST_FLAG_PUB}
 import stage1.kova_openness_wire.{scan_wire_openness}
@@ -3142,23 +3142,22 @@ pub fn scan_register_input(db: QueryDb, path: String, raw: String, mtime: i64,
     let normalized = build_canonical_json(features)?
     let digest = scan_header_digest(decls, summary)?
     if normalized != SCAN_HEADER_FEATURES || build_json_text(raw, "digest") != digest { return Err(invalid) }
+    let has_coh = siv_validate_required_extensions(summary)?
     let summary_pkg_id = build_json_text(summary, "package_id")
-    let auth_pkg_id = if summary_pkg_id != "" { summary_pkg_id } else { pkg }
-    let allowed_deps = DomainMap[String, bool].with_capacity(4)
-    defer allowed_deps.destroy()
-    if let Ok(dep_arr) = build_json_array(dependencies) {
-        for dep_item in dep_arr {
-            let dp = build_json_text(dep_item, "package")
-            if dp != "" { let _ = allowed_deps.insert(dp, true) }
-            let dpid = build_json_text(dep_item, "package_id")
-            if dpid != "" { let _ = allowed_deps.insert(dpid, true) }
-        }
-        dep_arr.drop()
+    if has_coh && summary_pkg_id == "" {
+        return Err("E0891: coherence-enabled metadata is missing required `summary.package_id`")
     }
-    siv_validate_summary_coherence_bound(summary, auth_pkg_id, allowed_deps)?
+    let summary_root_ns = build_json_text(summary, "root_namespace")
+    let auth_pkg_id = if summary_pkg_id != "" { summary_pkg_id } else { pkg }
+    let auth_root_ns = if summary_root_ns != "" { summary_root_ns } else { pkg }
+    // On defining-artifact admission, require every record's impl_pkg to match the
+    // authenticated producer identity (do not accept arbitrary dependency claims).
+    let empty_allowed = DomainMap[String, bool].new()
+    defer empty_allowed.destroy()
+    siv_validate_summary_coherence_bound(summary, auth_pkg_id, empty_allowed)?
     let locations = build_json_array(build_json_raw(summary, "definition_locations"))?
     defer locations.drop()
-    let mut bindings = "#header=1\n#abi=" + abi + "\n#pkg_id=" + auth_pkg_id + "\n"
+    let mut bindings = "#header=1\n#abi=" + abi + "\n#pkg_id=" + auth_pkg_id + "\n#root_ns=" + auth_root_ns + "\n"
     let types = build_json_raw(build_json_raw(summary, "wire"), "types")
     bindings = bindings + scan_openness_bindings(content, types, path)?
     for loc in locations {
