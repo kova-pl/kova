@@ -497,8 +497,13 @@ def contract_violations(root: Path) -> list[Violation]:
         cleanup = set()
         reads = set()
         returns = {}
+        struct_fields = {}
         functions = []
         for _, _, masked in files:
+            for decl in re.finditer(r"\bstruct\s+(\w+)[^{]*\{", masked):
+                sbody = declaration_body(masked, decl.end())
+                for fname, ftype in re.findall(r"\b(\w+)\s*:\s*(\w+)\b", sbody):
+                    struct_fields[(decl[1], fname)] = ftype
             impls = []
             for impl in re.finditer(r"\bimpl(?:\[[^\]]*\])?\s+(\w+)\b[^{}]*\{", masked):
                 body = declaration_body(masked, impl.end())
@@ -539,11 +544,24 @@ def contract_violations(root: Path) -> list[Violation]:
                         elif suffix.startswith("("):
                             receivers[local] = returns.get((None, initializer))
                         elif suffix.startswith("."):
-                            receivers[local] = None  # Field projection
+                            proj = re.match(r"\.\s*(\w+)\b", suffix)
+                            base_ty = receivers.get(initializer)
+                            receivers[local] = struct_fields.get((base_ty, proj[1])) if (proj and base_ty) else None
                         else:
                             receivers[local] = receivers.get(initializer, initializer)
                 elif receiver in receivers:
-                    reads.add((receivers[receiver], field))
+                    cur_ty = receivers[receiver]
+                    if cur_ty:
+                        reads.add((cur_ty, field))
+                        cur_ty = struct_fields.get((cur_ty, field))
+                        pos = access.end()
+                        while cur_ty:
+                            nxt = re.match(r"\s*\.\s*(\w+)\b(?!\s*(?:=(?!=)|\())", body[pos:])
+                            if not nxt:
+                                break
+                            reads.add((cur_ty, nxt[1]))
+                            cur_ty = struct_fields.get((cur_ty, nxt[1]))
+                            pos += nxt.end()
 
         for path, source, masked in files:
             for decl in re.finditer(r"((?:@\w+(?:\([^)]*\))?\s+)*)(pub\s+)?struct\s+(\w+)[^{]*\{", masked):

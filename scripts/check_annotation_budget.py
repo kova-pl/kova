@@ -67,7 +67,6 @@ SIDECAR_NAMESPACE_REGISTRY: frozenset[str] = frozenset({
     "open",
     "pure_api",
     "requires",
-    "should_panic",
     "state_machine",
     "trusted_premise",
 })
