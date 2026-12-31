@@ -2587,6 +2587,9 @@ fn qbuild_make_staged_output(output: String, link_fp: String) -> Result[(String,
 
 fn qbuild_cleanup_staged_dir(stage_dir: String) -> void {
     if str_eq(stage_dir, "") { return }
+    // Keep any unrecovered backups for manual recovery.
+    if scan_file_exists(stage_dir + "/.prev-artifact.bak") || scan_dir_exists(stage_dir + "/.prev-artifact.bak") ||
+       scan_file_exists(stage_dir + "/.prev-evidence.bak") || scan_dir_exists(stage_dir + "/.prev-evidence.bak") { return }
     let parent_raw = scan_path_dirname(stage_dir)
     let parent = if str_eq(parent_raw, "") { "." } else { parent_raw }
     let stage_name = scan_path_basename(stage_dir)
@@ -5179,19 +5182,22 @@ fn qbuild_bundle_identity(tmp: String, members: DomainVec[String]) -> Result[Dom
     return Ok(bytes)
 }
 
-fn qbuild_install_bundle(dir: String, output: String, members: DomainVec[String]) -> Result[void, String] {
-    if !qbuild_ensure_dir(output) { return Err("cannot create Wasm bundle directory " + output) }
-    let parent = scan_path_dirname(output)
-    let fs = OsFs.open(if parent == "" { "." } else { parent }) catch { return Err("cannot open bundle parent") }
-    defer fs.destroy()
-    let dest = scan_path_basename(output) + "/"
-    let src = scan_path_basename(dir) + "/" + dest
-    // Keep previously published chunks usable until the map switches.
-    for file in members {
-        fs.rename(src + file, dest + file) catch { return Err("cannot install Wasm member " + file) }
+// Restore both names even if one restoration fails. Backups remain in the staging
+// directory on failure so the caller can report that manual recovery is needed.
+fn qbuild_rollback_artifact(fs: OsFs, out_name: String, side_name: String,
+                            out_backup: String, side_backup: String,
+                            had_output: bool, had_sidecar: bool, remove_output: bool) -> bool {
+    let mut ok = true
+    if remove_output {
+        fs.remove_all(out_name) catch { ok = false }
     }
-    fs.rename(src + "importmap.json", dest + "importmap.json") catch { return Err("cannot install Wasm import map") }
-    return Ok(void)
+    if had_output {
+        fs.rename(out_backup, out_name) catch { ok = false }
+    }
+    if had_sidecar {
+        fs.rename(side_backup, side_name) catch { ok = false }
+    }
+    return ok
 }
 
 // The caller holds the canonical output lock through both swaps and cache publication.
@@ -5200,6 +5206,7 @@ fn qbuild_install_artifact(dir: String, tmp: String, output: String, e: Artifact
                            cfg: QbuildBackendConfig, exe: String, llvm_only: bool,
                            record: bool, bundle: Option[DomainVec[String]]) -> Result[Option[QueryFileStat], String] {
     let staged = tmp + QBUILD_EVIDENCE_SUFFIX
+    defer { let _ = unsafe { keel_remove_file(staged) } }
     let sidecar = output + QBUILD_EVIDENCE_SUFFIX
     if record {
         let bytes = if let Some(files) = bundle { qbuild_bundle_identity(tmp, files)? }
@@ -5212,16 +5219,58 @@ fn qbuild_install_artifact(dir: String, tmp: String, output: String, e: Artifact
         defer data.drop()
         qbuild_write_file_bytes(staged, data)?
     }
-    // A failed second rename must never leave stale evidence next to new bytes.
-    if scan_file_exists(sidecar) {
-        let _ = unsafe { keel_remove_file(sidecar) }
-        if scan_file_exists(sidecar) { return Err("cannot retire prior evidence: " + sidecar) }
+    let parent_raw = scan_path_dirname(output)
+    let parent = if parent_raw == "" { "." } else { parent_raw }
+    let fs = OsFs.open(parent) catch { return Err("cannot open output directory: " + parent) }
+    defer fs.destroy()
+    let out_name = scan_path_basename(output)
+    let side_name = out_name + QBUILD_EVIDENCE_SUFFIX
+    let stage_name = scan_path_basename(dir)
+    if out_name == ".prev-artifact.bak" || out_name == ".prev-evidence.bak" ||
+       side_name == ".prev-artifact.bak" || side_name == ".prev-evidence.bak" {
+        return Err("output name conflicts with publication backup: " + output)
     }
-    let installed: Option[QueryFileStat] = if let Some(files) = bundle {
-        qbuild_install_bundle(dir, output, files)?
+    let out_backup = stage_name + "/.prev-artifact.bak"
+    let side_backup = stage_name + "/.prev-evidence.bak"
+    let had_sidecar = fs.exists(side_name)
+    let had_output = fs.exists(out_name)
+    if had_sidecar {
+        fs.rename(side_name, side_backup) catch { return Err("cannot back up prior evidence: " + sidecar) }
+    }
+    if had_output {
+        fs.rename(out_name, out_backup) catch {
+            if had_sidecar {
+                fs.rename(side_backup, side_name) catch { return Err("cannot restore prior evidence from " + dir + "/.prev-evidence.bak") }
+            }
+            return Err("cannot back up prior artifact: " + output)
+        }
+    }
+    let installed: Option[QueryFileStat] = if bundle.is_some() {
+        fs.rename(stage_name + "/" + out_name, out_name) catch {
+            if !qbuild_rollback_artifact(fs, out_name, side_name, out_backup, side_backup, had_output, had_sidecar, false) {
+                return Err("cannot restore prior artifact and evidence after bundle install failure; backups in " + dir)
+            }
+            return Err("cannot install Wasm bundle " + output)
+        }
         None
-    } else { qbuild_atomic_install_output(dir, tmp, output)? }
-    if record { let _ = qbuild_atomic_install_output(dir, staged, sidecar)? }
+    } else {
+        qbuild_atomic_install_output(dir, tmp, output) catch err {
+            if !qbuild_rollback_artifact(fs, out_name, side_name, out_backup, side_backup, had_output, had_sidecar, false) {
+                return Err("cannot restore prior artifact and evidence after install failure; backups in " + dir + ": " + err)
+            }
+            return Err(err)
+        }
+    }
+    if record {
+        let _ = qbuild_atomic_install_output(dir, staged, sidecar) catch err {
+            if !qbuild_rollback_artifact(fs, out_name, side_name, out_backup, side_backup, had_output, had_sidecar, true) {
+                return Err("cannot restore prior artifact and evidence after evidence install failure; backups in " + dir + ": " + err)
+            }
+            return Err(err)
+        }
+    }
+    if had_output { fs.remove_all(out_backup) catch {} }
+    if had_sidecar { fs.remove_all(side_backup) catch {} }
     return Ok(installed)
 }
 
