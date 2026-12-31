@@ -2,7 +2,10 @@
 //! words and ICP caches have separate dense cursors in canonical site order.
 package stage1.pgo.kpgo_raw
 
-import stage1.pgo.kpgo_codec_v2.{Profile, edge_count, kpgo_decode_v2}
+import stage1.pgo.kpgo_codec_v2.{Profile, edge_count, kpgo_decode_v2, le, small, checked_sum, put}
+import stage1.pir.cbpir_pgo_hash.{Frame, pgo_before}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
 import std.text.{byte_at}
 
 pub fn raw_catalog(wire: String, counters: i64, caches: i64) -> Result[Profile, String] {
@@ -25,4 +28,94 @@ pub fn raw_catalog(wire: String, counters: i64, caches: i64) -> Result[Profile, 
         return Err("kpgo: invalid training catalog or range")
     }
     return Ok(p)
+}
+
+// Only constructed after validating all layout fields and dictionary indices.
+pub struct RawView {
+    pub data: String,
+    pub dictionary: i64,
+    pub symbols: i64,
+    pub first: i64,
+    pub workers: i64,
+    pub stride: i64,
+}
+
+fn resolve(v: RawView, p: Profile, address: u64) -> Option[String] {
+    let mut lo: i64 = 0
+    let mut hi = v.symbols
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let pos = v.dictionary + 16 * mid
+        let key = le(v.data, pos, 8)
+        if key == address {
+            return Some(p.functions.index_get(small(v.data, pos + 8, 4)).sym_hash)
+        }
+        if key < address { lo = mid + 1 } else { hi = mid }
+    }
+    return None
+}
+
+struct Candidate { digest: String, count: u64 }
+
+fn heavier(a: Candidate, b: Candidate) -> bool {
+    if a.count != b.count { return a.count > b.count }
+    return pgo_before(a.digest, b.digest)
+}
+
+pub struct Distribution { payload: String, approximate: bool }
+
+pub fn raw_icp(v: RawView, p: Profile, offset: i64) -> Result[Distribution, String] {
+    let counts = DomainMap[String, u64].new()
+    defer counts.drop()
+    let mut total: u64 = 0
+    let mut approx = false
+    for i in 0..v.workers {
+        let shard = v.first + i * v.stride
+        if le(v.data, shard, 8) == 0 { continue }
+        let pos = shard + offset
+        let n = le(v.data, pos, 8)
+        total = checked_sum(total, n)?
+        let evicted = le(v.data, pos + 72, 8)
+        if evicted > n / 5 { return Err("kpgo: invalid eviction count") }
+        if evicted > 0 { approx = true }
+        let mut remaining = n - evicted * 5
+        for j in 0..4 {
+            let slot = pos + 8 + j * 16
+            let address = le(v.data, slot, 8)
+            let count = le(v.data, slot + 8, 8)
+            if (address == 0) != (count == 0) || count > remaining { return Err("kpgo: cache mass") }
+            if count == 0 { continue }
+            for k in 0..j {
+                if address == le(v.data, pos + 8 + k * 16, 8) { return Err("kpgo: duplicate address") }
+            }
+            remaining -= count
+            if let Some(symbol) = resolve(v, p, address) {
+                let prior = counts.get(symbol) ?? { 0 }
+                let _ = counts.insert(symbol, checked_sum(prior, count)?)
+            }
+        }
+    }
+    let keys = counts.keys()
+    defer keys.drop()
+    let ranks = DomainVec[Candidate].new()
+    defer ranks.drop()
+    for i in 0..keys.len() {
+        let key = keys.index_get(i)
+        ranks.push(Candidate { digest: key, count: counts.index_get(key) })
+    }
+    ranks.sort_by(heavier)
+    let n = if ranks.len() < 4 { ranks.len() } else { 4 }
+    let mut other = total
+    for i in 0..n { other -= ranks.index_get(i).count }
+    let f = Frame.start("")
+    defer f.drop()
+    f.number(total, 8)
+    f.number(other, 8)
+    put(f, n, 8)
+    for i in 0..n {
+        let target = ranks.index_get(i)
+        f.raw(target.digest)
+        f.number(target.count, 8)
+    }
+    return Ok(Distribution { payload: f.snapshot(), approximate: approx || ranks.len() > 4 })
 }

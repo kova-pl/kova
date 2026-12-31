@@ -27,10 +27,23 @@ static void *worker(void *unused) {
         kpgo_increment(t, 0);
         kpgo_increment(t, i % 100 < 94 ? 1 : 2);
     }
+    for (uint64_t i = 1; i <= 5; ++i) kpgo_indirect(t, 0, i);
+    for (int i = 0; i < 100; ++i) kpgo_indirect(t, 0, 2);
+    kpgo_indirect(t, 0, 0);
+    kpgo_icp_cache *cache = t.icp_base;
+    assert(cache->evictions == 1 && cache->total == 106);
+    assert(cache->entries[0].target == 2 && cache->entries[0].count == 100);
     return NULL;
 }
 
 int main(void) {
+    kpgo_word hist[68] = {0}, flags = 0, revision = 0;
+    kpgo_tls_state local = {hist, NULL, 0, 0, &flags, &revision};
+    kpgo_alloc_size(local, 0, 0);
+    kpgo_alloc_size(local, 0, UINT64_MAX);
+    assert(hist[0] == 2 && hist[3] == 1 && hist[67] == 1 && hist[2] == UINT64_MAX);
+    kpgo_alloc_size(local, 0, 1);
+    assert(flags == KPGO_OVERFLOW && hist[0] == UINT64_MAX);
     unsigned char catalog[160] = "KPGO";
     kpgo_mapping m = {0};
     kpgo_config cfg = {"sample", catalog, sizeof catalog, 4, 3, 1, NULL, 0, 256, 0};

@@ -108,7 +108,7 @@ bool kpgo_worker_enter(void) {
     }
     kpgo_shard *s = kpgo_at(h, id);
     kpgo_tls = (kpgo_tls_state){s->data, (kpgo_icp_cache *)(s->data + h->counters),
-                                id, generation, &s->flags};
+                                id, generation, &s->flags, &s->revision};
     atomic_store_explicit(&s->owner, id + 1, memory_order_release);
     atomic_store_explicit(&h->allocated, id + 1, memory_order_release);
     kpgo_unlock();

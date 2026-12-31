@@ -18,7 +18,7 @@ typedef struct {
     kpgo_word *base;
     kpgo_icp_cache *icp_base;
     uint32_t shard_id, generation;
-    kpgo_word *flags;
+    kpgo_word *flags, *revision;
 } kpgo_tls_state;
 
 enum { KPGO_OVERFLOW = 1, KPGO_LOSS = 2 };
@@ -52,4 +52,45 @@ static inline void kpgo_increment(kpgo_tls_state worker, uint32_t offset) {
 #endif
     atomic_store_explicit(slot, old + 1, memory_order_relaxed);
 }
+
+// Only compound updates need a revision. Readers retry if an update
+// overlaps the copy. Every field is atomic, including rejected copies.
+static inline uint64_t kpgo_begin(kpgo_tls_state t) {
+    uint64_t rev = atomic_load_explicit(t.revision, memory_order_relaxed);
+    atomic_store_explicit(t.revision, rev + 1, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    return rev;
+}
+
+static inline void kpgo_end(kpgo_tls_state t, uint64_t rev) {
+    atomic_store_explicit(t.revision, rev + 2, memory_order_release);
+}
+
+void kpgo_icp_miss(kpgo_icp_cache *cache, uint64_t target);
+static inline void kpgo_indirect(kpgo_tls_state t, uint32_t index, uint64_t target) {
+    if (!t.base) return;
+    kpgo_icp_cache *cache = t.icp_base + index;
+    uint64_t total = atomic_load_explicit(&cache->total, memory_order_relaxed);
+    if (total == UINT64_MAX) {
+        atomic_store_explicit(t.flags, KPGO_OVERFLOW, memory_order_relaxed);
+        return;
+    }
+    uint64_t rev = kpgo_begin(t);
+    atomic_store_explicit(&cache->total, total + 1, memory_order_relaxed);
+    if (target) {
+        for (unsigned i = 0; i < 4; ++i) {
+            kpgo_icp_entry *entry = cache->entries + i;
+            if (atomic_load_explicit(&entry->target, memory_order_relaxed) == target) {
+                uint64_t n = atomic_load_explicit(&entry->count, memory_order_relaxed);
+                atomic_store_explicit(&entry->count, n + 1, memory_order_relaxed);
+                kpgo_end(t, rev);
+                return;
+            }
+        }
+        kpgo_icp_miss(cache, target);
+    }
+    kpgo_end(t, rev);
+}
+
+void kpgo_alloc_size(kpgo_tls_state worker, uint32_t offset, uint64_t bytes);
 #endif
