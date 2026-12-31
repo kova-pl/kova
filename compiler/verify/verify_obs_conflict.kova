@@ -1045,6 +1045,10 @@ pub fn conflict_propagate_quarantine(ledger: ConflictLedger) -> void {
             f.quarantine_roots.clear()
             if starts_with(f.quarantine_reason, "transitive consumer of quarantined fact ") {
                 f.quarantine_reason = ""
+            } else if starts_with(f.quarantine_reason, "awaiting non-active upstream: ") {
+                f.quarantine_reason = ""
+            } else if f.quarantine_reason == "upstream root recovered; consumer awaits its own fresh post-fix verification receipt" {
+                f.quarantine_reason = ""
             }
             let _ = ledger.facts.set(i, f)
         }
@@ -1085,6 +1089,29 @@ pub fn conflict_propagate_quarantine(ledger: ConflictLedger) -> void {
             }
         }
         reached.destroy()
+    }
+
+    // Backfill quarantine_reason for any remaining quarantined_transitive fact whose
+    // direct quarantined roots were cleared (e.g. root recovered or reloaded from ledger).
+    let empty_cands = DomainMap[i64, bool].with_capacity(1)
+    defer empty_cands.drop()
+    let mut fi: i64 = 0
+    while fi < ledger.facts.len() {
+        let mut f = ledger.facts.index_get(fi)
+        if f.status == "quarantined_transitive" {
+            if f.quarantine_roots.len() == 0 {
+                if f.quarantine_reason == "" {
+                    let (still_blocked, _, block_detail) = fact_find_blocking_upstream(ledger, f, empty_cands)
+                    if !still_blocked {
+                        f.quarantine_reason = "upstream root recovered; consumer awaits its own fresh post-fix verification receipt"
+                    } else {
+                        f.quarantine_reason = "awaiting non-active upstream: " + block_detail
+                    }
+                    let _ = ledger.facts.set(fi, f)
+                }
+            }
+        }
+        fi += 1
     }
 }
 
@@ -1336,6 +1363,8 @@ fn raw_receipt_has_v2_structure(raw_json: String) -> bool {
     if build_json_raw(raw_json, "tcb") != "" { return true }
     if build_json_raw(raw_json, "framework_digest") != "" { return true }
     if build_json_raw(raw_json, "framework_model") != "" { return true }
+    if build_json_raw(raw_json, "evidence") != "" { return true }
+    if build_json_raw(raw_json, "targets") != "" { return true }
     return false
 }
 
@@ -1965,6 +1994,9 @@ fn parse_single_recovery_object(
     defer seen.drop()
     let mut has_summary = false
     let mut has_inv = false
+    let mut has_verify_receipt = false
+    let mut has_outer_summary = false
+    let mut has_outer_invalidation = false
     let mut rec_seen = ReceiptFieldPresence.none()
     let mut wrap_seen = ReceiptFieldPresence.none()
     let mut wrap_exit_code: i64 = 0
@@ -2067,6 +2099,7 @@ fn parse_single_recovery_object(
         else if key == "fix_commit" { rec.fix_commit = read_opt_string(cursor, "rec.fix_commit") catch err { rec.destroy(); return Err(err) } }
         else if key == "reviewer_note" { rec.reviewer_note = read_opt_string(cursor, "rec.reviewer_note") catch err { rec.destroy(); return Err(err) } }
         else if key == "verify_receipt" {
+            has_verify_receipt = true
             let sub_raw = cursor.read_raw_value() catch err { rec.destroy(); return Err("rec.verify_receipt: " + conflict_json_err_str(err)) }
             rec.raw_receipt_json = sub_raw
             let sub_cursor = JsonCursor.create(sub_raw)
@@ -2086,6 +2119,7 @@ fn parse_single_recovery_object(
         }
         else if key == "invalidation" {
             has_inv = true
+            has_outer_invalidation = true
             cursor.expect_object_start() catch err { rec.destroy(); return Err("rec.invalidation: " + conflict_json_err_str(err)) }
             while let Some(ik) = (cursor.next_object_key() catch err { rec.destroy(); return Err("rec.invalidation key: " + conflict_json_err_str(err)) }) {
                 if ik == "scope_digest" { rec.scope_digest = read_opt_string(cursor, "inv.scope_digest") catch err { rec.destroy(); return Err(err) } }
@@ -2099,6 +2133,7 @@ fn parse_single_recovery_object(
         }
         else if key == "summary" {
             has_summary = true
+            has_outer_summary = true
             cursor.expect_object_start() catch err { rec.destroy(); return Err("rec.summary: " + conflict_json_err_str(err)) }
             while let Some(mk) = (cursor.next_object_key() catch err { rec.destroy(); return Err("rec.summary key: " + conflict_json_err_str(err)) }) {
                 if mk == "functions" { rec.functions_checked = cursor.read_i64() catch err { rec.destroy(); return Err("summary.functions: " + conflict_json_err_str(err)) } }
@@ -2124,6 +2159,16 @@ fn parse_single_recovery_object(
         }
         else {
             cursor.skip_value() catch err { rec.destroy(); return Err("rec." + key + ": " + conflict_json_err_str(err)) }
+        }
+    }
+    if has_verify_receipt {
+        if has_outer_summary {
+            rec.destroy()
+            return Err("conflicting `summary` between recovery wrapper and `verify_receipt`")
+        }
+        if has_outer_invalidation {
+            rec.destroy()
+            return Err("conflicting `invalidation` between recovery wrapper and `verify_receipt`")
         }
     }
     if wrap_seen.exit_code {
@@ -3121,26 +3166,9 @@ pub fn conflict_apply_recoveries(
         targets.destroy()
     }
 
-    // Re-enforce closure from any still-quarantined direct roots first so transitive
-    // consumers drop recovered roots and retain only active `quarantined_direct` roots.
+    // Re-enforce closure from any still-quarantined direct roots and backfill reasons
+    // for remaining transitive consumers whose direct roots recovered.
     conflict_propagate_quarantine(ledger)
-
-    // Refresh quarantine_reason for any remaining transitive consumers whose upstreams are all
-    // resolved and active, while keeping them quarantined until they get their own fresh receipt.
-    let empty_cands = DomainMap[i64, bool].with_capacity(1)
-    defer empty_cands.drop()
-    let mut fi: i64 = 0
-    while fi < ledger.facts.len() {
-        let mut f = ledger.facts.index_get(fi)
-        if f.status == "quarantined_transitive" && f.quarantine_roots.len() == 0 {
-            let (still_blocked, _, _) = fact_find_blocking_upstream(ledger, f, empty_cands)
-            if !still_blocked {
-                f.quarantine_reason = "upstream root recovered; consumer awaits its own fresh post-fix verification receipt"
-                let _ = ledger.facts.set(fi, f)
-            }
-        }
-        fi += 1
-    }
 }
 
 // ── Top-Level Reconcile Orchestrator ──────────────────────────────────────────

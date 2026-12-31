@@ -1895,6 +1895,61 @@ class TestKov1906VerifyObsConflict(unittest.TestCase):
                 self.assertEqual(r_cb.returncode, 2, f"{field} order B should fail parse: {r_cb.stdout} {r_cb.stderr}")
                 self.assertIn(f"conflicting `{field}`", r_cb.stderr)
 
+            # 13f: Stripped v2 receipt carrying only malformed `evidence` or `targets` + forged v1 digest -> fail-closed
+            for v2_only_field in ("evidence", "targets"):
+                malformed_v2 = copy.deepcopy(vr_v2_batch)
+                malformed_v2.pop("tcb", None)
+                malformed_v2.pop("framework_digest", None)
+                malformed_v2.pop("framework_model", None)
+                malformed_v2.pop("evidence", None)
+                malformed_v2.pop("targets", None)
+                malformed_v2[v2_only_field] = 123
+                malformed_v2["receipt_digest"] = forged_v1["receipt_digest"]
+                rp_mal = self.write_json(td, f"rec_v2_malformed_{v2_only_field}.json", malformed_v2)
+                r_mal = self.run_kova(["verify", "reconcile", "--ledger", str(lp), "--recover", str(rp_mal), "--json"])
+                self.assertEqual(r_mal.returncode, 12, f"{v2_only_field} stdout={r_mal.stdout}\nstderr={r_mal.stderr}")
+                m_doc = json.loads(r_mal.stdout)
+                self.assertEqual(len(m_doc["recoveries"]), 1)
+                self.assertEqual(m_doc["recoveries"][0]["outcome"], "rejected_tampered_digest")
+                self.assertFalse(m_doc["recoveries"][0]["accepted"])
+
+            # 13g: Wrapper containing both `verify_receipt` and top-level `summary` or `invalidation` -> rejected in both key orders
+            for obj_field, outer_val in (
+                ("summary", {"functions": 1, "goals_total": 1, "goals_proved": 1, "trusted_premise_count": 9}),
+                ("invalidation", {
+                    "scope_digest": "1" * 64,
+                    "config_digest": "2" * 64,
+                    "source_digest": "3" * 64,
+                    "dependency_digest": "4" * 64,
+                    "certificate_digest": "5" * 64,
+                    "invalidation_digest": "6" * 64,
+                }),
+            ):
+                vr_inner = copy.deepcopy(vr_v2)
+                wrap_a = {
+                    "schema": "kova.verify.recovery.v1",
+                    "receipt_id": f"rec-conflict-{obj_field}-a",
+                    "build_id": BUILD_ID_B_HEX,
+                    obj_field: outer_val,
+                    "verify_receipt": vr_inner,
+                }
+                rp_oa = self.write_json(td, f"conflict_{obj_field}_a.json", wrap_a)
+                r_oa = self.run_kova(["verify", "reconcile", "--ledger", str(lp), "--recover", str(rp_oa), "--json"])
+                self.assertEqual(r_oa.returncode, 2, f"{obj_field} order A should fail parse: {r_oa.stdout} {r_oa.stderr}")
+                self.assertIn(f"conflicting `{obj_field}`", r_oa.stderr)
+
+                wrap_b = {
+                    "schema": "kova.verify.recovery.v1",
+                    "receipt_id": f"rec-conflict-{obj_field}-b",
+                    "build_id": BUILD_ID_B_HEX,
+                    "verify_receipt": vr_inner,
+                    obj_field: outer_val,
+                }
+                rp_ob = self.write_json(td, f"conflict_{obj_field}_b.json", wrap_b)
+                r_ob = self.run_kova(["verify", "reconcile", "--ledger", str(lp), "--recover", str(rp_ob), "--json"])
+                self.assertEqual(r_ob.returncode, 2, f"{obj_field} order B should fail parse: {r_ob.stdout} {r_ob.stderr}")
+                self.assertIn(f"conflicting `{obj_field}`", r_ob.stderr)
+
     # ── 14. Recovery Premise/Mode Sync & Bounded/Mode-B Honesty Invariant ────
 
     def test_14_recovery_premise_mode_sync_and_bounded_honesty(self) -> None:
@@ -2099,6 +2154,128 @@ class TestKov1906VerifyObsConflict(unittest.TestCase):
             self.assertEqual(fmap["C"]["status"], "quarantined_transitive")
             self.assertEqual(fmap["C"]["quarantine_roots"], ["R2"])
             self.assertEqual(fmap["C"]["quarantine_reason"], "transitive consumer of quarantined fact `R2`")
+
+    # ── 16. Two-Hop Chain Root Recovery & Out-Ledger Reload Round-Trip ───────
+
+    def test_16_two_hop_root_recovery_preserves_consumer_reason_and_ledger_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            chain_ledger = {
+                "schema": "kova.verify.conflict.ledger.v1",
+                "facts": [
+                    {
+                        "fact_id": "R",
+                        "function": "fn_r",
+                        "verify_verdict": "PROVED",
+                        "build_id": BUILD_ID_A_HEX,
+                        "depends_on": [],
+                        "runtime_protections": ["guard_r"],
+                        "status": "quarantined_direct",
+                        "quarantine_build_id": BUILD_ID_A_HEX,
+                        "quarantine_reason": "root direct conflict",
+                    },
+                    {
+                        "fact_id": "M",
+                        "function": "fn_m",
+                        "verify_verdict": "PROVED",
+                        "build_id": BUILD_ID_A_HEX,
+                        "depends_on": ["R"],
+                        "runtime_protections": ["guard_m"],
+                        "status": "quarantined_transitive",
+                        "quarantine_roots": ["R"],
+                        "quarantine_build_id": BUILD_ID_A_HEX,
+                        "quarantine_reason": "transitive consumer of quarantined fact `R`",
+                    },
+                    {
+                        "fact_id": "C",
+                        "function": "fn_c",
+                        "verify_verdict": "PROVED",
+                        "build_id": BUILD_ID_A_HEX,
+                        "depends_on": ["M"],
+                        "runtime_protections": ["guard_c"],
+                        "status": "quarantined_transitive",
+                        "quarantine_roots": ["R"],
+                        "quarantine_build_id": BUILD_ID_A_HEX,
+                        "quarantine_reason": "transitive consumer of quarantined fact `R`",
+                    },
+                ],
+                "preserved_witnesses": [],
+                "generation_entries": [],
+                "spec_inheritance_blocks": [],
+            }
+            lp_chain = self.write_json(td, "chain_ledger.json", chain_ledger)
+            out_lp = td / "chain_after_r_recovered.json"
+            rec_r = make_recovery(
+                receipt_id="rec-chain-r-only",
+                build_id=BUILD_ID_B_HEX,
+                spec_version="",
+                rule_version="",
+                impl_version="",
+                model_id="",
+                model_version="",
+                target_fact_ids=["R"],
+                verify_receipt=compute_receipt_integrity_v2(
+                    target_functions=["fn_r"],
+                    salt="chain-r",
+                ),
+            )
+            rp_r = self.write_json(td, "rec_chain_r.json", rec_r)
+            r1 = self.run_kova([
+                "verify", "reconcile",
+                "--ledger", str(lp_chain),
+                "--recover", str(rp_r),
+                "--out-ledger", str(out_lp),
+                "--json",
+            ])
+            self.assertEqual(r1.returncode, 12, f"stdout={r1.stdout}\nstderr={r1.stderr}")
+            d1 = json.loads(r1.stdout)
+            fmap1 = self.fact_map(d1)
+            expected_m_reason = "upstream root recovered; consumer awaits its own fresh post-fix verification receipt"
+            expected_c_reason = "awaiting non-active upstream: cannot restore consumer `C` while upstream dependency `M` remains `quarantined_transitive`"
+            self.assertEqual(fmap1["R"]["status"], "active")
+            self.assertEqual(fmap1["M"]["status"], "quarantined_transitive")
+            self.assertEqual(fmap1["M"]["quarantine_roots"], [])
+            self.assertEqual(fmap1["M"]["quarantine_reason"], expected_m_reason)
+            self.assertEqual(fmap1["C"]["status"], "quarantined_transitive")
+            self.assertEqual(fmap1["C"]["quarantine_roots"], [])
+            self.assertEqual(fmap1["C"]["quarantine_reason"], expected_c_reason)
+
+            # Reload --out-ledger in a subsequent reconcile call -> reasons must remain non-empty and exact
+            r2 = self.run_kova(["verify", "reconcile", "--ledger", str(out_lp), "--json"])
+            self.assertEqual(r2.returncode, 12, f"stdout={r2.stdout}\nstderr={r2.stderr}")
+            d2 = json.loads(r2.stdout)
+            fmap2 = self.fact_map(d2)
+            self.assertEqual(fmap2["M"]["status"], "quarantined_transitive")
+            self.assertEqual(fmap2["M"]["quarantine_roots"], [])
+            self.assertEqual(fmap2["M"]["quarantine_reason"], expected_m_reason)
+            self.assertEqual(fmap2["C"]["status"], "quarantined_transitive")
+            self.assertEqual(fmap2["C"]["quarantine_roots"], [])
+            self.assertEqual(fmap2["C"]["quarantine_reason"], expected_c_reason)
+
+            # Recover M next -> C transitions cleanly to awaiting its own fresh post-fix receipt
+            rec_m = make_recovery(
+                receipt_id="rec-chain-m",
+                build_id=BUILD_ID_B_HEX,
+                spec_version="",
+                rule_version="",
+                impl_version="",
+                model_id="",
+                model_version="",
+                target_fact_ids=["M"],
+                verify_receipt=compute_receipt_integrity_v2(
+                    target_functions=["fn_m"],
+                    salt="chain-m",
+                ),
+            )
+            rp_m = self.write_json(td, "rec_chain_m.json", rec_m)
+            r3 = self.run_kova(["verify", "reconcile", "--ledger", str(out_lp), "--recover", str(rp_m), "--json"])
+            self.assertEqual(r3.returncode, 12, f"stdout={r3.stdout}\nstderr={r3.stderr}")
+            d3 = json.loads(r3.stdout)
+            fmap3 = self.fact_map(d3)
+            self.assertEqual(fmap3["M"]["status"], "active")
+            self.assertEqual(fmap3["C"]["status"], "quarantined_transitive")
+            self.assertEqual(fmap3["C"]["quarantine_roots"], [])
+            self.assertEqual(fmap3["C"]["quarantine_reason"], expected_m_reason)
 
 if __name__ == "__main__":
     unittest.main()
