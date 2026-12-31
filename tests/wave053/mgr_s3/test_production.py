@@ -20,7 +20,9 @@ PROVIDERS = {
     MODELS: {"pool_release", "pool_reissue", "limit_empty", "limit_acquire",
              "limit_publish", "limit_cancel", "limit_release",
              "debt_empty", "debt_issue", "debt_rotate", "queue_retirement",
-             "debt_settle", "debt_destroy"},
+             "debt_settle", "debt_destroy", "scope_reserve", "scope_initialize",
+             "scope_commit", "scope_cancel", "scope_abandon", "scope_complete",
+             "scope_close", "scope_drain", "scope_exit"},
     "contracts/manager_lemmas": {"can_advance", "reserve_slot", "return_slot", "can_enter"},
     "mem/region_core": {"activate", "advance", "growth", "padding", "chunk", "valid_ref", "release_bytes"},
     "mem/scope_arena": {"scope_rewind", "scope_invalidate"},
@@ -33,6 +35,15 @@ PROVIDERS = {
 # Change the implementation only. No new premise or weakened specification
 # is injected into the copied source.
 MUTANTS = [
+    (MODELS, "scope_reserve", "n.charged.insert(id)", "n.charged.remove(id)"),
+    (MODELS, "scope_initialize", "n.initialized.insert(id)", "n.initialized.remove(id)"),
+    (MODELS, "scope_commit", "n.child_ids.insert(id)", "n.child_ids.remove(id)"),
+    (MODELS, "scope_cancel", "n.dropped.insert(id)", "n.dropped.remove(id)"),
+    (MODELS, "scope_abandon", "n.charged.remove(id)", "n.charged.insert(id)"),
+    (MODELS, "scope_complete", "n.borrowed_envs.remove(id)", "n.borrowed_envs.insert(id)"),
+    (MODELS, "scope_close", "n.admission_open = false", "n.admission_open = true"),
+    (MODELS, "scope_drain", "n.cancel_settled = s.cancel_requested", "n.cancel_settled = false"),
+    (MODELS, "scope_exit", "scope_complete(closed, id, !abnormal)", "scope_complete(closed, id, true)"),
     (MODELS, "debt_empty", "n.generation = 1", "n.generation = 0"),
     (MODELS, "debt_issue", "n.live_tickets.insert(id)", "n.live_tickets.remove(id)"),
     (MODELS, "debt_rotate", "n.outstanding = 0", "n.outstanding = 1"),
@@ -199,6 +210,19 @@ pub fn rotated_ticket(d: DebtModel) -> DebtModel {
             self.assertEqual([r["goal"] for r in failures], ["call_requires_" + target])
             self.assertIn(condition, failures[0]["detail"])
             self.assertTrue(failures[0]["counterexample"])
+
+    def test_late_commit(self):
+        self.rejected_call("""
+@requires(scope_barrier(s, 0) && s.admission_open && s.spawned == 0 && s.reserved == 0)
+@requires(s.child_ids.is_empty() && s.unresolved_permits.is_empty() && !s.dropped.contains(id))
+@ensures(result.spawned == 1)
+pub fn late(s: TaskScopeModel, id: u64) -> TaskScopeModel {
+    let permit = scope_reserve(s, id)
+    let closed = scope_close(permit, true)
+    let ready = scope_initialize(closed, id)
+    return scope_commit(ready, id, false)
+}
+""", "late", "scope_commit", "s.admission_open")
 
     def test_duplicate_publication(self):
         self.rejected_call("""

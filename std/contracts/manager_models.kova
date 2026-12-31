@@ -121,32 +121,190 @@ pub fn pool_reissue(mut p: PoolModel, i: u64, current: u32) {
     }
 }
 
-@ghost
+// Ids name distinct permit lifetimes. A limited scope charges the same
+// identity from reservation until either rejection or child cleanup.
 pub struct TaskScopeModel {
     pub admission_open: bool,
     pub cancel_requested: bool,
     pub cancel_settled: bool,
+    pub limited: bool,
     pub spawned: u64,
     pub completed: u64,
     pub reserved: u64,
     pub active: u64,
-    pub child_ids: GhostSet[u64],
-    pub borrowed_envs: GhostSet[u64],
-    pub unresolved_permits: GhostSet[u64],
+    @ghost pub child_ids: GhostSet[u64],
+    @ghost pub borrowed_envs: GhostSet[u64],
+    @ghost pub unresolved_permits: GhostSet[u64],
+    @ghost pub initialized: GhostSet[u64],
+    @ghost pub dropped: GhostSet[u64],
+    @ghost pub cancelled_before_dispatch: GhostSet[u64],
+    @ghost pub charged: GhostSet[u64],
 }
 
 @ghost @pure
 pub fn scope_barrier(s: TaskScopeModel, unregistered: u64) -> bool {
-    return axiom_suspend_barrier_valid(s.spawned == s.completed + s.active &&
-        s.borrowed_envs.is_subset(s.child_ids) &&
-        s.child_ids.is_disjoint(s.unresolved_permits), unregistered)
+    let owned = s.child_ids.union(s.unresolved_permits)
+    return axiom_suspend_barrier_valid(s.completed <= s.spawned && s.active == s.spawned - s.completed &&
+        s.borrowed_envs.is_subset(s.child_ids) && s.child_ids.is_disjoint(s.unresolved_permits) &&
+        s.child_ids.is_subset(s.initialized) && s.initialized.is_subset(owned) &&
+        s.dropped.is_disjoint(owned) && s.cancelled_before_dispatch.is_subset(s.dropped) &&
+        ((!s.limited && s.charged.is_empty()) || (s.limited && s.charged == owned)) &&
+        (!s.cancel_requested || !s.admission_open) &&
+        (!s.cancel_settled || (s.cancel_requested && owned.is_empty())), unregistered)
 }
 
 @ghost @pure
 pub fn scope_drained(s: TaskScopeModel) -> bool {
     return !s.admission_open && s.active == 0 && s.reserved == 0 &&
         s.child_ids.is_empty() && s.borrowed_envs.is_empty() && s.unresolved_permits.is_empty() &&
+        s.initialized.is_empty() && s.charged.is_empty() &&
         s.spawned == s.completed && (!s.cancel_requested || s.cancel_settled)
+}
+
+@requires(scope_barrier(s, 0) && s.admission_open && s.reserved < 18446744073709551615)
+@requires(!s.unresolved_permits.contains(id) && !s.child_ids.contains(id) && !s.dropped.contains(id))
+@ensures(scope_barrier(result, 0) && result.reserved == s.reserved + 1)
+@ensures(result.unresolved_permits == s.unresolved_permits.insert(id) && !result.initialized.contains(id))
+@ensures(result.charged.contains(id) == s.limited)
+pub fn scope_reserve(s: TaskScopeModel, id: u64) -> TaskScopeModel {
+    let mut n = s
+    n.reserved += 1
+    ghost {
+        n.unresolved_permits = n.unresolved_permits.insert(id)
+        if s.limited { n.charged = n.charged.insert(id) }
+    }
+    return n
+}
+
+// The caller writes TaskBody before checking for cancellation.
+@requires(scope_barrier(s, 0) && s.unresolved_permits.contains(id) && !s.initialized.contains(id))
+@ensures(scope_barrier(result, 0) && result.initialized == s.initialized.insert(id))
+pub fn scope_initialize(s: TaskScopeModel, id: u64) -> TaskScopeModel {
+    let mut n = s
+    ghost { n.initialized = n.initialized.insert(id) }
+    return n
+}
+
+@requires(scope_barrier(s, 0) && s.reserved > 0 && s.unresolved_permits.contains(id))
+@requires(s.admission_open && !s.cancel_requested && s.initialized.contains(id))
+@requires(s.spawned < 18446744073709551615)
+@ensures(scope_barrier(result, 0) && result.reserved == s.reserved - 1)
+@ensures(result.active == s.active + 1 && result.spawned == s.spawned + 1)
+@ensures(result.child_ids == s.child_ids.insert(id) && result.unresolved_permits == s.unresolved_permits.remove(id))
+@ensures(result.borrowed_envs.contains(id) == borrowed && result.charged == s.charged)
+pub fn scope_commit(s: TaskScopeModel, id: u64, borrowed: bool) -> TaskScopeModel {
+    let mut n = s
+    n.reserved -= 1
+    n.active += 1
+    n.spawned += 1
+    ghost {
+        n.unresolved_permits = n.unresolved_permits.remove(id)
+        n.child_ids = n.child_ids.insert(id)
+        if borrowed { n.borrowed_envs = n.borrowed_envs.insert(id) }
+    }
+    return n
+}
+
+@requires(scope_barrier(s, 0) && s.reserved > 0 && s.unresolved_permits.contains(id))
+@requires(s.initialized.contains(id))
+@ensures(scope_barrier(result, 0) && result.reserved == s.reserved - 1)
+@ensures(result.unresolved_permits == s.unresolved_permits.remove(id) && result.spawned == s.spawned)
+@ensures(result.dropped == s.dropped.insert(id) && result.cancelled_before_dispatch.contains(id))
+@ensures(result.charged == s.charged.remove(id) && !result.initialized.contains(id))
+pub fn scope_cancel(s: TaskScopeModel, id: u64) -> TaskScopeModel {
+    let mut n = s
+    n.reserved -= 1
+    ghost {
+        n.unresolved_permits = n.unresolved_permits.remove(id)
+        n.initialized = n.initialized.remove(id)
+        n.dropped = n.dropped.insert(id)
+        n.cancelled_before_dispatch = n.cancelled_before_dispatch.insert(id)
+        n.charged = n.charged.remove(id)
+    }
+    return n
+}
+
+@requires(scope_barrier(s, 0) && s.reserved > 0 && s.unresolved_permits.contains(id))
+@requires(!s.initialized.contains(id))
+@ensures(scope_barrier(result, 0) && result.reserved == s.reserved - 1)
+@ensures(result.unresolved_permits == s.unresolved_permits.remove(id) && result.spawned == s.spawned)
+@ensures(result.charged == s.charged.remove(id) && result.dropped == s.dropped)
+pub fn scope_abandon(s: TaskScopeModel, id: u64) -> TaskScopeModel {
+    let mut n = s
+    n.reserved -= 1
+    ghost {
+        n.unresolved_permits = n.unresolved_permits.remove(id)
+        n.charged = n.charged.remove(id)
+    }
+    return n
+}
+
+// A published but unclaimed closure is dropped by terminal cleanup. After
+// claim the child owns the same obligation, even when its body unwinds.
+@requires(scope_barrier(s, 0) && s.active > 0 && s.child_ids.contains(id))
+@ensures(scope_barrier(result, 0) && result.completed == s.completed + 1 && result.active == s.active - 1)
+@ensures(result.child_ids == s.child_ids.remove(id) && result.borrowed_envs == s.borrowed_envs.remove(id))
+@ensures(result.dropped == s.dropped.insert(id) && result.cancelled_before_dispatch.contains(id) == !claimed)
+@ensures(result.charged == s.charged.remove(id) && !result.initialized.contains(id))
+pub fn scope_complete(s: TaskScopeModel, id: u64, claimed: bool) -> TaskScopeModel {
+    let mut n = s
+    n.active -= 1
+    n.completed += 1
+    ghost {
+        n.child_ids = n.child_ids.remove(id)
+        n.borrowed_envs = n.borrowed_envs.remove(id)
+        n.initialized = n.initialized.remove(id)
+        n.dropped = n.dropped.insert(id)
+        if !claimed { n.cancelled_before_dispatch = n.cancelled_before_dispatch.insert(id) }
+        n.charged = n.charged.remove(id)
+    }
+    return n
+}
+
+@requires(scope_barrier(s, 0))
+@ensures(scope_barrier(result, 0) && !result.admission_open)
+@ensures(result.cancel_requested == (s.cancel_requested || abnormal))
+@ensures(result.child_ids == s.child_ids && result.unresolved_permits == s.unresolved_permits)
+pub fn scope_close(s: TaskScopeModel, abnormal: bool) -> TaskScopeModel {
+    let mut n = s
+    n.admission_open = false
+    n.cancel_requested = s.cancel_requested || abnormal
+    return n
+}
+
+// Native destroy may return only after these two owner sets and counts
+// have drained. Neither closing admission nor requesting cancel suffices.
+@requires(scope_barrier(s, 0) && !s.admission_open && s.active == 0 && s.reserved == 0)
+@requires(s.child_ids.is_empty() && s.unresolved_permits.is_empty())
+@ensures(scope_barrier(result, 0) && scope_drained(result))
+@ensures(result.cancel_settled == s.cancel_requested)
+pub fn scope_drain(s: TaskScopeModel) -> TaskScopeModel {
+    let mut n = s
+    n.cancel_settled = s.cancel_requested
+    return n
+}
+
+// Single outstanding owner at the exit boundary. Check the full paths,
+// including close with a reservation and cancellation before first poll.
+@requires(scope_barrier(s, 0) && s.admission_open && s.spawned == 0 && s.reserved == 0)
+@requires(s.child_ids.is_empty() && s.unresolved_permits.is_empty() && !s.dropped.contains(id))
+@ensures(scope_drained(result) && result.dropped.contains(id) == initialized)
+@ensures(result.cancel_requested == abnormal && result.cancel_settled == abnormal)
+@ensures(result.cancelled_before_dispatch.contains(id) == (initialized && (!publish || abnormal)))
+pub fn scope_exit(s: TaskScopeModel, id: u64, initialized: bool, publish: bool, abnormal: bool) -> TaskScopeModel {
+    let reserved = scope_reserve(s, id)
+    if !initialized {
+        let closed = scope_close(reserved, abnormal)
+        return scope_drain(scope_abandon(closed, id))
+    }
+    let ready = scope_initialize(reserved, id)
+    if !publish {
+        let closed = scope_close(ready, abnormal)
+        return scope_drain(scope_cancel(closed, id))
+    }
+    let child = scope_commit(ready, id, true)
+    let closed = scope_close(child, abnormal)
+    return scope_drain(scope_complete(closed, id, !abnormal))
 }
 
 // The queue transfers ownership of a ticket, not its charge. The two
@@ -326,37 +484,6 @@ pub fn debt_settle(d: DebtModel, id: u64, amount: u64, generation: u64, queued: 
 pub fn debt_destroy(d: DebtModel) -> bool {
     return d.outstanding == 0 && d.retired_outstanding == 0
 }
-// Event order follows publication under the group lock. A fast child can
-// complete before the submitting thread returns from the native call.
-@ghost
-@requires(s.admission_open && !s.unresolved_permits.contains(id) && !s.child_ids.contains(id))
-pub fn scope_reserve(mut s: TaskScopeModel, id: u64) {
-    s.reserved += 1
-    s.unresolved_permits = s.unresolved_permits.insert(id)
-}
-
-@ghost
-@requires(s.reserved > 0 && s.unresolved_permits.contains(id))
-pub fn scope_resolve(mut s: TaskScopeModel, id: u64, publish: bool, borrowed: bool) {
-    s.reserved -= 1
-    s.unresolved_permits = s.unresolved_permits.remove(id)
-    if publish {
-        s.active += 1
-        s.spawned += 1
-        s.child_ids = s.child_ids.insert(id)
-        if borrowed { s.borrowed_envs = s.borrowed_envs.insert(id) }
-    }
-}
-
-@ghost
-@requires(s.active > 0 && s.child_ids.contains(id))
-pub fn scope_complete(mut s: TaskScopeModel, id: u64) {
-    s.active -= 1
-    s.completed += 1
-    s.child_ids = s.child_ids.remove(id)
-    s.borrowed_envs = s.borrowed_envs.remove(id)
-}
-
 // Cardinalities by induction from limit_empty. Every step changes one
 // fresh/present id and frames the entire rest of both sets.
 pub struct LimitModel {
