@@ -1,3 +1,8 @@
+import stage1.pgo.kpgo_codec_v2.{Profile, Site, kpgo_encode_v2}
+import stage1.pgo.kpgo_catalog.{kpgo_function, kpgo_target}
+import stage1.pgo.kpgo_match.{kpgo_match}
+import stage1.pir.cbpir_pgo_hash.{Frame}
+import stage1.pir.cbpir_cgu.{CbpirCguOptions, cbpir_partition_cgus, cbpir_destroy_cgu_shards}
 import stage1.pir.cbpir_format.{
     CBPIR_NONE, CBPIR_VERSION, CbpirBlock, CbpirFuncDecl, CbpirInst, CbpirInternPool, CbpirPod, CbpirType,
 }
@@ -44,7 +49,15 @@ fn fixture(debug: u32, literal: u64, kind: u8, flip: bool) -> Result[PgoCatalog,
     defer blob.drop()
     let meta = DomainMap[i64, PgoDeclaration].new()
     defer meta.drop()
-    return cbpir_pgo_catalog(blob, meta)
+    let cat = cbpir_pgo_catalog(blob, meta)?
+    for count in [1, 2, 8, 32] {
+        let shards = cbpir_partition_cgus(blob, count, CbpirCguOptions.defaults())?
+        defer cbpir_destroy_cgu_shards(shards)
+        let again = cbpir_pgo_catalog(blob, meta)?
+        defer again.destroy()
+        assert(cat.digest == again.digest)
+    }
+    return Ok(cat)
 }
 
 fn verify() -> Result[void, String] {
@@ -60,7 +73,43 @@ fn verify() -> Result[void, String] {
     assert(a.sites.len() == 6 && a.digest == b.digest && a.digest != c.digest && a.digest != d.digest)
     assert(a.permutation.index_get(1) == 2 && b.permutation.index_get(1) == 1)
     for i in 0..6 { assert(a.sites.index_get(i).shape_hash.len() == 16 && a.sites.index_get(i).key == b.sites.index_get(i).key) }
-    return Ok(void)
+    let target = kpgo_target("arm64", "abi", 8, "", "pco", "", "", "")
+    let p = Profile.create(target, a.digest)
+    defer p.destroy()
+    p.functions.push(kpgo_function(a.functions.index_get(0)))
+    for i in 0..a.sites.len() {
+        let site = a.sites.index_get(i)
+        let f = Frame.start("")
+        defer f.drop()
+        if site.kind == 3 { f.word(site.edge_count) }
+        if site.kind == 4 { f.number(0, 8); f.number(0, 8); f.number(0, 8) }
+        else {
+            for k in 0..builtin.to[i64](site.edge_count) {
+                if site.kind == 6 && k == 3 { f.number(65, 2) }
+                f.number(if site.kind == 1 { 100 } else { 0 }, 8)
+            }
+        }
+        p.sites.push(Site { function: 0, ordinal: i, kind: builtin.to[i64](site.kind),
+            source: 1, quality: 0, shape: site.shape_hash, observations: 100, lost: 0, payload: f.snapshot() })
+    }
+    let wire = kpgo_encode_v2(p)?
+    let absent = DomainMap[String, bool].new()
+    defer absent.drop()
+    let _ = absent.insert(a.sites.index_get(4).key, true)
+    let ok = kpgo_match(wire, target, b, absent, true, 100)?
+    defer ok.destroy()
+    let summary = ok.summaries.index_get(0)
+    assert((summary.fn_match() ?? 0.0) == 100.0)
+    assert((summary.program_coverage() ?? 0.0) == 100.0)
+    assert((summary.hot_coverage() ?? 0.0) == 100.0)
+    assert((summary.edge_match() ?? 0.0) == 100.0)
+    assert(ok.plan.evidence.index_get(4).absent && ok.plan.evidence.index_get(4).count == 0)
+    let stale = kpgo_match(wire, target, c, absent, false, 70)?
+    defer stale.destroy()
+    assert(stale.summaries.index_get(3).cfg_changed == 1 && stale.plan.evidence.len() == 0)
+    let bad = kpgo_match(wire, target, d, absent, true, 70) catch { return Ok(void) }
+    bad.destroy()
+    return Err("accepted stale type")
 }
 
 pub fn main() -> i32 {
