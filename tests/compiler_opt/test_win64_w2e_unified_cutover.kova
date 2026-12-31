@@ -1158,5 +1158,102 @@ fn test_win64_r1_regressions() -> Result[void, String] {
         let _ = before_locals
     }
 
+    // 5. [R2 P0] Resolved call to imported function with a single CBPIR_FIELDF_SCOPED_MUT scalar i64 param
+    //    (without CBPIR_FN_BORROW_MUT_SELF) must fail closed with Fallback BEFORE call planning.
+    {
+        let pm = CbpirInternPool.create()?
+        defer pm.destroy()
+        let tm_void = add_ty(pm, CBPIR_TY_VOID)
+        let tm_i64 = add_ty(pm, CBPIR_TY_I64)
+        let sm_imp = pm.intern_sym("imp_mut_scalar")?
+        let sm_caller = pm.intern_sym("mut_scalar_caller")?
+        let sm_p = pm.intern_sym("n")?
+        pm.fields.push(CbpirField { name_sym: sm_p, type_id: tm_i64, align: 8, flags: CBPIR_FIELDF_SCOPED_MUT })
+        pm.funcs.push(CbpirFuncDecl {
+            name_sym: sm_imp, link_sym: sm_imp, export_sym: CBPIR_NONE, ret_type: tm_i64,
+            params_start: 0, params_len: 1, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+            flags: 0, pod_index: CBPIR_NONE, effect_mask: 0,
+        })
+        let mi_arg = push_inst(pm, mk_inst(CBPIR_OP_CONST, 0, tm_i64, push_const_i64(pm, tm_i64, 5), 0, 0))
+        let ma_es = push_extra(pm, mi_arg)
+        let mi_call = push_inst(pm, mk_inst(CBPIR_OP_CALL_RESOLVED, 0, tm_i64, ma_es, 1, 0))
+        let mi_ret = push_inst(pm, mk_inst(CBPIR_OP_RETURN, 0, tm_void, mi_call, 0, 0))
+        ids.clear(); ids.push(mi_arg); ids.push(mi_call); ids.push(mi_ret)
+        let _ = push_blk(pm, ids, CBPIR_NONE, CBPIR_BLKF_ENTRY)
+        pm.pods.push(CbpirPod {
+            fn_id: 1, blocks_start: 0, blocks_len: 1, insts_start: 0, insts_len: 3,
+            spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0,
+            decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0,
+        })
+        pm.funcs.push(CbpirFuncDecl {
+            name_sym: sm_caller, link_sym: sm_caller, export_sym: CBPIR_NONE, ret_type: tm_i64,
+            params_start: 0, params_len: 0, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+            flags: 0, pod_index: 0, effect_mask: 0,
+        })
+        let mut blob_m = pm.serialize(0, CBPIR_NONE, CBPIR_NONE, false)?
+        defer blob_m.drop()
+        let r_mut = direct_x86_64_lower_shard(
+            unsafe { builtin.lossy_to[i64](builtin.addr(blob_m.as_mut_ptr())) },
+            blob_m.len(), DirectLowerOptions {
+                target: DirectTarget.WindowsX86_64, source_name: "mut_call.kova",
+                emit_entry: false, export_only: false, shard_fns: None,
+            }, true,
+        )
+        assert_msg(match r_mut { Err(DirectError.Fallback(_)) => true, _ => false },
+                   "call to imported SCOPED_MUT scalar callee must fail closed with Fallback")
+    }
+
+    // 6. [R2 P1] Zero-sized by-value vtable receiver must fail closed BOTH without and with hidden sret.
+    for with_sret in 0..2 {
+        let pz = CbpirInternPool.create()?
+        defer pz.destroy()
+        let tz_void = add_ty(pz, CBPIR_TY_VOID)
+        let tz_i64 = add_ty(pz, CBPIR_TY_I64)
+        let empty_fs = DomainVec[u32].new()
+        defer empty_fs.drop()
+        let tz_zst = mk_struct(pz, "EmptySelf", empty_fs)?
+        let ret_fs = DomainVec[u32].new()
+        defer ret_fs.drop()
+        ret_fs.push(tz_i64); ret_fs.push(tz_i64); ret_fs.push(tz_i64); ret_fs.push(tz_i64)
+        let tz_ret = if with_sret == 1 { mk_struct(pz, "SretRet", ret_fs)? } else { tz_i64 }
+        let sz_fn = pz.intern_sym("vt_zst_recv")?
+        let sz_p0 = pz.intern_sym("self")?
+        let sz_p1 = pz.intern_sym("extra")?
+        let sz_vt = pz.intern_sym("vt_zst_tbl")?
+        let fstart = builtin.truncate[u32](builtin.bitcast[u64](pz.fields.len()))
+        pz.fields.push(CbpirField { name_sym: sz_p0, type_id: tz_zst, align: 1, flags: 0 })
+        pz.fields.push(CbpirField { name_sym: sz_p1, type_id: tz_i64, align: 8, flags: 0 })
+        let zi0 = push_inst(pz, mk_inst(CBPIR_OP_CONST, 0, tz_i64, push_const_i64(pz, tz_i64, 0), 0, 0))
+        let zi1 = push_inst(pz, mk_inst(CBPIR_OP_RETURN, 0, tz_void, zi0, 0, 0))
+        ids.clear(); ids.push(zi0); ids.push(zi1)
+        let _ = push_blk(pz, ids, CBPIR_NONE, CBPIR_BLKF_ENTRY)
+        pz.pods.push(CbpirPod {
+            fn_id: 0, blocks_start: 0, blocks_len: 1, insts_start: 0, insts_len: 2,
+            spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0,
+            decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0,
+        })
+        pz.funcs.push(CbpirFuncDecl {
+            name_sym: sz_fn, link_sym: sz_fn, export_sym: CBPIR_NONE, ret_type: tz_ret,
+            params_start: fstart, params_len: 2, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+            flags: 0, pod_index: 0, effect_mask: 0,
+        })
+        let vtz_es = push_extra(pz, 0)
+        pz.globals.push(CbpirGlobal {
+            kind: CBPIR_GLOBAL_VTABLE, flags: 0, pad: 0, name_sym: sz_vt, target_sym: CBPIR_NONE,
+            type_id: tz_i64, extra_start: vtz_es, extra_len: 1, context_id: 0,
+        })
+        let mut blob_z = pz.serialize(0, CBPIR_NONE, CBPIR_NONE, false)?
+        defer blob_z.drop()
+        let r_zst = direct_x86_64_lower_shard(
+            unsafe { builtin.lossy_to[i64](builtin.addr(blob_z.as_mut_ptr())) },
+            blob_z.len(), DirectLowerOptions {
+                target: DirectTarget.WindowsX86_64, source_name: "vt_zst.kova",
+                emit_entry: false, export_only: false, shard_fns: None,
+            }, true,
+        )
+        assert_msg(match r_zst { Err(DirectError.Fallback(_)) => true, _ => false },
+                   "zero-sized by-value vtable receiver must fail closed (with/without sret)")
+    }
+
     return Ok(void)
 }
