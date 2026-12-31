@@ -47,6 +47,8 @@ class AuditSmtU128SourceContractTests(unittest.TestCase):
         self.assertIn('"body:" + hir_fmt_u32(f.body_id) + "/" + ctx_digest', op_fn)
         self.assertIn("pub fn pco_operation_site(", op_fn)
         self.assertIn("pco_function_key(", proof_session)
+        self.assertIn("fn canonical_evidence_site(", proof_session)
+        self.assertGreaterEqual(proof_session.count("canonical_evidence_site("), 3)
         self.assertNotIn("hir.pool.canonical_type_key(base_tid)", op_fn)
         self.assertNotIn('f"hir:{ordinal}"', op_fn)
 
@@ -274,7 +276,7 @@ pub fn main() -> i32 {
         env["KOVA_SOURCE_ROOT"] = str(REPO_ROOT)
         env["KOVA_STD_DIR"] = str(REPO_ROOT / "std")
         proc = subprocess.run(
-            [KOVA_BIN, "test", str(parity_kova)],
+            [KOVA_BIN, "test", "--release", str(parity_kova)],
             text=True, capture_output=True, env=env, timeout=180,
         )
         self.assertEqual(proc.returncode, 0, f"parity test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")

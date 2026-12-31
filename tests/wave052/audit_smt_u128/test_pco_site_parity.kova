@@ -1,18 +1,25 @@
 package test_pco_site_parity
 
 import stage1.kova_hir_model.{
-    HirExpr, HirFunc, TypedHir,
-    HIR_EXPR_BINARY, HIR_EXPR_INDEX, HIR_EXPR_LOCAL, HIR_EXPR_UNARY,
+    HirBlock, HirBody, HirContract, HirExpr, HirFunc, HirLocal, HirParam, HirStmt, TypedHir,
+    HIR_CONTRACT_REQUIRES,
+    HIR_EXPR_BINARY, HIR_EXPR_INDEX, HIR_EXPR_INT, HIR_EXPR_LOCAL, HIR_EXPR_UNARY,
+    HIR_STMT_RETURN,
 }
-import stage1.kova_hir_pool.{HIR_NONE, HIR_TID_I32, HIR_TID_I64, HIR_TID_U64, hir_u32}
-import stage1.kova_syntax_arena.{AstSpan}
+import stage1.kova_hir_pool.{HIR_NONE, HIR_TID_BOOL, HIR_TID_I32, HIR_TID_I64, HIR_TID_U64, hir_u32}
+import stage1.kova_syntax_arena.{AstSpan, SyntaxTokenStream}
 import stage1.pir.cbpir_emit.{pco_site}
 import stage1.pir.hir_to_cbpir_agg.{H2C_TOK_MINUS, H2C_TOK_PLUS, H2C_TOK_STAR}
 import stage1.pir.pco_plan.{PcoContext, pco_function}
 import stage1.storage.vec.{DomainVec}
 import stage1.verify.hir_to_smt.{VerifyVcGoal}
-import stage1.verify.proof_session.{pco_function_key, pco_operation_site}
+import stage1.verify.proof_api.{VerifiedFactTable}
+import stage1.verify.proof_session.{
+    ProofSession, pco_function_key, pco_operation_site, proof_key, publish_facts,
+    verify_function, verify_vc,
+}
 import stage1.verify.smt_emit.{SmtParamInfo}
+import stage1.verify.z3_runner.{z3_resolve_solver}
 
 fn mk_span(start: u32, end: u32) -> AstSpan {
     return AstSpan { file_id: 0, tok_start: start, tok_end: end, line: 1, col: 1 }
@@ -140,4 +147,109 @@ fn parity() {
     assert_site_parity(hir, f, ctx, 7, "overflow_neg", "proved_no_overflow", sp_neg)
     assert_site_parity(hir, f, ctx, 8, "index_bounds", "proved_in_bounds", sp_idx_r)
     assert_site_parity(hir, f, ctx, 9, "index_bounds_store", "proved_in_bounds", sp_idx_w)
+}
+
+@test("publish_facts emits exact cbpir_emit SiteKey digest")
+fn publish_facts_matches_cbpir_emit() {
+    let solver = z3_resolve_solver("") ?? { assert_msg(false, "z3 required"); return }
+
+    let mut hir = TypedHir.new("publish.pkg")
+    hir.module.target_ptr_size = 8
+    let fn_sym = hir.pool.intern_sym("inc")
+    let link_sym = hir.pool.intern_sym("kova_fn_publish_pkg__inc")
+    let x_sym = hir.pool.intern_sym("x")
+    let lit100_sym = hir.pool.intern_sym("100")
+    let lit1_sym = hir.pool.intern_sym("1")
+
+    hir.locals.push(HirLocal {
+        local_id: 0, name_sym: x_sym, type_id: HIR_TID_I32,
+        is_mut: false, is_param: true, is_unique: false, is_tls_ref: false,
+        is_effects_of_cb: false, closure_id: HIR_NONE, field_proj_id: HIR_NONE,
+        loan_owner_local: HIR_NONE, span: mk_span(1, 2),
+    })
+    hir.params.push(HirParam {
+        name_sym: x_sym, type_id: HIR_TID_I32,
+        is_mut: false, is_move: false, is_self: false, is_callback: false, local_id: 0,
+    })
+
+    // expr 0: x, expr 1: 100, expr 2: x < 100 (tok '<' = 60)
+    hir.exprs.push(HirExpr { kind: HIR_EXPR_LOCAL, flags: 0, type_id: HIR_TID_I32, span: mk_span(1, 2), data0: 0, data1: 0, data2: 0, data3: 0 })
+    hir.exprs.push(HirExpr { kind: HIR_EXPR_INT, flags: 0, type_id: HIR_TID_I32, span: mk_span(3, 4), data0: lit100_sym, data1: 0, data2: 0, data3: 0 })
+    hir.exprs.push(HirExpr { kind: HIR_EXPR_BINARY, flags: 0, type_id: HIR_TID_BOOL, span: mk_span(1, 4), data0: 60, data1: 0, data2: 1, data3: 0 })
+    // expr 3: x, expr 4: 1, expr 5: x + 1
+    hir.exprs.push(HirExpr { kind: HIR_EXPR_LOCAL, flags: 0, type_id: HIR_TID_I32, span: mk_span(10, 11), data0: 0, data1: 0, data2: 0, data3: 0 })
+    hir.exprs.push(HirExpr { kind: HIR_EXPR_INT, flags: 0, type_id: HIR_TID_I32, span: mk_span(12, 13), data0: lit1_sym, data1: 0, data2: 0, data3: 0 })
+    let sp_add = mk_span(10, 15)
+    hir.exprs.push(HirExpr { kind: HIR_EXPR_BINARY, flags: 0, type_id: HIR_TID_I32, span: sp_add, data0: hir_u32(H2C_TOK_PLUS), data1: 3, data2: 4, data3: 0 })
+
+    // stmt 0: return x + 1
+    hir.stmts.push(HirStmt { kind: HIR_STMT_RETURN, flags: 0, type_id: HIR_TID_I32, span: mk_span(9, 16), data0: 5, data1: 0, data2: 0, data3: 0 })
+    hir.extra_u32.push(0)
+    hir.blocks.push(HirBlock { block_id: 0, stmt_start: 0, stmt_len: 1, tail_expr: HIR_NONE, scope_depth: 0, span: mk_span(8, 20) })
+    hir.bodies.push(HirBody {
+        sdk_origin: 0, body_id: 0, fn_id: 0, root_block: 0,
+        local_start: 0, local_len: 1, drop_start: 0, drop_len: 0, cfg_block_count: 1,
+        has_defer: false, has_errdefer: false, may_suspend: false,
+        is_poly_witness: false, allow_arena_growth: false, allow_unbounded_arena: false,
+    })
+
+    let f = HirFunc {
+        is_header: false, def_id: 0, name_sym: fn_sym, link_sym: link_sym,
+        export_sym: HIR_NONE, owner_type_id: HIR_NONE, impl_id: HIR_NONE,
+        is_pub: true, is_imported: false, is_method: false, is_extern: false,
+        is_const_fn: false, is_comptime: false, is_generic: false, is_poly_witness: false,
+        type_param_start: 0, type_param_len: 0, param_start: 0, param_len: 1,
+        ret_type: HIR_TID_I32, cbpir_flags: 0, effect_flags: 0, effects_of_param_mask: 0,
+        body_id: 0, span: mk_span(0, 25),
+    }
+    hir.funcs.push(f)
+
+    let contracts = DomainVec[HirContract].new()
+    contracts.push(HirContract {
+        kind: HIR_CONTRACT_REQUIRES, owner_id: 0, expr_id: 2, result_local: HIR_NONE,
+        span: mk_span(1, 4), source_text: "x < 100", reason: "", public_source: true,
+    })
+
+    let session = ProofSession {
+        root: "", solver: solver, policy: "parity-policy", target: "host",
+        timeout_ms: 10000, unroll: 8, rlimit: 0,
+    }
+    let key = proof_key(session, "publish.pkg", "kova_fn_publish_pkg__inc", "inc",
+        "body-digest", "contract-digest", "measure-digest", "dep-digest", "frame-digest")
+    let streams = DomainVec[SyntaxTokenStream].new()
+    let mut proof = verify_function(session, key, hir, f, contracts, "publish.kova", streams, false)
+    assert(proof.bundle.goals.len() > 0)
+
+    let mut add_goal_idx: i64 = -1
+    for gi in 0..proof.bundle.goals.len() {
+        let g = proof.bundle.goals.index_get(gi)
+        if g.goal_name == "overflow_add" { add_goal_idx = gi }
+        let (_zres, _outcome, _hit) = verify_vc(session, key, mut proof, hir, f, "", false)
+    }
+    assert(add_goal_idx >= 0)
+    assert(proof.complete())
+
+    let mut table = VerifiedFactTable.new()
+    let published = publish_facts(mut table, proof, session, hir, f, add_goal_idx, false) ?? {
+        assert_msg(false, "publish_facts returned None for proved overflow_add")
+        return
+    }
+    let ctx = PcoContext {
+        source_digest: key.format(),
+        dependency_digest: key.dependency_digest(),
+        target: session.target,
+        config: session.policy,
+        pointer_bytes: 8,
+    }
+    let expected = pco_site(hir, ctx, f.def_id, 5, false) ?? {
+        assert_msg(false, "cbpir_emit.pco_site returned None for expr 5")
+        return
+    }
+    assert_eq(published.site_key.format(), expected.format())
+    assert_eq(published.site_key.operation_id, expected.operation_id)
+    assert_eq(published.site_key.operation_kind, expected.operation_kind)
+    assert_eq(published.site_key.operand_identity, expected.operand_identity)
+    assert_eq(published.site_key.type_identity, expected.type_identity)
+    assert_eq(published.site_key.control_flow_context, expected.control_flow_context)
+    proof.destroy()
 }

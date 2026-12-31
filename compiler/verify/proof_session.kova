@@ -510,8 +510,20 @@ impl FunctionProof {
     }
 }
 
-fn evidence_site(hir: TypedHir, f: HirFunc, key: FunctionKey, goal: VerifyVcGoal, ptr_bits: i64) -> SiteKey {
-    if let Some(site) = operation_site(hir, f, key, goal, ptr_bits) { return site }
+fn canonical_evidence_site(hir: TypedHir, f: HirFunc, key: FunctionKey,
+                           session: ProofSession, goal: VerifyVcGoal,
+                           ptr_bits: i64) -> Option[SiteKey] {
+    if let Some(site) = pco_operation_site(
+        hir, f, goal, key.format(), key.dependency_digest(),
+        session.target, session.policy, ptr_bits,
+    ) {
+        return Some(site)
+    }
+    return operation_site(hir, f, key, goal, ptr_bits)
+}
+
+fn evidence_site(hir: TypedHir, f: HirFunc, key: FunctionKey, session: ProofSession, goal: VerifyVcGoal, ptr_bits: i64) -> SiteKey {
+    if let Some(site) = canonical_evidence_site(hir, f, key, session, goal, ptr_bits) { return site }
     return SiteKey { function_key: key, operation_id: blake3_hex(goal.semantic_smt),
         operation_kind: goal.kind, fact_kind: None, operand_identity: "", type_identity: "",
         bit_width: 0, signedness: false, control_flow_context: goal.proof_mode }
@@ -535,7 +547,7 @@ pub fn verify_vc_pooled(pool: Z3Pool, session: ProofSession, vc_context: Functio
         } else if result.status == VERIFY_STATUS_TIMEOUT { Verdict.Timeout }
         else if result.status == VERIFY_STATUS_UNKNOWN { Verdict.Unknown } else { Verdict.Error }
     let ptr_bits = session_ptr_bits(hir, session)
-    let site = evidence_site(hir, f, proof.key, goal, ptr_bits)
+    let site = evidence_site(hir, f, proof.key, session, goal, ptr_bits)
     let empty = Vec[String].new()
     let outcome = ProofOutcomeV1 {
         vc_key: VcKey.new(site, goal.kind, goal.semantic_smt, empty, empty, PROOF_ENCODING_VERSION, session.policy),
@@ -566,7 +578,7 @@ pub fn verify_vc(session: ProofSession, vc_context: FunctionKey, mut proof: Func
         } else if result.status == VERIFY_STATUS_TIMEOUT { Verdict.Timeout }
         else if result.status == VERIFY_STATUS_UNKNOWN { Verdict.Unknown } else { Verdict.Error }
     let ptr_bits = session_ptr_bits(hir, session)
-    let site = evidence_site(hir, f, proof.key, goal, ptr_bits)
+    let site = evidence_site(hir, f, proof.key, session, goal, ptr_bits)
     let empty = Vec[String].new()
     let outcome = ProofOutcomeV1 {
         vc_key: VcKey.new(site, goal.kind, goal.semantic_smt, empty, empty, PROOF_ENCODING_VERSION, session.policy),
@@ -586,7 +598,7 @@ pub fn publish_facts(mut table: VerifiedFactTable, proof: FunctionProof, session
     if !proof.complete() { return None }
     let goal = proof.bundle.goals.index_get(index)
     let outcome = proof.outcomes.index_get(index)
-    let site = operation_site(hir, f, proof.key, goal, session_ptr_bits(hir, session)) ?? { return None }
+    let site = canonical_evidence_site(hir, f, proof.key, session, goal, session_ptr_bits(hir, session)) ?? { return None }
     let descriptor = VcDescriptorV1.new(goal.goal_name, site, goal.kind, goal.semantic_smt,
         Vec[String].new(), Vec[String].new(), PROOF_ENCODING_VERSION, session.policy, session.timeout_ms)
     let fact = VerifiedFactV1.from_vc(descriptor, true) ?? { return None }
