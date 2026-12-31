@@ -2369,6 +2369,10 @@ fn hir_find_top_level_char(s: String, target: i64) -> i64 {
 }
 
 pub fn hir_resolve_type_key_str(hir: TypedHir, ctx: HirResolveContext, key: String) -> TypeId {
+    return hir_resolve_type_key_in_pkg(hir, ctx, "", key)
+}
+
+fn hir_resolve_type_key_in_pkg(hir: TypedHir, ctx: HirResolveContext, owner_pkg: String, key: String) -> TypeId {
     if str_eq(key, "") || str_eq(key, "void") { return HIR_TID_VOID }
     if str_eq(key, "unknown") { return HIR_TID_UNKNOWN }
     if str_eq(key, "<error>") { return HIR_TID_ERROR }
@@ -2403,36 +2407,43 @@ pub fn hir_resolve_type_key_str(hir: TypedHir, ctx: HirResolveContext, key: Stri
         return hir.pool.intern_type_param(rest, 0)
     }
     if str_starts_with(key, "*mut ") {
-        let inner = hir_resolve_type_key_str(hir, ctx, str_slice(key, 5, klen))
+        let inner = hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, str_slice(key, 5, klen))
         return hir.pool.intern_ptr(inner, true)
     }
     if str_starts_with(key, "*const ") {
-        let inner = hir_resolve_type_key_str(hir, ctx, str_slice(key, 7, klen))
+        let inner = hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, str_slice(key, 7, klen))
         return hir.pool.intern_ptr(inner, false)
     }
     if str_starts_with(key, "[]mut ") {
-        let inner = hir_resolve_type_key_str(hir, ctx, str_slice(key, 6, klen))
+        let inner = hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, str_slice(key, 6, klen))
         return hir.pool.intern_slice(inner, true)
     }
     if str_starts_with(key, "[]") {
-        let inner = hir_resolve_type_key_str(hir, ctx, str_slice(key, 2, klen))
+        let inner = hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, str_slice(key, 2, klen))
         return hir.pool.intern_slice(inner, false)
     }
     if str_starts_with(key, "ref mut ") {
-        let inner = hir_resolve_type_key_str(hir, ctx, str_slice(key, 8, klen))
+        let inner = hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, str_slice(key, 8, klen))
         return hir.pool.intern_ref(inner, HIR_REF_MUT)
     }
     if str_starts_with(key, "ref frozen ") {
-        let inner = hir_resolve_type_key_str(hir, ctx, str_slice(key, 11, klen))
+        let inner = hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, str_slice(key, 11, klen))
         return hir.pool.intern_ref(inner, HIR_REF_FROZEN)
     }
     if str_starts_with(key, "ref ") {
-        let inner = hir_resolve_type_key_str(hir, ctx, str_slice(key, 4, klen))
+        let inner = hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, str_slice(key, 4, klen))
         return hir.pool.intern_ref(inner, HIR_REF_SHARED)
     }
     if str_starts_with(key, "dyn ") {
         let tname = str_slice(key, 4, klen)
-        let tid_def = ctx.trait_by_name.get(tname) ?? { HIR_NONE }
+        let short_t = hir_last_dot_segment(tname)
+        let mut tid_def = HIR_NONE
+        if owner_pkg != "" && short_t == tname && short_t != "MemManager" && short_t != "MemPolicy" {
+            tid_def = ctx.trait_by_name.get(owner_pkg + "." + tname) ?? HIR_NONE
+        }
+        if tid_def == HIR_NONE {
+            tid_def = ctx.trait_by_name.get(tname) ?? HIR_NONE
+        }
         return hir.pool.intern_dyn(tname, tid_def)
     }
     // Fixed array `[T;N]`
@@ -2440,10 +2451,10 @@ pub fn hir_resolve_type_key_str(hir: TypedHir, ctx: HirResolveContext, key: Stri
         let inner_s = str_slice(key, 1, klen - 1)
         let semi = hir_find_top_level_char(inner_s, 59)
         if semi > 0 {
-            let elem = hir_resolve_type_key_str(hir, ctx, str_slice(inner_s, 0, semi))
+            let elem = hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, str_slice(inner_s, 0, semi))
             let len_s = str_slice(inner_s, semi + 1, str_len(inner_s))
             if str_starts_with(len_s, "T$") {
-                let expr = hir_resolve_type_key_str(hir, ctx, len_s)
+                let expr = hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, len_s)
                 return hir.pool.intern_array(elem, 3221225472 | expr)
             }
             let arr_len: u32 = if let Some(n) = hir_parse_int_literal(len_s) { if n >= 0 { hir_u32(n) } else { 0 } } else { 0 }
@@ -2459,7 +2470,7 @@ pub fn hir_resolve_type_key_str(hir: TypedHir, ctx: HirResolveContext, key: Stri
         defer elems.destroy()
         let mut pi: i64 = 0
         while pi < parts.len() {
-            elems.push(hir_resolve_type_key_str(hir, ctx, parts.index_get(pi)))
+            elems.push(hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, parts.index_get(pi)))
             pi += 1
         }
         return hir.pool.intern_tuple(elems)
@@ -2505,16 +2516,16 @@ pub fn hir_resolve_type_key_str(hir: TypedHir, ctx: HirResolveContext, key: Stri
             while pi < pparts.len() {
                 let part = pparts.index_get(pi)
                 if str_starts_with(part, "mut ") && !str_starts_with(part, "mut fn(") {
-                    let inner = hir_resolve_type_key_str(hir, ctx, str_slice(part, 4, str_len(part)))
+                    let inner = hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, str_slice(part, 4, str_len(part)))
                     ptys.push(hir.pool.intern_ref(inner, HIR_REF_SCOPED_MUT))
                 } else {
-                    ptys.push(hir_resolve_type_key_str(hir, ctx, part))
+                    ptys.push(hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, part))
                 }
                 pi += 1
             }
             let mut ret_t: TypeId = HIR_TID_VOID
             if rp + 2 < flen && str_at(fn_key, rp + 1) == 45 && str_at(fn_key, rp + 2) == 62 {
-                ret_t = hir_resolve_type_key_str(hir, ctx, str_slice(fn_key, rp + 3, flen))
+                ret_t = hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, str_slice(fn_key, rp + 3, flen))
             }
             return hir.pool.intern_fn_type(fkind, ptys, ret_t)
         }
@@ -2529,28 +2540,28 @@ pub fn hir_resolve_type_key_str(hir: TypedHir, ctx: HirResolveContext, key: Stri
             defer parts.destroy()
             hir_split_top_level_commas(args_s, parts)
             if str_eq(base_name, "MaybeUninit") && parts.len() == 1 {
-                return hir.pool.intern_maybe_uninit(hir_resolve_type_key_str(hir, ctx, parts.index_get(0)))
+                return hir.pool.intern_maybe_uninit(hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, parts.index_get(0)))
             }
             if str_eq(base_name, "Option") && parts.len() == 1 {
-                return hir.pool.intern_opt(hir_resolve_type_key_str(hir, ctx, parts.index_get(0)))
+                return hir.pool.intern_opt(hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, parts.index_get(0)))
             }
             if str_eq(base_name, "Result") && parts.len() == 2 {
-                let ok_t = hir_resolve_type_key_str(hir, ctx, parts.index_get(0))
-                let err_t = hir_resolve_type_key_str(hir, ctx, parts.index_get(1))
+                let ok_t = hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, parts.index_get(0))
+                let err_t = hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, parts.index_get(1))
                 return hir.pool.intern_res(ok_t, err_t)
             }
             if str_eq(base_name, "Field") && parts.len() == 2 {
-                let r_t = hir_resolve_type_key_str(hir, ctx, parts.index_get(0))
-                let l_t = hir_resolve_type_key_str(hir, ctx, parts.index_get(1))
+                let r_t = hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, parts.index_get(0))
+                let l_t = hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, parts.index_get(1))
                 return hir.pool.intern_field_proj(r_t, l_t)
             }
-            let base_tid = hir_resolve_type_key_str(hir, ctx, base_name)
+            let base_tid = hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, base_name)
             if base_tid != HIR_TID_UNKNOWN && parts.len() > 0 {
                 let targs = DomainVec[u32].with_capacity(parts.len())
                 defer targs.destroy()
                 let mut pi: i64 = 0
                 while pi < parts.len() {
-                    targs.push(hir_resolve_type_key_str(hir, ctx, parts.index_get(pi)))
+                    targs.push(hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, parts.index_get(pi)))
                     pi += 1
                 }
                 return hir.pool.intern_generic_inst(base_tid, targs)
@@ -2922,6 +2933,11 @@ pub fn hir_resolve_ast_type(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
             if origin == "" { hir.diags.error("E0223", node.span, "unresolved dynamic manager trait") }
             else { return hir.pool.intern_dyn(origin + ".MemManager", tr_id) }
         }
+        let origin = hir.trait_origin(tr_id)
+        if origin != "" {
+            let canon_name = hir_last_dot_segment(hir.pool.sym_text(hir.traits.index_get(hir_i64(tr_id)).name_sym))
+            return hir.pool.intern_dyn(origin + "." + canon_name, tr_id)
+        }
         return hir.pool.intern_dyn(lookup_t, tr_id)
     }
 
@@ -3273,7 +3289,7 @@ pub fn hir_restore_impl_assocs(hir: TypedHir, ctx: HirResolveContext, imports: P
         let entry = imports.str_pool.index_get(hir_i64(im.assoc_start) + i)
         let sep = hir_find_top_level_char(entry, 61)
         if sep > 0 {
-            let rhs = hir_resolve_type_key_str(hir, ctx, str_slice(entry, sep + 1, str_len(entry)))
+            let rhs = hir_resolve_type_key_in_pkg(hir, ctx, im.pkg_name, str_slice(entry, sep + 1, str_len(entry)))
             let _ = hir.impl_assoc_types.insert(hir_fmt_u32(id) + "." + str_slice(entry, 0, sep), rhs)
         }
     }
@@ -3359,13 +3375,30 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
     }
 
     // Fields precede trait hydration. Reserve the exact IDs used by pass C
-    // so a dyn field never binds to a later same-name import.
+    // so a dyn field never binds to HIR_NONE or a later same-name import.
+    let base_trait_id = hir.traits.len()
     for ti in 0..imports.traits.len() {
         let tr = imports.traits.index_get(ti)
-        if (tr.name == "MemManager" || tr.name == "MemPolicy") && tr.pkg_name != "" {
-            let _ = ctx.trait_by_name.insert(tr.pkg_name + "." + tr.name, hir_u32(hir.traits.len() + ti))
+        let def_id = hir_u32(base_trait_id + ti)
+        if !str_eq(tr.pkg_name, "") {
+            let _ = hir.attributes.insert("$tr_pkg$" + hir_fmt_u32(def_id), tr.pkg_name)
+        }
+        if tr.name == "MemManager" || tr.name == "MemPolicy" {
+            if tr.pkg_name != "" {
+                let _ = ctx.trait_by_name.insert(tr.pkg_name + "." + tr.name, def_id)
+            }
+            continue
+        }
+        let _ = ctx.trait_by_name.insert(tr.name, def_id)
+        if !str_eq(tr.pkg_name, "") {
+            let _ = ctx.trait_by_name.insert(tr.pkg_name + "." + tr.name, def_id)
+            let short_pkg = hir_last_dot_segment(tr.pkg_name)
+            if !str_eq(short_pkg, tr.pkg_name) {
+                let _ = ctx.trait_by_name.insert(short_pkg + "." + tr.name, def_id)
+            }
         }
     }
+    hir_hydrate_trait_reexports(hir, ctx, imports)
 
     // Pass B: Populate fields & variants on imported types
     i = 0
@@ -3374,7 +3407,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
         if et.kind == 255 {
             if et.field_len >= 1 {
                 let ef = imports.fields.index_get(hir_i64(et.field_start))
-                let aty = hir_resolve_type_key_str(hir, ctx, ef.type_key)
+                let aty = hir_resolve_type_key_in_pkg(hir, ctx, et.pkg_name, ef.type_key)
                 let is_pub_a = (et.sema_flags & 1073741824) == 0
                 if !str_eq(et.pkg_name, "") {
                     let qname = et.pkg_name + "." + et.name
@@ -3416,7 +3449,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
         }
         for k in 0..hir_i64(et.checked_head_len) {
             let key = imports.str_pool.index_get(hir_i64(et.checked_head_start) + k)
-            hir.checked_construction_heads.push(hir_resolve_type_key_str(hir, ctx, key))
+            hir.checked_construction_heads.push(hir_resolve_type_key_in_pkg(hir, ctx, et.pkg_name, key))
         }
         let f_start = hir_u32(hir.fields.len())
         let mut j: i64 = 0
@@ -3430,7 +3463,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
             if let Some(raw) = ef.expr_default {
                 let _ = hir.attributes.insert(fprefix + "=expr", raw)
             }
-            let fty = hir_resolve_type_key_str(hir, ctx, ef.type_key)
+            let fty = hir_resolve_type_key_in_pkg(hir, ctx, et.pkg_name, ef.type_key)
             hir.fields.push(HirFieldDef {
                 name_sym: hir.pool.intern_sym(ef.name),
                 type_id: fty,
@@ -3450,7 +3483,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
             let mut k: i64 = 0
             while k < hir_i64(ev.payload_len) {
                 let pkey = imports.str_pool.index_get(hir_i64(ev.payload_start) + k)
-                payloads.push(hir_resolve_type_key_str(hir, ctx, pkey))
+                payloads.push(hir_resolve_type_key_in_pkg(hir, ctx, et.pkg_name, pkey))
                 k += 1
             }
             if ev.is_struct_payload {
@@ -3544,7 +3577,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                         else if pch == 93 || pch == 41 { if pdepth > 0 { pdepth -= 1 } }
                         else if pch == 44 && pdepth == 0 {
                             let pkey = str_slice(params_str, pstart_c, pi)
-                            let pty = hir_resolve_type_key_str(hir, ctx, pkey)
+                            let pty = hir_resolve_type_key_in_pkg(hir, ctx, etr.pkg_name, pkey)
                             hir.params.push(HirParam {
                                 name_sym: hir.pool.intern_sym("p" + hir_fmt_i64(hir_i64(p_len))),
                                 type_id: pty,
@@ -3562,7 +3595,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                 }
                 let mut ret_ty: TypeId = HIR_TID_VOID
                 if rp + 2 < slen && str_at(sig, rp + 1) == 45 && str_at(sig, rp + 2) == 62 {
-                    ret_ty = hir_resolve_type_key_str(hir, ctx, str_slice(sig, rp + 3, slen))
+                    ret_ty = hir_resolve_type_key_in_pkg(hir, ctx, etr.pkg_name, str_slice(sig, rp + 3, slen))
                 }
                 hir.trait_methods.push(HirTraitMethodDef {
                     trait_id: def_id,
@@ -3612,7 +3645,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
     i = 0
     while i < imports.impls.len() {
         let ei = imports.impls.index_get(i)
-        let target_tid = hir_resolve_type_key_str(hir, ctx, ei.target_name)
+        let target_tid = hir_resolve_type_key_in_pkg(hir, ctx, ei.pkg_name, ei.target_name)
         let short_tr = hir_last_dot_segment(ei.trait_name)
         let mut trait_id = HIR_NONE
         if !str_eq(short_tr, ei.trait_name) {
@@ -3636,7 +3669,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
             while taj < hir_i64(ei.trait_arg_len) {
                 let aidx = hir_i64(ei.trait_arg_start) + taj
                 if aidx < imports.str_pool.len() {
-                    imp_targs.push(hir_resolve_type_key_str(hir, ctx, imports.str_pool.index_get(aidx)))
+                    imp_targs.push(hir_resolve_type_key_in_pkg(hir, ctx, ei.pkg_name, imports.str_pool.index_get(aidx)))
                 }
                 taj += 1
             }
@@ -3736,7 +3769,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
     while i < imports.consts.len() {
         let ec = imports.consts.index_get(i)
         let def_id = hir_u32(hir.globals.len())
-        let cty = hir_resolve_type_key_str(hir, ctx, ec.type_key)
+        let cty = hir_resolve_type_key_in_pkg(hir, ctx, ec.pkg_name, ec.type_key)
         hir.globals.push(HirGlobal {
             def_id: def_id,
             name_sym: hir.pool.intern_sym(ec.name),
@@ -3803,7 +3836,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
             let _ = hir.attributes.insert("$fn_pkg$" + hir_fmt_i64(hir_i64(def_id)), ef.pkg_name)
         }
         let is_meth = !str_eq(ef.owner_type, "")
-        let owner_tid = if is_meth { hir_resolve_type_key_str(hir, ctx, ef.owner_type) } else { HIR_NONE }
+        let owner_tid = if is_meth { hir_resolve_type_key_in_pkg(hir, ctx, ef.pkg_name, ef.owner_type) } else { HIR_NONE }
         let owner_def_id = if owner_tid != HIR_NONE { hir.pool.type_row(owner_tid).def_id } else { HIR_NONE }
         let p_start = hir_u32(hir.params.len())
         let mut j: i64 = 0
@@ -3828,7 +3861,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                 p_is_mut = true
                 pkey = str_slice(pkey, 5, str_len(pkey))
             }
-            let pty = hir_resolve_type_key_str(hir, ctx, pkey)
+            let pty = hir_resolve_type_key_in_pkg(hir, ctx, ef.pkg_name, pkey)
             // Older export records did not encode the receiver role.
             if j == 0 && is_meth && !is_static && !p_is_self {
                 let mut check_ty = pty
@@ -3857,9 +3890,9 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
         let tp_start = hir_u32(hir.extra_u32.len())
         for k in 0..hir_i64(ef.type_param_count) {
             let key = imports.str_pool.index_get(hir_i64(ef.param_start) + hir_i64(ef.param_len) + k)
-            hir.extra_u32.push(hir_resolve_type_key_str(hir, ctx, key))
+            hir.extra_u32.push(hir_resolve_type_key_in_pkg(hir, ctx, ef.pkg_name, key))
         }
-        let ret_tid = hir_resolve_type_key_str(hir, ctx, ef.ret_key)
+        let ret_tid = hir_resolve_type_key_in_pkg(hir, ctx, ef.pkg_name, ef.ret_key)
         let name_sym = hir.pool.intern_sym(ef.name)
         let is_ext = (ef.cbpir_flags & CBPIR_FN_EXTERN) != 0
         // Builtin sum types carry their parameters in the owner key.
@@ -4153,6 +4186,65 @@ fn hir_split_reexport_entry(entry: String, pfx_len: i64) -> (String, String, Str
     }
     if colon <= 0 { return ("", "", "", false) }
     return (str_slice(lhs, 0, colon), str_slice(lhs, colon + 1, str_len(lhs)), rhs, true)
+}
+
+fn hir_hydrate_trait_reexports(hir: TypedHir, ctx: HirResolveContext, imports: PkgExports) -> void {
+    // Pre-resolve unambiguous trait re-export bindings before Pass B so fields
+    // referencing `dyn facade.T` from existing/cached exports never bind HIR_NONE.
+    let ns_candidates = DomainMap[String, String].with_capacity(16)
+    defer ns_candidates.destroy()
+    let ns_ambiguous = DomainMap[String, bool].with_capacity(8)
+    defer ns_ambiguous.destroy()
+    let ns_keys = DomainVec[String].with_capacity(16)
+    defer ns_keys.destroy()
+    let ns_seen = DomainMap[String, bool].with_capacity(16)
+    defer ns_seen.destroy()
+    for entry in imports.access_keys {
+        if !str_starts_with(entry, "#reexport_ns.") { continue }
+        let (rpkg, ns_alias, target_pkg, ok) = hir_split_reexport_entry(entry, 13)
+        if !ok { continue }
+        hir_collect_reexport_ns_candidates(hir, ctx, imports, rpkg, ns_alias, target_pkg,
+            "|" + rpkg + "|", "|", ns_candidates, ns_ambiguous, ns_keys, ns_seen)
+    }
+    for k in ns_keys {
+        if ns_ambiguous.contains(k) { continue }
+        if let Some(q_target) = ns_candidates.get(k) {
+            let (tpkg, _tsym) = hir_split_qualified(q_target)
+            if hir_internal_module(tpkg) || hir.attributes.contains("#internal." + q_target) { continue }
+            if let Some(trid) = ctx.trait_by_name.get(q_target) {
+                if !ctx.trait_by_name.contains(k) {
+                    let _ = ctx.trait_by_name.insert(k, trid)
+                }
+            }
+        }
+    }
+    let mut pass: i64 = 0
+    while pass < 8 {
+        let mut progressed = false
+        for entry in imports.access_keys {
+            if !str_starts_with(entry, "#reexport.") { continue }
+            let (rpkg, rsym, _rhs, ok) = hir_split_reexport_entry(entry, 10)
+            if !ok { continue }
+            let q_reexp = rpkg + "." + rsym
+            let (tpkg, tsym, status) = hir_reexport_lookup_chain(hir, rpkg, rsym)
+            if status == 3 || status == 2 {
+                let _ = ctx.trait_by_name.remove(q_reexp)
+                continue
+            }
+            if status == 1 && !hir_internal_module(tpkg) && !ctx.trait_by_name.contains(q_reexp) {
+                let canon = hir_canonical_symbol_provider(hir, ctx, tpkg, tsym)
+                let q_target = canon + "." + tsym
+                if !hir.attributes.contains("#internal." + q_target) {
+                    if let Some(trid) = ctx.trait_by_name.get(q_target) {
+                        let _ = ctx.trait_by_name.insert(q_reexp, trid)
+                        progressed = true
+                    }
+                }
+            }
+        }
+        if !progressed { break }
+        pass += 1
+    }
 }
 
 fn hir_hydrate_reexports(hir: TypedHir, ctx: HirResolveContext, imports: PkgExports) -> void {

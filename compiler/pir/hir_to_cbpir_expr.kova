@@ -56,7 +56,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_MEM_PUSH, CBPIR_OP_MEM_OP, CBPIR_OP_WHILE, CBPIR_OP_WITH_EXPR, CBPIR_OP_WRAP,
     CBPIR_PAT_DEFAULT, CBPIR_PAT_ERR, CBPIR_PAT_INT, CBPIR_PAT_NONE_OPT, CBPIR_PAT_OK,
     CBPIR_PAT_SOME, CBPIR_PAT_VARIANT,
-    CBPIR_TY_ARRAY, CBPIR_TY_DYN, CBPIR_TY_ENUM, CBPIR_TY_F32, CBPIR_TY_I128, CBPIR_TY_PTR_MUT, CBPIR_TY_SLICE, CBPIR_TY_SLICE_MUT, CBPIR_TY_STRING, CBPIR_TY_U128,
+    CBPIR_TY_ARRAY, CBPIR_TY_DYN, CBPIR_TY_ENUM, CBPIR_TY_ERRUNION, CBPIR_TY_F32, CBPIR_TY_I128, CBPIR_TY_OPT, CBPIR_TY_PTR, CBPIR_TY_PTR_MUT, CBPIR_TY_REF, CBPIR_TY_RES, CBPIR_TY_SLICE, CBPIR_TY_SLICE_MUT, CBPIR_TY_STRING, CBPIR_TY_STRUCT, CBPIR_TY_TRAIT, CBPIR_TY_U128,
     CBPIR_XTAG_BINDING, CBPIR_XTAG_BLOCK, CBPIR_XTAG_CONST, CBPIR_XTAG_SYM,
     CBPIR_XTAG_TYPE, CBPIR_XTAG_VALUE,
 }
@@ -658,6 +658,61 @@ fn h2c_stage_call_arg(mut ctx: H2cCtx, mut pb: PodBuilder, scope: u32, ai: i64, 
 
 pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Result[(u32, PodBuilder), String] {
     return h2c_lower_expr_with_tail_type(mut ctx, pb, expr_id, HIR_NONE)
+}
+
+fn h2c_cbpir_contains_dyn(ctx: H2cCtx, tid: u32, depth: i64) -> bool {
+    if depth > 16 { return true }
+    if tid == CBPIR_NONE || h2c_i64(tid) >= ctx.pool.types.len() { return false }
+    let ct = ctx.pool.types.index_get(h2c_i64(tid))
+    if ct.kind == CBPIR_TY_DYN || ct.kind == CBPIR_TY_TRAIT { return true }
+    if ct.kind == CBPIR_TY_OPT || ct.kind == CBPIR_TY_ARRAY ||
+       ct.kind == CBPIR_TY_SLICE || ct.kind == CBPIR_TY_SLICE_MUT ||
+       ct.kind == CBPIR_TY_PTR || ct.kind == CBPIR_TY_PTR_MUT ||
+       ct.kind == CBPIR_TY_REF {
+        return h2c_cbpir_contains_dyn(ctx, ct.first, depth + 1)
+    }
+    if ct.kind == CBPIR_TY_RES {
+        return h2c_cbpir_contains_dyn(ctx, ct.first, depth + 1) ||
+            h2c_cbpir_contains_dyn(ctx, ct.second, depth + 1)
+    }
+    if ct.kind == CBPIR_TY_ERRUNION {
+        let mut ei: i64 = 0
+        while ei < h2c_i64(ct.extra_len) {
+            let idx = h2c_i64(ct.extra_start) + ei
+            if idx >= ctx.pool.extra_u32.len() { break }
+            if h2c_cbpir_contains_dyn(ctx, ctx.pool.extra_u32.index_get(idx), depth + 1) { return true }
+            ei += 1
+        }
+        return false
+    }
+    if ct.kind == CBPIR_TY_STRUCT {
+        let mut fi: i64 = 0
+        while fi < h2c_i64(ct.extra_len) {
+            let idx = h2c_i64(ct.extra_start) + fi
+            if idx >= ctx.pool.fields.len() { break }
+            if h2c_cbpir_contains_dyn(ctx, ctx.pool.fields.index_get(idx).type_id, depth + 1) { return true }
+            fi += 1
+        }
+        return false
+    }
+    if ct.kind == CBPIR_TY_ENUM {
+        let mut vi: i64 = 0
+        while vi < h2c_i64(ct.extra_len) {
+            let vidx = h2c_i64(ct.extra_start) + vi
+            if vidx >= ctx.pool.variants.len() { break }
+            let vd = ctx.pool.variants.index_get(vidx)
+            let mut pi: i64 = 0
+            while pi < h2c_i64(vd.params_len) {
+                let pidx = h2c_i64(vd.params_start) + pi
+                if pidx >= ctx.pool.fields.len() { break }
+                if h2c_cbpir_contains_dyn(ctx, ctx.pool.fields.index_get(pidx).type_id, depth + 1) { return true }
+                pi += 1
+            }
+            vi += 1
+        }
+        return false
+    }
+    return false
 }
 
 fn h2c_lower_expr_with_tail_type(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32,
@@ -2140,13 +2195,57 @@ fn h2c_lower_expr_with_tail_type(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u
             let mut unreach_hit = CBPIR_NONE
             let mut ai: i64 = 0
             while ai < alen {
-                let ra = h2c_lower_expr(mut ctx, pb, ctx.hir.extra_u32.index_get(astart + ai))?
+                let ae_id = ctx.hir.extra_u32.index_get(astart + ai)
+                let mut param_hir_ty: TypeId = HIR_NONE
+                let mut param_scoped_mut = false
+                if ai < hir_i64(tm.param_len) {
+                    let pm = ctx.hir.params.index_get(hir_i64(tm.param_start) + ai)
+                    param_hir_ty = pm.type_id
+                    if !pm.is_self && pm.is_mut && !pm.is_move {
+                        param_scoped_mut = true
+                    }
+                }
+                let ra = h2c_lower_expr_with_expected(mut ctx, pb, ae_id, if ai == 0 { HIR_NONE } else { param_hir_ty })?
+                let mut aval = ra.0
                 pb = ra.1
-                if h2c_is_unreachable_inst(ctx, pb, ra.0) {
-                    unreach_hit = ra.0
+                if h2c_is_unreachable_inst(ctx, pb, aval) {
+                    unreach_hit = aval
                     break
                 }
-                arg_vals.push(ra.0)
+                if ai > 0 && param_hir_ty != HIR_NONE {
+                    let param_cb_ty = h2c_map_ty(ctx, param_hir_ty)
+                    let ae_row = ctx.hir.exprs.index_get(hir_i64(ae_id))
+                    let src_cb_ty = h2c_map_ty(ctx, ae_row.type_id)
+                    let dr = h2c_maybe_coerce_dyn(mut ctx, pb, aval, src_cb_ty, param_cb_ty, e.span)?
+                    aval = dr.0
+                    pb = dr.1
+                    if param_scoped_mut {
+                        let base_cb_ty = if !ctx.hir.pool.is_error_or_unknown(param_hir_ty) {
+                            param_cb_ty
+                        } else {
+                            src_cb_ty
+                        }
+                        let pmut_ty = h2c_mut_arg_ptr_type(mut ctx, base_cb_ty)?
+                        if (ae_row.flags & HIR_EFLAG_MUT_ARG) == 0 {
+                            aval = pb.emit_val(CBPIR_OP_ALLOCA, CBPIR_IF_AUX_A, pmut_ty, aval, 0, 0, e.span)
+                        } else if param_cb_ty != CBPIR_NONE &&
+                                  src_cb_ty != param_cb_ty &&
+                                  h2c_cbpir_contains_dyn(ctx, param_cb_ty, 0) {
+                            return Err("hir_to_cbpir: incompatible mutable dynamic argument storage")
+                        } else {
+                            aval = pb.emit_val(CBPIR_OP_ADDR_LOCAL, CBPIR_IF_AUX_A, pmut_ty, aval, 1, 0, e.span)
+                        }
+                    }
+                } else if param_scoped_mut {
+                    let ae_row = ctx.hir.exprs.index_get(hir_i64(ae_id))
+                    let pmut_ty = h2c_mut_arg_ptr_type(mut ctx, h2c_map_ty(ctx, ae_row.type_id))?
+                    if (ae_row.flags & HIR_EFLAG_MUT_ARG) == 0 {
+                        aval = pb.emit_val(CBPIR_OP_ALLOCA, CBPIR_IF_AUX_A, pmut_ty, aval, 0, 0, e.span)
+                    } else {
+                        aval = pb.emit_val(CBPIR_OP_ADDR_LOCAL, CBPIR_IF_AUX_A, pmut_ty, aval, 1, 0, e.span)
+                    }
+                }
+                arg_vals.push(aval)
                 ai += 1
             }
             if unreach_hit != CBPIR_NONE {
