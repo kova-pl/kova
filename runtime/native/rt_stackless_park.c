@@ -2,6 +2,7 @@
  * Driver (`keel_sl_block_on_frame`), and Unified 5-Kind Non-Blocking Park Primitives. */
 #include "kova/runtime/rt_internal.h"
 #include "kova/runtime/rt_io.h"
+#include "kova/runtime/rt_mem.h"
 #include "kova/runtime/rt_os_crypto.h"
 #include "kova/runtime/rt_keel_abi.h"
 #include "kova/runtime/rt_perf_counters.h"
@@ -91,7 +92,7 @@ extern int64_t kova_tcp_step_connect_finish(int64_t fd);
 extern int64_t kova_tcp_step_accept(int64_t fd);
 extern int64_t kova_tcp_step_send(int64_t fd, const void* data, int32_t length);
 extern int64_t kova_tcp_step_recv(int64_t fd, void* data, int32_t length, bool peek);
-extern int32_t kova_tcp_step_recv_str_read(int64_t fd, int64_t max_bytes, const char** out_str);
+extern size_t kova_pal_socket_readable(int64_t fd);
 extern int64_t kova_udp_step_recv(int64_t fd, void* data, int32_t length);
 extern int64_t keel_tcp_connect_addr(const char* host, int64_t port);
 extern void keel_tcp_close(int64_t fd);
@@ -3200,6 +3201,9 @@ typedef struct {
     void* extra_ptr;
     int32_t flag_a;
     uint32_t op;
+    uint8_t tcp_pending;
+    uint8_t string_phase;
+    bool owns_string;
 } sl_io_step_frame_t;
 
 /* SL_IO_TCP_CONNECT_LOOPBACK exclusively owns f->fd until delivered or closed.
@@ -3236,6 +3240,10 @@ static void sl_io_step_cancel_hook(void* arg) {
         f->wait_handle = NULL;
         keel_reactor_wait_fd_release(h);
     }
+    if (f->owns_string) {
+        free((void*)f->buf_a);
+        f->owns_string = false;
+    }
     sl_io_step_close_owned_fd(f);
 }
 
@@ -3259,6 +3267,90 @@ static int32_t sl_io_park_fd(sl_io_step_frame_t* f, keel_task_ctx_t* ctx, int64_
     f->hdr.state = 1;
     f->hdr.async_hdr.suspend_point = 1;
     return keel_sl_park_commit(ctx, KEEL_SL_PARK_REACTOR, 0, sl_io_step_cancel_hook, f);
+}
+
+enum { TCP_DONE, TCP_BLOCKED, TCP_YIELD };
+enum { TCP_PEEK, TCP_SIZE, TCP_READ };
+enum { TCP_TURN_BYTES = 65536, TCP_TURN_CALLS = 8, TCP_TURN_NS = 20000 };
+
+typedef struct {
+    uint64_t start;
+    unsigned calls;
+    int64_t bytes;
+} sl_tcp_budget_t;
+
+static void sl_tcp_error(sl_io_step_frame_t* f) {
+    if (f->owns_string) {
+        free((void*)f->buf_a);
+        f->owns_string = false;
+    }
+    if (!f->out_ptr) return;
+    if (f->op == SL_IO_TCP_RECV_STR) *(const char**)f->out_ptr = "";
+    else *(int64_t*)f->out_ptr = f->progress > 0 ? f->progress : -1;
+}
+
+/* Initialization and resumption share the same limits. An immediately
+ * ready FD registration does not reset the current turn's budget. */
+static int sl_tcp_turn(sl_io_step_frame_t* f, keel_task_ctx_t* ctx, sl_tcp_budget_t* budget) {
+    bool send = f->op == SL_IO_TCP_SEND;
+    bool string = f->op == SL_IO_TCP_RECV_STR;
+    for (;;) {
+        if (sl_effective_canceled(ctx)) break;
+        if (budget->calls >= TCP_TURN_CALLS || budget->bytes >= TCP_TURN_BYTES ||
+            (budget->calls && keel_monotonic_now_ns() - budget->start >= TCP_TURN_NS))
+            return TCP_YIELD;
+        int64_t request = f->len_a - f->progress;
+        if (request > TCP_TURN_BYTES - budget->bytes) request = TCP_TURN_BYTES - budget->bytes;
+        int64_t n;
+        ++budget->calls;
+        if (send) {
+            n = kova_tcp_step_send(f->fd, (const uint8_t*)f->buf_a + f->progress, (int32_t)request);
+        } else if (string && f->string_phase == TCP_PEEK) {
+            char first;
+            n = kova_tcp_step_recv(f->fd, &first, 1, true);
+            if (n > 0) {
+                f->string_phase = TCP_SIZE;
+                continue;
+            }
+        } else if (string && f->string_phase == TCP_SIZE) {
+            size_t available = kova_pal_socket_readable(f->fd);
+            if (available < (size_t)request) request = (int64_t)available;
+            f->len_a = request;
+            f->string_phase = TCP_READ;
+            continue;
+        } else {
+            if (string && !f->buf_a) {
+                f->buf_a = keel_rt_alloc_cstr((size_t)request);
+                if (!f->buf_a) break;
+                f->owns_string = !keel_mem_has_scoped_arena();
+            }
+            n = kova_tcp_step_recv(f->fd, (void*)f->buf_a, (int32_t)request, f->flag_a != 0);
+        }
+        if (n == -2) continue;
+        if (n == -3) return TCP_BLOCKED;
+        if (n < 0 || (!n && (send || string))) break;
+        if (send) {
+            f->progress += n;
+            budget->bytes += n;
+            if (f->progress < f->len_a) continue;
+            n = f->progress;
+        }
+        if (string) {
+            ((char*)f->buf_a)[n] = 0;
+            if (f->out_ptr) {
+                *(const char**)f->out_ptr = f->buf_a;
+                f->owns_string = false;
+            } else {
+                sl_tcp_error(f);
+            }
+        } else {
+            if (f->op == SL_IO_NET_RECV_BUF) keel_bytes_commit(f->handle, n);
+            if (f->out_ptr) *(int64_t*)f->out_ptr = n;
+        }
+        return TCP_DONE;
+    }
+    sl_tcp_error(f);
+    return TCP_DONE;
 }
 
 static int32_t sl_io_step_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
@@ -3301,68 +3393,31 @@ static int32_t sl_io_step_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx)
             if (f->out_ptr) *(int64_t*)f->out_ptr = acc;
             goto complete;
         }
-        case SL_IO_TCP_SEND: {
-            if (ready_status != SL_IO_OK) {
-                if (f->out_ptr) *(int64_t*)f->out_ptr = f->progress > 0 ? f->progress : -1;
-                goto complete;
-            }
-            while (f->progress < f->len_a) {
-                int64_t rem = f->len_a - f->progress;
-                if (rem > 2147483647) rem = 2147483647;
-                int64_t n = kova_tcp_step_send(f->fd, (const uint8_t*)f->buf_a + f->progress, (int32_t)rem);
-                if (n > 0) { f->progress += n; continue; }
-                if (n == -2) continue;
-                if (n == -3) {
-                    int32_t imm = 0;
-                    if (sl_io_park_fd(f, ctx, f->fd, SL_IO_WRITE, NULL, 0, &imm) == KEEL_POLL_PENDING)
-                        return KEEL_POLL_PENDING;
-                    ready_status = imm;
-                    if (ready_status != SL_IO_OK) break;
-                    continue;
-                }
-                if (f->out_ptr) *(int64_t*)f->out_ptr = f->progress > 0 ? f->progress : -1;
-                goto complete;
-            }
-            if (f->out_ptr) *(int64_t*)f->out_ptr = (ready_status == SL_IO_OK)
-                ? f->progress : (f->progress > 0 ? f->progress : -1);
-            goto complete;
-        }
+        case SL_IO_TCP_SEND:
         case SL_IO_TCP_RECV:
-        case SL_IO_NET_RECV_BUF: {
-            if (ready_status != SL_IO_OK) {
-                if (f->out_ptr) *(int64_t*)f->out_ptr = -1;
-                goto complete;
-            }
-            int64_t lim = f->len_a > 2147483647 ? 2147483647 : f->len_a;
-            int64_t n = kova_tcp_step_recv(f->fd, (void*)f->buf_a, (int32_t)lim, f->flag_a != 0);
-            if (n == -2) continue;
-            if (n == -3) {
-                int32_t imm = 0;
-                if (sl_io_park_fd(f, ctx, f->fd, SL_IO_READ, NULL, 0, &imm) == KEEL_POLL_PENDING)
-                    return KEEL_POLL_PENDING;
-                ready_status = imm;
-                continue;
-            }
-            if (f->op == SL_IO_NET_RECV_BUF && n >= 0) keel_bytes_commit(f->handle, n);
-            if (f->out_ptr) *(int64_t*)f->out_ptr = n;
-            goto complete;
-        }
+        case SL_IO_NET_RECV_BUF:
         case SL_IO_TCP_RECV_STR: {
-            if (ready_status != SL_IO_OK) {
-                if (f->out_ptr) *(const char**)f->out_ptr = "";
-                goto complete;
-            }
-            const char* str = "";
-            int32_t r = kova_tcp_step_recv_str_read(f->fd, f->len_a, &str);
-            if (r == -3) {
-                int32_t imm = 0;
-                if (sl_io_park_fd(f, ctx, f->fd, SL_IO_READ, NULL, 0, &imm) == KEEL_POLL_PENDING)
+            sl_tcp_budget_t budget = {.start = keel_monotonic_now_ns()};
+            int pending = f->tcp_pending;
+            f->tcp_pending = 0;
+            for (;;) {
+                if (ready_status != SL_IO_OK || sl_effective_canceled(ctx)) {
+                    sl_tcp_error(f);
+                    goto complete;
+                }
+                int result = pending ? pending : sl_tcp_turn(f, ctx, &budget);
+                pending = 0;
+                if (result == TCP_DONE) goto complete;
+                if (result == TCP_YIELD) {
+                    ctx->park_kind = KEEL_SL_PARK_YIELD;
+                    ctx->park_deadline_ns = 0;
+                    kova_sl_note_suspend();
                     return KEEL_POLL_PENDING;
-                ready_status = imm;
-                continue;
+                }
+                uint32_t events = f->op == SL_IO_TCP_SEND ? SL_IO_WRITE : SL_IO_READ;
+                if (sl_io_park_fd(f, ctx, f->fd, events, NULL, 0, &ready_status) == KEEL_POLL_PENDING)
+                    return KEEL_POLL_PENDING;
             }
-            if (f->out_ptr) *(const char**)f->out_ptr = str;
-            goto complete;
         }
         case SL_IO_UDP_RECV: {
             if (ready_status != SL_IO_OK) {
@@ -3538,31 +3593,29 @@ keel_coro_frame_hdr_t* keel_sl_tcp_accept_init(keel_task_ctx_t* ctx, int64_t fd,
     return &f->hdr;
 }
 
+static keel_coro_frame_hdr_t* sl_tcp_start(keel_task_ctx_t* ctx, sl_io_step_frame_t initial,
+                                             const char* name) {
+    sl_tcp_budget_t budget = {.start = keel_monotonic_now_ns()};
+    int result = sl_tcp_turn(&initial, ctx, &budget);
+    if (result == TCP_DONE) return NULL;
+    uint32_t flags = 0;
+    sl_io_step_frame_t* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
+    if (!f) {
+        sl_tcp_error(&initial);
+        return NULL;
+    }
+    *f = initial;
+    f->tcp_pending = (uint8_t)result;
+    keel_coro_frame_link(ctx, &f->hdr, sl_io_step_resume, sl_io_step_destroy, name, sizeof(*f), flags);
+    return &f->hdr;
+}
+
 keel_coro_frame_hdr_t* keel_sl_tcp_send_bytes_init(keel_task_ctx_t* ctx, int64_t fd, const void* data,
                                                    int64_t length, int64_t* out) {
     if (fd < 0 || length < 0 || (!data && length > 0)) { if (out) *out = -1; return NULL; }
-    int64_t sent = 0;
-    while (sent < length) {
-        int64_t rem = length - sent;
-        if (rem > 2147483647) rem = 2147483647;
-        int64_t n = kova_tcp_step_send(fd, (const uint8_t*)data + sent, (int32_t)rem);
-        if (n > 0) { sent += n; continue; }
-        if (n == -2) continue;
-        if (n == -3) {
-            sl_io_step_frame_t* f = io_frame_new(ctx, SL_IO_TCP_SEND, "keel.sl.tcp_send");
-            if (!f) { if (out) *out = sent > 0 ? sent : -1; return NULL; }
-            f->fd = fd;
-            f->buf_a = data;
-            f->len_a = length;
-            f->progress = sent;
-            f->out_ptr = out;
-            return &f->hdr;
-        }
-        if (out) *out = sent > 0 ? sent : -1;
-        return NULL;
-    }
-    if (out) *out = sent;
-    return NULL;
+    if (!length) { if (out) *out = 0; return NULL; }
+    return sl_tcp_start(ctx, (sl_io_step_frame_t){.op = SL_IO_TCP_SEND, .fd = fd,
+        .buf_a = data, .len_a = length, .out_ptr = out}, "keel.sl.tcp_send");
 }
 
 keel_coro_frame_hdr_t* keel_sl_tcp_send_str_init(keel_task_ctx_t* ctx, int64_t fd, const char* text,
@@ -3575,34 +3628,15 @@ keel_coro_frame_hdr_t* keel_sl_tcp_recv_bytes_init(keel_task_ctx_t* ctx, int64_t
                                                    int64_t length, int32_t peek, int64_t* out) {
     if (fd < 0 || length < 0 || (!data && length > 0)) { if (out) *out = -1; return NULL; }
     if (length == 0) { if (out) *out = 0; return NULL; }
-    int64_t lim = length > 2147483647 ? 2147483647 : length;
-    for (;;) {
-        int64_t n = kova_tcp_step_recv(fd, data, (int32_t)lim, peek != 0);
-        if (n == -2) continue;
-        if (n != -3) { if (out) *out = n; return NULL; }
-        break;
-    }
-    sl_io_step_frame_t* f = io_frame_new(ctx, SL_IO_TCP_RECV, "keel.sl.tcp_recv");
-    if (!f) { if (out) *out = -1; return NULL; }
-    f->fd = fd;
-    f->buf_a = data;
-    f->len_a = length;
-    f->flag_a = peek;
-    f->out_ptr = out;
-    return &f->hdr;
+    return sl_tcp_start(ctx, (sl_io_step_frame_t){.op = SL_IO_TCP_RECV, .fd = fd,
+        .buf_a = data, .len_a = length, .flag_a = peek, .out_ptr = out}, "keel.sl.tcp_recv");
 }
 
 keel_coro_frame_hdr_t* keel_sl_tcp_recv_str_init(keel_task_ctx_t* ctx, int64_t fd, int64_t max_bytes,
                                                  const char** out) {
-    const char* str = "";
-    int32_t r = kova_tcp_step_recv_str_read(fd, max_bytes, &str);
-    if (r != -3) { if (out) *out = str; return NULL; }
-    sl_io_step_frame_t* f = io_frame_new(ctx, SL_IO_TCP_RECV_STR, "keel.sl.tcp_recv_str");
-    if (!f) { if (out) *out = ""; return NULL; }
-    f->fd = fd;
-    f->len_a = max_bytes;
-    f->out_ptr = out;
-    return &f->hdr;
+    if (fd < 0 || max_bytes <= 0) { if (out) *out = ""; return NULL; }
+    return sl_tcp_start(ctx, (sl_io_step_frame_t){.op = SL_IO_TCP_RECV_STR, .fd = fd,
+        .len_a = max_bytes, .out_ptr = out}, "keel.sl.tcp_recv_str");
 }
 
 keel_coro_frame_hdr_t* keel_sl_udp_recv_bytes_init(keel_task_ctx_t* ctx, int64_t fd, void* data,
@@ -3638,25 +3672,8 @@ keel_coro_frame_hdr_t* keel_sl_net_recv_buffer_init(keel_task_ctx_t* ctx, int64_
     void* dst = keel_bytes_data(buffer);
     int64_t cap = keel_bytes_capacity(buffer);
     if (cap <= 0) { if (out) *out = 0; return NULL; }
-    int64_t lim = cap > 2147483647 ? 2147483647 : cap;
-    for (;;) {
-        int64_t n = kova_tcp_step_recv(fd, dst, (int32_t)lim, false);
-        if (n == -2) continue;
-        if (n != -3) {
-            if (n >= 0) keel_bytes_commit(buffer, n);
-            if (out) *out = n;
-            return NULL;
-        }
-        break;
-    }
-    sl_io_step_frame_t* f = io_frame_new(ctx, SL_IO_NET_RECV_BUF, "keel.sl.net_recv_buf");
-    if (!f) { if (out) *out = -1; return NULL; }
-    f->fd = fd;
-    f->handle = buffer;
-    f->buf_a = dst;
-    f->len_a = cap;
-    f->out_ptr = out;
-    return &f->hdr;
+    return sl_tcp_start(ctx, (sl_io_step_frame_t){.op = SL_IO_NET_RECV_BUF, .fd = fd,
+        .handle = buffer, .buf_a = dst, .len_a = cap, .out_ptr = out}, "keel.sl.net_recv_buf");
 }
 
 keel_coro_frame_hdr_t* keel_sl_http_wire_send_parts_init(keel_task_ctx_t* ctx, int64_t handle,
