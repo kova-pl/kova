@@ -1,0 +1,714 @@
+//! Comprehensive tests for Wave 1-D Dual-ABI x86_64 Frame, CFG/PHI, Ops, and Body Lowering:
+//! - `x64_isa.kova`: `mov_r64_rip_got_sym` (`X64GotPcRel`, addend `-4`), `alu_ri64`, `bsf_r64`, fences
+//! - `x64_frame.kova`: `SysVAmd64` vs `Win64` shadow space, callee-saved masks, XMM6..15,
+//!   Win64 `>= 4096B` `__chkstk` probe, exact PC-indexed `ObjFrameEvent` + `ObjUnwindOp`
+//! - `x64_cfg.kova`: self-copy elim, DAG order, 2-cycle swap, 3-cycle rotation, 16B `i128` swap
+//! - `x64_lower_ops.kova`: scalar int (`div`/`rem`/shifts), `i128`, SSE2 `f32`/`f64`, checked
+//!   `char` Unicode scalar cast, atomics, GOT symbol load, `X64PlaceholderCallEmitter` fallback
+//! - `x64_lower_body.kova`: structured CBPIR (`LET`/`VAR`/`SET`/`UPDATE`/`WHILE`/`FOR`/`BREAK`/
+//!   `CONTINUE`/`SWITCH`/`IF_EXPR`/`BRANCH`/`LOG_AND`/`LOG_OR`/`DEFER`/`RETURN`) AND raw-SSA CFG
+//!   with diamond merge, backedge, critical edges, and simultaneous cyclic `PHI` swap (`a, b = b, a`).
+
+package compiler_opt_x64_body_cfg_tests
+
+import stage1.direct_common.direct_cbpir.{CbpirCursor}
+import stage1.direct_common.direct_frame.{
+    DWARF_X64_RBP, DWARF_X64_RBX, DWARF_X64_RSP, ObjFrameEventKind,
+}
+import stage1.direct_common.direct_obj.{
+    ObjRelocKind, ObjUnit, UNWIND_OP_PUSH_NONVOL, UNWIND_OP_SAVE_XMM128, UNWIND_OP_SET_FPREG,
+}
+import stage1.direct_common.direct_types.{DirectAbi, DirectError}
+import stage1.direct_x86_64.x64_cfg.{
+    X64CfgStats, X64ParallelCopy, X64Val, X64ValLoc, x64_emit_parallel_copies, x64_void_val,
+}
+import stage1.direct_x86_64.x64_frame.{
+    X64FramePlan, x64_frame_allowed_gpr_mask, x64_frame_allowed_xmm_mask,
+    x64_frame_emit_epilogue, x64_frame_emit_prologue, x64_frame_record_on_unit,
+    x64_frame_shadow_bytes,
+}
+import stage1.direct_x86_64.x64_isa.{
+    ALU_AND, X64CodeBuf, reg_r12, reg_rax, reg_rbx, reg_rdi, reg_rsi,
+}
+import stage1.direct_x86_64.x64_lower_body.{
+    x64_lower_func_body, x64_pod_is_raw_ssa,
+}
+import stage1.direct_x86_64.x64_lower_ops.{
+    X64PlaceholderCallEmitter, x64_emit_atomic, x64_emit_binary, x64_emit_cast,
+    x64_emit_sym_addr,
+}
+import stage1.pir.cbpir_format.{
+    CBPIR_BLKF_ENTRY, CBPIR_CONST_INT, CBPIR_NONE, CBPIR_OP_ADD, CBPIR_OP_ATOMIC_CMPXCHG,
+    CBPIR_OP_ATOMIC_FENCE, CBPIR_OP_ATOMIC_RMW, CBPIR_OP_ATOMIC_SPIN_HINT,
+    CBPIR_OP_ATOMIC_STORE, CBPIR_OP_BIT_AND, CBPIR_OP_BRANCH, CBPIR_OP_BREAK,
+    CBPIR_OP_CONST, CBPIR_OP_CONTINUE, CBPIR_OP_DEFER, CBPIR_OP_DIV, CBPIR_OP_EQ,
+    CBPIR_OP_IF_EXPR, CBPIR_OP_JUMP, CBPIR_OP_LET, CBPIR_OP_LOG_AND, CBPIR_OP_LOG_OR,
+    CBPIR_OP_LT, CBPIR_OP_MUL, CBPIR_OP_PARAM, CBPIR_OP_PHI, CBPIR_OP_REM,
+    CBPIR_OP_RETURN, CBPIR_OP_SET, CBPIR_OP_SHL, CBPIR_OP_SHR, CBPIR_OP_SUB,
+    CBPIR_OP_SWITCH, CBPIR_OP_UPDATE, CBPIR_OP_VAR, CBPIR_OP_WHILE, CBPIR_OP_FOR,
+    CBPIR_ORD_SEQ_CST, CBPIR_RMW_ADD, CBPIR_RMW_XCHG, CBPIR_TY_BOOL, CBPIR_TY_CHAR,
+    CBPIR_TY_F32, CBPIR_TY_F64, CBPIR_TY_I128, CBPIR_TY_I32, CBPIR_TY_I64, CBPIR_TY_U64,
+    CBPIR_TY_VOID, CBPIR_UPD_ADD, CBPIR_XTAG_BINDING, CBPIR_XTAG_BLOCK, CBPIR_XTAG_CONST,
+    CBPIR_XTAG_SYM, CBPIR_XTAG_VALUE, CbpirBlock, CbpirField, CbpirFuncDecl, CbpirInst,
+    CbpirInternPool, CbpirPod, CbpirType, cbpir_pack_atomic_ord,
+}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+
+fn byte_at(b: DomainBytes, idx: i64) -> u8 {
+    return b.at(idx) ?? 0
+}
+
+fn find_seq2(b: DomainBytes, a: u8, c: u8) -> bool {
+    if b.len() < 2 { return false }
+    for i in 0..(b.len() - 1) {
+        if byte_at(b, i) == a && byte_at(b, i + 1) == c { return true }
+    }
+    return false
+}
+
+fn find_seq3(b: DomainBytes, a: u8, c: u8, d: u8) -> bool {
+    if b.len() < 3 { return false }
+    for i in 0..(b.len() - 2) {
+        if byte_at(b, i) == a && byte_at(b, i + 1) == c && byte_at(b, i + 2) == d { return true }
+    }
+    return false
+}
+
+fn find_byte(b: DomainBytes, needle: u8) -> bool {
+    for i in 0..b.len() {
+        if byte_at(b, i) == needle { return true }
+    }
+    return false
+}
+
+fn is_got_pcrel(kind: ObjRelocKind) -> bool {
+    return match kind {
+        ObjRelocKind.X64GotPcRel => true,
+        _ => false,
+    }
+}
+
+fn is_pc32(kind: ObjRelocKind) -> bool {
+    return match kind {
+        ObjRelocKind.X64Pc32 => true,
+        _ => false,
+    }
+}
+
+fn prim_ty(kind: u8) -> CbpirType {
+    return CbpirType {
+        kind: kind, flags: 0, tag_bits: 0, align: 0, name_sym: CBPIR_NONE,
+        pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE,
+        extra_start: 0, extra_len: 0,
+    }
+}
+
+fn mk_inst(op: u16, flags: u16, tid: u32, op0: u32, op1: u32, op2: u32) -> CbpirInst {
+    return CbpirInst {
+        opcode: op, flags: flags, result_id: CBPIR_NONE, type_id: tid,
+        op0: op0, op1: op1, op2: op2, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    }
+}
+
+fn push_extra(pool: CbpirInternPool, v: u32) -> u32 {
+    let idx = builtin.truncate[u32](builtin.bitcast[u64](pool.extra_u32.len()))
+    pool.extra_u32.push(v)
+    return idx
+}
+
+fn push_inst(pool: CbpirInternPool, ins: CbpirInst) -> u32 {
+    let idx = builtin.truncate[u32](builtin.bitcast[u64](pool.insts.len()))
+    pool.insts.push(ins)
+    return idx
+}
+
+fn push_blk(pool: CbpirInternPool, inst_ids: DomainVec[u32], tail: u32, flags: u32) -> u32 {
+    let es = builtin.truncate[u32](builtin.bitcast[u64](pool.extra_u32.len()))
+    for i in 0..inst_ids.len() { pool.extra_u32.push(inst_ids.index_get(i)) }
+    let bi = builtin.truncate[u32](builtin.bitcast[u64](pool.blocks.len()))
+    pool.blocks.push(CbpirBlock {
+        insts_start: es,
+        insts_len: builtin.truncate[u32](builtin.bitcast[u64](inst_ids.len())),
+        tail_inst: tail,
+        cleanups_start: 0,
+        cleanups_len: 0,
+        flags: flags,
+    })
+    return bi
+}
+
+fn add_ty(pool: CbpirInternPool, kind: u8) -> u32 {
+    let id = builtin.truncate[u32](builtin.bitcast[u64](pool.types.len()))
+    pool.types.push(prim_ty(kind))
+    return id
+}
+
+fn add_sym(pool: CbpirInternPool, s: String) -> Result[u32, String] {
+    return pool.intern_sym(s)
+}
+
+fn add_int_const(pool: CbpirInternPool, v: u64, tid: u32) -> u32 {
+    let id = builtin.truncate[u32](builtin.bitcast[u64](pool.consts.len()))
+    pool.consts.push(stage1.pir.cbpir_format.CbpirConst {
+        bits_or_off: v, len_or_hi: CBPIR_CONST_INT, type_id: tid,
+    })
+    return id
+}
+
+// ---------------------------------------------------------------------------
+// 1. ISA PIE/GOT (`mov r64, [rip + sym@GOTPCREL]`) & Additive Helpers
+// ---------------------------------------------------------------------------
+@test("x64_isa emits exact MOV r64, [rip + sym@GOTPCREL] with X64GotPcRel addend -4")
+fn test_x64_isa_got_pcrel() -> Result[void, String] {
+    let unit = ObjUnit.create() catch err { return Err(err.message()) }
+    defer unit.destroy()
+    let code = X64CodeBuf.with_capacity(64) catch err { return Err(err.message()) }
+    defer code.destroy()
+
+    let ext_sym = unit.intern_sym("ext_global_data")
+    let local_sym = unit.define_func("local_helper", false, 0, 8)
+
+    // MOV RAX, [rip + ext@GOTPCREL] -> 48 8B 05 00 00 00 00
+    code.mov_r64_rip_got_sym(reg_rax(), ext_sym)
+    assert_eq(byte_at(code.buf, 0), 0x48)
+    assert_eq(byte_at(code.buf, 1), 0x8B)
+    assert_eq(byte_at(code.buf, 2), 0x05)
+    assert_eq(code.relocs.len(), 1)
+    assert_msg(is_got_pcrel(code.relocs.index_get(0).kind), "expected X64GotPcRel")
+    assert_eq(code.relocs.index_get(0).offset, 3)
+    assert_eq(code.relocs.index_get(0).addend, -4)
+
+    // MOV R12, [rip + ext@GOTPCREL] -> 4C 8B 25 00 00 00 00 (REX.W|REX.R)
+    code.mov_r64_rip_got_sym(reg_r12(), ext_sym)
+    assert_eq(byte_at(code.buf, 7), 0x4C)
+    assert_eq(byte_at(code.buf, 8), 0x8B)
+    assert_eq(byte_at(code.buf, 9), 0x25)
+    assert_eq(code.relocs.len(), 2)
+    assert_msg(is_got_pcrel(code.relocs.index_get(1).kind), "expected X64GotPcRel for R12")
+
+    // `x64_emit_sym_addr` selects GOT on SysVAmd64 for externs, PC32 for locals & Win64.
+    x64_emit_sym_addr(code, unit, DirectAbi.SysVAmd64, reg_rax(), ext_sym, false)
+    assert_msg(is_got_pcrel(code.relocs.index_get(2).kind), "SysV extern uses GOT")
+    x64_emit_sym_addr(code, unit, DirectAbi.SysVAmd64, reg_rax(), local_sym, false)
+    assert_msg(is_pc32(code.relocs.index_get(3).kind), "SysV local uses PC32")
+    x64_emit_sym_addr(code, unit, DirectAbi.Win64, reg_rax(), ext_sym, false)
+    assert_msg(is_pc32(code.relocs.index_get(4).kind), "Win64 extern uses PC32")
+
+    // Additive ALU/BSF/fence encodings
+    code.alu_ri64(ALU_AND, reg_rax(), 127)
+    code.bsf_r64(reg_rax(), reg_r12())
+    code.lfence()
+    code.sfence()
+    assert_msg(find_seq3(code.buf, 0x0F, 0xAE, 0xE8), "lfence encoded")
+    assert_msg(find_seq3(code.buf, 0x0F, 0xAE, 0xF8), "sfence encoded")
+    assert_msg(find_seq2(code.buf, 0x0F, 0xBC), "bsf encoded")
+    return Ok(void)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Dual-ABI Frame Planner (SysV vs Win64, __chkstk >= 4096B, ObjFrameEvent)
+// ---------------------------------------------------------------------------
+@test("x64_frame plans SysVAmd64 & Win64 frames with __chkstk and exact PC-indexed events")
+fn test_x64_frame_dual_abi() -> Result[void, String] {
+    assert_eq(x64_frame_shadow_bytes(DirectAbi.SysVAmd64), 0)
+    assert_eq(x64_frame_shadow_bytes(DirectAbi.Win64), 32)
+    assert_eq(x64_frame_allowed_gpr_mask(DirectAbi.SysVAmd64), 0xF028 as u16)
+    assert_eq(x64_frame_allowed_gpr_mask(DirectAbi.Win64), 0xF0E8 as u16)
+    assert_eq(x64_frame_allowed_xmm_mask(DirectAbi.SysVAmd64), 0 as u16)
+    assert_eq(x64_frame_allowed_xmm_mask(DirectAbi.Win64), 0xFFC0 as u16)
+
+    let unit = ObjUnit.create() catch err { return Err(err.message()) }
+    defer unit.destroy()
+    let chkstk_sym = unit.intern_sym("__chkstk")
+
+    // --- SysVAmd64 large frame (8192B): NO shadow, NO __chkstk, RSI/RDI masked out ---
+    let sysv_sym = unit.intern_sym("sysv_large")
+    let sf = X64FramePlan.create(DirectAbi.SysVAmd64, sysv_sym) catch err { return Err(err.message()) }
+    defer sf.destroy()
+    sf.mark_gpr_used(reg_rbx())
+    sf.mark_gpr_used(reg_rsi()) // caller-saved on SysV -> ignored!
+    sf.mark_gpr_used(reg_rdi()) // caller-saved on SysV -> ignored!
+    sf.mark_gpr_used(reg_r12())
+    sf.mark_xmm_used(6) // caller-saved on SysV -> ignored!
+    let _ = sf.alloc_slot(8192, 16)
+    let sc = X64CodeBuf.with_capacity(128) catch err { return Err(err.message()) }
+    defer sc.destroy()
+    x64_frame_emit_prologue(sf, sc, chkstk_sym) catch err { return Err(err.message()) }
+    assert_msg(!sf.uses_chkstk(), "SysVAmd64 never emits __chkstk")
+    assert_eq(sf.saved_gpr_mask(), 0x1028 as u16) // R12|RBP|RBX only
+    assert_eq(sf.saved_xmm_mask(), 0 as u16)
+    assert_eq(sc.relocs.len(), 0)
+    let sysv_epi_base = sc.pos()
+    x64_frame_emit_epilogue(sf, sc, sysv_epi_base)
+    x64_frame_record_on_unit(unit, sf, sc.pos())
+
+    let mut saw_def_cfa = false
+    let mut saw_def_cfa_reg = false
+    let mut saw_restore_reg = false
+    let mut saw_rem_state = false
+    let mut saw_rest_state = false
+    let mut prev_off: i32 = -1
+    for i in 0..sf.frame_events.len() {
+        let ev = sf.frame_events.index_get(i)
+        assert_msg(ev.code_off >= prev_off, "SysV frame events non-decreasing code_off")
+        prev_off = ev.code_off
+        match ev.kind {
+            ObjFrameEventKind.DefCfa(r, off) => {
+                if r == DWARF_X64_RSP && off == 8 { saw_def_cfa = true }
+            },
+            ObjFrameEventKind.DefCfaRegister(r) => {
+                if r == DWARF_X64_RBP { saw_def_cfa_reg = true }
+            },
+            ObjFrameEventKind.RestoreReg(r) => {
+                if r == DWARF_X64_RBX { saw_restore_reg = true }
+            },
+            ObjFrameEventKind.RememberState => { saw_rem_state = true },
+            ObjFrameEventKind.RestoreState => { saw_rest_state = true },
+            _ => {},
+        }
+    }
+    assert_msg(saw_def_cfa, "SysV emitted initial DefCfa(RSP, 8)")
+    assert_msg(saw_def_cfa_reg, "SysV emitted DefCfaRegister(RBP)")
+    assert_msg(saw_restore_reg, "SysV emitted RestoreReg(RBX)")
+    assert_msg(saw_rem_state && saw_rest_state, "SysV emitted RememberState/RestoreState")
+
+    // --- Win64 >= 4096B frame with XMM6/XMM7 save + RSI/RDI + __chkstk probe ---
+    let win_sym = unit.intern_sym("win64_big")
+    let wf = X64FramePlan.create(DirectAbi.Win64, win_sym) catch err { return Err(err.message()) }
+    defer wf.destroy()
+    wf.mark_gpr_used(reg_rbx())
+    wf.mark_gpr_used(reg_rsi())
+    wf.mark_gpr_used(reg_rdi())
+    wf.mark_xmm_used(6)
+    wf.mark_xmm_used(7)
+    let _ = wf.alloc_slot(4096, 16)
+    let wc = X64CodeBuf.with_capacity(128) catch err { return Err(err.message()) }
+    defer wc.destroy()
+    x64_frame_emit_prologue(wf, wc, chkstk_sym) catch err { return Err(err.message()) }
+    assert_msg(wf.uses_chkstk(), "Win64 >= 4096B must trigger __chkstk")
+    assert_eq(wf.saved_gpr_mask(), 0x00E8 as u16) // RDI|RSI|RBP|RBX
+    assert_eq(wf.saved_xmm_mask(), 0x00C0 as u16) // XMM6|XMM7
+    assert_eq(wc.relocs.len(), 1) // call __chkstk
+    assert_eq(wc.relocs.index_get(0).sym_id, chkstk_sym)
+    assert_msg(find_seq3(wc.buf, 0x48, 0x29, 0xC4), "Win64 probe emits sub rsp, rax")
+    x64_frame_emit_epilogue(wf, wc, -1)
+    x64_frame_record_on_unit(unit, wf, wc.pos())
+
+    let mut saw_push_nv = false
+    let mut saw_alloc = false
+    let mut saw_xmm = false
+    let mut saw_setfp = false
+    for i in 0..wf.frame_events.len() {
+        let ev = wf.frame_events.index_get(i)
+        assert_msg(ev.code_off <= builtin.to[i32](wf.prolog_size()), "Win64 event within prolog_size")
+        match ev.kind {
+            ObjFrameEventKind.PushNonVol(_) => { saw_push_nv = true },
+            ObjFrameEventKind.AllocStack(_) => { saw_alloc = true },
+            ObjFrameEventKind.SaveXmm128(x, _) => { if x == 6 { saw_xmm = true } },
+            ObjFrameEventKind.SetFpReg(r, off) => { if r == DWARF_X64_RBP && off == 0 { saw_setfp = true } },
+            _ => {},
+        }
+    }
+    assert_msg(saw_push_nv && saw_alloc && saw_xmm && saw_setfp, "Win64 emitted PushNonVol/AllocStack/SaveXmm128/SetFpReg")
+    let mut saw_op_push = false
+    let mut saw_op_xmm = false
+    let mut saw_op_setfp = false
+    for i in 0..wf.unwind_ops.len() {
+        let op = wf.unwind_ops.index_get(i)
+        if op.op == UNWIND_OP_PUSH_NONVOL { saw_op_push = true }
+        if op.op == UNWIND_OP_SAVE_XMM128 { saw_op_xmm = true }
+        if op.op == UNWIND_OP_SET_FPREG { saw_op_setfp = true }
+    }
+    assert_msg(saw_op_push && saw_op_xmm && saw_op_setfp, "Win64 SEH unwind_ops populated")
+
+    // Verify `add_unwind_with_events` recorded both functions cleanly.
+    assert_eq(unit.unwind_infos.len(), 2)
+    assert_msg(unit.unwind_infos.index_get(0).frame_events_len > 0, "SysV frame_events persisted on ObjUnit")
+    assert_msg(unit.unwind_infos.index_get(1).frame_events_len > 0, "Win64 frame_events persisted on ObjUnit")
+    assert_msg(unit.unwind_infos.index_get(1).uses_chkstk, "Win64 uses_chkstk persisted on ObjUnit")
+    return Ok(void)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Parallel-Copy PHI Scheduler & Cycle Breaking (incl. 2-cycle, 3-cycle, i128)
+// ---------------------------------------------------------------------------
+@test("x64_cfg parallel-copy handles self-copy, DAG chains, swaps, 3-cycles, and i128")
+fn test_x64_parallel_copy_cycles() -> Result[void, String] {
+    let frame = X64FramePlan.create(DirectAbi.SysVAmd64, 0) catch err { return Err(err.message()) }
+    defer frame.destroy()
+    let a = frame.alloc_slot(8, 8)
+    let b = frame.alloc_slot(8, 8)
+    let c = frame.alloc_slot(8, 8)
+    let a128 = frame.alloc_slot(16, 16)
+    let b128 = frame.alloc_slot(16, 16)
+
+    let code = X64CodeBuf.with_capacity(256) catch err { return Err(err.message()) }
+    defer code.destroy()
+
+    // Self-copy elimination: emits 0 copies.
+    let s0 = X64CfgStats.create(); defer s0.destroy()
+    let self_cp = DomainVec[X64ParallelCopy].new(); defer self_cp.drop()
+    self_cp.push(X64ParallelCopy { dst_slot: a, src_slot: a, size: 8, is_imm: false, imm_bits: 0 })
+    x64_emit_parallel_copies(code, frame, self_cp, s0) catch err { return Err(err.message()) }
+    assert_eq(s0.copies_emitted(), 0)
+    assert_eq(s0.parallel_cycles_broken(), 0)
+
+    // DAG chain: b <- a, c <- b (0 cycles broken, 2 copies emitted).
+    let s1 = X64CfgStats.create(); defer s1.destroy()
+    let dag = DomainVec[X64ParallelCopy].new(); defer dag.drop()
+    dag.push(X64ParallelCopy { dst_slot: b, src_slot: a, size: 8, is_imm: false, imm_bits: 0 })
+    dag.push(X64ParallelCopy { dst_slot: c, src_slot: b, size: 8, is_imm: false, imm_bits: 0 })
+    x64_emit_parallel_copies(code, frame, dag, s1) catch err { return Err(err.message()) }
+    assert_eq(s1.copies_emitted(), 2)
+    assert_eq(s1.parallel_cycles_broken(), 0)
+
+    // Simultaneous 2-cycle swap: a, b = b, a (1 cycle broken, 3 copies via scratch slot).
+    let s2 = X64CfgStats.create(); defer s2.destroy()
+    let swap2 = DomainVec[X64ParallelCopy].new(); defer swap2.drop()
+    swap2.push(X64ParallelCopy { dst_slot: a, src_slot: b, size: 8, is_imm: false, imm_bits: 0 })
+    swap2.push(X64ParallelCopy { dst_slot: b, src_slot: a, size: 8, is_imm: false, imm_bits: 0 })
+    x64_emit_parallel_copies(code, frame, swap2, s2) catch err { return Err(err.message()) }
+    assert_eq(s2.parallel_cycles_broken(), 1)
+    assert_eq(s2.copies_emitted(), 3)
+
+    // Simultaneous 3-cycle: a <- b, b <- c, c <- a (1 cycle broken, 4 copies).
+    let s3 = X64CfgStats.create(); defer s3.destroy()
+    let rot3 = DomainVec[X64ParallelCopy].new(); defer rot3.drop()
+    rot3.push(X64ParallelCopy { dst_slot: a, src_slot: b, size: 8, is_imm: false, imm_bits: 0 })
+    rot3.push(X64ParallelCopy { dst_slot: b, src_slot: c, size: 8, is_imm: false, imm_bits: 0 })
+    rot3.push(X64ParallelCopy { dst_slot: c, src_slot: a, size: 8, is_imm: false, imm_bits: 0 })
+    x64_emit_parallel_copies(code, frame, rot3, s3) catch err { return Err(err.message()) }
+    assert_eq(s3.parallel_cycles_broken(), 1)
+    assert_eq(s3.copies_emitted(), 4)
+
+    // Simultaneous 16-byte i128 swap: a128, b128 = b128, a128.
+    let s4 = X64CfgStats.create(); defer s4.destroy()
+    let sw128 = DomainVec[X64ParallelCopy].new(); defer sw128.drop()
+    sw128.push(X64ParallelCopy { dst_slot: a128, src_slot: b128, size: 16, is_imm: false, imm_bits: 0 })
+    sw128.push(X64ParallelCopy { dst_slot: b128, src_slot: a128, size: 16, is_imm: false, imm_bits: 0 })
+    x64_emit_parallel_copies(code, frame, sw128, s4) catch err { return Err(err.message()) }
+    assert_eq(s4.parallel_cycles_broken(), 1)
+    assert_eq(s4.copies_emitted(), 3)
+    return Ok(void)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Scalar Int (div/rem/shifts), i128, SSE2 f32/f64, Checked char, Atomics
+// ---------------------------------------------------------------------------
+@test("x64_lower_ops encodes div/rem, shifts, i128, SSE2, checked char, atomics, and fallback call seam")
+fn test_x64_lower_ops_suite() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    let t_bool = add_ty(pool, CBPIR_TY_BOOL)
+    let t_i32 = add_ty(pool, CBPIR_TY_I32)
+    let t_i64 = add_ty(pool, CBPIR_TY_I64)
+    let t_u64 = add_ty(pool, CBPIR_TY_U64)
+    let t_i128 = add_ty(pool, CBPIR_TY_I128)
+    let t_f32 = add_ty(pool, CBPIR_TY_F32)
+    let t_f64 = add_ty(pool, CBPIR_TY_F64)
+    let t_char = add_ty(pool, CBPIR_TY_CHAR)
+    let t_void = add_ty(pool, CBPIR_TY_VOID)
+    let blob = pool.serialize(0, CBPIR_NONE, 0, false)?
+    defer blob.drop()
+    let cur = CbpirCursor.open_bytes(blob) catch err { return Err(err.message()) }
+
+    let unit = ObjUnit.create() catch err { return Err(err.message()) }
+    defer unit.destroy()
+    let frame = X64FramePlan.create(DirectAbi.SysVAmd64, 0) catch err { return Err(err.message()) }
+    defer frame.destroy()
+    let code = X64CodeBuf.with_capacity(512) catch err { return Err(err.message()) }
+    defer code.destroy()
+
+    let si64_a = frame.alloc_slot(8, 8)
+    let si64_b = frame.alloc_slot(8, 8)
+    let vi64_a = X64Val { loc: X64ValLoc.StackSlot(si64_a, 8, true, false), type_id: t_i64 }
+    let vi64_b = X64Val { loc: X64ValLoc.StackSlot(si64_b, 8, true, false), type_id: t_i64 }
+    let _ = x64_emit_binary(cur, unit, code, frame, DirectAbi.SysVAmd64, mk_inst(CBPIR_OP_DIV, 0, t_i64, 0, 0, 0), vi64_a, vi64_b) catch err { return Err(err.message()) }
+    let _ = x64_emit_binary(cur, unit, code, frame, DirectAbi.SysVAmd64, mk_inst(CBPIR_OP_REM, 0, t_i64, 0, 0, 0), vi64_a, vi64_b) catch err { return Err(err.message()) }
+    let _ = x64_emit_binary(cur, unit, code, frame, DirectAbi.SysVAmd64, mk_inst(CBPIR_OP_SHL, 0, t_i64, 0, 0, 0), vi64_a, vi64_b) catch err { return Err(err.message()) }
+    let _ = x64_emit_binary(cur, unit, code, frame, DirectAbi.SysVAmd64, mk_inst(CBPIR_OP_SHR, 0, t_i64, 0, 0, 0), vi64_a, vi64_b) catch err { return Err(err.message()) }
+    assert_msg(find_byte(code.buf, 0xF7), "div/rem opcode present")
+    assert_msg(find_byte(code.buf, 0xD3), "variable shift CL opcode present")
+
+    // i128 add/sub/mul/cmp/bit/shl
+    let s128_a = frame.alloc_slot(16, 16)
+    let s128_b = frame.alloc_slot(16, 16)
+    let v128_a = X64Val { loc: X64ValLoc.StackSlot(s128_a, 16, true, false), type_id: t_i128 }
+    let v128_b = X64Val { loc: X64ValLoc.StackSlot(s128_b, 16, true, false), type_id: t_i128 }
+    let _ = x64_emit_binary(cur, unit, code, frame, DirectAbi.SysVAmd64, mk_inst(CBPIR_OP_ADD, 0, t_i128, 0, 0, 0), v128_a, v128_b) catch err { return Err(err.message()) }
+    let _ = x64_emit_binary(cur, unit, code, frame, DirectAbi.SysVAmd64, mk_inst(CBPIR_OP_SUB, 0, t_i128, 0, 0, 0), v128_a, v128_b) catch err { return Err(err.message()) }
+    let _ = x64_emit_binary(cur, unit, code, frame, DirectAbi.SysVAmd64, mk_inst(CBPIR_OP_MUL, 0, t_i128, 0, 0, 0), v128_a, v128_b) catch err { return Err(err.message()) }
+    let _ = x64_emit_binary(cur, unit, code, frame, DirectAbi.SysVAmd64, mk_inst(CBPIR_OP_LT, 0, t_bool, 0, 0, 0), v128_a, v128_b) catch err { return Err(err.message()) }
+    let _ = x64_emit_binary(cur, unit, code, frame, DirectAbi.SysVAmd64, mk_inst(CBPIR_OP_BIT_AND, 0, t_i128, 0, 0, 0), v128_a, v128_b) catch err { return Err(err.message()) }
+    let _ = x64_emit_binary(cur, unit, code, frame, DirectAbi.SysVAmd64, mk_inst(CBPIR_OP_SHL, 0, t_i128, 0, 0, 0), v128_a, v128_b) catch err { return Err(err.message()) }
+    assert_msg(find_seq2(code.buf, 0x4C, 0x11), "i128 adc encoded")
+    assert_msg(find_seq2(code.buf, 0x4C, 0x19), "i128 sbb encoded")
+
+    // SSE2 f32 & f64 arithmetic + ucomisd/ucomiss
+    let sf32 = frame.alloc_slot(4, 4)
+    let sf64 = frame.alloc_slot(8, 8)
+    let vf32 = X64Val { loc: X64ValLoc.StackSlot(sf32, 4, true, true), type_id: t_f32 }
+    let vf64 = X64Val { loc: X64ValLoc.StackSlot(sf64, 8, true, true), type_id: t_f64 }
+    let _ = x64_emit_binary(cur, unit, code, frame, DirectAbi.SysVAmd64, mk_inst(CBPIR_OP_ADD, 0, t_f64, 0, 0, 0), vf64, vf64) catch err { return Err(err.message()) }
+    let _ = x64_emit_binary(cur, unit, code, frame, DirectAbi.SysVAmd64, mk_inst(CBPIR_OP_EQ, 0, t_bool, 0, 0, 0), vf64, vf64) catch err { return Err(err.message()) }
+    let _ = x64_emit_binary(cur, unit, code, frame, DirectAbi.SysVAmd64, mk_inst(CBPIR_OP_MUL, 0, t_f32, 0, 0, 0), vf32, vf32) catch err { return Err(err.message()) }
+    let _ = x64_emit_binary(cur, unit, code, frame, DirectAbi.SysVAmd64, mk_inst(CBPIR_OP_LT, 0, t_bool, 0, 0, 0), vf32, vf32) catch err { return Err(err.message()) }
+    assert_msg(find_seq3(code.buf, 0x66, 0x0F, 0x2E), "ucomisd encoded")
+    assert_msg(find_seq2(code.buf, 0x0F, 0x2E), "ucomiss encoded")
+
+    // Checked Unicode scalar cast (i32 -> char) emits two ud2 traps
+    let char_code = X64CodeBuf.with_capacity(128) catch err { return Err(err.message()) }
+    defer char_code.destroy()
+    let vi32 = X64Val { loc: X64ValLoc.StackSlot(si64_a, 4, true, false), type_id: t_i32 }
+    let _ = x64_emit_cast(cur, unit, char_code, frame, DirectAbi.SysVAmd64, vi32, t_char, false) catch err { return Err(err.message()) }
+    char_code.patch_branches() catch err { return Err(err.message()) }
+    let mut ud2_cnt: i64 = 0
+    for i in 0..(char_code.buf.len() - 1) {
+        if byte_at(char_code.buf, i) == 0x0F && byte_at(char_code.buf, i + 1) == 0x0B { ud2_cnt += 1 }
+    }
+    assert_eq(ud2_cnt, 2)
+
+    // Atomics: spin hint (pause), fence (mfence), seq_cst store (xchg), rmw add (lock xadd), cmpxchg (lock cmpxchg)
+    let ac = X64CodeBuf.with_capacity(128) catch err { return Err(err.message()) }
+    defer ac.destroy()
+    let vptr = X64Val { loc: X64ValLoc.StackAddr(si64_a), type_id: t_u64 }
+    let vu64 = X64Val { loc: X64ValLoc.StackSlot(si64_b, 8, false, false), type_id: t_u64 }
+    let _ = x64_emit_atomic(cur, unit, ac, frame, DirectAbi.SysVAmd64, mk_inst(CBPIR_OP_ATOMIC_SPIN_HINT, 0, t_void, 0, 0, 0), x64_void_val(), x64_void_val(), x64_void_val(), x64_void_val()) catch err { return Err(err.message()) }
+    let _ = x64_emit_atomic(cur, unit, ac, frame, DirectAbi.SysVAmd64, mk_inst(CBPIR_OP_ATOMIC_FENCE, cbpir_pack_atomic_ord(CBPIR_ORD_SEQ_CST), t_void, 0, 0, 0), x64_void_val(), x64_void_val(), x64_void_val(), x64_void_val()) catch err { return Err(err.message()) }
+    let _ = x64_emit_atomic(cur, unit, ac, frame, DirectAbi.SysVAmd64, mk_inst(CBPIR_OP_ATOMIC_STORE, cbpir_pack_atomic_ord(CBPIR_ORD_SEQ_CST), t_void, 0, 0, 0), vptr, vu64, x64_void_val(), x64_void_val()) catch err { return Err(err.message()) }
+    let _ = x64_emit_atomic(cur, unit, ac, frame, DirectAbi.SysVAmd64, mk_inst(CBPIR_OP_ATOMIC_RMW, 0, t_u64, 0, 0, CBPIR_RMW_ADD), vptr, vu64, x64_void_val(), x64_void_val()) catch err { return Err(err.message()) }
+    let _ = x64_emit_atomic(cur, unit, ac, frame, DirectAbi.SysVAmd64, mk_inst(CBPIR_OP_ATOMIC_RMW, 0, t_u64, 0, 0, CBPIR_RMW_XCHG), vptr, vu64, x64_void_val(), x64_void_val()) catch err { return Err(err.message()) }
+    let _ = x64_emit_atomic(cur, unit, ac, frame, DirectAbi.SysVAmd64, mk_inst(CBPIR_OP_ATOMIC_CMPXCHG, 0, t_bool, 0, 0, 0), vptr, vu64, vu64, x64_void_val()) catch err { return Err(err.message()) }
+    assert_msg(find_seq2(ac.buf, 0xF3, 0x90), "pause encoded")
+    assert_msg(find_seq3(ac.buf, 0x0F, 0xAE, 0xF0), "mfence encoded")
+    assert_msg(find_byte(ac.buf, 0xF0), "LOCK prefix encoded")
+    assert_msg(find_seq2(ac.buf, 0x0F, 0xC1), "lock xadd encoded")
+    assert_msg(find_seq2(ac.buf, 0x0F, 0xB1), "lock cmpxchg encoded")
+
+    // Call seam cleanly returns Fallback
+    let args = DomainVec[X64Val].new(); defer args.drop()
+    let em = X64PlaceholderCallEmitter {}
+    let cres = em.emit_call(cur, unit, code, frame, DirectAbi.SysVAmd64, mk_inst(CBPIR_OP_RETURN, 0, t_void, 0, 0, 0), t_void, args)
+    assert_msg(match cres { Err(DirectError.Fallback(_)) => true, _ => false }, "placeholder call returns Fallback")
+    return Ok(void)
+}
+
+// ---------------------------------------------------------------------------
+// 5. Full Structured CBPIR Lowering (WHILE, FOR, BREAK, CONTINUE, SWITCH, DEFER)
+// ---------------------------------------------------------------------------
+@test("x64_lower_body lowers structured WHILE/FOR/BREAK/CONTINUE/SWITCH/DEFER/IF/LOG_AND/OR")
+fn test_x64_structured_cbpir() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    let t_void = add_ty(pool, CBPIR_TY_VOID)
+    let t_bool = add_ty(pool, CBPIR_TY_BOOL)
+    let t_i64 = add_ty(pool, CBPIR_TY_I64)
+    let s_fn = add_sym(pool, "struct_demo")?
+    let s_acc = add_sym(pool, "acc")?
+    let s_i = add_sym(pool, "i")?
+    let c0 = add_int_const(pool, 0, t_i64)
+    let c1 = add_int_const(pool, 1, t_i64)
+    let c5 = add_int_const(pool, 5, t_i64)
+    let c1_b = add_int_const(pool, 1, t_bool)
+
+    // Shared small constants/expressions
+    let i_c0 = push_inst(pool, mk_inst(CBPIR_OP_CONST, 0, t_i64, c0, 0, 0))
+    let i_c1 = push_inst(pool, mk_inst(CBPIR_OP_CONST, 0, t_i64, c1, 0, 0))
+    let i_c5 = push_inst(pool, mk_inst(CBPIR_OP_CONST, 0, t_i64, c5, 0, 0))
+    let i_true = push_inst(pool, mk_inst(CBPIR_OP_CONST, 0, t_bool, c1_b, 0, 0))
+
+    // Defer block: acc += 1
+    let d_es = push_extra(pool, CBPIR_XTAG_SYM); let _ = push_extra(pool, s_acc)
+    let _ = push_extra(pool, CBPIR_XTAG_VALUE); let _ = push_extra(pool, i_c1)
+    let i_upd_defer = push_inst(pool, mk_inst(CBPIR_OP_UPDATE, 0, t_void, d_es, 4, CBPIR_UPD_ADD))
+    let d_ids = DomainVec[u32].new(); defer d_ids.drop(); d_ids.push(i_upd_defer)
+    let b_defer = push_blk(pool, d_ids, CBPIR_NONE, 0)
+
+    // Switch case 1 block: continue
+    let i_cont = push_inst(pool, mk_inst(CBPIR_OP_CONTINUE, 0, t_void, 0, 0, 0))
+    let cont_ids = DomainVec[u32].new(); defer cont_ids.drop(); cont_ids.push(i_cont)
+    let b_case1 = push_blk(pool, cont_ids, CBPIR_NONE, 0)
+
+    // Switch default block: break
+    let i_brk = push_inst(pool, mk_inst(CBPIR_OP_BREAK, 0, t_void, 0, 0, 0))
+    let brk_ids = DomainVec[u32].new(); defer brk_ids.drop(); brk_ids.push(i_brk)
+    let b_def = push_blk(pool, brk_ids, CBPIR_NONE, 0)
+
+    // WHILE body: SWITCH(var(acc)) { 1 => continue, _ => break }
+    let i_var_acc_w = push_inst(pool, mk_inst(CBPIR_OP_VAR, 0, t_i64, s_acc, 0, 0))
+    let sw_es = push_extra(pool, b_def)
+    let _ = push_extra(pool, c1); let _ = push_extra(pool, b_case1)
+    let i_sw = push_inst(pool, mk_inst(CBPIR_OP_SWITCH, 0, t_void, sw_es, 3, i_var_acc_w))
+    let wb_ids = DomainVec[u32].new(); defer wb_ids.drop(); wb_ids.push(i_sw)
+    let b_while = push_blk(pool, wb_ids, CBPIR_NONE, 0)
+
+    // FOR body: acc = acc + i
+    let i_var_acc_f = push_inst(pool, mk_inst(CBPIR_OP_VAR, 0, t_i64, s_acc, 0, 0))
+    let i_var_i_f = push_inst(pool, mk_inst(CBPIR_OP_VAR, 0, t_i64, s_i, 0, 0))
+    let i_sum_f = push_inst(pool, mk_inst(CBPIR_OP_ADD, 0, t_i64, i_var_acc_f, i_var_i_f, 0))
+    let set_es = push_extra(pool, CBPIR_XTAG_SYM); let _ = push_extra(pool, s_acc)
+    let _ = push_extra(pool, CBPIR_XTAG_VALUE); let _ = push_extra(pool, i_sum_f)
+    let i_set_f = push_inst(pool, mk_inst(CBPIR_OP_SET, 0, t_void, set_es, 4, 0))
+    let fb_ids = DomainVec[u32].new(); defer fb_ids.drop(); fb_ids.push(i_set_f)
+    let b_for = push_blk(pool, fb_ids, CBPIR_NONE, 0)
+
+    // Entry block
+    let i_let_acc = push_inst(pool, mk_inst(CBPIR_OP_LET, 0, t_void, s_acc, i_c0, t_i64))
+    let i_defer = push_inst(pool, mk_inst(CBPIR_OP_DEFER, 0, t_void, b_defer, 0, 0))
+    let i_log_and = push_inst(pool, mk_inst(CBPIR_OP_LOG_AND, 0, t_bool, i_true, i_true, 0))
+    let i_log_or = push_inst(pool, mk_inst(CBPIR_OP_LOG_OR, 0, t_bool, i_log_and, i_true, 0))
+    let i_ife = push_inst(pool, mk_inst(CBPIR_OP_IF_EXPR, 0x4800, t_i64, i_log_or, i_c1, i_c0))
+    let w_es = push_extra(pool, CBPIR_XTAG_VALUE); let _ = push_extra(pool, i_log_or)
+    let _ = push_extra(pool, CBPIR_XTAG_BLOCK); let _ = push_extra(pool, b_while)
+    let i_while = push_inst(pool, mk_inst(CBPIR_OP_WHILE, 0, t_void, w_es, 4, 0))
+    let f_es = push_extra(pool, CBPIR_XTAG_BINDING); let _ = push_extra(pool, s_i); let _ = push_extra(pool, t_i64)
+    let _ = push_extra(pool, CBPIR_XTAG_VALUE); let _ = push_extra(pool, i_c5)
+    let _ = push_extra(pool, CBPIR_XTAG_BLOCK); let _ = push_extra(pool, b_for)
+    let i_for = push_inst(pool, mk_inst(CBPIR_OP_FOR, 0, t_void, f_es, 7, 0))
+    let i_var_acc_r = push_inst(pool, mk_inst(CBPIR_OP_VAR, 0, t_i64, s_acc, 0, 0))
+    let i_ret_v = push_inst(pool, mk_inst(CBPIR_OP_ADD, 0, t_i64, i_var_acc_r, i_ife, 0))
+    let i_ret = push_inst(pool, mk_inst(CBPIR_OP_RETURN, 0, t_void, i_ret_v, 0, 0))
+
+    let e_ids = DomainVec[u32].new(); defer e_ids.drop()
+    e_ids.push(i_let_acc); e_ids.push(i_defer); e_ids.push(i_while); e_ids.push(i_for); e_ids.push(i_ret)
+    let b_entry = push_blk(pool, e_ids, CBPIR_NONE, CBPIR_BLKF_ENTRY)
+
+    let pod_idx = builtin.truncate[u32](builtin.bitcast[u64](pool.pods.len()))
+    pool.pods.push(CbpirPod {
+        fn_id: 0, blocks_start: 0, blocks_len: builtin.truncate[u32](builtin.bitcast[u64](pool.blocks.len())),
+        insts_start: 0, insts_len: builtin.truncate[u32](builtin.bitcast[u64](pool.insts.len())),
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0,
+        decl_span_id: CBPIR_NONE, entry_block: b_entry, reserved: 0,
+    })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_fn, link_sym: s_fn, export_sym: CBPIR_NONE, ret_type: t_i64,
+        params_start: 0, params_len: 0, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: 0, pod_index: pod_idx, effect_mask: 0,
+    })
+
+    let blob = pool.serialize(0, CBPIR_NONE, 0, false)?
+    defer blob.drop()
+    let cur = CbpirCursor.open_bytes(blob) catch err { return Err(err.message()) }
+    assert_msg(!(x64_pod_is_raw_ssa(cur, cur.pod_row(0) catch err { return Err(err.message()) }) catch err { return Err(err.message()) }), "structured pod detected")
+
+    let unit_s = ObjUnit.create() catch err { return Err(err.message()) }
+    defer unit_s.destroy()
+    let rs = x64_lower_func_body(cur, unit_s, DirectAbi.SysVAmd64, 0, "struct_demo", true, X64PlaceholderCallEmitter {}) catch err { return Err(err.message()) }
+    assert_msg(!rs.stats.is_raw_ssa, "SysV ran structured path")
+    assert_msg(rs.stats.structured_blocks >= 5, "lowered entry + defer + while + switch + for blocks")
+    assert_msg(rs.end_offset > rs.begin_offset, "non-empty emitted text")
+    assert_eq(byte_at(unit_s.text, unit_s.text.len() - 1), 0xC3)
+    assert_eq(unit_s.unwind_infos.len(), 1)
+    assert_msg(unit_s.unwind_infos.index_get(0).frame_events_len > 0, "SysV structured frame events recorded")
+
+    let unit_w = ObjUnit.create() catch err { return Err(err.message()) }
+    defer unit_w.destroy()
+    let rw = x64_lower_func_body(cur, unit_w, DirectAbi.Win64, 0, "struct_demo", true, X64PlaceholderCallEmitter {}) catch err { return Err(err.message()) }
+    assert_msg(!rw.stats.is_raw_ssa, "Win64 ran structured path")
+    assert_eq(byte_at(unit_w.text, unit_w.text.len() - 1), 0xC3)
+    assert_eq(unit_w.unwind_infos.len(), 1)
+    assert_msg(unit_w.unwind_infos.index_get(0).frame_events_len > 0, "Win64 structured frame events recorded")
+    return Ok(void)
+}
+
+// ---------------------------------------------------------------------------
+// 6. Raw-SSA CFG with Critical Edge & Simultaneous Cyclic PHI Swap (a, b = b, a)
+// ---------------------------------------------------------------------------
+@test("x64_lower_body lowers raw-SSA CFG with critical edge and cyclic PHI swap (a, b = b, a)")
+fn test_x64_raw_ssa_cyclic_phi_swap() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    let t_void = add_ty(pool, CBPIR_TY_VOID)
+    let t_bool = add_ty(pool, CBPIR_TY_BOOL)
+    let t_i64 = add_ty(pool, CBPIR_TY_I64)
+    let s_fn = add_sym(pool, "swap_loop")?
+    let s_pa = add_sym(pool, "a")?
+    let s_pb = add_sym(pool, "b")?
+    let c0 = add_int_const(pool, 0, t_i64)
+    let c1 = add_int_const(pool, 1, t_i64)
+
+    pool.fields.push(CbpirField { name_sym: s_pa, type_id: t_i64, align: 8, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: s_pb, type_id: t_i64, align: 8, flags: 0 })
+
+    // Reserve inst indices for cyclic PHI references:
+    //   b0 (entry): p0 = PARAM(0), p1 = PARAM(1), cond_e = LT(p0, p1), BRANCH(cond_e, b1, b2)
+    //   b1 (loop):  phi_a = PHI(b0: p0, b1: phi_b), phi_b = PHI(b0: p1, b1: phi_a),
+    //               cmp = EQ(phi_a, c0), BRANCH(cmp, b1, b2)   <-- critical edge + cyclic swap!
+    //   b2 (exit):  ret_v = PHI(b0: c1, b1: phi_a), RETURN(ret_v)
+    let i_p0 = push_inst(pool, mk_inst(CBPIR_OP_PARAM, 0, t_i64, 0, 0, 0))
+    let i_p1 = push_inst(pool, mk_inst(CBPIR_OP_PARAM, 0, t_i64, 1, 0, 0))
+    let i_c0 = push_inst(pool, mk_inst(CBPIR_OP_CONST, 0, t_i64, c0, 0, 0))
+    let i_c1 = push_inst(pool, mk_inst(CBPIR_OP_CONST, 0, t_i64, c1, 0, 0))
+    let i_ce = push_inst(pool, mk_inst(CBPIR_OP_LT, 0, t_bool, i_p0, i_p1, 0))
+    let i_bre = push_inst(pool, mk_inst(CBPIR_OP_BRANCH, 0, t_void, i_ce, 1, 2))
+
+    // Placeholder PHI slots to obtain their exact instruction IDs before filling edges.
+    let i_phi_a = push_inst(pool, mk_inst(CBPIR_OP_PHI, 0, t_i64, 0, 0, 0))
+    let i_phi_b = push_inst(pool, mk_inst(CBPIR_OP_PHI, 0, t_i64, 0, 0, 0))
+    let i_cmp = push_inst(pool, mk_inst(CBPIR_OP_EQ, 0, t_bool, i_phi_a, i_c0, 0))
+    let i_brl = push_inst(pool, mk_inst(CBPIR_OP_BRANCH, 0, t_void, i_cmp, 1, 2))
+
+    let i_phi_r = push_inst(pool, mk_inst(CBPIR_OP_PHI, 0, t_i64, 0, 0, 0))
+    let i_ret = push_inst(pool, mk_inst(CBPIR_OP_RETURN, 0, t_void, i_phi_r, 0, 0))
+
+    // Patch PHI edge lists:
+    //   phi_a: (0 -> p0, 1 -> phi_b)
+    //   phi_b: (0 -> p1, 1 -> phi_a)   <-- simultaneous swap cycle!
+    //   phi_r: (0 -> c1, 1 -> phi_a)
+    let pa_es = push_extra(pool, 0); let _ = push_extra(pool, i_p0)
+    let _ = push_extra(pool, 1); let _ = push_extra(pool, i_phi_b)
+    let pb_es = push_extra(pool, 0); let _ = push_extra(pool, i_p1)
+    let _ = push_extra(pool, 1); let _ = push_extra(pool, i_phi_a)
+    let pr_es = push_extra(pool, 0); let _ = push_extra(pool, i_c1)
+    let _ = push_extra(pool, 1); let _ = push_extra(pool, i_phi_a)
+
+    let mut insts = pool.insts
+    insts.index_set(builtin.to[i64](i_phi_a), mk_inst(CBPIR_OP_PHI, 0, t_i64, pa_es, 4, 0))
+    insts.index_set(builtin.to[i64](i_phi_b), mk_inst(CBPIR_OP_PHI, 0, t_i64, pb_es, 4, 0))
+    insts.index_set(builtin.to[i64](i_phi_r), mk_inst(CBPIR_OP_PHI, 0, t_i64, pr_es, 4, 0))
+
+    let b0_ids = DomainVec[u32].new(); defer b0_ids.drop()
+    b0_ids.push(i_p0); b0_ids.push(i_p1); b0_ids.push(i_c0); b0_ids.push(i_c1); b0_ids.push(i_ce); b0_ids.push(i_bre)
+    let _ = push_blk(pool, b0_ids, CBPIR_NONE, CBPIR_BLKF_ENTRY)
+
+    let b1_ids = DomainVec[u32].new(); defer b1_ids.drop()
+    b1_ids.push(i_phi_a); b1_ids.push(i_phi_b); b1_ids.push(i_cmp); b1_ids.push(i_brl)
+    let _ = push_blk(pool, b1_ids, CBPIR_NONE, 0)
+
+    let b2_ids = DomainVec[u32].new(); defer b2_ids.drop()
+    b2_ids.push(i_phi_r); b2_ids.push(i_ret)
+    let _ = push_blk(pool, b2_ids, CBPIR_NONE, 0)
+
+    let pod_idx = builtin.truncate[u32](builtin.bitcast[u64](pool.pods.len()))
+    pool.pods.push(CbpirPod {
+        fn_id: 0, blocks_start: 0, blocks_len: 3,
+        insts_start: 0, insts_len: builtin.truncate[u32](builtin.bitcast[u64](pool.insts.len())),
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0,
+        decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0,
+    })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_fn, link_sym: s_fn, export_sym: CBPIR_NONE, ret_type: t_i64,
+        params_start: 0, params_len: 2, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: 0, pod_index: pod_idx, effect_mask: 0,
+    })
+
+    let blob = pool.serialize(0, CBPIR_NONE, 0, false)?
+    defer blob.drop()
+    let cur = CbpirCursor.open_bytes(blob) catch err { return Err(err.message()) }
+    assert_msg(x64_pod_is_raw_ssa(cur, cur.pod_row(0) catch err { return Err(err.message()) }) catch err { return Err(err.message()) }, "raw-SSA pod detected")
+
+    let unit = ObjUnit.create() catch err { return Err(err.message()) }
+    defer unit.destroy()
+    let res = x64_lower_func_body(cur, unit, DirectAbi.SysVAmd64, 0, "swap_loop", true, X64PlaceholderCallEmitter {}) catch err { return Err(err.message()) }
+    assert_msg(res.stats.is_raw_ssa, "ran raw-SSA CFG path")
+    assert_eq(res.stats.raw_ssa_blocks, 3)
+    assert_eq(res.stats.phis_lowered, 3)
+    assert_msg(res.stats.critical_edges_split >= 2, "critical edges split on branch->merge/loop")
+    assert_msg(res.stats.parallel_cycles_broken >= 1, "simultaneous PHI swap broke cycle via scratch slot")
+    assert_msg(res.stats.copies_emitted >= 5, "emitted scratch swap + edge copies")
+    assert_eq(byte_at(unit.text, unit.text.len() - 1), 0xC3)
+    assert_eq(unit.unwind_infos.len(), 1)
+    assert_msg(unit.unwind_infos.index_get(0).frame_events_len > 0, "raw-SSA frame events recorded")
+    return Ok(void)
+}

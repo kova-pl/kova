@@ -1,0 +1,1006 @@
+//! x86_64 Scalar, `i128`/`u128`, SSE2, Cast, Memory, Aggregate, and Atomic Lowering Ops.
+//!
+//! Enforces explicit fixed-register discipline:
+//! - `idiv` / `div`: dividend in `RAX:RDX`, divisor in `R10`.
+//! - Variable shifts / rotates: shift count in `CL` (`RCX`), operand in `RAX`.
+//! - `lock cmpxchg`: expected in `RAX`, desired in `RCX`, base address in `R10`.
+//! - `lock xadd` / `xchg`: value in `RAX`, base address in `R10`.
+//!
+//! Function-call lowering stays behind the narrow `X64CallEmitter` trait seam so W2-A
+//! can wire W1-A's `x64_abi.kova` without rewriting any body or op lowering.
+
+package stage1.direct_x86_64.x64_lower_ops
+
+import stage1.direct_common.direct_cbpir.{
+    CbpirCursor, StructPhysicalField, enum_tag_size,
+}
+import stage1.direct_common.direct_obj.{ObjSymKind, ObjUnit}
+import stage1.direct_common.direct_types.{DirectAbi, DirectError, u32_to_i64}
+import stage1.direct_x86_64.x64_cfg.{X64Val, X64ValLoc, x64_void_val}
+import stage1.direct_x86_64.x64_frame.{X64FramePlan}
+import stage1.direct_x86_64.x64_isa.{
+    ALU_ADD, ALU_AND, ALU_CMP, ALU_IMUL, ALU_OR, ALU_SUB, ALU_XOR,
+    SHIFT_SAR, SHIFT_SHL, SHIFT_SHR, X64CodeBuf, X64Cond, X64Reg, X64Xmm,
+    reg_r10, reg_r11, reg_rax, reg_rbp, reg_rcx, reg_rdx, xmm_0, xmm_1,
+}
+import stage1.pir.cbpir_format.{
+    CBPIR_CONST_UNDEF, CBPIR_IF_AUX_A, CBPIR_IF_UNSIGNED,
+    CBPIR_INTOP_CHECKED_ADD, CBPIR_INTOP_CHECKED_MUL, CBPIR_INTOP_CHECKED_SUB,
+    CBPIR_INTOP_CTZ, CBPIR_INTOP_ROTL, CBPIR_INTOP_ROTR,
+    CBPIR_INTOP_SATURATING_ADD, CBPIR_INTOP_SATURATING_SUB,
+    CBPIR_INTOP_WRAPPING_ADD, CBPIR_INTOP_WRAPPING_MUL, CBPIR_INTOP_WRAPPING_SUB,
+    CBPIR_NONE, CBPIR_OP_ADD, CBPIR_OP_ATOMIC_CMPXCHG, CBPIR_OP_ATOMIC_FENCE,
+    CBPIR_OP_ATOMIC_LOAD, CBPIR_OP_ATOMIC_RMW, CBPIR_OP_ATOMIC_SPIN_HINT,
+    CBPIR_OP_ATOMIC_STORE, CBPIR_OP_BIT_AND, CBPIR_OP_BIT_NOT, CBPIR_OP_BIT_OR,
+    CBPIR_OP_BIT_XOR, CBPIR_OP_DIV, CBPIR_OP_EQ, CBPIR_OP_GE, CBPIR_OP_GT,
+    CBPIR_OP_LE, CBPIR_OP_LT, CBPIR_OP_MUL, CBPIR_OP_NE, CBPIR_OP_NEG,
+    CBPIR_OP_NOT, CBPIR_OP_REM, CBPIR_OP_SHL, CBPIR_OP_SHR, CBPIR_OP_SUB,
+    CBPIR_ORD_ACQ_REL, CBPIR_ORD_SEQ_CST, CBPIR_RMW_ADD, CBPIR_RMW_AND,
+    CBPIR_RMW_MAX, CBPIR_RMW_MIN, CBPIR_RMW_OR, CBPIR_RMW_SUB, CBPIR_RMW_XCHG,
+    CBPIR_RMW_XOR, CBPIR_TY_BOOL, CBPIR_TY_CHAR, CBPIR_TY_ENUM, CBPIR_TY_ERRUNION,
+    CBPIR_TY_I128, CBPIR_TY_OPT, CBPIR_TY_PTR, CBPIR_TY_PTR_MUT, CBPIR_TY_REF,
+    CBPIR_TY_RES, CBPIR_TY_SLICE, CBPIR_TY_SLICE_MUT, CBPIR_TY_STRUCT, CBPIR_TY_U128,
+    CBPIR_UPD_ADD, CBPIR_UPD_AND, CBPIR_UPD_DIV, CBPIR_UPD_MUL, CBPIR_UPD_OR,
+    CBPIR_UPD_REM, CBPIR_UPD_SHL, CBPIR_UPD_SHR, CBPIR_UPD_SUB, CBPIR_UPD_XOR,
+    CbpirInst, cbpir_unpack_atomic_ord,
+}
+import stage1.storage.vec.{DomainVec}
+import std.fmt.{fmt_i64, fmt_u64}
+
+// ---------------------------------------------------------------------------
+// Call Lowering Seam (W2-A wires W1-A's `x64_abi.kova` here)
+// ---------------------------------------------------------------------------
+pub trait X64CallEmitter {
+    fn emit_call(self, cur: CbpirCursor, unit: ObjUnit, code: X64CodeBuf,
+                 frame: X64FramePlan, abi: DirectAbi, ins: CbpirInst,
+                 dst_tid: u32, args: DomainVec[X64Val]) -> Result[X64Val, DirectError]
+}
+
+pub struct X64PlaceholderCallEmitter {}
+
+impl X64CallEmitter for X64PlaceholderCallEmitter {
+    fn emit_call(self, _cur: CbpirCursor, _unit: ObjUnit, _code: X64CodeBuf,
+                 _frame: X64FramePlan, _abi: DirectAbi, _ins: CbpirInst,
+                 _dst_tid: u32, _args: DomainVec[X64Val]) -> Result[X64Val, DirectError] {
+        return Err(DirectError.Fallback("direct_x86_64: call lowering pending W2-A x64_abi wiring"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Value Materialization, Slot Transfer, and PIE/GOT Symbol Addressing
+// ---------------------------------------------------------------------------
+pub fn x64_is_extern_sym(unit: ObjUnit, sym_id: u32) -> bool {
+    let idx = u32_to_i64(sym_id)
+    if idx < 0 || idx >= unit.syms.len() { return false }
+    return match unit.syms.index_get(idx).kind {
+        ObjSymKind.ExternUndef => true,
+        _ => false,
+    }
+}
+
+// Load a symbol's effective address into `dst`.
+// On Linux x86_64 (`SysVAmd64`) PIE mode, external symbols go through `@GOTPCREL`.
+pub fn x64_emit_sym_addr(code: X64CodeBuf, unit: ObjUnit, abi: DirectAbi,
+                         dst: X64Reg, sym_id: u32, force_got: bool) {
+    let use_got = abi == DirectAbi.SysVAmd64 && (force_got || x64_is_extern_sym(unit, sym_id))
+    if use_got {
+        code.mov_r64_rip_got_sym(dst, sym_id)
+    } else {
+        code.lea_rip_sym(dst, sym_id, 0)
+    }
+}
+
+pub fn x64_memcpy_reg(code: X64CodeBuf, dst_base: X64Reg, dst_off: i64,
+                      src_base: X64Reg, src_off: i64, size: i64) {
+    let mut i: i64 = 0
+    while i < size {
+        let left = size - i
+        let w = if left >= 8 { 8 } else if left >= 4 { 4 } else if left >= 2 { 2 } else { 1 }
+        code.load_mem(reg_r11(), src_base, src_off + i, w, false)
+        code.store_mem(reg_r11(), dst_base, dst_off + i, w)
+        i += w
+    }
+}
+
+pub fn x64_memcpy_rbp(code: X64CodeBuf, dst_off: i64, src_off: i64, size: i64) {
+    if dst_off == src_off || size <= 0 { return }
+    x64_memcpy_reg(code, reg_rbp(), dst_off, reg_rbp(), src_off, size)
+}
+
+pub fn x64_zero_rbp(code: X64CodeBuf, dst_off: i64, size: i64) {
+    if size <= 0 { return }
+    code.mov_ri64(reg_r11(), 0)
+    let mut i: i64 = 0
+    while i < size {
+        let left = size - i
+        let w = if left >= 8 { 8 } else if left >= 4 { 4 } else if left >= 2 { 2 } else { 1 }
+        code.store_mem(reg_r11(), reg_rbp(), dst_off + i, w)
+        i += w
+    }
+}
+
+pub fn x64_val_load_gp(code: X64CodeBuf, unit: ObjUnit, abi: DirectAbi,
+                       val: X64Val, dst: X64Reg) {
+    match val.loc {
+        X64ValLoc.Imm(bits, _, _) => { code.mov_ri64(dst, bits) },
+        X64ValLoc.StackSlot(off, sz, signed, _) => {
+            let eff = if sz <= 0 { 8 } else if sz > 8 { 8 } else { sz }
+            code.load_mem(dst, reg_rbp(), off, eff, signed)
+        },
+        X64ValLoc.StackAddr(off) => { code.lea_mem(dst, reg_rbp(), off) },
+        X64ValLoc.Gpr(r, _, _) => { code.mov_rr64(dst, r) },
+        X64ValLoc.Xmm(xr, sz) => {
+            if sz <= 4 { code.movd_r32_xmm(dst, xr) }
+            else { code.movq_r64_xmm(dst, xr) }
+        },
+        X64ValLoc.GlobalSym(sid) => { x64_emit_sym_addr(code, unit, abi, dst, sid, false) },
+        X64ValLoc.Void => { code.mov_ri64(dst, 0) },
+    }
+}
+
+pub fn x64_val_load_xmm(code: X64CodeBuf, val: X64Val, dst: X64Xmm, is64: bool) {
+    match val.loc {
+        X64ValLoc.StackSlot(off, _, _, _) => {
+            if is64 { code.movsd_load(dst, reg_rbp(), off) }
+            else { code.movss_load(dst, reg_rbp(), off) }
+        },
+        X64ValLoc.Xmm(xr, _) => {
+            if is64 { code.movsd_rr(dst, xr) } else { code.movss_rr(dst, xr) }
+        },
+        X64ValLoc.Imm(bits, _, _) => {
+            code.mov_ri64(reg_rax(), bits)
+            if is64 { code.movq_xmm_r64(dst, reg_rax()) }
+            else { code.movd_xmm_r32(dst, reg_rax()) }
+        },
+        X64ValLoc.Gpr(r, _, _) => {
+            if is64 { code.movq_xmm_r64(dst, r) }
+            else { code.movd_xmm_r32(dst, r) }
+        },
+        _ => {
+            if is64 { code.xorpd(dst, dst) } else { code.xorps(dst, dst) }
+        },
+    }
+}
+
+pub fn x64_store_gp_slot(code: X64CodeBuf, src: X64Reg, rbp_off: i64, size: i64) {
+    let eff = if size <= 0 { 8 } else if size > 8 { 8 } else { size }
+    code.store_mem(src, reg_rbp(), rbp_off, eff)
+}
+
+pub fn x64_store_xmm_slot(code: X64CodeBuf, src: X64Xmm, rbp_off: i64, is64: bool) {
+    if is64 { code.movsd_store(src, reg_rbp(), rbp_off) }
+    else { code.movss_store(src, reg_rbp(), rbp_off) }
+}
+
+pub fn x64_load_i128(code: X64CodeBuf, val: X64Val, lo: X64Reg, hi: X64Reg) {
+    match val.loc {
+        X64ValLoc.StackSlot(off, sz, signed, _) => {
+            if sz >= 16 {
+                code.load_mem(lo, reg_rbp(), off, 8, false)
+                code.load_mem(hi, reg_rbp(), off + 8, 8, false)
+            } else {
+                code.load_mem(lo, reg_rbp(), off, sz, signed)
+                if signed {
+                    code.mov_rr64(hi, lo)
+                    code.shift_imm(SHIFT_SAR, hi, 63, 64)
+                } else {
+                    code.mov_ri64(hi, 0)
+                }
+            }
+        },
+        X64ValLoc.Imm(bits, _, signed) => {
+            code.mov_ri64(lo, bits)
+            let s = builtin.bitcast[i64](bits)
+            code.mov_ri64(hi, if signed && s < 0 { 0xFFFFFFFFFFFFFFFF } else { 0 })
+        },
+        _ => {
+            code.mov_ri64(lo, 0)
+            code.mov_ri64(hi, 0)
+        },
+    }
+}
+
+pub fn x64_store_i128_slot(code: X64CodeBuf, lo: X64Reg, hi: X64Reg, rbp_off: i64) {
+    code.store_mem(lo, reg_rbp(), rbp_off, 8)
+    code.store_mem(hi, reg_rbp(), rbp_off + 8, 8)
+}
+
+pub fn x64_materialize_to_slot(code: X64CodeBuf, unit: ObjUnit, abi: DirectAbi,
+                               frame: X64FramePlan, val: X64Val,
+                               dst_off: i64, size: i64, is_float: bool) {
+    if size <= 0 { return }
+    match val.loc {
+        X64ValLoc.StackSlot(src_off, src_sz, _, _) => {
+            if src_sz == size {
+                x64_memcpy_rbp(code, dst_off, src_off, size)
+            } else if is_float {
+                x64_val_load_xmm(code, val, xmm_0(), size >= 8)
+                x64_store_xmm_slot(code, xmm_0(), dst_off, size >= 8)
+            } else if size == 16 {
+                x64_load_i128(code, val, reg_rax(), reg_rdx())
+                x64_store_i128_slot(code, reg_rax(), reg_rdx(), dst_off)
+            } else {
+                x64_val_load_gp(code, unit, abi, val, reg_rax())
+                x64_store_gp_slot(code, reg_rax(), dst_off, size)
+            }
+        },
+        X64ValLoc.Imm(bits, _, signed) => {
+            if size == 16 {
+                let s = builtin.bitcast[i64](bits)
+                code.mov_ri64(reg_rax(), bits)
+                code.mov_ri64(reg_rdx(), if signed && s < 0 { 0xFFFFFFFFFFFFFFFF } else { 0 })
+                x64_store_i128_slot(code, reg_rax(), reg_rdx(), dst_off)
+            } else {
+                code.mov_ri64(reg_rax(), bits)
+                x64_store_gp_slot(code, reg_rax(), dst_off, size)
+            }
+        },
+        X64ValLoc.Xmm(xr, _) => {
+            x64_store_xmm_slot(code, xr, dst_off, size >= 8)
+        },
+        X64ValLoc.Gpr(r, _, _) => {
+            x64_store_gp_slot(code, r, dst_off, size)
+        },
+        X64ValLoc.StackAddr(off) => {
+            code.lea_mem(reg_rax(), reg_rbp(), off)
+            x64_store_gp_slot(code, reg_rax(), dst_off, 8)
+        },
+        X64ValLoc.GlobalSym(sid) => {
+            x64_emit_sym_addr(code, unit, abi, reg_rax(), sid, false)
+            x64_store_gp_slot(code, reg_rax(), dst_off, 8)
+        },
+        X64ValLoc.Void => {
+            let _ = frame
+        },
+    }
+}
+
+pub fn x64_alloc_val_slot(cur: CbpirCursor, abi: DirectAbi, frame: X64FramePlan,
+                          tid: u32) -> Result[X64Val, DirectError] {
+    let lay = cur.type_layout_for_abi(tid, abi)?
+    if lay.is_void || lay.size <= 0 {
+        return Ok(X64Val { loc: X64ValLoc.Void, type_id: tid })
+    }
+    let off = frame.alloc_slot(lay.size, lay.align)
+    return Ok(X64Val {
+        loc: X64ValLoc.StackSlot(off, lay.size, lay.is_signed, lay.is_float),
+        type_id: tid,
+    })
+}
+
+pub fn x64_update_kind_to_binop(kind: u32) -> u16 {
+    if kind == CBPIR_UPD_ADD { return CBPIR_OP_ADD }
+    if kind == CBPIR_UPD_SUB { return CBPIR_OP_SUB }
+    if kind == CBPIR_UPD_MUL { return CBPIR_OP_MUL }
+    if kind == CBPIR_UPD_DIV { return CBPIR_OP_DIV }
+    if kind == CBPIR_UPD_REM { return CBPIR_OP_REM }
+    if kind == CBPIR_UPD_AND { return CBPIR_OP_BIT_AND }
+    if kind == CBPIR_UPD_OR { return CBPIR_OP_BIT_OR }
+    if kind == CBPIR_UPD_XOR { return CBPIR_OP_BIT_XOR }
+    if kind == CBPIR_UPD_SHL { return CBPIR_OP_SHL }
+    if kind == CBPIR_UPD_SHR { return CBPIR_OP_SHR }
+    return CBPIR_OP_ADD
+}
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+pub fn x64_emit_const(cur: CbpirCursor, unit: ObjUnit, code: X64CodeBuf,
+                      frame: X64FramePlan, abi: DirectAbi,
+                      ins: CbpirInst) -> Result[X64Val, DirectError] {
+    let k = cur.const_row(ins.op0)?
+    if (ins.flags & CBPIR_IF_AUX_A) != 0 && k.len_or_hi == CBPIR_CONST_UNDEF {
+        return Err(DirectError.Fallback("undef const in direct_x86_64"))
+    }
+    let tid = ins.type_id
+    let lay = cur.type_layout_for_abi(tid, abi)?
+    if lay.is_void { return Ok(x64_void_val()) }
+    if cur.is_text(tid) || (cur.is_ptr_like(tid) && k.len_or_hi > 0) {
+        let text = cur.slice_str(builtin.bitcast[i64](k.bits_or_off), u32_to_i64(k.len_or_hi))?
+        let sym = unit.intern_cstr(text)?
+        let off = frame.alloc_slot(lay.size, lay.align)
+        code.lea_rip_sym(reg_rax(), sym, 0)
+        code.store_mem(reg_rax(), reg_rbp(), off, 8)
+        if cur.is_text(tid) {
+            code.mov_ri64(reg_rax(), 0)
+            code.store_mem(reg_rax(), reg_rbp(), off + 8, 8)
+            let tag_len = builtin.bitcast[u64](text.len()) | (0x40 << 56)
+            code.mov_ri64(reg_rax(), tag_len)
+            code.store_mem(reg_rax(), reg_rbp(), off + 16, 8)
+        }
+        return Ok(X64Val {
+            loc: X64ValLoc.StackSlot(off, lay.size, false, false),
+            type_id: tid,
+        })
+    }
+    if lay.size == 16 {
+        let off = frame.alloc_slot(16, 16)
+        code.mov_ri64(reg_rax(), k.bits_or_off)
+        let s = builtin.bitcast[i64](k.bits_or_off)
+        let hi: u64 = if k.len_or_hi != 0 && k.len_or_hi != CBPIR_CONST_UNDEF {
+            builtin.to[u64](k.len_or_hi)
+        } else if lay.is_signed && s < 0 {
+            0xFFFFFFFFFFFFFFFF
+        } else {
+            0
+        }
+        code.mov_ri64(reg_rdx(), hi)
+        x64_store_i128_slot(code, reg_rax(), reg_rdx(), off)
+        return Ok(X64Val {
+            loc: X64ValLoc.StackSlot(off, 16, lay.is_signed, false),
+            type_id: tid,
+        })
+    }
+    return Ok(X64Val {
+        loc: X64ValLoc.Imm(k.bits_or_off, lay.size, lay.is_signed),
+        type_id: tid,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Comparisons, SSE2, i128, and Scalar Integer ALU
+// ---------------------------------------------------------------------------
+fn cmp_cond_for_op(op: u16, unsigned: bool) -> X64Cond {
+    if op == CBPIR_OP_EQ { return X64Cond.E }
+    if op == CBPIR_OP_NE { return X64Cond.Ne }
+    if op == CBPIR_OP_LT { return if unsigned { X64Cond.B } else { X64Cond.L } }
+    if op == CBPIR_OP_LE { return if unsigned { X64Cond.Be } else { X64Cond.Le } }
+    if op == CBPIR_OP_GT { return if unsigned { X64Cond.A } else { X64Cond.G } }
+    return if unsigned { X64Cond.Ae } else { X64Cond.Ge }
+}
+
+fn is_cmp_op(op: u16) -> bool {
+    return op == CBPIR_OP_EQ || op == CBPIR_OP_NE || op == CBPIR_OP_LT ||
+        op == CBPIR_OP_LE || op == CBPIR_OP_GT || op == CBPIR_OP_GE
+}
+
+fn emit_sse2_binary(code: X64CodeBuf, frame: X64FramePlan, op: u16,
+                    lhs: X64Val, rhs: X64Val, is64: bool, dst_tid: u32) -> Result[X64Val, DirectError] {
+    let x0 = xmm_0()
+    let x1 = xmm_1()
+    x64_val_load_xmm(code, lhs, x0, is64)
+    x64_val_load_xmm(code, rhs, x1, is64)
+
+    if is_cmp_op(op) {
+        if op == CBPIR_OP_LT || op == CBPIR_OP_LE {
+            if is64 { code.ucomisd(x1, x0) } else { code.ucomiss(x1, x0) }
+            let cc = if op == CBPIR_OP_LT { X64Cond.A } else { X64Cond.Ae }
+            code.setcc_zx64(cc, reg_rax())
+        } else if op == CBPIR_OP_GT || op == CBPIR_OP_GE {
+            if is64 { code.ucomisd(x0, x1) } else { code.ucomiss(x0, x1) }
+            let cc = if op == CBPIR_OP_GT { X64Cond.A } else { X64Cond.Ae }
+            code.setcc_zx64(cc, reg_rax())
+        } else if op == CBPIR_OP_EQ {
+            // Ordered equal: ZF == 1 && PF == 0
+            if is64 { code.ucomisd(x0, x1) } else { code.ucomiss(x0, x1) }
+            code.setcc_zx64(X64Cond.E, reg_rax())
+            code.setcc_zx64(X64Cond.Np, reg_rcx())
+            code.alu_rr(ALU_AND, reg_rax(), reg_rcx(), 64)
+        } else {
+            // Unordered or not-equal: ZF == 0 || PF == 1
+            if is64 { code.ucomisd(x0, x1) } else { code.ucomiss(x0, x1) }
+            code.setcc_zx64(X64Cond.Ne, reg_rax())
+            code.setcc_zx64(X64Cond.P, reg_rcx())
+            code.alu_rr(ALU_OR, reg_rax(), reg_rcx(), 64)
+        }
+        let off = frame.alloc_slot(8, 8)
+        x64_store_gp_slot(code, reg_rax(), off, 1)
+        return Ok(X64Val { loc: X64ValLoc.StackSlot(off, 1, false, false), type_id: dst_tid })
+    }
+
+    if op == CBPIR_OP_ADD { if is64 { code.addsd(x0, x1) } else { code.addss(x0, x1) } }
+    else if op == CBPIR_OP_SUB { if is64 { code.subsd(x0, x1) } else { code.subss(x0, x1) } }
+    else if op == CBPIR_OP_MUL { if is64 { code.mulsd(x0, x1) } else { code.mulss(x0, x1) } }
+    else if op == CBPIR_OP_DIV { if is64 { code.divsd(x0, x1) } else { code.divss(x0, x1) } }
+    else { return Err(DirectError.Fallback("unsupported SSE2 binary op " + fmt_u64(builtin.to[u64](op)))) }
+
+    let sz: i64 = if is64 { 8 } else { 4 }
+    let off = frame.alloc_slot(sz, sz)
+    x64_store_xmm_slot(code, x0, off, is64)
+    return Ok(X64Val { loc: X64ValLoc.StackSlot(off, sz, true, true), type_id: dst_tid })
+}
+
+fn emit_i128_binary(code: X64CodeBuf, frame: X64FramePlan, op: u16,
+                    lhs: X64Val, rhs: X64Val, signed: bool, dst_tid: u32) -> Result[X64Val, DirectError] {
+    let lo_a = reg_rax()
+    let hi_a = reg_rdx()
+    let lo_b = reg_r10()
+    let hi_b = reg_r11()
+    x64_load_i128(code, lhs, lo_a, hi_a)
+    x64_load_i128(code, rhs, lo_b, hi_b)
+
+    if op == CBPIR_OP_ADD {
+        code.add_rr64(lo_a, lo_b)
+        code.adc_rr64(hi_a, hi_b)
+    } else if op == CBPIR_OP_SUB {
+        code.sub_rr64(lo_a, lo_b)
+        code.sbb_rr64(hi_a, hi_b)
+    } else if op == CBPIR_OP_MUL {
+        // (hi_a:lo_a) * (hi_b:lo_b) mod 2^128 = (lo_a * lo_b) + ((lo_a * hi_b + hi_a * lo_b) << 64)
+        let save_lo_a = reg_rcx()
+        code.mov_rr64(save_lo_a, lo_a)
+        code.imul_rr64(hi_a, lo_b)      // hi_a = hi_a * lo_b
+        code.imul_rr64(hi_b, save_lo_a) // hi_b = hi_b * lo_a
+        code.add_rr64(hi_a, hi_b)       // hi_a = cross sum
+        code.mov_rr64(reg_r11(), hi_a)  // stash cross sum in R11
+        code.mov_rr64(reg_rax(), save_lo_a)
+        code.mul_r64(lo_b)              // RDX:RAX = lo_a * lo_b
+        code.add_rr64(reg_rdx(), reg_r11())
+    } else if op == CBPIR_OP_BIT_AND {
+        code.alu_rr(ALU_AND, lo_a, lo_b, 64)
+        code.alu_rr(ALU_AND, hi_a, hi_b, 64)
+    } else if op == CBPIR_OP_BIT_OR {
+        code.alu_rr(ALU_OR, lo_a, lo_b, 64)
+        code.alu_rr(ALU_OR, hi_a, hi_b, 64)
+    } else if op == CBPIR_OP_BIT_XOR {
+        code.alu_rr(ALU_XOR, lo_a, lo_b, 64)
+        code.alu_rr(ALU_XOR, hi_a, hi_b, 64)
+    } else if op == CBPIR_OP_SHL || op == CBPIR_OP_SHR {
+        code.mov_rr64(reg_rcx(), lo_b)
+        code.alu_ri64(ALU_AND, reg_rcx(), 127)
+        let ge64 = code.new_label()
+        let done = code.new_label()
+        code.cmp_ri(reg_rcx(), 64, 64)
+        code.jcc_label(X64Cond.Ae, ge64)
+        if op == CBPIR_OP_SHL {
+            code.shld_cl64(hi_a, lo_a)
+            code.shift_cl(SHIFT_SHL, lo_a, 64)
+        } else {
+            code.shrd_cl64(lo_a, hi_a)
+            code.shift_cl(if signed { SHIFT_SAR } else { SHIFT_SHR }, hi_a, 64)
+        }
+        code.jmp_label(done)
+        code.bind_label(ge64)
+        if op == CBPIR_OP_SHL {
+            code.mov_rr64(hi_a, lo_a)
+            code.shift_cl(SHIFT_SHL, hi_a, 64)
+            code.mov_ri64(lo_a, 0)
+        } else {
+            code.mov_rr64(lo_a, hi_a)
+            code.shift_cl(if signed { SHIFT_SAR } else { SHIFT_SHR }, lo_a, 64)
+            if signed {
+                code.shift_imm(SHIFT_SAR, hi_a, 63, 64)
+            } else {
+                code.mov_ri64(hi_a, 0)
+            }
+        }
+        code.bind_label(done)
+    } else if op == CBPIR_OP_EQ || op == CBPIR_OP_NE {
+        code.alu_rr(ALU_XOR, lo_a, lo_b, 64)
+        code.alu_rr(ALU_XOR, hi_a, hi_b, 64)
+        code.alu_rr(ALU_OR, lo_a, hi_a, 64)
+        code.setcc_zx64(if op == CBPIR_OP_EQ { X64Cond.E } else { X64Cond.Ne }, lo_a)
+        let off = frame.alloc_slot(8, 8)
+        x64_store_gp_slot(code, lo_a, off, 1)
+        return Ok(X64Val { loc: X64ValLoc.StackSlot(off, 1, false, false), type_id: dst_tid })
+    } else if is_cmp_op(op) {
+        // Compute a - b (or b - a for GT/LE) across 128 bits and inspect SBB flags.
+        let swap = op == CBPIR_OP_GT || op == CBPIR_OP_LE
+        if swap {
+            code.sub_rr64(lo_b, lo_a)
+            code.sbb_rr64(hi_b, hi_a)
+        } else {
+            code.sub_rr64(lo_a, lo_b)
+            code.sbb_rr64(hi_a, hi_b)
+        }
+        let cc = if op == CBPIR_OP_LT || op == CBPIR_OP_GT {
+            if signed { X64Cond.L } else { X64Cond.B }
+        } else {
+            // LE (a <= b <=> !(b < a)) and GE (a >= b <=> !(a < b))
+            if signed { X64Cond.Ge } else { X64Cond.Ae }
+        }
+        code.setcc_zx64(cc, reg_rax())
+        let off = frame.alloc_slot(8, 8)
+        x64_store_gp_slot(code, reg_rax(), off, 1)
+        return Ok(X64Val { loc: X64ValLoc.StackSlot(off, 1, false, false), type_id: dst_tid })
+    } else {
+        return Err(DirectError.Fallback("i128 op requires runtime helper"))
+    }
+
+    let off = frame.alloc_slot(16, 16)
+    x64_store_i128_slot(code, lo_a, hi_a, off)
+    return Ok(X64Val { loc: X64ValLoc.StackSlot(off, 16, signed, false), type_id: dst_tid })
+}
+
+pub fn x64_emit_binary(cur: CbpirCursor, unit: ObjUnit, code: X64CodeBuf,
+                       frame: X64FramePlan, abi: DirectAbi, ins: CbpirInst,
+                       lhs: X64Val, rhs: X64Val) -> Result[X64Val, DirectError] {
+    let op = ins.opcode
+    let llay = cur.type_layout_for_abi(lhs.type_id, abi)?
+    let dlay = cur.type_layout_for_abi(ins.type_id, abi)?
+
+    if llay.is_float {
+        return emit_sse2_binary(code, frame, op, lhs, rhs, llay.size >= 8, ins.type_id)
+    }
+
+    let unsigned = (ins.flags & CBPIR_IF_UNSIGNED) != 0 || !llay.is_signed
+    if llay.size == 16 || dlay.size == 16 {
+        return emit_i128_binary(code, frame, op, lhs, rhs, !unsigned, ins.type_id)
+    }
+
+    let bits = if llay.size <= 1 { 8 } else if llay.size <= 2 { 16 } else if llay.size <= 4 { 32 } else { 64 }
+    let a = reg_rax()
+    let b = reg_r10()
+    x64_val_load_gp(code, unit, abi, lhs, a)
+    x64_val_load_gp(code, unit, abi, rhs, b)
+
+    if is_cmp_op(op) {
+        code.alu_rr(ALU_CMP, a, b, bits)
+        code.setcc_zx64(cmp_cond_for_op(op, unsigned), a)
+        let off = frame.alloc_slot(8, 8)
+        x64_store_gp_slot(code, a, off, 1)
+        return Ok(X64Val { loc: X64ValLoc.StackSlot(off, 1, false, false), type_id: ins.type_id })
+    }
+
+    if op == CBPIR_OP_ADD { code.alu_rr(ALU_ADD, a, b, bits) }
+    else if op == CBPIR_OP_SUB { code.alu_rr(ALU_SUB, a, b, bits) }
+    else if op == CBPIR_OP_MUL { code.alu_rr(ALU_IMUL, a, b, if bits < 16 { 32 } else { bits }) }
+    else if op == CBPIR_OP_BIT_AND { code.alu_rr(ALU_AND, a, b, 64) }
+    else if op == CBPIR_OP_BIT_OR { code.alu_rr(ALU_OR, a, b, 64) }
+    else if op == CBPIR_OP_BIT_XOR { code.alu_rr(ALU_XOR, a, b, 64) }
+    else if op == CBPIR_OP_SHL || op == CBPIR_OP_SHR {
+        // Variable shift requires count in CL (RCX).
+        code.mov_rr64(reg_rcx(), b)
+        if op == CBPIR_OP_SHL {
+            code.shift_cl(SHIFT_SHL, a, bits)
+        } else {
+            code.sign_or_zero_extend(a, bits, !unsigned)
+            code.shift_cl(if unsigned { SHIFT_SHR } else { SHIFT_SAR }, a, if bits < 32 { 32 } else { bits })
+        }
+    } else if op == CBPIR_OP_DIV || op == CBPIR_OP_REM {
+        // Fixed-register discipline: RAX:RDX dividend, divisor in R10.
+        let eff_bits = if bits < 32 { 32 } else { bits }
+        code.sign_or_zero_extend(a, bits, !unsigned)
+        code.sign_or_zero_extend(b, bits, !unsigned)
+        code.div_rem(b, eff_bits, !unsigned)
+        if op == CBPIR_OP_REM {
+            code.mov_rr64(a, reg_rdx())
+        }
+    } else {
+        return Err(DirectError.Fallback("unsupported scalar binary op " + fmt_u64(builtin.to[u64](op))))
+    }
+
+    let sz = if dlay.size <= 0 { 8 } else { dlay.size }
+    let off = frame.alloc_slot(if sz < 8 { 8 } else { sz }, if sz < 8 { 8 } else { sz })
+    x64_store_gp_slot(code, a, off, sz)
+    return Ok(X64Val {
+        loc: X64ValLoc.StackSlot(off, sz, dlay.is_signed, false),
+        type_id: ins.type_id,
+    })
+}
+
+pub fn x64_emit_unary(cur: CbpirCursor, unit: ObjUnit, code: X64CodeBuf,
+                      frame: X64FramePlan, abi: DirectAbi, ins: CbpirInst,
+                      val: X64Val) -> Result[X64Val, DirectError] {
+    let op = ins.opcode
+    let lay = cur.type_layout_for_abi(val.type_id, abi)?
+    if lay.is_float && op == CBPIR_OP_NEG {
+        let a = reg_rax()
+        let mask_r = reg_rcx()
+        if lay.size >= 8 {
+            x64_val_load_xmm(code, val, xmm_0(), true)
+            code.movq_r64_xmm(a, xmm_0())
+            code.mov_ri64(mask_r, 0x8000000000000000)
+            code.alu_rr(ALU_XOR, a, mask_r, 64)
+            let off = frame.alloc_slot(8, 8)
+            x64_store_gp_slot(code, a, off, 8)
+            return Ok(X64Val { loc: X64ValLoc.StackSlot(off, 8, true, true), type_id: ins.type_id })
+        }
+        x64_val_load_xmm(code, val, xmm_0(), false)
+        code.movd_r32_xmm(a, xmm_0())
+        code.mov_ri64(mask_r, 0x80000000)
+        code.alu_rr(ALU_XOR, a, mask_r, 32)
+        let off = frame.alloc_slot(4, 4)
+        x64_store_gp_slot(code, a, off, 4)
+        return Ok(X64Val { loc: X64ValLoc.StackSlot(off, 4, true, true), type_id: ins.type_id })
+    }
+    if lay.size == 16 {
+        let lo = reg_rax()
+        let hi = reg_rdx()
+        x64_load_i128(code, val, lo, hi)
+        if op == CBPIR_OP_BIT_NOT {
+            code.not_reg(lo, 64)
+            code.not_reg(hi, 64)
+        } else if op == CBPIR_OP_NEG {
+            code.not_reg(lo, 64)
+            code.not_reg(hi, 64)
+            code.add_ri64(lo, 1)
+            code.adc_ri64(hi, 0)
+        } else {
+            return Err(DirectError.Fallback("unsupported i128 unary op"))
+        }
+        let off = frame.alloc_slot(16, 16)
+        x64_store_i128_slot(code, lo, hi, off)
+        return Ok(X64Val { loc: X64ValLoc.StackSlot(off, 16, lay.is_signed, false), type_id: ins.type_id })
+    }
+    let a = reg_rax()
+    let bits = if lay.size <= 1 { 8 } else if lay.size <= 2 { 16 } else if lay.size <= 4 { 32 } else { 64 }
+    x64_val_load_gp(code, unit, abi, val, a)
+    if op == CBPIR_OP_NEG { code.neg(a, bits) }
+    else if op == CBPIR_OP_BIT_NOT { code.not_reg(a, 64) }
+    else if op == CBPIR_OP_NOT { code.cmp_ri(a, 0, bits); code.setcc_zx64(X64Cond.E, a) }
+    else { return Err(DirectError.Fallback("unsupported unary op")) }
+    let dlay = cur.type_layout_for_abi(ins.type_id, abi)?
+    let sz = if dlay.size <= 0 { 8 } else { dlay.size }
+    let off = frame.alloc_slot(8, 8)
+    x64_store_gp_slot(code, a, off, sz)
+    return Ok(X64Val { loc: X64ValLoc.StackSlot(off, sz, dlay.is_signed, false), type_id: ins.type_id })
+}
+
+pub fn x64_emit_intop(cur: CbpirCursor, unit: ObjUnit, code: X64CodeBuf,
+                      frame: X64FramePlan, abi: DirectAbi, ins: CbpirInst,
+                      lhs: X64Val, rhs: X64Val) -> Result[X64Val, DirectError] {
+    let kind = ins.op2
+    let lay = cur.type_layout_for_abi(lhs.type_id, abi)?
+    let bits = if lay.size <= 1 { 8 } else if lay.size <= 2 { 16 } else if lay.size <= 4 { 32 } else { 64 }
+    if kind == CBPIR_INTOP_WRAPPING_ADD || kind == CBPIR_INTOP_WRAPPING_SUB || kind == CBPIR_INTOP_WRAPPING_MUL {
+        let mut fake = ins
+        fake.opcode = if kind == CBPIR_INTOP_WRAPPING_ADD { CBPIR_OP_ADD }
+            else if kind == CBPIR_INTOP_WRAPPING_SUB { CBPIR_OP_SUB }
+            else { CBPIR_OP_MUL }
+        return x64_emit_binary(cur, unit, code, frame, abi, fake, lhs, rhs)
+    }
+    if lay.size > 8 {
+        return Err(DirectError.Fallback("i128 intop " + fmt_i64(u32_to_i64(kind))))
+    }
+    let a = reg_rax()
+    let b = reg_r10()
+    x64_val_load_gp(code, unit, abi, lhs, a)
+    if kind == CBPIR_INTOP_CTZ {
+        code.sign_or_zero_extend(a, bits, false)
+        code.mov_ri64(b, builtin.bitcast[u64](bits))
+        code.bsf_r64(a, a)
+        code.cmovcc64(X64Cond.E, a, b)
+    } else if kind == CBPIR_INTOP_ROTL || kind == CBPIR_INTOP_ROTR {
+        x64_val_load_gp(code, unit, abi, rhs, reg_rcx())
+        code.rot_cl(kind == CBPIR_INTOP_ROTL, a, if bits < 32 { 32 } else { bits })
+    } else if kind == CBPIR_INTOP_SATURATING_ADD || kind == CBPIR_INTOP_SATURATING_SUB {
+        let unsigned = !lay.is_signed
+        x64_val_load_gp(code, unit, abi, rhs, b)
+        let is_add = kind == CBPIR_INTOP_SATURATING_ADD
+        code.alu_rr(if is_add { ALU_ADD } else { ALU_SUB }, a, b, bits)
+        if unsigned {
+            code.mov_ri64(reg_rcx(), if is_add { 0xFFFFFFFFFFFFFFFF } else { 0 })
+            code.cmovcc64(X64Cond.B, a, reg_rcx())
+        } else {
+            let max_v: u64 = if bits == 8 { 0x7F } else if bits == 16 { 0x7FFF } else if bits == 32 { 0x7FFFFFFF } else { 0x7FFFFFFFFFFFFFFF }
+            let min_v: u64 = if bits == 8 { 0x80 } else if bits == 16 { 0x8000 } else if bits == 32 { 0x80000000 } else { 0x8000000000000000 }
+            let ok_lbl = code.new_label()
+            code.jcc_label(X64Cond.No, ok_lbl)
+            code.mov_ri64(a, if is_add { max_v } else { min_v })
+            code.bind_label(ok_lbl)
+        }
+    } else if kind == CBPIR_INTOP_CHECKED_ADD || kind == CBPIR_INTOP_CHECKED_SUB || kind == CBPIR_INTOP_CHECKED_MUL {
+        let unsigned = !lay.is_signed
+        x64_val_load_gp(code, unit, abi, rhs, b)
+        if kind == CBPIR_INTOP_CHECKED_ADD { code.alu_rr(ALU_ADD, a, b, bits) }
+        else if kind == CBPIR_INTOP_CHECKED_SUB { code.alu_rr(ALU_SUB, a, b, bits) }
+        else { code.alu_rr(ALU_IMUL, a, b, if bits < 16 { 32 } else { bits }) }
+        let ok_lbl = code.new_label()
+        let ovf_cc = if unsigned && kind != CBPIR_INTOP_CHECKED_MUL { X64Cond.Ae } else { X64Cond.No }
+        code.jcc_label(ovf_cc, ok_lbl)
+        code.ud2()
+        code.bind_label(ok_lbl)
+    } else {
+        return Err(DirectError.Fallback("unsupported intop " + fmt_i64(u32_to_i64(kind))))
+    }
+    let off = frame.alloc_slot(8, 8)
+    x64_store_gp_slot(code, a, off, lay.size)
+    return Ok(X64Val { loc: X64ValLoc.StackSlot(off, lay.size, lay.is_signed, false), type_id: ins.type_id })
+}
+
+// ---------------------------------------------------------------------------
+// Casts (incl. checked `char` Unicode scalar validation & SSE2 conversions)
+// ---------------------------------------------------------------------------
+pub fn x64_emit_cast(cur: CbpirCursor, unit: ObjUnit, code: X64CodeBuf,
+                     frame: X64FramePlan, abi: DirectAbi, val: X64Val,
+                     dst_tid: u32, is_bitcast: bool) -> Result[X64Val, DirectError] {
+    let src_row = cur.type_row(val.type_id)?
+    let dst_row = cur.type_row(dst_tid)?
+    let slay = cur.type_layout_for_abi(val.type_id, abi)?
+    let dlay = cur.type_layout_for_abi(dst_tid, abi)?
+    if dlay.is_void { return Ok(x64_void_val()) }
+
+    if is_bitcast {
+        if slay.size == dlay.size && slay.is_float != dlay.is_float && slay.size <= 8 {
+            let off = frame.alloc_slot(8, 8)
+            if dlay.is_float {
+                x64_val_load_gp(code, unit, abi, val, reg_rax())
+                x64_store_gp_slot(code, reg_rax(), off, slay.size)
+            } else {
+                x64_val_load_xmm(code, val, xmm_0(), slay.size >= 8)
+                x64_store_xmm_slot(code, xmm_0(), off, slay.size >= 8)
+            }
+            return Ok(X64Val { loc: X64ValLoc.StackSlot(off, dlay.size, dlay.is_signed, dlay.is_float), type_id: dst_tid })
+        }
+        let off = frame.alloc_slot(if dlay.size < 8 { 8 } else { dlay.size }, dlay.align)
+        x64_materialize_to_slot(code, unit, abi, frame, val, off, dlay.size, dlay.is_float)
+        return Ok(X64Val { loc: X64ValLoc.StackSlot(off, dlay.size, dlay.is_signed, dlay.is_float), type_id: dst_tid })
+    }
+
+    // Float <-> Float / Float <-> Int conversions.
+    if slay.is_float || dlay.is_float {
+        let u = xmm_0()
+        if slay.is_float && dlay.is_float {
+            x64_val_load_xmm(code, val, u, slay.size >= 8)
+            if slay.size < dlay.size { code.cvtss2sd(u, u) }
+            else if slay.size > dlay.size { code.cvtsd2ss(u, u) }
+            let off = frame.alloc_slot(dlay.size, dlay.size)
+            x64_store_xmm_slot(code, u, off, dlay.size >= 8)
+            return Ok(X64Val { loc: X64ValLoc.StackSlot(off, dlay.size, true, true), type_id: dst_tid })
+        }
+        if slay.is_float {
+            if dlay.size > 8 || (!dlay.is_signed && dlay.size == 8) {
+                return Err(DirectError.Fallback("float to unsigned u64 or i128 cast"))
+            }
+            x64_val_load_xmm(code, val, u, slay.size >= 8)
+            if slay.size >= 8 { code.cvttsd2si(reg_rax(), u) }
+            else { code.cvttss2si(reg_rax(), u) }
+            let off = frame.alloc_slot(8, 8)
+            x64_store_gp_slot(code, reg_rax(), off, dlay.size)
+            return Ok(X64Val { loc: X64ValLoc.StackSlot(off, dlay.size, dlay.is_signed, false), type_id: dst_tid })
+        }
+        // Int -> Float
+        if slay.size > 8 { return Err(DirectError.Fallback("i128 to float cast")) }
+        x64_val_load_gp(code, unit, abi, val, reg_rax())
+        if !slay.is_signed && slay.size == 8 {
+            // Exact IEEE-754 u64 -> f64/f32 via round-to-odd halving when MSB is set.
+            let neg_lbl = code.new_label()
+            let done_lbl = code.new_label()
+            code.alu_ri64(ALU_CMP, reg_rax(), 0)
+            code.jcc_label(X64Cond.S, neg_lbl)
+            if dlay.size >= 8 { code.cvtsi2sd(u, reg_rax()) } else { code.cvtsi2ss(u, reg_rax()) }
+            code.jmp_label(done_lbl)
+            code.bind_label(neg_lbl)
+            code.mov_rr64(reg_rcx(), reg_rax())
+            code.shift_imm(SHIFT_SHR, reg_rax(), 1, 64)
+            code.alu_ri64(ALU_AND, reg_rcx(), 1)
+            code.alu_rr(ALU_OR, reg_rax(), reg_rcx(), 64)
+            if dlay.size >= 8 { code.cvtsi2sd(u, reg_rax()); code.addsd(u, u) }
+            else { code.cvtsi2ss(u, reg_rax()); code.addss(u, u) }
+            code.bind_label(done_lbl)
+        } else {
+            code.sign_or_zero_extend(reg_rax(), slay.size * 8, slay.is_signed)
+            if dlay.size >= 8 { code.cvtsi2sd(u, reg_rax()) } else { code.cvtsi2ss(u, reg_rax()) }
+        }
+        let off = frame.alloc_slot(dlay.size, dlay.size)
+        x64_store_xmm_slot(code, u, off, dlay.size >= 8)
+        return Ok(X64Val { loc: X64ValLoc.StackSlot(off, dlay.size, true, true), type_id: dst_tid })
+    }
+
+    // Integer <-> i128
+    if dlay.size == 16 && slay.size <= 8 {
+        let a = reg_rax()
+        let hi = reg_rdx()
+        x64_val_load_gp(code, unit, abi, val, a)
+        code.sign_or_zero_extend(a, slay.size * 8, slay.is_signed)
+        if slay.is_signed {
+            code.mov_rr64(hi, a)
+            code.shift_imm(SHIFT_SAR, hi, 63, 64)
+        } else {
+            code.mov_ri64(hi, 0)
+        }
+        let off = frame.alloc_slot(16, 16)
+        x64_store_i128_slot(code, a, hi, off)
+        return Ok(X64Val { loc: X64ValLoc.StackSlot(off, 16, dlay.is_signed, false), type_id: dst_tid })
+    }
+    if slay.size == 16 && dlay.size <= 8 {
+        x64_load_i128(code, val, reg_rax(), reg_rdx())
+        let off = frame.alloc_slot(8, 8)
+        x64_store_gp_slot(code, reg_rax(), off, dlay.size)
+        return Ok(X64Val { loc: X64ValLoc.StackSlot(off, dlay.size, dlay.is_signed, false), type_id: dst_tid })
+    }
+    if slay.size == 16 && dlay.size == 16 {
+        let off = frame.alloc_slot(16, 16)
+        x64_load_i128(code, val, reg_rax(), reg_rdx())
+        x64_store_i128_slot(code, reg_rax(), reg_rdx(), off)
+        return Ok(X64Val { loc: X64ValLoc.StackSlot(off, 16, dlay.is_signed, false), type_id: dst_tid })
+    }
+
+    let a = reg_rax()
+    x64_val_load_gp(code, unit, abi, val, a)
+    if dst_row.kind == CBPIR_TY_CHAR && src_row.kind != CBPIR_TY_CHAR {
+        // Checked Unicode scalar value: reject > 0x10FFFF or UTF-16 surrogates [0xD800..0xDFFF].
+        let ok_hi = code.new_label()
+        let ok_sur = code.new_label()
+        code.sign_or_zero_extend(a, slay.size * 8, slay.is_signed)
+        code.cmp_ri(a, 0x10FFFF, 64)
+        code.jcc_label(X64Cond.Be, ok_hi)
+        code.ud2()
+        code.bind_label(ok_hi)
+        code.mov_rr64(reg_rcx(), a)
+        code.sub_ri64(reg_rcx(), 0xD800)
+        code.cmp_ri(reg_rcx(), 0x7FF, 64)
+        code.jcc_label(X64Cond.A, ok_sur)
+        code.ud2()
+        code.bind_label(ok_sur)
+    } else if dst_row.kind == CBPIR_TY_BOOL {
+        code.cmp_ri(a, 0, slay.size * 8)
+        code.setcc_zx64(X64Cond.Ne, a)
+    } else {
+        code.sign_or_zero_extend(a, slay.size * 8, slay.is_signed)
+    }
+    let off = frame.alloc_slot(8, 8)
+    x64_store_gp_slot(code, a, off, dlay.size)
+    return Ok(X64Val { loc: X64ValLoc.StackSlot(off, dlay.size, dlay.is_signed, false), type_id: dst_tid })
+}
+
+// ---------------------------------------------------------------------------
+// Aggregates (`FIELD` / `EXTRACT` / `INSERT`)
+// ---------------------------------------------------------------------------
+pub fn x64_emit_extract(cur: CbpirCursor, unit: ObjUnit, code: X64CodeBuf,
+                        frame: X64FramePlan, abi: DirectAbi, agg: X64Val,
+                        idx: u32, dst_tid: u32) -> Result[X64Val, DirectError] {
+    let t = cur.type_row(agg.type_id)?
+    let dlay = cur.type_layout_for_abi(dst_tid, abi)?
+    if dlay.is_void { return Ok(x64_void_val()) }
+    let alay = cur.type_layout_for_abi(agg.type_id, abi)?
+    let base_off = match agg.loc {
+        X64ValLoc.StackSlot(o, _, _, _) => o,
+        _ => {
+            let o = frame.alloc_slot(alay.size, alay.align)
+            x64_materialize_to_slot(code, unit, abi, frame, agg, o, alay.size, false)
+            o
+        },
+    }
+    let mut field_off: i64 = 0
+    if t.kind == CBPIR_TY_STRUCT {
+        let fl = cur.struct_field_for_abi(agg.type_id, idx, CBPIR_NONE, abi)?
+        field_off = fl.offset
+    } else if t.kind == CBPIR_TY_OPT || t.kind == CBPIR_TY_RES {
+        field_off = if idx == 0 { 0 } else { cur.sum_offset_for_abi(agg.type_id, idx == 2, abi)? }
+    } else if t.kind == CBPIR_TY_ENUM {
+        field_off = if idx == 0 { 0 } else { enum_tag_size(t.tag_bits) }
+    } else if t.kind == CBPIR_TY_ERRUNION {
+        field_off = if idx == 0 { 0 } else { 4 }
+    } else if t.kind == CBPIR_TY_SLICE || t.kind == CBPIR_TY_SLICE_MUT {
+        field_off = if idx == 0 { 0 } else { 8 }
+    } else {
+        return Err(DirectError.Fallback("unsupported EXTRACT aggregate kind"))
+    }
+    return Ok(X64Val {
+        loc: X64ValLoc.StackSlot(base_off + field_off, dlay.size, dlay.is_signed, dlay.is_float),
+        type_id: dst_tid,
+    })
+}
+
+pub fn x64_emit_insert(cur: CbpirCursor, unit: ObjUnit, code: X64CodeBuf,
+                       frame: X64FramePlan, abi: DirectAbi, agg: X64Val,
+                       idx: u32, nv: X64Val) -> Result[X64Val, DirectError] {
+    let t = cur.type_row(agg.type_id)?
+    let alay = cur.type_layout_for_abi(agg.type_id, abi)?
+    let dst_off = frame.alloc_slot(alay.size, alay.align)
+    x64_materialize_to_slot(code, unit, abi, frame, agg, dst_off, alay.size, false)
+    if t.kind != CBPIR_TY_STRUCT {
+        return Err(DirectError.Fallback("unsupported INSERT aggregate kind"))
+    }
+    let fl = cur.struct_field_for_abi(agg.type_id, idx, CBPIR_NONE, abi)?
+    let flay = cur.type_layout_for_abi(fl.type_id, abi)?
+    if !flay.is_void {
+        x64_materialize_to_slot(code, unit, abi, frame, nv, dst_off + fl.offset, flay.size, flay.is_float)
+    }
+    return Ok(X64Val {
+        loc: X64ValLoc.StackSlot(dst_off, alay.size, false, false),
+        type_id: agg.type_id,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Atomics (`lock cmpxchg`, `lock xadd`, `xchg`, `mfence`, `pause`)
+// ---------------------------------------------------------------------------
+pub fn x64_emit_atomic(cur: CbpirCursor, unit: ObjUnit, code: X64CodeBuf,
+                       frame: X64FramePlan, abi: DirectAbi, ins: CbpirInst,
+                       addr: X64Val, val: X64Val, desired: X64Val,
+                       observed: X64Val) -> Result[X64Val, DirectError] {
+    let op = ins.opcode
+    if op == CBPIR_OP_ATOMIC_SPIN_HINT {
+        code.pause()
+        return Ok(x64_void_val())
+    }
+    let ord = cbpir_unpack_atomic_ord(ins.flags)
+    if op == CBPIR_OP_ATOMIC_FENCE {
+        if ord == CBPIR_ORD_ACQ_REL || ord == CBPIR_ORD_SEQ_CST || ord == 0 {
+            code.mfence()
+        }
+        return Ok(x64_void_val())
+    }
+    let target_tid = if op == CBPIR_OP_ATOMIC_LOAD { ins.type_id } else { val.type_id }
+    let lay = cur.type_layout_for_abi(target_tid, abi)?
+    let width = if lay.size <= 0 { 8 } else { lay.size }
+    if !lay.is_scalar || lay.is_float || width > 8 {
+        return Err(DirectError.Fallback("unsupported atomic scalar width"))
+    }
+
+    let base_r = reg_r10()
+    x64_val_load_gp(code, unit, abi, addr, base_r)
+
+    if op == CBPIR_OP_ATOMIC_LOAD {
+        code.load_mem(reg_rax(), base_r, 0, width, lay.is_signed)
+        let off = frame.alloc_slot(8, 8)
+        x64_store_gp_slot(code, reg_rax(), off, width)
+        return Ok(X64Val { loc: X64ValLoc.StackSlot(off, width, lay.is_signed, false), type_id: ins.type_id })
+    }
+    if op == CBPIR_OP_ATOMIC_STORE {
+        x64_val_load_gp(code, unit, abi, val, reg_rax())
+        if ord == CBPIR_ORD_SEQ_CST {
+            code.xchg_mem(base_r, 0, reg_rax(), width)
+        } else {
+            code.store_mem(reg_rax(), base_r, 0, width)
+        }
+        return Ok(x64_void_val())
+    }
+    if op == CBPIR_OP_ATOMIC_CMPXCHG {
+        // Fixed-register discipline: expected in RAX, desired in RCX, base in R10.
+        x64_val_load_gp(code, unit, abi, val, reg_rax())
+        x64_val_load_gp(code, unit, abi, desired, reg_rcx())
+        code.lock_cmpxchg(base_r, 0, reg_rcx(), width)
+        code.setcc_zx64(X64Cond.E, reg_rdx())
+        let ok_off = frame.alloc_slot(8, 8)
+        x64_store_gp_slot(code, reg_rdx(), ok_off, 1)
+        // Store observed value if observed pointer is non-null.
+        if !match observed.loc { X64ValLoc.Void => true, _ => false } {
+            x64_val_load_gp(code, unit, abi, observed, reg_r11())
+            let skip = code.new_label()
+            code.cmp_ri(reg_r11(), 0, 64)
+            code.jcc_label(X64Cond.E, skip)
+            code.store_mem(reg_rax(), reg_r11(), 0, width)
+            code.bind_label(skip)
+        }
+        return Ok(X64Val { loc: X64ValLoc.StackSlot(ok_off, 1, false, false), type_id: ins.type_id })
+    }
+
+    // CBPIR_OP_ATOMIC_RMW
+    let kind = ins.op2
+    x64_val_load_gp(code, unit, abi, val, reg_rax())
+    if kind == CBPIR_RMW_XCHG {
+        code.xchg_mem(base_r, 0, reg_rax(), width)
+    } else if kind == CBPIR_RMW_ADD {
+        code.lock_xadd(base_r, 0, reg_rax(), width)
+    } else if kind == CBPIR_RMW_SUB {
+        code.neg(reg_rax(), width * 8)
+        code.lock_xadd(base_r, 0, reg_rax(), width)
+    } else if kind == CBPIR_RMW_AND || kind == CBPIR_RMW_OR || kind == CBPIR_RMW_XOR ||
+              kind == CBPIR_RMW_MIN || kind == CBPIR_RMW_MAX {
+        // CAS retry loop: R11 holds rhs, RAX holds expected old value, RCX holds candidate new value.
+        let unsigned = (ins.flags & CBPIR_IF_UNSIGNED) != 0
+        code.mov_rr64(reg_r11(), reg_rax())
+        code.load_mem(reg_rax(), base_r, 0, width, false)
+        let retry = code.new_label()
+        code.bind_label(retry)
+        code.mov_rr64(reg_rcx(), reg_rax())
+        if kind == CBPIR_RMW_AND { code.alu_rr(ALU_AND, reg_rcx(), reg_r11(), 64) }
+        else if kind == CBPIR_RMW_OR { code.alu_rr(ALU_OR, reg_rcx(), reg_r11(), 64) }
+        else if kind == CBPIR_RMW_XOR { code.alu_rr(ALU_XOR, reg_rcx(), reg_r11(), 64) }
+        else {
+            code.alu_rr(ALU_CMP, reg_rax(), reg_r11(), width * 8)
+            let take_rhs = if kind == CBPIR_RMW_MIN {
+                if unsigned { X64Cond.A } else { X64Cond.G }
+            } else {
+                if unsigned { X64Cond.B } else { X64Cond.L }
+            }
+            code.cmovcc64(take_rhs, reg_rcx(), reg_r11())
+        }
+        code.lock_cmpxchg(base_r, 0, reg_rcx(), width)
+        code.jcc_label(X64Cond.Ne, retry)
+    } else {
+        return Err(DirectError.Fallback("unsupported atomic RMW kind"))
+    }
+    let off = frame.alloc_slot(8, 8)
+    x64_store_gp_slot(code, reg_rax(), off, width)
+    return Ok(X64Val { loc: X64ValLoc.StackSlot(off, width, lay.is_signed, false), type_id: ins.type_id })
+}
+
+pub fn x64_is_ptr_type(cur: CbpirCursor, tid: u32) -> bool {
+    if tid == CBPIR_NONE { return false }
+    let t = cur.type_row(tid) catch { return false }
+    return t.kind == CBPIR_TY_PTR || t.kind == CBPIR_TY_PTR_MUT || t.kind == CBPIR_TY_REF
+}
+
+pub fn x64_ptr_elem_type(cur: CbpirCursor, ptr_tid: u32, fallback_tid: u32) -> u32 {
+    if ptr_tid == CBPIR_NONE { return fallback_tid }
+    let t = cur.type_row(ptr_tid) catch { return fallback_tid }
+    if (t.kind == CBPIR_TY_PTR || t.kind == CBPIR_TY_PTR_MUT || t.kind == CBPIR_TY_REF) && t.first != CBPIR_NONE {
+        return t.first
+    }
+    return fallback_tid
+}
