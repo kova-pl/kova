@@ -1241,4 +1241,3 @@ def test_r2_version_shorthand_and_dotted_dep_record(tmp_path: Path):
     dot_text = (app_dot / "mod.kova").read_text(encoding="utf-8")
     assert rev1 in dot_text
     assert "path:" not in dot_text
-
