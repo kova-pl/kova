@@ -1,3 +1,4 @@
+# verify_cmd: cmake -S . -B /tmp/bld-053-rt-s0 -G Ninja -DCMAKE_BUILD_TYPE=Release -DKOVA_RT053_TESTS=ON -DKOVA_RT053_TEST_HOOKS=ON && cmake --build /tmp/bld-053-rt-s0 -j 2 --target rt053_all kova_rt_core_mem_tests kova_rt_sched_pressure_tests test_vtn_tpc_sync g11_1b_stackless && ctest --test-dir /tmp/bld-053-rt-s0 -R '^(rt053_.*|kova_rt_core_mem_tests|kova_rt_sched_pressure_tests|test_vtn_tpc_sync|g11_1b_stackless)$' --output-on-failure --no-tests=error
 cmake_minimum_required(VERSION 3.20)
 project(kova VERSION 0.5.0 LANGUAGES NONE)
 
