@@ -7,7 +7,7 @@ import std.bytes.{Bytes}
 import std.compress.bounded_stream.deflate_stream.{BoundedError, BoundedLimits,
     DeflateReader, DeflateWriter,
 }
-import std.encoding.{ByteString, hex_encode_bytes}
+import std.encoding.{ByteString, hex_decode, hex_encode_bytes}
 import std.mem.{ByteSize, ArenaMgr}
 
 fn bytes_hex(input: []u8) -> String {
@@ -265,4 +265,35 @@ fn deflate_one_byte_reads_leave_the_active_arena_unchanged() -> void {
     }
     assert_eq(arena.used(), before)
     assert_eq(bytes_hex(expanded.as_slice()), hex_encode_bytes(source))
+}
+
+fn finish_hex_status(encoded_hex: String) -> i64 {
+    let raw = hex_decode(encoded_hex) catch { return -1 }
+    let wire = raw.to_bytes() catch { return -2 }
+    defer wire.drop()
+    let limits = BoundedLimits.new()
+    let initial_reader = DeflateReader.create(limits) catch { return -3 }
+    let mut reader = feed_deflate_chunks(move initial_reader, wire.as_slice(), 3) catch {
+        return -4
+    }
+    let code = match reader.finish_input() {
+        Ok(_) => 0,
+        Err(BoundedError.MalformedDeflate) => 1,
+        Err(BoundedError.Truncated) => 2,
+        Err(_) => 99,
+    }
+    reader.close()
+    return code
+}
+
+@test("single-symbol dynamic Huffman invalid codewords return MalformedDeflate instead of Truncated")
+fn deflate_stream_single_symbol_invalid_code_is_malformed() -> void {
+    // Valid single-symbol EOB and distance vectors finish cleanly.
+    assert_eq(finish_hex_status("05c0810800000000207feb03"), 0)
+    assert_eq(finish_hex_status("0dc081000000008020b6fda5ae18"), 0)
+    // Invalid 1-bit codewords with < 15 trailing bits must report MalformedDeflate (1), not Truncated (2).
+    assert_eq(finish_hex_status("05c0810800000000207feb0b"), 1)
+    assert_eq(finish_hex_status("0dc081000000008020b6fda5ae1c"), 1)
+    // Genuinely truncated stream still reports Truncated (2).
+    assert_eq(finish_hex_status("05c0810800000000207feb"), 2)
 }
