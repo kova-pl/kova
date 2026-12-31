@@ -803,8 +803,31 @@ pub struct SmtDecl {
 struct SmtProduct {
     lhs: String,
     rhs: String,
-    bits: i64,
-    signed: bool,
+    safe: String,
+}
+
+struct Division {
+    num: String,
+    quotient: String,
+}
+
+struct ArithmeticLemmaIndex {
+    products: DomainMap[String, DomainVec[SmtProduct]],
+    divisions: DomainMap[String, DomainVec[Division]],
+    seen: DomainMap[String, bool],
+    emitted_pairs: DomainMap[String, bool],
+}
+
+fn factor_key(bits: i64, signed: bool, factor: String) -> String {
+    let sign = if signed { "s" } else { "u" }
+    return sign + fmt_i64(bits) + frame(factor)
+}
+
+fn bucket[T](index: DomainMap[String, DomainVec[T]], key: String) -> DomainVec[T] {
+    if let Some(items) = index.get(key) { return items }
+    let items = DomainVec[T].new()
+    let _ = index.insert(key, items)
+    return items
 }
 
 struct SmtFunDecl {
@@ -821,8 +844,7 @@ pub struct SmtScript {
     decl_index: DomainMap[String, i64],
     fun_decl_index: DomainMap[String, i64],
     pub declaration_error: DomainVec[String],
-    products: DomainVec[SmtProduct],
-    max_quotients: DomainVec[String],
+    lemmas: ArithmeticLemmaIndex,
     pub uses_arrays: bool,
     pub uses_ext_arrays: bool,
     pub rlimit: i64,
@@ -843,8 +865,12 @@ impl SmtScript {
             decl_index: DomainMap[String, i64].new(),
             fun_decl_index: DomainMap[String, i64].new(),
             declaration_error: DomainVec[String].new(),
-            products: DomainVec[SmtProduct].with_capacity(4),
-            max_quotients: DomainVec[String].with_capacity(2),
+            lemmas: ArithmeticLemmaIndex {
+                products: DomainMap[String, DomainVec[SmtProduct]].new(),
+                divisions: DomainMap[String, DomainVec[Division]].new(),
+                seen: DomainMap[String, bool].new(),
+                emitted_pairs: DomainMap[String, bool].new(),
+            },
             uses_arrays: false,
             uses_ext_arrays: false,
             rlimit: 0,
@@ -864,8 +890,12 @@ impl SmtScript {
         self.decl_index.drop()
         self.fun_decl_index.drop()
         self.declaration_error.drop()
-        self.products.drop()
-        self.max_quotients.drop()
+        for i in 0..self.lemmas.products.len() { self.lemmas.products.iter_get(i).value.drop() }
+        for i in 0..self.lemmas.divisions.len() { self.lemmas.divisions.iter_get(i).value.drop() }
+        self.lemmas.products.drop()
+        self.lemmas.divisions.drop()
+        self.lemmas.seen.drop()
+        self.lemmas.emitted_pairs.drop()
         self.decls.drop()
         self.fun_decls.drop()
         self.comments.drop()
@@ -895,46 +925,63 @@ impl SmtScript {
     // Instantiate only ground BV identities, never facts about which path
     // was taken. Matching earlier terms merely limits the cost of the hints.
     pub fn note_product(self, lhs: String, rhs: String, bits: i64, signed: bool, safe: String) -> void {
-        self.products.push(SmtProduct { lhs: lhs, rhs: rhs, bits: bits, signed: signed })
-        if self.max_quotients.len() == 0 { return }
-        // For a >= 0 and b > 0, a <= floor(MAX / b) implies a*b fits.
-        // Keep the original double-width overflow VC even with this lemma.
-        let max_val = if signed { smt_signed_max(bits) } else { smt_unsigned_max(bits) }
-        let div_op = if signed { "bvsdiv" } else { "bvudiv" }
-        let le = if signed { "bvsle" } else { "bvule" }
-        let gt = if signed { "bvsgt" } else { "bvugt" }
-        let zero = smt_zero(bits)
-        for j in 0..2 {
-            let a = if j == 0 { lhs } else { rhs }
-            let b = if j == 0 { rhs } else { lhs }
-            let limit = "(" + div_op + " " + max_val + " " + b + ")"
-            for k in 0..self.max_quotients.len() {
-                if self.max_quotients.index_get(k) != limit { continue }
-                let positive = "(" + gt + " " + b + " " + zero + ")"
-                let nonneg = if signed { "(bvsge " + a + " " + zero + ")" } else { "true" }
-                let bound = "(" + le + " " + a + " " + limit + ")"
-                self.add_assert(smt_implies(smt_and(positive, smt_and(nonneg, bound)), safe))
-                break
+        if self.lemma_budget_exhausted() { return }
+        let product = SmtProduct { lhs: lhs, rhs: rhs, safe: safe }
+        let identity = "p" + factor_key(bits, signed, lhs) + frame(rhs)
+        if self.lemmas.seen.contains(identity) { return }
+        let _ = self.lemmas.seen.insert(identity, true)
+        for orientation in 0..2 {
+            if orientation == 1 && lhs == rhs { break }
+            let den = if orientation == 0 { rhs } else { lhs }
+            let key = factor_key(bits, signed, den)
+            bucket[SmtProduct](self.lemmas.products, key).push(product)
+            if let Some(divisions) = self.lemmas.divisions.get(key) {
+                for division in divisions {
+                    self.emit_pair(product, division, den, bits, signed)
+                    if self.lemma_budget_exhausted() { return }
+                }
             }
         }
     }
 
     pub fn note_division(self, num: String, den: String, bits: i64, signed: bool, quotient: String) -> void {
-        let max_val = if signed { smt_signed_max(bits) } else { smt_unsigned_max(bits) }
-        if num == max_val { self.max_quotients.push(quotient) }
-        for k in 0..self.products.len() {
-            let p = self.products.index_get(k)
-            if p.bits != bits || p.signed != signed || (den != p.rhs && den != p.lhs) { continue }
-            let factor = if den == p.rhs { p.lhs } else { p.rhs }
-            // A positive divisor and an exact product give a representable,
-            // integral quotient, so truncation toward zero changes nothing.
-            let gt = if signed { "bvsgt" } else { "bvugt" }
-            let positive = "(" + gt + " " + den + " " + smt_zero(bits) + ")"
-            let exact = smt_no_overflow_mul(p.lhs, p.rhs, bits, signed)
-            let matches = "(= " + num + " (bvmul " + p.lhs + " " + p.rhs + "))"
-            self.add_assert(smt_implies(smt_and(positive, smt_and(exact, matches)),
-                "(= " + quotient + " " + factor + ")"))
+        if self.lemma_budget_exhausted() { return }
+        let key = factor_key(bits, signed, den)
+        let identity = "d" + key + frame(num)
+        if self.lemmas.seen.contains(identity) { return }
+        let _ = self.lemmas.seen.insert(identity, true)
+        let division = Division { num: num, quotient: quotient }
+        bucket[Division](self.lemmas.divisions, key).push(division)
+        if let Some(products) = self.lemmas.products.get(key) {
+            for product in products {
+                self.emit_pair(product, division, den, bits, signed)
+                if self.lemma_budget_exhausted() { return }
+            }
         }
+    }
+
+    pub fn lemma_budget_exhausted(self) -> bool {
+        return self.lemmas.emitted_pairs.len() >= 4096
+    }
+
+    fn emit_pair(self, p: SmtProduct, d: Division, den: String, bits: i64, signed: bool) -> void {
+        let key = factor_key(bits, signed, den) + frame(p.lhs) + frame(p.rhs) + frame(d.num)
+        if self.lemmas.emitted_pairs.contains(key) { return }
+        let _ = self.lemmas.emitted_pairs.insert(key, true)
+        let factor = if den == p.rhs { p.lhs } else { p.rhs }
+        let gt = if signed { "bvsgt" } else { "bvugt" }
+        let positive = "(" + gt + " " + den + " " + smt_zero(bits) + ")"
+        let max_val = if signed { smt_signed_max(bits) } else { smt_unsigned_max(bits) }
+        if d.num == max_val {
+            let le = if signed { "bvsle" } else { "bvule" }
+            let nonneg = if signed { "(bvsge " + factor + " " + smt_zero(bits) + ")" } else { "true" }
+            let bound = "(" + le + " " + factor + " " + d.quotient + ")"
+            self.add_assert(smt_implies(smt_and(positive, smt_and(nonneg, bound)), p.safe))
+        }
+        let exact = smt_no_overflow_mul(p.lhs, p.rhs, bits, signed)
+        let matches = "(= " + d.num + " (bvmul " + p.lhs + " " + p.rhs + "))"
+        self.add_assert(smt_implies(smt_and(positive, smt_and(exact, matches)),
+            "(= " + d.quotient + " " + factor + ")"))
     }
 
     pub fn add_comment(self, line: String) -> void {
@@ -992,6 +1039,7 @@ impl SmtScript {
             out = out + "; " + self.comments.index_get(i) + "\n"
             i += 1
         }
+        if self.lemma_budget_exhausted() { out = out + "; lemma_budget_exhausted\n" }
         return out + self.render_commands(goal_expr, assert_limit, true)
     }
 
