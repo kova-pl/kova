@@ -14,7 +14,9 @@ import kova_hir_model
 import kova_hir_mono
 import kova_hir_borrow
 import kova_query_model
-import stage1.pir.pco_plan.{PcoContext, PcoEvidence}
+import stage1.pir.pco_plan.{PcoContext, PcoEvidence, pco_plan_digest, pco_target_config}
+import stage1.verify.proof_api.{key_field}
+import std.collections.{Vec}
 import stage1.verify.proof_admission.{admit_operations, prepare_snapshot, operation_revoked, AdmittedOperation, CompilerProofEnvironment, ProofSnapshot}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
@@ -2354,7 +2356,8 @@ pub struct QueryPcoPlan {
 
 fn proof_source(db: QueryDb, pid: u32) -> String {
     let rec = db.pkgs.index_get(qdb_i64(pid))
-    let mut key = query_hash_blake3_hex(rec.pkg_name)
+    let imports = query_dependency_imports_digest(rec.dependency_imports)
+    let mut key = query_hash_blake3_hex(key_field(rec.pkg_name) + query_u64_hex(imports))
     for id in rec.file_ids {
         let file = db.files.index_get(qdb_i64(id))
         key = query_hash_blake3_hex(key + query_hash_blake3_hex(file.path) + file.blake3_hex +
@@ -2400,7 +2403,6 @@ impl QueryDb {
     // An edit followed by a revert may make a snapshot current again. A
     // baseline artifact built in between has no proof edges to invalidate.
     fn artifact_proofs_current(self, pid: u32, deps: DomainVec[QueryDep]) -> bool {
-        if !self.proof_queries.contains(pid) { return true }
         let plan = self.query_pco_plan(pid)
         let mut facts = false
         let mut lowering = false
@@ -2408,8 +2410,13 @@ impl QueryDb {
             if dep.key.kind != QK_PROOF_FACTS && dep.key.kind != QK_PCO_PLAN { continue }
             let p = plan ?? { return false }
             if dep.key.id != pid { return false }
-            if dep.key.kind == QK_PROOF_FACTS { facts = dep.digest == p.facts_digest }
-            else { lowering = dep.digest == p.plan_digest }
+            if dep.key.kind == QK_PROOF_FACTS {
+                if facts || dep.digest != p.facts_digest { return false }
+                facts = true
+            } else {
+                if lowering || dep.digest != p.plan_digest { return false }
+                lowering = true
+            }
         }
         return facts == plan.is_some() && lowering == plan.is_some()
     }
@@ -2426,14 +2433,17 @@ impl QueryDb {
         }
         let config = query_u64_hex(cfg.cache_salt) + "/" + fmt_i64(qdb_i64(t.ptr_size)) + "/" +
             fmt_i64(qdb_i64(t.ptr_align)) + "/" + fmt_i64(qdb_i64(t.max_copy_bytes)) +
-            (if cfg.emit_contracts { "/checked/" } else { "/release/" }) + t.trusted_pure_ffi_csv
+            (if cfg.emit_contracts { "/checked/" } else { "/release/" }) +
+            (if cfg.has_allow_unsafe { "policy/" } else { "default/" }) +
+            (if cfg.allow_unsafe_ffi { "ffi/" } else { "-" }) +
+            (if cfg.allow_unsafe_mem { "mem/" } else { "-" }) + key_field(t.trusted_pure_ffi_csv)
         return PcoContext { source_digest: source, dependency_digest: closure, target: t.triple, config: config, pointer_bytes: t.ptr_size }
     }
 
     pub fn query_pco_plan(self, pid: u32) -> Option[QueryPcoPlan] {
         let plan = self.proof_queries.get(pid) ?? { return None }
         let ctx = self.query_proof_context(pid)
-        if plan.context.dependency_digest != ctx.dependency_digest ||
+        if plan.context.source_digest != ctx.source_digest || plan.context.dependency_digest != ctx.dependency_digest ||
             plan.context.config != ctx.config || plan.context.target != ctx.target { return None }
         for row in plan.rows { if operation_revoked(row) { return None } }
         return Some(plan)
@@ -2470,11 +2480,23 @@ impl QueryDb {
         if !prepare_snapshot(he.hir, rows, attrs) { return None }
         let keys = DomainVec[String].new()
         defer keys.drop()
-        for row in rows { keys.push(row.evidence.fact.site_key.format() + row.evidence.outcome.vc_key.format() + row.entry_digest) }
+        for row in rows {
+            keys.push(key_field(row.evidence.fact.site_key.format()) +
+                key_field(row.evidence.outcome.vc_key.format()) + key_field(row.entry_digest))
+        }
         keys.sort_by(proof_key_less)
-        let mut facts = query_hash_blake3_hex("facts/v1" + ctx.dependency_digest)
-        for key in keys { facts = query_hash_blake3_hex(facts + key) }
-        let receipt = query_hash_blake3_hex("pco/v1" + facts)
+        let target = pco_target_config(env.target)
+        let artifact = query_hash_blake3_hex(ctx.source_digest + ctx.dependency_digest + key_field(ctx.config))
+        let mut facts = query_hash_blake3_hex("facts/v2" + target + artifact + key_field(env.session.policy) +
+            key_field(env.request.compiler_digest) + key_field(env.request.solver_digest) +
+            key_field(env.request.solver_version))
+        let mut admitted = Vec[String].new()
+        for key in keys {
+            facts = query_hash_blake3_hex(facts + key)
+            admitted.push(key)
+        }
+        // Revocations are terminal per VC. Only generation zero can be live.
+        let receipt = pco_plan_digest(target, artifact, facts, 0, admitted)
         let _ = self.proof_queries.insert(pid, QueryPcoPlan {
             context: ctx, rows: rows.clone(), receipt: receipt,
             facts_digest: query_blake3_prefix(facts, facts), plan_digest: query_blake3_prefix(receipt, receipt) })

@@ -1,0 +1,124 @@
+// kova test tests/verify/fv053/s5/query_test.kova $(sed 's/^/--link-lib=/' "$KOVA_BACKEND_RSP")
+package fv053_query_test
+
+import stage1.driver_build.{build_prove_package}
+import stage1.kova_hir_pool.{hir_i64, hir_u32}
+import stage1.kova_query_graph.{QueryDb, QueryDbConfig, QK_PCO_PLAN, QK_PROOF_FACTS, DepKey}
+import stage1.pir.cbpir_emit.{pco_site}
+import stage1.pir.pco_plan.{PcoEvidence}
+import stage1.storage.vec.{DomainVec}
+import stage1.verify.proof_api
+import stage1.verify.z3_runner.{z3_resolve_solver}
+import std.collections.{Vec}
+
+fn register(db: QueryDb, name: String, source: String, deps: DomainVec[u32]) -> u32 {
+    let files = DomainVec[u32].new()
+    defer files.drop()
+    files.push(db.register_file(name + ".kova", source, 0, -1))
+    return db.register_package(name, files, deps)
+}
+
+@test("edit and revert revalidate both proof edges even across a baseline artifact")
+fn edit_revert() {
+    let solver = z3_resolve_solver("") ?? { assert(false); return }
+    let db = QueryDb.new()
+    defer db.destroy()
+    let deps = DomainVec[u32].new()
+    defer deps.drop()
+    let dependency = "package leaf\npub fn f() -> i64 { return 1 }"
+    let leaf = register(db, "leaf", dependency, deps)
+    deps.push(leaf)
+    let source = "package sample\npub fn safe(x: i64) -> i64 { return x - x }"
+    let pid = register(db, "sample", source, deps)
+    let facts = DepKey { kind: QK_PROOF_FACTS, id: pid }
+    let plan = DepKey { kind: QK_PCO_PLAN, id: pid }
+    let baseline = db.query_pkg_artifact(pid) catch err { assert_msg(false, err); return }
+    let count = build_prove_package(db, pid, solver) catch err { assert_msg(false, err); return }
+    assert_eq(count, 1)
+    let optimized = db.query_pkg_artifact(pid) catch err { assert_msg(false, err); return }
+    assert(optimized != baseline)
+    let digest = db.current_dep_digest(plan) ?? { assert(false); return }
+    assert(db.current_dep_digest(facts).is_some())
+    assert(db.update_file_text(0, "package leaf\npub fn f() -> i64 { return 2 }", 1, -1))
+    assert(!db.current_dep_digest(facts).is_some())
+    assert(!db.current_dep_digest(plan).is_some())
+    let checked = db.query_pkg_artifact(pid) catch err { assert_msg(false, err); return }
+    assert_eq(checked, baseline)
+    assert(db.update_file_text(0, dependency, 2, -1))
+    assert(db.current_dep_digest(plan) == Some(digest))
+    let restored = db.query_pkg_artifact(pid) catch err { assert_msg(false, err); return }
+    assert_eq(restored, optimized)
+    assert(db.update_file_text(1, "package sample\npub fn safe(x: i64) -> i64 { return x + x }", 3, -1))
+    assert(!db.query_pco_plan(pid).is_some())
+    let edited = db.query_pkg_artifact(pid) catch err { assert_msg(false, err); return }
+    assert(edited != optimized)
+    assert(db.update_file_text(1, source, 4, -1))
+    let original = db.query_pkg_artifact(pid) catch err { assert_msg(false, err); return }
+    assert_eq(original, optimized)
+    db.clear_proof_facts(pid)
+    let cleared = db.query_pkg_artifact(pid) catch err { assert_msg(false, err); return }
+    assert_eq(cleared, baseline)
+}
+
+@test("a caller cannot publish a complete looking fact or preserve an older publication")
+fn caller_evidence() {
+    let db = QueryDb.new()
+    defer db.destroy()
+    let deps = DomainVec[u32].new()
+    defer deps.drop()
+    let pid = register(db, "sample", "package sample\npub fn f(x: i64) -> i64 { return x - x }", deps)
+    let baseline = db.query_pkg_artifact(pid) catch err { assert_msg(false, err); return }
+    let count = build_prove_package(db, pid, "") catch err { assert_msg(false, err); return }
+    assert_eq(count, 1)
+    let hir = db.pkg_hirs.index_get(hir_i64(pid)).hir
+    let fid = hir.bodies.index_get(0).fn_id
+    let ctx = db.query_proof_context(pid)
+    let rows = DomainVec[PcoEvidence].new()
+    defer rows.drop()
+    for i in 0..hir.exprs.len() {
+        let site = pco_site(hir, ctx, fid, hir_u32(i), false) ?? { continue }
+        let vc = VcDescriptorV1.new("fixture", site, site.operation_kind, "true",
+            Vec[String].new(), Vec[String].new(), "v1", "exact", 100)
+        let fact = VerifiedFactV1.from_vc(vc, true) ?? { assert(false); return }
+        let outcome = ProofOutcomeV1 { vc_key: vc.vc_key, verdict: Verdict.Proved, proof_kind: ProofKind.Exact,
+            coverage: Coverage.Complete, trust_mode: TrustMode.ModeA, solver_id: "fixture",
+            elapsed_ms: 1, witness_summary: "", dep_digest: ctx.dependency_digest }
+        rows.push(PcoEvidence { function_id: fid, hir_site_id: hir_u32(i), fact: fact,
+            outcome: outcome, premises_consistent: true })
+    }
+    assert_eq(rows.len(), 1)
+    assert(!db.publish_proof_facts(pid, rows))
+    assert(!db.query_pco_plan(pid).is_some())
+    let checked = db.query_pkg_artifact(pid) catch err { assert_msg(false, err); return }
+    assert_eq(checked, baseline)
+}
+
+fn digests(cfg: QueryDbConfig) -> (u64, u64) {
+    let db = QueryDb.with_config(cfg)
+    defer db.destroy()
+    let deps = DomainVec[u32].new()
+    defer deps.drop()
+    let pid = register(db, "sample", "package sample\npub fn safe(x: i64) -> i64 { return x - x }", deps)
+    let count = build_prove_package(db, pid, "") catch err { assert_msg(false, err); return (0, 0) }
+    assert_eq(count, 1)
+    let plan = db.query_pco_plan(pid) ?? { assert(false); return (0, 0) }
+    return (plan.facts_digest, plan.plan_digest)
+}
+
+@test("target and safety policy independently bind both artifact edges")
+fn configuration() {
+    let cfg = QueryDbConfig.default_config()
+    let (facts, plan) = digests(cfg)
+    let mut foreign = cfg
+    foreign.target.triple = "x86_64-unknown-freebsd"
+    let (other_facts, other_plan) = digests(foreign)
+    assert(facts != other_facts && plan != other_plan)
+    let mut policy = cfg
+    policy.has_allow_unsafe = true
+    policy.allow_unsafe_ffi = true
+    let (new_facts, new_plan) = digests(policy)
+    assert(facts != new_facts && plan != new_plan)
+    let (restored_facts, restored_plan) = digests(cfg)
+    assert_eq(facts, restored_facts)
+    assert_eq(plan, restored_plan)
+}
