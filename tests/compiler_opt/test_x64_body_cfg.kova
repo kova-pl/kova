@@ -443,7 +443,13 @@ fn test_x64_lower_ops_suite() -> Result[void, String] {
     let v128_b = X64Val { loc: X64ValLoc.StackSlot(s128_b, 16, true, false), type_id: t_i128 }
     let _ = x64_emit_binary(cur, unit, code, frame, DirectAbi.SysVAmd64, mk_inst(CBPIR_OP_ADD, 0, t_i128, 0, 0, 0), v128_a, v128_b) catch err { return Err(err.message()) }
     let _ = x64_emit_binary(cur, unit, code, frame, DirectAbi.SysVAmd64, mk_inst(CBPIR_OP_SUB, 0, t_i128, 0, 0, 0), v128_a, v128_b) catch err { return Err(err.message()) }
-    let _ = x64_emit_binary(cur, unit, code, frame, DirectAbi.SysVAmd64, mk_inst(CBPIR_OP_MUL, 0, t_i128, 0, 0, 0), v128_a, v128_b) catch err { return Err(err.message()) }
+    // Checked i128/u128 MUL fails closed with Fallback; wrapping MUL (NO_OVERFLOW) lowers cleanly.
+    let checked_i128_mul = x64_emit_binary(cur, unit, code, frame, DirectAbi.SysVAmd64, mk_inst(CBPIR_OP_MUL, 0, t_i128, 0, 0, 0), v128_a, v128_b)
+    assert_msg(match checked_i128_mul { Err(DirectError.Fallback(_)) => true, _ => false }, "checked i128 mul fails closed")
+    let vu128_a = X64Val { loc: X64ValLoc.StackSlot(s128_a, 16, false, false), type_id: t_i128 }
+    let checked_u128_mul = x64_emit_binary(cur, unit, code, frame, DirectAbi.SysVAmd64, mk_inst(CBPIR_OP_MUL, 0x1000, t_i128, 0, 0, 0), vu128_a, v128_b)
+    assert_msg(match checked_u128_mul { Err(DirectError.Fallback(_)) => true, _ => false }, "checked u128 mul fails closed")
+    let _ = x64_emit_binary(cur, unit, code, frame, DirectAbi.SysVAmd64, mk_inst(CBPIR_OP_MUL, CBPIR_FLAG_NO_OVERFLOW, t_i128, 0, 0, 0), v128_a, v128_b) catch err { return Err(err.message()) }
     let _ = x64_emit_binary(cur, unit, code, frame, DirectAbi.SysVAmd64, mk_inst(CBPIR_OP_LT, 0, t_bool, 0, 0, 0), v128_a, v128_b) catch err { return Err(err.message()) }
     let _ = x64_emit_binary(cur, unit, code, frame, DirectAbi.SysVAmd64, mk_inst(CBPIR_OP_BIT_AND, 0, t_i128, 0, 0, 0), v128_a, v128_b) catch err { return Err(err.message()) }
     let _ = x64_emit_binary(cur, unit, code, frame, DirectAbi.SysVAmd64, mk_inst(CBPIR_OP_SHL, 0, t_i128, 0, 0, 0), v128_a, v128_b) catch err { return Err(err.message()) }
@@ -924,6 +930,20 @@ fn test_r1_body_fixes() -> Result[void, String] {
         flags: 0, pod_index: p3, effect_mask: 0,
     })
 
+    // Function 4: returns zero-sized non-void struct -> MUST Fallback (R2 P1)
+    let s_f4 = add_sym(pool, "zst_struct_ret_fn")?
+    let t_zst = builtin.truncate[u32](builtin.bitcast[u64](pool.types.len()))
+    pool.types.push(CbpirType {
+        kind: CBPIR_TY_STRUCT, flags: 0, tag_bits: 0, align: 1, name_sym: s_f4,
+        pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE,
+        extra_start: 0, extra_len: 0,
+    })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_f4, link_sym: s_f4, export_sym: CBPIR_NONE, ret_type: t_zst,
+        params_start: 0, params_len: 0, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: 0, pod_index: p3, effect_mask: 0,
+    })
+
     let blob = pool.serialize(0, CBPIR_NONE, 0, false)?
     defer blob.drop()
     let cur = CbpirCursor.open_bytes(blob) catch err { return Err(err.message()) }
@@ -955,5 +975,9 @@ fn test_r1_body_fixes() -> Result[void, String] {
     // errdefer -> Fallback
     let r_ed = x64_lower_func_body(cur, u_sysv, DirectAbi.SysVAmd64, 3, "errdefer_fn", true, X64PlaceholderCallEmitter {})
     assert_msg(match r_ed { Err(DirectError.Fallback(_)) => true, _ => false }, "errdefer fails closed")
+
+    // zero-sized non-void struct return -> Fallback (R2 P1)
+    let r_zst = x64_lower_func_body(cur, u_sysv, DirectAbi.SysVAmd64, 4, "zst_struct_ret_fn", true, X64PlaceholderCallEmitter {})
+    assert_msg(match r_zst { Err(DirectError.Fallback(_)) => true, _ => false }, "zero-sized non-void struct return fails closed")
     return Ok(void)
 }
