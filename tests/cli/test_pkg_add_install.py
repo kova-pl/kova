@@ -838,15 +838,24 @@ def test_r2_tx_journal_recovery_and_frozen_guard(tmp_path: Path):
     assert res_bad_mrel.returncode != 0
     assert "unrecognized" in (res_bad_mrel.stdout + res_bad_mrel.stderr).lower()
 
-    # R4 #2: Crash between new lockfile publish and lock_after_id write recovers cleanly.
+    # R5 #1: Unknown inode with empty lock_after_id MUST be rejected (never delete another writer's file).
     lock_path.write_text(staged_lock, encoding="utf-8")
-    orphan_ino = lock_path.stat().st_ino
+    unknown_ino = lock_path.stat().st_ino
     tx_path.write_text(_make_journal(app, m_id2, "", phase="prepared"), encoding="utf-8")
+    res_unknown = _run_kova(app, "install")
+    assert res_unknown.returncode != 0
+    assert lock_path.is_file()
+    assert lock_path.stat().st_ino == unknown_ino
+    assert tx_path.is_file()
+
+    # R5 #1b: Pre-staged journal carrying the exact published inode recovers cleanly.
+    staged_id = _file_identity(lock_path)
+    tx_path.write_text(_make_journal(app, m_id2, staged_id, phase="lock_staged"), encoding="utf-8")
     res_mid = _run_kova(app, "install", "--json")
     assert res_mid.returncode == 0, res_mid.stdout + res_mid.stderr
     assert not tx_path.exists()
     assert json.loads(res_mid.stdout)["lockfile_changed"] is True
-    assert lock_path.stat().st_ino != orphan_ino
+    assert lock_path.stat().st_ino != unknown_ino
 
     # R4 #3: Crash after rollback replace before journal unlink clears journal cleanly.
     orig_lock_text = '{\n  "lock_version": 1,\n  "packages": [\n  ]\n}\n'
@@ -863,6 +872,31 @@ def test_r2_tx_journal_recovery_and_frozen_guard(tmp_path: Path):
     assert res_rb.returncode == 0, res_rb.stdout + res_rb.stderr
     assert not tx_path.exists()
     assert lock_path.read_text(encoding="utf-8") == orig_lock_text
+
+    # R5 #3: Manifest-only publication (lock unchanged: lock_after_id == lock_before_id) clears journal cleanly.
+    mod_path.write_text(staged_mod, encoding="utf-8")
+    assert _run_kova(app, "install").returncode == 0
+    resolved_lock_text = lock_path.read_text(encoding="utf-8")
+    l_same_id = _file_identity(lock_path)
+    l_same_ino = lock_path.stat().st_ino
+    staged_mod_comment = staged_mod + "// manifest-only edit\n"
+    mod_path.write_text(staged_mod_comment, encoding="utf-8")
+    tx_path.write_text(
+        _make_journal(
+            app, m_id2, l_same_id, phase="prepared",
+            lock_existed=True, l_before_id=l_same_id, orig_lock=resolved_lock_text,
+        )
+        .replace(f"staged_manifest: {_q(staged_mod)}", f"staged_manifest: {_q(staged_mod_comment)}")
+        .replace(f"staged_lock: {_q(staged_lock)}", f"staged_lock: {_q(resolved_lock_text)}"),
+        encoding="utf-8",
+    )
+    res_mo = _run_kova(app, "install", "--json")
+    assert res_mo.returncode == 0, res_mo.stdout + res_mo.stderr
+    assert not tx_path.exists()
+    assert json.loads(res_mo.stdout)["lockfile_changed"] is False
+    assert lock_path.read_text(encoding="utf-8") == resolved_lock_text
+    assert lock_path.stat().st_ino == l_same_ino
+    assert mod_path.read_text(encoding="utf-8") == staged_mod_comment
 
 
 def test_r3_existing_ws_lock_member_edit_and_nested_manifest_staged_hash(tmp_path: Path):

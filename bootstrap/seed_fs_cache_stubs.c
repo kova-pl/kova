@@ -283,6 +283,19 @@ int32_t keel_fs_os_remove_checked(int64_t fs, const char *path, uintptr_t snapsh
     (void)fs; (void)path; (void)snapshot; (void)expected;
     return PAL_FS_UNSUPPORTED;
 }
+int32_t keel_fs_os_remove_checked_report(int64_t fs, const char *path, uintptr_t snapshot,
+                                         const char *expected, char *quarantine_out, size_t quarantine_cap) {
+    (void)fs; (void)path; (void)snapshot; (void)expected;
+    if (quarantine_out && quarantine_cap > 0) quarantine_out[0] = 0;
+    return PAL_FS_UNSUPPORTED;
+}
+int32_t keel_fs_os_publish_staged(int64_t fs, const char *stage_path, const char *target_path,
+                                  uintptr_t stage_snap, uintptr_t target_snap,
+                                  const char *expected_before, const char *expected_after) {
+    (void)fs; (void)stage_path; (void)target_path; (void)stage_snap; (void)target_snap;
+    (void)expected_before; (void)expected_after;
+    return PAL_FS_UNSUPPORTED;
+}
 int32_t keel_fs_os_sync_parent_durable(int64_t fs, const char *path) {
     (void)fs; (void)path;
     return PAL_FS_UNSUPPORTED;

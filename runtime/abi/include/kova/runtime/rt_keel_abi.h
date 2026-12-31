@@ -237,6 +237,11 @@ int64_t keel_fs_os_snapshot_field(uintptr_t snapshot, int32_t field);
 int32_t keel_fs_os_kind_status(int64_t fs, const char* path);
 int32_t keel_fs_os_create_atomic(int64_t fs, const char* path, const char* content, uintptr_t* snapshot_out);
 int32_t keel_fs_os_remove_checked(int64_t fs, const char* path, uintptr_t snapshot, const char* expected);
+int32_t keel_fs_os_remove_checked_report(int64_t fs, const char* path, uintptr_t snapshot,
+                                         const char* expected, char* quarantine_out, size_t quarantine_cap);
+int32_t keel_fs_os_publish_staged(int64_t fs, const char* stage_path, const char* target_path,
+                                  uintptr_t stage_snap, uintptr_t target_snap,
+                                  const char* expected_before, const char* expected_after);
 int32_t keel_fs_os_sync_parent_durable(int64_t fs, const char* path);
 int32_t keel_fs_os_replace_checked(int64_t fs, const char* path, uintptr_t snapshot,
                                    const char* expected, const char* replacement);

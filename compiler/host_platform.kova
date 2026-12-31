@@ -671,12 +671,68 @@ extern "C" fn keel_fs_os_snapshot_field(address: usize, field: i32) -> i64
 extern "C" fn keel_fs_os_kind_status(fs: i64, path: String) -> i32
 extern "C" fn keel_fs_os_create_atomic(fs: i64, name: String, content: String, snapshot_out: usize) -> i32
 extern "C" fn keel_fs_os_remove_checked(fs: i64, name: String, address: usize, expected: String) -> i32
+extern "C" fn keel_fs_os_remove_checked_report(fs: i64, name: String, address: usize, expected: String,
+    quarantine_out: usize, quarantine_cap: usize) -> i32
+extern "C" fn keel_fs_os_publish_staged(fs: i64, stage_name: String, target_name: String,
+    stage_snap: usize, target_snap: usize, expected_before: String, expected_after: String) -> i32
 extern "C" fn keel_fs_os_replace_checked(fs: i64, name: String, address: usize, before: String, after: String) -> i32
 extern "C" fn keel_fs_os_exists(fs: i64, path: String) -> i64
 extern "C" fn keel_fs_os_cache_lock(fs: i64, path: String, exclusive: i64) -> i64
 extern "C" fn keel_fs_os_sync_parent_durable(fs: i64, path: String) -> i32
 extern "C" fn keel_rt_host_unlock_file(lock: i64)
 extern "C" fn keel_remove_file(path: String) -> i64
+extern "C" fn keel_buf_new() -> i64
+extern "C" fn keel_buf_push_byte(buf: i64, value: i64)
+extern "C" fn keel_buf_take_text_value(buf: i64) -> i64
+extern "C" fn keel_buf_free(buf: i64)
+
+pub struct DriverRemoveResult {
+    pub status: i32,
+    pub quarantine: String,
+}
+
+pub fn driver_tool_remove_checked_report(path: String, address: usize, expected: String) -> DriverRemoveResult {
+    let parent = host_path_dirname(path)
+    let fs = unsafe { keel_fs_os_open(parent) }
+    if fs == 0 { return DriverRemoveResult { status: 2, quarantine: "" } }
+    defer { unsafe { keel_fs_os_destroy(fs) } }
+    let qbuf = unsafe { calloc(1, 256) }
+    if qbuf == 0 { return DriverRemoveResult { status: 2, quarantine: "" } }
+    defer { unsafe { free(qbuf) } }
+    let status = unsafe {
+        keel_fs_os_remove_checked_report(fs, host_path_basename(path), address, expected,
+            builtin.lossy_to[usize](qbuf), 256)
+    }
+    let mut quarantine = ""
+    let first = unsafe { ptr_load[u8](builtin.lossy_to[usize](qbuf), 0) }
+    if first != 0 {
+        let out = unsafe { keel_buf_new() }
+        if out != 0 {
+            let mut i: i64 = 0
+            while i < 255 {
+                let b = unsafe { ptr_load[u8](builtin.lossy_to[usize](qbuf), i) }
+                if b == 0 { break }
+                unsafe { keel_buf_push_byte(out, builtin.to[i64](b)) }
+                i += 1
+            }
+            quarantine = host_path_join(parent, unsafe { ptr_load[String](builtin.lossy_to[usize](keel_buf_take_text_value(out)), 0) })
+            unsafe { keel_buf_free(out) }
+        }
+    }
+    return DriverRemoveResult { status: status, quarantine: quarantine }
+}
+
+pub fn driver_tool_publish_staged(stage_path: String, target_path: String,
+    stage_snap: usize, target_snap: usize, expected_before: String, expected_after: String) -> i32 {
+    let parent = host_path_dirname(target_path)
+    let fs = unsafe { keel_fs_os_open(parent) }
+    if fs == 0 { return 2 }
+    defer { unsafe { keel_fs_os_destroy(fs) } }
+    return unsafe {
+        keel_fs_os_publish_staged(fs, host_path_basename(stage_path), host_path_basename(target_path),
+            stage_snap, target_snap, expected_before, expected_after)
+    }
+}
 
 pub fn driver_tool_lock(path: String, exclusive: bool) -> i64 {
     let fs = unsafe { keel_fs_os_open(host_path_dirname(path)) }

@@ -6,9 +6,10 @@ import build_fetch
 import build_workspace_resolver.{workspace_source}
 import driver_cli.{DRIVER_FAILURE, DRIVER_SUCCESS, DRIVER_USAGE, driver_write}
 import host_platform.{driver_tool_create_checked, driver_tool_entry_status,
-    driver_tool_exists, driver_tool_lock, driver_tool_read, driver_tool_remove_checked,
-    driver_tool_replace, driver_tool_snapshot, driver_tool_snapshot_drop,
-    driver_tool_snapshot_identity, driver_tool_sync_parent, driver_tool_unlock}
+    driver_tool_exists, driver_tool_lock, driver_tool_publish_staged, driver_tool_read,
+    driver_tool_remove_checked_report, driver_tool_replace, driver_tool_snapshot,
+    driver_tool_snapshot_drop, driver_tool_snapshot_identity, driver_tool_sync_parent,
+    driver_tool_unlock}
 import host_project_build_deps
 import host_project_build_manifest
 import runtime_abi.{host_path_dirname, host_path_join, host_root_path, path_is_abs, path_relative}
@@ -1477,7 +1478,7 @@ fn pkg_tx_decode(source: String) -> Result[PkgTxJournal, String] {
     if tx.lock_rel != "kova.lock" {
         return Err("corrupt transaction journal: lock_rel must be `kova.lock`")
     }
-    if tx.phase != "prepared" && tx.phase != "lock_published" && tx.phase != "rolling_back" {
+    if tx.phase != "prepared" && tx.phase != "lock_staged" && tx.phase != "lock_published" && tx.phase != "rolling_back" {
         return Err("corrupt transaction journal: invalid phase `" + tx.phase + "`")
     }
     if tx.manifest_before_id == "" {
@@ -1493,6 +1494,29 @@ fn pkg_tx_update_journal(tx_path: String, tx_snap: usize, old_text: String, tx: 
         return Err("failed to update transaction journal `" + tx_path + "` (status " + f"{rc}" + ")")
     }
     return Ok(next_text)
+}
+
+fn pkg_tx_remove_diag(label: String, path: String, res_status: i32, quarantine: String) -> String {
+    let mut msg = label + " `" + path + "` (status " + f"{res_status}" + ")"
+    if quarantine != "" {
+        msg = msg + "; quarantined at `" + quarantine + "`"
+    }
+    return msg
+}
+
+fn pkg_staged_lock_path(lock_root: String) -> String {
+    return host_path_join(lock_root, ".kova-lock.staged")
+}
+
+fn pkg_cleanup_staged_lock(staged_path: String, expected_id: String, expected_text: String) {
+    if expected_id == "" { return }
+    let st = driver_tool_entry_status(staged_path)
+    if st <= 0 { return }
+    let snap = driver_tool_snapshot(staged_path) catch { return }
+    defer driver_tool_snapshot_drop(snap)
+    if driver_tool_snapshot_identity(snap) == expected_id {
+        let _rm = driver_tool_remove_checked_report(staged_path, snap, expected_text)
+    }
 }
 
 fn pkg_recover_pending_tx(lock_root: String, allow_write: bool) -> Result[void, String] {
@@ -1521,6 +1545,7 @@ fn pkg_recover_pending_tx(lock_root: String, allow_write: bool) -> Result[void, 
     }
     let manifest_path = host_path_join(lock_root, tx.manifest_rel)
     let lock_path = host_path_join(lock_root, tx.lock_rel)
+    let staged_lock_path = pkg_staged_lock_path(lock_root)
     let m_text = driver_tool_read(manifest_path) catch error {
         return Err("interrupted transaction in `" + tx_path + "`: cannot read manifest: " + error)
     }
@@ -1547,57 +1572,65 @@ fn pkg_recover_pending_tx(lock_root: String, allow_write: bool) -> Result[void, 
     } else if l_status < 0 {
         return Err("interrupted transaction in `" + tx_path + "`: cannot inspect lockfile (status " + f"{l_status}" + ")")
     }
-    let lock_matches_after = l_exists && l_text == tx.staged_lock && (
-        (tx.lock_after_id != "" && l_id == tx.lock_after_id) ||
-        (tx.lock_after_id == "" && (!tx.lock_existed || l_id != tx.lock_before_id))
-    )
+    // Require exact recorded identity for after-state (covers pre-staged, published, and manifest-only).
+    let lock_matches_after = if !tx.lock_existed && tx.staged_lock == "" && tx.lock_after_id == "" {
+        !l_exists
+    } else {
+        l_exists && l_text == tx.staged_lock && tx.lock_after_id != "" && l_id == tx.lock_after_id
+    }
     let lock_matches_before = (tx.lock_existed && l_exists && l_text == tx.original_lock &&
         (tx.lock_before_id == "" || l_id == tx.lock_before_id ||
             (tx.phase == "rolling_back" && ((tx.rollback_lock_id != "" && l_id == tx.rollback_lock_id) ||
-                (tx.rollback_lock_id == "" && l_id != tx.lock_after_id))))) ||
+                (tx.rollback_lock_id == "" && tx.lock_after_id != "" && l_id != tx.lock_after_id))))) ||
         (!tx.lock_existed && !l_exists)
     if m_text == tx.staged_manifest && lock_matches_after {
+        pkg_cleanup_staged_lock(staged_lock_path, tx.lock_after_id, tx.staged_lock)
         if driver_tool_sync_parent(manifest_path) != 0 || driver_tool_sync_parent(lock_path) != 0 {
             return Err("interrupted transaction in `" + tx_path + "`: directory sync failed while finalizing recovery; journal retained")
         }
-        let rm = driver_tool_remove_checked(tx_path, tx_snap, tx_text)
-        if rm != 0 {
-            return Err("failed to clear completed transaction journal `" + tx_path + "` (status " + f"{rm}" + ")")
+        let rm = driver_tool_remove_checked_report(tx_path, tx_snap, tx_text)
+        if rm.status != 0 {
+            return Err(pkg_tx_remove_diag("failed to clear completed transaction journal", tx_path, rm.status, rm.quarantine))
         }
         return Ok(void)
     }
     if m_text == tx.original_manifest && m_id == tx.manifest_before_id && lock_matches_before {
+        pkg_cleanup_staged_lock(staged_lock_path, tx.lock_after_id, tx.staged_lock)
         if driver_tool_sync_parent(manifest_path) != 0 || driver_tool_sync_parent(lock_path) != 0 {
             return Err("interrupted transaction in `" + tx_path + "`: directory sync failed while clearing journal; journal retained")
         }
-        let rm = driver_tool_remove_checked(tx_path, tx_snap, tx_text)
-        if rm != 0 {
-            return Err("failed to clear aborted transaction journal `" + tx_path + "` (status " + f"{rm}" + ")")
+        let rm = driver_tool_remove_checked_report(tx_path, tx_snap, tx_text)
+        if rm.status != 0 {
+            return Err(pkg_tx_remove_diag("failed to clear aborted transaction journal", tx_path, rm.status, rm.quarantine))
         }
         return Ok(void)
     }
     if m_text == tx.original_manifest && m_id == tx.manifest_before_id && lock_matches_after {
         tx.phase = "rolling_back"
-        if tx.lock_after_id == "" { tx.lock_after_id = l_id }
         tx_text = pkg_tx_update_journal(tx_path, tx_snap, tx_text, tx)?
-        let rc = if tx.lock_existed {
-            driver_tool_replace(lock_path, l_snap, tx.staged_lock, tx.original_lock)
+        let mut rb_status: i32 = 0
+        let mut rb_q = ""
+        if tx.lock_existed {
+            rb_status = driver_tool_replace(lock_path, l_snap, tx.staged_lock, tx.original_lock)
         } else {
-            driver_tool_remove_checked(lock_path, l_snap, tx.staged_lock)
+            let rm_lock = driver_tool_remove_checked_report(lock_path, l_snap, tx.staged_lock)
+            rb_status = rm_lock.status
+            rb_q = rm_lock.quarantine
         }
-        if rc != 0 {
-            return Err("interrupted transaction in `" + tx_path + "`: lockfile recovery failed or was not durable (status " + f"{rc}" + "); journal retained")
+        if rb_status != 0 {
+            return Err(pkg_tx_remove_diag("interrupted transaction lockfile recovery failed or was not durable", lock_path, rb_status, rb_q) + "; journal retained at " + tx_path)
         }
         if tx.lock_existed {
             tx.rollback_lock_id = driver_tool_snapshot_identity(l_snap)
             tx_text = pkg_tx_update_journal(tx_path, tx_snap, tx_text, tx)?
         }
+        pkg_cleanup_staged_lock(staged_lock_path, tx.lock_after_id, tx.staged_lock)
         if driver_tool_sync_parent(manifest_path) != 0 || driver_tool_sync_parent(lock_path) != 0 {
             return Err("interrupted transaction in `" + tx_path + "`: directory sync failed after lockfile recovery; journal retained")
         }
-        let rm = driver_tool_remove_checked(tx_path, tx_snap, tx_text)
-        if rm != 0 {
-            return Err("recovered lockfile but failed to remove journal `" + tx_path + "` (status " + f"{rm}" + ")")
+        let rm = driver_tool_remove_checked_report(tx_path, tx_snap, tx_text)
+        if rm.status != 0 {
+            return Err(pkg_tx_remove_diag("recovered lockfile but failed to remove journal", tx_path, rm.status, rm.quarantine))
         }
         return Ok(void)
     }
@@ -1625,6 +1658,7 @@ fn pkg_publish_transaction(lock_root: String, manifest_path: String, manifest_sn
     }
     let lock_before_id = if existing_lock_exists { driver_tool_snapshot_identity(lock_snap) } else { "" }
     let tx_path = pkg_tx_journal_path(lock_root)
+    let staged_lock_path = pkg_staged_lock_path(lock_root)
     let mut tx = PkgTxJournal {
         owner_root: lock_root,
         manifest_rel: manifest_rel,
@@ -1635,7 +1669,7 @@ fn pkg_publish_transaction(lock_root: String, manifest_path: String, manifest_sn
         staged_manifest: updated,
         lock_existed: existing_lock_exists,
         lock_before_id: lock_before_id,
-        lock_after_id: "",
+        lock_after_id: if write_lock { "" } else { lock_before_id },
         rollback_lock_id: "",
         original_lock: existing_lock_text,
         staged_lock: if write_lock { next_lock_text } else { existing_lock_text },
@@ -1649,89 +1683,137 @@ fn pkg_publish_transaction(lock_root: String, manifest_path: String, manifest_sn
             return Err("kova add transactional publication is not yet supported on this platform (exclusive file creation unavailable)")
         }
         if tx_created.status < 0 && tx_snap != 0 {
-            let _rm = driver_tool_remove_checked(tx_path, tx_snap, tx_text)
+            let _rm = driver_tool_remove_checked_report(tx_path, tx_snap, tx_text)
         }
         return Err("cannot acquire package transaction journal `" + tx_path + "` (status " + f"{tx_created.status}" + "); another operation may be in progress or interrupted")
     }
-    let mut new_lock_snap: usize = 0
-    defer { if new_lock_snap != 0 { driver_tool_snapshot_drop(new_lock_snap) } }
+    let mut staged_lock_snap: usize = 0
+    defer { if staged_lock_snap != 0 { driver_tool_snapshot_drop(staged_lock_snap) } }
     let mut keep_journal = false
     if write_lock {
-        if existing_lock_exists {
-            let lrc = driver_tool_replace(lock_path, lock_snap, existing_lock_text, next_lock_text)
-            if lrc != 0 {
-                let mut diag = if lrc < 0 {
-                    "failed to finalize kova.lock (status " + f"{lrc}" + ")"
-                } else {
-                    "concurrent edit or replace failure on kova.lock (status " + f"{lrc}" + "); mod.kova was not modified"
-                }
-                if lrc < 0 {
-                    let lrb = driver_tool_replace(lock_path, lock_snap, next_lock_text, existing_lock_text)
-                    if lrb != 0 {
-                        keep_journal = true
-                        diag = diag + "; rollback of kova.lock failed or was not durable (status " + f"{lrb}" + "); journal retained at " + tx_path
-                    }
-                }
-                if !keep_journal {
-                    if driver_tool_remove_checked(tx_path, tx_snap, tx_text) != 0 {
-                        diag = diag + "; journal retained at " + tx_path
-                    }
-                }
-                return Err(diag)
-            }
-            tx.lock_after_id = driver_tool_snapshot_identity(lock_snap)
-        } else {
-            let created = driver_tool_create_checked(lock_path, next_lock_text)
-            new_lock_snap = created.snapshot
-            if created.status != 0 {
-                let mut diag = if created.status == PKG_FS_UNSUPPORTED {
-                    "kova add transactional publication is not yet supported on this platform (exclusive file creation unavailable)"
-                } else if created.status < 0 {
-                    "failed to finalize new kova.lock (status " + f"{created.status}" + ")"
-                } else {
-                    "concurrent creation of kova.lock (status " + f"{created.status}" + "); mod.kova was not modified"
-                }
-                if created.status < 0 {
-                    if new_lock_snap == 0 {
-                        keep_journal = true
-                        diag = diag + "; published lockfile identity unavailable; journal retained at " + tx_path
-                    } else {
-                        let lrb = driver_tool_remove_checked(lock_path, new_lock_snap, next_lock_text)
-                        if lrb != 0 {
-                            keep_journal = true
-                            diag = diag + "; rollback of new kova.lock failed or was not durable (status " + f"{lrb}" + "); journal retained at " + tx_path
-                        }
-                    }
-                }
-                if !keep_journal {
-                    if driver_tool_remove_checked(tx_path, tx_snap, tx_text) != 0 {
-                        diag = diag + "; journal retained at " + tx_path
-                    }
-                }
-                return Err(diag)
-            }
-            tx.lock_after_id = driver_tool_snapshot_identity(new_lock_snap)
-        }
-        tx.phase = "lock_published"
-        tx_text = pkg_tx_update_journal(tx_path, tx_snap, tx_text, tx) catch error {
-            let mut diag = error
-            if existing_lock_exists {
-                let lrb = driver_tool_replace(lock_path, lock_snap, next_lock_text, existing_lock_text)
-                if lrb != 0 {
-                    keep_journal = true
-                    diag = diag + "; rollback of kova.lock failed (status " + f"{lrb}" + ")"
-                }
+        // Pre-stage lockfile inode and persist its exact (dev, ino) in journal BEFORE publishing.
+        let staged_res = driver_tool_create_checked(staged_lock_path, next_lock_text)
+        staged_lock_snap = staged_res.snapshot
+        if staged_res.status != 0 {
+            let mut diag = if staged_res.status == PKG_FS_UNSUPPORTED {
+                "kova add transactional publication is not yet supported on this platform (exclusive file creation unavailable)"
             } else {
-                let lrb = driver_tool_remove_checked(lock_path, new_lock_snap, next_lock_text)
-                if lrb != 0 {
+                "failed to stage kova.lock (status " + f"{staged_res.status}" + ")"
+            }
+            if staged_res.status < 0 && staged_lock_snap != 0 {
+                let rm_st = driver_tool_remove_checked_report(staged_lock_path, staged_lock_snap, next_lock_text)
+                if rm_st.status != 0 {
                     keep_journal = true
-                    diag = diag + "; rollback of new kova.lock failed (status " + f"{lrb}" + ")"
+                    diag = diag + "; " + pkg_tx_remove_diag("failed to remove staged lockfile", staged_lock_path, rm_st.status, rm_st.quarantine)
                 }
             }
             if !keep_journal {
-                let _rm = driver_tool_remove_checked(tx_path, tx_snap, tx_text)
+                let rm_tx = driver_tool_remove_checked_report(tx_path, tx_snap, tx_text)
+                if rm_tx.status != 0 { diag = diag + "; " + pkg_tx_remove_diag("failed to remove journal", tx_path, rm_tx.status, rm_tx.quarantine) }
             }
-            return Err(diag + "; journal retained at " + tx_path)
+            return Err(diag)
+        }
+        tx.lock_after_id = driver_tool_snapshot_identity(staged_lock_snap)
+        tx.phase = "lock_staged"
+        tx_text = pkg_tx_update_journal(tx_path, tx_snap, tx_text, tx) catch error {
+            let mut diag = error
+            let rm_st = driver_tool_remove_checked_report(staged_lock_path, staged_lock_snap, next_lock_text)
+            if rm_st.status != 0 {
+                keep_journal = true
+                diag = diag + "; " + pkg_tx_remove_diag("failed to remove staged lockfile", staged_lock_path, rm_st.status, rm_st.quarantine)
+            }
+            if !keep_journal {
+                let rm_tx = driver_tool_remove_checked_report(tx_path, tx_snap, tx_text)
+                if rm_tx.status != 0 { diag = diag + "; " + pkg_tx_remove_diag("failed to remove journal", tx_path, rm_tx.status, rm_tx.quarantine) }
+            }
+            return Err(diag)
+        }
+        let target_snap = if existing_lock_exists { lock_snap } else { 0 }
+        let prc = driver_tool_publish_staged(staged_lock_path, lock_path,
+            staged_lock_snap, target_snap, existing_lock_text, next_lock_text)
+        if prc != 0 {
+            let mut diag = if prc == PKG_FS_UNSUPPORTED {
+                "kova add transactional publication is not yet supported on this platform"
+            } else if prc < 0 {
+                "failed to finalize kova.lock (status " + f"{prc}" + ")"
+            } else {
+                "concurrent edit or publish failure on kova.lock (status " + f"{prc}" + "); mod.kova was not modified"
+            }
+            if prc < 0 {
+                tx.phase = "rolling_back"
+                tx_text = pkg_tx_update_journal(tx_path, tx_snap, tx_text, tx) catch jerr {
+                    keep_journal = true
+                    diag = diag + "; " + jerr
+                    tx_text
+                }
+                if existing_lock_exists {
+                    let lrb = driver_tool_replace(lock_path, lock_snap, next_lock_text, existing_lock_text)
+                    if lrb != 0 {
+                        keep_journal = true
+                        diag = diag + "; rollback of kova.lock failed or was not durable (status " + f"{lrb}" + ")"
+                    } else {
+                        tx.rollback_lock_id = driver_tool_snapshot_identity(lock_snap)
+                        tx_text = pkg_tx_update_journal(tx_path, tx_snap, tx_text, tx) catch jerr {
+                            keep_journal = true
+                            diag = diag + "; " + jerr
+                            tx_text
+                        }
+                    }
+                } else {
+                    let rm_lock = driver_tool_remove_checked_report(lock_path, staged_lock_snap, next_lock_text)
+                    if rm_lock.status != 0 {
+                        keep_journal = true
+                        diag = diag + "; " + pkg_tx_remove_diag("rollback of new kova.lock failed", lock_path, rm_lock.status, rm_lock.quarantine)
+                    }
+                }
+            }
+            pkg_cleanup_staged_lock(staged_lock_path, tx.lock_after_id, next_lock_text)
+            if !keep_journal {
+                let rm_tx = driver_tool_remove_checked_report(tx_path, tx_snap, tx_text)
+                if rm_tx.status != 0 { diag = diag + "; " + pkg_tx_remove_diag("journal retained", tx_path, rm_tx.status, rm_tx.quarantine) }
+            }
+            return Err(diag)
+        }
+        tx.phase = "lock_published"
+        let tx_pub_res = pkg_tx_update_journal(tx_path, tx_snap, tx_text, tx)
+        match tx_pub_res {
+            Ok(next_tx) => {
+                tx_text = next_tx
+            }
+            Err(error) => {
+                let mut diag = error
+                tx.phase = "rolling_back"
+                tx_text = pkg_tx_update_journal(tx_path, tx_snap, tx_text, tx) catch jerr {
+                    keep_journal = true
+                    diag = diag + "; " + jerr
+                    tx_text
+                }
+                if existing_lock_exists {
+                    let lrb = driver_tool_replace(lock_path, lock_snap, next_lock_text, existing_lock_text)
+                    if lrb != 0 {
+                        keep_journal = true
+                        diag = diag + "; rollback of kova.lock failed (status " + f"{lrb}" + ")"
+                    } else {
+                        tx.rollback_lock_id = driver_tool_snapshot_identity(lock_snap)
+                        tx_text = pkg_tx_update_journal(tx_path, tx_snap, tx_text, tx) catch jerr {
+                            keep_journal = true
+                            diag = diag + "; " + jerr
+                            tx_text
+                        }
+                    }
+                } else {
+                    let rm_lock = driver_tool_remove_checked_report(lock_path, staged_lock_snap, next_lock_text)
+                    if rm_lock.status != 0 {
+                        keep_journal = true
+                        diag = diag + "; " + pkg_tx_remove_diag("rollback of new kova.lock failed", lock_path, rm_lock.status, rm_lock.quarantine)
+                    }
+                }
+                if !keep_journal {
+                    let rm_tx = driver_tool_remove_checked_report(tx_path, tx_snap, tx_text)
+                    if rm_tx.status != 0 { diag = diag + "; " + pkg_tx_remove_diag("journal retained", tx_path, rm_tx.status, rm_tx.quarantine) }
+                }
+                return Err(diag)
+            }
         }
     }
     if manifest_changed {
@@ -1741,6 +1823,12 @@ fn pkg_publish_transaction(lock_root: String, manifest_path: String, manifest_sn
                 "failed to finalize mod.kova (status " + f"{mrc}" + ")"
             } else {
                 "concurrent edit detected on mod.kova (status " + f"{mrc}" + "); changes aborted"
+            }
+            tx.phase = "rolling_back"
+            tx_text = pkg_tx_update_journal(tx_path, tx_snap, tx_text, tx) catch jerr {
+                keep_journal = true
+                diag = diag + "; " + jerr
+                tx_text
             }
             if mrc < 0 {
                 let mrb = driver_tool_replace(manifest_path, manifest_snap, updated, original)
@@ -1755,21 +1843,26 @@ fn pkg_publish_transaction(lock_root: String, manifest_path: String, manifest_sn
                     if lrb != 0 {
                         keep_journal = true
                         diag = diag + "; rollback of kova.lock failed or was not durable (status " + f"{lrb}" + ") — manually restore " + lock_path
+                    } else {
+                        tx.rollback_lock_id = driver_tool_snapshot_identity(lock_snap)
+                        tx_text = pkg_tx_update_journal(tx_path, tx_snap, tx_text, tx) catch jerr {
+                            keep_journal = true
+                            diag = diag + "; " + jerr
+                            tx_text
+                        }
                     }
-                } else if new_lock_snap == 0 {
-                    keep_journal = true
-                    diag = diag + "; newly created kova.lock snapshot unavailable — inspect " + lock_path
                 } else {
-                    let lrb = driver_tool_remove_checked(lock_path, new_lock_snap, next_lock_text)
-                    if lrb != 0 {
+                    let rm_lock = driver_tool_remove_checked_report(lock_path, staged_lock_snap, next_lock_text)
+                    if rm_lock.status != 0 {
                         keep_journal = true
-                        diag = diag + "; rollback of newly created kova.lock failed or was not durable (status " + f"{lrb}" + ") — inspect " + lock_path
+                        diag = diag + "; " + pkg_tx_remove_diag("rollback of newly created kova.lock failed", lock_path, rm_lock.status, rm_lock.quarantine)
                     }
                 }
             }
             if !keep_journal {
-                if driver_tool_remove_checked(tx_path, tx_snap, tx_text) != 0 {
-                    diag = diag + "; journal retained at " + tx_path
+                let rm_tx = driver_tool_remove_checked_report(tx_path, tx_snap, tx_text)
+                if rm_tx.status != 0 {
+                    diag = diag + "; " + pkg_tx_remove_diag("journal retained", tx_path, rm_tx.status, rm_tx.quarantine)
                 }
             } else {
                 diag = diag + "; recovery journal retained at " + tx_path
@@ -1780,9 +1873,9 @@ fn pkg_publish_transaction(lock_root: String, manifest_path: String, manifest_sn
     if driver_tool_sync_parent(manifest_path) != 0 || driver_tool_sync_parent(lock_path) != 0 {
         return Err("published changes but failed to sync parent directories; recovery journal retained at " + tx_path)
     }
-    let rm_status = driver_tool_remove_checked(tx_path, tx_snap, tx_text)
-    if rm_status != 0 {
-        return Err("published changes but failed to remove transaction journal `" + tx_path + "` (status " + f"{rm_status}" + ")")
+    let rm_status = driver_tool_remove_checked_report(tx_path, tx_snap, tx_text)
+    if rm_status.status != 0 {
+        return Err(pkg_tx_remove_diag("published changes but failed to remove transaction journal", tx_path, rm_status.status, rm_status.quarantine))
     }
     return Ok(void)
 }
