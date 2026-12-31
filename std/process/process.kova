@@ -652,13 +652,100 @@ pub fn current_pid() -> i64 {
     return unsafe { keel_os_pid() }
 }
 
+fn push_utf8_replacement(mut out: Bytes) -> bool {
+    out.push_byte(239) catch { return false }
+    out.push_byte(191) catch { return false }
+    out.push_byte(189) catch { return false }
+    return true
+}
+
+fn decode_utf8_lossy(raw: []u8) -> String {
+    let size = raw.len()
+    if size == 0 { return "" }
+    let mut out = Bytes.try_with_capacity(size) catch { return "" }
+    defer out.drop()
+    let mut i: i64 = 0
+    while i < size {
+        let b0 = raw[i]
+        if b0 < 128 {
+            out.push_byte(b0) catch { return "" }
+            i += 1
+        } else if b0 >= 194 && b0 <= 223 {
+            if i + 1 < size && raw[i + 1] >= 128 && raw[i + 1] <= 191 {
+                out.push_byte(b0) catch { return "" }
+                out.push_byte(raw[i + 1]) catch { return "" }
+                i += 2
+            } else {
+                if !push_utf8_replacement(mut out) { return "" }
+                i += 1
+            }
+        } else if b0 >= 224 && b0 <= 239 {
+            let lo1: u8 = if b0 == 224 { 160 } else { 128 }
+            let hi1: u8 = if b0 == 237 { 159 } else { 191 }
+            if i + 1 < size && raw[i + 1] >= lo1 && raw[i + 1] <= hi1 {
+                if i + 2 < size && raw[i + 2] >= 128 && raw[i + 2] <= 191 {
+                    out.push_byte(b0) catch { return "" }
+                    out.push_byte(raw[i + 1]) catch { return "" }
+                    out.push_byte(raw[i + 2]) catch { return "" }
+                    i += 3
+                } else {
+                    if !push_utf8_replacement(mut out) { return "" }
+                    i += 2
+                }
+            } else {
+                if !push_utf8_replacement(mut out) { return "" }
+                i += 1
+            }
+        } else if b0 >= 240 && b0 <= 244 {
+            let lo1: u8 = if b0 == 240 { 144 } else { 128 }
+            let hi1: u8 = if b0 == 244 { 143 } else { 191 }
+            if i + 1 < size && raw[i + 1] >= lo1 && raw[i + 1] <= hi1 {
+                if i + 2 < size && raw[i + 2] >= 128 && raw[i + 2] <= 191 {
+                    if i + 3 < size && raw[i + 3] >= 128 && raw[i + 3] <= 191 {
+                        out.push_byte(b0) catch { return "" }
+                        out.push_byte(raw[i + 1]) catch { return "" }
+                        out.push_byte(raw[i + 2]) catch { return "" }
+                        out.push_byte(raw[i + 3]) catch { return "" }
+                        i += 4
+                    } else {
+                        if !push_utf8_replacement(mut out) { return "" }
+                        i += 3
+                    }
+                } else {
+                    if !push_utf8_replacement(mut out) { return "" }
+                    i += 2
+                }
+            } else {
+                if !push_utf8_replacement(mut out) { return "" }
+                i += 1
+            }
+        } else {
+            if !push_utf8_replacement(mut out) { return "" }
+            i += 1
+        }
+    }
+    return out.to_str() catch { "" }
+}
+
 pub fn current_args() -> Vec[String] {
     let mut values = Vec[String].new()
+    let mut raw = Bytes.new()
+    defer raw.drop()
     let count = unsafe { keel_argc() }
     let mut index = 0
     while index < count {
         let value = unsafe { keel_argv(index) }
-        values.push(value + "")
+        raw.clear()
+        raw.append_str(value) catch {
+            values.push("")
+            index += 1
+            continue
+        }
+        let sanitized = match raw.to_str() {
+            Ok(text) => text,
+            Err(_) => decode_utf8_lossy(raw.as_slice()),
+        }
+        values.push(sanitized)
         index += 1
     }
     return values
@@ -688,14 +775,19 @@ pub fn env_get(key: String) -> Option[String] {
     while unsafe { ptr_load[u8](pointer, length) } != 0 {
         length += 1
     }
-    let buffer = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buffer) } }
+    if length == 0 {
+        return Some("")
+    }
+    let mut raw = Bytes.try_with_capacity(length) catch { return None }
+    defer raw.drop()
     let mut index = 0
     while index < length {
-        unsafe { keel_buf_push_byte(buffer, builtin.to[i64](ptr_load[u8](pointer, index))) }
+        let byte = unsafe { ptr_load[u8](pointer, index) }
+        raw.push_byte(byte) catch { return None }
         index += 1
     }
-    return Some(unsafe { keel_buf_as_str(buffer) } + "")
+    let text = raw.to_str() catch { return None }
+    return Some(text)
 }
 
 pub fn env_or(key: String, fallback: String) -> String {
