@@ -257,51 +257,50 @@ pub fn derive_arm64_compact_unwind(unit: ObjUnit, frame: ObjUnwindInfo) -> u32 {
     return arm64_compact_unwind_encoding(gpr_pairs, fp_pairs)
 }
 
-fn reverse_macho_relocs(relocs: DomainBytes) -> Result[void, DirectError] {
-    let count = relocs.len() / 8
-    let mut lo: i64 = 0
-    let mut hi: i64 = count - 1
-    while lo < hi {
-        let a = lo * 8
-        let b = hi * 8
-        for k in 0..8 {
-            let va = relocs.at(a + k) ?? 0
-            let vb = relocs.at(b + k) ?? 0
-            relocs.set(a + k, vb) catch { return Err(DirectError.Encode("reloc reverse failed")) }
-            relocs.set(b + k, va) catch { return Err(DirectError.Encode("reloc reverse failed")) }
-        }
-        lo += 1
-        hi -= 1
-    }
+pub fn macho_eh_frame_reloc_pair(offset: i64, eh_base_sym_idx: u32, func_sym_idx: u32,
+                                 out: DomainBytes) -> Result[void, DirectError] {
+    let eh24 = macho_sym_idx24(eh_base_sym_idx)?
+    let fn24 = macho_sym_idx24(func_sym_idx)?
+    // Apple ld64 / lld Mach-O ARM64 requires paired external 8-byte relocs in exact order:
+    //   1. ARM64_RELOC_SUBTRACTOR (type=1, r_extern=1, r_length=3, r_pcrel=0) -> l_eh_frame
+    //   2. ARM64_RELOC_UNSIGNED   (type=0, r_extern=1, r_length=3, r_pcrel=0) -> _func
+    put_le(out, builtin.bitcast[u64](offset), 4)?
+    put_le(out, 0x1e000000 | eh24, 4)?
+    put_le(out, builtin.bitcast[u64](offset), 4)?
+    put_le(out, 0x0e000000 | fn24, 4)?
     return Ok(void)
 }
 
-fn compact_unwind(unit: ObjUnit, sections: DomainVec[MachSection], symbols: DomainVec[u32]) -> Result[void, DirectError] {
+fn compact_unwind(unit: ObjUnit, sections: DomainVec[MachSection], symbols: DomainVec[u32],
+                  needs_eh: bool, eh_sym_idx: u32) -> Result[void, DirectError] {
     if unit.unwind_infos.len() == 0 { return Ok(void) }
     let sec = add_section(sections, "__LD", "__compact_unwind")?
-    let mut needs_eh = false
     let encs = DomainVec[u32].new()
     defer encs.drop()
     for i in 0..unit.unwind_infos.len() {
         let frame = unit.unwind_infos.index_get(i)
-        let enc = derive_arm64_compact_unwind(unit, frame)
-        if enc == ARM64_CU_MODE_DWARF { needs_eh = true }
-        encs.push(enc)
+        encs.push(derive_arm64_compact_unwind(unit, frame))
     }
 
-    // Emit __TEXT,__eh_frame whenever any function falls back to ARM64_CU_MODE_DWARF.
+    // Emit __TEXT,__eh_frame matching Apple clang -target arm64-apple-darwin format:
+    //   CIE aug_data = 0x10 (DW_EH_PE_pcrel | DW_EH_PE_absptr),
+    //   FDE pc_begin = -(fde_off + 8) with paired SUBTRACTOR(l_eh_frame) + UNSIGNED(_func).
     let eh_fde_offs = DomainVec[u32].new()
     defer eh_fde_offs.drop()
+    let rel_offsets = DomainVec[i64].new()
+    defer rel_offsets.drop()
+    let rel_syms = DomainVec[u32].new()
+    defer rel_syms.drop()
     if needs_eh {
         let eh = add_section(sections, "__TEXT", "__eh_frame")?
         // CIE: version=1, "zR", code_align=1, data_align=-8, ra=30, aug_len=1,
-        // DW_EH_PE_absptr (0x00), DW_CFA_def_cfa sp+0.
+        // DW_EH_PE_pcrel | DW_EH_PE_absptr (0x10), DW_CFA_def_cfa sp+0.
         put_zeroes(eh.data, 8)?
         put_le(eh.data, 1, 1)?
         let _ = append_cstr(eh.data, "zR")?
         append_uleb(eh.data, 1)?
         append_sleb(eh.data, -8)?
-        for byte in [30, 1, 0x00, 0x0c, 31, 0] {
+        for byte in [30, 1, 0x10, 0x0c, 31, 0] {
             put_le(eh.data, builtin.lossy_to[u64](byte), 1)?
         }
         put_zeroes(eh.data, (8 - eh.data.len() % 8) % 8)?
@@ -320,7 +319,11 @@ fn compact_unwind(unit: ObjUnit, sections: DomainVec[MachSection], symbols: Doma
             eh_fde_offs.push(i64_to_u32(fde_off))
             put_zeroes(eh.data, 4)?
             put_le(eh.data, builtin.lossy_to[u64](fde_off + 4), 4)? // Backwards distance to CIE.
-            text_address(eh, frame.begin_offset)?
+            let pc_begin_off = eh.data.len()
+            // Relative to l_eh_frame (section start); ld64 evaluates (_func - l_eh_frame) - (fde_off + 8).
+            put_le(eh.data, builtin.bitcast[u64](-pc_begin_off), 8)?
+            rel_offsets.push(pc_begin_off)
+            rel_syms.push(symbols.index_get(u32_to_i64(frame.func_sym_id)))
             put_le(eh.data, builtin.bitcast[u64](frame.end_offset - frame.begin_offset), 8)?
             put_zeroes(eh.data, 1)? // Empty augmentation data.
             if frame.frame_events_len > 0 {
@@ -347,8 +350,12 @@ fn compact_unwind(unit: ObjUnit, sections: DomainVec[MachSection], symbols: Doma
             put_zeroes(eh.data, (8 - eh.data.len() % 8) % 8)?
             length32(eh.data, fde_off)?
         }
-        put_zeroes(eh.data, 4)? // Unwind table terminator.
-        reverse_macho_relocs(eh.relocs)?
+        // Emit paired relocs in descending address order, keeping SUBTRACTOR before UNSIGNED.
+        let mut ri = rel_offsets.len()
+        while ri > 0 {
+            ri -= 1
+            macho_eh_frame_reloc_pair(rel_offsets.index_get(ri), eh_sym_idx, rel_syms.index_get(ri), eh.relocs)?
+        }
     }
 
     for i in 0..unit.unwind_infos.len() {
@@ -554,6 +561,14 @@ impl Arm64ObjEmitter for MachOArm64Emitter {
         let rodata_sect_num: u64 = if has_rodata { nsects += 1; builtin.bitcast[u64](nsects) } else { 0 }
         let data_sect_num: u64 = if has_data { nsects += 1; builtin.bitcast[u64](nsects) } else { 0 }
 
+        let mut needs_eh = false
+        for i in 0..unit.unwind_infos.len() {
+            if derive_arm64_compact_unwind(unit, unit.unwind_infos.index_get(i)) == ARM64_CU_MODE_DWARF {
+                needs_eh = true
+            }
+        }
+        let base_nsects = nsects
+
         // Sort symbols into strict Apple ld64 order: locals -> extdefs -> undefs.
         let nsyms = unit.syms.len()
         let old_to_new = DomainVec[u32].try_with_capacity(nsyms) catch {
@@ -562,7 +577,7 @@ impl Arm64ObjEmitter for MachOArm64Emitter {
         defer old_to_new.drop()
         for _ in 0..nsyms { old_to_new.push(0) }
 
-        let ordered = DomainVec[i64].try_with_capacity(nsyms) catch {
+        let ordered = DomainVec[i64].try_with_capacity(nsyms + 1) catch {
             return Err(DirectError.Encode("oom macho sym order"))
         }
         defer ordered.drop()
@@ -575,6 +590,12 @@ impl Arm64ObjEmitter for MachOArm64Emitter {
                 ordered.push(i)
                 nlocals += 1
             }
+        }
+        let mut eh_sym_idx: u32 = 0
+        if needs_eh {
+            eh_sym_idx = i64_to_u32(ordered.len())
+            ordered.push(-1) // Synthetic local symbol `l_eh_frame` at __TEXT,__eh_frame+0
+            nlocals += 1
         }
         let iextdef = ordered.len()
         let mut nextdef: i64 = 0
@@ -607,7 +628,7 @@ impl Arm64ObjEmitter for MachOArm64Emitter {
             }
             sections.drop()
         }
-        compact_unwind(unit, sections, old_to_new)?
+        compact_unwind(unit, sections, old_to_new, needs_eh, eh_sym_idx)?
         if unit.debug_files.len() > 0 && unit.unwind_infos.len() > 0 {
             dwarf_info(unit, sections)?
             dwarf_lines(unit, sections)?
@@ -646,7 +667,13 @@ impl Arm64ObjEmitter for MachOArm64Emitter {
         }
 
         let extra_start = cur_file
+        let mut eh_frame_sect_num: u64 = 0
+        let mut eh_frame_vmaddr: i64 = 0
         for i in 0..sections.len() {
+            if sections.index_get(i).name == "__eh_frame" {
+                eh_frame_sect_num = builtin.bitcast[u64](base_nsects + 1 + i)
+                eh_frame_vmaddr = cur_file - payload_start
+            }
             cur_file = align_up(cur_file + sections.index_get(i).data.len(), 8)
         }
         let total_seg_size = cur_file - payload_start
@@ -724,7 +751,17 @@ impl Arm64ObjEmitter for MachOArm64Emitter {
         strtab.push_byte(0) catch { out.drop(); return Err(DirectError.Encode("oom strtab nul")) }
 
         for i in 0..ordered.len() {
-            let sym = unit.syms.index_get(ordered.index_get(i))
+            let ord_idx = ordered.index_get(i)
+            if ord_idx == -1 {
+                let strx = append_cstr(strtab, "l_eh_frame") catch err { out.drop(); return Err(err) }
+                put_le(out, strx, 4) catch err { out.drop(); return Err(err) }
+                put_le(out, 0x0e, 1) catch err { out.drop(); return Err(err) } // N_SECT (local)
+                put_le(out, eh_frame_sect_num, 1) catch err { out.drop(); return Err(err) }
+                put_le(out, 0, 2) catch err { out.drop(); return Err(err) }
+                put_le(out, builtin.bitcast[u64](eh_frame_vmaddr), 8) catch err { out.drop(); return Err(err) }
+                continue
+            }
+            let sym = unit.syms.index_get(ord_idx)
             let is_loc = obj_sym_is_local(sym.kind)
             let is_ext = obj_sym_is_extdef(sym.kind)
             // Materialize `_` prefix ONCE here for external/undefined symbols!

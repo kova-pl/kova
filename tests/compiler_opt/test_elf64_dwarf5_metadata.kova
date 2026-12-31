@@ -549,9 +549,41 @@ fn test_macho_compact_unwind_and_dwarf_reg() {
         assert_msg(false, "emit fallback macho with __eh_frame"); return
     }
     defer bad_macho.drop()
-    assert_msg(find_macho_section(bad_macho, "__eh_frame") != None, "Mach-O fallback emits __TEXT,__eh_frame")
+    let Some((eh_off, eh_sz)) = find_macho_section(bad_macho, "__eh_frame") else { assert_msg(false, "missing Mach-O __eh_frame"); return }
+    assert_msg(eh_sz >= 0x38, "Mach-O __eh_frame contains CIE + FDE")
+    // CIE aug_data must be DW_EH_PE_pcrel | DW_EH_PE_absptr (0x10), never DW_EH_PE_absptr (0x00).
+    assert_eq(bad_macho.at(eh_off + 16) ?? 0, 0x10 as u8)
     // First FDE sits directly after the 24-byte CIE (0x18).
     assert_eq(find_macho_compact_unwind_encoding(bad_macho, 0), Some(ARM64_CU_MODE_DWARF | (0x18 as u32)))
+    // Check paired SUBTRACTOR (0x1e...) + UNSIGNED (0x0e...) relocations on __TEXT,__eh_frame.
+    let ncmds = builtin.lossy_to[i64](read_le(bad_macho, 16, 4))
+    let mut cmd = 32
+    let mut found_eh_reloc = false
+    for _ in 0..ncmds {
+        let kind = read_le(bad_macho, cmd, 4)
+        let sz = builtin.lossy_to[i64](read_le(bad_macho, cmd + 4, 4))
+        if kind == 0x19 {
+            let nsects = builtin.lossy_to[i64](read_le(bad_macho, cmd + 64, 4))
+            for s in 0..nsects {
+                let sh = cmd + 72 + s * 80
+                if read_cstr_max(bad_macho, sh, 16) == "__eh_frame" {
+                    let reloff = builtin.lossy_to[i64](read_le(bad_macho, sh + 56, 4))
+                    let nreloc = builtin.lossy_to[i64](read_le(bad_macho, sh + 60, 4))
+                    assert_msg(nreloc >= 2 && (nreloc % 2) == 0, "__eh_frame uses paired relocs")
+                    let r0_addr = read_le(bad_macho, reloff, 4)
+                    let r0_info = read_le(bad_macho, reloff + 4, 4)
+                    let r1_addr = read_le(bad_macho, reloff + 8, 4)
+                    let r1_info = read_le(bad_macho, reloff + 12, 4)
+                    assert_eq(r0_addr, r1_addr)
+                    assert_eq(r0_info >> 24, 0x1e) // ARM64_RELOC_SUBTRACTOR, r_extern=1, r_length=3
+                    assert_eq(r1_info >> 24, 0x0e) // ARM64_RELOC_UNSIGNED, r_extern=1, r_length=3
+                    found_eh_reloc = true
+                }
+            }
+        }
+        cmd += sz
+    }
+    assert_msg(found_eh_reloc, "verified paired __eh_frame relocations")
 
     assert_eq(derive_arm64_compact_unwind(bad_u, ObjUnwindInfo {
         func_sym_id: bf, begin_offset: 0, end_offset: 16, prolog_size: 8, frame_bytes: 32,
