@@ -1,5 +1,6 @@
 #include "rt_sched_mail.h"
 #include "rt_sched_idle.h"
+#include "rt_latency.h"
 
 /* Physical worker TLS. kova_sched_active_worker may also identify a
  * compensation carrier, which cannot consume pinned work. */
@@ -13,12 +14,19 @@ struct keel_sched_mail {
     _Atomic size_t depth;
     _Atomic uintptr_t completion_stub;
     kova_timer_hooks_t timers;
+    kova_worker_diag_t* latency;
     _Atomic(fair_pool_t*) fair;
 };
 
 bool kova_sched_mail_init(ws_worker_t* worker) {
     worker->mail = keel_task_aligned_alloc(2 * sizeof(*worker->mail));
     if (!worker->mail) return false;
+    worker->mail->latency = kova_latency_create((uint16_t)worker->index);
+    if (!worker->mail->latency) {
+        keel_task_aligned_free(worker->mail);
+        worker->mail = NULL;
+        return false;
+    }
     kova_completion_inbox_t* inbox = &worker->completion_inbox;
     *inbox = (kova_completion_inbox_t){0};
     atomic_init(&worker->mail->completion_stub, 0);
@@ -45,7 +53,10 @@ _Atomic(fair_pool_t*)* kova_fair_cell(ws_worker_t* worker) {
 }
 
 void kova_sched_mail_destroy(ws_worker_t* worker) {
-    if (worker->mail) kova_fair_destroy(atomic_load(&worker->mail->fair));
+    if (worker->mail) {
+        kova_fair_destroy(atomic_load(&worker->mail->fair));
+        kova_latency_release(worker->mail->latency);
+    }
     keel_task_aligned_free(worker->mail);
     worker->mail = NULL;
 }
@@ -149,4 +160,8 @@ size_t kova_mail_depth(ws_worker_t* worker, unsigned lane) {
 
 kova_timer_hooks_t* kova_worker_timer_hooks(ws_worker_t* worker) {
     return &worker->mail->timers;
+}
+
+kova_worker_diag_t* kova_worker_latency(ws_worker_t* w) {
+    return w && w->mail ? w->mail->latency : NULL;
 }

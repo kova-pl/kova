@@ -5,6 +5,7 @@
 #include "rt_alloc_alignment.h"
 #include "rt_execution_facts.h"
 #include "rt053_hooks.h"
+#include "rt_latency.h"
 
 /* Non-fixture executables also link the hook-enabled runtime archive. */
 #ifdef KOVA_RT_TEST_HOOKS
@@ -1706,6 +1707,28 @@ static bool sl_pressure_init(sl_sched_platform_t* sp) {
     return true;
 }
 
+static inline kova_latency_sample_t* sl_sample(sl_task_platform_t* p) {
+    return p->sched_slot ? p->sched_slot->meta.sample : NULL;
+}
+
+kova_latency_sample_t* kova_sl_sample_begin(void* task, unsigned source, uint64_t generation) {
+    sl_task_platform_t* p = ((sl_task_view_t*)task)->platform;
+    if (!p->sched_slot || sl_sample(p)) return NULL;
+    kova_worker_diag_t* d = kova_worker_latency(kova_sched_active_worker());
+    kova_latency_sample_t* s = kova_latency_begin(d, source, p->sched_slot->meta.slot_index, generation);
+    p->sched_slot->meta.sample = s;
+    return s;
+}
+
+void kova_sl_sample_end(void* task, bool consumed) {
+    sl_task_platform_t* p = ((sl_task_view_t*)task)->platform;
+    kova_latency_sample_t* s = sl_sample(p);
+    if (!s) return;
+    p->sched_slot->meta.sample = NULL;
+    if (consumed) kova_latency_now(s, KOVA_T7_RESUMED);
+    kova_latency_finish(s, consumed);
+}
+
 static kova_park_stripe_t* sl_stripe(sl_task_platform_t* p) {
     kova_task_slot_t* slot = p->sched_slot;
     return slot && slot->pressure ? &slot->pressure->stripes[slot->meta.slot_index & 63u] : NULL;
@@ -2160,6 +2183,7 @@ static void sl_recycle_final(sl_task_view_t* view) {
 
 void kova_sl_task_recycle(sl_task_view_t* view) {
     if (!view) return;
+    kova_sl_sample_end(view, false);
     sl_frame_snapshot(view->platform, true);
     kova_task_slot_t* slot = view->platform->sched_slot;
     if (!slot || atomic_fetch_sub_explicit(&slot->meta.refs, 1, memory_order_acq_rel) == 1)
@@ -2251,7 +2275,11 @@ void kova_sl_bind_ctx(sl_task_view_t* view) {
     /* P0 #4: Retire/reset any completed atomic timer state at the common
      * dispatch boundary before ANY coroutine body runs (including direct
      * keel_sl_park_commit(..., KEEL_SL_PARK_TIMER, ...) callers). */
+    kova_latency_sample_t* sample = sl_sample(platform);
+    if (sample) kova_latency_now(sample, KOVA_T6_DISPATCH);
     kova_sl_task_tw_resume_atomic(ctx);
+    if (sample && (sample->flags & 1))
+        kova_sl_sample_end(view, (sample->valid_mask & (1u << KOVA_T1_OBSERVED)) != 0);
     if (keel_task_ctx_has_park_cancel(ctx) && ctx->park_cancel_fn == kova_sl_io_cancel) {
         keel_sl_park_clear(ctx);
         kova_sl_task_set_wait_mode(view, KOVA_WAIT_MODE_LEGACY, 0);
@@ -2673,6 +2701,10 @@ static void sl_tw_sleep_fire(kova_tw_entry_t* tw, void* raw) {
             uint64_t ctrl_gen = e->wake_gen & ~SL_TW_GEN_ATOMIC_BIT;
             void* task = e->task_view;
             sl_task_platform_t* p = ((sl_task_view_t*)task)->platform;
+            kova_latency_sample_t* sample = sl_sample(p);
+            // A direct sleep has no separate result record. Do not
+            // invent settlement/publication timestamps for it.
+            if (sample) kova_latency_now(sample, KOVA_T1_OBSERVED);
             int32_t wres = kova_sl_tc_wake_gen(task, ctrl_gen);
             void* cur = e;
             if (p && atomic_compare_exchange_strong_explicit(&p->tw_sleep_entry, &cur, NULL,
@@ -3696,6 +3728,8 @@ bool kova_sl_tc_claim_scheduled(void* task) {
         if (atomic_compare_exchange_weak_explicit(&p->ctrl, &cur, desired,
                                                   memory_order_acquire,
                                                   memory_order_acquire)) {
+            kova_latency_sample_t* sample = sl_sample(p);
+            if (sample) kova_latency_now(sample, KOVA_T5_TAKEN);
             /* The ready publisher installs dispatch metadata and starts
              * metering after winning ctrl. Acquire its release as well. */
             (void)atomic_load_explicit(&((keel_sl_task_layout_t*)task)->run.state,
@@ -4108,6 +4142,8 @@ static void sl_prepare_ready(keel_sl_sched_layout_t* s, keel_sl_task_layout_t* t
     if (!gen || kova_tc_gen(word) != gen || kova_tc_phase(word) != KOVA_TC_SCHEDULED ||
         kova_tc_inflight(word)) keel_rt_fatal_trap("invalid stackless publication");
     RT053_HOOK(RT053_H_PRE_PUBLISH, t, gen);
+    kova_latency_sample_t* sample = sl_sample(sl_plat(t));
+    if (sample) kova_latency_now(sample, KOVA_T4_HANDOFF);
     kova_execution_ready_begin(t);
     t->run.next_ready = 0;
     atomic_store_explicit(&t->run.state, 1u, memory_order_release);
@@ -4425,6 +4461,11 @@ bool kova_sl_task_try_park_atomic(void* sched, void* task, uint32_t park_kind) {
                             /* Insert BEFORE publishing tw_sleep_entry and wait_mode == ATOMIC
                              * so neither detach_locked nor cancel_atomic can ever observe
                              * an uninitialized/IDLE wheel entry. */
+                            kova_latency_sample_t* sample = kova_sl_sample_begin(task, KOVA_COMPLETION_TIMER, gen);
+                            if (sample) {
+                                sample->flags = 1; // owned by the atomic sleep, not a provider binding
+                                kova_latency_stamp(sample, KOVA_T0_ARRIVAL, deadline);
+                            }
                             sl_timer_register(tw, e, deadline, now);
                             atomic_store_explicit(&p->tw_sleep_entry, e, memory_order_release);
                             atomic_fetch_add_explicit(&g_sl_tw_armed, 1u, memory_order_relaxed);

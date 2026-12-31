@@ -1,4 +1,5 @@
 #include "rt_completion.h"
+#include "rt_latency.h"
 #include "rt_sched_sysmon.h"
 #include "rt053_hooks.h"
 #include <stdlib.h>
@@ -92,14 +93,22 @@ kova_publish_result_t publish_completion(kova_io_completion_t *c, uint64_t slot,
                                          int32_t status, int64_t result, kova_completion_source_t source) {
     if (!slot || !wait || wait >> 48 || slot != c->slot_generation || wait != c->wait_generation)
         return KOVA_PUBLISH_STALE;
+    kova_latency_sample_t* sample = (void*)c->sample;
+    uint64_t observed = sample ? keel_monotonic_now_ns() : 0;
     uint32_t expected = KOVA_IO_REGISTERED;
     if (!atomic_compare_exchange_strong_explicit(&c->phase, &expected, KOVA_IO_COMPLETING,
                                                  memory_order_acq_rel, memory_order_acquire))
         return KOVA_PUBLISH_LOST;
+    if (sample) {
+        sample->source = source;
+        kova_latency_stamp(sample, KOVA_T1_OBSERVED, observed);
+        kova_latency_now(sample, KOVA_T2_SETTLED);
+    }
     c->status = status;
     c->result = result;
     c->source = source;
     c->completed_ns = keel_monotonic_now_ns();
+    if (sample) kova_latency_stamp(sample, KOVA_T3_RESULT, c->completed_ns);
     atomic_store_explicit(&c->phase, KOVA_IO_RESULT_PUBLISHED, memory_order_release);
 
     kova_publish_result_t failure = KOVA_PUBLISH_DETACHED;
@@ -327,6 +336,11 @@ int32_t kova_sl_channel_arm_atomic(void *task, int64_t channel, int64_t argument
         return 2;
     }
     if (gen != next) abort(); /* only the running owner can advance the generation */
+    kova_latency_sample_t* sample = kova_sl_sample_begin(task, KOVA_COMPLETION_CHANNEL, gen);
+    if (sample) {
+        kova_latency_now(sample, KOVA_T0_ARRIVAL);
+        g->wake.record->sample = (uintptr_t)sample;
+    }
     kova_completion_bind(g->wake.record, task, sched, 0, &g->wake.binding);
     kova_sl_task_set_wait_mode(task, KOVA_WAIT_MODE_ATOMIC, gen);
     if (canceled || kova_sl_tc_is_cancel_requested(task)) {
@@ -369,6 +383,7 @@ bool kova_sl_channel_finish_atomic(void *task, int64_t *out) {
     ctx->park_cancel_arg = NULL;
     ctx->park_kind = KEEL_SL_PARK_NONE;
     kova_sl_task_set_wait_mode(task, KOVA_WAIT_MODE_LEGACY, 0);
+    if (c->sample) kova_sl_sample_end(task, true);
     kova_channel_completion_finish(&g->op);
     return true;
 }

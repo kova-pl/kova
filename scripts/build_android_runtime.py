@@ -465,7 +465,7 @@ def _collect_runtime_sources(repo_root: Path, abi: str) -> list[tuple[Path, list
     for provider in (
         "run_budget", "resource", "resource_ledger", "task_sidecar", "reclaim",
         "sched_credit", "sched_fair", "completion_inbox", "completion",
-        "completion_pool", "sched_precise",
+        "completion_pool", "sched_precise", "latency",
     ):
         sys_files.append(f"runtime/native/rt_{provider}.c")
 

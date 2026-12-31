@@ -9,6 +9,7 @@
 #include "rt_lightlock.h"
 #include "rt_stackless_internal.h"
 #include "rt053_hooks.h"
+#include "rt_latency.h"
 #include "rt_completion.h"
 #include "rt_run_budget.h"
 
@@ -252,6 +253,12 @@ static sl_io_binding_t* sl_io_begin(keel_task_ctx_t* ctx, kova_completion_source
     b->result.source = source;
     b->shielded = shielded || ctx->cancel_shield_depth;
     if (kova_sl_io_bind(ctx->sched_task_view, &b->result)) {
+        kova_latency_sample_t* sample = kova_sl_sample_begin(ctx->sched_task_view, source,
+                                                              b->result.wait_generation);
+        if (sample) {
+            b->result.sample = (uintptr_t)sample;
+            if (source != KOVA_COMPLETION_TIMER) kova_latency_now(sample, KOVA_T0_ARRIVAL);
+        }
         kova_sl_registration(ctx->sched_task_view, true);
     } else {
         b->local = (sl_wake_ref_t){ctx, kova_sl_task_begin_wait_gen(ctx)};
@@ -265,13 +272,14 @@ static void sl_io_retire(sl_io_binding_t** binding) {
     sl_io_binding_t* b = *binding;
     if (!b) return;
     *binding = NULL;
-    atomic_store_explicit(&b->result.phase, KOVA_IO_RETIRED, memory_order_release);
+    uint32_t phase = atomic_exchange_explicit(&b->result.phase, KOVA_IO_RETIRED, memory_order_acq_rel);
     if (b->local.ctx) {
         kova_sl_task_invalidate_wait_gen(b->local.ctx, b->local.gen);
         keel_sl_wait_phase_reset(b->local.ctx);
         kova_sl_ctx_park_unlink(b->local.ctx);
     } else {
         void* task = (void*)atomic_load_explicit(&b->result.task, memory_order_acquire);
+        if (b->result.sample) kova_sl_sample_end(task, phase == KOVA_IO_RESULT_PUBLISHED);
         kova_sl_registration(task, false);
         kova_sl_delivery_release(task, b->result.wait_generation);
     }
@@ -280,10 +288,17 @@ static void sl_io_retire(sl_io_binding_t** binding) {
 
 static void reactor_notify_cb(void* arg, int32_t status) {
     sl_io_binding_t* b = arg;
+    kova_latency_sample_t* sample = (void*)b->result.sample;
+    uint64_t observed = sample ? keel_monotonic_now_ns() : 0;
     uint32_t phase = KOVA_IO_REGISTERED;
     if (!atomic_compare_exchange_strong_explicit(&b->result.phase, &phase, KOVA_IO_COMPLETING,
                                                   memory_order_acq_rel, memory_order_acquire)) return;
+    if (sample) {
+        kova_latency_stamp(sample, KOVA_T1_OBSERVED, observed);
+        kova_latency_now(sample, KOVA_T2_SETTLED);
+    }
     b->result.status = status;
+    if (sample) kova_latency_now(sample, KOVA_T3_RESULT);
     atomic_store_explicit(&b->result.phase, KOVA_IO_RESULT_PUBLISHED, memory_order_release);
     if (b->local.ctx) {
         sl_park_notify_gen(b->local.ctx, status, 0, b->local.gen);
@@ -581,6 +596,8 @@ keel_coro_frame_hdr_t* keel_sl_reactor_sleep_init(keel_task_ctx_t* ctx, void* re
     f->out = out;
     keel_reactor_timer_t* timer = NULL;
     f->binding = sl_io_begin(ctx, KOVA_COMPLETION_TIMER, f->shielded);
+    if (f->binding && f->binding->result.sample)
+        kova_latency_stamp((void*)f->binding->result.sample, KOVA_T0_ARRIVAL, keel_monotonic_now_ns() + ns);
     keel_io_err_t st = !f->binding ? KEEL_IO_OTHER : keel_reactor_sleep_async((keel_reactor_t*)reactor, ns, (keel_cancel_state_t*)cancel,
                                                 reactor_io_notify_cb, f->binding, &timer);
     if (!timer) {
