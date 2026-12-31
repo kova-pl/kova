@@ -398,25 +398,33 @@ pub fn x64_frame_emit_prologue(plan: X64FramePlan, code: X64CodeBuf,
                 slot_off += 16
             }
         }
-    } else if is_win && need_align8 {
-        // Anchor RBP on a 16-byte boundary for Win64 even when pushed GPR count is even,
-        // ensuring every `alloc_slot(size, 16)` (e.g. IndirectPtr aggregate copies) is
-        // strictly 16-byte aligned in memory.
+    } else if need_align8 {
+        // Anchor RBP on a 16-byte boundary for both Win64 and SysV AMD64 even when
+        // pushed GPR count is even, ensuring every `alloc_slot(size, 16)` is strictly
+        // 16-byte aligned in memory.
         xmm_save_bytes = 8
         code.sub_rsp(8)
         let sub_off = code.pos() - start
-        let sub_u8 = builtin.truncate[u8](builtin.bitcast[u64](sub_off))
         let sub_i32 = builtin.truncate[i32](sub_off)
-        plan.unwind_ops.push(ObjUnwindOp {
-            code_offset: sub_u8,
-            op: UNWIND_OP_ALLOC_SMALL,
-            reg_or_info: 0,
-            imm: 8,
-        })
-        plan.frame_events.push(ObjFrameEvent {
-            code_off: sub_i32,
-            kind: ObjFrameEventKind.AllocStack(8),
-        })
+        if is_win {
+            let sub_u8 = builtin.truncate[u8](builtin.bitcast[u64](sub_off))
+            plan.unwind_ops.push(ObjUnwindOp {
+                code_offset: sub_u8,
+                op: UNWIND_OP_ALLOC_SMALL,
+                reg_or_info: 0,
+                imm: 8,
+            })
+            plan.frame_events.push(ObjFrameEvent {
+                code_off: sub_i32,
+                kind: ObjFrameEventKind.AllocStack(8),
+            })
+        } else {
+            cfa_off += 8
+            plan.frame_events.push(ObjFrameEvent {
+                code_off: sub_i32,
+                kind: ObjFrameEventKind.DefCfaOffset(cfa_off),
+            })
+        }
     }
     plan.set_state(FS_XMM_SAVE_BYTES, xmm_save_bytes)
 
@@ -453,7 +461,7 @@ pub fn x64_frame_emit_prologue(plan: X64FramePlan, code: X64CodeBuf,
     let raw_outgoing = plan.outgoing_bytes()
     let eff_outgoing = if raw_outgoing > shadow { align_up(raw_outgoing, 16) } else { shadow }
     plan.set_state(FS_OUTGOING_BYTES, eff_outgoing)
-    let extra_align = if !is_win && xmm_cnt == 0 && need_align8 { 8 } else { 0 }
+    let extra_align: i64 = 0
     let body_alloc = aligned_locals + eff_outgoing + extra_align
     let uses_chkstk = x64_frame_needs_chkstk(plan.abi, body_alloc)
     plan.set_state(FS_LOCALS_BYTES, aligned_locals)
