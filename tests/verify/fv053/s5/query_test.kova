@@ -3,7 +3,7 @@ package fv053_query_test
 
 import stage1.driver_build.{build_prove_package}
 import stage1.kova_hir_pool.{hir_i64, hir_u32}
-import stage1.kova_query_graph.{QueryDb, QueryDbConfig, QK_PCO_PLAN, QK_PROOF_FACTS, DepKey}
+import stage1.kova_query_graph.{QueryDb, QueryDbConfig, QK_PCO_PLAN, QK_PROOF_FACTS, DepKey, query_encode_with_plan}
 import stage1.pir.cbpir_emit.{pco_site}
 import stage1.pir.pco_plan.{PcoEvidence}
 import stage1.storage.vec.{DomainVec}
@@ -121,4 +121,36 @@ fn configuration() {
     let (restored_facts, restored_plan) = digests(cfg)
     assert_eq(facts, restored_facts)
     assert_eq(plan, restored_plan)
+}
+
+
+@test("a saved guarded plan cannot lower with contracts disabled")
+fn guarded_plan_replay() {
+    let cfg = QueryDbConfig.default_config()
+    assert(cfg.emit_contracts)
+    let db = QueryDb.with_config(cfg)
+    defer db.destroy()
+    let deps = DomainVec[u32].new()
+    defer deps.drop()
+    let pid = register(db, "guarded", "package guarded\n@requires(x < 100)\npub fn inc(x: i64) -> i64 { return x + 1 }", deps)
+    let count = build_prove_package(db, pid, "") catch err { assert_msg(false, err); return }
+    assert_eq(count, 1)
+    let plan = db.query_pco_plan(pid) ?? { assert(false); return }
+    let hir = db.pkg_hirs.index_get(hir_i64(pid)).hir
+    let paths = DomainVec[String].new()
+    defer paths.drop()
+    paths.push("guarded.kova")
+    let checked = query_encode_with_plan(hir, paths, true, Some(plan)) catch err { assert_msg(false, err); return }
+    checked.drop()
+    match query_encode_with_plan(hir, paths, false, Some(plan)) {
+        Ok(blob) => { blob.drop(); assert(false) }
+        Err(_) => {}
+    }
+    assert(db.update_file_text(0, "package guarded\npub fn inc(x: i64) -> i64 { return x + 1 }", 1, -1))
+    assert(db.query_pkg_hir(pid))
+    let unguarded = db.pkg_hirs.index_get(hir_i64(pid)).hir
+    match query_encode_with_plan(unguarded, paths, true, Some(plan)) {
+        Ok(blob) => { blob.drop(); assert(false) }
+        Err(_) => {}
+    }
 }

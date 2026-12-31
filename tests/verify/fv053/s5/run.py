@@ -124,6 +124,29 @@ def no_authority(project):
         project.build(LIVE, elided=2, counts=(4, 0, 0), store=store)
 
 
+def fabricated_snapshot(project):
+    source = project.root / "fabricated.kova"
+    source.write_text("""package fabricated
+import stage1.kova_hir_model.{TypedHir}
+import stage1.pir.pco_plan.{PcoContext, PcoEvidence}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+import stage1.verify.proof_admission.{AdmittedOperation, prepare_snapshot}
+
+pub fn inject(hir: TypedHir, context: PcoContext, evidence: PcoEvidence) -> bool {
+    let rows = DomainVec[AdmittedOperation].new()
+    defer rows.drop()
+    rows.push(AdmittedOperation { entry_digest: "fabricated", root: "", context: context,
+        evidence: evidence, goal: "", predicate: "", fingerprint: "", line: 0, col: 0 })
+    let attrs = DomainMap[String, String].new()
+    defer attrs.drop()
+    return prepare_snapshot(hir, rows, attrs)
+}
+""")
+    proc = project.run("check", source, expected=1)
+    assert "AdmittedOperation" in proc.stderr, proc.stderr
+
+
 def conflict(project, identity, live):
     obs = project.root / "observation.json"
     obs.write_text(json.dumps({
@@ -172,6 +195,7 @@ if __name__ == "__main__":
         identity, live, target = reuse(project)
         invalidation(project, identity, live, target)
         no_authority(project)
+        fabricated_snapshot(project)
         conflict(project, identity, live)
         entry(project)
         print("FV-S5 CLI admission, invalidation, authority, conflict and entry checks passed")

@@ -4,12 +4,12 @@ package stage1.verify.proof_admission
 
 import stage1.kova_hir_model.{TypedHir, HirContract, HIR_EFF_GHOST}
 import stage1.kova_hir_pool.{hir_i64, HIR_NONE}
-import stage1.kova_hir_proof_index.{ProofTarget, build_module_proof_index}
+import stage1.kova_hir_proof_index.{ModuleProofIndex, ProofTarget, build_module_proof_index}
 import stage1.kova_syntax_arena.{SyntaxTokenStream}
 import stage1.storage.map.{DomainSet, DomainMap}
 import stage1.storage.vec.{DomainVec}
-import stage1.pir.cbpir_emit.{pco_site, pco_prepare}
-import stage1.pir.pco_plan.{PcoContext, PcoEvidence}
+import stage1.pir.cbpir_emit.{pco_site, pco_slot, PCO_VIEW}
+import stage1.pir.pco_plan.{PcoContext, PcoEvidence, pco_accept}
 import stage1.verify.proof_api
 import stage1.verify.proof_service.{ProofRequest, evaluate_proof_request, proof_environment}
 import stage1.verify.entry_authority.{EntryPlan, entry_plan}
@@ -20,6 +20,7 @@ import stage1.verify.semantic_hir.{component_plans}
 import stage1.verify.hir_to_smt.{validated_pco_origin, coverage_eligible, reduce_coverage}
 import std.collections.{Vec}
 import std.crypto.{blake3_hex}
+import std.fmt.{Buf}
 
 pub struct CompilerProofEnvironment {
     pub quarantine_root: String = "",
@@ -29,10 +30,8 @@ pub struct CompilerProofEnvironment {
     pub request: ProofRequest,
 }
 
-pub struct AdmittedOperation {
+pub struct AdmittedDiagnostic {
     pub entry_digest: String,
-    pub root: String,
-    pub context: PcoContext,
     pub evidence: PcoEvidence,
     pub goal: String,
     pub predicate: String,
@@ -41,30 +40,85 @@ pub struct AdmittedOperation {
     pub col: i64,
 }
 
+struct AdmittedOperation {
+    root: String,
+    context: PcoContext,
+    authority: EntryAuthorityKind,
+    diagnostic: AdmittedDiagnostic,
+}
+
 pub struct ProofSnapshot {
-    pub operations: DomainVec[AdmittedOperation],
+    operations: DomainVec[AdmittedOperation],
+    target: ProofTarget,
+    hir_digest: String,
     pub solved: i64 = 0,
     pub reused: i64 = 0,
     pub candidates: i64 = 0,
 }
 
-// The CBPIR consumer reconstructs a function key from its own typed operands.
-// Each function has its own semantic closure, even in the same package.
-pub fn operation_revoked(row: AdmittedOperation) -> bool {
-    return operation_quarantined(row.root, row.evidence.outcome.vc_key.format())
+impl ProofSnapshot {
+    pub fn len(self) -> i64 { return self.operations.len() }
+    pub fn diagnostic(self, i: i64) -> AdmittedDiagnostic { return self.operations.index_get(i).diagnostic }
+    pub fn drop(self) -> void { self.operations.drop() }
+
+    pub fn clone(self) -> ProofSnapshot {
+        return ProofSnapshot { operations: self.operations.clone(), target: self.target, hir_digest: self.hir_digest,
+            solved: self.solved,
+            reused: self.reused, candidates: self.candidates }
+    }
+
+    pub fn revoked(self) -> bool {
+        for row in self.operations {
+            if operation_quarantined(row.root, row.diagnostic.evidence.outcome.vc_key.format()) { return true }
+        }
+        return false
+    }
 }
 
-pub fn prepare_snapshot(hir: TypedHir, rows: DomainVec[AdmittedOperation],
-                        attrs: DomainMap[String, String]) -> bool {
-    let one = DomainVec[PcoEvidence].new()
-    defer one.drop()
-    for row in rows {
-        if operation_revoked(row) { return false }
-        one.clear()
-        one.push(row.evidence)
-        if !pco_prepare(hir, row.context, one, attrs) { return false }
+// This digest binds the lowering view, including the current slot layout.
+// Canonical proof and revocation keys are independent of this layout.
+fn lowering_digest(hir: TypedHir, contracts: DomainVec[HirContract], index: ModuleProofIndex) -> String {
+    let mut buf = Buf.new()
+    defer buf.drop()
+    buf.append(key_field(hir.module.pkg_name) + f"{hir.module.target_ptr_size}/")
+    for row in index.functions {
+        let f = hir.funcs.index_get(hir_i64(row.fn_id))
+        buf.append(row.instance.concrete_fn_id + key_field(row.body_digest) +
+            f"{f.is_pub}/{f.export_sym}/{f.is_extern}/{f.is_imported}/{f.is_method}/{f.body_id}/{row.complete}/")
+        for id in row.expressions { buf.append(f"e{id}/") }
+        for id in row.statements { buf.append(f"s{id}/") }
     }
-    return rows.len() > 0
+    for plan in component_plans(hir, contracts, index) {
+        buf.append(plan.subject + plan.identity.contract_digest + plan.body + plan.frame + plan.measure)
+    }
+    return blake3_hex(buf.finish())
+}
+
+pub fn prepare_snapshot(hir: TypedHir, snapshot: ProofSnapshot, contracts: bool,
+                        attrs: DomainMap[String, String]) -> bool {
+    if snapshot.len() == 0 || snapshot.revoked() || attrs.contains(PCO_VIEW) { return false }
+    let index = build_module_proof_index(hir, hir.contracts, snapshot.target) catch { return false }
+    if lowering_digest(hir, hir.contracts, index) != snapshot.hir_digest { return false }
+    let slots = DomainMap[String, String].new()
+    defer slots.drop()
+    for row in snapshot.operations {
+        if row.authority == EntryAuthorityKind.RuntimeGuard && !contracts { return false }
+        let item = row.diagnostic.evidence
+        let op = item.fact.site_key.operation_kind
+        let stmt = op == "update.add" || op == "update.sub" || op == "update.mul"
+        let expected = pco_site(hir, row.context, item.function_id, item.hir_site_id, stmt) ?? { return false }
+        let mut table = VerifiedFactTable.new()
+        let fact = item.fact
+        if !table.insert(move fact) || !pco_accept(table, item, expected, row.context) { return false }
+        let key = pco_slot(item.function_id, item.hir_site_id, stmt)
+        if attrs.contains(key) || slots.insert(key, op).is_some() { return false }
+    }
+    for i in 0..slots.iter_len() {
+        let item = slots.iter_get(i)
+        let _ = attrs.insert(item.key, item.value)
+    }
+    let _ = attrs.insert(PCO_VIEW, "enabled")
+    return true
 }
 
 pub fn admit_operations(hir: TypedHir, contracts: DomainVec[HirContract], env: CompilerProofEnvironment,
@@ -74,7 +128,8 @@ pub fn admit_operations(hir: TypedHir, contracts: DomainVec[HirContract], env: C
     let ctx = proof_environment(session, env.request, index)?
     let streams = DomainVec[SyntaxTokenStream].new()
     defer streams.drop()
-    let mut snapshot = ProofSnapshot { operations: DomainVec[AdmittedOperation].new() }
+    let mut snapshot = ProofSnapshot { operations: DomainVec[AdmittedOperation].new(),
+        target: env.target, hir_digest: "" }
     let wanted = DomainSet[i64].create()
     let candidates = DomainMap[i64, EntryPlan].new()
     defer candidates.drop()
@@ -100,6 +155,7 @@ pub fn admit_operations(hir: TypedHir, contracts: DomainVec[HirContract], env: C
         for caller in entry.callers { let _ = wanted.insert(caller) }
     }
     if candidates.len() == 0 { return Ok(snapshot) }
+    snapshot.hir_digest = lowering_digest(hir, contracts, index)
     // Components are in provider-first order. Preserve their dense IDs while
     // limiting solver work to candidates and their transitive dependencies.
     let mut pos = index.components.len()
@@ -163,11 +219,12 @@ pub fn admit_operations(hir: TypedHir, contracts: DomainVec[HirContract], env: C
                 let kind = if goal.proof_mode == "exact" { ProofKind.Exact } else { ProofKind.Inductive }
                 let outcome = admitted_outcome(vc, kind, session.solver, key.dependency_digest())
                 if !check_evidence(fact, outcome, site, session.target, true, true).eligible { continue }
-                snapshot.operations.push(AdmittedOperation { entry_digest: entry.digest, root: env.quarantine_root, context: context,
+                snapshot.operations.push(AdmittedOperation { root: env.quarantine_root, context: context, authority: entry.kind,
+                    diagnostic: AdmittedDiagnostic { entry_digest: entry.digest,
                     evidence: PcoEvidence { function_id: fid, hir_site_id: origin.expr_id,
                         fact: fact, outcome: outcome, premises_consistent: true },
                     goal: goal.goal_name, predicate: goal.pco_fact_kind, fingerprint: goal.expr_fingerprint,
-                    line: builtin.to[i64](goal.span.line), col: builtin.to[i64](goal.span.col) })
+                    line: builtin.to[i64](goal.span.line), col: builtin.to[i64](goal.span.col) } })
             }
         }
     }
