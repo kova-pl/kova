@@ -28,8 +28,10 @@
 //!      receipts MUST NOT clear quarantine.
 package stage1.verify.verify_obs_conflict
 
+import stage1.build_dag_json.{build_canonical_json, build_json_raw, build_json_text}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
+import stage1.verify.obs_binding.{ObservationBinding}
 import stage1.verify.verify_receipt.{
     projected_fact_digest, FrameworkEvidence,
     VERIFY_RECEIPT_SCHEMA,
@@ -46,6 +48,7 @@ import std.text.{byte_slice}
 pub const VERIFY_CONFLICT_LEDGER_SCHEMA: String = "kova.verify.conflict.ledger.v1"
 pub const VERIFY_CONFLICT_REPORT_SCHEMA: String = "kova.verify.conflict.v1"
 pub const VERIFY_CONFLICT_AGENT_SCHEMA: String = "kova.verify.conflict.agent.v1"
+pub const VERIFY_EVIDENCE_V3_SCHEMA: String = "kova.evidence.v3"
 pub const VERIFY_OBS_OBSERVATION_SCHEMA: String = "kova.obs.verify.observation.v1"
 pub const VERIFY_RECOVERY_SCHEMA: String = "kova.verify.recovery.v1"
 
@@ -364,6 +367,38 @@ pub struct ObsObservationRecord {
     pub kobs_path: String,
     pub has_witness: bool,
     pub witness: WitnessRecord,
+    pub operation_id: u32,
+    pub capture_digest: String,
+    pub witness_event: String,
+    pub check_kind: u16,
+    pub check_outcome: u16,
+    pub premise_known_mask: u64,
+    pub premise_pass_mask: u64,
+    pub ticket: u64,
+    pub attempt: u64,
+    pub code_epoch: u64,
+    pub identity_valid: bool,
+    pub has_binding: bool,
+    pub binding: ObservationBinding,
+}
+
+fn empty_observation_binding() -> ObservationBinding {
+    return ObservationBinding {
+        operation_id: 0,
+        operation_dictionary_digest: "",
+        site_key: "",
+        vc_key: "",
+        fact_receipt: "",
+        code_epoch: 0,
+        capture_digest: "",
+        witness_event: "",
+        check_kind: 0,
+        check_outcome: 0,
+        premise_known_mask: 0,
+        premise_pass_mask: 0,
+        required_planes: 0,
+        evidence_complete: false,
+    }
 }
 
 impl ObsObservationRecord {
@@ -399,6 +434,19 @@ impl ObsObservationRecord {
             kobs_path: "",
             has_witness: false,
             witness: WitnessRecord.empty(),
+            operation_id: 0,
+            capture_digest: "",
+            witness_event: "",
+            check_kind: 0,
+            check_outcome: 0,
+            premise_known_mask: 0,
+            premise_pass_mask: 0,
+            ticket: 0,
+            attempt: 0,
+            code_epoch: 0,
+            identity_valid: true,
+            has_binding: false,
+            binding: empty_observation_binding(),
         }
     }
 
@@ -1597,7 +1645,19 @@ fn parse_single_observation_object(cursor: JsonCursor, default_idx: i64) -> Resu
         else if key == "function" || key == "fn_name" { obs.fn_name = read_opt_string(cursor, "obs.function") catch err { obs.destroy(); return Err(err) } }
         else if key == "goal" || key == "goal_name" { obs.goal_name = read_opt_string(cursor, "obs.goal") catch err { obs.destroy(); return Err(err) } }
         else if key == "build_id" { obs.build_id = read_opt_string(cursor, "obs.build_id") catch err { obs.destroy(); return Err(err) } }
-        else if key == "build_generation" || key == "code_epoch" { obs.build_generation = read_opt_string(cursor, "obs.build_generation") catch err { obs.destroy(); return Err(err) } }
+        else if key == "build_generation" { obs.build_generation = read_opt_string(cursor, "obs.build_generation") catch err { obs.destroy(); return Err(err) } }
+        else if key == "code_epoch" {
+            cursor.skip_ws()
+            if cursor.peek_byte() == 34 || cursor.is_null() {
+                let s = read_opt_string(cursor, "obs.code_epoch") catch err { obs.destroy(); return Err(err) }
+                if obs.build_generation == "" { obs.build_generation = s }
+            } else {
+                let v = cursor.read_i64() catch err { obs.destroy(); return Err("obs.code_epoch: " + conflict_json_err_str(err)) }
+                if v < 0 { obs.destroy(); return Err("obs.code_epoch must be non-negative") }
+                obs.code_epoch = builtin.lossy_to[u64](v)
+                if obs.build_generation == "" { obs.build_generation = fmt_i64(v) }
+            }
+        }
         else if key == "spec_version" || key == "requirement_version" { obs.spec_version = read_opt_string(cursor, "obs.spec_version") catch err { obs.destroy(); return Err(err) } }
         else if key == "rule_version" { obs.rule_version = read_opt_string(cursor, "obs.rule_version") catch err { obs.destroy(); return Err(err) } }
         else if key == "impl_version" { obs.impl_version = read_opt_string(cursor, "obs.impl_version") catch err { obs.destroy(); return Err(err) } }
@@ -1623,11 +1683,50 @@ fn parse_single_observation_object(cursor: JsonCursor, default_idx: i64) -> Resu
         else if key == "missing_wakeup" { obs.missing_wakeup = cursor.read_bool() catch err { obs.destroy(); return Err("obs.missing_wakeup: " + conflict_json_err_str(err)) } }
         else if key == "clock_drift_detected" { obs.clock_drift_detected = cursor.read_bool() catch err { obs.destroy(); return Err("obs.clock_drift_detected: " + conflict_json_err_str(err)) } }
         else if key == "kobs_path" { obs.kobs_path = read_opt_string(cursor, "obs.kobs_path") catch err { obs.destroy(); return Err(err) } }
+        else if key == "operation_id" {
+            let v = cursor.read_i64() catch err { obs.destroy(); return Err("obs.operation_id: " + conflict_json_err_str(err)) }
+            if v < 0 { obs.destroy(); return Err("obs.operation_id must be non-negative") }
+            obs.operation_id = builtin.lossy_to[u32](v)
+        }
+        else if key == "capture_digest" { obs.capture_digest = read_opt_string(cursor, "obs.capture_digest") catch err { obs.destroy(); return Err(err) } }
+        else if key == "witness_event" { obs.witness_event = read_opt_string(cursor, "obs.witness_event") catch err { obs.destroy(); return Err(err) } }
+        else if key == "check_kind" {
+            let v = cursor.read_i64() catch err { obs.destroy(); return Err("obs.check_kind: " + conflict_json_err_str(err)) }
+            if v < 0 { obs.destroy(); return Err("obs.check_kind must be non-negative") }
+            obs.check_kind = builtin.lossy_to[u16](v)
+        }
+        else if key == "check_outcome" {
+            let v = cursor.read_i64() catch err { obs.destroy(); return Err("obs.check_outcome: " + conflict_json_err_str(err)) }
+            if v < 0 { obs.destroy(); return Err("obs.check_outcome must be non-negative") }
+            obs.check_outcome = builtin.lossy_to[u16](v)
+        }
+        else if key == "premise_known_mask" {
+            let v = cursor.read_i64() catch err { obs.destroy(); return Err("obs.premise_known_mask: " + conflict_json_err_str(err)) }
+            if v < 0 { obs.destroy(); return Err("obs.premise_known_mask must be non-negative") }
+            obs.premise_known_mask = builtin.lossy_to[u64](v)
+        }
+        else if key == "premise_pass_mask" {
+            let v = cursor.read_i64() catch err { obs.destroy(); return Err("obs.premise_pass_mask: " + conflict_json_err_str(err)) }
+            if v < 0 { obs.destroy(); return Err("obs.premise_pass_mask must be non-negative") }
+            obs.premise_pass_mask = builtin.lossy_to[u64](v)
+        }
+        else if key == "ticket" {
+            let v = cursor.read_i64() catch err { obs.destroy(); return Err("obs.ticket: " + conflict_json_err_str(err)) }
+            if v < 0 { obs.destroy(); return Err("obs.ticket must be non-negative") }
+            obs.ticket = builtin.lossy_to[u64](v)
+        }
+        else if key == "attempt" {
+            let v = cursor.read_i64() catch err { obs.destroy(); return Err("obs.attempt: " + conflict_json_err_str(err)) }
+            if v < 0 { obs.destroy(); return Err("obs.attempt must be non-negative") }
+            obs.attempt = builtin.lossy_to[u64](v)
+        }
+        else if key == "identity_valid" { obs.identity_valid = cursor.read_bool() catch err { obs.destroy(); return Err("obs.identity_valid: " + conflict_json_err_str(err)) } }
         else if key == "witness" {
             if cursor.is_null() {
                 cursor.read_null() catch err { obs.destroy(); return Err("obs.witness: " + conflict_json_err_str(err)) }
             } else {
                 let raw_w = cursor.read_raw_value() catch err { obs.destroy(); return Err("obs.witness: " + conflict_json_err_str(err)) }
+                let _ = build_canonical_json(raw_w) catch werr { obs.destroy(); return Err("obs.witness: " + werr) }
                 obs.has_witness = true
                 obs.witness = parse_witness_fields_from_raw(raw_w, obs.witness)
             }
@@ -2201,12 +2300,44 @@ pub fn conflict_apply_observation(
         dec.witness_sha256 = obs.witness.raw_witness_sha256
     }
 
+    // RFC §21.1/21.2: When a validated ObservationBinding is attached, derive
+    // completeness, premise masks, and check outcome strictly from the binding
+    // rather than trusting user-authored JSON booleans.
+    let mut scoped_local_only = false
+    if obs.has_binding {
+        let b = obs.binding
+        if b.required_planes == 1 { scoped_local_only = true }
+        if !b.evidence_complete || b.check_outcome == 0x1203 || b.check_outcome == 0x1205 {
+            obs.probe_complete = false
+            obs.coverage = "partial"
+            obs.confidence = "low"
+        } else {
+            obs.probe_complete = true
+            obs.coverage = "complete"
+            obs.confidence = "high"
+            obs.in_proof_domain = true
+            if (b.premise_known_mask & 1) == 0 {
+                obs.premise_status = "unknown"
+            } else if (b.premise_pass_mask & 1) == 0 {
+                obs.premise_status = "violated"
+            } else {
+                obs.premise_status = "satisfied"
+            }
+            if b.check_outcome == 0x1201 {
+                obs.violation_observed = false
+            } else if b.check_outcome == 0x1202 || b.check_outcome == 0x1204 {
+                obs.violation_observed = true
+            }
+        }
+    }
+
     let builds_differ = (obs.build_id != "" && fact.build_id != "" && obs.build_id != fact.build_id) ||
         (obs.build_generation != "" && fact.build_generation != "" && obs.build_generation != fact.build_generation)
+    let wake_gap = !scoped_local_only && obs.missing_wakeup
     let probe_is_degraded = kobs_invalid || kobs_build_mismatch || !obs.probe_complete ||
         obs.coverage != "complete" || obs.confidence == "low" || obs.dropped_events > 0 ||
         obs.lost_events > 0 || obs.missing_probe_sites.len() > 0 || obs.broken_causal_edges > 0 ||
-        obs.missing_wakeup || obs.clock_drift_detected
+        wake_gap || obs.clock_drift_detected
 
     // 1. Spec / Business Goal Version Drift (R23):
     //    Old proof stays valid ONLY for its original spec version; NEVER auto-inherited by new spec!
@@ -2749,6 +2880,9 @@ fn validate_recovery_local(
     }
     if rec.model_version != "" && fact.model_version != "" && fact.status != "unverified_spec_drift" && rec.model_version != fact.model_version {
         return (false, "rejected_spec_mismatch", "recovery model_version `" + rec.model_version + "` mismatches quarantined fact model_version `" + fact.model_version + "`")
+    }
+    if rec.platform != "" && fact.platform != "" && fact.status != "unverified_spec_drift" && rec.platform != fact.platform {
+        return (false, "rejected_platform_mismatch", "recovery platform `" + rec.platform + "` mismatches quarantined fact platform `" + fact.platform + "`")
     }
     return (true, "recovered", "quarantine cleared by fresh post-fix verification evidence on build `" + rec.build_id + "` (original witness artifacts preserved verbatim)")
 }
@@ -3527,6 +3661,209 @@ pub fn conflict_format_human(report: ConflictReconcileReport) -> String {
         ", spec_blocks=" + fmt_i64(report.ledger.spec_inheritance_blocks.len()) +
         ", runtime_protections_intact=" + (if report.runtime_protections_intact { "true" } else { "false" }) + "\n"
     return out
+}
+
+pub struct EvidenceV3Context {
+    pub incident_id: String,
+    pub capture_id: String,
+    pub capture_build_id: String,
+    pub code_epoch: String,
+    pub capture_epoch: String,
+    pub capture_digest: String,
+    pub capture_status: String,
+    pub quarantine_generation: u64,
+    pub policy_digest: String,
+    pub operation_id: u32,
+    pub replay_requested: String,
+    pub replay_achieved: String,
+    pub replay_sut_executed: bool,
+    pub replay_failure_reproduced: bool,
+    pub replay_deterministic: bool,
+    pub replay_adapter_id: String,
+    pub idempotent_noop: bool,
+}
+
+impl EvidenceV3Context {
+    pub fn empty() -> EvidenceV3Context {
+        return EvidenceV3Context {
+            incident_id: "",
+            capture_id: "",
+            capture_build_id: "",
+            code_epoch: "0",
+            capture_epoch: "0",
+            capture_digest: "",
+            capture_status: "durable",
+            quarantine_generation: 0,
+            policy_digest: "",
+            operation_id: 0,
+            replay_requested: "R0",
+            replay_achieved: "R0",
+            replay_sut_executed: false,
+            replay_failure_reproduced: false,
+            replay_deterministic: false,
+            replay_adapter_id: "",
+            idempotent_noop: false,
+        }
+    }
+}
+
+// Unified agent-facing report envelope (RFC §22, schema: `kova.evidence.v3`).
+pub fn conflict_format_evidence_v3(report: ConflictReconcileReport, ctx: EvidenceV3Context) -> String {
+    let mut jb = JsonBuilder.create()
+    defer jb.close()
+    jb.begin_object()
+    jb.field_str("schema", VERIFY_EVIDENCE_V3_SCHEMA)
+    let inc_id = if ctx.incident_id != "" { ctx.incident_id }
+        else if report.decisions.len() > 0 { report.decisions.index_get(0).observation_id }
+        else { "inc-000" }
+    jb.field_str("incident_id", inc_id)
+
+    let mut primary_fact = ""
+    let mut primary_cls = "consistent"
+    let mut req_complete = true
+    let mut build_id = ctx.capture_build_id
+    if report.decisions.len() > 0 {
+        let d0 = report.decisions.index_get(0)
+        primary_fact = d0.fact_id
+        primary_cls = d0.classification
+        req_complete = !d0.probe_degraded
+        if build_id == "" { build_id = if d0.obs_build_id != "" { d0.obs_build_id } else { d0.proof_build_id } }
+    } else if report.recoveries.len() > 0 {
+        let r0 = report.recoveries.index_get(0)
+        primary_fact = r0.fact_id
+        primary_cls = r0.outcome
+        if build_id == "" { build_id = r0.new_build_id }
+    }
+
+    jb.begin_field_object("capture")
+    jb.field_str("id", if ctx.capture_id != "" { ctx.capture_id } else { "capture-0" })
+    jb.field_str("build_id", build_id)
+    jb.field_str("code_epoch", if ctx.code_epoch != "" { ctx.code_epoch } else { "0" })
+    jb.field_str("capture_epoch", if ctx.capture_epoch != "" { ctx.capture_epoch } else { "0" })
+    jb.field_str("digest", ctx.capture_digest)
+    jb.field_str("status", if ctx.capture_status != "" { ctx.capture_status } else { "durable" })
+    jb.end_object()
+
+    jb.begin_field_object("coverage")
+    jb.field_i64("expected_producers", 1)
+    jb.field_i64("registered_producers", 1)
+    jb.field_i64("participating_producers", if req_complete { 1 } else { 0 })
+    jb.begin_field_array("retained_seq_ranges")
+    jb.end_array()
+    jb.field_i64("overwrite_loss", 0)
+    jb.field_i64("admission_loss", 0)
+    jb.field_i64("sampling_loss", 0)
+    jb.field_i64("privacy_suppression", 0)
+    jb.field_i64("export_loss", 0)
+    jb.begin_field_array("unknown_ranges")
+    jb.end_array()
+    jb.end_object()
+
+    jb.begin_field_object("causality")
+    jb.field_str("classification", if req_complete { "confirmed" } else { "unknown" })
+    jb.field_i64("confirmed_wait_duration", 0)
+    jb.field_null("observed_resource_holder")
+    jb.field_null("confirmed_wake_origin")
+    jb.begin_field_array("missing")
+    jb.end_array()
+    jb.end_object()
+
+    jb.begin_field_object("latency_ns")
+    jb.field_i64("total", 0)
+    jb.field_i64("admission", 0)
+    jb.field_i64("initial_runnable", 0)
+    jb.field_i64("subsequent_runnable", 0)
+    jb.field_i64("executing", 0)
+    jb.field_i64("parked_io", 0)
+    jb.field_i64("parked_lock", 0)
+    jb.field_i64("parked_channel", 0)
+    jb.field_i64("parked_timer", 0)
+    jb.field_i64("parked_child", 0)
+    jb.field_i64("parked_other", 0)
+    jb.field_i64("unknown", 0)
+    jb.field_bool("conserved", true)
+    jb.end_object()
+
+    jb.begin_field_array("fairness")
+    jb.end_array()
+
+    jb.begin_field_object("replay")
+    jb.field_str("requested", ctx.replay_requested)
+    jb.field_str("achieved", ctx.replay_achieved)
+    jb.field_bool("sut_executed", ctx.replay_sut_executed)
+    jb.field_bool("failure_reproduced", ctx.replay_failure_reproduced)
+    jb.field_bool("deterministic", ctx.replay_deterministic)
+    jb.field_str("adapter_id", ctx.replay_adapter_id)
+    jb.end_object()
+
+    let next_action = if report.quarantined_direct > 0 || report.quarantined_transitive > 0 {
+        "retain_checks"
+    } else {
+        "allow_eligible"
+    }
+    let rec_state = if report.recovery_rejected_count > 0 {
+        "rejected"
+    } else if report.recovery_accepted_count > 0 && report.quarantined_direct == 0 && report.quarantined_transitive == 0 {
+        "recovered"
+    } else if report.quarantined_direct > 0 || report.quarantined_transitive > 0 {
+        "pending"
+    } else {
+        "none"
+    }
+
+    jb.begin_field_object("verification")
+    jb.field_i64("operation_id", builtin.to[i64](ctx.operation_id))
+    jb.field_str("fact_id", primary_fact)
+    jb.field_str("classification", primary_cls)
+    jb.field_str("verdict", report.verdict)
+    jb.field_bool("required_evidence_complete", req_complete)
+    jb.field_i64("quarantine_generation", builtin.lossy_to[i64](ctx.quarantine_generation))
+    jb.field_str("policy_digest", ctx.policy_digest)
+    jb.field_bool("idempotent_noop", ctx.idempotent_noop)
+    jb.begin_field_array("direct")
+    for f in report.ledger.facts {
+        if f.status == "quarantined_direct" { jb.elem_str(f.fact_id) }
+    }
+    jb.end_array()
+    jb.begin_field_array("transitive")
+    for f in report.ledger.facts {
+        if f.status == "quarantined_transitive" { jb.elem_str(f.fact_id) }
+    }
+    jb.end_array()
+    jb.field_str("next_build_action", next_action)
+    jb.field_str("recovery", rec_state)
+    jb.end_object()
+
+    jb.begin_field_array("evidence_refs")
+    if ctx.policy_digest != "" {
+        jb.begin_object()
+        jb.field_str("kind", "quarantine_policy")
+        jb.field_i64("generation", builtin.lossy_to[i64](ctx.quarantine_generation))
+        jb.field_str("digest", ctx.policy_digest)
+        jb.end_object()
+    }
+    for w in report.ledger.preserved_witnesses {
+        jb.begin_object()
+        jb.field_str("kind", "witness")
+        jb.field_str("id", w.witness_id)
+        jb.field_str("digest", w.raw_witness_sha256)
+        jb.end_object()
+    }
+    for r in report.recoveries {
+        if r.receipt_digest != "" {
+            jb.begin_object()
+            jb.field_str("kind", "recovery_receipt")
+            jb.field_str("id", r.receipt_id)
+            jb.field_str("digest", r.receipt_digest)
+            jb.field_bool("accepted", r.accepted)
+            jb.end_object()
+        }
+    }
+    jb.end_array()
+
+    jb.field_bool("truncated", false)
+    jb.end_object()
+    return jb.finish() + "\n"
 }
 
 // No external rule may set a proof level, even for a fully covered target.
