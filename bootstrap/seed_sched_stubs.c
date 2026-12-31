@@ -1,5 +1,6 @@
 #include "../runtime/native/rt_sched_deque.h"
 #include "../runtime/native/rt_sched_park.h"
+#include "../runtime/native/rt_sched_tpc.h"
 #include "../runtime/native/rt_stackless_internal.h"
 #include "../runtime/native/rt_causal_internal.h"
 #include "../runtime/native/rt_task_local_internal.h"
@@ -41,6 +42,11 @@ uintptr_t kova_mail_consume(_Atomic uintptr_t* head, uintptr_t* tail, _Atomic ui
 void kova_sched_edf_repair(uintptr_t heap, size_t count, size_t index) {
     (void)heap; (void)count; (void)index;
     abort();
+}
+
+uint32_t kova_sched_local_victim(uintptr_t nodes, uint32_t count, uint32_t thief, uint32_t fallback) {
+    (void)nodes; (void)count; (void)thief;
+    return fallback;
 }
 
 uint32_t kova_sched_priority_lane(bool normal, bool high, bool background, bool deadline,
@@ -145,6 +151,27 @@ bool kova_sl_runs_here(keel_sl_sched_t* sched) { (void)sched; return false; }
 
 void kova_sl_park_link_task(void* task) { (void)task; abort(); }
 void kova_sl_park_unlink_task(void* task) { (void)task; abort(); }
+
+int32_t kova_sl_wait_wake_gen(void* task, int32_t status, uint32_t expected_gen) {
+    (void)task; (void)status; (void)expected_gen;
+    abort();
+}
+
+void kova_sl_timer_wheel_wake(void* sched, void* task, uint32_t expected_gen) {
+    (void)sched; (void)task; (void)expected_gen;
+    abort();
+}
+
+int32_t kova_chan1_wait_blocking_slow(void* ch, int64_t value, int64_t* out_slot,
+                                      bool send, bool reserve, void* cancel, int64_t deadline) {
+    (void)ch; (void)value; (void)out_slot; (void)send; (void)reserve; (void)cancel; (void)deadline;
+    abort();
+}
+
+bool kova_slock_push_cleanup(void* lock, int32_t kind) {
+    (void)lock; (void)kind;
+    abort();
+}
 
 int32_t kova_select_arm_stackless(const void* arms, size_t count, void* cancel, int64_t deadline,
                                   size_t* winner_out, void* op, void* ctx,
@@ -525,3 +552,18 @@ int64_t keel_vthread_scope_join(int64_t handle) {
 
 void keel_vthread_scope_destroy(int64_t handle) { keel_vscope_destroy((keel_vscope_t*)(intptr_t)handle); }
 
+
+/* The seed never drives thread-per-core shards or their local reactors. */
+int64_t keel_vthread_local_create(int64_t max_tasks) { (void)max_tasks; abort(); }
+void keel_vthread_scope_cancel(int64_t scope) { (void)scope; abort(); }
+bool keel_vthread_scope_poll(int64_t scope) { (void)scope; abort(); }
+
+keel_reactor_t* kova_reactor_local_create(void) { abort(); }
+
+bool kova_reactor_local_turn(keel_reactor_t* reactor, uint64_t limit_ns) {
+    (void)reactor; (void)limit_ns;
+    abort();
+}
+
+bool kova_reactor_local_signal(keel_reactor_t* reactor) { (void)reactor; abort(); }
+int64_t kova_tpc_pump(int64_t manager) { (void)manager; abort(); }
