@@ -880,3 +880,220 @@ fn test_r1_p1_10_snapshot_into_prealloc() {
     assert_eq(enough.capacity(), 2)
     assert_eq(enough.len(), 2)
 }
+
+// ============================================================================
+// Terra High R2 Regression Tests (4 P1 defects)
+// ============================================================================
+
+@test("R2 P1 #1: missing drain evidence and unknown trends force Inconclusive even when require_complete_telemetry is false")
+fn test_r2_p1_1_mandatory_evidence_ignores_permissive_policy() {
+    let mut policy = CapacityPolicy.experiment1_default()
+    policy.require_complete_telemetry = false
+
+    // Case A: Missing required drain source with require_complete_telemetry = false.
+    let mut reg = SignalRegistry.new(2)
+    assert(reg.register(compaction_desc(1, true)).is_ok())
+    let mut eval = CapacityEvaluator.new(policy)
+    for w in 0..18 {
+        let wu = builtin.lossy_to[u64](w)
+        let ts = (wu + 1) * 60 * SEC_NS
+        let sig = make_debt_signal(1, wu + 1, ts, wu * 100, wu * 100, 0, Reading.Known(0), ConstraintState.Clear)
+        assert(reg.record(SRC_COMPACTION, sig).is_ok())
+        let snap = reg.snapshot(ts)
+        eval.push_window(CapacityWindow {
+            window_index: wu, start_ns: wu * 60 * SEC_NS, end_ns: ts,
+            offered_rps: 100, admitted: 6000, completed: 6000, failed: 0, rejected: 0, unfinished: 0,
+            p50_ns: 5_000_000, p99_ns: 10_000_000, generator_lag_max_ns: 0,
+            logical_bytes_committed: 6000, physical_bytes_written: 6000,
+            maintenance_bytes_generated: 100, maintenance_bytes_retired: 100,
+            is_drain_window: false, registry: move snap,
+        })
+    }
+    let empty_drain = SignalRegistry.new(2).snapshot(19 * 60 * SEC_NS)
+    eval.push_window(CapacityWindow {
+        window_index: 18, start_ns: 18 * 60 * SEC_NS, end_ns: 19 * 60 * SEC_NS,
+        offered_rps: 0, admitted: 0, completed: 0, failed: 0, rejected: 0, unfinished: 0,
+        p50_ns: 0, p99_ns: 0, generator_lag_max_ns: 0,
+        logical_bytes_committed: 0, physical_bytes_written: 0,
+        maintenance_bytes_generated: 0, maintenance_bytes_retired: 0,
+        is_drain_window: true, registry: move empty_drain,
+    })
+    let report_a = eval.evaluate()
+    assert(report_a.verdict.is_inconclusive())
+    assert(!report_a.drain_completed)
+
+    // Case B: Unknown trend (timestamp > i64::MAX) with require_complete_telemetry = false.
+    let big_ts: u64 = 9_223_372_036_854_775_900
+    let mut reg_b = SignalRegistry.new(2)
+    assert(reg_b.register(compaction_desc(1, true)).is_ok())
+    let mut eval_b = CapacityEvaluator.new(policy)
+    for w in 0..18 {
+        let wu = builtin.lossy_to[u64](w)
+        let ts = big_ts + (wu + 1) * 60 * SEC_NS
+        let sig = make_debt_signal(1, wu + 1, ts, wu * 100, wu * 100, 0, Reading.Known(0), ConstraintState.Clear)
+        assert(reg_b.record(SRC_COMPACTION, sig).is_ok())
+        let snap = reg_b.snapshot(ts)
+        eval_b.push_window(CapacityWindow {
+            window_index: wu, start_ns: big_ts + wu * 60 * SEC_NS, end_ns: ts,
+            offered_rps: 100, admitted: 6000, completed: 6000, failed: 0, rejected: 0, unfinished: 0,
+            p50_ns: 5_000_000, p99_ns: 10_000_000, generator_lag_max_ns: 0,
+            logical_bytes_committed: 6000, physical_bytes_written: 6000,
+            maintenance_bytes_generated: 100, maintenance_bytes_retired: 100,
+            is_drain_window: false, registry: move snap,
+        })
+    }
+    let d_end = big_ts + 19 * 60 * SEC_NS
+    assert(reg_b.record(SRC_COMPACTION, make_debt_signal(1, 19, d_end, 1700, 1700, 0, Reading.Known(0), ConstraintState.Clear)).is_ok())
+    let dsnap = reg_b.snapshot(d_end)
+    eval_b.push_window(CapacityWindow {
+        window_index: 18, start_ns: big_ts + 18 * 60 * SEC_NS, end_ns: d_end,
+        offered_rps: 0, admitted: 0, completed: 0, failed: 0, rejected: 0, unfinished: 0,
+        p50_ns: 0, p99_ns: 0, generator_lag_max_ns: 0,
+        logical_bytes_committed: 0, physical_bytes_written: 0,
+        maintenance_bytes_generated: 0, maintenance_bytes_retired: 0,
+        is_drain_window: true, registry: move dsnap,
+    })
+    let report_b = eval_b.evaluate()
+    assert(report_b.verdict.is_inconclusive())
+}
+
+@test("R2 P1 #2: zero admitted with nonzero completed fails outcome conservation as Inconclusive")
+fn test_r2_p1_2_zero_admitted_outcome_mismatch() {
+    let mut reg = SignalRegistry.new(2)
+    assert(reg.register(compaction_desc(1, true)).is_ok())
+    let mut eval = CapacityEvaluator.new(CapacityPolicy.experiment1_default())
+    for w in 0..18 {
+        let wu = builtin.lossy_to[u64](w)
+        let ts = (wu + 1) * 60 * SEC_NS
+        let sig = make_debt_signal(1, wu + 1, ts, wu * 100, wu * 100, 0, Reading.Known(0), ConstraintState.Clear)
+        assert(reg.record(SRC_COMPACTION, sig).is_ok())
+        let snap = reg.snapshot(ts)
+        eval.push_window(CapacityWindow {
+            window_index: wu, start_ns: wu * 60 * SEC_NS, end_ns: ts,
+            offered_rps: 100, admitted: 0, completed: 6000, failed: 0, rejected: 0, unfinished: 0,
+            p50_ns: 5_000_000, p99_ns: 10_000_000, generator_lag_max_ns: 0,
+            logical_bytes_committed: 6000, physical_bytes_written: 6000,
+            maintenance_bytes_generated: 100, maintenance_bytes_retired: 100,
+            is_drain_window: false, registry: move snap,
+        })
+    }
+    let d_end = 19 * 60 * SEC_NS
+    assert(reg.record(SRC_COMPACTION, make_debt_signal(1, 19, d_end, 1700, 1700, 0, Reading.Known(0), ConstraintState.Clear)).is_ok())
+    let dsnap = reg.snapshot(d_end)
+    eval.push_window(CapacityWindow {
+        window_index: 18, start_ns: 18 * 60 * SEC_NS, end_ns: d_end,
+        offered_rps: 0, admitted: 0, completed: 0, failed: 0, rejected: 0, unfinished: 0,
+        p50_ns: 0, p99_ns: 0, generator_lag_max_ns: 0,
+        logical_bytes_committed: 0, physical_bytes_written: 0,
+        maintenance_bytes_generated: 0, maintenance_bytes_retired: 0,
+        is_drain_window: true, registry: move dsnap,
+    })
+    let report = eval.evaluate()
+    assert(report.verdict.is_inconclusive())
+    assert(report.missing_required_signals > 0)
+}
+
+@test("R2 P1 #3: gapped measurement windows cannot masquerade as continuous trend horizon")
+fn test_r2_p1_3_gapped_windows_inconclusive() {
+    let mut reg = SignalRegistry.new(2)
+    assert(reg.register(compaction_desc(1, true)).is_ok())
+    let mut eval = CapacityEvaluator.new(CapacityPolicy.experiment1_default())
+
+    // Window 0: [0s, 60s]. Window 1: [1200s, 1260s] (1140s gap!).
+    let t0 = 60 * SEC_NS
+    assert(reg.record(SRC_COMPACTION, make_debt_signal(1, 1, t0, 100, 100, 0, Reading.Known(0), ConstraintState.Clear)).is_ok())
+    let s0 = reg.snapshot(t0)
+    eval.push_window(CapacityWindow {
+        window_index: 0, start_ns: 0, end_ns: t0,
+        offered_rps: 100, admitted: 6000, completed: 6000, failed: 0, rejected: 0, unfinished: 0,
+        p50_ns: 5_000_000, p99_ns: 10_000_000, generator_lag_max_ns: 0,
+        logical_bytes_committed: 6000, physical_bytes_written: 6000,
+        maintenance_bytes_generated: 100, maintenance_bytes_retired: 100,
+        is_drain_window: false, registry: move s0,
+    })
+    let t1_start = 1200 * SEC_NS
+    let t1_end = 1260 * SEC_NS
+    assert(reg.record(SRC_COMPACTION, make_debt_signal(1, 2, t1_end, 200, 200, 0, Reading.Known(0), ConstraintState.Clear)).is_ok())
+    let s1 = reg.snapshot(t1_end)
+    eval.push_window(CapacityWindow {
+        window_index: 1, start_ns: t1_start, end_ns: t1_end,
+        offered_rps: 100, admitted: 6000, completed: 6000, failed: 0, rejected: 0, unfinished: 0,
+        p50_ns: 5_000_000, p99_ns: 10_000_000, generator_lag_max_ns: 0,
+        logical_bytes_committed: 6000, physical_bytes_written: 6000,
+        maintenance_bytes_generated: 100, maintenance_bytes_retired: 100,
+        is_drain_window: false, registry: move s1,
+    })
+    let d_end = 1320 * SEC_NS
+    assert(reg.record(SRC_COMPACTION, make_debt_signal(1, 3, d_end, 200, 200, 0, Reading.Known(0), ConstraintState.Clear)).is_ok())
+    let ds = reg.snapshot(d_end)
+    eval.push_window(CapacityWindow {
+        window_index: 2, start_ns: t1_end, end_ns: d_end,
+        offered_rps: 0, admitted: 0, completed: 0, failed: 0, rejected: 0, unfinished: 0,
+        p50_ns: 0, p99_ns: 0, generator_lag_max_ns: 0,
+        logical_bytes_committed: 0, physical_bytes_written: 0,
+        maintenance_bytes_generated: 0, maintenance_bytes_retired: 0,
+        is_drain_window: true, registry: move ds,
+    })
+    let report = eval.evaluate()
+    assert(report.verdict.is_inconclusive())
+    assert(report.missing_required_signals > 0)
+}
+
+@test("R2 P1 #4: overlapping 300s window spike (60s -> 360s) is caught by max_consecutive_delta")
+fn test_r2_p1_4_overlapping_trend_spike_caught() {
+    let mut reg = SignalRegistry.new(2)
+    assert(reg.register(compaction_desc(1, true)).is_ok())
+    let mut eval = CapacityEvaluator.new(CapacityPolicy.experiment1_default())
+    let mut gen_t: u64 = 0
+    let mut ret_t: u64 = 0
+    let mut out_d: u64 = 0
+
+    // At w=5 (end=360s), debt spikes to 120 (> 60 limit) while w=0 (end=60s) is 0;
+    // w=4 (end=300s) is 120? Wait: keep w=0 (end=60s) = 0, w=4 (end=300s) = 0, w=5 (end=360s) = 120,
+    // and w=9 (end=600s) = 120, rest 0!
+    // Non-overlapping jump-by-j checks: (60s->360s) vs (360s->660s) — wait, w=0 IS 60s!
+    // To catch a pair skipped by jumping i=j from index 0:
+    // Make index 0 (60s) -> index 5 (360s) = +0 (jumps straight to index 5 = 360s!),
+    // while index 1 (120s) -> index 6 (420s) = +120 (> 60)!
+    for w in 0..18 {
+        let wu = builtin.lossy_to[u64](w)
+        let ts = (wu + 1) * 60 * SEC_NS
+        let target: u64 = if w == 6 { 120 } else { 0 }
+        let g: u64 = 200
+        let r: u64 = out_d + g - target
+        gen_t += g
+        ret_t += r
+        out_d = target
+        let sig = make_debt_signal(1, wu + 1, ts, gen_t, ret_t, out_d, Reading.Known(0), ConstraintState.Clear)
+        assert(reg.record(SRC_COMPACTION, sig).is_ok())
+        let snap = reg.snapshot(ts)
+        eval.push_window(CapacityWindow {
+            window_index: wu, start_ns: wu * 60 * SEC_NS, end_ns: ts,
+            offered_rps: 100, admitted: 6000, completed: 6000, failed: 0, rejected: 0, unfinished: 0,
+            p50_ns: 5_000_000, p99_ns: 10_000_000, generator_lag_max_ns: 0,
+            logical_bytes_committed: 6000, physical_bytes_written: 6000,
+            maintenance_bytes_generated: g, maintenance_bytes_retired: r,
+            is_drain_window: false, registry: move snap,
+        })
+    }
+    let d_end = 19 * 60 * SEC_NS
+    assert(reg.record(SRC_COMPACTION, make_debt_signal(1, 19, d_end, gen_t, ret_t, out_d, Reading.Known(0), ConstraintState.Clear)).is_ok())
+    let ds = reg.snapshot(d_end)
+    eval.push_window(CapacityWindow {
+        window_index: 18, start_ns: 18 * 60 * SEC_NS, end_ns: d_end,
+        offered_rps: 0, admitted: 0, completed: 0, failed: 0, rejected: 0, unfinished: 0,
+        p50_ns: 0, p99_ns: 0, generator_lag_max_ns: 0,
+        logical_bytes_committed: 0, physical_bytes_written: 0,
+        maintenance_bytes_generated: 0, maintenance_bytes_retired: 0,
+        is_drain_window: true, registry: move ds,
+    })
+    let report = eval.evaluate()
+    // Median slope is 0, peak (120) << ceiling (8192), drain is 0,
+    // YET overlapping pair (120s -> 420s) has growth +120 > 60 -> UnsustainableDebt!
+    assert(report.p99_within_slo)
+    assert(report.verdict.is_unsustainable_debt())
+    assert(match report.debt_trends.as_slice()[0].max_consecutive_growth {
+        Reading.Known(g) => g == 120,
+        _ => false,
+    })
+}

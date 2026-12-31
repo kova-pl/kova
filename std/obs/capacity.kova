@@ -533,7 +533,7 @@ fn max_consecutive_delta(xs: []i64, ys: []i64, unit_span: i64) -> Reading[i64] {
             max_growth = scaled
             found = true
         }
-        i = j
+        i += 1
     }
     if !found {
         return Reading.Unknown(UnknownReason.Incomplete)
@@ -617,23 +617,36 @@ pub fn evaluate_capacity(policy: CapacityPolicy, windows: []CapacityWindow) -> C
     let mut maint_ret_total: u64 = 0
     let mut saturated = false
     let mut missing_required: i64 = 0
+    let mut missing_mandatory: i64 = 0
     let mut first_unknown: Option[UnknownReason] = None
+    let mut continuous_horizon = true
+    let mut prev_end_ns: u64 = 0
 
     // Collect union of required source IDs seen across measurement windows.
     let mut required_ids = Vec[u64].new()
     for mi in 0..m_count {
         let wi = m_idxs[mi]
+        let w_start_ns = windows[wi].start_ns
+        let w_end_ns = windows[wi].end_ns
+        if w_end_ns <= w_start_ns || (mi > 0 && w_start_ns != prev_end_ns) {
+            continuous_horizon = false
+            missing_required += 1
+            missing_mandatory += 1
+            if first_unknown.is_none() {
+                first_unknown = Some(UnknownReason.Incomplete)
+            }
+        }
+        prev_end_ns = w_end_ns
         if windows[wi].p50_ns > p50_max { p50_max = windows[wi].p50_ns }
         if windows[wi].p99_ns > p99_max { p99_max = windows[wi].p99_ns }
         let outcome_total = windows[wi].completed
             .saturating_add(windows[wi].failed)
             .saturating_add(windows[wi].unfinished)
-        if windows[wi].offered_rps > 0 {
-            if windows[wi].admitted > 0 && outcome_total != windows[wi].admitted {
-                missing_required += 1
-                if first_unknown.is_none() {
-                    first_unknown = Some(UnknownReason.Incomplete)
-                }
+        if windows[wi].offered_rps > 0 && outcome_total != windows[wi].admitted {
+            missing_required += 1
+            missing_mandatory += 1
+            if first_unknown.is_none() {
+                first_unknown = Some(UnknownReason.Incomplete)
             }
         }
         match success_bps_for_counts(
@@ -648,6 +661,7 @@ pub fn evaluate_capacity(policy: CapacityPolicy, windows: []CapacityWindow) -> C
             },
             Reading.Unknown(reason) => {
                 missing_required += 1
+                missing_mandatory += 1
                 if first_unknown.is_none() {
                     first_unknown = Some(reason)
                 }
@@ -671,11 +685,13 @@ pub fn evaluate_capacity(policy: CapacityPolicy, windows: []CapacityWindow) -> C
         }
     }
 
-    // Complete trend-window horizon check (`span >= min_trend_windows * trend_window_ns`).
+    // Complete trend-window horizon check requires contiguous, positive-duration windows.
     let first_start_ns = windows[m_idxs[0]].start_ns
     let last_end_ns = windows[m_idxs[m_count - 1]].end_ns
-    let covered_ns = if last_end_ns >= first_start_ns { last_end_ns - first_start_ns } else { 0 }
-    let complete_trend_intervals: i64 = if policy.trend_window_ns > 0 {
+    let covered_ns = if continuous_horizon && last_end_ns >= first_start_ns { last_end_ns - first_start_ns } else { 0 }
+    let complete_trend_intervals: i64 = if !continuous_horizon {
+        0
+    } else if policy.trend_window_ns > 0 {
         match u64_to_i64_opt(covered_ns / policy.trend_window_ns) {
             Some(v) => v,
             None => 0,
@@ -699,6 +715,7 @@ pub fn evaluate_capacity(policy: CapacityPolicy, windows: []CapacityWindow) -> C
     }
     if trend_span_opt.is_none() || policy.trend_window_ns == 0 {
         missing_required += 1
+        missing_mandatory += 1
         if first_unknown.is_none() {
             first_unknown = Some(UnknownReason.Incomplete)
         }
@@ -863,7 +880,7 @@ pub fn evaluate_capacity(policy: CapacityPolicy, windows: []CapacityWindow) -> C
             None => theil_sen_slope_scaled(age_xs.as_slice(), age_ys.as_slice(), trend_span_i64),
         }
 
-        // Propagate ANY unavailable required trend into missing_required -> Inconclusive.
+        // Propagate ANY unavailable required trend into missing_mandatory -> Inconclusive.
         match debt_slope {
             Reading.Known(slope) => {
                 if slope > policy.max_debt_slope_per_trend_window {
@@ -872,6 +889,7 @@ pub fn evaluate_capacity(policy: CapacityPolicy, windows: []CapacityWindow) -> C
             },
             Reading.Unknown(reason) => {
                 missing_required += 1
+                missing_mandatory += 1
                 if first_unknown.is_none() {
                     first_unknown = Some(reason)
                 }
@@ -886,6 +904,7 @@ pub fn evaluate_capacity(policy: CapacityPolicy, windows: []CapacityWindow) -> C
             Reading.Unknown(reason) => {
                 if complete_trend_intervals >= 1 || policy.min_trend_windows > 0 {
                     missing_required += 1
+                    missing_mandatory += 1
                     if first_unknown.is_none() {
                         first_unknown = Some(reason)
                     }
@@ -901,6 +920,7 @@ pub fn evaluate_capacity(policy: CapacityPolicy, windows: []CapacityWindow) -> C
             Reading.Unknown(reason) => {
                 if policy.require_oldest_age {
                     missing_required += 1
+                    missing_mandatory += 1
                     if first_unknown.is_none() {
                         first_unknown = Some(reason)
                     }
@@ -949,6 +969,7 @@ pub fn evaluate_capacity(policy: CapacityPolicy, windows: []CapacityWindow) -> C
             match windows[di].registry.find(sid) {
                 None => {
                     missing_required += 1
+                    missing_mandatory += 1
                     if first_unknown.is_none() {
                         first_unknown = Some(UnknownReason.Incomplete)
                     }
@@ -957,6 +978,7 @@ pub fn evaluate_capacity(policy: CapacityPolicy, windows: []CapacityWindow) -> C
                 Some(entry) => {
                     if !entry.has_latest {
                         missing_required += 1
+                        missing_mandatory += 1
                         if first_unknown.is_none() {
                             first_unknown = Some(UnknownReason.Incomplete)
                         }
@@ -965,6 +987,7 @@ pub fn evaluate_capacity(policy: CapacityPolicy, windows: []CapacityWindow) -> C
                     }
                     if !entry.latest.is_fresh(d_end_ns, entry.descriptor.max_age_ns) {
                         missing_required += 1
+                        missing_mandatory += 1
                         if first_unknown.is_none() {
                             first_unknown = Some(UnknownReason.Stale)
                         }
@@ -973,6 +996,7 @@ pub fn evaluate_capacity(policy: CapacityPolicy, windows: []CapacityWindow) -> C
                     }
                     if expected_gen != 0 && entry.latest.generation != expected_gen {
                         missing_required += 1
+                        missing_mandatory += 1
                         if first_unknown.is_none() {
                             first_unknown = Some(UnknownReason.CounterReset)
                         }
@@ -982,6 +1006,7 @@ pub fn evaluate_capacity(policy: CapacityPolicy, windows: []CapacityWindow) -> C
                     match entry.latest.debt {
                         Reading.Unknown(reason) => {
                             missing_required += 1
+                            missing_mandatory += 1
                             if first_unknown.is_none() {
                                 first_unknown = Some(reason)
                             }
@@ -1000,15 +1025,18 @@ pub fn evaluate_capacity(policy: CapacityPolicy, windows: []CapacityWindow) -> C
     }
 
     // Precedence:
-    // 1. Insufficient complete trend intervals -> Inconclusive.
-    // 2. Missing required telemetry / unknown trends / missing drain evidence -> Inconclusive.
-    // 3. Conservation violation -> ConservationViolated.
-    // 4. Foreground saturation / SLA breach -> Saturated.
-    // 5. Debt ceiling / positive slope / age drift -> UnsustainableDebt.
-    // 6. Missing drain when required -> Inconclusive(Incomplete).
-    // 7. Drain residual debt / unfinished work -> RecoveryFailed.
-    // 8. Otherwise -> Sustainable!
-    let verdict: CapacityVerdict = if policy.require_complete_telemetry && missing_required > 0 {
+    // 1. Mandatory missing evidence (unknown trends, missing/stale/reset drain,
+    //    outcome accounting mismatch, non-contiguous horizon) ALWAYS -> Inconclusive,
+    //    independent of `require_complete_telemetry`.
+    // 2. Remaining missing telemetry when `require_complete_telemetry` -> Inconclusive.
+    // 3. Insufficient complete trend intervals -> Inconclusive.
+    // 4. Conservation violation -> ConservationViolated.
+    // 5. Foreground saturation / SLA breach -> Saturated.
+    // 6. Debt ceiling / positive slope / age drift -> UnsustainableDebt.
+    // 7. Missing drain when required -> Inconclusive(Incomplete).
+    // 8. Drain residual debt / unfinished work -> RecoveryFailed.
+    // 9. Otherwise -> Sustainable!
+    let verdict: CapacityVerdict = if missing_mandatory > 0 || (policy.require_complete_telemetry && missing_required > 0) {
         CapacityVerdict.Inconclusive(first_unknown ?? UnknownReason.Incomplete)
     } else if complete_trend_intervals < policy.min_trend_windows || m_count < 2 {
         CapacityVerdict.Inconclusive(UnknownReason.Incomplete)
