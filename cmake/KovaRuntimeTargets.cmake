@@ -324,6 +324,7 @@ add_library(kova_rt_sys_objects OBJECT
     runtime/native/rt_sched_obs.c
     runtime/native/rt_sched_dispatch.c
     runtime/native/rt_sched_extensions.c
+    runtime/native/rt_execution_facts.c
     runtime/native/rt_io.c
     runtime/native/kova_pal_io.c
     runtime/native/kova_pal_net.c
