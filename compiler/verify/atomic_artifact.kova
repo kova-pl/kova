@@ -1,0 +1,69 @@
+// S6 recorder boundary. The admission service pins the compiler-owned decoded
+// instruction manifest independently of the candidate target program.
+package stage1.verify.atomic_artifact
+
+import std.collections.{Vec}
+import std.crypto.{blake3_hex, sha256_hex_slice}
+import stage1.verify.evidence_graph.{frame}
+import stage1.verify.herd7_m2.{atom_int}
+
+pub struct InstructionSpan {
+    pub source_event_id: i64,
+    pub cbpir_id: String,
+    pub symbol: String,
+    pub section: String,
+    pub thread_id: i64,
+    pub ordinal: i64,
+    pub start: i64,
+    pub end: i64,
+    pub decoded_digest: String,
+    pub interval_sha256: String,
+}
+
+pub struct AtomicArtifact {
+    pub artifact: Vec[u8],
+    pub object: Vec[u8],
+    pub linked_text: Vec[u8],
+    pub text_offset: i64,
+    pub spans: Vec[InstructionSpan],
+    pub build_id: String,
+    pub code_epoch: String,
+    pub backend: String,
+    pub target_triple: String,
+    pub target_cpu: String,
+    pub target_features: String,
+    pub target_abi_digest: String,
+    pub compiler_digest: String,
+    pub codegen_config_digest: String,
+    pub model_rules_digest: String,
+    pub relocation_digest: String,
+    pub address_digest: String,
+}
+
+pub fn provenance_digest(a: AtomicArtifact) -> Result[String,String] {
+    if a.artifact.len() == 0 || a.object.len() == 0 || a.linked_text.len() == 0 ||
+        a.text_offset < 0 || a.text_offset > a.artifact.len()-a.linked_text.len() ||
+        a.build_id == "" || a.code_epoch == "" || a.backend == "" || a.target_cpu == "" ||
+        a.target_abi_digest.len() != 64 || a.compiler_digest.len() != 64 ||
+        a.model_rules_digest.len() != 64 || a.codegen_config_digest.len() != 64 ||
+        a.relocation_digest.len() != 64 || a.address_digest.len() != 64 { return Err("incomplete artifact binding") }
+    let text = a.linked_text.as_slice()
+    for i in 0..text.len() {
+        if text[i] != a.artifact[a.text_offset+i] { return Err("linked text does not match artifact") }
+    }
+    let mut data = frame("kova.atomic.provenance.v1") + atom_int(a.text_offset) +
+        frame(a.relocation_digest) + frame(a.address_digest)
+    let mut pos = 0
+    for s in a.spans.as_slice() {
+        if s.start != pos || s.end <= pos || s.end > text.len() || s.cbpir_id == "" || s.symbol == "" ||
+            s.section == "" || s.source_event_id < 0 || s.interval_sha256 != sha256_hex_slice(text[pos..s.end]) {
+            return Err("missing or stale machine instruction interval")
+        }
+        data += atom_int(s.source_event_id) + frame(s.cbpir_id) + frame(s.symbol) + frame(s.section) +
+            atom_int(s.thread_id) + atom_int(s.ordinal) + atom_int(pos) + atom_int(s.end) +
+            frame(s.decoded_digest) + frame(s.interval_sha256)
+        pos = s.end
+    }
+    if pos != text.len() { return Err("unaccounted machine instructions") }
+    return Ok(blake3_hex(data))
+}
