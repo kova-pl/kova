@@ -30,7 +30,7 @@ static bool copy_shard(kpgo_header *h, uint32_t id, uint64_t *out) {
         // Sample loop exits before entries. Concurrent forward progress
         // must not turn an interrupted loop into more exits than entries.
         for (uint32_t j = h->counters; j-- > 0;)
-            out[3 + j] = atomic_load_explicit(&s->data[j], memory_order_relaxed);
+            out[3 + j] = atomic_load_explicit(&s->data[j], memory_order_acquire);
         kpgo_icp_cache *c = (kpgo_icp_cache *)(s->data + h->counters);
         uint64_t *p = out + 3 + h->counters;
         for (uint32_t j = 0; j < h->icp_sites; ++j, ++c, p += 10) {

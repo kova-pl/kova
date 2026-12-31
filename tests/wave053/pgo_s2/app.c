@@ -111,6 +111,7 @@ int32_t train_fixture(void) {
         after_flush();
         return 0;
     }
+    if (!strcmp(mode, "broken_loop")) kpgo_increment(t, 8);
     if (!strcmp(mode, "early")) _Exit(33);
     if (!strcmp(mode, "threaded") || !strcmp(mode, "capacity")) {
         pthread_t threads[4];

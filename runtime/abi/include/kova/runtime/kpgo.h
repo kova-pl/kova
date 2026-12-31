@@ -69,7 +69,8 @@ static inline void kpgo_increment(kpgo_tls_state worker, uint32_t offset) {
         return;
     }
 #endif
-    atomic_store_explicit(slot, old + 1, memory_order_relaxed);
+    // An observed loop exit publishes the preceding entry increment.
+    atomic_store_explicit(slot, old + 1, memory_order_release);
 }
 
 // Only compound updates need a revision. Readers retry if an update

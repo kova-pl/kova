@@ -110,7 +110,7 @@ class Profiles(Scratch):
             self.assertEqual(u64(data, 160), 3 if status == 0 else 1)
         return data
 
-    def verify(self, path, recovered=False, workers=1, early=False, overflow=False, loss=False, max_alloc=False):
+    def verify(self, path, recovered=False, workers=1, early=False, overflow=False, loss=False, max_alloc=False, missing_loop=False):
         data = path.read_bytes()
         self.assertEqual(data[:6], b"KPGO\x02\0")
         self.assertEqual(len(data), u64(data, 16))
@@ -136,8 +136,11 @@ class Profiles(Scratch):
         self.assertEqual(struct.unpack("<IQQ", rows[3]), (2, 50, 50))
         self.assertEqual(struct.unpack_from("<QQQ", rows[4]), (99 + workers, 6, 1))
         self.assertEqual(u64(rows[4], 56), 93 + workers)
-        self.assertEqual(struct.unpack("<QQQ", rows[5]), (1, 0, 1))
-        self.assertEqual(u32(data, 28), 7 - int(overflow or max_alloc))
+        if missing_loop:
+            self.assertNotIn(5, rows)
+        else:
+            self.assertEqual(struct.unpack("<QQQ", rows[5]), (1, 0, 1))
+        self.assertEqual(u32(data, 28), 7 - int(overflow or max_alloc or missing_loop))
         if max_alloc:
             maximum = (1 << 64) - 1
             self.assertEqual(struct.unpack_from("<QQQH", rows[6]), (1, maximum, maximum, 65))
@@ -155,6 +158,12 @@ class Profiles(Scratch):
                 self.train(mode)
                 self.verify(self.output, workers=5 if mode == "threaded" else 1,
                             loss=mode == "capacity", overflow=mode == "overflow")
+
+    def test_inconsistent_loop_is_local(self):
+        raw = self.train("broken_loop", 35)
+        self.assertGreaterEqual(u64(raw, 168), 2)
+        self.run_tool("./recover-bin")
+        self.verify(self.recovered, recovered=True, missing_loop=True)
 
     def test_site_local_overflow(self):
         self.train("max_alloc")

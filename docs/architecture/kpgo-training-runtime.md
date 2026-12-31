@@ -61,7 +61,9 @@ kinds and `member.c` for the archive entry example.
 5. Hoist a copy of `kpgo_tls` at worker entry. Use `kpgo_increment` for an
    entry or selected edge. Null bases disable probes during bootstrap. The
    producer is responsible for in-range constant offsets. A writer uses
-   relaxed atomic load/add/store on its own cells. The arm64 C fixture checks
+   a relaxed load and release store on its own cells. Checkpoints acquire
+   exits before entries. The reducer omits a loop if any shard has more
+   exits than entries and marks the profile incomplete. The arm64 C fixture checks
    for an increment and the absence of calls with the base already available.
    Platform TLS resolution can add instructions at base acquisition.
 6. Call `kpgo_worker_leave` after the last probe on each additional worker,
