@@ -6,6 +6,7 @@
 //! Debug ORC JITLink!
 package kova_stage1
 
+import std.fs.{OsFs}
 import stage1.pgo.kpgo_codec.{kpgo_index, KpgoCounts, KpgoIndex}
 import stage1.diagnostics.repair.{diagnostic_recipe_hint}
 import stage1.pgo.kpgo_ir.{kpgo_instrument, kpgo_annotate}
@@ -879,6 +880,7 @@ fn qbuild_register_file_from_disk(db: QueryDb, path: String, target: String) -> 
     let st = query_stat_file(path)
     if !st.exists { return Err("file not found: " + path) }
     let raw = copy_string(unsafe { keel_read_file(path) })
+    let st_after = query_stat_file(path)
     if ends_with(path, ".bmeta") {
         let content = build_json_text(raw, "declarations")
         let summary = build_json_raw(raw, "summary")
@@ -893,7 +895,24 @@ fn qbuild_register_file_from_disk(db: QueryDb, path: String, target: String) -> 
             return Err(FACT_OWNERSHIP_ERROR)
         }
     }
-    return scan_register_input(db, copy_string(path), raw, st.mtime_ns, st.size, target)
+    let (fid, text) = scan_register_input(db, copy_string(path), raw, st.mtime_ns, st.size, target)?
+    let complete_read = str_len(raw) == st_after.size
+    if !ends_with(path, ".bmeta") && query_stat_same_identity(st, st_after) && complete_read {
+        let idx = qdb_i64(fid)
+        if idx >= 0 && idx < db.files.len() {
+            let mut files = db.files
+            let mut entry = files.index_get(idx)
+            entry.size = st.size
+            entry.mtime_ns = st.mtime_ns
+            entry.device = st.device
+            entry.inode = st.inode
+            entry.ctime_ns = st.ctime_ns
+            entry.mode = st.mode
+            entry.has_identity = true
+            files.index_set(idx, entry)
+        }
+    }
+    return Ok((fid, text))
 }
 
 fn qbuild_compute_topo_order(db: QueryDb) -> Result[DomainVec[u32], String] {
@@ -2467,26 +2486,29 @@ fn qbuild_link_cache_rel(output_abs: String) -> String {
     return "m22-link/" + blake3_hex(output_abs) + ".fp"
 }
 
-fn qbuild_link_matches_cached(cas_root: String, output: String, output_abs: String, link_fp: String) -> bool {
-    if str_eq(cas_root, "") || str_eq(link_fp, "") { return false }
+fn qbuild_link_matches_cached(cas_root: String, output: String, output_abs: String, link_fp: String) -> Option[QueryFileStat] {
+    if str_eq(cas_root, "") || str_eq(link_fp, "") { return None }
     let out_st = query_stat_file(output)
-    if !out_st.exists || out_st.size <= 0 { return false }
-    let expected = link_fp + "|" + i64_text(out_st.size) + "|" + i64_text(out_st.mtime_ns)
-    let fs = BuildCacheFs.open(cas_root) catch { return false }
+    if !out_st.exists || out_st.size <= 0 || !query_stat_has_trusted_identity(out_st) { return None }
+    let expected = link_fp + "|idv1|" + query_stat_format_identity(out_st)
+    let fs = BuildCacheFs.open(cas_root) catch { return None }
     defer fs.destroy()
-    let data = fs.read_bytes(qbuild_link_cache_rel(output_abs), 512) catch { return false }
+    let data = fs.read_bytes(qbuild_link_cache_rel(output_abs), 1024) catch { return None }
     defer data.drop()
-    let stored = data.to_str() catch { return false }
-    return str_eq(stored, expected)
+    let stored = data.to_str() catch { return None }
+    if !str_eq(stored, expected) { return None }
+    return Some(out_st)
 }
 
-fn qbuild_write_link_cache(cas_root: String, output: String, output_abs: String, link_fp: String) -> void {
+fn qbuild_write_link_cache_verified(cas_root: String, output: String, output_abs: String,
+                                    link_fp: String, expected_st: QueryFileStat) -> void {
     if str_eq(cas_root, "") || str_eq(link_fp, "") { return }
+    if !query_stat_has_trusted_identity(expected_st) { return }
     let out_st = query_stat_file(output)
-    if !out_st.exists || out_st.size <= 0 { return }
+    if !out_st.exists || out_st.size <= 0 || !query_stat_same_identity(out_st, expected_st) { return }
     let link_dir = host_path_join(cas_root, "m22-link")
     if !qbuild_ensure_dir(link_dir) { return }
-    let payload = link_fp + "|" + i64_text(out_st.size) + "|" + i64_text(out_st.mtime_ns)
+    let payload = link_fp + "|idv1|" + query_stat_format_identity(expected_st)
     let bytes = DomainBytes.from_str(payload) catch { return }
     defer bytes.drop()
     let fs = BuildCacheFs.open(cas_root) catch { return }
@@ -2494,12 +2516,199 @@ fn qbuild_write_link_cache(cas_root: String, output: String, output_abs: String,
     fs.write_bytes_atomic(qbuild_link_cache_rel(output_abs), bytes) catch {}
 }
 
+struct QbuildOutputLock {
+    fs: BuildCacheFs,
+    lock: i64,
+}
+
+fn qbuild_output_lock_root() -> String {
+    if host_os() == "windows" {
+        let real_base = unsafe { keel_rt_host_realpath("C:\\ProgramData") }
+        let base = if str_eq(real_base, "") { "C:\\ProgramData" } else { real_base }
+        return host_path_join(base, "kova-pub-locks")
+    }
+    let real_tmp = unsafe { keel_rt_host_realpath("/tmp") }
+    let base = if str_eq(real_tmp, "") { "/tmp" } else { real_tmp }
+    return host_path_join(base, "kova-pub-locks")
+}
+
+// Single host-wide canonical lock path keyed solely by canonical output path,
+// independent of `KOVA_CACHE_DIR`, `TMPDIR`/`TEMP`, and cwd. Fails closed.
+fn qbuild_output_lock_acquire(out_abs: String) -> Result[QbuildOutputLock, String] {
+    if str_eq(out_abs, "") {
+        return Err("failed to acquire output publication lock: empty canonical output path")
+    }
+    let lock_root = qbuild_output_lock_root()
+    if !qbuild_ensure_dir(lock_root) {
+        return Err("failed to acquire output publication lock directory: " + lock_root)
+    }
+    let fs = BuildCacheFs.open(lock_root) catch {
+        return Err("failed to acquire output publication lock directory: " + lock_root)
+    }
+    let key = blake3_hex(out_abs)
+    let lock = unsafe { keel_fs_os_cache_lock(fs.handle, key + ".lock", 1) }
+    if lock == 0 {
+        fs.destroy()
+        return Err("failed to acquire output publication lock for " + out_abs)
+    }
+    return Ok(QbuildOutputLock { fs: fs, lock: lock })
+}
+
+fn qbuild_output_lock_release(lk: QbuildOutputLock) -> void {
+    if lk.lock != 0 { unsafe { keel_rt_host_unlock_file(lk.lock) } }
+    lk.fs.destroy()
+}
+
+fn qbuild_make_staged_output(output: String, link_fp: String) -> Result[(String, String), String] {
+    let parent_raw = scan_path_dirname(output)
+    let parent = if str_eq(parent_raw, "") { "." } else { parent_raw }
+    let out_name = scan_path_basename(output)
+    let tag = if !str_eq(link_fp, "") { str_slice(blake3_hex(link_fp), 0, 8) } else { "00000000" }
+    let stage_name = ".kova-stage-" + tag + "-" + i64_text(unsafe { keel_monotonic_now_ns() })
+    let stage_dir = host_path_join(parent, stage_name)
+    if !qbuild_ensure_dir(stage_dir) {
+        return Err("cannot create staging directory: " + stage_dir)
+    }
+    // Stage under the exact final basename inside a unique sibling directory so
+    // ELF `.gnu_debuglink` and Mach-O `.dSYM` embed the final output basename.
+    return Ok((stage_dir, host_path_join(stage_dir, out_name)))
+}
+
+fn qbuild_cleanup_staged_dir(stage_dir: String) -> void {
+    if str_eq(stage_dir, "") { return }
+    let parent_raw = scan_path_dirname(stage_dir)
+    let parent = if str_eq(parent_raw, "") { "." } else { parent_raw }
+    let stage_name = scan_path_basename(stage_dir)
+    if let Ok(dir_fs) = OsFs.open(parent) {
+        defer dir_fs.destroy()
+        dir_fs.remove_all(stage_name) catch {}
+    } else {
+        let _ = unsafe { keel_remove_dir(stage_dir) }
+    }
+}
+
+fn qbuild_install_staged_sym(stage_dir: String, tmp_out: String, output: String) -> Result[void, String] {
+    if !scan_file_exists(tmp_out + ".kova_sym") { return Ok(void) }
+    let parent_raw = scan_path_dirname(output)
+    let parent = if str_eq(parent_raw, "") { "." } else { parent_raw }
+    let stage_name = scan_path_basename(stage_dir)
+    let out_name = scan_path_basename(output)
+    let dir_fs = OsFs.open(parent) catch {
+        return Err("cannot open output directory for symbol sidecar: " + parent)
+    }
+    defer dir_fs.destroy()
+    dir_fs.rename(stage_name + "/" + out_name + ".kova_sym", out_name + ".kova_sym") catch {
+        return Err("failed to install symbol sidecar for " + output)
+    }
+    return Ok(void)
+}
+
+fn qbuild_install_staged_sidecar(stage_dir: String, output: String) -> Result[void, String] {
+    let parent_raw = scan_path_dirname(output)
+    let parent = if str_eq(parent_raw, "") { "." } else { parent_raw }
+    let stage_name = scan_path_basename(stage_dir)
+    let out_name = scan_path_basename(output)
+    let suffix = if host_os() == "macos" || host_os() == "darwin" { ".dSYM" } else { ".debug" }
+    let src_rel = stage_name + "/" + out_name + suffix
+    let dst_rel = out_name + suffix
+    let dir_fs = OsFs.open(parent) catch {
+        return Err("cannot open output directory for release sidecar: " + parent)
+    }
+    defer dir_fs.destroy()
+    if str_eq(suffix, ".dSYM") {
+        let backup_rel = out_name + ".dSYM.bak-" + i64_text(unsafe { keel_monotonic_now_ns() })
+        let had_existing = scan_dir_exists(output + suffix)
+        if had_existing {
+            dir_fs.rename(dst_rel, backup_rel) catch {
+                return Err("failed to back up existing sidecar for " + output)
+            }
+        }
+        dir_fs.rename(src_rel, dst_rel) catch {
+            if had_existing {
+                dir_fs.rename(backup_rel, dst_rel) catch {}
+            }
+            return Err("failed to install release sidecar for " + output)
+        }
+        if had_existing {
+            dir_fs.remove_all(backup_rel) catch {}
+        }
+        return Ok(void)
+    }
+    dir_fs.rename(src_rel, dst_rel) catch {
+        return Err("failed to install release sidecar for " + output)
+    }
+    return Ok(void)
+}
+
+// Atomically installs `tmp_out` onto `output` and returns `Some(installed_st)` ONLY
+// when the post-rename stat of `output` still matches the exact staged inode
+// (POSIX `rename(2)` updates `ctime_ns` while preserving `(dev, ino, size, mtime_ns, mode)`).
+fn qbuild_atomic_install_output(stage_dir: String, tmp_out: String, output: String) -> Result[Option[QueryFileStat], String] {
+    let built_st = query_stat_file(tmp_out)
+    if !built_st.exists || built_st.size <= 0 {
+        return Err("linked output missing: " + tmp_out)
+    }
+    let parent_raw = scan_path_dirname(output)
+    let parent = if str_eq(parent_raw, "") { "." } else { parent_raw }
+    let stage_name = scan_path_basename(stage_dir)
+    let out_name = scan_path_basename(output)
+    let dir_fs = OsFs.open(parent) catch {
+        return Err("cannot open output directory: " + parent)
+    }
+    defer dir_fs.destroy()
+    dir_fs.rename(stage_name + "/" + out_name, out_name) catch {
+        return Err("failed to rename staged output to " + output)
+    }
+    let installed_st = query_stat_file(output)
+    let same_file = query_stat_has_trusted_identity(built_st) &&
+        query_stat_has_trusted_identity(installed_st) &&
+        built_st.device == installed_st.device &&
+        built_st.inode == installed_st.inode &&
+        built_st.size == installed_st.size &&
+        built_st.mtime_ns == installed_st.mtime_ns &&
+        built_st.mode == installed_st.mode
+    if same_file {
+        return Ok(Some(installed_st))
+    }
+    return Ok(None)
+}
+
 // ── Top-Level Build-Manifest No-op Fastpath (Uniform for Direct & LLVM) ───────
 
 const QBUILD_NOOP_MAGIC: u32 = 0x464e514b // "KQNF"
 const QBUILD_NOOP_VERSION: u32 = 3
+const QBUILD_NOOP_ID_MAGIC: u32 = 0x3144494b // "KID1" full (dev, ino, ctime, mode) identity trailer
 const QBUILD_NOOP_MAX_BYTES: i64 = 4194304 // 4 MiB
 const QBUILD_RACY_CLEAN_NS: i64 = 2000000000 // 2s racy-clean content hash guard
+
+fn qnoop_put_stamp(out: DomainBytes, st: QueryFileStat) -> bool {
+    if !qnoop_put_u64(out, st.device) { return false }
+    if !qnoop_put_u64(out, st.inode) { return false }
+    if !qnoop_put_u64(out, builtin.bitcast[u64](st.ctime_ns)) { return false }
+    if !qnoop_put_u32(out, st.mode) { return false }
+    let flag: u32 = if query_stat_has_trusted_identity(st) { 1 } else { 0 }
+    if !qnoop_put_u32(out, flag) { return false }
+    return true
+}
+
+fn qnoop_read_stamp(base: i64, pos: i64, limit: i64, size: i64, mtime_ns: i64) -> Option[(QueryFileStat, i64)] {
+    let Some(dev) = qnoop_read_u64(base, pos, limit) else { return None }
+    let Some(ino) = qnoop_read_u64(base, pos + 8, limit) else { return None }
+    let Some(ctime_u) = qnoop_read_u64(base, pos + 16, limit) else { return None }
+    let Some(mode) = qnoop_read_u32(base, pos + 24, limit) else { return None }
+    let Some(flag) = qnoop_read_u32(base, pos + 28, limit) else { return None }
+    let st = QueryFileStat {
+        exists: true,
+        size: size,
+        mtime_ns: mtime_ns,
+        device: dev,
+        inode: ino,
+        ctime_ns: builtin.bitcast[i64](ctime_u),
+        mode: mode,
+        has_identity: flag != 0,
+    }
+    return Some((st, pos + 32))
+}
 
 fn qnoop_put_u32(out: DomainBytes, v: u32) -> bool {
     let u = builtin.to[u64](v)
@@ -2601,13 +2810,16 @@ fn qbuild_noop_manifest_key(input: String, output_abs: String, compiler_exe: Str
     let b = buf_new()
     defer { unsafe { keel_buf_free(b) } }
     buf_push_str(b, "kova-m31-noop-v6\n" + cfg.codegen_mode + "\n")
-    let strict = unsafe { keel_env_get("KOVA_REQUIRE_TYPE_OPENNESS") } == "1"
+    let strict_env = env_get("KOVA_REQUIRE_TYPE_OPENNESS") ?? ""
+    let aspect_env = env_get("KOVA_ASPECT_MODE") ?? ""
+    let strict = strict_env == "1"
     buf_push_str(b, if strict { "openness=strict\n" } else { "openness=compat\n" })
     if query_cleanup_verify_enabled() { buf_push_str(b, "cleanup-verified-v1\n") }
+    buf_push_str(b, query_semantic_policy_fingerprint(aspect_env, strict_env, query_cleanup_verify_enabled(), cfg.session.share_generics) + "\n")
     buf_push_str(b, "share=" + cfg.session.share_generics + "\n")
     buf_push_str(b, "in=" + input_canon + "\nout=" + output_abs)
-    buf_push_str(b, "\nexe=" + exe_path + ":" + i64_text(exe_st.size) + ":" + i64_text(exe_st.mtime_ns) + ":" + cfg.compiler_id)
-    buf_push_str(b, "\nsys=" + bundle + ":" + i64_text(bundle_st.size) + ":" + i64_text(bundle_st.mtime_ns))
+    buf_push_str(b, "\nexe=" + exe_path + ":" + query_stat_format_identity(exe_st) + ":" + cfg.compiler_id)
+    buf_push_str(b, "\nsys=" + bundle + ":" + query_stat_format_identity(bundle_st))
     buf_push_str(b, "\nkind=" + i64_text(builtin.to[i64](link_kind)))
     if cfg.wasm_bridge { buf_push_str(b, "\nwasm-bridge=full") }
     buf_push_str(b, "\ntarget=" + qbuild_resolve_direct_triple(cfg.target_triple) + "\nhot_reload=" + (if cfg.hot_reload { "1" } else { "0" }) + "\nopt=" + i64_text(cfg.opt_level))
@@ -2688,8 +2900,10 @@ fn qbuild_try_noop_fastpath(cas_root: String, mf_key: String, output: String, cf
 
     let Some(dir_cnt_u) = qnoop_read_u32(base, 40, payload_end) else { return None }
     let mut pos: i64 = 44
+    let dir_cnt = qdb_i64(dir_cnt_u)
+    if dir_cnt < 0 || dir_cnt > (payload_end - pos) / 12 { return None }
     let mut di: i64 = 0
-    while di < qdb_i64(dir_cnt_u) {
+    while di < dir_cnt {
         let Some((dpath, next_pos)) = qnoop_read_str(data, base, pos, payload_end) else { return None }
         let Some(dmt_u) = qnoop_read_u64(base, next_pos, payload_end) else { return None }
         pos = next_pos + 8
@@ -2700,30 +2914,37 @@ fn qbuild_try_noop_fastpath(cas_root: String, mf_key: String, output: String, cf
 
     let Some(file_cnt_u) = qnoop_read_u32(base, pos, payload_end) else { return None }
     pos += 4
-    let racy_cutoff = if mf_st.mtime_ns > QBUILD_RACY_CLEAN_NS { mf_st.mtime_ns - QBUILD_RACY_CLEAN_NS } else { 0 }
+    let file_cnt = qdb_i64(file_cnt_u)
+    // Each file requires at least 28 bytes (str_len + size + mtime + hash) in the
+    // main table plus 32 bytes in the KID1 trailer; fixed minimum trailer is 40 bytes
+    // (arch_cnt=4 + KID1 magic=4 + out_stamp=32).
+    let rem_after_fcnt = payload_end - pos
+    if rem_after_fcnt < 40 || file_cnt < 0 || file_cnt > (rem_after_fcnt - 40) / 60 { return None }
+    let src_paths = DomainVec[String].with_capacity(file_cnt)
+    defer src_paths.drop()
+    let src_sizes = DomainVec[i64].with_capacity(file_cnt)
+    defer src_sizes.drop()
+    let src_mtimes = DomainVec[i64].with_capacity(file_cnt)
+    defer src_mtimes.drop()
+    let src_hashes = DomainVec[u64].with_capacity(file_cnt)
+    defer src_hashes.drop()
     let mut fi: i64 = 0
-    while fi < qdb_i64(file_cnt_u) {
+    while fi < file_cnt {
         let Some((fpath, next_pos)) = qnoop_read_str(data, base, pos, payload_end) else { return None }
         let Some(fsz_u) = qnoop_read_u64(base, next_pos, payload_end) else { return None }
         let Some(fmt_u) = qnoop_read_u64(base, next_pos + 8, payload_end) else { return None }
         let Some(fhash) = qnoop_read_u64(base, next_pos + 16, payload_end) else { return None }
         pos = next_pos + 24
-        let fst = query_stat_file(fpath)
-        if !fst.exists || fst.size != builtin.bitcast[i64](fsz_u) || fst.mtime_ns != builtin.bitcast[i64](fmt_u) {
-            return None
-        }
-        // Racy-clean guard: if a source file was modified near the manifest write timestamp,
-        // verify its content hash so same-tick / coarse-mtime edits can never be missed.
-        if fst.mtime_ns >= racy_cutoff {
-            let fbytes = qbuild_read_file_bytes(fpath) catch { return None }
-            let cur_hash = query_hash_bytes_fnv64(fbytes)
-            fbytes.drop()
-            if cur_hash != fhash { return None }
-        }
+        src_paths.push(fpath)
+        src_sizes.push(builtin.bitcast[i64](fsz_u))
+        src_mtimes.push(builtin.bitcast[i64](fmt_u))
+        src_hashes.push(fhash)
         fi += 1
     }
     let Some(arch_cnt_u) = qnoop_read_u32(base, pos, payload_end) else { return None }
     pos += 4
+    let arch_cnt = qdb_i64(arch_cnt_u)
+    if arch_cnt < 0 || payload_end - pos < 36 || arch_cnt > (payload_end - pos - 36) / 8 { return None }
     let (live_archives, live_dirs, _live_rt, live_uncacheable) = qbuild_resolve_all_link_archives(cfg, link_kind, libraries_str, sess.rt_lib) catch { return None }
     defer { live_archives.drop(); live_dirs.drop() }
     if live_uncacheable || live_archives.len() != qdb_i64(arch_cnt_u) { return None }
@@ -2748,16 +2969,63 @@ fn qbuild_try_noop_fastpath(cas_root: String, mf_key: String, output: String, cf
         if !str_eq(live_digest, stored_digest) { return None }
         ai += 1
     }
+    // Fail closed if the manifest lacks the full (dev, ino, ctime, mode) identity trailer.
+    let Some(id_magic) = qnoop_read_u32(base, pos, payload_end) else { return None }
+    if id_magic != QBUILD_NOOP_ID_MAGIC { return None }
+    pos += 4
+    let Some((stored_out_st, next_out_pos)) = qnoop_read_stamp(base, pos, payload_end, builtin.bitcast[i64](out_sz_u), builtin.bitcast[i64](out_mt_u)) else { return None }
+    pos = next_out_pos
+    if !query_stat_same_identity(out_st, stored_out_st) { return None }
+
+    let racy_cutoff = if mf_st.mtime_ns > QBUILD_RACY_CLEAN_NS { mf_st.mtime_ns - QBUILD_RACY_CLEAN_NS } else { 0 }
+    fi = 0
+    while fi < file_cnt {
+        let fpath = src_paths.index_get(fi)
+        let fsz = src_sizes.index_get(fi)
+        let fmt = src_mtimes.index_get(fi)
+        let fhash = src_hashes.index_get(fi)
+        let Some((stored_fst, next_fst_pos)) = qnoop_read_stamp(base, pos, payload_end, fsz, fmt) else { return None }
+        pos = next_fst_pos
+        let fst = query_stat_file(fpath)
+        if !fst.exists || fst.size != fsz || fst.mtime_ns != fmt { return None }
+        // Share QueryDb's (dev, ino, ctime, mode) identity check; if identity is
+        // unavailable or uncertain (e.g. symlink / coarse FS), always re-hash content.
+        let id_ok = query_stat_same_identity(fst, stored_fst)
+        if !id_ok || fst.mtime_ns >= racy_cutoff {
+            let fbytes = qbuild_read_file_bytes(fpath) catch { return None }
+            let cur_hash = query_hash_bytes_fnv64(fbytes)
+            fbytes.drop()
+            if cur_hash != fhash { return None }
+        }
+        fi += 1
+    }
     if pos != payload_end { return None }
     return Some((builtin.bitcast[i64](pkgs_u), builtin.bitcast[i64](hits_u)))
 }
 
+fn qbuild_try_noop_fastpath_locked(cas_root: String, mf_key: String, output: String, out_abs: String,
+                                   cfg: QbuildBackendConfig, link_kind: u32, libraries_str: String,
+                                   obs_mode: String, release_symbols: bool,
+                                   sess: CompileSessionConfig) -> Result[Option[(i64, i64)], String] {
+    let pub_lock = qbuild_output_lock_acquire(out_abs)?
+    defer qbuild_output_lock_release(pub_lock)
+    if let Some((mf_pkgs, mf_hits)) = qbuild_try_noop_fastpath(cas_root, mf_key, output, cfg, link_kind, libraries_str, sess) {
+        if link_kind == 1 { kova_obs_cached_symbols(output, obs_mode, release_symbols) }
+        return Ok(Some((mf_pkgs, mf_hits)))
+    }
+    return Ok(None)
+}
+
 fn qbuild_write_noop_manifest(cas_root: String, mf_key: String, output: String, db: QueryDb,
                               graph: QbuildGraphInfo, cfg: QbuildBackendConfig, link_kind: u32,
-                              libraries_str: String, rt_lib: String, total_pkgs: i64, total_hits: i64) -> void {
+                              libraries_str: String, rt_lib: String, total_pkgs: i64, total_hits: i64,
+                              expected_out: Option[QueryFileStat]) -> void {
     if str_eq(cas_root, "") || str_eq(mf_key, "") || str_eq(output, "") { return }
     let out_st = query_stat_file(output)
     if !out_st.exists || out_st.size <= 0 { return }
+    if let Some(exp_st) = expected_out {
+        if !query_stat_same_identity(out_st, exp_st) { return }
+    }
     let mf_dir = host_path_join(cas_root, "m22-noop")
     if !qbuild_ensure_dir(mf_dir) { return }
 
@@ -2773,6 +3041,8 @@ fn qbuild_write_noop_manifest(cas_root: String, mf_key: String, output: String, 
     file_mtimes.reserve(db.files.len() + 4)
     let file_hashes = DomainVec[u64].new()
     file_hashes.reserve(db.files.len() + 4)
+    let file_stamps = DomainVec[QueryFileStat].new()
+    file_stamps.reserve(db.files.len() + 4)
 
     let mut i: i64 = 0
     while i < db.files.len() {
@@ -2787,6 +3057,16 @@ fn qbuild_write_noop_manifest(cas_root: String, mf_key: String, output: String, 
         file_sizes.push(f.size)
         file_mtimes.push(f.mtime_ns)
         file_hashes.push(fhash_bytes)
+        file_stamps.push(QueryFileStat {
+            exists: true,
+            size: f.size,
+            mtime_ns: f.mtime_ns,
+            device: f.device,
+            inode: f.inode,
+            ctime_ns: f.ctime_ns,
+            mode: f.mode,
+            has_identity: f.has_identity,
+        })
         let pdir = scan_path_dirname(f.path)
         if !str_eq(pdir, "") && !dir_seen.contains(pdir) {
             let _ = dir_seen.insert(pdir, true)
@@ -2811,6 +3091,7 @@ fn qbuild_write_noop_manifest(cas_root: String, mf_key: String, output: String, 
                 file_sizes.push(mst.size)
                 file_mtimes.push(mst.mtime_ns)
                 file_hashes.push(mhash)
+                file_stamps.push(mst)
             }
         }
     }
@@ -2910,6 +3191,14 @@ fn qbuild_write_noop_manifest(cas_root: String, mf_key: String, output: String, 
     while i < all_archives.len() {
         if !qnoop_put_str(bytes, all_archives.index_get(i)) { return }
         if !qnoop_put_str(bytes, arch_digests.index_get(i)) { return }
+        i += 1
+    }
+
+    if !qnoop_put_u32(bytes, QBUILD_NOOP_ID_MAGIC) { return }
+    if !qnoop_put_stamp(bytes, out_st) { return }
+    i = 0
+    while i < file_stamps.len() {
+        if !qnoop_put_stamp(bytes, file_stamps.index_get(i)) { return }
         i += 1
     }
 
@@ -5121,13 +5410,16 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         let mf_key_early = qbuild_noop_manifest_key(
             input, out_abs_early, compiler_exe, link_kind_early, cfg_early, libraries_str, libc_mode, dep_roots,
         )
-        if let Some((mf_pkgs, mf_hits)) = qbuild_try_noop_fastpath(cas_root, mf_key_early, output_early, cfg_early, link_kind_early, libraries_str, sess) {
+        let mf_res = qbuild_try_noop_fastpath_locked(
+            cas_root, mf_key_early, output_early, out_abs_early,
+            cfg_early, link_kind_early, libraries_str, obs_mode, release_symbols, sess,
+        ) catch lerr { return qbuild_err(lerr) }
+        if let Some((mf_pkgs, mf_hits)) = mf_res {
             kova_obs_cache_stat(mf_hits, 0)
             host_set_build_timing_metric(timings, 7, 0)
             host_set_build_timing_metric(timings, 8, 0)
             host_set_build_timing_metric(timings, 6, 0)
             host_set_build_timing_metric(timings, 9, 1)
-            if link_kind_early == 1 { kova_obs_cached_symbols(output_early, obs_mode, release_symbols) }
             if sess.zero_kir_trace {
                 let _ = stage1_stderr(
                     "[zero-kir] cmd=build pkgs=" + i64_text(mf_pkgs) +
@@ -5165,8 +5457,12 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         max_copy_bytes: 64
     }
     let cache_target = compiler_id + "\n" + qbuild_resolve_direct_triple(target_triple) +
-        "\naspect=" + (env_get("KOVA_ASPECT_MODE") ?? "") +
-        "\nopenness=" + (env_get("KOVA_REQUIRE_TYPE_OPENNESS") ?? "")
+        "\n" + query_semantic_policy_fingerprint(
+            env_get("KOVA_ASPECT_MODE") ?? "",
+            env_get("KOVA_REQUIRE_TYPE_OPENNESS") ?? "",
+            query_cleanup_verify_enabled(),
+            sess.share_generics,
+        )
     qdb_cfg.cache_salt = query_hash_fnv64(cache_target)
     if !str_eq(emit_analysis_path, "") || validate_tv {
         qdb_cfg.max_artifact_entries = 0
@@ -5830,16 +6126,19 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         }
     } else { "" }
     if rep.recomputed_pkgs == 0 && total_misses == 0 && !str_eq(link_fp, "") &&
-       str_eq(keep_obj_path, "") && str_eq(emit_depfile_path, "") &&
-       qbuild_link_matches_cached(cas_root, output, out_abs, link_fp) {
-        host_set_build_timing_metric(timings, 7, total_hits)
-        host_set_build_timing_metric(timings, 8, total_misses)
-        if link_kind == 1 { kova_obs_cached_symbols(output, obs_mode, release_symbols) }
-        if !str_eq(noop_mf_key, "") {
-            qbuild_write_noop_manifest(cas_root, noop_mf_key, output, db, graph, cfg, link_kind, libraries_str, sess.rt_lib, rep.total_pkgs, total_hits)
+       str_eq(keep_obj_path, "") && str_eq(emit_depfile_path, "") {
+        let pub_lock = qbuild_output_lock_acquire(out_abs) catch lerr { return qbuild_err(lerr) }
+        defer qbuild_output_lock_release(pub_lock)
+        if let Some(verified_out_st) = qbuild_link_matches_cached(cas_root, output, out_abs, link_fp) {
+            host_set_build_timing_metric(timings, 7, total_hits)
+            host_set_build_timing_metric(timings, 8, total_misses)
+            if link_kind == 1 { kova_obs_cached_symbols(output, obs_mode, release_symbols) }
+            if !str_eq(noop_mf_key, "") {
+                qbuild_write_noop_manifest(cas_root, noop_mf_key, output, db, graph, cfg, link_kind, libraries_str, sess.rt_lib, rep.total_pkgs, total_hits, Some(verified_out_st))
+            }
+            qbuild_emit_trace("build", "", rep, total_hits, total_misses, sess.zero_kir_trace)
+            return 0
         }
-        qbuild_emit_trace("build", "", rep, total_hits, total_misses, sess.zero_kir_trace)
-        return 0
     }
     // Both archive paths accept object members only, never linker libraries.
     let archive_backend_opts = LilBackendOptions {
@@ -5890,40 +6189,122 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             qbuild_link_native_timed(objects, keep_obj_path, 0, keep_backend_opts, roots, hot_reload, timings) catch lerr { return qbuild_err(lerr) }
         }
     }
+    let mut installed_out_st: Option[QueryFileStat] = None
+    let mut allow_cache_publish = !wasm_layered
     if emit_obj && objects.len() == 1 {
         let obj_bytes = qbuild_read_file_bytes(objects.index_get(0)) catch rerr { return qbuild_err(rerr) }
         defer obj_bytes.drop()
-        qbuild_write_file_bytes(output, obj_bytes) catch werr { return qbuild_err(werr) }
-        if !str_eq(link_fp, "") { qbuild_write_link_cache(cas_root, output, out_abs, link_fp) }
+        let (stage_dir, tmp_out) = qbuild_make_staged_output(output, link_fp) catch serr { return qbuild_err(serr) }
+        defer qbuild_cleanup_staged_dir(stage_dir)
+        qbuild_write_file_bytes(tmp_out, obj_bytes) catch werr { return qbuild_err(werr) }
+        let pub_lock = qbuild_output_lock_acquire(out_abs) catch lerr { return qbuild_err(lerr) }
+        defer qbuild_output_lock_release(pub_lock)
+        installed_out_st = qbuild_atomic_install_output(stage_dir, tmp_out, output) catch ierr { return qbuild_err(ierr) }
+        allow_cache_publish = installed_out_st.is_some()
+        // Remove the sibling staging dir before recording parent dir mtimes in the no-op manifest.
+        qbuild_cleanup_staged_dir(stage_dir)
+        if let Some(built_st) = installed_out_st {
+            if !str_eq(link_fp, "") { qbuild_write_link_cache_verified(cas_root, output, out_abs, link_fp, built_st) }
+            if !str_eq(noop_mf_key, "") {
+                let out_abs_post = qbuild_canonical_output_path(output)
+                let mf_key_post = if str_eq(out_abs_post, out_abs) {
+                    noop_mf_key
+                } else {
+                    qbuild_noop_manifest_key(input, out_abs_post, compiler_exe, link_kind, cfg, libraries_str, libc_mode, dep_roots)
+                }
+                qbuild_write_noop_manifest(cas_root, mf_key_post, output, db, graph, cfg, link_kind, libraries_str, sess.rt_lib, rep.total_pkgs, objects.len(), installed_out_st)
+            }
+        }
     } else if emit_obj && objects.len() > 1 {
+        let (stage_dir, tmp_out) = qbuild_make_staged_output(output, link_fp) catch serr { return qbuild_err(serr) }
+        defer qbuild_cleanup_staged_dir(stage_dir)
         if host_os() == "windows" && !is_wasm_target {
             // COFF has no ld -r. Use the native archive writer for both
             // ordinary and export-only builds, as for --keep-obj.
-            qbuild_link_native_timed(objects, output, 0, archive_backend_opts, roots, false, timings) catch lerr { return qbuild_err(lerr) }
+            qbuild_link_native_timed(objects, tmp_out, 0, archive_backend_opts, roots, false, timings) catch lerr {
+                return qbuild_err(lerr)
+            }
         } else {
-            qbuild_merge_relocatable_obj(objects, output, target_triple) catch merr { return qbuild_err(merr) }
+            qbuild_merge_relocatable_obj(objects, tmp_out, target_triple) catch merr {
+                return qbuild_err(merr)
+            }
         }
-        if !str_eq(link_fp, "") { qbuild_write_link_cache(cas_root, output, out_abs, link_fp) }
+        let pub_lock = qbuild_output_lock_acquire(out_abs) catch lerr { return qbuild_err(lerr) }
+        defer qbuild_output_lock_release(pub_lock)
+        installed_out_st = qbuild_atomic_install_output(stage_dir, tmp_out, output) catch ierr { return qbuild_err(ierr) }
+        allow_cache_publish = installed_out_st.is_some()
+        // Remove the sibling staging dir before recording parent dir mtimes in the no-op manifest.
+        qbuild_cleanup_staged_dir(stage_dir)
+        if let Some(built_st) = installed_out_st {
+            if !str_eq(link_fp, "") { qbuild_write_link_cache_verified(cas_root, output, out_abs, link_fp, built_st) }
+            if !str_eq(noop_mf_key, "") {
+                let out_abs_post = qbuild_canonical_output_path(output)
+                let mf_key_post = if str_eq(out_abs_post, out_abs) {
+                    noop_mf_key
+                } else {
+                    qbuild_noop_manifest_key(input, out_abs_post, compiler_exe, link_kind, cfg, libraries_str, libc_mode, dep_roots)
+                }
+                qbuild_write_noop_manifest(cas_root, mf_key_post, output, db, graph, cfg, link_kind, libraries_str, sess.rt_lib, rep.total_pkgs, objects.len(), installed_out_st)
+            }
+        }
     } else if wasm_layered {
         let started_ns = unsafe { keel_monotonic_now_ns() }
         qbuild_wasm_bundle(objects, if check_bundle { "" } else { output }, backend_opts, roots, db, packages, graph.entry_pkg_id, base,
             if cfg.no_cache { "" } else { cas_root }) catch lerr { return qbuild_err(lerr) }
         host_set_build_timing_metric(timings, 5, (unsafe { keel_monotonic_now_ns() } - started_ns) / 1000)
     } else {
-        qbuild_link_native_timed(objects, output, link_kind, backend_opts, roots, hot_reload, timings) catch lerr { return qbuild_err(lerr) }
-        if lil_native_sidecar_requested(backend_opts, link_kind) && host_os() != "windows" {
-            lil_write_release_sidecar(output) catch lerr { return qbuild_err(lerr) }
+        let (stage_dir, tmp_out) = qbuild_make_staged_output(output, link_fp) catch serr { return qbuild_err(serr) }
+        defer qbuild_cleanup_staged_dir(stage_dir)
+        let want_sidecar = lil_native_sidecar_requested(backend_opts, link_kind) && host_os() != "windows"
+        qbuild_link_native_timed(objects, tmp_out, link_kind, backend_opts, roots, hot_reload, timings) catch lerr {
+            return qbuild_err(lerr)
         }
-        if !str_eq(link_fp, "") { qbuild_write_link_cache(cas_root, output, out_abs, link_fp) }
-    }
-    if !str_eq(noop_mf_key, "") {
-        let out_abs_post = qbuild_canonical_output_path(output)
-        let mf_key_post = if str_eq(out_abs_post, out_abs) {
-            noop_mf_key
-        } else {
-            qbuild_noop_manifest_key(input, out_abs_post, compiler_exe, link_kind, cfg, libraries_str, libc_mode, dep_roots)
+        if want_sidecar {
+            lil_write_release_sidecar_for(tmp_out, output) catch lerr {
+                return qbuild_err(lerr)
+            }
         }
-        qbuild_write_noop_manifest(cas_root, mf_key_post, output, db, graph, cfg, link_kind, libraries_str, sess.rt_lib, rep.total_pkgs, objects.len())
+        // Hold the per-canonical-output publication lock across executable install,
+        // sidecar/sym swaps, identity verification, and cache/manifest writes.
+        let pub_lock = qbuild_output_lock_acquire(out_abs) catch lerr { return qbuild_err(lerr) }
+        defer qbuild_output_lock_release(pub_lock)
+        installed_out_st = qbuild_atomic_install_output(stage_dir, tmp_out, output) catch ierr {
+            return qbuild_err(ierr)
+        }
+        allow_cache_publish = installed_out_st.is_some()
+        // Always install sidecars, clean up the staging dir, and refresh obs index once the
+        // locked executable swap succeeds; gate only cache/manifest writes on trusted stat identity.
+        qbuild_install_staged_sym(stage_dir, tmp_out, output) catch serr {
+            return qbuild_err(serr)
+        }
+        if want_sidecar {
+            qbuild_install_staged_sidecar(stage_dir, output) catch serr {
+                return qbuild_err(serr)
+            }
+        }
+        qbuild_cleanup_staged_dir(stage_dir)
+        if link_kind == 1 {
+            if obs_mode == "off" {
+                kova_obs_emit_symbols(output, "off")
+            } else {
+                let obs_suffix = if !want_sidecar { "" }
+                    else if host_os() == "macos" || host_os() == "darwin" { ".dSYM" }
+                    else { ".debug" }
+                kova_obs_index_header(output, obs_suffix)
+            }
+        }
+        if let Some(built_st) = installed_out_st {
+            if !str_eq(link_fp, "") { qbuild_write_link_cache_verified(cas_root, output, out_abs, link_fp, built_st) }
+            if !str_eq(noop_mf_key, "") {
+                let out_abs_post = qbuild_canonical_output_path(output)
+                let mf_key_post = if str_eq(out_abs_post, out_abs) {
+                    noop_mf_key
+                } else {
+                    qbuild_noop_manifest_key(input, out_abs_post, compiler_exe, link_kind, cfg, libraries_str, libc_mode, dep_roots)
+                }
+                qbuild_write_noop_manifest(cas_root, mf_key_post, output, db, graph, cfg, link_kind, libraries_str, sess.rt_lib, rep.total_pkgs, objects.len(), installed_out_st)
+            }
+        }
     }
     if !str_eq(emit_depfile_path, "") {
         let df_buf = buf_new()

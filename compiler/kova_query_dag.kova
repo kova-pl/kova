@@ -87,6 +87,8 @@ pub struct DagExecOptions {
     pub frontend_delay_iters: i64,
     pub worker_arenas_addr: i64, // optional per-worker ArenaMgr array (count >= workers) for thread-safe arena isolation
     pub lazy_bpir: bool, // defer reading/validating .bpir blobs for disk-hydrated green packages until actually lowered
+    pub has_active_filter: bool, // when true, execute only packages reachable from `active_roots`
+    pub active_roots: DomainVec[u32],
 }
 
 impl DagExecOptions {
@@ -107,7 +109,9 @@ impl DagExecOptions {
             frontend_delay_pkg_id: -1,
             frontend_delay_iters: 0,
             worker_arenas_addr: 0,
-            lazy_bpir: false
+            lazy_bpir: false,
+            has_active_filter: false,
+            active_roots: DomainVec[u32].new()
         }
     }
 }
@@ -215,6 +219,8 @@ struct DagPkgInput {
     file_len: i64,
     upstream: DomainVec[u32],
     upstream_len: i64,
+    direct_start: i64,
+    direct_len: i64,
     rdep_start: i64,
     rdep_len: i64,
     had_prev_exports: bool,
@@ -228,6 +234,8 @@ struct DagPkgInput {
     prev_artifact_digest: u64,
     prev_dep_start: i64,
     prev_dep_len: i64,
+    prev_verified_at: u64,
+    prev_exports_revision: u64,
     prev_decl_index: u64,
     current_decl_index: u64,
     body_changed_fns: i64,
@@ -235,14 +243,14 @@ struct DagPkgInput {
 
 struct DagPkgFrontendOutput {
     was_green: bool,
+    upstream_verified_green: bool,
     hydrated_from_disk: bool,
     exports_green_cutoff: bool,
     exports_red_change: bool,
     final_exports_digest: u64,
     has_new_exports: bool,
     new_exports: PkgExports,
-    has_new_hir: bool,
-    new_hir: TypedHir,
+    new_hir: Option[TypedHir],
     new_hir_digest: u64,
     error_count: i64,
     has_new_deps: bool,
@@ -299,7 +307,10 @@ struct DagSharedContext {
     pending_deps_addr: i64,
     pkg_inputs_addr: i64,
     file_inputs_addr: i64,
+    direct_deps_addr: i64,
     rdep_ids_addr: i64,
+    active_flags_addr: i64,
+    has_active_filter: bool,
     prev_deps_addr: i64,
     pkg_fe_outputs_addr: i64,
     pkg_be_outputs_addr: i64,
@@ -336,6 +347,97 @@ fn dag_try_claim_job(slots_addr: i64, head_addr: usize, tail_addr: usize) -> i64
     return -1
 }
 
+fn dag_check_tail_deps(shared: DagSharedContext, inp: DagPkgInput,
+                       start_idx: i64, proof_edges: i64, dep_import_edges: i64) -> bool {
+    let dep_stride = builtin.size_of[QueryDep]()
+    let mut matched_dep_imports = false
+    let mut matched_proof_facts = false
+    let mut matched_pco_plan = false
+    let mut i = start_idx
+    while i < inp.prev_dep_len {
+        let dep = unsafe { ptr_load[QueryDep](shared.prev_deps_addr + (inp.prev_dep_start + i) * dep_stride, 0) }
+        if dep.key.kind == QK_DEPENDENCY_IMPORTS {
+            if matched_dep_imports || dep.key.id != inp.pkg_id || inp.dep_imports_digest == 0 || dep.digest != inp.dep_imports_digest {
+                return false
+            }
+            matched_dep_imports = true
+        } else if dep.key.kind == QK_PROOF_FACTS {
+            let p = inp.pco ?? { return false }
+            if proof_edges == 0 || matched_proof_facts || dep.key.id != inp.pkg_id || dep.digest != p.facts_digest {
+                return false
+            }
+            matched_proof_facts = true
+        } else if dep.key.kind == QK_PCO_PLAN {
+            let p = inp.pco ?? { return false }
+            if proof_edges == 0 || matched_pco_plan || dep.key.id != inp.pkg_id || dep.digest != p.plan_digest {
+                return false
+            }
+            matched_pco_plan = true
+        } else {
+            return false
+        }
+        i += 1
+    }
+    if dep_import_edges > 0 && !matched_dep_imports { return false }
+    if proof_edges > 0 && (!matched_proof_facts || !matched_pco_plan) { return false }
+    return true
+}
+
+fn dag_pkg_is_green_direct_fast(shared: DagSharedContext, inp: DagPkgInput,
+                                proof_edges: i64, dep_import_edges: i64) -> bool {
+    let inp_stride = builtin.size_of[DagPkgInput]()
+    let file_stride = builtin.size_of[DagFileInput]()
+    let fe_out_stride = builtin.size_of[DagPkgFrontendOutput]()
+    let dep_stride = builtin.size_of[QueryDep]()
+
+    if inp.direct_len > inp.upstream_len || inp.prev_verified_at == 0 { return false }
+
+    // Strong induction: only trust direct-dep green status when every direct
+    // dependency is verified green in-memory AND has a compatible verification
+    // generation (no recompute or re-verification newer than `inp.prev_verified_at`,
+    // closing the deactivate -> edit transitive C -> reactivate A gap).
+    let mut di: i64 = 0
+    while di < inp.direct_len {
+        let dpid = unsafe { ptr_load[u32](shared.direct_deps_addr + (inp.direct_start + di) * builtin.size_of[u32](), 0) }
+        let d_idx = qdb_i64(dpid)
+        if d_idx < 0 || d_idx >= shared.pkg_count { return false }
+        let d_in = unsafe { ptr_load[DagPkgInput](shared.pkg_inputs_addr + d_idx * inp_stride, 0) }
+        let d_out = unsafe { ptr_load[DagPkgFrontendOutput](shared.pkg_fe_outputs_addr + d_idx * fe_out_stride, 0) }
+        if !d_out.upstream_verified_green { return false }
+        if d_in.prev_verified_at == 0 || d_in.prev_exports_revision == 0 { return false }
+        if d_in.prev_exports_revision > inp.prev_verified_at || d_in.prev_verified_at > inp.prev_verified_at {
+            return false
+        }
+        di += 1
+    }
+
+    // Positional O(F_i + d_i) check against canonical prev_deps order:
+    // [QK_FILE_TEXT * file_len, QK_PKG_EXPORTS * upstream_len, optional tail edges].
+    let mut fi: i64 = 0
+    while fi < inp.file_len {
+        let f = unsafe { ptr_load[DagFileInput](shared.file_inputs_addr + (inp.file_start + fi) * file_stride, 0) }
+        let dep = unsafe { ptr_load[QueryDep](shared.prev_deps_addr + (inp.prev_dep_start + fi) * dep_stride, 0) }
+        if dep.key.kind != QK_FILE_TEXT || dep.key.id != f.file_id || dep.digest != f.content_hash {
+            return false
+        }
+        fi += 1
+    }
+
+    di = 0
+    while di < inp.direct_len {
+        let dpid = unsafe { ptr_load[u32](shared.direct_deps_addr + (inp.direct_start + di) * builtin.size_of[u32](), 0) }
+        let d_idx = qdb_i64(dpid)
+        let d_out = unsafe { ptr_load[DagPkgFrontendOutput](shared.pkg_fe_outputs_addr + d_idx * fe_out_stride, 0) }
+        let dep = unsafe { ptr_load[QueryDep](shared.prev_deps_addr + (inp.prev_dep_start + inp.file_len + di) * dep_stride, 0) }
+        if dep.key.kind != QK_PKG_EXPORTS || dep.key.id != dpid || dep.digest != d_out.final_exports_digest {
+            return false
+        }
+        di += 1
+    }
+
+    return dag_check_tail_deps(shared, inp, inp.file_len + inp.upstream_len, proof_edges, dep_import_edges)
+}
+
 fn dag_pkg_is_green_worker(shared: DagSharedContext, inp: DagPkgInput) -> bool {
     // Green results carry no diagnostics. Recompute failed checks even after HIR eviction.
     if inp.prev_hir_errors > 0 || !inp.had_prev_exports || inp.file_order_changed { return false }
@@ -344,9 +446,47 @@ fn dag_pkg_is_green_worker(shared: DagSharedContext, inp: DagPkgInput) -> bool {
     let expected_deps = inp.file_len + inp.upstream_len + proof_edges + dep_import_edges
     if expected_deps <= 0 || inp.prev_dep_len != expected_deps { return false }
     if shared.emit_artifacts && !inp.had_prev_artifact { return false }
+
+    // Hot-incremental O(F_i + d_i) fast path (total O(P + E) across warm chains).
+    if dag_pkg_is_green_direct_fast(shared, inp, proof_edges, dep_import_edges) {
+        return true
+    }
+
+    // Indexed single-pass O(F + U) fallback: rejects duplicates and unknown keys,
+    // so matching all `expected_deps` entries guarantees full two-way coverage
+    // by the pigeonhole principle with zero nested linear scans.
     let file_stride = builtin.size_of[DagFileInput]()
     let fe_out_stride = builtin.size_of[DagPkgFrontendOutput]()
     let dep_stride = builtin.size_of[QueryDep]()
+
+    let use_file_map = inp.file_len > 8
+    let file_idx_map = if use_file_map {
+        DomainMap[u32, i64].with_capacity(inp.file_len + 4)
+    } else {
+        DomainMap[u32, i64].new()
+    }
+    if use_file_map {
+        let mut fi: i64 = 0
+        while fi < inp.file_len {
+            let f = unsafe { ptr_load[DagFileInput](shared.file_inputs_addr + (inp.file_start + fi) * file_stride, 0) }
+            let _ = file_idx_map.insert(f.file_id, fi)
+            fi += 1
+        }
+    }
+
+    let use_up_map = inp.upstream_len > 8
+    let up_idx_map = if use_up_map {
+        DomainMap[u32, i64].with_capacity(inp.upstream_len + 4)
+    } else {
+        DomainMap[u32, i64].new()
+    }
+    if use_up_map {
+        let mut ui: i64 = 0
+        while ui < inp.upstream_len {
+            let _ = up_idx_map.insert(inp.upstream.index_get(ui), ui)
+            ui += 1
+        }
+    }
 
     let mut matched_files = DomainVec[bool].with_capacity(inp.file_len)
     while matched_files.len() < inp.file_len { matched_files.push(false) }
@@ -354,101 +494,69 @@ fn dag_pkg_is_green_worker(shared: DagSharedContext, inp: DagPkgInput) -> bool {
     let mut matched_up = DomainVec[bool].with_capacity(inp.upstream_len)
     while matched_up.len() < inp.upstream_len { matched_up.push(false) }
     let mut matched_dep_imports = false
+    let mut matched_proof_facts = false
+    let mut matched_pco_plan = false
 
     let mut i: i64 = 0
     while i < inp.prev_dep_len {
         let dep = unsafe { ptr_load[QueryDep](shared.prev_deps_addr + (inp.prev_dep_start + i) * dep_stride, 0) }
-        if dep.key.kind == QK_PROOF_FACTS || dep.key.kind == QK_PCO_PLAN {
+        if dep.key.kind == QK_PROOF_FACTS {
             let p = inp.pco ?? { return false }
-            if dep.key.id != inp.pkg_id { return false }
-            if dep.key.kind == QK_PROOF_FACTS && dep.digest != p.facts_digest { return false }
-            if dep.key.kind == QK_PCO_PLAN && dep.digest != p.plan_digest { return false }
+            if proof_edges == 0 || matched_proof_facts || dep.key.id != inp.pkg_id || dep.digest != p.facts_digest {
+                return false
+            }
+            matched_proof_facts = true
+        } else if dep.key.kind == QK_PCO_PLAN {
+            let p = inp.pco ?? { return false }
+            if proof_edges == 0 || matched_pco_plan || dep.key.id != inp.pkg_id || dep.digest != p.plan_digest {
+                return false
+            }
+            matched_pco_plan = true
         } else if dep.key.kind == QK_DEPENDENCY_IMPORTS {
-            if dep.key.id != inp.pkg_id || inp.dep_imports_digest == 0 || dep.digest != inp.dep_imports_digest { return false }
+            if matched_dep_imports || dep.key.id != inp.pkg_id || inp.dep_imports_digest == 0 || dep.digest != inp.dep_imports_digest {
+                return false
+            }
             matched_dep_imports = true
         } else if dep.key.kind == QK_FILE_TEXT {
-            // Find unmatched matching file in this package's file inputs
-            let mut found = false
-            let mut fi: i64 = 0
-            while fi < inp.file_len {
-                if !matched_files.index_get(fi) {
-                    let f = unsafe { ptr_load[DagFileInput](shared.file_inputs_addr + (inp.file_start + fi) * file_stride, 0) }
-                    if f.file_id == dep.key.id {
-                        if f.content_hash != dep.digest { return false }
-                        matched_files.index_set(fi, true)
-                        found = true
-                        break
-                    }
+            let mut fi: i64 = -1
+            if use_file_map {
+                fi = file_idx_map.get(dep.key.id) ?? -1
+            } else {
+                let mut scan_fi: i64 = 0
+                while scan_fi < inp.file_len {
+                    let f = unsafe { ptr_load[DagFileInput](shared.file_inputs_addr + (inp.file_start + scan_fi) * file_stride, 0) }
+                    if f.file_id == dep.key.id { fi = scan_fi; break }
+                    scan_fi += 1
                 }
-                fi += 1
             }
-            if !found { return false }
+            if fi < 0 || matched_files.index_get(fi) { return false }
+            let f = unsafe { ptr_load[DagFileInput](shared.file_inputs_addr + (inp.file_start + fi) * file_stride, 0) }
+            if f.content_hash != dep.digest { return false }
+            matched_files.index_set(fi, true)
         } else if dep.key.kind == QK_PKG_EXPORTS {
-            if !dag_vec_contains_u32(inp.upstream, dep.key.id) { return false }
             let dep_pid = qdb_i64(dep.key.id)
             if dep_pid < 0 || dep_pid >= shared.pkg_count { return false }
-            let mut found = false
-            let mut ui: i64 = 0
-            while ui < inp.upstream_len {
-                if !matched_up.index_get(ui) && inp.upstream.index_get(ui) == dep.key.id {
-                    let dep_out = unsafe { ptr_load[DagPkgFrontendOutput](shared.pkg_fe_outputs_addr + dep_pid * fe_out_stride, 0) }
-                    if dep_out.final_exports_digest != dep.digest { return false }
-                    matched_up.index_set(ui, true)
-                    found = true
-                    break
+            let mut ui: i64 = -1
+            if use_up_map {
+                ui = up_idx_map.get(dep.key.id) ?? -1
+            } else {
+                let mut scan_ui: i64 = 0
+                while scan_ui < inp.upstream_len {
+                    if inp.upstream.index_get(scan_ui) == dep.key.id { ui = scan_ui; break }
+                    scan_ui += 1
                 }
-                ui += 1
             }
-            if !found { return false }
+            if ui < 0 || matched_up.index_get(ui) { return false }
+            let dep_out = unsafe { ptr_load[DagPkgFrontendOutput](shared.pkg_fe_outputs_addr + dep_pid * fe_out_stride, 0) }
+            if dep_out.final_exports_digest != dep.digest { return false }
+            matched_up.index_set(ui, true)
         } else {
             return false
         }
         i += 1
     }
     if dep_import_edges > 0 && !matched_dep_imports { return false }
-
-    // 2. Every active file in the current package must be covered by prev_deps
-    //    with a matching content hash.
-    let mut fi: i64 = 0
-    while fi < inp.file_len {
-        let f = unsafe { ptr_load[DagFileInput](shared.file_inputs_addr + (inp.file_start + fi) * file_stride, 0) }
-        let mut found = false
-        let mut di: i64 = 0
-        while di < inp.prev_dep_len {
-            let dep = unsafe { ptr_load[QueryDep](shared.prev_deps_addr + (inp.prev_dep_start + di) * dep_stride, 0) }
-            if dep.key.kind == QK_FILE_TEXT && dep.key.id == f.file_id {
-                if dep.digest != f.content_hash { return false }
-                found = true
-                break
-            }
-            di += 1
-        }
-        if !found { return false }
-        fi += 1
-    }
-
-    // 3. Every active upstream package must be covered by prev_deps with a
-    //    matching exports digest.
-    let mut ui: i64 = 0
-    while ui < inp.upstream_len {
-        let dep_pid = inp.upstream.index_get(ui)
-        let dep_idx = qdb_i64(dep_pid)
-        if dep_idx < 0 || dep_idx >= shared.pkg_count { return false }
-        let dep_out = unsafe { ptr_load[DagPkgFrontendOutput](shared.pkg_fe_outputs_addr + dep_idx * fe_out_stride, 0) }
-        let mut found = false
-        let mut di: i64 = 0
-        while di < inp.prev_dep_len {
-            let dep = unsafe { ptr_load[QueryDep](shared.prev_deps_addr + (inp.prev_dep_start + di) * dep_stride, 0) }
-            if dep.key.kind == QK_PKG_EXPORTS && dep.key.id == dep_pid {
-                if dep.digest != dep_out.final_exports_digest { return false }
-                found = true
-                break
-            }
-            di += 1
-        }
-        if !found { return false }
-        ui += 1
-    }
+    if proof_edges > 0 && (!matched_proof_facts || !matched_pco_plan) { return false }
     return true
 }
 
@@ -470,6 +578,25 @@ fn dag_checked_ptr_offset(base: i64, index: i64, stride: i64) -> Option[i64] {
 fn dag_upstreams_are_unchanged(shared: DagSharedContext, inp: DagPkgInput) -> bool {
     let fe_out_stride = builtin.size_of[DagPkgFrontendOutput]()
     let dep_stride = builtin.size_of[QueryDep]()
+    if inp.upstream_len == 0 { return true }
+    let use_map = inp.prev_dep_len > 8
+    let prev_exp_map = if use_map {
+        DomainMap[u32, u64].with_capacity(inp.prev_dep_len + 4)
+    } else {
+        DomainMap[u32, u64].new()
+    }
+    if use_map {
+        let mut di: i64 = 0
+        while di < inp.prev_dep_len {
+            let dep_index = dag_checked_add(inp.prev_dep_start, di) ?? { return false }
+            let dep_addr = dag_checked_ptr_offset(shared.prev_deps_addr, dep_index, dep_stride) ?? { return false }
+            let dep = unsafe { ptr_load[QueryDep](dep_addr, 0) }
+            if dep.key.kind == QK_PKG_EXPORTS {
+                let _ = prev_exp_map.insert(dep.key.id, dep.digest)
+            }
+            di += 1
+        }
+    }
     let mut ui: i64 = 0
     while ui < inp.upstream_len {
         let dep_pid = inp.upstream.index_get(ui)
@@ -477,20 +604,25 @@ fn dag_upstreams_are_unchanged(shared: DagSharedContext, inp: DagPkgInput) -> bo
         if dep_idx < 0 || dep_idx >= shared.pkg_count { return false }
         let dep_out_addr = dag_checked_ptr_offset(shared.pkg_fe_outputs_addr, dep_idx, fe_out_stride) ?? { return false }
         let dep_out = unsafe { ptr_load[DagPkgFrontendOutput](dep_out_addr, 0) }
-        let mut found = false
-        let mut di: i64 = 0
-        while di < inp.prev_dep_len {
-            let dep_index = dag_checked_add(inp.prev_dep_start, di) ?? { return false }
-            let dep_addr = dag_checked_ptr_offset(shared.prev_deps_addr, dep_index, dep_stride) ?? { return false }
-            let dep = unsafe { ptr_load[QueryDep](dep_addr, 0) }
-            if dep.key.kind == QK_PKG_EXPORTS && dep.key.id == dep_pid {
-                if dep.digest != dep_out.final_exports_digest { return false }
-                found = true
-                break
+        if use_map {
+            let Some(prev_digest) = prev_exp_map.get(dep_pid) else { return false }
+            if prev_digest != dep_out.final_exports_digest { return false }
+        } else {
+            let mut found = false
+            let mut di: i64 = 0
+            while di < inp.prev_dep_len {
+                let dep_index = dag_checked_add(inp.prev_dep_start, di) ?? { return false }
+                let dep_addr = dag_checked_ptr_offset(shared.prev_deps_addr, dep_index, dep_stride) ?? { return false }
+                let dep = unsafe { ptr_load[QueryDep](dep_addr, 0) }
+                if dep.key.kind == QK_PKG_EXPORTS && dep.key.id == dep_pid {
+                    if dep.digest != dep_out.final_exports_digest { return false }
+                    found = true
+                    break
+                }
+                di += 1
             }
-            di += 1
+            if !found { return false }
         }
-        if !found { return false }
         ui += 1
     }
     return true
@@ -501,7 +633,12 @@ fn dag_release_dependents(shared: DagSharedContext, inp: DagPkgInput) -> void {
     let mut rj: i64 = 0
     while rj < inp.rdep_len {
         let rpid = unsafe { ptr_load[u32](shared.rdep_ids_addr + (inp.rdep_start + rj) * builtin.size_of[u32](), 0) }
-        let paddr = builtin.lossy_to[usize](shared.pending_deps_addr + qdb_i64(rpid) * 8)
+        let ridx = qdb_i64(rpid)
+        if shared.has_active_filter {
+            let is_active = unsafe { ptr_load[u8](shared.active_flags_addr + ridx, 0) } != 0
+            if !is_active { rj += 1; continue }
+        }
+        let paddr = builtin.lossy_to[usize](shared.pending_deps_addr + ridx * 8)
         // Atomic decrement: fetch_add(-1) returns previous value; when prev == 1, all deps are done!
         let prev = atomic_fetch_add_u64(paddr, 18446744073709551615)
         if prev == 1 {
@@ -889,10 +1026,11 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
     fe_out.frontend_worker = worker_idx
     fe_out.frontend_start_ns = unsafe { keel_monotonic_now_ns() }
 
-    // 1. O(deps) Red-Green fast check!
+    // 1. O(F_i + d_i) Red-Green fast check (indexed O(F + U) fallback)!
     if dag_pkg_is_green_worker(shared, inp) {
         let mut be_out = unsafe { ptr_load[DagPkgBackendOutput](be_out_addr, 0) }
         fe_out.was_green = true
+        fe_out.upstream_verified_green = true
         fe_out.final_exports_digest = inp.prev_exports_digest
         fe_out.new_hir_digest = inp.prev_hir_digest
         fe_out.frontend_done_ns = unsafe { keel_monotonic_now_ns() }
@@ -908,11 +1046,41 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
     }
 
     // A declaration-stable source edit keeps all package signatures intact.
-    // The lowering path below remains the correctness fallback, while this
-    // marker records the exact body set for selective backend/cache work.
-    let body_only_candidate = inp.had_prev_hir && inp.had_prev_exports &&
+    // On a cold CLI run, `hydrate_pkg_identity_from_cache` restores the prior
+    // declaration digest and body hashes even when the previous `.exports`
+    // sidecar could not be hydrated (because the edited file changed the input
+    // digest). Any HIR reuse remains strictly gated by `had_prev_hir`.
+    let body_only_with_exports = inp.had_prev_exports &&
         inp.prev_decl_index != 0 && inp.prev_decl_index == inp.current_decl_index &&
         inp.body_changed_fns > 0 && dag_upstreams_are_unchanged(shared, inp)
+    let mut body_only_cold_identity = false
+    if !inp.had_prev_exports && !inp.had_prev_hir &&
+       inp.prev_decl_index != 0 && inp.prev_decl_index == inp.current_decl_index &&
+       inp.body_changed_fns > 0 && !str_eq(shared.cache_dir, "") {
+        let cur_up_names = DomainVec[String].with_capacity(inp.upstream_len)
+        defer cur_up_names.drop()
+        let cur_up_digests = DomainVec[u64].with_capacity(inp.upstream_len)
+        defer cur_up_digests.drop()
+        let mut up_ok = true
+        let mut ui: i64 = 0
+        while ui < inp.upstream_len {
+            let dep_pid = inp.upstream.index_get(ui)
+            let dep_idx = qdb_i64(dep_pid)
+            if dep_idx < 0 || dep_idx >= shared.pkg_count { up_ok = false; break }
+            let dep_in = unsafe { ptr_load[DagPkgInput](shared.pkg_inputs_addr + dep_idx * inp_stride, 0) }
+            let dep_out = unsafe { ptr_load[DagPkgFrontendOutput](shared.pkg_fe_outputs_addr + dep_idx * fe_out_stride, 0) }
+            if dep_out.final_exports_digest == 0 { up_ok = false; break }
+            cur_up_names.push(dep_in.pkg_name)
+            cur_up_digests.push(dep_out.final_exports_digest)
+            ui += 1
+        }
+        if up_ok {
+            body_only_cold_identity = cache_identity_upstreams_match(
+                shared.cache_dir, inp.pkg_name, inp.prev_decl_index, cur_up_names, cur_up_digests,
+            )
+        }
+    }
+    let body_only_candidate = body_only_with_exports || body_only_cold_identity
 
     // 1.5. Just-in-time disk cache hydration (enables Red-Green Early Cutoff even across cold CLI builds!)
     if !inp.pco.is_some() && inp.prev_hir_errors == 0 && dag_try_hydrate_from_disk_worker(shared, inp, fe_out_addr, fe_out, be_out_addr) {
@@ -1007,8 +1175,8 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
         } else if dep_in.had_prev_exports {
             merged_deps.merge_from(dep_in.prev_exports)
         }
-        if dep_out.has_new_hir {
-            upstream_hirs.push(dep_out.new_hir)
+        if let Some(nh) = dep_out.new_hir {
+            upstream_hirs.push(nh)
             loaded_hir_mut.index_set(dep_i, true)
         } else if dep_in.had_prev_hir {
             upstream_hirs.push(dep_in.prev_hir)
@@ -1081,16 +1249,22 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
     let new_exp_digest = exp_clone.exports_digest
 
     fe_out.was_green = false
+    fe_out.upstream_verified_green = false
     fe_out.exports_green_cutoff = inp.had_prev_exports && inp.prev_exports_digest == new_exp_digest
     fe_out.exports_red_change = !fe_out.exports_green_cutoff
     fe_out.final_exports_digest = new_exp_digest
     fe_out.has_new_exports = true
     fe_out.new_exports = exp_clone
-    fe_out.has_new_hir = true
-    fe_out.new_hir = hir
+    fe_out.new_hir = Some(hir)
     fe_out.new_hir_digest = hir_digest
     fe_out.error_count = hir.error_count()
-    fe_out.rechecked_fns = if body_only_candidate { inp.body_changed_fns } else { 0 }
+    // Record body-change count when the declaration index stayed stable
+    // (and exports stayed stable whenever previous exports were available).
+    fe_out.rechecked_fns = if (body_only_with_exports && fe_out.exports_green_cutoff) || body_only_cold_identity {
+        inp.body_changed_fns
+    } else {
+        0
+    }
     fe_out.has_new_deps = true
     fe_out.new_deps = deps
     fe_out.frontend_done_ns = unsafe { keel_monotonic_now_ns() }
@@ -1132,7 +1306,8 @@ fn dag_exec_backend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64) 
 
     let mut cbpir_len: i64 = 0
     let mut cgu_n: i64 = 0
-    if shared.emit_artifacts && fe_out.has_new_hir && fe_out.error_count == 0 {
+    if shared.emit_artifacts && fe_out.error_count == 0 {
+        if let Some(nh) = fe_out.new_hir {
         let fpaths = DomainVec[String].with_capacity(inp.file_len)
         defer fpaths.drop()
         let mut fi: i64 = 0
@@ -1151,7 +1326,7 @@ fn dag_exec_backend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64) 
         let mut enc_blob = DomainBytes.owned_with_capacity(0) catch { DomainBytes.new() }
         enc_blob.drop()
         with (mem: cbpir_region.mgr()) {
-            match query_encode_with_plan(fe_out.new_hir, fpaths, shared.emit_contracts, inp.pco) {
+            match query_encode_with_plan(nh, fpaths, shared.emit_contracts, inp.pco) {
                 Ok(b) => {
                     enc_ok = true
                     enc_blob = b
@@ -1235,7 +1410,7 @@ fn dag_exec_backend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64) 
                     blob.drop()
                 }
             } else {
-                let cgus = query_partition_cgu_handles(inp.pkg_name, fe_out.new_hir, cdigest, shared.cgu_count)
+                let cgus = query_partition_cgu_handles(inp.pkg_name, nh, cdigest, shared.cgu_count)
                 cgu_n = cgus.len()
                 be_out.has_new_artifact = true
                 be_out.cbpir_bytes = blob
@@ -1246,9 +1421,11 @@ fn dag_exec_backend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64) 
         } else {
             be_out.backend_error = if str_eq(enc_err, "") { "dag: cbpir encode failed" } else { enc_err }
         }
+        }
     }
 
-    if shared.has_ready_cb && fe_out.has_new_hir {
+    if shared.has_ready_cb {
+        if let Some(nh) = fe_out.new_hir {
         let mut ev_alloc = SystemAllocator.create()
         let ev_layout = Layout { size: builtin.size_of[PkgReadyEvent](), align: builtin.align_of[PkgReadyEvent]() }
         let ev_addr = ev_alloc.alloc(ev_layout) catch { 0 }
@@ -1264,13 +1441,14 @@ fn dag_exec_backend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64) 
                     cgu_count: cgu_n,
                     active_frontends: active_fe,
                     timestamp_ns: be_out.backend_start_ns,
-                    hir: fe_out.new_hir
+                    hir: nh
                 })
                 let cb = shared.ready_cb
                 cb(shared.ready_ctx, ptr.from_addr[*const PkgReadyEvent](builtin.lossy_to[usize](ev_addr)))
             }
             ev_alloc.free(ev_addr, ev_layout)
             be_out.ready_cb_invoked = true
+        }
         }
     }
 
@@ -1415,13 +1593,103 @@ pub fn dag_format_diagnostic(db: QueryDb, rec: PkgRecord, hir: TypedHir, d: HirD
 
 // ── Top-Level Parallel DAG Incremental Executor ───────────────────────────────
 
+fn dag_collect_upstream_epoch(db: QueryDb, pkg_id: u32, seen_epoch: DomainVec[u32], epoch: u32) -> DomainVec[u32] {
+    let n = db.pkgs.len()
+    let queue = DomainVec[u32].new()
+    let pidx = qdb_i64(pkg_id)
+    if pidx < 0 || pidx >= n { return queue }
+    let mut se = seen_epoch
+    se.index_set(pidx, epoch)
+    let mut current = pkg_id
+    let mut head: i64 = 0
+    while true {
+        let rec = db.pkgs.index_get(qdb_i64(current))
+        let mut di: i64 = 0
+        while di < rec.dep_pkg_ids.len() {
+            let dep = rec.dep_pkg_ids.index_get(di)
+            let idx = qdb_i64(dep)
+            if idx >= 0 && idx < n && seen_epoch.index_get(idx) != epoch {
+                se.index_set(idx, epoch)
+                queue.push(dep)
+            }
+            di += 1
+        }
+        if head == queue.len() { break }
+        current = queue.index_get(head)
+        head += 1
+    }
+    return queue
+}
+
+fn dag_pkg_files_match_prev_deps(db: QueryDb, rec: PkgRecord, prev_deps: DomainVec[QueryDep]) -> bool {
+    if rec.file_order_changed || rec.file_ids.len() == 0 { return false }
+    if prev_deps.len() < rec.file_ids.len() { return false }
+    let mut fi: i64 = 0
+    while fi < rec.file_ids.len() {
+        let fid = rec.file_ids.index_get(fi)
+        let f = db.files.index_get(qdb_i64(fid))
+        let dep = prev_deps.index_get(fi)
+        if dep.key.kind != QK_FILE_TEXT || dep.key.id != fid || dep.digest != f.content_hash {
+            return false
+        }
+        fi += 1
+    }
+    return true
+}
+
+fn dag_compute_active_mask(db: QueryDb, opts: DagExecOptions) -> (DomainVec[bool], i64) {
+    let n = db.pkgs.len()
+    let mut active = DomainVec[bool].with_capacity(n)
+    if !opts.has_active_filter {
+        let mut i: i64 = 0
+        while i < n { active.push(true); i += 1 }
+        return (active, n)
+    }
+    let mut i: i64 = 0
+    while i < n { active.push(false); i += 1 }
+    let queue = DomainVec[u32].with_capacity(opts.active_roots.len() + 8)
+    defer queue.drop()
+    let mut count: i64 = 0
+    i = 0
+    while i < opts.active_roots.len() {
+        let rpid = opts.active_roots.index_get(i)
+        let ridx = qdb_i64(rpid)
+        if ridx >= 0 && ridx < n && !active.index_get(ridx) {
+            active.index_set(ridx, true)
+            count += 1
+            queue.push(rpid)
+        }
+        i += 1
+    }
+    let mut head: i64 = 0
+    while head < queue.len() {
+        let pid = queue.index_get(head)
+        head += 1
+        let rec = db.pkgs.index_get(qdb_i64(pid))
+        let mut di: i64 = 0
+        while di < rec.dep_pkg_ids.len() {
+            let dpid = rec.dep_pkg_ids.index_get(di)
+            let didx = qdb_i64(dpid)
+            if didx >= 0 && didx < n && !active.index_get(didx) {
+                active.index_set(didx, true)
+                count += 1
+                queue.push(dpid)
+            }
+            di += 1
+        }
+    }
+    return (active, count)
+}
+
 pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagExecReport, String] {
     if opts.emit_artifacts && opts.emit_contracts != db.config().emit_contracts && db.proof_queries.len() > 0 {
         return Err("dag: contract configuration differs from the proof context")
     }
     let t0 = unsafe { keel_monotonic_now_ns() }
     let n = db.pkgs.len()
-    if n == 0 {
+    let (active_mask, active_count) = dag_compute_active_mask(db, opts)
+    defer active_mask.drop()
+    if n == 0 || active_count == 0 {
         return Ok(DagExecReport {
             total_pkgs: 0,
             recomputed_pkgs: 0,
@@ -1440,7 +1708,7 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
         })
     }
 
-    // Count flat immutable array sizes
+    // Count flat immutable array sizes (active packages only; epoch-stamped BFS avoids O(P^2) zeroing)
     let manager_pid = db.verified_manager_package()
     let mut total_files: i64 = 0
     let upstream = DomainVec[DomainVec[u32]].with_capacity(n)
@@ -1448,13 +1716,24 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
         for ids in upstream { ids.drop() }
         upstream.drop()
     }
+    let seen_epoch = DomainVec[u32].with_capacity(n)
+    defer seen_epoch.drop()
+    let mut si_init: i64 = 0
+    while si_init < n { seen_epoch.push(0); si_init += 1 }
+    let mut total_direct: i64 = 0
     let mut total_rdeps: i64 = 0
     let mut total_prev_deps: i64 = 0
     let mut i: i64 = 0
     while i < n {
+        if !active_mask.index_get(i) {
+            upstream.push(DomainVec[u32].new())
+            i += 1
+            continue
+        }
         let rec = db.pkgs.index_get(i)
         total_files += rec.file_ids.len()
-        upstream.push(query_upstream_packages(db, rec.pkg_id))
+        upstream.push(dag_collect_upstream_epoch(db, rec.pkg_id, seen_epoch, qdb_u32(i + 1)))
+        total_direct += rec.dep_pkg_ids.len()
         total_rdeps += rec.rdep_pkg_ids.len()
         if opts.emit_artifacts {
             let ae = db.pkg_artifacts.index_get(i)
@@ -1514,10 +1793,25 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
     let file_outputs_addr = alloc.alloc(file_out_layout) catch { return Err("dag: oom file_outputs") }
     defer alloc.free(file_outputs_addr, file_out_layout)
 
+    let direct_cnt = if total_direct > 0 { total_direct } else { 1 }
+    let direct_layout = Layout { size: direct_cnt * builtin.size_of[u32](), align: 4 }
+    let direct_deps_addr = alloc.alloc(direct_layout) catch { return Err("dag: oom direct_deps") }
+    defer alloc.free(direct_deps_addr, direct_layout)
+
     let rdep_cnt = if total_rdeps > 0 { total_rdeps } else { 1 }
     let rdep_layout = Layout { size: rdep_cnt * builtin.size_of[u32](), align: 4 }
     let rdep_ids_addr = alloc.alloc(rdep_layout) catch { return Err("dag: oom rdep_ids") }
     defer alloc.free(rdep_ids_addr, rdep_layout)
+
+    let active_flags_layout = Layout { size: n, align: 1 }
+    let active_flags_addr = alloc.alloc(active_flags_layout) catch { return Err("dag: oom active_flags") }
+    defer alloc.free(active_flags_addr, active_flags_layout)
+    i = 0
+    while i < n {
+        let flag: u8 = if active_mask.index_get(i) { 1 } else { 0 }
+        unsafe { ptr_store[u8](active_flags_addr + i, 0, flag) }
+        i += 1
+    }
 
     let prev_dep_cnt = if total_prev_deps > 0 { total_prev_deps } else { 1 }
     let prev_dep_stride = builtin.size_of[QueryDep]()
@@ -1537,11 +1831,25 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
 
     // Populate immutable per-package & per-file input snapshots
     let mut f_cursor: i64 = 0
+    let mut d_cursor: i64 = 0
     let mut r_cursor: i64 = 0
     let mut pd_cursor: i64 = 0
+    let has_computed_ident = DomainVec[bool].with_capacity(n)
+    defer has_computed_ident.drop()
+    let computed_decls = DomainVec[DeclIndex].with_capacity(n)
+    defer computed_decls.drop()
+    let computed_bodies = DomainVec[BodyHashMap].with_capacity(n)
+    defer computed_bodies.drop()
 
     i = 0
     while i < n {
+        if !active_mask.index_get(i) {
+            has_computed_ident.push(false)
+            computed_decls.push(DeclIndex { digest: 0, source_digest: 0 })
+            computed_bodies.push(BodyHashMap.empty())
+            i += 1
+            continue
+        }
         let rec = db.pkgs.index_get(i)
         let ee = db.pkg_exports.index_get(i)
         let he = db.pkg_hirs.index_get(i)
@@ -1582,6 +1890,14 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
             fi += 1
         }
 
+        let d_start = d_cursor
+        let mut di: i64 = 0
+        while di < rec.dep_pkg_ids.len() {
+            unsafe { ptr_store[u32](direct_deps_addr + d_cursor * builtin.size_of[u32](), 0, rec.dep_pkg_ids.index_get(di)) }
+            d_cursor += 1
+            di += 1
+        }
+
         let r_start = r_cursor
         let mut ri: i64 = 0
         while ri < rec.rdep_pkg_ids.len() {
@@ -1592,25 +1908,20 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
 
         let pd_start = pd_cursor
         let mut prev_dep_len: i64 = 0
-        if opts.emit_artifacts {
-            if ae.has_artifact {
-                let mut pdi: i64 = 0
-                while pdi < ae.meta.deps.len() {
-                    unsafe { ptr_store[QueryDep](prev_deps_addr + pd_cursor * prev_dep_stride, 0, ae.meta.deps.index_get(pdi)) }
-                    pd_cursor += 1
-                    pdi += 1
-                }
-                prev_dep_len = ae.meta.deps.len()
-            }
+        let prev_deps_src = if opts.emit_artifacts && ae.has_artifact {
+            ae.meta.deps
+        } else if !opts.emit_artifacts {
+            ee.meta.deps
         } else {
-            let mut pdi: i64 = 0
-            while pdi < ee.meta.deps.len() {
-                unsafe { ptr_store[QueryDep](prev_deps_addr + pd_cursor * prev_dep_stride, 0, ee.meta.deps.index_get(pdi)) }
-                pd_cursor += 1
-                pdi += 1
-            }
-            prev_dep_len = ee.meta.deps.len()
+            DomainVec[QueryDep].new()
         }
+        let mut pdi: i64 = 0
+        while pdi < prev_deps_src.len() {
+            unsafe { ptr_store[QueryDep](prev_deps_addr + pd_cursor * prev_dep_stride, 0, prev_deps_src.index_get(pdi)) }
+            pd_cursor += 1
+            pdi += 1
+        }
+        prev_dep_len = prev_deps_src.len()
 
         let upstream_ids = upstream.index_get(i)
         let upstream_len = upstream_ids.len()
@@ -1618,12 +1929,34 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
         for dep in upstream_ids {
             if dep == manager_pid && manager_pid != HIR_NONE { verified_std_mem = true }
         }
-        let (current_identity, current_bodies) = query_current_pkg_identity(db, rec.pkg_id)
-        let current_decl_index = current_identity.digest
         let previous_body_hashes = db.pkg_body_hashes.index_get(i)
         let previous_decl_index = db.pkg_decl_indexes.index_get(i)
-        let body_changed_fns = query_body_hash_changed_count(previous_body_hashes, current_bodies)
-        current_bodies.destroy()
+        let mut current_decl_index = previous_decl_index.digest
+        let mut body_changed_fns: i64 = 0
+        if dag_pkg_files_match_prev_deps(db, rec, prev_deps_src) && previous_decl_index.digest != 0 {
+            // Short-circuit identical package files: skip body scanning & diffing completely.
+            has_computed_ident.push(false)
+            computed_decls.push(previous_decl_index)
+            computed_bodies.push(BodyHashMap.empty())
+        } else {
+            let (current_identity, legacy_bodies) = query_current_pkg_identity(db, rec.pkg_id)
+            legacy_bodies.destroy()
+            current_decl_index = current_identity.digest
+            let qualified_bodies = BodyHashMap.empty()
+            let mut bfi: i64 = 0
+            while bfi < rec.file_ids.len() {
+                let fid = qdb_i64(rec.file_ids.index_get(bfi))
+                if fid >= 0 && fid < db.files.len() {
+                    let ft = db.files.index_get(fid)
+                    query_scan_qualified_body_hashes_into(ft.content, ft.path, qualified_bodies)
+                }
+                bfi += 1
+            }
+            body_changed_fns = query_body_hash_changed_count(previous_body_hashes, qualified_bodies)
+            has_computed_ident.push(true)
+            computed_decls.push(current_identity)
+            computed_bodies.push(qualified_bodies)
+        }
 
         unsafe {
             ptr_store[u64](pending_deps_addr + i * 8, 0, builtin.bitcast[u64](rec.dep_pkg_ids.len()))
@@ -1640,6 +1973,8 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
                 verified_std_mem: verified_std_mem,
                 upstream: upstream_ids,
                 upstream_len: upstream_len,
+                direct_start: d_start,
+                direct_len: rec.dep_pkg_ids.len(),
                 rdep_start: r_start,
                 rdep_len: rec.rdep_pkg_ids.len(),
                 had_prev_exports: ee.has_exports,
@@ -1653,20 +1988,22 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
                 prev_artifact_digest: ae.cbpir_digest,
                 prev_dep_start: pd_start,
                 prev_dep_len: prev_dep_len,
+                prev_verified_at: if opts.emit_artifacts && ae.has_artifact { ae.meta.verified_at } else { ee.meta.verified_at },
+                prev_exports_revision: if opts.emit_artifacts && ae.has_artifact { ae.meta.revision } else { ee.meta.revision },
                 prev_decl_index: previous_decl_index.digest,
                 current_decl_index: current_decl_index,
                 body_changed_fns: body_changed_fns
             })
             ptr_store[DagPkgFrontendOutput](pkg_fe_outputs_addr + i * pkg_fe_out_stride, 0, DagPkgFrontendOutput {
                 was_green: false,
+                upstream_verified_green: false,
                 hydrated_from_disk: false,
                 exports_green_cutoff: false,
                 exports_red_change: false,
                 final_exports_digest: 0,
                 has_new_exports: false,
                 new_exports: PkgExports.empty(),
-                has_new_hir: false,
-                new_hir: TypedHir.new(""),
+                new_hir: None,
                 new_hir_digest: 0,
                 error_count: 0,
                 has_new_deps: false,
@@ -1699,7 +2036,7 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
         }
 
         // Enqueue Wave 0 leaves (in ascending deterministic pkg_id order)
-        if rec.dep_pkg_ids.len() == 0 {
+        if active_mask.index_get(i) && rec.dep_pkg_ids.len() == 0 {
             dag_enqueue_job(fe_slots_addr, dag_hdr_field(hdr_addr, 0), rec.pkg_id)
         }
         i += 1
@@ -1710,7 +2047,7 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
     defer alloc.free(shared_addr, shared_layout)
 
     let cfg = db.config()
-    let mut workers_used = if opts.workers <= 1 { 1 } else if opts.workers > n { n } else { opts.workers }
+    let mut workers_used = if opts.workers <= 1 { 1 } else if opts.workers > active_count { active_count } else { opts.workers }
     if workers_used > 1 && opts.worker_arenas_addr == 0 {
         // Without per-worker ArenaMgr isolation, fall back to deterministic single-thread execution
         // so parallel OS worker threads never contend on an unsynchronized shared arena.
@@ -1719,7 +2056,7 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
     unsafe {
         ptr_store[DagSharedContext](shared_addr, 0, DagSharedContext {
             pkg_count: n,
-            target_jobs: builtin.bitcast[u64](n * 2),
+            target_jobs: builtin.bitcast[u64](active_count * 2),
             cgu_count: cfg.cgu_count,
             target_layout: cfg.target,
             emit_artifacts: opts.emit_artifacts,
@@ -1742,7 +2079,10 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
             pending_deps_addr: pending_deps_addr,
             pkg_inputs_addr: pkg_inputs_addr,
             file_inputs_addr: file_inputs_addr,
+            direct_deps_addr: direct_deps_addr,
             rdep_ids_addr: rdep_ids_addr,
+            active_flags_addr: active_flags_addr,
+            has_active_filter: opts.has_active_filter,
             prev_deps_addr: prev_deps_addr,
             pkg_fe_outputs_addr: pkg_fe_outputs_addr,
             pkg_be_outputs_addr: pkg_be_outputs_addr,
@@ -1767,7 +2107,7 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
 
     // Main thread commits all results into `QueryDb` in strictly deterministic ascending `pkg_id` order!
     let mut f_idx: i64 = 0
-    while f_idx < total_files {
+    while f_idx < f_cursor {
         let fo = unsafe { ptr_load[DagFileOutput](file_outputs_addr + f_idx * file_out_stride, 0) }
         if fo.was_reparsed {
             db.install_file_ast(fo.file_id, fo.arena, fo.ast_digest)
@@ -1775,7 +2115,7 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
         f_idx += 1
     }
 
-    let pkg_reports = DomainVec[DagPkgReport].with_capacity(n)
+    let pkg_reports = DomainVec[DagPkgReport].with_capacity(active_count)
     let diagnostics = DomainVec[String].with_capacity(8)
     let mut recomputed_pkgs: i64 = 0
     let mut green_skipped_pkgs: i64 = 0
@@ -1788,6 +2128,10 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
 
     i = 0
     while i < n {
+        if !active_mask.index_get(i) {
+            i += 1
+            continue
+        }
         let rec = db.pkgs.index_get(i)
         let fe_out = unsafe { ptr_load[DagPkgFrontendOutput](pkg_fe_outputs_addr + i * pkg_fe_out_stride, 0) }
         let be_out = unsafe { ptr_load[DagPkgBackendOutput](pkg_be_outputs_addr + i * pkg_be_out_stride, 0) }
@@ -1837,13 +2181,13 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
             total_errors += fe_out.error_count
 
             // Collect diagnostics in strictly deterministic package & declaration order
-            if fe_out.has_new_hir {
+            if let Some(nh) = fe_out.new_hir {
                 let mut di: i64 = 0
-                while di < fe_out.new_hir.diags.items.len() {
-                    let d = fe_out.new_hir.diags.items.index_get(di)
+                while di < nh.diags.items.len() {
+                    let d = nh.diags.items.index_get(di)
                     let hint_sfx = diagnostic_hint_suffix(hir_diagnostic_hint(d, diagnostic_recipe_hint(d.code),
                         (env_get("KOVA_SUGGESTIONS") ?? "") != "0"))
-                    diagnostics.push(dag_format_diagnostic(db, rec, fe_out.new_hir, d) + hint_sfx)
+                    diagnostics.push(dag_format_diagnostic(db, rec, nh, d) + hint_sfx)
                     di += 1
                 }
             }
@@ -1854,9 +2198,10 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
 
             let deps_to_commit = if fe_out.has_new_deps { fe_out.new_deps } else { DomainVec[QueryDep].new() }
             let cgus_to_commit = if be_out.has_new_cgus { be_out.cgu_handles } else { DomainVec[CguObjectHandle].new() }
+            let committed_hir = fe_out.new_hir ?? TypedHir.new("")
             let _unchanged = db.install_pkg_computed(
                 rec.pkg_id,
-                fe_out.new_hir,
+                committed_hir,
                 fe_out.new_hir_digest,
                 fe_out.new_exports,
                 deps_to_commit,
@@ -1886,8 +2231,13 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
             )
         }
 
-        if !fe_out.has_cached_identity {
-            query_commit_pkg_identity(db, rec.pkg_id)
+        if has_computed_ident.index_get(i) {
+            let cb = computed_bodies.index_get(i)
+            if !fe_out.has_cached_identity {
+                query_set_pkg_identity(db, rec.pkg_id, computed_decls.index_get(i), cb)
+            } else {
+                cb.destroy()
+            }
         }
 
         pkg_reports.push(DagPkgReport {
@@ -1923,7 +2273,7 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
     let overlaps = builtin.bitcast[i64](atomic_load_u64(dag_hdr_field(hdr_addr, 7), MemoryOrder.Acquire))
     let elapsed = unsafe { keel_monotonic_now_ns() } - t0
     return Ok(DagExecReport {
-        total_pkgs: n,
+        total_pkgs: active_count,
         recomputed_pkgs: recomputed_pkgs,
         green_skipped_pkgs: green_skipped_pkgs,
         exports_green_cutoffs: exp_cutoffs,

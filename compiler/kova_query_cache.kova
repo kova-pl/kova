@@ -11,10 +11,12 @@ import kova_query_model
 import kova_query_graph
 import stage1.pir.cbpir_format.{cbpir_validate_blob}
 import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
 import stage1.storage.bytes.{DomainBytes}
 import std.fmt.{fmt_i64, fmt_u64}
 
 pub const KQEX_MAGIC: u32 = 0x5845514b // "KQEX" little-endian
+const KQID_V2_MAGIC: u32 = 0x3244494b // "KID2" (decl + body hashes + upstream export digests)
 // Version 7 adds ExportedField.cbpir_flags (preserving @ghost field erasure across packages).
 // Version 8 adds ExportedType ownership metadata (tparam_value_mask, ownership_digest, defining_pkg/sym).
 // Version 9 stores relocatable declaration locations separately from nominal keys.
@@ -785,13 +787,14 @@ fn cache_pkg_identity_stem(pkg_name: String) -> String {
     return cache_pkg_stem(pkg_name, 0) + ".identity"
 }
 
-fn cache_encode_pkg_identity(decl_index_digest: u64, body_hashes: BodyHashMap) -> Result[DomainBytes, String] {
+fn cache_encode_pkg_identity_v2(decl_index_digest: u64, body_hashes: BodyHashMap,
+                                up_names: DomainVec[String], up_digests: DomainVec[u64]) -> Result[DomainBytes, String] {
     let out = DomainBytes.owned_with_capacity(128) catch { return Err("cache: oom identity encode") }
     let mut ok = false
     defer {
         if !ok { out.drop() }
     }
-    kqc_put_u32(out, KQEX_MAGIC)?
+    kqc_put_u32(out, KQID_V2_MAGIC)?
     kqc_put_u64(out, decl_index_digest)?
     kqc_put_u32(out, qdb_u32(body_hashes.items.len()))?
     let mut i: i64 = 0
@@ -802,13 +805,20 @@ fn cache_encode_pkg_identity(decl_index_digest: u64, body_hashes: BodyHashMap) -
         kqc_put_u64(out, body.digest)?
         i += 1
     }
+    kqc_put_u32(out, qdb_u32(up_names.len()))?
+    i = 0
+    while i < up_names.len() {
+        kqc_put_str(out, up_names.index_get(i))?
+        kqc_put_u64(out, up_digests.index_get(i))?
+        i += 1
+    }
     let checksum = kqc_hash_prefix(out, out.len())
     kqc_put_u64(out, checksum)?
     ok = true
     return Ok(out)
 }
 
-fn cache_decode_pkg_identity(bytes: DomainBytes) -> Result[(u64, BodyHashMap), String] {
+fn cache_decode_pkg_identity_v2(bytes: DomainBytes) -> Result[(u64, BodyHashMap, bool, DomainVec[String], DomainVec[u64]), String] {
     let n = bytes.len()
     if n < 24 { return Err("cache: identity too short") }
     let base = unsafe { builtin.lossy_to[i64](builtin.addr(bytes.as_mut_ptr())) }
@@ -819,13 +829,19 @@ fn cache_decode_pkg_identity(bytes: DomainBytes) -> Result[(u64, BodyHashMap), S
     if stored != expected { return Err("cache: identity checksum mismatch") }
     let mut r = KqcReader { bytes: bytes, base: base, len: payload_end, pos: 0 }
     let (magic, r1) = kqc_read_u32(r)?; r = r1
-    if magic != KQEX_MAGIC { return Err("cache: invalid identity magic") }
+    if magic != KQEX_MAGIC && magic != KQID_V2_MAGIC { return Err("cache: invalid identity magic") }
     let (decl, r2) = kqc_read_u64(r)?; r = r2
     let (count, r3) = kqc_read_u32(r)?; r = r3
     let bodies = BodyHashMap.empty()
+    let up_names = DomainVec[String].new()
+    let up_digests = DomainVec[u64].new()
     let mut ok = false
     defer {
-        if !ok { bodies.destroy() }
+        if !ok {
+            bodies.destroy()
+            up_names.drop()
+            up_digests.drop()
+        }
     }
     let mut i: i64 = 0
     while i < qdb_i64(count) {
@@ -835,11 +851,75 @@ fn cache_decode_pkg_identity(bytes: DomainBytes) -> Result[(u64, BodyHashMap), S
         bodies.items.push(BodyHashEntry { fn_name: name, decl_index: decl_index, digest: digest })
         i += 1
     }
+    let mut has_upstreams = false
+    if magic == KQID_V2_MAGIC {
+        let (ucnt, ru) = kqc_read_u32(r)?; r = ru
+        let un = qdb_i64(ucnt)
+        if un < 0 || un > (payload_end - r.pos) / 12 {
+            return Err("cache: invalid identity upstream count")
+        }
+        i = 0
+        while i < un {
+            let (uname, ra) = kqc_read_str(r)?; r = ra
+            let (udig, rb) = kqc_read_u64(r)?; r = rb
+            up_names.push(uname)
+            up_digests.push(udig)
+            i += 1
+        }
+        has_upstreams = true
+    }
     if r.pos != payload_end {
         return Err("cache: trailing identity bytes")
     }
     ok = true
-    return Ok((decl, bodies))
+    return Ok((decl, bodies, has_upstreams, up_names, up_digests))
+}
+
+// Verify that the persisted KID2 `.identity` sidecar for `pkg_name` matches
+// `expected_decl_index` AND the exact current upstream `(pkg_name, exports_digest)` set.
+pub fn cache_identity_upstreams_match(cache_dir: String, pkg_name: String, expected_decl_index: u64,
+                                      cur_up_names: DomainVec[String], cur_up_digests: DomainVec[u64]) -> bool {
+    if str_eq(cache_dir, "") || expected_decl_index == 0 { return false }
+    if cur_up_names.len() != cur_up_digests.len() { return false }
+    let fs = match BuildCacheFs.open(cache_dir) {
+        Ok(value) => value,
+        Err(_) => { return false },
+    }
+    defer fs.destroy()
+    let path = cache_pkg_identity_stem(pkg_name)
+    if !fs.is_file(path) { return false }
+    let bytes = match fs.read_bytes(path, builtin.bitcast[i64](KQ_CACHE_MAX_FILE_BYTES)) {
+        Ok(value) => value,
+        Err(_) => { return false },
+    }
+    defer bytes.drop()
+    let (decl, bodies, has_upstreams, up_names, up_digests) = match cache_decode_pkg_identity_v2(bytes) {
+        Ok(value) => value,
+        Err(_) => { return false },
+    }
+    defer {
+        bodies.destroy()
+        up_names.drop()
+        up_digests.drop()
+    }
+    if !has_upstreams || decl != expected_decl_index { return false }
+    if up_names.len() != cur_up_names.len() { return false }
+    let stored = DomainMap[String, u64].with_capacity(up_names.len() + 4)
+    let mut i: i64 = 0
+    while i < up_names.len() {
+        let name = up_names.index_get(i)
+        if stored.contains(name) { return false }
+        let _ = stored.insert(name, up_digests.index_get(i))
+        i += 1
+    }
+    i = 0
+    while i < cur_up_names.len() {
+        let name = cur_up_names.index_get(i)
+        let Some(prev_dig) = stored.get(name) else { return false }
+        if prev_dig != cur_up_digests.index_get(i) { return false }
+        i += 1
+    }
+    return true
 }
 
 fn hydrate_pkg_identity_from_cache(cache_dir: String, db: QueryDb, pkg_id: u32) -> void {
@@ -858,10 +938,12 @@ fn hydrate_pkg_identity_from_cache(cache_dir: String, db: QueryDb, pkg_id: u32) 
         Err(_) => { return },
     }
     defer bytes.drop()
-    let (decl, bodies) = match cache_decode_pkg_identity(bytes) {
+    let (decl, bodies, _has_up, up_names, up_digests) = match cache_decode_pkg_identity_v2(bytes) {
         Ok(value) => value,
         Err(_) => { return },
     }
+    up_names.drop()
+    up_digests.drop()
     query_set_pkg_identity(db, pkg_id, DeclIndex { digest: decl, source_digest: 0 }, bodies)
 }
 
@@ -956,7 +1038,21 @@ pub fn flush_pkg_to_cache(cache_dir: String, db: QueryDb, pkg_id: u32) -> Result
     defer fs.destroy()
     cache_write_domain_bytes(fs, stem + ".bpir", ae.cbpir_bytes)?
     cache_write_domain_bytes(fs, stem + ".exports", sidecar_bytes)?
-    let identity = cache_encode_pkg_identity(pkg_decl_index.digest, pkg_body_hashes)?
+    let upstream = query_upstream_packages(db, pkg_id)
+    let up_names = DomainVec[String].with_capacity(upstream.len())
+    defer up_names.drop()
+    let up_digests = DomainVec[u64].with_capacity(upstream.len())
+    defer up_digests.drop()
+    let mut ui: i64 = 0
+    while ui < upstream.len() {
+        let dep_id = upstream.index_get(ui)
+        let dep_idx = qdb_i64(dep_id)
+        let de = db.pkg_exports.index_get(dep_idx)
+        up_names.push(db.pkgs.index_get(dep_idx).pkg_name)
+        up_digests.push(de.meta.value_digest)
+        ui += 1
+    }
+    let identity = cache_encode_pkg_identity_v2(pkg_decl_index.digest, pkg_body_hashes, up_names, up_digests)?
     defer identity.drop()
     cache_write_domain_bytes(fs, cache_pkg_identity_stem(rec.pkg_name), identity)?
     return Ok(stem)
