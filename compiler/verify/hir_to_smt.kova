@@ -3526,13 +3526,7 @@ fn loop_rank(mut ctx: VerifyCtx, st: SymState, sid: u32, guard: String,
              before: DomainVec[String], post: bool) -> VerifyCtx {
     let fid = ctx.call_stack.index_get(ctx.call_stack.len() - 1)
     if !post { return eval_rank(ctx, st, fid, sid, guard, "loop_termination_nonneg", before) }
-    if before.len() == 0 {
-        if ctx.proof_mode != "bounded" {
-            record_incomplete(ctx, ObligationClass.Termination, "loop has no decreases clause", "",
-                0, ctx.hir.stmts.index_get(hir_i64(sid)).span, guard)
-        }
-        return ctx
-    }
+    if before.len() == 0 { return ctx }
     let after = DomainVec[String].with_capacity(before.len())
     ctx = eval_rank(ctx, st, fid, sid, guard, "loop_termination_nonneg_post", after)
     ctx.add_vc("loop_termination_decreases", "termination", "loop @decreases must strictly decrease",
@@ -5139,6 +5133,14 @@ fn eval_while_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32, s: HirStm
         let before = DomainVec[String].with_capacity(2)
         ctx = loop_rank(ctx, rank_head, stmt_id, step_path, before, false)
         if ctx.unsupported != "" { step_st.destroy(); return (st, ctx) }
+        // An inductive head needs a rank even if a different loop was bounded.
+        // Never assume that an unranked loop reaches an exit.
+        if before.len() == 0 {
+            let reason = "loop has no decreases clause"
+            record_incomplete(ctx, ObligationClass.Termination, reason, "", 0, s.span, step_path)
+            step_st.destroy()
+            return (st, ctx.fail_unsupported(reason))
+        }
         let (_bv, mut body_end, n3) = eval_block(ctx, step_st, s.data1)
         ctx = n3
         if ctx.unsupported != "" { body_end.destroy(); return (st, ctx) }
@@ -7123,6 +7125,14 @@ fn build_body_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id: u32, 
                 return bundle_unsupported_from_ctx(ctx, end_st, fn_name, ret_type_name, fn_fp, f.span, inputs, goals)
             }
         }
+    }
+
+    // A partial proof cannot be admitted by consumers that only inspect
+    // unsupported_reason. Preserve all missing dimensions, with no solver or
+    // optimization scripts that could be mistaken for a complete proof.
+    if let Some(item) = ctx.incomplete.get(0) {
+        ctx = ctx.fail_unsupported(item.reason)
+        return bundle_unsupported_from_ctx(ctx, end_st, fn_name, ret_type_name, fn_fp, f.span, inputs, goals)
     }
 
     // Keep real body/postcondition goals first while preserving frozen entry premise checks.

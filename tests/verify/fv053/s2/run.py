@@ -89,3 +89,7 @@ for fn in ("empty", "repeated"):
     assert sum(v["function"] == fn and v["goal"] == "overflow_add" for v in repeat) == 1
 trap = verify("places/repeat_trap.kova", expected="failed")
 assert failures(trap) == [("empty_trap", "div_by_zero")], failures(trap)
+
+unranked = verify("loops/unranked.kova", expected="unknown")
+assert "loop has no decreases clause" in unranked[0]["detail"]
+assert all(v["goal"] != "index_bounds" for v in unranked)

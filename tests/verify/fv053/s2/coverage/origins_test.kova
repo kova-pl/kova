@@ -4,7 +4,7 @@ import stage1.kova_hir_model
 import stage1.kova_hir_pool
 import stage1.kova_syntax_arena.{AstSpan}
 import stage1.storage.vec.{DomainVec}
-import stage1.verify.hir_to_smt.{FnVerifyBundle, coverage_eligible, hir_build_fn_vcs, reduce_coverage}
+import stage1.verify.hir_to_smt.{HIR_CONTRACT_LOOP_INVARIANT, FnVerifyBundle, coverage_eligible, hir_build_fn_vcs, reduce_coverage}
 import stage1.verify.proof_api
 
 // Deliberately give every node the same span. Only HIR ownership and
@@ -156,4 +156,24 @@ fn manager() {
     let c = b.coverage ?? { assert(false); return }
     let DimensionVerdict.Unsupported = c.resource_effects.verdict else { assert(false); return }
     assert(c.resource_effects.incomplete == 1 && !coverage_eligible(b, c))
+}
+
+@test("unranked induction cannot publish vacuous post-loop safety facts")
+fn unranked() {
+    let h = TypedHir.new("sample")
+    defer h.destroy()
+    let yes = h.alloc_expr(HIR_EXPR_BOOL, 0, HIR_TID_BOOL, span(), 1, 0, 0, 0)
+    h.blocks.push(HirBlock { block_id: 0, stmt_start: 0, stmt_len: 0, tail_expr: HIR_NONE,
+        scope_depth: 2, span: span() })
+    let loop_id = h.alloc_stmt(HIR_STMT_WHILE, 0, HIR_TID_VOID, span(), yes, 0, 0, 0)
+    h.extra_u32.push(loop_id)
+    h.contracts.push(HirContract { kind: HIR_CONTRACT_LOOP_INVARIANT, owner_id: loop_id, expr_id: yes,
+        result_local: HIR_NONE, span: span(), source_text: "true", reason: "" })
+    let b = build(h, read(h, "a"))
+    defer b.destroy()
+    let c = b.coverage ?? { assert(false); return }
+    let candidates = b.optional_goals ?? { assert(false); return }
+    assert(b.unsupported_reason == "loop has no decreases clause")
+    assert(c.termination.incomplete > 0 && !coverage_eligible(b, c))
+    assert(b.goals.len() == 0 && candidates.len() == 0)
 }
