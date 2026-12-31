@@ -281,17 +281,6 @@ fn publish_task_always(handle: i64, scoped: bool, address: i64) -> Result[void, 
     return spawn_result(status as i64)
 }
 
-// Structured-handle flag: when true, the immediately following
-// `TaskScope.__spawn_stackless` or `__spawn_owned` call uses `run_task_always`
-// so internal completion wrappers execute even when pre-canceled.
-@thread_local
-let mut next_scope_spawn_always: bool = false
-
-@no_suspend
-fn scope_spawn_always_set(val: bool) -> void {
-    next_scope_spawn_always = val
-}
-
 fn spawn_task_always(handle: i64, scoped: bool, limiter: i64, init: TaskInit, env: i64,
                      size: i64, alignment: i64) -> Result[void, SpawnErr] {
     if is_cancelled() { return Err(SpawnErr.ShuttingDown) }
@@ -559,6 +548,7 @@ pub struct TaskScope {
     handle: TaskScopeWord,
     manager: TaskManagerWord,
     guarded: bool,
+    completion: bool,
 }
 
 // A non-owning scope capability can be copied into child closures. The
@@ -580,7 +570,7 @@ impl TaskScope {
     pub fn new(mgr: TaskMgr, limit: Deadline) -> TaskScope {
         let handle = unsafe { keel_vthread_scope_create(mgr.handle, scope_deadline_ns(limit)) }
         assert_eq(if handle != 0 { 1 } else { 0 }, 1)
-        return TaskScope { handle: handle, manager: mgr.handle, guarded: false }
+        return TaskScope { handle: handle, manager: mgr.handle, guarded: false, completion: false }
     }
 
     pub fn handle(self) -> TaskScopeHandle {
@@ -589,9 +579,7 @@ impl TaskScope {
 
     @internal
     pub fn __spawn_stackless(self, init: TaskInit, env: i64, size: i64, alignment: i64) -> Result[void, SpawnErr] {
-        let always = next_scope_spawn_always
-        next_scope_spawn_always = false
-        if always {
+        if self.completion {
             return spawn_task_always(self.handle, true, 0, init, env, size, alignment)
         }
         return spawn_task(self.handle, true, 0, init, env, size, alignment)
@@ -606,9 +594,7 @@ impl TaskScope {
 
     @internal
     pub fn __spawn_owned(self, move body: once fn() -> void) -> Result[void, SpawnErr] {
-        let always = next_scope_spawn_always
-        next_scope_spawn_always = false
-        if always {
+        if self.completion {
             return spawn_owned_always(self.handle, true, 0, move body)
         }
         return spawn_owned(self.handle, true, 0, move body)
@@ -945,7 +931,7 @@ impl LimitMgr {
     /// Takes ownership of an explicit scope. The caller still owns its
     /// manager and must keep it alive until this limiter is destroyed.
     pub fn from_scope(move children: TaskScope, max_concurrent: i64) -> LimitMgr {
-        let TaskScope { handle: handle, manager: manager, guarded: guarded } = move children
+        let TaskScope { handle: handle, manager: manager, guarded: guarded, completion: _ } = move children
         assert(!guarded)
         return LimitMgr.wrap(TaskMgr { handle: manager }, handle, max_concurrent)
     }
@@ -1272,7 +1258,7 @@ fn with_task_scope_handle[T](manager: i64, limit: Deadline, body: fn(TaskScope) 
         }
         return Err(SpawnErr.Other)
     }
-    let mut children = TaskScope { handle: handle, manager: manager, guarded: true }
+    let mut children = TaskScope { handle: handle, manager: manager, guarded: true, completion: false }
     unsafe {
         ptr_store[ScopeCleanup](guard, 0, ScopeCleanup {
             previous: 0, callback: 0, context_address: 0, kind: 0, armed: 0, scope: handle
