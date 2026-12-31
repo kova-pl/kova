@@ -74,7 +74,7 @@ class ManagerCertificates(unittest.TestCase):
             self.assertFalse(report["manager_certificates"])
         return report
 
-    def test_private_edit_rechecks_provider_but_preserves_theorem(self):
+    def test_private_edit_rechecks_inlined_provider(self):
         receipt = self.path.with_suffix(".receipt.json")
         report = self.verify(PROVIDER, "caller", "--emit-receipt", receipt)
         first, = report["manager_certificates"]
@@ -83,9 +83,9 @@ class ManagerCertificates(unittest.TestCase):
         edited = PROVIDER.replace("return 0 }", "return ticket - ticket }")
         self.verify(edited, "caller", "--check-receipt", receipt, status=11)
         second, = self.verify(edited)["manager_certificates"]
-        for key in ("contract_digest", "theorem_digest", "client_evidence_digest"):
-            self.assertEqual(first[key], second[key])
-        for key in ("implementation_digest", "refinement_evidence_digest"):
+        self.assertEqual(first["contract_digest"], second["contract_digest"])
+        for key in ("implementation_digest", "refinement_evidence_digest",
+                    "theorem_digest", "client_evidence_digest"):
             self.assertNotEqual(first[key], second[key])
         renamed, = self.verify(PROVIDER.replace("ticket", "lease"))["manager_certificates"]
         self.assertEqual(first["contract_digest"], renamed["contract_digest"])
@@ -94,6 +94,28 @@ class ManagerCertificates(unittest.TestCase):
         self.assertNotEqual(first["contract_digest"], changed["contract_digest"])
         failed = self.verify(PROVIDER.replace("return 0 }", "return ticket }"), status=10)
         self.assertTrue(any(g["status"] == "failed" for g in failed["results"]))
+
+    def test_inlined_body_stronger_than_contract(self):
+        weak = PROVIDER.replace("result == 0", "result >= 0", 1)
+        receipt = self.path.with_suffix(".receipt.json")
+        old, = self.verify(weak, "caller", "--emit-receipt", receipt)["manager_certificates"]
+        replacement = weak.replace("return 0 }", "return 1 }")
+        provider, = self.verify(replacement, "release")["manager_certificates"]
+        self.assertEqual(old["contract_digest"], provider["contract_digest"])
+        self.verify(replacement, "caller", "--check-receipt", receipt, status=11)
+        self.verify(replacement, status=10)
+
+    def test_recursive_summary_preserves_conditional_theorem(self):
+        recursive = PROVIDER.replace("@requires(ticket > 0)", """@requires(ticket > 0)
+@decreases(ticket)""").replace("{ return 0 }", """{
+    if ticket == 1 { return 0 }
+    return release(ticket - 1)
+}""")
+        old, = self.verify(recursive)["manager_certificates"]
+        new, = self.verify(recursive.replace("return 0 }", "return ticket - ticket }"))["manager_certificates"]
+        self.assertNotEqual(old["implementation_digest"], new["implementation_digest"])
+        for key in ("contract_digest", "theorem_digest", "client_evidence_digest"):
+            self.assertEqual(old[key], new[key])
 
     def test_export_and_inconsistent_entry_cannot_attest(self):
         report = self.verify(PROVIDER, "caller", "--emit-only")

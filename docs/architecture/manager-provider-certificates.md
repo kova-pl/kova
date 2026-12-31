@@ -45,8 +45,10 @@ Source annotations and cache bytes cannot supply review approval.
 
 The public contract digest covers typed predicates, ownership, transitions,
 framing and logical imports. The client theorem traversal stops at provider
-edges. Client evidence binds the theorem to the assumptions, context and
-bounds. A private provider edit can preserve both client digests while changing
+edges. S1 uses recursive contracts as modular summaries. For ordinary
+calls it evaluates bodies, so the theorem also binds the resolved implementation
+digest of each evaluated provider. Client evidence binds the theorem to the assumptions, context and
+bounds. A private edit behind a modular summary can preserve both client digests while changing
 the implementation and refinement evidence. The provider must be proved again.
 
 Manager targets bypass ordinary function and solver cache hits. The final

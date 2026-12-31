@@ -12,13 +12,14 @@ import stage1.verify.manager_tcb.{PremiseReceipt, approved_review, receipt_diges
 import stage1.verify.manager_transfer.{check_transfer_body}
 import stage1.verify.proof_encap
 import stage1.verify.proof_session.{FunctionProof, proof_frame}
+import stage1.verify.termination.{hir_fn_is_recursive}
 import stage1.verify.semantic_closure.{SemanticGraph}
 import stage1.verify.semantic_hir.{proof_symbol, proof_expression}
 import std.collections.{Vec}
 import std.crypto.{sha256_hex}
 import std.text.{byte_slice, find_byte_offset, contains, ends_with}
 
-pub const MANAGER_SEMANTICS: String = "manager-boundary/v1"
+pub const MANAGER_SEMANTICS: String = "manager-boundary/v2"
 
 pub fn implementation_digest(typed: String, arguments: String, primitives: String,
                              cleanup: String, refinement: String, receipts: String,
@@ -152,6 +153,7 @@ struct Binding {
     plan: String,
     transfer_valid: bool,
     unsafe_error: String,
+    evaluates_body: bool,
 }
 
 pub struct ManagerProofEnvironment {
@@ -207,8 +209,8 @@ fn cleanup_digest(hir: TypedHir, f: HirFunc) -> Option[String] {
     return Some(sha256_hex(key))
 }
 
-// Cut the client graph at Manager boundaries. Implementation-only edits
-// invalidate discharge and PCO, while preserving the conditional theorem.
+// The graph cut records public edges. prepare_managers adds the resolved
+// implementations evaluated by S1, including transitive calls and callbacks.
 fn theorem_identity(graph: SemanticGraph, symbol: String, providers: DomainSet[String]) -> String {
     let work = DomainVec[String].new()
     let seen = DomainSet[String].create()
@@ -281,6 +283,8 @@ pub fn resolve_managers(hir: TypedHir, root: HirFunc, contracts: DomainVec[HirCo
                 required_bounds: VerificationBounds.bounded(0, 0, 0, 0) }
             env.bindings.push(Binding { fid: f.def_id, claim: claim, implementation: implementation,
                 imports: imports, plan: plan, transfer_valid: check_transfer_body(hir, f, m, contracts),
+                // eval_inline_call uses a modular summary only for recursion.
+                evaluates_body: f.def_id == root.def_id || !hir_fn_is_recursive(hir, f.def_id),
                 unsafe_error: unsafe_gap(hir, f, m) })
             env.dependency = sha256_hex(env.dependency + claim.digest() + implementation + plan)
             let _ = done.insert(op)
@@ -359,6 +363,10 @@ pub fn prepare_managers(mut env: ManagerProofEnvironment, hir: TypedHir, bundle:
     for b in env.bindings {
         let implementation = if env.receipts.is_empty() { b.implementation }
             else { sha256_hex("manager-audited/v1" + b.implementation + receipt_input) }
+        if b.evaluates_body {
+            env.theorem = sha256_hex("manager-evaluation/v1" + env.theorem +
+                encode_field(b.claim.key()) + encode_field(implementation))
+        }
         env.graph.resolve_package_impl(b.claim.package_id, b.claim.module_id, implementation)
         let claim = compute_provider_evidence_digest(b.claim.contract_digest, implementation,
             copy_dependencies(b.imports), env.graph.context, actual, SolverStatus.Proved)
