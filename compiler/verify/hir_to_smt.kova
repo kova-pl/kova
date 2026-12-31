@@ -10,13 +10,18 @@ package stage1.verify.hir_to_smt
 import stage1.kova_hir_invariant_index.{
     InvariantDiscovery, InvariantIndex, build_invariant_index, discover_invariants, invariant_summary, invariant_type_key,
 }
-import stage1.kova_hir_region_effect.{HirVisit, WriteSetSummary, effect_walk, empty_write_set, walk_hir_effects}
+import stage1.abi_flags.{CBPIR_FN_BORROW_MUT_SELF}
+import stage1.kova_hir_proof_index.{ModuleProofIndex, ProofTarget, build_module_proof_index}
+import stage1.kova_hir_region_effect.{
+    HirVisit, RegionAccess, RegionRootKind, WriteSetSummary, effect_walk, empty_write_set,
+    parameter_may_write, summarize_loop_effects, walk_hir_effects,
+}
 import stage1.kova_hir_model.{
     HirBlock, HirContract, HirExpr, HirFunc, HirParam, HirPattern, HirStmt,
     HirTypeDef, TypedHir,
     HIR_CONTRACT_ENSURES, HIR_CONTRACT_INVARIANT, HIR_CONTRACT_REQUIRES,
     HIR_CONTRACT_TRUSTED_PREMISE,
-    HIR_EFF_GHOST, HIR_EFLAG_ARRAY_REPEAT, HIR_EFLAG_BUILTIN, HIR_EFLAG_LET_FORM, HIR_EFLAG_MUT_ARG,
+    HIR_EFF_GHOST, HIR_EFLAG_ARRAY_REPEAT, HIR_EFLAG_BUILTIN, HIR_EFLAG_LET_FORM,
     HIR_EFLAG_SUBSLICE, hir_scalar_comparison,
     HIR_EXPR_ARRAY_LIT, HIR_EXPR_BINARY, HIR_EXPR_BLOCK, HIR_EXPR_BOOL,
     HIR_EXPR_CALL, HIR_EXPR_CAST, HIR_EXPR_CATCH, HIR_EXPR_CHAR, HIR_EXPR_CLOSURE, HIR_EXPR_ENUM_CTOR,
@@ -31,11 +36,11 @@ import stage1.kova_hir_model.{
     HIR_STMT_DEFER, HIR_STMT_ERRDEFER, HIR_STMT_ASSIGN, HIR_STMT_BREAK, HIR_STMT_CONTINUE, HIR_STMT_EMPTY,
     HIR_STMT_ERROR, HIR_STMT_EXPR, HIR_STMT_FOR, HIR_STMT_LET,
     HIR_STMT_RETURN, HIR_STMT_TRUSTED_PREMISE, HIR_STMT_WHILE,
-    hir_expr_targets_ghost,
+    PROJ_FIELD, PROJ_SUBSLICE, hir_expr_targets_ghost,
 }
 import stage1.kova_hir_pool.{
     HIR_NONE, HIR_TID_BOOL, HIR_TID_I64, HIR_TID_VOID,
-    HIR_TY_ARRAY, HIR_TY_ENUM, HIR_TY_MAYBE_UNINIT, HIR_TY_OPT, HIR_TY_PTR_MUT, HIR_TY_REF,
+    HIR_TY_ARRAY, HIR_TY_ENUM, HIR_TY_MAYBE_UNINIT, HIR_TY_OPT, HIR_TY_REF,
     HIR_TY_RES, HIR_TY_SLICE, HIR_TY_SLICE_MUT, HIR_TY_STRUCT, HIR_TY_TUPLE,
     ExprId, TypeId, hir_i64, hir_u32, HIR_TY_BOOL, HIR_TY_CHAR,
 }
@@ -460,6 +465,8 @@ struct VerifyCtx {
     resources: DomainVec[ResourceFrame],
     cleanups: DomainVec[CleanupAction],
     in_cleanup: bool,
+    module_index: Option[ModuleProofIndex],
+    summaries: DomainVec[WriteSetSummary],
     inv_index: InvariantIndex,
     inv_paths: i64,
     active_inv_types: DomainVec[String],
@@ -3383,7 +3390,7 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, site: ExprId, c
         if hir_i64(arg_eid) >= ctx.hir.exprs.len() { return (sym_void(), ctx.fail_unsupported("missing argument")) }
         let ae = ctx.hir.exprs.index_get(hir_i64(arg_eid))
         let pm = ctx.hir.params.index_get(hir_i64(callee.param_start) + ai)
-        let prow = ctx.hir.pool.type_row(pm.type_id)
+        let mut captured = sym_void()
         let mut input = arg_eid
         let mut lo = ""
         let mut hi = ""
@@ -3393,8 +3400,7 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, site: ExprId, c
         let mut hi_raw = ""
         let mut hi_bits: i64 = 64
         let mut hi_signed = false
-        if pm.is_mut || prow.kind == HIR_TY_SLICE_MUT || prow.kind == HIR_TY_PTR_MUT ||
-           (prow.kind == HIR_TY_REF && prow.second != 0) || (ae.flags & HIR_EFLAG_MUT_ARG) != 0 {
+        if parameter_may_write(ctx.hir, pm, ae) || (ai == 0 && (callee.cbpir_flags & CBPIR_FN_BORROW_MUT_SELF) != 0) {
             let caller = ctx.call_stack.index_get(ctx.call_stack.len() - 1)
             let fact = "$borrow_frame_v1$" + fmt_i64(hir_i64(caller)) + "/" + fmt_i64(hir_i64(site))
             if is_modular_rec || ctx.in_contract_eval || ctx.in_ghost_eval ||
@@ -3403,6 +3409,11 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, site: ExprId, c
             }
             if ae.kind == HIR_EXPR_INDEX && (ae.flags & HIR_EFLAG_SUBSLICE) != 0 {
                 input = ae.data0
+                let (base, nb) = eval_expr(ctx, mut caller_st, input)
+                ctx = nb
+                if ctx.unsupported != "" { return (sym_void(), ctx) }
+                if !base.ty.is_array || base.ty.is_struct { return (sym_void(), ctx.fail_unsupported("unvalidated slice backing")) }
+                captured = base
                 lo_raw = smt_zero(64)
                 lo = lo_raw
                 if ae.data1 != HIR_NONE {
@@ -3414,26 +3425,38 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, site: ExprId, c
                     lo_signed = lv.ty.signed
                     lo = smt_cast_bv(lv.expr, lv.ty.bits, lv.ty.signed, false, 64, false)
                 }
-                let (hv, nh) = eval_expr(ctx, mut caller_st, ae.data2)
-                ctx = nh
-                if ctx.unsupported != "" { return (sym_void(), ctx) }
-                hi_raw = hv.expr
-                hi_bits = hv.ty.bits
-                hi_signed = hv.ty.signed
-                hi = smt_cast_bv(hv.expr, hv.ty.bits, hv.ty.signed, false, 64, false)
+                hi_raw = base.len_expr
+                if ae.data2 != HIR_NONE {
+                    let (hv, nh) = eval_expr(ctx, mut caller_st, ae.data2)
+                    ctx = nh
+                    if ctx.unsupported != "" { return (sym_void(), ctx) }
+                    hi_raw = hv.expr
+                    hi_bits = hv.ty.bits
+                    hi_signed = hv.ty.signed
+                    if (ae.data3 & builtin.to[u32](AST_FLAG_INCLUSIVE)) != 0 {
+                        let one = smt_bv_i64(1, hi_bits)
+                        let fits = smt_no_overflow_add(hi_raw, one, hi_bits, hi_signed)
+                        ctx.add_vc("frame_inclusive", "safety", "inclusive endpoint must be representable",
+                            ae.span, smt_implies(caller_st.active(), fits))
+                        caller_st.abort_unless(fits, ctx.in_ghost_eval)
+                        hi_raw = "(bvadd " + hi_raw + " " + one + ")"
+                    }
+                }
+                hi = smt_cast_bv(hi_raw, hi_bits, hi_signed, false, 64, false)
             }
             let key = frame_place_key(ctx.hir, input)
             if key == "" { return (sym_void(), ctx.fail_unsupported("unresolved frame projection")) }
             let root_lid = place_root_local(ctx.hir, input)
             slots.push(FrameSlot { key: key, param: pm.local_id, lo: lo, hi: hi, root_lid: root_lid, span: ae.span })
         }
-        let (mut av, nc) = eval_expr(ctx, mut caller_st, input)
+        let (mut av, nc) = if lo == "" { eval_expr(ctx, mut caller_st, input) } else { (captured, ctx) }
         ctx = nc
         if ctx.unsupported != "" { return (sym_void(), ctx) }
         if lo != "" {
             let safe = smt_safe_subslice_bits(lo_raw, lo_bits, lo_signed, hi_raw, hi_bits, hi_signed, av.len_expr, ctx.target_ptr_bits)
             ctx.add_vc("frame_bounds", "safety", "exclusive subrange must fit its owner", ae.span,
                 smt_implies(caller_st.active(), safe))
+            caller_st.abort_unless(safe, ctx.in_ghost_eval)
             ctx.script.uses_ext_arrays = true
             let lo_p = smt_cast_bv(lo, 64, false, false, ctx.target_ptr_bits, false)
             av.expr = smt_slice_view_bits(av.expr, lo_p, ctx.target_ptr_bits)
@@ -3681,10 +3704,10 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, site: ExprId, c
     ctx = restore_call_ctx(ctx, saved_call_ctx)
     defer end_st.destroy()
     if ctx.unsupported != "" { return (sym_void(), ctx) }
-    ctx = apply_frame(ctx, mut caller_st, end_st, slots)
-    if ctx.unsupported != "" { return (sym_void(), ctx) }
     caller_st.bound_exhausted = smt_or(caller_st.bound_exhausted, smt_and(caller_st.active(), end_st.bound_exhausted))
     caller_st.aborted = smt_or(caller_st.aborted, smt_and(caller_st.active(), end_st.aborted))
+    ctx = apply_frame(ctx, mut caller_st, end_st, slots)
+    if ctx.unsupported != "" { return (sym_void(), ctx) }
 
     let ret_ty = smt_type_from_hir_bits(ctx.hir, callee.ret_type, ctx.target_ptr_bits)
     if ret_ty.is_void { return (sym_void(), ctx) }
@@ -4543,195 +4566,119 @@ fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, Ver
 
 // ── Statement & Loop Evaluators ───────────────────────────────────────────────
 
-fn push_unique_local(out: DomainVec[u32], lid: u32) -> void {
-    if lid == HIR_NONE { return }
-    let mut i: i64 = 0
-    while i < out.len() {
-        if out.index_get(i) == lid { return }
-        i += 1
-    }
-    out.push(lid)
+fn drop_primitive_summaries(summaries: DomainVec[WriteSetSummary], primitives: DomainVec[u32]) {
+    for fid in primitives { drop_effects(summaries.index_get(hir_i64(fid))) }
 }
 
-struct ModifiedLocals {
-    ids: DomainVec[u32],
-    complete: bool,
+fn drop_effects(summary: WriteSetSummary) {
+    summary.effects.drop()
+    summary.projections.drop()
+    summary.written_roots.drop()
+    summary.read_roots.drop()
+    summary.invalidated_roots.drop()
 }
 
-fn collect_modified_locals_expr(hir: TypedHir, expr_id: u32, mut out: ModifiedLocals, depth: i64) -> void {
-    if !out.complete || expr_id == HIR_NONE { return }
-    if depth > 64 || hir_i64(expr_id) >= hir.exprs.len() {
-        out.complete = false
-        return
+fn drop_proof_index(index: ModuleProofIndex) {
+    for row in index.functions {
+        drop_effects(row.effects)
+        row.instance.concrete_type_args.drop()
+        row.expressions.drop()
+        row.statements.drop()
+        row.callers.drop()
+        row.callees.drop()
+        row.invariant_dependencies.drop()
+        row.direct_logical_dependencies.drop()
     }
-    let ex = hir.exprs.index_get(hir_i64(expr_id))
-    if ex.kind == HIR_EXPR_IF {
-        collect_modified_locals_expr(hir, ex.data0, mut out, depth + 1)
-        collect_modified_locals_block(hir, ex.data1, mut out, depth + 1)
-        collect_modified_locals_expr(hir, ex.data2, mut out, depth + 1)
-        return
+    for component in index.components {
+        component.members.drop()
+        component.incoming.drop()
+        component.outgoing.drop()
     }
-    if ex.kind == HIR_EXPR_BLOCK || ex.kind == HIR_EXPR_WITH || ex.kind == HIR_EXPR_UNSAFE || ex.kind == HIR_EXPR_GHOST {
-        collect_modified_locals_block(hir, ex.data0, mut out, depth + 1)
-        return
-    }
-    if ex.kind == HIR_EXPR_MATCH {
-        collect_modified_locals_expr(hir, ex.data0, mut out, depth + 1)
-        let astart = hir_i64(ex.data1)
-        let alen = hir_i64(ex.data2)
-        let mut ai: i64 = 0
-        while ai < alen {
-            let guard_id = hir.extra_u32.index_get(astart + ai * 3 + 1)
-            let body_eid = hir.extra_u32.index_get(astart + ai * 3 + 2)
-            collect_modified_locals_expr(hir, guard_id, mut out, depth + 1)
-            collect_modified_locals_expr(hir, body_eid, mut out, depth + 1)
-            ai += 1
+    index.components.drop()
+    index.functions.drop()
+    index.expr_owner.drop()
+    index.stmt_owner.drop()
+    index.concrete_by_id.drop()
+    drop_invariant_index(index.invariants)
+}
+
+fn havoc_loop_writes(mut ctx: VerifyCtx, head: SymState, stmt_id: u32) -> VerifyCtx {
+    let owner = ctx.call_stack.index_get(ctx.call_stack.len() - 1)
+    let writes = summarize_loop_effects(ctx.hir, owner, stmt_id, ctx.summaries)
+    defer drop_effects(writes)
+    if !writes.complete || writes.may_escape || writes.may_suspend || writes.invalidated_roots.len() > 0 {
+        // Even an otherwise precise local havoc cannot cover an escaping write.
+        // Never consume this head as an induction hypothesis.
+        for i in 0..ctx.hir.locals.len() {
+            let key = local_key(hir_u32(i))
+            if head.get(key).is_none() { continue }
+            let loc = ctx.hir.locals.index_get(i)
+            let (_v, nc) = declare_symbolic_value(ctx, head, "havoc", key, loc.type_id, false, key, 0)
+            ctx = nc
         }
-        return
+        return ctx.fail_unsupported("incomplete_write_set: " + writes.incomplete_reason)
     }
-    if ex.kind == HIR_EXPR_ORELSE || ex.kind == HIR_EXPR_CATCH || ex.kind == HIR_EXPR_INDEX {
-        collect_modified_locals_expr(hir, ex.data0, mut out, depth + 1)
-        collect_modified_locals_expr(hir, ex.data1, mut out, depth + 1)
-        return
-    }
-    if ex.kind == HIR_EXPR_BINARY {
-        collect_modified_locals_expr(hir, ex.data1, mut out, depth + 1)
-        collect_modified_locals_expr(hir, ex.data2, mut out, depth + 1)
-        return
-    }
-    if ex.kind == HIR_EXPR_UNARY {
-        collect_modified_locals_expr(hir, ex.data1, mut out, depth + 1)
-        return
-    }
-    if ex.kind == HIR_EXPR_ENUM_CTOR {
-        if ex.data2 > 1 {
-            let mut ai: i64 = 0
-            while ai < hir_i64(ex.data2) {
-                collect_modified_locals_expr(hir, hir.extra_u32.index_get(hir_i64(ex.data1) + ai), mut out, depth + 1)
-                ai += 1
+    for effect in writes.effects {
+        if effect.access == RegionAccess.Read { continue }
+        if effect.root_kind != RegionRootKind.Local && effect.root_kind != RegionRootKind.Parameter {
+            return ctx.fail_unsupported("incomplete_write_set: nonlocal storage")
+        }
+        let mut key = local_key(effect.root_id)
+        if head.get(key).is_none() { continue }
+        let mut index = ""
+        let mut upper = ""
+        for j in 0..hir_i64(effect.projection_len) {
+            let proj = writes.projections.index_get(hir_i64(effect.projection_start) + j)
+            let Some(parent) = head.get(key) else { break }
+            if proj.kind == PROJ_FIELD {
+                let field = if parent.ty.is_tuple { tuple_key(key, hir_i64(proj.field_ordinal)) } else {
+                    field_key(key, ctx.hir.pool.sym_text(proj.field_sym))
+                }
+                if head.get(field).is_none() { break }
+                key = field
+            } else {
+                // A symbolic interval may vary on every iteration. Widen to
+                // the current owner unless both endpoints are constants.
+                if parent.ty.is_array && !parent.ty.is_struct {
+                    if proj.kind == PROJ_SUBSLICE && !proj.inclusive {
+                        index = constant_word(ctx, proj.lo_expr)
+                        upper = constant_word(ctx, proj.hi_expr)
+                        if upper == "" { index = "" }
+                    } else if proj.kind != PROJ_SUBSLICE {
+                        index = constant_word(ctx, proj.index_expr)
+                    }
+                }
+                break
             }
+        }
+        let Some(old) = head.get(key) else { return ctx.fail_unsupported("incomplete_write_set: missing region") }
+        if old.ty.is_array && !old.ty.is_struct {
+            let sort = smt_sort(old.ty)
+            let (fresh, nc) = ctx.fresh_const("step_array", sort)
+            ctx = nc
+            let mut value = old
+            if index == "" {
+                value.expr = fresh
+            } else if upper != "" {
+                ctx.script.uses_ext_arrays = true
+                value.expr = smt_slice_frame_bits(old.expr, fresh, index, upper, ctx.target_ptr_bits)
+            } else {
+                value.expr = "(store " + old.expr + " " + index + " (select " + fresh + " " + index + "))"
+            }
+            head.set(key, value)
         } else {
-            collect_modified_locals_expr(hir, ex.data1, mut out, depth + 1)
+            let (_v, nc) = declare_symbolic_value(ctx, head, "step", key, old.hir_tid, false, key, 0)
+            ctx = nc
         }
-        return
+        if ctx.unsupported != "" { return ctx }
     }
-    if ex.kind == HIR_EXPR_CAST || ex.kind == HIR_EXPR_FIELD {
-        collect_modified_locals_expr(hir, ex.data0, mut out, depth + 1)
-        return
-    }
-    if ex.kind == HIR_EXPR_CALL || ex.kind == HIR_EXPR_METHOD_CALL || ex.kind == HIR_EXPR_STRUCT_LIT {
-        let astart = hir_i64(ex.data1)
-        let alen = hir_i64(ex.data2)
-        if ex.kind == HIR_EXPR_CALL && (ex.flags & HIR_EFLAG_BUILTIN) != 0 && alen >= 1 &&
-           hir.pool.sym_text(ex.data3) == "$prim.maybe_uninit_write" {
-            let recv_eid = hir.extra_u32.index_get(astart)
-            if recv_eid != HIR_NONE && hir_i64(recv_eid) < hir.exprs.len() {
-                let mut target = hir.exprs.index_get(hir_i64(recv_eid))
-                let mut d: i64 = 0
-                while d < 16 && (target.kind == HIR_EXPR_FIELD || target.kind == HIR_EXPR_INDEX) &&
-                      target.data0 != HIR_NONE && hir_i64(target.data0) < hir.exprs.len() {
-                    target = hir.exprs.index_get(hir_i64(target.data0))
-                    d += 1
-                }
-                if target.kind == HIR_EXPR_LOCAL {
-                    push_unique_local(out.ids, target.data0)
-                } else if target.kind == HIR_EXPR_FIELD || target.kind == HIR_EXPR_INDEX {
-                    out.complete = false
-                }
-            }
-        }
-        // A mutating call is also a write at the inductive loop head.
-        if ex.kind != HIR_EXPR_STRUCT_LIT && (ex.flags & HIR_EFLAG_BUILTIN) == 0 && hir_i64(ex.data0) < hir.funcs.len() {
-            let target = hir.funcs.index_get(hir_i64(ex.data0))
-            for pi in 0..hir_i64(target.param_len) {
-                let pm = hir.params.index_get(hir_i64(target.param_start) + pi)
-                if !pm.is_mut && hir.pool.type_row(pm.type_id).kind != HIR_TY_SLICE_MUT { continue }
-                if pi >= alen { out.complete = false; continue }
-                let id = hir.extra_u32.index_get(astart + pi)
-                let root = place_root_local(hir, id)
-                if root == HIR_NONE { out.complete = false } else { push_unique_local(out.ids, root) }
-            }
-        }
-        let mut ai: i64 = 0
-        while ai < alen {
-            collect_modified_locals_expr(hir, hir.extra_u32.index_get(astart + ai), mut out, depth + 1)
-            ai += 1
-        }
-        return
-    }
-    if ex.kind == HIR_EXPR_TUPLE_LIT {
-        let astart = hir_i64(ex.data0)
-        let alen = hir_i64(ex.data1)
-        let mut ai: i64 = 0
-        while ai < alen {
-            collect_modified_locals_expr(hir, hir.extra_u32.index_get(astart + ai), mut out, depth + 1)
-            ai += 1
-        }
-        return
-    }
-    if ex.kind == HIR_EXPR_ARRAY_LIT {
-        if (ex.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
-            collect_modified_locals_expr(hir, ex.data2, mut out, depth + 1)
-        } else {
-            let astart = hir_i64(ex.data0)
-            let alen = hir_i64(ex.data1)
-            let mut ai: i64 = 0
-            while ai < alen {
-                collect_modified_locals_expr(hir, hir.extra_u32.index_get(astart + ai), mut out, depth + 1)
-                ai += 1
-            }
-        }
-    }
+    return ctx
 }
 
-fn collect_modified_locals_block(hir: TypedHir, blk_id: u32, mut out: ModifiedLocals, depth: i64) -> void {
-    if !out.complete || blk_id == HIR_NONE { return }
-    if depth > 64 || hir_i64(blk_id) >= hir.blocks.len() {
-        out.complete = false
-        return
-    }
-    let blk = hir.blocks.index_get(hir_i64(blk_id))
-    let mut si: i64 = 0
-    while si < hir_i64(blk.stmt_len) {
-        let sid = hir.extra_u32.index_get(hir_i64(blk.stmt_start) + si)
-        si += 1
-        if hir_i64(sid) >= hir.stmts.len() { out.complete = false; return }
-        let st = hir.stmts.index_get(hir_i64(sid))
-        if st.kind == HIR_STMT_ASSIGN {
-            if st.data1 != HIR_NONE && hir_i64(st.data1) < hir.exprs.len() {
-                let mut target = hir.exprs.index_get(hir_i64(st.data1))
-                let mut d: i64 = 0
-                while d < 16 && (target.kind == HIR_EXPR_FIELD || target.kind == HIR_EXPR_INDEX) &&
-                      target.data0 != HIR_NONE && hir_i64(target.data0) < hir.exprs.len() {
-                    target = hir.exprs.index_get(hir_i64(target.data0))
-                    d += 1
-                }
-                if target.kind == HIR_EXPR_LOCAL {
-                    push_unique_local(out.ids, target.data0)
-                } else if target.kind == HIR_EXPR_FIELD || target.kind == HIR_EXPR_INDEX {
-                    out.complete = false
-                }
-            }
-            collect_modified_locals_expr(hir, st.data1, mut out, depth + 1)
-            collect_modified_locals_expr(hir, st.data2, mut out, depth + 1)
-        } else if st.kind == HIR_STMT_LET {
-            collect_modified_locals_expr(hir, st.data1, mut out, depth + 1)
-            if st.data3 != HIR_NONE {
-                collect_modified_locals_block(hir, st.data3, mut out, depth + 1)
-            }
-        } else if st.kind == HIR_STMT_WHILE {
-            collect_modified_locals_expr(hir, st.data0, mut out, depth + 1)
-            collect_modified_locals_block(hir, st.data1, mut out, depth + 1)
-        } else if st.kind == HIR_STMT_FOR {
-            collect_modified_locals_expr(hir, st.data0, mut out, depth + 1)
-            collect_modified_locals_expr(hir, st.data2, mut out, depth + 1)
-            push_unique_local(out.ids, st.data3)
-            collect_modified_locals_block(hir, st.data1, mut out, depth + 1)
-        } else if st.kind == HIR_STMT_EXPR || st.kind == HIR_STMT_RETURN {
-            collect_modified_locals_expr(hir, st.data0, mut out, depth + 1)
-        }
-    }
-    collect_modified_locals_expr(hir, blk.tail_expr, mut out, depth + 1)
+fn constant_word(ctx: VerifyCtx, id: u32) -> String {
+    let Some(e) = ctx.hir.exprs.get(hir_i64(id)) else { return "" }
+    if e.kind != HIR_EXPR_INT { return "" }
+    return smt_bv_from_lit(ctx.hir.pool.sym_text(e.data0), ctx.target_ptr_bits) ?? ""
 }
 
 fn compound_assign_binop(op: i64) -> i64 {
@@ -4835,32 +4782,9 @@ fn eval_while_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32, s: HirStm
         ctx.add_vc("loop_invariant_base", "loop_invariant_base",
             "loop invariant must hold on loop entry", s.span, smt_implies(active, inv_base))
 
-        let mut writes = ModifiedLocals { ids: DomainVec[u32].with_capacity(8), complete: true }
-        collect_modified_locals_expr(ctx.hir, s.data0, mut writes, 0)
-        collect_modified_locals_block(ctx.hir, s.data1, mut writes, 0)
-        if !writes.complete {
-            // A partial write set could rule out reachable returns. Havoc every bound local.
-            writes.ids.clear()
-            let mut li: i64 = 0
-            while li < ctx.hir.locals.len() {
-                let lid = builtin.truncate[u32](li)
-                if st.get(local_key(lid)).is_some() { writes.ids.push(lid) }
-                li += 1
-            }
-        }
-
-        // Inductive step: havoc modified locals, assume invariant && guard, run body, prove invariant'.
         let mut step_st = st.clone_state()
-        let mut mi: i64 = 0
-        while mi < writes.ids.len() {
-            let lid = writes.ids.index_get(mi)
-            mi += 1
-            let loc = ctx.hir.locals.index_get(hir_i64(lid))
-            let lname = ctx.hir.pool.sym_text(loc.name_sym)
-            let (_hv, nh) = declare_symbolic_value(ctx, step_st, "step_" + lname, local_key(lid), loc.type_id, false, lname, 0)
-            ctx = nh
-            if ctx.unsupported != "" { step_st.destroy(); return (st, ctx) }
-        }
+        ctx = havoc_loop_writes(ctx, step_st, stmt_id)
+        if ctx.unsupported != "" { return (st, ctx) }
         let (inv_pre, n1) = eval_loop_invariants_conj(ctx, mut step_st, inv_indices, true)
         ctx = n1
         // Evaluate the guard once at an arbitrary invariant-satisfying head.
@@ -5115,7 +5039,7 @@ fn eval_for_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32, s: HirStmt)
 fn place_root_local(hir: TypedHir, id: u32) -> u32 {
     if id == HIR_NONE || hir_i64(id) >= hir.exprs.len() { return HIR_NONE }
     let mut place = hir.exprs.index_get(hir_i64(id))
-    while place.kind == HIR_EXPR_FIELD {
+    while place.kind == HIR_EXPR_FIELD || place.kind == HIR_EXPR_INDEX {
         if place.data0 == HIR_NONE || hir_i64(place.data0) >= hir.exprs.len() { return HIR_NONE }
         place = hir.exprs.index_get(hir_i64(place.data0))
     }
@@ -5950,7 +5874,18 @@ fn drop_invariant_index(index: InvariantIndex) {
     index.by_type.drop()
 }
 
+// S1 conservatively marks dynamic descriptors incomplete. A validated
+// scalar slice has neither aggregate fields nor element invariants.
+fn scalar_slice(hir: TypedHir, tid: TypeId) -> bool {
+    if hir_i64(tid) >= hir.pool.type_count() { return false }
+    let row = hir.pool.type_row(tid)
+    if row.kind != HIR_TY_SLICE && row.kind != HIR_TY_SLICE_MUT { return false }
+    let elem = smt_type_from_hir_bits(hir, row.first, 64)
+    return elem.supported && !elem.is_enum && (elem.is_bool || elem.bits > 0)
+}
+
 fn needs_invariant(index: InvariantIndex, hir: TypedHir, tid: TypeId) -> bool {
+    if scalar_slice(hir, tid) { return false }
     if let InvariantDiscovery.Absent = discover_invariants(index, hir, tid) { return false }
     return true
 }
@@ -5988,6 +5923,7 @@ fn walk_invariants(mut ctx: VerifyCtx, mut st: SymState, raw_tid: TypeId,
     while work.len() > 0 && ctx.unsupported == "" {
         let Some(item) = work.pop() else { break }
         let tid = smt_unwrap_ref(ctx.hir, item.tid)
+        if scalar_slice(ctx.hir, tid) { continue }
         let key = invariant_type_key(ctx.hir, tid)
         let Some(summary) = invariant_summary(ctx.inv_index, key) else {
             missing = "unindexed type " + item.path
@@ -6177,6 +6113,7 @@ pub fn hir_fn_has_contracts(contracts: DomainVec[HirContract], fn_id: u32, hir: 
             defer walk.trace.drop()
             defer walk.callees.drop()
             let mut effects = empty_write_set()
+            defer drop_effects(effects)
             let summaries = DomainVec[WriteSetSummary].new()
             defer summaries.drop()
             walk_hir_effects(hir, fn_id, walk, HirVisit { kind: 1, id: body.root_block }, summaries, mut effects)
@@ -6360,17 +6297,56 @@ pub fn hir_build_fn_vcs_with_target(hir: TypedHir, contracts: DomainVec[HirContr
     let ptr_bits = if target_ptr_bits > 0 { target_ptr_bits } else { 64 }
     // Each dependency gets fresh parameters, assumptions and an entry rank.
     // Keep its VCs in the same all-or-nothing target as the modular caller.
-    let work = DomainVec[u32].with_capacity(4)
+    let bytes = hir_u32(ptr_bits / 8)
+    let target = ProofTarget {
+        triple: "", pointer_bytes: bytes, pointer_bits: ptr_bits, pointer_align: bytes, byte_order: "little",
+        data_layout_digest: "", arithmetic_semantics: "checked", assertion_profile: "", abi_digest: "",
+    }
+    let summaries = DomainVec[WriteSetSummary].new()
+    defer summaries.drop()
+    if let Ok(module) = build_module_proof_index(hir, contracts, target) {
+        defer drop_proof_index(module)
+        for row in module.functions { summaries.push(row.effects) }
+        // Comparison sugar lowers to an imported method call plus a match.
+        // The interpreter and S1 should see the same primitive, whose only
+        // effects come from its two arguments (already visited by S1).
+        let primitives = DomainVec[u32].new()
+        defer primitives.drop()
+        for i in 0..hir.exprs.len() {
+            let e = hir.exprs.index_get(i)
+            if e.kind != HIR_EXPR_MATCH && e.kind != HIR_EXPR_METHOD_CALL { continue }
+            if hir_scalar_comparison(hir, e, V_TOK_EQEQ).kind != HIR_EXPR_BINARY { continue }
+            let fid = if e.kind == HIR_EXPR_MATCH { hir.exprs.index_get(hir_i64(e.data0)).data0 } else { e.data0 }
+            if let Some(summary) = summaries.get(hir_i64(fid)) {
+                if !summary.complete {
+                    primitives.push(fid)
+                    let _ = summaries.set(hir_i64(fid), empty_write_set())
+                }
+            }
+        }
+        defer drop_primitive_summaries(summaries, primitives)
+        return build_with_index(hir, contracts, fn_id, file_path, unroll_bound, rlimit, ptr_bits,
+            module.invariants, Some(module), summaries)
+    }
+    // A missing module index never authorizes a frame through an unknown
+    // callee. S1 marks such loop summaries incomplete.
     let index = build_invariant_index(hir, contracts) catch err {
         return unavailable_bundle(hir, fn_id, err)
     }
     defer drop_invariant_index(index)
+    return build_with_index(hir, contracts, fn_id, file_path, unroll_bound, rlimit, ptr_bits, index, None, summaries)
+}
+
+fn build_with_index(hir: TypedHir, contracts: DomainVec[HirContract], fn_id: u32, file_path: String,
+                    unroll_bound: i64, rlimit: i64, ptr_bits: i64, index: InvariantIndex,
+                    module: Option[ModuleProofIndex], summaries: DomainVec[WriteSetSummary]) -> FnVerifyBundle {
+    let work = DomainVec[u32].with_capacity(4)
     defer work.drop()
     work.push(fn_id)
-    let mut root = build_body_vcs(hir, contracts, fn_id, file_path, unroll_bound, rlimit, ptr_bits, work, index)
+    let mut root = build_body_vcs(hir, contracts, fn_id, file_path, unroll_bound, rlimit, ptr_bits, work, index, module, summaries)
     let mut i: i64 = 1
     while i < work.len() && root.unsupported_reason == "" {
-        let dep = build_body_vcs(hir, contracts, work.index_get(i), file_path, unroll_bound, rlimit, ptr_bits, work, index)
+        let dep = build_body_vcs(hir, contracts, work.index_get(i), file_path, unroll_bound, rlimit, ptr_bits, work, index, module, summaries)
         defer dep.destroy()
         i += 1
         if dep.unsupported_reason != "" {
@@ -6416,7 +6392,8 @@ fn unavailable_bundle(hir: TypedHir, fn_id: u32, reason: String) -> FnVerifyBund
 }
 
 fn build_body_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id: u32, file_path: String,
-                  unroll_bound: i64, rlimit: i64, target_ptr_bits: i64, obligations: DomainVec[u32], index: InvariantIndex) -> FnVerifyBundle {
+                  unroll_bound: i64, rlimit: i64, target_ptr_bits: i64, obligations: DomainVec[u32], index: InvariantIndex,
+                  module: Option[ModuleProofIndex], summaries: DomainVec[WriteSetSummary]) -> FnVerifyBundle {
     let f = hir.funcs.index_get(hir_i64(fn_id))
     let fn_name = hir.pool.sym_text(f.name_sym)
     let fn_fp = hir_fn_fingerprint(hir, contracts, fn_id)
@@ -6476,6 +6453,7 @@ fn build_body_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id: u32, 
         deferred_inv_lid: HIR_NONE,
         deferred_inv_span: f.span,
         resources: DomainVec[ResourceFrame].new(), cleanups: DomainVec[CleanupAction].new(), in_cleanup: false,
+        module_index: module, summaries: summaries,
         inv_index: index, inv_paths: 0,
         active_inv_types: DomainVec[String].with_capacity(4),
         target_ptr_bits: target_ptr_bits,

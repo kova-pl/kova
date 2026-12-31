@@ -74,3 +74,9 @@ for path in ("resources/unframed.kova", "resources/unsupported.kova"):
     assert "incomplete_effect: unsupported_resource_manager" in unsupported[0]["detail"]
 err = verify("resources/errdefer.kova", expected="failed")
 assert failures(err) == [("error", "div_by_zero")]
+
+differential("effects/havoc_test.kova")
+changed = verify("effects/negative.kova", expected="failed")
+assert failures(changed) == [("deferred_write", "ensures_1")]
+rank = verify("../../fv_next_lang/guard_mutation.kova", expected="failed")
+assert failures(rank) == [("stalled", "loop_termination_decreases")]
