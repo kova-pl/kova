@@ -17,7 +17,8 @@ Z3 = os.environ.get("Z3_BIN") or shutil.which("z3")
 # premise check. Ghost declarations alone do not cause verification.
 MODELS = "contracts/manager_models"
 PROVIDERS = {
-    MODELS: {"pool_release", "pool_reissue"},
+    MODELS: {"pool_release", "pool_reissue", "limit_empty", "limit_acquire",
+             "limit_publish", "limit_cancel", "limit_release"},
     "contracts/manager_lemmas": {"can_advance", "reserve_slot", "return_slot", "can_enter"},
     "mem/region_core": {"activate", "advance", "growth", "padding", "chunk", "valid_ref", "release_bytes"},
     "mem/scope_arena": {"scope_rewind", "scope_invalidate"},
@@ -30,6 +31,11 @@ PROVIDERS = {
 # Change the implementation only. No new premise or weakened specification
 # is injected into the copied source.
 MUTANTS = [
+    (MODELS, "limit_empty", "n.reserved = 0", "n.reserved = 1"),
+    (MODELS, "limit_acquire", "n.reserved_ids.insert(id)", "n.reserved_ids.remove(id)"),
+    (MODELS, "limit_publish", "n.reserved_ids.remove(id)", "n.reserved_ids.insert(id)"),
+    (MODELS, "limit_cancel", "n.reserved -= 1", "n.reserved -= 0"),
+    (MODELS, "limit_release", "n.published.remove(id)", "n.published.insert(id)"),
     (MODELS, "pool_release", "next = current + 1", "next = current"),
     (MODELS, "pool_reissue", "p.free.remove(i)", "p.free.insert(i)"),
     ("mem/region_core", "growth", "return 262144", "return 65536"),
@@ -119,6 +125,31 @@ class ProductionTests(unittest.TestCase):
                     goals = {row["goal"] for row in rows if row["function"] == name}
                     self.assertIn("premise_consistency", goals, name)
                     self.assertTrue(any(goal.startswith("ensures") for goal in goals), name)
+
+    def rejected_call(self, client, function, target, condition):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            copy_sources(root)
+            with (root / "std/contracts/manager_models.kova").open("a") as source:
+                source.write(client)
+            rows = verify(root, MODELS, function)
+            self.assertTrue(any(r["goal"] == "premise_consistency" and
+                                r["status"] == "proved" for r in rows))
+            failures = [r for r in rows if r["status"] == "failed"]
+            self.assertEqual([r["goal"] for r in failures], ["call_requires_" + target])
+            self.assertIn(condition, failures[0]["detail"])
+            self.assertTrue(failures[0]["counterexample"])
+
+    def test_duplicate_publication(self):
+        self.rejected_call("""
+@requires(l.max_concurrent == 2 && l.reserved == 2 && l.held == 0)
+@requires(l.reserved_ids.contains(42) && l.reserved_ids.contains(43) && l.published.is_empty())
+@ensures(result.held == 2)
+pub fn duplicate(l: LimitModel) -> LimitModel {
+    let first = limit_publish(l, 42)
+    return limit_publish(first, 42)
+}
+""", "duplicate", "limit_publish", "reserved_ids.contains(id)")
 
     def test_mutations(self):
         self.assertCountEqual(

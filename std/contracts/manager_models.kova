@@ -153,17 +153,6 @@ pub struct DebtModel {
     pub amount: GhostMap[u64, u64],
 }
 
-@ghost
-pub struct LimitModel {
-    pub max_concurrent: u64,
-    pub held: u64,
-    pub reserved: u64,
-    pub accounting_refs: u64,
-    pub published: GhostSet[u64],
-    pub cancelled_before_dispatch: GhostSet[u64],
-    pub retiring: bool,
-}
-
 @ghost @pure
 pub fn scope_barrier(s: TaskScopeModel, unregistered: u64) -> bool {
     return axiom_suspend_barrier_valid(s.spawned == s.completed + s.active &&
@@ -224,13 +213,79 @@ pub fn scope_complete(mut s: TaskScopeModel, id: u64) {
     s.borrowed_envs = s.borrowed_envs.remove(id)
 }
 
-@ghost
+// Cardinalities by induction from limit_empty. Every step changes one
+// fresh/present id and frames the entire rest of both sets.
+pub struct LimitModel {
+    pub max_concurrent: u64,
+    pub held: u64,
+    pub reserved: u64,
+    pub retiring: bool,
+    @ghost pub reserved_ids: GhostSet[u64],
+    @ghost pub published: GhostSet[u64],
+}
+
+@requires(l.max_concurrent > 0)
+@ensures(result.held == 0 && result.reserved == 0 && !result.retiring)
+@ensures(result.reserved_ids.is_empty() && result.published.is_empty())
+pub fn limit_empty(l: LimitModel) -> LimitModel {
+    let mut n = l
+    n.held = 0
+    n.reserved = 0
+    n.retiring = false
+    ghost {
+        n.reserved_ids = GhostSet[u64].empty()
+        n.published = GhostSet[u64].empty()
+    }
+    return n
+}
+
+@requires(!l.retiring && l.reserved < l.max_concurrent && l.held < l.max_concurrent - l.reserved)
+@requires(!l.reserved_ids.contains(id) && !l.published.contains(id))
+@ensures(result.reserved == l.reserved + 1 && result.held == l.held)
+@ensures(result.reserved_ids == l.reserved_ids.insert(id) && result.published == l.published)
+@ensures(result.held <= result.max_concurrent - result.reserved)
+pub fn limit_acquire(l: LimitModel, id: u64) -> LimitModel {
+    let mut n = l
+    n.reserved += 1
+    ghost { n.reserved_ids = n.reserved_ids.insert(id) }
+    return n
+}
+
 @requires(l.reserved > 0 && l.reserved <= l.max_concurrent && l.held <= l.max_concurrent - l.reserved)
-@ensures(l.held <= l.max_concurrent - l.reserved)
-pub fn limit_publish(mut l: LimitModel, id: u64) {
-    l.reserved -= 1
-    l.held += 1
-    l.published = l.published.insert(id)
+@requires(l.reserved_ids.contains(id) && !l.published.contains(id))
+@ensures(result.reserved == l.reserved - 1 && result.held == l.held + 1)
+@ensures(result.reserved_ids == l.reserved_ids.remove(id) && result.published == l.published.insert(id))
+@ensures(!result.reserved_ids.contains(id) && result.published.contains(id))
+@ensures(result.held <= result.max_concurrent - result.reserved)
+pub fn limit_publish(l: LimitModel, id: u64) -> LimitModel {
+    let mut n = l
+    n.reserved -= 1
+    n.held += 1
+    ghost {
+        n.reserved_ids = n.reserved_ids.remove(id)
+        n.published = n.published.insert(id)
+    }
+    return n
+}
+
+@requires(l.reserved > 0 && l.reserved_ids.contains(id) && !l.published.contains(id))
+@ensures(result.reserved == l.reserved - 1 && result.held == l.held)
+@ensures(result.reserved_ids == l.reserved_ids.remove(id) && result.published == l.published)
+pub fn limit_cancel(l: LimitModel, id: u64) -> LimitModel {
+    let mut n = l
+    n.reserved -= 1
+    ghost { n.reserved_ids = n.reserved_ids.remove(id) }
+    return n
+}
+
+@requires(l.held > 0 && l.published.contains(id) && !l.reserved_ids.contains(id))
+@ensures(result.held == l.held - 1 && result.reserved == l.reserved)
+@ensures(result.published == l.published.remove(id) && result.reserved_ids == l.reserved_ids)
+pub fn limit_release(l: LimitModel, id: u64) -> LimitModel {
+    let mut n = l
+    n.held -= 1
+    ghost { n.published = n.published.remove(id) }
+    return n
 }
 
 @ghost
