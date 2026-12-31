@@ -268,14 +268,28 @@ esac
         self.assertEqual(len(smir["machines"]), 1)
         self.assertEqual(smir["machines"][0]["struct"], "Connection")
 
-        # Older SMIR without source spans must produce explicit null (never fabricated 1:1).
+        # Legacy spanless SMIR fixture (explicitly stripped) must produce null (never fabricated 1:1).
+        legacy_smir = json.loads(smir_path.read_bytes())
+        legacy_smir["machines"][0].pop("source", None)
+        legacy_smir_path = self.root / "conn_legacy.smir.json"
+        legacy_smir_path.write_text(json.dumps(legacy_smir), encoding="utf-8")
         lowered_unmapped_path = self.root / "conn_unmapped.verify.json"
-        res_unmapped = self.invoke("lower-smir", smir_path, "--out", lowered_unmapped_path)
+        res_unmapped = self.invoke("lower-smir", legacy_smir_path, "--out", lowered_unmapped_path)
         self.assertEqual(res_unmapped["schema"], "kova.system.v1")
         unmapped_desc = json.loads(lowered_unmapped_path.read_bytes())
         self.assertIsNone(unmapped_desc["actions"][0]["source"])
         self.assertTrue(unmapped_desc["deadlock"])
         self.assertEqual([a["name"] for a in unmapped_desc["actions"]][-1], "Done_Closed")
+
+        # When the compiler emits real source spans, verify they match the actual declaration.
+        if smir["machines"][0].get("source") is not None:
+            comp_src = smir["machines"][0]["source"]
+            self.assertTrue(comp_src["file"].endswith("conn_sm.kova"), comp_src)
+            self.assertEqual((comp_src["line"], comp_src["col"]), (10, 1))
+            comp_lowered_path = self.root / "conn_comp.verify.json"
+            self.invoke("lower-smir", smir_path, "--out", comp_lowered_path)
+            comp_desc = json.loads(comp_lowered_path.read_bytes())
+            self.assertEqual(comp_desc["actions"][0]["source"], comp_src)
 
         # SMIR carrying real source spans preserves exact file/line/col without fabrication.
         mapped_smir = json.loads(smir_path.read_bytes())
@@ -300,7 +314,20 @@ esac
         self.assertEqual(first, second)
         self.assertEqual(first["model"], "Connection")
         self.assertEqual(first["input_sha256"], digest(mapped_smir_path))
-        self.assertEqual((self.out / "smir.json").read_bytes(), mapped_smir_path.read_bytes())
+        published_smir = self.out / "smir.json"
+        self.assertEqual(published_smir.read_bytes(), mapped_smir_path.read_bytes())
+
+        # Re-running directly against <out>/smir.json without --publish-smir must preserve it.
+        rechecked = self.check(published_smir, "--emit-only")
+        self.assertEqual(rechecked["input_sha256"], digest(mapped_smir_path))
+        self.assertEqual(published_smir.read_bytes(), mapped_smir_path.read_bytes())
+        # --publish-smir targeting <out>/smir.json itself is rejected without deleting it.
+        self.assertEqual(
+            self.invoke("check", published_smir, "--out", self.out, "--publish-smir", "--emit-only",
+                        code=2)["code"],
+            "SV_OUTPUT",
+        )
+        self.assertTrue(published_smir.exists())
         tla_bytes = (self.out / "System.tla").read_bytes()
         self.assertNotIn(b"\r", tla_bytes)
         tla = tla_bytes.decode("utf-8")
@@ -454,10 +481,41 @@ esac
         self.assertIn("\\x01", ctrl_text)
         self.run_generated_repro(ctrl_repro)
 
-        # Reject empty traces and invalid Back to state targets.
+        # Multi-byte UTF-8 Unicode is preserved verbatim and distinct values yield distinct hashes.
+        uni_a = self.root / "uni_a.log"
+        uni_b = self.root / "uni_b.log"
+        uni_a.write_text("Error: Invariant I_Exclusive is violated.\nState 1: <Initial predicate>\n/\\ v_msg = \"héllo 世界\"\n",
+                         encoding="utf-8")
+        uni_b.write_text("Error: Invariant I_Exclusive is violated.\nState 1: <Initial predicate>\n/\\ v_msg = \"héllo 宇宙\"\n",
+                         encoding="utf-8")
+        uni_repro_a = self.root / "repro_uni_a.kova"
+        uni_repro_b = self.root / "repro_uni_b.kova"
+        self.invoke("sim-repro", uni_a, mapping, "--model", "模型_αβ", "--out", uni_repro_a)
+        self.invoke("sim-repro", uni_b, mapping, "--model", "模型_αβ", "--out", uni_repro_b)
+        self.assertIn("héllo 世界", uni_repro_a.read_text(encoding="utf-8"))
+        self.assertIn("模型_αβ", uni_repro_a.read_text(encoding="utf-8"))
+        uni_out_a = self.run_generated_repro(uni_repro_a)
+        uni_out_b = self.run_generated_repro(uni_repro_b)
+        self.assertNotEqual(uni_out_a.split("transcript_hash=")[-1].strip(),
+                            uni_out_b.split("transcript_hash=")[-1].strip())
+
+        # Reject empty traces, invalid Back to state markers (zero/neg/malformed/overflow/duplicate), and bad targets.
         empty_log = self.root / "empty.log"
         empty_log.write_text("Error: Deadlock reached.\n", encoding="utf-8")
         self.assertEqual(self.invoke("sim-repro", empty_log, mapping, code=2)["code"], "SV_TRACE")
+        for marker in ("Back to state 0", "Back to state -1", "Back to state abc",
+                       "Back to state 2x", "Back to state 99999999999",
+                       "Back to state 1\nBack to state 1"):
+            with self.subTest(marker=marker):
+                mlog = self.root / "bad_marker.log"
+                mlog.write_text(
+                    "Error: Temporal property L_FreeAgain was violated.\n"
+                    "State 1: <Initial predicate>\n/\\ v_alice = FALSE\n"
+                    f"{marker}\n",
+                    encoding="utf-8",
+                )
+                self.assertEqual(self.invoke("diagnose", mlog, mapping, code=2)["code"], "SV_TRACE")
+                self.assertEqual(self.invoke("sim-repro", mlog, mapping, code=2)["code"], "SV_TRACE")
         bad_back_log = self.root / "bad_back.log"
         bad_back_log.write_text(
             "Error: Temporal property L_FreeAgain was violated.\n"
@@ -467,7 +525,32 @@ esac
         )
         self.assertEqual(self.invoke("sim-repro", bad_back_log, mapping, code=2)["code"], "SV_TRACE")
 
-        # Reject --emit-sim-repro destinations colliding with reserved evidence or input model.
+        # KOVA_DECISION_CAP (256) boundary: 255 cyclic states succeed; 256 cyclic / 257 noncyclic fail.
+        def write_long_trace(name, count, back=None):
+            lines = ["Error: Temporal property L_FreeAgain was violated."]
+            for idx in range(1, count + 1):
+                hdr = "<Initial predicate>" if idx == 1 else "<A_TakeAlice line 10, col 5 to line 12, col 22 of module System>"
+                lines.append(f"State {idx}: {hdr}")
+                lines.append(f"/\\ v_step = {idx}")
+            if back is not None:
+                lines.append(f"Back to state {back}")
+            p = self.root / name
+            p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            return p
+
+        ok_255 = self.root / "repro_255.kova"
+        self.invoke("sim-repro", write_long_trace("t255.log", 255, back=1), mapping, "--out", ok_255)
+        self.run_generated_repro(ok_255)
+        self.assertEqual(
+            self.invoke("sim-repro", write_long_trace("t256c.log", 256, back=1), mapping, code=2)["code"],
+            "SV_TRACE",
+        )
+        self.assertEqual(
+            self.invoke("sim-repro", write_long_trace("t257.log", 257), mapping, code=2)["code"],
+            "SV_TRACE",
+        )
+
+        # Reject --emit-sim-repro destinations colliding with reserved evidence, input dir descriptor, or --protect-path.
         for bad_target in (
             self.out / "System.tla",
             self.out / "System.cfg",
@@ -485,6 +568,34 @@ esac
                                 "--emit-sim-repro", bad_target, code=2)["code"],
                     "SV_OUTPUT",
                 )
+        # Directory input resolves to verify/lock.verify.json before collision check.
+        self.assertEqual(
+            self.invoke("check", HERE, "--out", self.out, "--emit-only",
+                        "--emit-sim-repro", MODEL, code=2)["code"],
+            "SV_OUTPUT",
+        )
+        # --protect-path blocks overwriting the original .kova source.
+        orig_kova = self.root / "orig.kova"
+        orig_kova.write_text("// sentinel\n", encoding="utf-8")
+        self.assertEqual(
+            self.invoke("check", MODEL, "--out", self.out, "--emit-only",
+                        "--emit-sim-repro", orig_kova, "--protect-path", orig_kova, code=2)["code"],
+            "SV_OUTPUT",
+        )
+        # Fresh non-existent --out directory with ./ and .. path components still catches collisions.
+        fresh_out = self.root / "fresh" / "dir"
+        self.assertFalse(fresh_out.exists())
+        for tricky in (
+            str(fresh_out / "." / "System.tla"),
+            str(self.root / "fresh" / "sub" / ".." / "dir" / "." / "System.tla"),
+        ):
+            with self.subTest(tricky=tricky):
+                self.assertEqual(
+                    self.invoke("check", MODEL, "--out", fresh_out, "--emit-only",
+                                "--emit-sim-repro", tricky, code=2)["code"],
+                    "SV_OUTPUT",
+                )
+        self.assertFalse(fresh_out.exists())
 
         # check --emit-sim-repro emits repro only on COUNTEREXAMPLE and hashes it in receipt.json.
         emitted_repro = self.root / "should_not_exist.kova"
