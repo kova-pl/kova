@@ -1,11 +1,11 @@
 // verify_cmd: python3 -B tests/verify/sys_verify_tlc/test_sys_verify.py && python3 -B scripts/check_cpp_loc_guard.py --enforce --limit 15466 && git diff --check
 package kova_verify
 
-import std.fs.{OsFs, read_to_string, path_dirname, path_basename}
+import std.fs.{OsFs, canonicalize, read_to_string, path_dirname, path_basename, path_join}
 import std.mem.{ArenaMgr, ByteSize}
 import std.os.{args}
 import std.err.{Report, ErrorStatus, ErrorStatusProvider, ErrorDisplay}
-import json_ast.{str_has_prefix}
+import json_ast.{str_has_prefix, str_has_suffix, str_byte, str_sub}
 import tlc_diag.{diagnose}
 import tla_emit.{render, emit, save, ensure_dir}
 import sys_receipt.{prepare, receipt_with_repro}
@@ -29,11 +29,62 @@ fn usage() -> String {
     return "kova-verify doctor\n" +
         "kova-verify validate [model] [--analysis file] [--machine name] [--source-file path]\n" +
         "kova-verify lower-smir <smir.json> [--machine name] [--source-file path] [--out path]\n" +
-        "kova-verify check [model] [--analysis file] [--machine name] [--source-file path] [--out dir] [--emit-only] " +
+        "kova-verify check [model] [--analysis file] [--machine name] [--source-file path] [--out dir] [--emit-only] [--publish-smir] " +
         "[--emit-sim-repro path] [--workers N] [--timeout-ms N] [--cancel-file path]\n" +
         "kova-verify diagnose <tlc.log> <sourcemap.json>\n" +
         "kova-verify sim-repro <tlc.log> <sourcemap.json> [--model name] [--out path]\n" +
         "The default model directory is verify/ and the default output is verify-out/."
+}
+
+fn resolve_target_path(path: String) -> String {
+    let target = if path == "" { "." } else { path }
+    if let Ok(exact) = canonicalize(target) { return exact }
+    let parent = path_dirname(target)
+    let name = path_basename(target)
+    let base_dir = if parent == "" { "." } else { parent }
+    if let Ok(canon_dir) = canonicalize(base_dir) {
+        return path_join(canon_dir, name)
+    }
+    return target
+}
+
+fn is_cover_cfg_name(name: String) -> bool {
+    if !str_has_prefix(name, "C_") || !str_has_suffix(name, ".cfg") { return false }
+    let inner = str_sub(name, 2, name.len() - 4)
+    if inner.len() == 0 { return false }
+    for i in 0..inner.len() {
+        let b = str_byte(inner, i)
+        if b < 48 || b > 57 { return false }
+    }
+    return true
+}
+
+fn validate_repro_destination(repro_path: String, out_dir: String, input_path: String) -> Result[void, String] {
+    if repro_path == "" { return Ok(void) }
+    let resolved_repro = resolve_target_path(repro_path)
+    let resolved_out = resolve_target_path(out_dir)
+    if resolved_repro == resolved_out {
+        return Err("--emit-sim-repro path conflicts with output directory")
+    }
+    let resolved_input = resolve_target_path(input_path)
+    if resolved_repro == resolved_input {
+        return Err("--emit-sim-repro path conflicts with input model")
+    }
+    let repro_dir = resolve_target_path(path_dirname(repro_path))
+    let repro_name = path_basename(repro_path)
+    if repro_dir == resolved_out {
+        let reserved: []String = ["System.tla", "System.cfg", "sourcemap.json", "manifest.json",
+            "tlc.log", "diagnostics.json", "receipt.json", "smir.json", ".kova-verify.lock"]
+        for i in 0..reserved.len() {
+            if repro_name == reserved[i] {
+                return Err("--emit-sim-repro path conflicts with reserved evidence file " + repro_name)
+            }
+        }
+        if is_cover_cfg_name(repro_name) {
+            return Err("--emit-sim-repro path conflicts with generated cover configuration " + repro_name)
+        }
+    }
+    return Ok(void)
 }
 
 fn write_file_path(path: String, content: String) -> Result[void, String] {
@@ -121,6 +172,7 @@ fn run(argv: []String) -> Result[i64, Report[VerifyError]] {
     let mut machine = ""
     let mut source_file = ""
     let mut sim_repro_out = ""
+    let mut publish_smir = false
     let mut dir = "verify-out"
     let mut emit_only = false
     let mut workers = 1
@@ -134,6 +186,7 @@ fn run(argv: []String) -> Result[i64, Report[VerifyError]] {
         else if argv[i] == "--source-file" && i + 1 < argv.len() { i += 1; source_file = argv[i] + "" }
         else if argv[1] == "validate" { return Err(failure("SV_USAGE", usage())) }
         else if argv[i] == "--emit-only" { emit_only = true }
+        else if argv[i] == "--publish-smir" { publish_smir = true }
         else if argv[i] == "--out" && i + 1 < argv.len() { i += 1; dir = argv[i] + "" }
         else if argv[i] == "--emit-sim-repro" && i + 1 < argv.len() { i += 1; sim_repro_out = argv[i] + "" }
         else if argv[i] == "--workers" && i + 1 < argv.len() { i += 1; workers = decimal(argv[i], 64) }
@@ -149,8 +202,13 @@ fn run(argv: []String) -> Result[i64, Report[VerifyError]] {
         return Ok(0)
     }
     if workers <= 0 || timeout_ms <= 0 { return Err(failure("SV_USAGE", "invalid worker or time budget")) }
+    validate_repro_destination(sim_repro_out, dir, path) catch msg { return Err(failure("SV_OUTPUT", msg)) }
     let lock = prepare(dir) catch msg { return Err(failure("SV_OUTPUT", msg)) }
     defer lock.unlock()
+    if publish_smir {
+        let smir_bytes = read_to_string(path) catch { return Err(failure("SV_MODEL", "cannot read " + path)) }
+        save(dir, "smir.json", smir_bytes) catch msg { return Err(failure("SV_OUTPUT", msg)) }
+    }
     let model = load_model_with_opts(path, analysis, machine, source_file) catch msg { return Err(failure("SV_MODEL", msg)) }
     let files = render(model)
     emit(dir, files) catch msg { return Err(failure("SV_EMIT", msg)) }

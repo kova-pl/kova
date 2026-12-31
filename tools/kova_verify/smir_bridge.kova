@@ -7,7 +7,7 @@ import std.collections.{Vec}
 import std.json.{JsonBuilder}
 import json_ast.{
     JsonArena, json_parse_doc, j_get, j_at, j_len, j_str, j_get_str, j_get_int,
-    j_kind, J_STR, J_INT, J_ARR, J_OBJ, str_byte, str_has_suffix,
+    j_kind, J_STR, J_INT, J_ARR, J_OBJ, str_byte,
 }
 
 pub fn is_smir_doc(a: JsonArena) -> bool {
@@ -36,19 +36,27 @@ fn smir_has_str(list: []String, target: String) -> bool {
     return false
 }
 
-fn smir_source_field(mut b: JsonBuilder, a: JsonArena, node: i64, fallback_file: String,
-                      fallback_line: i64, fallback_col: i64) -> void {
+// Preserve real source coordinates only; never fabricate line 1, col 1.
+fn smir_emit_source(mut b: JsonBuilder, a: JsonArena, node: i64,
+                    fallback_file: String, fallback_line: i64, fallback_col: i64) -> void {
     let src = j_get(a, node, "source")
     let mut file = fallback_file
     let mut line = fallback_line
     let mut col = fallback_col
     if j_kind(a, src) == J_OBJ {
+        let sf_node = j_get(a, src, "file")
+        let sl_node = j_get(a, src, "line")
+        let sc_node = j_get(a, src, "col")
         let sf = j_get_str(a, src, "file")
         let sl = j_get_int(a, src, "line")
         let sc = j_get_int(a, src, "col")
-        if j_kind(a, j_get(a, src, "file")) == J_STR && sf != "" { file = sf }
-        if j_kind(a, j_get(a, src, "line")) == J_INT && sl >= 1 { line = sl }
-        if j_kind(a, j_get(a, src, "col")) == J_INT && sc >= 1 { col = sc }
+        if j_kind(a, sf_node) == J_STR && sf != "" { file = sf }
+        if j_kind(a, sl_node) == J_INT && sl >= 1 { line = sl }
+        if j_kind(a, sc_node) == J_INT && sc >= 1 { col = sc }
+    }
+    if file == "" || line < 1 || col < 1 {
+        b.field_null("source")
+        return
     }
     b.begin_field_object("source")
     b.field_str("file", file)
@@ -144,21 +152,38 @@ pub fn lower_smir_to_system_json(raw: String, machine_name: String,
     }
 
     let trans_node = j_get(a, m, "transitions")
-    if j_kind(a, trans_node) != J_ARR || j_len(a, trans_node) == 0 {
+    if j_kind(a, trans_node) != J_ARR ||
+       (j_len(a, trans_node) == 0 && !smir_has_str(terminals.as_slice(), initial)) {
         return Err("SMIR machine `" + struct_name + "` must declare at least one transition")
     }
 
-    let base_file = if fallback_file != "" {
-        fallback_file
-    } else if str_has_suffix(struct_name, ".kova") {
-        struct_name
-    } else {
-        struct_name + ".kova"
+    // Mirror compiler E0294 structural invariants on external SMIR documents.
+    if smir_has_str(terminals.as_slice(), initial) && j_len(a, trans_node) > 0 {
+        return Err("initial state `" + initial + "` in SMIR `" + struct_name +
+            "` cannot be terminal when transitions exist")
     }
+    for i in 0..j_len(a, trans_node) {
+        let tr = j_at(a, trans_node, i)
+        if j_kind(a, tr) != J_OBJ { return Err("SMIR transition must be an object") }
+        let from_s = j_get_str(a, tr, "from")
+        let to_s = j_get_str(a, tr, "to")
+        if !smir_has_str(states.as_slice(), from_s) || !smir_has_str(states.as_slice(), to_s) {
+            return Err("SMIR transition references unknown state `" + from_s + " -> " + to_s + "`")
+        }
+        if smir_has_str(terminals.as_slice(), from_s) {
+            return Err("terminal state `" + from_s + "` in SMIR `" + struct_name +
+                "` cannot declare outgoing transition to `" + to_s + "`")
+        }
+    }
+
     let m_src = j_get(a, m, "source")
-    let base_line = if j_kind(a, m_src) == J_OBJ && j_get_int(a, m_src, "line") >= 1 { j_get_int(a, m_src, "line") } else { 1 }
-    let base_col = if j_kind(a, m_src) == J_OBJ && j_get_int(a, m_src, "col") >= 1 { j_get_int(a, m_src, "col") } else { 1 }
-    let m_file = if j_kind(a, m_src) == J_OBJ && j_get_str(a, m_src, "file") != "" { j_get_str(a, m_src, "file") } else { base_file }
+    let m_line = if j_kind(a, m_src) == J_OBJ && j_get_int(a, m_src, "line") >= 1 { j_get_int(a, m_src, "line") } else { 0 }
+    let m_col = if j_kind(a, m_src) == J_OBJ && j_get_int(a, m_src, "col") >= 1 { j_get_int(a, m_src, "col") } else { 0 }
+    let m_file = if j_kind(a, m_src) == J_OBJ && j_get_str(a, m_src, "file") != "" {
+        j_get_str(a, m_src, "file")
+    } else {
+        fallback_file + ""
+    }
 
     let mut b = JsonBuilder.new()
     b.begin_object()
@@ -181,12 +206,8 @@ pub fn lower_smir_to_system_json(raw: String, machine_name: String,
     b.begin_field_array("actions")
     for i in 0..j_len(a, trans_node) {
         let tr = j_at(a, trans_node, i)
-        if j_kind(a, tr) != J_OBJ { return Err("SMIR transition must be an object") }
         let from_s = j_get_str(a, tr, "from")
         let to_s = j_get_str(a, tr, "to")
-        if !smir_has_str(states.as_slice(), from_s) || !smir_has_str(states.as_slice(), to_s) {
-            return Err("SMIR transition references unknown state `" + from_s + " -> " + to_s + "`")
-        }
         let act_name = "Step_" + from_s + "_to_" + to_s
         if smir_has_str(seen_actions.as_slice(), act_name) {
             return Err("duplicate SMIR transition `" + from_s + " -> " + to_s + "`")
@@ -200,14 +221,33 @@ pub fn lower_smir_to_system_json(raw: String, machine_name: String,
         b.begin_field_object("set")
         b.field_str(field_name, to_s)
         b.end_object()
-        smir_source_field(mut b, a, tr, m_file, base_line, base_col)
+        smir_emit_source(mut b, a, tr, m_file, m_line, m_col)
+        b.end_object()
+    }
+    // Keep deadlock checking enabled and add explicit self-loop stuttering
+    // actions exclusively for declared terminal states, so nonterminal states
+    // with no outgoing transition are still caught as real deadlocks.
+    for i in 0..terminals.len() {
+        let term_s = terminals.as_slice()[i] + ""
+        let done_name = "Done_" + term_s
+        if smir_has_str(seen_actions.as_slice(), done_name) {
+            return Err("duplicate SMIR action `" + done_name + "`")
+        }
+        seen_actions.push(done_name + "")
+        b.begin_object()
+        b.field_str("name", done_name)
+        b.begin_field_object("guard")
+        b.field_str(field_name, term_s)
+        b.end_object()
+        b.begin_field_object("set")
+        b.field_str(field_name, term_s)
+        b.end_object()
+        smir_emit_source(mut b, a, m, m_file, m_line, m_col)
         b.end_object()
     }
     b.end_array()
 
-    // Terminal states intentionally have no outgoing transitions; only enable
-    // deadlock checking when the model has no declared terminal states.
-    b.field_bool("deadlock", terminals.len() == 0)
+    b.field_bool("deadlock", true)
 
     b.begin_field_array("invariants")
     b.begin_object()
@@ -221,7 +261,7 @@ pub fn lower_smir_to_system_json(raw: String, machine_name: String,
     }
     b.end_array()
     b.end_object()
-    smir_source_field(mut b, a, m, m_file, base_line, base_col)
+    smir_emit_source(mut b, a, m, m_file, m_line, m_col)
     b.end_object()
     b.end_array()
 
@@ -234,7 +274,7 @@ pub fn lower_smir_to_system_json(raw: String, machine_name: String,
             b.begin_field_object("predicate")
             b.field_str(field_name, term_s)
             b.end_object()
-            smir_source_field(mut b, a, m, m_file, base_line, base_col)
+            smir_emit_source(mut b, a, m, m_file, m_line, m_col)
             b.end_object()
         }
         b.end_array()
