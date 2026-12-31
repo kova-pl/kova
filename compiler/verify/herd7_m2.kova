@@ -1,0 +1,2818 @@
+//! Herd7 M2: Typed atomic-event IR, fail-closed validator, bounded axiomatic
+//! memory-model evaluator, and canonical `.litmus` emitter.
+//!
+//! Supported versioned models:
+//! - `KovaSourceC11_v1`: C11/RC11-style source memory model (release-acquire,
+//!   release sequences, SeqCst total order via psc, relaxed, dependencies, no-OTA).
+//! - `X86_TSO_v1`: x86-64 Total Store Order (Store-Load buffering allowed,
+//!   R->R/R->W/W->W preserved, mfence/lock full barrier).
+//! - `ARM64_v8_v1`: AArch64 weak memory model (plain ldr/str reorderable,
+//!   ldar/stlr RCsc release-acquire, dmb ish/ishld/ishst, isb, addr/data/ctrl).
+
+package stage1.verify.herd7_m2
+
+import std.collections.{Vec}
+import std.fmt.{Buf, fmt_i64}
+
+pub const MODEL_KOVA_SOURCE_C11_V1: String = "KovaSourceC11_v1"
+pub const MODEL_X86_TSO_V1: String = "X86_TSO_v1"
+pub const MODEL_ARM64_V8_V1: String = "ARM64_v8_v1"
+
+pub enum MemoryOrder {
+    Relaxed,
+    Acquire,
+    Release,
+    AcqRel,
+    SeqCst,
+}
+
+pub enum BitWidth {
+    B8,
+    B16,
+    B32,
+    B64,
+}
+
+pub enum AtomicOp {
+    Load,
+    Store,
+    Exchange,
+    FetchAdd,
+    CompareExchange,
+    Fence,
+}
+
+pub enum DepKind {
+    Addr,
+    Data,
+    Ctrl,
+}
+
+pub enum FenceKind {
+    Full,
+    LoadOnly,
+    StoreOnly,
+    Isb,
+}
+
+pub enum ModelId {
+    KovaSourceC11_v1,
+    X86_TSO_v1,
+    ARM64_v8_v1,
+}
+
+pub enum ValueExpr {
+    None,
+    Const(i64),
+    FromReg(i64),
+    RegAddConst(i64, i64),
+    RegXorSelf(i64),
+}
+
+pub struct LocationDecl {
+    pub id: i64,
+    pub name: String,
+    pub width: BitWidth,
+    pub init_value: i64,
+    pub byte_offset: i64,
+    pub aliased_group: i64,
+}
+
+pub struct AtomicEvent {
+    pub id: i64,
+    pub thread: i64,
+    pub operation: AtomicOp,
+    pub location: Option[i64],
+    pub width: BitWidth,
+    pub ordering: MemoryOrder,
+    pub failure_ordering: Option[MemoryOrder],
+    pub expected: ValueExpr,
+    pub value: ValueExpr,
+    pub result: Option[i64],
+    pub fence_kind: FenceKind,
+    pub is_weak_cas: bool,
+    pub is_plain: bool,
+    pub cond_reg: Option[i64],
+    pub cond_val: i64,
+    pub cond_negated: bool,
+    pub addr_dep_reg: Option[i64],
+    pub status_reg: Option[i64],
+}
+
+pub struct DepEdge {
+    pub from_event: i64,
+    pub to_event: i64,
+    pub kind: DepKind,
+}
+
+pub struct ThreadGraph {
+    pub thread_id: i64,
+    pub name: String,
+    pub events: Vec[AtomicEvent],
+}
+
+pub struct ObservationCheck {
+    pub reg_id: i64,
+    pub expected_value: i64,
+}
+
+pub struct ObservationSet {
+    pub name: String,
+    pub reg_ids: Vec[i64],
+    pub reg_names: Vec[String],
+    pub checks: Vec[ObservationCheck],
+    pub is_exists: bool,
+}
+
+pub struct LitmusProgram {
+    pub name: String,
+    pub locations: Vec[LocationDecl],
+    pub threads: Vec[ThreadGraph],
+    pub dependencies: Vec[DepEdge],
+    pub observations: ObservationSet,
+    pub unsupported_reason: String,
+    pub has_unbounded_loop: bool,
+    pub has_unsupported_asm_or_ffi: bool,
+    pub has_unresolved_alias: bool,
+    pub is_aligned: bool,
+}
+
+pub enum ExtractResult {
+    Valid(LitmusProgram),
+    Unsupported(String),
+}
+
+pub struct EvalBounds {
+    pub max_executions: i64,
+    pub max_co_orders: i64,
+}
+
+pub enum EvalStatus {
+    Complete,
+    Inconclusive(String),
+    Unsupported(String),
+}
+
+pub struct Outcome {
+    pub reg_ids: Vec[i64],
+    pub values: Vec[i64],
+    pub key: String,
+}
+
+pub struct EvalResult {
+    pub model_name: String,
+    pub status: EvalStatus,
+    pub outcomes: Vec[Outcome],
+    pub executions_explored: i64,
+    pub valid_executions: i64,
+    pub observation_matched: bool,
+    pub witness_key: String,
+    pub witness_trace: String,
+}
+
+pub fn default_eval_bounds() -> EvalBounds {
+    return EvalBounds { max_executions: 8192, max_co_orders: 4096 }
+}
+
+pub fn model_version_name(model: ModelId) -> String {
+    match model {
+        ModelId.KovaSourceC11_v1 => { return MODEL_KOVA_SOURCE_C11_V1 }
+        ModelId.X86_TSO_v1 => { return MODEL_X86_TSO_V1 }
+        ModelId.ARM64_v8_v1 => { return MODEL_ARM64_V8_V1 }
+    }
+}
+
+pub fn width_bytes(w: BitWidth) -> i64 {
+    match w {
+        BitWidth.B8 => { return 1 }
+        BitWidth.B16 => { return 2 }
+        BitWidth.B32 => { return 4 }
+        BitWidth.B64 => { return 8 }
+    }
+}
+
+pub fn width_eq(a: BitWidth, b: BitWidth) -> bool {
+    return width_bytes(a) == width_bytes(b)
+}
+
+/// Unsigned modular wrap to the declared atomic width (0.5.0 cold-seed safe, no shifts).
+pub fn mask_for_width(val: i64, width: BitWidth) -> i64 {
+    match width {
+        BitWidth.B8 => { return ((val % 256) + 256) % 256 }
+        BitWidth.B16 => { return ((val % 65536) + 65536) % 65536 }
+        BitWidth.B32 => { return ((val % 4294967296) + 4294967296) % 4294967296 }
+        BitWidth.B64 => { return val }
+    }
+}
+
+pub fn order_name(o: MemoryOrder) -> String {
+    match o {
+        MemoryOrder.Relaxed => { return "rlx" }
+        MemoryOrder.Acquire => { return "acq" }
+        MemoryOrder.Release => { return "rel" }
+        MemoryOrder.AcqRel => { return "acq_rel" }
+        MemoryOrder.SeqCst => { return "sc" }
+    }
+}
+
+fn order_tag(o: MemoryOrder) -> i64 {
+    match o {
+        MemoryOrder.Relaxed => { return 0 }
+        MemoryOrder.Acquire => { return 1 }
+        MemoryOrder.Release => { return 2 }
+        MemoryOrder.AcqRel => { return 3 }
+        MemoryOrder.SeqCst => { return 4 }
+    }
+}
+
+fn is_acquire_order(o: MemoryOrder) -> bool {
+    let t = order_tag(o)
+    return t == 1 || t == 3 || t == 4
+}
+
+fn is_release_order(o: MemoryOrder) -> bool {
+    let t = order_tag(o)
+    return t == 2 || t == 3 || t == 4
+}
+
+fn is_sc_order(o: MemoryOrder) -> bool {
+    return order_tag(o) == 4
+}
+
+fn op_tag(op: AtomicOp) -> i64 {
+    match op {
+        AtomicOp.Load => { return 0 }
+        AtomicOp.Store => { return 1 }
+        AtomicOp.Exchange => { return 2 }
+        AtomicOp.FetchAdd => { return 3 }
+        AtomicOp.CompareExchange => { return 4 }
+        AtomicOp.Fence => { return 5 }
+    }
+}
+
+fn dep_tag(kind: DepKind) -> i64 {
+    match kind {
+        DepKind.Addr => { return 0 }
+        DepKind.Data => { return 1 }
+        DepKind.Ctrl => { return 2 }
+    }
+}
+
+fn fence_tag(kind: FenceKind) -> i64 {
+    match kind {
+        FenceKind.Full => { return 0 }
+        FenceKind.LoadOnly => { return 1 }
+        FenceKind.StoreOnly => { return 2 }
+        FenceKind.Isb => { return 3 }
+    }
+}
+
+fn cas_fail_strength(o: MemoryOrder) -> i64 {
+    match o {
+        MemoryOrder.Relaxed => { return 0 }
+        MemoryOrder.Acquire => { return 1 }
+        MemoryOrder.Release => { return 0 }
+        MemoryOrder.AcqRel => { return 1 }
+        MemoryOrder.SeqCst => { return 2 }
+    }
+}
+
+pub fn make_location(id: i64, name: String, width: BitWidth, init_value: i64) -> LocationDecl {
+    return LocationDecl {
+        id: id,
+        name: name,
+        width: width,
+        init_value: init_value,
+        byte_offset: id * 8,
+        aliased_group: 0,
+    }
+}
+
+pub fn make_load(id: i64, thread: i64, loc_id: i64, width: BitWidth, ordering: MemoryOrder, reg_id: i64) -> AtomicEvent {
+    return AtomicEvent {
+        id: id,
+        thread: thread,
+        operation: AtomicOp.Load,
+        location: Some(loc_id),
+        width: width,
+        ordering: ordering,
+        failure_ordering: None,
+        expected: ValueExpr.None,
+        value: ValueExpr.None,
+        result: Some(reg_id),
+        fence_kind: FenceKind.Full,
+        is_weak_cas: false,
+        is_plain: false,
+        cond_reg: None,
+        cond_val: 0,
+        cond_negated: false,
+        addr_dep_reg: None,
+        status_reg: None,
+    }
+}
+
+pub fn make_store(id: i64, thread: i64, loc_id: i64, width: BitWidth, ordering: MemoryOrder, val: ValueExpr) -> AtomicEvent {
+    return AtomicEvent {
+        id: id,
+        thread: thread,
+        operation: AtomicOp.Store,
+        location: Some(loc_id),
+        width: width,
+        ordering: ordering,
+        failure_ordering: None,
+        expected: ValueExpr.None,
+        value: val,
+        result: None,
+        fence_kind: FenceKind.Full,
+        is_weak_cas: false,
+        is_plain: false,
+        cond_reg: None,
+        cond_val: 0,
+        cond_negated: false,
+        addr_dep_reg: None,
+        status_reg: None,
+    }
+}
+
+pub fn make_rmw(id: i64, thread: i64, op: AtomicOp, loc_id: i64, width: BitWidth, ordering: MemoryOrder, val: ValueExpr, reg_id: i64) -> AtomicEvent {
+    return AtomicEvent {
+        id: id,
+        thread: thread,
+        operation: op,
+        location: Some(loc_id),
+        width: width,
+        ordering: ordering,
+        failure_ordering: None,
+        expected: ValueExpr.None,
+        value: val,
+        result: Some(reg_id),
+        fence_kind: FenceKind.Full,
+        is_weak_cas: false,
+        is_plain: false,
+        cond_reg: None,
+        cond_val: 0,
+        cond_negated: false,
+        addr_dep_reg: None,
+        status_reg: None,
+    }
+}
+
+pub fn make_cas(
+    id: i64,
+    thread: i64,
+    loc_id: i64,
+    width: BitWidth,
+    success_ord: MemoryOrder,
+    failure_ord: MemoryOrder,
+    expected: ValueExpr,
+    desired: ValueExpr,
+    reg_id: i64,
+    is_weak: bool,
+) -> AtomicEvent {
+    return AtomicEvent {
+        id: id,
+        thread: thread,
+        operation: AtomicOp.CompareExchange,
+        location: Some(loc_id),
+        width: width,
+        ordering: success_ord,
+        failure_ordering: Some(failure_ord),
+        expected: expected,
+        value: desired,
+        result: Some(reg_id),
+        fence_kind: FenceKind.Full,
+        is_weak_cas: is_weak,
+        is_plain: false,
+        cond_reg: None,
+        cond_val: 0,
+        cond_negated: false,
+        addr_dep_reg: None,
+        status_reg: None,
+    }
+}
+
+pub fn make_fence(id: i64, thread: i64, ordering: MemoryOrder, kind: FenceKind) -> AtomicEvent {
+    return AtomicEvent {
+        id: id,
+        thread: thread,
+        operation: AtomicOp.Fence,
+        location: None,
+        width: BitWidth.B32,
+        ordering: ordering,
+        failure_ordering: None,
+        expected: ValueExpr.None,
+        value: ValueExpr.None,
+        result: None,
+        fence_kind: kind,
+        is_weak_cas: false,
+        is_plain: false,
+        cond_reg: None,
+        cond_val: 0,
+        cond_negated: false,
+        addr_dep_reg: None,
+        status_reg: None,
+    }
+}
+
+pub fn empty_litmus(name: String) -> LitmusProgram {
+    return LitmusProgram {
+        name: name,
+        locations: Vec[LocationDecl].new(),
+        threads: Vec[ThreadGraph].new(),
+        dependencies: Vec[DepEdge].new(),
+        observations: ObservationSet {
+            name: name,
+            reg_ids: Vec[i64].new(),
+            reg_names: Vec[String].new(),
+            checks: Vec[ObservationCheck].new(),
+            is_exists: true,
+        },
+        unsupported_reason: "",
+        has_unbounded_loop: false,
+        has_unsupported_asm_or_ffi: false,
+        has_unresolved_alias: false,
+        is_aligned: true,
+    }
+}
+
+fn find_loc_idx(locs: []LocationDecl, loc_id: i64) -> i64 {
+    let mut i = 0
+    while i < locs.len() {
+        if locs[i].id == loc_id { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn vec_contains_i64(xs: []i64, target: i64) -> bool {
+    let mut i = 0
+    while i < xs.len() {
+        if xs[i] == target { return true }
+        i += 1
+    }
+    return false
+}
+
+fn value_expr_reg(expr: ValueExpr) -> Option[i64] {
+    match expr {
+        ValueExpr.FromReg(r) => { return Some(r) }
+        ValueExpr.RegAddConst(r, _c) => { return Some(r) }
+        ValueExpr.RegXorSelf(r) => { return Some(r) }
+        ValueExpr.Const(_c) => { return None }
+        ValueExpr.None => { return None }
+    }
+}
+
+fn eval_value_expr(expr: ValueExpr, reg_ids: []i64, reg_vals: []i64, reg_known: []bool) -> Option[i64] {
+    match expr {
+        ValueExpr.None => { return Some(0) }
+        ValueExpr.Const(c) => { return Some(c) }
+        ValueExpr.FromReg(r) => {
+            let mut i = 0
+            while i < reg_ids.len() {
+                if reg_ids[i] == r {
+                    if reg_known[i] { return Some(reg_vals[i]) }
+                    return None
+                }
+                i += 1
+            }
+            return None
+        }
+        ValueExpr.RegAddConst(r, c) => {
+            let mut i = 0
+            while i < reg_ids.len() {
+                if reg_ids[i] == r {
+                    if reg_known[i] { return Some(reg_vals[i] + c) }
+                    return None
+                }
+                i += 1
+            }
+            return None
+        }
+        ValueExpr.RegXorSelf(r) => {
+            let mut i = 0
+            while i < reg_ids.len() {
+                if reg_ids[i] == r {
+                    if reg_known[i] { return Some(0) }
+                    return None
+                }
+                i += 1
+            }
+            return None
+        }
+    }
+}
+
+fn validate_opt_reg_defined(opt_r: Option[i64], defined_regs: []i64, ev_id: i64, ctx: String) -> String {
+    match opt_r {
+        Option.Some(r) => {
+            if !vec_contains_i64(defined_regs, r) {
+                return "event " + fmt_i64(ev_id) + " references undefined or non-prior register " + fmt_i64(r) + " in " + ctx
+            }
+            return ""
+        }
+        Option.None => { return "" }
+    }
+}
+
+/// Fail-closed M2 validation. Returns `ExtractResult.Unsupported(reason)` on any
+/// out-of-subset construct instead of silently approximating.
+pub fn validate_litmus_program(move prog: LitmusProgram) -> ExtractResult {
+    if prog.unsupported_reason != "" {
+        return ExtractResult.Unsupported(prog.unsupported_reason)
+    }
+    if prog.has_unbounded_loop {
+        return ExtractResult.Unsupported("unbounded loop in litmus program")
+    }
+    if prog.has_unsupported_asm_or_ffi {
+        return ExtractResult.Unsupported("unsupported inline assembly or FFI call")
+    }
+    if prog.has_unresolved_alias {
+        return ExtractResult.Unsupported("unresolved memory alias")
+    }
+    if !prog.is_aligned {
+        return ExtractResult.Unsupported("unaligned atomic access")
+    }
+
+    let locs = prog.locations.as_slice()
+    let mut i = 0
+    while i < locs.len() {
+        let a = locs[i]
+        if a.name == "" {
+            return ExtractResult.Unsupported("empty location name on id " + fmt_i64(a.id))
+        }
+        if a.aliased_group < 0 {
+            return ExtractResult.Unsupported("unresolved alias group on location " + a.name)
+        }
+        let wb_a = width_bytes(a.width)
+        if a.byte_offset < 0 || (a.byte_offset % wb_a) != 0 {
+            return ExtractResult.Unsupported("unaligned location " + a.name)
+        }
+        let mut j = i + 1
+        while j < locs.len() {
+            let b = locs[j]
+            if a.id == b.id {
+                return ExtractResult.Unsupported("duplicate location id " + fmt_i64(a.id))
+            }
+            if a.name == b.name {
+                return ExtractResult.Unsupported("duplicate location name " + a.name)
+            }
+            if a.aliased_group == b.aliased_group {
+                let wb_b = width_bytes(b.width)
+                let a_end = a.byte_offset + wb_a
+                let b_end = b.byte_offset + wb_b
+                let overlaps = a.byte_offset < b_end && b.byte_offset < a_end
+                if overlaps {
+                    if a.byte_offset != b.byte_offset || wb_a != wb_b {
+                        return ExtractResult.Unsupported("mixed-size or partially overlapping locations " + a.name + " and " + b.name)
+                    }
+                    return ExtractResult.Unsupported("aliased duplicate storage for locations " + a.name + " and " + b.name)
+                }
+            }
+            j += 1
+        }
+        i += 1
+    }
+
+    let mut seen_event_ids = Vec[i64].new()
+    let mut seen_event_threads = Vec[i64].new()
+    let mut seen_event_po = Vec[i64].new()
+    let mut all_defined_regs = Vec[i64].new()
+
+    let threads = prog.threads.as_slice()
+    let mut ti = 0
+    while ti < threads.len() {
+        let mut t_regs = Vec[i64].new()
+        let evs = threads[ti].events.as_slice()
+        let mut ei = 0
+        while ei < evs.len() {
+            let ev = evs[ei]
+            if vec_contains_i64(seen_event_ids.as_slice(), ev.id) {
+                return ExtractResult.Unsupported("duplicate event id " + fmt_i64(ev.id))
+            }
+            if ev.thread != threads[ti].thread_id {
+                return ExtractResult.Unsupported("event " + fmt_i64(ev.id) + " thread mismatch")
+            }
+            seen_event_ids.push(ev.id)
+            seen_event_threads.push(threads[ti].thread_id)
+            seen_event_po.push(ei)
+
+            let ot = op_tag(ev.operation)
+            let ord_t = order_tag(ev.ordering)
+
+            if ot == 5 {
+                // Fence
+                match ev.location {
+                    Option.Some(_l) => { return ExtractResult.Unsupported("fence event must not specify a location") }
+                    Option.None => {}
+                }
+                match ev.result {
+                    Option.Some(_r) => { return ExtractResult.Unsupported("fence event must not specify a result register") }
+                    Option.None => {}
+                }
+                match ev.failure_ordering {
+                    Option.Some(_fo) => { return ExtractResult.Unsupported("fence event must not specify failure_ordering") }
+                    Option.None => {}
+                }
+            } else {
+                // Memory event
+                let mut loc_idx: i64 = -1
+                match ev.location {
+                    Option.Some(lid) => { loc_idx = find_loc_idx(locs, lid) }
+                    Option.None => { return ExtractResult.Unsupported("memory event " + fmt_i64(ev.id) + " missing location") }
+                }
+                if loc_idx < 0 {
+                    return ExtractResult.Unsupported("event " + fmt_i64(ev.id) + " references unknown location")
+                }
+                if !width_eq(ev.width, locs[loc_idx].width) {
+                    return ExtractResult.Unsupported("mixed-size access on location " + locs[loc_idx].name)
+                }
+
+                if ot == 0 {
+                    // Load
+                    if ord_t == 2 || ord_t == 3 {
+                        return ExtractResult.Unsupported("invalid Release/AcqRel ordering on load event " + fmt_i64(ev.id))
+                    }
+                    match ev.result {
+                        Option.Some(_r) => {}
+                        Option.None => { return ExtractResult.Unsupported("load event " + fmt_i64(ev.id) + " missing result register") }
+                    }
+                    match ev.failure_ordering {
+                        Option.Some(_fo) => { return ExtractResult.Unsupported("load event must not specify failure_ordering") }
+                        Option.None => {}
+                    }
+                } else if ot == 1 {
+                    // Store
+                    if ord_t == 1 || ord_t == 3 {
+                        return ExtractResult.Unsupported("invalid Acquire/AcqRel ordering on store event " + fmt_i64(ev.id))
+                    }
+                    match ev.result {
+                        Option.Some(_r) => { return ExtractResult.Unsupported("store event must not specify a result register") }
+                        Option.None => {}
+                    }
+                    match ev.failure_ordering {
+                        Option.Some(_fo) => { return ExtractResult.Unsupported("store event must not specify failure_ordering") }
+                        Option.None => {}
+                    }
+                } else if ot == 2 || ot == 3 {
+                    // Exchange / FetchAdd
+                    match ev.result {
+                        Option.Some(_r) => {}
+                        Option.None => { return ExtractResult.Unsupported("RMW event " + fmt_i64(ev.id) + " missing result register") }
+                    }
+                    match ev.failure_ordering {
+                        Option.Some(fo) => {
+                            if !(ot == 2 && ev.is_weak_cas) {
+                                return ExtractResult.Unsupported("non-CAS RMW event must not specify failure_ordering")
+                            }
+                            let ft = order_tag(fo)
+                            if ft == 2 || ft == 3 {
+                                return ExtractResult.Unsupported("fallible LL/SC failure_ordering cannot be Release or AcqRel on event " + fmt_i64(ev.id))
+                            }
+                            if cas_fail_strength(fo) > cas_fail_strength(ev.ordering) {
+                                return ExtractResult.Unsupported("fallible LL/SC failure_ordering cannot be stronger than success_ordering on event " + fmt_i64(ev.id))
+                            }
+                        }
+                        Option.None => {}
+                    }
+                } else if ot == 4 {
+                    // CompareExchange
+                    match ev.result {
+                        Option.Some(_r) => {}
+                        Option.None => { return ExtractResult.Unsupported("CAS event " + fmt_i64(ev.id) + " missing result register") }
+                    }
+                    match ev.failure_ordering {
+                        Option.Some(fo) => {
+                            let ft = order_tag(fo)
+                            if ft == 2 || ft == 3 {
+                                return ExtractResult.Unsupported("CAS failure_ordering cannot be Release or AcqRel on event " + fmt_i64(ev.id))
+                            }
+                            if cas_fail_strength(fo) > cas_fail_strength(ev.ordering) {
+                                return ExtractResult.Unsupported("CAS failure_ordering cannot be stronger than success_ordering on event " + fmt_i64(ev.id))
+                            }
+                        }
+                        Option.None => {}
+                    }
+                }
+            }
+
+            let e_cond = validate_opt_reg_defined(ev.cond_reg, t_regs.as_slice(), ev.id, "cond_reg")
+            if e_cond != "" { return ExtractResult.Unsupported(e_cond) }
+            let e_addr = validate_opt_reg_defined(ev.addr_dep_reg, t_regs.as_slice(), ev.id, "addr_dep_reg")
+            if e_addr != "" { return ExtractResult.Unsupported(e_addr) }
+            let e_val = validate_opt_reg_defined(value_expr_reg(ev.value), t_regs.as_slice(), ev.id, "value")
+            if e_val != "" { return ExtractResult.Unsupported(e_val) }
+            let e_exp = validate_opt_reg_defined(value_expr_reg(ev.expected), t_regs.as_slice(), ev.id, "expected")
+            if e_exp != "" { return ExtractResult.Unsupported(e_exp) }
+
+            match ev.result {
+                Option.Some(r) => {
+                    if vec_contains_i64(all_defined_regs.as_slice(), r) {
+                        return ExtractResult.Unsupported("duplicate result register id " + fmt_i64(r))
+                    }
+                    t_regs.push(r)
+                    all_defined_regs.push(r)
+                }
+                Option.None => {}
+            }
+            match ev.status_reg {
+                Option.Some(sr) => {
+                    if vec_contains_i64(all_defined_regs.as_slice(), sr) {
+                        return ExtractResult.Unsupported("duplicate status register id " + fmt_i64(sr))
+                    }
+                    t_regs.push(sr)
+                    all_defined_regs.push(sr)
+                }
+                Option.None => {}
+            }
+            ei += 1
+        }
+        ti += 1
+    }
+
+    // Validate dependency edges: same thread and strictly forward in program order.
+    let deps = prog.dependencies.as_slice()
+    let ids = seen_event_ids.as_slice()
+    let ths = seen_event_threads.as_slice()
+    let pos = seen_event_po.as_slice()
+    let mut di = 0
+    while di < deps.len() {
+        let d = deps[di]
+        let mut from_idx: i64 = -1
+        let mut to_idx: i64 = -1
+        let mut k = 0
+        while k < ids.len() {
+            if ids[k] == d.from_event { from_idx = k }
+            if ids[k] == d.to_event { to_idx = k }
+            k += 1
+        }
+        if from_idx < 0 || to_idx < 0 {
+            return ExtractResult.Unsupported("dependency edge references unknown event")
+        }
+        if ths[from_idx] != ths[to_idx] {
+            return ExtractResult.Unsupported("cross-thread dependency edge rejected")
+        }
+        if pos[from_idx] >= pos[to_idx] {
+            return ExtractResult.Unsupported("cyclic or non-forward dependency edge rejected")
+        }
+        di += 1
+    }
+
+    // Validate observations reference defined registers.
+    let obs_regs = prog.observations.reg_ids.as_slice()
+    let mut oi = 0
+    while oi < obs_regs.len() {
+        if !vec_contains_i64(all_defined_regs.as_slice(), obs_regs[oi]) {
+            return ExtractResult.Unsupported("observation references undefined register " + fmt_i64(obs_regs[oi]))
+        }
+        oi += 1
+    }
+    let obs_checks = prog.observations.checks.as_slice()
+    let mut ci = 0
+    while ci < obs_checks.len() {
+        if !vec_contains_i64(all_defined_regs.as_slice(), obs_checks[ci].reg_id) {
+            return ExtractResult.Unsupported("observation check references undefined register " + fmt_i64(obs_checks[ci].reg_id))
+        }
+        ci += 1
+    }
+
+    return ExtractResult.Valid(move prog)
+}
+
+// ---------------------------------------------------------------------------
+// Flattened internal graph & boolean relation matrix helpers
+// ---------------------------------------------------------------------------
+
+struct FlatEvent {
+    ev_id: i64,
+    thread_idx: i64,
+    po_idx: i64,
+    op: i64,         // 0=Load,1=Store,2=Exchange,3=FetchAdd,4=CAS,5=Fence
+    loc_idx: i64,    // -1 for fence
+    width: BitWidth,
+    ord: i64,        // 0=rlx,1=acq,2=rel,3=acq_rel,4=sc
+    fail_ord: i64,   // 0=rlx,1=acq,4=sc
+    has_fail_ord: bool,
+    fence_kind: i64, // 0=full,1=load,2=store,3=isb
+    expected: ValueExpr,
+    value: ValueExpr,
+    has_reg: bool,
+    reg_id: i64,
+    is_weak_cas: bool,
+    has_cond: bool,
+    cond_reg: i64,
+    cond_val: i64,
+    cond_negated: bool,
+    has_addr_dep: bool,
+    addr_dep_reg: i64,
+    has_status_reg: bool,
+    status_reg_id: i64,
+}
+
+fn mat_get(m: []bool, n: i64, i: i64, j: i64) -> bool {
+    return m[i * n + j]
+}
+
+fn mat_set(mut m: Vec[bool], n: i64, i: i64, j: i64, v: bool) {
+    let idx = i * n + j
+    if v {
+        m.set(idx, true)
+    }
+}
+
+fn mat_clear(mut m: Vec[bool], n: i64) {
+    let total = n * n
+    let mut k = 0
+    while k < total {
+        m.set(k, false)
+        k += 1
+    }
+}
+
+fn mat_new(n: i64) -> Vec[bool] {
+    let mut m = Vec[bool].new()
+    let total = n * n
+    let mut k = 0
+    while k < total {
+        m.push(false)
+        k += 1
+    }
+    return move m
+}
+
+fn mat_transitive_closure(mut m: Vec[bool], n: i64) {
+    let mut k = 0
+    while k < n {
+        let mut i = 0
+        while i < n {
+            if m.as_slice()[i * n + k] {
+                let mut j = 0
+                while j < n {
+                    if m.as_slice()[k * n + j] {
+                        m.set(i * n + j, true)
+                    }
+                    j += 1
+                }
+            }
+            i += 1
+        }
+        k += 1
+    }
+}
+
+fn mat_is_acyclic(mut m: Vec[bool], n: i64) -> bool {
+    // Warshall closure then check diagonal.
+    mat_transitive_closure(mut m, n)
+    let mut i = 0
+    while i < n {
+        if m.as_slice()[i * n + i] { return false }
+        i += 1
+    }
+    return true
+}
+
+fn is_active_read(op: i64, active: bool) -> bool {
+    if !active { return false }
+    return op == 0 || op == 2 || op == 3 || op == 4
+}
+
+fn is_active_write(op: i64, active: bool, cas_succeeded: bool) -> bool {
+    if !active { return false }
+    if op == 1 { return true }
+    if op == 2 || op == 3 || op == 4 { return cas_succeeded }
+    return false
+}
+
+fn is_active_rmw_write(op: i64, active: bool, cas_succeeded: bool) -> bool {
+    if !active { return false }
+    if op == 2 || op == 3 || op == 4 { return cas_succeeded }
+    return false
+}
+
+fn eff_read_ord(ev: FlatEvent, cas_succeeded: bool) -> i64 {
+    if (ev.op == 4 || (ev.op == 2 && ev.is_weak_cas)) && !cas_succeeded {
+        if ev.has_fail_ord { return ev.fail_ord }
+        return 0
+    }
+    return ev.ord
+}
+
+fn eff_write_ord(ev: FlatEvent, cas_succeeded: bool) -> i64 {
+    if (ev.op == 4 || (ev.op == 2 && ev.is_weak_cas)) && !cas_succeeded {
+        return -1
+    }
+    return ev.ord
+}
+
+fn is_eff_sc(ev: FlatEvent, active: bool, cas_succeeded: bool) -> bool {
+    if !active { return false }
+    if ev.op == 5 { return ev.ord == 4 }
+    if ev.op == 1 { return ev.ord == 4 }
+    if ev.op == 0 { return ev.ord == 4 }
+    if ev.op == 4 || (ev.op == 2 && ev.is_weak_cas) {
+        if cas_succeeded { return ev.ord == 4 }
+        return eff_read_ord(ev, false) == 4
+    }
+    return ev.ord == 4
+}
+
+fn ord_is_acq(o: i64) -> bool {
+    return o == 1 || o == 3 || o == 4
+}
+
+fn ord_is_rel(o: i64) -> bool {
+    return o == 2 || o == 3 || o == 4
+}
+
+fn format_outcome_key(reg_ids: []i64, vals: []i64) -> String {
+    let mut b = Buf.new()
+    defer b.drop()
+    let mut i = 0
+    while i < reg_ids.len() {
+        if i > 0 { b.append(",") }
+        b.append("r")
+        b.append(fmt_i64(reg_ids[i]))
+        b.append("=")
+        b.append(fmt_i64(vals[i]))
+        i += 1
+    }
+    return b.finish()
+}
+
+fn format_trace(
+    events: []FlatEvent,
+    locs: []LocationDecl,
+    active: []bool,
+    rf_src: []i64,
+    write_val: []i64,
+    cas_ok: []bool,
+    num_locs: i64,
+) -> String {
+    let mut b = Buf.new()
+    defer b.drop()
+    let mut i = num_locs
+    while i < events.len() {
+        let ev = events[i]
+        if active[i] && ev.op != 5 {
+            if b.len() > 0 { b.append("; ") }
+            b.append("T")
+            b.append(fmt_i64(ev.thread_idx))
+            b.append(":e")
+            b.append(fmt_i64(ev.ev_id))
+            b.append("(")
+            if ev.op == 0 {
+                b.append("R ")
+                b.append(locs[ev.loc_idx].name)
+                b.append("=")
+                b.append(fmt_i64(write_val[rf_src[i]]))
+            } else if ev.op == 1 {
+                b.append("W ")
+                b.append(locs[ev.loc_idx].name)
+                b.append("=")
+                b.append(fmt_i64(write_val[i]))
+            } else {
+                b.append("RMW ")
+                b.append(locs[ev.loc_idx].name)
+                b.append(" r=")
+                b.append(fmt_i64(write_val[rf_src[i]]))
+                if cas_ok[i] || ev.op != 4 {
+                    b.append(" w=")
+                    b.append(fmt_i64(write_val[i]))
+                } else {
+                    b.append(" fail")
+                }
+            }
+            b.append(")")
+        }
+        i += 1
+    }
+    return b.finish()
+}
+
+// Check model axioms for a fully concrete (active, rf, write_val, cas_ok, co_edges) candidate.
+fn check_candidate_axioms(
+    model: ModelId,
+    events: []FlatEvent,
+    n: i64,
+    num_locs: i64,
+    active: []bool,
+    rf_src: []i64,
+    cas_ok: []bool,
+    co_edge: []bool,
+    co_imm: []bool,
+    po: []bool,
+    po_loc: []bool,
+    dep_addr: []bool,
+    dep_data: []bool,
+    dep_ctrl: []bool,
+) -> bool {
+    // Derive fr: for active read r with rf_src[r] = w0, for every active write w
+    // with co_edge[w0, w], add fr[r, w].
+    let mut fr = mat_new(n)
+    let mut r = num_locs
+    while r < n {
+        if is_active_read(events[r].op, active[r]) {
+            let w0 = rf_src[r]
+            if w0 >= 0 {
+                let mut w = 0
+                while w < n {
+                    if w != r && co_edge[w0 * n + w] {
+                        fr.set(r * n + w, true)
+                    }
+                    w += 1
+                }
+            }
+        }
+        r += 1
+    }
+
+    // Check RMW atomicity: if active RMW read r reads w0, then co_imm[w0, r] must hold.
+    let mut rmw_i = num_locs
+    while rmw_i < n {
+        if is_active_rmw_write(events[rmw_i].op, active[rmw_i], cas_ok[rmw_i]) {
+            let w0 = rf_src[rmw_i]
+            if w0 < 0 || !co_imm[w0 * n + rmw_i] {
+                return false
+            }
+        }
+        rmw_i += 1
+    }
+
+    // 1. SC-per-location: po-loc ∪ rf ∪ co ∪ fr must be acyclic.
+    let mut sc_loc = mat_new(n)
+    let mut i = 0
+    while i < n {
+        let mut j = 0
+        while j < n {
+            let idx = i * n + j
+            let rf_ij = j >= num_locs && is_active_read(events[j].op, active[j]) && rf_src[j] == i
+            let pol_ij = active[i] && active[j] && po_loc[idx]
+            if pol_ij || rf_ij || co_edge[idx] || fr.as_slice()[idx] {
+                sc_loc.set(idx, true)
+            }
+            j += 1
+        }
+        i += 1
+    }
+    if !mat_is_acyclic(mut sc_loc, n) {
+        return false
+    }
+
+    // Precompute active rfe (external reads-from).
+    let mut rfe = mat_new(n)
+    let mut re = num_locs
+    while re < n {
+        if is_active_read(events[re].op, active[re]) {
+            let w = rf_src[re]
+            if w >= 0 && events[w].thread_idx != events[re].thread_idx {
+                rfe.set(w * n + re, true)
+            }
+        }
+        re += 1
+    }
+
+    // Dispatch versioned model axioms.
+    match model {
+        ModelId.KovaSourceC11_v1 => {
+            return check_c11_v1(events, n, num_locs, active, rf_src, cas_ok, co_edge, co_imm, fr.as_slice(), po, dep_addr, dep_data, dep_ctrl)
+        }
+        ModelId.X86_TSO_v1 => {
+            return check_x86_tso_v1(events, n, num_locs, active, cas_ok, co_edge, fr.as_slice(), rfe.as_slice(), po)
+        }
+        ModelId.ARM64_v8_v1 => {
+            return check_arm64_v8_v1(events, n, num_locs, active, cas_ok, co_edge, fr.as_slice(), rfe.as_slice(), po, dep_addr, dep_data, dep_ctrl)
+        }
+    }
+}
+
+fn check_c11_v1(
+    events: []FlatEvent,
+    n: i64,
+    num_locs: i64,
+    active: []bool,
+    rf_src: []i64,
+    cas_ok: []bool,
+    co_edge: []bool,
+    co_imm: []bool,
+    fr: []bool,
+    po: []bool,
+    dep_addr: []bool,
+    dep_data: []bool,
+    dep_ctrl: []bool,
+) -> bool {
+    // 2. No-thin-air: (addr ∪ data ∪ ctrl ∪ rf) acyclic.
+    let mut ota = mat_new(n)
+    let mut i = 0
+    while i < n {
+        let mut j = 0
+        while j < n {
+            let idx = i * n + j
+            let rf_ij = j >= num_locs && is_active_read(events[j].op, active[j]) && rf_src[j] == i
+            if (active[i] && active[j] && (dep_addr[idx] || dep_data[idx] || dep_ctrl[idx])) || rf_ij {
+                ota.set(idx, true)
+            }
+            j += 1
+        }
+        i += 1
+    }
+    if !mat_is_acyclic(mut ota, n) {
+        return false
+    }
+
+    // Release sequence: rs[h, w] holds if h == w (active write) or h ->+ w via contiguous co_imm RMW writes.
+    let mut rs = mat_new(n)
+    let mut a = 0
+    while a < n {
+        if a < num_locs || is_active_write(events[a].op, active[a], cas_ok[a]) {
+            rs.set(a * n + a, true)
+        }
+        a += 1
+    }
+    let mut b = 0
+    while b < n {
+        let mut c = num_locs
+        while c < n {
+            if co_imm[b * n + c] && is_active_rmw_write(events[c].op, active[c], cas_ok[c]) {
+                rs.set(b * n + c, true)
+            }
+            c += 1
+        }
+        b += 1
+    }
+    mat_transitive_closure(mut rs, n)
+
+    // Synchronizes-with (sw).
+    let mut sw = mat_new(n)
+    let mut rd = num_locs
+    while rd < n {
+        if is_active_read(events[rd].op, active[rd]) {
+            let w_rf = rf_src[rd]
+            if w_rf >= 0 {
+                let rd_acq = ord_is_acq(eff_read_ord(events[rd], cas_ok[rd]))
+                // Direct release-acquire & fence-release -> acquire read.
+                let mut h = 0
+                while h < n {
+                    if rs.as_slice()[h * n + w_rf] {
+                        let h_rel = h >= num_locs && is_active_write(events[h].op, active[h], cas_ok[h]) && ord_is_rel(events[h].ord)
+                        if h_rel && rd_acq {
+                            sw.set(h * n + rd, true)
+                        }
+                        if h_rel {
+                            let mut f2 = num_locs
+                            while f2 < n {
+                                if active[f2] && events[f2].op == 5 && ord_is_acq(events[f2].ord) && po[rd * n + f2] {
+                                    sw.set(h * n + f2, true)
+                                }
+                                f2 += 1
+                            }
+                        }
+                        if h >= num_locs {
+                            let mut f1 = num_locs
+                            while f1 < n {
+                                if active[f1] && events[f1].op == 5 && ord_is_rel(events[f1].ord) && po[f1 * n + h] {
+                                    if rd_acq {
+                                        sw.set(f1 * n + rd, true)
+                                    }
+                                    let mut f2 = num_locs
+                                    while f2 < n {
+                                        if active[f2] && events[f2].op == 5 && ord_is_acq(events[f2].ord) && po[rd * n + f2] {
+                                            sw.set(f1 * n + f2, true)
+                                        }
+                                        f2 += 1
+                                    }
+                                }
+                                f1 += 1
+                            }
+                        }
+                    }
+                    h += 1
+                }
+            }
+        }
+        rd += 1
+    }
+
+    // Happens-before: (po ∪ sw)+.
+    let mut hb = mat_new(n)
+    i = 0
+    while i < n {
+        let mut j = 0
+        while j < n {
+            let idx = i * n + j
+            if (active[i] && active[j] && po[idx]) || sw.as_slice()[idx] {
+                hb.set(idx, true)
+            }
+            j += 1
+        }
+        i += 1
+    }
+    mat_transitive_closure(mut hb, n)
+    i = 0
+    while i < n {
+        if hb.as_slice()[i * n + i] { return false }
+        i += 1
+    }
+
+    // Coherence (hb; eco irreflexive):
+    let mut eco = mat_new(n)
+    i = 0
+    while i < n {
+        let mut j = 0
+        while j < n {
+            let idx = i * n + j
+            let rf_ij = j >= num_locs && is_active_read(events[j].op, active[j]) && rf_src[j] == i
+            if rf_ij || co_edge[idx] || fr[idx] {
+                eco.set(idx, true)
+            }
+            j += 1
+        }
+        i += 1
+    }
+    mat_transitive_closure(mut eco, n)
+
+    i = 0
+    while i < n {
+        let mut j = 0
+        while j < n {
+            if hb.as_slice()[i * n + j] && eco.as_slice()[j * n + i] {
+                return false
+            }
+            j += 1
+        }
+        i += 1
+    }
+
+    // SC axiom: complete RC11 (psc_base ∪ psc_F) acyclicity using hb closure
+    // and effective execution-specific SC membership (failed CAS with Relaxed
+    // failure ordering does NOT participate in S).
+    let mut is_sc_node = Vec[bool].new()
+    i = 0
+    while i < n {
+        let sc_ev = i >= num_locs && is_eff_sc(events[i], active[i], cas_ok[i])
+        is_sc_node.push(sc_ev)
+        i += 1
+    }
+
+    // Reflexive hb: hbe = hb ∪ id (over active nodes).
+    let mut hbe = mat_new(n)
+    i = 0
+    while i < n {
+        if active[i] { hbe.set(i * n + i, true) }
+        let mut j = 0
+        while j < n {
+            if hb.as_slice()[i * n + j] { hbe.set(i * n + j, true) }
+            j += 1
+        }
+        i += 1
+    }
+
+    // Compute scb = po ∪ ((po \ poloc) ; hb ; (po \ poloc)) ∪ (hb ∩ loc) ∪ co ∪ fr
+    let mut scb = mat_new(n)
+    i = 0
+    while i < n {
+        let mut j = 0
+        while j < n {
+            let idx = i * n + j
+            let same_loc = events[i].loc_idx >= 0 && events[i].loc_idx == events[j].loc_idx
+            if (active[i] && active[j] && po[idx]) || co_edge[idx] || fr[idx] ||
+               (same_loc && hb.as_slice()[idx]) {
+                scb.set(idx, true)
+            }
+            j += 1
+        }
+        i += 1
+    }
+    // (po \ poloc) ; hb ; (po \ poloc)
+    let mut a1 = num_locs
+    while a1 < n {
+        if active[a1] {
+            let mut u1 = num_locs
+            while u1 < n {
+                if active[u1] && po[a1 * n + u1] && events[a1].loc_idx != events[u1].loc_idx {
+                    let mut v1 = num_locs
+                    while v1 < n {
+                        if hb.as_slice()[u1 * n + v1] {
+                            let mut b1 = num_locs
+                            while b1 < n {
+                                if active[b1] && po[v1 * n + b1] && events[v1].loc_idx != events[b1].loc_idx {
+                                    scb.set(a1 * n + b1, true)
+                                }
+                                b1 += 1
+                            }
+                        }
+                        v1 += 1
+                    }
+                }
+                u1 += 1
+            }
+        }
+        a1 += 1
+    }
+
+    // Build psc = psc_base ∪ psc_F (literal Lahav et al., PLDI 2017):
+    //   psc_base = (([SC] ∪ ([Fsc] ; hb?)) ; scb ; ([SC] ∪ (hb? ; [Fsc])))
+    //   psc_F    = [Fsc] ; hb? ; eco ; hb? ; [Fsc]
+    // Extended `eco` composition is strictly restricted to Fsc -> Fsc endpoints.
+    let mut psc = mat_new(n)
+    let s_sc = is_sc_node.as_slice()
+    let scb_s = scb.as_slice()
+    let hbe_s = hbe.as_slice()
+    let eco_s = eco.as_slice()
+
+    let mut x = num_locs
+    while x < n {
+        if s_sc[x] {
+            let x_is_fence = events[x].op == 5
+            let mut y = num_locs
+            while y < n {
+                if s_sc[y] && x != y {
+                    let y_is_fence = events[y].op == 5
+                    let idx = x * n + y
+
+                    // psc_base: (x == u || (x_is_fence && hbe[x,u])) && scb[u,v] && (v == y || (y_is_fence && hbe[v,y]))
+                    let mut in_psc = false
+                    let mut u = num_locs
+                    while u < n && !in_psc {
+                        let lhs_ok = (u == x) || (x_is_fence && hbe_s[x * n + u])
+                        if lhs_ok {
+                            let mut v = num_locs
+                            while v < n {
+                                let rhs_ok = (v == y) || (y_is_fence && hbe_s[v * n + y])
+                                if rhs_ok && scb_s[u * n + v] {
+                                    in_psc = true
+                                    break
+                                }
+                                v += 1
+                            }
+                        }
+                        u += 1
+                    }
+
+                    // psc_F: strictly Fsc -> Fsc via hbe ; eco ; hbe.
+                    if !in_psc && x_is_fence && y_is_fence {
+                        let mut uf = 0
+                        while uf < n && !in_psc {
+                            if hbe_s[x * n + uf] {
+                                let mut vf = 0
+                                while vf < n {
+                                    if eco_s[uf * n + vf] && hbe_s[vf * n + y] {
+                                        in_psc = true
+                                        break
+                                    }
+                                    vf += 1
+                                }
+                            }
+                            uf += 1
+                        }
+                    }
+
+                    if in_psc {
+                        psc.set(idx, true)
+                    }
+                }
+                y += 1
+            }
+        }
+        x += 1
+    }
+    if !mat_is_acyclic(mut psc, n) {
+        return false
+    }
+    return true
+}
+
+fn check_x86_tso_v1(
+    events: []FlatEvent,
+    n: i64,
+    num_locs: i64,
+    active: []bool,
+    cas_ok: []bool,
+    co_edge: []bool,
+    fr: []bool,
+    rfe: []bool,
+    po: []bool,
+) -> bool {
+    // ppo_tso: all po edges except WriteOnly -> ReadOnly.
+    // mfence (Fence with Full/SeqCst/AcqRel) and locked RMWs act as full barriers.
+    let mut ghb = mat_new(n)
+    let mut i = 0
+    while i < n {
+        let mut j = 0
+        while j < n {
+            let idx = i * n + j
+            let mut add = false
+            if co_edge[idx] || fr[idx] || rfe[idx] {
+                add = true
+            } else if i >= num_locs && j >= num_locs && active[i] && active[j] && po[idx] {
+                let ei = events[i]
+                let ej = events[j]
+                let i_write_only = ei.op == 1
+                let j_read_only = ej.op == 0
+                let fence_ok = (ei.op == 5 && ei.fence_kind == 0) || (ej.op == 5 && ej.fence_kind == 0)
+                let lfence_ok = (ei.op == 5 && ei.fence_kind == 1) && is_active_read(ej.op, active[j])
+                let sfence_ok = (ei.op == 5 && ei.fence_kind == 2) && is_active_write(ej.op, active[j], cas_ok[j])
+                if fence_ok || lfence_ok || sfence_ok {
+                    add = true
+                } else if ei.op != 5 && ej.op != 5 {
+                    if !(i_write_only && j_read_only) {
+                        add = true
+                    }
+                }
+            }
+            if add {
+                ghb.set(idx, true)
+            }
+            j += 1
+        }
+        i += 1
+    }
+    return mat_is_acyclic(mut ghb, n)
+}
+
+fn check_arm64_v8_v1(
+    events: []FlatEvent,
+    n: i64,
+    num_locs: i64,
+    active: []bool,
+    cas_ok: []bool,
+    co_edge: []bool,
+    fr: []bool,
+    rfe: []bool,
+    po: []bool,
+    dep_addr: []bool,
+    dep_data: []bool,
+    dep_ctrl: []bool,
+) -> bool {
+    // ARMv8-A (2017+ MCA) `aarch64.cat` external axiom:
+    //   ob = (obs ∪ dob ∪ bob)+ must be acyclic.
+    //
+    // - obs = rfe ∪ coe ∪ fre (other-multi-copy-atomic external communication)
+    // - dob = addr | data | (ctrl ; [W]) | (ctrl ; [ISB] ; po ; [R])
+    // - bob = (po ; [dmb.ish/sy] ; po)
+    //       | ([R] ; po ; [dmb.ishld] ; po)
+    //       | ([W] ; po ; [dmb.ishst] ; po ; [W])
+    //       | (po ; [L]) | ([A] ; po) | ([L] ; po ; [A])
+    //   using effective execution-specific read/write orderings so failed CAS
+    //   with Relaxed failure ordering does NOT emit Acquire/Release/SC edges.
+    let mut ob = mat_new(n)
+
+    // 1. obs = rfe ∪ coe ∪ fre.
+    let mut i = 0
+    while i < n {
+        let mut j = 0
+        while j < n {
+            let idx = i * n + j
+            let ext = events[i].thread_idx != events[j].thread_idx
+            if rfe[idx] || (ext && (co_edge[idx] || fr[idx])) {
+                ob.set(idx, true)
+            }
+            j += 1
+        }
+        i += 1
+    }
+
+    // 2. dob ∪ bob.
+    i = num_locs
+    while i < n {
+        if active[i] {
+            let ei = events[i]
+            let i_r = is_active_read(ei.op, active[i])
+            let i_w = is_active_write(ei.op, active[i], cas_ok[i])
+            let i_ldar = i_r && ord_is_acq(eff_read_ord(ei, cas_ok[i]))
+            let i_stlr = i_w && ord_is_rel(eff_write_ord(ei, cas_ok[i]))
+
+            let mut j = num_locs
+            while j < n {
+                if active[j] && po[i * n + j] {
+                    let ej = events[j]
+                    let j_r = is_active_read(ej.op, active[j])
+                    let j_w = is_active_write(ej.op, active[j], cas_ok[j])
+                    let j_ldar = j_r && ord_is_acq(eff_read_ord(ej, cas_ok[j]))
+                    let j_stlr = j_w && ord_is_rel(eff_write_ord(ej, cas_ok[j]))
+                    let idx = i * n + j
+
+                    // dob
+                    if i_r && (j_r || j_w) && dep_addr[idx] { ob.set(idx, true) }
+                    if i_r && j_w && dep_data[idx] { ob.set(idx, true) }
+                    if i_r && j_w && dep_ctrl[idx] { ob.set(idx, true) }
+                    if i_r && j_r {
+                        let mut mid = num_locs
+                        while mid < n {
+                            if active[mid] && events[mid].op == 5 && events[mid].fence_kind == 3 {
+                                if dep_ctrl[i * n + mid] && po[mid * n + j] {
+                                    ob.set(idx, true)
+                                }
+                            }
+                            mid += 1
+                        }
+                    }
+
+                    // bob: STLR / LDAR (RCsc)
+                    if i_ldar && (j_r || j_w) { ob.set(idx, true) }
+                    if (i_r || i_w) && j_stlr { ob.set(idx, true) }
+                    if i_stlr && j_ldar { ob.set(idx, true) }
+
+                    // bob: DMB barriers
+                    if (i_r || i_w) && (j_r || j_w) {
+                        let mut f = num_locs
+                        while f < n {
+                            if active[f] && events[f].op == 5 && po[i * n + f] && po[f * n + j] {
+                                let fk = events[f].fence_kind
+                                if fk == 0 {
+                                    ob.set(idx, true)
+                                } else if fk == 1 && i_r {
+                                    ob.set(idx, true)
+                                } else if fk == 2 && i_w && j_w {
+                                    ob.set(idx, true)
+                                }
+                            }
+                            f += 1
+                        }
+                    }
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+
+    return mat_is_acyclic(mut ob, n)
+}
+
+// Record unique outcome into result vector.
+fn record_outcome(mut outcomes: Vec[Outcome], reg_ids: []i64, move vals: Vec[i64]) {
+    let key = format_outcome_key(reg_ids, vals.as_slice())
+    let mut i = 0
+    while i < outcomes.len() {
+        if outcomes.as_slice()[i].key == key {
+            return
+        }
+        i += 1
+    }
+    let mut ids_copy = Vec[i64].new()
+    let mut k = 0
+    while k < reg_ids.len() {
+        ids_copy.push(reg_ids[k])
+        k += 1
+    }
+    outcomes.push(Outcome { reg_ids: move ids_copy, values: move vals, key: key })
+}
+
+fn check_obs_match(obs: ObservationSet, reg_ids: []i64, vals: []i64) -> bool {
+    let checks = obs.checks.as_slice()
+    if checks.len() == 0 { return false }
+    let mut ci = 0
+    while ci < checks.len() {
+        let chk = checks[ci]
+        let mut found = false
+        let mut ri = 0
+        while ri < reg_ids.len() {
+            if reg_ids[ri] == chk.reg_id {
+                if vals[ri] != chk.expected_value { return false }
+                found = true
+                break
+            }
+            ri += 1
+        }
+        if !found { return false }
+        ci += 1
+    }
+    return true
+}
+
+struct EvalCtx {
+    model: ModelId,
+    locs: Vec[LocationDecl],
+    events: Vec[FlatEvent],
+    n: i64,
+    num_locs: i64,
+    po: Vec[bool],
+    po_loc: Vec[bool],
+    dep_addr: Vec[bool],
+    dep_data: Vec[bool],
+    dep_ctrl: Vec[bool],
+    obs: ObservationSet,
+    bounds: EvalBounds,
+    executions_explored: i64,
+    valid_executions: i64,
+    hit_limit: bool,
+    limit_reason: String,
+    outcomes: Vec[Outcome],
+    observation_matched: bool,
+    witness_key: String,
+    witness_trace: String,
+}
+
+fn enumerate_co_for_locs(
+    mut ctx: EvalCtx,
+    loc_idx: i64,
+    active: []bool,
+    rf_src: []i64,
+    write_val: []i64,
+    cas_ok: []bool,
+    mut co_edge: Vec[bool],
+    mut co_imm: Vec[bool],
+    mut co_count: i64,
+) {
+    if ctx.hit_limit { return }
+    if loc_idx >= ctx.num_locs {
+        ctx.executions_explored += 1
+        if ctx.executions_explored > ctx.bounds.max_executions {
+            ctx.hit_limit = true
+            ctx.limit_reason = "exceeded max_executions bound (" + fmt_i64(ctx.bounds.max_executions) + ")"
+            return
+        }
+        let ok = check_candidate_axioms(
+            ctx.model,
+            ctx.events.as_slice(),
+            ctx.n,
+            ctx.num_locs,
+            active,
+            rf_src,
+            cas_ok,
+            co_edge.as_slice(),
+            co_imm.as_slice(),
+            ctx.po.as_slice(),
+            ctx.po_loc.as_slice(),
+            ctx.dep_addr.as_slice(),
+            ctx.dep_data.as_slice(),
+            ctx.dep_ctrl.as_slice(),
+        )
+        if ok {
+            ctx.valid_executions += 1
+            let mut obs_ids_copy = Vec[i64].new()
+            let raw_obs_ids = ctx.obs.reg_ids.as_slice()
+            let mut ok_i = 0
+            while ok_i < raw_obs_ids.len() {
+                obs_ids_copy.push(raw_obs_ids[ok_i])
+                ok_i += 1
+            }
+            let obs_ids = obs_ids_copy.as_slice()
+            let mut vals = Vec[i64].new()
+            let mut oi = 0
+            while oi < obs_ids.len() {
+                let target_r = obs_ids[oi]
+                let mut v: i64 = 0
+                let mut ei = ctx.num_locs
+                while ei < ctx.n {
+                    let ev = ctx.events.as_slice()[ei]
+                    if active[ei] && ev.has_reg && ev.reg_id == target_r {
+                        let w = rf_src[ei]
+                        if w >= 0 { v = write_val[w] }
+                        break
+                    }
+                    if active[ei] && ev.has_status_reg && ev.status_reg_id == target_r {
+                        v = if cas_ok[ei] { 0 } else { 1 }
+                        break
+                    }
+                    ei += 1
+                }
+                vals.push(v)
+                oi += 1
+            }
+            let matched = check_obs_match(ctx.obs, obs_ids, vals.as_slice())
+            let okey = format_outcome_key(obs_ids, vals.as_slice())
+            if matched && !ctx.observation_matched {
+                ctx.observation_matched = true
+                ctx.witness_key = okey
+                ctx.witness_trace = format_trace(
+                    ctx.events.as_slice(),
+                    ctx.locs.as_slice(),
+                    active,
+                    rf_src,
+                    write_val,
+                    cas_ok,
+                    ctx.num_locs,
+                )
+            }
+            record_outcome(mut ctx.outcomes, obs_ids, move vals)
+        }
+        return
+    }
+
+    // Collect active non-init writes to loc_idx.
+    let mut writes = Vec[i64].new()
+    let mut ei = ctx.num_locs
+    while ei < ctx.n {
+        let ev = ctx.events.as_slice()[ei]
+        if ev.loc_idx == loc_idx && is_active_write(ev.op, active[ei], cas_ok[ei]) {
+            writes.push(ei)
+        }
+        ei += 1
+    }
+
+    let nw = writes.len()
+    if nw == 0 {
+        enumerate_co_for_locs(mut ctx, loc_idx + 1, active, rf_src, write_val, cas_ok, mut co_edge, mut co_imm, co_count)
+        return
+    }
+
+    // Build total order starting from init write `loc_idx`.
+    let mut order = Vec[i64].new()
+    order.push(loc_idx)
+    let mut used = Vec[bool].new()
+    let mut k = 0
+    while k < nw {
+        used.push(false)
+        k += 1
+    }
+    co_perm_dfs(mut ctx, loc_idx, writes.as_slice(), mut used, mut order, active, rf_src, write_val, cas_ok, mut co_edge, mut co_imm, mut co_count)
+}
+
+fn co_perm_dfs(
+    mut ctx: EvalCtx,
+    loc_idx: i64,
+    writes: []i64,
+    mut used: Vec[bool],
+    mut order: Vec[i64],
+    active: []bool,
+    rf_src: []i64,
+    write_val: []i64,
+    cas_ok: []bool,
+    mut co_edge: Vec[bool],
+    mut co_imm: Vec[bool],
+    mut co_count: i64,
+) {
+    if ctx.hit_limit { return }
+    let nw = writes.len()
+    if order.len() == nw + 1 {
+        co_count += 1
+        if co_count > ctx.bounds.max_co_orders {
+            ctx.hit_limit = true
+            ctx.limit_reason = "exceeded max_co_orders bound (" + fmt_i64(ctx.bounds.max_co_orders) + ")"
+            return
+        }
+        // Snapshot & set co edges for this location.
+        let n = ctx.n
+        let ord_s = order.as_slice()
+        let mut p = 0
+        while p < ord_s.len() {
+            let mut q = p + 1
+            while q < ord_s.len() {
+                co_edge.set(ord_s[p] * n + ord_s[q], true)
+                q += 1
+            }
+            if p + 1 < ord_s.len() {
+                co_imm.set(ord_s[p] * n + ord_s[p + 1], true)
+            }
+            p += 1
+        }
+        enumerate_co_for_locs(mut ctx, loc_idx + 1, active, rf_src, write_val, cas_ok, mut co_edge, mut co_imm, co_count)
+        // Restore co edges.
+        p = 0
+        while p < ord_s.len() {
+            let mut q = p + 1
+            while q < ord_s.len() {
+                co_edge.set(ord_s[p] * n + ord_s[q], false)
+                q += 1
+            }
+            if p + 1 < ord_s.len() {
+                co_imm.set(ord_s[p] * n + ord_s[p + 1], false)
+            }
+            p += 1
+        }
+        return
+    }
+
+    let prev = order.as_slice()[order.len() - 1]
+    let mut i = 0
+    while i < nw {
+        if !used.as_slice()[i] {
+            let w = writes[i]
+            // Prune immediately using RMW atomicity: if w is an RMW write, it MUST immediately follow rf_src[w].
+            let ev = ctx.events.as_slice()[w]
+            let is_rmw = is_active_rmw_write(ev.op, active[w], cas_ok[w])
+            let mut atom_ok = true
+            if is_rmw && rf_src[w] != prev {
+                atom_ok = false
+            }
+            // Also prune if some unused RMW write reads from `prev` (then `prev` MUST be followed by that RMW write!).
+            if atom_ok {
+                let mut u2 = 0
+                while u2 < nw {
+                    if !used.as_slice()[u2] && u2 != i {
+                        let w2 = writes[u2]
+                        let ev2 = ctx.events.as_slice()[w2]
+                        if is_active_rmw_write(ev2.op, active[w2], cas_ok[w2]) && rf_src[w2] == prev {
+                            atom_ok = false
+                            break
+                        }
+                    }
+                    u2 += 1
+                }
+            }
+            if atom_ok {
+                used.set(i, true)
+                order.push(w)
+                co_perm_dfs(mut ctx, loc_idx, writes, mut used, mut order, active, rf_src, write_val, cas_ok, mut co_edge, mut co_imm, mut co_count)
+                order.pop()
+                used.set(i, false)
+                if ctx.hit_limit { return }
+            }
+        }
+        i += 1
+    }
+}
+
+// Compute active flags, register values, and write values for a chosen (rf_src, cas_spurious_fail).
+// Returns false if inconsistent (e.g., reading from an inactive event, or value cycle, or bad CAS success).
+fn resolve_candidate_values(
+    events: []FlatEvent,
+    locs: []LocationDecl,
+    n: i64,
+    num_locs: i64,
+    rf_src: []i64,
+    cas_spurious_fail: []bool,
+    mut active: Vec[bool],
+    mut write_val: Vec[i64],
+    mut cas_ok: Vec[bool],
+) -> bool {
+    let mut reg_ids = Vec[i64].new()
+    let mut reg_vals = Vec[i64].new()
+    let mut reg_known = Vec[bool].new()
+
+    // Initialize synthetic init writes (masked to declared BitWidth).
+    let mut li = 0
+    while li < num_locs {
+        active.set(li, true)
+        write_val.set(li, mask_for_width(locs[li].init_value, locs[li].width))
+        cas_ok.set(li, false)
+        li += 1
+    }
+    let mut ei = num_locs
+    while ei < n {
+        let ev = events[ei]
+        active.set(ei, !ev.has_cond)
+        write_val.set(ei, 0)
+        if ev.op == 2 && ev.is_weak_cas {
+            cas_ok.set(ei, !cas_spurious_fail[ei])
+        } else if ev.op == 2 || ev.op == 3 {
+            cas_ok.set(ei, true)
+        } else {
+            cas_ok.set(ei, false)
+        }
+        if ev.has_reg {
+            reg_ids.push(ev.reg_id)
+            reg_vals.push(0)
+            reg_known.push(false)
+        }
+        if ev.has_status_reg {
+            reg_ids.push(ev.status_reg_id)
+            reg_vals.push(if cas_ok.as_slice()[ei] { 0 } else { 1 })
+            reg_known.push(true)
+        }
+        ei += 1
+    }
+
+    let mut write_known = Vec[bool].new()
+    li = 0
+    while li < n {
+        write_known.push(li < num_locs)
+        li += 1
+    }
+
+    // Bounded fixed-point evaluation (at most n + 2 iterations).
+    let mut iter = 0
+    while iter < n + 2 {
+        let mut changed = false
+        ei = num_locs
+        while ei < n {
+            let ev = events[ei]
+            // Resolve cond_reg
+            if ev.has_cond {
+                let mut found_c = false
+                let mut ri = 0
+                while ri < reg_ids.len() {
+                    if reg_ids.as_slice()[ri] == ev.cond_reg {
+                        if reg_known.as_slice()[ri] {
+                            let rv_c = reg_vals.as_slice()[ri]
+                            let want_active = if ev.cond_negated { rv_c != ev.cond_val } else { rv_c == ev.cond_val }
+                            if active.as_slice()[ei] != want_active {
+                                active.set(ei, want_active)
+                                changed = true
+                            }
+                            found_c = true
+                        }
+                        break
+                    }
+                    ri += 1
+                }
+                if !found_c {
+                    // Condition register not yet known
+                    ei += 1
+                    continue
+                }
+            }
+            if !active.as_slice()[ei] {
+                ei += 1
+                continue
+            }
+            // Read value from rf_src[ei]
+            if is_active_read(ev.op, true) {
+                let w = rf_src[ei]
+                if w >= 0 && write_known.as_slice()[w] {
+                    let rv = write_val.as_slice()[w]
+                    if ev.has_reg {
+                        let mut ri = 0
+                        while ri < reg_ids.len() {
+                            if reg_ids.as_slice()[ri] == ev.reg_id {
+                                if !reg_known.as_slice()[ri] {
+                                    reg_vals.set(ri, rv)
+                                    reg_known.set(ri, true)
+                                    changed = true
+                                }
+                                break
+                            }
+                            ri += 1
+                        }
+                    }
+                    if ev.op == 3 {
+                        // FetchAdd (modular wrap to declared BitWidth)
+                        match eval_value_expr(ev.value, reg_ids.as_slice(), reg_vals.as_slice(), reg_known.as_slice()) {
+                            Option.Some(add_v) => {
+                                if !write_known.as_slice()[ei] {
+                                    write_val.set(ei, mask_for_width(rv + add_v, ev.width))
+                                    write_known.set(ei, true)
+                                    changed = true
+                                }
+                            }
+                            Option.None => {}
+                        }
+                    } else if ev.op == 4 {
+                        // CompareExchange (expected/desired wrapped to declared BitWidth)
+                        match eval_value_expr(ev.expected, reg_ids.as_slice(), reg_vals.as_slice(), reg_known.as_slice()) {
+                            Option.Some(exp_v) => {
+                                let exp_m = mask_for_width(exp_v, ev.width)
+                                let succ = (rv == exp_m) && !cas_spurious_fail[ei]
+                                cas_ok.set(ei, succ)
+                                if succ {
+                                    match eval_value_expr(ev.value, reg_ids.as_slice(), reg_vals.as_slice(), reg_known.as_slice()) {
+                                        Option.Some(des_v) => {
+                                            if !write_known.as_slice()[ei] {
+                                                write_val.set(ei, mask_for_width(des_v, ev.width))
+                                                write_known.set(ei, true)
+                                                changed = true
+                                            }
+                                        }
+                                        Option.None => {}
+                                    }
+                                }
+                            }
+                            Option.None => {}
+                        }
+                    }
+                }
+            }
+            if ev.op == 1 || ev.op == 2 {
+                // Store or Exchange (masked to declared BitWidth)
+                if ev.op == 1 || cas_ok.as_slice()[ei] {
+                    match eval_value_expr(ev.value, reg_ids.as_slice(), reg_vals.as_slice(), reg_known.as_slice()) {
+                        Option.Some(wv) => {
+                            if !write_known.as_slice()[ei] {
+                                write_val.set(ei, mask_for_width(wv, ev.width))
+                                write_known.set(ei, true)
+                                changed = true
+                            }
+                        }
+                        Option.None => {}
+                    }
+                }
+            }
+            ei += 1
+        }
+        if !changed { break }
+        iter += 1
+    }
+
+    // Consistency checks:
+    // 1. Any read event that is active must read from an active write to the same location.
+    ei = num_locs
+    while ei < n {
+        let ev = events[ei]
+        if active.as_slice()[ei] {
+            if is_active_read(ev.op, true) {
+                let w = rf_src[ei]
+                if w < 0 || !active.as_slice()[w] || !write_known.as_slice()[w] {
+                    return false
+                }
+                if w >= num_locs && !is_active_write(events[w].op, active.as_slice()[w], cas_ok.as_slice()[w]) {
+                    return false
+                }
+            }
+            if is_active_write(ev.op, true, cas_ok.as_slice()[ei]) && !write_known.as_slice()[ei] {
+                return false
+            }
+        }
+        ei += 1
+    }
+    return true
+}
+
+fn rf_dfs(
+    mut ctx: EvalCtx,
+    ev_idx: i64,
+    mut rf_src: Vec[i64],
+    mut cas_spurious_fail: Vec[bool],
+) {
+    if ctx.hit_limit { return }
+    if ev_idx >= ctx.n {
+        let mut active = Vec[bool].new()
+        let mut write_val = Vec[i64].new()
+        let mut cas_ok = Vec[bool].new()
+        let mut k = 0
+        while k < ctx.n {
+            active.push(false)
+            write_val.push(0)
+            cas_ok.push(false)
+            k += 1
+        }
+        let resolved = resolve_candidate_values(
+            ctx.events.as_slice(),
+            ctx.locs.as_slice(),
+            ctx.n,
+            ctx.num_locs,
+            rf_src.as_slice(),
+            cas_spurious_fail.as_slice(),
+            mut active,
+            mut write_val,
+            mut cas_ok,
+        )
+        if !resolved { return }
+        let mut co_edge = mat_new(ctx.n)
+        let mut co_imm = mat_new(ctx.n)
+        enumerate_co_for_locs(
+            mut ctx,
+            0,
+            active.as_slice(),
+            rf_src.as_slice(),
+            write_val.as_slice(),
+            cas_ok.as_slice(),
+            mut co_edge,
+            mut co_imm,
+            0,
+        )
+        return
+    }
+
+    let ev = ctx.events.as_slice()[ev_idx]
+    if ev.op == 0 || ev.op == 2 || ev.op == 3 || ev.op == 4 {
+        // Choose a write source to the same location (init write or any program write/RMW).
+        let loc_idx = ev.loc_idx
+        let mut w = 0
+        while w < ctx.n {
+            let can_write = (w == loc_idx) || (w >= ctx.num_locs && ctx.events.as_slice()[w].loc_idx == loc_idx && (ctx.events.as_slice()[w].op == 1 || ctx.events.as_slice()[w].op == 2 || ctx.events.as_slice()[w].op == 3 || ctx.events.as_slice()[w].op == 4) && w != ev_idx)
+            if can_write {
+                rf_src.set(ev_idx, w)
+                cas_spurious_fail.set(ev_idx, false)
+                rf_dfs(mut ctx, ev_idx + 1, mut rf_src, mut cas_spurious_fail)
+                if ctx.hit_limit { return }
+                if (ev.op == 4 || ev.op == 2) && ev.is_weak_cas {
+                    cas_spurious_fail.set(ev_idx, true)
+                    rf_dfs(mut ctx, ev_idx + 1, mut rf_src, mut cas_spurious_fail)
+                    if ctx.hit_limit { return }
+                    cas_spurious_fail.set(ev_idx, false)
+                }
+            }
+            w += 1
+        }
+        rf_src.set(ev_idx, -1)
+    } else {
+        rf_dfs(mut ctx, ev_idx + 1, mut rf_src, mut cas_spurious_fail)
+    }
+}
+
+/// Evaluate all permitted outcomes of `prog` under the versioned memory model `model`
+/// within the given exploration `bounds`.
+pub fn evaluate_outcomes(move prog: LitmusProgram, model: ModelId, bounds: EvalBounds) -> EvalResult {
+    let mname = model_version_name(model)
+    match validate_litmus_program(move prog) {
+        ExtractResult.Unsupported(reason) => {
+            return EvalResult {
+                model_name: mname,
+                status: EvalStatus.Unsupported(reason),
+                outcomes: Vec[Outcome].new(),
+                executions_explored: 0,
+                valid_executions: 0,
+                observation_matched: false,
+                witness_key: "",
+                witness_trace: "",
+            }
+        }
+        ExtractResult.Valid(vprog) => {
+            if bounds.max_executions <= 0 || bounds.max_co_orders <= 0 {
+                return EvalResult {
+                    model_name: mname,
+                    status: EvalStatus.Inconclusive("non-positive exploration bounds"),
+                    outcomes: Vec[Outcome].new(),
+                    executions_explored: 0,
+                    valid_executions: 0,
+                    observation_matched: false,
+                    witness_key: "",
+                    witness_trace: "",
+                }
+            }
+            let locs = vprog.locations.as_slice()
+            let num_locs = locs.len()
+            let mut events = Vec[FlatEvent].new()
+
+            // Synthetic init writes occupy indices 0..num_locs-1.
+            let mut li = 0
+            while li < num_locs {
+                events.push(FlatEvent {
+                    ev_id: -1 - li,
+                    thread_idx: -1,
+                    po_idx: -1,
+                    op: 1,
+                    loc_idx: li,
+                    width: locs[li].width,
+                    ord: 0,
+                    fail_ord: 0,
+                    has_fail_ord: false,
+                    fence_kind: 0,
+                    expected: ValueExpr.None,
+                    value: ValueExpr.Const(mask_for_width(locs[li].init_value, locs[li].width)),
+                    has_reg: false,
+                    reg_id: -1,
+                    is_weak_cas: false,
+                    has_cond: false,
+                    cond_reg: -1,
+                    cond_val: 0,
+                    cond_negated: false,
+                    has_addr_dep: false,
+                    addr_dep_reg: -1,
+                    has_status_reg: false,
+                    status_reg_id: -1,
+                })
+                li += 1
+            }
+
+            // Program events.
+            let mut orig_id_to_flat = Vec[i64].new()
+            let mut flat_idx_list = Vec[i64].new()
+            let threads = vprog.threads.as_slice()
+            let mut ti = 0
+            while ti < threads.len() {
+                let evs = threads[ti].events.as_slice()
+                let mut ei = 0
+                while ei < evs.len() {
+                    let ev = evs[ei]
+                    let mut loc_idx: i64 = -1
+                    match ev.location {
+                        Option.Some(lid) => { loc_idx = find_loc_idx(locs, lid) }
+                        Option.None => {}
+                    }
+                    let mut fail_ord: i64 = 0
+                    let mut has_fo = false
+                    match ev.failure_ordering {
+                        Option.Some(fo) => { fail_ord = order_tag(fo); has_fo = true }
+                        Option.None => {}
+                    }
+                    let mut has_r = false
+                    let mut rid: i64 = -1
+                    match ev.result {
+                        Option.Some(r) => { has_r = true; rid = r }
+                        Option.None => {}
+                    }
+                    let mut has_c = false
+                    let mut cid: i64 = -1
+                    match ev.cond_reg {
+                        Option.Some(cr) => { has_c = true; cid = cr }
+                        Option.None => {}
+                    }
+                    let mut has_a = false
+                    let mut aid: i64 = -1
+                    match ev.addr_dep_reg {
+                        Option.Some(ar) => { has_a = true; aid = ar }
+                        Option.None => {}
+                    }
+                    let mut has_s = false
+                    let mut sid: i64 = -1
+                    match ev.status_reg {
+                        Option.Some(sr) => { has_s = true; sid = sr }
+                        Option.None => {}
+                    }
+                    orig_id_to_flat.push(ev.id)
+                    flat_idx_list.push(events.len())
+                    events.push(FlatEvent {
+                        ev_id: ev.id,
+                        thread_idx: ti,
+                        po_idx: ei,
+                        op: op_tag(ev.operation),
+                        loc_idx: loc_idx,
+                        width: ev.width,
+                        ord: order_tag(ev.ordering),
+                        fail_ord: fail_ord,
+                        has_fail_ord: has_fo,
+                        fence_kind: fence_tag(ev.fence_kind),
+                        expected: ev.expected,
+                        value: ev.value,
+                        has_reg: has_r,
+                        reg_id: rid,
+                        is_weak_cas: ev.is_weak_cas,
+                        has_cond: has_c,
+                        cond_reg: cid,
+                        cond_val: ev.cond_val,
+                        cond_negated: ev.cond_negated,
+                        has_addr_dep: has_a,
+                        addr_dep_reg: aid,
+                        has_status_reg: has_s,
+                        status_reg_id: sid,
+                    })
+                    ei += 1
+                }
+                ti += 1
+            }
+
+            let n = events.len()
+            let mut po = mat_new(n)
+            let mut po_loc = mat_new(n)
+            let mut dep_addr = mat_new(n)
+            let mut dep_data = mat_new(n)
+            let mut dep_ctrl = mat_new(n)
+
+            let ev_s = events.as_slice()
+            let mut a = num_locs
+            while a < n {
+                let ea = ev_s[a]
+                let mut b = num_locs
+                while b < n {
+                    let eb = ev_s[b]
+                    if ea.thread_idx == eb.thread_idx && ea.po_idx < eb.po_idx {
+                        po.set(a * n + b, true)
+                        if ea.loc_idx >= 0 && ea.loc_idx == eb.loc_idx {
+                            po_loc.set(a * n + b, true)
+                        }
+                        if ea.has_reg {
+                            // Implicit data dep from value/expected
+                            match value_expr_reg(eb.value) {
+                                Option.Some(r) => {
+                                    if r == ea.reg_id { dep_data.set(a * n + b, true) }
+                                }
+                                Option.None => {}
+                            }
+                            match value_expr_reg(eb.expected) {
+                                Option.Some(r) => {
+                                    if r == ea.reg_id { dep_data.set(a * n + b, true) }
+                                }
+                                Option.None => {}
+                            }
+                            // Implicit addr dep
+                            if eb.has_addr_dep && eb.addr_dep_reg == ea.reg_id {
+                                dep_addr.set(a * n + b, true)
+                            }
+                            // Implicit ctrl dep
+                            if eb.has_cond && eb.cond_reg == ea.reg_id {
+                                dep_ctrl.set(a * n + b, true)
+                            }
+                        }
+                    }
+                    b += 1
+                }
+                a += 1
+            }
+
+            // Explicit DepEdges
+            let deps = vprog.dependencies.as_slice()
+            let mut di = 0
+            while di < deps.len() {
+                let d = deps[di]
+                let mut fa: i64 = -1
+                let mut fb: i64 = -1
+                let mut k = 0
+                while k < orig_id_to_flat.len() {
+                    if orig_id_to_flat.as_slice()[k] == d.from_event { fa = flat_idx_list.as_slice()[k] }
+                    if orig_id_to_flat.as_slice()[k] == d.to_event { fb = flat_idx_list.as_slice()[k] }
+                    k += 1
+                }
+                if fa >= 0 && fb >= 0 {
+                    let dt = dep_tag(d.kind)
+                    if dt == 0 { dep_addr.set(fa * n + fb, true) }
+                    else if dt == 1 { dep_data.set(fa * n + fb, true) }
+                    else { dep_ctrl.set(fa * n + fb, true) }
+                }
+                di += 1
+            }
+
+            let mut ctx = EvalCtx {
+                model: model,
+                locs: move vprog.locations,
+                events: move events,
+                n: n,
+                num_locs: num_locs,
+                po: move po,
+                po_loc: move po_loc,
+                dep_addr: move dep_addr,
+                dep_data: move dep_data,
+                dep_ctrl: move dep_ctrl,
+                obs: move vprog.observations,
+                bounds: bounds,
+                executions_explored: 0,
+                valid_executions: 0,
+                hit_limit: false,
+                limit_reason: "",
+                outcomes: Vec[Outcome].new(),
+                observation_matched: false,
+                witness_key: "",
+                witness_trace: "",
+            }
+
+            let mut rf_src = Vec[i64].new()
+            let mut cas_sf = Vec[bool].new()
+            let mut idx = 0
+            while idx < n {
+                rf_src.push(-1)
+                cas_sf.push(false)
+                idx += 1
+            }
+
+            rf_dfs(mut ctx, num_locs, mut rf_src, mut cas_sf)
+
+            let status = if ctx.hit_limit {
+                EvalStatus.Inconclusive(ctx.limit_reason)
+            } else {
+                EvalStatus.Complete
+            }
+            return EvalResult {
+                model_name: mname,
+                status: status,
+                outcomes: move ctx.outcomes,
+                executions_explored: ctx.executions_explored,
+                valid_executions: ctx.valid_executions,
+                observation_matched: ctx.observation_matched,
+                witness_key: ctx.witness_key,
+                witness_trace: ctx.witness_trace,
+            }
+        }
+    }
+}
+
+pub fn result_has_outcome(res: EvalResult, key: String) -> bool {
+    let os = res.outcomes.as_slice()
+    let mut i = 0
+    while i < os.len() {
+        if os[i].key == key { return true }
+        i += 1
+    }
+    return false
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Herd7-compatible `.litmus` emitter
+// ---------------------------------------------------------------------------
+
+fn value_expr_text(expr: ValueExpr) -> String {
+    match expr {
+        ValueExpr.None => { return "0" }
+        ValueExpr.Const(c) => { return fmt_i64(c) }
+        ValueExpr.FromReg(r) => { return "r" + fmt_i64(r) }
+        ValueExpr.RegAddConst(r, c) => { return "r" + fmt_i64(r) + "+" + fmt_i64(c) }
+        ValueExpr.RegXorSelf(r) => { return "r" + fmt_i64(r) + "^r" + fmt_i64(r) }
+    }
+}
+
+fn find_loc_name(locs: []LocationDecl, loc_id: Option[i64]) -> String {
+    match loc_id {
+        Option.Some(lid) => {
+            let idx = find_loc_idx(locs, lid)
+            if idx >= 0 { return locs[idx].name }
+            return "?"
+        }
+        Option.None => { return "" }
+    }
+}
+
+fn emit_event_lisa(ev: AtomicEvent, locs: []LocationDecl) -> String {
+    let ln = find_loc_name(locs, ev.location)
+    let on = order_name(ev.ordering)
+    match ev.operation {
+        AtomicOp.Load => {
+            let mut r = "0"
+            match ev.result { Option.Some(rid) => { r = "r" + fmt_i64(rid) } Option.None => {} }
+            return "r[" + on + "] " + r + " " + ln
+        }
+        AtomicOp.Store => {
+            return "w[" + on + "] " + ln + " " + value_expr_text(ev.value)
+        }
+        AtomicOp.Exchange => {
+            let mut r = "0"
+            match ev.result { Option.Some(rid) => { r = "r" + fmt_i64(rid) } Option.None => {} }
+            return "rmw[" + on + "] " + r + " " + value_expr_text(ev.value) + " " + ln
+        }
+        AtomicOp.FetchAdd => {
+            let mut r = "0"
+            match ev.result { Option.Some(rid) => { r = "r" + fmt_i64(rid) } Option.None => {} }
+            return "fadd[" + on + "] " + r + " " + value_expr_text(ev.value) + " " + ln
+        }
+        AtomicOp.CompareExchange => {
+            let mut r = "0"
+            match ev.result { Option.Some(rid) => { r = "r" + fmt_i64(rid) } Option.None => {} }
+            let mut fo = "rlx"
+            match ev.failure_ordering { Option.Some(f) => { fo = order_name(f) } Option.None => {} }
+            return "cas[" + on + "," + fo + "] " + r + " " + value_expr_text(ev.expected) + " " + value_expr_text(ev.value) + " " + ln
+        }
+        AtomicOp.Fence => {
+            return "f[" + on + "]"
+        }
+    }
+}
+
+fn arm_reg_prefix(w: BitWidth) -> String {
+    match w {
+        BitWidth.B64 => { return "X" }
+        _ => { return "W" }
+    }
+}
+
+fn arm_width_suffix(w: BitWidth) -> String {
+    match w {
+        BitWidth.B8 => { return "B" }
+        BitWidth.B16 => { return "H" }
+        _ => { return "" }
+    }
+}
+
+fn arm_lookup_phys(reg_logical: []i64, reg_phys: []i64, logical_id: i64) -> i64 {
+    let mut i = 0
+    while i < reg_logical.len() {
+        if reg_logical[i] == logical_id { return reg_phys[i] }
+        i += 1
+    }
+    return -1
+}
+
+fn arm_alloc_addr_reg(loc_idx: i64) -> Result[i64, String] {
+    if loc_idx < 0 || loc_idx >= 27 {
+        return Err("AArch64 address register exhaustion for location index " + fmt_i64(loc_idx))
+    }
+    // Allocate top-down from 28, skipping scratch registers 16 and 17.
+    let mut r = 28 - loc_idx
+    if r <= 17 { r -= 2 }
+    if r < 0 {
+        return Err("AArch64 address register exhaustion")
+    }
+    return Ok(r)
+}
+
+fn arm_alloc_result_reg(
+    mut next_res: i64,
+    num_locs: i64,
+) -> Result[i64, String] {
+    while next_res == 16 || next_res == 17 { next_res += 1 }
+    // Verify no collision with any top-down allocated location address register.
+    let mut li = 0
+    while li < num_locs {
+        let ar = arm_alloc_addr_reg(li)?
+        if next_res == ar {
+            return Err("AArch64 physical register exhaustion: result collides with address register X" + fmt_i64(ar))
+        }
+        li += 1
+    }
+    if next_res > 28 {
+        return Err("AArch64 physical register exhaustion (max 27 allocatable GP registers)")
+    }
+    return Ok(next_res)
+}
+
+fn arm_value_to_reg(
+    expr: ValueExpr,
+    w: BitWidth,
+    scratch: String,
+    reg_logical: []i64,
+    reg_phys: []i64,
+    mut lines: Vec[String],
+) -> Result[String, String] {
+    let pfx = arm_reg_prefix(w)
+    match expr {
+        ValueExpr.None => {
+            lines.push("MOV " + scratch + ",#0")
+            return Ok(scratch)
+        }
+        ValueExpr.Const(c) => {
+            lines.push("MOV " + scratch + ",#" + fmt_i64(mask_for_width(c, w)))
+            return Ok(scratch)
+        }
+        ValueExpr.FromReg(r) => {
+            let pr = arm_lookup_phys(reg_logical, reg_phys, r)
+            if pr < 0 {
+                return Err("AArch64 emitter references unmapped logical register r" + fmt_i64(r))
+            }
+            return Ok(pfx + fmt_i64(pr))
+        }
+        ValueExpr.RegAddConst(r, c) => {
+            let pr = arm_lookup_phys(reg_logical, reg_phys, r)
+            if pr < 0 {
+                return Err("AArch64 emitter references unmapped logical register r" + fmt_i64(r))
+            }
+            lines.push("ADD " + scratch + "," + pfx + fmt_i64(pr) + ",#" + fmt_i64(c))
+            return Ok(scratch)
+        }
+        ValueExpr.RegXorSelf(r) => {
+            let pr = arm_lookup_phys(reg_logical, reg_phys, r)
+            if pr < 0 {
+                return Err("AArch64 emitter references unmapped logical register r" + fmt_i64(r))
+            }
+            lines.push("EOR " + scratch + "," + pfx + fmt_i64(pr) + "," + pfx + fmt_i64(pr))
+            return Ok(scratch)
+        }
+    }
+}
+
+fn emit_event_aarch64_lines(
+    ev: AtomicEvent,
+    locs: []LocationDecl,
+    reg_logical: []i64,
+    reg_phys: []i64,
+    mut lines: Vec[String],
+) -> Result[void, String] {
+    let mut loc_idx: i64 = 0
+    match ev.location {
+        Option.Some(lid) => {
+            let fi = find_loc_idx(locs, lid)
+            if fi >= 0 { loc_idx = fi }
+        }
+        Option.None => {}
+    }
+    let addr_num = arm_alloc_addr_reg(loc_idx)?
+    let addr = "X" + fmt_i64(addr_num)
+    let pfx = arm_reg_prefix(ev.width)
+    let suf = arm_width_suffix(ev.width)
+    let scratch = pfx + "16"
+
+    match ev.operation {
+        AtomicOp.Load => {
+            let mut r = pfx + "0"
+            match ev.result {
+                Option.Some(rid) => {
+                    let pr = arm_lookup_phys(reg_logical, reg_phys, rid)
+                    if pr < 0 { return Err("AArch64 load result unmapped: r" + fmt_i64(rid)) }
+                    r = pfx + fmt_i64(pr)
+                }
+                Option.None => {}
+            }
+            let op = (if is_acquire_order(ev.ordering) { "LDAR" } else { "LDR" }) + suf
+            // R4 #3: Materialize zero-producing address dependency via reserved scratch X16
+            // so the emitted AArch64 instruction preserves the exact Addr edge.
+            match ev.addr_dep_reg {
+                Option.Some(dep_rid) => {
+                    let dep_pr = arm_lookup_phys(reg_logical, reg_phys, dep_rid)
+                    if dep_pr < 0 { return Err("AArch64 load addr_dep_reg unmapped: r" + fmt_i64(dep_rid)) }
+                    let dp = fmt_i64(dep_pr)
+                    lines.push("EOR X16,X" + dp + ",X" + dp)
+                    lines.push("ADD X16," + addr + ",X16")
+                    lines.push(op + " " + r + ",[X16]")
+                }
+                Option.None => {
+                    lines.push(op + " " + r + ",[" + addr + "]")
+                }
+            }
+        }
+        AtomicOp.Store => {
+            let op = (if is_release_order(ev.ordering) { "STLR" } else { "STR" }) + suf
+            let vreg = arm_value_to_reg(ev.value, ev.width, scratch, reg_logical, reg_phys, mut lines)?
+            lines.push(op + " " + vreg + ",[" + addr + "]")
+        }
+        AtomicOp.Exchange => {
+            let mut r = pfx + "0"
+            match ev.result {
+                Option.Some(rid) => {
+                    let pr = arm_lookup_phys(reg_logical, reg_phys, rid)
+                    if pr < 0 { return Err("AArch64 exchange result unmapped: r" + fmt_i64(rid)) }
+                    r = pfx + fmt_i64(pr)
+                }
+                Option.None => {}
+            }
+            let vreg = arm_value_to_reg(ev.value, ev.width, scratch, reg_logical, reg_phys, mut lines)?
+            lines.push("SWPAL" + suf + " " + vreg + "," + r + ",[" + addr + "]")
+        }
+        AtomicOp.FetchAdd => {
+            let mut r = pfx + "0"
+            match ev.result {
+                Option.Some(rid) => {
+                    let pr = arm_lookup_phys(reg_logical, reg_phys, rid)
+                    if pr < 0 { return Err("AArch64 fetch_add result unmapped: r" + fmt_i64(rid)) }
+                    r = pfx + fmt_i64(pr)
+                }
+                Option.None => {}
+            }
+            let vreg = arm_value_to_reg(ev.value, ev.width, scratch, reg_logical, reg_phys, mut lines)?
+            lines.push("LDADDAL" + suf + " " + vreg + "," + r + ",[" + addr + "]")
+        }
+        AtomicOp.CompareExchange => {
+            let mut r = pfx + "0"
+            match ev.result {
+                Option.Some(rid) => {
+                    let pr = arm_lookup_phys(reg_logical, reg_phys, rid)
+                    if pr < 0 { return Err("AArch64 cas result unmapped: r" + fmt_i64(rid)) }
+                    r = pfx + fmt_i64(pr)
+                }
+                Option.None => {}
+            }
+            let ereg = arm_value_to_reg(ev.expected, ev.width, r, reg_logical, reg_phys, mut lines)?
+            if ereg != r {
+                lines.push("MOV " + r + "," + ereg)
+            }
+            let vreg = arm_value_to_reg(ev.value, ev.width, scratch, reg_logical, reg_phys, mut lines)?
+            lines.push("CASAL" + suf + " " + r + "," + vreg + ",[" + addr + "]")
+        }
+        AtomicOp.Fence => {
+            match ev.fence_kind {
+                FenceKind.Full => { lines.push("DMB ISH") }
+                FenceKind.LoadOnly => { lines.push("DMB ISHLD") }
+                FenceKind.StoreOnly => { lines.push("DMB ISHST") }
+                FenceKind.Isb => { lines.push("ISB") }
+            }
+        }
+    }
+    return Ok(void)
+}
+
+fn emit_event_x86(ev: AtomicEvent, locs: []LocationDecl) -> String {
+    let ln = find_loc_name(locs, ev.location)
+    match ev.operation {
+        AtomicOp.Load => {
+            let mut r = "EAX"
+            match ev.result { Option.Some(rid) => { r = "r" + fmt_i64(rid) } Option.None => {} }
+            return "MOV " + r + ",[" + ln + "]"
+        }
+        AtomicOp.Store => {
+            return "MOV [" + ln + "],$" + value_expr_text(ev.value)
+        }
+        AtomicOp.Exchange => {
+            let mut r = "EAX"
+            match ev.result { Option.Some(rid) => { r = "r" + fmt_i64(rid) } Option.None => {} }
+            return "XCHG [" + ln + "]," + r
+        }
+        AtomicOp.FetchAdd => {
+            return "LOCK XADD [" + ln + "],$" + value_expr_text(ev.value)
+        }
+        AtomicOp.CompareExchange => {
+            return "LOCK CMPXCHG [" + ln + "],$" + value_expr_text(ev.value)
+        }
+        AtomicOp.Fence => {
+            return "MFENCE"
+        }
+    }
+}
+
+/// Checked canonical Herd7-compatible `.litmus` emitter.
+/// Allocates disjoint physical registers per thread for AArch64 (addresses top-down
+/// from X28, scratch X16/X17, results bottom-up from W0/X0) and fails closed on
+/// register exhaustion.
+pub fn emit_litmus_checked(prog: LitmusProgram, model: ModelId) -> Result[String, String] {
+    let mut b = Buf.new()
+    defer b.drop()
+    match model {
+        ModelId.KovaSourceC11_v1 => { b.append("LISA ") }
+        ModelId.ARM64_v8_v1 => { b.append("AArch64 ") }
+        ModelId.X86_TSO_v1 => { b.append("X86_64 ") }
+    }
+    b.append(prog.name)
+    b.append("\n{\n")
+    let locs = prog.locations.as_slice()
+    let threads = prog.threads.as_slice()
+    let mut li = 0
+    while li < locs.len() {
+        b.append("  ")
+        b.append(locs[li].name)
+        b.append(" = ")
+        b.append(fmt_i64(locs[li].init_value))
+        b.append(";\n")
+        li += 1
+    }
+
+    // Pre-allocate disjoint physical registers per thread for AArch64.
+    let mut all_log_ids = Vec[i64].new()
+    let mut all_phys_ids = Vec[i64].new()
+    let mut all_owner_tids = Vec[i64].new()
+    match model {
+        ModelId.ARM64_v8_v1 => {
+            if locs.len() > 27 {
+                return Err("AArch64 address register exhaustion (max 27 locations)")
+            }
+            let mut ti_init = 0
+            while ti_init < threads.len() {
+                li = 0
+                while li < locs.len() {
+                    let ar = arm_alloc_addr_reg(li)?
+                    b.append("  ")
+                    b.append(fmt_i64(ti_init))
+                    b.append(":X")
+                    b.append(fmt_i64(ar))
+                    b.append(" = ")
+                    b.append(locs[li].name)
+                    b.append(";\n")
+                    li += 1
+                }
+                let mut next_res: i64 = 0
+                let evs_i = threads[ti_init].events.as_slice()
+                let mut ei_i = 0
+                while ei_i < evs_i.len() {
+                    match evs_i[ei_i].result {
+                        Option.Some(rid) => {
+                            let pr = arm_alloc_result_reg(next_res, locs.len())?
+                            all_log_ids.push(rid)
+                            all_phys_ids.push(pr)
+                            all_owner_tids.push(ti_init)
+                            next_res = pr + 1
+                        }
+                        Option.None => {}
+                    }
+                    ei_i += 1
+                }
+                ti_init += 1
+            }
+        }
+        _ => {}
+    }
+    b.append("}\n")
+
+    let mut cols = Vec[Vec[String]].new()
+    let mut max_rows: i64 = 0
+    let mut ti = 0
+    while ti < threads.len() {
+        if ti > 0 { b.append(" | ") }
+        b.append(threads[ti].name)
+        let mut lines = Vec[String].new()
+        let evs = threads[ti].events.as_slice()
+        let mut ei = 0
+        while ei < evs.len() {
+            match model {
+                ModelId.KovaSourceC11_v1 => { lines.push(emit_event_lisa(evs[ei], locs)) }
+                ModelId.ARM64_v8_v1 => {
+                    emit_event_aarch64_lines(evs[ei], locs, all_log_ids.as_slice(), all_phys_ids.as_slice(), mut lines)?
+                }
+                ModelId.X86_TSO_v1 => { lines.push(emit_event_x86(evs[ei], locs)) }
+            }
+            ei += 1
+        }
+        if lines.len() > max_rows { max_rows = lines.len() }
+        cols.push(move lines)
+        ti += 1
+    }
+    b.append(" ;\n")
+
+    let cols_s = cols.as_slice()
+    let mut row = 0
+    while row < max_rows {
+        ti = 0
+        while ti < cols_s.len() {
+            if ti > 0 { b.append(" | ") }
+            let col = cols_s[ti].as_slice()
+            if row < col.len() {
+                b.append(col[row])
+            }
+            ti += 1
+        }
+        b.append(" ;\n")
+        row += 1
+    }
+
+    if prog.observations.is_exists {
+        b.append("exists (")
+    } else {
+        b.append("forall (")
+    }
+    let checks = prog.observations.checks.as_slice()
+    let mut ci = 0
+    while ci < checks.len() {
+        if ci > 0 { b.append(" /\\ ") }
+        match model {
+            ModelId.ARM64_v8_v1 => {
+                let mut found_idx: i64 = -1
+                let mut k = 0
+                while k < all_log_ids.len() {
+                    if all_log_ids.as_slice()[k] == checks[ci].reg_id {
+                        found_idx = k
+                        break
+                    }
+                    k += 1
+                }
+                if found_idx < 0 {
+                    return Err("AArch64 observation references unmapped logical register r" + fmt_i64(checks[ci].reg_id))
+                }
+                b.append(fmt_i64(all_owner_tids.as_slice()[found_idx]))
+                b.append(":X")
+                b.append(fmt_i64(all_phys_ids.as_slice()[found_idx]))
+                b.append("=")
+                b.append(fmt_i64(checks[ci].expected_value))
+            }
+            _ => {
+                b.append("r")
+                b.append(fmt_i64(checks[ci].reg_id))
+                b.append("=")
+                b.append(fmt_i64(checks[ci].expected_value))
+            }
+        }
+        ci += 1
+    }
+    b.append(")\n")
+    return Ok(b.finish())
+}
+
+/// Emit deterministic canonical Herd7-compatible `.litmus` text.
+pub fn emit_litmus(prog: LitmusProgram, model: ModelId) -> String {
+    match emit_litmus_checked(prog, model) {
+        Result.Ok(s) => { return s }
+        Result.Err(msg) => { return "// ERROR: " + msg + "\n" }
+    }
+}
