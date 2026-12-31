@@ -534,6 +534,98 @@ impl OtelSink {
     }
 }
 
+fn begin_signal(mut b: JsonBuilder, s: OtelSinkState, path: String) {
+    let spans = path == "/v1/traces"
+    let logs = path == "/v1/logs"
+    b.begin_field_array(if spans { "resourceSpans" } else if logs { "resourceLogs" } else { "resourceMetrics" })
+    b.begin_object()
+    otel_write_resource(mut b,s.service_name,s.service_version,s.deployment_env)
+    b.begin_field_array(if spans { "scopeSpans" } else if logs { "scopeLogs" } else { "scopeMetrics" })
+    b.begin_object()
+    b.begin_field_object("scope")
+    b.field_str("name","kova.std.obs.otel_sink")
+    b.field_str("version","0.6.2")
+    b.end_object()
+    b.begin_field_array(if spans { "spans" } else if logs { "logRecords" } else { "metrics" })
+}
+
+fn end_signal(mut b: JsonBuilder) {
+    b.end_array()
+    b.end_object()
+    b.end_array()
+    b.end_object()
+    b.end_array()
+}
+
+fn submit_signal(mut s: OtelSinkState, mut b: JsonBuilder, path: String, n: u64) -> u64 {
+    end_signal(mut b)
+    b.end_object()
+    if s.transport.enqueue(path,b.finish(),n,transport_ms()) { return n }
+    return 0
+}
+
+// Encode each item once, including escaping and cardinality folding. Production
+// batches pay for the exact empty envelope plus the encoded items and commas.
+// Offline capture keeps all signals in one document.
+fn write_signal(mut s: OtelSinkState, mut b: JsonBuilder, path: String, batch: ObsBatchView) -> u64 {
+    let capture = s.transport.capturing()
+    let (max_records,max_bytes) = s.transport.batch_limits()
+    let mut envelope: i64 = 0
+    if !capture {
+        b.reset()
+        b.begin_object()
+        begin_signal(mut b,s,path)
+        end_signal(mut b)
+        b.end_object()
+        envelope = byte_len(b.finish())
+        b.reset()
+        b.begin_object()
+    }
+    begin_signal(mut b,s,path)
+    let mut used = envelope
+    let mut n: u64 = 0
+    let mut accepted: u64 = 0
+    let mut item = JsonBuilder.new()
+    defer item.close()
+    let metrics = path == "/v1/metrics"
+    let length = if metrics { batch.map_snapshots.len() } else { batch.records.len() }
+    for i in 0..length {
+        item.reset()
+        if metrics {
+            let snap = batch.map_snapshots[i]
+            if !valid_time(s,snap.captured_ns) { continue }
+            otel_write_metric(mut item,mut s,snap)
+        } else {
+            let rec = batch.records[i]
+            if path == "/v1/logs" {
+                if !rec.is_log_record() || !valid_time(s,rec.mono_ns) { continue }
+                let (safe,_) = sanitize_event_record(rec,RedactionPolicy.default())
+                otel_write_log(mut item,mut s,safe)
+            } else {
+                if !is_exportable_otel_span(rec) || !valid_span_time(s,rec) { continue }
+                let (safe,_) = sanitize_event_record(rec,RedactionPolicy.default())
+                otel_write_span(mut item,mut s,safe)
+            }
+        }
+        let encoded = item.finish()
+        let size = byte_len(encoded)
+        if !capture && n > 0 && (n >= max_records || used+1+size > max_bytes) {
+            accepted += submit_signal(mut s,mut b,path,n)
+            b.reset()
+            b.begin_object()
+            begin_signal(mut b,s,path)
+            used = envelope
+            n = 0
+        }
+        if n > 0 { used += 1 }
+        used += size
+        b.elem_raw(encoded)
+        n += 1
+    }
+    if capture { end_signal(mut b); return n }
+    return accepted + submit_signal(mut s,mut b,path,n)
+}
+
 impl ObsExporter for OtelSink {
     @no_suspend
     fn name(self) -> String {
@@ -542,7 +634,6 @@ impl ObsExporter for OtelSink {
 
     @no_suspend
     fn export_batch(mut self, batch: ObsBatchView) -> Result[void, ObsExportErr] {
-        let default_redaction = RedactionPolicy.default()
         let res = self.state.with_lock_panic_safe(|mut s| -> Result[void, ObsExportErr] {
             if !s.enabled {
                 s.disabled_skipped_batches = s.disabled_skipped_batches.wrapping_add(1)
@@ -586,121 +677,23 @@ impl ObsExporter for OtelSink {
             s.skipped_fine_grained = s.skipped_fine_grained.wrapping_add(skipped)
             s.truncated_attr_records = s.truncated_attr_records.wrapping_add(trunc_recs)
 
-            if span_count == 0 && log_count == 0 && metric_count == 0 {
-                if s.transport.capturing() { let _ = s.transport.enqueue("","{}",0,0) }
-                return Ok(void)
-            }
-
             let capture = s.transport.capturing()
             let mut b = JsonBuilder.new()
+            defer b.close()
             if capture { b.begin_object() }
-
-            if span_count > 0 {
-                if !capture { b.begin_object() }
-                b.begin_field_array("resourceSpans")
-                b.begin_object()
-                otel_write_resource(mut b, s.service_name, s.service_version, s.deployment_env)
-                b.begin_field_array("scopeSpans")
-                b.begin_object()
-                b.begin_field_object("scope")
-                b.field_str("name", "kova.std.obs.otel_sink")
-                b.field_str("version", "0.6.2")
-                b.end_object()
-                b.begin_field_array("spans")
-                i = 0
-                while i < batch.records.len() {
-                    let (rec, _audit) = sanitize_event_record(batch.records[i], default_redaction)
-                    if is_exportable_otel_span(rec) && valid_span_time(s,rec) {
-                        otel_write_span(mut b, mut s, rec)
-                    }
-                    i += 1
-                }
-                b.end_array()
-                b.end_object()
-                b.end_array()
-                b.end_object()
-                b.end_array()
-                if !capture {
-                    b.end_object()
-                    let _ = s.transport.enqueue("/v1/traces",b.finish() + "",span_count,transport_ms())
-                    b.close()
-                    b = JsonBuilder.new()
-                }
-            }
-
-            if log_count > 0 {
-                if !capture { b.begin_object() }
-                b.begin_field_array("resourceLogs")
-                b.begin_object()
-                otel_write_resource(mut b, s.service_name, s.service_version, s.deployment_env)
-                b.begin_field_array("scopeLogs")
-                b.begin_object()
-                b.begin_field_object("scope")
-                b.field_str("name", "kova.std.obs.otel_sink")
-                b.field_str("version", "0.6.2")
-                b.end_object()
-                b.begin_field_array("logRecords")
-                i = 0
-                while i < batch.records.len() {
-                    let (rec, _audit) = sanitize_event_record(batch.records[i], default_redaction)
-                    if rec.is_log_record() && valid_time(s,rec.mono_ns) {
-                        otel_write_log(mut b, mut s, rec)
-                    }
-                    i += 1
-                }
-                b.end_array()
-                b.end_object()
-                b.end_array()
-                b.end_object()
-                b.end_array()
-                if !capture {
-                    b.end_object()
-                    let _ = s.transport.enqueue("/v1/logs",b.finish() + "",log_count,transport_ms())
-                    b.close()
-                    b = JsonBuilder.new()
-                }
-            }
-
-            if metric_count > 0 {
-                if !capture { b.begin_object() }
-                b.begin_field_array("resourceMetrics")
-                b.begin_object()
-                otel_write_resource(mut b, s.service_name, s.service_version, s.deployment_env)
-                b.begin_field_array("scopeMetrics")
-                b.begin_object()
-                b.begin_field_object("scope")
-                b.field_str("name", "kova.std.obs.otel_sink")
-                b.field_str("version", "0.6.2")
-                b.end_object()
-                b.begin_field_array("metrics")
-                i = 0
-                while i < batch.map_snapshots.len() {
-                    if valid_time(s,batch.map_snapshots[i].captured_ns) {
-                        otel_write_metric(mut b, mut s, batch.map_snapshots[i])
-                    }
-                    i += 1
-                }
-                b.end_array()
-                b.end_object()
-                b.end_array()
-                b.end_object()
-                b.end_array()
-                if !capture {
-                    b.end_object()
-                    let _ = s.transport.enqueue("/v1/metrics",b.finish() + "",metric_count,transport_ms())
-                    b.close()
-                    b = JsonBuilder.new()
-                }
-            }
-
+            let spans = if span_count > 0 { write_signal(mut s,mut b,"/v1/traces",batch) } else { 0 }
+            let logs = if log_count > 0 { write_signal(mut s,mut b,"/v1/logs",batch) } else { 0 }
+            let metrics = if metric_count > 0 { write_signal(mut s,mut b,"/v1/metrics",batch) } else { 0 }
             if capture {
                 b.end_object()
-                let _ = s.transport.enqueue("",b.finish() + "",span_count+log_count+metric_count,0)
+                if !s.transport.enqueue("",b.finish(),spans+logs+metrics,0) { return Err(ObsExportErr.ChannelFull) }
             }
-            b.close()
-            s.exported_spans = s.exported_spans.wrapping_add(span_count)
-            s.exported_logs = s.exported_logs.wrapping_add(log_count)
-            s.exported_metrics = s.exported_metrics.wrapping_add(metric_count)
+            s.exported_spans += spans
+            s.exported_logs += logs
+            s.exported_metrics += metrics
+            if spans != span_count || logs != log_count || metrics != metric_count {
+                return Err(ObsExportErr.ChannelFull)
+            }
             return Ok(void)
         })
         return match res {
@@ -753,8 +746,9 @@ impl ObsExporter for OtelSink {
             b.end_object()
             b.end_array()
             b.end_object()
-            let _ = s.transport.enqueue("/v1/logs",b.finish() + "",1,transport_ms())
+            let accepted = s.transport.enqueue("/v1/logs",b.finish(),1,transport_ms())
             b.close()
+            if !accepted { return Err(ObsExportErr.ChannelFull) }
             s.exported_slices = s.exported_slices.wrapping_add(1)
             return Ok(void)
         })

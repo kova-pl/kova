@@ -86,7 +86,8 @@ fn calibrated_metrics_and_batch_separation() {
     assert(sink.clock_conversion_loss() == 1 && sink.exported_spans() == 1)
     assert(contains(sink.last_payload(),"\"1021\"") && contains(sink.last_payload(),"\"1022\""))
     assert(contains(sink.last_payload(),"\"1023\"") && !contains(sink.last_payload(),"bad"))
-    assert(sink.export_batch(batch).is_ok() && sink.payload_count() == 1)
+    assert(sink.export_batch(batch).is_err() && sink.payload_count() == 1)
+    assert(sink.exported_spans() == 1 && sink.exported_metrics() == 3)
     assert(prod.payload_count() == 0 && prod.transport_stats().queued_bytes > 0)
     prod.cancel_transport()
     assert(prod.transport_stats().failed_records == 5)
@@ -210,4 +211,50 @@ fn enqueue_log(mut sink: OtelSink) {
     let batch = ObsBatchView { batch_seq: 1, records: events[..], map_snapshots: maps[..],
         dropped_events: 0, flushed_ns: 150 }
     assert(sink.export_batch(batch).is_ok())
+}
+
+@test
+fn split_limits_and_partial_admission() {
+    let task = TaskId.root()
+    let log = ObsEventRecord.log_record(1,ObsSeverity.Info,task,1,2,3,"site","hello",111)
+    let events = [ObsEventRecord.span_exit(2,task,1,2,3,0,"ok",10,130).with_coarse_span(),log,log]
+    let maps = [ObsMapSnapshot.gauge(1,"load",5,121)]
+    let batch = ObsBatchView { batch_seq: 1, records: events[..], map_snapshots: maps[..],
+        dropped_events: 0, flushed_ns: 150 }
+    let mut cfg = OtlpTransportConfig.defaults("http://127.0.0.1:1")
+    cfg.batch_records = 1
+    cfg.queue_batches = 2
+    let mut limited = OtelSink.production("loop",cfg)
+    defer limited.drop()
+    limited.set_replay_clock(100,1000,1,1,100)
+    assert(limited.export_batch(batch).is_err())
+    assert(limited.exported_spans() == 1 && limited.exported_logs() == 1 && limited.exported_metrics() == 0)
+    assert(limited.transport_stats().refused_records == 2)
+    assert(limited.export_batch(batch).is_err())
+    assert(limited.transport_stats().refused_records == 6 && limited.exported_logs() == 1)
+    cfg.queue_batches = 4
+    let mut split = OtelSink.production("loop",cfg)
+    defer split.drop()
+    split.set_replay_clock(100,1000,1,1,100)
+    assert(split.export_batch(batch).is_ok())
+    assert(split.exported_logs() == 2 && split.exported_metrics() == 1 && split.exported_spans() == 1)
+    cfg.batch_records = 10
+    let mut one = OtelSink.production("loop",cfg)
+    defer one.drop()
+    one.set_replay_clock(100,1000,1,1,100)
+    enqueue_log(mut one)
+    cfg.batch_bytes = builtin.truncate[u32](one.transport_stats().queued_bytes)
+    let mut bytes = OtelSink.production("loop",cfg)
+    defer bytes.drop()
+    bytes.set_replay_clock(100,1000,1,1,100)
+    let logs = ObsBatchView { batch_seq: 2, records: events[1..], map_snapshots: maps[0..0],
+        dropped_events: 0, flushed_ns: 150 }
+    assert(bytes.export_batch(logs).is_ok() && bytes.exported_logs() == 2)
+    assert(bytes.transport_stats().queued_bytes == 2*one.transport_stats().queued_bytes)
+    cfg.batch_bytes -= 1
+    let mut tiny = OtelSink.production("loop",cfg)
+    defer tiny.drop()
+    tiny.set_replay_clock(100,1000,1,1,100)
+    assert(tiny.export_batch(logs).is_err() && tiny.exported_logs() == 0)
+    assert(tiny.transport_stats().refused_records == 2)
 }
