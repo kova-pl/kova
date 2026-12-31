@@ -1,6 +1,7 @@
 #include "kova/runtime/rt_wasm.h"
 #include "rt_resource_internal.h"
 #include "rt_stackless_internal.h"
+#include "rt_sched_mail.h"
 #undef NDEBUG
 #include <assert.h>
 extern void kova_reclaim_drain(void);
@@ -370,22 +371,26 @@ static void test_admission(void) {
   assert(kova_rg_limit(g, KOVA_RES_LIVE_TASK, 1));
   assert(!kova_task_prepare(g, bytes, &block));
   assert(!kova_task_admit(ctx, &block) && !block);
+  assert(kova_sched_sidecar(view));
   kova_resource_group_snapshot_t s;
   assert(kova_rg_snapshot(h.id, h.generation, &s));
   uint64_t total = s.physical_committed;
   assert(total > bytes && !s.retained_cache); // Also includes the sidecar page.
   assert(kova_rg_limit(g, KOVA_RES_COUNT, total));
   assert(kova_task_block_cache(ctx, &block));
+  assert(!(view->sched_flags & KOVA_SCHED_SIDECAR));
   assert(kova_rg_snapshot(h.id, h.generation, &s) && s.retained_cache == bytes &&
          s.physical_committed == total);
   assert(kova_task_prepare(g, bytes + 1, &block) == 1);
   assert(!kova_task_prepare(g, bytes, &block));
   assert(!kova_task_admit(ctx, &block) && !block);
+  assert(kova_sched_sidecar(view));
   assert(kova_rg_snapshot(h.id, h.generation, &s) && !s.retained_cache &&
          s.physical_committed == total);
   assert(kova_rg_limit(g, KOVA_RES_COUNT, UINT64_MAX));
   test_native_frames(ctx, g);
   assert(kova_task_block_cache(ctx, &block));
+  assert(!(view->sched_flags & KOVA_SCHED_SIDECAR));
   view->sched = 0;
   kova_sl_task_free((struct sl_task_view *)view);
   kova_task_block_evict(&block);

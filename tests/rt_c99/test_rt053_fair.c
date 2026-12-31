@@ -286,7 +286,54 @@ static void deadline_rate(void) {
     teardown(&f);
 }
 
+extern bool kova_rg_bind_current(uint64_t, uint64_t);
+
+typedef struct {
+    keel_sl_resume_fn_t resume;
+    keel_sl_destroy_fn_t destroy;
+    kova_resource_group_handle_t group;
+    unsigned polls;
+} sleeper_t;
+
+static void sleeper_destroy(void* arg) { (void)arg; }
+
+static void sleeper_resume(void* arg) {
+    sleeper_t* s = arg;
+    keel_sl_task_layout_t* task = keel_sl_current_ctx()->sched_task_view;
+    if (!s->polls++) {
+        kova_resource_group_config_t config = {.weight = 1024, .max_parallelism = 1,
+            .cpu_rate_ns = UINT64_MAX, .deadline_rate_ns = UINT64_MAX};
+        CHECK(!kova_rg_create((void*)task->sched, 0, 0, &config, &s->group));
+        CHECK(kova_rg_bind_current(s->group.id, s->group.generation));
+        CHECK(keel_sl_sleep_try(1000000) == KEEL_SL_PENDING);
+        CHECK(keel_sl_sleep_arm(1000000) == KEEL_IO_OK);
+        return;
+    }
+    ws_worker_t* w = kova_sched_active_worker();
+    kova_task_sched_sidecar_t* hot = kova_sched_sidecar(task);
+    CHECK(w && atomic_load(kova_fair_cell(w)));
+    CHECK(hot && hot->group->id == s->group.id && hot->last_worker == w->index);
+    CHECK(!hot->ready_since_ns && !(hot->flags & KOVA_QUEUE_OWNER_MASK));
+    CHECK(keel_sl_sleep_try(1000000) == KEEL_IO_OK);
+    s->resume = NULL;
+}
+
+static void* sleeper_entry(void* arg) { return arg; }
+
+static void bound_timer_wake(void) {
+    keel_sl_sched_t* sl = keel_sl_sched_create(1, 8);
+    sleeper_t s = {.resume = sleeper_resume, .destroy = sleeper_destroy};
+    CHECK(sl);
+    CHECK(keel_sl_sched_spawn(sl, sleeper_entry, &s) == KEEL_SPAWN_OK);
+    CHECK(keel_sl_sched_wait_idle(sl, keel_monotonic_now_ns()+5000000000ULL));
+    CHECK(s.polls == 2);
+    keel_sl_sched_destroy(sl);
+    CHECK(!kova_rg_close(s.group.id, s.group.generation));
+    kova_rg_release(s.group.id, s.group.generation);
+}
+
 int main(void) {
+    bound_timer_wake();
     CHECK(kova_lifo_budget(2, 1, 20000) == 1);
     CHECK(!kova_lifo_budget(3, 1, 2));
     CHECK(!kova_lifo_budget(0, 1, 20001));

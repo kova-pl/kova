@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include "rt_resource_internal.h"
+#include "rt_sched_mail.h"
 extern kova_resource_group_t *kova_rg_get(uint64_t, uint64_t);
 extern kova_resource_group_t *kova_rg_root(void *);
 extern bool kova_frame_delta(kova_resource_group_t *, size_t, bool, bool);
@@ -238,6 +239,7 @@ int32_t kova_task_admit(keel_task_ctx_t *ctx, void **token) {
     b->hot = kova_slot_bind(b->owner, b->word, 0);
     if (!b->hot)
         return SPAWN_OVERLOADED;
+    if (view) view->sched_flags |= KOVA_SCHED_SIDECAR;
     *token = NULL;
     if (b->cached)
         block_cached(b, false);
@@ -318,6 +320,7 @@ static void retire_binding(binding_t *b) {
         kova_frame_delta(b->owner, b->inline_bytes, false, true);
         b->inline_bytes = 0;
     }
+    if (b->view) b->view->sched_flags &= ~KOVA_SCHED_SIDECAR;
     if (!kova_slot_unbind(b->word, b->hot->slot_generation))
         keel_rt_fatal_trap("busy resource slot");
     kova_txn_end(b->task);
