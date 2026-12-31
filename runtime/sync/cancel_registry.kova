@@ -2,6 +2,7 @@
 // before calling it, and detach waits for any outstanding notification.
 package rt.sync.cancel_registry
 
+import rt.atomic.{kova_atomic_try_acquire_i32}
 import rt.sync.cancel_layout.{KovaCancelHeader, KovaCancelStorage}
 import rt.sync.legacy_wait_queue.{KovaLegacyWaitQueue, kova_wait_queue_empty, kova_wait_queue_wake_detached}
 import rt.sync.storage.{cancel_registry}
@@ -26,6 +27,17 @@ struct KovaCancelSubscriptionFlags { linked: bool, firing: bool }
 @repr(.c)
 struct KovaCancelSubscription { prefix: KovaCancelSubscriptionPrefix, flags: KovaCancelSubscriptionFlags }
 
+@repr(.c)
+struct KovaCancelHeapSub {
+    primary: KovaCancelSubscription,
+    task_link: KovaCancelLinks,
+    fired: u32,
+    has_secondary: bool,
+    notify: usize,
+    arg: usize,
+    secondary: KovaCancelSubscription,
+}
+
 type KovaCancelNotify = extern "C" fn(usize)
 
 extern "C" fn keel_os_cond_wait(cond: *mut void, gate: *mut void, deadline: u64) -> bool
@@ -33,6 +45,7 @@ extern "C" fn keel_os_cond_broadcast(cond: *mut void)
 extern "C" fn kova_sched_cleanup_reserve() -> *mut void
 extern "C" fn keel_task_exec_canceled(task: usize) -> bool
 extern "C" fn keel_task_interruptible_exec() -> usize
+extern "C" fn keel_task_stackless_cancel() -> usize
 extern "C" fn keel_exec_retain(task: usize)
 extern "C" fn keel_exec_release(task: usize)
 extern "C" fn calloc(count: usize, size: usize) -> usize
@@ -228,6 +241,16 @@ pub fn kova_cancel_is_canceled(state: usize) -> bool {
     }
 }
 
+fn heap_sub_fired_addr(sub: usize) -> usize {
+    return sub + (builtin.size_of[KovaCancelSubscription]() as usize)
+               + (builtin.size_of[KovaCancelLinks]() as usize)
+}
+
+fn heap_sub_secondary_addr(sub: usize) -> usize {
+    return sub + (builtin.size_of[KovaCancelHeapSub]() as usize)
+               - (builtin.size_of[KovaCancelSubscription]() as usize)
+}
+
 pub fn kova_cancel_subscribe(state: usize, notify: usize, arg: usize) -> usize {
     if state == 0 || notify == 0 { return 0 }
     unsafe {
@@ -235,14 +258,45 @@ pub fn kova_cancel_subscribe(state: usize, notify: usize, arg: usize) -> usize {
         // shield flag before taking the gate in attach.
         let shielded = *ptr.from_addr[*const bool](state + builtin.size_of[bool]() as usize)
         let task: usize = if shielded { 0 } else { keel_task_interruptible_exec() }
-        let extra: usize = if task == 0 { 0 } else { builtin.size_of[KovaCancelLinks]() as usize }
-        let sub = malloc(builtin.size_of[KovaCancelSubscription]() as usize + extra)
+        let sl_cancel: usize = if shielded { 0 } else { keel_task_stackless_cancel() }
+        let dual = sl_cancel != 0 && sl_cancel != state
+        let sub = malloc(builtin.size_of[KovaCancelHeapSub]() as usize)
         if sub == 0 { abort() }
+        let heap = ptr.from_addr[*mut KovaCancelHeapSub](sub)
+        (*heap).fired = 0
+        (*heap).has_secondary = dual
+        (*heap).notify = notify
+        (*heap).arg = arg
         if task != 0 { keel_exec_retain(task) }
-        if kova_cancel_attach(sub, state, task, notify, arg) { return sub }
-        if task != 0 { keel_exec_release(task) }
-        free(sub)
-        return 0
+        if !dual {
+            if kova_cancel_attach(sub, state, task, notify, arg) { return sub }
+            if task != 0 { keel_exec_release(task) }
+            free(sub)
+            return 0
+        }
+        let mut forward: KovaCancelNotify = |raw: usize| {
+            if kova_atomic_try_acquire_i32(heap_sub_fired_addr(raw), 0, 1, false) {
+                unsafe {
+                    let h = ptr.from_addr[*const KovaCancelHeapSub](raw)
+                    let notify_val = (*h).notify
+                    let cb = *ptr.from_addr[*const KovaCancelNotify](builtin.addr(builtin.stack_addr(notify_val)))
+                    cb((*h).arg)
+                }
+            }
+        }
+        let forward_addr = *ptr.from_addr[*const usize](builtin.addr(builtin.stack_addr(forward)))
+        if !kova_cancel_attach(sub, state, task, forward_addr, sub) {
+            if task != 0 { keel_exec_release(task) }
+            free(sub)
+            return 0
+        }
+        if !kova_cancel_attach(heap_sub_secondary_addr(sub), sl_cancel, 0, forward_addr, sub) {
+            kova_cancel_detach(sub)
+            if task != 0 { keel_exec_release(task) }
+            free(sub)
+            return 0
+        }
+        return sub
     }
 }
 
@@ -250,6 +304,10 @@ pub fn kova_cancel_unsubscribe(sub: usize) {
     if sub == 0 { return }
     kova_cancel_detach(sub)
     unsafe {
+        let heap = ptr.from_addr[*mut KovaCancelHeapSub](sub)
+        if (*heap).has_secondary {
+            kova_cancel_detach(heap_sub_secondary_addr(sub))
+        }
         let task = (*kova_cancel_payload(sub)).subject.task
         if task != 0 { keel_exec_release(task) }
         free(sub)

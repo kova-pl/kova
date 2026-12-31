@@ -2758,6 +2758,298 @@ static void test_stackless_scope_cancel_linked_park(void) {
     }
 }
 
+
+extern void keel_task_ctx_notify_canceled(keel_task_ctx_t* ctx);
+
+typedef struct {
+    keel_mpmc_chan_t* chan;
+    int64_t value;
+    keel_cancel_state_t* overall_cancel;
+    bool ordered;
+    bool pre_cancel;
+    TestSemaphore armed;
+    keel_task_ctx_t* observed_ctx;
+    size_t winner;
+    int32_t status;
+    bool suspended;
+} SlTaskCancelSelectArg;
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    SlTaskCancelSelectArg* arg;
+} SlTaskCancelSelectFrame;
+
+static int32_t sl_task_cancel_select_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    SlTaskCancelSelectFrame* f = (SlTaskCancelSelectFrame*)h;
+    if (h->state == 0) {
+        h->state = 1;
+        f->arg->observed_ctx = ctx;
+        if (f->arg->pre_cancel) {
+            keel_task_cancel_current();
+        }
+        keel_select_arm_t arms[4];
+        size_t count = 0;
+        if (f->arg->ordered) {
+            const int64_t origin = after(0);
+            arms[0] = (keel_select_arm_t){.kind = KEEL_SELECT_ABI_ORDERED, .as = {.deadline_ns = origin}};
+            arms[1] = SELECT_RECV(f->arg->chan, &f->arg->value);
+            arms[2] = SELECT_CANCEL(NULL);
+            count = 3;
+        } else {
+            arms[0] = SELECT_RECV(f->arg->chan, &f->arg->value);
+            count = 1;
+        }
+        keel_coro_frame_hdr_t* child = keel_sl_select_wait_init(
+            ctx, arms, count, f->arg->overall_cancel, 0, &f->arg->winner, &f->arg->status);
+        if (child) {
+            f->arg->suspended = true;
+            test_semaphore_post(&f->arg->armed);
+            return KEEL_POLL_TAILCALL;
+        }
+        test_semaphore_post(&f->arg->armed);
+    }
+    h->resume_fn = NULL;
+    h->state = 0xFFFFFFFFu;
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    return KEEL_POLL_READY;
+}
+
+static int32_t sl_task_cancel_select_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* sl_task_cancel_select_init(keel_task_ctx_t* ctx, void* raw_arg, void* out) {
+    (void)out;
+    uint32_t flags = 0;
+    SlTaskCancelSelectFrame* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
+    CHECK(0, f != NULL);
+    memset(f, 0, sizeof(*f));
+    f->arg = (SlTaskCancelSelectArg*)raw_arg;
+    keel_coro_frame_link(ctx, &f->hdr, sl_task_cancel_select_resume, sl_task_cancel_select_destroy,
+                         "sl_task_cancel_select", sizeof(*f), flags);
+    return &f->hdr;
+}
+
+static void sl_task_cancel_trigger_thread(void* raw) {
+    SlTaskCancelSelectArg* arg = (SlTaskCancelSelectArg*)raw;
+    CHECK(0, test_semaphore_wait(&arg->armed, (uint64_t)after(5 * second)));
+    sleep_ms(10);
+    CHECK(0, arg->observed_ctx != NULL);
+    keel_task_ctx_notify_canceled(arg->observed_ctx);
+}
+
+static void test_stackless_select_task_cancel_propagation(void) {
+    keel_sl_sched_t* sched = keel_sl_sched_create(2, 0);
+    CHECK(0, sched != NULL);
+
+    /* 1a. Pre-canceled unordered stackless select returns CANCELED immediately without suspending. */
+    {
+        SlTaskCancelSelectArg arg;
+        memset(&arg, 0, sizeof(arg));
+        test_semaphore_init(&arg.armed);
+        arg.chan = keel_mpmc_chan_create(1);
+        CHECK(0, arg.chan != NULL);
+        arg.value = -1;
+        arg.pre_cancel = true;
+        arg.winner = 999;
+        arg.status = -1;
+
+        CHECK(0, keel_sl_sched_spawn_frame(sched, sl_task_cancel_select_init, &arg, NULL) == 0);
+        CHECK(0, keel_sl_sched_wait_idle(sched, after(5 * second)) == 1);
+        CHECK(0, !arg.suspended && arg.status == KEEL_SYNC_WAIT_CANCELED &&
+              arg.winner == KEEL_SELECT_NO_ARM && arg.value == -1);
+        keel_mpmc_chan_destroy(arg.chan);
+        test_semaphore_destroy(&arg.armed);
+    }
+
+    /* 1b. Pre-canceled ordered stackless select with cancel arm returns CANCELED immediately. */
+    {
+        SlTaskCancelSelectArg arg;
+        memset(&arg, 0, sizeof(arg));
+        test_semaphore_init(&arg.armed);
+        arg.chan = keel_mpmc_chan_create(1);
+        CHECK(0, arg.chan != NULL);
+        arg.value = -1;
+        arg.ordered = true;
+        arg.pre_cancel = true;
+        arg.winner = 999;
+        arg.status = -1;
+
+        CHECK(0, keel_sl_sched_spawn_frame(sched, sl_task_cancel_select_init, &arg, NULL) == 0);
+        CHECK(0, keel_sl_sched_wait_idle(sched, after(5 * second)) == 1);
+        CHECK(0, !arg.suspended && arg.status == KEEL_SYNC_WAIT_CANCELED &&
+              arg.winner == 1 && arg.value == -1);
+        keel_mpmc_chan_destroy(arg.chan);
+        test_semaphore_destroy(&arg.armed);
+    }
+
+    /* 2a. Concurrent task cancel wakes parked stackless select with no explicit cancel token. */
+    {
+        SlTaskCancelSelectArg arg;
+        memset(&arg, 0, sizeof(arg));
+        test_semaphore_init(&arg.armed);
+        arg.chan = keel_mpmc_chan_create(1);
+        CHECK(0, arg.chan != NULL);
+        arg.value = -1;
+        arg.winner = 999;
+        arg.status = -1;
+
+        keel_os_thread_t canceller = start_thread(sl_task_cancel_trigger_thread, &arg);
+        CHECK(0, keel_sl_sched_spawn_frame(sched, sl_task_cancel_select_init, &arg, NULL) == 0);
+        CHECK(0, keel_sl_sched_wait_idle(sched, after(5 * second)) == 1);
+        keel_os_thread_join(canceller);
+
+        CHECK(0, arg.suspended && arg.status == KEEL_SYNC_WAIT_CANCELED &&
+              arg.winner == KEEL_SELECT_NO_ARM && arg.value == -1);
+        keel_mpmc_chan_destroy(arg.chan);
+        test_semaphore_destroy(&arg.armed);
+    }
+
+    /* 2b. Concurrent task cancel wakes parked stackless select even under an uncanceled overall token. */
+    {
+        SlTaskCancelSelectArg arg;
+        memset(&arg, 0, sizeof(arg));
+        test_semaphore_init(&arg.armed);
+        arg.chan = keel_mpmc_chan_create(1);
+        CHECK(0, arg.chan != NULL);
+        arg.value = -1;
+        CANCEL_TOKEN(parent_tok, 0);
+        arg.overall_cancel = &parent_tok;
+        arg.winner = 999;
+        arg.status = -1;
+
+        keel_os_thread_t canceller = start_thread(sl_task_cancel_trigger_thread, &arg);
+        CHECK(0, keel_sl_sched_spawn_frame(sched, sl_task_cancel_select_init, &arg, NULL) == 0);
+        CHECK(0, keel_sl_sched_wait_idle(sched, after(5 * second)) == 1);
+        keel_os_thread_join(canceller);
+
+        CHECK(0, arg.suspended && arg.status == KEEL_SYNC_WAIT_CANCELED &&
+              arg.winner == KEEL_SELECT_NO_ARM && arg.value == -1);
+        /* Trigger parent token after select unwind to verify clean unsubscription. */
+        keel_cancel_trigger(&parent_tok);
+        keel_mpmc_chan_destroy(arg.chan);
+        test_semaphore_destroy(&arg.armed);
+    }
+
+    keel_sl_sched_destroy(sched);
+}
+
+typedef struct {
+    int mode; /* 0: cancel_current then parent; 1: parent then cancel_current; 2: pre-canceled subscribe */
+    int64_t scope;
+    TEST_ATOMIC(int) hits;
+    bool io_canceled_before;
+    bool io_canceled_after_self;
+    bool parent_canceled_after_self;
+    bool io_canceled_after_parent;
+    bool sub_was_null;
+    TestSemaphore done;
+} SlIoCancelParentArg;
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    SlIoCancelParentArg* arg;
+} SlIoCancelParentFrame;
+
+static int32_t sl_io_cancel_parent_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    (void)ctx;
+    SlIoCancelParentFrame* f = (SlIoCancelParentFrame*)h;
+    SlIoCancelParentArg* arg = f->arg;
+    keel_cancel_state_t* parent_io = keel_task_io_cancel();
+    CHECK(0, parent_io != NULL);
+    arg->io_canceled_before = keel_cancel_is_canceled(parent_io);
+
+    if (arg->mode == 0) {
+        keel_cancel_subscription_t* sub = keel_cancel_subscribe(parent_io, count_cancel, &arg->hits);
+        CHECK(0, sub != NULL);
+        CHECK(0, test_load(&arg->hits) == 0);
+        keel_task_cancel_current();
+        arg->io_canceled_after_self = keel_cancel_is_canceled(keel_task_io_cancel());
+        arg->parent_canceled_after_self = keel_cancel_is_canceled(parent_io);
+        CHECK(0, test_load(&arg->hits) == 1);
+        keel_vthread_scope_cancel(arg->scope);
+        arg->io_canceled_after_parent = keel_cancel_is_canceled(keel_task_io_cancel());
+        CHECK(0, test_load(&arg->hits) == 1);
+        keel_cancel_unsubscribe(sub);
+    } else if (arg->mode == 1) {
+        keel_cancel_subscription_t* sub = keel_cancel_subscribe(parent_io, count_cancel, &arg->hits);
+        CHECK(0, sub != NULL);
+        CHECK(0, test_load(&arg->hits) == 0);
+        keel_vthread_scope_cancel(arg->scope);
+        arg->io_canceled_after_parent = keel_cancel_is_canceled(keel_task_io_cancel());
+        CHECK(0, test_load(&arg->hits) == 1);
+        keel_task_cancel_current();
+        arg->io_canceled_after_self = keel_cancel_is_canceled(keel_task_io_cancel());
+        CHECK(0, test_load(&arg->hits) == 1);
+        keel_cancel_unsubscribe(sub);
+    } else {
+        keel_task_cancel_current();
+        keel_cancel_subscription_t* sub = keel_cancel_subscribe(parent_io, count_cancel, &arg->hits);
+        arg->sub_was_null = (sub == NULL);
+        arg->io_canceled_after_self = keel_cancel_is_canceled(keel_task_io_cancel());
+        if (sub) keel_cancel_unsubscribe(sub);
+    }
+
+    test_semaphore_post(&arg->done);
+    h->resume_fn = NULL;
+    h->state = 0xFFFFFFFFu;
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    return KEEL_POLL_READY;
+}
+
+static int32_t sl_io_cancel_parent_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* sl_io_cancel_parent_init(keel_task_ctx_t* ctx, void* raw_arg, void* out) {
+    (void)out;
+    uint32_t flags = 0;
+    SlIoCancelParentFrame* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
+    CHECK(0, f != NULL);
+    memset(f, 0, sizeof(*f));
+    f->arg = (SlIoCancelParentArg*)raw_arg;
+    keel_coro_frame_link(ctx, &f->hdr, sl_io_cancel_parent_resume, sl_io_cancel_parent_destroy,
+                         "sl_io_cancel_parent", sizeof(*f), flags);
+    return &f->hdr;
+}
+
+static void test_stackless_io_cancel_under_parent_token(void) {
+    for (int mode = 0; mode < 3; ++mode) {
+        int64_t mgr = keel_vthread_isolated_create(2, 64);
+        CHECK(0, mgr != 0);
+        int64_t scope = keel_vthread_scope_create(mgr, 0);
+        CHECK(0, scope != 0);
+
+        SlIoCancelParentArg arg;
+        memset(&arg, 0, sizeof(arg));
+        arg.mode = mode;
+        arg.scope = scope;
+        test_init(&arg.hits, 0);
+        test_semaphore_init(&arg.done);
+
+        CHECK(0, keel_vscope_spawn_stackless(scope, sl_io_cancel_parent_init, &arg, NULL) == KEEL_SPAWN_OK);
+        CHECK(0, test_semaphore_wait(&arg.done, (uint64_t)after(5 * second)));
+        CHECK(0, keel_vthread_scope_join(scope) == (mode == 2 ? 0 : -1));
+
+        CHECK(0, !arg.io_canceled_before);
+        if (mode == 0) {
+            CHECK(0, arg.io_canceled_after_self && !arg.parent_canceled_after_self &&
+                  arg.io_canceled_after_parent && test_load(&arg.hits) == 1);
+        } else if (mode == 1) {
+            CHECK(0, arg.io_canceled_after_parent && arg.io_canceled_after_self &&
+                  test_load(&arg.hits) == 1);
+        } else {
+            CHECK(0, arg.sub_was_null && arg.io_canceled_after_self && test_load(&arg.hits) == 1);
+        }
+
+        keel_vthread_scope_destroy(scope);
+        CHECK(0, keel_vthread_destroy_checked(mgr) == 0);
+        test_semaphore_destroy(&arg.done);
+    }
+}
+
 int main(void) {
     const char* selected = getenv("KOVA_SYNC_TEST");
     if (selected && strcmp(selected, "select_budget") == 0) {
@@ -2766,6 +3058,11 @@ int main(void) {
     }
     if (selected && strcmp(selected, "select_cancel") == 0) {
         test_stackless_select_cancel_descriptor_lifetime();
+        return 0;
+    }
+    if (selected && strcmp(selected, "m5_bug4") == 0) {
+        test_stackless_select_task_cancel_propagation();
+        test_stackless_io_cancel_under_parent_token();
         return 0;
     }
     test_mutex_owners();
@@ -2795,5 +3092,7 @@ int main(void) {
     test_stackless_select_cancel_descriptor_lifetime();
     test_stackless_uninterruptible_drains();
     test_stackless_scope_cancel_linked_park();
+    test_stackless_select_task_cancel_propagation();
+    test_stackless_io_cancel_under_parent_token();
     return 0;
 }
