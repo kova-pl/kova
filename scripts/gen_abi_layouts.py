@@ -13,7 +13,8 @@ DEFAULT_SPEC = ROOT / "runtime/abi/abi_layout_spec.json"
 DEFAULT_C_OUT = ROOT / "runtime/abi/include/kova/runtime/abi_layout_asserts.h"
 DEFAULT_KOVA_OUT = ROOT / "runtime/abi/layout_consts.kova"
 
-KOVA_CONST_RE = re.compile(r"^(?:pub\s+)?const\s+([A-Z][A-Z0-9_]*)\s*:\s*usize\s*=\s*(\d+)\s*$")
+KOVA_CONST_DECL_RE = re.compile(r"^(?:pub\s+)?const\s+([A-Z][A-Z0-9_]*)\s*:\s*usize\s*=\s*(.+?)\s*$")
+DECIMAL_RE = re.compile(r"^\d+$")
 
 
 def compute_fingerprint(spec: dict) -> tuple[str, int]:
@@ -139,10 +140,14 @@ def render_c_header(spec: dict, digest: str, fp64: int) -> str:
             )
         fields = rec["fields"]
         for i, field in enumerate(fields):
-            sep = " \\" if i + 1 < len(fields) else ""
             lines.append(
                 f'    _Static_assert(offsetof(TYPE, {field["c_field"]}) == {field["offset"]}u, '
-                f'"{rname}.{field["c_field"]} offset mismatch");{sep}'
+                f'"{rname}.{field["c_field"]} offset mismatch"); \\'
+            )
+            sep = " \\" if i + 1 < len(fields) else ""
+            lines.append(
+                f'    _Static_assert(sizeof(((TYPE *)0)->{field["c_field"]}) == {field["size"]}u, '
+                f'"{rname}.{field["c_field"]} size mismatch");{sep}'
             )
         lines.append("")
 
@@ -197,20 +202,28 @@ def check_source_mirrors(spec: dict, root: Path) -> list[str]:
         if not path.is_file():
             errors.append(f"missing source mirror file: {rel_path}")
             continue
-        actual: dict[str, int] = {}
+        raw_decls: dict[str, str] = {}
         for line in path.read_text(encoding="utf-8").splitlines():
-            m = KOVA_CONST_RE.match(line.strip())
+            m = KOVA_CONST_DECL_RE.match(line.strip())
             if m:
-                actual[m.group(1)] = int(m.group(2))
+                raw_decls[m.group(1)] = m.group(2)
 
+        excluded = set(mirror.get("excluded_consts", []))
         required: dict[str, int] = {}
         for rname in mirror.get("records", []):
             rec = rec_map[rname]
-            if rec.get("size_const") and rec["size_const"] in actual:
-                required[rec["size_const"]] = rec.get("logical_size", rec["size"])
+            size_const = rec.get("size_const")
+            if size_const and size_const not in excluded:
+                required[size_const] = rec.get("logical_size", rec["size"])
             for field in rec["fields"]:
-                if field["const"] in actual:
-                    required[field["const"]] = field["offset"]
+                cname = field["const"]
+                if cname not in excluded:
+                    required[cname] = field["offset"]
+        for cname in mirror.get("required_consts", []):
+            if cname not in expected_all:
+                errors.append(f"{rel_path}: unknown required_const {cname} in spec")
+                continue
+            required[cname] = expected_all[cname]
         for cname in mirror.get("extra_consts", []):
             if cname not in expected_all:
                 errors.append(f"{rel_path}: unknown extra_const {cname} in spec")
@@ -218,11 +231,19 @@ def check_source_mirrors(spec: dict, root: Path) -> list[str]:
             required[cname] = expected_all[cname]
 
         for cname, exp_val in sorted(required.items()):
-            if cname not in actual:
+            if cname not in raw_decls:
                 errors.append(f"{rel_path}: missing required constant {cname} (expected {exp_val})")
-            elif actual[cname] != exp_val:
+                continue
+            expr = raw_decls[cname]
+            if not DECIMAL_RE.match(expr):
                 errors.append(
-                    f"{rel_path}: drift on {cname}: source={actual[cname]}, spec={exp_val}"
+                    f"{rel_path}: non-decimal/unrecognized expression for {cname}: {expr!r} (expected {exp_val})"
+                )
+                continue
+            actual_val = int(expr)
+            if actual_val != exp_val:
+                errors.append(
+                    f"{rel_path}: drift on {cname}: source={actual_val}, spec={exp_val}"
                 )
     return errors
 

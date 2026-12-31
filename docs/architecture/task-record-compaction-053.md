@@ -18,7 +18,7 @@ Every stackless task allocation is `TASK_ALLOCATION(KOVA_T_BYTES) == 256 + 768 =
 | Offset | Bytes | Field / Group | Hotness | Notes |
 |---:|---:|---|---|---|
 | `0..39` | 40 | `keel_timer_node_t` (`timer`) | Hot (timers) | Intrusive radix-heap node at `+0` so timer pop returns task address |
-| `40..87` | 48 | Cached platform pointers (`slab`, `envelope`, `causal`, `local_slot`, `wait_op`, `wait_node`) | Cold/Redundant | **All 6 pointers are derivable from `view->platform` (`+32`) at compile-time constant offsets** |
+| `40..87` | 48 | Cached platform pointers (`slab`, `envelope`, `causal`, `local_slot`, `wait_op`, `wait_node`) | Cold/Redundant | 5 pointers are derivable from `view->platform` (`+32`) at compile-time constant offsets; `causal` is a nullable, lazily populated cold-state pointer (`NULL` initially at `rt_stackless_pal.c:1680`, set to `&cold->causal` on cold alloc at `:373`, cleared before free at `:402–407`) |
 | `88..127` | 40 | Dispatch (`sched`, `entry`, `arg`, `handle`, `frame_head`) | Hot | `frame_head` duplicates `ctx.frame_head` (`+8`) |
 | `128..159` | 32 | Execution/wait (`carrier`, `deadline`, `status`, `wait_channel`) | Hot/Warm | `status` is `_Atomic int64_t` |
 | `160..207` | 48 | `keel_run_header_t` (`next_ready`, `prev_wait`, `next_wait`, `state`, flags, `obs_wait_gen`, `pin`) | Hot | Intrusive ready/wait links + atomic poll state |
@@ -73,7 +73,7 @@ Total savings required: **256 B** (4 cache lines).
 | Change | Saved Bytes | Mechanism / Invariant |
 |---|---:|---|
 | Move `wait_op` (104B) + `wait_node` (56B) into lazy `sl_waitop_frame_t` or pooled wait block | **160** | Allocated only when a task actually parks on `KEEL_SL_PARK_WAIT_OP` (simple yield/timer/reactor tasks pay 8B ptr or reuse `single_wait`). Net: `-152 B` (160B moved, 0B extra if reusing `single_wait` pointer!) |
-| Drop redundant cached pointers in `sl_task_view_t`: `slab`, `envelope`, `causal`, `local_slot`, `wait_op`, `wait_node` (keep `platform` only) | **48** | C/Kova access via `platform + offset` (constants generated from `abi_layout_spec.json`) |
+| Drop redundant cached pointers in `sl_task_view_t`: `slab`, `envelope`, `causal`, `local_slot`, `wait_op`, `wait_node` (keep `platform` only) | **48** | C/Kova derive the 5 embedded pointers via `platform + offset` (constants generated from `abi_layout_spec.json`), and read nullable `causal` via `keel_task_ctx_causal_peek(&platform->ctx)` (atomic `ctx->cold` load + `&cold->causal` offset when non-NULL; initialized `NULL` at `rt_stackless_pal.c:1680`, populated at `:373`, cleared at `:402–407`) |
 | Drop `ctx.frame_head` (duplicates `T_FRAME_HEAD`) & `ctx.ctx_frame_ptr` (always `&ctx->ctx_frame`) | **16** | Compute inline; preserves zero-copy LLDB unwinding via `active_frame->async_hdr` |
 | Move `reactor_timer*` (24B) + `saved_cancel`/`saved_envelope` (16B) + `sync_wait` (8B) into cold/stack | **48** | `saved_*` live on the carrier dispatch stack frame during `sl_run`; `reactor_timer*` live in `sl_tw_sleep_entry_t` or cold struct |
 | **Total gross savings** | **272** | Exceeds 256 B target with **16 B headroom** while keeping the full 192 B `inline_frame`! |

@@ -9,7 +9,11 @@
 #include "rt_sched_internal.h"
 #include "task_envelope.h"
 
-/* Concrete mirrors for private runtime structs defined in .c or .kova files. */
+/* Note: Private C structs defined inside runtime/native/rt_stackless_{pal,park}.c
+ * are also compile-checked directly from their verbatim source definitions by
+ * test_abi_layout_gen.py::test_private_c_structs_match_verbatim_runtime_defs.
+ * The typedefs below mirror Kova @repr(.c) records (TaskGroup, ReactorWait,
+ * Watch, Timer, CloseWait, Shard) and permit prefix for LP64 parity checks. */
 typedef struct {
     void* cpu_gate;
     uintptr_t cpu, sched;

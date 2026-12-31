@@ -11,10 +11,9 @@ import subprocess
 import sys
 
 # Symbols emitted exclusively by bootstrap/seed_sched_stubs.c (never by production Kova runtime).
+# Note: keel_atomic_i64_{load,store,fetch_add} are NOT listed here because
+# runtime/coro/c_abi_exports.kova legitimately exports them in production builds.
 FORBIDDEN_SEED_ONLY_SYMBOLS = frozenset({
-    "keel_atomic_i64_load",
-    "keel_atomic_i64_store",
-    "keel_atomic_i64_fetch_add",
     "keel_fn_keel_vthread_entry",
 })
 
@@ -48,9 +47,22 @@ def normalize_symbol(symbol: str) -> str:
     return s
 
 
+def _decode_gnu_strtab_name(strtab: bytes, offset: int) -> str:
+    """Resolve a GNU `ar` long member name from the `//` string table."""
+    if offset < 0 or offset >= len(strtab):
+        return ""
+    end = strtab.find(b"\n", offset)
+    raw = strtab[offset:] if end == -1 else strtab[offset:end]
+    raw = raw.rstrip(b"\r\0")
+    if raw.endswith(b"/"):
+        raw = raw[:-1]
+    return raw.decode("utf-8", errors="replace")
+
+
 def read_ar_members(path: Path) -> list[str]:
-    """Read member object names directly from a GNU/BSD static archive (.a)."""
-    members: list[str] = []
+    """Read member object names from GNU (`//` + `/<off>`) and BSD (`#1/<len>`) static archives."""
+    raw_entries: list[tuple[str, bytes]] = []
+    gnu_strtab = b""
     with path.open("rb") as f:
         if f.read(8) != b"!<arch>\n":
             return []
@@ -61,14 +73,34 @@ def read_ar_members(path: Path) -> list[str]:
             raw_name = hdr[:16].rstrip(b" ")
             size = int(hdr[48:58].strip())
             body_start = f.tell()
-            name = raw_name.decode("utf-8", errors="replace")
-            if raw_name.startswith(b"#1/"):
+            if raw_name == b"//":
+                gnu_strtab = f.read(size)
+            elif raw_name.startswith(b"#1/"):
                 ext_len = int(raw_name[3:])
                 name = f.read(ext_len).rstrip(b"\0").decode("utf-8", errors="replace")
-            if name not in ("/", "//", "/SYM64/") and not name.startswith("__.SYMDEF"):
-                members.append(name.rstrip("/"))
+                if name not in ("/", "//", "/SYM64/") and not name.startswith("__.SYMDEF"):
+                    raw_entries.append(("bsd", name.rstrip("/").encode("utf-8")))
+            else:
+                name = raw_name.decode("utf-8", errors="replace")
+                if name in ("/", "/SYM64/") or name.startswith("__.SYMDEF"):
+                    pass
+                elif re.fullmatch(r"/\d+", name):
+                    raw_entries.append(("gnu_ref", name[1:].encode("ascii")))
+                else:
+                    raw_entries.append(("plain", name.rstrip("/").encode("utf-8")))
             next_pos = body_start + size + (size % 2)
             f.seek(next_pos)
+
+    members: list[str] = []
+    for kind, payload in raw_entries:
+        if kind == "gnu_ref":
+            offset = int(payload.decode("ascii"))
+            resolved = _decode_gnu_strtab_name(gnu_strtab, offset)
+            if not resolved:
+                raise RuntimeError(f"invalid GNU ar long-name reference /{offset} in {path}")
+            members.append(resolved)
+        else:
+            members.append(payload.decode("utf-8", errors="replace"))
     return members
 
 
@@ -90,10 +122,15 @@ def detect_format(path: Path) -> str:
     return "unknown"
 
 
-def parse_macho_size_m(text: str) -> dict[str, int]:
-    """Parse `size -m` output into normalized section size buckets."""
-    buckets = {"text": 0, "rodata": 0, "data": 0, "bss": 0, "tdata": 0, "tbss": 0, "thread_vars": 0}
+def _empty_buckets() -> dict[str, int]:
+    return {"text": 0, "rodata": 0, "data": 0, "bss": 0, "tdata": 0, "tbss": 0, "thread_vars": 0}
+
+
+def parse_macho_size_m(text: str) -> tuple[dict[str, int], int]:
+    """Parse `size -m` output into (normalized section buckets, parsed section count)."""
+    buckets = _empty_buckets()
     cur_seg = ""
+    count = 0
     for line in text.splitlines():
         m_seg = re.match(r"^Segment\s+(\S+):", line)
         if m_seg:
@@ -102,6 +139,7 @@ def parse_macho_size_m(text: str) -> dict[str, int]:
         m_sec = re.match(r"^\s*Section\s+(\S+):\s+(\d+)", line)
         if not m_sec:
             continue
+        count += 1
         sec, sz = m_sec.group(1), int(m_sec.group(2))
         if sec == "__text" or sec == "__stubs":
             buckets["text"] += sz
@@ -118,19 +156,22 @@ def parse_macho_size_m(text: str) -> dict[str, int]:
         elif sec == "__thread_vars":
             buckets["thread_vars"] += sz
     buckets["static_tls_total"] = buckets["tdata"] + buckets["tbss"] + buckets["thread_vars"]
-    return buckets
+    return buckets, count
 
 
-def parse_elf_readelf_sections(text: str) -> dict[str, int]:
-    """Parse `readelf -SW` output into normalized section size buckets."""
-    buckets = {"text": 0, "rodata": 0, "data": 0, "bss": 0, "tdata": 0, "tbss": 0, "thread_vars": 0}
-    # Matches: [ 1] .text PROGBITS 0000... 0000... 001234 ...
-    sec_re = re.compile(r"^\s*\[\s*\d+\]\s+(\S+)\s+(\S+)\s+[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+([0-9a-fA-F]+)")
+def parse_elf_readelf_sections(text: str) -> tuple[dict[str, int], int]:
+    """Parse `readelf -SW` output into (normalized section buckets, parsed section count)."""
+    buckets = _empty_buckets()
+    count = 0
+    sec_re = re.compile(r"^\s*\[\s*\d+\]\s+(\S+)?\s+([A-Z_]+)\s+[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+([0-9a-fA-F]+)")
     for line in text.splitlines():
         m = sec_re.match(line)
         if not m:
             continue
-        name, _stype, sz = m.group(1), m.group(2), int(m.group(3), 16)
+        name, stype, sz = (m.group(1) or ""), m.group(2), int(m.group(3), 16)
+        if stype == "NULL" or name == "NULL":
+            continue
+        count += 1
         if name == ".text" or name.startswith(".text."):
             buckets["text"] += sz
         elif name == ".rodata" or name.startswith(".rodata."):
@@ -144,18 +185,46 @@ def parse_elf_readelf_sections(text: str) -> dict[str, int]:
         elif name == ".tbss" or name.startswith(".tbss."):
             buckets["tbss"] += sz
     buckets["static_tls_total"] = buckets["tdata"] + buckets["tbss"]
-    return buckets
+    return buckets, count
 
 
-def parse_pe_objdump_sections(text: str) -> dict[str, int]:
-    """Parse `objdump -h` / `llvm-objdump -h` PE/COFF section headers."""
-    buckets = {"text": 0, "rodata": 0, "data": 0, "bss": 0, "tdata": 0, "tbss": 0, "thread_vars": 0}
-    # Matches: 0 .text 0001a200 ...
+def parse_elf_objdump_sections(text: str) -> tuple[dict[str, int], int]:
+    """Parse ELF `objdump -h` / `llvm-objdump -h` output (including .tdata/.tbss/.rodata)."""
+    buckets = _empty_buckets()
+    count = 0
     sec_re = re.compile(r"^\s*\d+\s+(\S+)\s+([0-9a-fA-F]+)\s+[0-9a-fA-F]+")
     for line in text.splitlines():
         m = sec_re.match(line)
         if not m:
             continue
+        count += 1
+        name, sz = m.group(1), int(m.group(2), 16)
+        if name == ".text" or name.startswith(".text."):
+            buckets["text"] += sz
+        elif name == ".rodata" or name.startswith(".rodata."):
+            buckets["rodata"] += sz
+        elif name == ".data" or name.startswith(".data."):
+            buckets["data"] += sz
+        elif name == ".bss" or name.startswith(".bss."):
+            buckets["bss"] += sz
+        elif name == ".tdata" or name.startswith(".tdata."):
+            buckets["tdata"] += sz
+        elif name == ".tbss" or name.startswith(".tbss."):
+            buckets["tbss"] += sz
+    buckets["static_tls_total"] = buckets["tdata"] + buckets["tbss"]
+    return buckets, count
+
+
+def parse_pe_objdump_sections(text: str) -> tuple[dict[str, int], int]:
+    """Parse PE/COFF `objdump -h` / `llvm-objdump -h` section headers."""
+    buckets = _empty_buckets()
+    count = 0
+    sec_re = re.compile(r"^\s*\d+\s+(\S+)\s+([0-9a-fA-F]+)\s+[0-9a-fA-F]+")
+    for line in text.splitlines():
+        m = sec_re.match(line)
+        if not m:
+            continue
+        count += 1
         name, sz = m.group(1), int(m.group(2), 16)
         if name == ".text":
             buckets["text"] += sz
@@ -168,7 +237,7 @@ def parse_pe_objdump_sections(text: str) -> dict[str, int]:
         elif name == ".tls" or name.startswith(".tls$"):
             buckets["tdata"] += sz
     buckets["static_tls_total"] = buckets["tdata"] + buckets["tbss"]
-    return buckets
+    return buckets, count
 
 
 def collect_symbols_and_sizes(path: Path) -> tuple[set[str], dict[str, int]]:
@@ -201,31 +270,58 @@ def collect_symbols_and_sizes(path: Path) -> tuple[set[str], dict[str, int]]:
 
 
 def collect_sections(path: Path, fmt: str) -> dict[str, int]:
+    """Inspect section headers; fail closed (raise RuntimeError) if unavailable or unparseable."""
     env = {**os.environ, "LC_ALL": "C"}
     if fmt == "macho":
         size_bin = shutil.which("size")
         if not size_bin:
-            raise RuntimeError("`size` tool required for Mach-O section inspection")
+            raise RuntimeError(f"section inspection failed: `size` tool missing for Mach-O {path}")
         proc = subprocess.run([size_bin, "-m", str(path)], capture_output=True, text=True, errors="replace", env=env)
         if proc.returncode != 0:
-            raise RuntimeError(f"size -m failed on {path}: {proc.stderr.strip()}")
-        return parse_macho_size_m(proc.stdout)
+            raise RuntimeError(f"section inspection failed: size -m failed on {path}: {proc.stderr.strip()}")
+        buckets, count = parse_macho_size_m(proc.stdout)
+        if count == 0:
+            raise RuntimeError(f"section inspection failed: unparseable Mach-O `size -m` output for {path}")
+        return buckets
+
     if fmt == "elf":
+        errors: list[str] = []
         readelf = shutil.which("llvm-readelf") or shutil.which("readelf")
         if readelf:
             proc = subprocess.run([readelf, "-SW", str(path)], capture_output=True, text=True, errors="replace", env=env)
             if proc.returncode == 0:
-                return parse_elf_readelf_sections(proc.stdout)
-    if fmt in ("elf", "pe"):
+                buckets, count = parse_elf_readelf_sections(proc.stdout)
+                if count > 0:
+                    return buckets
+                errors.append(f"unparseable readelf output for {path}")
+            else:
+                errors.append(f"readelf failed: {proc.stderr.strip()}")
         objdump = shutil.which("llvm-objdump") or shutil.which("objdump")
         if objdump:
             proc = subprocess.run([objdump, "-h", str(path)], capture_output=True, text=True, errors="replace", env=env)
             if proc.returncode == 0:
-                return parse_pe_objdump_sections(proc.stdout)
-    return {
-        "text": 0, "rodata": 0, "data": 0, "bss": 0,
-        "tdata": 0, "tbss": 0, "thread_vars": 0, "static_tls_total": 0,
-    }
+                buckets, count = parse_elf_objdump_sections(proc.stdout)
+                if count > 0:
+                    return buckets
+                errors.append(f"unparseable ELF objdump output for {path}")
+            else:
+                errors.append(f"objdump failed: {proc.stderr.strip()}")
+        detail = "; ".join(errors) if errors else "no ELF section inspection tool (readelf/objdump) on PATH"
+        raise RuntimeError(f"section inspection failed for ELF {path}: {detail}")
+
+    if fmt == "pe":
+        objdump = shutil.which("llvm-objdump") or shutil.which("objdump")
+        if not objdump:
+            raise RuntimeError(f"section inspection failed: no objdump tool on PATH for PE {path}")
+        proc = subprocess.run([objdump, "-h", str(path)], capture_output=True, text=True, errors="replace", env=env)
+        if proc.returncode != 0:
+            raise RuntimeError(f"section inspection failed: objdump -h failed on PE {path}: {proc.stderr.strip()}")
+        buckets, count = parse_pe_objdump_sections(proc.stdout)
+        if count == 0:
+            raise RuntimeError(f"section inspection failed: unparseable PE objdump output for {path}")
+        return buckets
+
+    raise RuntimeError(f"section inspection failed: unsupported binary format {fmt!r} for {path}")
 
 
 def audit_artifact(
@@ -249,28 +345,46 @@ def audit_artifact(
         "ok": True,
     }
 
+    if fmt == "unknown":
+        violations.append(f"unsupported or unrecognized binary format for {path}")
+        report["ok"] = False
+        return report
+
     if fmt == "archive":
-        members = read_ar_members(path)
+        try:
+            members = read_ar_members(path)
+        except RuntimeError as err:
+            violations.append(str(err))
+            members = []
         report["archive_member_count"] = len(members)
         bad_members = [m for m in members if FORBIDDEN_ARCHIVE_MEMBER_RE.search(m)]
         report["seed_stub_members"] = bad_members
         if bad_members and not allow_seed_stubs:
             violations.append(f"forbidden bootstrap stub archive members: {', '.join(bad_members)}")
 
-    defined, sym_sizes = collect_symbols_and_sizes(path)
+    try:
+        defined, sym_sizes = collect_symbols_and_sizes(path)
+    except RuntimeError as err:
+        violations.append(str(err))
+        defined, sym_sizes = set(), {}
+
     bad_syms = sorted(defined & FORBIDDEN_SEED_ONLY_SYMBOLS)
     report["forbidden_seed_symbols"] = bad_syms
     if bad_syms and not allow_seed_stubs:
         violations.append(f"forbidden bootstrap seed-only symbols: {', '.join(bad_syms)}")
 
     if fmt in ("macho", "elf", "pe"):
-        sections = collect_sections(path, fmt)
-        report["sections"] = sections
-        tls_total = sections.get("static_tls_total", 0)
-        if max_static_tls_bytes >= 0 and tls_total > max_static_tls_bytes:
-            violations.append(
-                f"static TLS size {tls_total}B exceeds hard budget {max_static_tls_bytes}B"
-            )
+        try:
+            sections = collect_sections(path, fmt)
+            report["sections"] = sections
+            tls_total = sections.get("static_tls_total", 0)
+            if max_static_tls_bytes >= 0 and tls_total > max_static_tls_bytes:
+                violations.append(
+                    f"static TLS size {tls_total}B exceeds hard budget {max_static_tls_bytes}B"
+                )
+        except RuntimeError as err:
+            violations.append(str(err))
+
         if check_stub_sizes and not allow_seed_stubs:
             tiny: dict[str, int] = {}
             for sym, min_bytes in sorted(MIN_PROD_SYMBOL_SIZES.items()):
