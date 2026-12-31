@@ -1610,6 +1610,78 @@ fn check_posix_offset_bounds() -> void {
     expect_posix_footer_error("STD0DST-26,M3.2.0,M11.1.0", "POSIX dst offset above max")
     expect_posix_footer_error("STD-25:00:00DST", "POSIX default dst without rules above max")
     expect_posix_footer_error("STD-25:00:00DST,M3.2.0,M11.1.0", "POSIX default dst with rules")
+    // RFC 8536 s3.3.1: rule-less DST must fail closed symmetrically whether offset is omitted or explicit.
+    expect_posix_footer_error("EST5EDT", "POSIX rule-less DST without explicit offset")
+    expect_posix_footer_error("EST5EDT4", "POSIX rule-less DST with explicit offset")
+
+    // Ruled DST with both omitted and explicit DST offsets must continue to work.
+    let ruled_omitted = make_tzif(50,
+        transitions.as_slice(),
+        transition_types.as_slice(),
+        offsets.as_slice(),
+        dst_flags.as_slice(),
+        leap_times.as_slice(), leap_corrections.as_slice(),
+        "EST5EDT,M3.2.0,M11.1.0",
+    ) catch {
+        fail("could not build ruled omitted-offset DST TZif")
+        return
+    }
+    defer ruled_omitted.drop()
+    let mut ruled_omitted_inputs = Vec[TzifInput].new()
+    defer ruled_omitted_inputs.drop()
+    ruled_omitted_inputs.push(TzifInput {
+        zone: "Test/RuledOmitted",
+        data: ByteString.from_slice(ruled_omitted.as_slice()),
+    })
+    let mut ruled_omitted_db = compile_tzdb(
+        "posix-ruled-omitted",
+        mut ruled_omitted_inputs,
+        mut no_links,
+    ) catch {
+        fail("ruled omitted-offset DST rejected")
+        return
+    }
+    defer ruled_omitted_db.drop()
+    expect_offset(mut ruled_omitted_db, "Test/RuledOmitted", 1704067200, -18000, false, "EST",
+        "ruled omitted-offset winter EST",
+    )
+    expect_offset(mut ruled_omitted_db, "Test/RuledOmitted", 1719792000, -14400, true, "EDT",
+        "ruled omitted-offset summer EDT",
+    )
+
+    let ruled_explicit = make_tzif(50,
+        transitions.as_slice(),
+        transition_types.as_slice(),
+        offsets.as_slice(),
+        dst_flags.as_slice(),
+        leap_times.as_slice(), leap_corrections.as_slice(),
+        "EST5EDT4,M3.2.0,M11.1.0",
+    ) catch {
+        fail("could not build ruled explicit-offset DST TZif")
+        return
+    }
+    defer ruled_explicit.drop()
+    let mut ruled_explicit_inputs = Vec[TzifInput].new()
+    defer ruled_explicit_inputs.drop()
+    ruled_explicit_inputs.push(TzifInput {
+        zone: "Test/RuledExplicit",
+        data: ByteString.from_slice(ruled_explicit.as_slice()),
+    })
+    let mut ruled_explicit_db = compile_tzdb(
+        "posix-ruled-explicit",
+        mut ruled_explicit_inputs,
+        mut no_links,
+    ) catch {
+        fail("ruled explicit-offset DST rejected")
+        return
+    }
+    defer ruled_explicit_db.drop()
+    expect_offset(mut ruled_explicit_db, "Test/RuledExplicit", 1704067200, -18000, false, "EST",
+        "ruled explicit-offset winter EST",
+    )
+    expect_offset(mut ruled_explicit_db, "Test/RuledExplicit", 1719792000, -14400, true, "EDT",
+        "ruled explicit-offset summer EDT",
+    )
 }
 
 fn check_leap_validation() -> void {
@@ -1875,6 +1947,79 @@ fn check_errors(mut db: Tzdb, utc: ByteString) -> void {
     )
     leap_db.drop()
     leap.drop()
+
+    // TZif v1 exact EOF check: trailing 1 byte and multi-byte garbage must fail closed.
+    let mut leap_trailing_one = make_leap_tzif() catch {
+        fail("could not build trailing-1 TZif v1")
+        return
+    }
+    push_test_byte(mut leap_trailing_one, 255) catch {
+        leap_trailing_one.drop()
+        fail("could not append trailing byte to TZif v1")
+        return
+    }
+    let trailing_one_bs = ByteString.from_slice(leap_trailing_one.as_slice())
+    match parse_zone("Test/Leap", trailing_one_bs) {
+        Err(error) => {
+            expect_bool(
+                error == TzdbErr.MalformedTzif,
+                true,
+                "parse_zone TZif v1 1-byte trailing garbage",
+            )
+        },
+        Ok(move zone) => {
+            zone.drop()
+            fail("parse_zone accepted TZif v1 with 1-byte trailing garbage")
+        },
+    }
+    expect_tzif_compile_error(
+        trailing_one_bs,
+        TzdbErr.MalformedTzif,
+        "compile_tzdb TZif v1 1-byte trailing garbage",
+    )
+    leap_trailing_one.drop()
+
+    let mut leap_trailing_multi = make_leap_tzif() catch {
+        fail("could not build trailing-multi TZif v1")
+        return
+    }
+    push_test_byte(
+        mut leap_trailing_multi,
+        1,
+    ) catch { leap_trailing_multi.drop(); fail("append 1"); return }
+    push_test_byte(
+        mut leap_trailing_multi,
+        2,
+    ) catch { leap_trailing_multi.drop(); fail("append 2"); return }
+    push_test_byte(
+        mut leap_trailing_multi,
+        3,
+    ) catch { leap_trailing_multi.drop(); fail("append 3"); return }
+    push_test_byte(
+        mut leap_trailing_multi,
+        4,
+    ) catch { leap_trailing_multi.drop(); fail("append 4"); return }
+    let trailing_multi_bs = ByteString.from_slice(leap_trailing_multi.as_slice())
+    match parse_zone("Test/Leap", trailing_multi_bs) {
+        Err(error) => {
+            expect_bool(
+                error == TzdbErr.MalformedTzif,
+                true,
+                "parse_zone TZif v1 multi-byte trailing garbage",
+            )
+        },
+        Ok(move zone) => {
+            zone.drop()
+            fail("parse_zone accepted TZif v1 with multi-byte trailing garbage")
+        },
+    }
+    expect_tzif_compile_error(
+        trailing_multi_bs,
+        TzdbErr.MalformedTzif,
+        "compile_tzdb TZif v1 multi-byte trailing garbage",
+    )
+    leap_trailing_multi.drop()
+
     leap_data.drop()
 
     let unsupported_data = make_unsupported_tzif() catch {
