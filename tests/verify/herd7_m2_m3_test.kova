@@ -1185,3 +1185,69 @@ fn test_r3_aarch64_emitter_access_widths() {
     let e64 = emit_litmus(pb64, ModelId.ARM64_v8_v1)
     assert_eq(e64, "AArch64 W_B64\n{\n  x = 0;\n  0:X28 = x;\n}\nP0 ;\nLDR X0,[X28] ;\nSTLR X0,[X28] ;\nexists ()\n")
 }
+
+// ---------------------------------------------------------------------------
+// R4 Astra High Regression Tests (Findings #1–#3)
+// ---------------------------------------------------------------------------
+
+@test("R4 #1: nonzero indexed address dependency fails closed as Unsupported")
+fn test_r4_nonzero_indexed_addr_rejected() {
+    let mut tgt = empty_target_program(TargetArch.AArch64, "NONZERO_INDEX")
+    tgt.locations.push(LocationDecl { id: 0, name: "x", width: BitWidth.B32, init_value: 0, byte_offset: 0, aliased_group: 0 })
+    tgt.locations.push(LocationDecl { id: 1, name: "z", width: BitWidth.B32, init_value: 0, byte_offset: 8, aliased_group: 0 })
+    tgt.locations.push(LocationDecl { id: 2, name: "flag", width: BitWidth.B32, init_value: 0, byte_offset: 16, aliased_group: 0 })
+    let t0 = parse_target_thread_text(
+        TargetArch.AArch64, 0, "P0",
+        "ldr w0, [flag]\neor w2, w0, w0\nadd w2, w2, #8\nldr w1, [x, w2]\n",
+    ) catch { assert(false); return }
+    tgt.threads.push(move t0)
+    assert(is_unsupported(extract_target_to_litmus(tgt)))
+}
+
+@test("R4 #2: explicit x86 size mismatch cannot bypass sub-32-bit partial-write rejection")
+fn test_r4_x86_explicit_size_mismatch_rejected() {
+    // Text parser rejects `lock xadd dword ptr [x], al`
+    let parsed = parse_target_thread_text(
+        TargetArch.X86_64, 0, "P0",
+        "mov eax, $0\nlock xadd dword ptr [x], al\n",
+    )
+    match parsed {
+        Result.Err(_e) => { assert(true) }
+        Result.Ok(_t) => { assert(false) }
+    }
+
+    // Direct TargetInst bypass attempt also rejected by write_binding!
+    let mut tgt = empty_target_program(TargetArch.X86_64, "DIRECT_PARTIAL_BYPASS")
+    tgt.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    let mut t0 = stage1.verify.herd7_m3.TargetThread {
+        thread_id: 0,
+        name: "P0",
+        instructions: Vec[stage1.verify.herd7_m3.TargetInst].new(),
+    }
+    t0.instructions.push(stage1.verify.herd7_m3.make_target_inst(
+        stage1.verify.herd7_m3.TargetOpKind.X86MovImm, "", BitWidth.B32, "eax", "", 0, true, -1,
+    ))
+    t0.instructions.push(stage1.verify.herd7_m3.make_target_inst(
+        stage1.verify.herd7_m3.TargetOpKind.X86LockXadd, "x", BitWidth.B32, "al", "al", 0, false, -1,
+    ))
+    tgt.threads.push(move t0)
+    assert(is_unsupported(extract_target_to_litmus(tgt)))
+}
+
+@test("R4 #3: emit_litmus_checked materializes AArch64 addr_dep_reg via scratch X16")
+fn test_r4_emitter_preserves_addr_dep() {
+    let mp_tgt = make_arm64_mp_target(
+        "mov w9, #1\nstr w9, [x]\nstlr w9, [y]\n",
+        "ldr w0, [y]\neor w2, w0, w0\nldr w1, [x, w2]\n",
+    )
+    let extracted = match extract_target_to_litmus(mp_tgt) {
+        ExtractResult.Valid(p) => { move p }
+        ExtractResult.Unsupported(_r) => { assert(false); return }
+    }
+    let emitted = match emit_litmus_checked(extracted, ModelId.ARM64_v8_v1) {
+        Result.Ok(s) => { s }
+        Result.Err(_e) => { assert(false); return }
+    }
+    let expected = "AArch64 MP_ARM64\n{\n  x = 0;\n  y = 0;\n  0:X28 = x;\n  0:X27 = y;\n  1:X28 = x;\n  1:X27 = y;\n}\nP0 | P1 ;\nMOV W16,#1 | LDR W0,[X27] ;\nSTR W16,[X28] | EOR X16,X0,X0 ;\nMOV W16,#1 | ADD X16,X28,X16 ;\nSTLR W16,[X27] | LDR W1,[X16] ;\nexists ()\n"
+    assert_eq(emitted, expected)
+}

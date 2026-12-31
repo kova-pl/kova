@@ -748,7 +748,22 @@ pub fn parse_target_thread_text(
                     let loc_tok = strip_mem_brackets(loc_raw)
                     let src_tok = ts[op_idx + 1]
                     let w = match explicit_w {
-                        Option.Some(sw) => { sw }
+                        Option.Some(sw) => {
+                            match parse_i64_token(src_tok) {
+                                Option.Some(_v) => {}
+                                Option.None => {
+                                    match x86_reg_width(src_tok) {
+                                        Option.Some(rw) => {
+                                            if !width_eq(sw, rw) {
+                                                return Err("lock " + sub + " operand width mismatch between explicit size and register " + src_tok)
+                                            }
+                                        }
+                                        Option.None => { return Err("lock " + sub + " invalid source operand: " + src_tok) }
+                                    }
+                                }
+                            }
+                            sw
+                        }
                         Option.None => {
                             match x86_reg_width(src_tok) {
                                 Option.Some(rw) => { rw }
@@ -806,7 +821,17 @@ pub fn parse_target_thread_text(
                             Option.None => {
                                 if !x86_is_reg(src_tok) { return Err("mov store invalid register source: " + src_tok) }
                                 let sw = match explicit_w {
-                                    Option.Some(w) => { w }
+                                    Option.Some(w) => {
+                                        match x86_reg_width(src_tok) {
+                                            Option.Some(rw) => {
+                                                if !width_eq(w, rw) {
+                                                    return Err("mov store width mismatch between explicit size and register " + src_tok)
+                                                }
+                                            }
+                                            Option.None => { return Err("mov store invalid register source: " + src_tok) }
+                                        }
+                                        w
+                                    }
                                     Option.None => {
                                         match x86_reg_width(src_tok) { Option.Some(rw) => { rw } Option.None => { BitWidth.B32 } }
                                     }
@@ -1062,9 +1087,21 @@ fn write_binding(
     if cname == "" {
         return Err("invalid destination register: " + raw_name)
     }
-    // R3 #4: Reject ALL sub-32-bit x86_64 register writes until upper-bit preservation is modeled!
-    if arch_eq(arch, TargetArch.X86_64) && is_sub32_width(b.width) {
-        return Err("partial sub-32-bit x86_64 register write unsupported: " + raw_name)
+    // R3 #4 + R4 #2: Validate architectural destination width independently of b.width.
+    if arch_eq(arch, TargetArch.X86_64) {
+        match raw_reg_width_for_arch(arch, raw_name) {
+            Option.Some(rw) => {
+                if is_sub32_width(rw) {
+                    return Err("partial sub-32-bit x86_64 register write unsupported: " + raw_name)
+                }
+                if !width_eq(rw, b.width) {
+                    return Err("x86_64 destination register width mismatch: " + raw_name)
+                }
+            }
+            Option.None => {
+                return Err("invalid x86_64 destination register: " + raw_name)
+            }
+        }
     }
     b.canon_name = cname
     if b.is_const {
@@ -1468,6 +1505,10 @@ fn extract_target_internal(target: TargetProgram) -> Result[TargetExtractOutput,
                     }
                     if inst.addr_dep_reg_name != "" {
                         let ab = read_binding(target.arch, regs.as_slice(), inst.addr_dep_reg_name, has_pending_ctrl, branch_written.as_slice(), escaped_cond_regs.as_slice())?
+                        // R4 #1: Fixed-location indexed load extraction requires a provably zero index!
+                        if ab.is_unrepresentable || !ab.is_const || ab.const_val != 0 || ab.add_offset != 0 {
+                            return Err("indexed address load requires provably zero index binding: " + inst.addr_dep_reg_name)
+                        }
                         // R3 #6: Use dep_event_id/dep_reg_id so self-XOR preserves address dependency!
                         if ab.dep_event_id >= 0 {
                             ev.addr_dep_reg = Some(ab.dep_reg_id)
