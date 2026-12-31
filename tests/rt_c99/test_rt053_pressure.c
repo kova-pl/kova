@@ -21,6 +21,7 @@ extern void *kova_owned_chan1_create(bool);
 extern void kova_owned_chan1_destroy(void *);
 extern void *kova_ring_alloc(size_t, size_t);
 extern void kova_ring_free(void *);
+extern uint64_t kova_io_refill_ns(void);
 extern int kova_io_begin(int64_t, int32_t *, bool, void **);
 extern int64_t kova_io_end(void *, int64_t);
 struct addrinfo;
@@ -54,7 +55,7 @@ static void test_pal(kova_resource_group_handle_t a) {
   keel_task_ctx_t *saved = keel_sl_swap_ctx(NULL);
   int32_t whole = 17;
   void *offload = NULL;
-  assert(kova_io_begin(fd, &whole, true, &offload) == -3);
+  assert(kova_io_begin(fd, &whole, true, &offload) == -6);
   keel_sl_swap_ctx(saved);
   assert(kova_pal_socket_close(fd) < 0);
   assert(!kova_pal_socket_close_gen(fd, old));
@@ -85,7 +86,7 @@ static void test_pal(kova_resource_group_handle_t a) {
   assert(kova_rg_limit(g, KOVA_RES_CHANNEL_STORAGE, 0));
   void *io = NULL;
   int32_t n = 17;
-  assert(kova_io_begin(-1, &n, true, &io) == -3);
+  assert(kova_io_begin(-1, &n, true, &io) == -6);
   assert(!kova_io_begin(-1, &n, false, &io) && n == 16);
   assert(kova_io_end(io, 0) == 0);
   assert(!kova_io_begin(-1, &n, true, &io) && n == 16);
@@ -142,7 +143,45 @@ static void test_park(kova_resource_group_handle_t h) {
   kova_sl_task_free((struct sl_task_view *)t);
 }
 
+static void test_tcp_probe(void) {
+  int64_t listener = kova_pal_socket_open(false);
+  assert(listener >= 0 && kova_pal_socket_bind(listener, 0, true));
+  int64_t sender = kova_pal_socket_open(false);
+  assert(sender >= 0);
+  int64_t rc = kova_pal_socket_connect(sender, kova_pal_socket_port(listener));
+  assert(rc == 0 || rc == -3);
+  int64_t receiver;
+  do {
+    receiver = kova_pal_socket_accept(listener);
+  } while (receiver == -3 || receiver == -2);
+  assert(receiver >= 0 && kova_pal_socket_send(sender, "x", 1, 0) == 1);
+  char c;
+  do {
+    rc = kova_pal_socket_recv(receiver, &c, 1, true, false);
+  } while (rc == -3 || rc == -2);
+  assert(rc == 1);
+  kova_resource_group_config_t config = {.weight = 1, .max_parallelism = 1,
+      .io_bytes_per_sec = 1, .io_ops_per_sec = 1};
+  kova_resource_group_handle_t h;
+  assert(!kova_rg_create(&h, 0, 0, &config, &h));
+  keel_task_ctx_t ctx = {0};
+  keel_sl_swap_ctx(&ctx);
+  assert(kova_rg_bind_current(h.id, h.generation));
+  assert(kova_pal_socket_recv(receiver, &c, 1, true, false) == 1);
+  assert(kova_pal_socket_recv(receiver, &c, 1, false, false) == 1 && c == 'x');
+  uint64_t before = keel_monotonic_now_ns();
+  assert(kova_pal_socket_recv(receiver, &c, 1, false, false) == -6);
+  assert(kova_io_refill_ns() > before && kova_io_refill_ns() <= before + 1000000000);
+  keel_async_slab_destroy(&ctx.arena);
+  keel_sl_swap_ctx(NULL);
+  kova_rg_release(h.id, h.generation);
+  assert(!kova_pal_socket_close(receiver));
+  assert(!kova_pal_socket_close(sender));
+  assert(!kova_pal_socket_close(listener));
+}
+
 int main(void) {
+  test_tcp_probe();
   kova_resource_group_config_t c = {.weight = 1,
                                     .max_parallelism = 1,
                                     .io_bytes_per_sec = 16,

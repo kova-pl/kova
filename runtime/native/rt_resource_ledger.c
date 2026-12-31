@@ -1,3 +1,4 @@
+#include "kova/runtime/rt_internal.h"
 #include "rt_resource_internal.h"
 #include "task_envelope.h"
 #include <string.h>
@@ -430,41 +431,65 @@ static void refund(kova_resource_group_t *g, uint64_t bytes, bool op) {
   }
   kova_rg_unlock();
 }
+// A credit stall is distinct from both socket ABIs' would-block statuses.
+// Read on the issuing thread before yielding. UINT64_MAX means the request
+// cannot fit a one-second burst, so waiting for readiness cannot help.
+enum { KOVA_IO_CREDIT = -6 };
+static KEEL_THREAD_LOCAL uint64_t refill_ns;
+uint64_t kova_io_refill_ns(void) { return refill_ns; }
+
+static void require_credit(bucket_t *b, uint64_t rate, uint64_t minimum) {
+  if (b->credit >= minimum)
+    return;
+  if (minimum > rate) {
+    refill_ns = UINT64_MAX;
+    return;
+  }
+  // minimum is bounded by INT32_MAX. Round up without overflowing at
+  // very high rates and take the latest deadline across both bucket paths.
+  uint64_t units = (minimum - b->credit) * 1000000000 - b->fraction;
+  uint64_t delay = 1 + (units - 1) / rate;
+  uint64_t at = b->last > UINT64_MAX - delay ? UINT64_MAX : b->last + delay;
+  if (at > refill_ns)
+    refill_ns = at;
+}
+
 int kova_io_reserve(kova_resource_group_t *g, int32_t *size, bool datagram,
-                    void **out) {
+                    bool probe, void **out) {
   *out = NULL;
+  refill_ns = 0;
   if (*size < 0)
     return -1;
   if (!g)
     return 0;
-  uint64_t grant = *size > 65536 ? 65536 : *size;
+  uint64_t grant = !datagram && *size > 65536 ? 65536 : *size;
+  uint64_t minimum = datagram ? grant : (grant != 0);
   kova_rg_lock();
   uint64_t now = keel_monotonic_now_ns();
   for (kova_resource_group_t *p = g; p; p = p->parent) {
     kova_resource_ledger_t *l = p->ledger;
     refill(&l->bytes, p->io_bytes_per_sec, now);
     refill(&l->ops, p->io_ops_per_sec, now);
-    if (!l->ops.credit) {
-      kova_rg_unlock();
-      return -3;
-    }
+    require_credit(&l->ops, p->io_ops_per_sec, 1);
+    require_credit(&l->bytes, p->io_bytes_per_sec, minimum);
     if (grant > l->bytes.credit)
       grant = l->bytes.credit;
   }
-  if ((!grant && *size) || (datagram && grant < (uint64_t)*size)) {
+  if (refill_ns) {
     kova_rg_unlock();
-    return -3;
+    return KOVA_IO_CREDIT;
   }
   for (kova_resource_group_t *p = g; p; p = p->parent) {
     p->ledger->bytes.credit -= grant;
-    p->ledger->ops.credit--;
+    if (!probe)
+      p->ledger->ops.credit--;
   }
   kova_rg_unlock();
   kova_resource_request_t r = {
       .amount = {[KOVA_RES_IO_BYTES] = grant, [KOVA_RES_IO_OUTSTANDING] = 1}};
   kova_resource_txn_t *t = kova_txn_new(g, &r);
   if (!t) {
-    refund(g, grant, true);
+    refund(g, grant, !probe);
     return -1;
   }
   kova_resource_commit(t);

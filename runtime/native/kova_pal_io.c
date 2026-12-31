@@ -19,7 +19,7 @@ extern kova_resource_group_t *kova_rg_current(void);
 extern kova_resource_txn_t *kova_txn_new(kova_resource_group_t *, const kova_resource_request_t *);
 extern void kova_txn_end(kova_resource_txn_t *);
 extern kova_resource_ticket_t *kova_txn_ticket(kova_resource_txn_t *, unsigned);
-extern int kova_io_reserve(kova_resource_group_t *, int32_t *, bool, void **);
+extern int kova_io_reserve(kova_resource_group_t *, int32_t *, bool, bool, void **);
 extern void kova_rg_put(uint64_t, uint64_t);
 extern int64_t kova_io_end(void *, int64_t);
 
@@ -95,10 +95,10 @@ uint64_t kova_fd_generation(int64_t fd) {
 
 // A detached worker may have no task context. Borrow the descriptor's
 // issuing group under the registry gate until the I/O ticket takes over.
-int kova_io_begin(int64_t fd, int32_t *size, bool datagram, void **out) {
+static int io_begin(int64_t fd, int32_t *size, bool datagram, bool probe, void **out) {
     kova_resource_group_t *g = kova_rg_current();
     if (g || !atomic_load(&owned_count))
-        return kova_io_reserve(g, size, datagram, out);
+        return kova_io_reserve(g, size, datagram, probe, out);
     keel_lightlock_lock(&fd_gate);
     fd_owner_t *o = *fd_link(fd);
     if (o) {
@@ -106,10 +106,14 @@ int kova_io_begin(int64_t fd, int32_t *size, bool datagram, void **out) {
         atomic_fetch_add(&g->refs, 1);
     }
     keel_lightlock_unlock(&fd_gate);
-    int status = kova_io_reserve(g, size, datagram, out);
+    int status = kova_io_reserve(g, size, datagram, probe, out);
     if (g)
         kova_rg_put(g->id, g->generation);
     return status;
+}
+
+int kova_io_begin(int64_t fd, int32_t *size, bool datagram, void **out) {
+    return io_begin(fd, size, datagram, false, out);
 }
 
 static struct sockaddr_in loopback(int64_t port) {
@@ -184,7 +188,7 @@ int64_t kova_pal_socket_accept(int64_t fd) {
 int64_t kova_pal_socket_send(int64_t fd, const char *data, int32_t size, int64_t port) {
     struct sockaddr_in address = loopback(port);
     void *io;
-    int status = kova_io_begin(fd,&size, port > 0, &io);
+    int status = kova_io_begin(fd, &size, port > 0, &io);
     if (status)
         return status;
     int64_t count = port > 0 ? sendto((keel_socket_t)fd, data, size, KEEL_SEND_FLAGS,
@@ -195,16 +199,21 @@ int64_t kova_pal_socket_send(int64_t fd, const char *data, int32_t size, int64_t
 
 int64_t kova_pal_socket_recv(int64_t fd, char *data, int32_t size, bool peek, bool datagram) {
     void *io;
-    int status = kova_io_begin(fd,&size, datagram, &io);
+    int status = io_begin(fd, &size, datagram, peek, &io);
     if (status)
         return status;
     int64_t count = recv((keel_socket_t)fd, data, size, peek ? MSG_PEEK : 0);
-    if (count >= 0)
-        return kova_io_end(io, count);
+    if (count >= 0) {
+        // MSG_PEEK leaves the data queued for the consuming operation.
+        kova_io_end(io, peek ? 0 : count);
+        return count;
+    }
     int error = socket_error();
 #if defined(_WIN32)
-    if (datagram && error == WSAEMSGSIZE)
-        return kova_io_end(io, size);
+    if (datagram && error == WSAEMSGSIZE) {
+        kova_io_end(io, peek ? 0 : size);
+        return size;
+    }
 #else
     (void)datagram;
 #endif

@@ -604,14 +604,11 @@ static int64_t transfer_result(int64_t count) {
     return socket_interrupted(error) ? KOVA_SOCKET_INTERRUPTED : KOVA_SOCKET_FAILED;
 }
 
-// The HTTP/DNS PAL encodes pending as -2. The socket step ABI uses -3.
-static int transfer_begin(int64_t fd,int32_t *size,bool datagram,void **io){
-    int rc = kova_io_begin(fd, size, datagram, io);
-    return rc == -3 ? KOVA_SOCKET_PENDING : rc;
-}
+// Only transfer_result maps native errors to HTTP/DNS pending. A -6
+// admission result carries a refill deadline, independent of readiness.
 int64_t kova_pal_http_recv(int64_t fd, char *data, int32_t size) {
     void *io;
-    int rc = transfer_begin(fd, &size, false, &io);
+    int rc = kova_io_begin(fd, &size, false, &io);
     if (rc)
         return rc;
     return kova_io_end(io, transfer_result(recv((keel_socket_t)fd, data, size, KOVA_RECV_FLAGS)));
@@ -640,7 +637,7 @@ int64_t kova_pal_http_sendv(int64_t fd, const char *head, int32_t head_size, con
         return KOVA_SOCKET_FAILED;
     int32_t grant = body_size > INT32_MAX - head_size ? INT32_MAX : head_size + body_size;
     void *io;
-    int rc = transfer_begin(fd, &grant, false, &io);
+    int rc = kova_io_begin(fd, &grant, false, &io);
     if (rc)
         return rc;
     if (io) {
@@ -717,7 +714,7 @@ int64_t kova_pal_dns_sendto(int64_t fd, int32_t family, const uint8_t *addr, uin
     if (!fill_dns_sockaddr(family, addr, port, &ss, &slen))
         return -1;
     void *io;
-    int rc = transfer_begin(fd, &len, true, &io);
+    int rc = kova_io_begin(fd, &len, true, &io);
     if (rc)
         return rc;
     return kova_io_end(io, transfer_result(sendto((keel_socket_t)fd, (const char *)data, len, KEEL_SEND_FLAGS,
@@ -733,7 +730,7 @@ int64_t kova_pal_dns_recvfrom(int64_t fd, int32_t family, const uint8_t *expect_
     memset(&src, 0, sizeof(src));
     keel_socklen_t srclen = (keel_socklen_t)sizeof(src);
     void *io;
-    int rc = transfer_begin(fd, &max_len, true, &io);
+    int rc = kova_io_begin(fd, &max_len, true, &io);
     if(rc)return rc;
     int64_t count = recvfrom((keel_socket_t)fd, (char*)out, max_len,
                              KOVA_RECV_FLAGS, (struct sockaddr*)&src, &srclen);
@@ -784,7 +781,7 @@ int64_t kova_pal_dns_send(int64_t fd, const uint8_t *data, int32_t len) {
     if (fd < 0 || !data || len <= 0)
         return -1;
     void *io;
-    int rc = transfer_begin(fd, &len, false, &io);
+    int rc = kova_io_begin(fd, &len, false, &io);
     if (rc)
         return rc;
     return kova_io_end(io,
