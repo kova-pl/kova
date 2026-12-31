@@ -1,0 +1,918 @@
+//! Single-Pass `O(N)` Bounded Non-Address-Taken Scalar Local Promotion for AArch64.
+//!
+//! Strictly implements the one-way pipeline:
+//!   `Value Analysis -> Promotion Select -> Frame Plan -> Emit -> Unwind`
+//!
+//! Eligible scalar locals and parameters (zero stale stack mirrors):
+//!   - GPR (`x19..x28`, up to 10 regs / `G <= 5` pairs):
+//!     `bool`, `i8..i64`, `u8..u64`, `isize`, `usize`, `char`, `ptr`, `ptr_mut`, `ref`, `fnptr`
+//!   - FP (`d8..d15`, up to 8 regs / `F <= 4` pairs):
+//!     `f32`, `f64`
+//!
+//! Any local that is address-taken (`ADDR_LOCAL`, `ADDRESS_OF`), passed by scoped/mut ref
+//! or to `$scoped_mut.address.*` / `$ffi.slice_ptr.*`, used as an `eval_place` root,
+//! declared more than once (shadowing/reuse), bound via `MATCH_ARM`/`CATCH`, indirect,
+//! or non-scalar (including `i128`/`u128` and aggregates) stays strictly on the stack.
+
+package stage1.direct_aarch64.arm64_promotion
+
+import stage1.direct_aarch64.arm64_abi.{kova_copy}
+import stage1.direct_aarch64.arm64_frame.{
+    arm64_fp_pair_count, arm64_gpr_pair_count,
+    callee_fp_dwarf, callee_fp_reg, callee_gpr_dwarf, callee_gpr_reg,
+}
+import stage1.direct_aarch64.arm64_ir.{a64_u32_i64}
+import stage1.direct_aarch64.arm64_regalloc.{LocalStorage, RegAlloc}
+import stage1.direct_common.direct_cbpir.{CbpirCursor, TaggedArg}
+import stage1.direct_common.direct_frame.{arm64_compact_unwind_encoding}
+import stage1.direct_common.direct_types.{DirectError, str_starts_with_ascii}
+import stage1.pir.cbpir_format.{
+    CBPIR_FIELDF_SCOPED_MUT, CBPIR_FN_BORROW_MUT_SELF, CBPIR_IF_AUX_A, CBPIR_IF_SCOPED,
+    CBPIR_NONE,
+    CBPIR_OP_ADD, CBPIR_OP_ADDRESS_OF, CBPIR_OP_ADDR_LOCAL, CBPIR_OP_ARRAY_GET,
+    CBPIR_OP_ARRAY_SET, CBPIR_OP_ARRAY_SUB, CBPIR_OP_ARRAY_WITH, CBPIR_OP_ASSERT,
+    CBPIR_OP_BITCAST, CBPIR_OP_BIT_AND, CBPIR_OP_BIT_NOT, CBPIR_OP_BIT_OR, CBPIR_OP_BIT_XOR,
+    CBPIR_OP_BRANCH, CBPIR_OP_BRANCH_HINT, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED,
+    CBPIR_OP_CAST, CBPIR_OP_CATCH, CBPIR_OP_CONST, CBPIR_OP_COPY, CBPIR_OP_DEFER,
+    CBPIR_OP_DEREF, CBPIR_OP_DIV, CBPIR_OP_EQ, CBPIR_OP_EXPR_STMT, CBPIR_OP_FIELD,
+    CBPIR_OP_FOR, CBPIR_OP_GE, CBPIR_OP_GT, CBPIR_OP_IF_EXPR, CBPIR_OP_INTOP,
+    CBPIR_OP_LE, CBPIR_OP_LET, CBPIR_OP_LOAD, CBPIR_OP_LOG_AND, CBPIR_OP_LOG_OR,
+    CBPIR_OP_LT, CBPIR_OP_MATCH, CBPIR_OP_MATCH_ARM, CBPIR_OP_MUL, CBPIR_OP_NE,
+    CBPIR_OP_NEG, CBPIR_OP_NOT, CBPIR_OP_ORELSE, CBPIR_OP_REM, CBPIR_OP_RETURN,
+    CBPIR_OP_SET, CBPIR_OP_SHL, CBPIR_OP_SHR, CBPIR_OP_SLICE_INDEX, CBPIR_OP_SLICE_LEN,
+    CBPIR_OP_SLICE_SUB, CBPIR_OP_STORE, CBPIR_OP_STRING_SUB, CBPIR_OP_SUB,
+    CBPIR_OP_SWITCH, CBPIR_OP_TRY, CBPIR_OP_UPDATE, CBPIR_OP_VAR, CBPIR_OP_WHILE,
+    CBPIR_OP_WIDEN, CBPIR_OP_WITH_EXPR, CBPIR_OP_WRAP,
+    CBPIR_TY_BOOL, CBPIR_TY_CHAR, CBPIR_TY_F32, CBPIR_TY_F64, CBPIR_TY_FNPTR,
+    CBPIR_TY_I8, CBPIR_TY_I16, CBPIR_TY_I32, CBPIR_TY_I64, CBPIR_TY_ISIZE,
+    CBPIR_TY_PTR, CBPIR_TY_PTR_MUT, CBPIR_TY_REF,
+    CBPIR_TY_U8, CBPIR_TY_U16, CBPIR_TY_U32, CBPIR_TY_U64, CBPIR_TY_USIZE,
+    CBPIR_XTAG_BINDING, CBPIR_XTAG_BLOCK, CBPIR_XTAG_VALUE,
+    CbpirFuncDecl, CbpirInst, CbpirPod,
+}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+
+pub const ARM64_PROMO_MAX_GPR: i32 = 10
+pub const ARM64_PROMO_MAX_FP: i32 = 8
+
+// Minimum weighted ref score to justify reserving a callee-saved slot.
+// Any depth>=1 loop access yields weight >= 16.
+const ARM64_PROMO_MIN_SCORE: i64 = 2
+
+pub struct ScalarPromoInfo {
+    pub size: i64,
+    pub is_float: bool,
+    pub is_signed: bool,
+    pub is_bool: bool,
+}
+
+pub struct PromotedLocal {
+    pub name_sym: u32,
+    pub is_for_end: bool,
+    pub for_inst_local: u32,
+    pub storage: LocalStorage,
+    pub dwarf_reg: i32,
+    pub type_id: u32,
+    pub size: i64,
+    pub is_float: bool,
+    pub is_signed: bool,
+    pub is_bool: bool,
+    pub score: i64,
+}
+
+pub struct Arm64PromotionPlan {
+    pub gpr_count: i32,
+    pub fp_count: i32,
+    pub gpr_pairs: i32,
+    pub fp_pairs: i32,
+    pub entries: DomainVec[PromotedLocal],
+}
+
+impl Arm64PromotionPlan {
+    pub fn empty() -> Arm64PromotionPlan {
+        return Arm64PromotionPlan {
+            gpr_count: 0,
+            fp_count: 0,
+            gpr_pairs: 0,
+            fp_pairs: 0,
+            entries: DomainVec[PromotedLocal].new(),
+        }
+    }
+
+    pub fn destroy(self) {
+        self.entries.drop()
+    }
+
+    pub fn compact_unwind(self) -> u32 {
+        return arm64_compact_unwind_encoding(self.gpr_pairs, self.fp_pairs)
+    }
+
+    pub fn find_local(self, name_sym: u32) -> Option[PromotedLocal] {
+        for i in 0..self.entries.len() {
+            let e = self.entries.index_get(i)
+            if !e.is_for_end && e.name_sym == name_sym { return Some(e) }
+        }
+        return None
+    }
+
+    pub fn find_for_end(self, inst_local: u32) -> Option[PromotedLocal] {
+        for i in 0..self.entries.len() {
+            let e = self.entries.index_get(i)
+            if e.is_for_end && e.for_inst_local == inst_local { return Some(e) }
+        }
+        return None
+    }
+
+    pub fn apply_to_regalloc(self, ra: RegAlloc) {
+        for i in 0..self.entries.len() {
+            let e = self.entries.index_get(i)
+            if e.is_for_end {
+                ra.set_promoted_for_end(e.for_inst_local, e.storage)
+            } else {
+                ra.set_promoted_local(e.name_sym, e.storage, e.dwarf_reg)
+            }
+        }
+    }
+}
+
+fn loop_depth_weight(depth: i32) -> i64 {
+    if depth <= 0 { return 1 }
+    if depth == 1 { return 16 }
+    if depth == 2 { return 256 }
+    return 4096
+}
+
+fn clamp_depth(depth: i32) -> i32 {
+    if depth < 0 { return 0 }
+    if depth > 3 { return 3 }
+    return depth
+}
+
+pub fn scalar_promo_info(cur: CbpirCursor, tid: u32) -> Option[ScalarPromoInfo] {
+    if tid == CBPIR_NONE { return None }
+    let t = cur.type_row(tid) catch { return None }
+    return match t.kind {
+        CBPIR_TY_BOOL => Some(ScalarPromoInfo { size: 1, is_float: false, is_signed: false, is_bool: true }),
+        CBPIR_TY_I8 => Some(ScalarPromoInfo { size: 1, is_float: false, is_signed: true, is_bool: false }),
+        CBPIR_TY_I16 => Some(ScalarPromoInfo { size: 2, is_float: false, is_signed: true, is_bool: false }),
+        CBPIR_TY_I32 => Some(ScalarPromoInfo { size: 4, is_float: false, is_signed: true, is_bool: false }),
+        CBPIR_TY_I64 | CBPIR_TY_ISIZE => Some(ScalarPromoInfo { size: 8, is_float: false, is_signed: true, is_bool: false }),
+        CBPIR_TY_U8 => Some(ScalarPromoInfo { size: 1, is_float: false, is_signed: false, is_bool: false }),
+        CBPIR_TY_U16 => Some(ScalarPromoInfo { size: 2, is_float: false, is_signed: false, is_bool: false }),
+        CBPIR_TY_U32 | CBPIR_TY_CHAR => Some(ScalarPromoInfo { size: 4, is_float: false, is_signed: false, is_bool: false }),
+        CBPIR_TY_U64 | CBPIR_TY_USIZE => Some(ScalarPromoInfo { size: 8, is_float: false, is_signed: false, is_bool: false }),
+        CBPIR_TY_F32 => Some(ScalarPromoInfo { size: 4, is_float: true, is_signed: true, is_bool: false }),
+        CBPIR_TY_F64 => Some(ScalarPromoInfo { size: 8, is_float: true, is_signed: true, is_bool: false }),
+        CBPIR_TY_PTR | CBPIR_TY_PTR_MUT | CBPIR_TY_REF | CBPIR_TY_FNPTR =>
+            Some(ScalarPromoInfo { size: 8, is_float: false, is_signed: false, is_bool: false }),
+        _ => None,
+    }
+}
+
+struct PromoCand {
+    name_sym: u32,
+    is_for_end: bool,
+    for_inst_local: u32,
+    type_id: u32,
+    size: i64,
+    is_float: bool,
+    is_signed: bool,
+    is_bool: bool,
+    decl_count: i32,
+    disqualified: bool,
+    is_param: bool,
+    score: i64,
+}
+
+fn resolve_inst_idx(result_to_inst: DomainVec[u32], insts_len: i64, val_or_inst: u32) -> i64 {
+    if val_or_inst == CBPIR_NONE { return -1 }
+    let vid = a64_u32_i64(val_or_inst)
+    if vid < result_to_inst.len() {
+        let mapped = result_to_inst.index_get(vid)
+        if mapped != CBPIR_NONE {
+            let mi = a64_u32_i64(mapped)
+            if mi >= 0 && mi < insts_len { return mi }
+        }
+    }
+    if vid >= 0 && vid < insts_len { return vid }
+    return -1
+}
+
+fn get_or_add_sym_cand(cands: DomainVec[PromoCand], sym_map: Option[DomainMap[u32, i64]],
+                       sym: u32) -> i64 {
+    if let Some(m) = sym_map {
+        if let Some(idx) = m.get(sym) { return idx }
+    } else {
+        for i in 0..cands.len() {
+            let e = cands.index_get(i)
+            if !e.is_for_end && e.name_sym == sym { return i }
+        }
+    }
+    let idx = cands.len()
+    let mut c = cands
+    c.push(PromoCand {
+        name_sym: sym,
+        is_for_end: false,
+        for_inst_local: CBPIR_NONE,
+        type_id: CBPIR_NONE,
+        size: 0,
+        is_float: false,
+        is_signed: false,
+        is_bool: false,
+        decl_count: 0,
+        disqualified: false,
+        is_param: false,
+        score: 0,
+    })
+    if let Some(m) = sym_map { let _ = m.insert(sym, idx) }
+    return idx
+}
+
+fn find_sym_cand(cands: DomainVec[PromoCand], sym_map: Option[DomainMap[u32, i64]],
+                 sym: u32) -> Option[i64] {
+    if let Some(m) = sym_map { return m.get(sym) }
+    for i in 0..cands.len() {
+        let e = cands.index_get(i)
+        if !e.is_for_end && e.name_sym == sym { return Some(i) }
+    }
+    return None
+}
+
+fn disqualify_sym(cands: DomainVec[PromoCand], sym_map: Option[DomainMap[u32, i64]], sym: u32) {
+    if sym == CBPIR_NONE { return }
+    let idx = get_or_add_sym_cand(cands, sym_map, sym)
+    let mut c = cands
+    let mut e = c.index_get(idx)
+    e.disqualified = true
+    c.index_set(idx, e)
+}
+
+fn add_sym_score(cands: DomainVec[PromoCand], sym_map: Option[DomainMap[u32, i64]],
+                 sym: u32, delta: i64) {
+    if sym == CBPIR_NONE { return }
+    let idx = get_or_add_sym_cand(cands, sym_map, sym)
+    let mut c = cands
+    let mut e = c.index_get(idx)
+    e.score += delta
+    c.index_set(idx, e)
+}
+
+fn disqualify_place_root(cur: CbpirCursor, pod: CbpirPod, result_to_inst: DomainVec[u32],
+                         cands: DomainVec[PromoCand], sym_map: Option[DomainMap[u32, i64]],
+                         targs: DomainVec[TaggedArg], val_or_inst: u32) {
+    let insts_len = a64_u32_i64(pod.insts_len)
+    let insts_start = a64_u32_i64(pod.insts_start)
+    let mut cur_id = val_or_inst
+    let mut hops: i32 = 0
+    while hops < 16 {
+        let idx = resolve_inst_idx(result_to_inst, insts_len, cur_id)
+        if idx < 0 { break }
+        let ins = cur.inst_row(insts_start + idx) catch { break }
+        if ins.opcode == CBPIR_OP_VAR {
+            disqualify_sym(cands, sym_map, ins.op0)
+            break
+        }
+        if ins.opcode == CBPIR_OP_FIELD || ins.opcode == CBPIR_OP_DEREF {
+            cur_id = ins.op0
+            hops += 1
+            continue
+        }
+        if ins.opcode == CBPIR_OP_SLICE_INDEX || ins.opcode == CBPIR_OP_ARRAY_GET ||
+            ins.opcode == CBPIR_OP_ARRAY_WITH {
+            targs.clear()
+            cur.parse_tagged_args(ins.op0, ins.op1, targs) catch { break }
+            if targs.len() < 1 { break }
+            cur_id = targs.index_get(0).payload
+            hops += 1
+            continue
+        }
+        break
+    }
+}
+
+fn is_valid_local_name(cur: CbpirCursor, sym: u32) -> bool {
+    if sym == CBPIR_NONE { return false }
+    let s = cur.sym_str(sym) catch { return false }
+    return s != "" && s != "_"
+}
+
+fn push_depth_if_higher(inst_q: DomainVec[i64], inst_depth: DomainVec[i32],
+                        result_to_inst: DomainVec[u32], insts_len: i64, ref_id: u32, d: i32) {
+    let idx = resolve_inst_idx(result_to_inst, insts_len, ref_id)
+    if idx < 0 { return }
+    let cd = clamp_depth(d)
+    if inst_depth.index_get(idx) < cd {
+        let mut dm = inst_depth
+        dm.index_set(idx, cd)
+        let mut q = inst_q
+        q.push((idx << 2) | builtin.to[i64](cd))
+    }
+}
+
+fn push_blk_if_higher(blk_q: DomainVec[i64], blk_depth: DomainVec[i32],
+                      blocks_len: i64, cb: i64, d: i32) {
+    let cd = clamp_depth(d)
+    if cb >= 0 && cb < blocks_len && blk_depth.index_get(cb) < cd {
+        let mut bd = blk_depth
+        bd.index_set(cb, cd)
+        let mut q = blk_q
+        q.push((cb << 2) | builtin.to[i64](cd))
+    }
+}
+
+fn compute_inst_depths(cur: CbpirCursor, pod: CbpirPod,
+                       result_to_inst: DomainVec[u32],
+                       targs: DomainVec[TaggedArg]) -> DomainVec[i32] {
+    let insts_len = a64_u32_i64(pod.insts_len)
+    let insts_start = a64_u32_i64(pod.insts_start)
+    let blocks_len = a64_u32_i64(pod.blocks_len)
+    let blocks_start = a64_u32_i64(pod.blocks_start)
+
+    let inst_depth = DomainVec[i32].with_capacity(insts_len)
+    for _ in 0..insts_len { inst_depth.push(-1) }
+    if blocks_len == 0 || insts_len == 0 { return inst_depth }
+
+    let blk_depth = DomainVec[i32].with_capacity(blocks_len)
+    defer blk_depth.drop()
+    for _ in 0..blocks_len { blk_depth.push(-1) }
+
+    // Pack `(index << 2) | clamped_depth` to cut queue allocations in half.
+    let blk_q = DomainVec[i64].with_capacity(blocks_len)
+    defer blk_q.drop()
+    let inst_q = DomainVec[i64].with_capacity(insts_len)
+    defer inst_q.drop()
+
+    let entry = a64_u32_i64(pod.entry_block)
+    push_blk_if_higher(blk_q, blk_depth, blocks_len, entry, 0)
+
+    // Propagate loop depth across structured blocks (each block visited at most 4 times).
+    while blk_q.len() > 0 {
+        let bitem = blk_q.pop() ?? { break }
+        let bi = bitem >> 2
+        let d = builtin.truncate[i32](bitem & 3)
+        let blk = cur.block_row(blocks_start + bi) catch { continue }
+        let is_start = a64_u32_i64(blk.insts_start)
+        let is_len = a64_u32_i64(blk.insts_len)
+        for ii in 0..is_len {
+            let inst_local = cur.extra_at(is_start + ii) catch { continue }
+            let idx = a64_u32_i64(inst_local)
+            if idx >= 0 && idx < insts_len {
+                if inst_depth.index_get(idx) < d {
+                    let mut dm = inst_depth
+                    dm.index_set(idx, d)
+                    inst_q.push((idx << 2) | builtin.to[i64](d))
+                }
+            }
+        }
+        if blk.tail_inst != CBPIR_NONE {
+            push_depth_if_higher(inst_q, inst_depth, result_to_inst, insts_len, blk.tail_inst, d)
+        }
+
+        // Expand nested expressions & child blocks discovered from this block's instructions.
+        while inst_q.len() > 0 {
+            let iitem = inst_q.pop() ?? { break }
+            let ii = iitem >> 2
+            let id = builtin.truncate[i32](iitem & 3)
+            let ins = cur.inst_row(insts_start + ii) catch { continue }
+            let op = ins.opcode
+
+            if op == CBPIR_OP_WHILE {
+                targs.clear()
+                cur.parse_tagged_args(ins.op0, ins.op1, targs) catch { continue }
+                if targs.len() >= 1 {
+                    push_depth_if_higher(inst_q, inst_depth, result_to_inst, insts_len, targs.index_get(0).payload, id + 1)
+                }
+                if targs.len() >= 2 && targs.index_get(1).tag == CBPIR_XTAG_BLOCK {
+                    push_blk_if_higher(blk_q, blk_depth, blocks_len, a64_u32_i64(targs.index_get(1).payload), id + 1)
+                }
+                continue
+            }
+            if op == CBPIR_OP_FOR {
+                targs.clear()
+                cur.parse_tagged_args(ins.op0, ins.op1, targs) catch { continue }
+                for ti in 0..targs.len() {
+                    let a = targs.index_get(ti)
+                    if a.tag == CBPIR_XTAG_BLOCK {
+                        push_blk_if_higher(blk_q, blk_depth, blocks_len, a64_u32_i64(a.payload), id + 1)
+                    } else if a.tag == CBPIR_XTAG_VALUE {
+                        push_depth_if_higher(inst_q, inst_depth, result_to_inst, insts_len, a.payload, id)
+                    }
+                }
+                continue
+            }
+            if op == CBPIR_OP_BRANCH {
+                push_depth_if_higher(inst_q, inst_depth, result_to_inst, insts_len, ins.op0, id)
+                if ins.op1 != CBPIR_NONE {
+                    push_blk_if_higher(blk_q, blk_depth, blocks_len, a64_u32_i64(ins.op1), id)
+                }
+                if ins.op2 != CBPIR_NONE {
+                    push_blk_if_higher(blk_q, blk_depth, blocks_len, a64_u32_i64(ins.op2), id)
+                }
+                continue
+            }
+            if op == CBPIR_OP_IF_EXPR {
+                push_depth_if_higher(inst_q, inst_depth, result_to_inst, insts_len, ins.op0, id)
+                if ins.op1 != CBPIR_NONE {
+                    if (ins.flags & CBPIR_IF_AUX_A) != 0 {
+                        push_depth_if_higher(inst_q, inst_depth, result_to_inst, insts_len, ins.op1, id)
+                    } else {
+                        push_blk_if_higher(blk_q, blk_depth, blocks_len, a64_u32_i64(ins.op1), id)
+                    }
+                }
+                if ins.op2 != CBPIR_NONE {
+                    if (ins.flags & CBPIR_IF_SCOPED) != 0 {
+                        push_depth_if_higher(inst_q, inst_depth, result_to_inst, insts_len, ins.op2, id)
+                    } else {
+                        push_blk_if_higher(blk_q, blk_depth, blocks_len, a64_u32_i64(ins.op2), id)
+                    }
+                }
+                continue
+            }
+            if op == CBPIR_OP_SWITCH {
+                push_depth_if_higher(inst_q, inst_depth, result_to_inst, insts_len, ins.op2, id)
+                let s0 = a64_u32_i64(ins.op0)
+                let slen = a64_u32_i64(ins.op1)
+                if slen >= 1 {
+                    let def_blk = cur.extra_at(s0) catch { CBPIR_NONE }
+                    if def_blk != CBPIR_NONE {
+                        push_blk_if_higher(blk_q, blk_depth, blocks_len, a64_u32_i64(def_blk), id)
+                    }
+                    let num_cases = (slen - 1) / 2
+                    for ci in 0..num_cases {
+                        let tb = cur.extra_at(s0 + 2 + ci * 2) catch { CBPIR_NONE }
+                        if tb != CBPIR_NONE {
+                            push_blk_if_higher(blk_q, blk_depth, blocks_len, a64_u32_i64(tb), id)
+                        }
+                    }
+                }
+                continue
+            }
+            if op == CBPIR_OP_MATCH {
+                push_depth_if_higher(inst_q, inst_depth, result_to_inst, insts_len, ins.op0, id)
+                let astart = a64_u32_i64(ins.op1)
+                let acount = a64_u32_i64(ins.op2)
+                for ai in 0..acount {
+                    let arm_id = cur.extra_at(astart + ai) catch { continue }
+                    let arm_idx = a64_u32_i64(arm_id)
+                    if arm_idx < 0 || arm_idx >= insts_len { continue }
+                    let arm = cur.inst_row(insts_start + arm_idx) catch { continue }
+                    if arm.opcode != CBPIR_OP_MATCH_ARM { continue }
+                    if (arm.flags & CBPIR_IF_AUX_A) != 0 {
+                        push_depth_if_higher(inst_q, inst_depth, result_to_inst, insts_len, arm.op0, id)
+                    } else {
+                        push_blk_if_higher(blk_q, blk_depth, blocks_len, a64_u32_i64(arm.op0), id)
+                    }
+                }
+                continue
+            }
+            if op == CBPIR_OP_DEFER {
+                if ins.op0 != CBPIR_NONE {
+                    push_blk_if_higher(blk_q, blk_depth, blocks_len, a64_u32_i64(ins.op0), id)
+                }
+                continue
+            }
+            if op == CBPIR_OP_TRY || op == CBPIR_OP_CATCH || op == CBPIR_OP_ORELSE ||
+                op == CBPIR_OP_WITH_EXPR || op == CBPIR_OP_SET || op == CBPIR_OP_UPDATE ||
+                op == CBPIR_OP_EXPR_STMT || op == CBPIR_OP_ASSERT ||
+                op == CBPIR_OP_ARRAY_GET || op == CBPIR_OP_ARRAY_SET || op == CBPIR_OP_ARRAY_WITH ||
+                op == CBPIR_OP_ARRAY_SUB || op == CBPIR_OP_SLICE_INDEX || op == CBPIR_OP_SLICE_SUB ||
+                op == CBPIR_OP_STRING_SUB || op == CBPIR_OP_SLICE_LEN {
+                targs.clear()
+                cur.parse_tagged_args(ins.op0, ins.op1, targs) catch { continue }
+                for ti in 0..targs.len() {
+                    let a = targs.index_get(ti)
+                    if a.tag == CBPIR_XTAG_VALUE {
+                        push_depth_if_higher(inst_q, inst_depth, result_to_inst, insts_len, a.payload, id)
+                    } else if a.tag == CBPIR_XTAG_BLOCK {
+                        push_blk_if_higher(blk_q, blk_depth, blocks_len, a64_u32_i64(a.payload), id)
+                    }
+                }
+                continue
+            }
+            if op == CBPIR_OP_CALL || op == CBPIR_OP_CALL_RESOLVED {
+                let astart = a64_u32_i64(ins.op0)
+                let argc = a64_u32_i64(ins.op1)
+                for ai in 0..argc {
+                    let arg_id = cur.extra_at(astart + ai) catch { continue }
+                    push_depth_if_higher(inst_q, inst_depth, result_to_inst, insts_len, arg_id, id)
+                }
+                continue
+            }
+            if op == CBPIR_OP_LET {
+                push_depth_if_higher(inst_q, inst_depth, result_to_inst, insts_len, ins.op1, id)
+                continue
+            }
+            if op == CBPIR_OP_ADD || op == CBPIR_OP_SUB || op == CBPIR_OP_MUL || op == CBPIR_OP_DIV ||
+                op == CBPIR_OP_REM || op == CBPIR_OP_EQ || op == CBPIR_OP_NE || op == CBPIR_OP_LT ||
+                op == CBPIR_OP_LE || op == CBPIR_OP_GT || op == CBPIR_OP_GE || op == CBPIR_OP_BIT_AND ||
+                op == CBPIR_OP_BIT_OR || op == CBPIR_OP_BIT_XOR || op == CBPIR_OP_SHL || op == CBPIR_OP_SHR ||
+                op == CBPIR_OP_LOG_AND || op == CBPIR_OP_LOG_OR || op == CBPIR_OP_INTOP ||
+                op == CBPIR_OP_STORE {
+                push_depth_if_higher(inst_q, inst_depth, result_to_inst, insts_len, ins.op0, id)
+                push_depth_if_higher(inst_q, inst_depth, result_to_inst, insts_len, ins.op1, id)
+                continue
+            }
+            if op == CBPIR_OP_COPY || op == CBPIR_OP_NEG || op == CBPIR_OP_NOT || op == CBPIR_OP_BIT_NOT ||
+                op == CBPIR_OP_CAST || op == CBPIR_OP_BITCAST || op == CBPIR_OP_WIDEN ||
+                op == CBPIR_OP_LOAD || op == CBPIR_OP_DEREF || op == CBPIR_OP_FIELD ||
+                op == CBPIR_OP_RETURN || op == CBPIR_OP_BRANCH_HINT || op == CBPIR_OP_WRAP {
+                push_depth_if_higher(inst_q, inst_depth, result_to_inst, insts_len, ins.op0, id)
+                continue
+            }
+        }
+    }
+    return inst_depth
+}
+
+pub fn analyze_arm64_promotions(cur: CbpirCursor, fd: CbpirFuncDecl, pod: CbpirPod,
+                                is_raw_ssa: bool, large_abi: bool,
+                                result_to_inst: DomainVec[u32]) -> Result[Arm64PromotionPlan, DirectError] {
+    if is_raw_ssa || pod.blocks_len == 0 || pod.insts_len == 0 {
+        return Ok(Arm64PromotionPlan.empty())
+    }
+    let insts_len = a64_u32_i64(pod.insts_len)
+    let insts_start = a64_u32_i64(pod.insts_start)
+
+    // Fast O(N) pre-scan: skip depth analysis and map allocation when no loops or locals exist.
+    let mut has_loop = false
+    let mut has_local = fd.params_len > 0
+    for i in 0..insts_len {
+        let op = (cur.inst_row(insts_start + i)?).opcode
+        if op == CBPIR_OP_FOR || op == CBPIR_OP_WHILE {
+            has_loop = true
+            has_local = true
+        } else if op == CBPIR_OP_LET {
+            has_local = true
+        }
+    }
+    if !has_local {
+        return Ok(Arm64PromotionPlan.empty())
+    }
+
+    let targs = DomainVec[TaggedArg].new()
+    defer targs.drop()
+
+    // Stage 1: Single-pass O(N) loop-depth tagging & candidate/escape analysis.
+    let inst_depth = if has_loop {
+        compute_inst_depths(cur, pod, result_to_inst, targs)
+    } else {
+        DomainVec[i32].new()
+    }
+    defer inst_depth.drop()
+
+    let total_vol = insts_len + a64_u32_i64(fd.params_len)
+    let use_map = total_vol > 64
+    let cands = DomainVec[PromoCand].with_capacity(if use_map { 32 } else { 12 })
+    defer cands.drop()
+    let sym_map: Option[DomainMap[u32, i64]] = if use_map {
+        Some(DomainMap[u32, i64].with_capacity(if total_vol > 64 { 64 } else { 32 }))
+    } else {
+        None
+    }
+    defer { if let Some(m) = sym_map { m.drop() } }
+
+    let borrowed = (fd.flags & CBPIR_FN_BORROW_MUT_SELF) != 0
+    for pi in 0..a64_u32_i64(fd.params_len) {
+        let pm = cur.field_row(a64_u32_i64(fd.params_start) + pi)?
+        if pm.name_sym == CBPIR_NONE { continue }
+        let addr = (pi == 0 && borrowed) || (pm.flags & CBPIR_FIELDF_SCOPED_MUT) != 0
+        let large_param = !addr && large_abi && (kova_copy(cur, pm.type_id, false)?)
+        let idx = get_or_add_sym_cand(cands, sym_map, pm.name_sym)
+        let mut cm = cands
+        let mut e = cm.index_get(idx)
+        e.decl_count += 1
+        e.is_param = true
+        if addr || large_param || !is_valid_local_name(cur, pm.name_sym) {
+            e.disqualified = true
+        } else if let Some(info) = scalar_promo_info(cur, pm.type_id) {
+            e.type_id = pm.type_id
+            e.size = info.size
+            e.is_float = info.is_float
+            e.is_signed = info.is_signed
+            e.is_bool = info.is_bool
+        } else {
+            e.disqualified = true
+        }
+        cm.index_set(idx, e)
+    }
+
+    for i in 0..insts_len {
+        let ins = cur.inst_row(insts_start + i)?
+        let op = ins.opcode
+        let d: i32 = if has_loop { inst_depth.index_get(i) } else { 0 }
+        let w = loop_depth_weight(d)
+
+        if op == CBPIR_OP_LET {
+            let sym = ins.op0
+            let idx = get_or_add_sym_cand(cands, sym_map, sym)
+            let mut cm = cands
+            let mut e = cm.index_get(idx)
+            e.decl_count += 1
+            e.score += w
+            if !is_valid_local_name(cur, sym) {
+                e.disqualified = true
+            } else {
+                let mut tid = ins.op2
+                if tid == CBPIR_NONE {
+                    let init_idx = resolve_inst_idx(result_to_inst, insts_len, ins.op1)
+                    if init_idx >= 0 {
+                        tid = (cur.inst_row(insts_start + init_idx)?).type_id
+                    }
+                }
+                if let Some(info) = scalar_promo_info(cur, tid) {
+                    e.type_id = tid
+                    e.size = info.size
+                    e.is_float = info.is_float
+                    e.is_signed = info.is_signed
+                    e.is_bool = info.is_bool
+                } else {
+                    e.disqualified = true
+                }
+            }
+            cm.index_set(idx, e)
+            continue
+        }
+
+        if op == CBPIR_OP_VAR {
+            add_sym_score(cands, sym_map, ins.op0, w)
+            continue
+        }
+
+        if op == CBPIR_OP_SET {
+            targs.clear()
+            cur.parse_tagged_args(ins.op0, ins.op1, targs)?
+            if targs.len() >= 1 {
+                let t0 = targs.index_get(0)
+                if t0.tag == CBPIR_XTAG_SYM || t0.tag == CBPIR_XTAG_BINDING {
+                    add_sym_score(cands, sym_map, t0.payload, w)
+                } else {
+                    disqualify_place_root(cur, pod, result_to_inst, cands, sym_map, targs, t0.payload)
+                }
+            }
+            continue
+        }
+
+        if op == CBPIR_OP_UPDATE {
+            targs.clear()
+            cur.parse_tagged_args(ins.op0, ins.op1, targs)?
+            let idx_off: i64 = if targs.len() >= 3 && targs.index_get(0).tag == CBPIR_XTAG_SYM { 1 } else { 0 }
+            if targs.len() > idx_off {
+                let tgt = targs.index_get(idx_off)
+                if tgt.tag == CBPIR_XTAG_SYM || tgt.tag == CBPIR_XTAG_BINDING {
+                    add_sym_score(cands, sym_map, tgt.payload, 2 * w)
+                } else {
+                    disqualify_place_root(cur, pod, result_to_inst, cands, sym_map, targs, tgt.payload)
+                }
+            }
+            continue
+        }
+
+        if op == CBPIR_OP_FOR {
+            targs.clear()
+            cur.parse_tagged_args(ins.op0, ins.op1, targs)?
+            let mut bind_sym: u32 = CBPIR_NONE
+            let mut bind_tid: u32 = CBPIR_NONE
+            let mut start_id: u32 = CBPIR_NONE
+            let mut end_id: u32 = CBPIR_NONE
+            if targs.len() >= 5 && targs.index_get(3).tag == CBPIR_XTAG_BINDING && targs.index_get(4).tag == CBPIR_XTAG_BLOCK {
+                start_id = targs.index_get(0).payload
+                end_id = targs.index_get(1).payload
+                bind_sym = targs.index_get(3).payload
+                bind_tid = targs.index_get(3).extra
+            } else if targs.len() >= 4 && targs.index_get(3).tag == CBPIR_XTAG_BLOCK {
+                bind_sym = targs.index_get(0).payload
+                bind_tid = targs.index_get(0).extra
+                start_id = targs.index_get(1).payload
+                end_id = targs.index_get(2).payload
+            } else if targs.len() >= 3 {
+                bind_sym = targs.index_get(0).payload
+                bind_tid = targs.index_get(0).extra
+                end_id = targs.index_get(1).payload
+            }
+            if bind_tid == CBPIR_NONE && start_id != CBPIR_NONE {
+                let sidx = resolve_inst_idx(result_to_inst, insts_len, start_id)
+                if sidx >= 0 { bind_tid = (cur.inst_row(insts_start + sidx)?).type_id }
+            }
+            let body_w = loop_depth_weight(d + 1)
+            if bind_sym != CBPIR_NONE {
+                let cidx = get_or_add_sym_cand(cands, sym_map, bind_sym)
+                let mut cm = cands
+                let mut e = cm.index_get(cidx)
+                e.decl_count += 1
+                e.score += 2 * body_w
+                if !is_valid_local_name(cur, bind_sym) {
+                    e.disqualified = true
+                } else if let Some(info) = scalar_promo_info(cur, bind_tid) {
+                    if !info.is_float && !info.is_bool {
+                        e.type_id = bind_tid
+                        e.size = info.size
+                        e.is_float = false
+                        e.is_signed = info.is_signed
+                        e.is_bool = false
+                    } else {
+                        e.disqualified = true
+                    }
+                } else {
+                    e.disqualified = true
+                }
+                cm.index_set(cidx, e)
+            }
+            // Promote non-constant FOR loop end bound only when the induction var is eligible,
+            // avoiding reserving a callee-saved GPR pair for a fallback stack loop.
+            let mut bind_eligible = false
+            if bind_sym != CBPIR_NONE {
+                if let Some(bidx) = find_sym_cand(cands, sym_map, bind_sym) {
+                    let be = cands.index_get(bidx)
+                    bind_eligible = !be.disqualified && be.decl_count == 1 && be.type_id != CBPIR_NONE
+                }
+            }
+            let mut end_is_const = false
+            let eidx = resolve_inst_idx(result_to_inst, insts_len, end_id)
+            if eidx >= 0 {
+                end_is_const = (cur.inst_row(insts_start + eidx)?).opcode == CBPIR_OP_CONST
+            }
+            if bind_eligible && !end_is_const {
+                if let Some(info) = scalar_promo_info(cur, bind_tid) {
+                    if !info.is_float && !info.is_bool {
+                        let mut cm = cands
+                        cm.push(PromoCand {
+                            name_sym: CBPIR_NONE,
+                            is_for_end: true,
+                            for_inst_local: builtin.truncate[u32](i),
+                            type_id: bind_tid,
+                            size: info.size,
+                            is_float: false,
+                            is_signed: info.is_signed,
+                            is_bool: false,
+                            decl_count: 1,
+                            disqualified: false,
+                            is_param: false,
+                            score: body_w,
+                        })
+                    }
+                }
+            }
+            continue
+        }
+
+        if op == CBPIR_OP_MATCH_ARM {
+            let meta = a64_u32_i64(ins.op2)
+            let count = a64_u32_i64(cur.extra_at(meta + 3)?)
+            let mut cursor = meta + 4
+            for _ in 0..count {
+                if (cur.extra_at(cursor)?) != CBPIR_XTAG_BINDING { cursor += 2; continue }
+                let sym = cur.extra_at(cursor + 1)?
+                disqualify_sym(cands, sym_map, sym)
+                cursor += 3
+            }
+            continue
+        }
+
+        if op == CBPIR_OP_CATCH {
+            targs.clear()
+            cur.parse_tagged_args(ins.op0, ins.op1, targs)?
+            for ti in 1..targs.len() {
+                let a = targs.index_get(ti)
+                if a.tag == CBPIR_XTAG_SYM || a.tag == CBPIR_XTAG_BINDING {
+                    disqualify_sym(cands, sym_map, a.payload)
+                }
+            }
+            continue
+        }
+
+        if op == CBPIR_OP_ADDR_LOCAL {
+            if ins.op1 == 0 {
+                disqualify_sym(cands, sym_map, ins.op0)
+            }
+            disqualify_place_root(cur, pod, result_to_inst, cands, sym_map, targs, ins.op0)
+            continue
+        }
+
+        if op == CBPIR_OP_ADDRESS_OF {
+            disqualify_sym(cands, sym_map, ins.op0)
+            disqualify_place_root(cur, pod, result_to_inst, cands, sym_map, targs, ins.op0)
+            continue
+        }
+
+        if op == CBPIR_OP_FIELD {
+            disqualify_place_root(cur, pod, result_to_inst, cands, sym_map, targs, ins.op0)
+            continue
+        }
+
+        if op == CBPIR_OP_ARRAY_GET || op == CBPIR_OP_ARRAY_SET ||
+            op == CBPIR_OP_ARRAY_WITH || op == CBPIR_OP_ARRAY_SUB {
+            targs.clear()
+            cur.parse_tagged_args(ins.op0, ins.op1, targs)?
+            if targs.len() >= 1 {
+                disqualify_place_root(cur, pod, result_to_inst, cands, sym_map, targs, targs.index_get(0).payload)
+            }
+            continue
+        }
+
+        if op == CBPIR_OP_CALL || op == CBPIR_OP_CALL_RESOLVED {
+            let is_sym = (ins.flags & CBPIR_IF_AUX_A) != 0
+            if !is_sym {
+                let callee_id = a64_u32_i64(ins.op2)
+                if callee_id >= 0 && callee_id < cur.func_count {
+                    let cf = cur.func_row(callee_id)?
+                    let cname = cur.sym_str(cf.name_sym)?
+                    let c_borrowed = (cf.flags & CBPIR_FN_BORROW_MUT_SELF) != 0
+                    let addr_helper = str_starts_with_ascii(cname, "$scoped_mut.address.") ||
+                        str_starts_with_ascii(cname, "$ffi.slice_ptr.")
+                    let astart = a64_u32_i64(ins.op0)
+                    let argc = a64_u32_i64(ins.op1)
+                    for ai in 0..argc {
+                        let aid = cur.extra_at(astart + ai)?
+                        let scoped = ai < a64_u32_i64(cf.params_len) &&
+                            ((cur.field_row(a64_u32_i64(cf.params_start) + ai)?).flags & CBPIR_FIELDF_SCOPED_MUT) != 0
+                        if addr_helper || (ai == 0 && c_borrowed) || scoped {
+                            disqualify_place_root(cur, pod, result_to_inst, cands, sym_map, targs, aid)
+                        }
+                    }
+                }
+            }
+            continue
+        }
+    }
+
+    // Stage 2: Promotion Select — rank eligible GPR and FP candidates descending by score.
+    // Fixed stack arrays avoid heap allocations for winner selection (`G <= 5`, `F <= 4`).
+    let mut gpr_w: [10]i64 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let mut gpr_len: i64 = 0
+    let mut fp_w: [8]i64 = [0, 0, 0, 0, 0, 0, 0, 0]
+    let mut fp_len: i64 = 0
+
+    for ci in 0..cands.len() {
+        let e = cands.index_get(ci)
+        if e.disqualified || e.decl_count != 1 || e.type_id == CBPIR_NONE { continue }
+        if e.score < ARM64_PROMO_MIN_SCORE { continue }
+        if e.is_float {
+            let mut pos = fp_len
+            while pos > 0 {
+                if e.score > cands.index_get(fp_w[pos - 1]).score { pos -= 1 } else { break }
+            }
+            if pos >= 8 { continue }
+            if fp_len < 8 { fp_len += 1 }
+            let mut shift = fp_len - 1
+            while shift > pos { fp_w[shift] = fp_w[shift - 1]; shift -= 1 }
+            fp_w[pos] = ci
+        } else {
+            let mut pos = gpr_len
+            while pos > 0 {
+                if e.score > cands.index_get(gpr_w[pos - 1]).score { pos -= 1 } else { break }
+            }
+            if pos >= 10 { continue }
+            if gpr_len < 10 { gpr_len += 1 }
+            let mut shift = gpr_len - 1
+            while shift > pos { gpr_w[shift] = gpr_w[shift - 1]; shift -= 1 }
+            gpr_w[pos] = ci
+        }
+    }
+
+    let gpr_count = builtin.truncate[i32](gpr_len)
+    let fp_count = builtin.truncate[i32](fp_len)
+    let entries = DomainVec[PromotedLocal].with_capacity(gpr_len + fp_len)
+    for gi in 0..gpr_len {
+        let c = cands.index_get(gpr_w[gi])
+        let slot = builtin.truncate[i32](gi)
+        entries.push(PromotedLocal {
+            name_sym: c.name_sym,
+            is_for_end: c.is_for_end,
+            for_inst_local: c.for_inst_local,
+            storage: LocalStorage.Gpr(callee_gpr_reg(slot)),
+            dwarf_reg: callee_gpr_dwarf(slot),
+            type_id: c.type_id,
+            size: c.size,
+            is_float: false,
+            is_signed: c.is_signed,
+            is_bool: c.is_bool,
+            score: c.score,
+        })
+    }
+    for fi in 0..fp_len {
+        let c = cands.index_get(fp_w[fi])
+        let slot = builtin.truncate[i32](fi)
+        entries.push(PromotedLocal {
+            name_sym: c.name_sym,
+            is_for_end: c.is_for_end,
+            for_inst_local: c.for_inst_local,
+            storage: LocalStorage.Fpr(callee_fp_reg(slot)),
+            dwarf_reg: callee_fp_dwarf(slot),
+            type_id: c.type_id,
+            size: c.size,
+            is_float: true,
+            is_signed: true,
+            is_bool: false,
+            score: c.score,
+        })
+    }
+
+    return Ok(Arm64PromotionPlan {
+        gpr_count: gpr_count,
+        fp_count: fp_count,
+        gpr_pairs: arm64_gpr_pair_count(gpr_count),
+        fp_pairs: arm64_fp_pair_count(fp_count),
+        entries: entries,
+    })
+}
