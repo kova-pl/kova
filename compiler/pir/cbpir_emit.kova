@@ -101,9 +101,25 @@ fn slot(fid: u32, id: u32, stmt: bool) -> String {
 
 pub fn pco_prepare(hir: TypedHir, ctx: PcoContext, evidence: DomainVec[PcoEvidence],
                    attrs: DomainMap[String, String]) -> bool {
-    let mut table = VerifiedFactTable.new()
+    let verifier_facts = DomainMap[String, VerifiedFactV1].new()
+    defer verifier_facts.drop()
     for item in evidence {
-        let fact = item.fact
+        if manager_operation(item.fact.fact_kind) != "" { return false }
+        if verifier_facts.insert(item.fact.site_key.format(), item.fact).is_some() { return false }
+    }
+    return pco_prepare_verified(hir, ctx, verifier_facts, evidence, attrs)
+}
+
+// Consumes a verifier-owned DomainMap of VerifiedFactV1 directly (never
+// reconstructed from untrusted rows) and validates full Manager VC bindings.
+pub fn pco_prepare_verified(hir: TypedHir, ctx: PcoContext,
+                            verifier_facts: DomainMap[String, VerifiedFactV1],
+                            evidence: DomainVec[PcoEvidence],
+                            attrs: DomainMap[String, String]) -> bool {
+    let mut table = VerifiedFactTable.new()
+    for i in 0..verifier_facts.iter_len() {
+        let entry = verifier_facts.iter_get(i)
+        let fact = entry.value
         if !table.insert(move fact) { return false }
     }
     for item in evidence {
@@ -112,8 +128,12 @@ pub fn pco_prepare(hir: TypedHir, ctx: PcoContext, evidence: DomainVec[PcoEviden
             let f = hir.funcs.get(hir_i64(item.function_id)) ?? { return false }
             let body = hir.bodies.get(hir_i64(f.body_id)) ?? { return false }
             let guard = manager_guard(hir, ctx, body) ?? { return false }
+            let m = hir.manager_contracts.get(hir_i64(guard.provider)) ?? { return false }
+            let script = guard.prefix + "(assert (not " + guard.theorem + "))\n(check-sat)\n"
             if guard.rejection != "" || item.hir_site_id != guard.second ||
-               !pco_accept(table, item, guard.site, ctx) { return false }
+               guard.identity.sub_operation != m.contract_digest ||
+               !pco_accept_manager(table, item, guard.site, ctx, guard.guard_id,
+                                   m.contract_digest, guard.identity.path_digest, script) { return false }
             if attrs.insert(slot(item.function_id, guard.second, false), guard.guard_id).is_some() { return false }
             continue
         }

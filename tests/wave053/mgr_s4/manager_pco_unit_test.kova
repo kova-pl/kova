@@ -1,8 +1,9 @@
 package manager_pco_unit_test
 
-import stage1.pir.pco_plan.{ManagerEvent, ManagerState, PcoContext, PcoEvidence, manager_abi, pco_accept, pco_build_site_key}
+import stage1.pir.pco_plan.{ManagerEvent, ManagerState, PcoContext, PcoEvidence, manager_abi, pco_accept, pco_accept_manager, pco_build_site_key}
 import stage1.verify.proof_api.{Coverage, FactKind, ManagerGuardIdentity, ProofKind, ProofOutcomeV1, SiteKey, TrustMode, VcDescriptorV1, Verdict, VerifiedFactTable, VerifiedFactV1, manager_operation, predicate_name}
 import std.collections.{Vec}
+import std.crypto.{blake3_hex}
 
 fn ctx(ptr_bytes: u32) -> PcoContext {
     return PcoContext {
@@ -21,7 +22,7 @@ fn guard_identity(version: i64, footprint: i64) -> ManagerGuardIdentity {
         operands: "/0/1",
         owner_version: version,
         footprint_version: footprint,
-        sub_operation: "contract-digest-v1",
+        sub_operation: "hir-contract-v1",
         manager_type: "u64",
         resource_type: "u64",
         type_arguments: "",
@@ -31,7 +32,7 @@ fn guard_identity(version: i64, footprint: i64) -> ManagerGuardIdentity {
     }
 }
 
-fn manager_evidence(site: SiteKey, deps: String, consistent: bool) -> Option[PcoEvidence] {
+fn fabricated_evidence(site: SiteKey, deps: String) -> Option[PcoEvidence] {
     let vc = VcDescriptorV1.new("guard-v1", site, site.operation_kind, "(assert true)",
         Vec[String].new(), Vec[String].new(), "manager-pco/v1", "policy-v1", 1000)
     let fact = VerifiedFactV1.from_vc(vc, true) ?? { return None }
@@ -51,10 +52,60 @@ fn manager_evidence(site: SiteKey, deps: String, consistent: bool) -> Option[Pco
         hir_site_id: 42,
         fact: fact,
         outcome: outcome,
-        provider_evidence: "provider-ev-v1",
-        provider_graph: "provider-graph-v1",
-        contract_digest: "contract-v1",
-        cleanup_digest: "cleanup-v1",
+        provider_evidence: "arbitrary-ev",
+        provider_graph: "arbitrary-graph",
+        contract_digest: "arbitrary-contract",
+        hir_contract_digest: "hir-contract-v1",
+        provider_implementation: "arbitrary-impl",
+        policy_digest: "arbitrary-policy",
+        solver_version: "4.12.0",
+        cleanup_digest: "arbitrary-cleanup",
+        premises_consistent: true,
+    })
+}
+
+fn bound_manager_evidence(site: SiteKey, c: PcoContext, guard_id: String, hir_contract: String,
+                          path_digest: String, script: String, consistent: bool) -> Option[PcoEvidence] {
+    let solver = "z3"
+    let version = "4.13.0"
+    let policy = blake3_hex("manager-pco/v1/" + c.config + solver + version)
+    let contract = "provider-contract-v1"
+    let prov_ev = "provider-ev-v1"
+    let prov_graph = "provider-graph-v1"
+    let prov_impl = "provider-impl-v1"
+    let cleanup = blake3_hex("no-cleanup/v1/" + path_digest + prov_impl)
+    let mut deps = Vec[String].new()
+    deps.push("" + contract)
+    deps.push("" + prov_ev)
+    deps.push("" + prov_graph)
+    deps.push("" + hir_contract)
+    let vc = VcDescriptorV1.new(guard_id, site, site.operation_kind, script,
+        move deps, Vec[String].new(), "manager-pco/v1", policy, 1000)
+    let fact = VerifiedFactV1.from_vc(vc, true) ?? { return None }
+    let outcome = ProofOutcomeV1 {
+        vc_key: vc.vc_key,
+        verdict: Verdict.Proved,
+        proof_kind: ProofKind.Exact,
+        coverage: Coverage.Complete,
+        trust_mode: TrustMode.ModeA,
+        solver_id: solver,
+        elapsed_ms: 1,
+        witness_summary: "",
+        dep_digest: c.dependency_digest,
+    }
+    return Some(PcoEvidence {
+        function_id: 1,
+        hir_site_id: 42,
+        fact: fact,
+        outcome: outcome,
+        provider_evidence: prov_ev,
+        provider_graph: prov_graph,
+        contract_digest: contract,
+        hir_contract_digest: "" + hir_contract,
+        provider_implementation: prov_impl,
+        policy_digest: policy,
+        solver_version: version,
+        cleanup_digest: cleanup,
         premises_consistent: consistent,
     })
 }
@@ -78,7 +129,6 @@ fn fact_kinds_and_site_keys() {
     assert(manager_abi(FactKind.DisjointRegion, "manager.disjoint", 64, false, 8))
     assert(manager_abi(FactKind.DisjointRegion, "manager.disjoint", 32, false, 4))
 
-    // Reject signed predicates, non-positive widths, wrong widths, or mismatched operations.
     assert(!manager_abi(FactKind.ValidEpoch, "manager.epoch", 64, true, 8))
     assert(!manager_abi(FactKind.ValidEpoch, "manager.epoch", 0, false, 8))
     assert(!manager_abi(FactKind.ValidEpoch, "manager.epoch", 32, false, 8))
@@ -98,10 +148,8 @@ fn fact_kinds_and_site_keys() {
         FactKind.DisjointRegion, "", "", 64, false, Some(id))
     assert(epoch.is_some() && live.is_some() && budget.is_some() && disjoint.is_some())
 
-    // Manager FactKinds cannot construct a SiteKey without ManagerGuardIdentity.
     assert(!pco_build_site_key(ctx(8), "pkg", "caller", 1, 0, "expr:5", "manager.epoch",
         FactKind.ValidEpoch, "a/b", "u64", 64, false, None).is_some())
-    // Version bump changes canonical SiteKey digest.
     let bumped = pco_build_site_key(ctx(8), "pkg", "caller", 1, 0, "expr:5", "manager.epoch",
         FactKind.ValidEpoch, "", "", 64, false, Some(guard_identity(1, 0))) ?? { assert(false); return }
     let base = epoch ?? { assert(false); return }
@@ -149,7 +197,6 @@ fn state_invalidation_and_join() {
     rev.invalidate(ManagerEvent.Revoke)
     assert_eq(rev.rejection, "provider_suspended")
 
-    // CFG join intersection retains identical live cells and invalidates any divergence.
     let mut left = ManagerState { kind: FactKind.ValidEpoch, identity: "/0/1", version: 2, footprint: 1 }
     let same = ManagerState { kind: FactKind.ValidEpoch, identity: "/0/1", version: 2, footprint: 1 }
     left.intersect(same)
@@ -172,33 +219,59 @@ fn state_invalidation_and_join() {
     assert_eq(rejected_pred.rejection, "alias_interference")
 }
 
-@test("pco_accept enforces provider evidence, premise consistency, and live revocation")
+@test("PIR acceptance rejects fabricated Manager evidence and enforces cryptographic VC bindings")
 fn manager_acceptance_and_revocation() {
     let c = ctx(8)
+    let id = guard_identity(0, 0)
     let site = pco_build_site_key(c, "pkg", "caller", 1, 0, "expr:42", "manager.epoch",
-        FactKind.ValidEpoch, "", "", 64, false, Some(guard_identity(0, 0))) ?? { assert(false); return }
-    let ev = manager_evidence(site, c.dependency_digest, true) ?? { assert(false); return }
+        FactKind.ValidEpoch, "", "", 64, false, Some(id)) ?? { assert(false); return }
+    let guard_id = blake3_hex("guard/" + site.format())
+    let script = "(set-logic QF_BV)\n(declare-const p0 (_ BitVec 64))\n(assert (not (= p0 p0)))\n(check-sat)\n"
+
+    // 1. Fabricated evidence with trivial VC and arbitrary provider strings MUST be rejected
+    //    by BOTH pco_accept and pco_accept_manager.
+    let fake = fabricated_evidence(site, c.dependency_digest) ?? { assert(false); return }
+    let mut fake_table = VerifiedFactTable.new()
+    let ff = fake.fact
+    assert(fake_table.insert(move ff))
+    assert(!pco_accept(fake_table, fake, site, c))
+    assert(!pco_accept_manager(fake_table, fake, site, c, guard_id, id.sub_operation, id.path_digest, script))
+
+    // 2. Properly bound Manager evidence passes pco_accept_manager ONLY, never ordinary pco_accept.
+    let ev = bound_manager_evidence(site, c, guard_id, id.sub_operation, id.path_digest, script, true) ?? { assert(false); return }
     let mut table = VerifiedFactTable.new()
     let f0 = ev.fact
     assert(table.insert(move f0))
-    assert(pco_accept(table, ev, site, c))
+    assert(!pco_accept(table, ev, site, c))
+    assert(pco_accept_manager(table, ev, site, c, guard_id, id.sub_operation, id.path_digest, script))
 
-    for i in 0..5 {
+    // 3. Tampering ANY provider, contract, policy, cleanup, solver, script, guard_id, or consistency field fails.
+    for i in 0..10 {
         let mut bad = ev
-        if i == 0 { bad.provider_evidence = "" }
-        if i == 1 { bad.provider_graph = "" }
-        if i == 2 { bad.contract_digest = "" }
-        if i == 3 { bad.cleanup_digest = "" }
-        if i == 4 { bad.premises_consistent = false }
-        assert(!pco_accept(table, bad, site, c))
+        if i == 0 { bad.provider_evidence = "tampered" }
+        if i == 1 { bad.provider_graph = "tampered" }
+        if i == 2 { bad.contract_digest = "tampered" }
+        if i == 3 { bad.hir_contract_digest = "tampered" }
+        if i == 4 { bad.provider_implementation = "tampered" }
+        if i == 5 { bad.policy_digest = "tampered" }
+        if i == 6 { bad.cleanup_digest = "tampered" }
+        if i == 7 { bad.solver_version = "unknown" }
+        if i == 8 { bad.premises_consistent = false }
+        if i == 9 { bad.cleanup_digest = "" }
+        assert(!pco_accept_manager(table, bad, site, c, guard_id, id.sub_operation, id.path_digest, script))
     }
+    assert(!pco_accept_manager(table, ev, site, c, "wrong-guard-id", id.sub_operation, id.path_digest, script))
+    assert(!pco_accept_manager(table, ev, site, c, guard_id, "wrong-hir-contract", id.path_digest, script))
+    assert(!pco_accept_manager(table, ev, site, c, guard_id, id.sub_operation, "wrong-path", script))
+    assert(!pco_accept_manager(table, ev, site, c, guard_id, id.sub_operation, id.path_digest, "(assert true)"))
 
+    // 4. Reject bounded proof kind and reject after live VerifiedFactTable revocation.
     let mut bounded = ev
     let mut out = bounded.outcome
     out.proof_kind = ProofKind.Bounded
     bounded.outcome = out
-    assert(!pco_accept(table, bounded, site, c))
+    assert(!pco_accept_manager(table, bounded, site, c, guard_id, id.sub_operation, id.path_digest, script))
 
     assert(table.revoke(site))
-    assert(!pco_accept(table, ev, site, c))
+    assert(!pco_accept_manager(table, ev, site, c, guard_id, id.sub_operation, id.path_digest, script))
 }

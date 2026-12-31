@@ -26,7 +26,7 @@ import stage1.verify.smt_emit.{SmtParamInfo}
 import stage1.verify.verify_receipt.{VERIFY_VERIFIER_VERSION}
 import stage1.verify.z3_runner.{z3_probe_solver_version}
 import stage1.pir.pco_plan.{PcoContext, PcoEvidence}
-import stage1.pir.cbpir_emit.{pco_prepare, pco_site, pco_take_managers}
+import stage1.pir.cbpir_emit.{pco_prepare_verified, pco_site, pco_take_managers}
 import stage1.pir.pco_manager.{private_manager_view, drop_manager_view, manager_physical_sites, has_manager}
 import stage1.verify.proof_api
 import stage1.verify.hir_to_smt.{hir_build_fn_vcs}
@@ -2362,6 +2362,7 @@ pub const QK_PCO_PLAN: u8 = 7
 
 pub struct QueryPcoPlan {
     context: PcoContext,
+    facts: DomainMap[String, VerifiedFactV1],
     rows: DomainVec[PcoEvidence],
     pub facts_digest: u64,
     pub plan_digest: u64,
@@ -2397,7 +2398,7 @@ pub fn query_encode_with_plan(hir: TypedHir, paths: DomainVec[String], contracts
         let entry = hir.attributes.iter_get(i)
         let _ = attrs.insert(entry.key, entry.value)
     }
-    if !pco_prepare(hir, snapshot.context, snapshot.rows, attrs) {
+    if !pco_prepare_verified(hir, snapshot.context, snapshot.facts, snapshot.rows, attrs) {
         return Err("PCO snapshot no longer matches structured HIR")
     }
     let mut view = hir
@@ -2462,6 +2463,7 @@ impl QueryDb {
 
     pub fn clear_proof_facts(self, pid: u32) {
         if let Some(old) = self.proof_queries.remove(pid) {
+            old.facts.drop()
             old.rows.drop()
             self.clear_pkg_artifact(qdb_i64(pid))
             let _ = self.bump_revision()
@@ -2534,9 +2536,19 @@ impl QueryDb {
         if rows.len() == 0 || !self.query_pkg_hir(pid) { return false }
         let ctx = self.query_proof_context(pid)
         let he = self.pkg_hirs.index_get(qdb_i64(pid))
+        let verifier_facts = DomainMap[String, VerifiedFactV1].new()
+        for row in rows {
+            if verifier_facts.insert(row.fact.site_key.format(), row.fact).is_some() {
+                verifier_facts.drop()
+                return false
+            }
+        }
         let attrs = DomainMap[String, String].new()
         defer attrs.drop()
-        if !he.has_hir || he.error_count != 0 || !pco_prepare(he.hir, ctx, rows, attrs) { return false }
+        if !he.has_hir || he.error_count != 0 || !pco_prepare_verified(he.hir, ctx, verifier_facts, rows, attrs) {
+            verifier_facts.drop()
+            return false
+        }
         let keys = DomainVec[String].new()
         defer keys.drop()
         for row in rows { keys.push(row.fact.site_key.format() + row.outcome.vc_key.format()) }
@@ -2545,7 +2557,7 @@ impl QueryDb {
         for key in keys { facts = query_hash_blake3_hex(facts + key) }
         let receipt = query_hash_blake3_hex("pco/v1" + facts)
         let _ = self.proof_queries.insert(pid, QueryPcoPlan {
-            context: ctx, rows: rows.clone(), receipt: receipt,
+            context: ctx, facts: verifier_facts, rows: rows.clone(), receipt: receipt,
             facts_digest: query_blake3_prefix(facts, facts), plan_digest: query_blake3_prefix(receipt, receipt) })
         self.clear_pkg_artifact(qdb_i64(pid))
         let _ = self.bump_revision()
@@ -2574,15 +2586,20 @@ fn build_prove_body(hir: TypedHir, ctx: PcoContext, body: HirBody, solver: Strin
         if let Some(guard) = manager_guard(hir, ctx, body) {
             let mut reason = "unvalidated_lowering"
             if release {
-                match prove_manager(hir, ctx, body, guard, solver) {
-                    Ok(row) => { rows.push(row); reason = "" },
-                    Err(rejection) => { reason = rejection },
+                if solver == "" {
+                    reason = "provider_suspended"
+                } else {
+                    match prove_manager(hir, ctx, body, guard, solver) {
+                        Ok(row) => { rows.push(row); reason = "" },
+                        Err(rejection) => { reason = rejection },
+                    }
                 }
             }
             decisions.push(ManagerDecision { guard: guard, rejection: reason })
             return
         }
     }
+    if solver == "" { return }
     let fid = body.fn_id
     let f = hir.funcs.index_get(hir_i64(fid))
     if f.is_generic || f.is_imported || body.may_suspend || body.has_defer || body.has_errdefer { return }
@@ -2725,6 +2742,7 @@ fn prove_manager(hir: TypedHir, ctx: PcoContext, body: HirBody, guard: ManagerGu
     deps.push(provider.contract)
     deps.push(provider.evidence)
     deps.push(env.dependency)
+    deps.push(guard.identity.sub_operation)
     let vc = VcDescriptorV1.new(guard.guard_id, guard.site, guard.site.operation_kind, script,
         move deps, Vec[String].new(), "manager-pco/v1", policy, 1000)
     let fact = VerifiedFactV1.from_vc(vc, true) ?? { return Err("unvalidated_lowering") }
@@ -2733,6 +2751,8 @@ fn prove_manager(hir: TypedHir, ctx: PcoContext, body: HirBody, guard: ManagerGu
         solver_id: solver, elapsed_ms: solved.elapsed_ms, witness_summary: "", dep_digest: ctx.dependency_digest }
     return Ok(PcoEvidence { function_id: body.fn_id, hir_site_id: guard.second, fact: fact,
         outcome: outcome, premises_consistent: consistent, contract_digest: provider.contract,
+        hir_contract_digest: guard.identity.sub_operation, provider_implementation: provider.implementation,
+        policy_digest: policy, solver_version: version,
         provider_graph: env.dependency, provider_evidence: provider.evidence,
         cleanup_digest: query_hash_blake3_hex("no-cleanup/v1/" + guard.identity.path_digest + provider.implementation) })
 }

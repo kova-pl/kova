@@ -6,7 +6,7 @@ package kova_stage1
 import driver_stdio.{bmeta_quote}
 import host_project_build_link.{hpb_native_target_matches}
 import llvm_ir_lower.{LilLowerOptions}
-import llvm_ir_tv.{tv_resolve_effective_target, tv_validate_artifact}
+import llvm_ir_tv.{PgoReplayMode, PgoReplayReceiptV1, tv_resolve_effective_target, tv_validate_artifact, tv_validate_pgo_replay}
 import stage1.storage.bytes.{DomainBytes}
 import std.fmt.{fmt_i64}
 import kova_hir_model
@@ -49,6 +49,55 @@ pub fn tv_validate_llvm(db: QueryDb, pid: u32, blob: DomainBytes, opts: LilLower
         return tv_validate_artifact(expected, p.receipt, p.rows.len(), blob, opts, ir)
     }
     return tv_validate_artifact(expected, "", 0, blob, opts, ir)
+}
+
+pub fn tv_validate_pgo_llvm(db: QueryDb, pid: u32, blob: DomainBytes, opts: LilLowerOptions,
+                            reference: String, pgo_plan: String, mode: PgoReplayMode,
+                            profiled: String, optimized_object: Option[DomainBytes]) -> Result[PgoReplayReceiptV1, String] {
+    if hir_i64(pid) >= db.pkgs.len() { return Err("TV: missing package") }
+    let target = db.config().target
+    let (effective_triple, effective_ptr_bytes) = tv_resolve_effective_target(opts.target.triple)?
+    if !hpb_native_target_matches(effective_triple, target.triple) ||
+       effective_ptr_bytes != builtin.to[i64](target.ptr_size) {
+        return Err("TV: target differs from HIR layout")
+    }
+    let idx = hir_i64(pid)
+    let he = db.pkg_hirs.index_get(idx)
+    if !he.has_hir || he.error_count != 0 || !db.verify_pkg_deps_green(pid, he.meta.deps) {
+        return Err("TV: stale input HIR")
+    }
+    let paths = DomainVec[String].new()
+    defer paths.drop()
+    for id in db.pkgs.index_get(idx).file_ids { paths.push(db.files.index_get(hir_i64(id)).path) }
+    let plan = db.query_pco_plan(pid)
+    let expected = query_encode_with_plan(he.hir, paths, db.config().emit_contracts, plan)?
+    defer expected.drop()
+    if let Some(p) = plan {
+        return tv_validate_pgo_replay(expected, p.receipt, p.rows.len(), blob, opts, reference,
+            pgo_plan, mode, profiled, optimized_object)
+    }
+    return tv_validate_pgo_replay(expected, "", 0, blob, opts, reference, pgo_plan, mode,
+        profiled, optimized_object)
+}
+
+pub fn build_validate_pgo_translation(db: QueryDb, pid: u32, blob: DomainBytes, opts: LilLowerOptions,
+                                      reference: String, pgo_plan: String, mode: PgoReplayMode,
+                                      profiled: String, optimized_object: Option[DomainBytes]) -> Result[String, String] {
+    let r = tv_validate_pgo_llvm(db, pid, blob, opts, reference, pgo_plan, mode, profiled, optimized_object)?
+    let mode_str = if r.mode == PgoReplayMode.AnnotationOnly { "annotation_only" } else { "training_instrumented" }
+    return Ok("{\"package\":" + bmeta_quote(db.pkgs.index_get(hir_i64(pid)).pkg_name) +
+        ",\"mode\":" + bmeta_quote(mode_str) +
+        ",\"pco_plan_digest\":" + bmeta_quote(r.pco_plan_digest) +
+        ",\"pgo_plan_digest\":" + bmeta_quote(r.pgo_plan_digest) +
+        ",\"reference_digest\":" + bmeta_quote(r.reference_digest) +
+        ",\"output_digest\":" + bmeta_quote(r.output_digest) +
+        ",\"optimized_object_digest\":" + bmeta_quote(r.optimized_object_digest) +
+        ",\"profile_bindings\":" + fmt_i64(r.profile_bindings) +
+        ",\"training_probes\":" + fmt_i64(r.training_probes) +
+        ",\"checked_ops\":" + fmt_i64(r.translation.checked_ops) +
+        ",\"uncovered_ops\":" + fmt_i64(r.translation.uncovered_ops) +
+        ",\"consumed_fact_count\":" + fmt_i64(r.translation.consumed_fact_count) +
+        ",\"passed\":" + (if r.passed { "true" } else { "false" }) + "}")
 }
 
 pub fn build_validate_translation(db: QueryDb, pid: u32, blob: DomainBytes, opts: LilLowerOptions,

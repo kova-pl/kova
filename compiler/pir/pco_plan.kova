@@ -4,6 +4,7 @@ package stage1.pir.pco_plan
 
 import stage1.verify.proof_api
 import std.collections.{Vec}
+import std.crypto.{blake3_hex}
 import std.fmt.{fmt_i64}
 
 pub struct PcoContext {
@@ -34,12 +35,17 @@ pub struct PcoEvidence {
     pub provider_evidence: String = "",
     pub provider_graph: String = "",
     pub contract_digest: String = "",
+    pub hir_contract_digest: String = "",
+    pub provider_implementation: String = "",
+    pub policy_digest: String = "",
+    pub solver_version: String = "",
     pub cleanup_digest: String = "",
     pub premises_consistent: bool,
 }
 
-// Populate a fresh table for each lowering. Duplicate publication is an
-// ambiguous snapshot, even when one of the conflicting entries is inactive.
+// Ordinary (non-Manager) PCO acceptance. Manager predicates require live
+// verifier-owned authority and full guard/provider VC reconstruction via
+// pco_accept_manager; reject them unconditionally here.
 pub fn pco_accept(table: VerifiedFactTable, evidence: PcoEvidence,
                   expected: SiteKey, ctx: PcoContext) -> bool {
     if ctx.source_digest == "" || ctx.dependency_digest == "" || ctx.config == "" { return false }
@@ -47,13 +53,52 @@ pub fn pco_accept(table: VerifiedFactTable, evidence: PcoEvidence,
     // reject all overflow facts for other pointer widths at this boundary.
     if ctx.pointer_bytes != 8 && expected.fact_kind == Some(FactKind.NoOverflow) { return false }
     let kind = expected.fact_kind ?? { return false }
-    if manager_operation(kind) != "" && (!manager_abi(kind, expected.operation_kind,
-        expected.bit_width, expected.signedness, ctx.pointer_bytes) || evidence.provider_evidence == "" ||
-        evidence.provider_graph == "" || evidence.contract_digest == "" || evidence.cleanup_digest == "" ||
-        evidence.outcome.proof_kind != ProofKind.Exact) { return false }
+    if manager_operation(kind) != "" { return false }
     if evidence.fact.site_key.format() != expected.format() || evidence.fact.fact_kind != kind { return false }
     let row = table.lookup(expected) ?? { return false }
     if row[0].proof_vc_key.format() != evidence.fact.proof_vc_key.format() { return false }
+    return check_evidence(row[0], evidence.outcome, expected, ctx.target,
+        evidence.outcome.dep_digest == ctx.dependency_digest, evidence.premises_consistent).eligible
+}
+
+// Manager PCO acceptance requires a verifier-owned VerifiedFactTable and
+// independently reconstructs the guard ID, policy digest, cleanup digest,
+// provider dependency closure, and VcDescriptorV1 key from typed HIR inputs.
+pub fn pco_accept_manager(table: VerifiedFactTable, evidence: PcoEvidence, expected: SiteKey,
+                          ctx: PcoContext, guard_id: String, hir_contract_digest: String,
+                          path_digest: String, expected_script: String) -> bool {
+    if ctx.source_digest == "" || ctx.dependency_digest == "" || ctx.config == "" { return false }
+    let kind = expected.fact_kind ?? { return false }
+    if manager_operation(kind) == "" || !manager_abi(kind, expected.operation_kind,
+        expected.bit_width, expected.signedness, ctx.pointer_bytes) { return false }
+    if guard_id == "" || hir_contract_digest == "" || path_digest == "" || expected_script == "" ||
+       evidence.provider_evidence == "" || evidence.provider_graph == "" ||
+       evidence.contract_digest == "" || evidence.provider_implementation == "" ||
+       evidence.policy_digest == "" || evidence.cleanup_digest == "" ||
+       evidence.outcome.solver_id == "" || evidence.solver_version == "" ||
+       evidence.solver_version == "unknown" { return false }
+    if guard_id != blake3_hex("guard/" + expected.format()) { return false }
+    if evidence.hir_contract_digest != hir_contract_digest { return false }
+    let expected_policy = blake3_hex("manager-pco/v1/" + ctx.config +
+        evidence.outcome.solver_id + evidence.solver_version)
+    if evidence.policy_digest != expected_policy { return false }
+    let expected_cleanup = blake3_hex("no-cleanup/v1/" + path_digest + evidence.provider_implementation)
+    if evidence.cleanup_digest != expected_cleanup { return false }
+    if evidence.fact.site_key.format() != expected.format() || evidence.fact.fact_kind != kind { return false }
+    if evidence.outcome.proof_kind != ProofKind.Exact || evidence.outcome.trust_mode != TrustMode.ModeA ||
+       evidence.outcome.coverage != Coverage.Complete { return false }
+    let mut deps = Vec[String].new()
+    deps.push(evidence.contract_digest)
+    deps.push(evidence.provider_evidence)
+    deps.push(evidence.provider_graph)
+    deps.push(hir_contract_digest)
+    let rebuilt = VcDescriptorV1.new(guard_id, expected, expected.operation_kind, expected_script,
+        move deps, Vec[String].new(), "manager-pco/v1", expected_policy, 1000)
+    let expected_vc = rebuilt.vc_key.format()
+    if evidence.fact.proof_vc_key.format() != expected_vc ||
+       evidence.outcome.vc_key.format() != expected_vc { return false }
+    let row = table.lookup(expected) ?? { return false }
+    if row[0].proof_vc_key.format() != expected_vc { return false }
     return check_evidence(row[0], evidence.outcome, expected, ctx.target,
         evidence.outcome.dep_digest == ctx.dependency_digest, evidence.premises_consistent).eligible
 }

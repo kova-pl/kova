@@ -63,17 +63,26 @@ rejection; any mismatch invalidates the cell.
    Mode A exact coverage with no trusted premises or axioms, checks real Z3
    premise consistency (`premises_consistent`) on the guarded prefix, and proves
    the repeated-guard theorem.
-3. `pco_prepare` (`compiler/pir/cbpir_emit.kova`) inserts a single-use guard
-   token into a private HIR attribute view.
+3. `pco_prepare_verified` (`compiler/pir/cbpir_emit.kova`) consumes the
+   verifier-owned `VerifiedFactTable` directly (never reconstructing it from
+   untrusted rows), calls `pco_accept_manager` to independently reconstruct the
+   `guard_id`, policy digest, cleanup digest, provider dependency closure, and
+   `VcDescriptorV1` key from typed HIR inputs, and inserts a single-use guard
+   token into a private HIR attribute view. Both `pco_accept` and `pco_prepare`
+   reject Manager predicates outright.
 4. `pco_take_managers` and `specialize_manager` (`compiler/pir/pco_manager.kova`)
    clone a private HIR table view (`private_manager_view`) and synthesize a
-   compiler-private, non-public specialization named
-   `kova_fn_callee_verified_<predicate>_<site_key>` for the approved call site
-   only. The original checked callee is never mutated, so unrelated unverified
-   callers continue calling the checked definition.
+   compiler-private, prunable-local specialization named
+   `kova_fn_callee_verified$m$<predicate>_<site_key>` for the approved call site
+   only. Using the compiler's `$m$` prunable-local convention ensures strict
+   LLVM `InternalLinkage` (`define internal`, never `weak_odr`), preventing
+   other objects in the same link from resolving the elided helper while leaving
+   the original checked callee untouched for unverified callers.
 5. `manager_physical_sites` decodes the emitted CBPIR blob and verifies that
-   every accepted Manager row maps to exactly one non-public specialization
-   called once by its owning caller alongside at least one checked call.
+   every accepted Manager row maps to exactly one prunable-local specialization
+   (`cgu_is_prunable_local`) called once by its owning caller alongside at least
+   one checked call; `tv_validate_artifact` additionally enforces `define internal`
+   linkage in emitted LLVM IR.
 
 ## 4. OptimizationEvidenceManifestV1 audit receipts
 
@@ -104,20 +113,28 @@ without importing Layer-4 PGO codecs:
    sanitizer builds, or missing plan digests.
 2. Checks exact permitted deltas line-by-line between reference and
    profile-aware LLVM IR without stripping arbitrary metadata or instructions:
-   - `AnnotationOnly`: permits only exact `!kova.pgo !{i32 <1|2>}` function
-     temperature annotations on `define` lines and `, !kova.pgo !{i32 <y>, i32 <n>}`
+   - `AnnotationOnly`: permits only exact `!kova.pgo !{i32 2048}` (`CBPIR_FN_HOT`)
+     or `!kova.pgo !{i32 4096}` (`CBPIR_FN_COLD`) function temperature
+     annotations on `define` lines and `, !kova.pgo !{i32 <y>, i32 <n>}`
      weights on `br i1` lines.
    - `TrainingInstrumented`: verifies all reference lines appear verbatim in
-     order and permits only exact `@kova_train_hit` / `@kova_train_register` /
-     `@keel_perf_counters_reset` probes and `@.kpgo.*` globals/declarations.
-3. Separately binds `translation` (pre-optimization coverage and consumed PCO
-   facts), `pco_plan_digest`, `pgo_plan_digest`, `profile_bindings`,
-   `training_probes`, `reference_digest`, `output_digest`, and
-   `optimized_object_digest`.
+     order, tracks unique per-site probe IDs with 1-to-1 reconciliation against
+     `@.kpgo.<id>.{slot,key,site}` globals, parses the complete restricted
+     constant-string grammar (array length, element type, hex escapes, exact
+     closing quote with no trailing constructs), and reconciles registration
+     globals and declarations.
+3. Separately binds `mode`, `translation` (pre-optimization coverage and
+   consumed PCO facts), `pco_plan_digest`, `pgo_plan_digest`,
+   `profile_bindings`, `training_probes`, `reference_digest`, `output_digest`,
+   and an independently hashed `optimized_object_digest`. Layer-4
+   `driver_build.build_validate_pgo_translation` and `kova_query_build` wire
+   both `AnnotationOnly` (`--pgo-use`) and `TrainingInstrumented` (`--obs=train`)
+   to this Layer-3 validator at the pre-optimization boundary.
 
 ## 6. Release policy
 
 Manager guard elision is enabled only in unsanitized `--release` builds with
 `--use-verified-facts=live` and no `--pgo*` flag. Debug builds, sanitizer
-builds, unavailable-solver builds, and JSON sidecar imports retain all runtime
-checks.
+builds, unavailable-solver builds (which still discover candidates and emit
+retained-only `provider_suspended` manifests), and JSON sidecar imports retain
+all runtime checks.

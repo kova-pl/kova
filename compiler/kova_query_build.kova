@@ -65,7 +65,8 @@ import stage1.rts.hir_capture.{rts_analyze_hir_with_body_hashes, RtsBodyHash}
 import stage1.rts.sidecars.{digest_to_hex, RtsNodeDigest, RtsSidecarV1}
 import stage1.rts.dep_graph.{rts_pir_body_digest}
 import stage1.rts.test_cas.{IoManifestDigestEntry, ShadowTestOutcome, TestCasStore, hash_toolchain_id, load_package_rts, load_shadow_counters, parse_shadow_test_outcomes, persist_package_rts}
-import driver_build.{build_prove_package, build_validate_translation}
+import driver_build.{build_prove_package, build_validate_pgo_translation, build_validate_translation}
+import llvm_ir_tv.{PgoReplayMode}
 import stage1.verify.z3_runner.{z3_resolve_solver}
 import stage1.pir.pco_verified_facts.{pco_parse_verified_facts_json}
 import stage1.pir.pir_range_bce.{pir_proof_stats}
@@ -5140,9 +5141,33 @@ fn qbuild_render_package_ll(db: QueryDb, pid: u32, is_entry: bool, target: LilTa
     let pkg = db.pkgs.index_get(qdb_i64(pid)).pkg_name
     if let Some(profile) = cfg.pgo_use {
         let options = qbuild_llvm_options(cfg, is_entry)
-        let raw = lil_render_unoptimized(art.cbpir_bytes, options, cfg.shared, cfg.coro_mode == "stackless")?
         let storage = DomainVec[DomainBytes].new()
         defer lil_free_storage(storage)
+        if validate {
+            let ref_opts = LilLowerOptions {
+                target: target, cpu: cfg.env.cpu, obs_mode: cfg.obs_mode,
+                entry: is_entry && !cfg.shared && !cfg.export_only && cfg.freestanding_archive == "",
+                wasm_layered: cfg.wasm_layered, freestanding_archive: cfg.freestanding_archive,
+                line_tables: cfg.wasm_debug || cfg.sanitizer != 0, sanitizer: cfg.sanitizer,
+                coro_mode: cfg.coro_mode,
+                optimized: false, size_level: 0,
+                split_dwarf_name: "", export_only: cfg.export_only, package_object: !is_entry,
+                coff_executable: false, bench_profile: false, tls_pic: false,
+            }
+            let raw_res = lil_lower_pir_blob_to_ll(art.cbpir_bytes, ref_opts)
+            if raw_res.diagnostic != "" { return Err(raw_res.diagnostic) }
+            let annotated = kpgo_annotate(raw_res.ll, pkg, profile, None)?
+            let pgo_plan = blake3_hex("kpgo-use-v2/" + pkg + "/" + cfg.codegen_mode)
+            let pgo_receipt = build_validate_pgo_translation(db, pid, art.cbpir_bytes, ref_opts,
+                raw_res.ll, pgo_plan, PgoReplayMode.AnnotationOnly, annotated, None)?
+            let _ = stage1_stderr("pgo-translation-receipt: " + pgo_receipt + "\n")
+            let loaded = lil_cgu_open(options, false, storage)?
+            defer { unsafe { kova_llvm_bridge_cgu_destroy(loaded.handle) } }
+            lil_cgu_parse(loaded, "; kova.pgo.v1\n" + annotated, compile_session_config_resolve(options.session).llvm_ir_trace)?
+            if cfg.opt_level > 0 || cfg.sanitizer != 0 { lil_cgu_optimize(loaded, cfg.opt_level, cfg.sanitizer)? }
+            return lil_cgu_render_ir(loaded)
+        }
+        let raw = lil_render_unoptimized(art.cbpir_bytes, options, cfg.shared, cfg.coro_mode == "stackless")?
         let loaded = qbuild_profile_cgu(raw, options, storage, pkg, profile, false)?
         defer { unsafe { kova_llvm_bridge_cgu_destroy(loaded.handle) } }
         if cfg.opt_level > 0 || cfg.sanitizer != 0 { lil_cgu_optimize(loaded, cfg.opt_level, cfg.sanitizer)? }
@@ -5160,12 +5185,21 @@ fn qbuild_render_package_ll(db: QueryDb, pid: u32, is_entry: bool, target: LilTa
     }
     let result = lil_lower_pir_blob_to_ll(art.cbpir_bytes, opts)
     if result.diagnostic != "" { return Err(result.diagnostic) }
-    if validate {
-        let receipt = build_validate_translation(db, pid, art.cbpir_bytes, opts, result.ll)?
-        let _ = stage1_stderr("translation-receipt: " + receipt + "\n")
+    if cfg.obs_mode != "train" {
+        if validate {
+            let receipt = build_validate_translation(db, pid, art.cbpir_bytes, opts, result.ll)?
+            let _ = stage1_stderr("translation-receipt: " + receipt + "\n")
+        }
+        return Ok(result.ll)
     }
-    if cfg.obs_mode != "train" { return Ok(result.ll) }
-    return kpgo_instrument(result.ll, pkg, cfg.pgo_profile, target.triple, cfg.pgo_build_id)
+    let trained = kpgo_instrument(result.ll, pkg, cfg.pgo_profile, target.triple, cfg.pgo_build_id)?
+    if validate {
+        let pgo_plan = blake3_hex("kpgo-train-v1/" + pkg + "/" + cfg.pgo_profile + "/" + cfg.pgo_build_id)
+        let pgo_receipt = build_validate_pgo_translation(db, pid, art.cbpir_bytes, opts,
+            result.ll, pgo_plan, PgoReplayMode.TrainingInstrumented, trained, None)?
+        let _ = stage1_stderr("pgo-translation-receipt: " + pgo_receipt + "\n")
+    }
+    return Ok(trained)
 }
 
 fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings: HostBuildTimings, started_ns: i64, progress: ReplayProgress) -> i64 {
@@ -5769,7 +5803,13 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                     cfg.codegen_mode = cfg.codegen_mode + "\npco=" + snapshot.receipt
                 }
             }
-        } else { let _ = stage1_stderr("PCO: solver unavailable, retaining checks\n") }
+        } else {
+            let _ = stage1_stderr("PCO: solver unavailable, retaining checks\n")
+            for pid in graph.user_pkg_ids {
+                if qbuild_is_sysroot_pkg(db, pid) { continue }
+                let _ = build_prove_package(db, pid, "") catch err { return qbuild_err(err) }
+            }
+        }
         if prove_stats { let _ = stage1_stderr(f"pco-stats: elided={consumed}\n") }
     }
     if plan.command == "check" && !driver_has_option(plan, "--syntax-only") {
@@ -5856,9 +5896,6 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     // Validation covers the rendered module, never the linked binary. Audit
     // live dependencies too, even when only the entry IR is being saved.
     if validate_tv && (emit_llvm || need_objects) {
-        if cfg.pgo_use.is_some() || cfg.obs_mode == "train" {
-            return qbuild_err("LLVM translation validation does not cover PGO rewriting")
-        }
         if !emit_llvm && qbuild_direct_tag(cfg) != "llvm" {
             let _ = stage1_stderr("TV: direct object output is uncovered\n")
         } else if !emit_llvm || sess.emit_llvm_dir == "" {
