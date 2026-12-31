@@ -1,4 +1,5 @@
 #include "rt_resource_internal.h"
+#include "kova/runtime/rt_internal.h"
 #undef NDEBUG
 #include <assert.h>
 extern void kova_rg_put(uint64_t, uint64_t);
@@ -6,8 +7,6 @@ extern kova_resource_group_t *kova_rg_get(uint64_t, uint64_t);
 extern kova_task_sched_sidecar_t *kova_slot_bind(kova_resource_group_t *,
                                                  void **, uint16_t);
 extern bool kova_slot_unbind(void **, uint64_t);
-#include "kova/runtime/rt_internal.h"
-#include <stdlib.h>
 extern bool kova_rg_limit(kova_resource_group_t *, unsigned, uint64_t);
 extern kova_resource_txn_t *kova_txn_new(kova_resource_group_t *,
                                          const kova_resource_request_t *);
@@ -66,7 +65,17 @@ static bool install(kova_resource_group_t *g) {
 }
 static void try_install(void *arg) { assert(!install(arg)); }
 static void test_adapter(kova_resource_group_t *g) {
-  assert(install(g));
+  kova_resource_group_t *root = g;
+  while (root->parent)
+    root = root->parent;
+  assert(install(root));
+  // Each retry needs the entire capacity at every depth. A leaked provisional
+  // unit in any dimension after a rejected callback must fail the next retry.
+  for (kova_resource_group_t *p = g; p; p = p->parent) {
+    for (unsigned i = 0; i < KOVA_RES_COUNT; i++)
+      assert(kova_rg_limit(p, i, 1));
+    assert(kova_rg_limit(p, KOVA_RES_COUNT, 32));
+  }
   kova_resource_request_t r = {.physical_bytes = 32};
   for (unsigned i = 0; i < KOVA_RES_COUNT; ++i)
     r.amount[i] = 1;
@@ -82,6 +91,9 @@ static void test_adapter(kova_resource_group_t *g) {
   kova_resource_commit(t);
   kova_txn_end(t);
   assert(charges == 3 && refunds == 2);
+  for (; g; g = g->parent)
+    for (unsigned i = 0; i <= KOVA_RES_COUNT; i++)
+      assert(kova_rg_limit(g, i, 0));
 }
 static void test_ledger(kova_resource_group_t *g) {
   assert(kova_rg_limit(g->parent, KOVA_RES_LIVE_TASK, 1));
@@ -149,8 +161,12 @@ int main(void) {
   assert(!kova_rg_snapshot(h[0].id, h[0].generation, &snap));
   assert(!kova_rg_create(h, 0, 0, &c, &h[8]));
   assert(h[8].id == h[0].id && !kova_rg_retain(h[0].id, h[0].generation));
-  g = kova_rg_get(h[8].id, h[8].generation);
+  h[0] = h[8];
+  for (unsigned i = 1; i < 8; i++)
+    assert(!kova_rg_create(h, h[i - 1].id, h[i - 1].generation, &c, &h[i]));
+  g = kova_rg_get(h[7].id, h[7].generation);
   test_adapter(g);
   kova_rg_put(g->id, g->generation);
-  kova_rg_release(h[8].id, h[8].generation);
+  for (unsigned i = 0; i < 8; i++)
+    kova_rg_release(h[i].id, h[i].generation);
 }
