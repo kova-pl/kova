@@ -286,6 +286,57 @@ fn unpack(v: CbpirView, p: CbpirPod, ins: CbpirInst, g: PgoCfg) -> Result[void, 
     return Ok(void)
 }
 
+struct Predecessor {
+    block: u32,
+    next: i64,
+}
+
+// Immediate dominators in RPO. Each defined parent precedes its child, so
+// walking the larger index upward intersects two dominator chains.
+fn mark_loops(g: PgoCfg, heads: DomainVec[i64], preds: DomainVec[Predecessor]) {
+    let parent = DomainVec[i64].new()
+    defer parent.drop()
+    parent.push(0)
+    for i in 1..g.blocks.len() { parent.push(-1) }
+    let mut changed = true
+    while changed {
+        changed = false
+        for i in 1..g.blocks.len() {
+            let mut edge = heads.index_get(builtin.to[i64](g.blocks.index_get(i)))
+            let mut common: i64 = -1
+            while edge >= 0 {
+                let pred = preds.index_get(edge)
+                edge = pred.next
+                let mut j = builtin.to[i64](g.numbers.index_get(builtin.to[i64](pred.block)))
+                if parent.index_get(j) < 0 { continue }
+                if common < 0 { common = j }
+                while common != j {
+                    if common > j { common = parent.index_get(common) }
+                    else { j = parent.index_get(j) }
+                }
+            }
+            if parent.index_get(i) != common {
+                let _ = parent.set(i, common)
+                changed = true
+            }
+        }
+    }
+    for i in 0..g.blocks.len() {
+        let id = builtin.to[i64](g.blocks.index_get(i))
+        let mut edge = heads.index_get(id)
+        while edge >= 0 {
+            let pred = preds.index_get(edge)
+            edge = pred.next
+            let mut j = builtin.to[i64](g.numbers.index_get(builtin.to[i64](pred.block)))
+            while j > i { j = parent.index_get(j) }
+            if j == i {
+                let _ = g.loops.set(id, true)
+                break
+            }
+        }
+    }
+}
+
 // Use explicit enter/leave frames for both nested expressions and CFG cycles.
 fn walk(v: CbpirView, p: CbpirPod, g: PgoCfg) -> Result[void, String] {
     // Dense local values need no lookup. Sparse SSA result IDs refer to
@@ -323,7 +374,12 @@ fn walk(v: CbpirView, p: CbpirPod, g: PgoCfg) -> Result[void, String] {
     }
     g.offsets.push(g.operands.len())
     g.cases.push(g.permutation.len())
+    let heads = DomainVec[i64].new()
+    defer heads.drop()
+    let preds = DomainVec[Predecessor].new()
+    defer preds.drop()
     for i in 0..builtin.to[i64](p.blocks_len) {
+        heads.push(-1)
         g.numbers.push(CBPIR_NONE)
         g.loops.push(false)
     }
@@ -342,7 +398,11 @@ fn walk(v: CbpirView, p: CbpirPod, g: PgoCfg) -> Result[void, String] {
         let i = builtin.to[i64](id)
         if frame.tag == BLOCK {
             if id >= p.blocks_len { return Err("pgo: invalid successor") }
-            if g.numbers.index_get(i) == 1 { let _ = g.loops.set(i, true) }
+            // The initial entry frame has no incoming edge.
+            if !owners.is_empty() {
+                preds.push(Predecessor { block: owner, next: heads.index_get(i) })
+                let _ = heads.set(i, preds.len() - 1)
+            }
             if g.numbers.index_get(i) != CBPIR_NONE { continue }
             let _ = g.numbers.set(i, 1)
             owners.push(owner)
@@ -395,6 +455,7 @@ fn walk(v: CbpirView, p: CbpirPod, g: PgoCfg) -> Result[void, String] {
         let _ = cursor.set(b, base)
         base += n
     }
+    mark_loops(g, heads, preds)
     for i in 0..ends.len() {
         let b = ends.index_get(i)
         let pos = cursor.index_get(b)
