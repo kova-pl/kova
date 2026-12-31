@@ -158,9 +158,10 @@ pub fn pair_off_valid(byte_off: i64) -> bool {
     return byte_off >= -512 && byte_off <= 504 && (byte_off % 8) == 0
 }
 
-fn pick_scratch_excluding(a: Reg, b: Reg, c: Reg) -> Reg {
-    if !a.eq(X16) && !b.eq(X16) && !c.eq(X16) { return X16 }
-    return X17
+fn pick_scratch_excluding(a: Reg, b: Reg, c: Reg) -> Option[Reg] {
+    if !a.eq(X16) && !b.eq(X16) && !c.eq(X16) { return Some(X16) }
+    if !a.eq(X17) && !b.eq(X17) && !c.eq(X17) { return Some(X17) }
+    return None
 }
 
 const MAX_BRANCH_RELAX_PASSES: i64 = 16
@@ -235,46 +236,103 @@ impl CodeBuf {
     pub fn ret(self) { self.emit_u32(0xd65f03c0) }
     pub fn brk(self, imm16: u32) { self.emit_u32(0xd4200000 | ((imm16 & 0xffff) << 5)) }
 
-    pub fn stp_pre(self, rt1: Reg, rt2: Reg, rn: Reg, byte_off: i64) {
+    fn try_adjust_base_imm(self, rn: Reg, delta: i64, excl1: Reg, excl2: Reg) -> Result[void, DirectError] {
+        if delta == 0 { return Ok(void) }
+        if delta > 0 && delta <= 0xffffff {
+            let hi = i64_to_u32((delta >> 12) & 0xfff)
+            let lo = i64_to_u32(delta & 0xfff)
+            if hi != 0 { self.add_imm(rn, rn, hi, true, true) }
+            if lo != 0 { self.add_imm(rn, rn, lo, false, true) }
+            return Ok(void)
+        }
+        if delta < 0 && delta >= -0xffffff {
+            let mag = -delta
+            let hi = i64_to_u32((mag >> 12) & 0xfff)
+            let lo = i64_to_u32(mag & 0xfff)
+            if hi != 0 { self.sub_imm(rn, rn, hi, true, true) }
+            if lo != 0 { self.sub_imm(rn, rn, lo, false, true) }
+            return Ok(void)
+        }
+        let Some(tmp) = pick_scratch_excluding(rn, excl1, excl2) else {
+            return Err(DirectError.Encode("no free scratch register for base adjustment"))
+        }
+        self.mov_imm64(tmp, delta)
+        if rn.eq(SP) { self.add_ext_sp(SP, SP, tmp) } else { self.add_reg(rn, rn, tmp, true) }
+        return Ok(void)
+    }
+
+    pub fn try_stp_pre_safe(self, rt1: Reg, rt2: Reg, rn: Reg, byte_off: i64) -> Result[void, DirectError] {
         if pair_off_valid(byte_off) {
             let imm7 = i64_to_u32(byte_off / 8) & 0x7f
             self.emit_u32(0xa9800000 | (imm7 << 15) | (rt2.code() << 10) | (rn.code() << 5) | rt1.code())
-            return
+            return Ok(void)
         }
-        self.compute_addr(rn, rn, byte_off)
-        self.stp_signed(rt1, rt2, rn, 0)
+        self.try_adjust_base_imm(rn, byte_off, rt1, rt2)?
+        self.emit_u32(0xa9000000 | (rt2.code() << 10) | (rn.code() << 5) | rt1.code())
+        return Ok(void)
     }
 
-    pub fn ldp_post(self, rt1: Reg, rt2: Reg, rn: Reg, byte_off: i64) {
+    pub fn try_ldp_post_safe(self, rt1: Reg, rt2: Reg, rn: Reg, byte_off: i64) -> Result[void, DirectError] {
         if pair_off_valid(byte_off) {
             let imm7 = i64_to_u32(byte_off / 8) & 0x7f
             self.emit_u32(0xa8c00000 | (imm7 << 15) | (rt2.code() << 10) | (rn.code() << 5) | rt1.code())
-            return
+            return Ok(void)
         }
-        self.ldp_signed(rt1, rt2, rn, 0)
-        self.compute_addr(rn, rn, byte_off)
+        self.emit_u32(0xa9400000 | (rt2.code() << 10) | (rn.code() << 5) | rt1.code())
+        self.try_adjust_base_imm(rn, byte_off, rt1, rt2)?
+        return Ok(void)
     }
 
-    pub fn stp_signed(self, rt1: Reg, rt2: Reg, rn: Reg, byte_off: i64) {
+    pub fn try_stp_signed(self, rt1: Reg, rt2: Reg, rn: Reg, byte_off: i64) -> Result[void, DirectError] {
         if pair_off_valid(byte_off) {
             let imm7 = i64_to_u32(byte_off / 8) & 0x7f
             self.emit_u32(0xa9000000 | (imm7 << 15) | (rt2.code() << 10) | (rn.code() << 5) | rt1.code())
-            return
+            return Ok(void)
         }
-        let addr = pick_scratch_excluding(rt1, rt2, rn)
-        self.compute_addr(addr, rn, byte_off)
+        let Some(addr) = pick_scratch_excluding(rt1, rt2, rn) else {
+            return Err(DirectError.Encode("no free scratch register for stp_signed fallback"))
+        }
+        self.try_compute_addr(addr, rn, byte_off)?
         self.emit_u32(0xa9000000 | (rt2.code() << 10) | (addr.code() << 5) | rt1.code())
+        return Ok(void)
     }
 
-    pub fn ldp_signed(self, rt1: Reg, rt2: Reg, rn: Reg, byte_off: i64) {
+    pub fn try_ldp_signed(self, rt1: Reg, rt2: Reg, rn: Reg, byte_off: i64) -> Result[void, DirectError] {
         if pair_off_valid(byte_off) {
             let imm7 = i64_to_u32(byte_off / 8) & 0x7f
             self.emit_u32(0xa9400000 | (imm7 << 15) | (rt2.code() << 10) | (rn.code() << 5) | rt1.code())
-            return
+            return Ok(void)
         }
-        let addr = pick_scratch_excluding(rt1, rt2, rn)
-        self.compute_addr(addr, rn, byte_off)
+        let Some(addr) = pick_scratch_excluding(rt1, rt2, rn) else {
+            return Err(DirectError.Encode("no free scratch register for ldp_signed fallback"))
+        }
+        self.try_compute_addr(addr, rn, byte_off)?
         self.emit_u32(0xa9400000 | (rt2.code() << 10) | (addr.code() << 5) | rt1.code())
+        return Ok(void)
+    }
+
+    pub fn stp_pre(self, rt1: Reg, rt2: Reg, rn: Reg, byte_off: i64) {
+        self.try_stp_pre_safe(rt1, rt2, rn, byte_off) catch e {
+            assert_msg(false, e.message())
+        }
+    }
+
+    pub fn ldp_post(self, rt1: Reg, rt2: Reg, rn: Reg, byte_off: i64) {
+        self.try_ldp_post_safe(rt1, rt2, rn, byte_off) catch e {
+            assert_msg(false, e.message())
+        }
+    }
+
+    pub fn stp_signed(self, rt1: Reg, rt2: Reg, rn: Reg, byte_off: i64) {
+        self.try_stp_signed(rt1, rt2, rn, byte_off) catch e {
+            assert_msg(false, e.message())
+        }
+    }
+
+    pub fn ldp_signed(self, rt1: Reg, rt2: Reg, rn: Reg, byte_off: i64) {
+        self.try_ldp_signed(rt1, rt2, rn, byte_off) catch e {
+            assert_msg(false, e.message())
+        }
     }
 
     // 64-bit SIMD&FP D-register pair loads/stores (d8..d15 callee-save low 64 bits).
@@ -284,7 +342,9 @@ impl CodeBuf {
             self.emit_u32(0x6d800000 | (imm7 << 15) | (vt2.code() << 10) | (rn.code() << 5) | vt1.code())
             return
         }
-        self.compute_addr(rn, rn, byte_off)
+        self.try_adjust_base_imm(rn, byte_off, XZR, XZR) catch e {
+            assert_msg(false, e.message())
+        }
         self.stp_d_off(vt1, vt2, rn, 0)
     }
 
@@ -295,7 +355,9 @@ impl CodeBuf {
             return
         }
         self.ldp_d_off(vt1, vt2, rn, 0)
-        self.compute_addr(rn, rn, byte_off)
+        self.try_adjust_base_imm(rn, byte_off, XZR, XZR) catch e {
+            assert_msg(false, e.message())
+        }
     }
 
     pub fn stp_d_off(self, vt1: FReg, vt2: FReg, rn: Reg, byte_off: i64) {
@@ -352,55 +414,103 @@ impl CodeBuf {
         return Ok(void)
     }
 
-    // ADD/SUB immediate (supports SP as Rd and/or Rn; splits <=16MiB or materializes via scratch).
-    pub fn add_imm(self, rd: Reg, rn: Reg, imm12: u32, shift12: bool, is64: bool) {
+    // ADD/SUB immediate (supports SP as Rd and/or Rn; splits <=16MiB incl. lo==0 or uses UXTX ext-reg for SP).
+    pub fn try_add_imm(self, rd: Reg, rn: Reg, imm12: u32, shift12: bool, is64: bool) -> Result[void, DirectError] {
         if imm12 <= 0xfff {
             let sh: u32 = if shift12 { 1 << 22 } else { 0 }
             self.emit_u32(sf_bit(is64) | 0x11000000 | sh | (imm12 << 10) | (rn.code() << 5) | rd.code())
-            return
+            return Ok(void)
         }
         let delta = if shift12 { u32_to_i64(imm12) << 12 } else { u32_to_i64(imm12) }
         if delta > 0 && delta <= 0xffffff {
             let hi = i64_to_u32((delta >> 12) & 0xfff)
             let lo = i64_to_u32(delta & 0xfff)
-            if hi != 0 && lo != 0 {
-                self.add_imm(rd, rn, hi, true, is64)
-                self.add_imm(rd, rd, lo, false, is64)
-                return
+            if hi != 0 && lo == 0 {
+                self.emit_u32(sf_bit(is64) | 0x11400000 | (hi << 10) | (rn.code() << 5) | rd.code())
+                return Ok(void)
             }
+            if hi != 0 {
+                self.emit_u32(sf_bit(is64) | 0x11400000 | (hi << 10) | (rn.code() << 5) | rd.code())
+                self.emit_u32(sf_bit(is64) | 0x11000000 | (lo << 10) | (rd.code() << 5) | rd.code())
+                return Ok(void)
+            }
+            self.emit_u32(sf_bit(is64) | 0x11000000 | (lo << 10) | (rn.code() << 5) | rd.code())
+            return Ok(void)
         }
         if rd.eq(SP) || rn.eq(SP) {
-            self.compute_addr(rd, rn, delta)
-            return
+            let tmp = if !rd.eq(SP) && !rd.eq(rn) {
+                rd
+            } else {
+                let Some(s) = pick_scratch_excluding(rd, rn, SP) else {
+                    return Err(DirectError.Encode("no free scratch register for add_imm with SP"))
+                }
+                s
+            }
+            self.mov_imm64(tmp, delta)
+            self.add_ext_sp(rd, rn, tmp)
+            return Ok(void)
         }
-        let tmp = pick_scratch_excluding(rd, rn, rn)
+        let Some(tmp) = pick_scratch_excluding(rd, rn, rn) else {
+            return Err(DirectError.Encode("no free scratch register for add_imm"))
+        }
         self.mov_imm64(tmp, delta)
         self.add_reg(rd, rn, tmp, is64)
+        return Ok(void)
     }
 
-    pub fn sub_imm(self, rd: Reg, rn: Reg, imm12: u32, shift12: bool, is64: bool) {
+    pub fn try_sub_imm(self, rd: Reg, rn: Reg, imm12: u32, shift12: bool, is64: bool) -> Result[void, DirectError] {
         if imm12 <= 0xfff {
             let sh: u32 = if shift12 { 1 << 22 } else { 0 }
             self.emit_u32(sf_bit(is64) | 0x51000000 | sh | (imm12 << 10) | (rn.code() << 5) | rd.code())
-            return
+            return Ok(void)
         }
         let delta = if shift12 { u32_to_i64(imm12) << 12 } else { u32_to_i64(imm12) }
         if delta > 0 && delta <= 0xffffff {
             let hi = i64_to_u32((delta >> 12) & 0xfff)
             let lo = i64_to_u32(delta & 0xfff)
-            if hi != 0 && lo != 0 {
-                self.sub_imm(rd, rn, hi, true, is64)
-                self.sub_imm(rd, rd, lo, false, is64)
-                return
+            if hi != 0 && lo == 0 {
+                self.emit_u32(sf_bit(is64) | 0x51400000 | (hi << 10) | (rn.code() << 5) | rd.code())
+                return Ok(void)
             }
+            if hi != 0 {
+                self.emit_u32(sf_bit(is64) | 0x51400000 | (hi << 10) | (rn.code() << 5) | rd.code())
+                self.emit_u32(sf_bit(is64) | 0x51000000 | (lo << 10) | (rd.code() << 5) | rd.code())
+                return Ok(void)
+            }
+            self.emit_u32(sf_bit(is64) | 0x51000000 | (lo << 10) | (rn.code() << 5) | rd.code())
+            return Ok(void)
         }
         if rd.eq(SP) || rn.eq(SP) {
-            self.compute_addr(rd, rn, -delta)
-            return
+            let tmp = if !rd.eq(SP) && !rd.eq(rn) {
+                rd
+            } else {
+                let Some(s) = pick_scratch_excluding(rd, rn, SP) else {
+                    return Err(DirectError.Encode("no free scratch register for sub_imm with SP"))
+                }
+                s
+            }
+            self.mov_imm64(tmp, delta)
+            self.sub_ext_sp(rd, rn, tmp)
+            return Ok(void)
         }
-        let tmp = pick_scratch_excluding(rd, rn, rn)
+        let Some(tmp) = pick_scratch_excluding(rd, rn, rn) else {
+            return Err(DirectError.Encode("no free scratch register for sub_imm"))
+        }
         self.mov_imm64(tmp, delta)
         self.sub_reg(rd, rn, tmp, is64)
+        return Ok(void)
+    }
+
+    pub fn add_imm(self, rd: Reg, rn: Reg, imm12: u32, shift12: bool, is64: bool) {
+        self.try_add_imm(rd, rn, imm12, shift12, is64) catch e {
+            assert_msg(false, e.message())
+        }
+    }
+
+    pub fn sub_imm(self, rd: Reg, rn: Reg, imm12: u32, shift12: bool, is64: bool) {
+        self.try_sub_imm(rd, rn, imm12, shift12, is64) catch e {
+            assert_msg(false, e.message())
+        }
     }
 
     pub fn mov_sp_reg(self, rd: Reg, rn: Reg) {
@@ -510,7 +620,10 @@ impl CodeBuf {
             self.emit_u32(sf_bit(is64) | 0x31000000 | (imm12 << 10) | (rn.code() << 5) | rd.code())
             return
         }
-        let tmp = pick_scratch_excluding(rd, rn, rn)
+        let Some(tmp) = pick_scratch_excluding(rd, rn, rn) else {
+            assert_msg(false, "no free scratch register for adds_imm")
+            return
+        }
         self.mov_imm64(tmp, u32_to_i64(imm12))
         self.adds_reg(rd, rn, tmp, is64)
     }
@@ -526,6 +639,11 @@ impl CodeBuf {
     pub fn add_ext_sp(self, rd: Reg, rn: Reg, rm: Reg) {
         // Extended-register ADD (UXTX) — treats Rd/Rn=31 as SP!
         self.emit_u32(0x8b206000 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
+    }
+
+    pub fn sub_ext_sp(self, rd: Reg, rn: Reg, rm: Reg) {
+        // Extended-register SUB (UXTX) — treats Rd/Rn=31 as SP!
+        self.emit_u32(0xcb206000 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
     }
 
     pub fn sub_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) {
@@ -761,8 +879,8 @@ impl CodeBuf {
         self.str_fp_uoff(vt, X16, 0, is64)
     }
 
-    // Unscaled signed imm9 loads/stores (`LDUR`/`STUR`, -256..255 bytes), with scratch fallback.
-    pub fn ldur_i9(self, rt: Reg, rn: Reg, byte_off: i64, width: i64, is_signed: bool) {
+    // Unscaled signed imm9 loads/stores (`LDUR`/`STUR`, -256..255 bytes), preserving `rt` and `rn`.
+    pub fn try_ldur_i9(self, rt: Reg, rn: Reg, byte_off: i64, width: i64, is_signed: bool) -> Result[void, DirectError] {
         if byte_off >= -256 && byte_off <= 255 {
             let imm9 = (i64_to_u32(byte_off) & 0x1ff) << 12
             let op: u32 = if width == 8 { 0xf8400000 }
@@ -770,14 +888,22 @@ impl CodeBuf {
                 else if width == 2 { if is_signed { 0x78800000 } else { 0x78400000 } }
                 else { if is_signed { 0x38800000 } else { 0x38400000 } }
             self.emit_u32(op | imm9 | (rn.code() << 5) | rt.code())
-            return
+            return Ok(void)
         }
-        let addr = if rt.eq(XZR) { X16 } else { rt }
-        self.compute_addr(addr, rn, byte_off)
+        let addr = if !rt.eq(XZR) && !rt.eq(rn) {
+            rt
+        } else {
+            let Some(s) = pick_scratch_excluding(rt, rn, rn) else {
+                return Err(DirectError.Encode("no free scratch register for ldur_i9 fallback"))
+            }
+            s
+        }
+        self.try_compute_addr(addr, rn, byte_off)?
         self.ldr_uoff(rt, addr, 0, width, is_signed)
+        return Ok(void)
     }
 
-    pub fn stur_i9(self, rt: Reg, rn: Reg, byte_off: i64, width: i64) {
+    pub fn try_stur_i9(self, rt: Reg, rn: Reg, byte_off: i64, width: i64) -> Result[void, DirectError] {
         if byte_off >= -256 && byte_off <= 255 {
             let imm9 = (i64_to_u32(byte_off) & 0x1ff) << 12
             let op: u32 = if width == 8 { 0xf8000000 }
@@ -785,33 +911,67 @@ impl CodeBuf {
                 else if width == 2 { 0x78000000 }
                 else { 0x38000000 }
             self.emit_u32(op | imm9 | (rn.code() << 5) | rt.code())
-            return
+            return Ok(void)
         }
-        let addr = if rt.eq(X16) { X17 } else { X16 }
-        self.compute_addr(addr, rn, byte_off)
-        self.str_uoff(rt, addr, 0, width)
+        let Some(addr) = pick_scratch_excluding(rt, rn, rn) else {
+            return Err(DirectError.Encode("no free scratch register for stur_i9 fallback"))
+        }
+        self.try_compute_addr(addr, rn, byte_off)?
+        let op: u32 = if width == 8 { 0xf9000000 }
+            else if width == 4 { 0xb9000000 }
+            else if width == 2 { 0x79000000 }
+            else { 0x39000000 }
+        self.emit_u32(op | (addr.code() << 5) | rt.code())
+        return Ok(void)
     }
 
-    // Compute `rd = rn + byte_off` safely even when `rn == SP` and `byte_off` is large or negative.
-    pub fn compute_addr(self, rd: Reg, rn: Reg, byte_off: i64) {
+    pub fn ldur_i9(self, rt: Reg, rn: Reg, byte_off: i64, width: i64, is_signed: bool) {
+        self.try_ldur_i9(rt, rn, byte_off, width, is_signed) catch e {
+            assert_msg(false, e.message())
+        }
+    }
+
+    pub fn stur_i9(self, rt: Reg, rn: Reg, byte_off: i64, width: i64) {
+        self.try_stur_i9(rt, rn, byte_off, width) catch e {
+            assert_msg(false, e.message())
+        }
+    }
+
+    // Compute `rd = rn + byte_off` safely even when `rn == SP` or `rd == SP`.
+    pub fn try_compute_addr(self, rd: Reg, rn: Reg, byte_off: i64) -> Result[void, DirectError] {
         if byte_off == 0 {
-            if rn.eq(SP) { self.mov_sp_reg(rd, SP) } else { self.mov_reg(rd, rn, true) }
-            return
+            if rd.eq(SP) || rn.eq(SP) { self.mov_sp_reg(rd, rn) } else { self.mov_reg(rd, rn, true) }
+            return Ok(void)
         }
-        if byte_off > 0 && byte_off <= 4095 {
-            self.add_imm(rd, rn, i64_to_u32(byte_off), false, true)
-            return
+        if byte_off > 0 && byte_off <= 0xffffff {
+            self.try_add_imm(rd, rn, i64_to_u32(byte_off), false, true)?
+            return Ok(void)
         }
-        if byte_off < 0 && byte_off >= -4095 {
-            self.sub_imm(rd, rn, i64_to_u32(-byte_off), false, true)
-            return
+        if byte_off < 0 && byte_off >= -0xffffff {
+            self.try_sub_imm(rd, rn, i64_to_u32(-byte_off), false, true)?
+            return Ok(void)
         }
-        let tmp = if !rd.eq(rn) { rd } else if rd.eq(X17) { X16 } else { X17 }
+        let sp_involved = rd.eq(SP) || rn.eq(SP)
+        let tmp = if !rd.eq(rn) && !rd.eq(SP) {
+            rd
+        } else {
+            let Some(s) = pick_scratch_excluding(rd, rn, SP) else {
+                return Err(DirectError.Encode("no free scratch register for compute_addr"))
+            }
+            s
+        }
         self.mov_imm64(tmp, byte_off)
-        if rn.eq(SP) {
-            self.add_ext_sp(rd, SP, tmp)
+        if sp_involved {
+            self.add_ext_sp(rd, rn, tmp)
         } else {
             self.add_reg(rd, rn, tmp, true)
+        }
+        return Ok(void)
+    }
+
+    pub fn compute_addr(self, rd: Reg, rn: Reg, byte_off: i64) {
+        self.try_compute_addr(rd, rn, byte_off) catch e {
+            assert_msg(false, e.message())
         }
     }
 
@@ -902,13 +1062,18 @@ impl CodeBuf {
     }
 
     pub fn patch_branches_shifting(self, pc_locs: DomainVec[i64]) -> Result[i64, DirectError] {
+        return self.patch_branches_with_cap(pc_locs, MAX_BRANCH_RELAX_PASSES)
+    }
+
+    pub fn patch_branches_with_cap(self, pc_locs: DomainVec[i64], max_expansions: i64) -> Result[i64, DirectError] {
         let mut total_relaxed: i64 = 0
         let mut pass: i64 = 0
+        let mut converged = false
         let nfix = self.fixups.len()
         let nlbl = self.labels.len()
         let nrel = self.relocs.len()
         let npcs = pc_locs.len()
-        while pass < MAX_BRANCH_RELAX_PASSES {
+        while pass <= max_expansions {
             let expand = DomainVec[bool].with_capacity(nfix)
             let mut num_expand: i64 = 0
             let mut prev_off: i64 = -1
@@ -938,7 +1103,12 @@ impl CodeBuf {
             }
             if num_expand == 0 {
                 expand.drop()
+                converged = true
                 break
+            }
+            if pass >= max_expansions {
+                expand.drop()
+                return Err(DirectError.Fallback("branch relaxation iteration cap exceeded"))
             }
             let exp_offs = DomainVec[i64].with_capacity(num_expand)
             for i in 0..nfix {
@@ -1051,7 +1221,7 @@ impl CodeBuf {
             total_relaxed += num_expand
             pass += 1
         }
-        if pass >= MAX_BRANCH_RELAX_PASSES {
+        if !converged {
             return Err(DirectError.Fallback("branch relaxation iteration cap exceeded"))
         }
         for i in 0..nfix {

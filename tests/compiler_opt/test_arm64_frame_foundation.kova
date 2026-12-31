@@ -140,17 +140,17 @@ fn verify_frame_plan_case(g: i32, f: i32, local_bytes: i64) -> Result[void, Stri
     assert_eq(le_u32(code.buf, 0), 0xa9bf7bfd)
     assert_eq(le_u32(code.buf, 4), 0x910003fd)
 
-    // Verify GPR & FP pair saves in exact canonical order.
+    // Verify GPR & FP pair saves in exact Apple `__compact_unwind` order (`stp r2, r1, [sp, #-16]!`).
     let mut off: i64 = 8
     for gi in 0..g {
         let (r1, r2) = callee_gpr_pair(builtin.truncate[i32](gi))
-        let exp = 0xa9bf03e0 | (r2.code() << 10) | r1.code()
+        let exp = 0xa9bf03e0 | (r1.code() << 10) | r2.code()
         assert_eq(le_u32(code.buf, off), exp)
         off += 4
     }
     for fi in 0..f {
         let (v1, v2) = callee_fp_pair(builtin.truncate[i32](fi))
-        let exp = 0x6dbf03e0 | (v2.code() << 10) | v1.code()
+        let exp = 0x6dbf03e0 | (v1.code() << 10) | v2.code()
         assert_eq(le_u32(code.buf, off), exp)
         off += 4
     }
@@ -182,19 +182,20 @@ fn verify_frame_plan_case(g: i32, f: i32, local_bytes: i64) -> Result[void, Stri
     }
     assert_eq(events.index_get(3).code_off, 8)
 
-    // Verify pair SaveReg events match exact canonical CFA offsets.
+    // Verify pair SaveReg events match exact Apple compact unwind CFA offsets:
+    // lower reg (x19/d8) at cfa_hi = -(24+16j), higher reg (x20/d9) at cfa_lo = -(32+16j).
     let mut ei: i64 = 4
     let mut j: i32 = 0
     for gi in 0..g {
         let (d1, d2) = callee_gpr_dwarf_pair(builtin.truncate[i32](gi))
         let (cfa_hi, cfa_lo) = plan.pair_cfa_offsets(j)
         match events.index_get(ei).kind {
-            ObjFrameEventKind.SaveReg(r, o) => { assert_eq(r, d1); assert_eq(o, cfa_lo) },
-            _ => return Err("expected GPR SaveReg lo"),
+            ObjFrameEventKind.SaveReg(r, o) => { assert_eq(r, d1); assert_eq(o, cfa_hi) },
+            _ => return Err("expected GPR SaveReg lower reg at cfa_hi"),
         }
         match events.index_get(ei + 1).kind {
-            ObjFrameEventKind.SaveReg(r, o) => { assert_eq(r, d2); assert_eq(o, cfa_hi) },
-            _ => return Err("expected GPR SaveReg hi"),
+            ObjFrameEventKind.SaveReg(r, o) => { assert_eq(r, d2); assert_eq(o, cfa_lo) },
+            _ => return Err("expected GPR SaveReg higher reg at cfa_lo"),
         }
         ei += 2
         j += 1
@@ -203,25 +204,25 @@ fn verify_frame_plan_case(g: i32, f: i32, local_bytes: i64) -> Result[void, Stri
         let (df1, df2) = callee_fp_dwarf_pair(builtin.truncate[i32](fi))
         let (cfa_hi, cfa_lo) = plan.pair_cfa_offsets(j)
         match events.index_get(ei).kind {
-            ObjFrameEventKind.SaveReg(r, o) => { assert_eq(r, df1); assert_eq(o, cfa_lo) },
-            _ => return Err("expected FP SaveReg lo"),
+            ObjFrameEventKind.SaveReg(r, o) => { assert_eq(r, df1); assert_eq(o, cfa_hi) },
+            _ => return Err("expected FP SaveReg lower reg at cfa_hi"),
         }
         match events.index_get(ei + 1).kind {
-            ObjFrameEventKind.SaveReg(r, o) => { assert_eq(r, df2); assert_eq(o, cfa_hi) },
-            _ => return Err("expected FP SaveReg hi"),
+            ObjFrameEventKind.SaveReg(r, o) => { assert_eq(r, df2); assert_eq(o, cfa_lo) },
+            _ => return Err("expected FP SaveReg higher reg at cfa_lo"),
         }
         ei += 2
         j += 1
     }
 
-    // Emit epilogue and verify exact reverse symmetry.
+    // Emit epilogue and verify exact reverse symmetry (`ldp r2, r1, [sp], #16`).
     let epi_start = code.pos()
     plan.emit_epilogue(code, events)
     let mut eoff = epi_start + 4
     let mut fi = f - 1
     while fi >= 0 {
         let (v1, v2) = callee_fp_pair(fi)
-        let exp = 0x6cc103e0 | (v2.code() << 10) | v1.code()
+        let exp = 0x6cc103e0 | (v1.code() << 10) | v2.code()
         assert_eq(le_u32(code.buf, eoff), exp)
         eoff += 4
         fi -= 1
@@ -229,7 +230,7 @@ fn verify_frame_plan_case(g: i32, f: i32, local_bytes: i64) -> Result[void, Stri
     let mut gi = g - 1
     while gi >= 0 {
         let (r1, r2) = callee_gpr_pair(gi)
-        let exp = 0xa8c103e0 | (r2.code() << 10) | r1.code()
+        let exp = 0xa8c103e0 | (r1.code() << 10) | r2.code()
         assert_eq(le_u32(code.buf, eoff), exp)
         eoff += 4
         gi -= 1
@@ -456,5 +457,79 @@ fn test_linux_arm64_frame_events_and_debug_files() -> Result[void, String] {
     assert_msg(ui.frame_events_len >= 7, "Linux ARM64 unwind info must reference emitted frame_events")
     assert_eq(builtin.to[i64](ui.frame_events_len), unit.frame_events.len())
     assert_msg(ui.uses_frame_ptr, "frame pointer enabled")
+    return Ok(void)
+}
+
+@test("R1 review regressions: SP shifted imm12/UXTX, scratch preservation & exhaustion, final relaxation pass")
+fn test_r1_review_regressions() -> Result[void, String] {
+    let code = CodeBuf.with_capacity(256) catch e { return Err(e.message()) }
+    defer code.destroy()
+
+    // P0-5: `sub_imm(SP, FP, 4096, false, true)` emits single shifted imm12 (NOT XZR).
+    let s0 = code.pos()
+    code.sub_imm(SP, FP, 4096, false, true)
+    assert_eq(code.pos() - s0, 4)
+    assert_eq(le_u32(code.buf, s0), 0xd14007bf) // sub sp, x29, #1, lsl #12
+
+    let s1 = code.pos()
+    code.add_imm(SP, FP, 4096, false, true)
+    assert_eq(code.pos() - s1, 4)
+    assert_eq(le_u32(code.buf, s1), 0x914007bf) // add sp, x29, #1, lsl #12
+
+    // P0-5: >16 MiB `sub_imm(SP, FP, 0x2000000)` uses extended-register SUB (UXTX), not shifted-reg XZR.
+    let s2 = code.pos()
+    code.try_sub_imm(SP, FP, 0x2000000, false, true) catch e { return Err(e.message()) }
+    let last_sub = le_u32(code.buf, code.pos() - 4)
+    assert_eq(last_sub & 0xffe0fc00, 0xcb206000) // SUB (extended register, UXTX #0)
+    assert_eq(last_sub & 31, 31)                 // Rd = SP
+    assert_eq((last_sub >> 5) & 31, 29)          // Rn = FP
+    assert_msg(code.pos() - s2 >= 8, "materialized >16MiB delta")
+
+    // P0-3: large `stp_pre`/`ldp_post` fallbacks adjust SP via scratch-free shifted imm12, preserving X17.
+    let s3 = code.pos()
+    code.try_stp_pre_safe(X17, X19, SP, -4096) catch e { return Err(e.message()) }
+    assert_eq(code.pos() - s3, 8)
+    assert_eq(le_u32(code.buf, s3), 0xd14007ff)     // sub sp, sp, #1, lsl #12
+    assert_eq(le_u32(code.buf, s3 + 4), 0xa9004ff1) // stp x17, x19, [sp, #0]
+
+    let s4 = code.pos()
+    code.try_ldp_post_safe(X17, X19, SP, 4096) catch e { return Err(e.message()) }
+    assert_eq(code.pos() - s4, 8)
+    assert_eq(le_u32(code.buf, s4), 0xa9404ff1)     // ldp x17, x19, [sp, #0]
+    assert_eq(le_u32(code.buf, s4 + 4), 0x914007ff) // add sp, sp, #1, lsl #12
+
+    // P0-4: `stur_i9` preserves both `rt` and `rn`, using `X17` when `rt == X16`.
+    let s5 = code.pos()
+    code.try_stur_i9(X16, SP, 4096, 8) catch e { return Err(e.message()) }
+    assert_eq(code.pos() - s5, 8)
+    assert_eq(le_u32(code.buf, s5), 0x914007f1)     // add x17, sp, #1, lsl #12
+    assert_eq(le_u32(code.buf, s5 + 4), 0xf9000230) // str x16, [x17, #0]
+
+    // P0-2 / P0-4: scratch exhaustion rejects cleanly instead of clobbering live operands.
+    assert_msg(code.try_stur_i9(X16, X17, 4096, 8).is_err(), "reject stur_i9 when X16 and X17 both live")
+    assert_msg(code.try_stp_signed(X16, X17, SP, 600).is_err(), "reject stp_signed when X16 and X17 both live")
+    assert_msg(code.try_ldp_signed(X16, X17, SP, 600).is_err(), "reject ldp_signed when X16 and X17 both live")
+    assert_msg(code.try_add_imm(X16, X17, 0x2000000, false, true).is_err(), "reject add_imm when X16 and X17 both live")
+
+    // P1-6: convergence on the exact final allowed expansion pass succeeds; exceeding cap fails.
+    let n_nops: i64 = 262150
+    let c_fail = CodeBuf.with_capacity((n_nops + 8) * 4) catch e { return Err(e.message()) }
+    defer c_fail.destroy()
+    let l_fail = c_fail.new_label()
+    c_fail.b_cond_label(Cond.Eq, l_fail)
+    for _ in 0..n_nops { c_fail.nop() }
+    c_fail.bind_label(l_fail)
+    let pcs = DomainVec[i64].new()
+    defer pcs.drop()
+    assert_msg(c_fail.patch_branches_with_cap(pcs, 0).is_err(), "0 expansions must reject out-of-range imm19")
+
+    let c_ok = CodeBuf.with_capacity((n_nops + 8) * 4) catch e { return Err(e.message()) }
+    defer c_ok.destroy()
+    let l_ok = c_ok.new_label()
+    c_ok.b_cond_label(Cond.Eq, l_ok)
+    for _ in 0..n_nops { c_ok.nop() }
+    c_ok.bind_label(l_ok)
+    let relaxed = c_ok.patch_branches_with_cap(pcs, 1) catch e { return Err(e.message()) }
+    assert_eq(relaxed, 1)
     return Ok(void)
 }
