@@ -134,9 +134,25 @@ pub fn read_raw(path: String) -> Result[String, String] {
     return Ok(buf.to_str_raw() catch { return Err("kpgo: raw snapshot") })
 }
 
+extern "C" fn kpgo_absolute_path(name: String, out: i64, capacity: i32) -> i32
 extern "C" fn kpgo_distinct_files(input: String, output: String) -> i32
 
-pub fn publish_raw(input: String, output: String, recovering: bool) -> Result[void, String] {
+fn absolute_path(path: String) -> Result[String, String] {
+    for b in path.as_bytes() {
+        if b == 0 { return Err("kpgo: invalid path") }
+    }
+    let buf = DomainBytes.owned_with_capacity(4096) catch { return Err("kpgo: path buffer") }
+    defer buf.drop()
+    let dst = unsafe { builtin.lossy_to[i64](builtin.addr(buf.as_mut_ptr())) }
+    let n = unsafe { kpgo_absolute_path(path, dst, 4096) }
+    if n <= 0 { return Err("kpgo: cannot resolve parent directory") }
+    buf.set_len(builtin.to[i64](n))
+    return Ok(buf.to_str() catch { return Err("kpgo: invalid path encoding") })
+}
+
+pub fn publish_raw(raw: String, destination: String, recovering: bool) -> Result[void, String] {
+    let input = absolute_path(raw)?
+    let output = absolute_path(destination)?
     if input == output || unsafe { kpgo_distinct_files(input, output) } == 0 {
         return Err("kpgo: cannot establish distinct raw and profile files")
     }

@@ -150,6 +150,16 @@ class Profiles(Scratch):
                 self.verify(self.output, workers=5 if mode == "threaded" else 1,
                             loss=mode == "capacity", overflow=mode == "overflow")
 
+    def test_chdir_before_shutdown(self):
+        other = self.work / "other"
+        other.mkdir()
+        self.output.unlink(missing_ok=True)
+        self.train("chdir")
+        self.verify(self.output)
+        self.assertFalse(list(other.iterdir()))
+        self.run_tool("./recover-bin")
+        self.verify(self.recovered, recovered=True)
+
     def test_nonquiescent_shutdown(self):
         for mode in ("live_exit", "live_finish"):
             with self.subTest(mode=mode):

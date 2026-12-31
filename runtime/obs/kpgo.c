@@ -75,7 +75,11 @@ bool kpgo_open(kpgo_mapping *m, const kpgo_config *cfg) {
     uint64_t id;
     if (kpgo_current) { kpgo_unlock(); return false; }
     m->bytes = (uint32_t)size;
-    if (!kpgo_map(m, cfg->output, &id)) { kpgo_unlock(); return false; }
+    if (!kpgo_absolute_path(cfg->output, m->destination, sizeof m->destination) ||
+        !kpgo_map(m, m->destination, &id)) {
+        kpgo_unlock();
+        return false;
+    }
     kpgo_header *h = m->header;
     memcpy(h->magic, "KPR2", 4);
     h->version = 2;
@@ -276,7 +280,6 @@ void kova_train_register(const char *path, const char *target, const char *build
 // One v2 image per process. Start and finish are domain lifecycle calls,
 // serialized by the owner. Worker entry is concurrent with collection.
 static kpgo_mapping training;
-static char destination[KPGO_PATH];
 extern int32_t kova_train_export_v2(const char *raw, const char *path);
 
 bool kpgo_finish(void) {
@@ -295,7 +298,7 @@ bool kpgo_finish(void) {
     kpgo_unlock();
     kpgo_timer_stop();
     bool ok = kpgo_checkpoint(&training, true) &&
-              !kova_train_export_v2(training.path, destination);
+              !kova_train_export_v2(training.path, training.destination);
     atomic_store(&h->state, ok && quiescent ? KPGO_COMPLETE : KPGO_PARTIAL);
     ok = kpgo_sync(&training, true) && ok;
     // A non-quiescent run stays pinned even if workers leave during
@@ -316,8 +319,6 @@ bool kpgo_start(const kpgo_config *config) {
         fprintf(stderr, "kpgo: cannot initialize exact training mapping\n");
         return false;
     }
-    // Successful mapping creation already checked room for the raw suffix.
-    memcpy(destination, config->output, strlen(config->output) + 1);
     keel_perf_counters_reset();
     if (kpgo_worker_enter() && kpgo_timer_start(&training, config->interval_ms)) {
         if (keel_rt_on_flush(finish_training, (void *)(uintptr_t)generation)) return true;

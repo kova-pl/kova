@@ -1,5 +1,5 @@
 #ifndef _WIN32
-#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
 #include "kpgo_internal.h"
 #include <fcntl.h>
 #include <pthread.h>
@@ -7,9 +7,27 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
-
+#include <stdlib.h>
+#include <string.h>
 #include <errno.h>
 #include <sys/stat.h>
+
+// Canonicalize the existing parent, preserving the entry that atomic
+// replacement will target. The rooted publisher treats both slashes as
+// separators, so POSIX names containing a backslash are ambiguous.
+int32_t kpgo_absolute_path(const char *name, char *out, int32_t capacity) {
+    const char *leaf = strrchr(name, '/');
+    leaf = leaf ? leaf + 1 : name;
+    if (!*leaf || !strcmp(leaf, ".") || !strcmp(leaf, "..") || strchr(name, '\\')) return 0;
+    char *parent = leaf == name ? strdup(".") : strndup(name, (size_t)(leaf - name));
+    if (!parent) return 0;
+    char *root = realpath(parent, NULL);
+    free(parent);
+    if (!root) return 0;
+    int n = snprintf(out, capacity, "%s%s%s", root, !strcmp(root, "/") ? "" : "/", leaf);
+    free(root);
+    return n > 0 && n < capacity && !strchr(out, '\\') ? n : 0;
+}
 
 // stat follows both directory and leaf aliases. A missing destination is
 // safe to create. Other lookup failures must not bypass the identity check.

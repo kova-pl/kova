@@ -4,6 +4,32 @@
 #include <windows.h>
 #include <sddl.h>
 
+int32_t kpgo_absolute_path(const char *name, char *out, int32_t capacity) {
+    WCHAR input[KPGO_PATH], full[KPGO_PATH], root[KPGO_PATH], *leaf;
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, input, KPGO_PATH)) return 0;
+    DWORD n = GetFullPathNameW(input, KPGO_PATH, full, &leaf);
+    if (!n || n >= KPGO_PATH || !leaf || !*leaf) return 0;
+    wcscpy(input, leaf);
+    *leaf = 0;
+    HANDLE dir = CreateFileW(full, FILE_READ_ATTRIBUTES,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (dir == INVALID_HANDLE_VALUE) return 0;
+    n = GetFinalPathNameByHandleW(dir, root, KPGO_PATH, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    CloseHandle(dir);
+    if (!n || n + 1 + wcslen(input) >= KPGO_PATH) return 0;
+    if (root[n - 1] != L'\\') root[n++] = L'\\';
+    wcscpy(root + n, input);
+    // Use ordinary DOS/UNC spelling for the rooted filesystem API.
+    WCHAR *path = root;
+    if (!wcsncmp(root, L"\\\\?\\UNC\\", 8)) {
+        path += 6;
+        *path = L'\\';
+    } else if (!wcsncmp(root, L"\\\\?\\", 4)) path += 4;
+    int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, -1, out, capacity, NULL, NULL);
+    return bytes ? bytes - 1 : 0;
+}
+
 static HANDLE attributes(const char *name) {
     WCHAR path[KPGO_PATH];
     if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, path, KPGO_PATH))

@@ -90,6 +90,10 @@ int32_t train_fixture(void) {
     kpgo_increment(t, 8);
     kpgo_alloc_size(t, 9, 64);
     kpgo_alloc_size(t, 9, 0);
+    if (!strcmp(mode, "chdir")) {
+        assert(chdir("other") == 0);
+        return 0;
+    }
     if (active) {
         assert(!pthread_create(&live, NULL, live_worker, NULL));
         while (!atomic_load(&phase)) {}

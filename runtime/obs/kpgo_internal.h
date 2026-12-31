@@ -31,7 +31,7 @@ _Static_assert(sizeof(kpgo_icp_cache) == 80 && sizeof(kpgo_word) == 8, "KPR2 slo
 typedef struct {
     kpgo_header *header;
     intptr_t file;
-    char path[KPGO_PATH];
+    char path[KPGO_PATH], destination[KPGO_PATH];
     uint32_t bytes;
 } kpgo_mapping;
 
@@ -46,6 +46,7 @@ static inline uint64_t kpgo_hash(uint64_t hash, const void *data, size_t length)
     return hash;
 }
 
+int32_t kpgo_absolute_path(const char *name, char *out, int32_t capacity);
 bool kpgo_map(kpgo_mapping *m, const char *output, uint64_t *id);
 bool kpgo_sync(kpgo_mapping *m, bool final);
 void kpgo_unmap(kpgo_mapping *m);
