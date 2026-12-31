@@ -1,3 +1,4 @@
+#include "rt_sched_precise.h"
 #include "rt_sched_internal.h"
 #include "rt_sched_credit.h"
 #include "rt_sched_mail.h"
@@ -543,7 +544,19 @@ typedef struct {
     kova_resource_group_handle_t group;
     sleeper_t peer;
     unsigned turns;
+    bool precise, due;
 } backlog_t;
+
+static void unbound_timer(void* arg) {
+    sleeper_t* peer = arg;
+    if (!peer->polls++) {
+        CHECK(keel_sl_sleep_try(1000000) == KEEL_SL_PENDING);
+        CHECK(keel_sl_sleep_arm(1000000) == KEEL_IO_OK);
+        return;
+    }
+    CHECK(keel_sl_sleep_try(1000000) == KEEL_IO_OK);
+    peer->resume = NULL;
+}
 
 static void peer_first_poll(void* arg) {
     sleeper_t* peer = arg;
@@ -562,8 +575,15 @@ static int32_t poll_backlog(keel_coro_frame_hdr_t* frame, keel_task_ctx_t* ctx) 
         CHECK(!kova_rg_create((void*)task->sched, 0, 0, &cfg, &b->group));
         CHECK(kova_rg_bind_current(b->group.id, b->group.generation));
     }
-    if (b->peer.polls) return KEEL_POLL_READY;
-    CHECK(b->turns <= 32);
+    if (!b->peer.resume) return KEEL_POLL_READY;
+    if (b->precise && b->peer.polls && !b->due) {
+        /* Make the timer due while the sole worker still owns this poll.
+         * The driver fires it outside dispatch into run_next. */
+        b->due = true;
+        uint64_t due = keel_monotonic_now_ns() + 1000000;
+        while (keel_monotonic_now_ns() < due) keel_wait_spin_yield();
+    }
+    CHECK(b->turns <= 64);
     return keel_sl_park_commit(ctx, KEEL_SL_PARK_YIELD, 0, NULL, NULL);
 }
 
@@ -574,19 +594,20 @@ static keel_coro_frame_hdr_t* init_backlog(keel_task_ctx_t* ctx, void* arg, void
     return &b->frame;
 }
 
-static void first_poll_under_backlog(void) {
-    backlog_t b = {.sched = keel_sl_sched_create(1, 8),
-                   .peer = {.resume = peer_first_poll, .destroy = sleeper_destroy}};
+static void first_poll_under_backlog(bool precise) {
+    backlog_t b = {.precise = precise, .sched = keel_sl_sched_create(1, 8),
+                   .peer = {.resume = precise ? unbound_timer : peer_first_poll, .destroy = sleeper_destroy}};
     CHECK(b.sched && !keel_sl_sched_spawn_frame(b.sched, init_backlog, &b, NULL));
     CHECK(keel_sl_sched_wait_idle(b.sched, keel_monotonic_now_ns() + 5000000000ULL));
     keel_sl_sched_destroy(b.sched);
-    CHECK(b.peer.polls == 1);
+    CHECK(b.peer.polls == (precise ? 2 : 1));
     CHECK(!kova_rg_close(b.group.id, b.group.generation));
     kova_rg_release(b.group.id, b.group.generation);
 }
 
 int main(void) {
-    first_poll_under_backlog();
+    first_poll_under_backlog(false);
+    if (kova_pal_timer_capability() == KOVA_NANOSECOND_WAIT) first_poll_under_backlog(true);
     lifo_lease();
     bound_timer_wake();
     deadline_retirement();

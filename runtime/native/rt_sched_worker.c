@@ -1105,6 +1105,15 @@ static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen, bool native,
     } else {
         --worker->global_poll_countdown;
     }
+    /* Precise wakes outside dispatch occupy run_next. Reserve a turn
+     * distinct from the ingress and oldest-deque turns even under load. */
+    if ((worker->pops & 15) == 4) {
+        ready_task_t* direct = worker_take_run_next(worker);
+        if (direct) {
+            ++worker->run_next_streak;
+            return direct;
+        }
+    }
     ready_task_t* ingress = poll_ingress(worker, native, true, global_due || (worker->pops & 15) == 8);
     if (ingress) return ingress;
     ready_task_t* cleanup = native ? kova_sched_ready_pop(&sched->cleanup, true) : NULL;
