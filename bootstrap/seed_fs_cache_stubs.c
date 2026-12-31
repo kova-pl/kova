@@ -409,7 +409,25 @@ int64_t keel_fs_os_cache_publish(int64_t fs, const char *path, const char *diges
     (void)fs; (void)path; (void)digest; (void)bytes; return KEEL_IO_CLOSED;
 }
 int64_t keel_fs_os_cache_sync_parent(int64_t fs, const char *path) {
-    (void)fs; (void)path; return KEEL_IO_CLOSED;
+    if (!path) return KEEL_IO_INVALID_PATH;
+    if (!keel_cap_require(KEEL_CAP_FS_WRITE)) return KEEL_IO_PERMISSION_DENIED;
+    const char *durable = getenv("KEEL_CAS_DURABLE_FSYNC");
+    if (!durable || durable[0] != '1' || durable[1] != '\0') return KEEL_IO_OK;
+    keel_osfs_t *view = keel_osfs_acquire_handle(fs);
+    if (!view || !view->root) return KEEL_IO_CLOSED;
+    size_t len = strlen(path);
+    if (!len || len >= 1024) return KEEL_IO_INVALID_PATH;
+    const char *slash = strrchr(path, '/');
+    int64_t parent = view->root->fd;
+    if (slash) {
+        size_t plen = (size_t)(slash - path);
+        if (!plen) return KEEL_IO_INVALID_PATH;
+        parent = seed_open(view, (keel_path_view_t){path, plen}, PAL_FS_DIR);
+        if (parent < 0) return -parent;
+    }
+    int rc = keel_pal_fs_sync(parent, 3);
+    if (parent != view->root->fd) seed_close(parent);
+    return rc;
 }
 int64_t keel_fs_os_materialize(int64_t from, const char *source, int64_t to, const char *path,
                                int64_t limit, int64_t mode) {
