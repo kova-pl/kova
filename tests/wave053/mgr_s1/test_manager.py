@@ -108,10 +108,12 @@ pub fn {name}(mut s: State_{name}) {{
 
 
 def invoke(*args, expected=0):
+    env = dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std"))
+    if "--emit-obj" in args:
+        env["KOVA_CLEANUP_VERIFY"] = "1"
     result = subprocess.run(
         [KOVA, *map(str, args)], cwd=ROOT, capture_output=True, text=True, timeout=300,
-        env=dict(os.environ, KOVA_CLEANUP_VERIFY="1" if "--emit-obj" in args else "0",
-                 KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std")),
+        env=env,
     )
     if result.returncode != expected:
         raise AssertionError((args, result.returncode, result.stderr[-1500:], result.stdout[-1500:]))
