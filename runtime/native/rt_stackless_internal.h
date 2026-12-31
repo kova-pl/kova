@@ -662,6 +662,7 @@ int32_t kova_chan1_wait_blocking(void* ch, int64_t value, int64_t* out_slot,
 
 keel_scope_stacks_t* keel_task_ctx_scopes(keel_task_ctx_t* ctx);
 void keel_task_ctx_record_frame_cleanup(keel_task_ctx_t* ctx, keel_cleanup_node_t* prev_top);
+void keel_task_ctx_drop_frame_cleanup_mark(keel_task_ctx_t* ctx, void* frame);
 void keel_task_ctx_unwind_frame_cleanups(keel_task_ctx_t* ctx, void* frame, size_t bytes,
                                          keel_cleanup_reason_t reason, bool only_embedded);
 keel_sl_sync_wait_t* keel_sl_sync_wait_acquire(keel_task_ctx_t* ctx);

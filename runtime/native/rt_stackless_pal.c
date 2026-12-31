@@ -366,6 +366,22 @@ void keel_task_ctx_record_frame_cleanup(keel_task_ctx_t* ctx, keel_cleanup_node_
     cold->frame_cleanups = mark;
 }
 
+void keel_task_ctx_drop_frame_cleanup_mark(keel_task_ctx_t* ctx, void* frame) {
+    if (!ctx || !frame) return;
+    keel_task_cold_t* cold = keel_task_ctx_cold_ro(ctx);
+    if (!cold || !cold->frame_cleanups) return;
+    keel_frame_cleanup_mark_t** link = &cold->frame_cleanups;
+    while (*link) {
+        if ((*link)->frame == (keel_coro_frame_hdr_t*)frame) {
+            keel_frame_cleanup_mark_t* mark = *link;
+            *link = mark->prev;
+            free(mark);
+            return;
+        }
+        link = &(*link)->prev;
+    }
+}
+
 void keel_task_ctx_unwind_frame_cleanups(keel_task_ctx_t* ctx, void* frame, size_t bytes,
                                          keel_cleanup_reason_t reason, bool only_embedded) {
     if (!ctx || !frame) return;
@@ -374,23 +390,46 @@ void keel_task_ctx_unwind_frame_cleanups(keel_task_ctx_t* ctx, void* frame, size
     keel_task_cold_t* cold = keel_task_ctx_cold_ro(ctx);
     keel_cleanup_node_t* base = NULL;
     bool have_mark = false;
-    if (cold && cold->frame_cleanups &&
-        cold->frame_cleanups->frame == (keel_coro_frame_hdr_t*)frame) {
-        keel_frame_cleanup_mark_t* mark = cold->frame_cleanups;
-        cold->frame_cleanups = mark->prev;
-        base = mark->base;
-        free(mark);
-        have_mark = true;
+    if (cold && cold->frame_cleanups) {
+        keel_frame_cleanup_mark_t** link = &cold->frame_cleanups;
+        while (*link) {
+            if ((*link)->frame == (keel_coro_frame_hdr_t*)frame) {
+                keel_frame_cleanup_mark_t* mark = *link;
+                *link = mark->prev;
+                base = mark->base;
+                free(mark);
+                have_mark = true;
+                break;
+            }
+            link = &(*link)->prev;
+        }
     }
     if (!ctx->cleanup_top) return;
-    if (only_embedded) {
-        /* Normal (non-cancelling) frame free: leave non-embedded cleanup nodes
-         * (e.g. lock guards transferred from sl_lock_wait_resume to caller) alive,
-         * and only detach+unwind nodes physically stored inside [lo, hi). */
-        if (bytes == 0u) return;
-        keel_task_ctx_t* prev_ctx = NULL;
-        keel_task_envelope_64b_t* prev_env = NULL;
-        const bool need_bind = (keel_sl_current_ctx() != ctx);
+
+    keel_task_ctx_t* prev_ctx = NULL;
+    keel_task_envelope_64b_t* prev_env = NULL;
+    bool bound = false;
+    const bool need_bind = (keel_sl_current_ctx() != ctx);
+
+    if (!only_embedded && have_mark) {
+        bool reachable = (base == NULL);
+        for (keel_cleanup_node_t* n = ctx->cleanup_top; n != NULL && !reachable; n = n->prev) {
+            if (n == base) reachable = true;
+        }
+        if (reachable && ctx->cleanup_top != base) {
+            if (need_bind && !bound) {
+                prev_ctx = keel_sl_swap_ctx(ctx);
+                prev_env = keel_task_envelope_swap(&ctx->envelope);
+                bound = true;
+            }
+            keel_cleanup_unwind_to(base, reason);
+        }
+    }
+
+    /* Always detach+unwind any cleanup nodes physically stored inside [lo, hi)
+     * before frame storage can be reclaimed (covers normal free, unreachable
+     * mark->base, and shadowed/missing marks alike). */
+    if (bytes != 0u && ctx->cleanup_top != NULL) {
         for (;;) {
             keel_cleanup_node_t** link = &ctx->cleanup_top;
             keel_cleanup_node_t* hit = NULL;
@@ -408,35 +447,20 @@ void keel_task_ctx_unwind_frame_cleanups(keel_task_ctx_t* ctx, void* frame, size
             hit->armed = 0;
             if (detached.armed && detached.fn &&
                 (detached.kind != KEEL_CLEANUP_KIND_ERRDEFER || reason != KEEL_CLEANUP_NORMAL)) {
-                if (need_bind && !prev_ctx) {
+                if (need_bind && !bound) {
                     prev_ctx = keel_sl_swap_ctx(ctx);
                     prev_env = keel_task_envelope_swap(&ctx->envelope);
+                    bound = true;
                 }
                 detached.fn(detached.ctx, reason);
             }
         }
-        if (prev_ctx) {
-            keel_task_envelope_swap(prev_env);
-            keel_sl_swap_ctx(prev_ctx);
-        }
-        return;
     }
-    if (!have_mark) return;
-    bool reachable = (base == NULL);
-    for (keel_cleanup_node_t* n = ctx->cleanup_top; n != NULL && !reachable; n = n->prev) {
-        if (n == base) reachable = true;
+
+    if (bound) {
+        keel_task_envelope_swap(prev_env);
+        keel_sl_swap_ctx(prev_ctx);
     }
-    if (!reachable) return;
-    if (ctx->cleanup_top == base) return;
-    if (keel_sl_current_ctx() == ctx) {
-        keel_cleanup_unwind_to(base, reason);
-        return;
-    }
-    keel_task_ctx_t* prev_ctx = keel_sl_swap_ctx(ctx);
-    keel_task_envelope_64b_t* prev_env = keel_task_envelope_swap(&ctx->envelope);
-    keel_cleanup_unwind_to(base, reason);
-    keel_task_envelope_swap(prev_env);
-    keel_sl_swap_ctx(prev_ctx);
 }
 
 void keel_task_ctx_init(keel_task_ctx_t* ctx, size_t frame_limit) {
@@ -3636,7 +3660,9 @@ bool kova_sl_task_cancel_atomic(void* task, bool force_destroy) {
         /* M5-BUG-2: While holding the cancel lease, ctx->draining_frames and
          * ctx->cleanup_depth are immutable. Do not interrupt an in-progress
          * normal-return async defer's wait registration. */
-        const bool in_cleanup = (p->ctx.draining_frames != 0u || p->ctx.cleanup_depth != 0u);
+        const bool in_cleanup = (p->ctx.draining_frames != 0u ||
+                                 p->ctx.cleanup_depth != 0u ||
+                                 atomic_load_explicit(&t->run.destroying, memory_order_acquire) == 2u);
         if (!in_cleanup && keel_task_ctx_has_park_cancel(&p->ctx) &&
             atomic_load_explicit(&p->wait_mode, memory_order_acquire) == KOVA_WAIT_MODE_ATOMIC) {
             void (*cancel_fn)(void*) = p->ctx.park_cancel_fn;
@@ -3727,7 +3753,12 @@ bool kova_sl_task_try_park_atomic(void* sched, void* task, uint32_t park_kind) {
          * relinquishes ownership of task and sched! */
         atomic_thread_fence(memory_order_seq_cst);
         const uint64_t shutdown_bit = (1ULL << 63);
-        if ((atomic_load_explicit(&((keel_sl_sched_layout_t*)sched)->active,
+        keel_sl_task_layout_t* t_layout = (keel_sl_task_layout_t*)task;
+        const bool in_cleanup_or_d2 =
+            (ctx->draining_frames != 0u || ctx->cleanup_depth != 0u ||
+             atomic_load_explicit(&t_layout->run.destroying, memory_order_acquire) == 2u);
+        if (!in_cleanup_or_d2 &&
+            (atomic_load_explicit(&((keel_sl_sched_layout_t*)sched)->active,
                                   memory_order_acquire) & shutdown_bit) != 0u) {
             (void)kova_sl_task_cancel_atomic(task, true);
         }

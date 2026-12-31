@@ -2081,6 +2081,383 @@ static void test_r2_p0_23_heap_orphan_and_outer_task_local(void) {
     printf("  [OK] r2_p0_23_heap_orphan_and_outer_task_local\n");
 }
 
+/* ============================================================================
+ * R3 Regression Tests: P0 #1a, P0 #1b, P0 #2, P1 #3, P2 #4
+ * ============================================================================ */
+
+typedef struct {
+    _Atomic int cb_calls;
+    _Atomic int saw_ctx_bound;
+} r3_cb_state_t;
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    r3_cb_state_t* st;
+    keel_cleanup_node_t node1;
+    keel_cleanup_node_t node2;
+} r3_heap_node_frame_t;
+
+static void r3_cb_count(void* raw, keel_cleanup_reason_t reason) {
+    (void)reason;
+    r3_cb_state_t* st = (r3_cb_state_t*)raw;
+    if (keel_sl_current_ctx() != NULL) {
+        atomic_fetch_add_explicit(&st->saw_ctx_bound, 1, memory_order_acq_rel);
+    }
+    atomic_fetch_add_explicit(&st->cb_calls, 1, memory_order_acq_rel);
+}
+
+static int32_t r3_noop_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    (void)h;
+    (void)ctx;
+    return KEEL_POLL_READY;
+}
+
+static int32_t r3_noop_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    (void)h;
+    (void)ctx;
+    return KEEL_POLL_READY;
+}
+
+static int32_t r3_free_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    uint32_t flags = h->flags;
+    keel_task_frame_free(ctx, h, h->async_hdr.frame_size, flags);
+    return KEEL_POLL_READY;
+}
+
+static void test_r3_p0_1a_unreachable_mark_base_heap_frame(void) {
+    r3_cb_state_t st_outer = {0};
+    r3_cb_state_t st_inner = {0};
+    keel_task_ctx_t* ctx = keel_task_ctx_create(4096);
+    CHECK(ctx != NULL);
+    keel_task_ctx_t* prev = keel_sl_swap_ctx(ctx);
+
+    uint32_t oflags = KEEL_CORO_HDR_HEAP_FALLBACK;
+    r3_heap_node_frame_t* outer = keel_task_frame_alloc(ctx, sizeof(*outer), &oflags);
+    CHECK(outer != NULL);
+    memset(outer, 0, sizeof(*outer));
+    outer->st = &st_outer;
+    keel_coro_frame_link(ctx, &outer->hdr, r3_noop_resume, r3_free_destroy,
+                         "r3_1a_outer", sizeof(*outer), oflags);
+    keel_cleanup_push(&outer->node1, KEEL_CLEANUP_KIND_DEFER, r3_cb_count, &st_outer);
+
+    uint32_t iflags = KEEL_CORO_HDR_HEAP_FALLBACK;
+    r3_heap_node_frame_t* inner = keel_task_frame_alloc(ctx, sizeof(*inner), &iflags);
+    CHECK(inner != NULL);
+    memset(inner, 0, sizeof(*inner));
+    inner->st = &st_inner;
+    keel_coro_frame_link(ctx, &inner->hdr, r3_noop_resume, r3_free_destroy,
+                         "r3_1a_inner", sizeof(*inner), iflags);
+    /* Records mark {inner, &outer->node1}. */
+    keel_cleanup_push(&inner->node1, KEEL_CLEANUP_KIND_DEFER, r3_cb_count, &st_inner);
+
+    /* Remove outer->node1 mid-chain so inner's mark->base is UNREACHABLE! */
+    CHECK(keel_cleanup_try_remove(&outer->node1));
+
+    /* Cancelling inner must still detach+unwind inner->node1 BEFORE free(inner) (no ASan UAF). */
+    CHECK(keel_sl_trampoline_cancel(ctx) == KEEL_POLL_READY);
+    CHECK(atomic_load(&st_inner.cb_calls) == 1);
+    CHECK(atomic_load(&st_outer.cb_calls) == 0);
+    CHECK(ctx->cleanup_top == NULL);
+
+    keel_sl_swap_ctx(prev);
+    keel_task_ctx_free(ctx);
+    printf("  [OK] r3_p0_1a_unreachable_mark_base_heap_frame\n");
+}
+
+static void test_r3_p0_1b_stale_child_mark_shadows_ancestor(void) {
+    r3_cb_state_t st_outer = {0};
+    r3_cb_state_t st_child = {0};
+    keel_task_ctx_t* ctx = keel_task_ctx_create(4096);
+    CHECK(ctx != NULL);
+    keel_task_ctx_t* prev = keel_sl_swap_ctx(ctx);
+
+    /* Part 1: Normal child completion with noop_destroy pops its mark in trampoline_run. */
+    uint32_t oflags = KEEL_CORO_HDR_HEAP_FALLBACK;
+    r3_heap_node_frame_t* outer = keel_task_frame_alloc(ctx, sizeof(*outer), &oflags);
+    CHECK(outer != NULL);
+    memset(outer, 0, sizeof(*outer));
+    keel_coro_frame_link(ctx, &outer->hdr, r3_noop_resume, r3_free_destroy,
+                         "r3_1b_outer", sizeof(*outer), oflags);
+    keel_cleanup_push(&outer->node1, KEEL_CLEANUP_KIND_DEFER, r3_cb_count, &st_outer);
+
+    uint32_t cflags = 0;
+    r3_heap_node_frame_t* child = keel_task_frame_alloc(ctx, sizeof(*child), &cflags);
+    CHECK(child != NULL);
+    memset(child, 0, sizeof(*child));
+    keel_coro_frame_link(ctx, &child->hdr, r3_noop_resume, r3_noop_destroy,
+                         "r3_1b_child", sizeof(*child), cflags);
+    keel_cleanup_push(&child->node1, KEEL_CLEANUP_KIND_DEFER, r3_cb_count, &st_child);
+    keel_cleanup_pop(&child->node1);
+    /* Complete child normally inside trampoline_run (child uses noop_destroy, no frame_free). */
+    child->hdr.async_hdr.parent = NULL; /* stop after child */
+    CHECK(keel_sl_trampoline_run(ctx) == KEEL_POLL_READY);
+    /* Restore outer as active frame; child's mark MUST already be popped by trampoline_run. */
+    ctx->active_frame = &outer->hdr;
+    ctx->frame_head = &outer->hdr.async_hdr;
+    CHECK(keel_sl_trampoline_cancel(ctx) == KEEL_POLL_READY);
+    CHECK(atomic_load(&st_outer.cb_calls) == 1);
+    CHECK(ctx->cleanup_top == NULL);
+
+    /* Part 2: Even if a stale mark shadows outer at list head, unwinding walks past it
+     * and still detaches outer->node1 strictly before free(outer). */
+    atomic_store(&st_outer.cb_calls, 0);
+    oflags = KEEL_CORO_HDR_HEAP_FALLBACK;
+    outer = keel_task_frame_alloc(ctx, sizeof(*outer), &oflags);
+    CHECK(outer != NULL);
+    memset(outer, 0, sizeof(*outer));
+    keel_coro_frame_link(ctx, &outer->hdr, r3_noop_resume, r3_free_destroy,
+                         "r3_1b_outer2", sizeof(*outer), oflags);
+    keel_cleanup_push(&outer->node1, KEEL_CLEANUP_KIND_DEFER, r3_cb_count, &st_outer);
+    keel_task_cold_t* cold = keel_task_ctx_cold(ctx);
+    keel_frame_cleanup_mark_t* stale = malloc(sizeof(*stale));
+    CHECK(stale != NULL);
+    stale->prev = cold->frame_cleanups;
+    stale->frame = (keel_coro_frame_hdr_t*)(uintptr_t)0xDEAD0000ULL;
+    stale->base = &outer->node1;
+    cold->frame_cleanups = stale;
+
+    CHECK(keel_sl_trampoline_cancel(ctx) == KEEL_POLL_READY);
+    CHECK(atomic_load(&st_outer.cb_calls) == 1);
+    CHECK(ctx->cleanup_top == NULL);
+
+    keel_sl_swap_ctx(prev);
+    keel_task_ctx_free(ctx);
+    printf("  [OK] r3_p0_1b_stale_child_mark_shadows_ancestor\n");
+}
+
+static void test_r3_p0_2_frame_free_null_tls_restore(void) {
+    CHECK(keel_sl_current_ctx() == NULL);
+    const keel_task_envelope_64b_t* orig_env = keel_obs_task_envelope_current();
+    keel_task_ctx_t* ctx = keel_task_ctx_create(4096);
+    CHECK(ctx != NULL);
+
+    r3_cb_state_t st = {0};
+    uint32_t flags = KEEL_CORO_HDR_HEAP_FALLBACK;
+    r3_heap_node_frame_t* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
+    CHECK(f != NULL);
+    memset(f, 0, sizeof(*f));
+    keel_task_ctx_t* prev = keel_sl_swap_ctx(ctx);
+    keel_cleanup_push(&f->node1, KEEL_CLEANUP_KIND_DEFER, r3_cb_count, &st);
+    keel_cleanup_push(&f->node2, KEEL_CLEANUP_KIND_DEFER, r3_cb_count, &st);
+    keel_sl_swap_ctx(prev);
+
+    CHECK(keel_sl_current_ctx() == NULL);
+    /* Free with keel_sl_current_ctx() == NULL and TWO embedded nodes! */
+    keel_task_frame_free(ctx, f, sizeof(*f), flags);
+    CHECK(atomic_load(&st.cb_calls) == 2);
+    CHECK(atomic_load(&st.saw_ctx_bound) == 2);
+    CHECK(keel_sl_current_ctx() == NULL);
+    CHECK(keel_obs_task_envelope_current() == orig_env);
+
+    keel_task_ctx_free(ctx);
+    printf("  [OK] r3_p0_2_frame_free_null_tls_restore\n");
+}
+
+typedef struct {
+    _Atomic int step0_parked;
+    _Atomic int defer_sleeping;
+    _Atomic int defer_finished;
+    _Atomic(keel_task_ctx_t*) parked_ctx;
+    _Atomic uint32_t parked_gen;
+    uint64_t stale_dl;
+    uint64_t sleep_dl;
+    int step;
+    int with_wait_op;
+} r3_p1_3_state_t;
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    r3_p1_3_state_t* st;
+} r3_p1_3_frame_t;
+
+static int32_t r3_p1_3_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    r3_p1_3_frame_t* f = (r3_p1_3_frame_t*)h;
+    if (f->st->step == 0) {
+        f->st->step = 1;
+        /* Arm a long 60s WAIT_OP+deadline first so T_DEADLINE becomes stale in the future. */
+        uint64_t stale_dl = keel_monotonic_now_ns() + 60000000000ULL;
+        f->st->stale_dl = stale_dl;
+        int32_t rc = keel_sl_park_commit(ctx, KEEL_SL_PARK_WAIT_OP, stale_dl, NULL, NULL);
+        uint32_t gen = ctx->sched_task_view ? kova_sl_task_wait_gen(ctx->sched_task_view) : 0u;
+        atomic_store_explicit(&f->st->parked_ctx, ctx, memory_order_release);
+        atomic_store_explicit(&f->st->parked_gen, gen, memory_order_release);
+        atomic_store_explicit(&f->st->step0_parked, 1, memory_order_release);
+        return rc;
+    }
+    if (f->st->step == 1) {
+        f->st->step = 2;
+        keel_sl_task_layout_t* task = (keel_sl_task_layout_t*)ctx->sched_task_view;
+        CHECK(task != NULL);
+        /* Prove T_DEADLINE genuinely holds the stale +60s future deadline before entering defer. */
+        CHECK(task->deadline >= f->st->stale_dl);
+        keel_sl_park_clear(ctx);
+        /* Now enter normal-return async defer with a short 80ms deadline
+         * (action 2: TIMER, or action 3: WAIT_OP + deadline). */
+        uint64_t short_dl = keel_monotonic_now_ns() + 80000000ULL;
+        f->st->sleep_dl = short_dl;
+        keel_sl_cleanup_claim();
+        keel_sl_cleanup_enter();
+        atomic_store_explicit(&f->st->defer_sleeping, 1, memory_order_release);
+        return keel_sl_park_commit(ctx,
+                                   f->st->with_wait_op ? KEEL_SL_PARK_WAIT_OP : KEEL_SL_PARK_TIMER,
+                                   short_dl, NULL, NULL);
+    }
+    if (keel_monotonic_now_ns() < f->st->sleep_dl) {
+        return keel_sl_park_commit(ctx,
+                                   f->st->with_wait_op ? KEEL_SL_PARK_WAIT_OP : KEEL_SL_PARK_TIMER,
+                                   f->st->sleep_dl, NULL, NULL);
+    }
+    keel_sl_task_layout_t* task = (keel_sl_task_layout_t*)ctx->sched_task_view;
+    CHECK(task != NULL);
+    /* Prove sl_commit_park_locked overwrote T_DEADLINE with short_dl (never kept stale_dl). */
+    CHECK(task->deadline == f->st->sleep_dl);
+    keel_sl_park_clear(ctx);
+    atomic_store_explicit(&f->st->defer_finished, 1, memory_order_release);
+    keel_sl_cleanup_leave();
+    keel_sl_cleanup_finish();
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* r3_p1_3_init(keel_task_ctx_t* ctx, void* arg, void* out) {
+    (void)out;
+    uint32_t flags = 0;
+    r3_p1_3_frame_t* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
+    CHECK(f != NULL);
+    memset(f, 0, sizeof(*f));
+    f->st = (r3_p1_3_state_t*)arg;
+    keel_coro_frame_link(ctx, &f->hdr, r3_p1_3_resume, r3_free_destroy,
+                         "r3_p1_3", sizeof(*f), flags);
+    return &f->hdr;
+}
+
+static void test_r3_p1_3_stale_deadline_cleanup_sleep_shutdown(void) {
+    /* Verify both action 2 (TIMER) and action 3 (WAIT_OP + deadline) overwrite stale T_DEADLINE. */
+    for (int mode = 0; mode < 2; ++mode) {
+        r3_p1_3_state_t st = {.with_wait_op = mode};
+        keel_sl_sched_t* sched = keel_sl_sched_create(2, 16);
+        CHECK(sched != NULL);
+        CHECK(keel_sl_sched_spawn_frame(sched, r3_p1_3_init, &st, NULL) == 0);
+        uint64_t t0 = keel_monotonic_now_ns();
+        uint64_t dl = t0 + 5000000000ULL;
+        while (!atomic_load_explicit(&st.step0_parked, memory_order_acquire)) {
+            CHECK(keel_monotonic_now_ns() < dl);
+            sched_yield();
+        }
+        keel_task_ctx_t* ctx = atomic_load_explicit(&st.parked_ctx, memory_order_acquire);
+        uint32_t gen = atomic_load_explicit(&st.parked_gen, memory_order_acquire);
+        CHECK(ctx != NULL && ctx->sched_task_view != NULL && gen != 0u);
+        keel_sl_task_layout_t* task = (keel_sl_task_layout_t*)ctx->sched_task_view;
+        while (atomic_load_explicit(&task->run.wait_linked, memory_order_acquire) == 0u) {
+            CHECK(keel_monotonic_now_ns() < dl);
+            sched_yield();
+        }
+        /* Wake step 0 early so step 1 runs with stale 60s T_DEADLINE already written. */
+        CHECK(kova_sl_wait_wake_gen(ctx->sched_task_view, 0, gen) == 1);
+        while (!atomic_load_explicit(&st.defer_sleeping, memory_order_acquire)) {
+            CHECK(keel_monotonic_now_ns() < dl);
+            sched_yield();
+        }
+        /* Wait until step 1 actually finishes committing the park (state == IDLE) or completes. */
+        while (atomic_load_explicit(&task->run.state, memory_order_acquire) != 0u &&
+               !atomic_load_explicit(&st.defer_finished, memory_order_acquire)) {
+            CHECK(keel_monotonic_now_ns() < dl);
+            sched_yield();
+        }
+        /* Shutdown while normal async defer sleeps 80ms; MUST overwrite stale 60s T_DEADLINE! */
+        keel_sl_sched_destroy(sched);
+        uint64_t elapsed_ms = (keel_monotonic_now_ns() - t0) / 1000000ULL;
+        CHECK(atomic_load(&st.defer_finished) == 1);
+        CHECK(elapsed_ms < 5000ULL);
+    }
+    printf("  [OK] r3_p1_3_stale_deadline_cleanup_sleep_shutdown\n");
+}
+
+typedef struct {
+    _Atomic int cancel_calls;
+    _Atomic int checked;
+} r3_p2_4_state_t;
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    r3_p2_4_state_t* st;
+} r3_p2_4_frame_t;
+
+static void r3_p2_4_cancel_cb(void* raw) {
+    r3_p2_4_state_t* st = (r3_p2_4_state_t*)raw;
+    atomic_fetch_add_explicit(&st->cancel_calls, 1, memory_order_acq_rel);
+}
+
+static int32_t r3_p2_4_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    r3_p2_4_frame_t* f = (r3_p2_4_frame_t*)h;
+    keel_sl_task_layout_t* t = (keel_sl_task_layout_t*)ctx->sched_task_view;
+    CHECK(t != NULL);
+    keel_sl_sched_layout_t fake_sched = {0};
+    atomic_init(&fake_sched.active, (1ULL << 63));
+    uintptr_t real_sched = t->sched;
+    uint8_t real_destr = atomic_load_explicit(&t->run.destroying, memory_order_acquire);
+    uint8_t real_mode = kova_sl_task_get_wait_mode(t);
+    uint64_t real_gen = kova_sl_task_get_active_gen(t);
+
+    /* Case A: destroying==2, draining_frames==0, cleanup_depth==0, parked atomic -> cancel_atomic skips cancel_fn. */
+    t->sched = (uintptr_t)&fake_sched;
+    atomic_store_explicit(&t->run.destroying, 2u, memory_order_release);
+    ctx->park_cancel_fn = r3_p2_4_cancel_cb;
+    ctx->park_cancel_arg = f->st;
+    bool creq = false;
+    kova_sl_tc_init(t, false);
+    uint64_t gen = kova_sl_tc_begin_arm(t, &creq);
+    CHECK(gen != 0ULL);
+    kova_sl_task_set_wait_mode(t, KOVA_WAIT_MODE_ATOMIC, gen);
+    CHECK(kova_sl_tc_commit_park(t, gen) == KOVA_TC_PARK_PARKED);
+    CHECK(kova_sl_task_cancel_atomic(t, true));
+    CHECK(atomic_load(&f->st->cancel_calls) == 0);
+
+    /* Case B: destroying==2, active shutdown bit -> try_park_atomic does NOT call cancel_atomic/cancel_fn. */
+    kova_sl_tc_init(t, false);
+    gen = kova_sl_tc_begin_arm(t, &creq);
+    CHECK(gen != 0ULL);
+    kova_sl_task_set_wait_mode(t, KOVA_WAIT_MODE_ATOMIC, gen);
+    ctx->park_cancel_fn = r3_p2_4_cancel_cb;
+    ctx->park_cancel_arg = f->st;
+    CHECK(kova_sl_task_try_park_atomic(&fake_sched, t, KEEL_SL_PARK_WAIT_OP));
+    CHECK(atomic_load(&f->st->cancel_calls) == 0);
+
+    /* Restore real task/sched state so scheduler completes task cleanly. */
+    ctx->park_cancel_fn = NULL;
+    ctx->park_cancel_arg = NULL;
+    atomic_store_explicit(&ctx->canceled, 0u, memory_order_release);
+    atomic_store_explicit(&t->run.destroying, real_destr, memory_order_release);
+    kova_sl_task_set_wait_mode(t, real_mode, real_gen);
+    kova_sl_tc_init(t, false);
+    t->sched = real_sched;
+    atomic_store_explicit(&f->st->checked, 1, memory_order_release);
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* r3_p2_4_init(keel_task_ctx_t* ctx, void* arg, void* out) {
+    (void)out;
+    uint32_t flags = 0;
+    r3_p2_4_frame_t* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
+    CHECK(f != NULL);
+    memset(f, 0, sizeof(*f));
+    f->st = (r3_p2_4_state_t*)arg;
+    keel_coro_frame_link(ctx, &f->hdr, r3_p2_4_resume, r3_free_destroy,
+                         "r3_p2_4", sizeof(*f), flags);
+    return &f->hdr;
+}
+
+static void test_r3_p2_4_destroying2_atomic_park_during_shutdown(void) {
+    r3_p2_4_state_t st = {0};
+    keel_sl_sched_t* sched = keel_sl_sched_create_local(16);
+    CHECK(sched != NULL);
+    CHECK(keel_sl_sched_spawn_frame(sched, r3_p2_4_init, &st, NULL) == 0);
+    CHECK(keel_sl_sched_wait_idle(sched, keel_monotonic_now_ns() + 5000000000ULL) == 1);
+    keel_sl_sched_destroy(sched);
+    CHECK(atomic_load(&st.checked) == 1);
+    CHECK(atomic_load(&st.cancel_calls) == 0);
+    printf("  [OK] r3_p2_4_destroying2_atomic_park_during_shutdown\n");
+}
+
 int main(void) {
     printf("test_vt_micro_m5:\n");
     test_m5_bug9_completion_latch_race();
@@ -2107,6 +2484,11 @@ int main(void) {
     test_m5_bug2d_shutdown_during_normal_async_defer();
     test_r2_p0_1_pooled_shutdown_short_defer_sleep();
     test_r2_p0_23_heap_orphan_and_outer_task_local();
+    test_r3_p0_1a_unreachable_mark_base_heap_frame();
+    test_r3_p0_1b_stale_child_mark_shadows_ancestor();
+    test_r3_p0_2_frame_free_null_tls_restore();
+    test_r3_p1_3_stale_deadline_cleanup_sleep_shutdown();
+    test_r3_p2_4_destroying2_atomic_park_during_shutdown();
     printf("ALL test_vt_micro_m5 PASS\n");
     return 0;
 }

@@ -132,6 +132,7 @@ int32_t keel_sl_trampoline_run(keel_task_ctx_t* ctx) {
                 if (dst == KEEL_POLL_TAILCALL) continue;
             }
         }
+        keel_task_ctx_drop_frame_cleanup_mark(ctx, f);
         ctx->active_frame = parent;
         ctx->frame_head = parent_hdr;
     }
