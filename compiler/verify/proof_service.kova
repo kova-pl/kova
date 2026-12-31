@@ -14,7 +14,7 @@ import stage1.build_dag_json.{build_quote, build_json_text}
 import stage1.kova_syntax_arena.{SyntaxTokenStream}
 import stage1.storage.vec.{DomainVec}
 import stage1.verify.proof_api.{VerifiedFactTable, VerifiedFactV1}
-import stage1.verify.proof_session.{ProofSession, FunctionProof, FormulaReceipt, CallObligation, solve_formula, summary_member, PROOF_ENCODING_VERSION, proof_key,
+import stage1.verify.proof_session.{consume_execution, ProofSession, FunctionProof, FormulaReceipt, CallObligation, solve_formula, summary_member, PROOF_ENCODING_VERSION, proof_key,
     verify_function, verify_vc, publish_facts, ProofAuthority, body_descriptor, replay_vc}
 import stage1.verify.proof_encap
 import stage1.verify.proof_registry
@@ -106,6 +106,8 @@ fn ground(hir: TypedHir, contracts: DomainVec[HirContract], index: ModuleProofIn
                 let receipt = receipts.get(descriptors.len()) ?? { return Err("incomplete replay") }
                 replay_vc(session, mut proof, hir, f, receipt)?
                 batch.reused += 1
+            } else if consume_execution(session, mut proof, hir, f)? {
+                batch.shared += 1
             } else {
                 let _ = verify_vc(session, key, mut proof, hir, f, "", false)
                 batch.solved += 1
@@ -490,46 +492,54 @@ fn resolved_proof(workspace: ProofWorkspace, hir: TypedHir, contracts: DomainVec
         index: ModuleProofIndex, plans: DomainVec[ComponentPlan], plan: ComponentPlan,
         streams: DomainVec[SyntaxTokenStream], live: ProofSession, ctx: ContextDigest,
         request: ProofRequest, root: String, authority: ProofAuthority, shared: DomainMap[String, FormulaReceipt], mut batch: ProofBatch) -> Result[Grounding, String] {
-    let goals = call_obligations(hir, index, plans, plan)
+    let mut reported = false
+    if let Some(execution) = live.execution {
+        for id in plan.members {
+            if execution.contains(id) { reported = true; break }
+        }
+    }
+    let goals = if !reported { call_obligations(hir, index, plans, plan) } else { None }
     if plan.needs_summary && goals.is_none() { return Err("summary_required") }
     let dependency = if let Some(items) = goals { plan.assumptions + call_digest(items) } else { plan.expanded }
     let lookup = blake3_hex(context_key(ctx) + plan.subject + plan.implementation + plan.identity.contract_digest +
         plan.measure + plan.frame + dependency + semantic_field(root))
-    if let Some(saved) = workspace.receipts.get(lookup) {
-        let b = saved.binding
-        let mut valid = root == ""
-        if cache_enabled(root) {
-            if let Some(record) = lookup_graph(root, "function-result", b.function_key) {
-                valid = record.object_id == saved.object_id
+    if !reported {
+        if let Some(saved) = workspace.receipts.get(lookup) {
+            let b = saved.binding
+            let mut valid = root == ""
+            if cache_enabled(root) {
+                if let Some(record) = lookup_graph(root, "function-result", b.function_key) {
+                    valid = record.object_id == saved.object_id
+                }
+            }
+            if valid {
+                if saved.formulas.len() > 0 {
+                    let items = goals ?? { return Err("missing call obligations") }
+                    return summary_proof(hir, plan, items, ctx, live, shared, Some(saved.formulas), mut batch)
+                }
+                batch.reused += saved.vcs.len()
+                batch.required += saved.vcs.len()
+                return Ok(saved)
             }
         }
-        if valid {
-            if saved.formulas.len() > 0 {
-                let items = goals ?? { return Err("missing call obligations") }
-                return summary_proof(hir, plan, items, ctx, live, shared, Some(saved.formulas), mut batch)
+        if let Some(saved) = restore_graph(root, lookup, authority) {
+            // Regenerate current VCs and sites. A mismatch falls through to a
+            // live solve if permitted. No certificate is imported from JSON.
+            let required = batch.required
+            let reused = batch.reused
+            let restored = if let Some(items) = goals {
+                summary_proof(hir, plan, items, ctx, live, shared, Some(saved.formulas), mut batch)
+            } else {
+                ground(hir, contracts, index, streams, live, plan, ctx, Some(saved.formulas), mut batch)
             }
-            batch.reused += saved.vcs.len()
-            batch.required += saved.vcs.len()
-            return Ok(saved)
-        }
-    }
-    if let Some(saved) = restore_graph(root, lookup, authority) {
-        // Regenerate current VCs and sites. A mismatch falls through to a
-        // live solve if permitted. No certificate is imported from JSON.
-        let required = batch.required
-        let reused = batch.reused
-        let restored = if let Some(items) = goals {
-            summary_proof(hir, plan, items, ctx, live, shared, Some(saved.formulas), mut batch)
-        } else {
-            ground(hir, contracts, index, streams, live, plan, ctx, Some(saved.formulas), mut batch)
-        }
-        if let Ok(proof) = restored {
-            if proof.vcs.len() == saved.formulas.len() && proof.binding.theorem_digest == saved.theorem {
-                return Ok(proof)
+            if let Ok(proof) = restored {
+                if proof.vcs.len() == saved.formulas.len() && proof.binding.theorem_digest == saved.theorem {
+                    return Ok(proof)
+                }
             }
+            batch.required = required
+            batch.reused = reused
         }
-        batch.required = required
-        batch.reused = reused
     }
     if !request.allow_solver { return Err("untrusted_cache") }
     let proof = if let Some(items) = goals {

@@ -12,7 +12,7 @@ import stage1.kova_hir_pool.{hir_i64, hir_u32, HIR_NONE}
 import stage1.pir.cbpir_emit.{pco_indexed_site}
 import stage1.kova_syntax_arena.{AstSpan, SyntaxTokenStream}
 import stage1.storage.vec.{DomainVec}
-import stage1.storage.map.{DomainMap}
+import stage1.storage.map.{DomainMap, DomainSet}
 import stage1.verify.termination.{HIR_CONTRACT_DECREASES, HIR_CONTRACT_LOOP_DECREASES}
 import stage1.verify.semantic_hir.{proof_expression}
 import stage1.verify.hir_to_smt.{FnVerifyBundle, VerifyVcGoal, FnParamSpec, UsedAxiomRecord,
@@ -60,6 +60,45 @@ pub struct ProofSession {
     pub timeout_ms: i64,
     pub unroll: i64,
     pub rlimit: i64,
+    pub execution: Option[ProofExecution] = None,
+}
+
+// One invocation owns these live solver decisions. Only execution of the
+// actual SMT script can populate the table; a template hit cannot do so.
+pub struct ProofExecution {
+    selected: DomainSet[i64],
+    decisions: DomainMap[String, bool],
+}
+
+impl ProofExecution {
+    pub fn new() -> ProofExecution {
+        return ProofExecution { selected: DomainSet[i64].create(), decisions: DomainMap[String, bool].new() }
+    }
+
+    pub fn select(self, fid: u32) -> void { let _ = self.selected.insert(hir_i64(fid)) }
+    pub fn contains(self, fid: u32) -> bool { return self.selected.contains(hir_i64(fid)) }
+
+    pub fn drop(self) -> void {
+        self.selected.drop()
+        self.decisions.drop()
+    }
+}
+
+// Leading display comments carry paths and line numbers. Compare the actual
+// commands, preserving every byte from the first non-comment line onward.
+fn solver_commands(script: String) -> String {
+    let bytes = script.as_bytes()
+    let mut pos: i64 = 0
+    while pos < script.len() && bytes[pos] == 59 {
+        let newline = find_byte_offset(script, "\n", pos) ?? { return "" }
+        pos = newline + 1
+    }
+    return byte_slice(script, pos, script.len())
+}
+
+fn execution_key(session: ProofSession, f: HirFunc, goal: VerifyVcGoal) -> String {
+    return blake3_hex(semantic_field(session.solver) + semantic_field(session.target) +
+        f"{session.timeout_ms}/{session.rlimit}/{f.def_id}/" + body_descriptor(goal) + semantic_field(solver_commands(goal.smt2)))
 }
 
 // The VC projection omits the local body. Keep changes in inferred ownership,
@@ -137,7 +176,7 @@ fn encode_axioms(mut out: Buf, items: DomainVec[UsedAxiomRecord]) {
     }
 }
 
-pub fn save_function(session: ProofSession, proof: FunctionProof) {
+pub fn save_function(session: ProofSession, proof: FunctionProof, f: HirFunc) {
     if proof.restored || !proof.complete() { return }
     let key = proof.key
     let bundle = proof.bundle
@@ -163,7 +202,19 @@ pub fn save_function(session: ProofSession, proof: FunctionProof) {
             semantic_field(g.detail) + semantic_field(g.pco_fact_kind) + semantic_field(g.semantic_smt))
         encode_axioms(mut out, g.used_axioms)
     }
-    let _ = publish_proved(session.root, fn_cache_key(key), out.finish())
+    let raw = out.finish()
+    let cache_key = fn_cache_key(key)
+    if !publish_proved(session.root, cache_key, raw) { return }
+    if let Some(execution) = session.execution {
+        for goal in bundle.goals {
+            if !(execution.decisions.get(execution_key(session, f, goal)) ?? false) { return }
+        }
+        let authority = ProofAuthority.open(session.root, true)
+        if authority.available() {
+            let tag = hmac_sha256_hex(authority.secret, report_execution_message(cache_key, raw, bundle))
+            let _ = publish_proved(session.root, "report-execution:" + cache_key, tag)
+        }
+    }
 }
 
 struct Reader { raw: String, pos: i64 }
@@ -257,12 +308,41 @@ fn legacy_fingerprint(fp: String, name: String, detail: String, span: AstSpan) -
     return out
 }
 
+fn report_execution_message(key: String, raw: String, bundle: FnVerifyBundle) -> String {
+    let mut payload = Buf.new()
+    defer payload.drop()
+    payload.append("kova.verify.execution.v1/" + semantic_field(key) + blake3_hex(raw))
+    for goal in bundle.goals {
+        payload.append(blake3_hex(body_descriptor(goal) + semantic_field(solver_commands(goal.smt2))))
+    }
+    return payload.finish()
+}
+
+fn restore_report_execution(session: ProofSession, execution: ProofExecution, key: FunctionKey,
+                            f: HirFunc, bundle: FnVerifyBundle) -> bool {
+    if bundle.goals.len() == 0 || bundle.unsupported_reason != "" ||
+       bundle.trusted_premises.len() > 0 || bundle.uses_builtin_assume { return false }
+    let cache_key = fn_cache_key(key)
+    let tag = read_proved(session.root, "report-execution:" + cache_key)
+    if !valid_digest(tag) { return false }
+    let raw = read_proved(session.root, cache_key)
+    if raw == "" { return false }
+    let authority = ProofAuthority.open(session.root, false)
+    if !authority.available() { return false }
+    let expected = hmac_sha256_hex(authority.secret, report_execution_message(cache_key, raw, bundle))
+    if !constant_time_eq(tag.as_bytes(), expected.as_bytes()) { return false }
+    for goal in bundle.goals {
+        let _ = execution.decisions.insert(execution_key(session, f, goal), true)
+    }
+    return true
+}
+
 pub fn verify_function(session: ProofSession, key: FunctionKey, hir: TypedHir, f: HirFunc,
                        contracts: DomainVec[HirContract], file: String,
                        streams: DomainVec[SyntaxTokenStream], allow_hit: bool) -> FunctionProof {
     let ptr_bits = session_ptr_bits(hir, session)
     let file_id = builtin.to[i64](f.span.file_id)
-    if allow_hit && file_id < streams.len() {
+    if allow_hit && session.execution.is_none() && file_id < streams.len() {
         let mut reader = Reader { raw: read_proved(session.root, fn_cache_key(key)), pos: 0 }
         let mode = reader.field() ?? ""
         if mode == "exact" || mode == "inductive" {
@@ -288,7 +368,15 @@ pub fn verify_function(session: ProofSession, key: FunctionKey, hir: TypedHir, f
             bundle.destroy()
         }
     }
-    return FunctionProof.new(key, hir_build_fn_vcs_with_target(hir, contracts, f.def_id, file, session.unroll, session.rlimit, ptr_bits), false)
+    let bundle = hir_build_fn_vcs_with_target(hir, contracts, f.def_id, file, session.unroll, session.rlimit, ptr_bits)
+    if allow_hit {
+        if let Some(execution) = session.execution {
+            if restore_report_execution(session, execution, key, f, bundle) {
+                return FunctionProof.new(key, bundle, true)
+            }
+        }
+    }
+    return FunctionProof.new(key, bundle, false)
 }
 
 /// Open one invocation-scoped solver pool bound to this `ProofSession`.
@@ -558,6 +646,20 @@ pub fn replay_vc(session: ProofSession, mut proof: FunctionProof, hir: TypedHir,
     return Ok(void)
 }
 
+// Rebind a live report outcome to the certificate's canonical context.
+// An absent or rejected selected goal must never start a second solver pass.
+pub fn consume_execution(session: ProofSession, mut proof: FunctionProof, hir: TypedHir, f: HirFunc) -> Result[bool, String] {
+    let execution = session.execution ?? { return Ok(false) }
+    if !execution.contains(f.def_id) { return Ok(false) }
+    let goal = proof.bundle.goals.index_get(proof.outcomes.len())
+    if !(execution.decisions.get(execution_key(session, f, goal)) ?? false) {
+        return Err("selected obligation was not discharged in this verification run")
+    }
+    let receipt = FormulaReceipt { digest: blake3_hex(body_descriptor(goal)) }
+    replay_vc(session, mut proof, hir, f, receipt)?
+    return Ok(true)
+}
+
 pub fn solve_formula(session: ProofSession, script: String, premise: bool) -> Result[FormulaReceipt, String] {
     let result = z3_run_smt2(session.solver, script, false, DomainVec[SmtParamInfo].new(), session.timeout_ms)
     defer result.destroy()
@@ -616,7 +718,7 @@ pub fn verify_vc_pooled(pool: Z3Pool, session: ProofSession, vc_context: Functio
     let kind = if goal.proof_mode == "exact" { ProofKind.Exact }
         else if goal.proof_mode == "inductive" { ProofKind.Inductive } else { ProofKind.Bounded }
     let (result, hit) = solve_vc_pooled(pool, session, vc_context, goal, definitions, shrink, proof.restored,
-        mode_a && kind != ProofKind.Bounded && proof.bundle.unsupported_reason == "")
+        session.execution.is_none() && mode_a && kind != ProofKind.Bounded && proof.bundle.unsupported_reason == "")
     let premise = goal.kind == "premise_consistency"
     let verdict = if result.status == VERIFY_STATUS_PROVED {
             if premise { Verdict.Counterexample } else { Verdict.Proved }
@@ -635,6 +737,16 @@ pub fn verify_vc_pooled(pool: Z3Pool, session: ProofSession, vc_context: Functio
     proof.eligible = proof.eligible && mode_a && kind != ProofKind.Bounded && verdict == Verdict.Proved
     proof.fresh = proof.fresh && !hit && result.error_msg == ""
     proof.outcomes.push(outcome)
+    if let Some(execution) = session.execution {
+        if execution.contains(f.def_id) && !proof.restored && !hit {
+            let mode = if premise { "sat" } else { "unsat" }
+            let discharged = mode_a && kind != ProofKind.Bounded && verdict == Verdict.Proved &&
+                result.raw_verdict == mode && result.error_msg == ""
+            let key = execution_key(session, f, goal)
+            let previous = execution.decisions.get(key) ?? true
+            let _ = execution.decisions.insert(key, previous && discharged)
+        }
+    }
     return (result, outcome, hit)
 }
 

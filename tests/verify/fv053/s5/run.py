@@ -3,6 +3,8 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
+import shutil
 import subprocess
 import tempfile
 
@@ -66,7 +68,8 @@ def reuse(project):
     report = project.verify("--emit-facts", project.facts, "--emit-receipt", project.receipt)
     assert report["status"] == "proved"
     telemetry = report["solver_telemetry"]
-    assert telemetry["admission_solved"] == 2 and telemetry["admission_reused"] == 0
+    assert telemetry["launched"] == telemetry["completed"] == 2
+    assert telemetry["admission_solved"] == telemetry["admission_reused"] == 0
     coverage = report["targets"][0]["coverage"]
     for dimension in ("functional", "runtime_safety"):
         assert coverage[dimension]["verdict"] == "proved"
@@ -83,6 +86,30 @@ def reuse(project):
     warm, _, _ = project.build(LIVE, elided=2, counts=(0, 4, 0))
     assert live == warm
     return identity, live, fact["target_id"]
+
+
+def one_solver_batch(project):
+    z3 = shutil.which("z3")
+    assert z3 is not None
+    transcript = project.root / "solver.stdin"
+    wrapper = project.root / "z3-traced"
+    executable = shlex.quote(z3)
+    capture = shlex.quote(str(transcript))
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        f'for arg in "$@"; do if [ "$arg" = "-in" ]; then tee -a {capture} | {executable} "$@"; exit $?; fi; done\n'
+        f'exec {executable} "$@"\n'
+    )
+    wrapper.chmod(0o700)
+    report = project.verify("--solver", wrapper, store="traced")
+    assert report["status"] == "proved"
+    assert report["solver_telemetry"]["admission_solved"] == 0
+    assert transcript.read_text().count("(check-sat)") == report["solver_telemetry"]["launched"] == 2
+    warm = project.verify("--solver", wrapper, store="traced")
+    assert warm["function_cache_hits"] == 1
+    assert warm["receipt_digest"] == report["receipt_digest"]
+    assert warm["solver_telemetry"]["launched"] == warm["solver_telemetry"]["admission_solved"] == 0
+    assert transcript.read_text().count("(check-sat)") == 2
 
 
 def invalidation(project, identity, live, target):
@@ -213,6 +240,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         project = Project(Path(tmp))
         identity, live, target = reuse(project)
+        one_solver_batch(project)
         invalidation(project, identity, live, target)
         allocation_order(project, live)
         no_authority(project)
