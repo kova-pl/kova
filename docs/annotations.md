@@ -154,6 +154,19 @@ pub fn sort_with[T](mut items: Vec[T], less: fn(T, T) -> bool) -> void {
   synchronous callers without coroutine frame overhead and suspending callers
   with full suspension support.
 
+## Manager contracts and profiling
+
+`@manager_exit_lemma(kind: "reset", owner: "self", writes: "self")`
+marks a function or method as a Manager operation. The verifier checks
+`@requires` at entry and `@ensures` on return. Use `body` to identify a callback,
+`writes` for comma-separated state roots and `transfers` for comma-separated
+`source->destination` pairs. A declaration alone supplies no proof.
+Leaving `with (mem: arena)` restores the previous binding. Storage remains
+live until the provider performs the corresponding reset or destruction.
+
+`@no_pgo` marks a function for exclusion from profile instrumentation.
+It takes no arguments and has no effect on verification.
+
 ## Non-suspending contracts (`@no_suspend`)
 
 `@no_suspend` guarantees that a function, `impl` block, or callback type never
