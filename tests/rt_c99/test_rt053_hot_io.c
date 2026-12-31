@@ -1,4 +1,5 @@
 #include "rt_stackless_internal.h"
+#include "rt053_fixture.h"
 #include "kova/runtime/rt_io.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +33,36 @@ static keel_coro_frame_hdr_t* read_init(keel_task_ctx_t* ctx, void* arg, void* o
     atomic_store(&r->task, ctx->sched_task_view);
     return frame;
 }
+
+#ifdef KOVA_RT_TEST_HOOKS
+static _Atomic unsigned self_cancels;
+
+static void cancel_on_arm(rt053_hook_t point, void* task, uint64_t gen) {
+    (void)gen;
+    if (point != RT053_H_ARM_CAS) return;
+    /* The reactor already polled pending. Only the context gets canceled. */
+    keel_task_cancel_current();
+    CHECK(!kova_sl_tc_is_cancel_requested(task));
+    atomic_fetch_add(&self_cancels, 1);
+}
+
+static void self_cancel_read(void) {
+    int pair[2];
+    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+    Reader r = {.reactor = keel_reactor_create(), .fd = pair[0], .result = -1};
+    rt053_set_hook(cancel_on_arm);
+    void* sched = keel_sl_sched_create(2, 8);
+    CHECK(r.reactor && sched && !keel_sl_sched_spawn_frame(sched, read_init, &r, NULL));
+    uint64_t until = keel_monotonic_now_ns() + UINT64_C(5000000000);
+    CHECK(keel_sl_sched_wait_idle(sched, until) == 1);
+    keel_sl_sched_destroy(sched);
+    rt053_set_hook(NULL);
+    CHECK(self_cancels == 1 && r.result == KEEL_IO_CANCELED);
+    keel_reactor_destroy(r.reactor);
+    close(pair[0]);
+    close(pair[1]);
+}
+#endif
 
 static void readiness(int action) {
     int pair[2];
@@ -167,6 +198,9 @@ int main(void) {
     for (size_t i = 0; i < TOTAL; ++i) source[i] = (unsigned char)(1 + i % 251);
     transfer(false);
     transfer(true);
+#ifdef KOVA_RT_TEST_HOOKS
+    self_cancel_read();
+#endif
     offload(false);
     offload(true);
     for (int action = 0; action < 3; ++action) readiness(action);

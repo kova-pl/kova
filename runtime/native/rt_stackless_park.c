@@ -309,6 +309,8 @@ void kova_sl_io_cancel(void* arg) {
     if (gen && gen != UINT64_MAX) kova_sl_wait_wake_ctrl(task, gen, KEEL_IO_CANCELED);
 }
 
+static inline bool sl_effective_canceled(const keel_task_ctx_t* ctx);
+
 static int32_t sl_io_commit(sl_io_binding_t* b, keel_task_ctx_t* ctx, uint32_t kind,
                              void (*cancel)(void*), void* frame) {
     if (b->local.ctx) return keel_sl_park_commit(ctx, kind, 0, cancel, frame);
@@ -320,10 +322,18 @@ static int32_t sl_io_commit(sl_io_binding_t* b, keel_task_ctx_t* ctx, uint32_t k
     bool canceled;
     uint64_t gen = kova_sl_tc_begin_arm(task, &canceled);
     if (!gen) keel_rt_fatal_trap("I/O park generation exhausted");
-    uint64_t prev = atomic_exchange_explicit(&b->armed, gen, memory_order_acq_rel);
+    /* A completed binding stays disarmed even if a canceler arrives before
+     * we deliver the status published by reactor_notify_cb. */
+    uint64_t prev = 0;
+    while (prev != UINT64_MAX &&
+           !atomic_compare_exchange_weak_explicit(&b->armed, &prev, gen,
+                                                  memory_order_acq_rel, memory_order_acquire)) {
+        /* Retry with the observed generation unless completion won. */
+    }
     kova_sl_task_set_wait_mode(task, KOVA_WAIT_MODE_ATOMIC, gen);
     if (prev == UINT64_MAX) kova_sl_wait_wake_ctrl(task, gen, b->result.status);
-    else if (canceled || kova_sl_tc_is_cancel_requested(task)) kova_sl_io_cancel(b);
+    else if (canceled || kova_sl_tc_is_cancel_requested(task) ||
+             (!b->shielded && sl_effective_canceled(ctx))) kova_sl_io_cancel(b);
     kova_sl_note_suspend();
     return KEEL_POLL_PENDING;
 }
