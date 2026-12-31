@@ -2087,9 +2087,6 @@ void* kova_sl_task_alloc_for_sched(void* sched, size_t bytes) {
         atomic_init(&platform->wake_target.wait_reg_gen, 0);
         atomic_init(&platform->tw_sleep_entry, NULL);
     }
-    atomic_store_explicit(&platform->ctrl, kova_tc_pack(KOVA_TC_SCHEDULED, false, 0u, 1ULL),
-                          memory_order_release);
-    atomic_store_explicit(&platform->wait_mode, KOVA_WAIT_MODE_LEGACY, memory_order_release);
     keel_async_slab_init(&ctx->arena, KEEL_ASYNC_FRAME_LIMIT);
     view->platform = platform;
     view->slab = &ctx->arena;
@@ -2098,6 +2095,9 @@ void* kova_sl_task_alloc_for_sched(void* sched, size_t bytes) {
     view->task_local = &ctx->task_local;
     view->wait = &ctx->wait_op;
     view->node = &ctx->wait_node;
+    atomic_store_explicit(&platform->ctrl, kova_tc_pack(KOVA_TC_SCHEDULED, false, 0u, 1ULL),
+                          memory_order_release);
+    atomic_store_explicit(&platform->wait_mode, KOVA_WAIT_MODE_LEGACY, memory_order_release);
     return view;
 }
 
@@ -3815,6 +3815,10 @@ bool kova_sl_tc_claim_scheduled(void* task) {
         if (atomic_compare_exchange_weak_explicit(&p->ctrl, &cur, desired,
                                                   memory_order_acquire,
                                                   memory_order_acquire)) {
+            /* The ready publisher installs dispatch metadata and starts
+             * metering after winning ctrl. Acquire its release as well. */
+            (void)atomic_load_explicit(&((keel_sl_task_layout_t*)task)->run.state,
+                                       memory_order_acquire);
             return true;
         }
     }
@@ -4223,8 +4227,8 @@ static void sl_prepare_ready(keel_sl_sched_layout_t* s, keel_sl_task_layout_t* t
         kova_tc_inflight(word)) keel_rt_fatal_trap("invalid stackless publication");
     RT053_HOOK(RT053_H_PRE_PUBLISH, t, gen);
     kova_execution_ready_begin(t);
-    atomic_store_explicit(&t->run.state, 1u, memory_order_release);
     t->run.next_ready = 0;
+    atomic_store_explicit(&t->run.state, 1u, memory_order_release);
     atomic_fetch_add_explicit(&s->ready_count, 1u, memory_order_relaxed);
     if (atomic_load_explicit(&t->run.destroying, memory_order_acquire))
         atomic_fetch_add_explicit(&s->cleanup_count, 1u, memory_order_relaxed);
