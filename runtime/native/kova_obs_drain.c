@@ -1,3 +1,13 @@
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#include <unistd.h>
+#include <errno.h>
+#else
+#include <io.h>
+#include <sys/stat.h>
+#endif
+#include <fcntl.h>
+#include <stdio.h>
 #include "kova_obs_internal.h"
 #include <stdlib.h>
 #include <string.h>
@@ -20,7 +30,7 @@ static void join_thread(thread_t t) { pthread_join(t, NULL); }
 #endif
 
 obs_control_t ctrl;
-static thread_t collector;
+static thread_t collector, persistence;
 static _Atomic uint64_t next_capture;
 
 static bool pin(kova_obs_reader_t *r) {
@@ -81,6 +91,7 @@ bool kova_obs_reader_record(const kova_obs_reader_t *r, size_t i, uint32_t ordin
 bool obs_pending(void) { return atomic_load(&ctrl.state) != OBS_IDLE; }
 
 int obs_request(uint32_t kind, uint64_t task, const char *path, kova_obs_capture_ticket_t *out) {
+    if (path && strlen(path) >= sizeof(ctrl.output)) return KOVA_OBS_IO_ERROR;
     if (!obs_enter()) return KOVA_OBS_CLOSED;
     uint32_t idle = OBS_IDLE;
     if (!atomic_compare_exchange_strong(&ctrl.state, &idle, OBS_RESERVED)) {
@@ -167,7 +178,7 @@ static bool publish(uint64_t cut) {
             next->items[k] = s;
         }
         uint32_t keep = obs.depth > 4 ? 3 : 2;
-        if (!cut && next->count - begin > keep) {
+        if (!cut && atomic_load(&ctrl.state) != OBS_REQUESTED && next->count - begin > keep) {
             memmove(next->items + begin, next->items + next->count - keep, keep * sizeof(*next->items));
             next->count = begin + keep;
         }
@@ -182,7 +193,7 @@ static bool publish(uint64_t cut) {
     for (uint32_t i = 0; i < obs.workers; ++i) {
         obs_writer_t *w = obs.writers + i;
         uint32_t start = at;
-        while (at < next->count && next->items[at]->frame.base.worker_id == w->header.worker_id) ++at;
+        while (atomic_load(&w->generation) && at < next->count && next->items[at]->frame.base.worker_id == w->header.worker_id) ++at;
         for (uint32_t j = 0; j < obs.depth; ++j) {
             obs_segment_t *s = w->segments[j];
             if (atomic_load(&s->state) != OBS_SEG_HELD) continue;
@@ -210,7 +221,7 @@ static void collect(void) {
     if (kova_obs_mono_ns() < end) {
         for (uint32_t i = 0; i < obs.workers; ++i) {
             obs_writer_t *w = obs.writers + i;
-            if (atomic_load(&w->ack) != e && atomic_load(&w->failed) != e) {
+            if (atomic_load(&w->owner) && atomic_load(&w->ack) != e && atomic_load(&w->failed) != e) {
                 publish(e);
                 return;
             }
@@ -218,25 +229,53 @@ static void collect(void) {
     }
     publish(e);
     obs_directory_t *d = atomic_load(&ctrl.directory);
-    kova_obs_capture_result_t r = {.capture_epoch=e, .expected=obs.expected};
+    kova_obs_capture_result_t r = {.capture_epoch=e};
     ctrl.first_cut = UINT64_MAX;
-    ctrl.last_cut = 0;
-    for (uint32_t i = 0, start = 0; i < d->count; ++i) {
-        obs_segment_t *s = d->items[i];
-        kova_obs_header_v3_t *f = &s->frame;
-        if (i && d->items[i-1]->frame.base.worker_id != f->base.worker_id) start = i;
-        if (f->capture_epoch != e || f->seal_mono_ns > end) continue;
+    ctrl.last_cut = ctrl.frame_count = ctrl.registered = 0;
+    uint32_t at = 0;
+    for (uint32_t i = 0; i < obs.expected; ++i) {
+        obs_writer_t *w = i < obs.workers ? obs.writers + i : NULL;
+        uint32_t gen = w ? atomic_load(&w->generation) : 0;
+        if (!gen && obs.legacy) continue;
+        uint32_t id = gen ? w->header.worker_id : i;
+        obs_coverage_row_t *row = ctrl.rows + r.expected++;
+        *row = (obs_coverage_row_t){{id, gen, obs.incarnation}, UINT64_MAX, UINT64_MAX,
+                                   gen ? KOVA_OBS_PARTIAL : KOVA_OBS_NO_BUDGET, 1};
+        if (!gen) continue;
+        ++ctrl.registered;
+        if (atomic_load(&w->failed) == e) row->status = KOVA_OBS_NO_SPARE;
+        uint32_t start = at, stop = at;
+        while (at < d->count && d->items[at]->frame.base.worker_id == id) {
+            const kova_obs_header_v3_t *f = &d->items[at++]->frame;
+            if (f->seal_mono_ns <= end && (f->capture_epoch == e ||
+                (!atomic_load(&w->owner) && f->seal_mono_ns <= ctrl.ticket.requested_mono_ns)))
+                stop = at;
+        }
+        if (stop == start) continue;
+        obs_segment_t *last = d->items[stop-1];
+        const kova_obs_header_v3_t *f = &last->frame;
         ++r.participating;
         if (f->seal_mono_ns < ctrl.first_cut) ctrl.first_cut = f->seal_mono_ns;
         if (f->seal_mono_ns > ctrl.last_cut) ctrl.last_cut = f->seal_mono_ns;
+        row->first_seq = d->items[start]->frame.retained.first_seq;
+        row->end_seq = f->base.next_seq;
+        row->producer.binding_gen = f->binding_gen;
+        row->status = 0x30000; // both endpoints valid
         uint64_t retained = 0;
-        for (uint32_t j = start; j <= i; ++j) retained += d->items[j]->frame.record_count;
+        for (uint32_t j = start; j < stop; ++j) {
+            ctrl.frames[ctrl.frame_count++] = d->items[j];
+            retained += d->items[j]->frame.record_count;
+        }
         r.retained += retained;
         r.overwritten += f->base.next_seq - retained;
-        r.admission_lost += s->admission_loss;
+        r.admission_lost += last->admission_loss;
     }
     r.status = r.participating == r.expected ? KOVA_OBS_OK : KOVA_OBS_PARTIAL;
-    complete(r);
+    ctrl.pending = r;
+    // The collector is the sole publisher. This reserved reader cannot
+    // race publication or exhaust the user-facing reader registry.
+    pin(&ctrl.readers[obs.readers]);
+    atomic_store(&ctrl.state, OBS_PERSISTING);
 }
 
 THREAD(collector_main) {
@@ -248,6 +287,177 @@ THREAD(collector_main) {
     return 0;
 }
 
+#define OBS_FILE_LIMIT (512u * 1024u * 1024u)
+#define OBS_ENTRY_LIMIT 65536u
+#define OBS_BUFFER (1024u * 1024u)
+
+static uint32_t crc(uint32_t sum, const void *ptr, size_t n) {
+    const unsigned char *p = ptr;
+    sum = ~sum;
+    for (size_t i = 0; i < n; ++i) {
+        sum ^= p[i];
+        for (unsigned bit = 0; bit < 8; ++bit)
+            sum = (sum >> 1) ^ ((sum & 1) ? 0xedb88320u : 0);
+    }
+    return ~sum;
+}
+
+typedef struct {
+    FILE *file;
+    kova_obs_bundle_entry_t *entries, *current;
+    uint64_t offset;
+} bundle_t;
+
+static void section(bundle_t *b, uint16_t type, uint32_t worker, uint32_t generation) {
+    b->current = b->entries++;
+    *b->current = (kova_obs_bundle_entry_t){type,0,worker,generation,0,b->offset,0};
+}
+
+static bool put(bundle_t *b, const void *data, size_t len) {
+    if (len > OBS_FILE_LIMIT - b->offset || fwrite(data, 1, len, b->file) != len) return false;
+    b->offset += len;
+    b->current->length += len;
+    b->current->crc32 = crc(b->current->crc32, data, len);
+    return true;
+}
+
+static bool frame(bundle_t *b, const obs_segment_t *s) {
+    kova_obs_header_v3_t h = s->frame;
+    h.capture_epoch = ctrl.ticket.capture_epoch;
+    h.clock = ctrl.calibration;
+    h.header_crc32 = crc(0, &h, sizeof(h));
+    section(b, 1, h.base.worker_id, h.binding_gen);
+    if (!put(b, &h, sizeof(h))) return false;
+    uint32_t first = physical(s, 0);
+    const void *data[] = {s->records, s->ids, s->ext};
+    const size_t width[] = {32,64,80};
+    for (unsigned j = 0; j < 3; ++j) {
+        if (!put(b, (const uint8_t *)data[j] + first * width[j], (h.record_count-first)*width[j]) ||
+            !put(b, data[j], first * width[j])) return false;
+    }
+    return true;
+}
+
+static int compare_frames(const void *a, const void *b) {
+    const obs_segment_t *x = *(obs_segment_t *const *)a, *y = *(obs_segment_t *const *)b;
+    if (x->frame.base.worker_id != y->frame.base.worker_id)
+        return x->frame.base.worker_id < y->frame.base.worker_id ? -1 : 1;
+    return (x->frame.segment_gen > y->frame.segment_gen) - (x->frame.segment_gen < y->frame.segment_gen);
+}
+
+static bool write_bundle(FILE *file) {
+    if (obs.legacy) qsort(ctrl.frames, ctrl.frame_count, sizeof(*ctrl.frames), compare_frames);
+    kova_obs_capture_result_t r = ctrl.pending;
+    bool fatal = atomic_load(&ctrl.fatal_state) == 2;
+    uint32_t n = ctrl.frame_count + 3 + fatal;
+    if (n > OBS_ENTRY_LIMIT) return false;
+    kova_obs_bundle_header_t h = {.magic="KBND", .major=1, .flags=(uint16_t)r.status,
+        .capture_epoch=r.capture_epoch, .entry_count=n, .entry_bytes=32,
+        .trigger_task_id=ctrl.ticket.trigger_task_id, .trigger_kind=ctrl.ticket.trigger_kind};
+    memcpy(h.run_id, obs.writers[0].header.run_id, 16);
+    bundle_t b = {file,ctrl.entries,NULL,64 + 32*n};
+    if (fseek(file, (long)b.offset, SEEK_SET)) return false;
+    for (uint32_t j = 0; j < ctrl.frame_count; ++j)
+        if (!frame(&b, ctrl.frames[j])) return false;
+    obs_coverage_header_t cov = {.magic="COV3", .version=1, .header_bytes=96,
+        .capture_epoch=r.capture_epoch, .expected=r.expected, .registered=ctrl.registered,
+        .participating=r.participating, .producer_rows=r.expected,
+        .retained_ranges=ctrl.frame_count, .unknown_ranges=r.expected-r.participating,
+        .overwrite_loss=r.overwritten, .admission_loss=r.admission_lost,
+        .known_mask=1, .incomplete_mask=(r.status || r.overwritten || r.admission_lost) ? 1 : 0};
+    section(&b, 2, 0, 0);
+    if (!put(&b, &cov, sizeof(cov)) || !put(&b, ctrl.rows, sizeof(*ctrl.rows)*r.expected)) return false;
+    for (uint32_t j = 0; j < ctrl.frame_count; ++j) {
+        const kova_obs_header_v3_t *f = &ctrl.frames[j]->frame;
+        obs_coverage_row_t row = {{f->base.worker_id,f->binding_gen,obs.incarnation},
+                                 f->retained.first_seq,f->base.next_seq,0x30000,1};
+        if (!put(&b, &row, sizeof(row))) return false;
+    }
+    for (uint32_t j = 0; j < r.expected; ++j)
+        if (ctrl.rows[j].status != 0x30000 && !put(&b, ctrl.rows+j, sizeof(*ctrl.rows))) return false;
+    section(&b, 3, 0, 0);
+    if (!put(&b, &ctrl.calibration, sizeof(ctrl.calibration))) return false;
+    section(&b, 8, 0, 0);
+    uint64_t meta[] = {ctrl.ticket.requested_mono_ns, ctrl.first_cut, ctrl.last_cut, obs.incarnation};
+    if (!put(&b, meta, sizeof(meta))) return false;
+    if (fatal) {
+        section(&b, 7, 0, 0);
+        if (!put(&b, &ctrl.fatal, sizeof(ctrl.fatal))) return false;
+    }
+    h.file_bytes = b.offset;
+    h.header_crc32 = crc(0, &h, sizeof(h));
+    return !fseek(file, 0, SEEK_SET) && fwrite(&h, sizeof(h), 1, file) == 1 &&
+           fwrite(ctrl.entries, 32, n, file) == n && !fflush(file);
+}
+
+static bool persist(void) {
+    const char *path = ctrl.output[0] ? ctrl.output : obs.path;
+    char tmp[4200];
+    snprintf(tmp, sizeof(tmp), "%s.tmp.%llu", path, (unsigned long long)ctrl.ticket.capture_epoch);
+#ifdef _WIN32
+    int fd = _open(tmp, _O_WRONLY|_O_CREAT|_O_EXCL|_O_BINARY, _S_IREAD|_S_IWRITE);
+    if (fd < 0) return false;
+    FILE *file = _fdopen(fd, "wb");
+    if (!file) { _close(fd); remove(tmp); return false; }
+#else
+    int fd = open(tmp, O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    FILE *file = fdopen(fd, "wb");
+    if (!file) { close(fd); remove(tmp); return false; }
+#endif
+    setvbuf(file, ctrl.buffer, _IOFBF, OBS_BUFFER);
+    bool ok = write_bundle(file);
+    if (ctrl.before_flush) ctrl.before_flush();
+#ifdef _WIN32
+    ok = ok && FlushFileBuffers((HANDLE)_get_osfhandle(fd));
+#else
+    ok = ok && !fsync(fd);
+#endif
+    if (fclose(file) || kova_obs_mono_ns() - ctrl.ticket.requested_mono_ns > 2000000000) ok = false;
+#ifdef _WIN32
+    ok = ok && MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);
+#else
+    ok = ok && !rename(tmp, path);
+    if (ok) {
+        strcpy(tmp, path);
+        char *slash = strrchr(tmp, '/');
+        if (slash) slash[slash == tmp] = 0;
+        int dir = open(slash ? tmp : ".", O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+        if (dir < 0) return false;
+        ok = !fsync(dir) || errno == EINVAL || errno == ENOTSUP;
+        close(dir);
+        return ok;
+    }
+#endif
+    if (!ok) remove(tmp);
+    return ok;
+}
+
+THREAD(persistence_main) {
+    (void)arg;
+    while (!atomic_load(&ctrl.collector_done)) {
+        if (atomic_load(&ctrl.state) == OBS_PERSISTING) {
+            kova_obs_capture_result_t result = ctrl.pending;
+            if (!persist()) {
+                result.status = KOVA_OBS_IO_ERROR;
+                ++result.persistence_errors;
+            } else atomic_store(&ctrl.durable, result.capture_epoch);
+            atomic_store(&ctrl.readers[obs.readers].announced, 0);
+            complete(result);
+        }
+        obs_sleep();
+    }
+    return 0;
+}
+
+static void dispose(void) {
+    free(ctrl.dirs[0].items);
+    free(ctrl.frames);
+    free(ctrl.rows);
+    free(ctrl.entries);
+    free(ctrl.buffer);
+}
+
 bool obs_start(void) {
     ctrl = (obs_control_t){0};
     size_t count = obs.workers * obs.depth;
@@ -255,15 +465,141 @@ bool obs_start(void) {
     if (!entries) return false;
     for (uint32_t i = 0; i < obs.readers + 3; ++i)
         ctrl.dirs[i].items = entries + i * count;
+    ctrl.frames = calloc(count, sizeof(*ctrl.frames));
+    ctrl.rows = calloc(obs.expected, sizeof(*ctrl.rows));
+    ctrl.entries = calloc(OBS_ENTRY_LIMIT, sizeof(*ctrl.entries));
+    ctrl.buffer = malloc(OBS_BUFFER);
     atomic_store(&ctrl.epoch, 1);
     atomic_store(&ctrl.directory, ctrl.dirs);
-    if (start_thread(&collector, collector_main)) return true;
-    free(entries);
+    if (ctrl.frames && ctrl.rows && ctrl.entries && ctrl.buffer &&
+        start_thread(&persistence, persistence_main)) {
+        if (start_thread(&collector, collector_main)) return true;
+        atomic_store(&ctrl.collector_done, true);
+        join_thread(persistence);
+    }
+    dispose();
     return false;
 }
 
 void obs_stop(void) {
     atomic_store(&ctrl.stopping, true);
     join_thread(collector);
-    free(ctrl.dirs[0].items);
+    atomic_store(&ctrl.collector_done, true);
+    join_thread(persistence);
+    dispose();
+}
+
+// Validate the directory and every section before exposing selected records.
+// Auxiliary storage is bounded independently of the file's advertised size.
+static bool validate_bundle(FILE *file, kova_obs_bundle_header_t *h,
+                            kova_obs_bundle_entry_t **entries) {
+    if (fseek(file, 0, SEEK_END)) return false;
+    long bytes = ftell(file);
+    if (bytes < 64 || bytes > OBS_FILE_LIMIT || fseek(file, 0, SEEK_SET) ||
+        fread(h, 64, 1, file) != 1) return false;
+    uint32_t sum = h->header_crc32;
+    h->header_crc32 = 0;
+    if (memcmp(h->magic, "KBND", 4) || h->major != 1 || h->file_bytes != (uint64_t)bytes ||
+        h->entry_bytes != 32 || !h->entry_count || h->entry_count > OBS_ENTRY_LIMIT ||
+        64 + h->entry_count*32 > h->file_bytes || sum != crc(0, h, 64)) return false;
+    *entries = calloc(h->entry_count, 32);
+    if (!*entries || fread(*entries, 32, h->entry_count, file) != h->entry_count) return false;
+    uint64_t end = 64 + h->entry_count*32;
+    kova_obs_header_v3_t first = {0}, last = {0};
+    bool coverage = false;
+    for (uint32_t i = 0; i < h->entry_count; ++i) {
+        kova_obs_bundle_entry_t *e = *entries + i;
+        if (!e->type || e->type > 8 || e->offset % 8 || e->offset < end || !e->length ||
+            e->offset > h->file_bytes || e->length > h->file_bytes - e->offset ||
+            fseek(file, (long)e->offset, SEEK_SET)) return false;
+        end = e->offset + e->length;
+        if (e->type == 1) {
+            kova_obs_header_v3_t f;
+            if (e->length < 256 || fread(&f, 256, 1, file) != 1) return false;
+            sum = f.header_crc32;
+            f.header_crc32 = 0;
+            if (sum != crc(0,&f,256) || memcmp(f.base.magic,"KOBS",4) ||
+                f.base.abi_major != 3 || f.base.abi_minor || f.base.registry_version != 3 ||
+                f.base.slot_bytes != 32 || f.base.header_bytes != 256 ||
+                f.base.ticks_per_second != 1000000000 || f.base.build_id_len > 32 ||
+                f.base.slot_count < 256 || f.base.slot_count > 16384 ||
+                f.record_count > f.base.slot_count || f.record_count != f.identity_count ||
+                f.record_count != f.extension_count || e->length != 256 + 176*f.record_count ||
+                f.base.next_seq < f.record_count || f.retained.first_seq != f.base.next_seq - f.record_count ||
+                f.segment_begin_seq > f.retained.first_seq || f.base.worker_id != e->worker_id ||
+                !f.segment_gen || !f.binding_gen || f.binding_gen != e->binding_gen ||
+                f.capture_epoch != h->capture_epoch || memcmp(h->run_id, f.base.run_id, 16)) return false;
+            if (!first.segment_gen) first = f;
+            if (f.process_incarnation != first.process_incarnation || f.base.machine != first.base.machine ||
+                memcmp(f.base.build_id, first.base.build_id, 32) ||
+                f.base.build_id_kind != first.base.build_id_kind || f.base.build_id_len != first.base.build_id_len)
+                return false;
+            if (last.segment_gen && last.base.worker_id == f.base.worker_id) {
+                if (last.segment_gen >= f.segment_gen || last.base.next_seq > f.retained.first_seq ||
+                    last.binding_gen > f.binding_gen) return false;
+            } else if (last.segment_gen && last.base.worker_id > f.base.worker_id) return false;
+            last = f;
+        } else if (e->type == 2) {
+            obs_coverage_header_t c;
+            if (coverage || e->length < 96 || fread(&c,96,1,file) != 1 ||
+                memcmp(c.magic,"COV3",4) || c.header_bytes != 96 || c.version != 1 ||
+                c.capture_epoch != h->capture_epoch || c.participating > c.registered ||
+                c.registered > c.expected || c.expected != c.producer_rows ||
+                e->length != 96 + 40*((uint64_t)c.producer_rows + c.retained_ranges + c.unknown_ranges))
+                return false;
+            coverage = true;
+        } else if (e->type == 3 && (e->length % 32 || e->length > 64 * 32)) return false;
+        if (fseek(file, (long)e->offset, SEEK_SET)) return false;
+        uint8_t buf[8192];
+        sum = 0;
+        for (uint64_t left = e->length; left;) {
+            size_t n = left > sizeof(buf) ? sizeof(buf) : (size_t)left;
+            if (fread(buf,1,n,file) != n) return false;
+            sum = crc(sum,buf,n);
+            left -= n;
+        }
+        if (sum != e->crc32) return false;
+    }
+    return coverage && end == h->file_bytes;
+}
+
+bool kova_obs_bundle_read_worker(const char *path, uint32_t worker, kova_obs_decoded_snapshot_t *out) {
+    if (!path || !out || (out->capacity && !out->slots)) return false;
+    FILE *file = fopen(path,"rb");
+    if (!file) return false;
+    kova_obs_bundle_header_t h;
+    kova_obs_bundle_entry_t *entries = NULL;
+    bool ok = false;
+    out->count = 0;
+    if (!validate_bundle(file, &h, &entries)) goto done;
+    for (uint32_t i = 0; i < h.entry_count; ++i) {
+        kova_obs_bundle_entry_t *e = entries+i;
+        if (e->type != 1) continue;
+        if (worker == UINT32_MAX) worker = e->worker_id;
+        if (e->worker_id != worker) continue;
+        kova_obs_header_v3_t f;
+        if (fseek(file,(long)e->offset,SEEK_SET) || fread(&f,256,1,file) != 1) {
+            ok = false;
+            break;
+        }
+        out->header = f.base;
+        ok = true;
+        if (!out->capacity) continue;
+        size_t take = f.record_count < out->capacity ? f.record_count : out->capacity;
+        size_t keep = out->capacity - take;
+        if (out->count > keep) {
+            memmove(out->slots, out->slots+out->count-keep, keep*32);
+            out->count = keep;
+        }
+        if (fseek(file,(long)((f.record_count-take)*32),SEEK_CUR) ||
+            fread(out->slots + out->count,32,take,file) != take) {
+            ok = false;
+            break;
+        }
+        out->count += take;
+    }
+done:
+    free(entries);
+    fclose(file);
+    return ok;
 }

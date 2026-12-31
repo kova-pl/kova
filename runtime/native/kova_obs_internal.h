@@ -30,6 +30,7 @@ typedef struct {
 struct kova_obs_pool {
     uint32_t expected, workers, slots, depth, readers;
     uint64_t incarnation;
+    bool legacy;
     size_t bytes, stride;
     void *storage;
     obs_writer_t *writers;
@@ -69,6 +70,22 @@ typedef struct {
     atomic_bool result_busy, stopping;
     char output[4096];
     uint64_t first_cut, last_cut;
+    kova_obs_capture_result_t pending;
+    obs_coverage_row_t *rows;
+    obs_segment_t **frames;
+    uint32_t frame_count, registered;
+    atomic_bool collector_done;
+    kova_obs_bundle_entry_t *entries;
+    char *buffer;
+    ClockDomainCalibration calibration;
+    _Atomic uint32_t fatal_state;
+    _Atomic uint64_t durable;
+    struct {
+        uint64_t epoch, sequence, task, durable;
+        kova_obs_producer_key_t producer;
+        uint32_t trap, recovery;
+    } fatal;
+    void (*before_flush)(void);
 } obs_control_t;
 
 extern obs_control_t ctrl;

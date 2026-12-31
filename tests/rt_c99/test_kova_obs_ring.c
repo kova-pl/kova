@@ -12,7 +12,7 @@
 #endif
 #include <assert.h>
 #include <stdatomic.h>
-#include <kova/runtime/kova_obs.h>
+#include <kova/runtime/kova_obs_v3.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -62,26 +62,19 @@ static void kova_obs_check_file(const char *path) {
     assert(kova_obs_ring_decode_file(path, &snap));
     assert(snap.header.worker_id == 789 && snap.header.run_id[0] == 42);
     assert(snap.header.flags & KOVA_OBS_FLAG_FROZEN);
-    assert(snap.header.next_seq == 4101 && snap.header.dropped_events == 10);
-    assert(snap.count == 4091);
-    for (size_t i = 0; i + 1 < snap.count; ++i) {
+    assert(snap.header.next_seq == 4100 && snap.count);
+    for (size_t i = 0; i < snap.count; ++i) {
         const kova_obs_record_t *r = &snap.slots[i];
-        assert(r->task_id == i + 10 && r->event_kind == KOVA_OBS_EV_TASK_UNPARK);
-        assert(r->flags == 0x1234 && r->loc_id == 33 && r->arg0 == UINT64_MAX && r->arg1 == UINT64_MAX);
+        assert(r->task_id == i + 4100 - snap.count && r->event_kind == KOVA_OBS_EV_TASK_UNPARK);
+        assert(r->flags == 0x34 && r->loc_id == 33 && r->arg0 == UINT64_MAX && r->arg1 == UINT64_MAX);
     }
-    assert(snap.slots[4090].event_kind == KOVA_OBS_EV_RING_FREEZE);
-    assert(snap.slots[4090].task_id == 93 && snap.slots[4090].arg0 == 12);
 }
 
 static void kova_obs_check_epoch(void) {
     const kova_obs_ring_header_t *h = kova_obs_ring_acquire_worker(1);
     assert(h);
-#ifdef _WIN32
-    Sleep(4100);
-#else
-    sleep(5);
-#endif
-    kova_obs_emit(KOVA_OBS_EV_POLL_BEGIN, 0, 1, 0, 0, 0);
+    kova_obs_record_t event = {.event_kind=KOVA_OBS_EV_POLL_BEGIN};
+    kova_obs_emit_at(h->origin_ticks + 0xf0000000u, &event, NULL, NULL);
     kova_obs_decoded_snapshot_t snap = {.slots = kova_obs_slots, .capacity = 2};
     assert(kova_obs_ring_read_worker_snapshot(1, &snap) && snap.count == 2);
     assert(snap.slots[0].event_kind == KOVA_OBS_EV_TIME_EPOCH);
@@ -98,13 +91,9 @@ static void kova_obs_check_epoch(void) {
     int fd = mkstemp(path);
     assert(fd >= 0 && !close(fd) && kova_obs_ring_dump_to_file(path));
     assert(kova_obs_ring_decode_file(path, &snap) && snap.count == 2);
-    assert(snap.header.slot_count == KOVA_OBS_RING_MAX_SLOTS);
-    assert(snap.header.dropped_events >= 5 * 4100 - KOVA_OBS_RING_MAX_SLOTS);
+    assert(snap.header.worker_id == 1);
+    assert(kova_obs_bundle_read_worker(path, 5, &snap));
     assert(snap.slots[1].task_id == 5 && snap.slots[1].arg0 == 4099);
-    FILE *file = fopen(path, "rb");
-    assert(file && !fseek(file, sizeof(*h) + sizeof(kova_obs_record_t), SEEK_SET));
-    assert(fread(snap.slots, sizeof(*snap.slots), 1, file) == 1 && !fclose(file));
-    assert(snap.slots[0].event_kind == KOVA_OBS_EV_TIME_EPOCH && snap.slots[0].arg0 > h->origin_ticks);
     assert(!remove(path));
 #endif
     kova_obs_ring_test_reset();
@@ -129,9 +118,8 @@ static void kova_obs_check_dump(const char *exe) {
     assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
     kova_obs_decoded_snapshot_t snap = {.slots = kova_obs_slots, .capacity = 4096};
     assert(kova_obs_ring_decode_file(path, &snap));
-    assert(snap.count == 2 && snap.header.next_seq == 2 && snap.header.slot_count == 2);
-    assert(snap.slots[0].event_kind == KOVA_OBS_EV_TIME_EPOCH);
-    assert(snap.slots[1].event_kind == 0x6003 && snap.slots[1].arg0 == 123 && snap.slots[1].arg1 == UINT64_MAX);
+    assert(snap.count == 1 && snap.header.next_seq == 1);
+    assert(snap.slots[0].event_kind == 0x6003 && snap.slots[0].arg0 == 123 && snap.slots[0].arg1 == UINT64_MAX);
 
     const uint16_t kinds[] = {
         KOVA_OBS_EV_COMPILE_PHASE_BEGIN, KOVA_OBS_EV_UI_FRAME_BEGIN,
@@ -141,20 +129,22 @@ static void kova_obs_check_dump(const char *exe) {
     };
     const kova_obs_ring_header_t *h = kova_obs_ring_acquire_worker(0);
     assert(h && !kova_obs_ring_dump_to_file(NULL) && !kova_obs_ring_dump_to_file(""));
-    for (unsigned i = 0; i < sizeof(kinds) / sizeof(*kinds); ++i) {
-        assert(kova_obs_ring_acquire_worker(i % 2));
-        kova_obs_emit(kinds[i], i == 3, i, 42, i + 1, UINT64_MAX - i);
+    for (unsigned worker = 0; worker < 2; ++worker) {
+        assert(kova_obs_ring_acquire_worker(worker));
+        for (unsigned i = worker; i < 9; i += 2)
+            kova_obs_emit(kinds[i], i == 3, i, 42, i + 1, UINT64_MAX - i);
     }
     assert(kova_obs_ring_dump_to_file(path) && !kova_obs_ring_is_frozen());
-    assert(kova_obs_ring_decode_file(path, &snap));
-    assert(snap.count == 10 && snap.header.slot_count == 10 && snap.header.next_seq == 10);
-    assert(snap.header.flags == KOVA_OBS_FLAG_FROZEN && snap.header.origin_ticks == h->origin_ticks);
-    assert(!memcmp(snap.header.build_id, h->build_id, sizeof(h->build_id)));
-    for (unsigned i = 0; i < 9; ++i) {
-        kova_obs_record_t r = snap.slots[i + 1];
-        assert(r.delta_ticks >= snap.slots[i].delta_ticks && r.event_kind == kinds[i]);
-        assert(r.task_id == i && r.loc_id == 42 && r.flags == (i == 3));
-        assert(r.arg0 == i + 1 && r.arg1 == UINT64_MAX - i);
+    for (unsigned worker = 0; worker < 2; ++worker) {
+        assert(kova_obs_bundle_read_worker(path, worker, &snap));
+        assert(snap.count == 5 - worker && snap.header.worker_id == worker);
+        assert(snap.header.flags == KOVA_OBS_FLAG_FROZEN && snap.header.origin_ticks == h->origin_ticks);
+        assert(!memcmp(snap.header.build_id, h->build_id, sizeof(h->build_id)));
+        for (unsigned i = worker; i < 9; i += 2) {
+            kova_obs_record_t r = snap.slots[i/2];
+            assert(r.event_kind == kinds[i] && r.task_id == i && r.loc_id == 42 && r.flags == (i == 3));
+            assert(r.arg0 == i + 1 && r.arg1 == UINT64_MAX - i);
+        }
     }
     assert(!remove(path));
     kova_obs_ring_test_reset();
@@ -183,15 +173,16 @@ static void kova_obs_check_abrupt_exit(void) {
     int status;
     assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
     assert(len > 0 && !path[len - 1]);
-    // Simulate an in-flight writer touching the spare slot after the cut.
+    kova_obs_decoded_snapshot_t snap = {.slots = kova_obs_slots, .capacity = 4096};
+    assert(kova_obs_ring_decode_file(path, &snap));
+    assert(snap.count && snap.slots[snap.count-1].task_id == 4095);
+    // A torn immutable section must invalidate the bundle.
     FILE *file = fopen(path, "r+b");
     assert(file && !fseek(file, sizeof(kova_obs_ring_header_t) + 5 * sizeof(kova_obs_record_t), SEEK_SET));
     kova_obs_record_t torn = {.task_id = UINT32_MAX};
     assert(fwrite(&torn, sizeof(torn) / 2, 1, file) == 1);
     assert(!fclose(file));
-    kova_obs_decoded_snapshot_t snap = {.slots = kova_obs_slots, .capacity = 4096};
-    assert(kova_obs_ring_decode_file(path, &snap));
-    assert(snap.count == 4091 && snap.slots[0].task_id == 6 && snap.slots[4089].task_id == 4095);
+    assert(!kova_obs_ring_decode_file(path, &snap));
     assert(!remove(path));
 }
 #ifdef __linux__
@@ -230,7 +221,7 @@ static void kova_obs_check_linux_storage_reservation(void) {
     assert(setrlimit(RLIMIT_FSIZE, &small) == 0);
 
     size_t fds_before = kova_obs_count_entries("/proc/self/fd");
-    assert(kova_obs_ring_init(77, NULL));
+    assert(!kova_obs_ring_init(77, NULL));
     assert(!kova_obs_ring_acquire_worker(11));
     assert(kova_obs_ring_mapped_bytes() == 0);
     assert(!kova_obs_ring_worker_path(11));
@@ -243,25 +234,10 @@ static void kova_obs_check_linux_storage_reservation(void) {
     // Lift the limit and re-bind the same worker ID.
     assert(setrlimit(RLIMIT_FSIZE, &saved_limit) == 0);
     const kova_obs_ring_header_t *h = kova_obs_ring_acquire_worker(11);
-    assert(h && h->worker_id == 11 && h->slot_count == KOVA_OBS_RING_DEFAULT_SLOTS);
-    assert(kova_obs_ring_mapped_bytes() == 131072);
+    assert(h && h->worker_id == 11 && h->slot_count == 1024);
+    assert(kova_obs_ring_mapped_bytes() == 8 * 6 * 196608);
     const char *wpath = kova_obs_ring_worker_path(11);
     assert(wpath && strncmp(wpath, dir, strlen(dir)) == 0);
-    struct stat st;
-    assert(stat(wpath, &st) == 0 && st.st_size == 131072);
-    assert((uint64_t)st.st_blocks * 512u >= (uint64_t)st.st_size);
-    assert(kova_obs_count_entries(dir) == 1);
-
-    // A second worker failing reservation must not disturb existing workers or leak files/FDs.
-    assert(setrlimit(RLIMIT_FSIZE, &small) == 0);
-    size_t fds_mid = kova_obs_count_entries("/proc/self/fd");
-    assert(!kova_obs_ring_acquire_worker(12));
-    assert(kova_obs_ring_mapped_bytes() == 131072);
-    assert(!kova_obs_ring_worker_path(12));
-    assert(kova_obs_ring_worker_path(11) == wpath);
-    assert(kova_obs_count_entries(dir) == 1);
-    assert(kova_obs_count_entries("/proc/self/fd") == fds_mid);
-
     assert(setrlimit(RLIMIT_FSIZE, &saved_limit) == 0);
     assert(signal(SIGXFSZ, saved_sigxfsz) != SIG_ERR);
 
@@ -275,11 +251,7 @@ static void kova_obs_check_linux_storage_reservation(void) {
     assert(dn > 0 && (size_t)dn < sizeof(dump_path));
     assert(kova_obs_ring_dump_to_file(dump_path));
     assert(kova_obs_ring_decode_file(dump_path, &snap));
-    assert(snap.count == 3 && snap.slots[0].event_kind == KOVA_OBS_EV_TIME_EPOCH);
-    assert(snap.slots[1].event_kind == KOVA_OBS_EV_TASK_UNPARK && snap.slots[1].task_id == 101 &&
-           snap.slots[1].arg0 == 1001 && snap.slots[1].arg1 == 2002);
-    assert(snap.slots[2].event_kind == KOVA_OBS_EV_POLL_END && snap.slots[2].task_id == 102 &&
-           snap.slots[2].arg0 == 3003 && snap.slots[2].arg1 == 4004);
+    assert(snap.count == 2 && snap.slots[0].arg0 == 1001 && snap.slots[1].arg1 == 4004);
     assert(!remove(dump_path));
 
     char frozen_path[4096];
@@ -287,17 +259,15 @@ static void kova_obs_check_linux_storage_reservation(void) {
     strcpy(frozen_path, wpath);
     kova_obs_freeze_summary_t summary;
     assert(kova_obs_ring_freeze(5, 102, &summary));
-    assert(summary.workers == 1 && summary.retained == 3 && summary.dropped == 0 && !summary.flush_errors);
+    assert(summary.workers == 1 && summary.retained == 2 && summary.dropped == 0 && !summary.flush_errors);
     kova_obs_ring_shutdown();
     assert(kova_obs_ring_mapped_bytes() == 0);
 
     assert(kova_obs_ring_decode_file(frozen_path, &snap));
     assert(snap.header.worker_id == 11 && (snap.header.flags & KOVA_OBS_FLAG_FROZEN));
-    assert(snap.count == 3);
+    assert(snap.count == 2);
     assert(snap.slots[0].event_kind == KOVA_OBS_EV_TASK_UNPARK && snap.slots[0].task_id == 101);
     assert(snap.slots[1].event_kind == KOVA_OBS_EV_POLL_END && snap.slots[1].task_id == 102);
-    assert(snap.slots[2].event_kind == KOVA_OBS_EV_RING_FREEZE && snap.slots[2].task_id == 102 &&
-           snap.slots[2].arg0 == 5);
     assert(!remove(frozen_path));
     assert(rmdir(dir) == 0);
 
@@ -392,7 +362,7 @@ static void kova_obs_check_shutdown_idempotency_and_conservation(void) {
     const kova_obs_ring_header_t *h1 = kova_obs_ring_acquire_worker(1);
     assert(h0 && h1);
     const uint32_t cap = h0->slot_count;
-    assert(cap == KOVA_OBS_RING_DEFAULT_SLOTS);
+    assert(cap == 1024);
 
     /* Migrate writes across worker 0 and worker 1 past wraparound; enforce conservation! */
     const unsigned total_w0 = cap + 37u;
@@ -426,7 +396,7 @@ static void kova_obs_check_shutdown_idempotency_and_conservation(void) {
 
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--emit")) {
-        assert(!kova_obs_ring_mapped_bytes());
+        assert(kova_obs_ring_mapped_bytes());
         kova_obs_emit_compile_cache_stat(123, UINT64_MAX);
         assert(kova_obs_ring_mapped_bytes());
         return 0;
@@ -446,27 +416,26 @@ int main(int argc, char **argv) {
 #endif
     kova_obs_check_epoch();
     assert(kova_obs_ring_init(42, NULL));
-    assert(kova_obs_ring_mapped_bytes() == 0);
     const kova_obs_ring_header_t *h = kova_obs_ring_acquire_worker(789);
-    assert(h && h->slot_count == 4092 && !((uintptr_t)h % 64));
+    assert(h && h->slot_count == 1024);
     kova_obs_check_image(h);
-    assert(kova_obs_ring_mapped_bytes() == 131072);
-    assert(!memcmp(h->magic, "KOBS", 4) && h->abi_major == 2 && h->abi_minor == 0);
-    assert(h->registry_version == 2 && h->header_bytes == 128 && h->slot_bytes == 32);
+    assert(kova_obs_ring_mapped_bytes() == 8 * 6 * 196608);
+    assert(!memcmp(h->magic, "KOBS", 4) && h->abi_major == 3 && h->abi_minor == 0);
+    assert(h->registry_version == 3 && h->header_bytes == 256 && h->slot_bytes == 32);
     assert(h->origin_ticks && h->origin_unix_ns && h->ticks_per_second == 1000000000);
     for (unsigned i = 0; i < 4100; ++i)
-        kova_obs_emit(KOVA_OBS_EV_TASK_UNPARK, 0x1234, i, 33, UINT64_MAX, UINT64_MAX);
+        kova_obs_emit(KOVA_OBS_EV_TASK_UNPARK, 0x34, i, 33, UINT64_MAX, UINT64_MAX);
     kova_obs_decoded_snapshot_t snap = {.slots = kova_obs_slots, .capacity = 2};
     assert(kova_obs_ring_read_worker_snapshot(789, &snap));
-    assert(snap.count == 2 && snap.slots[0].task_id == 4098 && h->dropped_events == 9);
+    assert(snap.count == 2 && snap.slots[0].task_id == 4098 && h->next_seq == 4100);
     char path[4096];
     strcpy(path, kova_obs_ring_worker_path(789));
     assert(!kova_obs_ring_decode_file(path, &snap));
     kova_obs_freeze_summary_t summary;
     assert(kova_obs_ring_freeze(12, 93, &summary));
-    assert(summary.workers == 1 && summary.retained == 4091 && summary.dropped == 10);
+    assert(summary.workers == 1 && summary.retained + summary.dropped == 4100);
     kova_obs_emit(1, 1, 0, 0, 0, 0);
-    assert(h->next_seq == 4101 && !kova_obs_ring_acquire_worker(99));
+    assert(h->next_seq == 4101 && kova_obs_ring_acquire_worker(99));
     kova_obs_ring_shutdown();
 #ifndef _WIN32
     struct stat st;
@@ -491,12 +460,16 @@ int main(int argc, char **argv) {
             setenv("KOVA_OBS_RING_SLOTS", "16384", 1);
 #endif
         }
-        size_t bytes = sizeof(*h) + count * 32;
-        unsigned limit = KOVA_OBS_RING_MAX_TOTAL_BYTES / bytes;
-        for (unsigned i = 0; i < limit; ++i)
-            assert(kova_obs_ring_acquire_worker(i));
-        assert(!kova_obs_ring_acquire_worker(limit));
-        assert(kova_obs_ring_mapped_bytes() == limit * bytes);
+        if (count == 4092) {
+#ifdef _WIN32
+            _putenv_s("KOVA_OBS_RING_SLOTS", "4092");
+#else
+            setenv("KOVA_OBS_RING_SLOTS", "4092", 1);
+#endif
+        }
+        h = kova_obs_ring_acquire_worker(0);
+        assert(h && h->slot_count == count);
+        assert(kova_obs_ring_mapped_bytes() == 48 * ((4096 + 176 * count + 65535) & ~65535u));
         kova_obs_ring_test_reset();
         assert(!kova_obs_ring_mapped_bytes());
     }

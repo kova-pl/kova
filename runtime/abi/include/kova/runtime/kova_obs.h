@@ -9,6 +9,7 @@
 #define KOVA_OBS_ABI_MAJOR 2u
 #define KOVA_OBS_ABI_MINOR 0u
 #define KOVA_OBS_REGISTRY_VERSION 2u
+// V2 file limits only. V3 negotiates its pool at startup.
 #define KOVA_OBS_RING_DEFAULT_SLOTS 4092u
 #define KOVA_OBS_RING_MAX_SLOTS 16384u
 #define KOVA_OBS_RING_MAX_TOTAL_BYTES (4u * 1024u * 1024u)
@@ -171,6 +172,7 @@ void kova_obs_emit(uint16_t event_kind, uint16_t flags, uint32_t task_id, uint32
                    uint64_t arg0, uint64_t arg1);
 bool kova_obs_ring_is_frozen(void);
 bool kova_obs_ring_freeze(uint32_t trigger_kind, uint64_t trigger_task_id, kova_obs_freeze_summary_t *out);
+// A freeze persists a logical cut. Recording continues in a private segment.
 // Read frozen files or quiescent workers only.
 bool kova_obs_ring_dump_to_file(const char *path);
 bool kova_obs_ring_decode_file(const char *path, kova_obs_decoded_snapshot_t *out);
