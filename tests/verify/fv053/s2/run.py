@@ -119,3 +119,6 @@ with tempfile.TemporaryDirectory() as tmp:
         old = re.search(r"\((?:store|bvsub) (\w+)", match.group())[1]
         damaged = vc[:match.start()] + match[1] + old + "))" + vc[match.end():]
         assert solve(damaged) == "sat", field
+
+unwind = verify("resources/unwind.kova", expected="failed")
+assert failures(unwind) == [("trapped", "assert"), ("trapped", "div_by_zero")], failures(unwind)

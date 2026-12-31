@@ -529,6 +529,7 @@ struct VerifyCtx {
     deferred_inv_lid: u32,
     deferred_inv_span: AstSpan,
     stack: ScopeStack,
+    cancellation: String = "false",
     cleanups: DomainVec[CleanupAction],
     in_cleanup: bool,
     module_index: Option[ModuleProofIndex],
@@ -2411,6 +2412,7 @@ fn eval_builtin_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) -> (SymVa
                 })
             }
             ctx.add_vc("assert", "safety", "runtime assert must hold", e.span, smt_implies(active, av.expr))
+            st.abort_unless(av.expr, ctx.in_ghost_eval || ctx.in_contract_eval)
         }
         return (sym_void(), ctx)
     }
@@ -2440,6 +2442,7 @@ fn eval_builtin_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) -> (SymVa
                 })
             }
             ctx.add_vc("assert_eq", "safety", "runtime assert_eq must hold", e.span, smt_implies(active, eq_expr))
+            st.abort_unless(eq_expr, ctx.in_ghost_eval || ctx.in_contract_eval)
         }
         return (sym_void(), ctx)
     }
@@ -4024,7 +4027,12 @@ struct ResourceFrame {
     entered: String,
 }
 
-fn push_scope(mut ctx: VerifyCtx, handle: String, guard: String) -> (ResourceFrame, VerifyCtx) {
+fn push_scope(mut ctx: VerifyCtx, handle: String, guard: String, span: AstSpan) -> (ResourceFrame, VerifyCtx) {
+    if ctx.cancellation != "false" {
+        // HIR supplies a may-suspend flag, but no suspension-point snapshot.
+        // Keep the possible exit explicit without certifying its restoration.
+        incomplete_cleanup(ctx, "cancellation cleanup unavailable", span, smt_and(guard, ctx.cancellation))
+    }
     let sort = smt_array_sort_bits(64, 64, false)
     if ctx.stack.handles == "" {
         ctx.script.uses_arrays = true
@@ -4086,8 +4094,16 @@ struct CleanupAction {
     span: AstSpan,
 }
 
-fn normal_scope_exit(st: SymState, entered: String) -> String {
-    return smt_and(entered, smt_and(st.path_cond, smt_and(smt_not(st.aborted), smt_not(st.bound_exhausted))))
+fn incomplete_cleanup(ctx: VerifyCtx, reason: String, span: AstSpan, guard: String) {
+    record_incomplete(ctx, ObligationClass.CleanupOrder, reason, "", 0, span, guard)
+    record_incomplete(ctx, ObligationClass.ResourceEffects, reason, "", 0, span, guard)
+}
+
+// A bounded frontier is not an exit. Return, break and continue all leave
+// the scope. An abort or cancellation additionally selects error cleanups.
+fn scope_exit(ctx: VerifyCtx, st: SymState, entered: String) -> (String, String) {
+    let exit = smt_and(entered, smt_and(st.path_cond, smt_not(st.bound_exhausted)))
+    return (exit, smt_and(exit, smt_or(st.aborted, ctx.cancellation)))
 }
 
 fn eval_with_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: ExprId, e: HirExpr) -> (SymVal, VerifyCtx) {
@@ -4142,7 +4158,7 @@ fn eval_with_body(mut ctx: VerifyCtx, mut st: SymState, expr_id: ExprId, e: HirE
     let entered = st.active()
     if entered == "false" { return (sym_void(), ctx) }
     let base = ctx.cleanups.len()
-    let (frame, pushed) = push_scope(ctx, handle.expr, entered)
+    let (frame, pushed) = push_scope(ctx, handle.expr, entered, e.span)
     ctx = pushed
     let (v, out, nb) = eval_block(ctx, st.clone_state(), e.data0)
     ctx = nb
@@ -4150,7 +4166,8 @@ fn eval_with_body(mut ctx: VerifyCtx, mut st: SymState, expr_id: ExprId, e: HirE
     if ctx.unsupported != "" || ctx.cleanups.len() != base {
         return (sym_void(), ctx.fail_unsupported("incomplete_effect: cleanup depth mismatch"))
     }
-    ctx = pop_scope(ctx, frame, normal_scope_exit(st, entered), true, e.span)
+    let (exit, _unwind) = scope_exit(ctx, st, entered)
+    ctx = pop_scope(ctx, frame, exit, true, e.span)
     return (v, ctx)
 }
 
@@ -4158,7 +4175,7 @@ fn execute_scope_cleanup(mut ctx: VerifyCtx, mut st: SymState, base: i64, block_
     while ctx.cleanups.len() > base {
         let Some(action) = ctx.cleanups.pop() else { break }
         if ctx.unsupported != "" { continue }
-        let exit = normal_scope_exit(st, action.frame.entered)
+        let (exit, unwind) = scope_exit(ctx, st, action.frame.entered)
         // A skipped errdefer still consumes its registration.
         ctx = pop_scope(ctx, action.frame, exit, false, action.span)
         let mut run = exit
@@ -4173,11 +4190,12 @@ fn execute_scope_cleanup(mut ctx: VerifyCtx, mut st: SymState, base: i64, block_
                     err = smt_or(err, smt_and(st.active(), smt_not(tail.expr)))
                 }
             }
-            run = smt_and(run, err)
+            run = smt_or(unwind, smt_and(exit, err))
         }
         if run == "false" { continue }
         let mut tmp = st.clone_state()
         tmp.path_cond = run
+        tmp.aborted = "false"
         tmp.returned = "false"
         tmp.broken = "false"
         tmp.continued = "false"
@@ -4188,8 +4206,13 @@ fn execute_scope_cleanup(mut ctx: VerifyCtx, mut st: SymState, base: i64, block_
         ctx = nc
         ctx.in_cleanup = saved
         if tmp.has_ret || tmp.broken != "false" || tmp.continued != "false" {
-            return ctx.fail_unsupported("incomplete_effect: control transfer in cleanup")
+            ctx = ctx.fail_unsupported("incomplete_effect: control transfer in cleanup")
         }
+        if ctx.unsupported != "" {
+            incomplete_cleanup(ctx, ctx.unsupported, action.span, run)
+            return ctx
+        }
+        tmp.aborted = smt_or(st.aborted, tmp.aborted)
         // Restore the pending exit without discarding cleanup writes or traps.
         tmp.returned = st.returned
         tmp.broken = st.broken
@@ -5538,9 +5561,11 @@ fn eval_stmt_inner(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32) -> (SymSt
     if s.kind == HIR_STMT_EMPTY || s.kind == HIR_STMT_ERROR { return (st, ctx) }
     if s.kind == HIR_STMT_DEFER || s.kind == HIR_STMT_ERRDEFER {
         if ctx.in_cleanup || hir_i64(s.data0) >= ctx.hir.exprs.len() {
-            return (st, ctx.fail_unsupported("incomplete_effect: recursive or missing cleanup"))
+            let reason = "incomplete_effect: recursive or missing cleanup"
+            incomplete_cleanup(ctx, reason, s.span, st.active())
+            return (st, ctx.fail_unsupported(reason))
         }
-        let (frame, pushed) = push_scope(ctx, smt_bv_i64(hir_i64(stmt_id), 64), st.active())
+        let (frame, pushed) = push_scope(ctx, smt_bv_i64(hir_i64(stmt_id), 64), st.active(), s.span)
         ctx = pushed
         ctx.cleanups.push(CleanupAction {
             stmt_id: stmt_id, expr_id: s.data0, frame: frame,
@@ -6665,6 +6690,9 @@ fn bundle_unsupported_from_ctx(ctx: VerifyCtx, st: SymState, fn_name: String, re
                                fn_fp: String, span: AstSpan, inputs: DomainVec[FnParamSpec],
                                goals: DomainVec[VerifyVcGoal]) -> FnVerifyBundle {
     let reason = ctx.unsupported
+    for pending in ctx.cleanups {
+        incomplete_cleanup(ctx, reason, pending.span, pending.frame.entered)
+    }
     // Unsupported bodies return no solver scripts. Preserve the disposition
     // of every required check already seen, including non-functional checks.
     for vc in ctx.vcs {
@@ -6908,7 +6936,10 @@ fn build_body_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id: u32, 
     }
     ctx.call_stack.push(fn_id)
     if hir.bodies.index_get(hir_i64(f.body_id)).may_suspend {
-        record_incomplete(ctx, ObligationClass.Concurrency, "suspension effects unavailable", "", 0, f.span, "true")
+        let (cancel, next) = ctx.fresh_const("cancelled", "Bool")
+        ctx = next
+        ctx.cancellation = cancel
+        record_incomplete(ctx, ObligationClass.Concurrency, "suspension effects unavailable", "", 0, f.span, cancel)
     }
 
     let mut st = SymState.new()
