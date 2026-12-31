@@ -4407,6 +4407,12 @@ fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecR
     defer fingerprints.drop()
     let dispatch = DomainVec[DispatchSymbol].new()
     defer dispatch.drop()
+    // Filtered DAG reports are compact, while the graph retains database IDs.
+    let report_indices = DomainMap[u32, i64].with_capacity(rep.pkgs.len() + 4)
+    defer report_indices.drop()
+    for ri in 0..rep.pkgs.len() {
+        let _ = report_indices.insert(rep.pkgs.index_get(ri).pkg_id, ri)
+    }
     let mut extra_hits: i64 = 0
     let mut extra_misses: i64 = 0
     let mut i: i64 = 0
@@ -4417,7 +4423,9 @@ fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecR
         let rec = db.pkgs.index_get(qdb_i64(pid))
         let ae = db.pkg_artifacts.index_get(qdb_i64(pid))
         if pid != graph.entry_pkg_id && rec.pkg_name == "std.contracts.axioms" { continue }
-        let pkg_rep = rep.pkgs.index_get(qdb_i64(pid))
+        let report_index = report_indices.get(pid) ?? -1
+        if report_index < 0 { return Err("missing DAG report for package " + rec.pkg_name) }
+        let pkg_rep = rep.pkgs.index_get(report_index)
         if !ae.has_artifact { return Err("missing CBPIR artifact for package " + rec.pkg_name) }
         let is_entry = !library_object && pid == graph.entry_pkg_id
         let lazy_loaded = ae.cbpir_bytes.len() == 0
@@ -5642,6 +5650,13 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         (base.packs.len() > 0 || sess.prune_reachable != "0")
 
     let mut exec_opts = DagExecOptions.parallel(worker_cnt)
+    // Hydration registers the entire archive. Only schedule discovered
+    // packages and their dependencies: an unused archived consumer may have
+    // a replaced source dependency but has no source of its own to reparse.
+    if graph.user_pkg_ids.len() < db.pkgs.len() {
+        exec_opts.has_active_filter = true
+        exec_opts.active_roots = graph.user_pkg_ids
+    }
     exec_opts.worker_arenas_addr = worker_arenas_addr
     exec_opts.emit_artifacts = need_artifacts
     exec_opts.emit_contracts = emit_contracts

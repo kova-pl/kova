@@ -67,7 +67,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_RETURN, CBPIR_OP_SET, CBPIR_OP_SHL, CBPIR_OP_SHR, CBPIR_OP_SIZEOF,
     CBPIR_OP_STORE, CBPIR_OP_STRUCT_SPREAD, CBPIR_OP_SUB, CBPIR_OP_SWITCH,
     CBPIR_OP_UNREACHABLE, CBPIR_OP_UPDATE, CBPIR_OP_VAR, CBPIR_OP_VOID_VAL,
-    CBPIR_OP_WHILE, CBPIR_OP_WIDEN, CBPIR_TY_PTR, CBPIR_TY_PTR_MUT, CBPIR_TY_REF,
+    CBPIR_OP_WHILE, CBPIR_OP_WIDEN, CBPIR_OP_WITH_EXPR, CBPIR_TY_PTR, CBPIR_TY_PTR_MUT, CBPIR_TY_REF,
     CBPIR_TY_STRUCT, CBPIR_XTAG_BINDING, CBPIR_XTAG_BLOCK, CBPIR_XTAG_CONST,
     CBPIR_XTAG_SYM, CBPIR_XTAG_TYPE, CBPIR_XTAG_VALUE, CbpirInst, CbpirPod,
 }
@@ -724,6 +724,22 @@ fn lower_inst[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
 
     if op == CBPIR_OP_NOP || op == CBPIR_OP_VOID_VAL { return Ok(x64_void_val()) }
     if op == CBPIR_OP_BLOCK { return lower_structured_block(ctx, call_em, ins.op0, true) }
+    if op == CBPIR_OP_WITH_EXPR {
+        // Numeric builtins sequence temporaries in a block with a tail
+        // value. Manager scopes also carry push operands and need cleanup.
+        let args = DomainVec[TaggedArg].new()
+        defer args.drop()
+        cur.parse_tagged_args(ins.op0, ins.op1, args)?
+        if args.len() != 1 || args.index_get(0).tag != CBPIR_XTAG_BLOCK {
+            return Err(DirectError.Fallback("direct_x86_64: managed WITH_EXPR"))
+        }
+        let body = args.index_get(0).payload
+        if body >= ctx.pod.blocks_len { return Err(DirectError.InvalidCbpir("WITH_EXPR block out of range")) }
+        let need_tail = !cur.is_void(ins.type_id)
+        let result = lower_structured_block(ctx, call_em, body, need_tail)?
+        if need_tail && !ctx.is_terminated() { cache_ssa(ctx, inst_local, result) }
+        return Ok(result)
+    }
     if op == CBPIR_OP_BRANCH_HINT { return eval_val(ctx, call_em, ins.op0) }
     if op == CBPIR_OP_EXPR_STMT {
         let targs = DomainVec[TaggedArg].new()

@@ -116,7 +116,7 @@ fn main() {
     let p_body = pipe.clone_handle()
     run_void_with_panic_flush(pipe, 100_000_000, || {
         let t = TaskId.from_parts(2, 1)
-        let _ = p_body.with_lock(|mut p| -> void {
+        let _ = p_body.try_with_lock(|mut p| -> void {
             let _ = p.emit(ObsEventRecord.log_record(2, ObsSeverity.Error, t, 1, 2, 3, "app", "terminal_before_panic", 500))
         })
         assert_msg(false, "ORIGINAL_FATAL_PANIC_SENTINEL")
@@ -146,14 +146,15 @@ struct ReExp { st: SharedHandle[ReState] }
 impl ObsExporter for ReExp {
     @no_suspend fn name(self) -> String { return "reentrant" }
     @no_suspend fn export_batch(mut self, _b: ObsBatchView) -> Result[void, ObsExportErr] {
-        let r = sync_flush_on_exit_bounded(10_000_000)
-        let _ = self.st.with_lock(|mut s| -> void { s.rej = s.rej.wrapping_add(r.reentry_rejected) })
+        // Reentry from a no-suspend callback must use the nonblocking panic path.
+        let r = sync_flush_on_panic_bounded(10_000_000)
+        let _ = self.st.try_with_lock(|mut s| -> void { s.rej = s.rej.wrapping_add(r.reentry_rejected) })
         return Ok(void)
     }
     @no_suspend fn export_slice(mut self, _s: CausalSliceView) -> Result[void, ObsExportErr] { return Ok(void) }
     @no_suspend fn flush(mut self) -> Result[void, ObsExportErr] {
         let r = sync_flush_on_panic_bounded(10_000_000)
-        let _ = self.st.with_lock(|mut s| -> void { s.rej = s.rej.wrapping_add(r.reentry_rejected) })
+        let _ = self.st.try_with_lock(|mut s| -> void { s.rej = s.rej.wrapping_add(r.reentry_rejected) })
         return Ok(void)
     }
 }

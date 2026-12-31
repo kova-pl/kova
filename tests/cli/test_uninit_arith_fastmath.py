@@ -683,6 +683,10 @@ fn main() -> i64 {
                     if backend == "direct-strict" and not direct_strict_supported():
                         reasons = ("CBPIR body lowering pending on target host",
                                    "direct-strict requires Debug (-O0), non-shared, supported direct target")
+                        # SysV x86-64 can lower scalar bodies, but the dot
+                        # kernel still needs CBPIR_OP_SLICE_LEN (80).
+                        if platform.system() == "Linux" and platform.machine() == "x86_64":
+                            reasons += ("direct_x86_64: unsupported CBPIR opcode=80 in dot",)
                         reason = next((item for item in reasons if item in trace), None)
                         self.assertIsNotNone(reason, trace)
                         self.assertNotEqual(build.returncode, 0, trace)

@@ -32,6 +32,7 @@ import std.mem.{
     MemLedger, ObjectPool, PoolError, PoolHandle, PoolMgr, SharedHandle,
     __alloc_state, __free_state,
 }
+import std.mem.shared_handle.{HandleError}
 import std.obs.causal_graph.{BoundaryOp, CausalSliceView, ObsBatchView, ObsEventKind, ObsEventRecord, TaskId}
 import std.obs.event_ring.{ObsEventRing, RingOverflowPolicy}
 import std.obs.exporter.{
@@ -201,26 +202,36 @@ impl Drop for StressLease {
             res_state.drop()
             return
         }
-        let _ = res_state.with_lock(|mut st| -> void {
-            // Remove generational ObjectPool slot, uncharge ledger, and free child + parent slots.
-            assert_msg(st.obj_pool.delete(obj_handle).is_ok(), "drop: obj_pool.delete failed")
-            // Immediately after deletion (before slot reuse), handle must be rejected as AlreadyRemoved.
-            assert_msg(match st.obj_pool.validate(obj_handle) { Err(PoolError.AlreadyRemoved) => true, _ => false }, "drop: already-removed validate failed")
-            st.stale_handle_checks += 1
-            if use_a {
-                st.ledger_a.uncharge(bytes_charged)
-                assert_msg(unsafe { st.pool_a.free_slot(child_slot) }, "drop: pool_a.free_slot failed")
-            } else {
-                st.ledger_b.uncharge(bytes_charged)
-                assert_msg(unsafe { st.pool_b.free_slot(child_slot) }, "drop: pool_b.free_slot failed")
+        // Drop also runs in no-suspend channel and Vec operations. The
+        // resource critical sections never suspend. Retry contention so
+        // the final lease always returns its slots before we count it.
+        while true {
+            let released = res_state.try_with_lock(|mut st| -> void {
+                // Remove generational ObjectPool slot, uncharge ledger, and free child + parent slots.
+                assert_msg(st.obj_pool.delete(obj_handle).is_ok(), "drop: obj_pool.delete failed")
+                // Immediately after deletion (before slot reuse), handle must be rejected as AlreadyRemoved.
+                assert_msg(match st.obj_pool.validate(obj_handle) { Err(PoolError.AlreadyRemoved) => true, _ => false }, "drop: already-removed validate failed")
+                st.stale_handle_checks += 1
+                if use_a {
+                    st.ledger_a.uncharge(bytes_charged)
+                    assert_msg(unsafe { st.pool_a.free_slot(child_slot) }, "drop: pool_a.free_slot failed")
+                } else {
+                    st.ledger_b.uncharge(bytes_charged)
+                    assert_msg(unsafe { st.pool_b.free_slot(child_slot) }, "drop: pool_b.free_slot failed")
+                }
+                assert_msg(unsafe { st.parent_pool.free_slot(parent_token) }, "drop: parent_pool.free_slot failed")
+                st.seq_counter += 1
+                let idx = builtin.to[i64](obj_handle.slot_index())
+                if idx >= 0 && idx < 4 {
+                    st.slot_drop_seq[idx] = st.seq_counter
+                }
+            })
+            match released {
+                Ok(_) => { break },
+                Err(HandleError.WouldBlock) => unsafe { kova_carrier_yield_once() },
+                Err(_) => { assert_msg(false, "drop: resource state closed"); break },
             }
-            assert_msg(unsafe { st.parent_pool.free_slot(parent_token) }, "drop: parent_pool.free_slot failed")
-            st.seq_counter += 1
-            let idx = builtin.to[i64](obj_handle.slot_index())
-            if idx >= 0 && idx < 4 {
-                st.slot_drop_seq[idx] = st.seq_counter
-            }
-        })
+        }
         let _ = atomic_fetch_add_i64(drops_addr, 1)
         res_state.drop()
     }

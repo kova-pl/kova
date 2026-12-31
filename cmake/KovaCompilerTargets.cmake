@@ -1,6 +1,15 @@
 # verify_cmd: python3 -B scripts/audit_stage1_boundaries.py && python3 -B scripts/audit_std_core_boundaries.py && python3 -B scripts/check_arch_ratchet.py && python3 -m unittest tests/tooling/test_arch_ratchet.py tests/cli/test_r22_tls_sansio.py && git diff --check
 # Keep the tracked output in a subdirectory so the Ninja phony target can
 # share the public executable's basename without generating legacy aliases.
+# Out-of-tree compilers cannot find the checkout by walking up from the
+# executable. Keep the pointer beside each build binary, never install it.
+get_filename_component(_kova_public_bin_dir "${_keel_public_exe}" DIRECTORY)
+set(_kova_bin_dirs "${CMAKE_CURRENT_BINARY_DIR}" "${_keel_stage1_dir}" "${_kova_public_bin_dir}")
+list(REMOVE_DUPLICATES _kova_bin_dirs)
+foreach(_dir IN LISTS _kova_bin_dirs)
+    file(GENERATE OUTPUT "${_dir}/kova-source-root.txt" CONTENT "${CMAKE_CURRENT_SOURCE_DIR}")
+endforeach()
+
 set(_kova_obs_copy)
 set(_kova_query_root "${CMAKE_CURRENT_SOURCE_DIR}")
 set(_kova_public_env)

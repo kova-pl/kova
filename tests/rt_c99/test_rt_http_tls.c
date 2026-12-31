@@ -1874,7 +1874,9 @@ static void test_plain_step_send_no_progress_deadline(void) {
      * must succeed even when the caller reuses a stale out_deadline variable. */
     peers_t ka_peers = open_peers();
     set_socket_buffer(ka_peers.client, SO_SNDBUF, 4096);
-    set_socket_buffer(ka_peers.server, SO_RCVBUF, 4096);
+    /* The full send buffer forces PENDING. Leave the reader's window at
+     * its default here: draining a tiny TCP receive window on Linux can
+     * take multiple zero-window probes and expire the first idle deadline. */
     const size_t ka_filler = fill_socket_send_buffer(ka_peers.client);
     const int64_t ka_wire = open_wire(&ka_peers.client, 0);
     const uint64_t ka_idle_ns = 500 * 1000000ULL;
