@@ -3423,6 +3423,249 @@ static void test_stackless_cancel_current_visible_under_race(void) {
     keel_sl_sched_destroy(sched);
 }
 
+typedef struct {
+    int tid;
+    int iters;
+    keel_cancel_state_t* tokens;
+    size_t token_count;
+    TEST_ATOMIC(int) start;
+    uint64_t ops;
+} CancelShardBenchArg;
+
+typedef struct {
+    keel_cancel_state_t* target;
+    TEST_ATOMIC(int) hits;
+} CancelCascadeArg;
+
+static void cascade_trigger_cb(void* raw) {
+    CancelCascadeArg* c = (CancelCascadeArg*)raw;
+    test_fetch_add(&c->hits, 1);
+    if (c->target) keel_cancel_trigger(c->target);
+}
+
+extern void keel_carrier_spin_yield(void);
+
+static void cancel_shard_bench_worker(void* raw) {
+    CancelShardBenchArg* arg = (CancelShardBenchArg*)raw;
+    while (!test_load(&arg->start)) { keel_carrier_spin_yield(); }
+    uint64_t ops = 0;
+    TEST_ATOMIC(int) dummy;
+    test_init(&dummy, 0);
+    for (int i = 0; i < arg->iters; ++i) {
+        keel_cancel_state_t* tok = &arg->tokens[(size_t)i % arg->token_count];
+        keel_cancel_subscription_t* sub = keel_cancel_subscribe(tok, count_cancel, &dummy);
+        CHECK(0, sub != NULL);
+        CHECK(0, !keel_cancel_is_canceled(tok));
+        keel_cancel_unsubscribe(sub);
+        ops += 3;
+    }
+    arg->ops = ops;
+}
+
+typedef struct {
+    keel_cancel_state_t* ext;
+    bool self_cancel;
+    TEST_ATOMIC(int) hits;
+    TEST_ATOMIC(int) subscribed;
+} CancelShardSlArg;
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    CancelShardSlArg* arg;
+} CancelShardSlFrame;
+
+static int32_t cancel_shard_sl_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    (void)ctx;
+    CancelShardSlFrame* f = (CancelShardSlFrame*)h;
+    CancelShardSlArg* arg = f->arg;
+    keel_cancel_subscription_t* sub = keel_cancel_subscribe(arg->ext, count_cancel, &arg->hits);
+    CHECK(0, sub != NULL);
+    test_store(&arg->subscribed, 1);
+    if (arg->self_cancel) {
+        keel_task_cancel_current();
+        CHECK(0, test_load(&arg->hits) == 1);
+    } else {
+        uint64_t dl = keel_monotonic_now_ns() + 5000000000ULL;
+        while (!keel_cancel_is_canceled(arg->ext) && keel_monotonic_now_ns() < dl) {
+            keel_carrier_spin_yield();
+        }
+        CHECK(0, keel_cancel_is_canceled(arg->ext));
+    }
+    keel_cancel_unsubscribe(sub);
+    CHECK(0, test_load(&arg->hits) == 1);
+    h->resume_fn = NULL;
+    h->state = 0xFFFFFFFFu;
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    return KEEL_POLL_READY;
+}
+
+static int32_t cancel_shard_sl_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* cancel_shard_sl_init(keel_task_ctx_t* ctx, void* raw_arg, void* out) {
+    (void)out;
+    uint32_t flags = 0;
+    CancelShardSlFrame* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
+    CHECK(0, f != NULL);
+    memset(f, 0, sizeof(*f));
+    f->arg = (CancelShardSlArg*)raw_arg;
+    keel_coro_frame_link(ctx, &f->hdr, cancel_shard_sl_resume, cancel_shard_sl_destroy,
+                         "cancel_shard_sl", sizeof(*f), flags);
+    return &f->hdr;
+}
+
+static void test_sharded_cancel_stress_and_throughput(void) {
+    enum { NTHREADS = 8, TOKENS_PER_THREAD = 16, ITERS = 4000 };
+    keel_cancel_state_t* all_tokens = calloc(NTHREADS * TOKENS_PER_THREAD, sizeof(*all_tokens));
+    CHECK(0, all_tokens != NULL);
+    for (size_t i = 0; i < NTHREADS * TOKENS_PER_THREAD; ++i) {
+        keel_cancel_init(&all_tokens[i], NULL, 0);
+    }
+
+    /* Phase A: 8 threads x distinct tokens measuring sharded attach/is_canceled/detach throughput. */
+    CancelShardBenchArg args[NTHREADS];
+    keel_os_thread_t threads[NTHREADS];
+    for (int t = 0; t < NTHREADS; ++t) {
+        memset(&args[t], 0, sizeof(args[t]));
+        args[t].tid = t;
+        args[t].iters = ITERS;
+        args[t].tokens = &all_tokens[t * TOKENS_PER_THREAD];
+        args[t].token_count = TOKENS_PER_THREAD;
+        test_init(&args[t].start, 0);
+        threads[t] = start_thread(cancel_shard_bench_worker, &args[t]);
+    }
+    const uint64_t t0 = keel_monotonic_now_ns();
+    for (int t = 0; t < NTHREADS; ++t) test_store(&args[t].start, 1);
+    uint64_t total_ops = 0;
+    for (int t = 0; t < NTHREADS; ++t) {
+        keel_os_thread_join(threads[t]);
+        total_ops += args[t].ops;
+    }
+    const uint64_t elapsed_ns = keel_monotonic_now_ns() - t0;
+    const double mops = elapsed_ns > 0 ? ((double)total_ops / ((double)elapsed_ns / 1e3)) : 0.0;
+    fprintf(stderr, "cancel_shard_bench: threads=%d ops=%llu elapsed_ms=%.2f throughput=%.2f Mops/s\n",
+            NTHREADS, (unsigned long long)total_ops, (double)elapsed_ns / 1e6, mops);
+    free(all_tokens);
+
+    /* Phase B: Parent-child tree propagation + shielded child isolation + cross-shard cascade callback. */
+    for (int round = 0; round < 64; ++round) {
+        keel_cancel_state_t root, child, shielded_child, other_root;
+        keel_cancel_init(&root, NULL, 0);
+        keel_cancel_init(&child, &root, 0);
+        keel_cancel_init_shielded(&shielded_child, 0);
+        keel_cancel_init(&other_root, NULL, 0);
+
+        CancelCascadeArg c_child = {.target = &other_root};
+        CancelCascadeArg c_other = {.target = NULL};
+        CancelCascadeArg c_shield = {.target = NULL};
+        test_init(&c_child.hits, 0);
+        test_init(&c_other.hits, 0);
+        test_init(&c_shield.hits, 0);
+
+        keel_cancel_subscription_t* s_child = keel_cancel_subscribe(&child, cascade_trigger_cb, &c_child);
+        keel_cancel_subscription_t* s_other = keel_cancel_subscribe(&other_root, cascade_trigger_cb, &c_other);
+        keel_cancel_subscription_t* s_shield = keel_cancel_subscribe(&shielded_child, cascade_trigger_cb, &c_shield);
+        CHECK(0, s_child && s_other && s_shield);
+
+        keel_cancel_trigger(&root);
+        CHECK(0, keel_cancel_is_canceled(&root));
+        CHECK(0, keel_cancel_is_canceled(&child));
+        CHECK(0, keel_cancel_is_canceled(&other_root));
+        CHECK(0, !keel_cancel_is_canceled(&shielded_child));
+        CHECK(0, test_load(&c_child.hits) == 1 && test_load(&c_other.hits) == 1 && test_load(&c_shield.hits) == 0);
+
+        keel_cancel_unsubscribe(s_child);
+        keel_cancel_unsubscribe(s_other);
+        keel_cancel_unsubscribe(s_shield);
+    }
+
+    /* Phase C: 8 concurrent stackless tasks with cross-shard dual primary+secondary subscriptions. */
+    keel_cancel_state_t ext_tokens[NTHREADS];
+    CancelShardSlArg sl_args[NTHREADS];
+    keel_sl_sched_t* sched = keel_sl_sched_create(4, 0);
+    CHECK(0, sched != NULL);
+    for (int i = 0; i < NTHREADS; ++i) {
+        keel_cancel_init(&ext_tokens[i], NULL, 0);
+        memset(&sl_args[i], 0, sizeof(sl_args[i]));
+        sl_args[i].ext = &ext_tokens[i];
+        sl_args[i].self_cancel = (i < NTHREADS / 2);
+        test_init(&sl_args[i].hits, 0);
+        test_init(&sl_args[i].subscribed, 0);
+        CHECK(0, keel_sl_sched_spawn_frame(sched, cancel_shard_sl_init, &sl_args[i], NULL) == 0);
+    }
+    const uint64_t dl = keel_monotonic_now_ns() + 5000000000ULL;
+    for (int i = NTHREADS / 2; i < NTHREADS; ++i) {
+        while (!test_load(&sl_args[i].subscribed) && keel_monotonic_now_ns() < dl) {
+            keel_carrier_spin_yield();
+        }
+        keel_cancel_trigger(&ext_tokens[i]);
+    }
+    CHECK(0, keel_sl_sched_wait_idle(sched, after(5 * second)) == 1);
+    keel_sl_sched_destroy(sched);
+}
+
+typedef struct {
+    keel_cancel_state_t tokens[8];
+    keel_exec_rec_t* exec;
+    TestSemaphore ready;
+    TEST_ATOMIC(int) cancel_issued;
+    TEST_ATOMIC(int) hits[8];
+} CarrierScanRaceArg;
+
+static void carrier_scan_race_task(void* raw) {
+    CarrierScanRaceArg* arg = (CarrierScanRaceArg*)raw;
+    arg->exec = keel_task_current_exec();
+    CHECK(0, arg->exec != NULL);
+    keel_cancel_subscription_t* subs[8];
+    memset(subs, 0, sizeof(subs));
+    test_semaphore_post(&arg->ready);
+    /* Attach across 8 distinct tokens (likely distinct shards) concurrently with cancel scan. */
+    for (int i = 0; i < 8; ++i) {
+        subs[i] = keel_cancel_subscribe(&arg->tokens[i], count_cancel, &arg->hits[i]);
+    }
+    const uint64_t dl = keel_monotonic_now_ns() + 5000000000ULL;
+    while (!test_load(&arg->cancel_issued) && keel_monotonic_now_ns() < dl) {
+        keel_carrier_spin_yield();
+    }
+    for (int i = 0; i < 8; ++i) {
+        if (subs[i]) {
+            keel_cancel_unsubscribe(subs[i]);
+        }
+        /* Every subscription attached before or during carrier cancel must observe hit == 1. */
+        CHECK(0, test_load(&arg->hits[i]) == 1);
+    }
+}
+
+static void carrier_scan_race_canceller(void* raw) {
+    CarrierScanRaceArg* arg = (CarrierScanRaceArg*)raw;
+    CHECK(0, test_semaphore_wait(&arg->ready, (uint64_t)after(5 * second)));
+    keel_task_cancel_exec(arg->exec);
+    test_store(&arg->cancel_issued, 1);
+}
+
+static void test_sharded_cancel_carrier_attach_vs_scan_race(void) {
+    keel_ws_sched_t* ws = keel_ws_sched_create(2, 0);
+    CHECK(0, ws != NULL);
+    for (int round = 0; round < 64; ++round) {
+        CarrierScanRaceArg arg;
+        memset(&arg, 0, sizeof(arg));
+        for (int i = 0; i < 8; ++i) {
+            keel_cancel_init(&arg.tokens[i], NULL, 0);
+            test_init(&arg.hits[i], 0);
+        }
+        test_semaphore_init(&arg.ready);
+        test_init(&arg.cancel_issued, 0);
+        keel_os_thread_t canceller = start_thread(carrier_scan_race_canceller, &arg);
+        SPAWN_WS(0, ws, carrier_scan_race_task, &arg);
+        WS_IDLE(0, ws, after(5 * second));
+        keel_os_thread_join(canceller);
+        test_semaphore_destroy(&arg.ready);
+    }
+    keel_ws_sched_destroy(ws);
+}
+
 int main(void) {
     const char* selected = getenv("KOVA_SYNC_TEST");
     if (selected && strcmp(selected, "select_budget") == 0) {
@@ -3431,6 +3674,11 @@ int main(void) {
     }
     if (selected && strcmp(selected, "select_cancel") == 0) {
         test_stackless_select_cancel_descriptor_lifetime();
+        return 0;
+    }
+    if (selected && strcmp(selected, "cancel_shard") == 0) {
+        test_sharded_cancel_stress_and_throughput();
+        test_sharded_cancel_carrier_attach_vs_scan_race();
         return 0;
     }
     if (selected && strcmp(selected, "m5_bug4") == 0) {
@@ -3475,5 +3723,7 @@ int main(void) {
     test_stackless_blocking_select_task_cancel();
     test_stackless_completion_wait_task_cancel();
     test_stackless_cancel_current_visible_under_race();
+    test_sharded_cancel_stress_and_throughput();
+    test_sharded_cancel_carrier_attach_vs_scan_race();
     return 0;
 }

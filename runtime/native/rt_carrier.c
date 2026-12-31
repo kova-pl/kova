@@ -743,7 +743,7 @@ void keel_task_cancel_exec(keel_exec_rec_t* rec) {
      * woken, the task may finish and release the scheduler's reference before
      * keel_cancel_notify_task inspects rec->task_cancel. */
     keel_exec_retain(rec);
-    if (atomic_exchange_explicit(&rec->canceled, 1, memory_order_acq_rel)) {
+    if (atomic_exchange_explicit(&rec->canceled, 1, memory_order_seq_cst)) {
         keel_exec_release(rec);
         return;
     }

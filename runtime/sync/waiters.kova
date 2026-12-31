@@ -3,10 +3,9 @@ package rt.sync.waiters
 
 import rt.atomic.{atomic_load_u8, atomic_store_u8, atomic_load_u32, atomic_store_u32,
                   atomic_fetch_sub_usize, kova_atomic_try_acquire_i32}
-import rt.sync.cancel_registry.{kova_cancel_is_set_locked}
+import rt.sync.cancel_registry.{kova_cancel_is_canceled}
 import rt.sync.carrier_queue.{WaitRegistration, WaitNodeLinks, node_done, queue_push, queue_remove}
 import rt.sync.os_mutex.{keel_os_mutex_lock, keel_os_mutex_unlock}
-import rt.sync.storage.{cancel_registry}
 
 extern "C" fn kova_chan1_is(ch: usize) -> bool
 extern "C" fn kova_chan1_generic_cancel(ch: usize, op: usize, wait_node: usize)
@@ -115,16 +114,17 @@ pub fn has_cancel(address: usize) -> bool {
     return limits.cancel != 0 || limits.count != 0
 }
 
-fn interrupted_locked(address: usize) -> Decision {
+fn interrupted(address: usize) -> Decision {
     if address == 0 { return pending_decision() }
     let limits = read[WaitLimits](address)
-    if unsafe { keel_task_exec_canceled(limits.task) } || kova_cancel_is_set_locked(limits.cancel) {
+    if unsafe { keel_task_exec_canceled(limits.task) } ||
+       (limits.cancel != 0 && kova_cancel_is_canceled(limits.cancel)) {
         return Decision { status: WAIT_CANCELED, arm: limits.cancel_arm }
     }
     let mut i: usize = 0
     while i < limits.count {
         let candidate = read[CancelArm](limits.arms + i * (builtin.size_of[CancelArm]() as usize))
-        if candidate.kind == 3 && kova_cancel_is_set_locked(candidate.resource) {
+        if candidate.kind == 3 && candidate.resource != 0 && kova_cancel_is_canceled(candidate.resource) {
             return Decision { status: WAIT_CANCELED, arm: i }
         }
         i += 1
@@ -135,17 +135,8 @@ fn interrupted_locked(address: usize) -> Decision {
     return pending_decision()
 }
 
-pub fn is_interrupted_locked(limits: usize) -> bool {
-    return interrupted_locked(limits).status != WAIT_PENDING
-}
-
-fn interrupted(limits: usize) -> Decision {
-    if !has_cancel(limits) { return interrupted_locked(limits) }
-    let gate = unsafe { (*cancel_registry()).gate }
-    unsafe { keel_os_mutex_lock(gate) }
-    let result = interrupted_locked(limits)
-    unsafe { keel_os_mutex_unlock(gate) }
-    return result
+pub fn is_interrupted(limits: usize) -> bool {
+    return interrupted(limits).status != WAIT_PENDING
 }
 
 fn deliver_decision(result: Decision, arm: usize) -> i32 {
