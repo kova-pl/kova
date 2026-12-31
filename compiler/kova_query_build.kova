@@ -5348,8 +5348,9 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             proof_root, "", live)
     } else { None }
     let has_pco_facts = live || proof_env.is_some()
-    let record_evidence = plan.command == "build" && !sess.bootstrap_without_rt_core &&
-        (has_pco_facts || prove_stats || opt_level > 0 || driver_has_option(plan, "--release") || driver_has_option(plan, "--verify-llvm"))
+    // Admission requires operation coverage even for ephemeral run/test binaries.
+    let record_evidence = has_pco_facts || (plan.command == "build" && !sess.bootstrap_without_rt_core &&
+        (prove_stats || opt_level > 0 || driver_has_option(plan, "--release") || driver_has_option(plan, "--verify-llvm")))
     let mut validate_tv = live || driver_has_option(plan, "--verify-llvm")
     if let Some(path) = evidence {
         if !live && path != "off" {
@@ -5847,17 +5848,18 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     }
     let mut manifest = ArtifactEvidence.new()
     defer manifest.drop()
+    // Diagnostic IR does not change the backend producing the executable or object.
+    let direct_output = need_objects && qbuild_direct_eligible(cfg) && qbuild_direct_mode(cfg) != DirectMode.Off
     if record_evidence && need_artifacts {
         for pid in graph.user_pkg_ids {
             if qbuild_is_sysroot_pkg(db, pid) || (llvm_only && pid != graph.entry_pkg_id) { continue }
             let opts = qbuild_tv_options(cfg, ll_target, !library_object && pid == graph.entry_pkg_id)
-            let direct = !emit_llvm && qbuild_direct_tag(cfg) != "llvm"
-            let native_target = if direct && qbuild_direct_eligible(cfg) && !cfg.hot_reload &&
+            let native_target = if direct_output && !cfg.hot_reload &&
                 !cfg.export_only && emit_obj && graph.user_pkg_ids.len() == 1 {
                 cfg.max_cgus = 1
                 abi_target
             } else { "" }
-            artifact_collect(mut manifest, db, pid, opts, direct, native_target) catch err {
+            artifact_collect(mut manifest, db, pid, opts, direct_output, native_target) catch err {
                 let _ = stage1_stderr("PCO: retaining checks after " + err + "\n")
                 if db.pkg_hirs.index_get(qdb_i64(pid)).hir.attributes.contains("$fv.checked") {
                     return qbuild_err("checked evidence reconciliation failed: " + err)
@@ -5865,7 +5867,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                 if let Some(p) = db.query_pco_plan(pid) { consumed -= p.snapshot.len() }
                 artifact_retry_checked(db, pid) catch retry { return qbuild_err("checked lowering failed: " + retry) }
                 cfg.codegen_mode = cfg.codegen_mode + "\npco-checked=" + f"{pid}"
-                artifact_collect(mut manifest, db, pid, opts, direct, native_target) catch second {
+                artifact_collect(mut manifest, db, pid, opts, direct_output, native_target) catch second {
                     return qbuild_err("checked evidence reconciliation failed: " + second)
                 }
             }
@@ -5930,8 +5932,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         if cfg.pgo_use.is_some() || cfg.obs_mode == "train" {
             return qbuild_err("LLVM translation validation does not cover PGO rewriting")
         }
-        if !emit_llvm && qbuild_direct_tag(cfg) != "llvm" {
-            let _ = stage1_stderr("TV: direct object output is uncovered\n")
+        if !emit_llvm && direct_output {
+            if manifest.objects.is_empty() { let _ = stage1_stderr("TV: direct object output is uncovered\n") }
         } else if !emit_llvm || sess.emit_llvm_dir == "" {
             for pid in graph.user_pkg_ids {
                 let entry = pid == graph.entry_pkg_id

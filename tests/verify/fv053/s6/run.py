@@ -136,6 +136,19 @@ class SidecarTests(unittest.TestCase):
         self.assertTrue(doc["build_id"])
         subprocess.run([self.root / "sample"], check=True, timeout=240)
 
+    def test_direct_run_retries_without_native_coverage(self):
+        result = subprocess.run(
+            [KOVA, "run", "--backend=direct-strict", "--use-verified-facts=live",
+             "--opt=0", self.source], capture_output=True, text=True, timeout=240,
+            env=dict(os.environ, KOVA_GLOBAL_CACHE_DIR=str(self.root / "cache")))
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        self.assertIn("retaining checks after native object coverage unavailable", result.stderr)
+
+    def test_diagnostic_ir_with_direct_object(self):
+        doc, _ = self.build("combined.o", 2, "--backend=direct-strict", "--emit-llvm", "--emit-obj")
+        self.assertEqual(doc["coverage"]["object"], "validated")
+        self.assertEqual(doc["coverage"]["lowered_llvm_ir"], "uncovered")
+
     def test_direct_object(self):
         doc, _ = self.build("sample.o", 2, "--backend=direct-strict", "--emit-obj")
         self.assertEqual(doc["coverage"]["object"], "validated")
