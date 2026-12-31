@@ -841,10 +841,16 @@ struct UnifyTerm {
     side: i64,
 }
 
+fn hir_is_concrete_const_param(hir: TypedHir, tid: TypeId) -> bool {
+    let r = hir.pool.type_row(tid)
+    return r.kind == HIR_TY_PARAM && str_starts_with(hir.pool.sym_text(r.name_sym), "$const$")
+}
+
 fn hir_unify_deref(hir: TypedHir, term: UnifyTerm, subst: DomainMap[i64, UnifyTerm]) -> UnifyTerm {
     let mut cur = term
     let mut depth: i64 = 0
     while depth < 64 && cur.tid != HIR_NONE {
+        if hir_is_concrete_const_param(hir, cur.tid) { break }
         let r = hir.pool.type_row(cur.tid)
         if r.kind != HIR_TY_PARAM { break }
         let key = cur.side * 100000 + hir_i64(r.first)
@@ -861,14 +867,25 @@ fn hir_unify_deref(hir: TypedHir, term: UnifyTerm, subst: DomainMap[i64, UnifyTe
 fn hir_unify_occurs(hir: TypedHir, var_key: i64, term: UnifyTerm, subst: DomainMap[i64, UnifyTerm]) -> bool {
     let cur = hir_unify_deref(hir, term, subst)
     if cur.tid == HIR_NONE { return false }
+    if hir_is_concrete_const_param(hir, cur.tid) { return false }
     let r = hir.pool.type_row(cur.tid)
     if r.kind == HIR_TY_PARAM {
         return (cur.side * 100000 + hir_i64(r.first)) == var_key
     }
     if r.kind <= HIR_TY_UNKNOWN || r.kind == HIR_TY_ERROR || r.kind == HIR_TY_INFER { return false }
+    if r.kind == HIR_TY_ARRAY {
+        if (r.second & 3221225472) == 3221225472 {
+            if hir_unify_occurs(hir, var_key, UnifyTerm { tid: r.second & 1073741823, side: cur.side }, subst) {
+                return true
+            }
+        } else if (r.second & 2147483648) != 0 {
+            if (cur.side * 100000 + hir_i64(r.second & 2147483647)) == var_key { return true }
+        }
+        return hir_unify_occurs(hir, var_key, UnifyTerm { tid: r.first, side: cur.side }, subst)
+    }
     if r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT || r.kind == HIR_TY_SLICE ||
        r.kind == HIR_TY_SLICE_MUT || r.kind == HIR_TY_OPT || r.kind == HIR_TY_MAYBE_UNINIT ||
-       r.kind == HIR_TY_REF || r.kind == HIR_TY_ARRAY {
+       r.kind == HIR_TY_REF {
         return hir_unify_occurs(hir, var_key, UnifyTerm { tid: r.first, side: cur.side }, subst)
     }
     if r.kind == HIR_TY_RES {
@@ -912,20 +929,26 @@ fn hir_unify_terms(hir: TypedHir, a: UnifyTerm, b: UnifyTerm, subst: DomainMap[i
     if da.tid == HIR_NONE || db.tid == HIR_NONE { return false }
     let ra = hir.pool.type_row(da.tid)
     let rb = hir.pool.type_row(db.tid)
-    if ra.kind == HIR_TY_PARAM {
+    let a_const = hir_is_concrete_const_param(hir, da.tid)
+    let b_const = hir_is_concrete_const_param(hir, db.tid)
+    if a_const && b_const {
+        return str_eq(hir.pool.sym_text(ra.name_sym), hir.pool.sym_text(rb.name_sym))
+    }
+    if ra.kind == HIR_TY_PARAM && !a_const {
         let ka = da.side * 100000 + hir_i64(ra.first)
-        if rb.kind == HIR_TY_PARAM && (db.side * 100000 + hir_i64(rb.first)) == ka { return true }
+        if rb.kind == HIR_TY_PARAM && !b_const && (db.side * 100000 + hir_i64(rb.first)) == ka { return true }
         if hir_unify_occurs(hir, ka, db, subst) { return false }
         let _ = subst.insert(ka, db)
         return true
     }
-    if rb.kind == HIR_TY_PARAM {
+    if rb.kind == HIR_TY_PARAM && !b_const {
         let kb = db.side * 100000 + hir_i64(rb.first)
         if hir_unify_occurs(hir, kb, da, subst) { return false }
         let _ = subst.insert(kb, da)
         return true
     }
-    if da.tid == db.tid { return true }
+    if a_const || b_const { return false }
+    if da.tid == db.tid && !hir.pool.type_uses_tparam(da.tid) { return true }
     if ra.kind != rb.kind { return false }
     if ra.kind <= HIR_TY_UNKNOWN { return da.tid == db.tid }
     if ra.kind == HIR_TY_PTR || ra.kind == HIR_TY_PTR_MUT || ra.kind == HIR_TY_SLICE ||
@@ -937,7 +960,31 @@ fn hir_unify_terms(hir: TypedHir, a: UnifyTerm, b: UnifyTerm, subst: DomainMap[i
         return hir_unify_terms(hir, UnifyTerm { tid: ra.first, side: da.side }, UnifyTerm { tid: rb.first, side: db.side }, subst)
     }
     if ra.kind == HIR_TY_ARRAY {
-        if ra.second != rb.second { return false }
+        let a_expr = (ra.second & 3221225472) == 3221225472
+        let b_expr = (rb.second & 3221225472) == 3221225472
+        let a_param = !a_expr && (ra.second & 2147483648) != 0
+        let b_param = !b_expr && (rb.second & 2147483648) != 0
+        if a_expr || b_expr || a_param || b_param {
+            let la = if a_expr {
+                ra.second & 1073741823
+            } else if a_param {
+                hir.pool.intern_type_param("$N" + hir_fmt_u32(ra.second & 2147483647), ra.second & 2147483647)
+            } else {
+                hir.pool.intern_type_param("$const$" + hir_fmt_u32(ra.second), ra.second)
+            }
+            let lb = if b_expr {
+                rb.second & 1073741823
+            } else if b_param {
+                hir.pool.intern_type_param("$N" + hir_fmt_u32(rb.second & 2147483647), rb.second & 2147483647)
+            } else {
+                hir.pool.intern_type_param("$const$" + hir_fmt_u32(rb.second), rb.second)
+            }
+            if !hir_unify_terms(hir, UnifyTerm { tid: la, side: da.side }, UnifyTerm { tid: lb, side: db.side }, subst) {
+                return false
+            }
+        } else if ra.second != rb.second {
+            return false
+        }
         return hir_unify_terms(hir, UnifyTerm { tid: ra.first, side: da.side }, UnifyTerm { tid: rb.first, side: db.side }, subst)
     }
     if ra.kind == HIR_TY_RES {
@@ -3445,10 +3492,14 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 let is_builtin_copy = str_eq(trait_name, "Copy") || str_eq(hir_last_dot_segment(impl_trait_lookup), "Copy")
                 let mut is_orphan = false
                 if !str_eq(trait_name, "") && !hir.pool.is_error_or_unknown(target_tid) {
-                    let target_is_local = target_row.def_id != HIR_NONE && hir_i64(target_row.def_id) < hir.types.len() &&
-                        !hir.types.index_get(hir_i64(target_row.def_id)).is_imported
+                    let target_is_local = if target_row.def_id != HIR_NONE && hir_i64(target_row.def_id) < hir.types.len() {
+                        let ttd = hir.types.index_get(hir_i64(target_row.def_id))
+                        !ttd.is_imported && ttd.pkg_sym == hir.module.pkg_sym
+                    } else { false }
                     if impl_trait_id != HIR_NONE && hir_i64(impl_trait_id) < hir.traits.len() {
-                        let tr_is_local = !hir.traits.index_get(hir_i64(impl_trait_id)).is_imported
+                        let tr_def = hir.traits.index_get(hir_i64(impl_trait_id))
+                        let tr_pkg = hir.attributes.get("$tr_pkg$" + hir_fmt_u32(impl_trait_id)) ?? hir.module.pkg_name
+                        let tr_is_local = !tr_def.is_imported && str_eq(tr_pkg, hir.module.pkg_name)
                         if !tr_is_local && !target_is_local {
                             hir.diags.error("E0720", decl.span,
                                 "trait or nominal receiver must be defined in the current package")
@@ -3464,32 +3515,19 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 }
                 if !is_orphan && !str_eq(trait_name, "") && !hir.pool.is_error_or_unknown(target_tid) && !any_trait_arg_err {
                     let tgroup = hir_impl_trait_group_key(impl_trait_id, trait_name)
-                    let overlap_si = hir_impl_coherence_find_overlap(
-                        impl_coherence_idx, hir, seen_impl_heads, seen_impl_args, tgroup, target_tid, trait_args
-                    )
-                    if overlap_si >= 0 {
-                        hir.diags.error("E0721", decl.span,
-                            "duplicate implementation of trait `" + trait_name + "` for type `" +
-                            hir.pool.canonical_type_key(target_tid) + "` (candidates at " +
-                            hir_impl_location(hir, seen_impl_heads.index_get(overlap_si).impl_id) + " and " +
-                            hir_decl_location(hir.module.pkg_name, decl.span) + ")")
-                    } else {
-                        let a_start = seen_impl_args.len()
-                        let mut ai: i64 = 0
-                        while ai < trait_args.len() {
-                            seen_impl_args.push(trait_args.index_get(ai))
-                            ai += 1
-                        }
-                        let new_si = seen_impl_heads.len()
-                        seen_impl_heads.push(SeenImplHead {
-                            impl_id: impl_id,
-                            trait_key: tgroup,
-                            target_tid: target_tid,
-                            arg_start: a_start,
-                            arg_len: trait_args.len()
-                        })
-                        hir_impl_coherence_record(impl_coherence_idx, hir, new_si, tgroup, target_tid)
+                    let a_start = seen_impl_args.len()
+                    let mut ai: i64 = 0
+                    while ai < trait_args.len() {
+                        seen_impl_args.push(trait_args.index_get(ai))
+                        ai += 1
                     }
+                    seen_impl_heads.push(SeenImplHead {
+                        impl_id: impl_id,
+                        trait_key: tgroup,
+                        target_tid: target_tid,
+                        arg_start: a_start,
+                        arg_len: trait_args.len()
+                    })
                 }
                 let assoc_start = all_impl_assoc_names.len()
                 let seen_impl_assocs = DomainMap[String, bool].with_capacity(4)
@@ -3692,6 +3730,178 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
             i += 1
         }
         fi += 1
+    }
+
+    // Emit all source trait-impl overlap conflicts in deterministic canonical origin order.
+    let mut head_file_names = DomainMap[i64, String].with_capacity(asts.len() + 1)
+    defer head_file_names.destroy()
+    // Normalize each file path against its actual package root (walking upward to
+    // the nearest `mod.kova`, or falling back to `src/...` / basename when no manifest exists),
+    // never against the common ancestor of whichever ASTs happen to be loaded.
+    let mut afi: i64 = 0
+    while afi < asts.len() {
+        let a_ar = asts.index_get(afi)
+        let raw_path = if afi < streams.len() && !str_eq(streams.index_get(afi).file, "") {
+            streams.index_get(afi).file
+        } else if !str_eq(a_ar.source_path, "") {
+            a_ar.source_path
+        } else {
+            a_ar.source_name
+        }
+        let mut norm_p = ""
+        let mut pi: i64 = 0
+        while pi < str_len(raw_path) {
+            let ch = str_at(raw_path, pi)
+            norm_p = norm_p + if ch == 92 { "/" } else { str_slice(raw_path, pi, pi + 1) }
+            pi += 1
+        }
+        let nlen = str_len(norm_p)
+        let mut rel_p = a_ar.source_name
+        let mut pkg_root = ""
+        let mut walk = norm_p
+        let mut depth: i64 = 0
+        while depth < 16 {
+            let mut last_slash: i64 = -1
+            let mut sl: i64 = 0
+            while sl < str_len(walk) {
+                if str_at(walk, sl) == 47 { last_slash = sl }
+                sl += 1
+            }
+            if last_slash <= 0 { break }
+            let dir_p = str_slice(walk, 0, last_slash)
+            if unsafe { keel_file_exists(dir_p + "/mod.kova") } != 0 {
+                pkg_root = dir_p
+                break
+            }
+            walk = dir_p
+            depth += 1
+        }
+        if pkg_root != "" && nlen > str_len(pkg_root) + 1 && str_starts_with(norm_p, pkg_root + "/") {
+            rel_p = str_slice(norm_p, str_len(pkg_root) + 1, nlen)
+        } else {
+            let mut si_p: i64 = 0
+            while si_p + 5 <= nlen {
+                if str_slice(norm_p, si_p, si_p + 5) == "/src/" {
+                    rel_p = str_slice(norm_p, si_p + 1, nlen)
+                }
+                si_p += 1
+            }
+            if str_starts_with(norm_p, "src/") {
+                rel_p = norm_p
+            }
+        }
+        let _ = head_file_names.insert(hir_i64(builtin.to[u32](a_ar.file_id)), rel_p)
+        afi += 1
+    }
+    let mut si_sort: i64 = 1
+    while si_sort < seen_impl_heads.len() {
+        let cur_h = seen_impl_heads.index_get(si_sort)
+        let cur_im = hir.impls.index_get(hir_i64(cur_h.impl_id))
+        let raw_cur_pkg = hir.attributes.get("$impl_pkg$" + hir_fmt_u32(cur_h.impl_id)) ?? hir.module.pkg_name
+        let cur_pkg = if str_len(raw_cur_pkg) > 68 && str_starts_with(raw_cur_pkg, "ki_") && str_at(raw_cur_pkg, 67) == 46 {
+            str_slice(raw_cur_pkg, 68, str_len(raw_cur_pkg))
+        } else { raw_cur_pkg }
+        let cur_file = if cur_im.span.line == 0 { "" } else { head_file_names.get(hir_i64(builtin.to[u32](cur_im.span.file_id))) ?? "" }
+        let mut sj = si_sort
+        while sj > 0 {
+            let prev_h = seen_impl_heads.index_get(sj - 1)
+            let prev_im = hir.impls.index_get(hir_i64(prev_h.impl_id))
+            let raw_prev_pkg = hir.attributes.get("$impl_pkg$" + hir_fmt_u32(prev_h.impl_id)) ?? hir.module.pkg_name
+            let prev_pkg = if str_len(raw_prev_pkg) > 68 && str_starts_with(raw_prev_pkg, "ki_") && str_at(raw_prev_pkg, 67) == 46 {
+                str_slice(raw_prev_pkg, 68, str_len(raw_prev_pkg))
+            } else { raw_prev_pkg }
+            let prev_file = if prev_im.span.line == 0 { "" } else { head_file_names.get(hir_i64(builtin.to[u32](prev_im.span.file_id))) ?? "" }
+            let cur_before = if !str_eq(cur_pkg, prev_pkg) {
+                str_less(cur_pkg, prev_pkg)
+            } else if !str_eq(cur_file, prev_file) {
+                str_less(cur_file, prev_file)
+            } else if cur_im.span.line != prev_im.span.line {
+                cur_im.span.line < prev_im.span.line
+            } else {
+                cur_im.span.col < prev_im.span.col
+            }
+            if !cur_before { break }
+            let mut sh_mut = seen_impl_heads
+            sh_mut.index_set(sj, prev_h)
+            sj -= 1
+        }
+        let mut sh_mut2 = seen_impl_heads
+        sh_mut2.index_set(sj, cur_h)
+        si_sort += 1
+    }
+    let mut ha: i64 = 0
+    while ha < seen_impl_heads.len() {
+        let first_h = seen_impl_heads.index_get(ha)
+        let first_im = hir.impls.index_get(hir_i64(first_h.impl_id))
+        let mut hb = ha + 1
+        while hb < seen_impl_heads.len() {
+            let second_h = seen_impl_heads.index_get(hb)
+            let second_im = hir.impls.index_get(hir_i64(second_h.impl_id))
+            if (!first_im.is_imported || !second_im.is_imported) &&
+               str_eq(first_h.trait_key, second_h.trait_key) {
+                let b_args = DomainVec[u32].with_capacity(second_h.arg_len)
+                let mut bai: i64 = 0
+                while bai < second_h.arg_len {
+                    b_args.push(seen_impl_args.index_get(second_h.arg_start + bai))
+                    bai += 1
+                }
+                let does_overlap = hir_impl_heads_overlap(hir, first_h, seen_impl_args, second_h.target_tid, b_args)
+                b_args.destroy()
+                if does_overlap {
+                    let raw_first_pkg = hir.attributes.get("$impl_pkg$" + hir_fmt_u32(first_h.impl_id)) ?? hir.module.pkg_name
+                    let raw_second_pkg = hir.attributes.get("$impl_pkg$" + hir_fmt_u32(second_h.impl_id)) ?? hir.module.pkg_name
+                    let first_pkg = if str_len(raw_first_pkg) > 68 && str_starts_with(raw_first_pkg, "ki_") && str_at(raw_first_pkg, 67) == 46 {
+                        str_slice(raw_first_pkg, 68, str_len(raw_first_pkg))
+                    } else { raw_first_pkg }
+                    let second_pkg = if str_len(raw_second_pkg) > 68 && str_starts_with(raw_second_pkg, "ki_") && str_at(raw_second_pkg, 67) == 46 {
+                        str_slice(raw_second_pkg, 68, str_len(raw_second_pkg))
+                    } else { raw_second_pkg }
+                    let first_file = head_file_names.get(hir_i64(builtin.to[u32](first_im.span.file_id))) ?? ""
+                    let second_file = head_file_names.get(hir_i64(builtin.to[u32](second_im.span.file_id))) ?? ""
+                    let first_loc = if first_im.span.line == 0 {
+                        first_pkg + " (imported)"
+                    } else {
+                        let mut end_s = ""
+                        let f_idx = hir_i64(builtin.to[u32](first_im.span.file_id))
+                        if f_idx >= 0 && f_idx < streams.len() && first_im.span.tok_end > first_im.span.tok_start {
+                            let st_f = streams.index_get(f_idx)
+                            let last_t = hir_i64(first_im.span.tok_end) - 1
+                            if last_t >= 0 && last_t < st_f.lines.len() {
+                                end_s = "-" + hir_fmt_i64(st_f.lines.index_get(last_t)) + ":" +
+                                    hir_fmt_i64(st_f.cols.index_get(last_t) + st_f.lengths.index_get(last_t))
+                            }
+                        }
+                        first_pkg + " " + first_file + ":" +
+                            hir_fmt_u32(first_im.span.line) + ":" + hir_fmt_i64(builtin.to[i64](first_im.span.col)) + end_s
+                    }
+                    let second_loc = if second_im.span.line == 0 {
+                        second_pkg + " (imported)"
+                    } else {
+                        let mut end_s2 = ""
+                        let s_idx = hir_i64(builtin.to[u32](second_im.span.file_id))
+                        if s_idx >= 0 && s_idx < streams.len() && second_im.span.tok_end > second_im.span.tok_start {
+                            let st_s = streams.index_get(s_idx)
+                            let last_t2 = hir_i64(second_im.span.tok_end) - 1
+                            if last_t2 >= 0 && last_t2 < st_s.lines.len() {
+                                end_s2 = "-" + hir_fmt_i64(st_s.lines.index_get(last_t2)) + ":" +
+                                    hir_fmt_i64(st_s.cols.index_get(last_t2) + st_s.lengths.index_get(last_t2))
+                            }
+                        }
+                        second_pkg + " " + second_file + ":" +
+                            hir_fmt_u32(second_im.span.line) + ":" + hir_fmt_i64(builtin.to[i64](second_im.span.col)) + end_s2
+                    }
+                    // First sorted canonical origin is always primary.
+                    let diag_im = first_im
+                    let tname_d = hir.pool.sym_text(diag_im.trait_sym)
+                    hir.diags.error("E0721", diag_im.span,
+                        "duplicate implementation of trait `" + tname_d + "` for type `" +
+                        hir.pool.canonical_type_key(second_h.target_tid) + "`\n  " +
+                        first_loc + "\n  " + second_loc)
+                }
+            }
+            hb += 1
+        }
+        ha += 1
     }
 
     // Imported impl heads can bind provider names to downstream private traits
@@ -4395,6 +4605,19 @@ pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
             if td.kind == 255 {
                 let id = hir.pool.type_row(td.type_id).def_id
                 if id != HIR_NONE && hir_i64(id) < hir.types.len() { origin = hir.types.index_get(hir_i64(id)) }
+            }
+            if td.type_param_len > 0 {
+                let tname_exp = hir.pool.sym_text(td.name_sym)
+                let mut tpi: i64 = 0
+                while tpi < hir_i64(td.type_param_len) && (hir_i64(td.type_param_start) + tpi) < hir.extra_u32.len() {
+                    let decl_pid = hir.extra_u32.index_get(hir_i64(td.type_param_start) + tpi)
+                    let decl_prow = hir.pool.type_row(decl_pid)
+                    if decl_prow.kind == HIR_TY_PARAM && decl_prow.tag_bits == 1 && decl_prow.second != HIR_NONE {
+                        exp.access_keys.push("#const_scalar." + hir.module.pkg_name + "." + tname_exp + "." +
+                            hir_fmt_i64(tpi) + "=" + hir.pool.canonical_type_key(decl_prow.second))
+                    }
+                    tpi += 1
+                }
             }
             exp.types.push(ExportedType {
                 origin_file: td.origin_file, origin_line: td.origin_line, origin_col: td.origin_col,
