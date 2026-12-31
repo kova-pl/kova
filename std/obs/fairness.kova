@@ -86,12 +86,13 @@ pub struct FairnessFinding {
 }
 
 pub struct FairnessState {
+    pub debt_endpoint: Option[Debt],
     pub generation: u64, pub last_end: u64, pub first_ns: u64,
     pub triggered: u64, pub healthy: u64, pub active: bool, pub completed: bool,
 }
 
 pub fn empty_state() -> FairnessState {
-    return FairnessState { generation: 0, last_end: 0, first_ns: 0, triggered: 0,
+    return FairnessState { debt_endpoint: None, generation: 0, last_end: 0, first_ns: 0, triggered: 0,
         healthy: 0, active: false, completed: false }
 }
 
@@ -216,14 +217,34 @@ pub fn evaluate_fairness(k: u16, w: FairnessWindow, policy: FairnessPolicy, mut 
     if k == CPU_HOG {
         if let Reading.Known(poll) = w.poll { f.long_poll_observed = poll.wall_ns >= policy.poll_ns }
     }
-    let reading: Result[TestResult, UnknownReason] = if reset { Err(UnknownReason.CounterReset) }
+    let mut reading: Result[TestResult, UnknownReason] = if reset { Err(UnknownReason.CounterReset) }
         else if stale { Err(UnknownReason.Stale) } else { detect(k,w,policy) }
+    if k == RECLAIM {
+        let endpoint = state.debt_endpoint
+        state.debt_endpoint = None
+        if reading.is_ok() {
+            if let Reading.Known(d) = w.debt {
+                // A locally conserved pair can seed the next comparison
+                // even if this boundary breaks the consecutive streak.
+                state.debt_endpoint = Some(d.current)
+                if let Some(last) = endpoint {
+                    let prev = d.previous
+                    if prev.generated < last.generated || prev.retired < last.retired {
+                        reading = Err(UnknownReason.CounterReset)
+                    } else if prev.generated != last.generated || prev.retired != last.retired ||
+                        prev.outstanding != last.outstanding {
+                        reading = Err(UnknownReason.Incomplete)
+                    }
+                }
+            }
+        }
+    }
     match reading {
         Err(reason) => {
             state.triggered = 0
             state.healthy = 0
             state.completed = false
-            if reset { state.active = false }
+            if reset || k == RECLAIM { state.active = false }
             f.reason = Some(reason)
             if f.missing_mask == 0 { f.missing_mask = 1 }
         },
