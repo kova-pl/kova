@@ -1,0 +1,109 @@
+//! Keep each evidence channel in its native unit, including in comparisons.
+package stage1.pgo.kpgo_inspect
+
+import stage1.pgo.kpgo_codec_v2.{Profile, Site, compatible, function_less, kpgo_decode_v2, le}
+import stage1.pgo.kpgo_match.{Coverage, kpgo_match}
+import stage1.pir.cbpir_pgo.{PgoCatalog}
+import stage1.pir.cbpir_pgo_hash.{Frame}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+import std.fmt.{fmt_i64, fmt_u64}
+
+fn hotter(a: Site, b: Site) -> bool {
+    if a.source != b.source { return a.source < b.source }
+    if a.observations != b.observations { return a.observations > b.observations }
+    return a.function < b.function
+}
+
+pub fn profile_summary(p: Profile, top: i64, quote: fn(String) -> String) -> String {
+    let rows = DomainVec[Site].new()
+    defer rows.drop()
+    for i in 0..p.sites.len() {
+        let s = p.sites.index_get(i)
+        if s.kind == 1 { rows.push(s) }
+    }
+    rows.sort_by(hotter)
+    let f = Frame.start("{\"schema\":\"kova.kpgo-inspect.v2\",\"target\":" + quote(p.target.triple) +
+        ",\"functions\":" + fmt_i64(p.functions.len()) + ",\"sites\":" + fmt_i64(p.sites.len()) +
+        ",\"runs\":" + fmt_i64(p.runs.len()) + ",\"flags\":" + fmt_i64(p.flags) +
+        ",\"dropped\":" + fmt_u64(p.dropped) + ",\"top\":[")
+    defer f.drop()
+    for i in 0..rows.len() {
+        if i >= top { break }
+        let s = rows.index_get(i)
+        if i > 0 { f.raw(",") }
+        f.raw("{\"symbol\":" + quote(p.functions.index_get(s.function).symbol) +
+            ",\"source\":" + fmt_i64(s.source) + ",\"observations\":" + fmt_u64(s.observations) +
+            ",\"entries\":" + (if s.source == 1 { fmt_u64(le(s.payload, 0, 8)) } else { "null" }) + "}")
+    }
+    f.raw("],\"slow\":[")
+    for i in 0..p.slow.len() {
+        let s = p.slow.index_get(i)
+        if i > 0 { f.raw(",") }
+        f.raw("{\"scope\":" + fmt_i64(s.scope) + ",\"source\":" + fmt_i64(s.source) +
+            ",\"function\":" + fmt_i64(s.function) + ",\"ordinal\":" + fmt_i64(s.ordinal) + ",\"values\":[")
+        for j in 0..12 {
+            if j > 0 { f.raw(",") }
+            f.raw(if ((s.known >> j) & 1) == 0 { "null" } else { fmt_u64(le(s.values, j * 8, 8)) })
+        }
+        f.raw("]}")
+    }
+    f.raw("]}")
+    return f.snapshot()
+}
+
+pub fn profile_diff(p: Profile, baseline: String) -> Result[String, String] {
+    let b = kpgo_decode_v2(baseline, Some(p.target))?
+    defer b.destroy()
+    let mut matched = 0
+    let mut changed = 0
+    let mut j = 0
+    for i in 0..p.functions.len() {
+        let a = p.functions.index_get(i)
+        while j < b.functions.len() && function_less(b.functions.index_get(j), a) { j += 1 }
+        if j == b.functions.len() || function_less(a, b.functions.index_get(j)) { continue }
+        matched += 1
+        let old = b.functions.index_get(j)
+        if old.count != a.count { changed += 1; continue }
+        for k in 0..a.count {
+            let x = p.sites.index_get(a.first + k)
+            let y = b.sites.index_get(old.first + k)
+            if x.ordinal != y.ordinal || x.source != y.source || x.kind != y.kind || x.shape != y.shape ||
+                x.observations != y.observations || x.lost != y.lost || x.payload != y.payload {
+                changed += 1
+                break
+            }
+        }
+    }
+    return Ok("{\"schema\":\"kova.kpgo-diff.v2\",\"matched\":" + fmt_i64(matched) +
+        ",\"added\":" + fmt_i64(p.functions.len() - matched) + ",\"removed\":" +
+        fmt_i64(b.functions.len() - matched) + ",\"changed\":" + fmt_i64(changed) + "}")
+}
+
+fn percent(x: Option[f64]) -> String {
+    let Some(v) = x else { return "null" }
+    let n = builtin.lossy_to[i64](v * 100.0 + 0.5)
+    return fmt_i64(n / 100) + "." + fmt_i64(n / 10 % 10) + fmt_i64(n % 10)
+}
+
+fn coverage(c: Coverage) -> String {
+    return "{\"matched_fns\":" + fmt_i64(c.matched) + ",\"eligible_profile_fns\":" + fmt_i64(c.eligible) +
+        ",\"fn_match_pct\":" + percent(c.fn_match()) + ",\"edge_match_pct\":" + percent(c.edge_match()) +
+        ",\"hot_coverage_pct\":" + percent(c.hot_coverage()) + ",\"program_coverage_pct\":" + percent(c.program_coverage()) +
+        ",\"missing_symbol\":" + fmt_i64(c.missing_symbol) + ",\"signature_changed\":" + fmt_i64(c.signature_changed) +
+        ",\"cfg_changed\":" + fmt_i64(c.cfg_changed) + "}"
+}
+
+pub fn profile_match_report(wire: String, cat: PgoCatalog, strict: bool, minimum: i64, runtime: bool) -> Result[String, String] {
+    let p = kpgo_decode_v2(wire, None)?
+    defer p.destroy()
+    let missing = DomainMap[String, bool].new()
+    defer missing.drop()
+    let m = kpgo_match(wire, p.target, cat, missing, strict, minimum)?
+    defer m.destroy()
+    let rt = m.summaries.index_get(2)
+    if runtime && (rt.matched == 0 || rt.matched != rt.current) { return Err("kpgo: runtime coverage unavailable") }
+    return Ok("{\"schema\":\"kova.kpgo-match.v2\",\"overall\":" + coverage(m.summaries.index_get(0)) +
+        ",\"std\":" + coverage(m.summaries.index_get(1)) + ",\"rt\":" + coverage(rt) +
+        ",\"application\":" + coverage(m.summaries.index_get(3)) + "}")
+}

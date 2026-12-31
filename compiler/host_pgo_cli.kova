@@ -1,0 +1,168 @@
+//! Offline profile operations. Never publish an unchecked or partially reduced file.
+package kova_stage1
+
+import driver_cli
+import driver_stdio
+import driver_verify.{replay_remove_tree}
+import kova_s1_driver.{stage1_dispatch_compiler}
+import host_frontend_cache.{hfc_read_bytes, hfc_canonical}
+import runtime_abi.{keel_make_temp_dir}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.artifact.{publish_profile}
+import stage1.pir.cbpir_pgo.{PgoCatalog, PgoDeclaration, cbpir_pgo_catalog}
+import stage1.pgo.kpgo_inspect.{profile_summary, profile_diff, profile_match_report}
+import stage1.pgo.kpgo_recover.{read_raw, reduce_raw}
+import stage1.pgo.kpgo_merge.{WeightedProfile, kpgo_merge}
+import stage1.pgo.kpgo_codec_v2.{kpgo_decode_v2}
+import std.bytes.{Bytes}
+import std.text.{starts_with, byte_slice}
+
+const PGO_HELP: String = "kova pgo inspect PROFILE [--against SOURCE | --diff BASE] [--top N] [--format=json]\n" +
+    "kova pgo diff BASE PROFILE\nkova pgo merge [--input PROFILE [--weight N]]... --out PATH [--allow-duplicate-runs]\n" +
+    "kova pgo recover --input RAW --out PATH (also merge --recover)\n"
+
+pub fn pgo_catalog_file(path: String) -> Result[PgoCatalog, String] {
+    let data = hfc_read_bytes(hfc_canonical(path), 536870912)?
+    defer data.drop()
+    let metadata = DomainMap[i64, PgoDeclaration].new()
+    defer metadata.drop()
+    return cbpir_pgo_catalog(data, metadata)
+}
+
+fn pgo_against(compiler: String, source: String, wire: String) -> Result[String, String] {
+    let dir = unsafe { keel_make_temp_dir("kova-pgo-") }
+    if dir == "" { return Err("kpgo: temporary directory") }
+    defer replay_remove_tree(dir)
+    let args = DomainVec[String].new()
+    defer args.drop()
+    for x in [compiler, "build", source, "--emit-obj", "-o", dir + "/app.o"] { args.push(x) }
+    let plan = driver_parse_cli(args)
+    defer driver_plan_destroy(plan)
+    let path = dir + "/app.cbpir"
+    plan.options.push(DriverOption { name: "--emit-cbpir", value: path })
+    if driver_plan_status(plan) != DRIVER_SUCCESS || stage1_dispatch_compiler(None, plan) != 0 {
+        return Err("kpgo: cannot build comparison catalog")
+    }
+    let cat = pgo_catalog_file(path)?
+    defer cat.destroy()
+    return profile_match_report(wire, cat, false, 70, false)
+}
+
+fn pgo_number(value: String) -> Result[i64, String] {
+    let Some(n) = driver_unsigned(value) else { return Err("kpgo: expected unsigned integer") }
+    if n < 1 || n > 1000000 { return Err("kpgo: expected 1..1000000") }
+    return Ok(builtin.lossy_to[i64](n))
+}
+
+fn pgo_inspect(argv: DomainVec[String], diff: bool) -> Result[String, String] {
+    let first = if diff { 5 } else { 4 }
+    if argv.len() < first { return Err(PGO_HELP) }
+    let mut base = if diff { argv.index_get(3) } else { "" }
+    let mut against = ""
+    let mut top = 20
+    let mut i = first
+    while i < argv.len() {
+        let key = argv.index_get(i)
+        i += 1
+        if key == "--format=json" || key == "--json" { continue }
+        if i == argv.len() { return Err(PGO_HELP) }
+        let value = argv.index_get(i)
+        i += 1
+        if key == "--diff" && base == "" && against == "" { base = value }
+        else if key == "--against" && base == "" && against == "" { against = value }
+        else if key == "--top" { top = pgo_number(value)? }
+        else if key != "--format" || value != "json" { return Err(PGO_HELP) }
+    }
+    let wire = read_raw(argv.index_get(first - 1))?
+    let p = kpgo_decode_v2(wire, None)?
+    defer p.destroy()
+    if base != "" { return profile_diff(p, read_raw(base)?) }
+    if against != "" { return pgo_against(argv.index_get(0), against, wire) }
+    return Ok(profile_summary(p, top, bmeta_quote))
+}
+
+pub fn pgo_publish(output: String, wire: String) -> Result[void, String] {
+    let bytes = Bytes.from_slice(wire.as_bytes())
+    if !publish_profile(output, bytes) { return Err("kpgo: atomic publication failed") }
+    return Ok(void)
+}
+
+fn pgo_merge_files(argv: DomainVec[String], mut recover: bool) -> Result[String, String] {
+    let inputs = DomainVec[WeightedProfile].new()
+    defer inputs.drop()
+    let paths = DomainVec[String].new()
+    defer paths.drop()
+    let mut out = ""
+    let mut duplicates = false
+    let mut i = 3
+    while i < argv.len() {
+        let key = argv.index_get(i)
+        i += 1
+        if key == "--recover" && !recover { recover = true; continue }
+        if key == "--allow-duplicate-runs" { duplicates = true; continue }
+        if i >= argv.len() { return Err(PGO_HELP) }
+        let path = argv.index_get(i)
+        i += 1
+        if path == "" { return Err(PGO_HELP) }
+        if key == "--out" && out == "" { out = path; continue }
+        if key != "--input" { return Err(PGO_HELP) }
+        paths.push(path)
+        let mut weight = 1
+        if i + 1 < argv.len() && argv.index_get(i) == "--weight" {
+            weight = pgo_number(argv.index_get(i + 1))?
+            i += 2
+        }
+        inputs.push(WeightedProfile { wire: read_raw(path)?, weight: weight })
+    }
+    if out == "" || inputs.len() == 0 { return Err(PGO_HELP) }
+    let group = DomainVec[WeightedProfile].new()
+    defer group.drop()
+    for j in 0..inputs.len() {
+        let path = paths.index_get(j)
+        if path == out || hfc_canonical(out) == hfc_canonical(path) { return Err("kpgo: output aliases input") }
+        let mut input = inputs.index_get(j)
+        if recover { input.wire = reduce_raw(input.wire, true)? }
+        // V2 requires unique run digests. Fold repeated identical captures into
+        // one weight. Overlapping partial aggregates cannot be split safely.
+        let mut folded = false
+        if duplicates {
+            for k in 0..group.len() {
+                let mut prev = group.index_get(k)
+                if prev.wire == input.wire {
+                    prev.weight += input.weight
+                    let _ = group.set(k, prev)
+                    folded = true
+                    break
+                }
+            }
+        }
+        if !folded { group.push(input) }
+    }
+    let wire = if group.len() == 1 && group.index_get(0).weight == 1 {
+        group.index_get(0).wire
+    } else { kpgo_merge(group)? }
+    let checked = kpgo_decode_v2(wire, None)?
+    checked.destroy()
+    pgo_publish(out, wire)?
+    return Ok("")
+}
+
+fn pgo_command(argv: DomainVec[String]) -> Result[String, String] {
+    if argv.len() < 3 { return Err(PGO_HELP) }
+    let cmd = argv.index_get(2)
+    if cmd == "--help" || (argv.len() == 4 && argv.index_get(3) == "--help") { return Ok(PGO_HELP) }
+    if cmd == "inspect" || cmd == "diff" { return pgo_inspect(argv, cmd == "diff") }
+    if cmd == "merge" || cmd == "recover" { return pgo_merge_files(argv, cmd == "recover") }
+    return Err(PGO_HELP)
+}
+
+pub fn host_pgo_cli(argv: DomainVec[String]) -> Option[i64] {
+    if argv.len() < 2 || argv.index_get(1) != "pgo" { return None }
+    let report = pgo_command(argv) catch err {
+        let _ = stage1_stderr(err + "\n")
+        return Some(1)
+    }
+    if report != "" && !stage1_stdout(report + "\n") { return Some(1) }
+    return Some(0)
+}
