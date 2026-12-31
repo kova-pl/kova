@@ -1,7 +1,7 @@
 //! Conservative cost proof over typed HIR, independent of effect propagation.
 package stage1.kova_hir_probe_cost
 
-import stage1.kinds.{TOK_EQEQ}
+import stage1.kinds.{TOK_EQEQ, TOK_SHL, TOK_SHR, TOK_SHL_EQ, TOK_SHR_EQ}
 import stage1.runtime_abi
 import stage1.kova_hir_model
 import stage1.kova_hir_pool
@@ -39,6 +39,18 @@ pub fn eff_const_nonneg_i64(hir: TypedHir, expr_id: u32) -> Option[i64] {
     }
     if !saw_digit { return None }
     return Some(val)
+}
+
+// The bridge traps on an unsigned comparison against the LHS width.
+// A nonnegative literal below that width also survives count coercion.
+pub fn probe_unproven_shift(h: TypedHir, op: i64, lhs: u32, rhs: u32) -> bool {
+    if op != TOK_SHL && op != TOK_SHR && op != TOK_SHL_EQ && op != TOK_SHR_EQ { return false }
+    if hir_i64(lhs) >= h.exprs.len() { return true }
+    let tid = h.exprs.index_get(hir_i64(lhs)).type_id
+    if hir_i64(tid) >= h.pool.types.len() { return true }
+    let width = hir_int_bit_width(h.pool.type_row(tid).kind,h.module.target_ptr_size)
+    let Some(count) = eff_const_nonneg_i64(h,rhs) else { return true }
+    return count >= width
 }
 
 pub struct ProbeBound {
@@ -102,6 +114,7 @@ fn probe_expr(h: TypedHir, id: u32, depth: i64, fuel: i64) -> ProbeBound {
     if k == HIR_EXPR_LOCAL || k == HIR_EXPR_INT || k == HIR_EXPR_BOOL ||
        k == HIR_EXPR_FLOAT || k == HIR_EXPR_CHAR || k == HIR_EXPR_VOID { return one }
     if k == HIR_EXPR_BINARY {
+        if probe_unproven_shift(h,hir_i64(e.data0),e.data1,e.data2) { return unknown_cost() }
         return seq(one,seq(probe_expr(h,e.data1,depth,n),probe_expr(h,e.data2,depth,n)))
     }
     if k == HIR_EXPR_UNARY { return seq(one,probe_expr(h,e.data1,depth,n)) }
@@ -150,6 +163,7 @@ fn probe_block(h: TypedHir, id: u32, depth: i64, fuel: i64) -> ProbeBound {
         } else if s.kind == HIR_STMT_LET && s.data3 == HIR_NONE {
             c = seq(c,seq(ProbeBound { units: 3 },probe_expr(h,s.data1,depth,n)))
         } else if s.kind == HIR_STMT_ASSIGN {
+            if probe_unproven_shift(h,hir_i64(s.data0),s.data1,s.data2) { return unknown_cost() }
             c = seq(c,seq(ProbeBound { units: 1 },seq(probe_expr(h,s.data1,depth,n),probe_expr(h,s.data2,depth,n))))
         } else if s.kind != HIR_STMT_EMPTY { return unknown_cost() }
         if !probe_cost_valid(c) { return unknown_cost() }

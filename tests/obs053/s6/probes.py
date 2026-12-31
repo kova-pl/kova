@@ -20,11 +20,30 @@ pub fn select_price(q: Quote, buy: bool) -> i64 {
 @obs_probe
 pub fn bounded() -> bool { for i in 0..16 {} ; return true }
 @obs_probe
+pub fn shifts(x: u32) -> u32 {
+    let mut y = x << 31
+    y >>= 1
+    y <<= 0
+    return y >> 31
+}
+@obs_probe
 pub fn zero() -> i64 { return 0 * 17 }
 fn main() -> i32 { return 0 }
 """
 BAD = """
 package main
+@obs_probe
+fn left(x: u32, n: u32) -> u32 { return x << n }
+@obs_probe
+fn right(x: i64, n: i64) -> i64 { return x >> n }
+@obs_probe
+fn wide(x: u8) -> u8 { return x << 8 }
+@obs_probe
+fn negative(x: i64) -> i64 { return x >> -1 }
+@obs_probe
+fn update_left(x: u32, n: u32) -> u32 { let mut y = x; y <<= n; return y }
+@obs_probe
+fn update_right(x: u32, n: u32) -> u32 { let mut y = x; y >>= n; return y }
 @obs_probe
 fn recursive() -> bool { return recursive() }
 fn mutual_b() -> bool { return mutual_a() }
@@ -62,5 +81,8 @@ with tempfile.TemporaryDirectory(dir=os.getenv("KOVA_GATE_BUILD_DIR", "/tmp/bld-
     assert result.returncode != 0, result.stdout
     for name in ("recursive", "mutual_a", "over", "dynamic", "transitive"):
         assert any("obs_probe_unbounded_cost" in line and name in line
+                   for line in result.stdout.splitlines()), result.stdout
+    for name in ("left", "right", "wide", "negative", "update_left", "update_right"):
+        assert any("@no_panic" in line and f"`{name}`" in line
                    for line in result.stdout.splitlines()), result.stdout
     assert "E0295" in result.stdout and "nested" in result.stdout, result.stdout
