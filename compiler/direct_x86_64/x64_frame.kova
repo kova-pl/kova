@@ -1,0 +1,514 @@
+//! Authoritative Dual-ABI x86_64 Frame Planner (`SysVAmd64` & `Win64`).
+//!
+//! Computes exact stack-home offsets relative to `RBP`, ABI-specific callee-saved
+//! GPR/XMM masks, Win64 32B shadow space and `>= 4096B` `__chkstk` probe decisions,
+//! and emits exact instruction-completion PC-indexed `ObjFrameEvent` streams (for
+//! ELF `.eh_frame` DWARF CFI and Win64 PE/COFF `.xdata` SEH) alongside Win64
+//! `ObjUnwindOp` entries.
+
+package stage1.direct_x86_64.x64_frame
+
+import stage1.direct_common.direct_frame.{
+    DWARF_X64_R12, DWARF_X64_R13, DWARF_X64_R14, DWARF_X64_R15, DWARF_X64_RBP,
+    DWARF_X64_RBX, DWARF_X64_RIP, DWARF_X64_RSP, ObjFrameEvent, ObjFrameEventKind,
+    X64_ENTRY_CFA_RSP_OFFSET, X64_RIP_CFA_OFFSET,
+}
+import stage1.direct_common.direct_obj.{
+    ObjUnit, ObjUnwindInfo, ObjUnwindOp, UNWIND_OP_ALLOC_LARGE, UNWIND_OP_ALLOC_SMALL,
+    UNWIND_OP_PUSH_NONVOL, UNWIND_OP_SAVE_XMM128, UNWIND_OP_SET_FPREG,
+}
+import stage1.direct_common.direct_types.{DirectAbi, DirectError, align_up, i64_to_u32}
+import stage1.direct_x86_64.x64_isa.{
+    X64CodeBuf, X64Reg, reg_r12, reg_r13, reg_r14, reg_r15, reg_rbp, reg_rbx, reg_rdi,
+    reg_rsi, reg_rsp, x64_xmm,
+}
+import stage1.storage.vec.{DomainVec}
+
+// System V AMD64 DWARF register numbers for RSI/RDI (complementing shared constants).
+pub const DWARF_X64_RSI: i32 = 4
+pub const DWARF_X64_RDI: i32 = 5
+
+// Callee-saved GPR bitmasks (bit i matches `X64Reg.raw`).
+// SysV AMD64: RBX(3), RBP(5), R12(12), R13(13), R14(14), R15(15).
+pub const X64_FRAME_SYSV_GPR_MASK: u16 = 0xF028
+// Win64: RBX(3), RBP(5), RSI(6), RDI(7), R12(12), R13(13), R14(14), R15(15).
+pub const X64_FRAME_WIN64_GPR_MASK: u16 = 0xF0E8
+// Win64 non-volatile XMM6..XMM15 (bits 6..15).
+pub const X64_FRAME_WIN64_XMM_MASK: u16 = 0xFFC0
+
+pub const X64_FRAME_WIN64_SHADOW_BYTES: i64 = 32
+pub const X64_FRAME_WIN64_CHKSTK_THRESHOLD: i64 = 4096
+
+// Indices inside `X64FramePlan.state` (DomainVec[i64] guarantees shared mutation semantics).
+const FS_LOCALS_BYTES: i64 = 0
+const FS_SAVED_GPR_MASK: i64 = 1
+const FS_SAVED_XMM_MASK: i64 = 2
+const FS_SCRATCH_OFF: i64 = 3
+const FS_BEGIN_OFF: i64 = 4
+const FS_PROLOG_SIZE: i64 = 5
+const FS_PUSHED_GPRS: i64 = 6
+const FS_XMM_SAVE_BYTES: i64 = 7
+const FS_BODY_ALLOC_BYTES: i64 = 8
+const FS_TOTAL_FRAME_BYTES: i64 = 9
+const FS_INCOMING_STACK_BASE: i64 = 10
+const FS_USES_CHKSTK: i64 = 11
+const FS_ENTRY_CFA_OFF: i64 = 12
+const FS_LEN: i64 = 13
+
+pub fn x64_frame_shadow_bytes(abi: DirectAbi) -> i64 {
+    return match abi {
+        DirectAbi.Win64 => X64_FRAME_WIN64_SHADOW_BYTES,
+        _ => 0,
+    }
+}
+
+pub fn x64_frame_allowed_gpr_mask(abi: DirectAbi) -> u16 {
+    return match abi {
+        DirectAbi.Win64 => X64_FRAME_WIN64_GPR_MASK,
+        _ => X64_FRAME_SYSV_GPR_MASK,
+    }
+}
+
+pub fn x64_frame_allowed_xmm_mask(abi: DirectAbi) -> u16 {
+    return match abi {
+        DirectAbi.Win64 => X64_FRAME_WIN64_XMM_MASK,
+        _ => 0,
+    }
+}
+
+pub fn x64_frame_needs_chkstk(abi: DirectAbi, alloc_bytes: i64) -> bool {
+    return match abi {
+        DirectAbi.Win64 => alloc_bytes >= X64_FRAME_WIN64_CHKSTK_THRESHOLD,
+        _ => false,
+    }
+}
+
+pub fn x64_dwarf_reg_for_gpr(reg: X64Reg) -> i32 {
+    let c = reg.code()
+    if c == 3 { return DWARF_X64_RBX }
+    if c == 4 { return DWARF_X64_RSP }
+    if c == 5 { return DWARF_X64_RBP }
+    if c == 6 { return DWARF_X64_RSI }
+    if c == 7 { return DWARF_X64_RDI }
+    if c == 12 { return DWARF_X64_R12 }
+    if c == 13 { return DWARF_X64_R13 }
+    if c == 14 { return DWARF_X64_R14 }
+    if c == 15 { return DWARF_X64_R15 }
+    return builtin.to[i32](c)
+}
+
+fn mask_has_bit(mask: u16, bit: i64) -> bool {
+    let m = builtin.to[u64](mask)
+    let sh = builtin.bitcast[u64](bit)
+    let one: u64 = 1
+    return (m & (one << sh)) != 0
+}
+
+fn mask_with_bit(mask: u16, bit: i64) -> u16 {
+    let one: u64 = 1
+    let updated = builtin.to[u64](mask) | (one << builtin.bitcast[u64](bit))
+    return builtin.truncate[u16](updated)
+}
+
+// Authoritative dual-ABI frame state and unwind/CFI plan.
+//
+// Frame layout with `RBP` anchored immediately after non-volatile pushes + XMM save area:
+//   [RBP + incoming_stack_base ..]           caller stack args (or Win64 shadow slot 0)
+//   [RBP + xmm_save_bytes + 8*pushed]        return address (8B)
+//   [RBP + xmm_save_bytes .. +8*pushed - 1]  pushed GPRs (RBP .. R15)
+//   [RBP + 0 .. xmm_save_bytes - 1]          saved XMM6..XMM15 area (Win64 only)
+//   [RBP - 1 .. -locals_bytes]               locals & stack homes (negative RBP disp)
+//   [RSP + 0 .. shadow_bytes - 1]            outgoing call shadow space (32B Win64, 0B SysV)
+pub struct X64FramePlan {
+    pub abi: DirectAbi,
+    pub func_sym_id: u32,
+    pub shadow_bytes: i64,
+    pub state: DomainVec[i64],
+    pub unwind_ops: DomainVec[ObjUnwindOp],
+    pub frame_events: DomainVec[ObjFrameEvent],
+}
+
+impl X64FramePlan {
+    pub fn create(abi: DirectAbi, func_sym_id: u32) -> Result[X64FramePlan, DirectError] {
+        let mut state = DomainVec[i64].try_with_capacity(FS_LEN) catch {
+            return Err(DirectError.Encode("oom x64_frame state"))
+        }
+        let ops = DomainVec[ObjUnwindOp].try_with_capacity(16) catch {
+            state.drop()
+            return Err(DirectError.Encode("oom x64_frame unwind_ops"))
+        }
+        let evs = DomainVec[ObjFrameEvent].try_with_capacity(32) catch {
+            ops.drop(); state.drop()
+            return Err(DirectError.Encode("oom x64_frame frame_events"))
+        }
+        for _ in 0..FS_LEN { state.push(0) }
+        // RBP (bit 5) is always anchored as the frame pointer.
+        state.index_set(FS_SAVED_GPR_MASK, 0x0020)
+        state.index_set(FS_ENTRY_CFA_OFF, builtin.to[i64](X64_ENTRY_CFA_RSP_OFFSET))
+        let plan = X64FramePlan {
+            abi: abi,
+            func_sym_id: func_sym_id,
+            shadow_bytes: x64_frame_shadow_bytes(abi),
+            state: state,
+            unwind_ops: ops,
+            frame_events: evs,
+        }
+        // Reserve a dedicated 16-byte scratch slot for parallel-copy PHI cycle breaking.
+        let scratch = plan.alloc_slot(16, 16)
+        plan.set_state(FS_SCRATCH_OFF, scratch)
+        return Ok(plan)
+    }
+
+    pub fn set_state(self, idx: i64, val: i64) {
+        let mut s = self.state
+        s.index_set(idx, val)
+    }
+
+    pub fn destroy(self) {
+        self.state.drop()
+        self.unwind_ops.drop()
+        self.frame_events.drop()
+    }
+
+    pub fn locals_bytes(self) -> i64 { return self.state.index_get(FS_LOCALS_BYTES) }
+    pub fn saved_gpr_mask(self) -> u16 { return builtin.truncate[u16](builtin.bitcast[u64](self.state.index_get(FS_SAVED_GPR_MASK))) }
+    pub fn saved_xmm_mask(self) -> u16 { return builtin.truncate[u16](builtin.bitcast[u64](self.state.index_get(FS_SAVED_XMM_MASK))) }
+    pub fn scratch_slot_off(self) -> i64 { return self.state.index_get(FS_SCRATCH_OFF) }
+    pub fn func_begin_offset(self) -> i64 { return self.state.index_get(FS_BEGIN_OFF) }
+    pub fn set_func_begin_offset(self, off: i64) { self.set_state(FS_BEGIN_OFF, off) }
+    pub fn prolog_size(self) -> u8 { return builtin.truncate[u8](builtin.bitcast[u64](self.state.index_get(FS_PROLOG_SIZE))) }
+    pub fn pushed_gpr_count(self) -> i64 { return self.state.index_get(FS_PUSHED_GPRS) }
+    pub fn xmm_save_bytes(self) -> i64 { return self.state.index_get(FS_XMM_SAVE_BYTES) }
+    pub fn body_alloc_bytes(self) -> i64 { return self.state.index_get(FS_BODY_ALLOC_BYTES) }
+    pub fn total_frame_bytes(self) -> i64 { return self.state.index_get(FS_TOTAL_FRAME_BYTES) }
+    pub fn incoming_stack_base(self) -> i64 { return self.state.index_get(FS_INCOMING_STACK_BASE) }
+    pub fn uses_chkstk(self) -> bool { return self.state.index_get(FS_USES_CHKSTK) != 0 }
+    pub fn entry_cfa_offset(self) -> i32 { return builtin.truncate[i32](self.state.index_get(FS_ENTRY_CFA_OFF)) }
+
+    // Reserve a stack home slot in the local area and return its negative `RBP`-relative offset.
+    pub fn alloc_slot(self, size: i64, align: i64) -> i64 {
+        let eff_size = if size <= 0 { 8 } else { size }
+        let mut eff_align = if align <= 0 { 1 } else { align }
+        if eff_align > 16 { eff_align = 16 }
+        let cur = self.state.index_get(FS_LOCALS_BYTES)
+        let end = align_up(cur + eff_size, eff_align)
+        self.set_state(FS_LOCALS_BYTES, end)
+        return -end
+    }
+
+    // Request saving a callee-saved GPR if it belongs to this ABI's non-volatile set.
+    pub fn mark_gpr_used(self, reg: X64Reg) {
+        let bit = builtin.to[i64](reg.code())
+        let allowed = x64_frame_allowed_gpr_mask(self.abi)
+        if mask_has_bit(allowed, bit) {
+            let next = mask_with_bit(self.saved_gpr_mask(), bit)
+            self.set_state(FS_SAVED_GPR_MASK, builtin.to[i64](next))
+        }
+    }
+
+    // Request saving a callee-saved XMM register (`XMM6..XMM15` on Win64; no-op on SysV).
+    pub fn mark_xmm_used(self, xmm_idx: i64) {
+        if xmm_idx < 6 || xmm_idx > 15 { return }
+        let allowed = x64_frame_allowed_xmm_mask(self.abi)
+        if mask_has_bit(allowed, xmm_idx) {
+            let next = mask_with_bit(self.saved_xmm_mask(), xmm_idx)
+            self.set_state(FS_SAVED_XMM_MASK, builtin.to[i64](next))
+        }
+    }
+
+    // Record an explicit `SaveNonVol` event (e.g., for spilled non-volatile GPRs saved in body).
+    pub fn record_save_nonvol(self, code_off: i64, reg: X64Reg, offset: i64) {
+        self.frame_events.push(ObjFrameEvent {
+            code_off: builtin.truncate[i32](code_off),
+            kind: ObjFrameEventKind.SaveNonVol(x64_dwarf_reg_for_gpr(reg), builtin.truncate[i32](offset)),
+        })
+    }
+
+    // Record an explicit `RestoreReg` event for a DWARF register at `code_off`.
+    pub fn record_restore_reg(self, code_off: i64, reg: X64Reg) {
+        self.frame_events.push(ObjFrameEvent {
+            code_off: builtin.truncate[i32](code_off),
+            kind: ObjFrameEventKind.RestoreReg(x64_dwarf_reg_for_gpr(reg)),
+        })
+    }
+}
+
+fn push_gpr_with_events(plan: X64FramePlan, code: X64CodeBuf, start: i64,
+                        reg: X64Reg, mut cfa_off: i32) -> i32 {
+    let is_win = plan.abi == DirectAbi.Win64
+    let dreg = x64_dwarf_reg_for_gpr(reg)
+    code.push(reg)
+    let off = code.pos() - start
+    let off_i32 = builtin.truncate[i32](off)
+    let off_u8 = builtin.truncate[u8](builtin.bitcast[u64](off))
+    cfa_off += 8
+    if is_win {
+        plan.unwind_ops.push(ObjUnwindOp {
+            code_offset: off_u8,
+            op: UNWIND_OP_PUSH_NONVOL,
+            reg_or_info: reg.code(),
+            imm: 0,
+        })
+        plan.frame_events.push(ObjFrameEvent {
+            code_off: off_i32,
+            kind: ObjFrameEventKind.PushNonVol(dreg),
+        })
+    } else {
+        plan.frame_events.push(ObjFrameEvent {
+            code_off: off_i32,
+            kind: ObjFrameEventKind.DefCfaOffset(cfa_off),
+        })
+        plan.frame_events.push(ObjFrameEvent {
+            code_off: off_i32,
+            kind: ObjFrameEventKind.SaveReg(dreg, -cfa_off),
+        })
+    }
+    return cfa_off
+}
+
+// Compute final frame geometry and emit the dual-ABI prologue into `code`.
+// Must be called once all local slots and callee-saved register masks are finalized.
+pub fn x64_frame_emit_prologue(plan: X64FramePlan, code: X64CodeBuf,
+                               chkstk_sym: u32) -> Result[void, DirectError] {
+    let is_win = plan.abi == DirectAbi.Win64
+    let start = code.pos()
+    plan.set_state(FS_BEGIN_OFF, code.base_offset + start)
+    plan.unwind_ops.clear()
+    plan.frame_events.clear()
+
+    let allowed_gpr = x64_frame_allowed_gpr_mask(plan.abi)
+    let eff_gpr_mask: u16 = (plan.saved_gpr_mask() & allowed_gpr) | 0x0020
+    let allowed_xmm = x64_frame_allowed_xmm_mask(plan.abi)
+    let eff_xmm_mask: u16 = plan.saved_xmm_mask() & allowed_xmm
+    plan.set_state(FS_SAVED_GPR_MASK, builtin.to[i64](eff_gpr_mask))
+    plan.set_state(FS_SAVED_XMM_MASK, builtin.to[i64](eff_xmm_mask))
+
+    let mut cfa_off: i32 = X64_ENTRY_CFA_RSP_OFFSET
+    if !is_win {
+        plan.frame_events.push(ObjFrameEvent {
+            code_off: 0,
+            kind: ObjFrameEventKind.DefCfa(DWARF_X64_RSP, X64_ENTRY_CFA_RSP_OFFSET),
+        })
+        plan.frame_events.push(ObjFrameEvent {
+            code_off: 0,
+            kind: ObjFrameEventKind.SaveReg(DWARF_X64_RIP, X64_RIP_CFA_OFFSET),
+        })
+    }
+
+    // Canonical push order (RBP is ALWAYS pushed last so `mov rbp, rsp` anchors the frame).
+    let mut pushed_cnt: i64 = 0
+    if mask_has_bit(eff_gpr_mask, 15) { cfa_off = push_gpr_with_events(plan, code, start, reg_r15(), cfa_off); pushed_cnt += 1 }
+    if mask_has_bit(eff_gpr_mask, 14) { cfa_off = push_gpr_with_events(plan, code, start, reg_r14(), cfa_off); pushed_cnt += 1 }
+    if mask_has_bit(eff_gpr_mask, 13) { cfa_off = push_gpr_with_events(plan, code, start, reg_r13(), cfa_off); pushed_cnt += 1 }
+    if mask_has_bit(eff_gpr_mask, 12) { cfa_off = push_gpr_with_events(plan, code, start, reg_r12(), cfa_off); pushed_cnt += 1 }
+    if mask_has_bit(eff_gpr_mask, 7) { cfa_off = push_gpr_with_events(plan, code, start, reg_rdi(), cfa_off); pushed_cnt += 1 }
+    if mask_has_bit(eff_gpr_mask, 6) { cfa_off = push_gpr_with_events(plan, code, start, reg_rsi(), cfa_off); pushed_cnt += 1 }
+    if mask_has_bit(eff_gpr_mask, 3) { cfa_off = push_gpr_with_events(plan, code, start, reg_rbx(), cfa_off); pushed_cnt += 1 }
+    cfa_off = push_gpr_with_events(plan, code, start, reg_rbp(), cfa_off)
+    pushed_cnt += 1
+    plan.set_state(FS_PUSHED_GPRS, pushed_cnt)
+    plan.set_state(FS_ENTRY_CFA_OFF, builtin.to[i64](cfa_off))
+
+    // Count saved XMM6..XMM15 registers (Win64 only).
+    let mut xmm_cnt: i64 = 0
+    for xi in 6..16 {
+        if mask_has_bit(eff_xmm_mask, xi) { xmm_cnt += 1 }
+    }
+
+    // At function entry RSP % 16 == 8. After `pushed_cnt` pushes, RSP % 16 == 0 iff `pushed_cnt` is odd.
+    let need_align8 = (pushed_cnt & 1) == 0
+    let mut xmm_save_bytes: i64 = 0
+    if xmm_cnt > 0 {
+        xmm_save_bytes = xmm_cnt * 16 + (if need_align8 { 8 } else { 0 })
+        code.sub_rsp(xmm_save_bytes)
+        let sub_off = code.pos() - start
+        let sub_u8 = builtin.truncate[u8](builtin.bitcast[u64](sub_off))
+        let sub_i32 = builtin.truncate[i32](sub_off)
+        if is_win {
+            if xmm_save_bytes <= 128 {
+                plan.unwind_ops.push(ObjUnwindOp {
+                    code_offset: sub_u8,
+                    op: UNWIND_OP_ALLOC_SMALL,
+                    reg_or_info: builtin.truncate[u8](builtin.bitcast[u64]((xmm_save_bytes - 8) / 8)),
+                    imm: i64_to_u32(xmm_save_bytes),
+                })
+            } else {
+                plan.unwind_ops.push(ObjUnwindOp {
+                    code_offset: sub_u8,
+                    op: UNWIND_OP_ALLOC_LARGE,
+                    reg_or_info: 0,
+                    imm: i64_to_u32(xmm_save_bytes),
+                })
+            }
+            plan.frame_events.push(ObjFrameEvent {
+                code_off: sub_i32,
+                kind: ObjFrameEventKind.AllocStack(builtin.truncate[i32](xmm_save_bytes)),
+            })
+        } else {
+            cfa_off += builtin.truncate[i32](xmm_save_bytes)
+            plan.frame_events.push(ObjFrameEvent {
+                code_off: sub_i32,
+                kind: ObjFrameEventKind.DefCfaOffset(cfa_off),
+            })
+        }
+        let mut slot_off: i64 = 0
+        for xi in 6..16 {
+            if mask_has_bit(eff_xmm_mask, xi) {
+                let xr = x64_xmm(builtin.truncate[u8](builtin.bitcast[u64](xi)))
+                code.movaps_store(xr, reg_rsp(), slot_off)
+                let save_off = code.pos() - start
+                let save_u8 = builtin.truncate[u8](builtin.bitcast[u64](save_off))
+                let save_i32 = builtin.truncate[i32](save_off)
+                plan.unwind_ops.push(ObjUnwindOp {
+                    code_offset: save_u8,
+                    op: UNWIND_OP_SAVE_XMM128,
+                    reg_or_info: xr.code(),
+                    imm: i64_to_u32(slot_off),
+                })
+                plan.frame_events.push(ObjFrameEvent {
+                    code_off: save_i32,
+                    kind: ObjFrameEventKind.SaveXmm128(builtin.truncate[i32](xi), builtin.truncate[i32](slot_off)),
+                })
+                slot_off += 16
+            }
+        }
+    }
+    plan.set_state(FS_XMM_SAVE_BYTES, xmm_save_bytes)
+
+    // Anchor frame pointer `RBP = RSP`.
+    code.mov_rr64(reg_rbp(), reg_rsp())
+    let prolog_end = code.pos() - start
+    if prolog_end > 255 {
+        return Err(DirectError.Encode("x64 frame prologue exceeds 255-byte Win64 limit"))
+    }
+    let prolog_i32 = builtin.truncate[i32](prolog_end)
+    plan.set_state(FS_PROLOG_SIZE, prolog_end)
+    if is_win {
+        plan.unwind_ops.push(ObjUnwindOp {
+            code_offset: builtin.truncate[u8](builtin.bitcast[u64](prolog_end)),
+            op: UNWIND_OP_SET_FPREG,
+            reg_or_info: reg_rbp().code(),
+            imm: 0,
+        })
+        plan.frame_events.push(ObjFrameEvent {
+            code_off: prolog_i32,
+            kind: ObjFrameEventKind.SetFpReg(DWARF_X64_RBP, 0),
+        })
+    } else {
+        plan.frame_events.push(ObjFrameEvent {
+            code_off: prolog_i32,
+            kind: ObjFrameEventKind.DefCfaRegister(DWARF_X64_RBP),
+        })
+    }
+
+    // Allocate locals + ABI shadow space (+8 alignment pad if no XMM area absorbed it).
+    let shadow = x64_frame_shadow_bytes(plan.abi)
+    let raw_locals = plan.locals_bytes()
+    let aligned_locals = align_up(if raw_locals < 0 { 0 } else { raw_locals }, 16)
+    let extra_align = if xmm_cnt == 0 && need_align8 { 8 } else { 0 }
+    let body_alloc = aligned_locals + shadow + extra_align
+    let uses_chkstk = x64_frame_needs_chkstk(plan.abi, body_alloc)
+    plan.set_state(FS_LOCALS_BYTES, aligned_locals)
+    plan.set_state(FS_BODY_ALLOC_BYTES, body_alloc)
+    plan.set_state(FS_TOTAL_FRAME_BYTES, xmm_save_bytes + body_alloc)
+    plan.set_state(FS_USES_CHKSTK, if uses_chkstk { 1 } else { 0 })
+    plan.set_state(FS_INCOMING_STACK_BASE, xmm_save_bytes + pushed_cnt * 8 + 8 + shadow)
+
+    if body_alloc > 0 {
+        if uses_chkstk {
+            code.emit_win64_chkstk_probe(body_alloc, chkstk_sym)
+        } else {
+            code.sub_rsp(body_alloc)
+        }
+    }
+    return Ok(void)
+}
+
+fn pop_gpr_with_cfi(plan: X64FramePlan, code: X64CodeBuf, reg: X64Reg,
+                    epilogue_base_off: i64, emit_cfi: bool, mut cfa_off: i32) -> i32 {
+    code.pop(reg)
+    if emit_cfi {
+        cfa_off -= 8
+        let off = builtin.truncate[i32](epilogue_base_off + code.pos())
+        plan.frame_events.push(ObjFrameEvent { code_off: off, kind: ObjFrameEventKind.DefCfaOffset(cfa_off) })
+        plan.frame_events.push(ObjFrameEvent { code_off: off, kind: ObjFrameEventKind.RestoreReg(x64_dwarf_reg_for_gpr(reg)) })
+    }
+    return cfa_off
+}
+
+// Emit the dual-ABI epilogue into `code`.
+// When `epilogue_base_off >= 0` on `SysVAmd64`, records exact CFI restore events.
+pub fn x64_frame_emit_epilogue(plan: X64FramePlan, code: X64CodeBuf, epilogue_base_off: i64) {
+    let is_win = plan.abi == DirectAbi.Win64
+    let emit_cfi = !is_win && epilogue_base_off >= 0
+    let xmm_save = plan.xmm_save_bytes()
+    let gpr_mask = plan.saved_gpr_mask()
+    let xmm_mask = plan.saved_xmm_mask()
+    if emit_cfi {
+        plan.frame_events.push(ObjFrameEvent {
+            code_off: builtin.truncate[i32](epilogue_base_off + code.pos()),
+            kind: ObjFrameEventKind.RememberState,
+        })
+    }
+    if xmm_save > 0 {
+        let mut slot_off: i64 = 0
+        for xi in 6..16 {
+            if mask_has_bit(xmm_mask, xi) {
+                let xr = x64_xmm(builtin.truncate[u8](builtin.bitcast[u64](xi)))
+                code.movaps_load(xr, reg_rbp(), slot_off)
+                slot_off += 16
+            }
+        }
+    }
+    code.lea_mem(reg_rsp(), reg_rbp(), xmm_save)
+    let mut cfa_off = plan.entry_cfa_offset()
+    if emit_cfi {
+        plan.frame_events.push(ObjFrameEvent {
+            code_off: builtin.truncate[i32](epilogue_base_off + code.pos()),
+            kind: ObjFrameEventKind.DefCfa(DWARF_X64_RSP, cfa_off),
+        })
+    }
+    // Pop GPRs in exact reverse push order.
+    cfa_off = pop_gpr_with_cfi(plan, code, reg_rbp(), epilogue_base_off, emit_cfi, cfa_off)
+    if mask_has_bit(gpr_mask, 3) { cfa_off = pop_gpr_with_cfi(plan, code, reg_rbx(), epilogue_base_off, emit_cfi, cfa_off) }
+    if mask_has_bit(gpr_mask, 6) { cfa_off = pop_gpr_with_cfi(plan, code, reg_rsi(), epilogue_base_off, emit_cfi, cfa_off) }
+    if mask_has_bit(gpr_mask, 7) { cfa_off = pop_gpr_with_cfi(plan, code, reg_rdi(), epilogue_base_off, emit_cfi, cfa_off) }
+    if mask_has_bit(gpr_mask, 12) { cfa_off = pop_gpr_with_cfi(plan, code, reg_r12(), epilogue_base_off, emit_cfi, cfa_off) }
+    if mask_has_bit(gpr_mask, 13) { cfa_off = pop_gpr_with_cfi(plan, code, reg_r13(), epilogue_base_off, emit_cfi, cfa_off) }
+    if mask_has_bit(gpr_mask, 14) { cfa_off = pop_gpr_with_cfi(plan, code, reg_r14(), epilogue_base_off, emit_cfi, cfa_off) }
+    if mask_has_bit(gpr_mask, 15) { let _ = pop_gpr_with_cfi(plan, code, reg_r15(), epilogue_base_off, emit_cfi, cfa_off) }
+    code.ret()
+    if emit_cfi {
+        plan.frame_events.push(ObjFrameEvent {
+            code_off: builtin.truncate[i32](epilogue_base_off + code.pos()),
+            kind: ObjFrameEventKind.RestoreState,
+        })
+    }
+}
+
+pub fn x64_frame_finalize_unwind(plan: X64FramePlan, func_end_offset: i64) -> ObjUnwindInfo {
+    return ObjUnwindInfo {
+        func_sym_id: plan.func_sym_id,
+        begin_offset: plan.func_begin_offset(),
+        end_offset: func_end_offset,
+        prolog_size: plan.prolog_size(),
+        frame_bytes: plan.total_frame_bytes(),
+        saved_gpr_mask: plan.saved_gpr_mask(),
+        saved_xmm_mask: plan.saved_xmm_mask(),
+        uses_frame_ptr: true,
+        frame_reg: reg_rbp().code(),
+        frame_offset: 0,
+        uses_chkstk: plan.uses_chkstk(),
+        ops_start: 0,
+        ops_len: 0,
+        frame_events_start: 0,
+        frame_events_len: 0,
+    }
+}
+
+// Register finalized frame metadata, Win64 unwind ops, and PC-indexed frame events
+// on `unit` via the shared `ObjUnit.add_unwind_with_events` contract.
+pub fn x64_frame_record_on_unit(unit: ObjUnit, plan: X64FramePlan, func_end_offset: i64) {
+    let info = x64_frame_finalize_unwind(plan, func_end_offset)
+    unit.add_unwind_with_events(info, plan.unwind_ops, plan.frame_events)
+}

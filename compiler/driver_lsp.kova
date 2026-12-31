@@ -6,6 +6,8 @@ import driver_lsp_query
 import driver_lsp_query_nav
 import driver_lsp_semantic
 import driver_stdio
+import kova_query_scan.{scan_normalize_path}
+import runtime_abi.{keel_rt_host_os}
 
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
@@ -265,11 +267,24 @@ fn lsp_drive_absolute(path: String) -> bool {
         byte_at(path, 1) == 58 && (byte_at(path, 2) == 47 || byte_at(path, 2) == 92)
 }
 
+fn lsp_unc_absolute(path: String) -> bool {
+    return byte_len(path) >= 3 && (starts_with(path, "//") || starts_with(path, "\\\\")) &&
+        byte_at(path, 2) != 47 && byte_at(path, 2) != 92
+}
+
 fn lsp_normalized(input: String) -> String {
-    // Only drive paths treat backslashes as separators; POSIX names may contain them.
-    let path = if lsp_drive_absolute(input) { replace_all(input, "\\", "/") } else { input }
+    // Only drive or UNC paths treat backslashes as separators; POSIX names may contain them.
+    let is_win = unsafe { keel_rt_host_os() } == "windows"
+    let is_unc_in = lsp_unc_absolute(input)
+    // On POSIX, calling realpath on //server/share/... collapses leading // into /.
+    // Preserve UNC authority independently of host filesystem canonicalization.
+    if is_unc_in && !is_win {
+        return scan_normalize_path(input)
+    }
+    let path = if is_win || lsp_drive_absolute(input) || is_unc_in { replace_all(input, "\\", "/") } else { input }
+    let is_unc = lsp_unc_absolute(path)
     if !starts_with(path, "/") && !lsp_drive_absolute(path) { return "" }
-    let root = if lsp_drive_absolute(path) { 3 } else { 1 }
+    let root = if lsp_drive_absolute(path) { 3 } else if is_unc { 2 } else { 1 }
     let mut end = byte_len(path); let mut prefix = ""
     while end >= root {
         prefix = lsp_realpath(byte_slice(path, 0, end))
@@ -281,27 +296,28 @@ fn lsp_normalized(input: String) -> String {
     if prefix == "" { prefix = byte_slice(path, 0, root); end = root }
     let resolved = prefix + byte_slice(path, end, byte_len(path))
     // Windows _fullpath returns native separators even for slash-separated input.
-    let joined = if lsp_drive_absolute(resolved) { replace_all(resolved, "\\", "/") } else { resolved }
-    let drive = lsp_drive_absolute(joined)
-    let parts = DomainVec[String].new(); defer parts.drop()
-    let mut begin = if drive { 3 } else { 0 }
-    for i in begin..byte_len(joined) + 1 {
-        if i == byte_len(joined) || byte_at(joined, i) == 47 {
-            let part = byte_slice(joined, begin, i); begin = i + 1
-            if part == ".." { let _parent = parts.pop() }
-            else if part != "" && part != "." { parts.push(part) }
-        }
-    }
-    let buffer = unsafe { keel_buf_new() }; defer { unsafe { keel_buf_free(buffer) } }
-    if parts.is_empty() { return if drive { byte_slice(joined, 0, 3) } else { "/" } }
-    if drive { unsafe { keel_buf_push_str(buffer, byte_slice(joined, 0, 2)) } }
-    for part in parts { unsafe { keel_buf_push_byte(buffer, 47); keel_buf_push_str(buffer, part) } }
-    return copy_string(unsafe { keel_buf_as_str(buffer) })
+    let joined = if is_win || lsp_drive_absolute(resolved) || lsp_unc_absolute(resolved) { replace_all(resolved, "\\", "/") } else { resolved }
+    return scan_normalize_path(joined)
 }
 
 fn lsp_decode_file_uri(uri: String) -> String {
-    let mut at = if starts_with(uri, "file://localhost/") { 16 } else if starts_with(uri, "file:///") { 7 } else { return "" }
+    let mut at: i64 = 0
+    let mut is_unc = false
+    if starts_with(uri, "file://localhost/") {
+        at = 16
+    } else if starts_with(uri, "file:///") {
+        at = 7
+    } else if starts_with(uri, "file://") {
+        // Windows UNC file URI: file://server/share/path -> //server/share/path
+        let slash = find_byte_offset(uri, "/", 7) ?? { return "" }
+        if slash <= 7 { return "" }
+        at = 7
+        is_unc = true
+    } else {
+        return ""
+    }
     let buffer = unsafe { keel_buf_new() }; defer { unsafe { keel_buf_free(buffer) } }
+    if is_unc { unsafe { keel_buf_push_str(buffer, "//") } }
     while at < byte_len(uri) {
         let mut ch = byte_at(uri, at)
         if ch == 37 {
@@ -340,8 +356,9 @@ pub fn lsp_path_uri(path: String) -> String {
     if canonical == "" { return "" }
     let buffer = unsafe { keel_buf_new() }; defer { unsafe { keel_buf_free(buffer) } }
     unsafe { keel_buf_push_str(buffer, "file://") }
-    if !starts_with(canonical, "/") { unsafe { keel_buf_push_byte(buffer, 47) } }
-    for i in 0..byte_len(canonical) {
+    let start_i = if lsp_unc_absolute(canonical) { 2 } else { 0 }
+    if start_i == 0 && !starts_with(canonical, "/") { unsafe { keel_buf_push_byte(buffer, 47) } }
+    for i in start_i..byte_len(canonical) {
         let ch = byte_at(canonical, i)
         let safe = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) ||
             find_byte_offset("-._~/!$&'()*+,;=:@", byte_slice(canonical, i, i + 1), 0).is_some()

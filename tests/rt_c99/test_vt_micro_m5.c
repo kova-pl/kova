@@ -22,23 +22,23 @@
 /* ============================================================
  * Checkpoint 1: M5-BUG-9 layout + wait_phase latch tests
  * ============================================================ */
-_Static_assert(sizeof(keel_task_ctx_t) == 512, "keel_task_ctx_t must stay 512 bytes");
-_Static_assert(offsetof(keel_task_ctx_t, wait_status) == 288, "wait_status @ +288");
-_Static_assert(offsetof(keel_task_ctx_t, wait_result) == 296, "wait_result @ +296");
-_Static_assert(offsetof(keel_task_ctx_t, park_kind) == 320, "park_kind @ +320");
-_Static_assert(offsetof(keel_task_ctx_t, wait_phase) == 321, "wait_phase @ +321");
-_Static_assert(offsetof(keel_task_ctx_t, is_m23_frame) == 322, "is_m23_frame @ +322");
-_Static_assert(offsetof(keel_task_ctx_t, m23_started) == 323, "m23_started @ +323");
-_Static_assert(offsetof(keel_task_ctx_t, draining_frames) == 324, "draining_frames @ +324");
-_Static_assert(offsetof(keel_task_ctx_t, cleanup_depth) == 328, "cleanup_depth @ +328");
-_Static_assert(offsetof(keel_task_ctx_t, cancelled_exit) == 332, "cancelled_exit @ +332");
-_Static_assert(offsetof(keel_task_ctx_t, is_sync_block_on) == 333, "is_sync_block_on @ +333");
-_Static_assert(offsetof(keel_task_ctx_t, inline_frame_in_use) == 334, "inline_frame_in_use @ +334");
-_Static_assert(offsetof(keel_task_ctx_t, inline_frame_enabled) == 335, "inline_frame_enabled @ +335");
-_Static_assert(offsetof(keel_task_ctx_t, single_wait) == 336, "single_wait @ +336");
-_Static_assert(offsetof(keel_task_ctx_t, inline_frame_ptr) == 344, "inline_frame_ptr @ +344");
-_Static_assert(offsetof(keel_task_ctx_t, wait_op) == 352, "wait_op @ +352");
-_Static_assert(offsetof(keel_task_ctx_t, wait_node) == 456, "wait_node @ +456");
+_Static_assert(sizeof(keel_task_ctx_t) == 512, "keel_task_ctx_t padded to 64B envelope alignment");
+_Static_assert(offsetof(keel_task_ctx_t, wait_node) + sizeof(keel_carrier_wait_node_t) == 480, "TaskLocalCtx payload == 480B");
+_Static_assert(offsetof(keel_task_ctx_t, wait_status) == 264, "wait_status @ +264");
+_Static_assert(offsetof(keel_task_ctx_t, wait_result) == 272, "wait_result @ +272");
+_Static_assert(offsetof(keel_task_ctx_t, park_kind) == 296, "park_kind @ +296");
+_Static_assert(offsetof(keel_task_ctx_t, wait_phase) == 297, "wait_phase @ +297");
+_Static_assert(offsetof(keel_task_ctx_t, is_m23_frame) == 298, "is_m23_frame @ +298");
+_Static_assert(offsetof(keel_task_ctx_t, m23_started) == 299, "m23_started @ +299");
+_Static_assert(offsetof(keel_task_ctx_t, draining_frames) == 300, "draining_frames @ +300");
+_Static_assert(offsetof(keel_task_ctx_t, cleanup_depth) == 304, "cleanup_depth @ +304");
+_Static_assert(offsetof(keel_task_ctx_t, cancelled_exit) == 308, "cancelled_exit @ +308");
+_Static_assert(offsetof(keel_task_ctx_t, is_sync_block_on) == 309, "is_sync_block_on @ +309");
+_Static_assert(offsetof(keel_task_ctx_t, inline_frame_in_use) == 310, "inline_frame_in_use @ +310");
+_Static_assert(offsetof(keel_task_ctx_t, inline_frame_enabled) == 311, "inline_frame_enabled @ +311");
+_Static_assert(offsetof(keel_task_ctx_t, single_wait) == 312, "single_wait @ +312");
+_Static_assert(offsetof(keel_task_ctx_t, wait_op) == 320, "wait_op @ +320");
+_Static_assert(offsetof(keel_task_ctx_t, wait_node) == 424, "wait_node @ +424");
 
 typedef struct {
     keel_task_ctx_t* ctx;

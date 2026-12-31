@@ -10,14 +10,16 @@ import stage1.kova_syntax_arena.{lex_syntax_source}
 import stage1.direct_common.direct_cbpir.{
     CbpirCursor, direct_expand_coro_shard, direct_shard_contains,
 }
-import stage1.direct_common.direct_obj.{ObjUnit, ObjUnwindInfo}
+import stage1.direct_common.direct_frame.{ObjFrameEvent}
+import stage1.direct_common.direct_obj.{ObjUnit, ObjUnwindOp}
 import stage1.direct_common.direct_types.{DirectError, DirectLowerOptions, DirectTarget, str_starts_with_ascii}
 import stage1.direct_aarch64.arm64_abi.{
     AbiLeaf, abi_stack, abi_transfer, abi_value, adjust_sp, fn_uses_large_agg_abi, is_large_kova_agg, kova_copy,
 }
+import stage1.direct_aarch64.arm64_frame.{Arm64FramePlan}
 import stage1.direct_aarch64.arm64_ir.{a64_i64_u32, a64_u32_i64}
 import stage1.direct_aarch64.arm64_isa.{
-    CodeBuf, Cond, FP, LR, SP, V0, X0, X1, X8, X16, X17, XZR,
+    CodeBuf, Cond, SP, V0, X0, X1, X8, X16, X17, XZR,
 }
 import stage1.direct_aarch64.arm64_lower_body.{closure_thunk_name, eval_val, lower_inst, lower_structured_block, record_line, record_slot}
 import stage1.direct_aarch64.arm64_lower_ops.{
@@ -604,6 +606,15 @@ pub fn arm64_object_bytes_shared(addr: i64, len: i64, opts: DirectLowerOptions,
     return serialize_arm64_object(opts.target, unit, opts.source_name)
 }
 
+pub fn arm64_lower_to_unit(addr: i64, len: i64, opts: DirectLowerOptions) -> Result[ObjUnit, DirectError] {
+    let unit = ObjUnit.create()?
+    lower_unit(unit, addr, len, opts, false, false) catch e {
+        unit.destroy()
+        return Err(e)
+    }
+    return Ok(unit)
+}
+
 pub fn emit_patch_impl_only(addr: i64, len: i64, shard_fns: DomainVec[u32]) -> Result[ObjUnit, DirectError] {
     let unit = ObjUnit.create()?
     let opts = DirectLowerOptions { target: DirectTarget.MacOsArm64, source_name: "patch", emit_entry: false,
@@ -658,7 +669,7 @@ fn lower_unit(unit: ObjUnit, blob_addr: i64, blob_len: i64, opts: DirectLowerOpt
     }
 
     let is_macos = match opts.target { DirectTarget.MacOsArm64 => true, _ => false }
-    if is_macos && debug_enabled() {
+    if opts.target.supports_dwarf() && debug_enabled() {
         // CBPIR v1 FILETAB follows SPAN_SCOPE in the validated directory.
         let dir = 64 + 13 * 24
         let base = builtin.bitcast[i64](cur.read_u64(dir + 8))
@@ -726,15 +737,45 @@ fn lower_unit(unit: ObjUnit, blob_addr: i64, blob_len: i64, opts: DirectLowerOpt
     return Ok(void)
 }
 
-// All three emitters establish x29 with stp x29,x30,[sp,#-16]!; mov x29,sp.
+// All three emitters use `Arm64FramePlan` (FP/LR save + optional callee-save pairs).
 // Record once per code range, including wrappers but excluding symbol aliases.
-fn record_frame(unit: ObjUnit, sid: u32, start: i64, stack: i64) {
-    unit.unwind_infos.push(ObjUnwindInfo {
-        func_sym_id: sid, begin_offset: start, end_offset: unit.text.len(),
-        prolog_size: 8, frame_bytes: stack + 16, uses_frame_ptr: true,
-        frame_reg: 29, frame_offset: 0, saved_gpr_mask: 0, saved_xmm_mask: 0,
-        uses_chkstk: false, ops_start: 0, ops_len: 0,
-    })
+fn record_planned_frame(unit: ObjUnit, plan: Arm64FramePlan, sid: u32, start: i64,
+                        prolog_size: i64, events: DomainVec[ObjFrameEvent]) {
+    let empty_ops = DomainVec[ObjUnwindOp].new()
+    defer empty_ops.drop()
+    let info = plan.to_unwind_info(sid, start, unit.text.len(), prolog_size)
+    unit.add_unwind_with_events(info, empty_ops, events)
+}
+
+fn shift_frame_and_debug_pcs(unit: ObjUnit, fn_base: i64, first_line: i64,
+                             events: DomainVec[ObjFrameEvent], code: CodeBuf) -> Result[i64, DirectError] {
+    let nev = events.len()
+    let nln = unit.debug_lines.len() - first_line
+    let pc_locs = DomainVec[i64].with_capacity(nev + (if nln > 0 { nln } else { 0 }))
+    defer pc_locs.drop()
+    for i in 0..nev {
+        pc_locs.push(builtin.to[i64](events.index_get(i).code_off))
+    }
+    for i in first_line..unit.debug_lines.len() {
+        pc_locs.push(unit.debug_lines.index_get(i).pc - fn_base)
+    }
+    let relaxed = code.patch_branches_shifting(pc_locs)?
+    if relaxed > 0 {
+        let mut ev_mut = events
+        for i in 0..nev {
+            let mut ev = ev_mut.index_get(i)
+            ev.code_off = builtin.truncate[i32](pc_locs.index_get(i))
+            ev_mut.index_set(i, ev)
+        }
+        let mut ln_mut = unit.debug_lines
+        for i in 0..nln {
+            let ri = first_line + i
+            let mut ln = ln_mut.index_get(ri)
+            ln.pc = fn_base + pc_locs.index_get(nev + i)
+            ln_mut.index_set(ri, ln)
+        }
+    }
+    return Ok(relaxed)
 }
 
 fn emit_entry_wrapper(cur: CbpirCursor, unit: ObjUnit,
@@ -749,9 +790,10 @@ fn emit_entry_wrapper(cur: CbpirCursor, unit: ObjUnit,
     }
     let has_int_ret = !ret_l.is_void && !ret_l.is_float && ret_l.is_scalar
 
-    code.stp_pre(FP, LR, SP, -16)
-    code.mov_sp_reg(FP, SP)
-    if has_int_ret { code.sub_imm(SP, SP, 16, false, true) }
+    let plan = Arm64FramePlan.fp_only(if has_int_ret { 16 } else { 0 })?
+    let frame_events = DomainVec[ObjFrameEvent].new()
+    defer frame_events.drop()
+    let prolog_size = plan.emit_prologue(code, frame_events)?
     code.bl_sym(unit.intern_sym("keel_rt_set_args"))
     code.bl_sym(unit.intern_sym("keel_rt_domain_boot"))
     code.bl_sym(unit.intern_sym(entry_link))
@@ -762,15 +804,13 @@ fn emit_entry_wrapper(cur: CbpirCursor, unit: ObjUnit,
     } else {
         code.movz(X0, 0, 0, false)
     }
-    code.mov_sp_reg(SP, FP)
-    code.ldp_post(FP, LR, SP, 16)
-    code.ret()
+    plan.emit_epilogue(code, frame_events)
 
     let start_off = unit.text.len()
     unit.text.append_bytes(code.buf) catch { return Err(DirectError.Encode("oom entry text")) }
     for i in 0..code.relocs.len() { unit.text_relocs.push(code.relocs.index_get(i)) }
     let sid = unit.define_func("main", true, start_off, code.buf.len())
-    record_frame(unit, sid, start_off, if has_int_ret { 16 } else { 0 })
+    record_planned_frame(unit, plan, sid, start_off, prolog_size, frame_events)
     return Ok(void)
 }
 
@@ -842,13 +882,11 @@ fn emit_receiver_thunk(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u3
         abi_value(cur, output, tid, s, false, false)?
     }
     let frame_size = ra.aligned_frame_size()
-    if frame_size < 0 || frame_size > 16777200 {
-        return Err(DirectError.Fallback("receiver thunk stack frame exceeds 16MiB direct limit"))
-    }
+    let plan = Arm64FramePlan.fp_only(frame_size)?
+    let frame_events = DomainVec[ObjFrameEvent].new()
+    defer frame_events.drop()
     code.base_offset = unit.text.len()
-    code.stp_pre(FP, LR, SP, -16)
-    code.mov_sp_reg(FP, SP)
-    adjust_sp(code, frame_size, true)
+    let prolog_size = plan.emit_prologue(code, frame_events)?
     // All staging and copying uses scratch registers, preserving x8 throughout.
     abi_transfer(code, input, mac, true, 0, false)
     if unbox {
@@ -864,15 +902,13 @@ fn emit_receiver_thunk(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u3
     adjust_sp(code, bias, true)
     abi_transfer(code, output, mac, false, bias, false)
     code.bl_sym(target_sym)
-    code.patch_branches()?
-    code.mov_sp_reg(SP, FP)
-    code.ldp_post(FP, LR, SP, 16)
-    code.ret()
+    plan.emit_epilogue(code, frame_events)
+    let _ = shift_frame_and_debug_pcs(unit, code.base_offset, unit.debug_lines.len(), frame_events, code)?
     let start_off = unit.text.len()
     unit.text.append_bytes(code.buf) catch { return Err(DirectError.Encode("oom vthunk text")) }
     for i in 0..code.relocs.len() { unit.text_relocs.push(code.relocs.index_get(i)) }
     let sid = unit.define_func(tname, false, start_off, code.buf.len())
-    record_frame(unit, sid, start_off, frame_size)
+    record_planned_frame(unit, plan, sid, start_off, prolog_size, frame_events)
     return Ok(sid)
 }
 
@@ -969,6 +1005,7 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
     defer fctx.destroy()
 
     let first_local = unit.debug_locals.len()
+    let first_line = unit.debug_lines.len()
     record_line(cur, unit, fctx, pod.decl_span_id)
     fctx.code.base_offset = unit.text.len()
     fctx.epilogue_lbl = fctx.code.new_label()
@@ -983,12 +1020,12 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
         }
     }
 
-    // Prologue: save FP/LR, set FP, reserve 8-byte (2-inst) `sub sp, sp, #frame` slot.
-    fctx.code.stp_pre(FP, LR, SP, -16)
-    fctx.code.mov_sp_reg(FP, SP)
-    let sub_sp_at = fctx.code.pos()
-    fctx.code.nop()
-    fctx.code.nop()
+    // Prologue: canonical `Arm64FramePlan` (G=0, F=0 by default in W1-C).
+    // Reserves an 8-byte (2-inst) `sub sp, sp, #frame` slot patched after body lowering.
+    let prolog_plan = Arm64FramePlan.fp_only(0)?
+    let frame_events = DomainVec[ObjFrameEvent].new()
+    defer frame_events.drop()
+    let (sub_sp_at, prolog_size) = prolog_plan.emit_prologue_reservable(fctx.code, frame_events)?
 
     let results = DomainVec[AbiLeaf].new()
     defer results.drop()
@@ -1066,18 +1103,17 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
             fctx.ra.emit_memcpy_regs(fctx.code, X16, X17, ret_l.size)
         } else { abi_transfer(fctx.code, results, is_macos, false, 0, true) }
     }
-    fctx.code.mov_sp_reg(SP, FP)
-    fctx.code.ldp_post(FP, LR, SP, 16)
-    fctx.code.ret()
+    prolog_plan.emit_epilogue(fctx.code, frame_events)
 
+    let final_plan = Arm64FramePlan.create(prolog_plan.gpr_pairs, prolog_plan.fp_pairs, fctx.ra.aligned_frame_size())?
     let mut locals = unit.debug_locals
     for i in first_local..locals.len() {
         let mut local = locals.index_get(i)
-        local.frame_offset -= fctx.ra.aligned_frame_size()
+        local.frame_offset -= final_plan.local_frame_bytes + builtin.to[i64](final_plan.callee_save_bytes())
         locals.index_set(i, local)
     }
-    fctx.code.patch_sub_sp_pair(sub_sp_at, fctx.ra.aligned_frame_size())?
-    fctx.code.patch_branches()?
+    fctx.code.patch_sub_sp_pair(sub_sp_at, final_plan.local_frame_bytes)?
+    let _ = shift_frame_and_debug_pcs(unit, fctx.code.base_offset, first_line, frame_events, fctx.code)?
 
     let fn_off = unit.text.len()
     unit.text.append_bytes(fctx.code.buf) catch { return Err(DirectError.Encode("oom append fn text")) }
@@ -1109,7 +1145,7 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
         if !hot_reload && name != "" { let _ = unit.define_func(name, true, fn_off, fctx.code.buf.len()) }
     }
     let sid = unit.define_func(if hot_reload { link + "$impl" } else { link }, !export_only, fn_off, fctx.code.buf.len())
-    record_frame(unit, sid, fn_off, fctx.ra.aligned_frame_size())
+    record_planned_frame(unit, final_plan, sid, fn_off, prolog_size, frame_events)
     if (fd.flags & CBPIR_FN_WEAK_ODR) != 0 { unit.mark_weak(sid, true) }
     return Ok(void)
 }

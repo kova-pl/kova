@@ -1612,6 +1612,9 @@ bool PirLowerer::emit_invoke(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std
         if (!build_c_abi_fn_type(c_ret_tid, param_tids, ct->extra_len, expected_ft, ret_abi, param_abis, err)) {
             return false;
         }
+        if (arg_vals.size() != param_abis.size()) {
+            err = "cbpir: c-abi fnptr argument count mismatch"; return false;
+        }
         llvm::SmallVector<llvm::Value*, 12> call_args;
         PirPlace sret_slot{};
         if (ret_abi.mode == CAbiPass::Sret) {
@@ -1626,7 +1629,7 @@ bool PirLowerer::emit_invoke(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std
         auto gep_off = [&](llvm::Value* base, uint64_t off) {
             return off ? builder_.CreateInBoundsGEP(i8_ty, base, llvm::ConstantInt::get(i64_ty, off)) : base;
         };
-        for (uint32_t i = 0; i < arg_vals.size() && i < param_abis.size(); ++i) {
+        for (uint32_t i = 0; i < arg_vals.size(); ++i) {
             PirVal av = arg_vals[i];
             const auto& pa = param_abis[i];
             if (!coerce_val(fctx, av, param_tids[i], av, err)) return false;
@@ -1643,7 +1646,11 @@ bool PirLowerer::emit_invoke(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std
                 }
                 call_args.push_back(p);
             } else if (pa.enum_tag_ty) {
-                call_args.push_back(builder_.CreateExtractValue(av.v, {0u}));
+                llvm::Value* tag = builder_.CreateExtractValue(av.v, {0u});
+                if (tag->getType() != pa.enum_tag_ty) {
+                    tag = builder_.CreateIntCast(tag, pa.enum_tag_ty, false);
+                }
+                call_args.push_back(tag);
             } else if (pa.mode != CAbiPass::Direct) {
                 uint64_t al = (pa.mode == CAbiPass::Byval)
                                   ? (fam == CAbiFamily::SysV ? std::max<uint64_t>(8u, pa.layout.align)
@@ -1669,17 +1676,14 @@ bool PirLowerer::emit_invoke(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std
                 }
             }
         }
-        while (call_args.size() < expected_ft->getNumParams()) {
-            call_args.push_back(llvm::Constant::getNullValue(expected_ft->getParamType(call_args.size())));
-        }
-        if (call_args.size() > expected_ft->getNumParams()) {
-            call_args.resize(expected_ft->getNumParams());
+        if (call_args.size() != expected_ft->getNumParams()) {
+            err = "cbpir: c-abi fnptr lowered argument count mismatch"; return false;
         }
         for (unsigned pi = 0; pi < expected_ft->getNumParams(); ++pi) {
             llvm::Type* ety = expected_ft->getParamType(pi);
             if (call_args[pi]->getType() == ety) continue;
             if (call_args[pi]->getType()->isIntegerTy() && ety->isIntegerTy()) {
-                call_args[pi] = builder_.CreateIntCast(call_args[pi], ety, true);
+                call_args[pi] = builder_.CreateIntCast(call_args[pi], ety, false);
             } else if (call_args[pi]->getType()->isPointerTy() && ety->isIntegerTy()) {
                 call_args[pi] = builder_.CreatePtrToInt(call_args[pi], ety);
             } else if (call_args[pi]->getType()->isIntegerTy() && ety->isPointerTy()) {

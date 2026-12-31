@@ -1,5 +1,6 @@
 // verify_cmd: KOVA_CGU_JOBS=2 cmake --build build-vtn1 -j 2 --target test_vtn_abi test_vtn_mail_lifetime test_vtn_mail_race test_vtn_mail_overflow test_vtn_idle_target test_vtn_idle_spin test_vtn_idle_timer && ctest --test-dir build-vtn1 -j 2 --output-on-failure --no-tests=error -R '^test_vtn_(abi|mail_.*|idle_.*)$' && python3 -B tests/verify/vt_runtime/run.py build-vtn1 --c-only && python3 -B scripts/check_cpp_loc_guard.py --enforce --limit 15466 && git diff --check
 #include "rt_sched_idle.h"
+#include "rt_sched_sysmon.h"
 
 #if !defined(_WIN32)
 #include <unistd.h>
@@ -115,6 +116,24 @@ void kova_sched_idle_stop_searching(ws_worker_t* worker) {
                               memory_order_acq_rel);
 }
 
+static bool idle_any_pending_work(ready_sched_t* sched) {
+    if (atomic_load_explicit(&sched->injection.has_tasks, memory_order_acquire) ||
+        atomic_load_explicit(&sched->cleanup.has_tasks, memory_order_acquire)) {
+        return true;
+    }
+    if (!sched->workers) return false;
+    for (size_t i = 0; i < sched->num_workers; ++i) {
+        ws_worker_t* w = &sched->workers[i];
+        if (atomic_load_explicit(&w->has_mail[KEEL_MAIL_STEALABLE], memory_order_acquire) ||
+            atomic_load_explicit(&w->has_mail[KEEL_MAIL_PINNED], memory_order_acquire) ||
+            atomic_load_explicit(&w->run_next, memory_order_acquire) != NULL ||
+            kova_sched_deque_depth((uintptr_t)&w->deque) != 0u) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void kova_sched_idle_leave_search_for_work(ws_worker_t* worker) {
     keel_sched_idle_t* idle = worker->idle;
     if (!idle->is_searching) return;
@@ -124,9 +143,14 @@ void kova_sched_idle_leave_search_for_work(ws_worker_t* worker) {
     uint64_t prev = atomic_fetch_sub_explicit(&sched->idle_state, KOVA_IDLE_SEARCH_ONE,
                                               memory_order_acq_rel);
     /* Last-searching-worker handoff: if we were the sole searcher and at least
-     * one worker is sleeping, wake a replacement to inspect remaining work. */
+     * one worker is sleeping, pair a seq_cst barrier with producer publish()
+     * and wake a replacement ONLY if pending work actually remains (or EDF is
+     * active), avoiding spurious double-wakes on sparse 1-task submissions. */
     if (KOVA_IDLE_SEARCHING(prev) == 1u && KOVA_IDLE_SLEEPING(prev) > 0u) {
-        kova_sched_idle_publish(sched, NULL, false);
+        atomic_thread_fence(memory_order_seq_cst);
+        if (sched->edf || idle_any_pending_work(sched)) {
+            kova_sched_idle_publish(sched, NULL, false);
+        }
     }
 }
 
@@ -204,6 +228,9 @@ void kova_sched_idle_publish(ready_sched_t* sched, ws_worker_t* target, bool bro
     /* Local schedulers and the pool startup rendezvous still wait on
      * the shared park. A targeted 'broadcast' is Step-0's pinned route. */
     if (!sched->workers || (!target && broadcast)) {
+        if (!target && broadcast) {
+            atomic_fetch_add_explicit(&sched->sl_timer_epoch, 1u, memory_order_release);
+        }
         kova_sched_park_publish(&sched->park, broadcast ? SIZE_MAX : 1);
         if (!sched->workers) return;
     }

@@ -138,9 +138,11 @@ enum {
 #define KOVA_IDLE_SLEEP_MASK(s) ((uint32_t)((s) & KOVA_IDLE_MASK_BITS))
 
 enum {
-    KOVA_TW_SLOTS      = 256u,
-    KOVA_TW_TICK_NS    = 1000000ULL,
-    KOVA_TW_HORIZON_NS = KOVA_TW_SLOTS * KOVA_TW_TICK_NS,
+    KOVA_TW_SLOTS                = 256u,
+    KOVA_TW_TICK_NS              = 1000000ULL,
+    KOVA_TW_HORIZON_NS           = KOVA_TW_SLOTS * KOVA_TW_TICK_NS,
+    KOVA_TW_WAKE_BATCH_CAP       = 32u,
+    KOVA_TW_MAX_BATCHES_PER_TICK = 4u,
 };
 
 enum {
@@ -152,6 +154,7 @@ enum {
 
 typedef struct kova_tw_entry kova_tw_entry_t;
 typedef void (*kova_tw_cb_t)(kova_tw_entry_t* entry, void* arg);
+typedef void (*kova_tw_batch_cb_t)(kova_tw_entry_t** entries, size_t count);
 
 struct kova_tw_entry {
     keel_timer_node_t overflow_node; /* Must remain at offset +0 for radix heap casts. */
@@ -184,7 +187,9 @@ typedef struct kova_timer_wheel {
     _Alignas(64) _Atomic(kova_tw_entry_t*) remote_head;
     _Atomic uint64_t remote_min_ns;
     _Atomic uint64_t next_deadline_ns;
+    kova_tw_batch_cb_t on_fire_batch;
     bool initialized;
+    bool more_due;
     uint64_t owner_inserts;
     uint64_t remote_inserts;
     uint64_t overflow_inserts;
@@ -416,7 +421,10 @@ void kova_timer_wheel_insert_remote(kova_timer_wheel_t* tw, kova_tw_entry_t* ent
                                     uint64_t deadline_ns);
 bool kova_timer_wheel_cancel(kova_tw_entry_t* entry);
 size_t kova_timer_wheel_tick(kova_timer_wheel_t* tw, uint64_t now_ns);
+size_t kova_timer_wheel_tick_budgeted(kova_timer_wheel_t* tw, uint64_t now_ns,
+                                      size_t max_batches, bool* out_more_due);
 size_t kova_timer_wheel_drain(kova_timer_wheel_t* tw);
+void kova_ws_submit_batch(keel_ws_sched_t* pool, keel_sl_task_layout_t** tasks, size_t count);
 uint64_t kova_timer_wheel_next_deadline(const kova_timer_wheel_t* tw);
 kova_timer_wheel_t* kova_ws_worker_timer_wheel(keel_ws_sched_t* pool, size_t index);
 void kova_ws_timer_wheel_schedule_remote(keel_ws_sched_t* pool, size_t index,
