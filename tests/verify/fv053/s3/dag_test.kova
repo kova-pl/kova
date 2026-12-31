@@ -1,0 +1,85 @@
+package dag_test
+
+import stage1.verify.smt_emit.{SmtScript}
+import stage1.verify.smt_dag.{FormulaArena, parse_formula, render_formula}
+import stage1.storage.vec.{DomainVec}
+import stage1.verify.smt_emit.{SmtParamInfo}
+import stage1.verify.z3_runner.{z3_run_smt2, VERIFY_STATUS_PROVED}
+import std.text.{contains}
+
+@test("repeated typed terms share nodes and deterministic lets")
+fn repeated() {
+    let a = FormulaArena.new()
+    defer a.destroy()
+    let expr = "(= (bvadd x y) (bvadd x y))"
+    let root = parse_formula(a, expr) catch { assert(false); return }
+    for i in 0..100000 {
+        let again = parse_formula(a, "(bvadd x y)") catch { assert(false); return }
+        assert(again != root)
+    }
+    assert_eq(a.nodes.len(), 4)
+    let rendered = render_formula(a, root) catch { assert(false); return }
+    assert_eq(rendered, "(let (($kova.dag.0 (bvadd x y))) (= $kova.dag.0 $kova.dag.0))")
+}
+
+@test("prefix and binder boundaries")
+fn prefix() {
+    let s = SmtScript.new()
+    defer s.destroy()
+    s.add_decl("x", "Bool")
+    s.add_decl("x", "Bool")
+    assert_eq(s.decls.len(), 1)
+    s.add_assert("x")
+    let before = s.render_base_prefix("false", 1)
+    let digest = s.formula_digest(1, "false", "bv")
+    s.add_assert("(not x)")
+    assert_eq(before, s.render_base_prefix("false", 1))
+    assert_eq(digest, s.formula_digest(1, "false", "bv"))
+    let shadow = "(forall ((x Bool)) (exists ((x Bool)) (and x x)))"
+    assert(contains(s.render_base(shadow), shadow))
+    s.add_fun_decl("f", "(Bool)", "Bool")
+    s.add_fun_decl("f", "(Bool)", "Bool")
+    assert(!contains(s.render_base("x"), "encoding error"))
+    s.add_fun_decl("f", "(Int)", "Bool")
+    assert(contains(s.render_base("x"), "encoding error"))
+    let other = SmtScript.new()
+    defer other.destroy()
+    other.add_decl("x", "Bool")
+    other.add_decl("x", "Int")
+    assert(contains(other.render_base("false"), "encoding error"))
+}
+
+@test("ground product and quotient match in either order, once per orientation")
+fn arithmetic() {
+    for first in 0..2 {
+        let s = SmtScript.new()
+        if first == 0 { s.note_division("n", "a", 8, true, "(bvsdiv n a)") }
+        s.note_product("a", "b", 8, true, "safe")
+        s.note_division("n", "a", 8, true, "(bvsdiv n a)")
+        s.note_division("n", "a", 8, false, "(bvudiv n a)")
+        s.note_division("n", "a", 16, true, "(bvsdiv n a)")
+        assert_eq(s.asserts.len(), 1)
+        assert(contains(s.asserts.index_get(0), "(= (bvsdiv n a) b)"))
+        s.note_division("n", "b", 8, true, "(bvsdiv n b)")
+        assert_eq(s.asserts.len(), 2)
+        s.destroy()
+    }
+}
+
+@test("indexed arithmetic preserves signedness and width under sharing")
+fn differential() {
+    let a = FormulaArena.new()
+    defer a.destroy()
+    let params = DomainVec[SmtParamInfo].new()
+    defer params.drop()
+    let x = "((_ sign_extend 8) (bvadd x y))"
+    let expr = "(bvmul " + x + " " + x + ")"
+    let id = parse_formula(a, expr) catch { assert(false); return }
+    let term = render_formula(a, id) catch { assert(false); return }
+    assert(contains(term, "(let "))
+    let script = "(set-logic QF_BV)\n(declare-const x (_ BitVec 8))\n(declare-const y (_ BitVec 8))\n" +
+        "(assert (distinct " + expr + " " + term + "))\n(check-sat)\n"
+    let result = z3_run_smt2("z3", script, false, params, 2000)
+    defer result.destroy()
+    assert_eq(result.status, VERIFY_STATUS_PROVED)
+}

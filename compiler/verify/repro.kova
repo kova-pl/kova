@@ -14,7 +14,7 @@ import stage1.verify.semantic_hir.{proof_symbol}
 import stage1.verify.hir_to_smt.{VerifyVcGoal}
 import stage1.verify.smt_enum.{hir_enum_payload_type}
 import stage1.verify.smt_emit.{smt_type_from_hir, smt_sanitize_ident, smt_scalar_sort, SmtParamInfo}
-import stage1.verify.z3_runner.{CounterexampleBinding}
+import stage1.verify.z3_runner.{CounterexampleBinding, VcDeadline, WitnessBudget}
 import std.fmt.{Buf, fmt_i64, fmt_u64}
 import std.text.{byte_at, byte_len, byte_slice, find_byte_offset, parse_i64, trim, ends_with, starts_with, contains}
 
@@ -148,15 +148,15 @@ fn type_name(hir: TypedHir, tid: u32, depth: i64) -> String {
 }
 
 fn literal(hir: TypedHir, tid: u32, path: String, model: DomainVec[CounterexampleBinding],
-           depth: i64) -> Option[String] {
-    if depth > 12 { return None }
+           depth: i64, deadline: VcDeadline) -> Option[String] {
+    if deadline.remaining_ms() == 0 || depth > 12 { return None }
     let ty = smt_type_from_hir(hir, tid)
     let row = hir.pool.type_row(tid)
     if ty.is_option {
         let tag = atom(model, path + ".is_some")
         if tag == "false" { return Some("None") }
         if tag != "true" { return None }
-        let payload = literal(hir, row.first, path + ".val", model, depth + 1) ?? { return None }
+        let payload = literal(hir, row.first, path + ".val", model, depth + 1, deadline) ?? { return None }
         return Some("Some(" + payload + ")")
     }
     if ty.is_array {
@@ -165,7 +165,7 @@ fn literal(hir: TypedHir, tid: u32, path: String, model: DomainVec[Counterexampl
         if n < 0 || n > COLLECTION_LIMIT { return None }
         let mut values = "["
         for i in 0..n {
-            let x = literal(hir, row.first, f"{path}[{i}]", model, depth + 1) ?? { return None }
+            let x = literal(hir, row.first, f"{path}[{i}]", model, depth + 1, deadline) ?? { return None }
             if i > 0 { values = values + ", " }
             values = values + x
         }
@@ -179,7 +179,7 @@ fn literal(hir: TypedHir, tid: u32, path: String, model: DomainVec[Counterexampl
             for i in 0..hir_i64(td.field_len) {
                 let fd = hir.fields.index_get(hir_i64(td.field_start) + i)
                 let name = hir.pool.sym_text(fd.name_sym)
-                let field = literal(hir, fd.type_id, path + "." + name, model, depth + 1) ?? { return None }
+                let field = literal(hir, fd.type_id, path + "." + name, model, depth + 1, deadline) ?? { return None }
                 if i > 0 { value = value + ", " }
                 value = value + name + ": " + field
             }
@@ -195,7 +195,7 @@ fn literal(hir: TypedHir, tid: u32, path: String, model: DomainVec[Counterexampl
             value = value + "("
             for j in 0..hir_i64(vd.payload_len) {
                 let inner = hir_enum_payload_type(hir, tid, vd, j)
-                let x = literal(hir, inner, f"{path}.{name}.{j}", model, depth + 1) ?? { return None }
+                let x = literal(hir, inner, f"{path}.{name}.{j}", model, depth + 1, deadline) ?? { return None }
                 if j > 0 { value = value + ", " }
                 value = value + x
             }
@@ -207,12 +207,20 @@ fn literal(hir: TypedHir, tid: u32, path: String, model: DomainVec[Counterexampl
 }
 
 pub fn decode_arguments(hir: TypedHir, f: HirFunc, model: DomainVec[CounterexampleBinding]) -> (bool, String, String) {
+    return decode_arguments_with_budget(hir, f, model, WitnessBudget {})
+}
+
+// Replay preparation is optional. Never publish partial argument lists or
+// charge reconstruction of a nested collection to the primary VC deadline.
+pub fn decode_arguments_with_budget(hir: TypedHir, f: HirFunc,
+    model: DomainVec[CounterexampleBinding], budget: WitnessBudget) -> (bool, String, String) {
+    let deadline = VcDeadline.new(budget.replay_ms)
     let mut decls = ""
     let mut args = ""
     for i in 0..hir_i64(f.param_len) {
         let p = hir.params.index_get(hir_i64(f.param_start) + i)
         let path = hir.pool.sym_text(p.name_sym)
-        let value = literal(hir, p.type_id, path, model, 0) ?? { return (false, "", "") }
+        let value = literal(hir, p.type_id, path, model, 0, deadline) ?? { return (false, "", "") }
         let ty = smt_type_from_hir(hir, p.type_id)
         let mut name = type_name(hir, p.type_id, 0)
         let var_name = "__rp_" + fmt_i64(i)
@@ -225,6 +233,7 @@ pub fn decode_arguments(hir: TypedHir, f: HirFunc, model: DomainVec[Counterexamp
         }
         decls = decls + "    let " + var_name + ": " + name + " = " + value + "\n"
     }
+    if deadline.remaining_ms() == 0 { return (false, "", "") }
     return (true, decls, args)
 }
 

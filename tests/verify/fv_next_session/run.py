@@ -135,14 +135,15 @@ fn same(x: i32) -> i32 { return x }
                             for reason in checked["stale_reasons"]))
 
     def test_model_deadline(self):
-        self.install('sleep 0.09; echo sat\n')
+        self.install('case "$(cat)" in *get-value*) sleep 3 ;; esac; echo sat\n')
         report = self.verify("@ensures(result == x)\nfn wrong(x: i32) -> i32 { return 0 }\n",
                              "--timeout-ms", "150", "--replay-counterexamples", code=10)
-        self.assertEqual(report["results"][0]["status"], "timeout")
+        self.assertEqual(report["results"][0]["status"], "failed")
+        self.assertIn("extraction: timeout", report["results"][0]["error"])
         budgets = [int(line.split("-t:")[1]) for line in self.calls.read_text().splitlines()
                    if "-t:" in line]
         self.assertEqual(len(budgets), 2)
-        self.assertLess(budgets[1], budgets[0] - 50)
+        self.assertGreater(budgets[1], budgets[0])
 
     def test_no_cache_preserves_proof_and_repro_identity(self):
         self.install('exec z3 "$@"\n')
