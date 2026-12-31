@@ -143,6 +143,19 @@ class Profiles(Scratch):
                 self.verify(self.output, workers=5 if mode == "threaded" else 1,
                             loss=mode == "capacity", overflow=mode == "overflow")
 
+    def test_standalone_recovery(self):
+        self.train("abnormal", 35)
+        entry = self.work / "kpgo_recover_main.kova"
+        entry.write_text("import stage1.pgo.kpgo_recover.{recover_command}\n"
+                         "fn main() -> i32 { return recover_command() }\n")
+        self.run_tool(KOVA, "build", "--opt=0", entry, "-o", "kpgo-recover")
+        self.run_tool("./kpgo-recover", expected=2)
+        self.run_tool("./kpgo-recover", "--input", self.raw, "--out", self.recovered)
+        self.verify(self.recovered, recovered=True)
+        direct = self.recovered.read_bytes()
+        self.run_tool("./recover-bin")
+        self.assertEqual(self.recovered.read_bytes(), direct)
+
     def test_sparse_capacity(self):
         raw = self.train("large")
         self.assertGreater(len(raw), 16 << 20)
