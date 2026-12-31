@@ -2006,6 +2006,17 @@ static void test_pir_malformed_rejection(void)
 
     /* NULL blob / zero size / NULL options -> INVALID_ARGUMENT */
     kova_llvm_bridge_cgu *cgu = create(&cgu_opts);
+    /* Invalid plan descriptors must leave the CGU available for a retry. */
+    const kova_llvm_bridge_pgo_plan_v2 bad_plans[] = {
+        {1, 0, NULL, 0}, {2, 4, small_buf, sizeof(small_buf)},
+        {2, 1, NULL, 1}, {2, 2, small_buf, 0}
+    };
+    STATUS(kova_llvm_bridge_cgu_lower_pir_profiled(cgu, small_buf, sizeof(small_buf),
+           &pir_opts, NULL, NULL, &error), KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
+    for (size_t i = 0; i < sizeof(bad_plans) / sizeof(bad_plans[0]); ++i) {
+        STATUS(kova_llvm_bridge_cgu_lower_pir_profiled(cgu, small_buf, sizeof(small_buf),
+               &pir_opts, NULL, &bad_plans[i], &error), KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
+    }
     STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, NULL, 400, &pir_opts, &error),
            KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
     /* State transitioned to Finished after failed lower_pir -> INVALID_STATE */
