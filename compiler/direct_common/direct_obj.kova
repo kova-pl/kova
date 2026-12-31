@@ -5,6 +5,7 @@
 
 package stage1.direct_common.direct_obj
 
+import stage1.direct_common.direct_frame.{ObjFrameEvent}
 import stage1.direct_common.direct_types.{DirectError, align_up, i64_to_u32, u32_to_i64}
 import stage1.pir.cbpir_format.{CBPIR_NONE}
 import stage1.storage.bytes.{DomainBytes}
@@ -28,15 +29,24 @@ pub enum ObjSymKind {
     ExternUndef,
 }
 
+pub enum ObjSymVisibility {
+    Default,
+    Hidden,
+    Internal,
+    Protected,
+}
+
 pub struct ObjSymDef {
     pub name: String,
     pub kind: ObjSymKind,
     pub section: ObjSection,
     pub offset: i64,
     pub size: i64,
+    pub visibility: ObjSymVisibility = ObjSymVisibility.Default,
 }
 
 // Superset relocation kinds covering AArch64 (Mach-O & ELF64) and x86_64 (ELF64 & PE/COFF).
+// Existing variants preserve their discriminant order.
 pub enum ObjRelocKind {
     Arm64Branch26,
     Arm64Page21,
@@ -46,7 +56,25 @@ pub enum ObjRelocKind {
     X64Rel32,
     X64Addr32Nb,
     Abs64,
+    // x86_64 ELF64 GOT / PIE / PIC relocations
+    X64GotPcRel,
+    X64GotPcRelX,
+    X64RexGotPcRelX,
+    // AArch64 ELF64 tail-call, PC-relative 32-bit, and GOT / PIE / PIC relocations
+    Arm64Jump26,
+    Arm64Prel32,
+    Arm64AdrGotPage,
+    Arm64Ld64GotLo12Nc,
 }
+
+// ELF64 relocation type numbers for the extended PIE/PIC/tail-call relocation kinds.
+pub const R_X86_64_GOTPCREL: u32 = 9
+pub const R_X86_64_GOTPCRELX: u32 = 41
+pub const R_X86_64_REX_GOTPCRELX: u32 = 42
+pub const R_AARCH64_PREL32: u32 = 261
+pub const R_AARCH64_JUMP26: u32 = 282
+pub const R_AARCH64_ADR_GOT_PAGE: u32 = 311
+pub const R_AARCH64_LD64_GOT_LO12_NC: u32 = 312
 
 pub struct ObjRelocEntry {
     pub offset: i64,
@@ -86,6 +114,8 @@ pub struct ObjUnwindInfo {
     pub uses_chkstk: bool,
     pub ops_start: u32,
     pub ops_len: u32,
+    pub frame_events_start: u32 = 0,
+    pub frame_events_len: u32 = 0,
 }
 
 pub fn obj_sym_is_local(kind: ObjSymKind) -> bool {
@@ -122,14 +152,33 @@ pub struct ObjDebugLine {
     pub line: i64,
 }
 
+pub enum ObjDebugLoc {
+    // Signed byte offset relative to the function's frame base (`DW_OP_fbreg`).
+    FbReg(i64),
+    // Canonical DWARF register number (`DW_OP_regx` / `DW_OP_regN`).
+    DwarfReg(i32),
+}
+
 pub struct ObjDebugLocal {
     pub function_pc: i64,
     pub name: String,
     pub frame_offset: i64,
     pub parameter: bool,
+    pub loc: Option[ObjDebugLoc] = None,
+    pub file: i64 = -1,
+    pub line: i64 = 0,
+}
+
+impl ObjDebugLocal {
+    // Resolve explicit location metadata, falling back to `FbReg(frame_offset)`
+    // for legacy emitters that only populate `frame_offset`.
+    pub fn resolved_loc(self) -> ObjDebugLoc {
+        return self.loc ?? ObjDebugLoc.FbReg(self.frame_offset)
+    }
 }
 
 pub struct ObjUnit {
+    pub debug_dirs: DomainVec[String],
     pub debug_files: DomainVec[String],
     pub debug_lines: DomainVec[ObjDebugLine],
     pub debug_locals: DomainVec[ObjDebugLocal],
@@ -143,6 +192,7 @@ pub struct ObjUnit {
     pub data_relocs: DomainVec[ObjRelocEntry],
     pub unwind_infos: DomainVec[ObjUnwindInfo],
     pub unwind_ops: DomainVec[ObjUnwindOp],
+    pub frame_events: DomainVec[ObjFrameEvent],
     pub cstr_by_text: DomainMap[String, u32],
     pub counters: DomainVec[i64],
 }
@@ -181,9 +231,15 @@ impl ObjUnit {
             syms.drop(); data.drop(); rodata.drop(); text.drop()
             return Err(DirectError.Encode("oom obj unwind ops"))
         }
+        let frame_events = DomainVec[ObjFrameEvent].try_with_capacity(32) catch {
+            unwind_ops.drop(); unwind_infos.drop(); data_relocs.drop(); rodata_relocs.drop()
+            text_relocs.drop(); syms.drop(); data.drop(); rodata.drop(); text.drop()
+            return Err(DirectError.Encode("oom obj frame events"))
+        }
         let counters = DomainVec[i64].new()
         counters.push(0)
         return Ok(ObjUnit {
+            debug_dirs: DomainVec[String].new(),
             debug_files: DomainVec[String].new(),
             debug_lines: DomainVec[ObjDebugLine].new(),
             debug_locals: DomainVec[ObjDebugLocal].new(),
@@ -197,12 +253,14 @@ impl ObjUnit {
             data_relocs: data_relocs,
             unwind_infos: unwind_infos,
             unwind_ops: unwind_ops,
+            frame_events: frame_events,
             cstr_by_text: DomainMap[String, u32].with_capacity(32),
             counters: counters,
         })
     }
 
     pub fn destroy(self) {
+        self.debug_dirs.drop()
         self.debug_files.drop()
         self.debug_lines.drop()
         self.debug_locals.drop()
@@ -216,6 +274,7 @@ impl ObjUnit {
         self.data_relocs.drop()
         self.unwind_infos.drop()
         self.unwind_ops.drop()
+        self.frame_events.drop()
         self.cstr_by_text.drop()
         self.counters.drop()
     }
@@ -249,13 +308,22 @@ impl ObjUnit {
         syms.index_set(u32_to_i64(id), sym)
     }
 
+    pub fn set_sym_visibility(self, id: u32, visibility: ObjSymVisibility) {
+        let mut syms = self.syms
+        let mut sym = syms.index_get(u32_to_i64(id))
+        sym.visibility = visibility
+        syms.index_set(u32_to_i64(id), sym)
+    }
+
     // Define (or upgrade from forward ExternUndef) a function symbol in `.text`.
     pub fn define_func(self, name: String, is_global: bool, offset: i64, size: i64) -> u32 {
         let kind = if is_global { ObjSymKind.GlobalFunc } else { ObjSymKind.LocalFunc }
         if let Some(existing) = self.sym_by_name.get(name) {
             let mut s = self.syms
+            let prev = s.index_get(u32_to_i64(existing))
             s.index_set(u32_to_i64(existing), ObjSymDef {
                 name: name, kind: kind, section: ObjSection.Text, offset: offset, size: size,
+                visibility: prev.visibility,
             })
             return existing
         }
@@ -303,8 +371,10 @@ impl ObjUnit {
         let kind = if is_global { ObjSymKind.GlobalData } else { ObjSymKind.LocalData }
         if let Some(existing) = self.sym_by_name.get(name) {
             let mut s = self.syms
+            let prev = s.index_get(u32_to_i64(existing))
             s.index_set(u32_to_i64(existing), ObjSymDef {
                 name: name, kind: kind, section: sec, offset: off, size: bytes.len(),
+                visibility: prev.visibility,
             })
             return Ok(existing)
         }
@@ -342,8 +412,10 @@ impl ObjUnit {
         let size = self.data.len() - base_off
         if let Some(existing) = self.sym_by_name.get(name) {
             let mut s = self.syms
+            let prev = s.index_get(u32_to_i64(existing))
             s.index_set(u32_to_i64(existing), ObjSymDef {
                 name: name, kind: kind, section: ObjSection.Data, offset: base_off, size: size,
+                visibility: prev.visibility,
             })
             return Ok(existing)
         }
@@ -365,6 +437,27 @@ impl ObjUnit {
         let mut rec = info
         rec.ops_start = start
         rec.ops_len = count
+        self.unwind_infos.push(rec)
+    }
+
+    // Record per-function unwind info along with Win64 unwind ops and ordered CFI frame events.
+    pub fn add_unwind_with_events(self, info: ObjUnwindInfo, ops: DomainVec[ObjUnwindOp],
+                                  events: DomainVec[ObjFrameEvent]) {
+        let ops_start = i64_to_u32(self.unwind_ops.len())
+        let ops_count = i64_to_u32(ops.len())
+        for i in 0..ops.len() {
+            self.unwind_ops.push(ops.index_get(i))
+        }
+        let ev_start = i64_to_u32(self.frame_events.len())
+        let ev_count = i64_to_u32(events.len())
+        for i in 0..events.len() {
+            self.frame_events.push(events.index_get(i))
+        }
+        let mut rec = info
+        rec.ops_start = ops_start
+        rec.ops_len = ops_count
+        rec.frame_events_start = ev_start
+        rec.frame_events_len = ev_count
         self.unwind_infos.push(rec)
     }
 }
