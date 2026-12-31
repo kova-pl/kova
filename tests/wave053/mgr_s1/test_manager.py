@@ -224,7 +224,7 @@ class ManagerTests(unittest.TestCase):
             path = Path(directory) / "reflected.kova"
             path.write_text("""package reflected
 import std.meta
-struct State { live: i64, other: i64 }
+pub struct State { live: i64, other: i64 }
 
 @manager_exit_lemma(kind: "reset", owner: "s", writes: "s.live")
 @ensures(s.live == 0)
