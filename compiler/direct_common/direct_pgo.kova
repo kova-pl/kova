@@ -8,6 +8,8 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_UNREACHABLE, CBPIR_OP_DEFER, CBPIR_OP_CATCH,
     CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_SUSPEND_CHUNK,
 }
+import stage1.storage.bytes.{DomainBytes}
+import stage1.direct_common.direct_obj.{ObjRelocEntry}
 import stage1.storage.vec.{DomainVec}
 
 // Avoid forming either T+F or 3*F in u64.
@@ -126,5 +128,75 @@ pub fn trace_order(cur: CbpirCursor, pod: CbpirPod, view: Option[NativePlan],
             j = preferred.index_get(j)
         }
     }
+    return Ok(void)
+}
+
+// Record closed code ranges (no implicit exit). Nested cold ranges coalesce
+// into their parent. Use a single permutation before ISA-specific relaxation.
+pub struct ColdRange {
+    start: i64,
+    end: i64,
+    before: i64,
+}
+
+pub fn record_cold(ranges: DomainVec[ColdRange], start: i64, end: i64) {
+    if end <= start { return }
+    let mut before: i64 = 0
+    while ranges.len() > 0 {
+        let prev = ranges.index_get(ranges.len() - 1)
+        if prev.start < start {
+            before = prev.before + prev.end - prev.start
+            break
+        }
+        let _ = ranges.pop()
+    }
+    ranges.push(ColdRange { start: start, end: end, before: before })
+}
+
+pub fn placed_pc(ranges: DomainVec[ColdRange], size: i64, pc: i64) -> i64 {
+    if pc >= size { return pc }
+    let mut lo: i64 = 0
+    let mut hi = ranges.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if ranges.index_get(mid).start <= pc { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return pc }
+    let r = ranges.index_get(lo - 1)
+    if pc >= r.end { return pc - r.before - (r.end - r.start) }
+    let last = ranges.index_get(ranges.len() - 1)
+    return size - last.before - (last.end - last.start) + r.before + (pc - r.start)
+}
+
+fn reloc_before(a: ObjRelocEntry, b: ObjRelocEntry) -> bool { return a.offset < b.offset }
+
+pub fn place_cold(ranges: DomainVec[ColdRange], buf: DomainBytes, base: i64,
+                  labels: DomainVec[Option[i32]], relocs: DomainVec[ObjRelocEntry]) -> Result[void, DirectError] {
+    let tmp = DomainBytes.new(); defer tmp.drop()
+    let size = buf.len()
+    let mut cursor: i64 = 0
+    for i in 0..ranges.len() {
+        let r = ranges.index_get(i)
+        tmp.append_range(buf, cursor, r.start) catch { return Err(DirectError.Encode("warm layout")) }
+        cursor = r.end
+    }
+    tmp.append_range(buf, cursor, size) catch { return Err(DirectError.Encode("warm tail")) }
+    for i in 0..ranges.len() {
+        let r = ranges.index_get(i)
+        tmp.append_range(buf, r.start, r.end) catch { return Err(DirectError.Encode("cold layout")) }
+    }
+    buf.clear()
+    buf.append_bytes(tmp) catch { return Err(DirectError.Encode("native layout")) }
+    for i in 0..labels.len() {
+        if let Some(off) = labels.index_get(i) {
+            let _ = labels.set(i, Some(builtin.truncate[i32](placed_pc(ranges, size, builtin.to[i64](off)))))
+        }
+    }
+    for i in 0..relocs.len() {
+        let mut r = relocs.index_get(i)
+        r.offset = base + placed_pc(ranges, size, r.offset - base)
+        let _ = relocs.set(i, r)
+    }
+    relocs.sort_by(reloc_before)
     return Ok(void)
 }
