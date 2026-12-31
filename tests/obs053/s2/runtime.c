@@ -287,7 +287,34 @@ static void heartbeat(void) {
     assert(!obs_live_read(i, now+100001, &sample));
 }
 
+extern void kova_obs_install(uintptr_t, uint32_t);
+static kova_obs_record_t legacy[16];
+static unsigned records;
+static void capture(uintptr_t slot) {
+    assert(records < 16);
+    legacy[records++] = *(kova_obs_record_t*)slot;
+}
+
+static void legacy_bridge(void) {
+    void (*callback)(uintptr_t) = capture;
+    kova_obs_install((uintptr_t)&callback, 0);
+    for (unsigned k = 0x1003; k <= 0x100b; ++k) {
+        obs_runtime_event(k, 7, 456, 123, high, 9);
+        kova_obs_record_t r = legacy[k - 0x1003];
+        assert(r.event_kind == k && r.task_id == 7 && r.loc_id == 456 &&
+               r.arg0 == 123 && r.arg1 == high && r.flags == 9);
+    }
+    obs_poll_frame_t f;
+    obs_poll_enter(&f, 1, 123);
+    f.identity = obs_task_identity(7, NULL);
+    obs_poll_leave(50002, 0);
+    assert(records == 11 && legacy[9].event_kind == 0x1001 && legacy[10].event_kind == 0x1002);
+    assert(legacy[9].arg1 == legacy[10].arg1 && legacy[10].arg0 == 50001 && legacy[10].task_id == 7);
+    kova_obs_install(0, 0);
+}
+
 int main(void) {
+    legacy_bridge();
     lifetime();
     assert(kova_replay_wake_decision_v1(0) == 1 && kova_replay_wake_decision_v1(1) == 1);
     assert(kova_replay_wake_decision_v1(2) == 3 && kova_replay_wake_decision_v1(3) == 3);

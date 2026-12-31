@@ -22,6 +22,8 @@ const FACT_PARK: u32 = 3
 const FACT_CLEAN: u32 = 4
 const FACT_DROP: u32 = 5
 extern "C" fn kova_execution_attach_v2(task: usize, meter: usize, id: u64, gen: u64, mode: u32) -> i32
+extern "C" fn kova_obs_legacy() -> bool
+extern "C" fn keel_exec_next_owner_id() -> u64
 extern "C" fn obs_next_incarnation() -> u64
 const T_FACTS: usize = 193
 
@@ -1209,7 +1211,12 @@ fn sl_commit_park_locked(sched: usize, task: usize, park_kind: u32, park_deadlin
     sl_charge(task, FACT_PARK)
     let gen = atomic_load_u32(task + KOVA_OBS_WAIT_GEN, .Acquire)
     if kova_obs_id != 0 {
-        kova_obs_park(sl_read[usize](task, T_ENVELOPE), gen as u64, builtin.lossy_to[u8](kova_obs_reason))
+        let channel = sl_read[u64](task, T_WAIT_CHANNEL)
+        let obj = if !unsafe { kova_obs_legacy() } { 0u64 }
+            else if atomic_load_u8(task + T_WAIT_ARMED, .Acquire) != 0 && channel != 0 { channel }
+            else if kova_obs_reason == 2 { task as u64 }
+            else { sl_read[u64](task, T_WAIT_OP) }
+        kova_obs_park(sl_read[usize](task, T_ENVELOPE), obj, gen as u64, builtin.lossy_to[u8](kova_obs_reason))
     }
     if !is_local {
         unsafe { kova_sl_tc_force_parked_locked(task) }
@@ -1861,7 +1868,8 @@ fn sl_submit_inflight(sched: usize, entry: usize, arg: usize, out: usize,
     let required = METERED && meter != 0
     if required || diagnostic {
         let mode: u32 = if required { if diagnostic { 3 } else { 1 } } else { 2 }
-        let id = unsafe { obs_next_incarnation() } | 9223372036854775808
+        let id = if unsafe { kova_obs_legacy() } { unsafe { keel_exec_next_owner_id() } }
+            else { unsafe { obs_next_incarnation() } | 9223372036854775808 }
         sl_write[u64](sl_read[usize](task, T_ENVELOPE), 0, id)
         let result = unsafe { kova_execution_attach_v2(task, meter, id, id, mode) }
         attached = result == 0 || (required && result == 1)

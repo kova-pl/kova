@@ -8,6 +8,7 @@ uint64_t obs_next_incarnation(void) {
 #include <kova/runtime/kova_obs_v3.h>
 extern uint64_t keel_monotonic_now_ns(void);
 extern bool kova_obs_active(void);
+extern bool kova_obs_legacy(void);
 extern void kova_obs_runtime_write_at(uint64_t, uintptr_t, uintptr_t, uintptr_t);
 #if !defined(_WIN32)
 #pragma weak kova_obs_runtime_write_at
@@ -297,7 +298,7 @@ void obs_mutex(uintptr_t key, uint64_t task, uint64_t generation, uint32_t site,
     obs_identity_v3_t id = obs_task_identity(task, keel_obs_task_envelope_current());
     if (action != 2)
         obs_runtime_event(action == 0 ? 0x100a : action == 1 ? 0x1009 : 0x100b,
-                          task, site, resource, generation, 0);
+                          task, site, kova_obs_legacy() ? key : resource, generation, 0);
     obs_extension_v3_t e = {.resource_id=resource, .resource_incarnation=resource, .flags=OBS_RESOURCE};
     if (action != 3) {
         if (!task || !interval(OBS_LOCK, resource, task, action == 1, &data)) return;
