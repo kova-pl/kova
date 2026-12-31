@@ -476,9 +476,13 @@ else()
 endif()
 if(TARGET keel_bootstrap_wait_core)
     # The relink reuses the object produced by the legacy bootstrap compiler.
+    set(_keel_stage1_seed_budget_override)
+    if(TARGET keel_seed_budget_override)
+        set(_keel_stage1_seed_budget_override "$<TARGET_OBJECTS:keel_seed_budget_override>")
+    endif()
     keel_link_stage1("${_keel_stage1_exe}" kova OPTIMIZED BOOTSTRAP_OBJECT LINK_RUNTIME_CORE
         RELINK_OBJECT "${_keel_stage1_dir}/kova.o"
-        LINK_INPUTS)
+        LINK_INPUTS ${_keel_stage1_seed_budget_override})
 endif()
 add_dependencies(kova kova_rt_core)
 

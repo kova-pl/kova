@@ -216,6 +216,18 @@ void keel_mem_lock_chunks(void) { keel_lightlock_lock(&chunk_gate); }
 
 void keel_mem_unlock_chunks(void) { keel_lightlock_unlock(&chunk_gate); }
 
+/* Cold-seed bootstrap override hook: non-seed binaries (self-hosted kova,
+ * obsd, and all user programs) always enforce the exact requested budget.
+ * Only bootstrap/seed_rt_core_compat.c provides a strong override. */
+#if defined(_MSC_VER)
+int64_t kova_seed_bootstrap_arena_budget_override_default(int64_t budget) { return budget; }
+#pragma comment(linker, "/ALTERNATENAME:kova_seed_bootstrap_arena_budget_override=kova_seed_bootstrap_arena_budget_override_default")
+#elif defined(__GNUC__) || defined(__clang__)
+__attribute__((weak)) int64_t kova_seed_bootstrap_arena_budget_override(int64_t budget) { return budget; }
+#else
+int64_t kova_seed_bootstrap_arena_budget_override(int64_t budget) { return budget; }
+#endif
+
 #if defined(KOVA_RT_COMPILE_ASAN)
 bool keel_mem_asan_active(void) { return true; }
 void keel_mem_asan_poison(void* addr, size_t size) {

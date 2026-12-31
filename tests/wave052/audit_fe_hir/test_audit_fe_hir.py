@@ -361,6 +361,93 @@ class TestAuditFeHir(unittest.TestCase):
                 self.assertEqual(card.get("slug"), slug, card)
                 self.assertTrue(card.get("invariant") and card.get("wrong") and card.get("right"), card)
 
+    # ── F1–F4 iterative DFS type-walker regressions ──
+    def test_f1_depth_revisit_suspend_sig_builds_and_runs(self) -> None:
+        # Leaf is first reached at depth 5 (so Mid.cb sits at depth 7 > 6),
+        # then revisited at depth 1 (so Mid.cb sits at depth 3 <= 6).
+        lib = self.tmp / "f1lib"
+        app = self.tmp / "f1app"
+        lib.mkdir()
+        app.mkdir()
+        (lib / "mod.kova").write_text('Mod { name: "f1lib", version: "0.1.0" }\n', encoding="utf-8")
+        (lib / "lib.kova").write_text(
+            "package f1lib\n"
+            "pub struct Mid { pub cb: fn(i64) -> i64 }\n"
+            "pub struct Leaf { pub m: Mid }\n"
+            "pub struct D4 { pub v: Leaf }\n"
+            "pub struct D3 { pub v: D4 }\n"
+            "pub struct D2 { pub v: D3 }\n"
+            "pub struct D1 { pub v: D2 }\n"
+            "pub struct Root { pub deep: D1, pub shallow: Leaf }\n"
+            "pub fn invoke(r: Root, x: i64) -> i64 {\n"
+            "    return (r.shallow.m.cb)(x)\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (app / "mod.kova").write_text(
+            'Mod { name: "f1app", version: "0.1.0", deps: { f1lib: { path: "../f1lib" } } }\n',
+            encoding="utf-8",
+        )
+        (app / "main.kova").write_text(
+            "import f1lib\n"
+            "fn add_ten(x: i64) -> i64 { return x + 10 }\n"
+            "pub fn main() -> i64 {\n"
+            "    let m = f1lib.Mid { cb: add_ten }\n"
+            "    let leaf = f1lib.Leaf { m: m }\n"
+            "    let d = f1lib.D1 { v: f1lib.D2 { v: f1lib.D3 { v: f1lib.D4 { v: leaf } } } }\n"
+            "    let r = f1lib.Root { deep: d, shallow: leaf }\n"
+            "    return f1lib.invoke(r, 32)\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        out_bin = self.tmp / "f1_bin"
+        r = run_kova("build", "main.kova", "-o", str(out_bin), cwd=app)
+        self.assertEqual(r.returncode, 0, combined(r))
+        run_res = subprocess.run([str(out_bin)], timeout=TIMEOUT_SEC)
+        self.assertEqual(run_res.returncode, 42)
+
+    def test_f2_duplicate_non_borrow_at_depth_gt_64_passes(self) -> None:
+        # `u8` is seen first at depth 1 (`L64.first`), then revisited at depth 65 (`L0.a`).
+        # Duplicate check must run BEFORE the depth > 64 fail-closed check.
+        lines = ["struct L0 { a: u8 }"]
+        for i in range(1, 64):
+            lines.append(f"struct L{i} {{ v: L{i - 1} }}")
+        lines.append("struct L64 { first: u8, v: L63 }")
+        val = "L0 { a: 7 }"
+        for i in range(1, 64):
+            val = f"L{i} {{ v: {val} }}"
+        val = f"L64 {{ first: 1, v: {val} }}"
+        lines.append("fn make_deep() -> L64 {")
+        lines.append("    let mut buf: [u8; 2] = [1, 2]")
+        lines.append("    let _ = buf.as_mut_slice()")
+        lines.append(f"    return {val}")
+        lines.append("}")
+        lines.append("pub fn main() -> void { let _ = make_deep() }")
+        src = self.tmp / "f2_dup_depth65.kova"
+        src.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        r = run_kova("check", str(src))
+        self.assertEqual(r.returncode, 0, combined(r))
+
+    def test_f3_f4_wide_struct_1025_fields_passes(self) -> None:
+        # A 1,025-field struct of `u8` uses only 2 DFS cursor frames and 2 visited entries;
+        # it must not overflow any fixed pending-child worklist or fail closed as borrowing.
+        n = 1025
+        fields = ", ".join(f"f{i}: u8" for i in range(n))
+        inits = ", ".join(f"f{i}: 0" for i in range(n))
+        src = self.tmp / "f3_f4_wide_1025.kova"
+        src.write_text(
+            f"struct Wide {{ {fields} }}\n"
+            "fn make_wide() -> Wide {\n"
+            "    let mut buf: [u8; 2] = [1, 2]\n"
+            "    let _ = buf.as_mut_slice()\n"
+            f"    return Wide {{ {inits} }}\n"
+            "}\n"
+            "pub fn main() -> void { let _ = make_wide() }\n",
+            encoding="utf-8",
+        )
+        r = run_kova("check", str(src))
+        self.assertEqual(r.returncode, 0, combined(r))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
