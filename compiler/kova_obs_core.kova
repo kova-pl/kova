@@ -273,7 +273,23 @@ fn obs_frame_header(data: []u8) -> Result[KovaObsHeader, String] {
         flags: obs_read_le(data,124,4), first_seq: first })
 }
 
+// RFC §10.1. Keep validity bits alongside their fields until the
+// consumer has checked the requirements of the particular handoff.
+pub struct KovaObsExtension {
+    pub flags: u64, pub ticket: u64, pub resource: u64, pub incarnation: u64,
+    pub wait_gen: u64, pub parent_seq: u64, pub parent_worker: u64, pub parent_binding: u64,
+}
+
+fn obs_extension(data: []u8, at: i64) -> KovaObsExtension {
+    return KovaObsExtension { flags: obs_read_le(data,at+78,2),
+        ticket: obs_read_le(data,at,8), resource: obs_read_le(data,at+8,8),
+        incarnation: obs_read_le(data,at+16,8), wait_gen: obs_read_le(data,at+24,8),
+        parent_seq: obs_read_le(data,at+48,8), parent_worker: obs_read_le(data,at+64,4),
+        parent_binding: obs_read_le(data,at+68,4) }
+}
+
 pub struct KovaObsRecord {
+    pub seq: u64, pub binding: u64, pub process: u64, pub extension: Option[KovaObsExtension],
     pub ticks: u64, pub kind: u16, pub flags: u16, pub task_id: u32,
     pub task_id64: u64, pub incarnation: u64, pub loc_id: u32, pub arg0: u64, pub arg1: u64,
 }
@@ -284,6 +300,7 @@ pub struct DecodedObsTime {
 }
 
 pub struct DecodedObsEvent {
+    pub process: u64, pub extension: Option[KovaObsExtension],
     pub time: DecodedObsTime, pub seq: u64, pub worker: u64, pub binding: u64,
     pub kind: u16, pub flags: u16, pub task_id: u64, pub incarnation: u64, pub loc_id: u32, pub arg0: u64, pub arg1: u64,
 }
@@ -327,6 +344,7 @@ fn kobs_decode_frame(data: []u8, history: []u8, mut events: Vec[DecodedObsEvent]
     let mut known = if v3 { obs_read_le(data,152,4) == 1 } else { h.first_seq == 0 }
     let mut epoch = if v3 { obs_read_le(data,136,8) } else { h.origin_ticks }
     let binding = if v3 { obs_read_le(data,232,4) } else { 0 }
+    let process = if v3 { obs_read_le(data,192,8) } else { 0 }
     let mut continuous = true
     let mut seq = h.first_seq
     while seq < h.next_seq {
@@ -371,7 +389,12 @@ fn kobs_decode_frame(data: []u8, history: []u8, mut events: Vec[DecodedObsEvent]
             } else if v3 { time.reason = 3 }
         }
         if v3 && time.unix_ns.is_none() { flags |= 0x200 }
-        events.push(DecodedObsEvent { time: time, seq: seq, worker: h.worker_id, binding: binding,
+        // obs_v3_validate checked both table counts and the full extent.
+        let extension: Option[KovaObsExtension] = if v3 && (flags & 0x8000) != 0 {
+            let base = 256 + builtin.lossy_to[i64](h.next_seq-h.first_seq)*96
+            Some(obs_extension(data,base+builtin.lossy_to[i64](seq-h.first_seq)*80))
+        } else { None }
+        events.push(DecodedObsEvent { process: process, extension: extension, time: time, seq: seq, worker: h.worker_id, binding: binding,
             kind: kind, flags: flags, task_id: task, incarnation: incarnation,
             loc_id: builtin.lossy_to[u32](obs_read_le(data,at+12,4)), arg0: arg0, arg1: obs_read_le(data,at+24,8) })
         seq += 1
@@ -461,7 +484,8 @@ pub fn kova_obs_decode_worker(data: []u8, worker: Option[u64], mut events: Vec[K
     }
     for ev in timed.as_slice() {
         let Some(ticks) = ev.time.ticks else { return Err("timing_unknown") }
-        events.push(KovaObsRecord { ticks: ticks, kind: ev.kind, flags: ev.flags,
+        events.push(KovaObsRecord { seq: ev.seq, binding: ev.binding, process: ev.process,
+            extension: ev.extension, ticks: ticks, kind: ev.kind, flags: ev.flags,
             task_id: if ev.task_id <= 0xffffffff { builtin.lossy_to[u32](ev.task_id) } else { 0 },
             task_id64: ev.task_id, incarnation: ev.incarnation, loc_id: ev.loc_id, arg0: ev.arg0, arg1: ev.arg1 })
     }
@@ -471,6 +495,10 @@ pub fn kova_obs_decode_worker(data: []u8, worker: Option[u64], mut events: Vec[K
 pub fn kova_obs_event_name(kind: u16) -> String {
     if kind == 1 { return "time_epoch" }
     if kind == 2 { return "ring_freeze" }
+    if kind == 0x110a { return "completion_win" }
+    if kind == 0x110b { return "runnable_commit" }
+    if kind == 0x111b { return "clock_discontinuity" }
+    if kind == 0x111c { return "coverage_gap" }
     if kind == 0x100c { return "poll_duration" }
     if kind >= 0x1001 && kind <= 0x100b {
         let names = ["poll_begin","poll_end","park","unpark","cancel_root","cancel_cascade",
