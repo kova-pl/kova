@@ -750,10 +750,10 @@ static void append(obs_writer_t *w, kova_obs_record_t r, const obs_identity_v3_t
     } else ++f->record_count;
     uint64_t gen = 1 + (w->header.next_seq - f->segment_begin_seq) / obs.slots;
     s->ids[i] = (obs_identity_v3_t){0};
-    if (id && gen < (1u << 18)) {
-        s->ids[i] = *id;
+    if ((id || r.task_id) && gen < (1u << 18)) {
+        s->ids[i] = id ? *id : (obs_identity_v3_t){.task_id64=r.task_id};
         s->ids[i].token = r.task_id = ((uint32_t)gen << 14) | i;
-    } else if (id) {
+    } else if (id || r.task_id) {
         r.task_id = 0;
         r.flags |= KOVA_OBS_IDENTITY_UNKNOWN;
     }
@@ -952,7 +952,14 @@ static void snapshot_push(obs_snapshot_t *snap, kova_obs_record_t rec) {
 }
 
 void obs_snapshot_append(obs_snapshot_t *snap, const kova_obs_header_v3_t *f,
-                         uint32_t ordinal, kova_obs_record_t record) {
+                         uint32_t ordinal, kova_obs_record_t record, const obs_identity_v3_t *id) {
+    // Legacy snapshots can represent only 32-bit task IDs.
+    if (record.task_id) {
+        if (id->token != record.task_id || id->task_id64 > UINT32_MAX) {
+            record.flags |= KOVA_OBS_IDENTITY_UNKNOWN;
+            record.task_id = 0;
+        } else record.task_id = (uint32_t)id->task_id64;
+    }
     if (!snap->out->capacity) return;
     if (!ordinal) {
         uint64_t anchor = f->retained.valid ? f->retained.epoch_ticks : 0;
@@ -1012,7 +1019,7 @@ bool kova_obs_ring_read_worker_snapshot(uint32_t id, kova_obs_decoded_snapshot_t
             after = best->frame.segment_gen;
             for (uint32_t j = 0; j < best->frame.record_count; ++j) {
                 uint32_t i = best->frame.record_count == obs.slots ? obs_index(best, j) : j;
-                obs_snapshot_append(&snap, &best->frame, j, best->records[i]);
+                obs_snapshot_append(&snap, &best->frame, j, best->records[i], &best->ids[i]);
             }
         }
         obs_snapshot_finish(&snap);

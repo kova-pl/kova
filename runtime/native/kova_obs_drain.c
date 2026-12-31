@@ -635,13 +635,20 @@ static bool read_worker(const char *path, uint32_t worker, bool single, kova_obs
         out->header = f.base;
         ok = true;
         if (!out->capacity) continue;
-        for (uint32_t j = 0; j < f.record_count; ++j) {
-            kova_obs_record_t record;
-            if (fread(&record, sizeof(record), 1, file) != 1) {
+        for (uint32_t j = 0; j < f.record_count;) {
+            kova_obs_record_t records[128];
+            obs_identity_v3_t ids[128];
+            uint32_t n = f.record_count - j;
+            if (n > 128) n = 128;
+            long start = (long)e->offset + 256;
+            if (fseek(file, start + 32*j, SEEK_SET) || fread(records, 32, n, file) != n ||
+                fseek(file, start + 32*f.record_count + 64*j, SEEK_SET) || fread(ids, 64, n, file) != n) {
                 ok = false;
                 goto done;
             }
-            obs_snapshot_append(&snap, &f, j, record);
+            for (uint32_t k = 0; k < n; ++k)
+                obs_snapshot_append(&snap, &f, j+k, records[k], &ids[k]);
+            j += n;
         }
     }
     if (ok) obs_snapshot_finish(&snap);

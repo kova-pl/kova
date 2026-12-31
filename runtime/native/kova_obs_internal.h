@@ -104,7 +104,7 @@ typedef struct {
     uint64_t first_epoch, epoch;
 } obs_snapshot_t;
 void obs_snapshot_append(obs_snapshot_t *snap, const kova_obs_header_v3_t *f,
-                         uint32_t ordinal, kova_obs_record_t record);
+                         uint32_t ordinal, kova_obs_record_t record, const obs_identity_v3_t *id);
 void obs_snapshot_finish(obs_snapshot_t *snap);
 bool obs_bundle_decode_single(const char *path, kova_obs_decoded_snapshot_t *out);
 // Fault injection for the native clock tests, set before starting the pool.

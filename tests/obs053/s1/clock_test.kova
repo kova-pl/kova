@@ -1,4 +1,4 @@
-import stage1.kova_obs_core.{DecodedObsEvent, kova_obs_decode_timed}
+import stage1.kova_obs_core.{DecodedObsEvent, KovaObsRecord, kova_obs_decode, kova_obs_decode_timed}
 import stage1.kova_obs_bundle.{obs_crc, obs_v3_validate, obs_bundle_validate}
 import stage1.obs_client.{obs_write_le}
 import std.bytes.{Bytes}
@@ -95,4 +95,72 @@ fn check_bundle(frame: []u8) {
     assert(obs_write_le(mut b,112,8,560))
     assert(obs_write_le(mut b,384,4,18))
     assert(obs_bundle_validate(b.as_slice()).is_err())
+}
+
+// Two one-record segments reuse the first physical identity slot.
+@test
+fn segment_local_identity() {
+    let mut b = Bytes.new()
+    defer b.drop()
+    for _ in 0..1240 { b.push_byte(0) catch { assert(false); return } }
+    assert(obs_write_le(mut b,0,8,0x00000001444e424b))
+    assert(obs_write_le(mut b,32,4,3))
+    assert(obs_write_le(mut b,36,4,32))
+    assert(obs_write_le(mut b,40,8,1240))
+    let crc = obs_crc(b.as_slice()[0..64],60)
+    assert(obs_write_le(mut b,60,4,crc))
+    for i in 0..2 {
+        let at = 160 + i*432
+        let seq = builtin.lossy_to[u64](i)
+        assert(obs_write_le(mut b,at,8,0x0100000353424f4b))
+        assert(obs_write_le(mut b,at+12,4,3))
+        assert(obs_write_le(mut b,at+56,8,1000000000))
+        assert(obs_write_le(mut b,at+64,8,seq+1))
+        assert(obs_write_le(mut b,at+108,4,256))
+        assert(obs_write_le(mut b,at+120,2,32))
+        assert(obs_write_le(mut b,at+128,8,seq))
+        assert(obs_write_le(mut b,at+136,8,100))
+        assert(obs_write_le(mut b,at+144,8,0xffffffffffffffff))
+        assert(obs_write_le(mut b,at+200,8,seq+1))
+        assert(obs_write_le(mut b,at+216,8,seq))
+        for pos in [122,152,232,236,240,244] { assert(obs_write_le(mut b,at+pos,2,1)) }
+        let sum = obs_crc(b.as_slice()[at..at+256],252)
+        assert(obs_write_le(mut b,at+252,4,sum))
+        assert(obs_write_le(mut b,at+260,2,0x1003))
+        assert(obs_write_le(mut b,at+264,4,0x4000))
+        assert(obs_write_le(mut b,at+288,8,0x100000001+seq))
+        assert(obs_write_le(mut b,at+296,8,70+seq))
+        assert(obs_write_le(mut b,at+344,4,0x4000))
+        let entry = 64 + i*32
+        assert(obs_write_le(mut b,entry,2,1))
+        assert(obs_write_le(mut b,entry+8,4,1))
+        let body = obs_crc(b.as_slice()[at..at+432],-4)
+        assert(obs_write_le(mut b,entry+12,4,body))
+        assert(obs_write_le(mut b,entry+16,8,builtin.lossy_to[u64](at)))
+        assert(obs_write_le(mut b,entry+24,8,432))
+    }
+    assert(obs_write_le(mut b,128,2,2))
+    assert(obs_write_le(mut b,144,8,1024))
+    assert(obs_write_le(mut b,152,8,216))
+    assert(obs_write_le(mut b,1024,8,0x0060000133564f43))
+    for pos in [1040,1044,1048,1052] { assert(obs_write_le(mut b,pos,4,1)) }
+    assert(obs_write_le(mut b,1056,4,2))
+    let coverage = obs_crc(b.as_slice()[1024..1240],-4)
+    assert(obs_write_le(mut b,140,4,coverage))
+    let mut events = Vec[DecodedObsEvent].new()
+    defer events.drop()
+    assert(kova_obs_decode_timed(b.as_slice(),None,mut events).is_ok())
+    assert(events.len() == 2)
+    assert(events.index_get(0).task_id == 0x100000001 && events.index_get(0).incarnation == 70)
+    assert(events.index_get(1).task_id == 0x100000002 && events.index_get(1).incarnation == 71)
+    let mut records = Vec[KovaObsRecord].new()
+    defer records.drop()
+    assert(kova_obs_decode(b.as_slice(),mut records).is_ok())
+    assert(records.index_get(1).task_id64 == 0x100000002 && records.index_get(1).incarnation == 71)
+    for token in [0,0x4001,0x8000] {
+        assert(obs_write_le(mut b,504,4,builtin.lossy_to[u64](token)))
+        assert(kova_obs_decode_timed(b.as_slice()[160..592],None,mut events).is_ok())
+        let ev = events.index_get(events.len()-1)
+        assert(ev.task_id == 0 && ev.incarnation == 0 && (ev.flags & 0x100) != 0)
+    }
 }

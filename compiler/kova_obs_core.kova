@@ -275,7 +275,7 @@ fn obs_frame_header(data: []u8) -> Result[KovaObsHeader, String] {
 
 pub struct KovaObsRecord {
     pub ticks: u64, pub kind: u16, pub flags: u16, pub task_id: u32,
-    pub loc_id: u32, pub arg0: u64, pub arg1: u64,
+    pub task_id64: u64, pub incarnation: u64, pub loc_id: u32, pub arg0: u64, pub arg1: u64,
 }
 
 pub struct DecodedObsTime {
@@ -285,7 +285,7 @@ pub struct DecodedObsTime {
 
 pub struct DecodedObsEvent {
     pub time: DecodedObsTime, pub seq: u64, pub worker: u64, pub binding: u64,
-    pub kind: u16, pub flags: u16, pub task_id: u32, pub loc_id: u32, pub arg0: u64, pub arg1: u64,
+    pub kind: u16, pub flags: u16, pub task_id: u64, pub incarnation: u64, pub loc_id: u32, pub arg0: u64, pub arg1: u64,
 }
 
 fn kobs_decode_frame(data: []u8, mut events: Vec[DecodedObsEvent]) -> Result[KovaObsHeader, String] {
@@ -301,7 +301,25 @@ fn kobs_decode_frame(data: []u8, mut events: Vec[DecodedObsEvent]) -> Result[Kov
         let at = if v3 { 256 + builtin.lossy_to[i64](seq-h.first_seq)*32 }
             else { 128 + builtin.lossy_to[i64](seq % h.slot_count)*32 }
         let kind = builtin.lossy_to[u16](obs_read_le(data,at+4,2))
-        let flags = builtin.lossy_to[u16](obs_read_le(data,at+6,2))
+        let mut flags = builtin.lossy_to[u16](obs_read_le(data,at+6,2))
+        let token = obs_read_le(data,at+8,4)
+        let mut task = token
+        let mut incarnation: u64 = 0
+        if v3 {
+            // Tables are persisted in retained sequence order. The token
+            // still names the original physical slot and its wrap count.
+            let row = 256 + builtin.lossy_to[i64](h.next_seq-h.first_seq)*32 +
+                builtin.lossy_to[i64](seq-h.first_seq)*64
+            let pos = seq - obs_read_le(data,216,8)
+            if token == 0 || (flags & 0x100) != 0 || obs_read_le(data,row+56,4) != token ||
+                (token & 0x3fff) != pos % h.slot_count || (token >> 14) != 1 + pos / h.slot_count {
+                task = 0
+                flags |= 0x100
+            } else {
+                task = obs_read_le(data,row,8)
+                incarnation = obs_read_le(data,row+8,8)
+            }
+        }
         let arg0 = obs_read_le(data,at+16,8)
         let delta = obs_read_le(data,at,4)
         if kind == 1 {
@@ -329,7 +347,7 @@ fn kobs_decode_frame(data: []u8, mut events: Vec[DecodedObsEvent]) -> Result[Kov
         let time = DecodedObsTime { ticks: ticks, clock_generation: generation,
             uncertainty_ns: uncertainty, reason: if ticks.is_none() { 1 } else { 0 } }
         events.push(DecodedObsEvent { time: time, seq: seq, worker: h.worker_id, binding: binding,
-            kind: kind, flags: flags, task_id: builtin.lossy_to[u32](obs_read_le(data,at+8,4)),
+            kind: kind, flags: flags, task_id: task, incarnation: incarnation,
             loc_id: builtin.lossy_to[u32](obs_read_le(data,at+12,4)), arg0: arg0, arg1: obs_read_le(data,at+24,8) })
         seq += 1
     }
@@ -397,7 +415,8 @@ pub fn kova_obs_decode(data: []u8, mut events: Vec[KovaObsRecord]) -> Result[Kov
     for ev in timed.as_slice() {
         let Some(ticks) = ev.time.ticks else { return Err("timing_unknown") }
         events.push(KovaObsRecord { ticks: ticks, kind: ev.kind, flags: ev.flags,
-            task_id: ev.task_id, loc_id: ev.loc_id, arg0: ev.arg0, arg1: ev.arg1 })
+            task_id: if ev.task_id <= 0xffffffff { builtin.lossy_to[u32](ev.task_id) } else { 0 },
+            task_id64: ev.task_id, incarnation: ev.incarnation, loc_id: ev.loc_id, arg0: ev.arg0, arg1: ev.arg1 })
     }
     return Ok(h)
 }
