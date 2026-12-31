@@ -621,7 +621,7 @@ endif()
         # Until typed annotation metadata is available fail closed on any
         # protected root instead of dropping individual source attributes.
         file(STRINGS "${piece}" protected REGEX "@(no_pgo|constant_time|sensitive)")
-        if(protected OR name MATCHES "^(core_domain|obs_kpgo|mem_perf_counters)$")
+        if(protected OR name STREQUAL "obs_kpgo")
             set(excluded true)
         endif()
         set(launch)

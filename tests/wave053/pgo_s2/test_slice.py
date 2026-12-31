@@ -167,7 +167,10 @@ class Profiles(Scratch):
             del self.env["KOVA_EMIT_LLVM_DIR"]
         entry = sorted(ir_dir.glob("pkg_*.ll"))[-1]
         for stem in ("wait", "use", "excluded"):
-            shutil.copyfile(entry, self.work / (stem + ".ll"))
+            # LLVM may quote linkage identities (in particular generic names).
+            symbol = "kova_fn_rt_sync_wait_core_exports__wait_id"
+            text = entry.read_text().replace("@" + symbol + "(", '@"' + symbol + '"(')
+            (self.work / (stem + ".ll")).write_text(text)
         self.run_tool(KOVA, "build", "--opt=0", HERE / "archive.kova", "-o", "archive")
         self.run_tool("./archive")
         train = (self.work / "wait.patched.ll").read_text()
