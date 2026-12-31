@@ -12,11 +12,12 @@ pub struct ObsdPoolLimits {
 pub struct SessionToken { pub slot: u32, pub generation: u32, }
 
 pub fn obsd_pool_defaults() -> ObsdPoolLimits {
-    return ObsdPoolLimits { sessions: 64, handshakes: 16, interactive_workers: 8,
+    return ObsdPoolLimits { sessions: 64, handshakes: OBSD_MAX_HANDSHAKES, interactive_workers: 8,
         capture_workers: 4, bulk_workers: 2, discovery_workers: 8, audit_entries: 1024,
         session_bytes: 1048576, total_bytes: 536870912 }
 }
 
+const OBSD_MAX_HANDSHAKES: u32 = 8
 const OBSD_MAIN_BYTES: u64 = 16777216
 const OBSD_WORK_BYTES: u64 = 8388608
 const OBSD_DISCOVERY_BYTES: u64 = 1048576
@@ -26,7 +27,8 @@ const OBSD_DISCOVERY_BYTES: u64 = 1048576
 // The fixed allowance covers the audit ring, writer, manifests and lane data.
 // Leave the index service its entire allowance even without an open index.
 fn obsd_pool_fits(limits: ObsdPoolLimits) -> bool {
-    if limits.sessions != 64 || limits.audit_entries != 1024 || limits.handshakes > limits.sessions ||
+    if limits.sessions != 64 || limits.audit_entries != 1024 ||
+        limits.handshakes == 0 || limits.handshakes > OBSD_MAX_HANDSHAKES ||
         limits.session_bytes != 1048576 || limits.capture_workers < 2 { return false }
     let workers = builtin.to[u64](limits.interactive_workers) + builtin.to[u64](limits.capture_workers) +
         builtin.to[u64](limits.bulk_workers)
@@ -141,10 +143,9 @@ fn obsd_lane_join(address: i64, started: i64) {
     __free_state(lane.threads); __free_state(lane.cursor); __free_state(address)
 }
 
-// The acceptor owns these tokens until enough data is available for a
-// TLS record header. FIONREAD reports one on empty sockets on this PAL.
-// Keep eight additional carriers for stalls later in TLS or request framing.
-extern "C" fn kova_pal_socket_readable(fd: i64) -> usize
+// Keep incomplete records on the acceptor until the greeting deadline.
+// Peek without consuming the bytes that TLS needs for authentication.
+extern "C" fn kova_tcp_step_recv(fd: i64, data: usize, length: i32, peek: bool) -> i64
 struct ObsdGreeting { token: SessionToken, stream: i64, deadline: u64, }
 struct ObsdGreetings { entries: [64]ObsdGreeting, count: i64, }
 fn obsd_greetings() -> ObsdGreetings {
@@ -158,16 +159,30 @@ impl ObsdGreetings {
     }
     fn dispatch(mut self, sessions: ObsdSessions, lane: i64) {
         let now = obsd_now()
+        // One TLSPlaintext header and at most 2^14 bytes, shared across peers.
+        let mut record: [16389]u8 = [0; 16389]
         let mut kept = 0
         for i in 0..self.count {
             let pending = self.entries[i]
-            if lane != 0 && now < pending.deadline {
-                if unsafe { kova_pal_socket_readable(pending.stream) } < 5 {
+            let active = lane != 0 && now < pending.deadline
+            // On expiry drain the partial record to avoid resetting the peer.
+            let n = unsafe { kova_tcp_step_recv(pending.stream, builtin.addr(builtin.stack_addr(record)), 16389, active) }
+            if active {
+                // Retry interrupted and would-block reads. EOF and fatal
+                // errors release the slot immediately.
+                let mut pending_data = n == -2 || n == -3 || (n > 0 && n < 5)
+                if n >= 5 {
+                    let length = builtin.to[i64](record[3]) * 256 + builtin.to[i64](record[4])
+                    if record[0] == 22 && length > 0 && length <= 16384 {
+                        pending_data = n < 5 + length
+                        if !pending_data && obsd_submit(lane, pending.token) { continue }
+                    }
+                }
+                if pending_data {
                     self.entries[kept] = pending
                     kept += 1
                     continue
                 }
-                if obsd_submit(lane, pending.token) { continue }
             }
             unsafe { keel_tcp_close(pending.stream) }
             sessions.release(pending.token)

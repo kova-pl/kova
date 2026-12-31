@@ -187,6 +187,19 @@ class ConcurrentDaemon(wire.ObsdMtlsTests):
             for name in targets.names:
                 (self.uds / name).unlink()
 
+    def test_s5_partial_records_leave_room_for_fast_handshake(self):
+        self.port, _ = self.launch_daemon(self.work / "partial-records")
+        with ExitStack() as stack:
+            stalled = []
+            for _ in range(16):
+                peer = stack.enter_context(socket.create_connection((wire.HOST, self.port), timeout=1))
+                peer.sendall(b"\x16\x03\x01\x01\x00")
+                stalled.append(peer)
+            # All 16 record headers precede this fresh TLS connection in the
+            # accept queue. The RPC must finish before the one-second expiry.
+            self.assertLess(self.timed(wire.catalog_request(1, 8192)), 0.200)
+            self.assertFalse(select.select(stalled, [], [], 0)[0])
+
     def test_s5_stalled_handshakes_and_shutdown(self):
         self.port, daemon = self.launch_daemon(self.work / "sessions")
         with ExitStack() as stack:
