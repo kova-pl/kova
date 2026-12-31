@@ -1,0 +1,103 @@
+import stage1.kova_obs_latency.{Measurement, Dependency, unmeasured, latency_dag, critical_path,
+    OFFER, ADMIT, FINISH, JOIN_ALL, JOIN_ANY, CLEANUP, ALLOCATION, CASCADE_DROP,
+    PARKED_CHILD, PARKED_IO, PARKED_LOCK, EXECUTING, UNKNOWN}
+import std.collections.{Vec}
+import std.obs.capture_index.{IndexedEvent, empty_event, index_capture, PARK, RUNNABLE, DISPATCH}
+
+fn add(mut rows: Vec[IndexedEvent], task: u64, time: u64, kind: u32) {
+    let mut e = empty_event(task,builtin.lossy_to[u64](rows.len()+1),time,kind)
+    e.task.task = task
+    e.wait_gen = 1
+    e.trace.lo = 17
+    rows.push(e)
+}
+
+@test("100 ms request, CPU and overlays")
+fn golden() {
+    let ms: u64 = 1000000
+    let mut rows = Vec[IndexedEvent].new()
+    let mut m = Vec[Measurement].new()
+    defer m.drop()
+    for _ in 0..9 { m.push(unmeasured()) }
+    add(mut rows,1,0,OFFER)
+    add(mut rows,1,5*ms,ADMIT)
+    add(mut rows,1,15*ms,DISPATCH)
+    add(mut rows,1,40*ms,PARK)
+    add(mut rows,1,70*ms,RUNNABLE)
+    add(mut rows,1,75*ms,DISPATCH)
+    add(mut rows,1,75*ms,PARK)
+    add(mut rows,1,90*ms,RUNNABLE)
+    add(mut rows,1,100*ms,FINISH)
+    let fields = m.as_mut_slice()
+    fields[2].cpu_ns = Some(20*ms)
+    fields[2].clock_begin = 1
+    fields[2].clock_end = 1
+    fields[2].overlays = CLEANUP | CASCADE_DROP
+    fields[3].reason = PARKED_IO
+    fields[6].reason = PARKED_LOCK
+    fields[6].overlays = ALLOCATION
+    let idx = index_capture(move rows)
+    defer idx.drop()
+    let edges: [0]Dependency = []
+    let nodes = latency_dag(idx,m.as_slice(),edges[..])
+    defer nodes.drop()
+    let d = critical_path(idx,nodes.as_slice(),8,0,100*ms)
+    assert(d.ns[0] == 5*ms && d.ns[1] == 10*ms && d.ns[2] == 5*ms)
+    assert(d.executing_cpu == 20*ms && d.executing_descheduled == 5*ms)
+    assert(d.ns[PARKED_IO] == 30*ms && d.ns[PARKED_LOCK] == 15*ms && d.ns[UNKNOWN] == 10*ms)
+    assert(d.cleanup_overlay == 25*ms && d.cascade_drop_overlay == 25*ms && d.allocation_overlay == 15*ms)
+}
+
+@test("10000 generated join, overlap, missing evidence, cycle, migration and zero-width cases")
+fn generated_dags() {
+    for sample in 0..10000 {
+        let mut rows = Vec[IndexedEvent].new()
+        let mut m = Vec[Measurement].new()
+        defer m.drop()
+        for _ in 0..8 { m.push(unmeasured()) }
+        let k = sample%10
+        let scale = 1+builtin.lossy_to[u64](sample/10)
+        let end = if k == 0 { 0 } else { scale*15 }
+        let last = if k == 4 { 17*scale } else { 14*scale }
+        add(mut rows,1,0,DISPATCH)
+        add(mut rows,1,0,PARK)
+        add(mut rows,1,end,RUNNABLE)
+        add(mut rows,1,end,DISPATCH)
+        add(mut rows,1,end,FINISH)
+        add(mut rows,2,2*scale,DISPATCH)
+        add(mut rows,2,last,FINISH)
+        add(mut rows,3,scale,DISPATCH)
+        add(mut rows,3,if k == 7 { last } else { 8*scale },FINISH)
+        if k == 2 || k == 7 {
+            let winner = rows.as_slice()[8].id
+            rows.as_mut_slice()[2].parent = winner
+        }
+        let fields = m.as_mut_slice()
+        fields[1].reason = PARKED_CHILD
+        fields[1].dependency = if k == 2 || k == 3 || k == 7 { JOIN_ANY } else { JOIN_ALL }
+        fields[1].required = if k == 6 { 3 } else { 2 }
+        fields[5].clock_begin = 1
+        fields[5].clock_end = if k == 8 { 2 } else { 1 }
+        fields[5].cpu_ns = Some(if k == 9 { 13*scale } else { 9*scale })
+        fields[5].overlays = ALLOCATION | CLEANUP | CASCADE_DROP
+        let idx = index_capture(move rows)
+        defer idx.drop()
+        let edges = [Dependency { park: 1, start: 7, completion: 8 },
+            Dependency { park: 1, start: if k == 5 { 0 } else { 5 }, completion: if k == 5 { 4 } else { 6 } }]
+        let nodes = latency_dag(idx,m.as_slice(),edges[..])
+        defer nodes.drop()
+        let d = critical_path(idx,nodes.as_slice(),4,0,end)
+        let mut total: u64 = 0
+        for i in 0..11 { total += d.ns[i] }
+        assert(total == end)
+        assert(d.executing_cpu + d.executing_descheduled + d.executing_cpu_unknown == d.ns[EXECUTING])
+        assert(d.cascade_drop_overlay <= d.cleanup_overlay && d.cleanup_overlay <= d.ns[EXECUTING])
+        assert(d.allocation_overlay <= d.ns[EXECUTING])
+        if k == 1 || k >= 8 {
+            assert(d.ns[EXECUTING] == 12*scale && d.ns[PARKED_CHILD] == 3*scale)
+            if k >= 8 { assert(d.executing_cpu_unknown == 12*scale) }
+        } else if k == 2 || k == 7 {
+            assert(d.ns[EXECUTING] == (if k == 7 { 13*scale } else { 7*scale }))
+        } else { assert(d.ns[UNKNOWN] == end) }
+    }
+}
