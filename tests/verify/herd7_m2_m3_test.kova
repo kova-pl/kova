@@ -1,0 +1,1253 @@
+// Run with:
+//   KOVA_STD_DIR="$PWD/std" KOVA_SOURCE_ROOT="$PWD" KOVA_CACHE_DIR=/tmp/bld-053-herd7 \
+//     /tmp/kova-052-fresh/kova test tests/verify/herd7_m2_m3_test.kova
+package herd7_m2_m3_test
+
+import std.collections.{Vec}
+import stage1.verify.herd7_m2.{
+    AtomicOp,
+    BitWidth,
+    DepEdge,
+    DepKind,
+    EvalBounds,
+    EvalStatus,
+    ExtractResult,
+    FenceKind,
+    LitmusProgram,
+    LocationDecl,
+    MemoryOrder,
+    ModelId,
+    ObservationCheck,
+    ThreadGraph,
+    ValueExpr,
+    default_eval_bounds,
+    emit_litmus,
+    emit_litmus_checked,
+    empty_litmus,
+    evaluate_outcomes,
+    make_cas,
+    make_fence,
+    make_load,
+    make_location,
+    make_rmw,
+    make_store,
+    result_has_outcome,
+    validate_litmus_program,
+}
+import stage1.verify.herd7_m3.{
+    ObsMapping,
+    RefinementVerdict,
+    TargetArch,
+    TargetProgram,
+    check_target_refinement,
+    empty_target_program,
+    extract_target_to_litmus,
+    parse_target_thread_text,
+}
+
+// ---------------------------------------------------------------------------
+// Fixture builders
+// ---------------------------------------------------------------------------
+
+fn build_sb(store_ord: MemoryOrder, load_ord: MemoryOrder, with_fence: bool) -> LitmusProgram {
+    let mut p = empty_litmus("SB")
+    p.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    p.locations.push(make_location(1, "y", BitWidth.B32, 0))
+
+    let mut t0 = ThreadGraph { thread_id: 0, name: "P0", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    t0.events.push(make_store(0, 0, 0, BitWidth.B32, store_ord, ValueExpr.Const(1)))
+    if with_fence { t0.events.push(make_fence(10, 0, MemoryOrder.SeqCst, FenceKind.Full)) }
+    t0.events.push(make_load(1, 0, 1, BitWidth.B32, load_ord, 0))
+
+    let mut t1 = ThreadGraph { thread_id: 1, name: "P1", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    t1.events.push(make_store(2, 1, 1, BitWidth.B32, store_ord, ValueExpr.Const(1)))
+    if with_fence { t1.events.push(make_fence(11, 1, MemoryOrder.SeqCst, FenceKind.Full)) }
+    t1.events.push(make_load(3, 1, 0, BitWidth.B32, load_ord, 1))
+
+    p.threads.push(move t0)
+    p.threads.push(move t1)
+    p.observations.reg_ids.push(0)
+    p.observations.reg_ids.push(1)
+    p.observations.reg_names.push("r0")
+    p.observations.reg_names.push("r1")
+    p.observations.checks.push(ObservationCheck { reg_id: 0, expected_value: 0 })
+    p.observations.checks.push(ObservationCheck { reg_id: 1, expected_value: 0 })
+    return move p
+}
+
+fn build_mp(pub_ord: MemoryOrder, acq_ord: MemoryOrder) -> LitmusProgram {
+    let mut p = empty_litmus("MP")
+    p.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    p.locations.push(make_location(1, "y", BitWidth.B32, 0))
+
+    let mut t0 = ThreadGraph { thread_id: 0, name: "P0", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    t0.events.push(make_store(0, 0, 0, BitWidth.B32, MemoryOrder.Relaxed, ValueExpr.Const(1)))
+    t0.events.push(make_store(1, 0, 1, BitWidth.B32, pub_ord, ValueExpr.Const(1)))
+
+    let mut t1 = ThreadGraph { thread_id: 1, name: "P1", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    t1.events.push(make_load(2, 1, 1, BitWidth.B32, acq_ord, 0))
+    t1.events.push(make_load(3, 1, 0, BitWidth.B32, MemoryOrder.Relaxed, 1))
+
+    p.threads.push(move t0)
+    p.threads.push(move t1)
+    p.observations.reg_ids.push(0)
+    p.observations.reg_ids.push(1)
+    p.observations.reg_names.push("r0")
+    p.observations.reg_names.push("r1")
+    p.observations.checks.push(ObservationCheck { reg_id: 0, expected_value: 1 })
+    p.observations.checks.push(ObservationCheck { reg_id: 1, expected_value: 0 })
+    return move p
+}
+
+fn build_lb(load_ord: MemoryOrder, store_ord: MemoryOrder, with_ctrl: bool) -> LitmusProgram {
+    let mut p = empty_litmus("LB")
+    p.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    p.locations.push(make_location(1, "y", BitWidth.B32, 0))
+
+    let mut t0 = ThreadGraph { thread_id: 0, name: "P0", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    t0.events.push(make_load(0, 0, 0, BitWidth.B32, load_ord, 0))
+    t0.events.push(make_store(1, 0, 1, BitWidth.B32, store_ord, ValueExpr.Const(1)))
+
+    let mut t1 = ThreadGraph { thread_id: 1, name: "P1", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    t1.events.push(make_load(2, 1, 1, BitWidth.B32, load_ord, 1))
+    t1.events.push(make_store(3, 1, 0, BitWidth.B32, store_ord, ValueExpr.Const(1)))
+
+    if with_ctrl {
+        p.dependencies.push(DepEdge { from_event: 0, to_event: 1, kind: DepKind.Ctrl })
+        p.dependencies.push(DepEdge { from_event: 2, to_event: 3, kind: DepKind.Ctrl })
+    }
+
+    p.threads.push(move t0)
+    p.threads.push(move t1)
+    p.observations.reg_ids.push(0)
+    p.observations.reg_ids.push(1)
+    p.observations.reg_names.push("r0")
+    p.observations.reg_names.push("r1")
+    p.observations.checks.push(ObservationCheck { reg_id: 0, expected_value: 1 })
+    p.observations.checks.push(ObservationCheck { reg_id: 1, expected_value: 1 })
+    return move p
+}
+
+fn build_iriw(store_ord: MemoryOrder, load_ord: MemoryOrder) -> LitmusProgram {
+    let mut p = empty_litmus("IRIW")
+    p.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    p.locations.push(make_location(1, "y", BitWidth.B32, 0))
+
+    let mut t0 = ThreadGraph { thread_id: 0, name: "P0", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    t0.events.push(make_store(0, 0, 0, BitWidth.B32, store_ord, ValueExpr.Const(1)))
+
+    let mut t1 = ThreadGraph { thread_id: 1, name: "P1", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    t1.events.push(make_store(1, 1, 1, BitWidth.B32, store_ord, ValueExpr.Const(1)))
+
+    let mut t2 = ThreadGraph { thread_id: 2, name: "P2", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    t2.events.push(make_load(2, 2, 0, BitWidth.B32, load_ord, 0))
+    t2.events.push(make_load(3, 2, 1, BitWidth.B32, load_ord, 1))
+
+    let mut t3 = ThreadGraph { thread_id: 3, name: "P3", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    t3.events.push(make_load(4, 3, 1, BitWidth.B32, load_ord, 2))
+    t3.events.push(make_load(5, 3, 0, BitWidth.B32, load_ord, 3))
+
+    p.threads.push(move t0)
+    p.threads.push(move t1)
+    p.threads.push(move t2)
+    p.threads.push(move t3)
+    p.observations.reg_ids.push(0)
+    p.observations.reg_ids.push(1)
+    p.observations.reg_ids.push(2)
+    p.observations.reg_ids.push(3)
+    p.observations.checks.push(ObservationCheck { reg_id: 0, expected_value: 1 })
+    p.observations.checks.push(ObservationCheck { reg_id: 1, expected_value: 0 })
+    p.observations.checks.push(ObservationCheck { reg_id: 2, expected_value: 1 })
+    p.observations.checks.push(ObservationCheck { reg_id: 3, expected_value: 0 })
+    return move p
+}
+
+fn is_complete(status: EvalStatus) -> bool {
+    match status {
+        EvalStatus.Complete => { return true }
+        _ => { return false }
+    }
+}
+
+fn is_inconclusive(status: EvalStatus) -> bool {
+    match status {
+        EvalStatus.Inconclusive(_r) => { return true }
+        _ => { return false }
+    }
+}
+
+fn is_unsupported(res: ExtractResult) -> bool {
+    match res {
+        ExtractResult.Unsupported(_r) => { return true }
+        _ => { return false }
+    }
+}
+
+fn is_refined(v: RefinementVerdict) -> bool {
+    match v {
+        RefinementVerdict.Refined(_s) => { return true }
+        _ => { return false }
+    }
+}
+
+fn is_counterexample_with(v: RefinementVerdict, expected_key: String) -> bool {
+    match v {
+        RefinementVerdict.Counterexample(key, _msg) => { return key == expected_key }
+        _ => { return false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Classic Litmus Suite under all 3 versioned models
+// ---------------------------------------------------------------------------
+
+@test("SB: relaxed allows (0,0) on all 3 models; SeqCst/fence forbids (0,0)")
+fn test_sb_litmus() {
+    let b = default_eval_bounds()
+    let sb_c11_rlx = evaluate_outcomes(build_sb(MemoryOrder.Relaxed, MemoryOrder.Relaxed, false), ModelId.KovaSourceC11_v1, b)
+    let sb_tso_rlx = evaluate_outcomes(build_sb(MemoryOrder.Relaxed, MemoryOrder.Relaxed, false), ModelId.X86_TSO_v1, b)
+    let sb_arm_rlx = evaluate_outcomes(build_sb(MemoryOrder.Relaxed, MemoryOrder.Relaxed, false), ModelId.ARM64_v8_v1, b)
+    assert(is_complete(sb_c11_rlx.status))
+    assert(is_complete(sb_tso_rlx.status))
+    assert(is_complete(sb_arm_rlx.status))
+    assert(sb_c11_rlx.observation_matched)
+    assert(sb_tso_rlx.observation_matched)
+    assert(sb_arm_rlx.observation_matched)
+
+    let sb_c11_sc = evaluate_outcomes(build_sb(MemoryOrder.SeqCst, MemoryOrder.SeqCst, false), ModelId.KovaSourceC11_v1, b)
+    let sb_c11_fence = evaluate_outcomes(build_sb(MemoryOrder.Relaxed, MemoryOrder.Relaxed, true), ModelId.KovaSourceC11_v1, b)
+    let sb_tso_fence = evaluate_outcomes(build_sb(MemoryOrder.Relaxed, MemoryOrder.Relaxed, true), ModelId.X86_TSO_v1, b)
+    let sb_arm_fence = evaluate_outcomes(build_sb(MemoryOrder.Relaxed, MemoryOrder.Relaxed, true), ModelId.ARM64_v8_v1, b)
+    assert(!sb_c11_sc.observation_matched)
+    assert(!sb_c11_fence.observation_matched)
+    assert(!sb_tso_fence.observation_matched)
+    assert(!sb_arm_fence.observation_matched)
+}
+
+@test("MP: Rel/Acq forbids (1,0); relaxed allows (1,0) on C11/ARM64 but forbids on x86-TSO")
+fn test_mp_litmus() {
+    let b = default_eval_bounds()
+    let mp_c11_ra = evaluate_outcomes(build_mp(MemoryOrder.Release, MemoryOrder.Acquire), ModelId.KovaSourceC11_v1, b)
+    let mp_arm_ra = evaluate_outcomes(build_mp(MemoryOrder.Release, MemoryOrder.Acquire), ModelId.ARM64_v8_v1, b)
+    let mp_tso_ra = evaluate_outcomes(build_mp(MemoryOrder.Release, MemoryOrder.Acquire), ModelId.X86_TSO_v1, b)
+    assert(is_complete(mp_c11_ra.status))
+    assert(is_complete(mp_arm_ra.status))
+    assert(is_complete(mp_tso_ra.status))
+    assert(!mp_c11_ra.observation_matched)
+    assert(!mp_arm_ra.observation_matched)
+    assert(!mp_tso_ra.observation_matched)
+
+    let mp_c11_rlx = evaluate_outcomes(build_mp(MemoryOrder.Relaxed, MemoryOrder.Relaxed), ModelId.KovaSourceC11_v1, b)
+    let mp_arm_rlx = evaluate_outcomes(build_mp(MemoryOrder.Relaxed, MemoryOrder.Relaxed), ModelId.ARM64_v8_v1, b)
+    let mp_tso_rlx = evaluate_outcomes(build_mp(MemoryOrder.Relaxed, MemoryOrder.Relaxed), ModelId.X86_TSO_v1, b)
+    assert(mp_c11_rlx.observation_matched)
+    assert(mp_arm_rlx.observation_matched)
+    assert(!mp_tso_rlx.observation_matched)
+}
+
+@test("LB and IRIW: SeqCst forbids non-SC outcomes; Rel/Acq allows IRIW weak outcome on C11/ARM64")
+fn test_lb_and_iriw_litmus() {
+    let b = default_eval_bounds()
+    // LB relaxed allows (1,1) on C11 and ARM64, forbidden on x86-TSO
+    assert(evaluate_outcomes(build_lb(MemoryOrder.Relaxed, MemoryOrder.Relaxed, false), ModelId.KovaSourceC11_v1, b).observation_matched)
+    assert(evaluate_outcomes(build_lb(MemoryOrder.Relaxed, MemoryOrder.Relaxed, false), ModelId.ARM64_v8_v1, b).observation_matched)
+    assert(!evaluate_outcomes(build_lb(MemoryOrder.Relaxed, MemoryOrder.Relaxed, false), ModelId.X86_TSO_v1, b).observation_matched)
+    // LB with ctrl dep forbids (1,1) on C11 and ARM64
+    assert(!evaluate_outcomes(build_lb(MemoryOrder.Relaxed, MemoryOrder.Relaxed, true), ModelId.KovaSourceC11_v1, b).observation_matched)
+    assert(!evaluate_outcomes(build_lb(MemoryOrder.Relaxed, MemoryOrder.Relaxed, true), ModelId.ARM64_v8_v1, b).observation_matched)
+
+    // IRIW SeqCst forbids (1,0,1,0) on all 3 models
+    assert(!evaluate_outcomes(build_iriw(MemoryOrder.SeqCst, MemoryOrder.SeqCst), ModelId.KovaSourceC11_v1, b).observation_matched)
+    assert(!evaluate_outcomes(build_iriw(MemoryOrder.SeqCst, MemoryOrder.SeqCst), ModelId.X86_TSO_v1, b).observation_matched)
+    assert(!evaluate_outcomes(build_iriw(MemoryOrder.SeqCst, MemoryOrder.SeqCst), ModelId.ARM64_v8_v1, b).observation_matched)
+
+    // IRIW Release/Acquire:
+    // - ALLOWED under KovaSourceC11_v1 (C11 Rel/Acq is non-SC)
+    // - FORBIDDEN under ARM64_v8_v1 (ARMv8-A 2017+ MCA `ob` axiom rejects it)
+    // - FORBIDDEN under X86_TSO_v1
+    assert(evaluate_outcomes(build_iriw(MemoryOrder.Release, MemoryOrder.Acquire), ModelId.KovaSourceC11_v1, b).observation_matched)
+    assert(!evaluate_outcomes(build_iriw(MemoryOrder.Release, MemoryOrder.Acquire), ModelId.ARM64_v8_v1, b).observation_matched)
+    assert(!evaluate_outcomes(build_iriw(MemoryOrder.Release, MemoryOrder.Acquire), ModelId.X86_TSO_v1, b).observation_matched)
+}
+
+@test("RMW indivisibility and CAS failure_ordering validation")
+fn test_rmw_and_cas_validation() {
+    let b = default_eval_bounds()
+    // Two concurrent FetchAdd(x, 1) starting from 0: (r0=0, r1=0) is IMPOSSIBLE due to RMW atomicity.
+    let mut p = empty_litmus("FAA_ATOM")
+    p.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    let mut t0 = ThreadGraph { thread_id: 0, name: "P0", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    t0.events.push(make_rmw(0, 0, AtomicOp.FetchAdd, 0, BitWidth.B32, MemoryOrder.Relaxed, ValueExpr.Const(1), 0))
+    let mut t1 = ThreadGraph { thread_id: 1, name: "P1", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    t1.events.push(make_rmw(1, 1, AtomicOp.FetchAdd, 0, BitWidth.B32, MemoryOrder.Relaxed, ValueExpr.Const(1), 1))
+    p.threads.push(move t0)
+    p.threads.push(move t1)
+    p.observations.reg_ids.push(0)
+    p.observations.reg_ids.push(1)
+    p.observations.checks.push(ObservationCheck { reg_id: 0, expected_value: 0 })
+    p.observations.checks.push(ObservationCheck { reg_id: 1, expected_value: 0 })
+
+    let res = evaluate_outcomes(p, ModelId.KovaSourceC11_v1, b)
+    assert(is_complete(res.status))
+    assert(!res.observation_matched)
+    assert(result_has_outcome(res, "r0=0,r1=1"))
+    assert(result_has_outcome(res, "r0=1,r1=0"))
+
+    // Invalid CAS failure_ordering = Release must be rejected fail-closed.
+    let mut bad_cas = empty_litmus("BAD_CAS_REL")
+    bad_cas.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    let mut ct = ThreadGraph { thread_id: 0, name: "P0", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    ct.events.push(make_cas(0, 0, 0, BitWidth.B32, MemoryOrder.SeqCst, MemoryOrder.Release, ValueExpr.Const(0), ValueExpr.Const(1), 0, false))
+    bad_cas.threads.push(move ct)
+    assert(is_unsupported(validate_litmus_program(bad_cas)))
+
+    // Invalid CAS failure_ordering stronger than success_ordering must be rejected.
+    let mut bad_cas2 = empty_litmus("BAD_CAS_STRENGTH")
+    bad_cas2.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    let mut ct2 = ThreadGraph { thread_id: 0, name: "P0", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    ct2.events.push(make_cas(0, 0, 0, BitWidth.B32, MemoryOrder.Acquire, MemoryOrder.SeqCst, ValueExpr.Const(0), ValueExpr.Const(1), 0, false))
+    bad_cas2.threads.push(move ct2)
+    assert(is_unsupported(validate_litmus_program(bad_cas2)))
+}
+
+// ---------------------------------------------------------------------------
+// MANDATORY M3 Refinement & Mutation-Sensitivity Gates
+// ---------------------------------------------------------------------------
+
+fn make_arm64_mp_target(p0_asm: String, p1_asm: String) -> TargetProgram {
+    let mut tgt = empty_target_program(TargetArch.AArch64, "MP_ARM64")
+    tgt.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    tgt.locations.push(make_location(1, "y", BitWidth.B32, 0))
+    let t0 = parse_target_thread_text(TargetArch.AArch64, 0, "P0", p0_asm) catch {
+        tgt.has_unsupported_inst = true
+        return move tgt
+    }
+    let t1 = parse_target_thread_text(TargetArch.AArch64, 1, "P1", p1_asm) catch {
+        tgt.has_unsupported_inst = true
+        return move tgt
+    }
+    tgt.threads.push(move t0)
+    tgt.threads.push(move t1)
+    tgt.obs_map.push(ObsMapping { source_reg_id: 0, target_thread_id: 1, target_reg_name: "w0" })
+    tgt.obs_map.push(ObsMapping { source_reg_id: 1, target_thread_id: 1, target_reg_name: "w1" })
+    return move tgt
+}
+
+fn make_x86_sb_target(p0_asm: String, p1_asm: String) -> TargetProgram {
+    let mut tgt = empty_target_program(TargetArch.X86_64, "SB_X86")
+    tgt.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    tgt.locations.push(make_location(1, "y", BitWidth.B32, 0))
+    let t0 = parse_target_thread_text(TargetArch.X86_64, 0, "P0", p0_asm) catch {
+        tgt.has_unsupported_inst = true
+        return move tgt
+    }
+    let t1 = parse_target_thread_text(TargetArch.X86_64, 1, "P1", p1_asm) catch {
+        tgt.has_unsupported_inst = true
+        return move tgt
+    }
+    tgt.threads.push(move t0)
+    tgt.threads.push(move t1)
+    tgt.obs_map.push(ObsMapping { source_reg_id: 0, target_thread_id: 0, target_reg_name: "eax" })
+    tgt.obs_map.push(ObsMapping { source_reg_id: 1, target_thread_id: 1, target_reg_name: "ebx" })
+    return move tgt
+}
+
+@test("M3 mutation gate: ARM64 MP stlr/ldar Refined; mutating stlr->str catches (1,0)")
+fn test_m3_mutation_arm64_mp() {
+    let b = default_eval_bounds()
+    let good_tgt = make_arm64_mp_target(
+        "mov w0, #1\nstr w0, [x]\nstlr w0, [y]\n",
+        "ldar w0, [y]\nldr w1, [x]\n",
+    )
+    let v_good = check_target_refinement(build_mp(MemoryOrder.Release, MemoryOrder.Acquire), TargetArch.AArch64, good_tgt, b)
+    assert(is_refined(v_good))
+
+    // Mutation: weaken stlr -> str! MUST report Counterexample with exact outcome (r0=1,r1=0).
+    let bad_tgt = make_arm64_mp_target(
+        "mov w0, #1\nstr w0, [x]\nstr w0, [y]\n",
+        "ldar w0, [y]\nldr w1, [x]\n",
+    )
+    let v_bad = check_target_refinement(build_mp(MemoryOrder.Release, MemoryOrder.Acquire), TargetArch.AArch64, bad_tgt, b)
+    assert(is_counterexample_with(v_bad, "r0=1,r1=0"))
+
+    // Relaxed source lowered to x86_64 plain mov is strictly stronger (T_x86 ⊂ S) -> Refined!
+    let mut x86_mp = empty_target_program(TargetArch.X86_64, "MP_X86")
+    x86_mp.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    x86_mp.locations.push(make_location(1, "y", BitWidth.B32, 0))
+    let xt0 = parse_target_thread_text(TargetArch.X86_64, 0, "P0", "mov [x], $1\nmov [y], $1\n") catch { assert(false); return }
+    let xt1 = parse_target_thread_text(TargetArch.X86_64, 1, "P1", "mov eax, [y]\nmov ebx, [x]\n") catch { assert(false); return }
+    x86_mp.threads.push(move xt0)
+    x86_mp.threads.push(move xt1)
+    x86_mp.obs_map.push(ObsMapping { source_reg_id: 0, target_thread_id: 1, target_reg_name: "eax" })
+    x86_mp.obs_map.push(ObsMapping { source_reg_id: 1, target_thread_id: 1, target_reg_name: "ebx" })
+    let v_x86_mp = check_target_refinement(build_mp(MemoryOrder.Relaxed, MemoryOrder.Relaxed), TargetArch.X86_64, x86_mp, b)
+    assert(is_refined(v_x86_mp))
+}
+
+@test("M3 mutation gate: x86_64 SB mfence Refined; dropping mfence catches (0,0)")
+fn test_m3_mutation_x86_sb() {
+    let b = default_eval_bounds()
+    let good_sb = make_x86_sb_target(
+        "mov [x], $1\nmfence\nmov eax, [y]\n",
+        "mov [y], $1\nmfence\nmov ebx, [x]\n",
+    )
+    let v_good = check_target_refinement(build_sb(MemoryOrder.SeqCst, MemoryOrder.SeqCst, false), TargetArch.X86_64, good_sb, b)
+    assert(is_refined(v_good))
+
+    // Mutation: drop mfence! MUST report Counterexample with exact outcome (r0=0,r1=0).
+    let bad_sb = make_x86_sb_target(
+        "mov [x], $1\nmov eax, [y]\n",
+        "mov [y], $1\nmov ebx, [x]\n",
+    )
+    let v_bad = check_target_refinement(build_sb(MemoryOrder.SeqCst, MemoryOrder.SeqCst, false), TargetArch.X86_64, bad_sb, b)
+    assert(is_counterexample_with(v_bad, "r0=0,r1=0"))
+}
+
+// ---------------------------------------------------------------------------
+// Fail-closed negative tests & deterministic .litmus export
+// ---------------------------------------------------------------------------
+
+@test("fail-closed: mixed-size overlapping access is Unsupported; tight bound is Inconclusive")
+fn test_fail_closed_negative_cases() {
+    // Mixed-size overlapping locations on same aliased_group.
+    let mut mixed = empty_litmus("MIXED_SIZE")
+    mixed.locations.push(LocationDecl { id: 0, name: "x64", width: BitWidth.B64, init_value: 0, byte_offset: 0, aliased_group: 0 })
+    mixed.locations.push(LocationDecl { id: 1, name: "x32", width: BitWidth.B32, init_value: 0, byte_offset: 4, aliased_group: 0 })
+    assert(is_unsupported(validate_litmus_program(mixed)))
+
+    // Unbounded loop rejected.
+    let mut loopy = empty_litmus("UNBOUNDED")
+    loopy.has_unbounded_loop = true
+    assert(is_unsupported(validate_litmus_program(loopy)))
+
+    // Unsupported inline asm/FFI rejected.
+    let mut ffi = empty_litmus("FFI")
+    ffi.has_unsupported_asm_or_ffi = true
+    assert(is_unsupported(validate_litmus_program(ffi)))
+
+    // Unresolved alias rejected.
+    let mut alias_p = empty_litmus("ALIAS")
+    alias_p.locations.push(LocationDecl { id: 0, name: "x", width: BitWidth.B32, init_value: 0, byte_offset: 0, aliased_group: -1 })
+    assert(is_unsupported(validate_litmus_program(alias_p)))
+
+    // Tight exploration bound MUST return Inconclusive (NEVER Refined/Complete!).
+    let tiny = EvalBounds { max_executions: 1, max_co_orders: 1 }
+    let inc = evaluate_outcomes(build_sb(MemoryOrder.Relaxed, MemoryOrder.Relaxed, false), ModelId.KovaSourceC11_v1, tiny)
+    assert(is_inconclusive(inc.status))
+
+    let v_inc = check_target_refinement(
+        build_mp(MemoryOrder.Release, MemoryOrder.Acquire),
+        TargetArch.AArch64,
+        make_arm64_mp_target("mov w0, #1\nstr w0, [x]\nstlr w0, [y]\n", "ldar w0, [y]\nldr w1, [x]\n"),
+        tiny,
+    )
+    match v_inc {
+        RefinementVerdict.Inconclusive(_r) => { assert(true) }
+        _ => { assert(false) }
+    }
+
+    // Unsupported ARM64 instruction fails closed.
+    let bad_asm = make_arm64_mp_target("svc #0\n", "ldr w0, [y]\n")
+    assert(is_unsupported(extract_target_to_litmus(bad_asm)))
+}
+
+@test("deterministic canonical .litmus export golden check")
+fn test_emit_litmus_golden() {
+    let mp = build_mp(MemoryOrder.Release, MemoryOrder.Acquire)
+    let lisa = emit_litmus(mp, ModelId.KovaSourceC11_v1)
+    let expected_lisa = "LISA MP\n{\n  x = 0;\n  y = 0;\n}\nP0 | P1 ;\nw[rlx] x 1 | r[acq] r0 y ;\nw[rel] y 1 | r[rlx] r1 x ;\nexists (r0=1 /\\ r1=0)\n"
+    assert_eq(lisa, expected_lisa)
+
+    let a64 = emit_litmus(build_mp(MemoryOrder.Release, MemoryOrder.Acquire), ModelId.ARM64_v8_v1)
+    let expected_a64 = "AArch64 MP\n{\n  x = 0;\n  y = 0;\n  0:X28 = x;\n  0:X27 = y;\n  1:X28 = x;\n  1:X27 = y;\n}\nP0 | P1 ;\nMOV W16,#1 | LDAR W0,[X27] ;\nSTR W16,[X28] | LDR W1,[X28] ;\nMOV W16,#1 |  ;\nSTLR W16,[X27] |  ;\nexists (1:X0=1 /\\ 1:X1=0)\n"
+    assert_eq(a64, expected_a64)
+
+    // Register-value store emits actual register operand (W0), never `#r0`.
+    let mut reg_st = empty_litmus("REG_STORE")
+    reg_st.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    reg_st.locations.push(make_location(1, "y", BitWidth.B32, 0))
+    let mut rt = ThreadGraph { thread_id: 0, name: "P0", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    rt.events.push(make_load(0, 0, 0, BitWidth.B32, MemoryOrder.Relaxed, 0))
+    rt.events.push(make_store(1, 0, 1, BitWidth.B32, MemoryOrder.Release, ValueExpr.FromReg(0)))
+    reg_st.threads.push(move rt)
+    reg_st.observations.checks.push(ObservationCheck { reg_id: 0, expected_value: 0 })
+    let a64_reg = emit_litmus(reg_st, ModelId.ARM64_v8_v1)
+    let expected_a64_reg = "AArch64 REG_STORE\n{\n  x = 0;\n  y = 0;\n  0:X28 = x;\n  0:X27 = y;\n}\nP0 ;\nLDR W0,[X28] ;\nSTLR W0,[X27] ;\nexists (0:X0=0)\n"
+    assert_eq(a64_reg, expected_a64_reg)
+
+    let x86 = emit_litmus(build_sb(MemoryOrder.Relaxed, MemoryOrder.Relaxed, true), ModelId.X86_TSO_v1)
+    let expected_x86 = "X86_64 SB\n{\n  x = 0;\n  y = 0;\n}\nP0 | P1 ;\nMOV [x],$1 | MOV [y],$1 ;\nMFENCE | MFENCE ;\nMOV r0,[y] | MOV r1,[x] ;\nexists (r0=0 /\\ r1=0)\n"
+    assert_eq(x86, expected_x86)
+}
+
+@test("ARM64 ctrl vs ctrl+isb, weak CAS spurious failure, and LL/SC extraction")
+fn test_arm64_ctrl_isb_weak_cas_and_llsc() {
+    let b = default_eval_bounds()
+
+    // MP with ctrl dep to a load (no ISB): ARM64 allows (1,0).
+    let mut mp_ctrl = build_mp(MemoryOrder.Release, MemoryOrder.Relaxed)
+    mp_ctrl.dependencies.push(DepEdge { from_event: 2, to_event: 3, kind: DepKind.Ctrl })
+    assert(evaluate_outcomes(mp_ctrl, ModelId.ARM64_v8_v1, b).observation_matched)
+
+    // MP with ctrl + ISB before load: ARM64 forbids (1,0).
+    let mut mp_ctrl_isb = empty_litmus("MP_CTRL_ISB")
+    mp_ctrl_isb.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    mp_ctrl_isb.locations.push(make_location(1, "y", BitWidth.B32, 0))
+    let mut p0 = ThreadGraph { thread_id: 0, name: "P0", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    p0.events.push(make_store(0, 0, 0, BitWidth.B32, MemoryOrder.Relaxed, ValueExpr.Const(1)))
+    p0.events.push(make_store(1, 0, 1, BitWidth.B32, MemoryOrder.Release, ValueExpr.Const(1)))
+    let mut p1 = ThreadGraph { thread_id: 1, name: "P1", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    p1.events.push(make_load(2, 1, 1, BitWidth.B32, MemoryOrder.Relaxed, 0))
+    p1.events.push(make_fence(4, 1, MemoryOrder.Acquire, FenceKind.Isb))
+    p1.events.push(make_load(3, 1, 0, BitWidth.B32, MemoryOrder.Relaxed, 1))
+    mp_ctrl_isb.threads.push(move p0)
+    mp_ctrl_isb.threads.push(move p1)
+    mp_ctrl_isb.dependencies.push(DepEdge { from_event: 2, to_event: 4, kind: DepKind.Ctrl })
+    mp_ctrl_isb.observations.reg_ids.push(0)
+    mp_ctrl_isb.observations.reg_ids.push(1)
+    mp_ctrl_isb.observations.checks.push(ObservationCheck { reg_id: 0, expected_value: 1 })
+    mp_ctrl_isb.observations.checks.push(ObservationCheck { reg_id: 1, expected_value: 0 })
+    assert(!evaluate_outcomes(mp_ctrl_isb, ModelId.ARM64_v8_v1, b).observation_matched)
+
+    // Weak CAS isolates spurious failure: same-thread load AFTER weak CAS on x=0
+    // observes 0 ONLY if CAS spuriously failed (otherwise sc-per-loc forces r1=1).
+    let mut wcas = empty_litmus("WEAK_CAS_SPURIOUS")
+    wcas.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    let mut ct = ThreadGraph { thread_id: 0, name: "P0", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    ct.events.push(make_cas(0, 0, 0, BitWidth.B32, MemoryOrder.AcqRel, MemoryOrder.Relaxed, ValueExpr.Const(0), ValueExpr.Const(1), 0, true))
+    ct.events.push(make_load(1, 0, 0, BitWidth.B32, MemoryOrder.Relaxed, 1))
+    wcas.threads.push(move ct)
+    wcas.observations.reg_ids.push(0)
+    wcas.observations.reg_ids.push(1)
+    wcas.observations.checks.push(ObservationCheck { reg_id: 0, expected_value: 0 })
+    wcas.observations.checks.push(ObservationCheck { reg_id: 1, expected_value: 0 })
+    let wc_res = evaluate_outcomes(wcas, ModelId.KovaSourceC11_v1, b)
+    assert(is_complete(wc_res.status))
+    assert(result_has_outcome(wc_res, "r0=0,r1=0"))
+    assert(result_has_outcome(wc_res, "r0=0,r1=1"))
+
+    // ARM64 un-retried ldaxr/stlxr extraction models fallible store + status reg,
+    // so it MUST fail refinement against an unconditional source Exchange!
+    let mut src_exch = empty_litmus("SRC_EXCH")
+    src_exch.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    let mut se_t0 = ThreadGraph { thread_id: 0, name: "P0", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    se_t0.events.push(make_rmw(0, 0, AtomicOp.Exchange, 0, BitWidth.B32, MemoryOrder.AcqRel, ValueExpr.Const(1), 0))
+    se_t0.events.push(make_load(1, 0, 0, BitWidth.B32, MemoryOrder.Relaxed, 1))
+    src_exch.threads.push(move se_t0)
+    src_exch.observations.reg_ids.push(0)
+    src_exch.observations.reg_ids.push(1)
+    src_exch.observations.checks.push(ObservationCheck { reg_id: 0, expected_value: 0 })
+    src_exch.observations.checks.push(ObservationCheck { reg_id: 1, expected_value: 1 })
+
+    let mut llsc = empty_target_program(TargetArch.AArch64, "LLSC_FALLIBLE")
+    llsc.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    let lt0 = parse_target_thread_text(TargetArch.AArch64, 0, "P0", "mov w9, #1\nldaxr w0, [x]\nstlxr w2, w9, [x]\nldr w1, [x]\n") catch { assert(false); return }
+    llsc.threads.push(move lt0)
+    llsc.obs_map.push(ObsMapping { source_reg_id: 0, target_thread_id: 0, target_reg_name: "w0" })
+    llsc.obs_map.push(ObsMapping { source_reg_id: 1, target_thread_id: 0, target_reg_name: "w1" })
+    assert(is_counterexample_with(check_target_refinement(src_exch, TargetArch.AArch64, llsc, b), "r0=0,r1=0"))
+
+    // M3 initial-state mismatch MUST fail closed as Inconclusive.
+    let mut bad_init = empty_target_program(TargetArch.AArch64, "MP_BAD_INIT")
+    bad_init.locations.push(make_location(0, "x", BitWidth.B32, 99))
+    bad_init.locations.push(make_location(1, "y", BitWidth.B32, 0))
+    let bi0 = parse_target_thread_text(TargetArch.AArch64, 0, "P0", "mov w9, #1\nstr w9, [x]\nstlr w9, [y]\n") catch { assert(false); return }
+    let bi1 = parse_target_thread_text(TargetArch.AArch64, 1, "P1", "ldar w0, [y]\nldr w1, [x]\n") catch { assert(false); return }
+    bad_init.threads.push(move bi0)
+    bad_init.threads.push(move bi1)
+    bad_init.obs_map.push(ObsMapping { source_reg_id: 0, target_thread_id: 1, target_reg_name: "w0" })
+    bad_init.obs_map.push(ObsMapping { source_reg_id: 1, target_thread_id: 1, target_reg_name: "w1" })
+    match check_target_refinement(build_mp(MemoryOrder.Release, MemoryOrder.Acquire), TargetArch.AArch64, bad_init, b) {
+        RefinementVerdict.Inconclusive(_r) => { assert(true) }
+        _ => { assert(false) }
+    }
+
+    // M3 ARM64 dmb ish mutation gate: valid dmb ish Refined; dropping dmb ish catches (1,0).
+    let dmb_good = make_arm64_mp_target(
+        "mov w9, #1\nstr w9, [x]\ndmb ish\nstr w9, [y]\n",
+        "ldr w0, [y]\ndmb ish\nldr w1, [x]\n",
+    )
+    assert(is_refined(check_target_refinement(build_mp(MemoryOrder.Release, MemoryOrder.Acquire), TargetArch.AArch64, dmb_good, b)))
+    let dmb_bad = make_arm64_mp_target(
+        "mov w9, #1\nstr w9, [x]\nstr w9, [y]\n",
+        "ldr w0, [y]\ndmb ish\nldr w1, [x]\n",
+    )
+    assert(is_counterexample_with(check_target_refinement(build_mp(MemoryOrder.Release, MemoryOrder.Acquire), TargetArch.AArch64, dmb_bad, b), "r0=1,r1=0"))
+}
+
+// ---------------------------------------------------------------------------
+// R1 Astra High Regression Tests (Findings #2, #4, #5, #6, #7, #8, #9)
+// ---------------------------------------------------------------------------
+
+@test("R1 #2: RC11 psc_F forbids 4-thread hb;eco;hb SC-fence cycle")
+fn test_r1_rc11_psc_f_4thread() {
+    let b = default_eval_bounds()
+    let mut p = empty_litmus("RC11_PSC_F")
+    p.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    p.locations.push(make_location(1, "y", BitWidth.B32, 0))
+    p.locations.push(make_location(2, "a", BitWidth.B32, 0))
+    p.locations.push(make_location(3, "b", BitWidth.B32, 0))
+
+    // T0: Wx=1(rlx) -> Fsc -> Wrel(a)=1
+    let mut t0 = ThreadGraph { thread_id: 0, name: "P0", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    t0.events.push(make_store(0, 0, 0, BitWidth.B32, MemoryOrder.Relaxed, ValueExpr.Const(1)))
+    t0.events.push(make_fence(1, 0, MemoryOrder.SeqCst, FenceKind.Full))
+    t0.events.push(make_store(2, 0, 2, BitWidth.B32, MemoryOrder.Release, ValueExpr.Const(1)))
+
+    // T1: Racq(a)=1 -> Ry=0(rlx)
+    let mut t1 = ThreadGraph { thread_id: 1, name: "P1", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    t1.events.push(make_load(3, 1, 2, BitWidth.B32, MemoryOrder.Acquire, 0))
+    t1.events.push(make_load(4, 1, 1, BitWidth.B32, MemoryOrder.Relaxed, 1))
+
+    // T2: Wy=1(rlx) -> Fsc -> Wrel(b)=1
+    let mut t2 = ThreadGraph { thread_id: 2, name: "P2", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    t2.events.push(make_store(5, 2, 1, BitWidth.B32, MemoryOrder.Relaxed, ValueExpr.Const(1)))
+    t2.events.push(make_fence(6, 2, MemoryOrder.SeqCst, FenceKind.Full))
+    t2.events.push(make_store(7, 2, 3, BitWidth.B32, MemoryOrder.Release, ValueExpr.Const(1)))
+
+    // T3: Racq(b)=1 -> Rx=0(rlx)
+    let mut t3 = ThreadGraph { thread_id: 3, name: "P3", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    t3.events.push(make_load(8, 3, 3, BitWidth.B32, MemoryOrder.Acquire, 2))
+    t3.events.push(make_load(9, 3, 0, BitWidth.B32, MemoryOrder.Relaxed, 3))
+
+    p.threads.push(move t0)
+    p.threads.push(move t1)
+    p.threads.push(move t2)
+    p.threads.push(move t3)
+    p.observations.reg_ids.push(0)
+    p.observations.reg_ids.push(1)
+    p.observations.reg_ids.push(2)
+    p.observations.reg_ids.push(3)
+    p.observations.checks.push(ObservationCheck { reg_id: 0, expected_value: 1 })
+    p.observations.checks.push(ObservationCheck { reg_id: 1, expected_value: 0 })
+    p.observations.checks.push(ObservationCheck { reg_id: 2, expected_value: 1 })
+    p.observations.checks.push(ObservationCheck { reg_id: 3, expected_value: 0 })
+
+    let res = evaluate_outcomes(p, ModelId.KovaSourceC11_v1, b)
+    assert(is_complete(res.status))
+    assert(!res.observation_matched)
+}
+
+@test("R1 #4: LSE LDADDAL resolves actual operand register and rejects undefined operands")
+fn test_r1_lse_operand_resolution() {
+    let b = default_eval_bounds()
+    let mut src = empty_litmus("SRC_FAA_1")
+    src.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    let mut t0 = ThreadGraph { thread_id: 0, name: "P0", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    t0.events.push(make_rmw(0, 0, AtomicOp.FetchAdd, 0, BitWidth.B32, MemoryOrder.AcqRel, ValueExpr.Const(1), 0))
+    t0.events.push(make_load(1, 0, 0, BitWidth.B32, MemoryOrder.Relaxed, 1))
+    src.threads.push(move t0)
+    src.observations.reg_ids.push(0)
+    src.observations.reg_ids.push(1)
+    src.observations.checks.push(ObservationCheck { reg_id: 0, expected_value: 0 })
+    src.observations.checks.push(ObservationCheck { reg_id: 1, expected_value: 1 })
+
+    let mut tgt_bad = empty_target_program(TargetArch.AArch64, "LDADDAL_2")
+    tgt_bad.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    let lt0 = parse_target_thread_text(TargetArch.AArch64, 0, "P0", "mov w1, #2\nldaddal w1, w0, [x]\nldr w2, [x]\n") catch { assert(false); return }
+    tgt_bad.threads.push(move lt0)
+    tgt_bad.obs_map.push(ObsMapping { source_reg_id: 0, target_thread_id: 0, target_reg_name: "w0" })
+    tgt_bad.obs_map.push(ObsMapping { source_reg_id: 1, target_thread_id: 0, target_reg_name: "w2" })
+    assert(is_counterexample_with(check_target_refinement(src, TargetArch.AArch64, tgt_bad, b), "r0=0,r1=2"))
+
+    // Undefined register operand on LDADDAL MUST return Unsupported.
+    let mut tgt_undef = empty_target_program(TargetArch.AArch64, "LDADDAL_UNDEF")
+    tgt_undef.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    let lu0 = parse_target_thread_text(TargetArch.AArch64, 0, "P0", "ldaddal w5, w0, [x]\n") catch { assert(false); return }
+    tgt_undef.threads.push(move lu0)
+    assert(is_unsupported(extract_target_to_litmus(tgt_undef)))
+}
+
+@test("R1 #5: conditional branch polarity, join points, and unsupported backward branches")
+fn test_r1_branch_polarity_and_join() {
+    let b = default_eval_bounds()
+    // Source: r0 = load(x) (always 0); y is never written -> r1 = load(y) is always 0.
+    let mut src = empty_litmus("BRANCH_SKIP_SRC")
+    src.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    src.locations.push(make_location(1, "y", BitWidth.B32, 0))
+    let mut st0 = ThreadGraph { thread_id: 0, name: "P0", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    st0.events.push(make_load(0, 0, 0, BitWidth.B32, MemoryOrder.Relaxed, 0))
+    let mut st1 = ThreadGraph { thread_id: 1, name: "P1", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    st1.events.push(make_load(1, 1, 1, BitWidth.B32, MemoryOrder.Relaxed, 1))
+    src.threads.push(move st0)
+    src.threads.push(move st1)
+    src.observations.reg_ids.push(0)
+    src.observations.reg_ids.push(1)
+    src.observations.checks.push(ObservationCheck { reg_id: 0, expected_value: 0 })
+    src.observations.checks.push(ObservationCheck { reg_id: 1, expected_value: 0 })
+
+    // Target: cbz w0, skip skips `str w9, [y]` when w0==0 -> y stays 0 -> Refined!
+    let mut tgt = empty_target_program(TargetArch.AArch64, "BRANCH_SKIP_TGT")
+    tgt.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    tgt.locations.push(make_location(1, "y", BitWidth.B32, 0))
+    let tt0 = parse_target_thread_text(TargetArch.AArch64, 0, "P0", "ldr w0, [x]\ncbz w0, skip\nmov w9, #1\nstr w9, [y]\nskip:\n") catch { assert(false); return }
+    let tt1 = parse_target_thread_text(TargetArch.AArch64, 1, "P1", "ldr w1, [y]\n") catch { assert(false); return }
+    tgt.threads.push(move tt0)
+    tgt.threads.push(move tt1)
+    tgt.obs_map.push(ObsMapping { source_reg_id: 0, target_thread_id: 0, target_reg_name: "w0" })
+    tgt.obs_map.push(ObsMapping { source_reg_id: 1, target_thread_id: 1, target_reg_name: "w1" })
+    assert(is_refined(check_target_refinement(src, TargetArch.AArch64, tgt, b)))
+
+    // Backward branch / missing label MUST fail closed as Unsupported.
+    let mut tgt_loop = empty_target_program(TargetArch.AArch64, "BACK_BR")
+    tgt_loop.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    let tl0 = parse_target_thread_text(TargetArch.AArch64, 0, "P0", "loop:\nldr w0, [x]\ncbnz w0, loop\n") catch { assert(false); return }
+    tgt_loop.threads.push(move tl0)
+    assert(is_unsupported(extract_target_to_litmus(tgt_loop)))
+}
+
+@test("R1 #6: final register overwrite projects constant 1 and catches Counterexample")
+fn test_r1_final_reg_overwrite() {
+    let b = default_eval_bounds()
+    let mut src = empty_litmus("SRC_LOAD_0")
+    src.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    let mut t0 = ThreadGraph { thread_id: 0, name: "P0", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    t0.events.push(make_load(0, 0, 0, BitWidth.B32, MemoryOrder.Relaxed, 0))
+    src.threads.push(move t0)
+    src.observations.reg_ids.push(0)
+    src.observations.checks.push(ObservationCheck { reg_id: 0, expected_value: 0 })
+
+    let mut tgt = empty_target_program(TargetArch.AArch64, "OVERWRITE_1")
+    tgt.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    let tt0 = parse_target_thread_text(TargetArch.AArch64, 0, "P0", "ldr w0, [x]\nmov w0, #1\n") catch { assert(false); return }
+    tgt.threads.push(move tt0)
+    tgt.obs_map.push(ObsMapping { source_reg_id: 0, target_thread_id: 0, target_reg_name: "w0" })
+    assert(is_counterexample_with(check_target_refinement(src, TargetArch.AArch64, tgt, b), "r0=1"))
+}
+
+@test("R1 #7: duplicate location names rejected and non-bijective initial states Inconclusive")
+fn test_r1_bijective_locations() {
+    let b = default_eval_bounds()
+    let mut dup = empty_litmus("DUP_NAME")
+    dup.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    dup.locations.push(make_location(1, "x", BitWidth.B32, 0))
+    assert(is_unsupported(validate_litmus_program(dup)))
+
+    let mut src = empty_litmus("SRC_BIJ")
+    src.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    let mut t0 = ThreadGraph { thread_id: 0, name: "P0", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    t0.events.push(make_load(0, 0, 0, BitWidth.B32, MemoryOrder.Relaxed, 0))
+    src.threads.push(move t0)
+    src.observations.reg_ids.push(0)
+    src.observations.checks.push(ObservationCheck { reg_id: 0, expected_value: 0 })
+
+    let mut tgt = empty_target_program(TargetArch.AArch64, "TGT_MISMATCH_NAME")
+    tgt.locations.push(make_location(0, "z", BitWidth.B32, 0))
+    let tt0 = parse_target_thread_text(TargetArch.AArch64, 0, "P0", "ldr w0, [z]\n") catch { assert(false); return }
+    tgt.threads.push(move tt0)
+    tgt.obs_map.push(ObsMapping { source_reg_id: 0, target_thread_id: 0, target_reg_name: "w0" })
+    match check_target_refinement(src, TargetArch.AArch64, tgt, b) {
+        RefinementVerdict.Inconclusive(_r) => { assert(true) }
+        _ => { assert(false) }
+    }
+}
+
+@test("R1 #8: failed CAS(SeqCst, Relaxed) does not participate in SC order")
+fn test_r1_failed_cas_not_sc() {
+    let b = default_eval_bounds()
+    let mut p = empty_litmus("SB_FAILED_CAS")
+    p.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    p.locations.push(make_location(1, "y", BitWidth.B32, 0))
+
+    let mut t0 = ThreadGraph { thread_id: 0, name: "P0", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    t0.events.push(make_store(0, 0, 0, BitWidth.B32, MemoryOrder.SeqCst, ValueExpr.Const(1)))
+    t0.events.push(make_cas(1, 0, 1, BitWidth.B32, MemoryOrder.SeqCst, MemoryOrder.Relaxed, ValueExpr.Const(2), ValueExpr.Const(1), 0, false))
+
+    let mut t1 = ThreadGraph { thread_id: 1, name: "P1", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    t1.events.push(make_store(2, 1, 1, BitWidth.B32, MemoryOrder.SeqCst, ValueExpr.Const(1)))
+    t1.events.push(make_cas(3, 1, 0, BitWidth.B32, MemoryOrder.SeqCst, MemoryOrder.Relaxed, ValueExpr.Const(2), ValueExpr.Const(1), 1, false))
+
+    p.threads.push(move t0)
+    p.threads.push(move t1)
+    p.observations.reg_ids.push(0)
+    p.observations.reg_ids.push(1)
+    p.observations.checks.push(ObservationCheck { reg_id: 0, expected_value: 0 })
+    p.observations.checks.push(ObservationCheck { reg_id: 1, expected_value: 0 })
+
+    let res = evaluate_outcomes(p, ModelId.KovaSourceC11_v1, b)
+    assert(is_complete(res.status))
+    assert(res.observation_matched)
+}
+
+@test("R1 #9: B8 modular wrapping (255 + 1 == 0) and AArch64 byte width recovery")
+fn test_r1_bitwidth_wrap_and_parse() {
+    let b = default_eval_bounds()
+    let mut p = empty_litmus("B8_WRAP")
+    p.locations.push(make_location(0, "x", BitWidth.B8, 255))
+    let mut t0 = ThreadGraph { thread_id: 0, name: "P0", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    t0.events.push(make_rmw(0, 0, AtomicOp.FetchAdd, 0, BitWidth.B8, MemoryOrder.Relaxed, ValueExpr.Const(1), 0))
+    t0.events.push(make_load(1, 0, 0, BitWidth.B8, MemoryOrder.Relaxed, 1))
+    p.threads.push(move t0)
+    p.observations.reg_ids.push(0)
+    p.observations.reg_ids.push(1)
+    p.observations.checks.push(ObservationCheck { reg_id: 0, expected_value: 255 })
+    p.observations.checks.push(ObservationCheck { reg_id: 1, expected_value: 0 })
+
+    let res = evaluate_outcomes(p, ModelId.KovaSourceC11_v1, b)
+    assert(is_complete(res.status))
+    assert(res.observation_matched)
+    assert(!result_has_outcome(res, "r0=255,r1=256"))
+
+    // Byte load/store parses as BitWidth.B8 and validates against B8 location.
+    let mut tgt_b8 = empty_target_program(TargetArch.AArch64, "B8_TGT")
+    tgt_b8.locations.push(make_location(0, "x", BitWidth.B8, 255))
+    let tb0 = parse_target_thread_text(TargetArch.AArch64, 0, "P0", "mov w9, #1\nldaddalb w9, w0, [x]\nldrb w1, [x]\n") catch { assert(false); return }
+    tgt_b8.threads.push(move tb0)
+    match extract_target_to_litmus(tgt_b8) {
+        ExtractResult.Valid(_v) => { assert(true) }
+        ExtractResult.Unsupported(_r) => { assert(false) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// R2 Astra High Regression Tests (Findings #1–#9)
+// ---------------------------------------------------------------------------
+
+@test("R2 #1: conditional RMW and fence inside branch fail closed as Unsupported")
+fn test_r2_cond_rmw_and_fence_rejected() {
+    let mut t_rmw = empty_target_program(TargetArch.AArch64, "COND_RMW")
+    t_rmw.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    t_rmw.locations.push(make_location(1, "y", BitWidth.B32, 0))
+    let r0 = parse_target_thread_text(TargetArch.AArch64, 0, "P0", "mov w9, #1\nldr w0, [x]\ncbz w0, skip\nldaddal w9, w2, [y]\nskip:\n") catch { assert(false); return }
+    t_rmw.threads.push(move r0)
+    assert(is_unsupported(extract_target_to_litmus(t_rmw)))
+
+    let mut t_fence = empty_target_program(TargetArch.AArch64, "COND_FENCE")
+    t_fence.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    let f0 = parse_target_thread_text(TargetArch.AArch64, 0, "P0", "ldr w0, [x]\ncbz w0, skip\ndmb ish\nskip:\n") catch { assert(false); return }
+    t_fence.threads.push(move f0)
+    assert(is_unsupported(extract_target_to_litmus(t_fence)))
+}
+
+@test("R2 #2: conditional register write escaping branch fails closed")
+fn test_r2_cond_reg_escape_rejected() {
+    let b = default_eval_bounds()
+    let mut src = empty_litmus("SRC_ZERO")
+    src.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    let mut st0 = ThreadGraph { thread_id: 0, name: "P0", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    st0.events.push(make_load(0, 0, 0, BitWidth.B32, MemoryOrder.Relaxed, 0))
+    src.threads.push(move st0)
+    src.observations.reg_ids.push(0)
+    src.observations.checks.push(ObservationCheck { reg_id: 0, expected_value: 0 })
+
+    let mut tgt = empty_target_program(TargetArch.AArch64, "COND_REG_ESCAPE")
+    tgt.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    let tt0 = parse_target_thread_text(TargetArch.AArch64, 0, "P0", "mov w0, #1\nldr w1, [x]\ncbz w1, L\nmov w0, #0\nL:\n") catch { assert(false); return }
+    tgt.threads.push(move tt0)
+    tgt.obs_map.push(ObsMapping { source_reg_id: 0, target_thread_id: 0, target_reg_name: "w0" })
+    match check_target_refinement(src, TargetArch.AArch64, tgt, b) {
+        RefinementVerdict.Unsupported(_r) => { assert(true) }
+        _ => { assert(false) }
+    }
+}
+
+@test("R2 #3: derived/offset branch condition fails closed as Unsupported")
+fn test_r2_derived_branch_cond_rejected() {
+    let mut tgt = empty_target_program(TargetArch.AArch64, "DERIVED_BR")
+    tgt.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    tgt.locations.push(make_location(1, "y", BitWidth.B32, 0))
+    let tt0 = parse_target_thread_text(TargetArch.AArch64, 0, "P0", "ldr w0, [x]\nadd w1, w0, #1\ncbz w1, skip\nmov w9, #1\nstr w9, [y]\nskip:\n") catch { assert(false); return }
+    tgt.threads.push(move tt0)
+    assert(is_unsupported(extract_target_to_litmus(tgt)))
+}
+
+@test("R2 #4: CMP snapshots exact binding even if register overwritten before b.eq")
+fn test_r2_cmp_snapshot_overwritten_reg() {
+    let b = default_eval_bounds()
+    // x=0, y=1, z=0: cmp w0 (0) == 0 -> overwrite w0 with y (1) -> b.eq skip
+    // MUST branch using the snapshotted x=0, skipping str [z]! So r1=load(z) is ALWAYS 0.
+    let mut src = empty_litmus("CMP_SNAP_SRC")
+    src.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    src.locations.push(make_location(1, "y", BitWidth.B32, 1))
+    src.locations.push(make_location(2, "z", BitWidth.B32, 0))
+    let mut st0 = ThreadGraph { thread_id: 0, name: "P0", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    st0.events.push(make_load(0, 0, 0, BitWidth.B32, MemoryOrder.Relaxed, 0))
+    let mut st1 = ThreadGraph { thread_id: 1, name: "P1", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    st1.events.push(make_load(1, 1, 2, BitWidth.B32, MemoryOrder.Relaxed, 1))
+    src.threads.push(move st0)
+    src.threads.push(move st1)
+    src.observations.reg_ids.push(0)
+    src.observations.reg_ids.push(1)
+    src.observations.checks.push(ObservationCheck { reg_id: 0, expected_value: 0 })
+    src.observations.checks.push(ObservationCheck { reg_id: 1, expected_value: 0 })
+
+    let mut tgt = empty_target_program(TargetArch.AArch64, "CMP_SNAP_TGT")
+    tgt.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    tgt.locations.push(make_location(1, "y", BitWidth.B32, 1))
+    tgt.locations.push(make_location(2, "z", BitWidth.B32, 0))
+    let tt0 = parse_target_thread_text(TargetArch.AArch64, 0, "P0", "ldr w0, [x]\ncmp w0, #0\nldr w0, [y]\nb.eq skip\nmov w9, #1\nstr w9, [z]\nskip:\n") catch { assert(false); return }
+    let tt1 = parse_target_thread_text(TargetArch.AArch64, 1, "P1", "ldr w1, [z]\n") catch { assert(false); return }
+    tgt.threads.push(move tt0)
+    tgt.threads.push(move tt1)
+    tgt.obs_map.push(ObsMapping { source_reg_id: 0, target_thread_id: 1, target_reg_name: "w1" })
+    tgt.obs_map.push(ObsMapping { source_reg_id: 1, target_thread_id: 1, target_reg_name: "w1" })
+    assert(is_refined(check_target_refinement(src, TargetArch.AArch64, tgt, b)))
+}
+
+@test("R2 #5: non-self EOR computes 1 ^ 2 = 3 instead of fabricating 0")
+fn test_r2_non_self_eor_preserved() {
+    let b = default_eval_bounds()
+    let mut src = empty_litmus("SRC_FAA_0")
+    src.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    let mut st0 = ThreadGraph { thread_id: 0, name: "P0", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    st0.events.push(make_rmw(0, 0, AtomicOp.FetchAdd, 0, BitWidth.B32, MemoryOrder.AcqRel, ValueExpr.Const(0), 0))
+    st0.events.push(make_load(1, 0, 0, BitWidth.B32, MemoryOrder.Relaxed, 1))
+    src.threads.push(move st0)
+    src.observations.reg_ids.push(0)
+    src.observations.reg_ids.push(1)
+    src.observations.checks.push(ObservationCheck { reg_id: 0, expected_value: 0 })
+    src.observations.checks.push(ObservationCheck { reg_id: 1, expected_value: 0 })
+
+    let mut tgt = empty_target_program(TargetArch.AArch64, "EOR_1_2")
+    tgt.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    let tt0 = parse_target_thread_text(TargetArch.AArch64, 0, "P0", "mov w1, #1\nmov w2, #2\neor w3, w1, w2\nldaddal w3, w0, [x]\nldr w4, [x]\n") catch { assert(false); return }
+    tgt.threads.push(move tt0)
+    tgt.obs_map.push(ObsMapping { source_reg_id: 0, target_thread_id: 0, target_reg_name: "w0" })
+    tgt.obs_map.push(ObsMapping { source_reg_id: 1, target_thread_id: 0, target_reg_name: "w4" })
+    assert(is_counterexample_with(check_target_refinement(src, TargetArch.AArch64, tgt, b), "r0=0,r1=3"))
+}
+
+@test("R2 #6: canonical register alias zero-extension (mov x0,#0; mov w0,#1 observed via x0)")
+fn test_r2_canonical_reg_alias_zero_ext() {
+    let b = default_eval_bounds()
+    let mut src = empty_litmus("SRC_ALIAS_0")
+    src.locations.push(make_location(0, "x", BitWidth.B64, 0))
+    let mut st0 = ThreadGraph { thread_id: 0, name: "P0", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    st0.events.push(make_load(0, 0, 0, BitWidth.B64, MemoryOrder.Relaxed, 0))
+    src.threads.push(move st0)
+    src.observations.reg_ids.push(0)
+    src.observations.checks.push(ObservationCheck { reg_id: 0, expected_value: 0 })
+
+    let mut tgt = empty_target_program(TargetArch.AArch64, "ALIAS_W0_X0")
+    tgt.locations.push(make_location(0, "x", BitWidth.B64, 0))
+    let tt0 = parse_target_thread_text(TargetArch.AArch64, 0, "P0", "mov x0, #0\nmov w0, #1\nldr x1, [x]\n") catch { assert(false); return }
+    tgt.threads.push(move tt0)
+    tgt.obs_map.push(ObsMapping { source_reg_id: 0, target_thread_id: 0, target_reg_name: "x0" })
+    assert(is_counterexample_with(check_target_refinement(src, TargetArch.AArch64, tgt, b), "r0=1"))
+}
+
+@test("R2 #7: ARM64 WZR immutable zero and LDADDAL WZR acquire downgrade")
+fn test_r2_wzr_immutable_and_lse_downgrade() {
+    let b = default_eval_bounds()
+    let mut src = empty_litmus("SRC_WZR_5")
+    src.locations.push(make_location(0, "x", BitWidth.B32, 5))
+    src.locations.push(make_location(1, "y", BitWidth.B32, 0))
+    let mut st0 = ThreadGraph { thread_id: 0, name: "P0", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    st0.events.push(make_load(0, 0, 0, BitWidth.B32, MemoryOrder.Relaxed, 0))
+    src.threads.push(move st0)
+    src.observations.reg_ids.push(0)
+    src.observations.checks.push(ObservationCheck { reg_id: 0, expected_value: 5 })
+
+    // LDADDAL w1, wzr, [x]; str wzr, [y]; ldr w2, [y]: w2 MUST be 0 (not 5!).
+    let mut tgt = empty_target_program(TargetArch.AArch64, "WZR_TEST")
+    tgt.locations.push(make_location(0, "x", BitWidth.B32, 5))
+    tgt.locations.push(make_location(1, "y", BitWidth.B32, 0))
+    let tt0 = parse_target_thread_text(TargetArch.AArch64, 0, "P0", "mov w1, #1\nldaddal w1, wzr, [x]\nstr wzr, [y]\nldr w2, [y]\n") catch { assert(false); return }
+    tgt.threads.push(move tt0)
+    tgt.obs_map.push(ObsMapping { source_reg_id: 0, target_thread_id: 0, target_reg_name: "w2" })
+    assert(is_counterexample_with(check_target_refinement(src, TargetArch.AArch64, tgt, b), "r0=0"))
+
+    // Verify extracted LDADDAL with WZR dest has ordering downgraded to Release (not AcqRel).
+    let mut tgt_ord = empty_target_program(TargetArch.AArch64, "WZR_ORD")
+    tgt_ord.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    let to0 = parse_target_thread_text(TargetArch.AArch64, 0, "P0", "mov w1, #1\nldaddal w1, wzr, [x]\n") catch { assert(false); return }
+    tgt_ord.threads.push(move to0)
+    match extract_target_to_litmus(tgt_ord) {
+        ExtractResult.Valid(p) => {
+            let ord = p.threads.as_slice()[0].events.as_slice()[0].ordering
+            match ord {
+                MemoryOrder.Release => { assert(true) }
+                _ => { assert(false) }
+            }
+        }
+        ExtractResult.Unsupported(_r) => { assert(false) }
+    }
+}
+
+@test("R2 #8: x86_64 location named `ready` is parsed as memory, never as a register")
+fn test_r2_x86_ready_location_not_reg() {
+    let b = default_eval_bounds()
+    let mut src = empty_litmus("READY_SRC_0")
+    src.locations.push(make_location(0, "ready", BitWidth.B32, 0))
+    let mut st0 = ThreadGraph { thread_id: 0, name: "P0", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    st0.events.push(make_store(0, 0, 0, BitWidth.B32, MemoryOrder.Relaxed, ValueExpr.Const(0)))
+    st0.events.push(make_load(1, 0, 0, BitWidth.B32, MemoryOrder.Relaxed, 0))
+    src.threads.push(move st0)
+    src.observations.reg_ids.push(0)
+    src.observations.checks.push(ObservationCheck { reg_id: 0, expected_value: 0 })
+
+    // P0 writes 1 to [ready]; P1 writes 0 to [ready] then loads [ready] -> 1 IS reachable!
+    let mut tgt = empty_target_program(TargetArch.X86_64, "READY_TGT")
+    tgt.locations.push(make_location(0, "ready", BitWidth.B32, 0))
+    let tt0 = parse_target_thread_text(TargetArch.X86_64, 0, "P0", "mov [ready], $1\n") catch { assert(false); return }
+    let tt1 = parse_target_thread_text(TargetArch.X86_64, 1, "P1", "mov [ready], $0\nmov eax, [ready]\n") catch { assert(false); return }
+    tgt.threads.push(move tt0)
+    tgt.threads.push(move tt1)
+    tgt.obs_map.push(ObsMapping { source_reg_id: 0, target_thread_id: 1, target_reg_name: "eax" })
+    assert(is_counterexample_with(check_target_refinement(src, TargetArch.X86_64, tgt, b), "r0=1"))
+}
+
+@test("R2 #9: RC11 mixed SC-fence/access 3-thread outcome is ALLOWED")
+fn test_r2_rc11_mixed_endpoint_allowed() {
+    let b = default_eval_bounds()
+    let mut p = empty_litmus("RC11_MIXED_3T")
+    p.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    p.locations.push(make_location(1, "y", BitWidth.B32, 0))
+
+    // T0: Wsc(y)=1 -> Fsc -> Rrlx(x)=0
+    let mut t0 = ThreadGraph { thread_id: 0, name: "P0", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    t0.events.push(make_store(0, 0, 1, BitWidth.B32, MemoryOrder.SeqCst, ValueExpr.Const(1)))
+    t0.events.push(make_fence(1, 0, MemoryOrder.SeqCst, FenceKind.Full))
+    t0.events.push(make_load(2, 0, 0, BitWidth.B32, MemoryOrder.Relaxed, 0))
+
+    // T1: Rsc(x)=1 -> Rsc(y)=0
+    let mut t1 = ThreadGraph { thread_id: 1, name: "P1", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    t1.events.push(make_load(3, 1, 0, BitWidth.B32, MemoryOrder.SeqCst, 1))
+    t1.events.push(make_load(4, 1, 1, BitWidth.B32, MemoryOrder.SeqCst, 2))
+
+    // T2: Wrlx(x)=1
+    let mut t2 = ThreadGraph { thread_id: 2, name: "P2", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    t2.events.push(make_store(5, 2, 0, BitWidth.B32, MemoryOrder.Relaxed, ValueExpr.Const(1)))
+
+    p.threads.push(move t0)
+    p.threads.push(move t1)
+    p.threads.push(move t2)
+    p.observations.reg_ids.push(0)
+    p.observations.reg_ids.push(1)
+    p.observations.reg_ids.push(2)
+    p.observations.checks.push(ObservationCheck { reg_id: 0, expected_value: 0 })
+    p.observations.checks.push(ObservationCheck { reg_id: 1, expected_value: 1 })
+    p.observations.checks.push(ObservationCheck { reg_id: 2, expected_value: 0 })
+
+    let res = evaluate_outcomes(p, ModelId.KovaSourceC11_v1, b)
+    assert(is_complete(res.status))
+    assert(res.observation_matched)
+}
+
+// ---------------------------------------------------------------------------
+// R3 Astra High Regression Tests (Findings #1–#8)
+// ---------------------------------------------------------------------------
+
+@test("R3 #1: escaped conditional register cannot be read in subsequent branch")
+fn test_r3_escaped_reg_in_subsequent_branch() {
+    let mut tgt = empty_target_program(TargetArch.AArch64, "ESC_SUBSEQ_BR")
+    tgt.locations.push(make_location(0, "x", BitWidth.B32, 1))
+    tgt.locations.push(make_location(1, "y", BitWidth.B32, 0))
+    let tt0 = parse_target_thread_text(
+        TargetArch.AArch64, 0, "P0",
+        "mov w1, #0\nldr w0, [x]\ncbz w0, l1\nmov w1, #1\nl1:\ncbz w0, l2\nstr w1, [y]\nl2:\n",
+    ) catch { assert(false); return }
+    tgt.threads.push(move tt0)
+    assert(is_unsupported(extract_target_to_litmus(tgt)))
+}
+
+@test("R3 #2: narrow architectural read of full-width event binding fails closed")
+fn test_r3_narrow_read_of_wide_event_rejected() {
+    // Branch on W0 after loading 64-bit X0.
+    let mut t_br = empty_target_program(TargetArch.AArch64, "NARROW_BR")
+    t_br.locations.push(make_location(0, "x", BitWidth.B64, 4294967296))
+    t_br.locations.push(make_location(1, "y", BitWidth.B32, 0))
+    let b0 = parse_target_thread_text(
+        TargetArch.AArch64, 0, "P0",
+        "ldr x0, [x]\ncbz w0, skip\nmov w9, #1\nstr w9, [y]\nskip:\n",
+    ) catch { assert(false); return }
+    t_br.threads.push(move b0)
+    assert(is_unsupported(extract_target_to_litmus(t_br)))
+
+    // Narrow CMP on W0 after loading 64-bit X0.
+    let mut t_cmp = empty_target_program(TargetArch.AArch64, "NARROW_CMP")
+    t_cmp.locations.push(make_location(0, "x", BitWidth.B64, 4294967296))
+    let c0 = parse_target_thread_text(TargetArch.AArch64, 0, "P0", "ldr x0, [x]\ncmp w0, #0\n") catch { assert(false); return }
+    t_cmp.threads.push(move c0)
+    assert(is_unsupported(extract_target_to_litmus(t_cmp)))
+
+    // Narrow final observation W0 of 64-bit X0 load.
+    let mut t_obs = empty_target_program(TargetArch.AArch64, "NARROW_OBS")
+    t_obs.locations.push(make_location(0, "x", BitWidth.B64, 4294967296))
+    let o0 = parse_target_thread_text(TargetArch.AArch64, 0, "P0", "ldr x0, [x]\n") catch { assert(false); return }
+    t_obs.threads.push(move o0)
+    t_obs.obs_map.push(ObsMapping { source_reg_id: 0, target_thread_id: 0, target_reg_name: "w0" })
+    assert(is_unsupported(extract_target_to_litmus(t_obs)))
+}
+
+@test("R3 #3: intermediate 32-bit truncation and widening derived arithmetic fail closed")
+fn test_r3_intermediate_truncation_and_widening_rejected() {
+    // Load X0 (B64), copy W0 -> W1 (B32 truncation), store X1 (B64).
+    let mut t_trunc = empty_target_program(TargetArch.AArch64, "TRUNC_WIDEN")
+    t_trunc.locations.push(make_location(0, "x", BitWidth.B64, 4294967296))
+    t_trunc.locations.push(make_location(1, "y", BitWidth.B64, 0))
+    let tr0 = parse_target_thread_text(
+        TargetArch.AArch64, 0, "P0",
+        "ldr x0, [x]\nmov w1, w0\nstr x1, [y]\n",
+    ) catch { assert(false); return }
+    t_trunc.threads.push(move tr0)
+    assert(is_unsupported(extract_target_to_litmus(t_trunc)))
+
+    // Load W0 (B32), add W1, W0, #1 (B32 derived arithmetic), store X1 (B64).
+    let mut t_add = empty_target_program(TargetArch.AArch64, "ADD_WIDEN")
+    t_add.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    t_add.locations.push(make_location(1, "y", BitWidth.B64, 0))
+    let a0 = parse_target_thread_text(
+        TargetArch.AArch64, 0, "P0",
+        "ldr w0, [x]\nadd w1, w0, #1\nstr x1, [y]\n",
+    ) catch { assert(false); return }
+    t_add.threads.push(move a0)
+    assert(is_unsupported(extract_target_to_litmus(t_add)))
+}
+
+@test("R3 #4: initial sub-32-bit x86 register write fails closed")
+fn test_r3_first_sub32_x86_write_rejected() {
+    let mut tgt = empty_target_program(TargetArch.X86_64, "SUB32_FIRST_WRITE")
+    tgt.locations.push(make_location(0, "x", BitWidth.B64, 0))
+    let t0 = parse_target_thread_text(TargetArch.X86_64, 0, "P0", "mov al, $1\n") catch { assert(false); return }
+    tgt.threads.push(move t0)
+    tgt.obs_map.push(ObsMapping { source_reg_id: 0, target_thread_id: 0, target_reg_name: "rax" })
+    assert(is_unsupported(extract_target_to_litmus(tgt)))
+}
+
+@test("R3 #5: shifted EOR operands are rejected")
+fn test_r3_shifted_eor_rejected() {
+    let res = parse_target_thread_text(TargetArch.AArch64, 0, "P0", "mov w1, #1\neor w3, w1, w1, lsl #1\n")
+    match res {
+        Result.Err(_msg) => { assert(true) }
+        Result.Ok(_t) => { assert(false) }
+    }
+}
+
+@test("R3 #6: self-XOR preserves architectural address dependency for ARM64 MP")
+fn test_r3_self_eor_preserves_addr_dep() {
+    let b = default_eval_bounds()
+    let good = make_arm64_mp_target(
+        "mov w9, #1\nstr w9, [x]\nstlr w9, [y]\n",
+        "ldr w0, [y]\neor w2, w0, w0\nldr w1, [x, w2]\n",
+    )
+    assert(is_refined(check_target_refinement(build_mp(MemoryOrder.Release, MemoryOrder.Acquire), TargetArch.AArch64, good, b)))
+}
+
+@test("R3 #7: AArch64 emitter allocates disjoint regs for logical IDs 9, 10, 1000 and fails closed on exhaustion")
+fn test_r3_aarch64_emitter_disjoint_regs_and_exhaustion() {
+    let mut p = empty_litmus("DISJOINT")
+    p.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    let mut t0 = ThreadGraph { thread_id: 0, name: "P0", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    t0.events.push(make_load(0, 0, 0, BitWidth.B32, MemoryOrder.Relaxed, 9))
+    t0.events.push(make_load(1, 0, 0, BitWidth.B32, MemoryOrder.Relaxed, 10))
+    t0.events.push(make_load(2, 0, 0, BitWidth.B32, MemoryOrder.Relaxed, 1000))
+    t0.events.push(make_store(3, 0, 0, BitWidth.B32, MemoryOrder.Relaxed, ValueExpr.Const(1)))
+    p.threads.push(move t0)
+    p.observations.checks.push(ObservationCheck { reg_id: 1000, expected_value: 0 })
+
+    let emitted = match emit_litmus_checked(p, ModelId.ARM64_v8_v1) {
+        Result.Ok(s) => { s }
+        Result.Err(_e) => { assert(false); return }
+    }
+    let expected = "AArch64 DISJOINT\n{\n  x = 0;\n  0:X28 = x;\n}\nP0 ;\nLDR W0,[X28] ;\nLDR W1,[X28] ;\nLDR W2,[X28] ;\nMOV W16,#1 ;\nSTR W16,[X28] ;\nexists (0:X2=0)\n"
+    assert_eq(emitted, expected)
+
+    // Exhaustion: 28 locations exceeds AArch64 allocatable GP registers -> Err!
+    let mut too_many = empty_litmus("EXHAUST")
+    let mut k = 0
+    while k < 28 {
+        too_many.locations.push(make_location(k, "v" + std.fmt.fmt_i64(k), BitWidth.B32, 0))
+        k += 1
+    }
+    match emit_litmus_checked(too_many, ModelId.ARM64_v8_v1) {
+        Result.Err(_e) => { assert(true) }
+        Result.Ok(_s) => { assert(false) }
+    }
+}
+
+@test("R3 #8: AArch64 emitter selects B8/B16/B64 instruction variants and register classes")
+fn test_r3_aarch64_emitter_access_widths() {
+    let mut pb8 = empty_litmus("W_B8")
+    pb8.locations.push(make_location(0, "x", BitWidth.B8, 0))
+    let mut t8 = ThreadGraph { thread_id: 0, name: "P0", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    t8.events.push(make_load(0, 0, 0, BitWidth.B8, MemoryOrder.Relaxed, 0))
+    t8.events.push(make_store(1, 0, 0, BitWidth.B8, MemoryOrder.Relaxed, ValueExpr.FromReg(0)))
+    pb8.threads.push(move t8)
+    let e8 = emit_litmus(pb8, ModelId.ARM64_v8_v1)
+    assert_eq(e8, "AArch64 W_B8\n{\n  x = 0;\n  0:X28 = x;\n}\nP0 ;\nLDRB W0,[X28] ;\nSTRB W0,[X28] ;\nexists ()\n")
+
+    let mut pb16 = empty_litmus("W_B16")
+    pb16.locations.push(make_location(0, "x", BitWidth.B16, 0))
+    let mut t16 = ThreadGraph { thread_id: 0, name: "P0", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    t16.events.push(make_load(0, 0, 0, BitWidth.B16, MemoryOrder.Acquire, 0))
+    t16.events.push(make_store(1, 0, 0, BitWidth.B16, MemoryOrder.Release, ValueExpr.FromReg(0)))
+    pb16.threads.push(move t16)
+    let e16 = emit_litmus(pb16, ModelId.ARM64_v8_v1)
+    assert_eq(e16, "AArch64 W_B16\n{\n  x = 0;\n  0:X28 = x;\n}\nP0 ;\nLDARH W0,[X28] ;\nSTLRH W0,[X28] ;\nexists ()\n")
+
+    let mut pb64 = empty_litmus("W_B64")
+    pb64.locations.push(make_location(0, "x", BitWidth.B64, 0))
+    let mut t64 = ThreadGraph { thread_id: 0, name: "P0", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    t64.events.push(make_load(0, 0, 0, BitWidth.B64, MemoryOrder.Relaxed, 0))
+    t64.events.push(make_store(1, 0, 0, BitWidth.B64, MemoryOrder.Release, ValueExpr.FromReg(0)))
+    pb64.threads.push(move t64)
+    let e64 = emit_litmus(pb64, ModelId.ARM64_v8_v1)
+    assert_eq(e64, "AArch64 W_B64\n{\n  x = 0;\n  0:X28 = x;\n}\nP0 ;\nLDR X0,[X28] ;\nSTLR X0,[X28] ;\nexists ()\n")
+}
+
+// ---------------------------------------------------------------------------
+// R4 Astra High Regression Tests (Findings #1–#3)
+// ---------------------------------------------------------------------------
+
+@test("R4 #1: nonzero indexed address dependency fails closed as Unsupported")
+fn test_r4_nonzero_indexed_addr_rejected() {
+    let mut tgt = empty_target_program(TargetArch.AArch64, "NONZERO_INDEX")
+    tgt.locations.push(LocationDecl { id: 0, name: "x", width: BitWidth.B32, init_value: 0, byte_offset: 0, aliased_group: 0 })
+    tgt.locations.push(LocationDecl { id: 1, name: "z", width: BitWidth.B32, init_value: 0, byte_offset: 8, aliased_group: 0 })
+    tgt.locations.push(LocationDecl { id: 2, name: "flag", width: BitWidth.B32, init_value: 0, byte_offset: 16, aliased_group: 0 })
+    let t0 = parse_target_thread_text(
+        TargetArch.AArch64, 0, "P0",
+        "ldr w0, [flag]\neor w2, w0, w0\nadd w2, w2, #8\nldr w1, [x, w2]\n",
+    ) catch { assert(false); return }
+    tgt.threads.push(move t0)
+    assert(is_unsupported(extract_target_to_litmus(tgt)))
+}
+
+@test("R4 #2: explicit x86 size mismatch cannot bypass sub-32-bit partial-write rejection")
+fn test_r4_x86_explicit_size_mismatch_rejected() {
+    // Text parser rejects `lock xadd dword ptr [x], al`
+    let parsed = parse_target_thread_text(
+        TargetArch.X86_64, 0, "P0",
+        "mov eax, $0\nlock xadd dword ptr [x], al\n",
+    )
+    match parsed {
+        Result.Err(_e) => { assert(true) }
+        Result.Ok(_t) => { assert(false) }
+    }
+
+    // Direct TargetInst bypass attempt also rejected by write_binding!
+    let mut tgt = empty_target_program(TargetArch.X86_64, "DIRECT_PARTIAL_BYPASS")
+    tgt.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    let mut t0 = stage1.verify.herd7_m3.TargetThread {
+        thread_id: 0,
+        name: "P0",
+        instructions: Vec[stage1.verify.herd7_m3.TargetInst].new(),
+    }
+    t0.instructions.push(stage1.verify.herd7_m3.make_target_inst(
+        stage1.verify.herd7_m3.TargetOpKind.X86MovImm, "", BitWidth.B32, "eax", "", 0, true, -1,
+    ))
+    t0.instructions.push(stage1.verify.herd7_m3.make_target_inst(
+        stage1.verify.herd7_m3.TargetOpKind.X86LockXadd, "x", BitWidth.B32, "al", "al", 0, false, -1,
+    ))
+    tgt.threads.push(move t0)
+    assert(is_unsupported(extract_target_to_litmus(tgt)))
+}
+
+@test("R4 #3: emit_litmus_checked materializes AArch64 addr_dep_reg via scratch X16")
+fn test_r4_emitter_preserves_addr_dep() {
+    let mp_tgt = make_arm64_mp_target(
+        "mov w9, #1\nstr w9, [x]\nstlr w9, [y]\n",
+        "ldr w0, [y]\neor w2, w0, w0\nldr w1, [x, w2]\n",
+    )
+    let extracted = match extract_target_to_litmus(mp_tgt) {
+        ExtractResult.Valid(p) => { move p }
+        ExtractResult.Unsupported(_r) => { assert(false); return }
+    }
+    let emitted = match emit_litmus_checked(extracted, ModelId.ARM64_v8_v1) {
+        Result.Ok(s) => { s }
+        Result.Err(_e) => { assert(false); return }
+    }
+    let expected = "AArch64 MP_ARM64\n{\n  x = 0;\n  y = 0;\n  0:X28 = x;\n  0:X27 = y;\n  1:X28 = x;\n  1:X27 = y;\n}\nP0 | P1 ;\nMOV W16,#1 | LDR W0,[X27] ;\nSTR W16,[X28] | EOR X16,X0,X0 ;\nMOV W16,#1 | ADD X16,X28,X16 ;\nSTLR W16,[X27] | LDR W1,[X16] ;\nexists ()\n"
+    assert_eq(emitted, expected)
+}
