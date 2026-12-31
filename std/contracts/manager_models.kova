@@ -135,24 +135,6 @@ pub struct TaskScopeModel {
     pub unresolved_permits: GhostSet[u64],
 }
 
-@ghost
-pub struct DebtModel {
-    pub incarnation: u64,
-    pub serial: u64,
-    pub resource_id: u64,
-    pub generation: u64,
-    pub unit: u64,
-    pub capacity: u64,
-    pub target: u64,
-    pub outstanding: u64,
-    pub retired_outstanding: u64,
-    pub issued: u64,
-    pub discharged: u64,
-    pub live_tickets: GhostSet[u64],
-    pub queued_retirements: GhostSet[u64],
-    pub amount: GhostMap[u64, u64],
-}
-
 @ghost @pure
 pub fn scope_barrier(s: TaskScopeModel, unregistered: u64) -> bool {
     return axiom_suspend_barrier_valid(s.spawned == s.completed + s.active &&
@@ -167,21 +149,183 @@ pub fn scope_drained(s: TaskScopeModel) -> bool {
         s.spawned == s.completed && (!s.cancel_requested || s.cancel_settled)
 }
 
+// The queue transfers ownership of a ticket, not its charge. The two
+// balances are the sums over the current and older live serials respectively.
+pub struct DebtModel {
+    pub incarnation: u64,
+    pub serial: u64,
+    pub resource_id: u64,
+    pub generation: u64,
+    pub unit: u64,
+    pub capacity: u64,
+    pub target: u64,
+    pub outstanding: u64,
+    pub retired_outstanding: u64,
+    pub issued: u64,
+    pub discharged: u64,
+    @ghost pub live_tickets: GhostSet[u64],
+    @ghost pub queued_retirements: GhostSet[u64],
+    @ghost pub amount: GhostMap[u64, u64],
+    @ghost pub ticket_generation: GhostMap[u64, u64],
+}
+
+// The capacity and issued bounds rule out wrapping. Keep the bit-vector
+// identity separate from the checked additions/subtractions in each step.
 @ghost @pure
-pub fn debt_conserved(d: DebtModel) -> bool {
+fn debt_balanced(d: DebtModel) -> bool {
     return d.discharged <= d.issued && d.retired_outstanding <= d.capacity &&
         d.outstanding <= d.capacity - d.retired_outstanding &&
-        d.outstanding + d.retired_outstanding == d.issued - d.discharged &&
+        d.outstanding.wrapping_add(d.retired_outstanding) == d.issued.wrapping_sub(d.discharged) &&
         d.queued_retirements.is_subset(d.live_tickets)
 }
 
-@ghost
-@requires(d.live_tickets.contains(serial) && !d.queued_retirements.contains(serial))
-@ensures(d.live_tickets.contains(serial) && d.queued_retirements.contains(serial))
-pub fn queue_retirement(mut d: DebtModel, serial: u64) {
-    d.queued_retirements = d.queued_retirements.insert(serial)
+// Extensional definition. Subtract each positive contribution once, rejecting
+// underflow and serials outside the issued range. The transition proofs below
+// use single-key insert/remove laws instead of unrolling this history.
+@ghost @pure
+pub fn debt_conserved(d: DebtModel) -> bool {
+    if !debt_balanced(d) { return false }
+    if d.live_tickets.is_empty() { return d.outstanding == 0 && d.retired_outstanding == 0 }
+    let mut remaining = d.live_tickets
+    let mut current = d.outstanding
+    let mut retired = d.retired_outstanding
+    let mut i = d.serial
+    while i > 0 {
+        if remaining.contains(i) {
+            let amount = d.amount.get(i)
+            let generation = d.ticket_generation.get(i)
+            if amount == 0 || generation == 0 || generation > d.generation { return false }
+            if generation == d.generation {
+                if amount > current { return false }
+                current -= amount
+            } else {
+                if amount > retired { return false }
+                retired -= amount
+            }
+            remaining = remaining.remove(i)
+        }
+        i -= 1
+    }
+    return remaining.is_empty() && current == 0 && retired == 0
 }
 
+@requires(d.capacity >= d.target)
+@ensures(result.outstanding.wrapping_add(result.retired_outstanding) == result.issued.wrapping_sub(result.discharged))
+@ensures(result.queued_retirements.is_subset(result.live_tickets))
+@ensures(result.live_tickets.is_empty() && result.queued_retirements.is_empty())
+@ensures(result.outstanding == 0 && result.retired_outstanding == 0 && result.serial == 0 && result.generation == 1)
+pub fn debt_empty(d: DebtModel) -> DebtModel {
+    let mut n = d
+    n.serial = 0
+    n.generation = 1
+    n.issued = 0
+    n.discharged = 0
+    n.outstanding = 0
+    n.retired_outstanding = 0
+    ghost {
+        n.live_tickets = GhostSet[u64].empty()
+        n.queued_retirements = GhostSet[u64].empty()
+        n.amount = GhostMap[u64, u64].empty(0)
+        n.ticket_generation = GhostMap[u64, u64].empty(0)
+    }
+    return n
+}
+
+@requires(debt_balanced(d) && d.generation > 0 && d.serial < 18446744073709551615)
+@requires(id == d.serial + 1 && !d.live_tickets.contains(id))
+@requires(amount > 0 && amount <= 18446744073709551615 - d.issued)
+@requires(d.outstanding < d.target && amount <= d.target - d.outstanding)
+@requires(amount <= d.capacity - d.retired_outstanding - d.outstanding)
+@ensures(result.outstanding.wrapping_add(result.retired_outstanding) == result.issued.wrapping_sub(result.discharged))
+@ensures(result.queued_retirements.is_subset(result.live_tickets))
+@ensures(result.serial == id && result.generation == d.generation)
+@ensures(result.live_tickets == d.live_tickets.insert(id) && result.queued_retirements == d.queued_retirements)
+@ensures(result.amount == d.amount.insert(id, amount) && result.ticket_generation == d.ticket_generation.insert(id, d.generation))
+@ensures(result.outstanding == d.outstanding + amount && result.retired_outstanding == d.retired_outstanding)
+@ensures(result.issued == d.issued + amount && result.discharged == d.discharged)
+pub fn debt_issue(d: DebtModel, id: u64, amount: u64) -> DebtModel {
+    let mut n = d
+    n.serial = id
+    n.issued += amount
+    n.outstanding += amount
+    ghost {
+        n.live_tickets = n.live_tickets.insert(id)
+        n.amount = n.amount.insert(id, amount)
+        n.ticket_generation = n.ticket_generation.insert(id, d.generation)
+    }
+    return n
+}
+
+@requires(debt_balanced(d) && d.generation < 18446744073709551615)
+@ensures(result.outstanding.wrapping_add(result.retired_outstanding) == result.issued.wrapping_sub(result.discharged))
+@ensures(result.queued_retirements.is_subset(result.live_tickets))
+@ensures(result.generation == d.generation + 1 && result.serial == d.serial)
+@ensures(result.outstanding == 0 && result.retired_outstanding == d.retired_outstanding + d.outstanding)
+@ensures(result.live_tickets == d.live_tickets && result.queued_retirements == d.queued_retirements)
+@ensures(result.amount == d.amount && result.ticket_generation == d.ticket_generation)
+pub fn debt_rotate(d: DebtModel) -> DebtModel {
+    let mut n = d
+    n.generation += 1
+    n.retired_outstanding += n.outstanding
+    n.outstanding = 0
+    return n
+}
+
+@requires(debt_balanced(d) && d.live_tickets.contains(id) && !d.queued_retirements.contains(id))
+@ensures(result.outstanding.wrapping_add(result.retired_outstanding) == result.issued.wrapping_sub(result.discharged))
+@ensures(result.queued_retirements.is_subset(result.live_tickets))
+@ensures(result.live_tickets == d.live_tickets)
+@ensures(result.queued_retirements == d.queued_retirements.insert(id))
+@ensures(result.outstanding == d.outstanding && result.retired_outstanding == d.retired_outstanding)
+@ensures(result.amount == d.amount && result.ticket_generation == d.ticket_generation)
+@ensures(result.serial == d.serial && result.generation == d.generation)
+pub fn queue_retirement(d: DebtModel, id: u64) -> DebtModel {
+    let mut n = d
+    ghost { n.queued_retirements = n.queued_retirements.insert(id) }
+    return n
+}
+
+// Both explicit settlement and reconciliation use settle_live. Exactly
+// one owns the serial, and the ticket's original generation selects the bucket.
+@requires(debt_balanced(d) && d.live_tickets.contains(id))
+@requires(d.queued_retirements.contains(id) == queued && amount <= d.issued - d.discharged)
+@requires(amount > 0 && amount == d.amount.get(id))
+@requires(generation > 0 && generation <= d.generation && generation == d.ticket_generation.get(id))
+@requires((generation == d.generation && amount <= d.outstanding) ||
+    (generation < d.generation && amount <= d.retired_outstanding))
+@ensures(generation != d.generation ||
+    result.outstanding.wrapping_add(result.retired_outstanding) == result.issued.wrapping_sub(result.discharged))
+@ensures(generation == d.generation ||
+    result.outstanding.wrapping_add(result.retired_outstanding) == result.issued.wrapping_sub(result.discharged))
+@ensures(result.queued_retirements.is_subset(result.live_tickets))
+@ensures(result.serial == d.serial && result.generation == d.generation)
+@ensures(result.live_tickets == d.live_tickets.remove(id) && result.queued_retirements == d.queued_retirements.remove(id))
+@ensures(result.amount == d.amount.remove(id) && result.ticket_generation == d.ticket_generation.remove(id))
+@ensures(result.discharged == d.discharged + amount && result.issued == d.issued)
+@ensures(generation != d.generation || (result.outstanding == d.outstanding - amount &&
+    result.retired_outstanding == d.retired_outstanding))
+@ensures(generation == d.generation || (result.retired_outstanding == d.retired_outstanding - amount &&
+    result.outstanding == d.outstanding))
+pub fn debt_settle(d: DebtModel, id: u64, amount: u64, generation: u64, queued: bool) -> DebtModel {
+    let mut n = d
+    if generation == d.generation { n.outstanding -= amount }
+    else { n.retired_outstanding -= amount }
+    n.discharged += amount
+    ghost {
+        n.live_tickets = n.live_tickets.remove(id)
+        n.queued_retirements = n.queued_retirements.remove(id)
+        n.amount = n.amount.remove(id)
+        n.ticket_generation = n.ticket_generation.remove(id)
+    }
+    return n
+}
+
+@requires(debt_balanced(d) && d.issued == d.discharged)
+@requires(d.live_tickets.is_empty())
+@ensures(result && d.outstanding == 0 && d.retired_outstanding == 0 && d.queued_retirements.is_empty())
+pub fn debt_destroy(d: DebtModel) -> bool {
+    return d.outstanding == 0 && d.retired_outstanding == 0
+}
 // Event order follows publication under the group lock. A fast child can
 // complete before the submitting thread returns from the native call.
 @ghost

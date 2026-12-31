@@ -18,7 +18,9 @@ Z3 = os.environ.get("Z3_BIN") or shutil.which("z3")
 MODELS = "contracts/manager_models"
 PROVIDERS = {
     MODELS: {"pool_release", "pool_reissue", "limit_empty", "limit_acquire",
-             "limit_publish", "limit_cancel", "limit_release"},
+             "limit_publish", "limit_cancel", "limit_release",
+             "debt_empty", "debt_issue", "debt_rotate", "queue_retirement",
+             "debt_settle", "debt_destroy"},
     "contracts/manager_lemmas": {"can_advance", "reserve_slot", "return_slot", "can_enter"},
     "mem/region_core": {"activate", "advance", "growth", "padding", "chunk", "valid_ref", "release_bytes"},
     "mem/scope_arena": {"scope_rewind", "scope_invalidate"},
@@ -31,6 +33,12 @@ PROVIDERS = {
 # Change the implementation only. No new premise or weakened specification
 # is injected into the copied source.
 MUTANTS = [
+    (MODELS, "debt_empty", "n.generation = 1", "n.generation = 0"),
+    (MODELS, "debt_issue", "n.live_tickets.insert(id)", "n.live_tickets.remove(id)"),
+    (MODELS, "debt_rotate", "n.outstanding = 0", "n.outstanding = 1"),
+    (MODELS, "queue_retirement", "n.queued_retirements.insert(id)", "n.queued_retirements.remove(id)"),
+    (MODELS, "debt_settle", "n.live_tickets.remove(id)", "n.live_tickets.insert(id)"),
+    (MODELS, "debt_destroy", "return d.outstanding == 0", "return d.outstanding != 0"),
     (MODELS, "limit_empty", "n.reserved = 0", "n.reserved = 1"),
     (MODELS, "limit_acquire", "n.reserved_ids.insert(id)", "n.reserved_ids.remove(id)"),
     (MODELS, "limit_publish", "n.reserved_ids.remove(id)", "n.reserved_ids.insert(id)"),
@@ -125,6 +133,58 @@ class ProductionTests(unittest.TestCase):
                     goals = {row["goal"] for row in rows if row["function"] == name}
                     self.assertIn("premise_consistency", goals, name)
                     self.assertTrue(any(goal.startswith("ensures") for goal in goals), name)
+
+    def test_ticket_sum(self):
+        # Exercise the full fold on symbolic amounts and generations in
+        # addition to the arbitrary-serial single-key transition proofs.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            copy_sources(root)
+            path = root / "std/contracts/manager_models.kova"
+            source = path.read_text() + """
+@requires(d.live_tickets.is_empty() && d.serial == 1 && d.issued == 10 && d.discharged == 0)
+@requires(d.outstanding == 10 && d.retired_outstanding == 0 && d.capacity == 10)
+@requires(d.queued_retirements.is_empty())
+@ensures(!debt_conserved(d))
+pub fn orphan_debt(d: DebtModel) {}
+
+@requires(d.serial == 1 && debt_conserved(d) && d.live_tickets.contains(1))
+@requires(d.queued_retirements.contains(1) == queued && amount == d.amount.get(1))
+@requires(generation == d.ticket_generation.get(1))
+@ensures(debt_conserved(result) && result.live_tickets.is_empty())
+@ensures(result.outstanding == 0 && result.retired_outstanding == 0 && result.issued == result.discharged)
+pub fn last_ticket(d: DebtModel, generation: u64, amount: u64, queued: bool) -> DebtModel {
+    return debt_settle(d, 1, amount, generation, queued)
+}
+@requires(d.serial == 0 && debt_conserved(d) && d.generation > 0)
+@requires(d.issued == 0 && amount > 0 && amount <= d.target && amount <= d.capacity)
+@ensures(debt_conserved(result))
+pub fn first_ticket(d: DebtModel, amount: u64) -> DebtModel {
+    return debt_issue(d, 1, amount)
+}
+@requires(d.serial == 1 && debt_conserved(d) && d.live_tickets.contains(1))
+@requires(!d.queued_retirements.contains(1))
+@ensures(debt_conserved(result))
+pub fn pending_ticket(d: DebtModel) -> DebtModel {
+    return queue_retirement(d, 1)
+}
+@requires(d.serial == 1 && debt_conserved(d) && d.generation < 18446744073709551615)
+@ensures(debt_conserved(result))
+pub fn rotated_ticket(d: DebtModel) -> DebtModel {
+    return debt_rotate(d)
+}
+"""
+            path.write_text(source)
+            rows = verify(root, MODELS)
+            for name in ("first_ticket", "pending_ticket", "rotated_ticket", "last_ticket", "orphan_debt"):
+                goals = {r["goal"] for r in rows if r["function"] == name and r["status"] == "proved"}
+                self.assertIn("premise_consistency", goals)
+                self.assertTrue(any(g.startswith("ensures") for g in goals))
+            path.write_text(source.replace("if d.live_tickets.is_empty() { return d.outstanding == 0",
+                                           "if d.live_tickets.is_empty() { return true"))
+            rows = verify(root, MODELS, "orphan_debt")
+            self.assertTrue(any(r["goal"].startswith("ensures") and r["status"] == "failed"
+                                and r["counterexample"] for r in rows))
 
     def rejected_call(self, client, function, target, condition):
         with tempfile.TemporaryDirectory() as directory:
