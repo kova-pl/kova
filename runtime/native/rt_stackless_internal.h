@@ -287,6 +287,16 @@ _Static_assert(sizeof(keel_task_ctx_t) == 512, "hot TaskLocalCtx fits 8 cache li
 /* The stackless Kova implementation addresses these records by byte offset.
  * Keep a C mirror beside the constants in runtime/coro/stackless.kova so a
  * change to either side fails during compilation. */
+#if !defined(KEEL_LIKELY)
+#if defined(__GNUC__) || defined(__clang__)
+#define KEEL_LIKELY(x)   __builtin_expect(!!(x), 1)
+#define KEEL_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define KEEL_LIKELY(x)   (x)
+#define KEEL_UNLIKELY(x) (x)
+#endif
+#endif
+
 typedef struct keel_sl_sched_layout {
     uint64_t gate;
     uint64_t park;
@@ -296,7 +306,7 @@ typedef struct keel_sl_sched_layout {
     uint64_t ready_tail;
     uint64_t wait_head;
     uint64_t wait_tail;
-    uint64_t active;
+    _Atomic uint64_t active;
     uint64_t spawned;
     uint64_t completed;
     uint64_t limit;
@@ -306,7 +316,10 @@ typedef struct keel_sl_sched_layout {
     uint8_t draining;
     uint8_t reserved[5];
     uint64_t owner;
-    uint64_t ready_count, rejected_cap, admission, cleanup_count, parked_count;
+    _Atomic uint64_t ready_count;
+    uint64_t rejected_cap, admission;
+    _Atomic uint64_t cleanup_count;
+    uint64_t parked_count;
     uint64_t in_flight_submits, drain_wakes;
 } keel_sl_sched_layout_t;
 
@@ -319,9 +332,9 @@ typedef struct keel_run_header {
     _Atomic uint32_t state;
     uint8_t budget;
     uint8_t timer_armed;
-    uint8_t wait_armed;
-    uint8_t destroying;
-    uint8_t wait_linked;
+    _Atomic uint8_t wait_armed;
+    _Atomic uint8_t destroying;
+    _Atomic uint8_t wait_linked;
     uint8_t reserved_link[3];
     _Atomic uint32_t obs_wait_gen;
     uint64_t pin;
@@ -351,7 +364,7 @@ typedef struct keel_sl_task_layout {
     uint64_t frame_head;
     uint64_t carrier;
     uint64_t deadline;
-    uint64_t status;
+    _Atomic int64_t status;
     uint64_t wait_channel;
     keel_run_header_t run;
     uint64_t reactor_timer;
@@ -445,6 +458,178 @@ static inline uint32_t kova_sl_task_wake_gen(const keel_task_ctx_t* ctx) {
 _Static_assert(offsetof(keel_sl_reactor_node_layout_t, handle) == 0, "ReactorNode.handle @ +0");
 _Static_assert(offsetof(keel_sl_reactor_node_layout_t, slot) == 8, "ReactorNode.slot @ +8");
 _Static_assert(offsetof(keel_sl_reactor_node_layout_t, next) == 16, "ReactorNode.next @ +16");
+
+/* ============================================================
+ * Wave 2: 64-bit Generation-Protected Atomic Task Control Word
+ *
+ * Layout:
+ *   bits  0..3  (4 bits) : phase (KOVA_TC_*)
+ *   bit   4     (1 bit)  : cancel_requested (sticky)
+ *   bits  5..15 (11 bits): cancel_inflight (active cancel leases, max 2047)
+ *   bits 16..63 (48 bits): wait_generation (monotonic, fail-closed at MAX)
+ * ============================================================ */
+#define KOVA_TC_PHASE_MASK      0xFULL
+#define KOVA_TC_CANCEL_REQ      (1ULL << 4)
+#define KOVA_TC_INFLIGHT_SHIFT  5u
+#define KOVA_TC_INFLIGHT_ONE    (1ULL << 5)
+#define KOVA_TC_INFLIGHT_MASK   (0x7FFULL << 5)
+#define KOVA_TC_INFLIGHT_MAX    2047u
+#define KOVA_TC_GEN_SHIFT       16u
+#define KOVA_TC_GEN_ONE         (1ULL << 16)
+#define KOVA_TC_GEN_MASK        0xFFFFFFFFFFFFULL
+#define KOVA_TC_GEN_MAX         0xFFFFFFFFFFFFULL
+
+enum {
+    KOVA_TC_RUNNING        = 0u,
+    KOVA_TC_ARMING         = 1u,
+    KOVA_TC_EARLY_NOTIFIED = 2u,
+    KOVA_TC_PARKED         = 3u,
+    KOVA_TC_READY_HELD     = 4u,
+    KOVA_TC_SCHEDULED      = 5u,
+    KOVA_TC_COMPLETING     = 6u,
+    KOVA_TC_DONE           = 7u,
+};
+
+enum {
+    KOVA_TC_PARK_PARKED     = 0,
+    KOVA_TC_PARK_RESCHEDULE = 1,
+    KOVA_TC_PARK_HELD       = 2,
+    KOVA_TC_PARK_FALLBACK   = 3,
+};
+
+enum {
+    KOVA_TC_WAKE_STALE   = 0,
+    KOVA_TC_WAKE_NOOP    = 1,
+    KOVA_TC_WAKE_EARLY   = 2,
+    KOVA_TC_WAKE_HELD    = 3,
+    KOVA_TC_WAKE_PUBLISH = 4,
+};
+
+enum {
+    KOVA_TC_ABORT_OK        = 0,
+    KOVA_TC_ABORT_HELD      = 1,
+    KOVA_TC_ABORT_STALE     = 2,
+    KOVA_TC_ABORT_EXHAUSTED = 3,
+};
+
+enum {
+    KOVA_TC_CANCEL_FLAGGED  = 0,
+    KOVA_TC_CANCEL_ALREADY  = 1,
+    KOVA_TC_CANCEL_LEASED   = 2,
+    KOVA_TC_CANCEL_OVERFLOW = 3,
+};
+
+enum {
+    KOVA_WAIT_MODE_LEGACY = 0u,
+    KOVA_WAIT_MODE_ATOMIC = 1u,
+};
+
+static inline uint32_t kova_tc_phase(uint64_t w) { return (uint32_t)(w & KOVA_TC_PHASE_MASK); }
+static inline bool kova_tc_cancel_req(uint64_t w) { return (w & KOVA_TC_CANCEL_REQ) != 0ULL; }
+static inline uint32_t kova_tc_inflight(uint64_t w) {
+    return (uint32_t)((w & KOVA_TC_INFLIGHT_MASK) >> KOVA_TC_INFLIGHT_SHIFT);
+}
+static inline uint64_t kova_tc_gen(uint64_t w) { return (w >> KOVA_TC_GEN_SHIFT) & KOVA_TC_GEN_MASK; }
+static inline uint64_t kova_tc_pack(uint32_t phase, bool cancel_req, uint32_t inflight, uint64_t gen) {
+    return ((uint64_t)(phase & KOVA_TC_PHASE_MASK)) |
+           (cancel_req ? KOVA_TC_CANCEL_REQ : 0ULL) |
+           (((uint64_t)(inflight & KOVA_TC_INFLIGHT_MAX)) << KOVA_TC_INFLIGHT_SHIFT) |
+           ((gen & KOVA_TC_GEN_MASK) << KOVA_TC_GEN_SHIFT);
+}
+
+typedef struct kova_sl_wave2_stats {
+    uint64_t sched_gate_park;
+    uint64_t sched_gate_wake;
+    uint64_t sched_gate_resume_drain;
+    uint64_t tc_park_atomic;
+    uint64_t tc_wake_atomic;
+    uint64_t tc_early_notified;
+    uint64_t tc_ready_held;
+    uint64_t tc_cancel_leases;
+    uint64_t tc_cancel_overflows;
+    uint64_t tc_stale_wakes;
+    uint64_t tc_gen_exhaustions;
+    uint64_t live_reg_inserts;
+    uint64_t live_reg_removes;
+    uint64_t chan1_fast_hits;
+    uint64_t chan1_compact_parks;
+    uint64_t chan1_direct_handoffs;
+    uint64_t chan1_generic_waits;
+    uint64_t lifo_inline_dispatches;
+    uint64_t lifo_evictions;
+} kova_sl_wave2_stats_t;
+
+void kova_sl_wave2_stats_reset(void);
+void kova_sl_wave2_stats_enable(bool enabled);
+void kova_sl_wave2_stats_read(kova_sl_wave2_stats_t* out);
+void kova_sl_wave2_stat_inc_gate_park(void);
+void kova_sl_wave2_stat_inc_gate_wake(void);
+void kova_sl_wave2_stat_inc_gate_resume_drain(void);
+void kova_sl_wave2_stat_inc_lifo_inline(void);
+void kova_sl_wave2_stat_inc_lifo_evict(void);
+void kova_sl_wave2_stat_inc_chan1_fast(void);
+void kova_sl_wave2_stat_inc_chan1_compact_park(void);
+void kova_sl_wave2_stat_inc_chan1_handoff(void);
+void kova_sl_wave2_stat_inc_chan1_generic(void);
+
+/* 64-bit task control word operations (implemented in rt_stackless_pal.c). */
+void kova_sl_tc_init(void* task, bool scheduled);
+uint64_t kova_sl_tc_load(void* task);
+bool kova_sl_tc_claim_scheduled(void* task);
+uint64_t kova_sl_tc_begin_arm(void* task, bool* out_cancel_req);
+int32_t kova_sl_tc_abort_arm(void* task, uint64_t expected_gen);
+int32_t kova_sl_tc_commit_park(void* task, uint64_t expected_gen);
+int32_t kova_sl_tc_wake_gen(void* task, uint64_t gen);
+int32_t kova_sl_tc_cancel_request(void* task, bool* out_got_lease, uint64_t* out_gen);
+bool kova_sl_tc_cancel_lease_release(void* task, uint64_t expected_gen);
+bool kova_sl_tc_begin_complete(void* task);
+void kova_sl_tc_finish_complete(void* task);
+bool kova_sl_tc_complete_direct(void* task);
+void kova_sl_tc_drain_leases(void* task);
+bool kova_sl_tc_is_cancel_requested(void* task);
+int32_t kova_sl_tc_yield_to_scheduled(void* task);
+void kova_sl_tc_test_set_gen(void* task, uint64_t gen);
+void kova_sl_tc_test_set_inflight(void* task, uint32_t inflight);
+void kova_sl_tc_force_scheduled_locked(void* task);
+void kova_sl_tc_force_parked_locked(void* task);
+void kova_sl_tc_force_notified_locked(void* task);
+
+void kova_sl_task_set_wait_mode(void* task, uint8_t mode, uint64_t active_gen);
+uint8_t kova_sl_task_get_wait_mode(void* task);
+uint64_t kova_sl_task_get_active_gen(void* task);
+void kova_sl_wait_wake_ctrl(void* task, uint64_t gen, int32_t status);
+bool kova_sl_task_cancel_atomic(void* task, bool force_destroy);
+bool kova_sl_task_is_force_destroy(void* task);
+bool kova_sl_task_try_park_atomic(void* sched, void* task, uint32_t park_kind);
+void kova_sl_ready_publish_atomic(void* sched, void* task, bool wake);
+void kova_sl_tc_wake_count_hint(void);
+
+/* Sharded live-task ownership registry (4 * next_pow2(W) shards). */
+void kova_sl_live_reg_insert(void* sched, void* task);
+void kova_sl_live_reg_remove(void* sched, void* task);
+size_t kova_sl_live_reg_count(void* sched);
+size_t kova_sl_live_reg_shard_count(void* sched);
+void kova_sl_live_reg_retire_all(void* sched);
+void kova_sl_set_inline_budget(uint8_t* budget_ptr, bool* handoff_ptr);
+
+/* Capacity-1 specialized channel (implemented in rt_stackless_park.c). */
+bool kova_chan1_is(const void* ch);
+void kova_chan1_lock(void* ch);
+void kova_chan1_unlock(void* ch);
+void* kova_chan1_create(bool permits);
+void kova_chan1_destroy(void* ch);
+void kova_chan1_close(void* ch);
+void kova_chan1_finish_permit(void* ch, bool send, int64_t value);
+int32_t kova_chan1_try_op(void* ch, bool send, bool reserve, int64_t value, int64_t* out_slot);
+int32_t kova_chan1_generic_probe(void* ch, void* waiter, void* limits, void* winner, void* probe_op);
+void kova_chan1_generic_register(void* ch, void* waiter);
+void kova_chan1_generic_cancel(void* ch, void* op, void* wait_node);
+keel_coro_frame_hdr_t* kova_chan1_sl_wait(keel_task_ctx_t* ctx, void* ch, int64_t value,
+                                          int64_t* slot, bool send, bool reserve,
+                                          void* cancel, int64_t deadline,
+                                          int32_t* out, int64_t* wide);
+int32_t kova_chan1_wait_blocking(void* ch, int64_t value, int64_t* out_slot,
+                                 bool send, bool reserve, void* cancel, int64_t deadline);
 #endif
 
 keel_scope_stacks_t* keel_task_ctx_scopes(keel_task_ctx_t* ctx);

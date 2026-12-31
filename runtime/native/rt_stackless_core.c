@@ -727,6 +727,9 @@ static void block_on_run_guarded(keel_task_ctx_t* ctx, keel_sl_sync_wait_t* sw,
         }
     }
 
+extern void kova_ws_flush_lifo_slot(void);
+
+    kova_ws_flush_lifo_slot();
     keel_sl_sync_wait_set(ctx, sw);
     ctx->is_sync_block_on = 1;
     if (root_frame) {

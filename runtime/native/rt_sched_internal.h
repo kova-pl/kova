@@ -111,8 +111,11 @@ typedef struct {
 } admission_t;
 
 enum {
-    KOVA_STEAL_BATCH_MAX = 16,
-    KOVA_MAIL_BATCH_MAX  = 8,
+    KOVA_STEAL_BATCH_MAX          = 16,
+    KOVA_MAIL_BATCH_MAX           = 8,
+    KOVA_MAX_LIFO_POLLS_PER_TICK  = 3,
+    KOVA_COOP_BUDGET_INIT         = 128,
+    KOVA_DRIVER_CHECK_INTERVAL_NS = 150000ULL,
 };
 
 enum {
@@ -209,6 +212,14 @@ typedef struct {
      * thieves may claim it with an exchange when the deque is empty. */
     _Atomic(ready_task_t*) run_next;
     uint32_t pops, run_next_streak;
+    /* Owner-local bounded inline LIFO slot (worker-exclusive, non-atomic). */
+    ready_task_t* lifo_slot;
+    uint32_t lifo_streak;
+    bool lifo_enabled;
+    bool inline_handoff;
+    uint8_t inline_budget;
+    uint64_t lifo_inline_dispatches;
+    uint64_t next_driver_check_ns;
     bool dispatching; /* Owner-only: true strictly while inside kova_sched_dispatch_task. */
     uint64_t local_publish_elided;
     keel_sched_mail_t* mail;
@@ -303,6 +314,7 @@ bool kova_sched_edf_remove(ws_worker_t* worker, keel_sl_task_layout_t* task);
 bool kova_sched_sysmon_register(ready_sched_t* sched, uint32_t limit);
 void kova_sched_sysmon_progress(ws_worker_t* worker, bool running);
 void kova_sched_sysmon_stop(ready_sched_t* sched);
+void kova_ws_flush_lifo_slot(void);
 
 /* Native callbacks and stackless continuations use the same deque.
  * Tag opaque queue values only. Untag before accessing either payload. */
