@@ -117,6 +117,30 @@ class ManagerCertificates(unittest.TestCase):
         for key in ("contract_digest", "theorem_digest", "client_evidence_digest"):
             self.assertEqual(old[key], new[key])
 
+    def test_receipt_needs_independent_discharge(self):
+        # Keep the solver executable, version, source, receipt and cache byte
+        # identical. Only the ability to discharge queries changes.
+        solver = self.path.with_name("solver")
+        solver.write_text("""#!/bin/sh
+case "$*" in
+    *version*) ;;
+    *) if test -f "$0.unavailable"; then exit 1; fi ;;
+esac
+exec "{}" "$@"
+""".format(self.env.get("Z3_BIN") or shutil.which("z3")))
+        solver.chmod(0o700)
+        self.env["Z3_BIN"] = str(solver)
+        receipt = self.path.with_suffix(".receipt.json")
+        self.verify(PROVIDER, "caller", "--emit-receipt", receipt)
+        checked = self.verify(PROVIDER, "caller", "--check-receipt", receipt)
+        self.assertTrue(checked["receipt_fresh"])
+        self.assertTrue(checked["manager_certificates"])
+        solver.with_suffix(".unavailable").touch()
+        rejected = self.verify(PROVIDER, "caller", "--check-receipt", receipt, status=11)
+        self.assertFalse(rejected["receipt_fresh"])
+        self.assertIn("Manager discharge", json.dumps(rejected))
+        self.assertNotEqual(rejected["verdict"], "PROVED")
+
     def test_export_and_inconsistent_entry_cannot_attest(self):
         report = self.verify(PROVIDER, "caller", "--emit-only")
         self.assertFalse(report["manager_certificates"])

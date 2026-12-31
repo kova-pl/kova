@@ -24,8 +24,8 @@ Manager contracts grant no ambient allocation authority. The existing
    decision permits consumption of the guarantee.
 
 The verifier reports accepted operations in `manager_certificates` in
-`kova verify --json`. Export-only runs and receipt checks issue no new
-attestations. A failed, unknown or incomplete provider cannot certify a caller.
+`kova verify --json`. Export-only runs issue no attestations. Receipt checks
+rerun Manager discharge because unsigned receipts cannot establish authority. A failed, unknown or incomplete provider cannot certify a caller.
 
 | Evidence | Contract use | Optimization |
 | --- | --- | --- |

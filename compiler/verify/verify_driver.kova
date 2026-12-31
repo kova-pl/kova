@@ -388,6 +388,7 @@ pub struct VerifyReport {
     pub manager_sites: DomainVec[ManagerPublication],
     pub manager_receipts: DomainVec[PremiseReceipt],
     pub manager_evidence: DomainVec[ManagerEvidence],
+    pub outstanding_managers: i64 = 0,
     pub dep_digests: DomainVec[String],
     pub lock_digests: DomainVec[String],
     pub cert_entries: DomainVec[String],
@@ -735,6 +736,10 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
             return report
         }
         let mut managers = resolve_managers(hir, f, contracts, graph, components, manager_context, policy)
+        // Receipts are unsigned. Reconstruct the registry with independent
+        // solver outcomes even when the receipt matches all input digests.
+        let receipt_only = checking_receipt && managers.dependency == ""
+        if managers.dependency != "" { report.outstanding_managers += 1 }
         session.manager_dependency = managers.dependency
         session.accepted_manager_key = ""
         let deps = proof_dependencies(graph, symbol, components)
@@ -886,7 +891,7 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
         if target_axioms.len() > 0 { target_teps.push("axiom_kernel") }
         if fn_has_tp { target_teps.push("trusted_premise") }
         if fn_has_assume { target_teps.push("builtin_assume") }
-        if !export_only && !checking_receipt && report.solver_available {
+        if !export_only && !receipt_only && report.solver_available {
             target_teps.push("smt_solver:" + report.solver_version)
         }
 
@@ -957,14 +962,14 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
             continue
         }
 
-        let mut fn_all_proved = !export_only && !checking_receipt && bundle.goals.len() > 0
+        let mut fn_all_proved = !export_only && !receipt_only && bundle.goals.len() > 0
         let mut fn_goals_proved: i64 = 0
         let mut fn_goals_failed: i64 = 0
         let mut fn_goals_timeout: i64 = 0
         let mut fn_goals_unknown: i64 = 0
         let mut fn_goals_infra: i64 = 0
         let mut fn_goals_emitted: i64 = 0
-        let mut fn_raw_verdict = if bundle.goals.len() == 0 { "no_goals" } else if export_only || checking_receipt { "not_run" } else { "unsat" }
+        let mut fn_raw_verdict = if bundle.goals.len() == 0 { "no_goals" } else if export_only || receipt_only { "not_run" } else { "unsat" }
         let result_start = report.results.len()
         let mut gi: i64 = 0
         while gi < bundle.goals.len() {
@@ -988,7 +993,7 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                 }
             }
 
-            if checking_receipt {
+            if receipt_only {
                 continue
             }
 
@@ -1126,6 +1131,7 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
         }
 
         let accepted = fn_all_proved && discharge_managers(mut managers, hir, proof, key.format(), unroll, report.manager_evidence)
+        if accepted && managers.dependency != "" { report.outstanding_managers -= 1 }
         if accepted && managers.permission == Permission.Optimize { session.accepted_manager_key = key.format() }
         if fn_all_proved && !accepted {
             fn_all_proved = false
@@ -1137,7 +1143,7 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
         }
         let target_verdict = if bundle.goals.len() == 0 {
             "no_goals"
-        } else if checking_receipt {
+        } else if receipt_only {
             "checked_receipt"
         } else if fn_goals_failed > 0 {
             "failed"
@@ -1308,6 +1314,10 @@ pub fn verify_finalize_report(
                         cached, report.invalidation, report.identity, live,
                         report.axioms_source, live_ax_pairs, report.stale_reasons, report.affected_targets,
                     )
+                    if report.outstanding_managers != 0 {
+                        report.stale_reasons.push("Manager discharge missing or failed")
+                        fresh = false
+                    }
                     // Receipt-only checks do not reconstruct the proved fact table.
                     // Never publish a projection that the receipt did not bind.
                     if opts.emit_facts_path != "" &&
@@ -1316,6 +1326,7 @@ pub fn verify_finalize_report(
                         fresh = false
                     }
                     if !fresh {
+                        report.manager_evidence.clear()
                         report.is_stale = true
                         report.receipt_fresh = false
                     } else {
