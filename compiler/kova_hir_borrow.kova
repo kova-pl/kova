@@ -13,6 +13,7 @@ import kova_hir_model
 import kova_hir_resolve_exports
 import kova_hir_resolve
 import kova_hir_bmeta.{hir_import_callables}
+import kova_hir_coherence.{SivImplRecord, siv_decode_summary_impls, siv_audit_impl_records}
 import kova_hir_derive
 import kova_hir_check_closures
 import kova_hir_check_call
@@ -12082,10 +12083,36 @@ fn lower_package_tokens_with_file_origins(asts: DomainVec[AstArena], streams: Do
     let (hir2, syn_arena_opt, syn_stream_opt) = hir_run_derive_pass(asts, streams, hir, ctx)
     hir = hir2
     // Restore declaration effects before either check path propagates suspension.
+    let coherence_recs = DomainVec[SivImplRecord].new()
+    defer coherence_recs.drop()
     for arena in asts {
         if arena.published_summary == "" { continue }
         hir_import_callables(hir, arena.published_summary, target) catch err {
             hir.diags.error("KFCT0003", arena.node(arena.root).span, err + "; rebuild dependency")
+        }
+        let (has_ext, recs) = siv_decode_summary_impls(arena.published_summary, false) catch err {
+            let code = if starts_with(err, "E0890") { "E0890" } else { "E0891" }
+            hir.diags.error(code, arena.node(arena.root).span, err)
+            continue
+        }
+        if has_ext {
+            for r in recs { coherence_recs.push(r) }
+        }
+        recs.drop()
+    }
+    if coherence_recs.len() > 0 {
+        let audit = siv_audit_impl_records(coherence_recs) catch err {
+            let code = if starts_with(err, "E0890") { "E0890" } else { "E0891" }
+            hir.diags.error(code, AstSpan { tok_start: 0, tok_end: 0, file_id: 0, col: 1, line: 1 }, err)
+            return hir
+        }
+        audit.legal_impls.drop()
+        if audit.orphan_count > 0 {
+            hir.diags.error("E0720", AstSpan { tok_start: 0, tok_end: 0, file_id: 0, col: 1, line: 1 },
+                audit.diagnostics)
+        } else if audit.overlap_count > 0 {
+            hir.diags.error("E0721", AstSpan { tok_start: 0, tok_end: 0, file_id: 0, col: 1, line: 1 },
+                audit.diagnostics)
         }
     }
     if let Some(syn_arena) = syn_arena_opt {

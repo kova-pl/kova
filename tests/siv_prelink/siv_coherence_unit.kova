@@ -1,0 +1,258 @@
+//! Direct conformance tests for `stage1.kova_hir_coherence` (KOV-1540 / RFC KOV-1368).
+package siv_coherence_unit
+
+import stage1.kova_hir_coherence.{
+    SIV_COHERENCE_EXT,
+    SivImplRecord,
+    siv_canonical_json_str,
+    siv_fnv1a64_hex,
+    siv_package_symbol,
+    siv_canonical_impl_id,
+    siv_sort_key_json,
+    siv_origin_file_valid,
+    siv_receiver_terms_overlap,
+    siv_make_impl_record,
+    siv_record_to_json,
+    siv_decode_impl_record,
+    siv_validate_required_extensions,
+    siv_decode_summary_impls,
+    siv_validate_summary_coherence,
+    siv_audit_impl_records,
+    siv_audit_records_json,
+}
+import stage1.build_dag_json.{build_str_slice}
+import stage1.storage.vec.{DomainVec}
+
+fn expect_eq(actual: String, expected: String, label: String) -> bool {
+    if actual == expected { return true }
+    println("FAIL [" + label + "]\n  actual:   " + actual + "\n  expected: " + expected)
+    return false
+}
+
+fn expect_err_prefix(res: Result[void, String], prefix: String, label: String) -> bool {
+    match res {
+        Ok(_) => {
+            println("FAIL [" + label + "]: expected error prefix " + prefix + ", got Ok")
+            return false
+        },
+        Err(msg) => {
+            if msg.len() >= prefix.len() && build_str_slice(msg, 0, prefix.len()) == prefix { return true }
+            println("FAIL [" + label + "]: expected prefix " + prefix + ", got: " + msg)
+            return false
+        },
+    }
+}
+
+fn test_canonical_vectors() -> bool {
+    let mut ok = true
+    ok = expect_eq(siv_canonical_json_str("源/\"\\\n"), "\"源/\\\"\\\\\\u000a\"", "canonical_json_str") && ok
+    ok = expect_eq(siv_package_symbol("pkg/v2", "Tr"), "$pkg.6_pkg/v22_Tr", "pkg_sym_tr") && ok
+    ok = expect_eq(siv_package_symbol("pkg/v2", "T"), "$pkg.6_pkg/v21_T", "pkg_sym_t") && ok
+    let key = "[\"$pkg.6_pkg/v22_Tr\",[\"$pkg.6_pkg/v21_T\",[]]]"
+    ok = expect_eq(siv_fnv1a64_hex(key), "64082576fc751726", "fnv1a_vector") && ok
+    ok = expect_eq(
+        siv_canonical_impl_id("pkg/v2", "src/lib.kova", 6, 1, 6, 15),
+        "[\"pkg/v2\",\"src/lib.kova\",6,1,6,15]",
+        "canonical_impl_id",
+    ) && ok
+    ok = expect_eq(
+        siv_sort_key_json("64082576fc751726", key, "pkg/v2", "src/lib.kova", 6, 1, 6, 15),
+        "[\"64082576fc751726\",\"[\\\"$pkg.6_pkg/v22_Tr\\\",[\\\"$pkg.6_pkg/v21_T\\\",[]]]\",\"pkg/v2\",\"src/lib.kova\",6,1,6,15]",
+        "sort_key_vector",
+    ) && ok
+    return ok
+}
+
+fn test_origin_file_rules() -> bool {
+    if !siv_origin_file_valid("src/lib.kova") { println("FAIL origin valid src/lib.kova"); return false }
+    if !siv_origin_file_valid("api.kova") { println("FAIL origin valid api.kova"); return false }
+    if siv_origin_file_valid("") { println("FAIL origin empty"); return false }
+    if siv_origin_file_valid("/src/lib.kova") { println("FAIL origin leading slash"); return false }
+    if siv_origin_file_valid("src/lib.kova/") { println("FAIL origin trailing slash"); return false }
+    if siv_origin_file_valid("src//lib.kova") { println("FAIL origin empty seg"); return false }
+    if siv_origin_file_valid("src/./lib.kova") { println("FAIL origin dot seg"); return false }
+    if siv_origin_file_valid("src/../lib.kova") { println("FAIL origin dotdot seg"); return false }
+    if siv_origin_file_valid("src\\lib.kova") { println("FAIL origin backslash"); return false }
+    if siv_origin_file_valid("src/lib\n.kova") { println("FAIL origin ctrl"); return false }
+    return true
+}
+
+fn check_overlap(left: String, right: String, expected: bool, label: String) -> bool {
+    let r1 = siv_receiver_terms_overlap(left, right) catch err {
+        println("FAIL [" + label + "] L/R err: " + err); return false
+    }
+    let r2 = siv_receiver_terms_overlap(right, left) catch err {
+        println("FAIL [" + label + "] R/L err: " + err); return false
+    }
+    if r1 != expected || r2 != expected {
+        println("FAIL [" + label + "] overlap mismatch")
+        return false
+    }
+    return true
+}
+
+fn test_unification_and_occurs_check() -> bool {
+    let box_a = "\"$pkg.1_A3_Box\""
+    let box_v2 = "\"$pkg.4_A/v23_Box\""
+    let i64_t = "[\"i64\",[]]"
+    let bool_t = "[\"bool\",[]]"
+    let mut ok = true
+    ok = check_overlap("[" + box_a + ",[0,0]]", "[" + box_a + ",[" + i64_t + "," + i64_t + "]]", true, "same_var_same_atoms") && ok
+    ok = check_overlap("[" + box_a + ",[0,0]]", "[" + box_a + ",[" + i64_t + "," + bool_t + "]]", false, "same_var_diff_atoms") && ok
+    ok = check_overlap("[" + box_a + ",[0,1]]", "[" + box_a + ",[1,0]]", true, "swapped_vars") && ok
+    ok = check_overlap("[" + box_a + ",[0,0]]", "[" + box_a + ",[0,[\"Option\",[0]]]]", false, "occurs_check") && ok
+    ok = check_overlap("[" + box_a + ",[0]]", "[" + box_v2 + ",[" + i64_t + "]]", false, "cross_major_distinct") && ok
+    return ok
+}
+
+fn test_fixture_semantics() -> bool {
+    let mut ok = true
+
+    // 1. orphan_alias
+    let r_alias = DomainVec[SivImplRecord].new()
+    defer r_alias.drop()
+    r_alias.push(siv_make_impl_record("Tr for T", "Tr", "T", "B", "A", "C",
+        "src/lib.kova", 7, 1, 7, 24,
+        siv_package_symbol("B", "Tr"), "[\"$pkg.1_A1_T\",[]]"))
+    let a1 = siv_audit_impl_records(r_alias) catch err { println("FAIL alias err: " + err); return false }
+    a1.legal_impls.drop()
+    ok = expect_eq(a1.diagnostics,
+        "src/lib.kova:7:1: error[E0720]: trait or nominal receiver must be defined in the current package\n",
+        "orphan_alias") && ok
+
+    // 2. orphan_cross_major (pkg/v2 impls (pkg.Tr, pkg.T)) and reverse
+    let r_xm = DomainVec[SivImplRecord].new()
+    defer r_xm.drop()
+    r_xm.push(siv_make_impl_record("Tr for T", "Tr", "T", "pkg", "pkg", "pkg/v2",
+        "src/lib.kova", 9, 1, 9, 23,
+        siv_package_symbol("pkg", "Tr"), "[\"$pkg.3_pkg1_T\",[]]"))
+    let a2 = siv_audit_impl_records(r_xm) catch err { println("FAIL xm err: " + err); return false }
+    a2.legal_impls.drop()
+    ok = expect_eq(a2.diagnostics,
+        "src/lib.kova:9:1: error[E0720]: trait or nominal receiver must be defined in the current package\n",
+        "orphan_cross_major") && ok
+
+    // 3. overlap_order (B src/tr.kova then A src/t.kova, plus diamond duplicate of B)
+    let r_ov = DomainVec[SivImplRecord].new()
+    defer r_ov.drop()
+    let rec_b = siv_make_impl_record("Tr for T", "Tr", "T", "B", "A", "B",
+        "src/tr.kova", 5, 1, 5, 17,
+        siv_package_symbol("B", "Tr"), "[\"$pkg.1_A1_T\",[]]")
+    let rec_a = siv_make_impl_record("Tr for T", "Tr", "T", "B", "A", "A",
+        "src/t.kova", 12, 1, 12, 15,
+        siv_package_symbol("B", "Tr"), "[\"$pkg.1_A1_T\",[]]")
+    r_ov.push(rec_b)
+    r_ov.push(rec_a)
+    r_ov.push(rec_b)
+    let a3 = siv_audit_impl_records(r_ov) catch err { println("FAIL ov err: " + err); return false }
+    if a3.legal_impls.len() != 2 { println("FAIL ov unique count"); ok = false }
+    a3.legal_impls.drop()
+    ok = expect_eq(a3.diagnostics,
+        "error[E0721]: overlapping trait implementations\n  A src/t.kova:12:1-12:15\n  B src/tr.kova:5:1-5:17\n",
+        "overlap_order") && ok
+
+    // 4. coexistence_diamond (pkg & pkg/v2 + diamond dup + hash collision non-merge)
+    let v1 = siv_make_impl_record("Tr for T", "Tr", "T", "pkg", "pkg", "pkg",
+        "src/lib.kova", 6, 1, 6, 15,
+        siv_package_symbol("pkg", "Tr"), "[\"$pkg.3_pkg1_T\",[]]")
+    let mut v2 = siv_make_impl_record("Tr for T", "Tr", "T", "pkg/v2", "pkg/v2", "pkg/v2",
+        "src/lib.kova", 6, 1, 6, 15,
+        siv_package_symbol("pkg/v2", "Tr"), "[\"$pkg.6_pkg/v21_T\",[]]")
+    let r_co = DomainVec[SivImplRecord].new()
+    defer r_co.drop()
+    r_co.push(v1)
+    r_co.push(v2)
+    r_co.push(v1)
+    let a4 = siv_audit_impl_records(r_co) catch err { println("FAIL co err: " + err); return false }
+    if a4.legal_impls.len() != 2 || a4.diagnostics != "" { println("FAIL coexistence_diamond"); ok = false }
+    a4.legal_impls.drop()
+
+    // Forced hash collision still does not merge distinct canonical keys.
+    v2.canonical_key_hash = v1.canonical_key_hash
+    let r_col = DomainVec[SivImplRecord].new()
+    defer r_col.drop()
+    r_col.push(v1)
+    r_col.push(v2)
+    let a_col = siv_audit_impl_records(r_col) catch err { println("FAIL col err: " + err); return false }
+    if a_col.legal_impls.len() != 2 || a_col.diagnostics != "" { println("FAIL hash collision"); ok = false }
+    a_col.legal_impls.drop()
+
+    // 5. Inconsistent canonical_impl_id -> E0891
+    let bad = SivImplRecord {
+        name: v1.name, trait_disp: v1.trait_disp, type_disp: v1.type_disp,
+        trait_pkg: v1.trait_pkg, type_pkg: v1.type_pkg, impl_pkg: v1.impl_pkg,
+        file: v1.file, line: v1.line, column: v1.column, end_line: v1.end_line, end_column: v1.end_column,
+        canonical_impl_id: v1.canonical_impl_id, canonical_key: v2.canonical_key,
+        canonical_key_hash: v2.canonical_key_hash, trait_sym: v2.trait_sym,
+        receiver_term_json: v2.receiver_term_json,
+    }
+    let r_bad = DomainVec[SivImplRecord].new()
+    defer r_bad.drop()
+    r_bad.push(v1)
+    r_bad.push(bad)
+    let bad_res: Result[void, String] = match siv_audit_impl_records(r_bad) {
+        Ok(x) => { x.legal_impls.drop(); Ok(void) },
+        Err(e) => Err(e),
+    }
+    ok = expect_err_prefix(bad_res, "E0891:", "inconsistent_id") && ok
+
+    // 6. Wire roundtrip + E0890 / E0891 validation
+    let j = siv_record_to_json(v1)
+    let dec = siv_decode_impl_record(j) catch err { println("FAIL decode err: " + err); return false }
+    ok = expect_eq(dec.canonical_impl_id, v1.canonical_impl_id, "roundtrip_id") && ok
+    ok = expect_eq(dec.canonical_key_hash, v1.canonical_key_hash, "roundtrip_hash") && ok
+
+    let legacy_res = siv_validate_summary_coherence("{\"package\":\"p\"}")
+    match legacy_res {
+        Ok(_) => {},
+        Err(e) => { println("FAIL legacy summary rejected: " + e); ok = false },
+    }
+    let ext_unknown = siv_validate_summary_coherence("{\"required_extensions\":[\"future_ext_v99\"]}")
+    ok = expect_err_prefix(ext_unknown, "E0890:", "unknown_ext") && ok
+    let ext_missing_impls = siv_validate_summary_coherence("{\"required_extensions\":[\"" + SIV_COHERENCE_EXT + "\"]}")
+    ok = expect_err_prefix(ext_missing_impls, "E0891:", "missing_impls") && ok
+    let req_canon_legacy: Result[void, String] = match siv_decode_summary_impls("{\"package\":\"p\"}", true) {
+        Ok((_, rs)) => { rs.drop(); Ok(void) },
+        Err(e) => Err(e),
+    }
+    ok = expect_err_prefix(req_canon_legacy, "E0890:", "require_canonical_legacy") && ok
+
+    // Unsorted summary.impls -> E0891
+    let r_v1_j = siv_record_to_json(v1)
+    let r_v2_j = siv_record_to_json(siv_make_impl_record("Tr for T", "Tr", "T", "pkg/v2", "pkg/v2", "pkg/v2",
+        "src/lib.kova", 6, 1, 6, 15,
+        siv_package_symbol("pkg/v2", "Tr"), "[\"$pkg.6_pkg/v21_T\",[]]"))
+    // Note: v1 hash vs v2 hash (64082576fc751726) — verify order rejects reversed pair
+    let pair_a = "{\"required_extensions\":[\"siv_trait_coherence_v1\"],\"impls\":[" + r_v1_j + "," + r_v2_j + "]}"
+    let pair_b = "{\"required_extensions\":[\"siv_trait_coherence_v1\"],\"impls\":[" + r_v2_j + "," + r_v1_j + "]}"
+    let ra = siv_validate_summary_coherence(pair_a)
+    let rb = siv_validate_summary_coherence(pair_b)
+    let a_ok = match ra { Ok(_) => true, Err(_) => false }
+    let b_ok = match rb { Ok(_) => true, Err(_) => false }
+    if a_ok == b_ok {
+        println("FAIL sorted_order: expected exactly one ordering accepted")
+        ok = false
+    }
+
+    // Equal heads in same package -> E0721
+    let late = siv_make_impl_record("Tr for T", "Tr", "T", "pkg", "pkg", "pkg",
+        "src/lib.kova", 12, 1, 12, 15,
+        siv_package_symbol("pkg", "Tr"), "[\"$pkg.3_pkg1_T\",[]]")
+    let r_eq_arr = "[" + siv_record_to_json(late) + "," + r_v1_j + "," + r_v1_j + "]"
+    let a_eq = siv_audit_records_json(r_eq_arr) catch err { println("FAIL eq_heads err: " + err); return false }
+    a_eq.legal_impls.drop()
+    ok = expect_eq(a_eq.diagnostics,
+        "error[E0721]: overlapping trait implementations\n  pkg src/lib.kova:6:1-6:15\n  pkg src/lib.kova:12:1-12:15\n",
+        "equal_heads_same_pkg") && ok
+
+    return ok
+}
+
+fn main() -> i64 {
+    if !test_canonical_vectors() { return 1 }
+    if !test_origin_file_rules() { return 2 }
+    if !test_unification_and_occurs_check() { return 3 }
+    if !test_fixture_semantics() { return 4 }
+    println("siv_coherence_unit: PASS")
+    return 0
+}

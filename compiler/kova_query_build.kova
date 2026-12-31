@@ -37,6 +37,7 @@ import kova_hir_borrow.{hir_validate_unsafe_policy}
 import kova_hir_check_call.{builtin_layout_of_target}
 import build_dag_json.{build_json_text}
 import kova_hir_bmeta.{hir_publish_callables}
+import kova_hir_coherence.{SIV_COHERENCE_EXT, siv_collect_hir_impls_json, siv_validate_summary_coherence}
 import kova_hir_model
 import kova_hir_resolve_exports.{hir_internal_module, hir_bound_import}
 import kova_hir_share_generics.{CBPIR_FN_SHARED_MONO}
@@ -900,6 +901,7 @@ fn qbuild_register_file_from_disk(db: QueryDb, path: String, target: String) -> 
         if build_json_text(layers, "ownership_binding") != blake3_hex(content + build_json_text(ownership, "layout_fingerprint")) {
             return Err(FACT_OWNERSHIP_ERROR)
         }
+        siv_validate_summary_coherence(summary)?
     }
     return scan_register_input(db, copy_string(path), raw, st.mtime_ns, st.size, target)
 }
@@ -4872,13 +4874,35 @@ fn qbuild_public_header(db: QueryDb, pid: i64, hir: TypedHir, wire: String,
     defer items.destroy()
     let ownership = bmeta_encode_ownership_summary(items, pkg, target)
     let layout = build_json_text(ownership, "layout_fingerprint")
+    let file_paths = DomainMap[i64, String].with_capacity(rec.file_ids.len() + 1)
+    defer file_paths.destroy()
+    let file_contents = DomainMap[i64, String].with_capacity(rec.file_ids.len() + 1)
+    defer file_contents.destroy()
+    for fid in rec.file_ids {
+        let f = db.files.index_get(qdb_i64(fid))
+        let _ = file_paths.insert(qdb_i64(fid), f.path)
+        let _ = file_contents.insert(qdb_i64(fid), f.content)
+    }
+    let pkg_root = scan_find_project_root(source.path)
+    let mut impl_pkg = pkg
+    if pkg_root != "" {
+        let mod_path = scan_path_join(pkg_root, "mod.kova")
+        if scan_file_exists(mod_path) {
+            let man = scan_parse_mod_kova(unsafe { keel_read_file(mod_path) }, pkg_root)
+            if man.name != "" { impl_pkg = man.name }
+            man.destroy()
+        }
+    }
+    let impls_json = siv_collect_hir_impls_json(hir, impl_pkg, file_paths, file_contents, pkg_root)?
     let summary = "{\"wire\":" + wire + "," + fields +
+        ",\"impls\":" + impls_json +
         ",\"local_origin\":" + bmeta_quote(origin) +
         ",\"package_instance\":" + bmeta_quote(query_package_identity(db, rec)) +
         ",\"target\":" + bmeta_quote(target) + ",\"abi_digest\":" + bmeta_quote(abi) +
         ",\"dependencies\":[" + dependencies + "],\"definition_locations\":[" + locations + "],\"reexports\":{" + aliases +
         "},\"visibility\":\"public\",\"experimental\":" + (if experimental { "true" } else { "false" }) +
         ",\"required_features\":" + SCAN_HEADER_FEATURES +
+        ",\"required_extensions\":[\"" + SIV_COHERENCE_EXT + "\"]" +
         ",\"ownership\":" + ownership + ",\"facts_v5\":" + bmeta_encode_v5_section(pkg, target, "[]") +
         ",\"bmeta_layers\":{\"abi\":\"l3_abi_v3\",\"l3_entry_abi\":" + bmeta_quote(abi) +
         ",\"ownership_semantic\":" + build_json_raw(ownership, "semantic_fingerprint") +
