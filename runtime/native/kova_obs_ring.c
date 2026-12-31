@@ -548,15 +548,12 @@ static int init_pool(const kova_obs_config_v3_t *cfg, uint64_t incarnation, cons
         .slot_bytes = 32, .clock_kind = KOVA_OBS_CLOCK_MONOTONIC_NS,
     };
     kova_obs_ring_header_t *h = &kova_obs_template;
-#ifdef _WIN32
-    FILETIME ft;
-    GetSystemTimePreciseAsFileTime(&ft);
-    h->origin_unix_ns = ((((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime) - 116444736000000000ull) * 100;
-#else
-    struct timespec ts;
-    if (!clock_gettime(CLOCK_REALTIME, &ts))
-        h->origin_unix_ns = (uint64_t)ts.tv_sec * 1000000000u + ts.tv_nsec;
-#endif
+    obs.history[0] = obs_calibrate();
+    if (obs.history[0].anchor_mono_ns) {
+        obs.samples = 1;
+        obs.last_sample = h->origin_ticks = obs.history[0].anchor_mono_ns;
+        h->origin_unix_ns = obs.history[0].anchor_unix_ns;
+    }
 #if defined(__aarch64__) || defined(_M_ARM64)
     h->machine = KOVA_OBS_MACHINE_AARCH64;
 #elif defined(__x86_64__) || defined(_M_X64)

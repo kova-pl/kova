@@ -557,7 +557,7 @@ endif()
 # Only the optional recorder member references the safepoint adapter.
 # The off-mode linker leaves both members (including TLS) in the archive.
 set(kova_obs_sources runtime/native/kova_obs_ring.c runtime/native/kova_obs_safepoint.c
-    runtime/native/kova_obs_drain.c)
+    runtime/native/kova_obs_drain.c runtime/native/kova_obs_clock.c)
 add_library(kova_rt STATIC
     ${kova_obs_sources}
     $<TARGET_OBJECTS:kova_rt_core_objects>

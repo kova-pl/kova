@@ -31,6 +31,9 @@ struct kova_obs_pool {
     uint32_t expected, workers, slots, depth, readers;
     uint64_t incarnation;
     bool legacy;
+    uint64_t last_sample;
+    ClockDomainCalibration history[64];
+    uint32_t samples;
     size_t bytes, stride;
     void *storage;
     obs_writer_t *writers;
@@ -77,7 +80,8 @@ typedef struct {
     atomic_bool collector_done;
     kova_obs_bundle_entry_t *entries;
     char *buffer;
-    ClockDomainCalibration calibration;
+    ClockDomainCalibration history[64];
+    uint32_t samples;
     _Atomic uint32_t fatal_state;
     _Atomic uint64_t durable;
     struct {
@@ -93,4 +97,7 @@ bool obs_start(void);
 void obs_stop(void);
 int obs_request(uint32_t kind, uint64_t task, const char *path, kova_obs_capture_ticket_t *out);
 bool obs_pending(void);
+ClockDomainCalibration obs_calibrate(void);
+void obs_clock_update(void);
+bool obs_clock_step(const ClockDomainCalibration *old, const ClockDomainCalibration *sample);
 #endif

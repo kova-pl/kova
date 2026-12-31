@@ -271,6 +271,8 @@ static void collect(void) {
         r.admission_lost += last->admission_loss;
     }
     r.status = r.participating == r.expected ? KOVA_OBS_OK : KOVA_OBS_PARTIAL;
+    ctrl.samples = obs.samples;
+    memcpy(ctrl.history, obs.history, sizeof(ctrl.history));
     ctrl.pending = r;
     // The collector is the sole publisher. This reserved reader cannot
     // race publication or exhaust the user-facing reader registry.
@@ -281,6 +283,7 @@ static void collect(void) {
 THREAD(collector_main) {
     (void)arg;
     while (!atomic_load(&ctrl.stopping) || obs_pending()) {
+        obs_clock_update();
         collect();
         obs_sleep();
     }
@@ -324,7 +327,8 @@ static bool put(bundle_t *b, const void *data, size_t len) {
 static bool frame(bundle_t *b, const obs_segment_t *s) {
     kova_obs_header_v3_t h = s->frame;
     h.capture_epoch = ctrl.ticket.capture_epoch;
-    h.clock = ctrl.calibration;
+    for (uint32_t i = 0; i < ctrl.samples; ++i)
+        if (ctrl.history[i].anchor_mono_ns <= h.seal_mono_ns) h.clock = ctrl.history[i];
     h.header_crc32 = crc(0, &h, sizeof(h));
     section(b, 1, h.base.worker_id, h.binding_gen);
     if (!put(b, &h, sizeof(h))) return false;
@@ -376,7 +380,7 @@ static bool write_bundle(FILE *file) {
     for (uint32_t j = 0; j < r.expected; ++j)
         if (ctrl.rows[j].status != 0x30000 && !put(&b, ctrl.rows+j, sizeof(*ctrl.rows))) return false;
     section(&b, 3, 0, 0);
-    if (!put(&b, &ctrl.calibration, sizeof(ctrl.calibration))) return false;
+    if (!put(&b, ctrl.history, (ctrl.samples ? ctrl.samples : 1) * sizeof(*ctrl.history))) return false;
     section(&b, 8, 0, 0);
     uint64_t meta[] = {ctrl.ticket.requested_mono_ns, ctrl.first_cut, ctrl.last_cut, obs.incarnation};
     if (!put(&b, meta, sizeof(meta))) return false;

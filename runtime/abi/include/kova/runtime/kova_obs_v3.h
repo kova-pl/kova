@@ -260,4 +260,6 @@ const kova_obs_header_v3_t *kova_obs_reader_frame(const kova_obs_reader_t *reade
 bool kova_obs_reader_record(const kova_obs_reader_t *reader, size_t index, uint32_t ordinal,
                             kova_obs_record_t *out);
 bool kova_obs_bundle_read_worker(const char *path, uint32_t worker, kova_obs_decoded_snapshot_t *out);
+bool kova_obs_clock_convert(const ClockDomainCalibration *calibration, uint64_t generation,
+                            uint64_t mono_ns, uint64_t *unix_ns, uint64_t *uncertainty_ns);
 #endif
