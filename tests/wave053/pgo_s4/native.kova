@@ -17,6 +17,7 @@ import stage1.pir.cbpir_format.{
     CbpirBlock, CbpirField, CbpirFuncDecl, CbpirInst, CbpirInternPool, CbpirPod, CbpirType,
 }
 import stage1.pir.cbpir_pgo.{PgoDeclaration, cbpir_pgo_catalog}
+import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import std.encoding.{hex_encode}
@@ -110,7 +111,8 @@ fn exercise(target: DirectTarget, triple: String, arm: bool, hot: bool, raw: boo
             source: 1, quality: 0, shape: site.shape_hash, observations: 1000, lost: 0, payload: payload.snapshot() })
     }
     let absent = DomainMap[String, bool].new(); defer absent.drop()
-    let report = kpgo_match(kpgo_encode_v2(profile)?, t, cat, absent, true, 100)?
+    let wire = kpgo_encode_v2(profile)?
+    let report = kpgo_match(wire, t, cat, absent, true, 100)?
     defer report.destroy()
     let plan = NativePlan.create(cat, report.plan)?
     defer plan.destroy()
@@ -131,12 +133,24 @@ fn exercise(target: DirectTarget, triple: String, arm: bool, hot: bool, raw: boo
         assert(x.bindings.len() == 2 && x.bindings.index_get(0).name_sym == expected)
     }
     let addr = unsafe { builtin.lossy_to[i64](builtin.addr(blob.as_mut_ptr())) }
-    for pass in 0..2 {
+    // An absent branch has no counter range even though its entry matched.
+    let _ = absent.insert(cat.sites.index_get(1).key, true)
+    let partial = kpgo_match(wire, t, cat, absent, true, 100)?
+    defer partial.destroy()
+    let incomplete = NativePlan.create(cat, partial.plan)?
+    defer incomplete.destroy()
+    let baseline = DomainBytes.new(); defer baseline.drop()
+    for pass in 0..3 {
         let opts = DirectLowerOptions { target: target, source_name: "choose.kova", emit_entry: false,
-            export_only: false, shard_fns: None, pgo_plan: if pass == 0 { None } else { Some(plan) } }
+            export_only: false, shard_fns: None, pgo_plan: if pass == 0 { None } else if pass == 1 { Some(plan) } else { Some(incomplete) } }
         let obj = if arm { direct_aarch64_lower_raw(addr, blob.len(), opts) catch e { return Err(e.message()) } }
             else { direct_x86_64_lower_raw(addr, blob.len(), opts) catch e { return Err(e.message()) } }
         defer obj.drop()
+        if pass == 0 { baseline.append_bytes(obj) catch { return Err("baseline copy") } }
+        if pass == 2 {
+            if !obj.eq(baseline) { return Err("incomplete profile changed " + triple) }
+            continue
+        }
         println(hex_encode(obj.to_str_raw() catch { return Err("object bytes") }))
     }
     return Ok(void)
