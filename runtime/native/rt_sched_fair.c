@@ -26,18 +26,24 @@ typedef struct {
     group_t* group;
     size_t worker;
     queue_t queue[2]; /* separate physical pins from movable work */
-    uint64_t version, key;
 } local_t;
+
+typedef struct {
+    uint64_t committed, reserved;
+    size_t runnable, running;
+    bool started;
+} entity_t;
 
 struct group {
     group_t *parent, *next;
     kova_resource_group_t *owner;
     uint64_t generation;
     uint32_t weight, depth;
-    uint64_t committed_vruntime, reserved_vruntime, minimum_vruntime, version;
+    /* Direct work competes with children here. The aggregate competes
+     * with sibling groups one level up and includes all descendants. */
+    entity_t self, aggregate;
+    uint64_t minimum_vruntime;
     uint64_t blocked_turn, next_refill;
-    size_t runnable, running;
-    bool started;
     unsigned cursor, cleanup_bps;
     size_t backlog[NONE];
     uint64_t sequence;
@@ -213,8 +219,22 @@ static group_t* ensure_group(fair_pool_t* p, kova_resource_group_t* owner, uint6
     return g;
 }
 
-static uint64_t effective(group_t* g) {
-    return g->committed_vruntime + g->reserved_vruntime;
+static uint64_t effective(entity_t* e) {
+    return e->committed + e->reserved;
+}
+
+static bool active(entity_t* e) {
+    return e->runnable || e->running;
+}
+
+static void activate(entity_t* e, uint64_t min) {
+    if (!active(e)) {
+        uint64_t floor = min > SLEEPER_BONUS_VNS ? min - SLEEPER_BONUS_VNS : 0;
+        if (!e->started) e->committed = min;
+        else if (e->committed < floor) e->committed = floor;
+        e->started = true;
+    }
+    ++e->runnable;
 }
 
 static uint64_t virtual_ns(uint64_t ns, uint32_t weight) {
@@ -224,24 +244,42 @@ static uint64_t virtual_ns(uint64_t ns, uint32_t weight) {
     return ns / weight * NICE_0_WEIGHT + (ns % weight * NICE_0_WEIGHT + weight - 1) / weight;
 }
 
-static void update_min(fair_pool_t* p, group_t* parent, group_t* last) {
-    uint64_t min = UINT64_MAX;
+static void rebase(entity_t* e, uint64_t baseline) {
+    e->committed -= e->committed < baseline ? e->committed : baseline;
+}
+
+static void update_min(fair_pool_t* p, group_t* parent, entity_t* last) {
+    entity_t* self = &parent->self;
+    uint64_t min = active(self) ? effective(self) : UINT64_MAX;
     for (group_t* g = p->groups; g; g = g->next)
-        if (g->parent == parent && (g->runnable || g->running) && effective(g) < min)
-            min = effective(g);
+        if (g->parent == parent && active(&g->aggregate) && effective(&g->aggregate) < min)
+            min = effective(&g->aggregate);
     if (min == UINT64_MAX) min = effective(last);
     if (min > parent->minimum_vruntime) parent->minimum_vruntime = min;
     if (effective(last) < (UINT64_C(1) << 62)) return;
     uint64_t baseline = parent->minimum_vruntime;
+    if (active(self) && self->committed < baseline) baseline = self->committed;
     for (group_t* g = p->groups; g; g = g->next)
-        if (g->parent == parent && (g->running || g->runnable) && g->committed_vruntime < baseline)
-            baseline = g->committed_vruntime;
-    for (group_t* g = p->groups; g; g = g->next) {
-        if (g->parent != parent) continue;
-        g->committed_vruntime -= g->committed_vruntime < baseline ? g->committed_vruntime : baseline;
-        ++g->version;
-    }
+        if (g->parent == parent && active(&g->aggregate) && g->aggregate.committed < baseline)
+            baseline = g->aggregate.committed;
+    rebase(self, baseline);
+    for (group_t* g = p->groups; g; g = g->next)
+        if (g->parent == parent) rebase(&g->aggregate, baseline);
     parent->minimum_vruntime -= baseline;
+}
+
+static void reserve_entity(entity_t* e, uint64_t ns, uint32_t weight) {
+    --e->runnable;
+    ++e->running;
+    e->reserved += virtual_ns(ns, weight);
+}
+
+static void settle_entity(fair_pool_t* p, group_t* parent, entity_t* e, uint32_t weight,
+                          uint64_t reserved, uint64_t actual) {
+    --e->running;
+    e->reserved -= virtual_ns(reserved, weight);
+    if (actual != UINT64_MAX) e->committed += virtual_ns(actual, weight);
+    update_min(p, parent, e);
 }
 
 static void mark(local_t* l) {
@@ -519,16 +557,9 @@ bool kova_fair_ingest(ws_worker_t* w, ready_task_t* item, uint64_t now) {
         worker->heap[worker->count++] = l;
         atomic_store_explicit(&worker->published_groups, worker->count, memory_order_relaxed);
     }
-    for (group_t* a = g; a != p->root; a = a->parent) {
-        if (!a->runnable++ && !a->running) {
-            uint64_t min = a->parent->minimum_vruntime;
-            uint64_t floor = min > SLEEPER_BONUS_VNS ? min - SLEEPER_BONUS_VNS : 0;
-            if (!a->started) a->committed_vruntime = min;
-            else if (a->committed_vruntime < floor) a->committed_vruntime = floor;
-            a->started = true;
-            ++a->version;
-        }
-    }
+    activate(&g->self, g->minimum_vruntime);
+    for (group_t* a = g; a != p->root; a = a->parent)
+        activate(&a->aggregate, a->parent->minimum_vruntime);
     kova_queue_transition(hot, KOVA_QUEUE_NONE, KOVA_QUEUE_GROUP);
     if (hot && !hot->ready_since_ns) hot->ready_since_ns = now;
     if (!g->backlog[lane]++) {
@@ -561,12 +592,13 @@ bool kova_fair_ingest(ws_worker_t* w, ready_task_t* item, uint64_t now) {
 static bool earlier(local_t* x, local_t* y) {
     group_t *a = x->group, *b = y->group;
     if (a == b) return false;
-    unsigned da = a->depth, db = b->depth;
-    while (da > db) { a = a->parent; --da; }
-    while (db > da) { b = b->parent; --db; }
-    if (a == b) return x->key < y->key;
-    while (a->parent != b->parent) { a = a->parent; b = b->parent; }
-    return effective(a) < effective(b);
+    entity_t *left = &a->self, *right = &b->self;
+    while (a != b) {
+        unsigned da = a->depth, db = b->depth;
+        if (da >= db) { left = &a->aggregate; a = a->parent; }
+        if (db >= da) { right = &b->aggregate; b = b->parent; }
+    }
+    return effective(left) < effective(right);
 }
 
 static unsigned rank_local(local_t* l, size_t dest, uint64_t turn) {
@@ -593,10 +625,6 @@ static local_t* candidate(fair_pool_t* p, size_t dest) {
          * so an improved stale non-root key is also visible. */
         for (size_t i = w->count; i--;) {
             local_t* l = h[i];
-            if (l->version != l->group->version) {
-                l->version = l->group->version;
-                l->key = effective(l->group);
-            }
             size_t n = i;
             while (2*n + 1 < w->count) {
                 size_t child = 2*n + 1;
@@ -638,12 +666,9 @@ static ready_task_t* take(ws_worker_t* w, uint64_t now, kova_run_lease_t* out, b
         worker_t* dest = &p->worker[w->index];
         dest->streak = c.lifo ? dest->streak + 1 : 0;
         c.chain_start = c.lifo ? q->lifo_start : now;
-        for (group_t* a = g; a != p->root; a = a->parent) {
-            --a->runnable;
-            ++a->running;
-            a->reserved_vruntime += virtual_ns(c.lease.reserved_cpu_ns, a->weight);
-            ++a->version;
-        }
+        reserve_entity(&g->self, c.lease.reserved_cpu_ns, g->weight);
+        for (group_t* a = g; a != p->root; a = a->parent)
+            reserve_entity(&a->aggregate, c.lease.reserved_cpu_ns, a->weight);
         /* Transfer the sole queue reference directly to the destination
          * claim. No second publication, credit, or ready timestamp. */
         unsigned lane = c.lane;
@@ -704,13 +729,9 @@ static void account(fair_pool_t* p, claim_t c, uint64_t actual) {
         int64_t d = charge(g->deficit[c.lane], c.lease.reserved_cpu_ns, 1, LIMIT);
         g->deficit[c.lane] = charge(d, cpu, -1, LIMIT);
     }
-    for (group_t* a = c.group; a != p->root; a = a->parent) {
-        --a->running;
-        a->reserved_vruntime -= virtual_ns(c.lease.reserved_cpu_ns, a->weight);
-        if (actual != UINT64_MAX) a->committed_vruntime += virtual_ns(actual, a->weight);
-        ++a->version;
-        update_min(p, a->parent, a);
-    }
+    settle_entity(p, g, &g->self, g->weight, c.lease.reserved_cpu_ns, actual);
+    for (group_t* a = g; a != p->root; a = a->parent)
+        settle_entity(p, a->parent, &a->aggregate, a->weight, c.lease.reserved_cpu_ns, actual);
     keel_lightlock_unlock(&p->gate);
 }
 
@@ -782,7 +803,7 @@ uint64_t kova_fair_next_refill(ws_worker_t* w, uint64_t now) {
     if (!p || !atomic_load(&p->pending)) return when;
     keel_lightlock_lock(&p->gate);
     for (group_t* g = p->groups; g; g = g->next)
-        if (g->runnable && g->next_refill && g->next_refill < when) when = g->next_refill;
+        if (g->self.runnable && g->next_refill && g->next_refill < when) when = g->next_refill;
     keel_lightlock_unlock(&p->gate);
     return when < now ? now : when;
 }

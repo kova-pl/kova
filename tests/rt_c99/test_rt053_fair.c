@@ -166,6 +166,25 @@ static ready_task_t* turn(ws_worker_t* w, uint64_t now, uint64_t cpu) {
     return item;
 }
 
+static void parent_share(void) {
+    fixture_t f = {0};
+    setup(&f);
+    ready_task_t parent = {.group = f.g}, child = {.group = f.g+1};
+    CHECK(kova_fair_ingest(f.w, &child, 1));
+    CHECK(kova_fair_ingest(f.w, &parent, 1));
+    unsigned direct = 0;
+    for (unsigned i = 0; i < 600; ++i) {
+        ready_task_t* t = turn(f.w, 1+i*10000, 10000);
+        CHECK(t == &parent || t == &child);
+        direct += t == &parent;
+        CHECK(direct >= (i+1)/2 && direct <= (i+2)/2);
+        CHECK(kova_fair_ingest(f.w, t, 10001+i*10000));
+    }
+    turn(f.w, 6000001, 1);
+    turn(f.w, 6000002, 1);
+    teardown(&f);
+}
+
 static void bandwidth(void) {
     fixture_t f = {0};
     setup(&f);
@@ -277,6 +296,7 @@ int main(void) {
     deadline_pages();
     promotion();
     simultaneous();
+    parent_share();
     hierarchy();
     growth();
 }
