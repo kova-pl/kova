@@ -5,6 +5,7 @@
 #include "kova/runtime/rt_internal.h"
 #include "kova/runtime/rt_keel_abi.h"
 #include "kova/runtime/rt_perf_counters.h"
+#include "rt_alloc_alignment.h"
 #include "rt_lightlock.h"
 #include "rt_stackless_internal.h"
 
@@ -27,7 +28,7 @@ void* keel_task_frame_alloc(keel_task_ctx_t* ctx, size_t bytes, uint32_t* out_fl
     if (out_flags) *out_flags &= ~KEEL_CORO_HDR_HEAP_FALLBACK;
     void* inline_ptr = keel_task_ctx_inline_frame(ctx);
     if (inline_ptr && !ctx->inline_frame_in_use && minimum <= KEEL_TASK_INLINE_FRAME_BYTES &&
-        (((uintptr_t)inline_ptr) & (_Alignof(max_align_t) - 1u)) == 0u) {
+        (((uintptr_t)inline_ptr) & (KOVA_MALLOC_ALIGNMENT - 1u)) == 0u) {
         ctx->inline_frame_in_use = 1u;
         kova_sl_inline_frame_record(true, false);
         keel_perf_record_frame_size(minimum);

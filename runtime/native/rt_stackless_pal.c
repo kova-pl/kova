@@ -113,7 +113,7 @@ typedef struct {
         keel_task_ctx_t ctx;                                                  /*   0..479 payload (bytes 480..511 are trailing alignment pad) */
         struct {
             uint8_t _ctx_bytes[KEEL_TASK_CTX_PAYLOAD_BYTES];                  /*   0..479 */
-            _Alignas(max_align_t) uint8_t inline_frame[KEEL_TASK_INLINE_FRAME_BYTES]; /* 480..671 (192B) */
+            _Alignas(KOVA_MALLOC_ALIGNMENT) uint8_t inline_frame[KEEL_TASK_INLINE_FRAME_BYTES]; /* 480..671 (192B) */
             struct keel_cancel_owner* inherited_cancel;                       /* 672..679 */
             struct keel_cancel_state* saved_cancel;                           /* 680..687 */
             keel_task_envelope_64b_t* saved_envelope;                         /* 688..695 */

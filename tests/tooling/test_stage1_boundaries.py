@@ -30,6 +30,7 @@ REQUIRED_FACADES = {
     "diagnostics/incident_bundle",
     "diagnostics/incident_trigger_model",
     "direct_aarch64/arm64_lower",
+    "direct_x86_64/x64_lower",
     "driver_doc",
     "driver_fmt_lint",
     "driver_inspect",

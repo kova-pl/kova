@@ -1,3 +1,4 @@
+#include "rt_alloc_alignment.h"
 #include "rt_sched_internal.h"
 #include "rt_stackless_internal.h"
 
@@ -85,7 +86,7 @@ static keel_coro_frame_hdr_t* inline_probe_init(keel_task_ctx_t* ctx, void* raw,
     CHECK(ctx->inline_frame_enabled == 1u);
     void* inline_ptr = keel_task_ctx_inline_frame(ctx);
     CHECK(inline_ptr != NULL);
-    CHECK(((uintptr_t)inline_ptr & (_Alignof(max_align_t) - 1u)) == 0u);
+    CHECK(((uintptr_t)inline_ptr & (KOVA_MALLOC_ALIGNMENT - 1u)) == 0u);
     atomic_fetch_add_explicit(&a->cold_null_ok, 1u, memory_order_relaxed);
 
     if (a->mode == 0u) {
