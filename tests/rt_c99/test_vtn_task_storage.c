@@ -145,11 +145,12 @@ static keel_coro_frame_hdr_t* inline_probe_init(keel_task_ctx_t* ctx, void* raw,
         return &sf->hdr;
     }
 
-    /* Mode 3: trigger lazy cold allocation (single_wait / task_cancel / shield / isolation)
-     * and verify teardown frees it cleanly. */
+    /* Mode 3: trigger lazy single_wait (independent of cold) and lazy cold allocation
+     * (task_cancel / shield / isolation / causal) and verify teardown frees both cleanly. */
     CHECK(keel_task_ctx_cold_ro(ctx) == NULL);
-    sl_waitop_frame_t* sw = keel_task_ctx_single_wait(ctx);
-    CHECK(sw != NULL && keel_task_ctx_cold_ro(ctx) != NULL);
+    CHECK(keel_task_ctx_single_wait_peek(ctx) == NULL);
+    sl_waitop_frame_t* sw = keel_task_ctx_single_wait_ensure(ctx);
+    CHECK(sw != NULL && sw == ctx->single_wait && keel_task_ctx_cold_ro(ctx) == NULL);
     keel_cancel_state_t* tc = keel_task_ctx_task_cancel(ctx);
     keel_cancel_state_t* sc = keel_task_ctx_shield_cancel(ctx);
     keel_isolation_state_t* iso = keel_task_ctx_isolation(ctx);
@@ -194,6 +195,9 @@ static void test_inline_spill_and_cold_split(void) {
     CHECK(st.inline_frame_frees == 2u);
     CHECK(st.cold_allocs == 1u);
     CHECK(st.cold_frees == 1u);
+    CHECK(st.wait_frame_allocs == 1u);
+    CHECK(st.wait_frame_frees == 1u);
+    CHECK(st.sizeof_task_cold < 1600u);
     CHECK(st.task_slab_drain_frees > 0u);
     CHECK(keel_sl_global_stats().active == 0);
     CHECK(keel_sl_global_stats().frame_bytes_live == 0);

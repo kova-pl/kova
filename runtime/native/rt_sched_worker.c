@@ -63,7 +63,25 @@ static inline uint64_t tw_overflow_next(kova_timer_wheel_t* tw) {
     return next ? next : UINT64_MAX;
 }
 
-static void tw_slot_push(kova_timer_wheel_t* tw, unsigned slot_idx, kova_tw_entry_t* entry) {
+static inline uint64_t tw_ceil_tick(uint64_t ns) {
+    uint64_t q = ns / KOVA_TW_TICK_NS;
+    uint64_t r = ns % KOVA_TW_TICK_NS;
+    return (r != 0ULL && q < UINT64_MAX) ? (q + 1ULL) : q;
+}
+
+static inline uint64_t tw_tick_boundary_ns(uint64_t tick) {
+    return tick <= (UINT64_MAX / KOVA_TW_TICK_NS)
+        ? (tick * KOVA_TW_TICK_NS)
+        : UINT64_MAX;
+}
+
+static inline uint64_t tw_entry_wake_ns(const kova_tw_entry_t* e) {
+    uint64_t b = tw_tick_boundary_ns(tw_ceil_tick(e->deadline_ns));
+    return b >= e->deadline_ns ? b : e->deadline_ns;
+}
+
+static void tw_slot_push(kova_timer_wheel_t* tw, unsigned slot_idx, kova_tw_entry_t* entry,
+                         uint64_t wake_ns) {
     kova_tw_slot_t* s = &tw->slots[slot_idx];
     entry->slot = (uint16_t)slot_idx;
     entry->prev = s->tail;
@@ -75,7 +93,7 @@ static void tw_slot_push(kova_timer_wheel_t* tw, unsigned slot_idx, kova_tw_entr
     s->tail = entry;
     tw->occupied[slot_idx >> 6] |= (1ULL << (slot_idx & 63u));
     ++tw->count;
-    if (entry->deadline_ns < tw->wheel_min_ns) tw->wheel_min_ns = entry->deadline_ns;
+    if (wake_ns < tw->wheel_min_ns) tw->wheel_min_ns = wake_ns;
 }
 
 static void tw_slot_unlink(kova_timer_wheel_t* tw, unsigned slot_idx, kova_tw_entry_t* entry) {
@@ -100,7 +118,8 @@ static uint64_t tw_recompute_wheel_min(const kova_timer_wheel_t* tw) {
             bits &= bits - 1ULL;
             unsigned slot_idx = (w << 6) | bit;
             for (const kova_tw_entry_t* e = tw->slots[slot_idx].head; e; e = e->next) {
-                if (e->deadline_ns < best) best = e->deadline_ns;
+                uint64_t wake_ns = tw_entry_wake_ns(e);
+                if (wake_ns < best) best = wake_ns;
             }
         }
     }
@@ -114,16 +133,32 @@ static void tw_insert_owner_inner(kova_timer_wheel_t* tw, kova_tw_entry_t* entry
     entry->in_wheel = 0u;
     entry->in_overflow = 0u;
     uint64_t delta = deadline_ns > now_ns ? (deadline_ns - now_ns) : 0ULL;
-    if (delta <= KOVA_TW_HORIZON_NS) {
-        uint64_t target_tick = (delta == 0ULL ? now_ns : deadline_ns) / KOVA_TW_TICK_NS;
+    if (delta == 0ULL) {
+        uint64_t target_tick = now_ns / KOVA_TW_TICK_NS;
         unsigned slot_idx = (unsigned)(target_tick & (KOVA_TW_SLOTS - 1u));
-        tw_slot_push(tw, slot_idx, entry);
-    } else {
-        entry->in_overflow = 1u;
-        kova_timer_insert(&tw->overflow, &entry->overflow_node, deadline_ns);
-        ++tw->overflow_count;
-        ++tw->overflow_inserts;
+        tw_slot_push(tw, slot_idx, entry, deadline_ns);
+        tw_atomic_store_min(&tw->next_deadline_ns, deadline_ns);
+        return;
     }
+    if (delta <= KOVA_TW_HORIZON_NS) {
+        uint64_t min_tick = tw->current_tick < UINT64_MAX ? (tw->current_tick + 1ULL) : UINT64_MAX;
+        uint64_t ceil_tick = tw_ceil_tick(deadline_ns);
+        uint64_t target_tick = ceil_tick > min_tick ? ceil_tick : min_tick;
+        uint64_t tick_dist = target_tick > tw->current_tick ? (target_tick - tw->current_tick) : 0ULL;
+        uint64_t wake_ns = tw_tick_boundary_ns(target_tick);
+        /* P1 #7: Route entries whose rounded tick boundary overflows or equals
+         * UINT64_MAX (the empty-wheel sentinel) through the overflow heap. */
+        if (tick_dist < KOVA_TW_SLOTS && wake_ns != UINT64_MAX && wake_ns >= deadline_ns) {
+            unsigned slot_idx = (unsigned)(target_tick & (KOVA_TW_SLOTS - 1u));
+            tw_slot_push(tw, slot_idx, entry, wake_ns);
+            tw_atomic_store_min(&tw->next_deadline_ns, wake_ns);
+            return;
+        }
+    }
+    entry->in_overflow = 1u;
+    kova_timer_insert(&tw->overflow, &entry->overflow_node, deadline_ns);
+    ++tw->overflow_count;
+    ++tw->overflow_inserts;
     tw_atomic_store_min(&tw->next_deadline_ns, deadline_ns);
 }
 
@@ -484,10 +519,18 @@ void kova_ws_submit(keel_ws_sched_t* pool, keel_sl_task_layout_t* task, bool wak
     }
     if (!owner && local) {
         ready_task_t* empty = NULL;
-        if ((wake && atomic_compare_exchange_strong_explicit(&w->run_next, &empty, sl_item(task),
-                                                              memory_order_release, memory_order_relaxed)) ||
-            kova_sched_deque_push(&w->deque, (uintptr_t)sl_item(task))) {
-            kova_sched_idle_publish(sched, w, false);
+        bool placed_run_next = wake && atomic_compare_exchange_strong_explicit(
+            &w->run_next, &empty, sl_item(task),
+            memory_order_release, memory_order_relaxed);
+        if (placed_run_next || kova_sched_deque_push(&w->deque, (uintptr_t)sl_item(task))) {
+            /* VT-Opt 3: Elide idle notification only when the submitter is the
+             * active owner worker, num_workers == 1, actively dispatching, and
+             * placement succeeded via run_next release CAS. */
+            if (placed_run_next && sched->num_workers == 1 && w->dispatching) {
+                ++w->local_publish_elided;
+            } else {
+                kova_sched_idle_publish(sched, w, false);
+            }
             return;
         }
     }
@@ -662,8 +705,11 @@ static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen, bool native)
         }
     } else if ((worker->pops & 15) == 8) {
         ready_task_t* mail = native ? kova_sched_ready_pop(&sched->injection, true) : NULL;
-        if (!mail) mail = take_mail_batch(worker, worker);
-        if (!mail) mail = take_pinned_mail(worker);
+        if (!mail && atomic_load_explicit(&worker->has_mail[KEEL_MAIL_STEALABLE], memory_order_acquire))
+            mail = take_mail_batch(worker, worker);
+        if (!mail && (worker->pinned_count ||
+                      atomic_load_explicit(&worker->has_mail[KEEL_MAIL_PINNED], memory_order_acquire)))
+            mail = take_pinned_mail(worker);
         if (mail) {
             worker->run_next_streak = 0;
             return mail;
@@ -820,7 +866,9 @@ void kova_sched_worker_main(void* arg) {
         bool native = !((uintptr_t)task & SL_TAG);
         if (native) atomic_fetch_add_explicit(&sched->native_workers, 1, memory_order_relaxed);
         if (sched->sysmon) kova_sched_sysmon_progress(worker, true);
+        worker->dispatching = true;
         kova_sched_dispatch_task(sched, &worker->obs, task);
+        worker->dispatching = false;
         if (sched->sysmon) kova_sched_sysmon_progress(worker, false);
         if (native) atomic_fetch_sub_explicit(&sched->native_workers, 1, memory_order_relaxed);
     }
@@ -831,6 +879,15 @@ void kova_sched_worker_main(void* arg) {
 bool kova_ws_runs_here(keel_ws_sched_t* sched) {
     ws_worker_t* cw = kova_sched_active_worker();
     return sched && cw && cw->sched == &sched->ready;
+}
+
+uint64_t kova_ws_local_publish_elided(keel_ws_sched_t* pool) {
+    if (!pool || !pool->ready.workers) return 0u;
+    uint64_t total = 0u;
+    for (size_t i = 0; i < pool->ready.num_workers; ++i) {
+        total += pool->ready.workers[i].local_publish_elided;
+    }
+    return total;
 }
 
 /* The original admission owns this task until dispatch retires it. The

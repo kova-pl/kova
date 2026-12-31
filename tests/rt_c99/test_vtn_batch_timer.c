@@ -276,7 +276,25 @@ static void test_timer_wheel_exact_wrap_overflow(void) {
     CHECK(kova_timer_wheel_init(tw, base));
     CHECK(kova_timer_wheel_next_deadline(tw) == UINT64_MAX);
 
-    /* A. Exact precision across all 256 slots (including sub-ms offsets). */
+    /* A. Boundary timer at exact horizon (base + 256ms) routes safely without slot aliasing. */
+    tw_probe_t same_slot;
+    memset(&same_slot, 0, sizeof(same_slot));
+    same_slot.expected_deadline = base + KOVA_TW_HORIZON_NS;
+    same_slot.entry.on_fire = tw_probe_fire;
+    same_slot.entry.on_reclaim = tw_probe_reclaim;
+    same_slot.entry.arg = &same_slot;
+    kova_timer_wheel_insert_owner(tw, &same_slot.entry, same_slot.expected_deadline, base);
+    CHECK(atomic_load(&same_slot.fired) == 0u);
+    g_test_now = same_slot.expected_deadline - 1ULL;
+    CHECK(kova_timer_wheel_tick(tw, g_test_now) == 0u);
+    g_test_now = same_slot.expected_deadline;
+    CHECK(kova_timer_wheel_tick(tw, g_test_now) == 1u);
+    CHECK(atomic_load(&same_slot.reclaimed) == 1u);
+    CHECK(tw->count == 0u && kova_timer_wheel_next_deadline(tw) == UINT64_MAX);
+    CHECK(kova_timer_wheel_init(tw, base));
+
+    /* A2. Exact precision across all 256 slots (including sub-ms offsets):
+     * never fire early; fire at actionable ceil tick boundary. */
     enum { EXACT_N = 256 };
     tw_probe_t exact[EXACT_N];
     memset(exact, 0, sizeof(exact));
@@ -289,14 +307,6 @@ static void test_timer_wheel_exact_wrap_overflow(void) {
         exact[i].entry.arg = &exact[i];
         kova_timer_wheel_insert_owner(tw, &exact[i].entry, d, base);
     }
-    /* One boundary timer at exact horizon (base + 256ms) lands on same slot as base! */
-    tw_probe_t same_slot;
-    memset(&same_slot, 0, sizeof(same_slot));
-    same_slot.expected_deadline = base + KOVA_TW_HORIZON_NS;
-    same_slot.entry.on_fire = tw_probe_fire;
-    same_slot.entry.on_reclaim = tw_probe_reclaim;
-    same_slot.entry.arg = &same_slot;
-    kova_timer_wheel_insert_owner(tw, &same_slot.entry, same_slot.expected_deadline, base);
 
     /* Must NOT fire even 1 ns early! */
     for (unsigned i = 0; i < EXACT_N; ++i) {
@@ -304,18 +314,15 @@ static void test_timer_wheel_exact_wrap_overflow(void) {
         size_t n = kova_timer_wheel_tick(tw, g_test_now);
         CHECK(n == 0u);
         CHECK(atomic_load(&exact[i].fired) == 0u);
-        g_test_now = exact[i].expected_deadline;
+        uint64_t q = exact[i].expected_deadline / KOVA_TW_TICK_NS;
+        uint64_t r = exact[i].expected_deadline % KOVA_TW_TICK_NS;
+        uint64_t boundary = (r ? q + 1ULL : q) * KOVA_TW_TICK_NS;
+        g_test_now = boundary;
         n = kova_timer_wheel_tick(tw, g_test_now);
         CHECK(n == 1u);
         CHECK(atomic_load(&exact[i].fired) == 1u);
         CHECK(atomic_load(&exact[i].reclaimed) == 1u);
     }
-    CHECK(atomic_load(&same_slot.fired) == 0u);
-    g_test_now = same_slot.expected_deadline - 1ULL;
-    CHECK(kova_timer_wheel_tick(tw, g_test_now) == 0u);
-    g_test_now = same_slot.expected_deadline;
-    CHECK(kova_timer_wheel_tick(tw, g_test_now) == 1u);
-    CHECK(atomic_load(&same_slot.reclaimed) == 1u);
     CHECK(tw->count == 0u && kova_timer_wheel_next_deadline(tw) == UINT64_MAX);
 
     /* B. Already-elapsed timer fires immediately on next tick. */

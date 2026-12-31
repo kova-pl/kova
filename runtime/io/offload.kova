@@ -8,7 +8,7 @@ import rt.sync.os_mutex.{keel_os_mutex_create, keel_os_mutex_delete, keel_os_con
 import rt.io.reactor_native.{wait_for_users}
 import rt.io.watch.{
     Wake, IoCallback, IO_OK, IO_CLOSED, IO_CANCELED, IO_WOULD_BLOCK, IO_OTHER, INFINITE, at, put, abort,
-    keel_cancel_subscribe, keel_cancel_unsubscribe,
+    keel_cancel_subscribe, keel_cancel_unsubscribe, keel_cancel_is_canceled,
     keel_coro_arm_waker, keel_coro_disarm_waker, park_io,
     keel_monotonic_now_ns,
     keel_os_cond_broadcast, keel_os_cond_destroy, keel_os_cond_wait,
@@ -376,6 +376,7 @@ fn run(address: usize, callback: usize, arg: usize, cancel: usize,
         if *kova_pal_active_offload() == address { return IO_WOULD_BLOCK }
         let limit = kova_pal_cancel_deadline(cancel)
         let deadline = if limit > 0 { limit as u64 } else { 0 }
+        if cancel != 0 && keel_cancel_is_canceled(cancel) { return IO_CANCELED }
         if expired(deadline) { return IO_WOULD_BLOCK }
         let waker = keel_coro_arm_waker()
         if waker.target == 0 {
@@ -446,6 +447,7 @@ pub fn offload_arm_async(address: usize, callback: usize, arg: usize, cancel: us
         if *kova_pal_active_offload() == address { return IO_WOULD_BLOCK }
         let limit = kova_pal_cancel_deadline(cancel)
         let deadline = if limit > 0 { limit as u64 } else { 0 }
+        if cancel != 0 && keel_cancel_is_canceled(cancel) { return IO_CANCELED }
         if expired(deadline) { return IO_WOULD_BLOCK }
         let job_addr = calloc(1, builtin.size_of[Job]() as usize)
         if job_addr == 0 { return IO_OTHER }
@@ -460,9 +462,23 @@ pub fn offload_arm_async(address: usize, callback: usize, arg: usize, cancel: us
         keel_os_mutex_lock(gate)
         let users = at[usize](address + POOL_USERS)
         *users = *users + 1
+        keel_os_mutex_unlock(gate)
+        let subscription = if cancel != 0 {
+            keel_cancel_subscribe(cancel, cancel_job, job_addr)
+        } else { 0 }
+        put[usize](job_addr + JOB_SUBSCRIPTION, subscription)
+        keel_os_mutex_lock(gate)
+        if cancel != 0 && keel_cancel_is_canceled(cancel) {
+            put[bool](job_addr + JOB_CANCELED, true)
+        }
         let queued = enqueue(pool, job, wait_admission)
         if !queued {
             let status = (*job).status
+            keel_os_mutex_unlock(gate)
+            // P0 #3: Keep POOL_USERS held across cancel_unsubscribe so concurrent
+            // pool_destroy() cannot free pool/gate while cancel_job() can run.
+            if subscription != 0 { keel_cancel_unsubscribe(subscription) }
+            keel_os_mutex_lock(gate)
             *users = *users - 1
             if *users == 0 { keel_waker_wake((*pool).drain) }
             keel_os_mutex_unlock(gate)
@@ -470,9 +486,6 @@ pub fn offload_arm_async(address: usize, callback: usize, arg: usize, cancel: us
             return status
         }
         keel_os_mutex_unlock(gate)
-        if cancel != 0 {
-            put[usize](job_addr + JOB_SUBSCRIPTION, keel_cancel_subscribe(cancel, cancel_job, job_addr))
-        }
         if out_job != 0 { put[usize](out_job, job_addr) }
         return IO_OK
     }
@@ -515,8 +528,6 @@ pub fn offload_cancel_async(job_addr: usize) -> bool {
             put[i64](job_addr + JOB_RESULT, 0)
             put[usize](job_addr + JOB_NOTIFY_CB, 0)
             done = true
-        } else if (*job).phase == DONE && (*job).status == IO_OK {
-            put[i32](job_addr + JOB_STATUS, IO_CANCELED)
         }
         keel_os_mutex_unlock(gate)
         return done

@@ -209,6 +209,8 @@ typedef struct {
      * thieves may claim it with an exchange when the deque is empty. */
     _Atomic(ready_task_t*) run_next;
     uint32_t pops, run_next_streak;
+    bool dispatching; /* Owner-only: true strictly while inside kova_sched_dispatch_task. */
+    uint64_t local_publish_elided;
     keel_sched_mail_t* mail;
     keel_sched_idle_t* idle;
     kova_timer_wheel_t* timer_wheel;

@@ -49,6 +49,10 @@ typedef struct {
     _Atomic uint32_t gen;
 } sl_wait_target_t;
 
+typedef struct sl_tw_sleep_pool sl_tw_sleep_pool_t;
+static sl_tw_sleep_pool_t** sl_tw_pools_create(size_t count);
+static void sl_tw_pools_destroy(sl_tw_sleep_pool_t** pools, size_t count);
+
 /* Kova owns the record and queues. Keep C-owned storage in the same
  * allocation so that the scheduler needs no additional task allocations. */
 typedef struct {
@@ -57,6 +61,8 @@ typedef struct {
     keel_deadline_queue_t timers;
     _Atomic uintptr_t handle;
     sl_task_slab_pool_t* slab_pool;
+    sl_tw_sleep_pool_t** tw_pools;
+    size_t tw_pool_count;
 } sl_sched_platform_t;
 
 typedef struct {
@@ -178,6 +184,27 @@ static _Atomic uint64_t g_inline_frame_misses;
 static _Atomic uint64_t g_inline_frame_frees;
 static _Atomic uint64_t g_cold_allocs;
 static _Atomic uint64_t g_cold_frees;
+static _Atomic uint64_t g_wait_frame_allocs;
+static _Atomic uint64_t g_wait_frame_frees;
+
+sl_waitop_frame_t* keel_task_ctx_single_wait_ensure(keel_task_ctx_t* ctx) {
+    if (!ctx) return NULL;
+    if (!ctx->single_wait) {
+        sl_waitop_frame_t* frame = calloc(1, sizeof(*frame));
+        if (!frame) keel_rt_fatal_trap("out of memory allocating standalone wait frame");
+        ctx->single_wait = frame;
+        atomic_fetch_add_explicit(&g_wait_frame_allocs, 1u, memory_order_relaxed);
+    }
+    return ctx->single_wait;
+}
+
+void keel_task_ctx_single_wait_free(keel_task_ctx_t* ctx) {
+    if (!ctx || !ctx->single_wait) return;
+    sl_waitop_frame_t* frame = ctx->single_wait;
+    ctx->single_wait = NULL;
+    free(frame);
+    atomic_fetch_add_explicit(&g_wait_frame_frees, 1u, memory_order_relaxed);
+}
 
 void kova_sl_inline_frame_record(bool hit, bool is_free) {
     if (is_free) {
@@ -270,6 +297,9 @@ void keel_task_ctx_init(keel_task_ctx_t* ctx, size_t frame_limit) {
         ctx->cancel_shield_depth = 1;
     }
     atomic_init(&ctx->cold, NULL);
+    atomic_init(&ctx->wait_status, 0);
+    atomic_init(&ctx->wait_result, 0);
+    atomic_init(&ctx->wait_phase, KEEL_SL_WAIT_IDLE);
     atomic_init(&ctx->canceled, 0);
     ctx->envelope = keel_task_envelope_inherit(keel_obs_task_envelope_current());
     ctx->task_local = keel_task_local_retain(*keel_task_local_current());
@@ -292,6 +322,7 @@ void keel_task_ctx_destroy(keel_task_ctx_t* ctx) {
     keel_task_envelope_release(&ctx->envelope);
     keel_task_local_release(ctx->task_local);
     ctx->task_local = NULL;
+    keel_task_ctx_single_wait_free(ctx);
     keel_task_ctx_release_cold(ctx, true);
 }
 
@@ -387,9 +418,12 @@ static void mask_cleanup_ctx(keel_task_ctx_t* ctx) {
     if (view) {
         view->platform->saved_cancel = ctx->ctx_frame.cancel_state;
         ctx->ctx_frame.cancel_state = NULL;
-    } else if (ctx->sync_wait) {
-        ctx->sync_wait->saved_cancel = ctx->ctx_frame.cancel_state;
-        ctx->ctx_frame.cancel_state = NULL;
+    } else {
+        keel_sl_sync_wait_t* sw = atomic_load_explicit(&ctx->sync_wait, memory_order_acquire);
+        if (sw) {
+            sw->saved_cancel = ctx->ctx_frame.cancel_state;
+            ctx->ctx_frame.cancel_state = NULL;
+        }
     }
 }
 
@@ -434,8 +468,11 @@ void keel_sl_cleanup_leave(void) {
         sl_task_view_t* view = (sl_task_view_t*)ctx->sched_task_view;
         if (view) {
             ctx->ctx_frame.cancel_state = view->platform->saved_cancel;
-        } else if (ctx->sync_wait) {
-            ctx->ctx_frame.cancel_state = ctx->sync_wait->saved_cancel;
+        } else {
+            keel_sl_sync_wait_t* sw = atomic_load_explicit(&ctx->sync_wait, memory_order_acquire);
+            if (sw) {
+                ctx->ctx_frame.cancel_state = sw->saved_cancel;
+            }
         }
     }
 }
@@ -965,6 +1002,8 @@ void kova_sl_slab_stats_reset(void) {
     atomic_store_explicit(&g_inline_frame_frees, 0u, memory_order_relaxed);
     atomic_store_explicit(&g_cold_allocs, 0u, memory_order_relaxed);
     atomic_store_explicit(&g_cold_frees, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_wait_frame_allocs, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_wait_frame_frees, 0u, memory_order_relaxed);
 }
 
 void kova_sl_slab_stats_read(kova_sl_slab_stats_t* out) {
@@ -983,8 +1022,11 @@ void kova_sl_slab_stats_read(kova_sl_slab_stats_t* out) {
         .inline_frame_frees = atomic_load_explicit(&g_inline_frame_frees, memory_order_relaxed),
         .cold_allocs = atomic_load_explicit(&g_cold_allocs, memory_order_relaxed),
         .cold_frees = atomic_load_explicit(&g_cold_frees, memory_order_relaxed),
+        .wait_frame_allocs = atomic_load_explicit(&g_wait_frame_allocs, memory_order_relaxed),
+        .wait_frame_frees = atomic_load_explicit(&g_wait_frame_frees, memory_order_relaxed),
         .sizeof_task_ctx = sizeof(keel_task_ctx_t),
         .sizeof_task_cold = sizeof(keel_task_cold_t),
+        .sizeof_wait_frame = sizeof(sl_waitop_frame_t),
         .sizeof_task_platform = sizeof(sl_task_platform_t),
         .task_alloc_bytes = TASK_ALLOCATION(KOVA_T_BYTES),
     };
@@ -1006,6 +1048,15 @@ void* kova_sl_sched_alloc(size_t bytes, size_t workers) {
         free(view);
         return NULL;
     }
+    platform->tw_pool_count = workers ? workers : 1u;
+    platform->tw_pools = sl_tw_pools_create(platform->tw_pool_count);
+    if (!platform->tw_pools) {
+        sl_task_slab_pool_destroy(platform->slab_pool);
+        platform->slab_pool = NULL;
+        keel_os_mutex_destroy(&platform->gate);
+        free(view);
+        return NULL;
+    }
     atomic_init(&platform->park.epoch, 0);
     atomic_init(&platform->park.sleepers, 0);
     atomic_init(&platform->handle, 0u);
@@ -1022,6 +1073,9 @@ void kova_sl_sched_bind_pool(void* sched, void* pool) {
 void kova_sl_sched_free(void* sched) {
     if (!sched) return;
     sl_sched_platform_t* platform = sl_sched_platform_from_view(sched);
+    sl_tw_pools_destroy(platform->tw_pools, platform->tw_pool_count);
+    platform->tw_pools = NULL;
+    platform->tw_pool_count = 0u;
     sl_task_slab_pool_destroy(platform->slab_pool);
     platform->slab_pool = NULL;
     keel_os_mutex_destroy(&platform->gate);
@@ -1067,6 +1121,9 @@ void* kova_sl_task_alloc_for_sched(void* sched, size_t bytes) {
     ctx->ctx_frame.shared_write_lock_depth = 0;
     ctx->ctx_frame_ptr = &ctx->ctx_frame;
     atomic_init(&ctx->cold, NULL);
+    atomic_init(&ctx->wait_status, 0);
+    atomic_init(&ctx->wait_result, 0);
+    atomic_init(&ctx->wait_phase, KEEL_SL_WAIT_IDLE);
     atomic_init(&ctx->canceled, 0);
     ctx->envelope = keel_task_envelope_inherit(keel_obs_task_envelope_current());
     ctx->task_local = keel_task_local_retain(*keel_task_local_current());
@@ -1120,6 +1177,7 @@ void kova_sl_task_release(sl_task_view_t* view) {
     ctx->task_local = NULL;
     keel_cancel_owner_release(platform->inherited_cancel);
     platform->inherited_cancel = NULL;
+    keel_task_ctx_single_wait_free(ctx);
     keel_task_ctx_release_cold(ctx, false);
 }
 
@@ -1170,10 +1228,10 @@ void kova_sl_record_ready(void) {
 void* kova_sl_channel_storage(void* op, void* node, size_t bytes) {
     keel_task_ctx_t* ctx = keel_sl_current_ctx();
     if (!ctx || op != &ctx->wait_op || node != &ctx->wait_node) return NULL;
-    keel_task_cold_t* cold = keel_task_ctx_cold_ro(ctx);
-    if (cold && cold->single_wait.owner) return NULL;
+    sl_waitop_frame_t* existing = keel_task_ctx_single_wait_peek(ctx);
+    if (existing && existing->owner) return NULL;
     if (bytes > sizeof(((sl_waitop_frame_t*)0)->state)) return NULL;
-    sl_waitop_frame_t* sw = keel_task_ctx_single_wait(ctx);
+    sl_waitop_frame_t* sw = keel_task_ctx_single_wait_ensure(ctx);
     return sw ? sw->state : NULL;
 }
 
@@ -1336,22 +1394,204 @@ enum {
     SL_TW_DETACH_DONE     = 3u,
 };
 
-typedef struct sl_tw_sleep_entry {
+#define SL_TW_SLAB_CAP 256u
+
+typedef struct sl_tw_sleep_entry sl_tw_sleep_entry_t;
+
+struct sl_tw_sleep_entry {
     kova_tw_entry_t tw;
     uintptr_t sched_handle;
     void* task_view;
+    sl_tw_sleep_pool_t* pool;
+    sl_tw_sleep_entry_t* free_next;
     uint32_t wake_gen;
     _Atomic uint32_t detach_state;
     _Atomic uint32_t refs;
-} sl_tw_sleep_entry_t;
+};
+
+typedef struct sl_tw_sleep_slab {
+    struct sl_tw_sleep_slab* next;
+    size_t count;
+    sl_tw_sleep_entry_t entries[SL_TW_SLAB_CAP];
+} sl_tw_sleep_slab_t;
+
+struct sl_tw_sleep_pool {
+    _Alignas(64) sl_tw_sleep_entry_t* local_free;
+    sl_tw_sleep_slab_t* slabs;
+    _Atomic uint64_t owner_tid;
+    size_t slab_count;
+    size_t total_entries;
+    uint64_t alloc_hits;
+    uint64_t slab_allocs;
+    _Alignas(64) _Atomic(sl_tw_sleep_entry_t*) remote_free;
+    _Atomic size_t outstanding;
+    _Atomic uint64_t remote_frees;
+    _Atomic size_t refs; /* 1 for scheduler lifetime + 1 per outstanding entry (P0 #2) */
+    _Atomic bool destroyed;
+};
 
 static _Atomic uint64_t g_sl_tw_armed;
 static _Atomic uint64_t g_sl_tw_fired;
 static _Atomic uint64_t g_sl_tw_canceled;
+static _Atomic uint64_t g_sl_tw_pool_hits;
+static _Atomic uint64_t g_sl_tw_pool_slab_allocs;
+static _Atomic uint64_t g_sl_tw_pool_remote_frees;
+static _Atomic size_t g_sl_tw_pool_retained_bytes;
+static _Atomic size_t g_sl_tw_pool_live_pools;
+
+static void sl_tw_pool_free_final(sl_tw_sleep_pool_t* p, bool was_deferred) {
+    uint64_t hits = p->alloc_hits;
+    uint64_t slab_allocs = p->slab_allocs;
+    uint64_t remote_frees = atomic_load_explicit(&p->remote_frees, memory_order_relaxed);
+    size_t slab_bytes = p->slab_count * sizeof(sl_tw_sleep_slab_t);
+    sl_tw_sleep_slab_t* slab = p->slabs;
+    while (slab) {
+        sl_tw_sleep_slab_t* next = slab->next;
+        free(slab);
+        slab = next;
+    }
+    p->slabs = NULL;
+    p->local_free = NULL;
+    atomic_store_explicit(&p->remote_free, NULL, memory_order_relaxed);
+    p->slab_count = 0u;
+    p->total_entries = 0u;
+    if (hits) atomic_fetch_add_explicit(&g_sl_tw_pool_hits, hits, memory_order_relaxed);
+    if (slab_allocs) atomic_fetch_add_explicit(&g_sl_tw_pool_slab_allocs, slab_allocs, memory_order_relaxed);
+    if (remote_frees) atomic_fetch_add_explicit(&g_sl_tw_pool_remote_frees, remote_frees, memory_order_relaxed);
+    if (was_deferred && slab_bytes) {
+        atomic_fetch_sub_explicit(&g_sl_tw_pool_retained_bytes, slab_bytes, memory_order_relaxed);
+    }
+    atomic_fetch_sub_explicit(&g_sl_tw_pool_live_pools, 1u, memory_order_release);
+#if defined(_WIN32)
+    _aligned_free(p);
+#else
+    free(p);
+#endif
+}
+
+static sl_tw_sleep_pool_t** sl_tw_pools_create(size_t count) {
+    size_t n = count ? count : 1u;
+    sl_tw_sleep_pool_t** pools = calloc(n, sizeof(*pools));
+    if (!pools) return NULL;
+    for (size_t i = 0; i < n; ++i) {
+        void* mem = NULL;
+#if defined(_WIN32)
+        mem = _aligned_malloc(sizeof(sl_tw_sleep_pool_t), _Alignof(sl_tw_sleep_pool_t));
+#else
+        if (posix_memalign(&mem, _Alignof(sl_tw_sleep_pool_t), sizeof(sl_tw_sleep_pool_t)) != 0) mem = NULL;
+#endif
+        if (!mem) {
+            for (size_t j = 0; j < i; ++j) sl_tw_pool_free_final(pools[j], false);
+            free(pools);
+            return NULL;
+        }
+        memset(mem, 0, sizeof(sl_tw_sleep_pool_t));
+        sl_tw_sleep_pool_t* p = (sl_tw_sleep_pool_t*)mem;
+        atomic_init(&p->owner_tid, 0u);
+        atomic_init(&p->remote_free, NULL);
+        atomic_init(&p->outstanding, 0u);
+        atomic_init(&p->remote_frees, 0u);
+        atomic_init(&p->refs, 1u);
+        atomic_init(&p->destroyed, false);
+        atomic_fetch_add_explicit(&g_sl_tw_pool_live_pools, 1u, memory_order_relaxed);
+        pools[i] = p;
+    }
+    return pools;
+}
+
+static void sl_tw_pools_destroy(sl_tw_sleep_pool_t** pools, size_t count) {
+    if (!pools) return;
+    for (size_t i = 0; i < count; ++i) {
+        sl_tw_sleep_pool_t* p = pools[i];
+        if (!p) continue;
+        size_t slab_bytes = p->slab_count * sizeof(sl_tw_sleep_slab_t);
+        if (slab_bytes) {
+            atomic_fetch_add_explicit(&g_sl_tw_pool_retained_bytes, slab_bytes, memory_order_relaxed);
+        }
+        atomic_store_explicit(&p->destroyed, true, memory_order_release);
+        if (atomic_fetch_sub_explicit(&p->refs, 1u, memory_order_acq_rel) == 1u) {
+            sl_tw_pool_free_final(p, true);
+        }
+    }
+    free(pools);
+}
+
+static void sl_tw_pool_drain_remote(sl_tw_sleep_pool_t* pool) {
+    sl_tw_sleep_entry_t* batch = atomic_exchange_explicit(&pool->remote_free, NULL,
+                                                          memory_order_acquire);
+    while (batch) {
+        sl_tw_sleep_entry_t* next = batch->free_next;
+        batch->free_next = pool->local_free;
+        pool->local_free = batch;
+        batch = next;
+    }
+}
+
+static sl_tw_sleep_entry_t* sl_tw_sleep_alloc(sl_tw_sleep_pool_t* pool) {
+    if (!pool) return NULL;
+    uint64_t self_tid = kova_core_os_thread_id();
+    if (atomic_load_explicit(&pool->owner_tid, memory_order_relaxed) == 0u) {
+        atomic_store_explicit(&pool->owner_tid, self_tid, memory_order_release);
+    }
+    if (!pool->local_free) {
+        sl_tw_pool_drain_remote(pool);
+    }
+    if (!pool->local_free) {
+        sl_tw_sleep_slab_t* slab = calloc(1, sizeof(*slab));
+        if (!slab) return NULL;
+        slab->count = SL_TW_SLAB_CAP;
+        slab->next = pool->slabs;
+        pool->slabs = slab;
+        ++pool->slab_count;
+        pool->total_entries += SL_TW_SLAB_CAP;
+        ++pool->slab_allocs;
+        for (size_t i = 0; i < SL_TW_SLAB_CAP; ++i) {
+            sl_tw_sleep_entry_t* slot = &slab->entries[i];
+            slot->pool = pool;
+            slot->free_next = pool->local_free;
+            pool->local_free = slot;
+        }
+    } else {
+        ++pool->alloc_hits;
+    }
+    sl_tw_sleep_entry_t* e = pool->local_free;
+    pool->local_free = e->free_next;
+    e->free_next = NULL;
+    e->pool = pool;
+    atomic_fetch_add_explicit(&pool->refs, 1u, memory_order_relaxed);
+    atomic_fetch_add_explicit(&pool->outstanding, 1u, memory_order_relaxed);
+    return e;
+}
 
 static void sl_tw_sleep_drop(sl_tw_sleep_entry_t* e) {
-    if (e && atomic_fetch_sub_explicit(&e->refs, 1u, memory_order_acq_rel) == 1u) {
+    if (!e) return;
+    if (atomic_fetch_sub_explicit(&e->refs, 1u, memory_order_acq_rel) != 1u) return;
+    sl_tw_sleep_pool_t* pool = e->pool;
+    if (!pool) {
         free(e);
+        return;
+    }
+    uint64_t owner = atomic_load_explicit(&pool->owner_tid, memory_order_acquire);
+    if (owner != 0u && kova_core_os_thread_id() == owner &&
+        !atomic_load_explicit(&pool->destroyed, memory_order_acquire)) {
+        e->free_next = pool->local_free;
+        pool->local_free = e;
+    } else {
+        /* Push-only MPSC remote free stack: producers never dereference old_head. */
+        sl_tw_sleep_entry_t* old_head = atomic_load_explicit(&pool->remote_free,
+                                                             memory_order_relaxed);
+        do {
+            e->free_next = old_head;
+        } while (!atomic_compare_exchange_weak_explicit(&pool->remote_free, &old_head, e,
+                                                        memory_order_release,
+                                                        memory_order_relaxed));
+        atomic_fetch_add_explicit(&pool->remote_frees, 1u, memory_order_relaxed);
+    }
+    atomic_fetch_sub_explicit(&pool->outstanding, 1u, memory_order_release);
+    /* P0 #2: Free slabs and pool metadata strictly after scheduler destroy AND
+     * every outstanding entry drop have completed. */
+    if (atomic_fetch_sub_explicit(&pool->refs, 1u, memory_order_acq_rel) == 1u) {
+        sl_tw_pool_free_final(pool, true);
     }
 }
 
@@ -1393,7 +1633,7 @@ bool kova_sl_task_tw_arm(void* sched, void* task, uint64_t deadline_ns) {
     uint64_t now = keel_monotonic_now_ns();
     if (deadline_ns <= now) return false;
     uint64_t delta = deadline_ns - now;
-    if (delta < KOVA_TW_TICK_NS || delta > KOVA_TW_HORIZON_NS) return false;
+    if (delta > KOVA_TW_HORIZON_NS) return false;
     sl_task_view_t* view = (sl_task_view_t*)task;
     sl_task_platform_t* p = view->platform;
     if (!p || atomic_load_explicit(&p->tw_sleep_entry, memory_order_acquire) != NULL)
@@ -1401,8 +1641,11 @@ bool kova_sl_task_tw_arm(void* sched, void* task, uint64_t deadline_ns) {
     uint32_t gen = atomic_load_explicit(&((keel_sl_task_layout_t*)task)->run.obs_wait_gen,
                                         memory_order_acquire);
     if (gen == 0u) return false;
-    sl_tw_sleep_entry_t* e = calloc(1, sizeof(*e));
+    sl_sched_platform_t* sp = sl_sched_platform_from_view(sched);
+    if (!sp->tw_pools || (size_t)widx >= sp->tw_pool_count || !sp->tw_pools[widx]) return false;
+    sl_tw_sleep_entry_t* e = sl_tw_sleep_alloc(sp->tw_pools[widx]);
     if (!e) return false;
+    e->tw = (kova_tw_entry_t){0};
     e->tw.on_fire = sl_tw_sleep_fire;
     e->tw.on_reclaim = sl_tw_sleep_reclaim;
     e->tw.arg = e;
@@ -1502,6 +1745,22 @@ void kova_sl_tw_stats_reset(void) {
     atomic_store_explicit(&g_sl_tw_armed, 0u, memory_order_relaxed);
     atomic_store_explicit(&g_sl_tw_fired, 0u, memory_order_relaxed);
     atomic_store_explicit(&g_sl_tw_canceled, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_sl_tw_pool_hits, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_sl_tw_pool_slab_allocs, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_sl_tw_pool_remote_frees, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_sl_tw_pool_retained_bytes, 0u, memory_order_relaxed);
+}
+
+void kova_sl_tw_pool_stats_read(uint64_t* hits, uint64_t* slab_allocs,
+                                uint64_t* remote_frees, size_t* retained_bytes) {
+    if (hits) *hits = atomic_load_explicit(&g_sl_tw_pool_hits, memory_order_relaxed);
+    if (slab_allocs) *slab_allocs = atomic_load_explicit(&g_sl_tw_pool_slab_allocs, memory_order_relaxed);
+    if (remote_frees) *remote_frees = atomic_load_explicit(&g_sl_tw_pool_remote_frees, memory_order_relaxed);
+    if (retained_bytes) *retained_bytes = atomic_load_explicit(&g_sl_tw_pool_retained_bytes, memory_order_relaxed);
+}
+
+size_t kova_sl_tw_pool_live_count(void) {
+    return atomic_load_explicit(&g_sl_tw_pool_live_pools, memory_order_acquire);
 }
 
 static uint32_t sl_next_nonzero_gen(_Atomic uint32_t* slot) {
@@ -1577,12 +1836,7 @@ static void sync_wait_retain(keel_wake_target_t* target) {
 }
 
 static void sync_wait_release(keel_wake_target_t* target) {
-    keel_sl_sync_wait_t* sw = (keel_sl_sync_wait_t*)(void*)target;
-    if (atomic_fetch_sub_explicit(&sw->refs, 1, memory_order_acq_rel) == 1) {
-        keel_os_cond_destroy(&sw->cond);
-        keel_os_mutex_destroy(&sw->gate);
-        free(sw);
-    }
+    keel_sl_sync_wait_release((keel_sl_sync_wait_t*)(void*)target);
 }
 
 static void sync_wait_wake(keel_wake_target_t* target) {
@@ -1604,8 +1858,9 @@ keel_carrier_waker_t kova_sl_ctx_waker(keel_task_ctx_t* ctx) {
         atomic_store_explicit(&view->platform->wake_target.gen, gen, memory_order_release);
         return (keel_carrier_waker_t){(keel_wake_target_t*)&view->platform->wake_target, &g_sl_wait_ops};
     }
-    if (ctx->sync_wait) {
-        return (keel_carrier_waker_t){(keel_wake_target_t*)ctx->sync_wait, &g_sync_wait_ops};
+    keel_sl_sync_wait_t* sw = atomic_load_explicit(&ctx->sync_wait, memory_order_acquire);
+    if (sw) {
+        return (keel_carrier_waker_t){(keel_wake_target_t*)sw, &g_sync_wait_ops};
     }
     return (keel_carrier_waker_t){NULL, NULL};
 }
