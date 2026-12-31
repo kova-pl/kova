@@ -50,6 +50,13 @@ if(TARGET kova AND NOT _keel_compiler_only AND NOT CMAKE_CROSSCOMPILING)
         set(kpgo_tool_compiler "${KEEL_PREBUILT_STAGE1_COMPILER}")
         set(kpgo_tool_dep "${kpgo_tool_compiler}")
     endif()
+    # The offline reader needs filesystem identity, without the collector,
+    # its domain hooks or any instrumented runtime dependencies.
+    add_library(kpgo_paths STATIC ${kpgo_mapping})
+    target_compile_definitions(kpgo_paths PRIVATE KPGO_PATHS_ONLY)
+    target_compile_features(kpgo_paths PRIVATE c_std_11)
+    target_include_directories(kpgo_paths PRIVATE runtime/abi/include)
+    set_target_properties(kpgo_paths PROPERTIES PREFIX "lib" SUFFIX ".a")
     set(kpgo_entry "${CMAKE_CURRENT_BINARY_DIR}/kpgo_recover_main.kova")
     set(kpgo_recover_bin "${CMAKE_CURRENT_BINARY_DIR}/kpgo-recover${CMAKE_EXECUTABLE_SUFFIX}")
     file(CONFIGURE OUTPUT "${kpgo_entry}" CONTENT [=[
@@ -59,8 +66,8 @@ fn main() -> i32 { return recover_command() }
     add_custom_command(OUTPUT "${kpgo_recover_bin}"
         COMMAND "${CMAKE_COMMAND}" -E env "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
             "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}" "KOVA_CGU_JOBS=2"
-            "${kpgo_tool_compiler}" build "${kpgo_entry}" --release -o "${kpgo_recover_bin}"
-        DEPENDS "${kpgo_entry}" ${kpgo_tool_dep} ${_keel_stage1_sources}
+            "${kpgo_tool_compiler}" build "${kpgo_entry}" --release "--link-lib=$<TARGET_FILE:kpgo_paths>" -o "${kpgo_recover_bin}"
+        DEPENDS kpgo_paths "${kpgo_entry}" ${kpgo_tool_dep} ${_keel_stage1_sources}
         VERBATIM)
     add_custom_target(kpgo_recover DEPENDS "${kpgo_recover_bin}")
     install(PROGRAMS "${kpgo_recover_bin}" DESTINATION bin OPTIONAL)

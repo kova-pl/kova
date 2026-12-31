@@ -4,6 +4,34 @@
 #include <windows.h>
 #include <sddl.h>
 
+static HANDLE attributes(const char *name) {
+    WCHAR path[KPGO_PATH];
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, path, KPGO_PATH))
+        return INVALID_HANDLE_VALUE;
+    return CreateFileW(path, FILE_READ_ATTRIBUTES,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                       NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+}
+
+int32_t kpgo_distinct_files(const char *input, const char *output) {
+    BY_HANDLE_FILE_INFORMATION raw, dst;
+    HANDLE a = attributes(input);
+    if (a == INVALID_HANDLE_VALUE) return 0;
+    HANDLE b = attributes(output);
+    bool distinct = false;
+    if (b == INVALID_HANDLE_VALUE) {
+        distinct = GetLastError() == ERROR_FILE_NOT_FOUND;
+    } else {
+        distinct = GetFileInformationByHandle(a, &raw) && GetFileInformationByHandle(b, &dst) &&
+            (raw.dwVolumeSerialNumber != dst.dwVolumeSerialNumber ||
+             raw.nFileIndexHigh != dst.nFileIndexHigh || raw.nFileIndexLow != dst.nFileIndexLow);
+        CloseHandle(b);
+    }
+    CloseHandle(a);
+    return distinct;
+}
+
+#ifndef KPGO_PATHS_ONLY
 bool kpgo_map(kpgo_mapping *m, const char *output, uint64_t *id) {
     FILETIME t;
     GetSystemTimeAsFileTime(&t);
@@ -42,4 +70,5 @@ void kpgo_unmap(kpgo_mapping *m) {
     CloseHandle((HANDLE)m->file);
     m->header = NULL;
 }
+#endif
 #endif

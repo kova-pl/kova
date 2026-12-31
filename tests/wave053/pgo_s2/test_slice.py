@@ -82,8 +82,12 @@ class Profiles(Scratch):
         cls.run_tool(KOVA, "build", ROOT / "compiler/pgo/kpgo_export.kova", "--emit-obj",
                      "--export-only", "--release", "-o", "export.o")
         cls.run_tool("ar", "rcs", "libtest.a", *sorted(cls.work.glob("*.o")))
+        cls.run_tool(CC, "-std=c11", "-DKPGO_PATHS_ONLY", *INCLUDES, "-c",
+                     OBS / ("kpgo_mapping_win.c" if os.name == "nt" else "kpgo_mapping.c"), "-o", "paths.o")
+        cls.run_tool("ar", "rcs", "libpaths.a", "paths.o")
+        cls.paths = "--link-lib=" + str(cls.work / "libpaths.a")
         for name in ("catalog", "recover", "app"):
-            libs = ["--link-lib=" + str(cls.work / "libtest.a")] if name == "app" else []
+            libs = ["--link-lib=" + str(cls.work / "libtest.a")] if name == "app" else [cls.paths]
             cls.run_tool(KOVA, "build", "--opt=0", HERE / (name + ".kova"), *libs, "-o", name + "-bin")
         cls.run_tool("./catalog-bin")
         cls.output = cls.work / "profile.kpgo"
@@ -154,12 +158,30 @@ class Profiles(Scratch):
                 self.run_tool("./recover-bin")
                 self.verify(self.recovered, recovered=True)
 
-    def test_standalone_recovery(self):
-        self.train("abnormal", 35)
+    def build_recover(self):
         entry = self.work / "kpgo_recover_main.kova"
         entry.write_text("import stage1.pgo.kpgo_recover.{recover_command}\n"
                          "fn main() -> i32 { return recover_command() }\n")
-        self.run_tool(KOVA, "build", "--opt=0", entry, "-o", "kpgo-recover")
+        self.run_tool(KOVA, "build", "--opt=0", entry, self.paths, "-o", "kpgo-recover")
+
+    def test_recovery_rejects_aliases(self):
+        before = self.train("abnormal", 35)
+        self.build_recover()
+        os.link(self.raw, self.work / "hard.raw")
+        aliases = ["./input.raw", self.raw.resolve(), "hard.raw"]
+        if os.name != "nt":
+            (self.work / "sym.raw").symlink_to(self.raw)
+            (self.work / "dir").symlink_to(self.work, target_is_directory=True)
+            aliases.extend(["sym.raw", "dir/input.raw"])
+        for alias in aliases:
+            with self.subTest(alias=alias):
+                self.run_tool("./kpgo-recover", "--input", "input.raw", "--out", alias, expected=1)
+                self.assertEqual(self.raw.read_bytes(), before)
+                self.assertTrue(self.raw.samefile(self.work / alias))
+
+    def test_standalone_recovery(self):
+        self.train("abnormal", 35)
+        self.build_recover()
         self.run_tool("./kpgo-recover", expected=2)
         self.run_tool("./kpgo-recover", "--input", self.raw, "--out", self.recovered)
         self.verify(self.recovered, recovered=True)
@@ -208,7 +230,7 @@ class Profiles(Scratch):
             symbol = "kova_fn_rt_sync_wait_core_exports__wait_id"
             text = entry.read_text().replace("@" + symbol + "(", '@"' + symbol + '"(')
             (self.work / (stem + ".ll")).write_text(text)
-        self.run_tool(KOVA, "build", "--opt=0", HERE / "archive.kova", "-o", "archive")
+        self.run_tool(KOVA, "build", "--opt=0", HERE / "archive.kova", self.paths, "-o", "archive")
         self.run_tool("./archive")
         train = (self.work / "wait.patched.ll").read_text()
         self.assertEqual(train.count("store atomic i64 %kpgo.next"), 10)

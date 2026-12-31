@@ -8,6 +8,19 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <errno.h>
+#include <sys/stat.h>
+
+// stat follows both directory and leaf aliases. A missing destination is
+// safe to create. Other lookup failures must not bypass the identity check.
+int32_t kpgo_distinct_files(const char *input, const char *output) {
+    struct stat raw, dst;
+    if (stat(input, &raw)) return 0;
+    if (stat(output, &dst)) return errno == ENOENT;
+    return raw.st_dev != dst.st_dev || raw.st_ino != dst.st_ino;
+}
+
+#ifndef KPGO_PATHS_ONLY
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static int fork_error;
 
@@ -58,4 +71,5 @@ void kpgo_unmap(kpgo_mapping *m) {
     close((int)m->file);
     m->header = NULL;
 }
+#endif
 #endif
