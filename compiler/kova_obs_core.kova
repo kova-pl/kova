@@ -280,7 +280,7 @@ pub struct KovaObsRecord {
 
 pub struct DecodedObsTime {
     pub ticks: Option[u64], pub clock_generation: u64,
-    pub uncertainty_ns: Option[u64], pub reason: u8,
+    pub unix_ns: Option[u64], pub uncertainty_ns: Option[u64], pub reason: u8,
 }
 
 pub struct DecodedObsEvent {
@@ -288,14 +288,46 @@ pub struct DecodedObsEvent {
     pub kind: u16, pub flags: u16, pub task_id: u64, pub incarnation: u64, pub loc_id: u32, pub arg0: u64, pub arg1: u64,
 }
 
-fn kobs_decode_frame(data: []u8, mut events: Vec[DecodedObsEvent]) -> Result[KovaObsHeader, String] {
+// History is ordered by monotonic sample time. Between different
+// generations there is no observation of the exact instant of the jump.
+fn obs_wall_time(history: []u8, ticks: u64) -> DecodedObsTime {
+    let mut result = DecodedObsTime { ticks: Some(ticks), clock_generation: 0,
+        unix_ns: None, uncertainty_ns: None, reason: 2 }
+    let mut lo = 0
+    let mut hi = history.len()/32
+    while lo < hi {
+        let mid = (lo+hi)/2
+        if obs_read_le(history,mid*32,8) <= ticks { lo = mid+1 } else { hi = mid }
+    }
+    if lo == 0 { return result }
+    let at = (lo-1)*32
+    let mono = obs_read_le(history,at,8)
+    let wall = obs_read_le(history,at+8,8)
+    let base = obs_read_le(history,at+16,8)
+    let generation = obs_read_le(history,at+24,8)
+    if mono == 0 || wall == 0 { return result }
+    if ticks > mono && at+32 < history.len() && obs_read_le(history,at+56,8) != generation {
+        result.reason = 3
+        return result
+    }
+    let dist = ticks-mono
+    if dist > 10000000000 || wall > 0xffffffffffffffff-dist { return result }
+    let drift = (dist+9999)/10000
+    if base > 0xffffffffffffffff-drift { return result }
+    result.clock_generation = generation
+    result.unix_ns = Some(wall+dist)
+    result.uncertainty_ns = Some(base+drift)
+    result.reason = 0
+    return result
+}
+
+fn kobs_decode_frame(data: []u8, history: []u8, mut events: Vec[DecodedObsEvent]) -> Result[KovaObsHeader, String] {
     let h = obs_frame_header(data)?
     let v3 = h.registry_version == 3
     let mut known = if v3 { obs_read_le(data,152,4) == 1 } else { h.first_seq == 0 }
     let mut epoch = if v3 { obs_read_le(data,136,8) } else { h.origin_ticks }
     let binding = if v3 { obs_read_le(data,232,4) } else { 0 }
-    let mut generation: u64 = if v3 { obs_read_le(data,184,8) } else { 0 }
-    let mut anchor = if v3 { obs_read_le(data,160,8) } else { 0 }
+    let mut continuous = true
     let mut seq = h.first_seq
     while seq < h.next_seq {
         let at = if v3 { 256 + builtin.lossy_to[i64](seq-h.first_seq)*32 }
@@ -323,29 +355,22 @@ fn kobs_decode_frame(data: []u8, mut events: Vec[DecodedObsEvent]) -> Result[Kov
         let arg0 = obs_read_le(data,at+16,8)
         let delta = obs_read_le(data,at,4)
         if kind == 1 {
-            if v3 && (flags & 0x1000) != 0 {
-                anchor = 0
-                if generation < 0xffffffffffffffff { generation += 1 }
-            }
+            if v3 && (flags & 0x1000) != 0 { continuous = false }
             known = arg0 != 0 && (!v3 || (flags & 0x200) == 0)
             epoch = arg0
         }
-        let mut ticks: Option[u64] = None
-        let mut uncertainty: Option[u64] = None
+        let mut time = DecodedObsTime { ticks: None, clock_generation: 0,
+            unix_ns: None, uncertainty_ns: None, reason: 1 }
         if known && (!v3 || (flags & 0x200) == 0) {
             if kind != 1 && epoch > 0xffffffffffffffff - delta { return Err("invalid .kobs tick overflow") }
             let value = if kind == 1 { epoch } else { epoch + delta }
-            ticks = Some(value)
-            if anchor != 0 {
-                let dist = if value >= anchor { value-anchor } else { anchor-value }
-                let base = obs_read_le(data,176,8)
-                if dist <= 10000000000 && base <= 0xffffffffffffffff - 1000000 {
-                    uncertainty = Some(base + (dist+9999)/10000)
-                }
-            }
+            time.ticks = Some(value)
+            time.reason = 0
+            if v3 && continuous {
+                time = obs_wall_time(history,value)
+            } else if v3 { time.reason = 3 }
         }
-        let time = DecodedObsTime { ticks: ticks, clock_generation: generation,
-            uncertainty_ns: uncertainty, reason: if ticks.is_none() { 1 } else { 0 } }
+        if v3 && time.unix_ns.is_none() { flags |= 0x200 }
         events.push(DecodedObsEvent { time: time, seq: seq, worker: h.worker_id, binding: binding,
             kind: kind, flags: flags, task_id: task, incarnation: incarnation,
             loc_id: builtin.lossy_to[u32](obs_read_le(data,at+12,4)), arg0: arg0, arg1: obs_read_le(data,at+24,8) })
@@ -358,18 +383,35 @@ fn kobs_decode_frame(data: []u8, mut events: Vec[DecodedObsEvent]) -> Result[Kov
 // single-worker recording. The directory API also serves partial queries.
 pub fn kova_obs_decode_timed(data: []u8, worker: Option[u64], mut events: Vec[DecodedObsEvent]) -> Result[KovaObsHeader, String] {
     if obs_read_le(data,0,4) != 0x444e424b {
-        let h = kobs_decode_frame(data,mut events)?
+        let end = if data.len() >= 192 && obs_read_le(data,4,2) == 3 { 192 } else { 0 }
+        let h = kobs_decode_frame(data,data[if end == 0 { 0 } else { 160 }..end],mut events)?
         if let Some(id) = worker { if id != h.worker_id { return Err("worker unavailable") } }
         return Ok(h)
     }
     let n = obs_bundle_validate(data)?
     let dir = data[64..64+n*32]
+    let mut history_at = 0
+    let mut history_end = 0
     let mut selected = worker
     let mut count: u64 = 0
     let mut first: u64 = 0
     let mut last = -1
     for i in 0..n {
         let e = obs_bundle_entry(dir,i)
+        if e.kind == 3 {
+            if history_end != 0 { return Err("duplicate calibration history") }
+            history_at = e.offset
+            history_end = e.offset+e.length
+            let mut pos = history_at+32
+            while pos < history_end {
+                if obs_read_le(data,pos,8) <= obs_read_le(data,pos-32,8) {
+                    // Regressing monotonic domains cannot be disambiguated by ticks.
+                    history_at = history_end
+                    break
+                }
+                pos += 32
+            }
+        }
         if e.kind != 1 { continue }
         if let Some(id) = selected {
             if id != e.worker {
@@ -390,7 +432,8 @@ pub fn kova_obs_decode_timed(data: []u8, worker: Option[u64], mut events: Vec[De
     for i in 0..n {
         let part = obs_bundle_entry(dir,i)
         if part.kind == 1 && part.worker == h.worker_id {
-            let _frame = kobs_decode_frame(data[part.offset..part.offset+part.length],mut events)?
+            let _frame = kobs_decode_frame(data[part.offset..part.offset+part.length],
+                data[history_at..history_end],mut events)?
         }
     }
     return Ok(h)

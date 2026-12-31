@@ -335,8 +335,13 @@ static bool put(bundle_t *b, const void *data, size_t len) {
 static bool frame(bundle_t *b, const obs_segment_t *s) {
     kova_obs_header_v3_t h = s->frame;
     h.capture_epoch = ctrl.ticket.capture_epoch;
-    for (uint32_t i = 0; i < ctrl.samples; ++i)
-        if (ctrl.history[i].anchor_mono_ns <= h.seal_mono_ns) h.clock = ctrl.history[i];
+    // A standalone frame has room for only one calibration. Do not
+    // advertise a seal-time mapping across an unresolved wall step.
+    if (ctrl.samples && ctrl.history[0].discontinuity_gen ==
+                        ctrl.history[ctrl.samples-1].discontinuity_gen) {
+        for (uint32_t i = 0; i < ctrl.samples; ++i)
+            if (ctrl.history[i].anchor_mono_ns <= h.seal_mono_ns) h.clock = ctrl.history[i];
+    }
     h.header_crc32 = crc(0, &h, sizeof(h));
     section(b, 1, h.base.worker_id, h.binding_gen);
     if (!put(b, &h, sizeof(h))) return false;

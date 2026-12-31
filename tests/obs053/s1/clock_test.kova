@@ -164,3 +164,70 @@ fn segment_local_identity() {
         assert(ev.task_id == 0 && ev.incarnation == 0 && (ev.flags & 0x100) != 0)
     }
 }
+
+@test
+fn persisted_wall_jump() {
+    // KBND directory, one three-event frame, coverage, three calibration samples.
+    let mut b = Bytes.new()
+    defer b.drop()
+    for _ in 0..1216 { b.push_byte(0) catch { assert(false); return } }
+    assert(obs_write_le(mut b,0,8,0x00000001444e424b))
+    assert(obs_write_le(mut b,32,4,3))
+    assert(obs_write_le(mut b,36,4,32))
+    assert(obs_write_le(mut b,40,8,1216))
+    let crc = obs_crc(b.as_slice()[0..64],60)
+    assert(obs_write_le(mut b,60,4,crc))
+    assert(obs_write_le(mut b,160,8,0x0100000353424f4b))
+    assert(obs_write_le(mut b,172,4,3))
+    assert(obs_write_le(mut b,216,8,1000000000))
+    assert(obs_write_le(mut b,224,8,3))
+    assert(obs_write_le(mut b,268,4,256))
+    assert(obs_write_le(mut b,280,2,32))
+    assert(obs_write_le(mut b,296,8,100))
+    assert(obs_write_le(mut b,304,8,0xffffffffffffffff))
+    for pos in [282,312,360,392] { assert(obs_write_le(mut b,pos,2,1)) }
+    for pos in [396,400,404] { assert(obs_write_le(mut b,pos,4,3)) }
+    // An older writer stamped the entire frame with generation 8 at seal.
+    assert(obs_write_le(mut b,320,8,300))
+    assert(obs_write_le(mut b,328,8,2000000000))
+    assert(obs_write_le(mut b,344,8,8))
+    let sum = obs_crc(b.as_slice()[160..416],252)
+    assert(obs_write_le(mut b,412,4,sum))
+    for i in 0..3 {
+        assert(obs_write_le(mut b,416+i*32,4,builtin.lossy_to[u64](50+i*100)))
+        assert(obs_write_le(mut b,420+i*32,2,0x1003))
+    }
+    assert(obs_write_le(mut b,944,8,0x0060000133564f43))
+    for pos in [960,964,968,972,976] { assert(obs_write_le(mut b,pos,4,1)) }
+    assert(obs_write_le(mut b,1120,8,100))
+    assert(obs_write_le(mut b,1128,8,1000000000))
+    assert(obs_write_le(mut b,1144,8,7))
+    assert(obs_write_le(mut b,1152,8,200))
+    assert(obs_write_le(mut b,1160,8,1000000100))
+    assert(obs_write_le(mut b,1176,8,7))
+    assert(obs_write_le(mut b,1184,8,300))
+    assert(obs_write_le(mut b,1192,8,2000000000))
+    assert(obs_write_le(mut b,1208,8,8))
+    let offsets = [160,944,1120,1216]
+    assert(obs_write_le(mut b,72,4,1))
+    for i in 0..3 {
+        let e = 64+i*32
+        let start = offsets[i]
+        let end = offsets[i+1]
+        let body = obs_crc(b.as_slice()[start..end],-4)
+        assert(obs_write_le(mut b,e,2,builtin.lossy_to[u64](i+1)))
+        assert(obs_write_le(mut b,e+12,4,body))
+        assert(obs_write_le(mut b,e+16,8,builtin.lossy_to[u64](start)))
+        assert(obs_write_le(mut b,e+24,8,builtin.lossy_to[u64](end-start)))
+    }
+    let mut events = Vec[DecodedObsEvent].new()
+    defer events.drop()
+    assert(kova_obs_decode_timed(b.as_slice(),None,mut events).is_ok())
+    let before = events.index_get(0).time
+    let transition = events.index_get(1)
+    let after = events.index_get(2).time
+    assert(before.clock_generation == 7 && (before.unix_ns ?? 0) == 1000000050)
+    assert((transition.time.ticks ?? 0) == 250 && transition.time.unix_ns.is_none())
+    assert((transition.flags & 0x200) != 0)
+    assert(after.clock_generation == 8 && (after.unix_ns ?? 0) == 2000000050)
+}
