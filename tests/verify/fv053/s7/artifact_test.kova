@@ -31,12 +31,13 @@ fn publication() -> LitmusProgram {
 // clang -target arm64-apple-darwin -c. x8 and x9 are the resolved addresses
 // of x and y. The only change in the second vector is STLR -> STR.
 fn emitted(weak: bool, mutant: String) -> Result[TargetProgram,String] {
-    let mut t = empty_target_program(TargetArch.AArch64,"MP")
+    let x86 = mutant == "x86" || mutant == "x86-forged"
+    let mut t = empty_target_program(if x86 { TargetArch.X86_64 } else { TargetArch.AArch64 },"MP")
     t.locations.push(make_location(0,"x",BitWidth.B32,0))
     t.locations.push(make_location(1,"y",BitWidth.B32,0))
-    let store = if weak { "str" } else { "stlr" }
-    let mut a = parse_target_thread_text(t.arch,0,"P0","mov w0, #1\nstr w0, [x]\n" + store + " w0, [y]\n")?
-    let mut b = parse_target_thread_text(t.arch,1,"P1","ldar w0, [y]\nldr w1, [x]\n")?
+    let store = if weak && mutant != "forged" { "str" } else { "stlr" }
+    let mut a = parse_target_thread_text(t.arch,0,"P0",if x86 { "mfence\nmov [x], eax\nxchg [y], eax\n" } else { "mov w0, #1\nstr w0, [x]\n" + store + " w0, [y]\n" })?
+    let mut b = parse_target_thread_text(t.arch,1,"P1",if x86 { "mov eax, [y]\nmov ecx, [x]\n" } else { "ldar w0, [y]\nldr w1, [x]\n" })?
     a.instructions.as_mut_slice()[0].provenance_event_id = 0
     a.instructions.as_mut_slice()[1].provenance_event_id = 0
     a.instructions.as_mut_slice()[2].provenance_event_id = 1
@@ -44,15 +45,18 @@ fn emitted(weak: bool, mutant: String) -> Result[TargetProgram,String] {
     b.instructions.as_mut_slice()[1].provenance_event_id = 3
     t.threads.push(move a)
     t.threads.push(move b)
-    t.obs_map.push(ObsMapping { source_reg_id:0,target_thread_id:1,target_reg_name:"w0" })
-    t.obs_map.push(ObsMapping { source_reg_id:1,target_thread_id:1,target_reg_name:if mutant == "alias" { "x0" } else { "w1" } })
+    t.obs_map.push(ObsMapping { source_reg_id:0,target_thread_id:1,target_reg_name:if x86 { "eax" } else { "w0" } })
+    t.obs_map.push(ObsMapping { source_reg_id:1,target_thread_id:1,target_reg_name:if x86 { "ecx" } else if mutant == "alias" { "x0" } else { "w1" } })
     if mutant == "text-only" { return Ok(move t) }
-    let code: []u8 = [32,0,128,82, 0,1,0,185, 32,253,159,136, 32,253,223,136, 1,1,64,185]
+    let arm: []u8 = [32,0,128,82, 0,1,0,185, 32,253,159,136, 32,253,223,136, 1,1,64,185]
+    let intel: []u8 = [15,174,240, 65,137,0, 65,135,1, 65,139,1, 65,139,8]
+    let size = if x86 { 3 } else { 4 }
     let mut bytes = Vec[u8].new()
     let mut obj = Vec[u8].new()
     let mut text = Vec[u8].new()
-    for i in 0..code.len() {
-        let mut x = code[i]
+    for i in 0..(size*5) {
+        let mut x = if x86 { intel[i] } else { arm[i] }
+        if mutant == "x86-forged" && i == 7 { x = 137 }
         if weak && i == 9 { x = 1 }
         if weak && i == 10 { x = 0 }
         if weak && i == 11 { x = 185 }
@@ -64,11 +68,11 @@ fn emitted(weak: bool, mutant: String) -> Result[TargetProgram,String] {
     for thread in t.threads.as_slice() {
         for i in 0..thread.instructions.len() {
             let inst = thread.instructions.as_slice()[i..i+1]
-            let start = spans.len()*4
+            let start = spans.len()*size
             spans.push(InstructionSpan { source_event_id:inst[0].provenance_event_id,
                 cbpir_id:"pir." + fmt_i64(inst[0].provenance_event_id),symbol:thread.name,section:"__text",
-                thread_id:thread.thread_id,ordinal:i,start:start,end:start+4,decoded_digest:instruction_digest(inst[0]),
-                interval_sha256:sha256_hex_slice(text.as_slice()[start..start+4]) })
+                thread_id:thread.thread_id,ordinal:i,start:start,end:start+size,decoded_digest:instruction_digest(inst[0]),
+                interval_sha256:sha256_hex_slice(text.as_slice()[start..start+size]) })
         }
     }
     if mutant == "bytes" { bytes[1] = 1 }
@@ -78,12 +82,12 @@ fn emitted(weak: bool, mutant: String) -> Result[TargetProgram,String] {
     if mutant == "event" { spans.as_mut_slice()[0].source_event_id = 9 }
     let record = AtomicArtifact { artifact:move bytes, object:move obj, linked_text:move text,
         text_offset:0,spans:move spans,build_id:"build",code_epoch:"1",backend:"llvm",
-        target_triple:if mutant == "arch" { "x86_64-apple-darwin" } else { "aarch64-apple-darwin" },
+        target_triple:if x86 || mutant == "arch" { "x86_64-apple-darwin" } else { "aarch64-apple-darwin" },
         target_cpu:"generic",target_features:"",target_abi_digest:blake3_hex("abi"),
         compiler_digest:blake3_hex(if mutant == "compiler" { "changed" } else { "compiler" }),
         model_rules_digest:blake3_hex(if mutant == "rules" { "changed" } else { "rules" }),
         codegen_config_digest:blake3_hex(if mutant == "flags" { "-O0" } else { "-O2" }),
-        relocation_digest:blake3_hex("none"), address_digest:blake3_hex("x8=x,x9=y") }
+        relocation_digest:blake3_hex("none"), address_digest:blake3_hex(if x86 { "r8=x,r9=y" } else { "x8=x,x9=y" }) }
     t.artifact = Some(move record)
     return Ok(move t)
 }
@@ -101,6 +105,9 @@ fn bound_publication() -> void {
         let t = emitted(false,name) catch { assert(false); return }
         if let Ok(_) = check_bound_target_refinement(publication(),t,binding,bounds) { assert(false) }
     }
+    // All byte hashes and the claimed decoded manifest are internally consistent.
+    let forged = emitted(true,"forged") catch { assert(false); return }
+    if let Ok(_) = record_atomic_binding(publication(),forged,bounds) { assert(false) }
     let weak = emitted(true,"") catch { assert(false); return }
     if let Ok(_) = check_bound_target_refinement(publication(),weak,binding,bounds) { assert(false) }
     let changed = record_atomic_binding(publication(),weak,bounds) catch { assert(false); return }
@@ -113,4 +120,14 @@ fn bound_publication() -> void {
     let small = record_atomic_binding(publication(),target,limited) catch { assert(false); return }
     let partial = check_bound_target_refinement(publication(),target,small,limited) catch { assert(false); return }
     match partial.verdict { RefinementVerdict.Inconclusive(_) => {}, _ => assert(false), }
+}
+
+
+@test
+fn x86_store_cannot_claim_exchange() -> void {
+    let bounds = default_eval_bounds()
+    let good = emitted(false,"x86") catch { assert(false); return }
+    let _ = record_atomic_binding(publication(),good,bounds) catch { assert(false); return }
+    let forged = emitted(false,"x86-forged") catch { assert(false); return }
+    if let Ok(_) = record_atomic_binding(publication(),forged,bounds) { assert(false) }
 }

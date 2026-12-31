@@ -2217,6 +2217,89 @@ fn observation_digest(t: TargetProgram) -> Result[String,String] {
     return Ok(blake3_hex(canonical_set(items)?))
 }
 
+// Recorded v1 uses base registers x8..x15 / r8..r15 in location order.
+// Reserve those registers for addresses and admit only zero-displacement
+// memory operands. Every accepted interval encodes exactly one instruction.
+fn recorded_addresses(t: TargetProgram) -> Result[String,String] {
+    if t.locations.len() > 8 { return Err("unsupported recorded address layout") }
+    let mut layout = ""
+    let prefix = if t.arch == TargetArch.AArch64 { "x" } else { "r" }
+    for i in 0..t.locations.len() {
+        if i > 0 { layout += "," }
+        layout += prefix + fmt_i64(8+i) + "=" + t.locations[i].name
+    }
+    return Ok(blake3_hex(layout))
+}
+
+fn recorded_fence(op: TargetOpKind, event: i64) -> TargetInst {
+    return make_target_inst(op,"",BitWidth.B32,"","",0,false,event)
+}
+
+fn decode_arm(b: []u8, locs: []LocationDecl, event: i64) -> Result[TargetInst,String] {
+    if b.len() != 4 { return Err("invalid ARM instruction size") }
+    let word = builtin.to[i64](b[0]) + 256*builtin.to[i64](b[1]) +
+        65536*builtin.to[i64](b[2]) + 16777216*builtin.to[i64](b[3])
+    if word == 0xd5033bbf { return Ok(recorded_fence(TargetOpKind.ArmDmbIsh,event)) }
+    if word == 0xd50339bf { return Ok(recorded_fence(TargetOpKind.ArmDmbIshld,event)) }
+    if word == 0xd5033abf { return Ok(recorded_fence(TargetOpKind.ArmDmbIshst,event)) }
+    if word == 0xd5033fbf { return Ok(recorded_fence(TargetOpKind.ArmDmbSy,event)) }
+    if word == 0xd5033fdf { return Ok(recorded_fence(TargetOpKind.ArmIsb,event)) }
+    let rt = word & 31
+    if rt >= 8 { return Err("unsupported ARM data register") }
+    let mov = word & 0xffe00000
+    if mov == 0x52800000 || mov == 0xd2800000 {
+        let width = if mov == 0x52800000 { BitWidth.B32 } else { BitWidth.B64 }
+        let dst = (if mov == 0x52800000 { "w" } else { "x" }) + fmt_i64(rt)
+        return Ok(make_target_inst(TargetOpKind.ArmMov,"",width,dst,"",(word >> 5) & 65535,true,event))
+    }
+    let base = ((word >> 5) & 31) - 8
+    if base < 0 || base >= locs.len() { return Err("unbound ARM address") }
+    let size = word >> 30
+    let widths: []BitWidth = [BitWidth.B8,BitWidth.B16,BitWidth.B32,BitWidth.B64]
+    let reg = (if size == 3 { "x" } else { "w" }) + fmt_i64(rt)
+    let code = word & 0x3ffffc00
+    let loc = locs[base].name + ""
+    if code == 0x39000000 || code == 0x089ffc00 {
+        let op = if code == 0x39000000 { TargetOpKind.ArmStr } else { TargetOpKind.ArmStlr }
+        return Ok(make_target_inst(op,loc,widths[size],"",reg,0,false,event))
+    }
+    if code == 0x39400000 || code == 0x08dffc00 {
+        let op = if code == 0x39400000 { TargetOpKind.ArmLdr } else { TargetOpKind.ArmLdar }
+        return Ok(make_target_inst(op,loc,widths[size],reg,"",0,false,event))
+    }
+    return Err("unsupported recorded ARM opcode")
+}
+
+fn decode_x86(b: []u8, locs: []LocationDecl, event: i64) -> Result[TargetInst,String] {
+    if b.len() == 3 && b[0] == 0x0f && b[1] == 0xae {
+        if b[2] == 0xf0 { return Ok(recorded_fence(TargetOpKind.X86Mfence,event)) }
+        if b[2] == 0xe8 { return Ok(recorded_fence(TargetOpKind.X86Lfence,event)) }
+        if b[2] == 0xf8 { return Ok(recorded_fence(TargetOpKind.X86Sfence,event)) }
+    }
+    let locked = b.len() == 5 && b[0] == 0xf0 && b[2] == 0x0f
+    if !locked && b.len() != 3 { return Err("invalid x86 interval") }
+    let rex = b[if locked { 1 } else { 0 }]
+    if rex != 0x41 && rex != 0x49 { return Err("unsupported REX prefix") }
+    let code = b[b.len()-2]
+    let modrm = builtin.to[i64](b[b.len()-1])
+    let base = modrm & 7
+    if modrm >= 64 || base == 4 || base == 5 || base >= locs.len() { return Err("unbound x86 address") }
+    let regs32: []String = ["eax","ecx","edx","ebx","esp","ebp","esi","edi"]
+    let regs64: []String = ["rax","rcx","rdx","rbx","rsp","rbp","rsi","rdi"]
+    let reg = if rex == 0x49 { regs64[modrm >> 3] + "" } else { regs32[modrm >> 3] + "" }
+    let w = if rex == 0x49 { BitWidth.B64 } else { BitWidth.B32 }
+    let loc = locs[base].name + ""
+    if locked {
+        if code == 0xc1 { return Ok(make_target_inst(TargetOpKind.X86LockXadd,loc,w,reg,reg,0,false,event)) }
+        if code == 0xb1 { return Ok(make_target_inst(TargetOpKind.X86LockCmpxchg,loc,w,x86_acc_reg_for_width(w),reg,0,false,event)) }
+    } else {
+        if code == 0x87 { return Ok(make_target_inst(TargetOpKind.X86Xchg,loc,w,reg,reg,0,false,event)) }
+        if code == 0x89 { return Ok(make_target_inst(TargetOpKind.X86MovStore,loc,w,"",reg,0,false,event)) }
+        if code == 0x8b { return Ok(make_target_inst(TargetOpKind.X86MovLoad,loc,w,reg,"",0,false,event)) }
+    }
+    return Err("unsupported recorded x86 opcode")
+}
+
 // Only compiler recorder data can supply the decoded sequence and byte ranges.
 // The independent, pinned binding must be retained by the build that produced it.
 pub fn record_atomic_binding(source: LitmusProgram, t: TargetProgram,
@@ -2230,6 +2313,7 @@ pub fn record_atomic_binding(source: LitmusProgram, t: TargetProgram,
 fn from_record(a: AtomicArtifact, source: LitmusProgram, t: TargetProgram,
                bounds: EvalBounds) -> Result[AtomicArtifactBinding,String] {
     let provenance = provenance_digest(a)?
+    if recorded_addresses(t)? != a.address_digest { return Err("unverified address layout") }
     if !starts_with(a.target_triple,target_arch_name(t.arch) + "-") || t.threads.len() != source.threads.len() ||
         t.threads.len() == 0 || t.threads.len() > 64 { return Err("target architecture or topology mismatch") }
     let mut index = 0
@@ -2246,7 +2330,13 @@ fn from_record(a: AtomicArtifact, source: LitmusProgram, t: TargetProgram,
             if index >= a.spans.len() { return Err("missing instruction span") }
             let span = a.spans[index]
             let inst = thread[0].instructions[j]
-            let decoded = instruction_digest(inst)
+            let bytes = a.linked_text.as_slice()[span.start..span.end]
+            let machine = match t.arch {
+                TargetArch.AArch64 => { decode_arm(bytes,t.locations.as_slice(),span.source_event_id)? }
+                TargetArch.X86_64 => { decode_x86(bytes,t.locations.as_slice(),span.source_event_id)? }
+            }
+            let decoded = instruction_digest(machine)
+            if decoded != instruction_digest(inst) { return Err("instruction disagrees with machine bytes") }
             if span.thread_id != thread[0].thread_id || span.ordinal != j || span.symbol != thread[0].name ||
                 span.source_event_id != inst.provenance_event_id || span.decoded_digest != decoded {
                 return Err("stale instruction provenance")
