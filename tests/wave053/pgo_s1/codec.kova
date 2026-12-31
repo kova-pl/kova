@@ -1,0 +1,38 @@
+import stage1.pgo.kpgo_codec_v2.{Profile, Target, kpgo_encode_v2, kpgo_decode_v2, checksum, put}
+import stage1.pir.cbpir_pgo_hash.{Frame, pgo_digest}
+import std.internal.rt.{byte_slice_raw}
+
+fn reject(s: String) {
+    let p = kpgo_decode_v2(s, None) catch { return }
+    p.destroy()
+    assert(false)
+}
+
+fn verify() -> Result[void, String] {
+    let t = Target { triple: "arm64", abi: "v1", compatibility: pgo_digest("abi"), pointer_bytes: 8 }
+    let p = Profile.create(t, pgo_digest("build"))
+    defer p.destroy()
+    let wire = kpgo_encode_v2(p)?
+    assert(wire.len() == 167)
+    let q = kpgo_decode_v2(wire, Some(t))?
+    defer q.destroy()
+    let back = kpgo_encode_v2(q)?
+    assert(wire == back)
+    for i in 0..wire.len() { reject(byte_slice_raw(wire, 0, i)) }
+    reject("X" + byte_slice_raw(wire, 1, wire.len()))
+    reject(byte_slice_raw(wire, 0, 166) + "X")
+    for offset in 0..48 {
+        let f = Frame.start(byte_slice_raw(wire, 0, offset))
+        defer f.drop()
+        put(f, 255, 1)
+        f.raw(byte_slice_raw(wire, offset + 1, 167))
+        let bad = f.snapshot()
+        reject(byte_slice_raw(bad, 0, 80) + checksum(bad) + byte_slice_raw(bad, 112, 167))
+    }
+    return Ok(void)
+}
+
+pub fn main() -> i32 {
+    verify() catch err { println(err); return 1 }
+    return 0
+}
