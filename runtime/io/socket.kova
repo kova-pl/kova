@@ -206,6 +206,7 @@ pub fn tcp_recv_string(fd: i64, max_bytes: i64) -> usize {
     if receive(fd, probe, 1, true, false) <= 0 { return empty_string() }
     unsafe {
         let bound = if max_bytes > TCP_READ_LIMIT { TCP_READ_LIMIT } else { max_bytes }
+        kova_sched_consume_op()
         let readable = kova_pal_socket_readable(fd)
         let capacity = if readable > bound as usize { bound as usize } else { readable }
         let out = keel_rt_alloc_cstr(capacity)
@@ -338,13 +339,17 @@ pub fn tcp_step_recv_str_read(fd: i64, max_bytes: i64, out_str: usize) -> i32 {
     if fd < 0 || max_bytes <= 0 { return 0 }
     let mut first: u8 = 0
     let probe = unsafe { builtin.addr(builtin.stack_addr(first)) }
+    unsafe { kova_sched_consume_op() }
     let peeked = unsafe { kova_pal_socket_recv(fd, probe, 1, true, false) }
     if peeked == -2 || peeked == -3 { return -3 }
     if peeked <= 0 { return 0 }
     unsafe {
-        let bound = if max_bytes > TCP_READ_LIMIT { TCP_READ_LIMIT } else { max_bytes }
+        let bound = if max_bytes > 65536 { 65536 } else { max_bytes }
+        kova_sched_consume_op()
         let readable = kova_pal_socket_readable(fd)
         let capacity = if readable > bound as usize { bound as usize } else { readable }
+        // Charge the receive before allocating so a budget yield owns no string.
+        kova_sched_consume_op()
         let out = keel_rt_alloc_cstr(capacity)
         if out == 0 { return 0 }
         let count = kova_pal_socket_recv(fd, out, capacity as i32, false, false)
