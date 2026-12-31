@@ -137,6 +137,14 @@ class ManagerTests(unittest.TestCase):
         for edge in ("break", "continue", "cancel"):
             self.assertTrue(any(r["goal"] == f"manager_ensures_{edge}" for r in results), edge)
 
+    def assert_exit_failure(self, function, edge):
+        results = verify(HERE / "invalid_provider.kova", "--fn", function, expected=10)
+        self.assertTrue(any(r["goal"] == f"manager_ensures_{edge}" and r["status"] == "failed"
+                            and r["counterexample"] for r in results), results)
+
+    def test_boolean_exit_clause(self):
+        self.assert_exit_failure("normal_only", "cancel")
+
     def test_loop_counterexamples(self):
         results = verify(HERE / "invalid_provider.kova", "--fn", "unprotected_loop", expected=10)
         failures = {r["goal"] for r in results if r["status"] == "failed" and r["counterexample"]}
