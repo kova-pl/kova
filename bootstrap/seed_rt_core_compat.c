@@ -312,3 +312,59 @@ int64_t keel_vthread_spawn_prepare_notified(int64_t manager, int64_t size,
     (void)ctx;
     return -1;
 }
+
+/* Streaming filesystem stubs for KOVA_BOOTSTRAP_WITHOUT_RT_CORE=1 links before
+ * libkova_rt_core exists. Real implementations live in runtime/fs/c_abi_exports.kova. */
+SEED_WEAK int64_t keel_fs_stream_open(int64_t fs, const char* path,
+    int64_t path_len, int64_t mode);
+int64_t keel_fs_stream_open(int64_t fs, const char* path,
+    int64_t path_len, int64_t mode) {
+    (void)fs;
+    (void)path;
+    (void)path_len;
+    (void)mode;
+    return -1;
+}
+
+SEED_WEAK void keel_fs_stream_drop(int64_t file);
+void keel_fs_stream_drop(int64_t file) {
+    (void)file;
+}
+
+SEED_WEAK int64_t keel_fs_stream_metadata(int64_t file);
+int64_t keel_fs_stream_metadata(int64_t file) {
+    (void)file;
+    return -1;
+}
+
+SEED_WEAK int64_t keel_fs_stream_readdir(int64_t file, int64_t limit);
+int64_t keel_fs_stream_readdir(int64_t file, int64_t limit) {
+    (void)file;
+    (void)limit;
+    return -1;
+}
+
+SEED_WEAK int64_t keel_fs_stream_dir_count(int64_t snapshot);
+int64_t keel_fs_stream_dir_count(int64_t snapshot) {
+    (void)snapshot;
+    return 0;
+}
+
+SEED_WEAK const char* keel_fs_stream_dir_name(int64_t snapshot, int64_t index);
+const char* keel_fs_stream_dir_name(int64_t snapshot, int64_t index) {
+    (void)snapshot;
+    (void)index;
+    return "";
+}
+
+SEED_WEAK int64_t keel_fs_stream_dir_kind(int64_t snapshot, int64_t index);
+int64_t keel_fs_stream_dir_kind(int64_t snapshot, int64_t index) {
+    (void)snapshot;
+    (void)index;
+    return 0;
+}
+
+SEED_WEAK void keel_fs_stream_dir_destroy(int64_t snapshot);
+void keel_fs_stream_dir_destroy(int64_t snapshot) {
+    (void)snapshot;
+}
