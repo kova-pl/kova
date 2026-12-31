@@ -261,14 +261,14 @@ fn t() {
         git("init", "-q")
         git("config", "user.name", "Test")
         git("config", "user.email", "test@example.com")
-        f = repo / "mod.kova"
+        f = repo / "contracts.kova"
         f.write_text(
             '@requires("x >= 0")\n@ensures("result >= 0")\nfn legacy_fn(x: i64) -> i64 { return x }\n'
             '@ensures(r => r >= 0 && r <= 10)\nfn typed_fn(x: i64) -> i64 { return if x < 0 { 0 } else if x > 10 { 10 } else { x } }\n'
             '@requires("" != s)\n@ensures("ok" == result)\nfn str_typed(s: String) -> String { return "ok" }\n',
             encoding="utf-8",
         )
-        git("add", "mod.kova")
+        git("add", "contracts.kova")
         git("-c", "commit.gpgsign=false", "commit", "-qm", "base")
         git("update-ref", "refs/heads/origin/main", "HEAD")
 
