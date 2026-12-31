@@ -988,10 +988,118 @@ fn hir_impl_trait_group_key(trait_id: DefId, trait_name: String) -> String {
     return "name:" + hir_last_dot_segment(trait_name)
 }
 
-fn hir_impl_heads_overlap(hir: TypedHir, prev: SeenImplHead, all_seen_args: DomainVec[u32],
-                          new_target: TypeId, new_args: DomainVec[u32]) -> bool {
+// Intrusive head-keyed coherence index eliminating O(I^2) impl overlap scans
+// and per-candidate substitution map allocations during Pass 2c.
+struct HirImplCoherenceIndex {
+    trait_all: DomainMap[String, i64],
+    trait_wildcards: DomainMap[String, i64],
+    trait_by_head: DomainMap[String, i64],
+    next_in_trait: DomainVec[i64],
+    next_same_head: DomainVec[i64],
+    subst: DomainMap[i64, UnifyTerm],
+}
+
+fn hir_impl_coherence_index_new() -> HirImplCoherenceIndex {
+    return HirImplCoherenceIndex {
+        trait_all: DomainMap[String, i64].with_capacity(32),
+        trait_wildcards: DomainMap[String, i64].with_capacity(16),
+        trait_by_head: DomainMap[String, i64].with_capacity(64),
+        next_in_trait: DomainVec[i64].with_capacity(32),
+        next_same_head: DomainVec[i64].with_capacity(32),
+        subst: DomainMap[i64, UnifyTerm].with_capacity(8),
+    }
+}
+
+fn hir_impl_coarse_head_key(hir: TypedHir, tid: TypeId) -> String {
+    if tid == HIR_NONE { return "" }
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_PARAM { return "" }
+    if r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM {
+        return "d:" + hir_fmt_i64(hir_i64(r.def_id)) + ":" + hir_fmt_i64(hir_i64(r.extra_len))
+    }
+    if r.kind == HIR_TY_ARRAY {
+        return "a:" + hir_fmt_i64(hir_i64(r.second))
+    }
+    if r.kind == HIR_TY_TUPLE {
+        return "t:" + hir_fmt_i64(hir_i64(r.extra_len))
+    }
+    if r.kind == HIR_TY_FNPTR || r.kind == HIR_TY_CLOSURE {
+        return "f:" + hir_fmt_i64(builtin.lossy_to[i64](r.kind)) + ":" + hir_fmt_i64(builtin.lossy_to[i64](r.tag_bits)) + ":" + hir_fmt_i64(hir_i64(r.extra_len))
+    }
+    if r.kind == HIR_TY_REF {
+        return "r:" + hir_fmt_i64(builtin.lossy_to[i64](r.tag_bits))
+    }
+    if r.kind <= HIR_TY_UNKNOWN {
+        return "p:" + hir_fmt_i64(hir_i64(tid))
+    }
+    return "k:" + hir_fmt_i64(builtin.lossy_to[i64](r.kind))
+}
+
+fn hir_impl_coherence_record(idx: HirImplCoherenceIndex, hir: TypedHir, si: i64,
+                             tgroup: String, target_tid: TypeId) -> void {
+    let prev_all = idx.trait_all.get(tgroup) ?? -1
+    idx.next_in_trait.push(prev_all)
+    let _ = idx.trait_all.insert(tgroup, si)
+    let hkey = hir_impl_coarse_head_key(hir, target_tid)
+    if str_eq(hkey, "") {
+        let prev_w = idx.trait_wildcards.get(tgroup) ?? -1
+        idx.next_same_head.push(prev_w)
+        let _ = idx.trait_wildcards.insert(tgroup, si)
+    } else {
+        let bkey = tgroup + "\x1f" + hkey
+        let prev_h = idx.trait_by_head.get(bkey) ?? -1
+        idx.next_same_head.push(prev_h)
+        let _ = idx.trait_by_head.insert(bkey, si)
+    }
+}
+
+fn hir_impl_coherence_find_overlap(idx: HirImplCoherenceIndex, hir: TypedHir,
+                                   seen_impl_heads: DomainVec[SeenImplHead],
+                                   seen_impl_args: DomainVec[u32],
+                                   tgroup: String, target_tid: TypeId,
+                                   trait_args: DomainVec[u32]) -> i64 {
+    let hkey = hir_impl_coarse_head_key(hir, target_tid)
+    let mut best_si: i64 = -1
+    if str_eq(hkey, "") {
+        let mut si = idx.trait_all.get(tgroup) ?? -1
+        while si >= 0 {
+            let prev = seen_impl_heads.index_get(si)
+            if hir_impl_heads_overlap_with_subst(hir, prev, seen_impl_args, target_tid, trait_args, idx.subst) {
+                best_si = si
+            }
+            si = idx.next_in_trait.index_get(si)
+        }
+        return best_si
+    }
+    let bkey = tgroup + "\x1f" + hkey
+    let mut si = idx.trait_by_head.get(bkey) ?? -1
+    while si >= 0 {
+        let prev = seen_impl_heads.index_get(si)
+        if hir_impl_heads_overlap_with_subst(hir, prev, seen_impl_args, target_tid, trait_args, idx.subst) {
+            best_si = si
+        }
+        si = idx.next_same_head.index_get(si)
+    }
+    let mut wi = idx.trait_wildcards.get(tgroup) ?? -1
+    while wi >= 0 {
+        if best_si >= 0 && wi > best_si {
+            wi = idx.next_same_head.index_get(wi)
+            continue
+        }
+        let prev = seen_impl_heads.index_get(wi)
+        if hir_impl_heads_overlap_with_subst(hir, prev, seen_impl_args, target_tid, trait_args, idx.subst) {
+            best_si = wi
+        }
+        wi = idx.next_same_head.index_get(wi)
+    }
+    return best_si
+}
+
+fn hir_impl_heads_overlap_with_subst(hir: TypedHir, prev: SeenImplHead, all_seen_args: DomainVec[u32],
+                                     new_target: TypeId, new_args: DomainVec[u32],
+                                     subst: DomainMap[i64, UnifyTerm]) -> bool {
     if prev.arg_len != new_args.len() { return false }
-    let subst = DomainMap[i64, UnifyTerm].with_capacity(8)
+    subst.clear()
     if !hir_unify_terms(hir, UnifyTerm { tid: prev.target_tid, side: 0 }, UnifyTerm { tid: new_target, side: 1 }, subst) {
         return false
     }
@@ -1005,6 +1113,12 @@ fn hir_impl_heads_overlap(hir: TypedHir, prev: SeenImplHead, all_seen_args: Doma
         ai += 1
     }
     return true
+}
+
+fn hir_impl_heads_overlap(hir: TypedHir, prev: SeenImplHead, all_seen_args: DomainVec[u32],
+                          new_target: TypeId, new_args: DomainVec[u32]) -> bool {
+    let subst = DomainMap[i64, UnifyTerm].with_capacity(8)
+    return hir_impl_heads_overlap_with_subst(hir, prev, all_seen_args, new_target, new_args, subst)
 }
 
 pub fn hir_derive_impl_conflicts(hir: TypedHir, ctx: HirResolveContext, trait_name: String,
@@ -1785,6 +1899,7 @@ fn hir_hydrate_imported_impls(hir: TypedHir, ctx: HirResolveContext, imports: Pk
                     f.impl_id = impl_id
                     let mut fs = hir.funcs
                     fs.index_set(matched_fi, f)
+                    hir.invalidate_method_index()
                     method_ids.push(f.def_id)
                 }
                 mi += 1
@@ -1825,6 +1940,7 @@ fn hir_hydrate_imported_impls(hir: TypedHir, ctx: HirResolveContext, imports: Pk
                 f.impl_id = impl_id
                 let mut fs = hir.funcs
                 fs.index_set(matched_fi, f)
+                hir.invalidate_method_index()
                 method_ids.push(f.def_id)
             }
         }
@@ -2195,6 +2311,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
     let trait_method_has_meta = DomainMap[i64, bool].with_capacity(32)
     let seen_impl_heads = DomainVec[SeenImplHead].with_capacity(32)
     let seen_impl_args = DomainVec[u32].with_capacity(32)
+    let impl_coherence_idx = hir_impl_coherence_index_new()
     let pending_trait_impl_checks = DomainVec[PendingTraitImplCheck].with_capacity(16)
     let all_pending_trait_args = DomainVec[u32].with_capacity(16)
     let all_impl_assoc_names = DomainVec[String].with_capacity(16)
@@ -3219,13 +3336,16 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                     s_arg_len = 1
                 }
                 if !any_s_arg_err {
+                    let tgroup_seed = hir_impl_trait_group_key(stid, stname)
+                    let seed_pos = seen_impl_heads.len()
                     seen_impl_heads.push(SeenImplHead {
                         impl_id: sim.def_id,
-                        trait_key: hir_impl_trait_group_key(stid, stname),
+                        trait_key: tgroup_seed,
                         target_tid: shead,
                         arg_start: s_arg_start,
                         arg_len: s_arg_len
                     })
+                    hir_impl_coherence_record(impl_coherence_idx, hir, seed_pos, tgroup_seed, shead)
                 }
             }
         }
@@ -3344,22 +3464,14 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 }
                 if !is_orphan && !str_eq(trait_name, "") && !hir.pool.is_error_or_unknown(target_tid) && !any_trait_arg_err {
                     let tgroup = hir_impl_trait_group_key(impl_trait_id, trait_name)
-                    let mut overlaps = false
-                    let mut si: i64 = 0
-                    while si < seen_impl_heads.len() {
-                        let prev = seen_impl_heads.index_get(si)
-                        if str_eq(prev.trait_key, tgroup) &&
-                           hir_impl_heads_overlap(hir, prev, seen_impl_args, target_tid, trait_args) {
-                            overlaps = true
-                            break
-                        }
-                        si += 1
-                    }
-                    if overlaps {
+                    let overlap_si = hir_impl_coherence_find_overlap(
+                        impl_coherence_idx, hir, seen_impl_heads, seen_impl_args, tgroup, target_tid, trait_args
+                    )
+                    if overlap_si >= 0 {
                         hir.diags.error("E0721", decl.span,
                             "duplicate implementation of trait `" + trait_name + "` for type `" +
                             hir.pool.canonical_type_key(target_tid) + "` (candidates at " +
-                            hir_impl_location(hir, seen_impl_heads.index_get(si).impl_id) + " and " +
+                            hir_impl_location(hir, seen_impl_heads.index_get(overlap_si).impl_id) + " and " +
                             hir_decl_location(hir.module.pkg_name, decl.span) + ")")
                     } else {
                         let a_start = seen_impl_args.len()
@@ -3368,6 +3480,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                             seen_impl_args.push(trait_args.index_get(ai))
                             ai += 1
                         }
+                        let new_si = seen_impl_heads.len()
                         seen_impl_heads.push(SeenImplHead {
                             impl_id: impl_id,
                             trait_key: tgroup,
@@ -3375,6 +3488,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                             arg_start: a_start,
                             arg_len: trait_args.len()
                         })
+                        hir_impl_coherence_record(impl_coherence_idx, hir, new_si, tgroup, target_tid)
                     }
                 }
                 let assoc_start = all_impl_assoc_names.len()

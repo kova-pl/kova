@@ -161,7 +161,7 @@ def find_gep_names(fn_ir: str) -> list[str]:
 # native bridge as the compiler to inspect the unoptimized PIR rewrites.
 IR_DRIVER = """
 import stage1.kova_hir_pool.{HirTargetLayout, PkgExports}
-import stage1.kova_hir_borrow.{lower_source_to_hir}
+import stage1.kova_hir_lower.{lower_source_to_hir}
 import stage1.pir.hir_to_cbpir.{hir_emit_cbpir}
 import stage1.llvm_ir_lower.{LilLowerOptions, LilTarget, lil_lower_pir_blob_to_ll}
 

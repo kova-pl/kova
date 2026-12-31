@@ -14,6 +14,7 @@ DRIVER_MAIN = REPO_ROOT / "compiler" / "driver_main.kova"
 LLVM_IR_LOWER = REPO_ROOT / "compiler" / "llvm_ir_lower.kova"
 LLVM_LOWER_LINK = REPO_ROOT / "compiler" / "llvm_lower_link.kova"
 QBUILD = REPO_ROOT / "compiler" / "kova_query_build.kova"
+QBUILD_CAS = REPO_ROOT / "compiler" / "kova_query_build_cas.kova"
 CMAKE_RT = REPO_ROOT / "cmake" / "KovaRuntimeTargets.cmake"
 CMAKE_DAEMON = REPO_ROOT / "cmake" / "KovaDaemonTargets.cmake"
 RT_STORAGE = REPO_ROOT / "runtime" / "native" / "rt_mem_storage.c"
@@ -46,6 +47,7 @@ class AllocatorMimallocContractTests(unittest.TestCase):
         cls.llvm_ir_lower = LLVM_IR_LOWER.read_text(encoding="utf-8")
         cls.llvm_lower_link = LLVM_LOWER_LINK.read_text(encoding="utf-8")
         cls.qbuild = QBUILD.read_text(encoding="utf-8")
+        cls.qbuild_cas = QBUILD_CAS.read_text(encoding="utf-8")
         cls.cmake_rt = CMAKE_RT.read_text(encoding="utf-8")
         cls.cmake_daemon = CMAKE_DAEMON.read_text(encoding="utf-8")
         cls.rt_storage = RT_STORAGE.read_text(encoding="utf-8")
@@ -188,7 +190,7 @@ class AllocatorMimallocContractTests(unittest.TestCase):
         self.assertIn("libraries: opts.libraries,", ext)
 
     def test_cache_keys_and_query_fingerprints_untouched(self) -> None:
-        shard_key = _fn_body(self.qbuild, "fn qbuild_shard_cache_key_ext(")
+        shard_key = _fn_body(self.qbuild_cas, "fn qbuild_shard_cache_key_ext(")
         self.assertIn(r'"\nalloc=" + cfg.allocator_mode', shard_key)
         rt_id = _fn_body(self.qbuild, "fn qbuild_resolve_runtime_identity(")
         self.assertIn('qbuild_archive_identity("alloc", libs.alloc)', rt_id)

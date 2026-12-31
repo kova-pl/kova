@@ -31,18 +31,25 @@ class VersionSyncTests(unittest.TestCase):
         version = cmake_versions[0]
         self.assertRegex(version, SEMVER)
 
-        stage1 = self.one_match(
-            re.compile(r'fn\s+stage1_version\(\)\s*->\s*String\s*\{\s*return\s+"([^"]+)"\s*\}'),
-            "compiler/kova_s1.kova",
+        shared = self.one_match(
+            re.compile(r'pub\s+fn\s+stage1_version_shared\(\)\s*->\s*String\s*\{\s*return\s+"([^"]+)"\s*\}'),
+            "compiler/runtime_abi.kova",
         )
-        lsp = self.one_match(
-            re.compile(
-                r'\\"serverInfo\\":\{\\"name\\":\\"kova\\",\\"version\\":\\"([^\\"]+)\\"'
-            ),
-            "compiler/driver_lsp.kova",
+        self.assertEqual(shared, version, "stage1_version_shared() disagrees with CMakeLists.txt")
+
+        s1_src = self.read("compiler/kova_s1.kova")
+        self.assertRegex(
+            s1_src,
+            re.compile(r'fn\s+stage1_version\(\)\s*->\s*String\s*\{\s*return\s+stage1_version_shared\(\)\s*\}'),
+            "compiler/kova_s1.kova must delegate stage1_version() to stage1_version_shared()",
         )
-        self.assertEqual(stage1, version, "stage1_version() disagrees with CMakeLists.txt")
-        self.assertEqual(lsp, version, "LSP serverInfo.version disagrees with CMakeLists.txt")
+
+        lsp_src = self.read("compiler/driver_lsp.kova")
+        self.assertIn(
+            '\\"serverInfo\\":{\\"name\\":\\"kova\\",\\"version\\":\\"" + stage1_version_shared() + "\\"',
+            lsp_src,
+            "compiler/driver_lsp.kova must delegate serverInfo.version to stage1_version_shared()",
+        )
 
         version_file = ROOT / "VERSION"
         if version_file.exists():

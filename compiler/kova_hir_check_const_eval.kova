@@ -1,0 +1,1311 @@
+//! Compile-time constant evaluation (`ct_*`) and const-fn global folding for `kova_hir`.
+//! Extracted from `kova_hir_check.kova` to separate CTFE from statement/effect checking.
+package kova_stage1
+
+import runtime_abi
+import kinds
+import kova_syntax_arena
+import kova_hir_pool
+import kova_hir_model
+import kova_hir_resolve_exports
+import kova_hir_resolve
+import kova_hir_check_call.{ct_getter}
+import std.text.{parse_f32, parse_f64}
+import stage1.abi_flags.{
+    CBPIR_TYF_PACKED, CBPIR_TYF_STRUCT_C, CBPIR_TYF_TRANSPARENT, CBPIR_TYF_EXPLICIT_TAG,
+}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
+
+// Synthetic constant accessors are reads of a global, including forward
+// references whose initializer has not been checked yet.
+pub fn ct_conversion(hir: TypedHir, e: HirExpr) -> bool {
+    if (e.flags & HIR_EFLAG_BUILTIN) == 0 || e.data2 != 1 { return false }
+    let name = hir.pool.sym_text(e.data3)
+    return name == "builtin.lossy_to" || name == "builtin.to" || name == "builtin.truncate" ||
+           name == "builtin.try_to" || name == "builtin.narrow" || name == "builtin.bitcast"
+}
+
+pub fn ct_opt_query(hir: TypedHir, e: HirExpr) -> bool {
+    if (e.flags & HIR_EFLAG_BUILTIN) == 0 || e.data2 != 1 { return false }
+    let name = hir.pool.sym_text(e.data3)
+    return name == "$prim.opt_is_some" || name == "$prim.opt_is_none"
+}
+
+// Allow the same explicit validation at compile time and at runtime. A
+// literal message keeps this independent of CTFE support for String values.
+fn ct_assertion(hir: TypedHir, e: HirExpr) -> bool {
+    if (e.flags & HIR_EFLAG_BUILTIN) == 0 || e.data2 == 0 || e.data2 > 2 { return false }
+    let name = hir.pool.sym_text(e.data3)
+    let plain = name == "assert" || name == "builtin.assert"
+    let with_message = name == "assert_msg" || name == "builtin.assert_msg"
+    if !plain && !with_message { return false }
+    let cond = hir.exprs.index_get(hir_i64(hir.extra_u32.index_get(hir_i64(e.data1))))
+    if cond.type_id != HIR_TID_BOOL { return false }
+    if e.data2 == 1 { return plain }
+    let message = hir.exprs.index_get(hir_i64(hir.extra_u32.index_get(hir_i64(e.data1) + 1)))
+    return message.kind == HIR_EXPR_STR
+}
+
+// Inspect the entire allocation range, including untaken branches and
+// expressions following a return. Evaluation alone cannot establish purity.
+pub fn ct_check_purity(mut hir: TypedHir, ctx: HirResolveContext, start: i64) {
+    for i in start..hir.exprs.len() {
+        let e = hir.exprs.index_get(i)
+        let k = e.kind
+        if k == HIR_EXPR_CALL || k == HIR_EXPR_METHOD_CALL {
+            if ct_conversion(hir, e) || ct_opt_query(hir, e) || ct_assertion(hir, e) { continue }
+            if e.data0 != HIR_NONE && (e.flags & HIR_EFLAG_TRAIT_METHOD) == 0 && hir_i64(e.data0) < hir.funcs.len() {
+                let callee = hir.funcs.index_get(hir_i64(e.data0))
+                if !callee.is_extern && (callee.is_const_fn || ct_getter(hir, ctx, callee) != HIR_NONE) { continue }
+            }
+            hir.diags.error("E0202", e.span, "const fn cannot call a non-const function")
+        } else if k == HIR_EXPR_GLOBAL && e.data0 != HIR_NONE {
+            if !hir.globals.index_get(hir_i64(e.data0)).is_const {
+                hir.diags.error("E0202", e.span, "const fn cannot access a non-const global")
+            }
+        } else if k == HIR_EXPR_UNSAFE || k == HIR_EXPR_NEW || k == HIR_EXPR_SUSPEND ||
+                  k == HIR_EXPR_SELECT || k == HIR_EXPR_INDIRECT_CALL ||
+                  (k == HIR_EXPR_UNARY && hir_i64(e.data0) == TOK_STAR) {
+            hir.diags.error("E0202", e.span, "impure operation in const fn")
+        }
+    }
+}
+
+// Values are integer bits or offsets into cells for an aggregate. The first
+// cells hold the shared fuel counter, pending control transfer and return value.
+// A frame maps the body's contiguous LocalId range into the same arena.
+struct CtFrame {
+    hir: TypedHir,
+    cells: DomainVec[i64],
+    getters: DomainVec[u32],
+    getter_bodies: DomainVec[u32],
+    providers: DomainVec[TypedHir],
+    upstream: bool,
+    base: i64,
+    depth: i64,
+    ptr_size: i64,
+}
+
+fn ct_charge(c: CtFrame, n: i64) -> Result[void, String] {
+    let left = c.cells.index_get(0) - n
+    if left < 0 { return Err("const evaluation exceeded 1,000,000 steps (compile-time evaluation budget exhausted)") }
+    let mut cells = c.cells
+    cells.index_set(0, left)
+    return Ok(void)
+}
+
+fn ct_is_float(t: TypeId) -> bool {
+    return t == HIR_TID_F32 || t == HIR_TID_F64
+}
+
+fn ct_is_opt(c: CtFrame, t: TypeId) -> bool {
+    return c.hir.pool.type_row(t).kind == HIR_TY_OPT
+}
+
+fn ct_width(c: CtFrame, t: TypeId) -> i64 {
+    if t == HIR_TID_BOOL || t == HIR_TID_U8 || t == HIR_TID_I8 { return 1 }
+    if t == HIR_TID_U16 || t == HIR_TID_I16 { return 2 }
+    if t == HIR_TID_U32 || t == HIR_TID_I32 || t == HIR_TID_CHAR || t == HIR_TID_F32 { return 4 }
+    if t == HIR_TID_U64 || t == HIR_TID_I64 || t == HIR_TID_F64 { return 8 }
+    if t == HIR_TID_USIZE || t == HIR_TID_ISIZE { return c.ptr_size }
+    return 0
+}
+
+fn ct_unsigned(t: TypeId) -> bool {
+    return (t >= HIR_TID_U8 && t <= HIR_TID_U128) || t == HIR_TID_USIZE || t == HIR_TID_CHAR
+}
+
+fn ct_cast(c: CtFrame, t: TypeId, v: i64) -> i64 {
+    if t == HIR_TID_F64 { return v }
+    if t == HIR_TID_F32 { return v & 0xffffffff }
+    if t == HIR_TID_BOOL { return if v == 0 { 0 } else { 1 } }
+    let width = ct_width(c, t)
+    if width == 0 || width == 8 { return v }
+    let sign: i64 = 1 << (width * 8 - 1)
+    let low = v & (sign * 2 - 1)
+    if !ct_unsigned(t) && low >= sign { return low - sign * 2 }
+    return low
+}
+
+fn ct_strip_float_lit(raw: String) -> String {
+    let n = str_len(raw)
+    let mut end = n
+    if end >= 3 {
+        let c0 = str_at(raw, end - 3)
+        let c1 = str_at(raw, end - 2)
+        let c2 = str_at(raw, end - 1)
+        if c0 == 102 && ((c1 == 51 && c2 == 50) || (c1 == 54 && c2 == 52)) { end -= 3 }
+    }
+    let mut has_us = false
+    for i in 0..end { if str_at(raw, i) == 95 { has_us = true; break } }
+    if !has_us { return if end == n { raw } else { str_slice(raw, 0, end) } }
+    let mut out = ""
+    let mut seg: i64 = 0
+    for j in 0..end {
+        if str_at(raw, j) == 95 {
+            if j > seg { out = out + str_slice(raw, seg, j) }
+            seg = j + 1
+        }
+    }
+    if end > seg { out = out + str_slice(raw, seg, end) }
+    return out
+}
+
+fn ct_parse_float_bits(t: TypeId, raw: String) -> i64 {
+    let clean = ct_strip_float_lit(raw)
+    if str_len(clean) == 0 { return 0 }
+    if t == HIR_TID_F32 {
+        if let Ok(val) = parse_f32(clean) {
+            return builtin.to[i64](builtin.bitcast[u32](val))
+        }
+        return if str_at(clean, 0) == 45 { 0xff800000 } else { 0x7f800000 }
+    }
+    if let Some(val) = parse_f64(clean) {
+        return builtin.bitcast[i64](val)
+    }
+    let inf_bits: u64 = if str_at(clean, 0) == 45 { 0xfff0000000000000 } else { 0x7ff0000000000000 }
+    return builtin.bitcast[i64](inf_bits)
+}
+
+fn ct_f64_from_cell(t: TypeId, v: i64) -> f64 {
+    if t == HIR_TID_F32 {
+        return builtin.to[f64](builtin.bitcast[f32](builtin.truncate[u32](v)))
+    }
+    return builtin.bitcast[f64](v)
+}
+
+fn ct_cell_from_f64(t: TypeId, f: f64) -> i64 {
+    if t == HIR_TID_F32 {
+        return builtin.to[i64](builtin.bitcast[u32](builtin.lossy_to[f32](f)))
+    }
+    return builtin.bitcast[i64](f)
+}
+
+fn ct_float_binary(t: TypeId, op: i64, a: i64, b: i64) -> Result[i64, String] {
+    if t == HIR_TID_F32 {
+        let fa = builtin.bitcast[f32](builtin.truncate[u32](a))
+        let fb = builtin.bitcast[f32](builtin.truncate[u32](b))
+        if op == TOK_EQEQ { return Ok(if fa == fb { 1 } else { 0 }) }
+        if op == TOK_NE { return Ok(if fa != fb { 1 } else { 0 }) }
+        if op == 60 { return Ok(if fa < fb { 1 } else { 0 }) }
+        if op == 62 { return Ok(if fa > fb { 1 } else { 0 }) }
+        if op == TOK_LE { return Ok(if fa <= fb { 1 } else { 0 }) }
+        if op == TOK_GE { return Ok(if fa >= fb { 1 } else { 0 }) }
+        let res = if op == TOK_PLUS || op == TOK_PLUS_EQ { fa + fb }
+            else if op == TOK_MINUS || op == TOK_MINUS_EQ { fa - fb }
+            else if op == TOK_STAR || op == TOK_MUL_EQ { fa * fb }
+            else if op == 47 || op == TOK_DIV_EQ { fa / fb }
+            else { return Err("unsupported float const operator") }
+        return Ok(builtin.to[i64](builtin.bitcast[u32](res)))
+    }
+    let fa = builtin.bitcast[f64](a)
+    let fb = builtin.bitcast[f64](b)
+    if op == TOK_EQEQ { return Ok(if fa == fb { 1 } else { 0 }) }
+    if op == TOK_NE { return Ok(if fa != fb { 1 } else { 0 }) }
+    if op == 60 { return Ok(if fa < fb { 1 } else { 0 }) }
+    if op == 62 { return Ok(if fa > fb { 1 } else { 0 }) }
+    if op == TOK_LE { return Ok(if fa <= fb { 1 } else { 0 }) }
+    if op == TOK_GE { return Ok(if fa >= fb { 1 } else { 0 }) }
+    let res = if op == TOK_PLUS || op == TOK_PLUS_EQ { fa + fb }
+        else if op == TOK_MINUS || op == TOK_MINUS_EQ { fa - fb }
+        else if op == TOK_STAR || op == TOK_MUL_EQ { fa * fb }
+        else if op == 47 || op == TOK_DIV_EQ { fa / fb }
+        else { return Err("unsupported float const operator") }
+    return Ok(builtin.bitcast[i64](res))
+}
+
+fn ct_float_int_bounds(width_bits: i64, unsigned: bool, truncate_mode: bool, is_f32: bool) -> (f64, f64, bool) {
+    // Returns (lo, hi_excl, lo_strict).
+    if unsigned {
+        let u64_hi_bits: u64 = 0x43f0000000000000
+        let u128_hi_bits: u64 = 0x47f0000000000000
+        let hi: f64 = if width_bits == 8 { 256.0 }
+            else if width_bits == 16 { 65536.0 }
+            else if width_bits == 32 { 4294967296.0 }
+            else if width_bits == 64 { builtin.bitcast[f64](u64_hi_bits) } // 2^64
+            else { builtin.bitcast[f64](u128_hi_bits) } // 2^128
+        if truncate_mode { return (-1.0, hi, true) }
+        return (0.0, hi, false)
+    }
+    let i64_hi_bits: u64 = 0x43e0000000000000
+    let i128_hi_bits: u64 = 0x47e0000000000000
+    let hi: f64 = if width_bits == 8 { 128.0 }
+        else if width_bits == 16 { 32768.0 }
+        else if width_bits == 32 { 2147483648.0 }
+        else if width_bits == 64 { builtin.bitcast[f64](i64_hi_bits) } // 2^63
+        else { builtin.bitcast[f64](i128_hi_bits) } // 2^127
+    if truncate_mode {
+        if width_bits == 8 { return (-129.0, hi, true) }
+        if width_bits == 16 { return (-32769.0, hi, true) }
+        if width_bits == 32 && !is_f32 { return (-2147483649.0, hi, true) }
+    }
+    return (-hi, hi, false)
+}
+
+fn ct_mark_const_error(c: CtFrame) {
+    let mut state = c.cells
+    state.index_set(3, 1)
+}
+
+fn ct_clear_const_error(c: CtFrame) {
+    let mut state = c.cells
+    state.index_set(3, 0)
+}
+
+fn ct_f64_is_exact_int(f: f64) -> bool {
+    if !(f == f) { return false }
+    if f >= 4503599627370496.0 || f <= -4503599627370496.0 {
+        let inf_bits: u64 = 0x7ff0000000000000
+        let inf = builtin.bitcast[f64](inf_bits)
+        return f < inf && f > -inf
+    }
+    return builtin.lossy_to[f64](builtin.lossy_to[i64](f)) == f
+}
+
+fn ct_alloc_opt(c: CtFrame, is_some: bool, payload: i64) -> Result[i64, String] {
+    let slot = ct_alloc(c, 2)?
+    let mut cells = c.cells
+    cells.index_set(slot, if is_some { 1 } else { 0 })
+    cells.index_set(slot + 1, if is_some { payload } else { 0 })
+    return Ok(slot)
+}
+
+fn ct_convert(c: CtFrame, bname: String, src_ty: TypeId, dst_ty: TypeId, arg: i64) -> Result[i64, String] {
+    let ptr_sz: u32 = if c.ptr_size == 4 { 4 } else { 8 }
+    let sk = c.hir.pool.type_row(src_ty).kind
+    let dk = c.hir.pool.type_row(dst_ty).kind
+    if bname == "builtin.bitcast" {
+        return Ok(if ct_is_float(dst_ty) {
+            if dst_ty == HIR_TID_F32 { arg & 0xffffffff } else { arg }
+        } else { ct_cast(c, dst_ty, arg) })
+    }
+    if bname == "builtin.to" {
+        if !hir_is_lossless_numeric_conv(sk, dk, ptr_sz) {
+            ct_mark_const_error(c)
+            return Err("conversion from `" + c.hir.pool.canonical_type_key(src_ty) + "` to `" +
+                c.hir.pool.canonical_type_key(dst_ty) + "` is not lossless; use `builtin.try_to` or `builtin.lossy_to`")
+        }
+        if src_ty == HIR_TID_I128 || src_ty == HIR_TID_U128 || dst_ty == HIR_TID_I128 || dst_ty == HIR_TID_U128 {
+            ct_clear_const_error(c)
+            return Err("128-bit const conversion uses runtime getter")
+        }
+        if ct_is_float(src_ty) && ct_is_float(dst_ty) {
+            return Ok(ct_cell_from_f64(dst_ty, ct_f64_from_cell(src_ty, arg)))
+        }
+        if !ct_is_float(src_ty) && ct_is_float(dst_ty) {
+            let f: f64 = if ct_unsigned(src_ty) { builtin.lossy_to[f64](builtin.bitcast[u64](arg)) }
+                else { builtin.lossy_to[f64](arg) }
+            return Ok(ct_cell_from_f64(dst_ty, f))
+        }
+        return Ok(ct_cast(c, dst_ty, arg))
+    }
+    if src_ty == HIR_TID_I128 || src_ty == HIR_TID_U128 || dst_ty == HIR_TID_I128 || dst_ty == HIR_TID_U128 {
+        if ct_is_float(src_ty) && (dst_ty == HIR_TID_I128 || dst_ty == HIR_TID_U128) {
+            let f = ct_f64_from_cell(src_ty, arg)
+            let duns = dst_ty == HIR_TID_U128
+            if bname == "builtin.lossy_to" || bname == "builtin.truncate" {
+                let (lo, hi, lo_strict) = ct_float_int_bounds(128, duns, true, src_ty == HIR_TID_F32)
+                let in_lo = if lo_strict { f > lo } else { f >= lo }
+                if !(in_lo && f < hi) {
+                    ct_mark_const_error(c)
+                    return Err("float-to-integer conversion out of range or non-finite in const evaluation")
+                }
+            } else {
+                let (lo, hi, _) = ct_float_int_bounds(128, duns, false, src_ty == HIR_TID_F32)
+                let ok = f >= lo && f < hi && ct_f64_is_exact_int(f)
+                if !ok {
+                    if bname == "builtin.narrow" {
+                        ct_mark_const_error(c)
+                        return Err("numeric narrow out of range in const evaluation")
+                    }
+                    return ct_alloc_opt(c, false, 0)
+                }
+            }
+        } else if !ct_is_float(src_ty) && src_ty != HIR_TID_I128 && src_ty != HIR_TID_U128 && dst_ty == HIR_TID_U128 {
+            if !ct_unsigned(src_ty) && arg < 0 {
+                if bname == "builtin.narrow" {
+                    ct_mark_const_error(c)
+                    return Err("numeric narrow out of range in const evaluation")
+                }
+                if bname == "builtin.try_to" {
+                    return ct_alloc_opt(c, false, 0)
+                }
+            }
+        }
+        ct_clear_const_error(c)
+        return Err("128-bit const conversion uses runtime getter")
+    }
+    if bname == "builtin.lossy_to" || bname == "builtin.truncate" {
+        if !ct_is_float(src_ty) && !ct_is_float(dst_ty) {
+            return Ok(ct_cast(c, dst_ty, arg))
+        }
+        if !ct_is_float(src_ty) && ct_is_float(dst_ty) {
+            if dst_ty == HIR_TID_F32 {
+                let f32v: f32 = if ct_unsigned(src_ty) { builtin.lossy_to[f32](builtin.bitcast[u64](arg)) }
+                    else { builtin.lossy_to[f32](arg) }
+                return Ok(builtin.to[i64](builtin.bitcast[u32](f32v)))
+            }
+            let f64v: f64 = if ct_unsigned(src_ty) { builtin.lossy_to[f64](builtin.bitcast[u64](arg)) }
+                else { builtin.lossy_to[f64](arg) }
+            return Ok(builtin.bitcast[i64](f64v))
+        }
+        if ct_is_float(src_ty) && ct_is_float(dst_ty) {
+            return Ok(ct_cell_from_f64(dst_ty, ct_f64_from_cell(src_ty, arg)))
+        }
+        // Float -> Int: truncate toward zero, non-finite or truncated out-of-range deterministically fails.
+        let f = ct_f64_from_cell(src_ty, arg)
+        let dbits = ct_width(c, dst_ty) * 8
+        let duns = ct_unsigned(dst_ty)
+        let (lo, hi, lo_strict) = ct_float_int_bounds(dbits, duns, true, src_ty == HIR_TID_F32)
+        let in_lo = if lo_strict { f > lo } else { f >= lo }
+        if !(in_lo && f < hi) {
+            ct_mark_const_error(c)
+            return Err("float-to-integer conversion out of range or non-finite in const evaluation")
+        }
+        if duns {
+            if f < 0.0 { return Ok(0) }
+            let u = builtin.lossy_to[u64](f)
+            return Ok(ct_cast(c, dst_ty, builtin.bitcast[i64](u)))
+        }
+        return Ok(ct_cast(c, dst_ty, builtin.lossy_to[i64](f)))
+    }
+    // builtin.try_to / builtin.narrow
+    let is_narrow = bname == "builtin.narrow"
+    let mut ok = false
+    let mut res: i64 = 0
+    if !ct_is_float(src_ty) && !ct_is_float(dst_ty) {
+        let converted = ct_cast(c, dst_ty, arg)
+        let restored = ct_cast(c, src_ty, converted)
+        ok = restored == arg
+        if ok && ct_unsigned(src_ty) != ct_unsigned(dst_ty) {
+            let signed_val = if !ct_unsigned(src_ty) { arg } else { converted }
+            ok = signed_val >= 0
+        }
+        res = converted
+    } else if !ct_is_float(src_ty) && ct_is_float(dst_ty) {
+        let sbits = ct_width(c, src_ty) * 8
+        let suns = ct_unsigned(src_ty)
+        let f: f64 = if dst_ty == HIR_TID_F32 {
+            let fv: f32 = if suns { builtin.lossy_to[f32](builtin.bitcast[u64](arg)) } else { builtin.lossy_to[f32](arg) }
+            res = builtin.to[i64](builtin.bitcast[u32](fv))
+            builtin.to[f64](fv)
+        } else {
+            let fv: f64 = if suns { builtin.lossy_to[f64](builtin.bitcast[u64](arg)) } else { builtin.lossy_to[f64](arg) }
+            res = builtin.bitcast[i64](fv)
+            fv
+        }
+        let (lo, hi, _) = ct_float_int_bounds(sbits, suns, false, dst_ty == HIR_TID_F32)
+        if f >= lo && f < hi {
+            let back: i64 = if suns {
+                ct_cast(c, src_ty, builtin.bitcast[i64](builtin.lossy_to[u64](f)))
+            } else {
+                ct_cast(c, src_ty, builtin.lossy_to[i64](f))
+            }
+            ok = back == arg
+        }
+    } else if ct_is_float(src_ty) && !ct_is_float(dst_ty) {
+        let f = ct_f64_from_cell(src_ty, arg)
+        let dbits = ct_width(c, dst_ty) * 8
+        let duns = ct_unsigned(dst_ty)
+        let (lo, hi, _) = ct_float_int_bounds(dbits, duns, false, src_ty == HIR_TID_F32)
+        if f >= lo && f < hi {
+            let iv: i64 = if duns {
+                if f < 0.0 { 0 } else { ct_cast(c, dst_ty, builtin.bitcast[i64](builtin.lossy_to[u64](f))) }
+            } else {
+                ct_cast(c, dst_ty, builtin.lossy_to[i64](f))
+            }
+            let back: f64 = if src_ty == HIR_TID_F32 {
+                let bf: f32 = if duns { builtin.lossy_to[f32](builtin.bitcast[u64](iv)) } else { builtin.lossy_to[f32](iv) }
+                builtin.to[f64](bf)
+            } else {
+                if duns { builtin.lossy_to[f64](builtin.bitcast[u64](iv)) } else { builtin.lossy_to[f64](iv) }
+            }
+            if back == f {
+                ok = true
+                res = iv
+            }
+        }
+    } else {
+        // Float -> Float
+        let f = ct_f64_from_cell(src_ty, arg)
+        if src_ty == HIR_TID_F64 && dst_ty == HIR_TID_F32 {
+            let narrowed = builtin.lossy_to[f32](f)
+            let widened = builtin.to[f64](narrowed)
+            ok = (widened == f) || !(f == f)
+            res = builtin.to[i64](builtin.bitcast[u32](narrowed))
+        } else {
+            ok = true
+            res = ct_cell_from_f64(dst_ty, f)
+        }
+    }
+    if is_narrow {
+        if !ok {
+            ct_mark_const_error(c)
+            return Err("numeric narrow out of range in const evaluation")
+        }
+        return Ok(res)
+    }
+    return ct_alloc_opt(c, ok, res)
+}
+
+fn ct_binary(c: CtFrame, t: TypeId, op: i64, a: i64, b: i64) -> Result[i64, String] {
+    if ct_is_float(t) { return ct_float_binary(t, op, a, b) }
+    // Aggregate cells contain indices, not values. HIR has already
+    // resolved trait calls separately. Only descend into intrinsic shapes.
+    if op == TOK_EQEQ || op == TOK_NE {
+        let row = c.hir.pool.type_row(t)
+        let different: i64 = if op == TOK_NE { 1 } else { 0 }
+        if row.kind == HIR_TY_OPT {
+            if a < 4 || b < 4 || a > c.cells.len() - 2 || b > c.cells.len() - 2 {
+                return Err("invalid const option")
+            }
+            let tag = c.cells.index_get(a)
+            if tag != c.cells.index_get(b) { return Ok(different) }
+            if tag == 0 { return Ok(1 - different) }
+            return ct_binary(c, row.first, op, c.cells.index_get(a + 1), c.cells.index_get(b + 1))
+        }
+        if row.kind == HIR_TY_STRUCT || row.kind == HIR_TY_ENUM || row.kind == HIR_TY_RES {
+            return Err("unsupported equality in const evaluation")
+        }
+        if row.kind != HIR_TY_ARRAY && row.kind != HIR_TY_TUPLE {
+            // Scalar literals include i128 and u128 even though ct_width returns zero.
+            return Ok(if a == b { 1 - different } else { different })
+        }
+        let n = ct_count(c, t)
+        if a < 4 || b < 4 || a > c.cells.len() - n || b > c.cells.len() - n {
+            return Err("invalid const aggregate")
+        }
+        ct_charge(c, n)?
+        for i in 0..n {
+            let equal = ct_binary(c, ct_member(c, t, i), TOK_EQEQ, c.cells.index_get(a + i), c.cells.index_get(b + i))?
+            if equal == 0 { return Ok(different) }
+        }
+        return Ok(1 - different)
+    }
+    if t == HIR_TID_I128 || t == HIR_TID_U128 {
+        return Err("unsupported 128-bit integer operation in const evaluation")
+    }
+    let ua = builtin.bitcast[u64](a)
+    let ub = builtin.bitcast[u64](b)
+    let uns = ct_unsigned(t)
+    let lt = if uns { ua < ub } else { a < b }
+    if op == 60 { return Ok(if lt { 1 } else { 0 }) }
+    if op == 62 { return Ok(if !lt && a != b { 1 } else { 0 }) }
+    if op == TOK_LE { return Ok(if lt || a == b { 1 } else { 0 }) }
+    if op == TOK_GE { return Ok(if !lt { 1 } else { 0 }) }
+    if op == TOK_ANDAND || op == TOK_OROR { return Ok(b) }
+    if op == TOK_AMP || op == TOK_AND_EQ { return Ok(a & b) }
+    if op == TOK_PIPE || op == TOK_OR_EQ { return Ok(a | b) }
+    if op == 94 || op == TOK_XOR_EQ { return Ok(a ^ b) }
+    if op == TOK_SHL || op == TOK_SHL_EQ || op == TOK_SHR || op == TOK_SHR_EQ {
+        if b < 0 || b >= ct_width(c, t) * 8 { return Err("invalid shift count in const evaluation") }
+        if op == TOK_SHL || op == TOK_SHL_EQ { return Ok(ct_cast(c, t, a << b)) }
+        if uns { return Ok(builtin.bitcast[i64](ua >> ub)) }
+        return Ok(a >> b)
+    }
+    let div = op == 47 || op == TOK_DIV_EQ
+    let rem = op == 37 || op == TOK_MOD_EQ
+    let add = op == TOK_PLUS || op == TOK_PLUS_EQ
+    let sub = op == TOK_MINUS || op == TOK_MINUS_EQ
+    let mul = op == TOK_STAR || op == TOK_MUL_EQ
+    let overflow = "integer overflow in const evaluation"
+    if (div || rem) && b == 0 { return Err("division by zero in const evaluation") }
+    let mut v: i64 = 0
+    if uns {
+        let max: u64 = 0xffffffffffffffff
+        if add {
+            if ua > max - ub { return Err(overflow) }
+            v = builtin.bitcast[i64](ua + ub)
+        } else if sub {
+            if ua < ub { return Err(overflow) }
+            v = builtin.bitcast[i64](ua - ub)
+        } else if mul {
+            if ub != 0 && ua > max / ub { return Err(overflow) }
+            v = builtin.bitcast[i64](ua * ub)
+        } else if div { v = builtin.bitcast[i64](ua / ub) }
+        else if rem { v = builtin.bitcast[i64](ua % ub) }
+        else { return Err("unsupported const operator") }
+    } else {
+        if (div || rem) && a == HIR_CONST_I64_MIN && b == -1 { return Err(overflow) }
+        if div { v = a / b }
+        else if rem { v = a % b }
+        else {
+            let mut checked: Option[i64] = None
+            if add { checked = hir_checked_add_i64(a, b) }
+            if sub { checked = hir_checked_sub_i64(a, b) }
+            if mul { checked = hir_checked_mul_i64(a, b) }
+            let Some(value) = checked else { return Err(overflow) }
+            v = value
+        }
+    }
+    if ct_cast(c, t, v) != v { return Err(overflow) }
+    return Ok(v)
+}
+
+fn ct_count(c: CtFrame, t: TypeId) -> i64 {
+    let row = c.hir.pool.type_row(t)
+    if row.kind == HIR_TY_ARRAY { return hir_i64(row.second) }
+    if row.kind == HIR_TY_TUPLE { return hir_i64(row.extra_len) }
+    if row.kind == HIR_TY_STRUCT && hir_i64(row.def_id) < c.hir.types.len() {
+        return hir_i64(c.hir.types.index_get(hir_i64(row.def_id)).field_len)
+    }
+    return -1
+}
+
+fn ct_member(c: CtFrame, t: TypeId, i: i64) -> TypeId {
+    let row = c.hir.pool.type_row(t)
+    if row.kind == HIR_TY_ARRAY { return row.first }
+    if row.kind == HIR_TY_TUPLE { return c.hir.pool.extra_at(row.extra_start + hir_u32(i)) }
+    let td = c.hir.types.index_get(hir_i64(row.def_id))
+    let fty = c.hir.fields.index_get(hir_i64(td.field_start) + i).type_id
+    if row.extra_len == 0 { return fty }
+    let args = DomainVec[u32].with_capacity(hir_i64(row.extra_len))
+    defer args.drop()
+    for ai in 0..hir_i64(row.extra_len) {
+        args.push(c.hir.pool.extra_at(row.extra_start + hir_u32(ai)))
+    }
+    return hir_subst_type_list(c.hir, fty, args)
+}
+
+fn ct_alloc(c: CtFrame, n: i64) -> Result[i64, String] {
+    ct_charge(c, n)?
+    let start = c.cells.len()
+    for i in 0..n { c.cells.push(0) }
+    return Ok(start)
+}
+
+fn ct_copy(c: CtFrame, t: TypeId, value: i64) -> Result[i64, String] {
+    if ct_width(c, t) != 0 { return Ok(ct_cast(c, t, value)) }
+    if ct_is_opt(c, t) {
+        if value < 4 || value > c.cells.len() - 2 { return Err("invalid const option") }
+        let tag = c.cells.index_get(value)
+        let inner_ty = c.hir.pool.type_row(t).first
+        let payload = if tag != 0 { ct_copy(c, inner_ty, c.cells.index_get(value + 1))? } else { 0 }
+        return ct_alloc_opt(c, tag != 0, payload)
+    }
+    let n = ct_count(c, t)
+    if n < 0 || value < 4 || value > c.cells.len() - n { return Err("invalid const aggregate") }
+    let dst = ct_alloc(c, n)?
+    let mut cells = c.cells
+    let row = c.hir.pool.type_row(t)
+    if row.kind == HIR_TY_STRUCT && hir_i64(row.def_id) < c.hir.types.len() {
+        let td = c.hir.types.index_get(hir_i64(row.def_id))
+        for i in 0..n {
+            if (c.hir.fields.index_get(hir_i64(td.field_start) + i).cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 {
+                continue
+            }
+            let v = ct_copy(c, ct_member(c, t, i), cells.index_get(value + i))?
+            cells.index_set(dst + i, v)
+        }
+        return Ok(dst)
+    }
+    for i in 0..n {
+        let v = ct_copy(c, ct_member(c, t, i), cells.index_get(value + i))?
+        cells.index_set(dst + i, v)
+    }
+    return Ok(dst)
+}
+
+fn ct_place(c: CtFrame, e: HirExpr) -> Result[i64, String] {
+    if e.kind == HIR_EXPR_LOCAL {
+        let slot = c.base + hir_i64(e.data0)
+        if slot < 4 || slot >= c.cells.len() { return Err("invalid const local") }
+        return Ok(slot)
+    }
+    if e.kind != HIR_EXPR_INDEX && e.kind != HIR_EXPR_FIELD { return Err("invalid const assignment target") }
+    if e.kind == HIR_EXPR_INDEX && (e.flags & HIR_EFLAG_SUBSLICE) != 0 {
+        return Err("subslice expressions are not supported in const evaluation")
+    }
+    let base = ct_expr(c, e.data0)?
+    if c.cells.index_get(1) != 0 { return Ok(0) }
+    let t = c.hir.exprs.index_get(hir_i64(e.data0)).type_id
+    let row = c.hir.pool.type_row(t)
+    let n = ct_count(c, t)
+    let mut idx = hir_i64(e.data2)
+    if e.kind == HIR_EXPR_INDEX {
+        idx = ct_expr(c, e.data1)?
+        if c.cells.index_get(1) != 0 { return Ok(0) }
+    } else if row.kind == HIR_TY_STRUCT && n >= 0 {
+        let td = c.hir.types.index_get(hir_i64(row.def_id))
+        idx = 0
+        while idx < n && c.hir.fields.index_get(hir_i64(td.field_start) + idx).name_sym != e.data1 { idx += 1 }
+    }
+    if idx < 0 || idx >= n || base < 4 || base > c.cells.len() - n {
+        return Err("index out of bounds in const evaluation")
+    }
+    return Ok(base + idx)
+}
+
+fn ct_call(c: CtFrame, e: HirExpr) -> Result[i64, String] {
+    if ct_opt_query(c.hir, e) {
+        let arg = ct_expr(c, c.hir.extra_u32.index_get(hir_i64(e.data1)))?
+        if c.cells.index_get(1) != 0 { return Ok(0) }
+        if arg < 4 || arg > c.cells.len() - 2 { return Err("invalid const option") }
+        let is_some = c.cells.index_get(arg) != 0
+        let name = c.hir.pool.sym_text(e.data3)
+        let out = if name == "$prim.opt_is_some" { is_some } else { !is_some }
+        return Ok(if out { 1 } else { 0 })
+    }
+    if ct_conversion(c.hir, e) {
+        let arg_id = c.hir.extra_u32.index_get(hir_i64(e.data1))
+        let arg = ct_expr(c, arg_id)?
+        if c.cells.index_get(1) != 0 { return Ok(0) }
+        let src_ty = c.hir.exprs.index_get(hir_i64(arg_id)).type_id
+        let bname = c.hir.pool.sym_text(e.data3)
+        let dst_ty = if (e.flags & HIR_EFLAG_BUILTIN_HAS_TARG) != 0 {
+            c.hir.extra_u32.index_get(hir_i64(e.data1) + 1)
+        } else if bname == "builtin.try_to" {
+            c.hir.pool.type_row(e.type_id).first
+        } else { e.type_id }
+        return ct_convert(c, bname, src_ty, dst_ty, arg)
+    }
+    if ct_assertion(c.hir, e) {
+        let start = hir_i64(e.data1)
+        let cond = ct_expr(c, c.hir.extra_u32.index_get(start))?
+        if c.cells.index_get(1) != 0 || cond != 0 { return Ok(0) }
+        if e.data2 == 1 { return Err("const assertion failed") }
+        let message = c.hir.exprs.index_get(hir_i64(c.hir.extra_u32.index_get(start + 1)))
+        return Err("const assertion failed: " + c.hir.pool.sym_text(message.data0))
+    }
+    if hir_i64(e.data0) >= c.hir.funcs.len() { return Err("non-const call in const evaluation") }
+    let mut f = c.hir.funcs.index_get(hir_i64(e.data0))
+    if !c.upstream {
+        let gid = c.getters.index_get(hir_i64(e.data0))
+        if gid != HIR_NONE { return ct_global(c, gid) }
+    }
+    let mut next = c
+    // Evaluate against the provider's own type, expression and local IDs.
+    // Argument expressions still belong to the caller.
+    let is_ct_callable = f.is_const_fn || f.is_comptime
+    if is_ct_callable && f.is_imported && f.body_id == HIR_NONE {
+        let link = c.hir.pool.sym_text(f.link_sym)
+        for src in c.providers {
+            for candidate in src.funcs {
+                if !candidate.is_imported && (candidate.is_const_fn || candidate.is_comptime) && src.pool.sym_text(candidate.link_sym) == link {
+                    next.hir = src
+                    next.upstream = true
+                    f = candidate
+                    break
+                }
+            }
+            if f.body_id != HIR_NONE { break }
+        }
+    }
+    if f.is_const_fn {
+        let mut state = c.cells
+        state.index_set(3, 1)
+    }
+    if !is_ct_callable || f.body_id == HIR_NONE || f.param_len != e.data2 {
+        return Err("const function body unavailable")
+    }
+    if c.depth >= 128 { return Err("const evaluation exceeded recursion depth of 128 (compile-time evaluation budget exhausted)") }
+    let body = next.hir.bodies.index_get(hir_i64(f.body_id))
+    let start = ct_alloc(c, hir_i64(body.local_len))?
+    next.base = start - hir_i64(body.local_start)
+    next.depth += 1
+    let mut cells = c.cells
+    for i in 0..hir_i64(f.param_len) {
+        let p = next.hir.params.index_get(hir_i64(f.param_start) + i)
+        if p.is_mut { return Err("const fn cannot have mutable parameters") }
+        let arg = ct_expr(c, c.hir.extra_u32.index_get(hir_i64(e.data1) + i))?
+        if c.cells.index_get(1) != 0 { return Ok(0) }
+        let v = ct_copy(next, p.type_id, arg)?
+        let slot = next.base + hir_i64(p.local_id)
+        if slot < start || slot >= start + hir_i64(body.local_len) { return Err("invalid const parameter") }
+        cells.index_set(slot, v)
+    }
+    let tail = ct_block(next, body.root_block)?
+    return ct_finish_frame(next, tail)
+}
+
+// Function calls and synthetic global getters each own their returns.
+fn ct_finish_frame(c: CtFrame, tail: i64) -> Result[i64, String] {
+    let mut cells = c.cells
+    if cells.index_get(1) == builtin.to[i64](HIR_STMT_RETURN) {
+        cells.index_set(1, 0)
+        return Ok(cells.index_get(2))
+    }
+    return Ok(tail)
+}
+
+fn ct_global(c: CtFrame, id: u32) -> Result[i64, String] {
+    let g = c.hir.globals.index_get(hir_i64(id))
+    if g.is_const && g.has_const_int { return Ok(g.const_int) }
+    if g.is_const && g.rodata_id != HIR_NONE {
+        let blob = c.hir.rodata_blobs.index_get(hir_i64(g.rodata_id))
+        let item = ct_read(c, g.type_id, blob, 0)?
+        return Ok(item.0)
+    }
+    if g.is_const && g.init_expr != HIR_NONE {
+        if c.depth >= 128 { return Err("cyclic const initializer or recursion depth exceeded") }
+        let mut next = c
+        next.depth += 1
+        if c.upstream { return Err("unfolded provider initializer") }
+        let bid = c.getter_bodies.index_get(hir_i64(id))
+        if bid == HIR_NONE { return Err("missing const initializer body") }
+        let body = c.hir.bodies.index_get(hir_i64(bid))
+        let start = ct_alloc(c, hir_i64(body.local_len))?
+        next.base = start - hir_i64(body.local_start)
+        let tail = ct_expr(next, g.init_expr)?
+        return ct_finish_frame(next, tail)
+    }
+    return Err("global has no constant value")
+}
+
+fn ct_expr(c: CtFrame, id: ExprId) -> Result[i64, String] {
+    if id == HIR_NONE { return Ok(0) }
+    ct_charge(c, 1)?
+    let e = c.hir.exprs.index_get(hir_i64(id))
+    let k = e.kind
+    if k == HIR_EXPR_INT || k == HIR_EXPR_CHAR {
+        let Some(v) = hir_parse_int_literal(c.hir.pool.sym_text(e.data0)) else { return Err("invalid const integer") }
+        return Ok(v)
+    }
+    if k == HIR_EXPR_FLOAT {
+        return Ok(ct_parse_float_bits(e.type_id, c.hir.pool.sym_text(e.data0)))
+    }
+    if k == HIR_EXPR_ENUM_CTOR {
+        if ct_is_opt(c, e.type_id) {
+            let vname = c.hir.pool.sym_text(e.data0)
+            if vname == "None" { return ct_alloc_opt(c, false, 0) }
+            if vname == "Some" {
+                let pv = ct_expr(c, e.data1)?
+                if c.cells.index_get(1) != 0 { return Ok(0) }
+                return ct_alloc_opt(c, true, pv)
+            }
+        }
+    }
+    if k == HIR_EXPR_ORELSE {
+        let opt_val = ct_expr(c, e.data0)?
+        if c.cells.index_get(1) != 0 { return Ok(0) }
+        if opt_val < 4 || opt_val > c.cells.len() - 2 { return Err("invalid const option") }
+        if c.cells.index_get(opt_val) != 0 {
+            return Ok(c.cells.index_get(opt_val + 1))
+        }
+        return ct_expr(c, e.data1)
+    }
+    if k == HIR_EXPR_BOOL { return Ok(hir_i64(e.data0)) }
+    if k == HIR_EXPR_VOID { return Ok(0) }
+    if k == HIR_EXPR_GLOBAL && e.data0 != HIR_NONE {
+        return ct_global(c, e.data0)
+    }
+    if k == HIR_EXPR_INDEX && (e.flags & HIR_EFLAG_SUBSLICE) != 0 {
+        return Err("subslice expressions are not supported in const evaluation")
+    }
+    if k == HIR_EXPR_LOCAL || k == HIR_EXPR_FIELD || k == HIR_EXPR_INDEX {
+        let slot = ct_place(c, e)?
+        if c.cells.index_get(1) != 0 { return Ok(0) }
+        return Ok(c.cells.index_get(slot))
+    }
+    if k == HIR_EXPR_CALL || k == HIR_EXPR_METHOD_CALL { return ct_call(c, e) }
+    if k == HIR_EXPR_BLOCK { return ct_block(c, e.data0) }
+    if k == HIR_EXPR_IF {
+        let cond = ct_expr(c, e.data0)?
+        if c.cells.index_get(1) != 0 { return Ok(0) }
+        if cond != 0 { return ct_block(c, e.data1) }
+        return ct_expr(c, e.data2)
+    }
+    if k == HIR_EXPR_CAST {
+        let v = ct_expr(c, e.data0)?
+        if c.cells.index_get(1) != 0 { return Ok(0) }
+        let src_ty = c.hir.exprs.index_get(hir_i64(e.data0)).type_id
+        return ct_convert(c, "builtin.lossy_to", src_ty, e.type_id, v)
+    }
+    if k == HIR_EXPR_UNARY || k == HIR_EXPR_BINARY {
+        let a = ct_expr(c, e.data1)?
+        if c.cells.index_get(1) != 0 { return Ok(0) }
+        let op = hir_i64(e.data0)
+        if k == HIR_EXPR_UNARY {
+            if op == TOK_MINUS {
+                if e.type_id == HIR_TID_F32 {
+                    let f = -builtin.bitcast[f32](builtin.truncate[u32](a))
+                    return Ok(builtin.to[i64](builtin.bitcast[u32](f)))
+                }
+                if e.type_id == HIR_TID_F64 {
+                    return Ok(builtin.bitcast[i64](-builtin.bitcast[f64](a)))
+                }
+                return ct_binary(c, e.type_id, op, 0, a)
+            }
+            if op == TOK_BANG { return Ok(if a == 0 { 1 } else { 0 }) }
+            if op == TOK_TILDE {
+                if e.type_id == HIR_TID_I128 || e.type_id == HIR_TID_U128 {
+                    return Err("unsupported 128-bit integer operation in const evaluation")
+                }
+                return Ok(ct_cast(c, e.type_id, ~a))
+            }
+            if op == TOK_PLUS { return Ok(a) }
+            return Err("unsupported const unary operation")
+        }
+        if (op == TOK_ANDAND && a == 0) || (op == TOK_OROR && a != 0) { return Ok(a) }
+        let b = ct_expr(c, e.data2)?
+        if c.cells.index_get(1) != 0 { return Ok(0) }
+        return ct_binary(c, c.hir.exprs.index_get(hir_i64(e.data1)).type_id, op, a, b)
+    }
+    if k == HIR_EXPR_ARRAY_LIT || k == HIR_EXPR_STRUCT_LIT || k == HIR_EXPR_TUPLE_LIT {
+        let n = ct_count(c, e.type_id)
+        let start = if k == HIR_EXPR_STRUCT_LIT { e.data1 } else { e.data0 }
+        let count = if k == HIR_EXPR_STRUCT_LIT { e.data2 } else { e.data1 }
+        if n != hir_i64(count) { return Err("invalid const aggregate length") }
+        let dst = ct_alloc(c, n)?
+        let repeat = (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0
+        let mut v: i64 = 0
+        if repeat {
+            v = ct_expr(c, e.data2)?
+            if c.cells.index_get(1) != 0 { return Ok(0) }
+        }
+        let mut cells = c.cells
+        for i in 0..n {
+            if !repeat {
+                let operand = c.hir.extra_u32.index_get(hir_i64(start) + i)
+                if operand == HIR_NONE { return Err("missing const aggregate operand") }
+                v = ct_expr(c, operand)?
+                if c.cells.index_get(1) != 0 { return Ok(0) }
+            }
+            let item = ct_copy(c, ct_member(c, e.type_id, i), v)?
+            cells.index_set(dst + i, item)
+        }
+        return Ok(dst)
+    }
+    return Err("unsupported expression in const evaluation")
+}
+
+fn ct_loop(c: CtFrame, s: HirStmt) -> Result[void, String] {
+    let range = s.kind == HIR_STMT_FOR
+    let inclusive = (s.flags & AST_FLAG_INCLUSIVE) != 0
+    let mut i: i64 = 0
+    let mut end: i64 = 0
+    let mut cells = c.cells
+    if range {
+        if s.data2 == HIR_NONE { return Err("const for requires a range") }
+        let first = ct_expr(c, s.data0)?
+        if c.cells.index_get(1) != 0 { return Ok(void) }
+        let last = ct_expr(c, s.data2)?
+        if c.cells.index_get(1) != 0 { return Ok(void) }
+        i = ct_cast(c, s.type_id, first)
+        end = ct_cast(c, s.type_id, last)
+    }
+    while true {
+        ct_charge(c, 1)?
+        if range {
+            let within = ct_binary(c, s.type_id, if inclusive { TOK_LE } else { 60 }, i, end)?
+            if within == 0 { break }
+            if s.data3 != HIR_NONE { cells.index_set(c.base + hir_i64(s.data3), i) }
+        } else {
+            let cond = ct_expr(c, s.data0)?
+            if c.cells.index_get(1) != 0 { return Ok(void) }
+            if cond == 0 { break }
+        }
+        let _ = ct_block(c, s.data1)?
+        let flow = cells.index_get(1)
+        if flow == builtin.to[i64](HIR_STMT_RETURN) { break }
+        cells.index_set(1, 0)
+        if flow == builtin.to[i64](HIR_STMT_BREAK) { break }
+        if range {
+            if i == end { break }
+            i = ct_binary(c, s.type_id, TOK_PLUS, i, 1)?
+        }
+    }
+    return Ok(void)
+}
+
+fn ct_bind(c: CtFrame, id: PatId, v: i64) -> Result[void, String] {
+    let p = c.hir.pats.index_get(hir_i64(id))
+    if p.kind == HIR_PAT_WILDCARD { return Ok(void) }
+    if p.kind == HIR_PAT_BIND && p.local_id != HIR_NONE {
+        let value = ct_copy(c, p.type_id, v)?
+        let mut cells = c.cells
+        cells.index_set(c.base + hir_i64(p.local_id), value)
+    } else if p.kind == HIR_PAT_TUPLE {
+        let n = hir_i64(p.data1)
+        if ct_count(c, p.type_id) != n || v < 4 || v > c.cells.len() - n {
+            return Err("invalid tuple in const binding")
+        }
+        for i in 0..n {
+            let sub = c.hir.extra_u32.index_get(hir_i64(p.data0) + i)
+            ct_bind(c, sub, c.cells.index_get(v + i))?
+        }
+    } else if p.kind == HIR_PAT_STRUCT {
+        // Struct updates bind inherited fields from one evaluation of the base.
+        let n = ct_count(c, p.type_id)
+        let row = c.hir.pool.type_row(p.type_id)
+        if row.kind != HIR_TY_STRUCT || n < 0 || v < 4 || v > c.cells.len() - n {
+            return Err("invalid struct in const binding")
+        }
+        let td = c.hir.types.index_get(hir_i64(row.def_id))
+        for i in 0..builtin.to[i64](p.flags) {
+            let at = hir_i64(p.data0) + 2 * i
+            let sym = c.hir.extra_u32.index_get(at)
+            let mut fi: i64 = 0
+            while fi < n && c.hir.fields.index_get(hir_i64(td.field_start) + fi).name_sym != sym { fi += 1 }
+            if fi == n { return Err("unknown field in const binding") }
+            ct_bind(c, c.hir.extra_u32.index_get(at + 1), c.cells.index_get(v + fi))?
+        }
+    } else { return Err("unsupported pattern in const binding") }
+    return Ok(void)
+}
+
+fn ct_block(c: CtFrame, id: u32) -> Result[i64, String] {
+    let block = c.hir.blocks.index_get(hir_i64(id))
+    let mut cells = c.cells
+    for i in 0..hir_i64(block.stmt_len) {
+        ct_charge(c, 1)?
+        let sid = c.hir.extra_u32.index_get(hir_i64(block.stmt_start) + i)
+        let s = c.hir.stmts.index_get(hir_i64(sid))
+        if s.kind == HIR_STMT_LET {
+            let v = ct_expr(c, s.data1)?
+            if c.cells.index_get(1) != 0 { return Ok(0) }
+            if s.data2 != HIR_NONE {
+                let value = ct_copy(c, s.type_id, v)?
+                cells.index_set(c.base + hir_i64(s.data2), value)
+            } else if s.data0 != HIR_NONE {
+                ct_bind(c, s.data0, v)?
+            }
+        } else if s.kind == HIR_STMT_ASSIGN {
+            let lhs = c.hir.exprs.index_get(hir_i64(s.data1))
+            let slot = ct_place(c, lhs)?
+            if c.cells.index_get(1) != 0 { return Ok(0) }
+            let mut v = ct_expr(c, s.data2)?
+            if c.cells.index_get(1) != 0 { return Ok(0) }
+            if hir_i64(s.data0) != TOK_EQ {
+                v = ct_binary(c, lhs.type_id, hir_i64(s.data0), cells.index_get(slot), v)?
+            }
+            let value = ct_copy(c, lhs.type_id, v)?
+            cells.index_set(slot, value)
+        } else if s.kind == HIR_STMT_EXPR {
+            let _ = ct_expr(c, s.data0)?
+        } else if s.kind == HIR_STMT_RETURN || s.kind == HIR_STMT_BREAK || s.kind == HIR_STMT_CONTINUE {
+            if s.kind == HIR_STMT_RETURN {
+                let v = ct_expr(c, s.data0)?
+                if c.cells.index_get(1) != 0 { return Ok(0) }
+                cells.index_set(2, v)
+            }
+            cells.index_set(1, builtin.to[i64](s.kind))
+        } else if s.kind == HIR_STMT_WHILE || s.kind == HIR_STMT_FOR {
+            ct_loop(c, s)?
+        } else if s.kind != HIR_STMT_EMPTY { return Err("unsupported statement in const evaluation") }
+        if cells.index_get(1) != 0 { return Ok(0) }
+    }
+    return ct_expr(c, block.tail_expr)
+}
+
+struct CtFieldLayout {
+    raw_index: i64,
+    type_id: TypeId,
+    rel_offset: i64,
+    size: i64,
+    align: i64,
+}
+
+fn ct_align_up(val: i64, align: i64) -> i64 {
+    if align <= 1 { return val }
+    return ((val + align - 1) / align) * align
+}
+
+fn ct_struct_layout(c: CtFrame, t: TypeId, depth: i64, mut out: DomainVec[CtFieldLayout]) -> Result[(i64, i64), String] {
+    let row = c.hir.pool.type_row(t)
+    let td = c.hir.types.index_get(hir_i64(row.def_id))
+    let args = DomainVec[u32].with_capacity(hir_i64(row.extra_len))
+    defer args.drop()
+    for ai in 0..hir_i64(row.extra_len) {
+        args.push(c.hir.pool.extra_at(row.extra_start + hir_u32(ai)))
+    }
+    let packed = (row.cbpir_flags & CBPIR_TYF_PACKED) != 0
+    let transparent = (row.cbpir_flags & CBPIR_TYF_TRANSPARENT) != 0
+    let reorder = td.field_len > 1 && (row.cbpir_flags & (CBPIR_TYF_PACKED | CBPIR_TYF_STRUCT_C |
+        CBPIR_TYF_TRANSPARENT | CBPIR_TYF_EXPLICIT_TAG)) == 0
+    let mut max_align: i64 = if !transparent && row.align > 0 { hir_i64(row.align) } else { 1 }
+    let base_len = out.len()
+    for i in 0..hir_i64(td.field_len) {
+        let fd = c.hir.fields.index_get(hir_i64(td.field_start) + i)
+        if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
+        let fty = if args.len() > 0 { hir_subst_type_list(c.hir, fd.type_id, args) } else { fd.type_id }
+        let (fs, natural) = ct_size_align(c, fty, depth + 1)?
+        let mut fa = if packed && !transparent { 1 } else { natural }
+        if !transparent && hir_i64(fd.align) > fa { fa = hir_i64(fd.align) }
+        if transparent && fs == 0 { fa = 1 }
+        if fa > max_align { max_align = fa }
+        let entry = CtFieldLayout { raw_index: i, type_id: fty, rel_offset: 0, size: fs, align: fa }
+        let count = out.len() - base_len
+        out.push(entry)
+        let mut j = count
+        while reorder && j > 0 && out.index_get(base_len + j - 1).align < fa {
+            out.index_set(base_len + j, out.index_get(base_len + j - 1))
+            j -= 1
+        }
+        if j != count { out.index_set(base_len + j, entry) }
+    }
+    let mut cursor: i64 = 0
+    let flen = out.len() - base_len
+    for i in 0..flen {
+        let mut fl = out.index_get(base_len + i)
+        cursor = ct_align_up(cursor, fl.align)
+        fl.rel_offset = if transparent && fl.size == 0 { 0 } else { cursor }
+        out.index_set(base_len + i, fl)
+        cursor += fl.size
+    }
+    return Ok((ct_align_up(cursor, max_align), max_align))
+}
+
+// Compute each aggregate's intrinsic (size, align) independent of its offset
+// in an enclosing struct, matching `direct_cbpir.kova` ABI layout.
+fn ct_size_align(c: CtFrame, t: TypeId, depth: i64) -> Result[(i64, i64), String] {
+    if depth > 128 { return Err("const aggregate nesting limit exceeded") }
+    let width = ct_width(c, t)
+    if width > 0 { return Ok((width, width)) }
+    let row = c.hir.pool.type_row(t)
+    if row.kind == HIR_TY_ARRAY {
+        let (es, ea) = ct_size_align(c, row.first, depth + 1)?
+        let stride = ct_align_up(es, ea)
+        return Ok((stride * hir_i64(row.second), ea))
+    }
+    if row.kind == HIR_TY_STRUCT && hir_i64(row.def_id) < c.hir.types.len() {
+        let mut fields = DomainVec[CtFieldLayout].with_capacity(4)
+        defer fields.drop()
+        return ct_struct_layout(c, t, depth, mut fields)
+    }
+    let n = ct_count(c, t)
+    if n < 0 { return Err("unsupported const aggregate type") }
+    let mut cursor: i64 = 0
+    let mut max_align: i64 = 1
+    for i in 0..n {
+        let (es, ea) = ct_size_align(c, ct_member(c, t, i), depth + 1)?
+        cursor = ct_align_up(cursor, ea) + es
+        if ea > max_align { max_align = ea }
+    }
+    return Ok((ct_align_up(cursor, max_align), max_align))
+}
+
+fn ct_align(c: CtFrame, t: TypeId, depth: i64) -> Result[i64, String] {
+    let (_sz, al) = ct_size_align(c, t, depth)?
+    return Ok(al)
+}
+
+// Decode previously folded tables, including data copied from another
+// package. All child offsets and intrinsic trailing padding are relative
+// to each aggregate's base offset, never the absolute blob position.
+fn ct_read(c: CtFrame, t: TypeId, blob: HirRodataBlob, offset: i64) -> Result[(i64, i64), String] {
+    let (sz, _al) = ct_size_align(c, t, 0)?
+    let val = ct_read_at(c, t, blob, offset)?
+    return Ok((val, offset + sz))
+}
+
+fn ct_read_at(c: CtFrame, t: TypeId, blob: HirRodataBlob, base: i64) -> Result[i64, String] {
+    let width = ct_width(c, t)
+    if width > 0 {
+        if base < 0 || base + width > hir_i64(blob.byte_len) { return Err("truncated const data") }
+        let mut bits: i64 = 0
+        for i in 0..width {
+            let b = c.hir.rodata_bytes.index_get(hir_i64(blob.byte_start) + base + i)
+            bits = bits | (builtin.to[i64](b) << (i * 8))
+        }
+        return Ok(ct_cast(c, t, bits))
+    }
+    let row = c.hir.pool.type_row(t)
+    if row.kind == HIR_TY_ARRAY {
+        let count = hir_i64(row.second)
+        let (es, ea) = ct_size_align(c, row.first, 0)?
+        let stride = ct_align_up(es, ea)
+        let dst = ct_alloc(c, count)?
+        let mut cells = c.cells
+        for i in 0..count {
+            let v = ct_read_at(c, row.first, blob, base + i * stride)?
+            cells.index_set(dst + i, v)
+        }
+        return Ok(dst)
+    }
+    let n = ct_count(c, t)
+    let dst = ct_alloc(c, n)?
+    let mut cells = c.cells
+    if row.kind == HIR_TY_STRUCT && hir_i64(row.def_id) < c.hir.types.len() {
+        let mut fields = DomainVec[CtFieldLayout].with_capacity(n)
+        defer fields.drop()
+        let (_sz, _al) = ct_struct_layout(c, t, 0, mut fields)?
+        for i in 0..fields.len() {
+            let fl = fields.index_get(i)
+            let v = ct_read_at(c, fl.type_id, blob, base + fl.rel_offset)?
+            cells.index_set(dst + fl.raw_index, v)
+        }
+        return Ok(dst)
+    }
+    let mut rel: i64 = 0
+    for i in 0..n {
+        let elem_ty = ct_member(c, t, i)
+        let (es, ea) = ct_size_align(c, elem_ty, 0)?
+        rel = ct_align_up(rel, ea)
+        let v = ct_read_at(c, elem_ty, blob, base + rel)?
+        cells.index_set(dst + i, v)
+        rel += es
+    }
+    return Ok(dst)
+}
+
+fn ct_write(c: CtFrame, t: TypeId, v: i64, bytes: DomainVec[u8]) -> Result[void, String] {
+    let base = bytes.len()
+    return ct_write_at(c, t, v, bytes, base)
+}
+
+fn ct_write_at(c: CtFrame, t: TypeId, v: i64, bytes: DomainVec[u8], base: i64) -> Result[void, String] {
+    while bytes.len() < base { bytes.push(0) }
+    let width = ct_width(c, t)
+    if width > 0 {
+        for i in 0..width { bytes.push(builtin.lossy_to[u8](v >> (8 * i))) }
+        return Ok(void)
+    }
+    let row = c.hir.pool.type_row(t)
+    if row.kind == HIR_TY_ARRAY {
+        let count = hir_i64(row.second)
+        if v < 4 || v > c.cells.len() - count { return Err("invalid const aggregate value") }
+        let (es, ea) = ct_size_align(c, row.first, 0)?
+        let stride = ct_align_up(es, ea)
+        for i in 0..count {
+            ct_write_at(c, row.first, c.cells.index_get(v + i), bytes, base + i * stride)?
+        }
+        let target_end = base + stride * count
+        while bytes.len() < target_end { bytes.push(0) }
+        return Ok(void)
+    }
+    let n = ct_count(c, t)
+    if v < 4 || v > c.cells.len() - n { return Err("invalid const aggregate value") }
+    if row.kind == HIR_TY_STRUCT && hir_i64(row.def_id) < c.hir.types.len() {
+        let mut fields = DomainVec[CtFieldLayout].with_capacity(n)
+        defer fields.drop()
+        let (total_sz, _al) = ct_struct_layout(c, t, 0, mut fields)?
+        for i in 0..fields.len() {
+            let fl = fields.index_get(i)
+            ct_write_at(c, fl.type_id, c.cells.index_get(v + fl.raw_index), bytes, base + fl.rel_offset)?
+        }
+        let target_end = base + total_sz
+        while bytes.len() < target_end { bytes.push(0) }
+        return Ok(void)
+    }
+    let (total_sz, _al) = ct_size_align(c, t, 0)?
+    let mut rel: i64 = 0
+    for i in 0..n {
+        let elem_ty = ct_member(c, t, i)
+        let (es, ea) = ct_size_align(c, elem_ty, 0)?
+        rel = ct_align_up(rel, ea)
+        ct_write_at(c, elem_ty, c.cells.index_get(v + i), bytes, base + rel)?
+        rel += es
+    }
+    let target_end = base + total_sz
+    while bytes.len() < target_end { bytes.push(0) }
+    return Ok(void)
+}
+
+fn ct_rodata_supported(c: CtFrame, t: TypeId, depth: i64) -> bool {
+    if depth > 128 { return false }
+    if ct_is_float(t) || ct_is_opt(c, t) || t == HIR_TID_I128 || t == HIR_TID_U128 { return false }
+    if ct_width(c, t) > 0 { return true }
+    let row = c.hir.pool.type_row(t)
+    if row.kind == HIR_TY_ARRAY { return ct_rodata_supported(c, row.first, depth + 1) }
+    if row.kind == HIR_TY_STRUCT && hir_i64(row.def_id) < c.hir.types.len() {
+        let td = c.hir.types.index_get(hir_i64(row.def_id))
+        let args = DomainVec[u32].with_capacity(hir_i64(row.extra_len))
+        defer args.drop()
+        for ai in 0..hir_i64(row.extra_len) {
+            args.push(c.hir.pool.extra_at(row.extra_start + hir_u32(ai)))
+        }
+        for i in 0..hir_i64(td.field_len) {
+            let fd = c.hir.fields.index_get(hir_i64(td.field_start) + i)
+            if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
+            let fty = if args.len() > 0 { hir_subst_type_list(c.hir, fd.type_id, args) } else { fd.type_id }
+            if !ct_rodata_supported(c, fty, depth + 1) { return false }
+        }
+        return true
+    }
+    let n = ct_count(c, t)
+    if n < 0 { return false }
+    for i in 0..n {
+        if !ct_rodata_supported(c, ct_member(c, t, i), depth + 1) { return false }
+    }
+    return true
+}
+
+fn ct_fold(c: CtFrame, id: u32, mut g: HirGlobal) -> Result[HirGlobal, String] {
+    let value = ct_global(c, id)?
+    if ct_width(c, g.type_id) > 0 {
+        if ct_is_float(g.type_id) {
+            g.const_int = value
+            g.has_const_int = true
+            g.is_unsigned_hi = false
+        } else {
+            g.const_int = ct_cast(c, g.type_id, value)
+            g.has_const_int = true
+            g.is_unsigned_hi = ct_unsigned(g.type_id) && g.const_int < 0
+        }
+    } else if !ct_rodata_supported(c, g.type_id, 0) {
+        let mut state = c.cells
+        state.index_set(3, 0)
+        return Err("const aggregate uses getter")
+    } else {
+        let bytes = DomainVec[u8].with_capacity(64)
+        let align = ct_align(c, g.type_id, 0)?
+        ct_write(c, g.type_id, value, bytes)?
+        g.rodata_id = hir_u32(c.hir.rodata_blobs.len())
+        c.hir.rodata_blobs.push(HirRodataBlob {
+            type_id: g.type_id, align: hir_u32(align), byte_len: hir_u32(bytes.len()),
+            byte_start: hir_u32(c.hir.rodata_bytes.len())
+        })
+        for b in bytes { c.hir.rodata_bytes.push(b) }
+    }
+    return Ok(g)
+}
+
+pub fn hir_eval_const_fn_globals(mut hir: TypedHir, ctx: HirResolveContext, providers: DomainVec[TypedHir]) -> TypedHir {
+    if hir.globals.len() == 0 { return hir }
+    let getters = DomainVec[u32].with_capacity(hir.funcs.len())
+    let mut bodies = DomainVec[u32].with_capacity(hir.globals.len())
+    for g in hir.globals { bodies.push(HIR_NONE) }
+    let mut globals = hir.globals
+    let mut pending = false
+    for f in hir.funcs {
+        let gid = ct_getter(hir, ctx, f)
+        getters.push(gid)
+        if gid == HIR_NONE || f.body_id == HIR_NONE { continue }
+        let body = hir.bodies.index_get(hir_i64(f.body_id))
+        let root = hir.blocks.index_get(hir_i64(body.root_block))
+        if root.stmt_len != 1 { continue }
+        let sid = hir.extra_u32.index_get(hir_i64(root.stmt_start))
+        let stmt = hir.stmts.index_get(hir_i64(sid))
+        if stmt.kind != HIR_STMT_RETURN { continue }
+        let mut g = globals.index_get(hir_i64(gid))
+        bodies.index_set(hir_i64(gid), f.body_id)
+        g.init_expr = stmt.data0
+        globals.index_set(hir_i64(gid), g)
+        pending = true
+    }
+    if !pending { return hir }
+    for i in 0..globals.len() {
+        let mut g = globals.index_get(i)
+        if !g.is_const || g.has_const_int || g.const_str_sym != HIR_NONE || g.init_expr == HIR_NONE || g.rodata_id != HIR_NONE { continue }
+        let cells = DomainVec[i64].with_capacity(64)
+        cells.push(1000000)
+        cells.push(0)
+        cells.push(0)
+        cells.push(0)
+        let c = CtFrame {
+            hir: hir, getters: getters, getter_bodies: bodies, providers: providers, upstream: false,
+            cells: cells, base: 0, depth: 0, ptr_size: hir_i64(ctx.target.ptr_size)
+        }
+        let folded = ct_fold(c, hir_u32(i), mut g) catch err {
+            // Existing runtime-backed constants can use types outside CTFE.
+            if cells.index_get(3) != 0 { hir.diags.error("E0202", g.span, err) }
+            continue
+        }
+        globals.index_set(i, folded)
+    }
+    let mut exprs = hir.exprs
+    for i in 0..exprs.len() {
+        let mut e = exprs.index_get(i)
+        if e.kind != HIR_EXPR_CALL || e.flags != 0 || hir_i64(e.data0) >= getters.len() { continue }
+        let gid = getters.index_get(hir_i64(e.data0))
+        if gid == HIR_NONE { continue }
+        let g = globals.index_get(hir_i64(gid))
+        if !g.has_const_int && g.rodata_id == HIR_NONE { continue }
+        e.kind = HIR_EXPR_GLOBAL
+        e.data0 = gid
+        exprs.index_set(i, e)
+    }
+    return hir
+}

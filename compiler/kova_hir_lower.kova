@@ -1,0 +1,195 @@
+//! Standalone thread-safe package frontend pipeline orchestrator (`kova_hir_lower`).
+//! Sequences resolution, transferable attribute filtering, derive expansion,
+//! published callable summary import, checking, borrowing, and perf linting.
+//! Extracted from `kova_hir_borrow.kova` so Pass 4 borrow analysis stays focused.
+package kova_stage1
+
+import runtime_abi
+import kova_syntax_arena
+import kova_syntax_decl
+import kova_hir_pool
+import kova_hir_model
+import kova_hir_resolve_exports
+import kova_hir_resolve
+import kova_hir_derive
+import kova_hir_bmeta.{hir_import_callables}
+import kova_hir_check
+import kova_hir_borrow.{check_borrows, is_stage1_source}
+import kova_hir_perf_lint
+import stage1.storage.vec.{DomainVec}
+import std.text.{starts_with}
+
+// ── Top-Level Standalone Public Entrypoints (Thread-Safe, Zero Globals!) ──────
+
+pub fn lower_ast_with_tokens_to_hir(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
+                                    exports: PkgExports, target: HirTargetLayout) -> TypedHir {
+    let empty_up = DomainVec[TypedHir].new()
+    return lower_ast_with_tokens_to_hir_with_templates(asts, streams, exports, empty_up, target)
+}
+
+pub fn lower_ast_with_tokens_to_hir_with_templates(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
+                                                   exports: PkgExports, upstream_hirs: DomainVec[TypedHir],
+                                                   target: HirTargetLayout) -> TypedHir {
+    return lower_package_tokens(asts, streams, exports, upstream_hirs, target, HIR_SOURCE_USER, None)
+}
+
+fn lower_package_tokens(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
+                        exports: PkgExports, upstream_hirs: DomainVec[TypedHir],
+                        target: HirTargetLayout, sdk_origin: u8, imports: Option[DomainVec[HirDependencyImport]]) -> TypedHir {
+    return lower_package_tokens_with_file_origins(asts, streams, exports, upstream_hirs, target, sdk_origin, DomainVec[u8].new(), imports)
+}
+
+fn hir_attr_is_transferable_from_upstream(key: String) -> bool {
+    if starts_with(key, "#") { return false }
+    if starts_with(key, "$") {
+        // Only link-symbol-keyed semantic summaries may cross packages.
+        // Local DefId/ExprId/TypeId/LocalId-keyed attributes (including
+        // `$impl_trait_effects_of$`) must never leak across HIR pools.
+        return starts_with(key, "$ret_src_mask$") ||
+               starts_with(key, "$out_src_mask$") ||
+               starts_with(key, "$ret_src_cond_v1$") ||
+               starts_with(key, "$forward_view$") ||
+               starts_with(key, "$published_effects$") ||
+               starts_with(key, "$view_pkg$") ||
+               starts_with(key, "$view_sym$") ||
+               starts_with(key, "$view_path$")
+    }
+    return true
+}
+
+fn lower_package_tokens_with_file_origins(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
+                                          exports: PkgExports, upstream_hirs: DomainVec[TypedHir],
+                                          target: HirTargetLayout, sdk_origin: u8,
+                                          file_sdk_origins: DomainVec[u8], imports: Option[DomainVec[HirDependencyImport]]) -> TypedHir {
+    let mut hir = TypedHir.new("")
+    hir.file_sdk_origins = file_sdk_origins
+    hir.module.target_ptr_size = target.ptr_size
+    hir.module.sdk_origin = sdk_origin
+    hir.module.test_package = target.test_package
+    let mut ctx = HirResolveContext.new(target)
+    ctx.dependency_imports = imports
+    hir = hir_run_resolve_passes(asts, streams, hir, ctx, exports)
+    // Compute verified compiler source origin before effect and borrow passes.
+    hir.module.stage1_source = is_stage1_source(hir.module.pkg_name, asts)
+    // Imported wire annotations must be available during derive expansion.
+    for src in upstream_hirs {
+        let keys = src.attributes.keys()
+        for key in keys {
+            if !hir_attr_is_transferable_from_upstream(key) { continue }
+            if let Some(value) = src.attributes.get(key) { let _ = hir.attributes.insert(key, value) }
+        }
+    }
+    if target.trusted_pure_ffi_csv != "" {
+        let _ = hir.attributes.insert("$trusted_pure_ffi_csv$", target.trusted_pure_ffi_csv)
+    }
+    let (hir2, syn_arena_opt, syn_stream_opt) = hir_run_derive_pass(asts, streams, hir, ctx)
+    hir = hir2
+    // Restore declaration effects before either check path propagates suspension.
+    for arena in asts {
+        if arena.published_summary == "" { continue }
+        hir_import_callables(hir, arena.published_summary, target) catch err {
+            hir.diags.error("KFCT0003", arena.node(arena.root).span, err + "; rebuild dependency")
+        }
+    }
+    if let Some(syn_arena) = syn_arena_opt {
+        let work_asts = DomainVec[AstArena].with_capacity(asts.len() + 1)
+        let mut wi: i64 = 0
+        while wi < asts.len() { work_asts.push(asts.index_get(wi)); wi += 1 }
+        work_asts.push(syn_arena)
+        let work_streams = DomainVec[SyntaxTokenStream].with_capacity(streams.len() + 1)
+        wi = 0
+        while wi < streams.len() { work_streams.push(streams.index_get(wi)); wi += 1 }
+        if let Some(syn_stream) = syn_stream_opt {
+            if work_streams.len() == asts.len() { work_streams.push(syn_stream) }
+        }
+        hir = check_package_with_templates(work_asts, work_streams, hir, ctx, upstream_hirs)
+        syn_arena.destroy()
+        if let Some(syn_stream) = syn_stream_opt { syn_stream.destroy() }
+    } else {
+        hir = check_package_with_templates(asts, streams, hir, ctx, upstream_hirs)
+    }
+    ctx.destroy()
+    // The check pass refreshes exports. Mix the wire facts into its final digest.
+    for arena in asts {
+        if arena.published_summary == "" { continue }
+        hir.exports.exports_digest = fnv_mix_str(hir.exports.exports_digest, arena.published_summary)
+    }
+    hir = check_borrows(hir, target)
+    if !hir_is_trusted_std_pkg(hir.module.pkg_name) { hir = hir_run_perf_lint_pass(hir) }
+    return hir
+}
+
+pub fn hir_validate_unsafe_policy(hir: TypedHir, explicit: bool, allow_ffi: bool, allow_mem: bool) -> void {
+    if !explicit { return }
+    let mut i: i64 = 0
+    while i < hir.exprs.len() {
+        let e = hir.exprs.index_get(i)
+        if e.kind == HIR_EXPR_UNSAFE {
+            let ukind = e.data1
+            if !allow_ffi && !allow_mem {
+                hir.diags.error("E0980", e.span, "unsafe block is disallowed by mod.kova allow_unsafe policy")
+            } else if allow_ffi && !allow_mem {
+                if ukind == HIR_UNSAFE_MEM || ukind == HIR_UNSAFE_UNQUALIFIED {
+                    hir.diags.error("E0981", e.span,
+                        "unsafe(mem) is disallowed by mod.kova allow_unsafe: [\"ffi\"]; use Top-Down Managers (ScopeArena, ObjectPool, LocalHandle/SharedHandle, EpochDomain, PinnedBuffer) instead")
+                }
+            } else if !allow_ffi && allow_mem {
+                if ukind == HIR_UNSAFE_FFI {
+                    hir.diags.error("E0982", e.span,
+                        "unsafe(ffi) is disallowed by mod.kova allow_unsafe: [\"mem\"]; add \"ffi\" to mod.kova allow_unsafe to permit FFI blocks")
+                } else if ukind == HIR_UNSAFE_UNQUALIFIED {
+                    hir.diags.warn("W0950", e.span,
+                        "bare `unsafe` block in a package with explicit `allow_unsafe`; specify `unsafe(ffi)` or `unsafe(mem)`")
+                }
+            } else if ukind == HIR_UNSAFE_UNQUALIFIED {
+                hir.diags.warn("W0950", e.span,
+                    "bare `unsafe` block in a package with explicit `allow_unsafe`; specify `unsafe(ffi)` or `unsafe(mem)`")
+            }
+        }
+        i += 1
+    }
+}
+
+pub fn lower_ast_to_hir(asts: DomainVec[AstArena], exports: PkgExports, target: HirTargetLayout) -> TypedHir {
+    let empty_streams = DomainVec[SyntaxTokenStream].new()
+    return lower_ast_with_tokens_to_hir(asts, empty_streams, exports, target)
+}
+
+pub fn lower_ast_to_hir_with_templates(asts: DomainVec[AstArena], exports: PkgExports,
+                                       upstream_hirs: DomainVec[TypedHir], target: HirTargetLayout) -> TypedHir {
+    return lower_package_hir(asts, exports, upstream_hirs, target, HIR_SOURCE_USER)
+}
+
+pub fn lower_package_hir(asts: DomainVec[AstArena], exports: PkgExports,
+                         upstream_hirs: DomainVec[TypedHir], target: HirTargetLayout, sdk_origin: u8) -> TypedHir {
+    let empty_origins = DomainVec[u8].new()
+    return lower_package_hir_with_file_origins(asts, exports, upstream_hirs, target, sdk_origin, empty_origins, None)
+}
+
+pub fn lower_package_hir_with_file_origins(asts: DomainVec[AstArena], exports: PkgExports,
+                                           upstream_hirs: DomainVec[TypedHir], target: HirTargetLayout, sdk_origin: u8,
+                                           file_sdk_origins: DomainVec[u8], imports: Option[DomainVec[HirDependencyImport]]) -> TypedHir {
+    let empty_streams = DomainVec[SyntaxTokenStream].new()
+    return lower_package_tokens_with_file_origins(asts, empty_streams, exports, upstream_hirs, target, sdk_origin, file_sdk_origins, imports)
+}
+
+pub fn lower_package_hir_with_imports(asts: DomainVec[AstArena], exports: PkgExports,
+                                     upstream_hirs: DomainVec[TypedHir], target: HirTargetLayout,
+                                     sdk_origin: u8, imports: DomainVec[HirDependencyImport]) -> TypedHir {
+    let empty_streams = DomainVec[SyntaxTokenStream].new()
+    return lower_package_tokens(asts, empty_streams, exports, upstream_hirs, target, sdk_origin, Some(imports))
+}
+
+pub fn lower_source_to_hir(src: String, file: String, file_id: u16,
+                           exports: PkgExports, target: HirTargetLayout) -> TypedHir {
+    let stream = lex_syntax_source(src, file, file_id)
+    let arena = parse_syntax_tokens(stream, 0, file_id)
+    let asts = DomainVec[AstArena].with_capacity(1)
+    let streams = DomainVec[SyntaxTokenStream].with_capacity(1)
+    asts.push(arena)
+    streams.push(stream)
+    let hir = lower_ast_with_tokens_to_hir(asts, streams, exports, target)
+    arena.destroy()
+    stream.destroy()
+    return hir
+}

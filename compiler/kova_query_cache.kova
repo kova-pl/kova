@@ -764,7 +764,7 @@ fn decode_pkg_exports_tables(mut r: KqcReader, exports: PkgExports, cgus: Domain
 
 // ── Atomic Per-Package Disk Cache I/O & Cold-Start Hydration ──────────────────
 
-pub fn cache_pkg_stem(pkg_name: String, input_digest: u64) -> String {
+pub fn cache_pkg_stem_for_test(pkg_name: String, input_digest: u64, test_package: String) -> String {
     let b = buf_new()
     let n = str_len(pkg_name)
     let mut i: i64 = 0
@@ -778,13 +778,18 @@ pub fn cache_pkg_stem(pkg_name: String, input_digest: u64) -> String {
         i += 1
     }
     buf_push_byte(b, 45)
-    if pkg_name != "" && pkg_name == unsafe { keel_env_get("KOVA_TEST_PACKAGE") } { buf_push_str(b, "test-v3-") }
+    let effective_test_pkg = if test_package != "" { test_package } else { unsafe { keel_env_get("KOVA_TEST_PACKAGE") } }
+    if pkg_name != "" && pkg_name == effective_test_pkg { buf_push_str(b, "test-v3-") }
     buf_push_str(b, query_u64_hex(input_digest))
     return buf_as_str(b)
 }
 
-fn cache_pkg_identity_stem(pkg_name: String) -> String {
-    return cache_pkg_stem(pkg_name, 0) + ".identity"
+pub fn cache_pkg_stem(pkg_name: String, input_digest: u64) -> String {
+    return cache_pkg_stem_for_test(pkg_name, input_digest, "")
+}
+
+fn cache_pkg_identity_stem(pkg_name: String, test_package: String) -> String {
+    return cache_pkg_stem_for_test(pkg_name, 0, test_package) + ".identity"
 }
 
 fn cache_encode_pkg_identity_v2(decl_index_digest: u64, body_hashes: BodyHashMap,
@@ -878,7 +883,8 @@ fn cache_decode_pkg_identity_v2(bytes: DomainBytes) -> Result[(u64, BodyHashMap,
 // Verify that the persisted KID2 `.identity` sidecar for `pkg_name` matches
 // `expected_decl_index` AND the exact current upstream `(pkg_name, exports_digest)` set.
 pub fn cache_identity_upstreams_match(cache_dir: String, pkg_name: String, expected_decl_index: u64,
-                                      cur_up_names: DomainVec[String], cur_up_digests: DomainVec[u64]) -> bool {
+                                      cur_up_names: DomainVec[String], cur_up_digests: DomainVec[u64],
+                                      test_package: String) -> bool {
     if str_eq(cache_dir, "") || expected_decl_index == 0 { return false }
     if cur_up_names.len() != cur_up_digests.len() { return false }
     let fs = match BuildCacheFs.open(cache_dir) {
@@ -886,7 +892,7 @@ pub fn cache_identity_upstreams_match(cache_dir: String, pkg_name: String, expec
         Err(_) => { return false },
     }
     defer fs.destroy()
-    let path = cache_pkg_identity_stem(pkg_name)
+    let path = cache_pkg_identity_stem(pkg_name, test_package)
     if !fs.is_file(path) { return false }
     let bytes = match fs.read_bytes(path, builtin.bitcast[i64](KQ_CACHE_MAX_FILE_BYTES)) {
         Ok(value) => value,
@@ -931,7 +937,7 @@ fn hydrate_pkg_identity_from_cache(cache_dir: String, db: QueryDb, pkg_id: u32) 
     }
     defer fs.destroy()
     let pkg = db.pkgs.index_get(idx)
-    let path = cache_pkg_identity_stem(pkg.pkg_name)
+    let path = cache_pkg_identity_stem(pkg.pkg_name, db.config().target.test_package)
     if !fs.is_file(path) { return }
     let bytes = match fs.read_bytes(path, builtin.bitcast[i64](KQ_CACHE_MAX_FILE_BYTES)) {
         Ok(value) => value,
@@ -1025,7 +1031,7 @@ pub fn flush_pkg_to_cache(cache_dir: String, db: QueryDb, pkg_id: u32) -> Result
     let Some(input_digest) = compute_pkg_cache_input_digest(db, pkg_id) else {
         return Err("cache: missing upstream exports for " + rec.pkg_name)
     }
-    let stem = cache_pkg_stem(rec.pkg_name, input_digest)
+    let stem = cache_pkg_stem_for_test(rec.pkg_name, input_digest, db.config().target.test_package)
     let pkg_decl_index = db.pkg_decl_indexes.index_get(idx)
     let pkg_body_hashes = db.pkg_body_hashes.index_get(idx)
     let sidecar_bytes = encode_pkg_exports_sidecar_with_identity(
@@ -1054,7 +1060,7 @@ pub fn flush_pkg_to_cache(cache_dir: String, db: QueryDb, pkg_id: u32) -> Result
     }
     let identity = cache_encode_pkg_identity_v2(pkg_decl_index.digest, pkg_body_hashes, up_names, up_digests)?
     defer identity.drop()
-    cache_write_domain_bytes(fs, cache_pkg_identity_stem(rec.pkg_name), identity)?
+    cache_write_domain_bytes(fs, cache_pkg_identity_stem(rec.pkg_name, db.config().target.test_package), identity)?
     return Ok(stem)
 }
 
@@ -1085,7 +1091,7 @@ pub fn hydrate_pkg_from_cache(cache_dir: String, db: QueryDb, pkg_id: u32) -> Re
     let Some(input_digest) = compute_pkg_cache_input_digest(db, pkg_id) else {
         return Ok(false)
     }
-    let stem = cache_pkg_stem(rec.pkg_name, input_digest)
+    let stem = cache_pkg_stem_for_test(rec.pkg_name, input_digest, db.config().target.test_package)
     let bpir_rel = stem + ".bpir"
     let exp_rel = stem + ".exports"
 

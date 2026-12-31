@@ -20,6 +20,7 @@ LLVM_IR_LOWER = REPO_ROOT / "compiler" / "llvm_ir_lower.kova"
 LLVM_LOWER_CGU = REPO_ROOT / "compiler" / "llvm_lower_cgu.kova"
 LLVM_LOWER_LINK = REPO_ROOT / "compiler" / "llvm_lower_link.kova"
 QBUILD = REPO_ROOT / "compiler" / "kova_query_build.kova"
+QBUILD_CAS = REPO_ROOT / "compiler" / "kova_query_build_cas.kova"
 LLVM_BRIDGE_CPP = REPO_ROOT / "compiler" / "backend" / "llvm" / "bridge" / "llvm_bridge.cpp"
 
 
@@ -48,6 +49,7 @@ class DogfoodF1APart2ContractTests(unittest.TestCase):
         cls.llvm_lower_cgu = LLVM_LOWER_CGU.read_text(encoding="utf-8")
         cls.llvm_lower_link = LLVM_LOWER_LINK.read_text(encoding="utf-8")
         cls.qbuild = QBUILD.read_text(encoding="utf-8")
+        cls.qbuild_cas = QBUILD_CAS.read_text(encoding="utf-8")
         cls.bridge_cpp = LLVM_BRIDGE_CPP.read_text(encoding="utf-8")
 
     def test_cli_schema_and_validation(self) -> None:
@@ -158,7 +160,7 @@ class DogfoodF1APart2ContractTests(unittest.TestCase):
         self.assertIn('args.push("--strip-all")', wasm)
 
     def test_strip_diagnostics_disables_split_dwarf(self) -> None:
-        want_split = _fn_body(self.qbuild, "fn qbuild_want_split_dwarf(")
+        want_split = _fn_body(self.qbuild_cas, "fn qbuild_want_split_dwarf(")
         self.assertIn("if cfg.strip_diagnostics { return false }", want_split)
 
         ir_build = _fn_body(self.llvm_ir_lower, "pub fn lil_backend_build_cbpir(")
@@ -172,8 +174,9 @@ class DogfoodF1APart2ContractTests(unittest.TestCase):
         self.assertIn('qbuild_archive_identity("full", libs.full)', rt_id)
 
         rt_pos = self.qbuild.index("fn qbuild_resolve_runtime_identity(")
-        rt_call_pos = self.qbuild.index("let (rt_compact_path, rt_cache_id) = if need_native_rt")
-        noop_call_pos = self.qbuild.index("qbuild_try_noop_fastpath(cas_root,")
+        dispatch_pos = self.qbuild.index("fn qbuild_dispatch_inner(")
+        rt_call_pos = self.qbuild.index("let (rt_compact_path, rt_cache_id) = if need_native_rt", dispatch_pos)
+        noop_call_pos = self.qbuild.index("qbuild_try_noop_fastpath_locked(", dispatch_pos)
         self.assertLess(rt_pos, rt_call_pos)
         self.assertLess(rt_call_pos, noop_call_pos)
 
@@ -212,7 +215,7 @@ class DogfoodF1APart2ContractTests(unittest.TestCase):
         self.assertIn("(cfg.opt_level >= 2) && !options->sanitizer", self.bridge_cpp)
 
     def test_cache_keys_include_all_size_flags(self) -> None:
-        shard_key = _fn_body(self.qbuild, "fn qbuild_shard_cache_key_ext(")
+        shard_key = _fn_body(self.qbuild_cas, "fn qbuild_shard_cache_key_ext(")
         for token in (r"\nsize=1", r"\nstrip_diag=1", r"\ncompact_rt=1", r"\ncrt="):
             self.assertIn(token, shard_key)
 
