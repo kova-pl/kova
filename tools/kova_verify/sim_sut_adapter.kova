@@ -7,7 +7,7 @@ import std.crypto.{blake3_hex, sha256_hex}
 import std.json.{JsonBuilder}
 import std.fmt.{fmt_i64, fmt_u64}
 import broken_lock.{BrokenLock}
-import json_ast.{JsonArena, json_parse_doc, j_get, j_get_str, j_get_int, j_at, j_len, j_kind, J_OBJ}
+import json_ast.{JsonArena, json_parse_doc, j_get, j_get_str, j_get_int, j_at, j_len, j_kind, j_get_bool, J_BOOL, J_OBJ}
 import sys_model.{SystemModel}
 import tla_emit.{Artifacts, model_sections, operator_name}
 
@@ -352,6 +352,24 @@ fn expected(a: JsonArena, v: i64, name: String) -> Result[SimValue,String] {
     return Ok(boolean(name,value == "TRUE"))
 }
 
+fn lock_operator(m: SystemModel, kind: String, op: String) -> bool {
+    for rule in m.rules.as_slice() {
+        if operator_name(rule) != op { continue }
+        if kind == "DEADLOCK" { return m.deadlock && rule.kind == "actions" }
+        let exclusive = kind == "INVARIANT" && rule.kind == "invariants" && op == "I_Exclusive"
+        let free = kind == "LIVENESS" && rule.kind == "liveness" && op == "L_FreeAgain"
+        if !exclusive && !free { return false }
+        // The two compiled monitors implement exactly these boolean predicates.
+        if exclusive && j_len(m.doc,rule.predicate) != 1 { return false }
+        let pair = if exclusive { j_get(m.doc,rule.predicate,"not") } else { rule.predicate }
+        return j_kind(m.doc,pair) == J_OBJ && j_len(m.doc,pair) == 2 &&
+            j_kind(m.doc,j_get(m.doc,pair,"alice")) == J_BOOL &&
+            j_kind(m.doc,j_get(m.doc,pair,"bob")) == J_BOOL &&
+            j_get_bool(m.doc,pair,"alice") == exclusive && j_get_bool(m.doc,pair,"bob") == exclusive
+    }
+    return false
+}
+
 pub fn replay_lock(raw: String, m: SystemModel, files: Artifacts, diagnostic: String) -> Result[String,String] {
     let mut adapter = resolve_lock(raw,m,files)?
     let a = json_parse_doc(diagnostic)?
@@ -361,7 +379,7 @@ pub fn replay_lock(raw: String, m: SystemModel, files: Artifacts, diagnostic: St
     let back = j_get_int(a,a.root,"back_to_state")
     if j_get_str(a,a.root,"schema") != "kova.tlc.diagnostic.v1" || j_len(a,states) < 1 ||
         back < 0 || back > j_len(a,states) || (kind != "LIVENESS" && back != 0) ||
-        (kind == "INVARIANT" && op != "I_Exclusive") { return Err("invalid lock trace") }
+        !lock_operator(m,kind,op) { return Err("invalid lock trace") }
     let mut steps = Vec[SimTraceState].new()
     for i in 0..j_len(a,states) {
         let st = j_at(a,states,i)
@@ -389,17 +407,15 @@ pub fn replay_lock(raw: String, m: SystemModel, files: Artifacts, diagnostic: St
         let action = j_get_str(map,cycle,"close_action")
         let mut resolved = action == "Stuttering" && adapter.stutter
         let mut mapped = true
-        let mut property_found = false
         for rule in m.rules.as_slice() {
             if rule.kind == "actions" && operator_name(rule) == action { resolved = true }
-            if rule.kind == "liveness" && operator_name(rule) == op { property_found = true }
             if rule.fair {
                 let fair_name = operator_name(rule)
                 if j_get(map,j_get(map,map.root,"actions"),fair_name) < 0 { mapped = false }
                 weak_fair.push(fair_name)
             }
         }
-        if mapped && resolved && property_found && j_get_str(map,cycle,"diagnostic_sha256") == sha256_hex(diagnostic) &&
+        if mapped && resolved && j_get_str(map,cycle,"diagnostic_sha256") == sha256_hex(diagnostic) &&
             j_get_str(map,cycle,"fairness_digest") == fairness {
             close = action
             bound = true

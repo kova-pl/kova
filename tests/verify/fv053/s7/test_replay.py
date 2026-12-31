@@ -80,6 +80,21 @@ class Replay(unittest.TestCase):
             incomplete = self.invoke("sim-replay", model, log, path)
             self.assertEqual(incomplete["status"], "inconclusive_liveness_replay")
 
+    def test_missing_or_incompatible_invariant(self):
+        model = self.out / "model.json"
+        path = self.out / "map.json"
+        evidence = self.out / "evidence"
+        for name in ("Other", "Exclusive"):
+            descriptor = json.loads(MODEL.read_bytes())
+            descriptor["invariants"][0].update(name=name, predicate={"alice": True})
+            model.write_text(json.dumps(descriptor))
+            self.invoke("check", model, "--emit-only", "--out", evidence)
+            mapping = json.loads((HERE / "broken.json").read_bytes())
+            mapping["model_sha256"] = json.loads((evidence / "binding.json").read_bytes())["model_sha256"]
+            mapping["sourcemap_sha256"] = hashlib.sha256((evidence / "sourcemap.json").read_bytes()).hexdigest()
+            path.write_text(json.dumps(mapping))
+            self.assertEqual(self.invoke("sim-replay", model, LOG, path, code=2)["code"], "SV_REPLAY")
+
     def test_reject_semantic_extensions(self):
         machine = dict(struct="Lock", field="state", initial="Free", states=["Free", "Held"],
                        transitions=[{"from": "Free", "to": "Held"}])
