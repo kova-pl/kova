@@ -49,6 +49,77 @@ fn eff_base_type_def_id(hir: TypedHir, tid: TypeId) -> DefId {
     return HIR_NONE
 }
 
+fn eff_type_contains_secret(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
+    if tid == HIR_NONE || depth > 12 { return false }
+    let row = hir.pool.type_row(tid)
+    if str_eq(hir.pool.sym_text(row.name_sym), "SecretString") { return true }
+    if row.kind == HIR_TY_REF || row.kind == HIR_TY_PTR || row.kind == HIR_TY_PTR_MUT ||
+       row.kind == HIR_TY_OPT || row.kind == HIR_TY_SLICE || row.kind == HIR_TY_SLICE_MUT ||
+       row.kind == HIR_TY_ARRAY || row.kind == HIR_TY_MAYBE_UNINIT {
+        if row.first != HIR_NONE && eff_type_contains_secret(hir, row.first, depth + 1) { return true }
+    }
+    if row.kind == HIR_TY_RES && row.second != HIR_NONE &&
+       eff_type_contains_secret(hir, row.second, depth + 1) { return true }
+    if (row.kind == HIR_TY_TUPLE || row.kind == HIR_TY_ERRUNION ||
+        row.kind == HIR_TY_STRUCT || row.kind == HIR_TY_ENUM) && row.extra_len > 0 {
+        let mut gi: i64 = 0
+        while gi < hir_i64(row.extra_len) {
+            let at = hir_i64(row.extra_start) + gi
+            if at < hir.pool.extra_u32.len() {
+                let et = hir.pool.extra_u32.index_get(at)
+                if et != HIR_NONE && eff_type_contains_secret(hir, et, depth + 1) { return true }
+            }
+            gi += 1
+        }
+    }
+    let def = row.def_id
+    if def == HIR_NONE || hir_i64(def) >= hir.types.len() { return false }
+    let td = hir.types.index_get(hir_i64(def))
+    if hir.attributes.contains(hir_attr_prefix(hir, td, "") + "sensitive") { return true }
+    if td.kind == HIR_TY_STRUCT {
+        let mut fi: i64 = 0
+        while fi < hir_i64(td.field_len) {
+            let f = hir.fields.index_get(hir_i64(td.field_start) + fi)
+            let fname = hir.pool.sym_text(f.name_sym)
+            if hir.attributes.contains(hir_attr_prefix(hir, td, fname) + "sensitive") { return true }
+            if eff_type_contains_secret(hir, f.type_id, depth + 1) { return true }
+            fi += 1
+        }
+    } else if td.kind == HIR_TY_ENUM {
+        let mut vi: i64 = 0
+        while vi < hir_i64(td.variant_len) {
+            let v = hir.variants.index_get(hir_i64(td.variant_start) + vi)
+            let vname = hir.pool.sym_text(v.name_sym)
+            if hir.attributes.contains(hir_attr_prefix(hir, td, vname) + "sensitive") { return true }
+            let mut pi: i64 = 0
+            while pi < hir_i64(v.payload_len) {
+                let ptid = hir.extra_u32.index_get(hir_i64(v.payload_start) + pi)
+                if eff_type_contains_secret(hir, ptid, depth + 1) { return true }
+                pi += 1
+            }
+            vi += 1
+        }
+    }
+    return false
+}
+
+fn eff_field_access_is_secret(hir: TypedHir, recv_tid: TypeId, fname: String) -> bool {
+    let def = eff_base_type_def_id(hir, recv_tid)
+    if def == HIR_NONE || hir_i64(def) >= hir.types.len() { return false }
+    let td = hir.types.index_get(hir_i64(def))
+    if td.kind != HIR_TY_STRUCT { return false }
+    let mut fi: i64 = 0
+    while fi < hir_i64(td.field_len) {
+        let f = hir.fields.index_get(hir_i64(td.field_start) + fi)
+        if str_eq(hir.pool.sym_text(f.name_sym), fname) {
+            if hir.attributes.contains(hir_attr_prefix(hir, td, fname) + "sensitive") { return true }
+            return eff_type_contains_secret(hir, f.type_id, 0)
+        }
+        fi += 1
+    }
+    return false
+}
+
 fn eff_is_generic_template(hir: TypedHir, fn_idx: i64) -> bool {
     if fn_idx < 0 || fn_idx >= hir.funcs.len() { return false }
     let f = hir.funcs.index_get(fn_idx)
@@ -502,6 +573,9 @@ struct EffScanState {
     direct_panic: DomainVec[bool],
     direct_panic_reason: DomainVec[String],
     direct_panic_span: DomainVec[AstSpan],
+    direct_secret: DomainVec[bool],
+    direct_secret_reason: DomainVec[String],
+    direct_secret_span: DomainVec[AstSpan],
     edge_from: DomainVec[i64],
     edge_to: DomainVec[i64],
     edge_span: DomainVec[AstSpan],
@@ -606,6 +680,25 @@ fn eff_mark_panic(st: EffScanState, fn_idx: i64, reason: String, span: AstSpan) 
               str_eq(st.direct_panic_reason.index_get(fn_idx), "closure body panic") {
         let mut dr = st.direct_panic_reason
         let mut dsp = st.direct_panic_span
+        dr.index_set(fn_idx, reason)
+        if eff_span_is_valid(span) { dsp.index_set(fn_idx, span) }
+    }
+}
+
+fn eff_mark_secret(st: EffScanState, fn_idx: i64, reason: String, span: AstSpan) -> void {
+    if fn_idx < 0 || fn_idx >= st.direct_secret.len() { return }
+    let owner_fid = st.fn_file_id.index_get(fn_idx)
+    if !st.direct_secret.index_get(fn_idx) {
+        let mut ds = st.direct_secret
+        let mut dr = st.direct_secret_reason
+        let mut dsp = st.direct_secret_span
+        ds.index_set(fn_idx, true)
+        dr.index_set(fn_idx, reason)
+        dsp.index_set(fn_idx, span)
+    } else if eff_span_earlier_for_file(span, st.direct_secret_span.index_get(fn_idx), owner_fid) ||
+              str_eq(st.direct_secret_reason.index_get(fn_idx), "") {
+        let mut dr = st.direct_secret_reason
+        let mut dsp = st.direct_secret_span
         dr.index_set(fn_idx, reason)
         if eff_span_is_valid(span) { dsp.index_set(fn_idx, span) }
     }
@@ -1466,6 +1559,14 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
                 if !str_eq(ctx_slot, "") {
                     eff_mark_io(st, owner_idx, ctx_slot, e.span)
                 }
+                if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.exprs.len() {
+                    let recv_e = hir.exprs.index_get(hir_i64(e.data0))
+                    let fname = hir.pool.sym_text(e.data1)
+                    if eff_type_contains_secret(hir, e.type_id, 0) ||
+                       eff_field_access_is_secret(hir, recv_e.type_id, fname) {
+                        eff_mark_secret(st, owner_idx, "read of @secret field `" + fname + "`", e.span)
+                    }
+                }
                 if e.data0 != HIR_NONE { expr_work.push(e.data0) }
             } else if e.kind == HIR_EXPR_SELECT {
                 eff_mark_io(st, owner_idx, "select", e.span)
@@ -1598,7 +1699,11 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
                     let callee_idx = hir_i64(e.data0)
                     let cfn = hir.funcs.index_get(callee_idx)
                     let cname = hir.pool.sym_text(cfn.name_sym)
+                    let callee_redacts = hir.attributes.contains("$fn_redacts$" + hir_fmt_i64(hir_i64(cfn.def_id)))
                     eff_add_edge(st, owner_idx, callee_idx, e.span, "", n)
+                    if (cfn.effect_flags & HIR_EFF_SECRET) != 0 && !callee_redacts {
+                        eff_mark_secret(st, owner_idx, "call to @secret function `" + cname + "`", e.span)
+                    }
                     if eff_is_print_name(cname) {
                         eff_mark_io(st, owner_idx, cname, e.span)
                     }
@@ -1621,6 +1726,10 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
                     let mut ai: i64 = 0
                     while ai < alen && (astart + ai) < hir.extra_u32.len() {
                         let ae_id = hir.extra_u32.index_get(astart + ai)
+                        if !callee_redacts && ae_id != HIR_NONE && hir_i64(ae_id) < hir.exprs.len() &&
+                           eff_type_contains_secret(hir, hir.exprs.index_get(hir_i64(ae_id)).type_id, 0) {
+                            eff_mark_secret(st, owner_idx, "passing @secret value to `" + cname + "`", e.span)
+                        }
                         let is_eff_param = eff_mask != 0 && ai < 64 && (eff_mask & (1 << builtin.bitcast[u64](ai))) != 0
                         if is_eff_param {
                             let eff_cname = if orig_callee_idx >= 0 {
@@ -1891,6 +2000,9 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
                     k += 1
                 }
             } else if e.kind == HIR_EXPR_FIELD_OP {
+                if eff_type_contains_secret(hir, e.type_id, 0) {
+                    eff_mark_secret(st, owner_idx, "projection of @secret value", e.span)
+                }
                 if e.data0 != HIR_NONE { expr_work.push(e.data0) }
                 if e.data1 != HIR_NONE { expr_work.push(e.data1) }
                 if e.data2 != HIR_NONE { expr_work.push(e.data2) }
@@ -2449,6 +2561,9 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
         direct_panic: DomainVec[bool].with_capacity(n + 1),
         direct_panic_reason: DomainVec[String].with_capacity(n + 1),
         direct_panic_span: DomainVec[AstSpan].with_capacity(n + 1),
+        direct_secret: DomainVec[bool].with_capacity(n + 1),
+        direct_secret_reason: DomainVec[String].with_capacity(n + 1),
+        direct_secret_span: DomainVec[AstSpan].with_capacity(n + 1),
         edge_from: DomainVec[i64].with_capacity(n * 2 + 16),
         edge_to: DomainVec[i64].with_capacity(n * 2 + 16),
         edge_span: DomainVec[AstSpan].with_capacity(n * 2 + 16),
@@ -2476,6 +2591,9 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
         st.direct_panic.push(false)
         st.direct_panic_reason.push("")
         st.direct_panic_span.push(empty_sp)
+        st.direct_secret.push(false)
+        st.direct_secret_reason.push("")
+        st.direct_secret_span.push(empty_sp)
         i += 1
     }
 
@@ -2685,6 +2803,7 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
     let impure = DomainVec[bool].with_capacity(n)
     let may_suspend = DomainVec[bool].with_capacity(n)
     let may_panic = DomainVec[bool].with_capacity(n)
+    let may_secret = DomainVec[bool].with_capacity(n)
     let work = DomainVec[i64].with_capacity(n + 1)
 
     eff_propagate_dim(n, st.direct_io, rev_head, rev_next, rev_src, may_io, work)
@@ -2692,6 +2811,7 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
     eff_propagate_dim(n, st.direct_impure, rev_head, rev_next, rev_src, impure, work)
     eff_propagate_dim(n, st.direct_suspend, rev_head, rev_next, rev_src, may_suspend, work)
     eff_propagate_dim(n, st.direct_panic, rev_head, rev_next, rev_src, may_panic, work)
+    eff_propagate_dim(n, st.direct_secret, rev_head, rev_next, rev_src, may_secret, work)
     work.destroy()
 
     // Phase 4: Persist all propagated 5D lattice summary bits onto `hir.funcs` for `PkgExports`.
@@ -2754,6 +2874,8 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
     while i < n {
         let f = hir.funcs.index_get(i)
         if !f.is_imported && !f.is_extern {
+            let is_obs_probe = (f.effect_flags & HIR_EFF_OBS_PROBE) != 0
+            let mut obs_probe_secret_reported = false
             let mut orig_io_reported = false
             let mut orig_alloc_reported = false
             let mut orig_impure_reported = false
@@ -2774,7 +2896,7 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
                     }
                 }
             }
-            if (f.effect_flags & HIR_EFF_NO_ALLOC) != 0 && may_alloc.index_get(i) && !orig_alloc_reported {
+            if !is_obs_probe && (f.effect_flags & HIR_EFF_NO_ALLOC) != 0 && may_alloc.index_get(i) && !orig_alloc_reported {
                 let (chain, diag_span) = eff_build_call_chain_and_span(
                     hir, i, f.span, st.direct_alloc, st.direct_alloc_reason, st.direct_alloc_span,
                     may_alloc, fwd_head, fwd_next, fwd_dst, fwd_span, st.edge_via)
@@ -2820,7 +2942,7 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
                     edge = fwd_next.index_get(edge)
                 }
             }
-            if (f.effect_flags & HIR_EFF_NO_IO) != 0 && may_io.index_get(i) && !orig_io_reported {
+            if !is_obs_probe && (f.effect_flags & HIR_EFF_NO_IO) != 0 && may_io.index_get(i) && !orig_io_reported {
                 let (chain, diag_span) = eff_build_call_chain_and_span(
                     hir, i, f.span, st.direct_io, st.direct_io_reason, st.direct_io_span,
                     may_io, fwd_head, fwd_next, fwd_dst, fwd_span, st.edge_via)
@@ -2835,7 +2957,7 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
                 let mut rio = reported_io
                 rio.index_set(i, true)
             }
-            if (f.effect_flags & HIR_EFF_NO_PANIC) != 0 && may_panic.index_get(i) && !orig_panic_reported {
+            if !is_obs_probe && (f.effect_flags & HIR_EFF_NO_PANIC) != 0 && may_panic.index_get(i) && !orig_panic_reported {
                 let (chain, diag_span) = eff_build_call_chain_and_span(
                     hir, i, f.span, st.direct_panic, st.direct_panic_reason, st.direct_panic_span,
                     may_panic, fwd_head, fwd_next, fwd_dst, fwd_span, st.edge_via)
@@ -2861,7 +2983,7 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
                     }
                 }
             }
-            if !is_rt_pkg && explicit_no_susp_contract && may_suspend.index_get(i) &&
+            if !is_rt_pkg && !is_obs_probe && explicit_no_susp_contract && may_suspend.index_get(i) &&
                !reported_susp.index_get(i) && !orig_susp_reported {
                 let (chain, diag_span) = eff_build_call_chain_and_span(
                     hir, i, f.span, st.direct_suspend, st.direct_suspend_reason, st.direct_suspend_span,
@@ -2884,6 +3006,88 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
                 }
                 let mut rs = reported_susp
                 rs.index_set(i, true)
+            }
+            if is_obs_probe {
+                let probe_name = eff_display_fn_name(hir, i)
+                if (f.effect_flags & HIR_EFF_IO) != 0 {
+                    hir.diags.error("E0300", f.span,
+                        "`@obs_probe` function `" + probe_name + "` cannot declare `@io`")
+                }
+                if (f.effect_flags & HIR_EFF_MUT_GLOBAL) != 0 {
+                    hir.diags.error("E0300", f.span,
+                        "`@obs_probe` function `" + probe_name + "` cannot declare `@mut_global`")
+                }
+                if f.is_generic {
+                    hir.diags.error("E0300", f.span,
+                        "`@obs_probe` function `" + probe_name + "` cannot be generic")
+                }
+                if may_alloc.index_get(i) && !orig_alloc_reported && !reported_alloc.index_get(i) {
+                    let (chain, diag_span) = eff_build_call_chain_and_span(
+                        hir, i, f.span, st.direct_alloc, st.direct_alloc_reason, st.direct_alloc_span,
+                        may_alloc, fwd_head, fwd_next, fwd_dst, fwd_span, st.edge_via)
+                    hir.diags.error("E0300", diag_span,
+                        "`@obs_probe` function `" + probe_name + "` must satisfy `@no_alloc` (call chain: " + chain + ")")
+                    let mut ra = reported_alloc
+                    ra.index_set(i, true)
+                }
+                if may_io.index_get(i) && !orig_io_reported && !reported_io.index_get(i) {
+                    let (chain, diag_span) = eff_build_call_chain_and_span(
+                        hir, i, f.span, st.direct_io, st.direct_io_reason, st.direct_io_span,
+                        may_io, fwd_head, fwd_next, fwd_dst, fwd_span, st.edge_via)
+                    hir.diags.error("E0300", diag_span,
+                        "`@obs_probe` function `" + probe_name + "` must satisfy `@no_io` (call chain: " + chain + ")")
+                    let mut rio = reported_io
+                    rio.index_set(i, true)
+                }
+                if may_panic.index_get(i) && !orig_panic_reported && !reported_panic.index_get(i) {
+                    let (chain, diag_span) = eff_build_call_chain_and_span(
+                        hir, i, f.span, st.direct_panic, st.direct_panic_reason, st.direct_panic_span,
+                        may_panic, fwd_head, fwd_next, fwd_dst, fwd_span, st.edge_via)
+                    hir.diags.error("E0300", diag_span,
+                        "`@obs_probe` function `" + probe_name + "` must satisfy `@no_panic` (call chain: " + chain + ")")
+                    let mut rp = reported_panic
+                    rp.index_set(i, true)
+                }
+                if may_suspend.index_get(i) && !orig_susp_reported && !reported_susp.index_get(i) {
+                    let (chain, diag_span) = eff_build_call_chain_and_span(
+                        hir, i, f.span, st.direct_suspend, st.direct_suspend_reason, st.direct_suspend_span,
+                        may_suspend, fwd_head, fwd_next, fwd_dst, fwd_span, st.edge_via)
+                    hir.diags.error("E0300", diag_span,
+                        "`@obs_probe` function `" + probe_name + "` must satisfy `@no_suspend` (call chain: " + chain + ")")
+                    let mut rs = reported_susp
+                    rs.index_set(i, true)
+                }
+                if (f.effect_flags & HIR_EFF_SECRET) != 0 {
+                    hir.diags.error("E0295", f.span,
+                        "`@obs_probe` function `" + probe_name + "` cannot be marked `@secret`")
+                    obs_probe_secret_reported = true
+                }
+                let mut pi: i64 = 0
+                while pi < hir_i64(f.param_len) {
+                    let pidx = hir_i64(f.param_start) + pi
+                    if pidx >= hir.params.len() { break }
+                    let pm = hir.params.index_get(pidx)
+                    if eff_type_contains_secret(hir, pm.type_id, 0) {
+                        let pname = hir.pool.sym_text(pm.name_sym)
+                        hir.diags.error("E0295", f.span,
+                            "`@obs_probe` function `" + probe_name + "` parameter `" + pname +
+                            "` carries @secret data; probes cannot observe secret fields or types")
+                        obs_probe_secret_reported = true
+                    }
+                    pi += 1
+                }
+                if eff_type_contains_secret(hir, f.ret_type, 0) {
+                    hir.diags.error("E0295", f.span,
+                        "`@obs_probe` function `" + probe_name + "` cannot return @secret data")
+                    obs_probe_secret_reported = true
+                }
+                if may_secret.index_get(i) && !obs_probe_secret_reported {
+                    let (chain, diag_span) = eff_build_call_chain_and_span(
+                        hir, i, f.span, st.direct_secret, st.direct_secret_reason, st.direct_secret_span,
+                        may_secret, fwd_head, fwd_next, fwd_dst, fwd_span, st.edge_via)
+                    hir.diags.error("E0295", diag_span,
+                        "`@obs_probe` function `" + probe_name + "` may leak @secret data (call chain: " + chain + ")")
+                }
             }
             // Trait `@effects_of(cb)` impl conformance: the impl body itself (beyond its `@effects_of` callback)
             // cannot sneak hidden allocation, I/O, global mutation, suspension, or panic!
@@ -3012,6 +3216,7 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
     impure.destroy()
     may_suspend.destroy()
     may_panic.destroy()
+    may_secret.destroy()
     fwd_head.destroy()
     fwd_next.destroy()
     fwd_dst.destroy()
@@ -3035,6 +3240,9 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
     st.direct_panic.destroy()
     st.direct_panic_reason.destroy()
     st.direct_panic_span.destroy()
+    st.direct_secret.destroy()
+    st.direct_secret_reason.destroy()
+    st.direct_secret_span.destroy()
     st.edge_from.destroy()
     st.edge_to.destroy()
     st.edge_span.destroy()
