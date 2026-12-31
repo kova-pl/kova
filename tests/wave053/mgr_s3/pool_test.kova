@@ -1,0 +1,100 @@
+package manager_pool_test
+
+import std.mem.object_pool.{ObjectPool}
+import std.mem.manager_transfer.{LeasePool}
+import std.mem.{BufferBuilder}
+import std.mem.handle_core
+import std.err.{isolate}
+
+@test("reader saturation and exhausted generations never wrap")
+fn retirement() {
+    assert_eq(handle_core.add_reader(4294967293), 0)
+    let mut pool = ObjectPool[i64].new()
+    let h = pool.insert(21)
+    let last = pool.__set_slot_gen_for_test(h, 4294967295) ?? { assert(false); return }
+    assert_eq(pool.try_remove(last) catch { 0 }, 21)
+    let replacement = pool.insert(22)
+    assert_eq(pool.retired_slots(), 1)
+    assert(!pool.contains(last))
+    assert(replacement.slot_index() != h.slot_index())
+    assert_eq(pool.with_mut[i64](replacement, |mut n: i64| -> i64 { n += 1; return n }) catch { 0 }, 23)
+    assert_eq(pool.with_ref[i64](replacement, |n: i64| -> i64 { return n }) catch { 0 }, 23)
+    pool.clear()
+    assert_eq(pool.len(), 0)
+}
+
+@test("matching slot and generation in another pool do not authorize removal")
+fn handoff() {
+    let mut a = LeasePool[i64].new()
+    let mut b = LeasePool[i64].new()
+    let lease = a.insert(11) catch { assert(false); return }
+    let other = b.insert(22) catch { assert(false); return }
+    assert(!b.contains(lease))
+    match b.take(move lease) {
+        Ok(_) => assert(false),
+        Err(move returned) => assert_eq(a.take(move returned) catch { 0 }, 11),
+    }
+    assert_eq(b.take(move other) catch { 0 }, 22)
+}
+
+@test("CoW preserves the old holder and reuses the unique slab")
+fn cow() {
+    let mut builder = BufferBuilder[i64].with_ids(12, 0, 1, 8) catch { assert(false); return }
+    assert(builder.write_next(33).is_ok())
+    let block = (move builder).finish() catch { assert(false); return }
+    let old = (move block).freeze() catch { assert(false); return }
+    let writer = old.retain()
+    let mut cloned = (move writer).into_unique_block_or_clone(13) catch { assert(false); return }
+    assert_eq(cloned.alloc_id(), 13)
+    assert(cloned.set(0, 55).is_ok())
+    assert_eq(old.get(0) catch { 0 }, 33)
+    let unique = (move old).into_unique_block_or_clone(14) catch { assert(false); return }
+    assert_eq(unique.alloc_id(), 12)
+}
+
+@test("callback traps restore the previous borrow flags")
+fn unwind_borrow() {
+    let mut pool = ObjectPool[i64].new()
+    let h = pool.insert(4)
+    let address = unsafe { builtin.addr(builtin.stack_addr(pool)) }
+    let read = isolate(|| -> void {
+        let p = unsafe { ptr.from_addr[*mut ObjectPool[i64]](address) }
+        let _ = unsafe { (*p).with_ref[i64](h, |n: i64| -> i64 { assert(false); return n }) }
+    })
+    assert(read.is_err())
+    assert_eq(pool.replace(h, 5) catch { 0 }, 4)
+    let write = isolate(|| -> void {
+        let p = unsafe { ptr.from_addr[*mut ObjectPool[i64]](address) }
+        let _ = unsafe { (*p).with_mut[i64](h, |mut n: i64| -> i64 { assert(false); return n }) }
+    })
+    assert(write.is_err())
+    assert_eq(pool.try_remove(h) catch { 0 }, 5)
+}
+
+@unique
+struct Payload {
+    order: *mut i64,
+    id: i64,
+}
+
+impl Drop for Payload {
+    fn drop(move self) {
+        unsafe { *self.order = *self.order * 10 + self.id }
+        if self.id == 2 { assert_msg(false, "interrupted destruction") }
+    }
+}
+
+@test("terminal cleanup resumes after the trapping element")
+fn terminal_drop() {
+    let mut order: i64 = 0
+    let log = unsafe { builtin.stack_addr(order) }
+    let result = isolate(|| -> void {
+        let mut pool = ObjectPool[Payload].new()
+        for id in 1..4 {
+            let _ = pool.insert(Payload { order: log, id: id })
+        }
+        drop(move pool)
+    })
+    assert(result.is_err())
+    assert_eq(order, 123)
+}

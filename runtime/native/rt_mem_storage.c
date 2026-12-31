@@ -183,12 +183,14 @@ static struct {
 } obs_storage = {.warn_bytes = -1};
 #endif
 static void* dma_pins;
+static int64_t dma_orphans;
 
 void* keel_mem_pool_storage(void) { return &pool_storage; }
 #if !defined(KEEL_WASM_MINIMAL)
 void* keel_mem_obs_storage(void) { return &obs_storage; }
 #endif
 void* keel_mem_dma_slot(void) { return &dma_pins; }
+int64_t* kova_mem_dma_orphans(void) { return &dma_orphans; }
 keel_chunk_pool_t* keel_mem_pool_global(void) { return &keel_mem_global_chunks; }
 chunk_chain_t* keel_mem_pool_cached_chain(void) { return &keel_mem_cached_arena_chunks; }
 arena_cache_t** keel_mem_cache_list_slot(void) { return &keel_mem_arena_caches; }

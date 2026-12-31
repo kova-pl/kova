@@ -8,6 +8,8 @@ import stage1.kova_hir_pool.{HIR_NONE, HIR_TY_OPT, HIR_TY_ISIZE, HIR_TY_USIZE, h
 import stage1.pir.hir_to_cbpir_agg.{H2C_TOK_PLUS, H2C_TOK_MINUS, H2C_TOK_STAR,
     H2C_TOK_PLUS_EQ, H2C_TOK_MINUS_EQ, H2C_TOK_MUL_EQ}
 import stage1.pir.cbpir_format.{CBPIR_FLAG_INBOUNDS, CBPIR_FLAG_NO_OVERFLOW, CBPIR_IF_VERIFIED}
+import stage1.pir.manager_guard.{manager_guard}
+import stage1.pir.pco_manager.{specialize_manager}
 import stage1.pir.pco_plan
 import stage1.verify.proof_api
 import stage1.storage.map.{DomainMap}
@@ -81,10 +83,11 @@ pub fn pco_site(hir: TypedHir, ctx: PcoContext, fid: u32, id: u32, stmt: bool) -
     // Only aggregate Option[integer] has the payload representation used below.
     if width == 0 { return None }
     let base_ty = hir.exprs.index_get(hir_i64(lhs)).type_id
-    return Some(pco_build_site_key(
-        ctx, hir.module.pkg_name, link, fid, f.body_id, id, stmt, op, predicate,
-        lhs, rhs, hir.pool.canonical_type_key(base_ty), hir.pool.canonical_type_key(ty),
-        width, hir_int_is_signed_kind(kind)))
+    return pco_build_site_key(ctx, hir.module.pkg_name, link, fid, f.body_id,
+        (if stmt { "stmt:" } else { "expr:" }) + hir_fmt_u32(id), op, predicate,
+        hir_fmt_u32(lhs) + "/" + hir_fmt_u32(rhs),
+        hir.pool.canonical_type_key(base_ty) + "/" + hir.pool.canonical_type_key(ty),
+        width, hir_int_is_signed_kind(kind), None)
 }
 
 // Reserved compiler namespace outside the source attribute grammar. Only the
@@ -98,13 +101,46 @@ fn slot(fid: u32, id: u32, stmt: bool) -> String {
 
 pub fn pco_prepare(hir: TypedHir, ctx: PcoContext, evidence: DomainVec[PcoEvidence],
                    attrs: DomainMap[String, String]) -> bool {
-    let mut table = VerifiedFactTable.new()
+    let verifier_facts = DomainMap[String, VerifiedFactV1].new()
+    defer verifier_facts.drop()
+    let empty_providers = DomainMap[u32, ManagerProviderAuthority].new()
+    defer empty_providers.drop()
     for item in evidence {
-        let fact = item.fact
+        if manager_operation(item.fact.fact_kind) != "" { return false }
+        if verifier_facts.insert(item.fact.site_key.format(), item.fact).is_some() { return false }
+    }
+    return pco_prepare_verified(hir, ctx, verifier_facts, empty_providers, evidence, attrs)
+}
+
+// Consumes the verifier-owned fact store and independent live provider
+// authority registry directly (never reconstructed from untrusted rows).
+pub fn pco_prepare_verified(hir: TypedHir, ctx: PcoContext,
+                            verifier_facts: DomainMap[String, VerifiedFactV1],
+                            providers: DomainMap[u32, ManagerProviderAuthority],
+                            evidence: DomainVec[PcoEvidence],
+                            attrs: DomainMap[String, String]) -> bool {
+    let mut table = VerifiedFactTable.new()
+    for i in 0..verifier_facts.iter_len() {
+        let entry = verifier_facts.iter_get(i)
+        let fact = entry.value
         if !table.insert(move fact) { return false }
     }
     for item in evidence {
         let site = item.fact.site_key
+        if manager_operation(item.fact.fact_kind) != "" {
+            let f = hir.funcs.get(hir_i64(item.function_id)) ?? { return false }
+            let body = hir.bodies.get(hir_i64(f.body_id)) ?? { return false }
+            let guard = manager_guard(hir, ctx, body) ?? { return false }
+            let m = hir.manager_contracts.get(hir_i64(guard.provider)) ?? { return false }
+            let script = guard.prefix + "(assert (not " + guard.theorem + "))\n(check-sat)\n"
+            if guard.rejection != "" || item.hir_site_id != guard.second ||
+               guard.identity.sub_operation != m.contract_digest ||
+               !pco_accept_manager(table, providers, guard.provider, item, guard.site, ctx,
+                                   guard.guard_id, m.contract_digest,
+                                   guard.identity.path_digest, script) { return false }
+            if attrs.insert(slot(item.function_id, guard.second, false), guard.guard_id).is_some() { return false }
+            continue
+        }
         let stmt = site.operation_kind == "update.add" || site.operation_kind == "update.sub" ||
             site.operation_kind == "update.mul"
         let expected = pco_site(hir, ctx, item.function_id, item.hir_site_id, stmt) ?? { return false }
@@ -122,5 +158,18 @@ pub fn pco_take(hir: TypedHir, fid: u32, id: u32, stmt: bool) -> u16 {
     let op = hir.attributes.remove(key) ?? { return 0 }
     if op == "index" { return CBPIR_FLAG_INBOUNDS }
     if op == "option.some" { return CBPIR_IF_VERIFIED }
-    return CBPIR_FLAG_NO_OVERFLOW
+    if op == "add" || op == "sub" || op == "mul" || op == "neg" ||
+       op == "update.add" || op == "update.sub" || op == "update.mul" { return CBPIR_FLAG_NO_OVERFLOW }
+    return 0
+}
+
+pub fn pco_take_managers(hir: TypedHir, view: TypedHir, ctx: PcoContext, rows: DomainVec[PcoEvidence]) -> bool {
+    for row in rows {
+        if manager_operation(row.fact.fact_kind) == "" { continue }
+        let f = hir.funcs.index_get(hir_i64(row.function_id))
+        let guard = manager_guard(hir, ctx, hir.bodies.index_get(hir_i64(f.body_id))) ?? { return false }
+        let token = view.attributes.remove(slot(row.function_id, guard.second, false)) ?? { return false }
+        if token != guard.guard_id || !specialize_manager(view, guard, row) { return false }
+    }
+    return true
 }

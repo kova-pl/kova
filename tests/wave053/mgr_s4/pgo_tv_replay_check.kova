@@ -1,0 +1,275 @@
+// Standalone release-built verifier for:
+// - Closed external PCO paths (pco_fact_kind_from_str, publish_proof_facts, pco_prepare)
+// - Internal linkage enforcement on verified Manager specializations
+// - Real kpgo_annotate (CBPIR_FN_HOT=2048 / CBPIR_FN_COLD=4096) & kpgo_instrument replay
+// - Strict training global grammar (rejecting multi-construct line smuggling)
+// - 1-to-1 training probe ID & global reconciliation
+// - Complete PgoReplayReceiptV1 matching (mode, object digest, bindings, probes, facts)
+package pgo_tv_replay_check
+
+import stage1.driver_build.{build_prove_package, tv_validate_llvm}
+import stage1.kova_hir_pool.{hir_i64}
+import stage1.kova_query_graph.{QueryDb}
+import stage1.llvm_ir_lower.{LilLowerOptions, LilTarget, lil_lower_pir_blob_to_ll}
+import stage1.llvm_ir_tv.{PgoReplayMode, tv_pgo_receipt_matches, tv_validate_artifact, tv_validate_pgo_replay}
+import stage1.pgo.kpgo_codec.{KpgoCounts, KpgoIndex}
+import stage1.pgo.kpgo_ir.{kpgo_annotate, kpgo_instrument}
+import stage1.pir.cbpir_emit.{pco_prepare, pco_prepare_verified}
+import stage1.pir.cbpir_format.{CBPIR_FN_COLD, CBPIR_FN_HOT}
+import stage1.pir.pco_plan.{ManagerProviderAuthority, PcoContext, PcoEvidence, pco_build_site_key}
+import stage1.pir.pco_verified_facts.{PCO_FACT_UNKNOWN, pco_fact_kind_from_str}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+import stage1.verify.proof_api.{Coverage, FactKind, ManagerGuardIdentity, ProofKind, ProofOutcomeV1, TrustMode, VcDescriptorV1, Verdict, VerifiedFactV1}
+import stage1.verify.z3_runner.{z3_resolve_solver}
+import std.collections.{Vec}
+import std.crypto.{blake3_hex}
+import std.fmt.{fmt_i64}
+import std.text.{byte_slice, contains, find_byte_offset, repeat, replace_all, starts_with}
+import stage1.storage.text.{domain_split}
+
+fn register(db: QueryDb, path: String, pkg: String, src: String, deps: DomainVec[u32]) -> u32 {
+    let files = DomainVec[u32].new()
+    defer files.drop()
+    files.push(db.register_file(path, src, 0, -1))
+    return db.register_package(pkg, files, deps)
+}
+
+fn check_closed_external_paths() -> i32 {
+    for name in ["valid_epoch", "live_handle", "budget_reserved", "disjoint_region",
+                 "VERIFIED_VALID_EPOCH", "VERIFIED_LIVE_HANDLE", "VERIFIED_BUDGET_RESERVED", "VERIFIED_DISJOINT_REGION"] {
+        if pco_fact_kind_from_str(name) != PCO_FACT_UNKNOWN { return 9 }
+    }
+    let db = QueryDb.new()
+    defer db.destroy()
+    let deps = DomainVec[u32].new()
+    defer deps.drop()
+    let pid = register(db, "closed.kova", "closed", "package closed\npub fn f(x: u64) -> bool { return x != 0 }\n", deps)
+    let _ = db.query_pkg_hir(pid)
+    let hir = db.pkg_hirs.index_get(hir_i64(pid)).hir
+    let ctx = PcoContext { source_digest: "s", dependency_digest: "d", target: "host", config: "release", pointer_bytes: 8 }
+    let id = ManagerGuardIdentity { owner: "0", resource: "1", operands: "/0/1", owner_version: 0, footprint_version: 0,
+        sub_operation: "c", manager_type: "u64", resource_type: "u64", type_arguments: "",
+        boundary_digest: "b", path_digest: "p", frontier_digest: "f" }
+    let site = pco_build_site_key(ctx, "closed", "f", 0, 0, "expr:1", "manager.epoch",
+        FactKind.ValidEpoch, "", "", 64, false, Some(id)) ?? { return 10 }
+    let vc = VcDescriptorV1.new("g", site, "manager.epoch", "(assert true)", Vec[String].new(), Vec[String].new(), "v1", "p1", 100)
+    let fact = VerifiedFactV1.from_vc(vc, true) ?? { return 11 }
+    let out = ProofOutcomeV1 { vc_key: vc.vc_key, verdict: Verdict.Proved, proof_kind: ProofKind.Exact,
+        coverage: Coverage.Complete, trust_mode: TrustMode.ModeA, solver_id: "z3", elapsed_ms: 1,
+        witness_summary: "", dep_digest: "d" }
+    let rows = DomainVec[PcoEvidence].new()
+    defer rows.drop()
+    rows.push(PcoEvidence { function_id: 0, hir_site_id: 1, fact: fact, outcome: out,
+        provider_evidence: "e", provider_graph: "g", contract_digest: "c", cleanup_digest: "cl", premises_consistent: true })
+    if db.publish_proof_facts(pid, rows) { return 12 }
+    if db.query_pco_plan(pid).is_some() { return 13 }
+    // Legacy pco_prepare MUST reject any Manager row outright, and pco_prepare_verified
+    // MUST reject Manager rows when the independent live provider authority is absent.
+    let attrs = DomainMap[String, String].new()
+    defer attrs.drop()
+    if pco_prepare(hir, ctx, rows, attrs) { return 14 }
+    let caller_facts = DomainMap[String, VerifiedFactV1].new()
+    defer caller_facts.drop()
+    let _ = caller_facts.insert(site.format(), fact)
+    let empty_providers = DomainMap[u32, ManagerProviderAuthority].new()
+    defer empty_providers.drop()
+    if pco_prepare_verified(hir, ctx, caller_facts, empty_providers, rows, attrs) { return 15 }
+    return 0
+}
+
+// Build a real KpgoIndex matching the exact structural hashes of ref_ir so
+// we exercise the compiler's actual kpgo_annotate producer end-to-end.
+fn build_matching_profile(ref_ir: String, pkg: String, sites: DomainMap[String, KpgoCounts]) -> KpgoIndex {
+    let lines = domain_split(ref_ir, "\n")
+    defer lines.drop()
+    let mut idx: i64 = 0
+    for i in 0..lines.len() {
+        let line = lines.index_get(i)
+        if !starts_with(line, "define ") { continue }
+        let at = find_byte_offset(line, "@", 0) ?? { continue }
+        let lp = find_byte_offset(line, "(", at) ?? { continue }
+        let rp = find_byte_offset(line, ")", lp) ?? { continue }
+        let mut sig = byte_slice(line, 7, rp + 1)
+        for modifier in ["internal ", "weak_odr ", "dso_local ", "hidden "] {
+            if starts_with(sig, modifier) {
+                sig = byte_slice(sig, modifier.len(), sig.len())
+            }
+        }
+        let mut shape = ""
+        let mut j = i + 1
+        while j < lines.len() && lines.index_get(j) != "}" {
+            let op = lines.index_get(j)
+            let stop = find_byte_offset(op, ", !", 0) ?? { op.len() }
+            shape = shape + byte_slice(op, 0, stop) + "\n"
+            j += 1
+        }
+        let body = blake3_hex("kova.pgo.hir.v1:" + shape)
+        let prefix = pkg + "\n" + blake3_hex("kova.pgo.fn.sig.v1:" + pkg + ":" + sig) + body
+        // Mark first function hot (1000 calls) and second cold (1 call).
+        let fn_calls: u64 = if idx == 0 { 1000 } else { 1 }
+        let _ = sites.insert(prefix + "function" + repeat("0", 64), KpgoCounts { calls: fn_calls, taken: fn_calls })
+        let _ = sites.insert(prefix + "generic" + blake3_hex(body + ":branch:1"), KpgoCounts { calls: 100, taken: 90 })
+        idx += 1
+    }
+    return KpgoIndex { sites: sites, peak: 1000 }
+}
+
+fn check_pgo_tv_replay() -> i32 {
+    let solver = z3_resolve_solver("") ?? { return 20 }
+    let db = QueryDb.new()
+    defer db.destroy()
+    let deps = DomainVec[u32].new()
+    defer deps.drop()
+    let src = "package sample\n" +
+        "pub fn safe(x: i64) -> i64 { return x - x }\n" +
+        "pub fn payload(o: Option[i64]) -> i64 { return o ?? { 0 } }\n"
+    let pid = register(db, "pgo_tv.kova", "sample", src, deps)
+    let _ = db.query_pkg_artifact(pid) catch { return 21 }
+    let count = build_prove_package(db, pid, solver) catch { return 22 }
+    if count != 1 { return 22 }
+    let blob = db.pkg_artifacts.index_get(hir_i64(pid)).cbpir_bytes
+    let opts = LilLowerOptions {
+        target: LilTarget { kind: 1, triple: db.config().target.triple, data_layout: "" },
+        entry: false, line_tables: false, optimized: false, split_dwarf_name: "",
+    }
+    let lowered = lil_lower_pir_blob_to_ll(blob, opts)
+    if lowered.diagnostic != "" { return 23 }
+    let ref_ir = lowered.ll
+    let pco_plan = if let Some(p) = db.query_pco_plan(pid) { p.receipt } else { "" }
+    let base_receipt = tv_validate_llvm(db, pid, blob, opts, ref_ir) catch { return 24 }
+    if !base_receipt.passed { return 25 }
+
+    // 0. Internal linkage check: weak_odr specialization MUST be rejected by tv_validate_artifact.
+    let fake_weak = ref_ir + "\ndefine weak_odr hidden i1 @\"kova_fn_callee_verified$m$valid_epoch_abc\"(i64 %a, i64 %b) {\nentry:\n  ret i1 true\n}\n"
+    if let Ok(_) = tv_validate_artifact(blob, pco_plan, count, blob, opts, fake_weak) { return 26 }
+
+    // 1. Real kpgo_annotate output (CBPIR_FN_HOT=2048, CBPIR_FN_COLD=4096, branch weights) passes replay!
+    let sites = DomainMap[String, KpgoCounts].new()
+    defer sites.drop()
+    let profile = build_matching_profile(ref_ir, "sample", sites)
+    let annotated = kpgo_annotate(ref_ir, "sample", profile, None) catch { return 27 }
+    if !contains(annotated, "!kova.pgo !{i32 " + fmt_i64(builtin.to[i64](CBPIR_FN_HOT)) + "}") ||
+       !contains(annotated, "!kova.pgo !{i32 " + fmt_i64(builtin.to[i64](CBPIR_FN_COLD)) + "}") ||
+       !contains(annotated, ", !kova.pgo !{i32 90, i32 10}") { return 28 }
+    let pgo_plan = "pgo-plan-digest-v1"
+    let obj_bytes = DomainBytes.from_str("fake-elf-object-bytes-v1") catch { return 29 }
+    defer obj_bytes.drop()
+    let other_obj = DomainBytes.from_str("tampered-elf-object-bytes-v2") catch { return 29 }
+    defer other_obj.drop()
+    let receipt = tv_validate_pgo_replay(blob, pco_plan, count, blob, opts, ref_ir,
+        pgo_plan, PgoReplayMode.AnnotationOnly, annotated, Some(obj_bytes)) catch { return 30 }
+    if !receipt.passed || receipt.profile_bindings != 3 || receipt.training_probes != 0 { return 31 }
+    match receipt.mode { PgoReplayMode.AnnotationOnly => {}, _ => { return 31 } }
+    if !tv_pgo_receipt_matches(receipt, blob, pco_plan, pgo_plan, PgoReplayMode.AnnotationOnly,
+        receipt.translation.target_abi, ref_ir, annotated, count, 3, 0, Some(obj_bytes)) { return 32 }
+
+    // Receipt matching MUST reject tampering with mode, object bytes, bindings, probes, facts, or plans.
+    if tv_pgo_receipt_matches(receipt, blob, pco_plan, pgo_plan, PgoReplayMode.TrainingInstrumented,
+        receipt.translation.target_abi, ref_ir, annotated, count, 3, 0, Some(obj_bytes)) { return 33 }
+    if tv_pgo_receipt_matches(receipt, blob, pco_plan, pgo_plan, PgoReplayMode.AnnotationOnly,
+        receipt.translation.target_abi, ref_ir, annotated, count, 3, 0, Some(other_obj)) { return 34 }
+    if tv_pgo_receipt_matches(receipt, blob, pco_plan, pgo_plan, PgoReplayMode.AnnotationOnly,
+        receipt.translation.target_abi, ref_ir, annotated, count, 3, 0, None) { return 35 }
+    if tv_pgo_receipt_matches(receipt, blob, pco_plan, pgo_plan, PgoReplayMode.AnnotationOnly,
+        receipt.translation.target_abi, ref_ir, annotated, count, 2, 0, Some(obj_bytes)) { return 36 }
+    if tv_pgo_receipt_matches(receipt, blob, pco_plan, pgo_plan, PgoReplayMode.AnnotationOnly,
+        receipt.translation.target_abi, ref_ir, annotated, count, 3, 1, Some(obj_bytes)) { return 37 }
+    if tv_pgo_receipt_matches(receipt, blob, pco_plan, pgo_plan, PgoReplayMode.AnnotationOnly,
+        receipt.translation.target_abi, ref_ir, annotated, 99, 3, 0, Some(obj_bytes)) { return 38 }
+    let empty_obj = DomainBytes.from_str("") catch { return 39 }
+    defer empty_obj.drop()
+    if let Ok(_) = tv_validate_pgo_replay(blob, pco_plan, count, blob, opts, ref_ir,
+        pgo_plan, PgoReplayMode.AnnotationOnly, annotated, Some(empty_obj)) { return 39 }
+
+    // 2. Real kpgo_instrument output passes TrainingInstrumented replay with exact 1-to-1 reconciliation!
+    let train_ir = kpgo_instrument(ref_ir, "sample", "/tmp/out.kpgo", db.config().target.triple, "build-1") catch { return 40 }
+    let train_receipt = tv_validate_pgo_replay(blob, pco_plan, count, blob, opts, ref_ir,
+        pgo_plan, PgoReplayMode.TrainingInstrumented, train_ir, None) catch { return 41 }
+    if !train_receipt.passed || train_receipt.profile_bindings != 0 || train_receipt.training_probes != 3 { return 42 }
+    match train_receipt.mode { PgoReplayMode.TrainingInstrumented => {}, _ => { return 42 } }
+    if !tv_pgo_receipt_matches(train_receipt, blob, pco_plan, pgo_plan, PgoReplayMode.TrainingInstrumented,
+        train_receipt.translation.target_abi, ref_ir, train_ir, count, 0, 3, None) { return 43 }
+
+    // 3. Reject legacy bogus temperatures (1 / 2) and unapproved metadata/instructions.
+    let old_temp_1 = replace_all(ref_ir, " {\nentry:", " !kova.pgo !{i32 1} {\nentry:")
+    if let Ok(_) = tv_validate_pgo_replay(blob, pco_plan, count, blob, opts, ref_ir,
+        pgo_plan, PgoReplayMode.AnnotationOnly, old_temp_1, None) { return 50 }
+    let old_temp_2 = replace_all(ref_ir, " {\nentry:", " !kova.pgo !{i32 2} {\nentry:")
+    if let Ok(_) = tv_validate_pgo_replay(blob, pco_plan, count, blob, opts, ref_ir,
+        pgo_plan, PgoReplayMode.AnnotationOnly, old_temp_2, None) { return 51 }
+    let bad_meta = replace_all(ref_ir, " {\nentry:", " !evil.meta !{i32 2048} {\nentry:")
+    if let Ok(_) = tv_validate_pgo_replay(blob, pco_plan, count, blob, opts, ref_ir,
+        pgo_plan, PgoReplayMode.AnnotationOnly, bad_meta, None) { return 52 }
+    let bad_inst = replace_all(ref_ir, "sub nsw i64", "sub nuw i64")
+    if let Ok(_) = tv_validate_pgo_replay(blob, pco_plan, count, blob, opts, ref_ir,
+        pgo_plan, PgoReplayMode.AnnotationOnly, bad_inst, None) { return 53 }
+
+    // 4. [P0] Reject same-line LLVM smuggling inside @.kpgo.* constant globals!
+    let smuggled = replace_all(train_ir, "@.kpgo.0.key = private unnamed_addr constant [",
+        "@.kpgo.0.key = private unnamed_addr constant [1 x i8] c\"\\00\" define void @evil() { ret void } ; [")
+    if smuggled == train_ir { return 54 }
+    if let Ok(_) = tv_validate_pgo_replay(blob, pco_plan, count, blob, opts, ref_ir,
+        pgo_plan, PgoReplayMode.TrainingInstrumented, smuggled, None) { return 55 }
+
+    // 5. [P1] Reject duplicate probe IDs across sites, orphaned globals, and missing globals!
+    let dup_probe_body = replace_all(ref_ir, "entry:\n",
+        "entry:\n  call void @kova_train_hit(ptr @.kpgo.0.slot, ptr @.kpgo.0.key, ptr @.kpgo.0.site, i32 1)\n")
+    let dup_probe_ir = dup_probe_body +
+        "@.kpgo.0.slot = private thread_local global ptr null\n" +
+        "@.kpgo.0.key = private unnamed_addr constant [4 x i8] c\"key\\00\"\n" +
+        "@.kpgo.0.site = private unnamed_addr constant [5 x i8] c\"site\\00\"\n" +
+        "declare void @kova_train_hit(ptr, ptr, ptr, i32)\n"
+    if let Ok(_) = tv_validate_pgo_replay(blob, pco_plan, count, blob, opts, ref_ir,
+        pgo_plan, PgoReplayMode.TrainingInstrumented, dup_probe_ir, None) { return 56 }
+
+    let orphan_global = train_ir +
+        "@.kpgo.99.slot = private thread_local global ptr null\n" +
+        "@.kpgo.99.key = private unnamed_addr constant [4 x i8] c\"key\\00\"\n" +
+        "@.kpgo.99.site = private unnamed_addr constant [5 x i8] c\"site\\00\"\n"
+    if let Ok(_) = tv_validate_pgo_replay(blob, pco_plan, count, blob, opts, ref_ir,
+        pgo_plan, PgoReplayMode.TrainingInstrumented, orphan_global, None) { return 57 }
+
+    let missing_slot = replace_all(train_ir, "@.kpgo.0.slot = private thread_local global ptr null\n", "")
+    if missing_slot == train_ir { return 58 }
+    if let Ok(_) = tv_validate_pgo_replay(blob, pco_plan, count, blob, opts, ref_ir,
+        pgo_plan, PgoReplayMode.TrainingInstrumented, missing_slot, None) { return 59 }
+
+    let bad_len = replace_all(train_ir, "declare void @kova_train_hit(ptr, ptr, ptr, i32)\n", "")
+    if let Ok(_) = tv_validate_pgo_replay(blob, pco_plan, count, blob, opts, ref_ir,
+        pgo_plan, PgoReplayMode.TrainingInstrumented, bad_len, None) { return 60 }
+
+    // 6. Reject sanitizer, optimized, empty PGO plan, and uncovered operations.
+    if let Ok(_) = tv_validate_pgo_replay(blob, pco_plan, count, blob, opts, ref_ir,
+        "", PgoReplayMode.AnnotationOnly, annotated, None) { return 61 }
+    let mut san = opts
+    san.sanitizer = 1
+    if let Ok(_) = tv_validate_pgo_replay(blob, pco_plan, count, blob, san, ref_ir,
+        pgo_plan, PgoReplayMode.AnnotationOnly, annotated, None) { return 62 }
+    let mut opt_mode = opts
+    opt_mode.optimized = true
+    if let Ok(_) = tv_validate_pgo_replay(blob, pco_plan, count, blob, opt_mode, ref_ir,
+        pgo_plan, PgoReplayMode.AnnotationOnly, annotated, None) { return 63 }
+
+    let udb = QueryDb.new()
+    defer udb.destroy()
+    let udeps = DomainVec[u32].new()
+    defer udeps.drop()
+    let upid = register(udb, "uncovered.kova", "uncovered", "package uncovered\npub fn c() -> i32 { return 1 + 2 }\n", udeps)
+    let _ = udb.query_pkg_artifact(upid) catch { return 64 }
+    let ucount = build_prove_package(udb, upid, solver) catch { return 65 }
+    let ublob = udb.pkg_artifacts.index_get(hir_i64(upid)).cbpir_bytes
+    let uir = lil_lower_pir_blob_to_ll(ublob, opts).ll
+    let uplan = if let Some(p) = udb.query_pco_plan(upid) { p.receipt } else { "" }
+    if let Ok(_) = tv_validate_pgo_replay(ublob, uplan, ucount, ublob, opts, uir,
+        pgo_plan, PgoReplayMode.AnnotationOnly, uir, None) { return 66 }
+
+    return 0
+}
+
+fn main() -> i32 {
+    let r1 = check_closed_external_paths()
+    if r1 != 0 { return r1 }
+    return check_pgo_tv_replay()
+}

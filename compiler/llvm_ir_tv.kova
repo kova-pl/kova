@@ -10,11 +10,12 @@ import llvm_lower_cgu
 import stage1.pir.cbpir_format
 import stage1.storage.bytes.{DomainBytes, domain_byte_string}
 import stage1.storage.map.{DomainMap}
+import stage1.storage.text.{domain_split}
 import stage1.storage.vec.{DomainVec}
 import stage1.verify.proof_api.{TranslationReceiptV1}
 import std.fmt.{fmt_i64}
 import std.crypto.{blake3_hex, blake3_hex_bytes}
-import std.text.{byte_len, byte_slice, contains, split, find_byte_offset, parse_i64, starts_with, trim}
+import std.text.{byte_at, byte_len, byte_slice, contains, ends_with, split, find_byte_offset, parse_i64, starts_with, trim}
 
 extern "C" fn keel_llvm_bridge_canonical_layout_target(triple: String, out: *mut u8, capacity: usize) -> i32
 
@@ -313,12 +314,31 @@ fn tv_observe(pool: CbpirInternPool, pod: CbpirPod, bodies: DomainMap[String, St
     return Ok(count)
 }
 
+fn tv_check_verified_specializations(ir: String) -> Result[void, String] {
+    let lines = domain_split(ir, "\n")
+    defer lines.drop()
+    for line in lines {
+        let is_verified = contains(line, "@kova_fn_callee_verified") ||
+            contains(line, "@\"kova_fn_callee_verified")
+        if !is_verified { continue }
+        if starts_with(line, "define ") {
+            if !starts_with(line, "define internal ") || contains(line, "weak_odr") {
+                return Err("TV: verified manager specialization must have internal linkage")
+            }
+        } else if starts_with(line, "declare ") {
+            return Err("TV: verified manager specialization cannot be declared externally")
+        }
+    }
+    return Ok(void)
+}
+
 // Audit rendered output before publication. LLVM can fold or vectorize away
 // the operations after optimization. Bind those bytes but do not claim that
 // the straight-line checker proved the optimized instructions.
 pub fn tv_validate_artifact(expected: DomainBytes, plan: String, facts: i64,
                             blob: DomainBytes, opts: LilLowerOptions, ir: String) -> Result[TranslationReceiptV1, String] {
     if !expected.eq(blob) { return Err("TV: CBPIR differs from current HIR and verified SiteKey plan") }
+    tv_check_verified_specializations(ir)?
     let storage = DomainVec[DomainBytes].new()
     defer lil_free_storage(storage)
     let cgu = lil_cgu_open(LilBackendOptions {
@@ -352,4 +372,358 @@ pub fn tv_validate_artifact(expected: DomainBytes, plan: String, facts: i64,
     return Ok(TranslationReceiptV1 { input_digest: tv_input(blob, plan), output_digest: blake3_hex(ir),
         target_abi: abi.triple + "/" + abi.data_layout, checked_ops: checked, uncovered_ops: uncovered,
         consumed_fact_count: facts, passed: checked > 0 && uncovered == 0 })
+}
+
+// PGO-aware translation validation interface (RFC-MGR-07 / RFC §13.8).
+// Layer-3 validator: checks exact permitted profile/training deltas against
+// the verified reference LLVM IR without importing Layer-4 PGO codecs or
+// stripping arbitrary metadata/instructions.
+pub enum PgoReplayMode {
+    AnnotationOnly,
+    TrainingInstrumented,
+}
+
+pub struct PgoReplayReceiptV1 {
+    pub mode: PgoReplayMode,
+    pub translation: TranslationReceiptV1,
+    pub pco_plan_digest: String,
+    pub pgo_plan_digest: String,
+    pub profile_bindings: i64,
+    pub training_probes: i64,
+    pub reference_digest: String,
+    pub output_digest: String,
+    pub optimized_object_digest: String,
+    pub passed: bool,
+}
+
+fn tv_is_u32_decimal(text: String) -> bool {
+    let n = byte_len(text)
+    if n == 0 || n > 10 { return false }
+    let v = parse_i64(text) ?? { return false }
+    return v >= 0 && v <= 4294967295 && fmt_i64(v) == text
+}
+
+fn tv_is_hex_digit(b: i64) -> bool {
+    return (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+fn tv_parse_escaped_cstr_literal(body: String, expected_len: i64) -> bool {
+    let n = byte_len(body)
+    if expected_len <= 0 || n < 3 || !ends_with(body, "\\00") { return false }
+    let mut i: i64 = 0
+    let mut decoded: i64 = 0
+    while i < n {
+        let b = byte_at(body, i)
+        if b == 34 || b == 10 || b == 13 || (b >= 0 && b < 32) || b == 127 { return false }
+        if b == 92 {
+            if i + 2 >= n || !tv_is_hex_digit(byte_at(body, i + 1)) ||
+               !tv_is_hex_digit(byte_at(body, i + 2)) { return false }
+            i += 3
+            decoded += 1
+            continue
+        }
+        i += 1
+        decoded += 1
+    }
+    return decoded == expected_len
+}
+
+fn tv_pgo_fn_attr_diff(ref_line: String, prof_line: String) -> bool {
+    if !starts_with(ref_line, "define ") || !ends_with(ref_line, " {") { return false }
+    let stem = byte_slice(ref_line, 0, byte_len(ref_line) - 1)
+    let hot = stem + "!kova.pgo !{i32 " + fmt_i64(builtin.to[i64](CBPIR_FN_HOT)) + "} {"
+    let cold = stem + "!kova.pgo !{i32 " + fmt_i64(builtin.to[i64](CBPIR_FN_COLD)) + "} {"
+    return prof_line == hot || prof_line == cold
+}
+
+fn tv_pgo_branch_weight_diff(ref_line: String, prof_line: String) -> bool {
+    if !starts_with(ref_line, "  br i1 ") { return false }
+    let prefix = ref_line + ", !kova.pgo !{i32 "
+    if !starts_with(prof_line, prefix) || !ends_with(prof_line, "}") { return false }
+    let tail = byte_slice(prof_line, byte_len(prefix), byte_len(prof_line) - 1)
+    let sep = find_byte_offset(tail, ", i32 ", 0) ?? { return false }
+    let yes = byte_slice(tail, 0, sep)
+    let no = byte_slice(tail, sep + 6, byte_len(tail))
+    return tv_is_u32_decimal(yes) && tv_is_u32_decimal(no)
+}
+
+fn tv_parse_train_hit(line: String, expected_arg: String) -> Option[String] {
+    let prefix = "  call void @kova_train_hit(ptr @.kpgo."
+    if !starts_with(line, prefix) { return None }
+    let dot = find_byte_offset(line, ".slot, ptr @.kpgo.", byte_len(prefix)) ?? { return None }
+    let id = byte_slice(line, byte_len(prefix), dot)
+    if !tv_is_u32_decimal(id) { return None }
+    let expected = prefix + id + ".slot, ptr @.kpgo." + id + ".key, ptr @.kpgo." + id +
+        ".site, i32 " + expected_arg + ")"
+    if line != expected { return None }
+    return Some(id)
+}
+
+// Parse a complete, self-contained @.kpgo.<name> constant global line with
+// exact array length, element type, and escaped c"...\00" byte length.
+fn tv_parse_train_const_global(line: String) -> Option[String] {
+    if !starts_with(line, "@.kpgo.") || !ends_with(line, "\"") { return None }
+    let mid = " = private unnamed_addr constant ["
+    let eq = find_byte_offset(line, mid, 7) ?? { return None }
+    let name = byte_slice(line, 7, eq)
+    let valid_name = if name == "build" || name == "out" || name == "target" { true }
+        else if ends_with(name, ".key") { tv_is_u32_decimal(byte_slice(name, 0, byte_len(name) - 4)) }
+        else if ends_with(name, ".site") { tv_is_u32_decimal(byte_slice(name, 0, byte_len(name) - 5)) }
+        else { false }
+    if !valid_name { return None }
+    let len_start = eq + byte_len(mid)
+    let tail_marker = " x i8] c\""
+    let marker_pos = find_byte_offset(line, tail_marker, len_start) ?? { return None }
+    let len_str = byte_slice(line, len_start, marker_pos)
+    if !tv_is_u32_decimal(len_str) { return None }
+    let expected_len = parse_i64(len_str) ?? { return None }
+    let body = byte_slice(line, marker_pos + byte_len(tail_marker), byte_len(line) - 1)
+    if !tv_parse_escaped_cstr_literal(body, expected_len) { return None }
+    return Some(name)
+}
+
+fn tv_validate_pgo_annotations(reference: String, profiled: String) -> Result[i64, String] {
+    let ref_lines = domain_split(reference, "\n")
+    defer ref_lines.drop()
+    let prof_lines = domain_split(profiled, "\n")
+    defer prof_lines.drop()
+    let mut prof_len = prof_lines.len()
+    if prof_len == ref_lines.len() + 1 && prof_lines.index_get(prof_len - 1) == "" {
+        prof_len -= 1
+    }
+    if prof_len != ref_lines.len() {
+        return Err("TV: PGO annotation replay line count mismatch")
+    }
+    let mut bindings: i64 = 0
+    for i in 0..ref_lines.len() {
+        let r = ref_lines.index_get(i)
+        let p = prof_lines.index_get(i)
+        if r == p { continue }
+        if tv_pgo_fn_attr_diff(r, p) || tv_pgo_branch_weight_diff(r, p) {
+            bindings += 1
+            continue
+        }
+        return Err("TV: unapproved LLVM difference in PGO annotation replay")
+    }
+    return Ok(bindings)
+}
+
+fn tv_validate_pgo_training(reference: String, profiled: String) -> Result[i64, String] {
+    let ref_lines = domain_split(reference, "\n")
+    defer ref_lines.drop()
+    let prof_lines = domain_split(profiled, "\n")
+    defer prof_lines.drop()
+    let mut ref_len = ref_lines.len()
+    if ref_len > 0 && ref_lines.index_get(ref_len - 1) == "" { ref_len -= 1 }
+    let probe_ids = DomainMap[String, String].new()
+    defer probe_ids.drop()
+    let mut pi: i64 = 0
+    let mut probes: i64 = 0
+    let mut current_fn = ""
+    let mut is_main = false
+    let mut entry_probed = false
+    let mut registered = false
+    let ref_has_reset_decl = contains(reference, "declare void @keel_perf_counters_reset(")
+    for ri in 0..ref_len {
+        let r = ref_lines.index_get(ri)
+        if starts_with(r, "define ") {
+            let at = find_byte_offset(r, "@", 0) ?? { return Err("TV: malformed LLVM define in training reference") }
+            let lp = find_byte_offset(r, "(", at) ?? { return Err("TV: malformed LLVM signature in training reference") }
+            current_fn = byte_slice(r, at + 1, lp)
+            is_main = current_fn == "main"
+            entry_probed = false
+        }
+        if !is_main && current_fn != "" && starts_with(r, "  br i1 ") && pi + 1 < prof_lines.len() &&
+           starts_with(prof_lines.index_get(pi), "  %kpgo.taken.") {
+            let cond_end = find_byte_offset(r, ",", 8) ?? {
+                return Err("TV: malformed branch in training reference")
+            }
+            let cond = byte_slice(r, 8, cond_end)
+            let zext_line = prof_lines.index_get(pi)
+            let eq = find_byte_offset(zext_line, " = zext i1 ", 14) ?? {
+                return Err("TV: unapproved training probe before branch")
+            }
+            let id = byte_slice(zext_line, 14, eq)
+            let expected_zext = "  %kpgo.taken." + id + " = zext i1 " + cond + " to i32"
+            if !tv_is_u32_decimal(id) || zext_line != expected_zext {
+                return Err("TV: unapproved training zext before branch")
+            }
+            let hit_id = tv_parse_train_hit(prof_lines.index_get(pi + 1), "%kpgo.taken." + id) ?? {
+                return Err("TV: unapproved training hit before branch")
+            }
+            if hit_id != id { return Err("TV: mismatched training probe id") }
+            if probe_ids.insert(id, current_fn + ":branch:" + fmt_i64(ri)).is_some() {
+                return Err("TV: duplicate training probe id across sites")
+            }
+            probes += 1
+            pi += 2
+        }
+        if pi >= prof_lines.len() || prof_lines.index_get(pi) != r {
+            return Err("TV: unapproved LLVM difference in PGO training replay")
+        }
+        pi += 1
+        if !is_main && current_fn != "" && starts_with(r, "entry:") && pi < prof_lines.len() {
+            if let Some(id) = tv_parse_train_hit(prof_lines.index_get(pi), "1") {
+                if entry_probed { return Err("TV: duplicate function entry training probe") }
+                if probe_ids.insert(id, current_fn + ":entry").is_some() {
+                    return Err("TV: duplicate training probe id across sites")
+                }
+                entry_probed = true
+                probes += 1
+                pi += 1
+            }
+        }
+        if is_main && starts_with(r, "  call void @keel_rt_domain_boot(") && pi + 1 < prof_lines.len() &&
+           prof_lines.index_get(pi) == "  call void @keel_perf_counters_reset()" &&
+           prof_lines.index_get(pi + 1) == "  call void @kova_train_register(ptr @.kpgo.out, ptr @.kpgo.target, ptr @.kpgo.build)" {
+            if registered { return Err("TV: duplicate training registration sequence") }
+            registered = true
+            pi += 2
+        }
+        if r == "}" { current_fn = ""; is_main = false; entry_probed = false }
+    }
+    // kpgo_instrument iterates over the trailing empty element of domain_split,
+    // inserting one separator newline before trailing globals.
+    if pi < prof_lines.len() && prof_lines.index_get(pi) == "" { pi += 1 }
+    let seen_slot = DomainMap[String, bool].new()
+    defer seen_slot.drop()
+    let seen_key = DomainMap[String, bool].new()
+    defer seen_key.drop()
+    let seen_site = DomainMap[String, bool].new()
+    defer seen_site.drop()
+    let seen_reg = DomainMap[String, bool].new()
+    defer seen_reg.drop()
+    let mut seen_decl_hit = false
+    let mut seen_decl_reg = false
+    let mut seen_decl_reset = false
+    while pi < prof_lines.len() {
+        let line = prof_lines.index_get(pi)
+        if line == "" {
+            if pi != prof_lines.len() - 1 {
+                return Err("TV: unexpected blank line in PGO training globals")
+            }
+            pi += 1
+            continue
+        }
+        if line == "declare void @kova_train_hit(ptr, ptr, ptr, i32)" {
+            if seen_decl_hit { return Err("TV: duplicate @kova_train_hit declaration") }
+            seen_decl_hit = true
+            pi += 1
+            continue
+        }
+        if line == "declare void @kova_train_register(ptr, ptr, ptr)" {
+            if !registered || seen_decl_reg { return Err("TV: unexpected @kova_train_register declaration") }
+            seen_decl_reg = true
+            pi += 1
+            continue
+        }
+        if line == "declare void @keel_perf_counters_reset()" {
+            if !registered || ref_has_reset_decl || seen_decl_reset {
+                return Err("TV: unexpected @keel_perf_counters_reset declaration")
+            }
+            seen_decl_reset = true
+            pi += 1
+            continue
+        }
+        if starts_with(line, "@.kpgo.") && ends_with(line, ".slot = private thread_local global ptr null") {
+            let id = byte_slice(line, 7, byte_len(line) - 44)
+            if !tv_is_u32_decimal(id) || !probe_ids.contains(id) || seen_slot.insert(id, true).is_some() {
+                return Err("TV: invalid, orphaned, or duplicate training slot global")
+            }
+            pi += 1
+            continue
+        }
+        let name = tv_parse_train_const_global(line) ?? {
+            return Err("TV: unapproved trailing LLVM item in PGO training replay")
+        }
+        if name == "build" || name == "out" || name == "target" {
+            if !registered || seen_reg.insert(name, true).is_some() {
+                return Err("TV: unexpected or duplicate training registration global")
+            }
+        } else if ends_with(name, ".key") {
+            let id = byte_slice(name, 0, byte_len(name) - 4)
+            if !probe_ids.contains(id) || seen_key.insert(id, true).is_some() {
+                return Err("TV: orphaned or duplicate training key global")
+            }
+        } else if ends_with(name, ".site") {
+            let id = byte_slice(name, 0, byte_len(name) - 5)
+            if !probe_ids.contains(id) || seen_site.insert(id, true).is_some() {
+                return Err("TV: orphaned or duplicate training site global")
+            }
+        } else {
+            return Err("TV: unapproved training global name")
+        }
+        pi += 1
+    }
+    if seen_slot.len() != probe_ids.len() || seen_key.len() != probe_ids.len() ||
+       seen_site.len() != probe_ids.len() {
+        return Err("TV: incomplete training probe global set")
+    }
+    if (probes > 0 || registered) && !seen_decl_hit {
+        return Err("TV: missing @kova_train_hit declaration")
+    }
+    if registered && (seen_reg.len() != 3 || !seen_decl_reg) {
+        return Err("TV: incomplete training registration globals or declaration")
+    }
+    return Ok(probes)
+}
+
+pub fn tv_pgo_receipt_matches(receipt: PgoReplayReceiptV1, blob: DomainBytes, pco_plan: String,
+                              pgo_plan: String, mode: PgoReplayMode, target_abi: String,
+                              reference: String, profiled: String,
+                              expected_facts: i64, expected_bindings: i64, expected_probes: i64,
+                              expected_object: Option[DomainBytes]) -> bool {
+    let expected_obj_digest = if let Some(obj) = expected_object {
+        if obj.len() == 0 { return false }
+        blake3_hex_bytes(domain_byte_string(obj))
+    } else { "" }
+    return receipt.passed && receipt.mode == mode &&
+        receipt.pco_plan_digest == pco_plan && receipt.pgo_plan_digest == pgo_plan &&
+        receipt.reference_digest == blake3_hex(reference) &&
+        receipt.output_digest == blake3_hex(profiled) &&
+        receipt.optimized_object_digest == expected_obj_digest &&
+        receipt.profile_bindings == expected_bindings &&
+        receipt.training_probes == expected_probes &&
+        receipt.translation.consumed_fact_count == expected_facts &&
+        tv_receipt_matches(receipt.translation, blob, pco_plan, target_abi, reference)
+}
+
+pub fn tv_validate_pgo_replay(expected: DomainBytes, pco_plan: String, facts: i64, blob: DomainBytes,
+                              opts: LilLowerOptions, reference: String, pgo_plan: String,
+                              mode: PgoReplayMode, profiled: String,
+                              optimized_object: Option[DomainBytes]) -> Result[PgoReplayReceiptV1, String] {
+    if opts.optimized || opts.sanitizer != 0 || pgo_plan == "" || (facts > 0 && pco_plan == "") {
+        return Err("TV: unsupported PGO replay context")
+    }
+    let obj_digest = if let Some(obj) = optimized_object {
+        if obj.len() == 0 { return Err("TV: empty optimized object artifact") }
+        blake3_hex_bytes(domain_byte_string(obj))
+    } else { "" }
+    let base = tv_validate_artifact(expected, pco_plan, facts, blob, opts, reference)?
+    if !base.passed {
+        return Err("TV: uncovered operations prevent combined PGO replay")
+    }
+    tv_check_verified_specializations(profiled)?
+    let mut bindings: i64 = 0
+    let mut probes: i64 = 0
+    match mode {
+        PgoReplayMode.AnnotationOnly => {
+            bindings = tv_validate_pgo_annotations(reference, profiled)?
+        },
+        PgoReplayMode.TrainingInstrumented => {
+            probes = tv_validate_pgo_training(reference, profiled)?
+        },
+    }
+    return Ok(PgoReplayReceiptV1 {
+        mode: mode,
+        translation: base,
+        pco_plan_digest: pco_plan,
+        pgo_plan_digest: pgo_plan,
+        profile_bindings: bindings,
+        training_probes: probes,
+        reference_digest: base.output_digest,
+        output_digest: blake3_hex(profiled),
+        optimized_object_digest: obj_digest,
+        passed: base.passed,
+    })
 }

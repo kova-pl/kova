@@ -1,0 +1,42 @@
+//! Linear handoff over ObjectPool. Raw PoolMgr addresses have no generation.
+package std.mem.manager_transfer
+
+import std.mem.handle_core
+import std.internal.rt.{keel_resource_next_incarnation}
+import std.mem.object_pool.{ObjectPool, PoolHandle, PoolError}
+
+@unique
+pub struct PoolLease[T] {
+    owner: u64,
+    slot: PoolHandle[T],
+}
+
+@unique
+pub struct LeasePool[T] {
+    owner: u64,
+    slots: ObjectPool[T],
+}
+
+impl[T] LeasePool[T] {
+    pub fn new() -> LeasePool[T] {
+        return LeasePool[T] { owner: unsafe { keel_resource_next_incarnation() }, slots: ObjectPool[T].new() }
+    }
+
+    @manager_exit_lemma(kind: "transfer", owner: "self", writes: "self.slots", transfers: "value->self.slots")
+    pub fn insert(mut self, move value: T) -> Result[PoolLease[T], PoolError] {
+        let slot = self.slots.try_insert(move value)?
+        return Ok(PoolLease[T] { owner: self.owner, slot: slot })
+    }
+
+    pub fn contains(self, lease: PoolLease[T]) -> bool {
+        return handle_core.owns_lease(self.owner, lease.owner) && self.slots.contains(lease.slot)
+    }
+
+    // A wrong destination cannot consume the lease.
+    @manager_exit_lemma(kind: "release", owner: "self", writes: "self.slots")
+    pub fn take(mut self, move lease: PoolLease[T]) -> Result[T, PoolLease[T]] {
+        if !handle_core.owns_lease(self.owner, lease.owner) { return Err(move lease) }
+        let item = self.slots.try_remove(lease.slot) catch { return Err(move lease) }
+        return Ok(move item)
+    }
+}

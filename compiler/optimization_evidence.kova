@@ -1,0 +1,76 @@
+//! One audit record per typed candidate, emitted once at publication.
+//! Neither replay nor a second CBPIR encoding can mint another receipt.
+package kova_stage1
+
+import driver_stdio.{bmeta_quote, stage1_stderr}
+import host_frontend_cache.{hfc_shared_compiler_digest}
+import stage1.pir.manager_guard.{ManagerGuard}
+import stage1.pir.pco_plan.{PcoContext, PcoEvidence}
+import stage1.storage.bytes.{DomainBytes, domain_byte_string}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+import stage1.verify.proof_api.{manager_operation, predicate_name}
+import std.crypto.{blake3_hex, blake3_hex_bytes}
+
+pub struct ManagerDecision {
+    pub guard: ManagerGuard,
+    pub rejection: String,
+}
+
+pub struct OptimizationEvidenceManifestV1 {
+    pub context: PcoContext,
+    pub pco_plan_digest: String,
+    pub input_cbpir_digest: String,
+    pub output_cbpir_digest: String,
+    pub entries: DomainVec[ManagerDecision],
+}
+
+pub fn optimization_digest(blob: DomainBytes) -> String {
+    return blake3_hex_bytes(domain_byte_string(blob))
+}
+
+fn field(key: String, value: String) -> String {
+    return ",\"" + key + "\":" + bmeta_quote(value)
+}
+
+impl OptimizationEvidenceManifestV1 {
+    // Only use rows from the accepted plan, after physical call validation.
+    // Removing each row catches both orphaned and duplicate successes.
+    pub fn emit(self, rows: DomainVec[PcoEvidence]) -> bool {
+        let revision = hfc_shared_compiler_digest("") catch { return false }
+        let pending = DomainMap[String, PcoEvidence].new()
+        defer pending.drop()
+        let mut graph = blake3_hex("manager-graph/v1/" + self.context.dependency_digest)
+        for row in rows {
+            if manager_operation(row.fact.fact_kind) == "" { continue }
+            if pending.insert(row.fact.site_key.format(), row).is_some() { return false }
+            graph = blake3_hex(graph + row.provider_graph)
+        }
+        let mut json = "{\"schema\":\"kova.optimization-evidence.v1\"" +
+            field("compiler_revision", revision) + field("target", self.context.target) +
+            field("source_digest", self.context.source_digest) + field("dependency_digest", self.context.dependency_digest) +
+            field("pco_plan_digest", self.pco_plan_digest) + field("provider_graph_digest", graph) + ",\"entries\":["
+        let mut comma = ""
+        for entry in self.entries {
+            let g = entry.guard
+            let site = g.site.format()
+            json = json + comma + "{\"site_key\":" + bmeta_quote(site) +
+                field("operation_kind", g.site.operation_kind) + field("fact_kind", predicate_name(g.site.fact_kind)) +
+                field("guard_id", g.guard_id) + field("input_cbpir_digest", self.input_cbpir_digest) +
+                field("output_cbpir_digest", self.output_cbpir_digest)
+            if let Some(row) = pending.remove(site) {
+                if entry.rejection != "" || self.input_cbpir_digest == self.output_cbpir_digest { return false }
+                json = json + field("decision", "elided") + field("vc_key", row.outcome.vc_key.format()) +
+                    field("contract_digest", row.contract_digest) + field("provider_evidence_digest", row.provider_evidence) +
+                    field("cleanup_plan_digest", row.cleanup_digest) + field("proof_kind", "Exact") +
+                    field("trust_mode", "ModeA") + field("coverage", "Complete")
+            } else {
+                let reason = if entry.rejection == "" { "unvalidated_lowering" } else { entry.rejection }
+                json = json + field("decision", "retained") + field("rejection_reason", reason)
+            }
+            json = json + "}"
+            comma = ","
+        }
+        return pending.len() == 0 && stage1_stderr("optimization-evidence: " + json + "]}\n")
+    }
+}

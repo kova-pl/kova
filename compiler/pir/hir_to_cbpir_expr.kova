@@ -4,8 +4,9 @@
 package stage1.pir.hir_to_cbpir_expr
 
 import stage1.pir.cbpir_emit.{pco_take}
+import stage1.pir.cleanup_verify.{h2c_expr_may_branch_exit, verify_manager_binding}
 import stage1.kova_hir_model.{
-    HirBlock, HirExpr, HirStmt, TypedHir,
+    HirBlock, HirExpr, HirStmt, TypedHir, MANAGER_ARENA,
     HIR_EFLAG_ARRAY_REPEAT, HIR_EFLAG_COPY_SNAPSHOT, HIR_EFLAG_COMPARISON, HIR_EFLAG_BUILTIN, HIR_EFLAG_BUILTIN_HAS_TARG, HIR_EFLAG_DYN_SYNC,
     HIR_EFLAG_ARM_MOVE, HIR_EFLAG_LET_FORM, HIR_EFLAG_LIKELY, HIR_EFLAG_MOVE, HIR_EFLAG_MUT_ARG, HIR_EFLAG_SLICE_LIT, HIR_EFLAG_SUBSLICE, HIR_EFLAG_TRAIT_METHOD, HIR_EFLAG_UNLIKELY,
     HIR_EXPR_ARRAY_LIT, HIR_EXPR_BINARY, HIR_EXPR_BLOCK, HIR_EXPR_BOOL,
@@ -91,79 +92,6 @@ import stage1.pir.hir_to_cbpir_stmt.{
 }
 
 import stage1.pir.hir_to_cbpir_match.{h2c_emit_int128_const, h2c_lower_int_literal, h2c_lower_complex_if_let, h2c_lower_complex_match, h2c_pat_is_complex}
-
-pub fn h2c_expr_may_branch_exit(hir: TypedHir, eid: u32, depth: i64) -> bool {
-    if eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return false }
-    if depth > 24 { return true }
-    let e = hir.exprs.index_get(hir_i64(eid))
-    // Known non-exiting leaf kinds.
-    if e.kind == HIR_EXPR_INT || e.kind == HIR_EXPR_FLOAT || e.kind == HIR_EXPR_STR ||
-       e.kind == HIR_EXPR_CHAR || e.kind == HIR_EXPR_BOOL || e.kind == HIR_EXPR_VOID ||
-       e.kind == HIR_EXPR_LOCAL || e.kind == HIR_EXPR_GLOBAL || e.kind == HIR_EXPR_FN_REF ||
-       e.kind == HIR_EXPR_CLOSURE || e.kind == HIR_EXPR_FIELD_PROJ || e.kind == HIR_EXPR_GHOST ||
-       e.kind == HIR_EXPR_ERROR {
-        return false
-    }
-    if e.kind == HIR_EXPR_TRY || e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE ||
-       e.kind == HIR_EXPR_WITH || e.kind == HIR_EXPR_IF || e.kind == HIR_EXPR_MATCH ||
-       e.kind == HIR_EXPR_SELECT || e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH ||
-       e.kind == HIR_EXPR_SUSPEND {
-        return true
-    }
-    if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_STRUCT_LIT {
-        let mut i: i64 = 0
-        while i < hir_i64(e.data2) {
-            if h2c_expr_may_branch_exit(hir, hir.extra_u32.index_get(hir_i64(e.data1) + i), depth + 1) { return true }
-            i += 1
-        }
-        return false
-    }
-    if e.kind == HIR_EXPR_INDIRECT_CALL {
-        if h2c_expr_may_branch_exit(hir, e.data0, depth + 1) { return true }
-        let mut i: i64 = 0
-        while i < hir_i64(e.data2) {
-            if h2c_expr_may_branch_exit(hir, hir.extra_u32.index_get(hir_i64(e.data1) + i), depth + 1) { return true }
-            i += 1
-        }
-        return false
-    }
-    if e.kind == HIR_EXPR_TUPLE_LIT || e.kind == HIR_EXPR_ARRAY_LIT || e.kind == HIR_EXPR_TEMPLATE {
-        if e.kind == HIR_EXPR_ARRAY_LIT && (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
-            return h2c_expr_may_branch_exit(hir, e.data2, depth + 1)
-        }
-        let mut i: i64 = 0
-        while i < hir_i64(e.data1) {
-            if h2c_expr_may_branch_exit(hir, hir.extra_u32.index_get(hir_i64(e.data0) + i), depth + 1) { return true }
-            i += 1
-        }
-        return false
-    }
-    if e.kind == HIR_EXPR_ENUM_CTOR {
-        if e.data2 <= 1 {
-            return h2c_expr_may_branch_exit(hir, e.data1, depth + 1)
-        }
-        let mut i: i64 = 0
-        while i < hir_i64(e.data2) {
-            if h2c_expr_may_branch_exit(hir, hir.extra_u32.index_get(hir_i64(e.data1) + i), depth + 1) { return true }
-            i += 1
-        }
-        return false
-    }
-    if e.kind == HIR_EXPR_BINARY {
-        return h2c_expr_may_branch_exit(hir, e.data1, depth + 1) || h2c_expr_may_branch_exit(hir, e.data2, depth + 1)
-    }
-    if e.kind == HIR_EXPR_UNARY {
-        return h2c_expr_may_branch_exit(hir, e.data1, depth + 1)
-    }
-    if e.kind == HIR_EXPR_CAST || e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_NEW {
-        return h2c_expr_may_branch_exit(hir, e.data0, depth + 1)
-    }
-    if e.kind == HIR_EXPR_INDEX {
-        return h2c_expr_may_branch_exit(hir, e.data0, depth + 1) || h2c_expr_may_branch_exit(hir, e.data1, depth + 1)
-    }
-    // Fail closed for any unhandled/future expression kind so destructors cannot leak.
-    return true
-}
 
 // Aggregates and argument lists both acquire operands left to right.
 // Arm each owned temporary until the entire handoff can commit.
@@ -1851,20 +1779,28 @@ fn h2c_lower_expr_with_tail_type(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u
     } else if e.kind == HIR_EXPR_WITH || e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE {
         let mut binding: u32 = CBPIR_NONE
         let mut with_unreach: u32 = CBPIR_NONE
-        if e.kind == HIR_EXPR_WITH && e.data1 != 0 && e.data2 != HIR_NONE {
-            let mgr = ctx.hir.pool.type_row(ctx.hir.exprs.index_get(hir_i64(e.data2)).type_id)
-            if ctx.hir.pool.sym_text(mgr.name_sym) == "ArenaMgr" {
-                let rm = h2c_lower_expr(mut ctx, pb, e.data2)?
-                pb = rm.1
-                if h2c_is_unreachable_inst(ctx, pb, rm.0) {
-                    with_unreach = rm.0
-                } else {
-                    let handle = pb.emit_val(CBPIR_OP_FIELD, 0, ctx.i64_tid, rm.0, 0, ctx.pool.intern_sym("handle")?, e.span)
-                    let args = h2c_u32(ctx.pool.extra_u32.len())
-                    let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
-                    let _ = ctx.pool.push_extra(handle)?
-                    binding = pb.emit_val(CBPIR_OP_MEM_OP, 0, ctx.void_tid, args, 2, CBPIR_MEM_PUSH, e.span)
-                }
+        let mut manager_value = CBPIR_NONE
+        let ambient = e.kind == HIR_EXPR_WITH && e.data1 != 0
+        if ambient {
+            let Some(boundary) = ctx.hir.manager_boundaries.get(hir_i64(expr_id)) else {
+                return Err("E1821 manager_missing_exit: no resolved memory boundary")
+            }
+            let plan = boundary.cleanup
+            if plan.binding_class != MANAGER_ARENA || plan.entry_expr != e.data2 ||
+               plan.body_block != e.data0 || plan.boundary_id != expr_id {
+                return Err("E1829 manager_cleanup_unverified: binding and cleanup plan disagree")
+            }
+            let rm = h2c_lower_expr(mut ctx, pb, e.data2)?
+            pb = rm.1
+            manager_value = rm.0
+            if h2c_is_unreachable_inst(ctx, pb, rm.0) {
+                with_unreach = rm.0
+            } else {
+                let handle = pb.emit_val(CBPIR_OP_FIELD, 0, ctx.i64_tid, rm.0, 0, ctx.pool.intern_sym("handle")?, e.span)
+                let args = h2c_u32(ctx.pool.extra_u32.len())
+                let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
+                let _ = ctx.pool.push_extra(handle)?
+                binding = pb.emit_val(CBPIR_OP_MEM_OP, 0, ctx.void_tid, args, 2, CBPIR_MEM_PUSH, e.span)
             }
         }
         if with_unreach != CBPIR_NONE {
@@ -1884,6 +1820,12 @@ fn h2c_lower_expr_with_tail_type(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u
             let _ = ctx.pool.push_extra(blk_id)?
             let argc: u32 = if binding != CBPIR_NONE { 4 } else { 2 }
             out_id = pb.emit_val(CBPIR_OP_WITH_EXPR, 0, cb_ty, estart, argc, 0, e.span)
+            if ambient {
+                let Some(boundary) = ctx.hir.manager_boundaries.get(hir_i64(expr_id)) else {
+                    return Err("E1821 manager_missing_exit: missing plan after lowering")
+                }
+                verify_manager_binding(boundary.cleanup, ctx.pool, pb.insts, pb.blocks, manager_value, blk_id, out_id)?
+            }
         }
     } else if e.kind == HIR_EXPR_CLOSURE {
         let rc = h2c_lower_closure_expr(mut ctx, pb, expr_id, false)?

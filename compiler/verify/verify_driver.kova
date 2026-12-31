@@ -20,6 +20,11 @@
 //!   INFRA_ERROR   | infra_error   |  2   | Invalid CLI usage, compile/contract error, missing solver, solver crash, or I/O error
 package stage1.verify.verify_driver
 
+import stage1.verify.manager_certificate_io.{ManagerPublication, revoke_changed, matches_manager_receipt, record_array, premise_array}
+import stage1.verify.manager_refinement.{Permission}
+import stage1.verify.manager_tcb.{PremiseReceipt, write_receipt}
+import stage1.verify.manager_provider.{MANAGER_SEMANTICS, ManagerEvidence, resolve_managers, prepare_managers, discharge_managers}
+import stage1.verify.proof_encap.{ContextDigest, PROOF_ENCAP_DOMAIN}
 import stage1.verify_cache.{read_proved, publish_proved}
 import stage1.verify.repro.{collection_queries, decode_arguments, ReproSite, repro_site, replay_source, ReproResult}
 import stage1.verify.proof_api.{VerifiedFactTable}
@@ -380,6 +385,12 @@ pub struct VerifyReport {
     pub skipped_keys: DomainVec[String],
     pub source_file_digests: DomainVec[String],
     pub target_fn_fingerprints: DomainVec[String],
+    pub manager_sites: DomainVec[ManagerPublication],
+    pub manager_receipts: DomainVec[PremiseReceipt],
+    pub manager_evidence: DomainVec[ManagerEvidence],
+    pub manager_records: DomainVec[String],
+    pub manager_hits: i64 = 0,
+    pub outstanding_managers: i64 = 0,
     pub dep_digests: DomainVec[String],
     pub lock_digests: DomainVec[String],
     pub cert_entries: DomainVec[String],
@@ -437,6 +448,10 @@ impl VerifyReport {
             skipped_keys: DomainVec[String].with_capacity(8),
             source_file_digests: DomainVec[String].with_capacity(4),
             target_fn_fingerprints: DomainVec[String].with_capacity(16),
+            manager_sites: DomainVec[ManagerPublication].new(),
+            manager_records: DomainVec[String].new(),
+            manager_receipts: DomainVec[PremiseReceipt].new(),
+            manager_evidence: DomainVec[ManagerEvidence].new(),
             dep_digests: DomainVec[String].with_capacity(8),
             lock_digests: DomainVec[String].with_capacity(8),
             cert_entries: DomainVec[String].with_capacity(16),
@@ -668,8 +683,11 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
         semantic_field(target) +
         semantic_field(VERIFY_AXIOM_KERNEL_VERSION) + sha256_hex(report.axioms_source) +
         f"{unroll}/{opts.rlimit}/" + external)
-    let session = ProofSession { root: report.cache_root, solver: report.solver_resolved,
+    let mut session = ProofSession { root: report.cache_root, solver: report.solver_resolved,
         policy: policy, target: target, timeout_ms: timeout_ms, unroll: unroll, rlimit: opts.rlimit }
+    let manager_context = ContextDigest { toolchain_version: VERIFY_VERIFIER_VERSION + report.compiler_digest,
+        proof_format: PROOF_ENCAP_DOMAIN, target_triple: target, semantics_version: MANAGER_SEMANTICS,
+        solver_id: report.solver_digest + report.solver_version }
     let pool = open_session_pool(session, report.solver_version, 1)
     defer close_session_pool(pool)
 
@@ -720,19 +738,47 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
             report.error_message = err
             return report
         }
+        let mut managers = resolve_managers(hir, f, contracts, graph, components, manager_context, policy)
+        // Receipts are unsigned. Reconstruct the registry with independent
+        // solver outcomes even when the receipt matches all input digests.
+        let receipt_only = checking_receipt && managers.dependency == ""
+        if managers.dependency != "" { report.outstanding_managers += 1 }
+        session.manager_dependency = managers.dependency
+        session.accepted_manager_key = ""
         let deps = proof_dependencies(graph, symbol, components)
         let package_id = semantic_field(hir.module.pkg_name) + fpath
         let frame = proof_frame(hir, f)
         let (contract, measure) = proof_annotations(f, contracts, loop_owners)
-        let key = proof_key(session, package_id, symbol, fname, cone, contract, measure, deps, frame)
-        let vc_context = proof_key(session, package_id, symbol, fname, "canonical-vc", contract, measure, deps, frame)
+        let mut key = proof_key(session, package_id, symbol, fname, cone, contract, measure, deps, frame)
         let mut proof = verify_function(session, key, hir, f, contracts, fpath, streams,
             !export_only && !checking_receipt && opts.emit_smt2_dir == "")
+        let revoked = verify_is_rule_revoked(VERIFY_VERIFIER_VERSION, opts.revoked_rules)
+        let gap = prepare_managers(mut managers, hir, proof.bundle, policy, unroll, report.manager_receipts)
+        let identity = semantic_field(hir.module.pkg_name) + symbol
+        if managers.dependency != "" {
+            session.manager_dependency = managers.dependency
+            key = proof_key(session, package_id, symbol, fname, cone, contract, measure, deps, frame)
+            if !proof.bind_manager_key(key) { proof.bundle.unsupported_reason = "E1824 stale Manager proof" }
+            report.cert_entries.push("manager:" + semantic_field(identity) + managers.dependency)
+            if revoked { proof.bundle.unsupported_reason = "E1825 revoked Manager verification policy" }
+        }
+        if gap != "" && proof.bundle.unsupported_reason == "" { proof.bundle.unsupported_reason = gap }
+        let vc_context = proof_key(session, package_id, symbol, fname, "canonical-vc", contract, measure, deps, frame)
+        let publication = if proof.bundle.unsupported_reason != "" { "" } else { managers.dependency }
+        if revoke_changed(mut facts, report.manager_sites, identity, publication) {
+            let mut prior = report.pco_functions.len()
+            while prior > 0 {
+                prior -= 1
+                if report.pco_functions.index_get(prior).function_identity == identity {
+                    let _ = report.pco_functions.remove(prior)
+                }
+            }
+        }
         let bundle = proof.bundle
         let restored = proof.is_restored()
         if restored { report.function_hits += 1 }
         report.target_fn_fingerprints.push(semantic_field(symbol))
-        report.dep_digests.push(semantic_field(symbol) + cone)
+        report.dep_digests.push(semantic_field(symbol) + cone + managers.dependency)
         if let Some(root) = graph.nodes.get(symbol) {
             for part in root.parts { report.source_file_digests.push(part.digest) }
         }
@@ -848,7 +894,7 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
         if target_axioms.len() > 0 { target_teps.push("axiom_kernel") }
         if fn_has_tp { target_teps.push("trusted_premise") }
         if fn_has_assume { target_teps.push("builtin_assume") }
-        if !export_only && !checking_receipt && report.solver_available {
+        if !export_only && !receipt_only && report.solver_available {
             target_teps.push("smt_solver:" + report.solver_version)
         }
 
@@ -919,14 +965,14 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
             continue
         }
 
-        let mut fn_all_proved = !export_only && !checking_receipt && bundle.goals.len() > 0
+        let mut fn_all_proved = !export_only && !receipt_only && bundle.goals.len() > 0
         let mut fn_goals_proved: i64 = 0
         let mut fn_goals_failed: i64 = 0
         let mut fn_goals_timeout: i64 = 0
         let mut fn_goals_unknown: i64 = 0
         let mut fn_goals_infra: i64 = 0
         let mut fn_goals_emitted: i64 = 0
-        let mut fn_raw_verdict = if bundle.goals.len() == 0 { "no_goals" } else if export_only || checking_receipt { "not_run" } else { "unsat" }
+        let mut fn_raw_verdict = if bundle.goals.len() == 0 { "no_goals" } else if export_only || receipt_only { "not_run" } else { "unsat" }
         let result_start = report.results.len()
         let mut gi: i64 = 0
         while gi < bundle.goals.len() {
@@ -950,7 +996,7 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                 }
             }
 
-            if checking_receipt {
+            if receipt_only {
                 continue
             }
 
@@ -1087,9 +1133,25 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
             })
         }
 
+        let accepted = fn_all_proved && discharge_managers(mut managers, hir, proof, key.format(), session, report.manager_evidence)
+        if accepted && managers.dependency != "" {
+            report.outstanding_managers -= 1
+            report.manager_records.push(managers.record)
+            report.cert_entries.push("manager-proof:" + sha256_hex(managers.record))
+            if managers.restored { report.manager_hits += 1 }
+        }
+        if accepted && managers.permission == Permission.Optimize { session.accepted_manager_key = key.format() }
+        if fn_all_proved && !accepted {
+            fn_all_proved = false
+            fn_goals_unknown += 1
+            report.goals_unknown += 1
+            report.goals_total += 1
+            verify_record_skip(report, fname, fpath, builtin.to[i64](f.span.line), builtin.to[i64](f.span.col),
+                "manager_certificate", if managers.error != "" { managers.error } else { "E1824 undischarged Manager provider" })
+        }
         let target_verdict = if bundle.goals.len() == 0 {
             "no_goals"
-        } else if checking_receipt {
+        } else if receipt_only {
             "checked_receipt"
         } else if fn_goals_failed > 0 {
             "failed"
@@ -1136,19 +1198,23 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
             trusted_entry_points: target_teps,
         })
 
-        if fn_all_proved { save_function(session, proof) }
-        let revoked = verify_is_rule_revoked(VERIFY_VERIFIER_VERSION, opts.revoked_rules)
+        if accepted { save_function(session, proof) }
         let fn_pco_facts = DomainVec[PcoFactItem].new()
         // Keep the legacy function fingerprint for inlined/synthetic goals.
         // Only a uniquely resolved operation below can populate its facts.
         let mut has_safety_candidate = false
-        if proof.complete() {
+        if accepted && proof.complete() &&
+           (managers.dependency == "" || managers.permission == Permission.Optimize) {
             for i in 0..bundle.goals.len() {
                 let goal = bundle.goals.index_get(i)
                 if goal.pco_fact_kind == "" { continue }
                 has_safety_candidate = true
                 let result = report.results.index_get(result_start + i)
                 if let Some(item) = publish_facts(mut facts, proof, session, hir, f, i, revoked) {
+                    if managers.dependency != "" {
+                        report.manager_sites.push(ManagerPublication { identity: identity,
+                            graph_digest: managers.dependency, site: item.site_key })
+                    }
                     fn_pco_facts.push(PcoFactItem {
                         site_key: item.site_key.format(), vc_key: item.proof_vc_key.format(),
                         bit_width: item.bit_width, signedness: item.signedness, target_id: item.target_id,
@@ -1256,6 +1322,14 @@ pub fn verify_finalize_report(
                         cached, report.invalidation, report.identity, live,
                         report.axioms_source, live_ax_pairs, report.stale_reasons, report.affected_targets,
                     )
+                    if !matches_manager_receipt(raw, report.manager_records, report.manager_receipts) {
+                        report.stale_reasons.push("Manager certificate or premise array mismatch")
+                        fresh = false
+                    }
+                    if report.outstanding_managers != 0 {
+                        report.stale_reasons.push("Manager discharge missing or failed")
+                        fresh = false
+                    }
                     // Receipt-only checks do not reconstruct the proved fact table.
                     // Never publish a projection that the receipt did not bind.
                     if opts.emit_facts_path != "" &&
@@ -1264,6 +1338,8 @@ pub fn verify_finalize_report(
                         fresh = false
                     }
                     if !fresh {
+                        report.manager_evidence.clear()
+                        report.manager_records.clear()
                         report.is_stale = true
                         report.receipt_fresh = false
                     } else {
@@ -1885,6 +1961,29 @@ pub fn verify_format_json(report: VerifyReport) -> String {
     defer jb.close()
     jb.begin_object()
     jb.field_str("schema", "kova.verify.v1")
+    jb.begin_field_array("manager_tcb")
+    for r in report.manager_receipts { write_receipt(mut jb, r) }
+    jb.end_array()
+    jb.begin_field_array("manager_certificates")
+    for item in report.manager_evidence {
+        jb.begin_object()
+        jb.field_str("operation", item.operation)
+        jb.field_str("theorem_digest", item.theorem)
+        jb.field_str("client_evidence_digest", item.client)
+        jb.field_str("proof_class", item.mode)
+        jb.field_bool("pco_eligible", item.optimize)
+        jb.field_bool("unbounded", item.bounds.unbounded)
+        jb.field_i64("max_pages", item.bounds.max_pages)
+        jb.field_i64("max_generations", item.bounds.max_generations)
+        jb.field_i64("max_threads", item.bounds.max_threads)
+        jb.field_i64("max_steps", item.bounds.max_steps)
+        jb.field_str("contract_digest", item.contract)
+        jb.field_str("implementation_digest", item.implementation)
+        jb.field_str("refinement_evidence_digest", item.evidence)
+        jb.end_object()
+    }
+    jb.end_array()
+    jb.field_i64("manager_cache_hits", report.manager_hits)
     jb.field_i64("function_cache_hits", report.function_hits)
     jb.field_i64("vc_cache_hits", report.vc_hits)
     write_framework_fields(jb, report.framework)
@@ -2250,6 +2349,10 @@ pub fn verify_format_receipt_json(report: VerifyReport) -> String {
     defer jb.close()
     jb.begin_object()
     jb.field_str("schema", VERIFY_RECEIPT_SCHEMA)
+    if !report.manager_records.is_empty() || !report.manager_receipts.is_empty() {
+        jb.field_raw("manager_proofs", record_array(report.manager_records))
+        jb.field_raw("manager_tcb", premise_array(report.manager_receipts))
+    }
     write_framework_fields(jb, report.framework)
     jb.field_str("framework_digest", framework_digest(report.framework, rdigest))
     jb.field_str("verifier_version", report.identity.verifier_version)

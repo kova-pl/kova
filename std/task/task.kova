@@ -18,6 +18,8 @@ import std.mem.{__alloc_state, __free_state}
 import std.internal.sync.{keel_sync_resource_lock, keel_sync_resource_unlock}
 import std.internal.rt.{keel_monotonic_now_ns}
 import std.internal.task.{is_cancelled}
+import std.contracts.manager_lemmas
+import std.contracts.{old}
 import std.contracts.sim_caps.{active_clock}
 import std.sync.{Completion}
 
@@ -108,6 +110,7 @@ pub struct SpawnPermit[Payload] {
 impl[Payload] SpawnPermit[Payload] {
     // Publication cannot suspend. Only the child invokes the callable.
     @no_suspend
+    @manager_exit_lemma(kind: "spawn", owner: "self")
     pub fn spawn_with_permit(move self, move body: send once fn() -> void) -> void {
         let SpawnPermit { handle: handle } = move self
         let slot = handle + builtin.size_of[ReservedJob]()
@@ -134,6 +137,15 @@ struct ReservedJob {
     claimed: bool,
 }
 
+// Worker claim transfers the initialized closure out of the reservation.
+// Cleanup still owns an initialized body canceled before its first poll.
+@inline(always) @pure @no_suspend
+@manager_exit_lemma(kind: "release", owner: "claimed")
+@ensures(result == (initialized && !claimed))
+fn drop_unclaimed(initialized: bool, claimed: bool) -> bool {
+    return initialized && !claimed
+}
+
 fn run_reserved(address: i64) {
     let mut header = unsafe { ptr_load[ReservedJob](address, 0) }
     header.claimed = true
@@ -153,7 +165,7 @@ fn release_permit(address: i64, initialized: bool) {
             else { limit_release_reserved(header.limiter) }
         }
     }
-    if initialized && !header.claimed {
+    if drop_unclaimed(initialized, header.claimed) {
         let unused = unsafe { ptr_load[TaskBody](address + builtin.size_of[ReservedJob](), 0) }
     }
 }
@@ -162,7 +174,7 @@ fn release_permit_canceled(address: i64) {
     defer __free_state(address)
     let header = unsafe { ptr_load[ReservedJob](address, 0) }
     defer { if header.limiter != 0 { limit_release_reserved(header.limiter) } }
-    if !header.claimed {
+    if drop_unclaimed(true, header.claimed) {
         let unused = unsafe { ptr_load[TaskBody](address + builtin.size_of[ReservedJob](), 0) }
     }
 }
@@ -404,6 +416,7 @@ impl TaskMgr {
         return spawn_result(unsafe { keel_vthread_spawn_dispatch(self.handle, entry, arg) })
     }
 
+    @manager_exit_lemma(kind: "reserve", owner: "self")
     pub fn try_spawn_permit[Payload](self) -> Result[SpawnPermit[Payload], SpawnErr] {
         return reserve_permit[Payload](self.handle, false, 0)
     }
@@ -559,6 +572,7 @@ pub struct TaskScopeHandle {
 
 impl TaskScopeHandle {
     @no_suspend
+    @manager_exit_lemma(kind: "cancel", owner: "self")
     pub fn cancel(self) -> void {
         unsafe { keel_vthread_scope_cancel(self.handle) }
     }
@@ -604,6 +618,7 @@ impl TaskScope {
     /// with the caller. Commit transfers it even if cancellation arrives
     /// before dispatch. The worker then drops it without entering the body.
     /// Commit or drop the permit before join, destroy, or leaving scope.
+    @manager_exit_lemma(kind: "reserve", owner: "self")
     pub fn try_spawn_permit[Payload](self) -> Result[SpawnPermit[Payload], SpawnErr] {
         return reserve_permit[Payload](self.handle, true, 0)
     }
@@ -615,6 +630,7 @@ impl TaskScope {
 
     // Signal only. Joining, which can suspend, remains a separate operation.
     @no_suspend
+    @manager_exit_lemma(kind: "cancel", owner: "self")
     pub fn cancel(self) -> void {
         unsafe { keel_vthread_scope_cancel(self.handle) }
     }
@@ -636,6 +652,7 @@ impl TaskScope {
     /// Pending permits count as active. True means drained, not successful.
     /// Call join for the result.
     @no_suspend
+    @manager_exit_lemma(kind: "drain", owner: "self")
     pub fn close_and_poll(self) -> bool {
         return unsafe { keel_vthread_scope_poll(self.handle) }
     }
@@ -644,6 +661,7 @@ impl TaskScope {
     // manager can drain it with TaskMgr.join before joining pending children.
     /// Closes admission. UnresolvedPermit means an explicit reservation
     /// still exists. Commit or drop it, then retry join before destruction.
+    @manager_exit_lemma(kind: "drain", owner: "self")
     pub fn join(self) -> Result[void, SpawnErr] {
         let status = unsafe { keel_vthread_scope_join(self.handle) }
         if status == 0 { return Ok(void) }
@@ -760,7 +778,7 @@ fn limit_enter_n(address: i64, count: u64) -> bool {
     let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
     let mut cur = atomic_load_u64(addr, .Acquire)
     while true {
-        if (cur & LIMIT_RETIRING_BIT) != 0 {
+        if !manager_lemmas.can_enter(cur, count) {
             return false
         }
         if atomic_cmpxchg_u64_raw(addr, cur, cur + count, out) {
@@ -826,7 +844,7 @@ fn limit_try_acquire_slow(address: i64) -> bool {
         if avail == 0 || waiters != 0 {
             break
         }
-        if atomic_cmpxchg_u64_raw(permits_addr, cur, avail - 1, out) {
+        if atomic_cmpxchg_u64_raw(permits_addr, cur, manager_lemmas.reserve_slot(avail), out) {
             acquired = true
             break
         }
@@ -848,7 +866,7 @@ fn limit_release_slow(address: i64) -> void {
         assert_msg(avail < max_c, "LimitMgr permit overflow")
         let waiters = atomic_load_u64(builtin.lossy_to[usize](address + LIMIT_WAITERS_OFF), .Acquire)
         let next_flags = if waiters != 0 { LIMIT_WAITERS_BIT } else { 0 }
-        let next = (avail + 1) | next_flags
+        let next = manager_lemmas.return_slot(avail, max_c) | next_flags
         if atomic_cmpxchg_u64_raw(permits_addr, cur, next, out) {
             break
         }
@@ -880,7 +898,7 @@ fn limit_acquire_permit(address: i64, leases: u64, as_reserved: bool) -> bool {
             limit_exit_n(address, leases)
             return false
         }
-        if atomic_cmpxchg_u64_raw(permits_addr, cur, avail - 1, out) {
+        if atomic_cmpxchg_u64_raw(permits_addr, cur, manager_lemmas.reserve_slot(avail), out) {
             break
         }
         cur = observed
@@ -906,7 +924,7 @@ fn limit_release_permit(address: i64, from_reserved: bool) -> void {
         }
         let avail = cur & LIMIT_PERMIT_MASK
         assert_msg(avail < max_c, "LimitMgr permit overflow")
-        if atomic_cmpxchg_u64_raw(permits_addr, cur, avail + 1, out) {
+        if atomic_cmpxchg_u64_raw(permits_addr, cur, manager_lemmas.return_slot(avail, max_c), out) {
             limit_exit(address)
             return
         }
@@ -1034,6 +1052,7 @@ impl LimitMgr {
     }
 
     /// The local lease follows the same linear owner as the scheduler slot.
+    @manager_exit_lemma(kind: "reserve", owner: "self")
     pub fn try_spawn_permit[Payload](self) -> Result[SpawnPermit[Payload], SpawnErr] {
         let state = self.state.raw()
         if !limit_reserve_reserved(state) { return Err(SpawnErr.Overloaded) }
@@ -1077,10 +1096,11 @@ fn limit_reserve_reserved(address: i64) -> bool {
 }
 
 fn limit_commit_reserved(address: i64) -> void {
-    // Runs before kova_sl_permit_resolve commits the child, so reserved -> held
-    // strictly precedes the worker's release_held().
+    // The permit CAS already charged the slot. Move the diagnostic counters
+    // before publishing to the worker, without creating a second charge.
+    let reserved = atomic_fetch_sub_u64(builtin.lossy_to[usize](address + LIMIT_RESERVED_OFF), 1)
+    assert_msg(reserved > 0, "LimitMgr: missing reservation")
     let _ = atomic_fetch_add_u64(builtin.lossy_to[usize](address + LIMIT_HELD_OFF), 1)
-    let _ = atomic_fetch_sub_u64(builtin.lossy_to[usize](address + LIMIT_RESERVED_OFF), 1)
     let _ = atomic_fetch_add_u64(builtin.lossy_to[usize](address + LIMIT_ADMITTED_OFF), 1)
 }
 
@@ -1178,6 +1198,14 @@ extern "C" fn keel_cleanup_pop(node: i64) -> void
 extern "C" fn keel_coro_pin_freeze() -> void
 extern "C" fn keel_coro_unpin_freeze() -> void
 
+@manager_exit_lemma(kind: "drain", owner: "children", writes: "children.handle,children.guarded")
+@requires(children.guarded && children.handle != 0)
+@ensures(children.handle == 0 && !children.guarded && children.manager == old(children.manager))
+fn scope_handoff(mut children: TaskScope) {
+    children.handle = 0
+    children.guarded = false
+}
+
 fn drain_and_destroy_scope(address: i64) -> void {
     let guard = unsafe { ptr_load[ScopeCleanup](address, 0) }
     // Native destruction closes admission under the child-count lock and
@@ -1204,6 +1232,7 @@ fn register_scope_cleanup(address: i64) -> void {
 // The manager must be able to run children while the caller joins. Use an
 // isolated manager or call from within a running local manager. The borrowed
 // scope is valid during body. Return values may be used after all children join.
+@manager_exit_lemma(kind: "drain", owner: "$fresh", body: "body", writes: "scope")
 @scoped(body)
 @callback_send(body)
 pub fn scope[T](mgr: TaskMgr, limit: Deadline, body: fn(TaskScope) -> T) -> Result[T, SpawnErr] {
@@ -1282,8 +1311,7 @@ fn with_task_scope_handle[T](manager: i64, limit: Deadline, body: fn(TaskScope) 
     unsafe { keel_cleanup_pop(guard) }
     // Native destruction takes ownership of the handle. Disarm the local
     // unique value before its automatic Drop runs at function exit.
-    children.handle = 0
-    children.guarded = false
+    scope_handoff(mut children)
     drain_and_destroy_scope(guard)
     return Ok(move result)
 }

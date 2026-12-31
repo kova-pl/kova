@@ -1,5 +1,7 @@
 package std.task
 
+import std.contracts.{old}
+import std.internal.rt.{keel_resource_next_incarnation}
 import rt.atomic.{atomic_load_i64, atomic_store_i64, atomic_cmpxchg_i64_relaxed_failure}
 import std.sync.{Mutex, MutexGuard}
 import std.collections.{HashMap}
@@ -17,6 +19,7 @@ pub struct DebtTicket {
     amount: u64,
     unique_ticket_id: u64,
     origin: i64,
+    incarnation: u64,
     node: i64,
 }
 
@@ -77,6 +80,7 @@ pub struct DebtLedger {
     resource_id: u64,
     unit: UnitV1,
     origin: i64,
+    incarnation: u64,
     state: Mutex[DebtState],
 }
 
@@ -90,8 +94,7 @@ fn settle_live(mut s: DebtState, id: u64, amount: u64, retired: bool) -> bool {
     let Some(entry) = s.live.get(id) else { return false }
     if entry[0] != amount { return false }
     let _ = s.live.remove(id)
-    if retired { s.view.retired_outstanding -= amount }
-    else { s.view.outstanding -= amount }
+    discharge_amount(mut s.view, amount, retired)
     return true
 }
 
@@ -112,11 +115,47 @@ fn reconcile(mut s: DebtState) {
     }
 }
 
-fn fits(s: DebtState, amount: u64) -> bool {
-    let v = s.view
-    return amount > 0 && s.serial < 18446744073709551615 &&
-        v.outstanding < v.target && amount <= v.target - v.outstanding &&
-        amount <= v.capacity - v.retired_outstanding - v.outstanding
+@manager_exit_lemma(kind: "settle", owner: "v", writes: "v.outstanding,v.retired_outstanding")
+@requires(v.retired_outstanding <= v.capacity && v.outstanding <= v.capacity - v.retired_outstanding)
+@requires(amount > 0 && ((retired && amount <= v.retired_outstanding) || (!retired && amount <= v.outstanding)))
+@ensures(retired || (v.outstanding == old(v.outstanding) - amount && v.retired_outstanding == old(v.retired_outstanding)))
+@ensures(!retired || (v.retired_outstanding == old(v.retired_outstanding) - amount && v.outstanding == old(v.outstanding)))
+fn discharge_amount(mut v: DebtSnapshot, amount: u64, retired: bool) {
+    if retired { v.retired_outstanding -= amount }
+    else { v.outstanding -= amount }
+}
+
+@manager_exit_lemma(kind: "reserve", owner: "v", writes: "v.outstanding")
+@requires(v.retired_outstanding <= v.capacity && v.outstanding <= v.capacity - v.retired_outstanding)
+@requires(amount > 0 && amount <= v.capacity - v.retired_outstanding - v.outstanding)
+@requires(v.outstanding < v.target && amount <= v.target - v.outstanding)
+@ensures(v.outstanding == old(v.outstanding) + amount && v.outstanding <= v.target)
+@ensures(v.retired_outstanding == old(v.retired_outstanding) && v.outstanding <= v.capacity - v.retired_outstanding)
+fn charge_amount(mut v: DebtSnapshot, amount: u64) {
+    v.outstanding += amount
+}
+
+@manager_exit_lemma(kind: "settle", owner: "v", writes: "v.generation,v.revision,v.outstanding,v.retired_outstanding")
+@requires(v.revision < 18446744073709551615 && v.generation < 18446744073709551615)
+@requires(v.retired_outstanding <= v.capacity && v.outstanding <= v.capacity - v.retired_outstanding)
+@ensures(v.generation == old(v.generation) + 1 && v.revision == old(v.revision) + 1)
+@ensures(v.outstanding == 0 && v.retired_outstanding == old(v.retired_outstanding) + old(v.outstanding))
+fn rotate_debt(mut v: DebtSnapshot) {
+    v.generation += 1
+    v.revision += 1
+    v.retired_outstanding += v.outstanding
+    v.outstanding = 0
+}
+
+@manager_exit_lemma(kind: "reserve", owner: "v")
+@requires(v.retired_outstanding <= v.capacity && v.outstanding <= v.capacity - v.retired_outstanding)
+@ensures(result == (amount > 0 && serial < 18446744073709551615 &&
+    v.outstanding < v.target && amount <= v.target - v.outstanding &&
+    amount <= v.capacity - v.retired_outstanding - v.outstanding))
+fn fits(v: DebtSnapshot, serial: u64, amount: u64) -> bool {
+    if amount == 0 || serial == 18446744073709551615 || v.outstanding >= v.target { return false }
+    if v.retired_outstanding > v.capacity || v.outstanding > v.capacity - v.retired_outstanding { return false }
+    return amount <= v.target - v.outstanding && amount <= v.capacity - v.retired_outstanding - v.outstanding
 }
 
 impl DebtGuard {
@@ -124,7 +163,7 @@ impl DebtGuard {
         // Grow bookkeeping before any authority in a transaction is charged.
         return self.guard.with_lock[bool](|mut s| {
             reconcile(mut s)
-            if !fits(s, amount) || !s.live.try_reserve(1).is_ok() { return false }
+            if !fits(s.view, s.serial, amount) || !s.live.try_reserve(1).is_ok() { return false }
             // A later dimension may fail preflight. Keep the spare for retry.
             if s.spare == 0 { s.spare = __alloc_state(builtin.size_of[Retirement]()) }
             return s.spare != 0
@@ -134,16 +173,16 @@ impl DebtGuard {
     pub fn issue(self, amount: u64) -> DebtTicket {
         let ledger = self.ledger
         return self.guard.with_lock[DebtTicket](|mut s| {
-            assert(fits(s, amount) && s.spare != 0)
+            assert(fits(s.view, s.serial, amount) && s.spare != 0)
             let node = s.spare
             s.spare = 0
             s.serial += 1
             let inserted = s.live.insert_reserved(s.serial, amount)
             assert(inserted.is_ok())
-            s.view.outstanding += amount
+            charge_amount(mut s.view, amount)
             return DebtTicket { resource_id: ledger.resource_id, unit: ledger.unit,
                 generation: s.view.generation, unique_ticket_id: s.serial,
-                origin: ledger.origin, node: node, amount: amount }
+                origin: ledger.origin, incarnation: ledger.incarnation, node: node, amount: amount }
         })
     }
 }
@@ -159,6 +198,7 @@ impl DebtLedger {
         let head = builtin.lossy_to[usize](origin)
         atomic_store_i64(head, 0, .Relaxed)
         return DebtLedger { resource_id: id, unit: unit, origin: origin,
+            incarnation: unsafe { keel_resource_next_incarnation() },
             state: Mutex[DebtState].new(DebtState { head: head, spare: 0, view: initial, serial: 0,
                 live: HashMap[u64, u64].new() }) }
     }
@@ -185,10 +225,7 @@ impl DebtLedger {
         return self.state.with_lock[bool](|mut s| {
             reconcile(mut s)
             if s.view.revision == 18446744073709551615 || s.view.generation == 18446744073709551615 { return false }
-            s.view.generation += 1
-            s.view.revision += 1
-            s.view.retired_outstanding += s.view.outstanding
-            s.view.outstanding = 0
+            rotate_debt(mut s.view)
             return true
         })
     }
@@ -198,6 +235,7 @@ impl DebtLedger {
         return DebtGuard { ledger: self, guard: self.state.lock() }
     }
 
+    @manager_exit_lemma(kind: "reserve", owner: "self")
     pub fn try_reserve(self, amount: u64) -> Option[DebtTicket] {
         let guard = self.lock_debt()
         if !guard.prepare(amount) { return None }
@@ -205,7 +243,8 @@ impl DebtLedger {
     }
 
     fn discharge(self, mut ticket: DebtTicket, retired: bool) -> bool {
-        if ticket.origin != self.origin || ticket.resource_id != self.resource_id ||
+        if ticket.origin != self.origin || ticket.incarnation != self.incarnation ||
+            ticket.resource_id != self.resource_id ||
             ticket.unit.code != self.unit.code { return false }
         let id = ticket.unique_ticket_id
         let amount = ticket.amount
@@ -220,14 +259,17 @@ impl DebtLedger {
         return ok
     }
 
+    @manager_exit_lemma(kind: "settle", owner: "self", writes: "ticket")
     pub fn settle(self, mut ticket: DebtTicket) -> bool {
         return self.discharge(mut ticket, false)
     }
 
+    @manager_exit_lemma(kind: "settle", owner: "self", writes: "ticket")
     pub fn drain_retired(self, mut ticket: DebtTicket) -> bool {
         return self.discharge(mut ticket, true)
     }
 
+    @manager_exit_lemma(kind: "destroy", owner: "self")
     pub fn destroy(move self) {
         let spare = self.state.with_lock[i64](|mut s| {
             reconcile(mut s)

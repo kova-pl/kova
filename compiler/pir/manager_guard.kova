@@ -1,0 +1,198 @@
+//! Typed, closed grammar for a repeated scalar Manager guard. Only a
+//! successful edge reaches the second call. The fallback is left intact.
+package stage1.pir.manager_guard
+
+import stage1.kova_hir_model
+import stage1.kova_hir_pool
+import stage1.pir.pco_plan
+import stage1.pir.hir_to_cbpir_agg.{H2C_TOK_BANG, H2C_TOK_ANDAND, H2C_TOK_OROR, H2C_TOK_NE, H2C_TOK_EQEQ, H2C_TOK_LT, H2C_TOK_LE}
+import stage1.verify.proof_api
+import std.crypto.{blake3_hex}
+
+pub struct ManagerGuard {
+    pub site: SiteKey,
+    pub guard_id: String,
+    pub provider: u32,
+    pub first: u32,
+    pub second: u32,
+    pub success_region: u32,
+    pub failure_region: u32,
+    pub identity: ManagerGuardIdentity,
+    pub predicate: FactKind,
+    pub side_effect_free: bool,
+    pub theorem: String,
+    pub prefix: String,
+    pub rejection: String,
+}
+
+fn returned(hir: TypedHir, block: HirBlock) -> u32 {
+    if block.stmt_len == 0 { return block.tail_expr }
+    if block.tail_expr != HIR_NONE { return HIR_NONE }
+    let id = hir.extra_u32.index_get(hir_i64(block.stmt_start) + hir_i64(block.stmt_len) - 1)
+    let s = hir.stmts.index_get(hir_i64(id))
+    if s.kind == HIR_STMT_RETURN { return s.data0 }
+    return HIR_NONE
+}
+
+// Reconstruct a bit-vector predicate from the resolved *body*, never from
+// a function name or its advertised postcondition. No loads, calls or casts.
+fn formula(hir: TypedHir, f: HirFunc, id: u32, width: i64, depth: i64) -> Option[String] {
+    if depth > 12 { return None }
+    let raw = hir.exprs.get(hir_i64(id)) ?? { return None }
+    // Match the verifier's resolution of std.cmp scalar operators. For !=
+    // the frontend wraps the resolved eq call in a Boolean negation.
+    let mut e = hir_scalar_comparison(hir, raw, H2C_TOK_EQEQ)
+    if e.kind == HIR_EXPR_UNARY && hir_i64(e.data0) == H2C_TOK_BANG {
+        let inner = hir.exprs.get(hir_i64(e.data1)) ?? { return None }
+        e = hir_scalar_comparison(hir, inner, H2C_TOK_EQEQ)
+        if e.kind != HIR_EXPR_BINARY || hir_i64(e.data0) != H2C_TOK_EQEQ { return None }
+        e.data0 = hir_u32(H2C_TOK_NE)
+    }
+    if e.kind == HIR_EXPR_LOCAL {
+        for i in 0..hir_i64(f.param_len) {
+            if hir.params.index_get(hir_i64(f.param_start) + i).local_id == e.data0 { return Some(f"p{i}") }
+        }
+    }
+    if e.kind == HIR_EXPR_INT {
+        let value = hir.pool.sym_text(e.data0)
+        if value == "0" || value == "1" { return Some(f"(_ bv{value} {width})") }
+    }
+    if e.kind != HIR_EXPR_BINARY { return None }
+    let op = hir_i64(e.data0)
+    let token = if op == H2C_TOK_ANDAND { "and" } else if op == H2C_TOK_OROR { "or" }
+        else if op == H2C_TOK_EQEQ { "=" } else if op == H2C_TOK_NE { "distinct" }
+        else if op == H2C_TOK_LT { "bvult" } else if op == H2C_TOK_LE { "bvule" } else { return None }
+    let left = formula(hir, f, e.data1, width, depth + 1) ?? { return None }
+    let right = formula(hir, f, e.data2, width, depth + 1) ?? { return None }
+    return Some("(" + token + " " + left + " " + right + ")")
+}
+
+fn intervening(hir: TypedHir, id: u32) -> ManagerEvent {
+    let e = hir.exprs.get(hir_i64(id)) ?? { return ManagerEvent.AliasWrite }
+    if e.kind == HIR_EXPR_SUSPEND { return ManagerEvent.Suspend }
+    if e.kind != HIR_EXPR_CALL && e.kind != HIR_EXPR_METHOD_CALL { return ManagerEvent.AliasWrite }
+    let f = hir.funcs.get(hir_i64(e.data0)) ?? { return ManagerEvent.AliasWrite }
+    if f.is_extern { return ManagerEvent.Ffi }
+    let m = hir.manager_contracts.get(hir_i64(e.data0)) ?? { return ManagerEvent.AliasWrite }
+    if m.kind == 3 { return ManagerEvent.Reset }
+    if m.kind == 4 { return ManagerEvent.Destroy }
+    if m.kind == 5 { return ManagerEvent.Reuse }
+    if m.kind == 7 { return ManagerEvent.BorrowMutation }
+    if m.kind == 8 { return ManagerEvent.Remove }
+    if m.kind == 10 { return ManagerEvent.Transfer }
+    if m.kind == 14 { return ManagerEvent.Spend }
+    return ManagerEvent.AliasWrite
+}
+
+pub fn manager_guard(hir: TypedHir, ctx: PcoContext, body: HirBody) -> Option[ManagerGuard] {
+    let caller = hir.funcs.index_get(hir_i64(body.fn_id))
+    if caller.is_imported || caller.is_generic || caller.body_id != body.body_id ||
+       caller.ret_type != HIR_TID_BOOL || caller.is_extern || caller.is_method ||
+       (caller.effect_flags & HIR_EFF_GHOST) != 0 { return None }
+    let block = hir.blocks.index_get(hir_i64(body.root_block))
+    let outside = returned(hir, block)
+    let mut branch = outside
+    if block.stmt_len == 2 {
+        let s = hir.stmts.index_get(hir_i64(hir.extra_u32.index_get(hir_i64(block.stmt_start))))
+        if s.kind != HIR_STMT_EXPR { return None }
+        branch = s.data0
+    } else if block.stmt_len > 1 { return None }
+    let gate = hir.exprs.get(hir_i64(branch)) ?? { return None }
+    if gate.kind != HIR_EXPR_IF || (gate.flags & HIR_EFLAG_LET_FORM) != 0 { return None }
+    let success = hir.blocks.index_get(hir_i64(gate.data1))
+    let second = returned(hir, success)
+    let first = gate.data0
+    let a = hir.exprs.get(hir_i64(first)) ?? { return None }
+    let b = hir.exprs.get(hir_i64(second)) ?? { return None }
+    if first == second || a.kind != HIR_EXPR_CALL || b.kind != HIR_EXPR_CALL ||
+       a.data0 != b.data0 || ((a.flags | b.flags) & HIR_EFLAG_BUILTIN) != 0 { return None }
+    let f = hir.funcs.get(hir_i64(a.data0)) ?? { return None }
+    let m = hir.manager_contracts.get(hir_i64(f.def_id)) ?? { return None }
+    if m.operation_def != f.def_id || m.owner_param != 0 || f.is_generic || f.is_method ||
+       f.ret_type != HIR_TID_BOOL || a.data2 != f.param_len || b.data2 != f.param_len { return None }
+    let kind = if m.kind == 6 && f.param_len == 2 { FactKind.ValidEpoch }
+        else if m.kind == 6 && f.param_len == 7 { FactKind.LiveHandle }
+        else if m.kind == 13 && f.param_len == 4 { FactKind.BudgetReserved }
+        else if m.kind == 6 && f.param_len == 4 { FactKind.DisjointRegion } else { return None }
+    let ty = if kind == FactKind.DisjointRegion { HIR_TID_USIZE }
+        else if kind == FactKind.LiveHandle { HIR_TID_U32 } else { HIR_TID_U64 }
+    let width = hir_int_bit_width(hir.pool.type_row(ty).kind, hir.module.target_ptr_size)
+    let mut operands = ""
+    let mut prefix = "(set-logic QF_BV)\n"
+    let mut owner = ""
+    let mut resource = ""
+    let mut reason = ""
+    for i in 0..hir_i64(f.param_len) {
+        let p = hir.params.index_get(hir_i64(f.param_start) + i)
+        let x = hir.exprs.index_get(hir_i64(hir.extra_u32.index_get(hir_i64(a.data1) + i)))
+        let y = hir.exprs.index_get(hir_i64(hir.extra_u32.index_get(hir_i64(b.data1) + i)))
+        if x.kind != HIR_EXPR_LOCAL || y.kind != HIR_EXPR_LOCAL || p.type_id != ty ||
+           x.type_id != ty || y.type_id != ty || p.is_mut || p.is_move { return None }
+        let local = hir.locals.index_get(hir_i64(y.data0))
+        if x.data0 != y.data0 || local.is_mut || !local.is_param || local.is_tls_ref { reason = "alias_interference" }
+        if i == 0 { owner = hir_fmt_u32(y.data0) }
+        if i == 1 { resource = hir_fmt_u32(y.data0) }
+        operands = operands + f"/{y.data0}"
+        prefix = prefix + f"(declare-const p{i} (_ BitVec {width}))\n"
+        for j in 0..i {
+            let prev = hir.exprs.index_get(hir_i64(hir.extra_u32.index_get(hir_i64(b.data1) + j)))
+            if prev.data0 == y.data0 { prefix = prefix + f"(assert (= p{i} p{j}))\n" }
+        }
+    }
+    let mut state = ManagerState { kind: kind, identity: operands }
+    let count = hir_i64(success.stmt_len) - (if success.tail_expr == HIR_NONE { 1 } else { 0 })
+    for i in 0..count {
+        let stmt = hir.stmts.index_get(hir_i64(hir.extra_u32.index_get(hir_i64(success.stmt_start) + i)))
+        if stmt.kind == HIR_STMT_EXPR {
+            let event = intervening(hir, stmt.data0)
+            // Resetting a reservation ledger rotates its generation.
+            if kind == FactKind.BudgetReserved && event == ManagerEvent.Reset {
+                state.invalidate(ManagerEvent.Rotate)
+            } else { state.invalidate(event) }
+        }
+        // Even a disjoint-looking call can hide an alias. Until we have a
+        // footprint proof, intersect its continuation with unknown state.
+        if state.rejection == "" { state.invalidate(ManagerEvent.AliasWrite) }
+    }
+    if state.rejection != "" { reason = state.rejection }
+    if body.may_suspend { reason = "alias_interference" }
+    if body.drop_len != 0 || body.has_defer || body.has_errdefer { reason = "uncovered_cleanup" }
+    let expected = if kind == FactKind.ValidEpoch { "(and (distinct p0 (_ bv0 64)) (= p0 p1))" }
+        else if kind == FactKind.LiveHandle { "(and (and (and (= p0 p1) (bvult p2 p3)) (= p4 (_ bv1 32))) (= p5 p6))" }
+        else if kind == FactKind.BudgetReserved { "(and (and (= p0 p1) (distinct p1 (_ bv0 64))) (bvule p3 p2))" }
+        else { "(and (and (bvule p0 p1) (bvule p2 p3)) (or (bvule p1 p2) (bvule p3 p0)))" }
+    // Require the provider to expose exactly the predicate we are using.
+    // A proved but unrelated (or vacuous) postcondition is insufficient.
+    let mut matches = false
+    for c in hir.contracts {
+        if c.owner_id != f.def_id || c.kind != HIR_CONTRACT_ENSURES || c.result_local == HIR_NONE { continue }
+        let post = hir_scalar_comparison(hir, hir.exprs.index_get(hir_i64(c.expr_id)), H2C_TOK_EQEQ)
+        if post.kind != HIR_EXPR_BINARY || hir_i64(post.data0) != H2C_TOK_EQEQ { continue }
+        let lhs = hir.exprs.index_get(hir_i64(post.data1))
+        if lhs.kind == HIR_EXPR_LOCAL && lhs.data0 == c.result_local &&
+           formula(hir, f, post.data2, width, 0) == Some(expected) { matches = true }
+    }
+    if !matches { reason = "provider_suspended" }
+    let mut pure = false
+    if let Some(provider) = hir.bodies.get(hir_i64(f.body_id)) {
+        let root = hir.blocks.index_get(hir_i64(provider.root_block))
+        if f.is_imported || f.is_extern || f.is_poly_witness || (f.effect_flags & HIR_EFF_GHOST) != 0 ||
+           provider.fn_id != f.def_id || provider.may_suspend ||
+           provider.has_defer || provider.has_errdefer || provider.drop_len != 0 ||
+           m.footprint_len != 0 || m.transfer_len != 0 || root.stmt_len > 1 ||
+           formula(hir, f, returned(hir, root), width, 0) != Some(expected) { reason = "provider_suspended" }
+        else { pure = true }
+    } else { reason = "provider_suspended" }
+    let failure = if outside == branch { gate.data2 } else { outside }
+    let path = blake3_hex(f"{body.body_id}/{branch}/{first}/{gate.data1}/{failure}")
+    let identity = ManagerGuardIdentity { owner: owner, resource: resource, operands: operands,
+        owner_version: state.version, footprint_version: state.footprint, sub_operation: m.contract_digest,
+        manager_type: hir.pool.canonical_type_key(ty), resource_type: hir.pool.canonical_type_key(ty),
+        type_arguments: "", boundary_digest: blake3_hex(ctx.source_digest + m.contract_digest),
+        path_digest: path, frontier_digest: blake3_hex(path + f"/{count}/{state.version}/{state.footprint}") }
+    let site = pco_build_site_key(ctx, hir.module.pkg_name, hir.pool.sym_text(caller.link_sym), body.fn_id,
+        body.body_id, f"expr:{second}", manager_operation(kind), kind, "", "", width, false, Some(identity)) ?? { return None }
+    return Some(ManagerGuard { site: site, guard_id: blake3_hex("guard/" + site.format()),
+        provider: f.def_id, first: first, second: second, success_region: gate.data1, failure_region: failure,
+        identity: identity, predicate: kind, side_effect_free: pure, theorem: expected, prefix: prefix + "(assert " + expected + ")\n", rejection: reason })
+}

@@ -1,0 +1,885 @@
+// Run with kova test tests/verify/rfc0064_proof_encap_test.kova
+package rfc0064_proof_encap_test
+
+import stage1.verify.proof_encap
+import std.collections.{Vec}
+import std.crypto.{sha256_hex}
+
+fn default_ctx() -> ContextDigest {
+    return ContextDigest {
+        toolchain_version: "kova-0.5.3",
+        proof_format: "kova.rfc0064.v1",
+        target_triple: "arm64-apple-darwin",
+        semantics_version: "kova-mem-v1",
+        solver_id: "z3-4.13",
+    }
+}
+
+fn svec1(move a: String) -> Vec[String] {
+    let mut v = Vec[String].new()
+    v.push(move a)
+    return move v
+}
+
+fn svec2(move a: String, move b: String) -> Vec[String] {
+    let mut v = Vec[String].new()
+    v.push(move a)
+    v.push(move b)
+    return move v
+}
+
+fn page_pool_contract(
+    move invariant_expr: String,
+    move transparent_body: String,
+    move opaque_body: String,
+) -> AbstractContractDescriptor {
+    let mut types = Vec[AbstractTypeIdentity].new()
+    types.push(AbstractTypeIdentity {
+        name: "Pool",
+        noncopyable: true,
+        linear_token: false,
+        ownership_flags: "shared_ref",
+    })
+    types.push(AbstractTypeIdentity {
+        name: "PageGuard",
+        noncopyable: true,
+        linear_token: true,
+        ownership_flags: "affine_consume_once",
+    })
+
+    let mut ghosts = Vec[GhostDefinition].new()
+    ghosts.push(GhostDefinition {
+        name: "resident",
+        signature: "(Pool, PageId, Generation) -> bool",
+        is_transparent: true,
+        body: move transparent_body,
+    })
+    ghosts.push(GhostDefinition {
+        name: "internal_pin_count",
+        signature: "(Pool, PageId, Generation) -> u64",
+        is_transparent: false,
+        body: move opaque_body,
+    })
+
+    return AbstractContractDescriptor {
+        package_id: "page_pool",
+        module_id: "PagePool",
+        preconditions: svec1("valid_page_id(page)"),
+        postconditions: svec2("ok(g) => holds(g, pool, page, gen)", "evict_ok => !exists g. holds(g, pool, page, gen)"),
+        abstract_invariants: svec1(move invariant_expr),
+        transition_guarantees: svec1("evict(p,k) => !exists g. valid(g) && holds(g,p,k)"),
+        framing_effects: svec2("reads(pool)", "writes_abstract(pool.pins)"),
+        abstract_types: move types,
+        ghost_defs: move ghosts,
+        concurrency_assumptions: svec1("linearizable_pin_evict"),
+        memory_model_assumptions: svec1("acquire_release_guard_handoff"),
+        layout_assumptions: svec1("opaque_pool_handle_8byte_align"),
+        arithmetic_semantics: "u64_no_wrap_generation",
+        verification_semantics: "kova_verify_v2_bmc_framing",
+        imported_dependencies: Vec[LogicalDependency].new(),
+    }
+}
+
+fn make_dep(pkg: String, mod_id: String, contract_digest: String, bounds: VerificationBounds) -> LogicalDependency {
+    return LogicalDependency {
+        package_id: pkg,
+        module_id: mod_id,
+        contract_digest: contract_digest,
+        required_bounds: bounds,
+    }
+}
+
+fn make_provider(
+    pkg: String,
+    mod_id: String,
+    contract_digest: String,
+    impl_digest: String,
+    bounds: VerificationBounds,
+    status: SolverStatus,
+    discharged: bool,
+    move deps: Vec[LogicalDependency],
+) -> ProviderCertificate {
+    let ctx = default_ctx()
+    let ev = compute_provider_evidence_digest(contract_digest, impl_digest, deps, ctx, bounds, status)
+    return ProviderCertificate {
+        package_id: pkg,
+        module_id: mod_id,
+        contract_digest: contract_digest,
+        implementation_digest: impl_digest,
+        refinement_evidence_digest: ev,
+        verification_context: ctx,
+        bounds: bounds,
+        solver_status: status,
+        discharged: discharged,
+        dependencies: move deps,
+    }
+}
+
+fn make_client_cert_full(
+    theorem_digest: String,
+    move assumptions: Vec[LogicalDependency],
+    ctx: ContextDigest,
+    bounds: VerificationBounds,
+    status: SolverStatus,
+) -> ProofCertificate {
+    let ev = compute_client_evidence_digest(theorem_digest, assumptions, ctx, bounds, status)
+    return ProofCertificate {
+        theorem_digest: theorem_digest,
+        assumptions: move assumptions,
+        verification_context: ctx,
+        bounds: bounds,
+        evidence_digest: ev,
+        solver_status: status,
+    }
+}
+
+fn make_client_cert(contract_digest: String, required_bounds: VerificationBounds) -> ProofCertificate {
+    let mut assumptions = Vec[LogicalDependency].new()
+    assumptions.push(make_dep("page_pool", "PagePool", contract_digest, required_bounds))
+    let thm = sha256_hex("client:GuardSafety:" + contract_digest)
+    return make_client_cert_full(thm, move assumptions, default_ctx(), required_bounds, SolverStatus.Proved)
+}
+
+fn must_ok(res: Result[void, String]) -> void {
+    match res {
+        Ok(_) => {},
+        Err(_) => { assert(false) },
+    }
+}
+
+fn must_err(res: Result[void, String]) -> void {
+    match res {
+        Ok(_) => { assert(false) },
+        Err(_) => {},
+    }
+}
+
+// Explicit authoritative resolution + verifier attestation + provider registration.
+fn register_provider(mut g: ResolvedPackageGraph, move p: ProviderCertificate) -> void {
+    g.resolve_package_impl(p.package_id, p.module_id, p.implementation_digest)
+    must_ok(g.attest_provider(p))
+    must_ok(g.insert_provider(move p))
+}
+
+fn replace_with_impl(mut g: ResolvedPackageGraph, move p: ProviderCertificate) -> void {
+    g.resolve_package_impl(p.package_id, p.module_id, p.implementation_digest)
+    must_ok(g.attest_provider(p))
+    must_ok(g.replace_provider(move p))
+}
+
+@test("Test 1: PagePool representation substitution (1-lock -> 64-shard) preserves client proof")
+fn test_pagepool_substitution() {
+    let contract = page_pool_contract(
+        "Valid(g) && Holds(g, p, k) => Resident(p, k)",
+        "pool.alpha_resident(p, k)",
+        "single_lock_entries[p, k].pin_count",
+    )
+    let c_digest = compute_contract_digest(contract)
+    let bounds = VerificationBounds.bounded(64, 16, 8, 32)
+    let client = make_client_cert(c_digest, bounds)
+    let orig_theorem = client.theorem_digest
+    let orig_evidence = client.evidence_digest
+
+    let impl_1 = sha256_hex("impl:PagePool_SingleLock")
+    let impl_64 = sha256_hex("impl:PagePool_64Shard")
+
+    // Initial provider: PagePool_SingleLock (resolved, attested, proved & discharged).
+    let mut graph = ResolvedPackageGraph.new(default_ctx(), bounds)
+    must_ok(graph.attest_client(client))
+    register_provider(graph, make_provider(
+        "page_pool", "PagePool", c_digest, impl_1,
+        bounds, SolverStatus.Proved, true, Vec[LogicalDependency].new(),
+    ))
+    let d1 = accept_proof_certificate(client, graph)
+    assert_eq(decision_to_string(d1), "Accepted")
+    assert(is_accepted(d1))
+    assert(is_cached_proof_reusable(d1))
+
+    // Update authoritative resolved implementation to 64-shard BEFORE replacing cert -> stale cert suspends!
+    graph.resolve_package_impl("page_pool", "PagePool", impl_64)
+    let d_stale = accept_proof_certificate(client, graph)
+    assert_eq(decision_to_string(d_stale), "Suspended(UndischargedProvider)")
+    assert(is_cached_proof_reusable(d_stale))
+
+    // Attempting to replace with old impl_1 cert is rejected against resolved_impls.
+    must_err(graph.replace_provider(make_provider(
+        "page_pool", "PagePool", c_digest, impl_1,
+        bounds, SolverStatus.Proved, true, Vec[LogicalDependency].new(),
+    )))
+
+    // Replace with undischarged PagePool_64Shard cert -> still Suspended(UndischargedProvider).
+    let p64_undisch = make_provider(
+        "page_pool", "PagePool", c_digest, impl_64,
+        bounds, SolverStatus.Proved, false, Vec[LogicalDependency].new(),
+    )
+    must_ok(graph.attest_provider(p64_undisch))
+    must_ok(graph.replace_provider(move p64_undisch))
+    let d2 = accept_proof_certificate(client, graph)
+    assert_eq(decision_to_string(d2), "Suspended(UndischargedProvider)")
+    assert(!is_accepted(d2))
+    assert(is_cached_proof_reusable(d2))
+
+    // Discharge PagePool_64Shard WITHOUT reproving client.
+    let p64_disch = make_provider(
+        "page_pool", "PagePool", c_digest, impl_64,
+        bounds, SolverStatus.Proved, true, Vec[LogicalDependency].new(),
+    )
+    must_ok(graph.attest_provider(p64_disch))
+    must_ok(graph.replace_provider(move p64_disch))
+    let d3 = accept_proof_certificate(client, graph)
+    assert_eq(decision_to_string(d3), "Accepted")
+    assert_eq(client.theorem_digest, orig_theorem)
+    assert_eq(client.evidence_digest, orig_evidence)
+
+    // Missing provider suspends while retaining reusable client proof.
+    let mut empty_graph = ResolvedPackageGraph.new(default_ctx(), bounds)
+    must_ok(empty_graph.attest_client(client))
+    let d4 = accept_proof_certificate(client, empty_graph)
+    assert_eq(decision_to_string(d4), "Suspended(MissingProvider)")
+    assert(is_cached_proof_reusable(d4))
+}
+
+@test("Test 2: public invariant or transparent ghost change invalidates client proof")
+fn test_public_contract_change_invalidates() {
+    let base = page_pool_contract(
+        "Valid(g) && Holds(g, p, k) => Resident(p, k)",
+        "pool.alpha_resident(p, k)",
+        "single_lock_entries[p, k].pin_count",
+    )
+    let base_digest = compute_contract_digest(base)
+    let bounds = VerificationBounds.bounded(64, 16, 8, 32)
+    let client = make_client_cert(base_digest, bounds)
+
+    // Mutate public abstract invariant.
+    let mut_inv = page_pool_contract(
+        "Valid(g) && Holds(g, p, k) => Resident(p, k) && k > 0",
+        "pool.alpha_resident(p, k)",
+        "single_lock_entries[p, k].pin_count",
+    )
+    let inv_digest = compute_contract_digest(mut_inv)
+    assert(inv_digest != base_digest)
+    let mut g1 = ResolvedPackageGraph.new(default_ctx(), bounds)
+    must_ok(g1.attest_client(client))
+    register_provider(g1, make_provider(
+        "page_pool", "PagePool", inv_digest,
+        sha256_hex("impl:v2_inv"),
+        bounds, SolverStatus.Proved, true, Vec[LogicalDependency].new(),
+    ))
+    let d1 = accept_proof_certificate(client, g1)
+    assert_eq(decision_to_string(d1), "Invalidated(ContractChanged)")
+    assert(!is_cached_proof_reusable(d1))
+
+    // Mutate transparent ghost definition body.
+    let mut_ghost = page_pool_contract(
+        "Valid(g) && Holds(g, p, k) => Resident(p, k)",
+        "pool.alpha_resident(p, k) && pool.live(p)",
+        "single_lock_entries[p, k].pin_count",
+    )
+    let ghost_digest = compute_contract_digest(mut_ghost)
+    assert(ghost_digest != base_digest)
+    let mut g2 = ResolvedPackageGraph.new(default_ctx(), bounds)
+    must_ok(g2.attest_client(client))
+    register_provider(g2, make_provider(
+        "page_pool", "PagePool", ghost_digest,
+        sha256_hex("impl:v2_ghost"),
+        bounds, SolverStatus.Proved, true, Vec[LogicalDependency].new(),
+    ))
+    let d2 = accept_proof_certificate(client, g2)
+    assert_eq(decision_to_string(d2), "Invalidated(ContractChanged)")
+    assert(!is_cached_proof_reusable(d2))
+}
+
+@test("Test 3: opaque ghost implementation change preserves contract_digest and client proof")
+fn test_opaque_ghost_change_survives() {
+    let v1 = page_pool_contract(
+        "Valid(g) && Holds(g, p, k) => Resident(p, k)",
+        "pool.alpha_resident(p, k)",
+        "single_lock_entries[p, k].pin_count",
+    )
+    let v2 = page_pool_contract(
+        "Valid(g) && Holds(g, p, k) => Resident(p, k)",
+        "pool.alpha_resident(p, k)",
+        "shards[hash(p) & 63].entries[p, k].pin_count",
+    )
+    let d1 = compute_contract_digest(v1)
+    let d2 = compute_contract_digest(v2)
+    assert_eq(d1, d2)
+
+    let impl1 = sha256_hex("impl:opaque_v1")
+    let impl2 = sha256_hex("impl:opaque_v2_64shard")
+    assert(impl1 != impl2)
+
+    let bounds = VerificationBounds.bounded(64, 16, 8, 32)
+    let client = make_client_cert(d1, bounds)
+
+    let mut graph = ResolvedPackageGraph.new(default_ctx(), bounds)
+    must_ok(graph.attest_client(client))
+    register_provider(graph, make_provider(
+        "page_pool", "PagePool", d2, impl2,
+        bounds, SolverStatus.Proved, true, Vec[LogicalDependency].new(),
+    ))
+    let res = accept_proof_certificate(client, graph)
+    assert_eq(decision_to_string(res), "Accepted")
+}
+
+@test("Test 4: verification bounds narrowing and bounded->unbounded upgrade are rejected")
+fn test_verification_bounds_enforcement() {
+    let contract = page_pool_contract(
+        "Valid(g) && Holds(g, p, k) => Resident(p, k)",
+        "pool.alpha_resident(p, k)",
+        "opaque",
+    )
+    let c_digest = compute_contract_digest(contract)
+
+    // Client requires max_pages = 64, provider only proved max_pages = 16.
+    let req64 = VerificationBounds.bounded(64, 16, 8, 32)
+    let prov16 = VerificationBounds.bounded(16, 16, 8, 32)
+    let client64 = make_client_cert(c_digest, req64)
+    let mut g1 = ResolvedPackageGraph.new(default_ctx(), req64)
+    must_ok(g1.attest_client(client64))
+    register_provider(g1, make_provider(
+        "page_pool", "PagePool", c_digest, sha256_hex("impl:b16"),
+        prov16, SolverStatus.Proved, true, Vec[LogicalDependency].new(),
+    ))
+    assert_eq(decision_to_string(accept_proof_certificate(client64, g1)), "Suspended(BoundsInsufficient)")
+
+    // Provider widens to max_pages = 128 -> Accepted.
+    let prov128 = VerificationBounds.bounded(128, 32, 16, 64)
+    replace_with_impl(g1, make_provider(
+        "page_pool", "PagePool", c_digest, sha256_hex("impl:b128"),
+        prov128, SolverStatus.Proved, true, Vec[LogicalDependency].new(),
+    ))
+    assert_eq(decision_to_string(accept_proof_certificate(client64, g1)), "Accepted")
+
+    // Unrestricted client + unrestricted graph with narrow edge (max_pages = 16) MUST suspend!
+    let unb = VerificationBounds.unrestricted()
+    let mut sneaky_assumptions = Vec[LogicalDependency].new()
+    sneaky_assumptions.push(make_dep("page_pool", "PagePool", c_digest, prov16))
+    let sneaky_unb_client = make_client_cert_full(
+        sha256_hex("client:SneakyUnbounded"),
+        move sneaky_assumptions,
+        default_ctx(),
+        unb,
+        SolverStatus.Proved,
+    )
+    let mut g2 = ResolvedPackageGraph.new(default_ctx(), unb)
+    must_ok(g2.attest_client(sneaky_unb_client))
+    register_provider(g2, make_provider(
+        "page_pool", "PagePool", c_digest, sha256_hex("impl:b16_sneaky"),
+        prov16, SolverStatus.Proved, true, Vec[LogicalDependency].new(),
+    ))
+    assert_eq(decision_to_string(accept_proof_certificate(sneaky_unb_client, g2)), "Suspended(BoundsInsufficient)")
+
+    // Bounded evidence even at huge finite bounds NEVER upgrades to unrestricted induction.
+    let huge_bounded = VerificationBounds.bounded(1000000, 1000000, 1024, 1000000)
+    assert(!huge_bounded.covers(unb))
+    assert(unb.covers(req64))
+    assert(unb.covers(unb))
+    let client_unb = make_client_cert(c_digest, unb)
+    must_ok(g2.attest_client(client_unb))
+    replace_with_impl(g2, make_provider(
+        "page_pool", "PagePool", c_digest, sha256_hex("impl:huge_bounded"),
+        huge_bounded, SolverStatus.Proved, true, Vec[LogicalDependency].new(),
+    ))
+    assert_eq(decision_to_string(accept_proof_certificate(client_unb, g2)), "Suspended(BoundsInsufficient)")
+}
+
+@test("Test 5: transitive dependency change, SolverUnknown, and distinct-bounds diamond DAG")
+fn test_transitive_deps_and_solver_unknown() {
+    let bounds = VerificationBounds.bounded(32, 8, 4, 16)
+    let digest_b = sha256_hex("contract:B")
+    let digest_x = sha256_hex("contract:X")
+    let digest_d = sha256_hex("contract:D")
+
+    let mut x_deps = Vec[LogicalDependency].new()
+    x_deps.push(make_dep("pkg_b", "ModB", digest_b, bounds))
+
+    let mut client_assumptions = Vec[LogicalDependency].new()
+    client_assumptions.push(make_dep("pkg_x", "ModX", digest_x, bounds))
+    let client = make_client_cert_full(
+        sha256_hex("theorem:ClientA"),
+        move client_assumptions,
+        default_ctx(),
+        bounds,
+        SolverStatus.Proved,
+    )
+
+    // All proved & discharged -> Accepted.
+    let mut g = ResolvedPackageGraph.new(default_ctx(), bounds)
+    must_ok(g.attest_client(client))
+    register_provider(g, make_provider("pkg_x", "ModX", digest_x, sha256_hex("impl:X"), bounds, SolverStatus.Proved, true, move x_deps))
+    register_provider(g, make_provider("pkg_b", "ModB", digest_b, sha256_hex("impl:B"), bounds, SolverStatus.Proved, true, Vec[LogicalDependency].new()))
+    assert_eq(decision_to_string(accept_proof_certificate(client, g)), "Accepted")
+
+    // Transitive B returns Unknown -> Suspended(SolverUnknown).
+    replace_with_impl(g, make_provider("pkg_b", "ModB", digest_b, sha256_hex("impl:B_u"), bounds, SolverStatus.Unknown, false, Vec[LogicalDependency].new()))
+    assert_eq(decision_to_string(accept_proof_certificate(client, g)), "Suspended(SolverUnknown)")
+
+    // Transitive B returns Failed -> Suspended(UndischargedProvider).
+    replace_with_impl(g, make_provider("pkg_b", "ModB", digest_b, sha256_hex("impl:B_f"), bounds, SolverStatus.Failed, false, Vec[LogicalDependency].new()))
+    assert_eq(decision_to_string(accept_proof_certificate(client, g)), "Suspended(UndischargedProvider)")
+
+    // Transitive B returns Refuted -> Suspended(UndischargedProvider).
+    replace_with_impl(g, make_provider("pkg_b", "ModB", digest_b, sha256_hex("impl:B_r"), bounds, SolverStatus.Refuted, false, Vec[LogicalDependency].new()))
+    assert_eq(decision_to_string(accept_proof_certificate(client, g)), "Suspended(UndischargedProvider)")
+
+    // Transitive B changes contract -> Invalidated(ContractChanged).
+    replace_with_impl(g, make_provider("pkg_b", "ModB", sha256_hex("contract:B_v2"), sha256_hex("impl:B_v2"), bounds, SolverStatus.Proved, true, Vec[LogicalDependency].new()))
+    assert_eq(decision_to_string(accept_proof_certificate(client, g)), "Invalidated(ContractChanged)")
+
+    // Leaf diamond DAG with DISTINCT required bounds on the two branches (A needs D@16, B needs D@64).
+    let b16 = VerificationBounds.bounded(16, 4, 2, 8)
+    let b32 = VerificationBounds.bounded(32, 8, 4, 16)
+    let b64 = VerificationBounds.bounded(64, 16, 8, 32)
+    let digest_a = sha256_hex("contract:A")
+    let mut deps_a = Vec[LogicalDependency].new()
+    deps_a.push(make_dep("pkg_d", "ModD", digest_d, b16))
+    let mut deps_b = Vec[LogicalDependency].new()
+    deps_b.push(make_dep("pkg_d", "ModD", digest_d, b64))
+    let mut c_assumptions = Vec[LogicalDependency].new()
+    c_assumptions.push(make_dep("pkg_a", "ModA", digest_a, b16))
+    c_assumptions.push(make_dep("pkg_b", "ModB", digest_b, b64))
+    let diamond_client = make_client_cert_full(
+        sha256_hex("theorem:Diamond"),
+        move c_assumptions,
+        default_ctx(),
+        b16,
+        SolverStatus.Proved,
+    )
+    let mut gd = ResolvedPackageGraph.new(default_ctx(), b16)
+    must_ok(gd.attest_client(diamond_client))
+    register_provider(gd, make_provider("pkg_a", "ModA", digest_a, sha256_hex("impl:A"), b16, SolverStatus.Proved, true, move deps_a))
+    register_provider(gd, make_provider("pkg_b", "ModB", digest_b, sha256_hex("impl:B"), b64, SolverStatus.Proved, true, move deps_b))
+    register_provider(gd, make_provider("pkg_d", "ModD", digest_d, sha256_hex("impl:D32"), b32, SolverStatus.Proved, true, Vec[LogicalDependency].new()))
+    assert_eq(decision_to_string(accept_proof_certificate(diamond_client, gd)), "Suspended(BoundsInsufficient)")
+
+    replace_with_impl(gd, make_provider("pkg_d", "ModD", digest_d, sha256_hex("impl:D64"), b64, SolverStatus.Proved, true, Vec[LogicalDependency].new()))
+    assert_eq(decision_to_string(accept_proof_certificate(diamond_client, gd)), "Accepted")
+}
+
+@test("Test 6: circular assumption dependencies are strictly rejected")
+fn test_circular_dependency_rejected() {
+    let bounds = VerificationBounds.bounded(16, 4, 2, 8)
+    let da = sha256_hex("contract:CycleA")
+    let db = sha256_hex("contract:CycleB")
+
+    let mut deps_a = Vec[LogicalDependency].new()
+    deps_a.push(make_dep("cyc", "B", db, bounds))
+    let mut deps_b = Vec[LogicalDependency].new()
+    deps_b.push(make_dep("cyc", "A", da, bounds))
+
+    let mut assumptions = Vec[LogicalDependency].new()
+    assumptions.push(make_dep("cyc", "A", da, bounds))
+    let client = make_client_cert_full(
+        sha256_hex("theorem:NeedsCycle"),
+        move assumptions,
+        default_ctx(),
+        bounds,
+        SolverStatus.Proved,
+    )
+
+    // Mutual cycle A -> B -> A.
+    let mut g = ResolvedPackageGraph.new(default_ctx(), bounds)
+    must_ok(g.attest_client(client))
+    register_provider(g, make_provider("cyc", "A", da, sha256_hex("impl:A"), bounds, SolverStatus.Proved, true, move deps_a))
+    register_provider(g, make_provider("cyc", "B", db, sha256_hex("impl:B"), bounds, SolverStatus.Proved, true, move deps_b))
+    let res = accept_proof_certificate(client, g)
+    assert_eq(decision_to_string(res), "Invalidated(DependencyCycle)")
+    assert(!is_cached_proof_reusable(res))
+
+    // Self cycle A -> A.
+    let mut self_deps = Vec[LogicalDependency].new()
+    self_deps.push(make_dep("cyc", "A", da, bounds))
+    let mut g_self = ResolvedPackageGraph.new(default_ctx(), bounds)
+    must_ok(g_self.attest_client(client))
+    register_provider(g_self, make_provider("cyc", "A", da, sha256_hex("impl:A"), bounds, SolverStatus.Proved, true, move self_deps))
+    assert_eq(decision_to_string(accept_proof_certificate(client, g_self)), "Invalidated(DependencyCycle)")
+}
+
+@test("Test 7: collision resistance, JSON roundtrip, invalid status, and duplicate key rejection")
+fn test_digest_collision_and_json_roundtrip() {
+    assert(provider_key("a:b", "c") != provider_key("a", "b:c"))
+
+    let c1 = AbstractContractDescriptor {
+        package_id: "a:b",
+        module_id: "c",
+        preconditions: svec2("p1", "p2"),
+        postconditions: Vec[String].new(),
+        abstract_invariants: Vec[String].new(),
+        transition_guarantees: Vec[String].new(),
+        framing_effects: Vec[String].new(),
+        abstract_types: Vec[AbstractTypeIdentity].new(),
+        ghost_defs: Vec[GhostDefinition].new(),
+        concurrency_assumptions: Vec[String].new(),
+        memory_model_assumptions: Vec[String].new(),
+        layout_assumptions: Vec[String].new(),
+        arithmetic_semantics: "checked",
+        verification_semantics: "v2",
+        imported_dependencies: Vec[LogicalDependency].new(),
+    }
+    let c2 = AbstractContractDescriptor {
+        package_id: "a",
+        module_id: "b:c",
+        preconditions: svec2("p1", "p2"),
+        postconditions: Vec[String].new(),
+        abstract_invariants: Vec[String].new(),
+        transition_guarantees: Vec[String].new(),
+        framing_effects: Vec[String].new(),
+        abstract_types: Vec[AbstractTypeIdentity].new(),
+        ghost_defs: Vec[GhostDefinition].new(),
+        concurrency_assumptions: Vec[String].new(),
+        memory_model_assumptions: Vec[String].new(),
+        layout_assumptions: Vec[String].new(),
+        arithmetic_semantics: "checked",
+        verification_semantics: "v2",
+        imported_dependencies: Vec[LogicalDependency].new(),
+    }
+    assert(compute_contract_digest(c1) != compute_contract_digest(c2))
+
+    let c1_reordered = AbstractContractDescriptor {
+        package_id: "a:b",
+        module_id: "c",
+        preconditions: svec2("p2", "p1"),
+        postconditions: Vec[String].new(),
+        abstract_invariants: Vec[String].new(),
+        transition_guarantees: Vec[String].new(),
+        framing_effects: Vec[String].new(),
+        abstract_types: Vec[AbstractTypeIdentity].new(),
+        ghost_defs: Vec[GhostDefinition].new(),
+        concurrency_assumptions: Vec[String].new(),
+        memory_model_assumptions: Vec[String].new(),
+        layout_assumptions: Vec[String].new(),
+        arithmetic_semantics: "checked",
+        verification_semantics: "v2",
+        imported_dependencies: Vec[LogicalDependency].new(),
+    }
+    assert_eq(compute_contract_digest(c1), compute_contract_digest(c1_reordered))
+
+    let pp = page_pool_contract(
+        "Valid(g) && Holds(g, p, k) => Resident(p, k)",
+        "pool.alpha_resident(p, k)",
+        "private_secret_body",
+    )
+    let pp_digest = compute_contract_digest(pp)
+    let pp_json = contract_descriptor_to_json(pp)
+    let pp_decoded = match contract_descriptor_from_json(pp_json) {
+        Ok(v) => v,
+        Err(_) => { assert(false); return },
+    }
+    assert_eq(compute_contract_digest(pp_decoded), pp_digest)
+    assert_eq(contract_descriptor_to_json(pp_decoded), pp_json)
+
+    let bounds = VerificationBounds.bounded(64, 16, 8, 32)
+    let client = make_client_cert(pp_digest, bounds)
+    let client_json = proof_cert_to_json(client)
+    let client_rt = match proof_cert_from_json(client_json) {
+        Ok(v) => v,
+        Err(_) => { assert(false); return },
+    }
+    assert_eq(client_rt.theorem_digest, client.theorem_digest)
+    assert_eq(client_rt.evidence_digest, client.evidence_digest)
+    assert_eq(proof_cert_to_json(client_rt), client_json)
+
+    let prov = make_provider(
+        "page_pool", "PagePool", pp_digest,
+        sha256_hex("impl:PagePool_64Shard"),
+        bounds, SolverStatus.Proved, true, Vec[LogicalDependency].new(),
+    )
+    let prov_json = provider_cert_to_json(prov)
+    let prov_rt = match provider_cert_from_json(prov_json) {
+        Ok(v) => v,
+        Err(_) => { assert(false); return },
+    }
+    assert_eq(provider_cert_to_json(prov_rt), prov_json)
+
+    let mut graph = ResolvedPackageGraph.new(default_ctx(), bounds)
+    must_ok(graph.attest_client(client_rt))
+    register_provider(graph, move prov_rt)
+    assert_eq(decision_to_string(accept_proof_certificate(client_rt, graph)), "Accepted")
+
+    // Context mismatch invalidates client proof.
+    let other_ctx = ContextDigest {
+        toolchain_version: "kova-0.5.4",
+        proof_format: "kova.rfc0064.v1",
+        target_triple: "arm64-apple-darwin",
+        semantics_version: "kova-mem-v1",
+        solver_id: "z3-4.13",
+    }
+    let mut bad_graph = ResolvedPackageGraph.new(other_ctx, bounds)
+    must_ok(bad_graph.attest_client(client))
+    assert_eq(decision_to_string(accept_proof_certificate(client, bad_graph)), "Invalidated(ContextMismatch)")
+
+    // Reject wrong schema_version fail-closed.
+    if let Ok(_) = proof_cert_from_json("{\"schema_version\":2}") { assert(false) }
+    if let Ok(_) = provider_cert_from_json("{\"schema_version\":99}") { assert(false) }
+    if let Ok(_) = contract_descriptor_from_json("{\"schema_version\":0}") { assert(false) }
+
+    // Genuine invalid solver_status fixture with schema_version: 1.
+    let bogus_status_json = "{\"schema_version\":1,\"assumptions\":[],\"bounds\":{\"max_generations\":1,\"max_pages\":1,\"max_steps\":1,\"max_threads\":1,\"unbounded\":false},\"evidence_digest\":\"ev\",\"solver_status\":\"Bogus\",\"theorem_digest\":\"th\",\"verification_context\":{\"proof_format\":\"p\",\"semantics_version\":\"s\",\"solver_id\":\"z\",\"target_triple\":\"t\",\"toolchain_version\":\"k\"}}"
+    if let Ok(_) = proof_cert_from_json(bogus_status_json) { assert(false) }
+
+    // Conflicting duplicate JSON fields MUST be rejected fail-closed.
+    let dup_status_json = "{\"schema_version\":1,\"assumptions\":[],\"bounds\":{\"max_generations\":1,\"max_pages\":1,\"max_steps\":1,\"max_threads\":1,\"unbounded\":false},\"evidence_digest\":\"ev\",\"solver_status\":\"Failed\",\"solver_status\":\"Proved\",\"theorem_digest\":\"th\",\"verification_context\":{\"proof_format\":\"p\",\"semantics_version\":\"s\",\"solver_id\":\"z\",\"target_triple\":\"t\",\"toolchain_version\":\"k\"}}"
+    if let Ok(_) = proof_cert_from_json(dup_status_json) { assert(false) }
+
+    let dup_assumptions_json = "{\"schema_version\":1,\"assumptions\":[{\"contract_digest\":\"c\",\"module_id\":\"M\",\"package_id\":\"P\",\"required_bounds\":{\"max_generations\":1,\"max_pages\":1,\"max_steps\":1,\"max_threads\":1,\"unbounded\":false}}],\"assumptions\":[],\"bounds\":{\"max_generations\":1,\"max_pages\":1,\"max_steps\":1,\"max_threads\":1,\"unbounded\":false},\"evidence_digest\":\"ev\",\"solver_status\":\"Proved\",\"theorem_digest\":\"th\",\"verification_context\":{\"proof_format\":\"p\",\"semantics_version\":\"s\",\"solver_id\":\"z\",\"target_triple\":\"t\",\"toolchain_version\":\"k\"}}"
+    if let Ok(_) = proof_cert_from_json(dup_assumptions_json) { assert(false) }
+
+    let dup_bounds_json = "{\"schema_version\":1,\"assumptions\":[],\"bounds\":{\"max_generations\":1,\"max_pages\":1,\"max_pages\":64,\"max_steps\":1,\"max_threads\":1,\"unbounded\":false},\"evidence_digest\":\"ev\",\"solver_status\":\"Proved\",\"theorem_digest\":\"th\",\"verification_context\":{\"proof_format\":\"p\",\"semantics_version\":\"s\",\"solver_id\":\"z\",\"target_triple\":\"t\",\"toolchain_version\":\"k\"}}"
+    if let Ok(_) = proof_cert_from_json(dup_bounds_json) { assert(false) }
+
+    let dup_provider_json = "{\"schema_version\":1,\"bounds\":{\"max_generations\":1,\"max_pages\":1,\"max_steps\":1,\"max_threads\":1,\"unbounded\":false},\"contract_digest\":\"old\",\"contract_digest\":\"new\",\"dependencies\":[],\"discharged\":true,\"implementation_digest\":\"i\",\"module_id\":\"M\",\"package_id\":\"P\",\"refinement_evidence_digest\":\"r\",\"solver_status\":\"Proved\",\"verification_context\":{\"proof_format\":\"p\",\"semantics_version\":\"s\",\"solver_id\":\"z\",\"target_triple\":\"t\",\"toolchain_version\":\"k\"}}"
+    if let Ok(_) = provider_cert_from_json(dup_provider_json) { assert(false) }
+}
+
+@test("Test 8: tampered client and forged provider evidence are strictly rejected")
+fn test_evidence_binding_tamper_rejected() {
+    let bounds = VerificationBounds.bounded(64, 16, 8, 32)
+    let c_digest = sha256_hex("contract:PagePool")
+    let valid_client = make_client_cert(c_digest, bounds)
+    let mut g = ResolvedPackageGraph.new(default_ctx(), bounds)
+    must_ok(g.attest_client(valid_client))
+    register_provider(g, make_provider(
+        "page_pool", "PagePool", c_digest, sha256_hex("impl:Real"),
+        bounds, SolverStatus.Proved, true, Vec[LogicalDependency].new(),
+    ))
+    assert_eq(decision_to_string(accept_proof_certificate(valid_client, g)), "Accepted")
+
+    // Tamper theorem_digest while retaining old evidence_digest -> Invalidated(EvidenceInvalid).
+    let tampered_thm = ProofCertificate {
+        theorem_digest: sha256_hex("theorem:TAMPERED"),
+        assumptions: valid_client.assumptions,
+        verification_context: valid_client.verification_context,
+        bounds: valid_client.bounds,
+        evidence_digest: valid_client.evidence_digest,
+        solver_status: valid_client.solver_status,
+    }
+    assert_eq(decision_to_string(accept_proof_certificate(tampered_thm, g)), "Invalidated(EvidenceInvalid)")
+
+    // Drop assumptions while retaining old evidence_digest -> Invalidated(EvidenceInvalid).
+    let dropped_assumptions = ProofCertificate {
+        theorem_digest: valid_client.theorem_digest,
+        assumptions: Vec[LogicalDependency].new(),
+        verification_context: valid_client.verification_context,
+        bounds: valid_client.bounds,
+        evidence_digest: valid_client.evidence_digest,
+        solver_status: valid_client.solver_status,
+    }
+    assert_eq(decision_to_string(accept_proof_certificate(dropped_assumptions, g)), "Invalidated(EvidenceInvalid)")
+
+    // Forged provider: swap implementation_digest while keeping old refinement_evidence_digest.
+    let old_impl = sha256_hex("impl:Old")
+    let new_impl = sha256_hex("impl:UnprovedReplacement")
+    let old_ev = compute_provider_evidence_digest(
+        c_digest, old_impl, Vec[LogicalDependency].new(), default_ctx(), bounds, SolverStatus.Proved,
+    )
+    let forged = ProviderCertificate {
+        package_id: "page_pool",
+        module_id: "PagePool",
+        contract_digest: c_digest,
+        implementation_digest: new_impl,
+        refinement_evidence_digest: old_ev,
+        verification_context: default_ctx(),
+        bounds: bounds,
+        solver_status: SolverStatus.Proved,
+        discharged: true,
+        dependencies: Vec[LogicalDependency].new(),
+    }
+    g.resolve_package_impl("page_pool", "PagePool", new_impl)
+    must_ok(g.replace_provider(move forged))
+    assert_eq(decision_to_string(accept_proof_certificate(make_client_cert(c_digest, bounds), g)), "Invalidated(EvidenceInvalid)")
+}
+
+@test("Test 9: suspended ancestors do not hide invalidations, contract dimensions, duplicate providers")
+fn test_suspended_ancestors_contract_dims_and_duplicates() {
+    let b16 = VerificationBounds.bounded(16, 4, 2, 8)
+    let b64 = VerificationBounds.bounded(64, 16, 8, 32)
+    let da = sha256_hex("contract:AncA")
+    let db = sha256_hex("contract:DescB")
+    let dc = sha256_hex("contract:DescC")
+
+    let mut a_deps = Vec[LogicalDependency].new()
+    a_deps.push(make_dep("p", "B", db, b64))
+    let mut c_assump = Vec[LogicalDependency].new()
+    c_assump.push(make_dep("p", "A", da, b64))
+    let client = make_client_cert_full(sha256_hex("thm:Root"), move c_assump, default_ctx(), b64, SolverStatus.Proved)
+    let mut g1 = ResolvedPackageGraph.new(default_ctx(), b64)
+    must_ok(g1.attest_client(client))
+    register_provider(g1, make_provider("p", "A", da, sha256_hex("i:A"), b64, SolverStatus.Proved, false, a_deps))
+    register_provider(g1, make_provider("p", "B", sha256_hex("contract:DescB_v2"), sha256_hex("i:B2"), b64, SolverStatus.Proved, true, Vec[LogicalDependency].new()))
+    let r1 = accept_proof_certificate(client, g1)
+    assert_eq(decision_to_string(r1), "Invalidated(ContractChanged)")
+    assert(!is_cached_proof_reusable(r1))
+
+    let mut b_deps = Vec[LogicalDependency].new()
+    b_deps.push(make_dep("p", "C", dc, b64))
+    let mut c_deps = Vec[LogicalDependency].new()
+    c_deps.push(make_dep("p", "B", db, b64))
+    let mut a_deps2 = Vec[LogicalDependency].new()
+    a_deps2.push(make_dep("p", "B", db, b64))
+    let mut g2 = ResolvedPackageGraph.new(default_ctx(), b64)
+    must_ok(g2.attest_client(client))
+    register_provider(g2, make_provider("p", "A", da, sha256_hex("i:A16"), b16, SolverStatus.Proved, true, move a_deps2))
+    register_provider(g2, make_provider("p", "B", db, sha256_hex("i:Bcyc"), b64, SolverStatus.Proved, true, move b_deps))
+    register_provider(g2, make_provider("p", "C", dc, sha256_hex("i:Ccyc"), b64, SolverStatus.Proved, true, move c_deps))
+    assert_eq(decision_to_string(accept_proof_certificate(client, g2)), "Invalidated(DependencyCycle)")
+
+    let mut g3 = ResolvedPackageGraph.new(default_ctx(), b64)
+    register_provider(g3, make_provider("p", "A", da, sha256_hex("i:First"), b64, SolverStatus.Proved, false, Vec[LogicalDependency].new()))
+    must_err(g3.insert_provider(make_provider("p", "A", da, sha256_hex("i:Second"), b64, SolverStatus.Proved, true, Vec[LogicalDependency].new())))
+    let orig_view = g3.get_provider("p", "A") ?? { assert(false); return }
+    assert(!orig_view[0].discharged)
+
+    let base = page_pool_contract("inv", "trans", "opaque")
+    let base_d = compute_contract_digest(base)
+
+    let mut m_trans = page_pool_contract("inv", "trans", "opaque")
+    m_trans.transition_guarantees = svec1("evict_allows_stale_guard")
+    assert(compute_contract_digest(m_trans) != base_d)
+
+    let mut m_conc = page_pool_contract("inv", "trans", "opaque")
+    m_conc.concurrency_assumptions = svec1("weakly_consistent_pin")
+    assert(compute_contract_digest(m_conc) != base_d)
+
+    let mut m_layout = page_pool_contract("inv", "trans", "opaque")
+    m_layout.layout_assumptions = svec1("packed_handle_1byte_align")
+    assert(compute_contract_digest(m_layout) != base_d)
+
+    let mut m_ver = page_pool_contract("inv", "trans", "opaque")
+    m_ver.verification_semantics = "kova_verify_v3_relaxed"
+    assert(compute_contract_digest(m_ver) != base_d)
+}
+
+@test("Test 10 (R2 P0-1): non-leaf diamond memoization re-validates transitive deps at stronger bounds")
+fn test_non_leaf_diamond_transitive_bounds() {
+    let b16 = VerificationBounds.bounded(16, 4, 2, 8)
+    let b64 = VerificationBounds.bounded(64, 16, 8, 32)
+    let da = sha256_hex("contract:NLA")
+    let db = sha256_hex("contract:NLB")
+    let dd = sha256_hex("contract:NLD")
+    let de = sha256_hex("contract:NLE")
+
+    // Order 1: A (D@16) before B (D@64). D(64) -> E(16), E(16).
+    let mut d_deps1 = Vec[LogicalDependency].new()
+    d_deps1.push(make_dep("nl", "E", de, b16))
+    let mut a_deps1 = Vec[LogicalDependency].new()
+    a_deps1.push(make_dep("nl", "D", dd, b16))
+    let mut b_deps1 = Vec[LogicalDependency].new()
+    b_deps1.push(make_dep("nl", "D", dd, b64))
+    let mut c_assump1 = Vec[LogicalDependency].new()
+    c_assump1.push(make_dep("nl", "A", da, b16))
+    c_assump1.push(make_dep("nl", "B", db, b64))
+    let client1 = make_client_cert_full(sha256_hex("thm:NLDiamond1"), move c_assump1, default_ctx(), b16, SolverStatus.Proved)
+
+    let mut g1 = ResolvedPackageGraph.new(default_ctx(), b16)
+    must_ok(g1.attest_client(client1))
+    register_provider(g1, make_provider("nl", "A", da, sha256_hex("i:NLA"), b16, SolverStatus.Proved, true, move a_deps1))
+    register_provider(g1, make_provider("nl", "B", db, sha256_hex("i:NLB"), b64, SolverStatus.Proved, true, move b_deps1))
+    register_provider(g1, make_provider("nl", "D", dd, sha256_hex("i:NLD"), b64, SolverStatus.Proved, true, move d_deps1))
+    register_provider(g1, make_provider("nl", "E", de, sha256_hex("i:NLE16"), b16, SolverStatus.Proved, true, Vec[LogicalDependency].new()))
+    assert_eq(decision_to_string(accept_proof_certificate(client1, g1)), "Suspended(BoundsInsufficient)")
+
+    // Order 2: B (D@64) before A (D@16) — identical verdict!
+    let mut c_assump2 = Vec[LogicalDependency].new()
+    c_assump2.push(make_dep("nl", "B", db, b64))
+    c_assump2.push(make_dep("nl", "A", da, b16))
+    let client2 = make_client_cert_full(sha256_hex("thm:NLDiamond2"), move c_assump2, default_ctx(), b16, SolverStatus.Proved)
+    must_ok(g1.attest_client(client2))
+    assert_eq(decision_to_string(accept_proof_certificate(client2, g1)), "Suspended(BoundsInsufficient)")
+
+    // Upgrading E to 64 discharges BOTH branch orders -> Accepted!
+    replace_with_impl(g1, make_provider("nl", "E", de, sha256_hex("i:NLE64"), b64, SolverStatus.Proved, true, Vec[LogicalDependency].new()))
+    assert_eq(decision_to_string(accept_proof_certificate(client1, g1)), "Accepted")
+    assert_eq(decision_to_string(accept_proof_certificate(client2, g1)), "Accepted")
+}
+
+@test("Test 11 (R2 P0-2): insert_provider never self-authorizes resolved_impls")
+fn test_unresolved_impl_cannot_self_authorize() {
+    let bounds = VerificationBounds.bounded(16, 4, 2, 8)
+    let c_digest = sha256_hex("contract:Unresolved")
+    let impl_d = sha256_hex("impl:Unresolved")
+    let client = make_client_cert(c_digest, bounds)
+    let prov = make_provider("pkg", "Unres", c_digest, impl_d, bounds, SolverStatus.Proved, true, Vec[LogicalDependency].new())
+    let mut assump = Vec[LogicalDependency].new()
+    assump.push(make_dep("pkg", "Unres", c_digest, bounds))
+    let c_unres = make_client_cert_full(sha256_hex("thm:Unres"), move assump, default_ctx(), bounds, SolverStatus.Proved)
+
+    let mut g = ResolvedPackageGraph.new(default_ctx(), bounds)
+    must_ok(g.attest_client(c_unres))
+    must_ok(g.attest_provider(prov))
+    // Insert WITHOUT calling resolve_package_impl!
+    must_ok(g.insert_provider(move prov))
+    assert_eq(decision_to_string(accept_proof_certificate(c_unres, g)), "Suspended(MissingProvider)")
+
+    // Once resolver independently supplies impl_d, it succeeds -> Accepted!
+    g.resolve_package_impl("pkg", "Unres", impl_d)
+    assert_eq(decision_to_string(accept_proof_certificate(c_unres, g)), "Accepted")
+    // Suppress unused warning on client if needed.
+    assert(client.theorem_digest != "")
+}
+
+@test("Test 12 (R2 P0-3): forged recomputed client claims and forged discharged flag are rejected")
+fn test_evidence_registry_rejects_forgery() {
+    let bounds = VerificationBounds.bounded(64, 16, 8, 32)
+    let c_digest = sha256_hex("contract:Reg")
+    let impl_d = sha256_hex("impl:Reg")
+
+    // Attack A: attacker drops assumptions AND recomputes a matching SHA-256 evidence_digest
+    // with Proved, but it was NEVER attested in the trusted EvidenceRegistry!
+    let forged_client = make_client_cert_full(
+        sha256_hex("thm:ForgedDropAssumptions"),
+        Vec[LogicalDependency].new(),
+        default_ctx(),
+        bounds,
+        SolverStatus.Proved,
+    )
+    let mut g = ResolvedPackageGraph.new(default_ctx(), bounds)
+    assert_eq(decision_to_string(accept_proof_certificate(forged_client, g)), "Invalidated(EvidenceInvalid)")
+
+    // Attack B: undischarged provider attested with discharged=false, then attacker flips discharged=true!
+    let client = make_client_cert(c_digest, bounds)
+    must_ok(g.attest_client(client))
+    let real_undisch = make_provider("page_pool", "PagePool", c_digest, impl_d, bounds, SolverStatus.Proved, false, Vec[LogicalDependency].new())
+    g.resolve_package_impl("page_pool", "PagePool", impl_d)
+    must_ok(g.attest_provider(real_undisch))
+    let flipped_disch = ProviderCertificate {
+        package_id: "page_pool",
+        module_id: "PagePool",
+        contract_digest: c_digest,
+        implementation_digest: impl_d,
+        refinement_evidence_digest: real_undisch.refinement_evidence_digest,
+        verification_context: default_ctx(),
+        bounds: bounds,
+        solver_status: SolverStatus.Proved,
+        discharged: true,
+        dependencies: Vec[LogicalDependency].new(),
+    }
+    must_ok(g.insert_provider(move flipped_disch))
+    assert_eq(decision_to_string(accept_proof_certificate(client, g)), "Invalidated(EvidenceInvalid)")
+
+    // Attack C: registry refuses to attest a non-Proved provider as discharged.
+    let bad_prov = make_provider("page_pool", "Bad", c_digest, sha256_hex("impl:Bad"), bounds, SolverStatus.Unknown, true, Vec[LogicalDependency].new())
+    must_err(g.attest_provider(bad_prov))
+}
+
+@test("Test 13 (R2 P1-4): negative verification bounds rejected before join and in JSON")
+fn test_negative_bounds_rejected() {
+    let b16 = VerificationBounds.bounded(16, 4, 2, 8)
+    let neg_edge = VerificationBounds.bounded(-1, 4, 2, 8)
+    assert(!neg_edge.is_valid())
+    assert(!b16.covers(neg_edge))
+
+    let c_digest = sha256_hex("contract:NegEdge")
+    let mut assumptions = Vec[LogicalDependency].new()
+    assumptions.push(make_dep("page_pool", "PagePool", c_digest, neg_edge))
+    let client = make_client_cert_full(sha256_hex("thm:NegEdge"), move assumptions, default_ctx(), b16, SolverStatus.Proved)
+
+    let mut g = ResolvedPackageGraph.new(default_ctx(), b16)
+    must_ok(g.attest_client(client))
+    register_provider(g, make_provider("page_pool", "PagePool", c_digest, sha256_hex("impl:P16"), b16, SolverStatus.Proved, true, Vec[LogicalDependency].new()))
+    assert_eq(decision_to_string(accept_proof_certificate(client, g)), "Suspended(BoundsInsufficient)")
+
+    // JSON decoder rejects negative bounds fail-closed.
+    let neg_json = "{\"schema_version\":1,\"assumptions\":[],\"bounds\":{\"max_generations\":1,\"max_pages\":-1,\"max_steps\":1,\"max_threads\":1,\"unbounded\":false},\"evidence_digest\":\"ev\",\"solver_status\":\"Proved\",\"theorem_digest\":\"th\",\"verification_context\":{\"proof_format\":\"p\",\"semantics_version\":\"s\",\"solver_id\":\"z\",\"target_triple\":\"t\",\"toolchain_version\":\"k\"}}"
+    if let Ok(_) = proof_cert_from_json(neg_json) { assert(false) }
+}

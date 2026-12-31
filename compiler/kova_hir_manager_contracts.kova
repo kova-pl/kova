@@ -1,0 +1,311 @@
+//! Resolve verification metadata only after parameter identities are known.
+package kova_stage1
+
+import kinds
+import kova_hir_manager.{manager_binding_class}
+import stage1.storage.map.{DomainMap}
+import kova_syntax_arena
+import kova_hir_pool
+import kova_hir_model
+import kova_hir_resolve_exports.{hir_strip_quotes}
+import std.text.{byte_len, byte_slice, find_byte_offset, starts_with}
+
+fn manager_kind(name: String) -> u16 {
+    if name == "bind" { return 1 }
+    if name == "create" { return 2 }
+    if name == "reset" { return 3 }
+    if name == "destroy" { return 4 }
+    if name == "acquire" { return 5 }
+    if name == "borrow_read" { return 6 }
+    if name == "borrow_write" { return 7 }
+    if name == "release" { return 8 }
+    if name == "detach" { return 9 }
+    if name == "transfer" { return 10 }
+    if name == "spawn" { return 11 }
+    if name == "drain" { return 12 }
+    if name == "reserve" { return 13 }
+    if name == "settle" { return 14 }
+    if name == "submit" { return 15 }
+    if name == "cancel" { return 16 }
+    if name == "complete" { return 17 }
+    return 0
+}
+
+fn manager_param(hir: TypedHir, f: HirFunc, name: String) -> u32 {
+    for i in 0..hir_i64(f.param_len) {
+        let p = hir.params.index_get(hir_i64(f.param_start) + i)
+        if hir.pool.sym_text(p.name_sym) == name { return hir_u32(i) }
+    }
+    return HIR_NONE
+}
+
+fn manager_root(hir: TypedHir, f: HirFunc, path: String, fresh: bool) -> Option[ManagerRoot] {
+    let n = byte_len(path)
+    let mut pos = find_byte_offset(path, ".", 0) ?? n
+    let name = byte_slice(path, 0, pos)
+    let param = manager_param(hir, f, name)
+    let mut ty = HIR_NONE
+    if param != HIR_NONE {
+        ty = hir.params.index_get(hir_i64(f.param_start + param)).type_id
+    } else if fresh && name == "scope" && pos == n {
+        return Some(ManagerRoot { param: HIR_NONE, path: path, type_id: HIR_NONE })
+    } else { return None }
+    while pos < n {
+        let start = pos + 1
+        pos = find_byte_offset(path, ".", start) ?? n
+        let field = byte_slice(path, start, pos)
+        let id = hir.pool.type_row(ty).def_id
+        if hir_i64(id) >= hir.types.len() { return None }
+        let td = hir.types.index_get(hir_i64(id))
+        ty = HIR_NONE
+        for i in 0..hir_i64(td.field_len) {
+            let fd = hir.fields.index_get(hir_i64(td.field_start) + i)
+            if hir.pool.sym_text(fd.name_sym) == field { ty = fd.type_id; break }
+        }
+        if ty == HIR_NONE { return None }
+    }
+    return Some(ManagerRoot { param: param, path: path, type_id: ty })
+}
+
+fn manager_paths(hir: TypedHir, f: HirFunc, raw: String, transfers: bool, fresh: bool) -> bool {
+    if raw == "" { return true }
+    let n = byte_len(raw)
+    let mut start: i64 = 0
+    let base = hir.manager_roots.len()
+    let first = hir.manager_transfers.len()
+    while start <= n {
+        let end = find_byte_offset(raw, ",", start) ?? n
+        let item = byte_slice(raw, start, end)
+        if transfers {
+            let Some(mid) = find_byte_offset(item, "->", 0) else { return false }
+            let Some(src) = manager_root(hir, f, byte_slice(item, 0, mid), fresh) else { return false }
+            let Some(dst) = manager_root(hir, f, byte_slice(item, mid + 2, byte_len(item)), fresh) else { return false }
+            if src.path == dst.path { return false }
+            for i in first..hir.manager_transfers.len() {
+                let prior = hir.manager_transfers.index_get(i)
+                if prior.source.path == src.path || prior.destination.path == dst.path { return false }
+            }
+            hir.manager_transfers.push(ManagerTransfer { source: src, destination: dst })
+        } else {
+            let Some(root) = manager_root(hir, f, item, fresh) else { return false }
+            for i in base..hir.manager_roots.len() {
+                if hir.manager_roots.index_get(i).path == item { return false }
+            }
+            hir.manager_roots.push(root)
+        }
+        start = end + 1
+    }
+    return true
+}
+
+fn manager_parse(hir: TypedHir, f: HirFunc, stream: SyntaxTokenStream, ann: AstNode) -> bool {
+    let mut i = hir_i64(ann.data1)
+    let end = hir_i64(ann.data2)
+    if ann.flags == 0 || end > stream.len() || hir.manager_contracts.contains(hir_i64(f.def_id)) { return false }
+    let mut op = ""
+    let mut owner = ""
+    let mut body = ""
+    let mut writes = ""
+    let mut transfers = ""
+    while i < end {
+        if i + 3 > end || stream.kinds.index_get(i + 1) != TOK_COLON ||
+           stream.kinds.index_get(i + 2) != TOK_STR { return false }
+        let key = stream.texts.index_get(i)
+        let value = hir_strip_quotes(stream.texts.index_get(i + 2))
+        if value == "" { return false }
+        if key == "kind" && op == "" { op = value }
+        else if key == "owner" && owner == "" { owner = value }
+        else if key == "body" && body == "" { body = value }
+        else if key == "writes" && writes == "" { writes = value }
+        else if key == "transfers" && transfers == "" { transfers = value }
+        else { return false }
+        i += 3
+        if i < end {
+            if stream.kinds.index_get(i) != TOK_COMMA { return false }
+            i += 1
+        }
+    }
+    let kind = manager_kind(op)
+    let fresh = owner == "$fresh"
+    let idx = manager_param(hir, f, owner)
+    if kind == 0 || owner == "" || (kind == 10 && transfers == "") { return false }
+    let mut def = HIR_NONE
+    if fresh {
+        if kind != 2 && kind != 12 { return false }
+    } else {
+        if idx == HIR_NONE { return false }
+        let p = hir.params.index_get(hir_i64(f.param_start + idx))
+        if hir.pool.is_callable(p.type_id) || (owner == "self" && !p.is_self) { return false }
+        def = hir.pool.type_row(p.type_id).def_id
+    }
+    let callback = manager_param(hir, f, body)
+    if body != "" && (callback == HIR_NONE || !hir.pool.is_callable(hir.params.index_get(hir_i64(f.param_start + callback)).type_id)) { return false }
+    let roots = hir_u32(hir.manager_roots.len())
+    let edges = hir_u32(hir.manager_transfers.len())
+    if !manager_paths(hir, f, writes, false, fresh) || !manager_paths(hir, f, transfers, true, fresh) { return false }
+    let descriptor = hir.pool.sym_text(f.link_sym) + "|" + op + "|" + owner + "|" + body + "|" + writes + "|" + transfers
+    let _ = hir.manager_contracts.insert(hir_i64(f.def_id), ManagerContract {
+        owner_def: def, operation_def: f.def_id, kind: kind, owner_param: idx, callback_param: callback,
+        footprint_start: roots, footprint_len: hir_u32(hir.manager_roots.len()) - roots,
+        transfer_start: edges, transfer_len: hir_u32(hir.manager_transfers.len()) - edges,
+        exit_mask: 127, contract_digest: descriptor
+    })
+    return true
+}
+
+pub fn resolve_manager_contract(hir: TypedHir, arena: AstArena, stream: SyntaxTokenStream, list: AstNode, f: HirFunc) -> void {
+    for i in 0..hir_i64(list.data1) {
+        let ann = arena.node(arena.extra_at(list.data0 + hir_u32(i)))
+        if ann.kind != AST_ANNOTATION { continue }
+        let name = arena.str_at(ann.data0)
+        if name == "no_pgo" {
+            let _ = hir.attributes.insert("$no_pgo$" + hir_fmt_u32(f.def_id), "1")
+        }
+        if name == "manager_exit_lemma" {
+            if f.is_extern || f.is_header {
+                hir.diags.error("E1824", ann.span, "manager_incomplete_provider: missing implementation")
+            } else if !manager_parse(hir, f, stream, ann) {
+                hir.diags.error("E1820", ann.span, "manager_invalid_contract: invalid or duplicate kind, owner, callback, footprint or transfer")
+            }
+        }
+    }
+}
+
+pub fn clone_manager_contract(src: TypedHir, dst: TypedHir, from_id: u32, to_id: u32) -> void {
+    if src.attributes.contains("$no_pgo$" + hir_fmt_u32(from_id)) {
+        let _ = dst.attributes.insert("$no_pgo$" + hir_fmt_u32(to_id), "1")
+    }
+    let Some(original) = src.manager_contracts.get(hir_i64(from_id)) else { return }
+    let f = dst.funcs.index_get(hir_i64(to_id))
+    let mut c = original
+    c.operation_def = to_id
+    if c.owner_param != HIR_NONE {
+        c.owner_def = dst.pool.type_row(dst.params.index_get(hir_i64(f.param_start + c.owner_param)).type_id).def_id
+    }
+    c.footprint_start = hir_u32(dst.manager_roots.len())
+    c.transfer_start = hir_u32(dst.manager_transfers.len())
+    let fresh = c.owner_param == HIR_NONE
+    for i in 0..hir_i64(c.footprint_len) {
+        let old_root = src.manager_roots.index_get(hir_i64(original.footprint_start) + i)
+        if !manager_paths(dst, f, old_root.path, false, fresh) {
+            dst.diags.error("E1820", f.span, "unresolved specialized Manager root")
+            return
+        }
+    }
+    for i in 0..hir_i64(c.transfer_len) {
+        let t = src.manager_transfers.index_get(hir_i64(original.transfer_start) + i)
+        if !manager_paths(dst, f, t.source.path + "->" + t.destination.path, true, fresh) {
+            dst.diags.error("E1820", f.span, "unresolved specialized Manager transfer")
+            return
+        }
+    }
+    let _ = dst.manager_contracts.insert(hir_i64(to_id), c)
+}
+
+fn manager_write(hir: TypedHir, f: HirFunc, c: ManagerContract, eid: u32) -> void {
+    if hir_i64(eid) >= hir.exprs.len() { return }
+    let mut e = hir.exprs.index_get(hir_i64(eid))
+    let mut suffix = ""
+    while e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_INDEX {
+        if e.kind == HIR_EXPR_FIELD { suffix = "." + hir.pool.sym_text(e.data1) + suffix }
+        e = hir.exprs.index_get(hir_i64(e.data0))
+    }
+    if e.kind == HIR_EXPR_LOCAL {
+        for i in 0..hir_i64(f.param_len) {
+            let p = hir.params.index_get(hir_i64(f.param_start) + i)
+            if p.local_id != e.data0 { continue }
+            let path = hir.pool.sym_text(p.name_sym) + suffix
+            for j in 0..hir_i64(c.footprint_len) {
+                let root = hir.manager_roots.index_get(hir_i64(c.footprint_start) + j)
+                if root.param == hir_u32(i) && (path == root.path || starts_with(path, root.path + ".")) { return }
+            }
+            hir.diags.error("E1822", e.span, "manager_frame_violation: write outside footprint " + path)
+        }
+    } else if e.kind == HIR_EXPR_GLOBAL || e.kind == HIR_EXPR_UNARY {
+        hir.diags.error("E1822", e.span, "manager_frame_violation: unresolved write target")
+    }
+}
+
+pub fn check_manager_frame(hir: TypedHir, f: HirFunc, stmts: i64, exprs: i64) -> void {
+    let Some(c) = hir.manager_contracts.get(hir_i64(f.def_id)) else { return }
+    for i in stmts..hir.stmts.len() {
+        let s = hir.stmts.index_get(i)
+        if s.kind == HIR_STMT_ASSIGN { manager_write(hir, f, c, s.data1) }
+    }
+    for i in exprs..hir.exprs.len() {
+        let e = hir.exprs.index_get(i)
+        if (e.flags & HIR_EFLAG_MUT_ARG) != 0 { manager_write(hir, f, c, hir_u32(i)) }
+    }
+}
+
+// Chase immutable handle copies to their construction site. Assignable
+// locals retain their own place identity and are versioned by the evaluator.
+fn manager_origin(hir: TypedHir, init: DomainMap[i64, u32], owner: u32) -> String {
+    let mut id = owner
+    for depth in 0..16 {
+        let target = hir.exprs.index_get(hir_i64(id))
+        if target.kind != HIR_EXPR_LOCAL { break }
+        let Some(source) = init.get(hir_i64(target.data0)) else {
+            return "local/" + hir_fmt_u32(target.data0)
+        }
+        id = source
+    }
+    return "site/" + hir_fmt_u32(id)
+}
+
+pub fn resolve_manager_boundaries(hir: TypedHir) -> void {
+    let init = DomainMap[i64, u32].with_capacity(4)
+    defer init.drop()
+    let mut indexed = false
+    let operations = !hir.manager_contracts.is_empty()
+    for i in 0..hir.exprs.len() {
+        let e = hir.exprs.index_get(i)
+        if !operations && e.kind != HIR_EXPR_WITH { continue }
+        let mut binding = MANAGER_UNSUPPORTED
+        let mut owner = HIR_NONE
+        let mut cb = HIR_NONE
+        let mut fid = HIR_NONE
+        let mut scope = HIR_NONE
+        if e.kind == HIR_EXPR_WITH && e.data1 != 0 {
+            owner = e.data2
+            scope = e.data0
+            if hir_i64(owner) >= hir.exprs.len() {
+                hir.diags.error("E1821", e.span, "manager_missing_exit: memory binding has no entry")
+                continue
+            }
+            binding = manager_binding_class(hir, hir.exprs.index_get(hir_i64(owner)).type_id)
+            if binding != MANAGER_ARENA {
+                hir.diags.error("E0223", e.span, "ambient memory requires a verified arena handle, use ScopeArena.step or scoped for private state")
+                continue
+            }
+        } else if (e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL) && e.data0 != HIR_NONE &&
+                  (e.flags & (HIR_EFLAG_BUILTIN | HIR_EFLAG_TRAIT_METHOD)) == 0 {
+            let Some(c) = hir.manager_contracts.get(hir_i64(e.data0)) else { continue }
+            fid = c.operation_def
+            if c.owner_param < e.data2 { owner = hir.extra_u32.index_get(hir_i64(e.data1 + c.owner_param)) }
+            if c.callback_param < e.data2 { cb = hir.extra_u32.index_get(hir_i64(e.data1 + c.callback_param)) }
+        } else { continue }
+        let mut identity = hir.module.pkg_name + "/fresh/" + hir_fmt_i64(i)
+        if hir_i64(owner) < hir.exprs.len() {
+            let target = hir.exprs.index_get(hir_i64(owner))
+            if !indexed {
+                indexed = true
+                for s in hir.stmts {
+                    if s.kind == HIR_STMT_LET && hir_i64(s.data2) < hir.locals.len() && hir_i64(s.data1) < hir.exprs.len() &&
+                       !hir.locals.index_get(hir_i64(s.data2)).is_mut {
+                        let _ = init.insert(hir_i64(s.data2), s.data1)
+                    }
+                }
+            }
+            let key = manager_origin(hir, init, owner)
+            identity = hir.module.pkg_name + "/" + hir.pool.canonical_type_key(target.type_id) + "/" + key
+        }
+        let _ = hir.manager_boundaries.insert(i, ManagerBoundary {
+            boundary_id: hir_u32(i), hir_expr_id: hir_u32(i), contract_id: fid,
+            manager_expr_id: owner, callback_expr_id: cb, lexical_scope_id: scope,
+            cleanup_region_id: hir_u32(i), owner_identity: identity,
+            cleanup: ManagerCleanupPlan { boundary_id: hir_u32(i), entry_expr: owner, body_block: scope,
+                binding_class: binding, exit_mask: 127 }
+        })
+    }
+}

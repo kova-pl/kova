@@ -1,0 +1,175 @@
+//! KOV-1825. This protocol grants no ambient storage authority.
+package stage1.verify.manager_refinement
+
+import stage1.kova_hir_model
+import stage1.kova_hir_pool.{HIR_NONE, hir_i64, HIR_TY_PTR, HIR_TY_PTR_MUT, HIR_TY_REF, HIR_TID_CHAR}
+import stage1.verify.hir_to_smt.{FnVerifyBundle}
+import std.text.{ends_with}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainSet}
+import stage1.verify.proof_encap.{VerificationBounds}
+import stage1.verify.manager_tcb.{PremiseReceipt, reviewed}
+
+pub enum Permission { Denied, ContractOnly, Optimize }
+
+pub fn refinement_permission(mode: String, evidence: VerificationBounds, caller: VerificationBounds,
+                             required: VerificationBounds, audits: []PremiseReceipt) -> Permission {
+    if !evidence.is_valid() || !caller.is_valid() || !required.is_valid() ||
+       !evidence.covers(caller.join(required)) { return Permission.Denied }
+    if audits.len() > 0 {
+        for i in 0..audits.len() {
+            if !reviewed(audits[i]) { return Permission.Denied }
+        }
+        if mode != "exact" && mode != "inductive" { return Permission.Denied }
+        return Permission.ContractOnly
+    }
+    if mode == "bounded" && !evidence.unbounded { return Permission.ContractOnly }
+    if evidence.unbounded && (mode == "exact" || mode == "inductive") { return Permission.Optimize }
+    return Permission.Denied
+}
+
+pub struct ProviderChecklist {
+    pub established: bool,
+    pub owner: bool,
+    pub provenance: bool,
+    pub arithmetic: bool,
+    pub aliases: bool,
+    pub mutations: bool,
+    pub cleanup: bool,
+    pub drops: bool,
+    pub suspension: bool,
+    pub transfer: bool,
+    pub framing: bool,
+    pub exposure: bool,
+    pub dependencies: bool,
+    pub nonvacuous: bool,
+}
+
+impl ProviderChecklist {
+    pub fn complete(self) -> bool {
+        return self.established && self.owner && self.provenance && self.arithmetic &&
+            self.aliases && self.mutations && self.cleanup && self.drops && self.suspension &&
+            self.transfer && self.framing && self.exposure && self.dependencies && self.nonvacuous
+    }
+}
+
+// S1 checks ordinary typed borrows and generates frame VCs. Unsafe blocks
+// may only compute over by-value scalars. In particular they cannot carry
+// an unverified reference, perform an opaque call, or install cleanup.
+pub struct Refinement {
+    pub provenance: bool = true,
+    pub exclusive: bool = true,
+    pub trivial_drop: bool = true,
+    pub suspends: bool = false,
+    pub private_body: bool = false,
+    pub gap: String = "",
+}
+
+fn address(hir: TypedHir, ty: u32) -> bool {
+    if ty == HIR_NONE { return false }
+    let k = hir.pool.type_row(ty).kind
+    return k == HIR_TY_PTR || k == HIR_TY_PTR_MUT || k == HIR_TY_REF
+}
+
+// Follow executable calls, not semantic edges to declaration templates,
+// contracts or type definitions. S1 rejects bodyless executable calls.
+pub fn inspect_refinement(hir: TypedHir, root: HirFunc) -> Refinement {
+    let mut r = Refinement {}
+    let work = DomainVec[u32].new()
+    let seen = DomainSet[i64].create()
+    work.push(root.def_id)
+    while !work.is_empty() {
+        let id = work.pop() ?? { break }
+        if !seen.insert(hir_i64(id)) { continue }
+        let f = hir.funcs.index_get(hir_i64(id))
+        // Scalar comparisons can leave a bodyless trait declaration (eq,
+        // partial_cmp) beside the intrinsic. S1 handles those intrinsically
+        // and refuses any actual inline call without a body.
+        if id != root.def_id && f.body_id == HIR_NONE { continue }
+        inspect_body(mut r, hir, f, work)
+        if r.gap != "" {
+            r.gap = r.gap + " in " + hir.pool.sym_text(f.name_sym)
+            break
+        }
+    }
+    return r
+}
+
+fn inspect_body(mut r: Refinement, hir: TypedHir, f: HirFunc, work: DomainVec[u32]) {
+    if hir_i64(f.body_id) >= hir.bodies.len() {
+        r.gap = "missing refinement body"
+        return
+    }
+    let body = hir.bodies.index_get(hir_i64(f.body_id))
+    if body.drop_len != 0 || body.has_defer || body.has_errdefer { r.trivial_drop = false }
+    if body.may_suspend || (f.effect_flags & HIR_EFF_MAY_SUSPEND) != 0 { r.suspends = true }
+    let mut private_body = false
+    let mut scalar = f.ret_type <= HIR_TID_CHAR
+    if address(hir, f.ret_type) { r.provenance = false }
+    for i in 0..hir_i64(f.param_len) {
+        let p = hir.params.index_get(hir_i64(f.param_start) + i)
+        if address(hir, p.type_id) { r.provenance = false }
+        if p.is_mut || p.is_move || p.type_id > HIR_TID_CHAR { scalar = false }
+    }
+    for i in 0..hir_i64(body.local_len) {
+        let local = hir.locals.index_get(hir_i64(body.local_start) + i)
+        if address(hir, local.type_id) || local.is_tls_ref { r.provenance = false }
+        if local.is_unique && !local.is_param { r.trivial_drop = false }
+        if local.loan_owner_local != HIR_NONE || local.type_id > HIR_TID_CHAR { scalar = false }
+    }
+    let span = hir.blocks.index_get(hir_i64(body.root_block)).span
+    for e in hir.exprs {
+        if e.span.file_id != span.file_id || e.span.tok_start < span.tok_start ||
+           e.span.tok_end > span.tok_end { continue }
+        if (e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_FN_REF) &&
+           (e.flags & HIR_EFLAG_BUILTIN) == 0 && hir_i64(e.data0) < hir.funcs.len() {
+            work.push(e.data0)
+        }
+        if e.kind == HIR_EXPR_TRY && hir_i64(e.data1) < hir.funcs.len() { work.push(e.data1) }
+        if e.kind == HIR_EXPR_UNSAFE { private_body = true }
+        if e.kind == HIR_EXPR_SUSPEND { r.suspends = true }
+        if e.kind == HIR_EXPR_GLOBAL || address(hir, e.type_id) ||
+           (e.flags & HIR_EFLAG_TLS_ADDR) != 0 { r.provenance = false }
+        if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_INDIRECT_CALL {
+            if (e.flags & HIR_EFLAG_CALL_LOCAL_UNSAFE) != 0 { r.provenance = false }
+            scalar = false
+        }
+        if e.kind == HIR_EXPR_NEW || e.kind == HIR_EXPR_CLOSURE || e.kind == HIR_EXPR_FIELD_OP ||
+           (e.flags & HIR_EFLAG_MUT_ARG) != 0 { scalar = false }
+    }
+    if private_body {
+        r.private_body = true
+        if !scalar { r.exclusive = false }
+    }
+    if !r.provenance { r.gap = "unproved address provenance or unsafe call" }
+    else if !r.trivial_drop { r.gap = "destructor or deferred cleanup lacks discharge" }
+    else if !r.exclusive { r.gap = "unsafe operation lacks an exclusive scalar refinement" }
+    else if r.private_body && r.suspends { r.gap = "unsafe authority may cross suspension" }
+}
+
+// Called only after all outcomes have been checked. S1 emits a guarded
+// postcondition at the interrupt site, including interrupts in callees.
+pub fn suspension_proved(hir: TypedHir, f: HirFunc, r: Refinement, bundle: FnVerifyBundle) -> bool {
+    if !r.suspends { return true }
+    if r.private_body { return false }
+    let mut witnessed = false
+    for g in bundle.goals {
+        if g.fn_name == hir.pool.sym_text(f.name_sym) && g.kind == "ensures" &&
+           ends_with(g.goal_name, "manager_ensures_cancel") {
+            witnessed = true
+        }
+    }
+    if !witnessed { return false }
+    for e in hir.exprs {
+        if e.kind != HIR_EXPR_SUSPEND || e.span.file_id != f.span.file_id ||
+           e.span.tok_start < f.span.tok_start || e.span.tok_end > f.span.tok_end { continue }
+        let mut covered = false
+        for g in bundle.goals {
+            if g.fn_name == hir.pool.sym_text(f.name_sym) && g.kind == "ensures" &&
+               ends_with(g.goal_name, "manager_ensures_cancel") && g.span.file_id == e.span.file_id &&
+               g.span.tok_start == e.span.tok_start && g.span.tok_end == e.span.tok_end { covered = true }
+        }
+        if !covered { return false }
+    }
+    return true
+}

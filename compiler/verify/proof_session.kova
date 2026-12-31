@@ -1,6 +1,9 @@
 //! Proof service shared by native verification and incremental consumers.
 package stage1.verify.proof_session
 
+import stage1.verify.manager_certificate_io.{encode_manager_record, restore_manager_record}
+import stage1.verify.manager_tcb.{PremiseReceipt}
+import stage1.verify.proof_encap.{ProofCertificate, ResolvedPackageGraph}
 import stage1.verify_cache.{read_proved, publish_proved}
 import stage1.kova_hir_model.{TypedHir, HirFunc, HirContract, HIR_CONTRACT_INVARIANT, HIR_CONTRACT_LOOP_INVARIANT, HIR_EFLAG_SUBSLICE, HIR_EXPR_BINARY, HIR_EXPR_INDEX, HIR_EXPR_UNARY}
 import stage1.kova_hir_pool.{hir_fmt_u32, hir_i64, hir_u32, HIR_NONE}
@@ -67,6 +70,9 @@ pub fn check_published(table: VerifiedFactTable, outcome: ProofOutcomeV1, site: 
 }
 
 pub struct ProofSession {
+    // Immutable reference to the driver-owned Manager graph for this target.
+    pub manager_dependency: String = "",
+    pub accepted_manager_key: String = "",
     pub root: String,
     pub solver: String,
     pub policy: String,
@@ -128,7 +134,7 @@ pub fn proof_key(session: ProofSession, package_id: String, symbol: String, name
                  local: String, contract: String, measure: String, deps: String, frame: String) -> FunctionKey {
     let input = ProofInputV1 { package_identity: package_id, function_id: symbol, function_name: name,
         concrete_type_args: Vec[String].new(), body_digest: local, contract_digest: contract,
-        measure_digest: measure, dependency_digest: deps, frame_digest: frame,
+        measure_digest: measure, dependency_digest: if session.manager_dependency == "" { deps } else { blake3_hex(deps + session.manager_dependency) }, frame_digest: frame,
         target_id: session.target, target_config: session.policy }
     return FunctionKey.new(input)
 }
@@ -151,8 +157,22 @@ fn encode_axioms(mut out: Buf, items: DomainVec[UsedAxiomRecord]) {
     }
 }
 
+// Unsigned Manager records can restore the certified projection, never
+// solver outcomes. Even a valid record requires fresh registry attestations.
+pub fn manager_record(session: ProofSession, proof: FunctionProof, client: ProofCertificate,
+                      graph: ResolvedPackageGraph, premises: DomainVec[PremiseReceipt]) -> (String, bool) {
+    if session.manager_dependency == "" || !proof.solved() { return ("", false) }
+    let key = "manager:v1:" + proof.key.format()
+    let cached = read_proved(session.root, key)
+    if restore_manager_record(cached, client, graph, premises) { return (cached, true) }
+    let raw = encode_manager_record(client, graph, premises)
+    if !restore_manager_record(raw, client, graph, premises) { return ("", false) }
+    let _ = publish_proved(session.root, key, raw)
+    return (raw, false)
+}
+
 pub fn save_function(session: ProofSession, proof: FunctionProof) {
-    if proof.restored || !proof.complete() { return }
+    if session.manager_dependency != "" || proof.restored || !proof.complete() { return }
     let key = proof.key
     let bundle = proof.bundle
     if session.root == "" || bundle.unsupported_reason != "" || bundle.goals.len() == 0 ||
@@ -276,7 +296,7 @@ pub fn verify_function(session: ProofSession, key: FunctionKey, hir: TypedHir, f
                        streams: DomainVec[SyntaxTokenStream], allow_hit: bool) -> FunctionProof {
     let ptr_bits = session_ptr_bits(hir, session)
     let file_id = builtin.to[i64](f.span.file_id)
-    if allow_hit && file_id < streams.len() {
+    if allow_hit && session.manager_dependency == "" && file_id < streams.len() {
         let mut reader = Reader { raw: read_proved(session.root, fn_cache_key(key)), pos: 0 }
         let mode = reader.field() ?? ""
         if mode == "exact" || mode == "inductive" {
@@ -498,7 +518,28 @@ impl FunctionProof {
             outcomes: DomainVec[ProofOutcomeV1].new() }
     }
 
+    pub fn matches(self, theorem: String) -> bool { return self.key.format() == theorem }
+
+    // Translation determines the proof class, bounds and premise receipts.
+    // Only a fresh bundle with no solver results can take the final key.
+    pub fn bind_manager_key(mut self, key: FunctionKey) -> bool {
+        if self.restored || !self.outcomes.is_empty() { return false }
+        self.key = key
+        return true
+    }
+
     pub fn is_restored(self) -> bool { return self.restored }
+
+    // Bounded and reviewed results may support a conditional theorem but
+    // never pass complete(), which is the stricter PCO publication gate.
+    pub fn solved(self) -> bool {
+        if self.restored || self.bundle.unsupported_reason != "" || self.outcomes.len() == 0 ||
+           self.outcomes.len() != self.bundle.goals.len() { return false }
+        for outcome in self.outcomes {
+            if outcome.verdict != Verdict.Proved || outcome.coverage != Coverage.Complete { return false }
+        }
+        return true
+    }
 
     pub fn complete(self) -> bool {
         return self.eligible && self.bundle.unsupported_reason == "" && self.outcomes.len() > 0 &&
@@ -538,7 +579,7 @@ pub fn verify_vc_pooled(pool: Z3Pool, session: ProofSession, vc_context: Functio
     let kind = if goal.proof_mode == "exact" { ProofKind.Exact }
         else if goal.proof_mode == "inductive" { ProofKind.Inductive } else { ProofKind.Bounded }
     let (result, hit) = solve_vc_pooled(pool, session, vc_context, goal, definitions, shrink, proof.restored,
-        mode_a && kind != ProofKind.Bounded && proof.bundle.unsupported_reason == "")
+        session.manager_dependency == "" && mode_a && kind != ProofKind.Bounded && proof.bundle.unsupported_reason == "")
     let premise = goal.kind == "premise_consistency"
     let verdict = if result.status == VERIFY_STATUS_PROVED {
             if premise { Verdict.Counterexample } else { Verdict.Proved }
@@ -569,7 +610,7 @@ pub fn verify_vc(session: ProofSession, vc_context: FunctionKey, mut proof: Func
     let kind = if goal.proof_mode == "exact" { ProofKind.Exact }
         else if goal.proof_mode == "inductive" { ProofKind.Inductive } else { ProofKind.Bounded }
     let (result, hit) = solve_vc(session, vc_context, goal, definitions, shrink, proof.restored,
-        mode_a && kind != ProofKind.Bounded && proof.bundle.unsupported_reason == "")
+        session.manager_dependency == "" && mode_a && kind != ProofKind.Bounded && proof.bundle.unsupported_reason == "")
     let premise = goal.kind == "premise_consistency"
     let verdict = if result.status == VERIFY_STATUS_PROVED {
             if premise { Verdict.Counterexample } else { Verdict.Proved }
@@ -596,6 +637,7 @@ pub fn verify_vc(session: ProofSession, vc_context: FunctionKey, mut proof: Func
 pub fn publish_facts(mut table: VerifiedFactTable, proof: FunctionProof, session: ProofSession,
                      hir: TypedHir, f: HirFunc, index: i64, revoked: bool) -> Option[VerifiedFactV1] {
     if !proof.complete() { return None }
+    if session.manager_dependency != "" && session.accepted_manager_key != proof.key.format() { return None }
     let goal = proof.bundle.goals.index_get(index)
     let outcome = proof.outcomes.index_get(index)
     let site = canonical_evidence_site(hir, f, proof.key, session, goal, session_ptr_bits(hir, session)) ?? { return None }

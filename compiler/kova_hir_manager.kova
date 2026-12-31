@@ -460,3 +460,24 @@ pub fn enforce_manager_alignment(hir: TypedHir, f: HirFunc, root: u32, first_exp
     let mut blocks = hir.blocks
     blocks.index_set(hir_i64(root), block)
 }
+
+// Only the audited ArenaMgr layout has a directly extractable ambient word.
+// ScopeArena.step/scoped wrap their private state in this handle before binding.
+pub fn manager_binding_class(hir: TypedHir, ty: TypeId) -> u8 {
+    let row = hir.pool.type_row(ty)
+    if row.kind == HIR_TY_DYN && hir.pool.manager_accepts(row.def_id, ty) { return MANAGER_DYNAMIC }
+    if row.kind != HIR_TY_STRUCT || hir_i64(row.def_id) >= hir.types.len() { return MANAGER_UNSUPPORTED }
+    let td = hir.types.index_get(hir_i64(row.def_id))
+    let pkg = hir.pool.sym_text(td.pkg_sym)
+    if !hir.attributes.contains("#verified." + pkg) || row.name_sym != td.name_sym || row.pkg_sym != td.pkg_sym {
+        return MANAGER_UNSUPPORTED
+    }
+    let name = hir.pool.sym_text(td.name_sym)
+    if pkg == "std.mem" && name == "ArenaMgr" && td.field_len == 1 {
+        let field = hir.fields.index_get(hir_i64(td.field_start))
+        if hir.pool.sym_text(field.name_sym) == "handle" { return MANAGER_ARENA }
+    }
+    if pkg == "std.mem.scope_arena" && name == "ScopeArena" { return MANAGER_SCOPE_ARENA }
+    if pkg == "std.mem" && manager_storage_provider(name) { return MANAGER_POLICY }
+    return MANAGER_UNSUPPORTED
+}

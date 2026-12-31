@@ -20,12 +20,25 @@
 //! verified.
 package stage1.pir.cleanup_verify
 
+import stage1.pir.coro_certificate.{EmittedPods, check_emission}
 import stage1.pir.cleanup_obligations.{
     CLEANUP_ERR_DOUBLE_DROP, CLEANUP_ERR_LEAKED, CLEANUP_EXIT_ERROR, CLEANUP_EXIT_NORMAL,
     CLEANUP_OK, CleanupProblem, CleanupReport, EDGE_DROP_OBLIGATION, PLACE_AGG, PLACE_FIELD,
     CoPlaceHead, PLACE_WHOLE, co_parse_place_sym, cleanup_code_name, cleanup_report_new, cleanup_verify, cleanup_reachable_blocks,
 }
 import stage1.pir.cbpir_format.{
+    CBPIR_BLKF_ENTRY, CBPIR_IF_AUX_A, CBPIR_IF_SCOPED, CBPIR_OP_ADDRESS_OF, CBPIR_OP_ADDR_LOCAL,
+    CBPIR_OP_ASSERT, CBPIR_OP_ATOMIC_CMPXCHG, CBPIR_OP_ATOMIC_LOAD, CBPIR_OP_ATOMIC_RMW,
+    CBPIR_OP_ATOMIC_STORE, CBPIR_OP_BITCAST, CBPIR_OP_BRANCH, CBPIR_OP_BRANCH_HINT, CBPIR_OP_CALL,
+    CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CAST, CBPIR_OP_CLOSURE, CBPIR_OP_COPY, CBPIR_OP_DEREF,
+    CBPIR_OP_DYN_CALL, CBPIR_OP_ENUM_CTOR, CBPIR_OP_EXPR_STMT, CBPIR_OP_EXTRACT, CBPIR_OP_FMT_SPEC,
+    CBPIR_OP_FOR, CBPIR_OP_IF_EXPR, CBPIR_OP_INSERT, CBPIR_OP_INTOP, CBPIR_OP_INVOKE, CBPIR_OP_JUMP,
+    CBPIR_OP_LOAD, CBPIR_OP_LT, CBPIR_OP_MAKE_DYN, CBPIR_OP_MATCH, CBPIR_OP_MATCH_ARM,
+    CBPIR_OP_MUST_TAIL_CALL, CBPIR_OP_NEG, CBPIR_OP_REM, CBPIR_OP_RETURN, CBPIR_OP_SELECT_WAIT,
+    CBPIR_OP_SIMD, CBPIR_OP_SPAWN_CLOSURE, CBPIR_OP_STORE, CBPIR_OP_STRUCT_SPREAD, CBPIR_OP_STR_CONCAT,
+    CBPIR_OP_SUSPEND_CHUNK, CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_SWITCH, CBPIR_OP_TRY, CBPIR_OP_WIDEN,
+    CBPIR_OP_WRAP, CBPIR_XTAG_BINDING,
+    CbpirBlock, CbpirInternPool, CBPIR_MEM_POP, CBPIR_MEM_PUSH, CBPIR_OP_MEM_OP,
     CBPIR_NONE, CBPIR_OP_AGGREGATE, CBPIR_OP_CONST, CBPIR_OP_DEFER, CBPIR_OP_FIELD,
     CBPIR_OP_LET, CBPIR_OP_SET, CBPIR_OP_VAR, CBPIR_OP_WITH_EXPR,
     CBPIR_XTAG_BLOCK, CBPIR_XTAG_SYM, CBPIR_XTAG_VALUE, CbpirInst, CbpirPod,
@@ -33,9 +46,10 @@ import stage1.pir.cbpir_format.{
     cbpir_read_inst, cbpir_read_pod, cbpir_read_section_dir, cbpir_read_span, cbpir_read_sym_str,
 }
 import stage1.pir.hir_to_cbpir_agg.{PodBuilder, h2c_canonical_fn_name}
-import stage1.pir.hir_to_cbpir_expr.{h2c_expr_may_branch_exit}
 import stage1.pir.hir_to_cbpir_stmt.{h2c_has_drop_glue, h2c_is_drop_method_func, h2c_subst_type_for_owner}
 import stage1.kova_hir_model.{
+    ManagerCleanupPlan, MANAGER_ARENA,
+    HIR_EXPR_BOOL, HIR_EXPR_CHAR, HIR_EXPR_CLOSURE, HIR_EXPR_ERROR, HIR_EXPR_FIELD_PROJ, HIR_EXPR_FLOAT, HIR_EXPR_FN_REF, HIR_EXPR_GLOBAL, HIR_EXPR_INT, HIR_EXPR_STR, HIR_EXPR_VOID,
     HirBody, TypedHir, HIR_EFLAG_MOVE, HIR_EFLAG_ARRAY_REPEAT, HIR_FIELD_FLAG_GHOST,
     HIR_EXPR_ARRAY_LIT, HIR_EXPR_BINARY, HIR_EXPR_BLOCK, HIR_EXPR_CALL, HIR_EXPR_CAST,
     HIR_EXPR_CATCH, HIR_EXPR_ENUM_CTOR, HIR_EXPR_FIELD, HIR_EXPR_FIELD_COMPOSE,
@@ -585,4 +599,327 @@ pub fn cleanup_verify_coverage_text(r: CleanupVerifyReport) -> String {
         " partial_init=" + hir_fmt_i64(r.coverage.partial_init_cases) +
         " moves=" + hir_fmt_i64(r.coverage.move_cases) +
         " suspend_frames=" + hir_fmt_i64(r.coverage.suspend_frames)
+}
+
+pub fn h2c_expr_may_branch_exit(hir: TypedHir, eid: u32, depth: i64) -> bool {
+    if eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return false }
+    if depth > 24 { return true }
+    let e = hir.exprs.index_get(hir_i64(eid))
+    // Known non-exiting leaf kinds.
+    if e.kind == HIR_EXPR_INT || e.kind == HIR_EXPR_FLOAT || e.kind == HIR_EXPR_STR ||
+       e.kind == HIR_EXPR_CHAR || e.kind == HIR_EXPR_BOOL || e.kind == HIR_EXPR_VOID ||
+       e.kind == HIR_EXPR_LOCAL || e.kind == HIR_EXPR_GLOBAL || e.kind == HIR_EXPR_FN_REF ||
+       e.kind == HIR_EXPR_CLOSURE || e.kind == HIR_EXPR_FIELD_PROJ || e.kind == HIR_EXPR_GHOST ||
+       e.kind == HIR_EXPR_ERROR {
+        return false
+    }
+    if e.kind == HIR_EXPR_TRY || e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE ||
+       e.kind == HIR_EXPR_WITH || e.kind == HIR_EXPR_IF || e.kind == HIR_EXPR_MATCH ||
+       e.kind == HIR_EXPR_SELECT || e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH ||
+       e.kind == HIR_EXPR_SUSPEND {
+        return true
+    }
+    if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_STRUCT_LIT {
+        let mut i: i64 = 0
+        while i < hir_i64(e.data2) {
+            if h2c_expr_may_branch_exit(hir, hir.extra_u32.index_get(hir_i64(e.data1) + i), depth + 1) { return true }
+            i += 1
+        }
+        return false
+    }
+    if e.kind == HIR_EXPR_INDIRECT_CALL {
+        if h2c_expr_may_branch_exit(hir, e.data0, depth + 1) { return true }
+        let mut i: i64 = 0
+        while i < hir_i64(e.data2) {
+            if h2c_expr_may_branch_exit(hir, hir.extra_u32.index_get(hir_i64(e.data1) + i), depth + 1) { return true }
+            i += 1
+        }
+        return false
+    }
+    if e.kind == HIR_EXPR_TUPLE_LIT || e.kind == HIR_EXPR_ARRAY_LIT || e.kind == HIR_EXPR_TEMPLATE {
+        if e.kind == HIR_EXPR_ARRAY_LIT && (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+            return h2c_expr_may_branch_exit(hir, e.data2, depth + 1)
+        }
+        let mut i: i64 = 0
+        while i < hir_i64(e.data1) {
+            if h2c_expr_may_branch_exit(hir, hir.extra_u32.index_get(hir_i64(e.data0) + i), depth + 1) { return true }
+            i += 1
+        }
+        return false
+    }
+    if e.kind == HIR_EXPR_ENUM_CTOR {
+        if e.data2 <= 1 {
+            return h2c_expr_may_branch_exit(hir, e.data1, depth + 1)
+        }
+        let mut i: i64 = 0
+        while i < hir_i64(e.data2) {
+            if h2c_expr_may_branch_exit(hir, hir.extra_u32.index_get(hir_i64(e.data1) + i), depth + 1) { return true }
+            i += 1
+        }
+        return false
+    }
+    if e.kind == HIR_EXPR_BINARY {
+        return h2c_expr_may_branch_exit(hir, e.data1, depth + 1) || h2c_expr_may_branch_exit(hir, e.data2, depth + 1)
+    }
+    if e.kind == HIR_EXPR_UNARY {
+        return h2c_expr_may_branch_exit(hir, e.data1, depth + 1)
+    }
+    if e.kind == HIR_EXPR_CAST || e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_NEW {
+        return h2c_expr_may_branch_exit(hir, e.data0, depth + 1)
+    }
+    if e.kind == HIR_EXPR_INDEX {
+        return h2c_expr_may_branch_exit(hir, e.data0, depth + 1) || h2c_expr_may_branch_exit(hir, e.data1, depth + 1)
+    }
+    // Fail closed for any unhandled/future expression kind so destructors cannot leak.
+    return true
+}
+
+// Independent decoder for structured Manager regions, before serialization.
+// WITH_EXPR owns the implicit pop on every edge. The coroutine frame planner
+// assigns one cleanup bit per WITH_EXPR, even if it has multiple operands.
+// Accept exactly one push followed by exactly one body.
+// Build the in-memory CBPIR operand graph. Value and statement IDs share
+// the instruction table. Encode block edges as -1-id so even malformed
+// value references cannot accidentally become valid block references.
+fn manager_operands(words: DomainVec[u32], ins: CbpirInst, edges: DomainVec[i64]) -> bool {
+    let op = ins.opcode
+    let a = hir_i64(ins.op0)
+    let b = hir_i64(ins.op1)
+    let c = hir_i64(ins.op2)
+    if op == CBPIR_OP_BRANCH || op == CBPIR_OP_IF_EXPR {
+        edges.push(a)
+        if ins.op1 != CBPIR_NONE {
+            if op == CBPIR_OP_IF_EXPR && (ins.flags & CBPIR_IF_AUX_A) != 0 { edges.push(b) }
+            else { edges.push(-1 - b) }
+        }
+        if ins.op2 != CBPIR_NONE {
+            if op == CBPIR_OP_IF_EXPR && (ins.flags & CBPIR_IF_SCOPED) != 0 { edges.push(c) }
+            else { edges.push(-1 - c) }
+        }
+    } else if op == CBPIR_OP_JUMP || op == CBPIR_OP_DEFER {
+        edges.push(-1 - a)
+    } else if op == CBPIR_OP_SWITCH {
+        if a + b > words.len() { return false }
+        edges.push(c)
+        let mut i = a
+        while i < a + b { edges.push(-1 - hir_i64(words.index_get(i))); i += 2 }
+    } else if op == CBPIR_OP_MATCH {
+        if b + c > words.len() { return false }
+        edges.push(a)
+        for i in b..b + c { edges.push(hir_i64(words.index_get(i))) }
+    } else if op == CBPIR_OP_MATCH_ARM {
+        if (ins.flags & CBPIR_IF_AUX_A) != 0 { edges.push(a) }
+        else { edges.push(-1 - a) }
+    } else if op == CBPIR_OP_EXPR_STMT || (op >= CBPIR_OP_SET && op <= CBPIR_OP_FOR) ||
+              (op >= CBPIR_OP_TRY && op <= CBPIR_OP_MUST_TAIL_CALL) || op == CBPIR_OP_ENUM_CTOR ||
+              (op >= CBPIR_OP_STRUCT_SPREAD && op <= CBPIR_OP_SELECT_WAIT) || op == CBPIR_OP_SPAWN_CLOSURE ||
+              (op >= CBPIR_OP_DYN_CALL && op <= CBPIR_OP_ASSERT) || op == CBPIR_OP_FMT_SPEC ||
+              op == CBPIR_OP_MEM_OP || op == CBPIR_OP_SIMD ||
+              (op == CBPIR_OP_AGGREGATE && (ins.flags & CBPIR_IF_AUX_A) != 0) {
+        if b == 0 { return true }
+        if a + b > words.len() { return false }
+        let mut i = a
+        while i < a + b {
+            if i + 1 >= a + b { return false }
+            let tag = words.index_get(i)
+            let id = words.index_get(i + 1)
+            if tag == CBPIR_XTAG_VALUE && id != CBPIR_NONE { edges.push(hir_i64(id)) }
+            if tag == CBPIR_XTAG_BLOCK && id != CBPIR_NONE { edges.push(-1 - hir_i64(id)) }
+            i += if tag == CBPIR_XTAG_BINDING { 3 } else { 2 }
+        }
+        if i != a + b { return false }
+    } else if op == CBPIR_OP_CALL || op == CBPIR_OP_CALL_RESOLVED || op == CBPIR_OP_INVOKE ||
+              op == CBPIR_OP_AGGREGATE || op == CBPIR_OP_ATOMIC_CMPXCHG ||
+              (op >= CBPIR_OP_SUSPEND_YIELD && op <= CBPIR_OP_SUSPEND_CHUNK) {
+        if op == CBPIR_OP_INVOKE { edges.push(c) }
+        let count = if op == CBPIR_OP_ATOMIC_CMPXCHG { 4 } else { b }
+        if count > 0 && a + count > words.len() { return false }
+        for i in a..a + count {
+            let id = words.index_get(i)
+            if id != CBPIR_NONE { edges.push(hir_i64(id)) }
+        }
+    } else if op == CBPIR_OP_LET || op == CBPIR_OP_CLOSURE {
+        if ins.op1 != CBPIR_NONE { edges.push(b) }
+    } else if op == CBPIR_OP_WRAP {
+        if ins.op0 != CBPIR_NONE { edges.push(a) }
+        if ins.op2 != CBPIR_NONE { edges.push(c) }
+    } else if op == CBPIR_OP_RETURN || op == CBPIR_OP_FIELD || op == CBPIR_OP_COPY ||
+              op == CBPIR_OP_LOAD || op == CBPIR_OP_EXTRACT || op == CBPIR_OP_CAST ||
+              op == CBPIR_OP_ADDRESS_OF || op == CBPIR_OP_BITCAST || op == CBPIR_OP_WIDEN ||
+              op == CBPIR_OP_BRANCH_HINT || op == CBPIR_OP_ATOMIC_LOAD || op == CBPIR_OP_MAKE_DYN ||
+              (op == CBPIR_OP_ADDR_LOCAL && ins.op1 == 1) || (op >= CBPIR_OP_NEG && op <= CBPIR_OP_DEREF) {
+        if ins.op0 != CBPIR_NONE { edges.push(a) }
+    } else if (op >= CBPIR_OP_STORE && op <= CBPIR_OP_LT) || op == CBPIR_OP_INSERT ||
+              (op >= CBPIR_OP_REM && op <= CBPIR_OP_STR_CONCAT) || op == CBPIR_OP_INTOP ||
+              op == CBPIR_OP_ATOMIC_STORE || op == CBPIR_OP_ATOMIC_RMW {
+        edges.push(a)
+        edges.push(b)
+    }
+    return true
+}
+
+fn manager_region_graph(words: DomainVec[u32], insts: DomainVec[CbpirInst],
+                        blocks: DomainVec[CbpirBlock], region: u32) -> Result[void, String] {
+    let error = "E1829 manager_cleanup_unverified: "
+    let base = insts.len()
+    let count = base + blocks.len()
+    let edges = DomainVec[i64].with_capacity(count)
+    let offsets = DomainVec[i64].with_capacity(count + 1)
+    let incoming = DomainVec[i64].with_capacity(count)
+    let work = DomainVec[i64].new()
+    let seen = DomainVec[bool].with_capacity(count)
+    defer edges.drop()
+    defer offsets.drop()
+    defer incoming.drop()
+    defer work.drop()
+    defer seen.drop()
+    for i in 0..count { incoming.push(0); seen.push(false) }
+    for ins in insts {
+        offsets.push(edges.len())
+        if !manager_operands(words, ins, edges) { return Err(error + "invalid operands") }
+    }
+    for bid in 0..blocks.len() {
+        let blk = blocks.index_get(bid)
+        offsets.push(edges.len())
+        let start = hir_i64(blk.insts_start)
+        let end = start + hir_i64(blk.insts_len)
+        let cleanup = hir_i64(blk.cleanups_start)
+        if end > words.len() || cleanup + hir_i64(blk.cleanups_len) > words.len() {
+            return Err(error + "truncated block")
+        }
+        if region == CBPIR_NONE && (blk.flags & CBPIR_BLKF_ENTRY) != 0 {
+            work.push(base + bid)
+        }
+        for i in start..end { edges.push(hir_i64(words.index_get(i))) }
+        if blk.tail_inst != CBPIR_NONE { edges.push(hir_i64(blk.tail_inst)) }
+        for i in cleanup..cleanup + hir_i64(blk.cleanups_len) { edges.push(-1 - hir_i64(words.index_get(i))) }
+    }
+    offsets.push(edges.len())
+    // Inspect all incoming edges, including aliases from outside this body.
+    // A push is executable only as operand zero of its unique WITH_EXPR.
+    for node in 0..count {
+        for i in offsets.index_get(node)..offsets.index_get(node + 1) {
+            let raw = edges.index_get(i)
+            let to = if raw < 0 { base - 1 - raw } else { raw }
+            if raw >= base || to >= count { return Err(error + "invalid graph reference") }
+            let _ = incoming.set(to, incoming.index_get(to) + 1)
+            if to >= base { continue }
+            let push = insts.index_get(to)
+            if push.opcode != CBPIR_OP_MEM_OP || push.op2 != CBPIR_MEM_PUSH { continue }
+            if node >= base || incoming.index_get(to) != 1 { return Err(error + "independently executable push") }
+            let owner = insts.index_get(node)
+            let at = hir_i64(owner.op0)
+            if owner.opcode != CBPIR_OP_WITH_EXPR || owner.op1 != 4 || hir_i64(owner.result_id) != node ||
+               words.index_get(at) != CBPIR_XTAG_VALUE || hir_i64(words.index_get(at + 1)) != to ||
+               words.index_get(at + 2) != CBPIR_XTAG_BLOCK || hir_i64(words.index_get(at + 3)) >= blocks.len() ||
+               push.scope_id != owner.scope_id || hir_i64(push.result_id) != to {
+                return Err(error + "push outside its owning binding")
+            }
+        }
+    }
+    if region != CBPIR_NONE { work.push(hir_i64(region)) }
+    while let Some(node) = work.pop() {
+        if seen.index_get(node) { continue }
+        let _ = seen.set(node, true)
+        if node < base {
+            let ins = insts.index_get(node)
+            if ins.opcode == CBPIR_OP_MEM_OP && ins.op2 == CBPIR_MEM_POP {
+                return Err(error + "explicit pop inside structured binding")
+            }
+            if ins.opcode == CBPIR_OP_WITH_EXPR && ins.op1 == 4 {
+                let first = offsets.index_get(node)
+                if incoming.index_get(node) > 1 || offsets.index_get(node + 1) != first + 2 ||
+                   edges.index_get(first) < 0 {
+                    return Err(error + "invalid or reused Manager region")
+                }
+                let binding = insts.index_get(edges.index_get(first))
+                if binding.opcode != CBPIR_OP_MEM_OP || binding.op2 != CBPIR_MEM_PUSH {
+                    return Err(error + "missing nested push")
+                }
+            }
+        }
+        for i in offsets.index_get(node)..offsets.index_get(node + 1) {
+            let raw = edges.index_get(i)
+            let to = if raw < 0 { base - 1 - raw } else { raw }
+            if to == hir_i64(region) { return Err(error + "recursive Manager region") }
+            work.push(to)
+        }
+    }
+    for i in 0..base {
+        let ins = insts.index_get(i)
+        if ins.opcode == CBPIR_OP_MEM_OP && ins.op2 == CBPIR_MEM_PUSH &&
+           (!seen.index_get(i) || incoming.index_get(i) != 1) {
+            return Err(error + "detached push")
+        }
+    }
+    return Ok(void)
+}
+
+// Outer pushes and sibling statements can still be pending while lowering a
+// nested binding. Check ownership once, after the function entry is patched.
+pub fn verify_manager_graph(pool: CbpirInternPool, pb: PodBuilder) -> Result[void, String] {
+    for ins in pb.insts {
+        if ins.opcode == CBPIR_OP_MEM_OP && ins.op2 == CBPIR_MEM_PUSH {
+            return manager_region_graph(pool.extra_u32, pb.insts, pb.blocks, CBPIR_NONE)
+        }
+    }
+    return Ok(void)
+}
+
+pub fn verify_manager_cleanup(plan: ManagerCleanupPlan, pool: CbpirInternPool,
+                              insts: DomainVec[CbpirInst], blocks: DomainVec[CbpirBlock],
+                              manager: u32, body: u32, region: u32) -> Result[void, String] {
+    verify_manager_binding(plan, pool, insts, blocks, manager, body, region)?
+    return manager_region_graph(pool.extra_u32, insts, blocks, region)
+}
+
+pub fn verify_manager_binding(plan: ManagerCleanupPlan, pool: CbpirInternPool,
+                              insts: DomainVec[CbpirInst], blocks: DomainVec[CbpirBlock],
+                              manager: u32, body: u32, region: u32) -> Result[void, String] {
+    if plan.binding_class != MANAGER_ARENA || plan.exit_mask != 127 || plan.entry_expr == CBPIR_NONE ||
+       plan.body_block == CBPIR_NONE || plan.boundary_id == CBPIR_NONE {
+        return Err("E1821 manager_missing_exit: incomplete HIR cleanup plan")
+    }
+    if hir_i64(region) >= insts.len() || hir_i64(body) >= blocks.len() {
+        return Err("E1829 manager_cleanup_unverified: missing region or body")
+    }
+    let scope = insts.index_get(hir_i64(region))
+    let words = pool.extra_u32
+    let start = hir_i64(scope.op0)
+    if scope.opcode != CBPIR_OP_WITH_EXPR || scope.result_id != region || scope.op1 != 4 ||
+       start + 4 > words.len() || words.index_get(start) != CBPIR_XTAG_VALUE ||
+       words.index_get(start + 2) != CBPIR_XTAG_BLOCK || words.index_get(start + 3) != body {
+        return Err("E1829 manager_cleanup_unverified: expected one registered push before the body")
+    }
+    let entry = words.index_get(start + 1)
+    if hir_i64(entry) >= insts.len() { return Err("E1829 manager_cleanup_unverified: missing entry") }
+    let push = insts.index_get(hir_i64(entry))
+    let args = hir_i64(push.op0)
+    if push.opcode != CBPIR_OP_MEM_OP || push.op2 != CBPIR_MEM_PUSH || push.result_id != entry ||
+       push.scope_id != scope.scope_id || push.op1 != 2 || args + 2 > words.len() ||
+       words.index_get(args) != CBPIR_XTAG_VALUE {
+        return Err("E1829 manager_cleanup_unverified: missing ambient cleanup registration")
+    }
+    let handle = words.index_get(args + 1)
+    if hir_i64(handle) >= insts.len() || hir_i64(manager) >= insts.len() || handle == manager {
+        return Err("E1829 manager_cleanup_unverified: invalid handle extraction")
+    }
+    let load = insts.index_get(hir_i64(handle))
+    if load.opcode != CBPIR_OP_FIELD || load.result_id != handle || load.op0 != manager || load.op1 != 0 ||
+       hir_i64(load.op2) >= pool.syms.len() || pool.sym_str(load.op2) != "handle" ||
+       insts.index_get(hir_i64(manager)).result_id != manager {
+        return Err("E1829 manager_cleanup_unverified: wrong owner or handle")
+    }
+    return Ok(void)
+}
+
+// The certificate issuer and replay validator both use check_emission.
+pub fn verify_manager_split_cleanup(e: EmittedPods) -> Result[void, String] {
+    if e.resume == e.destroy || !e.originals.contains(e.plan.fn_id) {
+        return Err("E1829 manager_cleanup_unverified: missing split origin or roles")
+    }
+    check_emission(e) catch |detail| {
+        return Err("E1829 manager_cleanup_unverified: " + detail)
+    }
+    return Ok(void)
 }

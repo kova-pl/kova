@@ -1,0 +1,207 @@
+package manager_certificate_tests
+
+import stage1.verify.proof_encap
+import stage1.storage.vec.{DomainVec}
+import stage1.verify.proof_api.{FactKind, FunctionKey, ProofInputV1, SiteKey, VcDescriptorV1, VerifiedFactTable, VerifiedFactV1}
+import stage1.verify.manager_certificate_io
+import stage1.verify.manager_refinement.{refinement_permission, Permission}
+import stage1.verify.manager_tcb.{PremiseReceipt, review_key, reviewed}
+import stage1.verify.manager_transfer.{Authority, Route, Step, Handoff, check_handoff}
+import std.collections.{Vec}
+
+fn identity() -> ContextDigest {
+    return ContextDigest { toolchain_version: "test", proof_format: PROOF_ENCAP_DOMAIN,
+        semantics_version: "manager-boundary/v1", target_triple: "aarch64-apple-darwin", solver_id: "solver" }
+}
+
+fn provider(code: String) -> ProviderCertificate {
+    let deps = Vec[LogicalDependency].new()
+    let full = VerificationBounds.unrestricted()
+    let digest = compute_provider_evidence_digest("contract", code, deps, identity(), full, SolverStatus.Proved)
+    return ProviderCertificate { package_id: "test", module_id: "release", contract_digest: "contract",
+        implementation_digest: code, dependencies: move deps, verification_context: identity(), bounds: full,
+        refinement_evidence_digest: digest, solver_status: SolverStatus.Proved, discharged: true }
+}
+
+@test("self-consistent certificate bytes cannot attest themselves")
+fn forged() -> Result[void, String] {
+    let full = VerificationBounds.unrestricted()
+    let dep = LogicalDependency { package_id: "test", module_id: "release",
+        contract_digest: "contract", required_bounds: full }
+    let mut deps = Vec[LogicalDependency].new()
+    deps.push(LogicalDependency { package_id: "test", module_id: "release",
+        contract_digest: "contract", required_bounds: full })
+    let digest = compute_client_evidence_digest("caller", deps, identity(), full, SolverStatus.Proved)
+    let client = ProofCertificate { theorem_digest: "caller", assumptions: move deps, bounds: full,
+        verification_context: identity(), solver_status: SolverStatus.Proved, evidence_digest: digest }
+    let raw = proof_cert_to_json(client)
+    let mut graph = ResolvedPackageGraph.new(identity(), full)
+    assert(match cache_action(check_cached_client(raw, "caller", graph)) { CacheAction.Quarantine => true, _ => false })
+    graph.attest_client(client)?
+    let pending = check_cached_client(raw, "caller", graph)
+    assert(match cache_action(pending) { CacheAction.Retain => true, _ => false })
+    assert(!is_accepted(pending))
+    graph.resolve_package_impl("test", "release", "code1")
+    let p = provider("code1")
+    let wire = provider_cert_to_json(p)
+    graph.insert_provider(move p)?
+    assert(!matches_live_provider(wire, dep, graph))
+    assert(!is_accepted(check_cached_client(raw, "caller", graph)))
+    graph.attest_provider(provider("code1"))?
+    assert(matches_live_provider(wire, dep, graph))
+    assert(is_accepted(check_cached_client(raw, "caller", graph)))
+    assert(!is_accepted(check_cached_client(raw, "different", graph)))
+    assert(!is_accepted(check_cached_client("{}", "caller", graph)))
+    assert(!is_accepted(check_cached_client(" " + raw, "caller", graph)))
+    assert(!is_accepted(check_cached_client(raw + "{}", "caller", graph)))
+    assert(!matches_live_provider(provider_cert_to_json(provider("other")), dep, graph))
+    assert(!matches_live_provider(wire + "{}", dep, graph))
+    graph.resolve_package_impl("test", "release", "code2")
+    assert(!matches_live_provider(wire, dep, graph))
+    assert(!is_accepted(check_cached_client(raw, "caller", graph)))
+    graph.replace_provider(provider("code2"))?
+    assert(!is_accepted(check_cached_client(raw, "caller", graph)))
+    graph.attest_provider(provider("code2"))?
+    assert(is_accepted(check_cached_client(raw, "caller", graph)))
+    assert(!matches_live_provider(wire, dep, graph))
+    graph.context.target_triple = "different"
+    let stale = check_cached_client(raw, "caller", graph)
+    assert(!is_accepted(stale))
+    assert(match cache_action(stale) { CacheAction.Regenerate => true, _ => false })
+    assert(match cache_action(CertDecision.Invalidated(InvalidationReason.DependencyCycle)) {
+        CacheAction.Reject => true, _ => false })
+    return Ok(void)
+}
+
+@test("a graph change revokes only the affected publication before reproof")
+fn revoke_publication() {
+    let key = FunctionKey.new(ProofInputV1 { package_identity: "test", function_id: "caller",
+        function_name: "caller", concrete_type_args: Vec[String].new(), body_digest: "body",
+        contract_digest: "contract", measure_digest: "measure", dependency_digest: "old",
+        frame_digest: "frame", target_id: "target", target_config: "policy" })
+    let site = SiteKey { function_key: key, operation_id: "op", operation_kind: "div",
+        fact_kind: Some(FactKind.NonZeroDiv), operand_identity: "n", type_identity: "i64",
+        bit_width: 64, signedness: true, control_flow_context: "entry" }
+    let vc = VcDescriptorV1.new("vc", site, "safety", "nonzero", Vec[String].new(),
+        Vec[String].new(), "v1", "solver", 1000)
+    let mut facts = VerifiedFactTable.new()
+    let sites = DomainVec[ManagerPublication].new()
+    let fact = VerifiedFactV1.from_vc(vc, true) ?? { assert(false); return }
+    assert(facts.insert(move fact))
+    sites.push(ManagerPublication { identity: "caller", graph_digest: "old", site: site })
+    assert(!revoke_changed(mut facts, sites, "other", "new"))
+    assert(!revoke_changed(mut facts, sites, "caller", "old"))
+    assert(revoke_changed(mut facts, sites, "caller", "new"))
+    assert(sites.is_empty())
+    let found = facts.lookup(site) ?? { assert(false); return }
+    assert(found[0].revoked)
+}
+
+@test("only complete unbounded Mode A can optimize")
+fn policies() {
+    let full = VerificationBounds.unrestricted()
+    let b = VerificationBounds.bounded(4, 5, 2, 10)
+    let small = VerificationBounds.bounded(1, 2, 1, 3)
+    let mut audits = Vec[PremiseReceipt].new()
+    assert(match refinement_permission("exact", full, full, b, audits.as_slice()) { Permission.Optimize => true, _ => false })
+    assert(match refinement_permission("inductive", full, b, full, audits.as_slice()) { Permission.Optimize => true, _ => false })
+    assert(match refinement_permission("bounded", b, small, b, audits.as_slice()) { Permission.ContractOnly => true, _ => false })
+    assert(match refinement_permission("bounded", full, small, b, audits.as_slice()) { Permission.Denied => true, _ => false })
+    assert(match refinement_permission("unknown", full, small, b, audits.as_slice()) { Permission.Denied => true, _ => false })
+    let mut bad = Vec[VerificationBounds].new()
+    bad.push(full)
+    bad.push(VerificationBounds.bounded(5, 5, 2, 10))
+    bad.push(VerificationBounds.bounded(4, 6, 2, 10))
+    bad.push(VerificationBounds.bounded(4, 5, 3, 10))
+    bad.push(VerificationBounds.bounded(4, 5, 2, 11))
+    bad.push(VerificationBounds.bounded(-1, 0, 0, 0))
+    for req in bad.as_slice() {
+        assert(match refinement_permission("bounded", b, req, small, audits.as_slice()) { Permission.Denied => true, _ => false })
+    }
+    let mut r = PremiseReceipt { provider: "pool", operation: "new", premise_digest: "premise",
+        implementation_digest: "first", primitive: "alloc", reason: "valid", target: "host",
+        review_record: "agent-generated", policy_digest: "policy", source_site: "site", dependent_vcs: "vc" }
+    let key = review_key(r)
+    assert(!reviewed(r))
+    r.implementation_digest = "second"
+    assert(review_key(r) != key)
+    audits.push(r)
+    assert(match refinement_permission("exact", full, full, full, audits.as_slice()) { Permission.Denied => true, _ => false })
+}
+
+fn handoff(route: Route) -> Handoff {
+    return Handoff { route: route, source: 1, destination: 2, move_and_drop_known: true,
+        owned_transferable: true, valid_generation: true, payload: 7, receiver_payload: 7,
+        backing: 4, receiver_backing: 4, source_start: 0, receiver_start: 8, size: 8 }
+}
+
+fn moved() -> Vec[Step] {
+    let mut steps = Vec[Step].new()
+    steps.push(Step.Reserve)
+    steps.push(Step.ArmCleanup)
+    steps.push(Step.Move)
+    return move steps
+}
+
+@test("reservation, rollback and pool publication conserve one owner")
+fn pool() {
+    let mut h = handoff(Route.OwnedToPool)
+    let mut fail = Vec[Step].new()
+    fail.push(Step.ReservationFailed)
+    assert(match (check_handoff(h, fail.as_slice()) ?? Authority.Released) { Authority.Source => true, _ => false })
+    let mut abort = moved()
+    abort.push(Step.Rollback)
+    assert(match (check_handoff(h, abort.as_slice()) ?? Authority.Released) { Authority.Source => true, _ => false })
+    let mut consume = moved()
+    consume.push(Step.ConsumeOnFailure)
+    assert(!check_handoff(h, consume.as_slice()).is_some())
+    h.consuming_failure = true
+    assert(match (check_handoff(h, consume.as_slice()) ?? Authority.Source) { Authority.Released => true, _ => false })
+    let mut early = moved()
+    early.push(Step.Commit)
+    assert(!check_handoff(h, early.as_slice()).is_some())
+    let mut steps = moved()
+    steps.push(Step.Initialize)
+    steps.push(Step.Commit)
+    assert(match (check_handoff(h, steps.as_slice()) ?? Authority.Source) { Authority.Destination => true, _ => false })
+    h.receiver_start = 7
+    assert(!check_handoff(h, steps.as_slice()).is_some())
+    h.receiver_start = 8
+    h.receiver_payload = 99
+    assert(!check_handoff(h, steps.as_slice()).is_some())
+    h = handoff(Route.PoolToOwned)
+    assert(!check_handoff(h, steps.as_slice()).is_some())
+    let mut removal = moved()
+    removal.push(Step.Recycle)
+    removal.push(Step.Commit)
+    assert(match (check_handoff(h, removal.as_slice()) ?? Authority.Source) { Authority.Destination => true, _ => false })
+    removal.push(Step.Release)
+    removal.push(Step.Release)
+    assert(!check_handoff(h, removal.as_slice()).is_some())
+}
+
+@test("rebind preserves backing, SpawnPermit cancellation settles only after worker drop")
+fn worker() {
+    let mut h = handoff(Route.Rebind)
+    let mut steps = moved()
+    steps.push(Step.Commit)
+    assert(match (check_handoff(h, steps.as_slice()) ?? Authority.Source) { Authority.Destination => true, _ => false })
+    h.receiver_backing = 5
+    assert(!check_handoff(h, steps.as_slice()).is_some())
+    h = handoff(Route.SpawnPermit)
+    let mut task = moved()
+    task.push(Step.Initialize)
+    task.push(Step.Commit)
+    task.push(Step.CancelWorker)
+    assert(!check_handoff(h, task.as_slice()).is_some())
+    task.push(Step.ReleaseAccounting)
+    assert(match (check_handoff(h, task.as_slice()) ?? Authority.Source) { Authority.Released => true, _ => false })
+    h.owned_transferable = false
+    assert(!check_handoff(h, task.as_slice()).is_some())
+    h.owned_transferable = true
+    h.leases = 1
+    assert(!check_handoff(h, task.as_slice()).is_some())
+    h.leases = 0
+    h.release_owners = 2
+    assert(!check_handoff(h, task.as_slice()).is_some())
+}

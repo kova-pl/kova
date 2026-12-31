@@ -1,0 +1,58 @@
+package manager_arena_test
+
+import std.err.{isolate}
+import std.mem.{ArenaMgr, ByteSize, ScopeArena}
+
+extern "C" fn keel_mem_current() -> usize
+
+@test("arena reset invalidates views, retains backing and restores ambient memory")
+fn arena_history() {
+    let parent = unsafe { keel_mem_current() }
+    let mut arena = ScopeArena.new("history", ByteSize.b(131072)) catch { assert(false); return }
+    let old_ref = arena.alloc_pod[i64](41) catch { assert(false); return }
+    let view = arena.view() catch { assert(false); return }
+    assert_eq(arena.get(old_ref) catch { 0 }, 41)
+    let inner = arena.step[usize](|| -> usize { return unsafe { keel_mem_current() } })
+    assert(inner != parent)
+    assert_eq(unsafe { keel_mem_current() }, parent)
+    assert_eq(arena.bytes_used(), 0)
+    assert_eq(arena.reset_count(), 1)
+    assert(arena.retained_bytes() <= arena.budget_bytes())
+    let fresh = arena.alloc_pod[i64](42) catch { assert(false); return }
+    assert_eq(arena.get(old_ref) catch { -1 }, -1)
+    assert_eq(view.get(old_ref) catch { -1 }, -1)
+    assert_eq(arena.get(fresh) catch { 0 }, 42)
+    arena.reset()
+    assert_eq(arena.reset_count(), 2)
+    assert_eq(arena.bytes_used(), 0)
+    assert_eq(ArenaMgr.scoped[i64](ByteSize.b(4096), || -> i64 { return 7 }), 7)
+    assert_eq(unsafe { keel_mem_current() }, parent)
+}
+
+@test("slice bounds and generation are independent")
+fn checked_slice() {
+    let mut arena = ScopeArena.new("slice", ByteSize.b(4096)) catch { assert(false); return }
+    let text = arena.alloc_str("abc") catch { assert(false); return }
+    assert(arena.get_at(text, -1).is_err())
+    assert_eq(arena.get_at(text, 2) catch { 0 }, 99)
+    assert(arena.get_at(text, 3).is_err())
+    arena.reset()
+    assert(arena.get_at(text, 0).is_err())
+}
+
+@test("nested arena traps restore the previous ambient owner")
+fn scoped_unwind() {
+    let parent = ArenaMgr.new(ByteSize.b(4096))
+    defer parent.destroy()
+    with (mem: parent) {
+        let before = unsafe { keel_mem_current() }
+        let result = isolate(|| -> void {
+            let _ = ArenaMgr.scoped[i64](ByteSize.b(4096), || -> i64 {
+                assert(false)
+                return 0
+            })
+        })
+        assert(result.is_err())
+        assert_eq(unsafe { keel_mem_current() }, before)
+    }
+}

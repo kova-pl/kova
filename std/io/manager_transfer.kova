@@ -1,0 +1,177 @@
+//! A submitted buffer lives in a stable completion node. The adapter can
+//! move its unique transfer to any worker before kernel submission. Should
+//! it abandon that owner, any worker can deliver the final receipt.
+package std.io
+
+import rt.atomic.{atomic_exchange_u64, atomic_store_u64}
+import std.mem.{ArenaMgr, __arena_handle, __alloc_state, __free_state}
+
+@unique
+struct DmaOwner {
+    next: i64,
+    operation: u64,
+    arena: usize,
+    claiming: bool,
+    buffer: ArenaDmaBuffer,
+}
+
+// The chunk gate protects links and claims. The immutable arena key
+// keeps a claim countable without accessing its buffer during unpin.
+@no_suspend
+extern "C" fn kova_mem_dma_orphans() -> *mut i64
+@no_suspend
+extern "C" fn keel_mem_lock_chunks()
+@no_suspend
+extern "C" fn keel_mem_unlock_chunks()
+
+@inline(always) @pure @no_suspend
+@manager_exit_lemma(kind: "complete", owner: "operation")
+@ensures(result == (operation != 0 && operation == receipt))
+fn dma_matches(operation: u64, receipt: u64) -> bool {
+    if operation == 0 { return false }
+    return receipt == operation
+}
+
+// Publication transfers responsibility from the dropping worker to the
+// pinned arena. The adapter must stop producers before retiring that arena.
+@no_suspend
+fn dma_abandon(node: i64) {
+    unsafe { keel_mem_lock_chunks() }
+    defer { unsafe { keel_mem_unlock_chunks() } }
+    let head = unsafe { kova_mem_dma_orphans() }
+    unsafe {
+        let entry = ptr.from_addr[*mut DmaOwner](builtin.lossy_to[usize](node))
+        (*entry).next = *head
+        *head = node
+    }
+}
+
+@no_suspend
+fn dma_take_orphan(receipt: DmaCompletion, arena: usize) -> i64 {
+    unsafe { keel_mem_lock_chunks() }
+    defer { unsafe { keel_mem_unlock_chunks() } }
+    let head = unsafe { kova_mem_dma_orphans() }
+    let mut node = unsafe { *head }
+    while node != 0 {
+        unsafe {
+            let entry = ptr.from_addr[*mut DmaOwner](builtin.lossy_to[usize](node))
+            if !(*entry).claiming && dma_matches((*entry).operation, receipt.operation) &&
+                (arena == 0 || (*entry).arena == arena) {
+                (*entry).claiming = true
+                return node
+            }
+            node = (*entry).next
+        }
+    }
+    return 0
+}
+
+// Snapshot under the gate because another unlink can change this node's
+// next link. Only the claimant consumes the buffer.
+@no_suspend
+fn dma_claimed_owner(node: i64) -> DmaOwner {
+    unsafe { keel_mem_lock_chunks() }
+    defer { unsafe { keel_mem_unlock_chunks() } }
+    return unsafe { ptr_load[DmaOwner](node, 0) }
+}
+
+@no_suspend
+fn dma_unlink_claimed(node: i64) {
+    unsafe { keel_mem_lock_chunks() }
+    defer { unsafe { keel_mem_unlock_chunks() } }
+    let head = unsafe { kova_mem_dma_orphans() }
+    let mut previous: i64 = 0
+    let mut cursor = unsafe { *head }
+    while cursor != 0 {
+        unsafe {
+            let entry = ptr.from_addr[*mut DmaOwner](builtin.lossy_to[usize](cursor))
+            if cursor == node {
+                if previous == 0 { *head = (*entry).next }
+                else {
+                    let prev = ptr.from_addr[*mut DmaOwner](builtin.lossy_to[usize](previous))
+                    (*prev).next = (*entry).next
+                }
+                return
+            }
+            previous = cursor
+            cursor = (*entry).next
+        }
+    }
+}
+
+// Exactly two owners, each exchanges once. The first publishes departure.
+// The second sees it with acquire semantics and frees the cell. A waiter
+// has no access to the buffer or to the completion node.
+@unique
+pub struct DmaWaiter {
+    signal: i64,
+}
+
+impl Drop for DmaWaiter {
+    fn drop(move self) {
+        let _ = dma_depart(self.signal)
+    }
+}
+
+fn dma_depart(signal: i64) -> bool {
+    if signal == 0 { return false }
+    if atomic_exchange_u64(builtin.lossy_to[usize](signal), 1) == 0 { return false }
+    __free_state(signal)
+    return true
+}
+
+@inline(always) @pure @no_suspend
+@manager_exit_lemma(kind: "complete", owner: "cancelled")
+@ensures(result == (!cancelled && !waiter_gone))
+fn dma_return_pin(cancelled: bool, waiter_gone: bool) -> bool {
+    return !cancelled && !waiter_gone
+}
+
+impl DmaTransfer {
+    /// Snapshot under the same gate as publication and terminal removal.
+    pub fn orphan_count(arena: ArenaMgr) -> usize {
+        let key = builtin.lossy_to[usize](__arena_handle(arena))
+        unsafe { keel_mem_lock_chunks() }
+        defer { unsafe { keel_mem_unlock_chunks() } }
+        let mut cursor = unsafe { *kova_mem_dma_orphans() }
+        let mut count: usize = 0
+        while cursor != 0 {
+            unsafe {
+                let entry = ptr.from_addr[*mut DmaOwner](builtin.lossy_to[usize](cursor))
+                if (*entry).arena == key { count += 1 }
+                cursor = (*entry).next
+            }
+        }
+        return count
+    }
+
+    /// Join producers and relinquish attached transfers before retirement.
+    /// Retry after pending completions or supply missing receipts.
+    /// Only success destroys the arena. Workers may race for a receipt.
+    pub fn retire_arena(arena: ArenaMgr, receipts: []DmaCompletion) -> bool {
+        let key = builtin.lossy_to[usize](__arena_handle(arena))
+        if key == 0 { return false }
+        for i in 0..receipts.len() {
+            let node = dma_take_orphan(receipts[i], key)
+            if node != 0 { dma_finish_orphan(node) }
+        }
+        if DmaTransfer.orphan_count(arena) != 0 { return false }
+        arena.destroy()
+        return true
+    }
+
+    /// Register before kernel submission. Move the transfer to the adapter
+    /// and keep only this cancellation handle on the waiting task.
+    pub fn register_waiter(mut self) -> Option[DmaWaiter] {
+        if self.signal != 0 { return None }
+        match self.phase {
+            .Submitted => {},
+            _ => return None,
+        }
+        let signal = __alloc_state(8)
+        if signal == 0 { return None }
+        atomic_store_u64(builtin.lossy_to[usize](signal), 0, .Relaxed)
+        self.signal = signal
+        return Some(DmaWaiter { signal: signal })
+    }
+}

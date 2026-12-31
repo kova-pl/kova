@@ -1,0 +1,590 @@
+//! An invocation-local RFC 0064 graph. Only the live solver path may populate
+//! its registry. One target owns the graph, including callback specializations.
+package stage1.verify.manager_provider
+
+import stage1.kinds.{TOK_ANDAND, TOK_LE, TOK_GE, TOK_EQEQ}
+import stage1.kova_hir_model
+import stage1.kova_hir_pool.{HIR_NONE, hir_i64}
+import stage1.storage.map.{DomainMap, DomainSet}
+import stage1.storage.vec.{DomainVec}
+import stage1.verify.hir_to_smt.{FnVerifyBundle}
+import stage1.verify.manager_refinement.{Permission, ProviderChecklist, refinement_permission, Refinement, inspect_refinement, suspension_proved}
+import stage1.verify.manager_tcb.{PremiseReceipt, approved_review, receipt_digest, reviewed, review_key}
+import stage1.verify.manager_transfer.{check_transfer_body}
+import stage1.verify.proof_encap
+import stage1.verify.proof_session.{FunctionProof, ProofSession, manager_record, proof_frame}
+import stage1.verify.termination.{hir_fn_is_recursive}
+import stage1.verify.semantic_closure.{SemanticGraph}
+import stage1.verify.semantic_hir.{proof_symbol, proof_expression}
+import std.collections.{Vec}
+import std.crypto.{sha256_hex}
+import std.process.{env_get}
+import std.text.{parse_i64, byte_slice, find_byte_offset, contains, ends_with}
+
+pub const MANAGER_SEMANTICS: String = "manager-boundary/v2"
+
+pub fn implementation_digest(typed: String, arguments: String, primitives: String,
+                             cleanup: String, refinement: String, receipts: String,
+                             policy: String, target: String) -> String {
+    return sha256_hex("manager-implementation/v1" + encode_field(typed) +
+        encode_field(arguments) + encode_field(primitives) + encode_field(cleanup) +
+        encode_field(refinement) + encode_field(receipts) + encode_field(policy) + encode_field(target))
+}
+
+fn root_key(hir: TypedHir, root: ManagerRoot) -> String {
+    if root.param == HIR_NONE { return "scope" }
+    let pos = find_byte_offset(root.path, ".", 0) ?? root.path.len()
+    return f"{root.param}/" + encode_field(byte_slice(root.path, pos, root.path.len())) +
+        encode_field(hir.pool.canonical_type_key(root.type_id))
+}
+
+// Encode the typed tree, never the display string or an allocation-order ID.
+// Unsupported forms fail closed rather than sharing a catch-all digest.
+fn formula(hir: TypedHir, f: HirFunc, result_id: u32, id: u32, depth: i64,
+           mut ghosts: Vec[GhostDefinition], components: DomainMap[String, String]) -> Option[String] {
+    if depth > 96 || hir_i64(id) >= hir.exprs.len() { return None }
+    let e = hir.exprs.index_get(hir_i64(id))
+    let mut key = f"{e.kind}/" + encode_field(hir.pool.canonical_type_key(e.type_id))
+    let args = DomainVec[u32].new()
+    if e.kind == HIR_EXPR_LOCAL {
+        if e.data0 == result_id { return Some(key + "result") }
+        for i in 0..hir_i64(f.param_len) {
+            if hir.params.index_get(hir_i64(f.param_start) + i).local_id == e.data0 {
+                return Some(key + f"arg{i}")
+            }
+        }
+        return None
+    } else if e.kind == HIR_EXPR_INT || e.kind == HIR_EXPR_CHAR || e.kind == HIR_EXPR_STR {
+        key = key + encode_field(hir.pool.sym_text(e.data0))
+    } else if e.kind == HIR_EXPR_BOOL {
+        key = key + f"{e.data0}"
+    } else if e.kind == HIR_EXPR_GHOST && e.data0 == HIR_NONE && e.data3 == HIR_NONE {
+        key = key + f"exit/{e.data1}"
+    } else if e.kind == HIR_EXPR_UNARY || e.kind == HIR_EXPR_BINARY {
+        key = key + f"op/{e.data0}/"
+        args.push(e.data1)
+        if e.kind == HIR_EXPR_BINARY { args.push(e.data2) }
+    } else if e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_CAST || e.kind == HIR_EXPR_INDEX {
+        if e.kind == HIR_EXPR_FIELD { key = key + encode_field(hir.pool.sym_text(e.data1)) }
+        args.push(e.data0)
+        if e.kind == HIR_EXPR_INDEX { args.push(e.data1) }
+    } else if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL {
+        if (e.flags & HIR_EFLAG_BUILTIN) != 0 {
+            key = key + encode_field(hir.pool.sym_text(e.data3))
+        } else if hir_i64(e.data0) < hir.funcs.len() {
+            let callee = hir.funcs.index_get(hir_i64(e.data0))
+            let symbol = proof_symbol(hir, callee)
+            key = key + encode_field(symbol)
+            if (callee.effect_flags & HIR_EFF_GHOST) != 0 {
+                let body = if callee.is_pub { components.get(symbol) ?? { return None } } else { "" }
+                ghosts.push(GhostDefinition { name: hir.pool.sym_text(callee.name_sym),
+                    signature: symbol, is_transparent: callee.is_pub, body: body })
+            }
+        } else { return None }
+        for i in 0..hir_i64(e.data2) { args.push(hir.extra_u32.index_get(hir_i64(e.data1) + i)) }
+    } else if e.kind == HIR_EXPR_ENUM_CTOR {
+        key = key + encode_field(hir.pool.sym_text(e.data0))
+        if e.data2 == 1 { args.push(e.data1) }
+        if e.data2 > 1 {
+            for i in 0..hir_i64(e.data2) { args.push(hir.extra_u32.index_get(hir_i64(e.data1) + i)) }
+        }
+    } else if e.kind == HIR_EXPR_IF || e.kind == HIR_EXPR_BLOCK {
+        let block = hir.blocks.index_get(hir_i64(if e.kind == HIR_EXPR_IF { e.data1 } else { e.data0 }))
+        if block.stmt_len != 0 { return None }
+        if e.kind == HIR_EXPR_IF { args.push(e.data0) }
+        args.push(block.tail_expr)
+        if e.kind == HIR_EXPR_IF { args.push(e.data2) }
+    } else { return None }
+    for child in args {
+        let part = formula(hir, f, result_id, child, depth + 1, mut ghosts, components) ?? { return None }
+        key = key + encode_field(part)
+    }
+    return Some(key)
+}
+
+fn descriptor(hir: TypedHir, f: HirFunc, m: ManagerContract, contracts: DomainVec[HirContract],
+              components: DomainMap[String, String], move deps: Vec[LogicalDependency]) -> Option[String] {
+    let mut d = AbstractContractDescriptor {
+        package_id: package_for(hir, f), module_id: proof_symbol(hir, f),
+        preconditions: Vec[String].new(), postconditions: Vec[String].new(),
+        abstract_invariants: Vec[String].new(), transition_guarantees: Vec[String].new(),
+        framing_effects: Vec[String].new(), abstract_types: Vec[AbstractTypeIdentity].new(),
+        ghost_defs: Vec[GhostDefinition].new(), concurrency_assumptions: Vec[String].new(),
+        memory_model_assumptions: Vec[String].new(), layout_assumptions: Vec[String].new(),
+        arithmetic_semantics: "fixed-width/checked;generation/exact",
+        verification_semantics: MANAGER_SEMANTICS, imported_dependencies: move deps }
+    d.abstract_invariants.push(f"owner/{m.owner_param}")
+    d.transition_guarantees.push(f"{m.kind}/{m.callback_param}/{m.exit_mask}")
+    d.layout_assumptions.push(f"ptr/{hir.module.target_ptr_size}")
+    d.concurrency_assumptions.push(f"effects/{f.effect_flags}/{f.effects_of_param_mask}")
+    d.memory_model_assumptions.push("exclusive-write/shared-read")
+    for i in 0..hir_i64(f.param_len) {
+        let p = hir.params.index_get(hir_i64(f.param_start) + i)
+        let unique = hir_i64(p.local_id) < hir.locals.len() && hir.locals.index_get(hir_i64(p.local_id)).is_unique
+        d.abstract_types.push(AbstractTypeIdentity { name: f"{i}/" + hir.pool.canonical_type_key(p.type_id),
+            noncopyable: unique, linear_token: p.is_move, ownership_flags: f"{p.is_mut}/{p.is_self}/{p.is_callback}" })
+    }
+    for i in 0..hir_i64(m.footprint_len) {
+        d.framing_effects.push(root_key(hir, hir.manager_roots.index_get(hir_i64(m.footprint_start) + i)))
+    }
+    for i in 0..hir_i64(m.transfer_len) {
+        let edge = hir.manager_transfers.index_get(hir_i64(m.transfer_start) + i)
+        d.transition_guarantees.push(f"transfer/{i}/" + encode_field(root_key(hir, edge.source)) +
+            encode_field(root_key(hir, edge.destination)))
+    }
+    for c in contracts {
+        if c.kind == HIR_CONTRACT_INVARIANT && c.owner_id == m.owner_def && c.public_source {
+            if hir_i64(m.owner_def) >= hir.types.len() { return None }
+            let tid = hir.types.index_get(hir_i64(m.owner_def)).type_id
+            d.abstract_invariants.push(components.get("type:" + hir.pool.canonical_type_key(tid)) ?? { return None })
+        }
+        if c.owner_id != f.def_id || (c.kind != HIR_CONTRACT_REQUIRES && c.kind != HIR_CONTRACT_ENSURES) { continue }
+        let term = formula(hir, f, c.result_local, c.expr_id, 0, mut d.ghost_defs, components) ?? { return None }
+        if c.kind == HIR_CONTRACT_REQUIRES { d.preconditions.push(term) }
+        else { d.postconditions.push(f"{c.uses_boundary_exit}/" + term) }
+    }
+    if d.postconditions.len() == 0 { return None }
+    return Some(compute_contract_digest(d))
+}
+
+struct Binding {
+    fid: u32,
+    claim: LogicalDependency,
+    implementation: String,
+    imports: DomainVec[LogicalDependency],
+    plan: String,
+    transfer_valid: bool,
+    refinement: Refinement,
+    evaluates_body: bool,
+}
+
+pub struct ManagerProofEnvironment {
+    graph: ResolvedPackageGraph,
+    bindings: DomainVec[Binding],
+    pub dependency: String,
+    pub error: String,
+    pub imports_provider: bool,
+    pub record: String = "",
+    pub restored: bool = false,
+    receipts: DomainVec[PremiseReceipt],
+    pub permission: Permission,
+    theorem: String,
+}
+
+fn package_for(hir: TypedHir, f: HirFunc) -> String {
+    let id = hir.mono_origin_fn.get(hir_i64(f.def_id)) ?? f.def_id
+    if hir.funcs.index_get(hir_i64(id)).is_imported {
+        return hir.generic_providers.get(hir_i64(id)) ?? ""
+    }
+    return hir.module.pkg_name
+}
+
+fn reachable(graph: SemanticGraph, symbol: String) -> DomainSet[String] {
+    let roots = DomainVec[String].new()
+    roots.push(symbol)
+    return graph.reachable_from(roots)
+}
+
+fn copy_dependencies(items: DomainVec[LogicalDependency]) -> Vec[LogicalDependency] {
+    let mut deps = Vec[LogicalDependency].with_capacity(items.len())
+    for item in items { deps.push(item) }
+    return move deps
+}
+
+fn cleanup_digest(hir: TypedHir, f: HirFunc) -> Option[String] {
+    if hir_i64(f.body_id) >= hir.bodies.len() { return None }
+    let body = hir.bodies.index_get(hir_i64(f.body_id))
+    let mut key = f"cleanup/v1/{body.has_defer}/{body.has_errdefer}/{body.drop_len}/"
+    for i in 0..hir_i64(body.drop_len) {
+        let d = hir.drops.index_get(hir_i64(body.drop_start) + i)
+        key = key + encode_field(hir.pool.canonical_type_key(d.type_id)) +
+            f"/{d.local_id}/{d.is_errdefer}/{d.is_conditional}/"
+    }
+    for i in 0..hir.exprs.len() {
+        let e = hir.exprs.index_get(i)
+        if e.span.file_id != f.span.file_id || e.span.tok_start < f.span.tok_start ||
+           e.span.tok_end > f.span.tok_end || e.kind != HIR_EXPR_WITH || e.data1 == 0 { continue }
+        let b = hir.manager_boundaries.get(i) ?? { return None }
+        let p = b.cleanup
+        if hir_i64(p.boundary_id) != i || p.body_block != e.data0 || p.entry_expr != e.data2 ||
+            p.exit_mask != 127 || p.binding_class != MANAGER_ARENA || b.owner_identity == "" { return None }
+        key = key + encode_field(b.owner_identity) + f"{p.entry_expr}/{p.body_block}/{p.exit_mask}/{p.binding_class}/"
+    }
+    return Some(sha256_hex(key))
+}
+
+// The graph cut records public edges. prepare_managers adds the resolved
+// implementations evaluated by S1, including transitive calls and callbacks.
+fn theorem_identity(graph: SemanticGraph, symbol: String, providers: DomainSet[String]) -> String {
+    let work = DomainVec[String].new()
+    let seen = DomainSet[String].create()
+    let mut parts = Vec[String].new()
+    work.push(symbol)
+    while work.len() > 0 {
+        let key = work.pop() ?? { break }
+        if !seen.insert(key) { continue }
+        let Some(node) = graph.nodes.get(key) else { return "" }
+        for part in node.parts { parts.push("node" + encode_field(key) + part.digest) }
+        for edge in node.edges {
+            parts.push("edge" + encode_field(key) + encode_field(edge))
+            if !providers.contains(edge) { work.push(edge) }
+        }
+    }
+    return sha256_hex("manager-theorem/v1" + encode_field(symbol) + encode_sorted_list("parts", parts))
+}
+
+// The driver may request a larger envelope than the SMT translator can
+// cover. Invalid requests must never collapse to an empty requirement.
+fn requested_limit(name: String) -> i64 {
+    let Some(value) = env_get("KOVA_VERIFY_MANAGER_" + name) else { return 0 }
+    return parse_i64(value) ?? -1
+}
+
+// Parentheses are erased in HIR. Only conjunctions preserve the context
+// in which a direct comparison can declare a resource demand.
+fn inspect_limit(hir: TypedHir, id: u32, local_id: u32, depth: i64, conjunct: bool,
+                 mut demand: ResourceDemand) -> void {
+    if depth > 96 || hir_i64(id) >= hir.exprs.len() { demand.opaque = true; return }
+    let e = hir.exprs.index_get(hir_i64(id))
+    if e.kind == HIR_EXPR_LOCAL {
+        if e.data0 == local_id { demand.opaque = true }
+    } else if e.kind == HIR_EXPR_BINARY {
+        let op = hir_i64(e.data0)
+        // Single-byte operators '<' and '>' use their ASCII token values.
+        if conjunct && (op == TOK_LE || op == TOK_GE || op == TOK_EQEQ || op == 60 || op == 62) {
+            let lhs = hir.exprs.index_get(hir_i64(e.data1))
+            let rhs = hir.exprs.index_get(hir_i64(e.data2))
+            let left = lhs.kind == HIR_EXPR_LOCAL && lhs.data0 == local_id
+            let right = rhs.kind == HIR_EXPR_LOCAL && rhs.data0 == local_id
+            if left || right {
+                let literal = if left { rhs } else { lhs }
+                if literal.kind != HIR_EXPR_INT { demand.opaque = true; return }
+                let n = parse_i64(hir.pool.sym_text(literal.data0)) ?? -1
+                if n < 0 { demand.opaque = true; return }
+                if op == TOK_EQEQ || (left && (op == TOK_LE || op == 60)) ||
+                   (right && (op == TOK_GE || op == 62)) {
+                    demand.upper = true
+                } else {
+                    demand.lower = true
+                }
+                if n > demand.maximum { demand.maximum = n }
+                return
+            }
+        }
+        let nested = conjunct && op == TOK_ANDAND
+        inspect_limit(hir, e.data1, local_id, depth + 1, nested, mut demand)
+        inspect_limit(hir, e.data2, local_id, depth + 1, nested, mut demand)
+    } else if e.kind == HIR_EXPR_UNARY {
+        inspect_limit(hir, e.data1, local_id, depth + 1, false, mut demand)
+    } else if e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_CAST || e.kind == HIR_EXPR_INDEX {
+        inspect_limit(hir, e.data0, local_id, depth + 1, false, mut demand)
+        if e.kind == HIR_EXPR_INDEX { inspect_limit(hir, e.data1, local_id, depth + 1, false, mut demand) }
+    } else if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL {
+        for i in 0..hir_i64(e.data2) {
+            let arg = hir.extra_u32.index_get(hir_i64(e.data1) + i)
+            inspect_limit(hir, arg, local_id, depth + 1, false, mut demand)
+        }
+    } else if e.kind != HIR_EXPR_INT && e.kind != HIR_EXPR_BOOL && e.kind != HIR_EXPR_GLOBAL &&
+              e.kind != HIR_EXPR_STR && e.kind != HIR_EXPR_CHAR && e.kind != HIR_EXPR_FLOAT {
+        demand.opaque = true
+    }
+}
+
+struct ResourceDemand {
+    maximum: i64,
+    upper: bool,
+    lower: bool,
+    opaque: bool,
+}
+
+fn required_limits(hir: TypedHir, f: HirFunc, contracts: DomainVec[HirContract]) -> VerificationBounds {
+    let mut limits = VerificationBounds.bounded(0, 0, 0, 0)
+    for i in 0..hir_i64(f.param_len) {
+        let p = hir.params.index_get(hir_i64(f.param_start) + i)
+        let name = hir.pool.sym_text(p.name_sym)
+        if name != "pages" && name != "generations" && name != "threads" && name != "steps" { continue }
+        let mut demand = ResourceDemand { maximum: 0, upper: false, lower: false, opaque: false }
+        for c in contracts {
+            if c.owner_id == f.def_id && c.kind == HIR_CONTRACT_REQUIRES {
+                inspect_limit(hir, c.expr_id, p.local_id, 0, true, mut demand)
+            }
+        }
+        if demand.opaque || (demand.lower && !demand.upper) { return VerificationBounds.unrestricted() }
+        if name == "pages" { limits.max_pages = demand.maximum }
+        if name == "generations" { limits.max_generations = demand.maximum }
+        if name == "threads" { limits.max_threads = demand.maximum }
+        if name == "steps" { limits.max_steps = demand.maximum }
+    }
+    return limits
+}
+
+// S1 provides no finite page, generation or concurrency exploration.
+// The whole target is limited by its weakest translated obligation.
+fn solver_coverage(bundle: FnVerifyBundle, unroll: i64) -> Option[VerificationBounds] {
+    if bundle.proof_mode == "exact" || bundle.proof_mode == "inductive" {
+        return Some(VerificationBounds.unrestricted())
+    }
+    if bundle.proof_mode == "bounded" && unroll > 0 {
+        for goal in bundle.goals {
+            if goal.kind == "bounded_check" && goal.proof_mode == "bounded" {
+                return Some(VerificationBounds.bounded(0, 0, 0, unroll))
+            }
+        }
+    }
+    return None
+}
+
+// Resolve from the frozen semantic closure, including --fn clients. Build
+// descriptors leaves first. Recursion within one operation is a termination
+// VC, mutual provider dependencies cannot bootstrap each other's authority.
+pub fn resolve_managers(hir: TypedHir, root: HirFunc, contracts: DomainVec[HirContract],
+                        graph: SemanticGraph, components: DomainMap[String, String],
+                        verification: ContextDigest, policy: String) -> ManagerProofEnvironment {
+    let requested = VerificationBounds.bounded(requested_limit("PAGES"), requested_limit("GENERATIONS"),
+        requested_limit("THREADS"), requested_limit("STEPS"))
+    let mut env = ManagerProofEnvironment { graph: ResolvedPackageGraph.new(verification, requested),
+        bindings: DomainVec[Binding].new(), receipts: DomainVec[PremiseReceipt].new(),
+        permission: Permission.Denied, theorem: "", dependency: "", error: "", imports_provider: false }
+    if hir.manager_contracts.is_empty() { return move env }
+    let symbol = proof_symbol(hir, root)
+    let scope = reachable(graph, symbol)
+    let pending = DomainVec[HirFunc].new()
+    for f in hir.funcs {
+        if !hir.manager_contracts.contains(hir_i64(f.def_id)) || !scope.contains(proof_symbol(hir, f)) { continue }
+        pending.push(f)
+        if f.def_id != root.def_id { env.imports_provider = true }
+    }
+    if pending.is_empty() { return move env }
+    if !requested.is_valid() { env.error = "E1825 invalid Manager bounds" }
+    env.graph.required_bounds = requested.join(required_limits(hir, root, contracts))
+    env.dependency = sha256_hex(MANAGER_SEMANTICS + verification.digest() + policy + env.graph.required_bounds.digest())
+    let done = DomainSet[String].create()
+    while env.bindings.len() < pending.len() {
+        let before = env.bindings.len()
+        for f in pending {
+            let op = proof_symbol(hir, f)
+            if done.contains(op) { continue }
+            let closure = reachable(graph, op)
+            let mut ready = true
+            for other in pending {
+                let name = proof_symbol(hir, other)
+                if other.def_id != f.def_id && closure.contains(name) && !done.contains(name) { ready = false }
+            }
+            if !ready { continue }
+            let imports = DomainVec[LogicalDependency].new()
+            for b in env.bindings {
+                if closure.contains(b.claim.module_id) { imports.push(b.claim) }
+            }
+            let pkg = package_for(hir, f)
+            let typed = components.get(op) ?? ""
+            let plan = cleanup_digest(hir, f) ?? ""
+            let Some(m) = hir.manager_contracts.get(hir_i64(f.def_id)) else { continue }
+            let contract = descriptor(hir, f, m, contracts, components, copy_dependencies(imports)) ?? ""
+            if pkg == "" || typed == "" || plan == "" || contract == "" {
+                env.error = "E1824 incomplete Manager descriptor or cleanup: " + op
+                return move env
+            }
+            let specialization = if m.callback_param == HIR_NONE { "" } else { components.get(symbol) ?? "" }
+            let implementation = implementation_digest(typed + proof_frame(hir, f), op, verification.toolchain_version,
+                plan, contract + specialization, "", policy, verification.target_triple)
+            let claim = LogicalDependency { package_id: pkg, module_id: op, contract_digest: contract,
+                required_bounds: required_limits(hir, f, contracts) }
+            let mut refinement = inspect_refinement(hir, f)
+            if refinement.private_body && (m.owner_param == HIR_NONE || m.kind == 2) {
+                refinement.gap = "constructor needs fresh identity evidence"
+            }
+            env.bindings.push(Binding { fid: f.def_id, claim: claim, implementation: implementation,
+                imports: imports, plan: plan, transfer_valid: check_transfer_body(hir, f, m, contracts),
+                // eval_inline_call uses a modular summary only for recursion.
+                evaluates_body: f.def_id == root.def_id || !hir_fn_is_recursive(hir, f.def_id),
+                refinement: refinement })
+            env.dependency = sha256_hex(env.dependency + claim.digest() + implementation + plan)
+            let _ = done.insert(op)
+        }
+        if before == env.bindings.len() {
+            env.error = "E1824 cyclic or ambiguous Manager dependency"
+            return move env
+        }
+    }
+    env.theorem = theorem_identity(graph, symbol, done)
+    if env.theorem == "" { env.error = "E1824 incomplete Manager theorem" }
+    return move env
+}
+
+pub struct ManagerEvidence {
+    pub operation: String,
+    pub contract: String,
+    pub implementation: String,
+    pub evidence: String,
+    pub mode: String,
+    pub bounds: VerificationBounds,
+    pub optimize: bool,
+    pub theorem: String,
+    pub client: String,
+}
+
+// This runs before submitting any client script. Even an otherwise valid
+// provider audit cannot authorize inlining private assumptions in a caller.
+pub fn prepare_managers(mut env: ManagerProofEnvironment, hir: TypedHir, bundle: FnVerifyBundle,
+                        policy: String, unroll: i64, receipts: DomainVec[PremiseReceipt]) -> String {
+    if env.dependency == "" { return "" }
+    let Some(actual) = solver_coverage(bundle, unroll) else { return "E1825 missing Manager bounds witness" }
+    if !actual.covers(env.graph.required_bounds) { env.error = "E1825 insufficient Manager caller bounds" }
+    env.dependency = sha256_hex(env.dependency + encode_field(bundle.proof_mode) + actual.digest())
+    if bundle.uses_builtin_assume { env.error = "E1825 builtin assumption in Manager proof" }
+    for b in env.bindings {
+        if !actual.covers(b.claim.required_bounds) { env.error = "E1825 insufficient Manager operation bounds" }
+        if !b.transfer_valid { env.error = "E1825 unresolved linear handoff" }
+        if b.refinement.gap != "" { env.error = "E1825 " + b.refinement.gap }
+    }
+    let mut vcs = ""
+    if bundle.trusted_premises.len() > 0 {
+        for g in bundle.goals { vcs = sha256_hex(vcs + encode_field(g.goal_name) + sha256_hex(g.semantic_smt)) }
+    }
+    for tp in bundle.trusted_premises {
+        let mut pkg = hir.module.pkg_name
+        let mut implementation = env.dependency
+        let mut operation = tp.fn_name
+        for b in env.bindings {
+            let f = hir.funcs.index_get(hir_i64(b.fid))
+            if hir.pool.sym_text(f.name_sym) != tp.origin_fn || f.span.file_id != tp.span.file_id ||
+               tp.span.tok_start < f.span.tok_start || tp.span.tok_start >= f.span.tok_end { continue }
+            pkg = b.claim.package_id
+            operation = b.claim.module_id
+            implementation = b.implementation
+        }
+        let open = find_byte_offset(tp.expr, "(", 0) ?? 0
+        let primitive = if open > 0 { byte_slice(tp.expr, 0, open) } else { tp.origin_fn }
+        let mut r = PremiseReceipt { provider: pkg, operation: operation,
+            premise_digest: sha256_hex("manager-premise/v1" + proof_expression(tp.expr)),
+            implementation_digest: implementation, primitive: primitive, reason: tp.reason,
+            target: env.graph.context.target_triple, review_record: "", policy_digest: policy,
+            source_site: f"{tp.span.file_id}/{tp.span.line}/{tp.span.col}/" + tp.call_chain,
+            dependent_vcs: vcs }
+        r.review_record = approved_review(review_key(r))
+        receipts.push(r)
+        env.receipts.push(r)
+        let digest = receipt_digest(r)
+        env.dependency = sha256_hex(env.dependency + digest)
+        if env.imports_provider || tp.propagated || !reviewed(r) {
+            env.error = "E1825 unreviewed or propagated private Manager premise"
+        }
+    }
+    // Predict the claim for invalidation only. No attestation is issued here.
+    let receipt_input = env.dependency
+    for b in env.bindings {
+        let implementation = if env.receipts.is_empty() { b.implementation }
+            else { sha256_hex("manager-audited/v1" + b.implementation + receipt_input) }
+        if b.evaluates_body {
+            env.theorem = sha256_hex("manager-evaluation/v1" + env.theorem +
+                encode_field(b.claim.key()) + encode_field(implementation))
+        }
+        env.graph.resolve_package_impl(b.claim.package_id, b.claim.module_id, implementation)
+        let claim = compute_provider_evidence_digest(b.claim.contract_digest, implementation,
+            copy_dependencies(b.imports), env.graph.context, actual, SolverStatus.Proved)
+        env.dependency = sha256_hex(env.dependency + claim)
+    }
+    return env.error
+}
+
+fn cleanup_covered(hir: TypedHir, f: HirFunc, bundle: FnVerifyBundle) -> bool {
+    for i in 0..hir.exprs.len() {
+        let e = hir.exprs.index_get(i)
+        if e.span.file_id != f.span.file_id || e.span.tok_start < f.span.tok_start ||
+           e.span.tok_end > f.span.tok_end || e.kind != HIR_EXPR_WITH || e.data1 == 0 { continue }
+        let mut seen = false
+        for g in bundle.goals {
+            if g.fn_name == hir.pool.sym_text(f.name_sym) && g.kind == "safety" &&
+               contains(g.goal_name, "manager_exit_") && ends_with(g.goal_name, f"_{i}") { seen = true }
+        }
+        if !seen { return false }
+    }
+    return true
+}
+
+// The solver checked the entire S1 bundle in fresh, independent entry
+// contexts. Require the exact provider's consistency witness as well as
+// postconditions. Never attest an exported script or a restored record.
+pub fn discharge_managers(mut env: ManagerProofEnvironment, hir: TypedHir, proof: FunctionProof,
+                          theorem: String, session: ProofSession, results: DomainVec[ManagerEvidence]) -> bool {
+    if env.dependency == "" { return true }
+    if env.error != "" || !proof.solved() || proof.bundle.uses_builtin_assume || !proof.matches(theorem) { return false }
+    let verification = env.graph.context
+    let mode = proof.bundle.proof_mode
+    let Some(coverage) = solver_coverage(proof.bundle, session.unroll) else { return false }
+    let mut audits = Vec[PremiseReceipt].new()
+    for r in env.receipts { audits.push(r) }
+    if audits.len() != proof.bundle.trusted_premises.len() { return false }
+    for b in env.bindings {
+        env.permission = refinement_permission(mode, coverage, env.graph.required_bounds,
+            b.claim.required_bounds, audits.as_slice())
+        if env.permission == Permission.Denied { return false }
+    }
+    let mut assumptions = Vec[LogicalDependency].new()
+    for b in env.bindings {
+        let f = hir.funcs.index_get(hir_i64(b.fid))
+        let mut entry = false
+        let mut post = false
+        for g in proof.bundle.goals {
+            if g.fn_name != hir.pool.sym_text(f.name_sym) || g.span.file_id != f.span.file_id { continue }
+            if g.kind == "premise_consistency" && g.span.tok_start == f.span.tok_start &&
+               g.span.tok_end == f.span.tok_end { entry = true }
+            if g.kind == "ensures" { post = true }
+        }
+        let Some(m) = hir.manager_contracts.get(hir_i64(f.def_id)) else { return false }
+        // S1 emits a frame VC for every untouched root and rejects
+        // unresolved writes. Check the declared roots again at admission.
+        let mut writes = hir_i64(m.footprint_start) + hir_i64(m.footprint_len) <= hir.manager_roots.len()
+        if writes {
+            for i in 0..hir_i64(m.footprint_len) {
+                let root = hir.manager_roots.index_get(hir_i64(m.footprint_start) + i)
+                if root.param == HIR_NONE { writes = writes && m.owner_param == HIR_NONE }
+                else if root.param >= f.param_len || root.type_id == HIR_NONE { writes = false }
+            }
+        }
+        let mut dependency_closure = true
+        for dep in b.imports {
+            if !env.graph.get_provider(dep.package_id, dep.module_id).is_some() { dependency_closure = false }
+        }
+        let checked = ProviderChecklist {
+            established: post && m.operation_def == f.def_id,
+            owner: m.owner_param < f.param_len || m.kind == 2 || m.kind == 12,
+            provenance: b.refinement.provenance, arithmetic: proof.solved(),
+            aliases: b.refinement.exclusive,
+            mutations: writes,
+            cleanup: b.plan != "" && cleanup_covered(hir, f, proof.bundle),
+            drops: b.refinement.trivial_drop,
+            suspension: suspension_proved(hir, f, b.refinement, proof.bundle),
+            transfer: b.transfer_valid, framing: proof.bundle.unsupported_reason == "",
+            exposure: b.claim.contract_digest != "" && b.refinement.gap == "",
+            dependencies: dependency_closure && env.graph.resolved_impl(b.claim.package_id, b.claim.module_id).is_some(),
+            nonvacuous: entry && post }
+        if !checked.complete() { return false }
+        let Some(resolved) = env.graph.resolved_impl(b.claim.package_id, b.claim.module_id) else { return false }
+        let implementation = resolved[0]
+        let deps = copy_dependencies(b.imports)
+        let evidence = compute_provider_evidence_digest(b.claim.contract_digest, implementation,
+            deps, verification, coverage, SolverStatus.Proved)
+        let cert = ProviderCertificate { package_id: b.claim.package_id, module_id: b.claim.module_id,
+            contract_digest: b.claim.contract_digest, implementation_digest: implementation,
+            refinement_evidence_digest: evidence, verification_context: verification, bounds: coverage,
+            solver_status: SolverStatus.Proved, discharged: true, dependencies: move deps }
+        if env.graph.attest_provider(cert).is_err() || env.graph.insert_provider(move cert).is_err() { return false }
+        assumptions.push(b.claim)
+    }
+    let evidence = compute_client_evidence_digest(env.theorem, assumptions, verification, coverage, SolverStatus.Proved)
+    let client = ProofCertificate { theorem_digest: env.theorem, assumptions: move assumptions,
+        verification_context: verification, bounds: coverage, evidence_digest: evidence, solver_status: SolverStatus.Proved }
+    if env.graph.attest_client(client).is_err() || !is_accepted(accept_proof_certificate(client, env.graph)) { return false }
+    let (record, restored) = manager_record(session, proof, client, env.graph, env.receipts)
+    if record == "" { return false }
+    env.record = record
+    env.restored = restored
+    for b in env.bindings {
+        let Some(c) = env.graph.get_provider(b.claim.package_id, b.claim.module_id) else { return false }
+        results.push(ManagerEvidence { operation: b.claim.module_id, contract: b.claim.contract_digest,
+            implementation: c[0].implementation_digest, evidence: c[0].refinement_evidence_digest,
+            theorem: env.theorem, client: evidence, mode: mode, bounds: coverage, optimize: env.permission == Permission.Optimize })
+    }
+    return true
+}
