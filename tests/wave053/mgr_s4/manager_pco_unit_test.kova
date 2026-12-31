@@ -1,6 +1,7 @@
 package manager_pco_unit_test
 
-import stage1.pir.pco_plan.{ManagerEvent, ManagerState, PcoContext, PcoEvidence, manager_abi, pco_accept, pco_accept_manager, pco_build_site_key}
+import stage1.pir.pco_plan.{ManagerEvent, ManagerProviderAuthority, ManagerState, PcoContext, PcoEvidence, manager_abi, pco_accept, pco_accept_manager, pco_build_site_key}
+import stage1.storage.map.{DomainMap}
 import stage1.verify.proof_api.{Coverage, FactKind, ManagerGuardIdentity, ProofKind, ProofOutcomeV1, SiteKey, TrustMode, VcDescriptorV1, Verdict, VerifiedFactTable, VerifiedFactV1, manager_operation, predicate_name}
 import std.collections.{Vec}
 import std.crypto.{blake3_hex}
@@ -32,47 +33,33 @@ fn guard_identity(version: i64, footprint: i64) -> ManagerGuardIdentity {
     }
 }
 
-fn fabricated_evidence(site: SiteKey, deps: String) -> Option[PcoEvidence] {
-    let vc = VcDescriptorV1.new("guard-v1", site, site.operation_kind, "(assert true)",
-        Vec[String].new(), Vec[String].new(), "manager-pco/v1", "policy-v1", 1000)
-    let fact = VerifiedFactV1.from_vc(vc, true) ?? { return None }
-    let outcome = ProofOutcomeV1 {
-        vc_key: vc.vc_key,
-        verdict: Verdict.Proved,
-        proof_kind: ProofKind.Exact,
-        coverage: Coverage.Complete,
-        trust_mode: TrustMode.ModeA,
-        solver_id: "z3",
-        elapsed_ms: 1,
-        witness_summary: "",
-        dep_digest: deps,
-    }
-    return Some(PcoEvidence {
-        function_id: 1,
-        hir_site_id: 42,
-        fact: fact,
-        outcome: outcome,
-        provider_evidence: "arbitrary-ev",
-        provider_graph: "arbitrary-graph",
-        contract_digest: "arbitrary-contract",
-        hir_contract_digest: "hir-contract-v1",
-        provider_implementation: "arbitrary-impl",
-        policy_digest: "arbitrary-policy",
-        solver_version: "4.12.0",
-        cleanup_digest: "arbitrary-cleanup",
-        premises_consistent: true,
-    })
-}
-
-fn bound_manager_evidence(site: SiteKey, c: PcoContext, guard_id: String, hir_contract: String,
-                          path_digest: String, script: String, consistent: bool) -> Option[PcoEvidence] {
+fn live_provider_authority(provider_id: u32, c: PcoContext, hir_contract: String) -> ManagerProviderAuthority {
     let solver = "z3"
     let version = "4.13.0"
     let policy = blake3_hex("manager-pco/v1/" + c.config + solver + version)
-    let contract = "provider-contract-v1"
-    let prov_ev = "provider-ev-v1"
-    let prov_graph = "provider-graph-v1"
-    let prov_impl = "provider-impl-v1"
+    return ManagerProviderAuthority {
+        provider_id: provider_id,
+        operation_symbol: "pkg::check_epoch",
+        contract_digest: "live-provider-contract-v1",
+        hir_contract_digest: "" + hir_contract,
+        provider_evidence: "live-provider-ev-v1",
+        provider_graph: "live-provider-graph-v1",
+        provider_implementation: "live-provider-impl-v1",
+        policy_digest: policy,
+        solver_id: solver,
+        solver_version: version,
+        active: true,
+        revoked: false,
+    }
+}
+
+fn self_consistent_evidence(site: SiteKey, c: PcoContext, guard_id: String, hir_contract: String,
+                            path_digest: String, script: String, contract: String,
+                            prov_ev: String, prov_graph: String, prov_impl: String,
+                            consistent: bool) -> Option[PcoEvidence] {
+    let solver = "z3"
+    let version = "4.13.0"
+    let policy = blake3_hex("manager-pco/v1/" + c.config + solver + version)
     let cleanup = blake3_hex("no-cleanup/v1/" + path_digest + prov_impl)
     let mut deps = Vec[String].new()
     deps.push("" + contract)
@@ -98,11 +85,11 @@ fn bound_manager_evidence(site: SiteKey, c: PcoContext, guard_id: String, hir_co
         hir_site_id: 42,
         fact: fact,
         outcome: outcome,
-        provider_evidence: prov_ev,
-        provider_graph: prov_graph,
-        contract_digest: contract,
+        provider_evidence: "" + prov_ev,
+        provider_graph: "" + prov_graph,
+        contract_digest: "" + contract,
         hir_contract_digest: "" + hir_contract,
-        provider_implementation: prov_impl,
+        provider_implementation: "" + prov_impl,
         policy_digest: policy,
         solver_version: version,
         cleanup_digest: cleanup,
@@ -219,7 +206,7 @@ fn state_invalidation_and_join() {
     assert_eq(rejected_pred.rejection, "alias_interference")
 }
 
-@test("PIR acceptance rejects fabricated Manager evidence and enforces cryptographic VC bindings")
+@test("PIR acceptance rejects self-consistent forged Manager evidence against independent live provider authority")
 fn manager_acceptance_and_revocation() {
     let c = ctx(8)
     let id = guard_identity(0, 0)
@@ -227,26 +214,49 @@ fn manager_acceptance_and_revocation() {
         FactKind.ValidEpoch, "", "", 64, false, Some(id)) ?? { assert(false); return }
     let guard_id = blake3_hex("guard/" + site.format())
     let script = "(set-logic QF_BV)\n(declare-const p0 (_ BitVec 64))\n(assert (not (= p0 p0)))\n(check-sat)\n"
+    let provider_id: u32 = 7
 
-    // 1. Fabricated evidence with trivial VC and arbitrary provider strings MUST be rejected
-    //    by BOTH pco_accept and pco_accept_manager.
-    let fake = fabricated_evidence(site, c.dependency_digest) ?? { assert(false); return }
-    let mut fake_table = VerifiedFactTable.new()
-    let ff = fake.fact
-    assert(fake_table.insert(move ff))
-    assert(!pco_accept(fake_table, fake, site, c))
-    assert(!pco_accept_manager(fake_table, fake, site, c, guard_id, id.sub_operation, id.path_digest, script))
+    let providers = DomainMap[u32, ManagerProviderAuthority].new()
+    defer providers.drop()
+    let auth = live_provider_authority(provider_id, c, id.sub_operation)
+    let _ = providers.insert(provider_id, auth)
 
-    // 2. Properly bound Manager evidence passes pco_accept_manager ONLY, never ordinary pco_accept.
-    let ev = bound_manager_evidence(site, c, guard_id, id.sub_operation, id.path_digest, script, true) ?? { assert(false); return }
+    // 1. Self-consistent fabricated evidence: its VC key, policy_digest, and cleanup_digest
+    //    all mathematically match its OWN forged provider digests, and its fact is even in
+    //    a caller-constructed table. MUST BE REJECTED because those digests do not match
+    //    the independent live provider authority!
+    let forged = self_consistent_evidence(site, c, guard_id, id.sub_operation, id.path_digest, script,
+        "forged-contract", "forged-ev", "forged-graph", "forged-impl", true) ?? { assert(false); return }
+    let mut forged_table = VerifiedFactTable.new()
+    let ff = forged.fact
+    assert(forged_table.insert(move ff))
+    assert(!pco_accept(forged_table, forged, site, c))
+    assert(!pco_accept_manager(forged_table, providers, provider_id, forged, site, c,
+        guard_id, id.sub_operation, id.path_digest, script))
+
+    // Empty provider registry also rejects even well-formed evidence.
+    let empty_providers = DomainMap[u32, ManagerProviderAuthority].new()
+    defer empty_providers.drop()
+    assert(!pco_accept_manager(forged_table, empty_providers, provider_id, forged, site, c,
+        guard_id, id.sub_operation, id.path_digest, script))
+
+    // 2. Evidence bound to the independent live provider authority passes pco_accept_manager ONLY.
+    let ev = self_consistent_evidence(site, c, guard_id, id.sub_operation, id.path_digest, script,
+        "live-provider-contract-v1", "live-provider-ev-v1", "live-provider-graph-v1",
+        "live-provider-impl-v1", true) ?? { assert(false); return }
     let mut table = VerifiedFactTable.new()
     let f0 = ev.fact
     assert(table.insert(move f0))
     assert(!pco_accept(table, ev, site, c))
-    assert(pco_accept_manager(table, ev, site, c, guard_id, id.sub_operation, id.path_digest, script))
+    assert(pco_accept_manager(table, providers, provider_id, ev, site, c,
+        guard_id, id.sub_operation, id.path_digest, script))
 
-    // 3. Tampering ANY provider, contract, policy, cleanup, solver, script, guard_id, or consistency field fails.
-    for i in 0..10 {
+    // Wrong provider_id fails closed.
+    assert(!pco_accept_manager(table, providers, 99, ev, site, c,
+        guard_id, id.sub_operation, id.path_digest, script))
+
+    // 3. Tampering ANY field or context fails.
+    for i in 0..9 {
         let mut bad = ev
         if i == 0 { bad.provider_evidence = "tampered" }
         if i == 1 { bad.provider_graph = "tampered" }
@@ -257,21 +267,44 @@ fn manager_acceptance_and_revocation() {
         if i == 6 { bad.cleanup_digest = "tampered" }
         if i == 7 { bad.solver_version = "unknown" }
         if i == 8 { bad.premises_consistent = false }
-        if i == 9 { bad.cleanup_digest = "" }
-        assert(!pco_accept_manager(table, bad, site, c, guard_id, id.sub_operation, id.path_digest, script))
+        assert(!pco_accept_manager(table, providers, provider_id, bad, site, c,
+            guard_id, id.sub_operation, id.path_digest, script))
     }
-    assert(!pco_accept_manager(table, ev, site, c, "wrong-guard-id", id.sub_operation, id.path_digest, script))
-    assert(!pco_accept_manager(table, ev, site, c, guard_id, "wrong-hir-contract", id.path_digest, script))
-    assert(!pco_accept_manager(table, ev, site, c, guard_id, id.sub_operation, "wrong-path", script))
-    assert(!pco_accept_manager(table, ev, site, c, guard_id, id.sub_operation, id.path_digest, "(assert true)"))
+    assert(!pco_accept_manager(table, providers, provider_id, ev, site, c,
+        "wrong-guard-id", id.sub_operation, id.path_digest, script))
+    assert(!pco_accept_manager(table, providers, provider_id, ev, site, c,
+        guard_id, "wrong-hir-contract", id.path_digest, script))
+    assert(!pco_accept_manager(table, providers, provider_id, ev, site, c,
+        guard_id, id.sub_operation, "wrong-path", script))
+    assert(!pco_accept_manager(table, providers, provider_id, ev, site, c,
+        guard_id, id.sub_operation, id.path_digest, "(assert true)"))
 
-    // 4. Reject bounded proof kind and reject after live VerifiedFactTable revocation.
+    // 4. Reject bounded proof kind.
     let mut bounded = ev
     let mut out = bounded.outcome
     out.proof_kind = ProofKind.Bounded
     bounded.outcome = out
-    assert(!pco_accept_manager(table, bounded, site, c, guard_id, id.sub_operation, id.path_digest, script))
+    assert(!pco_accept_manager(table, providers, provider_id, bounded, site, c,
+        guard_id, id.sub_operation, id.path_digest, script))
+
+    // 5. Revoking the live provider authority OR revoking the fact table immediately rejects.
+    let revoked_providers = DomainMap[u32, ManagerProviderAuthority].new()
+    defer revoked_providers.drop()
+    let mut revoked_auth = live_provider_authority(provider_id, c, id.sub_operation)
+    revoked_auth.revoked = true
+    let _ = revoked_providers.insert(provider_id, revoked_auth)
+    assert(!pco_accept_manager(table, revoked_providers, provider_id, ev, site, c,
+        guard_id, id.sub_operation, id.path_digest, script))
+
+    let inactive_providers = DomainMap[u32, ManagerProviderAuthority].new()
+    defer inactive_providers.drop()
+    let mut inactive_auth = live_provider_authority(provider_id, c, id.sub_operation)
+    inactive_auth.active = false
+    let _ = inactive_providers.insert(provider_id, inactive_auth)
+    assert(!pco_accept_manager(table, inactive_providers, provider_id, ev, site, c,
+        guard_id, id.sub_operation, id.path_digest, script))
 
     assert(table.revoke(site))
-    assert(!pco_accept_manager(table, ev, site, c, guard_id, id.sub_operation, id.path_digest, script))
+    assert(!pco_accept_manager(table, providers, provider_id, ev, site, c,
+        guard_id, id.sub_operation, id.path_digest, script))
 }

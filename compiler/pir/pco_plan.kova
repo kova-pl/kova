@@ -2,6 +2,7 @@
 //! diagnostic span or a serialized sidecar never supplies that identity.
 package stage1.pir.pco_plan
 
+import stage1.storage.map.{DomainMap}
 import stage1.verify.proof_api
 import std.collections.{Vec}
 import std.crypto.{blake3_hex}
@@ -61,39 +62,73 @@ pub fn pco_accept(table: VerifiedFactTable, evidence: PcoEvidence,
         evidence.outcome.dep_digest == ctx.dependency_digest, evidence.premises_consistent).eligible
 }
 
-// Manager PCO acceptance requires a verifier-owned VerifiedFactTable and
-// independently reconstructs the guard ID, policy digest, cleanup digest,
-// provider dependency closure, and VcDescriptorV1 key from typed HIR inputs.
-pub fn pco_accept_manager(table: VerifiedFactTable, evidence: PcoEvidence, expected: SiteKey,
+// Independent live provider authority populated directly from the verifier's
+// ManagerEvidence discharge, never read back from candidate PcoEvidence rows.
+pub struct ManagerProviderAuthority {
+    pub provider_id: u32,
+    pub operation_symbol: String,
+    pub contract_digest: String,
+    pub hir_contract_digest: String,
+    pub provider_evidence: String,
+    pub provider_graph: String,
+    pub provider_implementation: String,
+    pub policy_digest: String,
+    pub solver_id: String,
+    pub solver_version: String,
+    pub active: bool = true,
+    pub revoked: bool = false,
+}
+
+// Manager PCO acceptance requires both a verifier-owned VerifiedFactTable and
+// an independent live ManagerProviderAuthority registry. Provider digests,
+// policy, cleanup, and the VcDescriptorV1 key are reconstructed exclusively
+// from the independent provider authority (never self-referenced from evidence).
+pub fn pco_accept_manager(table: VerifiedFactTable,
+                          providers: DomainMap[u32, ManagerProviderAuthority],
+                          provider_id: u32, evidence: PcoEvidence, expected: SiteKey,
                           ctx: PcoContext, guard_id: String, hir_contract_digest: String,
                           path_digest: String, expected_script: String) -> bool {
     if ctx.source_digest == "" || ctx.dependency_digest == "" || ctx.config == "" { return false }
     let kind = expected.fact_kind ?? { return false }
     if manager_operation(kind) == "" || !manager_abi(kind, expected.operation_kind,
         expected.bit_width, expected.signedness, ctx.pointer_bytes) { return false }
-    if guard_id == "" || hir_contract_digest == "" || path_digest == "" || expected_script == "" ||
-       evidence.provider_evidence == "" || evidence.provider_graph == "" ||
-       evidence.contract_digest == "" || evidence.provider_implementation == "" ||
-       evidence.policy_digest == "" || evidence.cleanup_digest == "" ||
-       evidence.outcome.solver_id == "" || evidence.solver_version == "" ||
-       evidence.solver_version == "unknown" { return false }
+    let auth = providers.get(provider_id) ?? { return false }
+    if !auth.active || auth.revoked || auth.provider_id != provider_id ||
+       auth.operation_symbol == "" || auth.contract_digest == "" ||
+       auth.hir_contract_digest == "" || auth.provider_evidence == "" ||
+       auth.provider_graph == "" || auth.provider_implementation == "" ||
+       auth.policy_digest == "" || auth.solver_id == "" ||
+       auth.solver_version == "" || auth.solver_version == "unknown" { return false }
+    if guard_id == "" || hir_contract_digest == "" || path_digest == "" || expected_script == "" {
+        return false
+    }
     if guard_id != blake3_hex("guard/" + expected.format()) { return false }
-    if evidence.hir_contract_digest != hir_contract_digest { return false }
+    if auth.hir_contract_digest != hir_contract_digest { return false }
     let expected_policy = blake3_hex("manager-pco/v1/" + ctx.config +
-        evidence.outcome.solver_id + evidence.solver_version)
-    if evidence.policy_digest != expected_policy { return false }
-    let expected_cleanup = blake3_hex("no-cleanup/v1/" + path_digest + evidence.provider_implementation)
-    if evidence.cleanup_digest != expected_cleanup { return false }
+        auth.solver_id + auth.solver_version)
+    if auth.policy_digest != expected_policy { return false }
+    let expected_cleanup = blake3_hex("no-cleanup/v1/" + path_digest + auth.provider_implementation)
+    // Candidate evidence must match the independent live provider authority on every field.
+    if evidence.contract_digest != auth.contract_digest ||
+       evidence.hir_contract_digest != auth.hir_contract_digest ||
+       evidence.provider_evidence != auth.provider_evidence ||
+       evidence.provider_graph != auth.provider_graph ||
+       evidence.provider_implementation != auth.provider_implementation ||
+       evidence.policy_digest != auth.policy_digest ||
+       evidence.outcome.solver_id != auth.solver_id ||
+       evidence.solver_version != auth.solver_version ||
+       evidence.cleanup_digest != expected_cleanup { return false }
     if evidence.fact.site_key.format() != expected.format() || evidence.fact.fact_kind != kind { return false }
     if evidence.outcome.proof_kind != ProofKind.Exact || evidence.outcome.trust_mode != TrustMode.ModeA ||
        evidence.outcome.coverage != Coverage.Complete { return false }
+    // Reconstruct the VC exclusively from the independent provider authority.
     let mut deps = Vec[String].new()
-    deps.push(evidence.contract_digest)
-    deps.push(evidence.provider_evidence)
-    deps.push(evidence.provider_graph)
-    deps.push(hir_contract_digest)
+    deps.push(auth.contract_digest)
+    deps.push(auth.provider_evidence)
+    deps.push(auth.provider_graph)
+    deps.push(auth.hir_contract_digest)
     let rebuilt = VcDescriptorV1.new(guard_id, expected, expected.operation_kind, expected_script,
-        move deps, Vec[String].new(), "manager-pco/v1", expected_policy, 1000)
+        move deps, Vec[String].new(), "manager-pco/v1", auth.policy_digest, 1000)
     let expected_vc = rebuilt.vc_key.format()
     if evidence.fact.proof_vc_key.format() != expected_vc ||
        evidence.outcome.vc_key.format() != expected_vc { return false }

@@ -63,13 +63,17 @@ rejection; any mismatch invalidates the cell.
    Mode A exact coverage with no trusted premises or axioms, checks real Z3
    premise consistency (`premises_consistent`) on the guarded prefix, and proves
    the repeated-guard theorem.
-3. `pco_prepare_verified` (`compiler/pir/cbpir_emit.kova`) consumes the
-   verifier-owned `VerifiedFactTable` directly (never reconstructing it from
-   untrusted rows), calls `pco_accept_manager` to independently reconstruct the
-   `guard_id`, policy digest, cleanup digest, provider dependency closure, and
-   `VcDescriptorV1` key from typed HIR inputs, and inserts a single-use guard
-   token into a private HIR attribute view. Both `pco_accept` and `pco_prepare`
-   reject Manager predicates outright.
+3. `pco_prepare_verified` (`compiler/pir/cbpir_emit.kova`) consumes both the
+   verifier-populated `DomainMap[String, VerifiedFactV1]` and the independent
+   live `DomainMap[u32, ManagerProviderAuthority]` registry populated directly
+   by `prove_manager` from discharged `ManagerEvidence` (never reconstructed
+   from candidate rows). `pco_accept_manager` checks every candidate provider
+   digest against the independent live provider authority, reconstructs
+   `guard_id`, `policy_digest`, `cleanup_digest`, and `VcDescriptorV1` key
+   exclusively from the independent provider authority (never self-referencing
+   candidate `evidence.*` digests), and inserts a single-use guard token into a
+   private HIR attribute view. Both `pco_accept` and `pco_prepare` reject
+   Manager predicates outright.
 4. `pco_take_managers` and `specialize_manager` (`compiler/pir/pco_manager.kova`)
    clone a private HIR table view (`private_manager_view`) and synthesize a
    compiler-private, prunable-local specialization named
