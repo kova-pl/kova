@@ -1084,9 +1084,13 @@ fn main() {
             _compile_c_obj(self.cc, c_file, c_obj, opt="-O2")
             env = _build_env(work, self.kova)
 
-            ir = self._run_kova(["check", str(k_file), "--emit-llvm", "--opt=0"], work, env).stdout
-            # Narrow extension attrs must be preserved on indirect extern "C" calls:
-            # bool/u8/u16 zeroext, i8/i16 signext.
+            ir = self._run_kova(
+                ["check", str(k_file), "--emit-llvm", "--opt=0", "--target=x86_64-unknown-linux-gnu"],
+                work,
+                env,
+            ).stdout
+            # Narrow extension attrs must be preserved on SysV/Darwin/Wasm indirect extern "C" calls
+            # (pir_lower_rt.cpp disables them on Linux AArch64 and Win64): bool/u8/u16 zeroext, i8/i16 signext.
             self.assertRegex(
                 ir,
                 r"call i64 %\w+\(i1 zeroext true, i8 zeroext -1, i16 zeroext -1, i8 signext (-1|%\w+), i16 signext (-1|%\w+)\)",
