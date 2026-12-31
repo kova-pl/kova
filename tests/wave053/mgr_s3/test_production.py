@@ -8,6 +8,11 @@ import subprocess
 import tempfile
 import unittest
 
+if __package__:
+    from . import exit_proofs
+else:
+    import exit_proofs
+
 
 ROOT = Path(__file__).resolve().parents[3]
 KOVA = Path(os.environ["KOVA_BIN"]).resolve()
@@ -17,7 +22,8 @@ Z3 = os.environ.get("Z3_BIN") or shutil.which("z3")
 # premise check. Ghost declarations alone do not cause verification.
 MODELS = "contracts/manager_models"
 PROVIDERS = {
-    MODELS: {"pool_release", "pool_reissue", "limit_empty", "limit_acquire",
+    MODELS: {"arena_allocate", "arena_reclaim", "dma_cancel", "dma_finish",
+             "pool_release", "pool_reissue", "limit_empty", "limit_acquire",
              "limit_publish", "limit_cancel", "limit_release",
              "debt_empty", "debt_issue", "debt_rotate", "queue_retirement",
              "debt_settle", "debt_destroy", "scope_reserve", "scope_initialize",
@@ -35,6 +41,10 @@ PROVIDERS = {
 # Change the implementation only. No new premise or weakened specification
 # is injected into the copied source.
 MUTANTS = [
+    (MODELS, "arena_allocate", "a.allocations.insert(id)", "a.allocations.remove(id)"),
+    (MODELS, "arena_reclaim", "a.ledger_charge -= returned", "a.ledger_charge -= 0"),
+    (MODELS, "dma_cancel", "d.waiter_attached = false", "d.waiter_attached = true"),
+    (MODELS, "dma_finish", "d.pinned = d.waiter_attached", "d.pinned = true"),
     (MODELS, "scope_reserve", "n.charged.insert(id)", "n.charged.remove(id)"),
     (MODELS, "scope_initialize", "n.initialized.insert(id)", "n.initialized.remove(id)"),
     (MODELS, "scope_commit", "n.child_ids.insert(id)", "n.child_ids.remove(id)"),
@@ -86,6 +96,78 @@ MUTANTS = [
 ]
 
 
+# Each deletion targets a unique site in the production input, before
+# projection. Multiple mutants for a function run as independent copies.
+EXITS = {
+    "task_exit": ("task/task", exit_proofs.task_exit, [
+        "drain_and_destroy_scope(guard)",
+        "drain_and_destroy_scope(context_address)",
+        "__free_state(guard)",
+        "keel_vthread_scope_destroy(guard.scope)",
+    ]),
+    "pool_slot": ("mem/object_pool", exit_proofs.pool_slot, [
+        ("fn clear(", "self.bump_and_recycle(idx)"),
+        "drop(move item)",
+    ]),
+    "pool_exit": ("mem/object_pool", exit_proofs.pool_exit, [
+        "pool.release_storage()",
+        "(*remaining).clear()",
+        "(*remaining).release_storage()",
+        "pool.clear()",
+        ("fn release_storage(", "__ledger_raw_release(self.ledger)"),
+    ]),
+    "arena_exit": ("mem/scope_arena", exit_proofs.arena_exit, [
+        "scope_state_destroy_storage(self.state)",
+        ("Drop for ScopeArena ", "scope_state_destroy_storage(unsafe { ptr.from_addr[*mut ScopeArenaState](st_addr) })"),
+        "keel_cleanup_register_owned(guard_node, destroy_cb, builtin.addr(self.state))",
+    ]),
+    "arena_unwind": ("mem/scope_arena", lambda s: exit_proofs.arena_exit(s, outer=True), [
+        "scope_state_destroy_storage(state)",
+        "scope_arena_drop_unwind(unsafe { ptr.from_addr[*mut ScopeArenaState](st_addr) })",
+    ]),
+    "dma_exit": ("io/transfer", exit_proofs.dma_exit, [
+        ("fn complete(move self,", "(move buffer).drop()"),
+        ("fn complete(move self,", "__free_state(node)"),
+        "self.phase = DmaTransferState.OrphanedCanceling",
+    ]),
+    "orphan_exit": ("io/transfer", lambda s: exit_proofs.dma_exit(s, orphan=True), [
+        "drop(move owner)",
+        "dma_abandon(self.node)",
+    ]),
+    "worker_exit": ("task/task", exit_proofs.worker_exit, [
+        ("fn run_task(", "limit_release_held(limiter)"),
+        ("fn run_task_always(", "defer __free_state(address)"),
+    ]),
+    "reserve_exit": ("task/task", exit_proofs.reserve_exit, [
+        "limit_release_reserved(state)",
+    ]),
+    "permit_exit": ("task/task", exit_proofs.permit_exit, [
+        "release_permit(job, true)",
+        ("fn abort_permit(", "release_permit(address, false)"),
+        "limit_release_held(header.limiter)",
+        "else { limit_release_reserved(header.limiter) }",
+    ]),
+    "cancel_exit": ("task/task", lambda s: exit_proofs.permit_exit(s, cancelled=True), [
+        "release_permit_canceled(handle)",
+        "limit_commit_reserved(limiter)",
+        "defer { if header.limiter != 0 { limit_release_reserved(header.limiter) } }",
+    ]),
+    "limiter_exit": ("task/task", exit_proofs.limiter_exit, [
+        "limit_release_slow(address)",
+        ("fn limit_release_slow(", "let next = manager_lemmas.return_slot(avail, max_c) | next_flags"),
+        ("fn limit_exit(", "limit_exit_n(address, 1)"),
+        "let _ = atomic_fetch_sub_u64(builtin.lossy_to[usize](address + counter_off), 1)",
+    ]),
+    "ticket_drop": ("task/debt_ticket", exit_proofs.ticket_drop, [
+        "if atomic_cmpxchg_i64_relaxed_failure(head, old, self.node, 0, .Release) { return }",
+    ]),
+    "debt_exit": ("task/debt_ticket", exit_proofs.debt_exit, [
+        ("fn destroy(move self)", "reconcile(mut s)"),
+        "discharge_amount(mut s.view, amount, retired)",
+    ]),
+}
+
+
 # Break the concrete call sites while leaving the proved functions intact.
 # Require a specific failed assertion or test result at the witness.
 RUNTIME_MUTANTS = [
@@ -113,7 +195,7 @@ def copy_sources(root):
         (root / dependency).symlink_to(ROOT / dependency, target_is_directory=True)
 
 
-def verify(root, module, function=None):
+def verify(root, module, function=None, *, negative=False):
     source = root / "std" / (module + ".kova")
     args = [KOVA, "verify", "--json", "--solver", Z3]
     if function:
@@ -121,10 +203,10 @@ def verify(root, module, function=None):
     env = dict(os.environ, KOVA_SOURCE_ROOT=str(root), KOVA_STD_DIR=str(root / "std"))
     result = subprocess.run([*args, source], cwd=root, env=env, text=True,
                             capture_output=True, timeout=300)
-    if result.returncode != (10 if function else 0):
+    if result.returncode != (10 if negative else 0):
         raise AssertionError((module, result.returncode, result.stderr[-800:], result.stdout[-800:]))
     data = json.loads(result.stdout)
-    if data["status"] != ("failed" if function else "proved"):
+    if data["status"] != ("failed" if negative else "proved"):
         raise AssertionError(data["summary"])
     if any(row["status"] not in {"proved", "failed"} for row in data["results"]):
         raise AssertionError(data["summary"])
@@ -132,6 +214,49 @@ def verify(root, module, function=None):
 
 
 class ProductionTests(unittest.TestCase):
+    def check_exits(self, cases, *, negative):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            copy_sources(root)
+            module = "contracts/production_exits"
+            path = root / "std" / (module + ".kova")
+            path.write_text("package std.contracts.production_exits\n" + "".join(cases.values()))
+            rows = verify(root, module, negative=negative)
+        self.assertEqual(set(cases), {r["function"] for r in rows})
+        for name in cases:
+            with self.subTest(function=name):
+                goals = [r for r in rows if r["function"] == name]
+                self.assertTrue(any(r["goal"] == "premise_consistency" and
+                                    r["status"] == "proved" for r in goals))
+                self.assertTrue(any(r["goal"].startswith("ensures") for r in goals))
+                failures = [r for r in goals if r["status"] == "failed"]
+                self.assertEqual(bool(failures), negative)
+                for failure in failures:
+                    self.assertTrue(failure["goal"].startswith("ensures"), failure)
+                    self.assertTrue(failure["counterexample"])
+
+    def test_production_exits(self):
+        cases = {}
+        for name, (provider, project, _) in EXITS.items():
+            source = exit_proofs.read_source(ROOT / "std" / (provider + ".kova"))
+            cases[name] = project(source)
+        self.check_exits(cases, negative=False)
+
+    def test_exit_mutations(self):
+        mutants = {}
+        for name, (provider, project, deletions) in EXITS.items():
+            source = exit_proofs.read_source(ROOT / "std" / (provider + ".kova"))
+            self.assertTrue(deletions, name)
+            for index, site in enumerate(deletions):
+                scope, call = site if isinstance(site, tuple) else (None, site)
+                body = exit_proofs.block(source, scope) if scope else source
+                self.assertEqual(source.count(body), 1, (name, scope))
+                self.assertEqual(body.count(call), 1, (name, call))
+                changed = source.replace(body, body.replace(call, ""))
+                mutant = f"{name}_skip_{index}"
+                mutants[mutant] = project(changed).replace(name, mutant)
+        self.check_exits(mutants, negative=True)
+
     def test_providers(self):
         env = dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std"))
         models = subprocess.run([KOVA, "check", "std/contracts/manager_models.kova"],
@@ -195,7 +320,7 @@ pub fn rotated_ticket(d: DebtModel) -> DebtModel {
                 self.assertTrue(any(g.startswith("ensures") for g in goals))
             path.write_text(source.replace("if d.live_tickets.is_empty() { return d.outstanding == 0",
                                            "if d.live_tickets.is_empty() { return true"))
-            rows = verify(root, MODELS, "orphan_debt")
+            rows = verify(root, MODELS, "orphan_debt", negative=True)
             self.assertTrue(any(r["goal"].startswith("ensures") and r["status"] == "failed"
                                 and r["counterexample"] for r in rows))
 
@@ -205,7 +330,7 @@ pub fn rotated_ticket(d: DebtModel) -> DebtModel {
             copy_sources(root)
             with (root / "std/contracts/manager_models.kova").open("a") as source:
                 source.write(client)
-            rows = verify(root, MODELS, function)
+            rows = verify(root, MODELS, function, negative=True)
             self.assertTrue(any(r["goal"] == "premise_consistency" and
                                 r["status"] == "proved" for r in rows))
             failures = [r for r in rows if r["status"] == "failed"]
@@ -255,7 +380,7 @@ pub fn duplicate(l: LimitModel) -> LimitModel {
                     self.assertEqual(body.count(before), 1)
                     path.write_text(original[:start] + body.replace(before, after) + original[end:])
                     try:
-                        rows = verify(root, module, name)
+                        rows = verify(root, module, name, negative=True)
                     finally:
                         path.write_text(original)
                     self.assertEqual({row["function"] for row in rows}, {name})

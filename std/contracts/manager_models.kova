@@ -4,7 +4,6 @@ import std.contracts.{old}
 import std.contracts.axioms.{GhostSet, GhostMap, axiom_suspend_barrier_valid}
 
 // Indexed by the owner, shared by all copies of its Manager handle.
-@ghost
 @invariant(
     self.live_bytes <= self.reserved_bytes &&
     self.reserved_bytes <= self.budget_bytes
@@ -21,34 +20,37 @@ pub struct ArenaModel {
     pub active_borrows: u64,
     pub dma_pins: u64,
     pub ledger_charge: u64,
-    pub allocations: GhostSet[u64],
+    @ghost pub allocations: GhostSet[u64],
 }
 
 // Charge is local to the owner. Chunk headers are charged to its ledger
 // but excluded from the payload budget.
-@ghost
 @requires(a.alive && !a.allocations.contains(id))
+@requires(a.live_objects < 18446744073709551615)
 @requires(used >= a.live_bytes && used <= reserved && reserved <= a.budget_bytes)
-@ensures(a.allocations.contains(id) && a.live_bytes == used)
+@ensures(a.allocations.contains(id) && a.live_objects == old(a.live_objects) + 1)
+@ensures(a.live_bytes == used && a.reserved_bytes == reserved && a.ledger_charge == charge)
 pub fn arena_allocate(mut a: ArenaModel, id: u64, used: u64, reserved: u64, charge: u64) {
-    a.allocations = a.allocations.insert(id)
+    ghost { a.allocations = a.allocations.insert(id) }
     a.live_objects += 1
     a.live_bytes = used
     a.reserved_bytes = reserved
     a.ledger_charge = charge
 }
 
-@ghost
 @requires(a.alive && a.active_borrows == 0 && a.dma_pins == 0)
 @requires(incarnation != a.incarnation && retained <= a.reserved_bytes && returned <= a.ledger_charge)
 @requires(incarnation != 0 || (retained == 0 && returned == a.ledger_charge))
 @requires(a.logical_epoch < 18446744073709551615)
 @ensures(a.live_objects == 0 && a.live_bytes == 0 && a.allocations.is_empty())
 @ensures(a.incarnation == incarnation && a.alive == (incarnation != 0))
+@ensures(a.logical_epoch == (if incarnation != 0 { old(a.logical_epoch) + 1 } else { old(a.logical_epoch) }))
+@ensures(a.reserved_bytes == retained && a.ledger_charge == old(a.ledger_charge) - returned)
+@ensures(a.alive || (a.ledger_charge == 0 && a.reserved_bytes == 0))
 pub fn arena_reclaim(mut a: ArenaModel, incarnation: u64, retained: u64, returned: u64) {
     a.live_bytes = 0
     a.live_objects = 0
-    a.allocations = GhostSet[u64].empty()
+    ghost { a.allocations = GhostSet[u64].empty() }
     a.reserved_bytes = retained
     a.ledger_charge -= returned
     a.incarnation = incarnation
@@ -559,7 +561,6 @@ pub fn limit_release(l: LimitModel, id: u64) -> LimitModel {
     return n
 }
 
-@ghost
 pub struct DmaModel {
     pub operation_id: u64,
     pub arena_owner: u64,
@@ -577,17 +578,17 @@ pub fn can_reclaim(a: ArenaModel, dependent_tasks: u64, transfers: u64) -> bool 
     return a.active_borrows == 0 && a.dma_pins == 0 && dependent_tasks == 0 && transfers == 0
 }
 
-@ghost
 @requires(d.submitted && d.pinned && !d.final_completion)
-@ensures(d.pinned && !d.waiter_attached && d.cancel_requested && !d.final_completion)
+@ensures(d.submitted && d.pinned && !d.waiter_attached && d.cancel_requested && !d.final_completion)
+@ensures(d.operation_id == old(d.operation_id) && d.owner_token == old(d.owner_token))
 pub fn dma_cancel(mut d: DmaModel) {
     d.waiter_attached = false
     d.cancel_requested = true
 }
 
-@ghost
-@requires(d.submitted && d.pinned && !d.final_completion && d.operation_id == operation)
-@ensures(d.final_completion && !d.submitted && d.pinned == d.waiter_attached)
+@requires(d.submitted && d.pinned && !d.final_completion && d.operation_id == operation && operation != 0)
+@ensures(d.final_completion && !d.submitted && d.pinned == old(d.waiter_attached))
+@ensures(d.operation_id == operation && d.owner_token == old(d.owner_token))
 pub fn dma_finish(mut d: DmaModel, operation: u64) {
     d.submitted = false
     d.final_completion = true
