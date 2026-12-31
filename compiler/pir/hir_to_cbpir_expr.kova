@@ -2140,13 +2140,38 @@ fn h2c_lower_expr_with_tail_type(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u
             let mut unreach_hit = CBPIR_NONE
             let mut ai: i64 = 0
             while ai < alen {
-                let ra = h2c_lower_expr(mut ctx, pb, ctx.hir.extra_u32.index_get(astart + ai))?
+                let ae_id = ctx.hir.extra_u32.index_get(astart + ai)
+                let mut param_hir_ty: TypeId = HIR_NONE
+                let mut param_scoped_mut = false
+                if ai < hir_i64(tm.param_len) {
+                    let pm = ctx.hir.params.index_get(hir_i64(tm.param_start) + ai)
+                    param_hir_ty = pm.type_id
+                    if !pm.is_self && pm.is_mut && !pm.is_move {
+                        param_scoped_mut = true
+                    }
+                }
+                let ra = h2c_lower_expr_with_expected(mut ctx, pb, ae_id, if ai == 0 { HIR_NONE } else { param_hir_ty })?
+                let mut aval = ra.0
                 pb = ra.1
-                if h2c_is_unreachable_inst(ctx, pb, ra.0) {
-                    unreach_hit = ra.0
+                if h2c_is_unreachable_inst(ctx, pb, aval) {
+                    unreach_hit = aval
                     break
                 }
-                arg_vals.push(ra.0)
+                if param_scoped_mut {
+                    let ae_row = ctx.hir.exprs.index_get(hir_i64(ae_id))
+                    let base_hir_ty = if param_hir_ty != HIR_NONE && !ctx.hir.pool.is_error_or_unknown(param_hir_ty) {
+                        param_hir_ty
+                    } else {
+                        ae_row.type_id
+                    }
+                    let pmut_ty = h2c_mut_arg_ptr_type(mut ctx, h2c_map_ty(ctx, base_hir_ty))?
+                    if (ae_row.flags & HIR_EFLAG_MUT_ARG) == 0 {
+                        aval = pb.emit_val(CBPIR_OP_ALLOCA, CBPIR_IF_AUX_A, pmut_ty, aval, 0, 0, e.span)
+                    } else {
+                        aval = pb.emit_val(CBPIR_OP_ADDR_LOCAL, CBPIR_IF_AUX_A, pmut_ty, aval, 1, 0, e.span)
+                    }
+                }
+                arg_vals.push(aval)
                 ai += 1
             }
             if unreach_hit != CBPIR_NONE {
