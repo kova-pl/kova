@@ -7,6 +7,7 @@ import std.time.{Duration}
 import obsd_main
 import obs_session_pool
 import obs_manifest_cache
+import obs_audit_queue
 import obs_client
 import obs_server
 import obs_mtls
@@ -125,8 +126,9 @@ fn e2e_client(path: String) -> i64 {
         uds_dir: path, audit_log: path + "/route.jsonl", max_instances: 64, max_tokens: 16384 }
     let manifests = obsd_discovery(directory, 8); defer manifests.destroy()
     let targets = obsd_targets(); defer targets.destroy()
+    let writer = obs_audit_writer(options.audit_log); defer writer.destroy()
     let Some(routed) = obsd_dispatch(directory, options, "reader", ObsFrame { opcode: 1, flags: OBS_SERVER_INSTANCE_ROUTE, request_id: 72, status: OBS_OK, payload: route },
-        builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) + 2000000000, targets, manifests) else { assert_msg(false, "routed manifest"); return 1 }; defer routed.payload.drop()
+        builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) + 2000000000, targets, manifests, writer.queue, SessionToken { slot: 0, generation: 1 }) else { assert_msg(false, "routed manifest"); return 1 }; defer routed.payload.drop()
     assert_eq(routed.status, OBS_OK); assert_msg(routed.payload.eq(manifest), "daemon forwards authenticated UDS reply")
     assert_msg(contains(unsafe { keel_read_file(options.audit_log) }, "\"request_id\":72"), "routed request audited")
     assert_eq(unsafe { chmod(path + "/control.sock", 438) }, builtin.truncate[i32](0))

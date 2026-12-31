@@ -1,0 +1,157 @@
+package kova_stage1
+
+import obs_session_pool
+import obs_audit
+import std.bytes.{Bytes}
+import std.mem.{ArenaMgr, ByteSize, __alloc_state, __free_state}
+import std.text.{byte_at, byte_len, ends_with}
+
+pub struct AuditItem {
+    pub audit_seq: u64, pub request_id: u64, pub session: SessionToken,
+    pub target_generation: u64, pub phase: u8, pub required: bool,
+    pub length: u16, pub payload: [2048]u8,
+}
+pub struct AuditAck {
+    pub audit_seq: u64, pub durable: bool, pub error_code: i32, pub committed_offset: u64,
+}
+const OBS_AUDIT_READ: u8 = 0
+const OBS_AUDIT_PENDING: u8 = 1
+const OBS_AUDIT_TERMINAL: u8 = 2
+const OBS_AUDIT_RECOVERY: u8 = 3
+struct AuditCursor { published: u64, completed: u64, stopping: bool, poisoned: bool, }
+struct AuditQueue {
+    monitor: ObsdMonitor, items: i64, acks: i64, cursor: i64, path: String,
+}
+struct AuditWriter { queue: AuditQueue, thread: usize, context: i64, }
+
+fn obs_audit_queue(path: String) -> AuditQueue {
+    let items = __alloc_state(1024 * builtin.size_of[AuditItem]())
+    let acks = __alloc_state(1024 * builtin.size_of[AuditAck]())
+    let cursor = __alloc_state(builtin.size_of[AuditCursor]())
+    assert_msg(items != 0 && acks != 0 && cursor != 0, "obsd audit queue allocation")
+    unsafe { ptr_store[AuditCursor](cursor, 0, AuditCursor { published: 0, completed: 0, stopping: false, poisoned: false }) }
+    return AuditQueue { monitor: obsd_monitor(), items: items, acks: acks, cursor: cursor, path: path }
+}
+fn obs_audit_writer(path: String) -> AuditWriter {
+    let queue = obs_audit_queue(path)
+    let context = __alloc_state(builtin.size_of[AuditQueue]())
+    assert_msg(context != 0, "obsd writer allocation")
+    unsafe { ptr_store[AuditQueue](context, 0, queue) }
+    let entry: extern "C" fn(i64) = |address: i64| {
+        let work = unsafe { ptr_load[AuditQueue](address, 0) }
+        while obs_audit_drain(work) {}
+    }
+    let mut thread: usize = 0
+    if !unsafe { keel_os_thread_start(builtin.stack_addr(thread), entry, context) } { thread = 0 }
+    return AuditWriter { queue: queue, thread: thread, context: context }
+}
+impl AuditWriter {
+    fn destroy(self) {
+        let queue = self.queue
+        queue.monitor.lock()
+        let mut cursor = unsafe { ptr_load[AuditCursor](queue.cursor, 0) }
+        cursor.stopping = true
+        unsafe { ptr_store[AuditCursor](queue.cursor, 0, cursor) }
+        queue.monitor.wake(); queue.monitor.unlock()
+        if self.thread != 0 { unsafe { keel_os_thread_join(self.thread) } }
+        queue.destroy(); __free_state(self.context)
+    }
+}
+fn audit_index(seq: u64) -> i64 { return builtin.lossy_to[i64](seq % 1024) }
+impl AuditQueue {
+    fn destroy(self) {
+        self.monitor.destroy(); __free_state(self.cursor); __free_state(self.items); __free_state(self.acks)
+    }
+    fn enqueue(self, session: SessionToken, id: u64, generation: u64, phase: u8, record: String) -> u64 {
+        if byte_len(record) > 2048 || !obs_audit_record_valid(record) { return 0 }
+        let mut item = AuditItem { audit_seq: 0, request_id: id, session: session, target_generation: generation,
+            phase: phase, required: phase != OBS_AUDIT_READ, length: builtin.lossy_to[u16](byte_len(record)), payload: [0; 2048] }
+        for i in 0..byte_len(record) { item.payload[i] = builtin.truncate[u8](byte_at(record, i)) }
+        self.monitor.lock(); defer self.monitor.unlock()
+        let mut cursor = unsafe { ptr_load[AuditCursor](self.cursor, 0) }
+        let capacity: u64 = if phase >= OBS_AUDIT_TERMINAL { 1024 } else { 960 }
+        if cursor.stopping || cursor.poisoned || cursor.published - cursor.completed >= capacity { return 0 }
+        cursor.published += 1
+        item.audit_seq = cursor.published
+        unsafe {
+            ptr_store[AuditItem](self.items, audit_index(item.audit_seq), item)
+            ptr_store[AuditCursor](self.cursor, 0, cursor)
+        }
+        self.monitor.wake()
+        return item.audit_seq
+    }
+    fn acknowledge(self, seq: u64, deadline: u64) -> Option[AuditAck] {
+        if seq == 0 { return None }
+        self.monitor.lock(); defer self.monitor.unlock()
+        while obsd_now() < deadline {
+            let cursor = unsafe { ptr_load[AuditCursor](self.cursor, 0) }
+            if cursor.completed >= seq {
+                let ack = unsafe { ptr_load[AuditAck](self.acks, audit_index(seq)) }
+                if ack.audit_seq != seq { return None }
+                return Some(ack)
+            }
+            self.monitor.wait(deadline)
+        }
+        return None
+    }
+    fn append(self, session: SessionToken, id: u64, generation: u64, phase: u8, record: String) -> bool {
+        let until = obsd_now() + (if phase == OBS_AUDIT_READ { 20000000 } else { 250000000 })
+        let seq = self.enqueue(session, id, generation, phase, record)
+        let Some(ack) = self.acknowledge(seq, until) else { return false }
+        return ack.durable
+    }
+}
+
+// A published slot is immutable until completed advances. Only this thread
+// touches a descriptor. Each batch reopens the pinned directory and leaf,
+// making rotation a normal identity check rather than a descriptor handoff.
+fn obs_audit_batch(queue: AuditQueue, first: u64, count: i64) -> i64 {
+    let mut bytes = Bytes.try_with_capacity(count * 2048) catch { return -1 }
+    for i in 0..count {
+        let seq = first + builtin.lossy_to[u64](i)
+        let item = unsafe { ptr_load[AuditItem](queue.items, audit_index(seq)) }
+        if item.audit_seq != seq { return -2 }
+        for j in 0..builtin.to[i64](item.length) { bytes.push_byte(item.payload[j]) catch { return -1 } }
+    }
+    let batch = bytes.to_str() catch { return -1 }
+    return obsd_commit_batch(queue.path, batch)
+}
+fn obs_audit_drain(queue: AuditQueue) -> bool {
+    queue.monitor.lock()
+    let mut state = unsafe { ptr_load[AuditCursor](queue.cursor, 0) }
+    while state.published == state.completed && !state.stopping {
+        queue.monitor.wait(0)
+        state = unsafe { ptr_load[AuditCursor](queue.cursor, 0) }
+    }
+    if state.published == state.completed { queue.monitor.unlock(); return false }
+    let until = obsd_now() + 2000000
+    while state.published - state.completed < 32 && !state.stopping && obsd_now() < until {
+        queue.monitor.wait(until)
+        state = unsafe { ptr_load[AuditCursor](queue.cursor, 0) }
+    }
+    let pending = state.published - state.completed
+    let count = if pending > 32 { 32 } else { builtin.lossy_to[i64](pending) }
+    let first = state.completed + 1
+    queue.monitor.unlock()
+    let mut end = -2
+    if !state.poisoned {
+        let arena = ArenaMgr.create(ByteSize.b(1048576))
+        with (mem: arena) { end = obs_audit_batch(queue, first, count) }
+        arena.destroy()
+    }
+    queue.monitor.lock(); defer queue.monitor.unlock()
+    state = unsafe { ptr_load[AuditCursor](queue.cursor, 0) }
+    if end == -2 { state.poisoned = true }
+    let mut offset = if end < 0 { 0 } else { builtin.lossy_to[u64](end) }
+    for i in 0..count {
+        let seq = first + builtin.lossy_to[u64](count - i - 1)
+        let ack = AuditAck { audit_seq: seq, durable: end >= 0,
+            error_code: if end < 0 { builtin.lossy_to[i32](end) } else { 0 }, committed_offset: offset }
+        unsafe { ptr_store[AuditAck](queue.acks, audit_index(seq), ack) }
+        if end >= 0 { offset -= builtin.to[u64](unsafe { ptr_load[AuditItem](queue.items, audit_index(seq)) }.length) }
+    }
+    state.completed += builtin.lossy_to[u64](count)
+    unsafe { ptr_store[AuditCursor](queue.cursor, 0, state) }
+    queue.monitor.wake()
+    return true
+}
