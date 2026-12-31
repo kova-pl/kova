@@ -22,7 +22,7 @@ package stage1.verify.verify_driver
 
 import stage1.verify_cache.{read_proved, publish_proved}
 import stage1.verify.repro.{collection_queries, decode_arguments, ReproSite, repro_site, replay_source, ReproResult}
-import stage1.verify.proof_api.{VerifiedFactTable, ProofKind}
+import stage1.verify.proof_api.{VerifiedFactTable, ProofKind, VerificationCoverage, DimensionVerdict}
 import stage1.verify.proof_admission.{admit_operations, CompilerProofEnvironment}
 import stage1.verify.evidence_fallback.{verify_is_rule_revoked}
 import stage1.verify.proof_session.{ProofSession, proof_annotations, proof_frame, proof_key, verify_function, save_function, open_session_pool, close_session_pool, verify_vc_pooled}
@@ -39,10 +39,11 @@ import stage1.verify.hir_to_smt.{
     BuiltinAssumeRecord, DebugGuardRecord, FnParamSpec, FnVerifyBundle,
     TrustedPremiseRecord, UsedAxiomRecord, VERIFY_AXIOM_KERNEL_VERSION,
     VerifyVcGoal,
-    hir_fn_has_contracts, hir_fn_fingerprint,
+    reduce_coverage, hir_fn_has_contracts, hir_fn_fingerprint,
 }
 import stage1.verify.smt_emit.{smt_sanitize_ident}
 import stage1.verify.verify_receipt.{
+    dimension_name, coverage_json, coverage_binding, write_solver_telemetry,
     projected_fact_digest, FrameworkEvidence, empty_framework_evidence, write_framework_fields, framework_digest, format_framework_text,
     ParsedVerifyReceipt, VERIFY_RECEIPT_SCHEMA, VERIFY_VERIFIER_VERSION,
     VerifyIdentity, VerifyInvalidation, VerifyLiveCounts,
@@ -53,6 +54,8 @@ import stage1.verify.verify_receipt.{
     verify_fmt_tcb_axiom_line, verify_fmt_tcb_tep_line,
     verify_parse_receipt_json, verify_parse_receipt_json_for_check, verify_write_shared_receipt_fields,
 }
+import stage1.verify.z3_scheduler.{SolverTelemetry, solver_telemetry, budget_for, scheduler_config, script_class}
+import stage1.verify.z3_pool.{z3_smt2_classify}
 import stage1.verify.z3_runner.{
     CounterexampleBinding,
     VERIFY_STATUS_EMITTED, VERIFY_STATUS_FAILED, VERIFY_STATUS_MISSING_SOLVER,
@@ -225,6 +228,7 @@ impl TargetReplayReport {
 }
 
 pub struct VerifyTargetReport {
+    pub coverage: VerificationCoverage,
     pub fn_name: String,
     pub ret_type: String,
     pub file: String,
@@ -329,6 +333,13 @@ impl VerifyGoalReport {
 }
 
 pub struct VerifyReport {
+    pub telemetry: SolverTelemetry,
+    pub solver_ms: i64 = 0,
+    pub model_ms: i64 = 0,
+    pub shrink_ms: i64 = 0,
+    pub cached_goals: i64 = 0,
+    pub admission_solved: i64 = 0,
+    pub admission_reused: i64 = 0,
     pub cache_root: String = "",
     pub compiler_digest: String = "",
     pub solver_digest: String = "",
@@ -391,6 +402,7 @@ pub struct VerifyReport {
 impl VerifyReport {
     pub fn new() -> VerifyReport {
         return VerifyReport {
+            telemetry: solver_telemetry(),
             framework: empty_framework_evidence(),
             exit_code: VERIFY_EXIT_OK,
             solver_resolved: "",
@@ -611,6 +623,14 @@ pub fn verify_selected(hir: TypedHir, f: HirFunc, contracts: DomainVec[HirContra
         (opts.all_concrete || hir_fn_has_contracts(contracts, f.def_id, hir, loop_owners))
 }
 
+fn goal_dimension(status: i64) -> DimensionVerdict {
+    if status == VERIFY_STATUS_PROVED { return DimensionVerdict.Proved }
+    if status == VERIFY_STATUS_FAILED { return DimensionVerdict.Failed }
+    if status == VERIFY_STATUS_TIMEOUT { return DimensionVerdict.Timeout }
+    if status == VERIFY_STATUS_UNKNOWN { return DimensionVerdict.Unknown }
+    return DimensionVerdict.Error
+}
+
 pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                       loop_owners: DomainMap[i64, u32], graph: SemanticGraph,
                       file_paths: DomainVec[String], streams: DomainVec[SyntaxTokenStream], opts: VerifyOptions,
@@ -731,6 +751,8 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
         let mut proof = verify_function(session, key, hir, f, contracts, fpath, streams,
             !export_only && !checking_receipt && opts.emit_smt2_dir == "")
         let bundle = proof.bundle
+        let statuses = DomainVec[DimensionVerdict].new()
+        defer statuses.drop()
         let restored = proof.is_restored()
         if restored { report.function_hits += 1 }
         report.target_fn_fingerprints.push(semantic_field(symbol))
@@ -896,6 +918,7 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                 replay: TargetReplayReport.not_run(),
             })
             report.targets.push(VerifyTargetReport {
+                coverage: reduce_coverage(bundle, statuses),
                 fn_name: fname,
                 ret_type: bundle.ret_type_name,
                 file: fpath,
@@ -1007,6 +1030,25 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
             let st_code = if contradictory { VERIFY_STATUS_FAILED }
                 else if premise && zres.status == VERIFY_STATUS_FAILED { VERIFY_STATUS_PROVED }
                 else { zres.status }
+            statuses.push(goal_dimension(st_code))
+            if restored || vc_hit { report.cached_goals += 1 }
+            else if zres.raw_verdict == "rejected" { report.telemetry.rejected += 1 }
+            else {
+                let (mode, _) = z3_smt2_classify(g.smt2)
+                let budget = budget_for(scheduler_config(pool.max_workers), script_class(g.smt2))
+                report.telemetry.launched += 1
+                report.telemetry.completed += 1
+                report.telemetry.max_running = 1
+                if budget.memory_mib > report.telemetry.peak_reserved_mib { report.telemetry.peak_reserved_mib = budget.memory_mib }
+                if mode != "pool" { report.telemetry.fallback += 1 }
+                if st_code == VERIFY_STATUS_TIMEOUT { report.telemetry.timed_out += 1 }
+                if st_code == VERIFY_STATUS_SOLVER_ERROR { report.telemetry.poisoned += 1 }
+                report.solver_ms += zres.elapsed_ms
+                if let Some(w) = zres.witness {
+                    report.model_ms += w.extraction_ms
+                    report.shrink_ms += w.shrink_ms
+                }
+            }
             let raw_v = zres.raw_verdict
             let raw_out = zres.raw_output
             let el_ms = zres.elapsed_ms
@@ -1114,7 +1156,24 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
         } else {
             "unproved"
         }
+        // Legacy report records omit origins. Regenerate the inventory before
+        // projecting cached results, without granting authority to the cache.
+        let coverage = if restored {
+            let current = verify_function(session, key, hir, f, contracts, fpath, streams, false)
+            defer current.destroy()
+            let mut matches = current.bundle.goals.len() == bundle.goals.len()
+            if matches {
+                for j in 0..bundle.goals.len() {
+                    let a = bundle.goals.index_get(j)
+                    let b = current.bundle.goals.index_get(j)
+                    if a.kind != b.kind || a.semantic_smt != b.semantic_smt || a.goal_name != b.goal_name { matches = false }
+                }
+            }
+            if !matches { statuses.clear() }
+            reduce_coverage(current.bundle, statuses)
+        } else { reduce_coverage(bundle, statuses) }
         report.targets.push(VerifyTargetReport {
+            coverage: coverage,
             fn_name: fname,
             ret_type: bundle.ret_type_name,
             file: fpath,
@@ -1159,6 +1218,8 @@ pub fn verify_admit(hir: TypedHir, contracts: DomainVec[HirContract], loop_owner
     }
     let snapshot = admit_operations(hir, contracts, env, Some(ids)) catch { return report }
     defer snapshot.operations.drop()
+    report.admission_solved += snapshot.solved
+    report.admission_reused += snapshot.reused
     let groups = DomainMap[i64, i64].new()
     defer groups.drop()
     for row in snapshot.operations {
@@ -1317,7 +1378,16 @@ pub fn verify_format_human(report: VerifyReport) -> String {
     let mut count: i64 = 0
     for group in report.pco_functions { count += group.facts.len() }
     let facts = if count == 0 { "" } else { f"Verified safety facts: {count}\n" }
-    return verify_solver_text(report) + facts + format_framework_text(report.framework)
+    let mut details = ""
+    for t in report.targets {
+        let c = t.coverage
+        details = details + "Coverage " + t.fn_name + " functional=" + dimension_name(c.functional.verdict) +
+            " safety=" + dimension_name(c.runtime_safety.verdict) + " termination=" + dimension_name(c.termination.verdict) +
+            " cleanup=" + dimension_name(c.cleanup_order.verdict) + " resources=" + dimension_name(c.resource_effects.verdict) +
+            " concurrency=" + dimension_name(c.concurrency.verdict) + "\n"
+    }
+    let telemetry = f"Solver launched={report.telemetry.launched} cached={report.cached_goals} admission_solved={report.admission_solved} admission_reused={report.admission_reused}\n"
+    return verify_solver_text(report) + facts + details + telemetry + format_framework_text(report.framework)
 }
 
 fn verify_solver_text(report: VerifyReport) -> String {
@@ -1624,6 +1694,7 @@ fn verify_write_tcb_and_evidence(mut jb: JsonBuilder, report: VerifyReport, fact
         ti += 1
         jb.begin_object()
         jb.field_str("function", t.fn_name)
+        jb.field_raw("coverage", coverage_json(t.coverage))
         jb.field_str("ret_type", t.ret_type)
         jb.field_str("file", t.file)
         jb.field_i64("line", t.line)
@@ -1681,6 +1752,8 @@ fn verify_write_tcb_and_evidence(mut jb: JsonBuilder, report: VerifyReport, fact
 }
 
 fn verify_write_summary_and_audits(mut jb: JsonBuilder, report: VerifyReport) -> void {
+    write_solver_telemetry(jb, report.telemetry, report.solver_ms, report.model_ms, report.shrink_ms,
+        report.cached_goals, report.admission_solved, report.admission_reused)
     jb.begin_field_object("summary")
     jb.field_i64("functions", report.functions_checked)
     jb.field_i64("goals_total", report.goals_total)
@@ -1849,7 +1922,7 @@ fn verify_compute_report_tcb_evidence_digest(report: VerifyReport, fact_digest: 
             t.verdict, t.raw_verdict, t.solver_version, t.goals_total, t.goals_proved,
             t.goals_failed, t.trusted_premise_count, t.builtin_assume_count,
             t.debug_guard_count, t.model_divergence, t_ax_syms, t.trusted_entry_points,
-        ))
+        ) + coverage_binding(coverage_json(t.coverage)))
     }
 
     let dg_lines = DomainVec[String].with_capacity(report.debug_guards.len())

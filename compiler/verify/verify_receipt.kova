@@ -6,6 +6,8 @@
 //! introducing a second verifier.
 package stage1.verify.verify_receipt
 
+import stage1.verify.proof_api.{DimensionCoverage, DimensionVerdict, VerificationCoverage}
+import stage1.verify.z3_scheduler.{SolverTelemetry}
 import stage1.verify.evidence_fallback.{verify_is_rule_revoked}
 import stage1.build_dag_json.{build_canonical_json, build_json_raw, build_json_text}
 import stage1.storage.vec.{DomainVec}
@@ -923,6 +925,7 @@ fn parse_one_target_entry(cursor: JsonCursor, t_ax_syms: DomainVec[String], t_te
     let mut ba_count: i64 = 0
     let mut dg_count: i64 = 0
     let mut model_div = false
+    let mut coverage = ""
     while true {
         let Some(tk) = (cursor.next_object_field()?) else { break }
         if tk == "function" { fn_name = cursor.read_string()? }
@@ -940,6 +943,10 @@ fn parse_one_target_entry(cursor: JsonCursor, t_ax_syms: DomainVec[String], t_te
         else if tk == "goals_failed" { goals_failed = cursor.read_i64()? }
         else if tk == "trusted_premise_count" { tp_count = cursor.read_i64()? }
         else if tk == "builtin_assume_count" { ba_count = cursor.read_i64()? }
+        else if tk == "coverage" {
+            if coverage != "" { return Err(JsonDecodeErr.InvalidSyntax) }
+            coverage = coverage_binding(cursor.read_raw_value()?)
+        }
         else if tk == "debug_guard_count" { dg_count = cursor.read_i64()? }
         else if tk == "model_divergence" { model_div = cursor.read_bool()? }
         else if tk == "used_axioms" {
@@ -965,7 +972,7 @@ fn parse_one_target_entry(cursor: JsonCursor, t_ax_syms: DomainVec[String], t_te
         fn_name, ret_type, file, line, col, proof_mode, trust_mode, verdict,
         raw_verdict, solver_version, goals_total, goals_proved, goals_failed,
         tp_count, ba_count, dg_count, model_div, t_ax_syms, t_teps,
-    ))
+    ) + coverage)
 }
 
 fn parse_receipt_fields(
@@ -1706,4 +1713,70 @@ pub fn framework_projection(raw: String) -> Result[String, String] {
     }
     b.end_object()
     return Ok(b.finish())
+}
+
+pub fn dimension_name(v: DimensionVerdict) -> String {
+    if v == DimensionVerdict.NotApplicable { return "not_applicable" }
+    if v == DimensionVerdict.NotRequested { return "not_requested" }
+    if v == DimensionVerdict.Proved { return "proved" }
+    if v == DimensionVerdict.Bounded { return "bounded" }
+    if v == DimensionVerdict.Premised { return "premised" }
+    if v == DimensionVerdict.Failed { return "failed" }
+    if v == DimensionVerdict.Unknown { return "unknown" }
+    if v == DimensionVerdict.Timeout { return "timeout" }
+    if v == DimensionVerdict.Unsupported { return "unsupported" }
+    return "error"
+}
+
+fn write_dimension(mut b: JsonBuilder, name: String, d: DimensionCoverage) {
+    b.begin_field_object(name)
+    b.field_str("verdict", dimension_name(d.verdict))
+    b.field_i64("expected", d.expected)
+    b.field_i64("generated", d.generated)
+    b.field_i64("discharged", d.discharged)
+    b.field_i64("failed", d.failed)
+    b.field_i64("incomplete", d.incomplete)
+    b.field_str("reason", d.reason)
+    b.end_object()
+}
+
+pub fn coverage_json(c: VerificationCoverage) -> String {
+    let mut b = JsonBuilder.create()
+    defer b.close()
+    b.begin_object()
+    write_dimension(b, "functional", c.functional)
+    write_dimension(b, "runtime_safety", c.runtime_safety)
+    write_dimension(b, "termination", c.termination)
+    write_dimension(b, "cleanup_order", c.cleanup_order)
+    write_dimension(b, "resource_effects", c.resource_effects)
+    write_dimension(b, "concurrency", c.concurrency)
+    b.end_object()
+    return b.finish()
+}
+
+// Coverage belongs to the logical receipt digest. Scheduling and elapsed
+// time are invocation diagnostics and must not perturb that projection.
+pub fn coverage_binding(raw: String) -> String {
+    let canonical = build_canonical_json(raw) catch { return "/invalid-coverage" }
+    return "/coverage/" + sha256_hex(canonical)
+}
+
+pub fn write_solver_telemetry(mut b: JsonBuilder, t: SolverTelemetry, elapsed: i64,
+        model: i64, shrink: i64, cached: i64, solved: i64, reused: i64) {
+    b.begin_field_object("solver_telemetry")
+    b.field_i64("launched", t.launched)
+    b.field_i64("completed", t.completed)
+    b.field_i64("rejected", t.rejected)
+    b.field_i64("timed_out", t.timed_out)
+    b.field_i64("fallback", t.fallback)
+    b.field_i64("poisoned", t.poisoned)
+    b.field_i64("max_running", t.max_running)
+    b.field_i64("peak_reserved_mib", t.peak_reserved_mib)
+    b.field_i64("elapsed_ms", elapsed)
+    b.field_i64("model_ms", model)
+    b.field_i64("shrink_ms", shrink)
+    b.field_i64("cached_goals", cached)
+    b.field_i64("admission_solved", solved)
+    b.field_i64("admission_reused", reused)
+    b.end_object()
 }
