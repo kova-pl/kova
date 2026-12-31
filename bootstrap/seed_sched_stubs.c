@@ -422,6 +422,15 @@ int32_t kova_sl_arm_completion(void* owner, void* cancel, int64_t deadline,
     (void)owner; (void)cancel; (void)deadline; (void)op; (void)ctx; (void)state; (void)out_deadline;
     abort();
 }
+int32_t kova_sl_arm_resource_predicate(uintptr_t owner, uintptr_t callback, uintptr_t first,
+                                       uintptr_t second, uintptr_t third,
+                                       void* cancel, int64_t deadline, bool fast, bool lock_wait,
+                                       void* op, void* ctx, void* state, uint64_t* out_deadline) {
+    (void)owner; (void)callback; (void)first; (void)second; (void)third;
+    (void)cancel; (void)deadline; (void)fast; (void)lock_wait;
+    (void)op; (void)ctx; (void)state; (void)out_deadline;
+    abort();
+}
 int32_t kova_sl_arm_oneshot(void* ch, int64_t* out_slot, void* cancel, int64_t deadline,
                             void* op, void* ctx, void* state, uint64_t* out_deadline) {
     (void)ch; (void)out_slot; (void)cancel; (void)deadline; (void)op; (void)ctx; (void)state; (void)out_deadline;
