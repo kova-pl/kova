@@ -1,0 +1,567 @@
+//! Orthogonal 2D x86_64 ABI policy and LLVM-FCA leaf flattening/assignment.
+//!
+//! Verified empirically against LLVM 23.1.6 (`llc -mtriple=x86_64-unknown-linux-gnu`
+//! and `llc -mtriple=x86_64-pc-windows-msvc`) and `compiler/backend/llvm/bridge/pir_types.cpp`:
+//! - `%keel.text = { ptr, ptr, i32, [4 x i8], [0 x i64] }` flattens to 7 scalar leaves
+//!   (SysV FCA: `RDI, RSI, EDX, CL, R8B, R9B, [rsp+0]`; Win64 FCA: slots `0..6`).
+//! - Raw LLVM-FCA returns use `RetCC_X86_64_C`: up to 3 GPRs (`RAX, RDX, RCX`) and
+//!   up to 2 XMMs (`XMM0, XMM1`). A 4th GPR leaf demotes the ENTIRE return to `sret`
+//!   (`RDI` on SysV, `RCX` on Win64, returned in `RAX`). A 3rd FP leaf spills to x87
+//!   `ST(0)` and is explicitly rejected via `DirectError.Fallback`.
+//! - Aggregates >64B follow `pir_lower.cpp::rewrite_large_aggregates` (`ptr`/`sret`).
+//! - Inside FCA aggregates, `i128`/`u128` splits into two plain `i64` leaves with no
+//!   `split` flag and no rollback. Top-level standalone `i128`/`u128` at the SysV 5-GPR
+//!   boundary (`gp == 5`) spills to a 16B-aligned stack slot while leaving `R9` free.
+
+package stage1.direct_x86_64.x64_fca
+
+import stage1.direct_common.direct_cbpir.{
+    CbpirCursor, StructPhysicalField, direct_data_layout_for_abi, enum_tag_size,
+}
+import stage1.direct_common.direct_types.{DirectAbi, DirectError, align_up, u32_to_i64}
+import stage1.direct_x86_64.x64_abi.{
+    X64_WIN64_SHADOW_BYTES, x64_arg_gpr, x64_arg_xmm, x64_sret_gpr,
+}
+import stage1.direct_x86_64.x64_isa.{
+    X64Reg, X64Xmm, reg_rax, reg_rcx, reg_rdi, reg_rdx, xmm_0, xmm_1,
+}
+import stage1.pir.cbpir_format.{
+    CBPIR_FN_EXTERN, CBPIR_FN_SL_ENTRY, CBPIR_NONE, CBPIR_TYF_PACKED, CBPIR_TYF_TRANSPARENT,
+    CBPIR_TY_ARRAY, CBPIR_TY_BOOL, CBPIR_TY_BYTES, CBPIR_TY_CHAR, CBPIR_TY_CLOSURE, CBPIR_TY_DYN,
+    CBPIR_TY_ENUM, CBPIR_TY_ERRUNION, CBPIR_TY_F32, CBPIR_TY_F64, CBPIR_TY_I128, CBPIR_TY_I16,
+    CBPIR_TY_I32, CBPIR_TY_I64, CBPIR_TY_I8, CBPIR_TY_ISIZE, CBPIR_TY_OPT, CBPIR_TY_RES,
+    CBPIR_TY_SLICE, CBPIR_TY_SLICE_MUT, CBPIR_TY_STRING, CBPIR_TY_STRUCT, CBPIR_TY_U128,
+    CBPIR_TY_U16, CBPIR_TY_U32, CBPIR_TY_U64, CBPIR_TY_U8, CBPIR_TY_USIZE, CBPIR_TY_VOID,
+    CbpirFuncDecl,
+}
+import stage1.storage.vec.{DomainVec}
+
+// ---------------------------------------------------------------------------
+// Verified LLVM 23 FCA Constants
+// ---------------------------------------------------------------------------
+pub const X64_FCA_MAX_AGG_BYTES: i64 = 64
+pub const X64_FCA_MAX_LEAVES: i64 = 64
+pub const X64_FCA_MAX_DEPTH: i64 = 64
+pub const X64_FCA_MAX_RET_GPRS: i64 = 3
+pub const X64_FCA_MAX_RET_XMMS: i64 = 2
+pub const X64_FCA_TEXT_LEAVES: i64 = 7
+
+// ---------------------------------------------------------------------------
+// Orthogonal 2D ABI Policy: MachineAbi × SigKind
+// ---------------------------------------------------------------------------
+pub enum X64MachineAbi {
+    SysVAmd64,
+    Win64,
+}
+
+pub enum X64SigKind {
+    LlvmFca,
+    CAbi,
+}
+
+pub struct X64AbiPolicy {
+    pub machine: X64MachineAbi,
+    pub sig_kind: X64SigKind,
+    pub is_variadic: bool,
+    pub has_env: bool,
+}
+
+pub fn x64_machine_abi_from_direct(abi: DirectAbi) -> X64MachineAbi {
+    return match abi {
+        DirectAbi.Win64 => X64MachineAbi.Win64,
+        _ => X64MachineAbi.SysVAmd64,
+    }
+}
+
+pub fn x64_direct_abi_from_machine(machine: X64MachineAbi) -> DirectAbi {
+    return match machine {
+        X64MachineAbi.Win64 => DirectAbi.Win64,
+        X64MachineAbi.SysVAmd64 => DirectAbi.SysVAmd64,
+    }
+}
+
+pub fn x64_sig_kind_from_flags(fn_flags: u32) -> X64SigKind {
+    // Matches `pir_lower_internal.h::uses_c_abi`: stackless entries always use Kova/FCA.
+    if (fn_flags & (CBPIR_FN_EXTERN | CBPIR_FN_SL_ENTRY)) == CBPIR_FN_EXTERN {
+        return X64SigKind.CAbi
+    }
+    return X64SigKind.LlvmFca
+}
+
+pub fn x64_policy(abi: DirectAbi, sig_kind: X64SigKind, is_variadic: bool, has_env: bool) -> X64AbiPolicy {
+    return X64AbiPolicy {
+        machine: x64_machine_abi_from_direct(abi),
+        sig_kind: sig_kind,
+        is_variadic: is_variadic,
+        has_env: has_env,
+    }
+}
+
+pub fn x64_policy_for_func(abi: DirectAbi, fd: CbpirFuncDecl, has_env: bool) -> X64AbiPolicy {
+    return x64_policy(abi, x64_sig_kind_from_flags(fd.flags), false, has_env)
+}
+
+pub fn x64_ret_gpr(idx: i64) -> Option[X64Reg] {
+    if idx == 0 { return Some(reg_rax()) }
+    if idx == 1 { return Some(reg_rdx()) }
+    if idx == 2 { return Some(reg_rcx()) }
+    return None
+}
+
+pub fn x64_ret_xmm(idx: i64) -> Option[X64Xmm] {
+    if idx == 0 { return Some(xmm_0()) }
+    if idx == 1 { return Some(xmm_1()) }
+    return None
+}
+
+// ---------------------------------------------------------------------------
+// Flattened LLVM-FCA Scalar Leaf Representation
+// ---------------------------------------------------------------------------
+pub enum X64FcaLeafKind {
+    Int(i64, bool), // (byte_width, is_signed); bool uses Int(1, false)
+    Ptr,
+    F32,
+    F64,
+}
+
+impl X64FcaLeafKind {
+    pub fn is_fp(self) -> bool {
+        return match self {
+            X64FcaLeafKind.F32 => true,
+            X64FcaLeafKind.F64 => true,
+            _ => false,
+        }
+    }
+
+    pub fn byte_size(self) -> i64 {
+        return match self {
+            X64FcaLeafKind.Int(w, _) => w,
+            X64FcaLeafKind.Ptr => 8,
+            X64FcaLeafKind.F32 => 4,
+            X64FcaLeafKind.F64 => 8,
+        }
+    }
+}
+
+pub struct X64FcaLeaf {
+    pub kind: X64FcaLeafKind,
+    pub offset: i64,
+    pub size: i64,
+    pub align: i64,
+    pub is_i128_half: bool,
+    pub is_padding: bool,
+}
+
+pub enum X64FcaLeafLoc {
+    Gpr(X64Reg),
+    Xmm(X64Xmm),
+    Stack(i64, i64, i64), // (outgoing_rsp_offset, byte_size, slot_align)
+}
+
+pub struct X64FcaRetLeafLoc {
+    pub leaf: X64FcaLeaf,
+    pub is_xmm: bool,
+    pub gpr: Option[X64Reg],
+    pub xmm: Option[X64Xmm],
+}
+
+fn push_leaf(out: DomainVec[X64FcaLeaf], kind: X64FcaLeafKind, offset: i64, size: i64,
+             align: i64, is_i128_half: bool, is_padding: bool) -> Result[void, DirectError] {
+    if out.len() >= X64_FCA_MAX_LEAVES {
+        return Err(DirectError.Fallback("LLVM-FCA leaf count exceeds verified limit (64)"))
+    }
+    let mut leaves = out
+    leaves.push(X64FcaLeaf {
+        kind: kind,
+        offset: offset,
+        size: size,
+        align: align,
+        is_i128_half: is_i128_half,
+        is_padding: is_padding,
+    })
+    return Ok(void)
+}
+
+fn push_pad_bytes(out: DomainVec[X64FcaLeaf], start_off: i64, count: i64) -> Result[void, DirectError] {
+    for i in 0..count {
+        push_leaf(out, X64FcaLeafKind.Int(1, false), start_off + i, 1, 1, false, true)?
+    }
+    return Ok(void)
+}
+
+fn int_leaf_kind_for_width(bytes: i64, is_signed: bool) -> X64FcaLeafKind {
+    if bytes <= 1 { return X64FcaLeafKind.Int(1, is_signed) }
+    if bytes == 2 { return X64FcaLeafKind.Int(2, is_signed) }
+    if bytes <= 4 { return X64FcaLeafKind.Int(4, is_signed) }
+    return X64FcaLeafKind.Int(8, is_signed)
+}
+
+fn struct_uses_custom_padding(cur: CbpirCursor, tid: u32) -> Result[bool, DirectError] {
+    let t = cur.type_row(tid)?
+    if (t.flags & CBPIR_TYF_TRANSPARENT) != 0 { return Ok(false) }
+    let packed = (t.flags & CBPIR_TYF_PACKED) != 0
+    if packed && t.align > 1 { return Ok(true) }
+    let fstart = u32_to_i64(t.extra_start)
+    let flen = u32_to_i64(t.extra_len)
+    for i in 0..flen {
+        let fld = cur.field_row(fstart + i)?
+        if fld.align > 1 { return Ok(true) }
+    }
+    return Ok(false)
+}
+
+// Recursively flatten a CBPIR type into exact LLVM IR FCA scalar leaves in element order.
+// Mirrors `compiler/backend/llvm/bridge/pir_types.cpp` including `%keel.text`, custom struct
+// explicit `[pad x i8]` elements, omitted transparent ZSTs, and zero-length align tails.
+fn flatten_at(cur: CbpirCursor, abi: DirectAbi, tid: u32, base_off: i64,
+              in_struct_field: bool, depth: i64,
+              out: DomainVec[X64FcaLeaf]) -> Result[void, DirectError] {
+    if depth > X64_FCA_MAX_DEPTH {
+        return Err(DirectError.Fallback("LLVM-FCA recursion depth exceeds limit"))
+    }
+    if tid == CBPIR_NONE || cur.is_void(tid) {
+        if in_struct_field {
+            return push_leaf(out, X64FcaLeafKind.Int(1, false), base_off, 1, 1, false, false)
+        }
+        return Ok(void)
+    }
+    let t = cur.type_row(tid)?
+    let k = t.kind
+    let dl = direct_data_layout_for_abi(abi)
+
+    // %keel.text = { ptr, ptr, i32, [4 x i8], [0 x i64] } -> 7 scalar leaves.
+    if k == CBPIR_TY_STRING || k == CBPIR_TY_BYTES {
+        push_leaf(out, X64FcaLeafKind.Ptr, base_off, 8, 8, false, false)?
+        push_leaf(out, X64FcaLeafKind.Ptr, base_off + 8, 8, 8, false, false)?
+        push_leaf(out, X64FcaLeafKind.Int(4, false), base_off + 16, 4, 4, false, false)?
+        push_pad_bytes(out, base_off + 20, 4)?
+        return Ok(void)
+    }
+    if k == CBPIR_TY_BOOL {
+        return push_leaf(out, X64FcaLeafKind.Int(1, false), base_off, 1, 1, false, false)
+    }
+    if k == CBPIR_TY_I8 || k == CBPIR_TY_U8 {
+        return push_leaf(out, X64FcaLeafKind.Int(1, k == CBPIR_TY_I8), base_off, 1, 1, false, false)
+    }
+    if k == CBPIR_TY_I16 || k == CBPIR_TY_U16 {
+        return push_leaf(out, X64FcaLeafKind.Int(2, k == CBPIR_TY_I16), base_off, 2, 2, false, false)
+    }
+    if k == CBPIR_TY_I32 || k == CBPIR_TY_U32 || k == CBPIR_TY_CHAR {
+        return push_leaf(out, X64FcaLeafKind.Int(4, k == CBPIR_TY_I32), base_off, 4, 4, false, false)
+    }
+    if k == CBPIR_TY_I64 || k == CBPIR_TY_U64 || k == CBPIR_TY_ISIZE || k == CBPIR_TY_USIZE {
+        let is_signed = k == CBPIR_TY_I64 || k == CBPIR_TY_ISIZE
+        return push_leaf(out, X64FcaLeafKind.Int(8, is_signed), base_off, 8, 8, false, false)
+    }
+    if k == CBPIR_TY_I128 || k == CBPIR_TY_U128 {
+        let is_signed = k == CBPIR_TY_I128
+        push_leaf(out, X64FcaLeafKind.Int(8, is_signed), base_off, 8, 8, true, false)?
+        push_leaf(out, X64FcaLeafKind.Int(8, is_signed), base_off + 8, 8, 8, true, false)?
+        return Ok(void)
+    }
+    if k == CBPIR_TY_F32 {
+        return push_leaf(out, X64FcaLeafKind.F32, base_off, 4, 4, false, false)
+    }
+    if k == CBPIR_TY_F64 {
+        return push_leaf(out, X64FcaLeafKind.F64, base_off, 8, 8, false, false)
+    }
+    if cur.is_ptr_like(tid) {
+        return push_leaf(out, X64FcaLeafKind.Ptr, base_off, 8, 8, false, false)
+    }
+    if k == CBPIR_TY_SLICE || k == CBPIR_TY_SLICE_MUT {
+        push_leaf(out, X64FcaLeafKind.Ptr, base_off, 8, 8, false, false)?
+        push_leaf(out, X64FcaLeafKind.Int(8, false), base_off + 8, 8, 8, false, false)?
+        return Ok(void)
+    }
+    if k == CBPIR_TY_CLOSURE || k == CBPIR_TY_DYN {
+        push_leaf(out, X64FcaLeafKind.Ptr, base_off, 8, 8, false, false)?
+        push_leaf(out, X64FcaLeafKind.Ptr, base_off + 8, 8, 8, false, false)?
+        return Ok(void)
+    }
+    if k == CBPIR_TY_OPT {
+        if cur.nullable_opt(tid) {
+            return flatten_at(cur, abi, t.first, base_off, in_struct_field, depth + 1, out)
+        }
+        if cur.niche_opt(tid) {
+            if t.first != CBPIR_NONE {
+                let inner = cur.type_row(t.first)?
+                if inner.kind == CBPIR_TY_BOOL {
+                    return push_leaf(out, X64FcaLeafKind.Int(1, false), base_off, 1, 1, false, false)
+                }
+                if inner.kind == CBPIR_TY_ENUM {
+                    let tw = enum_tag_size(inner.tag_bits)
+                    return push_leaf(out, int_leaf_kind_for_width(tw, false), base_off, tw, tw, false, false)
+                }
+            }
+            return flatten_at(cur, abi, t.first, base_off, in_struct_field, depth + 1, out)
+        }
+        push_leaf(out, X64FcaLeafKind.Int(1, false), base_off, 1, 1, false, false)?
+        let pay_off = cur.sum_offset_for_abi(tid, false, abi)?
+        return flatten_at(cur, abi, t.first, base_off + pay_off, true, depth + 1, out)
+    }
+    if k == CBPIR_TY_RES {
+        push_leaf(out, X64FcaLeafKind.Int(1, false), base_off, 1, 1, false, false)?
+        let ok_off = cur.sum_offset_for_abi(tid, false, abi)?
+        let err_off = cur.sum_offset_for_abi(tid, true, abi)?
+        flatten_at(cur, abi, t.first, base_off + ok_off, true, depth + 1, out)?
+        flatten_at(cur, abi, t.second, base_off + err_off, true, depth + 1, out)?
+        return Ok(void)
+    }
+    if k == CBPIR_TY_ENUM {
+        let tw = enum_tag_size(t.tag_bits)
+        push_leaf(out, int_leaf_kind_for_width(tw, false), base_off, tw, tw, false, false)?
+        let cap = cur.union_capacity_for_abi(t, depth, dl)?
+        if cap > 0 {
+            push_pad_bytes(out, base_off + tw, cap)?
+        }
+        return Ok(void)
+    }
+    if k == CBPIR_TY_ERRUNION {
+        push_leaf(out, X64FcaLeafKind.Int(4, false), base_off, 4, 4, false, false)?
+        let cap = cur.union_capacity_for_abi(t, depth, dl)?
+        if cap > 0 {
+            push_pad_bytes(out, base_off + 4, cap)?
+        }
+        return Ok(void)
+    }
+    if k == CBPIR_TY_ARRAY {
+        let mut count: i64 = 0
+        if t.second != CBPIR_NONE {
+            let c = cur.const_row(t.second)?
+            count = builtin.bitcast[i64](c.bits_or_off)
+        }
+        if count < 0 || count > X64_FCA_MAX_LEAVES {
+            return Err(DirectError.Fallback("LLVM-FCA array leaf count exceeds verified limit (64)"))
+        }
+        if count == 0 { return Ok(void) }
+        let el = cur.payload_layout_for_abi(t.first, depth + 1, dl)?
+        let stride = align_up(el.size, el.align)
+        for i in 0..count {
+            flatten_at(cur, abi, t.first, base_off + i * stride, true, depth + 1, out)?
+        }
+        return Ok(void)
+    }
+    if k == CBPIR_TY_STRUCT {
+        let transparent = (t.flags & CBPIR_TYF_TRANSPARENT) != 0
+        let custom = struct_uses_custom_padding(cur, tid)?
+        let fields = DomainVec[StructPhysicalField].with_capacity(u32_to_i64(t.extra_len))
+        defer fields.drop()
+        let _ = cur.struct_physical_fields(t, depth, dl, fields)?
+        let mut cursor: i64 = 0
+        for i in 0..fields.len() {
+            let f = fields.index_get(i)
+            if transparent && f.size == 0 { continue }
+            // Mirror `pir_types.cpp::build_struct_body`: only custom-layout structs emit explicit
+            // `[pad x i8]` elements inside an inner packed struct.
+            if custom && f.offset > cursor {
+                push_pad_bytes(out, base_off + cursor, f.offset - cursor)?
+            }
+            if f.is_trap_message {
+                push_leaf(out, X64FcaLeafKind.Ptr, base_off + f.offset, 8, 8, false, false)?
+            } else if f.is_void {
+                push_leaf(out, X64FcaLeafKind.Int(1, false), base_off + f.offset, 1, 1, false, false)?
+            } else {
+                flatten_at(cur, abi, f.type_id, base_off + f.offset, true, depth + 1, out)?
+            }
+            cursor = f.offset + f.size
+        }
+        return Ok(void)
+    }
+    return Err(DirectError.Fallback("LLVM-FCA unsupported CBPIR type kind"))
+}
+
+pub fn x64_fca_flatten_type(cur: CbpirCursor, abi: DirectAbi, tid: u32,
+                            out: DomainVec[X64FcaLeaf]) -> Result[void, DirectError] {
+    return flatten_at(cur, abi, tid, 0, false, 0, out)
+}
+
+// ---------------------------------------------------------------------------
+// Verified LLVM 23 Return-Register Assignment (`RetCC_X86_64_C`)
+// ---------------------------------------------------------------------------
+// Returns `(is_sret, sret_reg_opt)` and fills `out_leaves` when returned directly.
+pub fn x64_fca_assign_return(
+    cur: CbpirCursor,
+    machine: X64MachineAbi,
+    ret_tid: u32,
+    kova_large_agg_abi: bool,
+    out_leaves: DomainVec[X64FcaRetLeafLoc],
+) -> Result[Option[X64Reg], DirectError] {
+    let abi = x64_direct_abi_from_machine(machine)
+    if ret_tid == CBPIR_NONE || cur.is_void(ret_tid) {
+        return Ok(None)
+    }
+    let lay = cur.type_layout_for_abi(ret_tid, abi)?
+    if lay.size == 0 {
+        return Ok(None)
+    }
+    if lay.size > X64_FCA_MAX_AGG_BYTES && !lay.is_scalar {
+        if kova_large_agg_abi {
+            return Ok(Some(x64_sret_gpr(abi)))
+        }
+        return Err(DirectError.Fallback("LLVM-FCA return aggregate exceeds 64B without rewrite"))
+    }
+    let leaves = DomainVec[X64FcaLeaf].new()
+    defer leaves.drop()
+    x64_fca_flatten_type(cur, abi, ret_tid, leaves)?
+    if leaves.len() == 0 {
+        return Ok(None)
+    }
+    let mut n_gpr: i64 = 0
+    let mut n_fp: i64 = 0
+    for i in 0..leaves.len() {
+        if leaves.index_get(i).kind.is_fp() {
+            n_fp += 1
+        } else {
+            n_gpr += 1
+        }
+    }
+    // Verified LLVM 23.1.6 `RetCC_X86_64_C`:
+    // - >3 GPR leaves (e.g. `{i64x4}`, `{i8x4}`, `%keel.text`) demotes the entire return to sret.
+    // - >2 FP leaves spills to x87 ST(0), which direct x86_64 intentionally rejects.
+    if n_gpr > X64_FCA_MAX_RET_GPRS {
+        return Ok(Some(x64_sret_gpr(abi)))
+    }
+    if n_fp > X64_FCA_MAX_RET_XMMS {
+        return Err(DirectError.Fallback("LLVM-FCA return with >2 FP leaves uses x87 ST(0)"))
+    }
+    let mut gp_idx: i64 = 0
+    let mut fp_idx: i64 = 0
+    let mut dst = out_leaves
+    for i in 0..leaves.len() {
+        let lf = leaves.index_get(i)
+        if lf.kind.is_fp() {
+            let xr = x64_ret_xmm(fp_idx) ?? {
+                return Err(DirectError.Fallback("LLVM-FCA XMM return register exhausted"))
+            }
+            fp_idx += 1
+            dst.push(X64FcaRetLeafLoc {
+                leaf: lf,
+                is_xmm: true,
+                gpr: None,
+                xmm: Some(xr),
+            })
+        } else {
+            let gr = x64_ret_gpr(gp_idx) ?? {
+                return Err(DirectError.Fallback("LLVM-FCA GPR return register exhausted"))
+            }
+            gp_idx += 1
+            dst.push(X64FcaRetLeafLoc {
+                leaf: lf,
+                is_xmm: false,
+                gpr: Some(gr),
+                xmm: None,
+            })
+        }
+    }
+    return Ok(None)
+}
+
+// ---------------------------------------------------------------------------
+// Verified LLVM 23 Parameter Leaf Allocation (SysV & Win64 FCA)
+// ---------------------------------------------------------------------------
+pub struct X64FcaCursor {
+    pub gp: i64,
+    pub fp: i64,
+    pub slot: i64,
+    pub stack_off: i64,
+}
+
+pub fn x64_fca_cursor_new(machine: X64MachineAbi, has_sret: bool) -> X64FcaCursor {
+    return match machine {
+        X64MachineAbi.Win64 => X64FcaCursor {
+            gp: 0,
+            fp: 0,
+            slot: if has_sret { 1 } else { 0 },
+            stack_off: X64_WIN64_SHADOW_BYTES,
+        },
+        X64MachineAbi.SysVAmd64 => X64FcaCursor {
+            gp: if has_sret { 1 } else { 0 },
+            fp: 0,
+            slot: 0,
+            stack_off: 0,
+        },
+    }
+}
+
+pub fn x64_fca_alloc_gpr_leaf(machine: X64MachineAbi, mut cur: X64FcaCursor) -> (X64FcaCursor, X64FcaLeafLoc) {
+    if machine == X64MachineAbi.Win64 {
+        let loc = if let Some(gr) = x64_arg_gpr(DirectAbi.Win64, cur.slot) {
+            X64FcaLeafLoc.Gpr(gr)
+        } else {
+            let off = cur.slot * 8
+            if off + 8 > cur.stack_off { cur.stack_off = off + 8 }
+            X64FcaLeafLoc.Stack(off, 8, 8)
+        }
+        cur.slot += 1
+        return (cur, loc)
+    }
+    if let Some(gr) = x64_arg_gpr(DirectAbi.SysVAmd64, cur.gp) {
+        cur.gp += 1
+        return (cur, X64FcaLeafLoc.Gpr(gr))
+    }
+    let off = cur.stack_off
+    cur.stack_off += 8
+    return (cur, X64FcaLeafLoc.Stack(off, 8, 8))
+}
+
+pub fn x64_fca_alloc_fp_leaf(machine: X64MachineAbi, mut cur: X64FcaCursor) -> (X64FcaCursor, X64FcaLeafLoc) {
+    if machine == X64MachineAbi.Win64 {
+        let loc = if let Some(xr) = x64_arg_xmm(DirectAbi.Win64, cur.slot) {
+            X64FcaLeafLoc.Xmm(xr)
+        } else {
+            let off = cur.slot * 8
+            if off + 8 > cur.stack_off { cur.stack_off = off + 8 }
+            X64FcaLeafLoc.Stack(off, 8, 8)
+        }
+        cur.slot += 1
+        return (cur, loc)
+    }
+    if let Some(xr) = x64_arg_xmm(DirectAbi.SysVAmd64, cur.fp) {
+        cur.fp += 1
+        return (cur, X64FcaLeafLoc.Xmm(xr))
+    }
+    let off = cur.stack_off
+    cur.stack_off += 8
+    return (cur, X64FcaLeafLoc.Stack(off, 8, 8))
+}
+
+// Allocate flattened leaves independently (no C eightbyte packing, no whole-aggregate rollback).
+// Standalone top-level `i128`/`u128` on SysV at `gp == 5` spills to a 16B-aligned stack slot
+// without consuming `R9` (verified LLVM 23.1.6 + Clang backfill behavior).
+pub fn x64_fca_assign_param(
+    machine: X64MachineAbi,
+    mut state: X64FcaCursor,
+    is_standalone_i128: bool,
+    leaves: DomainVec[X64FcaLeaf],
+    out_locs: DomainVec[X64FcaLeafLoc],
+) -> X64FcaCursor {
+    let mut dst = out_locs
+    if machine == X64MachineAbi.SysVAmd64 && is_standalone_i128 && leaves.len() == 2 {
+        if state.gp <= 4 {
+            let g0 = x64_arg_gpr(DirectAbi.SysVAmd64, state.gp) ?? reg_rdi()
+            let g1 = x64_arg_gpr(DirectAbi.SysVAmd64, state.gp + 1) ?? reg_rdx()
+            state.gp += 2
+            dst.push(X64FcaLeafLoc.Gpr(g0))
+            dst.push(X64FcaLeafLoc.Gpr(g1))
+            return state
+        }
+        let s_off = align_up(state.stack_off, 16)
+        state.stack_off = s_off + 16
+        dst.push(X64FcaLeafLoc.Stack(s_off, 8, 16))
+        dst.push(X64FcaLeafLoc.Stack(s_off + 8, 8, 8))
+        return state
+    }
+    for i in 0..leaves.len() {
+        let lf = leaves.index_get(i)
+        if lf.kind.is_fp() {
+            let (next_state, loc) = x64_fca_alloc_fp_leaf(machine, state)
+            state = next_state
+            dst.push(loc)
+        } else {
+            let (next_state, loc) = x64_fca_alloc_gpr_leaf(machine, state)
+            state = next_state
+            dst.push(loc)
+        }
+    }
+    return state
+}

@@ -1,0 +1,543 @@
+//! Comprehensive dual-ABI matrix tests for x86_64 (`SysVAmd64 | Win64` × `LlvmFca | CAbi`).
+//!
+//! Covers LLVM 23.1.6 verified FCA flattening, `%keel.text` (7 leaves), struct sizes
+//! `1,2,3,4,5,6,7,8,15,16,17,24,63,64,65`, GPR/XMM exhaustion boundaries, SysV atomic
+//! rollback vs FCA independent leaves, `i128` at 0/1/2 GPRs left, closure `env` + `sret`,
+//! variadic `%al` + default promotions + Win64 FP duplication, `__chkstk` threshold,
+//! and explicit `DirectError.Fallback` on unverified shapes.
+
+package compiler_opt_x64_abi_matrix_tests
+
+import stage1.direct_common.direct_cbpir.{CbpirCursor}
+import stage1.direct_common.direct_types.{DirectAbi, DirectError}
+import stage1.direct_common.llvm_abi.{lil_fn_uses_c_abi, lil_fn_uses_llvm_fca}
+import stage1.direct_x86_64.x64_abi.{
+    x64_sysv_vararg_al_count, x64_uses_c_abi,
+}
+import stage1.direct_x86_64.x64_fca.{
+    X64FcaLeaf, X64FcaLeafKind, X64FcaLeafLoc, X64SigKind, x64_fca_flatten_type, x64_policy,
+    x64_sig_kind_from_flags,
+}
+import stage1.direct_x86_64.x64_isa.{
+    reg_r8, reg_r9, reg_rax, reg_rcx, reg_rdi, reg_rdx, reg_rsi, xmm_0, xmm_1, xmm_3,
+}
+import stage1.direct_x86_64.x64_sysv_plan.{
+    X64UnifiedCallPlan, X64UnifiedParamMode, X64_PARAM_IDX_ENV, x64_plan_unified_call,
+}
+import stage1.pir.cbpir_format.{
+    CBPIR_FN_EXTERN, CBPIR_FN_SL_ENTRY, CBPIR_NONE, CBPIR_TYF_STRUCT_C, CBPIR_TY_ARRAY,
+    CBPIR_TY_BOOL, CBPIR_TY_BYTES, CBPIR_TY_F32, CBPIR_TY_F64, CBPIR_TY_I128, CBPIR_TY_I16,
+    CBPIR_TY_I32, CBPIR_TY_I64, CBPIR_TY_I8, CBPIR_TY_STRING, CBPIR_TY_STRUCT, CBPIR_TY_U8,
+    CBPIR_TY_VOID, CbpirConst, CbpirField, CbpirFuncDecl, CbpirInternPool, CbpirType,
+}
+import stage1.storage.vec.{DomainVec}
+import std.fmt.{fmt_i64}
+
+fn prim(kind: u8) -> CbpirType {
+    return CbpirType {
+        kind: kind, flags: 0, tag_bits: 0, align: 0, name_sym: CBPIR_NONE,
+        pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE,
+        extra_start: 0, extra_len: 0,
+    }
+}
+
+fn push_byte_array(pool: CbpirInternPool, u8_tid: u32, n: u64, name: String) -> Result[u32, String] {
+    let cid = builtin.truncate[u32](pool.consts.len())
+    pool.consts.push(CbpirConst {
+        bits_or_off: n, len_or_hi: 0, type_id: u8_tid,
+    })
+    let mut ty = prim(CBPIR_TY_ARRAY)
+    ty.first = u8_tid
+    ty.second = cid
+    return pool.intern_type(name, ty)
+}
+
+fn push_c_struct_2(pool: CbpirInternPool, name: String, t0: u32, t1: u32,
+                   a0: u32, a1: u32) -> Result[u32, String] {
+    let start = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: pool.intern_sym("f0")?, type_id: t0, align: a0, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: pool.intern_sym("f1")?, type_id: t1, align: a1, flags: 0 })
+    let mut ty = prim(CBPIR_TY_STRUCT)
+    ty.name_sym = pool.intern_sym(name)?
+    ty.flags = CBPIR_TYF_STRUCT_C
+    ty.extra_start = start
+    ty.extra_len = 2
+    return pool.intern_type(name, ty)
+}
+
+fn push_c_struct_n(pool: CbpirInternPool, name: String, elem_tid: u32, count: i64) -> Result[u32, String] {
+    let start = builtin.truncate[u32](pool.fields.len())
+    for i in 0..count {
+        pool.fields.push(CbpirField { name_sym: pool.intern_sym("e")?, type_id: elem_tid, align: 0, flags: 0 })
+    }
+    let mut ty = prim(CBPIR_TY_STRUCT)
+    ty.name_sym = pool.intern_sym(name)?
+    ty.flags = CBPIR_TYF_STRUCT_C
+    ty.extra_start = start
+    ty.extra_len = builtin.truncate[u32](builtin.bitcast[u64](count))
+    return pool.intern_type(name, ty)
+}
+
+fn expect_opt_gpr(opt: Option[stage1.direct_x86_64.x64_isa.X64Reg], raw: u8, msg: String) {
+    let ok = match opt { Some(r) => r.raw == raw, None => false }
+    assert_msg(ok, msg)
+}
+
+fn expect_opt_xmm(opt: Option[stage1.direct_x86_64.x64_isa.X64Xmm], raw: u8, msg: String) {
+    let ok = match opt { Some(x) => x.raw == raw, None => false }
+    assert_msg(ok, msg)
+}
+
+fn expect_gpr(loc: X64FcaLeafLoc, raw: u8, msg: String) {
+    let ok = match loc { X64FcaLeafLoc.Gpr(r) => r.raw == raw, _ => false }
+    assert_msg(ok, msg)
+}
+
+fn expect_xmm(loc: X64FcaLeafLoc, raw: u8, msg: String) {
+    let ok = match loc { X64FcaLeafLoc.Xmm(x) => x.raw == raw, _ => false }
+    assert_msg(ok, msg)
+}
+
+fn expect_stack(loc: X64FcaLeafLoc, off: i64, msg: String) {
+    let ok = match loc { X64FcaLeafLoc.Stack(o, _, _) => o == off, _ => false }
+    assert_msg(ok, msg)
+}
+
+fn plan_ok(cur: CbpirCursor, abi: DirectAbi, sig: X64SigKind, is_va: bool, has_env: bool,
+           fixed: DomainVec[u32], va: DomainVec[u32], ret: u32, kova_large: bool) -> Result[X64UnifiedCallPlan, String] {
+    let pol = x64_policy(abi, sig, is_va, has_env)
+    let p = x64_plan_unified_call(cur, pol, fixed, va, ret, kova_large) catch err {
+        return Err(err.message())
+    }
+    return Ok(p)
+}
+
+fn is_param_mode(m: X64UnifiedParamMode, want: X64UnifiedParamMode) -> bool {
+    return match (m, want) {
+        (X64UnifiedParamMode.Void, X64UnifiedParamMode.Void) => true,
+        (X64UnifiedParamMode.DirectLeaf, X64UnifiedParamMode.DirectLeaf) => true,
+        (X64UnifiedParamMode.DirectPair, X64UnifiedParamMode.DirectPair) => true,
+        (X64UnifiedParamMode.FlattenedFca, X64UnifiedParamMode.FlattenedFca) => true,
+        (X64UnifiedParamMode.IndirectPtr, X64UnifiedParamMode.IndirectPtr) => true,
+        (X64UnifiedParamMode.MemoryByVal, X64UnifiedParamMode.MemoryByVal) => true,
+        (X64UnifiedParamMode.VariadicFpDual, X64UnifiedParamMode.VariadicFpDual) => true,
+        _ => false,
+    }
+}
+
+fn assert_param_mode(m: X64UnifiedParamMode, want: X64UnifiedParamMode, msg: String) {
+    assert_msg(is_param_mode(m, want), msg)
+}
+
+fn expect_fallback(cur: CbpirCursor, abi: DirectAbi, sig: X64SigKind, is_va: bool, has_env: bool,
+                   fixed: DomainVec[u32], va: DomainVec[u32], ret: u32, kova_large: bool,
+                   label: String) -> Result[void, String] {
+    let pol = x64_policy(abi, sig, is_va, has_env)
+    let r = x64_plan_unified_call(cur, pol, fixed, va, ret, kova_large)
+    match r {
+        Ok(p) => { p.destroy(); return Err("expected Fallback for " + label) },
+        Err(DirectError.Fallback(_)) => { return Ok(void) },
+        Err(other) => { return Err("expected Fallback for " + label + ", got: " + other.message()) },
+    }
+}
+
+@test("x64 dual-ABI: keel.text, classic structs, custom padding, and Win64 positional slots")
+fn test_x64_text_and_structs() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    let t_void = pool.intern_type("void", prim(CBPIR_TY_VOID))?
+    let t_u8 = pool.intern_type("u8", prim(CBPIR_TY_U8))?
+    let t_i32 = pool.intern_type("i32", prim(CBPIR_TY_I32))?
+    let t_i64 = pool.intern_type("i64", prim(CBPIR_TY_I64))?
+    let t_f32 = pool.intern_type("f32", prim(CBPIR_TY_F32))?
+    let t_f64 = pool.intern_type("f64", prim(CBPIR_TY_F64))?
+    let t_str = pool.intern_type("String", prim(CBPIR_TY_STRING))?
+    let t_bytes = pool.intern_type("Bytes", prim(CBPIR_TY_BYTES))?
+
+    let t_i32x2 = push_c_struct_2(pool, "I32x2", t_i32, t_i32, 0, 0)?
+    let t_f32x2 = push_c_struct_2(pool, "F32x2", t_f32, t_f32, 0, 0)?
+    let t_i64_f64 = push_c_struct_2(pool, "I64F64", t_i64, t_f64, 0, 0)?
+    let t_arr7 = push_byte_array(pool, t_u8, 7, "[7 x u8]")?
+    let t_i8_pad7 = push_c_struct_2(pool, "I8Pad7", t_u8, t_arr7, 0, 0)?
+    let t_custom_pad = push_c_struct_2(pool, "CustomPad", t_u8, t_i32, 1, 4)?
+    let t_i64x3 = push_c_struct_n(pool, "I64x3", t_i64, 3)?
+
+    let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false)?
+    defer blob.drop()
+    let cur = CbpirCursor.open_bytes(blob) catch err { return Err(err.message()) }
+    let empty = DomainVec[u32].new()
+    defer empty.drop()
+
+    // 1. %keel.text on SysV FCA -> 7 leaves: RDI, RSI, EDX, CL, R8B, R9B, [rsp+0], after -> [rsp+8]
+    let p_txt = DomainVec[u32].new(); defer p_txt.drop()
+    p_txt.push(t_str); p_txt.push(t_i64)
+    let sysv_fca_txt = plan_ok(cur, DirectAbi.SysVAmd64, X64SigKind.LlvmFca, false, false, p_txt, empty, t_str, true)?
+    defer sysv_fca_txt.destroy()
+    assert_msg(sysv_fca_txt.has_sret, "SysV FCA String return must demote to sret (7 > 3 GPRs)")
+    expect_gpr(sysv_fca_txt.param_leaves.index_get(0), reg_rsi().raw, "leaf 0 after sret in RSI")
+    expect_gpr(sysv_fca_txt.param_leaves.index_get(1), reg_rdx().raw, "leaf 1 in RDX")
+    expect_gpr(sysv_fca_txt.param_leaves.index_get(2), reg_rcx().raw, "leaf 2 in RCX")
+    expect_gpr(sysv_fca_txt.param_leaves.index_get(3), reg_r8().raw, "leaf 3 in R8")
+    expect_gpr(sysv_fca_txt.param_leaves.index_get(4), reg_r9().raw, "leaf 4 in R9")
+    expect_stack(sysv_fca_txt.param_leaves.index_get(5), 0, "leaf 5 at [rsp+0]")
+    expect_stack(sysv_fca_txt.param_leaves.index_get(6), 8, "leaf 6 at [rsp+8]")
+    expect_stack(sysv_fca_txt.param_leaves.index_get(7), 16, "after at [rsp+16]")
+
+    // %keel.text without sret: RDI, RSI, RDX, RCX, R8, R9, [rsp+0]
+    let sysv_fca_txt_ns = plan_ok(cur, DirectAbi.SysVAmd64, X64SigKind.LlvmFca, false, false, p_txt, empty, t_void, true)?
+    defer sysv_fca_txt_ns.destroy()
+    assert_msg(!sysv_fca_txt_ns.has_sret, "void return has no sret")
+    expect_gpr(sysv_fca_txt_ns.param_leaves.index_get(0), reg_rdi().raw, "leaf 0 in RDI")
+    expect_gpr(sysv_fca_txt_ns.param_leaves.index_get(5), reg_r9().raw, "leaf 5 in R9")
+    expect_stack(sysv_fca_txt_ns.param_leaves.index_get(6), 0, "leaf 6 at [rsp+0]")
+    expect_stack(sysv_fca_txt_ns.param_leaves.index_get(7), 8, "after at [rsp+8]")
+    assert_eq(sysv_fca_txt_ns.shadow_bytes, 0)
+    assert_eq(sysv_fca_txt_ns.outgoing_stack_bytes, 16)
+
+    // %keel.text on SysV C -> MemoryByVal param + Sret return
+    let sysv_c_txt = plan_ok(cur, DirectAbi.SysVAmd64, X64SigKind.CAbi, false, false, p_txt, empty, t_bytes, false)?
+    defer sysv_c_txt.destroy()
+    assert_msg(sysv_c_txt.has_sret, "SysV C Bytes return must be sret")
+    assert_param_mode(sysv_c_txt.params.index_get(0).mode, X64UnifiedParamMode.MemoryByVal, "SysV C text MemoryByVal")
+    assert_eq(sysv_c_txt.params.index_get(0).mem_size, 24)
+
+    // %keel.text on Win64 C -> IndirectPtr param + Sret return; Win64 FCA -> 7 slots
+    let win_c_txt = plan_ok(cur, DirectAbi.Win64, X64SigKind.CAbi, false, false, p_txt, empty, t_bytes, false)?
+    defer win_c_txt.destroy()
+    assert_msg(win_c_txt.has_sret, "Win64 C Bytes return must be sret")
+    assert_param_mode(win_c_txt.params.index_get(0).mode, X64UnifiedParamMode.IndirectPtr, "Win64 C text IndirectPtr")
+    assert_eq(win_c_txt.shadow_bytes, 32)
+    assert_eq(win_c_txt.callee_first_stack_arg_rsp_offset(), 40)
+
+    let win_fca_txt = plan_ok(cur, DirectAbi.Win64, X64SigKind.LlvmFca, false, false, p_txt, empty, t_void, true)?
+    defer win_fca_txt.destroy()
+    assert_eq(win_fca_txt.params.index_get(0).leaf_len, 7)
+    expect_gpr(win_fca_txt.param_leaves.index_get(0), reg_rcx().raw, "Win64 FCA leaf 0 RCX")
+    expect_gpr(win_fca_txt.param_leaves.index_get(3), reg_r9().raw, "Win64 FCA leaf 3 R9")
+    expect_stack(win_fca_txt.param_leaves.index_get(4), 32, "Win64 FCA leaf 4 [rsp+32]")
+    expect_stack(win_fca_txt.param_leaves.index_get(6), 48, "Win64 FCA leaf 6 [rsp+48]")
+
+    // 2. {i32, i32}, {f32, f32}, {i64, f64}, {i8, [7 x i8]}
+    let p1 = DomainVec[u32].new(); defer p1.drop()
+    p1.push(t_i32x2)
+    let sc_i32x2 = plan_ok(cur, DirectAbi.SysVAmd64, X64SigKind.CAbi, false, false, p1, empty, t_void, false)?
+    defer sc_i32x2.destroy()
+    assert_eq(sc_i32x2.param_leaves.len(), 1)
+    expect_gpr(sc_i32x2.param_leaves.index_get(0), reg_rdi().raw, "SysV C {i32,i32} packed RDI")
+    let sf_i32x2 = plan_ok(cur, DirectAbi.SysVAmd64, X64SigKind.LlvmFca, false, false, p1, empty, t_void, true)?
+    defer sf_i32x2.destroy()
+    assert_eq(sf_i32x2.param_leaves.len(), 2)
+    expect_gpr(sf_i32x2.param_leaves.index_get(0), reg_rdi().raw, "SysV FCA {i32,i32}.0 RDI")
+    expect_gpr(sf_i32x2.param_leaves.index_get(1), reg_rsi().raw, "SysV FCA {i32,i32}.1 RSI")
+
+    p1.clear(); p1.push(t_f32x2)
+    let sc_f32x2 = plan_ok(cur, DirectAbi.SysVAmd64, X64SigKind.CAbi, false, false, p1, empty, t_void, false)?
+    defer sc_f32x2.destroy()
+    assert_eq(sc_f32x2.param_leaves.len(), 1)
+    expect_xmm(sc_f32x2.param_leaves.index_get(0), xmm_0().raw, "SysV C {f32,f32} packed XMM0")
+    let sf_f32x2 = plan_ok(cur, DirectAbi.SysVAmd64, X64SigKind.LlvmFca, false, false, p1, empty, t_void, true)?
+    defer sf_f32x2.destroy()
+    assert_eq(sf_f32x2.param_leaves.len(), 2)
+    expect_xmm(sf_f32x2.param_leaves.index_get(0), xmm_0().raw, "SysV FCA {f32,f32}.0 XMM0")
+    expect_xmm(sf_f32x2.param_leaves.index_get(1), xmm_1().raw, "SysV FCA {f32,f32}.1 XMM1")
+    let wc_f32x2 = plan_ok(cur, DirectAbi.Win64, X64SigKind.CAbi, false, false, p1, empty, t_void, false)?
+    defer wc_f32x2.destroy()
+    expect_gpr(wc_f32x2.param_leaves.index_get(0), reg_rcx().raw, "Win64 C 8B {f32,f32} in RCX")
+
+    p1.clear(); p1.push(t_i64_f64)
+    let sc_if = plan_ok(cur, DirectAbi.SysVAmd64, X64SigKind.CAbi, false, false, p1, empty, t_i64_f64, false)?
+    defer sc_if.destroy()
+    expect_gpr(sc_if.param_leaves.index_get(0), reg_rdi().raw, "SysV C {i64,f64}.0 RDI")
+    expect_xmm(sc_if.param_leaves.index_get(1), xmm_0().raw, "SysV C {i64,f64}.1 XMM0")
+    let wc_if = plan_ok(cur, DirectAbi.Win64, X64SigKind.CAbi, false, false, p1, empty, t_void, false)?
+    defer wc_if.destroy()
+    assert_param_mode(wc_if.params.index_get(0).mode, X64UnifiedParamMode.IndirectPtr, "Win64 C {i64,f64} IndirectPtr")
+
+    p1.clear(); p1.push(t_i8_pad7)
+    let sc_p7 = plan_ok(cur, DirectAbi.SysVAmd64, X64SigKind.CAbi, false, false, p1, empty, t_void, false)?
+    defer sc_p7.destroy()
+    assert_eq(sc_p7.param_leaves.len(), 1)
+    let sf_p7 = plan_ok(cur, DirectAbi.SysVAmd64, X64SigKind.LlvmFca, false, false, p1, empty, t_i8_pad7, true)?
+    defer sf_p7.destroy()
+    assert_eq(sf_p7.param_leaves.len(), 8)
+    assert_msg(sf_p7.has_sret, "SysV FCA {i8,[7xi8]} return (8 GPR leaves) must demote to sret")
+
+    // 3. Custom padding struct `{ align(1) u8, align(4) u32 }` -> 5 leaves (1 + 3 pad + 1)
+    let fl_custom = DomainVec[X64FcaLeaf].new()
+    defer fl_custom.drop()
+    x64_fca_flatten_type(cur, DirectAbi.SysVAmd64, t_custom_pad, fl_custom) catch err { return Err(err.message()) }
+    assert_eq(fl_custom.len(), 5)
+    assert_msg(fl_custom.index_get(1).is_padding && fl_custom.index_get(2).is_padding && fl_custom.index_get(3).is_padding,
+        "custom struct must preserve explicit 3-byte pad leaves")
+    assert_msg(match fl_custom.index_get(4).kind { X64FcaLeafKind.Int(4, _) => true, _ => false }, "field 1 is i32")
+
+    // 4. Win64 FCA {i64, i64, i64} vs Win64 C {i64, i64, i64}
+    p1.clear(); p1.push(t_i64x3)
+    let wf_i64x3 = plan_ok(cur, DirectAbi.Win64, X64SigKind.LlvmFca, false, false, p1, empty, t_i64x3, true)?
+    defer wf_i64x3.destroy()
+    assert_msg(!wf_i64x3.has_sret, "Win64 FCA {i64,i64,i64} returns in RAX,RDX,RCX")
+    assert_eq(wf_i64x3.ret_leaves.len(), 3)
+    expect_opt_gpr(wf_i64x3.ret_leaves.index_get(0).gpr, reg_rax().raw, "Win64 FCA i64x3 ret.0 RAX")
+    expect_opt_gpr(wf_i64x3.ret_leaves.index_get(1).gpr, reg_rdx().raw, "Win64 FCA i64x3 ret.1 RDX")
+    expect_opt_gpr(wf_i64x3.ret_leaves.index_get(2).gpr, reg_rcx().raw, "Win64 FCA i64x3 ret.2 RCX")
+    expect_gpr(wf_i64x3.param_leaves.index_get(0), reg_rcx().raw, "Win64 FCA i64x3.0 RCX")
+    expect_gpr(wf_i64x3.param_leaves.index_get(1), reg_rdx().raw, "Win64 FCA i64x3.1 RDX")
+    expect_gpr(wf_i64x3.param_leaves.index_get(2), reg_r8().raw, "Win64 FCA i64x3.2 R8")
+    let wc_i64x3 = plan_ok(cur, DirectAbi.Win64, X64SigKind.CAbi, false, false, p1, empty, t_i64x3, false)?
+    defer wc_i64x3.destroy()
+    assert_msg(wc_i64x3.has_sret, "Win64 C 24B return must be sret")
+    assert_param_mode(wc_i64x3.params.index_get(0).mode, X64UnifiedParamMode.IndirectPtr, "Win64 C 24B IndirectPtr")
+
+    // 5. Win64 positional (i64, f64, i64, f64) -> RCX, XMM1, R8, XMM3
+    let p_pos = DomainVec[u32].new(); defer p_pos.drop()
+    p_pos.push(t_i64); p_pos.push(t_f64); p_pos.push(t_i64); p_pos.push(t_f64)
+    let wp = plan_ok(cur, DirectAbi.Win64, X64SigKind.CAbi, false, false, p_pos, empty, t_void, false)?
+    defer wp.destroy()
+    expect_gpr(wp.param_leaves.index_get(0), reg_rcx().raw, "Win64 slot 0 RCX")
+    expect_xmm(wp.param_leaves.index_get(1), xmm_1().raw, "Win64 slot 1 XMM1")
+    expect_gpr(wp.param_leaves.index_get(2), reg_r8().raw, "Win64 slot 2 R8")
+    expect_xmm(wp.param_leaves.index_get(3), xmm_3().raw, "Win64 slot 3 XMM3")
+    assert_msg(wp.needs_chkstk(4096), "Win64 needs __chkstk at 4096B")
+    assert_msg(!wp.needs_chkstk(4095), "Win64 no __chkstk at 4095B")
+    assert_msg(!sysv_fca_txt_ns.needs_chkstk(4096), "SysV never needs __chkstk")
+
+    return Ok(void)
+}
+
+@test("x64 dual-ABI: struct size sweep 1,2,3,4,5,6,7,8,15,16,17,24,63,64,65B")
+fn test_x64_size_sweep() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    let t_void = pool.intern_type("void", prim(CBPIR_TY_VOID))?
+    let t_u8 = pool.intern_type("u8", prim(CBPIR_TY_U8))?
+    let sizes = [1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 17, 24, 63, 64, 65]
+    let tids = DomainVec[u32].new(); defer tids.drop()
+    for i in 0..sizes.len() {
+        let sz = sizes[i]
+        let arr_tid = push_byte_array(pool, t_u8, builtin.bitcast[u64](sz), "Arr_" + fmt_i64(sz))?
+        tids.push(arr_tid)
+    }
+    let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false)?
+    defer blob.drop()
+    let cur = CbpirCursor.open_bytes(blob) catch err { return Err(err.message()) }
+    let empty = DomainVec[u32].new(); defer empty.drop()
+    let p1 = DomainVec[u32].new(); defer p1.drop()
+
+    for i in 0..sizes.len() {
+        let sz = sizes[i]
+        p1.clear(); p1.push(tids.index_get(i))
+
+        // SysV C: <=16B Direct, >16B MemoryByVal / Sret
+        let sc = plan_ok(cur, DirectAbi.SysVAmd64, X64SigKind.CAbi, false, false, p1, empty, tids.index_get(i), false)?
+        defer sc.destroy()
+        if sz <= 16 {
+            assert_msg(!sc.has_sret, "SysV C <=16B direct return")
+            assert_msg(!is_param_mode(sc.params.index_get(0).mode, X64UnifiedParamMode.MemoryByVal), "SysV C <=16B direct param")
+        } else {
+            assert_msg(sc.has_sret, "SysV C >16B sret return")
+            assert_param_mode(sc.params.index_get(0).mode, X64UnifiedParamMode.MemoryByVal, "SysV C >16B MemoryByVal")
+        }
+
+        // Win64 C: {1,2,4,8}B Direct, all others IndirectPtr / Sret
+        let wc = plan_ok(cur, DirectAbi.Win64, X64SigKind.CAbi, false, false, p1, empty, tids.index_get(i), false)?
+        defer wc.destroy()
+        let is_pow2_8 = sz == 1 || sz == 2 || sz == 4 || sz == 8
+        if is_pow2_8 {
+            assert_msg(!wc.has_sret, "Win64 C 1/2/4/8B direct return")
+            assert_param_mode(wc.params.index_get(0).mode, X64UnifiedParamMode.DirectLeaf, "Win64 C 1/2/4/8B DirectLeaf")
+        } else {
+            assert_msg(wc.has_sret, "Win64 C non-1/2/4/8B sret return")
+            assert_param_mode(wc.params.index_get(0).mode, X64UnifiedParamMode.IndirectPtr, "Win64 C non-1/2/4/8B IndirectPtr")
+        }
+
+        // SysV FCA 65B: Fallback without kova_large_agg_abi, IndirectPtr/Sret with it
+        if sz == 65 {
+            expect_fallback(cur, DirectAbi.SysVAmd64, X64SigKind.LlvmFca, false, false, p1, empty, t_void, false, "65B param")?
+            let sf65 = plan_ok(cur, DirectAbi.SysVAmd64, X64SigKind.LlvmFca, false, false, p1, empty, tids.index_get(i), true)?
+            defer sf65.destroy()
+            assert_msg(sf65.has_sret, "65B FCA return with kova_large_agg_abi uses sret")
+            assert_param_mode(sf65.params.index_get(0).mode, X64UnifiedParamMode.IndirectPtr, "65B FCA IndirectPtr")
+        }
+    }
+    return Ok(void)
+}
+
+@test("x64 dual-ABI: i128 boundaries, rollback vs FCA split, env+sret, variadic AL & FP dual, fallbacks")
+fn test_x64_boundaries_varargs_and_fallbacks() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    let t_void = pool.intern_type("void", prim(CBPIR_TY_VOID))?
+    let t_bool = pool.intern_type("bool", prim(CBPIR_TY_BOOL))?
+    let t_i8 = pool.intern_type("i8", prim(CBPIR_TY_I8))?
+    let t_i16 = pool.intern_type("i16", prim(CBPIR_TY_I16))?
+    let t_i64 = pool.intern_type("i64", prim(CBPIR_TY_I64))?
+    let t_i128 = pool.intern_type("i128", prim(CBPIR_TY_I128))?
+    let t_f32 = pool.intern_type("f32", prim(CBPIR_TY_F32))?
+    let t_f64 = pool.intern_type("f64", prim(CBPIR_TY_F64))?
+    let t_str = pool.intern_type("String", prim(CBPIR_TY_STRING))?
+    let t_i64x2 = push_c_struct_n(pool, "I64x2", t_i64, 2)?
+    let t_i64x4 = push_c_struct_n(pool, "I64x4", t_i64, 4)?
+    let t_f64x3 = push_c_struct_n(pool, "F64x3", t_f64, 3)?
+    let t_i128_i64 = push_c_struct_2(pool, "I128I64", t_i128, t_i64, 0, 0)?
+    let t_g3_f2_start = builtin.truncate[u32](pool.fields.len())
+    for _ in 0..3 { pool.fields.push(CbpirField { name_sym: pool.intern_sym("g")?, type_id: t_i64, align: 0, flags: 0 }) }
+    for _ in 0..2 { pool.fields.push(CbpirField { name_sym: pool.intern_sym("f")?, type_id: t_f64, align: 0, flags: 0 }) }
+    let mut g3f2_ty = prim(CBPIR_TY_STRUCT)
+    g3f2_ty.flags = CBPIR_TYF_STRUCT_C; g3f2_ty.extra_start = t_g3_f2_start; g3f2_ty.extra_len = 5
+    let t_g3f2 = pool.intern_type("G3F2", g3f2_ty)?
+
+    let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false)?
+    defer blob.drop()
+    let cur = CbpirCursor.open_bytes(blob) catch err { return Err(err.message()) }
+    let empty = DomainVec[u32].new(); defer empty.drop()
+
+    // 1. i128 with 2, 1, 0 GPRs remaining (SysV C & FCA standalone vs FCA inside struct)
+    let p_4 = DomainVec[u32].new(); defer p_4.drop()
+    for _ in 0..4 { p_4.push(t_i64) }
+    p_4.push(t_i128); p_4.push(t_i64)
+    let r4 = plan_ok(cur, DirectAbi.SysVAmd64, X64SigKind.LlvmFca, false, false, p_4, empty, t_i128, true)?
+    defer r4.destroy()
+    expect_gpr(r4.param_leaves.index_get(4), reg_r8().raw, "i128 lo with 2 GPRs left -> R8")
+    expect_gpr(r4.param_leaves.index_get(5), reg_r9().raw, "i128 hi with 2 GPRs left -> R9")
+    expect_stack(r4.param_leaves.index_get(6), 0, "after i128 -> [rsp+0]")
+    assert_eq(r4.ret_leaves.len(), 2)
+
+    let p_5 = DomainVec[u32].new(); defer p_5.drop()
+    for _ in 0..5 { p_5.push(t_i64) }
+    p_5.push(t_i128); p_5.push(t_i64)
+    let r5_fca = plan_ok(cur, DirectAbi.SysVAmd64, X64SigKind.LlvmFca, false, false, p_5, empty, t_void, true)?
+    defer r5_fca.destroy()
+    expect_stack(r5_fca.param_leaves.index_get(5), 0, "standalone i128 lo at gp=5 -> [rsp+0]")
+    expect_stack(r5_fca.param_leaves.index_get(6), 8, "standalone i128 hi at gp=5 -> [rsp+8]")
+    expect_gpr(r5_fca.param_leaves.index_get(7), reg_r9().raw, "after backfills R9 (LLVM 23 verified)")
+
+    let r5_c = plan_ok(cur, DirectAbi.SysVAmd64, X64SigKind.CAbi, false, false, p_5, empty, t_void, false)?
+    defer r5_c.destroy()
+    assert_param_mode(r5_c.params.index_get(5).mode, X64UnifiedParamMode.MemoryByVal, "SysV C i128 MemoryByVal")
+    assert_eq(r5_c.params.index_get(5).mem_align, 16)
+    expect_gpr(r5_c.param_leaves.index_get(6), reg_r9().raw, "SysV C i128 rollback leaves R9 free")
+
+    // Inside FCA struct `{i128, i64}` at gp=5: NO split/rollback -> lo=R9, hi=[rsp+0], y=[rsp+8]
+    let p_5s = DomainVec[u32].new(); defer p_5s.drop()
+    for _ in 0..5 { p_5s.push(t_i64) }
+    p_5s.push(t_i128_i64)
+    let r5_st = plan_ok(cur, DirectAbi.SysVAmd64, X64SigKind.LlvmFca, false, false, p_5s, empty, t_void, true)?
+    defer r5_st.destroy()
+    expect_gpr(r5_st.param_leaves.index_get(5), reg_r9().raw, "FCA struct {i128,i64}.0.lo -> R9")
+    expect_stack(r5_st.param_leaves.index_get(6), 0, "FCA struct {i128,i64}.0.hi -> [rsp+0]")
+    expect_stack(r5_st.param_leaves.index_get(7), 8, "FCA struct {i128,i64}.1 -> [rsp+8]")
+
+    // 0 GPRs left + odd stack arg: i128 aligns to [rsp+16]
+    let p_odd = DomainVec[u32].new(); defer p_odd.drop()
+    for _ in 0..7 { p_odd.push(t_i64) }
+    p_odd.push(t_i128)
+    let r_odd = plan_ok(cur, DirectAbi.SysVAmd64, X64SigKind.LlvmFca, false, false, p_odd, empty, t_void, true)?
+    defer r_odd.destroy()
+    expect_stack(r_odd.param_leaves.index_get(6), 0, "s0 at [rsp+0]")
+    expect_stack(r_odd.param_leaves.index_get(7), 16, "i128 lo aligned to [rsp+16]")
+    expect_stack(r_odd.param_leaves.index_get(8), 24, "i128 hi at [rsp+24]")
+
+    // 2. SysV C rollback vs SysV FCA NO rollback for `{i64, i64}` at gp=5
+    let p_5p = DomainVec[u32].new(); defer p_5p.drop()
+    for _ in 0..5 { p_5p.push(t_i64) }
+    p_5p.push(t_i64x2); p_5p.push(t_i64)
+    let rb_c = plan_ok(cur, DirectAbi.SysVAmd64, X64SigKind.CAbi, false, false, p_5p, empty, t_void, false)?
+    defer rb_c.destroy()
+    assert_param_mode(rb_c.params.index_get(5).mode, X64UnifiedParamMode.MemoryByVal, "SysV C rollback MemoryByVal")
+    expect_gpr(rb_c.param_leaves.index_get(6), reg_r9().raw, "SysV C rollback leaves R9 free")
+    let rb_f = plan_ok(cur, DirectAbi.SysVAmd64, X64SigKind.LlvmFca, false, false, p_5p, empty, t_void, true)?
+    defer rb_f.destroy()
+    expect_gpr(rb_f.param_leaves.index_get(5), reg_r9().raw, "SysV FCA no rollback: .0 -> R9")
+    expect_stack(rb_f.param_leaves.index_get(6), 0, "SysV FCA no rollback: .1 -> [rsp+0]")
+    expect_stack(rb_f.param_leaves.index_get(7), 8, "SysV FCA no rollback: after -> [rsp+8]")
+
+    // 3. Win64 i128: C ABI indirect/sret vs FCA 2 slots + RAX:RDX return
+    let p_128 = DomainVec[u32].new(); defer p_128.drop()
+    p_128.push(t_i128)
+    let wc128 = plan_ok(cur, DirectAbi.Win64, X64SigKind.CAbi, false, false, p_128, empty, t_i128, false)?
+    defer wc128.destroy()
+    assert_msg(wc128.has_sret, "Win64 C i128 return is sret")
+    assert_param_mode(wc128.params.index_get(0).mode, X64UnifiedParamMode.IndirectPtr, "Win64 C i128 IndirectPtr")
+    let wf128 = plan_ok(cur, DirectAbi.Win64, X64SigKind.LlvmFca, false, false, p_128, empty, t_i128, true)?
+    defer wf128.destroy()
+    assert_msg(!wf128.has_sret, "Win64 FCA i128 return uses RAX:RDX")
+    assert_eq(wf128.ret_leaves.len(), 2)
+    expect_gpr(wf128.param_leaves.index_get(0), reg_rcx().raw, "Win64 FCA i128 lo -> RCX")
+    expect_gpr(wf128.param_leaves.index_get(1), reg_rdx().raw, "Win64 FCA i128 hi -> RDX")
+
+    // 4. Closure env + sret ordering (SysV & Win64)
+    let p_env = DomainVec[u32].new(); defer p_env.drop()
+    p_env.push(t_str)
+    let sysv_env = plan_ok(cur, DirectAbi.SysVAmd64, X64SigKind.LlvmFca, false, true, p_env, empty, t_str, true)?
+    defer sysv_env.destroy()
+    expect_opt_gpr(sysv_env.sret_gpr, reg_rdi().raw, "SysV closure sret RDI")
+    expect_opt_gpr(sysv_env.env_gpr, reg_rsi().raw, "SysV closure env RSI")
+    assert_eq(sysv_env.params.index_get(0).param_idx, X64_PARAM_IDX_ENV)
+    expect_gpr(sysv_env.param_leaves.index_get(1), reg_rdx().raw, "SysV String after sret+env -> RDX")
+
+    let win_env = plan_ok(cur, DirectAbi.Win64, X64SigKind.LlvmFca, false, true, p_env, empty, t_str, true)?
+    defer win_env.destroy()
+    expect_opt_gpr(win_env.sret_gpr, reg_rcx().raw, "Win64 closure sret RCX")
+    expect_opt_gpr(win_env.env_gpr, reg_rdx().raw, "Win64 closure env RDX")
+    expect_gpr(win_env.param_leaves.index_get(1), reg_r8().raw, "Win64 String after sret+env -> R8")
+
+    // 5. Variadic AL count (clamped 0..8), default promotions, and Win64 FP duplication
+    let va_fix = DomainVec[u32].new(); defer va_fix.drop()
+    va_fix.push(t_i64)
+    let va_args = DomainVec[u32].new(); defer va_args.drop()
+    va_args.push(t_bool); va_args.push(t_i8); va_args.push(t_i16); va_args.push(t_f32)
+    for _ in 0..9 { va_args.push(t_f64) }
+    let sv_va = plan_ok(cur, DirectAbi.SysVAmd64, X64SigKind.CAbi, true, false, va_fix, va_args, t_void, false)?
+    defer sv_va.destroy()
+    assert_eq(sv_va.vararg_al_byte(), 8)
+    assert_eq(sv_va.params.index_get(1).promoted_size, 4)
+    assert_eq(sv_va.params.index_get(2).promoted_size, 4)
+    assert_eq(sv_va.params.index_get(3).promoted_size, 4)
+    assert_eq(sv_va.params.index_get(4).promoted_size, 8)
+    assert_eq(x64_sysv_vararg_al_count(12), 8)
+    assert_eq(x64_sysv_vararg_al_count(-1), 0)
+
+    let win_va_args = DomainVec[u32].new(); defer win_va_args.drop()
+    win_va_args.push(t_f32); win_va_args.push(t_f64)
+    let w_va = plan_ok(cur, DirectAbi.Win64, X64SigKind.CAbi, true, false, va_fix, win_va_args, t_void, false)?
+    defer w_va.destroy()
+    assert_eq(w_va.vararg_al_byte(), 0)
+    assert_param_mode(w_va.params.index_get(1).mode, X64UnifiedParamMode.VariadicFpDual, "Win64 vararg FP dual")
+    expect_opt_xmm(w_va.params.index_get(1).dual_xmm, xmm_1().raw, "Win64 vararg FP dual XMM1")
+    expect_opt_gpr(w_va.params.index_get(1).dual_gpr, reg_rdx().raw, "Win64 vararg FP dual RDX")
+    assert_eq(w_va.params.index_get(1).promoted_size, 8)
+
+    // 6. Verified LLVM 23 FCA return limits & explicit Fallbacks
+    let r_g3f2 = plan_ok(cur, DirectAbi.SysVAmd64, X64SigKind.LlvmFca, false, false, empty, empty, t_g3f2, true)?
+    defer r_g3f2.destroy()
+    assert_msg(!r_g3f2.has_sret, "{i64x3, f64x2} fits RAX,RDX,RCX + XMM0,XMM1")
+    assert_eq(r_g3f2.ret_leaves.len(), 5)
+
+    let r_g4 = plan_ok(cur, DirectAbi.SysVAmd64, X64SigKind.LlvmFca, false, false, empty, empty, t_i64x4, true)?
+    defer r_g4.destroy()
+    assert_msg(r_g4.has_sret, "{i64x4} demotes to sret")
+
+    expect_fallback(cur, DirectAbi.SysVAmd64, X64SigKind.LlvmFca, false, false, empty, empty, t_f64x3, true, "f64x3 x87 return")?
+    expect_fallback(cur, DirectAbi.Win64, X64SigKind.LlvmFca, false, false, empty, empty, t_f64x3, true, "win64 f64x3 x87 return")?
+    expect_fallback(cur, DirectAbi.SysVAmd64, X64SigKind.LlvmFca, true, false, empty, empty, t_void, true, "variadic FCA")?
+    expect_fallback(cur, DirectAbi.SysVAmd64, X64SigKind.CAbi, false, true, empty, empty, t_void, false, "env on C ABI")?
+
+    // 7. Boundary helper parity across llvm_abi.kova, x64_abi.kova, x64_fca.kova
+    let fd_ext = CbpirFuncDecl {
+        name_sym: 0, link_sym: 0, export_sym: CBPIR_NONE, ret_type: t_void,
+        params_start: 0, params_len: 0, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_EXTERN, pod_index: CBPIR_NONE, effect_mask: 0,
+    }
+    let fd_sl = CbpirFuncDecl {
+        name_sym: 0, link_sym: 0, export_sym: CBPIR_NONE, ret_type: t_void,
+        params_start: 0, params_len: 0, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_EXTERN | CBPIR_FN_SL_ENTRY, pod_index: CBPIR_NONE, effect_mask: 0,
+    }
+    assert_msg(lil_fn_uses_c_abi(fd_ext) && x64_uses_c_abi(fd_ext), "extern uses C ABI")
+    assert_msg(!lil_fn_uses_llvm_fca(fd_ext), "extern does not use FCA")
+    assert_msg(!lil_fn_uses_c_abi(fd_sl) && lil_fn_uses_llvm_fca(fd_sl) && !x64_uses_c_abi(fd_sl), "SL_ENTRY uses FCA")
+    assert_msg(match x64_sig_kind_from_flags(fd_sl.flags) { X64SigKind.LlvmFca => true, _ => false }, "SL_ENTRY uses FCA")
+    assert_msg(match x64_sig_kind_from_flags(fd_ext.flags) { X64SigKind.CAbi => true, _ => false }, "extern uses C ABI")
+
+    return Ok(void)
+}
