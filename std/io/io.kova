@@ -312,7 +312,7 @@ impl[R: Reader] BufReader[R] {
                 return Err(IoErr.OutOfMemory)
             }
         }
-        let base = builtin.addr(self.buffer.as_mut_ptr())
+        let base = builtin.addr(unsafe { self.buffer.__prepare_init_mut_ptr(capacity) })
         let target = io_destination(base, capacity)
         let count = self.inner.read(target)?
         let size = progress(count, capacity)?
@@ -359,7 +359,7 @@ impl[R: Reader] BufReader[R] {
         let count = if limit < available { limit } else { available }
         dst.set_len(count)
         let target = dst.as_mut_slice()
-        let src = builtin.addr(self.buffer.as_mut_ptr()) + builtin.lossy_to[usize](self.position)
+        let src = builtin.addr(self.buffer.as_slice().as_ptr()) + builtin.lossy_to[usize](self.position)
         unsafe {
             let _ = memcpy(ptr.from_addr[*mut u8](builtin.addr(target.as_ptr())),
                 ptr.from_addr[*const u8](src), builtin.lossy_to[usize](count))
@@ -398,7 +398,7 @@ impl[R: Reader] BufReader[R] {
             let space = max_len - out.len()
             let copied = if count < space { count } else { space }
             if copied > 0 {
-                let data = builtin.addr(self.buffer.as_mut_ptr()) + builtin.lossy_to[usize](self.position)
+                let data = builtin.addr(self.buffer.as_slice().as_ptr()) + builtin.lossy_to[usize](self.position)
                 io_append(mut out, io_source(data, copied))?
                 self.position += copied
             }
@@ -490,14 +490,20 @@ impl[R: Reader] Drop for BufReader[R] {
 
 impl[R: Reader] Reader for BufReader[R] {
     pub fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
-        if dst.len() == 0 { return Ok(0) }
-        // Forward an empty buffer's next block directly. Never keep dst
-        // live across a potentially suspending refill into separate storage.
-        if self.position >= self.filled { return self.inner.read(dst) }
+        let want = dst.len()
+        if want == 0 { return Ok(0) }
+        if self.position >= self.filled {
+            if want >= self.capacity {
+                return self.inner.read(dst)
+            }
+            if self.refill()? == 0 {
+                return Ok(0)
+            }
+        }
         let available = self.filled - self.position
-        let count = if dst.len() < available { dst.len() } else { available }
+        let count = if want < available { want } else { available }
         unsafe {
-            let src = builtin.addr(self.buffer.as_mut_ptr()) + builtin.lossy_to[usize](self.position)
+            let src = builtin.addr(self.buffer.as_slice().as_ptr()) + builtin.lossy_to[usize](self.position)
             let _ = memcpy(ptr.from_addr[*mut u8](builtin.addr(dst.as_ptr())),
                 ptr.from_addr[*const u8](src), builtin.lossy_to[usize](count))
         }
@@ -604,7 +610,7 @@ pub fn read_append[R: Reader](mut reader: R, mut dst: Bytes, limit: i64) -> Resu
     let old_len = dst.len()
     let capacity = if limit < 4096 { limit } else { 4096 }
     dst.try_reserve(capacity) catch { return Err(IoErr.OutOfMemory) }
-    let base = builtin.addr(dst.as_mut_ptr()) + builtin.lossy_to[usize](old_len)
+    let base = builtin.addr(unsafe { dst.__prepare_init_mut_ptr(old_len + capacity) }) + builtin.lossy_to[usize](old_len)
     let target = io_destination(base, capacity)
     let count = reader.read(target)?
     let size = progress(count, capacity)?

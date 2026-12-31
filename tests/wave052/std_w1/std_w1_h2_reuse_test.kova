@@ -1,0 +1,66 @@
+package main
+
+import std.http.h2.{H2ClientConn, H2Header, H2ServerConn, H2Transport, backend_name}
+import std.http.h2_sansio.{H2Config, H2Err, H2EventKind}
+import std.net.{TcpListener, TcpStream}
+
+fn drive_h2_reuse() -> Result[void, H2Err] {
+    let config = H2Config.new(10, 65535, 16384)?
+    let mut client = H2ClientConn.new(config)?
+    let mut server = H2ServerConn.new(config)?
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch { return Err(H2Err.System) }
+    defer listener.close()
+    let socket = TcpStream.connect("127.0.0.1", listener.port) catch { return Err(H2Err.System) }
+    let mut tx = H2Transport.h2c(socket)
+    let peer = listener.accept() catch { return Err(H2Err.System) }
+    let mut rx = H2Transport.h2c(peer)
+
+    // Send 3 sequential requests reusing the same H2Transport scratch read_buf.
+    let mut r = 0
+    while r < 3 {
+        let req = [
+            H2Header { name: ":method", value: "GET" },
+            H2Header { name: ":scheme", value: "http" },
+            H2Header { name: ":authority", value: "localhost" },
+            H2Header { name: ":path", value: "/ok" },
+        ]
+        let id = client.submit_request(req[..], true)?
+        assert(client.pump_io(mut tx)?)
+        while true {
+            let ev = server.poll_events()?
+            match ev.kind {
+                H2EventKind.Headers => {
+                    assert_eq(ev.stream_id, id)
+                    let resp = [H2Header { name: ":status", value: "200" }]
+                    server.submit_response(id, resp[..], true)?
+                    assert(server.pump_io(mut rx)?)
+                    break
+                },
+                H2EventKind.WantRead => { assert(server.pump_io(mut rx)?) },
+                H2EventKind.WantWrite => { assert(server.pump_io(mut rx)?) },
+                _ => { return Err(H2Err.Invalid) },
+            }
+        }
+        while true {
+            let ev = client.poll_events()?
+            match ev.kind {
+                H2EventKind.Headers => {
+                    assert_eq(ev.stream_id, id)
+                    break
+                },
+                H2EventKind.WantRead => { assert(client.pump_io(mut tx)?) },
+                H2EventKind.WantWrite => { assert(client.pump_io(mut tx)?) },
+                _ => { return Err(H2Err.Invalid) },
+            }
+        }
+        r += 1
+    }
+    return Ok(void)
+}
+
+@test("S7: H2Transport reuses scratch buffer across multiple request/response exchanges")
+fn test_s7_h2_pump_reuse() -> void {
+    if backend_name() != "none" {
+        assert(drive_h2_reuse().is_ok())
+    }
+}

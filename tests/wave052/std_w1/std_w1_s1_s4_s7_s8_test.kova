@@ -1,0 +1,513 @@
+package main
+
+import std.bytes.{Bytes, BytesErr}
+import std.bytes.bytesize.{ByteSize}
+import std.cmp.{Ordering, PartialEq, PartialOrd, Ord}
+import std.collections.{Vec}
+import std.fs.{OsFs, ScopedTempDir}
+import std.fs.capability.{FsErr}
+import std.io.{BufReader, IoErr, MemoryReader, Reader, read_append}
+import std.mem.{ArenaMgr}
+
+// ---- S1: Bytes.try_with_capacity uses global heap, never ambient arena ----
+
+@test("S1: Bytes.try_with_capacity survives scoped arena destruction and growth")
+fn test_s1_try_with_capacity_heap_provenance() -> void {
+    let arena = ArenaMgr.create(ByteSize.b(4096))
+    let mut escaped = with (mem: arena) {
+        let mut b = Bytes.try_with_capacity(64) catch {
+            assert_msg(false, "try_with_capacity(64) failed")
+            return
+        }
+        assert_msg(!b.is_arena_backed(), "try_with_capacity must not capture ambient arena")
+        b.append_str("hello-heap") catch {
+            b.drop()
+            assert_msg(false, "append_str failed")
+            return
+        }
+        move b
+    }
+    arena.destroy()
+
+    // Read, push, grow well beyond initial capacity, and destroy cleanly after arena drop.
+    assert_msg(!escaped.is_arena_backed(), "escaped Bytes must stay heap-backed")
+    assert_eq(escaped.len(), 10)
+    assert_msg((escaped.to_str() catch { "" }) == "hello-heap", "content mismatch after arena destroy")
+    for i in 0..200 {
+        escaped.push_byte(builtin.lossy_to[u8](65 + (i % 26))) catch {
+            escaped.drop()
+            assert_msg(false, "push_byte growth failed")
+            return
+        }
+    }
+    assert_eq(escaped.len(), 210)
+    assert_eq(escaped.at(10) ?? 0, 65)
+    assert_eq(escaped.at(209) ?? 0, builtin.lossy_to[u8](65 + (199 % 26)))
+    escaped.drop()
+}
+
+@test("S1: Bytes.try_with_capacity handles zero, negative, and oversized capacities")
+fn test_s1_try_with_capacity_edges() -> void {
+    let arena = ArenaMgr.create(ByteSize.b(1024))
+    let mut z = with (mem: arena) {
+        let b = Bytes.try_with_capacity(0) catch {
+            assert_msg(false, "try_with_capacity(0) failed")
+            return
+        }
+        move b
+    }
+    arena.destroy()
+    assert_eq(z.len(), 0)
+    assert_eq(z.capacity(), 0)
+    assert_msg(!z.is_arena_backed(), "zero-capacity try_with_capacity must be heap-backed")
+    z.push_byte(42) catch {
+        z.drop()
+        assert_msg(false, "growing zero-cap Bytes failed")
+        return
+    }
+    assert_eq(z.at(0) ?? 0, 42)
+    z.drop()
+
+    match Bytes.try_with_capacity(-1) {
+        Err(BytesErr.InvalidCapacity) => {},
+        Ok(move b) => { b.drop(); assert_msg(false, "negative capacity must fail") },
+        Err(_) => assert_msg(false, "expected InvalidCapacity"),
+    }
+
+    match Bytes.try_with_capacity(4611686018427387903) {
+        Err(BytesErr.CapacityExceeded) => {},
+        Ok(move b) => { b.drop(); assert_msg(false, "excessive capacity must fail") },
+        Err(_) => assert_msg(false, "expected CapacityExceeded"),
+    }
+}
+
+// ---- S4: BufReader.read() buffering semantics ----
+
+struct MockCountingReader {
+    remaining: i64,
+    offset: i64,
+    max_chunk: i64,
+    fail_on_call: i64,
+    // [0] total calls, [1] non-empty calls, [2] eof calls, [3] last len, [4] min len, [5] max len
+    stats: []mut i64,
+}
+
+impl Reader for MockCountingReader {
+    pub fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
+        let call_idx = self.stats[0]
+        self.stats[0] = call_idx + 1
+        let dlen = dst.len()
+        self.stats[3] = dlen
+        if self.stats[4] < 0 || dlen < self.stats[4] { self.stats[4] = dlen }
+        if dlen > self.stats[5] { self.stats[5] = dlen }
+        if self.fail_on_call >= 0 && call_idx == self.fail_on_call {
+            return Err(IoErr.Canceled)
+        }
+        if self.remaining <= 0 {
+            self.stats[2] += 1
+            return Ok(0)
+        }
+        let mut n = if dlen < self.remaining { dlen } else { self.remaining }
+        if self.max_chunk > 0 && n > self.max_chunk { n = self.max_chunk }
+        let mut i = 0
+        while i < n {
+            dst[i] = builtin.lossy_to[u8]((self.offset + i) & 255)
+            i += 1
+        }
+        self.offset += n
+        self.remaining -= n
+        self.stats[1] += 1
+        return Ok(builtin.lossy_to[usize](n))
+    }
+}
+
+@test("S4: 1 MiB read 1 byte at a time through 8 KiB BufReader performs 128 reads + EOF probe")
+fn test_s4_one_byte_reads_are_buffered() -> void {
+    let total = 1048576
+    let buf_cap = 8192
+    let stats: []mut i64 = [0, 0, 0, 0, -1, 0]
+    run_s4_one_byte_reads(total, buf_cap, stats)
+    assert_eq(stats[1], 128)
+    assert_eq(stats[2], 1)
+    assert_eq(stats[0], 129)
+    assert_eq(stats[4], buf_cap)
+    assert_eq(stats[5], buf_cap)
+}
+
+fn run_s4_one_byte_reads(total: i64, buf_cap: i64, stats: []mut i64) -> void {
+    let inner = MockCountingReader {
+        remaining: total,
+        offset: 0,
+        max_chunk: 0,
+        fail_on_call: -1,
+        stats: stats,
+    }
+    let mut reader = BufReader[MockCountingReader].new(inner, buf_cap)
+    defer reader.drop()
+
+    let one: []mut u8 = [0]
+    let mut seen: i64 = 0
+    while true {
+        let n = reader.read(one) catch {
+            assert_msg(false, "read failed")
+            return
+        }
+        if n == 0 { break }
+        assert_eq(builtin.lossy_to[i64](n), 1)
+        assert_eq(one[0], builtin.lossy_to[u8](seen & 255))
+        seen += 1
+    }
+    assert_eq(seen, total)
+}
+
+fn run_s4_zero_dst(stats: []mut i64) -> void {
+    let mut r_zero = BufReader[MockCountingReader].new(
+        MockCountingReader { remaining: 100, offset: 0, max_chunk: 0, fail_on_call: -1, stats: stats },
+        8192,
+    )
+    defer r_zero.drop()
+    let empty_buf: []mut u8 = []
+    assert_eq(builtin.lossy_to[i64](r_zero.read(empty_buf) catch { assert_msg(false, "zero read failed"); return }), 0)
+}
+
+fn run_s4_direct_read(stats: []mut i64, req_size: i64) -> void {
+    let mut r = BufReader[MockCountingReader].new(
+        MockCountingReader { remaining: 20000, offset: 0, max_chunk: 0, fail_on_call: -1, stats: stats },
+        8192,
+    )
+    let mut dst = Bytes.with_capacity(req_size)
+    dst.set_len(req_size)
+    let mut ok = false
+    let mut got: i64 = 0
+    match r.read(dst.as_mut_slice()) {
+        Ok(n) => { ok = true; got = builtin.lossy_to[i64](n) },
+        Err(_) => {},
+    }
+    r.drop()
+    dst.drop()
+    assert_msg(ok, "direct read failed")
+    assert_eq(got, req_size)
+}
+
+fn run_s4_short_reads(stats: []mut i64) -> void {
+    let mut r_short = BufReader[MockCountingReader].new(
+        MockCountingReader { remaining: 25, offset: 0, max_chunk: 7, fail_on_call: -1, stats: stats },
+        64,
+    )
+    defer r_short.drop()
+    let mut got = Bytes.new()
+    defer got.drop()
+    let tmp: []mut u8 = [0, 0, 0, 0, 0]
+    while true {
+        let n = r_short.read(tmp) catch { assert_msg(false, "short read failed"); return }
+        if n == 0 { break }
+        got.append_slice(tmp[0..builtin.lossy_to[i64](n)]) catch { assert_msg(false, "append failed"); return }
+    }
+    assert_eq(got.len(), 25)
+    for i in 0..25 { assert_eq(got.at(i) ?? 255, builtin.lossy_to[u8](i)) }
+}
+
+fn run_s4_error_read(stats: []mut i64) -> void {
+    let mut r_err = BufReader[MockCountingReader].new(
+        MockCountingReader { remaining: 100, offset: 0, max_chunk: 0, fail_on_call: 0, stats: stats },
+        64,
+    )
+    defer r_err.drop()
+    let ebuf: []mut u8 = [0, 0, 0]
+    match r_err.read(ebuf) {
+        Err(IoErr.Canceled) => {},
+        Ok(_) => assert_msg(false, "expected Canceled"),
+        Err(_) => assert_msg(false, "expected Canceled error variant"),
+    }
+}
+
+@test("S4: empty dst, large direct read, exact cap direct read, short read, error, and mixed methods")
+fn test_s4_edge_cases_and_mixed_methods() -> void {
+    // 0-length dst returns Ok(0) immediately with 0 underlying calls.
+    let zero_stats: []mut i64 = [0, 0, 0, 0, -1, 0]
+    run_s4_zero_dst(zero_stats)
+    assert_eq(zero_stats[0], 0)
+
+    // Large read (>= buf_cap) goes direct.
+    let large_stats: []mut i64 = [0, 0, 0, 0, -1, 0]
+    run_s4_direct_read(large_stats, 16384)
+    assert_eq(large_stats[0], 1)
+    assert_eq(large_stats[3], 16384)
+
+    // Exact capacity read (== buf_cap) goes direct.
+    let eq_stats: []mut i64 = [0, 0, 0, 0, -1, 0]
+    run_s4_direct_read(eq_stats, 8192)
+    assert_eq(eq_stats[0], 1)
+    assert_eq(eq_stats[3], 8192)
+
+    // Short read from inner refills buffer and delivers exact bytes.
+    let short_stats: []mut i64 = [0, 0, 0, 0, -1, 0]
+    run_s4_short_reads(short_stats)
+    assert_eq(short_stats[1], 4) // 7+7+7+4 = 25
+    assert_eq(short_stats[2], 1)
+
+    // Error propagation from refill.
+    let err_stats: []mut i64 = [0, 0, 0, 0, -1, 0]
+    run_s4_error_read(err_stats)
+
+    // Mixed read methods share buffered bytes seamlessly.
+    let payload = "ab\ncdefghijklmno"
+    let mut r_mix = BufReader[MemoryReader].new(MemoryReader.new(payload.as_bytes()), 16)
+    defer r_mix.drop()
+    let first_byte = r_mix.read_byte() catch { assert_msg(false, "read_byte failed"); return }
+    assert_eq(first_byte ?? 0, 97) // 'a'
+    let line = r_mix.read_until(10, 8) catch { assert_msg(false, "read_until failed"); return }
+    let Some(move lbytes) = line else { assert_msg(false, "expected line"); return }
+    assert_msg((lbytes.to_str() catch { "" }) == "b\n", "unexpected read_until")
+    lbytes.drop()
+    let small: []mut u8 = [0, 0, 0]
+    assert_eq(builtin.lossy_to[i64](r_mix.read(small) catch { assert_msg(false, "mixed read failed"); return }), 3)
+    assert(small[0] == 99 && small[1] == 100 && small[2] == 101) // "cde"
+    let ex = r_mix.read_exact(4) catch { assert_msg(false, "read_exact failed"); return }
+    assert_msg((ex.to_str() catch { "" }) == "fghi", "unexpected read_exact")
+    ex.drop()
+    let rest = r_mix.read_all(ByteSize.b(16)) catch { assert_msg(false, "read_all failed"); return }
+    assert_msg((rest.to_str() catch { "" }) == "jklmno", "unexpected read_all")
+    rest.drop()
+}
+
+// ---- S7: Bounded spare init, OsFs.read_bytes, and H2 pump reuse ----
+
+struct InspectZeroedReader {
+    to_write: i64,
+    fill_byte: u8,
+    fail: bool,
+}
+
+impl Reader for InspectZeroedReader {
+    pub fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
+        // Generic Reader may inspect dst before writing; it must be zero-initialized.
+        for i in 0..dst.len() {
+            assert_eq(dst[i], 0)
+        }
+        if self.fail { return Err(IoErr.Canceled) }
+        let n = if self.to_write < dst.len() { self.to_write } else { dst.len() }
+        for i in 0..n { dst[i] = self.fill_byte }
+        return Ok(builtin.lossy_to[usize](n))
+    }
+}
+
+@test("S7: read_append initializes only requested window and handles short read / error")
+fn test_s7_read_append_safety() -> void {
+    let mut dst = Bytes.with_capacity(1048576)
+    defer dst.drop()
+    let mut r_short = InspectZeroedReader { to_write: 123, fill_byte: 77, fail: false }
+    let n = read_append(mut r_short, mut dst, 4096) catch {
+        assert_msg(false, "read_append short failed")
+        return
+    }
+    assert_eq(builtin.lossy_to[i64](n), 123)
+    assert_eq(dst.len(), 123)
+    for i in 0..123 { assert_eq(dst.at(i) ?? 0, 77) }
+
+    // Error leaves length unchanged and exposes no uninitialized bytes.
+    let mut r_fail = InspectZeroedReader { to_write: 0, fill_byte: 0, fail: true }
+    match read_append(mut r_fail, mut dst, 4096) {
+        Err(IoErr.Canceled) => {},
+        Ok(_) => assert_msg(false, "expected Canceled"),
+        Err(_) => assert_msg(false, "expected Canceled variant"),
+    }
+    assert_eq(dst.len(), 123)
+}
+
+@test("S7: OsFs.read_bytes handles empty, exact, large, and over-limit files")
+fn test_s7_osfs_read_bytes() -> void {
+    let temp = ScopedTempDir.new(".") catch {
+        assert_msg(false, "ScopedTempDir failed")
+        return
+    }
+    let root = temp.path()
+    defer temp.close() catch {}
+    let fs = OsFs.open(root) catch {
+        assert_msg(false, "OsFs.open failed")
+        return
+    }
+    defer fs.destroy()
+
+    // Empty file
+    fs.write_atomic("empty.bin", "") catch { assert_msg(false, "write empty failed"); return }
+    let b_empty = fs.read_bytes("empty.bin", ByteSize.b(1024)) catch { assert_msg(false, "read empty failed"); return }
+    assert_eq(b_empty.len(), 0)
+    b_empty.drop()
+
+    // Multi-chunk file (20 KiB)
+    let mut payload = Bytes.with_capacity(20480)
+    defer payload.drop()
+    for i in 0..20480 {
+        payload.push_byte(builtin.lossy_to[u8]((i * 31 + 7) & 255)) catch { assert_msg(false, "push failed"); return }
+    }
+    fs.write_bytes_atomic("large.bin", mut payload) catch { assert_msg(false, "write large failed"); return }
+    let b_large = fs.read_bytes("large.bin", ByteSize.b(20480)) catch { assert_msg(false, "read exact large failed"); return }
+    assert_eq(b_large.len(), 20480)
+    assert(b_large.eq(payload.as_slice()))
+    assert(bytes_partial_eq[Bytes](b_large, payload))
+    b_large.drop()
+
+    // LimitExceeded
+    match fs.read_bytes("large.bin", ByteSize.b(20479)) {
+        Err(FsErr.LimitExceeded) => {},
+        Ok(move b) => { b.drop(); assert_msg(false, "expected LimitExceeded") },
+        Err(_) => assert_msg(false, "expected LimitExceeded variant"),
+    }
+}
+
+// ---- S8: Bulk memcmp for Bytes / String and length fast-reject for Vec ----
+
+struct CountingEq {
+    val: i64,
+    comps: []mut i64,
+}
+
+impl PartialEq for CountingEq {
+    @no_suspend
+    pub fn eq(self, other: CountingEq) -> bool {
+        self.comps[0] += 1
+        return self.val == other.val
+    }
+}
+
+@test("S8: Vec.PartialEq performs zero element comparisons on unequal lengths")
+fn test_s8_vec_partial_eq_fast_reject() -> void {
+    let comps: []mut i64 = [0]
+    let mut a = Vec[CountingEq].new()
+    let mut b = Vec[CountingEq].new()
+    defer a.drop()
+    defer b.drop()
+
+    a.push(CountingEq { val: 1, comps: comps })
+    a.push(CountingEq { val: 2, comps: comps })
+    a.push(CountingEq { val: 3, comps: comps })
+    b.push(CountingEq { val: 1, comps: comps })
+    b.push(CountingEq { val: 2, comps: comps })
+
+    assert(!a.eq(b))
+    assert_eq(comps[0], 0)
+
+    b.push(CountingEq { val: 3, comps: comps })
+    assert(a.eq(b))
+    assert_eq(comps[0], 3)
+
+    comps[0] = 0
+    let mut c = Vec[CountingEq].new()
+    defer c.drop()
+    c.push(CountingEq { val: 9, comps: comps })
+    c.push(CountingEq { val: 2, comps: comps })
+    c.push(CountingEq { val: 3, comps: comps })
+    assert(!a.eq(c))
+    assert_eq(comps[0], 1)
+}
+
+fn naive_bytes_cmp(a: Bytes, b: Bytes) -> Ordering {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    let mut i = 0
+    while i < min_len {
+        let av = a.at(i) ?? 0
+        let bv = b.at(i) ?? 0
+        if av < bv { return Ordering.Less }
+        if av > bv { return Ordering.Greater }
+        i += 1
+    }
+    if a.len() < b.len() { return Ordering.Less }
+    if a.len() > b.len() { return Ordering.Greater }
+    return Ordering.Equal
+}
+
+fn bytes_partial_eq[T: PartialEq](a: T, b: T) -> bool {
+    return a.eq(b)
+}
+
+fn check_bytes_diff(a: []u8, b: []u8) -> void {
+    let ba = Bytes.from_slice(a)
+    let bb = Bytes.from_slice(b)
+    defer ba.drop()
+    defer bb.drop()
+    let expected = naive_bytes_cmp(ba, bb)
+    let actual = ba.cmp(bb)
+    assert(actual == expected)
+    assert(ba.partial_cmp(bb) == Some(expected))
+    assert_eq(bytes_partial_eq[Bytes](ba, bb), expected.is_eq())
+    assert_eq(ba == bb, expected.is_eq())
+    assert(bb.cmp(ba) == expected.reverse())
+    assert(ba.cmp(ba) == Ordering.Equal)
+    assert(bytes_partial_eq[Bytes](ba, ba))
+    assert(ba == ba)
+}
+
+@test("S8: Bytes eq/cmp/partial_cmp match bytewise oracle on edge cases and 64 KiB buffers")
+fn test_s8_bytes_differential() -> void {
+    let empty: []u8 = []
+    let a1: []u8 = [0]
+    let a2: []u8 = [0, 0]
+    let nul_hi: []u8 = [0, 255]
+    let nul_lo: []u8 = [0, 1]
+    let hi_127: []u8 = [127, 0]
+    let hi_128: []u8 = [128, 0]
+    let hi_255: []u8 = [255, 0]
+    let p_short: []u8 = [97, 98, 99]
+    let p_long: []u8 = [97, 98, 99, 100]
+    let diff_first: []u8 = [98, 98, 99]
+    let diff_last: []u8 = [97, 98, 100]
+    let utf8_a: []u8 = [195, 169] // "é"
+    let utf8_b: []u8 = [122]      // "z"
+
+    check_bytes_diff(empty, empty)
+    check_bytes_diff(empty, a1)
+    check_bytes_diff(a1, a2)
+    check_bytes_diff(nul_lo, nul_hi)
+    check_bytes_diff(hi_127, hi_128)
+    check_bytes_diff(hi_128, hi_255)
+    check_bytes_diff(p_short, p_long)
+    check_bytes_diff(p_short, diff_first)
+    check_bytes_diff(p_short, diff_last)
+    check_bytes_diff(utf8_a, utf8_b)
+
+    // 64 KiB equal + first-byte diff + last-byte diff
+    let mut big_a = Bytes.with_capacity(65536)
+    let mut big_b = Bytes.with_capacity(65536)
+    defer big_a.drop()
+    defer big_b.drop()
+    for i in 0..65536 {
+        let v = builtin.lossy_to[u8]((i * 17 + 3) & 255)
+        big_a.push_byte(v) catch { assert_msg(false, "push big_a failed"); return }
+        big_b.push_byte(v) catch { assert_msg(false, "push big_b failed"); return }
+    }
+    assert(bytes_partial_eq[Bytes](big_a, big_b))
+    assert(big_a == big_b)
+    assert(big_a.cmp(big_b) == Ordering.Equal)
+    assert(big_a.partial_cmp(big_b) == Some(Ordering.Equal))
+
+    big_b.set(65535, (big_b.at(65535) ?? 0) ^ 1) catch { assert_msg(false, "set last failed"); return }
+    assert(!bytes_partial_eq[Bytes](big_a, big_b))
+    assert(big_a != big_b)
+    assert(big_a.cmp(big_b) == naive_bytes_cmp(big_a, big_b))
+
+    big_b.set(65535, big_a.at(65535) ?? 0) catch { assert_msg(false, "restore last failed"); return }
+    big_b.set(0, (big_b.at(0) ?? 0) ^ 1) catch { assert_msg(false, "set first failed"); return }
+    assert(!bytes_partial_eq[Bytes](big_a, big_b))
+    assert(big_a != big_b)
+    assert(big_a.cmp(big_b) == naive_bytes_cmp(big_a, big_b))
+}
+
+@test("S8: String.Ord handles empty, embedded NUL, non-ASCII UTF-8, prefixes, first/last diffs")
+fn test_s8_string_ord() -> void {
+    assert("".cmp("") == Ordering.Equal)
+    assert("".cmp("a") == Ordering.Less)
+    assert("a".cmp("") == Ordering.Greater)
+    assert("a\0b".cmp("a\0c") == Ordering.Less)
+    assert("a\0".cmp("a\0\0") == Ordering.Less)
+    assert("a\0\0".cmp("a\0") == Ordering.Greater)
+    assert("abc".cmp("abcd") == Ordering.Less)
+    assert("abcd".cmp("abc") == Ordering.Greater)
+    assert("bbc".cmp("abc") == Ordering.Greater)
+    assert("abc".cmp("abd") == Ordering.Less)
+    assert("z".cmp("é") == Ordering.Less)
+    assert("é".cmp("z") == Ordering.Greater)
+    assert("é".cmp("é") == Ordering.Equal)
+    assert("hello world".cmp("hello world") == Ordering.Equal)
+    assert("hello world".partial_cmp("hello worle") == Some(Ordering.Less))
+}

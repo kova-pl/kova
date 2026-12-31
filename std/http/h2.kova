@@ -127,6 +127,7 @@ enum Channel {
 pub struct H2Transport {
     channel: Channel,
     retired: bool,
+    read_buf: Bytes,
 }
 
 fn handshake_deadline(ticks: i64) -> Deadline {
@@ -163,12 +164,12 @@ impl H2Transport {
 
     /// Takes ownership. Prior knowledge only, without HTTP/1 Upgrade.
     pub fn h2c(stream: TcpStream) -> H2Transport {
-        return H2Transport { channel: Channel.Clear(stream), retired: false }
+        return H2Transport { channel: Channel.Clear(stream), retired: false, read_buf: Bytes.new() }
     }
 
     /// Takes ownership even if negotiation failed.
     pub fn tls(stream: TlsStream) -> Result[H2Transport, H2Err] {
-        let transport = H2Transport { channel: Channel.Secure(stream), retired: false }
+        let transport = H2Transport { channel: Channel.Secure(stream), retired: false, read_buf: Bytes.new() }
         let Some(protocol) = stream.selected_alpn() catch { return Err(H2Err.System) } else { return Err(H2Err.Invalid) }
         let name = protocol.to_str() catch { return Err(H2Err.Invalid) }
         if name != "h2" { return Err(H2Err.Invalid) }
@@ -179,8 +180,8 @@ impl H2Transport {
         if self.retired { return Err(H2Err.Invalid) }
         self.retired = true
         let live = match self.channel {
-            Channel.Clear(tcp) => { let mut socket = tcp; pump_stream(mut session, mut socket)? },
-            Channel.Secure(tls) => { let mut socket = tls; pump_stream(mut session, mut socket)? },
+            Channel.Clear(tcp) => { let mut socket = tcp; pump_stream(mut session, mut socket, mut self.read_buf)? },
+            Channel.Secure(tls) => { let mut socket = tls; pump_stream(mut session, mut socket, mut self.read_buf)? },
         }
         self.retired = !live
         return Ok(live)
@@ -189,6 +190,7 @@ impl H2Transport {
 
 impl Drop for H2Transport {
     fn drop(move self) -> void {
+        self.read_buf.drop()
         match self.channel {
             Channel.Clear(tcp) => { let mut socket = tcp; socket.close() },
             Channel.Secure(tls) => { if self.retired { tls.abort() } else { tls.close() catch {} } },
@@ -198,7 +200,7 @@ impl Drop for H2Transport {
 
 // Flush before reading. Return after progress so a writer never blocks
 // waiting for a response to a still-incomplete stream. False means EOF.
-fn pump_stream[S: Reader + Writer](mut session: H2Session, mut socket: S) -> Result[bool, H2Err] {
+fn pump_stream[S: Reader + Writer](mut session: H2Session, mut socket: S, mut input: Bytes) -> Result[bool, H2Err] {
     let mut wrote = false
     while true {
         let data = session.drain_bytes(16384)?
@@ -207,10 +209,15 @@ fn pump_stream[S: Reader + Writer](mut session: H2Session, mut socket: S) -> Res
         wrote = true
     }
     if wrote { return Ok(true) }
-    let mut input = Bytes.try_with_capacity(16384) catch { return Err(H2Err.System) }
+    if input.capacity() < 16384 {
+        input.try_reserve_total(16384) catch { return Err(H2Err.System) }
+    }
     input.set_len(16384)
     let n = socket.read(input.as_mut_slice()) catch { return Err(H2Err.System) }
-    if n == 0 { return Ok(false) }
+    if n == 0 {
+        input.set_len(0)
+        return Ok(false)
+    }
     input.set_len(builtin.lossy_to[i64](n))
     let mut pos = 0
     while pos < input.len() {
