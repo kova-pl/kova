@@ -1,0 +1,1231 @@
+//! Unified Runtime Components & Transitive Library Graph (`KOV-2174`).
+//!
+//! Resolves runtime archives (`rt_core`, `rt`, `rt_compact`, `rt_tls`, `rt_crypto`,
+//! `mimalloc`, plus target-specific WASM helper archives), platform system libraries,
+//! and transitive runtime DLL/dylib/shared-object manifests deterministically across:
+//! - macOS ARM64 (`aarch64-apple-darwin`)
+//! - Linux x86_64 / ARM64 (glibc & static-musl)
+//! - Windows MSVC (`x86_64-pc-windows-msvc`)
+//! - Android (`aarch64-linux-android*`, `x86_64-linux-android*`)
+//! - WASM (`wasm32-unknown-unknown`, `wasm32-unknown-wasip2`, `wasm64-unknown-unknown`)
+//!
+//! Exports canonical, machine-readable JSON manifests via `stage1.build_dag_json`.
+package stage1.build.runtime_components
+
+import stage1.build_dag_json.{
+    build_buf_as_str, build_buf_new, build_buf_push_str, build_i64_text, build_quote,
+}
+import stage1.storage.map.{DomainMap, DomainSet}
+import stage1.storage.vec.{DomainVec}
+import std.text.{contains, ends_with, starts_with}
+
+pub const RUNTIME_MANIFEST_SCHEMA_VERSION: i64 = 1
+pub const ANDROID_MIN_API_LEVEL: i64 = 21
+pub const ANDROID_DEFAULT_API_LEVEL: i64 = 24
+
+pub enum RuntimeTargetKind {
+    MacOsArm64,
+    LinuxX86_64Gnu,
+    LinuxArm64Gnu,
+    LinuxX86_64Musl,
+    LinuxArm64Musl,
+    WindowsX86_64Msvc,
+    AndroidArm64,
+    AndroidX86_64,
+    Wasm32,
+    Wasm32WasiP2,
+    Wasm64,
+}
+
+pub enum ComponentKind {
+    StaticArchive,
+    SharedLibrary,
+    ImportLibrary,
+    SystemLibrary,
+    RuntimeDll,
+}
+
+pub fn component_kind_name(kind: ComponentKind) -> String {
+    match kind {
+        ComponentKind.StaticArchive => { return "static_archive" },
+        ComponentKind.SharedLibrary => { return "shared_library" },
+        ComponentKind.ImportLibrary => { return "import_library" },
+        ComponentKind.SystemLibrary => { return "system_library" },
+        ComponentKind.RuntimeDll => { return "runtime_dll" },
+    }
+}
+
+pub struct RuntimeTargetSpec {
+    pub kind: RuntimeTargetKind,
+    pub triple: String,
+    pub os: String,
+    pub arch: String,
+    pub abi: String,
+    pub api_level: i64,
+    pub is_macos: bool,
+    pub is_linux: bool,
+    pub is_static_musl: bool,
+    pub is_windows: bool,
+    pub is_android: bool,
+    pub is_wasm: bool,
+    pub is_wasip2: bool,
+}
+
+pub struct RuntimeLinkRequest {
+    pub triple: String,
+    pub libc_mode: String = "",
+    pub crt_mode: String = "",
+    pub allocator_mode: String = "",
+    pub compact_rt: bool = false,
+    pub shared_lib: bool = false,
+    pub debug_dylib: bool = false,
+    pub include_tls: bool = false,
+    pub include_crypto: bool = true,
+    pub include_obs: bool = false,
+    pub include_rt_core: bool = true,
+    pub size_opt: bool = false,
+    pub sanitizer: u32 = 0,
+    pub lib_dir: String = "",
+    pub archive_layout: String = "",
+    pub use_wasm_micro: bool = false,
+}
+
+pub struct RuntimeComponentNode {
+    pub id: String,
+    pub kind: ComponentKind,
+    pub artifact_name: String,
+    pub artifact_path: String,
+    pub required: bool,
+    pub force_extract_symbol: String,
+    pub hidden_in_shared: bool,
+    pub rescan_group: bool,
+    pub deps: DomainVec[String],
+    pub system_libs: DomainVec[String],
+    pub dll_deps: DomainVec[String],
+}
+
+impl RuntimeComponentNode {
+    pub fn destroy(self) {
+        self.deps.drop()
+        self.system_libs.drop()
+        self.dll_deps.drop()
+    }
+}
+
+pub struct DllManifestEntry {
+    pub name: String,
+    pub kind: String,
+    pub source_component: String,
+    pub required: bool,
+}
+
+pub struct RuntimeComponentGraph {
+    pub target: RuntimeTargetSpec,
+    pub allocator: String,
+    pub crt_mode: String,
+    pub shared_lib: bool,
+    pub compact_rt: bool,
+    pub nodes: DomainVec[RuntimeComponentNode],
+    pub link_order: DomainVec[String],
+    pub linker_args: DomainVec[String],
+    pub system_libs: DomainVec[String],
+    pub dll_manifest: DomainVec[DllManifestEntry],
+}
+
+impl RuntimeComponentGraph {
+    pub fn destroy(self) {
+        let mut i: i64 = 0
+        while i < self.nodes.len() {
+            self.nodes.index_get(i).destroy()
+            i += 1
+        }
+        self.nodes.drop()
+        self.link_order.drop()
+        self.linker_args.drop()
+        self.system_libs.drop()
+        self.dll_manifest.drop()
+    }
+
+    pub fn has_component(self, id: String) -> bool {
+        let mut i: i64 = 0
+        while i < self.nodes.len() {
+            if self.nodes.index_get(i).id == id { return true }
+            i += 1
+        }
+        return false
+    }
+
+    pub fn find_component(self, id: String) -> Option[RuntimeComponentNode] {
+        let mut i: i64 = 0
+        while i < self.nodes.len() {
+            let n = self.nodes.index_get(i)
+            if n.id == id { return Some(n) }
+            i += 1
+        }
+        return None
+    }
+
+    pub fn has_dll(self, name: String) -> bool {
+        let mut i: i64 = 0
+        while i < self.dll_manifest.len() {
+            if self.dll_manifest.index_get(i).name == name { return true }
+            i += 1
+        }
+        return false
+    }
+
+    pub fn has_system_lib(self, name: String) -> bool {
+        let mut i: i64 = 0
+        while i < self.system_libs.len() {
+            if self.system_libs.index_get(i) == name { return true }
+            i += 1
+        }
+        return false
+    }
+
+    pub fn verify_invariants(self) -> Result[void, String] {
+        let seen = DomainSet[String].create()
+        defer seen.drop()
+        let order_pos = DomainMap[String, i64].with_capacity(self.nodes.len() + 1)
+        defer order_pos.drop()
+        let mut i: i64 = 0
+        while i < self.nodes.len() {
+            let n = self.nodes.index_get(i)
+            if n.id == "" { return Err("runtime_components: empty component id") }
+            if !seen.insert(n.id) {
+                return Err("runtime_components: duplicate component id `" + n.id + "`")
+            }
+            i += 1
+        }
+        let mut oi: i64 = 0
+        while oi < self.link_order.len() {
+            let oid = self.link_order.index_get(oi)
+            if !seen.contains(oid) {
+                return Err("runtime_components: link_order references unknown component `" + oid + "`")
+            }
+            if order_pos.contains(oid) {
+                return Err("runtime_components: duplicate entry in link_order `" + oid + "`")
+            }
+            let _ = order_pos.insert(oid, oi)
+            oi += 1
+        }
+        if self.link_order.len() != self.nodes.len() {
+            return Err("runtime_components: link_order does not cover all components")
+        }
+        // Every non-rescan edge `u -> v` must place `u` before `v` in single-pass link order.
+        let mut ni: i64 = 0
+        while ni < self.nodes.len() {
+            let n = self.nodes.index_get(ni)
+            let u_pos = order_pos.get(n.id) ?? { -1 }
+            let mut di: i64 = 0
+            while di < n.deps.len() {
+                let dep = n.deps.index_get(di)
+                if !seen.contains(dep) {
+                    return Err("runtime_components: component `" + n.id + "` depends on missing `" + dep + "`")
+                }
+                let v_pos = order_pos.get(dep) ?? { -1 }
+                if u_pos > v_pos {
+                    return Err("runtime_components: link_order violates dependency `" + n.id + "` -> `" + dep + "`")
+                }
+                di += 1
+            }
+            ni += 1
+        }
+        let sys_seen = DomainSet[String].create()
+        defer sys_seen.drop()
+        let mut si: i64 = 0
+        while si < self.system_libs.len() {
+            let sl = self.system_libs.index_get(si)
+            if sl == "-framework" {
+                if si + 1 >= self.system_libs.len() {
+                    return Err("runtime_components: dangling `-framework` in system_libs")
+                }
+                let fw_key = "framework:" + self.system_libs.index_get(si + 1)
+                if !sys_seen.insert(fw_key) {
+                    return Err("runtime_components: duplicate framework `" + self.system_libs.index_get(si + 1) + "`")
+                }
+                si += 2
+                continue
+            }
+            if !sys_seen.insert(sl) {
+                return Err("runtime_components: duplicate system_lib `" + sl + "`")
+            }
+            si += 1
+        }
+        let dll_seen = DomainSet[String].create()
+        defer dll_seen.drop()
+        let mut dli: i64 = 0
+        while dli < self.dll_manifest.len() {
+            let dl = self.dll_manifest.index_get(dli).name
+            if !dll_seen.insert(dl) {
+                return Err("runtime_components: duplicate dll_manifest entry `" + dl + "`")
+            }
+            dli += 1
+        }
+        return Ok(void)
+    }
+
+    pub fn to_json(self) -> String {
+        let out = build_buf_new()
+        build_buf_push_str(out, "{\"schema_version\":")
+        build_buf_push_str(out, build_i64_text(RUNTIME_MANIFEST_SCHEMA_VERSION))
+        build_buf_push_str(out, ",\"target\":{\"triple\":")
+        build_buf_push_str(out, build_quote(self.target.triple))
+        build_buf_push_str(out, ",\"os\":")
+        build_buf_push_str(out, build_quote(self.target.os))
+        build_buf_push_str(out, ",\"arch\":")
+        build_buf_push_str(out, build_quote(self.target.arch))
+        build_buf_push_str(out, ",\"abi\":")
+        build_buf_push_str(out, build_quote(self.target.abi))
+        build_buf_push_str(out, ",\"api_level\":")
+        build_buf_push_str(out, build_i64_text(self.target.api_level))
+        build_buf_push_str(out, ",\"is_static_musl\":")
+        build_buf_push_str(out, if self.target.is_static_musl { "true" } else { "false" })
+        build_buf_push_str(out, ",\"is_android\":")
+        build_buf_push_str(out, if self.target.is_android { "true" } else { "false" })
+        build_buf_push_str(out, ",\"is_wasm\":")
+        build_buf_push_str(out, if self.target.is_wasm { "true" } else { "false" })
+        build_buf_push_str(out, "},\"allocator\":")
+        build_buf_push_str(out, build_quote(self.allocator))
+        build_buf_push_str(out, ",\"crt_mode\":")
+        build_buf_push_str(out, build_quote(self.crt_mode))
+        build_buf_push_str(out, ",\"shared_lib\":")
+        build_buf_push_str(out, if self.shared_lib { "true" } else { "false" })
+        build_buf_push_str(out, ",\"compact_rt\":")
+        build_buf_push_str(out, if self.compact_rt { "true" } else { "false" })
+        build_buf_push_str(out, ",\"components\":[")
+        let mut i: i64 = 0
+        while i < self.nodes.len() {
+            if i > 0 { build_buf_push_str(out, ",") }
+            let n = self.nodes.index_get(i)
+            build_buf_push_str(out, "{\"id\":")
+            build_buf_push_str(out, build_quote(n.id))
+            build_buf_push_str(out, ",\"kind\":")
+            build_buf_push_str(out, build_quote(component_kind_name(n.kind)))
+            build_buf_push_str(out, ",\"artifact_name\":")
+            build_buf_push_str(out, build_quote(n.artifact_name))
+            build_buf_push_str(out, ",\"artifact_path\":")
+            build_buf_push_str(out, build_quote(n.artifact_path))
+            build_buf_push_str(out, ",\"required\":")
+            build_buf_push_str(out, if n.required { "true" } else { "false" })
+            build_buf_push_str(out, ",\"force_extract_symbol\":")
+            build_buf_push_str(out, build_quote(n.force_extract_symbol))
+            build_buf_push_str(out, ",\"hidden_in_shared\":")
+            build_buf_push_str(out, if n.hidden_in_shared { "true" } else { "false" })
+            build_buf_push_str(out, ",\"rescan_group\":")
+            build_buf_push_str(out, if n.rescan_group { "true" } else { "false" })
+            build_buf_push_str(out, ",\"deps\":")
+            rc_write_json_str_array(out, n.deps)
+            build_buf_push_str(out, ",\"system_libs\":")
+            rc_write_json_str_array(out, n.system_libs)
+            build_buf_push_str(out, ",\"dll_deps\":")
+            rc_write_json_str_array(out, n.dll_deps)
+            build_buf_push_str(out, "}")
+            i += 1
+        }
+        build_buf_push_str(out, "],\"link_order\":")
+        rc_write_json_str_array(out, self.link_order)
+        build_buf_push_str(out, ",\"linker_args\":")
+        rc_write_json_str_array(out, self.linker_args)
+        build_buf_push_str(out, ",\"system_libs\":")
+        rc_write_json_str_array(out, self.system_libs)
+        build_buf_push_str(out, ",\"dll_manifest\":[")
+        let mut di: i64 = 0
+        while di < self.dll_manifest.len() {
+            if di > 0 { build_buf_push_str(out, ",") }
+            let d = self.dll_manifest.index_get(di)
+            build_buf_push_str(out, "{\"name\":")
+            build_buf_push_str(out, build_quote(d.name))
+            build_buf_push_str(out, ",\"kind\":")
+            build_buf_push_str(out, build_quote(d.kind))
+            build_buf_push_str(out, ",\"source_component\":")
+            build_buf_push_str(out, build_quote(d.source_component))
+            build_buf_push_str(out, ",\"required\":")
+            build_buf_push_str(out, if d.required { "true" } else { "false" })
+            build_buf_push_str(out, "}")
+            di += 1
+        }
+        build_buf_push_str(out, "]}")
+        return build_buf_as_str(out)
+    }
+}
+
+fn rc_write_json_str_array(out: i64, items: DomainVec[String]) {
+    build_buf_push_str(out, "[")
+    let mut i: i64 = 0
+    while i < items.len() {
+        if i > 0 { build_buf_push_str(out, ",") }
+        build_buf_push_str(out, build_quote(items.index_get(i)))
+        i += 1
+    }
+    build_buf_push_str(out, "]")
+}
+
+fn rc_join_path(dir: String, name: String) -> String {
+    if dir == "" { return name }
+    if ends_with(dir, "/") || ends_with(dir, "\\") { return dir + name }
+    return dir + "/" + name
+}
+
+fn rc_push_unique(dst: DomainVec[String], value: String) {
+    if value == "" { return }
+    let mut i: i64 = 0
+    while i < dst.len() {
+        if dst.index_get(i) == value { return }
+        i += 1
+    }
+    dst.push(value)
+}
+
+fn rc_push_system_lib(dst: DomainVec[String], items: DomainVec[String], start_idx: i64) -> i64 {
+    let entry = items.index_get(start_idx)
+    if entry == "-framework" && start_idx + 1 < items.len() {
+        let fw_name = items.index_get(start_idx + 1)
+        let mut i: i64 = 1
+        while i < dst.len() {
+            if dst.index_get(i - 1) == "-framework" && dst.index_get(i) == fw_name {
+                return start_idx + 2
+            }
+            i += 1
+        }
+        dst.push("-framework")
+        dst.push(fw_name)
+        return start_idx + 2
+    }
+    rc_push_unique(dst, entry)
+    return start_idx + 1
+}
+
+fn rc_push_dll_unique(dst: DomainVec[DllManifestEntry], name: String, kind: String,
+                      source_component: String, required: bool) {
+    if name == "" { return }
+    let mut i: i64 = 0
+    while i < dst.len() {
+        if dst.index_get(i).name == name { return }
+        i += 1
+    }
+    dst.push(DllManifestEntry {
+        name: name,
+        kind: kind,
+        source_component: source_component,
+        required: required,
+    })
+}
+
+fn rc_parse_android_api(triple: String) -> Result[i64, String] {
+    let marker = "-linux-android"
+    let mb = marker.as_bytes()
+    let tb = triple.as_bytes()
+    let mut pos: i64 = 0
+    while pos + mb.len() <= tb.len() {
+        let mut matched = true
+        let mut j: i64 = 0
+        while j < mb.len() {
+            if tb[pos + j] != mb[j] { matched = false; break }
+            j += 1
+        }
+        if matched { break }
+        pos += 1
+    }
+    let start = pos + mb.len()
+    if start >= tb.len() { return Ok(ANDROID_DEFAULT_API_LEVEL) }
+    let mut api: i64 = 0
+    let mut i = start
+    while i < tb.len() {
+        let b = builtin.to[i64](tb[i])
+        if b < 48 || b > 57 {
+            return Err("runtime_components: invalid Android API level in `" + triple + "`")
+        }
+        api = api * 10 + (b - 48)
+        i += 1
+    }
+    if api < ANDROID_MIN_API_LEVEL {
+        return Err("runtime_components: Android API level must be >= " + build_i64_text(ANDROID_MIN_API_LEVEL))
+    }
+    return Ok(api)
+}
+
+pub fn parse_runtime_target(triple: String, libc_mode: String) -> Result[RuntimeTargetSpec, String] {
+    if triple == "" {
+        return Err("runtime_components: target triple cannot be empty")
+    }
+    if libc_mode != "" && libc_mode != "musl" && libc_mode != "gnu" && libc_mode != "system" {
+        return Err("runtime_components: invalid libc_mode `" + libc_mode + "`")
+    }
+    if contains(triple, "-linux-android") {
+        let api = rc_parse_android_api(triple)?
+        if starts_with(triple, "aarch64-") || starts_with(triple, "arm64-") {
+            return Ok(RuntimeTargetSpec {
+                kind: RuntimeTargetKind.AndroidArm64,
+                triple: triple, os: "android", arch: "aarch64", abi: "bionic", api_level: api,
+                is_macos: false, is_linux: false, is_static_musl: false,
+                is_windows: false, is_android: true, is_wasm: false, is_wasip2: false,
+            })
+        }
+        if starts_with(triple, "x86_64-") {
+            return Ok(RuntimeTargetSpec {
+                kind: RuntimeTargetKind.AndroidX86_64,
+                triple: triple, os: "android", arch: "x86_64", abi: "bionic", api_level: api,
+                is_macos: false, is_linux: false, is_static_musl: false,
+                is_windows: false, is_android: true, is_wasm: false, is_wasip2: false,
+            })
+        }
+        return Err("runtime_components: unsupported Android architecture in `" + triple + "`")
+    }
+    if contains(triple, "-apple-darwin") {
+        if starts_with(triple, "aarch64-") || starts_with(triple, "arm64-") {
+            return Ok(RuntimeTargetSpec {
+                kind: RuntimeTargetKind.MacOsArm64,
+                triple: triple, os: "macos", arch: "aarch64", abi: "darwin", api_level: 0,
+                is_macos: true, is_linux: false, is_static_musl: false,
+                is_windows: false, is_android: false, is_wasm: false, is_wasip2: false,
+            })
+        }
+        return Err("runtime_components: unsupported macOS architecture in `" + triple + "`")
+    }
+    if contains(triple, "-windows-msvc") || contains(triple, "-windows-") {
+        if starts_with(triple, "x86_64-") || starts_with(triple, "amd64-") {
+            return Ok(RuntimeTargetSpec {
+                kind: RuntimeTargetKind.WindowsX86_64Msvc,
+                triple: triple, os: "windows", arch: "x86_64", abi: "msvc", api_level: 0,
+                is_macos: false, is_linux: false, is_static_musl: false,
+                is_windows: true, is_android: false, is_wasm: false, is_wasip2: false,
+            })
+        }
+        return Err("runtime_components: unsupported Windows architecture in `" + triple + "`")
+    }
+    if starts_with(triple, "wasm32-") {
+        let is_wasi = contains(triple, "wasip2")
+        return Ok(RuntimeTargetSpec {
+            kind: if is_wasi { RuntimeTargetKind.Wasm32WasiP2 } else { RuntimeTargetKind.Wasm32 },
+            triple: triple, os: if is_wasi { "wasi" } else { "wasm" }, arch: "wasm32",
+            abi: if is_wasi { "wasip2" } else { "unknown" }, api_level: 0,
+            is_macos: false, is_linux: false, is_static_musl: false,
+            is_windows: false, is_android: false, is_wasm: true, is_wasip2: is_wasi,
+        })
+    }
+    if starts_with(triple, "wasm64-") {
+        return Ok(RuntimeTargetSpec {
+            kind: RuntimeTargetKind.Wasm64,
+            triple: triple, os: "wasm", arch: "wasm64", abi: "unknown", api_level: 0,
+            is_macos: false, is_linux: false, is_static_musl: false,
+            is_windows: false, is_android: false, is_wasm: true, is_wasip2: false,
+        })
+    }
+    if contains(triple, "-linux-") {
+        let is_arm64 = starts_with(triple, "aarch64-") || starts_with(triple, "arm64-")
+        let is_x64 = starts_with(triple, "x86_64-")
+        if !is_arm64 && !is_x64 {
+            return Err("runtime_components: unsupported Linux architecture in `" + triple + "`")
+        }
+        let musl = if libc_mode == "musl" {
+            true
+        } else if libc_mode == "gnu" || libc_mode == "system" {
+            false
+        } else {
+            contains(triple, "musl")
+        }
+        let kind = if is_arm64 {
+            if musl { RuntimeTargetKind.LinuxArm64Musl } else { RuntimeTargetKind.LinuxArm64Gnu }
+        } else {
+            if musl { RuntimeTargetKind.LinuxX86_64Musl } else { RuntimeTargetKind.LinuxX86_64Gnu }
+        }
+        return Ok(RuntimeTargetSpec {
+            kind: kind,
+            triple: triple, os: "linux",
+            arch: if is_arm64 { "aarch64" } else { "x86_64" },
+            abi: if musl { "musl" } else { "gnu" }, api_level: 0,
+            is_macos: false, is_linux: true, is_static_musl: musl,
+            is_windows: false, is_android: false, is_wasm: false, is_wasip2: false,
+        })
+    }
+    return Err("runtime_components: unsupported target triple `" + triple + "`")
+}
+
+fn rc_new_node(id: String, kind: ComponentKind, artifact_name: String, lib_dir: String,
+               required: bool, force_sym: String, hidden_in_shared: bool,
+               rescan_group: bool) -> RuntimeComponentNode {
+    return RuntimeComponentNode {
+        id: id,
+        kind: kind,
+        artifact_name: artifact_name,
+        artifact_path: rc_join_path(lib_dir, artifact_name),
+        required: required,
+        force_extract_symbol: force_sym,
+        hidden_in_shared: hidden_in_shared,
+        rescan_group: rescan_group,
+        deps: DomainVec[String].with_capacity(4),
+        system_libs: DomainVec[String].with_capacity(4),
+        dll_deps: DomainVec[String].with_capacity(4),
+    }
+}
+
+fn rc_destroy_nodes(nodes: DomainVec[RuntimeComponentNode]) {
+    let mut i: i64 = 0
+    while i < nodes.len() {
+        nodes.index_get(i).destroy()
+        i += 1
+    }
+    nodes.drop()
+}
+
+// Deterministic topological sort (Kahn's algorithm) with lexicographical tie-break
+// across `in_degree == 0` nodes so identical requests always produce identical order.
+pub fn compute_topological_link_order(nodes: DomainVec[RuntimeComponentNode]) -> Result[DomainVec[String], String] {
+    let n = nodes.len()
+    let id_to_idx = DomainMap[String, i64].with_capacity(n + 1)
+    defer id_to_idx.drop()
+    let mut i: i64 = 0
+    while i < n {
+        let id = nodes.index_get(i).id
+        if id_to_idx.contains(id) {
+            return Err("runtime_components: duplicate component id `" + id + "`")
+        }
+        let _ = id_to_idx.insert(id, i)
+        i += 1
+    }
+    let mut in_deg = DomainVec[i64].with_capacity(n)
+    defer in_deg.drop()
+    let mut emitted = DomainVec[bool].with_capacity(n)
+    defer emitted.drop()
+    i = 0
+    while i < n {
+        in_deg.push(0)
+        emitted.push(false)
+        i += 1
+    }
+    i = 0
+    while i < n {
+        let node = nodes.index_get(i)
+        let mut d: i64 = 0
+        while d < node.deps.len() {
+            let dep_id = node.deps.index_get(d)
+            let Some(dep_idx) = id_to_idx.get(dep_id) else {
+                return Err("runtime_components: unknown dependency `" + dep_id + "` of `" + node.id + "`")
+            }
+            in_deg.index_set(dep_idx, in_deg.index_get(dep_idx) + 1)
+            d += 1
+        }
+        i += 1
+    }
+    let mut order = DomainVec[String].with_capacity(n)
+    let mut remaining = n
+    while remaining > 0 {
+        // Pick the ready node with smallest `id` (deterministic across insertion order).
+        let mut pick: i64 = -1
+        let mut j: i64 = 0
+        while j < n {
+            if !emitted.index_get(j) && in_deg.index_get(j) == 0 {
+                if pick < 0 || rc_str_less(nodes.index_get(j).id, nodes.index_get(pick).id) {
+                    pick = j
+                }
+            }
+            j += 1
+        }
+        if pick < 0 {
+            order.drop()
+            return Err("runtime_components: cycle detected in runtime component graph")
+        }
+        emitted.index_set(pick, true)
+        let picked = nodes.index_get(pick)
+        order.push(picked.id)
+        let mut d: i64 = 0
+        while d < picked.deps.len() {
+            let dep_idx = id_to_idx.get(picked.deps.index_get(d)) ?? { -1 }
+            if dep_idx >= 0 {
+                in_deg.index_set(dep_idx, in_deg.index_get(dep_idx) - 1)
+            }
+            d += 1
+        }
+        remaining -= 1
+    }
+    return Ok(order)
+}
+
+fn rc_str_less(a: String, b: String) -> bool {
+    let ab = a.as_bytes()
+    let bb = b.as_bytes()
+    let limit = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    let mut i: i64 = 0
+    while i < limit {
+        if ab[i] != bb[i] { return builtin.to[i64](ab[i]) < builtin.to[i64](bb[i]) }
+        i += 1
+    }
+    return ab.len() < bb.len()
+}
+
+fn rc_validate_request(target: RuntimeTargetSpec, req: RuntimeLinkRequest) -> Result[void, String] {
+    if req.allocator_mode != "" && req.allocator_mode != "auto" &&
+       req.allocator_mode != "system" && req.allocator_mode != "mimalloc" {
+        return Err("runtime_components: invalid allocator_mode `" + req.allocator_mode + "`")
+    }
+    if req.crt_mode != "" && req.crt_mode != "static" && req.crt_mode != "system-ucrt" {
+        return Err("runtime_components: invalid crt_mode `" + req.crt_mode + "`")
+    }
+    if req.archive_layout != "" && req.archive_layout != "build" && req.archive_layout != "installed" {
+        return Err("runtime_components: invalid archive_layout `" + req.archive_layout + "`")
+    }
+    if req.crt_mode == "system-ucrt" && !target.is_windows {
+        return Err("runtime_components: crt_mode=system-ucrt is only supported on Windows targets")
+    }
+    if req.allocator_mode == "mimalloc" {
+        if target.is_android {
+            return Err("runtime_components: allocator=mimalloc is not supported on Android targets")
+        }
+        if target.is_wasm {
+            return Err("runtime_components: allocator=mimalloc is not supported on WASM targets")
+        }
+        if req.sanitizer != 0 {
+            return Err("runtime_components: allocator=mimalloc cannot be combined with sanitizer")
+        }
+    }
+    if req.compact_rt && (req.shared_lib || req.sanitizer != 0) {
+        return Err("runtime_components: compact_rt cannot be combined with shared_lib or sanitizer")
+    }
+    if target.is_linux && target.is_static_musl && req.sanitizer != 0 && !req.shared_lib {
+        return Err("runtime_components: sanitizer cannot be combined with Linux static-musl linking")
+    }
+    return Ok(void)
+}
+
+fn rc_resolve_allocator(target: RuntimeTargetSpec, req: RuntimeLinkRequest,
+                        effective_static_musl: bool) -> String {
+    if req.allocator_mode == "mimalloc" { return "mimalloc" }
+    if req.allocator_mode == "system" { return "system" }
+    if target.is_linux && effective_static_musl && !req.size_opt &&
+       !req.compact_rt && req.sanitizer == 0 {
+        return "mimalloc"
+    }
+    return "system"
+}
+
+fn rc_resolve_crt_mode(target: RuntimeTargetSpec, req: RuntimeLinkRequest,
+                       effective_static_musl: bool) -> String {
+    if target.is_macos { return "libSystem" }
+    if target.is_android { return "bionic" }
+    if target.is_wasm {
+        return if target.is_wasip2 { "wasip2" } else { "freestanding" }
+    }
+    if target.is_windows {
+        return if req.crt_mode == "system-ucrt" { "system-ucrt" } else { "static" }
+    }
+    if effective_static_musl { return "musl" }
+    if target.abi == "musl" { return "dynamic" }
+    return "glibc"
+}
+
+fn rc_archive_name(target: RuntimeTargetSpec, req: RuntimeLinkRequest,
+                   unix_name: String, win_build_name: String) -> String {
+    if target.is_windows && req.archive_layout != "installed" {
+        return win_build_name
+    }
+    return unix_name
+}
+
+fn rc_append_linux_system_libs(rt_node: RuntimeComponentNode, target: RuntimeTargetSpec,
+                               effective_static_musl: bool, req: RuntimeLinkRequest) {
+    if effective_static_musl {
+        rt_node.system_libs.push("libunwind.a")
+        rt_node.system_libs.push("-lc")
+        rt_node.system_libs.push("libcompiler_rt.a")
+    } else {
+        rt_node.system_libs.push("-lgcc")
+        if req.shared_lib || req.sanitizer != 0 {
+            rt_node.system_libs.push("-lpthread")
+        }
+        if req.sanitizer != 0 {
+            rt_node.system_libs.push("-lrt")
+        }
+        rt_node.system_libs.push("-ldl")
+        rt_node.system_libs.push("-lm")
+        rt_node.system_libs.push("-lc")
+        if target.abi == "musl" {
+            let musl_soname = if target.arch == "aarch64" {
+                "libc.musl-aarch64.so.1"
+            } else {
+                "libc.musl-x86_64.so.1"
+            }
+            rt_node.dll_deps.push(musl_soname)
+        } else {
+            rt_node.dll_deps.push("libc.so.6")
+            rt_node.dll_deps.push("libm.so.6")
+            rt_node.dll_deps.push("libdl.so.2")
+            if req.shared_lib || req.sanitizer != 0 {
+                rt_node.dll_deps.push("libpthread.so.0")
+            }
+        }
+        rt_node.dll_deps.push("libgcc_s.so.1")
+    }
+}
+
+fn rc_append_windows_system_libs(rt_node: RuntimeComponentNode, crt_mode: String, include_tls: bool) {
+    let static_crt = crt_mode != "system-ucrt"
+    if static_crt {
+        rt_node.system_libs.push("libcmt.lib")
+        rt_node.system_libs.push("libvcruntime.lib")
+        rt_node.system_libs.push("libucrt.lib")
+    } else {
+        rt_node.system_libs.push("msvcrt.lib")
+        rt_node.system_libs.push("vcruntime.lib")
+        rt_node.system_libs.push("ucrt.lib")
+        rt_node.dll_deps.push("ucrtbase.dll")
+        rt_node.dll_deps.push("vcruntime140.dll")
+    }
+    rt_node.system_libs.push("legacy_stdio_definitions.lib")
+    rt_node.system_libs.push("kernel32.lib")
+    rt_node.system_libs.push("ws2_32.lib")
+    rt_node.system_libs.push("synchronization.lib")
+    rt_node.system_libs.push("bcrypt.lib")
+    rt_node.system_libs.push("crypt32.lib")
+    rt_node.system_libs.push("advapi32.lib")
+    rt_node.system_libs.push("user32.lib")
+    rt_node.dll_deps.push("kernel32.dll")
+    rt_node.dll_deps.push("ws2_32.dll")
+    rt_node.dll_deps.push("bcrypt.dll")
+    rt_node.dll_deps.push("crypt32.dll")
+    rt_node.dll_deps.push("advapi32.dll")
+    rt_node.dll_deps.push("user32.dll")
+    if include_tls {
+        rt_node.system_libs.push("secur32.lib")
+        rt_node.dll_deps.push("secur32.dll")
+    }
+}
+
+fn rc_build_wasm_nodes(nodes: DomainVec[RuntimeComponentNode], target: RuntimeTargetSpec,
+                       req: RuntimeLinkRequest) {
+    let suffix = if target.arch == "wasm32" { "_wasm32.a" } else { "_wasm64.a" }
+    let core_name = if req.use_wasm_micro {
+        "libkova_rt_micro" + suffix
+    } else {
+        "libkova_rt_core" + suffix
+    }
+    let core_id = if req.use_wasm_micro { "rt" } else { "rt_core" }
+    let core_node = rc_new_node(core_id, ComponentKind.StaticArchive, core_name,
+                                req.lib_dir, true, "", false, false)
+    let math_node = rc_new_node("rt_math", ComponentKind.StaticArchive,
+                                "libkova_rt_math" + suffix, req.lib_dir, false, "", false, false)
+    // Match llvm_lower_link.kova: math follows micro/core.
+    core_node.deps.push("rt_math")
+    if req.use_wasm_micro {
+        let packs: [6]String = ["collections", "bytes", "err", "json", "debug", "task"]
+        let mut pi: i64 = 0
+        while pi < 6 {
+            let p = packs[pi]
+            let pack_node = rc_new_node("rt_" + p, ComponentKind.StaticArchive,
+                                        "libkova_rt_" + p + suffix, req.lib_dir, true, "", false, false)
+            pack_node.deps.push(core_id)
+            nodes.push(pack_node)
+            pi += 1
+        }
+    }
+    if target.is_wasip2 {
+        let wasi_node = rc_new_node("rt_wasip2", ComponentKind.StaticArchive,
+                                    "libkova_rt_wasip2.a", req.lib_dir, true, "", false, false)
+        wasi_node.deps.push(core_id)
+        nodes.push(wasi_node)
+    }
+    nodes.push(core_node)
+    nodes.push(math_node)
+}
+
+fn rc_build_android_nodes(nodes: DomainVec[RuntimeComponentNode], target: RuntimeTargetSpec,
+                          req: RuntimeLinkRequest) {
+    let abi_dir = if target.arch == "aarch64" { "arm64-v8a" } else { "x86_64" }
+    let rel_dir = if req.lib_dir == "" {
+        "lib/android/" + abi_dir
+    } else {
+        rc_join_path(req.lib_dir, "android/" + abi_dir)
+    }
+    let rt_node = rc_new_node("rt", ComponentKind.StaticArchive, "libkova_rt_pic.a",
+                              rel_dir, true, "", true, false)
+    rt_node.system_libs.push("-llog")
+    rt_node.system_libs.push("-ldl")
+    rt_node.system_libs.push("-lm")
+    rt_node.system_libs.push("-lc")
+    rt_node.dll_deps.push("libc.so")
+    rt_node.dll_deps.push("libm.so")
+    rt_node.dll_deps.push("libdl.so")
+    rt_node.dll_deps.push("liblog.so")
+    nodes.push(rt_node)
+}
+
+fn rc_dll_kind(target: RuntimeTargetSpec) -> String {
+    if target.is_macos { return "dylib" }
+    if target.is_windows { return "dll" }
+    return "so"
+}
+
+fn rc_append_obs_roots(linker_args: DomainVec[String], target: RuntimeTargetSpec) {
+    let syms: [9]String = [
+        "kova_obs_ring_init", "kova_obs_ring_shutdown", "kova_obs_ring_acquire_worker",
+        "kova_obs_emit_slot", "kova_obs_ring_freeze", "kova_obs_ring_decode_file",
+        "kova_obs_slot_expand_v1", "kova_obs_ring_worker_path", "kova_obs_ring_mapped_bytes",
+    ]
+    let mut i: i64 = 0
+    while i < 9 {
+        let sym = syms[i]
+        if target.is_windows {
+            linker_args.push("/include:" + sym)
+        } else {
+            linker_args.push("-u")
+            linker_args.push(if target.is_macos { "_" + sym } else { sym })
+        }
+        i += 1
+    }
+}
+
+pub fn resolve_runtime_component_graph(req: RuntimeLinkRequest) -> Result[RuntimeComponentGraph, String] {
+    let parsed_target = parse_runtime_target(req.triple, req.libc_mode)?
+    rc_validate_request(parsed_target, req)?
+    // Effective static-musl linkage applies only to non-shared, non-sanitizer Linux executables.
+    let effective_static_musl = parsed_target.is_linux && parsed_target.is_static_musl &&
+                                !req.shared_lib && req.sanitizer == 0
+    let target = RuntimeTargetSpec {
+        kind: parsed_target.kind,
+        triple: parsed_target.triple,
+        os: parsed_target.os,
+        arch: parsed_target.arch,
+        abi: parsed_target.abi,
+        api_level: parsed_target.api_level,
+        is_macos: parsed_target.is_macos,
+        is_linux: parsed_target.is_linux,
+        is_static_musl: effective_static_musl,
+        is_windows: parsed_target.is_windows,
+        is_android: parsed_target.is_android,
+        is_wasm: parsed_target.is_wasm,
+        is_wasip2: parsed_target.is_wasip2,
+    }
+    let allocator = rc_resolve_allocator(target, req, effective_static_musl)
+    let crt_mode = rc_resolve_crt_mode(target, req, effective_static_musl)
+
+    let mut nodes = DomainVec[RuntimeComponentNode].with_capacity(12)
+    let mut graph_ok = false
+    defer {
+        if !graph_ok { rc_destroy_nodes(nodes) }
+    }
+
+    let mut use_debug_dylib = false
+    let mut need_core = false
+
+    if target.is_wasm {
+        rc_build_wasm_nodes(nodes, target, req)
+    } else if target.is_android {
+        rc_build_android_nodes(nodes, target, req)
+    } else {
+        use_debug_dylib = target.is_macos && req.debug_dylib && !req.shared_lib &&
+                          !req.compact_rt && allocator != "mimalloc" && req.sanitizer == 0
+        let merged_windows_sdk = target.is_windows && req.archive_layout == "installed"
+        need_core = req.include_rt_core && !use_debug_dylib && !merged_windows_sdk
+        let rt_name = if use_debug_dylib {
+            "libkova_rt.dylib"
+        } else {
+            rc_archive_name(target, req, "libkova_rt.a", "kova_rt.lib")
+        }
+        let rt_kind = if use_debug_dylib {
+            ComponentKind.SharedLibrary
+        } else {
+            ComponentKind.StaticArchive
+        }
+        let rt_rescan = target.is_linux && need_core
+        let rt_node = rc_new_node("rt", rt_kind, rt_name, req.lib_dir, true, "",
+                                  req.shared_lib && !use_debug_dylib, rt_rescan)
+        if use_debug_dylib {
+            rt_node.dll_deps.push("libkova_rt.dylib")
+        }
+        if target.is_macos {
+            rt_node.system_libs.push("-lSystem")
+        } else if target.is_windows {
+            rc_append_windows_system_libs(rt_node, crt_mode, req.include_tls)
+        } else if target.is_linux {
+            rc_append_linux_system_libs(rt_node, target, effective_static_musl, req)
+        }
+
+        if need_core {
+            rt_node.deps.push("rt_core")
+            let core_node = rc_new_node(
+                "rt_core",
+                ComponentKind.StaticArchive,
+                rc_archive_name(target, req, "libkova_rt_core.a", "kova_rt_core.lib"),
+                req.lib_dir,
+                true,
+                "",
+                req.shared_lib,
+                false,
+            )
+            nodes.push(core_node)
+        }
+
+        if req.compact_rt {
+            let compact_node = rc_new_node(
+                "rt_compact",
+                ComponentKind.StaticArchive,
+                rc_archive_name(target, req, "libkova_rt_compact.a", "kova_rt_compact.lib"),
+                req.lib_dir,
+                true,
+                "",
+                false,
+                false,
+            )
+            compact_node.deps.push("rt")
+            nodes.push(compact_node)
+        }
+
+        if allocator == "mimalloc" {
+            let mimalloc_node = rc_new_node(
+                "mimalloc",
+                ComponentKind.StaticArchive,
+                rc_archive_name(target, req, "libkova_rt_alloc_mimalloc.a", "kova_rt_alloc_mimalloc.lib"),
+                req.lib_dir,
+                true,
+                "keel_mem_sys_pal_alloc",
+                req.shared_lib,
+                false,
+            )
+            mimalloc_node.deps.push("rt")
+            nodes.push(mimalloc_node)
+        }
+
+        if req.include_crypto {
+            let crypto_node = rc_new_node(
+                "rt_crypto",
+                ComponentKind.StaticArchive,
+                rc_archive_name(target, req, "libkova_crypto_rt.a", "kova_crypto_rt.lib"),
+                req.lib_dir,
+                true,
+                "",
+                req.shared_lib,
+                false,
+            )
+            if use_debug_dylib && req.include_obs {
+                let obs_full = rc_new_node(
+                    "rt_obs_full",
+                    ComponentKind.StaticArchive,
+                    "libkova_rt.a",
+                    req.lib_dir,
+                    true,
+                    "",
+                    false,
+                    false,
+                )
+                crypto_node.deps.push("rt_obs_full")
+                nodes.push(obs_full)
+            }
+            rt_node.deps.push("rt_crypto")
+            nodes.push(crypto_node)
+        } else if use_debug_dylib && req.include_obs {
+            let obs_full = rc_new_node(
+                "rt_obs_full",
+                ComponentKind.StaticArchive,
+                "libkova_rt.a",
+                req.lib_dir,
+                true,
+                "",
+                false,
+                false,
+            )
+            rt_node.deps.push("rt_obs_full")
+            nodes.push(obs_full)
+        }
+
+        if req.include_tls {
+            if effective_static_musl {
+                let tls_node = rc_new_node(
+                    "rt_tls",
+                    ComponentKind.StaticArchive,
+                    "libkova_rt_tls_static.a",
+                    req.lib_dir,
+                    true,
+                    "",
+                    false,
+                    false,
+                )
+                let ssl_node = rc_new_node(
+                    "rt_ssl",
+                    ComponentKind.StaticArchive,
+                    "libssl.a",
+                    req.lib_dir,
+                    true,
+                    "",
+                    false,
+                    false,
+                )
+                let libcrypto_node = rc_new_node(
+                    "rt_libcrypto",
+                    ComponentKind.StaticArchive,
+                    "libcrypto.a",
+                    req.lib_dir,
+                    true,
+                    "",
+                    false,
+                    false,
+                )
+                tls_node.deps.push("rt_ssl")
+                tls_node.deps.push("rt_libcrypto")
+                tls_node.deps.push("rt")
+                ssl_node.deps.push("rt_libcrypto")
+                libcrypto_node.deps.push("rt")
+                nodes.push(tls_node)
+                nodes.push(ssl_node)
+                nodes.push(libcrypto_node)
+            } else if target.is_windows {
+                let tls_node = rc_new_node(
+                    "rt_tls",
+                    ComponentKind.SystemLibrary,
+                    "secur32.lib",
+                    "",
+                    true,
+                    "",
+                    false,
+                    false,
+                )
+                tls_node.deps.push("rt")
+                tls_node.system_libs.push("secur32.lib")
+                tls_node.dll_deps.push("secur32.dll")
+                nodes.push(tls_node)
+            } else if target.is_macos {
+                let tls_node = rc_new_node(
+                    "rt_tls",
+                    ComponentKind.SystemLibrary,
+                    "Security.framework",
+                    "",
+                    false,
+                    "",
+                    false,
+                    false,
+                )
+                tls_node.deps.push("rt")
+                tls_node.system_libs.push("-framework")
+                tls_node.system_libs.push("Security")
+                nodes.push(tls_node)
+            } else if target.is_linux {
+                let tls_node = rc_new_node(
+                    "rt_tls",
+                    ComponentKind.RuntimeDll,
+                    "libssl.so.3",
+                    "",
+                    false,
+                    "",
+                    false,
+                    false,
+                )
+                tls_node.deps.push("rt")
+                if req.include_crypto {
+                    tls_node.deps.push("rt_crypto")
+                }
+                tls_node.dll_deps.push("libssl.so.3")
+                tls_node.dll_deps.push("libcrypto.so.3")
+                nodes.push(tls_node)
+            }
+        }
+
+        nodes.push(rt_node)
+    }
+
+    let link_order = compute_topological_link_order(nodes)?
+    let mut system_libs = DomainVec[String].with_capacity(12)
+    let mut dll_manifest = DomainVec[DllManifestEntry].with_capacity(12)
+    let mut linker_args = DomainVec[String].with_capacity(32)
+
+    if target.is_windows && crt_mode == "system-ucrt" {
+        linker_args.push("/NODEFAULTLIB:libcmt.lib")
+        linker_args.push("/NODEFAULTLIB:libvcruntime.lib")
+        linker_args.push("/NODEFAULTLIB:libucrt.lib")
+    }
+    if req.include_obs && !target.is_wasm {
+        rc_append_obs_roots(linker_args, target)
+    }
+
+    let dkind = rc_dll_kind(target)
+    let mut oi: i64 = 0
+    while oi < link_order.len() {
+        let cid = link_order.index_get(oi)
+        let mut ni: i64 = 0
+        while ni < nodes.len() {
+            let n = nodes.index_get(ni)
+            if n.id == cid {
+                if n.kind == ComponentKind.StaticArchive ||
+                   n.kind == ComponentKind.SharedLibrary ||
+                   n.kind == ComponentKind.ImportLibrary {
+                    if n.force_extract_symbol != "" {
+                        if target.is_windows {
+                            linker_args.push("/include:" + n.force_extract_symbol)
+                        } else {
+                            linker_args.push("-u")
+                            linker_args.push(if target.is_macos {
+                                "_" + n.force_extract_symbol
+                            } else {
+                                n.force_extract_symbol
+                            })
+                        }
+                    }
+                    if n.hidden_in_shared && req.shared_lib {
+                        if target.is_macos {
+                            linker_args.push("-load_hidden")
+                        } else if target.is_linux || target.is_android {
+                            linker_args.push("--exclude-libs=" + n.artifact_name)
+                        }
+                    }
+                    linker_args.push(n.artifact_path)
+                    // Linux split-archive rescan: repeat mimalloc (if active) + rt
+                    // immediately after rt_core and BEFORE rt_crypto.
+                    if target.is_linux && need_core && !use_debug_dylib && n.id == "rt_core" {
+                        let mut ri: i64 = 0
+                        while ri < nodes.len() {
+                            let rn = nodes.index_get(ri)
+                            if rn.id == "mimalloc" {
+                                linker_args.push(rn.artifact_path)
+                            }
+                            ri += 1
+                        }
+                        ri = 0
+                        while ri < nodes.len() {
+                            let rn = nodes.index_get(ri)
+                            if rn.id == "rt" && rn.rescan_group {
+                                linker_args.push(rn.artifact_path)
+                            }
+                            ri += 1
+                        }
+                    }
+                }
+                let mut si: i64 = 0
+                while si < n.system_libs.len() {
+                    si = rc_push_system_lib(system_libs, n.system_libs, si)
+                }
+                let mut di: i64 = 0
+                while di < n.dll_deps.len() {
+                    rc_push_dll_unique(dll_manifest, n.dll_deps.index_get(di), dkind, n.id, n.required)
+                    di += 1
+                }
+                break
+            }
+            ni += 1
+        }
+        oi += 1
+    }
+
+    let mut sl_i: i64 = 0
+    while sl_i < system_libs.len() {
+        linker_args.push(system_libs.index_get(sl_i))
+        sl_i += 1
+    }
+
+    let graph = RuntimeComponentGraph {
+        target: target,
+        allocator: allocator,
+        crt_mode: crt_mode,
+        shared_lib: req.shared_lib,
+        compact_rt: req.compact_rt,
+        nodes: nodes,
+        link_order: link_order,
+        linker_args: linker_args,
+        system_libs: system_libs,
+        dll_manifest: dll_manifest,
+    }
+    graph.verify_invariants() catch err {
+        graph.destroy()
+        graph_ok = true
+        return Err(err)
+    }
+    graph_ok = true
+    return Ok(graph)
+}
