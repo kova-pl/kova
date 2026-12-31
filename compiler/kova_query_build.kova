@@ -2522,15 +2522,30 @@ struct QbuildOutputLock {
 }
 
 fn qbuild_output_lock_root() -> String {
-    let mut tmp = unsafe { keel_env_get("TMPDIR") }
-    if str_eq(tmp, "") { tmp = unsafe { keel_env_get("TEMP") } }
-    if str_eq(tmp, "") { tmp = unsafe { keel_env_get("TMP") } }
-    if str_eq(tmp, "") { tmp = if host_os() == "windows" { "." } else { "/tmp" } }
-    return host_path_join(tmp, "kova-pub-locks")
+    if host_os() == "windows" {
+        let mut base = unsafe { keel_env_get("ProgramData") }
+        if str_eq(base, "") { base = unsafe { keel_env_get("ALLUSERSPROFILE") } }
+        if !str_eq(base, "") {
+            let real_base = unsafe { keel_rt_host_realpath(base) }
+            let resolved = if str_eq(real_base, "") { base } else { real_base }
+            return host_path_join(resolved, "kova-pub-locks")
+        }
+        let sys_root = unsafe { keel_env_get("SystemRoot") }
+        if !str_eq(sys_root, "") {
+            let win_tmp = host_path_join(sys_root, "Temp")
+            let real_tmp = unsafe { keel_rt_host_realpath(win_tmp) }
+            let resolved = if str_eq(real_tmp, "") { win_tmp } else { real_tmp }
+            return host_path_join(resolved, "kova-pub-locks")
+        }
+        return "C:\\Windows\\Temp\\kova-pub-locks"
+    }
+    let real_tmp = unsafe { keel_rt_host_realpath("/tmp") }
+    let base = if str_eq(real_tmp, "") { "/tmp" } else { real_tmp }
+    return host_path_join(base, "kova-pub-locks")
 }
 
-// Single canonical lock path keyed solely by canonical output path inside the host temp dir,
-// independent of `KOVA_CACHE_DIR`, and without polluting the output directory. Fails closed.
+// Single host-wide canonical lock path keyed solely by canonical output path,
+// independent of `KOVA_CACHE_DIR`, `TMPDIR`/`TEMP`, and cwd. Fails closed.
 fn qbuild_output_lock_acquire(out_abs: String) -> Result[QbuildOutputLock, String] {
     if str_eq(out_abs, "") {
         return Err("failed to acquire output publication lock: empty canonical output path")
@@ -2998,6 +3013,19 @@ fn qbuild_try_noop_fastpath(cas_root: String, mf_key: String, output: String, cf
     }
     if pos != payload_end { return None }
     return Some((builtin.bitcast[i64](pkgs_u), builtin.bitcast[i64](hits_u)))
+}
+
+fn qbuild_try_noop_fastpath_locked(cas_root: String, mf_key: String, output: String, out_abs: String,
+                                   cfg: QbuildBackendConfig, link_kind: u32, libraries_str: String,
+                                   obs_mode: String, release_symbols: bool,
+                                   sess: CompileSessionConfig) -> Result[Option[(i64, i64)], String] {
+    let pub_lock = qbuild_output_lock_acquire(out_abs)?
+    defer qbuild_output_lock_release(pub_lock)
+    if let Some((mf_pkgs, mf_hits)) = qbuild_try_noop_fastpath(cas_root, mf_key, output, cfg, link_kind, libraries_str, sess) {
+        if link_kind == 1 { kova_obs_cached_symbols(output, obs_mode, release_symbols) }
+        return Ok(Some((mf_pkgs, mf_hits)))
+    }
+    return Ok(None)
 }
 
 fn qbuild_write_noop_manifest(cas_root: String, mf_key: String, output: String, db: QueryDb,
@@ -5394,13 +5422,16 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         let mf_key_early = qbuild_noop_manifest_key(
             input, out_abs_early, compiler_exe, link_kind_early, cfg_early, libraries_str, libc_mode, dep_roots,
         )
-        if let Some((mf_pkgs, mf_hits)) = qbuild_try_noop_fastpath(cas_root, mf_key_early, output_early, cfg_early, link_kind_early, libraries_str, sess) {
+        let mf_res = qbuild_try_noop_fastpath_locked(
+            cas_root, mf_key_early, output_early, out_abs_early,
+            cfg_early, link_kind_early, libraries_str, obs_mode, release_symbols, sess,
+        ) catch lerr { return qbuild_err(lerr) }
+        if let Some((mf_pkgs, mf_hits)) = mf_res {
             kova_obs_cache_stat(mf_hits, 0)
             host_set_build_timing_metric(timings, 7, 0)
             host_set_build_timing_metric(timings, 8, 0)
             host_set_build_timing_metric(timings, 6, 0)
             host_set_build_timing_metric(timings, 9, 1)
-            if link_kind_early == 1 { kova_obs_cached_symbols(output_early, obs_mode, release_symbols) }
             if sess.zero_kir_trace {
                 let _ = stage1_stderr(
                     "[zero-kir] cmd=build pkgs=" + i64_text(mf_pkgs) +
