@@ -938,6 +938,8 @@ impl SignalRegistry {
     }
 
     /// Produce an immutable point-in-time snapshot without mutating any manager.
+    /// Allocates backing storage for the returned `Vec`. On hot or allocation-free
+    /// paths, prefer `snapshot_into` or `copy_entries_into`.
     pub fn snapshot(self, captured_ns: u64) -> RegistrySnapshot {
         let src = self.entries.as_slice()
         let mut copy = Vec[SignalEntry].with_capacity(src.len())
@@ -949,6 +951,34 @@ impl SignalRegistry {
             dropped_registrations: self.dropped_registrations,
             entries: move copy,
         }
+    }
+
+    /// Allocation-free snapshot into a caller-preallocated `Vec[SignalEntry]`.
+    /// Returns `Err(RegistryErr.CapacityFull)` without modifying `out` or
+    /// allocating if `out.capacity() < self.len()`.
+    pub fn snapshot_into(self, mut out: Vec[SignalEntry]) -> Result[i64, RegistryErr] {
+        let src = self.entries.as_slice()
+        if out.capacity() < src.len() {
+            return Err(RegistryErr.CapacityFull)
+        }
+        out.clear()
+        for i in 0..src.len() {
+            out.push(src[i])
+        }
+        return Ok(src.len())
+    }
+
+    /// Allocation-free snapshot into a caller-owned mutable slice buffer.
+    /// Returns `Err(RegistryErr.CapacityFull)` if `out.len() < self.len()`.
+    pub fn copy_entries_into(self, mut out: []mut SignalEntry) -> Result[i64, RegistryErr] {
+        let src = self.entries.as_slice()
+        if out.len() < src.len() {
+            return Err(RegistryErr.CapacityFull)
+        }
+        for i in 0..src.len() {
+            out[i] = src[i]
+        }
+        return Ok(src.len())
     }
 }
 
@@ -978,9 +1008,11 @@ fn clamp_nonneg_u64(v: i64) -> u64 {
 }
 
 /// Non-intrusive adapter over `SlPressureSnapshot`.
-/// Reports runnable + destroying depth as outstanding work, leaves cumulative
-/// `generated`/`retired` unknown unless supplied by a counter ledger, and never
-/// fabricates CPU time from scheduling counts.
+/// Derives current saturation exclusively from live pressure gauges (`active`
+/// vs `limit`, `ready_depth`, `destroying_depth`) — NEVER from cumulative
+/// `rejected_hard_cap`, which would latch saturation permanently after one
+/// historical rejection. Leaves cumulative `generated`/`retired` unknown unless
+/// supplied by a counter ledger, and never fabricates CPU time.
 @pure
 @no_alloc
 @no_suspend
@@ -992,7 +1024,7 @@ pub fn adapt_sl_pressure(
     completed: u64,
 ) -> ManagerSignals {
     let rejected = clamp_nonneg_u64(snap.rejected_hard_cap)
-    let state: ConstraintState = if snap.rejected_hard_cap > 0 || (snap.limit > 0 && snap.active >= snap.limit) {
+    let state: ConstraintState = if snap.limit > 0 && snap.active >= snap.limit {
         ConstraintState.Saturated
     } else if snap.ready_depth > 0 || snap.destroying_depth > 0 {
         ConstraintState.SoftLimit
@@ -1016,6 +1048,36 @@ pub fn adapt_sl_pressure(
         cpu_ns: Reading.Unknown(UnknownReason.Unsupported),
         cpu: Reading.Known(CpuAccounting.from_wall_clock_only(CpuOwner.SharedWorker)),
     }
+}
+
+/// Generation-aware `SlPressureSnapshot` adapter reporting interval saturation
+/// when cumulative `rejected_hard_cap` increases since `prev_rejected`, and
+/// `Unknown(CounterReset)` if the cumulative counter decreases.
+@pure
+@no_alloc
+@no_suspend
+pub fn adapt_sl_pressure_with_prev_rejections(
+    snap: SlPressureSnapshot,
+    prev_rejected: u64,
+    generation: u64,
+    revision: u64,
+    timestamp_ns: u64,
+    completed: u64,
+) -> ManagerSignals {
+    let mut sig = adapt_sl_pressure(snap, generation, revision, timestamp_ns, completed)
+    let rejected = clamp_nonneg_u64(snap.rejected_hard_cap)
+    if rejected < prev_rejected {
+        sig.constraint = Reading.Known(Constraint {
+            kind: ConstraintKind.ExecutorSaturation,
+            state: Reading.Unknown(UnknownReason.CounterReset),
+        })
+    } else if rejected > prev_rejected {
+        sig.constraint = Reading.Known(Constraint {
+            kind: ConstraintKind.ExecutorSaturation,
+            state: Reading.Known(ConstraintState.Saturated),
+        })
+    }
+    return sig
 }
 
 /// Non-intrusive adapter over `SlPressureSnapshot` with caller-supplied
@@ -1045,17 +1107,17 @@ pub fn adapt_sl_pressure_debt(
 }
 
 /// Non-intrusive adapter over `TaskMgr` public read-only counters.
-/// Leaves `constraint.state` and CPU time `Unknown` because `TaskMgr` does not
-/// expose `max_tasks` or per-task CPU clock counters publicly.
+/// Because `spawned()`, `completed()`, and `active()` sample the manager
+/// independently and can tear across concurrent spawns, conserved `debt` is
+/// honestly reported as `Unknown(Unattributable)`. Use
+/// `adapt_task_stats_snapshot` when holding a single coherent snapshot.
 pub fn adapt_task_mgr(
     mgr: TaskMgr,
     generation: u64,
     revision: u64,
     timestamp_ns: u64,
 ) -> ManagerSignals {
-    let spawned = clamp_nonneg_u64(mgr.spawned())
     let completed = clamp_nonneg_u64(mgr.completed())
-    let active = clamp_nonneg_u64(mgr.active())
     return ManagerSignals {
         generation: generation,
         revision: revision,
@@ -1065,12 +1127,7 @@ pub fn adapt_task_mgr(
             failed: 0,
             cancelled: 0,
         }),
-        debt: Reading.Known(Debt {
-            generated: spawned,
-            retired: completed,
-            outstanding: active,
-            oldest_age_ns: Reading.Unknown(UnknownReason.Unsupported),
-        }),
+        debt: Reading.Unknown(UnknownReason.Unattributable),
         constraint: Reading.Known(Constraint {
             kind: ConstraintKind.ExecutorSaturation,
             state: Reading.Unknown(UnknownReason.Unsupported),
@@ -1080,55 +1137,91 @@ pub fn adapt_task_mgr(
     }
 }
 
-/// Non-intrusive adapter over `ArenaMgr` public read-only counters.
-/// Uses `used()` as cumulative generated bytes, `live()` as outstanding bytes,
-/// and `used() - live()` as retired bytes when `used >= live`.
-pub fn adapt_arena_mgr(
-    mgr: ArenaMgr,
+/// Coherent `TaskMgr` snapshot adapter for callers supplying counts read from
+/// a single atomic `manager_stats()` snapshot. Rejects torn snapshots where
+/// `spawned != completed + active` as `Unknown(Incomplete)`.
+@pure
+@no_alloc
+@no_suspend
+pub fn adapt_task_stats_snapshot(
+    spawned: u64,
+    completed: u64,
+    active: u64,
+    max_tasks: u64,
     generation: u64,
     revision: u64,
     timestamp_ns: u64,
 ) -> ManagerSignals {
-    let used_raw = mgr.used()
-    let live_raw = mgr.live()
-    let limit_raw = mgr.limit_bytes()
-    let debt_reading: Reading[Debt] = if used_raw < 0 || live_raw < 0 || used_raw < live_raw {
-        Reading.Unknown(UnknownReason.Incomplete)
-    } else {
-        let used = clamp_nonneg_u64(used_raw)
-        let live = clamp_nonneg_u64(live_raw)
+    let coherent = completed <= spawned && active == (spawned - completed)
+    let debt_reading: Reading[Debt] = if coherent {
         Reading.Known(Debt {
-            generated: used,
-            retired: used - live,
-            outstanding: live,
+            generated: spawned,
+            retired: completed,
+            outstanding: active,
             oldest_age_ns: Reading.Unknown(UnknownReason.Unsupported),
         })
-    }
-    let state: ConstraintState = if limit_raw > 0 && live_raw >= limit_raw {
-        ConstraintState.Saturated
-    } else if limit_raw > 0 && live_raw >= (limit_raw - (limit_raw / 4)) {
-        ConstraintState.SoftLimit
     } else {
-        ConstraintState.Clear
+        Reading.Unknown(UnknownReason.Incomplete)
     }
-    let retired_progress = if used_raw >= live_raw && live_raw >= 0 {
-        clamp_nonneg_u64(used_raw - live_raw)
+    let cstate: Reading[ConstraintState] = if max_tasks == 0 {
+        Reading.Unknown(UnknownReason.Unsupported)
+    } else if active >= max_tasks {
+        Reading.Known(ConstraintState.Saturated)
     } else {
-        0
+        Reading.Known(ConstraintState.Clear)
     }
     return ManagerSignals {
         generation: generation,
         revision: revision,
         timestamp_ns: timestamp_ns,
         progress: Reading.Known(Progress {
-            completed: retired_progress,
+            completed: completed,
             failed: 0,
             cancelled: 0,
         }),
         debt: debt_reading,
         constraint: Reading.Known(Constraint {
+            kind: ConstraintKind.ExecutorSaturation,
+            state: cstate,
+        }),
+        cpu_ns: Reading.Unknown(UnknownReason.Unsupported),
+        cpu: Reading.Known(CpuAccounting.from_wall_clock_only(CpuOwner.SharedWorker)),
+    }
+}
+
+/// Non-intrusive adapter over `ArenaMgr` public read-only counters.
+/// NOTE: `mgr.used()` returns `used_bytes`, whereas `mgr.live()` returns
+/// `live_objects` (`keel_rt.c:1480-1488`). Never subtract object counts from
+/// bytes or compare object counts against `limit_bytes()`. Until true
+/// byte-reclamation telemetry exists, reclamation `debt` and `progress` are
+/// honestly reported as `Unknown(Unsupported)`, and memory pressure compares
+/// `used_bytes` against `limit_bytes()`.
+pub fn adapt_arena_mgr(
+    mgr: ArenaMgr,
+    generation: u64,
+    revision: u64,
+    timestamp_ns: u64,
+) -> ManagerSignals {
+    let used_bytes = mgr.used()
+    let limit_bytes = mgr.limit_bytes()
+    let cstate: Reading[ConstraintState] = if used_bytes < 0 {
+        Reading.Unknown(UnknownReason.Incomplete)
+    } else if limit_bytes > 0 && used_bytes >= limit_bytes {
+        Reading.Known(ConstraintState.Saturated)
+    } else if limit_bytes > 0 && used_bytes >= (limit_bytes - (limit_bytes / 4)) {
+        Reading.Known(ConstraintState.SoftLimit)
+    } else {
+        Reading.Known(ConstraintState.Clear)
+    }
+    return ManagerSignals {
+        generation: generation,
+        revision: revision,
+        timestamp_ns: timestamp_ns,
+        progress: Reading.Unknown(UnknownReason.Unsupported),
+        debt: Reading.Unknown(UnknownReason.Unsupported),
+        constraint: Reading.Known(Constraint {
             kind: ConstraintKind.Memory,
-            state: Reading.Known(state),
+            state: cstate,
         }),
         cpu_ns: Reading.Unknown(UnknownReason.Unsupported),
         cpu: Reading.Known(CpuAccounting.from_wall_clock_only(CpuOwner.RuntimeCleanup)),
