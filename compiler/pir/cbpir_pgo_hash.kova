@@ -6,6 +6,11 @@ import stage1.pir.cbpir_format.{
     CBPIR_NONE, CBPIR_IF_AUX_A, CBPIR_IF_SCOPED, CbpirView, CbpirPod, CbpirInst,
     cbpir_view_block, cbpir_view_extra_u32, cbpir_view_inst, cbpir_view_type,
 }
+import stage1.pir.cbpir_format.{cbpir_view_const, cbpir_view_field, cbpir_read_variant, cbpir_view_func, cbpir_view_sym_str}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.map.{DomainMap}
+import std.hash.blake3.{blake3}
+import std.text.{byte_at}
 import stage1.storage.vec.{DomainVec}
 
 pub const LITERAL: u32 = 0
@@ -66,7 +71,7 @@ struct Case {
     literal: u32,
     destination: u32,
     original: u32,
-    rank: u32,
+    rank: u64,
 }
 
 fn earlier(a: Case, b: Case) -> bool { return a.rank < b.rank }
@@ -77,10 +82,8 @@ fn switch_operands(v: CbpirView, p: CbpirPod, ins: CbpirInst, g: PgoCfg) -> Resu
     }
     let selector = cbpir_view_inst(v, p.insts_start + ins.op2)?
     let ty = cbpir_view_type(v, selector.type_id)?
-    let mut sign: u32 = 0
-    if ty.kind == 3 { sign = 128 }
-    if ty.kind == 4 { sign = 32768 }
-    if (ty.kind >= 5 && ty.kind <= 7) || ty.kind == 13 { sign = 0x80000000 }
+    let signed = (ty.kind >= 3 && ty.kind <= 7) || ty.kind == 13
+    let sign: u64 = if signed { 0x8000000000000000 } else { 0 }
     let rows = DomainVec[Case].new()
     defer rows.drop()
     put(g.operands, VALUE, ins.op2)
@@ -89,14 +92,15 @@ fn switch_operands(v: CbpirView, p: CbpirPod, ins: CbpirInst, g: PgoCfg) -> Resu
     g.permutation.push(0)
     for k in 0..(builtin.to[i64](ins.op1) / 2) {
         let literal = pgo_extra(v, ins.op0, 1 + k * 2)?
+        let c = cbpir_view_const(v, literal)?
         rows.push(Case { literal: literal, destination: pgo_extra(v, ins.op0, 2 + k * 2)?,
-            original: narrow(k + 1), rank: literal ^ sign })
+            original: narrow(k + 1), rank: c.bits_or_off ^ sign })
     }
     rows.sort_by(earlier)
     for k in 0..rows.len() {
         let row = rows.index_get(k)
-        if k > 0 && rows.index_get(k - 1).literal == row.literal { return Err("pgo: repeated case") }
-        put(g.operands, LITERAL, row.literal)
+        if k > 0 && rows.index_get(k - 1).rank == row.rank { return Err("pgo: repeated case") }
+        put(g.operands, CONSTANT, row.literal)
         put(g.operands, BLOCK, row.destination)
         g.permutation.push(row.original)
     }
@@ -303,4 +307,196 @@ pub fn pgo_cfg(v: CbpirView, p: CbpirPod) -> Result[PgoCfg, String] {
         permutation: DomainVec[u32].new(), cases: DomainVec[i64].new() }
     walk(v, p, g) catch err { g.destroy(); return Err(err) }
     return Ok(g)
+}
+
+// Binary-safe frames. Only the returned snapshot escapes this buffer.
+pub struct Frame {
+    pub bytes: DomainBytes,
+}
+
+impl Frame {
+    pub fn start(domain: String) -> Frame {
+        let f = Frame { bytes: DomainBytes.new() }
+        f.raw(domain)
+        return f
+    }
+    pub fn drop(self) { self.bytes.drop() }
+    pub fn raw(self, s: String) {
+        self.bytes.append_str(s) catch { assert_msg(false, "pgo: frame allocation") }
+    }
+    pub fn number(self, value: u64, width: i64) {
+        for j in 0..width {
+            self.bytes.push_byte(builtin.truncate[u8](value >> builtin.bitcast[u64](j * 8))) catch { assert_msg(false, "pgo: frame allocation") }
+        }
+    }
+    pub fn word(self, n: u32) { self.number(builtin.to[u64](n), 4) }
+    pub fn text(self, s: String) {
+        self.word(narrow(s.len()))
+        self.raw(s)
+    }
+    pub fn snapshot(self) -> String {
+        return self.bytes.to_str_raw() catch { assert_msg(false, "pgo: frame snapshot"); "" }
+    }
+    pub fn digest(self) -> String { return pgo_digest(self.snapshot()) }
+}
+
+pub fn pgo_digest(s: String) -> String {
+    let hash = blake3(s.as_bytes())
+    let f = Frame.start("")
+    defer f.drop()
+    for i in 0..32 { f.number(builtin.to[u64](hash[i]), 1) }
+    return f.snapshot()
+}
+
+pub fn pgo_before(a: String, b: String) -> bool {
+    for i in 0..a.len() {
+        if i == b.len() { return false }
+        if byte_at(a, i) != byte_at(b, i) { return byte_at(a, i) < byte_at(b, i) }
+    }
+    return a.len() < b.len()
+}
+
+pub fn pgo_name(v: CbpirView, id: u32) -> Result[String, String] {
+    if id == CBPIR_NONE { return Ok("") }
+    return cbpir_view_sym_str(v, id)
+}
+
+pub fn pgo_link(v: CbpirView, id: u32) -> Result[String, String] {
+    let fd = cbpir_view_func(v, id)?
+    let link = pgo_name(v, fd.link_sym)?
+    if link != "" { return Ok(link) }
+    return pgo_name(v, fd.name_sym)
+}
+
+// Recursive types use first-visit backreferences within a single hash domain.
+pub struct SemanticFrame {
+    pub v: CbpirView,
+    pub out: Frame,
+    types: DomainMap[i64, u32],
+    locals: DomainMap[i64, u32],
+}
+
+impl SemanticFrame {
+    pub fn start(v: CbpirView, domain: String) -> SemanticFrame {
+        return SemanticFrame { v: v, out: Frame.start(domain),
+            types: DomainMap[i64, u32].new(), locals: DomainMap[i64, u32].new() }
+    }
+    pub fn drop(self) {
+        self.types.drop()
+        self.locals.drop()
+        self.out.drop()
+    }
+    pub fn local(self, id: u32) -> u32 {
+        return self.locals.get_or_insert(builtin.to[i64](id), narrow(self.locals.len()))
+    }
+    pub fn fields(self, start: u32, count: u32, named: bool, depth: i64) -> Result[void, String] {
+        self.out.word(count)
+        for j in 0..builtin.to[i64](count) {
+            let row = cbpir_view_field(self.v, start + narrow(j))?
+            if named { self.out.text(pgo_name(self.v, row.name_sym)?) }
+            else { let _ = self.local(row.name_sym) }
+            self.out.word(row.flags)
+            self.out.word(row.align)
+            self.ty(row.type_id, depth)?
+        }
+        return Ok(void)
+    }
+    pub fn ty(self, id: u32, depth: i64) -> Result[void, String] {
+        if id == CBPIR_NONE { self.out.word(id); return Ok(void) }
+        let key = builtin.to[i64](id)
+        if let Some(old) = self.types.get(key) { self.out.word(old); return Ok(void) }
+        if depth > 256 { return Err("pgo: type depth") }
+        let t = cbpir_view_type(self.v, id)?
+        let f = self.out
+        let k = t.kind
+        let n = narrow(self.types.len())
+        let _ = self.types.insert(key, n)
+        f.word(n)
+        f.number(builtin.to[u64](k), 1)
+        f.number(builtin.to[u64](t.flags), 1)
+        f.number(builtin.to[u64](t.tag_bits), 2)
+        f.word(t.align)
+        f.text(pgo_name(self.v, t.name_sym)?)
+        f.text(pgo_name(self.v, t.pkg_fp_sym)?)
+        if k >= 25 && k <= 36 && k != 27 { self.ty(t.first, depth + 1)? }
+        else { f.word(t.first) }
+        if k == 26 { self.ty(t.second, depth + 1)? } else { f.word(t.second) }
+        f.word(t.extra_len)
+        if k == 23 { self.fields(t.extra_start, t.extra_len, true, depth + 1)? }
+        if k == 24 || k == 37 {
+            for j in 0..builtin.to[i64](t.extra_len) {
+                let row = cbpir_read_variant(self.v.blob, t.extra_start + narrow(j))?
+                f.text(pgo_name(self.v, row.name_sym)?)
+                f.word(row.tag)
+                self.fields(row.params_start, row.params_len, true, depth + 1)?
+            }
+        }
+        if k == 27 || k == 34 || k == 35 {
+            for j in 0..builtin.to[i64](t.extra_len) {
+                let item = pgo_extra(self.v, t.extra_start, j)?
+                if k == 27 { f.text(pgo_name(self.v, item)?) } else { self.ty(item, depth + 1)? }
+            }
+        }
+        return Ok(void)
+    }
+    fn constant(self, id: u32, aux: bool) -> Result[void, String] {
+        let c = cbpir_view_const(self.v, id)?
+        self.ty(c.type_id, 0)?
+        self.out.word(c.len_or_hi)
+        let t = cbpir_view_type(self.v, c.type_id)?
+        if t.kind == 18 && !(aux && c.len_or_hi == 6) {
+            let off = builtin.bitcast[i64](c.bits_or_off)
+            let n = builtin.to[i64](c.len_or_hi)
+            if off < 0 || off > self.v.counts[0] - n { return Err("pgo: string constant") }
+            self.out.bytes.append_range(self.v.blob, 400 + off, 400 + off + n) catch { return Err("pgo: constant") }
+        } else { self.out.number(c.bits_or_off, 8) }
+        return Ok(void)
+    }
+    fn reference(self, ids: DomainVec[u32], id: u32) -> Result[void, String] {
+        if id == CBPIR_NONE { self.out.word(id); return Ok(void) }
+        let n = ids.get(builtin.to[i64](id)) ?? { return Err("pgo: invalid reference") }
+        if n == CBPIR_NONE { return Err("pgo: unresolved reference") }
+        self.out.word(n)
+        return Ok(void)
+    }
+    pub fn body(self, p: CbpirPod, g: PgoCfg) -> Result[String, String] {
+        let f = self.out
+        f.word(narrow(g.blocks.len()))
+        for i in 0..g.blocks.len() {
+            let block = cbpir_view_block(self.v, p.blocks_start + g.blocks.index_get(i))?
+            f.word(block.flags)
+            f.word(block.insts_len)
+            for k in 0..builtin.to[i64](block.insts_len) {
+                self.reference(g.definitions, pgo_extra(self.v, block.insts_start, k)?)?
+            }
+            self.reference(g.definitions, block.tail_inst)?
+            f.word(block.cleanups_len)
+            for k in 0..builtin.to[i64](block.cleanups_len) {
+                self.reference(g.numbers, pgo_extra(self.v, block.cleanups_start, k)?)?
+            }
+        }
+        for i in 0..g.order.len() {
+            let id = g.order.index_get(i)
+            let j = builtin.to[i64](id)
+            let ins = cbpir_view_inst(self.v, p.insts_start + id)?
+            f.number(builtin.to[u64](ins.opcode), 2)
+            f.number(builtin.to[u64](ins.flags & 0xfc7f), 2)
+            self.ty(ins.type_id, 0)?
+            f.word(narrow(g.offsets.index_get(j + 1) - g.offsets.index_get(j)))
+            for k in g.offsets.index_get(j)..g.offsets.index_get(j + 1) {
+                let a = g.operands.index_get(k)
+                let w = a.word
+                f.word(a.tag)
+                if w == CBPIR_NONE || a.tag == LITERAL { f.word(w) }
+                else if a.tag == BLOCK || a.tag == PREDECESSOR { self.reference(g.numbers, w)? }
+                else if a.tag == VALUE || a.tag == INCOMING { self.reference(g.definitions, w)? }
+                else if a.tag == TYPE { self.ty(w, 0)? }
+                else if a.tag == FUNCTION { f.text(pgo_link(self.v, w)?) }
+                else if a.tag == SYMBOL { f.text(pgo_name(self.v, w)?) }
+                else if a.tag == BINDER { f.word(self.local(w)) }
+                else if a.tag == CONSTANT { self.constant(w, (ins.flags & CBPIR_IF_AUX_A) != 0)? }
+            }
+        }
+        return Ok(f.digest())
+    }
 }

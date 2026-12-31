@@ -1,0 +1,235 @@
+//! Frozen semantic catalog. Artifact coordinates never enter persisted keys.
+package stage1.pir.cbpir_pgo
+
+import stage1.pir.cbpir_format.{
+    CBPIR_NONE, CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_IF_AUX_A, CBPIR_PAT_DEFAULT,
+    CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_BRANCH, CBPIR_OP_IF_EXPR,
+    CBPIR_OP_WHILE, CBPIR_OP_FOR, CBPIR_OP_LOG_AND, CBPIR_OP_LOG_OR, CBPIR_OP_TRY,
+    CBPIR_OP_CATCH, CBPIR_OP_ORELSE, CBPIR_OP_MATCH_ARM, CBPIR_OP_SWITCH,
+    CBPIR_OP_INVOKE, CBPIR_OP_DYN_CALL, CBPIR_OP_TYPED_ALLOC, CBPIR_OP_MEM_OP,
+    cbpir_validate_view, cbpir_view_func, cbpir_view_pod, cbpir_view_inst,
+    CbpirView, cbpir_view_field, cbpir_view_block, CbpirPod,
+}
+import stage1.pir.cbpir_pgo_hash.{
+    Frame, SemanticFrame, pgo_extra, pgo_cfg, pgo_link, pgo_name, pgo_before, SYMBOL,
+}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
+import std.text.{byte_slice}
+
+pub const PGO_FN_ENTRY: u8 = 1
+pub const PGO_COND_BRANCH: u8 = 2
+pub const PGO_SWITCH_CASE: u8 = 3
+pub const PGO_INDIRECT_CALL: u8 = 4
+pub const PGO_LOOP_HEADER: u8 = 5
+pub const PGO_ALLOC_SIZE: u8 = 6
+
+// Explicit lowering metadata, indexed by FuncId. Roles 1..7 follow RFC 8.3.
+pub struct PgoDeclaration {
+    pub parent: String,
+    pub arguments: String,
+    pub role: u8,
+    pub excluded: bool,
+}
+
+pub struct CbpirPgoSite {
+    pub function_index: u32,
+    pub ordinal: u32,
+    pub kind: u8,
+    pub pod_local_inst: u32,
+    pub subsite: u16,
+    pub edge_count: u32,
+    pub shape_hash: String,
+    pub key: String,
+    pub counter_offset: u32,
+    pub permutation_start: i64,
+}
+
+pub struct PgoFunction {
+    pub id: u32,
+    pub pkg: String,
+    pub symbol: String,
+    pub signature: String,
+    pub cfg: String,
+    pub sym_hash: String,
+    pub first: i64,
+    pub count: i64,
+    pub text_bytes: i64,
+    pub flags: u32,
+}
+
+pub struct PgoCatalog {
+    pub functions: DomainVec[PgoFunction],
+    pub sites: DomainVec[CbpirPgoSite],
+    pub permutation: DomainVec[u32],
+    pub digest: String,
+    pub counters: u32,
+}
+
+impl PgoCatalog {
+    pub fn destroy(self) {
+        self.functions.drop()
+        self.sites.drop()
+        self.permutation.drop()
+    }
+}
+
+pub fn pgo_symbol_hash(name: String) -> String {
+    let f = Frame.start("kova.kpgo.sym.v2")
+    defer f.drop()
+    f.text(name)
+    return f.digest()
+}
+
+fn precedes(a: PgoFunction, b: PgoFunction) -> bool {
+    if a.pkg != b.pkg { return pgo_before(a.pkg, b.pkg) }
+    if a.signature != b.signature { return pgo_before(a.signature, b.signature) }
+    return pgo_before(a.cfg, b.cfg)
+}
+
+fn describe(v: CbpirView, pkg: String, id: u32, meta: PgoDeclaration) -> Result[PgoFunction, String] {
+    let fd = cbpir_view_func(v, id)?
+    let p = cbpir_view_pod(v, fd.pod_index)?
+    if p.fn_id != id || meta.role > 7 || (meta.role != 0 && meta.parent == "") {
+        return Err("pgo: invalid declaration")
+    }
+    let symbol = pgo_link(v, id)?
+    let sig = SemanticFrame.start(v, "kova.kpgo.fn.v2")
+    defer sig.drop()
+    sig.out.text(pkg)
+    sig.out.text(if meta.parent == "" { symbol } else { meta.parent })
+    sig.out.text(meta.arguments)
+    sig.fields(fd.params_start, fd.params_len, false, 0)?
+    sig.ty(fd.ret_type, 0)?
+    sig.out.word(fd.flags & 0x0018009c)
+    sig.out.number(fd.effect_mask, 8)
+    sig.out.number(builtin.to[u64](meta.role), 1)
+    let g = pgo_cfg(v, p)?
+    defer g.destroy()
+    let body = SemanticFrame.start(v, "kova.kpgo.cfg.v2")
+    defer body.drop()
+    for k in 0..builtin.to[i64](fd.params_len) {
+        let field = cbpir_view_field(v, fd.params_start + builtin.lossy_to[u32](k))?
+        let _ = body.local(field.name_sym)
+    }
+    return Ok(PgoFunction { id: id, pkg: pkg, symbol: symbol, signature: sig.out.digest(),
+        cfg: body.body(p, g)?, sym_hash: pgo_symbol_hash(symbol), first: 0, count: 0,
+        text_bytes: (1 + g.order.len()) * 4, flags: fd.flags })
+}
+
+fn emit(mut cat: PgoCatalog, idx: i64, local: u32, sub: u16, kind: u8, edges: u32,
+        op: u16, permutation: i64) -> Result[void, String] {
+    let row = cat.functions.index_get(idx)
+    let ordinal = builtin.lossy_to[u32](cat.sites.len() - row.first)
+    let shape = Frame.start("kova.kpgo.shape.v2")
+    defer shape.drop()
+    shape.raw(row.cfg)
+    shape.number(builtin.to[u64](op), 2)
+    shape.number(builtin.to[u64](sub), 2)
+    shape.word(edges)
+    let digest = byte_slice(shape.digest(), 0, 16)
+    let key = Frame.start("kova.kpgo.site.v2")
+    defer key.drop()
+    key.text(row.pkg)
+    key.raw(row.signature)
+    key.raw(row.cfg)
+    key.word(ordinal)
+    key.number(builtin.to[u64](kind), 1)
+    key.raw(digest)
+    if edges > CBPIR_NONE - cat.counters { return Err("pgo: counter capacity") }
+    cat.sites.push(CbpirPgoSite { function_index: builtin.lossy_to[u32](idx), ordinal: ordinal,
+        kind: kind, pod_local_inst: local, subsite: sub, edge_count: edges, shape_hash: digest,
+        key: key.digest(), counter_offset: cat.counters, permutation_start: permutation })
+    cat.counters += edges
+    return Ok(void)
+}
+
+fn allocator(name: String) -> bool {
+    return name == "malloc" || name == "calloc" || name == "realloc" ||
+        name == "keel_alloc" || name == "keel_mem_alloc" || name == "alloc"
+}
+
+fn enumerate(v: CbpirView, p: CbpirPod, idx: i64, mut cat: PgoCatalog) -> Result[void, String] {
+    let g = pgo_cfg(v, p)?
+    defer g.destroy()
+    emit(mut cat, idx, CBPIR_NONE, 0, PGO_FN_ENTRY, 1, 0, -1)?
+    for k in 0..g.blocks.len() {
+        let bid = g.blocks.index_get(k)
+        if g.loops.index_get(builtin.to[i64](bid)) {
+            let block = cbpir_view_block(v, p.blocks_start + bid)?
+            let first = if block.insts_len == 0 { block.tail_inst } else { pgo_extra(v, block.insts_start, 0)? }
+            emit(mut cat, idx, first, 2, PGO_LOOP_HEADER, 3, 0, -1)?
+        }
+    }
+    for k in 0..g.order.len() {
+        let id = g.order.index_get(k)
+        let j = builtin.to[i64](id)
+        let ins = cbpir_view_inst(v, p.insts_start + id)?
+        let op = ins.opcode
+        let looping = op == CBPIR_OP_WHILE || op == CBPIR_OP_FOR
+        if looping { emit(mut cat, idx, id, 1, PGO_LOOP_HEADER, 3, op, -1)? }
+        if looping || op == CBPIR_OP_BRANCH || op == CBPIR_OP_IF_EXPR || op == CBPIR_OP_LOG_AND ||
+            op == CBPIR_OP_LOG_OR || op == CBPIR_OP_TRY || op == CBPIR_OP_CATCH || op == CBPIR_OP_ORELSE ||
+            (op == CBPIR_OP_MATCH_ARM && ins.op1 != CBPIR_PAT_DEFAULT) {
+            emit(mut cat, idx, id, 0, PGO_COND_BRANCH, 2, op, -1)?
+        } else if op == CBPIR_OP_SWITCH {
+            let start = cat.permutation.len()
+            for n in g.cases.index_get(j)..g.cases.index_get(j + 1) {
+                cat.permutation.push(g.permutation.index_get(n))
+            }
+            emit(mut cat, idx, id, 0, PGO_SWITCH_CASE, ins.op1 / 2 + 1, op, start)?
+        } else if op == CBPIR_OP_INVOKE || op == CBPIR_OP_DYN_CALL || (op == CBPIR_OP_CALL && ins.op2 == CBPIR_NONE) {
+            emit(mut cat, idx, id, 0, PGO_INDIRECT_CALL, 1, op, -1)?
+        } else {
+            let mut alloc = op == CBPIR_OP_TYPED_ALLOC
+            if (op == CBPIR_OP_CALL || op == CBPIR_OP_CALL_RESOLVED) && ins.op2 != CBPIR_NONE {
+                let name = if (ins.flags & CBPIR_IF_AUX_A) != 0 { pgo_name(v, ins.op2)? } else { pgo_link(v, ins.op2)? }
+                alloc = allocator(name)
+            }
+            if op == CBPIR_OP_MEM_OP {
+                for n in g.offsets.index_get(j)..g.offsets.index_get(j + 1) {
+                    let arg = g.operands.index_get(n)
+                    if arg.tag == SYMBOL && allocator(pgo_name(v, arg.word)?) { alloc = true }
+                }
+            }
+            if alloc { emit(mut cat, idx, id, 0, PGO_ALLOC_SIZE, 68, op, -1)? }
+        }
+    }
+    return Ok(void)
+}
+
+fn populate(v: CbpirView, metadata: DomainMap[i64, PgoDeclaration], mut cat: PgoCatalog) -> Result[void, String] {
+    let pkg = pgo_name(v, v.header.pkg_name_sym)?
+    for i in 0..v.counts[6] {
+        let id = builtin.lossy_to[u32](i)
+        let fd = cbpir_view_func(v, id)?
+        if pkg == "rt.obs.kpgo" || fd.pod_index == CBPIR_NONE || (fd.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) != 0 { continue }
+        let meta = metadata.get(i) ?? { PgoDeclaration { parent: "", arguments: "", role: 0, excluded: false } }
+        if !meta.excluded { cat.functions.push(describe(v, pkg, id, meta)?) }
+    }
+    cat.functions.sort_by(precedes)
+    let digest = Frame.start("kova.kpgo.catalog.v2")
+    defer digest.drop()
+    for i in 0..cat.functions.len() {
+        let mut row = cat.functions.index_get(i)
+        if i > 0 && !precedes(cat.functions.index_get(i - 1), row) { return Err("pgo: duplicate function") }
+        row.first = cat.sites.len()
+        let _ = cat.functions.set(i, row)
+        let fd = cbpir_view_func(v, row.id)?
+        enumerate(v, cbpir_view_pod(v, fd.pod_index)?, i, mut cat)?
+        row.count = cat.sites.len() - row.first
+        let _ = cat.functions.set(i, row)
+    }
+    for i in 0..cat.sites.len() { digest.raw(cat.sites.index_get(i).key) }
+    cat.digest = digest.digest()
+    return Ok(void)
+}
+
+pub fn cbpir_pgo_catalog(blob: DomainBytes, metadata: DomainMap[i64, PgoDeclaration]) -> Result[PgoCatalog, String] {
+    let v = cbpir_validate_view(blob)?
+    let mut cat = PgoCatalog { functions: DomainVec[PgoFunction].new(), sites: DomainVec[CbpirPgoSite].new(),
+        permutation: DomainVec[u32].new(), digest: "", counters: 0 }
+    populate(v, metadata, mut cat) catch err { cat.destroy(); return Err(err) }
+    return Ok(cat)
+}
