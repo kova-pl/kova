@@ -428,7 +428,9 @@ def target_relay(public_path, target):
                 hook = nullcontext()
                 if request.opcode == OPEN_LEASE and intercept:
                     hook = intercept.pop()(response)
-                with hook:
+                with hook as disconnected:
+                    if disconnected:
+                        continue
                     connection.settimeout(IO_TIMEOUT)
                     connection.sendall(response.encode())
 
@@ -565,7 +567,7 @@ class ObsdMtlsTests(unittest.TestCase):
         if file_limit is not None:
             command = [sys.executable, "-c", LIMIT_FILE_SIZE, str(file_limit), *command]
         process = Child(command, self.work, self.work / f"{audit.name}.stderr",
-                        env={**os.environ, "KEEL_OBS_DEBUG": "1"})
+                        env={**os.environ, "KEEL_OBS_DEBUG": "1", "KOVA_OBS_DEBUG": "1"})
         if os.environ.get("KEEL_OBS_DEBUG") == "1":
             self.addCleanup(lambda: print(f"keel-obsd {process.details()}", file=sys.stderr))
         self.addCleanup(process.close)
@@ -767,7 +769,7 @@ class ObsdMtlsTests(unittest.TestCase):
                 if isinstance(error, ssl.SSLError) and not isinstance(error, ssl.SSLEOFError):
                     self.assertNotIsInstance(error, ssl.SSLCertVerificationError)
                     self.assertTrue((error.reason or "").endswith(alert), error)
-        # The serial listener must have finished all three rejected exchanges.
+        # A rejected handshake must leave the authenticated lanes usable.
         self.json_response(self.obs(port, "overview", "--max-tokens", "8192"), "ok")
         rejections = re.findall(
             rb"(?m)^\[obs\] TLS accept failed with status (-?\d+)$",
@@ -858,11 +860,14 @@ class ObsdMtlsTests(unittest.TestCase):
                 yield
                 # Keep the server-side lease live while making the client round
                 # trip longer than the daemon's reported remaining duration.
-                time.sleep(2.4)
+                time.sleep(0.15)
 
         with target_relay(self.uds / alpha.path.name, alpha) as on_open:
             port = self.start_daemon(audit)
-            first = self.open_probe(port, alpha, "translated")
+            first = self.open_probe(port, alpha, "translated", ttl=1000)
+            # The audit budget is 250 ms. Replay near expiry so a shorter
+            # lock hold still consumes more than the translated duration.
+            time.sleep(0.75)
             on_open(delay_result)
             self.open_probe(port, alpha, "translated", status="expired")
             self.assertEqual(alpha.emit(17), b"recorded")
