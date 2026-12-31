@@ -20,7 +20,10 @@ import driver_stdio
 import driver_verify.{replay_remove_tree}
 import kova_s1_driver.{stage1_dispatch_compiler}
 import host_frontend_cache.{hfc_read_bytes, hfc_canonical}
-import runtime_abi.{keel_make_temp_dir}
+import runtime_abi.{keel_make_temp_dir, host_weak_path}
+import host_platform.{host_os}
+import kova_query_model.{query_stat_file, query_stat_same_identity}
+import std.text.{to_lower}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.artifact.{publish_profile}
@@ -186,9 +189,48 @@ pub fn host_pgo_cli(argv: DomainVec[String]) -> Option[i64] {
 fn pgo_alias(a: String, b: String) -> bool {
     if a == "" || b == "" { return false }
     if a == b { return true }
-    // realpath returns an empty string for outputs that do not exist yet.
-    let resolved = hfc_canonical(a)
-    return resolved != "" && resolved == hfc_canonical(b)
+    // Resolve symlinked parents even before a destination has a leaf.
+    let x = host_weak_path(a)
+    let y = host_weak_path(b)
+    if x == y { return true }
+    let os = host_os()
+    if (os == "windows" || os == "macos" || os == "darwin") && to_lower(x) == to_lower(y) { return true }
+    return query_stat_same_identity(query_stat_file(x), query_stat_file(y))
+}
+
+fn pgo_check_paths(plan: DriverCommandPlan, output: String) -> Result[void, String] {
+    let outputs = DomainVec[String].new()
+    defer outputs.drop()
+    let inputs = DomainVec[String].new()
+    defer inputs.drop()
+    let cwd = plan.session.cwd
+    outputs.push(output)
+    outputs.push(output + ".kova_sym")
+    if driver_has_option(plan, "--release-symbols") {
+        outputs.push(output + ".dSYM")
+        outputs.push(output + ".debug")
+    }
+    for i in 0..plan.inputs.len() { inputs.push(driver_session_path(cwd, plan.inputs.index_get(i))) }
+    for i in 0..plan.options.len() {
+        let opt = plan.options.index_get(i)
+        let name = opt.name
+        if name == "--pgo-use" || name == "--link-lib" || (name == "--use-verified-facts" && opt.value != "live") {
+            inputs.push(driver_session_path(cwd, opt.value))
+        } else if name == "--pgo-map" || name == "--pgo-report" || name == "--emit-cbpir" ||
+            name == "--emit-analysis" || name == "--keep-obj" || name == "--emit-depfile" || name == "--pgo-profile" {
+            outputs.push(driver_session_path(cwd, opt.value))
+        }
+    }
+    for i in 0..outputs.len() {
+        let dest = outputs.index_get(i)
+        for j in 0..i {
+            if pgo_alias(dest, outputs.index_get(j)) { return Err("kpgo: output aliases another output: " + dest) }
+        }
+        for j in 0..inputs.len() {
+            if pgo_alias(dest, inputs.index_get(j)) { return Err("kpgo: output aliases input: " + dest) }
+        }
+    }
+    return Ok(void)
 }
 
 // The driver already has an entry-package CBPIR export path. Reuse the
@@ -206,10 +248,10 @@ pub fn pgo_build(plan: DriverCommandPlan, compile: fn(DriverCommandPlan) -> i64)
     let output = driver_session_path(cwd, driver_output_path(plan))
     let path = driver_session_path(cwd, map)
     let result = driver_session_path(cwd, report)
-    if (map != "" && (pgo_alias(path, output) || pgo_alias(path, output + ".kova_sym") || driver_has_option(plan, "--emit-obj") ||
-        driver_has_option(plan, "--emit-llvm") || driver_option(plan, "--obs") == Some("off"))) ||
-        (report != "" && (pgo_alias(result, output) || pgo_alias(result, output + ".kova_sym") || pgo_alias(result, path))) {
-        return Err("kpgo: expected distinct output paths and native OBS executable")
+    pgo_check_paths(plan, output)?
+    if map != "" && (driver_has_option(plan, "--emit-obj") || driver_has_option(plan, "--emit-llvm") ||
+        driver_option(plan, "--obs") == Some("off")) {
+        return Err("kpgo: expected native OBS executable")
     }
     let dir = unsafe { keel_make_temp_dir("kova-map-") }
     if dir == "" { return Err("kpgo: temporary directory") }
@@ -223,7 +265,6 @@ pub fn pgo_build(plan: DriverCommandPlan, compile: fn(DriverCommandPlan) -> i64)
     if report != "" || strict || runtime {
         let source = driver_option(plan, "--pgo-use") ?? { return Err("kpgo: match reporting requires --pgo-use") }
         let input = driver_session_path(cwd, source)
-        if pgo_alias(input, result) || pgo_alias(input, path) || pgo_alias(input, output) { return Err("kpgo: output aliases profile") }
         profile = read_raw(input)?
         let checked = kpgo_decode_v2(profile, Some(target))?
         checked.destroy()

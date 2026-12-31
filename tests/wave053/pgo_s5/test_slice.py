@@ -35,6 +35,25 @@ class Feedback(unittest.TestCase):
             self.assertIn(error.encode(), log)
         return result.stdout
 
+    def test_aliases(self):
+        (self.work / "sub").mkdir()
+        names = ["./result.kpgo", "sub/../result.kpgo"]
+        if os.name != "nt":
+            (self.work / "link").symlink_to(self.work, target_is_directory=True)
+            names.append("link/result.kpgo")
+        for name in names:
+            self.invoke(KOVA, "pgo", "from-obs", "--map", "missing", "--kobs", "missing",
+                        "--out", "result.kpgo", "--report", name, error="report aliases profile")
+        self.assertFalse((self.work / "result.kpgo").exists())
+        app = self.work / "app.kova"
+        app.write_text("fn main() {}\n")
+        for dest in ("./app", "app.kova_sym", "sub/../app.cbpir", "app.kova", "input"):
+            self.invoke(KOVA, "build", app, "-o", "app", "--emit-cbpir", "app.cbpir",
+                        "--pgo-map", dest, "--pgo-use", "input", "--pgo-report", "report",
+                        error="output aliases")
+        self.assertEqual(app.read_text(), "fn main() {}\n")
+        self.assertFalse((self.work / "app").exists())
+
     def test_duplicate_options(self):
         for flag in ("--pgo-use", "--pgo-report", "--pgo-map", "--pgo-min-match"):
             with self.subTest(flag=flag):
