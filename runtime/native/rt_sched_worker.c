@@ -518,10 +518,18 @@ void kova_ws_submit(keel_ws_sched_t* pool, keel_sl_task_layout_t* task, bool wak
     }
     if (!owner && local) {
         ready_task_t* empty = NULL;
-        if ((wake && atomic_compare_exchange_strong_explicit(&w->run_next, &empty, sl_item(task),
-                                                              memory_order_release, memory_order_relaxed)) ||
-            kova_sched_deque_push(&w->deque, (uintptr_t)sl_item(task))) {
-            kova_sched_idle_publish(sched, w, false);
+        bool placed_run_next = wake && atomic_compare_exchange_strong_explicit(
+            &w->run_next, &empty, sl_item(task),
+            memory_order_release, memory_order_relaxed);
+        if (placed_run_next || kova_sched_deque_push(&w->deque, (uintptr_t)sl_item(task))) {
+            /* VT-Opt 3: Elide idle notification only when the submitter is the
+             * active owner worker, num_workers == 1, actively dispatching, and
+             * placement succeeded via run_next release CAS. */
+            if (placed_run_next && sched->num_workers == 1 && w->dispatching) {
+                ++w->local_publish_elided;
+            } else {
+                kova_sched_idle_publish(sched, w, false);
+            }
             return;
         }
     }
@@ -696,8 +704,11 @@ static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen, bool native)
         }
     } else if ((worker->pops & 15) == 8) {
         ready_task_t* mail = native ? kova_sched_ready_pop(&sched->injection, true) : NULL;
-        if (!mail) mail = take_mail_batch(worker, worker);
-        if (!mail) mail = take_pinned_mail(worker);
+        if (!mail && atomic_load_explicit(&worker->has_mail[KEEL_MAIL_STEALABLE], memory_order_acquire))
+            mail = take_mail_batch(worker, worker);
+        if (!mail && (worker->pinned_count ||
+                      atomic_load_explicit(&worker->has_mail[KEEL_MAIL_PINNED], memory_order_acquire)))
+            mail = take_pinned_mail(worker);
         if (mail) {
             worker->run_next_streak = 0;
             return mail;
@@ -854,7 +865,9 @@ void kova_sched_worker_main(void* arg) {
         bool native = !((uintptr_t)task & SL_TAG);
         if (native) atomic_fetch_add_explicit(&sched->native_workers, 1, memory_order_relaxed);
         if (sched->sysmon) kova_sched_sysmon_progress(worker, true);
+        worker->dispatching = true;
         kova_sched_dispatch_task(sched, &worker->obs, task);
+        worker->dispatching = false;
         if (sched->sysmon) kova_sched_sysmon_progress(worker, false);
         if (native) atomic_fetch_sub_explicit(&sched->native_workers, 1, memory_order_relaxed);
     }
@@ -865,6 +878,15 @@ void kova_sched_worker_main(void* arg) {
 bool kova_ws_runs_here(keel_ws_sched_t* sched) {
     ws_worker_t* cw = kova_sched_active_worker();
     return sched && cw && cw->sched == &sched->ready;
+}
+
+uint64_t kova_ws_local_publish_elided(keel_ws_sched_t* pool) {
+    if (!pool || !pool->ready.workers) return 0u;
+    uint64_t total = 0u;
+    for (size_t i = 0; i < pool->ready.num_workers; ++i) {
+        total += pool->ready.workers[i].local_publish_elided;
+    }
+    return total;
 }
 
 /* The original admission owns this task until dispatch retires it. The

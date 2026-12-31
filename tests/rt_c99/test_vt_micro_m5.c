@@ -739,6 +739,103 @@ static void test_vt_opt2b_subtick_deadlines(void) {
     printf("  [OK] vt_opt2b_subtick_deadlines\n");
 }
 
+/* ============================================================
+ * Checkpoint 10: VT-Opt 3 owner-local dispatch fast path
+ * ============================================================ */
+extern uint64_t kova_ws_local_publish_elided(keel_ws_sched_t* pool);
+extern void* kova_sl_sched_raw_ptr(uintptr_t handle);
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    keel_mpmc_chan_t* ch;
+    int64_t val;
+    int32_t st;
+    int step;
+    int remaining;
+    bool is_sender;
+    _Atomic int* done;
+} ping_pong_task_t;
+
+static int32_t ping_pong_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    ping_pong_task_t* t = (ping_pong_task_t*)h;
+    while (t->remaining > 0) {
+        if (t->step == 0) {
+            t->step = 1;
+            keel_coro_frame_hdr_t* child = t->is_sender
+                ? keel_sl_mpmc_chan_send_wait_init(ctx, t->ch, t->remaining, NULL, 0, &t->st)
+                : keel_sl_mpmc_chan_recv_wait_init(ctx, t->ch, &t->val, NULL, 0, &t->st);
+            if (child) return KEEL_POLL_TAILCALL;
+        }
+        CHECK(t->st == KEEL_WAIT_OK);
+        t->step = 0;
+        --t->remaining;
+    }
+    atomic_fetch_add_explicit(t->done, 1, memory_order_release);
+    h->resume_fn = NULL;
+    h->state = 0xFFFFFFFFu;
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    return KEEL_POLL_READY;
+}
+
+static int32_t ping_pong_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    (void)h; (void)ctx;
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* ping_pong_init(keel_task_ctx_t* ctx, void* arg, void* out) {
+    (void)out;
+    ping_pong_task_t* t = (ping_pong_task_t*)arg;
+    t->step = 0;
+    keel_coro_frame_link(ctx, &t->hdr, ping_pong_resume, ping_pong_destroy,
+                         "ping_pong", sizeof(t->hdr), 0);
+    return &t->hdr;
+}
+
+static void test_vt_opt3_owner_local_dispatch(void) {
+    /* 1-worker ping-pong: elided owner-local run_next notifications MUST occur. */
+    keel_mpmc_chan_t* ch = keel_mpmc_chan_create(0); /* rendezvous forces wake handoffs */
+    CHECK(ch != NULL);
+    keel_sl_sched_t* s1 = keel_sl_sched_create(1, 16);
+    CHECK(s1 != NULL);
+    _Atomic int done = 0;
+    ping_pong_task_t sender = {.ch = ch, .remaining = 64, .is_sender = true, .done = &done};
+    ping_pong_task_t receiver = {.ch = ch, .remaining = 64, .is_sender = false, .done = &done};
+    CHECK(keel_sl_sched_spawn_frame(s1, ping_pong_init, &receiver, NULL) == 0);
+    CHECK(keel_sl_sched_spawn_frame(s1, ping_pong_init, &sender, NULL) == 0);
+    CHECK(keel_sl_sched_wait_idle(s1, keel_monotonic_now_ns() + 5000000000ULL) == 1);
+    CHECK(atomic_load_explicit(&done, memory_order_acquire) == 2);
+    /* Read elided count from s1's underlying ws pool at offset KOVA_S_POOL (24). */
+    void* raw1 = kova_sl_sched_raw_ptr((uintptr_t)s1);
+    CHECK(raw1 != NULL);
+    keel_ws_sched_t* p1 = *(keel_ws_sched_t**)((uint8_t*)raw1 + 24);
+    uint64_t elided1 = kova_ws_local_publish_elided(p1);
+    keel_sl_sched_destroy(s1);
+    CHECK(elided1 > 0u);
+
+    /* 2-worker ping-pong: MUST NOT elide idle notifications (elided == 0)! */
+    keel_sl_sched_t* s2 = keel_sl_sched_create(2, 16);
+    CHECK(s2 != NULL);
+    atomic_store_explicit(&done, 0, memory_order_release);
+    memset(&sender, 0, sizeof(sender));
+    memset(&receiver, 0, sizeof(receiver));
+    sender = (ping_pong_task_t){.ch = ch, .remaining = 64, .is_sender = true, .done = &done};
+    receiver = (ping_pong_task_t){.ch = ch, .remaining = 64, .is_sender = false, .done = &done};
+    CHECK(keel_sl_sched_spawn_frame(s2, ping_pong_init, &receiver, NULL) == 0);
+    CHECK(keel_sl_sched_spawn_frame(s2, ping_pong_init, &sender, NULL) == 0);
+    CHECK(keel_sl_sched_wait_idle(s2, keel_monotonic_now_ns() + 5000000000ULL) == 1);
+    CHECK(atomic_load_explicit(&done, memory_order_acquire) == 2);
+    void* raw2 = kova_sl_sched_raw_ptr((uintptr_t)s2);
+    CHECK(raw2 != NULL);
+    keel_ws_sched_t* p2 = *(keel_ws_sched_t**)((uint8_t*)raw2 + 24);
+    uint64_t elided2 = kova_ws_local_publish_elided(p2);
+    keel_sl_sched_destroy(s2);
+    CHECK(elided2 == 0u);
+
+    keel_mpmc_chan_destroy(ch);
+    printf("  [OK] vt_opt3_owner_local_dispatch (1w_elided=%" PRIu64 " 2w_elided=%" PRIu64 ")\n",
+           elided1, elided2);
+}
+
 int main(void) {
     printf("test_vt_micro_m5:\n");
     test_m5_bug9_completion_latch_race();
@@ -750,6 +847,7 @@ int main(void) {
     test_vt_opt1_decoupled_single_wait();
     test_vt_opt2a_timer_sleep_pool();
     test_vt_opt2b_subtick_deadlines();
+    test_vt_opt3_owner_local_dispatch();
     printf("ALL test_vt_micro_m5 PASS\n");
     return 0;
 }
