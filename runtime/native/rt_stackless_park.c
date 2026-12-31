@@ -282,6 +282,9 @@ typedef struct {
 
 static int32_t sl_sleep_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
     sl_sleep_frame_t* f = (sl_sleep_frame_t*)h;
+    if (ctx && ctx->sched_task_view && keel_task_ctx_has_park_cancel(ctx)) {
+        kova_sl_task_tw_resume_atomic(ctx);
+    }
     if (sl_effective_canceled(ctx)) {
         keel_sl_park_clear(ctx);
         if (f->out) *f->out = (int32_t)KEEL_IO_CANCELED;
@@ -304,6 +307,9 @@ static int32_t sl_sleep_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
 }
 
 static int32_t sl_sleep_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    if (ctx && ctx->sched_task_view && keel_task_ctx_has_park_cancel(ctx)) {
+        kova_sl_task_tw_resume_atomic(ctx);
+    }
     keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
     return KEEL_POLL_READY;
 }

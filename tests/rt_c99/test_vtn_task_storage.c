@@ -32,7 +32,8 @@ _Static_assert(offsetof(keel_task_ctx_t, pin_worker_tls) == 56, "ctx.pin_worker_
 _Static_assert(offsetof(keel_task_ctx_t, ctx_frame) == 64, "ctx.ctx_frame @ +64");
 _Static_assert(offsetof(keel_task_ctx_t, cold) == 120, "ctx.cold @ +120");
 _Static_assert(offsetof(keel_task_ctx_t, envelope) == 128, "ctx.envelope @ +128");
-_Static_assert(sizeof(keel_task_ctx_t) == 512, "hot keel_task_ctx_t == 512B");
+_Static_assert(sizeof(keel_task_ctx_t) == 512, "keel_task_ctx_t padded to 64B envelope alignment");
+_Static_assert(offsetof(keel_task_ctx_t, wait_node) + sizeof(keel_carrier_wait_node_t) == 480, "TaskLocalCtx payload == 480B");
 _Static_assert(KEEL_TASK_INLINE_FRAME_BYTES == 192u, "inline frame == 192B");
 _Static_assert(KEEL_TASK_SLAB_CACHE_CAP == 256u, "slab cache cap == 256");
 _Static_assert(KEEL_TASK_SLAB_SPILL_CAP == 1024u, "slab spill cap == 1024");
@@ -82,15 +83,16 @@ static keel_coro_frame_hdr_t* inline_probe_init(keel_task_ctx_t* ctx, void* raw,
     task_arg_t* a = (task_arg_t*)raw;
     CHECK(keel_task_ctx_cold_ro(ctx) == NULL);
     CHECK(ctx->inline_frame_enabled == 1u);
-    CHECK(ctx->inline_frame_ptr != NULL);
-    CHECK(((uintptr_t)ctx->inline_frame_ptr & (_Alignof(max_align_t) - 1u)) == 0u);
+    void* inline_ptr = keel_task_ctx_inline_frame(ctx);
+    CHECK(inline_ptr != NULL);
+    CHECK(((uintptr_t)inline_ptr & (_Alignof(max_align_t) - 1u)) == 0u);
     atomic_fetch_add_explicit(&a->cold_null_ok, 1u, memory_order_relaxed);
 
     if (a->mode == 0u) {
         /* 1. Exact 192B inline frame: zero arena chunks allocated! */
         uint32_t flags = 0;
         void* p1 = keel_task_frame_alloc(ctx, 192u, &flags);
-        CHECK(p1 == ctx->inline_frame_ptr);
+        CHECK(p1 == inline_ptr);
         CHECK((flags & KEEL_CORO_HDR_HEAP_FALLBACK) == 0u);
         CHECK(ctx->arena.current == NULL && ctx->arena.live == 0u);
         CHECK(ctx->inline_frame_in_use == 1u);
@@ -98,7 +100,7 @@ static keel_coro_frame_hdr_t* inline_probe_init(keel_task_ctx_t* ctx, void* raw,
         /* 2. Concurrent second small frame while inline slot is occupied spills to arena. */
         uint32_t flags2 = 0;
         void* p2 = keel_task_frame_alloc(ctx, 64u, &flags2);
-        CHECK(p2 != NULL && p2 != ctx->inline_frame_ptr);
+        CHECK(p2 != NULL && p2 != inline_ptr);
         CHECK(ctx->arena.current != NULL && ctx->arena.live > 0u);
         keel_task_frame_free(ctx, p2, 64u, flags2);
 
@@ -108,7 +110,7 @@ static keel_coro_frame_hdr_t* inline_probe_init(keel_task_ctx_t* ctx, void* raw,
 
         uint32_t flags3 = 0;
         void* p3 = keel_task_frame_alloc(ctx, sizeof(small_frame_t), &flags3);
-        CHECK(p3 == ctx->inline_frame_ptr);
+        CHECK(p3 == inline_ptr);
         CHECK(ctx->arena.current != NULL && ctx->arena.current->used == 0u);
         small_frame_t* sf = (small_frame_t*)p3;
         sf->tag = 0xCAFEBABE00000000ULL | a->id;
@@ -122,7 +124,7 @@ static keel_coro_frame_hdr_t* inline_probe_init(keel_task_ctx_t* ctx, void* raw,
         /* Oversized > 192B frame spills cleanly to bump arena. */
         uint32_t flags = 0;
         void* p = keel_task_frame_alloc(ctx, sizeof(spill_frame_t), &flags);
-        CHECK(p != NULL && p != ctx->inline_frame_ptr);
+        CHECK(p != NULL && p != inline_ptr);
         CHECK(ctx->inline_frame_in_use == 0u);
         CHECK(ctx->arena.current != NULL && ctx->arena.live >= sizeof(spill_frame_t));
         spill_frame_t* sf = (spill_frame_t*)p;
@@ -136,7 +138,7 @@ static keel_coro_frame_hdr_t* inline_probe_init(keel_task_ctx_t* ctx, void* raw,
         /* High-churn inline fast path: strictly 0 arena allocations! */
         uint32_t flags = 0;
         small_frame_t* sf = (small_frame_t*)keel_task_frame_alloc(ctx, sizeof(*sf), &flags);
-        CHECK(sf == (small_frame_t*)ctx->inline_frame_ptr);
+        CHECK(sf == (small_frame_t*)inline_ptr);
         CHECK(ctx->arena.current == NULL && ctx->arena.live == 0u);
         sf->tag = a->id;
         atomic_fetch_add_explicit(&a->inline_ok, 1u, memory_order_relaxed);
@@ -279,7 +281,7 @@ static void test_direct_task_alloc_and_remote_free(void) {
     /* Ensure non-scheduled task ctx_create keeps bump-slab contiguous layout. */
     keel_task_ctx_t* ctx = keel_task_ctx_create(64u * 1024u);
     CHECK(ctx != NULL);
-    CHECK(ctx->inline_frame_enabled == 0u && ctx->inline_frame_ptr == NULL);
+    CHECK(ctx->inline_frame_enabled == 0u && keel_task_ctx_inline_frame(ctx) == NULL);
     uint32_t f1 = 0, f2 = 0;
     void* p1 = keel_task_frame_alloc(ctx, 100u, &f1);
     void* p2 = keel_task_frame_alloc(ctx, 100u, &f2);
