@@ -770,7 +770,7 @@ fn check_loan_exclusivity(hir: TypedHir, bs: BorrowState, closures: bool, blocks
                 let target = edges.index_get(e)
                 if active.index_get(target) == k { continue }
                 let next = events.index_get(target)
-                if next.binding == loan.holder && next.defines { continue }
+                if next.binding == loan.holder && next.defines && !next.partial { continue }
                 a_mut.index_set(target, k)
                 queue.push(target)
             }
@@ -920,7 +920,7 @@ fn check_loans_across_suspend(hir: TypedHir, bs: BorrowState,
                 let target = edges.index_get(e)
                 if active.index_get(target) == k { continue }
                 let next = bs.cfg_events.index_get(target)
-                if next.binding == loan.holder && next.defines { continue }
+                if next.binding == loan.holder && next.defines && !next.partial { continue }
                 a_mut.index_set(target, k)
                 queue.push(target)
             }
@@ -2117,7 +2117,7 @@ fn check_mut_loan_across_suspend(blocks: DomainVec[HirSourceBlock], edges: Domai
                     let target = edges.index_get(e)
                     if active.index_get(target) == k { continue }
                     let next = events.index_get(target)
-                    if next.binding == loan.holder && next.defines { continue }
+                    if next.binding == loan.holder && next.defines && !next.partial { continue }
                     a_mut.index_set(target, k)
                     queue.push(target)
                 }
@@ -11304,49 +11304,24 @@ fn commit_assign_ownership(hir: TypedHir, mut bs: BorrowState, st: HirStmt) -> B
                     hir_type_contains_borrowed_slice(hir, rhs.type_id, 0)
                 record_escape_links(hir, bs, lhs_root, rhs_e, projected, st.span)
             }
-            if record_assign_def && (is_projected_assign || !record_cfg_store) && prev_owners.len() == 0 {
-                collect_local_direct_owners(hir, bs, lhs_root, prev_owners)
-            }
             let assign_blk = bs.emit_cfg_event(HirLifetimeEvent {
                 projection: 0, owner_field: 0, field_root: -1, line: 0, col: 0,
                 binding: hir_i64(lhs_root),
                 defines: record_assign_def,
+                partial: is_projected_assign,
                 reads: false,
                 invalidates: true
             })
             let _ = record_place_access(hir, bs, lhs_e, assign_blk, true)
-            let prev_cl_len = bs.closure_loans.len()
             if records_callable {
                 record_closure_loans(hir, bs, lhs_root, rhs_e, assign_blk)
             }
-            // Projected writes do not overwrite sibling fields or elements, so
-            // reissue both previous direct loans and sibling closure loans.
-            if record_assign_def && is_projected_assign {
-                let mut pci: i64 = 0
-                while pci < prev_cl_len {
-                    let old_cl = bs.closure_loans.index_get(pci)
-                    if old_cl.holder == hir_i64(lhs_root) && old_cl.issued != assign_blk {
-                        bs.closure_loans.push(HirLoan {
-                            projection: old_cl.projection,
-                            origin: if old_cl.origin > 0 { old_cl.origin } else { old_cl.issued },
-                            merged_origin: old_cl.merged_origin,
-                            holder: old_cl.holder,
-                            owner: old_cl.owner,
-                            issued: assign_blk
-                        })
-                        if pci < bs.closure_places.len() {
-                            bs.closure_places.push(bs.closure_places.index_get(pci))
-                        }
-                    }
-                    pci += 1
-                }
-            }
-            if (has_new_owners || (is_projected_assign && record_assign_def)) && prev_owners.len() > 0 {
-                let lhs_root_ty = hir.locals.index_get(hir_i64(lhs_root)).type_id
-                bs_record_loans_for_holder_list(hir, bs, lhs_root, prev_owners, assign_blk, HIR_NONE,
-                    hir_type_is_mut_slice_view_depth(hir, lhs_root_ty, 0))
-            }
             if has_new_owners {
+                if !is_projected_assign && prev_owners.len() > 0 {
+                    let lhs_root_ty = hir.locals.index_get(hir_i64(lhs_root)).type_id
+                    bs_record_loans_for_holder_list(hir, bs, lhs_root, prev_owners, assign_blk, HIR_NONE,
+                        hir_type_is_mut_slice_view_depth(hir, lhs_root_ty, 0))
+                }
                 bs_record_loans_for_holder_list(hir, bs, lhs_root, new_owners, assign_blk, rhs_e,
                     expr_creates_mut_slice_loan(hir, rhs_e, rhs.type_id))
             }

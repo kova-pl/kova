@@ -265,10 +265,24 @@ fn lw_visited_contains(visited: DomainVec[u32], tid: TypeId) -> bool {
     return false
 }
 
-fn lw_type_is_bitwise_copy(hir: TypedHir, tid: TypeId, depth: i64, visited: DomainVec[u32]) -> bool {
+fn lw_param_has_bound(hir: TypedHir, ctx: HirResolveContext, caller_fn_id: DefId,
+                      is_impl_owner: bool, impl_id: DefId, param_idx: u32, trait_id: DefId) -> bool {
+    if trait_id == HIR_NONE { return false }
+    if is_impl_owner {
+        return owner_param_has_trait_bound(hir, ctx, caller_fn_id, true, param_idx, trait_id)
+    }
+    return bound_in_scope(hir, ctx, caller_fn_id, impl_id, param_idx, trait_id)
+}
+
+fn lw_type_is_bitwise_copy_ctx(hir: TypedHir, ctx: HirResolveContext, caller_fn_id: DefId,
+                               is_impl_owner: bool, impl_id: DefId, trait_id: DefId,
+                               tid: TypeId, depth: i64, visited: DomainVec[u32], allow_unbound_param: bool) -> bool {
     if depth > 32 || tid == HIR_NONE { return false }
     let r = hir.pool.type_row(tid)
-    if r.kind == HIR_TY_PARAM { return true }
+    if r.kind == HIR_TY_PARAM {
+        if allow_unbound_param { return true }
+        return lw_param_has_bound(hir, ctx, caller_fn_id, is_impl_owner, impl_id, r.first, trait_id)
+    }
     if tid == HIR_TID_VOID || tid == HIR_TID_BOOL || tid == HIR_TID_CHAR ||
        hir.pool.is_int(tid) || hir.pool.is_float(tid) ||
        r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT ||
@@ -277,16 +291,16 @@ fn lw_type_is_bitwise_copy(hir: TypedHir, tid: TypeId, depth: i64, visited: Doma
         return true
     }
     if r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_OPT {
-        return lw_type_is_bitwise_copy(hir, r.first, depth + 1, visited)
+        return lw_type_is_bitwise_copy_ctx(hir, ctx, caller_fn_id, is_impl_owner, impl_id, trait_id, r.first, depth + 1, visited, allow_unbound_param)
     }
     if r.kind == HIR_TY_RES {
-        return lw_type_is_bitwise_copy(hir, r.first, depth + 1, visited) &&
-               lw_type_is_bitwise_copy(hir, r.second, depth + 1, visited)
+        return lw_type_is_bitwise_copy_ctx(hir, ctx, caller_fn_id, is_impl_owner, impl_id, trait_id, r.first, depth + 1, visited, allow_unbound_param) &&
+               lw_type_is_bitwise_copy_ctx(hir, ctx, caller_fn_id, is_impl_owner, impl_id, trait_id, r.second, depth + 1, visited, allow_unbound_param)
     }
     if r.kind == HIR_TY_TUPLE {
         let mut i: i64 = 0
         while i < hir_i64(r.extra_len) {
-            if !lw_type_is_bitwise_copy(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), depth + 1, visited) {
+            if !lw_type_is_bitwise_copy_ctx(hir, ctx, caller_fn_id, is_impl_owner, impl_id, trait_id, hir.pool.extra_at(r.extra_start + hir_u32(i)), depth + 1, visited, allow_unbound_param) {
                 return false
             }
             i += 1
@@ -308,7 +322,7 @@ fn lw_type_is_bitwise_copy(hir: TypedHir, tid: TypeId, depth: i64, visited: Doma
                 let fd = hir.fields.index_get(hir_i64(td.field_start) + fi)
                 if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
                 let fty = if args.len() > 0 { hir_subst_type_list(hir, fd.type_id, args) } else { fd.type_id }
-                if !lw_type_is_bitwise_copy(hir, fty, depth + 1, visited) { ok = false; break }
+                if !lw_type_is_bitwise_copy_ctx(hir, ctx, caller_fn_id, is_impl_owner, impl_id, trait_id, fty, depth + 1, visited, allow_unbound_param) { ok = false; break }
             }
         } else if td.kind == HIR_TY_ENUM {
             for vi in 0..hir_i64(td.variant_len) {
@@ -316,7 +330,7 @@ fn lw_type_is_bitwise_copy(hir: TypedHir, tid: TypeId, depth: i64, visited: Doma
                 for pi in 0..hir_i64(vd.payload_len) {
                     let pty = hir.extra_u32.index_get(hir_i64(vd.payload_start) + pi)
                     let sty = if args.len() > 0 { hir_subst_type_list(hir, pty, args) } else { pty }
-                    if !lw_type_is_bitwise_copy(hir, sty, depth + 1, visited) { ok = false; break }
+                    if !lw_type_is_bitwise_copy_ctx(hir, ctx, caller_fn_id, is_impl_owner, impl_id, trait_id, sty, depth + 1, visited, allow_unbound_param) { ok = false; break }
                 }
                 if !ok { break }
             }
@@ -327,15 +341,24 @@ fn lw_type_is_bitwise_copy(hir: TypedHir, tid: TypeId, depth: i64, visited: Doma
     return false
 }
 
-fn lw_type_is_any_bit_pattern(hir: TypedHir, tid: TypeId, depth: i64, visited: DomainVec[u32]) -> bool {
+fn lw_type_is_bitwise_copy(hir: TypedHir, ctx: HirResolveContext, tid: TypeId, depth: i64, visited: DomainVec[u32]) -> bool {
+    return lw_type_is_bitwise_copy_ctx(hir, ctx, HIR_NONE, false, HIR_NONE, HIR_NONE, tid, depth, visited, true)
+}
+
+fn lw_type_is_any_bit_pattern_ctx(hir: TypedHir, ctx: HirResolveContext, caller_fn_id: DefId,
+                                  is_impl_owner: bool, impl_id: DefId, trait_id: DefId,
+                                  tid: TypeId, depth: i64, visited: DomainVec[u32], allow_unbound_param: bool) -> bool {
     if depth > 32 || tid == HIR_NONE { return false }
     let r = hir.pool.type_row(tid)
-    if r.kind == HIR_TY_PARAM { return true }
+    if r.kind == HIR_TY_PARAM {
+        if allow_unbound_param { return true }
+        return lw_param_has_bound(hir, ctx, caller_fn_id, is_impl_owner, impl_id, r.first, trait_id)
+    }
     if tid == HIR_TID_VOID || hir.pool.is_int(tid) || hir.pool.is_float(tid) {
         return true
     }
     if r.kind == HIR_TY_ARRAY {
-        return lw_type_is_any_bit_pattern(hir, r.first, depth + 1, visited)
+        return lw_type_is_any_bit_pattern_ctx(hir, ctx, caller_fn_id, is_impl_owner, impl_id, trait_id, r.first, depth + 1, visited, allow_unbound_param)
     }
     if r.kind == HIR_TY_STRUCT && r.def_id != HIR_NONE && hir_i64(r.def_id) < hir.types.len() {
         let td = hir.types.index_get(hir_i64(r.def_id))
@@ -353,7 +376,7 @@ fn lw_type_is_any_bit_pattern(hir: TypedHir, tid: TypeId, depth: i64, visited: D
             let fd = hir.fields.index_get(hir_i64(td.field_start) + fi)
             if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
             let fty = if args.len() > 0 { hir_subst_type_list(hir, fd.type_id, args) } else { fd.type_id }
-            if !lw_type_is_any_bit_pattern(hir, fty, depth + 1, visited) { ok = false; break }
+            if !lw_type_is_any_bit_pattern_ctx(hir, ctx, caller_fn_id, is_impl_owner, impl_id, trait_id, fty, depth + 1, visited, allow_unbound_param) { ok = false; break }
         }
         let _ = visited.pop()
         return ok
@@ -361,17 +384,26 @@ fn lw_type_is_any_bit_pattern(hir: TypedHir, tid: TypeId, depth: i64, visited: D
     return false
 }
 
-fn lw_type_is_no_padding(hir: TypedHir, target: HirTargetLayout, tid: TypeId, depth: i64, visited: DomainVec[u32]) -> bool {
+fn lw_type_is_any_bit_pattern(hir: TypedHir, ctx: HirResolveContext, tid: TypeId, depth: i64, visited: DomainVec[u32]) -> bool {
+    return lw_type_is_any_bit_pattern_ctx(hir, ctx, HIR_NONE, false, HIR_NONE, HIR_NONE, tid, depth, visited, true)
+}
+
+fn lw_type_is_no_padding_ctx(hir: TypedHir, ctx: HirResolveContext, caller_fn_id: DefId,
+                              is_impl_owner: bool, impl_id: DefId, trait_id: DefId,
+                              target: HirTargetLayout, tid: TypeId, depth: i64, visited: DomainVec[u32], allow_unbound_param: bool) -> bool {
     if depth > 32 || tid == HIR_NONE { return false }
     let r = hir.pool.type_row(tid)
-    if r.kind == HIR_TY_PARAM { return true }
+    if r.kind == HIR_TY_PARAM {
+        if allow_unbound_param { return true }
+        return lw_param_has_bound(hir, ctx, caller_fn_id, is_impl_owner, impl_id, r.first, trait_id)
+    }
     if tid == HIR_TID_VOID || tid == HIR_TID_BOOL || tid == HIR_TID_CHAR ||
        hir.pool.is_int(tid) || hir.pool.is_float(tid) ||
        r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT || r.kind == HIR_TY_FNPTR {
         return true
     }
     if r.kind == HIR_TY_ARRAY {
-        return lw_type_is_no_padding(hir, target, r.first, depth + 1, visited)
+        return lw_type_is_no_padding_ctx(hir, ctx, caller_fn_id, is_impl_owner, impl_id, trait_id, target, r.first, depth + 1, visited, allow_unbound_param)
     }
     if r.kind == HIR_TY_STRUCT && r.def_id != HIR_NONE && hir_i64(r.def_id) < hir.types.len() {
         let td = hir.types.index_get(hir_i64(r.def_id))
@@ -388,14 +420,20 @@ fn lw_type_is_no_padding(hir: TypedHir, target: HirTargetLayout, tid: TypeId, de
         let mut max_align: i64 = if !transparent && td.align > 0 { hir_i64(td.align) } else { 1 }
         let mut cursor: i64 = 0
         let mut sum_sizes: i64 = 0
+        let mut non_ghost_count: i64 = 0
+        let mut saw_param_field = false
         let mut ok = true
         visited.push(tid)
         for fi in 0..hir_i64(td.field_len) {
             let fd = hir.fields.index_get(hir_i64(td.field_start) + fi)
             if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
+            non_ghost_count += 1
             let fty = if args.len() > 0 { hir_subst_type_list(hir, fd.type_id, args) } else { fd.type_id }
-            if !lw_type_is_no_padding(hir, target, fty, depth + 1, visited) { ok = false; break }
-            if lw_type_has_param(hir, fty, 0) { continue }
+            if !lw_type_is_no_padding_ctx(hir, ctx, caller_fn_id, is_impl_owner, impl_id, trait_id, target, fty, depth + 1, visited, allow_unbound_param) { ok = false; break }
+            if lw_type_has_param(hir, fty, 0) {
+                saw_param_field = true
+                continue
+            }
             let (fs, natural) = builtin_layout_of_target(hir, target, fty, depth + 1)
             if natural <= 0 { ok = false; break }
             let mut fa = if packed && !transparent { 1 } else { natural }
@@ -408,10 +446,16 @@ fn lw_type_is_no_padding(hir: TypedHir, target: HirTargetLayout, tid: TypeId, de
             sum_sizes += fs
         }
         let _ = visited.pop()
-        if ok && builtin_align_up(cursor, max_align) != sum_sizes { ok = false }
+        if ok && !saw_param_field && builtin_align_up(cursor, max_align) != sum_sizes { ok = false }
+        // Multi-field non-packed structs with unresolved type params cannot prove zero padding.
+        if ok && !allow_unbound_param && saw_param_field && !packed && non_ghost_count > 1 { ok = false }
         return ok
     }
     return false
+}
+
+fn lw_type_is_no_padding(hir: TypedHir, ctx: HirResolveContext, target: HirTargetLayout, tid: TypeId, depth: i64, visited: DomainVec[u32]) -> bool {
+    return lw_type_is_no_padding_ctx(hir, ctx, HIR_NONE, false, HIR_NONE, HIR_NONE, target, tid, depth, visited, true)
 }
 
 pub fn validate_layout_witness_derives(hir: TypedHir, ctx: HirResolveContext) -> void {
@@ -443,7 +487,7 @@ pub fn validate_layout_witness_derives(hir: TypedHir, ctx: HirResolveContext) ->
                 for fi in 0..hir_i64(td.field_len) {
                     let fd = hir.fields.index_get(hir_i64(td.field_start) + fi)
                     if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
-                    if !lw_type_is_bitwise_copy(hir, fd.type_id, 0, visited) {
+                    if !lw_type_is_bitwise_copy(hir, ctx, fd.type_id, 0, visited) {
                         failed_msg = "field `" + hir.pool.sym_text(fd.name_sym) + "` of type `" +
                             hir.pool.canonical_type_key(fd.type_id) + "` is not BitwiseCopy"
                         break
@@ -454,7 +498,7 @@ pub fn validate_layout_witness_derives(hir: TypedHir, ctx: HirResolveContext) ->
                     let vd = hir.variants.index_get(hir_i64(td.variant_start) + vi)
                     for pi in 0..hir_i64(vd.payload_len) {
                         let pty = hir.extra_u32.index_get(hir_i64(vd.payload_start) + pi)
-                        if !lw_type_is_bitwise_copy(hir, pty, 0, visited) {
+                        if !lw_type_is_bitwise_copy(hir, ctx, pty, 0, visited) {
                             failed_msg = "variant payload of type `" + hir.pool.canonical_type_key(pty) + "` is not BitwiseCopy"
                             break
                         }
@@ -489,7 +533,7 @@ pub fn validate_layout_witness_derives(hir: TypedHir, ctx: HirResolveContext) ->
             for fi in 0..hir_i64(td.field_len) {
                 let fd = hir.fields.index_get(hir_i64(td.field_start) + fi)
                 if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
-                if !lw_type_is_any_bit_pattern(hir, fd.type_id, 0, visited) {
+                if !lw_type_is_any_bit_pattern(hir, ctx, fd.type_id, 0, visited) {
                     failed_ty = hir.pool.canonical_type_key(fd.type_id)
                     break
                 }
@@ -525,7 +569,7 @@ pub fn validate_layout_witness_derives(hir: TypedHir, ctx: HirResolveContext) ->
             for fi in 0..hir_i64(td.field_len) {
                 let fd = hir.fields.index_get(hir_i64(td.field_start) + fi)
                 if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
-                if !lw_type_is_no_padding(hir, ctx.target, fd.type_id, 0, visited) {
+                if !lw_type_is_no_padding(hir, ctx, ctx.target, fd.type_id, 0, visited) {
                     bad_reason = "contains padding (field `" + hir.pool.sym_text(fd.name_sym) + "` of type `" +
                         hir.pool.canonical_type_key(fd.type_id) + "`)"
                     break
@@ -564,29 +608,32 @@ pub fn validate_layout_witness_derives(hir: TypedHir, ctx: HirResolveContext) ->
     }
 }
 
-fn lw_concrete_impl_valid(hir: TypedHir, ctx: HirResolveContext, im: HirImplDef,
-                           trait_short: String, actual_ty: TypeId) -> bool {
+fn lw_concrete_impl_valid(hir: TypedHir, ctx: HirResolveContext, caller_fn_id: DefId,
+                           is_impl_owner: bool, owner_impl_id: DefId,
+                           im: HirImplDef, trait_id: DefId, trait_short: String, actual_ty: TypeId) -> bool {
     if hir.attributes.contains("$bad_lw$" + hir_fmt_i64(hir_i64(im.def_id))) {
         return false
     }
     if !str_eq(trait_short, "BitwiseCopy") && !str_eq(trait_short, "AnyBitPattern") && !str_eq(trait_short, "NoPadding") {
         return true
     }
+    // Layout witness traits are sealed (zero methods), so both local and
+    // imported impls on generic types must structurally validate the
+    // substituted fields/variants (and require bounds for unresolved params).
+    if im.method_len != 0 { return true }
     let arow = hir.pool.type_row(actual_ty)
     if arow.def_id == HIR_NONE || hir_i64(arow.def_id) >= hir.types.len() { return true }
     let td = hir.types.index_get(hir_i64(arow.def_id))
-    if !lw_is_derive_placeholder(hir, im, td) || td.type_param_len == 0 || lw_type_has_param(hir, actual_ty, 0) {
-        return true
-    }
+    if td.type_param_len == 0 { return true }
     let visited = DomainVec[u32].with_capacity(8)
     defer visited.destroy()
     if str_eq(trait_short, "BitwiseCopy") {
-        return lw_type_is_bitwise_copy(hir, actual_ty, 0, visited)
+        return lw_type_is_bitwise_copy_ctx(hir, ctx, caller_fn_id, is_impl_owner, owner_impl_id, trait_id, actual_ty, 0, visited, false)
     }
     if str_eq(trait_short, "AnyBitPattern") {
-        return lw_type_is_any_bit_pattern(hir, actual_ty, 0, visited)
+        return lw_type_is_any_bit_pattern_ctx(hir, ctx, caller_fn_id, is_impl_owner, owner_impl_id, trait_id, actual_ty, 0, visited, false)
     }
-    return lw_type_is_no_padding(hir, ctx.target, actual_ty, 0, visited)
+    return lw_type_is_no_padding_ctx(hir, ctx, caller_fn_id, is_impl_owner, owner_impl_id, trait_id, ctx.target, actual_ty, 0, visited, false)
 }
 
 pub fn validate_transparent_structs(hir: TypedHir, ctx: HirResolveContext) -> void {
@@ -3949,7 +3996,7 @@ fn comparison_bound_depth(hir: TypedHir, ctx: HirResolveContext, caller_fn_id: D
             }
             if im_matches {
                 let im_tshort = hir_last_dot_segment(hir.pool.sym_text(im.trait_sym))
-                if !lw_concrete_impl_valid(hir, ctx, im, im_tshort, actual_ty) {
+                if !lw_concrete_impl_valid(hir, ctx, caller_fn_id, is_impl_owner, HIR_NONE, im, trait_id, im_tshort, actual_ty) {
                     return false
                 }
                 return true
@@ -4451,7 +4498,7 @@ fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, calle
             }
             if im_matches {
                 let im_tshort = hir_last_dot_segment(hir.pool.sym_text(im.trait_sym))
-                if !lw_concrete_impl_valid(hir, ctx, im, im_tshort, actual_ty) {
+                if !lw_concrete_impl_valid(hir, ctx, caller_fn_id, impl_id != HIR_NONE, impl_id, im, trait_id, im_tshort, actual_ty) {
                     return false
                 }
                 return true

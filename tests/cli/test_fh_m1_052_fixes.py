@@ -154,6 +154,49 @@ fn main() {
             self.assertNotEqual(r_bad.returncode, 0, r_bad.stdout + r_bad.stderr)
             self.assertIn("error[E0210]", r_bad.stdout + r_bad.stderr)
 
+            # 4) Imported generic layout derive rejects invalid concrete specialization (R2-3).
+            prov_dir = root / "lwprov"
+            prov_dir.mkdir()
+            (prov_dir / "lib.kova").write_text(
+                """package lwprov
+@repr(.c)
+@derive(AnyBitPattern)
+pub struct ImpBits[T] { pub x: T }
+""",
+                encoding="utf-8",
+            )
+            imp_bad = root / "imp_lw_bad.kova"
+            imp_bad.write_text(
+                """package main
+import lwprov.{ImpBits}
+import std.mem.{AnyBitPattern}
+fn need_abp[T: AnyBitPattern](v: T) { let _ = v }
+fn main() { need_abp(ImpBits[bool] { x: true }) }
+""",
+                encoding="utf-8",
+            )
+            r_imp = self._run_kova(["check", str(imp_bad)], root)
+            self.assertNotEqual(r_imp.returncode, 0, r_imp.stdout + r_imp.stderr)
+            self.assertIn("error[E0210]", r_imp.stdout + r_imp.stderr)
+
+            # 5) Unconstrained generic forwarding cannot bypass layout witness bound (R2-4).
+            fwd_bad = root / "fwd_lw_bad.kova"
+            fwd_bad.write_text(
+                """package main
+import std.mem.{AnyBitPattern}
+@repr(.c)
+@derive(AnyBitPattern)
+struct Bits[T] { x: T }
+fn need_abp[T: AnyBitPattern](v: T) { let _ = v }
+fn fwd[T](v: Bits[T]) { need_abp(v) }
+fn main() { fwd[bool](Bits[bool] { x: true }) }
+""",
+                encoding="utf-8",
+            )
+            r_fwd = self._run_kova(["check", str(fwd_bad)], root)
+            self.assertNotEqual(r_fwd.returncode, 0, r_fwd.stdout + r_fwd.stderr)
+            self.assertIn("error[E0210]", r_fwd.stdout + r_fwd.stderr)
+
     def test_m1_bug2_ctfe_rodata_struct_abi_layout(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fh_m1_bug2_") as td:
             root = Path(td)
@@ -298,8 +341,8 @@ fn main() {
     let mut xs = Vec[i64].new()
     xs.push(1)
     let mut h = Holder { view: xs.as_slice(), flag: Flag { ok: false } }
-    h.flag = Flag { ok: true }
     xs.push(2)
+    h.flag = Flag { ok: true }
     assert_eq(h.view[0], 1)
 }
 """,
@@ -312,12 +355,12 @@ fn main() {
     def test_m1_bug4_slice_send_sync_deep_wrapper_chain(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fh_m1_bug4_") as td:
             root = Path(td)
-            decls = "\n".join(f"struct W{i}[T] {{ next: W{i + 1}[T] }}" for i in range(18))
+            decls = "\n".join(f"struct W{i}[T] {{ next: W{i + 1}[T] }}" for i in range(36))
             src = root / "deep_send.kova"
             src.write_text(
                 f"""package main
 {decls}
-struct W18[T] {{ view: []T }}
+struct W36[T] {{ view: []T }}
 struct Boxed {{ w: W0[send once fn() -> void] }}
 fn require_send[T: Send](v: T) {{ let _ = v }}
 fn bad(b: Boxed) {{ require_send(b) }}

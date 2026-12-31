@@ -256,24 +256,30 @@ pub fn select_value[T](p: Pair, tag: T) -> i64 { return p.b }
 
     def test_kgt3_high_expression_flag_round_trip(self):
         self.write("main.kova", """package main
-import provider.{repeat_sum}
+import provider.{slice_mid_sum}
 fn main() {
-    print_i64(repeat_sum[bool](7, true))
+    let xs: [5]i64 = [1, 10, 20, 30, 5]
+    print_i64(slice_mid_sum[bool](xs.as_slice(), true))
 }
 """)
         self.write("provider/lib.kova", """package provider
-pub fn repeat_sum[T](x: i64, tag: T) -> i64 {
-    let arr: [4]i64 = [x; 4]
+pub fn slice_mid_sum[T](xs: []i64, tag: T) -> i64 {
+    let mid = xs[1..4]
     let _ = tag
-    return arr[0] + arr[1] + arr[2] + arr[3]
+    return mid[0] + mid[1] + mid[2]
 }
 """)
         flags = ("--backend=llvm", "--release")
-        self.build(flags, ["28"])
+        self.build(flags, ["60"])
         sidecar, = (self.cache / "m22-qdb-rel").glob("provider-*.exports")
         data = sidecar.read_bytes()
         self.assertEqual(data[:6], b"KQEX\x08\x00")
         self.assertIn(b"KGT3", data)
+        # Warm consumer edit must hydrate the exported KGT3 template and keep matching output.
+        main = (self.root / "main.kova").read_text()
+        self.write("main.kova", main.replace("20, 30", "25, 35"))
+        trace = self.build(flags, ["70"])
+        self.assertIn("recomputed=1 green=1", trace)
 
     def test_fallback_body_invalidation(self):
         self.write("main.kova", """package main

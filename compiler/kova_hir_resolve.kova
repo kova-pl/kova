@@ -3759,14 +3759,21 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
         }
     }
 
-    // Fixed-point propagation of composite needs_drop / HIR_TSEMA_UNIQUE and non-Copy across struct fields and enum variants.
+    // Fixed-point propagation of HIR_TSEMA_USES_TPARAM and composite markers
+    // across struct fields and enum variants using alternating sweeps; fail
+    // closed to non-Send if the safety cap is ever reached before convergence.
     let mut changed = true
     let mut iter_cap: i64 = 0
-    while changed && iter_cap < 32 {
+    let max_prop_iters: i64 = hir.types.len() * 2 + 32
+    while changed && iter_cap < max_prop_iters {
         changed = false
         iter_cap += 1
-        let mut ti: i64 = 0
-        while ti < hir.types.len() {
+        let rev = (iter_cap & 1) == 0
+        let total_prop = hir.types.len()
+        let mut step_p: i64 = 0
+        while step_p < total_prop {
+            let ti = if rev { total_prop - 1 - step_p } else { step_p }
+            step_p += 1
             let mut td = hir.types.index_get(ti)
             let check_unique = (td.sema_flags & HIR_TSEMA_UNIQUE) == 0
             let check_copy = (td.sema_flags & HIR_TSEMA_COPY) != 0
@@ -3854,7 +3861,21 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                     changed = true
                 }
             }
-            ti += 1
+        }
+    }
+    if changed {
+        let mut ti_pfc: i64 = 0
+        while ti_pfc < hir.types.len() {
+            let mut td_pfc = hir.types.index_get(ti_pfc)
+            if td_pfc.type_param_len > 0 && (td_pfc.sema_flags & HIR_TSEMA_SEND) != 0 {
+                td_pfc.sema_flags = td_pfc.sema_flags & ~HIR_TSEMA_SEND
+                let mut ts_pfc = hir.types
+                ts_pfc.index_set(ti_pfc, td_pfc)
+                let mut trow_pfc = hir.pool.type_row(td_pfc.type_id)
+                trow_pfc.sema_flags = td_pfc.sema_flags
+                hir.pool.update_type_row(td_pfc.type_id, trow_pfc)
+            }
+            ti_pfc += 1
         }
     }
 
