@@ -551,7 +551,8 @@ fn qbuild_prepare_pgo(mut cfg: QbuildBackendConfig, db: QueryDb, graph: QbuildGr
         let libs = lil_find_native_runtime_libs_for(host_llvm_default_roots_for(cfg.session), false, cfg.session)?
         let dir = host_path_dirname(libs.full)
         let mode = if cfg.pgo_use.is_some() { "use" } else { "train" }
-        let core = host_path_join(dir, "libkova_rt_core_" + mode + ".a")
+        let archive = host_path_join(dir, "libkova_rt_core_" + mode + ".a")
+        let core = if scan_file_exists(archive) { archive } else { host_path_join(dir, "kova_rt_core_" + mode + ".lib") }
         if scan_file_exists(core) {
             let bundle = qbuild_read_profile(host_path_join(dir, "kpgo/" + mode + "/runtime.kpgo"))?
             kpgo_add_runtime(mut all, bundle, target)?
@@ -596,8 +597,8 @@ fn qbuild_prepare_pgo(mut cfg: QbuildBackendConfig, db: QueryDb, graph: QbuildGr
     return Ok(order)
 }
 
-fn qbuild_publish_order(layout: NativePgoLayout, root: String) -> Result[String, String] {
-    let dir = host_path_join(root, "kpgo-layout")
+fn qbuild_publish_order(layout: NativePgoLayout, dir: String) -> Result[String, String] {
+    if dir == "" { return Err("kpgo: missing layout directory") }
     if !qbuild_ensure_dir(dir) { return Err("kpgo: cannot create layout directory") }
     let fs = BuildCacheFs.open(dir) catch { return Err("kpgo: cannot open layout directory") }
     defer fs.destroy()
@@ -6131,6 +6132,12 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             }
         }
     }
+    if driver_option(plan, "--pgo-layout") == Some("required") {
+        let Some(layout) = order else { return qbuild_err("kpgo: required linker ordering needs a native --pgo-use link") }
+        if !layout.supported || layout.ordered_symbols.len() == 0 {
+            return qbuild_err("kpgo: required linker ordering unavailable for this target or profile")
+        }
+    }
     if !str_eq(emit_cbpir_path, "") {
         let entry_art = db.pkg_artifacts.index_get(qdb_i64(graph.entry_pkg_id))
         if !entry_art.has_artifact { return qbuild_err("missing CBPIR artifact for --emit-cbpir") }
@@ -6255,8 +6262,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     }
     if let Some(layout) = order {
         if layout.supported && layout.ordered_symbols.len() > 0 {
-            let root = if cas_root != "" { cas_root } else { cfg.fallback_obj_dir }
-            backend_opts.order_file = qbuild_publish_order(layout, root) catch err { return qbuild_err(err) }
+            let dir = if cas_root != "" { host_path_join(cas_root, "kpgo-layout") } else { cfg.fallback_obj_dir }
+            backend_opts.order_file = qbuild_publish_order(layout, dir) catch err { return qbuild_err(err) }
             backend_opts.order_digest = layout.symbol_file_digest
             backend_opts.order_symbols = Some(layout.ordered_symbols)
         }

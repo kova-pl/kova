@@ -78,6 +78,17 @@ class Consumption(unittest.TestCase):
         pcs = [addresses[name] for name in desired]
         self.assertEqual(pcs, sorted(set(pcs)))
 
+    def test_uncached_required_order(self):
+        source = ROOT / "tests/pgo/use.kova"
+        self.train(source)
+        scratch = self.work / "tmp"
+        scratch.mkdir()
+        self.env.update(TMPDIR=str(scratch), TMP=str(scratch), TEMP=str(scratch))
+        flags = ("--no-cache", "--pgo-use=test.kpgo", "--pgo-layout=required")
+        self.invoke(self.build(source, "app", *flags))
+        self.assertFalse(list(scratch.glob("kova-m22-fb-*")))
+        self.compile(source, "out.ll", *flags, "--emit-llvm", error="required linker ordering")
+
     def test_layout_planner(self):
         self.invoke(self.build(HERE / "layout.kova", "layout", "--opt=0"))
 
