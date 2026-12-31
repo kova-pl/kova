@@ -1,0 +1,171 @@
+//! Regression tests for HashSet.drain() insertion order and post-drain reuse (S3).
+
+import std.collections.{HashSet}
+
+fn assert_vec_eq_i64(actual: []i64, expected: []i64) -> void {
+    assert_eq(actual.len(), expected.len())
+    let mut i = 0
+    while i < expected.len() {
+        assert_eq(actual[i], expected[i])
+        i += 1
+    }
+}
+
+fn assert_vec_eq_str(actual: []String, expected: []String) -> void {
+    assert_eq(actual.len(), expected.len())
+    let mut i = 0
+    while i < expected.len() {
+        assert_eq(actual[i], expected[i])
+        i += 1
+    }
+}
+
+@test("HashSet.drain empty set returns empty vec and remains usable")
+fn test_drain_empty() -> void {
+    let mut set = HashSet[i64].new()
+    let drained = set.drain()
+    defer drained.drop()
+    assert_eq(drained.len(), 0)
+    assert(set.is_empty())
+    assert_eq(set.len(), 0)
+
+    assert(set.insert(99))
+    assert_eq(set.len(), 1)
+    assert(set.contains(99))
+    let second = set.drain()
+    defer second.drop()
+    assert_vec_eq_i64(second.as_slice(), [99])
+    assert(set.is_empty())
+}
+
+@test("HashSet.drain singleton preserves element and leaves set empty")
+fn test_drain_singleton() -> void {
+    let mut set = HashSet[String].new()
+    assert(set.insert("only"))
+    let drained = set.drain()
+    defer drained.drop()
+    assert_vec_eq_str(drained.as_slice(), ["only"])
+    assert(set.is_empty())
+    assert(!set.contains("only"))
+}
+
+@test("HashSet.drain multi-element preserves exact insertion order")
+fn test_drain_multi_element_order() -> void {
+    let mut set = HashSet[i64].new()
+    assert(set.insert(30))
+    assert(set.insert(10))
+    assert(set.insert(50))
+    assert(set.insert(20))
+    assert(set.insert(40))
+
+    let drained = set.drain()
+    defer drained.drop()
+    assert_vec_eq_i64(drained.as_slice(), [30, 10, 50, 20, 40])
+    assert(set.is_empty())
+    assert_eq(set.len(), 0)
+
+    // Reuse drained set with new elements in a different order.
+    assert(set.insert(7))
+    assert(set.insert(3))
+    assert(set.insert(9))
+    let drained2 = set.drain()
+    defer drained2.drop()
+    assert_vec_eq_i64(drained2.as_slice(), [7, 3, 9])
+    assert(set.is_empty())
+}
+
+@test("HashSet.drain preserves insertion order after deletion, reinsertion, and duplicates")
+fn test_drain_after_delete_reinsert_duplicate() -> void {
+    let mut set = HashSet[String].new()
+    assert(set.insert("alpha"))
+    assert(set.insert("beta"))
+    assert(set.insert("gamma"))
+    assert(set.insert("delta"))
+
+    // Duplicate insert keeps original position and returns false.
+    assert(!set.insert("beta"))
+    assert(!set.insert("alpha"))
+
+    // Order-preserving remove of middle element, then reinsert at tail.
+    assert(set.remove("beta"))
+    assert(!set.remove("beta"))
+    assert(set.insert("beta"))
+    assert(set.remove("alpha"))
+    assert(set.insert("epsilon"))
+
+    let drained = set.drain()
+    defer drained.drop()
+    assert_vec_eq_str(drained.as_slice(), ["gamma", "delta", "beta", "epsilon"])
+    assert(set.is_empty())
+
+    // Drained set is reusable including previously deleted/reinserted keys.
+    assert(set.insert("alpha"))
+    assert(set.insert("beta"))
+    let reused = set.drain()
+    defer reused.drop()
+    assert_vec_eq_str(reused.as_slice(), ["alpha", "beta"])
+    assert(set.is_empty())
+}
+
+@test("HashSet.drain preserves insertion order across table growth and holes")
+fn test_drain_after_table_growth() -> void {
+    let mut set = HashSet[i64].new()
+    let mut i = 0
+    while i < 300 {
+        let key = (i * 37) % 1000
+        assert(set.insert(key))
+        i += 1
+    }
+    // Duplicate insertions must not disturb positions.
+    let mut d = 0
+    while d < 300 {
+        if d % 5 == 0 {
+            assert(!set.insert((d * 37) % 1000))
+        }
+        d += 1
+    }
+    // Delete every 3rd element (leaving holes) and reinsert a subset at tail.
+    let mut r = 0
+    while r < 300 {
+        if r % 3 == 0 {
+            assert(set.remove((r * 37) % 1000))
+        }
+        r += 1
+    }
+    assert(set.insert((0 * 37) % 1000))
+    assert(set.insert((9 * 37) % 1000))
+
+    let drained = set.drain()
+    defer drained.drop()
+    assert_eq(drained.len(), 202)
+    assert(set.is_empty())
+    assert_eq(set.len(), 0)
+
+    let mut pos = 0
+    let mut j = 0
+    while j < 300 {
+        if j % 3 != 0 {
+            assert_eq(drained[pos], (j * 37) % 1000)
+            pos += 1
+        }
+        j += 1
+    }
+    assert_eq(drained[200], 0)
+    assert_eq(drained[201], (9 * 37) % 1000)
+
+    // Verify drained set can grow and drain again cleanly.
+    let mut k = 100
+    while k < 140 {
+        assert(set.insert(k))
+        k += 1
+    }
+    let again = set.drain()
+    defer again.drop()
+    assert_eq(again.len(), 40)
+    assert(set.is_empty())
+    let mut m = 0
+    while m < 40 {
+        assert_eq(again[m], 100 + m)
+        m += 1
+    }
+}
