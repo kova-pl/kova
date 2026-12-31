@@ -175,7 +175,13 @@ fn tv_definitions(ir: String, bodies: DomainMap[String, String]) -> Result[void,
         let at = find_byte_offset(body, " @", 0) ?? { continue }
         let args = find_byte_offset(body, "(", at + 2) ?? { continue }
         let symbol = byte_slice(body, at + 2, args)
-        if starts_with(symbol, "\"") { continue }
+        if starts_with(symbol, "\"") {
+            let plain = byte_slice(symbol, 1, byte_len(symbol) - 1)
+            if contains(plain, "\\") { continue }
+            let normalized = byte_slice(body, 0, at + 2) + plain + byte_slice(body, args, byte_len(body))
+            if bodies.insert(plain, normalized).is_some() { return Err("TV: duplicate quoted definition") }
+            continue
+        }
         if bodies.insert(symbol, body).is_some() { return Err("TV: duplicate definition " + symbol) }
     }
     return Ok(void)
@@ -210,6 +216,7 @@ fn tv_observe(pool: CbpirInternPool, pod: CbpirPod, bodies: DomainMap[String, St
     defer expected.drop()
     let folded = DomainVec[bool].new()
     defer folded.drop()
+    let mut assertions: i64 = 0
     let mut overflow: i64 = 0
     let mut bounds: i64 = 0
     let mut options: i64 = 0
@@ -231,6 +238,9 @@ fn tv_observe(pool: CbpirInternPool, pod: CbpirPod, bodies: DomainMap[String, St
         let ins = pool.insts.index_get(builtin.to[i64](pod.insts_start) + i)
         let op = ins.opcode
         if op == CBPIR_OP_LET || op == CBPIR_OP_VAR || op == CBPIR_OP_CONST || op == CBPIR_OP_RETURN || op == CBPIR_OP_WITH_EXPR { continue }
+        if op == CBPIR_OP_ASSERT { assertions += 1; continue }
+        if op == CBPIR_OP_EQ || op == CBPIR_OP_NE || op == CBPIR_OP_LT || op == CBPIR_OP_LE ||
+            op == CBPIR_OP_GT || op == CBPIR_OP_GE { continue }
         if op == CBPIR_OP_SLICE_INDEX || op == CBPIR_OP_ARRAY_GET {
             let needs_check = (ins.flags & CBPIR_FLAG_INBOUNDS) == 0
             let idx = pool.extra_u32.index_get(builtin.to[i64](ins.op0) + 3)
@@ -297,6 +307,10 @@ fn tv_observe(pool: CbpirInternPool, pod: CbpirPod, bodies: DomainMap[String, St
         cursor = part.rest
         let line = trim(part.value)
         if line != "" && !starts_with(line, ";") { lines.push(line) }
+    }
+    if tv_count(lines, ", label %assert.fail.") != assertions ||
+       tv_count(lines, "call void @keel_trap_with_kind(i32 8,") != assertions {
+        return Err("TV: missing assertion guard in " + symbol)
     }
     if !tv_index_guards(lines, indexes) { return Err("TV: misplaced bounds guard in " + symbol) }
     let mut n: i64 = 0

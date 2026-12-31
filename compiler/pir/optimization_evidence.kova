@@ -1,0 +1,153 @@
+//! Lowering-local evidence. A phase snapshot records stable function and
+//! pod-local operation identities, never absolute offsets into the pool.
+package stage1.pir.optimization_evidence
+
+import stage1.pir.cbpir_format
+import stage1.pir.coro_certificate.{coro_pod_digest}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.bytes.{domain_byte_string}
+import std.crypto.{blake3_hex, blake3_hex_bytes}
+import std.text.{byte_len, byte_slice, ends_with, find_byte_offset, starts_with}
+
+pub struct RemovedOperation {
+    pub function: u32,
+    pub local: u32,
+    pub symbol: String,
+    pub kind: String,
+    pub authority: String,
+    pub origin: String,
+    pub phase: i64,
+    pub before: String,
+    pub after: String,
+}
+
+// Inventory checked operations too. An instruction that silently becomes a
+// copy or disappears has no flag for the removal decoder to discover.
+fn check_kind(ins: CbpirInst) -> String {
+    if ins.opcode == CBPIR_OP_ASSERT { return "assert" }
+    if ins.opcode == CBPIR_OP_ORELSE { return "option.some" }
+    if ins.opcode == CBPIR_OP_EXTRACT || (ins.flags & CBPIR_IF_FP) != 0 { return "" }
+    return cbpir_operation_kind(ins.opcode, ins.op2)
+}
+
+pub struct EvidenceTrace {
+    checked: DomainMap[String, i64],
+    pods: DomainMap[String, String],
+    pub phases: DomainVec[String],
+    pub removed: DomainMap[String, RemovedOperation],
+    pub consumed: DomainMap[String, String],
+}
+
+impl EvidenceTrace {
+    pub fn new() -> EvidenceTrace {
+        return EvidenceTrace { checked: DomainMap[String, i64].new(), pods: DomainMap[String, String].new(),
+            phases: DomainVec[String].new(), removed: DomainMap[String, RemovedOperation].new(),
+            consumed: DomainMap[String, String].new() }
+    }
+
+    pub fn drop(self) {
+        self.checked.drop()
+        self.pods.drop()
+        self.phases.drop()
+        self.removed.drop()
+        self.consumed.drop()
+    }
+
+    pub fn snapshot(self, pool: CbpirInternPool, phase: i64) -> Result[void, String] {
+        if self.phases.len() != phase || phase > 5 { return Err("evidence: phase out of order") }
+        let bytes = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false)?
+        defer bytes.drop()
+        let digest = blake3_hex_bytes(domain_byte_string(bytes))
+        let sites = DomainMap[String, String].new()
+        defer sites.drop()
+        if phase == 1 {
+            for i in 0..self.consumed.iter_len() {
+                let slot = self.consumed.iter_get(i)
+                if sites.insert(slot.value, slot.key).is_some() { return Err("evidence: duplicate site") }
+            }
+        }
+        let seen = DomainMap[String, bool].new()
+        defer seen.drop()
+        let next = DomainMap[String, i64].new()
+        defer next.drop()
+        let certificates = DomainMap[String, bool].new()
+        defer certificates.drop()
+        for pod in pool.pods {
+            let fid = pod.fn_id
+            let fd = pool.funcs.index_get(builtin.to[i64](fid))
+            let symbol = pool.sym_str(fd.link_sym)
+            let mut parent = symbol
+            if phase == 1 {
+                if let Some(pos) = find_byte_offset(symbol, "$fv$", 0) { parent = byte_slice(symbol, 0, pos) }
+            }
+            let clone = parent != symbol
+            if phase == 5 && ends_with(symbol, "$sl_resume") {
+                parent = byte_slice(symbol, 0, byte_len(symbol) - byte_len("$sl_resume"))
+            }
+            let before = self.pods.get(f"{phase - 1}/" + parent) ?? ""
+            let after = coro_pod_digest(pool, pod)
+            if after == "" { return Err("evidence: malformed pod") }
+            let _ = self.pods.insert(f"{phase}/" + symbol, after)
+            for i in 0..builtin.to[i64](pod.insts_len) {
+                let at = builtin.to[i64](pod.insts_start) + i
+                let ins = pool.insts.index_get(at)
+                let kind = cbpir_removed_operation(ins)
+                let id = f"{fid}/{i}"
+                let check = if kind == "" { check_kind(ins) } else { kind }
+                if check == "" { continue }
+                // The structured passes preserve local indices. Admission
+                // can omit a fallback subtree and splitting moves the body
+                // into a resume function. Compare multiplicity at those joins.
+                // Source position narrows the inventory at these joins. It
+                // never confers authority to remove a check.
+                let mut suffix = "/" + check
+                if (phase <= 1 || phase >= 4) && ins.span_id < pod.spans_len {
+                    let span = pool.spans.index_get(builtin.to[i64](pod.spans_start) + builtin.to[i64](ins.span_id))
+                    suffix = suffix + f"/{span.file_id}/{span.line}/{span.col}"
+                }
+                let source = if phase == 1 || phase == 5 { parent + suffix } else { id + "/" + check }
+                let prior = self.checked.get(source) ?? 0
+                if !clone && prior > 0 {
+                    if prior == 1 { let _ = self.checked.remove(source) }
+                    else { let _ = self.checked.insert(source, prior - 1) }
+                }
+                if kind == "" {
+                    let key = if phase == 0 || phase == 4 { symbol + suffix } else { id + "/" + check }
+                    let _ = next.insert(key, (next.get(key) ?? 0) + 1)
+                    continue
+                }
+                let origin = blake3_hex(f"{symbol}/{i}/{kind}/{ins.type_id}/{ins.op0}/{ins.op1}/{ins.op2}/{ins.flags}")
+                if seen.insert(id, true).is_some() { return Err("evidence: duplicate removal") }
+                if let Some(old) = self.removed.get(id) {
+                    if old.origin != origin { return Err("evidence: changed operation") }
+                    continue
+                }
+                let authority = if phase == 1 { sites.remove(id) ?? "" } else { pool.check_certificates.get(at) ?? "" }
+                if phase != 1 && (byte_len(authority) != 73 || certificates.insert(authority, true).is_some()) {
+                    return Err("evidence: invalid or duplicate certificate")
+                }
+                if phase == 0 || phase == 2 || authority == "" || (phase < 5 && !clone && prior == 0) ||
+                   ((phase == 3 || phase == 4) && !starts_with(authority, "RangeBCE/")) ||
+                   (phase == 5 && !starts_with(authority, "CoroCert/")) {
+                    return Err("evidence: orphan removal at " + id)
+                }
+                let _ = self.removed.insert(id, RemovedOperation { function: fid, local: builtin.truncate[u32](i),
+                    symbol: symbol, kind: kind, authority: authority, origin: origin, phase: phase, before: before, after: after })
+            }
+        }
+        if !sites.is_empty() || seen.len() != self.removed.len() { return Err("evidence: lost operation") }
+        if !self.checked.is_empty() { return Err("evidence: checked operation disappeared") }
+        for i in 0..next.iter_len() {
+            let entry = next.iter_get(i)
+            let _ = self.checked.insert(entry.key, entry.value)
+        }
+        self.phases.push(digest)
+        return Ok(void)
+    }
+
+    pub fn reconcile(self, count: i64) -> Result[void, String] {
+        if self.phases.len() != 6 || self.removed.len() != count { return Err("evidence: removal count mismatch") }
+        return Ok(void)
+    }
+}

@@ -3,15 +3,17 @@
 //! Orchestrates module/decl/vtable/pod emission and exposes `hir_emit_cbpir*`.
 package stage1.pir.hir_to_cbpir
 
+import stage1.pir.optimization_evidence.{EvidenceTrace}
 import stage1.pir.pco_plan.{EntryVariantPlan, EntryVariant}
 import stage1.pir.cbpir_emit.{PCO_VIEW}
 import stage1.pir.pco_verified_facts.{pco_hir_fn_fingerprint}
 import stage1.kova_hir_region_effect.{HirVisit, WriteSetSummary, effect_walk, empty_write_set, walk_hir_effects}
 import stage1.kova_hir_model.{HIR_CONTRACT_REQUIRES, HIR_EXPR_CALL, HIR_EFLAG_BUILTIN}
-import stage1.pir.cbpir_format.{CBPIR_FN_MULTIVERSION, CBPIR_FN_SL_ENTRY, CBPIR_FN_NOINLINE,
+import stage1.pir.cbpir_format.{CBPIR_FN_MULTIVERSION, CBPIR_FN_SL_ENTRY, CBPIR_FN_NOINLINE, CBPIR_LOCAL_SHARED_MONO,
     CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CALL, CBPIR_OP_MUST_TAIL_CALL, CBPIR_OP_FN_ADDR,
     CBPIR_OP_CLOSURE, CBPIR_OP_ADDRESS_OF, CBPIR_IF_AUX_A}
 import std.crypto.{blake3_hex}
+import std.bytes.bytesize.{ByteSize}
 import stage1.pir.cbpir_places.{cbpir_index_writes}
 import stage1.pir.abi_table.{abi_wire_flags}
 import stage1.kova_hir_model.{
@@ -56,6 +58,7 @@ import stage1.pir.cleanup_verify.{cleanup_check_lowered, cleanup_record_guards}
 import stage1.pir.pir_range_bce.{pir_range_bce_pool}
 import stage1.pir.multiversion.{pir_multiversion_pool}
 import stage1.pir.verify_types.{verify_types}
+import stage1.storage.region.{ScopeArena, REGION_BUDGET_PACKAGE}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
@@ -1087,12 +1090,25 @@ pub fn hir_emit_cbpir_with_cleanup_check(hir: TypedHir, file_paths: DomainVec[St
                                         emit_contracts: bool, verify_cleanup: bool) -> Result[DomainBytes, String] {
     let consumed = DomainMap[String, String].new()
     defer consumed.drop()
-    return hir_emit_recorded(hir, file_paths, compute_blake3, emit_contracts, verify_cleanup, consumed)
+    // Large monolithic packages can exhaust the DAG's pass arena before
+    // committing the final pods. Keep their lowering scratch package-local.
+    // Only the independently owned serialized bytes leave this scope.
+    if hir.exprs.len() > 100000 {
+        // The structured pool, split bodies and certificate replay coexist
+        // until serialization. Bound each by one package budget.
+        let region = ScopeArena.new_package_with_budget("cbpir.large_package",
+            ByteSize.b(3 * REGION_BUDGET_PACKAGE))
+        return with (mem: region.mgr()) {
+            hir_emit_recorded(hir, file_paths, compute_blake3, emit_contracts, verify_cleanup, consumed, None, false)
+        }
+    }
+    return hir_emit_recorded(hir, file_paths, compute_blake3, emit_contracts, verify_cleanup, consumed, None, false)
 }
 
 pub fn hir_emit_recorded(hir: TypedHir, file_paths: DomainVec[String], compute_blake3: bool,
                           emit_contracts: bool, verify_cleanup: bool,
-                          consumed: DomainMap[String, String]) -> Result[DomainBytes, String] {
+                          consumed: DomainMap[String, String], trace: Option[EvidenceTrace],
+                          baseline: bool) -> Result[DomainBytes, String] {
     if hir.error_count() > 0 {
         let first = hir.diags.items.index_get(0)
         return Err("hir_to_cbpir: cannot emit CBPIR from TypedHir with error [" + first.code + "] " + first.msg)
@@ -1169,9 +1185,20 @@ pub fn hir_emit_recorded(hir: TypedHir, file_paths: DomainVec[String], compute_b
     defer guards.drop()
     h2c_plan_entries(ctx, entry_fn_id)?
     h2c_emit_function_pods(mut ctx, guards)?
-    cbpir_preopt_pool(ctx.pool)?
-    pir_range_bce_pool(ctx.pool)?
-    cbpir_opt_bce_pool(ctx.pool)?
+    if let Some(t) = trace {
+        if baseline {
+            t.snapshot(ctx.pool, 0)?
+            return ctx.pool.serialize(ctx.mod_flags, pkg_name_sym, entry_fn_id, false)
+        }
+        t.snapshot(ctx.pool, 1)?
+    }
+    let checked_only = hir.attributes.contains("$fv.checked")
+    if !checked_only { cbpir_preopt_pool(ctx.pool)? }
+    if let Some(t) = trace { t.snapshot(ctx.pool, 2)? }
+    if !checked_only { pir_range_bce_pool(ctx.pool)? }
+    if let Some(t) = trace { t.snapshot(ctx.pool, 3)? }
+    if !checked_only { cbpir_opt_bce_pool(ctx.pool)? }
+    if let Some(t) = trace { t.snapshot(ctx.pool, 4)? }
     pir_multiversion_pool(ctx.pool)?
 
     // Validate the structured bindings before the splitter assigns frame
@@ -1187,6 +1214,7 @@ pub fn hir_emit_recorded(hir: TypedHir, file_paths: DomainVec[String], compute_b
     // M23: run backend-agnostic coroutine splitter directly on the pool so
     // functions calling runtime suspend primitives (e.g. keel_coro_yield,
     // keel_sync_chan_send/recv, keel_vthread_join) always emit $sl_init/$sl_resume.
+    if checked_only { let _ = ctx.pool.check_certificates.insert(-1, "checked") }
     ctx.mod_flags = pir_coro_split_pool_with_cleanup_check(ctx.pool, ctx.mod_flags, verify_cleanup)?
     verify_types(ctx.pool) catch msg { return Err("post-split " + msg) }
 
@@ -1232,6 +1260,7 @@ pub fn hir_emit_recorded(hir: TypedHir, file_paths: DomainVec[String], compute_b
     }
 
     h2c_check_routes(ctx)?
+    if let Some(t) = trace { t.snapshot(ctx.pool, 5)? }
     return ctx.pool.serialize(ctx.mod_flags, pkg_name_sym, entry_fn_id, compute_blake3)
 }
 
@@ -1297,6 +1326,9 @@ fn h2c_plan_entries(ctx: H2cCtx, entry: u32) -> Result[void, String] {
     for c in hir.contracts {
         let fid = c.owner_id
         if c.kind != HIR_CONTRACT_REQUIRES || ctx.discharged.contains(hir_i64(fid)) { continue }
+        // Rule A discharges the original entry. S5 selects Rule C only
+        // for private concrete instantiations with their own link symbol.
+        if !hir.concrete_instances.contains(hir_i64(fid)) { continue }
         let ops = DomainVec[String].new()
         defer ops.drop()
         for i in 0..hir.attributes.iter_len() {
@@ -1310,7 +1342,7 @@ fn h2c_plan_entries(ctx: H2cCtx, entry: u32) -> Result[void, String] {
         if original == entry || f.is_method || f.is_poly_witness || fd.export_sym != CBPIR_NONE ||
            (fd.flags & (CBPIR_FN_MULTIVERSION | CBPIR_FN_MAY_SUSPEND | CBPIR_FN_SL_ENTRY |
             CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI | CBPIR_FN_IMPORTED | CBPIR_FN_EXTERN |
-            CBPIR_FN_PINNED | CBPIR_FN_NOINLINE)) != 0 { return Err("unsupported discharged entry") }
+            CBPIR_FN_PINNED | CBPIR_FN_NOINLINE | CBPIR_LOCAL_SHARED_MONO)) != 0 { return Err("unsupported discharged entry") }
         let edges = DomainVec[String].new()
         defer edges.drop()
         let summaries = DomainVec[WriteSetSummary].new()

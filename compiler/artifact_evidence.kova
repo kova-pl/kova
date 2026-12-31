@@ -1,0 +1,382 @@
+//! Bind a replay of the authenticated lowering to the file actually published.
+package kova_stage1
+
+import direct_backend.{direct_emit_recorded, direct_resolve_target}
+import stage1.direct_common.direct_types.{DirectLowerOptions}
+import stage1.direct_common.direct_tv.{direct_result_key}
+import stage1.pir.cbpir_format.{cbpir_decode_to_pool, CBPIR_TY_U32, CBPIR_TY_U64, CBPIR_TY_I32, CBPIR_TY_I64}
+import kova_query_graph
+import kova_query_model.{qdb_i64}
+import kova_query_scan.{str_less}
+import driver_stdio.{bmeta_quote}
+import kova_obs_sidecar.{kova_obs_extract_exe_sym_doc, kova_obs_sym_drop}
+import llvm_ir_lower.{LilLowerOptions, lil_lower_pir_blob_to_ll}
+import llvm_ir_tv.{tv_emission_id, tv_validate_operations}
+import stage1.build_dag_json.{build_canonical_json}
+import stage1.pir.cbpir_emit.{pco_slot}
+import stage1.pir.hir_to_cbpir.{hir_emit_recorded}
+import stage1.pir.optimization_evidence.{EvidenceTrace, RemovedOperation}
+import stage1.verify.proof_admission.{prepare_snapshot}
+import stage1.verify.proof_api
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.bytes.{DomainBytes, domain_byte_string}
+import std.collections.{Vec}
+import std.crypto.{blake3_hex, blake3_hex_bytes}
+import std.text.{byte_len, byte_slice, starts_with, find_byte_offset}
+import std.fmt.{Buf}
+
+pub struct ArtifactEvidence {
+    pub removals: i64,
+    pub rows: DomainVec[OptimizationEvidenceRow],
+    pub objects: DomainVec[String],
+    pub plans: DomainVec[String],
+    pub inputs: DomainVec[String],
+    pub outputs: DomainVec[String],
+    pub phases: DomainVec[String],
+    pub abi: String,
+    pub target: String,
+}
+
+impl ArtifactEvidence {
+    pub fn new() -> ArtifactEvidence {
+        return ArtifactEvidence { removals: 0, objects: DomainVec[String].new(), rows: DomainVec[OptimizationEvidenceRow].new(), plans: DomainVec[String].new(),
+            inputs: DomainVec[String].new(), outputs: DomainVec[String].new(), phases: DomainVec[String].new(),
+            abi: "", target: "" }
+    }
+
+    pub fn drop(self) {
+        self.objects.drop()
+        self.rows.drop()
+        self.plans.drop()
+        self.inputs.drop()
+        self.outputs.drop()
+        self.phases.drop()
+    }
+}
+
+fn target_field(ir: String, name: String) -> Result[String, String] {
+    let prefix = "target " + name + " = \""
+    let pos = find_byte_offset(ir, prefix, 0) ?? { return Err("missing LLVM target") }
+    let start = pos + byte_len(prefix)
+    let end = find_byte_offset(ir, "\"", start) ?? { return Err("invalid LLVM target") }
+    return Ok(byte_slice(ir, start, end))
+}
+
+fn evidence_row(removal: RemovedOperation, plan: String,
+                input: String, abi: String) -> OptimizationEvidenceRow {
+    let why = if removal.phase == 1 { JustificationKind.VerifiedVC }
+        else if removal.phase == 5 { JustificationKind.CoroCert } else { JustificationKind.RangeBCE }
+    let check = if removal.kind == "index" { RemovedCheck.InBounds } else if removal.kind == "option.some" {
+        RemovedCheck.IsSome
+    } else { RemovedCheck.NoOverflow }
+    let cert = if removal.phase == 1 { "" } else {
+        byte_slice(removal.authority, byte_len(removal.authority) - 64, byte_len(removal.authority))
+    }
+    let before = removal.before
+    let after = removal.after
+    let op = synthetic_operation_id(before, cert, builtin.to[i64](removal.local), removal.origin)
+    let id = tv_emission_id(input, plan, op, removal.function, removal.local)
+    return OptimizationEvidenceRow { build_id: "", code_epoch: "", concrete_fn_id: blake3_hex(removal.symbol),
+        operation_id: op, original_check: check, justification_kind: why, proof_vc_key: "", cert_digest: cert,
+        assumption_digest: "", opt_kind: removal.kind, backend: "llvm", tv_coverage: TvCoverage.Uncovered,
+        site_key: "", function_key: "", entry_authority_digest: "", original_pod_digest: before,
+        transformed_pod_digest: after, cbpir_function_id: removal.function, cbpir_instruction_id: removal.local,
+        emitted_operation_id: id, target_abi_digest: abi, backend_location: removal.symbol + f"/{removal.local}",
+        validation_receipt_digest: "" }
+}
+
+// Match backend result IDs within their defining symbol. Do not infer
+// correspondence from arithmetic order or accept a second candidate.
+fn native_rows(blob: DomainBytes, triple: String, entry: bool,
+               mut rows: Vec[OptimizationEvidenceRow]) -> Result[String, String] {
+    let target = direct_resolve_target(triple)?
+    let receipts = DomainVec[DirectOperationReceipt].new()
+    defer receipts.drop()
+    let obj = direct_emit_recorded(blob, DirectLowerOptions { target: target, source_name: "cgu.kova",
+        emit_entry: entry, export_only: false, shard_fns: None }, receipts) catch err {
+        return Err(err.message_for(target.error_prefix()))
+    }
+    defer obj.drop()
+    let digest = blake3_hex_bytes(domain_byte_string(obj))
+    let (pool, _) = cbpir_decode_to_pool(blob)?
+    defer pool.destroy()
+    let by_result = DomainMap[String, DirectOperationReceipt].new()
+    defer by_result.drop()
+    for r in receipts {
+        if by_result.insert(r.operation_id, r).is_some() { return Err("ambiguous machine interval") }
+    }
+    for i in 0..rows.len() {
+        let row = rows.as_slice()[i]
+        let fd = pool.funcs.index_get(qdb_i64(row.cbpir_function_id))
+        let pod = pool.pods.index_get(qdb_i64(fd.pod_index))
+        let ins = pool.insts.index_get(qdb_i64(pod.insts_start) + qdb_i64(row.cbpir_instruction_id))
+        let symbol = pool.sym_str(fd.link_sym)
+        let ty = pool.types.index_get(qdb_i64(ins.type_id)).kind
+        let width: i64 = if ty == CBPIR_TY_I32 || ty == CBPIR_TY_U32 { 32 }
+            else if ty == CBPIR_TY_I64 || ty == CBPIR_TY_U64 { 64 } else { 0 }
+        let signed = ty == CBPIR_TY_I32 || ty == CBPIR_TY_I64
+        let id = direct_result_key(symbol, qdb_i64(ins.result_id), ins.opcode)
+        let r = by_result.remove(id) ?? { return Err("no native interval for " + symbol) }
+        if r.validation != TvCoverage.Validated || r.byte_digest != digest || r.symbol != symbol ||
+            width == 0 || r.check_kind != f"{ins.opcode}/{width}/{signed}/false" { return Err("unsupported native sequence") }
+        rows.as_mut_slice()[i].backend = "direct"
+        rows.as_mut_slice()[i].backend_location = symbol + "/" + r.section + f"/{r.start_offset}/{r.end_offset}"
+        rows.as_mut_slice()[i].tv_coverage = r.validation
+        rows.as_mut_slice()[i].validation_receipt_digest = blake3_hex(row.emitted_operation_id + r.emitted_operation_id +
+            r.byte_digest + r.relocation_digest + r.instruction_digest)
+    }
+    return Ok(digest)
+}
+
+// Append only after all comparisons succeed. Failed attempts cannot leak
+// provisional rows into a checked retry.
+pub fn artifact_collect(mut evidence: ArtifactEvidence, db: QueryDb, pid: u32, opts: LilLowerOptions,
+                        direct: bool, native_target: String) -> Result[void, String] {
+    let idx = qdb_i64(pid)
+    let he = db.pkg_hirs.index_get(idx)
+    let art = db.pkg_artifacts.index_get(idx)
+    if !he.has_hir || !art.has_artifact || he.error_count != 0 { return Err("missing evidence inputs") }
+    let paths = DomainVec[String].new()
+    defer paths.drop()
+    for id in db.pkgs.index_get(idx).file_ids { paths.push(db.files.index_get(qdb_i64(id)).path) }
+    let trace = EvidenceTrace.new()
+    defer trace.drop()
+    let contracts = db.config().emit_contracts
+    let baseline = hir_emit_recorded(he.hir, paths, false, contracts, false, trace.consumed, Some(trace), true)?
+    defer baseline.drop()
+    let mut view = he.hir
+    let attrs = DomainMap[String, String].new()
+    defer attrs.drop()
+    for i in 0..he.hir.attributes.iter_len() {
+        let pair = he.hir.attributes.iter_get(i)
+        let _ = attrs.insert(pair.key, pair.value)
+    }
+    let current = db.query_pco_plan(pid)
+    let mut plan = blake3_hex("checked/" + trace.phases.index_get(0))
+    if let Some(p) = current {
+        if !prepare_snapshot(he.hir, p.snapshot, contracts, attrs) { return Err("stale or quarantined proof") }
+        plan = p.receipt
+    }
+    view.attributes = attrs
+    let expected = hir_emit_recorded(view, paths, false, contracts, false, trace.consumed, Some(trace), false)?
+    defer expected.drop()
+    if !expected.eq(art.cbpir_bytes) { return Err("CBPIR replay mismatch") }
+    let input = blake3_hex_bytes(domain_byte_string(expected))
+    let mut rows = Vec[OptimizationEvidenceRow].new()
+    let mut object_digest = ""
+    let mut triple = native_target
+    let mut abi = blake3_hex(native_target)
+    if trace.removed.len() > 0 {
+        if direct && native_target == "" { return Err("native object coverage unavailable") }
+        let mut ir = ""
+        if !direct {
+            let rendered = lil_lower_pir_blob_to_ll(expected, opts)
+            if rendered.diagnostic != "" { return Err(rendered.diagnostic) }
+            ir = rendered.ll
+            triple = target_field(ir, "triple")?
+            abi = blake3_hex(triple + "/" + target_field(ir, "datalayout")?)
+        }
+        if evidence.abi != "" && evidence.abi != abi { return Err("mixed evidence targets") }
+        if let Some(p) = current {
+            for i in 0..p.snapshot.len() {
+                let diag = p.snapshot.diagnostic(i)
+                let item = diag.evidence
+                let site = item.fact.site_key
+                let slot = pco_slot(item.function_id, item.hir_site_id, starts_with(site.operation_kind, "update."))
+                let location = trace.consumed.remove(slot) ?? { return Err("unconsumed proof") }
+                let removal = trace.removed.get(location) ?? { return Err("missing emitted operation") }
+                if removal.authority != slot || removal.kind != site.operation_kind { return Err("site mismatch") }
+                let mut row = evidence_row(removal, plan, input, abi)
+                row.function_key = item.fact.function_key.format()
+                row.concrete_fn_id = blake3_hex(key_field(row.function_key) + key_field(removal.symbol))
+                row.operation_id = site.operation_id
+                row.site_key = site.format()
+                row.proof_vc_key = item.fact.proof_vc_key.format()
+                row.entry_authority_digest = diag.entry_digest
+                row.assumption_digest = blake3_hex(key_field(diag.entry_digest) + key_field(site.control_flow_context))
+                row.emitted_operation_id = tv_emission_id(input, plan, site.operation_id, removal.function, removal.local)
+                rows.push(row)
+            }
+        }
+        for i in 0..trace.removed.iter_len() {
+            let removal = trace.removed.iter_get(i).value
+            if removal.phase != 1 { rows.push(evidence_row(removal, plan, input, abi)) }
+        }
+        if direct {
+            object_digest = native_rows(expected, triple, opts.entry, mut rows)?
+        } else {
+            let receipts = tv_validate_operations(expected, art.cbpir_bytes, plan, rows, opts, ir)?
+            if receipts.len() != rows.len() { return Err("missing operation receipt") }
+            for i in 0..rows.len() {
+                let r = receipts.as_slice()[i]
+                if r.coverage != TvCoverage.Validated { return Err("unsupported LLVM operation " + r.operation_id) }
+                rows.as_mut_slice()[i].tv_coverage = r.coverage
+                rows.as_mut_slice()[i].validation_receipt_digest = blake3_hex(r.input_digest + r.output_digest +
+                    r.target_abi_digest + r.emitted_operation_id + r.operand_digest + r.guard_digest)
+            }
+        }
+    }
+    trace.reconcile(rows.len())?
+    if let Some(p) = current {
+        if p.snapshot.revoked() || p.snapshot.len() > rows.len() { return Err("invalidated proof snapshot") }
+    }
+    if rows.len() > 0 { evidence.abi = abi; evidence.target = triple }
+    evidence.removals += trace.removed.len()
+    if object_digest != "" { evidence.objects.push(object_digest) }
+    for row in rows.as_slice() { evidence.rows.push(row) }
+    evidence.plans.push(plan)
+    evidence.inputs.push(blake3_hex_bytes(domain_byte_string(baseline)))
+    evidence.outputs.push(input)
+    evidence.phases.extend(trace.phases)
+    return Ok(void)
+}
+
+fn check_name(check: RemovedCheck) -> String {
+    if check == RemovedCheck.NoOverflow { return "NO_OVERFLOW" }
+    return if check == RemovedCheck.InBounds { "INBOUNDS" } else { "IS_SOME" }
+}
+
+fn row_less(a: OptimizationEvidenceRow, b: OptimizationEvidenceRow) -> bool {
+    return str_less(a.concrete_fn_id + a.operation_id + a.emitted_operation_id + check_name(a.original_check) + a.backend,
+                    b.concrete_fn_id + b.operation_id + b.emitted_operation_id + check_name(b.original_check) + b.backend)
+}
+
+fn combined(values: DomainVec[String]) -> String {
+    if values.len() == 1 { return values.index_get(0) }
+    let mut buf = Buf.new()
+    defer buf.drop()
+    for v in values { buf.append(key_field(v)) }
+    return blake3_hex(buf.finish())
+}
+
+fn image_identity(path: String, digest: String) -> String {
+    let doc = kova_obs_extract_exe_sym_doc(path, "") catch { return "blake3:" + digest }
+    let h = doc.hdr
+    kova_obs_sym_drop(move doc)
+    if h.build_id_kind == 0 || h.build_id_len == 0 || h.build_id_len > 32 { return "blake3:" + digest }
+    let digits = "0123456789abcdef"
+    let mut id = f"{h.build_id_kind}:"
+    for i in 0..builtin.to[i64](h.build_id_len) {
+        let b = builtin.to[i64](h.build_id[i])
+        id = id + byte_slice(digits, b / 16, b / 16 + 1) + byte_slice(digits, b % 16, b % 16 + 1)
+    }
+    return id
+}
+
+// Invalidate the artifact and its revision before re-entering the normal
+// package query so that partitioning, ABI checks and cache keys are rebuilt.
+pub fn artifact_retry_checked(db: QueryDb, pid: u32) -> Result[void, String] {
+    db.clear_proof_facts(pid)
+    let idx = qdb_i64(pid)
+    let _ = db.pkg_hirs.index_get(idx).hir.attributes.insert("$fv.checked", "1")
+    let mut arts = db.pkg_artifacts
+    let mut art = arts.index_get(idx)
+    if art.has_artifact {
+        art.cbpir_bytes.drop()
+        art.has_artifact = false
+        art.meta.verified_at = 0
+        arts.index_set(idx, art)
+    }
+    let _ = db.query_pkg_artifact(pid)?
+    return Ok(void)
+}
+
+fn row_json(row: OptimizationEvidenceRow, build: String, epoch: String) -> String {
+    let reason = if row.justification_kind == JustificationKind.VerifiedVC { "VerifiedVC" }
+        else if row.justification_kind == JustificationKind.RangeBCE { "RangeBCE" } else { "CoroCert" }
+    let check = check_name(row.original_check)
+    let mut b = Buf.new()
+    defer b.drop()
+    b.append("{\"build_id\":" + bmeta_quote(build))
+    b.append(",\"code_epoch\":" + bmeta_quote(epoch))
+    b.append(",\"justification_kind\":" + bmeta_quote(reason))
+    b.append(",\"original_check\":" + bmeta_quote(check))
+    b.append(",\"concrete_fn_id\":" + bmeta_quote(row.concrete_fn_id))
+    b.append(",\"operation_id\":" + bmeta_quote(row.operation_id))
+    b.append(",\"proof_vc_key\":" + bmeta_quote(row.proof_vc_key))
+    b.append(",\"cert_digest\":" + bmeta_quote(row.cert_digest))
+    b.append(",\"assumption_digest\":" + bmeta_quote(row.assumption_digest))
+    b.append(",\"opt_kind\":" + bmeta_quote(row.opt_kind))
+    b.append(",\"backend\":" + bmeta_quote(row.backend))
+    b.append(",\"site_key\":" + bmeta_quote(row.site_key))
+    b.append(",\"function_key\":" + bmeta_quote(row.function_key))
+    b.append(",\"entry_authority_digest\":" + bmeta_quote(row.entry_authority_digest))
+    b.append(",\"original_pod_digest\":" + bmeta_quote(row.original_pod_digest))
+    b.append(",\"transformed_pod_digest\":" + bmeta_quote(row.transformed_pod_digest))
+    b.append(",\"emitted_operation_id\":" + bmeta_quote(row.emitted_operation_id))
+    b.append(",\"target_abi_digest\":" + bmeta_quote(row.target_abi_digest))
+    b.append(",\"backend_location\":" + bmeta_quote(row.backend_location))
+    b.append(",\"validation_receipt_digest\":" + bmeta_quote(row.validation_receipt_digest))
+    b.append(",\"cbpir_function_id\":" + f"{row.cbpir_function_id}")
+    b.append(",\"cbpir_instruction_id\":" + f"{row.cbpir_instruction_id}")
+    b.append(",\"tv_coverage\":\"validated\"}")
+    return b.finish()
+}
+
+pub fn artifact_manifest(e: ArtifactEvidence, path: String, bytes: DomainBytes, compiler: String,
+                         target: String, config: String, llvm_only: bool) -> Result[String, String] {
+    let artifact = blake3_hex_bytes(domain_byte_string(bytes))
+    let build = if llvm_only { "blake3:" + artifact } else { image_identity(path, artifact) }
+    let plan = combined(e.plans)
+    let epoch = code_epoch_digest(build, artifact, plan, blake3_hex(config))
+    let n = e.rows.len()
+    if e.removals != n { return Err("unreconciled artifact removals") }
+    let triple = if e.target == "" { target } else { e.target }
+    let abi = if e.abi == "" { blake3_hex(triple) } else { e.abi }
+    if e.phases.len() != 6 * e.plans.len() { return Err("incomplete phase trace") }
+    e.rows.sort_by(row_less)
+    // Bind the admitted snapshot independently of the codegen plan. VC
+    // proofs have a VC key, only range and coroutine rows carry cert_digest.
+    let mut snapshot = Buf.new()
+    defer snapshot.drop()
+    for row in e.rows {
+        if row.justification_kind == JustificationKind.VerifiedVC {
+            snapshot.append(key_field(row.site_key) + key_field(row.proof_vc_key) + key_field(row.entry_authority_digest))
+        }
+    }
+    let mut b = Buf.new()
+    defer b.drop()
+    b.append("{\"schema\":\"kova.optimization-evidence.v1\"")
+    b.append(",\"build_id\":" + bmeta_quote(build))
+    b.append(",\"code_epoch\":" + bmeta_quote(epoch))
+    b.append(",\"compiler_digest\":" + bmeta_quote(compiler))
+    b.append(",\"target_triple\":" + bmeta_quote(triple))
+    b.append(",\"target_abi_digest\":" + bmeta_quote(abi))
+    b.append(",\"codegen_config_digest\":" + bmeta_quote(blake3_hex(config)))
+    b.append(",\"proof_snapshot_digest\":" + bmeta_quote(blake3_hex(snapshot.finish())))
+    b.append(",\"plan_digest\":" + bmeta_quote(plan))
+    b.append(",\"input_cbpir_digest\":" + bmeta_quote(combined(e.inputs)))
+    b.append(",\"output_cbpir_digest\":" + bmeta_quote(combined(e.outputs)))
+    b.append(",\"artifact_digest\":" + bmeta_quote(artifact))
+    b.append(",\"phase_digests\":[")
+    for i in 0..e.phases.len() {
+        if i != 0 { b.append(",") }
+        b.append(bmeta_quote(e.phases.index_get(i)))
+    }
+    b.append("],\"coverage\":{\"structured_cbpir\":\"validated\",\"lowered_llvm_ir\":")
+    b.append(if n > 0 && e.objects.len() == 0 { "\"validated\"" } else { "\"uncovered\"" })
+    b.append(",\"optimized_llvm_ir\":\"uncovered\",\"object\":")
+    b.append(if e.objects.len() > 0 { "\"validated\"" } else { "\"uncovered\"" })
+    b.append(",\"linked_image\":\"uncovered\"},\"object_digests\":[")
+    for i in 0..e.objects.len() {
+        if i != 0 { b.append(",") }
+        b.append(bmeta_quote(e.objects.index_get(i)))
+    }
+    b.append("]")
+    b.append(",\"removed_count\":" + f"{e.removals}" + ",\"validated_count\":" + f"{n}" + ",\"reconciled\":" + f"{n}")
+    b.append(",\"uncovered_count\":0,\"orphan_removed_checks\":0,\"duplicate_authorities\":0")
+    b.append(",\"stale_authorities\":0,\"quarantined_authorities\":0,\"uncovered_authorized_removals\":0,\"rows\":[")
+    for i in 0..n {
+        let row = e.rows.index_get(i)
+        if row.tv_coverage != TvCoverage.Validated || row.validation_receipt_digest == "" ||
+            (i > 0 && !row_less(e.rows.index_get(i - 1), row)) { return Err("duplicate or unsupported row") }
+        if i != 0 { b.append(",") }
+        b.append(row_json(row, build, epoch))
+    }
+    b.append("]}")
+    let canonical = build_canonical_json(b.finish())?
+    let digest = optimization_manifest_digest(canonical)
+    return build_canonical_json(byte_slice(canonical, 0, byte_len(canonical) - 1) +
+        ",\"manifest_digest\":" + bmeta_quote(digest) + "}")
+}

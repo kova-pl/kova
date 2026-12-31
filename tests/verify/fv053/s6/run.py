@@ -1,0 +1,128 @@
+"""Build and independently check FV-S6 sidecars with KOVA_BIN and Z3."""
+import ctypes
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+KOVA = Path(os.environ["KOVA_BIN"]).resolve()
+SOURCE = """package sample
+@ensures(result == 0)
+pub fn safe(x: i64) -> i64 { return x - x }
+@ensures(result == 0)
+pub fn other(y: i64) -> i64 { return y - y }
+fn main() {}
+"""
+
+
+def digest(data):
+    try:
+        from blake3 import blake3
+    except ImportError:
+        # A compiler-only build can use the runtime next to its bootstrap RSP.
+        root = Path(os.environ.get("KOVA_BACKEND_RSP", KOVA)).parent
+        lib = next(root.glob("libkova_rt.*dylib"), root / "libkova_rt.so")
+        function = ctypes.CDLL(str(lib)).kova_rt_blake3_hash
+        function.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p]
+        out = ctypes.create_string_buffer(32)
+        assert function(data, len(data), out) == 0
+        return out.raw.hex()
+    return blake3(data).hexdigest()
+
+
+def framed(*fields):
+    return digest("".join(f"{len(s.encode())}:{s}" for s in fields).encode())
+
+
+def canonical(doc):
+    return json.dumps(doc, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+class SidecarTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.source = self.root / "sample.kova"
+        self.source.write_text(SOURCE)
+
+    def build(self, name, count, *options):
+        out = self.root / name
+        result = subprocess.run(
+            [KOVA, "build", "--prove-stats", "--use-verified-facts=live",
+             *options, "--opt=0", "-o", out, self.source],
+            capture_output=True, text=True, timeout=240,
+            env=dict(os.environ, KOVA_VERIFY_CACHE_DIR=str(self.root / "proofs"),
+                     KOVA_GLOBAL_CACHE_DIR=str(self.root / "cache")))
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        self.assertIn(f"pco-stats: elided={count}\n", result.stderr)
+        self.assertIn(f"prove-stats: traps_eliminated={count} ", result.stderr)
+        raw = Path(str(out) + ".kova.opt-evidence.json").read_text()
+        doc = json.loads(raw)
+        self.assertEqual(raw, canonical(doc) + "\n")
+        self.assertEqual(doc["schema"], "kova.optimization-evidence.v1")
+        self.assertEqual(doc.pop("manifest_digest"), framed(doc["schema"], canonical(doc)))
+        self.assertEqual(doc["artifact_digest"], digest(out.read_bytes()))
+        self.assertEqual(doc["code_epoch"], framed("kova.code-epoch.v1", doc["build_id"],
+                         doc["artifact_digest"], doc["plan_digest"], doc["codegen_config_digest"]))
+        self.assertEqual(len(doc["phase_digests"]), 6)
+        for key in ("removed_count", "validated_count", "reconciled"):
+            self.assertEqual(doc[key], count)
+        for key in ("orphan_removed_checks", "duplicate_authorities", "stale_authorities",
+                    "quarantined_authorities", "uncovered_authorized_removals"):
+            self.assertEqual(doc[key], 0)
+        fields = ("concrete_fn_id", "operation_id", "emitted_operation_id", "original_check", "backend")
+        keys = [tuple(row[k] for k in fields) for row in doc["rows"]]
+        self.assertEqual(doc["proof_snapshot_digest"], framed(*(
+            row[key] for row in doc["rows"]
+            for key in ("site_key", "proof_vc_key", "entry_authority_digest"))))
+        self.assertEqual(len(keys), count)
+        self.assertEqual(keys, sorted(set(keys)))
+        for row in doc["rows"]:
+            self.assertEqual(row["code_epoch"], doc["code_epoch"])
+            self.assertEqual(row["build_id"], doc["build_id"])
+            self.assertEqual(row["tv_coverage"], "validated")
+            self.assertEqual(row["justification_kind"], "VerifiedVC")
+            self.assertEqual(row["original_check"], "NO_OVERFLOW")
+            self.assertNotEqual(row["original_pod_digest"], row["transformed_pod_digest"])
+            for key in ("validation_receipt_digest", "proof_vc_key", "entry_authority_digest"):
+                self.assertRegex(row[key], r"^[a-f0-9]{64}$")
+        self.assertEqual(doc["coverage"]["linked_image"], "uncovered")
+        return doc, result.stderr
+
+    def test_ir_replay_and_siblings(self):
+        first, _ = self.build("sample.ll", 2, "--emit-llvm")
+        self.assertEqual(first["build_id"], "blake3:" + first["artifact_digest"])
+        self.assertEqual(first["coverage"]["lowered_llvm_ir"], "validated")
+        self.assertEqual(self.build("sample.ll", 2, "--emit-llvm")[0], first)
+        self.source.write_text(SOURCE.replace("x - x", "x - 1"))
+        second, _ = self.build("sample.ll", 1, "--emit-llvm")
+        self.assertNotEqual(first["code_epoch"], second["code_epoch"])
+        self.assertIn("other", second["rows"][0]["backend_location"])
+        self.assertIn("llvm.ssub.with.overflow", (self.root / "sample.ll").read_text())
+
+    def test_checked_retry(self):
+        self.source.write_text("package sample\npub fn folded() -> i32 { return 1 + 2 }\nfn main() {}\n")
+        doc, log = self.build("fold.ll", 0, "--emit-llvm")
+        self.assertIn("PCO: retaining checks after", log)
+        self.assertEqual(doc["coverage"]["lowered_llvm_ir"], "uncovered")
+
+    def test_linked_file(self):
+        doc, _ = self.build("sample", 2, "--release")
+        self.assertTrue(doc["build_id"])
+        subprocess.run([self.root / "sample"], check=True, timeout=240)
+
+    def test_direct_object(self):
+        doc, _ = self.build("sample.o", 2, "--backend=direct-strict", "--emit-obj")
+        self.assertEqual(doc["coverage"]["object"], "validated")
+        self.assertEqual(doc["object_digests"], [doc["artifact_digest"]])
+        self.assertTrue(all(row["backend"] == "direct" for row in doc["rows"]))
+        obj = bytearray((self.root / "sample.o").read_bytes())
+        obj[int(doc["rows"][0]["backend_location"].split("/")[-2])] ^= 1
+        self.assertNotEqual(doc["artifact_digest"], digest(bytes(obj)))
+
+
+if __name__ == "__main__":
+    unittest.main()

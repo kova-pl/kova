@@ -6,6 +6,7 @@
 //! Debug ORC JITLink!
 package kova_stage1
 
+import artifact_evidence
 import proof_environment.{proof_triple, proof_layout, proof_semantics, proof_cache_root, build_proof_environment, compiler_proof_environment}
 import std.fs.{OsFs}
 import stage1.pgo.kpgo_codec.{kpgo_index, KpgoCounts, KpgoIndex}
@@ -5133,6 +5134,36 @@ fn qbuild_wire_json(hir: TypedHir, pkg: String) -> String {
     return json + "]}"
 }
 
+fn qbuild_tv_options(cfg: QbuildBackendConfig, target: LilTarget, is_entry: bool) -> LilLowerOptions {
+    return LilLowerOptions {
+        target: target, cpu: cfg.env.cpu, obs_mode: cfg.obs_mode,
+        entry: is_entry && !cfg.shared && !cfg.export_only && cfg.freestanding_archive == "",
+        wasm_layered: cfg.wasm_layered, freestanding_archive: cfg.freestanding_archive,
+        line_tables: cfg.wasm_debug || cfg.sanitizer != 0, sanitizer: cfg.sanitizer,
+        coro_mode: cfg.coro_mode,
+        optimized: cfg.opt_level > 0, size_level: cfg.opt_level,
+        split_dwarf_name: "", export_only: cfg.export_only, package_object: !is_entry,
+        coff_executable: false, bench_profile: false, tls_pic: false,
+    }
+}
+
+fn qbuild_write_evidence(e: ArtifactEvidence, path: String, cfg: QbuildBackendConfig,
+                         exe: String, llvm_only: bool) -> Result[void, String] {
+    let bytes = qbuild_read_file_bytes(path)?
+    defer bytes.drop()
+    let compiler = hfc_file_digest_cached(exe, "")?
+    let json = artifact_manifest(e, path, bytes, compiler, qbuild_resolve_direct_triple(cfg.target_triple),
+        cfg.codegen_mode, llvm_only)?
+    let sidecar = path + ".kova.opt-evidence.json"
+    let data = DomainBytes.from_str(json + "\n") catch { return Err("cannot allocate evidence manifest") }
+    defer data.drop()
+    let (dir, tmp) = qbuild_make_staged_output(sidecar, blake3_hex(json))?
+    defer qbuild_cleanup_staged_dir(dir)
+    qbuild_write_file_bytes(tmp, data)?
+    let _ = qbuild_atomic_install_output(dir, tmp, sidecar)?
+    return Ok(void)
+}
+
 fn qbuild_render_package_ll(db: QueryDb, pid: u32, is_entry: bool, target: LilTarget,
                             cfg: QbuildBackendConfig, validate: bool) -> Result[String, String] {
     let art = db.pkg_artifacts.index_get(qdb_i64(pid))
@@ -5148,16 +5179,7 @@ fn qbuild_render_package_ll(db: QueryDb, pid: u32, is_entry: bool, target: LilTa
         if cfg.opt_level > 0 || cfg.sanitizer != 0 { lil_cgu_optimize(loaded, cfg.opt_level, cfg.sanitizer)? }
         return lil_cgu_render_ir(loaded)
     }
-    let opts = LilLowerOptions {
-        target: target, cpu: cfg.env.cpu, obs_mode: cfg.obs_mode,
-        entry: is_entry && !cfg.shared && !cfg.export_only && cfg.freestanding_archive == "",
-        wasm_layered: cfg.wasm_layered, freestanding_archive: cfg.freestanding_archive,
-        line_tables: cfg.wasm_debug || cfg.sanitizer != 0, sanitizer: cfg.sanitizer,
-        coro_mode: cfg.coro_mode,
-        optimized: cfg.opt_level > 0, size_level: cfg.opt_level,
-        split_dwarf_name: "", export_only: cfg.export_only, package_object: !is_entry,
-        coff_executable: false, bench_profile: false, tls_pic: false,
-    }
+    let opts = qbuild_tv_options(cfg, target, is_entry)
     let result = lil_lower_pir_blob_to_ll(art.cbpir_bytes, opts)
     if result.diagnostic != "" { return Err(result.diagnostic) }
     if validate {
@@ -5314,6 +5336,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             proof_root, "", live)
     } else { None }
     let has_pco_facts = live || proof_env.is_some()
+    let record_evidence = plan.command == "build" && !sess.bootstrap_without_rt_core &&
+        (has_pco_facts || prove_stats || opt_level > 0 || driver_has_option(plan, "--release") || driver_has_option(plan, "--verify-llvm"))
     let mut validate_tv = live || driver_has_option(plan, "--verify-llvm")
     if let Some(path) = evidence {
         if !live && path != "off" {
@@ -5409,7 +5433,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     }
     // Top-level No-op Fastpath: before graph discovery, `.exports`/`.bpir` hydration, or CBPIR validation,
     // verify the cached build manifest (output stat + source dir mtimes + source file size/mtime/racy-hash + flags).
-    let cache_single_output = !has_pco_facts && !validate_tv && link_kind_early != 4 && !no_cache && !str_eq(cas_root, "")
+    let cache_single_output = !record_evidence && !has_pco_facts && !validate_tv && link_kind_early != 4 && !no_cache && !str_eq(cas_root, "")
     if plan.command == "build" && !prove_stats && !driver_has_option(plan, "--emit-llvm") && cache_single_output &&
        str_eq(emit_analysis_path, "") &&
        str_eq(emit_cbpir_path, "") && str_eq(keep_obj_path, "") && str_eq(emit_depfile_path, "") {
@@ -5460,7 +5484,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let cache_target = compiler_id + "\n" + qbuild_resolve_direct_triple(target_triple) +
         "\n" + proof_semantics(sess.share_generics)
     qdb_cfg.cache_salt = query_hash_fnv64(cache_target)
-    if !str_eq(emit_analysis_path, "") || validate_tv || has_pco_facts {
+    if !str_eq(emit_analysis_path, "") || validate_tv || has_pco_facts || record_evidence {
         qdb_cfg.max_artifact_entries = 0
         qdb_cfg.max_ast_entries = 0
         qdb_cfg.max_hir_entries = 0
@@ -5570,7 +5594,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     // Cross-backend CBPIR comparisons need the complete declaration table. Sparse
     // cached exports can omit or reorder otherwise unused imported methods.
     let parity_dump = emit_cbpir_path != "" && direct_backend != ""
-    let needs_hir = has_pco_facts || parity_dump || lint_std || !str_eq(emit_analysis_path, "") || validate_tv || inspect || metadata || ends_with(input, ".bmeta") || need_comptime_check_hir || graph.has_allow_unsafe
+    let needs_hir = record_evidence || has_pco_facts || parity_dump || lint_std || !str_eq(emit_analysis_path, "") || validate_tv || inspect || metadata || ends_with(input, ".bmeta") || need_comptime_check_hir || graph.has_allow_unsafe
     if !str_eq(qdb_cache_dir, "") && !needs_hir {
         let _hydrated = hydrate_db_from_cache(qdb_cache_dir, db, graph.topo_order) catch { 0 }
     }
@@ -5649,7 +5673,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     // to cold recompilation instead of failing late during object collection,
     // while keeping lazy BPIR hydration for pure check commands.
     exec_opts.lazy_bpir = !need_artifacts
-    if need_objects && !whole_program_prune && !validate_tv && !has_pco_facts {
+    if need_objects && !whole_program_prune && !validate_tv && !has_pco_facts && !record_evidence {
         exec_opts.has_lower_cb = true
         exec_opts.lower_cb = qbuild_lower_pkg_cb
         exec_opts.lower_ctx = cfg_addr
@@ -5754,8 +5778,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             return 1
         }
     }
+    let mut consumed: i64 = 0
     if has_pco_facts {
-        let mut consumed: i64 = 0
         if let Some(initial) = proof_env {
             // Discovery has now resolved the package FFI policy. Bind the same
             // effective target to every package and the object/link cache keys.
@@ -5765,7 +5789,13 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             env.guarded = db.config().emit_contracts
             for pid in graph.user_pkg_ids {
                 if qbuild_is_sysroot_pkg(db, pid) { continue }
-                let count = build_admit_package(db, pid, env, prove_stats) catch err { return qbuild_err(err) }
+                let count = build_admit_package(db, pid, env, prove_stats) catch err {
+                    if !record_evidence { return qbuild_err(err) }
+                    let _ = stage1_stderr("PCO: retaining checks after " + err + "\n")
+                    artifact_retry_checked(db, pid) catch retry { return qbuild_err("checked lowering failed: " + retry) }
+                    cfg.codegen_mode = cfg.codegen_mode + "\npco-checked=" + f"{pid}"
+                    continue
+                }
                 consumed += count
                 if count > 0 { validate_tv = true }
                 if let Some(snapshot) = db.query_pco_plan(pid) {
@@ -5773,7 +5803,6 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                 }
             }
         } else { let _ = stage1_stderr("PCO: solver unavailable, retaining checks\n") }
-        if prove_stats { let _ = stage1_stderr(f"pco-stats: elided={consumed}\n") }
     }
     if plan.command == "check" && !driver_has_option(plan, "--syntax-only") {
         cc_report = run_comptime_checks(db, input, locked_dep_roots)
@@ -5799,7 +5828,39 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             return 1
         }
     }
+    let ll_target = LilTarget {
+        kind: if str_starts_with(target_triple, "wasm64") { 3 } else if is_wasm_target { 2 } else { 1 },
+        triple: target_triple,
+        data_layout: ""
+    }
+    let mut manifest = ArtifactEvidence.new()
+    defer manifest.drop()
+    if record_evidence && need_artifacts {
+        for pid in graph.user_pkg_ids {
+            if qbuild_is_sysroot_pkg(db, pid) || (llvm_only && pid != graph.entry_pkg_id) { continue }
+            let opts = qbuild_tv_options(cfg, ll_target, !library_object && pid == graph.entry_pkg_id)
+            let direct = !emit_llvm && qbuild_direct_tag(cfg) != "llvm"
+            let native_target = if direct && qbuild_direct_eligible(cfg) && !cfg.hot_reload &&
+                !cfg.export_only && emit_obj && graph.user_pkg_ids.len() == 1 {
+                cfg.max_cgus = 1
+                abi_target
+            } else { "" }
+            artifact_collect(mut manifest, db, pid, opts, direct, native_target) catch err {
+                let _ = stage1_stderr("PCO: retaining checks after " + err + "\n")
+                if db.pkg_hirs.index_get(qdb_i64(pid)).hir.attributes.contains("$fv.checked") {
+                    return qbuild_err("checked evidence reconciliation failed: " + err)
+                }
+                if let Some(p) = db.query_pco_plan(pid) { consumed -= p.snapshot.len() }
+                artifact_retry_checked(db, pid) catch retry { return qbuild_err("checked lowering failed: " + retry) }
+                cfg.codegen_mode = cfg.codegen_mode + "\npco-checked=" + f"{pid}"
+                artifact_collect(mut manifest, db, pid, opts, direct, native_target) catch second {
+                    return qbuild_err("checked evidence reconciliation failed: " + second)
+                }
+            }
+        }
+    }
     if prove_stats {
+        if has_pco_facts { let _ = stage1_stderr(f"pco-stats: elided={consumed}\n") }
         let entry = db.pkg_artifacts.index_get(qdb_i64(graph.entry_pkg_id))
         if !entry.has_artifact { return qbuild_err("missing CBPIR artifact for --prove-stats") }
         let stats = pir_proof_stats(entry.cbpir_bytes) catch err { return qbuild_err(err) }
@@ -5851,11 +5912,6 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         if !entry_art.has_artifact { return qbuild_err("missing CBPIR artifact for --emit-cbpir") }
         qbuild_write_file_bytes(emit_cbpir_path, entry_art.cbpir_bytes) catch werr { return qbuild_err(werr) }
     }
-    let ll_target = LilTarget {
-        kind: if str_starts_with(target_triple, "wasm64") { 3 } else if is_wasm_target { 2 } else { 1 },
-        triple: target_triple,
-        data_layout: ""
-    }
     // Validation covers the rendered module, never the linked binary. Audit
     // live dependencies too, even when only the entry IR is being saved.
     if validate_tv && (emit_llvm || need_objects) {
@@ -5881,6 +5937,9 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                 let ir = DomainBytes.from_str(rendered) catch { return qbuild_err("cannot allocate LLVM output") }
                 defer ir.drop()
                 qbuild_write_file_bytes(output_early, ir) catch err { return qbuild_err(err) }
+                if record_evidence {
+                    qbuild_write_evidence(manifest, output_early, cfg, exe_path_early, true) catch err { return qbuild_err(err) }
+                }
             } else if !stage1_stdout(rendered) { return qbuild_err("cannot write LLVM output") }
         } else {
             if !qbuild_ensure_dir(emit_llvm_dir) { return qbuild_err("cannot create LLVM emission directory") }
@@ -6117,6 +6176,14 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         return host_run_inherited_with_env(exe_path, plan.args_start, if !str_eq(graph.project_root, "") { graph.project_root } else { "" }, sess.obs_runtime_dir, sanitize_mem, sanitize_quarantine, asan_opts_override)
     }
 
+    if manifest.objects.len() > 0 {
+        if objects.len() != 1 || manifest.objects.len() != 1 { return qbuild_err("unexpected native evidence shard") }
+        let published = qbuild_read_file_bytes(objects.index_get(0)) catch err { return qbuild_err(err) }
+        defer published.drop()
+        if blake3_hex_bytes(domain_byte_string(published)) != manifest.objects.index_get(0) {
+            return qbuild_err("native receipt does not match produced object")
+        }
+    }
     let output = output_early
     let link_kind: u32 = link_kind_early
     let out_abs = qbuild_canonical_output_path(output)
@@ -6308,6 +6375,9 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                 qbuild_write_noop_manifest(cas_root, mf_key_post, output, db, graph, cfg, link_kind, libraries_str, sess.rt_lib, rep.total_pkgs, objects.len(), installed_out_st)
             }
         }
+    }
+    if record_evidence {
+        qbuild_write_evidence(manifest, output, cfg, exe_path_early, false) catch err { return qbuild_err(err) }
     }
     if !str_eq(emit_depfile_path, "") {
         let df_buf = buf_new()
