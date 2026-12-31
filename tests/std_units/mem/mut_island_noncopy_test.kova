@@ -1,0 +1,117 @@
+//! Verifies `std.math.gcd_i64` contract-checked compilation and `MutIsland`
+//! ownership transfers for non-Copy roots (structs owning `Vec`/`String`).
+
+package std_mem_mut_island_noncopy_test
+
+import std.collections.{Vec}
+import std.math.{gcd_i64}
+import std.mem.{ArenaMgr, ByteSize, IslandCreateErr, MutIsland}
+
+pub struct CopyRoot {
+    pub id: i64,
+    pub tag: i64,
+}
+
+pub struct NonCopyRoot {
+    pub label: String,
+    pub items: Vec[i64],
+}
+
+@test("gcd_i64 matches exact unsigned magnitudes including edge cases")
+fn gcd_i64_edge_cases() -> void {
+    assert_eq(gcd_i64(0, 0), 0)
+    assert_eq(gcd_i64(84, 30), 6)
+    assert_eq(gcd_i64(-84, 30), 6)
+    assert_eq(gcd_i64(84, -30), 6)
+    assert_eq(gcd_i64(-84, -30), 6)
+    assert_eq(gcd_i64(-9223372036854775808, 0), 0x8000000000000000)
+}
+
+@test("MutIsland accepts non-Copy root by move via create_with_budget and set_root")
+fn mut_island_noncopy_budget_and_set_root() -> void {
+    let mut items = Vec[i64].with_capacity(2)
+    items.push(11)
+    items.push(31)
+    let payload = NonCopyRoot { label: "compiled", items: move items }
+    let island = MutIsland[NonCopyRoot].create_with_budget(ByteSize.b(65536), move payload)
+
+    let first = island.root()
+    assert_eq(first.label, "compiled")
+    assert_eq(first.items.len(), 2)
+    assert_eq(first.items.index_get(0) + first.items.index_get(1), 42)
+    first.items.drop()
+
+    let mut replacement_items = Vec[i64].with_capacity(1)
+    replacement_items.push(99)
+    let replacement = NonCopyRoot { label: "replaced", items: move replacement_items }
+    island.set_root(move replacement)
+
+    let frozen = island.freeze()
+    let thawed = frozen.try_thaw() catch {
+        assert_msg(false, "expected unique frozen island to thaw")
+        return
+    }
+    let second = thawed.root()
+    assert_eq(second.label, "replaced")
+    assert_eq(second.items.len(), 1)
+    assert_eq(second.items.index_get(0), 99)
+    second.items.drop()
+    thawed.drop()
+}
+
+@test("MutIsland try_create_with_budget handles non-Copy root on success and error")
+fn mut_island_noncopy_try_create_budget() -> void {
+    let mut too_small_items = Vec[i64].with_capacity(1)
+    too_small_items.push(7)
+    let too_small = NonCopyRoot { label: "tiny", items: move too_small_items }
+    let rejected = MutIsland[NonCopyRoot].try_create_with_budget(ByteSize.b(1), move too_small)
+    match move rejected {
+        Ok(bad) => {
+            bad.drop()
+            assert_msg(false, "expected BudgetExceeded")
+        },
+        Err(err) => {
+            assert(match err {
+                IslandCreateErr.BudgetExceeded => true,
+                IslandCreateErr.OutOfMemory => false,
+            })
+        },
+    }
+
+    let mut ok_items = Vec[i64].with_capacity(1)
+    ok_items.push(77)
+    let ok_root = NonCopyRoot { label: "ok", items: move ok_items }
+    let island = MutIsland[NonCopyRoot].try_create_with_budget(ByteSize.b(65536), move ok_root) catch {
+        assert_msg(false, "expected Ok island")
+        return
+    }
+    let got = island.root()
+    assert_eq(got.label, "ok")
+    assert_eq(got.items.index_get(0), 77)
+    got.items.drop()
+    island.drop()
+}
+
+@test("MutIsland supports non-Copy root via create_with_mgr and preserves Copy lvalue callers")
+fn mut_island_noncopy_mgr_and_copy_compat() -> void {
+    let mgr = ArenaMgr.create(ByteSize.b(65536))
+    defer mgr.destroy()
+
+    let mut items = Vec[i64].with_capacity(1)
+    items.push(123)
+    let root = NonCopyRoot { label: "mgr", items: move items }
+    let island = MutIsland[NonCopyRoot].create_with_mgr(mgr, move root)
+    let got = island.root()
+    assert_eq(got.label, "mgr")
+    assert_eq(got.items.index_get(0), 123)
+    got.items.drop()
+    island.drop()
+
+    // Copy lvalue without explicit `move` must continue to compile cleanly.
+    let copy_val = CopyRoot { id: 5, tag: 9 }
+    let copy_island = MutIsland[CopyRoot].create_with_budget(ByteSize.b(65536), copy_val)
+    assert_eq(copy_island.root().id, 5)
+    assert_eq(copy_island.root().tag, 9)
+    assert_eq(copy_val.id, 5)
+    copy_island.drop()
+}
