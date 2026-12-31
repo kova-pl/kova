@@ -754,3 +754,11 @@ function(kova_enable_csprng_fault_test target)
     target_sources(${target} PRIVATE $<TARGET_OBJECTS:kova_rt_os_crypto_fault_test_objects>)
     target_compile_definitions(${target} PRIVATE KEEL_CSPRNG_FAULT_INJECTION=1)
 endfunction()
+
+# Stage-1 remains linked against the normal archive. Only final application
+# links should use the selected variant through kova_rt_selected_core.
+set(KOVA_PGO_RUNTIME "normal" CACHE STRING "Application core archive (normal, train or use)")
+set_property(CACHE KOVA_PGO_RUNTIME PROPERTY STRINGS normal train use)
+set(KOVA_PGO_RUNTIME_PROFILE "" CACHE FILEPATH "Complete v2 profile for the use archive")
+set(KOVA_PGO_RUNTIME_MODULES "" CACHE STRING "Optional runtime member subset for development")
+option(KOVA_PGO_REQUIRE_RUNTIME "Reject partial runtime PGO coverage" OFF)
