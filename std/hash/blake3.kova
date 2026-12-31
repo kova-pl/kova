@@ -836,3 +836,101 @@ impl Drop for Blake3Hasher {
         }
     }
 }
+
+@test("BLAKE3 pure-Kova B3FallbackState multi-chunk streaming, XOF, keyed, derive-key, reset, and zeroize parity")
+fn test_blake3_fallback_state_multi_chunk_parity() -> void {
+    // Exercise 65 full chunks + partial tail (66579 bytes) to cover multi-level Merkle parent merges
+    // directly through B3FallbackState even on native targets where Blake3Hasher uses the C runtime.
+    let total_len: i64 = 65 * 1024 + 19
+    let mut input = Bytes.try_with_capacity(total_len) catch {
+        assert(false)
+        return
+    }
+    defer input.drop()
+    for i in 0..total_len {
+        let b: u8 = builtin.truncate[u8](i % 251)
+        input.push_byte(b) catch {
+            assert(false)
+            return
+        }
+    }
+    let slice = input.as_slice()
+
+    let expected = blake3(slice)
+    let pure_oneshot = b3_hash_pure(slice)
+    for i in 0..32 {
+        assert_eq(pure_oneshot[i], expected[i])
+    }
+
+    let mut fb = B3FallbackState.new_internal(B3_IV, 0)
+    let mut pos: i64 = 0
+    while pos < total_len {
+        let step: i64 = if (pos % 3) == 0 { 1024 } else { 733 }
+        let end = if pos + step < total_len { pos + step } else { total_len }
+        fb.update(slice[pos..end])
+        pos = end
+    }
+    let got_stream = fb.finalize_32()
+    for i in 0..32 {
+        assert_eq(got_stream[i], expected[i])
+    }
+
+    // Verify XOF output at offset 0 and non-zero seek offset against native Blake3Hasher.
+    let mut native_h = Blake3Hasher.new()
+    native_h.update(slice)
+    let mut expected_xof: [96]u8 = [0; 96]
+    let mut got_xof: [96]u8 = [0; 96]
+    native_h.finalize_xof_seek(37, expected_xof.as_mut_slice())
+    fb.finalize_xof_seek(37, got_xof.as_mut_slice())
+    for i in 0..96 {
+        assert_eq(got_xof[i], expected_xof[i])
+    }
+
+    // Verify reset clears internal stack/buffer state and produces identical digest on re-hash.
+    fb.reset()
+    assert_eq(fb.cv_stack_len, 0)
+    assert_eq(fb.buf_len, 0)
+    assert_eq(fb.blocks_compressed, 0)
+    assert_eq(fb.chunk_counter, 0)
+    fb.update(slice)
+    let got_after_reset = fb.finalize_32()
+    for i in 0..32 {
+        assert_eq(got_after_reset[i], expected[i])
+    }
+
+    // Verify zeroize scrubs key, cv, buffer, and full 54-entry cv_stack.
+    fb.zeroize()
+    assert_eq(fb.cv_stack_len, 0)
+    assert_eq(fb.buf_len, 0)
+    assert_eq(fb.blocks_compressed, 0)
+    assert_eq(fb.chunk_counter, 0)
+    assert_eq(fb.flags, 0)
+    for i in 0..8 {
+        assert_eq(fb.key[i], 0)
+        assert_eq(fb.cv[i], 0)
+    }
+    for i in 0..64 {
+        assert_eq(fb.buf[i], 0)
+    }
+    for i in 0..B3_STACK_WORDS {
+        assert_eq(fb.cv_stack[i], 0)
+    }
+
+    // Verify keyed MAC and key-derivation pure fallback paths on multi-chunk input.
+    let mut key: [32]u8 = [0; 32]
+    for i in 0..32 {
+        key[i] = builtin.truncate[u8](i * 7 + 3)
+    }
+    let expected_keyed = blake3_keyed(key, slice)
+    let got_keyed = b3_keyed_pure(key, slice)
+    for i in 0..32 {
+        assert_eq(got_keyed[i], expected_keyed[i])
+    }
+
+    let ctx = "kova blake3 fallback parity context"
+    let expected_dk = blake3_derive_key(ctx, slice)
+    let got_dk = b3_derive_key_pure(ctx.as_bytes(), slice)
+    for i in 0..32 {
+        assert_eq(got_dk[i], expected_dk[i])
+    }
+}
