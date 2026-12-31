@@ -10,7 +10,9 @@ import std.mem.handle_core
 import std.mem.{BitwiseCopy}
 import std.mem.ledger.{MemLedger, __current_ledger_retain, __free_ledger_sized, __ledger_raw_release, __try_alloc_ledger_sized}
 
+@no_alloc @no_suspend
 extern "C" fn keel_cleanup_register_owned(node: usize, cleanup: extern "C" fn(usize, i32), owner: usize)
+@no_alloc @no_suspend
 extern "C" fn keel_cleanup_remove(node: usize)
 
 struct PoolInsertRollback {
@@ -21,7 +23,23 @@ struct PoolInsertRollback {
 const POOL_META_STRIDE: i64 = 16
 const POOL_FLAG_OCCUPIED: u32 = 1
 const POOL_FLAG_MUT_BORROWED: u32 = 2
-const POOL_READ_SHIFT: u32 = 2
+struct PoolBorrow {
+    meta: i64,
+    index: u32,
+    previous: u32,
+}
+
+@no_suspend
+fn pool_guard_borrow(node: usize, context: usize) {
+    let restore: extern "C" fn(usize, i32) = |address: usize, _reason: i32| {
+        unsafe {
+            let saved = ptr.from_addr[*const PoolBorrow](address)
+            pool_meta_store_flags((*saved).meta, (*saved).index, (*saved).previous)
+        }
+    }
+    unsafe { keel_cleanup_register_owned(node, restore, context) }
+}
+
 const POOL_FREE_NONE: u32 = 4294967295
 const POOL_MAX_SLOTS: i64 = 2147483647
 
@@ -486,6 +504,7 @@ impl[T] ObjectPool[T] {
     @inline(always)
     @no_alloc
     @no_suspend
+    @manager_exit_lemma(kind: "borrow_read", owner: "self")
     pub fn validate(self, h: PoolHandle[T]) -> Result[void, PoolError] {
         if h.generation == 0 {
             return Err(PoolError.StaleHandle)
@@ -529,7 +548,10 @@ impl[T] ObjectPool[T] {
     @inline(always)
     @no_suspend
     pub fn try_insert(mut self, move val: T) -> Result[PoolHandle[T], PoolError] {
-        let h = self.acquire_slot()?
+        let h = self.acquire_slot() catch err {
+            drop(move val)
+            return Err(err)
+        }
         let slot = pool_slot_ptr[T](self.data_addr, h.index)
         unsafe { *slot = move val }
         pool_meta_store_flags(self.meta_addr, h.index, POOL_FLAG_OCCUPIED)
@@ -621,16 +643,20 @@ impl[T] ObjectPool[T] {
     /// Zero-copy read-only closure access with active borrow tracking.
     @inline(always)
     @effects_of(f)
+    @manager_exit_lemma(kind: "borrow_read", owner: "self", body: "f", writes: "self.meta_addr")
     pub fn with_ref[R](self, h: PoolHandle[T], f: fn(T) -> R) -> Result[R, PoolError] {
         self.validate(h)?
         let flags = pool_meta_flags(self.meta_addr, h.index)
-        if (flags & POOL_FLAG_MUT_BORROWED) != 0 {
-            return Err(PoolError.BorrowConflict)
-        }
-        pool_meta_store_flags(self.meta_addr, h.index, flags + (1 << POOL_READ_SHIFT))
+        let borrowed = handle_core.add_reader(flags)
+        if borrowed == 0 { return Err(PoolError.BorrowConflict) }
+        let mut saved = PoolBorrow { meta: self.meta_addr, index: h.index, previous: flags }
+        let mut guard: [4]u64 = [0; 4]
+        let node = unsafe { builtin.addr(builtin.stack_addr(guard)) }
+        pool_guard_borrow(node, unsafe { builtin.addr(builtin.stack_addr(saved)) })
+        pool_meta_store_flags(self.meta_addr, h.index, borrowed)
         defer {
-            let cur = pool_meta_flags(self.meta_addr, h.index)
-            pool_meta_store_flags(self.meta_addr, h.index, cur - (1 << POOL_READ_SHIFT))
+            unsafe { keel_cleanup_remove(node) }
+            pool_meta_store_flags(self.meta_addr, h.index, flags)
         }
         let slot = pool_slot_ptr[T](self.data_addr, h.index)
         return Ok(unsafe { f(*slot) })
@@ -649,11 +675,17 @@ impl[T] ObjectPool[T] {
     pub fn with_mut[R](mut self, h: PoolHandle[T], f: fn(mut T) -> R) -> Result[R, PoolError] {
         self.validate(h)?
         let flags = pool_meta_flags(self.meta_addr, h.index)
-        if flags != POOL_FLAG_OCCUPIED {
-            return Err(PoolError.BorrowConflict)
+        let borrowed = handle_core.add_writer(flags)
+        if borrowed == 0 { return Err(PoolError.BorrowConflict) }
+        let mut saved = PoolBorrow { meta: self.meta_addr, index: h.index, previous: flags }
+        let mut guard: [4]u64 = [0; 4]
+        let node = unsafe { builtin.addr(builtin.stack_addr(guard)) }
+        pool_guard_borrow(node, unsafe { builtin.addr(builtin.stack_addr(saved)) })
+        pool_meta_store_flags(self.meta_addr, h.index, borrowed)
+        defer {
+            unsafe { keel_cleanup_remove(node) }
+            pool_meta_store_flags(self.meta_addr, h.index, flags)
         }
-        pool_meta_store_flags(self.meta_addr, h.index, POOL_FLAG_OCCUPIED | POOL_FLAG_MUT_BORROWED)
-        defer pool_meta_store_flags(self.meta_addr, h.index, POOL_FLAG_OCCUPIED)
         let slot = pool_slot_ptr[T](self.data_addr, h.index)
         return Ok(unsafe { f(mut *slot) })
     }
@@ -676,6 +708,7 @@ impl[T] ObjectPool[T] {
     /// Fallible removal returning `T` and bumping the slot's generation.
     @no_alloc
     @no_suspend
+    @manager_exit_lemma(kind: "release", owner: "self", writes: "self")
     pub fn try_remove(mut self, h: PoolHandle[T]) -> Result[T, PoolError] {
         self.validate(h)?
         let flags = pool_meta_flags(self.meta_addr, h.index)
@@ -712,9 +745,8 @@ impl[T] ObjectPool[T] {
     @no_alloc
     @no_suspend
     pub fn clear(mut self) -> void {
-        if self.live_len == 0 {
-            return
-        }
+        if self.live_len == 0 { return }
+        // A surviving owner keeps the untouched suffix if user Drop traps.
         let mut i: i64 = 0
         while i < self.slot_count {
             let idx = builtin.truncate[u32](i)
@@ -844,38 +876,39 @@ impl[T: BitwiseCopy] ObjectPool[T] {
 
 impl[T] Drop for ObjectPool[T] {
     fn drop(move self) -> void {
-        let ObjectPool {
-            meta_addr: meta_addr,
-            data_raw: data_raw,
-            data_addr: data_addr,
-            slot_count: slot_count,
-            live_len: live_len,
-            cap: cap,
-            max_cap: _max_cap,
-            free_head: _free_head,
-            retired: _retired,
-            ledger: ledger,
-            name: move _name,
-        } = move self
-        if live_len > 0 && meta_addr != 0 && data_addr != 0 {
-            let mut i: i64 = 0
-            while i < slot_count {
-                let idx = builtin.truncate[u32](i)
-                let flags = pool_meta_flags(meta_addr, idx)
-                if (flags & POOL_FLAG_OCCUPIED) != 0 {
-                    let slot = pool_slot_ptr[T](data_addr, idx)
-                    let item = unsafe { *slot }
-                    drop(move item)
-                }
-                i += 1
+        let mut pool = move self
+        let release: extern "C" fn(usize, i32) = |address: usize, _reason: i32| {
+            // During terminal destruction no caller can resume clear. Already
+            // removed slots are unoccupied, including the trapping element.
+            unsafe {
+                let remaining = ptr.from_addr[*mut ObjectPool[T]](address)
+                (*remaining).clear()
+                (*remaining).release_storage()
             }
         }
-        if meta_addr != 0 {
-            __free_ledger_sized(ledger, meta_addr, pool_meta_alloc_bytes(cap))
+        let mut guard: [4]u64 = [0; 4]
+        let node = unsafe { builtin.addr(builtin.stack_addr(guard)) }
+        unsafe { keel_cleanup_register_owned(node, release, builtin.addr(builtin.stack_addr(pool))) }
+        pool.clear()
+        unsafe { keel_cleanup_remove(node) }
+        pool.release_storage()
+        let ObjectPool {
+            meta_addr: _meta, data_raw: _raw, data_addr: _data, slot_count: _count,
+            live_len: _live, cap: _cap, max_cap: _max, free_head: _free,
+            retired: _retired, ledger: _ledger, name: move _name,
+        } = move pool
+    }
+}
+
+impl[T] ObjectPool[T] {
+    @no_suspend
+    fn release_storage(self) {
+        if self.meta_addr != 0 {
+            __free_ledger_sized(self.ledger, self.meta_addr, pool_meta_alloc_bytes(self.cap))
         }
-        if data_raw != 0 {
-            __free_ledger_sized(ledger, data_raw, pool_data_alloc_bytes[T](cap))
+        if self.data_raw != 0 {
+            __free_ledger_sized(self.ledger, self.data_raw, pool_data_alloc_bytes[T](self.cap))
         }
-        __ledger_raw_release(ledger)
+        __ledger_raw_release(self.ledger)
     }
 }
