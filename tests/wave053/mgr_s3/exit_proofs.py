@@ -266,7 +266,7 @@ def dma_exit(source, orphan=False):
         })
         body += "\n" + lower(block(source, "fn complete_orphan("), {
             **effects,
-            "let node = dma_take_orphan(completion)": "let found = matches && s.registered == 1",
+            "let node = dma_take_orphan(completion, 0)": "let found = matches && s.registered == 1",
             "if node == 0 { return false }": "if !found { return }",
             "drop(move owner)": unpin,
             "return true": "return",

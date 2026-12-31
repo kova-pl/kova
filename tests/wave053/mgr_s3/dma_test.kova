@@ -88,12 +88,13 @@ extern "C" fn kova_core_os_thread_id() -> u64
 @test("orphan survives the submitting worker and completes on a different worker")
 fn orphan_across_workers() -> Result[void, String] {
     let arena = ArenaMgr.new(ByteSize.b(65536))
-    defer arena.destroy()
     let sender = TaskMgr.isolated(1, 4)
     let receiver = TaskMgr.isolated(1, 4)
     defer receiver.destroy()
     let operation = SyncAtomicU64.new(0)
     let origin = SyncAtomicU64.new(0)
+    let pending = SyncAtomicU64.new(0)
+    let last = pending.retain()
     let op = operation.retain()
     let tid = origin.retain()
     // The parent retains the arena through both joins.
@@ -103,12 +104,17 @@ fn orphan_across_workers() -> Result[void, String] {
         let owner = (move buf).submit()
         let id = owner.operation_id()
         drop(move owner)
+        let extra = ArenaDmaBuffer.allocate(__arena_from_handle(handle), 32) catch { assert(false); return }
+        let abandoned = (move extra).submit()
+        assert(last.store(abandoned.operation_id(), .Release).is_ok())
+        drop(move abandoned)
         assert(tid.store(unsafe { kova_core_os_thread_id() }, .Release).is_ok())
         assert(op.store(id, .Release).is_ok())
     }).is_ok())
     assert(sender.join(Deadline.none()))
     sender.destroy()
-    assert_eq(pins(arena), 1)
+    assert_eq(pins(arena), 2)
+    assert_eq(DmaTransfer.orphan_count(arena), 2)
     let id = operation.load(.Acquire) catch { return Err("missing operation") }
     let first = origin.load(.Acquire) catch { return Err("missing worker") }
     assert(id != 0 && first != 0)
@@ -123,6 +129,49 @@ fn orphan_across_workers() -> Result[void, String] {
     }).is_ok())
     assert(receiver.join(Deadline.none()))
     if (completed.load(.Acquire) catch { 0 }) != 1 { return Err("orphan_across_workers: missing completion") }
-    assert_eq(pins(arena), 0)
+    assert_eq(pins(arena), 1)
+    let remaining = pending.load(.Acquire) catch { return Err("missing retirement id") }
+    let terminal = unsafe { kova_arena_dma_final_completion(remaining) }
+    let receipts = [terminal]
+    if !DmaTransfer.retire_arena(arena, receipts[0..1]) {
+        return Err("orphan_across_workers: retirement failed")
+    }
+    assert_eq(DmaTransfer.orphan_count(arena), 0)
+    assert(!DmaTransfer.complete_orphan(terminal))
     return Ok(void)
+}
+
+@test("retirement drains only its arena and requires every terminal receipt")
+fn retire_orphans() {
+    let arena = ArenaMgr.new(ByteSize.b(65536))
+    let other = ArenaMgr.new(ByteSize.b(65536))
+    defer other.destroy()
+    let a = ArenaDmaBuffer.allocate(arena, 32) catch { assert(false); return }
+    let b = ArenaDmaBuffer.allocate(arena, 32) catch { assert(false); return }
+    let c = ArenaDmaBuffer.allocate(other, 32) catch { assert(false); return }
+    let address = b.address()
+    let first = (move a).submit()
+    let second = (move b).submit()
+    let foreign = (move c).submit()
+    let one = unsafe { kova_arena_dma_final_completion(first.operation_id()) }
+    let two_id = second.operation_id()
+    let unrelated = unsafe { kova_arena_dma_final_completion(foreign.operation_id()) }
+    drop(move first)
+    drop(move second)
+    drop(move foreign)
+    assert_eq(DmaTransfer.orphan_count(arena), 2)
+    let partial = [unrelated, one, one]
+    assert(!DmaTransfer.retire_arena(arena, partial[0..3]))
+    assert_eq(DmaTransfer.orphan_count(arena), 1)
+    assert_eq(pins(arena), 1)
+    assert(!DmaTransfer.complete_orphan(one))
+    unsafe { *ptr.from_addr[*mut u8](address + 31) = 91 }
+    let two = unsafe { kova_arena_dma_final_completion(two_id) }
+    let rest = [two, two]
+    assert(DmaTransfer.retire_arena(arena, rest[0..2]))
+    assert_eq(DmaTransfer.orphan_count(arena), 0)
+    assert(!DmaTransfer.complete_orphan(two))
+    assert_eq(DmaTransfer.orphan_count(other), 1)
+    assert(DmaTransfer.complete_orphan(unrelated))
+    assert_eq(pins(other), 0)
 }

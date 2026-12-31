@@ -172,6 +172,8 @@ EXITS = {
 # Break the concrete call sites while leaving the proved functions intact.
 # Require a specific failed assertion or test result at the witness.
 RUNTIME_MUTANTS = [
+    ("io/manager_transfer", "let node = dma_take_orphan(receipts[i], key)", "let node: i64 = 0",
+     "dma", "orphan_across_workers: retirement failed"),
     ("io/manager_transfer", "let mut node = unsafe { *head }", "let mut node: i64 = 0",
      "dma", "orphan_across_workers: missing completion"),
     ("mem/scope_arena", "scope_rewind(mut *st)", "(*st).completed_used = 0",

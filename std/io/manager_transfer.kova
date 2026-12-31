@@ -4,7 +4,7 @@
 package std.io
 
 import rt.atomic.{atomic_exchange_u64, atomic_store_u64}
-import std.mem.{__alloc_state, __free_state}
+import std.mem.{ArenaMgr, __arena_handle, __alloc_state, __free_state}
 
 @unique
 struct DmaOwner {
@@ -13,8 +13,8 @@ struct DmaOwner {
     buffer: ArenaDmaBuffer,
 }
 
-// Process lifetime. Every link and the head are protected by the same
-// chunk gate. Nodes are detached before running destructors or unpinning.
+// The chunk gate protects the head and every link.
+// Nodes are detached before running destructors or unpinning.
 @no_suspend
 extern "C" fn kova_mem_dma_orphans() -> *mut i64
 @no_suspend
@@ -30,8 +30,8 @@ fn dma_matches(operation: u64, receipt: u64) -> bool {
     return receipt == operation
 }
 
-// Only the links are touched under the lock. Worker retirement has no
-// effect on the registry, and taking the last receipt leaves an empty list.
+// Publication transfers responsibility from the dropping worker to the
+// pinned arena. The adapter must stop producers before retiring that arena.
 @no_suspend
 fn dma_abandon(node: i64) {
     unsafe { keel_mem_lock_chunks() }
@@ -45,7 +45,7 @@ fn dma_abandon(node: i64) {
 }
 
 @no_suspend
-fn dma_take_orphan(receipt: DmaCompletion) -> i64 {
+fn dma_take_orphan(receipt: DmaCompletion, arena: usize) -> i64 {
     unsafe { keel_mem_lock_chunks() }
     defer { unsafe { keel_mem_unlock_chunks() } }
     let head = unsafe { kova_mem_dma_orphans() }
@@ -54,7 +54,8 @@ fn dma_take_orphan(receipt: DmaCompletion) -> i64 {
     while node != 0 {
         unsafe {
             let entry = ptr.from_addr[*mut DmaOwner](builtin.lossy_to[usize](node))
-            if dma_matches((*entry).operation, receipt.operation) {
+            if dma_matches((*entry).operation, receipt.operation) &&
+                (arena == 0 || (*entry).buffer.arena_key() == arena) {
                 if previous == 0 { *head = (*entry).next }
                 else {
                     let prev = ptr.from_addr[*mut DmaOwner](builtin.lossy_to[usize](previous))
@@ -98,6 +99,42 @@ fn dma_return_pin(cancelled: bool, waiter_gone: bool) -> bool {
 }
 
 impl DmaTransfer {
+    /// Snapshot under the same gate as publication and terminal removal.
+    pub fn orphan_count(arena: ArenaMgr) -> usize {
+        let key = builtin.lossy_to[usize](__arena_handle(arena))
+        unsafe { keel_mem_lock_chunks() }
+        defer { unsafe { keel_mem_unlock_chunks() } }
+        let mut cursor = unsafe { *kova_mem_dma_orphans() }
+        let mut count: usize = 0
+        while cursor != 0 {
+            unsafe {
+                let entry = ptr.from_addr[*mut DmaOwner](builtin.lossy_to[usize](cursor))
+                if (*entry).buffer.arena_key() == key { count += 1 }
+                cursor = (*entry).next
+            }
+        }
+        return count
+    }
+
+    /// Join producers and relinquish attached transfers before retirement.
+    /// Retry with missing terminal receipts on false. Only success destroys
+    /// the arena. Completion workers may race to claim the same receipt.
+    pub fn retire_arena(arena: ArenaMgr, receipts: []DmaCompletion) -> bool {
+        let key = builtin.lossy_to[usize](__arena_handle(arena))
+        if key == 0 { return false }
+        for i in 0..receipts.len() {
+            let node = dma_take_orphan(receipts[i], key)
+            if node != 0 {
+                let owner = unsafe { ptr_load[DmaOwner](node, 0) }
+                __free_state(node)
+                drop(move owner)
+            }
+        }
+        if DmaTransfer.orphan_count(arena) != 0 { return false }
+        arena.destroy()
+        return true
+    }
+
     /// Register before kernel submission. Move the transfer to the adapter
     /// and keep only this cancellation handle on the waiting task.
     pub fn register_waiter(mut self) -> Option[DmaWaiter] {

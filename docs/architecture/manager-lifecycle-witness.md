@@ -155,8 +155,11 @@ closure, which would also retire the ticket.
   deliver the terminal receipt through `DmaTransfer.complete_orphan`, even
   after the dropping worker exits. Only the worker that unlinks the node
   releases its pin, outside the lock. A missing receipt retains the pin.
-  Use `try_submit` for
-  recoverable node allocation failure. The unsafe final receipt constructor
+  After joining producers and relinquishing attached transfers, the adapter
+  calls `DmaTransfer.retire_arena` with terminal receipts. It drains only
+  that arena and destroys it on success. On failure the arena stays live
+  for retry with the missing receipts. Raw worker exit cannot certify
+  device quiescence. Use `try_submit` for recoverable node allocation failure. The unsafe final receipt constructor
   is restricted to terminal OS completions and immediate submission failure.
 
 ### Proof limits
