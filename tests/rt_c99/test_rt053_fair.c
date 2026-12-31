@@ -488,6 +488,43 @@ static void sleeper_resume(void* arg) {
 
 static void* sleeper_entry(void* arg) { return arg; }
 
+extern keel_sl_sched_t* kova_sl_attach(keel_ws_sched_t*, size_t);
+extern bool kova_sched_set_priority(uint64_t, uint8_t);
+
+static void deadline_then_finish(void* arg) {
+    sleeper_t* s = arg;
+    CHECK(kova_sched_set_priority(keel_monotonic_now_ns() + 1000000, 0));
+    s->resume = NULL; /* Complete without an enqueue to consume the reservation. */
+}
+
+static void check_edf_available(void* arg) {
+    ws_worker_t* w = kova_sched_active_worker();
+    keel_sl_task_layout_t probe = {0};
+    CHECK(w && kova_sched_edf_admit(w, &probe));
+    CHECK(kova_sched_edf_cancel(w->sched, &probe));
+    atomic_store((atomic_bool*)arg, true);
+}
+
+static void deadline_retirement(void) {
+    keel_sched_options_t options = {.flags = 1};
+    keel_ws_sched_t* pool = kova_ws_create_with_options(1, 1, &options);
+    CHECK(pool && pool->ready.edf);
+    keel_sl_sched_t* sl = kova_sl_attach(pool, 1);
+    CHECK(sl);
+    for (unsigned i = 0; i < 16; ++i) {
+        sleeper_t s = {.resume = deadline_then_finish, .destroy = sleeper_destroy};
+        CHECK(keel_sl_sched_spawn(sl, sleeper_entry, &s) == KEEL_SPAWN_OK);
+        CHECK(keel_sl_sched_wait_idle(sl, keel_monotonic_now_ns() + 5000000000ULL));
+        /* The sole worker can run this probe only after recycling the task. */
+        atomic_bool checked = false;
+        CHECK(keel_ws_sched_spawn(pool, check_edf_available, &checked) == KEEL_SPAWN_OK);
+        CHECK(keel_ws_sched_wait_idle(pool, keel_monotonic_now_ns() + 5000000000ULL));
+        CHECK(atomic_load(&checked) && !s.resume);
+    }
+    keel_sl_sched_destroy(sl);
+    keel_ws_sched_destroy(pool);
+}
+
 static void bound_timer_wake(void) {
     keel_sl_sched_t* sl = keel_sl_sched_create(1, 8);
     sleeper_t s = {.resume = sleeper_resume, .destroy = sleeper_destroy};
@@ -503,6 +540,7 @@ static void bound_timer_wake(void) {
 int main(void) {
     lifo_lease();
     bound_timer_wake();
+    deadline_retirement();
     CHECK(kova_lifo_budget(2, 1, 20000) == 1);
     CHECK(!kova_lifo_budget(3, 1, 2));
     CHECK(!kova_lifo_budget(0, 1, 20001));
