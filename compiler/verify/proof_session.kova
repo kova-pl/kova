@@ -16,7 +16,7 @@ import stage1.verify.smt_emit.{SmtParamInfo, smt_type_from_hir_bits, smt_target_
 import stage1.verify.semantic_closure.{semantic_field}
 import stage1.verify.z3_pool.{Z3Pool, z3_pool_config, z3_pool_open, z3_pool_matches,
     z3_pool_run, z3_pool_close, z3_smt2_classify}
-import stage1.verify.z3_runner.{CounterexampleBinding, Z3RunResult, VcDeadline, z3_run_with_deadline,
+import stage1.verify.z3_runner.{z3_run_smt2, CounterexampleBinding, Z3RunResult, VcDeadline, z3_run_with_deadline,
     VERIFY_STATUS_PROVED, VERIFY_STATUS_FAILED, VERIFY_STATUS_TIMEOUT, VERIFY_STATUS_UNKNOWN,
     VERIFY_STATUS_SOLVER_ERROR}
 import stage1.verify.proof_api
@@ -538,6 +538,67 @@ fn evidence_site(hir: TypedHir, f: HirFunc, key: FunctionKey, session: ProofSess
     return SiteKey { function_key: key, operation_id: blake3_hex(goal.semantic_smt),
         operation_kind: goal.kind, fact_kind: None, operand_identity: "", type_identity: "",
         bit_width: 0, signedness: false, control_flow_context: goal.proof_mode }
+}
+
+// A formula receipt is independent of source coordinates. Only solver
+// success for the appropriate polarity can mint one during a live run.
+pub struct FormulaReceipt {
+    digest: String,
+}
+
+pub fn solve_formula(session: ProofSession, script: String, premise: bool) -> Result[FormulaReceipt, String] {
+    let result = z3_run_smt2(session.solver, script, false, DomainVec[SmtParamInfo].new(), session.timeout_ms)
+    defer result.destroy()
+    let expected = if premise { VERIFY_STATUS_FAILED } else { VERIFY_STATUS_PROVED }
+    let mode = if premise { "sat" } else { "unsat" }
+    if result.status != expected || result.raw_verdict != mode || result.error_msg != "" {
+        return Err("call obligation not discharged")
+    }
+    return Ok(FormulaReceipt { digest: blake3_hex(semantic_field(mode) + semantic_field(script)) })
+}
+
+pub struct CallObligation {
+    pub script: String,
+    pub premise: bool,
+    pub operation: u32 = HIR_NONE,
+    pub name: String = "",
+}
+
+// Reconstruct candidate sites from this revision's HIR. Contract arithmetic
+// is a well-definedness obligation, never a body rewrite candidate.
+pub fn summary_member(session: ProofSession, key: FunctionKey, hir: TypedHir, f: HirFunc,
+        goals: DomainVec[CallObligation], receipts: DomainVec[FormulaReceipt]) -> Result[FunctionProof, String] {
+    let name = hir.pool.sym_text(f.name_sym)
+    let bundle = FnVerifyBundle { fn_name: name, span: f.span, ret_type_name: hir.pool.canonical_type_key(f.ret_type),
+        proof_mode: "exact", fn_hir_fingerprint: key.format(), unsupported_reason: "", uses_builtin_assume: false,
+        inputs: DomainVec[FnParamSpec].new(), goals: DomainVec[VerifyVcGoal].new(),
+        used_axioms: DomainVec[UsedAxiomRecord].new(), debug_guards: DomainVec[DebugGuardRecord].new(),
+        builtin_assumes: DomainVec[BuiltinAssumeRecord].new(), trusted_premises: DomainVec[TrustedPremiseRecord].new() }
+    let mut proof = FunctionProof.new(key, bundle, false)
+    if receipts.len() != goals.len() { return Err("incomplete summary") }
+    for i in 0..goals.len() {
+        let item = goals.index_get(i)
+        let mode = if item.premise { "sat" } else { "unsat" }
+        let digest = blake3_hex(semantic_field(mode) + semantic_field(item.script))
+        if receipts.index_get(i).digest != digest { return Err("unverified formula") }
+        let candidate = item.operation != HIR_NONE
+        let kind = if candidate { "safety" } else if item.premise { "premise_consistency" } else { "call" }
+        let goal = VerifyVcGoal { fn_name: name, goal_name: if candidate { item.name } else { kind },
+            kind: kind, proof_mode: "exact", detail: "", expr_fingerprint: digest,
+            pco_fact_kind: if candidate { "proved_no_overflow" } else { "" },
+            span: if candidate { hir.exprs.index_get(hir_i64(item.operation)).span } else { f.span },
+            smt2: item.script, semantic_smt: item.script, params: DomainVec[SmtParamInfo].new(),
+            used_axioms: DomainVec[UsedAxiomRecord].new() }
+        bundle.goals.push(goal)
+        let site = evidence_site(hir, f, key, session, goal, session_ptr_bits(hir, session))
+        let empty = Vec[String].new()
+        proof.outcomes.push(ProofOutcomeV1 {
+            vc_key: VcKey.new(site, kind, item.script, empty, empty, PROOF_ENCODING_VERSION, session.policy),
+            verdict: Verdict.Proved, proof_kind: ProofKind.Exact, coverage: Coverage.Complete,
+            trust_mode: TrustMode.ModeA, solver_id: session.solver, elapsed_ms: 0, witness_summary: "",
+            dep_digest: key.dependency_digest() })
+    }
+    return Ok(proof)
 }
 
 // Consume the next obligation exactly once using an invocation-scoped pool.

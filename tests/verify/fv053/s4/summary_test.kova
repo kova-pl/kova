@@ -523,3 +523,68 @@ fn multi_call_reuse() {
     let warm = evaluate_incremental(ws, h, h.contracts, after, request(), streams, s) catch { assert(false); return }
     assert(!warm.partial && warm.reused * 100 >= warm.required * 99 && warm.solved == 1)
 }
+
+// Each client computes provider() + provider(). The checked addition is
+// a real body site, distinct from all contract and other function spans.
+fn candidate_module(n: i64) -> TypedHir {
+    let h = fixture(n + 1)
+    h.contracts.clear()
+    for i in 0..(n + 1) {
+        let id = hir_u32(i)
+        let mut f = h.funcs.index_get(i)
+        f.ret_type = HIR_TID_I64
+        f.span = AstSpan { file_id: 0, tok_start: id, tok_end: id + 1, line: id + 1, col: 1 }
+        let _ = h.funcs.set(i, f)
+        let mut block = h.blocks.index_get(i)
+        if i == 0 { block.tail_expr = number(h, "1") }
+        else {
+            let lhs = h.alloc_expr(HIR_EXPR_CALL, 0, HIR_TID_I64, f.span, 0, 0, 0, 0)
+            let rhs = h.alloc_expr(HIR_EXPR_CALL, 0, HIR_TID_I64, f.span, 0, 0, 0, 0)
+            block.tail_expr = h.alloc_expr(HIR_EXPR_BINARY, 0, HIR_TID_I64, f.span, hir_u32(TOK_PLUS), lhs, rhs, 0)
+        }
+        let _ = h.blocks.set(i, block)
+        h.locals.push(HirLocal { local_id: id, name_sym: h.pool.intern_sym("result"), type_id: HIR_TID_I64,
+            is_mut: false, is_param: false, is_unique: false, is_tls_ref: false, is_effects_of_cb: false,
+            closure_id: HIR_NONE, field_proj_id: HIR_NONE, loan_owner_local: HIR_NONE, span: span() })
+        let mut body = h.bodies.index_get(i)
+        body.local_start = id
+        body.local_len = 1
+        let _ = h.bodies.set(i, body)
+        let result = h.alloc_expr(HIR_EXPR_LOCAL, 0, HIR_TID_I64, span(), id, 0, 0, 0)
+        let value = if i == 0 { "1" } else { "2" }
+        let post = h.alloc_expr(HIR_EXPR_BINARY, 0, HIR_TID_BOOL, span(), hir_u32(TOK_EQEQ), result, number(h, value), 0)
+        h.contracts.push(HirContract { kind: HIR_CONTRACT_ENSURES, owner_id: id, expr_id: post,
+            result_local: id, span: span(), source_text: "result == " + value, reason: "" })
+    }
+    return h
+}
+
+@test("candidate-bearing clients retain 99 percent reuse and publish only with current refinement")
+fn candidate_reuse() {
+    let n: i64 = 100
+    let h = candidate_module(n)
+    let mut s = session()
+    s.root = ""
+    let ws = ProofWorkspace.new()
+    let streams = DomainVec[SyntaxTokenStream].new()
+    let mut req = request()
+    let before = build_module_proof_index(h, h.contracts, target()) catch { assert(false); return }
+    let cold = evaluate_incremental(ws, h, h.contracts, before, req, streams, s) catch { assert(false); return }
+    assert(!cold.partial && cold.admitted.len() == n && cold.required == 2 * n + 1)
+    for fact in cold.admitted { assert(fact.active && fact.site_key.operation_kind == "add") }
+    let mut block = h.blocks.index_get(0)
+    let yes = h.alloc_expr(HIR_EXPR_BOOL, 0, HIR_TID_BOOL, span(), 1, 0, 0, 0)
+    let branch = hir_u32(h.blocks.len())
+    h.blocks.push(HirBlock { block_id: branch, stmt_start: 0, stmt_len: 0, tail_expr: block.tail_expr, scope_depth: 2, span: span() })
+    block.tail_expr = h.alloc_expr(HIR_EXPR_IF, 0, HIR_TID_I64, span(), yes, branch, number(h, "0"), HIR_NONE)
+    let _ = h.blocks.set(0, block)
+    let after = build_module_proof_index(h, h.contracts, target()) catch { assert(false); return }
+    req.allow_solver = false
+    let pending = evaluate_incremental(ws, h, h.contracts, after, req, streams, s) catch { assert(false); return }
+    assert(pending.partial && pending.reused == 2 * n && pending.solved == 0 && pending.admitted.len() == 0)
+    for e in pending.evaluations { assert(e.cache_reusable && e.reason == "Suspended(MissingProvider)") }
+    req.allow_solver = true
+    let warm = evaluate_incremental(ws, h, h.contracts, after, req, streams, s) catch { assert(false); return }
+    assert(!warm.partial && warm.solved == 1 && warm.reused * 100 >= warm.required * 99)
+    assert(warm.admitted.len() == n)
+}
