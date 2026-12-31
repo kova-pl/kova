@@ -611,7 +611,22 @@ static void block_worker(void* arg) {
     BlockedWorker* worker = arg; assert(!keel_evidence_manager_get(context_slot)); worker->id = keel_os_thread_id();
     signal_release(&worker->entered); assert(signal_acquire(&worker->leave, worker_timeout_ns));
 }
-typedef struct { keel_ws_sched_t* scheduler; BlockedWorker original_worker; TestSignal finished; keel_os_thread_id_t from, to; } ContextDispatch;
+typedef struct {
+    keel_ws_sched_t* scheduler;
+    keel_local_sched_t* local;
+    BlockedWorker peer;
+    TestSignal finished;
+    keel_os_thread_id_t from, to;
+    bool nested;
+} ContextDispatch;
+
+static void nested_context(void* arg) {
+    ContextDispatch* test = arg;
+    assert(same_thread(test->from, keel_os_thread_id()));
+    assert(!keel_evidence_manager_get(context_slot) && !keel_mem_has_scoped_arena());
+    test->nested = true;
+}
+
 static void dispatch_context(void* arg) {
     ContextDispatch* test = arg; keel_context_frame_t* original_frame = keel_current_frame(); keel_chunk_mgr_t* outer = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
     keel_chunk_mgr_t* inner = keel_chunk_mgr_create(KEEL_CHUNK_SIZE); assert(outer && inner && !original_frame->mem_mgr && !keel_evidence_manager_get(context_slot)); int first = 1, second = 2;
@@ -621,10 +636,21 @@ static void dispatch_context(void* arg) {
     keel_evidence_ctx_push(&first_scope.frame, &first_scope.cleanup, &first_entry);
     keel_mem_push(inner);
     keel_evidence_ctx_push(&second_scope.frame, &second_scope.cleanup, &second_entry);
-    test->from = keel_os_thread_id(); assert(keel_ws_sched_spawn(test->scheduler, block_worker, &test->original_worker) == KEEL_SPAWN_OK); keel_coro_yield();
+    test->from = keel_os_thread_id();
+    if (test->local) {
+        assert(keel_local_sched_spawn(test->local, nested_context, test) == KEEL_SPAWN_OK);
+        keel_coro_yield();
+        assert(test->nested);
+    } else {
+        assert(keel_ws_sched_spawn(test->scheduler, block_worker, &test->peer) == KEEL_SPAWN_OK);
+        keel_coro_yield();
+        assert(signal_acquire(&test->peer.entered, worker_timeout_ns));
+        assert(!same_thread(test->from, test->peer.id));
+    }
     test->to = keel_os_thread_id(); assert(same_thread(test->from, test->to) && keel_mem_current() == inner && keel_current_frame()->mem_mgr == inner && keel_evidence_manager_get(context_slot) == &second); keel_evidence_ctx_pop(&second_scope.frame, &second_scope.cleanup);
     keel_mem_pop(); assert(keel_mem_current() == outer && keel_evidence_manager_get(context_slot) == &first); keel_mem_pop(); keel_evidence_ctx_pop(&first_scope.frame, &first_scope.cleanup);
-    assert(keel_current_frame() == original_frame && !keel_mem_has_scoped_arena() && !keel_evidence_manager_get(context_slot)); keel_chunk_mgr_dispose(inner); keel_chunk_mgr_dispose(outer); signal_release(&test->finished);
+    assert(keel_current_frame() == original_frame && !keel_mem_has_scoped_arena() && !keel_evidence_manager_get(context_slot)); keel_chunk_mgr_dispose(inner); keel_chunk_mgr_dispose(outer);
+    if (!test->local) signal_release(&test->finished);
 }
 typedef struct { keel_chunk_mgr_t* arena; int* allocation; } InheritedArena;
 static void allocate_in_inherited_arena(void* arg) {
@@ -650,23 +676,25 @@ static void test_nested_callback_context(void) {
     keel_evidence_ctx_push(&scope.frame, &scope.cleanup, &entry);
     keel_chunk_mgr_t* arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
     keel_mem_push(arena); keel_ws_sched_t* scheduler = keel_ws_sched_create(2, 4); assert(scheduler && arena && keel_mem_current() == arena && keel_evidence_manager_get(context_slot) == &value);
-    // A synchronous yield on a work-stealing worker dispatches a blocking
-    // native sibling on an independent carrier so it cannot stall or deadlock
-    // the caller. The sibling must see its own empty evidence slots, while the
-    // caller resumes on its original worker with its outer scopes intact.
+    // Local yield runs the sibling inline with its own context.
+    ContextDispatch local = {.local = keel_local_sched_create(4)};
+    assert(local.local && keel_local_sched_spawn(local.local, dispatch_context, &local) == KEEL_SPAWN_OK);
+    assert(keel_local_sched_wait_idle(local.local, keel_monotonic_now_ns() + worker_timeout_ns));
+    keel_local_sched_destroy(local.local);
+
+    // With both workers occupied, the native peer must run independently
+    // so the caller can restore its scopes before the peer is released.
     ContextDispatch dispatch = {.scheduler = scheduler};
-    blocked_worker_init(&dispatch.original_worker);
+    blocked_worker_init(&dispatch.peer);
     signal_init(&dispatch.finished);
     BlockedWorker other_worker;
     blocked_worker_init(&other_worker);
     assert(keel_ws_sched_spawn(scheduler, block_worker, &other_worker) == KEEL_SPAWN_OK);
     assert(signal_acquire(&other_worker.entered, worker_timeout_ns));
     assert(keel_ws_sched_spawn(scheduler, dispatch_context, &dispatch) == KEEL_SPAWN_OK);
-    assert(signal_acquire(&dispatch.original_worker.entered, worker_timeout_ns));
-    signal_release(&dispatch.original_worker.leave);
     assert(signal_acquire(&dispatch.finished, worker_timeout_ns));
-    assert(!same_thread(dispatch.from, dispatch.original_worker.id));
-    assert(!same_thread(dispatch.original_worker.id, other_worker.id));
+    signal_release(&dispatch.peer.leave);
+    assert(!same_thread(dispatch.peer.id, other_worker.id));
     assert(!same_thread(dispatch.to, other_worker.id));
     signal_release(&other_worker.leave);
     keel_ws_sched_destroy(scheduler);
@@ -675,7 +703,7 @@ static void test_nested_callback_context(void) {
     keel_evidence_ctx_pop(&scope.frame, &scope.cleanup); keel_chunk_mgr_dispose(arena); keel_os_thread_t raw_thread = start_thread(check_os_root_arena, NULL); keel_os_thread_join(raw_thread);
     assert(checked_out_chunks() == baseline); scheduler = keel_ws_sched_create(2, 4); assert(scheduler && keel_ws_sched_spawn(scheduler, check_virtual_root_arena, NULL) == KEEL_SPAWN_OK);
     keel_ws_sched_destroy(scheduler); assert(checked_out_chunks() == baseline + 1); keel_rt_domain_shutdown(); assert(checked_out_chunks() == baseline);
-    signal_destroy(&dispatch.finished); blocked_worker_destroy(&dispatch.original_worker); blocked_worker_destroy(&other_worker);
+    signal_destroy(&dispatch.finished); blocked_worker_destroy(&dispatch.peer); blocked_worker_destroy(&other_worker);
 }
 static const uint8_t shared_utf8[] = "\xcf\x80shared\xf0\x9f\x99\x82" "Keel memory across CPU cores\xe6\xbc\xa2\xe5\xad\x97";
 typedef struct { keel_str_t owned; atomic_uint* start; } SharedStringWorker;
