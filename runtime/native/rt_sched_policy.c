@@ -211,6 +211,13 @@ bool kova_sched_edf_cancel(ready_sched_t* sched, keel_sl_task_layout_t* task) {
     return true;
 }
 
+void kova_sched_edf_retire(keel_sl_task_layout_t* task) {
+    if (!task->sched_reserved[0] && !task->sched_reserved[1]) return;
+    keel_sl_sched_layout_t* sched = (keel_sl_sched_layout_t*)(uintptr_t)task->sched;
+    keel_ws_sched_t* pool = (keel_ws_sched_t*)(uintptr_t)sched->pool;
+    kova_sched_edf_cancel(&pool->ready, task);
+}
+
 static void heap_remove(keel_sched_edf_t* q, size_t index) {
     if (index != --q->count) {
         q->heap[index] = q->heap[q->count];

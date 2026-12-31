@@ -1861,6 +1861,7 @@ void* kova_sl_task_alloc(size_t bytes) {
 }
 
 void kova_sl_task_release(sl_task_view_t* view) {
+    kova_sched_edf_retire((keel_sl_task_layout_t*)view);
     /* Defensive drain for standalone callers that bypass scheduler completion.
      * Production paths call kova_sl_task_tw_take_locked under S_GATE and
      * kova_sl_task_tw_finish_detach outside S_GATE before reaching here. */
