@@ -4,7 +4,7 @@ package stage1.direct_x86_64.x64_lower
 
 import stage1.direct_x86_64.win64_body.{win64_lower}
 import stage1.direct_common.direct_cbpir.{CbpirCursor, direct_shard_contains}
-import stage1.direct_common.direct_obj.{ObjUnit}
+import stage1.direct_common.direct_obj.{ObjSymKind, ObjUnit}
 import stage1.direct_common.direct_types.{DirectAbi, DirectError, DirectLowerOptions, DirectTarget, u32_to_i64}
 import stage1.direct_x86_64.x64_abi.{
     x64_emit_epilogue, x64_emit_prologue, x64_finalize_unwind,
@@ -18,13 +18,15 @@ import stage1.direct_x86_64.x64_isa.{
 }
 import stage1.direct_x86_64.x64_lower_body.{x64_lower_func_body_full}
 import stage1.direct_x86_64.x64_lower_calls.{X64AbiCallEmitter, x64_func_link_name}
-import stage1.direct_x86_64.x64_obj.{serialize_x64_object}
+import stage1.direct_x86_64.x64_obj.{emit_win64_coff_comdat_object, serialize_x64_object}
 import stage1.direct_x86_64.x64_promote.{x64_promote_default_config}
+import stage1.opt.coff_x86_64_writer.{CoffWeakExternal}
 import stage1.pir.cbpir_format.{
     CBPIR_FN_ALWAYSINLINE, CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_FN_IS_PUB,
     CBPIR_FN_PACKAGE_ABI, CBPIR_FN_SL_ENTRY, CBPIR_FN_WEAK_ODR, CBPIR_GLOBAL_VTABLE,
     CBPIR_NONE,
 }
+import stage1.runtime_abi.{host_env_get}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 
@@ -33,15 +35,37 @@ pub fn direct_x86_64_lower_raw(blob_addr: i64, blob_len: i64,
     return direct_x86_64_lower_shard(blob_addr, blob_len, opts, true)
 }
 
+fn serialize_win64_unit(unit: ObjUnit, source_name: String) -> Result[DomainBytes, DirectError] {
+    let mut has_weak_func = false
+    let mut has_weak_data = false
+    for i in 0..unit.syms.len() {
+        match unit.syms.index_get(i).kind {
+            ObjSymKind.WeakFunc => { has_weak_func = true },
+            ObjSymKind.WeakData => { has_weak_data = true },
+            _ => {},
+        }
+    }
+    if has_weak_func && !has_weak_data {
+        let weak_exts = DomainVec[CoffWeakExternal].new()
+        defer weak_exts.drop()
+        return emit_win64_coff_comdat_object(unit, weak_exts)
+    }
+    return serialize_x64_object(DirectTarget.WindowsX86_64, unit, source_name)
+}
+
 pub fn direct_x86_64_lower_shard(blob_addr: i64, blob_len: i64, opts: DirectLowerOptions,
                                  defines_vtables: bool) -> Result[DomainBytes, DirectError] {
     let cur = CbpirCursor.open_raw(blob_addr, blob_len)?
     let unit = ObjUnit.create()?
     defer unit.destroy()
     if opts.target == DirectTarget.WindowsX86_64 {
-        // Windows x86_64 remains on frozen `win64_body.kova` until W2-E completes G1-G10.
-        win64_lower(cur, unit, opts, defines_vtables)?
-        return serialize_x64_object(opts.target, unit, opts.source_name)
+        // Opt-out escape hatch to frozen legacy `win64_body.kova` until CatPot G1-G10 retire it.
+        if host_env_get("KOVA_DIRECT_WIN64_LEGACY") == "1" {
+            win64_lower(cur, unit, opts, defines_vtables)?
+            return serialize_x64_object(opts.target, unit, opts.source_name)
+        }
+        win64_x64_lower_unit(cur, unit, opts, defines_vtables)?
+        return serialize_win64_unit(unit, opts.source_name)
     }
     if opts.target == DirectTarget.LinuxX86_64 {
         linux_x64_lower_unit(cur, unit, opts, defines_vtables)?
@@ -50,19 +74,35 @@ pub fn direct_x86_64_lower_shard(blob_addr: i64, blob_len: i64, opts: DirectLowe
     return Err(DirectError.Fallback("direct_x86_64: CBPIR body lowering pending on target host"))
 }
 
-// Lower a CBPIR shard onto Linux x86_64 SysV AMD64 via the unified W2-A pipeline:
-//   `x64_lower_body_full` + `x64_promote` (`RBX, R12..R15`) + `x64_lower_calls` (`x64_sysv_plan`).
+// Lower a CBPIR shard onto Linux x86_64 SysV AMD64 via the unified W2-A pipeline.
 fn linux_x64_lower_unit(cur: CbpirCursor, unit: ObjUnit, opts: DirectLowerOptions,
                         defines_vtables: bool) -> Result[void, DirectError] {
-    // P1 #9: Populate debug source file table so W1-B `x64_obj.kova` emits DWARF5
+    return x64_lower_unit_with_abi(cur, unit, opts, defines_vtables, DirectAbi.SysVAmd64, "linux_x64")
+}
+
+// Lower a CBPIR shard onto Windows x86_64 (Win64 ABI) via the unified W2-E pipeline:
+//   `x64_lower_body_full` + `x64_promote` (`RBX, R12..R15`) + `x64_lower_calls` (Win64
+//   positional slots, 32B shadow space, `__chkstk` >= 4096B) + `x64_obj.kova` COFF SEH/COMDAT.
+pub fn win64_x64_lower_unit(cur: CbpirCursor, unit: ObjUnit, opts: DirectLowerOptions,
+                            defines_vtables: bool) -> Result[void, DirectError] {
+    return x64_lower_unit_with_abi(cur, unit, opts, defines_vtables, DirectAbi.Win64, "win64_x64")
+}
+
+// Shared dual-ABI lowering driver (`SysVAmd64` & `Win64`).
+fn x64_lower_unit_with_abi(cur: CbpirCursor, unit: ObjUnit, opts: DirectLowerOptions,
+                           defines_vtables: bool, abi: DirectAbi,
+                           tag: String) -> Result[void, DirectError] {
+    // Populate debug source file table on SysV ELF64 so `x64_obj.kova` emits DWARF5
     // (`.debug_info`, `.debug_abbrev`, `.debug_line`) alongside `.eh_frame`, carrying
-    // promoted GPR `ObjDebugLoc.DwarfReg(...)` entries.
-    let src_name = if opts.source_name != "" { opts.source_name } else { "module.kova" }
-    unit.debug_files.push(src_name)
+    // promoted GPR `ObjDebugLoc.DwarfReg(...)` entries. Windows uses COFF SEH instead.
+    if abi == DirectAbi.SysVAmd64 {
+        let src_name = if opts.source_name != "" { opts.source_name } else { "module.kova" }
+        unit.debug_files.push(src_name)
+    }
 
     let single_entry = opts.emit_entry && !opts.export_only && opts.shard_fns.is_none()
 
-    // P1 #8: Pre-register all shard-defined function symbols before lowering bodies so
+    // Pre-register all shard-defined function symbols before lowering bodies so
     // forward same-shard `FN_ADDR` / `ADDRESS_OF` uses local `PC32` instead of `@GOTPCREL`.
     for i in 0..cur.pod_count {
         let pod = cur.pod_row(i)?
@@ -90,7 +130,7 @@ fn linux_x64_lower_unit(cur: CbpirCursor, unit: ObjUnit, opts: DirectLowerOption
         for i in 0..cur.global_count {
             let g = cur.global_row(i)?
             if g.kind != CBPIR_GLOBAL_VTABLE {
-                return Err(DirectError.Fallback("linux_x64: unsupported global kind"))
+                return Err(DirectError.Fallback(tag + ": unsupported global kind"))
             }
             let slots = DomainVec[u32].new()
             defer slots.drop()
@@ -129,7 +169,7 @@ fn linux_x64_lower_unit(cur: CbpirCursor, unit: ObjUnit, opts: DirectLowerOption
         let is_global = !is_internal && !is_replica
 
         let res = x64_lower_func_body_full(
-            cur, unit, DirectAbi.SysVAmd64, id, name, is_global, is_weak, call_em, promo_cfg,
+            cur, unit, abi, id, name, is_global, is_weak, call_em, promo_cfg,
         ) catch err {
             if let DirectError.Fallback(reason) = err {
                 return Err(DirectError.Fallback(reason + " in " + (cur.sym_str(f.name_sym)?)))
@@ -152,7 +192,7 @@ fn linux_x64_lower_unit(cur: CbpirCursor, unit: ObjUnit, opts: DirectLowerOption
         defer code.destroy()
         code.base_offset = unit.text.len()
         let main_sym = unit.intern_sym("main")
-        let frame = X64FramePlan.create(DirectAbi.SysVAmd64, main_sym)?
+        let frame = X64FramePlan.create(abi, main_sym)?
         defer frame.destroy()
         let ret_slot = frame.alloc_slot(8, 8)
         x64_frame_emit_prologue(frame, code, unit.intern_sym("__chkstk"))?

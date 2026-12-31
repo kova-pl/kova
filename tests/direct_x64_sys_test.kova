@@ -205,13 +205,13 @@ fn test_abi_classification_matrix() -> Result[void, String] {
     let s12_sp = x64_classify_type(cur, DirectAbi.SysVAmd64, t_s12, false, true) catch err { return Err(err.message()) }
     assert_msg(s12_sp.pass_mode == X64PassMode.Direct && s12_sp.eightbytes == 2 &&
         s12_sp.cls0 == X64EightbyteClass.Integer && s12_sp.cls1 == X64EightbyteClass.Integer, "sysv 12B 2xInt")
-    let s12_wp = x64_classify_type(cur, DirectAbi.Win64, t_s12, false, true) catch err { return Err(err.message()) }
+    let s12_wp = x64_classify_type(cur, DirectAbi.Win64, t_s12, false, false) catch err { return Err(err.message()) }
     assert_msg(s12_wp.pass_mode == X64PassMode.IndirectPtr, "win64 12B indirect")
 
     let s16if_sp = x64_classify_type(cur, DirectAbi.SysVAmd64, t_s16_if, false, true) catch err { return Err(err.message()) }
     assert_msg(s16if_sp.pass_mode == X64PassMode.Direct && s16if_sp.eightbytes == 2 &&
         s16if_sp.cls0 == X64EightbyteClass.Integer && s16if_sp.cls1 == X64EightbyteClass.Sse, "sysv 16B Int+Sse")
-    let s16if_wr = x64_classify_type(cur, DirectAbi.Win64, t_s16_if, true, true) catch err { return Err(err.message()) }
+    let s16if_wr = x64_classify_type(cur, DirectAbi.Win64, t_s16_if, true, false) catch err { return Err(err.message()) }
     assert_msg(s16if_wr.pass_mode == X64PassMode.Sret && s16if_wr.returns_sret_in_rax, "win64 16B sret")
 
     let s16ff_sr = x64_classify_type(cur, DirectAbi.SysVAmd64, t_s16_ff, true, true) catch err { return Err(err.message()) }
@@ -221,7 +221,7 @@ fn test_abi_classification_matrix() -> Result[void, String] {
     // 6. Packed unaligned struct -> SysV MEMORY, Win64 Indirect
     let spk_sp = x64_classify_type(cur, DirectAbi.SysVAmd64, t_spacked, false, true) catch err { return Err(err.message()) }
     assert_msg(spk_sp.pass_mode == X64PassMode.MemoryByVal, "sysv packed unaligned MEMORY")
-    let spk_wp = x64_classify_type(cur, DirectAbi.Win64, t_spacked, false, true) catch err { return Err(err.message()) }
+    let spk_wp = x64_classify_type(cur, DirectAbi.Win64, t_spacked, false, false) catch err { return Err(err.message()) }
     assert_msg(spk_wp.pass_mode == X64PassMode.IndirectPtr, "win64 packed 9B indirect")
 
     // 7. 24B struct & String (24B)
@@ -229,7 +229,7 @@ fn test_abi_classification_matrix() -> Result[void, String] {
     assert_msg(s24_sp.pass_mode == X64PassMode.MemoryByVal, "sysv 24B stack byval")
     let str_sr = x64_classify_type(cur, DirectAbi.SysVAmd64, t_str, true, true) catch err { return Err(err.message()) }
     assert_msg(str_sr.pass_mode == X64PassMode.Sret && str_sr.returns_sret_in_rax, "sysv String 24B sret")
-    let str_wp = x64_classify_type(cur, DirectAbi.Win64, t_str, false, true) catch err { return Err(err.message()) }
+    let str_wp = x64_classify_type(cur, DirectAbi.Win64, t_str, false, false) catch err { return Err(err.message()) }
     assert_msg(str_wp.pass_mode == X64PassMode.IndirectPtr, "win64 String 24B indirect")
 
     // 8. >64B Kova aggregate parity with `pir_lower.cpp`:
@@ -261,8 +261,8 @@ fn test_abi_classification_matrix() -> Result[void, String] {
     assert_msg(match wplan.param_locs.index_get(3) { X64ArgLoc.Xmm(x) => x.eq(xmm_3()), _ => false }, "win64 slot3 XMM3")
     assert_msg(match wplan.param_locs.index_get(4) { X64ArgLoc.StackByVal(off, _, _) => off == 32, _ => false }, "win64 slot4 stack+32")
 
-    // Win64 WITH sret (S16_IF): sret in RCX shifts params to (RDX, XMM2, R9, Stack@32, Stack@40)
-    let wplan_sret = x64_assign_call_plan(cur, DirectAbi.Win64, ptids, t_s16_if, true) catch err { return Err(err.message()) }
+    // Win64 WITH sret (S16_IF, C ABI): sret in RCX shifts params to (RDX, XMM2, R9, Stack@32, Stack@40)
+    let wplan_sret = x64_assign_call_plan(cur, DirectAbi.Win64, ptids, t_s16_if, false) catch err { return Err(err.message()) }
     defer wplan_sret.destroy()
     assert_msg(wplan_sret.has_sret, "win64 S16IF needs sret")
     assert_msg(match wplan_sret.ret_loc { X64RetLoc.Sret(r) => r.eq(reg_rcx()), _ => false }, "win64 sret in RCX")
@@ -291,7 +291,7 @@ fn test_abi_classification_matrix() -> Result[void, String] {
     assert_msg(DirectTarget.WindowsX86_64.os() == DirectOs.Windows, "win64 os")
     assert_msg(DirectTarget.WindowsX86_64.abi() == DirectAbi.Win64, "win64 abi")
 
-    // Verify direct_x86_64_lower_raw returns clean Fallback on valid CBPIR
+    // Verify direct_x86_64_lower_raw lowers valid CBPIR on LinuxX86_64 (W2-A cutover)
     let addr = unsafe { builtin.lossy_to[i64](builtin.addr(blob.as_mut_ptr())) }
     match direct_x86_64_lower_raw(addr, blob.len(), DirectLowerOptions {
         target: DirectTarget.LinuxX86_64,
@@ -300,12 +300,11 @@ fn test_abi_classification_matrix() -> Result[void, String] {
         export_only: false,
         shard_fns: None,
     }) {
-        Ok(b) => { b.drop(); return Err("expected Fallback from direct_x86_64_lower_raw") },
-        Err(e) => {
-            assert_msg(e.is_fallback(), "direct_x86_64_lower_raw must return Fallback")
-            assert_eq(e.message_for("direct_x86_64"),
-                "direct_x86_64_fallback: direct_x86_64: CBPIR body lowering pending on target host")
+        Ok(b) => {
+            assert_msg(b.len() > 64, "ELF64 stub object non-empty")
+            b.drop()
         },
+        Err(e) => { return Err("unexpected error from LinuxX86_64 lower_raw: " + e.message()) },
     }
     return Ok(void)
 }
@@ -450,11 +449,11 @@ fn test_win64_weak_symbol_fallback() -> Result[void, String] {
     )
     match win_res {
         Ok(obj) => {
+            assert_msg(obj.len() > 64, "Win64 COMDAT object non-empty for WEAK_ODR")
+            assert_eq(le_word(obj, 0, 2), IMAGE_FILE_MACHINE_AMD64)
             obj.drop()
-            return Err("expected DirectError.Fallback for Win64 CBPIR_FN_WEAK_ODR")
         },
-        Err(DirectError.Fallback(_)) => {},
-        Err(other) => { return Err("expected Fallback, got: " + other.message()) },
+        Err(other) => { return Err("expected Win64 COMDAT object for WEAK_ODR, got: " + other.message()) },
     }
 
     // (b) ObjUnit with ObjSymKind.WeakFunc must Fallback on Win64 COFF, but succeed on Linux ELF64.
