@@ -351,11 +351,12 @@ const CORO_TRAP_KIND_BOUNDS: u64 = 2
 
 fn emit_coro_bounds_check(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
                           mut b: RawPodBuilder, idx_u64: u32, len_u64: u32,
-                          msg: String) -> Result[void, String] {
+                          source: u32, msg: String) -> Result[void, String] {
     if b.is_term() { return Ok(void) }
     let in_bounds = b.emit(CBPIR_OP_LT, CBPIR_IF_UNSIGNED, abi.t_bool, idx_u64, len_u64, 0)
     let ok_bb = b.new_block()
     let trap_bb = b.new_block()
+    let _ = b.checks.insert(in_bounds, source)
     b.branch(in_bounds, ok_bb, trap_bb, abi.t_void)
     b.set_block(trap_bb)
     let kind_v = b.c_scalar(pool, CORO_TRAP_KIND_BOUNDS, abi.t_i32)?
@@ -535,11 +536,11 @@ fn lower_place_addr(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
             let len_u64 = b.emit(CBPIR_OP_EXTRACT, 0, abi.t_u64, bv, 1, 0)
             if idx_is_128 {
                 let len_128 = b.emit(CBPIR_OP_CAST, 0, idx_tid, len_u64, 0, 0)
-                emit_coro_bounds_check(pool, abi, rt, mut b, idx_v, len_128, "slice index out of bounds")?
+                emit_coro_bounds_check(pool, abi, rt, mut b, idx_v, len_128, rctx.orig_pod.insts_start + local, "slice index out of bounds")?
                 idx_u64 = b.emit(CBPIR_OP_CAST, 0, abi.t_u64, idx_v, 0, 0)
             } else {
                 idx_u64 = b.emit(CBPIR_OP_CAST, 0, abi.t_u64, idx_v, 0, 0)
-                emit_coro_bounds_check(pool, abi, rt, mut b, idx_u64, len_u64, "slice index out of bounds")?
+                emit_coro_bounds_check(pool, abi, rt, mut b, idx_u64, len_u64, rctx.orig_pod.insts_start + local, "slice index out of bounds")?
             }
         } else {
             idx_u64 = b.emit(CBPIR_OP_CAST, 0, abi.t_u64, idx_v, 0, 0)
@@ -594,10 +595,10 @@ fn lower_place_addr(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
                     let len_u64 = b.c_scalar(pool, arr_len, abi.t_u64)?
                     if idx_is_128 {
                         let len_128 = b.emit(CBPIR_OP_CAST, 0, idx_tid, len_u64, 0, 0)
-                        emit_coro_bounds_check(pool, abi, rt, mut b, idx_v, len_128, "fixed array index is out of bounds")?
+                        emit_coro_bounds_check(pool, abi, rt, mut b, idx_v, len_128, rctx.orig_pod.insts_start + local, "fixed array index is out of bounds")?
                     } else {
                         idx_u64 = b.emit(CBPIR_OP_CAST, 0, abi.t_u64, idx_v, 0, 0)
-                        emit_coro_bounds_check(pool, abi, rt, mut b, idx_u64, len_u64, "fixed array index is out of bounds")?
+                        emit_coro_bounds_check(pool, abi, rt, mut b, idx_u64, len_u64, rctx.orig_pod.insts_start + local, "fixed array index is out of bounds")?
                     }
                 }
             }
@@ -1170,6 +1171,7 @@ fn lower_inst_in_resume(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
                     } else { b.emit(CBPIR_OP_LOAD, 0, bm.val_tid, p, 0, 0) }
                 } else { cur0 }
                 let nv = b.emit(upd_to_binop(pool, ins.op2, bm.val_tid), ins.flags, bm.val_tid, cur, rhs_v, 0)
+                let _ = b.checks.insert(nv, rctx.orig_pod.insts_start + local)
                 let _ = b.emit_void(CBPIR_OP_STORE, 0, abi.t_void, p, nv, 0)
             } else if let Some(fidx) = plan.local_slots.get(key) {
                 let sl = plan.slot_at(fidx)
@@ -1187,6 +1189,7 @@ fn lower_inst_in_resume(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
                     } else { b.load_field(rctx.fp, fidx, sl.type_id) }
                 } else { cur0 }
                 let nv = b.emit(upd_to_binop(pool, ins.op2, sl.type_id), ins.flags, sl.type_id, cur, rhs_v, 0)
+                let _ = b.checks.insert(nv, rctx.orig_pod.insts_start + local)
                 b.store_field(rctx.fp, fidx, sl.type_id, sl.ptr_type_id, nv, abi.t_void)
             } else { return Err("pir_coro_lower: no matching UPDATE slot for " + pool.sym_str(t_pay)) }
         } else {
@@ -1217,6 +1220,7 @@ fn lower_inst_in_resume(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
                 } else { b.emit(CBPIR_OP_LOAD, 0, pl.1, dst_p, 0, 0) }
             } else { cur0 }
             let nv = b.emit(upd_to_binop(pool, ins.op2, pl.1), ins.flags, pl.1, cur, rhs_v, 0)
+            let _ = b.checks.insert(nv, rctx.orig_pod.insts_start + local)
             let _ = b.emit_void(CBPIR_OP_STORE, 0, abi.t_void, dst_p, nv, 0)
         }
         return Ok(CBPIR_NONE)
@@ -2167,7 +2171,11 @@ fn lower_non_suspend_expr(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFn
         let nes = cf_u32(pool.extra_u32.len())
         for i in 0..nw.len() { let _ = pool.push_extra(nw.index_get(i))? }
         if coro_is_void_ty(pool, ins.type_id) { return Ok(b.emit_void(op, ins.flags, ins.type_id, nes, cf_u32(nw.len()), ins.op2)) }
-        return Ok(b.emit(op, ins.flags, ins.type_id, nes, cf_u32(nw.len()), ins.op2))
+        let emitted = b.emit(op, ins.flags, ins.type_id, nes, cf_u32(nw.len()), ins.op2)
+        if op == CBPIR_OP_SLICE_INDEX || op == CBPIR_OP_ARRAY_GET {
+            let _ = b.checks.insert(emitted, rctx.orig_pod.insts_start + local)
+        }
+        return Ok(emitted)
     }
     if op == CBPIR_OP_AGGREGATE {
         let cnt = cf_i64(ins.op1)

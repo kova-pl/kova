@@ -104,6 +104,21 @@ class SidecarTests(unittest.TestCase):
         self.assertIn("other", second["rows"][0]["backend_location"])
         self.assertIn("llvm.ssub.with.overflow", (self.root / "sample.ll").read_text())
 
+    def test_suspended_update_and_index(self):
+        self.source.write_text("""package sample
+extern "C" fn keel_coro_yield()
+pub fn step(mut xs: []mut i64, n: i64) -> i64 {
+    let mut i = n
+    unsafe { keel_coro_yield() }
+    i += 1
+    xs[i] = 7
+    return xs[i]
+}
+fn main() {}
+""")
+        self.build("resume.ll", 0, "--emit-llvm")
+        self.assertIn("$sl_resume", (self.root / "resume.ll").read_text())
+
     def test_checked_retry(self):
         self.source.write_text("package sample\npub fn folded() -> i32 { return 1 + 2 }\nfn main() {}\n")
         doc, log = self.build("fold.ll", 0, "--emit-llvm")

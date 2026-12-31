@@ -94,7 +94,24 @@ impl EvidenceTrace {
                 let ins = pool.insts.index_get(at)
                 let kind = cbpir_removed_operation(ins)
                 let id = f"{fid}/{i}"
-                let check = if kind == "" { check_kind(ins) } else { kind }
+                let mut check = if kind == "" { check_kind(ins) } else { kind }
+                let mut original = at
+                if phase == 5 {
+                    if let Some(from) = pool.split_checks.get(at) {
+                        let src = pool.insts.index_get(from)
+                        let expected = check_kind(src)
+                        if expected == "index" && ins.opcode == CBPIR_OP_LT {
+                            if i + 1 >= builtin.to[i64](pod.insts_len) { return Err("missing bounds branch") }
+                            let branch = pool.insts.index_get(at + 1)
+                            if (ins.flags & CBPIR_IF_UNSIGNED) == 0 || branch.opcode != CBPIR_OP_BRANCH ||
+                               branch.op0 != ins.result_id || branch.op1 == branch.op2 { return Err("invalid bounds branch") }
+                        } else if expected != check && expected != "update." + check {
+                            return Err("split check kind mismatch")
+                        }
+                        original = from
+                        check = expected
+                    }
+                }
                 if check == "" { continue }
                 // The structured passes preserve local indices. Admission
                 // can omit a fallback subtree and splitting moves the body
@@ -106,14 +123,20 @@ impl EvidenceTrace {
                     let span = pool.spans.index_get(builtin.to[i64](pod.spans_start) + builtin.to[i64](ins.span_id))
                     suffix = suffix + f"/{span.file_id}/{span.line}/{span.col}"
                 }
-                let source = if phase == 1 || phase == 5 { parent + suffix } else { id + "/" + check }
+                // The splitter appends raw pods and retains the structured rows.
+                // Join transformed operations to the exact pre-split instruction.
+                let linked = check == "index" || starts_with(check, "update.")
+                let split_key = f"split/{original}/{check}"
+                let source = if phase == 5 && linked { split_key }
+                    else if phase == 1 || phase == 5 { parent + suffix } else { id + "/" + check }
                 let prior = self.checked.get(source) ?? 0
                 if !clone && prior > 0 {
                     if prior == 1 { let _ = self.checked.remove(source) }
                     else { let _ = self.checked.insert(source, prior - 1) }
                 }
                 if kind == "" {
-                    let key = if phase == 0 || phase == 4 { symbol + suffix } else { id + "/" + check }
+                    let key = if phase == 4 && linked { split_key }
+                        else if phase == 0 || phase == 4 { symbol + suffix } else { id + "/" + check }
                     let _ = next.insert(key, (next.get(key) ?? 0) + 1)
                     continue
                 }
