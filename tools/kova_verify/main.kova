@@ -1,16 +1,18 @@
 // verify_cmd: python3 -B tests/verify/sys_verify_tlc/test_sys_verify.py && python3 -B scripts/check_cpp_loc_guard.py --enforce --limit 15466 && git diff --check
 package kova_verify
 
-import std.fs.{read_to_string}
+import std.fs.{OsFs, read_to_string, path_dirname, path_basename}
 import std.mem.{ArenaMgr, ByteSize}
 import std.os.{args}
 import std.err.{Report, ErrorStatus, ErrorStatusProvider, ErrorDisplay}
 import json_ast.{str_has_prefix}
 import tlc_diag.{diagnose}
-import tla_emit.{render, emit, save}
-import sys_receipt.{prepare, receipt}
+import tla_emit.{render, emit, save, ensure_dir}
+import sys_receipt.{prepare, receipt_with_repro}
 import tlc_runner.{Budget, incomplete, doctor, check_model, decimal}
-import sys_model.{load_model, quote}
+import sys_model.{load_model_with_opts, quote}
+import smir_bridge.{lower_smir_to_system_json}
+import sim_repro.{emit_sim_repro}
 
 @derive(Error)
 struct VerifyError {
@@ -25,16 +27,76 @@ fn failure(code: String, message: String) -> Report[VerifyError] {
 
 fn usage() -> String {
     return "kova-verify doctor\n" +
-        "kova-verify validate [model] [--analysis file]\n" +
-        "kova-verify check [model] [--analysis file] [--out dir] [--emit-only] " +
-        "[--workers N] [--timeout-ms N] [--cancel-file path]\n" +
+        "kova-verify validate [model] [--analysis file] [--machine name] [--source-file path]\n" +
+        "kova-verify lower-smir <smir.json> [--machine name] [--source-file path] [--out path]\n" +
+        "kova-verify check [model] [--analysis file] [--machine name] [--source-file path] [--out dir] [--emit-only] " +
+        "[--emit-sim-repro path] [--workers N] [--timeout-ms N] [--cancel-file path]\n" +
         "kova-verify diagnose <tlc.log> <sourcemap.json>\n" +
+        "kova-verify sim-repro <tlc.log> <sourcemap.json> [--model name] [--out path]\n" +
         "The default model directory is verify/ and the default output is verify-out/."
+}
+
+fn write_file_path(path: String, content: String) -> Result[void, String] {
+    let parent = path_dirname(path)
+    let name = path_basename(path)
+    let target_dir = if parent == "" { "." } else { parent }
+    ensure_dir(target_dir)?
+    let fs = OsFs.open(target_dir) catch { return Err("cannot open " + target_dir) }
+    defer fs.destroy()
+    fs.write_atomic(name, content) catch { return Err("cannot write " + path) }
+    return Ok(void)
 }
 
 fn run(argv: []String) -> Result[i64, Report[VerifyError]] {
     if argv.len() == 2 && (argv[1] == "--help" || argv[1] == "-h") {
         println(usage())
+        return Ok(0)
+    }
+    if argv.len() >= 2 && argv[1] == "lower-smir" {
+        if argv.len() < 3 { return Err(failure("SV_USAGE", usage())) }
+        let mut smir_path = argv[2] + ""
+        let mut machine = ""
+        let mut src_file = ""
+        let mut out_path = ""
+        let mut i = 3
+        while i < argv.len() {
+            if argv[i] == "--machine" && i + 1 < argv.len() { i += 1; machine = argv[i] + "" }
+            else if argv[i] == "--source-file" && i + 1 < argv.len() { i += 1; src_file = argv[i] + "" }
+            else if argv[i] == "--out" && i + 1 < argv.len() { i += 1; out_path = argv[i] + "" }
+            else { return Err(failure("SV_USAGE", "unknown or incomplete option " + argv[i])) }
+            i += 1
+        }
+        let raw = read_to_string(smir_path) catch { return Err(failure("SV_MODEL", "cannot read SMIR file")) }
+        let lowered = lower_smir_to_system_json(raw, machine, src_file) catch msg { return Err(failure("SV_MODEL", msg)) }
+        if out_path != "" {
+            write_file_path(out_path, lowered) catch msg { return Err(failure("SV_OUTPUT", msg)) }
+            println("{\"schema\":\"kova.system.v1\",\"output\":" + quote(out_path) + "}")
+        } else {
+            print(lowered)
+        }
+        return Ok(0)
+    }
+    if argv.len() >= 2 && argv[1] == "sim-repro" {
+        if argv.len() < 4 { return Err(failure("SV_USAGE", usage())) }
+        let mut model_name = ""
+        let mut out_path = ""
+        let mut i = 4
+        while i < argv.len() {
+            if argv[i] == "--model" && i + 1 < argv.len() { i += 1; model_name = argv[i] + "" }
+            else if argv[i] == "--out" && i + 1 < argv.len() { i += 1; out_path = argv[i] + "" }
+            else { return Err(failure("SV_USAGE", "unknown or incomplete option " + argv[i])) }
+            i += 1
+        }
+        let log = read_to_string(argv[2]) catch { return Err(failure("SV_TRACE", "cannot read log")) }
+        let map = read_to_string(argv[3]) catch { return Err(failure("SV_TRACE", "cannot read source map")) }
+        let diag = diagnose(log, map) catch msg { return Err(failure("SV_TRACE", msg)) }
+        let repro = emit_sim_repro(diag, model_name) catch msg { return Err(failure("SV_TRACE", msg)) }
+        if out_path != "" {
+            write_file_path(out_path, repro) catch msg { return Err(failure("SV_OUTPUT", msg)) }
+            println("{\"schema\":\"kova.sim.repro.receipt.v1\",\"output\":" + quote(out_path) + "}")
+        } else {
+            print(repro)
+        }
         return Ok(0)
     }
     if argv.len() == 4 && argv[1] == "diagnose" {
@@ -56,6 +118,9 @@ fn run(argv: []String) -> Result[i64, Report[VerifyError]] {
     }
     let mut path = ""
     let mut analysis = ""
+    let mut machine = ""
+    let mut source_file = ""
+    let mut sim_repro_out = ""
     let mut dir = "verify-out"
     let mut emit_only = false
     let mut workers = 1
@@ -65,9 +130,12 @@ fn run(argv: []String) -> Result[i64, Report[VerifyError]] {
     while i < argv.len() {
         if !str_has_prefix(argv[i], "-") && path == "" { path = argv[i] + "" }
         else if argv[i] == "--analysis" && i + 1 < argv.len() { i += 1; analysis = argv[i] + "" }
+        else if argv[i] == "--machine" && i + 1 < argv.len() { i += 1; machine = argv[i] + "" }
+        else if argv[i] == "--source-file" && i + 1 < argv.len() { i += 1; source_file = argv[i] + "" }
         else if argv[1] == "validate" { return Err(failure("SV_USAGE", usage())) }
         else if argv[i] == "--emit-only" { emit_only = true }
         else if argv[i] == "--out" && i + 1 < argv.len() { i += 1; dir = argv[i] + "" }
+        else if argv[i] == "--emit-sim-repro" && i + 1 < argv.len() { i += 1; sim_repro_out = argv[i] + "" }
         else if argv[i] == "--workers" && i + 1 < argv.len() { i += 1; workers = decimal(argv[i], 64) }
         else if argv[i] == "--timeout-ms" && i + 1 < argv.len() { i += 1; timeout_ms = decimal(argv[i], 86400000) }
         else if argv[i] == "--cancel-file" && i + 1 < argv.len() { i += 1; cancel = argv[i] + "" }
@@ -76,14 +144,14 @@ fn run(argv: []String) -> Result[i64, Report[VerifyError]] {
     }
     if path == "" { path = "verify" }
     if argv[1] == "validate" {
-        let model = load_model(path, analysis) catch msg { return Err(failure("SV_MODEL", msg)) }
+        let model = load_model_with_opts(path, analysis, machine, source_file) catch msg { return Err(failure("SV_MODEL", msg)) }
         println("{\"model\":" + quote(model.name) + "}")
         return Ok(0)
     }
     if workers <= 0 || timeout_ms <= 0 { return Err(failure("SV_USAGE", "invalid worker or time budget")) }
     let lock = prepare(dir) catch msg { return Err(failure("SV_OUTPUT", msg)) }
     defer lock.unlock()
-    let model = load_model(path, analysis) catch msg { return Err(failure("SV_MODEL", msg)) }
+    let model = load_model_with_opts(path, analysis, machine, source_file) catch msg { return Err(failure("SV_MODEL", msg)) }
     let files = render(model)
     emit(dir, files) catch msg { return Err(failure("SV_EMIT", msg)) }
     let budget = Budget { workers: workers, timeout_ms: timeout_ms, cancel: cancel }
@@ -92,11 +160,16 @@ fn run(argv: []String) -> Result[i64, Report[VerifyError]] {
         save(dir, "tlc.log", result.log) catch msg { return Err(failure("SV_OUTPUT", msg)) }
     }
     let mut diag = ""
+    let mut repro_text = ""
     if result.level == "COUNTEREXAMPLE" {
         diag = diagnose(result.log, files.mapping) catch msg { return Err(failure("SV_TRACE", msg)) }
         save(dir, "diagnostics.json", diag) catch msg { return Err(failure("SV_OUTPUT", msg)) }
+        if sim_repro_out != "" {
+            repro_text = emit_sim_repro(diag, model.name) catch msg { return Err(failure("SV_TRACE", msg)) }
+            write_file_path(sim_repro_out, repro_text) catch msg { return Err(failure("SV_OUTPUT", msg)) }
+        }
     }
-    let record = receipt(model, files, budget, result, diag)
+    let record = receipt_with_repro(model, files, budget, result, diag, sim_repro_out, repro_text)
     save(dir, "receipt.json", record) catch msg { return Err(failure("SV_OUTPUT", msg)) }
     println(record)
     if result.level == "COUNTEREXAMPLE" { return Ok(1) }

@@ -125,6 +125,10 @@ pub fn driver_verify_usage() -> String {
         "  --json                       Emit structured JSON report (schema: kova.verify.v1)\n" +
         "  --format <text|json|agent>   Select output format (text, json, or compact agent summary)\n" +
         "  --emit-smt2 <dir>            Write deterministic .smt2 VC scripts into <dir> (works even without z3; alias: --emit-smt)\n" +
+        "  --backend=tlc                Verify @state_machine SMIR via TLA+/TLC (kova-verify)\n" +
+        "  --emit-sim-repro <path>      With --backend=tlc, write SimUniverse replay .kova skeleton on counterexample\n" +
+        "  --machine <name>             With --backend=tlc, select a specific @state_machine struct\n" +
+        "  --out <dir>                  With --backend=tlc, output directory for TLA+/CFG/receipt (default: verify-out)\n" +
         "  --emit-only, --dry-run       Emit/enumerate VCs without invoking z3 (verdict: NOT_CHECKED)\n" +
         "  --emit-facts <path>          Export Mode-A proved safety facts JSON (schema: kova.verify.facts.v1)\n" +
         "  --emit-receipt <path>        Write verification receipt JSON (schema: kova.verify.receipt.v1)\n" +
@@ -2285,6 +2289,382 @@ fn driver_verify_bmc(argv: DomainVec[String], compiler_exe: String,
     return driver_write("kova verify: z3-bmc helper unavailable or incomplete output\n", err, DRIVER_USAGE)
 }
 
+fn driver_verify_find_tlc_bin(compiler_exe: String) -> Result[String, String] {
+    let exe_name = if env_get("PATHEXT").is_some() { "kova-verify.exe" } else { "kova-verify" }
+    if let Some(explicit) = env_get("KOVA_VERIFY_BIN") {
+        if explicit != "" {
+            if scan_file_exists(explicit) { return Ok(explicit) }
+            return Err("KOVA_VERIFY_BIN points to missing binary `" + explicit + "`")
+        }
+    }
+    let comp_dir = host_path_dirname(compiler_exe)
+    let sibling = host_path_join(comp_dir, exe_name)
+    if scan_file_exists(sibling) { return Ok(sibling) }
+    let mut root = env_get("KOVA_SOURCE_ROOT") ?? { comp_dir }
+    let mut level: i64 = 0
+    while level < 4 {
+        let in_build = host_path_join(host_path_join(root, "build"), exe_name)
+        if scan_file_exists(in_build) { return Ok(in_build) }
+        let at_root = host_path_join(root, exe_name)
+        if scan_file_exists(at_root) { return Ok(at_root) }
+        root = host_path_dirname(root)
+        level += 1
+    }
+    return Err("kova-verify binary not found; build tools/kova_verify or set KOVA_VERIFY_BIN")
+}
+
+// Lower a `.kova` file directly through the stage1 frontend to extract
+// `TypedHir.attributes["$smir$all"]` (or `"$smir$<machine_name>"`).
+fn verify_extract_smir_from_file(target_file: String, compiler_exe: String,
+                                 target_triple: String, machine_name: String) -> Result[String, String] {
+    let norm = scan_normalize_path(target_file)
+    let src = driver_tool_read(norm) catch rerr {
+        return Err("cannot read `" + target_file + "`: " + rerr)
+    }
+    let file_paths = DomainVec[String].with_capacity(2)
+    defer file_paths.destroy()
+    file_paths.push(norm)
+
+    let streams = DomainVec[SyntaxTokenStream].with_capacity(1)
+    let asts = DomainVec[AstArena].with_capacity(1)
+    let stream = lex_syntax_source(src, norm, 0)
+    let mut arena = parse_syntax_tokens(stream, 0, 0)
+    streams.push(stream)
+    defer {
+        arena.destroy()
+        for i in 1..asts.len() { asts.index_get(i).destroy() }
+        for item in streams { item.destroy() }
+        asts.destroy()
+        streams.destroy()
+    }
+    if arena.error_count() > 0 {
+        let mut msg = "syntax error(s) in `" + target_file + "`"
+        if arena.diagnostics.len() > 0 {
+            let d = arena.diagnostics.index_get(0)
+            msg = norm + ":" + fmt_i64(builtin.to[i64](d.span.line)) + ":" + fmt_i64(builtin.to[i64](d.span.col)) +
+                ": error[" + d.code + "]: " + d.msg
+        }
+        return Err(msg)
+    }
+
+    let roots = scan_discover_search_roots(norm, compiler_exe)
+    let lock_root = if roots.project_root != "" { roots.project_root } else { roots.entry_dir }
+    let kernel = if roots.std_dir != "" && !scan_file_exists(host_path_join(roots.std_dir, "collections/vec.kova")) {
+        scan_normalize_path(host_path_join(roots.std_dir, "contracts/axioms.kova"))
+    } else { "" }
+    let instances = DomainVec[LockedDependency].new()
+    defer instances.destroy()
+    let lock = qbuild_validate_project_lock(lock_root, instances)
+    roots.destroy()
+    let (locked, root_entry, deps) = lock?
+    defer deps.destroy()
+
+    let resolved_triple = qbuild_resolve_direct_triple(target_triple)
+    let resolved_ptr_bytes: u32 = if smt_target_ptr_bits(resolved_triple) == 32 { 4 } else { 8 }
+    let mut config = QueryDbConfig.default_config()
+    config.target = HirTargetLayout {
+        trusted_pure_ffi_csv: "",
+        triple: resolved_triple,
+        ptr_size: resolved_ptr_bytes,
+        ptr_align: resolved_ptr_bytes,
+        max_copy_bytes: 64
+    }
+    config.max_ast_entries = 1
+    config.max_hir_entries = 0
+    config.max_memory_bytes = 0
+    let db = QueryDb.with_config(config)
+    defer db.destroy()
+    let session = compile_session_new("", "", "")
+    let plan = qbuild_discover_graph(db, norm, compiler_exe, session, locked, root_entry, deps, instances,
+                                    resolved_triple, false, false, true)?
+    for d in plan.import_diags {
+        if d.is_error && !verify_kernel_import(db, kernel, d.file, d.code, d.message) {
+            return Err(d.file + ":" + fmt_i64(d.line) + ":" + fmt_i64(d.col) +
+                ": error[" + d.code + "]: " + d.message)
+        }
+    }
+    if plan.trusted_pure_ffi_csv != "" {
+        let mut state = db.state.index_get(0)
+        state.config.target.trusted_pure_ffi_csv = plan.trusted_pure_ffi_csv
+        let mut states = db.state
+        states.index_set(0, state)
+    }
+    let pid = plan.entry_pkg_id
+    let entry_pkg = db.pkgs.index_get(qdb_i64(pid))
+    let sdk_origin = db.sdk_origin(entry_pkg)
+    for fid in entry_pkg.file_ids {
+        let file = db.files.index_get(qdb_i64(fid))
+        if file.path == plan.entry_file {
+            arena.resolved_package = file.resolved_package
+            arena.resolved_imports = file.resolved_imports
+            arena.verified_source = file.verified_source
+            asts.push(arena)
+        } else {
+            let local_id = builtin.truncate[u16](asts.len())
+            let sibling = lex_syntax_source(file.content, file.path, local_id)
+            let mut ast = parse_syntax_tokens(sibling, 0, local_id)
+            ast.resolved_package = file.resolved_package
+            ast.resolved_imports = file.resolved_imports
+            ast.verified_source = file.verified_source
+            asts.push(ast)
+            streams.push(sibling)
+            file_paths.push(file.path)
+        }
+    }
+
+    let mut merged_exports = PkgExports.new("")
+    defer merged_exports.destroy()
+    let upstream_hirs = DomainVec[TypedHir].new()
+    defer upstream_hirs.destroy()
+    if db.pkgs.len() > 1 {
+        let upstream = query_upstream_packages(db, pid)
+        defer upstream.destroy()
+        let empty = DomainVec[u32].new()
+        defer empty.destroy()
+        let _ = db.register_package(entry_pkg.pkg_name, empty, empty)
+        let mut exec_opts = DagExecOptions.parallel(1)
+        exec_opts.emit_artifacts = false
+        exec_opts.entry_pkg_id = qdb_i64(pid)
+        let dag = execute_dag_incremental(db, exec_opts)?
+        defer dag.destroy()
+        if dag.total_errors > 0 {
+            return Err("dependency compilation failed for " + norm)
+        }
+        merged_exports.verified_std_mem = db.verified_manager_package() != HIR_NONE
+        let mut i = upstream.len()
+        while i > 0 {
+            i -= 1
+            let idx = qdb_i64(upstream.index_get(i))
+            let mut pe = db.pkg_exports.index_get(idx)
+            if pe.has_exports {
+                merged_exports.merge_from(pe.exports)
+                pe.exports.destroy()
+                pe.has_exports = false
+                let mut exports = db.pkg_exports
+                exports.index_set(idx, pe)
+            }
+            let he = db.pkg_hirs.index_get(idx)
+            if he.has_hir { upstream_hirs.push(he.hir) }
+        }
+    }
+
+    let target = db.config().target
+    let mut hir = TypedHir.new("")
+    hir.module.sdk_origin = sdk_origin
+    let ctx = HirResolveContext.new(target)
+    hir = hir_run_resolve_passes(asts, streams, hir, ctx, merged_exports)
+    let (hir2, syn_arena_opt, syn_stream_opt) = hir_run_derive_pass(asts, streams, hir, ctx)
+    hir = hir2
+    if let Some(syn_arena) = syn_arena_opt {
+        let work_asts = DomainVec[AstArena].with_capacity(2)
+        for item in asts { work_asts.push(item) }
+        work_asts.push(syn_arena)
+        let work_streams = DomainVec[SyntaxTokenStream].with_capacity(2)
+        for item in streams { work_streams.push(item) }
+        if let Some(syn_stream) = syn_stream_opt { work_streams.push(syn_stream) }
+        hir = hir_run_check_pass_with_templates(work_asts, work_streams, hir, ctx, upstream_hirs)
+        work_asts.destroy()
+        work_streams.destroy()
+        syn_arena.destroy()
+        if let Some(syn_stream) = syn_stream_opt { syn_stream.destroy() }
+    } else {
+        hir = hir_run_check_pass_with_templates(asts, streams, hir, ctx, upstream_hirs)
+    }
+    ctx.destroy()
+    defer hir.destroy()
+
+    if hir.error_count() > 0 {
+        let mut msg = "compile error(s) in `" + target_file + "`"
+        let mut di: i64 = 0
+        while di < hir.diags.items.len() {
+            let d = hir.diags.items.index_get(di)
+            if d.severity == 1 {
+                let fi = builtin.to[i64](d.span.file_id)
+                let path = if fi < file_paths.len() { file_paths.index_get(fi) } else { norm }
+                msg = path + ":" + fmt_i64(builtin.to[i64](d.span.line)) + ":" + fmt_i64(builtin.to[i64](d.span.col)) +
+                    ": error[" + d.code + "]: " + d.msg
+                break
+            }
+            di += 1
+        }
+        return Err(msg)
+    }
+
+    let key = if machine_name != "" { "$smir$" + machine_name } else { "$smir$all" }
+    let Some(raw_smir) = hir.attributes.get(key) else {
+        if machine_name != "" {
+            return Err("no @state_machine `" + machine_name + "` found in `" + target_file + "`")
+        }
+        return Err("no @state_machine declarations found in `" + target_file + "`")
+    }
+    if machine_name != "" {
+        return Ok("{\"schema\":\"kova.smir.state_machine.v1\",\"machines\":[" + raw_smir + "]}\n")
+    }
+    return Ok(raw_smir + "\n")
+}
+
+fn driver_verify_tlc(argv: DomainVec[String], compiler_exe: String,
+                     out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    let mut target = ""
+    let mut out_dir = "verify-out"
+    let mut emit_only = false
+    let mut emit_sim_repro = ""
+    let mut machine = ""
+    let mut analysis = ""
+    let mut workers = ""
+    let mut timeout_ms = ""
+    let mut cancel_file = ""
+    let mut target_triple = ""
+    let mut i: i64 = 2
+    while i < argv.len() {
+        let arg = argv.index_get(i)
+        i += 1
+        if arg == "--help" || arg == "-h" {
+            return driver_write(driver_verify_usage(), out, DRIVER_SUCCESS)
+        }
+        if arg == "--backend=tlc" || arg == "--json" || arg == "--format=json" || arg == "--format=text" {
+            continue
+        }
+        if arg == "--backend" {
+            if i >= argv.len() || argv.index_get(i) != "tlc" {
+                return driver_write("kova verify: error: expected `tlc` for --backend\n", err, DRIVER_USAGE)
+            }
+            i += 1
+            continue
+        }
+        if arg == "--format" {
+            if i >= argv.len() {
+                return driver_write("kova verify: error: missing value for --format\n", err, DRIVER_USAGE)
+            }
+            i += 1
+            continue
+        }
+        if arg == "--emit-only" || arg == "--dry-run" {
+            emit_only = true
+            continue
+        }
+        if arg == "--out" || starts_with(arg, "--out=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--out")
+            if !ok { return driver_write("kova verify: error: missing value for --out\n", err, DRIVER_USAGE) }
+            i = next_i; out_dir = val; continue
+        }
+        if arg == "--emit-sim-repro" || starts_with(arg, "--emit-sim-repro=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--emit-sim-repro")
+            if !ok { return driver_write("kova verify: error: missing value for --emit-sim-repro\n", err, DRIVER_USAGE) }
+            i = next_i; emit_sim_repro = val; continue
+        }
+        if arg == "--machine" || starts_with(arg, "--machine=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--machine")
+            if !ok { return driver_write("kova verify: error: missing value for --machine\n", err, DRIVER_USAGE) }
+            i = next_i; machine = val; continue
+        }
+        if arg == "--analysis" || starts_with(arg, "--analysis=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--analysis")
+            if !ok { return driver_write("kova verify: error: missing value for --analysis\n", err, DRIVER_USAGE) }
+            i = next_i; analysis = val; continue
+        }
+        if arg == "--workers" || starts_with(arg, "--workers=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--workers")
+            if !ok { return driver_write("kova verify: error: missing value for --workers\n", err, DRIVER_USAGE) }
+            i = next_i; workers = val; continue
+        }
+        if arg == "--timeout-ms" || starts_with(arg, "--timeout-ms=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--timeout-ms")
+            if !ok { return driver_write("kova verify: error: missing value for --timeout-ms\n", err, DRIVER_USAGE) }
+            i = next_i; timeout_ms = val; continue
+        }
+        if arg == "--cancel-file" || starts_with(arg, "--cancel-file=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--cancel-file")
+            if !ok { return driver_write("kova verify: error: missing value for --cancel-file\n", err, DRIVER_USAGE) }
+            i = next_i; cancel_file = val; continue
+        }
+        if arg == "--target" || starts_with(arg, "--target=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--target")
+            if !ok { return driver_write("kova verify: error: missing value for --target\n", err, DRIVER_USAGE) }
+            i = next_i; target_triple = val; continue
+        }
+        if starts_with(arg, "-") {
+            return driver_write("kova verify: error: unknown option `" + arg + "` for --backend=tlc\n", err, DRIVER_USAGE)
+        }
+        if target != "" {
+            return driver_write("kova verify: error: expected a single target for --backend=tlc\n", err, DRIVER_USAGE)
+        }
+        target = arg
+    }
+    if target == "" { target = "verify" }
+
+    let mut model_input = target
+    let mut source_file = ""
+    if ends_with(target, ".kova") {
+        let smir_json = verify_extract_smir_from_file(target, compiler_exe, target_triple, machine) catch sm_err {
+            return driver_write("kova verify: error: " + sm_err + "\n", err, DRIVER_USAGE)
+        }
+        if !hps_create_directory(out_dir) {
+            return driver_write("kova verify: error: cannot create output directory `" + out_dir + "`\n", err, DRIVER_USAGE)
+        }
+        let smir_path = host_path_join(out_dir, "smir.json")
+        driver_tool_write(smir_path, smir_json) catch werr {
+            return driver_write("kova verify: error: failed to write `" + smir_path + "`: " + werr + "\n", err, DRIVER_USAGE)
+        }
+        model_input = smir_path
+        source_file = target
+    }
+
+    let verifier_exe = driver_verify_find_tlc_bin(compiler_exe) catch find_err {
+        return driver_write("kova verify: " + find_err + "\n", err, 3)
+    }
+    let mut cmd = Cmd.new(verifier_exe) catch {
+        return driver_write("kova verify: error: cannot start `" + verifier_exe + "`\n", err, 3)
+    }
+    cmd.push_arg("check")
+    cmd.push_arg(model_input)
+    cmd.push_arg("--out")
+    cmd.push_arg(out_dir)
+    if emit_only { cmd.push_arg("--emit-only") }
+    if machine != "" {
+        cmd.push_arg("--machine")
+        cmd.push_arg(machine)
+    }
+    if source_file != "" {
+        cmd.push_arg("--source-file")
+        cmd.push_arg(source_file)
+    }
+    if analysis != "" {
+        cmd.push_arg("--analysis")
+        cmd.push_arg(analysis)
+    }
+    if emit_sim_repro != "" {
+        cmd.push_arg("--emit-sim-repro")
+        cmd.push_arg(emit_sim_repro)
+    }
+    if workers != "" {
+        cmd.push_arg("--workers")
+        cmd.push_arg(workers)
+    }
+    if timeout_ms != "" {
+        cmd.push_arg("--timeout-ms")
+        cmd.push_arg(timeout_ms)
+    }
+    if cancel_file != "" {
+        cmd.push_arg("--cancel-file")
+        cmd.push_arg(cancel_file)
+    }
+    cmd.set_timeout(Duration.from_millis(240000))
+    cmd.set_max_output_bytes(16777216)
+    let response = (move cmd).output() catch {
+        return driver_write("kova verify: error: failed to execute kova-verify\n", err, 3)
+    }
+    let stdout_s = response.stdout_str() catch { "" }
+    let stderr_s = response.stderr_str() catch { "" }
+    if stderr_s != "" {
+        let _ = err(stderr_s)
+    }
+    if response.timed_out || response.signaled {
+        return driver_write("kova verify: error: kova-verify timed out or terminated by signal\n", err, 3)
+    }
+    return driver_write(stdout_s, out, response.exit_code)
+}
+
 pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
                          out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
     if argv.len() >= 3 && argv.index_get(2) == "reconcile" {
@@ -2292,8 +2672,12 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
     }
     let mut backend_index: i64 = 2
     while backend_index < argv.len() {
-        if argv.index_get(backend_index) == "--backend=z3-bmc" {
+        let arg = argv.index_get(backend_index)
+        if arg == "--backend=z3-bmc" {
             return driver_verify_bmc(argv, compiler_exe, out, err)
+        }
+        if arg == "--backend=tlc" || (arg == "--backend" && backend_index + 1 < argv.len() && argv.index_get(backend_index + 1) == "tlc") {
+            return driver_verify_tlc(argv, compiler_exe, out, err)
         }
         backend_index += 1
     }

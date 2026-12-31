@@ -257,6 +257,130 @@ esac
         env["VIOLATION"] = "Invariant C_BobOwns is violated by the initial state:"
         self.assertEqual(self.check(MODEL, env=env)["cover"], {"C_BobOwns": True})
 
+    def test_state_machine_hir_to_smir_and_tla(self):
+        smir_path = self.root / "conn.smir.json"
+        env = dict(ENV, KOVA_SMIR_OUT=str(smir_path))
+        proc = subprocess.run([KOVA, "check", HERE / "conn_sm.kova"], cwd=ROOT, env=env,
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        smir = json.loads(smir_path.read_bytes())
+        self.assertEqual(smir["schema"], "kova.smir.state_machine.v1")
+        self.assertEqual(len(smir["machines"]), 1)
+        self.assertEqual(smir["machines"][0]["struct"], "Connection")
+
+        lowered_path = self.root / "conn.verify.json"
+        res = self.invoke("lower-smir", smir_path, "--source-file", "conn_sm.kova", "--out", lowered_path)
+        self.assertEqual(res["schema"], "kova.system.v1")
+        descriptor = json.loads(lowered_path.read_bytes())
+        self.assertEqual(descriptor["name"], "Connection")
+        self.assertEqual(descriptor["variables"], {"state": ["Init", "Connected", "Authed", "Closed"]})
+        self.assertEqual(descriptor["init"], {"state": "Init"})
+        self.assertFalse(descriptor["deadlock"])
+        self.assertEqual(len(descriptor["actions"]), 4)
+        self.assertEqual(descriptor["cover"][0]["name"], "Reach_Closed")
+
+        first = self.check(smir_path, "--source-file", "conn_sm.kova", "--emit-only")
+        second = self.check(smir_path, "--source-file", "conn_sm.kova", "--emit-only")
+        self.assertEqual(first, second)
+        self.assertEqual(first["model"], "Connection")
+        self.assertEqual(first["input_sha256"], digest(smir_path))
+        tla_bytes = (self.out / "System.tla").read_bytes()
+        self.assertNotIn(b"\r", tla_bytes)
+        tla = tla_bytes.decode("utf-8")
+        for term in (
+            'v_state \\in {"Init", "Connected", "Authed", "Closed"}',
+            'Init == TypeOK /\\ (v_state = "Init")',
+            "A_Step_Init_to_Connected ==",
+            "A_Step_Authed_to_Closed ==",
+            'C_Reach_Closed == ~(v_state = "Closed")',
+        ):
+            self.assertIn(term, tla)
+        self.assertEqual((self.out / "System.cfg").read_text(),
+                         "SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\nINVARIANT TypeOK\nINVARIANT I_ValidState\n")
+
+        # Multi-machine SMIR requires --machine; explicit --machine selects cleanly.
+        m2 = dict(smir["machines"][0], struct="SecondConn", field="phase")
+        multi_path = self.root / "multi.smir.json"
+        multi_path.write_text(json.dumps({"schema": "kova.smir.state_machine.v1",
+                                          "machines": [smir["machines"][0], m2]}), encoding="utf-8")
+        self.assertEqual(self.invoke("lower-smir", multi_path, code=2)["code"], "SV_MODEL")
+        self.assertEqual(self.invoke("validate", multi_path, "--machine", "SecondConn")["model"], "SecondConn")
+        self.assertEqual(self.invoke("validate", multi_path, "--machine", "Missing", code=2)["code"], "SV_MODEL")
+
+        # Invalid SMIR documents are rejected cleanly.
+        for bad in (
+            dict(smir["machines"][0], transitions=[]),
+            dict(smir["machines"][0], initial="Ghost"),
+            dict(smir["machines"][0], terminal=["Ghost"]),
+            dict(smir["machines"][0], transitions=[{"from": "Init", "to": "Connected"}, {"from": "Init", "to": "Connected"}]),
+        ):
+            with self.subTest(bad=bad):
+                p = self.root / "bad.smir.json"
+                p.write_text(json.dumps({"schema": "kova.smir.state_machine.v1", "machines": [bad]}), encoding="utf-8")
+                self.assertEqual(self.invoke("lower-smir", p, code=2)["code"], "SV_MODEL")
+
+    def test_sim_repro_offline_and_compiles(self):
+        self.check(BROKEN, "--emit-only")
+        mapping = self.out / "sourcemap.json"
+        repro_path = self.root / "repro_inv.kova"
+        summary = self.invoke("sim-repro", HERE / "invariant.txt", mapping,
+                              "--model", "BrokenLock", "--out", repro_path)
+        self.assertEqual(summary["schema"], "kova.sim.repro.receipt.v1")
+        raw = repro_path.read_bytes()
+        self.assertNotIn(b"\r", raw)
+        text = raw.decode("utf-8")
+        for needle in (
+            'pub const VIOLATION_KIND: String = "INVARIANT"',
+            'pub const VIOLATED_OPERATOR: String = "I_Exclusive"',
+            'pub const VIOLATION_SOURCE: String = "lock.kova:23:1"',
+            "SimUniverse.new(",
+            "DecisionLog.new()",
+            'action: "A_TakeAlice"',
+            'action: "A_TakeBob"',
+            'state_summary: "v_alice=TRUE, v_bob=TRUE"',
+        ):
+            self.assertIn(needle, text)
+
+        run = subprocess.run([KOVA, "run", repro_path], cwd=ROOT, env=ENV,
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.returncode, 0, (run.stdout, run.stderr))
+        self.assertIn("sim-repro confirmed: model=BrokenLock kind=INVARIANT operator=I_Exclusive steps=3 source=lock.kova:23:1",
+                      run.stdout)
+
+        # Deadlock + liveness cycle traces also generate valid deterministic skeletons.
+        dl_path = self.root / "repro_dl.kova"
+        self.invoke("sim-repro", HERE / "deadlock.txt", mapping, "--model", "BoundedLock", "--out", dl_path)
+        dl_text = dl_path.read_text(encoding="utf-8")
+        self.assertIn('pub const VIOLATION_KIND: String = "DEADLOCK"', dl_text)
+        self.assertIn('action: "A_TakeAlice"', dl_text)
+
+        live_log = self.root / "liveness_cycle.log"
+        live_log.write_text(
+            "Error: Temporal property L_FreeAgain was violated.\n"
+            "State 1: <Initial predicate>\n/\\ v_alice = FALSE\n/\\ v_bob = FALSE\n"
+            "State 2: <A_TakeAlice line 10, col 5 to line 12, col 22 of module System>\n/\\ v_alice = TRUE\n/\\ v_bob = FALSE\n"
+            "Back to state 2\n",
+            encoding="utf-8",
+        )
+        live_repro = self.root / "repro_live.kova"
+        self.invoke("sim-repro", live_log, mapping, "--model", "BoundedLock", "--out", live_repro)
+        live_text = live_repro.read_text(encoding="utf-8")
+        self.assertIn('pub const VIOLATION_KIND: String = "LIVENESS"', live_text)
+        self.assertIn('pub const VIOLATED_OPERATOR: String = "L_FreeAgain"', live_text)
+        self.assertIn("pub const BACK_TO_STATE: i64 = 2", live_text)
+
+        # check --emit-sim-repro emits repro only on COUNTEREXAMPLE and hashes it in receipt.json.
+        emitted_repro = self.root / "should_not_exist.kova"
+        self.check(MODEL, "--emit-only", "--emit-sim-repro", emitted_repro)
+        self.assertFalse(emitted_repro.exists())
+
+        stub_repro = self.root / "stub_repro.kova"
+        env = dict(self.stub_tlc(), STAGE="main", STATUS="12", VIOLATION="Invariant I_Exclusive is violated.")
+        rec = self.check(MODEL, "--emit-sim-repro", stub_repro, env=env, code=1)
+        self.assertTrue(stub_repro.exists())
+        self.assertEqual(rec["sim_repro_path"], str(stub_repro))
+        self.assertEqual(rec["sim_repro_sha256"], digest(stub_repro))
+
     def test_live_tlc(self):
         env = ENV.copy()
         # The runner searches the working directory as well as install paths.
