@@ -8,7 +8,7 @@ uint64_t kova_precise_delay(uint64_t now, uint64_t next, bool more_due) {
     return next <= now ? 0 : next - now;
 }
 
-enum { PROMOTION_RELEASED = 1 };
+enum { PROMOTION_RELEASED = 1, CANCEL_QUEUED = 2 };
 enum { FREE_SLOT, REMOTE_PENDING, FAR_WHEEL, FAR_RADIX, PRECISE, FIRING, CANCELED, RETIRED };
 
 typedef struct timer_slot {
@@ -27,6 +27,7 @@ typedef struct {
     keel_os_mutex_t gate;
     timer_slot_t *slots, *free, *head, *tail;
     uint32_t reserved;
+    bool prefer_pending;
     uint64_t (*clock)(void);
     kova_precise_item_t items[];
 } timer_pool_t;
@@ -259,7 +260,10 @@ bool kova_precise_cancel(ws_worker_t* w, kova_precise_ticket_t ticket) {
     bool won = s->meta.timer_generation == ticket.generation && s->meta.location &&
                s->meta.location < FIRING && kova_timer_wheel_cancel(s->target);
     if (won) {
-        if (s->meta.location != REMOTE_PENDING) enqueue(p, s);
+        if (s->meta.location != REMOTE_PENDING) {
+            s->meta.flags |= CANCEL_QUEUED;
+            enqueue(p, s);
+        }
         publish_min(&w->precise);
     }
     keel_os_mutex_unlock(&p->gate);
@@ -277,21 +281,33 @@ bool kova_precise_service(ws_worker_t* w, uint64_t now) {
     for (unsigned n = 0; n < 32; ++n) {
         if (n && keel_monotonic_now_ns() - start >= 10000) break;
         timer_slot_t* s = p->head;
-        if (s) {
-            // A different callback can reenter service while the wheel
-            // still owns this proxy in a detached batch.
-            if ((s->meta.location == FAR_WHEEL || s->meta.location == FAR_RADIX) &&
-                !s->link.in_wheel && !s->link.in_overflow &&
-                !(s->meta.flags & PROMOTION_RELEASED)) break;
+        // A detached proxy still belongs to the wheel, even on reentry.
+        if (s && (s->meta.location == FAR_WHEEL || s->meta.location == FAR_RADIX) &&
+            !s->link.in_wheel && !s->link.in_overflow &&
+            !(s->meta.flags & PROMOTION_RELEASED)) s = NULL;
+
+        // Carry the preference across turns even if the time budget only
+        // admits a single operation. Neither source can displace the other.
+        bool due = q->count && q->items[0].deadline_ns <= now;
+        if (due && (!s || !p->prefer_pending)) {
+            p->prefer_pending = true;
+            s = slot_of(q->items[0]);
+            if (s->meta.flags & CANCEL_QUEUED) {
+                // Cancel already queued this slot under the same gate.
+                // Drop only heap ownership; its queue node owns reclaim.
+                remove_slot(q, s);
+                s->meta.location = REMOTE_PENDING;
+                continue;
+            }
+        } else {
+            if (!s) break;
+            p->prefer_pending = false;
             p->head = s->next;
             if (!p->head) p->tail = NULL;
             if (atomic_load(&s->target->state) == KOVA_TW_STATE_ARMED) {
                 insert(w, s, now);
                 continue;
             }
-        } else {
-            if (!q->count || q->items[0].deadline_ns > now) break;
-            s = slot_of(q->items[0]);
         }
         if (s->meta.location == PRECISE) remove_slot(q, s);
         else if (s->meta.location == FAR_WHEEL || s->meta.location == FAR_RADIX)

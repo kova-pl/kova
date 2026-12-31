@@ -66,6 +66,39 @@ static void targeted_wake(void) {
     kova_sched_idle_destroy(workers + 1);
 }
 
+static void count_event(kova_tw_entry_t* e, void* arg) {
+    ++*(unsigned*)arg;
+}
+
+static void remote_churn(void) {
+    enum { TURNS = 8, BURST = 40 };
+    ws_worker_t w = {0};
+    kova_tw_entry_t noise[TURNS * BURST] = {0}, due[TURNS] = {0};
+    kova_precise_ticket_t t;
+    unsigned fired = 0, reclaimed = 0;
+    assert(kova_precise_init(&w, TURNS * (BURST + 1)));
+    for (unsigned turn = 0; turn < TURNS; ++turn) {
+        due[turn].on_fire = count_event;
+        due[turn].arg = &fired;
+        assert(!kova_precise_arm(&w, due + turn, 10, 0, false, &t));
+        // Replenish faster than even a full service slice can drain.
+        for (unsigned i = 0; i < BURST; ++i) {
+            kova_tw_entry_t* e = &noise[turn * BURST + i];
+            e->on_reclaim = count_event;
+            e->arg = &reclaimed;
+            assert(!kova_precise_arm(&w, e, 100, 0, true, &t));
+            assert(kova_precise_cancel(&w, t));
+        }
+        assert(kova_precise_service(&w, 20));
+        if (fired <= turn) assert(kova_precise_service(&w, 20));
+        assert(fired == turn + 1);
+    }
+    assert(reclaimed && reclaimed < TURNS * BURST);
+    while (kova_precise_service(&w, 20)) {}
+    assert(reclaimed == TURNS * BURST);
+    assert(kova_precise_destroy(&w));
+}
+
 static void promotion(void) {
     kova_timer_wheel_t wheel;
     kova_tw_entry_t entry = {.on_fire = fire, .on_reclaim = reclaim};
@@ -162,6 +195,7 @@ int main(void) {
     while (kova_precise_service(&w, 40)) {}
     assert(fires == 77 && reclaims == 97);
     assert(kova_precise_destroy(&w));
+    remote_churn();
     targeted_wake();
     promotion();
     puts("precise order, quota, cancellation, reuse and remote admission passed");
