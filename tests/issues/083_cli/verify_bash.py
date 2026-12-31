@@ -5,7 +5,9 @@ import pty
 import select
 import shlex
 import signal
+import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -66,6 +68,59 @@ def verify(bash, adapter, app):
         os.waitpid(pid, 0)
 
 
+
+
+def verify_cword_zero(bash, adapter, app):
+    script = (
+        'source "$1"; '
+        'COMP_WORDS=("$2" "s"); '
+        'COMP_CWORD=0; '
+        '_issue83_cli_completions "$2" "$2" ""'
+    )
+    proc = subprocess.run(
+        [bash, "--noprofile", "--norc", "-c", script, "bash", adapter, app],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0 or "substring expression < 0" in proc.stderr or proc.stderr:
+        raise AssertionError(
+            f"COMP_CWORD=0 failed: rc={proc.returncode}, stdout={proc.stdout!r}, stderr={proc.stderr!r}"
+        )
+
+
+def verify_static_bash_no_split_no_glob(bash, static_adapter):
+    with tempfile.TemporaryDirectory() as tmpd:
+        for name in ("SECRET_FILE_A", "SECRET_FILE_B"):
+            open(os.path.join(tmpd, name), "w").close()
+        script = (
+            'source "$1"; '
+            'COMP_WORDS=("demo" ""); '
+            'COMP_CWORD=1; '
+            '_demo_completions; '
+            'printf "%d\n" "${#COMPREPLY[@]}"; '
+            'for item in "${COMPREPLY[@]}"; do printf "<%s>\n" "$item"; done'
+        )
+        proc = subprocess.run(
+            [bash, "--noprofile", "--norc", "-c", script, "bash", static_adapter],
+            cwd=tmpd,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0 or proc.stderr:
+            raise AssertionError(
+                f"static bash failed: rc={proc.returncode}, stdout={proc.stdout!r}, stderr={proc.stderr!r}"
+            )
+        expected = "3\n<run>\n<two words; *>\n<a[b]c>\n"
+        if proc.stdout != expected:
+            raise AssertionError(f"static bash expected {expected!r}, got {proc.stdout!r}")
+
+
 if __name__ == "__main__":
-    verify(*sys.argv[1:])
+    bash_arg, adapter_arg, app_arg = sys.argv[1], sys.argv[2], sys.argv[3]
+    verify(bash_arg, adapter_arg, app_arg)
+    verify_cword_zero(bash_arg, adapter_arg, app_arg)
+    if len(sys.argv) > 4:
+        verify_static_bash_no_split_no_glob(bash_arg, sys.argv[4])
     print("Bash interactive completion PASS")

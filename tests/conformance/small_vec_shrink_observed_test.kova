@@ -1,0 +1,75 @@
+import rt.obs.event_ring.{ProducerRingHeader, init_producer_ring_header}
+import rt.obs.events.{RtSemanticEvent, PrivacyClass, SemanticEventOp, SemanticEventFamily, make_semantic_event}
+import rt.obs.ledger.{OwnerResourceLedger, account_retain_alloc, init_owner_ledger, verify_ledger_soundness}
+import std.collections.{CollectionObserver, CollectionResourceOp, SmallVec}
+import std.collections.resource.semantic.{CollectionEventSite, bind_collection_observer, collection_resource_op_code}
+
+fn fixture_site() -> CollectionEventSite {
+    return CollectionEventSite {
+        build_id: [7; 32], code_epoch_id: 9, site_id: 42, worker_id: 3, subject_id: 101, subject_gen: 2,
+    }
+}
+
+@no_alloc
+@no_suspend
+fn check_event(event: RtSemanticEvent, operation: CollectionResourceOp, sequence: u64) {
+    assert_msg(event.flags == collection_resource_op_code(operation), "wrong collection operation")
+    assert_msg(event.seq == sequence, "sequence")
+}
+
+@test("SmallVec.shrink_to_fit_observed enforces observer budget on heap compact and allows inline shrink under zero budget")
+fn test_small_vec_shrink_to_fit_observed_budget_and_inline() -> void {
+    let mut ledger: []mut OwnerResourceLedger = [account_retain_alloc(init_owner_ledger(10, 2, 20, 0), 768, 1024, 0)]
+    let mut header: []mut ProducerRingHeader = [init_producer_ring_header(3, 16, 4096, 4096)]
+    let empty = make_semantic_event(0, 0, 0, 0, SemanticEventFamily.ResourceOwnership,
+        SemanticEventOp.ResourceBindOwner, PrivacyClass.SafeMetadata, 0, 0, 0, 0, 0)
+    let slots: []mut RtSemanticEvent = [
+        empty, empty, empty, empty, empty, empty, empty, empty,
+        empty, empty, empty, empty, empty, empty, empty, empty,
+    ]
+    let site = fixture_site()
+    let observer = bind_collection_observer(ledger, header, slots, site, 1048576)
+
+    let mut sv = SmallVec[i64, 1].new()
+    assert_msg(sv.try_push_observed(10, observer).is_ok(), "inline push")
+    assert_msg(sv.try_push_observed(20, observer).is_ok(), "spill push")
+    check_event(slots[0], CollectionResourceOp.Spill, 1)
+    assert_msg(sv.try_push_observed(30, observer).is_ok(), "heap push")
+    assert_eq(sv.len(), 3)
+    assert(sv.capacity() >= 8)
+    let cap_before = sv.capacity()
+
+    // Heap compaction under tight budget (16 < 3 * 8 bytes) must reject without shrinking or mutating elements.
+    let tight_16 = bind_collection_observer(ledger, header, slots, site, 16)
+    sv.shrink_to_fit_observed(tight_16)
+    check_event(slots[1], CollectionResourceOp.BudgetRejected, 2)
+    assert_eq(sv.len(), 3)
+    assert_eq(sv.capacity(), cap_before)
+    assert_eq((sv.get(0) ?? { assert(false); return })[0], 10)
+    assert_eq((sv.get(1) ?? { assert(false); return })[0], 20)
+    assert_eq((sv.get(2) ?? { assert(false); return })[0], 30)
+
+    // Sufficient budget compacts heap backing to exact len and preserves element order.
+    sv.shrink_to_fit_observed(observer)
+    check_event(slots[2], CollectionResourceOp.Compact, 3)
+    assert_eq(sv.len(), 3)
+    assert_eq(sv.capacity(), 3)
+    assert_eq((sv.get(0) ?? { assert(false); return })[0], 10)
+    assert_eq((sv.get(1) ?? { assert(false); return })[0], 20)
+    assert_eq((sv.get(2) ?? { assert(false); return })[0], 30)
+
+    // Inline shrink allocates no heap memory, so backing_limit = 0 must still succeed and emit Compact.
+    let _p1 = sv.pop()
+    let _p2 = sv.pop()
+    assert_eq(sv.len(), 1)
+    let zero_budget = bind_collection_observer(ledger, header, slots, site, 0)
+    sv.shrink_to_fit_observed(zero_budget)
+    check_event(slots[3], CollectionResourceOp.Compact, 4)
+    assert_msg(!sv.spilled(), "shrunk back to inline")
+    assert_eq(sv.len(), 1)
+    assert_eq(sv.capacity(), 1)
+    assert_eq((sv.get(0) ?? { assert(false); return })[0], 10)
+    sv.drop()
+
+    assert_msg(verify_ledger_soundness(ledger[0]), "ledger invariants")
+}
