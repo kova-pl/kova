@@ -1,0 +1,247 @@
+package s5_async_handler_test
+
+import std.http
+import std.sync.{Channel}
+import std.task.{AdmissionMgr, AdmissionPolicy, TaskMgr, monotonic_now_ns}
+import std.time.{Deadline}
+
+const TEST_TIMEOUT_NS: i64 = 12000000000
+
+struct BlockingAsyncHandler {
+    entered: Channel[i64],
+    gate: Channel[i64],
+}
+
+// Intentionally omits @no_suspend: suspends on Channel.recv for /slow and /park.
+impl HttpAsyncPeerHandler for BlockingAsyncHandler {
+    fn handle(self, move request: HttpRequest, scope: RequestScope) -> Result[HttpResponse, HttpErr] {
+        let _ = scope
+        if request.path == "/fast" {
+            return Ok(HttpResponse.ok("fast-ok"))
+        }
+        if request.path == "/slow" {
+            self.entered.send(1) catch { return Err(HttpErr.Canceled) }
+            let token = self.gate.recv() catch { return Err(HttpErr.Canceled) }
+            if token == 42 {
+                return Ok(HttpResponse.ok("slow-resumed-42"))
+            }
+            return Ok(HttpResponse.ok("slow-unexpected"))
+        }
+        if request.path == "/park" {
+            self.entered.send(1) catch { return Err(HttpErr.Canceled) }
+            let _ = self.gate.recv() catch { return Err(HttpErr.Canceled) }
+            return Ok(HttpResponse.ok("park-unblocked"))
+        }
+        return Ok(HttpResponse.text(HttpStatus.not_found(), "not found"))
+    }
+}
+
+struct SyncEchoHandler {}
+
+impl HttpPeerHandler for SyncEchoHandler {
+    @no_suspend
+    fn handle(self, move request: HttpRequest, scope: RequestScope) -> Result[HttpResponse, HttpErr] {
+        let _ = scope
+        return Ok(HttpResponse.ok("sync:" + request.path))
+    }
+}
+
+fn default_timeouts() -> HttpTimeouts {
+    return HttpTimeouts { read_header_ns: 4000000000, idle_ns: 4000000000 }
+}
+
+@test("S5: suspendable handler awaits Channel while second connection completes")
+fn test_async_handler_concurrent_suspension() {
+    let entered = Channel[i64].new(4)
+    defer entered.destroy()
+    let gate = Channel[i64].new(4)
+    defer gate.destroy()
+    let slow_done = Channel[i64].new(1)
+    defer slow_done.destroy()
+
+    let mut mgr = AdmissionMgr.new(AdmissionPolicy {
+        max_inflight: 4, soft_queue_depth: 0, hard_queue_depth: 0, max_reclaim_backlog: 0,
+    })
+    let admission = mgr.handle()
+
+    let runner = TaskMgr.isolated(1, 2)
+    defer runner.destroy()
+    let workers = TaskMgr.isolated(2, 8)
+    defer workers.destroy()
+    let clients = TaskMgr.isolated(1, 4)
+    defer clients.destroy()
+
+    let shutdown = ServerShutdown.create() catch { assert(false); return }
+    defer shutdown.close()
+    let server = HttpServer.bind_loopback() catch { assert(false); return }
+    let port = server.port()
+    let timeouts = default_timeouts()
+
+    assert(runner.spawn(move || {
+        let res = server.serve_async_with_admission(
+            shutdown, workers, timeouts, admission,
+            BlockingAsyncHandler { entered: entered, gate: gate },
+        )
+        assert(res.is_ok())
+    }).is_ok())
+
+    // Connection 1 enters /slow and suspends on gate.recv().
+    assert(clients.spawn(move || {
+        let conn = HttpClientConn.connect_loopback(port) catch {
+            slow_done.send(-1) catch {}
+            return
+        }
+        defer conn.close()
+        conn.set_timeouts(timeouts)
+        let resp = conn.get("/slow") catch {
+            slow_done.send(-2) catch {}
+            return
+        }
+        if resp.status != 200 {
+            slow_done.send(-3) catch {}
+            return
+        }
+        let body = resp.body_text() catch {
+            slow_done.send(-4) catch {}
+            return
+        }
+        if body == "slow-resumed-42" {
+            slow_done.send(1) catch {}
+        } else {
+            slow_done.send(-5) catch {}
+        }
+    }).is_ok())
+
+    let got_entered = entered.recv() catch { assert(false); return }
+    assert_eq(got_entered, 1)
+    assert(shutdown.active() >= 1)
+
+    // Connection 2 must progress and complete while connection 1 is suspended.
+    let fast_conn = HttpClientConn.connect_loopback(port) catch { assert(false); return }
+    fast_conn.set_timeouts(timeouts)
+    let fast_resp = fast_conn.get("/fast") catch { fast_conn.close(); assert(false); return }
+    assert_eq(fast_resp.status, 200)
+    assert_eq(fast_resp.body_text() catch { fast_conn.close(); assert(false); return }, "fast-ok")
+    fast_conn.close()
+
+    // Resume connection 1 and verify its response.
+    assert(gate.send(42).is_ok())
+    let slow_outcome = slow_done.recv() catch { assert(false); return }
+    assert_eq(slow_outcome, 1)
+
+    let deadline = Deadline.at_ns(monotonic_now_ns() + TEST_TIMEOUT_NS)
+    shutdown.signal(deadline)
+    assert(clients.join(deadline))
+    assert(runner.join(deadline))
+    assert_eq(mgr.snapshot().inflight, 0)
+    assert_eq(shutdown.active(), 0)
+}
+
+@test("S5: shutdown during active handler suspension releases resources cleanly")
+fn test_async_handler_shutdown_during_suspension() {
+    let entered = Channel[i64].new(2)
+    defer entered.destroy()
+    let gate = Channel[i64].new(2)
+    defer gate.destroy()
+    let server_status = Channel[i64].new(1)
+    defer server_status.destroy()
+    let client_done = Channel[i64].new(1)
+    defer client_done.destroy()
+
+    let mut mgr = AdmissionMgr.new(AdmissionPolicy {
+        max_inflight: 2, soft_queue_depth: 0, hard_queue_depth: 0, max_reclaim_backlog: 0,
+    })
+    let admission = mgr.handle()
+
+    let runner = TaskMgr.isolated(1, 2)
+    defer runner.destroy()
+    let workers = TaskMgr.isolated(2, 6)
+    defer workers.destroy()
+    let clients = TaskMgr.isolated(1, 4)
+    defer clients.destroy()
+
+    let shutdown = ServerShutdown.create() catch { assert(false); return }
+    defer shutdown.close()
+    let server = HttpServer.bind_loopback() catch { assert(false); return }
+    let port = server.port()
+    let timeouts = default_timeouts()
+
+    assert(runner.spawn(move || {
+        let res = server.serve_async_with_admission(
+            shutdown, workers, timeouts, admission,
+            BlockingAsyncHandler { entered: entered, gate: gate },
+        )
+        let code = match res {
+            Ok(_) => 0,
+            Err(HttpErr.Timeout) => 1,
+            Err(_) => 2,
+        }
+        server_status.send(code) catch {}
+    }).is_ok())
+
+    assert(clients.spawn(move || {
+        let conn = HttpClientConn.connect_loopback(port) catch {
+            client_done.send(1) catch {}
+            return
+        }
+        defer conn.close()
+        conn.set_timeouts(timeouts)
+        let _ = conn.get("/park") catch {
+            client_done.send(2) catch {}
+            return
+        }
+        client_done.send(3) catch {}
+    }).is_ok())
+
+    let got_entered = entered.recv() catch { assert(false); return }
+    assert_eq(got_entered, 1)
+    assert(shutdown.active() >= 1)
+    assert_eq(mgr.snapshot().inflight, 1)
+
+    // Signal immediate shutdown while handler is suspended, then close gate so
+    // the cooperating handler unwinds cleanly.
+    let now_deadline = Deadline.at_ns(monotonic_now_ns())
+    shutdown.signal(now_deadline)
+    gate.close()
+
+    let join_deadline = Deadline.at_ns(monotonic_now_ns() + TEST_TIMEOUT_NS)
+    let _ = client_done.recv() catch { assert(false); return }
+    assert(clients.join(join_deadline))
+    assert(runner.join(join_deadline))
+
+    let srv_code = server_status.recv() catch { assert(false); return }
+    // Either immediate deadline fired before handler exited (Timeout=1) or it
+    // drained immediately after gate closed (Ok=0).
+    assert(srv_code == 0 || srv_code == 1)
+    assert_eq(mgr.snapshot().inflight, 0)
+    assert_eq(shutdown.active(), 0)
+}
+
+@test("S5: synchronous HttpPeerHandler routes through shared lifecycle unchanged")
+fn test_sync_handler_backwards_compatible() {
+    let runner = TaskMgr.isolated(1, 2)
+    defer runner.destroy()
+    let workers = TaskMgr.isolated(1, 4)
+    defer workers.destroy()
+    let shutdown = ServerShutdown.create() catch { assert(false); return }
+    defer shutdown.close()
+    let server = HttpServer.bind_loopback() catch { assert(false); return }
+    let port = server.port()
+    let timeouts = default_timeouts()
+
+    assert(runner.spawn(move || {
+        assert(server.serve_with_shutdown(shutdown, workers, timeouts, SyncEchoHandler {}).is_ok())
+    }).is_ok())
+
+    let conn = HttpClientConn.connect_loopback(port) catch { assert(false); return }
+    conn.set_timeouts(timeouts)
+    let resp = conn.get("/compat") catch { conn.close(); assert(false); return }
+    assert_eq(resp.status, 200)
+    assert_eq(resp.body_text() catch { conn.close(); assert(false); return }, "sync:/compat")
+    conn.close()
+
+    let deadline = Deadline.at_ns(monotonic_now_ns() + TEST_TIMEOUT_NS)
+    shutdown.signal(deadline)
+    assert(runner.join(deadline))
+    assert_eq(shutdown.active(), 0)
+}
