@@ -28,6 +28,7 @@
 //!      receipts MUST NOT clear quarantine.
 package stage1.verify.verify_obs_conflict
 
+import stage1.verify.proof_store.{proof_object, put_object, publish_graph, valid_digest}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import stage1.verify.verify_receipt.{
@@ -3544,4 +3545,20 @@ pub fn adjudicate_tripartite(f: FrameworkEvidence, bound: bool, fresh: bool, rev
         f.uncovered != "" || f.counterexample != "" || f.model == "" || f.version == "" ||
         f.rule == "" || f.rule_version == "" || f.premises == "" || f.definitions == "" { return "Partial" }
     return "WithPremises"
+}
+
+// Persist only negative authority. Reconciliation has already excluded stale
+// builds, probe gaps and unsatisfied premises, and propagated quarantine.
+pub fn revoke_conflicting_operations(root: String, report: ConflictReconcileReport) -> bool {
+    if root == "" || report.contradictions_count == 0 { return true }
+    for fact in report.ledger.facts {
+        if fact.status != "quarantined_direct" && fact.status != "quarantined_transitive" { continue }
+        for item in fact.pco_facts {
+            if !valid_digest(item.vc_key) || !valid_digest(item.site_key) { continue }
+            let obj = proof_object("revocation", item.vc_key, item.site_key + "/" + fact.quarantine_build_id)
+            let id = put_object(root, obj) ?? { return false }
+            if !publish_graph(root, id) { return false }
+        }
+    }
+    return true
 }

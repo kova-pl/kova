@@ -2,7 +2,7 @@
 //! the concrete function, origin and VC from this revision, even on a hit.
 package stage1.verify.proof_admission
 
-import stage1.kova_hir_model.{TypedHir, HirContract, HIR_CONTRACT_REQUIRES, HIR_EFF_GHOST}
+import stage1.kova_hir_model.{TypedHir, HirContract, HIR_EFF_GHOST}
 import stage1.kova_hir_pool.{hir_i64, HIR_NONE}
 import stage1.kova_hir_proof_index.{ProofTarget, build_module_proof_index}
 import stage1.kova_syntax_arena.{SyntaxTokenStream}
@@ -12,6 +12,8 @@ import stage1.pir.cbpir_emit.{pco_site, pco_prepare}
 import stage1.pir.pco_plan.{PcoContext, PcoEvidence}
 import stage1.verify.proof_api
 import stage1.verify.proof_service.{ProofRequest, evaluate_proof_request, proof_environment}
+import stage1.verify.entry_authority.{EntryPlan, entry_plan}
+import stage1.verify.proof_store.{lookup_graph}
 import stage1.verify.proof_registry.{context_key}
 import stage1.verify.proof_session.{ProofSession, proof_key, verify_function, PROOF_ENCODING_VERSION}
 import stage1.verify.semantic_hir.{component_plans}
@@ -20,12 +22,15 @@ import std.collections.{Vec}
 import std.crypto.{blake3_hex}
 
 pub struct CompilerProofEnvironment {
+    pub guarded: bool = false,
     pub target: ProofTarget,
     pub session: ProofSession,
     pub request: ProofRequest,
 }
 
 pub struct AdmittedOperation {
+    pub entry_digest: String,
+    pub root: String,
     pub context: PcoContext,
     pub evidence: PcoEvidence,
     pub goal: String,
@@ -44,11 +49,16 @@ pub struct ProofSnapshot {
 
 // The CBPIR consumer reconstructs a function key from its own typed operands.
 // Each function has its own semantic closure, even in the same package.
+pub fn operation_revoked(row: AdmittedOperation) -> bool {
+    return lookup_graph(row.root, "revocation", row.evidence.outcome.vc_key.format()).is_some()
+}
+
 pub fn prepare_snapshot(hir: TypedHir, rows: DomainVec[AdmittedOperation],
                         attrs: DomainMap[String, String]) -> bool {
     let one = DomainVec[PcoEvidence].new()
     defer one.drop()
     for row in rows {
+        if operation_revoked(row) { return false }
         one.clear()
         one.push(row.evidence)
         if !pco_prepare(hir, row.context, one, attrs) { return false }
@@ -65,7 +75,7 @@ pub fn admit_operations(hir: TypedHir, contracts: DomainVec[HirContract], env: C
     defer streams.drop()
     let mut snapshot = ProofSnapshot { operations: DomainVec[AdmittedOperation].new() }
     let wanted = DomainSet[i64].create()
-    let candidates = DomainSet[i64].create()
+    let candidates = DomainMap[i64, EntryPlan].new()
     defer candidates.drop()
     defer wanted.drop()
     let probe = PcoContext { source_digest: "", dependency_digest: "", target: session.target,
@@ -78,18 +88,17 @@ pub fn admit_operations(hir: TypedHir, contracts: DomainVec[HirContract], env: C
         if let Some(ids) = selected { if !ids.contains(hir_i64(fid)) { continue } }
         let body = hir.bodies.index_get(hir_i64(f.body_id))
         if body.has_defer || body.has_errdefer || body.may_suspend { continue }
-        let mut requires = row.invariant_dependencies.len() > 0
-        for c in contracts { if c.kind == HIR_CONTRACT_REQUIRES && c.owner_id == fid { requires = true } }
-        if requires { continue }
+        let before = snapshot.candidates
         for eid in row.expressions {
-            if pco_site(hir, probe, fid, eid, false).is_some() {
-                snapshot.candidates += 1
-                let _ = candidates.insert(hir_i64(fid))
-                let _ = wanted.insert(hir_i64(row.scc_id))
-            }
+            if pco_site(hir, probe, fid, eid, false).is_some() { snapshot.candidates += 1 }
         }
+        if snapshot.candidates == before { continue }
+        let entry = entry_plan(hir, contracts, index, fid, session, env.guarded) ?? { continue }
+        let _ = candidates.insert(hir_i64(fid), entry)
+        let _ = wanted.insert(hir_i64(row.scc_id))
+        for caller in entry.callers { let _ = wanted.insert(caller) }
     }
-    if snapshot.candidates == 0 { return Ok(snapshot) }
+    if candidates.len() == 0 { return Ok(snapshot) }
     // Components are in provider-first order. Preserve their dense IDs while
     // limiting solver work to candidates and their transitive dependencies.
     let mut pos = index.components.len()
@@ -108,6 +117,10 @@ pub fn admit_operations(hir: TypedHir, contracts: DomainVec[HirContract], env: C
     snapshot.solved = batch.solved
     snapshot.reused = batch.reused
     if batch.admitted.len() == 0 { return Ok(snapshot) }
+    // Each accepted evaluation corresponds to a complete, resolved component.
+    // A missing provider or caller cannot count as a discharged edge.
+    let mut complete = batch.evaluations.len() == wanted.len()
+    for result in batch.evaluations { if !result.optimization_authority { complete = false } }
     let accepted = DomainMap[String, VerifiedFactV1].new()
     defer accepted.drop()
     for fact in batch.admitted {
@@ -118,7 +131,8 @@ pub fn admit_operations(hir: TypedHir, contracts: DomainVec[HirContract], env: C
         for fid in plan.members {
             let row = index.functions.index_get(hir_i64(fid))
             let f = hir.funcs.index_get(hir_i64(fid))
-            if !candidates.contains(hir_i64(fid)) { continue }
+            let entry = candidates.get(hir_i64(fid)) ?? { continue }
+            if entry.callers.len() > 0 && !complete { continue }
             let key = proof_key(session, row.instance.package_id, row.instance.concrete_fn_id,
                 row.instance.concrete_symbol, plan.implementation, plan.identity.contract_digest,
                 plan.measure, blake3_hex(plan.assumptions + plan.expanded + context_key(ctx)), plan.frame)
@@ -142,11 +156,12 @@ pub fn admit_operations(hir: TypedHir, contracts: DomainVec[HirContract], env: C
                    (context.pointer_bytes != 8 && site.fact_kind == Some(FactKind.NoOverflow)) { continue }
                 let empty = Vec[String].new()
                 let vc = VcKey.new(site, goal.kind, goal.semantic_smt, empty, empty, PROOF_ENCODING_VERSION, session.policy)
+                if lookup_graph(session.root, "revocation", vc.format()).is_some() { continue }
                 let fact = accepted.get(vc.format()) ?? { continue }
                 let kind = if goal.proof_mode == "exact" { ProofKind.Exact } else { ProofKind.Inductive }
                 let outcome = admitted_outcome(vc, kind, session.solver, key.dependency_digest())
                 if !check_evidence(fact, outcome, site, session.target, true, true).eligible { continue }
-                snapshot.operations.push(AdmittedOperation { context: context,
+                snapshot.operations.push(AdmittedOperation { entry_digest: entry.digest, root: session.root, context: context,
                     evidence: PcoEvidence { function_id: fid, hir_site_id: origin.expr_id,
                         fact: fact, outcome: outcome, premises_consistent: true },
                     goal: goal.goal_name, predicate: goal.pco_fact_kind, fingerprint: goal.expr_fingerprint,
