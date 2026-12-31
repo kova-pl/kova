@@ -1,0 +1,41 @@
+package fv_s1_invariant_test
+
+import stage1.kova_hir_model
+import stage1.kova_hir_pool
+import stage1.kova_hir_invariant_index
+import stage1.kova_syntax_arena.{AstSpan}
+import stage1.storage.vec.{DomainVec}
+
+@test("deep generic substitutions and recursive contracts")
+fn discovery() {
+    let h = TypedHir.new("pkg")
+    let span = AstSpan { file_id: 0, line: 1, col: 1, tok_start: 0, tok_end: 1 }
+    let node = h.pool.intern_nominal(HIR_TY_STRUCT, "pkg", "Node", 0, 0, 8, 0)
+    let box_ty = h.pool.intern_nominal(HIR_TY_STRUCT, "pkg", "Box", 1, 0, 8, 0)
+    let reference = h.pool.intern_ref(node, HIR_REF_SHARED)
+    let param = h.pool.intern_type_param("T", 0)
+    for i in 0..2 {
+        let tid = if i == 0 { node } else { box_ty }
+        h.types.push(HirTypeDef { def_id: hir_u32(i), name_sym: h.pool.type_row(tid).name_sym,
+            pkg_sym: h.module.pkg_sym, type_id: tid, kind: HIR_TY_STRUCT, is_pub: true, is_imported: false,
+            cbpir_flags: 0, align: 8, sema_flags: 0, type_param_start: 0, type_param_len: hir_u32(i),
+            field_start: hir_u32(i), field_len: 1, variant_start: 0, variant_len: 0, span: span })
+        h.fields.push(HirFieldDef { name_sym: h.pool.intern_sym("value"), type_id: if i == 0 { reference } else { param },
+            is_pub: true, align: 8, cbpir_flags: 0, has_default: false, span: span })
+    }
+    let args = DomainVec[u32].new()
+    args.push(HIR_TID_I32)
+    let plain = h.pool.intern_generic_inst(box_ty, args)
+    let _ = args.set(0, node)
+    let mut deep = h.pool.intern_generic_inst(box_ty, args)
+    for i in 0..12 { deep = h.pool.intern_opt(deep) }
+    let contracts = DomainVec[HirContract].new()
+    contracts.push(HirContract { kind: HIR_CONTRACT_INVARIANT, owner_id: 0, expr_id: 0, result_local: HIR_NONE,
+        span: span, source_text: "true", reason: "" })
+    let index = build_invariant_index(h, contracts) catch { assert(false); return }
+    let summary = invariant_summary(index, invariant_type_key(h, deep)) ?? { assert(false); return }
+    assert(summary.has_known_invariant)
+    if let InvariantDiscovery.Recursive(_) = summary.discovery {} else { assert(false) }
+    if let InvariantDiscovery.Absent = discover_invariants(index, h, plain) {} else { assert(false) }
+    if let InvariantDiscovery.Incomplete(_, _, _) = discover_invariants(index, h, param) {} else { assert(false) }
+}

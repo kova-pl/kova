@@ -1,5 +1,8 @@
 package stage1.kova_hir_invariant_index
 
+import std.crypto.{blake3_hex}
+import std.fmt.{Buf}
+import stage1.verify.proof_api.{key_field}
 import kova_hir_model
 import kova_hir_pool
 import stage1.storage.vec.{DomainVec}
@@ -47,4 +50,270 @@ pub struct InvariantIndex {
     pub max_nodes: i64,
     pub max_paths: i64,
     pub max_materialized_depth: i64,
+}
+
+// CSR input and packed components keep both traversals independent of the
+// native stack. Tarjan emits sinks first, including isolated vertices.
+pub struct HirComponents {
+    pub component: DomainVec[u32],
+    pub members: DomainVec[u32],
+    pub offsets: DomainVec[u32],
+    pub recursive: DomainVec[bool],
+    pub passes: i64,
+}
+
+struct DfsState {
+    order: i64,
+    low: i64,
+    cursor: i64,
+    self_edge: bool,
+}
+
+pub fn hir_components(offsets: DomainVec[u32], edges: DomainVec[u32]) -> HirComponents {
+    let n = offsets.len() - 1
+    let ids = DomainVec[u32].with_capacity(n)
+    let members = DomainVec[u32].with_capacity(n)
+    let starts = DomainVec[u32].with_capacity(n + 1)
+    let recursive = DomainVec[bool].with_capacity(n)
+    let states = DomainVec[DfsState].with_capacity(n)
+    let active = DomainVec[u32].with_capacity(n)
+    let path = DomainVec[u32].with_capacity(n)
+    defer states.drop()
+    defer active.drop()
+    defer path.drop()
+    starts.push(0)
+    for i in 0..n {
+        ids.push(HIR_NONE)
+        states.push(DfsState { order: -1, low: -1, cursor: hir_i64(offsets.index_get(i)), self_edge: false })
+    }
+    let mut clock: i64 = 0
+    for root in 0..n {
+        if ids.index_get(root) != HIR_NONE { continue }
+        path.push(hir_u32(root))
+        while path.len() > 0 {
+            let v = path.index_get(path.len() - 1)
+            let i = hir_i64(v)
+            let mut state = states.index_get(i)
+            if state.order < 0 {
+                state.order = clock
+                state.low = clock
+                clock += 1
+                active.push(v)
+            }
+            if state.cursor < hir_i64(offsets.index_get(i + 1)) {
+                let child = edges.index_get(state.cursor)
+                state.cursor += 1
+                if child == v { state.self_edge = true }
+                let j = hir_i64(child)
+                let next = states.index_get(j)
+                if next.order < 0 && child != v {
+                    let _ = states.set(i, state)
+                    path.push(child)
+                    continue
+                }
+                if child != v && ids.index_get(j) == HIR_NONE && next.order < state.low { state.low = next.order }
+                let _ = states.set(i, state)
+                continue
+            }
+            let _ = states.set(i, state)
+            let _ = path.pop()
+            if state.low == state.order {
+                let first = members.len()
+                while active.len() > 0 {
+                    let w = active.pop() ?? HIR_NONE
+                    let _ = ids.set(hir_i64(w), hir_u32(recursive.len()))
+                    members.push(w)
+                    if w == v { break }
+                }
+                recursive.push(state.self_edge || members.len() - first > 1)
+                starts.push(hir_u32(members.len()))
+            }
+            if let Some(parent) = path.last() {
+                let mut p = states.index_get(hir_i64(parent))
+                if state.low < p.low {
+                    p.low = state.low
+                    let _ = states.set(hir_i64(parent), p)
+                }
+            }
+        }
+    }
+    return HirComponents { component: ids, members: members, offsets: starts, recursive: recursive, passes: 1 }
+}
+
+pub fn invariant_type_key(hir: TypedHir, tid: TypeId) -> String {
+    if hir_i64(tid) >= hir.pool.type_count() { return "" }
+    let r = hir.pool.type_row(tid)
+    return key_field(hir.module.pkg_name) + key_field(hir.pool.canonical_type_key(tid)) +
+        key_field(hir_fmt_u32(hir.module.target_ptr_size)) + key_field(hir_fmt_u32(r.align)) +
+        key_field(hir_fmt_u32(builtin.to[u32](r.cbpir_flags)))
+}
+
+pub fn invariant_summary(index: InvariantIndex, concrete_key: String) -> Option[InvariantTypeSummary] {
+    if let Some(i) = index.by_type.get(concrete_key) { return index.summaries.get(i) }
+    return None
+}
+
+pub fn discover_invariants(index: InvariantIndex, hir: TypedHir, raw_tid: TypeId) -> InvariantDiscovery {
+    let key = invariant_type_key(hir, raw_tid)
+    if let Some(row) = invariant_summary(index, key) { return row.discovery }
+    return InvariantDiscovery.Incomplete("unindexed or exhausted", key, 0)
+}
+
+fn inv_edge(hir: TypedHir, edges: DomainVec[InvariantEdge], parent: String, tid: TypeId,
+            label: String, guard: u8, variant: u32, field: u32, reference: bool) -> void {
+    edges.push(InvariantEdge { parent_key: parent, child_key: invariant_type_key(hir, tid),
+        projection: label, guard_kind: guard, variant_id: variant, field_id: field, through_ref: reference })
+}
+
+fn inv_children(hir: TypedHir, tid: TypeId, key: String, args: DomainVec[u32],
+                edges: DomainVec[InvariantEdge]) -> String {
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_INVALID || r.kind == HIR_TY_UNKNOWN || r.kind == HIR_TY_INFER ||
+       r.kind == HIR_TY_ERROR || hir_type_contains_param(hir.pool, tid) { return "unresolved type" }
+    if r.kind == HIR_TY_REF || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_OPT || r.kind == HIR_TY_RES {
+        let label = if r.kind == HIR_TY_REF { "*" } else if r.kind == HIR_TY_ARRAY { "[]" }
+            else if r.kind == HIR_TY_OPT { "Some" } else { "Ok" }
+        inv_edge(hir, edges, key, r.first, label, r.kind, 0, 0, r.kind == HIR_TY_REF)
+        if r.kind == HIR_TY_RES { inv_edge(hir, edges, key, r.second, "Err", r.kind, 1, 0, false) }
+    } else if r.kind == HIR_TY_TUPLE {
+        for i in 0..hir_i64(r.extra_len) {
+            inv_edge(hir, edges, key, hir.pool.extra_at(r.extra_start + hir_u32(i)),
+                hir_fmt_i64(i), 0, HIR_NONE, hir_u32(i), false)
+        }
+    } else if r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM {
+        let td = hir.types.get(hir_i64(r.def_id)) ?? { return "missing declaration" }
+        if td.type_param_len != r.extra_len { return "unresolved arguments" }
+        args.clear()
+        for i in 0..hir_i64(r.extra_len) { args.push(hir.pool.extra_at(r.extra_start + hir_u32(i))) }
+        for i in 0..hir_i64(td.field_len) {
+            let f = hir.fields.get(hir_i64(td.field_start) + i) ?? { return "missing field" }
+            let child = hir_subst_type_list_at(hir, f.type_id, args, f.span)
+            inv_edge(hir, edges, key, child, hir.pool.sym_text(f.name_sym), 0, HIR_NONE, hir_u32(i), false)
+        }
+        for i in 0..hir_i64(td.variant_len) {
+            let v = hir.variants.get(hir_i64(td.variant_start) + i) ?? { return "missing variant" }
+            for j in 0..hir_i64(v.payload_len) {
+                let raw = hir.extra_u32.get(hir_i64(v.payload_start) + j) ?? { return "missing payload" }
+                let child = hir_subst_type_list_at(hir, raw, args, v.span)
+                inv_edge(hir, edges, key, child, hir.pool.sym_text(v.name_sym) + "." + hir_fmt_i64(j),
+                    r.kind, hir_u32(i), hir_u32(j), false)
+            }
+        }
+    } else if r.kind > HIR_TY_UNKNOWN && r.kind != HIR_TY_PARAM { return "unsupported projection" }
+    return ""
+}
+
+fn reduce_invariants(index: InvariantIndex, contracts: DomainVec[HirContract], graph: HirComponents) {
+    let mut buf = Buf.new()
+    defer buf.drop()
+    for c in 0..graph.recursive.len() {
+        let start = hir_i64(graph.offsets.index_get(c))
+        let end = hir_i64(graph.offsets.index_get(c + 1))
+        let mut known = false
+        let mut recursive = graph.recursive.index_get(c)
+        let mut failure = ""
+        let mut path = ""
+        let mut depth: i64 = 0
+        buf.clear()
+        for pos in start..end {
+            let row = index.summaries.index_get(hir_i64(graph.members.index_get(pos)))
+            buf.append(key_field(row.concrete_key))
+            if let InvariantDiscovery.Incomplete(reason, where_key, d) = row.discovery {
+                if failure == "" { failure = reason; path = where_key; depth = d }
+            }
+            if row.local_contracts.len() > 0 { known = true }
+            for k in 0..row.local_contracts.len() {
+                buf.append(key_field(contracts.index_get(row.local_contracts.index_get(k)).source_text))
+            }
+            for k in 0..row.edges.len() {
+                let edge = row.edges.index_get(k)
+                buf.append(key_field(edge.projection) + key_field(edge.child_key))
+                let j = index.by_type.get(edge.child_key) ?? {
+                    if failure == "" { failure = "unresolved or exhausted"; path = edge.projection; depth = 1 }
+                    continue
+                }
+                if hir_i64(graph.component.index_get(j)) == c { continue }
+                let child = index.summaries.index_get(j)
+                buf.append(key_field(child.dependency_digest))
+                known = known || child.has_known_invariant
+                recursive = recursive || child.recursive_scc != ""
+                if let InvariantDiscovery.Incomplete(reason, where_key, d) = child.discovery {
+                    if failure == "" {
+                        failure = reason
+                        path = if where_key.len() + edge.projection.len() < 4096 { edge.projection + "." + where_key } else { "..." }
+                        depth = d + 1
+                    }
+                }
+            }
+        }
+        let digest = blake3_hex(buf.finish())
+        for pos in start..end {
+            let i = hir_i64(graph.members.index_get(pos))
+            let mut row = index.summaries.index_get(i)
+            row.dependency_digest = digest
+            row.has_known_invariant = known
+            if recursive { row.recursive_scc = digest }
+            row.discovery = if failure != "" { InvariantDiscovery.Incomplete(failure, path, depth) }
+                else if recursive { InvariantDiscovery.Recursive(digest) }
+                else if known { InvariantDiscovery.Present } else { InvariantDiscovery.Absent }
+            let _ = index.summaries.set(i, row)
+        }
+    }
+}
+
+pub fn build_invariant_index(hir: TypedHir, contracts: DomainVec[HirContract]) -> Result[InvariantIndex, String] {
+    let index = InvariantIndex {
+        by_type: DomainMap[String, i64].new(), summaries: DomainVec[InvariantTypeSummary].new(),
+        contracts_by_def: DomainMap[i64, i64].new(), contract_lists: DomainVec[DomainVec[i64]].new(),
+        max_nodes: 1000000, max_paths: 65536, max_materialized_depth: 256,
+    }
+    for i in 0..contracts.len() {
+        let contract = contracts.index_get(i)
+        if contract.kind != HIR_CONTRACT_INVARIANT { continue }
+        let owner = hir_i64(contract.owner_id)
+        if !index.contracts_by_def.contains(owner) {
+            let _ = index.contracts_by_def.insert(owner, index.contract_lists.len())
+            index.contract_lists.push(DomainVec[i64].new())
+        }
+        index.contract_lists.index_get(index.contracts_by_def.index_get(owner)).push(i)
+    }
+    let empty = DomainVec[i64].new()
+    let args = DomainVec[u32].new()
+    defer args.drop()
+    // The pool includes all signature, local and expression types. Substitution
+    // can intern additional concrete payloads, so read its growing high mark.
+    let mut i: i64 = 0
+    while i < hir.pool.type_count() && i < index.max_nodes {
+        let tid = hir_u32(i)
+        i += 1
+        let key = invariant_type_key(hir, tid)
+        if index.by_type.contains(key) { continue }
+        let r = hir.pool.type_row(tid)
+        let local = if let Some(k) = index.contracts_by_def.get(hir_i64(r.def_id)) {
+            index.contract_lists.index_get(k)
+        } else { empty }
+        // These edges are retained output, never traversal scratch.
+        let edges = DomainVec[InvariantEdge].new()
+        let reason = inv_children(hir, tid, key, args, edges)
+        let _ = index.by_type.insert(key, index.summaries.len())
+        index.summaries.push(InvariantTypeSummary {
+            concrete_key: key, type_id: tid, local_contracts: local, edges: edges,
+            discovery: if reason == "" { InvariantDiscovery.Absent } else { InvariantDiscovery.Incomplete(reason, key, 0) },
+            has_known_invariant: false, recursive_scc: "", dependency_digest: "",
+        })
+    }
+    let offsets = DomainVec[u32].new()
+    let targets = DomainVec[u32].new()
+    defer offsets.drop()
+    defer targets.drop()
+    offsets.push(0)
+    for k in 0..index.summaries.len() {
+        let edges = index.summaries.index_get(k).edges
+        for j in 0..edges.len() {
+            if let Some(child) = index.by_type.get(edges.index_get(j).child_key) { targets.push(hir_u32(child)) }
+        }
+        offsets.push(hir_u32(targets.len()))
+    }
+    reduce_invariants(index, contracts, hir_components(offsets, targets))
+    return Ok(index)
 }

@@ -2,8 +2,12 @@ package stage1.kova_hir_region_effect
 
 import kova_hir_model
 import kova_hir_pool
+import std.crypto.{blake3_hex}
+import std.fmt.{Buf}
+import stage1.verify.proof_api.{key_field}
+import stage1.abi_flags.{CBPIR_FN_BORROW_MUT_SELF}
 import stage1.storage.vec.{DomainVec}
-import kova_syntax_arena.{AstSpan}
+import kova_syntax_arena.{AstSpan, AST_FLAG_INCLUSIVE}
 
 pub enum RegionAccess {
     Read,
@@ -64,4 +68,322 @@ pub struct WriteSetSummary {
     pub complete: bool,
     pub incomplete_reason: String,
     pub digest: String,
+}
+
+pub fn parameter_may_write(hir: TypedHir, pm: HirParam, arg: HirExpr) -> bool {
+    let r = hir.pool.type_row(pm.type_id)
+    return pm.is_mut || r.kind == HIR_TY_SLICE_MUT || r.kind == HIR_TY_PTR_MUT ||
+        (r.kind == HIR_TY_REF && (r.tag_bits == HIR_REF_MUT || r.tag_bits == HIR_REF_SCOPED_MUT)) ||
+        (arg.flags & HIR_EFLAG_MUT_ARG) != 0
+}
+
+pub fn empty_write_set() -> WriteSetSummary {
+    return WriteSetSummary { effects: DomainVec[RegionEffect].new(), projections: DomainVec[RegionProjection].new(),
+        written_roots: DomainVec[u32].new(), read_roots: DomainVec[u32].new(), invalidated_roots: DomainVec[u32].new(),
+        may_abort: false, may_suspend: false, may_escape: false, complete: true, incomplete_reason: "", digest: "" }
+}
+
+fn incomplete(mut out: WriteSetSummary, reason: String) {
+    if out.complete { out.incomplete_reason = reason }
+    out.complete = false
+}
+
+fn record_place(hir: TypedHir, owner: u32, site: u32, access: RegionAccess, mut out: WriteSetSummary) {
+    let first = out.projections.len()
+    let mut id = site
+    while true {
+        let e = hir.exprs.get(hir_i64(id)) ?? { incomplete(mut out, "missing place"); return }
+        if e.kind == HIR_EXPR_LOCAL || e.kind == HIR_EXPR_GLOBAL {
+            let mut kind = if e.kind == HIR_EXPR_LOCAL { RegionRootKind.Local } else { RegionRootKind.Global }
+            let mut ordinal: i64 = -1
+            let mut root = e.data0
+            if e.kind == HIR_EXPR_LOCAL {
+                if let Some(local) = hir.locals.get(hir_i64(root)) {
+                    if local.loan_owner_local != HIR_NONE {
+                        root = local.loan_owner_local
+                        incomplete(mut out, "unresolved loan projection")
+                    }
+                    if local.is_param {
+                        kind = RegionRootKind.Parameter
+                        if let Some(f) = hir.funcs.get(hir_i64(owner)) {
+                            for j in 0..hir_i64(f.param_len) {
+                                if hir.params.index_get(hir_i64(f.param_start) + j).local_id == root { ordinal = j; break }
+                            }
+                        }
+                        if ordinal < 0 { incomplete(mut out, "missing parameter") }
+                    }
+                } else { incomplete(mut out, "missing local") }
+            }
+            if access == RegionAccess.Read { out.read_roots.push(root) }
+            else if access == RegionAccess.Invalidate { out.invalidated_roots.push(root) }
+            else { out.written_roots.push(root) }
+            let n = out.projections.len() - first
+            for j in 0..(n / 2) {
+                let last = first + n - 1 - j
+                let tmp = out.projections.index_get(first + j)
+                let _ = out.projections.set(first + j, out.projections.index_get(last))
+                let _ = out.projections.set(last, tmp)
+            }
+            out.effects.push(RegionEffect { root_kind: kind, root_id: root, owner_local: e.data0,
+                parameter_ordinal: ordinal, generation: 0, access: access, projection_start: hir_u32(first),
+                projection_len: hir_u32(n), permission: if access == RegionAccess.Read { "shared" } else { "exclusive" },
+                live_start: out.effects.len(), live_end: out.effects.len() + 1, site_expr: site,
+                span: hir.exprs.index_get(hir_i64(site)).span, complete: out.complete })
+            return
+        }
+        if (e.kind != HIR_EXPR_FIELD && e.kind != HIR_EXPR_INDEX) || out.projections.len() - first >= hir.exprs.len() {
+            incomplete(mut out, "unknown place")
+            return
+        }
+        let field = e.kind == HIR_EXPR_FIELD
+        let slice = !field && (e.flags & HIR_EFLAG_SUBSLICE) != 0
+        let k = if field { PROJ_FIELD } else if slice { PROJ_SUBSLICE } else { PROJ_INDEX_DYNAMIC }
+        let sym = if field { e.data1 } else { HIR_NONE }
+        out.projections.push(RegionProjection { kind: k, field_sym: sym, field_ordinal: if field { e.data2 } else { HIR_NONE },
+            index_expr: if field || slice { HIR_NONE } else { e.data1 },
+            lo_expr: if slice { e.data1 } else { HIR_NONE }, hi_expr: if slice { e.data2 } else { HIR_NONE },
+            inclusive: slice && (e.data3 & builtin.to[u32](AST_FLAG_INCLUSIVE)) != 0,
+            static_step: HirPlaceStep { kind: k, sym_or_local: sym, const_idx: 0,
+                has_start: false, start_idx: 0, has_end: false, end_idx: 0 } })
+        id = e.data0
+    }
+}
+
+pub struct HirVisit {
+    pub kind: u8,
+    pub id: u32,
+}
+
+const EXPR: u8 = 0
+const BLOCK: u8 = 1
+const STMT: u8 = 2
+const WRITE: u8 = 3
+const CALL: u8 = 4
+
+// Reuse the traversal stack and trace storage for every body in a module.
+pub struct EffectWalk {
+    stack: DomainVec[HirVisit],
+    pub trace: DomainVec[HirVisit],
+    pub callees: DomainVec[u32],
+}
+
+pub fn effect_walk() -> EffectWalk {
+    return EffectWalk { stack: DomainVec[HirVisit].new(), trace: DomainVec[HirVisit].new(),
+        callees: DomainVec[u32].new() }
+}
+
+fn schedule(w: EffectWalk, kind: u8, id: u32) {
+    w.stack.push(HirVisit { kind: kind, id: id })
+}
+
+fn schedule_list(hir: TypedHir, w: EffectWalk, kind: u8, start: u32, count: u32, mut out: WriteSetSummary) {
+    let mut i = hir_i64(count)
+    if i > 0 && hir_i64(start) + i > hir.extra_u32.len() { incomplete(mut out, "missing list"); return }
+    while i > 0 {
+        i -= 1
+        schedule(w, kind, hir.extra_u32.index_get(hir_i64(start) + i))
+    }
+}
+
+fn call_effects(hir: TypedHir, w: EffectWalk, owner: u32, e: HirExpr,
+                summaries: DomainVec[WriteSetSummary], mut out: WriteSetSummary) {
+    let mut fid = e.data0
+    if e.kind == HIR_EXPR_INDIRECT_CALL {
+        let callee = hir.exprs.get(hir_i64(fid)) ?? { incomplete(mut out, "missing target"); return }
+        if callee.kind != HIR_EXPR_FN_REF { incomplete(mut out, "unvalidated_dispatch"); return }
+        fid = callee.data0
+    } else if (e.flags & HIR_EFLAG_BUILTIN) != 0 {
+        let name = hir.pool.sym_text(e.data3)
+        if name == "panic" || name == "assert" { out.may_abort = true }
+        else if name == "drop" || name == "ptr_store" || name == "builtin.drop_in_place" {
+            let arg = hir.extra_u32.get(hir_i64(e.data1)) ?? { incomplete(mut out, "missing argument"); return }
+            record_place(hir, owner, arg, if name == "ptr_store" { RegionAccess.Write } else { RegionAccess.Invalidate }, mut out)
+            if name == "ptr_store" { incomplete(mut out, "unknown pointer alias") }
+        } else if name != "len" && name != "size_of" && name != "align_of" {
+            incomplete(mut out, "unknown builtin")
+        }
+        return
+    } else if (e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 {
+        incomplete(mut out, "unvalidated_dispatch")
+        return
+    }
+    let f = hir.funcs.get(hir_i64(fid)) ?? { incomplete(mut out, "missing callee"); return }
+    w.callees.push(fid)
+    if e.data2 != f.param_len { incomplete(mut out, "call arity"); return }
+    if (f.effect_flags & HIR_EFF_MAY_SUSPEND) != 0 { out.may_suspend = true }
+    for i in 0..hir_i64(f.param_len) {
+        let pm = hir.params.get(hir_i64(f.param_start) + i) ?? { incomplete(mut out, "missing formal"); return }
+        let arg = hir.extra_u32.get(hir_i64(e.data1) + i) ?? { incomplete(mut out, "missing argument"); return }
+        let actual = hir.exprs.get(hir_i64(arg)) ?? { incomplete(mut out, "missing actual"); return }
+        if parameter_may_write(hir, pm, actual) || (i == 0 && (f.cbpir_flags & CBPIR_FN_BORROW_MUT_SELF) != 0) {
+            record_place(hir, owner, arg, RegionAccess.Write, mut out)
+            if hir.pool.type_row(pm.type_id).kind == HIR_TY_PTR_MUT { incomplete(mut out, "unknown pointer alias") }
+        }
+        if pm.is_move && actual.kind == HIR_EXPR_LOCAL { record_place(hir, owner, arg, RegionAccess.Invalidate, mut out) }
+    }
+    if let Some(child) = summaries.get(hir_i64(fid)) {
+        out.may_abort = out.may_abort || child.may_abort
+        out.may_suspend = out.may_suspend || child.may_suspend
+        out.may_escape = out.may_escape || child.may_escape
+        if !child.complete { incomplete(mut out, "incomplete callee") }
+        for j in 0..child.effects.len() {
+            let effect = child.effects.index_get(j)
+            if effect.root_kind == RegionRootKind.Global { record_place(hir, owner, effect.site_expr, effect.access, mut out) }
+        }
+    } else if f.is_imported || f.is_extern || f.body_id == HIR_NONE { incomplete(mut out, "missing summary") }
+}
+
+fn walk_stmt(hir: TypedHir, w: EffectWalk, s: HirStmt, mut out: WriteSetSummary) {
+    if s.kind == HIR_STMT_ASSIGN {
+        schedule(w, WRITE, s.data1)
+        schedule(w, EXPR, s.data2)
+        schedule(w, EXPR, s.data1)
+    } else if s.kind == HIR_STMT_LET {
+        if s.data3 != HIR_NONE { schedule(w, BLOCK, s.data3) }
+        schedule(w, EXPR, s.data1)
+    } else if s.kind == HIR_STMT_FOR || s.kind == HIR_STMT_WHILE {
+        schedule(w, BLOCK, s.data1)
+        if s.kind == HIR_STMT_FOR && s.data2 != HIR_NONE { schedule(w, EXPR, s.data2) }
+        schedule(w, EXPR, s.data0)
+    } else if s.kind == HIR_STMT_EXPR || s.kind == HIR_STMT_DEFER || s.kind == HIR_STMT_ERRDEFER ||
+              s.kind == HIR_STMT_TRUSTED_PREMISE || s.kind == HIR_STMT_RETURN {
+        if s.kind != HIR_STMT_RETURN || s.data0 != HIR_NONE { schedule(w, EXPR, s.data0) }
+    } else if s.kind != HIR_STMT_EMPTY && s.kind != HIR_STMT_BREAK && s.kind != HIR_STMT_CONTINUE {
+        incomplete(mut out, "unsupported statement")
+    }
+}
+
+fn walk_expr(hir: TypedHir, w: EffectWalk, owner: u32, id: u32, e: HirExpr, mut out: WriteSetSummary) {
+    let k = e.kind
+    if k == HIR_EXPR_LOCAL || k == HIR_EXPR_GLOBAL {
+        record_place(hir, owner, id, RegionAccess.Read, mut out)
+    } else if k == HIR_EXPR_CALL || k == HIR_EXPR_METHOD_CALL || k == HIR_EXPR_INDIRECT_CALL {
+        schedule(w, CALL, id)
+        schedule_list(hir, w, EXPR, e.data1, e.data2, mut out)
+        if k == HIR_EXPR_INDIRECT_CALL { schedule(w, EXPR, e.data0) }
+    } else if k == HIR_EXPR_INDEX {
+        out.may_abort = true
+        let slice = (e.flags & HIR_EFLAG_SUBSLICE) != 0
+        if slice && e.data2 != HIR_NONE { schedule(w, EXPR, e.data2) }
+        if !slice || e.data1 != HIR_NONE { schedule(w, EXPR, e.data1) }
+        schedule(w, EXPR, e.data0)
+    } else if k == HIR_EXPR_BINARY || k == HIR_EXPR_UNARY {
+        out.may_abort = true
+        if k == HIR_EXPR_BINARY { schedule(w, EXPR, e.data2) }
+        schedule(w, EXPR, e.data1)
+    } else if k == HIR_EXPR_FIELD || k == HIR_EXPR_CAST || k == HIR_EXPR_TRY {
+        schedule(w, EXPR, e.data0)
+    } else if k == HIR_EXPR_NEW || k == HIR_EXPR_ORELSE || k == HIR_EXPR_CATCH || k == HIR_EXPR_FIELD_COMPOSE || k == HIR_EXPR_FIELD_OP {
+        if k == HIR_EXPR_FIELD_OP && e.data2 != HIR_NONE { schedule(w, EXPR, e.data2); incomplete(mut out, "field mutation") }
+        if k != HIR_EXPR_NEW || e.data1 != HIR_NONE { schedule(w, EXPR, e.data1) }
+        schedule(w, EXPR, e.data0)
+    } else if k == HIR_EXPR_BLOCK || k == HIR_EXPR_UNSAFE || k == HIR_EXPR_GHOST || k == HIR_EXPR_WITH {
+        schedule(w, BLOCK, e.data0)
+        if k == HIR_EXPR_WITH && e.data1 != 0 { schedule(w, EXPR, e.data2) }
+    } else if k == HIR_EXPR_IF {
+        if e.data2 != HIR_NONE { schedule(w, EXPR, e.data2) }
+        schedule(w, BLOCK, e.data1)
+        schedule(w, EXPR, e.data0)
+    } else if k == HIR_EXPR_MATCH {
+        let mut i = hir_i64(e.data2)
+        if hir_i64(e.data1) + i * 3 > hir.extra_u32.len() { incomplete(mut out, "missing arms"); return }
+        while i > 0 {
+            i -= 1
+            let start = hir_i64(e.data1) + i * 3
+            schedule(w, EXPR, hir.extra_u32.index_get(start + 2))
+            let guard = hir.extra_u32.index_get(start + 1)
+            if guard != HIR_NONE { schedule(w, EXPR, guard) }
+        }
+        schedule(w, EXPR, e.data0)
+    } else if k == HIR_EXPR_ARRAY_LIT || k == HIR_EXPR_TUPLE_LIT || k == HIR_EXPR_TEMPLATE {
+        if (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 { schedule(w, EXPR, e.data2) }
+        else { schedule_list(hir, w, EXPR, e.data0, e.data1, mut out) }
+    } else if k == HIR_EXPR_STRUCT_LIT || k == HIR_EXPR_ENUM_CTOR || k == HIR_EXPR_SUSPEND {
+        if k == HIR_EXPR_SUSPEND { out.may_suspend = true }
+        if k == HIR_EXPR_ENUM_CTOR && e.data2 == 1 { schedule(w, EXPR, e.data1) }
+        else { schedule_list(hir, w, EXPR, e.data1, e.data2, mut out) }
+    } else if k == HIR_EXPR_CLOSURE {
+        let cl = hir.closures.get(hir_i64(e.data0)) ?? { incomplete(mut out, "missing closure"); return }
+        for i in 0..hir_i64(cl.capture_len) {
+            let cap = hir.captures.get(hir_i64(cl.capture_start) + i) ?? { incomplete(mut out, "missing capture"); return }
+            out.read_roots.push(cap.local_id)
+            if cap.by_move { out.invalidated_roots.push(cap.local_id) }
+            if cap.by_mut {
+                out.written_roots.push(cap.local_id)
+                out.may_escape = true
+                incomplete(mut out, "mutable capture")
+            }
+        }
+    } else if k == HIR_EXPR_SELECT {
+        out.may_suspend = true
+        incomplete(mut out, "select targets")
+    } else if k == HIR_EXPR_ERROR || (k > HIR_EXPR_FN_REF && k != HIR_EXPR_FIELD_PROJ) {
+        incomplete(mut out, "unsupported expression")
+    }
+}
+
+pub fn walk_hir_effects(hir: TypedHir, owner: u32, w: EffectWalk, start: HirVisit,
+                        summaries: DomainVec[WriteSetSummary], mut out: WriteSetSummary) {
+    w.trace.clear()
+    w.callees.clear()
+    w.stack.clear()
+    w.stack.push(start)
+    let mut fuel = 4 * (hir.exprs.len() + hir.stmts.len() + hir.blocks.len() + hir.extra_u32.len() + 1)
+    while w.stack.len() > 0 {
+        fuel -= 1
+        if fuel < 0 { incomplete(mut out, "cyclic or exhausted traversal"); break }
+        let item = w.stack.pop() ?? { break }
+        let id = hir_i64(item.id)
+        if item.kind == WRITE { record_place(hir, owner, item.id, RegionAccess.Write, mut out) }
+        else if item.kind == CALL { call_effects(hir, w, owner, hir.exprs.index_get(id), summaries, mut out) }
+        else if item.kind == BLOCK {
+            let b = hir.blocks.get(id) ?? { incomplete(mut out, "missing block"); continue }
+            w.trace.push(item)
+            if b.tail_expr != HIR_NONE { schedule(w, EXPR, b.tail_expr) }
+            schedule_list(hir, w, STMT, b.stmt_start, b.stmt_len, mut out)
+        } else if item.kind == STMT {
+            let s = hir.stmts.get(id) ?? { incomplete(mut out, "missing statement"); continue }
+            w.trace.push(item)
+            walk_stmt(hir, w, s, mut out)
+        } else {
+            let e = hir.exprs.get(id) ?? { incomplete(mut out, "missing expression"); continue }
+            w.trace.push(item)
+            walk_expr(hir, w, owner, item.id, e, mut out)
+        }
+    }
+    let mut buf = Buf.new()
+    defer buf.drop()
+    buf.append(key_field(out.incomplete_reason))
+    buf.append(if out.may_abort { "1" } else { "0" })
+    buf.append(if out.may_escape { "1" } else { "0" })
+    buf.append(if out.may_suspend { "1" } else { "0" })
+    for i in 0..out.effects.len() {
+        let effect = out.effects.index_get(i)
+        buf.append(key_field(effect.permission) + key_field(hir_fmt_i64(effect.parameter_ordinal)))
+        buf.append(key_field(hir_fmt_u32(effect.root_id)))
+        buf.append(if effect.access == RegionAccess.Invalidate { "1" } else { "0" })
+        for j in 0..hir_i64(effect.projection_len) {
+            let p = out.projections.index_get(hir_i64(effect.projection_start) + j)
+            buf.append(key_field(hir_fmt_u32(builtin.to[u32](p.kind))) + key_field(hir_fmt_u32(p.field_ordinal)))
+            buf.append(if p.inclusive { "1" } else { "0" })
+        }
+    }
+    out.digest = blake3_hex(buf.finish())
+}
+
+pub fn summarize_expr_effects(hir: TypedHir, owner: u32, expr_id: ExprId,
+                               summaries: DomainVec[WriteSetSummary], mut out: WriteSetSummary) {
+    walk_hir_effects(hir, owner, effect_walk(), HirVisit { kind: EXPR, id: expr_id }, summaries, mut out)
+}
+
+pub fn summarize_block_effects(hir: TypedHir, owner: u32, block_id: u32,
+                                summaries: DomainVec[WriteSetSummary], mut out: WriteSetSummary) {
+    walk_hir_effects(hir, owner, effect_walk(), HirVisit { kind: BLOCK, id: block_id }, summaries, mut out)
+}
+
+pub fn summarize_loop_effects(hir: TypedHir, owner: u32, stmt_id: u32,
+                               summaries: DomainVec[WriteSetSummary]) -> WriteSetSummary {
+    let mut out = empty_write_set()
+    walk_hir_effects(hir, owner, effect_walk(), HirVisit { kind: STMT, id: stmt_id }, summaries, mut out)
+    return out
 }
