@@ -417,7 +417,10 @@ static int32_t sl_sleep_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
         h->flags |= KEEL_CORO_HDR_COMPLETED;
         return KEEL_POLL_READY;
     }
-    if (now < f->deadline_ns) {
+    /* A positive pool sleep still crosses its suspension point when the
+     * owner is preempted between construction and the first poll. An
+     * already due registration is serviced in the current wheel slot. */
+    if (now < f->deadline_ns || (h->state == 0 && ctx && ctx->sched_task_view)) {
         uint64_t park_dl = (f->shield_deadline_ns != 0 && f->shield_deadline_ns < f->deadline_ns)
             ? f->shield_deadline_ns
             : f->deadline_ns;

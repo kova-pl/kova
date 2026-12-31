@@ -2947,6 +2947,29 @@ void kova_sl_task_tw_resume_atomic(keel_task_ctx_t* ctx) {
     kova_sl_task_set_wait_mode(task, KOVA_WAIT_MODE_LEGACY, 0ULL);
 }
 
+/* For sleeps within two ticks, avoid rounding up by as much as a full
+ * tick. The physical owner services the intrusive overflow queue at
+ * nanosecond deadlines. Callers supply a freshly zeroed wheel entry. */
+static void sl_timer_register(kova_timer_wheel_t* tw, kova_tw_entry_t* entry,
+                              uint64_t deadline, uint64_t now) {
+    if (deadline <= now || deadline - now > 2 * KOVA_TW_TICK_NS) {
+        kova_timer_wheel_insert_owner(tw, entry, deadline, now);
+        return;
+    }
+    entry->deadline_ns = deadline;
+    entry->in_overflow = 1u;
+    atomic_init(&entry->remote_next, NULL);
+    atomic_store_explicit(&entry->state, KOVA_TW_STATE_ARMED, memory_order_release);
+    kova_timer_insert(&tw->overflow, &entry->overflow_node, deadline);
+    ++tw->owner_inserts;
+    ++tw->overflow_inserts;
+    ++tw->overflow_count;
+    uint64_t old = atomic_load_explicit(&tw->next_deadline_ns, memory_order_acquire);
+    while (old > deadline &&
+           !atomic_compare_exchange_weak_explicit(&tw->next_deadline_ns, &old, deadline,
+                                                  memory_order_seq_cst, memory_order_acquire)) {}
+}
+
 bool kova_sl_task_tw_arm(void* sched, void* task, uint64_t deadline_ns) {
     if (!sched || !task || !deadline_ns) return false;
     keel_sl_task_layout_t* t_check = (keel_sl_task_layout_t*)task;
@@ -2995,7 +3018,7 @@ bool kova_sl_task_tw_arm(void* sched, void* task, uint64_t deadline_ns) {
     atomic_store_explicit(&p->tw_sleep_entry, e, memory_order_release);
     ((keel_sl_task_layout_t*)task)->deadline = deadline_ns;
     atomic_fetch_add_explicit(&g_sl_tw_armed, 1u, memory_order_relaxed);
-    kova_timer_wheel_insert_owner(tw, &e->tw, deadline_ns, now);
+    sl_timer_register(tw, &e->tw, deadline_ns, now);
     return true;
 }
 
@@ -3137,7 +3160,7 @@ bool kova_sl_task_tw_test_arm(void* sched, void* task, kova_timer_wheel_t* tw,
     e->wake_gen = atomic_mode ? (1ULL | SL_TW_GEN_ATOMIC_BIT) : 1ULL;
     atomic_init(&e->detach_state, SL_TW_DETACH_ACTIVE);
     atomic_init(&e->refs, 2u);
-    kova_timer_wheel_insert_owner(tw, &e->tw, deadline_ns, now);
+    sl_timer_register(tw, &e->tw, deadline_ns, now);
     atomic_store_explicit(&p->tw_sleep_entry, e, memory_order_release);
     if (atomic_mode) {
         kova_sl_task_set_wait_mode(task, KOVA_WAIT_MODE_ATOMIC, 1ULL);
@@ -4506,7 +4529,7 @@ bool kova_sl_task_try_park_atomic(void* sched, void* task, uint32_t park_kind) {
             kova_timer_wheel_t* tw = (widx >= 0) ? kova_ws_worker_timer_wheel(sv->pool, (size_t)widx) : NULL;
             if (tw) {
                 uint64_t now = keel_monotonic_now_ns();
-                if (deadline > now && (deadline - now) <= KOVA_TW_HORIZON_NS) {
+                if (deadline <= now || deadline - now <= KOVA_TW_HORIZON_NS) {
                     sl_sched_platform_t* sp = sl_sched_platform_from_view(sched);
                     if (sp->tw_pools && (size_t)widx < sp->tw_pool_count && sp->tw_pools[widx]) {
                         if (!tw->on_fire_batch) tw->on_fire_batch = kova_sl_tw_fire_batch;
@@ -4534,7 +4557,7 @@ bool kova_sl_task_try_park_atomic(void* sched, void* task, uint32_t park_kind) {
                             /* Insert BEFORE publishing tw_sleep_entry and wait_mode == ATOMIC
                              * so neither detach_locked nor cancel_atomic can ever observe
                              * an uninitialized/IDLE wheel entry. */
-                            kova_timer_wheel_insert_owner(tw, &e->tw, deadline, now);
+                            sl_timer_register(tw, &e->tw, deadline, now);
                             atomic_store_explicit(&p->tw_sleep_entry, e, memory_order_release);
                             atomic_fetch_add_explicit(&g_sl_tw_armed, 1u, memory_order_relaxed);
                             kova_sl_task_set_wait_mode(task, KOVA_WAIT_MODE_ATOMIC, gen);
