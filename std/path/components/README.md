@@ -81,8 +81,10 @@ new `PathBuf` and leave the receiver value unchanged.
 - `normalize_lexical` removes `.` and resolves `..` against preceding normal
   components. Relative paths preserve leading `..`; rooted paths clamp them at
   the root. A Windows drive-relative path may retain `..` after its prefix.
-  Empty input stays empty, while a nonempty relative path that reduces to
-  nothing becomes `.`.
+  Windows verbatim `\\?\` paths (`Prefix.Verbatim`, `Prefix.VerbatimDisk`,
+  and `Prefix.VerbatimUNC`) are returned unchanged without `.` or `..` lexical
+  folding, matching NT verbatim path semantics. Empty input stays empty, while
+  a nonempty relative path that reduces to nothing becomes `.`.
 - Recomposed paths use the selected style's canonical separator. Trailing
   separators are removed except for root-only output. On Windows, an unrooted,
   unprefixed result that would start with a drive-shaped normal component gains

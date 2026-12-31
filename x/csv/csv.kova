@@ -1155,7 +1155,39 @@ pub fn csv_encode_rows[T](rows: []T, opts: CsvWriteOptions) -> Result[String, Cs
 @no_suspend
 fn csv_looks_like_json_composite(type_name: String, cell: String) -> bool {
     if cell.len() == 0 { return false }
-    if type_name.len() >= 2 && type_name.as_bytes()[0] == 91 && type_name.as_bytes()[1] == 93 { return true }
+    if type_name == "String" || type_name == "SecretString" ||
+        type_name == "Option[String]" || type_name == "Option[SecretString]" ||
+        type_name == "Duration" || type_name == "Option[Duration]" {
+        return false
+    }
+    let tb = type_name.as_bytes()
+    let tlen = tb.len()
+    if tlen >= 2 && tb[0] == 91 && tb[1] == 93 { return true }
+    // Unwrap outer `Option[...]` so optional slices/containers stay JSON composites.
+    let is_opt = tlen > 8 && tb[0] == 79 && tb[1] == 112 && tb[2] == 116 &&
+        tb[3] == 105 && tb[4] == 111 && tb[5] == 110 && tb[6] == 91 && tb[tlen - 1] == 93
+    let start_pos = if is_opt { 7 } else { 0 }
+    let end_pos = if is_opt { tlen - 1 } else { tlen }
+    let inner_len = end_pos - start_pos
+    if inner_len >= 2 && tb[start_pos] == 91 && tb[start_pos + 1] == 93 { return true }
+    let mut inner_has_bracket = false
+    let mut idx = start_pos
+    while idx < end_pos {
+        if tb[idx] == 91 || tb[idx] == 93 { inner_has_bracket = true; break }
+        idx += 1
+    }
+    if !inner_has_bracket {
+        // Check trailing `.String` (7), `.Duration` (9), or `.SecretString` (13).
+        if inner_len >= 7 && tb[end_pos - 7] == 46 && tb[end_pos - 6] == 83 && tb[end_pos - 5] == 116 &&
+            tb[end_pos - 4] == 114 && tb[end_pos - 3] == 105 && tb[end_pos - 2] == 110 && tb[end_pos - 1] == 103 { return false }
+        if inner_len >= 9 && tb[end_pos - 9] == 46 && tb[end_pos - 8] == 68 && tb[end_pos - 7] == 117 &&
+            tb[end_pos - 6] == 114 && tb[end_pos - 5] == 97 && tb[end_pos - 4] == 116 && tb[end_pos - 3] == 105 &&
+            tb[end_pos - 2] == 111 && tb[end_pos - 1] == 110 { return false }
+        if inner_len >= 13 && tb[end_pos - 13] == 46 && tb[end_pos - 12] == 83 && tb[end_pos - 11] == 101 &&
+            tb[end_pos - 10] == 99 && tb[end_pos - 9] == 114 && tb[end_pos - 8] == 101 && tb[end_pos - 7] == 116 &&
+            tb[end_pos - 6] == 83 && tb[end_pos - 5] == 116 && tb[end_pos - 4] == 114 && tb[end_pos - 3] == 105 &&
+            tb[end_pos - 2] == 110 && tb[end_pos - 1] == 103 { return false }
+    }
     let first = cell.as_bytes()[0]
     return first == 91 || first == 123
 }
@@ -1360,4 +1392,24 @@ impl Csv {
     pub fn format_record(fields: []String, opts: CsvWriteOptions) -> String {
         return csv_format_record(fields, opts)
     }
+}
+
+@test("csv_looks_like_json_composite keeps optional slices and containers as JSON while excluding qualified scalars")
+fn test_csv_looks_like_json_composite_optional_slices_and_scalars() -> void {
+    // Optional slices of package-qualified scalar types must remain JSON composites.
+    assert(csv_looks_like_json_composite("Option[[]std.time.Duration]", "[\"1s\",\"2s\"]"))
+    assert(csv_looks_like_json_composite("Option[[]x.config_core.SecretString]", "[\"a\",\"b\"]"))
+    assert(csv_looks_like_json_composite("Option[[]std.string.String]", "[\"a\",\"b\"]"))
+    assert(csv_looks_like_json_composite("Option[[]String]", "[\"a\",\"b\"]"))
+    assert(csv_looks_like_json_composite("[]std.time.Duration", "[\"1s\"]"))
+    // Generic containers wrapped in Option must also remain JSON composites.
+    assert(csv_looks_like_json_composite("Option[Vec[std.time.Duration]]", "[\"1s\"]"))
+    assert(csv_looks_like_json_composite("Vec[x.config_core.SecretString]", "[\"s\"]"))
+    // Package-qualified and bare scalar text types (with or without Option) must stay scalar text.
+    assert(!csv_looks_like_json_composite("std.time.Duration", "[1s]"))
+    assert(!csv_looks_like_json_composite("Option[std.time.Duration]", "[1s]"))
+    assert(!csv_looks_like_json_composite("x.config_core.SecretString", "[REDACTED]"))
+    assert(!csv_looks_like_json_composite("Option[x.config_core.SecretString]", "[REDACTED]"))
+    assert(!csv_looks_like_json_composite("std.string.String", "{id}"))
+    assert(!csv_looks_like_json_composite("Option[std.string.String]", "[urgent]"))
 }
