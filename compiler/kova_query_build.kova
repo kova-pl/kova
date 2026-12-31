@@ -2534,6 +2534,8 @@ fn qbuild_output_lock_root() -> String {
     return host_path_join(base, "kova-pub-locks")
 }
 
+extern "C" fn keel_rt_host_sleep_ms(ms: i64)
+
 // Single host-wide canonical lock path keyed solely by canonical output path,
 // independent of `KOVA_CACHE_DIR`, `TMPDIR`/`TEMP`, and cwd. Fails closed.
 fn qbuild_output_lock_acquire(out_abs: String) -> Result[QbuildOutputLock, String] {
@@ -2547,8 +2549,15 @@ fn qbuild_output_lock_acquire(out_abs: String) -> Result[QbuildOutputLock, Strin
     let fs = BuildCacheFs.open(lock_root) catch {
         return Err("failed to acquire output publication lock directory: " + lock_root)
     }
-    let key = blake3_hex(out_abs)
-    let lock = unsafe { keel_fs_os_cache_lock(fs.handle, key + ".lock", 1) }
+    let key = blake3_hex(out_abs) + ".lock"
+    // The host primitive is nonblocking. Allow a concurrent publisher to
+    // finish installing its sidecars, but bound the wait on a broken lock.
+    let mut lock: i64 = 0
+    for attempt in 0..501 {
+        if attempt > 0 { unsafe { keel_rt_host_sleep_ms(10) } }
+        lock = unsafe { keel_fs_os_cache_lock(fs.handle, key, 1) }
+        if lock != 0 { break }
+    }
     if lock == 0 {
         fs.destroy()
         return Err("failed to acquire output publication lock for " + out_abs)
