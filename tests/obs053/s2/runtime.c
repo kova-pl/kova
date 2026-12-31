@@ -136,7 +136,35 @@ static keel_coro_frame_hdr_t* receive(keel_task_ctx_t* ctx, void* arg, void* out
     return frame;
 }
 
+static uint64_t channel_pair(uint32_t start, unsigned detail) {
+    obs_segment_t* s = obs.writers[0].segments[0];
+    unsigned count = 0;
+    obs_extension_v3_t first = {0};
+    for (uint32_t i = start; i < s->frame.record_count; ++i) {
+        unsigned kind = s->records[i].event_kind;
+        if (kind != OBS_CHANNEL && kind != OBS_CHANNEL + 1) continue;
+        obs_extension_v3_t e = s->ext[i];
+        if (!count) first = e;
+        assert(kind == OBS_CHANNEL + count && e.detail == detail && s->records[i].arg1 == 1);
+        assert(e.op_ticket && e.op_ticket == first.op_ticket &&
+               e.resource_incarnation && e.resource_incarnation == first.resource_incarnation);
+        ++count;
+    }
+    assert(count == 2);
+    return first.resource_incarnation;
+}
+
 static void diagnostic_early_wake(void) {
+    obs_segment_t* s = obs.writers[0].segments[0];
+    uint32_t start = s->frame.record_count;
+    keel_mpmc_chan_t* buffered = keel_mpmc_chan_create(1);
+    int64_t value = 0;
+    assert(buffered && keel_mpmc_chan_try_send(buffered, 37));
+    assert(!keel_mpmc_chan_try_send(buffered, 38));
+    assert(keel_mpmc_chan_try_recv(buffered, &value) && value == 37);
+    keel_mpmc_chan_destroy(buffered);
+    uint64_t previous = channel_pair(start, 1);
+    start = s->frame.record_count;
     keel_sl_sched_t* sched = keel_sl_sched_create(2, 8);
     early.channel = keel_mpmc_chan_create(1);
     assert(sched && early.channel && !keel_sl_sched_spawn_frame(sched, receive, NULL, NULL));
@@ -148,6 +176,7 @@ static void diagnostic_early_wake(void) {
     keel_sl_sched_destroy(sched);
     assert(early.status == 1 && early.value == 73);
     keel_mpmc_chan_destroy(early.channel);
+    assert(channel_pair(start, 2) != previous);
 }
 
 static void simulated_io(void) {
@@ -335,9 +364,9 @@ int main(void) {
     assert(!kova_obs_init_v3(&cfg, 123, NULL) && !kova_obs_bind_v3(0, NULL));
     admission();
     edges();
+    diagnostic_early_wake();
     heartbeat();
     verify();
-    diagnostic_early_wake();
     kova_obs_ring_test_reset();
     return 0;
 }
