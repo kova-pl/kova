@@ -86,12 +86,13 @@ import stage1.verify.g2_scan.{verify_scan_g2}
 import stage1.verify.hir_to_smt.{HIR_CONTRACT_LOOP_INVARIANT}
 import stage1.verify.proof_api.{VerifiedFactTable}
 import stage1.verify.repro.{regression_test, matches_obligation, emit_repro}
-import proof_environment.{proof_layout, proof_cache_root}
+import proof_environment.{proof_layout, proof_cache_root, compiler_proof_environment}
+import session_config.{compile_session_config_from_env}
 import stage1.verify.verify_driver.{
     VERIFY_EXIT_FAILED, VERIFY_EXIT_OK, VERIFY_EXIT_STALE, VERIFY_EXIT_USAGE,
     TargetReplayReport, VerifyOptions, VerifyReport, verify_finalize_report,
     verify_format_agent, verify_format_facts_json, verify_format_human,
-    verify_format_json, verify_format_receipt_json, verify_run_hir, verify_selected,
+    verify_format_json, verify_format_receipt_json, verify_run_hir, verify_selected, verify_admit,
 }
 import stage1.verify.z3_runner.{VERIFY_STATUS_FAILED}
 import stage1.verify.verify_receipt.{parse_framework_evidence}
@@ -118,6 +119,7 @@ import std.time.{Duration, unix_now_ms}
 pub fn driver_verify_usage() -> String {
     return ("Usage: kova verify [options] <file|dir>...\n\n" +
         "  --framework-evidence <json>  Scoped framework observations for one source\n" +
+        "  --all-concrete               Include concrete bodies without contracts\n" +
         "  --framework-gate             Require complete, current scoped evidence\n" +
         "Formally verify Kova contracts (@requires, @ensures, @invariant, @loop_invariant)\n" +
         "and arithmetic/bounds safety directly from compiler TypedHir using Z3 (QF_BV/QF_ABV).\n\n" +
@@ -828,7 +830,7 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
     }
 
     let roots = scan_discover_search_roots(norm, compiler_exe)
-    if opts.fn_filter == "" && opts.check_receipt_path == "" && opts.emit_receipt_path == "" &&
+    if !opts.all_concrete && opts.fn_filter == "" && opts.check_receipt_path == "" && opts.emit_receipt_path == "" &&
        !framework && !verify_has_contract(stream, false) && !verify_sibling_invariant(norm, src, roots) {
         return report
     }
@@ -1098,6 +1100,12 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
         resolved_triple, external + ffi_policy,
         |path: String| -> String { return hfc_file_digest_cached(path, "") catch { "" } },
         |path: String, text: String| -> Result[void, String] { return driver_tool_write(path, text) }, report)
+    if !framework && !opts.emit_only && opts.check_receipt_path == "" && report.solver_available {
+        let env = compiler_proof_environment(target, compile_session_config_from_env().share_generics,
+            report.cache_root, report.compiler_digest, report.solver_resolved, report.solver_digest,
+            report.solver_version, true, opts.assertion_profile, opts.unroll_bound, opts.rlimit, opts.timeout_ms)
+        report = verify_admit(hir, contracts, loop_owners, file_paths, opts, env, mut facts, report)
+    }
     return report
 }
 
@@ -2284,6 +2292,7 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
     while i < argv.len() {
         let arg = argv.index_get(i)
         i += 1
+        if arg == "--all-concrete" { opts.all_concrete = true; continue }
         if arg == "--framework-gate" { framework_gate = true; continue }
         if arg == "--framework-evidence" {
             if i >= argv.len() || framework_path != "" { return driver_write(driver_verify_usage(), err, DRIVER_USAGE) }

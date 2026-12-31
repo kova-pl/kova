@@ -1,6 +1,10 @@
 //! Resolve the same target for verification, proof discovery and lowering.
 package kova_stage1
 
+import stage1.verify.proof_admission.{CompilerProofEnvironment}
+import stage1.verify.z3_runner.{z3_resolve_solver, z3_probe_solver_version}
+import stage1.verify_cache.{read_proved, publish_proved}
+import host_frontend_cache.{hfc_file_digest_cached}
 import host_platform.{host_os, host_arch, hps_create_directory}
 import runtime_abi.{host_path_join}
 import kova_query_model.{query_semantic_policy_fingerprint, query_cleanup_verify_enabled}
@@ -12,7 +16,7 @@ import stage1.verify.proof_api.{key_field}
 import std.crypto.{blake3_hex}
 import std.process.{env_get}
 import direct_backend.{direct_host_default_triple}
-import stage1.kova_hir_model.{HirTargetLayout}
+import stage1.kova_hir_pool.{HirTargetLayout}
 import stage1.verify.smt_emit.{smt_target_ptr_bits}
 
 fn proof_triple(requested: String) -> String {
@@ -39,12 +43,6 @@ fn proof_semantics(share: String) -> String {
         env_get("KOVA_REQUIRE_TYPE_OPENNESS") ?? "", query_cleanup_verify_enabled(), share)
 }
 
-struct CompilerProofEnvironment {
-    target: ProofTarget,
-    session: ProofSession,
-    request: ProofRequest,
-}
-
 // Only semantic inputs enter the policy. Build output paths, debug information,
 // solver permission and the spelling of the native target do not change a VC.
 fn compiler_proof_environment(layout: HirTargetLayout, share: String, root: String,
@@ -63,4 +61,23 @@ fn compiler_proof_environment(layout: HirTargetLayout, share: String, root: Stri
             timeout_ms: timeout_ms, unroll: unroll, rlimit: rlimit },
         request: ProofRequest { compiler_digest: compiler, solver_digest: digest,
             solver_version: version, allow_solver: live, include_candidates: true } }
+}
+
+// This lookup is only a hint. The service authenticates the full context and
+// current descriptors before reuse. Never execute a path read from the cache.
+fn build_proof_environment(layout: HirTargetLayout, share: String, compiler: String,
+        root: String, requested: String, live: bool) -> Option[CompilerProofEnvironment] {
+    let solver = z3_resolve_solver(requested) ?? { return None }
+    let digest = hfc_file_digest_cached(solver, "") catch { return None }
+    let version_key = "version:" + key_field(solver) + digest
+    let mut version = read_proved(root, version_key)
+    if version == "" && live {
+        version = z3_probe_solver_version(solver)
+        if version != "unknown" { let _ = publish_proved(root, version_key, version) }
+    }
+    if version == "" || version == "unknown" { return None }
+    let mut resolved = layout
+    resolved.triple = proof_triple(layout.triple)
+    return Some(compiler_proof_environment(resolved, share, root, compiler, solver,
+        digest, version, live, "default", 8, 0, 10000))
 }

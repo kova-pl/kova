@@ -6,7 +6,7 @@
 //! Debug ORC JITLink!
 package kova_stage1
 
-import proof_environment.{proof_triple, proof_layout, proof_semantics}
+import proof_environment.{proof_triple, proof_layout, proof_semantics, proof_cache_root, build_proof_environment, compiler_proof_environment}
 import std.fs.{OsFs}
 import stage1.pgo.kpgo_codec.{kpgo_index, KpgoCounts, KpgoIndex}
 import stage1.diagnostics.repair.{diagnostic_recipe_hint}
@@ -66,8 +66,8 @@ import stage1.rts.hir_capture.{rts_analyze_hir_with_body_hashes, RtsBodyHash}
 import stage1.rts.sidecars.{digest_to_hex, RtsNodeDigest, RtsSidecarV1}
 import stage1.rts.dep_graph.{rts_pir_body_digest}
 import stage1.rts.test_cas.{IoManifestDigestEntry, ShadowTestOutcome, TestCasStore, hash_toolchain_id, load_package_rts, load_shadow_counters, parse_shadow_test_outcomes, persist_package_rts}
-import driver_build.{build_prove_package, build_validate_translation}
-import stage1.verify.z3_runner.{z3_resolve_solver}
+import driver_build.{build_admit_package, build_validate_translation}
+import host_frontend_cache.{hfc_file_digest_cached}
 import stage1.pir.pco_verified_facts.{pco_parse_verified_facts_json}
 import stage1.pir.pir_range_bce.{pir_proof_stats}
 import stage1.pir.abi_consistency_gate.{AbiOptions, abi_consistency_gate}
@@ -5301,12 +5301,22 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         pgo_key = "\nkpgo-use-v2=" + blake3_hex(raw)
     }
     defer { if let Some(profile) = pgo_use { profile.sites.drop() } }
-    // JSON remains diagnostic interchange. Only live typed evidence may
-    // authorize a rewrite. Never derive an optimization key from the file.
-    let has_pco_facts = driver_option(plan, "--use-verified-facts") == Some("live")
-    let validate_tv = has_pco_facts || driver_has_option(plan, "--verify-llvm")
-    if let Some(path) = driver_option(plan, "--use-verified-facts") {
-        if !has_pco_facts {
+    let evidence = driver_option(plan, "--use-verified-facts")
+    let live = evidence == Some("live")
+    let reuse = evidence.is_none() && plan.command == "build" && driver_has_option(plan, "--release") &&
+        !sess.no_cache && !pgo_use.is_some() && obs_mode != "train"
+    let proof_root = if sess.no_cache { "" } else { proof_cache_root(live) }
+    let exe_raw_early = if !str_eq(compiler_exe, "") { compiler_exe } else { unsafe { keel_rt_host_executable() } }
+    let exe_real_early = unsafe { keel_rt_host_realpath(exe_raw_early) }
+    let exe_path_early = if !str_eq(exe_real_early, "") { exe_real_early } else { exe_raw_early }
+    let proof_env = if live || reuse {
+        build_proof_environment(layout, sess.share_generics, hfc_file_digest_cached(exe_path_early, "") catch { "" },
+            proof_root, "", live)
+    } else { None }
+    let has_pco_facts = live || proof_env.is_some()
+    let mut validate_tv = live || driver_has_option(plan, "--verify-llvm")
+    if let Some(path) = evidence {
+        if !live && path != "off" {
             let resolved = qbuild_session_path(plan, path)
             let raw = qbuild_read_profile(qbuild_canonical_output_path(resolved)) catch err {
                 return qbuild_err("--use-verified-facts " + path + ": " + err)
@@ -5318,7 +5328,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             let _ = stage1_stderr("PCO: unvalidated JSON ignored. Use --use-verified-facts=live for native verification.\n")
         }
     }
-    let pco_key = if has_pco_facts { "\npco-live-v1" } else { "" }
+    let pco_key = if has_pco_facts { "\npco-fv053-v2" } else { "" }
     let libraries_str = copy_string(buf_as_str(libraries_buf))
     let libc_mode = driver_option(plan, "--libc") ?? { "" }
 
@@ -5377,9 +5387,6 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         "\ncgus=" + sess.cgu_count +
         (if is_wasm_target { "\nwasm-chunks=" + chunks + "\nwasm-archive=" + archive + (if wasm_debug { "\nwasm-debug" } else { "" }) } else { "" })
     let is_test_cmd = plan.command == "test"
-    let exe_raw_early = if !str_eq(compiler_exe, "") { compiler_exe } else { unsafe { keel_rt_host_executable() } }
-    let exe_real_early = unsafe { keel_rt_host_realpath(exe_raw_early) }
-    let exe_path_early = if !str_eq(exe_real_early, "") { exe_real_early } else { exe_raw_early }
     let exe_st_early = query_stat_file(exe_path_early)
     let compiler_id = if let Ok(exe_bytes) = qbuild_read_file_bytes(exe_path_early) {
         let dig = qbuild_link_content_digest(exe_bytes)
@@ -5402,7 +5409,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     }
     // Top-level No-op Fastpath: before graph discovery, `.exports`/`.bpir` hydration, or CBPIR validation,
     // verify the cached build manifest (output stat + source dir mtimes + source file size/mtime/racy-hash + flags).
-    let cache_single_output = !validate_tv && link_kind_early != 4 && !no_cache && !str_eq(cas_root, "")
+    let cache_single_output = !has_pco_facts && !validate_tv && link_kind_early != 4 && !no_cache && !str_eq(cas_root, "")
     if plan.command == "build" && !prove_stats && !driver_has_option(plan, "--emit-llvm") && cache_single_output &&
        str_eq(emit_analysis_path, "") &&
        str_eq(emit_cbpir_path, "") && str_eq(keep_obj_path, "") && str_eq(emit_depfile_path, "") {
@@ -5453,7 +5460,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let cache_target = compiler_id + "\n" + qbuild_resolve_direct_triple(target_triple) +
         "\n" + proof_semantics(sess.share_generics)
     qdb_cfg.cache_salt = query_hash_fnv64(cache_target)
-    if !str_eq(emit_analysis_path, "") || validate_tv {
+    if !str_eq(emit_analysis_path, "") || validate_tv || has_pco_facts {
         qdb_cfg.max_artifact_entries = 0
         qdb_cfg.max_ast_entries = 0
         qdb_cfg.max_hir_entries = 0
@@ -5563,7 +5570,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     // Cross-backend CBPIR comparisons need the complete declaration table. Sparse
     // cached exports can omit or reorder otherwise unused imported methods.
     let parity_dump = emit_cbpir_path != "" && direct_backend != ""
-    let needs_hir = parity_dump || lint_std || !str_eq(emit_analysis_path, "") || validate_tv || inspect || metadata || ends_with(input, ".bmeta") || need_comptime_check_hir || graph.has_allow_unsafe
+    let needs_hir = has_pco_facts || parity_dump || lint_std || !str_eq(emit_analysis_path, "") || validate_tv || inspect || metadata || ends_with(input, ".bmeta") || need_comptime_check_hir || graph.has_allow_unsafe
     if !str_eq(qdb_cache_dir, "") && !needs_hir {
         let _hydrated = hydrate_db_from_cache(qdb_cache_dir, db, graph.topo_order) catch { 0 }
     }
@@ -5642,7 +5649,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     // to cold recompilation instead of failing late during object collection,
     // while keeping lazy BPIR hydration for pure check commands.
     exec_opts.lazy_bpir = !need_artifacts
-    if need_objects && !whole_program_prune && !validate_tv {
+    if need_objects && !whole_program_prune && !validate_tv && !has_pco_facts {
         exec_opts.has_lower_cb = true
         exec_opts.lower_cb = qbuild_lower_pkg_cb
         exec_opts.lower_ctx = cfg_addr
@@ -5749,11 +5756,14 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     }
     if has_pco_facts {
         let mut consumed: i64 = 0
-        if let Some(solver) = z3_resolve_solver("") {
+        if let Some(initial) = proof_env {
             for pid in graph.user_pkg_ids {
                 if qbuild_is_sysroot_pkg(db, pid) { continue }
-                let count = build_prove_package(db, pid, solver) catch err { return qbuild_err(err) }
+                let env = compiler_proof_environment(db.config().target, sess.share_generics, proof_root, initial.request.compiler_digest,
+                    initial.session.solver, initial.request.solver_digest, initial.request.solver_version, live, "default", 8, 0, 10000)
+                let count = build_admit_package(db, pid, env, prove_stats) catch err { return qbuild_err(err) }
                 consumed += count
+                if count > 0 { validate_tv = true }
                 if let Some(snapshot) = db.query_pco_plan(pid) {
                     cfg.codegen_mode = cfg.codegen_mode + "\npco=" + snapshot.receipt
                 }

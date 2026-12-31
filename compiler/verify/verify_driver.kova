@@ -22,9 +22,10 @@ package stage1.verify.verify_driver
 
 import stage1.verify_cache.{read_proved, publish_proved}
 import stage1.verify.repro.{collection_queries, decode_arguments, ReproSite, repro_site, replay_source, ReproResult}
-import stage1.verify.proof_api.{VerifiedFactTable}
+import stage1.verify.proof_api.{VerifiedFactTable, ProofKind}
+import stage1.verify.proof_admission.{admit_operations, CompilerProofEnvironment}
 import stage1.verify.evidence_fallback.{verify_is_rule_revoked}
-import stage1.verify.proof_session.{publish_facts, ProofSession, proof_annotations, proof_frame, proof_key, verify_function, save_function, open_session_pool, close_session_pool, verify_vc_pooled}
+import stage1.verify.proof_session.{ProofSession, proof_annotations, proof_frame, proof_key, verify_function, save_function, open_session_pool, close_session_pool, verify_vc_pooled}
 import stage1.verify.semantic_closure.{SemanticGraph, proof_dependencies, semantic_field}
 import stage1.kova_syntax_arena.{SyntaxTokenStream}
 import stage1.verify.semantic_hir.{theory_diagnostic, proof_expression, proof_symbol}
@@ -32,13 +33,13 @@ import stage1.verify.semantic_hir.{theory_diagnostic, proof_expression, proof_sy
 import runtime_abi.{host_path_join}
 import stage1.kova_hir_model.{HIR_EFF_GHOST, HirContract, HirFunc, TypedHir}
 import stage1.kova_hir_pool.{HIR_NONE, hir_i64}
-import stage1.storage.map.{DomainMap}
+import stage1.storage.map.{DomainMap, DomainSet}
 import stage1.storage.vec.{DomainVec}
 import stage1.verify.hir_to_smt.{
     BuiltinAssumeRecord, DebugGuardRecord, FnParamSpec, FnVerifyBundle,
     TrustedPremiseRecord, UsedAxiomRecord, VERIFY_AXIOM_KERNEL_VERSION,
     VerifyVcGoal,
-    hir_fn_has_contracts,
+    hir_fn_has_contracts, hir_fn_fingerprint,
 }
 import stage1.verify.smt_emit.{smt_sanitize_ident}
 import stage1.verify.verify_receipt.{
@@ -146,6 +147,7 @@ pub fn verify_exit_code_for_verdict(v: i64) -> i64 {
 }
 
 pub struct VerifyOptions {
+    pub all_concrete: bool = false,
     pub emit_repro_dir: String = "",
     pub target_triple: String = "",
     pub revoked_rules: DomainVec[String],
@@ -606,7 +608,7 @@ pub fn verify_selected(hir: TypedHir, f: HirFunc, contracts: DomainVec[HirContra
     if opts.fn_filter != "" { return verify_fn_matches_exact_filter(hir, f.def_id, name, opts.fn_filter) }
     return (f.effect_flags & HIR_EFF_GHOST) == 0 &&
         (opts.pattern_filter == "" || verify_pattern_matches(opts.pattern_filter, name)) &&
-        hir_fn_has_contracts(contracts, f.def_id, hir, loop_owners)
+        (opts.all_concrete || hir_fn_has_contracts(contracts, f.def_id, hir, loop_owners))
 }
 
 pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
@@ -927,7 +929,6 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
         let mut fn_goals_infra: i64 = 0
         let mut fn_goals_emitted: i64 = 0
         let mut fn_raw_verdict = if bundle.goals.len() == 0 { "no_goals" } else if export_only || checking_receipt { "not_run" } else { "unsat" }
-        let result_start = report.results.len()
         let mut gi: i64 = 0
         while gi < bundle.goals.len() {
             let g = bundle.goals.index_get(gi)
@@ -1137,42 +1138,49 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
         })
 
         if fn_all_proved { save_function(session, proof) }
-        let revoked = verify_is_rule_revoked(VERIFY_VERIFIER_VERSION, opts.revoked_rules)
-        let fn_pco_facts = DomainVec[PcoFactItem].new()
-        // Keep the legacy function fingerprint for inlined/synthetic goals.
-        // Only a uniquely resolved operation below can populate its facts.
-        let mut has_safety_candidate = false
-        if proof.complete() {
-            for i in 0..bundle.goals.len() {
-                let goal = bundle.goals.index_get(i)
-                if goal.pco_fact_kind == "" { continue }
-                has_safety_candidate = true
-                let result = report.results.index_get(result_start + i)
-                if let Some(item) = publish_facts(mut facts, proof, session, hir, f, i, revoked) {
-                    fn_pco_facts.push(PcoFactItem {
-                        site_key: item.site_key.format(), vc_key: item.proof_vc_key.format(),
-                        bit_width: item.bit_width, signedness: item.signedness, target_id: item.target_id,
-                        fact_kind: goal.pco_fact_kind, vc_goal: goal.goal_name, file: result.file,
-                        line: result.line, col: result.col, expr_fingerprint: goal.expr_fingerprint })
-                }
-            }
-        }
-        if has_safety_candidate && !revoked {
-            report.pco_functions.push(PcoFnFactsReport {
-                fn_name: fname,
-                function_identity: semantic_field(hir.module.pkg_name) + symbol,
-                file: fpath,
-                fn_hir_fingerprint: bundle.fn_hir_fingerprint,
-                proof_mode: bundle.proof_mode,
-                facts: fn_pco_facts,
-            })
-        } else {
-        }
         proof.destroy()
     }
 
     let v = verify_compute_verdict(report)
     report.exit_code = verify_exit_code_for_verdict(v)
+    return report
+}
+
+// Report templates and receipt replay carry no optimization authority.
+pub fn verify_admit(hir: TypedHir, contracts: DomainVec[HirContract], loop_owners: DomainMap[i64, u32],
+                    files: DomainVec[String], opts: VerifyOptions, env: CompilerProofEnvironment,
+                    mut facts: VerifiedFactTable, mut report: VerifyReport) -> VerifyReport {
+    if opts.emit_only || opts.check_receipt_path != "" || !report.solver_available ||
+       verify_is_rule_revoked(VERIFY_VERIFIER_VERSION, opts.revoked_rules) { return report }
+    let ids = DomainSet[i64].create()
+    defer ids.drop()
+    for f in hir.funcs {
+        if verify_selected(hir, f, contracts, loop_owners, opts) { let _ = ids.insert(hir_i64(f.def_id)) }
+    }
+    let snapshot = admit_operations(hir, contracts, env, Some(ids)) catch { return report }
+    defer snapshot.operations.drop()
+    let groups = DomainMap[i64, i64].new()
+    defer groups.drop()
+    for row in snapshot.operations {
+        let item = row.evidence.fact
+        let fid = hir_i64(row.evidence.function_id)
+        let f = hir.funcs.index_get(fid)
+        let path = verify_file_for_id(files, f.span.file_id)
+        if !groups.contains(fid) {
+            let _ = groups.insert(fid, report.pco_functions.len())
+            report.pco_functions.push(PcoFnFactsReport { fn_name: hir.pool.sym_text(f.name_sym),
+                function_identity: item.function_key.format(), file: path,
+                fn_hir_fingerprint: hir_fn_fingerprint(hir, contracts, f.def_id),
+                proof_mode: if row.evidence.outcome.proof_kind == ProofKind.Exact { "exact" } else { "inductive" },
+                facts: DomainVec[PcoFactItem].new() })
+        }
+        report.pco_functions.index_get(groups.index_get(fid)).facts.push(PcoFactItem {
+            site_key: item.site_key.format(), vc_key: item.proof_vc_key.format(),
+            bit_width: item.bit_width, signedness: item.signedness, target_id: item.target_id,
+            fact_kind: row.predicate, vc_goal: row.goal, file: path, line: row.line, col: row.col,
+            expr_fingerprint: row.fingerprint })
+        let _ = facts.insert(move item)
+    }
     return report
 }
 

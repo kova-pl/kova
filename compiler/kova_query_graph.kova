@@ -15,11 +15,7 @@ import kova_hir_mono
 import kova_hir_borrow
 import kova_query_model
 import stage1.pir.pco_plan.{PcoContext, PcoEvidence}
-import stage1.pir.cbpir_emit.{pco_prepare, pco_site}
-import stage1.verify.proof_api
-import stage1.verify.hir_to_smt.{hir_build_fn_vcs}
-import stage1.verify.z3_runner.{z3_run_smt2, VERIFY_STATUS_PROVED, VERIFY_STATUS_FAILED}
-import std.collections.{Vec}
+import stage1.verify.proof_admission.{admit_operations, prepare_snapshot, AdmittedOperation, CompilerProofEnvironment, ProofSnapshot}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.bytes.{DomainBytes}
@@ -2350,7 +2346,7 @@ pub const QK_PCO_PLAN: u8 = 7
 
 pub struct QueryPcoPlan {
     context: PcoContext,
-    rows: DomainVec[PcoEvidence],
+    rows: DomainVec[AdmittedOperation],
     pub facts_digest: u64,
     pub plan_digest: u64,
     pub receipt: String,
@@ -2385,7 +2381,7 @@ pub fn query_encode_with_plan(hir: TypedHir, paths: DomainVec[String], contracts
         let entry = hir.attributes.iter_get(i)
         let _ = attrs.insert(entry.key, entry.value)
     }
-    if !pco_prepare(hir, snapshot.context, snapshot.rows, attrs) {
+    if !prepare_snapshot(hir, snapshot.rows, attrs) {
         return Err("PCO snapshot no longer matches structured HIR")
     }
     let mut view = hir
@@ -2458,32 +2454,22 @@ impl QueryDb {
         return false
     }
 
-    // Only this boundary produces rows, directly from the current HIR and the
-    // verifier's own goals and solver results. No external row enters it.
-    pub fn publish_verified_proof_bundle(self, pid: u32, solver: String) -> i64 {
+    // No public entry point accepts a snapshot or a caller's evidence.
+    fn publish_verified_proof_bundle(self, pid: u32, env: CompilerProofEnvironment) -> Option[ProofSnapshot] {
         self.clear_proof_facts(pid)
-        if !self.query_pkg_hir(pid) { return 0 }
+        if !self.query_pkg_hir(pid) { return None }
         let he = self.pkg_hirs.index_get(qdb_i64(pid))
-        if !he.has_hir || he.error_count != 0 { return 0 }
+        if !he.has_hir || he.error_count != 0 { return None }
         let ctx = self.query_proof_context(pid)
-        let rows = DomainVec[PcoEvidence].new()
-        defer rows.drop()
-        for body in he.hir.bodies { build_prove_body(he.hir, ctx, body, solver, rows) }
-        if !self.publish_verifier_rows(pid, rows) { return 0 }
-        return rows.len()
-    }
-
-    fn publish_verifier_rows(self, pid: u32, rows: DomainVec[PcoEvidence]) -> bool {
-        self.clear_proof_facts(pid)
-        if rows.len() == 0 || !self.query_pkg_hir(pid) { return false }
-        let ctx = self.query_proof_context(pid)
-        let he = self.pkg_hirs.index_get(qdb_i64(pid))
+        let snapshot = admit_operations(he.hir, he.hir.contracts, env, None) catch { return None }
+        let rows = snapshot.operations
+        if rows.len() == 0 { return Some(snapshot) }
         let attrs = DomainMap[String, String].new()
         defer attrs.drop()
-        if !he.has_hir || he.error_count != 0 || !pco_prepare(he.hir, ctx, rows, attrs) { return false }
+        if !prepare_snapshot(he.hir, rows, attrs) { return None }
         let keys = DomainVec[String].new()
         defer keys.drop()
-        for row in rows { keys.push(row.fact.site_key.format() + row.outcome.vc_key.format()) }
+        for row in rows { keys.push(row.evidence.fact.site_key.format() + row.evidence.outcome.vc_key.format()) }
         keys.sort_by(proof_key_less)
         let mut facts = query_hash_blake3_hex("facts/v1" + ctx.dependency_digest)
         for key in keys { facts = query_hash_blake3_hex(facts + key) }
@@ -2493,80 +2479,8 @@ impl QueryDb {
             facts_digest: query_blake3_prefix(facts, facts), plan_digest: query_blake3_prefix(receipt, receipt) })
         self.clear_pkg_artifact(qdb_i64(pid))
         let _ = self.bump_revision()
-        return true
+        return Some(snapshot)
     }
-}
-
-fn build_obligations(hir: TypedHir, ctx: PcoContext, fid: u32, eid: u32,
-                     ids: DomainVec[u32], depth: i64) -> bool {
-    if depth > 64 || hir_i64(eid) >= hir.exprs.len() { return false }
-    let e = hir.exprs.index_get(hir_i64(eid))
-    if e.kind == HIR_EXPR_LOCAL || e.kind == HIR_EXPR_INT { return true }
-    if !pco_site(hir, ctx, fid, eid, false).is_some() { return false }
-    if e.kind == HIR_EXPR_INDEX {
-        if !build_obligations(hir, ctx, fid, e.data0, ids, depth + 1) { return false }
-    } else if e.kind != HIR_EXPR_BINARY && e.kind != HIR_EXPR_UNARY { return false }
-    if !build_obligations(hir, ctx, fid, e.data1, ids, depth + 1) { return false }
-    if e.kind == HIR_EXPR_BINARY && !build_obligations(hir, ctx, fid, e.data2, ids, depth + 1) { return false }
-    ids.push(eid)
-    return true
-}
-
-fn build_prove_body(hir: TypedHir, ctx: PcoContext, body: HirBody, solver: String,
-                    rows: DomainVec[PcoEvidence]) {
-    let fid = body.fn_id
-    let f = hir.funcs.index_get(hir_i64(fid))
-    if f.is_generic || f.is_imported || body.may_suspend || body.has_defer || body.has_errdefer { return }
-    // No entry assumptions, including struct invariants or debug-only guards.
-    for c in hir.contracts {
-        if c.owner_id == fid || c.kind == HIR_CONTRACT_INVARIANT { return }
-    }
-    let block = hir.blocks.index_get(hir_i64(body.root_block))
-    let mut eid = block.tail_expr
-    if block.stmt_len == 1 && eid == HIR_NONE {
-        let sid = hir.extra_u32.index_get(hir_i64(block.stmt_start))
-        let s = hir.stmts.index_get(hir_i64(sid))
-        if s.kind != HIR_STMT_RETURN { return }
-        eid = s.data0
-    } else if block.stmt_len != 0 { return }
-    let ids = DomainVec[u32].new()
-    defer ids.drop()
-    if !build_obligations(hir, ctx, fid, eid, ids, 0) || ids.len() == 0 { return }
-    let bundle = hir_build_fn_vcs(hir, hir.contracts, fid, hir.module.pkg_name, 0)
-    defer bundle.destroy()
-    if bundle.proof_mode != "exact" || bundle.unsupported_reason != "" || bundle.uses_builtin_assume ||
-        bundle.trusted_premises.len() != 0 || bundle.used_axioms.len() != 0 || bundle.debug_guards.len() != 0 { return }
-    let pending = DomainVec[PcoEvidence].new()
-    defer pending.drop()
-    let mut n: i64 = 0
-    for goal in bundle.goals {
-        if goal.proof_mode != "exact" || goal.used_axioms.len() > 0 { return }
-        if goal.kind == "premise_consistency" {
-            let entry = z3_run_smt2(solver, goal.smt2, false, goal.params, 1000)
-            defer entry.destroy()
-            if entry.status != VERIFY_STATUS_FAILED || entry.raw_verdict != "sat" { return }
-            continue
-        }
-        if goal.kind != "safety" || n >= ids.len() { return }
-        let id = ids.index_get(n)
-        n += 1
-        let site = pco_site(hir, ctx, fid, id, false) ?? { return }
-        if ctx.pointer_bytes != 8 && site.fact_kind == Some(FactKind.NoOverflow) { return }
-        let expected = if site.operation_kind == "index" { "index_bounds" } else { "overflow_" + site.operation_kind }
-        if goal.goal_name != expected || goal.semantic_smt == "" { return }
-        let result = z3_run_smt2(solver, goal.smt2, false, goal.params, 1000)
-        defer result.destroy()
-        if result.status != VERIFY_STATUS_PROVED { continue }
-        let vc = VcDescriptorV1.new(site.operation_id, site, expected, goal.semantic_smt,
-            Vec[String].new(), Vec[String].new(), "hir_to_smt/v1", "z3/exact", 1000)
-        let fact = VerifiedFactV1.from_vc(vc, true) ?? { return }
-        let outcome = ProofOutcomeV1 { vc_key: vc.vc_key, verdict: Verdict.Proved,
-            proof_kind: ProofKind.Exact, coverage: Coverage.Complete, trust_mode: TrustMode.ModeA,
-            solver_id: solver, elapsed_ms: result.elapsed_ms, witness_summary: "", dep_digest: ctx.dependency_digest }
-        pending.push(PcoEvidence { function_id: fid, hir_site_id: id, fact: fact,
-            outcome: outcome, premises_consistent: true })
-    }
-    if n == ids.len() { rows.extend(pending) }
 }
 
 fn proof_key_less(a: String, b: String) -> bool { return str_less(a, b) }

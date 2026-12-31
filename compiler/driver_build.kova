@@ -1,8 +1,8 @@
-//! Opt-in native proof production for build. The old verifier has no HIR IDs
-//! on VC records. Only accept a closed expression grammar for which there is
-//! a one-to-one traversal in the verifier's evaluation order.
+//! Compiler-owned proof publication and translation validation.
 package kova_stage1
 
+import proof_environment.{build_proof_environment}
+import stage1.verify.proof_admission.{CompilerProofEnvironment}
 import driver_stdio.{bmeta_quote}
 import host_project_build_link.{hpb_native_target_matches}
 import llvm_ir_lower.{LilLowerOptions}
@@ -16,9 +16,26 @@ import stage1.verify.proof_api
 import stage1.storage.vec.{DomainVec}
 
 pub fn build_prove_package(db: QueryDb, pid: u32, solver: String) -> Result[i64, String] {
-    let count = db.publish_verified_proof_bundle(pid, solver)
-    if count == 0 { return Ok(0) }
-    let _ = db.query_pkg_artifact(pid)?
+    let env = build_proof_environment(db.config().target, "", "in-process", "", solver, true) ?? {
+        db.clear_proof_facts(pid)
+        return Ok(0)
+    }
+    return build_admit_package(db, pid, env, false)
+}
+
+fn build_admit_package(db: QueryDb, pid: u32, env: CompilerProofEnvironment, stats: bool) -> Result[i64, String] {
+    let snapshot = db.publish_verified_proof_bundle(pid, env) ?? { return Ok(0) }
+    defer snapshot.operations.drop()
+    let count = snapshot.operations.len()
+    if count > 0 { let _ = db.query_pkg_artifact(pid)? }
+    if stats {
+        let _ = stage1_stderr(f"pco-solver: solved={snapshot.solved} reused={snapshot.reused} retained={snapshot.candidates - count}\n")
+        for row in snapshot.operations {
+            let fact = row.evidence.fact
+            let _ = stage1_stderr("pco-site: function=" + fact.function_key.format() +
+                " vc=" + fact.proof_vc_key.format() + " site=" + fact.site_key.format() + "\n")
+        }
+    }
     return Ok(count)
 }
 
