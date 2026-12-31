@@ -2486,17 +2486,68 @@ fn qbuild_link_cache_rel(output_abs: String) -> String {
     return "m22-link/" + blake3_hex(output_abs) + ".fp"
 }
 
-fn qbuild_link_matches_cached(cas_root: String, output: String, output_abs: String, link_fp: String) -> bool {
-    if str_eq(cas_root, "") || str_eq(link_fp, "") { return false }
+fn qbuild_link_matches_cached(cas_root: String, output: String, output_abs: String, link_fp: String) -> Option[QueryFileStat] {
+    if str_eq(cas_root, "") || str_eq(link_fp, "") { return None }
     let out_st = query_stat_file(output)
-    if !out_st.exists || out_st.size <= 0 || !query_stat_has_trusted_identity(out_st) { return false }
+    if !out_st.exists || out_st.size <= 0 || !query_stat_has_trusted_identity(out_st) { return None }
     let expected = link_fp + "|idv1|" + query_stat_format_identity(out_st)
-    let fs = BuildCacheFs.open(cas_root) catch { return false }
+    let fs = BuildCacheFs.open(cas_root) catch { return None }
     defer fs.destroy()
-    let data = fs.read_bytes(qbuild_link_cache_rel(output_abs), 1024) catch { return false }
+    let data = fs.read_bytes(qbuild_link_cache_rel(output_abs), 1024) catch { return None }
     defer data.drop()
-    let stored = data.to_str() catch { return false }
-    return str_eq(stored, expected)
+    let stored = data.to_str() catch { return None }
+    if !str_eq(stored, expected) { return None }
+    return Some(out_st)
+}
+
+fn qbuild_cleanup_staged_sidecar(tmp_out: String) -> void {
+    let parent_raw = scan_path_dirname(tmp_out)
+    let parent = if str_eq(parent_raw, "") { "." } else { parent_raw }
+    let tmp_name = scan_path_basename(tmp_out)
+    if let Ok(dir_fs) = OsFs.open(parent) {
+        defer dir_fs.destroy()
+        dir_fs.remove_all(tmp_name + ".dSYM") catch {}
+        dir_fs.remove_all(tmp_name + ".debug") catch {}
+        dir_fs.remove_all(tmp_name + ".kova_sym") catch {}
+    } else {
+        let _ = unsafe { keel_remove_file(tmp_out + ".debug") }
+        let _ = unsafe { keel_remove_file(tmp_out + ".kova_sym") }
+    }
+}
+
+fn qbuild_install_staged_sym(tmp_out: String, output: String) -> void {
+    let parent_raw = scan_path_dirname(output)
+    let parent = if str_eq(parent_raw, "") { "." } else { parent_raw }
+    let tmp_sym = scan_path_basename(tmp_out) + ".kova_sym"
+    let out_sym = scan_path_basename(output) + ".kova_sym"
+    if !scan_file_exists(tmp_out + ".kova_sym") { return }
+    let dir_fs = OsFs.open(parent) catch {
+        let _ = unsafe { keel_remove_file(tmp_out + ".kova_sym") }
+        return
+    }
+    defer dir_fs.destroy()
+    dir_fs.rename(tmp_sym, out_sym) catch {
+        let _ = unsafe { keel_remove_file(tmp_out + ".kova_sym") }
+    }
+}
+
+fn qbuild_install_staged_sidecar(tmp_out: String, output: String) -> void {
+    let parent_raw = scan_path_dirname(output)
+    let parent = if str_eq(parent_raw, "") { "." } else { parent_raw }
+    let tmp_name = scan_path_basename(tmp_out)
+    let out_name = scan_path_basename(output)
+    let suffix = if host_os() == "macos" || host_os() == "darwin" { ".dSYM" } else { ".debug" }
+    let dir_fs = OsFs.open(parent) catch {
+        qbuild_cleanup_staged_sidecar(tmp_out)
+        return
+    }
+    defer dir_fs.destroy()
+    if str_eq(suffix, ".dSYM") {
+        dir_fs.remove_all(out_name + suffix) catch {}
+    }
+    dir_fs.rename(tmp_name + suffix, out_name + suffix) catch {
+        dir_fs.remove_all(tmp_name + suffix) catch {}
+    }
 }
 
 fn qbuild_write_link_cache_verified(cas_root: String, output: String, output_abs: String,
@@ -5996,16 +6047,17 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         }
     } else { "" }
     if rep.recomputed_pkgs == 0 && total_misses == 0 && !str_eq(link_fp, "") &&
-       str_eq(keep_obj_path, "") && str_eq(emit_depfile_path, "") &&
-       qbuild_link_matches_cached(cas_root, output, out_abs, link_fp) {
-        host_set_build_timing_metric(timings, 7, total_hits)
-        host_set_build_timing_metric(timings, 8, total_misses)
-        if link_kind == 1 { kova_obs_cached_symbols(output, obs_mode, release_symbols) }
-        if !str_eq(noop_mf_key, "") {
-            qbuild_write_noop_manifest(cas_root, noop_mf_key, output, db, graph, cfg, link_kind, libraries_str, sess.rt_lib, rep.total_pkgs, total_hits, None)
+       str_eq(keep_obj_path, "") && str_eq(emit_depfile_path, "") {
+        if let Some(verified_out_st) = qbuild_link_matches_cached(cas_root, output, out_abs, link_fp) {
+            host_set_build_timing_metric(timings, 7, total_hits)
+            host_set_build_timing_metric(timings, 8, total_misses)
+            if link_kind == 1 { kova_obs_cached_symbols(output, obs_mode, release_symbols) }
+            if !str_eq(noop_mf_key, "") {
+                qbuild_write_noop_manifest(cas_root, noop_mf_key, output, db, graph, cfg, link_kind, libraries_str, sess.rt_lib, rep.total_pkgs, total_hits, Some(verified_out_st))
+            }
+            qbuild_emit_trace("build", "", rep, total_hits, total_misses, sess.zero_kir_trace)
+            return 0
         }
-        qbuild_emit_trace("build", "", rep, total_hits, total_misses, sess.zero_kir_trace)
-        return 0
     }
     // Both archive paths accept object members only, never linker libraries.
     let archive_backend_opts = LilBackendOptions {
@@ -6098,17 +6150,32 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         host_set_build_timing_metric(timings, 5, (unsafe { keel_monotonic_now_ns() } - started_ns) / 1000)
     } else {
         let tmp_out = qbuild_make_staged_output_path(output, link_fp)
+        let want_sidecar = lil_native_sidecar_requested(backend_opts, link_kind) && host_os() != "windows"
         qbuild_link_native_timed(objects, tmp_out, link_kind, backend_opts, roots, hot_reload, timings) catch lerr {
+            qbuild_cleanup_staged_sidecar(tmp_out)
             let _ = unsafe { keel_remove_file(tmp_out) }
             return qbuild_err(lerr)
         }
-        installed_out_st = qbuild_atomic_install_output(tmp_out, output) catch ierr { return qbuild_err(ierr) }
+        if want_sidecar {
+            lil_write_release_sidecar(tmp_out) catch lerr {
+                qbuild_cleanup_staged_sidecar(tmp_out)
+                let _ = unsafe { keel_remove_file(tmp_out) }
+                return qbuild_err(lerr)
+            }
+        }
+        installed_out_st = qbuild_atomic_install_output(tmp_out, output) catch ierr {
+            qbuild_cleanup_staged_sidecar(tmp_out)
+            return qbuild_err(ierr)
+        }
         allow_cache_publish = installed_out_st.is_some()
         if let Some(built_st) = installed_out_st {
-            if lil_native_sidecar_requested(backend_opts, link_kind) && host_os() != "windows" {
-                lil_write_release_sidecar(output) catch lerr { return qbuild_err(lerr) }
+            qbuild_install_staged_sym(tmp_out, output)
+            if want_sidecar {
+                qbuild_install_staged_sidecar(tmp_out, output)
             }
             if !str_eq(link_fp, "") { qbuild_write_link_cache_verified(cas_root, output, out_abs, link_fp, built_st) }
+        } else {
+            qbuild_cleanup_staged_sidecar(tmp_out)
         }
     }
     if !str_eq(noop_mf_key, "") && allow_cache_publish {
