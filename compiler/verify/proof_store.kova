@@ -42,6 +42,7 @@ pub struct ProofObject {
     pub key: String,
     pub data: String,
     pub children: DomainVec[String],
+    pub object_id: String = "",
 }
 
 pub fn proof_object(kind: String, key: String, data: String) -> ProofObject {
@@ -96,13 +97,14 @@ fn load(fs: ArtifactRoot, id: String) -> Option[ProofObject] {
     let payload = reader.field() ?? { return None }
     let checksum = blake3_hex(byte_slice(raw, 0, reader.pos))
     if (reader.field() ?? "") != checksum || reader.pos != raw.len() { return None }
-    let obj = proof_object(kind, build_json_text(payload, "key"), build_json_text(payload, "data"))
+    let mut obj = proof_object(kind, build_json_text(payload, "key"), build_json_text(payload, "data"))
     let ids = build_json_array(build_json_raw(payload, "children")) catch { return None }
     for value in ids {
         if value.len() != 66 { return None }
         obj.children.push(byte_slice(value, 1, 65))
     }
     if encode(obj) != raw { return None }
+    obj.object_id = id
     return Some(obj)
 }
 
@@ -133,6 +135,7 @@ pub fn read_graph(root: String, id: String) -> Option[ProofObject] {
         let child = stack.pop() ?? { return None }
         if !seen.insert(child) { continue }
         let obj = load(fs, child) ?? { return None }
+        if revoked(fs, obj.key) { return None }
         stack.extend(obj.children)
     }
     return Some(head)
@@ -151,7 +154,11 @@ fn ref_path(kind: String, key: String) -> String {
 }
 
 fn revoked(fs: ArtifactRoot, key: String) -> bool {
-    return fs.file_size(ref_path("revocation", key)) > 0
+    let path = ref_path("revocation", key)
+    if fs.file_size(path) > 0 { return true }
+    // ArtifactRoot.file_size also reports zero for a truncated file.
+    if let Ok(_) = fs.read_to_string(path, 64) { return true }
+    return false
 }
 
 // Revocations are terminal for this content key. A new context or proof

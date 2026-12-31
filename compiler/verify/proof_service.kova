@@ -2,9 +2,16 @@
 // built for every resolution, even when solver work can be retained.
 package stage1.verify.proof_service
 
-import stage1.kova_hir_model.{TypedHir, HirContract}
-import stage1.kova_hir_pool.{hir_i64}
+import stage1.kova_hir_model.{TypedHir, HirFunc, HirContract, HIR_STMT_RETURN, HIR_EXPR_INT, HIR_EXPR_BOOL, HIR_EXPR_LOCAL, HIR_EXPR_CALL,
+    HIR_EXPR_BINARY, HIR_EXPR_UNARY, HIR_CONTRACT_REQUIRES, HIR_CONTRACT_ENSURES}
+import stage1.kinds.{TOK_EQEQ, TOK_NE, TOK_BANG, TOK_GE, TOK_LE, TOK_PLUS, TOK_MINUS, TOK_ANDAND, TOK_OROR}
+import stage1.storage.map.{DomainMap, DomainSet}
+import stage1.verify.smt_emit.{SmtScript, SmtParamInfo, smt_bv_from_lit, smt_no_overflow_add,
+    smt_no_overflow_sub, smt_implies, smt_and, smt_or, smt_not}
+import stage1.verify.z3_runner.{z3_run_smt2, VERIFY_STATUS_PROVED, VERIFY_STATUS_FAILED}
+import stage1.kova_hir_pool.{hir_i64, HIR_NONE, HIR_TID_I64, HIR_TID_BOOL}
 import stage1.kova_hir_proof_index.{ModuleProofIndex, SummaryKind}
+import stage1.build_dag_json.{build_quote}
 import stage1.kova_syntax_arena.{SyntaxTokenStream}
 import stage1.storage.vec.{DomainVec}
 import stage1.verify.proof_api.{VerifiedFactTable, VerifiedFactV1}
@@ -12,7 +19,7 @@ import stage1.verify.proof_session.{ProofSession, FunctionProof, PROOF_ENCODING_
     verify_function, verify_vc, publish_facts}
 import stage1.verify.proof_encap
 import stage1.verify.proof_registry
-import stage1.verify.proof_store.{proof_object, put_object, publish_graph, cache_enabled}
+import stage1.verify.proof_store.{proof_object, put_object, publish_graph, lookup_graph, cache_enabled}
 import stage1.verify.semantic_hir.{ComponentPlan, component_plans}
 import stage1.verify.semantic_closure.{semantic_field}
 import std.crypto.{blake3_hex}
@@ -33,6 +40,7 @@ pub struct ProofBatch {
     pub required: i64,
     pub solved: i64,
     pub reused: i64,
+    pub shared: i64,
     pub partial: bool,
 }
 
@@ -40,6 +48,8 @@ struct Grounding {
     binding: CertificateBinding,
     proofs: DomainVec[FunctionProof],
     vcs: DomainVec[String],
+    descriptors: DomainVec[String],
+    object_id: String = "",
 }
 
 fn environment(session: ProofSession, request: ProofRequest, index: ModuleProofIndex) -> Result[ContextDigest, String] {
@@ -61,6 +71,7 @@ fn ground(hir: TypedHir, contracts: DomainVec[HirContract], index: ModuleProofIn
           ctx: ContextDigest, mut batch: ProofBatch) -> Result[Grounding, String] {
     let proofs = DomainVec[FunctionProof].new()
     let vcs = DomainVec[String].new()
+    let descriptors = DomainVec[String].new()
     let mut keys = Buf.new()
     defer keys.drop()
     let mut outcomes = Buf.new()
@@ -91,6 +102,7 @@ fn ground(hir: TypedHir, contracts: DomainVec[HirContract], index: ModuleProofIn
             let goal = bundle.goals.index_get(i)
             if goal.kind == "termination" { decreases = true }
             coverage.append(semantic_field(goal.kind))
+            descriptors.push(semantic_field(goal.kind) + semantic_field(goal.semantic_smt))
             let _ = verify_vc(session, key, mut proof, hir, f, "", false)
             batch.solved += 1
         }
@@ -102,59 +114,345 @@ fn ground(hir: TypedHir, contracts: DomainVec[HirContract], index: ModuleProofIn
         }
         proofs.push(proof)
     }
-    let function_key = blake3_hex(keys.finish())
-    let outcome_set = blake3_hex(outcomes.finish())
-    let covered = blake3_hex(coverage.finish())
-    let theorem = theorem_digest(function_key, plan.identity.contract_digest, plan.assumptions, outcome_set, covered)
-    let dep = plan.identity
-    let binding = CertificateBinding { concrete_fn_id: blake3_hex(dep.module_id), function_key: function_key,
-        theorem_digest: theorem, contract_digest: dep.contract_digest, implementation_digest: plan.implementation,
-        assumption_digest: plan.assumptions, outcome_set_digest: outcome_set, coverage_digest: covered,
-        context_digest: context_key(ctx), provider_key: dep.key() }
-    return Ok(Grounding { binding: binding, proofs: proofs, vcs: vcs })
+    return Ok(bind_grounding(plan, ctx, blake3_hex(keys.finish()), blake3_hex(outcomes.finish()),
+        blake3_hex(coverage.finish()), proofs, vcs, descriptors))
 }
 
-fn persist(root: String, proof: Grounding, client: ProofCertificate, provider: ProviderCertificate) -> bool {
+fn bind_grounding(plan: ComponentPlan, ctx: ContextDigest, function_key: String, outcome_set: String,
+        covered: String, proofs: DomainVec[FunctionProof], vcs: DomainVec[String],
+        descriptors: DomainVec[String]) -> Grounding {
+    let binding = certificate_binding(plan, ctx, function_key, outcome_set, covered)
+    return Grounding { binding: binding, proofs: proofs, vcs: vcs, descriptors: descriptors }
+}
+
+fn persist(root: String, plan: ComponentPlan, proof: Grounding, client: ProofCertificate,
+           provider: ProviderCertificate) -> Option[String] {
     let b = proof.binding
-    let head = proof_object("function-result", b.function_key, b.theorem_digest)
-    let coverage = put_object(root, proof_object("coverage", b.function_key, b.coverage_digest)) ?? { return false }
-    head.children.push(coverage)
-    for vc in proof.vcs {
-        let child = put_object(root, proof_object("vc-outcome", vc, "proved")) ?? { return false }
-        head.children.push(child)
+    let children = DomainVec[String].new()
+    let coverage = put_object(root, proof_object("coverage", b.function_key, b.coverage_digest)) ?? { return None }
+    children.push(coverage)
+    let mut descriptors = Buf.new()
+    let mut outcomes = Buf.new()
+    defer descriptors.drop()
+    defer outcomes.drop()
+    for i in 0..proof.vcs.len() {
+        let vc = proof.vcs.index_get(i)
+        let desc = put_object(root, proof_object("vc-descriptor", vc, proof.descriptors.index_get(i))) ?? { return None }
+        let outcome = proof_object("vc-outcome", vc, "proved")
+        outcome.children.push(desc)
+        let id = put_object(root, outcome) ?? { return None }
+        children.push(id)
+        if i > 0 { descriptors.append(","); outcomes.append(",") }
+        descriptors.append(build_quote(desc))
+        outcomes.append(build_quote(id))
     }
     let claim = proof_object("client-certificate", b.function_key, proof_cert_to_json(client))
-    let cert = put_object(root, claim) ?? { return false }
-    head.children.push(cert)
+    let cert = put_object(root, claim) ?? { return None }
+    children.push(cert)
     let refinement = proof_object("provider-certificate", blake3_hex(b.provider_key), provider_cert_to_json(provider))
-    let provider_id = put_object(root, refinement) ?? { return false }
-    head.children.push(provider_id)
-    let id = put_object(root, head) ?? { return false }
-    return publish_graph(root, id) && publish_graph(root, provider_id)
+    let provider_id = put_object(root, refinement) ?? { return None }
+    children.push(provider_id)
+    let mode = if let SummaryKind.RecursiveComponent = plan.kind { "inductive" } else { "exact" }
+    let data = "{\"assumption_digest\":" + build_quote(b.assumption_digest) +
+        ",\"body_digest\":" + build_quote(plan.body) + ",\"certificate_object\":" + build_quote(cert) +
+        ",\"complete\":true,\"concrete_fn_id\":" + build_quote(b.concrete_fn_id) +
+        ",\"context_digest\":" + build_quote(b.context_digest) + ",\"contract_digest\":" + build_quote(b.contract_digest) +
+        ",\"coverage_object\":" + build_quote(coverage) + ",\"dependency_digest\":" + build_quote(b.assumption_digest) +
+        ",\"descriptor_objects\":[" + descriptors.finish() + "],\"frame_digest\":" + build_quote(plan.frame) +
+        ",\"function_key\":" + build_quote(b.function_key) + ",\"implementation_digest\":" + build_quote(plan.implementation) +
+        ",\"measure_digest\":" + build_quote(plan.measure) + ",\"outcome_objects\":[" + outcomes.finish() +
+        "],\"premise_consistency\":\"sat\",\"proof_kind\":" + build_quote(mode) +
+        ",\"provider_objects\":[" + build_quote(provider_id) + "],\"schema\":\"kova.fv.function-result.v2\"" +
+        ",\"theorem_digest\":" + build_quote(b.theorem_digest) + ",\"trust_mode\":\"mode_a\"}"
+    let head = proof_object("function-result", b.function_key, data)
+    head.children.extend(children)
+    let id = put_object(root, head) ?? { return None }
+    if !publish_graph(root, id) || !publish_graph(root, provider_id) { return None }
+    return Some(id)
+}
+
+// A direct, total scalar call has no writable regions, cleanup or abort
+// successor. Evaluate actuals once in the caller environment. The immutable
+// argument vector is also the old-state snapshot. Unsupported expressions,
+// effects and frames must use the body-dependent verifier.
+struct CallObligation {
+    script: String,
+    premise: bool,
+}
+
+fn scalar_sort(tid: u32) -> String {
+    if tid == HIR_TID_BOOL { return "Bool" }
+    if tid == HIR_TID_I64 { return "(_ BitVec 64)" }
+    return ""
+}
+
+struct CallFrame {
+    script: SmtScript,
+    goals: DomainVec[CallObligation],
+}
+
+// Limit the summary language to total Boolean operations and checked i64
+// arithmetic. Emit well-definedness at the frozen prefix of each clause.
+fn scalar_term(hir: TypedHir, f: HirFunc, id: u32, args: DomainVec[String],
+             result_local: u32, frame: CallFrame, path: String, depth: i64) -> Option[String] {
+    if depth > 64 { return None }
+    let e = hir.exprs.get(hir_i64(id)) ?? { return None }
+    if scalar_sort(e.type_id) == "" { return None }
+    if e.kind == HIR_EXPR_INT { return smt_bv_from_lit(hir.pool.sym_text(e.data0), 64) }
+    if e.kind == HIR_EXPR_BOOL { return Some(if e.data0 == 0 { "false" } else { "true" }) }
+    if e.kind == HIR_EXPR_LOCAL {
+        if result_local != HIR_NONE && e.data0 == result_local { return Some("call_result") }
+        for i in 0..args.len() {
+            if hir.params.index_get(hir_i64(f.param_start) + i).local_id == e.data0 { return args.get(i) }
+        }
+        return None
+    }
+    if e.kind != HIR_EXPR_UNARY && e.kind != HIR_EXPR_BINARY { return None }
+    let a = scalar_term(hir, f, e.data1, args, result_local, frame, path, depth + 1) ?? { return None }
+    let op = hir_i64(e.data0)
+    if e.kind == HIR_EXPR_UNARY {
+        if op == TOK_BANG { return Some(smt_not(a)) }
+        return None
+    }
+    let right_path = if op == TOK_ANDAND { smt_and(path, a) }
+        else if op == TOK_OROR { smt_and(path, smt_not(a)) } else { path }
+    let b = scalar_term(hir, f, e.data2, args, result_local, frame, right_path, depth + 1) ?? { return None }
+    if op == TOK_PLUS || op == TOK_MINUS {
+        let safe = if op == TOK_PLUS { smt_no_overflow_add(a, b, 64, true) }
+            else { smt_no_overflow_sub(a, b, 64, true) }
+        let script = frame.script
+        frame.goals.push(CallObligation { script: script.render_base(smt_implies(path, safe)), premise: false })
+        let name = if op == TOK_PLUS { "bvadd" } else { "bvsub" }
+        return Some("(" + name + " " + a + " " + b + ")")
+    }
+    if op == TOK_LE { return Some("(bvsle " + a + " " + b + ")") }
+    if op == TOK_GE { return Some("(bvsge " + a + " " + b + ")") }
+    if op == 60 { return Some("(bvslt " + a + " " + b + ")") }
+    if op == 62 { return Some("(bvsgt " + a + " " + b + ")") }
+    if op == TOK_ANDAND { return Some(smt_and(a, b)) }
+    if op == TOK_OROR { return Some(smt_or(a, b)) }
+    if op == TOK_EQEQ { return Some("(= " + a + " " + b + ")") }
+    if op == TOK_NE { return Some("(distinct " + a + " " + b + ")") }
+    return None
+}
+
+fn pure_scalar(hir: TypedHir, f: HirFunc, index: ModuleProofIndex) -> bool {
+    let row = index.functions.index_get(hir_i64(f.def_id))
+    let effects = row.effects
+    if row.recursive || !row.complete || scalar_sort(f.ret_type) == "" || effects.may_suspend ||
+       effects.may_escape || effects.written_roots.len() > 0 || effects.invalidated_roots.len() > 0 ||
+       row.invariant_dependencies.len() > 0 { return false }
+    let body = hir.bodies.index_get(hir_i64(f.body_id))
+    if body.has_defer || body.has_errdefer || body.drop_len != 0 || body.may_suspend { return false }
+    for i in 0..hir_i64(f.param_len) {
+        let p = hir.params.index_get(hir_i64(f.param_start) + i)
+        if p.is_mut || p.is_move || p.is_callback || scalar_sort(p.type_id) == "" { return false }
+    }
+    return true
+}
+
+fn call_obligations(hir: TypedHir, index: ModuleProofIndex, plans: DomainVec[ComponentPlan],
+                    plan: ComponentPlan) -> Option[DomainVec[CallObligation]] {
+    if plan.members.len() != 1 || plan.dependencies.len() != 1 { return None }
+    let caller = hir.funcs.index_get(hir_i64(plan.members.index_get(0)))
+    if !pure_scalar(hir, caller, index) { return None }
+    let body = hir.bodies.index_get(hir_i64(caller.body_id))
+    let block = hir.blocks.index_get(hir_i64(body.root_block))
+    let mut tail = block.tail_expr
+    if block.stmt_len == 1 && tail == HIR_NONE {
+        let sid = hir.extra_u32.index_get(hir_i64(block.stmt_start))
+        let stmt = hir.stmts.index_get(hir_i64(sid))
+        if stmt.kind != HIR_STMT_RETURN { return None }
+        tail = stmt.data0
+    } else if block.stmt_len != 0 { return None }
+    let call = hir.exprs.get(hir_i64(tail)) ?? { return None }
+    if call.kind != HIR_EXPR_CALL || call.flags != 0 { return None }
+    let callee = hir.funcs.get(hir_i64(call.data0)) ?? { return None }
+    if !pure_scalar(hir, callee, index) || call.data2 != callee.param_len { return None }
+    let child = plans.index_get(hir_i64(index.functions.index_get(hir_i64(call.data0)).scc_id))
+    if !child.complete || !child.normal_return || child.identity.contract_digest != plan.dependencies.index_get(0).contract_digest { return None }
+    let script = SmtScript.new()
+    defer script.destroy()
+    let inputs = DomainVec[String].new()
+    for i in 0..hir_i64(caller.param_len) {
+        let name = "arg_" + fmt_i64(i)
+        let pm = hir.params.index_get(hir_i64(caller.param_start) + i)
+        script.add_decl(name, scalar_sort(pm.type_id))
+        inputs.push(name)
+    }
+    let goals = DomainVec[CallObligation].new()
+    let frame = CallFrame { goals: goals, script: script }
+    for c in plan.clauses {
+        if c.kind == HIR_CONTRACT_REQUIRES {
+            script.add_assert(scalar_term(hir, caller, c.expr_id, inputs, HIR_NONE, frame, "true", 0) ?? { return None })
+        } else if c.kind != HIR_CONTRACT_ENSURES { return None }
+    }
+    if script.asserts.len() > 0 {
+        goals.push(CallObligation { script: script.render_base("false"), premise: true })
+    }
+    let actuals = DomainVec[String].new()
+    for i in 0..hir_i64(call.data2) {
+        let id = hir.extra_u32.index_get(hir_i64(call.data1) + i)
+        actuals.push(scalar_term(hir, caller, id, inputs, HIR_NONE, frame, "true", 0) ?? { return None })
+    }
+    for c in child.clauses {
+        if c.kind == HIR_CONTRACT_REQUIRES {
+            let pre = scalar_term(hir, callee, c.expr_id, actuals, HIR_NONE, frame, "true", 0) ?? { return None }
+            goals.push(CallObligation { script: script.render_base(pre), premise: false })
+            script.add_assert(pre)
+        } else if c.kind != HIR_CONTRACT_ENSURES { return None }
+    }
+    script.add_decl("call_result", scalar_sort(callee.ret_type))
+    let mut post = false
+    for c in child.clauses {
+        if c.kind != HIR_CONTRACT_ENSURES { continue }
+        script.add_assert(scalar_term(hir, callee, c.expr_id, actuals, c.result_local, frame, "true", 0) ?? { return None })
+        post = true
+    }
+    if !post { return None }
+    for c in plan.clauses {
+        if c.kind != HIR_CONTRACT_ENSURES { continue }
+        let goal = scalar_term(hir, caller, c.expr_id, inputs, c.result_local, frame, "true", 0) ?? { return None }
+        goals.push(CallObligation { script: script.render_base(goal), premise: false })
+    }
+    if goals.len() == 0 { return None }
+    return Some(goals)
+}
+
+// Only receipts minted by this instance can skip a solve. No deserializer
+// constructs an entry in this table. In particular, a writable proof root
+// can cause a miss but cannot supply its own theorem or outcome set.
+pub struct ProofWorkspace {
+    receipts: DomainMap[String, Grounding],
+}
+
+impl ProofWorkspace {
+    pub fn new() -> ProofWorkspace {
+        return ProofWorkspace { receipts: DomainMap[String, Grounding].new() }
+    }
+}
+
+fn summary_proof(plan: ComponentPlan, goals: DomainVec[CallObligation], ctx: ContextDigest,
+                 session: ProofSession, discharged: DomainSet[String], mut batch: ProofBatch) -> Result[Grounding, String] {
+    let vcs = DomainVec[String].new()
+    let descriptors = DomainVec[String].new()
+    let mut outcomes = Buf.new()
+    defer outcomes.drop()
+    let mut coverage = Buf.new()
+    defer coverage.drop()
+    let dep = plan.identity
+    let key = proof_key(session, dep.package_id, plan.subject, dep.module_id, plan.implementation,
+        dep.contract_digest, plan.measure, blake3_hex(plan.assumptions + context_key(ctx)), plan.frame)
+    batch.required += goals.len()
+    for i in 0..goals.len() {
+        let goal = goals.index_get(i)
+        let mode = if goal.premise { "sat" } else { "unsat" }
+        let descriptor = semantic_field(mode) + semantic_field(goal.script)
+        descriptors.push(descriptor)
+        let logical = blake3_hex(descriptor)
+        // Equal formulas within one request share a solver run. The resulting
+        // site-specific VC and coverage identities are still distinct.
+        if !discharged.contains(logical) {
+            let result = z3_run_smt2(session.solver, goal.script, false, DomainVec[SmtParamInfo].new(), session.timeout_ms)
+            defer result.destroy()
+            batch.solved += 1
+            let expected = if goal.premise { VERIFY_STATUS_FAILED } else { VERIFY_STATUS_PROVED }
+            if result.status != expected || result.raw_verdict != mode || result.error_msg != "" {
+                return Err("call obligation not discharged")
+            }
+            let _ = discharged.insert(logical)
+        } else { batch.shared += 1 }
+        let vc = blake3_hex(key.format() + semantic_field(fmt_i64(i)) + logical)
+        vcs.push(vc)
+        coverage.append(semantic_field(mode) + semantic_field(vc))
+        outcomes.append(semantic_field(vc) + semantic_field("proved"))
+    }
+    return Ok(bind_grounding(plan, ctx, key.format(), blake3_hex(outcomes.finish()),
+        blake3_hex(coverage.finish()), DomainVec[FunctionProof].new(), vcs, descriptors))
+}
+
+fn resolved_proof(workspace: ProofWorkspace, hir: TypedHir, contracts: DomainVec[HirContract],
+        index: ModuleProofIndex, plans: DomainVec[ComponentPlan], plan: ComponentPlan,
+        streams: DomainVec[SyntaxTokenStream], live: ProofSession, ctx: ContextDigest,
+        request: ProofRequest, root: String, shared: DomainSet[String], mut batch: ProofBatch) -> Result[Grounding, String] {
+    let row = index.functions.index_get(hir_i64(plan.members.index_get(0)))
+    let component = index.components.index_get(hir_i64(row.scc_id))
+    let goals = call_obligations(hir, index, plans, plan)
+    let dependency = if goals.is_some() { plan.assumptions } else { component.component_key }
+    let lookup = blake3_hex(context_key(ctx) + plan.subject + plan.implementation + plan.identity.contract_digest +
+        plan.measure + plan.frame + dependency + semantic_field(root))
+    if let Some(saved) = workspace.receipts.get(lookup) {
+        let b = saved.binding
+        let mut valid = root == ""
+        if cache_enabled(root) {
+            if let Some(record) = lookup_graph(root, "function-result", b.function_key) {
+                valid = record.object_id == saved.object_id
+            }
+        }
+        if valid {
+            batch.reused += saved.vcs.len()
+            batch.required += saved.vcs.len()
+            return Ok(saved)
+        }
+    }
+    if !request.allow_solver { return Err("untrusted_cache") }
+    let proof = if let Some(items) = goals {
+        summary_proof(plan, items, ctx, live, shared, mut batch)?
+    } else {
+        ground(hir, contracts, index, streams, live, plan, ctx, mut batch)?
+    }
+    let bounds = VerificationBounds.unrestricted()
+    let mut object_id = ""
+    if cache_enabled(root) {
+        let client = issue_client_certificate(plan, proof.binding, ctx, bounds)?
+        let provider = issue_provider_certificate(plan, proof.binding, ctx, bounds)?
+        object_id = persist(root, plan, proof, client, provider) ?? { return Err("unpublished or revoked proof") }
+    }
+    // Cache only coordinate-free summaries. A body containing a PCO
+    // candidate needs its current HIR site reconstructed on every revision.
+    let mut reusable = true
+    for member in proof.proofs {
+        for goal in member.bundle.goals {
+            if goal.pco_fact_kind != "" { reusable = false }
+        }
+    }
+    if reusable {
+        let _ = workspace.receipts.insert(lookup, Grounding { binding: proof.binding, vcs: proof.vcs,
+            object_id: object_id, descriptors: DomainVec[String].new(), proofs: DomainVec[FunctionProof].new() })
+    }
+    return Ok(proof)
 }
 
 pub fn evaluate_proof_request(hir: TypedHir, contracts: DomainVec[HirContract], index: ModuleProofIndex,
         request: ProofRequest, streams: DomainVec[SyntaxTokenStream], session: ProofSession) -> Result[ProofBatch, String] {
+    return evaluate_incremental(ProofWorkspace.new(), hir, contracts, index, request, streams, session)
+}
+
+pub fn evaluate_incremental(workspace: ProofWorkspace, hir: TypedHir, contracts: DomainVec[HirContract],
+        index: ModuleProofIndex, request: ProofRequest, streams: DomainVec[SyntaxTokenStream],
+        session: ProofSession) -> Result[ProofBatch, String] {
     let ctx = environment(session, request, index)?
+    let shared = DomainSet[String].create()
     let plans = component_plans(hir, contracts, index)
     let bounds = VerificationBounds.unrestricted()
     let mut graph = ResolvedPackageGraph.new(ctx, bounds)
     resolve_components(mut graph, plans)?
     let mut batch = ProofBatch { evaluations: DomainVec[CertificateEvaluation].new(),
         admitted: DomainVec[VerifiedFactV1].new(), rejected: DomainVec[String].new(),
-        required: 0, solved: 0, reused: 0, partial: false }
+        required: 0, solved: 0, reused: 0, shared: 0, partial: false }
     let mut table = VerifiedFactTable.new()
     // Disk objects are untrusted. Only current-session discharges enter
     // the independent registry, never a serialized 'discharged' flag.
     let mut live = session
     live.root = ""
     for plan in plans {
-        if !plan.complete || !request.allow_solver {
+        if !plan.complete {
             batch.partial = true
-            batch.rejected.push(if !plan.complete { "summary_required" } else { "untrusted_cache" })
+            batch.rejected.push("summary_required")
             continue
         }
-        let proof = ground(hir, contracts, index, streams, live, plan, ctx, mut batch) catch err {
+        let proof = resolved_proof(workspace, hir, contracts, index, plans, plan, streams, live, ctx,
+            request, session.root, shared, mut batch) catch err {
             batch.partial = true
             batch.rejected.push(err)
             continue
@@ -162,11 +460,6 @@ pub fn evaluate_proof_request(hir: TypedHir, contracts: DomainVec[HirContract], 
         let b = proof.binding
         let client = issue_client_certificate(plan, b, ctx, bounds)?
         let provider = issue_provider_certificate(plan, b, ctx, bounds)?
-        if cache_enabled(session.root) && !persist(session.root, proof, client, provider) {
-            batch.partial = true
-            batch.rejected.push("unpublished or revoked proof")
-            continue
-        }
         graph.attest_client(client)?
         graph.attest_provider(provider)?
         graph.insert_provider(move provider)?
@@ -178,7 +471,7 @@ pub fn evaluate_proof_request(hir: TypedHir, contracts: DomainVec[HirContract], 
             continue
         }
         if !request.include_candidates { continue }
-        for j in 0..plan.members.len() {
+        for j in 0..proof.proofs.len() {
             let f = hir.funcs.index_get(hir_i64(plan.members.index_get(j)))
             let member = proof.proofs.index_get(j)
             for i in 0..member.bundle.goals.len() {

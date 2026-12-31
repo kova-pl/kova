@@ -5,12 +5,10 @@ package stage1.verify.proof_registry
 import stage1.verify.proof_encap
 import stage1.verify.proof_store.{valid_digest}
 import stage1.verify.semantic_closure.{semantic_field}
-import stage1.verify.semantic_hir.{ComponentPlan}
+import stage1.verify.semantic_hir.{ComponentPlan, assumption_digest}
 import stage1.storage.vec.{DomainVec}
-import stage1.build_dag_json.{build_less}
 import std.collections.{Vec}
 import std.crypto.{blake3_hex}
-import std.fmt.{Buf}
 
 pub enum CertificateUse { ReportOnly, SolveReuse, Optimization }
 
@@ -40,30 +38,39 @@ pub fn context_key(ctx: ContextDigest) -> String {
         semantic_field(ctx.target_triple) + semantic_field(ctx.semantics_version) + semantic_field(ctx.solver_id))
 }
 
-pub fn theorem_digest(key: String, contract: String, assumptions: String, outcomes: String, coverage: String) -> String {
-    return blake3_hex(semantic_field("kova.fv053.theorem.v1") + semantic_field(key) +
-        semantic_field(contract) + semantic_field(assumptions) + semantic_field(outcomes) + semantic_field(coverage))
+// Acceptance has the certificate and resolver graph, but no component plan.
+// Bind the identity used for authority as well as the solved obligations.
+pub fn theorem_digest(b: CertificateBinding) -> String {
+    return blake3_hex(semantic_field("kova.fv053.theorem.v2") + semantic_field(b.concrete_fn_id) +
+        semantic_field(b.provider_key) + semantic_field(b.implementation_digest) + semantic_field(b.function_key) +
+        semantic_field(b.contract_digest) + semantic_field(b.assumption_digest) + semantic_field(b.outcome_set_digest) +
+        semantic_field(b.coverage_digest) + semantic_field(b.context_digest))
+}
+
+pub fn certificate_binding(plan: ComponentPlan, ctx: ContextDigest, key: String,
+                           outcomes: String, coverage: String) -> CertificateBinding {
+    let mut b = CertificateBinding { concrete_fn_id: plan.subject, function_key: key, theorem_digest: "",
+        contract_digest: plan.identity.contract_digest, implementation_digest: plan.implementation,
+        assumption_digest: plan.assumptions, outcome_set_digest: outcomes, coverage_digest: coverage,
+        context_digest: context_key(ctx), provider_key: plan.identity.key() }
+    b.theorem_digest = theorem_digest(b)
+    return b
 }
 
 fn dependency_digest(deps: Vec[LogicalDependency]) -> String {
-    let entries = DomainVec[String].new()
-    for dep in deps.as_slice() {
+    let items = deps.as_slice()
+    for i in 0..items.len() {
+        let dep = items[i]
         if !valid_digest(dep.contract_digest) || dep.package_id == "" || dep.module_id == "" { return "" }
-        entries.push(dep.digest())
     }
-    entries.sort_by(build_less)
-    let mut out = Buf.new()
-    defer out.drop()
-    for item in entries { out.append(semantic_field(item)) }
-    return blake3_hex(out.finish())
+    return assumption_digest(items)
 }
 
 fn valid_binding(b: CertificateBinding) -> bool {
     return valid_digest(b.function_key) && valid_digest(b.contract_digest) && valid_digest(b.implementation_digest) &&
         valid_digest(b.assumption_digest) && valid_digest(b.coverage_digest) && valid_digest(b.outcome_set_digest) &&
         valid_digest(b.concrete_fn_id) && b.provider_key != "" &&
-        b.theorem_digest == theorem_digest(b.function_key, b.contract_digest, b.assumption_digest,
-            b.outcome_set_digest, b.coverage_digest)
+        b.theorem_digest == theorem_digest(b)
 }
 
 pub fn evaluate_certificate(cert: ProofCertificate, binding: CertificateBinding,
@@ -107,7 +114,7 @@ fn dependencies(plan: ComponentPlan) -> Vec[LogicalDependency] {
 fn matches_plan(plan: ComponentPlan, binding: CertificateBinding, environment: ContextDigest) -> bool {
     let ctx = context_key(environment)
     let name = provider_key(plan.identity.package_id, plan.identity.module_id)
-    if !valid_binding(binding) { return false }
+    if !valid_binding(binding) || binding.concrete_fn_id != plan.subject { return false }
     if environment.solver_id == "" || ctx != binding.context_digest { return false }
     if name != binding.provider_key || binding.contract_digest != plan.identity.contract_digest { return false }
     return plan.complete && binding.assumption_digest == plan.assumptions &&

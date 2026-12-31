@@ -17,7 +17,7 @@ import stage1.storage.map.{DomainMap, DomainSet}
 import stage1.storage.vec.{DomainVec}
 import std.text.{contains}
 import stage1.kova_hir_proof_index.{ModuleProofIndex, ProofTarget, SccSummary, SummaryKind}
-import stage1.kova_hir_region_effect.{HirVisit, WriteSetSummary, RegionRootKind, effect_walk, empty_write_set, walk_hir_effects, encode_hir_trace, finalize_effect_digest}
+import stage1.kova_hir_region_effect.{HirVisit, WriteSetSummary, RegionRootKind, RegionAccess, effect_walk, empty_write_set, walk_hir_effects, encode_hir_trace, finalize_effect_digest}
 import stage1.kova_hir_model.{HIR_CONTRACT_REQUIRES, HIR_CONTRACT_ENSURES}
 import stage1.verify.termination.{HIR_CONTRACT_DECREASES}
 import stage1.verify.proof_encap.{AbstractContractDescriptor, AbstractTypeIdentity, GhostDefinition, LogicalDependency, VerificationBounds, compute_contract_digest}
@@ -375,14 +375,18 @@ pub fn theory_diagnostic(hir: TypedHir, f: HirFunc, streams: DomainVec[SyntaxTok
 // calls do not become logical dependencies of their own induction hypothesis.
 pub struct ComponentPlan {
     pub identity: LogicalDependency,
+    pub subject: String,
+    pub clauses: DomainVec[HirContract],
     pub kind: SummaryKind,
     pub members: DomainVec[u32],
     pub dependencies: DomainVec[LogicalDependency],
     pub implementation: String,
+    pub body: String,
     pub frame: String,
     pub measure: String,
     pub assumptions: String,
     pub inline_cost: i64,
+    pub normal_return: bool,
     pub complete: bool,
 }
 
@@ -418,6 +422,9 @@ fn predicate_digest(hir: TypedHir, index: ModuleProofIndex, c: HirContract,
     if !effects.complete || !encode_hir_trace(hir, walk, hir_i64(body.local_start), mut encoded) {
         return Err("incomplete typed predicate")
     }
+    if c.result_local != HIR_NONE {
+        encoded.append("result/" + fmt_i64(hir_i64(c.result_local) - hir_i64(body.local_start)))
+    }
     for id in walk.callees {
         let dep = index.functions.get(hir_i64(id)) ?? { return Err("unresolved contract dependency") }
         let component = index.components.index_get(hir_i64(dep.scc_id))
@@ -426,6 +433,18 @@ fn predicate_digest(hir: TypedHir, index: ModuleProofIndex, c: HirContract,
             signature: dep.instance.signature_digest, is_transparent: true, body: component.component_key })
     }
     return Ok(blake3_hex(encoded.finish()))
+}
+
+// Planning and certificate verification must commit to the same unordered
+// multiset of RFC-0064 dependencies, including each dependency's bounds.
+pub fn assumption_digest(deps: []LogicalDependency) -> String {
+    let digests = DomainVec[String].with_capacity(deps.len())
+    for i in 0..deps.len() { digests.push(deps[i].digest()) }
+    digests.sort_by(build_less)
+    let mut inputs = Buf.new()
+    defer inputs.drop()
+    for digest in digests { inputs.append(semantic_field(digest)) }
+    return blake3_hex(inputs.finish())
 }
 
 fn plan_component(hir: TypedHir, index: ModuleProofIndex, scc: SccSummary,
@@ -444,6 +463,8 @@ fn plan_component(hir: TypedHir, index: ModuleProofIndex, scc: SccSummary,
     let mut measures = Buf.new()
     defer measures.drop()
     let mut complete = scc.complete
+    let clauses = DomainVec[HirContract].new()
+    let mut normal = true
     let mut opaque = true
     let mut cost: i64 = 0
     for id in scc.members {
@@ -451,6 +472,16 @@ fn plan_component(hir: TypedHir, index: ModuleProofIndex, scc: SccSummary,
         let key = row.instance.concrete_fn_id
         let f = hir.funcs.index_get(hir_i64(id))
         cost += row.expressions.len()
+        // S1 conservatively marks every checked arithmetic expression as
+        // potentially aborting. Its safety VCs are required for discharge.
+        // Never consume an explicit abort, indexing or opaque builtin as
+        // evidence that a normal successor exists.
+        if row.effects.may_abort {
+            for eid in row.expressions {
+                let e = hir.exprs.index_get(hir_i64(eid))
+                if e.kind == HIR_EXPR_INDEX || (e.flags & HIR_EFLAG_BUILTIN) != 0 { normal = false }
+            }
+        }
         complete = complete && row.complete && row.instance.complete && row.effects.complete &&
             row.instance.package_id == first.package_id && row.instance.module_id == first.module_id
         bodies.append(key + semantic_field(row.body_digest))
@@ -462,6 +493,7 @@ fn plan_component(hir: TypedHir, index: ModuleProofIndex, scc: SccSummary,
         public_effects.effects = empty_write_set().effects
         for effect in row.effects.effects {
             if let RegionRootKind.Local = effect.root_kind { continue }
+            if let RegionAccess.Read = effect.access { continue }
             public_effects.effects.push(effect)
         }
         finalize_effect_digest(hir, id, mut public_effects)
@@ -473,6 +505,7 @@ fn plan_component(hir: TypedHir, index: ModuleProofIndex, scc: SccSummary,
         if let Some(items) = annotations.get(hir_i64(id)) {
             for i in 0..items.len() {
                 let c = items.index_get(i)
+                clauses.push(c)
                 let predicate = predicate_digest(hir, index, c, mut desc) catch { complete = false; continue }
                 let ordered = key + semantic_field(fmt_i64(i)) + predicate
                 if c.kind == HIR_CONTRACT_REQUIRES { desc.preconditions.push(ordered) }
@@ -489,26 +522,22 @@ fn plan_component(hir: TypedHir, index: ModuleProofIndex, scc: SccSummary,
     }
     let own_cost = cost
     let deps = DomainVec[LogicalDependency].new()
-    let digests = DomainVec[String].new()
     for other in scc.outgoing {
         let child = plans.index_get(hir_i64(other))
         complete = complete && child.complete
+        normal = normal && child.normal_return
         let dep = child.identity
         deps.push(dep)
         desc.imported_dependencies.push(dep)
-        digests.push(dep.digest())
         if let SummaryKind.ExactBody = child.kind {
             cost += child.inline_cost
             if child.inline_cost > 256 || cost - own_cost > 2048 { complete = false }
         }
     }
-    digests.sort_by(build_less)
-    let mut inputs = Buf.new()
-    defer inputs.drop()
-    for digest in digests { inputs.append(semantic_field(digest)) }
-    let assumptions = blake3_hex(inputs.finish())
+    let assumptions = assumption_digest(desc.imported_dependencies.as_slice())
     let frame = blake3_hex(frames.finish())
-    let implementation = implementation_digest(subject, blake3_hex(bodies.finish()), assumptions,
+    let body = blake3_hex(bodies.finish())
+    let implementation = implementation_digest(subject, body, assumptions,
         index.target.data_layout_digest, frame)
     // Exact summaries expose their bodies. Never treat an inlined dependency
     // as opaque just because a provider certificate happens to be present.
@@ -518,11 +547,11 @@ fn plan_component(hir: TypedHir, index: ModuleProofIndex, scc: SccSummary,
     }
     let identity = LogicalDependency { package_id: first.package_id, module_id: module_id,
         contract_digest: compute_contract_digest(desc), required_bounds: VerificationBounds.unrestricted() }
-    return ComponentPlan { identity: identity, members: scc.members, dependencies: deps,
+    return ComponentPlan { identity: identity, subject: subject, clauses: clauses, members: scc.members, dependencies: deps,
         kind: if !complete { SummaryKind.Unsupported } else if scc.recursive { SummaryKind.RecursiveComponent }
               else if opaque { SummaryKind.AbstractContract } else { SummaryKind.ExactBody },
-        implementation: implementation, frame: frame, measure: blake3_hex(measures.finish()),
-        assumptions: assumptions, inline_cost: cost, complete: complete }
+        implementation: implementation, body: body, frame: frame, measure: blake3_hex(measures.finish()),
+        assumptions: assumptions, inline_cost: cost, normal_return: normal, complete: complete }
 }
 
 pub fn component_plans(hir: TypedHir, contracts: DomainVec[HirContract],
