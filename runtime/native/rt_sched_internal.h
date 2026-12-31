@@ -347,6 +347,7 @@ typedef struct ws_worker {
     uint8_t injection_age;
     uint8_t stealable_mail_age;
     uint8_t pinned_mail_age;
+    bool deque_due;
     uint64_t last_ingress_service_ns;
     kova_completion_inbox_t completion_inbox;
     kova_precise_queue_t precise;

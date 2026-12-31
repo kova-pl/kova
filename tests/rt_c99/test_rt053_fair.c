@@ -545,6 +545,8 @@ typedef struct {
     sleeper_t peer;
     unsigned turns;
     bool precise, due;
+    atomic_bool prepared, injected;
+    atomic_uint ran;
 } backlog_t;
 
 static void unbound_timer(void* arg) {
@@ -560,6 +562,8 @@ static void unbound_timer(void* arg) {
 
 static void peer_first_poll(void* arg) {
     sleeper_t* peer = arg;
+    ws_worker_t* w = kova_sched_active_worker();
+    CHECK(w->pops == 17 && atomic_load(&w->sched->injection.has_tasks));
     ++peer->polls;
     peer->resume = NULL;
 }
@@ -574,6 +578,14 @@ static int32_t poll_backlog(keel_coro_frame_hdr_t* frame, keel_task_ctx_t* ctx) 
             .cpu_rate_ns = UINT64_MAX, .deadline_rate_ns = UINT64_MAX};
         CHECK(!kova_rg_create((void*)task->sched, 0, 0, &cfg, &b->group));
         CHECK(kova_rg_bind_current(b->group.id, b->group.generation));
+        if (!b->precise) {
+            ws_worker_t* w = kova_sched_active_worker();
+            atomic_store(&b->prepared, true);
+            while (!atomic_load(&b->injected)) keel_wait_spin_yield();
+            w->pops = 15;
+            w->deque_due = false;
+            w->injection_age = 7;
+        }
     }
     if (!b->peer.resume) return KEEL_POLL_READY;
     if (b->precise && b->peer.polls && !b->due) {
@@ -594,12 +606,28 @@ static keel_coro_frame_hdr_t* init_backlog(keel_task_ctx_t* ctx, void* arg, void
     return &b->frame;
 }
 
+static void injected_turn(void* arg) {
+    backlog_t* b = arg;
+    atomic_fetch_add(&b->ran, 1);
+}
+
 static void first_poll_under_backlog(bool precise) {
-    backlog_t b = {.precise = precise, .sched = keel_sl_sched_create(1, 8),
+    keel_ws_sched_t* pool = keel_ws_sched_create(1, 128);
+    CHECK(pool);
+    backlog_t b = {.precise = precise, .sched = kova_sl_attach(pool, 8),
                    .peer = {.resume = precise ? unbound_timer : peer_first_poll, .destroy = sleeper_destroy}};
     CHECK(b.sched && !keel_sl_sched_spawn_frame(b.sched, init_backlog, &b, NULL));
+    if (!precise) {
+        while (!atomic_load(&b.prepared)) keel_wait_spin_yield();
+        for (unsigned i = 0; i < 128; ++i)
+            CHECK(!keel_ws_sched_spawn(pool, injected_turn, &b));
+        atomic_store(&b.injected, true);
+    }
     CHECK(keel_sl_sched_wait_idle(b.sched, keel_monotonic_now_ns() + 5000000000ULL));
     keel_sl_sched_destroy(b.sched);
+    CHECK(keel_ws_sched_wait_idle(pool, keel_monotonic_now_ns() + 5000000000ULL));
+    CHECK(b.ran == (precise ? 0 : 128));
+    keel_ws_sched_destroy(pool);
     CHECK(b.peer.polls == (precise ? 2 : 1));
     CHECK(!kova_rg_close(b.group.id, b.group.generation));
     kova_rg_release(b.group.id, b.group.generation);

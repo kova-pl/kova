@@ -1114,19 +1114,23 @@ static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen, bool native,
             return direct;
         }
     }
-    ready_task_t* ingress = poll_ingress(worker, native, true, global_due || (worker->pops & 15) == 8);
-    if (ingress) return ingress;
-    ready_task_t* cleanup = native ? kova_sched_ready_pop(&sched->cleanup, true) : NULL;
-    if (cleanup) return cleanup;
     /* Mail and injection batches leave unbound tasks on the deque. They
      * need a first poll to join a group even when managed work never drains. */
-    if ((worker->pops & 15) == 0) {
+    if (worker->deque_due && kova_sched_deque_depth((uintptr_t)&worker->deque)) {
         ready_task_t* oldest = take_deque(worker, true, native);
         if (oldest) {
+            worker->deque_due = false;
             worker->run_next_streak = 0;
             return oldest;
         }
     }
+    /* Ingress may take this turn. Keep the debt through empty probes
+     * and lost steals, and pay it before ingress on the next take. */
+    if (!(worker->pops & 15)) worker->deque_due = true;
+    ready_task_t* ingress = poll_ingress(worker, native, true, global_due || (worker->pops & 15) == 8);
+    if (ingress) return ingress;
+    ready_task_t* cleanup = native ? kova_sched_ready_pop(&sched->cleanup, true) : NULL;
+    if (cleanup) return cleanup;
     if (native) {
         ready_task_t* managed = kova_fair_pick(worker, keel_monotonic_now_ns(), stolen);
         if (managed) return managed;
