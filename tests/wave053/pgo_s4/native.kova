@@ -12,7 +12,7 @@ import stage1.pgo.kpgo_match.{kpgo_match}
 import stage1.pir.cbpir_pgo_hash.{Frame}
 import stage1.pir.cbpir_format.{
     CBPIR_NONE, CBPIR_CONST_INT, CBPIR_OP_CONST, CBPIR_OP_VAR, CBPIR_OP_ADD, CBPIR_OP_IF_EXPR,
-    CBPIR_OP_PARAM, CBPIR_OP_BRANCH, CBPIR_OP_UNREACHABLE, CBPIR_OP_JUMP,
+    CBPIR_OP_PARAM, CBPIR_OP_BRANCH, CBPIR_OP_CALL_RESOLVED, CBPIR_FN_EXTERN, CBPIR_OP_UNREACHABLE, CBPIR_OP_JUMP,
     CBPIR_OP_RETURN, CBPIR_TY_I64, CBPIR_TY_VOID,
     CbpirBlock, CbpirField, CbpirFuncDecl, CbpirInst, CbpirInternPool, CbpirPod, CbpirType,
 }
@@ -84,10 +84,12 @@ fn check_multi_source(cat: PgoCatalog, t: Target) -> Result[void, String] {
 const CHOOSE: u8 = 0
 const TRAP: u8 = 1
 const IMPLICIT_VOID: u8 = 2
+const CROSS_BLOCK: u8 = 3
 
 // choose(flag, left, right) = (if flag { left + left + 111 } else { right + right + 222 }) + 333
 fn exercise(target: DirectTarget, triple: String, arm: bool, hot: bool, fixture: u8) -> Result[void, String] {
-    let raw = fixture == TRAP
+    let cross = fixture == CROSS_BLOCK
+    let raw = fixture == TRAP || cross
     let implicit = fixture == IMPLICIT_VOID
     let p = CbpirInternPool.create()?
     defer p.destroy()
@@ -102,7 +104,23 @@ fn exercise(target: DirectTarget, triple: String, arm: bool, hot: bool, fixture:
         let sym = if i == 0 { flag } else if i == 1 { left } else { right }
         p.fields.push(CbpirField { name_sym: sym, type_id: 1, align: 0, flags: 0 })
     }
-    if raw {
+    if cross {
+        // Block 1 is cold. Its unmeasured successor 3 must consume the original
+        // call result even though block 3 sorts before block 1 by temperature.
+        p.insts.push(ins(CBPIR_OP_PARAM, 0, 0, 0, 0))
+        p.insts.push(ins(CBPIR_OP_BRANCH, CBPIR_NONE, 0, 1, 2))
+        p.insts.push(ins(CBPIR_OP_CALL_RESOLVED, 2, 0, 0, 1))
+        p.insts.push(ins(CBPIR_OP_JUMP, CBPIR_NONE, 3, 0, 0))
+        p.insts.push(ins(CBPIR_OP_CONST, 4, p.intern_const_scalar(222, CBPIR_CONST_INT, 1)?, 0, 0))
+        p.insts.push(ins(CBPIR_OP_RETURN, CBPIR_NONE, 4, 0, 0))
+        p.insts.push(ins(CBPIR_OP_RETURN, CBPIR_NONE, 2, 0, 0))
+        for j in 0..7 { let _ = p.push_extra(builtin.lossy_to[u32](j))? }
+        for j in 0..4 {
+            p.blocks.push(CbpirBlock { insts_start: builtin.lossy_to[u32](2 * j),
+                insts_len: if j == 3 { 1 } else { 2 }, tail_inst: CBPIR_NONE,
+                flags: if j == 0 { 1 } else { 0 }, cleanups_start: 0, cleanups_len: 0 })
+        }
+    } else if raw {
         // Entry -> trap or hot -> exit. Source order deliberately puts trap first.
         p.insts.push(ins(CBPIR_OP_PARAM, 0, 0, 0, 0))
         p.insts.push(ins(CBPIR_OP_BRANCH, CBPIR_NONE, 0, 1, 2))
@@ -143,6 +161,12 @@ fn exercise(target: DirectTarget, triple: String, arm: bool, hot: bool, fixture:
     p.funcs.push(CbpirFuncDecl { name_sym: name, link_sym: name, export_sym: name, ret_type: if implicit { 0 } else { 1 },
         params_start: 0, params_len: 3, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
         flags: 0, pod_index: 0, effect_mask: 0 })
+    if cross {
+        let tick = p.intern_sym("tick")?
+        p.funcs.push(CbpirFuncDecl { name_sym: tick, link_sym: tick, export_sym: CBPIR_NONE, ret_type: 1,
+            params_start: 0, params_len: 0, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+            flags: CBPIR_FN_EXTERN, pod_index: CBPIR_NONE, effect_mask: 0 })
+    }
     p.pods.push(CbpirPod { fn_id: 0, blocks_start: 0, blocks_len: if raw { 4 } else { 3 }, insts_start: 0, insts_len: builtin.lossy_to[u32](p.insts.len()),
         spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0 })
     let blob = p.serialize(0, pkg, CBPIR_NONE, false)?
@@ -227,6 +251,9 @@ fn verify() -> Result[void, String] {
     exercise(DirectTarget.LinuxAarch64, "aarch64-unknown-linux-gnu", true, false, TRAP)?
     exercise(DirectTarget.LinuxX86_64, "x86_64-unknown-linux-gnu", false, false, TRAP)?
     exercise(DirectTarget.WindowsX86_64, "x86_64-pc-windows-msvc", false, true, IMPLICIT_VOID)?
+    exercise(DirectTarget.LinuxAarch64, "aarch64-unknown-linux-gnu", true, false, CROSS_BLOCK)?
+    exercise(DirectTarget.LinuxX86_64, "x86_64-unknown-linux-gnu", false, false, CROSS_BLOCK)?
+    exercise(DirectTarget.MacOsArm64, "aarch64-apple-darwin", true, false, CROSS_BLOCK)?
     return Ok(void)
 }
 

@@ -56,6 +56,12 @@ struct TraceSeed {
     tier: i64,
 }
 
+struct TraceEdges {
+    first: i64,
+    second: i64,
+    preferred: i64,
+}
+
 fn earlier(a: TraceSeed, b: TraceSeed) -> bool {
     if a.tier != b.tier { return a.tier < b.tier }
     if a.hits != b.hits { return a.hits > b.hits }
@@ -84,12 +90,13 @@ pub fn trace_order(cur: CbpirCursor, pod: CbpirPod, view: Option[NativePlan],
     let entry = u32_to_i64(pod.entry_block)
     if entry >= n || !(movable(cur, pod)?) { return Ok(void) }
     let hits = DomainVec[Option[u64]].new(); defer hits.drop()
-    let preferred = DomainVec[i64].new(); defer preferred.drop()
+    let edges = DomainVec[TraceEdges].new(); defer edges.drop()
+    let reachable = DomainVec[bool].new(); defer reachable.drop()
     let traps = DomainVec[bool].new(); defer traps.drop()
     let placed = DomainVec[bool].new(); defer placed.drop()
     let seeds = DomainVec[TraceSeed].new(); defer seeds.drop()
     let tiers = DomainVec[i64].new(); defer tiers.drop()
-    for _ in 0..n { hits.push(None); placed.push(false) }
+    for i in 0..n { hits.push(None); placed.push(false); reachable.push(i == entry) }
     let mut guided = false
     for i in 0..n {
         let b = cur.block_row(u32_to_i64(pod.blocks_start) + i)?
@@ -97,7 +104,7 @@ pub fn trace_order(cur: CbpirCursor, pod: CbpirPod, view: Option[NativePlan],
         let il = cur.extra_at(u32_to_i64(b.insts_start) + u32_to_i64(b.insts_len) - 1)?
         let ins = cur.inst_row(u32_to_i64(pod.insts_start) + u32_to_i64(il))?
         traps.push(ins.opcode == CBPIR_OP_UNREACHABLE)
-        let mut next: i64 = -1
+        let mut links = TraceEdges { first: -1, second: -1, preferred: -1 }
         if ins.opcode == CBPIR_OP_BRANCH {
             let t = p.count(pod.fn_id, il, 0) ?? { return Ok(void) }
             let f = p.count(pod.fn_id, il, 1) ?? { return Ok(void) }
@@ -111,15 +118,19 @@ pub fn trace_order(cur: CbpirCursor, pod: CbpirPod, view: Option[NativePlan],
                 let max: u64 = 18446744073709551615
                 let _ = hits.set(dest, Some(if count > max - old { max } else { old + count }))
             }
-            if decisive(t, f) { next = yes }
-            if decisive(f, t) { next = no }
-            if next >= 0 { guided = true }
+            links.first = yes
+            links.second = no
+            if decisive(t, f) { links.preferred = yes }
+            if decisive(f, t) { links.preferred = no }
+            if links.preferred >= 0 { guided = true }
         } else if ins.opcode == CBPIR_OP_JUMP {
-            next = u32_to_i64(ins.op0)
+            links.first = u32_to_i64(ins.op0)
+            if links.first >= n { return Ok(void) }
+            links.preferred = links.first
         } else if ins.opcode != CBPIR_OP_RETURN && ins.opcode != CBPIR_OP_UNREACHABLE {
             return Ok(void)
         }
-        preferred.push(next)
+        edges.push(links)
     }
     if !guided { return Ok(void) }
     let calls = p.count(pod.fn_id, CBPIR_NONE, 0) ?? { 0 }
@@ -134,13 +145,22 @@ pub fn trace_order(cur: CbpirCursor, pod: CbpirPod, view: Option[NativePlan],
     for i in 0..n {
         let seed = seeds.index_get(i)
         let mut j = seed.block
-        while j >= 0 && j < n && !placed.index_get(j) {
+        // Every emitted block must have a path from entry through the emitted
+        // prefix. Thus all strict dominators (including non-PHI SSA definitions)
+        // precede their uses, even when an unmeasured successor outranks its def.
+        while j >= 0 && reachable.index_get(j) && !placed.index_get(j) {
             if tiers.index_get(j) > 0 && tiers.index_get(j) > seed.tier { break }
             order.push(j)
             let _ = placed.set(j, true)
-            j = preferred.index_get(j)
+            let links = edges.index_get(j)
+            if links.first >= 0 { let _ = reachable.set(links.first, true) }
+            if links.second >= 0 { let _ = reachable.set(links.second, true) }
+            j = links.preferred
         }
     }
+    // A skipped seed may never be reached by a preferred trace. Neither
+    // lowering pass may mix a partial permutation with source-order indices.
+    if order.len() != n { order.clear() }
     return Ok(void)
 }
 

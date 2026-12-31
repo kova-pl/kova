@@ -1,5 +1,6 @@
 """Use the real v2 matcher and native object writers. Inspect final instruction PCs."""
 import hashlib
+import importlib.util
 import os
 from pathlib import Path
 import platform
@@ -25,6 +26,18 @@ BASE = (
 )
 
 
+CROSS_CALLER = """
+extern long choose(long, long, long);
+static volatile long calls;
+long tick(void) { return 0x1234567800000000L + ++calls; }
+int main(void) {
+    if (choose(0, 0, 0) != 222 || calls != 0) return 1;
+    if (choose(1, 0, 0) != 0x1234567800000001L || calls != 1) return 2;
+    return 0;
+}
+"""
+
+
 class Native(unittest.TestCase):
     @classmethod
     def invoke(cls, *cmd, legacy=False):
@@ -46,12 +59,13 @@ class Native(unittest.TestCase):
         cls.objects = {}
         for legacy in (False, True):
             lines = cls.invoke(exe, legacy=legacy).splitlines()
-            if len(lines) != 22:
+            extras = ("void", "aarch64", "x86_64", "darwin")
+            if len(lines) != 20 + 2 * len(extras):
                 raise AssertionError("missing native objects")
             for i, line in enumerate(lines):
                 obj = cls.work / f"{int(legacy)}-{i}.o"
                 obj.write_bytes(bytes.fromhex(line))
-                key = i + 20 * legacy if i < 20 else ("void", legacy, i % 2)
+                key = i + 20 * legacy if i < 20 else (extras[(i-20)//2], legacy, i % 2)
                 cls.objects[key] = obj
 
     def inspect_obj(self, tool, index, *args):
@@ -100,6 +114,58 @@ class Native(unittest.TestCase):
             self.assertNotRegex(asm[asm.index(jump):asm.index("0xde")], r"\b(?:b|jmp)\s+0x")
             self.assertLess(asm.index("0xde"), asm.index(trap))
             self.assertLess(self.code(i-1).index(trap), self.code(i-1).index("0xde"))
+
+    def test_cross_block_call(self):
+        for arch in ("aarch64", "x86_64", "darwin"):
+            for guided in (0, 1):
+                key = (arch, False, guided)
+                relocs = self.inspect_obj("readobj", key, "--relocations")
+                self.assertEqual(relocs.count("tick"), 1, relocs)
+                host = {("Darwin", "arm64"): "darwin", ("Linux", "aarch64"): "aarch64",
+                        ("Linux", "x86_64"): "x86_64"}.get((platform.system(), platform.machine()))
+                if arch == host:
+                    src = self.work / "cross.c"
+                    src.write_text(CROSS_CALLER)
+                    exe = self.work / "cross"
+                    self.invoke("cc", src, self.objects[key], "-o", exe)
+                    self.invoke(exe)
+
+    @unittest.skipUnless(importlib.util.find_spec("unicorn") and shutil.which("ld.lld", path=TOOLS),
+                         "cross execution requires Python unicorn and ld.lld")
+    def test_cross_block_both_isas(self):
+        import unicorn as uc
+        from unicorn.arm64_const import UC_ARM64_REG_SP, UC_ARM64_REG_LR, UC_ARM64_REG_X0, UC_ARM64_REG_PC
+        from unicorn.x86_const import UC_X86_REG_RSP, UC_X86_REG_RAX, UC_X86_REG_RIP
+
+        src = self.work / "emulated.c"
+        src.write_text(CROSS_CALLER)
+        script = self.work / "flat.ld"
+        script.write_text("SECTIONS { . = 0x100000; .text : { *(.text.main) *(.text*) }"
+                          " .bss : { *(.bss*) } /DISCARD/ : { *(.eh_frame*) } }")
+        for arch in ("aarch64", "x86_64"):
+            with self.subTest(arch=arch):
+                caller = self.work / "caller.o"
+                binary = self.work / "check.bin"
+                self.invoke(shutil.which("clang", path=TOOLS), "-target", arch + "-linux-gnu",
+                            "-ffreestanding", "-fno-stack-protector", "-ffunction-sections",
+                            "-O1", "-c", src, "-o", caller)
+                self.invoke(shutil.which("ld.lld", path=TOOLS), "-T", script, "--oformat=binary",
+                            caller, self.objects[arch, False, 1], "-o", binary)
+                # Enter main directly and stop at its synthetic return address.
+                base, end, stack = 0x100000, 0x110000, 0x120000
+                arm = arch == "aarch64"
+                vm = uc.Uc(uc.UC_ARCH_ARM64, uc.UC_MODE_ARM) if arm else uc.Uc(uc.UC_ARCH_X86, uc.UC_MODE_64)
+                vm.mem_map(base, stack - base)
+                vm.mem_write(base, binary.read_bytes())
+                if arm:
+                    vm.reg_write(UC_ARM64_REG_SP, stack)
+                    vm.reg_write(UC_ARM64_REG_LR, end)
+                else:
+                    vm.reg_write(UC_X86_REG_RSP, stack - 8)
+                    vm.mem_write(stack - 8, end.to_bytes(8, "little"))
+                vm.emu_start(base, end, count=10000)
+                self.assertEqual(vm.reg_read(UC_ARM64_REG_PC if arm else UC_X86_REG_RIP), end)
+                self.assertEqual(vm.reg_read(UC_ARM64_REG_X0 if arm else UC_X86_REG_RAX), 0)
 
     def test_legacy_win64_implicit_exit(self):
         asm = self.code(("void", True, 1))
