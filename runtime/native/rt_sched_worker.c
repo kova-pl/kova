@@ -1047,7 +1047,7 @@ unsigned kova_ingress_select(ws_worker_t* w, unsigned mask, bool native, bool ag
      * still age and win even under continuous cleanup pressure. */
     if (age && w->sched && atomic_load_explicit(&w->sched->cleanup.has_tasks, memory_order_acquire))
         due = false;
-    else due |= now - w->last_ingress_service_ns >= 20000;
+    due |= now - w->last_ingress_service_ns >= 20000;
     for (unsigned k = 0; k < 3; ++k) {
         unsigned i = (w->ingress_cursor + k) % 3;
         if (!(mask & (1u << i))) continue;
