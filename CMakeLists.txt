@@ -21,7 +21,8 @@ if(TARGET kova AND NOT _keel_compiler_only AND NOT CMAKE_CROSSCOMPILING)
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         DEPENDS "${_keel_stage1_exe}" compiler/pgo/kpgo_export.kova compiler/pgo/kpgo_codec.kova
             compiler/pgo/kpgo_raw.kova compiler/pgo/kpgo_recover.kova compiler/pgo/kpgo_codec_v2.kova
-            compiler/pir/cbpir_pgo_hash.kova
+            compiler/pgo/kpgo_catalog.kova compiler/pir/cbpir_pgo.kova compiler/pir/cbpir_pgo_hash.kova
+            compiler/storage/artifact.kova compiler/storage/bytes.kova
         VERBATIM)
     if(WIN32)
         set(kpgo_mapping runtime/obs/kpgo_mapping_win.c)
@@ -41,6 +42,17 @@ if(TARGET kova AND NOT _keel_compiler_only AND NOT CMAKE_CROSSCOMPILING)
     set_target_properties(kova_train PROPERTIES PREFIX "lib" SUFFIX ".a")
     add_dependencies(kova kova_train)
     install(TARGETS kova_train ARCHIVE DESTINATION lib)
+    if(UNIX)
+        set(kpgo_test_compiler "${_keel_public_alias}")
+        if(KEEL_PREBUILT_STAGE1_COMPILER)
+            set(kpgo_test_compiler "${KEEL_PREBUILT_STAGE1_COMPILER}")
+        endif()
+        add_test(NAME wave053_pgo_s2
+            COMMAND "${CMAKE_COMMAND}" -E env "KOVA_BIN=${kpgo_test_compiler}"
+                "KOVA_TEST_TMPDIR=${CMAKE_CURRENT_BINARY_DIR}"
+                "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/wave053/pgo_s2/test_slice.py")
+        set_tests_properties(wave053_pgo_s2 PROPERTIES TIMEOUT 290 LABELS "pgo;runtime")
+    endif()
 endif()
 
 if(TARGET kova_rt_sys_objects)

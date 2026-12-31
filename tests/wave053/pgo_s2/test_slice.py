@@ -46,6 +46,7 @@ class Scratch(unittest.TestCase):
 
 
 class Native(Scratch):
+    @unittest.skipIf(os.name == "nt", "POSIX thread and fork fixture")
     def test_runtime(self):
         for opts in ([], ["-DKPGO_CHECKED", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"],
                      ["-DKPGO_CHECKED", "-fsanitize=thread"]):
@@ -60,12 +61,17 @@ class Native(Scratch):
         self.assertNotRegex(body, r"(?mi)^\s*(?:callq?|blx?|blr)\s")
         self.assertRegex(body, r"(?mi)^\s*(?:add\w*|inc\w*)\s")
 
-    @unittest.skipUnless(shutil.which("x86_64-w64-mingw32-gcc"), "requires MinGW")
+    @unittest.skipUnless(os.name == "nt" or shutil.which("x86_64-w64-mingw32-gcc"), "requires MinGW")
     def test_win32(self):
-        self.run_tool("x86_64-w64-mingw32-gcc", "-std=c11", "-Werror", *INCLUDES,
-                      "-fsyntax-only", *SOURCES)
+        cc = CC if os.name == "nt" else "x86_64-w64-mingw32-gcc"
+        self.run_tool(cc, "-std=c11", "-Werror", *INCLUDES, "-fsyntax-only", *SOURCES)
+        self.run_tool(cc, "-std=c11", "-Werror", *INCLUDES, HERE / "mapping_win.c",
+                      OBS / "kpgo_mapping_win.c", "-ladvapi32", "-o", "win.exe")
+        if os.name == "nt":
+            self.run_tool(self.work / "win.exe")
 
 
+@unittest.skipIf(os.name == "nt", "POSIX signal fixture")
 @unittest.skipUnless(KOVA, "set KOVA_BIN to an existing Stage-1 compiler")
 class Profiles(Scratch):
     @classmethod
