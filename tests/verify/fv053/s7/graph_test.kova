@@ -50,3 +50,80 @@ fn tool_vector() -> void {
     let roundtrip = graph_json(g) catch { assert(false); return }
     assert(roundtrip == raw)
 }
+
+fn edge(a: String,b: String,kind: EvidenceRelation) -> EvidenceEdge {
+    return EvidenceEdge { source:a,target:b,relation:kind,required:true,mapping_digest:"" }
+}
+
+@test
+fn order_and_cycles() -> void {
+    let mut g = empty_graph()
+    let mut h = empty_graph()
+    let a = node(EvidenceEngine.SMT,EvidenceStatus.Proved)
+    let b = node(EvidenceEngine.TLC,EvidenceStatus.FiniteChecked)
+    let aid = a.id
+    let bid = b.id
+    g.nodes.push(a)
+    g.nodes.push(b)
+    h.nodes.push(node(EvidenceEngine.TLC,EvidenceStatus.FiniteChecked))
+    h.nodes.push(node(EvidenceEngine.SMT,EvidenceStatus.Proved))
+    g.roots.push(aid + "")
+    g.roots.push(bid + "")
+    h.roots.push(bid + "")
+    h.roots.push(aid + "")
+    g.edges.push(edge(aid,bid,EvidenceRelation.Assumes))
+    h.edges.push(edge(aid,bid,EvidenceRelation.Assumes))
+    let first = graph_digest(g) catch { assert(false); return }
+    let second = graph_digest(h) catch { assert(false); return }
+    assert(first == second)
+    g.edges.push(edge(bid,aid,EvidenceRelation.Authorizes))
+    if let Ok(_) = graph_digest(g) { assert(false) }
+    h.edges.push(edge(aid,"missing",EvidenceRelation.Discharges))
+    if let Ok(_) = graph_digest(h) { assert(false) }
+}
+
+@test
+fn scoped_quarantine() -> void {
+    let mut g = empty_graph()
+    let mut c = node(EvidenceEngine.SimUniverse,EvidenceStatus.Reproduced)
+    c.binding.code_epoch = "old"
+    c.id = evidence_id(c)
+    let cid = c.id
+    g.nodes.push(c)
+    g.nodes.push(node(EvidenceEngine.RFC0064,EvidenceStatus.Proved))
+    g.nodes.push(node(EvidenceEngine.SMT,EvidenceStatus.Proved))
+    g.nodes.push(node(EvidenceEngine.HIR,EvidenceStatus.Proved))
+    g.nodes.push(node(EvidenceEngine.Runtime,EvidenceStatus.Refuted))
+    let root = g.nodes[1].id + ""
+    let proof = g.nodes[2].id + ""
+    let input = g.nodes[3].id + ""
+    g.roots.push(root + "")
+    g.edges.push(edge(root,proof,EvidenceRelation.Authorizes))
+    g.edges.push(edge(proof,input,EvidenceRelation.Discharges))
+    g.edges.push(edge(cid,input,EvidenceRelation.Contradicts))
+    g.graph_digest = graph_digest(g) catch { assert(false); return }
+    let maps: []String = []
+    assert(pco_authorized(g,root,maps))
+    g.edges.push(edge(g.nodes[4].id,input,EvidenceRelation.Contradicts))
+    assert(!pco_authorized(g,root,maps))
+    g.graph_digest = graph_digest(g) catch { assert(false); return }
+    assert(!pco_authorized(g,root,maps))
+    g.nodes.as_mut_slice()[4].payload_digest = "tampered"
+    if let Ok(_) = graph_digest(g) { assert(false) }
+}
+
+@test
+fn reject_finite_authorization_and_bad_maps() -> void {
+    let mut g = empty_graph()
+    g.nodes.push(node(EvidenceEngine.RFC0064,EvidenceStatus.Proved))
+    g.nodes.push(node(EvidenceEngine.TLC,EvidenceStatus.FiniteChecked))
+    let root = g.nodes[0].id + ""
+    let model = g.nodes[1].id + ""
+    g.roots.push(root + "")
+    g.edges.push(edge(root,model,EvidenceRelation.Authorizes))
+    g.graph_digest = graph_digest(g) catch { assert(false); return }
+    let maps: []String = []
+    assert(!pco_authorized(g,root,maps))
+    g.edges.push(edge(root,model,EvidenceRelation.Refines))
+    if let Ok(_) = graph_digest(g) { assert(false) }
+}
