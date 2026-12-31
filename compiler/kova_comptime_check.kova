@@ -137,6 +137,7 @@ struct CcValueFlow {
     caller_fn_id: i64,
     caller_fn_name: String,
     path_text: String,
+    path_fn_ids_text: String,
     span: CcSpan,
 }
 
@@ -1404,15 +1405,53 @@ fn cc_resolve_callee_info(db: QueryDb, mut idx: CcIndex, pkg_id: i64, hir: Typed
                 callee_item_id = cid[0]
             }
         } else {
-            // Try matching imported function by (pkg, name) in indexed user items
+            // Match imported function by (canonical pkg, name) in indexed user items.
+            // Prefer exact package_name match; fall back to an unambiguous normalized
+            // match so link-symbol-mangled names (e.g. underscores) resolve cleanly.
+            let norm_cpkg = cc_underscores_to_dots(cpkg)
+            let want_free = expr.kind == HIR_EXPR_CALL
+            let mut exact_id: i64 = -1
+            let mut exact_pkg = ""
+            let mut exact_owner_ok = false
+            let mut norm_owner_id: i64 = -1
+            let mut norm_owner_pkg = ""
+            let mut norm_owner_matches: i64 = 0
+            let mut norm_any_id: i64 = -1
+            let mut norm_any_pkg = ""
+            let mut norm_any_matches: i64 = 0
             let mut ii: i64 = 0
             while ii < idx.items.len() {
                 let it = idx.items.index_get(ii)
-                if it.kind == "fn" && it.name == cname && (it.package_name == cpkg || cpkg == "") {
-                    callee_item_id = it.id
-                    break
+                if it.kind == "fn" && it.name == cname {
+                    let owner_ok = if want_free { it.owner_name == "" } else { it.owner_name != "" }
+                    if it.package_name == cpkg {
+                        if exact_id < 0 || (!exact_owner_ok && owner_ok) {
+                            exact_id = it.id
+                            exact_pkg = it.package_name
+                            exact_owner_ok = owner_ok
+                        }
+                    } else if norm_cpkg != "" && cc_underscores_to_dots(it.package_name) == norm_cpkg {
+                        norm_any_matches = norm_any_matches + 1
+                        norm_any_id = it.id
+                        norm_any_pkg = it.package_name
+                        if owner_ok {
+                            norm_owner_matches = norm_owner_matches + 1
+                            norm_owner_id = it.id
+                            norm_owner_pkg = it.package_name
+                        }
+                    }
                 }
                 ii += 1
+            }
+            if exact_id >= 0 {
+                callee_item_id = exact_id
+                cpkg = exact_pkg
+            } else if norm_owner_matches == 1 {
+                callee_item_id = norm_owner_id
+                cpkg = norm_owner_pkg
+            } else if norm_owner_matches == 0 && norm_any_matches == 1 {
+                callee_item_id = norm_any_id
+                cpkg = norm_any_pkg
             }
         }
         return (callee_item_id, cname, cpkg)
@@ -2054,6 +2093,7 @@ struct CcTaint {
     source_item_id: i64,
     source_name: String,
     path_text: String,
+    path_fn_ids_text: String,
 }
 
 fn cc_append_path(path_text: String, step: String) -> String {
@@ -2061,6 +2101,55 @@ fn cc_append_path(path_text: String, step: String) -> String {
     if path_text == "" { return step }
     if path_text == step || ends_with(path_text, ">" + step) { return path_text }
     return path_text + ">" + step
+}
+
+fn cc_csv_has_token(csv: String, needle: String) -> bool {
+    if csv == "" || needle == "" { return false }
+    let parts = cc_split_top_level(csv, ",")
+    let mut i: i64 = 0
+    while i < parts.len() {
+        if trim(parts.index_get(i)) == needle { return true }
+        i += 1
+    }
+    return false
+}
+
+fn cc_append_fn_id(ids_text: String, fn_id: i64) -> String {
+    if fn_id < 0 { return ids_text }
+    let tok = cc_fmt_i64(fn_id)
+    if ids_text == "" { return tok }
+    if cc_csv_has_token(ids_text, tok) { return ids_text }
+    return ids_text + "," + tok
+}
+
+fn cc_intersect_fn_ids(a: String, b: String) -> String {
+    if a == "" || b == "" { return "" }
+    let parts = cc_split_top_level(a, ",")
+    let mut out = ""
+    let mut i: i64 = 0
+    while i < parts.len() {
+        let tok = trim(parts.index_get(i))
+        if tok != "" && cc_csv_has_token(b, tok) && !cc_csv_has_token(out, tok) {
+            out = if out == "" { tok } else { out + "," + tok }
+        }
+        i += 1
+    }
+    return out
+}
+
+fn cc_merge_taint(a: Option[CcTaint], b: Option[CcTaint]) -> Option[CcTaint] {
+    if let Some(ta) = a {
+        if let Some(tb) = b {
+            return Some(CcTaint {
+                source_item_id: ta.source_item_id,
+                source_name: ta.source_name,
+                path_text: ta.path_text,
+                path_fn_ids_text: cc_intersect_fn_ids(ta.path_fn_ids_text, tb.path_fn_ids_text)
+            })
+        }
+        return a
+    }
+    return b
 }
 
 fn cc_find_annotated_source(mut idx: CcIndex, attr_name: String, kind: String, owner: String, name: String) -> (i64, String) {
@@ -2093,12 +2182,12 @@ fn cc_eval_expr_taint(
     let e = hir.exprs.index_get(cc_i64(eid))
     if e.kind == HIR_EXPR_LOCAL {
         if let Some(t) = local_taint.get(cc_i64(e.data0)) {
-            return Some(CcTaint { source_item_id: t[0].source_item_id, source_name: t[0].source_name, path_text: t[0].path_text })
+            return Some(CcTaint { source_item_id: t[0].source_item_id, source_name: t[0].source_name, path_text: t[0].path_text, path_fn_ids_text: t[0].path_fn_ids_text })
         }
         let tname = cc_type_short_name(hir, e.type_id)
         let (sid, slabel) = cc_find_annotated_source(mut idx, attr_name, "struct", "", tname)
         if sid >= 0 {
-            return Some(CcTaint { source_item_id: sid, source_name: slabel, path_text: cc_append_path(slabel, caller_name) })
+            return Some(CcTaint { source_item_id: sid, source_name: slabel, path_text: cc_append_path(slabel, caller_name), path_fn_ids_text: "" })
         }
         return None
     }
@@ -2109,7 +2198,7 @@ fn cc_eval_expr_taint(
         } else { "" }
         let (fid, flabel) = cc_find_annotated_source(mut idx, attr_name, "field", base_ty, fname)
         if fid >= 0 {
-            return Some(CcTaint { source_item_id: fid, source_name: flabel, path_text: cc_append_path(flabel, caller_name) })
+            return Some(CcTaint { source_item_id: fid, source_name: flabel, path_text: cc_append_path(flabel, caller_name), path_fn_ids_text: "" })
         }
         return cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data0, mut local_taint, mut flows, mut interproc_seeds)
     }
@@ -2119,21 +2208,20 @@ fn cc_eval_expr_taint(
         while fi < cc_i64(e.data2) {
             let fe = cc_hir_extra_u32(hir, cc_i64(e.data1) + fi)
             let ft = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, fe, mut local_taint, mut flows, mut interproc_seeds)
-            if found.is_none() && ft.is_some() { found = ft }
+            found = cc_merge_taint(found, ft)
             fi += 1
         }
         let tname = cc_type_short_name(hir, e.type_id)
         let (sid, slabel) = cc_find_annotated_source(mut idx, attr_name, "struct", "", tname)
         if sid >= 0 {
-            return Some(CcTaint { source_item_id: sid, source_name: slabel, path_text: cc_append_path(slabel, caller_name) })
+            return Some(CcTaint { source_item_id: sid, source_name: slabel, path_text: cc_append_path(slabel, caller_name), path_fn_ids_text: "" })
         }
         return found
     }
     if e.kind == HIR_EXPR_BINARY {
         let lt = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data1, mut local_taint, mut flows, mut interproc_seeds)
         let rt = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data2, mut local_taint, mut flows, mut interproc_seeds)
-        if lt.is_some() { return lt }
-        return rt
+        return cc_merge_taint(lt, rt)
     }
     if e.kind == HIR_EXPR_UNARY {
         return cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data1, mut local_taint, mut flows, mut interproc_seeds)
@@ -2144,8 +2232,7 @@ fn cc_eval_expr_taint(
     if e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH {
         let lt = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data0, mut local_taint, mut flows, mut interproc_seeds)
         let rt = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data1, mut local_taint, mut flows, mut interproc_seeds)
-        if lt.is_some() { return lt }
-        return rt
+        return cc_merge_taint(lt, rt)
     }
     if e.kind == HIR_EXPR_INDEX {
         let bt = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data0, mut local_taint, mut flows, mut interproc_seeds)
@@ -2165,7 +2252,7 @@ fn cc_eval_expr_taint(
             let be = cc_hir_extra_u32(hir, base + 2)
             let _ = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, ge, mut local_taint, mut flows, mut interproc_seeds)
             let bt = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, be, mut local_taint, mut flows, mut interproc_seeds)
-            if found.is_none() && bt.is_some() { found = bt }
+            found = cc_merge_taint(found, bt)
             k += 1
         }
         return found
@@ -2179,7 +2266,7 @@ fn cc_eval_expr_taint(
         while k < cc_i64(e.data1) {
             let sub = cc_hir_extra_u32(hir, cc_i64(e.data0) + k)
             let st = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, sub, mut local_taint, mut flows, mut interproc_seeds)
-            if found.is_none() && st.is_some() { found = st }
+            found = cc_merge_taint(found, st)
             k += 1
         }
         return found
@@ -2191,7 +2278,7 @@ fn cc_eval_expr_taint(
             while k < cc_i64(e.data2) {
                 let sub = cc_hir_extra_u32(hir, cc_i64(e.data1) + k)
                 let st = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, sub, mut local_taint, mut flows, mut interproc_seeds)
-                if found.is_none() && st.is_some() { found = st }
+                found = cc_merge_taint(found, st)
                 k += 1
             }
             return found
@@ -2216,7 +2303,7 @@ fn cc_eval_expr_taint(
         while ai < cc_i64(e.data2) {
             let arg_eid = cc_hir_extra_u32(hir, cc_i64(e.data1) + ai)
             let at = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, arg_eid, mut local_taint, mut flows, mut interproc_seeds)
-            if found.is_none() && at.is_some() { found = at }
+            found = cc_merge_taint(found, at)
             ai += 1
         }
         return found
@@ -2224,23 +2311,19 @@ fn cc_eval_expr_taint(
     if e.kind == HIR_EXPR_FIELD_COMPOSE {
         let lt = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data1, mut local_taint, mut flows, mut interproc_seeds)
         let rt = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data2, mut local_taint, mut flows, mut interproc_seeds)
-        if lt.is_some() { return lt }
-        return rt
+        return cc_merge_taint(lt, rt)
     }
     if e.kind == HIR_EXPR_FIELD_OP {
         let t0 = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data0, mut local_taint, mut flows, mut interproc_seeds)
         let t1 = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data1, mut local_taint, mut flows, mut interproc_seeds)
         let t2 = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data2, mut local_taint, mut flows, mut interproc_seeds)
-        if t0.is_some() { return t0 }
-        if t1.is_some() { return t1 }
-        return t2
+        return cc_merge_taint(cc_merge_taint(t0, t1), t2)
     }
     if e.kind == HIR_EXPR_IF {
         let _ = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data0, mut local_taint, mut flows, mut interproc_seeds)
         let t1 = cc_walk_block_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data1, mut local_taint, mut flows, mut interproc_seeds)
         let t2 = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data2, mut local_taint, mut flows, mut interproc_seeds)
-        if t1.is_some() { return t1 }
-        return t2
+        return cc_merge_taint(t1, t2)
     }
     if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE {
         return cc_walk_block_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data0, mut local_taint, mut flows, mut interproc_seeds)
@@ -2254,6 +2337,7 @@ fn cc_eval_expr_taint(
             let at = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, arg_eid, mut local_taint, mut flows, mut interproc_seeds)
             if let Some(t) = at {
                 let flow_path_text = cc_append_path(t.path_text, callee_name)
+                let ret_fn_ids = cc_append_fn_id(t.path_fn_ids_text, callee_id)
                 flows.push(CcValueFlow {
                     source_item_id: t.source_item_id,
                     source_name: t.source_name,
@@ -2264,20 +2348,20 @@ fn cc_eval_expr_taint(
                     caller_fn_id: caller_item_id,
                     caller_fn_name: caller_name,
                     path_text: flow_path_text,
+                    path_fn_ids_text: t.path_fn_ids_text,
                     span: cc_make_span(db, e.span)
                 })
-                if arg_taint.is_none() {
-                    arg_taint = Some(CcTaint {
-                        source_item_id: t.source_item_id,
-                        source_name: t.source_name,
-                        path_text: flow_path_text
-                    })
-                }
+                arg_taint = cc_merge_taint(arg_taint, Some(CcTaint {
+                    source_item_id: t.source_item_id,
+                    source_name: t.source_name,
+                    path_text: flow_path_text,
+                    path_fn_ids_text: ret_fn_ids
+                }))
                 if callee_id >= 0 {
-                    // Record inter-procedural seed: "callee_item_id|param_idx|source_item_id|source_name|joined_path"
+                    // Record inter-procedural seed: "callee_item_id|param_idx|source_item_id|source_name|joined_path|fn_ids"
                     interproc_seeds.push(
                         cc_fmt_i64(callee_id) + "|" + cc_fmt_i64(ai) + "|" +
-                        cc_fmt_i64(t.source_item_id) + "|" + t.source_name + "|" + flow_path_text
+                        cc_fmt_i64(t.source_item_id) + "|" + t.source_name + "|" + flow_path_text + "|" + ret_fn_ids
                     )
                 }
             }
@@ -2286,7 +2370,7 @@ fn cc_eval_expr_taint(
         // Check if the callee itself is annotated as a source (e.g. `@untrusted fn read_input()`)
         let (fn_sid, fn_slabel) = cc_find_annotated_source(mut idx, attr_name, "fn", "", callee_name)
         if fn_sid >= 0 {
-            return Some(CcTaint { source_item_id: fn_sid, source_name: fn_slabel, path_text: cc_append_path(fn_slabel, caller_name) })
+            return Some(CcTaint { source_item_id: fn_sid, source_name: fn_slabel, path_text: cc_append_path(fn_slabel, caller_name), path_fn_ids_text: "" })
         }
         return arg_taint
     }
@@ -2318,7 +2402,7 @@ fn cc_walk_block_taint(
                 if let Some(tv) = t {
                     let lid = cc_i64(st.data2)
                     if lid >= 0 {
-                        let _ = local_taint.insert(lid, CcTaint { source_item_id: tv.source_item_id, source_name: tv.source_name, path_text: tv.path_text })
+                        let _ = local_taint.insert(lid, CcTaint { source_item_id: tv.source_item_id, source_name: tv.source_name, path_text: tv.path_text, path_fn_ids_text: tv.path_fn_ids_text })
                     }
                 }
             } else if st.kind == HIR_STMT_ASSIGN {
@@ -2327,7 +2411,7 @@ fn cc_walk_block_taint(
                     if st.data1 != HIR_NONE && cc_i64(st.data1) < hir.exprs.len() {
                         let lhs = hir.exprs.index_get(cc_i64(st.data1))
                         if lhs.kind == HIR_EXPR_LOCAL {
-                            let _ = local_taint.insert(cc_i64(lhs.data0), CcTaint { source_item_id: tv.source_item_id, source_name: tv.source_name, path_text: tv.path_text })
+                            let _ = local_taint.insert(cc_i64(lhs.data0), CcTaint { source_item_id: tv.source_item_id, source_name: tv.source_name, path_text: tv.path_text, path_fn_ids_text: tv.path_fn_ids_text })
                         }
                     }
                 }
@@ -2342,7 +2426,7 @@ fn cc_walk_block_taint(
                 let _ = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, st.data2, mut local_taint, mut flows, mut interproc_seeds)
                 if let Some(tv) = it {
                     if st.data3 != HIR_NONE {
-                        let _ = local_taint.insert(cc_i64(st.data3), CcTaint { source_item_id: tv.source_item_id, source_name: tv.source_name, path_text: tv.path_text })
+                        let _ = local_taint.insert(cc_i64(st.data3), CcTaint { source_item_id: tv.source_item_id, source_name: tv.source_name, path_text: tv.path_text, path_fn_ids_text: tv.path_fn_ids_text })
                     }
                 }
                 let _ = cc_walk_block_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, st.data1, mut local_taint, mut flows, mut interproc_seeds)
@@ -2381,7 +2465,8 @@ fn cc_compute_value_flows(db: QueryDb, mut idx: CcIndex, attr_name: String) -> D
                             let _ = local_taint.insert(cc_i64(p.local_id), CcTaint {
                                 source_item_id: sid,
                                 source_name: slabel,
-                                path_text: cc_append_path(slabel, item.name)
+                                path_text: cc_append_path(slabel, item.name),
+                                path_fn_ids_text: ""
                             })
                         }
                         pi += 1
@@ -2412,6 +2497,7 @@ fn cc_compute_value_flows(db: QueryDb, mut idx: CcIndex, attr_name: String) -> D
             let src_id = cc_parse_i64(parts.index_get(2))
             let src_name = parts.index_get(3)
             let path_str = parts.index_get(4)
+            let path_fn_ids_str = if parts.len() >= 6 { parts.index_get(5) } else { "" }
             if target_item_id < 0 || target_item_id >= idx.items.len() { continue }
             let item = idx.items.index_get(target_item_id)
             if item.pkg_id < 0 || item.fn_def_id < 0 { continue }
@@ -2428,7 +2514,8 @@ fn cc_compute_value_flows(db: QueryDb, mut idx: CcIndex, attr_name: String) -> D
             let _ = local_taint.insert(cc_i64(p.local_id), CcTaint {
                 source_item_id: src_id,
                 source_name: src_name,
-                path_text: path_str
+                path_text: path_str,
+                path_fn_ids_text: path_fn_ids_str
             })
             let _ = cc_walk_block_taint(db, mut idx, item.pkg_id, he.hir, attr_name, item.id, item.name, body.root_block, mut local_taint, mut flows, mut next_seeds)
         }
@@ -2473,6 +2560,23 @@ fn cc_underscores_to_dots(pm: String) -> String {
     return dotted
 }
 
+fn cc_is_hex_digit(ch: String) -> bool {
+    return (ch >= "0" && ch <= "9") || (ch >= "a" && ch <= "f") || (ch >= "A" && ch <= "F")
+}
+
+fn cc_restore_ki_prefix(dotted: String) -> String {
+    // Module-isolation prefixes have the form `ki_<64-hex>[.<subpkg>]`;
+    // `cc_underscores_to_dots` turns `ki_` into `ki.`, so restore only that separator.
+    if !str_starts_with(dotted, "ki.") || dotted.len() < 67 { return dotted }
+    if dotted.len() > 67 && str_slice(dotted, 67, 68) != "." { return dotted }
+    let mut k: i64 = 3
+    while k < 67 {
+        if !cc_is_hex_digit(str_slice(dotted, k, k + 1)) { return dotted }
+        k += 1
+    }
+    return "ki_" + str_slice(dotted, 3, dotted.len())
+}
+
 fn cc_pkg_from_link_sym(link: String) -> String {
     if str_starts_with(link, "kova_fn_") || str_starts_with(link, "keel_fn_") {
         let rest = str_slice(link, 8, link.len())
@@ -2502,10 +2606,10 @@ fn cc_pkg_from_link_sym(link: String) -> String {
                 k += 1
             }
             if hpos > 0 {
-                return cc_underscores_to_dots(str_slice(after, 0, hpos))
+                return cc_restore_ki_prefix(cc_underscores_to_dots(str_slice(after, 0, hpos)))
             }
             let pm = str_slice(rest, 0, sep)
-            return cc_underscores_to_dots(pm)
+            return cc_restore_ki_prefix(cc_underscores_to_dots(pm))
         }
         return ""
     }
@@ -3253,6 +3357,17 @@ fn cc_vm_call_ctx_method(db: QueryDb, mut idx: CcIndex, mut vm: CcVm, method: St
                 ppi += 1
             }
             names.push("path"); vals.push(path_v)
+            let path_ids_v = cc_vm_alloc_vec(mut vm)
+            let id_parts = cc_split_top_level(f.path_fn_ids_text, ",")
+            let mut pidi: i64 = 0
+            while pidi < id_parts.len() {
+                let raw_id = trim(id_parts.index_get(pidi))
+                if raw_id != "" {
+                    cc_vm_vec_push(mut vm, path_ids_v.list_id, cc_val_int(cc_parse_i64(raw_id)))
+                }
+                pidi += 1
+            }
+            names.push("path_fn_ids"); vals.push(path_ids_v)
             names.push("span"); vals.push(cc_vm_make_span_val(mut vm, f.span))
             let obj = cc_vm_alloc_obj(mut vm, mut names, mut vals)
             cc_vm_vec_push(mut vm, res.list_id, obj)

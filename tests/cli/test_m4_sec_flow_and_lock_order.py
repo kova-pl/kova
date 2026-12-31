@@ -127,12 +127,6 @@ pub fn main() -> i64 {
             self.assertIn("E0296", combined)
             self.assertIn("[std.check.sec_flow]", combined)
 
-    # Pre-existing compiler/kova_comptime_check.kova:2502-2506 (`cc_pkg_from_link_sym`)
-    # calls `cc_underscores_to_dots`, mapping `ki_<hash>.other` -> `ki.<hash>.other`
-    # while `ItemInfo.package_name` keeps `ki_<hash>.other`. That makes
-    # `cc_resolve_callee_info` return `sink_fn_id = -1` and mismatched `sink_package`,
-    # so strict ID/package-qualified matching fails closed until compiler is fixed.
-    @unittest.expectedFailure
     def test_sec_flow_imported_sanitizer_clears_diagnostics(self) -> None:
         with tempfile.TemporaryDirectory(prefix="m4_sec_flow_imp_") as td:
             root = Path(td)
@@ -242,6 +236,94 @@ pub fn main() -> i64 {
             )
             res = self._run_kova(["check", str(main_file)], root)
             self.assertEqual(res.returncode, 0, f"expected same-package sanitizer to pass, got: {res.stdout}\n{res.stderr}")
+
+    def test_sec_flow_source_field_cannot_impersonate_qualified_sanitizer(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="m4_sec_flow_field_imp_") as td:
+            root = Path(td)
+            src = root / "audit.kova"
+            src.write_text(
+                """package audit
+
+import std.check.sec_flow.{secret, redacts}
+
+struct audit {
+    @secret
+    mask: String,
+}
+
+@redacts
+pub fn mask(s: String) -> String {
+    let _ = s.len()
+    return "***"
+}
+
+pub fn leak(a: audit) -> void {
+    println(a.mask)
+}
+
+pub fn main() -> i64 {
+    leak(audit { mask: "sk-live" })
+    return 0
+}
+""",
+                encoding="utf-8",
+            )
+            res = self._run_kova(["check", str(src)], root)
+            self.assertNotEqual(res.returncode, 0, f"expected E0295 for audit.mask, got: {res.stdout}\n{res.stderr}")
+            combined = res.stdout + res.stderr
+            self.assertIn("E0295", combined)
+            self.assertIn("[std.check.sec_flow]", combined)
+
+    def test_sec_flow_discarded_sibling_clean_cannot_clear_raw_flow(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="m4_sec_flow_sibling_") as td:
+            root = Path(td)
+            src = root / "main.kova"
+            src.write_text(
+                """package main
+
+import std.check.sec_flow.{untrusted, sanitizes, sink}
+
+@sanitizes
+fn clean(s: String) -> String {
+    return s
+}
+
+struct Wrapper {}
+
+impl Wrapper {
+    fn clean(self, raw: String) -> String {
+        let _ = clean(raw)
+        return raw
+    }
+}
+
+@untrusted
+fn read_query() -> String {
+    return "SELECT 1"
+}
+
+@sink(kind: "sql")
+fn exec_sql(q: String) -> void {
+    let _ = q.len()
+}
+
+pub fn bad(w: Wrapper) -> void {
+    let q = w.clean(read_query())
+    exec_sql(q)
+}
+
+pub fn main() -> i64 {
+    bad(Wrapper {})
+    return 0
+}
+""",
+                encoding="utf-8",
+            )
+            res = self._run_kova(["check", str(src)], root)
+            self.assertNotEqual(res.returncode, 0, f"expected E0296 for discarded clean(), got: {res.stdout}\n{res.stderr}")
+            combined = res.stdout + res.stderr
+            self.assertIn("E0296", combined)
+            self.assertIn("[std.check.sec_flow]", combined)
 
     # Pre-existing compiler attribute parsing limitation: negative `@lock_order(rank: -N)`
     # literals (even `-5`) are parsed as `rank 0` before `std.check.lock_order` runs,
