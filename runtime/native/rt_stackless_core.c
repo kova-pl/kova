@@ -505,6 +505,11 @@ static void block_on_guard_cleanup(void* raw, keel_cleanup_reason_t reason) {
         sync_wait_drop(sw);
     }
 
+    if (ctx && !passthrough && g->prev_is_sync == 0) {
+        kova_sl_ctx_wait_drain(ctx);
+        keel_task_ctx_single_wait_free(ctx);
+    }
+
     if (g->destroy_ctx && ctx) {
         g->destroy_ctx = false;
         keel_task_ctx_destroy(ctx);

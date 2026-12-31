@@ -178,6 +178,27 @@ static _Atomic uint64_t g_inline_frame_misses;
 static _Atomic uint64_t g_inline_frame_frees;
 static _Atomic uint64_t g_cold_allocs;
 static _Atomic uint64_t g_cold_frees;
+static _Atomic uint64_t g_wait_frame_allocs;
+static _Atomic uint64_t g_wait_frame_frees;
+
+sl_waitop_frame_t* keel_task_ctx_single_wait_ensure(keel_task_ctx_t* ctx) {
+    if (!ctx) return NULL;
+    if (!ctx->single_wait) {
+        sl_waitop_frame_t* frame = calloc(1, sizeof(*frame));
+        if (!frame) keel_rt_fatal_trap("out of memory allocating standalone wait frame");
+        ctx->single_wait = frame;
+        atomic_fetch_add_explicit(&g_wait_frame_allocs, 1u, memory_order_relaxed);
+    }
+    return ctx->single_wait;
+}
+
+void keel_task_ctx_single_wait_free(keel_task_ctx_t* ctx) {
+    if (!ctx || !ctx->single_wait) return;
+    sl_waitop_frame_t* frame = ctx->single_wait;
+    ctx->single_wait = NULL;
+    free(frame);
+    atomic_fetch_add_explicit(&g_wait_frame_frees, 1u, memory_order_relaxed);
+}
 
 void kova_sl_inline_frame_record(bool hit, bool is_free) {
     if (is_free) {
@@ -295,6 +316,7 @@ void keel_task_ctx_destroy(keel_task_ctx_t* ctx) {
     keel_task_envelope_release(&ctx->envelope);
     keel_task_local_release(ctx->task_local);
     ctx->task_local = NULL;
+    keel_task_ctx_single_wait_free(ctx);
     keel_task_ctx_release_cold(ctx, true);
 }
 
@@ -968,6 +990,8 @@ void kova_sl_slab_stats_reset(void) {
     atomic_store_explicit(&g_inline_frame_frees, 0u, memory_order_relaxed);
     atomic_store_explicit(&g_cold_allocs, 0u, memory_order_relaxed);
     atomic_store_explicit(&g_cold_frees, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_wait_frame_allocs, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_wait_frame_frees, 0u, memory_order_relaxed);
 }
 
 void kova_sl_slab_stats_read(kova_sl_slab_stats_t* out) {
@@ -986,8 +1010,11 @@ void kova_sl_slab_stats_read(kova_sl_slab_stats_t* out) {
         .inline_frame_frees = atomic_load_explicit(&g_inline_frame_frees, memory_order_relaxed),
         .cold_allocs = atomic_load_explicit(&g_cold_allocs, memory_order_relaxed),
         .cold_frees = atomic_load_explicit(&g_cold_frees, memory_order_relaxed),
+        .wait_frame_allocs = atomic_load_explicit(&g_wait_frame_allocs, memory_order_relaxed),
+        .wait_frame_frees = atomic_load_explicit(&g_wait_frame_frees, memory_order_relaxed),
         .sizeof_task_ctx = sizeof(keel_task_ctx_t),
         .sizeof_task_cold = sizeof(keel_task_cold_t),
+        .sizeof_wait_frame = sizeof(sl_waitop_frame_t),
         .sizeof_task_platform = sizeof(sl_task_platform_t),
         .task_alloc_bytes = TASK_ALLOCATION(KOVA_T_BYTES),
     };
@@ -1126,6 +1153,7 @@ void kova_sl_task_release(sl_task_view_t* view) {
     ctx->task_local = NULL;
     keel_cancel_owner_release(platform->inherited_cancel);
     platform->inherited_cancel = NULL;
+    keel_task_ctx_single_wait_free(ctx);
     keel_task_ctx_release_cold(ctx, false);
 }
 
@@ -1176,10 +1204,10 @@ void kova_sl_record_ready(void) {
 void* kova_sl_channel_storage(void* op, void* node, size_t bytes) {
     keel_task_ctx_t* ctx = keel_sl_current_ctx();
     if (!ctx || op != &ctx->wait_op || node != &ctx->wait_node) return NULL;
-    keel_task_cold_t* cold = keel_task_ctx_cold_ro(ctx);
-    if (cold && cold->single_wait.owner) return NULL;
+    sl_waitop_frame_t* existing = keel_task_ctx_single_wait_peek(ctx);
+    if (existing && existing->owner) return NULL;
     if (bytes > sizeof(((sl_waitop_frame_t*)0)->state)) return NULL;
-    sl_waitop_frame_t* sw = keel_task_ctx_single_wait(ctx);
+    sl_waitop_frame_t* sw = keel_task_ctx_single_wait_ensure(ctx);
     return sw ? sw->state : NULL;
 }
 

@@ -232,8 +232,8 @@ static keel_coro_frame_hdr_t *receive(keel_task_ctx_t *ctx, void *p, void *out) 
         assert(wait);
     } else {
         wait = keel_sl_mpmc_chan_recv_wait_init(ctx, r->ch, &r->value, &r->cancel, 0, &r->status);
-        keel_task_cold_t* cold = keel_task_ctx_cold_ro(ctx);
-        assert(cold && wait == &cold->single_wait.hdr);
+        assert(keel_task_ctx_cold_ro(ctx) == NULL);
+        assert(ctx->single_wait && wait == &ctx->single_wait->hdr);
     }
     assert(!atomic_exchange(&r->armed, true));
     while (!atomic_load(&r->release)) sched_yield();

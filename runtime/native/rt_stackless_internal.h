@@ -48,10 +48,9 @@ typedef struct {
 #define KEEL_TASK_SLAB_CACHE_CAP     256u
 #define KEEL_TASK_SLAB_SPILL_CAP     1024u
 
-/* Cold task state: lazily allocated on first use of single_wait, isolation,
+/* Cold task state: lazily allocated on first use of isolation,
  * causal error breadcrumbs, or extended cancellation state. */
 typedef struct keel_task_cold {
-    sl_waitop_frame_t       single_wait;
     keel_isolation_state_t  isolation;
     keel_task_causal_slot_t causal;
     keel_cancel_state_t     task_cancel;
@@ -113,7 +112,7 @@ struct keel_task_ctx {
     uint8_t                   is_sync_block_on;   /* +333 1 when driven by keel_sl_block_on_frame */
     uint8_t                   inline_frame_in_use;/* +334 1 when 192B inline frame slot is occupied */
     uint8_t                   inline_frame_enabled;/* +335 1 when inline_frame_ptr backs a 192B slot */
-    sl_waitop_frame_t*        single_wait;        /* +336 lazy standalone single-wait frame (NULL until Checkpoint 7) */
+    sl_waitop_frame_t*        single_wait;        /* +336 lazy standalone single-wait frame (owner-only alloc) */
     void*                     inline_frame_ptr;   /* +344 private max_align_t-aligned 192B buffer (or NULL) */
 
     /* Reusable wait registration primitives (addresses exposed via sl_task_view_t). */
@@ -193,9 +192,13 @@ static inline keel_cancel_state_t* keel_task_ctx_shield_cancel(keel_task_ctx_t* 
     keel_task_cold_t* cold = keel_task_ctx_cold(ctx);
     return cold ? &cold->shield_cancel : NULL;
 }
+sl_waitop_frame_t* keel_task_ctx_single_wait_ensure(keel_task_ctx_t* ctx);
+void keel_task_ctx_single_wait_free(keel_task_ctx_t* ctx);
+static inline sl_waitop_frame_t* keel_task_ctx_single_wait_peek(const keel_task_ctx_t* ctx) {
+    return ctx ? ctx->single_wait : NULL;
+}
 static inline sl_waitop_frame_t* keel_task_ctx_single_wait(keel_task_ctx_t* ctx) {
-    keel_task_cold_t* cold = keel_task_ctx_cold(ctx);
-    return cold ? &cold->single_wait : NULL;
+    return keel_task_ctx_single_wait_ensure(ctx);
 }
 
 void kova_sl_inline_frame_record(bool hit, bool is_free);
@@ -215,8 +218,11 @@ typedef struct kova_sl_slab_stats {
     uint64_t inline_frame_frees;
     uint64_t cold_allocs;
     uint64_t cold_frees;
+    uint64_t wait_frame_allocs;
+    uint64_t wait_frame_frees;
     size_t   sizeof_task_ctx;
     size_t   sizeof_task_cold;
+    size_t   sizeof_wait_frame;
     size_t   sizeof_task_platform;
     size_t   task_alloc_bytes;
 } kova_sl_slab_stats_t;

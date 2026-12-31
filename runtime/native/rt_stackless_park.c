@@ -736,8 +736,8 @@ static int32_t sl_waitop_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx)
     /* Forced destruction must unlink even a cancellation-shielded wait. */
     f->uninterruptible = false;
     sl_waitop_cancel_hook(f);
-    keel_task_cold_t* owner_cold = keel_task_ctx_cold_ro(owner);
-    if (owner_cold && f == &owner_cold->single_wait) {
+    sl_waitop_frame_t* owner_sw = keel_task_ctx_single_wait_peek(owner);
+    if (owner_sw && f == owner_sw) {
         /* The retained waker references the task. Drain on rearm or task retirement. */
         f->owner = NULL;
     } else {
@@ -776,9 +776,10 @@ static keel_coro_frame_hdr_t* waitop_finish_or_link(keel_task_ctx_t* ctx, sl_wai
  * fast attempt (including cancellation, deadlines and channel ordering)
  * before publishing the intrusive node. Link a continuation only on park. */
 static sl_waitop_frame_t* single_wait(keel_task_ctx_t* ctx) {
-    sl_waitop_frame_t* f = keel_task_ctx_single_wait(ctx);
+    sl_waitop_frame_t* f = keel_task_ctx_single_wait_ensure(ctx);
     if (!f || f->owner || kova_sl_wait_state_size() > sizeof(f->state))
         keel_rt_fatal_trap("invalid single-resource wait registration");
+    memset(f, 0, sizeof(*f));
     return f;
 }
 
@@ -790,7 +791,8 @@ static keel_coro_frame_hdr_t* single_finish(keel_task_ctx_t* ctx, int32_t status
         if (wide) *wide = status;
         return NULL;
     }
-    sl_waitop_frame_t* f = keel_task_ctx_single_wait(ctx);
+    sl_waitop_frame_t* f = keel_task_ctx_single_wait_peek(ctx);
+    if (!f) keel_rt_fatal_trap("missing single-resource wait frame");
     f->owner = ctx;
     f->wide_out = wide;
     f->uninterruptible = shielded;

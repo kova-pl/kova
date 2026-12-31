@@ -501,6 +501,109 @@ static void test_m5_bug11b_chan_i64_sync(void) {
     printf("  [OK] m5_bug11b_chan_i64_sync\n");
 }
 
+/* ============================================================
+ * Checkpoint 7: VT-Opt 1 decoupled single_wait frames
+ * ============================================================ */
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    keel_mpmc_chan_t* ch;
+    int64_t val;
+    int32_t st;
+    int step;
+} sw_reuse_frame_t;
+
+static int32_t sw_reuse_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    sw_reuse_frame_t* f = (sw_reuse_frame_t*)h;
+    if (f->step == 0 || f->step == 1) {
+        ++f->step;
+        keel_coro_frame_hdr_t* child = keel_sl_mpmc_chan_recv_wait_init(ctx, f->ch, &f->val, NULL, 0, &f->st);
+        if (child) return KEEL_POLL_TAILCALL;
+    }
+    if (f->step == 2) {
+        CHECK(f->st == KEEL_WAIT_OK && f->val == 11);
+        f->step = 3;
+        keel_coro_frame_hdr_t* child = keel_sl_mpmc_chan_recv_wait_init(ctx, f->ch, &f->val, NULL, 0, &f->st);
+        if (child) return KEEL_POLL_TAILCALL;
+    }
+    CHECK(f->st == KEEL_WAIT_OK && f->val == 22);
+    CHECK(ctx->single_wait != NULL);
+    h->resume_fn = NULL;
+    h->state = 0xFFFFFFFFu;
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    return KEEL_POLL_READY;
+}
+
+static int32_t sw_reuse_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    (void)h; (void)ctx;
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* sw_reuse_sched_init(keel_task_ctx_t* ctx, void* arg, void* out) {
+    (void)out;
+    sw_reuse_frame_t* f = (sw_reuse_frame_t*)arg;
+    CHECK(keel_task_ctx_cold_ro(ctx) == NULL);
+    CHECK(keel_task_ctx_single_wait_peek(ctx) == NULL);
+    f->step = 1;
+    keel_coro_frame_link(ctx, &f->hdr, sw_reuse_resume, sw_reuse_destroy,
+                         "sw_reuse_sched", sizeof(f->hdr), 0);
+    return &f->hdr;
+}
+
+static void test_vt_opt1_decoupled_single_wait(void) {
+    /* 1. Standalone block_on_frame: single_wait freed at teardown; cold balanced. */
+    kova_sl_slab_stats_reset();
+    keel_mpmc_chan_t* ch = keel_mpmc_chan_create(2);
+    CHECK(ch != NULL);
+    CHECK(keel_mpmc_chan_try_send(ch, 11));
+    CHECK(keel_mpmc_chan_try_send(ch, 22));
+
+    keel_task_ctx_t ctx;
+    keel_task_ctx_init(&ctx, 4096);
+    CHECK(keel_task_ctx_cold_ro(&ctx) == NULL);
+    CHECK(keel_task_ctx_single_wait_peek(&ctx) == NULL);
+
+    sw_reuse_frame_t frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.ch = ch;
+    frame.step = 1;
+    keel_coro_frame_link(&ctx, &frame.hdr, sw_reuse_resume, sw_reuse_destroy,
+                         "sw_reuse", sizeof(frame), 0);
+    keel_sl_block_on_frame(&ctx, &frame.hdr);
+
+    /* Wait frame released at block_on teardown! */
+    CHECK(keel_task_ctx_single_wait_peek(&ctx) == NULL);
+    keel_task_ctx_destroy(&ctx);
+
+    kova_sl_slab_stats_t st;
+    kova_sl_slab_stats_read(&st);
+    CHECK(st.wait_frame_allocs == 1u);
+    CHECK(st.wait_frame_frees == 1u);
+    CHECK(st.cold_allocs == st.cold_frees);
+    CHECK(st.sizeof_task_cold < 1200u);
+
+    /* 2. Scheduled task: single_wait allocated lazily with ZERO cold allocation! */
+    kova_sl_slab_stats_reset();
+    CHECK(keel_mpmc_chan_try_send(ch, 11));
+    CHECK(keel_mpmc_chan_try_send(ch, 22));
+    keel_sl_sched_t* sched = keel_sl_sched_create(1, 4);
+    CHECK(sched != NULL);
+    memset(&frame, 0, sizeof(frame));
+    frame.ch = ch;
+    CHECK(keel_sl_sched_spawn_frame(sched, sw_reuse_sched_init, &frame, NULL) == 0);
+    CHECK(keel_sl_sched_wait_idle(sched, keel_monotonic_now_ns() + 5000000000ULL) == 1);
+    keel_sl_sched_destroy(sched);
+
+    kova_sl_slab_stats_read(&st);
+    CHECK(st.wait_frame_allocs == 1u);
+    CHECK(st.wait_frame_frees == 1u);
+    CHECK(st.cold_allocs == 0u);
+    CHECK(st.cold_frees == 0u);
+
+    keel_mpmc_chan_destroy(ch);
+    printf("  [OK] vt_opt1_decoupled_single_wait (cold=%zuB wait_frame=%zuB)\n",
+           st.sizeof_task_cold, st.sizeof_wait_frame);
+}
+
 int main(void) {
     printf("test_vt_micro_m5:\n");
     test_m5_bug9_completion_latch_race();
@@ -509,6 +612,7 @@ int main(void) {
     test_m5_bug10_offload_preserve_completed();
     test_m5_bug11a_unconditional_shield_reacquire();
     test_m5_bug11b_chan_i64_sync();
+    test_vt_opt1_decoupled_single_wait();
     printf("ALL test_vt_micro_m5 PASS\n");
     return 0;
 }
