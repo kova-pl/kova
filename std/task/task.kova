@@ -4,6 +4,10 @@
 package std.task
 
 import local
+import join
+import join_set
+import race
+import supervisor
 import std.time.{Duration, Deadline}
 
 import rt.atomic.{atomic_load_u64, atomic_store_u64, atomic_fetch_add_u64, atomic_fetch_sub_u64,
@@ -242,6 +246,45 @@ fn run_task(address: i64) -> void {
     if is_cancelled() { return }
     let TaskBody { body: run, limiter: _ } = move job
     run()
+}
+
+// Structured-handle variant of run_task: always invokes the internal wrapper
+// even when cancellation arrived before first poll so wrappers can publish
+// terminal Canceled state and update counters before skipping user code.
+fn run_task_always(address: i64) -> void {
+    defer __free_state(address)
+    let limiter = unsafe { ptr_load[TaskDescriptor](address, 0) }.limiter
+    defer { if limiter != 0 { limit_release_held(limiter) } }
+    let job = unsafe { ptr_load[TaskBody](address, 0) }
+    let TaskBody { body: run, limiter: _ } = move job
+    run()
+}
+
+fn publish_task_always(handle: i64, scoped: bool, address: i64) -> Result[void, SpawnErr] {
+    let root: RootInit = |ctx: *mut void, arg: i64, out: *mut void| {
+        let start: send fn(i64) -> void = run_task_always
+        let entry = unsafe { ptr_load[JobInit](builtin.lossy_to[i64](builtin.addr(&start)), 0) }
+        return unsafe { entry(0, ctx, arg, out) }
+    }
+    let status = if scoped {
+        unsafe { keel_vscope_spawn_stackless(handle, root, address, 0) }
+    } else {
+        unsafe { keel_vthread_spawn_stackless_frame(handle, root, address, 0) }
+    }
+    return spawn_result(status as i64)
+}
+
+fn spawn_owned_always(handle: i64, scoped: bool, limiter: i64, move body: once fn() -> void) -> Result[void, SpawnErr] {
+    if is_cancelled() { return Err(SpawnErr.ShuttingDown) }
+    let address = __alloc_state(builtin.size_of[TaskBody]())
+    if address == 0 { return Err(SpawnErr.Overloaded) }
+    unsafe { ptr_store[TaskBody](address, 0, TaskBody { body: move body, limiter: limiter }) }
+    let result = publish_task_always(handle, scoped, address)
+    if !result.is_ok() {
+        defer __free_state(address)
+        let unused = unsafe { ptr_load[TaskBody](address, 0) }
+    }
+    return result
 }
 
 fn publish_task(handle: i64, scoped: bool, address: i64) -> Result[void, SpawnErr] {

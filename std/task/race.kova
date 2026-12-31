@@ -1,0 +1,634 @@
+//! Structured concurrent race combinators with mandatory loser drainage.
+
+package std.task
+
+import rt.atomic.{atomic_load_u64, atomic_store_u64, atomic_fetch_or_u64, atomic_cmpxchg_u64_raw}
+import std.internal.rt.{keel_task_ambient_cancel}
+import std.mem.{__alloc_state, __free_state}
+import std.sync.{Completion}
+import std.time.{Deadline}
+
+/// Branch outcome returned by `race`.
+pub enum Race2[A, B] {
+    Left(A),
+    Right(B),
+}
+
+/// Execution failure reported by `race`, `race_first`, and `race_ok`.
+@derive(PartialEq, Eq)
+pub enum RaceErr {
+    Spawn(SpawnErr),
+    Canceled,
+    TimedOut,
+    Trapped,
+    Unsupported,
+    Other,
+}
+
+// Race2 shared state:
+//   offset 0:  state: u64 (atomic: RS_OPEN=0, RS_LEFT=1, RS_RIGHT=2, RS_TIMED_OUT=3, RS_CANCELED=4, RS_TRAPPED=5)
+//   offset 8:  comp: keel_completion_t (32 bytes, 8..40)
+//   offset 40: left_scope: i64
+//   offset 48: right_scope: i64
+//   offset 56: bound_ns: i64 (0 = unbounded)
+const RS_COMP_OFF: i64 = 8
+const RS_LEFT_SCOPE_OFF: i64 = 40
+const RS_RIGHT_SCOPE_OFF: i64 = 48
+const RS_BOUND_OFF: i64 = 56
+const RS_SIZE: i64 = 64
+
+const RS_OPEN: u64 = 0
+const RS_LEFT: u64 = 1
+const RS_RIGHT: u64 = 2
+const RS_TIMED_OUT: u64 = 3
+const RS_CANCELED: u64 = 4
+const RS_TRAPPED: u64 = 5
+
+// RaceOk state bits (stored atomically at offset 0):
+//   bit 0: RO_LEFT_ERR
+//   bit 1: RO_RIGHT_ERR
+//   bits 2..4: winner phase (RO_OPEN=0, RO_LEFT_OK=4, RO_RIGHT_OK=8, RO_BOTH_ERR=12,
+//                            RO_TIMED_OUT=16, RO_CANCELED=20, RO_TRAPPED=24)
+const RO_LEFT_ERR: u64 = 1
+const RO_RIGHT_ERR: u64 = 2
+const RO_ERR_MASK: u64 = 3
+const RO_PHASE_MASK: u64 = 28
+const RO_OPEN: u64 = 0
+const RO_LEFT_OK: u64 = 4
+const RO_RIGHT_OK: u64 = 8
+const RO_BOTH_ERR: u64 = 12
+const RO_TIMED_OUT: u64 = 16
+const RO_CANCELED: u64 = 20
+const RO_TRAPPED: u64 = 24
+
+@repr(.c)
+struct RaceCleanup {
+    previous: i64,
+    callback: i64,
+    context_address: i64,
+    kind: u32,
+    armed: u32,
+    race_state: i64,
+    is_ok_race: i64,
+}
+
+fn race_slot_cell[T](storage: i64) -> *mut Option[T] {
+    let mask = builtin.align_of[Option[T]]() - 1
+    return unsafe { ptr.from_addr[*mut Option[T]](builtin.lossy_to[usize]((storage + mask) & ~mask)) }
+}
+
+fn race_slot_new[T]() -> i64 {
+    let mask = builtin.align_of[Option[T]]() - 1
+    let storage = __alloc_state(builtin.size_of[Option[T]]() + mask)
+    assert_msg(storage != 0, "cannot allocate race slot")
+    let cell = race_slot_cell[T](storage)
+    unsafe { *cell = None }
+    return storage
+}
+
+fn race_slot_take[T](storage: i64) -> Option[T] {
+    let cell = race_slot_cell[T](storage)
+    let val = unsafe { *cell }
+    unsafe { *cell = None }
+    return move val
+}
+
+fn race_slot_destroy[T](storage: i64) -> void {
+    if storage == 0 { return }
+    let val = race_slot_take[T](storage)
+    __free_state(storage)
+    drop(move val)
+}
+
+fn race_state_new(left_scope: i64, right_scope: i64, bound_ns: i64) -> i64 {
+    let st = __alloc_state(RS_SIZE)
+    assert_msg(st != 0, "cannot allocate race state")
+    atomic_store_u64(builtin.lossy_to[usize](st), RS_OPEN, .Relaxed)
+    unsafe {
+        keel_completion_init(st + RS_COMP_OFF)
+        ptr_store[i64](st + RS_LEFT_SCOPE_OFF, 0, left_scope)
+        ptr_store[i64](st + RS_RIGHT_SCOPE_OFF, 0, right_scope)
+        ptr_store[i64](st + RS_BOUND_OFF, 0, bound_ns)
+    }
+    return st
+}
+
+@no_suspend
+fn race_cancel_other(st: i64, loser_off: i64) -> void {
+    let loser = unsafe { ptr_load[i64](st + loser_off, 0) }
+    if loser != 0 {
+        unsafe { keel_vthread_scope_cancel(loser) }
+    }
+}
+
+@no_suspend
+fn race_claim_winner(st: i64, winner: u64, loser_off: i64) -> bool {
+    let mut effective = winner
+    if winner == RS_LEFT || winner == RS_RIGHT {
+        let bound = unsafe { ptr_load[i64](st + RS_BOUND_OFF, 0) }
+        if bound != 0 && monotonic_now_ns() >= bound {
+            effective = RS_TIMED_OUT
+        }
+    }
+    let mut observed: u64 = 0
+    let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
+    if atomic_cmpxchg_u64_raw(builtin.lossy_to[usize](st), RS_OPEN, effective, out) {
+        if loser_off != 0 {
+            race_cancel_other(st, loser_off)
+        }
+        unsafe { keel_completion_signal(st + RS_COMP_OFF) }
+        return effective == winner
+    }
+    return false
+}
+
+fn race_cleanup_on_unwind(address: i64, _reason: i32) -> void {
+    let guard = unsafe { ptr_load[RaceCleanup](address, 0) }
+    __free_state(address)
+    if guard.race_state == 0 { return }
+    if guard.is_ok_race != 0 {
+        let mut observed: u64 = 0
+        let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
+        let mut cur = atomic_load_u64(builtin.lossy_to[usize](guard.race_state), .Acquire)
+        while (cur & RO_PHASE_MASK) == RO_OPEN {
+            let next = (cur & RO_ERR_MASK) | RO_TRAPPED
+            if atomic_cmpxchg_u64_raw(builtin.lossy_to[usize](guard.race_state), cur, next, out) {
+                race_cancel_other(guard.race_state, RS_LEFT_SCOPE_OFF)
+                race_cancel_other(guard.race_state, RS_RIGHT_SCOPE_OFF)
+                unsafe { keel_completion_signal(guard.race_state + RS_COMP_OFF) }
+                return
+            }
+            cur = observed
+        }
+    } else {
+        if race_claim_winner(guard.race_state, RS_TRAPPED, RS_LEFT_SCOPE_OFF) {
+            race_cancel_other(guard.race_state, RS_RIGHT_SCOPE_OFF)
+        }
+    }
+}
+
+fn race_push_trap_guard(st: i64, is_ok_race: bool) -> i64 {
+    let guard = __alloc_state(builtin.size_of[RaceCleanup]())
+    if guard == 0 { return 0 }
+    unsafe {
+        ptr_store[RaceCleanup](guard, 0, RaceCleanup {
+            previous: 0, callback: 0, context_address: 0, kind: 0, armed: 0,
+            race_state: st, is_ok_race: if is_ok_race { 1 } else { 0 }
+        })
+    }
+    let entry: extern "C" fn(i64, i32) -> void = |ctx_addr: i64, reason: i32| {
+        race_cleanup_on_unwind(ctx_addr, reason)
+    }
+    unsafe {
+        ptr_store[extern "C" fn(i64, i32) -> void](guard, 0, entry)
+        let code = ptr_load[i64](guard, 0)
+        keel_cleanup_push(guard, 0, code, guard)
+    }
+    return guard
+}
+
+fn race_pop_trap_guard(guard: i64) -> void {
+    if guard == 0 { return }
+    unsafe { keel_cleanup_pop(guard) }
+    __free_state(guard)
+}
+
+/// Runs `left` and `right` concurrently, cancels the losing branch as soon as
+/// the first branch completes, and drains both branches before returning.
+@scoped(left, right)
+@callback_send(left, right)
+@callback_sync(left, right)
+pub fn race[A: Send, B: Send](
+    mgr: TaskMgr,
+    limit: Deadline,
+    move left: once fn() -> A,
+    move right: once fn() -> B,
+) -> Result[Race2[A, B], RaceErr] {
+    if is_cancelled() { return Err(RaceErr.Canceled) }
+    let bound = effective_deadline_ns(limit)
+    if bound != 0 && monotonic_now_ns() >= bound { return Err(RaceErr.TimedOut) }
+
+    let left_scope = unsafe { keel_vthread_scope_create(mgr.handle, bound) }
+    if left_scope == 0 { return Err(RaceErr.Spawn(SpawnErr.ShuttingDown)) }
+    let right_scope = unsafe { keel_vthread_scope_create(mgr.handle, bound) }
+    if right_scope == 0 {
+        unsafe { keel_vthread_scope_destroy(left_scope) }
+        return Err(RaceErr.Spawn(SpawnErr.ShuttingDown))
+    }
+
+    let Some(start) = Completion.try_create() else {
+        unsafe {
+            keel_vthread_scope_destroy(left_scope)
+            keel_vthread_scope_destroy(right_scope)
+        }
+        return Err(RaceErr.Spawn(SpawnErr.Overloaded))
+    }
+
+    let st = race_state_new(left_scope, right_scope, bound)
+    let left_slot = race_slot_new[A]()
+    let right_slot = race_slot_new[B]()
+
+    let left_job: scoped send once fn() -> void = move || {
+        start.wait() catch {
+            if race_claim_winner(st, RS_CANCELED, RS_RIGHT_SCOPE_OFF) {}
+            return
+        }
+        if is_cancelled() || atomic_load_u64(builtin.lossy_to[usize](st), .Acquire) != RS_OPEN {
+            return
+        }
+        let guard = race_push_trap_guard(st, false)
+        let val = left()
+        race_pop_trap_guard(guard)
+        // Store before CAS so the winner slot is always initialized before the
+        // parent wakes and drains. Only a single writer ever touches left_slot.
+        let cell = race_slot_cell[A](left_slot)
+        unsafe { *cell = Some(move val) }
+        if !race_claim_winner(st, RS_LEFT, RS_RIGHT_SCOPE_OFF) {
+            // Lost the race; parent will drain and destroy left_slot once.
+        }
+    }
+
+    let right_job: scoped send once fn() -> void = move || {
+        start.wait() catch {
+            if race_claim_winner(st, RS_CANCELED, RS_LEFT_SCOPE_OFF) {}
+            return
+        }
+        if is_cancelled() || atomic_load_u64(builtin.lossy_to[usize](st), .Acquire) != RS_OPEN {
+            return
+        }
+        let guard = race_push_trap_guard(st, false)
+        let val = right()
+        race_pop_trap_guard(guard)
+        let cell = race_slot_cell[B](right_slot)
+        unsafe { *cell = Some(move val) }
+        if !race_claim_winner(st, RS_RIGHT, RS_LEFT_SCOPE_OFF) {
+            // Lost the race; parent will drain and destroy right_slot once.
+        }
+    }
+
+    let mut left_s = TaskScope { handle: left_scope, manager: mgr.handle, guarded: true }
+    let mut right_s = TaskScope { handle: right_scope, manager: mgr.handle, guarded: true }
+
+    let l_res = left_s.spawn(move left_job)
+    match l_res {
+        Ok(_) => {},
+        Err(err) => {
+            start.complete()
+            left_s.handle = 0
+            right_s.handle = 0
+            unsafe {
+                keel_vthread_scope_destroy(left_scope)
+                keel_vthread_scope_destroy(right_scope)
+            }
+            start.destroy()
+            race_slot_destroy[A](left_slot)
+            race_slot_destroy[B](right_slot)
+            __free_state(st)
+            return Err(RaceErr.Spawn(err))
+        },
+    }
+
+    let r_res = right_s.spawn(move right_job)
+    match r_res {
+        Ok(_) => {},
+        Err(err) => {
+            unsafe { keel_vthread_scope_cancel(left_scope) }
+            start.complete()
+            left_s.handle = 0
+            right_s.handle = 0
+            unsafe {
+                keel_vthread_scope_destroy(left_scope)
+                keel_vthread_scope_destroy(right_scope)
+            }
+            start.destroy()
+            race_slot_destroy[A](left_slot)
+            race_slot_destroy[B](right_slot)
+            __free_state(st)
+            return Err(RaceErr.Spawn(err))
+        },
+    }
+    left_s.handle = 0
+    right_s.handle = 0
+
+    // Both branches are admitted; release them concurrently.
+    start.complete()
+
+    while atomic_load_u64(builtin.lossy_to[usize](st), .Acquire) == RS_OPEN {
+        let wait_st = unsafe {
+            keel_completion_wait(st + RS_COMP_OFF, keel_task_ambient_cancel(), bound)
+        }
+        if wait_st == 2 {
+            let _ = race_claim_winner(st, RS_CANCELED, RS_LEFT_SCOPE_OFF)
+            race_cancel_other(st, RS_RIGHT_SCOPE_OFF)
+            break
+        }
+        if wait_st == 3 {
+            let _ = race_claim_winner(st, RS_TIMED_OUT, RS_LEFT_SCOPE_OFF)
+            race_cancel_other(st, RS_RIGHT_SCOPE_OFF)
+            break
+        }
+    }
+
+    // Mandatory structured drainage: cancel and join BOTH scopes before
+    // releasing slots or returning so borrowed captures cannot dangle.
+    unsafe {
+        keel_vthread_scope_cancel(left_scope)
+        keel_vthread_scope_cancel(right_scope)
+        keel_vthread_scope_destroy(left_scope)
+        keel_vthread_scope_destroy(right_scope)
+    }
+    start.destroy()
+
+    let winner = atomic_load_u64(builtin.lossy_to[usize](st), .Acquire)
+    __free_state(st)
+
+    defer race_slot_destroy[A](left_slot)
+    defer race_slot_destroy[B](right_slot)
+
+    if winner == RS_LEFT {
+        match race_slot_take[A](left_slot) {
+            Some(move v) => { return Ok(Race2.Left(move v)) },
+            None => { return Err(RaceErr.Canceled) },
+        }
+    }
+    if winner == RS_RIGHT {
+        match race_slot_take[B](right_slot) {
+            Some(move v) => { return Ok(Race2.Right(move v)) },
+            None => { return Err(RaceErr.Canceled) },
+        }
+    }
+    if winner == RS_TIMED_OUT { return Err(RaceErr.TimedOut) }
+    if winner == RS_TRAPPED { return Err(RaceErr.Trapped) }
+    return Err(RaceErr.Canceled)
+}
+
+/// Homogeneous variant of `race`, returning the first terminal branch value.
+@scoped(left, right)
+@callback_send(left, right)
+@callback_sync(left, right)
+pub fn race_first[T: Send](
+    mgr: TaskMgr,
+    limit: Deadline,
+    move left: once fn() -> T,
+    move right: once fn() -> T,
+) -> Result[T, RaceErr] {
+    match race[T, T](mgr, limit, move left, move right) {
+        Ok(Race2.Left(move v)) => { return Ok(move v) },
+        Ok(Race2.Right(move v)) => { return Ok(move v) },
+        Err(err) => { return Err(err) },
+    }
+}
+
+/// Runs `left` and `right` concurrently, returning the first `Ok(v)` and
+/// canceling the loser. If both branches return `Err`, returns both errors in
+/// declaration order `(left_err, right_err)`.
+@scoped(left, right)
+@callback_send(left, right)
+@callback_sync(left, right)
+pub fn race_ok[T: Send, E: Send](
+    mgr: TaskMgr,
+    limit: Deadline,
+    move left: once fn() -> Result[T, E],
+    move right: once fn() -> Result[T, E],
+) -> Result[Result[T, (E, E)], RaceErr] {
+    if is_cancelled() { return Err(RaceErr.Canceled) }
+    let bound = effective_deadline_ns(limit)
+    if bound != 0 && monotonic_now_ns() >= bound { return Err(RaceErr.TimedOut) }
+
+    let left_scope = unsafe { keel_vthread_scope_create(mgr.handle, bound) }
+    if left_scope == 0 { return Err(RaceErr.Spawn(SpawnErr.ShuttingDown)) }
+    let right_scope = unsafe { keel_vthread_scope_create(mgr.handle, bound) }
+    if right_scope == 0 {
+        unsafe { keel_vthread_scope_destroy(left_scope) }
+        return Err(RaceErr.Spawn(SpawnErr.ShuttingDown))
+    }
+
+    let Some(start) = Completion.try_create() else {
+        unsafe {
+            keel_vthread_scope_destroy(left_scope)
+            keel_vthread_scope_destroy(right_scope)
+        }
+        return Err(RaceErr.Spawn(SpawnErr.Overloaded))
+    }
+
+    let st = race_state_new(left_scope, right_scope, bound)
+    let left_ok_slot = race_slot_new[T]()
+    let right_ok_slot = race_slot_new[T]()
+    let left_err_slot = race_slot_new[E]()
+    let right_err_slot = race_slot_new[E]()
+
+    let left_job: scoped send once fn() -> void = move || {
+        start.wait() catch {
+            let _ = atomic_fetch_or_u64(builtin.lossy_to[usize](st), RO_CANCELED)
+            unsafe { keel_completion_signal(st + RS_COMP_OFF) }
+            return
+        }
+        if is_cancelled() || (atomic_load_u64(builtin.lossy_to[usize](st), .Acquire) & RO_PHASE_MASK) != RO_OPEN {
+            return
+        }
+        let guard = race_push_trap_guard(st, true)
+        let res = left()
+        race_pop_trap_guard(guard)
+        match move res {
+            Ok(move v) => {
+                let bnd = unsafe { ptr_load[i64](st + RS_BOUND_OFF, 0) }
+                let win_phase = if bnd != 0 && monotonic_now_ns() >= bnd { RO_TIMED_OUT } else { RO_LEFT_OK }
+                let cell = race_slot_cell[T](left_ok_slot)
+                unsafe { *cell = Some(move v) }
+                let mut observed: u64 = 0
+                let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
+                let mut cur = atomic_load_u64(builtin.lossy_to[usize](st), .Acquire)
+                while (cur & RO_PHASE_MASK) == RO_OPEN {
+                    let next = (cur & RO_ERR_MASK) | win_phase
+                    if atomic_cmpxchg_u64_raw(builtin.lossy_to[usize](st), cur, next, out) {
+                        race_cancel_other(st, RS_RIGHT_SCOPE_OFF)
+                        unsafe { keel_completion_signal(st + RS_COMP_OFF) }
+                        return
+                    }
+                    cur = observed
+                }
+            },
+            Err(move e) => {
+                let cell = race_slot_cell[E](left_err_slot)
+                unsafe { *cell = Some(move e) }
+                let mut cur = atomic_fetch_or_u64(builtin.lossy_to[usize](st), RO_LEFT_ERR) | RO_LEFT_ERR
+                if (cur & RO_RIGHT_ERR) != 0 && (cur & RO_PHASE_MASK) == RO_OPEN {
+                    let mut observed: u64 = 0
+                    let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
+                    while (cur & RO_PHASE_MASK) == RO_OPEN {
+                        let next = (cur & RO_ERR_MASK) | RO_BOTH_ERR
+                        if atomic_cmpxchg_u64_raw(builtin.lossy_to[usize](st), cur, next, out) {
+                            unsafe { keel_completion_signal(st + RS_COMP_OFF) }
+                            return
+                        }
+                        cur = observed
+                    }
+                }
+            },
+        }
+    }
+
+    let right_job: scoped send once fn() -> void = move || {
+        start.wait() catch {
+            let _ = atomic_fetch_or_u64(builtin.lossy_to[usize](st), RO_CANCELED)
+            unsafe { keel_completion_signal(st + RS_COMP_OFF) }
+            return
+        }
+        if is_cancelled() || (atomic_load_u64(builtin.lossy_to[usize](st), .Acquire) & RO_PHASE_MASK) != RO_OPEN {
+            return
+        }
+        let guard = race_push_trap_guard(st, true)
+        let res = right()
+        race_pop_trap_guard(guard)
+        match move res {
+            Ok(move v) => {
+                let bnd = unsafe { ptr_load[i64](st + RS_BOUND_OFF, 0) }
+                let win_phase = if bnd != 0 && monotonic_now_ns() >= bnd { RO_TIMED_OUT } else { RO_RIGHT_OK }
+                let cell = race_slot_cell[T](right_ok_slot)
+                unsafe { *cell = Some(move v) }
+                let mut observed: u64 = 0
+                let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
+                let mut cur = atomic_load_u64(builtin.lossy_to[usize](st), .Acquire)
+                while (cur & RO_PHASE_MASK) == RO_OPEN {
+                    let next = (cur & RO_ERR_MASK) | win_phase
+                    if atomic_cmpxchg_u64_raw(builtin.lossy_to[usize](st), cur, next, out) {
+                        race_cancel_other(st, RS_LEFT_SCOPE_OFF)
+                        unsafe { keel_completion_signal(st + RS_COMP_OFF) }
+                        return
+                    }
+                    cur = observed
+                }
+            },
+            Err(move e) => {
+                let cell = race_slot_cell[E](right_err_slot)
+                unsafe { *cell = Some(move e) }
+                let mut cur = atomic_fetch_or_u64(builtin.lossy_to[usize](st), RO_RIGHT_ERR) | RO_RIGHT_ERR
+                if (cur & RO_LEFT_ERR) != 0 && (cur & RO_PHASE_MASK) == RO_OPEN {
+                    let mut observed: u64 = 0
+                    let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
+                    while (cur & RO_PHASE_MASK) == RO_OPEN {
+                        let next = (cur & RO_ERR_MASK) | RO_BOTH_ERR
+                        if atomic_cmpxchg_u64_raw(builtin.lossy_to[usize](st), cur, next, out) {
+                            unsafe { keel_completion_signal(st + RS_COMP_OFF) }
+                            return
+                        }
+                        cur = observed
+                    }
+                }
+            },
+        }
+    }
+
+    let mut left_s = TaskScope { handle: left_scope, manager: mgr.handle, guarded: true }
+    let mut right_s = TaskScope { handle: right_scope, manager: mgr.handle, guarded: true }
+
+    let l_res = left_s.spawn(move left_job)
+    match l_res {
+        Ok(_) => {},
+        Err(err) => {
+            start.complete()
+            left_s.handle = 0
+            right_s.handle = 0
+            unsafe {
+                keel_vthread_scope_destroy(left_scope)
+                keel_vthread_scope_destroy(right_scope)
+            }
+            start.destroy()
+            race_slot_destroy[T](left_ok_slot)
+            race_slot_destroy[T](right_ok_slot)
+            race_slot_destroy[E](left_err_slot)
+            race_slot_destroy[E](right_err_slot)
+            __free_state(st)
+            return Err(RaceErr.Spawn(err))
+        },
+    }
+
+    let r_res = right_s.spawn(move right_job)
+    match r_res {
+        Ok(_) => {},
+        Err(err) => {
+            unsafe { keel_vthread_scope_cancel(left_scope) }
+            start.complete()
+            left_s.handle = 0
+            right_s.handle = 0
+            unsafe {
+                keel_vthread_scope_destroy(left_scope)
+                keel_vthread_scope_destroy(right_scope)
+            }
+            start.destroy()
+            race_slot_destroy[T](left_ok_slot)
+            race_slot_destroy[T](right_ok_slot)
+            race_slot_destroy[E](left_err_slot)
+            race_slot_destroy[E](right_err_slot)
+            __free_state(st)
+            return Err(RaceErr.Spawn(err))
+        },
+    }
+    left_s.handle = 0
+    right_s.handle = 0
+
+    start.complete()
+
+    while (atomic_load_u64(builtin.lossy_to[usize](st), .Acquire) & RO_PHASE_MASK) == RO_OPEN {
+        let wait_st = unsafe {
+            keel_completion_wait(st + RS_COMP_OFF, keel_task_ambient_cancel(), bound)
+        }
+        if wait_st == 2 || wait_st == 3 {
+            let term = if wait_st == 3 { RO_TIMED_OUT } else { RO_CANCELED }
+            let mut observed: u64 = 0
+            let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
+            let mut cur = atomic_load_u64(builtin.lossy_to[usize](st), .Acquire)
+            while (cur & RO_PHASE_MASK) == RO_OPEN {
+                let next = (cur & RO_ERR_MASK) | term
+                if atomic_cmpxchg_u64_raw(builtin.lossy_to[usize](st), cur, next, out) {
+                    break
+                }
+                cur = observed
+            }
+            race_cancel_other(st, RS_LEFT_SCOPE_OFF)
+            race_cancel_other(st, RS_RIGHT_SCOPE_OFF)
+            break
+        }
+    }
+
+    // Drain both branches unconditionally before returning or dropping slots.
+    unsafe {
+        keel_vthread_scope_cancel(left_scope)
+        keel_vthread_scope_cancel(right_scope)
+        keel_vthread_scope_destroy(left_scope)
+        keel_vthread_scope_destroy(right_scope)
+    }
+    start.destroy()
+
+    let phase = atomic_load_u64(builtin.lossy_to[usize](st), .Acquire) & RO_PHASE_MASK
+    __free_state(st)
+
+    defer race_slot_destroy[T](left_ok_slot)
+    defer race_slot_destroy[T](right_ok_slot)
+    defer race_slot_destroy[E](left_err_slot)
+    defer race_slot_destroy[E](right_err_slot)
+
+    if phase == RO_LEFT_OK {
+        match race_slot_take[T](left_ok_slot) {
+            Some(move v) => { return Ok(Ok(move v)) },
+            None => { return Err(RaceErr.Canceled) },
+        }
+    }
+    if phase == RO_RIGHT_OK {
+        match race_slot_take[T](right_ok_slot) {
+            Some(move v) => { return Ok(Ok(move v)) },
+            None => { return Err(RaceErr.Canceled) },
+        }
+    }
+    if phase == RO_BOTH_ERR {
+        let l_err = race_slot_take[E](left_err_slot)
+        let r_err = race_slot_take[E](right_err_slot)
+        match (move l_err, move r_err) {
+            (Some(move le), Some(move re)) => { return Ok(Err((move le, move re))) },
+            _ => { return Err(RaceErr.Canceled) },
+        }
+    }
+    if phase == RO_TIMED_OUT { return Err(RaceErr.TimedOut) }
+    if phase == RO_TRAPPED { return Err(RaceErr.Trapped) }
+    return Err(RaceErr.Canceled)
+}

@@ -1,0 +1,516 @@
+//! Comprehensive verification for KOV-2183B:
+//! TaskResultCell[T], JoinHandle[T] / ScopedJoinHandle[T], JoinSet[T],
+//! concurrent race / race_first / race_ok, and public Supervisor.
+//! verify_cmd: "${KOVA_BIN:-./build/kova}" test --verify-llvm --sanitize=mem tests/task/kov2183b_structured_concurrency_test.kova
+
+package tests.task.kov2183b
+
+import std.collections.{Vec}
+import std.sync.{Channel}
+import std.sync.atomic.{SyncAtomicI64, SyncMemoryOrder}
+import std.task.{
+    AdoptErr, JoinErr, JoinHandle, JoinSet, JoinSetPoll, Race2, RaceErr,
+    RestartConfig, RestartPolicy, ScopedJoinHandle, SpawnErr, Supervisor,
+    SupervisorPolicy, SupervisorReport, TaskMgr, TaskScope, WaitErr,
+    cancel_current, is_canceled, monotonic_now_ns, race, race_first, race_ok,
+    with_cancel_shield,
+}
+import std.time.{Deadline, Duration}
+
+@unique
+struct DropProbe {
+    id: i64,
+    drops: SyncAtomicI64,
+}
+
+impl Drop for DropProbe {
+    fn drop(move self) -> void {
+        let _ = self.drops.fetch_add(1, SyncMemoryOrder.AcqRel)
+    }
+}
+
+@repr(.c, align: 64)
+struct Aligned64 {
+    tag: i64,
+    val: i64,
+}
+
+fn spin_ms(ms: i64) -> void {
+    let target = monotonic_now_ns() + ms * 1000000
+    while monotonic_now_ns() < target {}
+}
+
+@test("JoinHandle success, non-copy, overaligned, try_join, join_until retry")
+fn test_join_handle_basics() {
+    let mgr = TaskMgr.isolated(2, 16)
+    defer mgr.destroy()
+
+    let h = mgr.spawn_handle(move || { return 42 }) catch { assert_msg(false, "spawn_handle failed"); return }
+    match h.join() {
+        Ok(v) => assert_eq(v, 42),
+        Err(_) => assert_msg(false, "expected Ok(42)"),
+    }
+
+    // Non-copy String payload
+    let hs = mgr.spawn_handle(move || { return "kov2183b" }) catch { assert_msg(false, "spawn_handle failed"); return }
+    match hs.join() {
+        Ok(s) => assert_eq(s, "kov2183b"),
+        Err(_) => assert_msg(false, "expected Ok(kov2183b)"),
+    }
+
+    // Over-aligned 64-byte payload
+    let ha = mgr.spawn_handle(move || { return Aligned64 { tag: 7, val: 999 } }) catch { assert_msg(false, "spawn_handle failed"); return }
+    match ha.join() {
+        Ok(a) => {
+            assert_eq(a.tag, 7)
+            assert_eq(a.val, 999)
+        },
+        Err(_) => assert_msg(false, "expected aligned payload"),
+    }
+
+    // try_join pending -> join_until timeout returns handle -> release gate -> join succeeds
+    let gate = Channel[i64].new(1)
+    defer gate.destroy()
+    let hg = mgr.spawn_handle(move || {
+        let _ = gate.recv()
+        return 123
+    }) catch { assert_msg(false, "spawn_handle failed"); return }
+
+    let hg2 = match hg.try_join() {
+        Err(move back) => move back,
+        Ok(_) => {
+            assert_msg(false, "expected pending handle from try_join")
+            return
+        },
+    }
+    let hg3 = match hg2.join_until(Deadline.after(Duration.from_ms(15))) {
+        Err((move back, WaitErr.TimedOut)) => move back,
+        _ => {
+            assert_msg(false, "expected TimedOut returning handle")
+            return
+        },
+    }
+    assert(!hg3.is_finished())
+    assert(gate.send(1).is_ok())
+    match hg3.join() {
+        Ok(v) => assert_eq(v, 123),
+        Err(_) => assert_msg(false, "expected Ok(123) after gate release"),
+    }
+}
+
+@test("JoinHandle cancel, abort, cancel-on-drop, detach, and DropProbe exactness")
+fn test_join_handle_cancel_drop_detach() {
+    let mgr = TaskMgr.isolated(2, 16)
+    defer mgr.destroy()
+    let drops = SyncAtomicI64.new(0)
+
+    // Cancel wakes a parked child
+    let rx_gate = Channel[i64].new(1)
+    defer rx_gate.destroy()
+    let hc = mgr.spawn_handle(move || {
+        let _ = rx_gate.recv()
+        return 1
+    }) catch { assert_msg(false, "spawn_handle failed"); return }
+    hc.cancel()
+    match hc.join() {
+        Err(JoinErr.Canceled) => {},
+        _ => assert_msg(false, "expected JoinErr.Canceled"),
+    }
+
+    // DropProbe abandoned by drop-after-completion drops exactly once
+    let d1 = drops.retain()
+    let hd = mgr.spawn_handle(move || {
+        return DropProbe { id: 1, drops: d1 }
+    }) catch { assert_msg(false, "spawn_handle failed"); return }
+    while !hd.is_finished() { spin_ms(1) }
+    drop(move hd)
+    assert_eq(drops.load(SyncMemoryOrder.Acquire) catch { -1 }, 1)
+
+    // Drop-on-parked task cancels without hanging
+    let parked_gate = Channel[i64].new(1)
+    defer parked_gate.destroy()
+    let started_gate = Channel[i64].new(1)
+    defer started_gate.destroy()
+    let saw_cancel = SyncAtomicI64.new(0)
+    let sc = saw_cancel.retain()
+    let hp = mgr.spawn_handle(move || {
+        let _ = started_gate.send(1)
+        let r = parked_gate.recv()
+        if r.is_err() {
+            with_cancel_shield(Duration.from_ms(100), || {
+                let _ = sc.fetch_add(1, SyncMemoryOrder.AcqRel)
+            })
+        }
+        return 0
+    }) catch { assert_msg(false, "spawn_handle failed"); return }
+    assert(started_gate.recv().is_ok())
+    drop(move hp)
+    assert(mgr.join(Deadline.after(Duration.from_ms(2000))))
+    assert_eq(saw_cancel.load(SyncMemoryOrder.Acquire) catch { -1 }, 1)
+
+    // Detach lets child finish naturally and discards DropProbe once
+    let detached_done = SyncAtomicI64.new(0)
+    let dd = detached_done.retain()
+    let d2 = drops.retain()
+    let hdet = mgr.spawn_handle(move || {
+        spin_ms(10)
+        let _ = dd.fetch_add(1, SyncMemoryOrder.AcqRel)
+        return DropProbe { id: 2, drops: d2 }
+    }) catch { assert_msg(false, "spawn_handle failed"); return }
+    hdet.detach()
+    assert(mgr.join(Deadline.after(Duration.from_ms(2000))))
+    assert_eq(detached_done.load(SyncMemoryOrder.Acquire) catch { -1 }, 1)
+    assert_eq(drops.load(SyncMemoryOrder.Acquire) catch { -1 }, 2)
+}
+
+@test("ScopedJoinHandle inside TaskScope: success, cancel, drop-cancels")
+fn test_scoped_join_handle() {
+    let mgr = TaskMgr.isolated(2, 16)
+    defer mgr.destroy()
+    let drops = SyncAtomicI64.new(0)
+    let s = TaskScope.new(mgr, Deadline.none())
+    defer s.destroy()
+
+    let h1 = s.spawn_handle(move || { return 10 }) catch { assert_msg(false, "spawn_handle failed"); return }
+    let d1 = drops.retain()
+    let h2 = s.spawn_handle(move || { return DropProbe { id: 10, drops: d1 } }) catch { assert_msg(false, "spawn_handle failed"); return }
+    match h1.join() {
+        Ok(v) => assert_eq(v, 10),
+        Err(_) => assert_msg(false, "expected Ok(10)"),
+    }
+    // Wait for h2 to publish, then drop ScopedJoinHandle: value must drop once.
+    while !h2.is_finished() { spin_ms(1) }
+    drop(move h2)
+    assert(s.join().is_ok())
+    assert_eq(drops.load(SyncMemoryOrder.Acquire) catch { -1 }, 1)
+}
+
+@test("JoinSet 100 concurrent tasks, partial drain + abort_all, respawn, drop cleanup")
+fn test_join_set_full_lifecycle() {
+    let mgr = TaskMgr.isolated(4, 128)
+    defer mgr.destroy()
+
+    // 1. 100 concurrent tasks
+    let js = JoinSet[i64].new(mgr)
+    assert(js.is_empty())
+    assert_eq(js.len(), 0)
+    let mut i: i64 = 0
+    while i < 100 {
+        let v = i
+        assert(js.spawn(move || { return v * 2 }).is_ok())
+        i += 1
+    }
+    assert_eq(js.len(), 100)
+    let mut sum: i64 = 0
+    let mut count: i64 = 0
+    while true {
+        match js.join_next() {
+            Ok(Some(Ok(v))) => {
+                sum += v
+                count += 1
+            },
+            Ok(None) => { break },
+            _ => {
+                assert_msg(false, "unexpected JoinSet outcome")
+                break
+            },
+        }
+    }
+    assert_eq(count, 100)
+    assert_eq(sum, 9900)
+    assert(js.is_empty())
+    match js.try_join_next() {
+        JoinSetPoll.Empty => {},
+        _ => assert_msg(false, "expected Empty"),
+    }
+    js.shutdown()
+
+    // 2. Partial drain + abort_all + subsequent spawn works!
+    let gate = Channel[i64].new(8)
+    defer gate.destroy()
+    let js2 = JoinSet[i64].new(mgr)
+    let mut k: i64 = 0
+    while k < 5 {
+        assert(js2.spawn(move || {
+            let _ = gate.recv()
+            return 1
+        }).is_ok())
+        k += 1
+    }
+    js2.abort_all()
+    let mut canceled_n: i64 = 0
+    while true {
+        match js2.join_next() {
+            Ok(Some(Err(JoinErr.Canceled))) => { canceled_n += 1 },
+            Ok(None) => { break },
+            _ => {
+                assert_msg(false, "expected canceled outcomes after abort_all")
+                break
+            },
+        }
+    }
+    assert_eq(canceled_n, 5)
+    // Spawning after abort_all must succeed on a fresh scope generation
+    assert(js2.spawn(move || { return 777 }).is_ok())
+    match js2.join_next() {
+        Ok(Some(Ok(v))) => assert_eq(v, 777),
+        _ => assert_msg(false, "expected Ok(777) after abort_all"),
+    }
+    js2.shutdown()
+
+    // 3. Drop cleanup cancels and drains parked children cleanly
+    let drop_gate = Channel[i64].new(4)
+    defer drop_gate.destroy()
+    let drops = SyncAtomicI64.new(0)
+    {
+        let js3 = JoinSet[DropProbe].new(mgr)
+        let d_a = drops.retain()
+        let d_b = drops.retain()
+        assert(js3.spawn(move || {
+            return DropProbe { id: 1, drops: d_a }
+        }).is_ok())
+        assert(js3.spawn(move || {
+            let _ = drop_gate.recv()
+            return DropProbe { id: 2, drops: d_b }
+        }).is_ok())
+        // Wait briefly so first task publishes unconsumed DropProbe
+        spin_ms(10)
+    }
+    let dropped_cnt = drops.load(SyncMemoryOrder.Acquire) catch { -1 }
+    assert(dropped_cnt >= 1)
+}
+
+@test("race and race_first cancel slow loser and drain before returning")
+fn test_race_and_race_first() {
+    let mgr = TaskMgr.isolated(4, 32)
+    defer mgr.destroy()
+
+    let loser_cleaned = SyncAtomicI64.new(0)
+    let lc = loser_cleaned.retain()
+    let slow_gate = Channel[i64].new(1)
+    defer slow_gate.destroy()
+    let loser_started = Channel[i64].new(1)
+    defer loser_started.destroy()
+
+    let res = race[i64, i64](
+        mgr,
+        Deadline.none(),
+        move || {
+            let _ = loser_started.recv()
+            return 42
+        },
+        move || {
+            let _ = loser_started.send(1)
+            let _ = slow_gate.recv()
+            with_cancel_shield(Duration.from_ms(100), || {
+                spin_ms(25)
+                let _ = lc.fetch_add(1, SyncMemoryOrder.AcqRel)
+            })
+            return 99
+        },
+    )
+    match res {
+        Ok(Race2.Left(v)) => {
+            assert_eq(v, 42)
+            // Loser cleanup MUST already be finished when race returns!
+            assert_eq(loser_cleaned.load(SyncMemoryOrder.Acquire) catch { -1 }, 1)
+        },
+        Ok(Race2.Right(v)) => assert_eq(v, 99),
+        Err(_) => assert_msg(false, "expected race winner"),
+    }
+
+    // Parent scope cancellation cancels BOTH race branches and drains them before returning
+    let pc_gate = Channel[i64].new(2)
+    defer pc_gate.destroy()
+    let pc_started = Channel[i64].new(2)
+    defer pc_started.destroy()
+    let pc_cleaned = SyncAtomicI64.new(0)
+    let pcc1 = pc_cleaned.retain()
+    let pcc2 = pc_cleaned.retain()
+    let parent_scope = TaskScope.new(mgr, Deadline.none())
+    defer parent_scope.destroy()
+    let p_handle = parent_scope.handle()
+    let saw_parent_cancel = SyncAtomicI64.new(0)
+    let spc = saw_parent_cancel.retain()
+    assert(parent_scope.spawn(move || {
+        let r = race[i64, i64](
+            mgr,
+            Deadline.none(),
+            move || {
+                let _ = pc_started.send(1)
+                let _ = pc_gate.recv()
+                with_cancel_shield(Duration.from_ms(100), || {
+                    let _ = pcc1.fetch_add(1, SyncMemoryOrder.AcqRel)
+                })
+                return 1
+            },
+            move || {
+                let _ = pc_started.send(2)
+                let _ = pc_gate.recv()
+                with_cancel_shield(Duration.from_ms(100), || {
+                    let _ = pcc2.fetch_add(1, SyncMemoryOrder.AcqRel)
+                })
+                return 2
+            },
+        )
+        match r {
+            Err(RaceErr.Canceled) => {
+                with_cancel_shield(Duration.from_ms(100), || {
+                    let _ = spc.fetch_add(1, SyncMemoryOrder.AcqRel)
+                })
+            },
+            _ => {},
+        }
+    }).is_ok())
+    assert(pc_started.recv().is_ok())
+    assert(pc_started.recv().is_ok())
+    p_handle.cancel()
+    let _ = parent_scope.join()
+    assert_eq(saw_parent_cancel.load(SyncMemoryOrder.Acquire) catch { -1 }, 1)
+    assert_eq(pc_cleaned.load(SyncMemoryOrder.Acquire) catch { -1 }, 2)
+
+    // race_first homogeneous
+    let rf = race_first[i64](
+        mgr,
+        Deadline.none(),
+        move || {
+            spin_ms(30)
+            return 1
+        },
+        move || { return 2 },
+    )
+    match rf {
+        Ok(v) => assert(v == 1 || v == 2),
+        Err(_) => assert_msg(false, "expected race_first winner"),
+    }
+
+    // Timeout returns RaceErr.TimedOut and drains both branches
+    let to_gate = Channel[i64].new(2)
+    defer to_gate.destroy()
+    let rto = race[i64, i64](
+        mgr,
+        Deadline.after(Duration.from_ms(20)),
+        move || { let _ = to_gate.recv(); return 1 },
+        move || { let _ = to_gate.recv(); return 2 },
+    )
+    match rto {
+        Err(RaceErr.TimedOut) => {},
+        _ => assert_msg(false, "expected RaceErr.TimedOut"),
+    }
+}
+
+@test("race_ok returns first Ok and collects both Errs in declaration order")
+fn test_race_ok() {
+    let mgr = TaskMgr.isolated(4, 32)
+    defer mgr.destroy()
+
+    // Left returns Err immediately, Right returns Ok -> Ok(Ok(100))
+    let r1 = race_ok[i64, i64](
+        mgr,
+        Deadline.none(),
+        move || { return Err(11) },
+        move || {
+            spin_ms(10)
+            return Ok(100)
+        },
+    )
+    match r1 {
+        Ok(Ok(v)) => assert_eq(v, 100),
+        _ => assert_msg(false, "expected Ok(Ok(100))"),
+    }
+
+    // Both return Err -> Ok(Err((left_err, right_err))) in declaration order
+    let r2 = race_ok[i64, i64](
+        mgr,
+        Deadline.none(),
+        move || {
+            spin_ms(15)
+            return Err(1)
+        },
+        move || { return Err(2) },
+    )
+    match r2 {
+        Ok(Err((le, re))) => {
+            assert_eq(le, 1)
+            assert_eq(re, 2)
+        },
+        _ => assert_msg(false, "expected Ok(Err((1, 2)))"),
+    }
+}
+
+@test("Supervisor bounded restarts, exhaustion, adopt, and graceful shutdown")
+fn test_supervisor_policies_and_restarts() {
+    let mgr = TaskMgr.isolated(4, 32)
+    defer mgr.destroy()
+
+    // 1. Bounded OnFailure restart succeeds on attempt 3 (2 restarts)
+    let sup = Supervisor.new(mgr, SupervisorPolicy.CollectErrors) catch { assert_msg(false, "Supervisor.new failed"); return }
+    let attempts_ch = Channel[i64].new(8)
+    defer attempts_ch.destroy()
+    assert(attempts_ch.send(1).is_ok())
+    assert(attempts_ch.send(2).is_ok())
+    assert(attempts_ch.send(3).is_ok())
+    let cfg = RestartConfig.on_failure(3, 5000000000, 1000000)
+    assert(sup.spawn_supervised(cfg, move || {
+        let n = attempts_ch.recv() catch { 3 }
+        if n < 3 { return Err(n) }
+        return Ok(void)
+    }).is_ok())
+    let rep = sup.drain()
+    assert_eq(rep.completed, 1)
+    assert_eq(rep.restarts, 2)
+    assert(!rep.exhausted)
+
+    // 2. Restart-limit exhaustion marks report.exhausted and records error
+    let sup2 = Supervisor.new(mgr, SupervisorPolicy.CollectErrors) catch { assert_msg(false, "Supervisor.new failed"); return }
+    let fail_ch = Channel[i64].new(8)
+    defer fail_ch.destroy()
+    let cfg2 = RestartConfig.on_failure(2, 5000000000, 0)
+    assert(sup2.spawn_supervised(cfg2, move || {
+        let _ = fail_ch.send(1)
+        return Err(99)
+    }).is_ok())
+    let rep2 = sup2.drain()
+    let mut fail_cnt: i64 = 0
+    while fail_ch.try_recv().is_some() { fail_cnt += 1 }
+    assert_eq(fail_cnt, 3)
+    assert_eq(rep2.restarts, 2)
+    assert(rep2.exhausted)
+    assert_eq(rep2.trapped, 1)
+    assert_eq(rep2.errors.len(), 1)
+
+    // 3. Always policy stopped cleanly by stop() + drain()
+    let sup3 = Supervisor.new(mgr, SupervisorPolicy.IsolateFailures) catch { assert_msg(false, "Supervisor.new failed"); return }
+    let tick_ch = Channel[i64].new(128)
+    defer tick_ch.destroy()
+    let cfg3 = RestartConfig.always(100, 5000000000, 2000000)
+    assert(sup3.spawn_supervised(cfg3, move || {
+        let _ = tick_ch.send(1)
+        return Ok(void)
+    }).is_ok())
+    spin_ms(10)
+    sup3.stop()
+    sup3.stop() // idempotent
+    let rep3 = sup3.drain()
+    assert(tick_ch.try_recv().is_some())
+    assert_eq(rep3.canceled, 1)
+
+    // 4. adopt + wrong-manager rejection preserves handle + bounded Full rejection
+    let other_mgr = TaskMgr.isolated(1, 4)
+    defer other_mgr.destroy()
+    let sup4 = Supervisor.bounded(mgr, 1, SupervisorPolicy.IsolateFailures) catch { assert_msg(false, "Supervisor.bounded failed"); return }
+    let wrong = other_mgr.spawn_handle(move || { return 55 }) catch { assert_msg(false, "spawn_handle failed"); return }
+    let wrong_back = match sup4.adopt(move wrong) {
+        Err((move h, AdoptErr.WrongManager)) => move h,
+        _ => {
+            assert_msg(false, "expected WrongManager")
+            return
+        },
+    }
+    assert_eq(wrong_back.join() catch { -1 }, 55)
+
+    let ok_h = mgr.spawn_handle(move || { return 88 }) catch { assert_msg(false, "spawn_handle failed"); return }
+    assert(sup4.adopt(move ok_h).is_ok())
+    let rep4 = sup4.drain()
+    assert_eq(rep4.completed, 1)
+}
