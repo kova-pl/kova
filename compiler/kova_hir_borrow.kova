@@ -99,7 +99,7 @@ struct AssignmentReservation {
 fn empty_lifetime_event() -> HirLifetimeEvent {
     return HirLifetimeEvent {
         projection: 0, owner_field: 0, field_root: -1, line: 0, col: 0,
-        binding: -1, defines: false, reads: false, invalidates: false,
+        binding: -1, defines: false, partial: false, reads: false, invalidates: false,
     }
 }
 
@@ -587,7 +587,7 @@ fn collect_capture_sources(hir: TypedHir, bs: BorrowState, cap: HirCapture, owne
         collect_local_direct_owners(hir, bs, cap.local_id, sources)
         if sources.len() == 0 { push_unique_local_b(owners, cap.local_id) }
         for i in 0..sources.len() { push_unique_local_b(owners, sources.index_get(i)) }
-    } else if hir.pool.is_callable(cap.type_id) {
+    } else if type_may_hold_callable(hir, cap.type_id) {
         collect_local_direct_owners(hir, bs, cap.local_id, owners)
     }
 }
@@ -770,7 +770,7 @@ fn check_loan_exclusivity(hir: TypedHir, bs: BorrowState, closures: bool, blocks
                 let target = edges.index_get(e)
                 if active.index_get(target) == k { continue }
                 let next = events.index_get(target)
-                if next.binding == loan.holder && next.defines { continue }
+                if next.binding == loan.holder && next.defines && !next.partial { continue }
                 a_mut.index_set(target, k)
                 queue.push(target)
             }
@@ -920,7 +920,7 @@ fn check_loans_across_suspend(hir: TypedHir, bs: BorrowState,
                 let target = edges.index_get(e)
                 if active.index_get(target) == k { continue }
                 let next = bs.cfg_events.index_get(target)
-                if next.binding == loan.holder && next.defines { continue }
+                if next.binding == loan.holder && next.defines && !next.partial { continue }
                 a_mut.index_set(target, k)
                 queue.push(target)
             }
@@ -987,7 +987,7 @@ fn check_loans_across_suspend(hir: TypedHir, bs: BorrowState,
                 let target = edges.index_get(e)
                 if active.index_get(target) == mark { continue }
                 let next = bs.cfg_events.index_get(target)
-                if next.binding == plid && next.defines { continue }
+                if next.binding == plid && next.defines && !next.partial { continue }
                 a_mut.index_set(target, mark)
                 queue.push(target)
             }
@@ -2117,7 +2117,7 @@ fn check_mut_loan_across_suspend(blocks: DomainVec[HirSourceBlock], edges: Domai
                     let target = edges.index_get(e)
                     if active.index_get(target) == k { continue }
                     let next = events.index_get(target)
-                    if next.binding == loan.holder && next.defines { continue }
+                    if next.binding == loan.holder && next.defines && !next.partial { continue }
                     a_mut.index_set(target, k)
                     queue.push(target)
                 }
@@ -2808,7 +2808,7 @@ fn bool_evidence_b(hir: TypedHir, id: ExprId, condition: LocalId, evidence: i64)
 }
 
 fn branch_evidence_b(hir: TypedHir, sources: ReturnParamSources, e: HirExpr) -> i64 {
-    if (e.flags & AST_FLAG_LET_FORM) != 0 { return -1 }
+    if (e.flags & HIR_EFLAG_LET_FORM) != 0 { return -1 }
     return bool_evidence_b(hir, e.data0, sources.condition, sources.evidence)
 }
 
@@ -2824,7 +2824,7 @@ fn then_returns_b(hir: TypedHir, e: HirExpr) -> bool {
 fn if_param_sources_b(hir: TypedHir, sources: ReturnParamSources, e: HirExpr,
                       statement: bool, depth: i64) -> i64 {
     // if-let scrutinees are evaluated when binding the pattern.
-    if (e.flags & AST_FLAG_LET_FORM) == 0 {
+    if (e.flags & HIR_EFLAG_LET_FORM) == 0 {
         if stmt_expr_returns_param_mask_b(hir, sources, e.data0, depth + 1) < 0 { return -1 }
     } else if e.data3 == HIR_NONE { return -1 }
     let known = branch_evidence_b(hir, sources, e)
@@ -2882,7 +2882,7 @@ fn try_param_sources_b(hir: TypedHir, sources: ReturnParamSources, e: HirExpr, d
 }
 
 fn bind_if_let_sources(hir: TypedHir, sources: ReturnParamSources, e: HirExpr, depth: i64) -> bool {
-    if (e.flags & AST_FLAG_LET_FORM) != 0 && e.data3 != HIR_NONE {
+    if (e.flags & HIR_EFLAG_LET_FORM) != 0 && e.data3 != HIR_NONE {
         let sm = expr_param_source_mask_b(hir, sources, e.data0, depth + 1)
         if sm < 0 { return false }
         let plids = DomainVec[LocalId].with_capacity(4)
@@ -4612,7 +4612,7 @@ fn invalidate_manager_storage(hir: TypedHir, mut bs: BorrowState, recv: ExprId) 
         if bs.slot(owner) >= 0 {
             let _ = bs.emit_cfg_event(HirLifetimeEvent {
                 projection: 0, owner_field: 0, field_root: -1, line: 0, col: 0,
-                binding: hir_i64(owner), defines: false, reads: false, invalidates: true
+                binding: hir_i64(owner), defines: false, partial: false, reads: false, invalidates: true
             })
         }
         collect_local_direct_owners(hir, bs, owner, owners)
@@ -4988,7 +4988,7 @@ fn bs_bind_pat_locals_from_expr(hir: TypedHir, mut bs: BorrowState, pat_id: u32,
                     field_root: root, owner_field: field,
                     line: site.line, col: site.col,
                     binding: hir_i64(p_lid),
-                    defines: true,
+                    defines: true, partial: false,
                     reads: false,
                     invalidates: false,
                     projection: 0,
@@ -6695,7 +6695,7 @@ fn scan_sibling_arg_expr(hir: TypedHir, bs: BorrowState, call_span: AstSpan, exp
         return
     }
     if e.kind == HIR_EXPR_IF {
-        let is_let_form = (e.flags & AST_FLAG_LET_FORM) != 0 && e.data3 != HIR_NONE && hir_i64(e.data3) < hir.pats.len()
+        let is_let_form = (e.flags & HIR_EFLAG_LET_FORM) != 0 && e.data3 != HIR_NONE && hir_i64(e.data3) < hir.pats.len()
         let cond_consume = is_let_form && pat_has_explicit_move_unique_bind(hir, bs, e.data3)
         scan_sibling_arg_expr(hir, bs, call_span, e.data0, cond_consume, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
         if is_let_form {
@@ -8000,7 +8000,7 @@ fn borrow_use_local(hir: TypedHir, mut bs: BorrowState, lid: LocalId, span: AstS
         let _b = bs.emit_cfg_event(HirLifetimeEvent {
             line: span.line, col: span.col,
             binding: hir_i64(lid),
-            defines: false,
+            defines: false, partial: false,
             reads: false,
             invalidates: true,
             projection: 0, owner_field: 0, field_root: -1,
@@ -8009,7 +8009,7 @@ fn borrow_use_local(hir: TypedHir, mut bs: BorrowState, lid: LocalId, span: AstS
         let _b = bs.emit_cfg_event(HirLifetimeEvent {
             line: span.line, col: span.col,
             binding: hir_i64(lid),
-            defines: false,
+            defines: false, partial: false,
             reads: true,
             invalidates: false,
             projection: 0, owner_field: 0, field_root: -1,
@@ -8235,7 +8235,7 @@ fn commit_match_moves(hir: TypedHir, mut bs: BorrowState, source: ExprId, pat_id
                     let _ = bs.emit_cfg_event(HirLifetimeEvent {
                         binding: hir_i64(root.data0), invalidates: true,
                         projection: hir_i64(bs.field_names.index_get(fi)) + 1,
-                        owner_field: 0, field_root: -1, line: 0, col: 0, defines: false, reads: false,
+                        owner_field: 0, field_root: -1, line: 0, col: 0, defines: false, partial: false, reads: false,
                     })
                 }
             }
@@ -9029,7 +9029,7 @@ fn invalidate_call_argument(hir: TypedHir, mut bs: BorrowState, call: HirExpr,
             let _b = bs.emit_cfg_event(HirLifetimeEvent {
                 projection: match_place_projection(hir, eid),
                 owner_field: field, line: call.span.line, col: call.span.col,
-                binding: hir_i64(root), defines: false, reads: false, invalidates: true,
+                binding: hir_i64(root), defines: false, partial: false, reads: false, invalidates: true,
                 field_root: -1,
             })
         }
@@ -9236,13 +9236,13 @@ fn check_assignment_callback(hir: TypedHir, bs: BorrowState, id: ExprId) -> void
 }
 
 fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
-                          consume_value: bool, move_flag: u16) -> BorrowState {
+                          consume_value: bool, move_flag: u32) -> BorrowState {
     return borrow_walk_expr(hir, bs, expr_id, consume_value, move_flag, false)
 }
 
 // A transfer slot consumes even non-affine non-Copy projections such as String.
 fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
-                    consume_value: bool, move_flag: u16, transfer: bool) -> BorrowState {
+                    consume_value: bool, move_flag: u32, transfer: bool) -> BorrowState {
     if expr_id == HIR_NONE { return bs }
     let e = hir.exprs.index_get(hir_i64(expr_id))
 
@@ -9471,7 +9471,7 @@ fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                     }
                     let _ = bs.emit_cfg_event(HirLifetimeEvent {
                         line: e.span.line, col: e.span.col,
-                        binding: hir_i64(base.data0), defines: false, reads: !is_field_move,
+                        binding: hir_i64(base.data0), defines: false, partial: false, reads: !is_field_move,
                         invalidates: is_field_move, projection: hir_i64(e.data1) + 1,
                         owner_field: 0, field_root: -1,
                     })
@@ -9498,7 +9498,7 @@ fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                     let _b = bs.emit_cfg_event(HirLifetimeEvent {
                         line: e.span.line, col: e.span.col,
                         binding: hir_i64(base_root), projection: match_place_projection(hir, e.data0),
-                        defines: false,
+                        defines: false, partial: false,
                         reads: false,
                         invalidates: true,
                         owner_field: 0, field_root: -1,
@@ -9671,7 +9671,7 @@ fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                     let def_blk = inner.emit_cfg_event(HirLifetimeEvent {
                         projection: 0, owner_field: 0, field_root: -1, line: 0, col: 0,
                         binding: hir_i64(pm.local_id),
-                        defines: true,
+                        defines: true, partial: false,
                         reads: false,
                         invalidates: false
                     })
@@ -9782,7 +9782,7 @@ fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             let _b = bs.emit_cfg_event(HirLifetimeEvent {
                 line: e.span.line, col: e.span.col,
                 binding: hir_i64(root_row.data0),
-                defines: false,
+                defines: false, partial: false,
                 reads: false,
                 invalidates: true,
                 projection: 0, owner_field: 0, field_root: -1,
@@ -9990,7 +9990,7 @@ fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                     collect_local_direct_owners(hir, bs, target, owners)
                     let issued = bs.emit_cfg_event(HirLifetimeEvent {
                         projection: 0, owner_field: 0, field_root: -1, line: 0, col: 0,
-                        binding: hir_i64(target), defines: true, reads: false, invalidates: true
+                        binding: hir_i64(target), defines: true, partial: false, reads: false, invalidates: true
                     })
                     bs_record_loans_for_holder_list(hir, bs, target, owners, issued, expr_id, false)
                 }
@@ -10063,7 +10063,7 @@ fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                             let cblk = bs.emit_cfg_event(HirLifetimeEvent {
                                 line: e.span.line, col: e.span.col,
                                 binding: hir_i64(recv_root),
-                                defines: true,
+                                defines: true, partial: false,
                                 reads: false,
                                 invalidates: true,
                                 projection: 0, owner_field: 0, field_root: -1,
@@ -10207,7 +10207,7 @@ fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
     }
 
     if e.kind == HIR_EXPR_IF {
-        let is_let_form = (e.flags & AST_FLAG_LET_FORM) != 0 && e.data3 != HIR_NONE && hir_i64(e.data3) < hir.pats.len()
+        let is_let_form = (e.flags & HIR_EFLAG_LET_FORM) != 0 && e.data3 != HIR_NONE && hir_i64(e.data3) < hir.pats.len()
         let mut let_owns_scrutinee = true
         let mut move_on_success = false
         if is_let_form {
@@ -10765,7 +10765,7 @@ fn invalidate_loop_captures(mut bs: BorrowState, span: AstSpan) -> BorrowState {
     let header = bs.loop_stack.index_get(bs.loop_stack.len() - 1).header_block
     let end = bs.emit_cfg_event(HirLifetimeEvent {
         projection: 0, owner_field: 0, field_root: -1, line: 0, col: 0,
-        binding: -1, defines: false, reads: false, invalidates: false,
+        binding: -1, defines: false, partial: false, reads: false, invalidates: false,
     })
     for i in 0..bs.closure_loans.len() {
         let loan = bs.closure_loans.index_get(i)
@@ -10882,7 +10882,7 @@ fn end_local_storage(hir: TypedHir, mut bs: BorrowState, lid: LocalId, span: Ast
     if bs.loop_depth == 0 && bs.cfg_loans.len() == 0 { return bs }
     if local_is_descriptor_only(hir, lid) { return bs }
     let _ = bs.emit_cfg_event(HirLifetimeEvent {
-        binding: hir_i64(lid), defines: true, reads: false, invalidates: !borrowed,
+        binding: hir_i64(lid), defines: true, partial: false, reads: false, invalidates: !borrowed,
         projection: 0, owner_field: 0, field_root: -1, line: span.line, col: span.col
     })
     return bs
@@ -11203,7 +11203,7 @@ fn commit_assign_ownership(hir: TypedHir, mut bs: BorrowState, st: HirStmt) -> B
             let _b = bs.emit_cfg_event(HirLifetimeEvent {
                 projection: 0, owner_field: 0, field_root: -1, line: 0, col: 0,
                 binding: hir_i64(rhs.data0),
-                defines: false,
+                defines: false, partial: false,
                 reads: false,
                 invalidates: true
             })
@@ -11211,7 +11211,7 @@ fn commit_assign_ownership(hir: TypedHir, mut bs: BorrowState, st: HirStmt) -> B
         let def_blk = bs.emit_cfg_event(HirLifetimeEvent {
             projection: 0, owner_field: 0, field_root: -1, line: 0, col: 0,
             binding: hir_i64(lid),
-            defines: true,
+            defines: true, partial: false,
             reads: false,
             invalidates: true
         })
@@ -11296,6 +11296,9 @@ fn commit_assign_ownership(hir: TypedHir, mut bs: BorrowState, st: HirStmt) -> B
                     ni += 1
                 }
             }
+            let is_projected_assign = lhs.kind == HIR_EXPR_FIELD || lhs.kind == HIR_EXPR_INDEX || is_slice_mut_elem_store
+            let records_callable = type_may_hold_callable(hir, rhs.type_id)
+            let record_assign_def = has_new_owners || records_callable
             if is_borrow_store {
                 let projected = (lhs.kind == HIR_EXPR_INDEX || lhs.kind == HIR_EXPR_FIELD) &&
                     hir_type_contains_borrowed_slice(hir, rhs.type_id, 0)
@@ -11304,16 +11307,17 @@ fn commit_assign_ownership(hir: TypedHir, mut bs: BorrowState, st: HirStmt) -> B
             let assign_blk = bs.emit_cfg_event(HirLifetimeEvent {
                 projection: 0, owner_field: 0, field_root: -1, line: 0, col: 0,
                 binding: hir_i64(lhs_root),
-                defines: has_new_owners,
+                defines: record_assign_def,
+                partial: is_projected_assign,
                 reads: false,
                 invalidates: true
             })
             let _ = record_place_access(hir, bs, lhs_e, assign_blk, true)
-            if type_may_hold_callable(hir, rhs.type_id) {
+            if records_callable {
                 record_closure_loans(hir, bs, lhs_root, rhs_e, assign_blk)
             }
             if has_new_owners {
-                if prev_owners.len() > 0 {
+                if !is_projected_assign && prev_owners.len() > 0 {
                     let lhs_root_ty = hir.locals.index_get(hir_i64(lhs_root)).type_id
                     bs_record_loans_for_holder_list(hir, bs, lhs_root, prev_owners, assign_blk, HIR_NONE,
                         hir_type_is_mut_slice_view_depth(hir, lhs_root_ty, 0))
@@ -11362,7 +11366,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     let _b = bs.emit_cfg_event(HirLifetimeEvent {
                         line: st.span.line, col: st.span.col,
                         binding: hir_i64(init_row.data0),
-                        defines: false,
+                        defines: false, partial: false,
                         reads: false,
                         invalidates: true,
                         projection: 0, owner_field: 0, field_root: -1,
@@ -11434,7 +11438,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                         field_root: root, owner_field: field,
                         line: site.line, col: site.col,
                         binding: hir_i64(blid),
-                        defines: true,
+                        defines: true, partial: false,
                         reads: false,
                         invalidates: false,
                         projection: 0,
@@ -11633,7 +11637,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     let db = bs.emit_cfg_event(HirLifetimeEvent {
                         line: st.span.line, col: st.span.col,
                         binding: hir_i64(st.data3),
-                        defines: true,
+                        defines: true, partial: false,
                         reads: false,
                         invalidates: false,
                         projection: 0, owner_field: 0, field_root: -1,
@@ -11850,7 +11854,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
         if bs.closure_loans.len() > 0 && declared.len() > 0 && blk.scope_depth > 1 {
             let end = bs.emit_cfg_event(HirLifetimeEvent {
                 projection: 0, owner_field: 0, field_root: -1, line: 0, col: 0,
-                binding: -1, defines: false, reads: false, invalidates: false,
+                binding: -1, defines: false, partial: false, reads: false, invalidates: false,
             })
             for i in 0..declared.len() {
                 let lid = declared.index_get(i)
@@ -11938,7 +11942,7 @@ fn check_borrows(input: TypedHir, target: HirTargetLayout) -> TypedHir {
                     let pblk = bs.emit_cfg_event(HirLifetimeEvent {
                         line: f.span.line, col: f.span.col,
                         binding: hir_i64(pm.local_id),
-                        defines: true,
+                        defines: true, partial: false,
                         reads: false,
                         invalidates: false,
                         projection: 0, owner_field: 0, field_root: -1,
