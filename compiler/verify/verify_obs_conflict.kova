@@ -28,7 +28,7 @@
 //!      receipts MUST NOT clear quarantine.
 package stage1.verify.verify_obs_conflict
 
-import stage1.verify.evidence_graph.{VerificationEvidenceGraph, quarantine}
+import stage1.verify.evidence_graph.{VerificationEvidenceGraph, quarantine, pco_authorized}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import stage1.verify.verify_receipt.{
@@ -2992,6 +2992,17 @@ pub fn conflict_reconcile(
         }
     }
 
+    conflict_summarize(mut report)
+    return report
+}
+
+pub fn conflict_summarize(mut report: ConflictReconcileReport) -> void {
+    report.active_facts = 0
+    report.unaffected_active_facts = 0
+    report.quarantined_direct = 0
+    report.quarantined_transitive = 0
+    report.unverified_facts = 0
+    report.runtime_protections_intact = true
     let mut fi: i64 = 0
     while fi < report.ledger.facts.len() {
         let f = report.ledger.facts.index_get(fi)
@@ -3040,7 +3051,6 @@ pub fn conflict_reconcile(
         report.exit_code = VERIFY_CONFLICT_EXIT_OK
     }
 
-    return report
 }
 
 // ── JSON Serialization: Ledger, Effective Mode-A Facts, Report, Agent, Text ──
@@ -3554,6 +3564,23 @@ pub fn conflict_apply_graph(ledger: ConflictLedger, graph: VerificationEvidenceG
     let blocked = quarantine(graph, verified_maps)?
     for i in 0..ledger.facts.len() {
         let mut fact = ledger.facts.index_get(i)
+        if fact.pco_facts.len() > 0 && fact.status == "active" {
+            let mut authorized = false
+            for n in graph.nodes.as_slice() {
+                let binding = n.binding
+                if binding.operation_id == fact.fact_id && binding.build_id == fact.build_id &&
+                    binding.code_epoch == fact.build_generation && pco_authorized(graph,n.id,verified_maps) {
+                    authorized = true
+                    break
+                }
+            }
+            if !authorized {
+                fact.status = "quarantined_direct"
+                fact.quarantine_reason = "missing graph authorization " + graph.graph_digest
+                let _ = ledger.facts.set(i, fact)
+                continue
+            }
+        }
         for j in 0..blocked.len() {
             if !blocked[j] { continue }
             let b = graph.nodes[j].binding

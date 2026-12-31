@@ -96,7 +96,9 @@ import stage1.verify.verify_driver.{
 import stage1.verify.z3_runner.{VERIFY_STATUS_FAILED}
 import stage1.verify.verify_receipt.{parse_framework_evidence}
 import stage1.verify.evidence_fallback.{verify_is_rule_revoked}
+import stage1.verify.evidence_graph.{parse_graph}
 import stage1.verify.verify_obs_conflict.{
+    conflict_apply_graph, conflict_summarize,
     adjudicate_tripartite,
     ConflictLedger, KobsHeaderSummary, ObsObservationRecord, RecoveryReceiptInput,
     VERIFY_CONFLICT_EXIT_USAGE,
@@ -1857,6 +1859,7 @@ pub fn driver_verify_reconcile_usage() -> String {
         "transitive consumers while preserving verbatim witnesses and runtime protections;\n" +
         "and gate quarantine recovery on fresh post-fix verification receipts.\n\n" +
         "Options:\n" +
+        "  --evidence-graph <path>          Require a validated graph for PCO publication\n" +
         "  --ledger <path>                  Input conflict ledger JSON (kova.verify.conflict.ledger.v1)\n" +
         "  --receipt <path>                 Seed facts from kova verify receipt JSON (kova.verify.receipt.v1)\n" +
         "  --facts <path>                   Seed Mode-A facts from kova verify --emit-facts JSON (kova.verify.facts.v1)\n" +
@@ -1950,6 +1953,7 @@ fn driver_verify_reconcile_cli(argv: DomainVec[String], out: fn(String) -> bool,
     let mut output_format = "text"
     let mut json_output = false
     let mut format_explicit = false
+    let mut graph_path = ""
     let mut ledger_path = ""
     let mut receipt_path = ""
     let mut facts_path = ""
@@ -2003,6 +2007,13 @@ fn driver_verify_reconcile_cli(argv: DomainVec[String], out: fn(String) -> bool,
             output_format = val
             if val == "json" { json_output = true }
             continue
+        }
+        if arg == "--evidence-graph" || starts_with(arg, "--evidence-graph=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--evidence-graph")
+            if !ok || val == "" || graph_path != "" {
+                return driver_write("kova verify reconcile: expected one graph path\n", err, DRIVER_USAGE)
+            }
+            i = next_i; graph_path = val; continue
         }
         if arg == "--ledger" || starts_with(arg, "--ledger=") {
             let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--ledger")
@@ -2186,8 +2197,23 @@ fn driver_verify_reconcile_cli(argv: DomainVec[String], out: fn(String) -> bool,
         }
     }
 
-    let report = conflict_reconcile(ledger, observations, kobs_list, recoveries)
+    let mut report = conflict_reconcile(ledger, observations, kobs_list, recoveries)
     defer report.destroy()
+
+    if graph_path != "" {
+        let raw = driver_tool_read(graph_path) catch msg {
+            return driver_write("cannot read evidence graph: " + msg + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+        }
+        let graph = parse_graph(raw) catch msg {
+            return driver_write("invalid evidence graph: " + msg + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+        }
+        // No independently authenticated refinement maps are supplied by this CLI.
+        let maps: []String = []
+        conflict_apply_graph(report.ledger, graph, maps) catch msg {
+            return driver_write("graph admission failed: " + msg + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+        }
+        conflict_summarize(mut report)
+    }
 
     if out_ledger_path != "" {
         let lparent = host_path_dirname(out_ledger_path)
