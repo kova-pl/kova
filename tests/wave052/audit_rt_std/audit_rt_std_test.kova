@@ -13,6 +13,9 @@ import std.collections.{HashMap, Vec}
 import std.derive.{
     derive_json_from_typed, derive_json_to_string, derive_eq, json,
 }
+import rt.atomic.{atomic_load_u64, atomic_store_u64}
+import std.mem.{__alloc_state, __free_state}
+import std.time.{Deadline}
 import std.mem.buffer.{buffer_alloc, buffer_free}
 import std.obs.exporter.{
     BoundaryOp, CausalSliceView, IsolatedObsHub, ObsBatchView, ObsEmitMode, ObsEventRecord,
@@ -110,11 +113,50 @@ fn test_event_ring_multi_gap_and_wrap() {
         r16 = try_publish_ring_slot(r16, PrivacyClass.SafeMetadata, false).ring
         k += 1
     }
-    r16 = try_publish_ring_slot(r16, PrivacyClass.SafeMetadata, false).ring // drop 17
-    r16 = advance_consumer_cursor_to_seq(r16, 16 as u64, 0 as u64)
-    let p18 = try_publish_ring_slot(r16, PrivacyClass.SafeMetadata, false)
-    assert(p18.admitted && p18.assigned_seq == (18 as u64))
-    assert_eq(compute_ring_readable_window(p18.ring).oldest_seq, 18 as u64)
+    // Create 9 disjoint gap intervals without ever draining the ring empty:
+    // drop 17, read 1, publish 18, drop 19, ..., drop 33 (gap 9 overflows the 8-entry queue).
+    let mut g = 0
+    while g < 9 {
+        let d = try_publish_ring_slot(r16, PrivacyClass.SafeMetadata, false)
+        assert(!d.admitted)
+        r16 = d.ring
+        if g < 8 {
+            r16 = advance_consumer_cursor(r16, builtin.lossy_to[u64](g + 1))
+            let p = try_publish_ring_slot(r16, PrivacyClass.SafeMetadata, false)
+            assert(p.admitted)
+            r16 = p.ring
+        }
+        g += 1
+    }
+    // Queue overflowed on gap 9 (seq 33). Advancing to slot 16 (seq 18, still < 33) via
+    // advance_consumer_cursor_to_seq MUST NOT clear overflow uncertainty.
+    r16 = advance_consumer_cursor_to_seq(r16, 16 as u64, 18 as u64)
+    assert_eq(compute_ring_readable_window(r16).oldest_seq, 18 as u64)
+    assert(compute_ring_readable_window(r16).oldest_seq_exact)
+    // Slots 16..23 hold [18, 20, 22, 24, 26, 28, 30, 32]; all gaps up to 31 are
+    // tracked in the 8-entry queue, so advancing to slot 23 gives exact seq 32 (< 33),
+    // while keeping overflow latched because overflow_end_seq == 33!
+    r16 = advance_consumer_cursor(r16, 23 as u64)
+    let w_at_32 = compute_ring_readable_window(r16)
+    assert(w_at_32.oldest_seq_exact)
+    assert_eq(w_at_32.oldest_seq, 32 as u64)
+    // Supplying exact seq 32 (still <= overflow_end_seq 33) MUST keep overflow latched.
+    r16 = advance_consumer_cursor_to_seq(r16, 23 as u64, 32 as u64)
+    assert(compute_ring_readable_window(r16).oldest_seq_exact)
+    assert_eq(compute_ring_readable_window(r16).oldest_seq, 32 as u64)
+    // Publish seq 34 and advance to slot 24: step crosses untracked gap 33
+    // (>= overflow_first_seq), so oldest_seq MUST become uncertain (0, exact=false).
+    let p34 = try_publish_ring_slot(r16, PrivacyClass.SafeMetadata, false)
+    assert(p34.admitted && p34.assigned_seq == (34 as u64))
+    r16 = advance_consumer_cursor(p34.ring, 24 as u64)
+    let w_uncertain = compute_ring_readable_window(r16)
+    assert(!w_uncertain.oldest_seq_exact)
+    assert_eq(w_uncertain.oldest_seq, 0 as u64)
+    // Supplying exact seq 34 (> overflow_end_seq 33) recovers and clears overflow cleanly.
+    r16 = advance_consumer_cursor_to_seq(r16, 24 as u64, 34 as u64)
+    let w_recovered = compute_ring_readable_window(r16)
+    assert(w_recovered.oldest_seq_exact)
+    assert_eq(w_recovered.oldest_seq, 34 as u64)
 }
 
 // --- R-S4b: Bytes.to_str() OOM vs InvalidText separation ---
@@ -274,13 +316,16 @@ fn test_derive_json_single_pass() {
 
 // --- A8b: IsolatedObsHub honest NonBlocking vs Backpressure modes ---
 
-struct CountingExporter {}
+struct CountingExporter {
+    last_dropped: SharedHandle[u64],
+}
 
 impl ObsExporter for CountingExporter {
     @no_suspend
     fn name(self) -> String { return "counting" }
     @no_suspend
-    fn export_batch(mut self, _batch: ObsBatchView) -> Result[void, ObsExportErr] {
+    fn export_batch(mut self, batch: ObsBatchView) -> Result[void, ObsExportErr] {
+        let _ = self.last_dropped.try_with_lock(|mut d| -> void { d = batch.dropped_events })
         return Ok(void)
     }
     @no_suspend
@@ -291,10 +336,19 @@ impl ObsExporter for CountingExporter {
     fn flush(mut self) -> Result[void, ObsExportErr] { return Ok(void) }
 }
 
-@test("A8b: IsolatedObsHub try_emit/NonBlocking and emit/Backpressure both behave honestly")
+impl Drop for CountingExporter {
+    fn drop(move self) -> void {
+        let CountingExporter { last_dropped: move d } = move self
+        d.drop()
+    }
+}
+
+@test("A8b: IsolatedObsHub try_emit/NonBlocking accounts contention drops in stats and ObsBatchView")
 fn test_obs_exporter_emit_modes() {
+    let seen_dropped = SharedHandle[u64].new(0 as u64)
+    defer seen_dropped.drop()
     let mut hub = IsolatedObsHub.new(16)
-    let worker = hub.add_sink(CountingExporter {}, 16, ObsOverflowPolicy.DropNewest)
+    let worker = hub.add_sink(CountingExporter { last_dropped: seen_dropped.clone_handle() }, 16, ObsOverflowPolicy.DropNewest)
     let t = TaskId.from_parts(7, 1)
     let ev1 = ObsEventRecord.boundary_event(1, t, BoundaryOp.Io, "op", "nb", 1, 0, 1, 0)
     let out1 = hub.try_emit(ev1)
@@ -306,8 +360,35 @@ fn test_obs_exporter_emit_modes() {
     let out3 = hub.emit(ev3)
     assert(out3.admitted && out3.seq == (3 as u64))
     assert_eq(hub.dropped_events(), 0 as u64)
+
+    // Hold the sink queue lock on a separate worker thread and call try_emit():
+    // MUST drop immediately without blocking and propagate the drop to BOTH
+    // sink_stats() AND exported ObsBatchView.dropped_events!
+    let ev4 = ObsEventRecord.boundary_event(1, t, BoundaryOp.Io, "op", "contended", 4, 0, 4, 0)
+    let flags = __alloc_state(16)
+    assert(flags != 0)
+    defer __free_state(flags)
+    atomic_store_u64(builtin.lossy_to[usize](flags), 0, .Relaxed)
+    atomic_store_u64(builtin.lossy_to[usize](flags + 8), 0, .Relaxed)
+    let mgr = TaskMgr.isolated(1, 0)
+    defer mgr.destroy()
+    let holder = worker.clone_handle()
+    assert(mgr.spawn(move || {
+        let locked = holder.__hold_queue_lock_for_test(flags, flags + 8)
+        assert(locked)
+        holder.drop()
+    }).is_ok())
+    while atomic_load_u64(builtin.lossy_to[usize](flags), .Acquire) == 0 {}
+    let out4 = hub.try_emit(ev4)
+    assert(out4.admitted)
+    atomic_store_u64(builtin.lossy_to[usize](flags + 8), 1, .Release)
+    assert(mgr.join(Deadline.none()))
+    assert_eq(hub.dropped_events(), 1 as u64)
+    assert_eq(worker.stats().dropped_events, 1 as u64)
+
     let drained = worker.drain_once(8) catch { assert(false); return }
     assert_eq(drained, 3)
+    assert_eq(seen_dropped.with_lock(|mut d| -> u64 { return d }) catch { 99 as u64 }, 1 as u64)
     worker.drop()
     hub.drop()
 }
@@ -379,4 +460,30 @@ fn test_hashmap_entry_at_lazy_index() {
         m.drop()
     }
     assert_eq(unsafe { keel_rt_audit_live_handles() }, handles0)
+}
+
+@test("A8d: indexed alternating entry_at across large deleted interior range stays exact and bounded")
+fn test_hashmap_indexed_alternating_tombstone_gap() {
+    let mut m = HashMap[i64, i64].with_capacity(8192)
+    defer m.drop()
+    for i in 0..4096 {
+        let _ = m.insert(i, i * 3)
+    }
+    // Delete a large contiguous interior range [1..1900] while staying below
+    // auto-compaction threshold (1899 holes < 2197 live entries).
+    for i in 1..1900 {
+        let _ = m.remove(i)
+    }
+    assert(m.dense_holes_for_test() == 1899)
+    assert(m.build_rank_index())
+    let steps_before = m.dense_scan_steps_for_test()
+    for _iter in 0..256 {
+        let Some(e0) = m.entry_at(0) else { assert(false); return }
+        assert_eq(e0.key[0], 0)
+        let Some(e1) = m.entry_at(1) else { assert(false); return }
+        assert_eq(e1.key[0], 1900)
+        assert_eq(e1.value[0], 1900 * 3)
+    }
+    // Zero extra linear dense scans; adjacent rank falls back to map_rank_select after 8 probes.
+    assert_eq(m.dense_scan_steps_for_test(), steps_before)
 }

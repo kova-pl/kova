@@ -37,6 +37,10 @@ pub struct ProducerRingHeader {
     gap_q_len: u32,
     gap_q_overflowed: u32,
     gap_q_run_queued: u32,
+    gap_q_floor_uncertain: u32,
+    gap_q_pad: u32,
+    gap_q_overflow_first_seq: u64,
+    gap_q_overflow_end_seq: u64,
     gap_starts: [8]u64,
     gap_ends: [8]u64,
 }
@@ -56,6 +60,7 @@ pub struct RingReadableWindow {
     pub readable_count: u64,
     pub dropped_total: u64,
     pub has_gap: bool,
+    pub oldest_seq_exact: bool,
 }
 
 @pure
@@ -114,6 +119,10 @@ pub fn init_producer_ring_header(
         gap_q_len: builtin.lossy_to[u32](0),
         gap_q_overflowed: builtin.lossy_to[u32](0),
         gap_q_run_queued: builtin.lossy_to[u32](0),
+        gap_q_floor_uncertain: builtin.lossy_to[u32](0),
+        gap_q_pad: builtin.lossy_to[u32](0),
+        gap_q_overflow_first_seq: builtin.lossy_to[u64](0),
+        gap_q_overflow_end_seq: builtin.lossy_to[u64](0),
         gap_starts: [builtin.lossy_to[u64](0); 8],
         gap_ends: [builtin.lossy_to[u64](0); 8],
     }
@@ -183,13 +192,19 @@ pub fn try_publish_ring_slot(
                 next.gap_q_len = next.gap_q_len + builtin.lossy_to[u32](1)
                 next.gap_q_run_queued = builtin.lossy_to[u32](1)
             } else {
+                if next.gap_q_overflowed == builtin.lossy_to[u32](0) {
+                    next.gap_q_overflow_first_seq = seq
+                }
                 next.gap_q_overflowed = builtin.lossy_to[u32](1)
+                next.gap_q_overflow_end_seq = seq
                 next.gap_q_run_queued = builtin.lossy_to[u32](0)
             }
         } else if next.gap_q_run_queued != builtin.lossy_to[u32](0) && next.gap_q_len > builtin.lossy_to[u32](0) {
             let last = (next.gap_q_head + next.gap_q_len - builtin.lossy_to[u32](1)) % GAP_QUEUE_CAP
             let last_idx = builtin.to[i64](last)
             next.gap_ends[last_idx] = seq
+        } else if next.gap_q_overflowed != builtin.lossy_to[u32](0) {
+            next.gap_q_overflow_end_seq = seq
         }
         next.last_gap_end_seq = seq
         return RingPublishResult {
@@ -230,6 +245,17 @@ pub fn advance_consumer_cursor(ring: ProducerRingHeader, slots_read: u64) -> Pro
             next.gap_q_len = builtin.lossy_to[u32](0)
             next.gap_q_overflowed = builtin.lossy_to[u32](0)
             next.gap_q_run_queued = builtin.lossy_to[u32](0)
+            next.gap_q_floor_uncertain = builtin.lossy_to[u32](0)
+            next.gap_q_overflow_first_seq = builtin.lossy_to[u64](0)
+            next.gap_q_overflow_end_seq = builtin.lossy_to[u64](0)
+            next.consumer_slots_read = slots_read
+            return next
+        }
+        if next.gap_q_floor_uncertain != builtin.lossy_to[u32](0) {
+            // Already past the first untracked gap; keep oldest_seq marked unknown
+            // until the ring drains or advance_consumer_cursor_to_seq supplies the
+            // actual sequence read from the backing slot.
+            next.readable_seq_floor = builtin.lossy_to[u64](0)
             next.consumer_slots_read = slots_read
             return next
         }
@@ -237,6 +263,12 @@ pub fn advance_consumer_cursor(ring: ProducerRingHeader, slots_read: u64) -> Pro
         let mut seq = next.readable_seq_floor
         while steps > builtin.lossy_to[u64](0) {
             seq = seq + builtin.lossy_to[u64](1)
+            if next.gap_q_overflowed != builtin.lossy_to[u32](0) && seq >= next.gap_q_overflow_first_seq {
+                next.gap_q_floor_uncertain = builtin.lossy_to[u32](1)
+                next.readable_seq_floor = builtin.lossy_to[u64](0)
+                next.consumer_slots_read = slots_read
+                return next
+            }
             if next.gap_q_len > builtin.lossy_to[u32](0) {
                 let head_idx = builtin.to[i64](next.gap_q_head)
                 if next.gap_starts[head_idx] == seq {
@@ -264,7 +296,8 @@ pub fn advance_consumer_cursor_to_seq(
     next_oldest_seq: u64,
 ) -> ProducerRingHeader {
     let mut next = ring
-    if slots_read > next.consumer_slots_read && slots_read <= next.producer_slots_written {
+    let can_recover_current = slots_read == next.consumer_slots_read && next.gap_q_floor_uncertain != builtin.lossy_to[u32](0)
+    if (slots_read > next.consumer_slots_read || can_recover_current) && slots_read <= next.producer_slots_written {
         next.consumer_slots_read = slots_read
         if slots_read == next.producer_slots_written {
             next.readable_seq_floor = builtin.lossy_to[u64](0)
@@ -272,8 +305,12 @@ pub fn advance_consumer_cursor_to_seq(
             next.gap_q_len = builtin.lossy_to[u32](0)
             next.gap_q_overflowed = builtin.lossy_to[u32](0)
             next.gap_q_run_queued = builtin.lossy_to[u32](0)
+            next.gap_q_floor_uncertain = builtin.lossy_to[u32](0)
+            next.gap_q_overflow_first_seq = builtin.lossy_to[u64](0)
+            next.gap_q_overflow_end_seq = builtin.lossy_to[u64](0)
         } else {
             next.readable_seq_floor = next_oldest_seq
+            next.gap_q_floor_uncertain = builtin.lossy_to[u32](0)
             while next.gap_q_len > builtin.lossy_to[u32](0) {
                 let head_idx = builtin.to[i64](next.gap_q_head)
                 if next.gap_ends[head_idx] < next_oldest_seq {
@@ -283,8 +320,12 @@ pub fn advance_consumer_cursor_to_seq(
                     break
                 }
             }
-            if next.gap_q_len == builtin.lossy_to[u32](0) && next.gap_q_overflowed != builtin.lossy_to[u32](0) {
+            // Only clear overflow once the exact consumer cursor has moved strictly
+            // past the last untracked dropped sequence number.
+            if next.gap_q_overflowed != builtin.lossy_to[u32](0) && next_oldest_seq > next.gap_q_overflow_end_seq {
                 next.gap_q_overflowed = builtin.lossy_to[u32](0)
+                next.gap_q_overflow_first_seq = builtin.lossy_to[u64](0)
+                next.gap_q_overflow_end_seq = builtin.lossy_to[u64](0)
             }
         }
     }
@@ -296,12 +337,14 @@ pub fn advance_consumer_cursor_to_seq(
 @no_suspend
 pub fn compute_ring_readable_window(ring: ProducerRingHeader) -> RingReadableWindow {
     let count = ring.producer_slots_written - ring.consumer_slots_read
+    let uncertain = count > builtin.lossy_to[u64](0) && ring.gap_q_floor_uncertain != builtin.lossy_to[u32](0)
     return RingReadableWindow {
-        oldest_seq: if count > builtin.lossy_to[u64](0) { ring.readable_seq_floor } else { builtin.lossy_to[u64](0) },
+        oldest_seq: if count > builtin.lossy_to[u64](0) && !uncertain { ring.readable_seq_floor } else { builtin.lossy_to[u64](0) },
         newest_committed_seq: ring.committed_seq,
         readable_count: count,
         dropped_total: ring.dropped_ring_full,
         has_gap: ring.dropped_ring_full > builtin.lossy_to[u64](0) || ring.gap_intervals_count > builtin.lossy_to[u64](0),
+        oldest_seq_exact: !uncertain,
     }
 }
 
