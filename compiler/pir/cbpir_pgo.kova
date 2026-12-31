@@ -18,6 +18,14 @@ import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 import std.internal.rt.{byte_slice_raw}
 
+pub const PGO_INIT: u8 = 1
+pub const PGO_INIT_IN_PLACE: u8 = 2
+pub const PGO_RAW_INIT: u8 = 3
+pub const PGO_VINIT: u8 = 4
+pub const PGO_SYNC_THUNK: u8 = 5
+pub const PGO_RESUME: u8 = 6
+pub const PGO_DESTROY: u8 = 7
+
 pub const PGO_FN_ENTRY: u8 = 1
 pub const PGO_COND_BRANCH: u8 = 2
 pub const PGO_SWITCH_CASE: u8 = 3
@@ -91,7 +99,7 @@ fn precedes(a: PgoFunction, b: PgoFunction) -> bool {
 fn describe(v: CbpirView, pkg: String, id: u32, meta: PgoDeclaration) -> Result[PgoFunction, String] {
     let fd = cbpir_view_func(v, id)?
     let p = cbpir_view_pod(v, fd.pod_index)?
-    if p.fn_id != id || meta.role > 7 || (meta.role != 0 && meta.parent == "") {
+    if p.fn_id != id || meta.role > PGO_DESTROY || (meta.role != 0 && meta.parent == "") {
         return Err("pgo: invalid declaration")
     }
     let symbol = pgo_link(v, id)?
@@ -199,9 +207,12 @@ fn enumerate(v: CbpirView, p: CbpirPod, idx: i64, mut cat: PgoCatalog) -> Result
     return Ok(void)
 }
 
-fn populate(v: CbpirView, metadata: DomainMap[i64, PgoDeclaration], mut cat: PgoCatalog) -> Result[void, String] {
+fn populate(v: CbpirView, allowed: Option[DomainVec[bool]], metadata: DomainMap[i64, PgoDeclaration], mut cat: PgoCatalog) -> Result[void, String] {
     let pkg = pgo_name(v, v.header.pkg_name_sym)?
     for i in 0..v.counts[6] {
+        if let Some(mask) = allowed {
+            if !mask.index_get(i) { continue }
+        }
         let id = builtin.lossy_to[u32](i)
         let fd = cbpir_view_func(v, id)?
         if pkg == "rt.obs.kpgo" || fd.pod_index == CBPIR_NONE || (fd.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) != 0 { continue }
@@ -227,9 +238,16 @@ fn populate(v: CbpirView, metadata: DomainMap[i64, PgoDeclaration], mut cat: Pgo
 }
 
 pub fn cbpir_pgo_catalog(blob: DomainBytes, metadata: DomainMap[i64, PgoDeclaration]) -> Result[PgoCatalog, String] {
-    let v = cbpir_validate_view(blob)?
+    return cbpir_pgo_catalog_view(cbpir_validate_view(blob)?, None, metadata)
+}
+
+pub fn cbpir_pgo_catalog_view(v: CbpirView, allowed: Option[DomainVec[bool]],
+                              metadata: DomainMap[i64, PgoDeclaration]) -> Result[PgoCatalog, String] {
+    if let Some(mask) = allowed {
+        if mask.len() != v.counts[6] { return Err("pgo: invalid reachability mask") }
+    }
     let mut cat = PgoCatalog { functions: DomainVec[PgoFunction].new(), sites: DomainVec[CbpirPgoSite].new(),
         permutation: DomainVec[u32].new(), digest: "", counters: 0 }
-    populate(v, metadata, mut cat) catch err { cat.destroy(); return Err(err) }
+    populate(v, allowed, metadata, mut cat) catch err { cat.destroy(); return Err(err) }
     return Ok(cat)
 }
