@@ -1,14 +1,22 @@
 # RT053 native runtime acceptance
 
-**Native correctness passed on this host. Release certification remains open.**
-The median run exceeded 1 ms at p99.9 for both channel return and timer firing
-error. The fixed-rate run did not calibrate 70% utilization. Herd7 was unavailable.
+**The native suites passed. Performance certification failed.** At the
+calibrated 70% load point, p99.9 internal return exceeded 1 ms for both
+MPMC and timers at every worker count. The historical L0 throughput ratio
+also fell below 97% in each short run.
+
+[Machine-readable results](rt053-apple-m2-max.json) include all 35 calibration
+trials, 32 measured processes, per-run nearest-rank p50, p99 and p99.9,
+CPU windows and 144 gate results. The runner returned exit code 1 with
+104 failed checks, including missing measurement conditions. A passing
+individual numeric comparison in this file cannot establish a release gate.
 
 ## Verification
 
-Apple M2 Max, macOS 27.0.1 (26A434), arm64, Apple Clang 21.0.0.
-Release builds used Ninja and a prebuilt Stage-1 compiler. Tests enabled
-`KOVA_RT053_TEST_HOOKS`. The measured benchmark disabled it.
+Apple M2 Max, 12 physical cores, macOS 27.0.1 (26A434), arm64, Apple Clang
+21.0.0, Ninja Release, prebuilt Stage-1. Tests used runtime test hooks.
+Benchmark builds disabled them. The machine had no affinity or workload
+isolation. No Stage-1 link was needed.
 
 | Suite | Passed | Failed | Skipped |
 | --- | ---: | ---: | ---: |
@@ -16,108 +24,147 @@ Release builds used Ninja and a prebuilt Stage-1 compiler. Tests enabled
 | ASan + UBSan | 31 | 0 | 0 |
 | TSan | 31 | 0 | 0 |
 
-These are 27 slice cases and four existing runtime regressions per configuration.
-The integration and shutdown tests also passed ten consecutive TSan repetitions
-each during development. The normal `libkova_rt_sys.a` had zero duplicate
-defined global symbols according to `nm -gU`.
+Each suite comprises 27 slice cases and four existing regressions.
+Fairness, integration and shutdown each passed ten further consecutive
+TSan runs. Removing direct-slot service in an isolated build tripped the
+precise sleeper's bounded-turn assertion. Reverting deque service in a
+second build tripped the forced-ingress test. A local PAL override that
+reported millisecond precision passed shutdown and integration. Native
+MSVC and non-Apple platforms remain unverified.
 
-The sanitizer builds recompiled the native C runtime and instrumented the C
-tests. Generated Kova objects and the reused runtime core archive have unverified
-coverage. The native mail wrapper annotates each node's publication and receipt
-for TSan across the generated consumer. These runs cannot certify the entire
-mixed-language runtime or establish leak freedom on every path. Android and
-Wasm were not built.
+Both sanitizer manifests report incomplete mixed-language coverage.
+The C tests and native providers were instrumented. Coverage of generated
+Kova objects and the reused core archive remains unverified. The native
+mail wrapper annotates publication and receipt for TSan across the
+generated consumer.
 
-The Herd7 manifest covers 17 ordered models and 17 positive controls in S1–S8.
-S0 covers ABI checks. Local validation checked all 18 source files and generated
-16 additional weakened variants. **Zero observations were verified.** Strict
-mode failed because no herd7 executable was present on PATH, in Homebrew, or in
-a local opam switch.
+The Stage-1 boundary audit passed. The C++ guard counted 15,143 lines
+against 15,466. On this host, `nm -gU` found no duplicate globals in
+`libkova_rt_sys.a`. The normal, sanitizer and benchmark runtime archive
+pairs had zero duplicate strong definitions. Generated Kova helpers use
+coalescible weak definitions and ASan emits a common registration symbol.
 
-## Open-loop measurements
+The Herd7 runner validated 34 projections, including the weakened controls.
+The shutdown control relaxes the drain load while retaining the registration
+guard and reference RMWs. Herd7 was unavailable. **Zero observations were
+verified.** The manifest check exited 77.
 
-[Per-run results and summary statistics](rt053-apple-m2-max.json) record seven
-fresh processes per workload. Each used one worker, a one-second warmup and six
-measured seconds. There was no CPU affinity or host isolation. The table shows
-the median of seven nearest-rank run quantiles in microseconds. The last column
-is the median absolute deviation of the seven p99.9 values.
+## Open-loop results
 
-| Interval | p50 | p99 | p99.9 | p99.9 MAD |
-| --- | ---: | ---: | ---: | ---: |
-| Producer lateness | 0 | 55 | 4,051 | 2,901 |
-| Channel issue to receive | 6 | 112 | 2,345 | 2,229 |
-| Scheduled arrival to receive | 6 | 308 | 9,511 | 5,952 |
-| Precise timer firing after deadline | 3 | 443 | 2,352 | 2,231 |
+An independent producer issues consecutive event IDs to a capacity-64
+MPMC channel at absolute times `start + floor(id × 10^9 / rate)`. Late
+offers keep their original schedule. The channel workload runs one
+receiver and ten continuously runnable CPU tasks per worker. The timer
+workload uses 16 receivers per worker, capped at 128, with the same CPU
+pressure. Each accepted timer request parks its receiver until 250 µs
+after receipt. The raw deadline therefore excludes queueing before the
+sleep. The JSON also reports scheduled arrival to receipt and to timer
+resumption, which include producer delay and queueing.
 
-A dedicated thread scheduled 20,000 arrivals per second at absolute 50 µs
-intervals. It issued every event, catching up after delays without waiting for
-responses. Each event offered an ID to a capacity-64 MPMC channel and armed
-a separate remote precise timer for 250 µs after the arm timestamp. Ten
-continuously runnable cooperative CPU tasks competed with one managed receiver.
-Each hog recorded CPU work in every measured second.
+Each worker count and workload has its own capacity estimate. A sustainable
+trial completed at least 99% of offers within the probe window. The runner
+searched for an overloaded rate no more than 25% above a sustainable rate,
+then offered 70% of that sustainable rate. This operational definition
+estimates throughput from one-second probes. It does not measure CPU
+utilization. The short probes were sensitive to host load.
 
-- Of 840,000 arrivals, 18,691 were issued at least one period late.
-- The channel accepted and delivered 835,307 events and rejected 4,693.
-  Latency quantiles include successful deliveries only. They include both
-  immediate buffered receives and parked-task resumes.
-- All 840,000 timers fired, with zero rejections and zero early firings.
-  The endpoint is the worker callback, before any subsequent task resume.
+The table uses microseconds. The channel columns cover the interactive
+workload. The timer columns cover the separate timer workload. Internal
+return is T7 minus T1. Channel settlement to resume starts at the winning
+Wait Core transition T2. Timer lateness ends at continuation resumption T7.
+The observer reads completed samples before recycling. Immediate buffered
+receives contribute to external latency and throughput only.
 
-The issue timestamp precedes the send. This is an externally observed return
-interval. It does not directly measure the internal T1–T7 histogram. The
-scheduled-arrival interval also includes producer lateness. Channel p99.9
-varied from 116 to 10,065 µs and timer p99.9 from 121 to 17,474 µs. This
-variation and the channel rejections limit conclusions about steady-state
-tails. The broader RFC workload, load sweep, and 60-second reference protocol
-remain unmeasured.
+| Workers | Channel/s | Timer/s | Channel internal p99 / p99.9 | Channel T7−T2 p99.9 | Timer internal p99 / p99.9 | Timer T7−deadline p99.9 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 49,000 | 28,000 | 171 / 1,133 | 1,132 | 786 / 2,483 | 4,983 |
+| 2 | 21,000 | 24,500 | 382 / 1,903 | 1,903 | 1,491 / 3,231 | 3,830 |
+| 4 | 8,750 | 24,500 | 1,238 / 3,925 | 3,925 | 3,474 / 6,175 | 6,890 |
+| 8 | 42,000 | 12,250 | 1,708 / 3,720 | 3,720 | 1,314 / 3,382 | 5,711 |
+
+Of 630,000 measured offers, 50,517 were at least one period late and
+11,942 sends were rejected. All 264,430 accepted timer requests produced
+resumed samples. There were zero early timers, precise capacity fallbacks,
+clock errors or dropped samples in the measured runs. Each latency run
+had fewer than 100,000 resumed samples. The JSON retains rejection and
+producer-lateness counts separately. Percentiles describe accepted work.
 
 ## CPU fairness and throughput
 
-For a saturated comparison the receiver was replaced with an equally runnable
-probe alongside the ten hogs. Each turn performed 4,096 dependent unsigned
-multiply-adds and yielded. A batch was assigned to its start window. The L1
-run used eleven equal-weight sibling groups. Jain's index uses each actor's
-measured thread CPU time inside the batches, excluding scheduler time.
-Across 42 one-second windows its median was **0.9999995515**, with a minimum
-of **0.999998994** and a maximum of **0.999999695**. These were seven separate
-six-second intervals. A continuous 30-second fairness trial remains open.
+CPU actors execute 4,096 dependent unsigned multiply-adds and yield.
+A window receives the thread CPU time spent inside each batch that
+started in that second. Weighted Jain uses group CPU divided by configured
+weight before computing the index. The priority run uses high, normal
+and background lanes within one group. Share error is the largest
+relative deviation from the target over the measured interval.
 
-| Same-build path | Median batches/s | MAD batches/s |
-| --- | ---: | ---: |
-| L0 unmanaged | 191,711.333 | 4,278.000 |
-| L1 managed | 163,113.667 | 5,839.667 |
+| Workers | Median weighted Jain 1:2:4 | Worst group error | Worst priority 4:3:1 error | L1 reduction vs L0 | Candidate / pinned L0 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.9999987 | 0.19% | 1.26% | 12.22% | 96.45% |
+| 2 | 0.9999961 | 0.40% | 1.90% | 39.05% | 96.29% |
+| 4 | 0.9999874 | 0.47% | 2.13% | 73.45% | 91.75% |
+| 8 | 0.9999786 | 0.46% | 1.62% | 85.55% | 86.52% |
 
-The throughput reduction was **14.917%**, computed as 100 × (1 − L1/L0) from
-the medians. The order alternated between repetitions. This comparison uses
-the same runtime binary and work in both paths. It provides no historical
-regression measurement against revision `57ce2fa88`.
+Group and priority shares stayed within ±5% during these three-second
+intervals. The required continuous 30-second fairness measurement remains
+open. Same-build L0 and L1 compare unmanaged and managed batches including
+two CPU clock reads. The separate historical comparison links identical
+`rt053_l0.c` probes without those reads against `57ce2fa88` and
+`5544d1101`. The short comparisons show substantial multiworker throughput
+loss. One observation per configuration cannot estimate run-to-run variance.
 
-Initial smoke runs failed the interference check. A permanently runnable
-managed task could prevent queued peers from getting their first poll. The
-L1 smoke run then had Jain's index 0.090909091. The scheduler now checks the
-oldest deque entry periodically before selecting managed work. The new
-`rt053_fair` regression failed before that change and passed in all three
-configurations afterward. The tables use the corrected scheduler.
+## Scope and reproduction
 
-## Reproduction
+The scoped certification checks require ten seconds of warmup, 60 seconds
+of measurement, seven independent repetitions, at least 100,000 resumed
+samples per latency run at calibrated 70% load, and a matched historical
+pair. The runner checks each run's tails, reporting the worst alongside
+the limit. It tests 150 µs at p99 and 500 µs at p99.9 for MPMC and timers,
+and strict sub-millisecond p99.9 internal return and deadline-to-resume.
+It also checks sample integrity and CPU pressure. Full RFC 053 certification
+requires additional evidence for compact channels, FD, offload, TPC, overload
+progress, metering, allocations and the remaining scheduler workloads.
 
-Set `KOVA_STAGE1_COMPILER` to the prebuilt compiler and provide the LLVM and
-LLD CMake package paths for the local installation. Run from the checkout root.
+The recorded run used one repetition, one second of warmup and three
+measured seconds. To reproduce it on macOS, set `b` outside the checkout
+and `KOVA_STAGE1_COMPILER` to a compatible prebuilt compiler. Run from the
+candidate source tree.
 
 ```sh
-b=/tmp/bld-rt-s8
 export KOVA_CGU_JOBS=2
-python3 -B scripts/verify_rt053.py --build-dir "$b"
-cmake -S . -B "$b/bench" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DKOVA_RT053_TESTS=ON -DKOVA_RT053_TEST_HOOKS=OFF \
-  -DKEEL_PREBUILT_STAGE1_COMPILER="$KOVA_STAGE1_COMPILER" \
-  -DKEEL_PREBUILT_RUNTIME_CORE_DIR="$b/normal" \
-  -DLLVM_DIR=/opt/homebrew/opt/llvm@23/lib/cmake/llvm \
-  -DLLD_DIR=/opt/homebrew/opt/lld@23/lib/cmake/lld
-cmake --build "$b/bench" -j 6 --target rt053_bench
+python3 -B scripts/verify_rt053.py --build-dir "$b" --compiler "$KOVA_STAGE1_COMPILER"
+python3 -B tests/herd7/rt053/run.py --all --require-positive-controls
+python3 -B -m unittest tests/tooling/test_bench_rt053.py
+
+configure_runtime() {
+  cmake -S "$1" -B "$2" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DKEEL_PREBUILT_STAGE1_COMPILER="$KOVA_STAGE1_COMPILER" \
+    -DLLVM_DIR=/opt/homebrew/opt/llvm@23/lib/cmake/llvm \
+    -DLLD_DIR=/opt/homebrew/opt/lld@23/lib/cmake/lld "${@:3}"
+}
+configure_runtime . "$b/bench" -DKOVA_RT053_TESTS=ON -DKOVA_RT053_TEST_HOOKS=OFF \
+  -DKEEL_PREBUILT_RUNTIME_CORE_DIR="$b/normal"
+cmake --build "$b/bench" -j6 --target rt053_bench
+mkdir -p "$b/pinned-src"
+git archive 57ce2fa88 | tar -x -C "$b/pinned-src"
+configure_runtime "$b/pinned-src" "$b/pinned"
+cmake --build "$b/pinned" -j6 --target kova_rt kova_rt_core
+
+build_l0_probe() {
+  cc -O3 -DNDEBUG -std=gnu11 "-DRT053_REVISION=\"$3\"" -I"$2/runtime/abi/include" \
+    benchmarks/runtime/rt053_l0.c "$1"/libkova_{rt,rt_core,rt,crypto_rt}.a -o "$1/rt053_l0"
+}
+build_l0_probe "$b/pinned" "$b/pinned-src" 57ce2fa88
+build_l0_probe "$b/bench" . "$(git rev-parse --short HEAD)"
 python3 -B scripts/bench_rt053.py run --binary "$b/bench/rt053_bench" \
-  --output "$b/results.json"
-python3 -B tests/herd7/rt053/run.py --all --require-herd7 --require-positive-controls
+  --workers 1,2,4,8 --warmup-seconds 1 --seconds 3 --probe-seconds 1 \
+  --repetitions 1 --loads 70 --timer-us 250 --pinned-l0 "$b/pinned/rt053_l0" \
+  --candidate-l0 "$b/bench/rt053_l0" --certify --output "$b/result.json"
 ```
 
-Use `--require-herd7` on the verifier to make missing Herd7 fatal for automation.
+Use `--warmup-seconds 10 --seconds 60 --repetitions 7` for reference
+durations. The runner accepts `--loads 25,50,70,90,110` and
+`--timer-us 50,100,250,500,1500,5000`. The `calibrate` action saves
+the brackets for replay with `run --calibration FILE`. Unbracketed
+workloads fall back to a fixed rate with `load_pct` zero and fail the
+calibration check.
