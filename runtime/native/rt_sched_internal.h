@@ -98,6 +98,7 @@ typedef struct {
     keel_lightlock_t gate;
     atomic_bool has_tasks;
     _Atomic size_t len;
+    uint64_t incarnation;
     ready_task_t *head, *tail;
 } ready_queue_t;
 
@@ -221,6 +222,7 @@ typedef struct {
     ready_sched_t* sched;
     size_t index;
     keel_os_thread_t thread;
+    uint64_t deque_incarnation;
     _Alignas(KEEL_TASK_ENVELOPE_BYTES) kova_sched_deque_t deque;
     /* Only the owner consumes pinned work. External submissions and
      * deque overflow are stealable even while the target is busy. */
@@ -269,7 +271,6 @@ _Static_assert(_Alignof(ws_worker_t) == 64, "worker array alignment");
 
 struct ready_sched {
     admission_t admission;
-    uint64_t queue_incarnation;
     /* Both lists are protected by admission.gate. Active includes permits. */
     ready_task_t *active, *free_tasks;
     size_t cached_tasks;

@@ -128,7 +128,25 @@ static keel_task_stats_t admission_stats(admission_t* admission) {
 static bool ready_queue_init(ready_queue_t* queue) {
     atomic_init(&queue->has_tasks, false);
     atomic_init(&queue->len, 0u);
+    queue->incarnation = obs_next_incarnation();
     return keel_lightlock_init(&queue->gate);
+}
+
+// Called once after the destination accepts the admission, before the
+// release that makes the delivery ticket visible to a consumer.
+void kova_sched_observe_admission(ready_task_t* task, uint64_t queue, uint64_t depth) {
+    if (kova_obs_active()) {
+        obs_identity_v3_t child = obs_task_identity(task->task_id, NULL);
+        const keel_task_envelope_64b_t* parent = keel_obs_task_envelope_current();
+        if (parent) {
+            child.trace_id_hi = parent->trace_id_hi;
+            child.trace_id_lo = parent->trace_id_lo;
+            child.parent_span_id = parent->span_id;
+        }
+        task->delivery = obs_enqueue(child, queue, depth, task->admission_lane,
+                                     task->admission_start, 0, 0);
+    }
+    task->admission_start = 0;
 }
 
 void kova_sched_ready_push(ready_queue_t* queue, ready_task_t* task, bool at_head) {
@@ -142,6 +160,7 @@ void kova_sched_ready_push(ready_queue_t* queue, ready_task_t* task, bool at_hea
     else queue->tail = task;
     size_t prev_len = atomic_load_explicit(&queue->len, memory_order_relaxed);
     atomic_store_explicit(&queue->len, prev_len + 1u, memory_order_relaxed);
+    if (task->admission_start) kova_sched_observe_admission(task, queue->incarnation, prev_len + 1);
     if (was_empty) atomic_store_explicit(&queue->has_tasks, true, memory_order_release);
     keel_lightlock_unlock(&queue->gate);
 }
@@ -198,7 +217,6 @@ size_t kova_sched_ready_pop_batch(ready_queue_t* queue, ready_task_t** out,
 
 static bool ready_sched_init(ready_sched_t* sched, size_t max_tasks) {
     if (!kova_sched_admission_init(&sched->admission, max_tasks)) return false;
-    sched->queue_incarnation = obs_next_incarnation();
     ready_queue_t* queues[] = {&sched->injection, &sched->cleanup};
     size_t initialized = 0;
     for (; initialized < sizeof(queues) / sizeof(*queues); ++initialized)
@@ -312,18 +330,6 @@ static void ready_sched_commit_locked(ready_task_t* task) {
         task->sim_id = sched->admission.stats.spawned_total;
         ++sched->chaos->leaked_tasks;
         keel_sim_chaos_trace(sched->chaos, KEEL_CHAOS_SPAWN, task->sim_id, 0);
-    }
-    if (kova_obs_active()) {
-        uint64_t depth = task->admission_lane ? sched->cleanup.len : sched->injection.len;
-        obs_identity_v3_t child = obs_task_identity(task->task_id, NULL);
-        const keel_task_envelope_64b_t* parent = keel_obs_task_envelope_current();
-        if (parent) {
-            child.trace_id_hi = parent->trace_id_hi;
-            child.trace_id_lo = parent->trace_id_lo;
-            child.parent_span_id = parent->span_id;
-        }
-        task->delivery = obs_enqueue(child, sched->queue_incarnation, depth + 1, task->admission_lane,
-                                     task->admission_start, 0, 0);
     }
     if (task->admission_lane) kova_sched_ready_push(&sched->cleanup, task, false);
     else kova_sched_queue_task(sched, task);
@@ -456,6 +462,7 @@ static bool worker_init(ws_worker_t* worker, ready_sched_t* sched, size_t index,
     worker->deque.slots = calloc(capacity, sizeof(*worker->deque.slots));
     if (!worker->deque.slots) return false;
     worker->deque.mask = capacity - 1;
+    worker->deque_incarnation = obs_next_incarnation();
     worker->timer_wheel = keel_task_aligned_alloc(sizeof(*worker->timer_wheel));
     if (!worker->timer_wheel) goto fail_tw;
     memset(worker->timer_wheel, 0, sizeof(*worker->timer_wheel));

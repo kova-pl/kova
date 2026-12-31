@@ -684,8 +684,11 @@ uint64_t keel_local_sched_wakeup_gen(const keel_local_sched_t* manager) {
 
 void kova_sched_queue_task(ready_sched_t* sched, ready_task_t* task) {
     ws_worker_t* worker = current_worker;
-    if (worker && worker->sched == sched &&
-        kova_sched_deque_push(&worker->deque, (uintptr_t)task)) return;
+    if (worker && worker->sched == sched) {
+        if (task->admission_start) {
+            if (kova_sched_deque_admit(&worker->deque, (uintptr_t)task, worker->deque_incarnation)) return;
+        } else if (kova_sched_deque_push(&worker->deque, (uintptr_t)task)) return;
+    }
     kova_sched_ready_push(&sched->injection, task, false);
 }
 

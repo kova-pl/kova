@@ -354,6 +354,33 @@ static void legacy_bridge(void) {
     assert(records == 13 && obs_poll_omitted() == omitted + 1);
 }
 
+static void nested_spawn(void* arg) {
+    keel_ws_sched_t* pool = arg;
+    assert(!kova_obs_bind_v3(1, NULL));
+    static int count;
+    assert(!keel_ws_sched_spawn(pool, discard, &count));
+    assert(!keel_ws_sched_spawn(pool, discard, &count));
+}
+
+static void destinations(void) {
+    keel_ws_sched_t* pool = keel_ws_sched_create(1, 4);
+    assert(pool && !keel_ws_sched_spawn(pool, nested_spawn, pool));
+    assert(keel_ws_sched_wait_idle(pool, keel_monotonic_now_ns() + 5000000000ULL));
+    uint64_t queues[] = {pool->ready.injection.incarnation, pool->ready.workers[0].deque_incarnation};
+    assert(queues[0] && queues[1] && queues[0] != queues[1]);
+    keel_ws_sched_destroy(pool);
+    for (unsigned w = 0; w < 2; ++w) {
+        obs_segment_t* s = obs.writers[w].segments[0];
+        unsigned count = 0;
+        for (unsigned i = 0; i < s->frame.record_count; ++i) {
+            if (s->records[i].event_kind != OBS_ENQUEUE) continue;
+            assert(s->ext[i].resource_incarnation == queues[w]);
+            assert(s->records[i].arg0 == ++count);
+        }
+        assert(count == w + 1);
+    }
+}
+
 int main(void) {
     legacy_bridge();
     lifetime();
@@ -367,6 +394,9 @@ int main(void) {
     diagnostic_early_wake();
     heartbeat();
     verify();
+    kova_obs_ring_test_reset();
+    assert(!kova_obs_init_v3(&cfg, 124, NULL) && !kova_obs_bind_v3(0, NULL));
+    destinations();
     kova_obs_ring_test_reset();
     return 0;
 }
