@@ -25,7 +25,8 @@ import stage1.verify.smt_emit.{SmtParamInfo}
 import stage1.verify.verify_receipt.{VERIFY_VERIFIER_VERSION}
 import stage1.verify.z3_runner.{z3_probe_solver_version}
 import stage1.pir.pco_plan.{PcoContext, PcoEvidence}
-import stage1.pir.cbpir_emit.{pco_prepare, pco_site}
+import stage1.pir.cbpir_emit.{pco_prepare, pco_site, pco_take_managers}
+import stage1.pir.pco_manager.{private_manager_view, drop_manager_view, manager_physical_sites, has_manager}
 import stage1.verify.proof_api
 import stage1.verify.hir_to_smt.{hir_build_fn_vcs}
 import stage1.verify.z3_runner.{z3_run_smt2, VERIFY_STATUS_PROVED, VERIFY_STATUS_FAILED}
@@ -2400,10 +2401,16 @@ pub fn query_encode_with_plan(hir: TypedHir, paths: DomainVec[String], contracts
     }
     let mut view = hir
     view.attributes = attrs
+    let manager = has_manager(snapshot.rows)
+    if manager { private_manager_view(mut view) }
+    defer { if manager { drop_manager_view(view) } }
+    if manager && (contracts || !manager_release() || !pco_take_managers(hir, view, snapshot.context, snapshot.rows)) {
+        return Err("PCO: invalid or already consumed Manager guard")
+    }
     let blob = query_encode_pkg_cbpir_ext(view, paths, contracts)?
     // The marker alone must remain. Never claim an elision in the wrong
     // function, in an unlowered template, or in a dead HIR expression.
-    if attrs.len() != hir.attributes.len() + 1 {
+    if attrs.len() != hir.attributes.len() + 1 || (manager && !manager_physical_sites(hir, blob, snapshot.rows)) {
         blob.drop()
         return Err("PCO site was not consumed by its owning function")
     }
@@ -2478,8 +2485,9 @@ impl QueryDb {
         let ctx = self.query_proof_context(pid)
         let rows = DomainVec[PcoEvidence].new()
         defer rows.drop()
+        let release = !self.config().emit_contracts && manager_release()
         for body in he.hir.bodies {
-            build_prove_body(he.hir, ctx, body, solver, rows, !self.config().emit_contracts)
+            build_prove_body(he.hir, ctx, body, solver, rows, release)
         }
         if !self.publish_verifier_rows(pid, rows) { return 0 }
         return rows.len()
@@ -2596,7 +2604,6 @@ fn proof_key_less(a: String, b: String) -> bool { return str_less(a, b) }
 // There is no entry point accepting a deserialized certificate or outcome.
 fn prove_manager(hir: TypedHir, ctx: PcoContext, body: HirBody, guard: ManagerGuard,
                  solver: String) -> Result[PcoEvidence, String] {
-    if guard.rejection != "" { return Err(guard.rejection) }
     let f = hir.funcs.index_get(hir_i64(guard.provider))
     for c in hir.contracts {
         if c.owner_id == body.fn_id || c.owner_id == f.def_id {
@@ -2604,6 +2611,7 @@ fn prove_manager(hir: TypedHir, ctx: PcoContext, body: HirBody, guard: ManagerGu
             if c.owner_id == body.fn_id || c.kind != HIR_CONTRACT_ENSURES { return Err("provider_suspended") }
         }
     }
+    if guard.rejection != "" { return Err(guard.rejection) }
     let symbol = proof_symbol(hir, f)
     let graph = SemanticGraph.new()
     defer graph.destroy()
@@ -2626,7 +2634,12 @@ fn prove_manager(hir: TypedHir, ctx: PcoContext, body: HirBody, guard: ManagerGu
         hir.module.pkg_name, streams, false)
     defer proof.destroy()
     if proof.bundle.uses_builtin_assume || !proof.bundle.trusted_premises.is_empty() ||
-       !proof.bundle.used_axioms.is_empty() || !proof.bundle.debug_guards.is_empty() { return Err("trusted_dependency") }
+       !proof.bundle.used_axioms.is_empty() { return Err("trusted_dependency") }
+    // A runtime-checkable postcondition also has a debug guard. Its proof
+    // is mandatory below. No entry or trusted guard can act as an assumption.
+    for debug in proof.bundle.debug_guards {
+        if debug.kind != "ensures_debug_guard" { return Err("trusted_dependency") }
+    }
     let receipts = DomainVec[PremiseReceipt].new()
     defer receipts.drop()
     if proof.bundle.proof_mode != "exact" || proof.bundle.unsupported_reason != "" ||
@@ -2680,4 +2693,21 @@ fn prove_manager(hir: TypedHir, ctx: PcoContext, body: HirBody, guard: ManagerGu
         outcome: outcome, premises_consistent: consistent, contract_digest: provider.contract,
         provider_graph: env.dependency, provider_evidence: provider.evidence,
         cleanup_digest: query_hash_blake3_hex("no-cleanup/v1/" + guard.identity.path_digest + provider.implementation) })
+}
+
+// QueryDbConfig exposes the contract mode but only a salted digest of
+// backend flags. Fail closed outside a live, unsanitized release invocation.
+fn manager_release() -> bool {
+    let mut release = false
+    let mut live = false
+    let argc = unsafe { keel_argc() }
+    for i in 1..argc {
+        let arg = unsafe { keel_argv(i) }
+        if arg == "--" { break }
+        if starts_with(arg, "--sanitize") || starts_with(arg, "--pgo") { return false }
+        if arg == "--release" { release = true }
+        if arg == "--use-verified-facts=live" ||
+           (arg == "--use-verified-facts" && i + 1 < argc && unsafe { keel_argv(i + 1) } == "live") { live = true }
+    }
+    return release && live
 }

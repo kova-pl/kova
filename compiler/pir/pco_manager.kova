@@ -1,0 +1,135 @@
+//! The checked definition is never edited. A private copy of the HIR
+//! tables holds one specialization per physical proof site.
+package stage1.pir.pco_manager
+
+import stage1.abi_flags.{abi_hash_str}
+import stage1.kova_hir_model
+import stage1.kova_hir_pool.{HIR_NONE, HIR_TID_BOOL, hir_i64, hir_u32}
+import stage1.pir.cbpir_format
+import stage1.pir.manager_guard.{ManagerGuard}
+import stage1.pir.pco_verified_facts.{pco_hir_cbpir_link_sym}
+import stage1.pir.pco_plan.{PcoEvidence}
+import stage1.verify.proof_api.{manager_operation, predicate_name}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.bytes.{DomainBytes}
+
+pub fn has_manager(rows: DomainVec[PcoEvidence]) -> bool {
+    for row in rows {
+        if manager_operation(row.fact.fact_kind) != "" { return true }
+    }
+    return false
+}
+
+pub fn private_manager_view(mut view: TypedHir) {
+    view.funcs = view.funcs.clone()
+    view.bodies = view.bodies.clone()
+    view.blocks = view.blocks.clone()
+    view.exprs = view.exprs.clone()
+    view.stmts = view.stmts.clone()
+    view.extra_u32 = view.extra_u32.clone()
+    view.pool.strings = view.pool.strings.clone()
+    view.pool.sym_hashes = view.pool.sym_hashes.clone()
+}
+
+pub fn drop_manager_view(view: TypedHir) {
+    view.funcs.drop()
+    view.bodies.drop()
+    view.blocks.drop()
+    view.exprs.drop()
+    view.stmts.drop()
+    view.extra_u32.drop()
+    view.pool.strings.drop()
+    view.pool.sym_hashes.drop()
+}
+
+fn private_symbol(view: TypedHir, value: String) -> u32 {
+    let id = hir_u32(view.pool.strings.len())
+    view.pool.strings.push(value)
+    view.pool.sym_hashes.push(abi_hash_str(value))
+    return id
+}
+
+pub fn verified_link(row: PcoEvidence) -> String {
+    return "kova_fn_callee_verified_" + predicate_name(row.fact.site_key.fact_kind) + "_" + row.fact.site_key.format()
+}
+
+pub fn specialize_manager(view: TypedHir, guard: ManagerGuard, row: PcoEvidence) -> bool {
+    if !guard.side_effect_free || guard.rejection != "" || guard.site.format() != row.fact.site_key.format() { return false }
+    let link = verified_link(row)
+    for f in view.funcs {
+        if view.pool.sym_text(f.link_sym) == link || view.pool.sym_text(f.export_sym) == link { return false }
+    }
+    let mut call = view.exprs.index_get(hir_i64(guard.second))
+    if call.data0 != guard.provider { return false }
+    let mut callee = view.funcs.index_get(hir_i64(guard.provider))
+    let mut body = view.bodies.index_get(hir_i64(callee.body_id))
+    let mut block = view.blocks.index_get(hir_i64(body.root_block))
+    callee.def_id = hir_u32(view.funcs.len())
+    callee.body_id = hir_u32(view.bodies.len())
+    callee.name_sym = private_symbol(view, link)
+    callee.link_sym = callee.name_sym
+    callee.export_sym = HIR_NONE
+    callee.is_pub = false
+    callee.cbpir_flags = callee.cbpir_flags & ~(CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI)
+    body.fn_id = callee.def_id
+    body.body_id = callee.body_id
+    body.root_block = hir_u32(view.blocks.len())
+    block.block_id = body.root_block
+    // The entire eligible leaf is a pure Boolean check. Preserve the
+    // original parameter ABI, source span and return form.
+    let success = view.alloc_expr(HIR_EXPR_BOOL, 0, HIR_TID_BOOL, block.span, 1, 0, 0, 0)
+    if block.stmt_len == 1 {
+        let sid = view.extra_u32.index_get(hir_i64(block.stmt_start))
+        let mut ret = view.stmts.index_get(hir_i64(sid))
+        if ret.kind != HIR_STMT_RETURN { return false }
+        ret.data0 = success
+        block.stmt_start = hir_u32(view.extra_u32.len())
+        view.extra_u32.push(hir_u32(view.stmts.len()))
+        view.stmts.push(ret)
+    } else { block.tail_expr = success }
+    view.blocks.push(block)
+    view.bodies.push(body)
+    view.funcs.push(callee)
+    call.data0 = callee.def_id
+    return view.exprs.set(hir_i64(guard.second), call)
+}
+
+pub fn manager_physical_sites(hir: TypedHir, blob: DomainBytes, rows: DomainVec[PcoEvidence]) -> bool {
+    let (pool, _) = cbpir_decode_to_pool(blob) catch { return false }
+    defer pool.destroy()
+    for row in rows {
+        if manager_operation(row.fact.fact_kind) == "" { continue }
+        let link = verified_link(row)
+        let mut target = CBPIR_NONE
+        for i in 0..pool.funcs.len() {
+            let f = pool.funcs.index_get(i)
+            if pool.sym_str(f.link_sym) != link { continue }
+            if target != CBPIR_NONE || f.pod_index == CBPIR_NONE ||
+               (f.flags & (CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI)) != 0 { return false }
+            target = hir_u32(i)
+        }
+        if target == CBPIR_NONE { return false }
+        // Ghost declarations are skipped when building the CBPIR function
+        // table. HIR ordinals cannot be compared to physical function IDs.
+        let caller = pco_hir_cbpir_link_sym(hir, hir.funcs.index_get(hir_i64(row.function_id)))
+        let expr = hir.exprs.index_get(hir_i64(row.hir_site_id))
+        let checked = pco_hir_cbpir_link_sym(hir, hir.funcs.index_get(hir_i64(expr.data0)))
+        let mut original: i64 = 0
+        let mut calls: i64 = 0
+        for pod in pool.pods {
+            for i in 0..hir_i64(pod.insts_len) {
+                let ins = pool.insts.index_get(hir_i64(pod.insts_start) + i)
+                if ins.opcode != CBPIR_OP_CALL_RESOLVED { continue }
+                if ins.op2 == target {
+                    if pool.sym_str(pool.funcs.index_get(hir_i64(pod.fn_id)).link_sym) != caller { return false }
+                    calls += 1
+                } else if pool.sym_str(pool.funcs.index_get(hir_i64(pod.fn_id)).link_sym) == caller &&
+                          pool.sym_str(pool.funcs.index_get(hir_i64(ins.op2)).link_sym) == checked {
+                    original += 1
+                }
+            }
+        }
+        if calls != 1 || original < 1 { return false }
+    }
+    return true
+}
