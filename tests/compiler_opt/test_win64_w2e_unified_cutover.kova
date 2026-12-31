@@ -23,7 +23,7 @@ import stage1.direct_common.direct_obj.{
     ObjUnit, UNWIND_OP_ALLOC_LARGE, UNWIND_OP_ALLOC_SMALL, UNWIND_OP_PUSH_NONVOL,
     UNWIND_OP_SET_FPREG,
 }
-import stage1.direct_common.direct_types.{DirectAbi, DirectLowerOptions, DirectTarget}
+import stage1.direct_common.direct_types.{DirectAbi, DirectError, DirectLowerOptions, DirectTarget}
 import stage1.direct_x86_64.x64_cfg.{X64Val, X64ValLoc}
 import stage1.direct_x86_64.x64_fca.{X64FcaLeafLoc, X64SigKind, x64_policy}
 import stage1.direct_x86_64.x64_frame.{X64FramePlan, x64_frame_emit_epilogue, x64_frame_emit_prologue, x64_frame_record_on_unit}
@@ -43,11 +43,15 @@ import stage1.direct_x86_64.x64_promote.{x64_promote_default_config}
 import stage1.direct_x86_64.x64_sysv_plan.{
     X64UnifiedParamMode, X64_PARAM_IDX_ENV, x64_plan_unified_call,
 }
-import stage1.opt.coff_x86_64_writer.{CoffUnwindRecord, IMAGE_FILE_MACHINE_AMD64, IMAGE_SCN_LNK_COMDAT}
+import stage1.opt.coff_x86_64_writer.{
+    CoffUnwindRecord, IMAGE_COMDAT_SELECT_ANY, IMAGE_COMDAT_SELECT_ASSOCIATIVE,
+    IMAGE_FILE_MACHINE_AMD64, IMAGE_SCN_LNK_COMDAT,
+}
 import stage1.pir.cbpir_format.{
-    CBPIR_BLKF_ENTRY, CBPIR_CONST_INT, CBPIR_FN_EXTERN, CBPIR_FN_WEAK_ODR, CBPIR_GLOBAL_VTABLE,
+    CBPIR_BLKF_ENTRY, CBPIR_CONST_INT, CBPIR_FIELDF_SCOPED_MUT, CBPIR_FN_BORROW_MUT_SELF,
+    CBPIR_FN_DPS_SRET, CBPIR_FN_EXTERN, CBPIR_FN_WEAK_ODR, CBPIR_GLOBAL_VTABLE,
     CBPIR_IF_AUX_A, CBPIR_INTOP_CHECKED_MUL, CBPIR_INTOP_SATURATING_MUL, CBPIR_NONE,
-    CBPIR_OP_ADD, CBPIR_OP_BRANCH, CBPIR_OP_CALL, CBPIR_OP_CONST, CBPIR_OP_DEFER, CBPIR_OP_EQ,
+    CBPIR_OP_ADD, CBPIR_OP_BRANCH, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CONST, CBPIR_OP_DEFER, CBPIR_OP_EQ,
     CBPIR_OP_FOR, CBPIR_OP_INTOP, CBPIR_OP_JUMP, CBPIR_OP_LET, CBPIR_OP_PARAM, CBPIR_OP_PHI,
     CBPIR_OP_REM, CBPIR_OP_RETURN, CBPIR_OP_SET, CBPIR_OP_SWITCH, CBPIR_OP_UPDATE, CBPIR_OP_VAR,
     CBPIR_TY_ARRAY, CBPIR_TY_BOOL, CBPIR_TY_F32, CBPIR_TY_F64, CBPIR_TY_I128, CBPIR_TY_I16,
@@ -148,6 +152,87 @@ fn coff_has_comdat_section(obj: DomainBytes, prefix: String) -> bool {
                 if byte_at(name, k) != byte_at(prefix, k) { ok = false; break }
             }
             if ok { return true }
+        }
+    }
+    return false
+}
+
+fn coff_section_index(obj: DomainBytes, target: String) -> i64 {
+    let nsecs = builtin.lossy_to[i64](le_u64(obj, 2, 2))
+    let sym_off = builtin.lossy_to[i64](le_u64(obj, 8, 4))
+    let nsyms = builtin.lossy_to[i64](le_u64(obj, 12, 4))
+    let strtab_off = sym_off + nsyms * 18
+    for i in 0..nsecs {
+        let hdr = 20 + i * 40
+        let name = if (obj.at(hdr) ?? 0) == (47 as u8) {
+            let mut off: i64 = 0
+            let mut j = hdr + 1
+            while j < hdr + 8 && (obj.at(j) ?? 0) != 0 {
+                off = off * 10 + builtin.to[i64]((obj.at(j) ?? 0) - (48 as u8))
+                j += 1
+            }
+            let mut end = strtab_off + off
+            while end < obj.len() && (obj.at(end) ?? 0) != 0 { end += 1 }
+            read_bytes_str(obj, strtab_off + off, end)
+        } else {
+            let mut end = hdr
+            while end < hdr + 8 && (obj.at(end) ?? 0) != 0 { end += 1 }
+            read_bytes_str(obj, hdr, end)
+        }
+        if name == target { return i + 1 }
+    }
+    return 0
+}
+
+fn coff_symbol_name_at(obj: DomainBytes, sym_at: i64, strtab_off: i64) -> String {
+    if le_u64(obj, sym_at, 4) == 0 {
+        let off = builtin.lossy_to[i64](le_u64(obj, sym_at + 4, 4))
+        let mut end = strtab_off + off
+        while end < obj.len() && (obj.at(end) ?? 0) != 0 { end += 1 }
+        return read_bytes_str(obj, strtab_off + off, end)
+    }
+    let mut end = sym_at
+    while end < sym_at + 8 && (obj.at(end) ?? 0) != 0 { end += 1 }
+    return read_bytes_str(obj, sym_at, end)
+}
+
+fn coff_comdat_aux(obj: DomainBytes, sec_name: String) -> Option[(u8, i64)] {
+    let sym_off = builtin.lossy_to[i64](le_u64(obj, 8, 4))
+    let nsyms = builtin.lossy_to[i64](le_u64(obj, 12, 4))
+    let strtab_off = sym_off + nsyms * 18
+    let mut i = 0
+    while i < nsyms {
+        let at = sym_off + i * 18
+        let naux = builtin.lossy_to[i64](le_u64(obj, at + 17, 1))
+        if coff_symbol_name_at(obj, at, strtab_off) == sec_name && naux >= 1 {
+            let aux = at + 18
+            let assoc_num = builtin.lossy_to[i64](le_u64(obj, aux + 12, 2))
+            let sel = obj.at(aux + 14) ?? 0
+            return Some((sel, assoc_num))
+        }
+        i += 1 + naux
+    }
+    return None
+}
+
+fn coff_text_has_reloc_to(obj: DomainBytes, sym_name: String) -> bool {
+    let nsecs = builtin.lossy_to[i64](le_u64(obj, 2, 2))
+    let sym_off = builtin.lossy_to[i64](le_u64(obj, 8, 4))
+    let nsyms = builtin.lossy_to[i64](le_u64(obj, 12, 4))
+    let strtab_off = sym_off + nsyms * 18
+    for i in 0..nsecs {
+        let hdr = 20 + i * 40
+        let sname = coff_symbol_name_at(obj, hdr, strtab_off)
+        if sname != ".text" { continue }
+        let rel_ptr = builtin.lossy_to[i64](le_u64(obj, hdr + 24, 4))
+        let rel_cnt = builtin.lossy_to[i64](le_u64(obj, hdr + 32, 2))
+        for ri in 0..rel_cnt {
+            let sym_idx = builtin.lossy_to[i64](le_u64(obj, rel_ptr + ri * 10 + 4, 4))
+            if sym_idx >= 0 && sym_idx < nsyms {
+                if coff_symbol_name_at(obj, sym_off + sym_idx * 18, strtab_off) == sym_name {
+                    return true
+                }
+            }
         }
     }
     return false
@@ -382,7 +467,9 @@ fn test_win64_chkstk_and_uwop_alloc_large() -> Result[void, String] {
     assert_eq(code.relocs.len(), 1)
     assert_eq(unit.syms.index_get(builtin.to[i64](code.relocs.index_get(0).sym_id)).name, "__chkstk")
 
-    // Verify UWOP_ALLOC_LARGE matches body_alloc exactly and falls within prolog_size.
+    // Verify exact `alloc_end` prolog offset: push r12(2) + push rbx(1) + push rbp(1) + mov rbp,rsp(3) + mov eax,imm32(5) + call __chkstk(5) + sub rsp,rax(3) = 20B.
+    assert_eq(builtin.to[i64](frame.prolog_size()), 20)
+    // Verify UWOP_ALLOC_LARGE matches body_alloc and exact alloc_end, and SET_FPREG is at offset 7.
     let mut saw_large = false
     let mut saw_push = false
     let mut saw_fp = false
@@ -391,11 +478,13 @@ fn test_win64_chkstk_and_uwop_alloc_large() -> Result[void, String] {
         assert_msg(u.code_offset <= frame.prolog_size(), "unwind op within prolog_size")
         if u.op == UNWIND_OP_ALLOC_LARGE {
             saw_large = true
+            assert_eq(builtin.to[i64](u.code_offset), 20)
             assert_eq(builtin.to[i64](u.imm), frame.body_alloc_bytes())
         } else if u.op == UNWIND_OP_PUSH_NONVOL {
             saw_push = true
         } else if u.op == UNWIND_OP_SET_FPREG {
             saw_fp = true
+            assert_eq(builtin.to[i64](u.code_offset), 7)
         }
     }
     assert_msg(saw_large && saw_push && saw_fp, "SEH unwind ops contain PUSH_NONVOL + SET_FPREG + ALLOC_LARGE")
@@ -403,10 +492,12 @@ fn test_win64_chkstk_and_uwop_alloc_large() -> Result[void, String] {
     for i in 0..frame.frame_events.len() {
         let ev = frame.frame_events.index_get(i)
         if let ObjFrameEventKind.AllocStack(sz) = ev.kind {
-            if builtin.to[i64](sz) == frame.body_alloc_bytes() { saw_ev_alloc = true }
+            if builtin.to[i64](sz) == frame.body_alloc_bytes() && ev.code_off == 20 {
+                saw_ev_alloc = true
+            }
         }
     }
-    assert_msg(saw_ev_alloc, "ObjFrameEvent.AllocStack matches __chkstk probe size")
+    assert_msg(saw_ev_alloc, "ObjFrameEvent.AllocStack matches __chkstk probe size at exact offset 20")
 
     x64_frame_emit_epilogue(frame, code, 0)
     unit.text.append_bytes(code.buf) catch { return Err("oom text") }
@@ -700,7 +791,9 @@ fn test_win64_e2e_unified_cutover_and_readobj() -> Result[void, String] {
     assert_msg(unit_has_sym(unit, "main"), "missing Win64 main wrapper")
     assert_msg(unit_has_sym(unit, "win64_ctrl_alias"), "missing export_sym alias")
     assert_msg(unit_has_sym(unit, "win64_vt"), "missing vtable symbol")
+    assert_msg(unit_has_sym(unit, "l_vthunk_0_0"), "by-value i64 vtable receiver must emit adapter thunk")
     assert_msg(unit_has_sym(unit, "__chkstk"), "missing __chkstk for 4160B param frame")
+    assert_msg(coff_text_has_reloc_to(coff, "__chkstk"), "emitted COFF .text must relocate __chkstk")
     let mut saw_promo_push = false
     for i in 0..unit.frame_events.len() {
         if let ObjFrameEventKind.PushNonVol(r) = unit.frame_events.index_get(i).kind {
@@ -746,6 +839,17 @@ fn test_win64_e2e_unified_cutover_and_readobj() -> Result[void, String] {
     assert_msg(coff_has_comdat_section(wcoff, ".text$win64_weak_fn"), "missing COMDAT .text$win64_weak_fn")
     assert_msg(coff_has_comdat_section(wcoff, ".xdata$win64_weak_fn"), "missing associative .xdata$win64_weak_fn")
     assert_msg(coff_has_comdat_section(wcoff, ".pdata$win64_weak_fn"), "missing associative .pdata$win64_weak_fn")
+    let text_sec_num = coff_section_index(wcoff, ".text$win64_weak_fn")
+    assert_msg(text_sec_num > 0, "missing .text$win64_weak_fn section index")
+    assert_msg(match coff_comdat_aux(wcoff, ".text$win64_weak_fn") {
+        Some((sel, _)) => sel == IMAGE_COMDAT_SELECT_ANY, None => false
+    }, ".text$win64_weak_fn must use SELECT_ANY")
+    assert_msg(match coff_comdat_aux(wcoff, ".xdata$win64_weak_fn") {
+        Some((sel, assoc)) => sel == IMAGE_COMDAT_SELECT_ASSOCIATIVE && assoc == text_sec_num, None => false
+    }, ".xdata$win64_weak_fn must associate with .text$win64_weak_fn")
+    assert_msg(match coff_comdat_aux(wcoff, ".pdata$win64_weak_fn") {
+        Some((sel, assoc)) => sel == IMAGE_COMDAT_SELECT_ASSOCIATIVE && assoc == text_sec_num, None => false
+    }, ".pdata$win64_weak_fn must associate with .text$win64_weak_fn")
     maybe_dump("win64_w2e_comdat.obj", wcoff)
 
     // Keep imports clean
@@ -765,5 +869,294 @@ fn test_win64_e2e_unified_cutover_and_readobj() -> Result[void, String] {
     let _ = X64AbiCallEmitter
     let _ = x64_promote_default_config
     let _ = reg_r9
+    return Ok(void)
+}
+
+@test("Win64 W2-E R1 regressions: mutable agg param, dps_sret def/call, vtable f64/struct, 16B IndirectPtr alignment")
+fn test_win64_r1_regressions() -> Result[void, String] {
+    let ids = DomainVec[u32].new()
+    defer ids.drop()
+
+    // 1. [P0 #1] Mutable/byref aggregate parameter fails closed with Fallback.
+    {
+        let pool = CbpirInternPool.create()?
+        defer pool.destroy()
+        let t_void = add_ty(pool, CBPIR_TY_VOID)
+        let t_i64 = add_ty(pool, CBPIR_TY_I64)
+        let fs = DomainVec[u32].new()
+        defer fs.drop()
+        fs.push(t_i64); fs.push(t_i64)
+        let t_s16 = mk_struct(pool, "MutS16", fs)?
+        let s_fn = pool.intern_sym("mut_agg_fn")?
+        let s_p0 = pool.intern_sym("s")?
+        pool.fields.push(CbpirField { name_sym: s_p0, type_id: t_s16, align: 8, flags: CBPIR_FIELDF_SCOPED_MUT })
+        let i0 = push_inst(pool, mk_inst(CBPIR_OP_CONST, 0, t_i64, push_const_i64(pool, t_i64, 0), 0, 0))
+        let i1 = push_inst(pool, mk_inst(CBPIR_OP_RETURN, 0, t_void, i0, 0, 0))
+        ids.clear(); ids.push(i0); ids.push(i1)
+        let _ = push_blk(pool, ids, CBPIR_NONE, CBPIR_BLKF_ENTRY)
+        pool.pods.push(CbpirPod {
+            fn_id: 0, blocks_start: 0, blocks_len: 1, insts_start: 0, insts_len: 2,
+            spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0,
+            decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0,
+        })
+        pool.funcs.push(CbpirFuncDecl {
+            name_sym: s_fn, link_sym: s_fn, export_sym: CBPIR_NONE, ret_type: t_i64,
+            params_start: 2, params_len: 1, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+            flags: CBPIR_FN_BORROW_MUT_SELF, pod_index: 0, effect_mask: 0,
+        })
+        let mut blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false)?
+        defer blob.drop()
+        let res = direct_x86_64_lower_shard(
+            unsafe { builtin.lossy_to[i64](builtin.addr(blob.as_mut_ptr())) },
+            blob.len(), DirectLowerOptions {
+                target: DirectTarget.WindowsX86_64, source_name: "mut_agg.kova",
+                emit_entry: false, export_only: false, shard_fns: None,
+            }, true,
+        )
+        assert_msg(match res { Err(DirectError.Fallback(_)) => true, _ => false },
+                   "mutable aggregate param must fail closed with Fallback")
+    }
+
+    // 2. [P0 #2] Explicit CBPIR_FN_DPS_SRET fails closed on BOTH definition and direct call.
+    {
+        let pool = CbpirInternPool.create()?
+        defer pool.destroy()
+        let t_void = add_ty(pool, CBPIR_TY_VOID)
+        let t_i64 = add_ty(pool, CBPIR_TY_I64)
+        let s_dps = pool.intern_sym("dps_fn")?
+        let s_caller = pool.intern_sym("dps_caller")?
+        let i0 = push_inst(pool, mk_inst(CBPIR_OP_CONST, 0, t_i64, push_const_i64(pool, t_i64, 1), 0, 0))
+        let i1 = push_inst(pool, mk_inst(CBPIR_OP_RETURN, 0, t_void, i0, 0, 0))
+        ids.clear(); ids.push(i0); ids.push(i1)
+        let _ = push_blk(pool, ids, CBPIR_NONE, CBPIR_BLKF_ENTRY)
+        pool.pods.push(CbpirPod {
+            fn_id: 0, blocks_start: 0, blocks_len: 1, insts_start: 0, insts_len: 2,
+            spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0,
+            decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0,
+        })
+        pool.funcs.push(CbpirFuncDecl {
+            name_sym: s_dps, link_sym: s_dps, export_sym: CBPIR_NONE, ret_type: t_i64,
+            params_start: 0, params_len: 0, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+            flags: CBPIR_FN_DPS_SRET, pod_index: 0, effect_mask: 0,
+        })
+        let mut blob_def = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false)?
+        defer blob_def.drop()
+        let r_def = direct_x86_64_lower_shard(
+            unsafe { builtin.lossy_to[i64](builtin.addr(blob_def.as_mut_ptr())) },
+            blob_def.len(), DirectLowerOptions {
+                target: DirectTarget.WindowsX86_64, source_name: "dps_def.kova",
+                emit_entry: false, export_only: false, shard_fns: None,
+            }, true,
+        )
+        assert_msg(match r_def { Err(DirectError.Fallback(_)) => true, _ => false },
+                   "explicit CBPIR_FN_DPS_SRET definition must fail closed")
+
+        // Direct caller calling extern/decl DPS_SRET function (fn_id = 0)
+        let p2 = CbpirInternPool.create()?
+        defer p2.destroy()
+        let t2_void = add_ty(p2, CBPIR_TY_VOID)
+        let t2_i64 = add_ty(p2, CBPIR_TY_I64)
+        let s2_dps = p2.intern_sym("dps_ext")?
+        let s2_caller = p2.intern_sym("dps_caller")?
+        p2.funcs.push(CbpirFuncDecl {
+            name_sym: s2_dps, link_sym: s2_dps, export_sym: CBPIR_NONE, ret_type: t2_i64,
+            params_start: 0, params_len: 0, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+            flags: CBPIR_FN_DPS_SRET, pod_index: CBPIR_NONE, effect_mask: 0,
+        })
+        let ci0 = push_inst(p2, mk_inst(CBPIR_OP_CALL_RESOLVED, 0, t2_i64, 0, 0, 0))
+        let ci1 = push_inst(p2, mk_inst(CBPIR_OP_RETURN, 0, t2_void, ci0, 0, 0))
+        ids.clear(); ids.push(ci0); ids.push(ci1)
+        let _ = push_blk(p2, ids, CBPIR_NONE, CBPIR_BLKF_ENTRY)
+        p2.pods.push(CbpirPod {
+            fn_id: 1, blocks_start: 0, blocks_len: 1, insts_start: 0, insts_len: 2,
+            spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0,
+            decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0,
+        })
+        p2.funcs.push(CbpirFuncDecl {
+            name_sym: s2_caller, link_sym: s2_caller, export_sym: CBPIR_NONE, ret_type: t2_i64,
+            params_start: 0, params_len: 0, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+            flags: 0, pod_index: 0, effect_mask: 0,
+        })
+        let mut blob_call = p2.serialize(0, CBPIR_NONE, CBPIR_NONE, false)?
+        defer blob_call.drop()
+        let r_call = direct_x86_64_lower_shard(
+            unsafe { builtin.lossy_to[i64](builtin.addr(blob_call.as_mut_ptr())) },
+            blob_call.len(), DirectLowerOptions {
+                target: DirectTarget.WindowsX86_64, source_name: "dps_call.kova",
+                emit_entry: false, export_only: false, shard_fns: None,
+            }, true,
+        )
+        assert_msg(match r_call { Err(DirectError.Fallback(_)) => true, _ => false },
+                   "direct call to CBPIR_FN_DPS_SRET callee must fail closed")
+        let _ = s_caller
+    }
+
+    // 3. [P1 #3] Vtable f64 receiver emits adapter thunk; multi-leaf struct receiver fails closed.
+    {
+        let pool = CbpirInternPool.create()?
+        defer pool.destroy()
+        let t_void = add_ty(pool, CBPIR_TY_VOID)
+        let t_f64 = add_ty(pool, CBPIR_TY_F64)
+        let s_f = pool.intern_sym("vt_f64")?
+        let s_p = pool.intern_sym("v")?
+        let s_vt = pool.intern_sym("vt_fp")?
+        pool.fields.push(CbpirField { name_sym: s_p, type_id: t_f64, align: 8, flags: 0 })
+        let i0 = push_inst(pool, mk_inst(CBPIR_OP_PARAM, 0, t_f64, 0, 0, 0))
+        let i1 = push_inst(pool, mk_inst(CBPIR_OP_RETURN, 0, t_void, i0, 0, 0))
+        ids.clear(); ids.push(i0); ids.push(i1)
+        let _ = push_blk(pool, ids, CBPIR_NONE, CBPIR_BLKF_ENTRY)
+        pool.pods.push(CbpirPod {
+            fn_id: 0, blocks_start: 0, blocks_len: 1, insts_start: 0, insts_len: 2,
+            spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0,
+            decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0,
+        })
+        pool.funcs.push(CbpirFuncDecl {
+            name_sym: s_f, link_sym: s_f, export_sym: CBPIR_NONE, ret_type: t_f64,
+            params_start: 0, params_len: 1, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+            flags: 0, pod_index: 0, effect_mask: 0,
+        })
+        let vt_es = push_extra(pool, 0)
+        pool.globals.push(CbpirGlobal {
+            kind: CBPIR_GLOBAL_VTABLE, flags: 0, pad: 0, name_sym: s_vt, target_sym: CBPIR_NONE,
+            type_id: t_f64, extra_start: vt_es, extra_len: 1, context_id: 0,
+        })
+        let mut blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false)?
+        defer blob.drop()
+        let cur = CbpirCursor.open_bytes(blob) catch err { return Err(err.message()) }
+        let unit = ObjUnit.create() catch err { return Err(err.message()) }
+        defer unit.destroy()
+        win64_x64_lower_unit(cur, unit, DirectLowerOptions {
+            target: DirectTarget.WindowsX86_64, source_name: "vt_fp.kova",
+            emit_entry: false, export_only: false, shard_fns: None,
+        }, true) catch err { return Err(err.message()) }
+        assert_msg(unit_has_sym(unit, "l_vthunk_0_0"), "f64 vtable receiver must emit adapter thunk")
+        // Verify thunk emits `movsd xmm0, [rcx]` (`F2 0F 10 01`).
+        let mut saw_movsd = false
+        for bi in 0..(unit.text.len() - 3) {
+            if (unit.text.at(bi) ?? 0) == 0xF2 && (unit.text.at(bi + 1) ?? 0) == 0x0F &&
+               (unit.text.at(bi + 2) ?? 0) == 0x10 && (unit.text.at(bi + 3) ?? 0) == 0x01 {
+                saw_movsd = true
+            }
+        }
+        assert_msg(saw_movsd, "Win64 f64 vtable thunk must load xmm0 from [rcx]")
+
+        // Multi-leaf struct receiver must fail closed with Fallback.
+        let p2 = CbpirInternPool.create()?
+        defer p2.destroy()
+        let t2_void = add_ty(p2, CBPIR_TY_VOID)
+        let t2_i64 = add_ty(p2, CBPIR_TY_I64)
+        let fs2 = DomainVec[u32].new()
+        defer fs2.drop()
+        fs2.push(t2_i64); fs2.push(t2_i64)
+        let t2_pair = mk_struct(p2, "Pair", fs2)?
+        let s2_fn = p2.intern_sym("vt_pair")?
+        let s2_p = p2.intern_sym("p")?
+        let s2_vt = p2.intern_sym("vt_pair_tbl")?
+        let p2_start = builtin.truncate[u32](builtin.bitcast[u64](p2.fields.len()))
+        p2.fields.push(CbpirField { name_sym: s2_p, type_id: t2_pair, align: 8, flags: 0 })
+        let pi0 = push_inst(p2, mk_inst(CBPIR_OP_CONST, 0, t2_i64, push_const_i64(p2, t2_i64, 0), 0, 0))
+        let pi1 = push_inst(p2, mk_inst(CBPIR_OP_RETURN, 0, t2_void, pi0, 0, 0))
+        ids.clear(); ids.push(pi0); ids.push(pi1)
+        let _ = push_blk(p2, ids, CBPIR_NONE, CBPIR_BLKF_ENTRY)
+        p2.pods.push(CbpirPod {
+            fn_id: 0, blocks_start: 0, blocks_len: 1, insts_start: 0, insts_len: 2,
+            spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0,
+            decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0,
+        })
+        p2.funcs.push(CbpirFuncDecl {
+            name_sym: s2_fn, link_sym: s2_fn, export_sym: CBPIR_NONE, ret_type: t2_i64,
+            params_start: p2_start, params_len: 1, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+            flags: 0, pod_index: 0, effect_mask: 0,
+        })
+        let vt2_es = push_extra(p2, 0)
+        p2.globals.push(CbpirGlobal {
+            kind: CBPIR_GLOBAL_VTABLE, flags: 0, pad: 0, name_sym: s2_vt, target_sym: CBPIR_NONE,
+            type_id: t2_i64, extra_start: vt2_es, extra_len: 1, context_id: 0,
+        })
+        let mut blob2 = p2.serialize(0, CBPIR_NONE, CBPIR_NONE, false)?
+        defer blob2.drop()
+        let r_vt = direct_x86_64_lower_shard(
+            unsafe { builtin.lossy_to[i64](builtin.addr(blob2.as_mut_ptr())) },
+            blob2.len(), DirectLowerOptions {
+                target: DirectTarget.WindowsX86_64, source_name: "vt_pair.kova",
+                emit_entry: false, export_only: false, shard_fns: None,
+            }, true,
+        )
+        assert_msg(match r_vt { Err(DirectError.Fallback(_)) => true, _ => false },
+                   "multi-leaf by-value vtable receiver must fail closed")
+    }
+
+    // 4. [P1 #4] Two consecutive 24B 8B-aligned structs passed IndirectPtr on Win64 with even
+    //    pushed GPR count (RBP + RBX): RBP gets 8B pre-anchor pad AND both temp homes are 16B aligned.
+    {
+        let pool = CbpirInternPool.create()?
+        defer pool.destroy()
+        let t_i64 = add_ty(pool, CBPIR_TY_I64)
+        let fs = DomainVec[u32].new()
+        defer fs.drop()
+        fs.push(t_i64); fs.push(t_i64); fs.push(t_i64)
+        let t_s24 = mk_struct(pool, "S24Align", fs)?
+        let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false)?
+        defer blob.drop()
+        let cur = CbpirCursor.open_bytes(blob) catch err { return Err(err.message()) }
+        let unit = ObjUnit.create() catch err { return Err(err.message()) }
+        defer unit.destroy()
+        let code = X64CodeBuf.with_capacity(256) catch err { return Err(err.message()) }
+        defer code.destroy()
+        let frame = X64FramePlan.create(DirectAbi.Win64, unit.intern_sym("align16_host")) catch err {
+            return Err(err.message())
+        }
+        defer frame.destroy()
+        // Force even pushed GPR count: RBP + RBX = 2 pushes -> requires 8B pad before `mov rbp, rsp`.
+        frame.mark_promoted_gpr(reg_rbx())
+        let ptids = DomainVec[u32].new()
+        defer ptids.drop()
+        ptids.push(t_s24); ptids.push(t_s24)
+        let empty_va = DomainVec[u32].new()
+        defer empty_va.drop()
+        let plan = x64_plan_unified_call(cur, x64_policy(DirectAbi.Win64, X64SigKind.CAbi, false, false),
+                                         ptids, empty_va, t_i64, false) catch err { return Err(err.message()) }
+        defer plan.destroy()
+        let before_locals = frame.locals_bytes()
+        let args = DomainVec[X64Val].new()
+        defer args.drop()
+        let s0 = frame.alloc_slot(24, 8)
+        let s1 = frame.alloc_slot(24, 8)
+        args.push(X64Val { loc: X64ValLoc.StackSlot(s0, 24, false, false), type_id: t_s24 })
+        args.push(X64Val { loc: X64ValLoc.StackSlot(s1, 24, false, false), type_id: t_s24 })
+        let call_code = X64CodeBuf.with_capacity(256) catch err { return Err(err.message()) }
+        defer call_code.destroy()
+        let _ = x64_emit_unified_call(cur, unit, call_code, frame, plan, t_i64, args,
+                                      Some(unit.intern_sym("take_two_s24")), None, None) catch err {
+            return Err(err.message())
+        }
+        // Check `lea rcx, [rbp + disp0]` (48 8D 4D xx) and `lea rdx, [rbp + disp1]` (48 8D 55 xx)
+        // both use 16-byte aligned displacements relative to RBP.
+        let mut rcx_disp: i64 = 1
+        let mut rdx_disp: i64 = 1
+        for bi in 0..(call_code.buf.len() - 3) {
+            let b0 = call_code.buf.at(bi) ?? 0
+            let b1 = call_code.buf.at(bi + 1) ?? 0
+            let b2 = call_code.buf.at(bi + 2) ?? 0
+            let b3 = call_code.buf.at(bi + 3) ?? 0
+            if b0 == 0x48 && b1 == 0x8D && b2 == 0x4D {
+                rcx_disp = builtin.to[i64](b3)
+            }
+            if b0 == 0x48 && b1 == 0x8D && b2 == 0x55 {
+                rdx_disp = builtin.to[i64](b3)
+            }
+        }
+        assert_msg(rcx_disp != 1 && rdx_disp != 1, "expected lea rcx/rdx for IndirectPtr S24 args")
+        assert_eq(rcx_disp % 16, 0)
+        assert_eq(rdx_disp % 16, 0)
+        // Emit prologue with even pushed GPR count (RBP + RBX) and verify RBP is 16B aligned via 8B pad.
+        x64_frame_emit_prologue(frame, code, unit.intern_sym("__chkstk")) catch err { return Err(err.message()) }
+        assert_eq(frame.pushed_gpr_count(), 2)
+        assert_eq(frame.xmm_save_bytes(), 8)
+        assert_eq((8 + frame.pushed_gpr_count() * 8 + frame.xmm_save_bytes()) % 16, 0)
+        assert_eq(frame.body_alloc_bytes() % 16, 0)
+        let _ = before_locals
+    }
+
     return Ok(void)
 }

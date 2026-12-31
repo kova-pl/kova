@@ -41,7 +41,7 @@ import stage1.direct_x86_64.x64_sysv_plan.{
     X64_PARAM_IDX_ENV, x64_plan_unified_call, x64_plan_unified_func,
 }
 import stage1.pir.cbpir_format.{
-    CBPIR_FN_COMPACT_RESULT, CBPIR_FN_EXTERN, CBPIR_FN_SL_ENTRY, CBPIR_IF_AUX_A,
+    CBPIR_FN_COMPACT_RESULT, CBPIR_FN_DPS_SRET, CBPIR_FN_EXTERN, CBPIR_FN_SL_ENTRY, CBPIR_IF_AUX_A,
     CBPIR_NONE, CBPIR_OP_INVOKE, CBPIR_TYF_C_ABI, CBPIR_TYF_TRANSPARENT,
     CBPIR_TY_CLOSURE, CBPIR_TY_FNPTR, CBPIR_TY_STRUCT,
     CbpirFuncDecl, CbpirInst,
@@ -310,7 +310,12 @@ pub fn x64_emit_unified_call(
         None
     }
     let dst_slot: Option[i64] = match ret_lay {
-        Some(rl) => if rl.size > 0 { Some(frame.alloc_slot(rl.size, rl.align)) } else { None },
+        Some(rl) => {
+            if rl.size > 0 {
+                let sret_align = if abi == DirectAbi.Win64 && plan.ret_is_sret && rl.align < 16 { 16 } else { rl.align }
+                Some(frame.alloc_slot(rl.size, sret_align))
+            } else { None }
+        },
         None => None,
     }
 
@@ -329,7 +334,18 @@ pub fn x64_emit_unified_call(
             arg_slots.push(0)
             continue
         }
-        let aslot = frame.alloc_slot(if al.size < 8 { 8 } else { al.size }, if al.align < 8 { 8 } else { al.align })
+        let mut is_indirect = false
+        for pi in 0..plan.params.len() {
+            let p = plan.params.index_get(pi)
+            if p.param_idx == i {
+                is_indirect = match p.mode { X64UnifiedParamMode.IndirectPtr => true, _ => false }
+                break
+            }
+        }
+        // Win64 ABI requires hidden IndirectPtr aggregate copies to be 16-byte aligned.
+        let min_align: i64 = if abi == DirectAbi.Win64 && is_indirect { 16 } else { 8 }
+        let slot_align = if al.align < min_align { min_align } else { al.align }
+        let aslot = frame.alloc_slot(if al.size < 8 { 8 } else { al.size }, slot_align)
         x64_materialize_to_slot(code, unit, abi, frame, av, aslot, al.size, al.is_float)
         let is_c_text = if is_c {
             let eff_atid = unwrap_c_transparent_type(cur, abi, av.type_id)?
@@ -650,6 +666,9 @@ pub fn x64_emit_call_inst(
         let f = cur.func_row(u32_to_i64(ins.op2))?
         if (f.flags & CBPIR_FN_COMPACT_RESULT) != 0 {
             return Err(DirectError.Fallback("direct_x86_64: CBPIR_FN_COMPACT_RESULT unsupported"))
+        }
+        if (f.flags & CBPIR_FN_DPS_SRET) != 0 {
+            return Err(DirectError.Fallback("direct_x86_64: explicit dps_sret"))
         }
         call_name = x64_func_link_name(cur, f)?
         if x64_is_unsupported_call_name(call_name) {

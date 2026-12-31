@@ -9,6 +9,7 @@ import stage1.direct_common.direct_types.{DirectAbi, DirectError, DirectLowerOpt
 import stage1.direct_x86_64.x64_abi.{
     x64_emit_epilogue, x64_emit_prologue, x64_finalize_unwind,
 }
+import stage1.direct_x86_64.x64_fca.{X64FcaLeafLoc}
 import stage1.direct_x86_64.x64_frame.{
     X64FramePlan, x64_frame_emit_epilogue, x64_frame_emit_prologue, x64_frame_record_on_unit,
 }
@@ -20,15 +21,18 @@ import stage1.direct_x86_64.x64_lower_body.{x64_lower_func_body_full}
 import stage1.direct_x86_64.x64_lower_calls.{X64AbiCallEmitter, x64_func_link_name}
 import stage1.direct_x86_64.x64_obj.{emit_win64_coff_comdat_object, serialize_x64_object}
 import stage1.direct_x86_64.x64_promote.{x64_promote_default_config}
+import stage1.direct_x86_64.x64_sysv_plan.{X64UnifiedParamMode, x64_plan_unified_func}
 import stage1.opt.coff_x86_64_writer.{CoffWeakExternal}
 import stage1.pir.cbpir_format.{
-    CBPIR_FN_ALWAYSINLINE, CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_FN_IS_PUB,
+    CBPIR_FIELDF_SCOPED_MUT, CBPIR_FN_ALWAYSINLINE, CBPIR_FN_BORROW_MUT_SELF,
+    CBPIR_FN_DPS_SRET, CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_FN_IS_PUB,
     CBPIR_FN_PACKAGE_ABI, CBPIR_FN_SL_ENTRY, CBPIR_FN_WEAK_ODR, CBPIR_GLOBAL_VTABLE,
     CBPIR_NONE,
 }
 import stage1.runtime_abi.{host_env_get}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
+import std.fmt.{fmt_i64}
 
 pub fn direct_x86_64_lower_raw(blob_addr: i64, blob_len: i64,
                                opts: DirectLowerOptions) -> Result[DomainBytes, DirectError] {
@@ -139,8 +143,9 @@ fn x64_lower_unit_with_abi(cur: CbpirCursor, unit: ObjUnit, opts: DirectLowerOpt
                 if fid == CBPIR_NONE {
                     slots.push(CBPIR_NONE)
                 } else {
-                    let f = cur.func_row(u32_to_i64(fid))?
-                    slots.push(unit.intern_sym(x64_func_link_name(cur, f)?))
+                    let thunk_name = "l_vthunk_" + fmt_i64(i) + "_" + fmt_i64(j)
+                    let slot = emit_x64_vtable_slot(cur, unit, abi, fid, thunk_name)?
+                    slots.push(slot)
                 }
             }
             let gname = cur.sym_str(g.name_sym)?
@@ -211,6 +216,77 @@ fn x64_lower_unit_with_abi(cur: CbpirCursor, unit: ObjUnit, opts: DirectLowerOpt
         x64_frame_record_on_unit(unit, frame, r.end_offset)
     }
     return Ok(void)
+}
+
+// Emit an ABI-aware vtable slot (direct symbol when receiver is already pointer-shaped,
+// tail-call adapter thunk for single-scalar by-value receivers, or fail-closed Fallback).
+fn emit_x64_vtable_slot(cur: CbpirCursor, unit: ObjUnit, abi: DirectAbi,
+                        fid: u32, thunk_name: String) -> Result[u32, DirectError] {
+    let f = cur.func_row(u32_to_i64(fid))?
+    if (f.flags & CBPIR_FN_DPS_SRET) != 0 {
+        return Err(DirectError.Fallback("direct_x86_64: explicit dps_sret"))
+    }
+    let target_name = x64_func_link_name(cur, f)?
+    let target = unit.intern_sym(target_name)
+    if f.params_len == 0 || (f.flags & CBPIR_FN_BORROW_MUT_SELF) != 0 {
+        return Ok(target)
+    }
+    let p0 = cur.field_row(u32_to_i64(f.params_start))?
+    if cur.is_ptr_like(p0.type_id) || (p0.flags & CBPIR_FIELDF_SCOPED_MUT) != 0 {
+        return Ok(target)
+    }
+    let plan = x64_plan_unified_func(cur, abi, f, false)?
+    defer plan.destroy()
+    if plan.params.len() == 0 {
+        return Ok(target)
+    }
+    let pm0 = plan.params.index_get(0)
+    match pm0.mode {
+        X64UnifiedParamMode.IndirectPtr => { return Ok(target) },
+        X64UnifiedParamMode.Void => { return Ok(target) },
+        X64UnifiedParamMode.DirectLeaf => {
+            if pm0.leaf_len != 1 {
+                return Err(DirectError.Fallback("direct_x86_64: vtable receiver requires adapter thunk in " + target_name))
+            }
+            let lay = cur.type_layout_for_abi(p0.type_id, abi)?
+            if lay.size <= 0 || lay.size > 8 || !lay.is_scalar {
+                return Err(DirectError.Fallback("direct_x86_64: vtable receiver requires adapter thunk in " + target_name))
+            }
+            let is_win = abi == DirectAbi.Win64
+            let receiver = if plan.has_sret {
+                if is_win { reg_rdx() } else { reg_rsi() }
+            } else {
+                if is_win { reg_rcx() } else { reg_rdi() }
+            }
+            let loc = plan.param_leaves.index_get(pm0.leaf_start)
+            let mut code = X64CodeBuf.with_capacity(32)?
+            defer code.destroy()
+            code.base_offset = unit.text.len()
+            match loc {
+                X64FcaLeafLoc.Gpr(gr) => {
+                    code.load_mem(gr, receiver, 0, lay.size, lay.is_signed)
+                },
+                X64FcaLeafLoc.Xmm(xr) => {
+                    // On SysV, GPR and XMM arg counters are independent; trailing GPR params would
+                    // require shifting (`RSI -> RDI`), so fail closed when `params_len > 1`.
+                    if !is_win && f.params_len > 1 {
+                        return Err(DirectError.Fallback("direct_x86_64: vtable float receiver with trailing args in " + target_name))
+                    }
+                    if lay.size == 4 { code.movss_load(xr, receiver, 0) }
+                    else { code.movsd_load(xr, receiver, 0) }
+                },
+                _ => {
+                    return Err(DirectError.Fallback("direct_x86_64: vtable stack receiver in " + target_name))
+                },
+            }
+            code.jmp_sym(target)
+            let r = append_code_func(unit, code, thunk_name, false, false)?
+            return Ok(r.sym_id)
+        },
+        _ => {
+            return Err(DirectError.Fallback("direct_x86_64: vtable receiver requires adapter thunk in " + target_name))
+        },
+    }
 }
 
 struct AppendedFunc {
