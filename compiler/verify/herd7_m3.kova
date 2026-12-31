@@ -14,10 +14,15 @@
 
 package stage1.verify.herd7_m3
 
+import stage1.verify.atomic_artifact.{AtomicArtifact, provenance_digest}
+import stage1.verify.evidence_graph.{frame}
+import std.crypto.{blake3_hex, sha256_hex_slice}
+import std.text.{starts_with}
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.fmt.{Buf, fmt_i64}
 import stage1.verify.herd7_m2.{
+    atom_int, atom_bool, source_event_digest, location_digest, canonical_set, EvalResult,
     AtomicEvent,
     AtomicOp,
     BitWidth,
@@ -120,6 +125,7 @@ pub struct ObsMapping {
 }
 
 pub struct TargetProgram {
+    pub artifact: Option[AtomicArtifact],
     pub arch: TargetArch,
     pub name: String,
     pub locations: Vec[LocationDecl],
@@ -199,6 +205,7 @@ pub fn make_target_inst(
 
 pub fn empty_target_program(arch: TargetArch, name: String) -> TargetProgram {
     return TargetProgram {
+        artifact: None,
         arch: arch,
         name: name,
         locations: Vec[LocationDecl].new(),
@@ -1898,6 +1905,30 @@ pub fn check_target_refinement(
     target_prog: TargetProgram,
     bounds: EvalBounds,
 ) -> RefinementVerdict {
+    let mut stats = empty_stats()
+    return refine(move source_prog,target_arch,target_prog,bounds,mut stats)
+}
+
+struct Stats {
+    source: String, target: String,
+    source_count: i64, target_count: i64,
+    source_complete: bool, target_complete: bool,
+}
+
+fn empty_stats() -> Stats {
+    return Stats { source:"",target:"",source_count:0,target_count:0,source_complete:false,target_complete:false }
+}
+
+fn outcome_digest(r: EvalResult) -> String {
+    let mut data = Buf.new()
+    defer data.drop()
+    data.append(frame(r.model_name))
+    for o in r.outcomes.as_slice() { data.append(frame(o.key)) }
+    return blake3_hex(data.finish())
+}
+
+fn refine(move source_prog: LitmusProgram, target_arch: TargetArch, target_prog: TargetProgram,
+          bounds: EvalBounds, mut stats: Stats) -> RefinementVerdict {
     if !arch_eq(target_arch, target_prog.arch) {
         return RefinementVerdict.Unsupported("target architecture mismatch")
     }
@@ -1947,23 +1978,29 @@ pub fn check_target_refinement(
     }
 
     let src_res = evaluate_outcomes(move src_valid, ModelId.KovaSourceC11_v1, bounds)
+    stats.source_count = src_res.valid_executions
+    stats.source = outcome_digest(src_res)
     match src_res.status {
         EvalStatus.Unsupported(r) => { return RefinementVerdict.Unsupported("source eval: " + r) }
         EvalStatus.Inconclusive(r) => { return RefinementVerdict.Inconclusive("source eval: " + r) }
         EvalStatus.Complete => {}
     }
-    if src_res.valid_executions == 0 {
+    stats.source_complete = true
+    if src_res.outcomes.len() == 0 || src_res.valid_executions == 0 {
         return RefinementVerdict.Inconclusive("source valid execution set is empty")
     }
 
     let tgt_model = model_for_arch(target_arch)
     let tgt_res = evaluate_outcomes(move tgt_out.program, tgt_model, bounds)
+    stats.target_count = tgt_res.valid_executions
+    stats.target = outcome_digest(tgt_res)
     match tgt_res.status {
         EvalStatus.Unsupported(r) => { return RefinementVerdict.Unsupported("target eval: " + r) }
         EvalStatus.Inconclusive(r) => { return RefinementVerdict.Inconclusive("target eval: " + r) }
         EvalStatus.Complete => {}
     }
-    if tgt_res.valid_executions == 0 {
+    stats.target_complete = true
+    if tgt_res.outcomes.len() == 0 || tgt_res.valid_executions == 0 {
         return RefinementVerdict.Inconclusive("target valid execution set is empty")
     }
 
@@ -2000,6 +2037,7 @@ pub fn check_target_refinement(
                                 }
                                 ri += 1
                             }
+                            if ri == t_rids.len() { return RefinementVerdict.Inconclusive("missing projected register") }
                         }
                     }
                     break
@@ -2037,4 +2075,230 @@ pub fn check_target_refinement(
         ", src_valid=" + fmt_i64(src_res.valid_executions) +
         ", tgt_valid=" + fmt_i64(tgt_res.valid_executions)
     return RefinementVerdict.Refined(summary)
+}
+
+pub struct AtomicArtifactBinding {
+    pub build_id: String,
+    pub code_epoch: String,
+    pub artifact_digest: String,
+    pub object_digest: String,
+    pub linked_text_digest: String,
+    pub generated_code_digest: String,
+    pub source_atomic_event_digest: String,
+    pub source_location_digest: String,
+    pub target_instruction_digest: String,
+    pub observation_map_digest: String,
+    pub provenance_map_digest: String,
+    pub codegen_config_digest: String,
+    pub compiler_digest: String,
+    pub backend: String,
+    pub target_triple: String,
+    pub target_cpu: String,
+    pub target_features: String,
+    pub target_abi_digest: String,
+    pub source_model: String,
+    pub target_model: String,
+    pub model_rules_digest: String,
+    pub max_executions: i64,
+    pub max_co_orders: i64,
+    pub max_threads: i64,
+    pub max_events: i64,
+    pub max_unroll: i64,
+    pub assume_aligned: bool,
+    pub assume_closed_aliases: bool,
+    pub extraction_version: String,
+}
+
+pub struct BoundRefinementReceipt {
+    pub schema: String,
+    pub binding: AtomicArtifactBinding,
+    pub verdict: RefinementVerdict,
+    pub source_outcomes_digest: String,
+    pub target_outcomes_digest: String,
+    pub source_executions: i64,
+    pub target_executions: i64,
+    pub source_complete: bool,
+    pub target_complete: bool,
+    pub counterexample_digest: String,
+    pub receipt_digest: String,
+}
+
+fn opcode(op: TargetOpKind) -> String {
+    match op {
+        TargetOpKind.Label => return "Label",
+        TargetOpKind.ArmLdr => return "ArmLdr",
+        TargetOpKind.ArmStr => return "ArmStr",
+        TargetOpKind.ArmLdar => return "ArmLdar",
+        TargetOpKind.ArmStlr => return "ArmStlr",
+        TargetOpKind.ArmDmbIsh => return "ArmDmbIsh",
+        TargetOpKind.ArmDmbIshld => return "ArmDmbIshld",
+        TargetOpKind.ArmDmbIshst => return "ArmDmbIshst",
+        TargetOpKind.ArmDmbSy => return "ArmDmbSy",
+        TargetOpKind.ArmIsb => return "ArmIsb",
+        TargetOpKind.ArmLdaxr => return "ArmLdaxr",
+        TargetOpKind.ArmStlxr => return "ArmStlxr",
+        TargetOpKind.ArmLdxr => return "ArmLdxr",
+        TargetOpKind.ArmStxr => return "ArmStxr",
+        TargetOpKind.ArmCasal => return "ArmCasal",
+        TargetOpKind.ArmLdaddal => return "ArmLdaddal",
+        TargetOpKind.ArmSwpal => return "ArmSwpal",
+        TargetOpKind.ArmMov => return "ArmMov",
+        TargetOpKind.ArmAdd => return "ArmAdd",
+        TargetOpKind.ArmEor => return "ArmEor",
+        TargetOpKind.ArmCmp => return "ArmCmp",
+        TargetOpKind.ArmCondBranch => return "ArmCondBranch",
+        TargetOpKind.X86MovLoad => return "X86MovLoad",
+        TargetOpKind.X86MovStore => return "X86MovStore",
+        TargetOpKind.X86MovImm => return "X86MovImm",
+        TargetOpKind.X86Xchg => return "X86Xchg",
+        TargetOpKind.X86LockXadd => return "X86LockXadd",
+        TargetOpKind.X86LockCmpxchg => return "X86LockCmpxchg",
+        TargetOpKind.X86Mfence => return "X86Mfence",
+        TargetOpKind.X86Lfence => return "X86Lfence",
+        TargetOpKind.X86Sfence => return "X86Sfence",
+        TargetOpKind.X86Cmp => return "X86Cmp",
+        TargetOpKind.X86CondBranch => return "X86CondBranch",
+    }
+}
+
+pub fn binding_digest(b: AtomicArtifactBinding) -> String {
+    return blake3_hex(frame("kova.atomic.binding.v1") +
+        frame(b.build_id) +
+        frame(b.code_epoch) +
+        frame(b.artifact_digest) +
+        frame(b.object_digest) +
+        frame(b.linked_text_digest) +
+        frame(b.generated_code_digest) +
+        frame(b.source_atomic_event_digest) +
+        frame(b.source_location_digest) +
+        frame(b.target_instruction_digest) +
+        frame(b.observation_map_digest) +
+        frame(b.provenance_map_digest) +
+        frame(b.codegen_config_digest) +
+        frame(b.compiler_digest) +
+        frame(b.backend) +
+        frame(b.target_triple) +
+        frame(b.target_cpu) +
+        frame(b.target_features) +
+        frame(b.target_abi_digest) +
+        frame(b.source_model) +
+        frame(b.target_model) +
+        frame(b.model_rules_digest) +
+        atom_int(b.max_executions) +
+        atom_int(b.max_co_orders) +
+        atom_int(b.max_threads) +
+        atom_int(b.max_events) +
+        atom_int(b.max_unroll) +
+        atom_bool(b.assume_aligned) +
+        atom_bool(b.assume_closed_aliases) +
+        frame(b.extraction_version))
+}
+
+pub fn instruction_digest(i: TargetInst) -> String {
+    return blake3_hex(frame(opcode(i.op)) + frame(i.loc_name) + atom_int(width_bytes(i.width)) +
+        frame(i.dst_reg) + frame(i.src_reg) + frame(i.src2_reg) + frame(i.status_reg) +
+        atom_int(i.imm_val) + atom_bool(i.has_imm) + atom_int(i.provenance_event_id) +
+        frame(i.cond_reg_name) + atom_int(i.cond_val) + atom_bool(i.branch_eq) +
+        frame(i.label) + frame(i.target_label) + frame(i.addr_dep_reg_name))
+}
+
+fn observation_digest(t: TargetProgram) -> Result[String,String] {
+    let mut items = Vec[String].new()
+    for i in 0..t.obs_map.len() {
+        let m = t.obs_map[i]
+        let reg = canon_reg_for_arch(t.arch,m.target_reg_name)
+        for j in 0..i {
+            let prev = t.obs_map[j]
+            if prev.source_reg_id == m.source_reg_id || (prev.target_thread_id == m.target_thread_id &&
+                canon_reg_for_arch(t.arch,prev.target_reg_name) == reg) { return Err("duplicate observation register") }
+        }
+        items.push(atom_int(m.source_reg_id) + atom_int(m.target_thread_id) + frame(m.target_reg_name))
+    }
+    return Ok(blake3_hex(canonical_set(items)?))
+}
+
+// Only compiler recorder data can supply the decoded sequence and byte ranges.
+// The independent, pinned binding must be retained by the build that produced it.
+pub fn record_atomic_binding(source: LitmusProgram, t: TargetProgram,
+                             bounds: EvalBounds) -> Result[AtomicArtifactBinding,String] {
+    match t.artifact {
+        Some(a) => return from_record(a,source,t,bounds),
+        None => return Err("unbound target program"),
+    }
+}
+
+fn from_record(a: AtomicArtifact, source: LitmusProgram, t: TargetProgram,
+               bounds: EvalBounds) -> Result[AtomicArtifactBinding,String] {
+    let provenance = provenance_digest(a)?
+    if !starts_with(a.target_triple,target_arch_name(t.arch) + "-") || t.threads.len() != source.threads.len() ||
+        t.threads.len() == 0 || t.threads.len() > 64 { return Err("target architecture or topology mismatch") }
+    let mut index = 0
+    let mut data = frame(target_arch_name(t.arch)) + frame(location_digest(t.locations.as_slice())?) +
+        atom_bool(t.has_unsupported_inst) + frame(t.unsupported_reason)
+    let mut events = 0
+    for k in 0..t.threads.len() {
+        let thread = t.threads.as_slice()[k..k+1]
+        let src = source.threads.as_slice()[k..k+1]
+        if thread[0].thread_id != src[0].thread_id { return Err("thread identity mismatch") }
+        data += atom_int(thread[0].thread_id) + frame(thread[0].name) + atom_int(thread[0].instructions.len())
+        let mut event = 0
+        for j in 0..thread[0].instructions.len() {
+            if index >= a.spans.len() { return Err("missing instruction span") }
+            let span = a.spans[index]
+            let inst = thread[0].instructions[j]
+            let decoded = instruction_digest(inst)
+            if span.thread_id != thread[0].thread_id || span.ordinal != j || span.symbol != thread[0].name ||
+                span.source_event_id != inst.provenance_event_id || span.decoded_digest != decoded {
+                return Err("stale instruction provenance")
+            }
+            if event >= src[0].events.len() { return Err("no corresponding source event") }
+            if j > 0 && src[0].events[event].id != inst.provenance_event_id { event += 1 }
+            if event >= src[0].events.len() || src[0].events[event].id != inst.provenance_event_id {
+                return Err("non-contiguous source mapping")
+            }
+            data += frame(decoded)
+            index += 1
+        }
+        if event+1 != src[0].events.len() || thread[0].instructions.len() == 0 { return Err("incomplete provenance") }
+        events += src[0].events.len()
+    }
+    if index != a.spans.len() || events > 1024 { return Err("invalid atomic event coverage") }
+    return Ok(AtomicArtifactBinding {
+        build_id:a.build_id, code_epoch:a.code_epoch, artifact_digest:sha256_hex_slice(a.artifact.as_slice()),
+        object_digest:sha256_hex_slice(a.object.as_slice()), linked_text_digest:sha256_hex_slice(a.linked_text.as_slice()),
+        generated_code_digest:blake3_hex(frame(provenance) + frame(data)),
+        source_atomic_event_digest:source_event_digest(source)?, source_location_digest:location_digest(source.locations.as_slice())?,
+        target_instruction_digest:blake3_hex(data), observation_map_digest:observation_digest(t)?,
+        provenance_map_digest:provenance, codegen_config_digest:a.codegen_config_digest,
+        compiler_digest:a.compiler_digest, backend:a.backend, target_triple:a.target_triple,
+        target_cpu:a.target_cpu, target_features:a.target_features, target_abi_digest:a.target_abi_digest,
+        source_model:model_version_name(ModelId.KovaSourceC11_v1), target_model:model_version_name(model_for_arch(t.arch)),
+        model_rules_digest:a.model_rules_digest, max_executions:bounds.max_executions,
+        max_co_orders:bounds.max_co_orders, max_threads:64, max_events:1024, max_unroll:0,
+        assume_aligned:true, assume_closed_aliases:true, extraction_version:"kova.atomic.recorded.v1" })
+}
+
+pub fn check_bound_target_refinement(move source: LitmusProgram, target: TargetProgram,
+    binding: AtomicArtifactBinding, bounds: EvalBounds) -> Result[BoundRefinementReceipt,String] {
+    let current = record_atomic_binding(source,target,bounds)?
+    let id = binding_digest(current)
+    if id != binding_digest(binding) { return Err("stale atomic artifact binding") }
+    let mut stats = empty_stats()
+    let verdict = refine(move source,target.arch,target,bounds,mut stats)
+    let mut witness = ""
+    let result = match verdict {
+        RefinementVerdict.Refined(msg) => { "refined:" + msg }
+        RefinementVerdict.Counterexample(key,msg) => { witness = blake3_hex(key); "counterexample:" + msg }
+        RefinementVerdict.Inconclusive(msg) => { "inconclusive:" + msg }
+        RefinementVerdict.Unsupported(msg) => { "unsupported:" + msg }
+    }
+    let schema = "kova.herd7.bound-refinement.v1"
+    let digest = blake3_hex(frame(schema) + frame(id) + frame(result) + frame(stats.source) + frame(stats.target) +
+        atom_int(stats.source_count) + atom_int(stats.target_count) + atom_bool(stats.source_complete) +
+        atom_bool(stats.target_complete) + frame(witness))
+    return Ok(BoundRefinementReceipt { schema:schema, binding:current, verdict:verdict,
+        source_outcomes_digest:stats.source, target_outcomes_digest:stats.target,
+        source_executions:stats.source_count, target_executions:stats.target_count,
+        source_complete:stats.source_complete, target_complete:stats.target_complete,
+        counterexample_digest:witness, receipt_digest:digest })
 }
