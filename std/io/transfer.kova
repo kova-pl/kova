@@ -86,7 +86,7 @@ impl ArenaDmaBuffer {
         if node == 0 { return Err(move self) }
         let operation = unsafe { keel_resource_next_incarnation() }
         unsafe { ptr_store[DmaOwner](node, 0, DmaOwner {
-            next: 0, operation: operation, buffer: move self,
+            next: 0, operation: operation, arena: self.arena_key(), claiming: false, buffer: move self,
         }) }
         return Ok(DmaTransfer { signal: 0, node: node, operation: operation, phase: DmaTransferState.Submitted })
     }
@@ -116,6 +116,13 @@ impl Drop for DmaTransfer {
     }
 }
 
+fn dma_finish_orphan(node: i64) {
+    let owner = dma_claimed_owner(node)
+    drop(move owner)
+    dma_unlink_claimed(node)
+    __free_state(node)
+}
+
 impl DmaTransfer {
     pub fn operation_id(self) -> u64 { return self.operation }
     pub fn state(self) -> DmaTransferState { return self.phase }
@@ -134,9 +141,7 @@ impl DmaTransfer {
     pub fn complete_orphan(completion: DmaCompletion) -> bool {
         let node = dma_take_orphan(completion, 0)
         if node == 0 { return false }
-        let owner = unsafe { ptr_load[DmaOwner](node, 0) }
-        __free_state(node)
-        drop(move owner)
+        dma_finish_orphan(node)
         return true
     }
 
@@ -146,7 +151,7 @@ impl DmaTransfer {
         let DmaTransfer { signal, node, operation: _operation, phase } = move self
         let owner = unsafe { ptr_load[DmaOwner](node, 0) }
         __free_state(node)
-        let DmaOwner { next: _next, operation: _id, buffer: move buffer } = move owner
+        let DmaOwner { next: _next, operation: _id, arena: _arena, claiming: _claiming, buffer: move buffer } = move owner
         let cancelled = match phase { .OrphanedCanceling => true, _ => false }
         if !dma_return_pin(cancelled, dma_depart(signal)) {
             (move buffer).drop()

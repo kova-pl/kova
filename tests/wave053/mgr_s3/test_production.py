@@ -136,6 +136,7 @@ EXITS = {
     ]),
     "orphan_exit": ("io/transfer", lambda s: exit_proofs.dma_exit(s, orphan=True), [
         "drop(move owner)",
+        "dma_unlink_claimed(node)",
         "dma_abandon(self.node)",
     ]),
     "worker_exit": ("task/task", exit_proofs.worker_exit, [

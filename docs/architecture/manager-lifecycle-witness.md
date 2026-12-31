@@ -162,13 +162,16 @@ closure, which would also retire the ticket.
   The second of the waiter and completion owner to depart frees the signal.
   Abandonment publishes the node under the registry lock. Any worker can
   deliver the terminal receipt through `DmaTransfer.complete_orphan`, even
-  after the dropping worker exits. Only the worker that unlinks the node
-  releases its pin, outside the lock. A missing receipt retains the pin.
+  after the dropping worker exits. One worker claims the node under the
+  lock, releases its pin outside the lock, then unlinks it under the lock.
+  The node stays counted throughout pin release. A missing receipt retains
+  the pin.
   After joining producers and relinquishing attached transfers, the adapter
   calls `DmaTransfer.retire_arena` with terminal receipts. It drains only
   that arena and destroys it on success. On failure the arena stays live
-  for retry with the missing receipts. Raw worker exit cannot certify
-  device quiescence. Use `try_submit` for recoverable node allocation failure. The unsafe final receipt constructor
+  for retry after in-flight claims finish or missing receipts arrive.
+  Raw worker exit cannot certify device quiescence. Use `try_submit` for
+  recoverable node allocation failure. The unsafe final receipt constructor
   is restricted to terminal OS completions and immediate submission failure.
 
 ### Proof limits

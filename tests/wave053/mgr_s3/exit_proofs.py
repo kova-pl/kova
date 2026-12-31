@@ -264,16 +264,21 @@ def dma_exit(source, orphan=False):
             "self.node != 0": "true",
             "dma_abandon(self.node)": "s.registered += 1",
         })
+        finish = lower(block(source, "fn dma_finish_orphan("), {
+            "let owner = dma_claimed_owner(node)": "s.taken += 1",
+            "drop(move owner)": unpin,
+            "dma_unlink_claimed(node)": "s.ordered = s.ordered && s.unpinned == 1; s.unlinked += 1",
+            "__free_state(node)": "s.ordered = s.ordered && s.unlinked == 1; s.freed += 1",
+        })
         body += "\n" + lower(block(source, "fn complete_orphan("), {
-            **effects,
+            "dma_finish_orphan(node)": finish,
             "let node = dma_take_orphan(completion, 0)": "let found = matches && s.registered == 1",
             "if node == 0 { return false }": "if !found { return }",
-            "drop(move owner)": unpin,
             "return true": "return",
         })
-        return obligation("orphan_exit", "registered departed taken freed unpinned", "matches: bool",
+        return obligation("orphan_exit", "registered departed taken freed unpinned unlinked", "matches: bool",
                           "s.registered == 1 && s.departed == 1 && s.taken == (if matches { 1 } else { 0 }) && "
-                          "s.freed == s.taken && s.unpinned == s.taken", body)
+                          "s.unlinked == s.taken && s.freed == s.taken && s.unpinned == s.taken", body)
     cancel = lower(block(source, "fn cancel(mut self,"), {
         "self.phase = DmaTransferState.OrphanedCanceling": "s.detached += 1",
         "return IoTransferErr[ArenaDmaBuffer].CanceledInFlight(error)": "",
@@ -283,7 +288,7 @@ def dma_exit(source, orphan=False):
         "dma_matches(self.operation, completion.operation)": "matches",
         "return Err(move self)": "return",
         "let DmaTransfer { signal, node, operation: _operation, phase } = move self": "",
-        "let DmaOwner { next: _next, operation: _id, buffer: move buffer } = move owner": "",
+        "let DmaOwner { next: _next, operation: _id, arena: _arena, claiming: _claiming, buffer: move buffer } = move owner": "",
         "let cancelled = match phase { .OrphanedCanceling => true, _ => false }": "",
         "if !dma_return_pin(cancelled, dma_depart(signal))":
             "s.departed += 1; if !(s.detached == 0 && !gone)",

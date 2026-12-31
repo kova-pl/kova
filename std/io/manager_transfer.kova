@@ -10,11 +10,13 @@ import std.mem.{ArenaMgr, __arena_handle, __alloc_state, __free_state}
 struct DmaOwner {
     next: i64,
     operation: u64,
+    arena: usize,
+    claiming: bool,
     buffer: ArenaDmaBuffer,
 }
 
-// The chunk gate protects the head and every link.
-// Nodes are detached before running destructors or unpinning.
+// The chunk gate protects links and claims. The immutable arena key
+// keeps a claim countable without accessing its buffer during unpin.
 @no_suspend
 extern "C" fn kova_mem_dma_orphans() -> *mut i64
 @no_suspend
@@ -49,25 +51,52 @@ fn dma_take_orphan(receipt: DmaCompletion, arena: usize) -> i64 {
     unsafe { keel_mem_lock_chunks() }
     defer { unsafe { keel_mem_unlock_chunks() } }
     let head = unsafe { kova_mem_dma_orphans() }
-    let mut previous: i64 = 0
     let mut node = unsafe { *head }
     while node != 0 {
         unsafe {
             let entry = ptr.from_addr[*mut DmaOwner](builtin.lossy_to[usize](node))
-            if dma_matches((*entry).operation, receipt.operation) &&
-                (arena == 0 || (*entry).buffer.arena_key() == arena) {
+            if !(*entry).claiming && dma_matches((*entry).operation, receipt.operation) &&
+                (arena == 0 || (*entry).arena == arena) {
+                (*entry).claiming = true
+                return node
+            }
+            node = (*entry).next
+        }
+    }
+    return 0
+}
+
+// Snapshot under the gate because another unlink can change this node's
+// next link. Only the claimant consumes the buffer.
+@no_suspend
+fn dma_claimed_owner(node: i64) -> DmaOwner {
+    unsafe { keel_mem_lock_chunks() }
+    defer { unsafe { keel_mem_unlock_chunks() } }
+    return unsafe { ptr_load[DmaOwner](node, 0) }
+}
+
+@no_suspend
+fn dma_unlink_claimed(node: i64) {
+    unsafe { keel_mem_lock_chunks() }
+    defer { unsafe { keel_mem_unlock_chunks() } }
+    let head = unsafe { kova_mem_dma_orphans() }
+    let mut previous: i64 = 0
+    let mut cursor = unsafe { *head }
+    while cursor != 0 {
+        unsafe {
+            let entry = ptr.from_addr[*mut DmaOwner](builtin.lossy_to[usize](cursor))
+            if cursor == node {
                 if previous == 0 { *head = (*entry).next }
                 else {
                     let prev = ptr.from_addr[*mut DmaOwner](builtin.lossy_to[usize](previous))
                     (*prev).next = (*entry).next
                 }
-                return node
+                return
             }
-            previous = node
-            node = (*entry).next
+            previous = cursor
+            cursor = (*entry).next
         }
     }
-    return 0
 }
 
 // Exactly two owners, each exchanges once. The first publishes departure.
@@ -109,7 +138,7 @@ impl DmaTransfer {
         while cursor != 0 {
             unsafe {
                 let entry = ptr.from_addr[*mut DmaOwner](builtin.lossy_to[usize](cursor))
-                if (*entry).buffer.arena_key() == key { count += 1 }
+                if (*entry).arena == key { count += 1 }
                 cursor = (*entry).next
             }
         }
@@ -117,18 +146,14 @@ impl DmaTransfer {
     }
 
     /// Join producers and relinquish attached transfers before retirement.
-    /// Retry with missing terminal receipts on false. Only success destroys
-    /// the arena. Completion workers may race to claim the same receipt.
+    /// Retry after pending completions or supply missing receipts.
+    /// Only success destroys the arena. Workers may race for a receipt.
     pub fn retire_arena(arena: ArenaMgr, receipts: []DmaCompletion) -> bool {
         let key = builtin.lossy_to[usize](__arena_handle(arena))
         if key == 0 { return false }
         for i in 0..receipts.len() {
             let node = dma_take_orphan(receipts[i], key)
-            if node != 0 {
-                let owner = unsafe { ptr_load[DmaOwner](node, 0) }
-                __free_state(node)
-                drop(move owner)
-            }
+            if node != 0 { dma_finish_orphan(node) }
         }
         if DmaTransfer.orphan_count(arena) != 0 { return false }
         arena.destroy()
