@@ -107,6 +107,32 @@ static inline uint64_t hp_win_fetch_add_u64(KEEL_HP_ATOMIC(uint64_t) *p, uint64_
 #endif
 }
 
+static inline uint64_t hp_win_fetch_or_u64(KEEL_HP_ATOMIC(uint64_t) *p, uint64_t mask) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    return (uint64_t)InterlockedOr64((volatile LONG64 *)p, (LONG64)mask);
+#else
+    return atomic_fetch_or_explicit(p, mask, memory_order_acq_rel);
+#endif
+}
+
+static inline uint64_t hp_win_load_u64(const KEEL_HP_ATOMIC(uint64_t) *p) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    return (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)p, 0, 0);
+#else
+    return atomic_load_explicit(p, memory_order_acquire);
+#endif
+}
+
+static inline void hp_win_cpu_yield(void) {
+#if defined(KEEL_HP_WIN_HEADERS_PROVIDED)
+    sched_yield();
+#else
+    SwitchToThread();
+#endif
+}
+
+#define HP_WIN_LOOKUP_SHUTDOWN_BIT (1ULL << 63)
+
 static struct hp_slot *hp_win_slot_locked(keel_dev_ctx_t *ctx, struct hp_block **staged,
                                           uint32_t id, bool create) {
     if (!ctx) return NULL;
@@ -371,28 +397,34 @@ void keel_hp_shutdown(keel_dev_ctx_t *ctx, const char *uds_path) {
     if (!ctx) return;
     hp_win_lock(ctx);
 
-    /* Reverse publication first and release each slot's ownership ref while
-     * preserving any outstanding SCC pins held by executing/unwinding callers. */
+    /* Phase 1: Unpublish ALL callable entries (direct slot + all table cells)
+     * BEFORE releasing ownership refs or destroying any executable slab. */
+    if (ctx->direct_slot) {
+        hp_win_store_ptr(&ctx->direct_slot->entry, 0);
+    }
+    for (struct hp_block *b = hp_win_load_block_ptr(&ctx->blocks); b; b = b->next) {
+        for (size_t i = 0; i < KEEL_HP_BLOCK_SIZE; ++i) {
+            hp_win_store_ptr(b->slots[i].cell, 0);
+        }
+    }
+    for (size_t i = 0; i < KEEL_HP_MAX_SLABS; ++i) {
+        if (ctx->slabs[i].active) ctx->slabs[i].retired_pending = 1;
+    }
+
+    /* Phase 2: Release slot ownership refs (preserving caller SCC pins), then
+     * sweep slabs only once both SCC pins and direct-slot readers have drained. */
     for (struct hp_block *b = hp_win_load_block_ptr(&ctx->blocks); b; b = b->next) {
         for (size_t i = 0; i < KEEL_HP_BLOCK_SIZE; ++i) {
             struct hp_slot *s = &b->slots[i];
-            hp_win_store_ptr(s->cell, 0);
             uint32_t old_sid = s->legacy_slab;
             if (old_sid != 0) {
                 s->legacy_slab = 0;
                 keel_hp_slab_t *old_slab = hp_win_find_slab_locked(ctx, old_sid);
-                if (old_slab) {
-                    old_slab->retired_pending = 1;
-                    (void)hp_win_release_slab_locked(ctx, old_sid);
+                if (old_slab && hp_win_load_i32(&old_slab->scc_refcount) > 0) {
+                    (void)hp_win_fetch_add_i32(&old_slab->scc_refcount, -1);
                 }
             }
         }
-    }
-    if (ctx->direct_slot) {
-        hp_win_store_ptr(&ctx->direct_slot->entry, 0);
-    }
-    for (size_t i = 0; i < KEEL_HP_MAX_SLABS; ++i) {
-        if (ctx->slabs[i].active) ctx->slabs[i].retired_pending = 1;
     }
     (void)hp_win_sweep_retired_locked(ctx, 0);
 
@@ -404,8 +436,14 @@ void keel_hp_shutdown(keel_dev_ctx_t *ctx, const char *uds_path) {
         }
     }
     if (!any_active) {
+        /* Close the lock-free lookup gate, detach ctx->blocks, and wait for
+         * any in-flight keel_hp_slot_entry callers to drain before freeing. */
+        (void)hp_win_fetch_or_u64(&ctx->win_lookup_state, HP_WIN_LOOKUP_SHUTDOWN_BIT);
         struct hp_block *blocks = hp_win_load_block_ptr(&ctx->blocks);
         hp_win_store_block_ptr(&ctx->blocks, NULL);
+        while ((hp_win_load_u64(&ctx->win_lookup_state) & ~HP_WIN_LOOKUP_SHUTDOWN_BIT) != 0u) {
+            hp_win_cpu_yield();
+        }
         hp_win_free_blocks(blocks);
         while (ctx->exports) {
             struct hp_export *e = ctx->exports;
@@ -468,17 +506,27 @@ int keel_hp_release_slab_scc(keel_dev_ctx_t *ctx, uint32_t slab_id) {
     return rc;
 }
 
-/* Lock-free fast path: blocks are published with release ordering after their
- * cell pointers are initialized, and freed only during quiescent shutdown. */
+/* Lock-free fast path guarded by win_lookup_state admission counter so
+ * concurrent quiescent shutdown cannot free ctx->blocks during traversal. */
 uintptr_t keel_hp_slot_entry(const keel_dev_ctx_t *ctx, uint32_t slot_idx) {
     if (!ctx) return 0;
+    KEEL_HP_ATOMIC(uint64_t) *gate = &((keel_dev_ctx_t *)ctx)->win_lookup_state;
+    uint64_t prev = hp_win_fetch_add_u64(gate, 1u);
+    if ((prev & HP_WIN_LOOKUP_SHUTDOWN_BIT) != 0u) {
+        (void)hp_win_fetch_add_u64(gate, (uint64_t)-1);
+        return 0;
+    }
+    uintptr_t entry = 0;
     uint32_t index = slot_idx / KEEL_HP_BLOCK_SIZE;
     struct hp_block *b = hp_win_load_block_ptr(&ctx->blocks);
     while (b && b->index != index)
         b = b->next;
-    if (!b) return 0;
-    const struct hp_slot *slot = &b->slots[slot_idx % KEEL_HP_BLOCK_SIZE];
-    return hp_win_load_ptr(slot->cell);
+    if (b) {
+        const struct hp_slot *slot = &b->slots[slot_idx % KEEL_HP_BLOCK_SIZE];
+        entry = hp_win_load_ptr(slot->cell);
+    }
+    (void)hp_win_fetch_add_u64(gate, (uint64_t)-1);
+    return entry;
 }
 
 int keel_hp_win_commit_slab(keel_dev_ctx_t *ctx, const keel_hp_win_commit_t *req,
@@ -491,6 +539,10 @@ int keel_hp_win_commit_slab(keel_dev_ctx_t *ctx, const keel_hp_win_commit_t *req
     }
 
     hp_win_lock(ctx);
+    if ((hp_win_load_u64(&ctx->win_lookup_state) & HP_WIN_LOOKUP_SHUTDOWN_BIT) != 0u) {
+        hp_win_unlock(ctx);
+        return KEEL_HP_INVALID;
+    }
     (void)hp_win_sweep_retired_locked(ctx, 0);
 
     if (ctx->page_size == 0 || req->total_bytes == 0 || req->total_bytes > KEEL_HP_BYTE_LIMIT ||
@@ -745,14 +797,39 @@ int keel_hp_win_commit_slab(keel_dev_ctx_t *ctx, const keel_hp_win_commit_t *req
     return KEEL_HP_OK;
 
 rollback: {
-    int ft_deleted = 1;
+    int retain_slab = 0;
 #if defined(_M_X64) || defined(__x86_64__)
     if (registered_rt_funcs) {
-        ft_deleted = RtlDeleteFunctionTable(registered_rt_funcs) ? 1 : 0;
+        if (RtlDeleteFunctionTable(registered_rt_funcs)) {
+            registered_rt_funcs = NULL;
+            registered_rt_bytes = 0;
+        } else {
+            retain_slab = 1;
+        }
     }
 #endif
-    if (base && ft_deleted) {
-        (void)VirtualFree(base, 0, MEM_RELEASE);
+    if (base && !retain_slab) {
+        if (VirtualFree(base, 0, MEM_RELEASE)) {
+            base = NULL;
+        } else {
+            retain_slab = 1;
+        }
+    }
+    if (retain_slab && base) {
+        memset(slab, 0, sizeof(*slab));
+        if (ctx->next_slab_id == 0) ctx->next_slab_id = 1;
+        slab->slab_id = ctx->next_slab_id++;
+        slab->active = 1;
+        slab->committed = 1;
+        slab->retired_pending = 1;
+        slab->base = base;
+        slab->total_bytes = req->total_bytes;
+#if defined(_M_X64) || defined(__x86_64__)
+        slab->eh_frame_addr = (uintptr_t)registered_rt_funcs;
+        slab->eh_frame_size = registered_rt_bytes;
+#endif
+        hp_win_store_i32(&slab->scc_refcount, 0);
+        ctx->mapped_bytes += req->total_bytes;
     }
     hp_win_free_blocks(staged_blocks);
     free(slots);
@@ -814,6 +891,9 @@ int keel_hp_win_retire_slab(keel_dev_ctx_t *ctx, uint32_t slab_id) {
         }
     }
     (void)hp_win_sweep_retired_locked(ctx, result < 0 ? slab_id : 0);
+    if (result == 0 && !hp_win_find_slab_locked(ctx, slab_id)) {
+        result = 1;
+    }
     hp_win_unlock(ctx);
     return result;
 }

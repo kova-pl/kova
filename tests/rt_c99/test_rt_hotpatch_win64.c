@@ -597,6 +597,122 @@ static void test_win64_rollback_and_no_leaked_blocks(void) {
     keel_hp_shutdown(&ctx, NULL);
 }
 
+static void test_win64_rollback_free_failure_retained(void) {
+    keel_dev_ctx_t ctx;
+    uint8_t img[8192];
+    keel_hp_seg_desc_t segs[2];
+    keel_hp_pair_t pair;
+    keel_hp_win_reloc_t relocs[3];
+    keel_hp_win_unwind_t unwind;
+
+    assert(keel_hp_init(&ctx, NULL) == 0);
+    build_two_page_image(img, segs, &pair, 6u, relocs, &unwind);
+    keel_hp_win_commit_t req = {
+        .transaction = 777u,
+        .image = img,
+        .total_bytes = sizeof(img),
+        .segs = segs,
+        .num_segs = 2u,
+        .num_pairs = 1u,
+        .pairs = &pair,
+        .relocs = relocs,
+        .num_relocs = 3u,
+        .unwind = unwind,
+    };
+
+    /* Combine VirtualProtect failure + VirtualFree failure during rollback. */
+    reset_mock();
+    g_fail_protect_at = 0;
+    g_fail_free = 1;
+    assert(keel_hp_win_commit_slab(&ctx, &req, NULL, NULL, NULL) == KEEL_HP_UNSUPPORTED);
+    assert(g_live_allocs == 1 && g_live_fts == 0);
+    assert(ctx.mapped_bytes == sizeof(img));
+    assert(ctx.reclaimed_slabs_count == 0u);
+    assert(keel_hp_slot_entry(&ctx, 6u) == 0u);
+    assert(atomic_load(&ctx.blocks) == NULL);
+
+    /* Clear VirtualFree fault: next sweep retries and reclaims cleanly. */
+    reset_mock();
+    assert(keel_hp_poll_once(&ctx, 0) == -1);
+    assert(g_event_count == 1u && g_events[0].op == OP_FREE);
+    assert(g_live_allocs == 0 && g_live_fts == 0);
+    assert(ctx.mapped_bytes == 0u && ctx.reclaimed_slabs_count == 1u);
+
+    keel_hp_shutdown(&ctx, NULL);
+}
+
+typedef struct {
+    keel_dev_ctx_t *ctx;
+    atomic_int stop;
+} lookup_race_state_t;
+
+static void *lookup_race_reader(void *arg) {
+    lookup_race_state_t *st = (lookup_race_state_t *)arg;
+    uint32_t iter = 0;
+    while (!atomic_load(&st->stop)) {
+        (void)keel_hp_slot_entry(st->ctx, iter % 4u);
+        (void)keel_hp_slot_entry(st->ctx, 10000u);
+        iter++;
+    }
+    return NULL;
+}
+
+static void test_win64_concurrent_lookup_shutdown_race(void) {
+    uint8_t img[8192];
+    keel_hp_seg_desc_t segs[2];
+    keel_hp_pair_t pairs[2];
+    keel_hp_win_reloc_t relocs[3];
+    keel_hp_win_unwind_t unwind;
+    build_two_page_image(img, segs, &pairs[0], 0u, relocs, &unwind);
+    pairs[1] = (keel_hp_pair_t){10000u, 0u, 0u};
+
+    reset_mock();
+    pthread_mutex_lock(&g_mock_mu);
+    g_record_events = 0;
+    pthread_mutex_unlock(&g_mock_mu);
+
+    for (int round = 0; round < 100; ++round) {
+        keel_dev_ctx_t ctx;
+        keel_hp_direct_slot_t dslot;
+        memset(&dslot, 0, sizeof(dslot));
+        assert(keel_hp_init(&ctx, NULL) == 0);
+        ctx.direct_slot = &dslot;
+        ctx.direct_index = 0u;
+
+        keel_hp_win_commit_t req = {
+            .image = img,
+            .total_bytes = sizeof(img),
+            .segs = segs,
+            .num_segs = 2u,
+            .num_pairs = 2u,
+            .pairs = pairs,
+            .relocs = relocs,
+            .num_relocs = 3u,
+            .unwind = unwind,
+        };
+        assert(keel_hp_win_commit_slab(&ctx, &req, NULL, NULL, NULL) == KEEL_HP_OK);
+
+        lookup_race_state_t st = {&ctx, 0};
+        atomic_init(&st.stop, 0);
+        pthread_t th[4];
+        for (int i = 0; i < 4; ++i) {
+            assert(pthread_create(&th[i], NULL, lookup_race_reader, &st) == 0);
+        }
+        if ((round & 1) == 0) sched_yield();
+        keel_hp_shutdown(&ctx, NULL);
+        assert(atomic_load(&dslot.entry) == 0u);
+        assert(keel_hp_slot_entry(&ctx, 0u) == 0u);
+        assert(keel_hp_slot_entry(&ctx, 10000u) == 0u);
+        atomic_store(&st.stop, 1);
+        for (int i = 0; i < 4; ++i) {
+            assert(pthread_join(th[i], NULL) == 0);
+        }
+        assert(g_live_allocs == 0 && g_live_fts == 0);
+        assert(ctx.mapped_bytes == 0u);
+        assert(atomic_load(&ctx.blocks) == NULL);
+    }
+}
+
 static void test_win64_shutdown_respects_scc_pin(void) {
     keel_dev_ctx_t ctx;
     uint8_t img[8192];
@@ -900,11 +1016,13 @@ int main(void) {
     test_win64_zero_unwind_entries();
     test_win64_reloc_and_unwind_fail_closed();
     test_win64_rollback_and_no_leaked_blocks();
+    test_win64_rollback_free_failure_retained();
     test_win64_shutdown_respects_scc_pin();
     test_win64_destroy_failures_and_auto_sweep();
     test_win64_multislot_batch_refcount();
     test_win64_concurrent_stress();
-    printf("PASS test_rt_hotpatch_win64 (W^X, SEH, SRWLOCK, pin-safe shutdown, auto-sweep, stress)\n");
+    test_win64_concurrent_lookup_shutdown_race();
+    printf("PASS test_rt_hotpatch_win64 (W^X, SEH, SRWLOCK, lookup-gate shutdown, auto-sweep, stress)\n");
     return 0;
 }
 

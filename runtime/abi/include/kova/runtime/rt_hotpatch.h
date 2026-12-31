@@ -154,6 +154,8 @@ typedef struct keel_dev_ctx {
 #if defined(_WIN32)
     /* Opaque SRWLOCK storage (sizeof(SRWLOCK) == sizeof(void *) on Windows). */
     void *win_lock;
+    /* Bit 63: shutdown/block-detach gate; bits 0..62: active lock-free lookups. */
+    KEEL_HP_ATOMIC(uint64_t) win_lookup_state;
 #endif
 
     keel_hp_slab_t slabs[KEEL_HP_MAX_SLABS];
