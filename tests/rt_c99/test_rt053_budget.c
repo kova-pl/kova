@@ -131,9 +131,14 @@ static void nested(void) {
     rt053_clock_set(100);
     CHECK(!kova_run_enter(&outer, &outer, NULL, &m));
     CHECK(outer.level == KOVA_RUN_L2);
-    CHECK(kova_run_enter(&inner, &inner, NULL, NULL) == &outer);
+    cpu += 7;
+    rt053_clock_set(110);
+    CHECK(kova_run_enter(&inner, &inner, NULL, &m) == &outer);
     CHECK(!kova_run_current(&outer) && kova_run_current(&inner) == &inner);
-    kova_run_leave(&inner, &outer);
+    cpu += 30;
+    rt053_clock_set(160);
+    CHECK(kova_run_leave(&inner, &outer) == 30);
+    cpu += 9;
     CHECK(kova_run_current(&outer) == &outer);
     m.phase = KOVA_DROP;
     rt053_clock_set(20100);
@@ -145,7 +150,24 @@ static void nested(void) {
     CHECK(kova_io_slice_due(&outer, 100));
     m.view.fuel = 0;
     CHECK(kova_run_budget_slow(&outer, CAPS));
-    kova_run_leave(&outer, NULL);
+    CHECK(kova_run_leave(&outer, NULL) == 16);
+
+    /* Missing CPU samples fall back to exclusive wall intervals, even
+     * through an unmetered child. Keep the absolute deadline unchanged. */
+    kova_run_lease_t lease = {.reserved_cpu_ns = 500, .dispatch_limit_ns = 500};
+    cpu = UINT64_MAX;
+    rt053_clock_set(100);
+    CHECK(!kova_run_enter(&outer, &outer, &lease, NULL));
+    rt053_clock_set(110);
+    CHECK(kova_run_enter(&inner, &inner, NULL, &m) == &outer);
+    rt053_clock_set(160);
+    CHECK(kova_run_leave(&inner, &outer) == 50);
+    CHECK(kova_run_enter(&inner, &inner, NULL, NULL) == &outer);
+    rt053_clock_set(180);
+    CHECK(!kova_run_leave(&inner, &outer));
+    rt053_clock_set(200);
+    CHECK(kova_run_leave(&outer, NULL) == 30);
+    CHECK(outer.wall_end_ns == 600 && lease.start_wall_ns == 100);
 }
 
 static void leased_dispatch(void) {

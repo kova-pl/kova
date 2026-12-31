@@ -29,6 +29,18 @@ kova_run_budget_t* kova_run_current(void* task) {
     return active && active->task == task ? active : NULL;
 }
 
+/* At pause, replace each baseline with elapsed time. At resume the same
+ * subtraction restores a baseline excluding the entire nested interval.
+ * Lease timestamps and absolute wall deadlines stay unchanged. */
+static void rebase(kova_run_budget_t* b, uint64_t wall, uint64_t cpu) {
+    if (cpu == UINT64_MAX || cpu < b->cpu_start_ns)
+        b->flags |= KOVA_RUN_CONSERVATIVE_WALL;
+    else
+        b->cpu_start_ns = cpu - b->cpu_start_ns;
+    b->next_clock_check_ns = wall != UINT64_MAX && wall >= b->next_clock_check_ns
+        ? wall - b->next_clock_check_ns : UINT64_MAX;
+}
+
 /* A lease supplies the grant and service slice. Without one the legacy
  * scheduler has no time cap. An attached meter still enables L2. */
 kova_run_budget_t* kova_run_enter(kova_run_budget_t* b, void* task,
@@ -40,10 +52,12 @@ kova_run_budget_t* kova_run_enter(kova_run_budget_t* b, void* task,
         .fuel = KOVA_RUN_INITIAL_FUEL, .clock_countdown = KOVA_RUN_CLOCK_INTERVAL,
         .wall_end_ns = UINT64_MAX, .cpu_limit_ns = UINT64_MAX
     };
-    if (b->level) {
+    if (b->level || (previous && previous->level)) {
         uint64_t wall = now(false);
         b->next_clock_check_ns = wall;
         b->cpu_start_ns = now(true);
+        if (previous && previous->level)
+            rebase(previous, wall, b->cpu_start_ns);
         if (lease) {
             lease->start_wall_ns = wall;
             lease->start_cpu_ns = b->cpu_start_ns;
@@ -61,7 +75,7 @@ static uint64_t measured(kova_run_budget_t* b, uint64_t wall, uint64_t cpu) {
     if (cpu == UINT64_MAX || cpu <= b->cpu_start_ns ||
         (b->flags & KOVA_RUN_CONSERVATIVE_WALL)) {
         b->flags |= KOVA_RUN_CONSERVATIVE_WALL;
-        uint64_t start = b->lease ? b->lease->start_wall_ns : b->next_clock_check_ns;
+        uint64_t start = b->next_clock_check_ns;
         return wall >= start ? wall - start : UINT64_MAX;
     }
     return cpu - b->cpu_start_ns;
@@ -81,10 +95,15 @@ static void calibrate(uint64_t elapsed, uint32_t checks) {
 
 uint64_t kova_run_leave(kova_run_budget_t* b, kova_run_budget_t* previous) {
     active = previous;
-    if (!b->level) return 0;
+    if (!b->level && (!previous || !previous->level)) return 0;
     uint64_t cpu = now(true);
     uint64_t wall = now(false);
-    uint64_t start = b->lease ? b->lease->start_wall_ns : b->next_clock_check_ns;
+    if (previous && previous->level) {
+        if (cpu < b->cpu_start_ns) previous->flags |= KOVA_RUN_CONSERVATIVE_WALL;
+        rebase(previous, wall, cpu);
+    }
+    if (!b->level) return 0;
+    uint64_t start = b->next_clock_check_ns;
     if (wall >= start && wall != UINT64_MAX && b->fuel < KOVA_RUN_INITIAL_FUEL)
         calibrate(wall - start, KOVA_RUN_INITIAL_FUEL - b->fuel);
     return measured(b, wall, cpu);
