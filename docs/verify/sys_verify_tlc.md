@@ -14,11 +14,14 @@ Run from the repository root on a POSIX host with the native Kova compiler.
 ```sh
 export KOVA_STD_DIR="$PWD/std"
 export KOVA="${KOVA:-/private/tmp/wt-kova-next/preview-all-ready/build-mac-rel/kova}"
-"$KOVA" build tools/kova_verify -o /tmp/kova-verify
+python3 tools/kova_verify/build.py -o /tmp/kova-verify
 fixture=tests/verify/sys_verify_tlc
 /tmp/kova-verify validate "$fixture"
 /tmp/kova-verify check "$fixture" --emit-only --out /tmp/lock
 ```
+
+The build script embeds the SHA-256 identities of the lock and adapter from
+the same source snapshot it compiles. Direct unstamped builds reject replay.
 
 For live checking, put Java on `PATH` and download `tla2tools.jar` from the
 [TLA+ releases](https://github.com/tlaplus/tlaplus/releases). The integration

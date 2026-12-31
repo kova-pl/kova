@@ -1,0 +1,133 @@
+package artifact_test
+import std.collections.{Vec}
+import std.crypto.{blake3_hex,sha256_hex_slice}
+import std.fmt.{fmt_i64}
+import stage1.verify.atomic_artifact.{AtomicArtifact,InstructionSpan}
+import stage1.verify.herd7_m2.{AtomicEvent, BitWidth, EvalBounds, MemoryOrder, ThreadGraph,
+    LitmusProgram, ValueExpr, make_location, make_load, make_store, empty_litmus, default_eval_bounds}
+import stage1.verify.herd7_m3.{TargetArch,TargetProgram,ObsMapping,RefinementVerdict,
+    empty_target_program, parse_target_thread_text, instruction_digest, record_atomic_binding,
+    check_bound_target_refinement}
+
+fn publication() -> LitmusProgram {
+    let mut p = empty_litmus("MP")
+    p.locations.push(make_location(0,"x",BitWidth.B32,0))
+    p.locations.push(make_location(1,"y",BitWidth.B32,0))
+    let mut a = ThreadGraph { thread_id:0, name:"P0", events:Vec[AtomicEvent].new() }
+    let mut b = ThreadGraph { thread_id:1, name:"P1", events:Vec[AtomicEvent].new() }
+    a.events.push(make_store(0,0,0,BitWidth.B32,MemoryOrder.Relaxed,ValueExpr.Const(1)))
+    a.events.push(make_store(1,0,1,BitWidth.B32,MemoryOrder.Release,ValueExpr.Const(1)))
+    b.events.push(make_load(2,1,1,BitWidth.B32,MemoryOrder.Acquire,0))
+    b.events.push(make_load(3,1,0,BitWidth.B32,MemoryOrder.Relaxed,1))
+    p.threads.push(move a)
+    p.threads.push(move b)
+    p.observations.reg_ids.push(0)
+    p.observations.reg_ids.push(1)
+    p.observations.reg_names.push("r0")
+    p.observations.reg_names.push("r1")
+    return move p
+}
+
+// clang -target arm64-apple-darwin -c. x8 and x9 are the resolved addresses
+// of x and y. The only change in the second vector is STLR -> STR.
+fn emitted(weak: bool, mutant: String) -> Result[TargetProgram,String] {
+    let x86 = mutant == "x86" || mutant == "x86-forged"
+    let mut t = empty_target_program(if x86 { TargetArch.X86_64 } else { TargetArch.AArch64 },"MP")
+    t.locations.push(make_location(0,"x",BitWidth.B32,0))
+    t.locations.push(make_location(1,"y",BitWidth.B32,0))
+    let store = if weak && mutant != "forged" { "str" } else { "stlr" }
+    let mut a = parse_target_thread_text(t.arch,0,"P0",if x86 { "mfence\nmov [x], eax\nxchg [y], eax\n" } else { "mov w0, #1\nstr w0, [x]\n" + store + " w0, [y]\n" })?
+    let mut b = parse_target_thread_text(t.arch,1,"P1",if x86 { "mov eax, [y]\nmov ecx, [x]\n" } else { "ldar w0, [y]\nldr w1, [x]\n" })?
+    a.instructions.as_mut_slice()[0].provenance_event_id = 0
+    a.instructions.as_mut_slice()[1].provenance_event_id = 0
+    a.instructions.as_mut_slice()[2].provenance_event_id = 1
+    b.instructions.as_mut_slice()[0].provenance_event_id = 2
+    b.instructions.as_mut_slice()[1].provenance_event_id = 3
+    t.threads.push(move a)
+    t.threads.push(move b)
+    t.obs_map.push(ObsMapping { source_reg_id:0,target_thread_id:1,target_reg_name:if x86 { "eax" } else { "w0" } })
+    t.obs_map.push(ObsMapping { source_reg_id:1,target_thread_id:1,target_reg_name:if x86 { "ecx" } else if mutant == "alias" { "x0" } else { "w1" } })
+    if mutant == "text-only" { return Ok(move t) }
+    let arm: []u8 = [32,0,128,82, 0,1,0,185, 32,253,159,136, 32,253,223,136, 1,1,64,185]
+    let intel: []u8 = [15,174,240, 65,137,0, 65,135,1, 65,139,1, 65,139,8]
+    let size = if x86 { 3 } else { 4 }
+    let mut bytes = Vec[u8].new()
+    let mut obj = Vec[u8].new()
+    let mut text = Vec[u8].new()
+    for i in 0..(size*5) {
+        let mut x = if x86 { intel[i] } else { arm[i] }
+        if mutant == "x86-forged" && i == 7 { x = 137 }
+        if weak && i == 9 { x = 1 }
+        if weak && i == 10 { x = 0 }
+        if weak && i == 11 { x = 185 }
+        bytes.push(x)
+        obj.push(x)
+        text.push(x)
+    }
+    let mut spans = Vec[InstructionSpan].new()
+    for thread in t.threads.as_slice() {
+        for i in 0..thread.instructions.len() {
+            let inst = thread.instructions.as_slice()[i..i+1]
+            let start = spans.len()*size
+            spans.push(InstructionSpan { source_event_id:inst[0].provenance_event_id,
+                cbpir_id:"pir." + fmt_i64(inst[0].provenance_event_id),symbol:thread.name,section:"__text",
+                thread_id:thread.thread_id,ordinal:i,start:start,end:start+size,decoded_digest:instruction_digest(inst[0]),
+                interval_sha256:sha256_hex_slice(text.as_slice()[start..start+size]) })
+        }
+    }
+    if mutant == "bytes" { bytes[1] = 1 }
+    if mutant == "object" { obj[1] = 1 }
+    if mutant == "pir" { spans.as_mut_slice()[0].cbpir_id = "pir.999" }
+    if mutant == "span" { spans.as_mut_slice()[0].end = 5 }
+    if mutant == "event" { spans.as_mut_slice()[0].source_event_id = 9 }
+    let record = AtomicArtifact { artifact:move bytes, object:move obj, linked_text:move text,
+        text_offset:0,spans:move spans,build_id:"build",code_epoch:"1",backend:"llvm",
+        target_triple:if x86 || mutant == "arch" { "x86_64-apple-darwin" } else { "aarch64-apple-darwin" },
+        target_cpu:"generic",target_features:"",target_abi_digest:blake3_hex("abi"),
+        compiler_digest:blake3_hex(if mutant == "compiler" { "changed" } else { "compiler" }),
+        model_rules_digest:blake3_hex(if mutant == "rules" { "changed" } else { "rules" }),
+        codegen_config_digest:blake3_hex(if mutant == "flags" { "-O0" } else { "-O2" }),
+        relocation_digest:blake3_hex("none"), address_digest:blake3_hex(if x86 { "r8=x,r9=y" } else { "x8=x,x9=y" }) }
+    t.artifact = Some(move record)
+    return Ok(move t)
+}
+
+@test
+fn bound_publication() -> void {
+    let bounds = default_eval_bounds()
+    let target = emitted(false,"") catch { assert(false); return }
+    let binding = record_atomic_binding(publication(),target,bounds) catch { assert(false); return }
+    let r = check_bound_target_refinement(publication(),target,binding,bounds) catch { assert(false); return }
+    assert(r.source_complete && r.target_complete && r.source_executions > 0 && r.target_executions > 0)
+    match r.verdict { RefinementVerdict.Refined(_) => {}, _ => assert(false), }
+    let mutants: []String = ["bytes","object","pir","span","event","compiler","rules","flags","arch","alias","text-only"]
+    for name in mutants {
+        let t = emitted(false,name) catch { assert(false); return }
+        if let Ok(_) = check_bound_target_refinement(publication(),t,binding,bounds) { assert(false) }
+    }
+    // All byte hashes and the claimed decoded manifest are internally consistent.
+    let forged = emitted(true,"forged") catch { assert(false); return }
+    if let Ok(_) = record_atomic_binding(publication(),forged,bounds) { assert(false) }
+    let weak = emitted(true,"") catch { assert(false); return }
+    if let Ok(_) = check_bound_target_refinement(publication(),weak,binding,bounds) { assert(false) }
+    let changed = record_atomic_binding(publication(),weak,bounds) catch { assert(false); return }
+    let bad = check_bound_target_refinement(publication(),weak,changed,bounds) catch { assert(false); return }
+    match bad.verdict {
+        RefinementVerdict.Counterexample(key,_) => assert(key == "r0=1,r1=0"),
+        _ => assert(false),
+    }
+    let limited = EvalBounds { max_executions:1,max_co_orders:1 }
+    let small = record_atomic_binding(publication(),target,limited) catch { assert(false); return }
+    let partial = check_bound_target_refinement(publication(),target,small,limited) catch { assert(false); return }
+    match partial.verdict { RefinementVerdict.Inconclusive(_) => {}, _ => assert(false), }
+}
+
+
+@test
+fn x86_store_cannot_claim_exchange() -> void {
+    let bounds = default_eval_bounds()
+    let good = emitted(false,"x86") catch { assert(false); return }
+    let _ = record_atomic_binding(publication(),good,bounds) catch { assert(false); return }
+    let forged = emitted(false,"x86-forged") catch { assert(false); return }
+    if let Ok(_) = record_atomic_binding(publication(),forged,bounds) { assert(false) }
+}

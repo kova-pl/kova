@@ -6,7 +6,7 @@ package kova_verify
 import std.collections.{Vec}
 import std.json.{JsonBuilder}
 import json_ast.{
-    JsonArena, json_parse_doc, j_get, j_at, j_len, j_str, j_get_str, j_get_int,
+    reject_unknown, JsonArena, json_parse_doc, j_get, j_at, j_len, j_str, j_get_str, j_get_int,
     j_kind, J_STR, J_INT, J_ARR, J_OBJ, str_byte,
 }
 
@@ -14,7 +14,7 @@ pub fn is_smir_doc(a: JsonArena) -> bool {
     if j_get_str(a, a.root, "schema") == "kova.smir.state_machine.v1" {
         return true
     }
-    return j_kind(a, j_get(a, a.root, "struct")) == J_STR &&
+    return j_get(a, a.root, "schema") < 0 && j_kind(a, j_get(a, a.root, "struct")) == J_STR &&
         j_kind(a, j_get(a, a.root, "states")) == J_ARR &&
         j_kind(a, j_get(a, a.root, "transitions")) == J_ARR
 }
@@ -72,6 +72,7 @@ fn smir_select_machine(a: JsonArena, machine_name: String) -> Result[i64, String
         }
         return Ok(a.root)
     }
+    reject_unknown(a, a.root, ["schema", "machines"])?
     let machines = j_get(a, a.root, "machines")
     if j_kind(a, machines) != J_ARR || j_len(a, machines) == 0 {
         return Err("SMIR bundle contains no @state_machine entries")
@@ -107,6 +108,12 @@ pub fn lower_smir_to_system_json(raw: String, machine_name: String,
     let m = smir_select_machine(a, machine_name)?
     if j_kind(a, m) != J_OBJ { return Err("invalid SMIR machine entry") }
 
+    reject_unknown(a, m, ["struct", "field", "enum", "states", "initial", "terminal",
+                          "transitions", "source", "tla_skeleton"])?
+    for key in ["enum", "tla_skeleton"] {
+        let value = j_get(a, m, key)
+        if value >= 0 && j_kind(a, value) != J_STR { return Err("invalid SMIR " + key) }
+    }
     let struct_name = j_get_str(a, m, "struct")
     let field_name = j_get_str(a, m, "field")
     let initial = j_get_str(a, m, "initial")
@@ -165,6 +172,7 @@ pub fn lower_smir_to_system_json(raw: String, machine_name: String,
     for i in 0..j_len(a, trans_node) {
         let tr = j_at(a, trans_node, i)
         if j_kind(a, tr) != J_OBJ { return Err("SMIR transition must be an object") }
+        reject_unknown(a, tr, ["from", "to", "source"])?
         let from_s = j_get_str(a, tr, "from")
         let to_s = j_get_str(a, tr, "to")
         if !smir_has_str(states.as_slice(), from_s) || !smir_has_str(states.as_slice(), to_s) {

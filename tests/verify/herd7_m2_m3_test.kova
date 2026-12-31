@@ -1,8 +1,12 @@
+// verify_cmd: KOVA_STD_DIR="$PWD/std" KOVA_SOURCE_ROOT="$PWD" "${KOVA:-kova}" test tests/verify/herd7_m2_m3_test.kova && python3 -B scripts/audit_stage1_boundaries.py && python3 -B scripts/check_cpp_loc_guard.py --enforce --limit 15466 && git diff --check
 // Run with:
 //   KOVA_STD_DIR="$PWD/std" KOVA_SOURCE_ROOT="$PWD" KOVA_CACHE_DIR=/tmp/bld-053-herd7 \
 //     /tmp/kova-052-fresh/kova test tests/verify/herd7_m2_m3_test.kova
 package herd7_m2_m3_test
 
+import std.crypto.{blake3_hex, sha256_hex_slice}
+import std.fmt.{fmt_i64}
+import stage1.verify.atomic_artifact.{AtomicArtifact, InstructionSpan}
 import std.collections.{Vec}
 import stage1.verify.herd7_m2.{
     AtomicOp,
@@ -36,6 +40,7 @@ import stage1.verify.herd7_m2.{
 }
 import stage1.verify.herd7_m3.{
     ObsMapping,
+    check_bound_target_refinement, instruction_digest, record_atomic_binding,
     RefinementVerdict,
     TargetArch,
     TargetProgram,
@@ -1250,4 +1255,121 @@ fn test_r4_emitter_preserves_addr_dep() {
     }
     let expected = "AArch64 MP_ARM64\n{\n  x = 0;\n  y = 0;\n  0:X28 = x;\n  0:X27 = y;\n  1:X28 = x;\n  1:X27 = y;\n}\nP0 | P1 ;\nMOV W16,#1 | LDR W0,[X27] ;\nSTR W16,[X28] | EOR X16,X0,X0 ;\nMOV W16,#1 | ADD X16,X28,X16 ;\nSTLR W16,[X27] | LDR W1,[X16] ;\nexists ()\n"
     assert_eq(emitted, expected)
+}
+
+// Recorder vectors use x86 [rdi] = x, [rsi] = y and ARM [x8] = x.
+fn recorded(move source: LitmusProgram, move input: TargetProgram, bytes: []u8,
+            lengths: []i64, ids: []i64, arm: bool) -> Result[RefinementVerdict,String] {
+    let mut target = move input
+    let mut spans = Vec[InstructionSpan].new()
+    let mut pos = 0
+    for k in 0..target.threads.len() {
+        let threads = target.threads.as_mut_slice()
+        let instructions = threads[k].instructions.as_mut_slice()
+        for i in 0..instructions.len() {
+            let n = spans.len()
+            let end = pos + lengths[n]
+            instructions[i].provenance_event_id = ids[n]
+            spans.push(InstructionSpan { source_event_id:ids[n],cbpir_id:"pir." + fmt_i64(ids[n]),
+                symbol:"P" + fmt_i64(k), section:"text",thread_id:k,ordinal:i,start:pos,end:end,
+                decoded_digest:instruction_digest(instructions[i]),interval_sha256:sha256_hex_slice(bytes[pos..end]) })
+            pos = end
+        }
+    }
+    let mut artifact = Vec[u8].new()
+    let mut object = Vec[u8].new()
+    let mut text = Vec[u8].new()
+    for x in bytes { artifact.push(x); object.push(x); text.push(x) }
+    target.artifact = Some(AtomicArtifact { artifact:move artifact, object:move object, linked_text:move text,
+        text_offset:0,spans:move spans,build_id:"matrix",code_epoch:"1",backend:"llvm",
+        target_triple:if arm { "aarch64-apple-darwin" } else { "x86_64-apple-darwin" },
+        target_cpu:"generic",target_features:"",target_abi_digest:blake3_hex("abi"),
+        compiler_digest:blake3_hex("compiler"),model_rules_digest:blake3_hex("model"),
+        codegen_config_digest:blake3_hex("-O2"),relocation_digest:blake3_hex("none"),
+        address_digest:blake3_hex(if arm { "x8=x" } else { "rdi=x,rsi=y" }) })
+    let bounds = default_eval_bounds()
+    let binding = record_atomic_binding(source,target,bounds)?
+    let receipt = check_bound_target_refinement(move source,target,binding,bounds)?
+    return Ok(receipt.verdict)
+}
+
+@test
+fn bound_buffering_and_iriw() {
+    let sb = make_x86_sb_target("mov [x], $1\nmfence\nmov eax, [y]", "mov [y], $1\nmfence\nmov ebx, [x]")
+    let r = recorded(build_sb(MemoryOrder.Relaxed,MemoryOrder.Relaxed,true), move sb,
+        [199,7,1,0,0,0,15,174,240,139,6, 199,6,1,0,0,0,15,174,240,139,31],
+        [6,3,2,6,3,2],[0,10,1,2,11,3],false) catch { assert(false); return }
+    assert(is_refined(r))
+    let lb = make_x86_sb_target("mov eax, [x]\nmov [y], $1", "mov ebx, [y]\nmov [x], $1")
+    let l = recorded(build_lb(MemoryOrder.Relaxed,MemoryOrder.Relaxed,false), move lb,
+        [139,7,199,6,1,0,0,0,139,30,199,7,1,0,0,0],[2,6,2,6],[0,1,2,3],false) catch { assert(false); return }
+    assert(is_refined(l))
+    let mut t = empty_target_program(TargetArch.X86_64,"IRIW")
+    t.locations.push(make_location(0,"x",BitWidth.B32,0))
+    t.locations.push(make_location(1,"y",BitWidth.B32,0))
+    let programs: []String = ["mov [x], $1","mov [y], $1","mov eax, [x]\nmov ebx, [y]","mov eax, [y]\nmov ebx, [x]"]
+    for i in 0..4 {
+        let th = parse_target_thread_text(t.arch,i,"P"+fmt_i64(i),programs[i]) catch { assert(false); return }
+        t.threads.push(move th)
+        t.obs_map.push(ObsMapping { source_reg_id:i,target_thread_id:2+i/2,target_reg_name:if i%2 == 0 { "eax" } else { "ebx" } })
+    }
+    let v = recorded(build_iriw(MemoryOrder.Release,MemoryOrder.Acquire),move t,
+        [199,7,1,0,0,0,199,6,1,0,0,0,139,7,139,30,139,6,139,31],[6,6,2,2,2,2],[0,1,2,3,4,5],false) catch { assert(false); return }
+    assert(is_refined(v))
+}
+
+@test
+fn bound_locked_operations() {
+    for i in 0..3 {
+        let mut p = empty_litmus("RMW")
+        p.locations.push(make_location(0,"x",BitWidth.B32,0))
+        let mut th = ThreadGraph { thread_id:0,name:"P0",events:Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+        let mut t = empty_target_program(TargetArch.X86_64,"RMW")
+        t.locations.push(make_location(0,"x",BitWidth.B32,0))
+        let mut code = "mov eax, $1\nlock xadd [x], eax"
+        if i == 0 {
+            th.events.push(make_rmw(0,0,AtomicOp.FetchAdd,0,BitWidth.B32,MemoryOrder.AcqRel,ValueExpr.Const(1),0))
+        } else {
+            code = "mov eax, $0\nmov ebx, $1\nlock cmpxchg [x], ebx"
+            th.events.push(make_cas(0,0,0,BitWidth.B32,MemoryOrder.AcqRel,
+                if i == 1 { MemoryOrder.Acquire } else { MemoryOrder.Release },ValueExpr.Const(0),ValueExpr.Const(1),0,false))
+        }
+        p.threads.push(move th)
+        p.observations.reg_ids.push(0)
+        let target = parse_target_thread_text(t.arch,0,"P0",code) catch { assert(false); return }
+        t.threads.push(move target)
+        t.obs_map.push(ObsMapping { source_reg_id:0,target_thread_id:0,target_reg_name:"eax" })
+        if i == 0 {
+            let r = recorded(move p,move t,[184,1,0,0,0,240,15,193,7],[5,4],[0,0],false) catch { assert(false); return }
+            assert(is_refined(r))
+        } else {
+            let r = recorded(move p,move t,[184,0,0,0,0,187,1,0,0,0,240,15,177,31],[5,5,4],[0,0,0],false) catch { assert(false); return }
+            if i == 1 { assert(is_refined(r)) }
+            else { match r { RefinementVerdict.Unsupported(_) => {}, _ => assert(false), } }
+        }
+    }
+}
+
+@test
+fn bound_exclusive_without_retry() {
+    let mut src_exch = empty_litmus("SRC_EXCH")
+    src_exch.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    let mut se_t0 = ThreadGraph { thread_id: 0, name: "P0", events: Vec[stage1.verify.herd7_m2.AtomicEvent].new() }
+    se_t0.events.push(make_rmw(0, 0, AtomicOp.Exchange, 0, BitWidth.B32, MemoryOrder.AcqRel, ValueExpr.Const(1), 0))
+    se_t0.events.push(make_load(1, 0, 0, BitWidth.B32, MemoryOrder.Relaxed, 1))
+    src_exch.threads.push(move se_t0)
+    src_exch.observations.reg_ids.push(0)
+    src_exch.observations.reg_ids.push(1)
+    src_exch.observations.checks.push(ObservationCheck { reg_id: 0, expected_value: 0 })
+    src_exch.observations.checks.push(ObservationCheck { reg_id: 1, expected_value: 1 })
+
+    let mut llsc = empty_target_program(TargetArch.AArch64, "LLSC_FALLIBLE")
+    llsc.locations.push(make_location(0, "x", BitWidth.B32, 0))
+    let lt0 = parse_target_thread_text(TargetArch.AArch64, 0, "P0", "mov w9, #1\nldaxr w0, [x]\nstlxr w2, w9, [x]\nldr w1, [x]\n") catch { assert(false); return }
+    llsc.threads.push(move lt0)
+    llsc.obs_map.push(ObsMapping { source_reg_id: 0, target_thread_id: 0, target_reg_name: "w0" })
+    llsc.obs_map.push(ObsMapping { source_reg_id: 1, target_thread_id: 0, target_reg_name: "w1" })
+    let r = recorded(move src_exch,move llsc,[41,0,128,82,0,253,95,136,9,253,2,136,1,1,64,185],
+        [4,4,4,4],[0,0,0,1],true) catch { assert(false); return }
+    assert(is_counterexample_with(r,"r0=0,r1=0"))
 }

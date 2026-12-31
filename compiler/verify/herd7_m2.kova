@@ -1,3 +1,4 @@
+// verify_cmd: KOVA_STD_DIR="$PWD/std" KOVA_SOURCE_ROOT="$PWD" "${KOVA:-kova}" test tests/verify/herd7_m2_m3_test.kova && python3 -B scripts/audit_stage1_boundaries.py && python3 -B scripts/check_cpp_loc_guard.py --enforce --limit 15466 && git diff --check
 //! Herd7 M2: Typed atomic-event IR, fail-closed validator, bounded axiomatic
 //! memory-model evaluator, and canonical `.litmus` emitter.
 //!
@@ -11,6 +12,8 @@
 
 package stage1.verify.herd7_m2
 
+import stage1.verify.evidence_graph.{frame, canonical_order}
+import std.crypto.{blake3_hex}
 import std.collections.{Vec}
 import std.fmt.{Buf, fmt_i64}
 
@@ -2815,4 +2818,71 @@ pub fn emit_litmus(prog: LitmusProgram, model: ModelId) -> String {
         Result.Ok(s) => { return s }
         Result.Err(msg) => { return "// ERROR: " + msg + "\n" }
     }
+}
+
+// V1 hashes typed inputs before evaluation. The litmus pretty-printer omits
+// some metadata and renders both None and Const(0) as zero.
+pub fn atom_int(x: i64) -> String { return frame(fmt_i64(x)) }
+pub fn atom_bool(x: bool) -> String { return if x { "1" } else { "0" } }
+fn optional_id(x: Option[i64]) -> String {
+    if let Some(id) = x { return atom_int(id) }
+    return frame("")
+}
+fn expression(x: ValueExpr) -> String {
+    match x {
+        ValueExpr.None => return frame(""),
+        _ => return frame(value_expr_text(x)),
+    }
+}
+
+pub fn canonical_set(items: Vec[String]) -> Result[String,String] {
+    let indices = canonical_order(items)?
+    let mut out = Buf.new()
+    defer out.drop()
+    for i in indices.as_slice() { out.append(frame(items[i])) }
+    return Ok(frame(out.finish()))
+}
+
+pub fn location_digest(locs: []LocationDecl) -> Result[String,String] {
+    let mut items = Vec[String].new()
+    for l in locs {
+        items.push(atom_int(l.id) + frame(l.name) + atom_int(width_bytes(l.width)) +
+            atom_int(l.init_value) + atom_int(l.byte_offset) + atom_int(l.aliased_group))
+    }
+    return Ok(blake3_hex(frame("kova.atomic.locations.v1") + canonical_set(items)?))
+}
+
+pub fn source_event_digest(p: LitmusProgram) -> Result[String,String] {
+    let mut out = Buf.new()
+    defer out.drop()
+    out.append(frame("kova.atomic.events.v1") + frame(p.name) + frame(location_digest(p.locations.as_slice())?))
+    out.append(atom_bool(p.is_aligned) + atom_bool(p.has_unresolved_alias) + atom_bool(p.has_unbounded_loop) +
+        atom_bool(p.has_unsupported_asm_or_ffi) + frame(p.unsupported_reason) + atom_int(p.threads.len()))
+    for t in p.threads.as_slice() {
+        out.append(atom_int(t.thread_id) + frame(t.name) + atom_int(t.events.len()))
+        for i in 0..t.events.len() {
+            let e = t.events[i]
+            out.append(atom_int(i) + atom_int(e.id) + atom_int(e.thread) + atom_int(op_tag(e.operation)) +
+                optional_id(e.location) + atom_int(width_bytes(e.width)) + frame(order_name(e.ordering)))
+            if let Some(fail) = e.failure_ordering { out.append(frame(order_name(fail))) }
+            else { out.append(frame("")) }
+            out.append(expression(e.value) + expression(e.expected) + optional_id(e.result) + optional_id(e.status_reg) +
+                atom_int(fence_tag(e.fence_kind)) + atom_bool(e.is_weak_cas) + atom_bool(e.is_plain) +
+                optional_id(e.cond_reg) + atom_int(e.cond_val) + atom_bool(e.cond_negated) + optional_id(e.addr_dep_reg))
+        }
+    }
+    let mut deps = Vec[String].new()
+    for d in p.dependencies.as_slice() {
+        deps.push(atom_int(d.from_event) + atom_int(d.to_event) + atom_int(dep_tag(d.kind)))
+    }
+    out.append(canonical_set(deps)?)
+    out.append(frame(p.observations.name) + atom_bool(p.observations.is_exists))
+    out.append(atom_int(p.observations.reg_ids.len()))
+    for id in p.observations.reg_ids.as_slice() { out.append(atom_int(id)) }
+    out.append(atom_int(p.observations.reg_names.len()))
+    for name in p.observations.reg_names.as_slice() { out.append(frame(name)) }
+    let mut checks = Vec[String].new()
+    for c in p.observations.checks.as_slice() { checks.push(atom_int(c.reg_id) + atom_int(c.expected_value)) }
+    out.append(canonical_set(checks)?)
+    return Ok(blake3_hex(out.finish()))
 }

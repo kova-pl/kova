@@ -96,6 +96,14 @@ class SystemVerification(unittest.TestCase):
         self.assertEqual(first, self.invoke("check", "--emit-only"))
         self.assertTrue((self.root / "verify-out/receipt.json").exists())
 
+    def test_compiler_graph_vector(self):
+        self.check(BROKEN, "--emit-only")
+        binding = json.loads((self.out / "binding.json").read_bytes())
+        self.assertEqual(binding["sourcemap_sha256"], digest(self.out / "sourcemap.json"))
+        self.assertEqual(binding["input_sha256"], digest(BROKEN))
+        self.assertEqual((self.out / "evidence.json").read_bytes(),
+                         (HERE.parent / "fv053/s7/tlc_graph.json").read_bytes())
+
     def test_cover_filenames_are_unique_under_case_folding(self):
         goal = self.model["cover"][0]
         self.model["cover"] = [dict(goal, name="Ready"), dict(goal, name="ready", predicate={"alice": True})]

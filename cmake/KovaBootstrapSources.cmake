@@ -7,6 +7,12 @@ endfunction()
 # Stage-1 compiler bootstrap
 file(GLOB_RECURSE _keel_stage1_sources CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/compiler/*.kova")
+# These independent verification entry points must remain bootstrap inputs.
+foreach(module IN ITEMS atomic_artifact evidence_graph herd7_m2 herd7_m3)
+    if(NOT "${CMAKE_CURRENT_SOURCE_DIR}/compiler/verify/${module}.kova" IN_LIST _keel_stage1_sources)
+        message(FATAL_ERROR "Missing verification module ${module}")
+    endif()
+endforeach()
 keel_source_path(_keel_stage1_entry "compiler/kova_s1")
 keel_source_path(_keel_obsd_entry "compiler/obsd_main")
 list(FILTER _keel_stage1_sources EXCLUDE REGEX "/compiler/tests/")

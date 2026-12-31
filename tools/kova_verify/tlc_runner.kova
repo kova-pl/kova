@@ -3,7 +3,9 @@
 //! Paths are positional arguments to a fixed POSIX launcher, never shell code.
 package kova_verify
 
-import std.fs.{ScopedTempDir, canonicalize, read_to_string, path_join}
+import std.crypto.{sha256_hex_slice}
+import std.mem.{ByteSize}
+import std.fs.{write_bytes, OsFs, path_dirname, path_basename, ScopedTempDir, canonicalize, read_to_string, path_join}
 import std.os.{SignalWatcher, home_dir, temp_dir}
 import std.process.{Child, env_or}
 import std.time.{now_mono_ns, Deadline}
@@ -20,6 +22,7 @@ pub struct Budget {
 
 pub struct Outcome {
     pub level: String,
+    pub jar_sha256: String,
     pub message: String,
     pub version: String,
     pub log: String,
@@ -27,7 +30,7 @@ pub struct Outcome {
 }
 
 pub fn incomplete(level: String, reason: String) -> Outcome {
-    return Outcome { level: level, message: reason, version: "", log: "", covers: "{}" }
+    return Outcome { jar_sha256: "", level: level, message: reason, version: "", log: "", covers: "{}" }
 }
 
 pub fn decimal(text: String, limit: i64) -> i64 {
@@ -163,8 +166,15 @@ pub fn state_counts(log: String) -> Counts {
 }
 
 fn completed(out: Output) -> bool {
-    return out.code == 0 && state_counts(out.text).distinct > 0 && str_contains(out.text, "Model checking completed. No error has been found.") &&
-        str_contains(out.text, "0 states left on queue") && !str_contains(out.text, "Error:")
+    let prefix = "Finished computing initial states: "
+    let initial = first_line(out.text,prefix)
+    let counts = state_counts(out.text)
+    // Distinct reachable states imply a nonempty initial set on versions
+    // omitting the initial-state line. An explicit zero is never admissible.
+    if initial != "" && leading_count(initial,prefix.len()) <= 0 { return false }
+    return out.code == 0 && counts.generated >= counts.distinct && counts.distinct > 0 &&
+        str_contains(out.text,"Model checking completed. No error has been found.") &&
+        str_contains(out.text,", 0 states left on queue") && !str_contains(out.text,"Error:")
 }
 
 // Only the EC.ExitStatus violations emitted by our configurations are evidence.
@@ -189,7 +199,7 @@ fn execute_tools(s: Session, goals: []Cover) -> Result[Outcome, String] {
     let parse = invoke(s, "")?
     if parse.code != 0 || !str_contains(parse.text, "Semantic processing of module System") || str_contains(parse.text, "*** Errors") {
         let level = if str_contains(parse.text, "SANY2 Version") { "TOOL_ERROR" } else { "UNAVAILABLE" }
-        return Ok(Outcome { level: level, message: "SANY failed. Install Java and set KOVA_TLC_JAR to tla2tools.jar",
+        return Ok(Outcome { jar_sha256: "", level: level, message: "SANY failed. Install Java and set KOVA_TLC_JAR to tla2tools.jar",
             version: "", log: parse.text, covers: "{}" })
     }
     let out = invoke(s, "System.cfg")?
@@ -216,7 +226,7 @@ fn execute_tools(s: Session, goals: []Cover) -> Result[Outcome, String] {
             covers = covers + quote(goals[i].operator) + ":" + (if hit { "true" } else { "false" })
         }
     }
-    return Ok(Outcome { level: level, message: message, version: version, log: out.text, covers: "{" + covers + "}" })
+    return Ok(Outcome { jar_sha256: "", level: level, message: message, version: version, log: out.text, covers: "{" + covers + "}" })
 }
 
 fn launch(dir: String, budget: Budget, goals: []Cover) -> Outcome {
@@ -224,11 +234,20 @@ fn launch(dir: String, budget: Budget, goals: []Cover) -> Outcome {
     if jar == "" {
         return incomplete("UNAVAILABLE", "Install Java and download tla2tools.jar from https://github.com/tlaplus/tlaplus/releases then set KOVA_TLC_JAR or TLC_JAR")
     }
+    let fs = OsFs.open(path_dirname(jar)) catch { return incomplete("UNAVAILABLE","cannot open jar directory") }
+    defer fs.destroy()
+    let bytes = fs.read_bytes(path_basename(jar), ByteSize.b(67108864)) catch { return incomplete("UNAVAILABLE","cannot read jar") }
+    let digest = sha256_hex_slice(bytes.as_slice())
+    // Run SANY, TLC and all covers from the exact hashed bytes.
+    let snapshot = path_join(dir,"tla2tools.jar")
+    write_bytes(snapshot,bytes.as_slice()) catch { return incomplete("TOOL_ERROR","cannot stage jar") }
     let signals = SignalWatcher.new() catch { return incomplete("TOOL_ERROR", "cannot watch shutdown signals") }
     defer signals.close()
-    let s = Session { dir: dir, jar: jar, workers: fmt_i64(budget.workers), signals: signals,
+    let s = Session { dir: dir, jar: snapshot, workers: fmt_i64(budget.workers), signals: signals,
         until: now_mono_ns() + budget.timeout_ms * 1000000, cancel: budget.cancel }
-    return execute_tools(s, goals) catch reason { return incomplete(reason, "TLC run interrupted or unavailable") }
+    let mut result = execute_tools(s, goals) catch reason { return incomplete(reason, "TLC run interrupted or unavailable") }
+    result.jar_sha256 = digest
+    return result
 }
 
 pub fn doctor() -> Outcome {
