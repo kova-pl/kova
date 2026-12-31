@@ -49,9 +49,12 @@ KEEL_WASM_ABI void keel_async_slab_init(keel_async_slab_t* slab, size_t limit) {
 #if !defined(__wasm__)
 #include "rt_resource_internal.h"
 extern kova_resource_txn_t *kova_txn_new(kova_resource_group_t *, const kova_resource_request_t *);
-extern void kova_commit_chunk(kova_resource_txn_t *);
+extern void kova_commit_chunk(kova_resource_txn_t *, size_t);
+extern void kova_chunk_end(kova_resource_txn_t *, bool);
+extern void kova_rg_lock(void);
+extern void kova_rg_unlock(void);
 extern void kova_txn_end(kova_resource_txn_t *);
-extern bool kova_frame_delta(kova_resource_group_t *, size_t, bool, bool);
+extern bool kova_frame_update(kova_resource_group_t *, size_t, bool, bool, uint64_t);
 extern kova_frame_counters_t *kova_rg_frames(kova_resource_group_t *);
 extern int32_t kova_rg_current_checked(kova_resource_group_t **);
 extern void kova_arena_retire(keel_async_slab_t *);
@@ -69,14 +72,6 @@ typedef struct {
 static chunk_owner_t *token(keel_async_slab_chunk_t *chunk) {
     return chunk ? (chunk_owner_t *)(uintptr_t)chunk->reserved : NULL;
 }
-static void chunk_count(kova_resource_group_t *g, uint64_t delta) {
-    for (; g; g = g->parent)
-        atomic_fetch_add(&kova_rg_frames(g)->chunk_committed, delta);
-}
-static void cache_delta(chunk_owner_t *o, bool retain) {
-    for (kova_resource_group_t *g = o->group; g; g = g->parent)
-        atomic_fetch_add(&kova_rg_frames(g)->retained_cache, retain ? o->chain_bytes : 0 - o->chain_bytes);
-}
 extern bool kova_reclaim_prepare(void);
 extern void kova_reclaim_submit(keel_async_slab_chunk_t *);
 keel_async_slab_chunk_t **kova_reclaim_link(keel_async_slab_chunk_t *chunk) {
@@ -84,22 +79,20 @@ keel_async_slab_chunk_t **kova_reclaim_link(keel_async_slab_chunk_t *chunk) {
 }
 void kova_chunk_pending(keel_async_slab_chunk_t *chunk) {
     chunk_owner_t *o = token(chunk);
+    kova_rg_lock();
     for (kova_resource_group_t *g = o->group; g; g = g->parent)
-        atomic_fetch_add(&kova_rg_frames(g)->pending_reclaim, o->chain_bytes);
+        kova_rg_frames(g)->pending_reclaim += o->chain_bytes;
+    kova_rg_unlock();
 }
 void kova_chunk_release(keel_async_slab_chunk_t *chunk, bool pending) {
     chunk_owner_t *o = token(chunk);
-    size_t n = SLAB_HEADER_SIZE + chunk->capacity;
-    sl_global_frame_sub(chunk->capacity);
+    if (!o)
+        sl_global_frame_sub(chunk->capacity);
     if (keel_mem_asan_active())
         keel_mem_asan_unpoison(slab_chunk_data(chunk), chunk->capacity);
     free(chunk);
     if (o) {
-        if (pending)
-            for (kova_resource_group_t *g = o->group; g; g = g->parent)
-                atomic_fetch_sub(&kova_rg_frames(g)->pending_reclaim, n);
-        chunk_count(o->group, 0 - n);
-        kova_txn_end(o->physical);
+        kova_chunk_end(o->physical, pending);
         free(o);
     }
 }
@@ -111,10 +104,8 @@ void kova_owned_slab_destroy(keel_async_slab_t *slab, struct kova_resource_owner
     slab->current = NULL;
     slab->live = 0;
     chunk_owner_t *o = token(chunk);
-    if (o && o->chain_live)
-        kova_frame_delta(o->group, o->chain_live, false, false);
-    if (o && !o->chain_live)
-        cache_delta(o, false);
+    if (o)
+        kova_frame_update(o->group, o->chain_live, false, false, o->chain_live ? 0 : 0 - o->chain_bytes);
     kova_arena_retire(slab);
     if (o) {
         kova_reclaim_submit(chunk);
@@ -164,7 +155,8 @@ KEEL_WASM_ABI void *keel_async_slab_alloc(keel_async_slab_t *slab, size_t bytes)
     if (chunk && (old ? old->group : NULL) != g)
         return NULL;
     bool grow = !chunk || chunk->capacity - chunk->used < need;
-    if (g && !grow && !kova_frame_delta(g, need, true, false))
+    size_t reused = old && !old->chain_live ? old->chain_bytes : 0;
+    if (g && !grow && !kova_frame_update(g, need, true, false, 0 - reused))
         return NULL;
 #endif
     if (!chunk || chunk->capacity - chunk->used < need) {
@@ -217,8 +209,7 @@ KEEL_WASM_ABI void *keel_async_slab_alloc(keel_async_slab_t *slab, size_t bytes)
 #if !defined(__wasm__)
         if (o) {
             next->reserved = (uintptr_t)o;
-            kova_commit_chunk(o->physical);
-            chunk_count(g, SLAB_HEADER_SIZE + capacity);
+            kova_commit_chunk(o->physical, reused);
         }
         if (keel_mem_asan_active())
             keel_mem_asan_poison(slab_chunk_data(next), capacity);
@@ -227,14 +218,15 @@ KEEL_WASM_ABI void *keel_async_slab_alloc(keel_async_slab_t *slab, size_t bytes)
         slab->live += capacity;
         if (slab->live > slab->peak)
             slab->peak = slab->live;
-        sl_global_frame_add(capacity);
+#if !defined(__wasm__)
+        if (!o)
+#endif
+            sl_global_frame_add(capacity);
     }
     void *result = slab_chunk_data(chunk) + chunk->used;
     chunk->used += need;
 #if !defined(__wasm__)
     if (g) {
-        if (old && !old->chain_live)
-            cache_delta(old, false);
         chunk_owner_t *o = token(chunk);
         size_t unit = (chunk->used - need) / 16;
         o->starts[unit / 8] |= 1u << (unit % 8);
@@ -291,11 +283,9 @@ KEEL_WASM_ABI void keel_async_slab_free(keel_async_slab_t *slab, void *ptr, size
                 return;
             *bits &= ~mask;
             head->chain_live -= need;
-            kova_frame_delta(head->group, need, false, false);
+            kova_frame_update(head->group, need, false, false, head->chain_live ? 0 : head->chain_bytes);
             if (keel_mem_asan_active())
                 keel_mem_asan_poison(ptr, need);
-            if (!head->chain_live)
-                cache_delta(head, true);
             break;
         }
         if (!target || target != chunk)
@@ -319,10 +309,8 @@ KEEL_WASM_ABI void keel_async_slab_free(keel_async_slab_t *slab, void *ptr, size
         if (head) {
             chunk_owner_t *parent = token(prev);
             parent->chain_live = head->chain_live;
-            if (!head->chain_live) {
-                cache_delta(head, false);
-                cache_delta(parent, true);
-            }
+            if (!head->chain_live)
+                kova_frame_update(head->group, 0, false, false, parent->chain_bytes - head->chain_bytes);
             head = parent;
         }
         kova_chunk_release(chunk, false);
@@ -335,7 +323,35 @@ KEEL_WASM_ABI void keel_async_slab_free(keel_async_slab_t *slab, void *ptr, size
 }
 
 #if !defined(KEEL_WASM_MINIMAL)
+#if !defined(__wasm__)
+extern bool kova_scheduler_snapshot(void *, kova_resource_group_snapshot_t *, uint64_t *);
+extern kova_resource_group_t *kova_bound_group(void);
+
+// Explicit scheduler queries must run before the caller releases its slot.
+bool kova_scheduler_frame_stats(void *scheduler, keel_sl_stats_t *stats) {
+    kova_resource_group_snapshot_t snap;
+    uint64_t peak;
+    if (!stats || !kova_scheduler_snapshot(scheduler, &snap, &peak))
+        return false;
+    stats->frame_bytes_live = snap.frame_bytes_live;
+    stats->frame_bytes_peak = peak;
+    return true;
+}
+#endif
 void keel_async_slab_read_stats(keel_sl_stats_t* stats) {
+#if !defined(__wasm__)
+    kova_resource_group_t *g = kova_bound_group();
+    if (g) {
+        while (g->parent)
+            g = g->parent;
+        kova_rg_lock();
+        stats->frame_bytes_live = kova_rg_frames(g)->frame_live;
+        stats->frame_bytes_peak = kova_rg_frames(g)->frame_peak;
+        kova_rg_unlock();
+        return;
+    }
+#endif
+    // Only legacy unowned slabs and Wasm contribute to the global counters.
     stats->frame_bytes_live = keel_rt_atomic_load(&g_frame_live, memory_order_relaxed);
     stats->frame_bytes_peak = keel_rt_atomic_load(&g_frame_peak, memory_order_relaxed);
 }

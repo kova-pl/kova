@@ -46,6 +46,7 @@ static void uncharge(physical_charge_t *a, uint64_t bytes) {
 }
 struct kova_resource_txn {
   physical_charge_t physical;
+  bool chunk, pending;
   kova_resource_ticket_t tickets[CELLS];
 };
 extern kova_frame_counters_t *kova_rg_frames(kova_resource_group_t *);
@@ -270,8 +271,7 @@ fail:
   kova_rg_unlock();
   return -1;
 }
-void kova_resource_commit(kova_resource_txn_t *t) {
-  kova_rg_lock();
+static void commit_locked(kova_resource_txn_t *t) {
   for (unsigned i = 0; i < CELLS; i++) {
     kova_resource_ticket_t *q = &t->tickets[i];
     if (q->state != KOVA_TICKET_RESERVED)
@@ -283,18 +283,31 @@ void kova_resource_commit(kova_resource_txn_t *t) {
     atomic_store_explicit(&q->state, KOVA_TICKET_COMMITTED,
                           memory_order_release);
   }
+}
+void kova_resource_commit(kova_resource_txn_t *t) {
+  kova_rg_lock();
+  commit_locked(t);
   kova_rg_unlock();
 }
 // Transfer the first frame to the slab's aggregate live count. The
 // physical ticket pins the group until the last frame has been released.
-void kova_commit_chunk(kova_resource_txn_t *t) {
-  kova_resource_commit(t);
+void kova_commit_chunk(kova_resource_txn_t *t, size_t reused) {
+  kova_rg_lock();
+  commit_locked(t);
+  t->chunk = true;
+  kova_resource_ticket_t *physical = &t->tickets[PHYSICAL];
+  for (kova_resource_group_t *g = physical->owner; g; g = g->parent) {
+    kova_frame_counters_t *f = kova_rg_frames(g);
+    f->chunk_committed += physical->amount;
+    f->retained_cache -= reused;
+  }
   kova_resource_ticket_t *q = &t->tickets[KOVA_RES_FRAME_BYTES];
   uint32_t state = KOVA_TICKET_COMMITTED;
   if (!atomic_compare_exchange_strong_explicit(
           &q->state, &state, KOVA_TICKET_SETTLED, memory_order_acq_rel,
           memory_order_acquire))
     abort();
+  kova_rg_unlock();
   kova_rg_put(q->resource_id, q->generation);
 }
 static bool finish(kova_resource_ticket_t *q, uint64_t actual, bool rollback) {
@@ -311,7 +324,17 @@ static bool finish(kova_resource_ticket_t *q, uint64_t actual, bool rollback) {
     kova_rg_unlock();
     return false;
   }
+  // Tickets are borrowed in place from their issuing transaction.
+  kova_resource_txn_t *t = NULL;
+  if (q->kind == PHYSICAL)
+    t = (void *)((char *)q - offsetof(kova_resource_txn_t, tickets[PHYSICAL]));
   for (kova_resource_group_t *g = q->owner; g; g = g->parent) {
+    if (t && t->chunk) {
+      kova_frame_counters_t *f = kova_rg_frames(g);
+      f->chunk_committed -= q->amount;
+      if (t->pending)
+        f->pending_reclaim -= q->amount;
+    }
     kova_resource_cell_t *c = &g->ledger->cells[q->kind];
     if (state == KOVA_TICKET_RESERVED)
       c->reserved -= q->amount;
@@ -321,12 +344,8 @@ static bool finish(kova_resource_ticket_t *q, uint64_t actual, bool rollback) {
     sync_frames(g, q->kind);
   }
   kova_rg_unlock();
-  if (q->kind == PHYSICAL) {
-    // Tickets are borrowed in place from their issuing transaction.
-    kova_resource_txn_t *t = (void *)((char *)q -
-        offsetof(kova_resource_txn_t, tickets[PHYSICAL]));
+  if (t)
     uncharge(&t->physical, q->amount);
-  }
   kova_rg_put(q->resource_id, q->generation);
   return true;
 }
@@ -361,11 +380,16 @@ void kova_txn_end(kova_resource_txn_t *t) {
   free(t);
 }
 
+void kova_chunk_end(kova_resource_txn_t *t, bool pending) {
+  t->pending = pending;
+  kova_txn_end(t);
+}
+
 // A slab token or task binding pins the whole path for these grouped deltas.
 // Inline bytes overlap the task allocation and never touch PHYSICAL.
 
-bool kova_frame_delta(kova_resource_group_t *g, size_t n, bool add,
-                      bool inlined) {
+bool kova_frame_update(kova_resource_group_t *g, size_t n, bool add,
+                       bool inlined, uint64_t cache_delta) {
   kova_rg_lock();
   if (add) {
     if (!kova_rg_open_locked(g))
@@ -389,6 +413,7 @@ bool kova_frame_delta(kova_resource_group_t *g, size_t n, bool add,
       c->logical_live -= n;
       c->settled += n;
     }
+    f->retained_cache += cache_delta;
     f->frame_live = c->logical_live;
     f->frame_peak = c->peak;
     if (inlined)
@@ -400,7 +425,9 @@ reject:
   kova_rg_unlock();
   return false;
 }
-extern uint64_t keel_monotonic_now_ns(void);
+bool kova_frame_delta(kova_resource_group_t *g, size_t n, bool add, bool inlined) {
+  return kova_frame_update(g, n, add, inlined, 0);
+}
 extern int32_t kova_rg_current_checked(kova_resource_group_t **);
 
 // One second of burst. Carry fractional tokens across calls so frequent

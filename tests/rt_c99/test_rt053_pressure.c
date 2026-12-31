@@ -108,6 +108,7 @@ static void migrate(void *arg) {
 }
 extern void *kova_task_transition_begin(keel_task_ctx_t *);
 extern void kova_task_transition_end(void *);
+extern bool kova_scheduler_frame_stats(void *, keel_sl_stats_t *);
 extern bool kova_scheduler_snapshot(void *, kova_resource_group_snapshot_t *, uint64_t *);
 static void test_park(kova_resource_group_handle_t h) {
   keel_sl_task_layout_t *t = kova_sl_task_alloc(256);
@@ -369,6 +370,11 @@ int main(void) {
   }
   assert(kova_rg_snapshot(a.id, a.generation, &s) &&
          s.frame_bytes_live == 1280);
+  keel_sl_stats_t local = {0};
+  keel_async_slab_read_stats(&local);
+  assert(local.frame_bytes_live == 1280);
+  assert(kova_scheduler_frame_stats(&b, &local) && local.frame_bytes_live == 12288);
+  assert(kova_scheduler_frame_stats(&a, &local) && local.frame_bytes_live == 1280);
   uint64_t peak;
   assert(kova_scheduler_snapshot(&a, &s, &peak) && s.frame_bytes_live == 1280 &&
          peak == 1280 && !s.parked);

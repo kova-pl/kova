@@ -277,6 +277,13 @@ bool kova_rg_bind_current(uint64_t id, uint64_t gen) {
     return ok;
 }
 
+// Observation must never trigger admission or revive a retiring group.
+kova_resource_group_t *kova_bound_group(void) {
+    keel_task_ctx_t *ctx = keel_sl_current_ctx();
+    binding_t *b = ctx ? binding_find(&ctx->arena, false) : NULL;
+    return b ? b->owner : NULL;
+}
+
 // A null owner is unmanaged only on success. Never turn failed admission
 // into an unmetered allocation on a legacy lazy-binding path.
 int32_t kova_rg_current_checked(kova_resource_group_t **out) {

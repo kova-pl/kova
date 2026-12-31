@@ -1,4 +1,5 @@
 #include "rt_resource_internal.h"
+#include "kova/runtime/rt_internal.h"
 #undef NDEBUG
 #include <assert.h>
 extern void kova_rg_put(uint64_t, uint64_t);
@@ -35,6 +36,13 @@ int main(void) {
          snap.physical_committed == snap.pending_reclaim);
   assert(kova_rg_snapshot(h.id, h.generation, &snap));
   kova_reclaim_pause(false);
+  uint64_t deadline = keel_monotonic_now_ns() + 5000000000ULL;
+  while (kova_rg_snapshot(h.id, h.generation, &snap)) {
+    assert(snap.pending_reclaim == snap.physical_committed);
+    assert(!snap.frame_bytes_live && !snap.retained_cache);
+    assert(keel_monotonic_now_ns() < deadline);
+    keel_wait_spin_yield();
+  }
 #endif
   kova_reclaim_drain();
   assert(kova_reclaim_oversized() == 3);
