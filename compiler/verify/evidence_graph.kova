@@ -515,14 +515,30 @@ pub fn pco_authorized(g: VerificationEvidenceGraph, root: String, verified: []St
     let mut found = false
     for r in g.roots.as_slice() { if r == root { found = true } }
     if !found || g.nodes[i].status != EvidenceStatus.Proved || g.nodes[i].engine != EvidenceEngine.RFC0064 { return false }
+    // Only inspect the required closure of this snapshot. An unrelated
+    // suspended or failed component must not revoke a different root.
+    let mut needed = Vec[bool].new()
+    for j in 0..g.nodes.len() { needed.push(i == j) }
+    let mut changed = true
     let mut proof = false
-    for e in g.edges.as_slice() {
-        if e.source != root || !dependency(e) { continue }
-        let n = g.nodes[lookup(g,e.target)]
-        if n.status != EvidenceStatus.Proved && n.status != EvidenceStatus.FiniteChecked { return false }
-        if e.relation == EvidenceRelation.Authorizes {
-            if n.engine != EvidenceEngine.SMT || n.status != EvidenceStatus.Proved { return false }
-            proof = true
+    while changed {
+        changed = false
+        for e in g.edges.as_slice() {
+            if !dependency(e) || !needed[lookup(g,e.source)] { continue }
+            let j = lookup(g,e.target)
+            let n = g.nodes[j]
+            if n.status != EvidenceStatus.Proved && n.status != EvidenceStatus.FiniteChecked { return false }
+            if e.relation == EvidenceRelation.Refines {
+                let mut known = false
+                for d in verified { if d == e.mapping_digest { known = true } }
+                if !known { return false }
+            }
+            if e.relation == EvidenceRelation.Authorizes {
+                if n.engine != EvidenceEngine.SMT || n.status != EvidenceStatus.Proved ||
+                    !comparable(g.nodes[lookup(g,e.source)],n,e.mapping_digest,verified) { return false }
+                if e.source == root { proof = true }
+            }
+            if !needed[j] { needed[j] = true; changed = true }
         }
     }
     return proof
