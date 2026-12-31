@@ -351,3 +351,23 @@ fn deadline_keeps_confirmed_progress() {
     assert(report.timed_out && report.exported_events == 1 && report.dropped_pending_events == 1)
     assert(sink.transport_stats().outstanding_records == 1 && sink.transport_stats().retries == 1)
 }
+
+@test
+fn expired_flush_before_worker_delivery_report() {
+    let sink = OtelSink.production("loop",OtlpTransportConfig.defaults("http://127.0.0.1:1"))
+    defer sink.drop()
+    sink.set_replay_clock(100,1000,1,1,100)
+    let mut hub = IsolatedObsHub.new(4)
+    defer hub.drop()
+    let handle = hub.add_sink(sink.clone_handle().into_exporter(),4,ObsOverflowPolicy.DropNewest)
+    defer handle.drop()
+    let r = ObsEventRecord.log_record(1,ObsSeverity.Info,TaskId.root(),1,2,3,"site","hello",111)
+    assert(hub.emit(r).admitted)
+    // Run only the enqueue step. No worker can service the flush request.
+    assert(handle.drain_once(4).is_ok())
+    assert(sink.transport_stats().outstanding_records == 1)
+    let report = hub.flush_with_timeout(FlushReason.Explicit,0)
+    assert(report.exported_events == 0 && report.unexported_events == 1)
+    assert(report.timed_out)
+    assert(match report.guarantee { FlushGuarantee.Guaranteed => false, _ => true })
+}

@@ -2748,6 +2748,14 @@ struct ExporterBox {
 }
 
 impl ExporterBox {
+    // Ask transport sinks to return their enqueue snapshot before we release
+    // the batch. A flush deadline may expire before the next worker step.
+    fn enqueue_batch(mut self, view: ObsBatchView) -> Result[void, ObsExportErr] {
+        let binding = Local[u64].named("std.obs.exporter.delivery_deadline").__push(0)
+        defer Local[u64].__pop(binding)
+        return self.exporter.export_batch(view)
+    }
+
     fn flush_at(mut self, deadline: u64) -> Result[void,ObsExportErr] {
         let binding = Local[u64].named("std.obs.exporter.delivery_deadline").__push(deadline)
         defer Local[u64].__pop(binding)
@@ -3116,15 +3124,17 @@ impl IsolatedSinkHandle {
                 let cb_bind = exporter_callback_depth_slot().__push(cb_depth + 1)
                 defer Local[i64].__pop(cb_bind)
                 self.exporter.with_lock(|mut eb| -> Result[void, ObsExportErr] {
-                    return eb.exporter.export_batch(view)
+                    return eb.enqueue_batch(view)
                 })
             }
             let dt = monotonic_u64().saturating_sub(t0)
 
-            let ok = match exp_res {
-                Ok(Ok(_)) => true,
-                _ => false,
+            let outcome: (bool, Option[DeliveryReport]) = match exp_res {
+                Ok(Ok(_)) => (true, None),
+                Ok(Err(ObsExportErr.DeliveryIncomplete(report))) => (true, Some(report)),
+                _ => (false, None),
             }
+            let (ok, delivery) = outcome
             let _ = self.queue.with_lock(|mut q| -> void {
                 q.in_flight_batches -= 1
                 q.in_flight_events -= pulled
@@ -3133,9 +3143,14 @@ impl IsolatedSinkHandle {
                 if dt > q.max_export_ns { q.max_export_ns = dt }
                 if ok {
                     q.exported_batches = q.exported_batches.wrapping_add(1)
-                    q.exported_events = q.exported_events.wrapping_add(builtin.lossy_to[u64](pulled))
                 } else {
                     q.errors = q.errors.wrapping_add(1)
+                }
+                if let Some(report) = delivery {
+                    q.update_delivery(report)
+                } else if ok {
+                    q.exported_events = q.exported_events.wrapping_add(builtin.lossy_to[u64](pulled))
+                } else {
                     q.failed_export_events = q.failed_export_events.wrapping_add(builtin.lossy_to[u64](pulled))
                 }
             })
