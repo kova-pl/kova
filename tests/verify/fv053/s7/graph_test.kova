@@ -1,4 +1,5 @@
 package graph_test
+import stage1.verify.verify_obs_conflict.{ConflictLedger, ProofFactRecord, conflict_apply_graph}
 import std.fs.{read_to_string}
 import stage1.verify.evidence_graph.{empty_graph, graph_json, parse_graph, graph_digest,
     EvidenceNode, EvidenceBinding, EvidenceEngine, EvidenceStatus, EvidenceEdge, EvidenceRelation,
@@ -126,4 +127,38 @@ fn reject_finite_authorization_and_bad_maps() -> void {
     assert(!pco_authorized(g,root,maps))
     g.edges.push(edge(root,model,EvidenceRelation.Refines))
     if let Ok(_) = graph_digest(g) { assert(false) }
+}
+
+@test
+fn graph_revokes_published_optimizations() {
+    let mut g = empty_graph()
+    g.nodes.push(node(EvidenceEngine.SMT,EvidenceStatus.Proved))
+    g.nodes.push(node(EvidenceEngine.Runtime,EvidenceStatus.Refuted))
+    g.edges.push(edge(g.nodes[1].id,g.nodes[0].id,EvidenceRelation.Contradicts))
+    g.roots.push(g.nodes[0].id + "")
+    g.graph_digest = graph_digest(g) catch { assert(false); return }
+    let ledger = ConflictLedger.new()
+    defer ledger.destroy()
+    let ids: []String = ["op","consumer","other"]
+    for id in ids {
+        let mut f = ProofFactRecord.empty()
+        f.fact_id = id + ""
+        f.status = "active"
+        f.build_id = "build"
+        f.build_generation = "epoch"
+        f.strong_guarantee_allowed = true
+        f.published_optimizations.push("elide_check")
+        if id == "consumer" { f.depends_on.push("op") }
+        ledger.facts.push(f)
+    }
+    let maps: []String = []
+    conflict_apply_graph(ledger,g,maps) catch { assert(false); return }
+    assert(ledger.facts.index_get(0).status == "quarantined_direct")
+    assert(ledger.facts.index_get(1).status == "quarantined_transitive")
+    for i in 0..2 {
+        let f = ledger.facts.index_get(i)
+        assert(!f.strong_guarantee_allowed && f.runtime_protections_intact)
+        assert(f.rollback_required_optimizations.len() == 1)
+    }
+    assert(ledger.facts.index_get(2).strong_guarantee_allowed)
 }
