@@ -1,9 +1,14 @@
 //! Target-independent placement. All block numbers remain pod-local.
 package stage1.direct_common.direct_pgo
 
-import stage1.direct_common.direct_cbpir.{CbpirCursor}
+import stage1.direct_common.direct_cbpir.{CbpirCursor, TaggedArg}
 import stage1.direct_common.direct_types.{NativePlan, DirectError, u32_to_i64, i64_to_u32}
 import stage1.pir.cbpir_format.{
+    CBPIR_BLKF_DEFERRED, CBPIR_IF_AUX_A, CBPIR_IF_SCOPED, CBPIR_XTAG_BLOCK, CBPIR_XTAG_VALUE,
+    CBPIR_OP_VAR, CBPIR_OP_LET, CBPIR_OP_SET, CBPIR_OP_UPDATE, CBPIR_OP_PARAM, CBPIR_OP_IF_EXPR,
+    CBPIR_OP_WHILE, CBPIR_OP_FOR, CBPIR_OP_COPY, CBPIR_OP_CAST, CBPIR_OP_BITCAST, CBPIR_OP_WIDEN,
+    CBPIR_OP_ADD, CBPIR_OP_LT, CBPIR_OP_REM, CBPIR_OP_SHR, CBPIR_OP_NEG, CBPIR_OP_BIT_NOT,
+    CBPIR_OP_BRANCH_HINT, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_EXPR_STMT,
     CbpirPod, CBPIR_NONE, CBPIR_OP_BRANCH, CBPIR_OP_JUMP, CBPIR_OP_RETURN,
     CBPIR_OP_UNREACHABLE, CBPIR_OP_DEFER, CBPIR_OP_CATCH,
     CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_SUSPEND_CHUNK,
@@ -54,6 +59,10 @@ fn earlier(a: TraceSeed, b: TraceSeed) -> bool {
 }
 
 pub fn movable(cur: CbpirCursor, pod: CbpirPod) -> Result[bool, DirectError] {
+    for i in 0..u32_to_i64(pod.blocks_len) {
+        let b = cur.block_row(u32_to_i64(pod.blocks_start) + i)?
+        if b.cleanups_len != 0 || (b.flags & CBPIR_BLKF_DEFERRED) != 0 { return Ok(false) }
+    }
     for i in 0..u32_to_i64(pod.insts_len) {
         let op = (cur.inst_row(u32_to_i64(pod.insts_start) + i)?).opcode
         if op == CBPIR_OP_DEFER || op == CBPIR_OP_CATCH ||
@@ -210,4 +219,153 @@ pub fn guided_layout(cur: CbpirCursor, pod: CbpirPod, view: Option[NativePlan]) 
         if decisive(t, f) || decisive(f, t) { return movable(cur, pod) }
     }
     return Ok(false)
+}
+
+// Four binary long-division steps produce ceil(16 * hits / entry) without
+// overflowing even for saturated counters.
+pub fn frequency_weight(hits: u64, entry: u64) -> i64 {
+    let denom: u64 = if entry == 0 { 1 } else { entry }
+    if hits / denom >= 256 { return 4096 }
+    let mut weight = builtin.lossy_to[i64](hits / denom)
+    let mut rem = hits % denom
+    for _ in 0..4 {
+        weight *= 2
+        if rem >= denom - rem {
+            rem -= denom - rem
+            weight += 1
+        } else { rem += rem }
+    }
+    if rem != 0 || weight == 0 { weight += 1 }
+    return weight
+}
+
+pub fn add_score(score: i64, delta: i64) -> i64 {
+    let limit: i64 = 9223372036854775807
+    if score > limit - delta { return limit }
+    return score + delta
+}
+
+fn mark_use(weights: DomainVec[i64], queue: DomainVec[i64], id: u32, w: i64) -> bool {
+    if id == CBPIR_NONE { return true }
+    let i = u32_to_i64(id)
+    if i >= weights.len() { return false }
+    let old = weights.index_get(i)
+    if old != 0 { return old == w }
+    let _ = weights.set(i, w)
+    queue.push(i)
+    return true
+}
+
+fn value_inst(r2i: DomainVec[u32], id: u32) -> u32 {
+    let mapped = r2i.get(u32_to_i64(id)) ?? { return id }
+    return if mapped == CBPIR_NONE { id } else { mapped }
+}
+
+// Walk value dependencies too: a VAR in a RETURN expression need not occur
+// in any block's statement list. Conflicting contexts disable the entire map.
+pub fn promotion_weights(cur: CbpirCursor, pod: CbpirPod, view: Option[NativePlan],
+                         r2i: DomainVec[u32], weights: DomainVec[i64]) -> Result[bool, DirectError] {
+    let Some(p) = view else { return Ok(false) }
+    let entry = p.count(pod.fn_id, CBPIR_NONE, 0) ?? { return Ok(false) }
+    if entry == 0 || !(movable(cur, pod)?) { return Ok(false) }
+    let n = u32_to_i64(pod.insts_len)
+    let base = u32_to_i64(pod.insts_start)
+    let blocks = DomainVec[i64].new(); defer blocks.drop()
+    let queue = DomainVec[i64].new(); defer queue.drop()
+    let args = DomainVec[TaggedArg].new(); defer args.drop()
+    for _ in 0..n { weights.push(0) }
+    for _ in 0..u32_to_i64(pod.blocks_len) { blocks.push(0) }
+    if !blocks.set(u32_to_i64(pod.entry_block), 16) { return Ok(false) }
+    for i in 0..n {
+        let ins = cur.inst_row(base + i)?
+        let op = ins.opcode
+        if op == CBPIR_OP_BRANCH || op == CBPIR_OP_IF_EXPR {
+            for edge in 0..2 {
+                let count = p.count(pod.fn_id, i64_to_u32(i), edge) ?? { return Ok(false) }
+                let w = frequency_weight(count, entry)
+                let arm = if edge == 0 { ins.op1 } else { ins.op2 }
+                if arm == CBPIR_NONE { continue }
+                let flag = if edge == 0 { CBPIR_IF_AUX_A } else { CBPIR_IF_SCOPED }
+                if op == CBPIR_OP_IF_EXPR && (ins.flags & flag) != 0 {
+                    if !mark_use(weights, queue, value_inst(r2i, arm), w) { return Ok(false) }
+                } else {
+                    let bi = u32_to_i64(arm)
+                    if bi >= blocks.len() || blocks.index_get(bi) != 0 { return Ok(false) }
+                    let _ = blocks.set(bi, w)
+                }
+            }
+        } else if op == CBPIR_OP_WHILE || op == CBPIR_OP_FOR {
+            let count = p.count(pod.fn_id, i64_to_u32(i), 0) ?? { return Ok(false) }
+            let w = frequency_weight(count, entry)
+            args.clear()
+            cur.parse_tagged_args(ins.op0, ins.op1, args)?
+            for j in 0..args.len() {
+                let a = args.index_get(j)
+                if a.tag == CBPIR_XTAG_BLOCK {
+                    let bi = u32_to_i64(a.payload)
+                    if bi >= blocks.len() || blocks.index_get(bi) != 0 { return Ok(false) }
+                    let _ = blocks.set(bi, w)
+                }
+            }
+        }
+    }
+    for i in 0..blocks.len() {
+        let w = blocks.index_get(i)
+        if w == 0 { return Ok(false) }
+        let b = cur.block_row(u32_to_i64(pod.blocks_start) + i)?
+        for j in 0..u32_to_i64(b.insts_len) {
+            let id = cur.extra_at(u32_to_i64(b.insts_start) + j)?
+            if !mark_use(weights, queue, id, w) { return Ok(false) }
+        }
+        if !mark_use(weights, queue, value_inst(r2i, b.tail_inst), w) { return Ok(false) }
+    }
+    while queue.len() > 0 {
+        let i = queue.pop() ?? { break }
+        let ins = cur.inst_row(base + i)?
+        let op = ins.opcode
+        let w = weights.index_get(i)
+        let binary = (op >= CBPIR_OP_ADD && op <= CBPIR_OP_LT) || (op >= CBPIR_OP_REM && op <= CBPIR_OP_SHR)
+        if binary || op == CBPIR_OP_BRANCH || op == CBPIR_OP_IF_EXPR || op == CBPIR_OP_RETURN ||
+            op == CBPIR_OP_COPY || op == CBPIR_OP_CAST || op == CBPIR_OP_BITCAST || op == CBPIR_OP_WIDEN ||
+            op == CBPIR_OP_BRANCH_HINT || (op >= CBPIR_OP_NEG && op <= CBPIR_OP_BIT_NOT) {
+            if !mark_use(weights, queue, value_inst(r2i, ins.op0), w) { return Ok(false) }
+        }
+        if binary || op == CBPIR_OP_LET {
+            if !mark_use(weights, queue, value_inst(r2i, ins.op1), w) { return Ok(false) }
+        }
+        if op == CBPIR_OP_CALL || op == CBPIR_OP_CALL_RESOLVED {
+            for j in 0..u32_to_i64(ins.op1) {
+                let id = cur.extra_at(u32_to_i64(ins.op0) + j)?
+                if !mark_use(weights, queue, value_inst(r2i, id), w) { return Ok(false) }
+            }
+        }
+        if op == CBPIR_OP_SET || op == CBPIR_OP_UPDATE || op == CBPIR_OP_EXPR_STMT ||
+            op == CBPIR_OP_FOR || op == CBPIR_OP_WHILE {
+            args.clear()
+            cur.parse_tagged_args(ins.op0, ins.op1, args)?
+            let mut arg_weight = w
+            if op == CBPIR_OP_FOR || op == CBPIR_OP_WHILE {
+                let hits = p.count(pod.fn_id, i64_to_u32(i), 0) ?? { return Ok(false) }
+                let _ = weights.set(i, frequency_weight(hits, entry))
+                if op == CBPIR_OP_WHILE {
+                    let exits = p.count(pod.fn_id, i64_to_u32(i), 1) ?? { return Ok(false) }
+                    let max: u64 = 18446744073709551615
+                    if hits > max - exits { return Ok(false) }
+                    arg_weight = frequency_weight(hits + exits, entry)
+                }
+            }
+            for j in 0..args.len() {
+                let a = args.index_get(j)
+                if a.tag == CBPIR_XTAG_VALUE &&
+                    !mark_use(weights, queue, value_inst(r2i, a.payload), arg_weight) { return Ok(false) }
+            }
+        }
+    }
+    for i in 0..n {
+        if weights.index_get(i) != 0 { continue }
+        let op = (cur.inst_row(base + i)?).opcode
+        if op == CBPIR_OP_LET || op == CBPIR_OP_VAR || op == CBPIR_OP_PARAM || op == CBPIR_OP_SET ||
+            op == CBPIR_OP_UPDATE || op == CBPIR_OP_FOR { return Ok(false) }
+    }
+    return Ok(true)
 }

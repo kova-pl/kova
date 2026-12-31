@@ -11,9 +11,10 @@
 
 package stage1.direct_x86_64.x64_promote
 
+import stage1.direct_common.direct_pgo.{add_score, promotion_weights}
 import stage1.direct_common.direct_cbpir.{CbpirCursor, TaggedArg}
 import stage1.direct_common.direct_types.{NativePlan, DirectAbi, DirectError, u32_to_i64}
-import stage1.direct_x86_64.x64_frame.{X64FramePlan, x64_dwarf_reg_for_gpr}
+import stage1.direct_x86_64.x64_frame.{x64_promotion_cost, X64FramePlan, x64_dwarf_reg_for_gpr}
 import stage1.direct_x86_64.x64_isa.{
     X64Reg, reg_r12, reg_r13, reg_r14, reg_r15, reg_rbx,
 }
@@ -200,7 +201,7 @@ fn bump_use(cands: DomainVec[Candidate], sym_map: DomainMap[i64, i64], sym: u32,
     if idx >= 0 {
         let mut cs = cands
         let mut c = cs.index_get(idx)
-        c.use_count += weight
+        c.use_count = add_score(c.use_count, weight)
         cs.index_set(idx, c)
     }
 }
@@ -306,6 +307,8 @@ pub fn x64_analyze_and_select_promotions(
         }
     }
 
+    let weights = DomainVec[i64].new(); defer weights.drop()
+    let weighted = promotion_weights(cur, pod, cfg.pgo_plan, r2i, weights)?
     let cands = DomainVec[Candidate].new()
     defer cands.drop()
     let sym_map = DomainMap[i64, i64].with_capacity(64)
@@ -363,13 +366,23 @@ pub fn x64_analyze_and_select_promotions(
     for ii in 0..ilen {
         let ins = cur.inst_row(istart + ii)?
         let op = ins.opcode
-        if op == CBPIR_OP_VAR {
-            bump_use(cands, sym_map, ins.op0, 1)
+        let w: i64 = if weighted { weights.index_get(ii) } else { 1 }
+        if weighted && op == CBPIR_OP_LET {
+            bump_use(cands, sym_map, ins.op0, 2 * w)
+        } else if weighted && op == CBPIR_OP_FOR {
+            targs.clear()
+            cur.parse_tagged_args(ins.op0, ins.op1, targs)?
+            for j in 0..targs.len() {
+                let arg = targs.index_get(j)
+                if arg.tag == CBPIR_XTAG_BINDING { bump_use(cands, sym_map, arg.payload, 2 * w) }
+            }
+        } else if op == CBPIR_OP_VAR {
+            bump_use(cands, sym_map, ins.op0, w)
         } else if op == CBPIR_OP_PARAM {
             let pidx = u32_to_i64(ins.op0)
             if pidx >= 0 && pidx < plen {
                 let pf = cur.field_row(pstart + pidx)?
-                bump_use(cands, sym_map, pf.name_sym, 1)
+                bump_use(cands, sym_map, pf.name_sym, w)
             }
         } else if op == CBPIR_OP_SET || op == CBPIR_OP_UPDATE {
             cur.parse_tagged_args(ins.op0, ins.op1, targs)?
@@ -378,7 +391,7 @@ pub fn x64_analyze_and_select_promotions(
             if t_idx < targs.len() {
                 let tgt = targs.index_get(t_idx)
                 if tgt.tag == CBPIR_XTAG_SYM || tgt.tag == CBPIR_XTAG_BINDING {
-                    bump_use(cands, sym_map, tgt.payload, 2)
+                    bump_use(cands, sym_map, tgt.payload, if weighted && op == CBPIR_OP_UPDATE { 3 * w } else { 2 * w })
                 }
             }
         } else if op == CBPIR_OP_ADDR_LOCAL {
@@ -434,8 +447,10 @@ pub fn x64_analyze_and_select_promotions(
             if c.selected || !c.type_ok || c.decl_count > 1 || c.addr_taken || c.escaped {
                 continue
             }
-            let score = c.use_count + c.loop_bonus
-            if score <= 0 && !c.is_param { continue }
+            let score = if weighted {
+                c.use_count - x64_promotion_cost(slot, c.is_param, stats.eligible_count > cap)
+            } else { c.use_count + c.loop_bonus }
+            if score <= 0 && (weighted || !c.is_param) { continue }
             if best_idx < 0 || score > best_score {
                 best_idx = i
                 best_score = score
