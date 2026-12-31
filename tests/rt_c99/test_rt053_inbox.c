@@ -123,6 +123,35 @@ static void budget_rearm(pool_t* p) {
     p->sched.policy = NULL;
 }
 
+static void reroute_rearms_source(pool_t* p) {
+    kova_resource_group_t g = {.generation = 1, .weight = 1024, .max_parallelism = N,
+        .cpu_rate_ns = UINT64_MAX, .worker_count = N, .refs = 1};
+    kova_group_shared_t shared;
+    CHECK(kova_credit_init(&g, &shared, 0));
+    _Alignas(64) unsigned char bytes[1024] = {0};
+    keel_sl_task_layout_t* first = (void*)bytes;
+    keel_sl_task_layout_t second = {0};
+    kova_task_sched_sidecar_t hot = {.group = &g, .last_worker = 2};
+    void* slot = &hot;
+    memcpy(bytes + 256 + 736, &slot, sizeof(slot));
+    first->sched_flags = KOVA_SCHED_SIDECAR;
+    p->sched.policy = &policy;
+    CHECK(kova_completion_route(&p->sched, first));
+    CHECK(kova_completion_route(&p->sched, &second));
+    p->sched.policy = NULL;
+    g.weight = 0; /* Force ingest rejection, then retry on last_worker. */
+    CHECK(kova_completion_drain(p->w+1) == 1);
+    CHECK(p->w[1].completion_inbox.pending && p->w[1].completion_inbox.depth == 1);
+    CHECK(kova_completion_drain(p->w+1) == 1);
+    CHECK(kova_sched_mail_try_pop(p->w+1, KEEL_MAIL_STEALABLE) == &second);
+    g.weight = 1024;
+    CHECK(kova_completion_drain(p->w+2) == 1);
+    kova_run_lease_t lease;
+    CHECK(kova_fair_take(p->w+2, 1, &lease) == sl_item(first));
+    kova_fair_finish(p->w+2, &lease, 2, 1);
+    kova_credit_destroy(&g);
+}
+
 static void directed(pool_t* p) {
     kova_resource_group_t g = {.generation = 1, .weight = 1024, .max_parallelism = N,
         .cpu_rate_ns = UINT64_MAX, .worker_count = N, .refs = 1};
@@ -237,6 +266,7 @@ int main(void) {
     gap(&p);
     concurrent(&p);
     budget_rearm(&p);
+    reroute_rearms_source(&p);
     directed(&p);
     registered_group(&p);
     p.w->precise.next_ns = 150;

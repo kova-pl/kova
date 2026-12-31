@@ -110,7 +110,7 @@ size_t kova_completion_drain(ws_worker_t* w) {
                  * an unmetered callback. Retain the admitted reference. */
                 if (!kova_completion_route(w->sched, task))
                     keel_rt_fatal_trap("no eligible worker for admitted completion");
-                return n;
+                break; /* The reroute may have selected another inbox. */
             }
             if (movable && !notified && w->sched->num_workers > 1) {
                 kova_sched_idle_publish(w->sched, NULL, false);
