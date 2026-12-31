@@ -4,6 +4,8 @@
 #include "../../../runtime/native/kova_obs_internal.h"
 #include <assert.h>
 
+extern void kova_obs_poll(uint32_t task, uint64_t start, uint64_t end);
+
 int main(void) {
     ClockDomainCalibration a = {1234567, 1700000000000000000ull, 10, 1};
     ClockDomainCalibration b = a;
@@ -25,6 +27,13 @@ int main(void) {
     assert(!kova_obs_init_v3(&cfg, 12, NULL));
     assert(!kova_obs_bind_v3(0, NULL));
     obs_writer_t *w = obs.writers;
+    uint64_t end = w->ticks + 100000;
+    kova_obs_poll(7, end - 50000, end);
+    assert(w->header.next_seq == 0);
+    kova_obs_poll(7, end - 50001, end);
+    const kova_obs_record_t *poll = w->segments[w->active]->records;
+    assert(w->header.next_seq == 1 && poll->event_kind == KOVA_OBS_EV_POLL_DURATION);
+    assert(poll->delta_ticks == 100000 && poll->arg0 == 50001 && (poll->flags & KOVA_OBS_DURATION));
     // Pin the first cut, then consume the two remaining spares. The
     // collector cannot recycle the active ring during the wrap assertions.
     kova_obs_reader_t *reader = NULL;
@@ -45,7 +54,7 @@ int main(void) {
     assert(s->frame.retained.epoch_seq + 2 == s->frame.retained.first_seq);
     kova_obs_record_t late = {.event_kind=0x1002};
     kova_obs_emit_at(now-1,&late,NULL,NULL);
-    assert(w->lost == 1 && w->header.next_seq == 8192);
+    assert(w->lost == 1 && w->header.next_seq == 8193);
     kova_obs_reader_release(reader);
     kova_obs_ring_test_reset();
 }

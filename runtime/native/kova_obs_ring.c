@@ -396,12 +396,24 @@ static bool kova_obs_map(kova_obs_mapping_t *m, uint32_t id, size_t bytes) {
 
 // Keep the producer dependency in this optional archive member. The
 // producer itself never references the ring or pulls its TLS into off builds.
+extern void kova_obs_install_timed(uintptr_t);
 extern void kova_obs_install_safepoint(uintptr_t, uint32_t);
 extern void keel_mem_warn_arena_bloat(uintptr_t, int64_t, int64_t);
 
 bool kova_obs_ring_binding_live(void) {
     return live();
 }
+
+static void forward_timed(uint64_t now, uintptr_t record, uintptr_t identity, uintptr_t extension) {
+    if (!kova_obs_ring_binding_live()) {
+        kova_obs_install_safepoint(0, 0);
+        return;
+    }
+    kova_exec_safepoint_poll();
+    kova_obs_emit_at(now, (const kova_obs_record_t *)record, (const obs_identity_v3_t *)identity,
+                     (const obs_extension_v3_t *)extension);
+}
+static void (*const timed_sink)(uint64_t, uintptr_t, uintptr_t, uintptr_t) = forward_timed;
 
 static void kova_obs_forward(uintptr_t address) {
     if (!kova_obs_ring_binding_live()) {
@@ -698,6 +710,7 @@ static int bind_index(uint32_t id, kova_obs_producer_key_t *out) {
         local.cookie = cookie;
         local.writer = w;
         kova_obs_install_safepoint((uintptr_t)&kova_obs_sink, 0);
+        kova_obs_install_timed((uintptr_t)&timed_sink);
     }
     if (out) *out = (kova_obs_producer_key_t){id, atomic_load(&w->generation), obs.incarnation};
     rc = KOVA_OBS_OK;
