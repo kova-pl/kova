@@ -24,7 +24,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_UNREACHABLE,
     CbpirField, CbpirFuncDecl, CbpirInst, CbpirInternPool, CbpirPod, cbpir_decode_to_pool,
 }
-import stage1.pir.coro_certificate.{EmittedPods, certify_batch, check_emission, check_storage}
+import stage1.pir.coro_certificate.{EmittedPods, certify_frame_offsets, certify_batch, check_emission, check_storage}
 import stage1.verify.proof_api.{CoroCertificateV1}
 import std.collections.{Vec}
 import stage1.pir.pir_coro_embed.{EmbedGraph}
@@ -559,12 +559,14 @@ pub fn pir_coro_split_pool_with_abi_facts(pool: CbpirInternPool, mod_flags: u32)
 }
 
 pub fn pir_coro_split_pool_with_cleanup_check(pool: CbpirInternPool, mod_flags: u32, verify_cleanup: bool) -> Result[u32, String] {
-    if !verify_cleanup { return pir_coro_split_pool(pool, mod_flags) }
+    if !verify_cleanup && (mod_flags & CBPIR_MOD_HAS_CORO) == 0 { return pir_coro_split_pool(pool, mod_flags) }
     let (flags, batch) = split_with_evidence(pool, mod_flags)?
     defer batch.destroy()
     let receipts = certify_batch(batch.entries)
     for i in 0..batch.entries.len() {
-        if !receipts.as_slice()[i].verified_independent_cfg {
+        if receipts.as_slice()[i].verified_independent_cfg {
+            certify_frame_offsets(batch.entries.index_get(i), receipts.as_slice()[i])
+        } else if verify_cleanup {
             // Recover the precise diagnostic for an unsupported plan.
             let e = batch.entries.index_get(i)
             let _ = check_storage(e)?

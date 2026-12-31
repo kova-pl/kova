@@ -1,6 +1,7 @@
 //! Loop induction & dominating-guard bounds-check elimination for CBPIR.
 package stage1.pir.cbpir_opt_bce
 
+import stage1.pir.range_certificate.{certified_range_mark}
 import kova_hir_model.{HirContract, TypedHir}
 import kova_hir_pool.{HIR_NONE}
 import stage1.pir.cbpir_format.{
@@ -2120,13 +2121,6 @@ fn ob_scan_iv_updates_blk(pool: CbpirInternPool, pod: CbpirPod, index: DomainMap
 // Stamping In-Bounds Accesses & Walking Structured Blocks
 // ---------------------------------------------------------------------------
 
-fn ob_mark_flag(pool: CbpirInternPool, gi: i64, flag: u16) {
-    if gi < 0 || gi >= pool.insts.len() { return }
-    let mut iref = pool.insts
-    let mut ins = iref.index_get(gi)
-    ins.flags = ins.flags | flag
-    let _ = iref.set(gi, ins)
-}
 
 fn ob_try_stamp_access(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod,
                        index: DomainMap[u32, i64], gi: i64) {
@@ -2207,7 +2201,7 @@ fn ob_try_stamp_access(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod,
     let need = iaff.offset + required_lanes
     let slack = ob_prove_slack_need(env, iaff.term, target_len, if need > 0 { need } else { 0 })
     if slack >= 0 && slack >= need {
-        ob_mark_flag(pool, gi, CBPIR_FLAG_INBOUNDS)
+        certified_range_mark(pool, pod, gi, CBPIR_FLAG_INBOUNDS)
         let _ = env.marked_insts.insert(gi, true)
         if iaff.offset > 0 {
             let ii = ob_inst_at(pod, index, ob_unwrap_val(pool, pod, index, idx_id))
@@ -2215,7 +2209,7 @@ fn ob_try_stamp_access(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod,
                 let idx_ins = pool.insts.index_get(ii)
                 if idx_ins.opcode == CBPIR_OP_ADD && (idx_ins.flags & CBPIR_IF_FP) == 0 &&
                    ob_is_word_int(pool, idx_ins.type_id) {
-                    ob_mark_flag(pool, ii, CBPIR_FLAG_NO_OVERFLOW)
+                    certified_range_mark(pool, pod, ii, CBPIR_FLAG_NO_OVERFLOW)
                 }
             }
         }
@@ -2714,7 +2708,7 @@ fn ob_handle_while_stmt(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod,
        !eff.mutated.contains(iv.rhs_term.id) && !env.escaped.contains(iv.rhs_term.id) {
         if ob_prove_slack(env, ob_term_sym(iv.iv_sym), iv.rhs_term) >= 0 &&
            ob_rhs_bounded_for_add(env, pool, pod, iv) {
-            ob_mark_flag(pool, iv.cond_add_gi, CBPIR_FLAG_NO_OVERFLOW)
+            certified_range_mark(pool, pod, iv.cond_add_gi, CBPIR_FLAG_NO_OVERFLOW)
         }
     }
 
@@ -2757,12 +2751,12 @@ fn ob_handle_while_stmt(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod,
                 if iv.strict_upper && scan.first_update_gi >= 0 && scan.first_is_add_op {
                     let uins = pool.insts.index_get(scan.first_update_gi)
                     if uins.opcode == CBPIR_OP_UPDATE {
-                        ob_mark_flag(pool, scan.first_update_gi, CBPIR_FLAG_NO_OVERFLOW)
+                        certified_range_mark(pool, pod, scan.first_update_gi, CBPIR_FLAG_NO_OVERFLOW)
                     } else if uins.opcode == CBPIR_OP_SET {
                         let rpos = ob_tagged_stride(ob_extra(pool, uins.op0, 0))
                         let rhs_gi = ob_inst_at(pod, index, ob_unwrap_val(pool, pod, index, ob_extra(pool, uins.op0, rpos + 1)))
                         if rhs_gi >= 0 && pool.insts.index_get(rhs_gi).opcode == CBPIR_OP_ADD {
-                            ob_mark_flag(pool, rhs_gi, CBPIR_FLAG_NO_OVERFLOW)
+                            certified_range_mark(pool, pod, rhs_gi, CBPIR_FLAG_NO_OVERFLOW)
                         }
                     }
                 }
