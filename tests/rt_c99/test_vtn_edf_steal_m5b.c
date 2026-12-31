@@ -66,9 +66,14 @@ static void test_edf_no_duplicate_idle_publish(void) {
     };
     CHECK(kova_sched_policy_init(sched, &(keel_sched_options_t){.flags = 1, .policy = &pol}));
 
-    /* Simulate both workers parked in idle wait. */
+    /* Simulate both workers parked in idle wait (Wave 4B packed idle_state). */
     atomic_store_explicit(&workers[0].idle->word, KOVA_IDLE_PARKED, memory_order_release);
     atomic_store_explicit(&workers[1].idle->word, KOVA_IDLE_PARKED, memory_order_release);
+    workers[0].idle->in_sleep_mask = true;
+    workers[1].idle->in_sleep_mask = true;
+    atomic_store_explicit(&sched->idle_state,
+                          (2ULL * KOVA_IDLE_SLEEP_ONE) | 0x3ULL,
+                          memory_order_release);
 
     /* Real kova_ws_submit must enqueue on worker 0's EDF queue and emit exactly
      * ONE idle wakeup on worker 0 (zero duplicate wakeups, zero sibling wakes). */
@@ -96,10 +101,18 @@ typedef struct {
     edf_steal_sync_t* sync;
 } edf_frame_t;
 
+static _Atomic uint32_t g_edf_route_target;
+
 static uint32_t route_all_to_worker0(void* ctx, const keel_sched_submit_view_t* view) {
     (void)ctx;
     (void)view;
     return 0u;
+}
+
+static uint32_t route_to_dynamic_target(void* ctx, const keel_sched_submit_view_t* view) {
+    (void)ctx;
+    (void)view;
+    return atomic_load_explicit(&g_edf_route_target, memory_order_acquire);
 }
 
 static int32_t edf_blocker_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
@@ -157,10 +170,11 @@ static keel_coro_frame_hdr_t* edf_stealee_init(keel_task_ctx_t* ctx, void* arg, 
 }
 
 static void test_edf_cross_worker_steal_live(void) {
+    atomic_store_explicit(&g_edf_route_target, 0u, memory_order_release);
     keel_sched_policy_t pol = {
         .abi_version = 1,
         .struct_size = sizeof(pol),
-        .choose_target = route_all_to_worker0,
+        .choose_target = route_to_dynamic_target,
     };
     keel_sched_options_t opts = {.flags = 1, .policy = &pol};
     keel_ws_sched_t* pool = kova_ws_create_with_options(2, 64, &opts);
@@ -173,17 +187,20 @@ static void test_edf_cross_worker_steal_live(void) {
         .blocker_worker = -1,
         .stealee_worker = -1,
     };
-    const uint64_t steals_before = keel_ws_sched_stats(pool).steal_count;
-    /* First task runs on worker 0 and blocks until the second EDF task completes. */
+    /* R2 P1 #5: Wait for the blocker to start executing on its actual worker,
+     * sample steals_before AFTER blocker placement, then dynamically route the
+     * second EDF task onto that occupied worker so the peer worker MUST steal it. */
     CHECK(keel_sl_sched_spawn_frame(sl, edf_blocker_init, &sync, NULL) == 0);
     uint64_t deadline = keel_monotonic_now_ns() + 5000000000ULL;
     while (!atomic_load_explicit(&sync.blocker_entered, memory_order_acquire)) {
         CHECK(keel_monotonic_now_ns() < deadline);
         keel_carrier_yield();
     }
-    CHECK(atomic_load_explicit(&sync.blocker_worker, memory_order_acquire) == 0);
+    const int64_t observed_worker = atomic_load_explicit(&sync.blocker_worker, memory_order_acquire);
+    CHECK(observed_worker == 0 || observed_worker == 1);
+    atomic_store_explicit(&g_edf_route_target, (uint32_t)observed_worker, memory_order_release);
+    const uint64_t steals_before = keel_ws_sched_stats(pool).steal_count;
 
-    /* Second task is routed to worker 0's EDF queue; worker 1 must steal it via worker_take. */
     CHECK(keel_sl_sched_spawn_frame(sl, edf_stealee_init, &sync, NULL) == 0);
 
     while (!atomic_load_explicit(&sync.edf_task_ran, memory_order_acquire)) {
@@ -192,10 +209,9 @@ static void test_edf_cross_worker_steal_live(void) {
     }
 
     CHECK(keel_sl_sched_wait_idle(sl, 0) == 1);
-    const int64_t bw = atomic_load_explicit(&sync.blocker_worker, memory_order_acquire);
     const int64_t sw = atomic_load_explicit(&sync.stealee_worker, memory_order_acquire);
     const uint64_t steals_after = keel_ws_sched_stats(pool).steal_count;
-    CHECK(bw == 0 && sw == 1 && sw != bw);
+    CHECK(sw >= 0 && sw != observed_worker);
     CHECK(steals_after > steals_before);
     keel_sl_sched_destroy(sl);
     keel_ws_sched_destroy(pool);

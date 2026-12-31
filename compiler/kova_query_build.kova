@@ -10,8 +10,8 @@ import stage1.pgo.kpgo_codec.{kpgo_index, KpgoCounts, KpgoIndex}
 import stage1.diagnostics.repair.{diagnostic_recipe_hint}
 import stage1.pgo.kpgo_ir.{kpgo_instrument, kpgo_annotate}
 import direct_backend.{
-    direct_emit_cgu_bytes_with_cache, direct_host_default_triple, direct_resolve_mode,
-    direct_resolve_target, direct_supported_target,
+    direct_aarch64_debug_enabled, direct_emit_cgu_bytes_with_cache, direct_host_default_triple,
+    direct_resolve_mode, direct_resolve_target, direct_supported_target,
 }
 import stage1.dev_hotpatch_diff.{HotDecision, HotSnapshot, hotpatch_diff, hotpatch_expand_helpers, hotpatch_linked, hotpatch_snapshot}
 import host_hotpatch_uds
@@ -152,6 +152,7 @@ struct QbuildBackendConfig {
     pgo_build_id: String, pgo_use: Option[KpgoIndex],
     codegen_mode: String, obs_mode: String, pgo_profile: String, shared: bool, self_link: bool, export_only: bool, release_symbols: bool, max_cgus: i64,
     hot_reload: bool, coro_mode: String, direct_backend: String, no_cache: bool, fallback_obj_dir: String,
+    direct_debug_info: bool = true,
     wasm_layered: bool, wasm_bridge: bool, wasm_debug: bool, freestanding_archive: String,
     is_test: bool,
     compiler_id: String,
@@ -286,12 +287,27 @@ fn qbuild_resolve_direct_triple(target_triple: String) -> String {
     return direct_host_default_triple(host_os(), host_arch())
 }
 
+fn qbuild_direct_eligible(cfg: QbuildBackendConfig) -> bool {
+    let eff_triple = qbuild_resolve_direct_triple(cfg.target_triple)
+    return cfg.opt_level == 0 && cfg.sanitizer == 0 && !cfg.sanitize_mem &&
+        !cfg.shared && direct_supported_target(eff_triple)
+}
+
 fn qbuild_want_split_dwarf(cfg: QbuildBackendConfig) -> bool {
     if cfg.strip_diagnostics { return false }
     let triple = qbuild_resolve_direct_triple(cfg.target_triple)
-    return cfg.opt_level == 0 && unsafe { keel_rt_host_os() } == "linux" &&
-        !starts_with(triple, "wasm") && !contains(triple, "-windows-") && !contains(triple, "-apple-") &&
-        lazy_dwarf_cgu_mode(cfg.session.compiler_dev) == "split-dwarf"
+    if cfg.opt_level != 0 || unsafe { keel_rt_host_os() } != "linux" ||
+        starts_with(triple, "wasm") || contains(triple, "-windows-") || contains(triple, "-apple-") {
+        return false
+    }
+    // Direct Native emits inline multi-file DWARF5 + dynamic .eh_frame (no .dwo sidecar).
+    // Preserve split-DWARF on LLVM builds while disabling it when Direct Native is active
+    // on an eligible target so Linux `-O0` debug builds stay on Direct Native cleanly
+    // instead of falling back to LLVM or expecting a non-existent `.dwo` sidecar.
+    if qbuild_direct_mode(cfg) != DirectMode.Off && qbuild_direct_eligible(cfg) {
+        return false
+    }
+    return lazy_dwarf_cgu_mode(cfg.session.compiler_dev) == "split-dwarf"
 }
 
 // Hash the discovered inputs before DAG workers can lower any package.
@@ -339,6 +355,7 @@ fn qbuild_shard_cache_key_ext(cfg: QbuildBackendConfig, pkg_name: String, digest
         "\nself=" + (if cfg.self_link { "1" } else { "0" }) +
         "\nrsym=" + (if cfg.release_symbols { "1" } else { "0" }) +
         "\nbackend=" + qbuild_direct_tag(cfg) +
+        (if qbuild_direct_mode(cfg) != DirectMode.Off { "\ndirect-debug=" + (if cfg.direct_debug_info { "1" } else { "0" }) } else { "" }) +
         "\nsplit-dwarf=" + (if split_dwarf { "1" } else { "0" }) +
         "\npruned=" + (if is_pruned { "1\nfns=" + query_u64_hex(shard_fn_digest) } else { "0" }) +
         "\ncompiler=" + cfg.compiler_id
@@ -514,46 +531,51 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
     let legacy_spawn = str_eq(cfg.coro_mode, "stackless")
     let direct_trace = cfg.env.direct_trace
     if direct_mode != DirectMode.Off && (!want_split_dwarf || direct_mode == DirectMode.DirectStrict) {
-        let eff_triple = qbuild_resolve_direct_triple(cfg.target_triple)
-        if cfg.opt_level != 0 || cfg.sanitizer != 0 || cfg.sanitize_mem ||
-            cfg.shared || !direct_supported_target(eff_triple) {
+        if !qbuild_direct_eligible(cfg) {
             if direct_mode == DirectMode.DirectStrict {
                 return Err("direct-strict requires Debug (-O0), non-shared, supported direct target")
             }
         } else {
-            let dt = direct_resolve_target(eff_triple) catch err {
-                if direct_mode == DirectMode.DirectStrict { return Err(err) }
-                return Err(err)
-            }
-            let tag = dt.backend_tag()
-            let err_prefix = dt.error_prefix()
-            let t_dir0 = unsafe { keel_monotonic_now_ns() }
-            let emitted = if cfg.hot_reload {
-                if dt != DirectTarget.MacOsArm64 { return Err("--hot-reload requires macOS arm64") }
-                arm64_object_bytes_with_cache(lil_bytes_addr(blob), blob.len(), DirectLowerOptions {
-                    target: dt, source_name: "cgu.kova", emit_entry: is_entry && defines_vtables,
-                    export_only: false, shard_fns: shard_fns
-                }, true, debug_cache)
-            } else { direct_emit_cgu_bytes_with_cache(
-                lil_bytes_addr(blob), blob.len(), eff_triple, is_entry && defines_vtables, false, shard_fns,
-                debug_cache, defines_vtables
-            ) }
-            match emitted {
-                Ok(obj) => {
-                    defer obj.drop()
-                    qbuild_write_file_bytes(out_obj_path, obj)?
+            let eff_triple = qbuild_resolve_direct_triple(cfg.target_triple)
+            match direct_resolve_target(eff_triple) {
+                Err(err) => {
+                    if direct_mode == DirectMode.DirectStrict { return Err(err) }
                     if direct_trace {
-                        let tot_us = (unsafe { keel_monotonic_now_ns() } - t_dir0) / 1000
-                        let _ = stage1_stderr("kova cgu emit pkg=" + pkg_name + " backend=" + tag + " total_us=" + i64_text(tot_us) + "\n")
+                        let _ = stage1_stderr("kova direct fallback pkg=" + pkg_name + ": " + err + "\n")
                     }
-                    return Ok(void)
                 },
-                Err(derr) => {
-                    if direct_mode == DirectMode.DirectStrict || !derr.is_fallback() {
-                        return Err(derr.message_for(err_prefix))
-                    }
-                    if direct_trace {
-                        let _ = stage1_stderr("kova " + tag + " fallback pkg=" + pkg_name + ": " + derr.message_for(err_prefix) + "\n")
+                Ok(dt) => {
+                    let tag = dt.backend_tag()
+                    let err_prefix = dt.error_prefix()
+                    let t_dir0 = unsafe { keel_monotonic_now_ns() }
+                    let emitted = if cfg.hot_reload {
+                        if dt != DirectTarget.MacOsArm64 { return Err("--hot-reload requires macOS arm64") }
+                        arm64_object_bytes_with_cache(lil_bytes_addr(blob), blob.len(), DirectLowerOptions {
+                            target: dt, source_name: "cgu.kova", emit_entry: is_entry && defines_vtables,
+                            export_only: false, shard_fns: shard_fns
+                        }, true, debug_cache)
+                    } else { direct_emit_cgu_bytes_with_cache(
+                        lil_bytes_addr(blob), blob.len(), eff_triple, is_entry && defines_vtables, false, shard_fns,
+                        debug_cache, defines_vtables
+                    ) }
+                    match emitted {
+                        Ok(obj) => {
+                            defer obj.drop()
+                            qbuild_write_file_bytes(out_obj_path, obj)?
+                            if direct_trace {
+                                let tot_us = (unsafe { keel_monotonic_now_ns() } - t_dir0) / 1000
+                                let _ = stage1_stderr("kova cgu emit pkg=" + pkg_name + " backend=" + tag + " total_us=" + i64_text(tot_us) + "\n")
+                            }
+                            return Ok(void)
+                        },
+                        Err(derr) => {
+                            if direct_mode == DirectMode.DirectStrict || !derr.is_fallback() {
+                                return Err(derr.message_for(err_prefix))
+                            }
+                            if direct_trace {
+                                let _ = stage1_stderr("kova " + tag + " fallback pkg=" + pkg_name + ": " + derr.message_for(err_prefix) + "\n")
+                            }
+                        },
                     }
                 },
             }
@@ -2637,6 +2659,10 @@ fn qbuild_noop_manifest_key(input: String, output_abs: String, compiler_exe: Str
     buf_push_str(b, "\nobs_mode=" + cfg.obs_mode)
     buf_push_str(b, "\nrsym=" + (if cfg.release_symbols { "1" } else { "0" }))
     buf_push_str(b, "\ncoro=" + cfg.coro_mode + "\nbackend=" + qbuild_direct_tag(cfg))
+    if qbuild_direct_mode(cfg) != DirectMode.Off {
+        buf_push_str(b, "\ndirect-debug=" + (if cfg.direct_debug_info { "1" } else { "0" }))
+    }
+    buf_push_str(b, "\nsplit-dwarf=" + (if qbuild_want_split_dwarf(cfg) { "1" } else { "0" }))
     buf_push_str(b, "\nlibs=" + libraries_str + "\nlibc=" + libc_mode)
     buf_push_str(b, "\ne_kstd=" + cfg.session.std_dir)
     buf_push_str(b, "\ne_std=" + cfg.session.std_dir)
@@ -5007,6 +5033,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let keep_obj_path = driver_option(plan, "--keep-obj") ?? { "" }
     let emit_depfile_path = driver_option(plan, "--emit-depfile") ?? { "" }
     let release_symbols = (driver_option(plan, "--release-symbols") ?? { "" }) == "line-tables"
+    let direct_debug_info = (driver_option(plan, "--release-symbols") ?? { "" }) != "none" && direct_aarch64_debug_enabled()
     let coro_mode = driver_option(plan, "--coro-mode") ?? { "auto" }
     let hot_reload = driver_has_option(plan, "--hot-reload")
     if hot_reload && (self_link || shared || sanitizer_str != "") { return qbuild_err("--hot-reload requires unsanitized native executable or object") }
@@ -5151,7 +5178,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         wasm_layered: wasm_layered, wasm_bridge: wasm_bridge, wasm_debug: wasm_debug, freestanding_archive: archive,
         obs_mode: obs_mode, pgo_profile: pgo_profile, codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, size_opt: size_opt, strip_diagnostics: strip_diagnostics, compact_rt: compact_rt, crt_mode: crt_mode, allocator_mode: allocator_mode, libc_mode: libc_mode, rt_cache_id: rt_cache_id, rt_compact_path: rt_compact_path, sanitizer: sanitizer, sanitize_mem: sanitize_mem,
         shared: shared, self_link: self_link, export_only: export_only, release_symbols: release_symbols, max_cgus: 0,
-        hot_reload: hot_reload, coro_mode: coro_mode, direct_backend: direct_backend, no_cache: no_cache, fallback_obj_dir: "",
+        hot_reload: hot_reload, coro_mode: coro_mode, direct_backend: direct_backend, direct_debug_info: direct_debug_info, no_cache: no_cache, fallback_obj_dir: "",
         is_test: is_test_cmd,
         compiler_id: compiler_id,
         env: backend_env,

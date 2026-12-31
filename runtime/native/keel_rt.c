@@ -128,8 +128,15 @@ keel_cleanup_node_t* keel_cleanup_top(void) { return *cleanup_slot(); }
 
 void keel_cleanup_push(keel_cleanup_node_t* node, keel_cleanup_kind_t kind, keel_cleanup_fn_t fn, void* ctx) {
     keel_cleanup_node_t** slot = cleanup_slot();
-    *node = (keel_cleanup_node_t){*slot, fn, ctx, kind, 1};
+    keel_cleanup_node_t* prev = *slot;
+    *node = (keel_cleanup_node_t){prev, fn, ctx, kind, 1};
     *slot = node;
+#if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
+    keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
+    if (sl_ctx && sl_ctx->active_frame) {
+        keel_task_ctx_record_frame_cleanup(sl_ctx, prev);
+    }
+#endif
 }
 
 void keel_cleanup_register_owned(keel_cleanup_node_t* node, keel_cleanup_fn_t fn, void* owner) {

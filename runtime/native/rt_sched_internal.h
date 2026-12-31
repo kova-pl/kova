@@ -97,6 +97,7 @@ _Static_assert(offsetof(keel_obs_entity_snap_t, async_sites) == 52, "KeelObsWire
 typedef struct {
     keel_lightlock_t gate;
     atomic_bool has_tasks;
+    _Atomic size_t len;
     ready_task_t *head, *tail;
 } ready_queue_t;
 
@@ -112,17 +113,35 @@ typedef struct {
 
 enum {
     KOVA_STEAL_BATCH_MAX          = 16,
-    KOVA_MAIL_BATCH_MAX           = 8,
+    KOVA_MAIL_BATCH_MAX           = 32,
+    KOVA_INJECT_BATCH_MAX         = 64,
     KOVA_MAX_LIFO_POLLS_PER_TICK  = 3,
     KOVA_COOP_BUDGET_INIT         = 128,
     KOVA_DRIVER_CHECK_INTERVAL_NS = 150000ULL,
+    KOVA_GLOBAL_POLL_MIN          = 16u,
+    KOVA_GLOBAL_POLL_MAX          = 128u,
+    KOVA_GLOBAL_POLL_INIT         = 61u,
+    KOVA_GLOBAL_POLL_TARGET_NS    = 200000ULL,
 };
 
 enum {
-    KOVA_TW_SLOTS              = 256u,
-    KOVA_TW_TICK_NS            = 1000000ULL,
-    KOVA_TW_HORIZON_NS         = KOVA_TW_SLOTS * KOVA_TW_TICK_NS,
-    KOVA_TW_WAKE_BATCH_CAP     = 32u,
+    KOVA_IDLE_PACKED_MAX_WORKERS = 32u,
+    KOVA_IDLE_SEARCH_SHIFT       = 32u,
+    KOVA_IDLE_SLEEP_SHIFT        = 48u,
+};
+#define KOVA_IDLE_MASK_BITS   0xFFFFFFFFULL
+#define KOVA_IDLE_COUNT_MASK  0xFFFFULL
+#define KOVA_IDLE_SEARCH_ONE  (1ULL << KOVA_IDLE_SEARCH_SHIFT)
+#define KOVA_IDLE_SLEEP_ONE   (1ULL << KOVA_IDLE_SLEEP_SHIFT)
+#define KOVA_IDLE_SEARCHING(s) (((s) >> KOVA_IDLE_SEARCH_SHIFT) & KOVA_IDLE_COUNT_MASK)
+#define KOVA_IDLE_SLEEPING(s)  (((s) >> KOVA_IDLE_SLEEP_SHIFT) & KOVA_IDLE_COUNT_MASK)
+#define KOVA_IDLE_SLEEP_MASK(s) ((uint32_t)((s) & KOVA_IDLE_MASK_BITS))
+
+enum {
+    KOVA_TW_SLOTS                = 256u,
+    KOVA_TW_TICK_NS              = 1000000ULL,
+    KOVA_TW_HORIZON_NS           = KOVA_TW_SLOTS * KOVA_TW_TICK_NS,
+    KOVA_TW_WAKE_BATCH_CAP       = 32u,
     KOVA_TW_MAX_BATCHES_PER_TICK = 4u,
 };
 
@@ -225,6 +244,12 @@ typedef struct {
     uint8_t inline_budget;
     uint64_t lifo_inline_dispatches;
     uint64_t next_driver_check_ns;
+    /* EWMA adaptive global-queue poll interval (owner-exclusive, [16, 128]). */
+    uint32_t global_poll_interval;
+    uint32_t global_poll_countdown;
+    uint64_t ewma_dispatch_ns;
+    uint64_t poll_window_start_ns;
+    uint32_t poll_window_dispatches;
     bool dispatching; /* Owner-only: true strictly while inside kova_sched_dispatch_task. */
     uint64_t local_publish_elided;
     keel_sched_mail_t* mail;
@@ -247,6 +272,20 @@ struct ready_sched {
     uint64_t (*tick)(void*, uint64_t);
     _Atomic size_t inject_cursor;
     _Atomic uint64_t next_timer_ns;
+    _Atomic bool sl_attached;
+    _Atomic uint64_t sl_timer_epoch;
+    _Atomic uint64_t sl_timer_synced_epoch;
+    _Atomic uint64_t sl_timer_next_ns;
+    /* Cache-line isolated packed 64-bit Idle state machine (W <= 32):
+     *   bits  0..31: sleeping worker bitmap (1 = PROBING or PARKED)
+     *   bits 32..47: num_searching
+     *   bits 48..63: num_sleeping (popcount(sleeping_mask))
+     * Separate padding avoids raising _Alignof(ready_sched_t) above calloc. */
+    unsigned char idle_pad_pre[64];
+    _Atomic uint64_t idle_state;
+    keel_lightlock_t idle_sleep_gate;
+    _Atomic uint64_t idle_linear_scans;
+    unsigned char idle_pad_post[64];
     ready_queue_t injection, cleanup;
     keel_sim_chaos_t* chaos;
     ws_worker_t* workers;
@@ -257,7 +296,8 @@ struct ready_sched {
     bool obs_wait_key_ready;
     size_t num_workers, started;
     _Atomic size_t native_workers;
-    bool startup_failed, stopped;
+    _Atomic bool stopped;
+    bool startup_failed;
     bool local_budget_turn;
     int32_t (*local_step)(void*);
     _Atomic(void*) local_peer;
@@ -293,6 +333,13 @@ uint32_t kova_sched_idle_prepare(ws_worker_t* worker);
 void kova_sched_idle_publish(ready_sched_t* sched, ws_worker_t* target, bool broadcast);
 void kova_sched_idle_wait(ws_worker_t* worker, uint32_t epoch, uint64_t deadline_ns);
 void kova_sched_idle_cancel(ws_worker_t* worker);
+bool kova_sched_idle_cancel_for_loop(ws_worker_t* worker);
+bool kova_sched_idle_try_search(ws_worker_t* worker);
+void kova_sched_idle_stop_searching(ws_worker_t* worker);
+void kova_sched_idle_leave_search_for_work(ws_worker_t* worker);
+bool kova_sched_idle_take_was_last_searcher(ws_worker_t* worker);
+uint64_t kova_sched_idle_state_load(const ready_sched_t* sched);
+uint64_t kova_sched_idle_linear_scans(const ready_sched_t* sched);
 void kova_sched_idle_destroy(ws_worker_t* worker);
 
 /* The shard owner drives and closes the endpoint. Rejection leaves the
@@ -337,6 +384,8 @@ void kova_sched_consume_op(void);
 void kova_sched_retire_locked(admission_t* admission, uint8_t lane, bool completed);
 void kova_sched_ready_push(ready_queue_t* queue, ready_task_t* task, bool at_head);
 ready_task_t* kova_sched_ready_pop(ready_queue_t* queue, bool at_head);
+size_t kova_sched_ready_pop_batch(ready_queue_t* queue, ready_task_t** out,
+                                  size_t max_items, size_t num_workers);
 bool kova_sched_wait_wakes(ready_sched_t* sched, uint64_t deadline_ns);
 void kova_sched_park_locked(ready_sched_t* sched, uint32_t epoch, uint64_t deadline_ns);
 void kova_sched_publish_work_fast(ready_sched_t* sched, bool broadcast);

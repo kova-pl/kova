@@ -46,6 +46,17 @@ void* keel_task_frame_alloc(keel_task_ctx_t* ctx, size_t bytes, uint32_t* out_fl
 
 void keel_task_frame_free(keel_task_ctx_t* ctx, void* frame, size_t bytes, uint32_t flags) {
     if (!frame) return;
+    if (ctx) {
+        /* R2 P0 #2/#3: Unwind any orphaned native cleanup nodes owned by this
+         * frame strictly BEFORE freeing its storage (avoids heap-UAF on
+         * KEEL_CORO_HDR_HEAP_FALLBACK and prevents inner orphans from
+         * obstructing outer frame task-local pops). */
+        const bool cancelling = (flags & KEEL_CORO_HDR_CANCELLING) != 0u;
+        keel_task_ctx_unwind_frame_cleanups(
+            ctx, frame, bytes,
+            cancelling ? KEEL_CLEANUP_CANCEL : KEEL_CLEANUP_NORMAL,
+            !cancelling);
+    }
     void* inline_ptr = keel_task_ctx_inline_frame(ctx);
     if (inline_ptr && frame == inline_ptr) {
         if (!ctx->inline_frame_in_use)
@@ -146,6 +157,7 @@ int32_t keel_sl_trampoline_cancel(keel_task_ctx_t* ctx) {
         ctx->frame_head = &f->async_hdr;
         keel_async_frame_hdr_t* parent_hdr = f->async_hdr.parent;
         keel_coro_frame_hdr_t* parent = frame_parent(f);
+        uint32_t frame_size = f->async_hdr.frame_size;
         const bool in_active_cleanup = (ctx->cleanup_depth != 0u || ctx->draining_frames != 0u);
         if (!(f->flags & KEEL_CORO_HDR_CANCELLING) &&
             (in_active_cleanup || has_cancelling_ancestor(f))) {
@@ -158,6 +170,7 @@ int32_t keel_sl_trampoline_cancel(keel_task_ctx_t* ctx) {
             if (st == KEEL_POLL_TAILCALL) continue;
             parent_hdr = f->async_hdr.parent;
             parent = frame_parent(f);
+            frame_size = f->async_hdr.frame_size;
             if (f->destroy_fn) {
                 int32_t dst = f->destroy_fn(f, ctx);
                 if (dst == KEEL_POLL_PENDING) return KEEL_POLL_PENDING;
@@ -169,6 +182,10 @@ int32_t keel_sl_trampoline_cancel(keel_task_ctx_t* ctx) {
             if (st == KEEL_POLL_PENDING) return KEEL_POLL_PENDING;
             if (st == KEEL_POLL_TAILCALL) continue;
         }
+        /* R2 P0 #2/#3: If destroy_fn did not call keel_task_frame_free (e.g.
+         * noop destructor), unwind any remaining cleanups owned by f before
+         * popping to parent so parent's task-local bindings are unobstructed. */
+        keel_task_ctx_unwind_frame_cleanups(ctx, f, frame_size, KEEL_CLEANUP_CANCEL, false);
         ctx->active_frame = parent;
         ctx->frame_head = parent_hdr;
     }

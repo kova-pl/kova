@@ -20,14 +20,16 @@ import stage1.direct_common.direct_obj.{
 }
 import stage1.direct_common.direct_types.{DirectError, DirectTarget, u32_to_i64}
 import stage1.opt.coff_x86_64_writer.{
-    CoffSymbolDef, CoffUnwindRecord, build_coff_x86_64_relocatable_ex,
+    CoffComdatSpec, CoffExtraSection, CoffSymbolDef, CoffUnwindRecord, CoffWeakExternal,
+    IMAGE_COMDAT_SELECT_ANY, IMAGE_COMDAT_SELECT_ASSOCIATIVE, IMAGE_COMDAT_SELECT_NODUPLICATES,
+    build_coff_x86_64_relocatable_ex, build_coff_x86_64_relocatable_full,
 }
 import stage1.opt.dwarf5_ehframe_writer.{
     DwarfError, DwarfFunction, DwarfLine, DwarfLocal, build_elf_dwarf5_multifile_sections,
     resolve_debug_tables,
 }
 import stage1.opt.elf64_direct_writer.{
-    ELF_ALLOC, ELF_BIND_GLOBAL, ELF_BIND_LOCAL, ELF_BIND_WEAK, ELF_FUNC, ELF_OBJECT, ELF_WRITE,
+    ELF_ALLOC, ELF_BIND_GLOBAL, ELF_BIND_LOCAL, ELF_BIND_WEAK, ELF_EXEC, ELF_FUNC, ELF_OBJECT, ELF_WRITE,
     ElfError, ElfExternalEx, ElfExtraSection, ElfMachine, ElfRelocation, ElfSymbolEx,
     R_X86_64_32, R_X86_64_64, R_X86_64_GOTPCREL, R_X86_64_GOTPCRELX,
     R_X86_64_PC32, R_X86_64_PLT32, R_X86_64_REX_GOTPCRELX,
@@ -225,11 +227,21 @@ pub fn translate_win64_ops_to_frame_events(info: ObjUnwindInfo, ops: DomainVec[O
     return Ok(void)
 }
 
+// Microsoft x64 SEH FrameRegister must be a nonvolatile GPR excluding RSP:
+// RBX(3), RBP(5), RSI(6), RDI(7), R12(12), R13(13), R14(14), R15(15).
+fn is_valid_win64_frame_reg(wreg: u8) -> bool {
+    return wreg == 3 || wreg == 5 || wreg == 6 || wreg == 7 ||
+        wreg == 12 || wreg == 13 || wreg == 14 || wreg == 15
+}
+
 // Translate ordered `ObjFrameEvent` Win64 SEH events into `ObjUnwindOp` entries.
 // DWARF-only events (`DefCfa*`, `SaveReg`, `RestoreReg`, `RememberState`, `RestoreState`)
 // are filtered BEFORE checking Win64's u8 prologue code_offset limit.
 pub fn translate_frame_events_to_win64_ops(events: DomainVec[ObjFrameEvent], start: i64, count: i64,
                                            out_ops: DomainVec[ObjUnwindOp]) -> Result[void, DirectError] {
+    if start < 0 || count < 0 || start > events.len() || count > events.len() - start {
+        return Err(DirectError.Encode("x64 frame_events slice out of bounds"))
+    }
     for i in 0..count {
         let ev = events.index_get(start + i)
         match ev.kind {
@@ -239,6 +251,9 @@ pub fn translate_frame_events_to_win64_ops(events: DomainVec[ObjFrameEvent], sta
                 }
                 let code_off = builtin.truncate[u8](builtin.bitcast[u64](builtin.to[i64](ev.code_off)))
                 let wreg = dwarf_x64_reg_to_win64(dreg)?
+                if wreg == 4 {
+                    return Err(DirectError.Encode("win64 PushNonVol cannot push RSP"))
+                }
                 out_ops.push(ObjUnwindOp { code_offset: code_off, op: UNWIND_OP_PUSH_NONVOL, reg_or_info: wreg, imm: 0 })
             },
             ObjFrameEventKind.AllocStack(bytes) => {
@@ -257,13 +272,20 @@ pub fn translate_frame_events_to_win64_ops(events: DomainVec[ObjFrameEvent], sta
                     out_ops.push(ObjUnwindOp { code_offset: code_off, op: UNWIND_OP_ALLOC_LARGE, reg_or_info: 0, imm: imm })
                 }
             },
-            ObjFrameEventKind.SetFpReg(dreg, _off) => {
+            ObjFrameEventKind.SetFpReg(dreg, off) => {
                 if ev.code_off < 0 || ev.code_off > 255 {
                     return Err(DirectError.Encode("win64 prologue code_off out of u8 range"))
                 }
+                if off < 0 || off > 240 || (off & 15) != 0 {
+                    return Err(DirectError.Encode("win64 SetFpReg offset must be 16-byte aligned in [0, 240]"))
+                }
                 let code_off = builtin.truncate[u8](builtin.bitcast[u64](builtin.to[i64](ev.code_off)))
                 let wreg = dwarf_x64_reg_to_win64(dreg)?
-                out_ops.push(ObjUnwindOp { code_offset: code_off, op: UNWIND_OP_SET_FPREG, reg_or_info: wreg, imm: 0 })
+                if !is_valid_win64_frame_reg(wreg) {
+                    return Err(DirectError.Encode("win64 SetFpReg register must be a nonvolatile GPR excluding RSP"))
+                }
+                let scaled = builtin.truncate[u32](builtin.bitcast[u64](builtin.to[i64](off / 16)))
+                out_ops.push(ObjUnwindOp { code_offset: code_off, op: UNWIND_OP_SET_FPREG, reg_or_info: wreg, imm: scaled })
             },
             ObjFrameEventKind.SaveNonVol(dreg, off) => {
                 if ev.code_off < 0 || ev.code_off > 255 {
@@ -295,6 +317,194 @@ pub fn translate_frame_events_to_win64_ops(events: DomainVec[ObjFrameEvent], sta
     return Ok(void)
 }
 
+fn sort_win64_ops_descending(src: DomainVec[ObjUnwindOp], start: i64, count: i64,
+                             out_sorted: DomainVec[ObjUnwindOp]) {
+    out_sorted.clear()
+    // Walk from last emitted op down to first so equal code_offsets keep reverse emission order.
+    let mut i = count - 1
+    while i >= 0 {
+        let op = src.index_get(start + i)
+        out_sorted.push(op)
+        let mut j = out_sorted.len() - 1
+        while j > 0 {
+            let prev = out_sorted.index_get(j - 1)
+            let curr = out_sorted.index_get(j)
+            if curr.code_offset <= prev.code_offset { break }
+            let mut m_out = out_sorted
+            m_out.index_set(j - 1, curr)
+            m_out.index_set(j, prev)
+            j -= 1
+        }
+        i -= 1
+    }
+}
+
+fn encode_win64_single_unwind_info(
+    unit: ObjUnit,
+    info: ObjUnwindInfo,
+    codes: DomainBytes,
+    derived_ops: DomainVec[ObjUnwindOp],
+    sorted_ops: DomainVec[ObjUnwindOp],
+    out_xdata: DomainBytes,
+) -> Result[void, DirectError] {
+    codes.clear()
+    derived_ops.clear()
+    sorted_ops.clear()
+
+    let use_derived = info.ops_len == 0 && info.frame_events_len > 0
+    if use_derived {
+        translate_frame_events_to_win64_ops(
+            unit.frame_events, u32_to_i64(info.frame_events_start),
+            u32_to_i64(info.frame_events_len), derived_ops,
+        )?
+        sort_win64_ops_descending(derived_ops, 0, derived_ops.len(), sorted_ops)
+    } else {
+        let op_start = u32_to_i64(info.ops_start)
+        let op_len = u32_to_i64(info.ops_len)
+        if op_start < 0 || op_len < 0 || op_start > unit.unwind_ops.len() || op_len > unit.unwind_ops.len() - op_start {
+            return Err(DirectError.Encode("x64 unwind_ops slice out of bounds"))
+        }
+        sort_win64_ops_descending(unit.unwind_ops, op_start, op_len, sorted_ops)
+    }
+
+    let mut derived_fp_reg: u8 = 0
+    let mut derived_fp_off: u8 = 0
+    let mut saw_set_fpreg = false
+
+    for oi in 0..sorted_ops.len() {
+        let uop = sorted_ops.index_get(oi)
+        if uop.code_offset > info.prolog_size {
+            return Err(DirectError.Encode("win64 unwind code_offset exceeds prolog_size"))
+        }
+        if uop.op == UNWIND_OP_PUSH_NONVOL {
+            if uop.reg_or_info > 15 {
+                return Err(DirectError.Encode("win64 PushNonVol register out of range"))
+            }
+            push_u8(codes, uop.code_offset)?
+            push_u8(codes, (uop.reg_or_info << 4) | UNWIND_OP_PUSH_NONVOL)?
+        } else if uop.op == UNWIND_OP_ALLOC_SMALL {
+            if uop.reg_or_info > 15 {
+                return Err(DirectError.Encode("win64 AllocSmall info out of range"))
+            }
+            push_u8(codes, uop.code_offset)?
+            push_u8(codes, (uop.reg_or_info << 4) | UNWIND_OP_ALLOC_SMALL)?
+        } else if uop.op == UNWIND_OP_ALLOC_LARGE {
+            let sz = u32_to_i64(uop.imm)
+            if sz <= 0 || (sz & 7) != 0 {
+                return Err(DirectError.Encode("win64 AllocLarge must be positive 8-byte aligned"))
+            }
+            if sz <= 524280 {
+                push_u8(codes, uop.code_offset)?
+                push_u8(codes, UNWIND_OP_ALLOC_LARGE)? // OpInfo = 0 (u16 scaled by 8)
+                push_u16_le(codes, builtin.truncate[u16](builtin.bitcast[u64](sz / 8)))?
+            } else {
+                push_u8(codes, uop.code_offset)?
+                push_u8(codes, 0x10 | UNWIND_OP_ALLOC_LARGE)? // OpInfo = 1 (unscaled u32)
+                push_u32_le(codes, uop.imm)?
+            }
+        } else if uop.op == UNWIND_OP_SET_FPREG {
+            if saw_set_fpreg {
+                return Err(DirectError.Encode("win64 duplicate SET_FPREG unwind op"))
+            }
+            saw_set_fpreg = true
+            if use_derived {
+                if !is_valid_win64_frame_reg(uop.reg_or_info) || uop.imm > 15 {
+                    return Err(DirectError.Encode("win64 SetFpReg register or scaled offset out of range"))
+                }
+                derived_fp_reg = uop.reg_or_info
+                derived_fp_off = builtin.truncate[u8](u32_to_i64(uop.imm))
+            }
+            push_u8(codes, uop.code_offset)?
+            push_u8(codes, UNWIND_OP_SET_FPREG)?
+        } else if uop.op == UNWIND_OP_SAVE_NONVOL {
+            if uop.reg_or_info > 15 {
+                return Err(DirectError.Encode("win64 SaveNonVol register out of range"))
+            }
+            let off = u32_to_i64(uop.imm)
+            if (off & 7) != 0 {
+                return Err(DirectError.Encode("win64 SaveNonVol offset must be 8-byte aligned"))
+            }
+            let scaled = off / 8
+            if scaled <= 65535 {
+                push_u8(codes, uop.code_offset)?
+                push_u8(codes, (uop.reg_or_info << 4) | UNWIND_OP_SAVE_NONVOL)?
+                push_u16_le(codes, builtin.truncate[u16](builtin.bitcast[u64](scaled)))?
+            } else {
+                push_u8(codes, uop.code_offset)?
+                push_u8(codes, (uop.reg_or_info << 4) | UWOP_SAVE_NONVOL_FAR)?
+                push_u32_le(codes, uop.imm)?
+            }
+        } else if uop.op == UNWIND_OP_SAVE_XMM128 {
+            if uop.reg_or_info > 15 {
+                return Err(DirectError.Encode("win64 SaveXmm128 register out of range"))
+            }
+            let off = u32_to_i64(uop.imm)
+            if (off & 15) != 0 {
+                return Err(DirectError.Encode("win64 SaveXmm128 offset must be 16-byte aligned"))
+            }
+            let scaled = off / 16
+            if scaled <= 65535 {
+                push_u8(codes, uop.code_offset)?
+                push_u8(codes, (uop.reg_or_info << 4) | UNWIND_OP_SAVE_XMM128)?
+                push_u16_le(codes, builtin.truncate[u16](builtin.bitcast[u64](scaled)))?
+            } else {
+                push_u8(codes, uop.code_offset)?
+                push_u8(codes, (uop.reg_or_info << 4) | UWOP_SAVE_XMM128_FAR)?
+                push_u32_le(codes, uop.imm)?
+            }
+        } else {
+            return Err(DirectError.Encode("unknown win64 unwind op"))
+        }
+    }
+
+    let code_slots = codes.len() / 2
+    if code_slots > 255 {
+        return Err(DirectError.Encode("win64 UNWIND_INFO exceeds 255 code slots"))
+    }
+    let mut hdr_fp_reg: u8 = 0
+    let mut hdr_fp_off: u8 = 0
+    if info.uses_frame_ptr {
+        if !is_valid_win64_frame_reg(info.frame_reg) {
+            return Err(DirectError.Encode("win64 UNWIND_INFO FrameRegister must be a nonvolatile GPR excluding RSP"))
+        }
+        if info.frame_offset > 15 {
+            return Err(DirectError.Encode("win64 UNWIND_INFO FrameOffset out of range [0, 15]"))
+        }
+        if !saw_set_fpreg {
+            return Err(DirectError.Encode("win64 UNWIND_INFO uses_frame_ptr requires a SET_FPREG unwind op"))
+        }
+        if use_derived && (derived_fp_reg != info.frame_reg || derived_fp_off != info.frame_offset) {
+            return Err(DirectError.Encode("win64 SetFpReg event disagrees with ObjUnwindInfo frame header"))
+        }
+        hdr_fp_reg = info.frame_reg
+        hdr_fp_off = info.frame_offset
+    } else if saw_set_fpreg {
+        if !use_derived {
+            return Err(DirectError.Encode("win64 legacy SET_FPREG unwind op requires uses_frame_ptr header"))
+        }
+        hdr_fp_reg = derived_fp_reg
+        hdr_fp_off = derived_fp_off
+    }
+    let frame_byte: u8 = if hdr_fp_reg != 0 {
+        (hdr_fp_off << 4) | hdr_fp_reg
+    } else { 0 }
+
+    // UNWIND_INFO header (4 bytes): Version=1/Flags=0, SizeOfProlog, CountOfCodes, FrameReg/Off
+    push_u8(out_xdata, 0x01)?
+    push_u8(out_xdata, info.prolog_size)?
+    push_u8(out_xdata, builtin.truncate[u8](builtin.bitcast[u64](code_slots)))?
+    push_u8(out_xdata, frame_byte)?
+    out_xdata.append_bytes(codes) catch {
+        return Err(DirectError.Encode("oom copying win64 unwind codes"))
+    }
+    // Pad odd slot count with 2 zero bytes so UNWIND_INFO ends on a 4-byte boundary.
+    if (code_slots & 1) != 0 {
+        push_u8(out_xdata, 0)?
+        push_u8(out_xdata, 0)?
+    }
+    return Ok(void)
+}
+
 pub fn encode_win64_xdata(unit: ObjUnit, out_xdata: DomainBytes,
                           out_records: DomainVec[CoffUnwindRecord]) -> Result[void, DirectError] {
     let codes = DomainBytes.try_with_capacity(64) catch {
@@ -303,6 +513,8 @@ pub fn encode_win64_xdata(unit: ObjUnit, out_xdata: DomainBytes,
     defer codes.drop()
     let derived_ops = DomainVec[ObjUnwindOp].new()
     defer derived_ops.drop()
+    let sorted_ops = DomainVec[ObjUnwindOp].new()
+    defer sorted_ops.drop()
 
     for ui in 0..unit.unwind_infos.len() {
         let info = unit.unwind_infos.index_get(ui)
@@ -311,98 +523,7 @@ pub fn encode_win64_xdata(unit: ObjUnit, out_xdata: DomainBytes,
             push_u8(out_xdata, 0)?
         }
         let xdata_off = out_xdata.len()
-        codes.clear()
-        derived_ops.clear()
-
-        let use_derived = info.ops_len == 0 && info.frame_events_len > 0
-        if use_derived {
-            translate_frame_events_to_win64_ops(
-                unit.frame_events, u32_to_i64(info.frame_events_start),
-                u32_to_i64(info.frame_events_len), derived_ops,
-            )?
-        }
-
-        // Emit UNWIND_CODE array in strictly descending CodeOffset order.
-        let op_start: i64 = if use_derived { 0 } else { u32_to_i64(info.ops_start) }
-        let op_len: i64 = if use_derived { derived_ops.len() } else { u32_to_i64(info.ops_len) }
-        let mut oi = op_len - 1
-        while oi >= 0 {
-            let uop = if use_derived { derived_ops.index_get(oi) } else { unit.unwind_ops.index_get(op_start + oi) }
-            if uop.op == UNWIND_OP_PUSH_NONVOL {
-                push_u8(codes, uop.code_offset)?
-                push_u8(codes, ((uop.reg_or_info & 15) << 4) | UNWIND_OP_PUSH_NONVOL)?
-            } else if uop.op == UNWIND_OP_ALLOC_SMALL {
-                push_u8(codes, uop.code_offset)?
-                push_u8(codes, ((uop.reg_or_info & 15) << 4) | UNWIND_OP_ALLOC_SMALL)?
-            } else if uop.op == UNWIND_OP_ALLOC_LARGE {
-                let sz = u32_to_i64(uop.imm)
-                if sz <= 524280 && (sz & 7) == 0 {
-                    push_u8(codes, uop.code_offset)?
-                    push_u8(codes, UNWIND_OP_ALLOC_LARGE)? // OpInfo = 0 (u16 scaled by 8)
-                    push_u16_le(codes, builtin.truncate[u16](builtin.bitcast[u64](sz / 8)))?
-                } else {
-                    push_u8(codes, uop.code_offset)?
-                    push_u8(codes, 0x10 | UNWIND_OP_ALLOC_LARGE)? // OpInfo = 1 (unscaled u32)
-                    push_u32_le(codes, uop.imm)?
-                }
-            } else if uop.op == UNWIND_OP_SET_FPREG {
-                push_u8(codes, uop.code_offset)?
-                push_u8(codes, UNWIND_OP_SET_FPREG)?
-            } else if uop.op == UNWIND_OP_SAVE_NONVOL {
-                let off = u32_to_i64(uop.imm)
-                if (off & 7) != 0 {
-                    return Err(DirectError.Encode("win64 SaveNonVol offset must be 8-byte aligned"))
-                }
-                let scaled = off / 8
-                if scaled <= 65535 {
-                    push_u8(codes, uop.code_offset)?
-                    push_u8(codes, ((uop.reg_or_info & 15) << 4) | UNWIND_OP_SAVE_NONVOL)?
-                    push_u16_le(codes, builtin.truncate[u16](builtin.bitcast[u64](scaled)))?
-                } else {
-                    push_u8(codes, uop.code_offset)?
-                    push_u8(codes, ((uop.reg_or_info & 15) << 4) | UWOP_SAVE_NONVOL_FAR)?
-                    push_u32_le(codes, uop.imm)?
-                }
-            } else if uop.op == UNWIND_OP_SAVE_XMM128 {
-                let off = u32_to_i64(uop.imm)
-                if (off & 15) != 0 {
-                    return Err(DirectError.Encode("win64 SaveXmm128 offset must be 16-byte aligned"))
-                }
-                let scaled = off / 16
-                if scaled <= 65535 {
-                    push_u8(codes, uop.code_offset)?
-                    push_u8(codes, ((uop.reg_or_info & 15) << 4) | UNWIND_OP_SAVE_XMM128)?
-                    push_u16_le(codes, builtin.truncate[u16](builtin.bitcast[u64](scaled)))?
-                } else {
-                    push_u8(codes, uop.code_offset)?
-                    push_u8(codes, ((uop.reg_or_info & 15) << 4) | UWOP_SAVE_XMM128_FAR)?
-                    push_u32_le(codes, uop.imm)?
-                }
-            }
-            oi -= 1
-        }
-
-        let code_slots = codes.len() / 2
-        if code_slots > 255 {
-            return Err(DirectError.Encode("win64 UNWIND_INFO exceeds 255 code slots"))
-        }
-        let frame_byte: u8 = if info.uses_frame_ptr {
-            ((info.frame_offset & 15) << 4) | (info.frame_reg & 15)
-        } else { 0 }
-
-        // UNWIND_INFO header (4 bytes): Version=1/Flags=0, SizeOfProlog, CountOfCodes, FrameReg/Off
-        push_u8(out_xdata, 0x01)?
-        push_u8(out_xdata, info.prolog_size)?
-        push_u8(out_xdata, builtin.truncate[u8](builtin.bitcast[u64](code_slots)))?
-        push_u8(out_xdata, frame_byte)?
-        out_xdata.append_bytes(codes) catch {
-            return Err(DirectError.Encode("oom copying win64 unwind codes"))
-        }
-        // Pad odd slot count with 2 zero bytes so UNWIND_INFO ends on a 4-byte boundary.
-        if (code_slots & 1) != 0 {
-            push_u8(out_xdata, 0)?
-            push_u8(out_xdata, 0)?
-        }
+        encode_win64_single_unwind_info(unit, info, codes, derived_ops, sorted_ops, out_xdata)?
         out_records.push(CoffUnwindRecord {
             begin_offset: info.begin_offset,
             end_offset: info.end_offset,
@@ -726,4 +847,405 @@ impl X64ObjEmitter for CoffX64Emitter {
         }
         return Ok(out)
     }
+}
+
+// ---------------------------------------------------------------------------
+// Windows x86_64 PE/COFF COMDAT Emitter (per-function `.text$<fn>`, associative
+// `.xdata$<fn>` / `.pdata$<fn>`, WeakFunc -> `SELECT_ANY`, Weak Externals)
+// ---------------------------------------------------------------------------
+struct ComdatOwnedBuf {
+    buf: DomainBytes,
+    relocs: DomainVec[ElfRelocation],
+}
+
+fn slice_bytes(src: DomainBytes, begin: i64, end: i64) -> Result[DomainBytes, DirectError] {
+    if begin < 0 || end < begin || end > src.len() {
+        return Err(DirectError.Encode("win64 COMDAT text slice out of bounds"))
+    }
+    let out = DomainBytes.try_with_capacity(end - begin) catch {
+        return Err(DirectError.Encode("oom win64 COMDAT slice"))
+    }
+    let mut i = begin
+    while i < end {
+        let b = src.at(i) ?? 0
+        out.push_byte(b) catch {
+            out.drop()
+            return Err(DirectError.Encode("oom win64 COMDAT slice append"))
+        }
+        i += 1
+    }
+    return Ok(out)
+}
+
+struct ComdatFuncRange {
+    begin_offset: i64,
+    end_offset: i64,
+    primary_sym_idx: i64,
+    unwind_idx: i64,
+}
+
+fn is_text_func_sym(sym: stage1.direct_common.direct_obj.ObjSymDef) -> bool {
+    return match sym.section {
+        ObjSection.Text => match sym.kind {
+            ObjSymKind.LocalFunc => true,
+            ObjSymKind.GlobalFunc => true,
+            ObjSymKind.WeakFunc => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn sort_comdat_ranges(ranges: DomainVec[ComdatFuncRange]) {
+    let mut i = 1
+    while i < ranges.len() {
+        let mut j = i
+        while j > 0 {
+            let prev = ranges.index_get(j - 1)
+            let curr = ranges.index_get(j)
+            if curr.begin_offset >= prev.begin_offset { break }
+            let mut m_r = ranges
+            m_r.index_set(j - 1, curr)
+            m_r.index_set(j, prev)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+// Emit a Windows x86_64 PE/COFF object with per-function COMDAT `.text$<fn>`,
+// associative `.xdata$<fn>` and `.pdata$<fn>` sections (safe under MSVC `/OPT:REF`
+// and `/OPT:ICF`), leaf functions without SEH metadata, export aliases at the
+// same range (primary leader emitted first), plus optional COFF Weak Externals.
+pub fn emit_win64_coff_comdat_object(
+    unit: ObjUnit,
+    weak_externals: DomainVec[CoffWeakExternal],
+) -> Result[DomainBytes, DirectError] {
+    let ranges = DomainVec[ComdatFuncRange].new()
+    defer ranges.drop()
+
+    // 1. Seed ranges from all unwind_infos.
+    for ui in 0..unit.unwind_infos.len() {
+        let info = unit.unwind_infos.index_get(ui)
+        let sidx = u32_to_i64(info.func_sym_id)
+        if sidx < 0 || sidx >= unit.syms.len() {
+            return Err(DirectError.Encode("win64 COMDAT func_sym_id out of range"))
+        }
+        let sym = unit.syms.index_get(sidx)
+        if !is_text_func_sym(sym) {
+            return Err(DirectError.Encode("win64 COMDAT unwind func_sym_id must refer to a .text function"))
+        }
+        if info.begin_offset < 0 || info.end_offset <= info.begin_offset || info.end_offset > unit.text.len() {
+            return Err(DirectError.Encode("win64 COMDAT function range out of bounds"))
+        }
+        if sym.offset != info.begin_offset {
+            return Err(DirectError.Encode("win64 COMDAT unwind primary symbol offset disagrees with begin_offset"))
+        }
+        ranges.push(ComdatFuncRange {
+            begin_offset: info.begin_offset,
+            end_offset: info.end_offset,
+            primary_sym_idx: sidx,
+            unwind_idx: ui,
+        })
+    }
+
+    // 2. Include leaf functions (defined .text function symbols without unwind records).
+    //    Sort candidate function symbols by (offset ASC, size DESC, sym_idx ASC) so
+    //    zero-size or smaller aliases preceding the primary sized leaf function do not
+    //    preempt its enclosing COMDAT range.
+    let func_sym_indices = DomainVec[i64].new()
+    defer func_sym_indices.drop()
+    for si in 0..unit.syms.len() {
+        let sym = unit.syms.index_get(si)
+        if !is_text_func_sym(sym) { continue }
+        if sym.offset < 0 || sym.size < 0 || sym.offset > unit.text.len() || sym.size > unit.text.len() - sym.offset {
+            return Err(DirectError.Encode("win64 COMDAT function symbol range out of bounds"))
+        }
+        func_sym_indices.push(si)
+    }
+    let mut fi = 1
+    while fi < func_sym_indices.len() {
+        let mut fj = fi
+        while fj > 0 {
+            let prev_idx = func_sym_indices.index_get(fj - 1)
+            let curr_idx = func_sym_indices.index_get(fj)
+            let prev_s = unit.syms.index_get(prev_idx)
+            let curr_s = unit.syms.index_get(curr_idx)
+            let before = curr_s.offset < prev_s.offset ||
+                (curr_s.offset == prev_s.offset && curr_s.size > prev_s.size) ||
+                (curr_s.offset == prev_s.offset && curr_s.size == prev_s.size && curr_idx < prev_idx)
+            if !before { break }
+            let mut m_fi = func_sym_indices
+            m_fi.index_set(fj - 1, curr_idx)
+            m_fi.index_set(fj, prev_idx)
+            fj -= 1
+        }
+        fi += 1
+    }
+    for fsi in 0..func_sym_indices.len() {
+        let si = func_sym_indices.index_get(fsi)
+        let sym = unit.syms.index_get(si)
+        let mut covered = false
+        for ri in 0..ranges.len() {
+            let r = ranges.index_get(ri)
+            if sym.offset >= r.begin_offset && sym.offset < r.end_offset {
+                if sym.size > 0 && sym.offset + sym.size > r.end_offset {
+                    return Err(DirectError.Encode("win64 COMDAT function ranges overlap"))
+                }
+                covered = true
+                break
+            }
+        }
+        if !covered {
+            if sym.size <= 0 {
+                return Err(DirectError.Encode("win64 COMDAT leaf function requires positive size"))
+            }
+            ranges.push(ComdatFuncRange {
+                begin_offset: sym.offset,
+                end_offset: sym.offset + sym.size,
+                primary_sym_idx: si,
+                unwind_idx: -1,
+            })
+        }
+    }
+
+    if ranges.len() == 0 {
+        return Err(DirectError.Encode("win64 COMDAT emitter requires at least one function"))
+    }
+    sort_comdat_ranges(ranges)
+    let mut prev_end: i64 = -1
+    for ri in 0..ranges.len() {
+        let r = ranges.index_get(ri)
+        if prev_end >= 0 && r.begin_offset < prev_end {
+            return Err(DirectError.Encode("win64 COMDAT function ranges overlap"))
+        }
+        prev_end = r.end_offset
+    }
+
+    let empty_text = DomainBytes.try_with_capacity(0) catch {
+        return Err(DirectError.Encode("oom coff empty text"))
+    }
+    defer empty_text.drop()
+    let empty_relocs = DomainVec[ElfRelocation].new()
+    defer empty_relocs.drop()
+    let empty_xdata = DomainBytes.try_with_capacity(0) catch {
+        return Err(DirectError.Encode("oom coff empty xdata"))
+    }
+    defer empty_xdata.drop()
+    let empty_unwinds = DomainVec[CoffUnwindRecord].new()
+    defer empty_unwinds.drop()
+
+    let defs = DomainVec[CoffSymbolDef].new()
+    defer defs.drop()
+    let externs = DomainVec[String].new()
+    defer externs.drop()
+    let extras = DomainVec[CoffExtraSection].new()
+    defer extras.drop()
+    let owned = DomainVec[ComdatOwnedBuf].new()
+    defer {
+        for i in 0..owned.len() {
+            let item = owned.index_get(i)
+            item.buf.drop()
+            item.relocs.drop()
+        }
+        owned.drop()
+    }
+    let codes = DomainBytes.try_with_capacity(64) catch {
+        return Err(DirectError.Encode("oom xdata codes"))
+    }
+    defer codes.drop()
+    let derived_ops = DomainVec[ObjUnwindOp].new()
+    defer derived_ops.drop()
+    let sorted_ops = DomainVec[ObjUnwindOp].new()
+    defer sorted_ops.drop()
+
+    let text_relocs = DomainVec[ElfRelocation].new()
+    defer text_relocs.drop()
+    convert_relocs(unit, unit.text_relocs, text_relocs)?
+    let reloc_claimed = DomainVec[bool].new()
+    defer reloc_claimed.drop()
+    for _ in 0..text_relocs.len() {
+        reloc_claimed.push(false)
+    }
+
+    for i in 0..ranges.len() {
+        let r = ranges.index_get(i)
+        let primary_sym = unit.syms.index_get(r.primary_sym_idx)
+        let fn_name = primary_sym.name
+        let fn_size = r.end_offset - r.begin_offset
+        let text_sec_name = ".text$" + fn_name
+        let text_sel: u8 = if obj_sym_is_weak(primary_sym.kind) {
+            IMAGE_COMDAT_SELECT_ANY
+        } else {
+            IMAGE_COMDAT_SELECT_NODUPLICATES
+        }
+
+        // 1. `.text$<fn>` COMDAT section
+        let fn_bytes = slice_bytes(unit.text, r.begin_offset, r.end_offset)?
+        let fn_relocs = DomainVec[ElfRelocation].new()
+        for ri in 0..text_relocs.len() {
+            let rel = text_relocs.index_get(ri)
+            if rel.offset >= r.begin_offset && rel.offset < r.end_offset {
+                if rel.target == ".text" {
+                    fn_bytes.drop()
+                    fn_relocs.drop()
+                    return Err(DirectError.Encode("win64 COMDAT cannot rebase section-relative .text relocation"))
+                }
+                fn_relocs.push(ElfRelocation {
+                    offset: rel.offset - r.begin_offset,
+                    target: rel.target,
+                    kind: rel.kind,
+                    addend: rel.addend,
+                })
+                let mut m_rc = reloc_claimed
+                m_rc.index_set(ri, true)
+            }
+        }
+        owned.push(ComdatOwnedBuf { buf: fn_bytes, relocs: fn_relocs })
+        extras.push(CoffExtraSection {
+            name: text_sec_name,
+            flags: ELF_ALLOC | ELF_EXEC,
+            alignment: 16,
+            data: fn_bytes,
+            relocations: fn_relocs,
+            comdat: Some(CoffComdatSpec { selection: text_sel, assoc_section: "", checksum: 0 }),
+        })
+        // Primary COMDAT leader symbol FIRST (offset 0 in `.text$<fn>`).
+        defs.push(CoffSymbolDef {
+            name: fn_name,
+            section: text_sec_name,
+            offset: 0,
+            size: fn_size,
+            kind: ELF_FUNC,
+            is_local: obj_sym_is_local(primary_sym.kind),
+        })
+        // Emit all alias / secondary function symbols falling in this range with rebased offsets.
+        for si in 0..unit.syms.len() {
+            if si == r.primary_sym_idx { continue }
+            let asym = unit.syms.index_get(si)
+            if !is_text_func_sym(asym) { continue }
+            if asym.offset >= r.begin_offset && asym.offset < r.end_offset {
+                let rebased = asym.offset - r.begin_offset
+                let asize = if asym.size == 0 && asym.offset == r.begin_offset { fn_size } else { asym.size }
+                defs.push(CoffSymbolDef {
+                    name: asym.name,
+                    section: text_sec_name,
+                    offset: rebased,
+                    size: asize,
+                    kind: ELF_FUNC,
+                    is_local: obj_sym_is_local(asym.kind),
+                })
+            }
+        }
+
+        // 2 & 3. Associative `.xdata$<fn>` and `.pdata$<fn>` when SEH metadata exists.
+        if r.unwind_idx >= 0 {
+            let info = unit.unwind_infos.index_get(r.unwind_idx)
+            let xdata_sec_name = ".xdata$" + fn_name
+            let pdata_sec_name = ".pdata$" + fn_name
+
+            let fn_xdata = DomainBytes.try_with_capacity(32) catch {
+                return Err(DirectError.Encode("oom win64 COMDAT xdata"))
+            }
+            let xdata_relocs = DomainVec[ElfRelocation].new()
+            owned.push(ComdatOwnedBuf { buf: fn_xdata, relocs: xdata_relocs })
+            encode_win64_single_unwind_info(unit, info, codes, derived_ops, sorted_ops, fn_xdata)?
+            extras.push(CoffExtraSection {
+                name: xdata_sec_name,
+                flags: ELF_ALLOC,
+                alignment: 4,
+                data: fn_xdata,
+                relocations: xdata_relocs,
+                comdat: Some(CoffComdatSpec {
+                    selection: IMAGE_COMDAT_SELECT_ASSOCIATIVE,
+                    assoc_section: text_sec_name,
+                    checksum: 0,
+                }),
+            })
+
+            let fn_pdata = DomainBytes.try_with_capacity(12) catch {
+                return Err(DirectError.Encode("oom win64 COMDAT pdata"))
+            }
+            for _ in 0..12 {
+                fn_pdata.push_byte(0) catch {
+                    fn_pdata.drop()
+                    return Err(DirectError.Encode("oom win64 COMDAT pdata zero"))
+                }
+            }
+            let pdata_relocs = DomainVec[ElfRelocation].new()
+            pdata_relocs.push(ElfRelocation { offset: 0, target: text_sec_name, kind: R_X86_64_32, addend: 0 })
+            pdata_relocs.push(ElfRelocation { offset: 4, target: text_sec_name, kind: R_X86_64_32, addend: fn_size })
+            pdata_relocs.push(ElfRelocation { offset: 8, target: xdata_sec_name, kind: R_X86_64_32, addend: 0 })
+            owned.push(ComdatOwnedBuf { buf: fn_pdata, relocs: pdata_relocs })
+            extras.push(CoffExtraSection {
+                name: pdata_sec_name,
+                flags: ELF_ALLOC,
+                alignment: 4,
+                data: fn_pdata,
+                relocations: pdata_relocs,
+                comdat: Some(CoffComdatSpec {
+                    selection: IMAGE_COMDAT_SELECT_ASSOCIATIVE,
+                    assoc_section: text_sec_name,
+                    checksum: 0,
+                }),
+            })
+        }
+    }
+
+    // Fail closed if any .text relocation was orphaned outside all emitted function ranges.
+    for ri in 0..reloc_claimed.len() {
+        if !reloc_claimed.index_get(ri) {
+            return Err(DirectError.Encode("win64 COMDAT orphaned .text relocation outside function ranges"))
+        }
+    }
+
+    // Collect non-function symbols (externs, rodata/data definitions).
+    for i in 0..unit.syms.len() {
+        let sym = unit.syms.index_get(i)
+        match sym.kind {
+            ObjSymKind.ExternUndef => { externs.push(sym.name) },
+            ObjSymKind.LocalData => {
+                defs.push(CoffSymbolDef {
+                    name: sym.name, section: section_name(sym.section),
+                    offset: sym.offset, size: sym.size, kind: ELF_OBJECT, is_local: true,
+                })
+            },
+            ObjSymKind.GlobalData => {
+                defs.push(CoffSymbolDef {
+                    name: sym.name, section: section_name(sym.section),
+                    offset: sym.offset, size: sym.size, kind: ELF_OBJECT, is_local: false,
+                })
+            },
+            ObjSymKind.WeakData => {
+                return Err(DirectError.Fallback("Win64 COFF WeakData COMDAT unsupported"))
+            },
+            _ => {},
+        }
+    }
+
+    let rodata_relocs = DomainVec[ElfRelocation].new()
+    defer rodata_relocs.drop()
+    if unit.rodata.len() > 0 {
+        convert_relocs(unit, unit.rodata_relocs, rodata_relocs)?
+        extras.push(CoffExtraSection {
+            name: ".rodata", flags: ELF_ALLOC, alignment: 8,
+            data: unit.rodata, relocations: rodata_relocs, comdat: None,
+        })
+    }
+    let data_relocs = DomainVec[ElfRelocation].new()
+    defer data_relocs.drop()
+    if unit.data.len() > 0 {
+        convert_relocs(unit, unit.data_relocs, data_relocs)?
+        extras.push(CoffExtraSection {
+            name: ".data", flags: ELF_ALLOC | ELF_WRITE, alignment: 8,
+            data: unit.data, relocations: data_relocs, comdat: None,
+        })
+    }
+
+    let out = build_coff_x86_64_relocatable_full(
+        empty_text, defs, externs, weak_externals, empty_relocs, extras, empty_xdata, empty_unwinds,
+    ) catch err {
+        return Err(elf_error_to_direct(err, "x64 coff comdat writer"))
+    }
+    return Ok(out)
 }
