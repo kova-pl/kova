@@ -12,6 +12,41 @@ import stage1.direct_aarch64.arm64_isa.{
 }
 import stage1.storage.vec.{DomainVec}
 
+// Physical home of a local binding or parameter (stack slot vs callee-saved GPR/FPR).
+// W1-C keeps scalar promotion disabled (all locals stay `Stack(off)`); W2-B/W2-C consume
+// these accessors without duplicating physical storage logic.
+pub enum LocalStorage {
+    Stack(i32),
+    Gpr(Reg),
+    Fpr(FReg),
+}
+
+impl LocalStorage {
+    pub fn is_stack(self) -> bool {
+        return match self { LocalStorage.Stack(_) => true, _ => false }
+    }
+
+    pub fn is_reg(self) -> bool {
+        return !self.is_stack()
+    }
+
+    pub fn stack_offset(self) -> Option[i32] {
+        return match self { LocalStorage.Stack(off) => Some(off), _ => None }
+    }
+
+    pub fn gpr(self) -> Option[Reg] {
+        return match self { LocalStorage.Gpr(r) => Some(r), _ => None }
+    }
+
+    pub fn fpr(self) -> Option[FReg] {
+        return match self { LocalStorage.Fpr(fr) => Some(fr), _ => None }
+    }
+}
+
+pub fn local_slot_storage(slot_off: i32) -> LocalStorage {
+    return LocalStorage.Stack(slot_off)
+}
+
 // Strongly-typed value location during single-pass lowering.
 pub enum Operand {
     Void,
@@ -184,6 +219,40 @@ impl RegAlloc {
         self.set_gp_used(0)
         self.set_fp_used(0)
         self.invalidate_cache()
+    }
+
+    pub fn load_local(self, loc: LocalStorage, width: u32, is_signed: bool, is_float: bool) -> Operand {
+        return match loc {
+            LocalStorage.Stack(off) => Operand.Slot(off, width, is_signed, is_float),
+            LocalStorage.Gpr(r) => Operand.Reg(r, width, is_signed),
+            LocalStorage.Fpr(fr) => Operand.FReg(fr, width >= 8),
+        }
+    }
+
+    pub fn store_local(mut self, code: CodeBuf, op: Operand, loc: LocalStorage, size: i64, is_float: bool) {
+        match loc {
+            LocalStorage.Stack(off) => self.store_op_to_slot(code, op, off, size, is_float),
+            LocalStorage.Gpr(r) => self.load_into_gp(code, op, r),
+            LocalStorage.Fpr(fr) => self.load_into_fp(code, op, fr, size >= 8),
+        }
+    }
+
+    pub fn local_addr_operand(self, loc: LocalStorage) -> Option[Operand] {
+        return match loc {
+            LocalStorage.Stack(off) => Some(Operand.StackAddr(off)),
+            _ => None,
+        }
+    }
+
+    pub fn local_to_gp(self, code: CodeBuf, loc: LocalStorage, scratch: Reg, width: u32, is_signed: bool) -> Reg {
+        let op = self.load_local(loc, width, is_signed, false)
+        return self.materialize_gp(code, op, scratch)
+    }
+
+    pub fn local_to_fp(mut self, code: CodeBuf, loc: LocalStorage, scratch: FReg, is64: bool) -> FReg {
+        let w: u32 = if is64 { 8 } else { 4 }
+        let op = self.load_local(loc, w, true, true)
+        return self.materialize_fp(code, op, scratch, is64)
     }
 
     // Materialize a scalar integer/pointer operand into a GP register.
