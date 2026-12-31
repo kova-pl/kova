@@ -5,6 +5,8 @@ import stage1.kova_hir_model
 import stage1.kova_hir_pool.{HIR_NONE, hir_i64, HIR_TY_PTR, HIR_TY_PTR_MUT, HIR_TY_REF, HIR_TID_CHAR}
 import stage1.verify.hir_to_smt.{FnVerifyBundle}
 import std.text.{ends_with}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainSet}
 import stage1.verify.proof_encap.{VerificationBounds}
 import stage1.verify.manager_tcb.{PremiseReceipt, reviewed}
 
@@ -69,7 +71,31 @@ fn address(hir: TypedHir, ty: u32) -> bool {
     return k == HIR_TY_PTR || k == HIR_TY_PTR_MUT || k == HIR_TY_REF
 }
 
-pub fn inspect_refinement(mut r: Refinement, hir: TypedHir, f: HirFunc) {
+// Follow executable calls, not semantic edges to declaration templates,
+// contracts or type definitions. S1 rejects bodyless executable calls.
+pub fn inspect_refinement(hir: TypedHir, root: HirFunc) -> Refinement {
+    let mut r = Refinement {}
+    let work = DomainVec[u32].new()
+    let seen = DomainSet[i64].create()
+    work.push(root.def_id)
+    while !work.is_empty() {
+        let id = work.pop() ?? { break }
+        if !seen.insert(hir_i64(id)) { continue }
+        let f = hir.funcs.index_get(hir_i64(id))
+        // Scalar comparisons can leave a bodyless trait declaration (eq,
+        // partial_cmp) beside the intrinsic. S1 handles those intrinsically
+        // and refuses any actual inline call without a body.
+        if id != root.def_id && f.body_id == HIR_NONE { continue }
+        inspect_body(mut r, hir, f, work)
+        if r.gap != "" {
+            r.gap = r.gap + " in " + hir.pool.sym_text(f.name_sym)
+            break
+        }
+    }
+    return r
+}
+
+fn inspect_body(mut r: Refinement, hir: TypedHir, f: HirFunc, work: DomainVec[u32]) {
     if hir_i64(f.body_id) >= hir.bodies.len() {
         r.gap = "missing refinement body"
         return
@@ -91,9 +117,15 @@ pub fn inspect_refinement(mut r: Refinement, hir: TypedHir, f: HirFunc) {
         if local.is_unique && !local.is_param { r.trivial_drop = false }
         if local.loan_owner_local != HIR_NONE || local.type_id > HIR_TID_CHAR { scalar = false }
     }
+    let span = hir.blocks.index_get(hir_i64(body.root_block)).span
     for e in hir.exprs {
-        if e.span.file_id != f.span.file_id || e.span.tok_start < f.span.tok_start ||
-           e.span.tok_end > f.span.tok_end { continue }
+        if e.span.file_id != span.file_id || e.span.tok_start < span.tok_start ||
+           e.span.tok_end > span.tok_end { continue }
+        if (e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_FN_REF) &&
+           (e.flags & HIR_EFLAG_BUILTIN) == 0 && hir_i64(e.data0) < hir.funcs.len() {
+            work.push(e.data0)
+        }
+        if e.kind == HIR_EXPR_TRY && hir_i64(e.data1) < hir.funcs.len() { work.push(e.data1) }
         if e.kind == HIR_EXPR_UNSAFE { private_body = true }
         if e.kind == HIR_EXPR_SUSPEND { r.suspends = true }
         if e.kind == HIR_EXPR_GLOBAL || address(hir, e.type_id) ||

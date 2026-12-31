@@ -240,6 +240,10 @@ exec "{}" "$@"
             source = PROVIDER.replace("package provider", "package provider\nfn cleanup() {}")
             source = source.replace("{ return 0 }", "{ " + operation + "; return 0 }")
             self.verify(source, "release", status=10)
+        helper = PROVIDER.replace("package provider", """package provider
+fn unsafe_helper(mut x: i64) -> i64 { return unsafe { 0 } }""").replace(
+            "{ return 0 }", "{ let mut y = ticket; return unsafe_helper(mut y) }")
+        self.verify(helper, "release", status=10)
         # Even unused mutable storage cannot enter the scalar unsafe subset.
         bad = PROVIDER.replace("ticket: i64", "mut ticket: i64").replace(
             "return 0 }", "return unsafe { 0 } }").split("@ensures(result == 0)\npub fn caller")[0]
