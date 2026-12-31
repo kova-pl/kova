@@ -11,6 +11,31 @@
 extern "C" {
 #endif
 
+/* A pool has one allocating worker. Returned records and the final pool
+ * reference may come from any worker. The cleanup reserve is disjoint. */
+typedef struct kova_completion_pool kova_completion_pool_t;
+typedef struct kova_io_completion kova_io_completion_t;
+kova_completion_pool_t *kova_completion_pool_create(uint16_t worker, uint32_t cleanup_lanes);
+void kova_completion_pool_destroy(kova_completion_pool_t *pool);
+kova_io_completion_t *kova_completion_alloc(kova_completion_pool_t *pool, uint64_t slot_gen,
+                                             uint64_t wait_gen, bool cleanup);
+void completion_retain(kova_io_completion_t *c);
+void completion_release(kova_io_completion_t *c);
+bool kova_completion_read(kova_io_completion_t *c, int32_t *status, int64_t *result);
+void kova_completion_detach(kova_io_completion_t *c);
+
+/* Install before exposing a producer. Ownership of the target and scheduler
+ * leases transfers to the binding. validate checks slot, incarnation and
+ * attachment. drop clears that attachment and releases both leases. */
+typedef struct {
+    bool (*validate)(kova_io_completion_t *, void *);
+    void (*drop)(kova_io_completion_t *, void *);
+} kova_completion_binding_t;
+void kova_completion_bind(kova_io_completion_t *c, void *task, void *scheduler,
+                          uint32_t slot, const kova_completion_binding_t *binding);
+void *kova_completion_pin(kova_io_completion_t *c);
+void kova_completion_unpin(kova_io_completion_t *c);
+
 int64_t keel_stdio_transfer(int32_t stream, uintptr_t address, int64_t length);
 
 typedef enum {
