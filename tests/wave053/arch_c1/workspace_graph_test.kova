@@ -1,0 +1,217 @@
+//! KOV-2172: WorkspaceGraph / PackageResolvePlan conformance tests.
+package wave053_arch_c1_workspace_graph_test
+
+import stage1.runtime_abi.{str_len, str_at}
+import stage1.workspace.graph.{
+    WorkspacePackageSpec,
+    build_workspace_graph,
+    workspace_canonical_package_id,
+    workspace_package_depend,
+    workspace_package_spec,
+}
+import stage1.workspace.resolve.{
+    build_workspace_resolve_plan,
+    workspace_resolve_import,
+}
+import stage1.storage.vec.{DomainVec}
+
+fn graph_spec(name: String) -> WorkspacePackageSpec {
+    return workspace_package_spec(name, "/workspace/" + name, "0.6.0")
+}
+
+fn graph_specs_destroy(specs: DomainVec[WorkspacePackageSpec]) -> void {
+    let mut index: i64 = 0
+    while index < specs.len() {
+        specs.index_get(index).dependencies.destroy()
+        index += 1
+    }
+    specs.destroy()
+}
+
+fn diamond_specs(reverse_input: bool) -> DomainVec[WorkspacePackageSpec] {
+    let specs = DomainVec[WorkspacePackageSpec].with_capacity(4)
+    let mut app = graph_spec("app")
+    workspace_package_depend(app, "zeta")
+    workspace_package_depend(app, "beta")
+    workspace_package_depend(app, "zeta")
+    let mut beta = graph_spec("beta")
+    workspace_package_depend(beta, "zeta")
+    let zeta = graph_spec("zeta")
+    if reverse_input {
+        specs.push(zeta)
+        specs.push(beta)
+        specs.push(app)
+        let mut gamma = graph_spec("gamma")
+        workspace_package_depend(gamma, "beta")
+        specs.push(gamma)
+    } else {
+        let mut gamma = graph_spec("gamma")
+        workspace_package_depend(gamma, "beta")
+        specs.push(gamma)
+        specs.push(app)
+        specs.push(zeta)
+        specs.push(beta)
+    }
+    return specs
+}
+
+@test("workspace graph canonical topological order matches canonical IDs")
+fn test_workspace_graph_topology() {
+    let specs = diamond_specs(false)
+    let graph = build_workspace_graph(specs) catch {
+        graph_specs_destroy(specs)
+        assert(false)
+        return
+    }
+    assert_eq(graph.package_count(), 4)
+    assert_eq(graph.package_name(0), "app")
+    assert_eq(graph.package_name(1), "beta")
+    assert_eq(graph.package_name(2), "gamma")
+    assert_eq(graph.package_name(3), "zeta")
+    assert_eq(graph.package_id(0), "app@0.6.0")
+    assert_eq(workspace_canonical_package_id("app", "0.6.0"), "app@0.6.0")
+    assert_eq(graph.topo_order.len(), 4)
+    assert_eq(graph.topo_order.index_get(0), 3)
+    assert_eq(graph.topo_order.index_get(1), 1)
+    assert_eq(graph.topo_order.index_get(2), 0)
+    assert_eq(graph.topo_order.index_get(3), 2)
+    assert_eq(workspace_resolve_import(graph, "app.helper.read"), workspace_resolve_import(graph, "app"))
+    graph.destroy()
+    graph_specs_destroy(specs)
+}
+
+@test("workspace graph diamond dependencies deduplicate edges")
+fn test_workspace_graph_diamond_dedup() {
+    let specs = diamond_specs(false)
+    let graph = build_workspace_graph(specs) catch {
+        graph_specs_destroy(specs)
+        assert(false)
+        return
+    }
+    assert_eq(graph.edge_count(), 4)
+    assert(graph.has_edge(0, 1))
+    assert(graph.has_edge(0, 3))
+    assert(graph.has_edge(1, 3))
+    assert(graph.has_edge(2, 1))
+    assert(!graph.has_edge(0, 0))
+    let app = graph.packages.index_get(0)
+    assert_eq(app.dependencies.len(), 2)
+    assert_eq(app.dependencies.index_get(0), 1)
+    assert_eq(app.dependencies.index_get(1), 3)
+    graph.destroy()
+    graph_specs_destroy(specs)
+}
+
+@test("workspace graph output is independent of input order")
+fn test_workspace_graph_determinism() {
+    let forward_specs = diamond_specs(false)
+    let reverse_specs = diamond_specs(true)
+    let forward = build_workspace_graph(forward_specs) catch {
+        graph_specs_destroy(forward_specs)
+        graph_specs_destroy(reverse_specs)
+        assert(false)
+        return
+    }
+    let reverse = build_workspace_graph(reverse_specs) catch {
+        forward.destroy()
+        graph_specs_destroy(forward_specs)
+        graph_specs_destroy(reverse_specs)
+        assert(false)
+        return
+    }
+    assert_eq(forward.to_json(), reverse.to_json())
+    assert_eq(forward.topo_order.index_get(0), reverse.topo_order.index_get(0))
+    assert_eq(forward.topo_order.index_get(3), reverse.topo_order.index_get(3))
+    forward.destroy()
+    reverse.destroy()
+    graph_specs_destroy(forward_specs)
+    graph_specs_destroy(reverse_specs)
+}
+
+@test("workspace graph detects cycles with the exact canonical path")
+fn test_workspace_graph_cycle_path() {
+    let specs = DomainVec[WorkspacePackageSpec].with_capacity(3)
+    let mut gamma = graph_spec("gamma")
+    workspace_package_depend(gamma, "alpha")
+    let mut alpha = graph_spec("alpha")
+    workspace_package_depend(alpha, "beta")
+    let mut beta = graph_spec("beta")
+    workspace_package_depend(beta, "gamma")
+    specs.push(gamma)
+    specs.push(alpha)
+    specs.push(beta)
+    match build_workspace_graph(specs) {
+        Ok(graph) => {
+            graph.destroy()
+            graph_specs_destroy(specs)
+            assert(false)
+        },
+        Err(error) => {
+            assert_eq(error.code, "workspace.cycle")
+            assert_eq(error.cycle_ids.len(), 4)
+            assert_eq(error.cycle_ids.index_get(0), 0)
+            assert_eq(error.cycle_ids.index_get(1), 1)
+            assert_eq(error.cycle_ids.index_get(2), 2)
+            assert_eq(error.cycle_ids.index_get(3), 0)
+            assert_eq(error.cycle_path.len(), 4)
+            assert_eq(error.cycle_path.index_get(0), "alpha")
+            assert_eq(error.cycle_path.index_get(1), "beta")
+            assert_eq(error.cycle_path.index_get(2), "gamma")
+            assert_eq(error.cycle_path.index_get(3), "alpha")
+            error.destroy()
+            graph_specs_destroy(specs)
+        },
+    }
+}
+
+@test("package resolve plan carries deterministic dependency closure")
+fn test_package_resolve_plan() {
+    let specs = diamond_specs(false)
+    let graph = build_workspace_graph(specs) catch {
+        graph_specs_destroy(specs)
+        assert(false)
+        return
+    }
+    defer graph.destroy()
+    defer { graph_specs_destroy(specs) }
+
+    let roots = DomainVec[String].new()
+    roots.push("gamma")
+    let plan = build_workspace_resolve_plan(graph, roots) catch {
+        roots.destroy()
+        assert(false)
+        return
+    }
+    assert_eq(plan.package_count(), 3)
+    assert_eq(plan.package_names.index_get(0), "zeta")
+    assert_eq(plan.package_names.index_get(1), "beta")
+    assert_eq(plan.package_names.index_get(2), "gamma")
+    assert_eq(plan.edges.len(), 2)
+    assert_eq(plan.roots.len(), 1)
+    assert_eq(plan.roots.index_get(0), 2)
+    assert(str_contains(plan.to_json(), "\"packages\":["))
+    plan.destroy()
+    roots.destroy()
+}
+
+fn str_contains(haystack: String, needle: String) -> bool {
+    let hay_len = str_len(haystack)
+    let needle_len = str_len(needle)
+    if needle_len == 0 { return true }
+    if needle_len > hay_len { return false }
+    let mut index: i64 = 0
+    while index + needle_len <= hay_len {
+        let mut offset: i64 = 0
+        let mut matched = true
+        while offset < needle_len {
+            if str_at(haystack, index + offset) != str_at(needle, offset) {
+                matched = false
+                break
+            }
+            offset += 1
+        }
+        if matched { return true }
+        index += 1
+    }
+    return false
+}

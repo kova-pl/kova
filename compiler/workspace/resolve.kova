@@ -1,0 +1,300 @@
+//! KOV-2172: Deterministic package resolution plans over a WorkspaceGraph.
+package stage1.workspace.resolve
+
+import stage1.runtime_abi.{str_len, str_at, str_slice}
+import stage1.storage.vec.{DomainVec}
+import stage1.workspace.graph.{
+    WorkspaceEdge,
+    WorkspaceGraph,
+    WorkspaceGraphError,
+    WorkspacePackage,
+    WorkspacePackageSpec,
+    build_workspace_graph,
+}
+import std.json.{JsonBuilder}
+
+pub const PACKAGE_RESOLVE_PLAN_SCHEMA: String = "kova.package.resolve.plan.v1"
+
+pub struct PackageResolvePlan {
+    pub schema: String,
+    pub roots: DomainVec[u32],
+    pub packages: DomainVec[u32],
+    pub package_ids: DomainVec[String],
+    pub package_names: DomainVec[String],
+    pub edges: DomainVec[WorkspaceEdge],
+}
+
+impl PackageResolvePlan {
+    pub fn package_count(self) -> i64 {
+        return self.packages.len()
+    }
+
+    pub fn has_package(self, id: u32) -> bool {
+        let mut index: i64 = 0
+        while index < self.packages.len() {
+            if self.packages.index_get(index) == id { return true }
+            index += 1
+        }
+        return false
+    }
+
+    pub fn to_json(self) -> String {
+        let mut json = JsonBuilder.create()
+        defer json.close()
+        json.begin_object()
+        json.field_str("schema", self.schema)
+        json.begin_field_array("roots")
+        let mut index: i64 = 0
+        while index < self.roots.len() {
+            json.elem_i64(builtin.to[i64](self.roots.index_get(index)))
+            index += 1
+        }
+        json.end_array()
+        json.begin_field_array("packages")
+        index = 0
+        while index < self.packages.len() {
+            json.begin_object()
+            json.field_i64("id", builtin.to[i64](self.packages.index_get(index)))
+            json.field_str("package_id", self.package_ids.index_get(index))
+            json.field_str("name", self.package_names.index_get(index))
+            json.end_object()
+            index += 1
+        }
+        json.end_array()
+        json.begin_field_array("edges")
+        index = 0
+        while index < self.edges.len() {
+            let edge = self.edges.index_get(index)
+            json.begin_object()
+            json.field_i64("from", builtin.to[i64](edge.from))
+            json.field_i64("to", builtin.to[i64](edge.to))
+            json.end_object()
+            index += 1
+        }
+        json.end_array()
+        json.end_object()
+        return json.finish()
+    }
+
+    pub fn destroy(self) -> void {
+        self.roots.destroy()
+        self.packages.destroy()
+        self.package_ids.destroy()
+        self.package_names.destroy()
+        self.edges.destroy()
+    }
+}
+
+fn wsp_u32(value: i64) -> u32 {
+    return builtin.truncate[u32](value)
+}
+
+fn wsp_i64(value: u32) -> i64 {
+    return builtin.to[i64](value)
+}
+
+fn wsp_str_less(left: String, right: String) -> bool {
+    let left_len = str_len(left)
+    let right_len = str_len(right)
+    let limit = if left_len < right_len { left_len } else { right_len }
+    let mut index: i64 = 0
+    while index < limit {
+        let a = str_at(left, index)
+        let b = str_at(right, index)
+        if a != b { return a < b }
+        index += 1
+    }
+    return left_len < right_len
+}
+
+fn wsp_insert_sorted_u32(mut values: DomainVec[u32], value: u32) -> void {
+    let count = values.len()
+    let mut insert_at = count
+    let mut index: i64 = 0
+    while index < count {
+        let existing = values.index_get(index)
+        if value == existing { return }
+        if value < existing {
+            insert_at = index
+            break
+        }
+        index += 1
+    }
+    values.push(value)
+    let mut cursor = count
+    while cursor > insert_at {
+        values.index_set(cursor, values.index_get(cursor - 1))
+        cursor -= 1
+    }
+    values.index_set(insert_at, value)
+}
+
+/// Resolve an import spelling to the longest matching package prefix.
+pub fn workspace_resolve_import(graph: WorkspaceGraph, import_name: String) -> Option[u32] {
+    if let Some(package_id) = graph.package_by_name(import_name) {
+        return Some(package_id)
+    }
+    let mut cursor = import_name
+    while true {
+        let length = str_len(cursor)
+        let mut last_dot: i64 = -1
+        let mut index: i64 = 0
+        while index < length {
+            if str_at(cursor, index) == 46 { last_dot = index }
+            index += 1
+        }
+        if last_dot <= 0 { break }
+        cursor = str_slice(cursor, 0, last_dot)
+        if let Some(package_id) = graph.package_by_name(cursor) {
+            return Some(package_id)
+        }
+    }
+    return None
+}
+
+fn wsp_resolve_roots(graph: WorkspaceGraph, root_names: DomainVec[String]) -> Result[DomainVec[u32], String] {
+    let mut roots = DomainVec[u32].with_capacity(root_names.len())
+    let mut index: i64 = 0
+    while index < root_names.len() {
+        let name = root_names.index_get(index)
+        if let Some(package_id) = workspace_resolve_import(graph, name) {
+            wsp_insert_sorted_u32(roots, package_id)
+        } else {
+            roots.destroy()
+            return Err(wsp_unknown_root_error(name))
+        }
+        index += 1
+    }
+    return Ok(roots)
+}
+
+fn wsp_unknown_root_error(name: String) -> String {
+    return "workspace resolve: unknown root package `" + name + "`"
+}
+
+fn wsp_selected_closure(graph: WorkspaceGraph, roots: DomainVec[u32]) -> DomainVec[bool] {
+    let selected = DomainVec[bool].with_capacity(graph.packages.len())
+    let mut index: i64 = 0
+    while index < graph.packages.len() {
+        selected.push(false)
+        index += 1
+    }
+    let work = DomainVec[u32].with_capacity(graph.packages.len())
+    defer work.destroy()
+    index = 0
+    while index < roots.len() {
+        let root = roots.index_get(index)
+        let root_index = wsp_i64(root)
+        if root_index < selected.len() && !selected.index_get(root_index) {
+            let mut sm = selected
+            sm.index_set(root_index, true)
+            work.push(root)
+        }
+        index += 1
+    }
+    let mut cursor: i64 = 0
+    while cursor < work.len() {
+        let package_id = work.index_get(cursor)
+        let dependencies = graph.packages.index_get(wsp_i64(package_id)).dependencies
+        let mut dep_index: i64 = 0
+        while dep_index < dependencies.len() {
+            let dependency_id = dependencies.index_get(dep_index)
+            let dependency_index = wsp_i64(dependency_id)
+            if dependency_index < selected.len() && !selected.index_get(dependency_index) {
+                let mut sm = selected
+                sm.index_set(dependency_index, true)
+                work.push(dependency_id)
+            }
+            dep_index += 1
+        }
+        cursor += 1
+    }
+    return selected
+}
+
+fn wsp_build_plan(graph: WorkspaceGraph, roots: DomainVec[u32], selected: DomainVec[bool]) -> PackageResolvePlan {
+    let packages = DomainVec[u32].with_capacity(graph.packages.len())
+    let package_ids = DomainVec[String].with_capacity(graph.packages.len())
+    let package_names = DomainVec[String].with_capacity(graph.packages.len())
+    let mut topo_index: i64 = 0
+    while topo_index < graph.topo_order.len() {
+        let package_id = graph.topo_order.index_get(topo_index)
+        if selected.index_get(wsp_i64(package_id)) {
+            let package = graph.packages.index_get(wsp_i64(package_id))
+            packages.push(package_id)
+            package_ids.push(package.package_id)
+            package_names.push(package.name)
+        }
+        topo_index += 1
+    }
+    let edges = DomainVec[WorkspaceEdge].with_capacity(graph.edges.len())
+    let mut edge_index: i64 = 0
+    while edge_index < graph.edges.len() {
+        let edge = graph.edges.index_get(edge_index)
+        if selected.index_get(wsp_i64(edge.from)) && selected.index_get(wsp_i64(edge.to)) {
+            edges.push(WorkspaceEdge { from: edge.from, to: edge.to })
+        }
+        edge_index += 1
+    }
+    return PackageResolvePlan {
+        schema: PACKAGE_RESOLVE_PLAN_SCHEMA,
+        roots: roots,
+        packages: packages,
+        package_ids: package_ids,
+        package_names: package_names,
+        edges: edges,
+    }
+}
+
+/// Resolve only the dependency closure rooted at `root_names`, in deterministic
+/// dependency-first topological order.
+pub fn build_workspace_resolve_plan(graph: WorkspaceGraph, root_names: DomainVec[String]) -> Result[PackageResolvePlan, String] {
+    if root_names.len() > 0 && graph.packages.len() == 0 {
+        return Err("workspace resolve: root requested for empty graph")
+    }
+    let roots = wsp_resolve_roots(graph, root_names)?
+    let selected = wsp_selected_closure(graph, roots)
+    defer selected.destroy()
+    return Ok(wsp_build_plan(graph, roots, selected))
+}
+
+pub fn build_workspace_resolve_plan_all(graph: WorkspaceGraph) -> PackageResolvePlan {
+    let roots = DomainVec[u32].with_capacity(graph.packages.len())
+    let selected = DomainVec[bool].with_capacity(graph.packages.len())
+    let mut index: i64 = 0
+    while index < graph.packages.len() {
+        let package = graph.packages.index_get(index)
+        roots.push(package.id)
+        selected.push(true)
+        index += 1
+    }
+    let plan = wsp_build_plan(graph, roots, selected)
+    selected.destroy()
+    return plan
+}
+
+/// Convenience entry point for callers adopting the immutable graph incrementally.
+pub fn resolve_workspace_packages(
+    specs: DomainVec[WorkspacePackageSpec],
+    root_names: DomainVec[String],
+) -> Result[PackageResolvePlan, WorkspaceGraphError] {
+    let graph = build_workspace_graph(specs)?
+    defer graph.destroy()
+    let plan = build_workspace_resolve_plan(graph, root_names) catch error {
+        return Err(WorkspaceGraphError {
+            code: "workspace.resolve_root",
+            message: error,
+            cycle_ids: DomainVec[u32].new(),
+            cycle_path: DomainVec[String].new(),
+        })
+    }
+    return Ok(plan)
+}
+
+pub fn workspace_resolve_plan_to_json(plan: PackageResolvePlan) -> String {
+    return plan.to_json()
+}
+
+pub fn workspace_resolve_plan_destroy(plan: PackageResolvePlan) -> void {
+    plan.destroy()
+}
