@@ -12,7 +12,9 @@ KEEL_THREAD_LOCAL keel_sched_obs_worker_t* kova_sched_obs_running;
  * travels with the task and is replenished on each actual dispatch. */
 void kova_sched_consume_op(void) {
     ready_task_t* task = kova_sched_current_ready_task();
-    if (!task || --task->ops) return;
+    if (!task) return;
+    kova_sched_renew_expired_lease();
+    if (--task->ops) return;
     if (!keel_carrier_on_coro_stack() || keel_trap_policy_active()) { task->ops = 1; return; }
     task->ops = 128;
     if (kova_sched_obs_running && task->sched->local_obs) task->sched->local_budget_turn = true;
@@ -85,15 +87,16 @@ static void resume_lease(suspended_lease_t saved) {
     active_lease = lease;
 }
 
-/* Both direct native yields and the operation budget enter through
- * current_ready_task, even when help_one finds no peer. Renew before
- * returning control to the callback. Park helpers already suspended. */
+void kova_sched_renew_expired_lease(void) {
+    if (active_lease && keel_monotonic_now_ns() >= active_lease->dispatch_limit_ns &&
+        keel_carrier_on_coro_stack() && !keel_trap_policy_active())
+        resume_lease(suspend_lease());
+}
+
+/* Park observers query task identity while holding the record gate. */
 ready_task_t* kova_sched_current_ready_task(void) {
     ready_task_t* task = obs_task;
-    if (!task || keel_task_current_exec() != task->rec) return NULL;
-    if (active_lease && keel_monotonic_now_ns() >= active_lease->dispatch_limit_ns)
-        resume_lease(suspend_lease());
-    return task;
+    return task && keel_task_current_exec() == task->rec ? task : NULL;
 }
 
 void kova_sched_cleanup_scope(keel_coro_fn_t fn, void* arg) {

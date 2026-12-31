@@ -48,6 +48,7 @@ bool kova_credit_reserve(kova_resource_group_t *group, kova_cpu_lane_t lane,
                          uint64_t quantum_ns, uint64_t now_ns, kova_run_lease_t *out);
 bool kova_credit_emergency(kova_resource_group_t *group, uint64_t now_ns, kova_run_lease_t *out);
 void kova_sched_cleanup_scope(keel_coro_fn_t fn, void *arg);
+void kova_sched_renew_expired_lease(void);
 void kova_credit_settle(kova_run_lease_t *lease, uint64_t now_ns, uint64_t actual_ns);
 
 /* Native admission uses the scheduler's existing two-phase spawn protocol.

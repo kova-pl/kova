@@ -147,6 +147,12 @@ void kova_sched_ready_push(ready_queue_t* queue, ready_task_t* task, bool at_hea
 }
 
 ready_task_t* kova_sched_ready_pop(ready_queue_t* queue, bool at_head) {
+    /* Native help probes cleanup even on an empty yield. Only a callback
+     * helping its own scheduler is at a cooperative boundary here. A nested
+     * local drain can hold a different scheduler's admission gate. */
+    ready_task_t* caller = kova_sched_current_ready_task();
+    if (caller && queue == &caller->sched->cleanup) kova_sched_renew_expired_lease();
+
     /* Empty victims are common when readiness wakes go to the injection
      * queue. Skip locking empty queues, while keeping all link accesses
      * under the gate. A push sets the flag before publishing its work epoch. */
@@ -363,7 +369,6 @@ static keel_spawn_err_t ready_sched_spawn_impl(kova_resource_group_t* group,
     if (!ws && !local) return KEEL_SPAWN_SHUTTING_DOWN;
     if (!lane && charge_op) kova_sched_consume_op();
     ready_sched_t* sched = ws ? &ws->ready : &local->ready;
-    /* Lease renewal may wait for credit. Do it before admission.gate. */
     if (!group) {
         ready_task_t* parent = kova_sched_current_ready_task();
         if (parent && parent->sched == sched) group = parent->group;

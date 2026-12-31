@@ -74,13 +74,16 @@ typedef struct {
     kova_resource_group_t *group;
     keel_ws_sched_t *pool;
     keel_carrier_waker_t wake;
+    keel_os_mutex_t gate;
 } dependency_t;
 
 static void wake_parent(void *arg) {
     dependency_t *test = arg;
     check_owner(test->group);
     CHECK(test->group->shared->cpu.running == 1);
+    keel_os_mutex_lock(&test->gate);
     keel_waker_wake(test->wake);
+    keel_os_mutex_unlock(&test->gate);
 }
 
 static void await_child(void *arg) {
@@ -88,6 +91,17 @@ static void await_child(void *arg) {
     test->wake = keel_coro_arm_waker();
     CHECK(test->wake.target);
     CHECK(keel_ws_sched_spawn(test->pool, wake_parent, test) == KEEL_SPAWN_OK);
+    /* Model the record gate held by the park observer. Even an expired
+     * query must leave the only slot untouched until the gate is open. */
+    kova_group_shared_t *s = test->group->shared;
+    uint64_t id = s->next_lease_id, actual = s->stats[0].cpu_actual_ns;
+    uint64_t until = keel_monotonic_now_ns() + KOVA_CPU_BASE_NS;
+    while (keel_monotonic_now_ns() < until) {}
+    keel_os_mutex_lock(&test->gate);
+    check_owner(test->group);
+    CHECK(s->next_lease_id == id && s->stats[0].cpu_actual_ns == actual);
+    CHECK(s->active_running == 1 && s->cpu.outstanding_ns);
+    keel_os_mutex_unlock(&test->gate);
     CHECK(keel_coro_park_with_waker(test->wake, keel_monotonic_now_ns() + 2ULL * KOVA_CPU_PERIOD_NS));
     keel_coro_disarm_waker(test->wake);
     keel_waker_release(test->wake);
@@ -102,15 +116,17 @@ static void single_slot_dependency(void) {
     g.cpu_burst_ns = KOVA_CPU_BASE_NS;
     CHECK(kova_credit_init(&g, &state, 0));
     dependency_t test = {.group = &g, .pool = keel_ws_sched_create(1, 2)};
+    CHECK(keel_os_mutex_init(&test.gate));
     void *parent;
     CHECK(test.pool && kova_sched_prepare_group(test.pool, NULL, &g, 0, await_child, &test,
                                                 &parent) == KEEL_SPAWN_OK);
     keel_sched_commit_spawn(parent);
-    CHECK(keel_ws_sched_wait_idle(test.pool, 0));
+    CHECK(keel_ws_sched_wait_idle(test.pool, keel_monotonic_now_ns() + 3ULL * KOVA_CPU_PERIOD_NS));
     CHECK(keel_ws_sched_stats(test.pool).completed_total == 2);
     CHECK(state.next_lease_id >= 3 && !state.cpu.running && !state.cpu.outstanding_ns);
     CHECK(g.refs == 1);
     keel_ws_sched_destroy(test.pool);
+    keel_os_mutex_destroy(&test.gate);
     kova_credit_destroy(&g);
 }
 
