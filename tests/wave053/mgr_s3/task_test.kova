@@ -1,0 +1,52 @@
+package manager_task_test
+
+import std.task.{TaskMgr, TaskScope, SpawnErr, scope}
+import std.task.debt_ticket.{DebtLedger, UnitV1}
+import std.time.{Deadline}
+
+@test("unpublished permit blocks drain until abandoned")
+fn unresolved() {
+    let mgr = TaskMgr.isolated(2, 4)
+    defer mgr.destroy()
+    let children = TaskScope.new(mgr, Deadline.none())
+    let permit = children.try_spawn_permit[i64]() catch { assert(false); return }
+    assert_eq(children.active(), 1)
+    assert(!children.close_and_poll())
+    assert(match children.join() { Err(SpawnErr.UnresolvedPermit) => true, _ => false })
+    permit.drop()
+    assert(children.close_and_poll())
+    assert(children.join().is_ok())
+    assert_eq(children.active(), 0)
+    assert(children.try_spawn_permit[i64]().is_err())
+}
+
+@test("published children drain before scoped return")
+fn guarded() {
+    let mgr = TaskMgr.isolated(2, 4)
+    defer mgr.destroy()
+    let result = scope[i64](mgr, Deadline.none(), |children| {
+        let permit = children.try_spawn_permit[i64]() catch { return 0 }
+        permit.spawn_with_permit(move || {})
+        return 1
+    })
+    assert_eq(result catch { 0 }, 1)
+    assert_eq(mgr.active(), 0)
+    assert_eq(mgr.spawned(), mgr.completed())
+}
+
+@test("queued retired and current charges reconcile exactly once")
+fn conservation() {
+    let ledger = DebtLedger.new(7, UnitV1 { code: 1 }, 12, 12, 0, 10)
+    defer ledger.destroy()
+    let Some(old_ticket) = ledger.try_reserve(8) else { assert(false); return }
+    assert(ledger.rotate())
+    assert(ledger.try_reserve(5).is_none())
+    let Some(mut current) = ledger.try_reserve(4) else { assert(false); return }
+    drop(move old_ticket)
+    let after = ledger.snapshot()
+    assert_eq(after.retired_outstanding, 0)
+    assert_eq(after.outstanding, 4)
+    assert(ledger.settle(mut current))
+    assert(!ledger.settle(mut current))
+    assert_eq(ledger.snapshot().outstanding, 0)
+}

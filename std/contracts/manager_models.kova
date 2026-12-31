@@ -1,6 +1,6 @@
 package std.contracts.manager_models
 
-import std.contracts.axioms.{GhostSet, GhostMap}
+import std.contracts.axioms.{GhostSet, GhostMap, axiom_suspend_barrier_valid}
 
 // Indexed by the owner, shared by all copies of its Manager handle.
 @ghost
@@ -95,4 +95,116 @@ pub fn pool_release(mut p: PoolModel, i: u64, next: u32) {
     } else {
         p.free = p.free.insert(i)
     }
+}
+
+@ghost
+pub struct TaskScopeModel {
+    pub admission_open: bool,
+    pub cancel_requested: bool,
+    pub cancel_settled: bool,
+    pub spawned: u64,
+    pub completed: u64,
+    pub reserved: u64,
+    pub active: u64,
+    pub child_ids: GhostSet[u64],
+    pub borrowed_envs: GhostSet[u64],
+    pub unresolved_permits: GhostSet[u64],
+}
+
+@ghost
+pub struct DebtModel {
+    pub incarnation: u64,
+    pub serial: u64,
+    pub resource_id: u64,
+    pub generation: u64,
+    pub unit: u64,
+    pub capacity: u64,
+    pub target: u64,
+    pub outstanding: u64,
+    pub retired_outstanding: u64,
+    pub issued: u64,
+    pub discharged: u64,
+    pub live_tickets: GhostSet[u64],
+    pub queued_retirements: GhostSet[u64],
+    pub amount: GhostMap[u64, u64],
+}
+
+@ghost
+pub struct LimitModel {
+    pub max_concurrent: u64,
+    pub held: u64,
+    pub reserved: u64,
+    pub accounting_refs: u64,
+    pub published: GhostSet[u64],
+    pub cancelled_before_dispatch: GhostSet[u64],
+    pub retiring: bool,
+}
+
+@ghost @pure
+pub fn scope_barrier(s: TaskScopeModel, unregistered: u64) -> bool {
+    return axiom_suspend_barrier_valid(s.spawned == s.completed + s.active &&
+        s.borrowed_envs.is_subset(s.child_ids) &&
+        s.child_ids.is_disjoint(s.unresolved_permits), unregistered)
+}
+
+@ghost @pure
+pub fn scope_drained(s: TaskScopeModel) -> bool {
+    return !s.admission_open && s.active == 0 && s.reserved == 0 &&
+        s.child_ids.is_empty() && s.borrowed_envs.is_empty() && s.unresolved_permits.is_empty() &&
+        s.spawned == s.completed && (!s.cancel_requested || s.cancel_settled)
+}
+
+@ghost @pure
+pub fn debt_conserved(d: DebtModel) -> bool {
+    return d.discharged <= d.issued && d.retired_outstanding <= d.capacity &&
+        d.outstanding <= d.capacity - d.retired_outstanding &&
+        d.outstanding + d.retired_outstanding == d.issued - d.discharged &&
+        d.queued_retirements.is_subset(d.live_tickets)
+}
+
+@ghost
+@requires(d.live_tickets.contains(serial) && !d.queued_retirements.contains(serial))
+@ensures(d.live_tickets.contains(serial) && d.queued_retirements.contains(serial))
+pub fn queue_retirement(mut d: DebtModel, serial: u64) {
+    d.queued_retirements = d.queued_retirements.insert(serial)
+}
+
+// Event order follows publication under the group lock. A fast child can
+// complete before the submitting thread returns from the native call.
+@ghost
+@requires(s.admission_open && !s.unresolved_permits.contains(id) && !s.child_ids.contains(id))
+pub fn scope_reserve(mut s: TaskScopeModel, id: u64) {
+    s.reserved += 1
+    s.unresolved_permits = s.unresolved_permits.insert(id)
+}
+
+@ghost
+@requires(s.reserved > 0 && s.unresolved_permits.contains(id))
+pub fn scope_resolve(mut s: TaskScopeModel, id: u64, publish: bool, borrowed: bool) {
+    s.reserved -= 1
+    s.unresolved_permits = s.unresolved_permits.remove(id)
+    if publish {
+        s.active += 1
+        s.spawned += 1
+        s.child_ids = s.child_ids.insert(id)
+        if borrowed { s.borrowed_envs = s.borrowed_envs.insert(id) }
+    }
+}
+
+@ghost
+@requires(s.active > 0 && s.child_ids.contains(id))
+pub fn scope_complete(mut s: TaskScopeModel, id: u64) {
+    s.active -= 1
+    s.completed += 1
+    s.child_ids = s.child_ids.remove(id)
+    s.borrowed_envs = s.borrowed_envs.remove(id)
+}
+
+@ghost
+@requires(l.reserved > 0 && l.reserved <= l.max_concurrent && l.held <= l.max_concurrent - l.reserved)
+@ensures(l.held <= l.max_concurrent - l.reserved)
+pub fn limit_publish(mut l: LimitModel, id: u64) {
+    l.reserved -= 1
+    l.held += 1
+    l.published = l.published.insert(id)
 }
