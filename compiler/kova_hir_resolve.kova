@@ -3699,6 +3699,40 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                     hir.pool.set_tparam_value_mask(td.type_id, mask)
                     mask_changed = true
                 }
+                let mut direct_send_mask: u64 = 0
+                let mut via_sync_send_mask: u64 = 0
+                if td.kind == HIR_TY_STRUCT {
+                    let mut fk2: i64 = 0
+                    while fk2 < hir_i64(td.field_len) {
+                        let fd2 = hir.fields.index_get(hir_i64(td.field_start) + fk2)
+                        if (fd2.cbpir_flags & HIR_FIELD_FLAG_GHOST) == 0 {
+                            direct_send_mask = direct_send_mask | hir_type_send_tparam_mask(hir, fd2.type_id, false, 0)
+                            via_sync_send_mask = via_sync_send_mask | hir_type_send_tparam_mask(hir, fd2.type_id, true, 0)
+                        }
+                        fk2 += 1
+                    }
+                } else {
+                    let mut vk2: i64 = 0
+                    while vk2 < hir_i64(td.variant_len) {
+                        let vd2 = hir.variants.index_get(hir_i64(td.variant_start) + vk2)
+                        let mut pk2: i64 = 0
+                        while pk2 < hir_i64(vd2.payload_len) {
+                            let pty2 = hir.extra_u32.index_get(hir_i64(vd2.payload_start) + pk2)
+                            direct_send_mask = direct_send_mask | hir_type_send_tparam_mask(hir, pty2, false, 0)
+                            via_sync_send_mask = via_sync_send_mask | hir_type_send_tparam_mask(hir, pty2, true, 0)
+                            pk2 += 1
+                        }
+                        vk2 += 1
+                    }
+                }
+                let prev_dm = hir.pool.tparam_send_direct_masks.get(tkey)
+                let prev_sm = hir.pool.tparam_send_via_sync_masks.get(tkey)
+                let diff_dm = if let Some(old) = prev_dm { old != direct_send_mask } else { true }
+                let diff_sm = if let Some(old) = prev_sm { old != via_sync_send_mask } else { true }
+                if diff_dm || diff_sm {
+                    hir.pool.set_tparam_send_masks(td.type_id, direct_send_mask, via_sync_send_mask)
+                    mask_changed = true
+                }
             }
             ti += 1
         }
@@ -4489,6 +4523,109 @@ fn hir_type_uses_tparam(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
     return false
 }
 
+fn hir_type_send_tparam_mask(hir: TypedHir, tid: TypeId, want_sync: bool, depth: i64) -> u64 {
+    if tid == HIR_NONE || depth > 16 { return 0 }
+    if hir.pool.is_const_generic_param(tid) { return 0 }
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_PARAM {
+        if want_sync { return 0 }
+        let idx = hir_i64(r.first)
+        if idx >= 0 && idx < 64 {
+            return 1 << builtin.bitcast[u64](idx)
+        }
+        return 0
+    }
+    if r.kind == HIR_TY_SLICE {
+        return if want_sync { hir_type_all_tparam_mask(hir, r.first, depth + 1) } else { 0 }
+    }
+    if r.kind == HIR_TY_REF {
+        if r.tag_bits == HIR_REF_SHARED || r.tag_bits == HIR_REF_FROZEN {
+            return if want_sync { hir_type_all_tparam_mask(hir, r.first, depth + 1) } else { 0 }
+        }
+        return 0
+    }
+    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT || r.kind == HIR_TY_SLICE_MUT {
+        return hir_type_send_tparam_mask(hir, r.first, want_sync, depth + 1)
+    }
+    if r.kind == HIR_TY_RES {
+        return hir_type_send_tparam_mask(hir, r.first, want_sync, depth + 1) |
+               hir_type_send_tparam_mask(hir, r.second, want_sync, depth + 1)
+    }
+    if r.kind == HIR_TY_TUPLE || r.kind == HIR_TY_ERRUNION {
+        let mut mask: u64 = 0
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            mask = mask | hir_type_send_tparam_mask(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), want_sync, depth + 1)
+            i += 1
+        }
+        return mask
+    }
+    if (r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM) && r.extra_len > 0 {
+        let base_tid = if r.first != HIR_NONE {
+            r.first
+        } else if r.def_id != HIR_NONE && hir_i64(r.def_id) < hir.types.len() {
+            hir.types.index_get(hir_i64(r.def_id)).type_id
+        } else { HIR_NONE }
+        let d_opt = if base_tid != HIR_NONE { hir.pool.tparam_send_direct_masks.get(hir_i64(base_tid)) } else { None }
+        let s_opt = if base_tid != HIR_NONE { hir.pool.tparam_send_via_sync_masks.get(hir_i64(base_tid)) } else { None }
+        let mut mask: u64 = 0
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            let arg = hir.pool.extra_at(r.extra_start + hir_u32(i))
+            let bit: u64 = if i >= 0 && i < 64 { 1 << builtin.bitcast[u64](i) } else { 0 }
+            if want_sync {
+                if let Some(sm) = s_opt {
+                    if (sm & bit) != 0 { mask = mask | hir_type_all_tparam_mask(hir, arg, depth + 1) }
+                }
+                if let Some(dm) = d_opt {
+                    if (dm & bit) != 0 { mask = mask | hir_type_send_tparam_mask(hir, arg, true, depth + 1) }
+                }
+            } else {
+                if let Some(dm) = d_opt {
+                    if (dm & bit) != 0 { mask = mask | hir_type_send_tparam_mask(hir, arg, false, depth + 1) }
+                } else {
+                    mask = mask | hir_type_send_tparam_mask(hir, arg, false, depth + 1)
+                }
+            }
+            i += 1
+        }
+        return mask
+    }
+    return 0
+}
+
+fn hir_type_all_tparam_mask(hir: TypedHir, tid: TypeId, depth: i64) -> u64 {
+    if tid == HIR_NONE || depth > 16 { return 0 }
+    if hir.pool.is_const_generic_param(tid) { return 0 }
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_PARAM {
+        let idx = hir_i64(r.first)
+        if idx >= 0 && idx < 64 {
+            return 1 << builtin.bitcast[u64](idx)
+        }
+        return 0
+    }
+    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT ||
+       r.kind == HIR_TY_SLICE || r.kind == HIR_TY_SLICE_MUT || r.kind == HIR_TY_REF {
+        return hir_type_all_tparam_mask(hir, r.first, depth + 1)
+    }
+    if r.kind == HIR_TY_RES {
+        return hir_type_all_tparam_mask(hir, r.first, depth + 1) |
+               hir_type_all_tparam_mask(hir, r.second, depth + 1)
+    }
+    if r.kind == HIR_TY_TUPLE || r.kind == HIR_TY_ERRUNION ||
+       ((r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM) && r.extra_len > 0) {
+        let mut mask: u64 = 0
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            mask = mask | hir_type_all_tparam_mask(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), depth + 1)
+            i += 1
+        }
+        return mask
+    }
+    return 0
+}
+
 fn hir_type_preserves_send(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
     if tid == HIR_NONE || depth > 16 { return true }
     let r = hir.pool.type_row(tid)
@@ -4496,8 +4633,11 @@ fn hir_type_preserves_send(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
         return false
     }
     if r.kind == HIR_TY_PARAM { return true }
+    if r.kind == HIR_TY_SLICE {
+        return hir_type_preserves_sync(hir, r.first, depth + 1)
+    }
     if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT ||
-       r.kind == HIR_TY_SLICE || r.kind == HIR_TY_SLICE_MUT {
+       r.kind == HIR_TY_SLICE_MUT {
         return hir_type_preserves_send(hir, r.first, depth + 1)
     }
     if r.kind == HIR_TY_RES {
@@ -4523,10 +4663,20 @@ fn hir_type_preserves_send(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
         if !hir_type_preserves_send(hir, r.first, depth + 1) { return false }
         let base_row = hir.pool.type_row(r.first)
         if (base_row.sema_flags & HIR_TSEMA_USES_TPARAM) != 0 {
+            let d_opt = hir.pool.tparam_send_direct_masks.get(hir_i64(r.first))
+            let s_opt = hir.pool.tparam_send_via_sync_masks.get(hir_i64(r.first))
             let mut i: i64 = 0
             while i < hir_i64(r.extra_len) {
                 let arg = hir.pool.extra_at(r.extra_start + hir_u32(i))
-                if !hir_type_preserves_send(hir, arg, depth + 1) { return false }
+                if d_opt.is_some() && s_opt.is_some() && i >= 0 && i < 64 {
+                    let bit: u64 = 1 << builtin.bitcast[u64](i)
+                    let dm = d_opt ?? 0
+                    let sm = s_opt ?? 0
+                    if (dm & bit) != 0 && !hir_type_preserves_send(hir, arg, depth + 1) { return false }
+                    if (sm & bit) != 0 && !hir_type_preserves_sync(hir, arg, depth + 1) { return false }
+                } else {
+                    if !hir_type_preserves_send(hir, arg, depth + 1) { return false }
+                }
                 i += 1
             }
         }

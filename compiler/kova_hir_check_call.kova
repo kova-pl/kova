@@ -207,6 +207,363 @@ fn builtin_struct_layout_target(hir: TypedHir, target: HirTargetLayout, tid: Typ
     return (builtin_align_up(size, max_align), max_align, offset, selected)
 }
 
+fn is_layout_witness_trait_name(name: String) -> bool {
+    let short = hir_last_dot_segment(name)
+    return str_eq(short, "BitwiseCopy") || str_eq(short, "AnyBitPattern") || str_eq(short, "NoPadding")
+}
+
+fn lw_is_derive_placeholder(hir: TypedHir, im: HirImplDef, td: HirTypeDef) -> bool {
+    return !im.is_imported && im.method_len == 0 && im.method_start == 0 &&
+        im.span.file_id == td.span.file_id &&
+        im.span.tok_start == td.span.tok_start &&
+        im.span.tok_end == td.span.tok_end
+}
+
+fn lw_type_has_param(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
+    if tid == HIR_NONE || depth > 32 { return false }
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_PARAM { return true }
+    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT ||
+       r.kind == HIR_TY_SLICE || r.kind == HIR_TY_SLICE_MUT || r.kind == HIR_TY_REF ||
+       r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT {
+        return lw_type_has_param(hir, r.first, depth + 1)
+    }
+    if r.kind == HIR_TY_RES {
+        return lw_type_has_param(hir, r.first, depth + 1) || lw_type_has_param(hir, r.second, depth + 1)
+    }
+    if r.kind == HIR_TY_TUPLE || r.kind == HIR_TY_ERRUNION ||
+       ((r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM) && r.extra_len > 0) {
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            if lw_type_has_param(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), depth + 1) { return true }
+            i += 1
+        }
+    }
+    return false
+}
+
+fn lw_has_derived_impl(hir: TypedHir, target_tid: TypeId, trait_short: String) -> bool {
+    let trow = hir.pool.type_row(target_tid)
+    let target_def = trow.def_id
+    for im in hir.impls {
+        if !str_eq(hir_last_dot_segment(hir.pool.sym_text(im.trait_sym)), trait_short) { continue }
+        if hir.attributes.contains("$bad_lw$" + hir_fmt_i64(hir_i64(im.def_id))) { continue }
+        let head = hir.impl_head_types.get(hir_i64(im.def_id)) ?? im.target_type_id
+        if head == target_tid { return true }
+        let hrow = hir.pool.type_row(head)
+        if target_def != HIR_NONE && hrow.def_id == target_def && hrow.kind == trow.kind { return true }
+    }
+    return false
+}
+
+fn lw_visited_contains(visited: DomainVec[u32], tid: TypeId) -> bool {
+    let mut i: i64 = 0
+    while i < visited.len() {
+        if visited.index_get(i) == tid { return true }
+        i += 1
+    }
+    return false
+}
+
+fn lw_type_is_bitwise_copy(hir: TypedHir, tid: TypeId, depth: i64, visited: DomainVec[u32]) -> bool {
+    if depth > 32 || tid == HIR_NONE { return false }
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_PARAM { return true }
+    if tid == HIR_TID_VOID || tid == HIR_TID_BOOL || tid == HIR_TID_CHAR ||
+       hir.pool.is_int(tid) || hir.pool.is_float(tid) ||
+       r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT ||
+       (r.kind == HIR_TY_FNPTR && (r.sema_flags & HIR_TSEMA_COPY) != 0) ||
+       r.kind == HIR_TY_FIELD_PROJ {
+        return true
+    }
+    if r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_OPT {
+        return lw_type_is_bitwise_copy(hir, r.first, depth + 1, visited)
+    }
+    if r.kind == HIR_TY_RES {
+        return lw_type_is_bitwise_copy(hir, r.first, depth + 1, visited) &&
+               lw_type_is_bitwise_copy(hir, r.second, depth + 1, visited)
+    }
+    if r.kind == HIR_TY_TUPLE {
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            if !lw_type_is_bitwise_copy(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), depth + 1, visited) {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+    if (r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM) && r.def_id != HIR_NONE && hir_i64(r.def_id) < hir.types.len() {
+        if hir_type_has_explicit_drop(hir, tid) || (r.sema_flags & HIR_TSEMA_UNIQUE) != 0 { return false }
+        if !lw_has_derived_impl(hir, tid, "BitwiseCopy") { return false }
+        if lw_visited_contains(visited, tid) { return false }
+        let td = hir.types.index_get(hir_i64(r.def_id))
+        let args = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
+        defer args.destroy()
+        for ai in 0..hir_i64(r.extra_len) { args.push(hir.pool.extra_at(r.extra_start + hir_u32(ai))) }
+        visited.push(tid)
+        let mut ok = true
+        if td.kind == HIR_TY_STRUCT {
+            for fi in 0..hir_i64(td.field_len) {
+                let fd = hir.fields.index_get(hir_i64(td.field_start) + fi)
+                if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
+                let fty = if args.len() > 0 { hir_subst_type_list(hir, fd.type_id, args) } else { fd.type_id }
+                if !lw_type_is_bitwise_copy(hir, fty, depth + 1, visited) { ok = false; break }
+            }
+        } else if td.kind == HIR_TY_ENUM {
+            for vi in 0..hir_i64(td.variant_len) {
+                let vd = hir.variants.index_get(hir_i64(td.variant_start) + vi)
+                for pi in 0..hir_i64(vd.payload_len) {
+                    let pty = hir.extra_u32.index_get(hir_i64(vd.payload_start) + pi)
+                    let sty = if args.len() > 0 { hir_subst_type_list(hir, pty, args) } else { pty }
+                    if !lw_type_is_bitwise_copy(hir, sty, depth + 1, visited) { ok = false; break }
+                }
+                if !ok { break }
+            }
+        }
+        let _ = visited.pop()
+        return ok
+    }
+    return false
+}
+
+fn lw_type_is_any_bit_pattern(hir: TypedHir, tid: TypeId, depth: i64, visited: DomainVec[u32]) -> bool {
+    if depth > 32 || tid == HIR_NONE { return false }
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_PARAM { return true }
+    if tid == HIR_TID_VOID || hir.pool.is_int(tid) || hir.pool.is_float(tid) {
+        return true
+    }
+    if r.kind == HIR_TY_ARRAY {
+        return lw_type_is_any_bit_pattern(hir, r.first, depth + 1, visited)
+    }
+    if r.kind == HIR_TY_STRUCT && r.def_id != HIR_NONE && hir_i64(r.def_id) < hir.types.len() {
+        let td = hir.types.index_get(hir_i64(r.def_id))
+        if (td.cbpir_flags & (CBPIR_TYF_STRUCT_C | CBPIR_TYF_PACKED | CBPIR_TYF_TRANSPARENT)) == 0 {
+            return false
+        }
+        if !lw_has_derived_impl(hir, tid, "AnyBitPattern") { return false }
+        if lw_visited_contains(visited, tid) { return false }
+        let args = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
+        defer args.destroy()
+        for ai in 0..hir_i64(r.extra_len) { args.push(hir.pool.extra_at(r.extra_start + hir_u32(ai))) }
+        visited.push(tid)
+        let mut ok = true
+        for fi in 0..hir_i64(td.field_len) {
+            let fd = hir.fields.index_get(hir_i64(td.field_start) + fi)
+            if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
+            let fty = if args.len() > 0 { hir_subst_type_list(hir, fd.type_id, args) } else { fd.type_id }
+            if !lw_type_is_any_bit_pattern(hir, fty, depth + 1, visited) { ok = false; break }
+        }
+        let _ = visited.pop()
+        return ok
+    }
+    return false
+}
+
+fn lw_type_is_no_padding(hir: TypedHir, target: HirTargetLayout, tid: TypeId, depth: i64, visited: DomainVec[u32]) -> bool {
+    if depth > 32 || tid == HIR_NONE { return false }
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_PARAM { return true }
+    if tid == HIR_TID_VOID || tid == HIR_TID_BOOL || tid == HIR_TID_CHAR ||
+       hir.pool.is_int(tid) || hir.pool.is_float(tid) ||
+       r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT || r.kind == HIR_TY_FNPTR {
+        return true
+    }
+    if r.kind == HIR_TY_ARRAY {
+        return lw_type_is_no_padding(hir, target, r.first, depth + 1, visited)
+    }
+    if r.kind == HIR_TY_STRUCT && r.def_id != HIR_NONE && hir_i64(r.def_id) < hir.types.len() {
+        let td = hir.types.index_get(hir_i64(r.def_id))
+        if (td.cbpir_flags & (CBPIR_TYF_STRUCT_C | CBPIR_TYF_PACKED | CBPIR_TYF_TRANSPARENT)) == 0 {
+            return false
+        }
+        if !lw_has_derived_impl(hir, tid, "NoPadding") { return false }
+        if lw_visited_contains(visited, tid) { return false }
+        let args = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
+        defer args.destroy()
+        for ai in 0..hir_i64(r.extra_len) { args.push(hir.pool.extra_at(r.extra_start + hir_u32(ai))) }
+        let packed = (td.cbpir_flags & CBPIR_TYF_PACKED) != 0
+        let transparent = (td.cbpir_flags & CBPIR_TYF_TRANSPARENT) != 0
+        let mut max_align: i64 = if !transparent && td.align > 0 { hir_i64(td.align) } else { 1 }
+        let mut cursor: i64 = 0
+        let mut sum_sizes: i64 = 0
+        let mut ok = true
+        visited.push(tid)
+        for fi in 0..hir_i64(td.field_len) {
+            let fd = hir.fields.index_get(hir_i64(td.field_start) + fi)
+            if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
+            let fty = if args.len() > 0 { hir_subst_type_list(hir, fd.type_id, args) } else { fd.type_id }
+            if !lw_type_is_no_padding(hir, target, fty, depth + 1, visited) { ok = false; break }
+            if lw_type_has_param(hir, fty, 0) { continue }
+            let (fs, natural) = builtin_layout_of_target(hir, target, fty, depth + 1)
+            if natural <= 0 { ok = false; break }
+            let mut fa = if packed && !transparent { 1 } else { natural }
+            if !transparent && hir_i64(fd.align) > fa { fa = hir_i64(fd.align) }
+            if transparent && fs == 0 { fa = 1 }
+            if fa > max_align { max_align = fa }
+            let aligned = builtin_align_up(cursor, fa)
+            if aligned != cursor { ok = false; break }
+            cursor = aligned + fs
+            sum_sizes += fs
+        }
+        let _ = visited.pop()
+        if ok && builtin_align_up(cursor, max_align) != sum_sizes { ok = false }
+        return ok
+    }
+    return false
+}
+
+pub fn validate_layout_witness_derives(hir: TypedHir, ctx: HirResolveContext) -> void {
+    let mut i: i64 = 0
+    while i < hir.impls.len() {
+        let im = hir.impls.index_get(i)
+        i += 1
+        if im.is_imported || im.target_type_id == HIR_NONE { continue }
+        let tname = hir_last_dot_segment(hir.pool.sym_text(im.trait_sym))
+        if !str_eq(tname, "BitwiseCopy") && !str_eq(tname, "AnyBitPattern") && !str_eq(tname, "NoPadding") {
+            continue
+        }
+        let trow = hir.pool.type_row(im.target_type_id)
+        if trow.def_id == HIR_NONE || hir_i64(trow.def_id) >= hir.types.len() { continue }
+        let td = hir.types.index_get(hir_i64(trow.def_id))
+        if td.is_imported || !lw_is_derive_placeholder(hir, im, td) { continue }
+        let td_name = hir.pool.sym_text(td.name_sym)
+        if str_eq(tname, "BitwiseCopy") {
+            if hir_type_has_explicit_drop(hir, td.type_id) || (td.sema_flags & HIR_TSEMA_UNIQUE) != 0 {
+                let _ = hir.attributes.insert("$bad_lw$" + hir_fmt_i64(hir_i64(im.def_id)), "1")
+                hir.diags.error("E0946", im.span,
+                    "cannot derive BitwiseCopy for `" + td_name + "`: type has Drop or `@unique` ownership semantics")
+                continue
+            }
+            let visited = DomainVec[u32].with_capacity(8)
+            visited.push(td.type_id)
+            let mut failed_msg = ""
+            if td.kind == HIR_TY_STRUCT {
+                for fi in 0..hir_i64(td.field_len) {
+                    let fd = hir.fields.index_get(hir_i64(td.field_start) + fi)
+                    if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
+                    if !lw_type_is_bitwise_copy(hir, fd.type_id, 0, visited) {
+                        failed_msg = "field `" + hir.pool.sym_text(fd.name_sym) + "` of type `" +
+                            hir.pool.canonical_type_key(fd.type_id) + "` is not BitwiseCopy"
+                        break
+                    }
+                }
+            } else if td.kind == HIR_TY_ENUM {
+                for vi in 0..hir_i64(td.variant_len) {
+                    let vd = hir.variants.index_get(hir_i64(td.variant_start) + vi)
+                    for pi in 0..hir_i64(vd.payload_len) {
+                        let pty = hir.extra_u32.index_get(hir_i64(vd.payload_start) + pi)
+                        if !lw_type_is_bitwise_copy(hir, pty, 0, visited) {
+                            failed_msg = "variant payload of type `" + hir.pool.canonical_type_key(pty) + "` is not BitwiseCopy"
+                            break
+                        }
+                    }
+                    if !str_eq(failed_msg, "") { break }
+                }
+            } else {
+                failed_msg = "unsupported type kind for BitwiseCopy"
+            }
+            visited.destroy()
+            if !str_eq(failed_msg, "") {
+                let _ = hir.attributes.insert("$bad_lw$" + hir_fmt_i64(hir_i64(im.def_id)), "1")
+                hir.diags.error("E0946", im.span,
+                    "cannot derive BitwiseCopy for `" + td_name + "`: " + failed_msg)
+            }
+        } else if str_eq(tname, "AnyBitPattern") {
+            if td.kind != HIR_TY_STRUCT {
+                let _ = hir.attributes.insert("$bad_lw$" + hir_fmt_i64(hir_i64(im.def_id)), "1")
+                hir.diags.error("E0946", im.span,
+                    "cannot derive AnyBitPattern for `" + td_name + "`: only structs with `@repr(.c)` are supported")
+                continue
+            }
+            if (td.cbpir_flags & (CBPIR_TYF_STRUCT_C | CBPIR_TYF_PACKED | CBPIR_TYF_TRANSPARENT)) == 0 {
+                let _ = hir.attributes.insert("$bad_lw$" + hir_fmt_i64(hir_i64(im.def_id)), "1")
+                hir.diags.error("E0946", im.span,
+                    "cannot derive AnyBitPattern for `" + td_name + "`: add `@repr(.c)`")
+                continue
+            }
+            let visited = DomainVec[u32].with_capacity(8)
+            visited.push(td.type_id)
+            let mut failed_ty = ""
+            for fi in 0..hir_i64(td.field_len) {
+                let fd = hir.fields.index_get(hir_i64(td.field_start) + fi)
+                if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
+                if !lw_type_is_any_bit_pattern(hir, fd.type_id, 0, visited) {
+                    failed_ty = hir.pool.canonical_type_key(fd.type_id)
+                    break
+                }
+            }
+            visited.destroy()
+            if !str_eq(failed_ty, "") {
+                let _ = hir.attributes.insert("$bad_lw$" + hir_fmt_i64(hir_i64(im.def_id)), "1")
+                hir.diags.error("E0946", im.span,
+                    "cannot derive AnyBitPattern for `" + td_name + "`: field of type `" + failed_ty + "` does not allow arbitrary bit patterns")
+            }
+        } else if str_eq(tname, "NoPadding") {
+            if td.kind != HIR_TY_STRUCT {
+                let _ = hir.attributes.insert("$bad_lw$" + hir_fmt_i64(hir_i64(im.def_id)), "1")
+                hir.diags.error("E0946", im.span,
+                    "cannot derive NoPadding for `" + td_name + "`: only structs with `@repr(.c)` are supported")
+                continue
+            }
+            if (td.cbpir_flags & (CBPIR_TYF_STRUCT_C | CBPIR_TYF_PACKED | CBPIR_TYF_TRANSPARENT)) == 0 {
+                let _ = hir.attributes.insert("$bad_lw$" + hir_fmt_i64(hir_i64(im.def_id)), "1")
+                hir.diags.error("E0946", im.span,
+                    "cannot derive NoPadding for `" + td_name + "`: add `@repr(.c)`")
+                continue
+            }
+            let packed = (td.cbpir_flags & CBPIR_TYF_PACKED) != 0
+            let transparent = (td.cbpir_flags & CBPIR_TYF_TRANSPARENT) != 0
+            let mut max_align: i64 = if !transparent && td.align > 0 { hir_i64(td.align) } else { 1 }
+            let mut cursor: i64 = 0
+            let mut sum_sizes: i64 = 0
+            let mut has_param = false
+            let mut bad_reason = ""
+            let visited = DomainVec[u32].with_capacity(8)
+            visited.push(td.type_id)
+            for fi in 0..hir_i64(td.field_len) {
+                let fd = hir.fields.index_get(hir_i64(td.field_start) + fi)
+                if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
+                if !lw_type_is_no_padding(hir, ctx.target, fd.type_id, 0, visited) {
+                    bad_reason = "contains padding (field `" + hir.pool.sym_text(fd.name_sym) + "` of type `" +
+                        hir.pool.canonical_type_key(fd.type_id) + "`)"
+                    break
+                }
+                if lw_type_has_param(hir, fd.type_id, 0) {
+                    has_param = true
+                    continue
+                }
+                let (fs, natural) = builtin_layout_of_target(hir, ctx.target, fd.type_id, 0)
+                if natural <= 0 {
+                    bad_reason = "contains padding"
+                    break
+                }
+                let mut fa = if packed && !transparent { 1 } else { natural }
+                if !transparent && hir_i64(fd.align) > fa { fa = hir_i64(fd.align) }
+                if transparent && fs == 0 { fa = 1 }
+                if fa > max_align { max_align = fa }
+                let aligned = builtin_align_up(cursor, fa)
+                if aligned != cursor {
+                    bad_reason = "contains padding before field `" + hir.pool.sym_text(fd.name_sym) + "`"
+                    break
+                }
+                cursor = aligned + fs
+                sum_sizes += fs
+            }
+            visited.destroy()
+            if str_eq(bad_reason, "") && !has_param && builtin_align_up(cursor, max_align) != sum_sizes {
+                bad_reason = "contains padding"
+            }
+            if !str_eq(bad_reason, "") {
+                let _ = hir.attributes.insert("$bad_lw$" + hir_fmt_i64(hir_i64(im.def_id)), "1")
+                hir.diags.error("E0946", im.span,
+                    "cannot derive NoPadding for `" + td_name + "`: type " + bad_reason)
+            }
+        }
+    }
+}
+
 pub fn validate_transparent_structs(hir: TypedHir, ctx: HirResolveContext) -> void {
     for i in 0..hir.types.len() {
         let td = hir.types.index_get(i)
@@ -651,7 +1008,7 @@ fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hi
     }
 
     let mut ret_ty: TypeId = HIR_TID_VOID
-    let mut flags: u16 = HIR_EFLAG_BUILTIN
+    let mut flags: u32 = HIR_EFLAG_BUILTIN
     if is_typed_hole {
         if a_len > 1 {
             hir.diags.error("E0202", node.span, bname + " expects at most one String message argument")
@@ -1377,7 +1734,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                     if rtr.kind == HIR_TY_UNKNOWN || (rtr.kind == HIR_TY_PARAM && str_eq(hir.pool.sym_text(rtr.name_sym), "Self")) {
                         ret_ty = static_owner_tid
                     }
-                    let mut stfl: u16 = HIR_EFLAG_TRAIT_METHOD
+                    let mut stfl: u32 = HIR_EFLAG_TRAIT_METHOD
                     if st.unsafe_mem_level == st.closure_level { stfl = stfl | HIR_EFLAG_CALL_LOCAL_UNSAFE }
                     if args_out.len() >= 1 && hir_ret_type_is_borrowed_slice(hir, ret_ty) &&
                        hir_trait_call_has_borrowable_arg(hir, tm_idx, args_out) {
@@ -1702,7 +2059,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 } else { tm.ret_type }
                 let tm_ret_kind = hir.pool.type_row(tm_ret_ty).kind
                 let dyn_sync_ok = tm.is_no_suspend || (tm.effects_of_param_mask != 0 && tm_cb_susp_mask == 0)
-                let mut tfl: u16 = if rrow.kind == HIR_TY_DYN && dyn_sync_ok { HIR_EFLAG_TRAIT_METHOD | HIR_EFLAG_DYN_SYNC } else { HIR_EFLAG_TRAIT_METHOD }
+                let mut tfl: u32 = if rrow.kind == HIR_TY_DYN && dyn_sync_ok { HIR_EFLAG_TRAIT_METHOD | HIR_EFLAG_DYN_SYNC } else { HIR_EFLAG_TRAIT_METHOD }
                 if cur_st.unsafe_mem_level == cur_st.closure_level { tfl = tfl | HIR_EFLAG_CALL_LOCAL_UNSAFE }
                 if (tm.has_self && (hir_type_contains_mut_slice_call(hir, tm_ret_ty, 0) ||
                     (tm_ret_kind == HIR_TY_SLICE && (str_eq(mname, "as_slice") || str_eq(mname, "as_bytes"))) ||
@@ -2636,7 +2993,7 @@ fn check_indirect_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
     }
 
     let ret_ty = if is_callable { crow.first } else { HIR_TID_UNKNOWN }
-    let mut cflags: u16 = HIR_EFLAG_NONE
+    let mut cflags: u32 = HIR_EFLAG_NONE
     if args_out.len() >= 1 && hir_ret_type_is_borrowed_slice(hir, ret_ty) &&
        hir_call_has_borrowable_arg(hir, HIR_NONE, args_out) {
         cflags = cflags | HIR_EFLAG_BORROW_LOAN
@@ -2656,7 +3013,7 @@ pub fn hir_implicit_mut_kind(kind: u8) -> bool {
 
 // POLY_WITNESS is call-only. On place expressions retain the distinction
 // between an inferred mutable parameter and an explicit `mut` argument.
-pub const HIR_EFLAG_IMPLICIT_MUT_PLACE: u16 = HIR_EFLAG_POLY_WITNESS
+pub const HIR_EFLAG_IMPLICIT_MUT_PLACE: u32 = HIR_EFLAG_POLY_WITNESS
 
 fn mark_mut_argument(hir: TypedHir, eid: ExprId, is_explicit: bool) {
     let mut es = hir.exprs
@@ -3566,6 +3923,9 @@ fn comparison_bound_depth(hir: TypedHir, ctx: HirResolveContext, caller_fn_id: D
                 }
             }
             if im_matches {
+                if hir.attributes.contains("$bad_lw$" + hir_fmt_i64(hir_i64(im.def_id))) {
+                    return false
+                }
                 return true
             }
         }
@@ -3574,6 +3934,8 @@ fn comparison_bound_depth(hir: TypedHir, ctx: HirResolveContext, caller_fn_id: D
 
     let tr = hir.traits.index_get(hir_i64(trait_id))
     let tr_name = hir.pool.sym_text(tr.name_sym)
+    let short_tr_name = hir_last_dot_segment(tr_name)
+    let is_layout_witness = tr.method_len == 0 && is_layout_witness_trait_name(tr_name)
     let target_is_imported_nominal = target_def_id != HIR_NONE && hir_i64(target_def_id) < hir.types.len() &&
         (hir.types.index_get(hir_i64(target_def_id)).is_imported ||
          (arow.pkg_sym != HIR_NONE && !str_eq(hir.pool.sym_text(arow.pkg_sym), hir.module.pkg_name)))
@@ -3583,7 +3945,7 @@ fn comparison_bound_depth(hir: TypedHir, ctx: HirResolveContext, caller_fn_id: D
     // hydrated conditional impl for this target already failed its bounds,
     // or the trait is `Clone`, or both trait and nominal come from the same
     // imported package (whose impls are already hydrated).
-    let is_clone_trait = str_eq(tr_name, "Clone") || str_eq(hir_last_dot_segment(tr_name), "Clone")
+    let is_clone_trait = str_eq(tr_name, "Clone") || str_eq(short_tr_name, "Clone")
     let tr_pkg = hir.attributes.get("$tr_pkg$" + hir_fmt_i64(hir_i64(trait_id))) ?? ""
     let target_pkg = if arow.pkg_sym != HIR_NONE { hir.pool.sym_text(arow.pkg_sym) } else { "" }
     let same_imported_pkg = !str_eq(tr_pkg, "") && str_eq(tr_pkg, target_pkg)
@@ -3594,17 +3956,17 @@ fn comparison_bound_depth(hir: TypedHir, ctx: HirResolveContext, caller_fn_id: D
         if target.kind == HIR_TY_STRUCT && (target.sema_flags & HIR_TSEMA_OPEN) != 0 { return false }
     }
     if !saw_rejected_conditional_impl && tr.is_imported && target_is_imported_nominal &&
-       !is_clone_trait && !same_imported_pkg { return true }
+       !is_clone_trait && !is_layout_witness && !same_imported_pkg { return true }
 
     // Built-in layout witness traits (`BitwiseCopy`, `AnyBitPattern`, `NoPadding`)
     // follow structural axioms for non-nominal built-in types and never fall back
-    // to the permissive `tr.is_imported` rule for primitives or local structs.
-    if tr.method_len == 0 && (str_eq(tr_name, "BitwiseCopy") || str_eq(tr_name, "AnyBitPattern") || str_eq(tr_name, "NoPadding")) {
-        if str_eq(tr_name, "BitwiseCopy") {
+    // to the permissive `tr.is_imported` rule for primitives or structs.
+    if is_layout_witness {
+        if str_eq(short_tr_name, "BitwiseCopy") {
             if actual_ty == HIR_TID_VOID || actual_ty == HIR_TID_BOOL || actual_ty == HIR_TID_CHAR ||
                hir.pool.is_int(actual_ty) || hir.pool.is_float(actual_ty) ||
                arow.kind == HIR_TY_PTR || arow.kind == HIR_TY_PTR_MUT ||
-               arow.kind == HIR_TY_FNPTR || arow.kind == HIR_TY_FIELD_PROJ {
+               (arow.kind == HIR_TY_FNPTR && (arow.sema_flags & HIR_TSEMA_COPY) != 0) || arow.kind == HIR_TY_FIELD_PROJ {
                 return true
             }
             if arow.kind == HIR_TY_ARRAY || arow.kind == HIR_TY_OPT {
@@ -3625,19 +3987,18 @@ fn comparison_bound_depth(hir: TypedHir, ctx: HirResolveContext, caller_fn_id: D
                 }
                 return true
             }
-            // Non-rejected imported nominals were already accepted above.
-            return !saw_rejected_conditional_impl && tr.is_imported && target_is_imported_nominal
+            return false
         }
-        if str_eq(tr_name, "AnyBitPattern") {
+        if str_eq(short_tr_name, "AnyBitPattern") {
             if actual_ty == HIR_TID_VOID || hir.pool.is_int(actual_ty) || hir.pool.is_float(actual_ty) {
                 return true
             }
             if arow.kind == HIR_TY_ARRAY {
                 return comparison_bound_depth(hir, ctx, caller_fn_id, is_impl_owner, arow.first, trait_id, depth + 1, active)
             }
-            return !saw_rejected_conditional_impl && tr.is_imported && target_is_imported_nominal
+            return false
         }
-        if str_eq(tr_name, "NoPadding") {
+        if str_eq(short_tr_name, "NoPadding") {
             if actual_ty == HIR_TID_VOID || actual_ty == HIR_TID_BOOL || actual_ty == HIR_TID_CHAR ||
                hir.pool.is_int(actual_ty) || hir.pool.is_float(actual_ty) ||
                arow.kind == HIR_TY_PTR || arow.kind == HIR_TY_PTR_MUT || arow.kind == HIR_TY_FNPTR {
@@ -3646,7 +4007,7 @@ fn comparison_bound_depth(hir: TypedHir, ctx: HirResolveContext, caller_fn_id: D
             if arow.kind == HIR_TY_ARRAY {
                 return comparison_bound_depth(hir, ctx, caller_fn_id, is_impl_owner, arow.first, trait_id, depth + 1, active)
             }
-            return !saw_rejected_conditional_impl && tr.is_imported && target_is_imported_nominal
+            return false
         }
     }
 
@@ -4063,6 +4424,9 @@ fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, calle
                 }
             }
             if im_matches {
+                if hir.attributes.contains("$bad_lw$" + hir_fmt_i64(hir_i64(im.def_id))) {
+                    return false
+                }
                 return true
             }
         }
@@ -4071,6 +4435,8 @@ fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, calle
 
     let tr = hir.traits.index_get(hir_i64(trait_id))
     let tr_name = hir.pool.sym_text(tr.name_sym)
+    let short_tr_name = hir_last_dot_segment(tr_name)
+    let is_layout_witness = tr.method_len == 0 && is_layout_witness_trait_name(tr_name)
     // Compatibility recovery for incomplete exports is not a witness for a
     // projection, including transitively required supertraits.
     let target_is_imported_nominal = !strict && target_def_id != HIR_NONE && hir_i64(target_def_id) < hir.types.len() &&
@@ -4082,7 +4448,7 @@ fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, calle
     // hydrated conditional impl for this target already failed its bounds,
     // or the trait is `Clone` or standard `Default`, or both trait and nominal come from the same
     // imported package (whose impls are already hydrated).
-    let is_clone_trait = str_eq(tr_name, "Clone") || str_eq(hir_last_dot_segment(tr_name), "Clone")
+    let is_clone_trait = str_eq(tr_name, "Clone") || str_eq(short_tr_name, "Clone")
     let is_std_default = (ctx.trait_by_name.get("std.derive.Default") ?? HIR_NONE) == trait_id
     let tr_pkg = hir.attributes.get("$tr_pkg$" + hir_fmt_i64(hir_i64(trait_id))) ?? ""
     let target_pkg = if arow.pkg_sym != HIR_NONE { hir.pool.sym_text(arow.pkg_sym) } else { "" }
@@ -4094,13 +4460,13 @@ fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, calle
         if target.kind == HIR_TY_STRUCT && (target.sema_flags & HIR_TSEMA_OPEN) != 0 { return false }
     }
     if !saw_rejected_conditional_impl && tr.is_imported && target_is_imported_nominal &&
-       !is_clone_trait && !is_std_default && tr_pkg != "std.cmp" && tr_pkg != "std.hash" && !same_imported_pkg { return true }
+       !is_clone_trait && !is_std_default && !is_layout_witness && tr_pkg != "std.cmp" && tr_pkg != "std.hash" && !same_imported_pkg { return true }
 
     // Built-in layout witness traits (`BitwiseCopy`, `AnyBitPattern`, `NoPadding`)
     // follow structural axioms for non-nominal built-in types and never fall back
-    // to the permissive `tr.is_imported` rule for primitives or local structs.
-    if tr.method_len == 0 && (str_eq(tr_name, "BitwiseCopy") || str_eq(tr_name, "AnyBitPattern") || str_eq(tr_name, "NoPadding")) {
-        if str_eq(tr_name, "BitwiseCopy") {
+    // to the permissive `tr.is_imported` rule for primitives or structs.
+    if is_layout_witness {
+        if str_eq(short_tr_name, "BitwiseCopy") {
             if actual_ty == HIR_TID_VOID || actual_ty == HIR_TID_BOOL || actual_ty == HIR_TID_CHAR ||
                hir.pool.is_int(actual_ty) || hir.pool.is_float(actual_ty) ||
                arow.kind == HIR_TY_PTR || arow.kind == HIR_TY_PTR_MUT ||
@@ -4125,19 +4491,18 @@ fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, calle
                 }
                 return true
             }
-            // Non-rejected imported nominals were already accepted above.
-            return !saw_rejected_conditional_impl && tr.is_imported && target_is_imported_nominal
+            return false
         }
-        if str_eq(tr_name, "AnyBitPattern") {
+        if str_eq(short_tr_name, "AnyBitPattern") {
             if actual_ty == HIR_TID_VOID || hir.pool.is_int(actual_ty) || hir.pool.is_float(actual_ty) {
                 return true
             }
             if arow.kind == HIR_TY_ARRAY {
                 return type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, impl_id, arow.first, trait_id, depth + 1, active, strict)
             }
-            return !saw_rejected_conditional_impl && tr.is_imported && target_is_imported_nominal
+            return false
         }
-        if str_eq(tr_name, "NoPadding") {
+        if str_eq(short_tr_name, "NoPadding") {
             if actual_ty == HIR_TID_VOID || actual_ty == HIR_TID_BOOL || actual_ty == HIR_TID_CHAR ||
                hir.pool.is_int(actual_ty) || hir.pool.is_float(actual_ty) ||
                arow.kind == HIR_TY_PTR || arow.kind == HIR_TY_PTR_MUT || arow.kind == HIR_TY_FNPTR {
@@ -4146,7 +4511,7 @@ fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, calle
             if arow.kind == HIR_TY_ARRAY {
                 return type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, impl_id, arow.first, trait_id, depth + 1, active, strict)
             }
-            return !saw_rejected_conditional_impl && tr.is_imported && target_is_imported_nominal
+            return false
         }
     }
 
@@ -5026,7 +5391,7 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         ret_ty = hir_subst_type_list_at(hir, mf.ret_type, targs, node.span)
     }
     if has_assocs { let _ = infer_call_assoc_equalities(hir, ctx, cur_st.fn_def_id, method_fid, targs, node.span, false) }
-    let mut cflags: u16 = if mf.is_generic { HIR_EFLAG_POLY_WITNESS } else { HIR_EFLAG_NONE }
+    let mut cflags: u32 = if mf.is_generic { HIR_EFLAG_POLY_WITNESS } else { HIR_EFLAG_NONE }
 
     let total_params = hir_i64(mf.param_len)
     let has_fixed_sig = hir_i64(mf.param_start) + total_params <= hir.params.len()
@@ -5406,7 +5771,7 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         hir_record_call_edge_in_state(hir, cur_st, fid, node.span)
     }
 
-    let mut cflags: u16 = HIR_EFLAG_NONE
+    let mut cflags: u32 = HIR_EFLAG_NONE
     if f.is_generic { cflags = cflags | HIR_EFLAG_POLY_WITNESS }
     if any_callback_loan { cflags = cflags | HIR_EFLAG_CALLBACK_LOAN }
     if args_out.len() >= 1 && hir_ret_type_is_borrowed_slice(hir, ret_ty) &&
