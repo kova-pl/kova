@@ -1,4 +1,5 @@
 #include "rt_sched_tpc.h"
+#include "kova/runtime/rt_conc.h"
 #undef NDEBUG
 #include <assert.h>
 #include <stdio.h>
@@ -158,6 +159,38 @@ static void completed_ok(void* arg, keel_io_err_t status) {
     ++*(unsigned*)arg;
 }
 
+static unsigned canceled_count;
+
+static void canceled_in_order(void* arg, keel_io_err_t status) {
+    assert(status == KEEL_IO_CANCELED);
+    assert((uintptr_t)arg == canceled_count);
+    ++canceled_count;
+}
+
+static void cancellation_fifo(void) {
+    enum { TOTAL = 160 };
+    keel_reactor_t* r = kova_reactor_local_create();
+    assert(r);
+    keel_cancel_state_t cancel[TOTAL];
+    keel_reactor_timer_t* timers[TOTAL];
+    for (uintptr_t i = 0; i < TOTAL; ++i) {
+        keel_cancel_init(cancel+i, NULL, 0);
+        assert(!keel_reactor_sleep_async(r, 60000000000ULL, cancel+i,
+                                         canceled_in_order, (void*)i, timers+i));
+        assert(timers[i]);
+        keel_cancel_trigger(cancel+i);
+        // Keep an older suffix pending as each new burst arrives.
+        if ((i+1) % 40 == 0) {
+            assert(kova_reactor_local_turn(r, 0));
+            assert(canceled_count == (i+1) / 40 * 32);
+        }
+    }
+    assert(kova_reactor_local_turn(r, 0));
+    assert(canceled_count == TOTAL);
+    for (unsigned i = 0; i < TOTAL; ++i) keel_reactor_timer_release(timers[i]);
+    keel_reactor_destroy(r);
+}
+
 static void bounded_expiry(void) {
     keel_reactor_t* r = kova_reactor_local_create();
     assert(r);
@@ -249,6 +282,7 @@ int main(void) {
     assert(calls == 70);
     kova_tpc_release_endpoint(shard);
     keel_local_sched_destroy(owner);
+    cancellation_fifo();
     bounded_expiry();
 #ifndef _WIN32
     deadline_before_readiness();

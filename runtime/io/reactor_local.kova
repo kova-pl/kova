@@ -47,23 +47,51 @@ fn dispatch_local_ready(shard: *mut Shard, ready: i32, storage: *mut PollStorage
     }
 }
 
+// Producers prepend under the shard gate. Reverse only the new prefix
+// and append it behind the previous FIFO. complete has detached each
+// wait from its watch, so the FIFO head can keep its tail in watch_prev.
+// Keep the whole suffix reachable via wake_next for finish_driver.
+fn take_cancellations(shard: *mut Shard, batch: *mut *mut ReactorWait) {
+    unsafe {
+        let mut head = (*shard).canceled
+        if builtin.addr(head) == 0 { return }
+        let mut tail = head
+        let mut incoming = nil[ReactorWait]()
+        while builtin.addr(head) != 0 && builtin.addr((*head).watch_prev) == 0 {
+            let next = (*head).wake_next
+            (*head).wake_next = incoming
+            incoming = head
+            head = next
+        }
+        if builtin.addr(head) == 0 {
+            head = incoming
+        } else {
+            let old_tail = (*head).watch_prev
+            (*head).watch_prev = nil[ReactorWait]()
+            if builtin.addr(incoming) == 0 { tail = old_tail }
+            else { (*old_tail).wake_next = incoming }
+        }
+        let mut last = head
+        let mut count = 1
+        while count < 32 && builtin.addr((*last).wake_next) != 0 {
+            last = (*last).wake_next
+            count += 1
+        }
+        let rest = (*last).wake_next
+        if builtin.addr(rest) != 0 { (*rest).watch_prev = tail }
+        put[*mut ReactorWait](builtin.addr(shard) + SHARD_CANCELED, rest)
+        (*last).wake_next = *batch
+        *batch = head
+    }
+}
+
 // kqueue/epoll polls one bounded batch and appends unique ready waiters
 // directly to the shard-local ready chain. A watch that reports read and
 // write readiness in the same batch is delivered once with the merged mask.
 fn local_batch(shard: *mut Shard, limit_ns: u64, batch: *mut *mut ReactorWait,
                storage: *mut PollStorage) -> bool {
     unsafe {
-        // Leave the undelivered suffix linked for the next turn.
-        let mut pending = (*shard).canceled
-        let mut count = 0
-        while builtin.addr(pending) != 0 && count < 32 {
-            let next = (*pending).wake_next
-            (*pending).wake_next = *batch
-            *batch = pending
-            pending = next
-            count += 1
-        }
-        put[*mut ReactorWait](builtin.addr(shard) + SHARD_CANCELED, pending)
+        take_cancellations(shard, batch)
         expire_local(shard, batch)
         let now = keel_monotonic_now_ns()
         let first = (*shard).timers
