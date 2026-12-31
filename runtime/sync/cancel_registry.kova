@@ -3,7 +3,7 @@
 package rt.sync.cancel_registry
 
 import rt.atomic.{kova_atomic_try_acquire_i32, atomic_load_usize, atomic_store_usize, atomic_fence_seq_cst}
-import rt.sync.cancel_layout.{KovaCancelHeader, KovaCancelStorage}
+import rt.sync.cancel_layout.{KovaCancelFlags, KovaCancelHeader, KovaCancelStorage}
 import rt.sync.legacy_wait_queue.{KovaLegacyWaitQueue, kova_wait_queue_empty, kova_wait_queue_wake_detached}
 import rt.sync.storage.{CANCEL_SHARDS, CancelShard, cancel_shard_at}
 import rt.sync.os_mutex.{keel_os_mutex_lock, keel_os_mutex_unlock}
@@ -114,17 +114,31 @@ fn parent_of(state: usize) -> usize {
     return if header.flags.shielded { 0 } else { header.parent }
 }
 
+// Load ONLY immutable shielded (+1) and parent (+16) fields directly so root_of
+// never copies the mutable canceled byte (+0) before acquiring the shard gate.
+fn cancel_shielded_at(state: usize) -> bool {
+    return unsafe { *ptr.from_addr[*const bool](state + (builtin.size_of[bool]() as usize)) }
+}
+
+fn cancel_parent_at(state: usize) -> usize {
+    let flags_end = builtin.size_of[KovaCancelFlags]() as usize
+    let i64_mask = (builtin.align_of[i64]() as usize) - 1
+    let deadline_off = (flags_end + i64_mask) & ~i64_mask
+    let deadline_end = deadline_off + (builtin.size_of[i64]() as usize)
+    let ptr_mask = (builtin.align_of[usize]() as usize) - 1
+    let parent_off = (deadline_end + ptr_mask) & ~ptr_mask
+    return unsafe { *ptr.from_addr[*const usize](state + parent_off) }
+}
+
 // Route every unshielded descendant to its immutable root's shard so tree
 // link/prune/propagate stay strictly inside one shard gate with zero nesting.
 fn root_of(state: usize) -> usize {
     let mut current = state
-    unsafe {
-        while current != 0 {
-            let header = *ptr.from_addr[*const KovaCancelHeader](current)
-            let next = if header.flags.shielded { 0 } else { header.parent }
-            if next == 0 { return current }
-            current = next
-        }
+    while current != 0 {
+        if cancel_shielded_at(current) { return current }
+        let next = cancel_parent_at(current)
+        if next == 0 { return current }
+        current = next
     }
     return 0
 }

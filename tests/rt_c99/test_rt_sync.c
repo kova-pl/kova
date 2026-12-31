@@ -3606,6 +3606,66 @@ static void test_sharded_cancel_stress_and_throughput(void) {
     keel_sl_sched_destroy(sched);
 }
 
+typedef struct {
+    keel_cancel_state_t tokens[8];
+    keel_exec_rec_t* exec;
+    TestSemaphore ready;
+    TEST_ATOMIC(int) cancel_issued;
+    TEST_ATOMIC(int) hits[8];
+} CarrierScanRaceArg;
+
+static void carrier_scan_race_task(void* raw) {
+    CarrierScanRaceArg* arg = (CarrierScanRaceArg*)raw;
+    arg->exec = keel_task_current_exec();
+    CHECK(0, arg->exec != NULL);
+    keel_cancel_subscription_t* subs[8];
+    memset(subs, 0, sizeof(subs));
+    test_semaphore_post(&arg->ready);
+    /* Attach across 8 distinct tokens (likely distinct shards) concurrently with cancel scan. */
+    for (int i = 0; i < 8; ++i) {
+        subs[i] = keel_cancel_subscribe(&arg->tokens[i], count_cancel, &arg->hits[i]);
+    }
+    const uint64_t dl = keel_monotonic_now_ns() + 5000000000ULL;
+    while (!test_load(&arg->cancel_issued) && keel_monotonic_now_ns() < dl) {
+        keel_carrier_spin_yield();
+    }
+    for (int i = 0; i < 8; ++i) {
+        if (subs[i]) {
+            keel_cancel_unsubscribe(subs[i]);
+        }
+        /* Every subscription attached before or during carrier cancel must observe hit == 1. */
+        CHECK(0, test_load(&arg->hits[i]) == 1);
+    }
+}
+
+static void carrier_scan_race_canceller(void* raw) {
+    CarrierScanRaceArg* arg = (CarrierScanRaceArg*)raw;
+    CHECK(0, test_semaphore_wait(&arg->ready, (uint64_t)after(5 * second)));
+    keel_task_cancel_exec(arg->exec);
+    test_store(&arg->cancel_issued, 1);
+}
+
+static void test_sharded_cancel_carrier_attach_vs_scan_race(void) {
+    keel_ws_sched_t* ws = keel_ws_sched_create(2, 0);
+    CHECK(0, ws != NULL);
+    for (int round = 0; round < 64; ++round) {
+        CarrierScanRaceArg arg;
+        memset(&arg, 0, sizeof(arg));
+        for (int i = 0; i < 8; ++i) {
+            keel_cancel_init(&arg.tokens[i], NULL, 0);
+            test_init(&arg.hits[i], 0);
+        }
+        test_semaphore_init(&arg.ready);
+        test_init(&arg.cancel_issued, 0);
+        keel_os_thread_t canceller = start_thread(carrier_scan_race_canceller, &arg);
+        SPAWN_WS(0, ws, carrier_scan_race_task, &arg);
+        WS_IDLE(0, ws, after(5 * second));
+        keel_os_thread_join(canceller);
+        test_semaphore_destroy(&arg.ready);
+    }
+    keel_ws_sched_destroy(ws);
+}
+
 int main(void) {
     const char* selected = getenv("KOVA_SYNC_TEST");
     if (selected && strcmp(selected, "select_budget") == 0) {
@@ -3618,6 +3678,7 @@ int main(void) {
     }
     if (selected && strcmp(selected, "cancel_shard") == 0) {
         test_sharded_cancel_stress_and_throughput();
+        test_sharded_cancel_carrier_attach_vs_scan_race();
         return 0;
     }
     if (selected && strcmp(selected, "m5_bug4") == 0) {
@@ -3663,5 +3724,6 @@ int main(void) {
     test_stackless_completion_wait_task_cancel();
     test_stackless_cancel_current_visible_under_race();
     test_sharded_cancel_stress_and_throughput();
+    test_sharded_cancel_carrier_attach_vs_scan_race();
     return 0;
 }
