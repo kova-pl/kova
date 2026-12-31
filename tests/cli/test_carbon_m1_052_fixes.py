@@ -152,6 +152,7 @@ fn main() {
             ("rem_eq_zero", "let mut v: i64 = 10\n    v %= zero", "division by zero"),
             ("div_eq_overflow", "let mut v: i64 = i64_min\n    v /= neg_one", "integer overflow"),
             ("rem_eq_overflow", "let mut v: i64 = i64_min\n    v %= neg_one", "integer overflow"),
+            ("neg_overflow", "let _v: i64 = -i64_min", "integer negation overflow"),
         )
         with tempfile.TemporaryDirectory(prefix="m1_bug9_") as td:
             root = Path(td)
