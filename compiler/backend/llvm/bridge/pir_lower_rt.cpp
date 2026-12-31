@@ -210,7 +210,7 @@ void PirLowerer::apply_runtime_fn_attrs(llvm::Function* fn, llvm::StringRef name
         fn->arg_size() > 0 && fn->hasParamAttribute(0, llvm::Attribute::StructRet);
     bool known_runtime = false;
 
-    if (name == "keel_trap_with_kind" || name == "keel_trap") {
+    if (cbpir_is_canonical_trap_name(std::string_view(name.data(), name.size()))) {
         known_runtime = true;
         fn->addFnAttr(llvm::Attribute::Cold); fn->addFnAttr(llvm::Attribute::NoReturn); fn->addFnAttr(llvm::Attribute::NoUnwind);
     } else if (name == "keel_obs_record_err_origin" || name == "keel_obs_record_err_propagation") {

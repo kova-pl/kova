@@ -171,58 +171,34 @@ void PirLowerer::emit_store_val(FnCtx& fctx, llvm::Value* val, llvm::Value* dst_
 }
 
 bool PirLowerer::validate_tables(std::string& err) {
-    auto fail = [&](const char* message) {
-        err = message;
-        return false;
-    };
-    if (view_.header->entry_fn_id != CBPIR_NONE && view_.header->entry_fn_id >= view_.func_count)
-        return fail("cbpir: entry_fn_id out of bounds");
-    for (size_t i = 0; i < view_.sym_count; ++i) {
-        const auto& s = view_.syms[i];
-        if (static_cast<size_t>(s.str_off) + static_cast<size_t>(s.str_len) > view_.strtab_len)
-            return fail("cbpir: symbol string slice out of bounds");
-    }
+    auto fail = [&](const char* m) { err = m; return false; };
+    if (view_.header->entry_fn_id != CBPIR_NONE && view_.header->entry_fn_id >= view_.func_count) return fail("cbpir: entry_fn_id out of bounds");
+    for (size_t i = 0; i < view_.sym_count; ++i)
+        if (static_cast<size_t>(view_.syms[i].str_off) + view_.syms[i].str_len > view_.strtab_len) return fail("cbpir: symbol string slice out of bounds");
     for (size_t i = 0; i < view_.func_count; ++i) {
         const auto& f = view_.funcs[i];
-        if (static_cast<size_t>(f.params_start) + static_cast<size_t>(f.params_len) > view_.field_count)
-            return fail("cbpir: function params out of bounds");
-        if (f.pod_index != CBPIR_NONE && f.pod_index >= view_.pod_count)
-            return fail("cbpir: function pod_index out of bounds");
-        if (f.tls_dtor_fn != CBPIR_NONE && f.tls_dtor_fn >= view_.func_count)
-            return fail("cbpir: function tls_dtor_fn out of bounds");
+        if (static_cast<size_t>(f.params_start) + f.params_len > view_.field_count) return fail("cbpir: function params out of bounds");
+        if (f.pod_index != CBPIR_NONE && f.pod_index >= view_.pod_count) return fail("cbpir: function pod_index out of bounds");
+        if (f.tls_dtor_fn != CBPIR_NONE && f.tls_dtor_fn >= view_.func_count) return fail("cbpir: function tls_dtor_fn out of bounds");
     }
-    for (size_t i = 0; i < view_.global_count; ++i) {
-        const auto& g = view_.globals[i];
-        if (static_cast<size_t>(g.extra_start) + static_cast<size_t>(g.extra_len) > view_.extra_u32_count)
-            return fail("cbpir: global extra_u32 range out of bounds");
-    }
+    for (size_t i = 0; i < view_.global_count; ++i)
+        if (static_cast<size_t>(view_.globals[i].extra_start) + view_.globals[i].extra_len > view_.extra_u32_count) return fail("cbpir: global extra_u32 range out of bounds");
     for (size_t i = 0; i < view_.pod_count; ++i) {
         const auto& p = view_.pods[i];
-        if (p.fn_id >= view_.func_count)
-            return fail("cbpir: pod fn_id out of bounds");
-        if (static_cast<size_t>(p.blocks_start) + static_cast<size_t>(p.blocks_len) > view_.block_count)
-            return fail("cbpir: pod blocks out of bounds");
-        if (static_cast<size_t>(p.insts_start) + static_cast<size_t>(p.insts_len) > view_.inst_count)
-            return fail("cbpir: pod insts out of bounds");
-        if (p.blocks_len > 0u && p.entry_block >= p.blocks_len)
-            return fail("cbpir: pod entry_block out of bounds");
+        if (p.fn_id >= view_.func_count) return fail("cbpir: pod fn_id out of bounds");
+        if (static_cast<size_t>(p.blocks_start) + p.blocks_len > view_.block_count) return fail("cbpir: pod blocks out of bounds");
+        if (static_cast<size_t>(p.insts_start) + p.insts_len > view_.inst_count) return fail("cbpir: pod insts out of bounds");
+        if (p.blocks_len > 0u && p.entry_block >= p.blocks_len) return fail("cbpir: pod entry_block out of bounds");
     }
     for (size_t i = 0; i < view_.block_count; ++i) {
         const auto& b = view_.blocks[i];
-        if (static_cast<size_t>(b.insts_start) + static_cast<size_t>(b.insts_len) > view_.extra_u32_count)
-            return fail("cbpir: block inst list out of bounds");
-        if (static_cast<size_t>(b.cleanups_start) + static_cast<size_t>(b.cleanups_len) > view_.extra_u32_count)
-            return fail("cbpir: block cleanups list out of bounds");
+        if (static_cast<size_t>(b.insts_start) + b.insts_len > view_.extra_u32_count) return fail("cbpir: block inst list out of bounds");
+        if (static_cast<size_t>(b.cleanups_start) + b.cleanups_len > view_.extra_u32_count) return fail("cbpir: block cleanups list out of bounds");
     }
-    for (size_t i = 0; i < view_.inst_count; ++i) {
-        if (view_.insts[i].opcode >= CBPIR_OP_COUNT)
-            return fail("cbpir: instruction opcode out of range");
-    }
-    for (uint32_t fid : config_.shard_fns) {
-        if (fid == CBPIR_NONE) continue;
-        if (fid >= view_.func_count)
-            return fail("cbpir: shard_fn_id out of bounds");
-    }
+    for (size_t i = 0; i < view_.inst_count; ++i)
+        if (view_.insts[i].opcode >= CBPIR_OP_COUNT) return fail("cbpir: instruction opcode out of range");
+    for (uint32_t fid : config_.shard_fns)
+        if (fid != CBPIR_NONE && fid >= view_.func_count) return fail("cbpir: shard_fn_id out of bounds");
     return true;
 }
 
@@ -286,35 +262,17 @@ llvm::Type* PirLowerer::width_sym_to_type(uint32_t sym_id, uint32_t fallback_typ
     if (w == "i64" || w == "u64") return llvm::Type::getInt64Ty(ctx_);
     if (w == "isize" || w == "usize") return types_.word_type();
     if (w == "bool") return llvm::Type::getInt1Ty(ctx_);
-    if (fallback_type_id != CBPIR_NONE) return types_.get_type(fallback_type_id, err);
-    return llvm::Type::getInt64Ty(ctx_);
+    return fallback_type_id != CBPIR_NONE ? types_.get_type(fallback_type_id, err) : llvm::Type::getInt64Ty(ctx_);
 }
-
-bool PirLowerer::parse_tagged_args(uint32_t start, uint32_t word_len,
-                                   std::vector<TaggedArg>& out, std::string& err) {
+bool PirLowerer::parse_tagged_args(uint32_t start, uint32_t word_len, std::vector<TaggedArg>& out, std::string& err) {
     out.clear();
-    if (static_cast<size_t>(start) + static_cast<size_t>(word_len) > view_.extra_u32_count) {
-        err = "cbpir: tagged extra args out of bounds";
-        return false;
-    }
-    uint32_t i = 0;
-    while (i < word_len) {
+    if (static_cast<size_t>(start) + word_len > view_.extra_u32_count) { err = "cbpir: tagged extra args out of bounds"; return false; }
+    for (uint32_t i = 0; i < word_len;) {
         uint32_t tag = view_.extra_u32[start + i];
-        if (tag == CBPIR_XTAG_BINDING) {
-            if (i + 3u > word_len) {
-                err = "cbpir: truncated XTAG_BINDING";
-                return false;
-            }
-            out.push_back({tag, view_.extra_u32[start + i + 1u], view_.extra_u32[start + i + 2u]});
-            i += 3u;
-        } else {
-            if (i + 2u > word_len) {
-                err = "cbpir: truncated tagged arg";
-                return false;
-            }
-            out.push_back({tag, view_.extra_u32[start + i + 1u], CBPIR_NONE});
-            i += 2u;
-        }
+        uint32_t stride = (tag == CBPIR_XTAG_BINDING) ? 3u : 2u;
+        if (i + stride > word_len) { err = stride == 3u ? "cbpir: truncated XTAG_BINDING" : "cbpir: truncated tagged arg"; return false; }
+        out.push_back({tag, view_.extra_u32[start + i + 1u], stride == 3u ? view_.extra_u32[start + i + 2u] : CBPIR_NONE});
+        i += stride;
     }
     return true;
 }
@@ -439,21 +397,15 @@ OwnedCguAnalysis build_cgu_analysis(const CbpirView& v) {
                 if (uint32_t mfn = v.extra_u32[g.extra_start + mi]; mfn < fc)
                     out.flags[mfn] |= KOVA_CGU_AN_FLAG_ADDRESS_TAKEN | KOVA_CGU_AN_FLAG_VTABLE_TARGET;
     }
-    static constexpr std::string_view kSlSuf[] = {
-        "$sl_init_in_place", "$sl_raw_init", "$sl_sync_thunk", "$sl_destroy", "$sl_resume", "$sl_vinit", "$sl_init"};
     std::vector<std::vector<uint32_t>> sl_kids(fc);
     for (uint32_t i = 0; i < fc; ++i) {
         if ((v.funcs[i].flags & CBPIR_FN_SL_ENTRY) == 0u) continue;
-        std::string_view s = v.sym_str(v.funcs[i].name_sym);
-        for (std::string_view suf : kSlSuf) {
-            if (s.size() > suf.size() && s.substr(s.size() - suf.size()) == suf) {
-                if (auto it = sym_to_fn.find(s.substr(0, s.size() - suf.size())); it != sym_to_fn.end()) {
-                    out.sl_parent[i] = it->second;
-                    out.flags[it->second] |= KOVA_CGU_AN_FLAG_HAS_SL_CHILD;
-                    sl_kids[it->second].push_back(i);
-                }
-                break;
-            }
+        std::string_view base = cbpir_sl_parent_name(v.sym_str(v.funcs[i].name_sym), v.funcs[i].effect_mask);
+        if (base.empty()) continue;
+        if (auto it = sym_to_fn.find(base); it != sym_to_fn.end()) {
+            out.sl_parent[i] = it->second;
+            out.flags[it->second] |= KOVA_CGU_AN_FLAG_HAS_SL_CHILD;
+            sl_kids[it->second].push_back(i);
         }
     }
     auto add_edge = [&](uint32_t t, uint8_t k) {
@@ -521,9 +473,12 @@ bool PirLowerer::predeclare_functions(std::string& err) {
     fn_is_dps_sret_.assign(view_.func_count, false);
     fn_is_compact_res_.assign(view_.func_count, false);
     fn_expands_mut_slice_.assign(view_.func_count, false);
+    fn_requires_raw_ssa_.assign(view_.func_count, false);
     if ((view_.header->module_flags & CBPIR_MOD_HAS_CORO) != 0u) has_coro_ = true;
     OwnedCguAnalysis owned_an;
     const CguAnalysisV1 an = config_.analysis ? *config_.analysis : (owned_an = build_cgu_analysis(view_)).view(view_);
+    for (uint32_t i = 0; i < view_.func_count; ++i)
+        fn_requires_raw_ssa_[i] = (an.flags[i] & KOVA_CGU_AN_FLAG_REQUIRES_RAW_SSA) != 0u;
     auto is_addr_taken = [&](uint32_t fi) { return (an.flags[fi] & KOVA_CGU_AN_FLAG_ADDRESS_TAKEN) != 0u; };
     auto is_mono_spec = [&](uint32_t fi) { return (an.flags[fi] & KOVA_CGU_AN_FLAG_MONO_SPEC) != 0u; };
     auto is_prunable_local = [&](uint32_t fi) { return (an.flags[fi] & KOVA_CGU_AN_FLAG_PRUNABLE_LOCAL) != 0u; };
@@ -861,6 +816,9 @@ bool PirLowerer::predeclare_functions(std::string& err) {
         if (f.flags & CBPIR_FN_MAY_SUSPEND)
             fn->addFnAttr("keel.may_suspend", llvm::StringRef(logical_name.data(), logical_name.size()));
         if (f.flags & CBPIR_FN_HAS_DEFER) fn->addFnAttr("keel.has_defer");
+        if (cbpir_fn_is_noreturn(f.effect_mask)) {
+            fn->addFnAttr(llvm::Attribute::Cold); fn->addFnAttr(llvm::Attribute::NoReturn); fn->addFnAttr(llvm::Attribute::NoUnwind);
+        }
         if (defined) {
             fn->addFnAttr(llvm::Attribute::NoUnwind);
             if (config_.opt_level == 4u || config_.opt_level == 5u || (f.flags & CBPIR_FN_OPTSIZE))
@@ -1710,17 +1668,14 @@ bool PirLowerer::lower_pod(uint32_t fn_id, const CbpirPod& pod, std::string& err
     fctx.ssa_vals.assign(pod.insts_len, nullptr);
     fctx.ssa_types.assign(pod.insts_len, CBPIR_NONE);
     fctx.ssa_void_done.assign(pod.insts_len, 0u);
-    // Map result_id -> inst_local and detect raw SSA CFG vs structured PIR pod.
+    // Map result_id -> inst_local; raw-SSA classification comes from CguAnalysisV1.
     uint32_t max_res = pod.insts_len;
-    bool has_ssa_ctrl = false;
     for (uint32_t i = 0; i < pod.insts_len; ++i) {
         const auto& ins = view_.insts[pod.insts_start + i];
         if (ins.result_id != CBPIR_NONE && ins.result_id >= max_res) max_res = ins.result_id + 1u;
-        if (requires_raw_ssa(ins)) {
-            has_ssa_ctrl = true;
-        }
     }
-    fctx.is_raw_ssa = has_ssa_ctrl;
+    fctx.is_raw_ssa = fn_id < fn_requires_raw_ssa_.size() && fn_requires_raw_ssa_[fn_id];
+    fctx.needs_checked_arith = !fctx.is_raw_ssa || (fd.flags & CBPIR_FN_SL_ENTRY) != 0u;
     fctx.result_to_inst.assign(max_res, CBPIR_NONE);
     for (uint32_t i = 0; i < pod.insts_len; ++i) {
         const auto& ins = view_.insts[pod.insts_start + i];

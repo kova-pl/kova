@@ -7,6 +7,10 @@ import stage1.direct_common.direct_types.{DirectError}
 import stage1.pir.cbpir_cgu.{cgu_is_prunable_local}
 import stage1.pir.cbpir_format.{
     CbpirFuncDecl, CbpirInst, CbpirPod, CbpirType, CBPIR_NONE, cbpir_section_stride,
+    CBPIR_SL_ROLE_DESTROY, CBPIR_SL_ROLE_INIT, CBPIR_SL_ROLE_INIT_IN_PLACE,
+    CBPIR_SL_ROLE_NONE, CBPIR_SL_ROLE_RAW_INIT, CBPIR_SL_ROLE_RESUME,
+    CBPIR_SL_ROLE_SYNC_THUNK, CBPIR_SL_ROLE_VINIT,
+    cbpir_fn_sl_role, cbpir_sl_role_from_name,
     CBPIR_FN_ALWAYSINLINE, CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_COMPACT_RESULT, CBPIR_FN_DPS_SRET, CBPIR_FN_EXTERN,
     CBPIR_FN_IMPORTED, CBPIR_FN_IS_PUB, CBPIR_FN_MAY_SUSPEND, CBPIR_FN_MULTIVERSION,
     CBPIR_FN_PACKAGE_ABI, CBPIR_FN_RUNTIME, CBPIR_FN_SL_ENTRY, CBPIR_FN_TLS_CELL, CBPIR_FN_WEAK_ODR,
@@ -371,9 +375,11 @@ fn signature(s: AbiScan, id: i64, f: CbpirFuncDecl, name: String, c_export: bool
                 repr = "ptr+word"
             } else if layout.size > 64 { repr = "indirect:" + repr }
         }
+        let raw_role = cbpir_fn_sl_role(f.effect_mask)
+        let role = if raw_role != CBPIR_SL_ROLE_NONE { raw_role } else { cbpir_sl_role_from_name(name) }
         if sl && j + 1 == builtin.to[i64](f.params_len) &&
-           (ends_with(name, "$sl_init") || ends_with(name, "$sl_raw_init") ||
-            ends_with(name, "$sl_vinit") || ends_with(name, "$sl_sync_thunk")) {
+           (role == CBPIR_SL_ROLE_INIT || role == CBPIR_SL_ROLE_RAW_INIT ||
+            role == CBPIR_SL_ROLE_VINIT || role == CBPIR_SL_ROLE_SYNC_THUNK) {
             repr = output_shape(s, p.type_id)?
         }
         params = params + "/" + repr
@@ -381,10 +387,13 @@ fn signature(s: AbiScan, id: i64, f: CbpirFuncDecl, name: String, c_export: bool
     let cc = if c { "C" } else { "kova" }
     // MAY_SUSPEND is inferred independently in imports. The ordinary symbol
     // still returns normally. Its stackless entries have separate link names.
+    let raw_role = cbpir_fn_sl_role(f.effect_mask)
+    let role = if raw_role != CBPIR_SL_ROLE_NONE { raw_role } else { cbpir_sl_role_from_name(name) }
     let protocol = if sl {
-        if ends_with(name, "$sl_resume") { "resume" }
-        else if ends_with(name, "$sl_destroy") { "destroy" }
-        else if ends_with(name, "$sl_raw_init") { "ctx+args+out" }
+        if role == CBPIR_SL_ROLE_RESUME { "resume" }
+        else if role == CBPIR_SL_ROLE_DESTROY { "destroy" }
+        else if role == CBPIR_SL_ROLE_RAW_INIT { "ctx+args+out" }
+        else if role == CBPIR_SL_ROLE_INIT_IN_PLACE { "ctx+args+out+storage" }
         else { "env+ctx+args+out" }
     } else { "sync" }
     return Ok(opts.target + " cc=" + cc + " ret=" + ret + " params=" + params + " hidden=" + hidden + " callback=" + protocol)

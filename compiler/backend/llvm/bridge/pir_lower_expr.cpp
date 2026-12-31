@@ -35,32 +35,12 @@ namespace {
 bool resolve_cbpir_strtab_span(const char* strtab, size_t strtab_len,
                                uint64_t off, uint32_t len, bool require_nul,
                                std::string_view& out) noexcept {
-    const uint64_t table_len = static_cast<uint64_t>(strtab_len);
-    const uint64_t span_len = static_cast<uint64_t>(len);
-    if (require_nul) {
-        if (off >= table_len || span_len >= table_len - off || !strtab) {
-            return false;
-        }
-        const size_t base = static_cast<size_t>(off);
-        const size_t n = static_cast<size_t>(span_len);
-        if (strtab[base + n] != '\0') {
-            return false;
-        }
-        out = std::string_view(strtab + base, n);
-        return true;
-    }
-    if (off > table_len || span_len > table_len - off) {
-        return false;
-    }
-    if (span_len == 0u) {
-        out = std::string_view{};
-        return true;
-    }
-    if (!strtab) {
-        return false;
-    }
-    out = std::string_view(strtab + static_cast<size_t>(off),
-                           static_cast<size_t>(span_len));
+    const uint64_t tlen = strtab_len, slen = len;
+    if (off > tlen || slen > tlen - off) return false;
+    if (require_nul && (off == tlen || slen >= tlen - off || !strtab || strtab[off + slen] != '\0')) return false;
+    if (!slen && !require_nul) { out = {}; return true; }
+    if (!strtab) return false;
+    out = std::string_view(strtab + off, slen);
     return true;
 }
 
@@ -784,9 +764,7 @@ llvm::Value* PirLowerer::emit_simd_op(FnCtx& fctx, unsigned op, llvm::Type* resu
     if (fp && op >= CBPIR_SIMD_AND && op <= CBPIR_SIMD_ROTL) return nullptr;
     if (y->getType() != arr && !(shift && y->getType()->isIntegerTy())) return nullptr;
     auto* rhs = y->getType() == arr ? arr_to_vec(fctx, y) : y;
-    const bool check_arith = !fctx.is_raw_ssa ||
-        (fctx.fn_id < view_.func_count && (view_.funcs[fctx.fn_id].flags & CBPIR_FN_SL_ENTRY) != 0u);
-    if (check_arith && (op == CBPIR_SIMD_SHL || op == CBPIR_SIMD_LSHR)) {
+    if (fctx.needs_checked_arith && (op == CBPIR_SIMD_SHL || op == CBPIR_SIMD_LSHR)) {
         auto* limit = ConstantInt::get(rhs->getType(), elem->getIntegerBitWidth());
         auto* oob = b.CreateICmpUGE(rhs, limit);
         if (oob->getType()->isVectorTy()) oob = b.CreateOrReduce(oob);
@@ -923,14 +901,10 @@ bool PirLowerer::emit_binary(FnCtx& fctx, const CbpirInst& ins, const PirVal& lh
             err = "cbpir: integer add/sub/mul on pointer operand in " + fname + " @" + bbname;
             return false;
         }
-        // Raw SSA (non-coroutine) or explicit nuw/nsw/NO_OVERFLOW skips overflow traps.
-        // Split coroutine functions ($sl_*) remain raw SSA because of PARAM/SWITCH/BLOCK,
-        // so checked arithmetic must stay active unless an op carries explicit exemption flags.
-        const bool is_sl = fctx.fn_id < view_.func_count && (view_.funcs[fctx.fn_id].flags & CBPIR_FN_SL_ENTRY) != 0u;
         const bool no_ov = (ins.flags & CBPIR_FLAG_NO_OVERFLOW) != 0u;
         const bool has_nuw = ((ins.flags & CBPIR_IF_NUW) != 0u) || (no_ov && is_uns);
         const bool has_nsw = ((ins.flags & CBPIR_IF_NSW) != 0u) || (no_ov && !is_uns);
-        if ((fctx.is_raw_ssa && !is_sl) || has_nuw || has_nsw) {
+        if (!fctx.needs_checked_arith || has_nuw || has_nsw) {
             llvm::Value* v = (op == CBPIR_OP_ADD) ? builder_.CreateAdd(lhs.v, rhs.v, "", has_nuw, has_nsw)
                            : (op == CBPIR_OP_SUB) ? builder_.CreateSub(lhs.v, rhs.v, "", has_nuw, has_nsw)
                                                   : builder_.CreateMul(lhs.v, rhs.v, "", has_nuw, has_nsw);
@@ -957,9 +931,7 @@ bool PirLowerer::emit_binary(FnCtx& fctx, const CbpirInst& ins, const PirVal& lh
             return true;
         }
         auto* ity = lhs.v->getType();
-        const bool check_arith = !fctx.is_raw_ssa ||
-            (fctx.fn_id < view_.func_count && (view_.funcs[fctx.fn_id].flags & CBPIR_FN_SL_ENTRY) != 0u);
-        if (check_arith) {
+        if (fctx.needs_checked_arith) {
             auto* is_zero = builder_.CreateICmpEQ(rhs.v, llvm::ConstantInt::get(ity, 0));
             emit_trap_if(fctx, is_zero, 4, (op == CBPIR_OP_DIV) ? "division by zero" : "modulo by zero");
             if (!is_uns) {
@@ -988,9 +960,7 @@ bool PirLowerer::emit_binary(FnCtx& fctx, const CbpirInst& ins, const PirVal& lh
     if (op == CBPIR_OP_BIT_XOR) { out = {builder_.CreateXor(lhs.v, rhs.v), res_tid, 0}; return true; }
     if (op == CBPIR_OP_SHL || op == CBPIR_OP_SHR) {
         auto* ity = lhs.v->getType();
-        const bool check_arith = !fctx.is_raw_ssa ||
-            (fctx.fn_id < view_.func_count && (view_.funcs[fctx.fn_id].flags & CBPIR_FN_SL_ENTRY) != 0u);
-        if (check_arith) {
+        if (fctx.needs_checked_arith) {
             auto* oob = builder_.CreateICmpUGE(rhs.v, llvm::ConstantInt::get(ity, ity->getIntegerBitWidth()));
             emit_trap_if(fctx, oob, 0, "shift count out of bounds");
         }
@@ -1018,18 +988,9 @@ bool PirLowerer::emit_intop(FnCtx& fctx, const CbpirInst& ins, const PirVal& a, 
     const bool is_uns = ((ins.flags & CBPIR_IF_UNSIGNED) != 0u) || types_.is_unsigned(a.type_id);
     llvm::Type* ty = a.v->getType();
 
-    if (kind == CBPIR_INTOP_WRAPPING_ADD || kind == CBPIR_INTOP_OVERFLOWING_ADD) {
-        out = {builder_.CreateAdd(a.v, b.v), ins.type_id, 0};
-        return true;
-    }
-    if (kind == CBPIR_INTOP_WRAPPING_SUB || kind == CBPIR_INTOP_OVERFLOWING_SUB) {
-        out = {builder_.CreateSub(a.v, b.v), ins.type_id, 0};
-        return true;
-    }
-    if (kind == CBPIR_INTOP_WRAPPING_MUL || kind == CBPIR_INTOP_OVERFLOWING_MUL) {
-        out = {builder_.CreateMul(a.v, b.v), ins.type_id, 0};
-        return true;
-    }
+    if (kind == CBPIR_INTOP_WRAPPING_ADD || kind == CBPIR_INTOP_OVERFLOWING_ADD) { out = {builder_.CreateAdd(a.v, b.v), ins.type_id, 0}; return true; }
+    if (kind == CBPIR_INTOP_WRAPPING_SUB || kind == CBPIR_INTOP_OVERFLOWING_SUB) { out = {builder_.CreateSub(a.v, b.v), ins.type_id, 0}; return true; }
+    if (kind == CBPIR_INTOP_WRAPPING_MUL || kind == CBPIR_INTOP_OVERFLOWING_MUL) { out = {builder_.CreateMul(a.v, b.v), ins.type_id, 0}; return true; }
     if (kind == CBPIR_INTOP_ROTL || kind == CBPIR_INTOP_ROTR) {
         auto iid = (kind == CBPIR_INTOP_ROTL) ? llvm::Intrinsic::fshl : llvm::Intrinsic::fshr;
         auto* fn = llvm::Intrinsic::getOrInsertDeclaration(&mod_, iid, {ty});
@@ -1304,11 +1265,9 @@ bool PirLowerer::emit_call(FnCtx& fctx, const CbpirInst& ins, bool musttail,
                 call->addParamAttr(arg.getArgNo(), llvm::Attribute::ZExt);
             }
         }
-        if (sym == "keel_trap") builder_.CreateUnreachable();
-        if (sym == "keel_trap" || rty->isVoidTy()) {
-            out = {nullptr, ins.type_id, 0};
-            return true;
-        }
+        const bool is_trap = cbpir_is_canonical_trap_name(sym);
+        if (is_trap) builder_.CreateUnreachable();
+        if (is_trap || rty->isVoidTy()) { out = {nullptr, ins.type_id, 0}; return true; }
         PirVal raw_res{call, ins.type_id, 0};
         if (call->getType() == rty) { out = raw_res; return true; }
         if (coerce_val(fctx, raw_res, ins.type_id, out, err)) return true;

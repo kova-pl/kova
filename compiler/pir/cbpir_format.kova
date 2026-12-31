@@ -10,7 +10,7 @@ import stage1.storage.vec.{DomainVec}
 import std.crypto.{blake3_hex_bytes}
 import std.encoding.{ByteString, hex_decode}
 import std.fmt.{fmt_i64, fmt_u64}
-import std.text.{starts_with, byte_len, byte_slice, find_byte_offset, parse_i64}
+import std.text.{starts_with, ends_with, byte_len, byte_slice, find_byte_offset, parse_i64}
 
 // ---------------------------------------------------------------------------
 // Wire Constants
@@ -165,10 +165,21 @@ pub const CBPIR_FN_OPTSIZE: u32 = 0x00800000
 
 // Bit 22 is the in-memory shared-monomorphization marker. On the LLVM
 // bridge wire it enables reassociation and contraction, even for strict FP.
-// Reserve the high bit of the wire effect word for CGU ownership metadata.
-// Decode it before exposing the effect set to Kova consumers.
+// Reserve the high bits of the wire effect word for authoritative CBPIR
+// function metadata (shared-mono, stackless coroutine role, noreturn).
 pub const CBPIR_LOCAL_SHARED_MONO: u32 = 0x00400000
 const CBPIR_WIRE_SHARED_MONO: u64 = 0x8000000000000000
+pub const CBPIR_WIRE_NORETURN: u64 = 0x0800000000000000
+pub const CBPIR_SL_ROLE_SHIFT: u64 = 60
+pub const CBPIR_SL_ROLE_MASK: u64 = 0x7000000000000000
+pub const CBPIR_SL_ROLE_NONE: u8 = 0
+pub const CBPIR_SL_ROLE_INIT: u8 = 1
+pub const CBPIR_SL_ROLE_INIT_IN_PLACE: u8 = 2
+pub const CBPIR_SL_ROLE_RAW_INIT: u8 = 3
+pub const CBPIR_SL_ROLE_VINIT: u8 = 4
+pub const CBPIR_SL_ROLE_SYNC_THUNK: u8 = 5
+pub const CBPIR_SL_ROLE_RESUME: u8 = 6
+pub const CBPIR_SL_ROLE_DESTROY: u8 = 7
 
 // Block Flags (CbpirBlock.flags)
 pub const CBPIR_BLKF_ENTRY: u32 = 0x00000001
@@ -2014,4 +2025,57 @@ pub fn cbpir_aggregate_key(key: String) -> Option[(i64, i64)] {
     let field = parse_i64(byte_slice(key, split + 1, end)) ?? { return None }
     if expr < 0 || field < 0 { return None }
     return Some((expr, field))
+}
+
+// Single authoritative stackless coroutine role & noreturn helpers shared by
+// CBPIR emitters, verifier, CGU partitioner, CguAnalysisV1, and ABI gate.
+pub fn cbpir_fn_sl_role(effect_mask: u64) -> u8 {
+    return builtin.lossy_to[u8]((effect_mask & CBPIR_SL_ROLE_MASK) >> CBPIR_SL_ROLE_SHIFT)
+}
+
+pub fn cbpir_with_sl_role(effect_mask: u64, role: u8) -> u64 {
+    return (effect_mask & ~CBPIR_SL_ROLE_MASK) | (builtin.to[u64](role & 7) << CBPIR_SL_ROLE_SHIFT)
+}
+
+pub fn cbpir_fn_is_noreturn(effect_mask: u64) -> bool {
+    return (effect_mask & CBPIR_WIRE_NORETURN) != 0
+}
+
+pub fn cbpir_with_noreturn(effect_mask: u64) -> u64 {
+    return effect_mask | CBPIR_WIRE_NORETURN
+}
+
+pub fn cbpir_is_canonical_trap_name(name: String) -> bool {
+    return name == "keel_trap" || name == "keel_trap_with_kind" || name == "keel_rt_fatal_trap"
+}
+
+pub fn cbpir_sl_role_from_name(name: String) -> u8 {
+    if ends_with(name, "$sl_init_in_place") { return CBPIR_SL_ROLE_INIT_IN_PLACE }
+    if ends_with(name, "$sl_raw_init") { return CBPIR_SL_ROLE_RAW_INIT }
+    if ends_with(name, "$sl_sync_thunk") { return CBPIR_SL_ROLE_SYNC_THUNK }
+    if ends_with(name, "$sl_destroy") { return CBPIR_SL_ROLE_DESTROY }
+    if ends_with(name, "$sl_resume") { return CBPIR_SL_ROLE_RESUME }
+    if ends_with(name, "$sl_vinit") { return CBPIR_SL_ROLE_VINIT }
+    if ends_with(name, "$sl_init") { return CBPIR_SL_ROLE_INIT }
+    return CBPIR_SL_ROLE_NONE
+}
+
+pub fn cbpir_sl_role_suffix_len(role: u8) -> i64 {
+    if role == CBPIR_SL_ROLE_INIT_IN_PLACE { return 17 }
+    if role == CBPIR_SL_ROLE_SYNC_THUNK { return 14 }
+    if role == CBPIR_SL_ROLE_RAW_INIT { return 12 }
+    if role == CBPIR_SL_ROLE_DESTROY { return 11 }
+    if role == CBPIR_SL_ROLE_RESUME { return 10 }
+    if role == CBPIR_SL_ROLE_VINIT { return 9 }
+    if role == CBPIR_SL_ROLE_INIT { return 8 }
+    return 0
+}
+
+pub fn cbpir_strip_sl_parent_name(name: String, effect_mask: u64) -> String {
+    let role = cbpir_fn_sl_role(effect_mask)
+    let eff_role = if role != CBPIR_SL_ROLE_NONE { role } else { cbpir_sl_role_from_name(name) }
+    let slen = cbpir_sl_role_suffix_len(eff_role)
+    let n = byte_len(name)
+    if slen > 0 && n > slen { return byte_slice(name, 0, n - slen) }
+    return ""
 }

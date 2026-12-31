@@ -23,7 +23,7 @@ import stage1.pir.cbpir_format.{
     cbpir_read_const, cbpir_read_field, cbpir_read_section_dir,
     cbpir_view_block, cbpir_view_const, cbpir_view_field, cbpir_view_inst, cbpir_view_pod,
     cbpir_view_span, cbpir_view_type, cbpir_view_extra_u32, cbpir_view_sym_str,
-    cbpir_read_sym_str, cbpir_read_type, cbpir_read_variant,
+    cbpir_read_sym_str, cbpir_read_type, cbpir_read_variant, cbpir_strip_sl_parent_name,
     CbpirView, cbpir_validate_view, cbpir_view_func, cbpir_view_global,
 }
 import stage1.storage.bytes.{DomainBytes}
@@ -200,17 +200,6 @@ fn cgu_compute_shard_count(defined: i64, total_weight: i64, file_count: i64, max
     return if requested < defined { requested } else { defined }
 }
 
-fn cgu_strip_sl_suffix(s: String) -> String {
-    let n = byte_len(s)
-    if ends_with(s, "$sl_raw_init") { return byte_slice(s, 0, n - 12) }
-    if ends_with(s, "$sl_sync_thunk") { return byte_slice(s, 0, n - 14) }
-    if ends_with(s, "$sl_destroy") { return byte_slice(s, 0, n - 11) }
-    if ends_with(s, "$sl_resume") { return byte_slice(s, 0, n - 10) }
-    if ends_with(s, "$sl_vinit") { return byte_slice(s, 0, n - 9) }
-    if ends_with(s, "$sl_init") { return byte_slice(s, 0, n - 8) }
-    return ""
-}
-
 pub fn cgu_is_prunable_local(flags: u32, export_sym: u32, name: String) -> bool {
     if (flags & CBPIR_FN_WEAK_ODR) == 0 { return false }
     // PACKAGE_ABI also freezes private aggregate signatures. Only shared
@@ -294,7 +283,7 @@ fn cgu_walk_bodies(view: CbpirView, shard: Option[CguBodySet]) -> Result[DomainV
         let fd = cbpir_view_func(view, cgu_u32(i))?
         if (fd.flags & CBPIR_FN_SL_ENTRY) != 0 {
             let name = cbpir_view_sym_str(view, fd.name_sym)?
-            let base = cgu_strip_sl_suffix(name)
+            let base = cbpir_strip_sl_parent_name(name, fd.effect_mask)
             let pid = sym_to_fn.get(base) ?? -1
             if shard.is_none() && pid >= 0 && !reachable.index_get(pid) {
                 let _ = reachable.set(pid, true)
@@ -1024,13 +1013,13 @@ pub fn cbpir_compute_whole_program_reachability(views: DomainVec[CbpirView],
             if (fd.flags & CBPIR_CGU_FN_SL_ENTRY) != 0 {
                 let name = cbpir_view_sym_str(view, fd.name_sym)?
                 let mut parent_opt: Option[i64] = None
-                let base = cgu_strip_sl_suffix(name)
+                let base = cbpir_strip_sl_parent_name(name, fd.effect_mask)
                 if base != "" {
                     parent_opt = local_sym.get(base)
                 }
                 if parent_opt.is_none() && fd.link_sym != CBPIR_NONE {
                     let lstr = cbpir_view_sym_str(view, fd.link_sym) catch { "" }
-                    let lbase = cgu_strip_sl_suffix(lstr)
+                    let lbase = cbpir_strip_sl_parent_name(lstr, fd.effect_mask)
                     if lbase != "" { parent_opt = local_sym.get(lbase) }
                 }
                 if let Some(pid) = parent_opt {
@@ -1372,7 +1361,7 @@ fn cgu_expand_inline(view: CbpirView, shards: DomainVec[CbpirCguShard],
     }
     for id in sl {
         let fd = cbpir_view_func(view, cgu_u32(id))?
-        let parent = cgu_strip_sl_suffix(cbpir_view_sym_str(view, fd.name_sym)?)
+        let parent = cbpir_strip_sl_parent_name(cbpir_view_sym_str(view, fd.name_sym)?, fd.effect_mask)
         if let Some(pid) = names.get(parent) {
             let _ = sl_next.insert(id, sl_head.get(pid) ?? -1)
             let _ = sl_head.insert(pid, id)
@@ -1594,7 +1583,7 @@ fn cbpir_partition_cgus_with_mask(view: CbpirView, max_cgus: i64, options: Cbpir
             let sfid = sl_candidates.index_get(sci)
             let sfd = cbpir_view_func(view, sfid)?
             let sname = cbpir_view_sym_str(view, sfd.name_sym)?
-            let base = cgu_strip_sl_suffix(sname)
+            let base = cbpir_strip_sl_parent_name(sname, sfd.effect_mask)
             if base == "" || !defined_names.contains(base) {
                 sh0.fn_ids.push(sfid)
             }
