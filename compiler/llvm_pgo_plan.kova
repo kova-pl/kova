@@ -5,6 +5,7 @@ package kova_stage1
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
+import stage1.pir.cbpir_format.{CBPIR_FN_SL_ENTRY, CBPIR_FN_ALWAYSINLINE}
 import stage1.pir.cbpir_pgo.{CbpirPgoSite, PgoCatalog}
 import stage1.pir.cbpir_pgo_hash.{Frame}
 import stage1.pir.cbpir_pgo_plan.{CbpirPgoPlan, PgoEvidence}
@@ -21,6 +22,7 @@ pub struct LlvmPgoPlan {
 pub struct PgoImage {
     pub mode: u32,
     pub offsets: DomainMap[String, i64],
+    pub symbols: DomainMap[String, String],
     pub tiers: DomainMap[String, i64],
     pub indices: DomainMap[String, i64],
     pub counters: i64,
@@ -80,8 +82,35 @@ pub fn llvm_pgo_shard(image: PgoImage, cat: PgoCatalog, plan: CbpirPgoPlan,
     if let Some(shard) = ids {
         for id in shard { let _ = members.insert(builtin.to[i64](id), true) }
     }
+    // LLVM expands the shard with stackless children and inline bodies after
+    // partitioning. Only the CGU emitting a body will consume its site rows.
+    if ids.is_some() {
+        for f in cat.functions {
+            if (f.flags & (CBPIR_FN_SL_ENTRY | CBPIR_FN_ALWAYSINLINE)) != 0 {
+                let _ = members.insert(builtin.to[i64](f.id), true)
+            }
+        }
+    }
     let path = if entry { image.path } else { "" }
-    let catalog = if entry { image.catalog } else { "" }
+    // Use the training catalog slot for a shard-local string table in use mode.
+    // Local targets retain their FuncId and the bridge's ABI checks. Remote
+    // targets have no FuncId here, so carry their link name for LLVM's VP GUID.
+    let targets = DomainMap[String, u64].new()
+    defer targets.drop()
+    let names = Frame.start("")
+    defer names.drop()
+    if image.mode != 1 {
+        for f in cat.functions { let _ = targets.insert(f.sym_hash, builtin.to[u64](f.id)) }
+        for t in plan.targets {
+            if targets.contains(t.sym_hash) { continue }
+            let symbol = image.symbols.get(t.sym_hash) ?? { continue }
+            if symbol == "" { continue }
+            let span = (builtin.bitcast[u64](symbol.len()) << 32) | builtin.bitcast[u64](names.bytes.len())
+            let _ = targets.insert(t.sym_hash, span)
+            names.raw(symbol)
+        }
+    }
+    let catalog = if image.mode != 1 { names.snapshot() } else if entry { image.catalog } else { "" }
     let out = Frame.start("")
     put(out, image.counters, 8)
     put(out, image.caches, 8)
@@ -91,9 +120,6 @@ pub fn llvm_pgo_shard(image: PgoImage, cat: PgoCatalog, plan: CbpirPgoPlan,
     put(out, if entry { image.relocations.len() / 40 } else { 0 }, 4)
     out.raw(image.summary)
     if entry { out.raw(image.relocations) }
-    let targets = DomainMap[String, u32].new()
-    defer targets.drop()
-    for f in cat.functions { let _ = targets.insert(f.sym_hash, f.id) }
     if image.mode == 1 {
         for site in cat.sites {
             let f = cat.functions.index_get(builtin.to[i64](site.function_index))
@@ -131,7 +157,7 @@ pub fn llvm_pgo_shard(image: PgoImage, cat: PgoCatalog, plan: CbpirPgoPlan,
                 for j in e.target_offset..e.target_offset + e.target_count {
                     let t = plan.targets.index_get(j)
                     if let Some(id) = targets.get(t.sym_hash) {
-                        values.number(builtin.to[u64](id), 8)
+                        values.number(id, 8)
                         values.number(t.calls, 8)
                     }
                 }

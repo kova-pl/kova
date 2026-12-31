@@ -77,7 +77,10 @@ bool PirLowerer::read_profile() {
             for (size_t j = 0; j < n; ++j) if (kind != 1 && r[5 + j] >= n) return false;
         } else if (kind == 4) {
             if (n > 9 || !(n & 1)) return false;
-            for (size_t j = 1; j < n; j += 2) if (r[5+j] >= view_.func_count) return false;
+            for (size_t j = 1; j < n; j += 2) {
+                auto target = r[5+j], length = target >> 32;
+                if (length ? (target & UINT32_MAX) + length > h[3] : target >= view_.func_count) return false;
+            }
         } else if (kind == 2 || kind == 3) {
             for (size_t j = 0; j < n; ++j) if (r[5+j] > UINT32_MAX) return false;
         }

@@ -1862,6 +1862,12 @@ void PirLowerer::profile_call(FnCtx& f, llvm::CallInst* call) {
     if (!f.counters) {
         llvm::SmallVector<InstrProfValueData, 4> values;
         for (unsigned i = 3; i < 2 + r[1]; i += 2) {
+            if (auto length = r[i] >> 32) {
+                const auto& plan = *config_.pgo;
+                auto* names = reinterpret_cast<const char*>(plan.plan_bytes + plan.plan_size - profile_[3]);
+                values.push_back({llvm::IndexedInstrProf::ComputeHash({names + uint32_t(r[i]), length}), r[i+1]});
+                continue;
+            }
             auto* fn = funcs_[r[i]];
             if (view_.insts[f.pod->insts_start + f.cur_inst_local].opcode == CBPIR_OP_DYN_CALL) {
                 auto thunk = profile_thunks_.find(r[i]);

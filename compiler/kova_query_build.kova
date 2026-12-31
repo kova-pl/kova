@@ -535,7 +535,7 @@ fn qbuild_cluster(cfg: QbuildBackendConfig, pkg: String, is_entry: bool, blob: D
 fn qbuild_prepare_pgo(mut cfg: QbuildBackendConfig, db: QueryDb, graph: QbuildGraphInfo, target: Target,
                       packages: DomainMap[String, PackagePgo], offsets: DomainMap[String, i64],
                       indices: DomainMap[String, i64], tiers: DomainMap[String, i64],
-                      layout: bool) -> Result[Option[NativePgoLayout], String] {
+                      symbols: DomainMap[String, String], layout: bool) -> Result[Option[NativePgoLayout], String] {
     let mut all = image_catalog()
     defer all.destroy()
     for pid in graph.user_pkg_ids {
@@ -560,7 +560,7 @@ fn qbuild_prepare_pgo(mut cfg: QbuildBackendConfig, db: QueryDb, graph: QbuildGr
         }
     }
     let relocations = index_catalog(mut all, indices)?
-    let mut image = PgoImage { mode: 1, offsets: offsets, indices: indices, tiers: tiers, path: cfg.pgo_profile,
+    let mut image = PgoImage { mode: 1, offsets: offsets, indices: indices, tiers: tiers, symbols: symbols, path: cfg.pgo_profile,
         counters: qdb_i64(all.counters), caches: 0, catalog: "", summary: "" }
     let mut order: Option[NativePgoLayout] = None
     cfg.packages = Some(packages)
@@ -576,6 +576,7 @@ fn qbuild_prepare_pgo(mut cfg: QbuildBackendConfig, db: QueryDb, graph: QbuildGr
         for row in placements {
             let f = all.functions.index_get(qdb_i64(row.id))
             let _ = tiers.insert(f.sym_hash, row.tier)
+            let _ = symbols.insert(f.sym_hash, f.symbol)
         }
         distribute(matched, packages, image.mode)
         let parts = DomainVec[CbpirPgoPlan].new()
@@ -592,7 +593,7 @@ fn qbuild_prepare_pgo(mut cfg: QbuildBackendConfig, db: QueryDb, graph: QbuildGr
         image.caches = caches
     }
     cfg.image = Some(image)
-    cfg.codegen_mode = cfg.codegen_mode + "\nkpgo-bridge=2\nmatched=" +
+    cfg.codegen_mode = cfg.codegen_mode + "\nkpgo-bridge=2.1\nmatched=" +
         blake3_hex(all.digest + image.summary + image.catalog + target.compatibility)
     return Ok(order)
 }
@@ -6108,6 +6109,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let indices = DomainMap[String, i64].new()
     let tiers = DomainMap[String, i64].new()
     defer tiers.drop()
+    let pgo_symbols = DomainMap[String, String].new()
+    defer pgo_symbols.drop()
     let mut order: Option[NativePgoLayout] = None
     defer {
         if let Some(layout) = order { layout.ordered_symbols.drop() }
@@ -6127,7 +6130,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         }
         if profiling {
             let layout = driver_option(plan, "--pgo-layout") != Some("off") && !emit_llvm && !emit_obj
-            order = qbuild_prepare_pgo(mut cfg, db, graph, semantic, packages_pgo, offsets, indices, tiers, layout) catch err {
+            order = qbuild_prepare_pgo(mut cfg, db, graph, semantic, packages_pgo, offsets, indices, tiers, pgo_symbols, layout) catch err {
                 return qbuild_err(if pgo_use.is_some() { "--pgo-use: " + err } else { err })
             }
         }

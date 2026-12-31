@@ -161,6 +161,36 @@ fn main() {
             group = re.search(rf"^define .*{name}\(.*? #(\d+)", ir, re.M)[1]
             self.assertRegex(ir, rf"(?m)^attributes #{group} = .*\b{tier}\b")
 
+    def test_cross_package_icp(self):
+        src = self.work / "src"
+        src.mkdir()
+        (self.work / "mod.kova").write_text('Mod { name: "app", paths: ["src"] }\n')
+        (src / "helper.kova").write_text("""package helper
+@inline(.never)
+fn plus(x: i64) -> i64 { return x + 7 }
+@inline(.never)
+pub fn callback() -> fn(i64) -> i64 { return plus }
+""")
+        source = src / "main.kova"
+        source.write_text("""package app
+import helper.{callback}
+@inline(.never)
+fn apply(f: fn(i64) -> i64, x: i64) -> i64 { return f(x) }
+fn main() {
+    for i in 0..1500 { assert(apply(callback(), i) == i + 7) }
+}
+""")
+        self.env["KOVA_CGU_COUNT"] = "4"
+        self.train(source)
+        directory = self.work / "ir"
+        self.env["KOVA_EMIT_LLVM_DIR"] = str(directory)
+        self.compile(source, "use.ll", "--emit-llvm", "--pgo-use=test.kpgo")
+        modules = [p.read_text() for p in directory.glob("*.ll")]
+        caller, = [m for m in modules if "define i32 @main(" in m]
+        self.assertNotIn("__plus", caller)
+        self.assertRegex(caller, r'!"VP", i32 0, i64 1500, i64 -?\d+, i64 1500')
+        self.invoke(self.build(source, "app", "-O3", "--pgo-use=test.kpgo"))
+
     def test_dyn_icp(self):
         source = self.work / "dynamic.kova"
         source.write_text("""
