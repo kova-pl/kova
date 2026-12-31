@@ -1,0 +1,2149 @@
+//! Package management commands: `kova add` and `kova install`.
+package kova_stage1
+
+import build_dag_json.{build_quote}
+import build_fetch
+import build_workspace_resolver.{workspace_source}
+import driver_cli.{DRIVER_FAILURE, DRIVER_SUCCESS, DRIVER_USAGE, driver_write}
+import host_platform.{driver_tool_create_checked, driver_tool_entry_status,
+    driver_tool_exists, driver_tool_lock, driver_tool_publish_staged, driver_tool_read,
+    driver_tool_remove_checked_report, driver_tool_replace, driver_tool_snapshot,
+    driver_tool_snapshot_drop, driver_tool_snapshot_identity, driver_tool_sync_parent,
+    driver_tool_unlock}
+import host_project_build_deps
+import host_project_build_manifest
+import runtime_abi.{host_path_dirname, host_path_join, host_root_path, path_is_abs, path_relative}
+import stage1.storage.manifest.{domain_manifest_release, domain_parse_document,
+    domain_workspace_release}
+import stage1.storage.vec.{DomainVec}
+import std.collections.{Vec}
+import std.json.{JsonBuilder}
+import std.process.{env_get}
+import std.sys.workspace.{BuildOptionValue, ManifestNode, ManifestOption, manifest_advance,
+    manifest_hash, manifest_name_valid, manifest_package_path_valid,
+    manifest_package_record_offset, manifest_reader, manifest_reader_destroy,
+    manifest_require, manifest_uint, manifest_value}
+import std.text.{byte_at, byte_len, byte_slice, contains, ends_with, find_byte_offset, starts_with, to_lower}
+
+pub fn driver_pkg_usage(command: String) -> String {
+    if command == "add" {
+        return "Usage: kova add <spec> [options]\n\n" +
+            "  --rev <ref>                   Pin a Git revision\n" +
+            "  --tag <tag>                   Pin a Git tag\n" +
+            "  --branch <branch>             Pin a Git branch\n" +
+            "  --subdir <path>               Select a package subdirectory\n" +
+            "  --path <dir>                  Add a local path dependency\n" +
+            "  --dev                         Add to dev_deps\n" +
+            "  --offline                     Use only locked or cached sources\n" +
+            "  --json                        Print a machine-readable summary\n" +
+            "\nBare package names are reserved for kova-pl/registry; use a Git URL or --path.\n"
+    }
+    return "Usage: kova install [project_dir] [options]\n\n" +
+        "  --frozen                      Require kova.lock to remain unchanged\n" +
+        "  --offline                     Forbid network and cache misses\n" +
+        "  --json                        Print a machine-readable summary\n"
+}
+
+struct PkgAddRequest {
+    spec: String,
+    alias: String,
+    path: String,
+    selector: String,
+    selector_ref: String,
+    subdir: String,
+    dev: bool,
+    offline: bool,
+    json: bool,
+    help: bool,
+}
+
+struct PkgInstallRequest {
+    project: String,
+    frozen: bool,
+    offline: bool,
+    json: bool,
+    help: bool,
+}
+
+struct PkgDepPlan {
+    alias: String,
+    package: String,
+    source_kind: String,
+    manifest_git: String,
+    resolved_url: String,
+    selector: String,
+    selector_ref: String,
+    subdir: String,
+    path: String,
+    version: String,
+    fingerprint: u64,
+    revision: String,
+    object_format: String,
+    hash: String,
+}
+
+struct PkgGitProbe {
+    package: String,
+    version: String,
+    fingerprint: u64,
+    revision: String,
+    object_format: String,
+    hash: String,
+}
+
+struct PkgLockView {
+    version: String,
+    hash: String,
+    revision: String,
+    object_format: String,
+    fingerprint: String,
+    package_count: i64,
+}
+
+fn pkg_ident_start(c: i64) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+fn pkg_ident_continue(c: i64) -> bool {
+    return pkg_ident_start(c) || (c >= 48 && c <= 57)
+}
+
+fn pkg_skip_trivia(text: String, start: i64) -> i64 {
+    let n = byte_len(text)
+    let mut i = start
+    while i < n {
+        let c = byte_at(text, i)
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            i += 1
+            continue
+        }
+        if c == 47 && i + 1 < n {
+            let next = byte_at(text, i + 1)
+            if next == 47 {
+                i += 2
+                while i < n && byte_at(text, i) != 10 && byte_at(text, i) != 13 { i += 1 }
+                continue
+            }
+            if next == 42 {
+                i += 2
+                let mut depth = 1
+                while i < n && depth > 0 {
+                    if i + 1 < n && byte_at(text, i) == 47 && byte_at(text, i + 1) == 42 {
+                        depth += 1
+                        i += 2
+                    } else if i + 1 < n && byte_at(text, i) == 42 && byte_at(text, i + 1) == 47 {
+                        depth -= 1
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                }
+                continue
+            }
+        }
+        break
+    }
+    return i
+}
+
+fn pkg_string_index(items: []String, value: String) -> i64 {
+    let mut i = 0
+    while i < items.len() {
+        if items[i] == value { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn pkg_node_end(source: String, kind: i64, offset: i64, end: i64) -> i64 {
+    if end > offset { return end }
+    let n = byte_len(source)
+    let mut i = offset
+    if i >= n { return i }
+    if kind == 2 {
+        i += 1
+        while i < n {
+            let d = byte_at(source, i)
+            if d == 92 {
+                i += 2
+            } else {
+                i += 1
+                if d == 34 { break }
+            }
+        }
+        return i
+    }
+    if kind == 6 || kind == 8 {
+        while i < n && byte_at(source, i) != 40 { i += 1 }
+        if i >= n { return i }
+        i += 1
+        let mut depth = 1
+        while i < n && depth > 0 {
+            let d = byte_at(source, i)
+            if d == 34 {
+                i += 1
+                while i < n {
+                    let e = byte_at(source, i)
+                    if e == 92 {
+                        i += 2
+                    } else {
+                        i += 1
+                        if e == 34 { break }
+                    }
+                }
+            } else if d == 40 {
+                depth += 1
+                i += 1
+            } else if d == 41 {
+                depth -= 1
+                i += 1
+            } else {
+                i += 1
+            }
+        }
+        return i
+    }
+    while i < n {
+        let d = byte_at(source, i)
+        if pkg_ident_continue(d) || d == 45 || d == 43 || d == 46 { i += 1 } else { break }
+    }
+    return i
+}
+
+fn pkg_splice(source: String, start: i64, end: i64, replacement: String) -> String {
+    return byte_slice(source, 0, start) + replacement + byte_slice(source, end, byte_len(source))
+}
+
+struct PkgFieldSpan {
+    key: String,
+    key_start: i64,
+    val_start: i64,
+    val_end: i64,
+}
+
+fn pkg_skip_hws(text: String, start: i64) -> i64 {
+    let n = byte_len(text)
+    let mut i = start
+    while i < n {
+        let c = byte_at(text, i)
+        if c == 32 || c == 9 { i += 1 } else { break }
+    }
+    return i
+}
+
+fn pkg_remove_field_span(text: String, key_start: i64, val_end: i64) -> String {
+    let n = byte_len(text)
+    let after = pkg_skip_hws(text, val_end)
+    if after < n && byte_at(text, after) == 44 {
+        let mut end = after + 1
+        if end < n && byte_at(text, end) == 32 { end += 1 }
+        return pkg_splice(text, key_start, end, "")
+    }
+    let mut prev = key_start
+    while prev > 0 {
+        let c = byte_at(text, prev - 1)
+        if c == 32 || c == 9 || c == 10 || c == 13 { prev -= 1 } else { break }
+    }
+    if prev > 0 && byte_at(text, prev - 1) == 44 {
+        return pkg_splice(text, prev - 1, val_end, "")
+    }
+    return pkg_splice(text, key_start, val_end, "")
+}
+
+fn pkg_check_retained_constraints(mut r: ManifestReader, child: ManifestNode, plan: PkgDepPlan) -> Result[void, String] {
+    let mut i = 0
+    while i < child.keys.len() {
+        let key = child.keys.as_slice()[i]
+        let val_id = child.children.index_get(i)
+        let val_kind = r.nodes.as_slice()[val_id].kind
+        let val_text = r.nodes.as_slice()[val_id].text
+        if key == "package" {
+            if val_kind != 2 { return Err("dependency `package` field must be a string") }
+            if val_text != plan.package {
+                return Err("incompatible retained `package` constraint `" + val_text + "` for resolved package `" + plan.package + "`")
+            }
+        } else if key == "version" {
+            if val_kind != 2 { return Err("dependency `version` field must be a string") }
+            if plan.version != "" && !fetch_version_matches(val_text, plan.version) {
+                return Err("incompatible retained `version` constraint `" + val_text + "` for `" + plan.package + "` (resolved " + plan.version + ")")
+            }
+        } else if key == "fingerprint" {
+            let existing_fp = manifest_uint(mut r, val_id)?
+            if plan.fingerprint != 0 && existing_fp != plan.fingerprint {
+                return Err("incompatible retained `fingerprint` constraint for `" + plan.package + "`")
+            }
+        } else if key == "hash" {
+            if val_kind != 2 { return Err("dependency `hash` field must be a string") }
+            let existing_hash = manifest_hash(val_text) ?? {
+                return Err("invalid retained `hash` constraint for `" + plan.package + "`")
+            }
+            if plan.hash != "" && existing_hash != plan.hash {
+                return Err("incompatible retained `hash` constraint for `" + plan.package + "`")
+            }
+        }
+        i += 1
+    }
+    return Ok(void)
+}
+
+fn pkg_desired_source_value(key: String, plan: PkgDepPlan, has_package: bool) -> String {
+    if plan.source_kind == "path" {
+        if key == "path" { return pkg_quote(plan.path) }
+        if key == "package" && !has_package && plan.alias != plan.package { return pkg_quote(plan.package) }
+        return ""
+    }
+    if key == "git" { return pkg_quote(plan.manifest_git) }
+    if key == "tag" && plan.selector == "tag" { return pkg_quote(plan.selector_ref) }
+    if key == "branch" && plan.selector == "branch" { return pkg_quote(plan.selector_ref) }
+    if key == "rev" && plan.selector != "tag" && plan.selector != "branch" { return pkg_quote(plan.revision) }
+    if key == "subdir" && plan.subdir != "" { return pkg_quote(plan.subdir) }
+    if key == "package" && !has_package && plan.alias != plan.package { return pkg_quote(plan.package) }
+    return ""
+}
+
+fn pkg_is_obsolete_source_key(key: String, plan: PkgDepPlan) -> bool {
+    if key == "url" || key == "workspace" { return true }
+    if plan.source_kind == "path" {
+        return key == "git" || key == "rev" || key == "tag" || key == "branch" || key == "subdir"
+    }
+    if key == "path" { return true }
+    if key == "subdir" { return plan.subdir == "" }
+    if key == "tag" { return plan.selector != "tag" }
+    if key == "branch" { return plan.selector != "branch" }
+    if key == "rev" { return plan.selector == "tag" || plan.selector == "branch" }
+    return false
+}
+
+fn pkg_find_record_open(source: String, start: i64) -> Result[i64, String] {
+    let n = byte_len(source)
+    let mut i = pkg_skip_trivia(source, start)
+    if i < n && byte_at(source, i) == 46 {
+        i = pkg_skip_trivia(source, i + 1)
+    }
+    if i < n && byte_at(source, i) == 123 { return Ok(i) }
+    return Err("expected dependency record opening `{`")
+}
+
+fn pkg_update_dep_record(source: String, mut r: ManifestReader, child: ManifestNode, plan: PkgDepPlan) -> Result[String, String] {
+    pkg_check_retained_constraints(mut r, child, plan)?
+    let open_brace = pkg_find_record_open(source, child.offset)?
+    let spans = DomainVec[PkgFieldSpan].new()
+    defer spans.drop()
+    let mut pos = open_brace + 1
+    let mut has_package = false
+    let mut i = 0
+    while i < child.keys.len() {
+        let key_start = pkg_skip_trivia(source, pos)
+        let key = child.keys.as_slice()[i]
+        if key == "package" { has_package = true }
+        let val_id = child.children.index_get(i)
+        let val_start = r.nodes.as_slice()[val_id].offset
+        let val_end = pkg_node_end(source, r.nodes.as_slice()[val_id].kind,
+            r.nodes.as_slice()[val_id].offset, r.nodes.as_slice()[val_id].end)
+        spans.push(PkgFieldSpan { key: key, key_start: key_start, val_start: val_start, val_end: val_end })
+        pos = pkg_skip_trivia(source, val_end)
+        if pos < child.end && byte_at(source, pos) == 44 { pos += 1 }
+        i += 1
+    }
+    let desired_keys = DomainVec[String].new()
+    defer desired_keys.drop()
+    if !has_package && plan.alias != plan.package { desired_keys.push("package") }
+    if plan.source_kind == "path" {
+        desired_keys.push("path")
+    } else {
+        desired_keys.push("git")
+        if plan.selector == "tag" { desired_keys.push("tag") }
+        else if plan.selector == "branch" { desired_keys.push("branch") }
+        else { desired_keys.push("rev") }
+        if plan.subdir != "" { desired_keys.push("subdir") }
+    }
+    let handled = DomainVec[bool].new()
+    defer handled.drop()
+    i = 0
+    while i < desired_keys.len() { handled.push(false); i += 1 }
+
+    // Apply replacements and removals right-to-left so earlier byte offsets stay valid.
+    let mut out = source
+    let mut last_kept_end = -1
+    let mut delta_to_end = 0
+    let mut kept_any = false
+    i = spans.len() - 1
+    while i >= 0 {
+        let sp = spans.index_get(i)
+        let d_idx = pkg_string_index_vec(desired_keys, sp.key)
+        if d_idx >= 0 {
+            let val_text = pkg_desired_source_value(sp.key, plan, has_package)
+            out = pkg_splice(out, sp.val_start, sp.val_end, val_text)
+            handled.set(d_idx, true)
+            let new_end = sp.val_start + byte_len(val_text)
+            if !kept_any {
+                last_kept_end = new_end
+                kept_any = true
+            } else {
+                delta_to_end += byte_len(val_text) - (sp.val_end - sp.val_start)
+            }
+        } else if pkg_is_obsolete_source_key(sp.key, plan) {
+            let before_len = byte_len(out)
+            out = pkg_remove_field_span(out, sp.key_start, sp.val_end)
+            if kept_any {
+                delta_to_end += byte_len(out) - before_len
+            }
+        } else {
+            if !kept_any {
+                last_kept_end = sp.val_end
+                kept_any = true
+            }
+        }
+        i -= 1
+    }
+    let mut missing = ""
+    i = 0
+    while i < desired_keys.len() {
+        if !handled.index_get(i) {
+            let k = desired_keys.index_get(i)
+            let v = pkg_desired_source_value(k, plan, has_package)
+            if missing != "" { missing = missing + ", " }
+            missing = missing + k + ": " + v
+        }
+        i += 1
+    }
+    if missing != "" {
+        if kept_any {
+            let insert_at = last_kept_end + delta_to_end
+            out = pkg_splice(out, insert_at, insert_at, ", " + missing)
+        } else {
+            let at = open_brace + 1
+            out = pkg_splice(out, at, at, " " + missing + " ")
+        }
+    }
+    return Ok(out)
+}
+
+fn pkg_string_index_vec(items: DomainVec[String], value: String) -> i64 {
+    let mut i = 0
+    while i < items.len() {
+        if items.index_get(i) == value { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn pkg_update_manifest(source: String, group: String, alias: String, entry_value: String,
+    plan: PkgDepPlan) -> Result[String, String] {
+    let open = manifest_package_record_offset(source, "mod.kova")?
+    let mut r = manifest_reader(source, "mod.kova")
+    defer manifest_reader_destroy(move r)
+    manifest_advance(mut r, open)
+    let root_id = manifest_value(mut r, 0)?
+    let root = manifest_require(mut r, root_id, 0, "Mod record")?
+    let group_index = pkg_string_index(root.keys.as_slice(), group)
+    if group_index >= 0 {
+        let group_node = manifest_require(mut r, root.children.index_get(group_index), 0, "dependencies record")?
+        let alias_index = pkg_string_index(group_node.keys.as_slice(), alias)
+        if alias_index >= 0 {
+            let child_id = group_node.children.index_get(alias_index)
+            let child_kind = r.nodes.as_slice()[child_id].kind
+            if child_kind == 0 {
+                let child_node = manifest_require(mut r, child_id, 0, "dependency record")?
+                return pkg_update_dep_record(source, mut r, child_node, plan)
+            }
+            if child_kind == 2 {
+                let req_ver = r.nodes.as_slice()[child_id].text
+                if plan.version != "" && !fetch_version_matches(req_ver, plan.version) {
+                    return Err("incompatible retained `version` constraint `" + req_ver + "` for `" + plan.package + "` (resolved " + plan.version + ")")
+                }
+                let child_start = r.nodes.as_slice()[child_id].offset
+                let end = pkg_node_end(source, child_kind, child_start, r.nodes.as_slice()[child_id].end)
+                let inner = byte_slice(entry_value, 1, byte_len(entry_value))
+                let with_ver = "{ version: " + pkg_quote(req_ver) + "," + inner
+                return Ok(pkg_splice(source, child_start, end, with_ver))
+            }
+            let child_start = r.nodes.as_slice()[child_id].offset
+            let end = pkg_node_end(source, child_kind,
+                child_start, r.nodes.as_slice()[child_id].end)
+            return Ok(pkg_splice(source, child_start, end, entry_value))
+        }
+        if group_node.keys.len() == 0 {
+            let at = group_node.offset + 1
+            return Ok(pkg_splice(source, at, at, " " + alias + ": " + entry_value + " "))
+        }
+        let last_index = group_node.keys.len() - 1
+        let last_id = group_node.children.index_get(last_index)
+        let at = pkg_node_end(source, r.nodes.as_slice()[last_id].kind,
+            r.nodes.as_slice()[last_id].offset, r.nodes.as_slice()[last_id].end)
+        return Ok(pkg_splice(source, at, at, ", " + alias + ": " + entry_value))
+    }
+    let group_value = group + ": { " + alias + ": " + entry_value + " }"
+    if root.keys.len() == 0 {
+        let at = root.offset + 1
+        return Ok(pkg_splice(source, at, at, " " + group_value + " "))
+    }
+    let last_index = root.keys.len() - 1
+    let last_id = root.children.index_get(last_index)
+    let at = pkg_node_end(source, r.nodes.as_slice()[last_id].kind,
+        r.nodes.as_slice()[last_id].offset, r.nodes.as_slice()[last_id].end)
+    return Ok(pkg_splice(source, at, at, ", " + group_value))
+}
+
+fn pkg_quote(value: String) -> String {
+    return build_quote(value)
+}
+
+fn pkg_dep_manifest_value(plan: PkgDepPlan) -> String {
+    let mut fields = DomainVec[String].new()
+    defer fields.drop()
+    if plan.alias != plan.package {
+        fields.push("package: " + pkg_quote(plan.package))
+    }
+    if plan.source_kind == "path" {
+        fields.push("path: " + pkg_quote(plan.path))
+    } else {
+        fields.push("git: " + pkg_quote(plan.manifest_git))
+        if plan.selector == "tag" {
+            fields.push("tag: " + pkg_quote(plan.selector_ref))
+        } else if plan.selector == "branch" {
+            fields.push("branch: " + pkg_quote(plan.selector_ref))
+        } else {
+            fields.push("rev: " + pkg_quote(plan.revision))
+        }
+        if plan.subdir != "" {
+            fields.push("subdir: " + pkg_quote(plan.subdir))
+        }
+    }
+    let mut out = "{ "
+    let mut i = 0
+    while i < fields.len() {
+        if i > 0 { out = out + ", " }
+        out = out + fields.index_get(i)
+        i += 1
+    }
+    return out + " }"
+}
+
+fn pkg_parse_mod_manifest(text: String) -> Result[FetchManifest, String] {
+    let doc = domain_parse_document((workspace_source(text)?).source)?
+    if let Some(w) = doc.workspace { domain_workspace_release(w) }
+    let Some(manifest) = doc.package else {
+        return Err("mod.kova: missing Mod declaration")
+    }
+    let sources = DomainVec[FetchGitSource].new()
+    for group in ["deps", "build_deps", "dev_deps"] {
+        let deps = if group == "deps" { manifest.deps } else if group == "build_deps" { manifest.build_deps } else { manifest.dev_deps }
+        for dep in deps {
+            if dep.git != "" {
+                sources.push(FetchGitSource {
+                    group: group,
+                    alias: dep.alias,
+                    url: dep.git,
+                    selector: if dep.rev != "" { "rev" } else if dep.git_tag != "" { "tag" } else if dep.git_branch != "" { "branch" } else { "" },
+                    ref: if dep.rev != "" { dep.rev } else if dep.git_tag != "" { dep.git_tag } else { dep.git_branch },
+                    subdir: dep.subdir,
+                })
+            }
+        }
+    }
+    return Ok(FetchManifest { manifest: manifest, git_sources: sources })
+}
+
+fn pkg_validate_manifest_edit(text: String, group: String, plan: PkgDepPlan) -> Result[void, String] {
+    let parsed = pkg_parse_mod_manifest(text)?
+    defer fetch_manifest_destroy(parsed)
+    let deps = if group == "dev_deps" { parsed.manifest.dev_deps } else { parsed.manifest.deps }
+    let mut i = 0
+    while i < deps.len() {
+        let dep = deps.index_get(i)
+        if dep.alias == plan.alias {
+            if dep.package != plan.package { return Err("manifest update changed dependency package identity") }
+            if plan.source_kind == "path" {
+                if dep.path != plan.path || dep.git != "" { return Err("manifest update wrote invalid path dependency") }
+            } else {
+                if dep.git != plan.manifest_git || dep.subdir != plan.subdir { return Err("manifest update wrote invalid Git dependency") }
+                if dep.rev == "" && dep.git_tag == "" && dep.git_branch == "" { return Err("manifest update omitted Git selector") }
+            }
+            return Ok(void)
+        }
+        i += 1
+    }
+    return Err("manifest update did not add dependency `" + plan.alias + "`")
+}
+
+fn pkg_cwd() -> String {
+    let cwd = host_root_path(".")
+    if cwd != "" { return cwd }
+    return env_get("PWD") ?? "."
+}
+
+fn pkg_manifest_present(path: String) -> Result[bool, String] {
+    let st = driver_tool_entry_status(path)
+    if st > 0 { return Ok(true) }
+    if st == 0 { return Ok(false) }
+    return Err("cannot inspect `" + path + "` (status " + f"{st}" + ")")
+}
+
+fn pkg_find_project(start: String) -> Result[String, String] {
+    let cwd = pkg_cwd()
+    let candidate = if start == "" { cwd } else { pkg_abs_path(cwd, start) }
+    if candidate == "" { return Err("cannot find project directory: " + start) }
+    let mut current = candidate
+    while true {
+        if pkg_manifest_present(host_path_join(current, "mod.kova"))? { return Ok(current) }
+        let parent = host_path_dirname(current)
+        if parent == current { break }
+        current = parent
+    }
+    return Err("no mod.kova found in " + (if start == "" { cwd } else { start }) + " or any parent directory")
+}
+
+fn pkg_lock_root(project_root: String) -> String {
+    let workspace = hpb_find_workspace(project_root) catch { return project_root }
+    let owner = match workspace { Some(w) => w.root, None => project_root }
+    if let Some(w) = workspace { domain_workspace_release(w.manifest) }
+    return owner
+}
+
+fn pkg_git_manifest_value(spec: String, cwd: String, project_root: String) -> String {
+    if contains(spec, "://") || starts_with(spec, "git+") { return spec }
+    if path_is_abs(spec) { return spec }
+    let abs = pkg_abs_path(cwd, spec)
+    if abs == "" { return spec }
+    let relative = path_relative(project_root, abs)
+    if relative == "" { return spec }
+    return relative
+}
+
+fn pkg_is_registry_spec(spec: String, cwd: String) -> bool {
+    if spec == "" || contains(spec, "://") || starts_with(spec, "git+") || starts_with(spec, ".") ||
+        starts_with(spec, "/") || contains(spec, "\\") || contains(spec, ":") || ends_with(spec, ".git") {
+        return false
+    }
+    if manifest_name_valid(spec) { return true }
+    if manifest_package_path_valid(spec) && host_root_path(host_path_join(cwd, spec)) == "" {
+        return true
+    }
+    return false
+}
+
+fn pkg_registry_error(spec: String, offline: bool) -> String {
+    if offline {
+        return "bare package `" + spec + "` is reserved for kova-pl/registry, which is unavailable with --offline; use a Git URL or `--path <dir>`"
+    }
+    return "bare package `" + spec + "` is reserved for kova-pl/registry, but registry resolution is not configured; use a Git URL or `--path <dir>`"
+}
+
+fn pkg_abs_path(base: String, path: String) -> String {
+    let candidate = if path_is_abs(path) { path } else { host_path_join(base, path) }
+    return host_root_path(candidate)
+}
+
+fn pkg_plan_path(project_root: String, raw_path: String, requested_alias: String) -> Result[PkgDepPlan, String] {
+    let cwd = pkg_cwd()
+    let target = pkg_abs_path(cwd, raw_path)
+    if target == "" || !driver_tool_exists(host_path_join(target, "mod.kova")) {
+        return Err("path dependency has no readable mod.kova: " + raw_path)
+    }
+    let source = driver_tool_read(host_path_join(target, "mod.kova"))?
+    let parsed = pkg_parse_mod_manifest(source) catch error {
+        return Err("invalid dependency mod.kova: " + error)
+    }
+    let package = parsed.manifest.name
+    let version = parsed.manifest.version
+    let fingerprint = parsed.manifest.fingerprint
+    fetch_manifest_destroy(parsed)
+    if !manifest_package_path_valid(package) { return Err("invalid dependency package name: " + package) }
+    let mut relative = path_relative(project_root, target)
+    relative = fetch_normal_path(relative) catch error { return Err("invalid dependency path: " + error) }
+    if relative == "." { return Err("path dependency resolves to the project itself") }
+    if starts_with(relative, "/") || contains(relative, ":") {
+        return Err("path dependency must be relative to the project root: " + raw_path)
+    }
+    let alias = if requested_alias == "" { package } else { requested_alias }
+    if !manifest_name_valid(alias) { return Err("invalid dependency alias: " + alias) }
+    let hash = fetch_tree_digest(target, false)?
+    return Ok(PkgDepPlan {
+        alias: alias, package: package, source_kind: "path", manifest_git: "", resolved_url: "",
+        selector: "", selector_ref: "", subdir: "", path: relative, version: version, fingerprint: fingerprint,
+        revision: "", object_format: "", hash: hash,
+    })
+}
+
+fn pkg_probe_git(project_root: String, lock_root: String, raw_git: String, selector: String,
+    selector_ref: String, subdir: String, offline: bool, known_package: String) -> Result[PkgGitProbe, String] {
+    if subdir != "" && !fetch_subdir_valid(subdir) { return Err("invalid Git subdir: " + subdir) }
+    let _checked_ref = fetch_git_ref(selector, selector_ref)?
+    let resolved_url = fetch_git_location(raw_git, project_root)?
+    let prior = fetch_prior(lock_root)?
+    defer fetch_lock_destroy(prior)
+    let mut pinned_name = known_package
+    let mut pin: Option[FetchLockEntry] = None
+    if offline {
+        if selector != "rev" {
+            let reason = if selector == "" { "HEAD without --rev" } else { selector + " `" + selector_ref + "`" }
+            return Err("offline Git dependency cannot verify " + reason + " without network access; pass `--rev <oid>` matching kova.lock or run without --offline")
+        }
+        let mut found = 0
+        let mut i = 0
+        while i < prior.entries.len() {
+            let entry = prior.entries.index_get(i)
+            let name_matches = known_package == "" || entry.name == known_package
+            let rev_matches = starts_with(entry.git_revision, selector_ref)
+            if entry.url == resolved_url && entry.subdir == subdir && name_matches && rev_matches {
+                if found > 0 { return Err("ambiguous lockfile pin for " + resolved_url) }
+                pin = Some(entry)
+                pinned_name = entry.name
+                found += 1
+            }
+            i += 1
+        }
+        if found == 0 {
+            return Err("offline Git dependency is not cached or locked at revision `" + selector_ref + "`: " + raw_git + "; run without --offline to fetch it")
+        }
+    }
+    let dep = DomainDependency {
+        alias: pinned_name, package: pinned_name, version: "", fingerprint: 0, path: "", url: "",
+        git: raw_git, rev: if selector == "rev" { selector_ref } else { "" },
+        git_tag: if selector == "tag" { selector_ref } else { "" },
+        git_branch: if selector == "branch" { selector_ref } else { "" },
+        subdir: subdir, hash: "", lazy: false, workspace_alias: None,
+        options: DomainVec[ManifestOption].new(),
+    }
+    defer domain_dependency_release(dep)
+    let source = FetchGitSource {
+        group: "deps", alias: pinned_name, url: raw_git, selector: selector, ref: selector_ref, subdir: subdir,
+    }
+    let mut state = fetch_state(lock_root, FetchOptions { update: !offline, offline: offline }, prior)?
+    defer fetch_state_destroy(state)
+    let checkout = fetch_checkout(state, dep, source, resolved_url, pin)?
+    defer fetch_discard_staging(state, checkout.staging)
+    let parsed = fetch_read_manifest(checkout.root)?
+    defer fetch_manifest_destroy(parsed)
+    let package = parsed.manifest.name
+    let version = parsed.manifest.version
+    let fingerprint = parsed.manifest.fingerprint
+    if !manifest_package_path_valid(package) { return Err("invalid dependency package name: " + package) }
+    return Ok(PkgGitProbe {
+        package: package, version: version, fingerprint: fingerprint, revision: checkout.revision,
+        object_format: checkout.object_format, hash: checkout.hash,
+    })
+}
+
+fn pkg_plan_git(project_root: String, lock_root: String, spec: String, requested_alias: String,
+    selector: String, selector_ref: String, subdir: String, offline: bool) -> Result[PkgDepPlan, String] {
+    let cwd = pkg_cwd()
+    let manifest_git = pkg_git_manifest_value(spec, cwd, project_root)
+    let probe = pkg_probe_git(project_root, lock_root, manifest_git, selector, selector_ref, subdir, offline, "")?
+    let alias = if requested_alias == "" { probe.package } else { requested_alias }
+    if !manifest_name_valid(alias) { return Err("invalid dependency alias: " + alias) }
+    let mut actual_selector = selector
+    let mut actual_ref = selector_ref
+    if selector != "tag" && selector != "branch" {
+        actual_selector = "rev"
+        actual_ref = probe.revision
+    }
+    return Ok(PkgDepPlan {
+        alias: alias, package: probe.package, source_kind: "git", manifest_git: manifest_git,
+        resolved_url: fetch_git_location(manifest_git, project_root)?, selector: actual_selector,
+        selector_ref: actual_ref, subdir: subdir, path: "", version: probe.version,
+        fingerprint: probe.fingerprint, revision: probe.revision, object_format: probe.object_format, hash: probe.hash,
+    })
+}
+
+fn pkg_fingerprint_hex(fingerprint: u64) -> String {
+    if fingerprint == 0 { return "" }
+    let mut out = "0x"
+    let mut shift = 60
+    while shift >= 0 {
+        let digit = builtin.lossy_to[i64]((fingerprint >> builtin.lossy_to[u64](shift)) & 15)
+        out = out + byte_slice("0123456789abcdef", digit, digit + 1)
+        shift -= 4
+    }
+    return out
+}
+
+fn pkg_option_text(value: BuildOptionValue) -> String {
+    return match value {
+        BuildOptionValue.Bool(v) => if v { "bool:true" } else { "bool:false" },
+        BuildOptionValue.Integer(v) => "int:" + f"{v}",
+        BuildOptionValue.Text(v) => "text:" + v,
+        BuildOptionValue.Tag(v) => "tag:" + v,
+    }
+}
+
+const PKG_FS_UNSUPPORTED: i32 = 15
+
+fn pkg_lock_entry_equal(left: FetchLockEntry, right: FetchLockEntry) -> bool {
+    return pkg_lock_entry_equal_except(left, right, false, false)
+}
+
+fn pkg_lock_entry_equal_except(left: FetchLockEntry, right: FetchLockEntry,
+    allow_hash: bool, allow_deps: bool) -> bool {
+    if left.name != right.name || left.version != right.version ||
+        (!allow_hash && left.hash != right.hash) ||
+        left.url != right.url || left.git_revision != right.git_revision ||
+        left.git_object_format != right.git_object_format || left.subdir != right.subdir ||
+        left.fingerprint != right.fingerprint || left.lazy != right.lazy ||
+        left.links_native != right.links_native || left.offline_missing_pin != right.offline_missing_pin {
+        return false
+    }
+    if left.capabilities.len() != right.capabilities.len() ||
+        left.options.len() != right.options.len() ||
+        (!allow_deps && left.dependencies.len() != right.dependencies.len()) {
+        return false
+    }
+    let mut i = 0
+    while i < left.capabilities.len() {
+        if left.capabilities.index_get(i) != right.capabilities.index_get(i) { return false }
+        i += 1
+    }
+    i = 0
+    while i < left.options.len() {
+        let opt = left.options.index_get(i)
+        let mut found = false
+        let mut j = 0
+        while j < right.options.len() {
+            let other = right.options.index_get(j)
+            if opt.name == other.name && pkg_option_text(opt.value) == pkg_option_text(other.value) {
+                found = true
+                break
+            }
+            j += 1
+        }
+        if !found { return false }
+        i += 1
+    }
+    if !allow_deps {
+        i = 0
+        while i < left.dependencies.len() {
+            let dep = left.dependencies.index_get(i)
+            let mut found = false
+            let mut j = 0
+            while j < right.dependencies.len() {
+                let other = right.dependencies.index_get(j)
+                if dep.name == other.name && dep.value == other.value {
+                    found = true
+                    break
+                }
+                j += 1
+            }
+            if !found { return false }
+            i += 1
+        }
+    }
+    return true
+}
+
+fn pkg_find_lock_entry(lock: FetchLock, name: String, version: String) -> i64 {
+    let mut i = 0
+    while i < lock.entries.len() {
+        let entry = lock.entries.index_get(i)
+        if entry.name == name && (version == "" || entry.version == version) { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn pkg_lock_entry_index_by_name(lock: FetchLock, name: String) -> i64 {
+    let mut i = 0
+    while i < lock.entries.len() {
+        if lock.entries.index_get(i).name == name { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn pkg_lock_entry_index_by_dep_name(lock: FetchLock, dep_name: String, dep_vers: String) -> i64 {
+    let mut i = 0
+    while i < lock.entries.len() {
+        let e = lock.entries.index_get(i)
+        if e.name == dep_name && (dep_vers == "" || e.version == dep_vers) { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn pkg_collect_preserved_closure(existing: FetchLock, keep_roots: DomainVec[String],
+    skip_package: String, preserved: DomainVec[String]) {
+    let queue = DomainVec[String].new()
+    defer queue.drop()
+    let mut i = 0
+    while i < keep_roots.len() {
+        let name = keep_roots.index_get(i)
+        if name != "" && name != skip_package && pkg_string_index_vec(preserved, name) < 0 {
+            preserved.push(name)
+            queue.push(name)
+        }
+        i += 1
+    }
+    let mut head = 0
+    while head < queue.len() {
+        let current = queue.index_get(head)
+        head += 1
+        let idx = pkg_lock_entry_index_by_name(existing, current)
+        if idx < 0 { continue }
+        let entry = existing.entries.index_get(idx)
+        let mut j = 0
+        while j < entry.dependencies.len() {
+            let dep = entry.dependencies.index_get(j)
+            let target_idx = pkg_lock_entry_index_by_dep_name(existing, dep.name, dep.value)
+            let next_name = if target_idx >= 0 { existing.entries.index_get(target_idx).name } else { dep.name }
+            if next_name != "" && next_name != skip_package && pkg_string_index_vec(preserved, next_name) < 0 {
+                preserved.push(next_name)
+                queue.push(next_name)
+            }
+            j += 1
+        }
+    }
+}
+
+fn pkg_validate_existing_lock(existing_text: String, resolved_text: String, allow_new: bool,
+    skip_package: String) -> Result[void, String] {
+    let empty = DomainVec[String].new()
+    defer empty.drop()
+    return pkg_validate_existing_lock_closure(existing_text, resolved_text, allow_new, skip_package, empty, false)
+}
+
+fn pkg_validate_existing_lock_closure(existing_text: String, resolved_text: String, allow_new: bool,
+    skip_package: String, keep_roots: DomainVec[String], use_closure: bool) -> Result[void, String] {
+    let existing = parse_fetch_lock(existing_text)?
+    defer fetch_lock_destroy(existing)
+    let resolved = parse_fetch_lock(resolved_text)?
+    defer fetch_lock_destroy(resolved)
+    if skip_package == "" && existing.entries.len() == resolved.entries.len() {
+        let mut equal = true
+        let mut i = 0
+        while i < existing.entries.len() {
+            if !pkg_lock_entry_equal(existing.entries.index_get(i), resolved.entries.index_get(i)) {
+                equal = false
+                break
+            }
+            i += 1
+        }
+        if equal { return Ok(void) }
+    }
+    if !allow_new {
+        return Err("lockfile mismatch: kova.lock does not match mod.kova (checksum, fingerprint, or revision differs); run `kova install` without --frozen")
+    }
+    let preserved = DomainVec[String].new()
+    defer preserved.drop()
+    if use_closure && skip_package != "" {
+        pkg_collect_preserved_closure(existing, keep_roots, skip_package, preserved)
+    }
+    let mut i = 0
+    while i < existing.entries.len() {
+        let old = existing.entries.index_get(i)
+        if skip_package != "" {
+            if old.name == skip_package {
+                i += 1
+                continue
+            }
+            if use_closure && pkg_string_index_vec(preserved, old.name) < 0 {
+                i += 1
+                continue
+            }
+        }
+        let found = pkg_find_lock_entry(resolved, old.name, old.version)
+        if found < 0 {
+            return Err("lockfile mismatch: entry `" + old.name + "@" + old.version + "` is not in the resolved dependency graph")
+        }
+        if !pkg_lock_entry_equal(old, resolved.entries.index_get(found)) {
+            return Err("lockfile mismatch for `" + old.name + "@" + old.version + "`: checksum, fingerprint, revision, or source differs")
+        }
+        i += 1
+    }
+    return Ok(void)
+}
+
+fn pkg_path_forbid_git_deps(dir: String, visited: DomainVec[String], depth: i64) -> Result[void, String] {
+    if depth > 64 { return Err("path dependency nesting exceeds limit while checking --offline guard") }
+    let mut i = 0
+    while i < visited.len() {
+        if visited.index_get(i) == dir { return Ok(void) }
+        i += 1
+    }
+    visited.push(dir)
+    let source = driver_tool_read(host_path_join(dir, "mod.kova"))?
+    let parsed = pkg_parse_mod_manifest(source) catch error {
+        return Err("invalid dependency mod.kova: " + error)
+    }
+    defer fetch_manifest_destroy(parsed)
+    if parsed.git_sources.len() > 0 {
+        return Err("--offline cannot add a path dependency that declares Git dependencies")
+    }
+    let mut group = 0
+    while group < 3 {
+        let deps = if group == 0 {
+            parsed.manifest.deps
+        } else if group == 1 {
+            parsed.manifest.build_deps
+        } else {
+            parsed.manifest.dev_deps
+        }
+        let mut j = 0
+        while j < deps.len() {
+            let dep = deps.index_get(j)
+            if dep.git != "" || dep.url != "" {
+                return Err("--offline cannot add a path dependency that declares remote dependency `" + dep.alias + "`")
+            }
+            if dep.path != "" {
+                let child = pkg_abs_path(dir, dep.path)
+                if child != "" {
+                    pkg_path_forbid_git_deps(child, visited, depth + 1)?
+                }
+            }
+            j += 1
+        }
+        group += 1
+    }
+    return Ok(void)
+}
+
+fn pkg_write_lock(path: String, text: String) -> Result[void, String] {
+    let parsed = parse_fetch_lock(text)?
+    defer fetch_lock_destroy(parsed)
+    fetch_validate_lock_oids(parsed)?
+    return write_fetch_lock(host_path_dirname(path), parsed)
+}
+
+fn pkg_verify_add_resolution(plan: PkgDepPlan, lock_text: String) -> Result[PkgLockView, String] {
+    let lock = parse_fetch_lock(lock_text)?
+    defer fetch_lock_destroy(lock)
+    let found = pkg_find_lock_entry(lock, plan.package, plan.version)
+    if found < 0 {
+        return Err("resolved lockfile is missing dependency `" + plan.package + "@" + plan.version + "`")
+    }
+    let entry = lock.entries.index_get(found)
+    if entry.fingerprint != plan.fingerprint {
+        return Err("package fingerprint mismatch for `" + plan.package + "`")
+    }
+    if plan.source_kind == "path" {
+        if entry.hash != plan.hash {
+            return Err("package checksum mismatch for `" + plan.package + "`")
+        }
+    } else {
+        if entry.git_revision != plan.revision || entry.git_object_format != plan.object_format ||
+            entry.hash != plan.hash || entry.subdir != plan.subdir {
+            return Err("Git revision or checksum mismatch for `" + plan.package + "`")
+        }
+    }
+    return Ok(PkgLockView {
+        version: entry.version, hash: entry.hash, revision: entry.git_revision,
+        object_format: entry.git_object_format, fingerprint: pkg_fingerprint_hex(entry.fingerprint),
+        package_count: lock.entries.len(),
+    })
+}
+
+fn pkg_entry_source(entry: FetchLockEntry) -> String {
+    if starts_with(entry.url, "path:") { return "path" }
+    return "git"
+}
+
+fn pkg_dependency_json_object(mut json: JsonBuilder, entry: FetchLockEntry) {
+    json.begin_object()
+    json.field_str("name", entry.name)
+    json.field_str("version", entry.version)
+    json.field_str("source", pkg_entry_source(entry))
+    json.field_str("url", entry.url)
+    let path = if starts_with(entry.url, "path:") { byte_slice(entry.url, 5, byte_len(entry.url)) } else { "" }
+    json.field_str("path", path)
+    json.field_str("hash", entry.hash)
+    json.field_str("fingerprint", pkg_fingerprint_hex(entry.fingerprint))
+    json.field_str("rev", entry.git_revision)
+    json.field_str("object_format", entry.git_object_format)
+    json.field_str("subdir", entry.subdir)
+    json.end_object()
+}
+
+fn pkg_install_json(req: PkgInstallRequest, outcome: HostFetchOutcome, lock_written: bool) -> Result[String, String] {
+    let lock = parse_fetch_lock(outcome.lock_text)?
+    defer fetch_lock_destroy(lock)
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_str("command", "install")
+    json.field_str("status", "ok")
+    json.field_bool("frozen", req.frozen)
+    json.field_bool("offline", req.offline)
+    json.field_i64("packages", lock.entries.len())
+    json.field_str("lockfile", outcome.lock_path)
+    json.field_bool("lockfile_changed", lock_written)
+    json.begin_field_array("dependencies")
+    let mut i = 0
+    while i < lock.entries.len() {
+        pkg_dependency_json_object(mut json, lock.entries.index_get(i))
+        i += 1
+    }
+    json.end_array()
+    json.end_object()
+    return Ok(json.finish() + "\n")
+}
+
+fn pkg_add_json(plan: PkgDepPlan, view: PkgLockView, manifest_changed: bool, lock_changed: bool,
+    dev: bool) -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_str("command", "add")
+    json.field_str("status", "ok")
+    json.field_str("alias", plan.alias)
+    json.field_str("package", plan.package)
+    json.field_str("version", view.version)
+    json.field_str("source", plan.source_kind)
+    let url = if plan.source_kind == "path" { "path:" + plan.path } else { plan.resolved_url }
+    json.field_str("url", url)
+    json.field_str("path", plan.path)
+    json.field_str("selector", plan.selector)
+    json.field_str("subdir", plan.subdir)
+    json.field_str("rev", view.revision)
+    json.field_str("object_format", view.object_format)
+    json.field_str("hash", view.hash)
+    json.field_str("fingerprint", view.fingerprint)
+    json.field_bool("dev", dev)
+    json.field_bool("manifest_changed", manifest_changed)
+    json.field_bool("lock_changed", lock_changed)
+    json.field_i64("packages", view.package_count)
+    json.end_object()
+    return json.finish() + "\n"
+}
+
+fn pkg_option_value(argv: DomainVec[String], mut i: i64, arg: String, name: String) -> Result[String, String] {
+    let eq = find_byte_offset(arg, "=", 0) ?? { -1 }
+    if eq >= 0 {
+        let value = byte_slice(arg, eq + 1, byte_len(arg))
+        if value == "" { return Err("missing value for " + name) }
+        return Ok(value)
+    }
+    if i + 1 >= argv.len() { return Err("missing value for " + name) }
+    let next = argv.index_get(i + 1)
+    if next == "" || starts_with(next, "-") { return Err("missing value for " + name) }
+    i += 1
+    return Ok(next)
+}
+
+fn pkg_parse_add(argv: DomainVec[String]) -> Result[PkgAddRequest, String] {
+    let mut req = PkgAddRequest {
+        spec: "", alias: "", path: "", selector: "", selector_ref: "", subdir: "",
+        dev: false, offline: false, json: false, help: false,
+    }
+    let positionals = DomainVec[String].new()
+    defer positionals.drop()
+    let mut i = 0
+    while i < argv.len() {
+        let arg = argv.index_get(i)
+        if arg == "--help" || arg == "-h" {
+            req.help = true
+            i += 1
+            continue
+        }
+        if !starts_with(arg, "-") || arg == "-" {
+            positionals.push(arg)
+            i += 1
+            continue
+        }
+        let eq = find_byte_offset(arg, "=", 0) ?? { -1 }
+        let name = if eq >= 0 { byte_slice(arg, 0, eq) } else { arg }
+        if name == "--rev" || name == "--tag" || name == "--branch" {
+            if req.selector != "" { return Err("choose one of --rev, --tag, or --branch") }
+            let value = pkg_option_value(argv, mut i, arg, name)?
+            if name == "--rev" {
+                req.selector = "rev"
+                req.selector_ref = to_lower(value)
+            } else if name == "--tag" {
+                req.selector = "tag"
+                req.selector_ref = value
+            } else {
+                req.selector = "branch"
+                req.selector_ref = value
+            }
+        } else if name == "--subdir" {
+            if req.subdir != "" { return Err("duplicate --subdir") }
+            req.subdir = pkg_option_value(argv, mut i, arg, name)?
+        } else if name == "--path" {
+            if req.path != "" { return Err("duplicate --path") }
+            req.path = pkg_option_value(argv, mut i, arg, name)?
+        } else if name == "--dev" || name == "--offline" || name == "--json" || name == "--frozen" {
+            if eq >= 0 { return Err("option " + name + " does not take a value") }
+            if name == "--dev" { req.dev = true }
+            else if name == "--offline" { req.offline = true }
+            else if name == "--json" { req.json = true }
+            else { return Err("--frozen cannot be used with add because add updates mod.kova and kova.lock") }
+        } else {
+            return Err("unknown option: " + arg)
+        }
+        i += 1
+    }
+    if req.help { return Ok(req) }
+    if req.path != "" {
+        if req.selector != "" || req.subdir != "" {
+            return Err("--path cannot be combined with --rev, --tag, --branch, or --subdir")
+        }
+        if positionals.len() > 1 { return Err("add --path accepts at most one alias") }
+        if positionals.len() == 1 { req.alias = positionals.index_get(0) }
+    } else {
+        if positionals.len() == 0 { return Err("add requires a Git URL, package name, or --path <dir>") }
+        if positionals.len() == 1 {
+            req.spec = positionals.index_get(0)
+        } else if positionals.len() == 2 {
+            req.alias = positionals.index_get(0)
+            req.spec = positionals.index_get(1)
+        } else {
+            return Err("add accepts one source spec and optional alias")
+        }
+    }
+    if req.alias != "" && !manifest_name_valid(req.alias) { return Err("invalid dependency alias: " + req.alias) }
+    if req.subdir != "" && !fetch_subdir_valid(req.subdir) { return Err("invalid Git subdir: " + req.subdir) }
+    if req.selector == "rev" {
+        let _checked = fetch_git_ref("rev", req.selector_ref)?
+    } else if req.selector == "tag" || req.selector == "branch" {
+        let _checked = fetch_git_ref(req.selector, req.selector_ref)?
+    }
+    return Ok(req)
+}
+
+fn pkg_parse_install(argv: DomainVec[String]) -> Result[PkgInstallRequest, String] {
+    let mut req = PkgInstallRequest { project: "", frozen: false, offline: false, json: false, help: false }
+    let mut i = 0
+    while i < argv.len() {
+        let arg = argv.index_get(i)
+        if arg == "--help" || arg == "-h" {
+            req.help = true
+            i += 1
+            continue
+        }
+        if arg == "--frozen" {
+            req.frozen = true
+            i += 1
+            continue
+        }
+        if arg == "--offline" {
+            req.offline = true
+            i += 1
+            continue
+        }
+        if arg == "--json" {
+            req.json = true
+            i += 1
+            continue
+        }
+        if starts_with(arg, "-") {
+            return Err("unknown option: " + arg)
+        }
+        if req.project != "" { return Err("install accepts at most one project directory") }
+        req.project = arg
+        i += 1
+    }
+    return Ok(req)
+}
+
+fn pkg_collect_keep_roots(manifest_root: String, skip_package: String, keep_roots: DomainVec[String]) -> Result[void, String] {
+    let source = driver_tool_read(host_path_join(manifest_root, "mod.kova"))?
+    let parsed = pkg_parse_mod_manifest(source)?
+    defer fetch_manifest_destroy(parsed)
+    let mut group = 0
+    while group < 3 {
+        let deps = if group == 0 {
+            parsed.manifest.deps
+        } else if group == 1 {
+            parsed.manifest.build_deps
+        } else {
+            parsed.manifest.dev_deps
+        }
+        let mut i = 0
+        while i < deps.len() {
+            let dep = deps.index_get(i)
+            let pkg = dep.package
+            if pkg != "" && pkg != skip_package && pkg_string_index_vec(keep_roots, pkg) < 0 {
+                keep_roots.push(pkg)
+            }
+            if let Some(wa) = dep.workspace_alias {
+                if wa != "" && wa != skip_package && pkg_string_index_vec(keep_roots, wa) < 0 {
+                    keep_roots.push(wa)
+                }
+            }
+            i += 1
+        }
+        group += 1
+    }
+    return Ok(void)
+}
+
+fn pkg_collect_all_keep_roots(project_root: String, skip_package: String, keep_roots: DomainVec[String]) -> Result[void, String] {
+    let workspace = hpb_find_workspace(project_root) catch {
+        return pkg_collect_keep_roots(project_root, skip_package, keep_roots)
+    }
+    if let Some(w) = workspace {
+        defer domain_workspace_release(w.manifest)
+        let member_roots = DomainVec[String].new()
+        defer member_roots.drop()
+        hpb_workspace_scope(w, HpbWorkspaceScope { libc_mode: "", all: true, packages: "" }, member_roots)?
+        let mut i = 0
+        while i < member_roots.len() {
+            pkg_collect_keep_roots(member_roots.index_get(i), skip_package, keep_roots)?
+            i += 1
+        }
+        return Ok(void)
+    }
+    return pkg_collect_keep_roots(project_root, skip_package, keep_roots)
+}
+
+fn pkg_is_ancestor_path_dep(lock_root: String, edited_root: String, entry: FetchLockEntry) -> bool {
+    if edited_root == "" || !starts_with(entry.url, "path:") { return false }
+    let rel = byte_slice(entry.url, 5, byte_len(entry.url))
+    let dep_root = host_root_path(if rel == "." { lock_root } else { host_path_join(lock_root, rel) })
+    if dep_root == "" || dep_root == edited_root { return false }
+    let prefix = if ends_with(dep_root, "/") { dep_root } else { dep_root + "/" }
+    return starts_with(edited_root, prefix)
+}
+
+fn pkg_validate_existing_lock_preserved(existing_text: String, resolved_text: String, allow_new: bool,
+    preserved: DomainVec[String], use_preserved: bool, edited_member_package: String,
+    lock_root: String, edited_root: String) -> Result[void, String] {
+    let existing = parse_fetch_lock(existing_text)?
+    defer fetch_lock_destroy(existing)
+    let resolved = parse_fetch_lock(resolved_text)?
+    defer fetch_lock_destroy(resolved)
+    if !use_preserved && existing.entries.len() == resolved.entries.len() {
+        let mut equal = true
+        let mut i = 0
+        while i < existing.entries.len() {
+            if !pkg_lock_entry_equal(existing.entries.index_get(i), resolved.entries.index_get(i)) {
+                equal = false
+                break
+            }
+            i += 1
+        }
+        if equal { return Ok(void) }
+    }
+    if !allow_new {
+        return Err("lockfile mismatch: kova.lock does not match mod.kova (checksum, fingerprint, or revision differs); run `kova install` without --frozen")
+    }
+    let mut i = 0
+    while i < existing.entries.len() {
+        let old = existing.entries.index_get(i)
+        if use_preserved && pkg_string_index_vec(preserved, old.name) < 0 {
+            i += 1
+            continue
+        }
+        let found = pkg_find_lock_entry(resolved, old.name, old.version)
+        if found < 0 {
+            return Err("lockfile mismatch: entry `" + old.name + "@" + old.version + "` is not in the resolved dependency graph")
+        }
+        let next = resolved.entries.index_get(found)
+        if edited_member_package != "" && old.name == edited_member_package {
+            if !pkg_lock_entry_equal_except(old, next, true, true) {
+                return Err("lockfile mismatch for edited workspace member `" + old.name + "@" + old.version + "`: metadata or source differs")
+            }
+            i += 1
+            continue
+        }
+        if pkg_is_ancestor_path_dep(lock_root, edited_root, old) {
+            if !pkg_lock_entry_equal_except(old, next, true, false) {
+                return Err("lockfile mismatch for ancestor workspace package `" + old.name + "@" + old.version + "`: metadata or dependencies differ")
+            }
+            i += 1
+            continue
+        }
+        if !pkg_lock_entry_equal(old, next) {
+            return Err("lockfile mismatch for `" + old.name + "@" + old.version + "`: checksum, fingerprint, revision, or source differs")
+        }
+        i += 1
+    }
+    return Ok(void)
+}
+
+struct PkgTxJournal {
+    owner_root: String,
+    manifest_rel: String,
+    lock_rel: String,
+    phase: String,
+    manifest_before_id: String,
+    original_manifest: String,
+    staged_manifest: String,
+    lock_existed: bool,
+    lock_before_id: String,
+    lock_after_id: String,
+    rollback_lock_id: String,
+    staged_lock_rel: String,
+    original_lock: String,
+    staged_lock: String,
+}
+
+fn pkg_tx_lock_path(lock_root: String) -> String {
+    return host_path_join(lock_root, ".kova-pkg.lock")
+}
+
+fn pkg_tx_journal_path(lock_root: String) -> String {
+    return host_path_join(lock_root, ".kova-pkg-tx")
+}
+
+fn pkg_rel_path_valid(rel: String) -> bool {
+    if rel == "" || starts_with(rel, "/") || contains(rel, "\\") || contains(rel, ":") {
+        return false
+    }
+    let normalized = fetch_normal_path(rel) catch { return false }
+    if normalized == "" || normalized == "." || starts_with(normalized, "..") || starts_with(normalized, "/") {
+        return false
+    }
+    return normalized == rel
+}
+
+fn pkg_manifest_rel_is_project_member(lock_root: String, manifest_rel: String) -> bool {
+    if manifest_rel == "mod.kova" { return true }
+    let workspace = hpb_find_workspace(lock_root) catch { return false }
+    if let Some(w) = workspace {
+        defer domain_workspace_release(w.manifest)
+        let member_roots = DomainVec[String].new()
+        defer member_roots.drop()
+        hpb_workspace_scope(w, HpbWorkspaceScope { libc_mode: "", all: true, packages: "" }, member_roots) catch {
+            return false
+        }
+        let mut i = 0
+        while i < member_roots.len() {
+            let mpath = host_path_join(member_roots.index_get(i), "mod.kova")
+            let mrel = fetch_normal_path(path_relative(lock_root, mpath)) catch { "" }
+            if mrel == manifest_rel { return true }
+            i += 1
+        }
+    }
+    return false
+}
+
+fn pkg_tx_encode(tx: PkgTxJournal) -> String {
+    return "{ owner_root: " + pkg_quote(tx.owner_root) +
+        ", manifest_rel: " + pkg_quote(tx.manifest_rel) +
+        ", lock_rel: " + pkg_quote(tx.lock_rel) +
+        ", phase: " + pkg_quote(tx.phase) +
+        ", manifest_before_id: " + pkg_quote(tx.manifest_before_id) +
+        ", original_manifest: " + pkg_quote(tx.original_manifest) +
+        ", staged_manifest: " + pkg_quote(tx.staged_manifest) +
+        ", lock_existed: " + (if tx.lock_existed { "true" } else { "false" }) +
+        ", lock_before_id: " + pkg_quote(tx.lock_before_id) +
+        ", lock_after_id: " + pkg_quote(tx.lock_after_id) +
+        ", rollback_lock_id: " + pkg_quote(tx.rollback_lock_id) +
+        ", staged_lock_rel: " + pkg_quote(tx.staged_lock_rel) +
+        ", original_lock: " + pkg_quote(tx.original_lock) +
+        ", staged_lock: " + pkg_quote(tx.staged_lock) + " }\n"
+}
+
+fn pkg_tx_decode(source: String) -> Result[PkgTxJournal, String] {
+    let mut r = manifest_reader(source, ".kova-pkg-tx")
+    defer manifest_reader_destroy(move r)
+    let root_id = manifest_value(mut r, 0)?
+    let root = manifest_require(mut r, root_id, 0, "transaction journal")?
+    let mut tx = PkgTxJournal {
+        owner_root: "", manifest_rel: "", lock_rel: "", phase: "",
+        manifest_before_id: "", original_manifest: "", staged_manifest: "",
+        lock_existed: false, lock_before_id: "", lock_after_id: "", rollback_lock_id: "",
+        staged_lock_rel: "", original_lock: "", staged_lock: "",
+    }
+    let mut seen_owner = false
+    let mut seen_mrel = false
+    let mut seen_lrel = false
+    let mut seen_phase = false
+    let mut seen_mbid = false
+    let mut seen_orig_m = false
+    let mut seen_staged_m = false
+    let mut seen_lexisted = false
+    let mut seen_lbid = false
+    let mut seen_laid = false
+    let mut seen_rbid = false
+    let mut seen_srel = false
+    let mut seen_orig_l = false
+    let mut seen_staged_l = false
+    let mut i = 0
+    while i < root.keys.len() {
+        let key = root.keys.as_slice()[i]
+        let child_id = root.children.index_get(i)
+        let kind = r.nodes.as_slice()[child_id].kind
+        let text = r.nodes.as_slice()[child_id].text
+        if key == "owner_root" && kind == 2 { tx.owner_root = text; seen_owner = true }
+        else if key == "manifest_rel" && kind == 2 { tx.manifest_rel = text; seen_mrel = true }
+        else if key == "lock_rel" && kind == 2 { tx.lock_rel = text; seen_lrel = true }
+        else if key == "phase" && kind == 2 { tx.phase = text; seen_phase = true }
+        else if key == "manifest_before_id" && kind == 2 { tx.manifest_before_id = text; seen_mbid = true }
+        else if key == "original_manifest" && kind == 2 { tx.original_manifest = text; seen_orig_m = true }
+        else if key == "staged_manifest" && kind == 2 { tx.staged_manifest = text; seen_staged_m = true }
+        else if key == "lock_existed" && kind == 4 { tx.lock_existed = text == "true"; seen_lexisted = true }
+        else if key == "lock_before_id" && kind == 2 { tx.lock_before_id = text; seen_lbid = true }
+        else if key == "lock_after_id" && kind == 2 { tx.lock_after_id = text; seen_laid = true }
+        else if key == "rollback_lock_id" && kind == 2 { tx.rollback_lock_id = text; seen_rbid = true }
+        else if key == "staged_lock_rel" && kind == 2 { tx.staged_lock_rel = text; seen_srel = true }
+        else if key == "original_lock" && kind == 2 { tx.original_lock = text; seen_orig_l = true }
+        else if key == "staged_lock" && kind == 2 { tx.staged_lock = text; seen_staged_l = true }
+        else { return Err("corrupt transaction journal field `" + key + "`") }
+        i += 1
+    }
+    if !seen_owner || !seen_mrel || !seen_lrel || !seen_phase || !seen_mbid || !seen_orig_m ||
+        !seen_staged_m || !seen_lexisted || !seen_lbid || !seen_laid || !seen_rbid ||
+        !seen_srel || !seen_orig_l || !seen_staged_l {
+        return Err("corrupt transaction journal: missing required field(s)")
+    }
+    if tx.owner_root == "" || !pkg_rel_path_valid(tx.manifest_rel) || !pkg_rel_path_valid(tx.lock_rel) {
+        return Err("corrupt transaction journal: invalid root or relative path")
+    }
+    if tx.lock_rel != "kova.lock" {
+        return Err("corrupt transaction journal: lock_rel must be `kova.lock`")
+    }
+    if tx.staged_lock_rel != "" && (!pkg_rel_path_valid(tx.staged_lock_rel) ||
+        contains(tx.staged_lock_rel, "/") ||
+        (tx.staged_lock_rel != ".kova-lock.staged" && !starts_with(tx.staged_lock_rel, ".kova-lock.staged."))) {
+        return Err("corrupt transaction journal: invalid staged_lock_rel `" + tx.staged_lock_rel + "`")
+    }
+    if tx.phase != "prepared" && tx.phase != "lock_staged" && tx.phase != "lock_published" && tx.phase != "rolling_back" {
+        return Err("corrupt transaction journal: invalid phase `" + tx.phase + "`")
+    }
+    if tx.manifest_before_id == "" {
+        return Err("corrupt transaction journal: missing manifest identity")
+    }
+    return Ok(tx)
+}
+
+fn pkg_tx_update_journal(tx_path: String, tx_snap: usize, old_text: String, tx: PkgTxJournal) -> Result[String, String] {
+    let next_text = pkg_tx_encode(tx)
+    let rc = driver_tool_replace(tx_path, tx_snap, old_text, next_text)
+    if rc != 0 {
+        return Err("failed to update transaction journal `" + tx_path + "` (status " + f"{rc}" + ")")
+    }
+    return Ok(next_text)
+}
+
+fn pkg_tx_remove_diag(label: String, path: String, res_status: i32, quarantine: String) -> String {
+    let mut msg = label + " `" + path + "` (status " + f"{res_status}" + ")"
+    if quarantine != "" {
+        msg = msg + "; quarantined at `" + quarantine + "`"
+    }
+    return msg
+}
+
+fn pkg_sanitize_id_token(id: String) -> String {
+    let mut out = ""
+    let mut i = 0
+    while i < byte_len(id) {
+        let b = byte_at(id, i)
+        if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95 {
+            out = out + byte_slice(id, i, i + 1)
+        } else {
+            out = out + "-"
+        }
+        i += 1
+    }
+    return out
+}
+
+fn pkg_unique_staged_lock_rel(tx_snap: usize, attempt: i64) -> String {
+    let tok = pkg_sanitize_id_token(driver_tool_snapshot_identity(tx_snap))
+    let suffix = if tok != "" { tok } else { "tx" }
+    return ".kova-lock.staged." + suffix + "-" + f"{attempt}"
+}
+
+fn pkg_cleanup_staged_lock(staged_path: String, expected_id: String, expected_text: String) -> Result[void, String] {
+    if expected_id == "" || staged_path == "" { return Ok(void) }
+    let st = driver_tool_entry_status(staged_path)
+    if st == 0 { return Ok(void) }
+    if st < 0 {
+        return Err("cannot inspect staged lockfile `" + staged_path + "` (status " + f"{st}" + ")")
+    }
+    let snap = driver_tool_snapshot(staged_path) catch error {
+        return Err("cannot snapshot staged lockfile `" + staged_path + "`: " + error)
+    }
+    defer driver_tool_snapshot_drop(snap)
+    if driver_tool_snapshot_identity(snap) == expected_id {
+        let rm = driver_tool_remove_checked_report(staged_path, snap, expected_text)
+        if rm.status != 0 {
+            return Err(pkg_tx_remove_diag("failed to remove staged lockfile", staged_path, rm.status, rm.quarantine))
+        }
+    }
+    return Ok(void)
+}
+
+fn pkg_recover_pending_tx(lock_root: String, allow_write: bool) -> Result[void, String] {
+    let tx_path = pkg_tx_journal_path(lock_root)
+    let st = driver_tool_entry_status(tx_path)
+    if st == 0 { return Ok(void) }
+    if st < 0 { return Err("cannot inspect transaction journal `" + tx_path + "` (status " + f"{st}" + ")") }
+    if !allow_write {
+        return Err("interrupted package transaction journal exists at `" + tx_path + "`; run `kova install` without --frozen/--offline to recover")
+    }
+    let mut tx_text = driver_tool_read(tx_path) catch error {
+        return Err("pending transaction journal exists but is unreadable: " + error)
+    }
+    let tx_snap = driver_tool_snapshot(tx_path) catch error {
+        return Err("pending transaction journal cannot be snapshotted: " + error)
+    }
+    defer driver_tool_snapshot_drop(tx_snap)
+    let mut tx = pkg_tx_decode(tx_text) catch error {
+        return Err("pending transaction journal `" + tx_path + "` is invalid: " + error + "; inspect and recover manually")
+    }
+    if tx.owner_root != lock_root {
+        return Err("pending transaction journal `" + tx_path + "` belongs to another project root `" + tx.owner_root + "`; refusing cross-project recovery")
+    }
+    if !pkg_manifest_rel_is_project_member(lock_root, tx.manifest_rel) {
+        return Err("pending transaction journal `" + tx_path + "` targets unrecognized manifest `" + tx.manifest_rel + "`; refusing recovery")
+    }
+    let manifest_path = host_path_join(lock_root, tx.manifest_rel)
+    let lock_path = host_path_join(lock_root, tx.lock_rel)
+    let staged_lock_path = if tx.staged_lock_rel != "" { host_path_join(lock_root, tx.staged_lock_rel) } else { "" }
+    let m_text = driver_tool_read(manifest_path) catch error {
+        return Err("interrupted transaction in `" + tx_path + "`: cannot read manifest: " + error)
+    }
+    let m_snap = driver_tool_snapshot(manifest_path) catch error {
+        return Err("interrupted transaction in `" + tx_path + "`: cannot snapshot manifest: " + error)
+    }
+    defer driver_tool_snapshot_drop(m_snap)
+    let m_id = driver_tool_snapshot_identity(m_snap)
+    let l_status = driver_tool_entry_status(lock_path)
+    let mut l_text = ""
+    let mut l_exists = false
+    let mut l_id = ""
+    let mut l_snap: usize = 0
+    defer { if l_snap != 0 { driver_tool_snapshot_drop(l_snap) } }
+    if l_status > 0 {
+        l_exists = true
+        l_text = driver_tool_read(lock_path) catch error {
+            return Err("interrupted transaction in `" + tx_path + "`: cannot read lockfile: " + error)
+        }
+        l_snap = driver_tool_snapshot(lock_path) catch error {
+            return Err("interrupted transaction in `" + tx_path + "`: cannot snapshot lockfile: " + error)
+        }
+        l_id = driver_tool_snapshot_identity(l_snap)
+    } else if l_status < 0 {
+        return Err("interrupted transaction in `" + tx_path + "`: cannot inspect lockfile (status " + f"{l_status}" + ")")
+    }
+    // Require exact recorded identity for after-state (covers pre-staged, published, and manifest-only).
+    let lock_matches_after = if !tx.lock_existed && tx.staged_lock == "" && tx.lock_after_id == "" {
+        !l_exists
+    } else {
+        l_exists && l_text == tx.staged_lock && tx.lock_after_id != "" && l_id == tx.lock_after_id
+    }
+    let lock_matches_before = (tx.lock_existed && l_exists && l_text == tx.original_lock &&
+        (tx.lock_before_id == "" || l_id == tx.lock_before_id ||
+            (tx.phase == "rolling_back" && ((tx.rollback_lock_id != "" && l_id == tx.rollback_lock_id) ||
+                (tx.rollback_lock_id == "" && tx.lock_after_id != "" && l_id != tx.lock_after_id))))) ||
+        (!tx.lock_existed && !l_exists)
+    if m_text == tx.staged_manifest && lock_matches_after {
+        pkg_cleanup_staged_lock(staged_lock_path, tx.lock_after_id, tx.staged_lock)?
+        if driver_tool_sync_parent(manifest_path) != 0 || driver_tool_sync_parent(lock_path) != 0 {
+            return Err("interrupted transaction in `" + tx_path + "`: directory sync failed while finalizing recovery; journal retained")
+        }
+        let rm = driver_tool_remove_checked_report(tx_path, tx_snap, tx_text)
+        if rm.status != 0 {
+            return Err(pkg_tx_remove_diag("failed to clear completed transaction journal", tx_path, rm.status, rm.quarantine))
+        }
+        return Ok(void)
+    }
+    if m_text == tx.original_manifest && m_id == tx.manifest_before_id && lock_matches_before {
+        pkg_cleanup_staged_lock(staged_lock_path, tx.lock_after_id, tx.staged_lock)?
+        if driver_tool_sync_parent(manifest_path) != 0 || driver_tool_sync_parent(lock_path) != 0 {
+            return Err("interrupted transaction in `" + tx_path + "`: directory sync failed while clearing journal; journal retained")
+        }
+        let rm = driver_tool_remove_checked_report(tx_path, tx_snap, tx_text)
+        if rm.status != 0 {
+            return Err(pkg_tx_remove_diag("failed to clear aborted transaction journal", tx_path, rm.status, rm.quarantine))
+        }
+        return Ok(void)
+    }
+    if m_text == tx.original_manifest && m_id == tx.manifest_before_id && lock_matches_after {
+        tx.phase = "rolling_back"
+        tx_text = pkg_tx_update_journal(tx_path, tx_snap, tx_text, tx)?
+        let mut rb_status: i32 = 0
+        let mut rb_q = ""
+        if tx.lock_existed {
+            rb_status = driver_tool_replace(lock_path, l_snap, tx.staged_lock, tx.original_lock)
+        } else {
+            let rm_lock = driver_tool_remove_checked_report(lock_path, l_snap, tx.staged_lock)
+            rb_status = rm_lock.status
+            rb_q = rm_lock.quarantine
+        }
+        if rb_status != 0 {
+            return Err(pkg_tx_remove_diag("interrupted transaction lockfile recovery failed or was not durable", lock_path, rb_status, rb_q) + "; journal retained at " + tx_path)
+        }
+        if tx.lock_existed {
+            tx.rollback_lock_id = driver_tool_snapshot_identity(l_snap)
+            tx_text = pkg_tx_update_journal(tx_path, tx_snap, tx_text, tx)?
+        }
+        pkg_cleanup_staged_lock(staged_lock_path, tx.lock_after_id, tx.staged_lock)?
+        if driver_tool_sync_parent(manifest_path) != 0 || driver_tool_sync_parent(lock_path) != 0 {
+            return Err("interrupted transaction in `" + tx_path + "`: directory sync failed after lockfile recovery; journal retained")
+        }
+        let rm = driver_tool_remove_checked_report(tx_path, tx_snap, tx_text)
+        if rm.status != 0 {
+            return Err(pkg_tx_remove_diag("recovered lockfile but failed to remove journal", tx_path, rm.status, rm.quarantine))
+        }
+        return Ok(void)
+    }
+    return Err("interrupted transaction in `" + tx_path + "`: files diverged from recorded before/after states or identities; inspect `" + manifest_path + "` and `" + lock_path + "` and remove `" + tx_path + "` after manual recovery")
+}
+
+fn pkg_publish_transaction(lock_root: String, manifest_path: String, manifest_snap: usize,
+    original: String, updated: String, manifest_changed: bool,
+    lock_path: String, existing_lock_exists: bool, lock_snap: usize,
+    existing_lock_text: String, next_lock_text: String, write_lock: bool) -> Result[void, String] {
+    if !write_lock && !manifest_changed { return Ok(void) }
+    if write_lock {
+        let parsed = parse_fetch_lock(next_lock_text)?
+        defer fetch_lock_destroy(parsed)
+        fetch_validate_lock_oids(parsed)?
+    }
+    let manifest_rel = fetch_normal_path(path_relative(lock_root, manifest_path))?
+    let lock_rel = fetch_normal_path(path_relative(lock_root, lock_path))?
+    if !pkg_rel_path_valid(manifest_rel) || !pkg_rel_path_valid(lock_rel) || lock_rel != "kova.lock" {
+        return Err("transaction paths must remain relative to workspace root `" + lock_root + "`")
+    }
+    let manifest_before_id = driver_tool_snapshot_identity(manifest_snap)
+    if manifest_before_id == "" {
+        return Err("cannot read snapshot identity for `" + manifest_path + "`")
+    }
+    let lock_before_id = if existing_lock_exists { driver_tool_snapshot_identity(lock_snap) } else { "" }
+    let tx_path = pkg_tx_journal_path(lock_root)
+    let mut tx = PkgTxJournal {
+        owner_root: lock_root,
+        manifest_rel: manifest_rel,
+        lock_rel: lock_rel,
+        phase: "prepared",
+        manifest_before_id: manifest_before_id,
+        original_manifest: original,
+        staged_manifest: updated,
+        lock_existed: existing_lock_exists,
+        lock_before_id: lock_before_id,
+        lock_after_id: if write_lock { "" } else { lock_before_id },
+        rollback_lock_id: "",
+        staged_lock_rel: "",
+        original_lock: existing_lock_text,
+        staged_lock: if write_lock { next_lock_text } else { existing_lock_text },
+    }
+    let mut tx_text = pkg_tx_encode(tx)
+    let tx_created = driver_tool_create_checked(tx_path, tx_text)
+    let tx_snap = tx_created.snapshot
+    defer { if tx_snap != 0 { driver_tool_snapshot_drop(tx_snap) } }
+    if tx_created.status != 0 {
+        if tx_created.status == PKG_FS_UNSUPPORTED {
+            return Err("kova add transactional publication is not yet supported on this platform (exclusive file creation unavailable)")
+        }
+        if tx_created.status < 0 && tx_snap != 0 {
+            let _rm = driver_tool_remove_checked_report(tx_path, tx_snap, tx_text)
+        }
+        return Err("cannot acquire package transaction journal `" + tx_path + "` (status " + f"{tx_created.status}" + "); another operation may be in progress or interrupted")
+    }
+    let mut staged_lock_snap: usize = 0
+    defer { if staged_lock_snap != 0 { driver_tool_snapshot_drop(staged_lock_snap) } }
+    let mut staged_lock_rel = ""
+    let mut staged_lock_path = ""
+    let mut keep_journal = false
+    if write_lock {
+        // Pre-stage lockfile under a unique per-tx name and persist its path + (dev, ino) BEFORE publishing.
+        let mut staged_status: i32 = 9
+        let mut attempt: i64 = 0
+        while attempt < 16 {
+            let cand_rel = pkg_unique_staged_lock_rel(tx_snap, attempt)
+            let cand_path = host_path_join(lock_root, cand_rel)
+            let staged_res = driver_tool_create_checked(cand_path, next_lock_text)
+            staged_status = staged_res.status
+            staged_lock_snap = staged_res.snapshot
+            staged_lock_rel = cand_rel
+            staged_lock_path = cand_path
+            if staged_status != 9 { break }
+            if staged_lock_snap != 0 {
+                driver_tool_snapshot_drop(staged_lock_snap)
+                staged_lock_snap = 0
+            }
+            attempt += 1
+        }
+        if staged_status != 0 {
+            let mut diag = if staged_status == PKG_FS_UNSUPPORTED {
+                "kova add transactional publication is not yet supported on this platform (exclusive file creation unavailable)"
+            } else {
+                "failed to stage kova.lock (status " + f"{staged_status}" + ")"
+            }
+            if staged_status < 0 && staged_lock_snap != 0 {
+                let rm_st = driver_tool_remove_checked_report(staged_lock_path, staged_lock_snap, next_lock_text)
+                if rm_st.status != 0 {
+                    keep_journal = true
+                    diag = diag + "; " + pkg_tx_remove_diag("failed to remove staged lockfile", staged_lock_path, rm_st.status, rm_st.quarantine)
+                }
+            }
+            if !keep_journal {
+                let rm_tx = driver_tool_remove_checked_report(tx_path, tx_snap, tx_text)
+                if rm_tx.status != 0 { diag = diag + "; " + pkg_tx_remove_diag("failed to remove journal", tx_path, rm_tx.status, rm_tx.quarantine) }
+            }
+            return Err(diag)
+        }
+        tx.staged_lock_rel = staged_lock_rel
+        tx.lock_after_id = driver_tool_snapshot_identity(staged_lock_snap)
+        tx.phase = "lock_staged"
+        tx_text = pkg_tx_update_journal(tx_path, tx_snap, tx_text, tx) catch error {
+            let mut diag = error
+            let rm_st = driver_tool_remove_checked_report(staged_lock_path, staged_lock_snap, next_lock_text)
+            if rm_st.status != 0 {
+                keep_journal = true
+                diag = diag + "; " + pkg_tx_remove_diag("failed to remove staged lockfile", staged_lock_path, rm_st.status, rm_st.quarantine)
+            }
+            if !keep_journal {
+                let rm_tx = driver_tool_remove_checked_report(tx_path, tx_snap, tx_text)
+                if rm_tx.status != 0 { diag = diag + "; " + pkg_tx_remove_diag("failed to remove journal", tx_path, rm_tx.status, rm_tx.quarantine) }
+            }
+            return Err(diag)
+        }
+        let target_snap = if existing_lock_exists { lock_snap } else { 0 }
+        let prc = driver_tool_publish_staged(staged_lock_path, lock_path,
+            staged_lock_snap, target_snap, existing_lock_text, next_lock_text)
+        if prc != 0 {
+            let mut diag = if prc == PKG_FS_UNSUPPORTED {
+                "kova add transactional publication is not yet supported on this platform"
+            } else if prc < 0 {
+                "failed to finalize kova.lock (status " + f"{prc}" + ")"
+            } else {
+                "concurrent edit or publish failure on kova.lock (status " + f"{prc}" + "); mod.kova was not modified"
+            }
+            if prc < 0 {
+                tx.phase = "rolling_back"
+                let rb_jres = pkg_tx_update_journal(tx_path, tx_snap, tx_text, tx)
+                match rb_jres {
+                    Ok(next_tx) => { tx_text = next_tx }
+                    Err(jerr) => {
+                        return Err(diag + "; " + jerr + "; rollback aborted to preserve journal state at " + tx_path)
+                    }
+                }
+                if existing_lock_exists {
+                    let lrb = driver_tool_replace(lock_path, lock_snap, next_lock_text, existing_lock_text)
+                    if lrb != 0 {
+                        keep_journal = true
+                        diag = diag + "; rollback of kova.lock failed or was not durable (status " + f"{lrb}" + ")"
+                    } else {
+                        tx.rollback_lock_id = driver_tool_snapshot_identity(lock_snap)
+                        tx_text = pkg_tx_update_journal(tx_path, tx_snap, tx_text, tx) catch jerr {
+                            keep_journal = true
+                            diag = diag + "; " + jerr
+                            tx_text
+                        }
+                    }
+                } else {
+                    let rm_lock = driver_tool_remove_checked_report(lock_path, staged_lock_snap, next_lock_text)
+                    if rm_lock.status != 0 {
+                        keep_journal = true
+                        diag = diag + "; " + pkg_tx_remove_diag("rollback of new kova.lock failed", lock_path, rm_lock.status, rm_lock.quarantine)
+                    }
+                }
+            }
+            let cl_res = pkg_cleanup_staged_lock(staged_lock_path, tx.lock_after_id, next_lock_text)
+            if let Err(cerr) = cl_res {
+                keep_journal = true
+                diag = diag + "; " + cerr
+            }
+            if !keep_journal {
+                let rm_tx = driver_tool_remove_checked_report(tx_path, tx_snap, tx_text)
+                if rm_tx.status != 0 { diag = diag + "; " + pkg_tx_remove_diag("journal retained", tx_path, rm_tx.status, rm_tx.quarantine) }
+            }
+            return Err(diag)
+        }
+        tx.phase = "lock_published"
+        let tx_pub_res = pkg_tx_update_journal(tx_path, tx_snap, tx_text, tx)
+        match tx_pub_res {
+            Ok(next_tx) => {
+                tx_text = next_tx
+            }
+            Err(error) => {
+                let mut diag = error
+                tx.phase = "rolling_back"
+                let rb_jres = pkg_tx_update_journal(tx_path, tx_snap, tx_text, tx)
+                match rb_jres {
+                    Ok(next_tx) => { tx_text = next_tx }
+                    Err(jerr) => {
+                        return Err(diag + "; " + jerr + "; rollback aborted to preserve journal state at " + tx_path)
+                    }
+                }
+                if existing_lock_exists {
+                    let lrb = driver_tool_replace(lock_path, lock_snap, next_lock_text, existing_lock_text)
+                    if lrb != 0 {
+                        keep_journal = true
+                        diag = diag + "; rollback of kova.lock failed (status " + f"{lrb}" + ")"
+                    } else {
+                        tx.rollback_lock_id = driver_tool_snapshot_identity(lock_snap)
+                        tx_text = pkg_tx_update_journal(tx_path, tx_snap, tx_text, tx) catch jerr {
+                            keep_journal = true
+                            diag = diag + "; " + jerr
+                            tx_text
+                        }
+                    }
+                } else {
+                    let rm_lock = driver_tool_remove_checked_report(lock_path, staged_lock_snap, next_lock_text)
+                    if rm_lock.status != 0 {
+                        keep_journal = true
+                        diag = diag + "; " + pkg_tx_remove_diag("rollback of new kova.lock failed", lock_path, rm_lock.status, rm_lock.quarantine)
+                    }
+                }
+                if !keep_journal {
+                    let rm_tx = driver_tool_remove_checked_report(tx_path, tx_snap, tx_text)
+                    if rm_tx.status != 0 { diag = diag + "; " + pkg_tx_remove_diag("journal retained", tx_path, rm_tx.status, rm_tx.quarantine) }
+                }
+                return Err(diag)
+            }
+        }
+    }
+    if manifest_changed {
+        let mrc = driver_tool_replace(manifest_path, manifest_snap, original, updated)
+        if mrc != 0 {
+            let mut diag = if mrc < 0 {
+                "failed to finalize mod.kova (status " + f"{mrc}" + ")"
+            } else {
+                "concurrent edit detected on mod.kova (status " + f"{mrc}" + "); changes aborted"
+            }
+            tx.phase = "rolling_back"
+            let rb_jres = pkg_tx_update_journal(tx_path, tx_snap, tx_text, tx)
+            match rb_jres {
+                Ok(next_tx) => { tx_text = next_tx }
+                Err(jerr) => {
+                    return Err(diag + "; " + jerr + "; rollback aborted to preserve journal state at " + tx_path)
+                }
+            }
+            if mrc < 0 {
+                let mrb = driver_tool_replace(manifest_path, manifest_snap, updated, original)
+                if mrb != 0 {
+                    keep_journal = true
+                    diag = diag + "; rollback of mod.kova failed or was not durable (status " + f"{mrb}" + ") — manually restore " + manifest_path
+                }
+            }
+            if write_lock {
+                if existing_lock_exists {
+                    let lrb = driver_tool_replace(lock_path, lock_snap, next_lock_text, existing_lock_text)
+                    if lrb != 0 {
+                        keep_journal = true
+                        diag = diag + "; rollback of kova.lock failed or was not durable (status " + f"{lrb}" + ") — manually restore " + lock_path
+                    } else {
+                        tx.rollback_lock_id = driver_tool_snapshot_identity(lock_snap)
+                        tx_text = pkg_tx_update_journal(tx_path, tx_snap, tx_text, tx) catch jerr {
+                            keep_journal = true
+                            diag = diag + "; " + jerr
+                            tx_text
+                        }
+                    }
+                } else {
+                    let rm_lock = driver_tool_remove_checked_report(lock_path, staged_lock_snap, next_lock_text)
+                    if rm_lock.status != 0 {
+                        keep_journal = true
+                        diag = diag + "; " + pkg_tx_remove_diag("rollback of newly created kova.lock failed", lock_path, rm_lock.status, rm_lock.quarantine)
+                    }
+                }
+            }
+            if !keep_journal {
+                let rm_tx = driver_tool_remove_checked_report(tx_path, tx_snap, tx_text)
+                if rm_tx.status != 0 {
+                    diag = diag + "; " + pkg_tx_remove_diag("journal retained", tx_path, rm_tx.status, rm_tx.quarantine)
+                }
+            } else {
+                diag = diag + "; recovery journal retained at " + tx_path
+            }
+            return Err(diag)
+        }
+    }
+    if driver_tool_sync_parent(manifest_path) != 0 || driver_tool_sync_parent(lock_path) != 0 {
+        return Err("published changes but failed to sync parent directories; recovery journal retained at " + tx_path)
+    }
+    let rm_status = driver_tool_remove_checked_report(tx_path, tx_snap, tx_text)
+    if rm_status.status != 0 {
+        return Err(pkg_tx_remove_diag("published changes but failed to remove transaction journal", tx_path, rm_status.status, rm_status.quarantine))
+    }
+    return Ok(void)
+}
+
+fn pkg_add_command(req: PkgAddRequest, out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    let root = pkg_find_project("") catch error { return pkg_failure(error, err) }
+    let lock_root = pkg_lock_root(root)
+    let tx_lock = driver_tool_lock(pkg_tx_lock_path(lock_root), true)
+    if tx_lock == 0 {
+        return pkg_failure("another kova package operation holds `.kova-pkg.lock`; retry after it finishes", err)
+    }
+    defer driver_tool_unlock(tx_lock)
+    pkg_recover_pending_tx(lock_root, !req.offline) catch error { return pkg_failure(error, err) }
+    let manifest_path = host_path_join(root, "mod.kova")
+    let original = driver_tool_read(manifest_path) catch error { return pkg_failure(error, err) }
+    let manifest_snap = driver_tool_snapshot(manifest_path) catch error { return pkg_failure(error, err) }
+    defer driver_tool_snapshot_drop(manifest_snap)
+    let original_manifest = pkg_parse_mod_manifest(original) catch error {
+        return pkg_failure("invalid mod.kova: " + error, err)
+    }
+    let project_name = original_manifest.manifest.name
+    fetch_manifest_destroy(original_manifest)
+    let cwd = pkg_cwd()
+    let plan = if req.path != "" {
+        pkg_plan_path(root, req.path, req.alias) catch error { return pkg_failure(error, err) }
+    } else {
+        if pkg_is_registry_spec(req.spec, cwd) {
+            return pkg_failure(pkg_registry_error(req.spec, req.offline), err)
+        }
+        pkg_plan_git(root, lock_root, req.spec, req.alias, req.selector, req.selector_ref,
+            req.subdir, req.offline) catch error { return pkg_failure(error, err) }
+    }
+    if plan.package == project_name {
+        return pkg_failure("package `" + plan.package + "` cannot depend on itself", err)
+    }
+    let group = if req.dev { "dev_deps" } else { "deps" }
+    let entry_value = pkg_dep_manifest_value(plan)
+    let updated = pkg_update_manifest(original, group, plan.alias, entry_value, plan) catch error {
+        return pkg_failure(error, err)
+    }
+    pkg_validate_manifest_edit(updated, group, plan) catch error { return pkg_failure(error, err) }
+    let manifest_changed = updated != original
+    let lock_path = host_path_join(lock_root, "kova.lock")
+    let lock_entry_status = driver_tool_entry_status(lock_path)
+    if lock_entry_status < 0 {
+        return pkg_failure("cannot inspect `" + lock_path + "` (status " + f"{lock_entry_status}" + ")", err)
+    }
+    let existing_lock_exists = lock_entry_status > 0
+    let mut existing_lock_text = ""
+    let mut lock_snap: usize = 0
+    defer { if lock_snap != 0 { driver_tool_snapshot_drop(lock_snap) } }
+    if existing_lock_exists {
+        existing_lock_text = driver_tool_read(lock_path) catch error { return pkg_failure(error, err) }
+        lock_snap = driver_tool_snapshot(lock_path) catch error { return pkg_failure(error, err) }
+    }
+    let preserved = DomainVec[String].new()
+    defer preserved.drop()
+    let refresh_packages = DomainVec[String].new()
+    defer refresh_packages.drop()
+    let use_preserved = existing_lock_exists && !req.offline
+    if existing_lock_exists && !req.offline {
+        let existing_lock = parse_fetch_lock(existing_lock_text) catch error {
+            return pkg_failure(error, err)
+        }
+        defer fetch_lock_destroy(existing_lock)
+        hpb_compute_preserved_closure(lock_root, root, existing_lock, plan.package,
+            preserved, refresh_packages) catch error {
+            return pkg_failure(error, err)
+        }
+    } else if !req.offline {
+        refresh_packages.push(plan.package)
+    }
+    if req.offline {
+        let preflight = host_fetch_project_staged(root, FetchOptions { update: false, offline: true },
+            false, "", "", "", "") catch error {
+            return pkg_failure("--offline guard failed before updating files: " + error, err)
+        }
+        if preflight.lock_exists {
+            pkg_validate_existing_lock(existing_lock_text, preflight.lock_text, false, "") catch error {
+                return pkg_failure(error, err)
+            }
+        }
+        if plan.source_kind == "path" {
+            let target_dir = pkg_abs_path(root, plan.path)
+            let visited = DomainVec[String].new()
+            defer visited.drop()
+            pkg_path_forbid_git_deps(target_dir, visited, 0) catch error {
+                return pkg_failure(error, err)
+            }
+        }
+    }
+    // Resolve against the staged manifest in memory before modifying mod.kova or kova.lock.
+    let allow_new_path_pkg = if req.offline && plan.source_kind == "path" { plan.package } else { "" }
+    let outcome = host_fetch_project_staged_set(root, FetchOptions { update: false, offline: req.offline },
+        false, refresh_packages, allow_new_path_pkg, root, updated) catch error {
+        return pkg_failure(error, err)
+    }
+    if existing_lock_exists {
+        let allow_new = !req.offline || plan.source_kind == "path"
+        let edited_member_pkg = if root != lock_root { project_name } else { "" }
+        pkg_validate_existing_lock_preserved(existing_lock_text, outcome.lock_text, allow_new,
+            preserved, use_preserved, edited_member_pkg, lock_root, root) catch error {
+            return pkg_failure(error, err)
+        }
+    }
+    let view = pkg_verify_add_resolution(plan, outcome.lock_text) catch error {
+        return pkg_failure(error, err)
+    }
+    let should_write_lock = outcome.lock_changed || !existing_lock_exists
+    pkg_publish_transaction(lock_root, manifest_path, manifest_snap, original, updated, manifest_changed,
+        lock_path, existing_lock_exists, lock_snap, existing_lock_text, outcome.lock_text,
+        should_write_lock) catch error {
+        return pkg_failure(error, err)
+    }
+    if req.json {
+        let text = pkg_add_json(plan, view, manifest_changed, should_write_lock, req.dev)
+        return if out(text) { DRIVER_SUCCESS } else { DRIVER_USAGE }
+    }
+    let text = "added " + plan.alias + " " + view.version + "\n"
+    return if out(text) { DRIVER_SUCCESS } else { DRIVER_USAGE }
+}
+
+fn pkg_install_command(req: PkgInstallRequest, out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    let root = pkg_find_project(req.project) catch error { return pkg_failure(error, err) }
+    let lock_root = pkg_lock_root(root)
+    let mut tx_lock: i64 = 0
+    if !req.frozen && !req.offline {
+        tx_lock = driver_tool_lock(pkg_tx_lock_path(lock_root), true)
+        if tx_lock == 0 {
+            return pkg_failure("another kova package operation holds `.kova-pkg.lock`; retry after it finishes", err)
+        }
+    }
+    defer { if tx_lock != 0 { driver_tool_unlock(tx_lock) } }
+    pkg_recover_pending_tx(lock_root, !req.frozen && !req.offline) catch error { return pkg_failure(error, err) }
+    let manifest_text = driver_tool_read(host_path_join(root, "mod.kova")) catch error {
+        return pkg_failure(error, err)
+    }
+    let doc = domain_parse_document((workspace_source(manifest_text) catch error {
+        return pkg_failure("invalid mod.kova: " + error, err)
+    }).source) catch error {
+        return pkg_failure("invalid mod.kova: " + error, err)
+    }
+    if let Some(m) = doc.package { domain_manifest_release(m) }
+    if let Some(w) = doc.workspace { domain_workspace_release(w) }
+    let outcome = host_fetch_project_mode(root, FetchOptions { update: false, offline: req.offline },
+        false, "") catch error { return pkg_failure(error, err) }
+    let existing_exists = outcome.lock_exists
+    let mut existing_text = ""
+    if existing_exists {
+        existing_text = driver_tool_read(outcome.lock_path) catch error { return pkg_failure(error, err) }
+    }
+    if req.frozen {
+        if !existing_exists {
+            return pkg_failure("--frozen requires an existing kova.lock; run `kova install` first", err)
+        }
+        pkg_validate_existing_lock(existing_text, outcome.lock_text, false, "") catch error {
+            return pkg_failure(error, err)
+        }
+    } else if req.offline {
+        if existing_exists {
+            pkg_validate_existing_lock(existing_text, outcome.lock_text, false, "") catch error {
+                return pkg_failure(error, err)
+            }
+        } else if outcome.package_count > 0 {
+            return pkg_failure("--offline requires an existing kova.lock", err)
+        }
+    } else if existing_exists {
+        pkg_validate_existing_lock(existing_text, outcome.lock_text, true, "") catch error {
+            return pkg_failure(error, err)
+        }
+    }
+    let mut lock_written = false
+    if !req.frozen && !req.offline && (outcome.lock_changed || !existing_exists) {
+        pkg_write_lock(outcome.lock_path, outcome.lock_text) catch error { return pkg_failure(error, err) }
+        lock_written = true
+    }
+    if req.json {
+        let text = pkg_install_json(req, outcome, lock_written) catch error { return pkg_failure(error, err) }
+        return if out(text) { DRIVER_SUCCESS } else { DRIVER_USAGE }
+    }
+    let text = "installed " + f"{outcome.package_count}" + " package(s)\n"
+    return if out(text) { DRIVER_SUCCESS } else { DRIVER_USAGE }
+}
+
+fn pkg_failure(message: String, err: fn(String) -> bool) -> i64 {
+    let _written = err("kova: error[PKG0001]: " + message + "\n")
+    return DRIVER_FAILURE
+}
+
+fn pkg_usage_failure(message: String, err: fn(String) -> bool) -> i64 {
+    let _written = err("kova: error[CLI0001]: " + message + "\n")
+    return DRIVER_USAGE
+}
+
+pub fn driver_pkg_cli(command: String, argv: DomainVec[String], out: fn(String) -> bool,
+    err: fn(String) -> bool) -> i64 {
+    if command == "add" {
+        let req = pkg_parse_add(argv) catch error { return pkg_usage_failure(error, err) }
+        if req.help { return driver_write(driver_pkg_usage("add"), out, DRIVER_SUCCESS) }
+        return pkg_add_command(req, out, err)
+    }
+    if command == "install" {
+        let req = pkg_parse_install(argv) catch error { return pkg_usage_failure(error, err) }
+        if req.help { return driver_write(driver_pkg_usage("install"), out, DRIVER_SUCCESS) }
+        return pkg_install_command(req, out, err)
+    }
+    return pkg_usage_failure("unknown package command: " + command, err)
+}

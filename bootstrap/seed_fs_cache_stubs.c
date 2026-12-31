@@ -353,9 +353,45 @@ uintptr_t keel_fs_os_snapshot(int64_t fs, const char *path) {
     return 0;
 }
 void keel_fs_os_snapshot_drop(uintptr_t snapshot) { (void)snapshot; }
+int64_t keel_fs_os_snapshot_field(uintptr_t snapshot, int32_t field) {
+    (void)snapshot; (void)field;
+    return -1;
+}
 int32_t keel_fs_os_replace_checked(int64_t fs, const char *path, uintptr_t snapshot,
                                    const char *expected, const char *replacement) {
     (void)fs; (void)path; (void)snapshot; (void)expected; (void)replacement;
+    return PAL_FS_UNSUPPORTED;
+}
+int32_t keel_fs_os_kind_status(int64_t fs, const char *path) {
+    (void)fs; (void)path;
+    return -PAL_FS_UNSUPPORTED;
+}
+int32_t keel_fs_os_create_atomic(int64_t fs, const char *path, const char *content,
+                                 uintptr_t *snapshot_out) {
+    (void)fs; (void)path; (void)content;
+    if (snapshot_out) *snapshot_out = 0;
+    return PAL_FS_UNSUPPORTED;
+}
+int32_t keel_fs_os_remove_checked(int64_t fs, const char *path, uintptr_t snapshot,
+                                  const char *expected) {
+    (void)fs; (void)path; (void)snapshot; (void)expected;
+    return PAL_FS_UNSUPPORTED;
+}
+int32_t keel_fs_os_remove_checked_report(int64_t fs, const char *path, uintptr_t snapshot,
+                                         const char *expected, char *quarantine_out, size_t quarantine_cap) {
+    (void)fs; (void)path; (void)snapshot; (void)expected;
+    if (quarantine_out && quarantine_cap > 0) quarantine_out[0] = 0;
+    return PAL_FS_UNSUPPORTED;
+}
+int32_t keel_fs_os_publish_staged(int64_t fs, const char *stage_path, const char *target_path,
+                                  uintptr_t stage_snap, uintptr_t target_snap,
+                                  const char *expected_before, const char *expected_after) {
+    (void)fs; (void)stage_path; (void)target_path; (void)stage_snap; (void)target_snap;
+    (void)expected_before; (void)expected_after;
+    return PAL_FS_UNSUPPORTED;
+}
+int32_t keel_fs_os_sync_parent_durable(int64_t fs, const char *path) {
+    (void)fs; (void)path;
     return PAL_FS_UNSUPPORTED;
 }
 

@@ -1,7 +1,7 @@
 package rt.fs.atomic
 
 import rt.fs.beneath.{
-    CREATE, EXCLUSIVE, READ, UNSUPPORTED, WRITE, close_fd, keel_pal_fs_errno, keel_pal_fs_mkdir,
+    CREATE, EXCLUSIVE, READ, UNSUPPORTED, WRITE, close_fd, keel_pal_fs_errno, keel_pal_fs_link_exclusive, keel_pal_fs_mkdir,
     keel_pal_fs_rename, keel_pal_fs_sync, keel_pal_fs_unlink, path_beneath, posix_errno, posix_status,
     Info, info, regular, same_entry,
 }
@@ -417,6 +417,237 @@ pub fn replace_checked(fs: usize, path: PathView, address: usize, before: usize,
     // An editor may still hold a writable descriptor after our last check.
     // Keep the displaced inode linked on both publication and rollback.
     return -sync_parent_dir_fd(at.parent)
+}
+
+// Atomically creates a new regular file only if absent (hard-link of an fsynced
+// temporary inode), returning its published CheckedSnapshot through snapshot_out.
+// Negative return status means the target entry was published before directory sync failed.
+pub fn create_atomic(fs: usize, path: PathView, data: usize, size: usize, snapshot_out: usize) -> i32 {
+    if snapshot_out == 0 { return INVALID }
+    store[usize](snapshot_out, 0)
+    if !unsafe { keel_cap_require(FS_WRITE) } { return DENIED }
+    if data == 0 && size != 0 { return OTHER }
+    if !valid_range(0, size) { return LIMIT }
+    let target = walk(fs, path, false, false) catch error { return error }
+    defer walk_close(target)
+    let existing = kind(target)
+    if existing >= 0 { return BUSY }
+    if existing != -MISSING { return -existing }
+    let temp = create_temporary(target, target.leaf, false) catch error { return error }
+    defer release_temp(temp)
+    let mut status = transfer(temp.fd, 0, data, size, true, 0)
+    if status == OK {
+        status = unsafe { keel_pal_fs_chmod(temp.fd, 0x1a4) }
+    }
+    if status == OK { status = unsafe { keel_pal_fs_sync(temp.fd, 0) } }
+    if status == OK { status = verify_temp(target, temp) }
+    if status != OK {
+        let _ = discard(target, temp)
+        return status
+    }
+    let linked = keel_pal_fs_link_exclusive(target.parent, temp.name, target.leaf)
+    if linked != OK {
+        let _ = discard(target, temp)
+        return linked
+    }
+    let _ = discard(target, temp)
+    let created = info(temp.fd, 0)
+    if created.kind != 1 { return -OTHER }
+    let live = info(target.parent, target.leaf)
+    if live.kind != 1 || live.device != created.device || live.inode != created.inode {
+        return -BUSY
+    }
+    let snap_addr = unsafe { malloc(builtin.lossy_to[usize](builtin.size_of[CheckedSnapshot]())) }
+    if snap_addr == 0 { return -OTHER }
+    store[CheckedSnapshot](snap_addr, CheckedSnapshot { state: created, pending_stat: false })
+    store[usize](snapshot_out, snap_addr)
+    let synced = sync_parent_dir_fd(target.parent)
+    if synced != OK { return -synced }
+    return OK
+}
+
+// Exposes exact identity fields (0=dev, 1=ino, 2=size, 3=mtime, 4=mode) for durable journals.
+pub fn snapshot_field(address: usize, field: i32) -> i64 {
+    if address == 0 { return -1 }
+    let saved = load[CheckedSnapshot](address)
+    if field == 0 { return builtin.lossy_to[i64](saved.state.device) }
+    if field == 1 { return builtin.lossy_to[i64](saved.state.inode) }
+    if field == 2 { return builtin.lossy_to[i64](saved.state.size) }
+    if field == 3 { return saved.state.modified }
+    if field == 4 { return builtin.lossy_to[i64](saved.state.mode) }
+    return -1
+}
+
+// Removes a regular file only if its identity and full bytes still match the snapshot.
+// Quarantines the entry via rename into a private sibling name first so a concurrent
+// replacement at target.leaf is never unlinked.
+pub fn remove_checked(fs: usize, path: PathView, address: usize, expected_text: usize) -> i32 {
+    return remove_checked_report(fs, path, address, expected_text, 0, 0)
+}
+
+// Quarantine-based checked removal that writes the retained quarantine leaf name
+// into quarantine_out (when non-null) if unlink fails and restore also fails.
+pub fn remove_checked_report(fs: usize, path: PathView, address: usize, expected_text: usize,
+    quarantine_out: usize, quarantine_cap: usize) -> i32 {
+    if quarantine_out != 0 && quarantine_cap > 0 { store[u8](quarantine_out, 0) }
+    if address == 0 || expected_text == 0 { return INVALID }
+    if !unsafe { keel_cap_require(FS_READ) } { return DENIED }
+    if !unsafe { keel_cap_require(FS_WRITE) } { return DENIED }
+    let at = walk(fs, path, false, false) catch error { return error }
+    defer walk_close(at)
+    let saved = load[CheckedSnapshot](address)
+    let status = entry_status(at, at.leaf, saved.state, expected_text, saved.pending_stat)
+    if status != OK { return status }
+    let slot = create_temporary(at, at.leaf, false) catch error { return error }
+    let qlen = unsafe { strlen(slot.name) }
+    let qname = unsafe { malloc(qlen + 1) }
+    if qname == 0 {
+        let _ = discard(at, slot)
+        release_temp(slot)
+        return OTHER
+    }
+    defer { unsafe { free(qname) } }
+    let mut i: usize = 0
+    while i <= qlen {
+        store[u8](qname + i, load[u8](slot.name + i))
+        i += 1
+    }
+    let _ = discard(at, slot)
+    release_temp(slot)
+    let moved = unsafe { keel_pal_fs_rename(-1, at.parent, at.leaf, at.parent, qname, false) }
+    if moved != OK { return moved }
+    // renameat advances ctime on POSIX; verify device, inode, size, mtime, mode, and full bytes.
+    let q_status = entry_status(at, qname, saved.state, expected_text, true)
+    if q_status != OK {
+        let restored = keel_pal_fs_link_exclusive(at.parent, qname, at.leaf)
+        if restored == OK {
+            let _ = unsafe { keel_pal_fs_unlink(-1, at.parent, qname, false) }
+        } else if quarantine_out != 0 && qlen + 1 <= quarantine_cap {
+            let mut k: usize = 0
+            while k <= qlen { store[u8](quarantine_out + k, load[u8](qname + k)); k += 1 }
+        }
+        return BUSY
+    }
+    let fd = regular(at.root, at.parent, at.relative, at.leaf, qname, READ)
+    if fd < 0 {
+        let restored = keel_pal_fs_link_exclusive(at.parent, qname, at.leaf)
+        if restored == OK {
+            let _ = unsafe { keel_pal_fs_unlink(-1, at.parent, qname, false) }
+        } else if quarantine_out != 0 && qlen + 1 <= quarantine_cap {
+            let mut k: usize = 0
+            while k <= qlen { store[u8](quarantine_out + k, load[u8](qname + k)); k += 1 }
+        }
+        return BUSY
+    }
+    defer close_fd(fd)
+    let current = info(fd, 0)
+    if current.kind != 1 || !version(current, saved.state) {
+        let restored = keel_pal_fs_link_exclusive(at.parent, qname, at.leaf)
+        if restored == OK {
+            let _ = unsafe { keel_pal_fs_unlink(-1, at.parent, qname, false) }
+        } else if quarantine_out != 0 && qlen + 1 <= quarantine_cap {
+            let mut k: usize = 0
+            while k <= qlen { store[u8](quarantine_out + k, load[u8](qname + k)); k += 1 }
+        }
+        return BUSY
+    }
+    let unlinked = unsafe { keel_pal_fs_unlink(fd, at.parent, qname, false) }
+    if unlinked != OK {
+        let restored = keel_pal_fs_link_exclusive(at.parent, qname, at.leaf)
+        if restored == OK {
+            let _ = unsafe { keel_pal_fs_unlink(-1, at.parent, qname, false) }
+        } else if quarantine_out != 0 && qlen + 1 <= quarantine_cap {
+            let mut k: usize = 0
+            while k <= qlen { store[u8](quarantine_out + k, load[u8](qname + k)); k += 1 }
+        }
+        return unlinked
+    }
+    let synced = sync_parent_dir_fd(at.parent)
+    if synced != OK { return -synced }
+    return OK
+}
+
+// Publishes an already-prepared and snapshotted staged sibling inode to target:
+// - target_snap == 0: exclusive hard-link (create-if-absent), unlinking stage.
+// - target_snap != 0: identity-checked exchange with target, unlinking displaced old inode.
+// Negative return means target already carries the staged inode before unlink/sync completed.
+pub fn publish_staged(fs: usize, stage_path: PathView, target_path: PathView,
+    stage_snap: usize, target_snap: usize, expected_before: usize, expected_after: usize) -> i32 {
+    if stage_snap == 0 || expected_after == 0 { return INVALID }
+    if !unsafe { keel_cap_require(FS_READ) } { return DENIED }
+    if !unsafe { keel_cap_require(FS_WRITE) } { return DENIED }
+    let st = walk(fs, stage_path, false, false) catch error { return error }
+    defer walk_close(st)
+    let tgt = walk(fs, target_path, false, false) catch error { return error }
+    defer walk_close(tgt)
+    let p1 = info(st.parent, 0)
+    let p2 = info(tgt.parent, 0)
+    if p1.kind != 2 || p2.kind != 2 || p1.device != p2.device || p1.inode != p2.inode {
+        return INVALID
+    }
+    let staged = load[CheckedSnapshot](stage_snap)
+    let mut status = entry_status(st, st.leaf, staged.state, expected_after, staged.pending_stat)
+    if status != OK { return status }
+    if target_snap == 0 {
+        let existing = kind(tgt)
+        if existing >= 0 { return BUSY }
+        if existing != -MISSING { return -existing }
+        let linked = keel_pal_fs_link_exclusive(tgt.parent, st.leaf, tgt.leaf)
+        if linked != OK { return linked }
+        let live = info(tgt.parent, tgt.leaf)
+        if live.kind != 1 || live.device != staged.state.device || live.inode != staged.state.inode {
+            return -BUSY
+        }
+        let s_live = info(tgt.parent, st.leaf)
+        if s_live.kind == 1 && s_live.device == staged.state.device && s_live.inode == staged.state.inode {
+            let unlinked = unsafe { keel_pal_fs_unlink(-1, tgt.parent, st.leaf, false) }
+            if unlinked != OK { return -unlinked }
+        }
+        let synced = sync_parent_dir_fd(tgt.parent)
+        if synced != OK { return -synced }
+        return OK
+    }
+    if expected_before == 0 { return INVALID }
+    let expected = load[CheckedSnapshot](target_snap)
+    status = entry_status(tgt, tgt.leaf, expected.state, expected_before, expected.pending_stat)
+    if status != OK { return status }
+    status = unsafe { keel_pal_fs_exchange(tgt.parent, st.leaf, tgt.leaf) }
+    if status != OK { return status }
+    let live = info(tgt.parent, tgt.leaf)
+    if live.kind != 1 || live.device != staged.state.device || live.inode != staged.state.inode {
+        return -BUSY
+    }
+    // Verify the displaced entry matches the expected target snapshot and bytes before unlinking.
+    let displaced_status = entry_status(st, st.leaf, expected.state, expected_before, true)
+    if displaced_status != OK {
+        let swapped_back = unsafe { keel_pal_fs_exchange(tgt.parent, st.leaf, tgt.leaf) }
+        if swapped_back == OK { return BUSY }
+        return -BUSY
+    }
+    store[CheckedSnapshot](target_snap, CheckedSnapshot { state: live, pending_stat: false })
+    let dfd = regular(st.root, st.parent, st.relative, st.leaf, st.leaf, READ)
+    if dfd < 0 { return -BUSY }
+    defer close_fd(dfd)
+    let displaced = info(dfd, 0)
+    if displaced.kind != 1 || !version(displaced, expected.state) {
+        return -BUSY
+    }
+    let unlinked = unsafe { keel_pal_fs_unlink(dfd, tgt.parent, st.leaf, false) }
+    if unlinked != OK { return -unlinked }
+    let synced = sync_parent_dir_fd(tgt.parent)
+    if synced != OK { return -synced }
+    return OK
+}
+
+// Unconditionally syncs the parent directory of path (independent of KEEL_CAS_DURABLE_FSYNC).
+pub fn sync_parent_unconditional(id: i64, path: usize) -> i32 {
+    if path == 0 { return INVALID }
+    if !unsafe { keel_cap_require(FS_WRITE) } { return DENIED }
+    let fs = acquire_handle(id)
+    defer release_handle(fs)
+    let target = walk(fs, c_path(path), false, false) catch error { return error }
+    defer walk_close(target)
+    return sync_parent_dir_fd(target.parent)
 }
 
 pub fn rename(id: i64, from: usize, to: usize) -> i32 {
