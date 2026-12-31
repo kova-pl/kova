@@ -105,7 +105,7 @@ import stage1.verify.verify_obs_conflict.{
     conflict_format_human, conflict_format_json, conflict_format_ledger_json,
     conflict_parse_ledger_json, conflict_parse_observations_json,
     conflict_parse_recovery_json, conflict_reconcile,
-    conflict_seed_from_verify_artifacts, revoke_conflicting_operations,
+    conflict_seed_from_verify_artifacts, resolve_receipt_operations, revoke_conflicting_operations, store_receipt_operations,
 }
 import stage1.verify.semantic_closure.{SemanticGraph, semantic_external, semantic_field}
 import stage1.verify.semantic_hir.{proof_collect, proof_collect_file, proof_expression, proof_symbol}
@@ -2115,6 +2115,10 @@ fn driver_verify_reconcile_cli(argv: DomainVec[String], out: fn(String) -> bool,
             driver_tool_read(facts_path) catch rerr {
                 return driver_write("kova verify reconcile: error: cannot read --facts `" + facts_path + "`: " + rerr + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
             }
+        } else if receipt_raw != "" {
+            resolve_receipt_operations(proof_store_root(false), receipt_raw) catch map_err {
+                return driver_write("kova verify reconcile: error: " + map_err + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+            }
         } else { "" }
         conflict_seed_from_verify_artifacts(
             receipt_raw, facts_raw, build_id, build_generation, spec_version,
@@ -2843,11 +2847,19 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
             let _ = hps_create_directory(rparent)
         }
         let receipt_json = verify_format_receipt_json(report)
-        driver_tool_write(opts.emit_receipt_path, receipt_json) catch werr {
+        if !opts.emit_only && opts.check_receipt_path == "" && !report.is_stale &&
+           !store_receipt_operations(proof_store_root(true), receipt_json, verify_format_facts_json(report)) {
             report.exit_code = VERIFY_EXIT_USAGE
             report.receipt_fresh = false
-            report.is_stale = false
-            report.error_message = "failed to write --emit-receipt file `" + opts.emit_receipt_path + "`: " + werr
+            report.error_message = "failed to persist compiler-owned receipt operation records"
+        }
+        if report.error_message == "" {
+            driver_tool_write(opts.emit_receipt_path, receipt_json) catch werr {
+                report.exit_code = VERIFY_EXIT_USAGE
+                report.receipt_fresh = false
+                report.is_stale = false
+                report.error_message = "failed to write --emit-receipt file `" + opts.emit_receipt_path + "`: " + werr
+            }
         }
     }
 

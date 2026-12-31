@@ -161,7 +161,12 @@ def conflict(project, identity, live):
     blocked.write_text("not a directory")
     failure = project.run(*args, store="blocked/proofs", expected=2)
     assert "cannot persist proof quarantine" in failure.stderr
-    proc = project.run(*args, KOVA_NO_CACHE="1", expected=12)
+    receipt_only = ("verify", "reconcile", "--receipt", project.receipt,
+                    "--build-id", "release1", "--obs", obs, "--json")
+    unmapped = project.run(*receipt_only, store="unmapped", expected=2)
+    assert "no matching compiler-owned operation records" in unmapped.stderr
+    project.facts.unlink()
+    proc = project.run(*receipt_only, KOVA_NO_CACHE="1", expected=12)
     decision = json.loads(proc.stdout)["decisions"][0]
     assert decision["classification"] == "same_build_contradiction"
     assert decision["quarantine_triggered"]
