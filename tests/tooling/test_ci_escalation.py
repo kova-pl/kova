@@ -481,7 +481,7 @@ class EscalationTests(unittest.TestCase):
 
     def commit(self, repo):
         self.git(repo, "add", "-A")
-        self.git(repo, "commit", "-qm", "Fixture commit")
+        self.git(repo, "-c", "commit.gpgsign=false", "commit", "-qm", "Fixture commit")
 
 
 def workflow_jobs(name):

@@ -38,7 +38,7 @@ class Kov1913WorktreeHandoffTests(unittest.TestCase):
             (p / 'mod.kova').write_text(f'Mod {{\n    name: "{module}",\n    version: "0.1.0",\n}}\n')
             (p / 'lib.kova').write_text(f'package {module}\n\npub fn {symbol}(x: i64) -> i64 {{ return x + 1 }}\n')
         cls.git(cls.repo, 'add', '.')
-        cls.git(cls.repo, 'commit', '-qm', 'fixture')
+        cls.git(cls.repo, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'fixture')
         cls.revision = cls.git(cls.repo, 'rev-parse', 'HEAD').strip()
         cls.a, cls.b = cls.base / 'tree-a', cls.base / 'tree-b'
         cls.git(cls.repo, 'worktree', 'add', '-q', '--detach', str(cls.a), cls.revision)

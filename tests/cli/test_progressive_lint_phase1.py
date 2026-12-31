@@ -446,7 +446,7 @@ fn main() -> i64 {{
         self.assertTrue(any(item["code"] == "W1105" and not item["denied"] for item in report["warnings"]))
         self.git("init", "-q")
         self.git("add", ".")
-        self.git("-c", "user.name=Lint test", "-c", "user.email=lint@example.invalid", "commit", "-qm", "baseline")
+        self.git("-c", "user.name=Lint test", "-c", "user.email=lint@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "baseline")
         revision = self.git("rev-parse", "HEAD").strip()
         self.assertEqual(self.lint("--changed", "--no-baseline")["checked"], 0)
         main.write_text(main.read_text() + "\n// working copy\n")

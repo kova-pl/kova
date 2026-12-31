@@ -22,7 +22,7 @@ import bootstrap_lock as lock
 
 def git(root: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["git", "-C", str(root), *arguments],
+        ["git", "-C", str(root), "-c", "commit.gpgsign=false", *arguments],
         text=True, capture_output=True, check=True,
     )
 
@@ -390,7 +390,7 @@ class LockValidationTests(unittest.TestCase):
             (root / "compiler/compiler.kova").write_text("package compiler\n")
             (root / "bootstrap.lock").write_text(json.dumps(RepositoryFixture.lock_document()))
             subprocess.run(["git", "-C", str(root), "add", "."], check=True)
-            subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "fixture"], check=True)
+            subprocess.run(["git", "-C", str(root), "-c", "commit.gpgsign=false", "commit", "-q", "-m", "fixture"], check=True)
             result = subprocess.run(
                 [sys.executable, "-B", str(SCRIPT), "--root", str(root), "tree-hash"],
                 text=True, capture_output=True, check=False,
