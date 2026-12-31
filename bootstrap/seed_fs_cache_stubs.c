@@ -269,6 +269,10 @@ keel_io_err_t keel_osfs_remove(keel_osfs_t *fs, keel_path_view_t path) {
     }
 #if defined(_WIN32)
     keel_pal_fs_info info = keel_pal_fs_info_at(parent, leaf);
+    if (info.kind < 0) {
+        if (parent != fs->root->fd) seed_close(parent);
+        return (keel_io_err_t)(-info.kind);
+    }
     if (info.kind != 1 && info.kind != 2) {
         if (parent != fs->root->fd) seed_close(parent);
         return KEEL_IO_INVALID_PATH;
