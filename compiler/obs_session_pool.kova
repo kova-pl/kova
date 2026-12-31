@@ -17,6 +17,7 @@ pub fn obsd_pool_defaults() -> ObsdPoolLimits {
         session_bytes: 1048576, total_bytes: 536870912 }
 }
 
+const OBSD_SESSION_WORKERS: i64 = 16
 const OBSD_MAX_HANDSHAKES: u32 = 8
 const OBSD_MAIN_BYTES: u64 = 16777216
 const OBSD_WORK_BYTES: u64 = 8388608
@@ -175,7 +176,14 @@ impl ObsdGreetings {
                     let length = builtin.to[i64](record[3]) * 256 + builtin.to[i64](record[4])
                     if record[0] == 22 && length > 0 && length <= 16384 {
                         pending_data = n < 5 + length
-                        if !pending_data && obsd_submit(lane, pending.token) { continue }
+                        // Keep excess complete records here, never on workers
+                        // waiting for a handshake permit.
+                        if !pending_data {
+                            if sessions.begin_handshake() {
+                                if obsd_submit(lane, pending.token) { continue }
+                                sessions.end_handshake()
+                            } else { pending_data = true }
+                        }
                     }
                 }
                 if pending_data {
@@ -192,14 +200,31 @@ impl ObsdGreetings {
 }
 
 struct ObsdSlot { generation: u32, stream: i64, expires: u64, }
-struct ObsdSessions { monitor: ObsdMonitor, slots: i64, count: i64, }
-fn obsd_sessions(count: i64) -> ObsdSessions {
+struct ObsdSessions { monitor: ObsdMonitor, slots: i64, count: i64, active: i64, handshake_limit: u32, }
+fn obsd_sessions(count: i64, handshake_limit: u32) -> ObsdSessions {
     let slots = __alloc_state(count * builtin.size_of[ObsdSlot]())
     assert_msg(slots != 0, "obsd session slots")
     for i in 0..count { unsafe { ptr_store[ObsdSlot](slots, i, ObsdSlot { generation: 0, stream: -1, expires: 0 }) } }
-    return ObsdSessions { monitor: obsd_monitor(), slots: slots, count: count }
+    let active = __alloc_state(builtin.size_of[u32]())
+    assert_msg(active != 0, "obsd handshake counter")
+    unsafe { ptr_store[u32](active, 0, 0) }
+    return ObsdSessions { monitor: obsd_monitor(), slots: slots, count: count,
+        active: active, handshake_limit: handshake_limit }
 }
 impl ObsdSessions {
+    fn begin_handshake(self) -> bool {
+        self.monitor.lock(); defer self.monitor.unlock()
+        let count = unsafe { ptr_load[u32](self.active, 0) }
+        if count >= self.handshake_limit { return false }
+        unsafe { ptr_store[u32](self.active, 0, count + 1) }
+        return true
+    }
+    fn end_handshake(self) {
+        self.monitor.lock(); defer self.monitor.unlock()
+        let count = unsafe { ptr_load[u32](self.active, 0) }
+        assert_msg(count > 0, "unowned handshake permit")
+        unsafe { ptr_store[u32](self.active, 0, count - 1) }
+    }
     fn claim(self, stream: i64) -> Option[SessionToken] {
         self.monitor.lock(); defer self.monitor.unlock()
         for i in 0..self.count {
@@ -232,7 +257,8 @@ impl ObsdSessions {
     }
     fn destroy(self) {
         for i in 0..self.count { assert_msg(unsafe { ptr_load[ObsdSlot](self.slots, i) }.stream == -1, "owned session at shutdown") }
-        self.monitor.destroy(); __free_state(self.slots)
+        assert_msg(unsafe { ptr_load[u32](self.active, 0) } == 0, "active handshake at shutdown")
+        self.monitor.destroy(); __free_state(self.active); __free_state(self.slots)
     }
 }
 

@@ -369,13 +369,22 @@ fn obsd_overload(mut session: ObsMtlsSession, opcode: i64, id: u64, until: u64) 
 }
 fn obsd_handshake(context: i64, token: SessionToken, cancel: bool) {
     let service = unsafe { ptr_load[ObsdService](context, 0) }
-    let Some(slot) = service.sessions.lookup(token) else { return }
+    let Some(slot) = service.sessions.lookup(token) else { service.sessions.end_handshake(); return }
     let mut transferred = false
     defer { if !transferred { service.sessions.release(token) } }
     let now = obsd_now()
-    if cancel || now >= slot.expires { unsafe { keel_tcp_close(slot.stream) }; return }
+    if cancel || now >= slot.expires {
+        service.sessions.end_handshake()
+        unsafe { keel_tcp_close(slot.stream) }
+        return
+    }
     let deadline = if now + 1000000000 < slot.expires { now + 1000000000 } else { slot.expires }
-    let mut session = obs_mtls_authenticate(slot.stream, service.options.tls, deadline) catch { return }
+    // Bound a full wave of stalled ClientHellos to half the 200 ms RPC
+    // budget. Authenticated peers retain the original frame deadline.
+    let tls_deadline = if now + 100000000 < deadline { now + 100000000 } else { deadline }
+    let authenticated = obs_mtls_authenticate(slot.stream, service.options.tls, tls_deadline)
+    service.sessions.end_handshake()
+    let mut session = authenticated catch { return }
     defer obs_mtls_session_destroy(mut session)
     let mut request = obs_mtls_receive(mut session, deadline) catch { return }
     defer request.payload.drop()
@@ -425,7 +434,7 @@ fn obsd_serve(listener: ObsMtlsListener, directory: ObsdDirectory, options: Obsd
     let context = __alloc_state(builtin.size_of[ObsdService]())
     if context == 0 { return 1 }
     defer __free_state(context)
-    let sessions = obsd_sessions(builtin.to[i64](limits.sessions)); defer sessions.destroy()
+    let sessions = obsd_sessions(builtin.to[i64](limits.sessions), limits.handshakes); defer sessions.destroy()
     let targets = obsd_targets(); defer targets.destroy()
     let manifests = obsd_discovery(directory, builtin.to[i64](limits.discovery_workers)); defer manifests.destroy()
     if manifests.lane == 0 { return 1 }
@@ -443,9 +452,9 @@ fn obsd_serve(listener: ObsMtlsListener, directory: ObsdDirectory, options: Obsd
     if routes.interactive == 0 || routes.capture == 0 || routes.control == 0 || routes.bulk == 0 ||
         routes.requests == 0 || routes.payloads == 0 { return 1 }
     unsafe { ptr_store[ObsdService](context, 0, ObsdService { sessions: sessions, directory: directory, options: options, routes: routes, targets: targets, manifests: manifests, queue: writer.queue }) }
-    let handshakes = obsd_lane(builtin.to[i64](limits.handshakes), sessions.count, context, limits.session_bytes, obsd_handshake)
-    if handshakes == 0 { return 1 }
-    defer obsd_lane_join(handshakes, -1)
+    let session_lane = obsd_lane(OBSD_SESSION_WORKERS, sessions.count, context, limits.session_bytes, obsd_handshake)
+    if session_lane == 0 { return 1 }
+    defer obsd_lane_join(session_lane, -1)
     println(f"kova-obsd listening on port {obs_mtls_port(listener)}")
     if unsafe { fflush(0) } != 0 { return 1 }
     // Drain a burst without a reactor scope or a signal wait per connection.
@@ -455,14 +464,14 @@ fn obsd_serve(listener: ObsMtlsListener, directory: ObsdDirectory, options: Obsd
     let mut burst = 0
     while true {
         if burst >= sessions.count {
-            greetings.dispatch(sessions, handshakes)
+            greetings.dispatch(sessions, session_lane)
             if obsd_shutdown_poll(watcher) > 0 { return 0 }
             burst = 0
         }
         let stream = unsafe { kova_tcp_step_accept(listener.fd) }
         if stream < 0 {
             if stream == -2 || stream == -3 || obs_mtls_accept_retry(unsafe { keel_rt_host_socket_error() }) {
-                greetings.dispatch(sessions, handshakes)
+                greetings.dispatch(sessions, session_lane)
                 if obsd_shutdown_poll(watcher) > 0 { return 0 }
                 burst = 0
                 continue
