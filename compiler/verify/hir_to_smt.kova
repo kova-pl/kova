@@ -382,6 +382,7 @@ struct VerifyCtx {
     cur_fn_name: String,
     root_fn_id: u32,
     frames: DomainVec[ManagerFrame],
+    callers: DomainVec[InterruptedCaller],
     obligations: DomainVec[u32],
     entry_measure: DomainVec[String],
     evaluating_measure: bool,
@@ -2956,6 +2957,15 @@ struct FrameSlot {
     span: AstSpan,
 }
 
+// Caller state remains suspended during inline evaluation. Project writes
+// through each exclusive argument on an interrupt, without changing resume.
+struct InterruptedCaller {
+    state: SymState,
+    slots: DomainVec[FrameSlot],
+    entry: SymState,
+    olds: DomainMap[i64, SymVal],
+}
+
 struct SavedCallCtx {
     has_self_override: bool,
     self_override_local: u32,
@@ -3364,6 +3374,17 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, site: ExprId, c
         return (rec_ret, ctx)
     }
 
+    let caller = InterruptedCaller { state: caller_st, slots: slots, entry: ctx.entry_state, olds: ctx.old_vals }
+    if ctx.hir.manager_contracts.contains(hir_i64(callee_id)) {
+        ctx.entry_state = callee_st.clone_state()
+        ctx.old_vals = DomainMap[i64, SymVal].with_capacity(4)
+        for c in ctx.contracts {
+            if c.owner_id == callee_id && c.kind == HIR_CONTRACT_ENSURES && c.uses_boundary_exit {
+                ctx = pre_eval_ensures_olds(ctx, mut callee_st, c.expr_id, 0)
+            }
+        }
+    }
+    ctx.callers.push(caller)
     ctx.inline_depth += 1
     if slots.len() > 0 { ctx.frame_depth += 1 }
     ctx.call_stack.push(callee_id)
@@ -3372,6 +3393,9 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, site: ExprId, c
     ctx = nc
     let _ = ctx.call_stack.pop()
     ctx.inline_depth -= 1
+    let _ = ctx.callers.pop()
+    ctx.entry_state = caller.entry
+    ctx.old_vals = caller.olds
     if slots.len() > 0 { ctx.frame_depth -= 1 }
     ctx = restore_call_ctx(ctx, saved_call_ctx)
     defer end_st.destroy()
@@ -3400,37 +3424,68 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, site: ExprId, c
     return (final_val, ctx)
 }
 
+fn manager_interrupt(mut ctx: VerifyCtx, st: SymState, kind: u16, guard: String, span: AstSpan) -> VerifyCtx {
+    let entry = ctx.entry_state
+    let olds = ctx.old_vals
+    let mut path_state = st
+    let mut depth = ctx.callers.len()
+    while true {
+        let owner = ctx.call_stack.index_get(depth)
+        if ctx.hir.manager_contracts.contains(hir_i64(owner)) {
+            for c in ctx.contracts {
+                if c.owner_id != owner || c.kind != HIR_CONTRACT_ENSURES ||
+                   !c.uses_boundary_exit { continue }
+                let mut path = path_state.clone_state()
+                defer path.destroy()
+                path.path_cond = guard
+                path.aborted = "false"
+                path.manager.exit_tag = if kind == EXIT_CANCEL { "(_ bv5 64)" }
+                    else if kind == EXIT_UNWIND { "(_ bv6 64)" }
+                    else if kind == EXIT_BREAK { "(_ bv3 64)" } else { "(_ bv4 64)" }
+                let saved_entry = ctx.has_entry_state
+                ctx.has_entry_state = true
+                ctx.in_contract_eval = true
+                let (post, next) = eval_expr(ctx, mut path, c.expr_id)
+                ctx = next
+                ctx.in_contract_eval = false
+                ctx.has_entry_state = saved_entry
+                if ctx.unsupported != "" { return ctx }
+                ctx.add_vc("manager_ensures_" + manager_exit_name(kind), "ensures",
+                    c.source_text, span, smt_implies(guard, post.expr))
+            }
+        }
+        if depth == 0 || (kind != EXIT_CANCEL && kind != EXIT_UNWIND) { break }
+        depth -= 1
+        let caller = ctx.callers.index_get(depth)
+        ctx.entry_state = caller.entry
+        ctx.old_vals = caller.olds
+        let mut outer = caller.state.clone_state()
+        outer.path_cond = guard
+        ctx = apply_frame(ctx, mut outer, path_state, caller.slots)
+        if ctx.unsupported != "" { return ctx }
+        path_state = outer
+    }
+    ctx.entry_state = entry
+    ctx.old_vals = olds
+    return ctx
+}
+
+fn has_manager_owner(ctx: VerifyCtx) -> bool {
+    for id in ctx.call_stack {
+        if ctx.hir.manager_contracts.contains(hir_i64(id)) { return true }
+    }
+    return false
+}
+
 // An exit consumes exactly the frames between its source and destination.
 // Cancellation and unwind fork an interrupt path and leave the resume path live.
 fn drain_manager(mut ctx: VerifyCtx, st: SymState, kind: u16, guard: String, target: i64, span: AstSpan) -> VerifyCtx {
     if guard == "false" { return ctx }
-    // A non-returning path has no result value. Evaluate each exit predicate as a whole
-    // at the interruption point, including disjunctions and negated tests.
-    if ctx.inline_depth == 0 && !ctx.in_contract_eval &&
+    if !ctx.in_contract_eval && has_manager_owner(ctx) &&
        (kind == EXIT_CANCEL || kind == EXIT_UNWIND ||
-        ((kind == EXIT_BREAK || kind == EXIT_CONTINUE) && ctx.frames.len() > target)) &&
-       ctx.hir.manager_contracts.contains(hir_i64(ctx.root_fn_id)) {
-        for c in ctx.contracts {
-            if c.owner_id != ctx.root_fn_id || c.kind != HIR_CONTRACT_ENSURES ||
-               !c.uses_boundary_exit { continue }
-            let mut path = st.clone_state()
-            defer path.destroy()
-            path.path_cond = guard
-            path.aborted = "false"
-            path.manager.exit_tag = if kind == EXIT_CANCEL { "(_ bv5 64)" }
-                else if kind == EXIT_UNWIND { "(_ bv6 64)" }
-                else if kind == EXIT_BREAK { "(_ bv3 64)" } else { "(_ bv4 64)" }
-            let saved_entry = ctx.has_entry_state
-            ctx.has_entry_state = true
-            ctx.in_contract_eval = true
-            let (post, next) = eval_expr(ctx, mut path, c.expr_id)
-            ctx = next
-            ctx.in_contract_eval = false
-            ctx.has_entry_state = saved_entry
-            if ctx.unsupported != "" { return ctx }
-            ctx.add_vc("manager_ensures_" + manager_exit_name(kind), "ensures",
-                c.source_text, span, smt_implies(guard, post.expr))
-        }
+        ((kind == EXIT_BREAK || kind == EXIT_CONTINUE) && ctx.frames.len() > target)) {
+        ctx = manager_interrupt(ctx, st, kind, guard, span)
+        if ctx.unsupported != "" { return ctx }
     }
     if ctx.frames.len() == target { return ctx }
     let exit = PendingExit { kind: kind, guard: guard, target: target }
@@ -4206,7 +4261,7 @@ fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, Ver
     if e.kind == HIR_EXPR_UNSAFE && ctx.frame_depth > 0 {
         return (sym_void(), ctx.fail_unsupported("unsafe code invalidates exclusive borrow frame"))
     }
-    if e.kind == HIR_EXPR_SUSPEND && (ctx.frames.len() > 0 || ctx.hir.manager_contracts.contains(hir_i64(ctx.root_fn_id))) {
+    if e.kind == HIR_EXPR_SUSPEND && (ctx.frames.len() > 0 || has_manager_owner(ctx)) {
         for i in 0..hir_i64(e.data2) {
             let (_, nc) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(hir_i64(e.data1) + i))
             ctx = nc
@@ -6259,6 +6314,7 @@ fn build_body_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id: u32, 
         cur_fn_name: fn_name,
         root_fn_id: fn_id,
         frames: DomainVec[ManagerFrame].new(),
+        callers: DomainVec[InterruptedCaller].new(),
         obligations: obligations,
         entry_measure: DomainVec[String].with_capacity(2),
         evaluating_measure: false,

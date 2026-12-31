@@ -142,6 +142,9 @@ class ManagerTests(unittest.TestCase):
         self.assertTrue(any(r["goal"] == f"manager_ensures_{edge}" and r["status"] == "failed"
                             and r["counterexample"] for r in results), results)
 
+    def test_inlined_cancel(self):
+        self.assert_exit_failure("helper_cancel", "cancel")
+
     def test_boolean_exit_clause(self):
         self.assert_exit_failure("normal_only", "cancel")
 
