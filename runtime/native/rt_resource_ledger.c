@@ -497,7 +497,8 @@ int kova_io_reserve(kova_resource_group_t *g, int32_t *size, bool datagram,
     kova_resource_ledger_t *l = p->ledger;
     refill(&l->bytes, p->io_bytes_per_sec, now);
     refill(&l->ops, p->io_ops_per_sec, now);
-    require_credit(&l->ops, p->io_ops_per_sec, 1);
+    if (!probe)
+      require_credit(&l->ops, p->io_ops_per_sec, 1);
     require_credit(&l->bytes, p->io_bytes_per_sec, minimum);
     if (grant > l->bytes.credit)
       grant = l->bytes.credit;

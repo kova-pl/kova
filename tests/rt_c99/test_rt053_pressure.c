@@ -180,14 +180,14 @@ static void test_tcp_probe(void) {
   do {
     receiver = kova_pal_socket_accept(listener);
   } while (retry_socket(receiver, deadline));
-  assert(receiver >= 0 && kova_pal_socket_send(sender, "x", 1, 0) == 1);
+  assert(receiver >= 0 && kova_pal_socket_send(sender, "xy", 2, 0) == 2);
   char c;
   do {
     rc = kova_pal_socket_recv(receiver, &c, 1, true, false);
   } while (retry_socket(rc, deadline));
   assert(rc == 1);
   kova_resource_group_config_t config = {.weight = 1, .max_parallelism = 1,
-      .io_bytes_per_sec = 1, .io_ops_per_sec = 1};
+      .io_bytes_per_sec = 16, .io_ops_per_sec = 1};
   kova_resource_group_handle_t h;
   assert(!kova_rg_create(&h, 0, 0, &config, &h));
   keel_task_ctx_t ctx = {0};
@@ -195,6 +195,7 @@ static void test_tcp_probe(void) {
   assert(kova_rg_bind_current(h.id, h.generation));
   assert(kova_pal_socket_recv(receiver, &c, 1, true, false) == 1);
   assert(kova_pal_socket_recv(receiver, &c, 1, false, false) == 1 && c == 'x');
+  assert(kova_pal_socket_recv(receiver, &c, 1, true, false) == 1 && c == 'y');
   uint64_t before = keel_monotonic_now_ns();
   assert(kova_pal_socket_recv(receiver, &c, 1, false, false) == -6);
   assert(kova_io_refill_ns() > before && kova_io_refill_ns() <= before + 1000000000);
