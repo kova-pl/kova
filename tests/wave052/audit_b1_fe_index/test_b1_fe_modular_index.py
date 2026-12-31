@@ -84,6 +84,12 @@ class B1ModularSplitContractsTest(unittest.TestCase):
 
         qcache = _read("compiler/kova_query_cache.kova")
         self.assertIn("pub fn cache_pkg_stem_for_test(", qcache)
+        self.assertIn("fn cache_pkg_identity_stem(pkg_name: String, test_package: String)", qcache)
+        self.assertIn("cache_pkg_stem_for_test(pkg_name, 0, test_package)", qcache)
+        self.assertIn("cache_pkg_identity_stem(pkg.pkg_name, db.config().target.test_package)", qcache)
+        self.assertIn("cache_pkg_identity_stem(rec.pkg_name, db.config().target.test_package)", qcache)
+        qdag = _read("compiler/kova_query_dag.kova")
+        self.assertIn("shared.target_layout.test_package,", qdag)
         derive = _read("compiler/kova_hir_derive.kova")
         self.assertIn("hir.module.test_package", derive)
 

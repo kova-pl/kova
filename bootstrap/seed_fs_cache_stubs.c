@@ -223,7 +223,7 @@ keel_io_err_t keel_osfs_mkdir_all(keel_osfs_t *fs, keel_path_view_t path) {
         }
 #if defined(_WIN32)
         int mk = keel_pal_fs_mkdir(parent, name);
-        if (mk && mk != KEEL_IO_ALREADY_EXISTS) {
+        if (mk && mk != KEEL_IO_WOULD_BLOCK) {
             if (parent != fs->root->fd) seed_close(parent);
             return (keel_io_err_t)mk;
         }
@@ -269,7 +269,12 @@ keel_io_err_t keel_osfs_remove(keel_osfs_t *fs, keel_path_view_t path) {
     }
 #if defined(_WIN32)
     keel_pal_fs_info info = keel_pal_fs_info_at(parent, leaf);
-    int64_t opened = keel_pal_fs_open_child(parent, leaf, info.kind == 2 ? PAL_FS_DIR : PAL_FS_DELETE);
+    if (info.kind != 1 && info.kind != 2) {
+        if (parent != fs->root->fd) seed_close(parent);
+        return KEEL_IO_INVALID_PATH;
+    }
+    int64_t opened = keel_pal_fs_open_child(parent, leaf,
+                                            info.kind == 2 ? (PAL_FS_DIR | PAL_FS_DELETE) : PAL_FS_DELETE);
     int st = opened < 0 ? (int)(-opened) : keel_pal_fs_unlink(opened, parent, leaf, info.kind == 2);
     if (opened >= 0) seed_close(opened);
     if (parent != fs->root->fd) seed_close(parent);
@@ -357,6 +362,9 @@ static int64_t seed_open_parent(keel_osfs_t *fs, const char *path, char *buf, si
     memcpy(buf, path, len + 1);
     char *slash = strrchr(buf, '/');
     if (!slash) {
+        if (!*buf || strcmp(buf, ".") == 0 || strcmp(buf, "..") == 0) {
+            return -KEEL_IO_INVALID_PATH;
+        }
         *leaf_out = buf;
         return fs->root->fd;
     }
@@ -413,7 +421,7 @@ int64_t keel_fs_os_cache_lock(int64_t fs, const char *path, int64_t exclusive) {
 #else
     int res;
     do {
-        res = flock((int)fd, exclusive ? LOCK_EX : LOCK_SH);
+        res = flock((int)fd, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB);
     } while (res != 0 && errno == EINTR);
     if (res == 0) return fd + 1;
 #endif
