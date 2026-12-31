@@ -107,13 +107,21 @@ fn verify() -> Result[void, String] {
     let target = kpgo_target("arm64", "abi", 8, "", "pco", "", "", "")
     let p = Profile.create(target, a.digest)
     defer p.destroy()
-    p.functions.push(kpgo_function(a.functions.index_get(0)))
+    let mut function = kpgo_function(a.functions.index_get(0))
+    function.count += 1
+    p.functions.push(function)
     for i in 0..a.sites.len() {
         let site = a.sites.index_get(i)
         let f = Frame.start("")
         defer f.drop()
         if site.kind == 3 { f.word(site.edge_count) }
-        if site.kind == 4 { f.number(0, 8); f.number(0, 8); f.number(0, 8) }
+        if site.kind == 4 {
+            f.number(7, 8)
+            f.number(0, 8)
+            f.number(1, 8)
+            f.raw(a.digest)
+            f.number(7, 8)
+        }
         else {
             for k in 0..builtin.to[i64](site.edge_count) {
                 if site.kind == 6 && k == 3 { f.number(65, 2) }
@@ -122,11 +130,22 @@ fn verify() -> Result[void, String] {
         }
         p.sites.push(Site { function: 0, ordinal: i, kind: builtin.to[i64](site.kind),
             source: 1, quality: 0, shape: site.shape_hash, observations: 100, lost: 0, payload: f.snapshot() })
+        if site.kind == 4 {
+            let recovered = Frame.start("")
+            defer recovered.drop()
+            recovered.number(9, 8)
+            recovered.number(0, 8)
+            recovered.number(1, 8)
+            recovered.raw(c.digest)
+            recovered.number(9, 8)
+            p.sites.push(Site { function: 0, ordinal: i, kind: 4, source: 5, quality: 0,
+                shape: site.shape_hash, observations: 9, lost: 0, payload: recovered.snapshot() })
+        }
     }
     let wire = kpgo_encode_v2(p)?
     let absent = DomainMap[String, bool].new()
     defer absent.drop()
-    let _ = absent.insert(a.sites.index_get(4).key, true)
+    let _ = absent.insert(a.sites.index_get(5).key, true)
     let ok = kpgo_match(wire, target, b, absent, true, 100)?
     defer ok.destroy()
     let summary = ok.summaries.index_get(0)
@@ -134,7 +153,16 @@ fn verify() -> Result[void, String] {
     assert((summary.program_coverage() ?? 0.0) == 100.0)
     assert((summary.hot_coverage() ?? 0.0) == 100.0)
     assert((summary.edge_match() ?? 0.0) == 100.0)
-    assert(ok.plan.evidence.index_get(4).absent && ok.plan.evidence.index_get(4).count == 0)
+    assert(ok.plan.evidence.index_get(6).absent && ok.plan.evidence.index_get(6).count == 0)
+    assert(ok.plan.targets.len() == 2 && ok.plan.affinity.len() == 1)
+    for i in 0..ok.plan.evidence.len() {
+        let e = ok.plan.evidence.index_get(i)
+        if e.site.kind != 4 { assert(e.target_count == 0); continue }
+        assert(e.target_count == 1)
+        let hit = ok.plan.targets.index_get(e.target_offset)
+        if e.source == 1 { assert(hit.sym_hash == a.digest && hit.calls == 7) }
+        else { assert(e.source == 5 && hit.sym_hash == c.digest && hit.calls == 9) }
+    }
     let stale = kpgo_match(wire, target, c, absent, false, 70)?
     defer stale.destroy()
     assert(stale.summaries.index_get(3).cfg_changed == 1 && stale.plan.evidence.len() == 0)
