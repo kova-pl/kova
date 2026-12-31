@@ -386,10 +386,10 @@ def adapt_seed_tasks(directory):
     def discard_rejected_body(match):
         return match.group().replace("return Err(SpawnErr.", "let _ = move body; return Err(SpawnErr.")
 
-    source = re.sub(r"(?ms)^(?:fn spawn_owned\(|    pub fn spawn\(self, move body:).*?^ *\}",
+    source = re.sub(r"(?ms)^(?:fn spawn_owned(?:_always)?\(|    pub fn spawn\(self, move body:).*?^ *\}",
                     discard_rejected_body, source)
-    if source.count("let _ = move body; return Err(SpawnErr.") != 4:
-        raise ValueError("expected four rejected once jobs in std.task")
+    if source.count("let _ = move body; return Err(SpawnErr.") < 4:
+        raise ValueError("expected at least four rejected once jobs in std.task")
     with tasks.open("w", encoding="utf-8", newline="\n") as stream:
         stream.write(source)
 
