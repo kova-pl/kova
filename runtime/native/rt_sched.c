@@ -212,6 +212,11 @@ static bool ready_sched_init(ready_sched_t* sched, size_t max_tasks) {
     atomic_init(&sched->sl_timer_synced_epoch, 0u);
     atomic_init(&sched->sl_timer_next_ns, 0u);
     atomic_init(&sched->idle_state, 0u);
+    atomic_init(&sched->idle_hier_summary, 0u);
+    for (size_t w = 0; w < KOVA_IDLE_HIER_WORDS; ++w) {
+        atomic_init(&sched->idle_hier_words[w], 0u);
+    }
+    atomic_init(&sched->wakeup_gen, 0u);
     atomic_init(&sched->idle_linear_scans, 0u);
     atomic_init(&sched->stopped, false);
     if (!keel_lightlock_init(&sched->idle_sleep_gate)) goto fail;

@@ -91,9 +91,10 @@ void keel_coro_frame_link(keel_task_ctx_t* ctx, keel_coro_frame_hdr_t* frame,
 }
 
 /* ============================================================
- * KOV-2183A: Intrusive Per-Scope Cooperative Trap Isolation Registry
+ * KOV-2183A / 0.5.2-A4: Striped O(1) Per-Scope Cooperative Trap Isolation Registry
  * Matches the 24-byte prefix of `@repr(.c) struct TimeoutState` in std/task/task.kova.
  * Zero heap allocation on register/unregister (OOM-proof).
+ * Lock-free exact O(1) fast path via g_timeout_trap_fast_key[bucket].
  * ============================================================ */
 typedef struct sl_timeout_trap_node {
     _Atomic int64_t trapped;
@@ -106,20 +107,90 @@ _Static_assert(offsetof(sl_timeout_trap_node_t, scope_handle) == 8, "TimeoutStat
 _Static_assert(offsetof(sl_timeout_trap_node_t, next) == 16, "TimeoutState.next @ +16");
 _Static_assert(sizeof(sl_timeout_trap_node_t) == 24, "TimeoutState intrusive prefix is 24B");
 
-static keel_lightlock_t g_timeout_trap_lock;
-static _Atomic uint32_t g_timeout_trap_count;
-static sl_timeout_trap_node_t* g_timeout_trap_head;
+enum {
+    SL_TRAP_BUCKETS = 16384u,
+    SL_TRAP_STRIPES = 64u,
+};
+#define SL_TRAP_MULTI ((uintptr_t)1u)
+
+typedef struct {
+    _Alignas(64) keel_lightlock_t lock;
+} sl_timeout_trap_lock_t;
+
+typedef struct {
+    _Alignas(64) _Atomic uint64_t count;
+} sl_timeout_trap_probe_shard_t;
+
+static sl_timeout_trap_lock_t g_timeout_trap_locks[SL_TRAP_STRIPES];
+_Alignas(64) static _Atomic uint32_t g_timeout_trap_count;
+static sl_timeout_trap_probe_shard_t g_timeout_trap_probes[SL_TRAP_STRIPES];
+static _Atomic uint32_t g_timeout_trap_probe_tls_next;
+static KEEL_THREAD_LOCAL uint32_t g_timeout_trap_probe_tls_shard = UINT32_MAX;
+static _Atomic uintptr_t g_timeout_trap_fast_key[SL_TRAP_BUCKETS];
+static sl_timeout_trap_node_t* g_timeout_trap_buckets[SL_TRAP_BUCKETS];
+
+static inline uint32_t sl_trap_probe_shard(void) {
+    uint32_t s = g_timeout_trap_probe_tls_shard;
+    if (s == UINT32_MAX) {
+        s = atomic_fetch_add_explicit(&g_timeout_trap_probe_tls_next, 1u, memory_order_relaxed) &
+            (SL_TRAP_STRIPES - 1u);
+        g_timeout_trap_probe_tls_shard = s;
+    }
+    return s;
+}
+
+static inline void sl_trap_probe_add(uint64_t n) {
+    atomic_fetch_add_explicit(&g_timeout_trap_probes[sl_trap_probe_shard()].count, n,
+                              memory_order_relaxed);
+}
+
+static inline size_t sl_trap_bucket(uintptr_t key) {
+    uint64_t x = (uint64_t)key;
+    x = (x ^ (x >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)) * UINT64_C(0x94d049bb133111eb);
+    x ^= (x >> 31);
+    return (size_t)(x & (SL_TRAP_BUCKETS - 1u));
+}
+
+static inline uintptr_t sl_trap_encode_fast_key(const sl_timeout_trap_node_t* head) {
+    if (!head) return 0u;
+    if (head->next != NULL) return SL_TRAP_MULTI;
+    return (head->scope_handle == SL_TRAP_MULTI) ? SL_TRAP_MULTI : head->scope_handle;
+}
+
+uint64_t kova_sl_timeout_trap_probe_count(void) {
+    uint64_t total = 0u;
+    for (size_t i = 0; i < SL_TRAP_STRIPES; ++i) {
+        total += atomic_load_explicit(&g_timeout_trap_probes[i].count, memory_order_relaxed);
+    }
+    return total;
+}
+
+void kova_sl_timeout_trap_probe_reset(void) {
+    for (size_t i = 0; i < SL_TRAP_STRIPES; ++i) {
+        atomic_store_explicit(&g_timeout_trap_probes[i].count, 0u, memory_order_relaxed);
+    }
+}
+
+uint32_t kova_sl_timeout_trap_count(void) {
+    return atomic_load_explicit(&g_timeout_trap_count, memory_order_acquire);
+}
 
 bool keel_task_timeout_trap_register(int64_t scope_handle, int64_t node_addr) {
     if (!scope_handle || !node_addr) return false;
     sl_timeout_trap_node_t* node = (sl_timeout_trap_node_t*)(uintptr_t)node_addr;
+    uintptr_t key = (uintptr_t)scope_handle;
+    size_t b = sl_trap_bucket(key);
+    keel_lightlock_t* lock = &g_timeout_trap_locks[b & (SL_TRAP_STRIPES - 1u)].lock;
     atomic_init(&node->trapped, 0);
-    node->scope_handle = (uintptr_t)scope_handle;
-    keel_lightlock_lock(&g_timeout_trap_lock);
-    node->next = g_timeout_trap_head;
-    g_timeout_trap_head = node;
+    node->scope_handle = key;
+    keel_lightlock_lock(lock);
+    node->next = g_timeout_trap_buckets[b];
+    g_timeout_trap_buckets[b] = node;
+    atomic_store_explicit(&g_timeout_trap_fast_key[b],
+                          sl_trap_encode_fast_key(node), memory_order_release);
     atomic_fetch_add_explicit(&g_timeout_trap_count, 1u, memory_order_release);
-    keel_lightlock_unlock(&g_timeout_trap_lock);
+    keel_lightlock_unlock(lock);
     return true;
 }
 
@@ -127,49 +198,74 @@ void keel_task_timeout_trap_unregister(int64_t scope_handle) {
     if (!scope_handle) return;
     if (atomic_load_explicit(&g_timeout_trap_count, memory_order_acquire) == 0u) return;
     uintptr_t target = (uintptr_t)scope_handle;
-    keel_lightlock_lock(&g_timeout_trap_lock);
-    sl_timeout_trap_node_t** pp = &g_timeout_trap_head;
+    size_t b = sl_trap_bucket(target);
+    keel_lightlock_t* lock = &g_timeout_trap_locks[b & (SL_TRAP_STRIPES - 1u)].lock;
+    keel_lightlock_lock(lock);
+    sl_timeout_trap_node_t** pp = &g_timeout_trap_buckets[b];
+    bool removed_any = false;
     while (*pp) {
         if ((*pp)->scope_handle == target) {
             sl_timeout_trap_node_t* removed = *pp;
             *pp = removed->next;
             removed->next = NULL;
-            atomic_fetch_sub_explicit(&g_timeout_trap_count, 1u, memory_order_release);
+            removed_any = true;
             break;
         }
         pp = &(*pp)->next;
     }
-    keel_lightlock_unlock(&g_timeout_trap_lock);
+    if (removed_any) {
+        atomic_store_explicit(&g_timeout_trap_fast_key[b],
+                              sl_trap_encode_fast_key(g_timeout_trap_buckets[b]),
+                              memory_order_release);
+        atomic_fetch_sub_explicit(&g_timeout_trap_count, 1u, memory_order_release);
+    }
+    keel_lightlock_unlock(lock);
 }
 
 static bool sl_timeout_trap_has_scope(uintptr_t scope_handle) {
     if (!scope_handle) return false;
     if (atomic_load_explicit(&g_timeout_trap_count, memory_order_acquire) == 0u) return false;
+    size_t b = sl_trap_bucket(scope_handle);
+    uintptr_t fast = atomic_load_explicit(&g_timeout_trap_fast_key[b], memory_order_acquire);
+    if (fast == 0u) {
+        sl_trap_probe_add(1u);
+        return false;
+    }
+    if (fast != SL_TRAP_MULTI) {
+        sl_trap_probe_add(1u);
+        return fast == scope_handle;
+    }
     bool found = false;
-    keel_lightlock_lock(&g_timeout_trap_lock);
-    for (sl_timeout_trap_node_t* e = g_timeout_trap_head; e != NULL; e = e->next) {
+    uint64_t probes = 0u;
+    keel_lightlock_t* lock = &g_timeout_trap_locks[b & (SL_TRAP_STRIPES - 1u)].lock;
+    keel_lightlock_lock(lock);
+    for (sl_timeout_trap_node_t* e = g_timeout_trap_buckets[b]; e != NULL; e = e->next) {
+        ++probes;
         if (e->scope_handle == scope_handle) {
             found = true;
             break;
         }
     }
-    keel_lightlock_unlock(&g_timeout_trap_lock);
+    keel_lightlock_unlock(lock);
+    sl_trap_probe_add(probes ? probes : 1u);
     return found;
 }
 
 static bool sl_timeout_trap_mark(uintptr_t scope_handle) {
     if (!scope_handle) return false;
     if (atomic_load_explicit(&g_timeout_trap_count, memory_order_acquire) == 0u) return false;
+    size_t b = sl_trap_bucket(scope_handle);
     bool marked = false;
-    keel_lightlock_lock(&g_timeout_trap_lock);
-    for (sl_timeout_trap_node_t* e = g_timeout_trap_head; e != NULL; e = e->next) {
+    keel_lightlock_t* lock = &g_timeout_trap_locks[b & (SL_TRAP_STRIPES - 1u)].lock;
+    keel_lightlock_lock(lock);
+    for (sl_timeout_trap_node_t* e = g_timeout_trap_buckets[b]; e != NULL; e = e->next) {
         if (e->scope_handle == scope_handle) {
             atomic_store_explicit(&e->trapped, 1, memory_order_release);
             marked = true;
             break;
         }
     }
-    keel_lightlock_unlock(&g_timeout_trap_lock);
+    keel_lightlock_unlock(lock);
     return marked;
 }
 

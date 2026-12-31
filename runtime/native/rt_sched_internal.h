@@ -126,6 +126,8 @@ enum {
 
 enum {
     KOVA_IDLE_PACKED_MAX_WORKERS = 32u,
+    KOVA_IDLE_HIER_WORDS         = 4u,
+    KOVA_IDLE_HIER_MAX_WORKERS   = KOVA_IDLE_HIER_WORDS * 64u,
     KOVA_IDLE_SEARCH_SHIFT       = 32u,
     KOVA_IDLE_SLEEP_SHIFT        = 48u,
 };
@@ -174,11 +176,13 @@ struct kova_tw_entry {
 typedef struct {
     kova_tw_entry_t* head;
     kova_tw_entry_t* tail;
+    uint64_t min_ns;
 } kova_tw_slot_t;
 
 typedef struct kova_timer_wheel {
     kova_tw_slot_t slots[KOVA_TW_SLOTS];
     uint64_t occupied[4];
+    uint64_t slot_dirty[4];
     uint64_t current_tick;
     uint64_t wheel_min_ns;
     size_t count;
@@ -190,12 +194,15 @@ typedef struct kova_timer_wheel {
     kova_tw_batch_cb_t on_fire_batch;
     bool initialized;
     bool more_due;
+    bool wheel_min_dirty;
     uint64_t owner_inserts;
     uint64_t remote_inserts;
     uint64_t overflow_inserts;
     uint64_t fired_count;
     uint64_t canceled_reclaimed;
     uint64_t drain_reclaimed;
+    uint64_t min_recompute_calls;
+    uint64_t min_scan_visits;
 } kova_timer_wheel_t;
 _Static_assert(_Alignof(kova_timer_wheel_t) == 64, "timer wheel cacheline alignment");
 
@@ -283,6 +290,9 @@ struct ready_sched {
      * Separate padding avoids raising _Alignof(ready_sched_t) above calloc. */
     unsigned char idle_pad_pre[64];
     _Atomic uint64_t idle_state;
+    _Atomic uint64_t idle_hier_summary;
+    _Atomic uint64_t idle_hier_words[KOVA_IDLE_HIER_WORDS];
+    _Atomic uint64_t wakeup_gen;
     keel_lightlock_t idle_sleep_gate;
     _Atomic uint64_t idle_linear_scans;
     unsigned char idle_pad_post[64];
@@ -340,6 +350,7 @@ void kova_sched_idle_leave_search_for_work(ws_worker_t* worker);
 bool kova_sched_idle_take_was_last_searcher(ws_worker_t* worker);
 uint64_t kova_sched_idle_state_load(const ready_sched_t* sched);
 uint64_t kova_sched_idle_linear_scans(const ready_sched_t* sched);
+bool kova_sched_idle_hier_is_sleeping(const ready_sched_t* sched, size_t index);
 void kova_sched_idle_destroy(ws_worker_t* worker);
 
 /* The shard owner drives and closes the endpoint. Rejection leaves the
@@ -392,6 +403,9 @@ void kova_sched_publish_work_fast(ready_sched_t* sched, bool broadcast);
 
 ws_worker_t* kova_sched_active_worker(void);
 bool kova_ws_runs_here(keel_ws_sched_t* sched);
+bool kova_ws_has_sysmon(const keel_ws_sched_t* pool);
+uint64_t keel_local_sched_next_deadline_ns(const keel_local_sched_t* manager);
+uint64_t keel_local_sched_wakeup_gen(const keel_local_sched_t* manager);
 int64_t kova_ws_physical_worker_index(keel_ws_sched_t* sched);
 void kova_ws_set_next_timer(keel_ws_sched_t* pool, uint64_t deadline_ns);
 void kova_sched_queue_task(ready_sched_t* sched, ready_task_t* task);
