@@ -3,12 +3,14 @@
 //! Orchestrates module/decl/vtable/pod emission and exposes `hir_emit_cbpir*`.
 package stage1.pir.hir_to_cbpir
 
+import stage1.kova_hir_probe_cost.{probe_cost,probe_cost_valid}
+import stage1.pir.cbpir_probe_cost.{PROBE_PREFIX,probe_le}
 import stage1.pir.cbpir_places.{cbpir_index_writes}
 import stage1.pir.abi_table.{abi_wire_flags}
 import stage1.kova_hir_model.{
     HirFunc, HirGlobal, HirImplDef, TypedHir,
     HIR_CONTRACT_ENSURES, HIR_FIELD_FLAG_GHOST,
-    HIR_EFF_GHOST, HIR_EFF_MAY_SUSPEND, HIR_EFF_NO_SUSPEND, HIR_EFF_FRONTEND_ONLY_MASK, HIR_EFLAG_DYN_SYNC,
+    HIR_EFF_OBS_PROBE, HIR_EFF_GHOST, HIR_EFF_MAY_SUSPEND, HIR_EFF_NO_SUSPEND, HIR_EFF_FRONTEND_ONLY_MASK, HIR_EFLAG_DYN_SYNC,
     HIR_EXPR_STRUCT_LIT, HIR_EXPR_CLOSURE, HIR_EXPR_FN_REF, HIR_EXPR_INDIRECT_CALL, HIR_INVOKE_EXCLUSIVE,
     HIR_INVOKE_ONCE, hir_has_writer_param, hir_mangle_fn_link,
 }
@@ -17,7 +19,7 @@ import stage1.kova_hir_pool.{
 }
 import stage1.kova_syntax_arena.{AstSpan}
 import stage1.pir.cbpir_format.{
-    CbpirCleanupBinding, cbpir_emit_cleanup, CBPIR_BIND_GUARD, CBPIR_BIND_INIT, CBPIR_BIND_MOVE,
+    CBPIR_FN_OBS_PROBE, cbpir_probe_fingerprint, cbpir_hash_str, CbpirCleanupBinding, cbpir_emit_cleanup, CBPIR_BIND_GUARD, CBPIR_BIND_INIT, CBPIR_BIND_MOVE,
     CBPIR_BIND_WRITE, CBPIR_OP_SET,
     CbpirBlock, CbpirFile, CbpirFuncDecl, CbpirGlobal, CbpirInternPool,
     CbpirPod, CbpirSpan, CbpirVariant,
@@ -178,6 +180,7 @@ fn h2c_emit_func_decls(mut ctx: H2cCtx) -> Result[u32, String] {
         }
 
         let mut flags = f.cbpir_flags
+        if !f.is_imported && (f.effect_flags & HIR_EFF_OBS_PROBE) != 0 { flags |= CBPIR_FN_OBS_PROBE }
         if f.is_extern { flags = flags | CBPIR_FN_EXTERN }
         if f.is_imported {
             flags = flags | CBPIR_FN_IMPORTED
@@ -1206,6 +1209,43 @@ pub fn hir_emit_cbpir_with_cleanup_check(hir: TypedHir, file_paths: DomainVec[St
         }
     }
 
+    for i in 0..hir.funcs.len() {
+        let f = hir.funcs.index_get(i)
+        if f.is_imported || (f.effect_flags & HIR_EFF_OBS_PROBE) == 0 { continue }
+        let id = ctx.fn_map.index_get(i)
+        let c = probe_cost(hir,i)
+        if id == CBPIR_NONE || !probe_cost_valid(c) { return Err("obs_probe_unbounded_cost") }
+        let decl = ctx.pool.funcs.index_get(hir_i64(id))
+        let site = cbpir_hash_str(ctx.pool.sym_str(decl.link_sym))
+        // Static descriptors have flag 1 and no native VM instructions.
+        let header = "4b50524201004000" + probe_le(site,4) + probe_le(builtin.to[u64](id),4) +
+            probe_le(builtin.lossy_to[u64](c.units),4) + probe_le(builtin.lossy_to[u64](c.reads),4) +
+            probe_le(builtin.lossy_to[u64](c.nodes),4) + probe_le(builtin.lossy_to[u64](c.bytes),4) +
+            probe_le(builtin.lossy_to[u64](c.depth),2) + probe_le(builtin.lossy_to[u64](c.stack),2) +
+            "0000010000000000000000000000000000000000"
+        let fingerprint = cbpir_probe_fingerprint(ctx.pool,id,header)?
+        let payload = header + fingerprint
+        let _ = ctx.pool.intern_sym(PROBE_PREFIX + payload)?
+        // Carry the certificate through native package linking without
+        // changing the probe's calling convention or its public name.
+        let marker = ctx.pool.intern_sym("kova_kprb_v1_" + payload)?
+        let marker_id = h2c_u32(ctx.pool.funcs.len())
+        ctx.pool.funcs.push(CbpirFuncDecl {
+            name_sym: marker, link_sym: marker, export_sym: CBPIR_NONE,
+            ret_type: ctx.void_tid, params_start: 0, params_len: 0,
+            decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+            flags: CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI | CBPIR_FN_PINNED,
+            pod_index: CBPIR_NONE, effect_mask: 0
+        })
+        let pb = PodBuilder.create(marker_id)
+        defer pb.destroy()
+        let bid = pb.reserve_block(CBPIR_BLKF_ENTRY)
+        let at = h2c_u32(ctx.pool.extra_u32.len())
+        let _ = ctx.pool.push_extra(pb.emit_stmt(CBPIR_OP_RETURN,0,ctx.void_tid,CBPIR_NONE,0,0,f.span))?
+        pb.patch_block(bid,CbpirBlock { insts_start: at, insts_len: 1, tail_inst: CBPIR_NONE,
+            cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+        h2c_commit_pod(mut ctx,pb,f.span)?
+    }
     // Offset every pod's scopes_start past the contiguous spans slice in section 13 (SpanScopeTab).
     // Raw SSA wrappers have no named guard bindings. Still distinguish them
     // from legacy input so cleanup never guesses roles from SSA names.

@@ -1,6 +1,8 @@
 //! KOVSYM01. Decoded views own a validated snapshot of the input bytes.
 package kova_stage1
 
+import std.crypto.{blake3_hex}
+import stage1.pir.cbpir_probe_cost.{probe_payload_valid}
 import std.bytes.{Bytes}
 import runtime_abi.{host_path_dirname, host_path_basename}
 import std.collections.{HashMap, Vec}
@@ -559,6 +561,7 @@ pub fn kova_obs_extract_exe_sym_doc(exe_path: String, workspace_root: String) ->
     let image = kova_obs_read_image(exe_path)?
     defer image.drop()
     let doc = kova_obs_extract_image(image.as_slice(), workspace_root)?
+    kova_obs_write_probe_table(exe_path,doc)?
     return Ok(move doc)
 }
 
@@ -764,4 +767,39 @@ fn kova_obs_apply_lines(d: []u8, sections: KovaObsLineSections, base: i64, mut r
         row.source = source[0]
         rows[i] = row
     }
+}
+
+extern "C" fn keel_fs_os_write_bytes_atomic(fs: i64, path: String, bytes: i64) -> i64
+
+// KOVPRB01, build-id kind/length, machine, record count, padded build ID,
+// BLAKE3 hex digest and the complete table of canonical hex descriptors.
+fn kova_obs_write_probe_table(path: String, doc: KovaObsSymDoc) -> Result[void,String] {
+    let prefix = "kova_kprb_v1_"
+    let mut table = ""
+    for name in doc.functions.as_slice() {
+        if !starts_with(name,prefix) { continue }
+        let payload = byte_slice(name,byte_len(prefix),byte_len(name))
+        if !probe_payload_valid(payload) { return Err("invalid linked probe") }
+        table = table + payload
+    }
+    if table == "" { return Ok(void) }
+    let h = doc.hdr
+    if h.build_id_len == 0 { return Err("missing probe build identity") }
+    let mut b = Bytes.try_with_capacity(112+byte_len(table)) catch { return Err("probe allocation failed") }
+    defer b.drop()
+    b.append_str("KOVPRB01") catch { return Err("probe header") }
+    kova_obs_put(mut b,builtin.to[i64](h.build_id_kind),1)
+    kova_obs_put(mut b,builtin.to[i64](h.build_id_len),1)
+    kova_obs_put(mut b,builtin.to[i64](h.machine),2)
+    kova_obs_put(mut b,byte_len(table)/128,4)
+    for x in h.build_id { kova_obs_put(mut b,builtin.to[i64](x),1) }
+    b.append_str(blake3_hex(table)) catch { return Err("probe digest") }
+    b.append_str(table) catch { return Err("probe table") }
+    let fs = unsafe { keel_fs_os_open(host_path_dirname(path)) }
+    if fs == 0 { return Err("probe directory") }
+    defer { unsafe { keel_fs_os_destroy(fs) } }
+    if unsafe { keel_fs_os_write_bytes_atomic(fs,host_path_basename(path)+".kprb",b.runtime_handle()) } != 0 {
+        return Err("probe sidecar write failed")
+    }
+    return Ok(void)
 }

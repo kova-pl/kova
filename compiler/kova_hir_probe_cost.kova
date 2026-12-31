@@ -1,10 +1,11 @@
 //! Conservative cost proof over typed HIR, independent of effect propagation.
-package kova_stage1
+package stage1.kova_hir_probe_cost
 
-import runtime_abi
-import kova_hir_model
-import kova_hir_pool
-import kova_syntax_arena.{AST_FLAG_INCLUSIVE}
+import stage1.kinds.{TOK_EQEQ}
+import stage1.runtime_abi
+import stage1.kova_hir_model
+import stage1.kova_hir_pool
+import stage1.kova_syntax_arena.{AST_FLAG_INCLUSIVE}
 
 pub fn eff_const_nonneg_i64(hir: TypedHir, expr_id: u32) -> Option[i64] {
     if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return None }
@@ -81,14 +82,21 @@ fn probe_width(t: u32) -> i64 {
 fn probe_expr(h: TypedHir, id: u32, depth: i64, fuel: i64) -> ProbeBound {
     if id == HIR_NONE { return ProbeBound {} }
     if fuel <= 0 { return unknown_cost() }
-    let e = h.exprs.index_get(hir_i64(id))
+    let original = h.exprs.index_get(hir_i64(id))
+    let e = hir_scalar_comparison(h,original,TOK_EQEQ)
+    // Lower only resolved standard scalar comparisons as primitives.
+    // Preserve the effect scan of the original operator call.
+    if e.kind != original.kind {
+        let mut exprs = h.exprs
+        exprs.index_set(hir_i64(id),e)
+    }
     let k = e.kind
     let one = ProbeBound { units: 1 }
     let n = fuel - 1
     if k == HIR_EXPR_BLOCK { return probe_block(h,e.data0,depth,n) }
     if k == HIR_EXPR_IF {
         let arms = compose(probe_block(h,e.data1,depth,n),probe_expr(h,e.data2,depth,n),true)
-        return seq(one,seq(probe_expr(h,e.data0,depth,n),arms))
+        return seq(ProbeBound { units: 3 },seq(probe_expr(h,e.data0,depth,n),arms))
     }
     if probe_width(e.type_id) > 16 { return unknown_cost() }
     if k == HIR_EXPR_LOCAL || k == HIR_EXPR_INT || k == HIR_EXPR_BOOL ||
@@ -138,9 +146,9 @@ fn probe_block(h: TypedHir, id: u32, depth: i64, fuel: i64) -> ProbeBound {
                 reads: trips*body.reads, bytes: trips*body.bytes, stack: body.stack, depth: body.depth })
         } else if s.kind == HIR_STMT_RETURN || s.kind == HIR_STMT_EXPR {
             c = seq(c,probe_expr(h,s.data0,depth,n))
-            if s.kind == HIR_STMT_RETURN { c = seq(c,ProbeBound { units: 1 }) }
+            c = seq(c,ProbeBound { units: 1 })
         } else if s.kind == HIR_STMT_LET && s.data3 == HIR_NONE {
-            c = seq(c,seq(ProbeBound { units: 1 },probe_expr(h,s.data1,depth,n)))
+            c = seq(c,seq(ProbeBound { units: 3 },probe_expr(h,s.data1,depth,n)))
         } else if s.kind == HIR_STMT_ASSIGN {
             c = seq(c,seq(ProbeBound { units: 1 },seq(probe_expr(h,s.data1,depth,n),probe_expr(h,s.data2,depth,n))))
         } else if s.kind != HIR_STMT_EMPTY { return unknown_cost() }
