@@ -10,6 +10,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <stdlib.h>
+#include <stdio.h>
 
 _Static_assert(sizeof(keel_task_envelope_64b_t) == 64, "task envelope");
 _Static_assert(offsetof(keel_sl_task_layout_t, bytes) == 256, "task platform offset");
@@ -154,7 +155,23 @@ static uint64_t channel_pair(uint32_t start, unsigned detail) {
     return first.resource_incarnation;
 }
 
+// Bind the consumer before enabling producer admission, so neither the
+// bootstrap message nor the first measured delivery is a half interval.
+static void bind_worker(void* unused) {
+    (void)unused;
+    assert(!kova_obs_bind_v3(1, NULL));
+}
+
+static void* bind_stackless(void* unused) {
+    bind_worker(unused);
+    return NULL;
+}
+
 static void diagnostic_early_wake(void) {
+    keel_sl_sched_t* sched = keel_sl_sched_create(1, 8);
+    assert(sched && !keel_sl_sched_spawn(sched, bind_stackless, NULL));
+    assert(keel_sl_sched_wait_idle(sched, keel_monotonic_now_ns() + 5000000000ULL));
+    assert(!kova_obs_bind_v3(0, NULL));
     obs_segment_t* s = obs.writers[0].segments[0];
     uint32_t start = s->frame.record_count;
     keel_mpmc_chan_t* buffered = keel_mpmc_chan_create(1);
@@ -165,7 +182,6 @@ static void diagnostic_early_wake(void) {
     keel_mpmc_chan_destroy(buffered);
     uint64_t previous = channel_pair(start, 1);
     start = s->frame.record_count;
-    keel_sl_sched_t* sched = keel_sl_sched_create(2, 8);
     early.channel = keel_mpmc_chan_create(1);
     assert(sched && early.channel && !keel_sl_sched_spawn_frame(sched, receive, NULL, NULL));
     uint64_t deadline = keel_monotonic_now_ns() + 5000000000ULL;
@@ -219,6 +235,7 @@ static void mailbox(void) {
     kova_tpc_group_t* g = kova_tpc_start(1, 8, false);
     assert(g && !kova_tpc_send(g, 0, block_owner, NULL, NULL));
     while (!started) sched_yield();
+    assert(!kova_obs_bind_v3(0, NULL));
     assert(!kova_tpc_send(g, 0, discard, NULL, &discarded));
     assert(!kova_tpc_send(g, 0, unexpected, discard, &discarded));
     kova_tpc_cancel_pending(g);
@@ -240,6 +257,8 @@ static void edges(void) {
     obs_mutex(123, high+1, 81, 1, 3, 0);
     obs_mutex(123, high, 81, 3, 0, 0);
     obs_mutex(123, high, 81, 3, 3, 0);
+    obs_mutex(123, high, 81, 2, 1, 44);
+    obs_mutex(123, high, 81, 2, 2, 0);
     obs_episode(OBS_ARENA, 99, high, 1024, 1024, 1);
     obs_episode(OBS_ARENA + 1, 99, high, 0, 1024, 2);
     obs_episode(OBS_CANCEL, 100, high, 1, 0, 2);
@@ -250,14 +269,43 @@ static void edges(void) {
     assert(!keel_mpmc_chan_try_recv(ch, &v));
     keel_mpmc_chan_destroy(ch);
     simulated_io();
-    mailbox();
+}
+
+static void matched_tickets(void) {
+    for (unsigned w = 0; w < 2; ++w) {
+        obs_segment_t* s = obs.writers[w].segments[0];
+        for (unsigned i = 0; i < s->frame.record_count; ++i) {
+            unsigned kind = s->records[i].event_kind;
+            if (kind == OBS_RETIRE) kind = OBS_LOCK + 1;
+            if (kind < OBS_SPAWN || kind > OBS_CANCEL + 1) continue;
+            obs_extension_v3_t e = s->ext[i];
+            assert(e.flags & OBS_TICKET);
+            assert(!!(e.flags & OBS_TERMINAL) == (kind & 1));
+            unsigned matches = 0;
+            for (unsigned peer = 0; peer < 2; ++peer) {
+                obs_segment_t* other = obs.writers[peer].segments[0];
+                for (unsigned j = 0; j < other->frame.record_count; ++j) {
+                    unsigned k = other->records[j].event_kind;
+                    if (k == OBS_RETIRE) k = OBS_LOCK + 1;
+                    obs_extension_v3_t b = other->ext[j];
+                    if (k == (kind ^ 1) && b.op_ticket == e.op_ticket &&
+                        b.resource_incarnation == e.resource_incarnation && b.wait_gen == e.wait_gen)
+                        ++matches;
+                }
+            }
+            if (matches != 1)
+                fprintf(stderr, "kind %x ticket %llu matches %u\n", kind,
+                        (unsigned long long)e.op_ticket, matches);
+            assert(matches == 1);
+        }
+    }
 }
 
 static void verify(void) {
     uint32_t pairs = 0;
     unsigned canceled_io = 0, canceled_mail = 0, missing = 0;
     bool full = false, duration = false;
-    obs_segment_t* source = obs.writers[0].segments[0];
+    matched_tickets();
     for (unsigned w = 0; w < 2; ++w) {
         obs_segment_t* s = obs.writers[w].segments[0];
         for (uint32_t i = 0; i < s->frame.record_count; ++i) {
@@ -276,14 +324,6 @@ static void verify(void) {
             if (k < OBS_SPAWN || k > OBS_CANCEL+1 || !(k & 1)) continue;
             assert((e.flags & (OBS_TERMINAL|OBS_TICKET)) == (OBS_TERMINAL|OBS_TICKET));
             if (!(e.flags & (OBS_CANCELLED | OBS_WIN))) continue;
-            unsigned matches = 0;
-            for (uint32_t j = 0; j < source->frame.record_count; ++j) {
-                obs_extension_v3_t b = source->ext[j];
-                if (source->records[j].event_kind == k-1 && b.op_ticket == e.op_ticket &&
-                    b.resource_incarnation == e.resource_incarnation && b.wait_gen == e.wait_gen)
-                    ++matches;
-            }
-            assert(matches == 1);
             if (e.flags & OBS_CANCELLED) {
                 assert(!(e.flags & OBS_WIN));
                 if (k == OBS_TPC+1) ++canceled_mail;
@@ -354,9 +394,67 @@ static void legacy_bridge(void) {
     assert(records == 13 && obs_poll_omitted() == omitted + 1);
 }
 
+static _Thread_local uint64_t live_ticket, last_ticket;
+static _Thread_local unsigned completions;
+static void episode_record(uint64_t now, uintptr_t record, uintptr_t id, uintptr_t extension) {
+    (void)now;
+    (void)id;
+    unsigned kind = ((kova_obs_record_t*)record)->event_kind;
+    if (kind != OBS_ARENA && kind != OBS_ARENA + 1) return;
+    uint64_t ticket = ((obs_extension_v3_t*)extension)->op_ticket;
+    if (kind == OBS_ARENA) {
+        assert(!live_ticket && ticket && ticket != last_ticket);
+        live_ticket = ticket;
+    } else {
+        assert(live_ticket == ticket);
+        last_ticket = ticket;
+        live_ticket = 0;
+        ++completions;
+    }
+}
+
+typedef struct {
+    void (*plain)(uintptr_t);
+    void (*timed)(uint64_t, uintptr_t, uintptr_t, uintptr_t);
+} episode_sink_t;
+
+static void* collide(void* arg) {
+    episode_sink_t sink = {capture, episode_record};
+    uint64_t resource = (uintptr_t)arg;
+    kova_obs_install((uintptr_t)&sink, 0x80000000u);
+    for (unsigned i = 0; i < 20000; ++i) {
+        obs_episode(OBS_ARENA, resource, 0, i, 1, 1);
+        obs_episode(OBS_ARENA + 1, resource, 0, i, 1, 2);
+        assert(!live_ticket);
+    }
+    assert(completions);
+    kova_obs_install(0, 0);
+    return NULL;
+}
+
+static void interval_retirement(void) {
+    pthread_t threads[4];
+    for (unsigned i = 0; i < 4; ++i)
+        assert(!pthread_create(&threads[i], NULL, collide, (void*)(uintptr_t)(99 + 4096 * i)));
+    for (unsigned i = 0; i < 4; ++i) assert(!pthread_join(threads[i], NULL));
+    episode_sink_t sink = {capture, episode_record};
+    kova_obs_install((uintptr_t)&sink, 0x80000000u);
+    obs_episode(OBS_ARENA, 99, 0, 1, 1, 1);
+    assert(live_ticket);
+    last_ticket = live_ticket;
+    live_ticket = 0;
+    kova_obs_install(0, 0);
+    obs_episode(OBS_ARENA + 1, 99, 0, 0, 1, 2);
+    kova_obs_install((uintptr_t)&sink, 0x80000000u);
+    obs_episode(OBS_ARENA, 99, 0, 1, 1, 1);
+    assert(live_ticket && live_ticket != last_ticket);
+    obs_episode(OBS_ARENA + 1, 99, 0, 0, 1, 2);
+    assert(!live_ticket && completions == 1);
+    kova_obs_install(0, 0);
+}
+
 static void nested_spawn(void* arg) {
     keel_ws_sched_t* pool = arg;
-    assert(!kova_obs_bind_v3(1, NULL));
     static int count;
     assert(!keel_ws_sched_spawn(pool, discard, &count));
     assert(!keel_ws_sched_spawn(pool, discard, &count));
@@ -364,7 +462,10 @@ static void nested_spawn(void* arg) {
 
 static void destinations(void) {
     keel_ws_sched_t* pool = keel_ws_sched_create(1, 4);
-    assert(pool && !keel_ws_sched_spawn(pool, nested_spawn, pool));
+    assert(pool && !keel_ws_sched_spawn(pool, bind_worker, NULL));
+    assert(keel_ws_sched_wait_idle(pool, keel_monotonic_now_ns() + 5000000000ULL));
+    assert(!kova_obs_bind_v3(0, NULL));
+    assert(!keel_ws_sched_spawn(pool, nested_spawn, pool));
     assert(keel_ws_sched_wait_idle(pool, keel_monotonic_now_ns() + 5000000000ULL));
     uint64_t queues[] = {pool->ready.injection.incarnation, pool->ready.workers[0].deque_incarnation};
     assert(queues[0] && queues[1] && queues[0] != queues[1]);
@@ -383,20 +484,26 @@ static void destinations(void) {
 
 int main(void) {
     legacy_bridge();
+    interval_retirement();
     lifetime();
     assert(kova_replay_wake_decision_v1(0) == 1 && kova_replay_wake_decision_v1(1) == 1);
     assert(kova_replay_wake_decision_v1(2) == 3 && kova_replay_wake_decision_v1(3) == 3);
     kova_obs_config_v3_t cfg = {.abi_size=sizeof(cfg), .expected_producers=2,
         .slots_per_segment=256, .segments_per_producer=4, .max_readers=1};
-    assert(!kova_obs_init_v3(&cfg, 123, NULL) && !kova_obs_bind_v3(0, NULL));
+    assert(!kova_obs_init_v3(&cfg, 123, NULL));
+    mailbox();
     admission();
     edges();
-    diagnostic_early_wake();
     heartbeat();
     verify();
     kova_obs_ring_test_reset();
-    assert(!kova_obs_init_v3(&cfg, 124, NULL) && !kova_obs_bind_v3(0, NULL));
+    assert(!kova_obs_init_v3(&cfg, 124, NULL));
+    diagnostic_early_wake();
+    matched_tickets();
+    kova_obs_ring_test_reset();
+    assert(!kova_obs_init_v3(&cfg, 125, NULL));
     destinations();
+    matched_tickets();
     kova_obs_ring_test_reset();
     return 0;
 }

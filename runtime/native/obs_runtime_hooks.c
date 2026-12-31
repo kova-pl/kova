@@ -196,57 +196,77 @@ void obs_operation(uint16_t kind, uint64_t resource, uint64_t ticket, uint64_t t
     obs_edge(kind, &id, a, b, e);
 }
 
-/* A collision loses evidence only. No callbacks while a bucket is reserved.
- * Entries store values only, including when a task resumes on another worker. */
+// Only starts compete for the bucket. Each terminal claims its own
+// published ticket, even when a different key is reserving another way.
+// Keys are atomic for speculative probes. Payload is exclusively owned by
+// the starter until publication, then by the winning terminal until clear.
 typedef struct {
-    uint64_t resource, task, ticket, started, hold, owner;
-    uint16_t kind, detail;
+    uint64_t ticket, started, hold, owner, resource, generation;
+    uint16_t detail;
 } obs_interval_t;
 typedef struct {
-    atomic_bool busy;
-    obs_interval_t ways[4];
+    _Atomic uint64_t ticket, key, task;
+    _Atomic uint16_t kind;
+    obs_interval_t data;
+} obs_interval_way_t;
+typedef struct {
+    atomic_bool starting;
+    obs_interval_way_t ways[4];
 } obs_interval_bucket_t;
 static obs_interval_bucket_t intervals[4096];
 
-static bool interval(uint16_t kind, uint64_t resource, uint64_t task, bool start,
+static bool interval(uint16_t kind, uint64_t key, uint64_t task, bool start,
                      obs_interval_t* data) {
-    obs_interval_bucket_t* b = &intervals[(resource ^ task ^ (task >> 32)) % 4096];
-    bool available = false;
-    if (!atomic_compare_exchange_strong(&b->busy, &available, true)) return false;
-    obs_interval_t* empty = NULL;
-    bool emit = false;
+    obs_interval_bucket_t* b = &intervals[(key ^ task ^ (task >> 32)) % 4096];
+    if (start) {
+        bool available = false;
+        if (!atomic_compare_exchange_strong(&b->starting, &available, true)) return false;
+    }
+    obs_interval_way_t* empty = NULL;
     for (unsigned i = 0; i < 4; ++i) {
-        obs_interval_t* v = &b->ways[i];
-        if (!v->kind) empty = v;
-        if (v->kind != kind || v->resource != resource || v->task != task) continue;
-        if (!start) {
-            *data = *v;
-            v->kind = 0;
-            emit = true;
+        obs_interval_way_t* v = &b->ways[i];
+        uint64_t ticket = atomic_load(&v->ticket);
+        if (!ticket) {
+            empty = v;
+            continue;
         }
-        empty = NULL;
+        if (ticket == UINT64_MAX || v->kind != kind || v->key != key || v->task != task) continue;
+        if (!start) {
+            // A changed stamp means another terminal already invalidated
+            // this lifetime. Never retry against its successor.
+            if (!atomic_compare_exchange_strong(&v->ticket, &ticket, UINT64_MAX)) return false;
+            *data = v->data;
+            atomic_store(&v->ticket, 0);
+            return true;
+        }
+        empty = NULL; // Repeated growth in the same arena belongs to one episode.
         break;
     }
-    if (start && empty) {
-        data->kind = kind;
-        data->resource = resource;
-        data->task = task;
+    if (!start) return false;
+    if (empty) {
         data->ticket = obs_next_incarnation();
-        *empty = *data;
-        emit = true;
+        empty->kind = kind;
+        empty->key = key;
+        empty->task = task;
+        empty->data = *data;
+        atomic_store(&empty->ticket, data->ticket);
     }
-    atomic_store(&b->busy, false);
-    return emit;
+    atomic_store(&b->starting, false);
+    return empty != NULL;
 }
 
 void obs_episode(uint16_t kind, uint64_t resource, uint64_t task,
                  uint64_t bytes, uint64_t budget, uint16_t detail) {
     bool start = !(kind & 1);
-    if (!resource || (start && !kova_obs_active())) return;
-    uint64_t now = keel_monotonic_now_ns();
+    if (!resource || (start && (!kova_obs_active() || kova_obs_legacy()))) return;
+    uint64_t now = start ? keel_monotonic_now_ns() : 0;
     obs_interval_t data = {.started=now, .detail=detail};
     bool arena = (kind & ~1) == OBS_ARENA;
     if (!interval(kind & ~1, resource, arena ? 0 : task, start, &data)) return;
+    if (!start) {
+        if (!kova_obs_active()) return;
+        now = keel_monotonic_now_ns();
+    }
     uint64_t elapsed = now >= data.started ? now - data.started : 0;
     if (arena) {
         obs_operation(kind, resource, data.ticket, task, bytes, budget, elapsed, detail, OBS_OK);
@@ -255,7 +275,7 @@ void obs_episode(uint16_t kind, uint64_t resource, uint64_t task,
     }
 }
 
-/* Address is a private lookup key only. INIT replaces the entire lease. */
+/* V3 uses the address only for lookup. INIT replaces the entire lease. */
 typedef struct {
     atomic_bool busy;
     struct { uintptr_t key; uint64_t resource, generation, hold, owner; } ways[4];
@@ -264,17 +284,33 @@ static obs_mutex_bucket_t mutexes[16384];
 
 void obs_mutex(uintptr_t key, uint64_t task, uint64_t generation, uint32_t site,
                int action, uint64_t wait) {
-    if (!key || !kova_obs_active()) return;
+    if (!key) return;
+    obs_interval_t data = {0};
+    bool retired = (action == 0 || action == 2) && task &&
+                   interval(OBS_LOCK, key, task, false, &data);
+    if (!kova_obs_active()) return;
+    if (kova_obs_legacy()) {
+        if (action != 2 && action != 4)
+            obs_runtime_event(action == 0 ? 0x100a : action == 1 ? 0x1009 : 0x100b,
+                              task, site, key, generation, 0);
+        return;
+    }
+    // A claimed terminal already owns its original provenance. A busy
+    // ownership table may lose a hold sample but cannot strand the wait.
+    uint64_t resource = data.resource;
     obs_mutex_bucket_t* b = &mutexes[((key >> 3) ^ (key >> 17)) % 16384];
     bool available = false;
-    if (!atomic_compare_exchange_strong(&b->busy, &available, true)) return;
+    for (unsigned retry = 0; !atomic_compare_exchange_strong(&b->busy, &available, true); ++retry) {
+        if (retry == 3) goto emit;
+        available = false;
+    }
     unsigned i = 0, empty = 4;
     for (; i < 4 && b->ways[i].key != key; ++i)
         if (!b->ways[i].owner) empty = i;
     if (i == 4) i = empty;
     if (i == 4) {
         atomic_store(&b->busy, false);
-        return;
+        goto emit;
     }
     if (action == 4 || b->ways[i].key != key || (generation && b->ways[i].generation != generation)) {
         b->ways[i].key = key;
@@ -282,9 +318,10 @@ void obs_mutex(uintptr_t key, uint64_t task, uint64_t generation, uint32_t site,
         b->ways[i].generation = generation;
         b->ways[i].hold = b->ways[i].owner = 0;
     }
-    uint64_t resource = b->ways[i].resource;
-    obs_interval_t data = {.owner=b->ways[i].owner, .hold=b->ways[i].hold,
-                           .started=wait, .detail=generation ? 2 : 1};
+    resource = b->ways[i].resource;
+    if (!retired)
+        data = (obs_interval_t){.owner=b->ways[i].owner, .hold=b->ways[i].hold,
+            .resource=resource, .generation=generation, .started=wait, .detail=generation ? 2 : 1};
     if (action == 0) {
         b->ways[i].owner = task;
         b->ways[i].hold = obs_next_incarnation();
@@ -292,14 +329,20 @@ void obs_mutex(uintptr_t key, uint64_t task, uint64_t generation, uint32_t site,
         b->ways[i].owner = b->ways[i].hold = 0;
     }
     atomic_store(&b->busy, false);
-    if (action == 4) return;
+emit:
+    if (!resource || action == 4) return;
     obs_identity_v3_t id = obs_task_identity(task, keel_obs_task_envelope_current());
     if (action != 2)
         obs_runtime_event(action == 0 ? 0x100a : action == 1 ? 0x1009 : 0x100b,
-                          task, site, kova_obs_legacy() ? key : resource, generation, 0);
+                          task, site, resource, generation, 0);
     obs_extension_v3_t e = {.resource_id=resource, .resource_incarnation=resource, .flags=OBS_RESOURCE};
     if (action != 3) {
-        if (!task || !interval(OBS_LOCK, resource, task, action == 1, &data)) return;
+        if (!task) return;
+        if (action == 1) {
+            if (!interval(OBS_LOCK, key, task, true, &data)) return;
+        } else if (!retired || data.resource != resource || data.generation != generation) {
+            return;
+        }
         e.op_ticket = data.ticket;
         e.wait_gen = data.started ? data.started : data.ticket;
         e.flags |= OBS_TICKET | OBS_WAIT;
