@@ -21,11 +21,12 @@ import stage1.obs_audit.{
     obs_audit_write_all,
 }
 import rt.sys.mod.{HostOsKind, SysResult}
-import rt.sys.posix.{dispatch_target_syscall6}
 import std.bytes.{Bytes}
 import std.mem.{ArenaMgr, ByteSize}
 import std.process.{env_get}
 import std.text.{parse_i64}
+
+extern "C" fn read(fd: i32, buf: usize, len: usize) -> i64
 
 const TEST_ENOSPC: i32 = 28
 const TEST_EINTR: i32 = 4
@@ -46,24 +47,19 @@ fn mock_partial_chunks(_os: HostOsKind, _arm64: bool, _fd: i32, addr: usize, cou
     return SysResult { value: rem, errno: 0 }
 }
 
-fn mock_scripted_partial_eintr(os: HostOsKind, arm64: bool, script_fd: i32, _addr: usize, count: usize) -> SysResult {
+fn mock_scripted_partial_eintr(_os: HostOsKind, _arm64: bool, script_fd: i32, _addr: usize, count: usize) -> SysResult {
     let mut one = Bytes.try_with_capacity(1) catch {
         return SysResult { value: -1, errno: 5 }
     }
     defer one.drop()
-    let read_nr: i64 = if os == HostOsKind.MacOs { 33554435 } else if arm64 { 63 } else { 0 }
-    let r = dispatch_target_syscall6(
-        os,
-        arm64,
-        read_nr,
-        builtin.to[i64](script_fd),
-        builtin.lossy_to[i64](builtin.addr(one.as_mut_ptr())),
-        1,
-        0,
-        0,
-        0,
-    )
-    if r.errno != 0 || r.value != 1 {
+    let got = unsafe {
+        read(
+            script_fd,
+            builtin.lossy_to[usize](builtin.addr(one.as_mut_ptr())),
+            1,
+        )
+    }
+    if got != 1 {
         return SysResult { value: -1, errno: 5 }
     }
     one.set_len(1)
@@ -103,7 +99,7 @@ fn test_obs_audit_write_all() {
     if script_fd >= 0 {
         assert_msg(
             obs_audit_write_all(
-                HostOsKind.Linux,
+                HostOsKind.Unknown,
                 false,
                 builtin.lossy_to[i32](script_fd),
                 0,
