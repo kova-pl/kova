@@ -2,6 +2,8 @@
 package kova_stage1
 
 import runtime_abi
+import stage1.opt.compiler_pgo_layout.{native_linker, native_order_args}
+import stage1.storage.map.{DomainMap}
 import session_config.{CompileSessionConfig, compile_session_config_from_env, compile_session_config_resolve}
 import kova_obs_sidecar
 import llvm_obs_index.{kova_obs_record_symbols, kova_obs_index_path}
@@ -1144,6 +1146,7 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
         return Err("Android shared library links must be dispatched through the NDK Clang link driver (android_shared_link_plan)")
     }
     let sess = compile_session_config_resolve(options.session)
+    native_order_args(args, native_linker(target.triple, false), options.order_file, false)
     let format = unsafe { keel_rt_host_os() }
     if options.crt_mode != "" && options.crt_mode != "static" && options.crt_mode != "system-ucrt" {
         return Err("invalid --crt value `" + options.crt_mode + "` (expected static or system-ucrt)")
@@ -1485,6 +1488,35 @@ pub fn kova_obs_cached_symbols(output: String, mode: String, release_symbols: bo
     kova_obs_index_header(output, suffix)
 }
 
+// Compare only surviving text definitions. Dead stripping and inlining
+// can legitimately remove requested atoms. nm -n sorts by final address.
+fn lil_verify_order(output: String, options: LilBackendOptions) -> Result[void, String] {
+    let Some(names) = options.order_symbols else { return Ok(void) }
+    if names.len() < 2 { return Ok(void) }
+    let cmd = Cmd.new("nm") catch { return Ok(void) }
+    let result = cmd.arg("-n").arg(output).output() catch { return Ok(void) }
+    defer result.drop()
+    if result.signaled || result.exit_code != 0 { return Ok(void) }
+    let text = result.stdout_str() catch { return Ok(void) }
+    let lines = domain_split(text, "\n")
+    defer lines.drop()
+    let ranks = DomainMap[String, i64].new()
+    defer ranks.drop()
+    for i in 0..names.len() { let _ = ranks.insert(names.index_get(i), i) }
+    let mut previous: i64 = -1
+    for line in lines {
+        if !contains(line, " T ") && !contains(line, " t ") { continue }
+        let fields = domain_split(line, " ")
+        defer fields.drop()
+        let symbol = fields.index_get(fields.len() - 1)
+        if let Some(rank) = ranks.get(symbol) {
+            if rank < previous { return Err("kpgo: linker order mismatch at " + symbol) }
+            previous = rank
+        }
+    }
+    return Ok(void)
+}
+
 pub fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: String, options: LilBackendOptions,
                     objects: DomainVec[String], storage: DomainVec[DomainBytes]) -> Result[void, String] {
     let args = DomainVec[String].new()
@@ -1531,6 +1563,7 @@ pub fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: Str
                 link(request, |arguments: DomainVec[String]| {
                     return lil_bridge_link(cgu, kind, output, arguments, storage)
                 })?
+                lil_verify_order(output, options)?
                 kova_obs_emit_symbols(output, options.obs_mode)
                 return Ok(void)
             }
@@ -1541,6 +1574,7 @@ pub fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: Str
         return Err(message)
     }
     if kind == 1 {
+        lil_verify_order(output, options)?
         kova_obs_emit_symbols(output, options.obs_mode)
         if options.sanitizer != 0 && !options.release_symbols {
             lil_write_sanitizer_dsym(output)
@@ -1573,6 +1607,7 @@ pub fn host_llvm_default_roots() -> LilRoots {
 }
 
 pub struct LilExternalLinkOptions {
+    pub order_file: String = "",
     pub size_opt: bool = false,
     pub strip_diagnostics: bool = false,
     pub compact_rt: bool = false,
@@ -1636,6 +1671,7 @@ pub fn lil_external_link_args_with_options(args: DomainVec[String], requested: S
         libraries: opts.libraries,
         session: sess,
     }
+    native_order_args(args, native_linker(if requested == "" { os } else { requested }, true), opts.order_file, true)
     let libs = lil_resolve_native_runtime_libs(roots, rt_opts, false, sess)?
     if os == "macos" || os == "darwin" {
         if opts.size_opt { args.push("-Wl,-dead_strip") }
