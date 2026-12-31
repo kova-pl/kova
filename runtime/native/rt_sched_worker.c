@@ -1109,6 +1109,15 @@ static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen, bool native,
     if (ingress) return ingress;
     ready_task_t* cleanup = native ? kova_sched_ready_pop(&sched->cleanup, true) : NULL;
     if (cleanup) return cleanup;
+    /* Mail and injection batches leave unbound tasks on the deque. They
+     * need a first poll to join a group even when managed work never drains. */
+    if ((worker->pops & 15) == 0) {
+        ready_task_t* oldest = take_deque(worker, true, native);
+        if (oldest) {
+            worker->run_next_streak = 0;
+            return oldest;
+        }
+    }
     if (native) {
         ready_task_t* managed = kova_fair_pick(worker, keel_monotonic_now_ns(), stolen);
         if (managed) return managed;
@@ -1116,16 +1125,6 @@ static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen, bool native,
     if (sched->edf) {
         keel_sl_task_layout_t* task = kova_sched_edf_try_take(worker);
         if (task) return sl_item(task);
-    }
-    /* Check periodic oldest-deque ((pops & 15) == 0) AND adaptive global
-     * injection/mail service (EWMA [16, 128] or (pops & 15) == 8) BEFORE
-     * direct run_next handoffs so fairness bounds remain strict. */
-    if ((worker->pops & 15) == 0) {
-        ready_task_t* oldest = take_deque(worker, true, native);
-        if (oldest) {
-            worker->run_next_streak = 0;
-            return oldest;
-        }
     }
     /* Bypass the direct slot periodically so injected, queued, and
      * expired work cannot be starved by a wake-handoff ping-pong. */

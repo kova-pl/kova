@@ -537,7 +537,56 @@ static void bound_timer_wake(void) {
     kova_rg_release(s.group.id, s.group.generation);
 }
 
+typedef struct {
+    keel_coro_frame_hdr_t frame;
+    keel_sl_sched_t* sched;
+    kova_resource_group_handle_t group;
+    sleeper_t peer;
+    unsigned turns;
+} backlog_t;
+
+static void peer_first_poll(void* arg) {
+    sleeper_t* peer = arg;
+    ++peer->polls;
+    peer->resume = NULL;
+}
+
+static int32_t poll_backlog(keel_coro_frame_hdr_t* frame, keel_task_ctx_t* ctx) {
+    backlog_t* b = (void*)frame;
+    if (!b->turns++) {
+        /* Submit before binding so the peer must get its first deque turn. */
+        CHECK(!keel_sl_sched_spawn(b->sched, sleeper_entry, &b->peer));
+        keel_sl_task_layout_t* task = ctx->sched_task_view;
+        kova_resource_group_config_t cfg = {.weight = 1024, .max_parallelism = 1,
+            .cpu_rate_ns = UINT64_MAX, .deadline_rate_ns = UINT64_MAX};
+        CHECK(!kova_rg_create((void*)task->sched, 0, 0, &cfg, &b->group));
+        CHECK(kova_rg_bind_current(b->group.id, b->group.generation));
+    }
+    if (b->peer.polls) return KEEL_POLL_READY;
+    CHECK(b->turns <= 32);
+    return keel_sl_park_commit(ctx, KEEL_SL_PARK_YIELD, 0, NULL, NULL);
+}
+
+static keel_coro_frame_hdr_t* init_backlog(keel_task_ctx_t* ctx, void* arg, void* out) {
+    (void)out;
+    backlog_t* b = arg;
+    keel_coro_frame_link(ctx, &b->frame, poll_backlog, NULL, "rt053.backlog", sizeof(*b), 0);
+    return &b->frame;
+}
+
+static void first_poll_under_backlog(void) {
+    backlog_t b = {.sched = keel_sl_sched_create(1, 8),
+                   .peer = {.resume = peer_first_poll, .destroy = sleeper_destroy}};
+    CHECK(b.sched && !keel_sl_sched_spawn_frame(b.sched, init_backlog, &b, NULL));
+    CHECK(keel_sl_sched_wait_idle(b.sched, keel_monotonic_now_ns() + 5000000000ULL));
+    keel_sl_sched_destroy(b.sched);
+    CHECK(b.peer.polls == 1);
+    CHECK(!kova_rg_close(b.group.id, b.group.generation));
+    kova_rg_release(b.group.id, b.group.generation);
+}
+
 int main(void) {
+    first_poll_under_backlog();
     lifo_lease();
     bound_timer_wake();
     deadline_retirement();
