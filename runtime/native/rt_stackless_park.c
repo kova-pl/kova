@@ -1184,7 +1184,6 @@ void kova_chan1_destroy(void* ch) {
     free(c);
 }
 
-extern void kova_sl_registration(void* task, bool enter);
 
 static inline void ch1_q_push(kova_chan1_node_t** head, kova_chan1_node_t** tail, kova_chan1_node_t* n) {
     n->prev = *tail;
@@ -2027,7 +2026,19 @@ int32_t kova_chan1_wait_blocking(void* ch, int64_t value, int64_t* out_slot,
     /* Fall back cleanly to generic wait_op/blocking infrastructure using kova_chan1_generic_*. */
     extern int32_t kova_chan1_wait_blocking_slow(void* ch, int64_t value, int64_t* out_slot,
                                                  bool send, bool reserve, void* cancel, int64_t deadline);
-    return kova_chan1_wait_blocking_slow(ch, value, out_slot, send, reserve, cancel, deadline);
+    if (send || !out_slot)
+        return kova_chan1_wait_blocking_slow(ch, value, out_slot, send, reserve, cancel, deadline);
+    /* Wait Core can publish a blocking receiver from a different carrier.
+     * Pair the C payload copy with the producer's channel unlock, including
+     * when the intervening Wait Core is a separately compiled archive. */
+    int64_t received = 0;
+    int32_t st = kova_chan1_wait_blocking_slow(ch, value, &received, false, reserve, cancel, deadline);
+    if (st == SL_WAIT_READY) {
+        keel_lightlock_lock(&c->lock);
+        *out_slot = received;
+        keel_lightlock_unlock(&c->lock);
+    }
+    return st;
 }
 
 static void kova_chan1_cancel_cb(void* arg) {
