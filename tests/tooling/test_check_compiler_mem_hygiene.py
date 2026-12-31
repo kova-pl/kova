@@ -77,6 +77,76 @@ class CompilerMemHygieneTests(unittest.TestCase):
         self.assertEqual(bad_res.returncode, 1)
         self.assertIn("DomainVec owned escape-hatch", bad_res.stderr)
 
+    def test_blocks_nested_generic_and_multiline_calls(self):
+        nested = self._run_on_tree(
+            {
+                "opt/nested.kova": (
+                    "fn f() {\n"
+                    "    let v = DomainVec[Option[DomainBytes]].try_owned_with_capacity(4)\n"
+                    "}\n"
+                )
+            }
+        )
+        self.assertEqual(nested.returncode, 1)
+        self.assertIn("opt/nested.kova:2:", nested.stderr)
+
+        deep_nested = self._run_on_tree(
+            {
+                "opt/deep.kova": (
+                    "fn f() {\n"
+                    "    let v = DomainVec[Result[Option[DomainBytes], String]].try_owned_with_capacity(8)\n"
+                    "}\n"
+                )
+            }
+        )
+        self.assertEqual(deep_nested.returncode, 1)
+        self.assertIn("opt/deep.kova:2:", deep_nested.stderr)
+
+        multiline_vec = self._run_on_tree(
+            {
+                "opt/multi_vec.kova": (
+                    "fn f() {\n"
+                    "    let v = DomainVec[\n"
+                    "        Option[DomainBytes]\n"
+                    "    ].\n"
+                    "        try_owned_with_capacity(\n"
+                    "            4\n"
+                    "        )\n"
+                    "}\n"
+                )
+            }
+        )
+        self.assertEqual(multiline_vec.returncode, 1)
+        self.assertIn("opt/multi_vec.kova:2:", multiline_vec.stderr)
+
+        multiline_bytes = self._run_on_tree(
+            {
+                "opt/multi_bytes.kova": (
+                    "fn f() {\n"
+                    "    let b = DomainBytes\n"
+                    "        .try_with_capacity(\n"
+                    "            16\n"
+                    "        )\n"
+                    "}\n"
+                )
+            }
+        )
+        self.assertEqual(multiline_bytes.returncode, 1)
+        self.assertIn("DomainBytes.try_with_capacity", multiline_bytes.stderr)
+        self.assertIn("opt/multi_bytes.kova:2:", multiline_bytes.stderr)
+
+        safe_nested = self._run_on_tree(
+            {
+                "opt/safe.kova": (
+                    "fn f() {\n"
+                    "    let v = DomainVec[Option[DomainBytes]].new()\n"
+                    "    let w = DomainVec[Option[i64]].with_capacity(4)\n"
+                    "}\n"
+                )
+            }
+        )
+        self.assertEqual(safe_nested.returncode, 0, safe_nested.stdout + safe_nested.stderr)
+
     def test_ratchets_arena_unbounded(self):
         ok_res = self._run_on_tree(
             {"a.kova": "fn f() { let a = ArenaMgr.unbounded() }\n"},

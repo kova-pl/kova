@@ -483,9 +483,24 @@ class ArchA6SharedDebugLinesTests(unittest.TestCase):
         fn_m = re.search(r"pub fn resolve_debug_lines_shared\(.*?\n\}", src, re.DOTALL)
         self.assertIsNotNone(fn_m)
         body = fn_m.group(0)
-        branch_m = re.search(r"if debug_lines_addr != 0 \{(.*?)\} else if", body, re.DOTALL)
+        branch_m = re.search(r"if debug_lines_addr != 0 \{", body)
         self.assertIsNotNone(branch_m)
-        shared_branch = branch_m.group(1)
+        brace_start = branch_m.end() - 1
+        depth = 0
+        brace_end = -1
+        for i in range(brace_start, len(body)):
+            ch = body[i]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    brace_end = i
+                    break
+        self.assertGreater(brace_end, brace_start)
+        shared_branch = body[brace_start + 1 : brace_end]
+        tail = body[brace_end + 1 :].lstrip()
+        self.assertTrue(tail.startswith("else"), f"expected else branch after shared lookup, got: {tail[:40]!r}")
         self.assertIn("shared_table_find(debug_lines_addr, path)", shared_branch)
         self.assertNotIn("keel_read_file", shared_branch)
         self.assertNotIn("lex_syntax_source", shared_branch)

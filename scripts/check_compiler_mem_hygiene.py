@@ -16,6 +16,7 @@ Enforces Phase 1 of the Compiler Memory Ownership & Anti-Leak RFC:
 from __future__ import annotations
 
 import argparse
+import bisect
 import re
 import sys
 from dataclasses import dataclass
@@ -25,9 +26,9 @@ from typing import Iterable
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 DOMAIN_BYTES_TRY_WITH_CAP_RE = re.compile(r"\bDomainBytes\s*\.\s*try_with_capacity\s*\(")
-DOMAIN_VEC_OWNED_RE = re.compile(
-    r"\b(?:DomainVec(?:\s*\[[^\]]*\])?\s*\.\s*try_owned_with_capacity|try_clone_owned)\s*\("
-)
+DOMAIN_VEC_IDENT_RE = re.compile(r"\bDomainVec\b")
+DOMAIN_VEC_TRY_OWNED_TAIL_RE = re.compile(r"\s*\.\s*try_owned_with_capacity\s*\(")
+TRY_CLONE_OWNED_RE = re.compile(r"\btry_clone_owned\s*\(")
 ARENA_UNBOUNDED_RE = re.compile(r"\bArenaMgr\s*\.\s*unbounded\s*\(")
 RAW_HOST_CLOSE_RE = re.compile(r"\b(?:keel_rt_host_dir_close|keel_fs_os_destroy)\s*\(")
 EXTERN_DECL_RE = re.compile(r"^\s*(?:pub\s+)?extern\s+\"C\"\s+fn\s+")
@@ -54,8 +55,11 @@ class Finding:
     snippet: str
 
 
-def strip_comments_and_strings(source: str) -> list[str]:
-    """Return source lines with // comments, /* */ comments, and string literals blanked."""
+def strip_comments_and_strings_text(source: str) -> str:
+    """Return source text with // comments, /* */ comments, and string literals blanked.
+
+    Preserves all newlines and character offsets so matches map 1:1 to raw lines.
+    """
     out: list[str] = []
     i = 0
     n = len(source)
@@ -132,7 +136,54 @@ def strip_comments_and_strings(source: str) -> list[str]:
         out.append(ch)
         i += 1
 
-    return "".join(out).splitlines()
+    return "".join(out)
+
+
+def strip_comments_and_strings(source: str) -> list[str]:
+    """Return source lines with // comments, /* */ comments, and string literals blanked."""
+    return strip_comments_and_strings_text(source).splitlines()
+
+
+def _line_starts(text: str) -> list[int]:
+    starts = [0]
+    pos = text.find("\n")
+    while pos != -1:
+        starts.append(pos + 1)
+        pos = text.find("\n", pos + 1)
+    return starts
+
+
+def _line_no_for_offset(line_starts: list[int], offset: int) -> int:
+    return bisect.bisect_right(line_starts, offset)
+
+
+def _iter_domain_vec_owned_offsets(cleaned: str) -> Iterable[int]:
+    """Yield start offsets of DomainVec[...].try_owned_with_capacity(...) and try_clone_owned(...).
+
+    Handles arbitrarily nested balanced `[...]` generic arguments and multiline calls.
+    """
+    n = len(cleaned)
+    for m in DOMAIN_VEC_IDENT_RE.finditer(cleaned):
+        pos = m.end()
+        while pos < n and cleaned[pos].isspace():
+            pos += 1
+        if pos < n and cleaned[pos] == "[":
+            depth = 1
+            pos += 1
+            while pos < n and depth > 0:
+                ch = cleaned[pos]
+                if ch == "[":
+                    depth += 1
+                elif ch == "]":
+                    depth -= 1
+                pos += 1
+            if depth != 0:
+                continue
+        if DOMAIN_VEC_TRY_OWNED_TAIL_RE.match(cleaned, pos):
+            yield m.start()
+
+    for m in TRY_CLONE_OWNED_RE.finditer(cleaned):
+        yield m.start()
 
 
 def is_host_platform_file(rel_path: str) -> bool:
@@ -163,38 +214,38 @@ def scan_compiler_tree(
         rel_path = path.relative_to(root).as_posix()
         raw_text = path.read_text(encoding="utf-8")
         raw_lines = raw_text.splitlines()
-        cleaned_lines = strip_comments_and_strings(raw_text)
+        cleaned_text = strip_comments_and_strings_text(raw_text)
+        line_starts = _line_starts(cleaned_text)
 
-        for idx, cleaned in enumerate(cleaned_lines):
-            line_no = idx + 1
-            snippet = raw_lines[idx].strip() if idx < len(raw_lines) else ""
+        def _add(rule: str, offset: int) -> None:
+            line_no = _line_no_for_offset(line_starts, offset)
+            snippet = raw_lines[line_no - 1].strip() if 1 <= line_no <= len(raw_lines) else ""
+            results[rule].append(Finding(rule, rel_path, line_no, snippet))
 
-            for _ in DOMAIN_BYTES_TRY_WITH_CAP_RE.finditer(cleaned):
-                results["domain_bytes_try_with_capacity"].append(
-                    Finding("domain_bytes_try_with_capacity", rel_path, line_no, snippet)
-                )
+        for m in DOMAIN_BYTES_TRY_WITH_CAP_RE.finditer(cleaned_text):
+            _add("domain_bytes_try_with_capacity", m.start())
 
-            if rel_path not in DOMAIN_VEC_OWNED_ALLOWLIST:
-                for _ in DOMAIN_VEC_OWNED_RE.finditer(cleaned):
-                    results["domain_vec_owned_escape"].append(
-                        Finding("domain_vec_owned_escape", rel_path, line_no, snippet)
-                    )
+        if rel_path not in DOMAIN_VEC_OWNED_ALLOWLIST:
+            for offset in _iter_domain_vec_owned_offsets(cleaned_text):
+                _add("domain_vec_owned_escape", offset)
 
-            for _ in ARENA_UNBOUNDED_RE.finditer(cleaned):
-                results["arena_unbounded"].append(
-                    Finding("arena_unbounded", rel_path, line_no, snippet)
-                )
+        for m in ARENA_UNBOUNDED_RE.finditer(cleaned_text):
+            _add("arena_unbounded", m.start())
 
-            if not is_host_platform_file(rel_path):
-                if EXTERN_DECL_RE.match(raw_lines[idx] if idx < len(raw_lines) else ""):
+        if not is_host_platform_file(rel_path):
+            for m in RAW_HOST_CLOSE_RE.finditer(cleaned_text):
+                line_no = _line_no_for_offset(line_starts, m.start())
+                raw_line = raw_lines[line_no - 1] if 1 <= line_no <= len(raw_lines) else ""
+                if EXTERN_DECL_RE.match(raw_line):
                     continue
-                for _ in RAW_HOST_CLOSE_RE.finditer(cleaned):
-                    finding = Finding("raw_host_close_non_host", rel_path, line_no, snippet)
-                    results["raw_host_close_non_host"].append(finding)
-                    if is_driver_file(rel_path):
-                        results["raw_host_close_driver"].append(
-                            Finding("raw_host_close_driver", rel_path, line_no, snippet)
-                        )
+                snippet = raw_line.strip()
+                results["raw_host_close_non_host"].append(
+                    Finding("raw_host_close_non_host", rel_path, line_no, snippet)
+                )
+                if is_driver_file(rel_path):
+                    results["raw_host_close_driver"].append(
+                        Finding("raw_host_close_driver", rel_path, line_no, snippet)
+                    )
 
     return results
 

@@ -1,13 +1,24 @@
 # verify_cmd: python3 -B scripts/audit_stage1_boundaries.py && python3 -B scripts/audit_std_core_boundaries.py && python3 -B scripts/check_arch_ratchet.py && python3 -B scripts/check_cpp_loc_guard.py && python3 -m unittest tests/tooling/test_ci_telemetry_rss_ratchet.py && git diff --check
+import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/ci_telemetry_rss_ratchet.py"
+
+
+def _load_ratchet_module():
+    spec = importlib.util.spec_from_file_location("ci_telemetry_rss_ratchet", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def report(rss=100.0):
@@ -144,6 +155,46 @@ class TelemetryRatchetTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(fail_exit.returncode, 7)
+
+    def test_aggregate_rss_fails_closed_when_measurement_unavailable(self):
+        mod = _load_ratchet_module()
+        with (
+            mock.patch.object(mod, "_sample_process_tree_rss_mib", return_value=(0.0, False)),
+            mock.patch.object(mod.os, "wait4", create=True, side_effect=AttributeError),
+            mock.patch.object(mod, "hasattr", create=True, side_effect=lambda obj, name: False if (obj is mod.os and name == "wait4") else hasattr(obj, name)),
+        ):
+            rc, rss, elapsed, available = mod.run_aggregate_rss_command_with_status(
+                [sys.executable, "-c", "pass"]
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(rss, 0.0)
+            self.assertGreaterEqual(elapsed, 0.0)
+            self.assertFalse(available)
+            with self.assertRaisesRegex(RuntimeError, "measurement_available=False"):
+                mod.run_aggregate_rss_command([sys.executable, "-c", "pass"])
+
+    def test_aggregate_rss_uses_platform_sampler_without_wait4(self):
+        mod = _load_ratchet_module()
+        with (
+            mock.patch.object(mod, "_sample_process_tree_rss_mib", return_value=(42.5, True)),
+            mock.patch.object(mod, "hasattr", create=True, side_effect=lambda obj, name: False if (obj is mod.os and name == "wait4") else hasattr(obj, name)),
+        ):
+            rc, rss, _, available = mod.run_aggregate_rss_command_with_status(
+                [sys.executable, "-c", "pass"]
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue(available)
+            self.assertAlmostEqual(rss, 42.5, places=3)
+
+    def test_windows_backend_reports_unavailable_on_non_windows(self):
+        mod = _load_ratchet_module()
+        rss, available = mod._sample_windows_tree_rss_mib(os.getpid())
+        if sys.platform == "win32":
+            self.assertTrue(available)
+            self.assertGreater(rss, 0.0)
+        else:
+            self.assertFalse(available)
+            self.assertEqual(rss, 0.0)
 
 
 if __name__ == "__main__":

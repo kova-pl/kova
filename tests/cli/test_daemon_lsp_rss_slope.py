@@ -92,10 +92,36 @@ def _daemon_env(cache_dir: Path, sock_path: Path) -> dict[str, str]:
         KEEL_STD_DIR=str(ROOT / "std"),
         KOVA_STD_DIR=str(ROOT / "std"),
         KOVA_CACHE_GC_INTERVAL_SECONDS="disabled",
-        KOVA_DAEMON_SOCKET=str(sock_path),
+        KOVA_DAEMON="1",
+        KOVA_DAEMON_STRICT="1",
+        KOVA_DAEMON_SOCK=str(sock_path),
         KOVA_DAEMON_IDLE_DEHYDRATE_SEC="1",
     )
     return env
+
+
+def _sample_daemon_worker_rss_mib(status_info: dict[str, object]) -> tuple[float, list[int]]:
+    """Return aggregate worker RSS (MiB) and active worker PIDs from daemon status JSON."""
+    workers = status_info.get("workers")
+    if not isinstance(workers, list):
+        return 0.0, []
+    total_mib = 0.0
+    pids: list[int] = []
+    for worker in workers:
+        if not isinstance(worker, dict):
+            continue
+        wpid = worker.get("pid")
+        if isinstance(wpid, int) and wpid > 0:
+            pids.append(wpid)
+            try:
+                total_mib += read_process_rss_mib(wpid)
+                continue
+            except Exception:
+                pass
+        rss_bytes = worker.get("rss_bytes")
+        if isinstance(rss_bytes, (int, float)) and rss_bytes > 0:
+            total_mib += float(rss_bytes) / (1024.0 * 1024.0)
+    return total_mib, pids
 
 
 class RssRetentionStatisticsTests(unittest.TestCase):
@@ -187,6 +213,24 @@ pub fn main() -> i64 {{
         )
         return main_file
 
+    def _write_query_project(self, proj: Path, seq: int) -> Path:
+        proj.mkdir(parents=True, exist_ok=True)
+        entry = proj / "query_probe.kova"
+        entry.write_text(
+            f"""package query_probe
+
+pub fn compute(x: i64) -> i64 {{
+    return x + {seq}
+}}
+
+pub fn main() -> i64 {{
+    return compute({seq % 17})
+}}
+""",
+            encoding="utf-8",
+        )
+        return entry
+
     def test_persistent_daemon_rss_slope_and_delta(self) -> None:
         start = subprocess.run(
             [str(KOVA), "daemon", "start", "--socket", str(self.sock), "--idle-secs", "120", "--json"],
@@ -202,17 +246,38 @@ pub fn main() -> i64 {{
 
         proj_a = self.root / "proj_a"
         proj_b = self.root / "proj_b"
+        qproj_a = self.root / "qproj_a"
+        qproj_b = self.root / "qproj_b"
         self._write_project(proj_a, 0)
         self._write_project(proj_b, 0)
+        self._write_query_project(qproj_a, 0)
+        self._write_query_project(qproj_b, 0)
 
-        samples_mib: list[float] = []
+        coord_samples_mib: list[float] = []
+        worker_samples_mib: list[float] = []
+        seen_worker_pids: set[int] = set()
+        max_dehydrate_events = 0
         total_rounds = WARMUP_ROUNDS + MEASURED_ROUNDS
+
+        def _query_status() -> dict[str, object]:
+            st = subprocess.run(
+                [str(KOVA), "daemon", "status", "--socket", str(self.sock), "--json"],
+                cwd=self.root,
+                env=self.env,
+                text=True,
+                capture_output=True,
+                timeout=10,
+                check=True,
+            )
+            return json.loads(st.stdout)
 
         for r in range(total_rounds):
             target_proj = proj_a if (r % 2 == 0) else proj_b
+            target_qproj = qproj_a if (r % 2 == 0) else qproj_b
             self._write_project(target_proj, r + 1)
+            query_file = self._write_query_project(target_qproj, r + 1)
 
-            # Drive daemon check + @comptime_check + query path.
+            # Drive strict daemon check (worker processes) + @comptime_check.
             res = subprocess.run(
                 [str(KOVA), "check", "--daemon", str(target_proj)],
                 cwd=self.root,
@@ -228,29 +293,70 @@ pub fn main() -> i64 {{
                 f"daemon check failed on round {r}:\nstdout={res.stdout}\nstderr={res.stderr}",
             )
 
+            # Drive coordinator QueryDb directly via query-check so workspace
+            # hydration/dehydration is exercised and measured.
+            qres = subprocess.run(
+                [str(KOVA), "daemon", "query-check", str(query_file), "--socket", str(self.sock), "--json"],
+                cwd=self.root,
+                env=self.env,
+                text=True,
+                capture_output=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(
+                qres.returncode,
+                0,
+                f"daemon query-check failed on round {r}:\nstdout={qres.stdout}\nstderr={qres.stderr}",
+            )
+
             # Periodically pause past KOVA_DAEMON_IDLE_DEHYDRATE_SEC=1 so idle
             # workspaces exercise dehydration & rehydration.
             if (r + 1) % 25 == 0:
+                deadline = time.monotonic() + 3.0
                 time.sleep(1.15)
-                subprocess.run(
-                    [str(KOVA), "daemon", "status", "--socket", str(self.sock), "--json"],
-                    cwd=self.root,
-                    env=self.env,
-                    capture_output=True,
-                    timeout=10,
-                    check=True,
-                )
+                while time.monotonic() < deadline:
+                    st_poll = _query_status()
+                    ev = int(st_poll.get("dehydrate_events", 0) or 0)
+                    if ev > max_dehydrate_events:
+                        max_dehydrate_events = ev
+                        break
+                    time.sleep(0.25)
+
+            status_info = _query_status()
+            dehydrate_events = int(status_info.get("dehydrate_events", 0) or 0)
+            if dehydrate_events > max_dehydrate_events:
+                max_dehydrate_events = dehydrate_events
+
+            worker_rss_mib, wpids = _sample_daemon_worker_rss_mib(status_info)
+            seen_worker_pids.update(wpids)
 
             if r >= WARMUP_ROUNDS:
-                samples_mib.append(read_process_rss_mib(daemon_pid))
+                coord_samples_mib.append(read_process_rss_mib(daemon_pid))
+                worker_samples_mib.append(worker_rss_mib)
 
-        ok, metrics = evaluate_rss_retention(samples_mib)
+        self.assertGreaterEqual(
+            max_dehydrate_events,
+            1,
+            "expected at least one QueryDb workspace dehydration event after idle pause",
+        )
+
+        ok, metrics = evaluate_rss_retention(coord_samples_mib)
         self.assertTrue(
             ok,
-            f"Gate B persistent daemon RSS retention failed: {metrics} "
+            f"Gate B daemon coordinator RSS retention failed: {metrics} "
             f"(limits: slope <= {MAX_SLOPE_MIB_PER_ROUND} MiB/round, "
             f"median_delta <= {MAX_MEDIAN_DELTA_MIB} MiB)",
         )
+
+        if seen_worker_pids:
+            worker_ok, worker_metrics = evaluate_rss_retention(worker_samples_mib)
+            self.assertTrue(
+                worker_ok,
+                f"Gate B daemon worker RSS retention failed (pids={sorted(seen_worker_pids)}): "
+                f"{worker_metrics} (limits: slope <= {MAX_SLOPE_MIB_PER_ROUND} MiB/round, "
+                f"median_delta <= {MAX_MEDIAN_DELTA_MIB} MiB)",
+            )
 
 
 if __name__ == "__main__":

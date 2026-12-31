@@ -12,12 +12,28 @@ fn owned_vec_early_return(trigger_early: bool) -> i64 {
         // Automatic Drop must reclaim `xs` without leaking.
         return xs.index_get(1)
     }
-    xs.set(1, 25)
+    let _ = xs.set(1, 25)
     return xs.index_get(0) + xs.index_get(1) + xs.index_get(2)
 }
 
-@test
-fn test_owned_domain_vec_raii_and_idempotent_drop() {
+fn owned_bytes_scoped_drop() -> Result[String, String] {
+    let mut buf = OwnedDomainBytes.try_with_capacity(16) catch {
+        return Err("OwnedDomainBytes.try_with_capacity failed")
+    }
+    assert(buf.is_empty())
+    buf.push_byte(65) catch { return Err("push_byte failed") }
+    buf.push_byte(66) catch { return Err("push_byte failed") }
+    buf.push_byte(67) catch { return Err("push_byte failed") }
+    assert(buf.len() == 3)
+    assert(buf.at(0) == Some(65))
+    assert(buf.at(2) == Some(67))
+    assert(buf.at(3).is_none())
+    let text = buf.to_str() catch { return Err("to_str failed") }
+    return Ok(text)
+}
+
+@test("owned_domain_vec_raii_and_try_clone")
+fn test_owned_domain_vec_raii_and_try_clone() {
     assert(owned_vec_early_return(true) == 20)
     assert(owned_vec_early_return(false) == 65)
 
@@ -26,42 +42,79 @@ fn test_owned_domain_vec_raii_and_idempotent_drop() {
     ys.push(7)
     ys.push(11)
     assert(ys.len() == 2)
-    let cloned = ys.clone_owned()
+    let Some(cloned) = ys.try_clone() else {
+        assert_msg(false, "OwnedDomainVec.try_clone returned None")
+        return
+    }
     assert(cloned.len() == 2)
     assert(cloned.index_get(0) == 7)
     assert(cloned.index_get(1) == 11)
-    // Explicit destroy followed by implicit Drop at scope exit must be safe and idempotent.
-    ys.destroy()
+    // Clearing before implicit scope-exit Drop must be safe and leave length 0.
+    ys.clear()
     assert(ys.len() == 0)
+    assert(ys.is_empty())
+    // `cloned` and `ys` are automatically destroyed on scope exit.
 }
 
-@test
-fn test_owned_domain_bytes_raii_and_idempotent_drop() {
-    let mut buf = OwnedDomainBytes.with_capacity(16)
-    assert(buf.is_empty())
-    buf.push(65)
-    buf.push(66)
-    buf.push(67)
-    assert(buf.len() == 3)
-    assert(buf.byte_at(0) == 65)
-    assert(buf.byte_at(2) == 67)
-    assert(buf.as_string() == "ABC")
-    buf.destroy()
+@test("owned_domain_bytes_raii_and_clear")
+fn test_owned_domain_bytes_raii_and_clear() {
+    let text = owned_bytes_scoped_drop() catch err {
+        assert_msg(false, err)
+        return
+    }
+    assert(text == "ABC")
+
+    let mut buf = OwnedDomainBytes.try_with_capacity(8) catch {
+        assert_msg(false, "OwnedDomainBytes.try_with_capacity failed")
+        return
+    }
+    buf.push_byte(88) catch {
+        assert_msg(false, "push_byte failed")
+        return
+    }
+    assert(buf.len() == 1)
+    assert(buf.at(0) == Some(88))
+    buf.clear()
     assert(buf.len() == 0)
+    assert(buf.is_empty())
+    // `buf` is automatically destroyed on scope exit.
 }
 
-@test
+@test("host_dir_and_file_raii_missing_and_existing")
 fn test_host_dir_and_file_raii_missing_and_existing() {
     let missing_dir = HostDir.open("/nonexistent_kova_raii_probe_dir_9f8e7d6c")
-    assert(!missing_dir.exists())
-    let _ = missing_dir.finish()
+    assert(missing_dir.is_none())
 
     let missing_file = HostFile.open("/nonexistent_kova_raii_probe_file_9f8e7d6c")
-    assert(!missing_file.exists())
-    let _ = missing_file.finish()
+    assert(missing_file.is_none())
 
-    // Opening current directory should succeed and close cleanly on Drop.
-    let cwd = HostDir.open(".")
-    assert(cwd.exists())
-    assert(cwd.raw_handle() != 0)
+    // Opening current directory should succeed; test explicit consuming finish()...
+    match HostDir.open(".") {
+        .Some(cwd) => {
+            assert(cwd.raw_handle() != 0)
+            let closed = cwd.finish()
+            assert(closed.is_ok())
+        },
+        .None => {
+            assert_msg(false, "HostDir.open(\".\") returned None")
+        },
+    }
+
+    // ...and implicit Drop on scope exit.
+    if true {
+        let Some(cwd_drop) = HostDir.open(".") else {
+            assert_msg(false, "second HostDir.open(\".\") returned None")
+            return
+        }
+        assert(cwd_drop.raw_handle() != 0)
+    }
+
+    // Opening current directory root as HostFile should succeed and close on Drop.
+    if true {
+        let Some(root_fs) = HostFile.open(".") else {
+            assert_msg(false, "HostFile.open(\".\") returned None")
+            return
+        }
+        assert(root_fs.raw_handle() != 0)
+    }
 }

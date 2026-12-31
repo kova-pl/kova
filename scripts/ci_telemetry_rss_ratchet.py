@@ -19,6 +19,7 @@ Supports three modes:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import os
 import subprocess
@@ -165,28 +166,153 @@ def _sample_proc_tree_rss_mib(root_pid: int) -> float:
     return total_kb / 1024.0
 
 
-def run_aggregate_rss_command(
+def _sample_windows_tree_rss_mib(root_pid: int) -> tuple[float, bool]:
+    """Return (aggregate WorkingSetSize MiB, measurement_available) on Windows via Win32 APIs."""
+    if sys.platform != "win32" or not hasattr(ctypes, "WinDLL"):
+        return 0.0, False
+    from ctypes import wintypes
+
+    TH32CS_SNAPPROCESS = 0x00000002
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    PROCESS_VM_READ = 0x0010
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD),
+            ("PageFaultCount", wintypes.DWORD),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+        ]
+
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    except OSError:
+        return 0.0, False
+
+    get_mem_info = getattr(kernel32, "K32GetProcessMemoryInfo", None)
+    if get_mem_info is None:
+        try:
+            psapi = ctypes.WinDLL("psapi", use_last_error=True)
+            get_mem_info = getattr(psapi, "GetProcessMemoryInfo", None)
+        except OSError:
+            get_mem_info = None
+    if get_mem_info is None:
+        return 0.0, False
+
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.Process32FirstW.restype = wintypes.BOOL
+    kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel32.Process32NextW.restype = wintypes.BOOL
+    kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    get_mem_info.restype = wintypes.BOOL
+    get_mem_info.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESS_MEMORY_COUNTERS), wintypes.DWORD]
+
+    children: dict[int, list[int]] = {}
+    snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if snapshot and snapshot != INVALID_HANDLE_VALUE:
+        try:
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            ok = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
+            while ok:
+                children.setdefault(int(entry.th32ParentProcessID), []).append(int(entry.th32ProcessID))
+                ok = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
+        finally:
+            kernel32.CloseHandle(snapshot)
+
+    tree_pids: list[int] = []
+    stack = [root_pid]
+    seen: set[int] = set()
+    while stack:
+        current = stack.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        tree_pids.append(current)
+        stack.extend(children.get(current, ()))
+
+    total_bytes = 0
+    for pid in tree_pids:
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, False, pid)
+        if not handle:
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            continue
+        try:
+            counters = PROCESS_MEMORY_COUNTERS()
+            counters.cb = ctypes.sizeof(PROCESS_MEMORY_COUNTERS)
+            if get_mem_info(handle, ctypes.byref(counters), counters.cb):
+                total_bytes += int(max(counters.WorkingSetSize, counters.PeakWorkingSetSize))
+        finally:
+            kernel32.CloseHandle(handle)
+    return total_bytes / (1024.0 * 1024.0), True
+
+
+def _sample_process_tree_rss_mib(root_pid: int) -> tuple[float, bool]:
+    """Return (aggregate RSS MiB, measurement_available) for the active platform."""
+    if Path("/proc").is_dir():
+        return _sample_proc_tree_rss_mib(root_pid), True
+    if sys.platform == "win32":
+        return _sample_windows_tree_rss_mib(root_pid)
+    return 0.0, False
+
+
+def run_aggregate_rss_command_with_status(
     command: Sequence[str],
     *,
     poll_interval_s: float = 0.2,
-) -> tuple[int, float, float]:
-    """Run `command` transparently while tracking peak aggregate process-tree RSS (MiB)."""
+) -> tuple[int, float, float, bool]:
+    """Run `command` transparently while tracking peak aggregate process-tree RSS (MiB).
+
+    Returns `(returncode, peak_rss_mib, elapsed_s, measurement_available)`.
+    """
     started = time.monotonic()
     process = subprocess.Popen(command)
     stop_event = threading.Event()
     peak_tree_mib = 0.0
+    sampler_available = False
 
     def monitor() -> None:
-        nonlocal peak_tree_mib
-        while not stop_event.is_set():
-            rss = _sample_proc_tree_rss_mib(process.pid)
-            if rss > peak_tree_mib:
-                peak_tree_mib = rss
-            stop_event.wait(poll_interval_s)
+        nonlocal peak_tree_mib, sampler_available
+        while True:
+            rss, available = _sample_process_tree_rss_mib(process.pid)
+            if available:
+                sampler_available = True
+                if rss > peak_tree_mib:
+                    peak_tree_mib = rss
+            if stop_event.wait(poll_interval_s):
+                break
 
     sampler = threading.Thread(target=monitor, daemon=True)
     sampler.start()
     wait4_rss_mib = 0.0
+    wait4_available = False
     try:
         if hasattr(os, "wait4"):
             _, wait_status, usage = os.wait4(process.pid, 0)
@@ -194,6 +320,7 @@ def run_aggregate_rss_command(
             wait4_rss_mib = usage.ru_maxrss / (
                 1024 * 1024 if sys.platform == "darwin" else 1024
             )
+            wait4_available = True
         else:
             returncode = process.wait()
     finally:
@@ -201,7 +328,29 @@ def run_aggregate_rss_command(
         sampler.join(timeout=2.0)
 
     elapsed = time.monotonic() - started
-    return returncode, max(peak_tree_mib, wait4_rss_mib), elapsed
+    measurement_available = sampler_available or wait4_available
+    return returncode, max(peak_tree_mib, wait4_rss_mib), elapsed, measurement_available
+
+
+def run_aggregate_rss_command(
+    command: Sequence[str],
+    *,
+    poll_interval_s: float = 0.2,
+) -> tuple[int, float, float]:
+    """Run `command` transparently while tracking peak aggregate process-tree RSS (MiB).
+
+    Fails closed (raises RuntimeError) when no RSS measurement backend is available.
+    """
+    returncode, peak_rss_mib, elapsed, measurement_available = run_aggregate_rss_command_with_status(
+        command,
+        poll_interval_s=poll_interval_s,
+    )
+    if not measurement_available:
+        raise RuntimeError(
+            "aggregate RSS measurement unavailable (measurement_available=False): "
+            "neither /proc, Windows GetProcessMemoryInfo, nor os.wait4 is available"
+        )
+    return returncode, peak_rss_mib, elapsed
 
 
 def format_aggregate_summary(
