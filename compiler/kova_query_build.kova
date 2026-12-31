@@ -6,6 +6,7 @@
 //! Debug ORC JITLink!
 package kova_stage1
 
+import proof_environment.{proof_triple, proof_layout, proof_semantics}
 import std.fs.{OsFs}
 import stage1.pgo.kpgo_codec.{kpgo_index, KpgoCounts, KpgoIndex}
 import stage1.diagnostics.repair.{diagnostic_recipe_hint}
@@ -283,8 +284,7 @@ fn qbuild_direct_tag(cfg: QbuildBackendConfig) -> String {
 }
 
 fn qbuild_resolve_direct_triple(target_triple: String) -> String {
-    if !str_eq(target_triple, "") { return target_triple }
-    return direct_host_default_triple(host_os(), host_arch())
+    return proof_triple(target_triple)
 }
 
 fn qbuild_direct_eligible(cfg: QbuildBackendConfig) -> bool {
@@ -5202,11 +5202,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     } else { emit_cbpir_raw }
     let raw_target_triple = driver_option(plan, "--target") ?? { plan.session.target_triple }
     let mut resolved_analysis_triple = raw_target_triple
-    let mut resolved_ptr_bytes: i64 = if starts_with(raw_target_triple, "wasm32") ||
-        starts_with(raw_target_triple, "i386") || starts_with(raw_target_triple, "i586") ||
-        starts_with(raw_target_triple, "i686") || starts_with(raw_target_triple, "armv") ||
-        starts_with(raw_target_triple, "arm-") || starts_with(raw_target_triple, "thumb") ||
-        starts_with(raw_target_triple, "riscv32") { 4 } else { 8 }
+    let mut layout = proof_layout(proof_triple(raw_target_triple))
+    let mut resolved_ptr_bytes = qdb_i64(layout.ptr_size)
     if emit_analysis_path != "" {
         let (norm_triple, ptr_b) = analysis_resolve_target(raw_target_triple) catch terr {
             let _ = stage1_stderr("kova: error: " + terr + "\n")
@@ -5214,6 +5211,9 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         }
         resolved_analysis_triple = norm_triple
         resolved_ptr_bytes = ptr_b
+        layout = proof_layout(norm_triple)
+        layout.ptr_size = qdb_u32(ptr_b)
+        layout.ptr_align = layout.ptr_size
     }
     let target_triple = if raw_target_triple == "" || raw_target_triple == "native" {
         ""
@@ -5449,20 +5449,9 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
 
     let mut qdb_cfg = QueryDbConfig.default_config()
     qdb_cfg.emit_contracts = is_test_cmd || opt_level == 0
-    qdb_cfg.target = HirTargetLayout {
-        trusted_pure_ffi_csv: "",
-        triple: if emit_analysis_path != "" { resolved_analysis_triple } else { qbuild_resolve_direct_triple(target_triple) },
-        ptr_size: qdb_u32(resolved_ptr_bytes),
-        ptr_align: qdb_u32(resolved_ptr_bytes),
-        max_copy_bytes: 64
-    }
+    qdb_cfg.target = layout
     let cache_target = compiler_id + "\n" + qbuild_resolve_direct_triple(target_triple) +
-        "\n" + query_semantic_policy_fingerprint(
-            env_get("KOVA_ASPECT_MODE") ?? "",
-            env_get("KOVA_REQUIRE_TYPE_OPENNESS") ?? "",
-            query_cleanup_verify_enabled(),
-            sess.share_generics,
-        )
+        "\n" + proof_semantics(sess.share_generics)
     qdb_cfg.cache_salt = query_hash_fnv64(cache_target)
     if !str_eq(emit_analysis_path, "") || validate_tv {
         qdb_cfg.max_artifact_entries = 0

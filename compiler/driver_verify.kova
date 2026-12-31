@@ -86,7 +86,7 @@ import stage1.verify.g2_scan.{verify_scan_g2}
 import stage1.verify.hir_to_smt.{HIR_CONTRACT_LOOP_INVARIANT}
 import stage1.verify.proof_api.{VerifiedFactTable}
 import stage1.verify.repro.{regression_test, matches_obligation, emit_repro}
-import stage1.verify.smt_emit.{smt_target_ptr_bits}
+import proof_environment.{proof_layout, proof_cache_root}
 import stage1.verify.verify_driver.{
     VERIFY_EXIT_FAILED, VERIFY_EXIT_OK, VERIFY_EXIT_STALE, VERIFY_EXIT_USAGE,
     TargetReplayReport, VerifyOptions, VerifyReport, verify_finalize_report,
@@ -851,16 +851,9 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
         return report
     }
     let resolved_triple = qbuild_resolve_direct_triple(opts.target_triple)
-    let resolved_ptr_bytes: u32 = if smt_target_ptr_bits(resolved_triple) == 32 { 4 } else { 8 }
-    // The daemon LRU must not evict providers before proof extraction.
+    // Keep providers until proof extraction completes.
     let mut config = QueryDbConfig.default_config()
-    config.target = HirTargetLayout {
-        trusted_pure_ffi_csv: "",
-        triple: resolved_triple,
-        ptr_size: resolved_ptr_bytes,
-        ptr_align: resolved_ptr_bytes,
-        max_copy_bytes: 64
-    }
+    config.target = proof_layout(resolved_triple)
     config.max_ast_entries = 1
     config.max_hir_entries = 0
     config.max_memory_bytes = 0
@@ -2749,14 +2742,8 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
     let mut report = VerifyReport.new()
     defer report.destroy()
     report.compiler_digest = hfc_file_digest_cached(compiler_exe, "") catch { "" }
-    if !opts.emit_only && opts.check_receipt_path == "" && (env_get("KOVA_NO_CACHE") ?? "") != "1" &&
-        (env_get("KEEL_NO_CACHE") ?? "") != "1" {
-        let home = env_get("HOME") ?? ""
-        let base = env_get("KOVA_GLOBAL_CACHE_DIR") ?? (if home == "" { "" } else { host_path_join(home, ".cache/kova") })
-        let dir = env_get("KOVA_VERIFY_CACHE_DIR") ?? (if base == "" { "" } else { host_path_join(base, "verify-v1") })
-        if dir != "" && hps_create_directory(dir) {
-            if report.compiler_digest != "" { report.cache_root = dir }
-        }
+    if !opts.emit_only && opts.check_receipt_path == "" && report.compiler_digest != "" {
+        report.cache_root = proof_cache_root(true)
     }
     let mut facts = VerifiedFactTable.new()
     let wave_a_obligations = DomainVec[G2Obligation].with_capacity(16)

@@ -1,0 +1,66 @@
+//! Resolve the same target for verification, proof discovery and lowering.
+package kova_stage1
+
+import host_platform.{host_os, host_arch, hps_create_directory}
+import runtime_abi.{host_path_join}
+import kova_query_model.{query_semantic_policy_fingerprint, query_cleanup_verify_enabled}
+import stage1.kova_hir_proof_index.{ProofTarget}
+import stage1.verify.proof_session.{ProofSession}
+import stage1.verify.proof_service.{ProofRequest}
+import stage1.verify.proof_store.{cache_enabled}
+import stage1.verify.proof_api.{key_field}
+import std.crypto.{blake3_hex}
+import std.process.{env_get}
+import direct_backend.{direct_host_default_triple}
+import stage1.kova_hir_model.{HirTargetLayout}
+import stage1.verify.smt_emit.{smt_target_ptr_bits}
+
+fn proof_triple(requested: String) -> String {
+    if requested != "" && requested != "native" { return requested }
+    return direct_host_default_triple(host_os(), host_arch())
+}
+
+fn proof_layout(triple: String) -> HirTargetLayout {
+    let width: u32 = if smt_target_ptr_bits(triple) == 32 { 4 } else { 8 }
+    return HirTargetLayout { trusted_pure_ffi_csv: "", triple: triple,
+        ptr_size: width, ptr_align: width, max_copy_bytes: 64 }
+}
+
+fn proof_cache_root(create: bool) -> String {
+    let home = env_get("HOME") ?? ""
+    let base = env_get("KOVA_GLOBAL_CACHE_DIR") ?? (if home == "" { "" } else { host_path_join(home, ".cache/kova") })
+    let dir = env_get("KOVA_VERIFY_CACHE_DIR") ?? (if base == "" { "" } else { host_path_join(base, "verify-v1") })
+    if !cache_enabled(dir) || (create && !hps_create_directory(dir)) { return "" }
+    return dir
+}
+
+fn proof_semantics(share: String) -> String {
+    return query_semantic_policy_fingerprint(env_get("KOVA_ASPECT_MODE") ?? "",
+        env_get("KOVA_REQUIRE_TYPE_OPENNESS") ?? "", query_cleanup_verify_enabled(), share)
+}
+
+struct CompilerProofEnvironment {
+    target: ProofTarget,
+    session: ProofSession,
+    request: ProofRequest,
+}
+
+// Only semantic inputs enter the policy. Build output paths, debug information,
+// solver permission and the spelling of the native target do not change a VC.
+fn compiler_proof_environment(layout: HirTargetLayout, share: String, root: String,
+        compiler: String, solver: String, digest: String, version: String, live: bool,
+        profile: String, unroll: i64, rlimit: i64, timeout_ms: i64) -> CompilerProofEnvironment {
+    let triple = layout.triple
+    let data = blake3_hex(key_field(triple) + f"/{layout.ptr_size}/{layout.ptr_align}/{layout.max_copy_bytes}")
+    let target = ProofTarget { triple: triple, pointer_bytes: layout.ptr_size,
+        pointer_bits: builtin.to[i64](layout.ptr_size) * 8, pointer_align: layout.ptr_align,
+        byte_order: "little", data_layout_digest: data, arithmetic_semantics: "checked",
+        assertion_profile: profile, abi_digest: blake3_hex("kova.abi/" + data) }
+    let policy = blake3_hex("fv053.admission.v1" + key_field(proof_semantics(share)) +
+        key_field(layout.trusted_pure_ffi_csv) + key_field(profile) + data)
+    return CompilerProofEnvironment { target: target,
+        session: ProofSession { root: root, solver: solver, target: triple, policy: policy,
+            timeout_ms: timeout_ms, unroll: unroll, rlimit: rlimit },
+        request: ProofRequest { compiler_digest: compiler, solver_digest: digest,
+            solver_version: version, allow_solver: live, include_candidates: true } }
+}
