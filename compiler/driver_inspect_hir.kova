@@ -275,6 +275,76 @@ struct DihHoleRecord {
     local_bindings_csv: String,
 }
 
+fn dih_hole_matches_file(hole_file: String, target_file: String) -> bool {
+    if target_file == "" || hole_file == target_file { return true }
+    if hole_file == "" { return false }
+    return ends_with(hole_file, "/" + target_file) || ends_with(target_file, "/" + hole_file)
+}
+
+fn dih_emit_hole_json(mut json: JsonBuilder, h: DihHoleRecord) {
+    json.begin_object()
+    json.field_str("kind", h.kind)
+    json.field_str("symbol", h.symbol)
+    json.field_str("qualified_symbol", h.qualified_symbol)
+    json.field_str("file", h.file)
+    json.field_i64("line", h.line)
+    json.field_i64("col", h.col)
+    json.field_str("location", h.file + ":" + i64_text(h.line) + ":" + i64_text(h.col))
+    json.field_str("message", h.message)
+    json.field_str("expected_type", if h.expected_type == "" { "UNKNOWN" } else { h.expected_type })
+    json.begin_field_array("local_bindings")
+    let bindings = h.local_bindings_csv
+    let bindings_len = str_len(bindings)
+    let mut bindings_start = 0
+    let mut bindings_i = 0
+    while bindings_i <= bindings_len {
+        if bindings_i == bindings_len || str_at(bindings, bindings_i) == 10 {
+            if bindings_i > bindings_start {
+                json.elem_str(str_slice(bindings, bindings_start, bindings_i))
+            }
+            bindings_start = bindings_i + 1
+        }
+        bindings_i += 1
+    }
+    json.end_array()
+    json.end_object()
+}
+
+/// Emit structured `HIR::TypedHole` records for `kova check --json` and the
+/// agent formatter. `target_file == ""` emits every hole in the package.
+pub fn driver_inspect_hir_typed_holes_json(
+    db: QueryDb,
+    hir: TypedHir,
+    pkg: String,
+    target_file: String,
+) -> String {
+    let holes = DomainVec[DihHoleRecord].new()
+    defer holes.drop()
+    let mut fi: i64 = 0
+    while fi < hir.funcs.len() {
+        let f = hir.funcs.index_get(fi)
+        fi += 1
+        if f.is_imported || f.is_extern || f.body_id == HIR_NONE || hir_i64(f.body_id) >= hir.bodies.len() { continue }
+        let bd = hir.bodies.index_get(hir_i64(f.body_id))
+        if bd.root_block == HIR_NONE || hir_i64(bd.root_block) >= hir.blocks.len() { continue }
+        let vis_locals = DomainVec[u32].with_capacity(8)
+        let _ = dih_walk_block_holes(db, hir, pkg, f, bd.root_block, vis_locals, holes, 0)
+        vis_locals.drop()
+    }
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_array()
+    let mut hi: i64 = 0
+    while hi < holes.len() {
+        let h = holes.index_get(hi)
+        hi += 1
+        if !dih_hole_matches_file(h.file, target_file) { continue }
+        dih_emit_hole_json(mut json, h)
+    }
+    json.end_array()
+    return json.finish()
+}
+
 fn dih_is_todo_call_name(name: String) -> bool {
     return str_eq(name, "todo") || str_eq(name, "unimplemented") ||
         str_eq(name, "std.todo") || str_eq(name, "builtin.todo") ||

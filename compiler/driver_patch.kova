@@ -1,0 +1,488 @@
+//! Entity-level compare-and-swap (CAS) patching for Kova sources (KOV-1589).
+//! Parses top-level declarations via `kova_syntax`, verifies SHA-256 of the
+//! matched entity slice, atomically replaces with LF normalization, and rolls
+//! back on local syntax validation errors unless `--no-verify` is specified.
+package kova_stage1
+
+import driver_cli
+import host_platform.{driver_tool_read, driver_tool_write}
+import kova_syntax_arena
+import kova_syntax_decl.{parse_syntax_tokens}
+import stage1.storage.vec.{DomainVec}
+import std.crypto.{sha256_hex}
+import std.json.{JsonBuilder}
+import std.text.{byte_at, byte_len, byte_slice, starts_with}
+
+const PATCH_USAGE: String = "Usage: kova patch <file> --symbol <name> --expected-sha256 <hex> --replacement-file <path> [--dry-run] [--no-verify] [--json]\n"
+
+struct PatchEntity {
+    kind: String,
+    name: String,
+    alt_name: String,
+    start_byte: i64,
+    end_byte: i64,
+    line: i64,
+    col: i64,
+}
+
+struct PatchOptions {
+    file: String,
+    symbol: String,
+    expected_sha256: String,
+    replacement_file: String,
+    dry_run: bool,
+    no_verify: bool,
+    as_json: bool,
+    help: bool,
+}
+
+fn patch_normalize_sha256(raw: String) -> Option[String] {
+    let n = byte_len(raw)
+    if n != 64 { return None }
+    let mut out = ""
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(raw, i)
+        i += 1
+        if b >= 48 && b <= 57 {
+            out = out + byte_slice(raw, i - 1, i)
+        } else if b >= 97 && b <= 102 {
+            out = out + byte_slice(raw, i - 1, i)
+        } else if b >= 65 && b <= 70 {
+            let lower = b + 32
+            out = out + byte_slice("abcdef", lower - 97, lower - 96)
+        } else {
+            return None
+        }
+    }
+    return Some(out)
+}
+
+fn patch_normalize_lf(text: String) -> String {
+    let n = byte_len(text)
+    let mut has_cr = false
+    let mut k: i64 = 0
+    while k < n {
+        if byte_at(text, k) == 13 {
+            has_cr = true
+            break
+        }
+        k += 1
+    }
+    if !has_cr { return text }
+    let mut out = ""
+    let mut seg_start: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        if byte_at(text, i) == 13 {
+            if i > seg_start { out = out + byte_slice(text, seg_start, i) }
+            if i + 1 < n && byte_at(text, i + 1) == 10 {
+                out = out + "\n"
+                i += 2
+            } else {
+                out = out + "\n"
+                i += 1
+            }
+            seg_start = i
+        } else {
+            i += 1
+        }
+    }
+    if seg_start < n { out = out + byte_slice(text, seg_start, n) }
+    return out
+}
+
+fn patch_trim_trailing_lf_if_followed(replacement: String, source: String, end_byte: i64) -> String {
+    let rlen = byte_len(replacement)
+    if rlen > 0 && byte_at(replacement, rlen - 1) == 10 &&
+       end_byte < byte_len(source) && byte_at(source, end_byte) == 10 {
+        return byte_slice(replacement, 0, rlen - 1)
+    }
+    return replacement
+}
+
+fn patch_type_name(arena: AstArena, ty_id: u32) -> String {
+    if ty_id == AST_NONE || syn_to_i64(ty_id) >= arena.node_count() { return "" }
+    let n = arena.node(ty_id)
+    if n.kind == AST_TYPE_NAMED {
+        return arena.str_at(n.data0)
+    }
+    return ""
+}
+
+fn patch_entity_matches(entity: PatchEntity, target: String) -> bool {
+    return entity.name == target || (entity.alt_name != "" && entity.alt_name == target)
+}
+
+fn patch_decl_entity(arena: AstArena, stream: SyntaxTokenStream, decl_id: u32) -> Option[PatchEntity] {
+    if decl_id == AST_NONE || syn_to_i64(decl_id) >= arena.node_count() { return None }
+    let node = arena.node(decl_id)
+    let mut kind = ""
+    let mut name = ""
+    let mut alt_name = ""
+    if node.kind == AST_FN_DECL {
+        kind = "fn"
+        name = arena.str_at(node.data0)
+    } else if node.kind == AST_STRUCT_DECL {
+        kind = "struct"
+        name = arena.str_at(node.data0)
+    } else if node.kind == AST_ENUM_DECL {
+        kind = "enum"
+        name = arena.str_at(node.data0)
+    } else if node.kind == AST_TRAIT_DECL {
+        kind = "trait"
+        name = arena.str_at(node.data0)
+    } else if node.kind == AST_IMPL_DECL {
+        kind = "impl"
+        let hdr = node.data0
+        let trait_ty = arena.extra_at(hdr + 2)
+        let target_ty = arena.extra_at(hdr + 3)
+        let target_name = patch_type_name(arena, target_ty)
+        if target_name == "" { return None }
+        if trait_ty != AST_NONE {
+            let trait_name = patch_type_name(arena, trait_ty)
+            if trait_name == "" { return None }
+            name = "impl " + trait_name + " for " + target_name
+            alt_name = trait_name + " for " + target_name
+        } else {
+            name = "impl " + target_name
+            alt_name = "impl:" + target_name
+        }
+    } else {
+        return None
+    }
+    if name == "" { return None }
+    let start_tok = syn_to_i64(node.span.tok_start)
+    let end_tok_excl = syn_to_i64(node.span.tok_end)
+    let tok_count = stream.len()
+    if start_tok < 0 || start_tok >= tok_count || end_tok_excl <= start_tok { return None }
+    let last_tok_raw = end_tok_excl - 1
+    let last_tok = if last_tok_raw >= tok_count { tok_count - 1 } else { last_tok_raw }
+    let start_byte = stream.offsets.index_get(start_tok)
+    let end_byte = stream.offsets.index_get(last_tok) + stream.lengths.index_get(last_tok)
+    if start_byte < 0 || end_byte < start_byte { return None }
+    let line = if stream.lines.index_get(start_tok) > 0 { stream.lines.index_get(start_tok) } else { 1 }
+    let col = if stream.cols.index_get(start_tok) > 0 { stream.cols.index_get(start_tok) } else { 1 }
+    return Some(PatchEntity {
+        kind: kind,
+        name: name,
+        alt_name: alt_name,
+        start_byte: start_byte,
+        end_byte: end_byte,
+        line: line,
+        col: col,
+    })
+}
+
+fn patch_first_parse_error(arena: AstArena, file: String) -> String {
+    if arena.error_count() == 0 { return "" }
+    let d = arena.diagnostics.index_get(0)
+    let line = if builtin.to[i64](d.span.line) > 0 { builtin.to[i64](d.span.line) } else { 1 }
+    let col = if builtin.to[i64](d.span.col) > 0 { builtin.to[i64](d.span.col) } else { 1 }
+    return file + ":" + i64_text(line) + ":" + i64_text(col) + ": " + d.code + ": " + d.msg
+}
+
+fn patch_validate_syntax(source: String, file: String) -> Result[void, String] {
+    let stream = lex_syntax_source(source, file, 0)
+    let arena = parse_syntax_tokens(stream, 0, 0)
+    let err_msg = patch_first_parse_error(arena, file)
+    arena.destroy()
+    stream.destroy()
+    if err_msg != "" { return Err(err_msg) }
+    return Ok(void)
+}
+
+fn patch_emit_error(
+    as_json: bool,
+    status_code: String,
+    file: String,
+    symbol: String,
+    expected_sha: String,
+    actual_sha: String,
+    message: String,
+    rolled_back: bool,
+    out: fn(String) -> bool,
+    err: fn(String) -> bool,
+    exit_code: i64,
+) -> i64 {
+    if as_json {
+        let mut json = JsonBuilder.create()
+        defer json.close()
+        json.begin_object()
+        json.field_bool("ok", false)
+        json.field_str("command", "patch")
+        json.field_str("status", status_code)
+        json.field_str("file", file)
+        json.field_str("symbol", symbol)
+        if expected_sha != "" { json.field_str("expected_sha256", expected_sha) }
+        if actual_sha != "" { json.field_str("actual_sha256", actual_sha) }
+        json.field_bool("applied", false)
+        json.field_bool("rolled_back", rolled_back)
+        json.field_str("message", message)
+        json.end_object()
+        return driver_write(json.finish() + "\n", out, exit_code)
+    }
+    return driver_write("kova patch: " + message + "\n", err, exit_code)
+}
+
+fn patch_emit_ambiguous(
+    as_json: bool,
+    file: String,
+    symbol: String,
+    matches: DomainVec[PatchEntity],
+    out: fn(String) -> bool,
+    err: fn(String) -> bool,
+) -> i64 {
+    let msg = "ambiguous symbol `" + symbol + "` in `" + file + "` (" + i64_text(matches.len()) + " matches)"
+    if as_json {
+        let mut json = JsonBuilder.create()
+        defer json.close()
+        json.begin_object()
+        json.field_bool("ok", false)
+        json.field_str("command", "patch")
+        json.field_str("status", "ambiguous_symbol")
+        json.field_str("file", file)
+        json.field_str("symbol", symbol)
+        json.field_bool("applied", false)
+        json.field_bool("rolled_back", false)
+        json.field_str("message", msg)
+        json.begin_field_array("matches")
+        let mut i: i64 = 0
+        while i < matches.len() {
+            let m = matches.index_get(i)
+            i += 1
+            json.begin_object()
+            json.field_str("kind", m.kind)
+            json.field_str("symbol", m.name)
+            json.field_i64("line", m.line)
+            json.field_i64("col", m.col)
+            json.field_i64("start_byte", m.start_byte)
+            json.field_i64("end_byte", m.end_byte)
+            json.end_object()
+        }
+        json.end_array()
+        json.end_object()
+        return driver_write(json.finish() + "\n", out, DRIVER_FAILURE)
+    }
+    return driver_write("kova patch: " + msg + "\n", err, DRIVER_FAILURE)
+}
+
+fn patch_emit_ok(
+    opts: PatchOptions,
+    entity: PatchEntity,
+    prev_sha: String,
+    new_sha: String,
+    applied: bool,
+    out: fn(String) -> bool,
+) -> i64 {
+    let status = if opts.dry_run { "dry_run_ok" } else { "patched" }
+    if opts.as_json {
+        let mut json = JsonBuilder.create()
+        defer json.close()
+        json.begin_object()
+        json.field_bool("ok", true)
+        json.field_str("command", "patch")
+        json.field_str("status", status)
+        json.field_str("file", opts.file)
+        json.field_str("kind", entity.kind)
+        json.field_str("symbol", entity.name)
+        json.field_i64("line", entity.line)
+        json.field_i64("col", entity.col)
+        json.field_i64("start_byte", entity.start_byte)
+        json.field_i64("end_byte", entity.end_byte)
+        json.field_str("previous_sha256", prev_sha)
+        json.field_str("new_sha256", new_sha)
+        json.field_bool("dry_run", opts.dry_run)
+        json.field_bool("applied", applied)
+        json.field_bool("rolled_back", false)
+        json.end_object()
+        return driver_write(json.finish() + "\n", out, DRIVER_SUCCESS)
+    }
+    let verb = if opts.dry_run { "verified (dry-run)" } else { "patched" }
+    return driver_write("kova patch: " + verb + " " + entity.kind + " `" + entity.name + "` in `" + opts.file + "`\n", out, DRIVER_SUCCESS)
+}
+
+fn patch_parse_args(argv: DomainVec[String]) -> Result[PatchOptions, String] {
+    let mut opts = PatchOptions {
+        file: "",
+        symbol: "",
+        expected_sha256: "",
+        replacement_file: "",
+        dry_run: false,
+        no_verify: false,
+        as_json: false,
+        help: false,
+    }
+    let mut i: i64 = 2
+    while i < argv.len() {
+        let arg = argv.index_get(i)
+        if arg == "--help" || arg == "-h" {
+            opts.help = true
+            return Ok(opts)
+        } else if arg == "--dry-run" {
+            opts.dry_run = true
+            i += 1
+        } else if arg == "--no-verify" {
+            opts.no_verify = true
+            i += 1
+        } else if arg == "--json" {
+            opts.as_json = true
+            i += 1
+        } else if arg == "--symbol" {
+            if i + 1 >= argv.len() { return Err("missing value for --symbol") }
+            opts.symbol = argv.index_get(i + 1)
+            i += 2
+        } else if starts_with(arg, "--symbol=") {
+            opts.symbol = byte_slice(arg, 9, byte_len(arg))
+            i += 1
+        } else if arg == "--expected-sha256" {
+            if i + 1 >= argv.len() { return Err("missing value for --expected-sha256") }
+            opts.expected_sha256 = argv.index_get(i + 1)
+            i += 2
+        } else if starts_with(arg, "--expected-sha256=") {
+            opts.expected_sha256 = byte_slice(arg, 18, byte_len(arg))
+            i += 1
+        } else if arg == "--replacement-file" {
+            if i + 1 >= argv.len() { return Err("missing value for --replacement-file") }
+            opts.replacement_file = argv.index_get(i + 1)
+            i += 2
+        } else if starts_with(arg, "--replacement-file=") {
+            opts.replacement_file = byte_slice(arg, 19, byte_len(arg))
+            i += 1
+        } else if starts_with(arg, "-") {
+            return Err("unknown option `" + arg + "`")
+        } else {
+            if opts.file != "" { return Err("expected a single target file") }
+            opts.file = arg
+            i += 1
+        }
+    }
+    if opts.file == "" { return Err("missing target file") }
+    if opts.symbol == "" { return Err("missing required --symbol <name>") }
+    if opts.expected_sha256 == "" { return Err("missing required --expected-sha256 <hex>") }
+    if opts.replacement_file == "" { return Err("missing required --replacement-file <path>") }
+    return Ok(opts)
+}
+
+pub fn driver_patch_cli(argv: DomainVec[String], out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    let parsed = patch_parse_args(argv)
+    let mut opts = match parsed {
+        Ok(value) => { value }
+        Err(message) => {
+            return driver_write("kova patch: " + message + "\n" + PATCH_USAGE, err, DRIVER_USAGE)
+        }
+    }
+    if opts.help {
+        return driver_write(PATCH_USAGE, out, DRIVER_SUCCESS)
+    }
+    let expected_sha = match patch_normalize_sha256(opts.expected_sha256) {
+        Some(hex) => { hex }
+        None => {
+            return patch_emit_error(opts.as_json, "invalid_sha256", opts.file, opts.symbol, opts.expected_sha256, "",
+                "expected --expected-sha256 to be 64 hex characters", false, out, err, DRIVER_USAGE)
+        }
+    }
+    opts.expected_sha256 = expected_sha
+
+    let source = driver_tool_read(opts.file) catch failure {
+        return patch_emit_error(opts.as_json, "read_error", opts.file, opts.symbol, opts.expected_sha256, "",
+            failure, false, out, err, DRIVER_FAILURE)
+    }
+    let replacement_raw = driver_tool_read(opts.replacement_file) catch failure {
+        return patch_emit_error(opts.as_json, "replacement_read_error", opts.file, opts.symbol, opts.expected_sha256, "",
+            failure, false, out, err, DRIVER_FAILURE)
+    }
+
+    let stream = lex_syntax_source(source, opts.file, 0)
+    let arena = parse_syntax_tokens(stream, 0, 0)
+    if arena.root == AST_NONE || arena.error_count() > 0 {
+        let diag = patch_first_parse_error(arena, opts.file)
+        arena.destroy()
+        stream.destroy()
+        return patch_emit_error(opts.as_json, "parse_error", opts.file, opts.symbol, opts.expected_sha256, "",
+            "cannot parse target file: " + diag, false, out, err, DRIVER_FAILURE)
+    }
+    let matches = DomainVec[PatchEntity].new()
+    defer matches.drop()
+    let root = arena.node(arena.root)
+    if root.kind == AST_FILE {
+        let decl_start = syn_to_i64(root.data1)
+        let decl_count = syn_to_i64(root.data2)
+        let mut di: i64 = 0
+        while di < decl_count {
+            let decl_id = arena.extra_at(builtin.truncate[u32](decl_start + di))
+            di += 1
+            if let Some(entity) = patch_decl_entity(arena, stream, decl_id) {
+                if patch_entity_matches(entity, opts.symbol) {
+                    matches.push(entity)
+                }
+            }
+        }
+    }
+    arena.destroy()
+    stream.destroy()
+
+    if matches.len() == 0 {
+        return patch_emit_error(opts.as_json, "symbol_not_found", opts.file, opts.symbol, opts.expected_sha256, "",
+            "symbol `" + opts.symbol + "` not found in `" + opts.file + "`", false, out, err, DRIVER_FAILURE)
+    }
+    if matches.len() > 1 {
+        return patch_emit_ambiguous(opts.as_json, opts.file, opts.symbol, matches, out, err)
+    }
+
+    let entity = matches.index_get(0)
+    let src_len = byte_len(source)
+    if entity.start_byte < 0 || entity.end_byte < entity.start_byte || entity.end_byte > src_len {
+        return patch_emit_error(opts.as_json, "invalid_span", opts.file, opts.symbol, opts.expected_sha256, "",
+            "invalid source span for symbol `" + opts.symbol + "`", false, out, err, DRIVER_FAILURE)
+    }
+    let existing = byte_slice(source, entity.start_byte, entity.end_byte)
+    let actual_sha = sha256_hex(existing)
+    if actual_sha != opts.expected_sha256 {
+        return patch_emit_error(opts.as_json, "hash_mismatch", opts.file, opts.symbol, opts.expected_sha256, actual_sha,
+            "CAS hash mismatch for `" + entity.name + "`: expected " + opts.expected_sha256 + ", actual " + actual_sha,
+            false, out, err, DRIVER_FAILURE)
+    }
+
+    let normalized_rep = patch_normalize_lf(replacement_raw)
+    let final_rep = patch_trim_trailing_lf_if_followed(normalized_rep, source, entity.end_byte)
+    let updated = byte_slice(source, 0, entity.start_byte) + final_rep + byte_slice(source, entity.end_byte, src_len)
+    let new_sha = sha256_hex(final_rep)
+
+    if opts.dry_run {
+        if !opts.no_verify {
+            patch_validate_syntax(updated, opts.file) catch diag {
+                return patch_emit_error(opts.as_json, "validation_failed", opts.file, entity.name,
+                    opts.expected_sha256, actual_sha, "replacement syntax validation failed: " + diag,
+                    false, out, err, DRIVER_FAILURE)
+            }
+        }
+        return patch_emit_ok(opts, entity, actual_sha, new_sha, false, out)
+    }
+
+    driver_tool_write(opts.file, updated) catch failure {
+        return patch_emit_error(opts.as_json, "write_error", opts.file, entity.name,
+            opts.expected_sha256, actual_sha, failure, false, out, err, DRIVER_FAILURE)
+    }
+
+    if !opts.no_verify {
+        let verified_src = driver_tool_read(opts.file) catch failure {
+            let _ = driver_tool_write(opts.file, source)
+            return patch_emit_error(opts.as_json, "validation_failed", opts.file, entity.name,
+                opts.expected_sha256, actual_sha, "post-write read failed (rolled back): " + failure,
+                true, out, err, DRIVER_FAILURE)
+        }
+        patch_validate_syntax(verified_src, opts.file) catch diag {
+            let mut rolled_back = true
+            let mut msg = "syntax validation failed after patch (rolled back): " + diag
+            driver_tool_write(opts.file, source) catch rb_err {
+                rolled_back = false
+                msg = "syntax validation failed after patch and rollback failed: " + diag + "; " + rb_err
+            }
+            return patch_emit_error(opts.as_json, "validation_failed", opts.file, entity.name,
+                opts.expected_sha256, actual_sha, msg, rolled_back, out, err, DRIVER_FAILURE)
+        }
+    }
+
+    return patch_emit_ok(opts, entity, actual_sha, new_sha, true, out)
+}
