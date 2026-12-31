@@ -132,12 +132,17 @@ def conflict(project, identity, live):
         "violation_observed": True, "premise_status": "satisfied", "in_proof_domain": True,
         "probe_complete": True, "coverage": "complete", "confidence": "high",
     }))
-    proc = project.run("verify", "reconcile", "--receipt", project.receipt,
-                       "--facts", project.facts, "--build-id", "release1",
-                       "--obs", obs, "--json", expected=12)
+    args = ("verify", "reconcile", "--receipt", project.receipt,
+            "--facts", project.facts, "--build-id", "release1", "--obs", obs, "--json")
+    blocked = project.root / "blocked"
+    blocked.write_text("not a directory")
+    failure = project.run(*args, store="blocked/proofs", expected=2)
+    assert "cannot persist proof quarantine" in failure.stderr
+    proc = project.run(*args, KOVA_NO_CACHE="1", expected=12)
     decision = json.loads(proc.stdout)["decisions"][0]
     assert decision["classification"] == "same_build_contradiction"
     assert decision["quarantine_triggered"]
+    project.build("--opt=0", LIVE, elided=1, KEEL_NO_CACHE="1")
     for args in ([], [LIVE]):
         sites, ir, _ = project.build("--opt=0", *args, elided=1)
         assert sites == live - {identity}

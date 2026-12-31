@@ -109,7 +109,7 @@ fn load(fs: ArtifactRoot, id: String) -> Option[ProofObject] {
 }
 
 pub fn put_object(root: String, obj: ProofObject) -> Option[String] {
-    if !cache_enabled(root) { return None }
+    if root == "" || (obj.kind != "revocation" && !cache_enabled(root)) { return None }
     let raw = encode(obj)
     if raw == "" || raw.len() > LIMIT { return None }
     let id = blake3_hex(raw)
@@ -124,11 +124,11 @@ pub fn put_object(root: String, obj: ProofObject) -> Option[String] {
 // Follow immutable edges iteratively. Shared descendants are checked once.
 // No child is exposed until the entire snapshot has passed validation.
 pub fn read_graph(root: String, id: String) -> Option[ProofObject] {
-    if !cache_enabled(root) { return None }
+    if root == "" { return None }
     let fs = ArtifactRoot.open(root) catch { return None }
     defer fs.destroy()
     let head = load(fs, id) ?? { return None }
-    if head.kind != "revocation" && revoked(fs, head.key) { return None }
+    if head.kind != "revocation" && (!cache_enabled(root) || revoked(fs, head.key)) { return None }
     let seen = DomainSet[String].create()
     let stack = DomainVec[String].new()
     stack.extend(head.children)
@@ -163,6 +163,15 @@ fn revoked(fs: ArtifactRoot, key: String) -> bool {
     return false
 }
 
+// Read the terminal marker even when positive caching is disabled or
+// the referenced object has been damaged.
+pub fn operation_quarantined(root: String, key: String) -> bool {
+    if root == "" { return false }
+    let fs = ArtifactRoot.open(root) catch { return false }
+    defer fs.destroy()
+    return revoked(fs, key)
+}
+
 // Revocations are terminal for this content key. A new context or proof
 // generation has a different key. Writers and revokers use the same lock.
 pub fn publish_graph(root: String, id: String) -> bool {
@@ -187,7 +196,7 @@ pub fn publish_graph(root: String, id: String) -> bool {
 }
 
 pub fn lookup_graph(root: String, kind: String, key: String) -> Option[ProofObject] {
-    if !cache_enabled(root) || !valid_digest(key) || !supported(kind) { return None }
+    if root == "" || (kind != "revocation" && !cache_enabled(root)) || !valid_digest(key) || !supported(kind) { return None }
     let fs = ArtifactRoot.open(root) catch { return None }
     defer fs.destroy()
     let id = fs.read_to_string(ref_path(kind, key), 64) catch { return None }
