@@ -55,7 +55,8 @@ def main():
     checks = {
         'manager': probe('run', 'manager'),
         'borrow_escape': probe('check', 'borrow_escape'),
-        'permit-abort': 'keel_vthread_spawn_permit_abort(handle)' in task
+        'permit-abort': ordered(task, 'fn spawn_with_permit(', 'if is_cancelled()',
+                                'kova_sl_permit_resolve(handle, false)', 'release_permit_canceled(handle)')
                         and ordered(conformance, 'fn test_spawn_permit_canceled', 'child.try_spawn_permit',
                                     'permit.spawn_with_permit(move ||'),
         'scope-close': 'if !group_close(scope) { return JOIN_UNRESOLVED }' in groups,
