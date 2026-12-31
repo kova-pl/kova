@@ -588,11 +588,118 @@ pub fn mono_x_type_def(dst: TypedHir, src: TypedHir, xctx: CrossImportCtx, src_t
     return dst_tdid
 }
 
+fn mono_x_type_has_closure(src: TypedHir, src_tid: TypeId, depth: i64) -> bool {
+    if src_tid == HIR_NONE || hir_i64(src_tid) <= 22 || depth > 32 { return false }
+    let r = src.pool.type_row(src_tid)
+    if r.kind == HIR_TY_CLOSURE { return true }
+    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_SLICE || r.kind == HIR_TY_SLICE_MUT ||
+       r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT || r.kind == HIR_TY_REF ||
+       r.kind == HIR_TY_MAYBE_UNINIT || r.kind == HIR_TY_ARRAY {
+        return mono_x_type_has_closure(src, r.first, depth + 1)
+    }
+    if r.kind == HIR_TY_RES || r.kind == HIR_TY_FIELD_PROJ {
+        return mono_x_type_has_closure(src, r.first, depth + 1) ||
+               mono_x_type_has_closure(src, r.second, depth + 1)
+    }
+    if r.kind == HIR_TY_FNPTR {
+        if mono_x_type_has_closure(src, r.first, depth + 1) { return true }
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            if mono_x_type_has_closure(src, src.pool.extra_at(r.extra_start + hir_u32(i)), depth + 1) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    if r.kind == HIR_TY_TUPLE || r.kind == HIR_TY_ERRUNION {
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            if mono_x_type_has_closure(src, src.pool.extra_at(r.extra_start + hir_u32(i)), depth + 1) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    if (r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM) && r.extra_len > 0 {
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            if mono_x_type_has_closure(src, src.pool.extra_at(r.extra_start + hir_u32(i)), depth + 1) {
+                return true
+            }
+            i += 1
+        }
+    }
+    return false
+}
+
+fn mono_x_type_has_unmapped_closure(src: TypedHir, xctx: CrossImportCtx, src_tid: TypeId, depth: i64) -> bool {
+    if src_tid == HIR_NONE || hir_i64(src_tid) <= 22 || depth > 32 { return false }
+    let r = src.pool.type_row(src_tid)
+    if r.kind == HIR_TY_CLOSURE {
+        return !xctx.closure_map.contains(hir_i64(r.second))
+    }
+    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_SLICE || r.kind == HIR_TY_SLICE_MUT ||
+       r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT || r.kind == HIR_TY_REF ||
+       r.kind == HIR_TY_MAYBE_UNINIT || r.kind == HIR_TY_ARRAY {
+        return mono_x_type_has_unmapped_closure(src, xctx, r.first, depth + 1)
+    }
+    if r.kind == HIR_TY_RES || r.kind == HIR_TY_FIELD_PROJ {
+        return mono_x_type_has_unmapped_closure(src, xctx, r.first, depth + 1) ||
+               mono_x_type_has_unmapped_closure(src, xctx, r.second, depth + 1)
+    }
+    if r.kind == HIR_TY_FNPTR {
+        if mono_x_type_has_unmapped_closure(src, xctx, r.first, depth + 1) { return true }
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            if mono_x_type_has_unmapped_closure(src, xctx, src.pool.extra_at(r.extra_start + hir_u32(i)), depth + 1) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    if r.kind == HIR_TY_TUPLE || r.kind == HIR_TY_ERRUNION {
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            if mono_x_type_has_unmapped_closure(src, xctx, src.pool.extra_at(r.extra_start + hir_u32(i)), depth + 1) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    if (r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM) && r.extra_len > 0 {
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            if mono_x_type_has_unmapped_closure(src, xctx, src.pool.extra_at(r.extra_start + hir_u32(i)), depth + 1) {
+                return true
+            }
+            i += 1
+        }
+    }
+    return false
+}
+
 pub fn mono_x_type(dst: TypedHir, src: TypedHir, xctx: CrossImportCtx, src_tid: TypeId) -> TypeId {
     if src_tid == HIR_NONE { return HIR_NONE }
     if hir_i64(src_tid) <= 22 { return src_tid }
-    if let Some(cached) = xctx.type_cache.get(hir_i64(src_tid)) { return cached }
     let r = src.pool.type_row(src_tid)
+    if r.kind == HIR_TY_CLOSURE {
+        if let Some(mapped_cl) = xctx.closure_map.get(hir_i64(r.second)) {
+            if hir_i64(mapped_cl) < dst.closures.len() {
+                let cl_ty = dst.closures.index_get(hir_i64(mapped_cl)).closure_type_id
+                if cl_ty != HIR_NONE {
+                    return cl_ty
+                }
+            }
+        }
+    }
+    let has_unmapped_cl = mono_x_type_has_unmapped_closure(src, xctx, src_tid, 0)
+    if !has_unmapped_cl {
+        if let Some(cached) = xctx.type_cache.get(hir_i64(src_tid)) { return cached }
+    }
     let mut out: TypeId = HIR_TID_UNKNOWN
     if r.kind == HIR_TY_PARAM {
         let name = src.pool.sym_text(r.name_sym)
@@ -664,7 +771,9 @@ pub fn mono_x_type(dst: TypedHir, src: TypedHir, xctx: CrossImportCtx, src_tid: 
         let dst_tdid = mono_x_type_def(dst, src, xctx, r.def_id)
         if dst_tdid != HIR_NONE { out = dst.types.index_get(hir_i64(dst_tdid)).type_id }
     }
-    let _ = xctx.type_cache.insert(hir_i64(src_tid), out)
+    if !has_unmapped_cl {
+        let _ = xctx.type_cache.insert(hir_i64(src_tid), out)
+    }
     return out
 }
 
@@ -1368,8 +1477,10 @@ fn mono_x_stmt_in(dst: TypedHir, src: TypedHir, xctx: CrossImportCtx,
     let mut d2 = s.data2
     let mut d3 = s.data3
     if s.kind == HIR_STMT_LET {
-        d0 = mono_x_pat(dst, src, xctx, s.data0)
+        // Clone initializer before the binding pattern so any closures created
+        // by the initializer are registered in xctx.closure_map first.
         d1 = mono_x_expr_in(dst, src, xctx, fproj_map, s.data1)
+        d0 = mono_x_pat(dst, src, xctx, s.data0)
         d2 = mono_x_local(xctx, s.data2)
         if s.data3 != HIR_NONE { d3 = mono_x_block_in(dst, src, xctx, fproj_map, s.data3) }
     } else if s.kind == HIR_STMT_ASSIGN {
@@ -1556,14 +1667,14 @@ pub fn mono_import_src_func_body(dst: TypedHir, src: TypedHir, src_fid: DefId, d
             if oloc.closure_id != HIR_NONE {
                 if let Some(mapped_cl) = xctx.closure_map.get(hir_i64(oloc.closure_id)) {
                     nl.closure_id = mapped_cl
-                    if oloc.type_id != HIR_NONE && src.pool.type_row(oloc.type_id).kind == HIR_TY_CLOSURE &&
-                       hir_i64(mapped_cl) < dst.closures.len() {
-                        let cl_ty = dst.closures.index_get(hir_i64(mapped_cl)).closure_type_id
-                        if cl_ty != HIR_NONE {
-                            nl.type_id = cl_ty
-                            nl.is_unique = dst.pool.is_unique(cl_ty)
-                        }
-                    }
+                    changed = true
+                }
+            }
+            if xctx.closure_map.len() > 0 && mono_x_type_has_closure(src, oloc.type_id, 0) {
+                let updated_ty = mono_x_type(dst, src, xctx, oloc.type_id)
+                if updated_ty != nl.type_id {
+                    nl.type_id = updated_ty
+                    nl.is_unique = dst.pool.is_unique(updated_ty)
                     changed = true
                 }
             }

@@ -23,7 +23,7 @@ import stage1.storage.vec.{DomainVec}
 import host_platform
 import kinds
 import kova_hir_model
-import kova_hir_resolve_exports.{hir_bound_import}
+import kova_hir_resolve_exports.{hir_bound_import, hir_parse_int_literal}
 import kova_hir_pool.{HIR_TY_ENUM, HIR_TY_STRUCT}
 import kova_query_graph
 import kova_query_model
@@ -270,37 +270,20 @@ fn cc_fmt_i64(v: i64) -> String {
     return out
 }
 
-fn cc_parse_i64(raw: String) -> i64 {
+fn cc_parse_hir_int(raw: String) -> Option[i64] {
     let s = trim(raw)
-    if s == "" { return 0 }
-    let mut neg = false
-    let mut i: i64 = 0
+    if s == "" { return None }
     if starts_with(s, "-") {
-        neg = true
-        i = 1
+        let Some(mag) = hir_parse_int_literal(str_slice(s, 1, s.len())) else { return None }
+        if mag == HIR_CONST_I64_MIN { return Some(HIR_CONST_I64_MIN) }
+        if mag < 0 { return None }
+        return Some(0 - mag)
     }
-    let mut acc: i64 = 0
-    let n = s.len()
-    while i < n {
-        let ch = str_slice(s, i, i + 1)
-        if ch == "_" { i += 1; continue }
-        let mut d: i64 = -1
-        if ch == "0" { d = 0 }
-        else if ch == "1" { d = 1 }
-        else if ch == "2" { d = 2 }
-        else if ch == "3" { d = 3 }
-        else if ch == "4" { d = 4 }
-        else if ch == "5" { d = 5 }
-        else if ch == "6" { d = 6 }
-        else if ch == "7" { d = 7 }
-        else if ch == "8" { d = 8 }
-        else if ch == "9" { d = 9 }
-        if d < 0 { break }
-        acc = acc * 10 + d
-        i += 1
-    }
-    if neg { return 0 - acc }
-    return acc
+    return hir_parse_int_literal(s)
+}
+
+fn cc_parse_i64(raw: String) -> i64 {
+    return cc_parse_hir_int(raw) ?? 0
 }
 
 fn cc_strip_quotes(raw: String) -> String {
@@ -3338,6 +3321,25 @@ fn cc_vm_call_ctx_method(db: QueryDb, mut idx: CcIndex, mut vm: CcVm, method: St
     return cc_val_void()
 }
 
+fn cc_vm_checked_div_rem(mut vm: CcVm, lhs: i64, rhs: i64, is_rem: bool) -> (CcVal, i64) {
+    if rhs == 0 {
+        vm.aborted = true
+        vm.abort_reason = "division by zero in @comptime_check"
+        return (cc_val_void(), CC_FLOW_ABORT)
+    }
+    if lhs == HIR_CONST_I64_MIN && rhs == -1 {
+        vm.aborted = true
+        vm.abort_reason = if is_rem {
+            "integer overflow in @comptime_check remainder"
+        } else {
+            "integer overflow in @comptime_check division"
+        }
+        return (cc_val_void(), CC_FLOW_ABORT)
+    }
+    let res = if is_rem { lhs % rhs } else { lhs / rhs }
+    return (cc_val_int(res), CC_FLOW_NONE)
+}
+
 fn cc_vm_eval_expr(
     db: QueryDb,
     mut idx: CcIndex,
@@ -3352,7 +3354,13 @@ fn cc_vm_eval_expr(
 
     // The lexer stores character literals as decimal Unicode code points.
     if e.kind == HIR_EXPR_INT || e.kind == HIR_EXPR_CHAR {
-        return (cc_val_int(cc_parse_i64(hir.pool.sym_text(e.data0))), CC_FLOW_NONE)
+        let raw = hir.pool.sym_text(e.data0)
+        if let Some(v) = cc_parse_hir_int(raw) {
+            return (cc_val_int(v), CC_FLOW_NONE)
+        }
+        vm.aborted = true
+        vm.abort_reason = "invalid integer literal `" + raw + "` in @comptime_check"
+        return (cc_val_void(), CC_FLOW_ABORT)
     }
     if e.kind == HIR_EXPR_STR {
         return (cc_val_str(hir.pool.sym_text(e.data0)), CC_FLOW_NONE)
@@ -3374,7 +3382,10 @@ fn cc_vm_eval_expr(
         if fl != CC_FLOW_NONE { return (ov, fl) }
         let op = cc_i64(e.data0)
         if op == TOK_BANG && ov.tag == CC_VAL_BOOL { return (cc_val_bool(!ov.bval), CC_FLOW_NONE) }
-        if op == TOK_MINUS && ov.tag == CC_VAL_INT { return (cc_val_int(0 - ov.ival), CC_FLOW_NONE) }
+        if op == TOK_MINUS && ov.tag == CC_VAL_INT {
+            if ov.ival == HIR_CONST_I64_MIN { return (cc_val_int(HIR_CONST_I64_MIN), CC_FLOW_NONE) }
+            return (cc_val_int(0 - ov.ival), CC_FLOW_NONE)
+        }
         return (cc_val_void(), CC_FLOW_NONE)
     }
     if e.kind == HIR_EXPR_BINARY {
@@ -3404,30 +3415,10 @@ fn cc_vm_eval_expr(
         if op == TOK_MINUS { return (cc_val_int(lv.ival - rv.ival), CC_FLOW_NONE) }
         if op == TOK_STAR { return (cc_val_int(lv.ival * rv.ival), CC_FLOW_NONE) }
         if op == CC_TOK_SLASH {
-            if rv.ival == 0 {
-                vm.aborted = true
-                vm.abort_reason = "division by zero in @comptime_check"
-                return (cc_val_void(), CC_FLOW_ABORT)
-            }
-            if lv.ival == HIR_CONST_I64_MIN && rv.ival == -1 {
-                vm.aborted = true
-                vm.abort_reason = "integer overflow in @comptime_check division"
-                return (cc_val_void(), CC_FLOW_ABORT)
-            }
-            return (cc_val_int(lv.ival / rv.ival), CC_FLOW_NONE)
+            return cc_vm_checked_div_rem(mut vm, lv.ival, rv.ival, false)
         }
         if op == CC_TOK_PERCENT {
-            if rv.ival == 0 {
-                vm.aborted = true
-                vm.abort_reason = "division by zero in @comptime_check"
-                return (cc_val_void(), CC_FLOW_ABORT)
-            }
-            if lv.ival == HIR_CONST_I64_MIN && rv.ival == -1 {
-                vm.aborted = true
-                vm.abort_reason = "integer overflow in @comptime_check remainder"
-                return (cc_val_void(), CC_FLOW_ABORT)
-            }
-            return (cc_val_int(lv.ival % rv.ival), CC_FLOW_NONE)
+            return cc_vm_checked_div_rem(mut vm, lv.ival, rv.ival, true)
         }
         let equality = op == TOK_EQEQ || op == TOK_NE
         if equality || op == CC_TOK_LT || op == TOK_LE || op == CC_TOK_GT || op == TOK_GE {
@@ -3680,7 +3671,11 @@ fn cc_vm_eval_block(
                             } else if op == TOK_PLUS_EQ { let _ = locals.insert(lid, cc_val_int(cur.ival + rv.ival)) }
                             else if op == TOK_MINUS_EQ { let _ = locals.insert(lid, cc_val_int(cur.ival - rv.ival)) }
                             else if op == TOK_MUL_EQ { let _ = locals.insert(lid, cc_val_int(cur.ival * rv.ival)) }
-                            else if op == TOK_DIV_EQ && rv.ival != 0 { let _ = locals.insert(lid, cc_val_int(cur.ival / rv.ival)) }
+                            else if op == TOK_DIV_EQ || op == TOK_MOD_EQ {
+                                let (res, afl) = cc_vm_checked_div_rem(mut vm, cur.ival, rv.ival, op == TOK_MOD_EQ)
+                                if afl != CC_FLOW_NONE { return (res, afl) }
+                                let _ = locals.insert(lid, res)
+                            }
                         }
                     }
                 }
