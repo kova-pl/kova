@@ -180,7 +180,42 @@ static void test_tcp_probe(void) {
   assert(!kova_pal_socket_close(listener));
 }
 
+extern int64_t kova_pal_dns_recvfrom(int64_t, int32_t, const uint8_t *, uint16_t,
+                                      uint8_t *, int32_t);
+static void test_packet(uint64_t rate, int32_t capacity) {
+  int64_t sender = kova_pal_socket_open(true);
+  int64_t receiver = kova_pal_socket_open(true);
+  assert(kova_pal_socket_bind(receiver, 0, false));
+  assert(kova_pal_socket_bind(sender, 0, false));
+  char packet[64] = {42};
+  int64_t port = kova_pal_socket_port(receiver);
+  assert(kova_pal_socket_send(sender, packet, sizeof(packet), port) == 64);
+  assert(kova_pal_socket_send(sender, packet, sizeof(packet), port) == 64);
+  kova_resource_group_config_t config = {.weight = 1, .max_parallelism = 1,
+      .io_bytes_per_sec = rate, .io_ops_per_sec = 2};
+  kova_resource_group_handle_t h;
+  assert(!kova_rg_create(&h, 0, 0, &config, &h));
+  keel_task_ctx_t ctx = {0};
+  keel_sl_swap_ctx(&ctx);
+  assert(kova_rg_bind_current(h.id, h.generation));
+  char *buf = malloc(capacity);
+  assert(buf);
+  assert(kova_pal_socket_recv(receiver, buf, capacity, false, true) == 64);
+  assert(buf[0] == 42);
+  const uint8_t addr[] = {127, 0, 0, 1};
+  assert(kova_pal_dns_recvfrom(receiver, 4, addr, kova_pal_socket_port(sender),
+                               (uint8_t *)buf, capacity) == 64);
+  free(buf);
+  keel_async_slab_destroy(&ctx.arena);
+  keel_sl_swap_ctx(NULL);
+  kova_rg_release(h.id, h.generation);
+  assert(!kova_pal_socket_close(receiver));
+  assert(!kova_pal_socket_close(sender));
+}
+
 int main(void) {
+  test_packet(1024, 4096);
+  test_packet(UINT64_MAX, 131072);
   test_tcp_probe();
   kova_resource_group_config_t c = {.weight = 1,
                                     .max_parallelism = 1,

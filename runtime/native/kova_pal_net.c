@@ -721,7 +721,8 @@ int64_t kova_pal_dns_sendto(int64_t fd, int32_t family, const uint8_t *addr, uin
                                                   (const struct sockaddr *)&ss, slen)));
 }
 
-/* Returns >= 0 packet length, -2 would_block, -3 interrupted, -4 source mismatch, -1 error. */
+extern int64_t kova_pal_packet_recv(int64_t, char *, int32_t, bool, struct sockaddr *, keel_socklen_t *);
+/* Returns >= 0 length, -2 would_block, -3 interrupted, -4 mismatch, -6 credit, -1 error. */
 int64_t kova_pal_dns_recvfrom(int64_t fd, int32_t family, const uint8_t *expect_addr, uint16_t expect_port,
                               uint8_t *out, int32_t max_len) {
     if (fd < 0 || !expect_addr || !out || max_len <= 0)
@@ -729,13 +730,10 @@ int64_t kova_pal_dns_recvfrom(int64_t fd, int32_t family, const uint8_t *expect_
     struct sockaddr_storage src;
     memset(&src, 0, sizeof(src));
     keel_socklen_t srclen = (keel_socklen_t)sizeof(src);
-    void *io;
-    int rc = kova_io_begin(fd, &max_len, true, &io);
-    if(rc)return rc;
-    int64_t count = recvfrom((keel_socket_t)fd, (char*)out, max_len,
-                             KOVA_RECV_FLAGS, (struct sockaddr*)&src, &srclen);
-    if (count < 0) return kova_io_end(io,transfer_result(count));
-    kova_io_end(io,count);
+    int64_t count = kova_pal_packet_recv(fd, (char *)out, max_len, false,
+                                         (struct sockaddr *)&src, &srclen);
+    if (count < 0)
+        return count == -3 ? KOVA_SOCKET_PENDING : count == -2 ? KOVA_SOCKET_INTERRUPTED : count;
     if (family == 4) {
         if (src.ss_family != AF_INET || srclen < (keel_socklen_t)sizeof(struct sockaddr_in)) {
             return -4;

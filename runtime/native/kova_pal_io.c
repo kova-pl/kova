@@ -197,27 +197,80 @@ int64_t kova_pal_socket_send(int64_t fd, const char *data, int32_t size, int64_t
     return kova_io_end(io, count >= 0 ? count : socket_status(socket_error()));
 }
 
-int64_t kova_pal_socket_recv(int64_t fd, char *data, int32_t size, bool peek, bool datagram) {
+// Serialize the peek/consume pair with other PAL readers on the same
+// nonblocking socket. A short packet must not truncate a competing reader's
+// larger packet. The probe never writes unadmitted bytes to the caller.
+static keel_lightlock_t packet_gates[256];
+
+static int packet_size(keel_socket_t fd, int32_t *size) {
+    if (*size <= 0)
+        return *size < 0 ? -1 : 0;
+#if defined(__linux__)
+    char byte;
+    int64_t n = recv(fd, &byte, 1, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT);
+    if (n < 0)
+        return socket_status(socket_error());
+#else
+    // Darwin's FIONREAD may include multiple datagrams. A bounded peek
+    // works there and on Winsock, including zero-length packets.
+    char local[2048];
+    int32_t cap = *size > 65536 ? 65536 : *size;
+    char *buf = cap <= (int32_t)sizeof(local) ? local : malloc(cap);
+    if (!buf)
+        return -1;
+    int64_t n = recv(fd, buf, cap, MSG_PEEK);
+    int error = n < 0 ? socket_error() : 0;
+    if (buf != local)
+        free(buf);
+#if defined(_WIN32)
+    if (n < 0 && error == WSAEMSGSIZE)
+        n = cap;
+#endif
+    if (n < 0)
+        return socket_status(error);
+#endif
+    if (n < *size)
+        *size = (int32_t)n;
+    return 0;
+}
+
+static int64_t socket_receive(int64_t fd, char *data, int32_t size, bool peek, bool datagram,
+                              struct sockaddr *src, keel_socklen_t *srclen) {
     void *io;
-    int status = io_begin(fd, &size, datagram, peek, &io);
+    int status = datagram ? packet_size((keel_socket_t)fd, &size) : 0;
+    if (!status)
+        status = io_begin(fd, &size, datagram, peek, &io);
     if (status)
         return status;
-    int64_t count = recv((keel_socket_t)fd, data, size, peek ? MSG_PEEK : 0);
-    if (count >= 0) {
-        // MSG_PEEK leaves the data queued for the consuming operation.
-        kova_io_end(io, peek ? 0 : count);
-        return count;
-    }
-    int error = socket_error();
+    int flags = peek ? MSG_PEEK : 0;
+    int64_t count = src ? recvfrom((keel_socket_t)fd, data, size, flags, src, srclen)
+                        : recv((keel_socket_t)fd, data, size, flags);
+    if (count < 0) {
+        int error = socket_error();
 #if defined(_WIN32)
-    if (datagram && error == WSAEMSGSIZE) {
-        kova_io_end(io, peek ? 0 : size);
-        return size;
-    }
-#else
-    (void)datagram;
+        if (datagram && error == WSAEMSGSIZE)
+            count = size;
+        else
 #endif
-    return kova_io_end(io, socket_status(error));
+            count = socket_status(error);
+    }
+    // MSG_PEEK leaves the data queued for the consuming operation.
+    kova_io_end(io, peek ? 0 : count);
+    return count;
+}
+
+int64_t kova_pal_packet_recv(int64_t fd, char *data, int32_t size, bool peek,
+                             struct sockaddr *src, keel_socklen_t *srclen) {
+    keel_lightlock_t *gate = &packet_gates[fd & 255];
+    keel_lightlock_lock(gate);
+    int64_t n = socket_receive(fd, data, size, peek, true, src, srclen);
+    keel_lightlock_unlock(gate);
+    return n;
+}
+
+int64_t kova_pal_socket_recv(int64_t fd, char *data, int32_t size, bool peek, bool datagram) {
+    return datagram ? kova_pal_packet_recv(fd, data, size, peek, NULL, NULL)
+                    : socket_receive(fd, data, size, peek, false, NULL, NULL);
 }
 
 size_t kova_pal_socket_readable(int64_t fd) {
