@@ -1116,14 +1116,8 @@ if(TARGET kova_obsd_test_append_limit)
     add_dependencies(kova_rt_obs_stub_tests kova_obsd_test_append_limit)
 endif()
 
-if(UNIX)
-    add_executable(kova_rt_stack_guard_tests tests/test_rt_stack_guard.c)
-    set_target_properties(kova_rt_stack_guard_tests PROPERTIES C_STANDARD 99 C_EXTENSIONS OFF)
-    kova_link_test_runtime(kova_rt_stack_guard_tests)
-    keel_enable_warnings(kova_rt_stack_guard_tests)
-    add_test(NAME kova_rt_stack_guard_tests COMMAND kova_rt_stack_guard_tests)
-    set_tests_properties(kova_rt_stack_guard_tests PROPERTIES TIMEOUT 15)
-endif()
+# Legacy stackful coroutine stack-guard test (`tests/test_rt_stack_guard.c`) retired after
+# commit 4b070ce47 removed stackful coroutine pools (`keel_coro_current_stack_limit() == 0`).
 
 add_executable(kova_m23_task_arena_tests tests/rt_c99/test_m23_task_arena.c)
 set_target_properties(kova_m23_task_arena_tests PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
