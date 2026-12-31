@@ -717,7 +717,15 @@ def test_r2_symlinked_manifest_stops_discovery(tmp_path: Path):
     assert (parent / "mod.kova").read_text(encoding="utf-8") == parent_manifest
 
 
+def _file_identity(path: Path) -> str:
+    st = os.stat(path)
+    mtime_ns = st.st_mtime_ns
+    return f"{st.st_dev}:{st.st_ino}:{st.st_size}:{mtime_ns}:{st.st_mode}"
+
+
 def test_r2_tx_journal_recovery_and_frozen_guard(tmp_path: Path):
+    import fcntl
+
     lib = tmp_path / "lib"
     lib.mkdir()
     (lib / "mod.kova").write_text('Mod { name: "lib", version: "0.1.0" }\n', encoding="utf-8")
@@ -727,45 +735,179 @@ def test_r2_tx_journal_recovery_and_frozen_guard(tmp_path: Path):
     app.mkdir()
     orig_mod = 'Mod { name: "app", version: "0.1.0" }\n'
     staged_mod = 'Mod { name: "app", version: "0.1.0", deps: { lib: { path: "../lib" } } }\n'
-    (app / "mod.kova").write_text(orig_mod, encoding="utf-8")
+    mod_path = app / "mod.kova"
+    lock_path = app / "kova.lock"
+    mod_path.write_text(orig_mod, encoding="utf-8")
     staged_lock = '{\n  "lock_version": 1,\n  "packages": []\n}\n'
-    (app / "kova.lock").write_text(staged_lock, encoding="utf-8")
+    lock_path.write_text(staged_lock, encoding="utf-8")
 
     def _q(s: str) -> str:
         return json.dumps(s)
 
+    def _make_journal(owner: Path, m_id: str, l_after_id: str) -> str:
+        return (
+            f"{{ owner_root: {_q(str(owner))}"
+            f", manifest_rel: {_q('mod.kova')}"
+            f", lock_rel: {_q('kova.lock')}"
+            f", manifest_before_id: {_q(m_id)}"
+            f", original_manifest: {_q(orig_mod)}"
+            f", staged_manifest: {_q(staged_mod)}"
+            f", lock_existed: false"
+            f", lock_before_id: {_q('')}"
+            f", lock_after_id: {_q(l_after_id)}"
+            f", original_lock: {_q('')}"
+            f", staged_lock: {_q(staged_lock)} }}\n"
+        )
+
+    m_id = _file_identity(mod_path)
+    l_id = _file_identity(lock_path)
     tx_path = app / ".kova-pkg-tx"
-    tx_body = (
-        f"{{ manifest_path: {_q(str(app / 'mod.kova'))}"
-        f", original_manifest: {_q(orig_mod)}"
-        f", staged_manifest: {_q(staged_mod)}"
-        f", lock_path: {_q(str(app / 'kova.lock'))}"
-        f", lock_existed: false"
-        f", original_lock: {_q('')}"
-        f", staged_lock: {_q(staged_lock)} }}\n"
-    )
+    tx_body = _make_journal(app, m_id, l_id)
     tx_path.write_text(tx_body, encoding="utf-8")
+
+    # R3 #1: When another process holds .kova-pkg.lock, install MUST NOT recover or delete lock/journal.
+    flock_path = app / ".kova-pkg.lock"
+    with open(flock_path, "w+") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            res_busy = _run_kova(app, "install")
+            assert res_busy.returncode != 0
+            assert ".kova-pkg.lock" in (res_busy.stdout + res_busy.stderr)
+            assert lock_path.is_file()
+            assert tx_path.is_file()
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
     # --frozen must refuse without touching files while a transaction journal is present.
     res_frozen = _run_kova(app, "install", "--frozen")
     assert res_frozen.returncode != 0
     assert ".kova-pkg-tx" in (res_frozen.stdout + res_frozen.stderr)
-    assert (app / "kova.lock").is_file()
+    assert lock_path.is_file()
     assert tx_path.is_file()
 
-    # Plain install recovers the interrupted transaction (removes orphan kova.lock + journal).
+    # R3 #4: Copied project directory with original's journal must refuse and leave original untouched.
+    copied = tmp_path / "app_copy"
+    shutil.copytree(app, copied)
+    res_copy = _run_kova(copied, "install")
+    assert res_copy.returncode != 0
+    assert "another project root" in (res_copy.stdout + res_copy.stderr).lower()
+    assert lock_path.is_file()
+    assert tx_path.is_file()
+
+    # Plain install in the owning directory recovers (removes orphan kova.lock + journal).
     res_rec = _run_kova(app, "install")
     assert res_rec.returncode == 0, res_rec.stdout + res_rec.stderr
     assert not tx_path.exists()
-    assert (app / "mod.kova").read_text(encoding="utf-8") == orig_mod
+    assert mod_path.read_text(encoding="utf-8") == orig_mod
 
     # Diverged files must refuse automatic recovery and keep the journal intact.
-    (app / "mod.kova").write_text('Mod { name: "app", version: "9.9.9" }\n', encoding="utf-8")
+    mod_path.write_text('Mod { name: "app", version: "9.9.9" }\n', encoding="utf-8")
     tx_path.write_text(tx_body, encoding="utf-8")
     res_div = _run_kova(app, "install")
     assert res_div.returncode != 0
     assert "diverged" in (res_div.stdout + res_div.stderr).lower()
     assert tx_path.is_file()
+
+
+def test_r3_existing_ws_lock_member_edit_and_nested_manifest_staged_hash(tmp_path: Path):
+    # 1. Existing workspace lockfile where member_b depends on member_a; `add` in member_a succeeds.
+    ws = tmp_path / "ws_existing"
+    ws.mkdir()
+    (ws / "mod.kova").write_text(
+        'Workspace { members: ["member_a", "member_b"] }\n', encoding="utf-8"
+    )
+    extra = tmp_path / "extra"
+    extra.mkdir()
+    (extra / "mod.kova").write_text('Mod { name: "extra", version: "0.1.0" }\n', encoding="utf-8")
+    (extra / "extra.kova").write_text("package extra\npub fn e() -> i64 { return 1 }\n", encoding="utf-8")
+
+    ma = ws / "member_a"
+    ma.mkdir()
+    (ma / "mod.kova").write_text('Mod { name: "member_a", version: "0.1.0" }\n', encoding="utf-8")
+    (ma / "member_a.kova").write_text("package member_a\npub fn a() -> i64 { return 2 }\n", encoding="utf-8")
+
+    mb = ws / "member_b"
+    mb.mkdir()
+    (mb / "mod.kova").write_text(
+        'Mod { name: "member_b", version: "0.1.0", deps: { member_a: { path: "../member_a" } } }\n',
+        encoding="utf-8",
+    )
+    (mb / "member_b.kova").write_text("package member_b\npub fn b() -> i64 { return 3 }\n", encoding="utf-8")
+
+    assert _run_kova(ws, "install").returncode == 0
+    assert (ws / "kova.lock").is_file()
+
+    added_existing = _run_kova(ma, "add", "--path", "../../extra", "--json")
+    assert added_existing.returncode == 0, added_existing.stdout + added_existing.stderr
+    assert _run_kova(ws, "install", "--frozen").returncode == 0
+
+    # 2. Nested member manifest inside parent package pkg_p directory gets staged hash overlay.
+    ws2 = tmp_path / "ws_nested"
+    ws2.mkdir()
+    (ws2 / "mod.kova").write_text(
+        'Workspace { members: ["pkg_p", "pkg_p/child_a", "pkg_b"] }\n', encoding="utf-8"
+    )
+    pkg_p = ws2 / "pkg_p"
+    pkg_p.mkdir()
+    (pkg_p / "mod.kova").write_text('Mod { name: "pkg_p", version: "0.1.0" }\n', encoding="utf-8")
+    (pkg_p / "pkg_p.kova").write_text("package pkg_p\npub fn p() -> i64 { return 5 }\n", encoding="utf-8")
+
+    child_a = pkg_p / "child_a"
+    child_a.mkdir()
+    (child_a / "mod.kova").write_text('Mod { name: "child_a", version: "0.1.0" }\n', encoding="utf-8")
+    (child_a / "child_a.kova").write_text("package child_a\npub fn c() -> i64 { return 6 }\n", encoding="utf-8")
+
+    pkg_b = ws2 / "pkg_b"
+    pkg_b.mkdir()
+    (pkg_b / "mod.kova").write_text(
+        'Mod { name: "pkg_b", version: "0.1.0", deps: { pkg_p: { path: "../pkg_p" } } }\n',
+        encoding="utf-8",
+    )
+    (pkg_b / "pkg_b.kova").write_text("package pkg_b\npub fn b() -> i64 { return 7 }\n", encoding="utf-8")
+
+    add_nested = _run_kova(child_a, "add", "--path", "../../../extra", "--json")
+    assert add_nested.returncode == 0, add_nested.stdout + add_nested.stderr
+    frozen_nested = _run_kova(ws2, "install", "--frozen", "--json")
+    assert frozen_nested.returncode == 0, frozen_nested.stdout + frozen_nested.stderr
+
+
+def test_r3_missing_git_cache_fails_closed_for_aliased_closure(tmp_path: Path):
+    work = tmp_path / "git-parent-work"
+    work.mkdir()
+    _git(work, "init", "--object-format=sha1", "-b", "main")
+    alpha = work / "pkgs" / "alpha"
+    sub_b = alpha / "sub_b"
+    sub_b.mkdir(parents=True)
+    (sub_b / "mod.kova").write_text('Mod { name: "sub_b", version: "0.1.0" }\n', encoding="utf-8")
+    (sub_b / "sub_b.kova").write_text("package sub_b\npub fn b() -> i64 { return 1 }\n", encoding="utf-8")
+    (alpha / "mod.kova").write_text(
+        'Mod { name: "alpha", version: "0.1.0", deps: { alias_b: { package: "sub_b", path: "sub_b" } } }\n',
+        encoding="utf-8",
+    )
+    (alpha / "alpha.kova").write_text("package alpha\nimport alias_b\npub fn a() -> i64 { return alias_b.b() }\n", encoding="utf-8")
+    _git(work, "add", ".")
+    _git(work, "commit", "-m", "v0.1.0")
+    rev1 = _git(work, "rev-parse", "HEAD")
+    bare = tmp_path / "git-parent.git"
+    _git(tmp_path, "clone", "--bare", str(work), str(bare))
+
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "mod.kova").write_text('Mod { name: "other", version: "0.1.0" }\n', encoding="utf-8")
+    (other / "other.kova").write_text("package other\npub fn o() -> i64 { return 2 }\n", encoding="utf-8")
+
+    app = tmp_path / "app-missing-cache"
+    app.mkdir()
+    (app / "mod.kova").write_text('Mod { name: "app", version: "0.1.0" }\n', encoding="utf-8")
+
+    assert _run_kova(app, "add", str(bare), "--rev", rev1, "--subdir", "pkgs/alpha").returncode == 0
+    assert (app / "kova.lock").is_file()
+
+    # Delete .kova-cache so unaffected Git package `alpha`'s manifest is unavailable.
+    shutil.rmtree(app / ".kova-cache", ignore_errors=True)
+    res = _run_kova(app, "add", "--path", "../other")
+    assert res.returncode != 0
+    assert "closure" in (res.stdout + res.stderr).lower() or "unavailable" in (res.stdout + res.stderr).lower()
 
 
 def test_r2_staged_workspace_member_digest_matches_frozen_install(tmp_path: Path):

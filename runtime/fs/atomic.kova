@@ -391,22 +391,37 @@ pub fn create_atomic(fs: usize, path: PathView, data: usize, size: usize, snapsh
         let _ = discard(target, temp)
         return linked
     }
-    let fallback = info(temp.fd, 0)
     let _ = discard(target, temp)
-    let post = info(target.parent, target.leaf)
-    let use_pending = post.kind != 1
-    let created = if use_pending { fallback } else { post }
+    let created = info(temp.fd, 0)
     if created.kind != 1 { return -OTHER }
+    let live = info(target.parent, target.leaf)
+    if live.kind != 1 || live.device != created.device || live.inode != created.inode {
+        return -BUSY
+    }
     let snap_addr = unsafe { malloc(builtin.lossy_to[usize](builtin.size_of[CheckedSnapshot]())) }
     if snap_addr == 0 { return -OTHER }
-    store[CheckedSnapshot](snap_addr, CheckedSnapshot { state: created, pending_stat: use_pending })
+    store[CheckedSnapshot](snap_addr, CheckedSnapshot { state: created, pending_stat: false })
     store[usize](snapshot_out, snap_addr)
     let synced = sync_parent_dir_fd(target.parent)
     if synced != OK { return -synced }
     return OK
 }
 
+// Exposes exact identity fields (0=dev, 1=ino, 2=size, 3=mtime, 4=mode) for durable journals.
+pub fn snapshot_field(address: usize, field: i32) -> i64 {
+    if address == 0 { return -1 }
+    let saved = load[CheckedSnapshot](address)
+    if field == 0 { return builtin.lossy_to[i64](saved.state.device) }
+    if field == 1 { return builtin.lossy_to[i64](saved.state.inode) }
+    if field == 2 { return builtin.lossy_to[i64](saved.state.size) }
+    if field == 3 { return saved.state.modified }
+    if field == 4 { return builtin.lossy_to[i64](saved.state.mode) }
+    return -1
+}
+
 // Removes a regular file only if its identity and full bytes still match the snapshot.
+// Quarantines the entry via rename into a private sibling name first so a concurrent
+// replacement at target.leaf is never unlinked.
 pub fn remove_checked(fs: usize, path: PathView, address: usize, expected_text: usize) -> i32 {
     if address == 0 || expected_text == 0 { return INVALID }
     if !unsafe { keel_cap_require(FS_READ) } { return DENIED }
@@ -416,15 +431,57 @@ pub fn remove_checked(fs: usize, path: PathView, address: usize, expected_text: 
     let saved = load[CheckedSnapshot](address)
     let status = entry_status(at, at.leaf, saved.state, expected_text, saved.pending_stat)
     if status != OK { return status }
-    let fd = regular(at.root, at.parent, at.relative, at.leaf, at.leaf, READ)
-    if fd < 0 { return if fd == -builtin.to[i64](MISSING) { BUSY } else { OTHER } }
+    // Reserve a random 128-bit quarantine sibling name, free the empty temp file,
+    // and atomically move target.leaf into quarantine before final verification/unlink.
+    let slot = create_temporary(at, at.leaf, false) catch error { return error }
+    let qlen = unsafe { strlen(slot.name) }
+    let qname = unsafe { malloc(qlen + 1) }
+    if qname == 0 {
+        let _ = discard(at, slot)
+        release_temp(slot)
+        return OTHER
+    }
+    defer { unsafe { free(qname) } }
+    let mut i: usize = 0
+    while i <= qlen {
+        store[u8](qname + i, load[u8](slot.name + i))
+        i += 1
+    }
+    let _ = discard(at, slot)
+    release_temp(slot)
+    let moved = unsafe { keel_pal_fs_rename(-1, at.parent, at.leaf, at.parent, qname, false) }
+    if moved != OK { return moved }
+    // renameat advances ctime on POSIX; verify device, inode, size, mtime, mode, and full bytes.
+    let q_status = entry_status(at, qname, saved.state, expected_text, true)
+    if q_status != OK {
+        let restored = keel_pal_fs_link_exclusive(at.parent, qname, at.leaf)
+        if restored == OK {
+            let _ = unsafe { keel_pal_fs_unlink(-1, at.parent, qname, false) }
+        }
+        return BUSY
+    }
+    let fd = regular(at.root, at.parent, at.relative, at.leaf, qname, READ)
+    if fd < 0 {
+        let restored = keel_pal_fs_link_exclusive(at.parent, qname, at.leaf)
+        if restored == OK {
+            let _ = unsafe { keel_pal_fs_unlink(-1, at.parent, qname, false) }
+        }
+        return BUSY
+    }
     defer close_fd(fd)
     let current = info(fd, 0)
-    if current.kind != 1 || !version(current, saved.state) ||
-        (!saved.pending_stat && current.changed != saved.state.changed) { return BUSY }
-    let unlinked = unsafe { keel_pal_fs_unlink(fd, at.parent, at.leaf, false) }
+    if current.kind != 1 || !version(current, saved.state) {
+        let restored = keel_pal_fs_link_exclusive(at.parent, qname, at.leaf)
+        if restored == OK {
+            let _ = unsafe { keel_pal_fs_unlink(-1, at.parent, qname, false) }
+        }
+        return BUSY
+    }
+    let unlinked = unsafe { keel_pal_fs_unlink(fd, at.parent, qname, false) }
     if unlinked != OK { return unlinked }
-    return -sync_parent_dir_fd(at.parent)
+    let synced = sync_parent_dir_fd(at.parent)
+    if synced != OK { return -synced }
+    return OK
 }
 
 pub fn rename(id: i64, from: usize, to: usize) -> i32 {

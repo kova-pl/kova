@@ -259,6 +259,10 @@ uintptr_t keel_fs_os_snapshot(int64_t fs, const char *path) {
     return 0;
 }
 void keel_fs_os_snapshot_drop(uintptr_t snapshot) { (void)snapshot; }
+int64_t keel_fs_os_snapshot_field(uintptr_t snapshot, int32_t field) {
+    (void)snapshot; (void)field;
+    return -1;
+}
 int32_t keel_fs_os_replace_checked(int64_t fs, const char *path, uintptr_t snapshot,
                                    const char *expected, const char *replacement) {
     (void)fs; (void)path; (void)snapshot; (void)expected; (void)replacement;
