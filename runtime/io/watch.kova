@@ -2,6 +2,7 @@
 // protects registrations and their intrusive lists.
 package rt.io.watch
 
+import rt.atomic.{atomic_fetch_sub_usize}
 import rt.mem.allocation.{calloc, free, realloc}
 import rt.sync.os_mutex.{keel_os_mutex_lock, keel_os_mutex_unlock}
 
@@ -92,6 +93,8 @@ pub struct Timer {
     pub subscription: usize,
     pub owner: *mut Shard,
     pub callback_in_flight: bool,
+    pub completion: usize,
+    pub refs: usize,
 }
 
 @repr(.c)
@@ -270,9 +273,24 @@ pub fn signal(shard: *mut Shard) {
     }
 }
 
+pub extern "C" fn completion_retain(c: usize)
+pub extern "C" fn completion_release(c: usize)
+pub extern "C" fn kova_completion_publish_io(c: usize, status: i32, result: i64, source: i32)
+pub extern "C" fn kova_completion_detach(c: usize)
+pub extern "C" fn kova_completion_read(c: usize, status: usize, result: usize) -> bool
+pub extern "C" fn kova_cancel_detach_owned(sub: usize, retire: Notify, arg: usize) -> i32
+
+pub fn owned_drop(address: usize) {
+    if atomic_fetch_sub_usize(address + builtin.offset_of[Timer](refs) as usize, 1) == 1 {
+        let timer = at[Timer](address)
+        unsafe { completion_release((*timer).completion) }
+        timer_free(timer)
+    }
+}
+
 pub fn timer_free(timer: *mut Timer) {
     unsafe {
-        keel_os_cond_destroy((*timer).callback_done)
+        if (*timer).completion == 0 { keel_os_cond_destroy((*timer).callback_done) }
         keel_os_mutex_destroy((*timer).gate)
         free(builtin.addr(timer))
     }
@@ -300,6 +318,16 @@ fn timer_notify(timer: *mut Timer) {
         put[*mut Shard](builtin.addr(timer) + REACTOR_WAIT_SHARD, nil[Shard]())
         let owner = (*timer).owner
         put[*mut Shard](builtin.addr(timer) + TIMER_OWNER, nil[Shard]())
+        let c = (*timer).completion
+        if c != 0 {
+            let source: i32 = if (*timer).wait.events == 0 { 4 } else { 2 }
+            let status = (*timer).wait.result
+            keel_os_mutex_unlock(gate)
+            release_timer_owner(owner)
+            kova_completion_publish_io(c, status, 0, source)
+            owned_drop(builtin.addr(timer))
+            return
+        }
         let callback = (*timer).wait.callback
         put[bool](builtin.addr(timer) + TIMER_CALLBACK_IN_FLIGHT, callback != 0)
         keel_os_mutex_unlock(gate)

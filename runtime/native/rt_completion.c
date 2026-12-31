@@ -198,3 +198,14 @@ void kova_channel_completion_finish(keel_wait_op_t *op) {
     kova_completion_detach(w->record);
     channel_unref(w);
 }
+
+/* The registration owns a producer reference and therefore observes the
+ * original immutable generations even after the consumer has gone away. */
+void kova_completion_publish_io(kova_io_completion_t *c, int32_t status,
+                                int64_t value, int32_t source) {
+    if (status == KEEL_IO_CANCELED) source = KOVA_COMPLETION_CANCEL;
+    else if (status == KEEL_IO_CLOSED) source = KOVA_COMPLETION_CLOSED;
+    else if (status == KEEL_IO_WOULD_BLOCK) source = KOVA_COMPLETION_DEADLINE;
+    publish_completion(c, c->slot_generation, c->wait_generation, status, value,
+                       (kova_completion_source_t)source);
+}

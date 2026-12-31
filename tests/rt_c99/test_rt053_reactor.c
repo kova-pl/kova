@@ -48,6 +48,55 @@ static void fanout(keel_reactor_t *r) {
     CHECK(keel_reactor_close_fd(r, fd[0]) == KEEL_IO_OK);
     close(fd[1]);
 }
+static void reuse_fd(keel_reactor_t *r) {
+    int fd[2], replacement[2];
+    CHECK(!pipe(fd));
+    keel_cancel_state_t cancel;
+    keel_cancel_init(&cancel, NULL, 0);
+    kova_io_completion_t old, fresh;
+    rt053_completion_init(&old, 1, 1, 1);
+    rt053_completion_init(&fresh, 1, 2, 1);
+    void *handle = NULL;
+    CHECK(!kova_reactor_wait_fd_completion(r, fd[0], 1, &cancel, 0, &old, &handle));
+    CHECK(handle);
+    // The driver's detached list holds the last registration reference.
+    keel_cancel_trigger(&cancel);
+    keel_reactor_wait_fd_release(handle);
+    CHECK(!keel_reactor_close_fd(r, fd[0]));
+    close(fd[1]);
+    CHECK(!pipe(replacement));
+    if (replacement[0] != fd[0]) {
+        CHECK(dup2(replacement[0], fd[0]) == fd[0]);
+        close(replacement[0]);
+    }
+    CHECK(!kova_reactor_wait_fd_completion(r, fd[0], 1, NULL, 0, &fresh, &handle));
+    CHECK(handle && kova_reactor_local_turn(r, 0));
+    int32_t status;
+    CHECK(kova_completion_read(&old, &status, NULL) && status == KEEL_IO_CANCELED);
+    CHECK(!keel_reactor_wait_fd_poll(handle, &status));
+    CHECK(write(replacement[1], "x", 1) == 1);
+    CHECK(kova_reactor_local_turn(r, 1000000000));
+    CHECK(keel_reactor_wait_fd_poll(handle, &status) && status == KEEL_IO_OK);
+    keel_reactor_wait_fd_release(handle);
+    CHECK(!keel_reactor_close_fd(r, fd[0]));
+    close(replacement[1]);
+    CHECK(atomic_load(&old.refs) == 1 && atomic_load(&fresh.refs) == 1);
+    completion_release(&old);
+    completion_release(&fresh);
+}
+
+static void withdraw_timer(keel_reactor_t *r) {
+    kova_io_completion_t c;
+    rt053_completion_init(&c, 1, 1, 1);
+    void *handle = NULL;
+    CHECK(!kova_reactor_sleep_completion(r, UINT64_C(60000000000), NULL, &c, &handle));
+    CHECK(handle);
+    keel_reactor_timer_release(handle);
+    int32_t status;
+    CHECK(kova_completion_read(&c, &status, NULL) && status == KEEL_IO_CANCELED);
+    CHECK(atomic_load(&c.refs) == 1);
+    completion_release(&c);
+}
 #endif
 
 int main(void) {
@@ -55,6 +104,8 @@ int main(void) {
     keel_reactor_t *r = kova_reactor_local_create();
     CHECK(r);
     fanout(r);
+    reuse_fd(r);
+    withdraw_timer(r);
     keel_reactor_destroy(r);
 #endif
     return 0;

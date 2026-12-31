@@ -130,6 +130,13 @@ bool keel_io_sim_post_cqe(keel_io_loop_t* loop, uint64_t id, keel_io_result_t re
 typedef struct keel_reactor keel_reactor_t;
 enum { KEEL_REACTOR_READ = 1, KEEL_REACTOR_WRITE = 2 };
 
+/* A non-null handle retains the supplied record. The caller keeps its
+ * original reference. Release closes delivery without waiting for a driver.
+ * A null handle returns an immediate status and leaves the record untouched. */
+int32_t kova_reactor_wait_fd_completion(void *reactor, int64_t fd, uint32_t events,
+    void *cancel, uint64_t deadline_ns, kova_io_completion_t *c, void **out);
+int32_t kova_reactor_sleep_completion(void *reactor, uint64_t ns, void *cancel,
+    kova_io_completion_t *c, void **out);
 keel_reactor_t* keel_reactor_create(void);
 /* Closes admission, wakes existing waits with CLOSED, and joins the driver.
  * The owner must exclude new API calls while destroying the reactor. */
