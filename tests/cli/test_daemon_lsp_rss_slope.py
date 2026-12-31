@@ -30,22 +30,32 @@ MAX_SLOPE_MIB_PER_ROUND = 0.5
 MAX_MEDIAN_DELTA_MIB = 64.0
 
 
-def theil_sen_slope(samples: Sequence[float]) -> float:
-    """Compute the Theil-Sen estimator (median pairwise slope) for evenly spaced samples."""
+def theil_sen_slope(samples: Sequence[float], rounds: Sequence[int] | None = None) -> float:
+    """Compute the Theil-Sen estimator (median pairwise slope) per round."""
     n = len(samples)
     if n < 2:
         return 0.0
+    xs = list(range(n)) if rounds is None else [int(x) for x in rounds]
+    if len(xs) != n:
+        raise ValueError(f"rounds length ({len(xs)}) must match samples length ({n})")
     slopes: list[float] = []
     for i in range(n):
+        xi = xs[i]
         yi = float(samples[i])
         for j in range(i + 1, n):
-            slopes.append((float(samples[j]) - yi) / float(j - i))
+            dx = xs[j] - xi
+            if dx == 0:
+                continue
+            slopes.append((float(samples[j]) - yi) / float(dx))
+    if not slopes:
+        return 0.0
     return float(statistics.median(slopes))
 
 
 def evaluate_rss_retention(
     samples_mib: Sequence[float],
     *,
+    rounds: Sequence[int] | None = None,
     max_slope_mib_per_round: float = MAX_SLOPE_MIB_PER_ROUND,
     max_median_delta_mib: float = MAX_MEDIAN_DELTA_MIB,
     window: int = 10,
@@ -53,7 +63,7 @@ def evaluate_rss_retention(
     """Evaluate persistent-process RSS retention against Gate B thresholds."""
     if len(samples_mib) < max(2, window):
         raise ValueError(f"need at least {max(2, window)} RSS samples, got {len(samples_mib)}")
-    slope = theil_sen_slope(samples_mib)
+    slope = theil_sen_slope(samples_mib, rounds=rounds)
     first_med = float(statistics.median(samples_mib[:window]))
     last_med = float(statistics.median(samples_mib[-window:]))
     delta = last_med - first_med
@@ -125,7 +135,7 @@ def _sample_daemon_worker_rss_mib(status_info: dict[str, object]) -> tuple[float
 
 
 def validate_worker_rss_retention(
-    worker_samples_mib: Sequence[float],
+    worker_samples: Sequence[tuple[int, float]],
     observed_worker_pids: set[int],
     *,
     measured_rounds: int,
@@ -137,13 +147,16 @@ def validate_worker_rss_retention(
     if not observed_worker_pids:
         raise AssertionError("Gate B worker telemetry missing: no worker PIDs observed in daemon status")
     min_samples = max(2, window, measured_rounds // 2)
-    if len(worker_samples_mib) < min_samples:
+    if len(worker_samples) < min_samples:
         raise AssertionError(
-            f"Gate B worker telemetry insufficient: got {len(worker_samples_mib)} successful RSS samples "
+            f"Gate B worker telemetry insufficient: got {len(worker_samples)} successful RSS samples "
             f"(required >= {min_samples} across {measured_rounds} measured rounds; pids={sorted(observed_worker_pids)})"
         )
+    rounds = [round_idx for round_idx, _ in worker_samples]
+    samples_mib = [rss_mib for _, rss_mib in worker_samples]
     return evaluate_rss_retention(
-        worker_samples_mib,
+        samples_mib,
+        rounds=rounds,
         max_slope_mib_per_round=max_slope_mib_per_round,
         max_median_delta_mib=max_median_delta_mib,
         window=window,
@@ -166,9 +179,18 @@ class RssRetentionStatisticsTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "no worker PIDs observed"):
             validate_worker_rss_retention([], set(), measured_rounds=100)
         with self.assertRaisesRegex(AssertionError, "worker telemetry insufficient"):
-            validate_worker_rss_retention([32.0] * 10, {1234}, measured_rounds=100)
-        ok, metrics = validate_worker_rss_retention([32.0] * 60, {1234}, measured_rounds=100)
+            validate_worker_rss_retention([(i, 32.0) for i in range(10)], {1234}, measured_rounds=100)
+        ok, metrics = validate_worker_rss_retention([(i, 32.0) for i in range(60)], {1234}, measured_rounds=100)
         self.assertTrue(ok, metrics)
+
+    def test_sparse_worker_rounds_compute_true_per_round_slope(self) -> None:
+        # Even rounds only (every other round dropped): true trend is 0.3 MiB/round,
+        # which would falsely look like 0.6 MiB/sample (> 0.5) if round indices were ignored.
+        sparse = [(r, 100.0 + 0.3 * r) for r in range(0, 100, 2)]
+        ok, metrics = validate_worker_rss_retention(sparse, {4321}, measured_rounds=100)
+        self.assertTrue(ok, metrics)
+        self.assertAlmostEqual(metrics["slope_mib_per_round"], 0.3, places=6)
+        self.assertLess(metrics["slope_mib_per_round"], MAX_SLOPE_MIB_PER_ROUND)
 
     def test_linear_leak_exceeding_slope_fails(self) -> None:
         samples = [100.0 + 0.65 * i for i in range(100)]
@@ -290,7 +312,7 @@ pub fn main() -> i64 {{
         self._write_query_project(qproj_b, 0)
 
         coord_samples_mib: list[float] = []
-        worker_samples_mib: list[float] = []
+        worker_samples: list[tuple[int, float]] = []
         seen_worker_pids: set[int] = set()
         max_dehydrate_events = 0
         total_rounds = WARMUP_ROUNDS + MEASURED_ROUNDS
@@ -370,7 +392,7 @@ pub fn main() -> i64 {{
             if r >= WARMUP_ROUNDS:
                 coord_samples_mib.append(read_process_rss_mib(daemon_pid))
                 if wpids and worker_rss_mib > 0.0:
-                    worker_samples_mib.append(worker_rss_mib)
+                    worker_samples.append((r - WARMUP_ROUNDS, worker_rss_mib))
 
         self.assertGreaterEqual(
             max_dehydrate_events,
@@ -387,7 +409,7 @@ pub fn main() -> i64 {{
         )
 
         worker_ok, worker_metrics = validate_worker_rss_retention(
-            worker_samples_mib,
+            worker_samples,
             seen_worker_pids,
             measured_rounds=MEASURED_ROUNDS,
         )
