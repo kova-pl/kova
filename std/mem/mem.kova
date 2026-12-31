@@ -327,6 +327,13 @@ pub struct FrozenIsland[Root] {
     handle: *mut void,
 }
 
+/// Mutable single-owner arena-backed island.
+///
+/// Destruction reclaims the island's arena chunks in O(1) via
+/// `keel_chunk_mgr_dispose` and does not invoke `Drop` on `Root`. Non-Copy
+/// roots must hold only empty or island-allocated storage; independently
+/// heap-allocated resources must be extracted or dropped before `set_root` or
+/// island destruction.
 impl[Root] MutIsland[Root] {
     /// Creates an island with the manager's configured limit. The caller owns
     /// the manager and remains responsible for destroying it.
@@ -361,6 +368,9 @@ impl[Root] MutIsland[Root] {
         }
     }
 
+    /// Moves `value` into the island root slot. On failure `value` is dropped
+    /// by the early return; on success the island's arena owns the slot without
+    /// running `Root::drop` when destroyed.
     pub fn try_create_with_budget(budget: ByteSize, move value: Root) -> Result[MutIsland[Root], IslandCreateErr] {
         let bytes = budget_bytes(budget)
         let align = builtin.lossy_to[usize](builtin.align_of[Root]())
@@ -390,11 +400,8 @@ impl[Root] MutIsland[Root] {
         return island_backing_stats(self.mgr_handle)
     }
 
-    pub fn root(self) -> Root {
-        let pointer = unsafe { builtin.ptr_cast[*mut Root](keel_island_get_root(self.handle)) }
-        return unsafe { *pointer }
-    }
-
+    /// Overwrites the island root slot directly without invoking `Drop` on the
+    /// previous root value.
     pub fn set_root(self, move value: Root) -> void {
         let pointer = unsafe { builtin.ptr_cast[*mut Root](keel_island_get_root(self.handle)) }
         unsafe { *pointer = move value }
@@ -412,6 +419,15 @@ impl[Root] MutIsland[Root] {
         let MutIsland { handle: handle, mgr_handle: _mh } = move self
         return FrozenIsland[Root] { handle: unsafe { keel_island_freeze(handle) } }
     }
+}
+
+/// By-value root reads and cross-island root snapshots require `Root: Copy` so
+/// repeated calls cannot duplicate ownership of non-Copy roots.
+impl[Root: Copy] MutIsland[Root] {
+    pub fn root(self) -> Root {
+        let pointer = unsafe { builtin.ptr_cast[*mut Root](keel_island_get_root(self.handle)) }
+        return unsafe { *pointer }
+    }
 
     pub fn import_frozen(self, move source: FrozenIsland[Root]) -> Root {
         let pointer = unsafe { builtin.ptr_cast[*mut Root](keel_island_import_frozen(self.handle, source.handle)) }
@@ -427,6 +443,7 @@ impl[Root] MutIsland[Root] {
 }
 
 impl[Root] Drop for MutIsland[Root] {
+    /// Reclaims island arena chunks in O(1); does not invoke `Drop` on `Root`.
     fn drop(move self) -> void {
         unsafe { keel_island_destroy(self.handle) }
     }
@@ -436,11 +453,6 @@ impl[Root] FrozenIsland[Root] {
     pub fn backing_stats(self) -> IslandBackingStats {
         let manager = unsafe { keel_island_get_manager(self.handle) }
         return island_backing_stats(builtin.lossy_to[i64](builtin.addr(manager)))
-    }
-
-    pub fn root(self) -> Root {
-        let pointer = unsafe { builtin.ptr_cast[*mut Root](keel_island_get_root(self.handle)) }
-        return unsafe { *pointer }
     }
 
     pub fn try_thaw(move self) -> Result[MutIsland[Root], FrozenIsland[Root]] {
@@ -455,7 +467,18 @@ impl[Root] FrozenIsland[Root] {
     }
 }
 
+/// By-value snapshots of a shared frozen island require `Root: Copy` so
+/// retained handles cannot duplicate ownership of non-Copy roots.
+impl[Root: Copy] FrozenIsland[Root] {
+    pub fn root(self) -> Root {
+        let pointer = unsafe { builtin.ptr_cast[*mut Root](keel_island_get_root(self.handle)) }
+        return unsafe { *pointer }
+    }
+}
+
 impl[Root] Drop for FrozenIsland[Root] {
+    /// Releases one reference and reclaims arena chunks in O(1) at zero; does
+    /// not invoke `Drop` on `Root`.
     fn drop(move self) -> void {
         unsafe { keel_island_release_frozen(self.handle) }
     }
