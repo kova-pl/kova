@@ -3,6 +3,7 @@ package stage1.verify.z3_scheduler
 import stage1.storage.vec.{DomainVec}
 import stage1.verify.smt_emit.{SmtParamInfo}
 import stage1.verify.z3_runner.{bounded_script, CounterexampleBinding, Z3RunResult, VcDeadline, VERIFY_STATUS_TIMEOUT, VERIFY_STATUS_SOLVER_ERROR, z3_run_with_deadline}
+import std.sync.{Mutex}
 import std.task.{TaskMgr}
 import std.time.{Deadline}
 import std.text.{byte_at, byte_len, contains, find_byte_offset}
@@ -125,43 +126,101 @@ pub fn dispatch(solver: String, job: SolverJob, mut deadline: VcDeadline, budget
     return z3_run_with_deadline(solver, script, job.needs_model, job.params, deadline, job.definitions, job.shrink)
 }
 
-// A cursor admits one job per lane from a read-only batch. No producer
-// mutates a worker's queue or publishes a partially written result.
-struct Lane {
-    queue: DomainVec[i64],
-    start: i64,
-    stride: i64,
-    end: i64,
-    budget: SolverClassBudget,
+struct Pending {
+    index: i64,
+    admitted_ns: i64,
+    class_id: i64,
 }
 
-fn run_lane(solver: String, jobs: DomainVec[SolverJob], lane: Lane, timeout_ms: i64,
-    slots: DomainVec[Option[Z3RunResult]], start_ns: i64) -> void {
-    let mut pos = lane.start
-    while pos < lane.end {
-        let job = jobs.index_get(lane.queue.index_get(pos))
-        let b = lane.budget
+struct ClassQueue {
+    budget: SolverClassBudget,
+    pending: DomainVec[Pending],
+    cursor: i64 = 0,
+    running: i64 = 0,
+}
+
+struct Admission {
+    classes: DomainVec[i64],
+    queues: DomainVec[ClassQueue],
+    memory_limit: i64,
+    turn: i64 = 0,
+    memory: i64 = 0,
+    running: i64 = 0,
+    peak_memory: i64 = 0,
+    peak_running: i64 = 0,
+}
+
+// Cursors scan immutable input metadata. Only pending entries age.
+fn refill(classes: DomainVec[i64], q: i64, mut queue: ClassQueue) -> void {
+    while queue.pending.len() < queue.budget.max_pending && queue.cursor < classes.len() {
+        let index = queue.cursor
+        queue.cursor += 1
+        if classes.index_get(index) == q {
+            queue.pending.push(Pending { index: index, admitted_ns: Instant.now().as_ns(), class_id: q })
+        }
+    }
+}
+
+// Release the previous reservation and claim the next job atomically.
+// Skip blocked classes in the 5:2:1 rotation. Never hold the lock during I/O.
+fn claim(mut state: Admission, previous: i64) -> Option[Pending] {
+    if previous >= 0 {
+        let mut done = state.queues.index_get(previous)
+        done.running -= 1
+        state.memory -= done.budget.memory_mib
+        state.running -= 1
+        let _ = state.queues.set(previous, done)
+    }
+    for step in 0..8 {
+        let turn = (state.turn + step) % 8
+        let q: i64 = if turn < 5 { 0 } else if turn < 7 { 1 } else { 2 }
+        let mut queue = state.queues.index_get(q)
+        let b = queue.budget
+        if queue.running >= b.max_running || b.memory_mib > state.memory_limit - state.memory { continue }
+        let Some(job) = queue.pending.remove(0) else { continue }
+        queue.running += 1
+        refill(state.classes, q, mut queue)
+        let _ = state.queues.set(q, queue)
+        state.turn = (turn + 1) % 8
+        state.memory += b.memory_mib
+        state.running += 1
+        if state.memory > state.peak_memory { state.peak_memory = state.memory }
+        if state.running > state.peak_running { state.peak_running = state.running }
+        return Some(job)
+    }
+    return None
+}
+
+fn run_lane(solver: String, jobs: DomainVec[SolverJob], gate: Mutex[Admission], timeout_ms: i64,
+    slots: DomainVec[Option[Z3RunResult]], budgets: DomainVec[SolverClassBudget]) -> void {
+    let mut previous: i64 = -1
+    while true {
+        let released = previous
+        let next = gate.with_lock[Option[Pending]](|mut state| -> Option[Pending] {
+            return claim(mut state, released)
+        })
+        let Some(entry) = next else { return }
+        previous = entry.class_id
+        let job = jobs.index_get(entry.index)
+        let b = budgets.index_get(previous)
         let ms = if timeout_ms < b.solve_ms { timeout_ms } else { b.solve_ms }
-        let waited = (Instant.now().as_ns() - start_ns) / 1000000
+        let waited = (Instant.now().as_ns() - entry.admitted_ns) / 1000000
         if waited >= b.queue_ms {
             let timeout = Z3RunResult { status: VERIFY_STATUS_TIMEOUT, raw_verdict: "queue_timeout",
                 raw_output: "", error_msg: "solver queue deadline exceeded", elapsed_ms: waited,
                 counterexample: DomainVec[CounterexampleBinding].new() }
             let _ = slots.set(job.ordinal, Some(timeout))
-            pos += lane.stride
             continue
         }
         let mut deadline = VcDeadline.new(ms)
         let result = dispatch(solver, job, mut deadline, b)
         let _ = slots.set(job.ordinal, Some(result))
-        pos += lane.stride
     }
 }
 
 pub fn schedule(solver: String, timeout_ms: i64, config: SolverSchedulerConfig,
     jobs: DomainVec[SolverJob], mut stats: SolverTelemetry) -> Result[DomainVec[Z3RunResult], String] {
     if config.jobs < 1 || config.jobs > 8 { return Err("invalid solver concurrency") }
-    let start = Instant.now().as_ns()
     let slots = DomainVec[Option[Z3RunResult]].new()
     // Slots own all published buffers until the complete batch transfers.
     let mut transferred = false
@@ -173,12 +232,8 @@ pub fn schedule(solver: String, timeout_ms: i64, config: SolverSchedulerConfig,
         }
         slots.drop()
     }
-    let queues = DomainVec[DomainVec[i64]].new()
-    defer {
-        for queue in queues { queue.drop() }
-        queues.drop()
-    }
-    for i in 0..3 { queues.push(DomainVec[i64].new()) }
+    let classes = DomainVec[i64].new()
+    defer classes.drop()
     let seen = DomainVec[bool].new()
     defer seen.drop()
     for i in 0..jobs.len() { seen.push(false); slots.push(None) }
@@ -192,7 +247,7 @@ pub fn schedule(solver: String, timeout_ms: i64, config: SolverSchedulerConfig,
         let mut q: i64 = 0
         if let SolverClass.Expensive = class { q = 2 }
         if let SolverClass.Structural = class { q = 1 }
-        queues.index_get(q).push(i)
+        classes.push(q)
     }
     let budgets = DomainVec[SolverClassBudget].new()
     defer budgets.drop()
@@ -203,69 +258,38 @@ pub fn schedule(solver: String, timeout_ms: i64, config: SolverSchedulerConfig,
         if b.memory_mib < 1 || b.memory_mib > config.total_memory_mib || b.max_running < 1 ||
             b.max_pending < 1 || b.solve_ms < 1 || b.rlimit < 1 { return Err("invalid solver budget") }
     }
+    let queues = DomainVec[ClassQueue].new()
+    defer {
+        for queue in queues { queue.pending.drop() }
+        queues.drop()
+    }
+    for q in 0..3 {
+        let mut queue = ClassQueue { budget: budgets.index_get(q), pending: DomainVec[Pending].new() }
+        refill(classes, q, mut queue)
+        queues.push(queue)
+    }
+    let gate = Mutex[Admission].new(Admission { classes: classes, queues: queues, memory_limit: config.total_memory_mib })
+    defer gate.destroy()
     let manager = TaskMgr.isolated(config.jobs, config.jobs)
     defer manager.destroy()
-    // Reserve one lane per nonempty class before distributing spare capacity.
-    // At low concurrency use a bounded 5:2:1 round, rotating the first class.
-    let mut first: i64 = 0
-    let offsets = DomainVec[i64].new()
-    defer offsets.drop()
-    for i in 0..3 { offsets.push(0) }
-    while true {
-        let mut running: i64 = 0
-        let mut memory: i64 = 0
-        let counts = DomainVec[i64].new()
-        defer counts.drop()
-        for i in 0..3 { counts.push(0) }
-        for pass in 0..config.jobs {
-            for j in 0..3 {
-                let q = (first + j) % 3
-                let b = budgets.index_get(q)
-                if running >= config.jobs || b.memory_mib > config.total_memory_mib - memory ||
-                    pass >= b.max_running || pass >= b.max_pending ||
-                    pass + offsets.index_get(q) >= queues.index_get(q).len() { continue }
-                memory += b.memory_mib
-                let _ = counts.set(q, pass + 1)
-                running += 1
-            }
-        }
-        if running == 0 { break }
-        let mut all_active = true
-        for q in 0..3 {
-            if counts.index_get(q) == 0 && offsets.index_get(q) < queues.index_get(q).len() { all_active = false }
-        }
-        let work = DomainVec[Lane].new()
-        defer work.drop()
-        for q in 0..3 {
-            let count = counts.index_get(q)
-            let b = budgets.index_get(q)
-            let queue = queues.index_get(q)
-            let begin = offsets.index_get(q)
-            let weight: i64 = if q == 0 { 5 } else if q == 1 { 2 } else { 1 }
-            let end = if all_active || begin + weight > queue.len() { queue.len() } else { begin + weight }
-            for lane in 0..count {
-                work.push(Lane { queue: queue, start: begin + lane, end: end, stride: count, budget: b })
-            }
-            if count > 0 { let _ = offsets.set(q, end) }
-        }
-        if work.len() > stats.max_running { stats.max_running = work.len() }
-        if memory > stats.peak_reserved_mib { stats.peak_reserved_mib = memory }
-        let mut admitted = true
-        for lane in work {
-            let path = solver
-            let inputs = jobs
-            let outputs = slots
-            let timeout = timeout_ms
-            let epoch = start
-            manager.spawn(move || {
-                run_lane(path, inputs, lane, timeout, outputs, epoch)
-            }) catch { admitted = false; break }
-        }
-        // Join even on partial admission before releasing the queue storage.
-        if !manager.join(Deadline.none()) { return Err("solver worker failed") }
-        if !admitted { return Err("solver worker admission failed") }
-        first = (first + 1) % 3
+    let mut admitted = true
+    for i in 0..config.jobs {
+        if i >= jobs.len() { break }
+        let path = solver
+        let inputs = jobs
+        let outputs = slots
+        let timeout = timeout_ms
+        let shared = gate
+        let limits = budgets
+        manager.spawn(move || {
+            run_lane(path, inputs, shared, timeout, outputs, limits)
+        }) catch { admitted = false; break }
     }
+    if !manager.join(Deadline.none()) { return Err("solver worker failed") }
+    if !admitted { return Err("solver worker admission failed") }
+    let summary = gate.get()
+    if summary.peak_running > stats.max_running { stats.max_running = summary.peak_running }
+    if summary.peak_memory > stats.peak_reserved_mib { stats.peak_reserved_mib = summary.peak_memory }
     let results = DomainVec[Z3RunResult].new()
     for slot in slots {
         let Some(result) = slot else { results.drop(); return Err("missing solver result") }

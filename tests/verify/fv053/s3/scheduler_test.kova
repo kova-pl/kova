@@ -99,3 +99,31 @@ fn queue_timeout() {
     assert_eq(results.index_get(0).raw_verdict, "queue_timeout")
     assert_eq(results.index_get(1).counterexample.index_get(0).value, "true")
 }
+
+@test("one worker admits six cheap jobs incrementally around a slow expensive job")
+fn incremental_admission() {
+    let solver = env_get("S3_SOLVER") ?? ""
+    let params = DomainVec[SmtParamInfo].new()
+    defer params.drop()
+    let jobs = DomainVec[SolverJob].new()
+    defer jobs.drop()
+    for i in 0..7 {
+        let tag = if i == 6 { "(assert (forall ((x Bool)) x))" } else { "(assert true)" }
+        jobs.push(SolverJob { ordinal: i, smt2: "; " + fmt_i64(20 + i) + "\n" + tag + "\n(check-sat)\n",
+            params: params, needs_model: false, definitions: "", shrink: false })
+    }
+    let mut config = scheduler_config(1)
+    config.cheap.max_pending = 1
+    config.cheap.queue_ms = 350
+    let pool = z3_pool_open(z3_pool_config(solver, "fixture", "test", 1, 3000))
+    let mut stats = solver_telemetry()
+    let results = run_solver_batch(pool, config, jobs, mut stats) catch { assert(false); return }
+    defer results.drop()
+    defer { for result in results { result.destroy() } }
+    assert_eq(stats.launched, 6)
+    assert_eq(stats.completed, 7)
+    assert_eq(stats.timed_out, 1)
+    for i in 0..7 {
+        assert_eq(results.index_get(i).raw_verdict, if i == 5 { "queue_timeout" } else { "sat" })
+    }
+}
