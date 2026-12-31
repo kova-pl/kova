@@ -1,0 +1,58 @@
+"""Build Kova harnesses and exercise the compiler's real CBPIR producer."""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+KOVA = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
+
+
+class Slice(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(dir=os.environ.get("KOVA_TEST_TMPDIR"))
+        self.addCleanup(scratch.cleanup)
+        self.work = Path(scratch.name)
+
+    def invoke(self, *args, cgus=1):
+        result = subprocess.run(
+            args, cwd=self.work, capture_output=True, timeout=270,
+            env=dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KEEL_SOURCE_ROOT=str(ROOT),
+                     KOVA_CGU_JOBS="2", KOVA_CGU_COUNT=str(cgus)),
+        )
+        self.assertEqual(result.returncode, 0, (result.stdout + result.stderr)[-4000:])
+        return result.stdout.strip()
+
+    def harness(self, name):
+        exe = self.work / name
+        self.invoke(KOVA, "build", "--opt=0", HERE / f"{name}.kova", "-o", exe)
+        return exe
+
+    def test_modules(self):
+        for name in ("catalog", "codec", "merge", "clustering"):
+            with self.subTest(name=name):
+                output = self.invoke(self.harness(name))
+                if name == "merge":
+                    self.assertEqual(output, (HERE / "bridge.kpgo.hex").read_bytes().strip())
+
+    def test_emitted(self):
+        exe = self.harness("emitted")
+        src = (ROOT / "tests/pgo/use.kova").read_text()
+        self.assertIn("x ^ 7", src)
+
+        def digest(text, n):
+            (self.work / "input.kova").write_text(text)
+            self.invoke(KOVA, "build", "input.kova", "--emit-cbpir", "input.pir", "-o", "app", cgus=n)
+            return self.invoke(exe)
+
+        reference = digest(src, 1)
+        self.assertEqual(len(reference), 64)
+        for n in (2, 8, 32):
+            self.assertEqual(reference, digest("// shifted debug spans\n\n" + src, n))
+        self.assertNotEqual(reference, digest(src.replace("x ^ 7", "x ^ 8"), 1))
+
+
+if __name__ == "__main__":
+    unittest.main()
