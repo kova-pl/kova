@@ -158,6 +158,47 @@ class Feedback(unittest.TestCase):
         self.assertEqual(json.loads(files[-1].read_text())["overall"]["matched_fns"], 1)
         self.assertFalse(list(self.work.glob(".kova-stage-*")))
 
+    def test_imported_source_alias(self):
+        module = self.work / "helper.kova"
+        source = b"package helper\npub fn value() -> i32 { return 0 }\n"
+        module.write_bytes(source)
+        (self.work / "app.kova").write_text(
+            "package app\nimport helper.{value}\nfn main() -> i32 { return value() }\n")
+        alias = self.work / "alias.map"
+        os.link(module, alias)
+        for dest in (module, alias):
+            with self.subTest(dest=dest):
+                self.invoke(KOVA, "build", "app.kova", "--pgo-map", dest, "-o", "app",
+                            error="output aliases input")
+                self.assertEqual(module.read_bytes(), source)
+                self.assertTrue(module.samefile(alias))
+                self.assertFalse((self.work / "app").exists())
+                self.assertFalse((self.work / "app.kova_sym").exists())
+                self.assertFalse(list(self.work.glob(".kova-stage-*")))
+
+    def test_bundle_rollback(self):
+        profile = self.capture(self.build_map())
+        (self.work / "reports").mkdir()
+        report = self.work / "reports/match.json"
+        report.write_bytes(b"previous report")
+        old = {p: (p.read_bytes(), p.stat().st_ino) for p in
+               (self.work / "app", self.work / "app.kova_sym", self.work / "app.map", report)}
+        # The final CBPIR destination conflicts after the executable, symbols,
+        # report and map have all been installed.
+        conflict = self.work / "catalog"
+        conflict.mkdir()
+        (conflict / "keep").write_bytes(b"untouched")
+        for dest in ("app.map", "new.map"):
+            self.invoke(KOVA, "build", "app.kova", "--pgo-use", profile, "--pgo-report", report,
+                        "--pgo-map", dest, "--emit-cbpir", conflict, "-o", "app",
+                        error="conflicting destination")
+            for path, snapshot in old.items():
+                self.assertEqual((path.read_bytes(), path.stat().st_ino), snapshot, path)
+            self.assertFalse((self.work / "new.map").exists())
+            self.assertEqual((conflict / "keep").read_bytes(), b"untouched")
+            self.assertFalse(list(self.work.rglob(".kova-stage-*")))
+            self.invoke(self.work / "app")
+
     def test_aliases(self):
         (self.work / "sub").mkdir()
         names = ["./result.kpgo", "sub/../result.kpgo"]

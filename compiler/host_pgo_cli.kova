@@ -1,7 +1,7 @@
 //! Offline profile operations. Never publish an unchecked or partially reduced file.
 package kova_stage1
 
-import kova_query_build.{qbuild_make_staged_output, qbuild_cleanup_staged_dir, qbuild_publish_pgo}
+import kova_query_build.{PgoArtifact, pgo_alias, qbuild_make_staged_output, qbuild_cleanup_staged_dir, qbuild_publish_pgo}
 import kova_obs_pgo_map.{kova_obs_pgo_map}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.pgo.kpgo_codec_v2.{Target}
@@ -21,13 +21,10 @@ import driver_stdio
 import driver_verify.{replay_remove_tree}
 import kova_s1_driver.{stage1_dispatch_compiler}
 import host_frontend_cache.{hfc_read_bytes, hfc_canonical}
-import runtime_abi.{keel_make_temp_dir, host_weak_path, host_path_join, host_path_dirname}
+import runtime_abi.{keel_make_temp_dir, host_path_join, host_path_dirname}
 import session_config.{compile_session_config_resolve}
 import llvm_lower_link.{host_llvm_default_roots_for, lil_find_native_runtime_libs_for}
 import stage1.pgo.kpgo_catalog.{kpgo_add_runtime}
-import host_platform.{host_os}
-import kova_query_model.{query_stat_file, query_stat_same_identity}
-import std.text.{to_lower}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.artifact.{publish_profile}
@@ -201,18 +198,6 @@ pub fn host_pgo_cli(argv: DomainVec[String]) -> Option[i64] {
     return Some(0)
 }
 
-fn pgo_alias(a: String, b: String) -> bool {
-    if a == "" || b == "" { return false }
-    if a == b { return true }
-    // Resolve symlinked parents even before a destination has a leaf.
-    let x = host_weak_path(a)
-    let y = host_weak_path(b)
-    if x == y { return true }
-    let os = host_os()
-    if (os == "windows" || os == "macos" || os == "darwin") && to_lower(x) == to_lower(y) { return true }
-    return query_stat_same_identity(query_stat_file(x), query_stat_file(y))
-}
-
 fn pgo_runtime_path(plan: DriverCommandPlan, required: bool) -> Result[String, String] {
     if let Some(path) = driver_option(plan, "--pgo-runtime-catalog") {
         return Ok(driver_session_path(plan.session.cwd, path))
@@ -223,9 +208,7 @@ fn pgo_runtime_path(plan: DriverCommandPlan, required: bool) -> Result[String, S
     return Ok(host_path_join(host_path_dirname(libs.full), "kpgo/train/runtime.kpgo"))
 }
 
-fn pgo_check_paths(plan: DriverCommandPlan, output: String, roots: String) -> Result[void, String] {
-    let outputs = DomainVec[String].new()
-    defer outputs.drop()
+fn pgo_check_paths(plan: DriverCommandPlan, output: String, roots: String, outputs: DomainVec[String]) -> Result[void, String] {
     let inputs = DomainVec[String].new()
     defer inputs.drop()
     let cwd = plan.session.cwd
@@ -259,6 +242,19 @@ fn pgo_check_paths(plan: DriverCommandPlan, output: String, roots: String) -> Re
     return Ok(void)
 }
 
+fn pgo_stage_file(files: DomainVec[PgoArtifact], dest: String, data: String) -> Result[void, String] {
+    let (stage, tmp) = qbuild_make_staged_output(dest, "pgo")?
+    files.push(PgoArtifact { stage: stage, dest: dest })
+    return pgo_publish(tmp, data)
+}
+
+fn pgo_cleanup(stage: String, retained: DomainVec[String]) {
+    for i in 0..retained.len() {
+        if retained.index_get(i) == stage { return }
+    }
+    qbuild_cleanup_staged_dir(stage)
+}
+
 // The driver already has an entry-package CBPIR export path. Reuse the
 // artifact from this compilation, including cache hits, then join final RVAs.
 pub fn pgo_build(mut plan: DriverCommandPlan, compile: fn(DriverCommandPlan) -> i64) -> Result[i64, String] {
@@ -278,7 +274,10 @@ pub fn pgo_build(mut plan: DriverCommandPlan, compile: fn(DriverCommandPlan) -> 
     let output = driver_session_path(cwd, driver_output_path(plan))
     let path = driver_session_path(cwd, map)
     let result = driver_session_path(cwd, report)
-    pgo_check_paths(plan, output, roots)?
+    let outputs = DomainVec[String].new()
+    defer outputs.drop()
+    pgo_check_paths(plan, output, roots, outputs)?
+    plan.pgo_outputs = Some(outputs)
     let mut bundle = ""
     if roots != "" {
         bundle = read_raw(roots) catch { return Err("kpgo: runtime coverage unavailable, cannot read " + roots) }
@@ -313,7 +312,14 @@ pub fn pgo_build(mut plan: DriverCommandPlan, compile: fn(DriverCommandPlan) -> 
         }
     }
     let (stage, tmp) = qbuild_make_staged_output(output, "pgo")?
-    defer qbuild_cleanup_staged_dir(stage)
+    let extras = DomainVec[PgoArtifact].new()
+    defer extras.drop()
+    let retained = DomainVec[String].new()
+    defer retained.drop()
+    defer {
+        pgo_cleanup(stage, retained)
+        for i in 0..extras.len() { pgo_cleanup(extras.index_get(i).stage, retained) }
+    }
     plan.output = tmp
     plan.output_specified = true
     plan.options.push(DriverOption { name: "-o", value: tmp })
@@ -333,10 +339,10 @@ pub fn pgo_build(mut plan: DriverCommandPlan, compile: fn(DriverCommandPlan) -> 
     if map != "" {
         wire = kova_obs_pgo_map(read_raw(tmp)?, read_raw(tmp + ".kova_sym")?, cat, target)?
     }
-    if cbpir != "" { pgo_publish(cbpir, read_raw(catalog)?)? }
-    if report != "" { pgo_publish(result, json + "\n")? }
-    if map != "" { pgo_publish(path, wire)? }
-    qbuild_publish_pgo(stage, tmp, output)?
+    if report != "" { pgo_stage_file(extras, result, json + "\n")? }
+    if map != "" { pgo_stage_file(extras, path, wire)? }
+    if cbpir != "" { pgo_stage_file(extras, cbpir, read_raw(catalog)?)? }
+    qbuild_publish_pgo(stage, tmp, output, extras, retained)?
     return Ok(0)
 }
 

@@ -7,6 +7,7 @@
 package kova_stage1
 
 import std.fs.{OsFs}
+import std.text.{to_lower}
 import llvm_ir_tv.{tv_resolve_effective_target}
 import stage1.pgo.kpgo_catalog.{kpgo_target}
 import stage1.pgo.kpgo_codec_v2.{Profile, kpgo_encode_v2}
@@ -2562,6 +2563,18 @@ fn qbuild_output_lock_release(lk: QbuildOutputLock) -> void {
     lk.fs.destroy()
 }
 
+pub fn pgo_alias(a: String, b: String) -> bool {
+    if a == "" || b == "" { return false }
+    if a == b { return true }
+    // Resolve symlinked parents even before a destination has a leaf.
+    let x = host_weak_path(a)
+    let y = host_weak_path(b)
+    if x == y { return true }
+    let os = host_os()
+    if (os == "windows" || os == "macos" || os == "darwin") && to_lower(x) == to_lower(y) { return true }
+    return query_stat_same_identity(query_stat_file(x), query_stat_file(y))
+}
+
 pub fn qbuild_make_staged_output(output: String, link_fp: String) -> Result[(String, String), String] {
     let parent_raw = scan_path_dirname(output)
     let parent = if str_eq(parent_raw, "") { "." } else { parent_raw }
@@ -2676,19 +2689,75 @@ fn qbuild_atomic_install_output(stage_dir: String, tmp_out: String, output: Stri
     return Ok(None)
 }
 
-// Report builds validate the staged binary and its catalog before this
-// final swap. Use the same canonical lock as ordinary native links.
-pub fn qbuild_publish_pgo(stage: String, tmp: String, output: String) -> Result[void, String] {
+pub struct PgoArtifact {
+    pub stage: String,
+    pub dest: String,
+    pub directory: bool = false,
+    pub remove_only: bool = false,
+}
+
+// The bundle has at most six entries. Each frame holds its directory open
+// until all later installs succeed, or unwinds its own change in reverse.
+fn qbuild_swap_pgo(files: DomainVec[PgoArtifact], i: i64, retained: DomainVec[String]) -> Result[void, String] {
+    if i == files.len() { return Ok(void) }
+    let file = files.index_get(i)
+    let parent = scan_path_dirname(file.stage)
+    let fs = OsFs.open(if parent == "" { "." } else { parent }) catch {
+        return Err("kpgo: cannot open output directory for " + file.dest)
+    }
+    defer fs.destroy()
+    let name = scan_path_basename(file.dest)
+    let prefix = scan_path_basename(file.stage) + "/"
+    let src = prefix + name
+    let backup = prefix + ".previous-" + i64_text(i)
+    let existing = fs.exists(name)
+    if existing {
+        if fs.is_dir(name) != file.directory || fs.exists(backup) {
+            return Err("kpgo: conflicting destination: " + file.dest)
+        }
+        fs.rename(name, backup) catch { return Err("kpgo: cannot back up " + file.dest) }
+    }
+    let mut failure = ""
+    if !file.remove_only {
+        fs.rename(src, name) catch { failure = "kpgo: cannot install " + file.dest }
+    }
+    if failure == "" {
+        qbuild_swap_pgo(files, i + 1, retained) catch err { failure = err }
+        if failure == "" { return Ok(void) }
+        if !file.remove_only {
+            fs.rename(name, src) catch {
+                fs.remove_all(name) catch { failure = failure + "; cannot remove " + file.dest }
+            }
+        }
+    }
+    if existing {
+        fs.rename(backup, name) catch {
+            retained.push(file.stage)
+            return Err(failure + "; recover " + file.dest + " from " + host_path_join(parent, backup))
+        }
+    }
+    return Err(failure)
+}
+
+// Keep the ordinary native link lock through both publication and rollback.
+pub fn qbuild_publish_pgo(stage: String, tmp: String, output: String, extras: DomainVec[PgoArtifact],
+                          retained: DomainVec[String]) -> Result[void, String] {
     let lock = qbuild_output_lock_acquire(qbuild_canonical_output_path(output))?
     defer qbuild_output_lock_release(lock)
+    let built = query_stat_file(tmp)
+    if !built.exists || built.size <= 0 { return Err("linked output missing: " + tmp) }
     let suffix = if host_os() == "macos" || host_os() == "darwin" { ".dSYM" } else { ".debug" }
     let debug = scan_dir_exists(tmp + suffix) || scan_file_exists(tmp + suffix)
     let symbols = scan_file_exists(tmp + ".kova_sym")
-    if debug { qbuild_install_staged_sidecar(stage, output)? }
-    if symbols { qbuild_install_staged_sym(stage, tmp, output)? }
-    let _ = qbuild_atomic_install_output(stage, tmp, output)?
+    let files = DomainVec[PgoArtifact].new()
+    defer files.drop()
+    if debug { files.push(PgoArtifact { stage: stage, dest: output + suffix, directory: suffix == ".dSYM" }) }
+    files.push(PgoArtifact { stage: stage, dest: output + ".kova_sym", remove_only: !symbols })
+    files.push(PgoArtifact { stage: stage, dest: output })
+    files.extend(extras)
+    qbuild_swap_pgo(files, 0, retained)?
     if symbols { kova_obs_index_header(output, if debug { suffix } else { "" }) }
-    else { kova_obs_emit_symbols(output, "off") }
+    else { kova_obs_clear_index(output) }
     return Ok(void)
 }
 
@@ -5557,6 +5626,17 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             return 1
         }
         return qbuild_err(err_msg)
+    }
+    // Check the original destinations before emitting even auxiliary files.
+    if let Some(outputs) = plan.pgo_outputs {
+        for fi in 0..db.files.len() {
+            let source = db.files.index_get(fi).path
+            if starts_with(source, "<sysroot>:") { continue }
+            for oi in 0..outputs.len() {
+                let dest = outputs.index_get(oi)
+                if pgo_alias(dest, source) { return qbuild_err("kpgo: output aliases input: " + dest) }
+            }
+        }
     }
     let abi_target = qbuild_resolve_direct_triple(target_triple)
     let mut package_abi = ""
