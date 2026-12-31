@@ -670,7 +670,7 @@ fn qbuild_resolve_cgu_options(cfg: QbuildBackendConfig, defined_fns: i64) -> (Cb
     let mut cgu_opts = CbpirCguOptions.defaults()
     cgu_opts.mode = CBPIR_CGU_MODE_AUTO
     cgu_opts.optimize = cfg.opt_level > 0
-    cgu_opts.release_nonlto = cfg.opt_level >= 2 && !cfg.self_link && !cfg.release_symbols && !cfg.shared && !cfg.export_only
+    cgu_opts.release_nonlto = cfg.opt_level >= 2 && !cfg.release_symbols && !cfg.shared && !cfg.export_only
     cgu_opts.balance_bodies = cgu_opts.optimize && cgu_opts.release_nonlto
     cgu_opts.shared_library = cfg.shared
     let env_cgus = if cfg.env.cgu_count > 0 { i64_text(cfg.env.cgu_count) } else { "" }
@@ -737,7 +737,7 @@ fn qbuild_lower_view_to_cas(cfg: QbuildBackendConfig, pkg_name: String,
     let owner_digest = qbuild_body_neutral_owner_digest(cbpir_bytes)
     while si < shards.len() {
         let sh = shards.index_get(si)
-        let fn_dig = cbpir_shard_body_digest(view, sh)?
+        let fn_dig = qbuild_shard_body_digest_scoped(view, sh)?
         let subset = if sh.shard_id == QBUILD_MONO_SHARD {
             let ids = buf_new()
             defer { unsafe { keel_buf_free(ids) } }
@@ -4211,12 +4211,62 @@ fn qbuild_exec_shard_tasks_parallel(cfg: QbuildBackendConfig, tasks: DomainVec[Q
     return Ok(void)
 }
 
+fn qbuild_shard_body_digest_scoped(view: CbpirView, sh: CbpirCguShard) -> Result[u64, String] {
+    let dig_arena = ScopeArena.new_pass("qbuild.shard.digest")
+    let mut ok = false
+    let mut digest: u64 = 0
+    let mut err_raw = ""
+    with (mem: dig_arena.mgr()) {
+        match cbpir_shard_body_digest(view, sh) {
+            Ok(d) => { ok = true; digest = d },
+            Err(e) => { ok = false; err_raw = e },
+        }
+    }
+    let err_out = if ok { "" } else { copy_string(err_raw) }
+    if ok { return Ok(digest) }
+    return Err(err_out)
+}
+
 fn qbuild_check_abi(table: DomainMap[String, String], cfg: QbuildBackendConfig,
                     blob: DomainBytes, entry: bool, sharded: bool) -> Result[void, String] {
-    return abi_consistency_gate(table, lil_bytes_addr(blob), blob.len(), AbiOptions {
-        target: qbuild_resolve_direct_triple(cfg.target_triple), optimized: cfg.opt_level > 0,
-        shared: cfg.shared, sharded: sharded, export_only: cfg.export_only, package_object: !entry
-    })
+    let abi_arena = ScopeArena.new_pass("qbuild.abi")
+    let mut ok = true
+    let mut err_raw = ""
+    let mut local_opt: Option[DomainMap[String, String]] = None
+    with (mem: abi_arena.mgr()) {
+        let local = DomainMap[String, String].new()
+        local_opt = Some(local)
+        match abi_consistency_gate(local, lil_bytes_addr(blob), blob.len(), AbiOptions {
+            target: qbuild_resolve_direct_triple(cfg.target_triple), optimized: cfg.opt_level > 0,
+            shared: cfg.shared, sharded: sharded, export_only: cfg.export_only, package_object: !entry
+        }) {
+            Ok(_) => { ok = true },
+            Err(e) => { ok = false; err_raw = e },
+        }
+    }
+    if ok {
+        if let Some(local) = local_opt {
+            let n = local.iter_len()
+            let mut i: i64 = 0
+            while i < n {
+                let ent = local.iter_get(i)
+                if let Some(old) = table.get(ent.key) {
+                    if old != ent.value {
+                        ok = false
+                        err_raw = "abi_consistency_gate: ABI mismatch for " + ent.key +
+                            " caller fingerprint [" + old + "] vs callee fingerprint [" + ent.value + "]"
+                        break
+                    }
+                } else {
+                    let _ = table.insert(copy_string(ent.key), copy_string(ent.value))
+                }
+                i += 1
+            }
+        }
+    }
+    let err_out = if ok { "" } else { copy_string(err_raw) }
+    if ok { return Ok(void) }
+    return Err(err_out)
 }
 
 fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: QbuildBackendConfig,
@@ -4271,7 +4321,13 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
     }
 
     let t_reach0 = unsafe { keel_monotonic_now_ns() }
-    let reach = cbpir_compute_whole_program_reachability(views, is_entries, is_test_cmd)?
+    // Keep the result in its own region until the last shard has consumed it.
+    // Copy errors into the caller's region before unwinding.
+    let reach_region = ScopeArena.new_package("qbuild.reachability")
+    let reach_result = with (mem: reach_region.mgr()) {
+        cbpir_compute_whole_program_reachability(views, is_entries, is_test_cmd)
+    }
+    let reach = reach_result catch err { return Err(copy_string(err)) }
     let reach_us = (unsafe { keel_monotonic_now_ns() } - t_reach0) / 1000
     if cfg.session.cgu_timings {
         let _ = stage1_stderr(
@@ -4338,7 +4394,7 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
         let mut si: i64 = 0
         while si < shard_count {
             let sh = shards.index_get(si)
-            let fn_dig = cbpir_shard_body_digest(views.index_get(pi), sh)?
+            let fn_dig = qbuild_shard_body_digest_scoped(views.index_get(pi), sh)?
             let mono = sh.shard_id == QBUILD_MONO_SHARD
             let key = if mono {
                 let subset = buf_new()
@@ -4455,7 +4511,7 @@ fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecR
                 while si2 < expected_shards.len() {
                     let sh = expected_shards.index_get(si2)
                     if sh.shard_id == h.cgu_index {
-                        sh_digest = cbpir_shard_body_digest(view, sh)?
+                        sh_digest = qbuild_shard_body_digest_scoped(view, sh)?
                         mono = sh.shard_id == QBUILD_MONO_SHARD
                         if mono {
                             let ids = buf_new()
