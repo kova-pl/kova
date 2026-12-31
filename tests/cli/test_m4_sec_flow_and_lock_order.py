@@ -325,6 +325,216 @@ pub fn main() -> i64 {
             self.assertIn("E0296", combined)
             self.assertIn("[std.check.sec_flow]", combined)
 
+    def test_sec_flow_branch_join_if_without_and_with_else(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="m4_sec_flow_branch_") as td:
+            root = Path(td)
+            bad = root / "if_no_else.kova"
+            bad.write_text(
+                """package main
+
+import std.check.sec_flow.{untrusted, sanitizes, sink}
+
+@sanitizes
+fn clean(s: String) -> String { return s }
+
+@untrusted
+fn read_query() -> String { return "SELECT 1" }
+
+@sink(kind: "sql")
+fn exec_sql(q: String) -> void { let _ = q.len() }
+
+pub fn handle(flag: bool) -> void {
+    let mut q = read_query()
+    if flag {
+        q = clean(q)
+    }
+    exec_sql(q)
+}
+
+pub fn main() -> i64 {
+    handle(true)
+    return 0
+}
+""",
+                encoding="utf-8",
+            )
+            res_bad = self._run_kova(["check", str(bad)], root)
+            self.assertNotEqual(res_bad.returncode, 0, f"expected E0296 without else, got: {res_bad.stdout}\n{res_bad.stderr}")
+            self.assertIn("E0296", res_bad.stdout + res_bad.stderr)
+
+            good = root / "if_both_sanitized.kova"
+            good.write_text(
+                """package main
+
+import std.check.sec_flow.{untrusted, sanitizes, sink}
+
+@sanitizes
+fn clean_a(s: String) -> String { return s }
+
+@sanitizes
+fn clean_b(s: String) -> String { return s }
+
+@untrusted
+fn read_query() -> String { return "SELECT 1" }
+
+@sink(kind: "sql")
+fn exec_sql(q: String) -> void { let _ = q.len() }
+
+pub fn handle(flag: bool) -> void {
+    let mut q = read_query()
+    if flag {
+        q = clean_a(q)
+    } else {
+        q = clean_b(q)
+    }
+    exec_sql(q)
+}
+
+pub fn main() -> i64 {
+    handle(true)
+    return 0
+}
+""",
+                encoding="utf-8",
+            )
+            res_good = self._run_kova(["check", str(good)], root)
+            self.assertEqual(res_good.returncode, 0, f"expected both sanitized branches to pass, got: {res_good.stdout}\n{res_good.stderr}")
+
+    def test_sec_flow_multi_fact_combine_sanitized_and_raw(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="m4_sec_flow_combine_") as td:
+            root = Path(td)
+            good = root / "both_clean.kova"
+            good.write_text(
+                """package main
+
+import std.check.sec_flow.{untrusted, sanitizes, sink}
+
+@sanitizes
+fn clean_a(s: String) -> String { return s }
+
+@sanitizes
+fn clean_b(s: String) -> String { return s }
+
+@untrusted
+fn read_a() -> String { return "a" }
+
+@untrusted
+fn read_b() -> String { return "b" }
+
+@sink(kind: "sql")
+fn exec_sql(q: String) -> void { let _ = q.len() }
+
+pub fn handle() -> void {
+    let combined = clean_a(read_a()) + clean_b(read_b())
+    exec_sql(combined)
+}
+
+pub fn main() -> i64 {
+    handle()
+    return 0
+}
+""",
+                encoding="utf-8",
+            )
+            res_good = self._run_kova(["check", str(good)], root)
+            self.assertEqual(res_good.returncode, 0, f"expected clean_a(s1) + clean_b(s2) to pass, got: {res_good.stdout}\n{res_good.stderr}")
+
+            bad = root / "one_raw.kova"
+            bad.write_text(
+                """package main
+
+import std.check.sec_flow.{untrusted, sanitizes, sink}
+
+@sanitizes
+fn clean_a(s: String) -> String { return s }
+
+@untrusted
+fn read_a() -> String { return "a" }
+
+@untrusted
+fn read_raw() -> String { return "raw" }
+
+@sink(kind: "sql")
+fn exec_sql(q: String) -> void { let _ = q.len() }
+
+pub fn handle() -> void {
+    let combined = clean_a(read_a()) + read_raw()
+    exec_sql(combined)
+}
+
+pub fn main() -> i64 {
+    handle()
+    return 0
+}
+""",
+                encoding="utf-8",
+            )
+            res_bad = self._run_kova(["check", str(bad)], root)
+            self.assertNotEqual(res_bad.returncode, 0, f"expected E0296 for read_raw, got: {res_bad.stdout}\n{res_bad.stderr}")
+            combined = res_bad.stdout + res_bad.stderr
+            self.assertIn("E0296", combined)
+            self.assertIn("read_raw", combined)
+
+    def test_sec_flow_imported_same_method_name_distinct_receivers(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="m4_sec_flow_recv_") as td:
+            root = Path(td)
+            (root / "mod.kova").write_text("package app\n", encoding="utf-8")
+            (root / "other").mkdir()
+            (root / "other" / "methods.kova").write_text(
+                """package other
+
+import std.check.sec_flow.{sanitizes}
+
+pub struct Good {}
+pub struct Bad {}
+
+impl Good {
+    @sanitizes
+    pub fn clean(self, s: String) -> String { return s }
+}
+
+impl Bad {
+    pub fn clean(self, s: String) -> String { return s }
+}
+""",
+                encoding="utf-8",
+            )
+            bad = root / "main.kova"
+            bad.write_text(
+                """package main
+
+import std.check.sec_flow.{untrusted, sink}
+import other.{Good, Bad}
+
+@untrusted
+fn read_query() -> String { return "SELECT 1" }
+
+@sink(kind: "sql")
+fn exec_sql(q: String) -> void { let _ = q.len() }
+
+pub fn handle_bad(b: Bad) -> void {
+    exec_sql(b.clean(read_query()))
+}
+
+pub fn handle_good(g: Good) -> void {
+    exec_sql(g.clean(read_query()))
+}
+
+pub fn main() -> i64 {
+    handle_bad(Bad {})
+    handle_good(Good {})
+    return 0
+}
+""",
+                encoding="utf-8",
+            )
+            res = self._run_kova(["check", str(bad)], root)
+            self.assertNotEqual(res.returncode, 0, f"expected E0296 for Bad.clean, got: {res.stdout}\n{res.stderr}")
+            combined = res.stdout + res.stderr
+            self.assertIn("E0296", combined)
+            self.assertIn("handle_bad", combined)
+            self.assertNotIn("handle_good", combined)
+
     # Pre-existing compiler attribute parsing limitation: negative `@lock_order(rank: -N)`
     # literals (even `-5`) are parsed as `rank 0` before `std.check.lock_order` runs,
     # and `cc_parse_i64` (`compiler/kova_comptime_check.kova:254-284`) also overflows
