@@ -176,3 +176,63 @@ fn ulid_parse_format_and_generation_exact() {
     let gen = Ulid.generate() catch { assert(false); return }
     assert_eq(gen.to_string().len(), 26)
 }
+
+@test
+fn uuid_v7_and_ulid_clamp_48bit_timestamps_monotonically() {
+    let normal_ms: i64 = 1700000000000
+    let max_48: i64 = 281474976710655
+    let over_48: i64 = 281474976710656
+    let i64_min: i64 = -9223372036854775807 - 1
+    let i64_max: i64 = 9223372036854775807
+
+    let normal_uuid = Uuid.v7_at(normal_ms, 0, 0)
+    let normal_ulid = Ulid.from_parts(normal_ms, 0, 0)
+
+    // Negative timestamps saturate to 0 instead of wrapping to 48-bit high values
+    let neg_inputs: []i64 = [-1, -1000, i64_min]
+    let mut i: i64 = 0
+    while i < neg_inputs.len() {
+        let ts = neg_inputs[i]
+        let u = Uuid.v7_at(ts, 0, 0)
+        assert_eq(u.timestamp_ms() ?? -1, 0)
+        assert_eq(u.to_string(), "00000000-0000-7000-8000-000000000000")
+        assert_eq(u.cmp(normal_uuid), -1)
+
+        let l = Ulid.from_parts(ts, 0, 0)
+        assert_eq(l.timestamp_ms(), 0)
+        assert_eq(l.to_string(), "00000000000000000000000000")
+        assert_eq(l.cmp(normal_ulid), -1)
+        i += 1
+    }
+
+    // Overflowing (> 48-bit) timestamps saturate to 0xffffffffffff instead of wrapping to 0
+    let hi_inputs: []i64 = [max_48, over_48, i64_max]
+    i = 0
+    while i < hi_inputs.len() {
+        let ts = hi_inputs[i]
+        let u = Uuid.v7_at(ts, 0, 0)
+        assert_eq(u.timestamp_ms() ?? -1, max_48)
+        assert_eq(u.to_string(), "ffffffff-ffff-7000-8000-000000000000")
+        assert_eq(u.cmp(normal_uuid), 1)
+
+        let l = Ulid.from_parts(ts, 0, 0)
+        assert_eq(l.timestamp_ms(), max_48)
+        assert_eq(l.to_string(), "7ZZZZZZZZZ0000000000000000")
+        assert_eq(l.cmp(normal_ulid), 1)
+        i += 1
+    }
+
+    // Monotonic non-decreasing order across full i64 domain with fixed random bits
+    let seq: []i64 = [i64_min, -1, 0, 1, normal_ms, max_48, over_48, i64_max]
+    i = 0
+    while i + 1 < seq.len() {
+        let u_a = Uuid.v7_at(seq[i], 0x123, 0x456789abcdef)
+        let u_b = Uuid.v7_at(seq[i + 1], 0x123, 0x456789abcdef)
+        assert(u_a.cmp(u_b) <= 0)
+
+        let l_a = Ulid.from_parts(seq[i], 0x1234, 0x56789abcdef01234)
+        let l_b = Ulid.from_parts(seq[i + 1], 0x1234, 0x56789abcdef01234)
+        assert(l_a.cmp(l_b) <= 0)
+        i += 1
+    }
+}
