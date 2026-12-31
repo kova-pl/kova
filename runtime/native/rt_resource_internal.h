@@ -49,6 +49,7 @@ typedef struct kova_worker_group_state kova_worker_group_state_t;
 
 typedef KOVA_RT_ATOMIC(kova_worker_group_state_t *)
     kova_worker_group_cell_t;
+KOVA_RT_LAYOUT(kova_worker_group_cell_t, 8, 8);
 
 struct kova_resource_group {
     KOVA_RT_CACHELINE uint64_t id;
@@ -94,6 +95,14 @@ KOVA_RT_OFFSET(kova_resource_group_t, io_bytes_per_sec, 104);
 KOVA_RT_OFFSET(kova_resource_group_t, io_ops_per_sec, 112);
 KOVA_RT_OFFSET(kova_resource_group_t, cleanup_bps, 120);
 KOVA_RT_OFFSET(kova_resource_group_t, reserved, 124);
+
+/* Low three bits of sidecar.flags describe exclusive queue ownership. */
+typedef enum {
+    KOVA_QUEUE_NONE, KOVA_QUEUE_COMPLETION_INBOX, KOVA_QUEUE_MAIL_PINNED,
+    KOVA_QUEUE_MAIL_STEALABLE, KOVA_QUEUE_DEQUE, KOVA_QUEUE_GROUP,
+    KOVA_QUEUE_DISPATCH_LEASED
+} kova_queue_owner_t;
+#define KOVA_QUEUE_OWNER_MASK UINT16_C(7)
 
 /* Scheduler-owned pages outlive individual task allocations. Only the live
  * task may use the platform's slab_next word as a slot pointer. */

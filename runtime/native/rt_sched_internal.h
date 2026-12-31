@@ -48,7 +48,14 @@ typedef struct ready_task {
     obs_slot_t* obs_slot;
     uint64_t request_tag;
     keel_obs_entity_snap_t progress;
+    /* Native ready records own their admission. Stackless tasks carry this
+     * state in scheduler-owned sidecars, outside the task allocation. */
+    kova_resource_group_t* group;
+    kova_resource_ticket_t resource_ticket;
 } ready_task_t;
+KOVA_RT_LAYOUT(ready_task_t, 256, 8);
+KOVA_RT_OFFSET(ready_task_t, group, 200);
+KOVA_RT_OFFSET(ready_task_t, resource_ticket, 208);
 
 enum { READY_TASK_CACHE_CAPACITY = 64 };
 
@@ -242,6 +249,7 @@ struct kova_tw_entry {
     uint8_t in_overflow;
     uint8_t in_wheel;
 };
+KOVA_RT_OFFSET(kova_tw_entry_t, overflow_node, 0);
 
 typedef struct {
     kova_tw_entry_t* head;
@@ -333,8 +341,28 @@ typedef struct ws_worker {
     keel_sched_idle_t* idle;
     kova_timer_wheel_t* timer_wheel;
     keel_sched_obs_worker_t obs;
+    /* The physical worker owns all three ages, including while native
+     * injection is temporarily ineligible. */
+    uint8_t ingress_cursor;
+    uint8_t injection_age;
+    uint8_t stealable_mail_age;
+    uint8_t pinned_mail_age;
+    uint64_t last_ingress_service_ns;
+    kova_completion_inbox_t completion_inbox;
+    kova_precise_queue_t precise;
 } ws_worker_t;
-_Static_assert(_Alignof(ws_worker_t) == 64, "worker array alignment");
+/* The OS lock in obs is pointer-sized on Windows. Anchor the extension
+ * after obs so its offsets account for the platform's lock alignment. */
+#define KOVA_INGRESS_OFFSET (offsetof(ws_worker_t, obs) + sizeof(keel_sched_obs_worker_t))
+KOVA_RT_OFFSET(ws_worker_t, ingress_cursor, KOVA_INGRESS_OFFSET);
+KOVA_RT_OFFSET(ws_worker_t, injection_age, KOVA_INGRESS_OFFSET + 1);
+KOVA_RT_OFFSET(ws_worker_t, stealable_mail_age, KOVA_INGRESS_OFFSET + 2);
+KOVA_RT_OFFSET(ws_worker_t, pinned_mail_age, KOVA_INGRESS_OFFSET + 3);
+KOVA_RT_OFFSET(ws_worker_t, last_ingress_service_ns, KOVA_INGRESS_OFFSET + 8);
+KOVA_RT_OFFSET(ws_worker_t, completion_inbox, (KOVA_INGRESS_OFFSET + 16 + 63) & ~(size_t)63);
+#undef KOVA_INGRESS_OFFSET
+KOVA_RT_OFFSET(ws_worker_t, precise, offsetof(ws_worker_t, completion_inbox) + 128);
+KOVA_RT_LAYOUT(ws_worker_t, offsetof(ws_worker_t, precise) + 64, 64);
 
 struct ready_sched {
     admission_t admission;

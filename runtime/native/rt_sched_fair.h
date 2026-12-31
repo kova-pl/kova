@@ -39,7 +39,7 @@ struct kova_worker_group_state {
     uint16_t worker_index;
     uint16_t flags;
 
-    KOVA_RT_CACHELINE kova_sched_fifo_t priority[3];/*  64 */
+    KOVA_RT_CACHELINE kova_sched_fifo_t priority[3];
     kova_sched_fifo_t cleanup;
 
     KOVA_RT_CACHELINE kova_sched_heap_t deadline;
