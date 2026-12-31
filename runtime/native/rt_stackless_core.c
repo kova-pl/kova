@@ -20,6 +20,23 @@
 static kova_frame_counters_t default_frames;
 static KovaFrameOwner frame_owner;
 
+/* A synchronous init owns its arena until guarded teardown. Keep logical
+ * charges separate from physical slab usage and from other contexts that
+ * share the same owner. Nested block_on calls restore the enclosing chain. */
+typedef struct slab_scope {
+    struct slab_scope* outer;
+    keel_task_ctx_t* ctx;
+    uint64_t outstanding;
+} slab_scope_t;
+
+static KEEL_THREAD_LOCAL slab_scope_t* slab_scopes;
+
+static slab_scope_t* slab_scope(keel_task_ctx_t* ctx) {
+    for (slab_scope_t* s = slab_scopes; s; s = s->outer)
+        if (s->ctx == ctx) return s;
+    return NULL;
+}
+
 void kova_frame_install_owner(KovaFrameOwner resolve) {
     frame_owner = resolve;
 }
@@ -93,6 +110,10 @@ void* keel_task_frame_alloc(keel_task_ctx_t* ctx, size_t bytes, uint32_t* out_fl
         atomic_fetch_add_explicit(&c->inline_live, n, memory_order_relaxed);
     else if (!ctx || (out_flags && (*out_flags & KEEL_CORO_HDR_HEAP_FALLBACK)))
         atomic_fetch_add_explicit(&c->heap_live, n, memory_order_relaxed);
+    else {
+        slab_scope_t* scope = slab_scope(ctx);
+        if (scope) scope->outstanding += n;
+    }
     uint64_t peak = atomic_load_explicit(&c->frame_peak, memory_order_relaxed);
     while (peak < live + n &&
            !atomic_compare_exchange_weak_explicit(&c->frame_peak, &peak, live + n,
@@ -131,6 +152,8 @@ void keel_task_frame_free(keel_task_ctx_t* ctx, void* frame, size_t bytes, uint3
         free(frame);
         return;
     }
+    slab_scope_t* scope = slab_scope(ctx);
+    if (scope) scope->outstanding -= n;
     keel_async_slab_free(&ctx->arena, frame, bytes);
 }
 
@@ -712,8 +735,12 @@ static void drain_cancel_frames(keel_task_ctx_t* ctx, keel_sl_sync_wait_t* sw,
      * async destroy_fn never resumes an ancestor frame's resume_fn. */
     for (keel_coro_frame_hdr_t* f = ctx->active_frame; f != NULL; f = frame_parent(f)) {
         f->flags |= KEEL_CORO_HDR_CANCELLING;
+        /* Protected teardown already unwound to the guard. Old frame
+         * marks may point below it, into the caller's cleanup chain. */
+        keel_task_ctx_drop_frame_cleanup_mark(ctx, f);
     }
 
+    keel_cleanup_node_t* floor = ctx->cleanup_top;
     bool first_step = true;
     while (ctx->active_frame != NULL) {
         cancel_step_arg_t step_arg = {
@@ -727,8 +754,10 @@ static void drain_cancel_frames(keel_task_ctx_t* ctx, keel_sl_sync_wait_t* sw,
         if (passthrough) {
             st = cancel_step_entry(&step_arg);
         } else {
-            ok = keel_rt_isolate_call(cancel_step_entry, &step_arg, cancel_step_decide, NULL,
-                                      &st, NULL);
+            /* A frame unwind can consume a pushed isolation mark. Protect
+             * the existing guard without inserting a node above the frame. */
+            ok = keel_rt_isolate_poll_step(cancel_step_entry, &step_arg, cancel_step_decide,
+                                           NULL, &st, NULL, floor);
         }
 
         if (!ok) {
@@ -790,6 +819,7 @@ typedef struct {
     int64_t prev_ctx_shield_cancel_deadline;
     keel_cleanup_node_t* prev_block_on_floor;
     bool saved_block_on_floor;
+    slab_scope_t slabs;
     bool destroy_ctx;
     bool swapped;
     bool cleaned;
@@ -957,6 +987,15 @@ static void block_on_guard_cleanup(void* raw, keel_cleanup_reason_t reason) {
 
     if (g->destroy_ctx && ctx) {
         g->destroy_ctx = false;
+        slab_scopes = g->slabs.outer;
+        /* A trapping destructor may have skipped frame_free. Only the
+         * balance still owned by this arena dies with its storage. */
+        if (g->slabs.outstanding) {
+            uint64_t limit;
+            kova_frame_counters_t* c = frame_account(ctx, &limit);
+            atomic_fetch_sub_explicit(&c->frame_live, g->slabs.outstanding, memory_order_relaxed);
+            g->slabs.outstanding = 0;
+        }
         keel_task_ctx_destroy(ctx);
     }
 }
@@ -1067,6 +1106,10 @@ static void block_on_run_guarded(keel_task_ctx_t* ctx, keel_sl_sync_wait_t* sw,
     keel_cleanup_node_t guard_node;
     keel_cleanup_push(&guard_node, KEEL_CLEANUP_KIND_DEFER, block_on_guard_cleanup, &guard);
     guard.guard_node = &guard_node;
+    if (destroy_ctx) {
+        guard.slabs = (slab_scope_t){.outer = slab_scopes, .ctx = ctx};
+        slab_scopes = &guard.slabs;
+    }
 
     if (distinct_ctx) {
         guard.orig_ctx_cleanup_top = ctx->cleanup_top;

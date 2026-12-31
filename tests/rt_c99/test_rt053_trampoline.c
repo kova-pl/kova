@@ -246,6 +246,49 @@ static void* limited(Ctx* ctx, uint64_t* limit) {
     return &owner;
 }
 
+static int32_t trap_destroy(Frame* f, Ctx* ctx) {
+    CHECK(f->flags & KEEL_CORO_HDR_CANCELLING);
+    CHECK(kova_frame_usage(ctx).live == 2 * sizeof(Frame));
+    ++drops;
+    keel_trap("cancel destructor");
+    return KEEL_POLL_READY;
+}
+
+static Frame* trap_init(Ctx* ctx, void* arg, void* out) {
+    (void)arg;
+    (void)out;
+    Frame* parent = keel_task_frame_alloc(ctx, sizeof(Frame), NULL);
+    Frame* child = keel_task_frame_alloc(ctx, sizeof(Frame), NULL);
+    CHECK(parent && child);
+    keel_coro_frame_link(ctx, parent, NULL, release, "parent", sizeof(Frame), 0);
+    keel_coro_frame_link(ctx, child, NULL, trap_destroy, "child", sizeof(Frame), 0);
+    keel_trap("cancel chain");
+    return child;
+}
+
+static int64_t cancel_chain(void* arg) {
+    return keel_sl_block_on_init(trap_init, arg, NULL);
+}
+
+static keel_trap_decision_t recover(void* arg, const keel_trap_info_t* info, bool locked) {
+    (void)arg;
+    (void)info;
+    CHECK(!locked);
+    return KEEL_TRAP_DECISION_ISOLATE_TASK;
+}
+
+static void trapped_reservations(void) {
+    keel_trap_info_t info;
+    void* task = kova_sl_task_alloc(256);
+    kova_sl_bind_ctx(task);
+    drops = 0;
+    attached = NULL;
+    CHECK(!keel_rt_isolate_call(cancel_chain, NULL, recover, NULL, NULL, &info));
+    CHECK(drops == 2 && kova_frame_usage(NULL).live == 0);
+    kova_sl_unbind_ctx(task);
+    kova_sl_task_free(task);
+}
+
 static void reservations(void) {
     void* task = kova_sl_task_alloc(256);
     kova_sl_bind_ctx(task);
@@ -278,6 +321,7 @@ int main(void) {
     int repeat = rounds ? atoi(rounds) : 1;
     CHECK(repeat > 0);
     for (int i = 0; i < repeat; ++i) {
+        trapped_reservations();
         exercise(0);
         exercise(1);
         nested_driver();
