@@ -68,17 +68,54 @@ fn valid_field(text: String, name: bool) -> bool {
     return true
 }
 
+fn is_forbidden_h2_field(name: String, value: String) -> bool {
+    if name == "connection" || name == "keep-alive" || name == "proxy-connection" ||
+        name == "transfer-encoding" || name == "upgrade" {
+        return true
+    }
+    if name == "te" {
+        return value != "trailers"
+    }
+    return false
+}
+
+fn h2_pseudo_bit(name: String) -> i64 {
+    if name == ":method" { return 1 }
+    if name == ":scheme" { return 2 }
+    if name == ":authority" { return 4 }
+    if name == ":path" { return 8 }
+    if name == ":protocol" { return 16 }
+    if name == ":status" { return 32 }
+    return 0
+}
+
+fn next_h2_pseudo_mask(name: String, pseudo_mask: i64) -> i64 {
+    let bit = h2_pseudo_bit(name)
+    if bit == 0 || (pseudo_mask & bit) != 0 { return -1 }
+    if (bit == 32 && (pseudo_mask & 31) != 0) || (bit != 32 && (pseudo_mask & 32) != 0) {
+        return -1
+    }
+    return pseudo_mask | bit
+}
+
 pub fn encode_h2_header_block(headers: []H2Header) -> Result[Bytes, H2Err] {
     if headers.len() == 0 || headers.len() > 128 { return Err(H2Err.Invalid) }
     let mut out = Bytes.new()
     let mut i = 0
     let mut regular = false
+    let mut pseudo_mask: i64 = 0
     while i < headers.len() {
         let h = headers[i]
         if !valid_field(h.name, true) || !valid_field(h.value, false) { return Err(H2Err.Invalid) }
         if byte_at(h.name, 0) == 58 {
             if regular || byte_len(h.name) == 1 { return Err(H2Err.Invalid) }
-        } else { regular = true }
+            let next_mask = next_h2_pseudo_mask(h.name, pseudo_mask)
+            if next_mask < 0 { return Err(H2Err.Invalid) }
+            pseudo_mask = next_mask
+        } else {
+            regular = true
+            if is_forbidden_h2_field(h.name, h.value) { return Err(H2Err.Invalid) }
+        }
         if byte_len(h.name) + byte_len(h.value) + out.len() + 2 > 65536 { return Err(H2Err.Limit(65536)) }
         out.append_str(h.name) catch { return Err(H2Err.System) }
         out.push_byte(0) catch { return Err(H2Err.System) }
@@ -94,6 +131,7 @@ pub fn decode_h2_header_block(block: Bytes) -> Result[Vec[H2Header], H2Err] {
     let mut fields = Vec[H2Header].new()
     let mut pos = 0
     let mut regular = false
+    let mut pseudo_mask: i64 = 0
     while pos < block.len() {
         let Some(k) = block.index_of_byte(0, pos) else { return Err(H2Err.Invalid) }
         let Some(v) = block.index_of_byte(0, k + 1) else { return Err(H2Err.Invalid) }
@@ -102,7 +140,13 @@ pub fn decode_h2_header_block(block: Bytes) -> Result[Vec[H2Header], H2Err] {
         if !valid_field(name, true) || !valid_field(value, false) || fields.len() == 128 { return Err(H2Err.Invalid) }
         if byte_at(name, 0) == 58 {
             if regular || byte_len(name) == 1 { return Err(H2Err.Invalid) }
-        } else { regular = true }
+            let next_mask = next_h2_pseudo_mask(name, pseudo_mask)
+            if next_mask < 0 { return Err(H2Err.Invalid) }
+            pseudo_mask = next_mask
+        } else {
+            regular = true
+            if is_forbidden_h2_field(name, value) { return Err(H2Err.Invalid) }
+        }
         fields.push(H2Header { name: name, value: value })
         pos = v + 1
     }
