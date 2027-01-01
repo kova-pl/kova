@@ -1,0 +1,680 @@
+//! CTJIT-6..12: Pure L1 x86-64 (SysV AMD64) checked native lowering for CT-IR.
+//!
+//! Built strictly on `x.isa` L1 pure value encoders (`x64_enc_*`) and `fixup.kova`
+//! (`fixup_x64_rel32`).
+//! ZERO `exec_mem`, ZERO `linker`, ZERO `kova_sandbox`, ZERO `sigsetjmp`/`longjmp`.
+//!
+//! Calling convention (SysV AMD64):
+//!   CtEntry(rdi=ctx: *mut CtRuntimeCtx, rsi=args: *const i64, rdx=output: *mut CtOutput) -> eax: u32
+package ct_jit_worker
+
+import comptime.contract.{CtFuelSchedule}
+import ct_jit.host_abi.{
+    CT_STATUS_FUEL_EXHAUSTED,
+    CT_STATUS_DEPTH_EXCEEDED,
+    CT_STATUS_SEMANTIC_TRAP,
+}
+import ct_jit.ct_ir.{
+    CtIrFunc,
+    CtIrInst,
+    CtIrProgram,
+    CT_MAX_LOCALS,
+    CT_MAX_ARGS,
+    CT_TRAP_NONE,
+    CT_TRAP_OVERFLOW,
+    CT_TRAP_DIV_ZERO,
+    CT_TRAP_ARENA_OOB,
+    CT_TRAP_BAD_CALL,
+    CTOP_NOP,
+    CTOP_CONST_I64,
+    CTOP_LOAD_ARG,
+    CTOP_MOVE,
+    CTOP_ADD_CHECKED,
+    CTOP_SUB_CHECKED,
+    CTOP_MUL_CHECKED,
+    CTOP_ADD_WRAP,
+    CTOP_SUB_WRAP,
+    CTOP_MUL_WRAP,
+    CTOP_ADD_I32_CHECKED,
+    CTOP_SUB_I32_CHECKED,
+    CTOP_MUL_I32_CHECKED,
+    CTOP_DIV_SIGNED,
+    CTOP_REM_SIGNED,
+    CTOP_DIV_UNSIGNED,
+    CTOP_REM_UNSIGNED,
+    CTOP_BIT_AND,
+    CTOP_BIT_OR,
+    CTOP_BIT_XOR,
+    CTOP_SHL,
+    CTOP_SHR_U,
+    CTOP_SHR_S,
+    CTOP_NEG,
+    CTOP_BIT_NOT,
+    CTOP_CMP,
+    CTOP_LABEL,
+    CTOP_JUMP,
+    CTOP_BRANCH_IF,
+    CTOP_CALL,
+    CTOP_ASSERT,
+    CTOP_ARENA_ALLOC,
+    CTOP_ARENA_STORE_I64,
+    CTOP_ARENA_LOAD_I64,
+    CTOP_HOST_READ_TYPE_INFO,
+    CTOP_HOST_READ_AST_NODE,
+    CTOP_HOST_READ_ATTR,
+    CTOP_HOST_READ_TARGET_LAYOUT,
+    CTOP_HOST_READ_QUERY,
+    CTOP_HOST_EMIT_DIAGNOSTIC,
+    CTOP_HOST_EMIT_TOKENS,
+    CTOP_HOST_POLL,
+    CTOP_RETURN,
+    CTCMP_EQ,
+    CTCMP_NE,
+    CTCMP_LT_S,
+    CTCMP_LE_S,
+    CTCMP_GT_S,
+    CTCMP_GE_S,
+    CTCMP_LT_U,
+    CTCMP_LE_U,
+    CTCMP_GT_U,
+    CTCMP_GE_U,
+    ct_op_fuel_cost,
+}
+import x.isa.{
+    EncBytes,
+    Mem,
+    X64Cond,
+    RAX, RBX, RCX, RDX, RSI, RDI, RBP, RSP, R8, R9, R10, R11, R12, R13, R14, R15,
+    x64_enc_add,
+    x64_enc_add_imm,
+    x64_enc_and,
+    x64_enc_and_imm,
+    x64_enc_call_r,
+    x64_enc_call_rel32_placeholder,
+    x64_enc_cmp,
+    x64_enc_cmp_imm,
+    x64_enc_cqo,
+    x64_enc_div_raw,
+    x64_enc_idiv_raw,
+    x64_enc_imul,
+    x64_enc_imul_r64,
+    x64_enc_jcc_rel32_placeholder,
+    x64_enc_jmp_rel32_placeholder,
+    x64_enc_lea,
+    x64_enc_mov_mr,
+    x64_enc_mov_ri64,
+    x64_enc_mov_rm,
+    x64_enc_mov_rr,
+    x64_enc_neg,
+    x64_enc_nop,
+    x64_enc_not,
+    x64_enc_or,
+    x64_enc_pop,
+    x64_enc_push,
+    x64_enc_ret,
+    x64_enc_sar_cl,
+    x64_enc_setcc,
+    x64_enc_shl_cl,
+    x64_enc_shr_cl,
+    x64_enc_store_mem,
+    x64_enc_sub,
+    x64_enc_sub_imm,
+    x64_enc_test,
+    x64_enc_xor,
+    fixup_x64_rel32,
+    UnwindRecord,
+}
+import std.collections.{Vec}
+
+pub struct CtX64Symbol {
+    pub id: u32,
+    pub offset: u64,
+}
+
+pub struct CtX64CallReloc {
+    pub text_offset: u64, // offset of the 4-byte Rel32 displacement
+    pub callee_fn_id: u32,
+}
+
+pub struct CtX64CompiledImage {
+    pub entry_offset: u64,
+    pub code: Vec[u8],
+    pub symbols: Vec[CtX64Symbol],
+    pub call_relocs: Vec[CtX64CallReloc],
+    pub unwind_records: Vec[UnwindRecord],
+}
+
+struct X64LabelDef {
+    id: u32,
+    off: u64,
+}
+
+struct X64Rel32Fixup {
+    disp_off: u64,
+    label_id: u32,
+}
+
+struct X64CodeBuf {
+    bytes: Vec[u8],
+}
+
+impl X64CodeBuf {
+    fn new() -> X64CodeBuf {
+        return X64CodeBuf { bytes: Vec[u8].new() }
+    }
+    fn pos(self) -> u64 {
+        return builtin.lossy_to[u64](self.bytes.len())
+    }
+    fn emit(mut self, e: EncBytes) -> void {
+        let mut i: u8 = 0
+        while i < e.len {
+            let b: u8 = if i < 8 {
+                builtin.lossy_to[u8]((e.lo >> (builtin.to[u64](i) * 8)) & 0xFF)
+            } else {
+                builtin.lossy_to[u8]((e.hi >> (builtin.to[u64](i - 8) * 8)) & 0xFF)
+            }
+            self.bytes.push(b)
+            i += 1
+        }
+    }
+    fn patch_u32(mut self, off: i64, val: u32) -> void {
+        self.bytes.set(off, builtin.lossy_to[u8](val & 0xFF))
+        self.bytes.set(off + 1, builtin.lossy_to[u8]((val >> 8) & 0xFF))
+        self.bytes.set(off + 2, builtin.lossy_to[u8]((val >> 16) & 0xFF))
+        self.bytes.set(off + 3, builtin.lossy_to[u8]((val >> 24) & 0xFF))
+    }
+}
+
+fn x64_mem(base: x.isa.Gpr64, disp: i64) -> Mem {
+    return Mem {
+        base: base,
+        index: base,
+        has_index: false,
+        scale_bits: 0,
+        disp: disp,
+    }
+}
+
+fn x64_load_local(mut cb: X64CodeBuf, dst: x.isa.Gpr64, slot: u32) -> Result[void, String] {
+    if slot >= CT_MAX_LOCALS { return Err("x64 local slot OOB") }
+    cb.emit(x64_enc_mov_rm(dst, x64_mem(RBX, 112 + builtin.to[i64](slot) * 8)) catch { return Err("x64 ld local") })
+    return Ok(())
+}
+
+fn x64_store_local(mut cb: X64CodeBuf, slot: u32, src: x.isa.Gpr64) -> Result[void, String] {
+    if slot >= CT_MAX_LOCALS { return Err("x64 local slot OOB") }
+    cb.emit(x64_enc_mov_mr(x64_mem(RBX, 112 + builtin.to[i64](slot) * 8), src) catch { return Err("x64 st local") })
+    return Ok(())
+}
+
+fn x64_cmp_to_cond(ct_cond: u32) -> X64Cond {
+    if ct_cond == CTCMP_EQ { return X64Cond.E }
+    if ct_cond == CTCMP_NE { return X64Cond.Ne }
+    if ct_cond == CTCMP_LT_S { return X64Cond.L }
+    if ct_cond == CTCMP_LE_S { return X64Cond.Le }
+    if ct_cond == CTCMP_GT_S { return X64Cond.G }
+    if ct_cond == CTCMP_GE_S { return X64Cond.Ge }
+    if ct_cond == CTCMP_LT_U { return X64Cond.B }
+    if ct_cond == CTCMP_LE_U { return X64Cond.Be }
+    if ct_cond == CTCMP_GT_U { return X64Cond.A }
+    return X64Cond.Ae
+}
+
+const X64_LBL_EPILOGUE: u32 = 0xF0000001
+const X64_LBL_EPILOGUE_NO_DEPTH: u32 = 0xF0000002
+const X64_LBL_TRAP_FUEL: u32 = 0xF0000003
+const X64_LBL_TRAP_DEPTH: u32 = 0xF0000004
+const X64_LBL_TRAP_OVERFLOW: u32 = 0xF0000005
+const X64_LBL_TRAP_DIV_ZERO: u32 = 0xF0000006
+const X64_LBL_TRAP_ARENA_OOB: u32 = 0xF0000007
+const X64_LBL_TRAP_FROM_RAX: u32 = 0xF0000008
+const X64_LBL_ASSERT_BASE: u32 = 0xF1000000
+
+fn x64_emit_jcc(mut cb: X64CodeBuf, cond: X64Cond, label_id: u32, mut fixups: Vec[X64Rel32Fixup]) -> Result[void, String] {
+    let e = x64_enc_jcc_rel32_placeholder(cond) catch { return Err("x64 jcc") }
+    let start = cb.pos()
+    cb.emit(e)
+    fixups.push(X64Rel32Fixup { disp_off: start + builtin.to[u64](e.len) - 4, label_id: label_id })
+    return Ok(())
+}
+
+fn x64_emit_jmp(mut cb: X64CodeBuf, label_id: u32, mut fixups: Vec[X64Rel32Fixup]) -> Result[void, String] {
+    let e = x64_enc_jmp_rel32_placeholder() catch { return Err("x64 jmp") }
+    let start = cb.pos()
+    cb.emit(e)
+    fixups.push(X64Rel32Fixup { disp_off: start + builtin.to[u64](e.len) - 4, label_id: label_id })
+    return Ok(())
+}
+
+fn x64_emit_fuel_charge(mut cb: X64CodeBuf, cost: u64, mut fixups: Vec[X64Rel32Fixup]) -> Result[void, String] {
+    if cost == 0 { return Ok(()) }
+    // mov rax, [r12 + 48]; sub rax, cost; jb trap_fuel; mov [r12 + 48], rax
+    cb.emit(x64_enc_mov_rm(RAX, x64_mem(R12, 48)) catch { return Err("x64 ld fuel") })
+    cb.emit(x64_enc_mov_ri64(RCX, builtin.bitcast[i64](cost)) catch { return Err("x64 mov cost") })
+    cb.emit(x64_enc_sub(RAX, RCX) catch { return Err("x64 sub fuel") })
+    x64_emit_jcc(cb, X64Cond.B, X64_LBL_TRAP_FUEL, fixups)?
+    cb.emit(x64_enc_mov_mr(x64_mem(R12, 48), RAX) catch { return Err("x64 st fuel") })
+    return Ok(())
+}
+
+fn x64_emit_set_trap_jump(
+    mut cb: X64CodeBuf,
+    status_code: u32,
+    detail_code: u32,
+    mut fixups: Vec[X64Rel32Fixup],
+) -> Result[void, String] {
+    cb.emit(x64_enc_mov_ri64(RAX, builtin.to[i64](status_code)) catch { return Err("x64 trap st") })
+    cb.emit(x64_enc_store_mem(x64_mem(R14, 0), RAX, 4) catch { return Err("x64 st trap st") })
+    cb.emit(x64_enc_mov_ri64(RCX, builtin.to[i64](detail_code)) catch { return Err("x64 trap det") })
+    cb.emit(x64_enc_store_mem(x64_mem(R14, 4), RCX, 4) catch { return Err("x64 st trap det") })
+    x64_emit_jmp(cb, X64_LBL_EPILOGUE, fixups)?
+    return Ok(())
+}
+
+fn x64_lower_func(
+    insts: []CtIrInst,
+    sched: CtFuelSchedule,
+    mut cb: X64CodeBuf,
+    mut call_relocs: Vec[CtX64CallReloc],
+) -> Result[(u64, u64), String] {
+    let fn_start = cb.pos()
+    let mut labels = Vec[X64LabelDef].new()
+    let mut fixups = Vec[X64Rel32Fixup].new()
+    let mut assert_details = Vec[u32].new()
+
+    // SysV prologue: 6 pushes (48B) + retaddr (8B) = 56B; sub rsp, 632 -> 688B (16B aligned!).
+    cb.emit(x64_enc_push(RBP) catch { return Err("x64 push rbp") })
+    cb.emit(x64_enc_mov_rr(RBP, RSP) catch { return Err("x64 mov rbp") })
+    cb.emit(x64_enc_push(RBX) catch { return Err("x64 push rbx") })
+    cb.emit(x64_enc_push(R12) catch { return Err("x64 push r12") })
+    cb.emit(x64_enc_push(R13) catch { return Err("x64 push r13") })
+    cb.emit(x64_enc_push(R14) catch { return Err("x64 push r14") })
+    cb.emit(x64_enc_push(R15) catch { return Err("x64 push r15") })
+    cb.emit(x64_enc_sub_imm(RSP, 632) catch { return Err("x64 sub rsp") })
+
+    // r12=ctx, r13=args, r14=output, r15=vt, rbx=rsp (base of frame slots)
+    cb.emit(x64_enc_mov_rr(R12, RDI) catch { return Err("x64 r12") })
+    cb.emit(x64_enc_mov_rr(R13, RSI) catch { return Err("x64 r13") })
+    cb.emit(x64_enc_mov_rr(R14, RDX) catch { return Err("x64 r14") })
+    cb.emit(x64_enc_mov_rm(R15, x64_mem(R12, 16)) catch { return Err("x64 vt") })
+    cb.emit(x64_enc_mov_rr(RBX, RSP) catch { return Err("x64 rbx") })
+
+    // Depth check: depth_remaining at [r12 + 56] (u32).
+    cb.emit(x64_enc_mov_rm(RAX, x64_mem(R12, 56)) catch { return Err("x64 ld depth") })
+    cb.emit(x64_enc_and_imm(RAX, 0x7FFFFFFF) catch { return Err("x64 mask depth") })
+    cb.emit(x64_enc_test(RAX, RAX) catch { return Err("x64 test depth") })
+    x64_emit_jcc(cb, X64Cond.E, X64_LBL_TRAP_DEPTH, fixups)?
+    cb.emit(x64_enc_sub_imm(RAX, 1) catch { return Err("x64 dec depth") })
+    cb.emit(x64_enc_store_mem(x64_mem(R12, 56), RAX, 4) catch { return Err("x64 st depth") })
+
+    let mut ii: i64 = 0
+    while ii < insts.len() {
+        let ins = insts[ii]
+        let op = ins.op
+        if op != CTOP_NOP && op != CTOP_LABEL && op != CTOP_RETURN {
+            x64_emit_fuel_charge(cb, ct_op_fuel_cost(ins, sched), fixups)?
+        }
+
+        if op == CTOP_NOP {
+            cb.emit(x64_enc_nop())
+        } else if op == CTOP_LABEL {
+            labels.push(X64LabelDef { id: ins.dst, off: cb.pos() })
+        } else if op == CTOP_CONST_I64 {
+            cb.emit(x64_enc_mov_ri64(RAX, ins.imm) catch { return Err("x64 imm64") })
+            x64_store_local(cb, ins.dst, RAX)?
+        } else if op == CTOP_LOAD_ARG {
+            if ins.a >= CT_MAX_ARGS { return Err("x64 arg OOB") }
+            cb.emit(x64_enc_mov_rm(RAX, x64_mem(R13, builtin.to[i64](ins.a) * 8)) catch { return Err("x64 ld arg") })
+            x64_store_local(cb, ins.dst, RAX)?
+        } else if op == CTOP_MOVE {
+            x64_load_local(cb, RAX, ins.a)?
+            x64_store_local(cb, ins.dst, RAX)?
+        } else if op == CTOP_ADD_CHECKED {
+            x64_load_local(cb, RAX, ins.a)?
+            x64_load_local(cb, RCX, ins.b)?
+            cb.emit(x64_enc_add(RAX, RCX) catch { return Err("x64 add") })
+            x64_emit_jcc(cb, X64Cond.O, X64_LBL_TRAP_OVERFLOW, fixups)?
+            x64_store_local(cb, ins.dst, RAX)?
+        } else if op == CTOP_SUB_CHECKED {
+            x64_load_local(cb, RAX, ins.a)?
+            x64_load_local(cb, RCX, ins.b)?
+            cb.emit(x64_enc_sub(RAX, RCX) catch { return Err("x64 sub") })
+            x64_emit_jcc(cb, X64Cond.O, X64_LBL_TRAP_OVERFLOW, fixups)?
+            x64_store_local(cb, ins.dst, RAX)?
+        } else if op == CTOP_MUL_CHECKED {
+            x64_load_local(cb, RAX, ins.a)?
+            x64_load_local(cb, RCX, ins.b)?
+            cb.emit(x64_enc_imul_r64(RCX) catch { return Err("x64 imul64") })
+            x64_emit_jcc(cb, X64Cond.O, X64_LBL_TRAP_OVERFLOW, fixups)?
+            x64_store_local(cb, ins.dst, RAX)?
+        } else if op == CTOP_ADD_WRAP {
+            x64_load_local(cb, RAX, ins.a)?
+            x64_load_local(cb, RCX, ins.b)?
+            cb.emit(x64_enc_add(RAX, RCX) catch { return Err("x64 addw") })
+            x64_store_local(cb, ins.dst, RAX)?
+        } else if op == CTOP_SUB_WRAP {
+            x64_load_local(cb, RAX, ins.a)?
+            x64_load_local(cb, RCX, ins.b)?
+            cb.emit(x64_enc_sub(RAX, RCX) catch { return Err("x64 subw") })
+            x64_store_local(cb, ins.dst, RAX)?
+        } else if op == CTOP_MUL_WRAP {
+            x64_load_local(cb, RAX, ins.a)?
+            x64_load_local(cb, RCX, ins.b)?
+            cb.emit(x64_enc_imul(RAX, RCX) catch { return Err("x64 mulw") })
+            x64_store_local(cb, ins.dst, RAX)?
+        } else if op == CTOP_DIV_SIGNED {
+            x64_load_local(cb, RAX, ins.a)?
+            x64_load_local(cb, RCX, ins.b)?
+            cb.emit(x64_enc_test(RCX, RCX) catch { return Err("x64 test div") })
+            x64_emit_jcc(cb, X64Cond.E, X64_LBL_TRAP_DIV_ZERO, fixups)?
+            // Guard MIN_I64 / -1 overflow -> CT_TRAP_OVERFLOW (avoids hardware #DE).
+            cb.emit(x64_enc_cmp_imm(RCX, -1) catch { return Err("x64 cmp -1") })
+            let skip_ov = x64_enc_jcc_rel32_placeholder(X64Cond.Ne) catch { return Err("x64 jne ov") }
+            let skip_ov_pos = cb.pos()
+            cb.emit(skip_ov)
+            cb.emit(x64_enc_mov_ri64(RDX, -9223372036854775807 - 1) catch { return Err("x64 min_i64") })
+            cb.emit(x64_enc_cmp(RAX, RDX) catch { return Err("x64 cmp min") })
+            x64_emit_jcc(cb, X64Cond.E, X64_LBL_TRAP_OVERFLOW, fixups)?
+            let after_ov_pos = cb.pos()
+            let skip_disp = skip_ov_pos + builtin.to[u64](skip_ov.len) - 4
+            let rel_ov = fixup_x64_rel32(skip_disp, after_ov_pos) catch { return Err("x64 fixup div ov") }
+            cb.patch_u32(builtin.lossy_to[i64](skip_disp), rel_ov)
+            cb.emit(x64_enc_cqo())
+            cb.emit(x64_enc_idiv_raw(RCX) catch { return Err("x64 idiv") })
+            x64_store_local(cb, ins.dst, RAX)?
+        } else if op == CTOP_REM_SIGNED {
+            x64_load_local(cb, RAX, ins.a)?
+            x64_load_local(cb, RCX, ins.b)?
+            cb.emit(x64_enc_test(RCX, RCX) catch { return Err("x64 test rem") })
+            x64_emit_jcc(cb, X64Cond.E, X64_LBL_TRAP_DIV_ZERO, fixups)?
+            cb.emit(x64_enc_cmp_imm(RCX, -1) catch { return Err("x64 rcmp -1") })
+            let skip_rem_ov = x64_enc_jcc_rel32_placeholder(X64Cond.Ne) catch { return Err("x64 rjne") }
+            let skip_rem_pos = cb.pos()
+            cb.emit(skip_rem_ov)
+            cb.emit(x64_enc_mov_ri64(RDX, 0) catch { return Err("x64 rem0") })
+            let jmp_done = x64_enc_jmp_rel32_placeholder() catch { return Err("x64 rjmp") }
+            let jmp_done_pos = cb.pos()
+            cb.emit(jmp_done)
+            let after_rem_ov = cb.pos()
+            let rdisp = skip_rem_pos + builtin.to[u64](skip_rem_ov.len) - 4
+            cb.patch_u32(builtin.lossy_to[i64](rdisp), fixup_x64_rel32(rdisp, after_rem_ov) catch { return Err("x64 rfix") })
+            cb.emit(x64_enc_cqo())
+            cb.emit(x64_enc_idiv_raw(RCX) catch { return Err("x64 irem") })
+            let rem_done = cb.pos()
+            let jdisp = jmp_done_pos + builtin.to[u64](jmp_done.len) - 4
+            cb.patch_u32(builtin.lossy_to[i64](jdisp), fixup_x64_rel32(jdisp, rem_done) catch { return Err("x64 rjfix") })
+            x64_store_local(cb, ins.dst, RDX)?
+        } else if op == CTOP_DIV_UNSIGNED {
+            x64_load_local(cb, RAX, ins.a)?
+            x64_load_local(cb, RCX, ins.b)?
+            cb.emit(x64_enc_test(RCX, RCX) catch { return Err("x64 test udiv") })
+            x64_emit_jcc(cb, X64Cond.E, X64_LBL_TRAP_DIV_ZERO, fixups)?
+            cb.emit(x64_enc_xor(RDX, RDX) catch { return Err("x64 zero rdx") })
+            cb.emit(x64_enc_div_raw(RCX) catch { return Err("x64 div") })
+            x64_store_local(cb, ins.dst, RAX)?
+        } else if op == CTOP_REM_UNSIGNED {
+            x64_load_local(cb, RAX, ins.a)?
+            x64_load_local(cb, RCX, ins.b)?
+            cb.emit(x64_enc_test(RCX, RCX) catch { return Err("x64 test urem") })
+            x64_emit_jcc(cb, X64Cond.E, X64_LBL_TRAP_DIV_ZERO, fixups)?
+            cb.emit(x64_enc_xor(RDX, RDX) catch { return Err("x64 zero rdx") })
+            cb.emit(x64_enc_div_raw(RCX) catch { return Err("x64 urem") })
+            x64_store_local(cb, ins.dst, RDX)?
+        } else if op == CTOP_BIT_AND {
+            x64_load_local(cb, RAX, ins.a)?; x64_load_local(cb, RCX, ins.b)?
+            cb.emit(x64_enc_and(RAX, RCX) catch { return Err("x64 and") })
+            x64_store_local(cb, ins.dst, RAX)?
+        } else if op == CTOP_BIT_OR {
+            x64_load_local(cb, RAX, ins.a)?; x64_load_local(cb, RCX, ins.b)?
+            cb.emit(x64_enc_or(RAX, RCX) catch { return Err("x64 or") })
+            x64_store_local(cb, ins.dst, RAX)?
+        } else if op == CTOP_BIT_XOR {
+            x64_load_local(cb, RAX, ins.a)?; x64_load_local(cb, RCX, ins.b)?
+            cb.emit(x64_enc_xor(RAX, RCX) catch { return Err("x64 xor") })
+            x64_store_local(cb, ins.dst, RAX)?
+        } else if op == CTOP_SHL {
+            x64_load_local(cb, RAX, ins.a)?; x64_load_local(cb, RCX, ins.b)?
+            cb.emit(x64_enc_shl_cl(RAX) catch { return Err("x64 shl") })
+            x64_store_local(cb, ins.dst, RAX)?
+        } else if op == CTOP_SHR_U {
+            x64_load_local(cb, RAX, ins.a)?; x64_load_local(cb, RCX, ins.b)?
+            cb.emit(x64_enc_shr_cl(RAX) catch { return Err("x64 shr") })
+            x64_store_local(cb, ins.dst, RAX)?
+        } else if op == CTOP_SHR_S {
+            x64_load_local(cb, RAX, ins.a)?; x64_load_local(cb, RCX, ins.b)?
+            cb.emit(x64_enc_sar_cl(RAX) catch { return Err("x64 sar") })
+            x64_store_local(cb, ins.dst, RAX)?
+        } else if op == CTOP_NEG {
+            x64_load_local(cb, RAX, ins.a)?
+            cb.emit(x64_enc_neg(RAX, 64) catch { return Err("x64 neg") })
+            x64_store_local(cb, ins.dst, RAX)?
+        } else if op == CTOP_BIT_NOT {
+            x64_load_local(cb, RAX, ins.a)?
+            cb.emit(x64_enc_not(RAX, 64) catch { return Err("x64 not") })
+            x64_store_local(cb, ins.dst, RAX)?
+        } else if op == CTOP_CMP {
+            x64_load_local(cb, RAX, ins.a)?; x64_load_local(cb, RCX, ins.b)?
+            cb.emit(x64_enc_cmp(RAX, RCX) catch { return Err("x64 cmp") })
+            cb.emit(x64_enc_mov_ri64(RDX, 0) catch { return Err("x64 zero rdx") })
+            cb.emit(x64_enc_setcc(x64_cmp_to_cond(ins.c), RDX) catch { return Err("x64 setcc") })
+            x64_store_local(cb, ins.dst, RDX)?
+        } else if op == CTOP_JUMP {
+            x64_emit_jmp(cb, ins.dst, fixups)?
+        } else if op == CTOP_BRANCH_IF {
+            x64_load_local(cb, RAX, ins.a)?
+            cb.emit(x64_enc_test(RAX, RAX) catch { return Err("x64 test br") })
+            x64_emit_jcc(cb, X64Cond.Ne, ins.dst, fixups)?
+        } else if op == CTOP_CALL {
+            let callee_id = builtin.lossy_to[u32](builtin.bitcast[u64](ins.imm) & 0xFFFFFFFF)
+            x64_load_local(cb, RAX, ins.a)?
+            cb.emit(x64_enc_mov_mr(x64_mem(RBX, 80), RAX) catch { return Err("x64 carg0") })
+            x64_load_local(cb, RAX, ins.b)?
+            cb.emit(x64_enc_mov_mr(x64_mem(RBX, 88), RAX) catch { return Err("x64 carg1") })
+            x64_load_local(cb, RAX, ins.c)?
+            cb.emit(x64_enc_mov_mr(x64_mem(RBX, 96), RAX) catch { return Err("x64 carg2") })
+            cb.emit(x64_enc_mov_rr(RDI, R12) catch { return Err("x64 call rdi") })
+            cb.emit(x64_enc_lea(RSI, x64_mem(RBX, 80)) catch { return Err("x64 call rsi") })
+            cb.emit(x64_enc_mov_rr(RDX, RBX) catch { return Err("x64 call rdx") })
+            let ce = x64_enc_call_rel32_placeholder() catch { return Err("x64 call rel32") }
+            let cs = cb.pos()
+            cb.emit(ce)
+            call_relocs.push(CtX64CallReloc {
+                text_offset: cs + builtin.to[u64](ce.len) - 4,
+                callee_fn_id: callee_id,
+            })
+            cb.emit(x64_enc_test(RAX, RAX) catch { return Err("x64 test call") })
+            x64_emit_jcc(cb, X64Cond.Ne, X64_LBL_TRAP_FROM_RAX, fixups)?
+            cb.emit(x64_enc_mov_rm(RAX, x64_mem(RBX, 16)) catch { return Err("x64 retlo") })
+            x64_store_local(cb, ins.dst, RAX)?
+        } else if op == CTOP_ASSERT {
+            let aid = builtin.lossy_to[u32](assert_details.len())
+            assert_details.push(ins.dst)
+            x64_load_local(cb, RAX, ins.a)?
+            cb.emit(x64_enc_test(RAX, RAX) catch { return Err("x64 test assert") })
+            x64_emit_jcc(cb, X64Cond.E, X64_LBL_ASSERT_BASE + aid, fixups)?
+        } else if op == CTOP_ARENA_ALLOC {
+            x64_load_local(cb, RSI, ins.a)?
+            cb.emit(x64_enc_mov_ri64(RDX, builtin.to[i64](if ins.b > 0 { ins.b } else { 8 })) catch { return Err("x64 align") })
+            cb.emit(x64_enc_mov_rr(RDI, R12) catch { return Err("x64 rdi") })
+            cb.emit(x64_enc_lea(RCX, x64_mem(RBX, 64)) catch { return Err("x64 out") })
+            cb.emit(x64_enc_mov_rm(R11, x64_mem(R15, 8)) catch { return Err("x64 vt0") })
+            cb.emit(x64_enc_call_r(R11) catch { return Err("x64 call vt0") })
+            cb.emit(x64_enc_test(RAX, RAX) catch { return Err("x64 test vt0") })
+            x64_emit_jcc(cb, X64Cond.Ne, X64_LBL_TRAP_FROM_RAX, fixups)?
+            cb.emit(x64_enc_mov_rm(RAX, x64_mem(RBX, 64)) catch { return Err("x64 ld out0") })
+            x64_store_local(cb, ins.dst, RAX)?
+        } else if op == CTOP_HOST_READ_TYPE_INFO || op == CTOP_HOST_READ_AST_NODE
+            || op == CTOP_HOST_READ_ATTR || op == CTOP_HOST_READ_TARGET_LAYOUT
+            || op == CTOP_HOST_READ_QUERY {
+            let slot_off: i64 = if op == CTOP_HOST_READ_TYPE_INFO { 24 }
+                else if op == CTOP_HOST_READ_AST_NODE { 32 }
+                else if op == CTOP_HOST_READ_ATTR { 48 }
+                else if op == CTOP_HOST_READ_TARGET_LAYOUT { 56 }
+                else { 64 }
+            if op == CTOP_HOST_READ_QUERY {
+                cb.emit(x64_enc_mov_ri64(RSI, builtin.to[i64](ins.b)) catch { return Err("x64 qk") })
+                x64_load_local(cb, RDX, ins.a)?
+            } else {
+                x64_load_local(cb, RSI, ins.a)?
+                cb.emit(x64_enc_mov_ri64(RDX, 0) catch { return Err("x64 arg1") })
+            }
+            cb.emit(x64_enc_mov_rr(RDI, R12) catch { return Err("x64 h rdi") })
+            cb.emit(x64_enc_lea(RCX, x64_mem(RBX, 64)) catch { return Err("x64 h out") })
+            cb.emit(x64_enc_mov_rm(R11, x64_mem(R15, slot_off)) catch { return Err("x64 h vt") })
+            cb.emit(x64_enc_call_r(R11) catch { return Err("x64 h call") })
+            cb.emit(x64_enc_test(RAX, RAX) catch { return Err("x64 h test") })
+            x64_emit_jcc(cb, X64Cond.Ne, X64_LBL_TRAP_FROM_RAX, fixups)?
+            cb.emit(x64_enc_mov_rm(RAX, x64_mem(RBX, 64)) catch { return Err("x64 h out ld") })
+            x64_store_local(cb, ins.dst, RAX)?
+        } else if op == CTOP_HOST_EMIT_DIAGNOSTIC || op == CTOP_HOST_EMIT_TOKENS || op == CTOP_HOST_POLL {
+            let slot_off: i64 = if op == CTOP_HOST_POLL { 16 }
+                else if op == CTOP_HOST_EMIT_DIAGNOSTIC { 72 }
+                else { 80 }
+            cb.emit(x64_enc_mov_rr(RDI, R12) catch { return Err("x64 e rdi") })
+            if op == CTOP_HOST_POLL {
+                cb.emit(x64_enc_mov_ri64(RSI, builtin.to[i64](ins.a)) catch { return Err("x64 poll a") })
+                cb.emit(x64_enc_mov_ri64(RDX, 0) catch { return Err("x64 poll b") })
+            } else {
+                x64_load_local(cb, RSI, ins.a)?
+                cb.emit(x64_enc_mov_ri64(RDX, builtin.to[i64](ins.b)) catch { return Err("x64 e b") })
+            }
+            cb.emit(x64_enc_lea(RCX, x64_mem(RBX, 64)) catch { return Err("x64 e out") })
+            cb.emit(x64_enc_mov_rm(R11, x64_mem(R15, slot_off)) catch { return Err("x64 e vt") })
+            cb.emit(x64_enc_call_r(R11) catch { return Err("x64 e call") })
+            cb.emit(x64_enc_test(RAX, RAX) catch { return Err("x64 e test") })
+            x64_emit_jcc(cb, X64Cond.Ne, X64_LBL_TRAP_FROM_RAX, fixups)?
+        } else if op == CTOP_RETURN {
+            x64_load_local(cb, RAX, ins.dst)?
+            cb.emit(x64_enc_mov_ri64(RCX, 0) catch { return Err("x64 ret 0") })
+            cb.emit(x64_enc_store_mem(x64_mem(R14, 0), RCX, 4) catch { return Err("x64 ret st") })
+            cb.emit(x64_enc_store_mem(x64_mem(R14, 4), RCX, 4) catch { return Err("x64 ret dt") })
+            cb.emit(x64_enc_mov_ri64(RDX, builtin.to[i64](ins.a)) catch { return Err("x64 ret tag") })
+            cb.emit(x64_enc_store_mem(x64_mem(R14, 8), RDX, 4) catch { return Err("x64 st tag") })
+            cb.emit(x64_enc_mov_mr(x64_mem(R14, 16), RAX) catch { return Err("x64 st lo") })
+            cb.emit(x64_enc_mov_ri64(RAX, 0) catch { return Err("x64 eax 0") })
+            x64_emit_jmp(cb, X64_LBL_EPILOGUE, fixups)?
+        } else if op == CTOP_ARENA_STORE_I64 || op == CTOP_ARENA_LOAD_I64 {
+            x64_load_local(cb, RAX, ins.a)?
+            cb.emit(x64_enc_cmp_imm(RAX, 0) catch { return Err("x64 off0") })
+            x64_emit_jcc(cb, X64Cond.L, X64_LBL_TRAP_ARENA_OOB, fixups)?
+            cb.emit(x64_enc_mov_rm(RCX, x64_mem(R12, 24)) catch { return Err("x64 abase") })
+            cb.emit(x64_enc_add(RCX, RAX) catch { return Err("x64 aaddr") })
+            if op == CTOP_ARENA_STORE_I64 {
+                x64_load_local(cb, RDX, ins.b)?
+                cb.emit(x64_enc_mov_mr(x64_mem(RCX, 0), RDX) catch { return Err("x64 ast") })
+            } else {
+                cb.emit(x64_enc_mov_rm(RDX, x64_mem(RCX, 0)) catch { return Err("x64 ald") })
+                x64_store_local(cb, ins.dst, RDX)?
+            }
+        } else {
+            return Err("x64 unsupported CTOP")
+        }
+        ii += 1
+    }
+
+    // Shared checked-return trap stubs.
+    labels.push(X64LabelDef { id: X64_LBL_TRAP_FUEL, off: cb.pos() })
+    cb.emit(x64_enc_mov_ri64(RAX, 0) catch { return Err("x64 zfuel") })
+    cb.emit(x64_enc_mov_mr(x64_mem(R12, 48), RAX) catch { return Err("x64 st zfuel") })
+    x64_emit_set_trap_jump(cb, CT_STATUS_FUEL_EXHAUSTED, CT_TRAP_NONE, fixups)?
+
+    labels.push(X64LabelDef { id: X64_LBL_TRAP_OVERFLOW, off: cb.pos() })
+    x64_emit_set_trap_jump(cb, CT_STATUS_SEMANTIC_TRAP, CT_TRAP_OVERFLOW, fixups)?
+
+    labels.push(X64LabelDef { id: X64_LBL_TRAP_DIV_ZERO, off: cb.pos() })
+    x64_emit_set_trap_jump(cb, CT_STATUS_SEMANTIC_TRAP, CT_TRAP_DIV_ZERO, fixups)?
+
+    labels.push(X64LabelDef { id: X64_LBL_TRAP_ARENA_OOB, off: cb.pos() })
+    x64_emit_set_trap_jump(cb, CT_STATUS_SEMANTIC_TRAP, CT_TRAP_ARENA_OOB, fixups)?
+
+    labels.push(X64LabelDef { id: X64_LBL_TRAP_FROM_RAX, off: cb.pos() })
+    cb.emit(x64_enc_store_mem(x64_mem(R14, 0), RAX, 4) catch { return Err("x64 st rax") })
+    x64_emit_jmp(cb, X64_LBL_EPILOGUE, fixups)?
+
+    let mut ai: i64 = 0
+    while ai < assert_details.len() {
+        labels.push(X64LabelDef { id: X64_LBL_ASSERT_BASE + builtin.lossy_to[u32](ai), off: cb.pos() })
+        x64_emit_set_trap_jump(cb, CT_STATUS_SEMANTIC_TRAP, assert_details[ai], fixups)?
+        ai += 1
+    }
+
+    labels.push(X64LabelDef { id: X64_LBL_TRAP_DEPTH, off: cb.pos() })
+    cb.emit(x64_enc_mov_ri64(RAX, builtin.to[i64](CT_STATUS_DEPTH_EXCEEDED)) catch { return Err("x64 dst") })
+    cb.emit(x64_enc_store_mem(x64_mem(R14, 0), RAX, 4) catch { return Err("x64 d st") })
+    x64_emit_jmp(cb, X64_LBL_EPILOGUE_NO_DEPTH, fixups)?
+
+    labels.push(X64LabelDef { id: X64_LBL_EPILOGUE, off: cb.pos() })
+    cb.emit(x64_enc_mov_rm(RCX, x64_mem(R12, 56)) catch { return Err("x64 ep ld d") })
+    cb.emit(x64_enc_add_imm(RCX, 1) catch { return Err("x64 ep inc d") })
+    cb.emit(x64_enc_store_mem(x64_mem(R12, 56), RCX, 4) catch { return Err("x64 ep st d") })
+
+    labels.push(X64LabelDef { id: X64_LBL_EPILOGUE_NO_DEPTH, off: cb.pos() })
+    cb.emit(x64_enc_add_imm(RSP, 632) catch { return Err("x64 ep rsp") })
+    cb.emit(x64_enc_pop(R15) catch { return Err("x64 pop r15") })
+    cb.emit(x64_enc_pop(R14) catch { return Err("x64 pop r14") })
+    cb.emit(x64_enc_pop(R13) catch { return Err("x64 pop r13") })
+    cb.emit(x64_enc_pop(R12) catch { return Err("x64 pop r12") })
+    cb.emit(x64_enc_pop(RBX) catch { return Err("x64 pop rbx") })
+    cb.emit(x64_enc_pop(RBP) catch { return Err("x64 pop rbp") })
+    cb.emit(x64_enc_ret())
+
+    let fn_end = cb.pos()
+
+    // Patch all intra-function Rel32 fixups via L1 `fixup_x64_rel32`.
+    let mut fi: i64 = 0
+    while fi < fixups.len() {
+        let fx = fixups[fi]
+        let mut found = false
+        let mut target_off: u64 = 0
+        let mut li: i64 = 0
+        while li < labels.len() {
+            if labels[li].id == fx.label_id {
+                found = true
+                target_off = labels[li].off
+                break
+            }
+            li += 1
+        }
+        if !found { return Err("x64 unresolved label") }
+        let rel = fixup_x64_rel32(fx.disp_off, target_off) catch { return Err("x64 fixup rel32 overflow") }
+        cb.patch_u32(builtin.lossy_to[i64](fx.disp_off), rel)
+        fi += 1
+    }
+
+    return Ok((fn_start, fn_end))
+}
+
+/// Compile a full `CtIrProgram` into relocatable x86-64 (SysV AMD64) machine
+/// code using strictly `packages/kova_isa` L1 encoders and fixups.
+pub fn ct_lower_x86_64(prog: CtIrProgram, sched: CtFuelSchedule) -> Result[CtX64CompiledImage, String] {
+    let mut cb = X64CodeBuf.new()
+    let mut symbols = Vec[CtX64Symbol].new()
+    let mut call_relocs = Vec[CtX64CallReloc].new()
+    let mut unwind_records = Vec[UnwindRecord].new()
+    let mut entry_offset: u64 = 0
+    let mut found_entry = false
+
+    let mut fi: i64 = 0
+    while fi < prog.funcs.len() {
+        let fid = prog.funcs[fi].id
+        let (fn_start, fn_end) = x64_lower_func(prog.funcs[fi].insts.as_slice(), sched, cb, call_relocs)?
+        symbols.push(CtX64Symbol { id: fid, offset: fn_start })
+        if fid == prog.entry_fn_id {
+            entry_offset = fn_start
+            found_entry = true
+        }
+        let urec = UnwindRecord.with_offsets(fn_start, fn_end, 48 + 632, 8, 0) catch {
+            return Err("x64 unwind record")
+        }
+        unwind_records.push(urec)
+        fi += 1
+    }
+    if !found_entry { return Err("x64 missing entry fn") }
+    return Ok(CtX64CompiledImage {
+        entry_offset: entry_offset,
+        code: cb.bytes,
+        symbols: symbols,
+        call_relocs: call_relocs,
+        unwind_records: unwind_records,
+    })
+}

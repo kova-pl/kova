@@ -1,0 +1,377 @@
+//! CTJIT-8..12: Unified `CtEvalEngine` serving all 4 compile-time surfaces
+//! (`comptime fn`/`const fn`, `@comptime_check`, `@macro`, `@derive`) through
+//! one Read-Set dependency tracker, capability mask, Result Cache, `--ct-jit=
+//! auto|on|off|diff` differential cross-check mode, and `std.obs` telemetry.
+//!
+//! ZERO `exec_mem`, ZERO `linker`, ZERO `kova_sandbox` imports here! The native
+//! execution backend is injected via `CtNativeExecCallback`, keeping this engine
+//! cleanly decoupled from out-of-process worker / W^X code.
+package ct_jit
+
+import host_abi.{CtStatus}
+import host_services.{CtHostState}
+import comptime.contract.{
+    CtInvocation,
+    CtInvocationKind,
+    CtExecutionResult,
+    CtFuelSchedule,
+    CtEngineKind,
+    CtTerminalStatus,
+    ct_terminal_status_from_code,
+    ct_terminal_status_code,
+    ct_invocation_kind_id,
+    ct_failure_result,
+}
+import comptime.capabilities.{ct_capabilities_for_kind}
+import comptime.semantic_policy.{CtJitMode, CtHostEnvironment}
+import comptime.execution.{CtExecutionService}
+import comptime.read_set.{CtReadSetRecorder}
+import dev_cache.shm_zero_copy_comptime.{ComptimeWorldEntry}
+import stage1.storage.vec.{DomainVec}
+import std.collections.{Vec}
+import std.obs.{ObsEvent, LogLevel, LogFields, emit_bounded}
+
+/// CLI / env mode for `--ct-jit=auto|on|off|diff`.
+pub enum CtJitCliMode {
+    Auto,
+    On,
+    Off,
+    Diff,
+}
+
+pub fn ct_parse_cli_mode(raw: String) -> Result[CtJitCliMode, String] {
+    if raw == "" || raw == "auto" { return Ok(CtJitCliMode.Auto) }
+    if raw == "on" || raw == "require" { return Ok(CtJitCliMode.On) }
+    if raw == "off" { return Ok(CtJitCliMode.Off) }
+    if raw == "diff" { return Ok(CtJitCliMode.Diff) }
+    return Err("invalid --ct-jit value (expected auto|on|off|diff)")
+}
+
+/// Structured differential comparison verdict between authoritative interpreter
+/// and sandboxed native `CtWorker`.
+pub struct CtDiffReport {
+    pub matched: bool,
+    pub interp_trace: CtEvalTrace,
+    pub native_trace: CtEvalTrace,
+    pub mismatch_field: String,
+}
+
+pub fn ct_compare_traces(interp: CtEvalTrace, native: CtEvalTrace) -> CtDiffReport {
+    if interp.status != native.status {
+        return CtDiffReport { matched: false, interp_trace: interp, native_trace: native, mismatch_field: "status" }
+    }
+    if interp.trap_detail != native.trap_detail {
+        return CtDiffReport { matched: false, interp_trace: interp, native_trace: native, mismatch_field: "trap_detail" }
+    }
+    if interp.value_tag != native.value_tag {
+        return CtDiffReport { matched: false, interp_trace: interp, native_trace: native, mismatch_field: "value_tag" }
+    }
+    if interp.value_bits != native.value_bits {
+        return CtDiffReport { matched: false, interp_trace: interp, native_trace: native, mismatch_field: "value_bits" }
+    }
+    if interp.fuel_used != native.fuel_used {
+        return CtDiffReport { matched: false, interp_trace: interp, native_trace: native, mismatch_field: "fuel_used" }
+    }
+    if interp.diag_count != native.diag_count {
+        return CtDiffReport { matched: false, interp_trace: interp, native_trace: native, mismatch_field: "diag_count" }
+    }
+    if interp.emitted_tokens != native.emitted_tokens {
+        return CtDiffReport { matched: false, interp_trace: interp, native_trace: native, mismatch_field: "emitted_tokens" }
+    }
+    if interp.read_set_digest != native.read_set_digest {
+        return CtDiffReport { matched: false, interp_trace: interp, native_trace: native, mismatch_field: "read_set_digest" }
+    }
+    return CtDiffReport { matched: true, interp_trace: interp, native_trace: native, mismatch_field: "" }
+}
+
+/// Structured observability counters emitted alongside `std.obs` events.
+pub struct CtObsCounters {
+    pub eval_count: u64,
+    pub cache_hits: u64,
+    pub worker_respawns: u64,
+    pub fuel_used: u64,
+    pub fallback_count: u64,
+    pub diff_runs: u64,
+    pub diff_mismatches: u64,
+}
+
+impl CtObsCounters {
+    pub fn zero() -> CtObsCounters {
+        return CtObsCounters {
+            eval_count: 0,
+            cache_hits: 0,
+            worker_respawns: 0,
+            fuel_used: 0,
+            fallback_count: 0,
+            diff_runs: 0,
+            diff_mismatches: 0,
+        }
+    }
+}
+
+/// Native CT-IR execution callback injected by the worker / test harness.
+pub type CtNativeIrFn = fn(CtIrProgram, Vec[i64], mut CtHostState, Vec[CtHostQuerySnapshot], CtFuelSchedule, u32) -> Result[CtEvalTrace, String]
+
+fn ct_obs_emit(enabled: bool, name: String, site_id: u32, val: u64) -> void {
+    if !enabled { return }
+    let _ = emit_bounded(ObsEvent {
+        name: name,
+        level: LogLevel.Debug,
+        site_id: site_id,
+        fields: LogFields.empty(),
+        trace_id_hi: 0,
+        trace_id_lo: val,
+        span_id: 0,
+    }, 256)
+}
+
+/// Unified compile-time evaluation engine serving all 4 surfaces:
+///   1. `comptime fn` / `const fn`
+///   2. `@comptime_check`
+///   3. `@macro`
+///   4. `@derive`
+pub struct CtEvalEngine {
+    pub cli_mode: CtJitCliMode,
+    pub service: CtExecutionService,
+    pub counters: CtObsCounters,
+    pub obs_enabled: bool,
+    pub tier_up_threshold: u64,
+}
+
+impl CtEvalEngine {
+    pub fn new(cli_mode: CtJitCliMode, host_env: CtHostEnvironment, obs_enabled: bool) -> CtEvalEngine {
+        let svc_mode = match cli_mode {
+            CtJitCliMode.Off => CtJitMode.Off,
+            CtJitCliMode.On => CtJitMode.Require,
+            CtJitCliMode.Auto => CtJitMode.Auto,
+            CtJitCliMode.Diff => CtJitMode.Auto,
+        }
+        let mut svc = CtExecutionService.new(svc_mode, host_env, CtFuelSchedule.v1())
+        svc.obs_enabled = obs_enabled
+        return CtEvalEngine {
+            cli_mode: cli_mode,
+            service: svc,
+            counters: CtObsCounters.zero(),
+            obs_enabled: obs_enabled,
+            tier_up_threshold: 1,
+        }
+    }
+
+    pub fn record_worker_respawn(mut self) -> void {
+        self.counters.worker_respawns += 1
+        ct_obs_emit(self.obs_enabled, "ct_jit.worker_respawns", 1, self.counters.worker_respawns)
+    }
+
+    /// Evaluate a CT-IR program on ANY of the 4 surfaces through the unified
+    /// Read-Set cache, capability mask, and `--ct-jit=auto|on|off|diff` policy.
+    pub fn eval_ir(
+        mut self,
+        invocation: CtInvocation,
+        prog: CtIrProgram,
+        args: Vec[i64],
+        snaps: Vec[CtHostQuerySnapshot],
+        world: DomainVec[ComptimeWorldEntry],
+        native_fn: Option[CtNativeIrFn],
+    ) -> (CtExecutionResult, Option[CtDiffReport]) {
+        let sched = self.service.fuel_schedule
+        let kind_id = ct_invocation_kind_id(invocation.kind)
+        let eff_caps = invocation.capabilities_mask & ct_capabilities_for_kind(invocation.kind)
+        let fuel_budget = if invocation.fuel_budget > 0 { invocation.fuel_budget } else { sched.default_max_fuel }
+        let depth_budget = if invocation.depth_budget > 0 { invocation.depth_budget } else { sched.default_max_depth }
+        let arena_budget = if invocation.arena_budget_bytes > 0 { invocation.arena_budget_bytes } else { 65536 }
+
+        self.counters.eval_count += 1
+        ct_obs_emit(self.obs_enabled, "ct_jit.eval_count", kind_id, self.counters.eval_count)
+
+        // Stage 1: Check revision staleness.
+        if invocation.revision_id < self.service.current_revision_id {
+            let mut stale = ct_failure_result(invocation, CtEngineKind.None, CtTerminalStatus.Cancelled, "revision stale", 0, 0)
+            stale.revision_stale = true
+            return (stale, None)
+        }
+
+        // Stage 2: Check engine-independent Read-Set cache (unless Diff mode forces bypass!).
+        let bypass = invocation.bypass_cache || match self.cli_mode { CtJitCliMode.Diff => true, _ => false }
+        let mut eff_inv = invocation
+        eff_inv.bypass_cache = bypass
+        if let Some(hit) = self.service.cache.try_lookup(eff_inv, sched, world, fuel_budget, depth_budget) {
+            self.counters.cache_hits += 1
+            ct_obs_emit(self.obs_enabled, "ct_jit.cache_hits", kind_id, self.counters.cache_hits)
+            let res = CtExecutionResult {
+                invocation_id: invocation.invocation_id,
+                revision_id: invocation.revision_id,
+                status: ct_terminal_status_from_code(hit.status_code),
+                engine: CtEngineKind.Cache,
+                value_digest: hit.value_digest,
+                value_tag: hit.value_tag,
+                value_hi: hit.value_hi,
+                fuel_used: hit.fuel_used,
+                depth_peak: hit.depth_peak,
+                primary_span_start: hit.primary_span_start,
+                primary_span_len: hit.primary_span_len,
+                diag_count: hit.diag_count,
+                diag_message: hit.diag_message,
+                emitted_token_count: hit.emitted_token_count,
+                read_set_digest: hit.read_set_digest,
+                cache_hit: true,
+                revision_stale: false,
+            }
+            return (res, None)
+        }
+
+        // Always execute via interpreter when mode is Off or Diff (or fallback).
+        let use_native = match self.cli_mode {
+            CtJitCliMode.Off => false,
+            CtJitCliMode.On => true,
+            CtJitCliMode.Auto => native_fn.is_some(),
+            CtJitCliMode.Diff => true,
+        }
+
+        let mut hs_interp = CtHostState.new(
+            invocation.invocation_id, eff_caps, fuel_budget, depth_budget,
+            arena_budget, 64, invocation.target.target_digest,
+        )
+        let mut hs_native = CtHostState.new(
+            invocation.invocation_id, eff_caps, fuel_budget, depth_budget,
+            arena_budget, 64, invocation.target.target_digest,
+        )
+
+        let mut diff_opt: Option[CtDiffReport] = None
+        let mut chosen_trace = CtEvalTrace {
+            status: 0, trap_detail: 0, value_tag: 0, value_bits: 0,
+            fuel_used: 0, depth_peak: 0, diag_count: 0, emitted_tokens: 0, read_set_digest: 0,
+        }
+        let mut chosen_engine = CtEngineKind.Interpreter
+        let mut chosen_deps = hs_interp.read_set.deps
+
+        match self.cli_mode {
+            CtJitCliMode.Diff => {
+                self.counters.diff_runs += 1
+                let it = ct_ir_interpret(prog, args, hs_interp, snaps, sched)
+                let nt = match native_fn {
+                    Some(nfn) => nfn(prog, args, hs_native, snaps, sched, kind_id) catch |err| {
+                        let fail = ct_failure_result(invocation, CtEngineKind.NativeWorker, CtTerminalStatus.EngineFault, err, 0, 0)
+                        hs_interp.drop()
+                        hs_native.drop()
+                        return (fail, None)
+                    },
+                    None => {
+                        let fail = ct_failure_result(invocation, CtEngineKind.None, CtTerminalStatus.RuntimeUnavailable, "diff mode requires native backend", 0, 0)
+                        hs_interp.drop()
+                        hs_native.drop()
+                        return (fail, None)
+                    },
+                }
+                let report = ct_compare_traces(it, nt)
+                if !report.matched {
+                    self.counters.diff_mismatches += 1
+                }
+                chosen_trace = nt
+                chosen_engine = CtEngineKind.NativeWorker
+                chosen_deps = hs_native.read_set.deps
+                diff_opt = Some(report)
+            },
+            CtJitCliMode.Off => {
+                chosen_trace = ct_ir_interpret(prog, args, hs_interp, snaps, sched)
+                chosen_engine = CtEngineKind.Interpreter
+                chosen_deps = hs_interp.read_set.deps
+            },
+            CtJitCliMode.On => {
+                match native_fn {
+                    Some(nfn) => {
+                        chosen_trace = nfn(prog, args, hs_native, snaps, sched, kind_id) catch |err| {
+                            let fail = ct_failure_result(invocation, CtEngineKind.NativeWorker, CtTerminalStatus.EngineFault, err, 0, 0)
+                            hs_interp.drop()
+                            hs_native.drop()
+                            return (fail, None)
+                        }
+                        chosen_engine = CtEngineKind.NativeWorker
+                        chosen_deps = hs_native.read_set.deps
+                    },
+                    None => {
+                        let fail = ct_failure_result(invocation, CtEngineKind.None, CtTerminalStatus.RuntimeUnavailable, "native backend unavailable in --ct-jit=on mode", 0, 0)
+                        hs_interp.drop()
+                        hs_native.drop()
+                        return (fail, None)
+                    },
+                }
+            },
+            CtJitCliMode.Auto => {
+                if use_native {
+                    match native_fn {
+                        Some(nfn) => {
+                            let nres = nfn(prog, args, hs_native, snaps, sched, kind_id)
+                            match nres {
+                                Ok(t) => {
+                                    chosen_trace = t
+                                    chosen_engine = CtEngineKind.NativeWorker
+                                    chosen_deps = hs_native.read_set.deps
+                                },
+                                Err(_) => {
+                                    self.counters.fallback_count += 1
+                                    ct_obs_emit(self.obs_enabled, "ct_jit.fallback_count", kind_id, self.counters.fallback_count)
+                                    chosen_trace = ct_ir_interpret(prog, args, hs_interp, snaps, sched)
+                                    chosen_engine = CtEngineKind.Interpreter
+                                    chosen_deps = hs_interp.read_set.deps
+                                },
+                            }
+                        },
+                        None => {
+                            self.counters.fallback_count += 1
+                            chosen_trace = ct_ir_interpret(prog, args, hs_interp, snaps, sched)
+                            chosen_engine = CtEngineKind.Interpreter
+                            chosen_deps = hs_interp.read_set.deps
+                        },
+                    }
+                } else {
+                    self.counters.fallback_count += 1
+                    chosen_trace = ct_ir_interpret(prog, args, hs_interp, snaps, sched)
+                    chosen_engine = CtEngineKind.Interpreter
+                    chosen_deps = hs_interp.read_set.deps
+                }
+            },
+        }
+
+        self.counters.fuel_used += chosen_trace.fuel_used
+        ct_obs_emit(self.obs_enabled, "ct_jit.fuel_used", kind_id, chosen_trace.fuel_used)
+
+        let res = CtExecutionResult {
+            invocation_id: invocation.invocation_id,
+            revision_id: invocation.revision_id,
+            status: ct_terminal_status_from_code(chosen_trace.status),
+            engine: chosen_engine,
+            value_digest: builtin.bitcast[i64](chosen_trace.value_bits),
+            value_tag: chosen_trace.value_tag,
+            value_hi: 0,
+            fuel_used: chosen_trace.fuel_used,
+            depth_peak: chosen_trace.depth_peak,
+            primary_span_start: 0,
+            primary_span_len: chosen_trace.trap_detail,
+            diag_count: chosen_trace.diag_count,
+            diag_message: "",
+            emitted_token_count: chosen_trace.emitted_tokens,
+            read_set_digest: chosen_trace.read_set_digest,
+            cache_hit: false,
+            revision_stale: false,
+        }
+
+        // Stage 3: Commit non-bypassed successful results to the shared Read-Set cache.
+        if !bypass && chosen_trace.status == 0 {
+            let _ = self.service.cache.commit(
+                eff_inv, sched, world, chosen_deps, res, fuel_budget, depth_budget,
+            )
+        }
+
+        hs_interp.drop()
+        hs_native.drop()
+        return (res, diff_opt)
+    }
+
+    pub fn advance_revision(mut self) -> u64 {
+        return self.service.advance_revision()
+    }
+
+    pub fn drop(mut self) -> void {
+        self.service.drop()
+    }
+}
