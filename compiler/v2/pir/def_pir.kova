@@ -1,0 +1,1721 @@
+//! Immutable per-function DefPir representation (SDD-05 §1.1–§1.2).
+//!
+//! Dense `InstIdx`, `BlockIdx`, and `LocalIdx` index spaces, compact opcode and
+//! operand arrays, zero mutable backpointers, deterministic domain-separated
+//! BLAKE3-256 content hashing (`def_pir_fp` + separated `ir_digest`,
+//! `code_digest`, `abi_digest`, `proof_digest`, and `debug_digest`), and
+//! independent ownership that survives builder / scratch reset.
+package stage1.v2.pir.def_pir
+
+import std.collections.{Vec}
+import std.hash.blake3.{Blake3Hasher}
+import std.mem.{Le16, Le32, Le64}
+import std.text.{from_utf8_lossy}
+
+pub const ID_NONE: u32 = 0xffffffff
+
+pub const PIR_REP_STRUCTURED: u8 = 0
+pub const PIR_REP_RAW_SSA: u8 = 1
+pub const PIR_REP_POST_SPLIT: u8 = 2
+
+// Canonical CBPIR v1 opcode constants (matches compiler/pir/cbpir_schema.json).
+pub const OP_COUNT: u16 = 118
+pub const OP_NOP: u16 = 0
+pub const OP_BLOCK: u16 = 1
+pub const OP_PARAM: u16 = 2
+pub const OP_CONST: u16 = 3
+pub const OP_COPY: u16 = 4
+pub const OP_LOAD: u16 = 5
+pub const OP_STORE: u16 = 6
+pub const OP_ADD: u16 = 7
+pub const OP_SUB: u16 = 8
+pub const OP_MUL: u16 = 9
+pub const OP_DIV: u16 = 10
+pub const OP_EQ: u16 = 11
+pub const OP_LT: u16 = 12
+pub const OP_CALL: u16 = 13
+pub const OP_JUMP: u16 = 18
+pub const OP_BRANCH: u16 = 19
+pub const OP_RETURN: u16 = 20
+pub const OP_UNREACHABLE: u16 = 21
+pub const OP_CAST: u16 = 24
+pub const OP_CALL_RESOLVED: u16 = 26
+pub const OP_ADDR_LOCAL: u16 = 44
+pub const OP_DEFER: u16 = 64
+pub const OP_SUSPEND_YIELD: u16 = 110
+pub const OP_SUSPEND_SLEEP: u16 = 111
+pub const OP_SUSPEND_RECV: u16 = 112
+pub const OP_SUSPEND_SEND: u16 = 113
+pub const OP_SUSPEND_CHUNK: u16 = 114
+
+// Block terminator flags.
+pub const BLOCK_FLAG_ENTRY: u32 = 0x0001
+pub const BLOCK_FLAG_EXIT: u32 = 0x0002
+pub const BLOCK_FLAG_SUSPEND_CONT: u32 = 0x0004
+pub const BLOCK_FLAG_CLEANUP: u32 = 0x0008
+
+// ---------------------------------------------------------------------------
+// Core Value Types & Dense Index Spaces
+// ---------------------------------------------------------------------------
+
+@repr(.c)
+@derive(Clone, Debug)
+pub struct Digest256 {
+    pub bytes: [32]u8,
+}
+
+impl Digest256 {
+    pub fn zero() -> Digest256 {
+        return Digest256 { bytes: [0; 32] }
+    }
+
+    pub fn from_bytes(bytes: [32]u8) -> Digest256 {
+        return Digest256 { bytes: bytes }
+    }
+
+    pub fn is_zero(self) -> bool {
+        for i in 0..32 {
+            if self.bytes[i] != 0 {
+                return false
+            }
+        }
+        return true
+    }
+
+    pub fn equals(self, other: Digest256) -> bool {
+        for i in 0..32 {
+            if self.bytes[i] != other.bytes[i] {
+                return false
+            }
+        }
+        return true
+    }
+
+    pub fn prefix_u64(self) -> u64 {
+        let mut v: u64 = 0
+        for i in 0..8 {
+            v |= builtin.to[u64](self.bytes[i]) << builtin.lossy_to[u64](i * 8)
+        }
+        return v
+    }
+
+    pub fn to_hex(self) -> String {
+        let hex = "0123456789abcdef"
+        let hb = hex.as_bytes()
+        let mut out: [64]u8 = [0; 64]
+        for i in 0..32 {
+            let b = builtin.to[i64](self.bytes[i])
+            out[i * 2] = hb[(b >> 4) & 0x0f]
+            out[i * 2 + 1] = hb[b & 0x0f]
+        }
+        return from_utf8_lossy(out[0..64])
+    }
+}
+
+@repr(.c)
+@derive(Clone, Debug)
+pub struct Range32 {
+    pub start: u32,
+    pub len: u32,
+}
+
+impl Range32 {
+    pub fn empty() -> Range32 {
+        return Range32 { start: 0, len: 0 }
+    }
+
+    pub fn new(start: u32, len: u32) -> Range32 {
+        return Range32 { start: start, len: len }
+    }
+
+    pub fn end_checked(self) -> Option[u64] {
+        let s = builtin.to[u64](self.start)
+        let l = builtin.to[u64](self.len)
+        return Some(s + l)
+    }
+
+    pub fn within(self, total: u64) -> bool {
+        let s = builtin.to[u64](self.start)
+        let l = builtin.to[u64](self.len)
+        if s > total {
+            return false
+        }
+        return l <= total - s
+    }
+}
+
+@repr(.c)
+@derive(Clone, Debug)
+pub struct StableDefKey {
+    pub digest: Digest256,
+}
+
+@repr(.c)
+@derive(Clone, Debug)
+pub struct StablePkgKey {
+    pub digest: Digest256,
+}
+
+@repr(.c)
+@derive(Clone, Debug)
+pub struct InstanceKey {
+    pub digest: Digest256,
+}
+
+@repr(.c)
+@derive(Clone, Debug)
+pub struct InstIdx {
+    pub raw: u32,
+}
+
+impl InstIdx {
+    pub fn none() -> InstIdx { return InstIdx { raw: ID_NONE } }
+    pub fn new(raw: u32) -> InstIdx { return InstIdx { raw: raw } }
+    pub fn is_none(self) -> bool { return self.raw == ID_NONE }
+    pub fn index(self) -> i64 { return builtin.to[i64](self.raw) }
+}
+
+@repr(.c)
+@derive(Clone, Debug)
+pub struct BlockIdx {
+    pub raw: u32,
+}
+
+impl BlockIdx {
+    pub fn none() -> BlockIdx { return BlockIdx { raw: ID_NONE } }
+    pub fn new(raw: u32) -> BlockIdx { return BlockIdx { raw: raw } }
+    pub fn is_none(self) -> bool { return self.raw == ID_NONE }
+    pub fn index(self) -> i64 { return builtin.to[i64](self.raw) }
+}
+
+@repr(.c)
+@derive(Clone, Debug)
+pub struct LocalIdx {
+    pub raw: u32,
+}
+
+impl LocalIdx {
+    pub fn none() -> LocalIdx { return LocalIdx { raw: ID_NONE } }
+    pub fn new(raw: u32) -> LocalIdx { return LocalIdx { raw: raw } }
+    pub fn is_none(self) -> bool { return self.raw == ID_NONE }
+    pub fn index(self) -> i64 { return builtin.to[i64](self.raw) }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical Framed BLAKE3-256 Hasher (SDD-05 §2.2)
+// ---------------------------------------------------------------------------
+
+pub struct FramedHasher {
+    inner: Blake3Hasher,
+    field_count: u32,
+}
+
+impl FramedHasher {
+    pub fn new(domain: String) -> FramedHasher {
+        let mut h = Blake3Hasher.new()
+        let db = domain.as_bytes()
+        let len_buf = Le32.new(builtin.truncate[u32](db.len())).to_bytes()
+        h.update(len_buf[0..4])
+        h.update(db)
+        return FramedHasher { inner: move h, field_count: 0 }
+    }
+
+    pub fn push_u8(mut self, v: u8) -> void {
+        let mut b: [10]u8 = [0; 10]
+        b[0] = 1
+        let lb = Le64.new(1).to_bytes()
+        for i in 0..8 { b[1 + i] = lb[i] }
+        b[9] = v
+        self.inner.update(b[0..10])
+        self.field_count += 1
+    }
+
+    pub fn push_bool(mut self, v: bool) -> void {
+        let bv: u8 = if v { 1 } else { 0 }
+        self.push_u8(bv)
+    }
+
+    pub fn push_u16(mut self, v: u16) -> void {
+        let mut b: [11]u8 = [0; 11]
+        b[0] = 2
+        let lb = Le64.new(2).to_bytes()
+        for i in 0..8 { b[1 + i] = lb[i] }
+        let vb = Le16.new(v).to_bytes()
+        b[9] = vb[0]
+        b[10] = vb[1]
+        self.inner.update(b[0..11])
+        self.field_count += 1
+    }
+
+    pub fn push_u32(mut self, v: u32) -> void {
+        let mut b: [13]u8 = [0; 13]
+        b[0] = 3
+        let lb = Le64.new(4).to_bytes()
+        for i in 0..8 { b[1 + i] = lb[i] }
+        let vb = Le32.new(v).to_bytes()
+        for i in 0..4 { b[9 + i] = vb[i] }
+        self.inner.update(b[0..13])
+        self.field_count += 1
+    }
+
+    pub fn push_u64(mut self, v: u64) -> void {
+        let mut b: [17]u8 = [0; 17]
+        b[0] = 4
+        let lb = Le64.new(8).to_bytes()
+        for i in 0..8 { b[1 + i] = lb[i] }
+        let vb = Le64.new(v).to_bytes()
+        for i in 0..8 { b[9 + i] = vb[i] }
+        self.inner.update(b[0..17])
+        self.field_count += 1
+    }
+
+    pub fn push_digest(mut self, d: Digest256) -> void {
+        let mut hdr: [9]u8 = [0; 9]
+        hdr[0] = 5
+        let lb = Le64.new(32).to_bytes()
+        for i in 0..8 { hdr[1 + i] = lb[i] }
+        self.inner.update(hdr[0..9])
+        self.inner.update(d.bytes[0..32])
+        self.field_count += 1
+    }
+
+    pub fn push_bytes(mut self, data: []u8) -> void {
+        let mut hdr: [9]u8 = [0; 9]
+        hdr[0] = 6
+        let lb = Le64.new(builtin.lossy_to[u64](data.len())).to_bytes()
+        for i in 0..8 { hdr[1 + i] = lb[i] }
+        self.inner.update(hdr[0..9])
+        if data.len() > 0 {
+            self.inner.update(data)
+        }
+        self.field_count += 1
+    }
+
+    pub fn push_str(mut self, s: String) -> void {
+        let mut hdr: [9]u8 = [0; 9]
+        hdr[0] = 7
+        let sb = s.as_bytes()
+        let lb = Le64.new(builtin.lossy_to[u64](sb.len())).to_bytes()
+        for i in 0..8 { hdr[1 + i] = lb[i] }
+        self.inner.update(hdr[0..9])
+        if sb.len() > 0 {
+            self.inner.update(sb)
+        }
+        self.field_count += 1
+    }
+
+    pub fn push_range(mut self, r: Range32) -> void {
+        self.push_u32(r.start)
+        self.push_u32(r.len)
+    }
+
+    pub fn finish(mut self) -> Digest256 {
+        let tail = Le32.new(self.field_count).to_bytes()
+        self.inner.update(tail[0..4])
+        return Digest256.from_bytes(self.inner.finalize())
+    }
+}
+
+pub fn hash_def_key(pkg: StablePkgKey, decl_path: String, kind: u32, disambig: u32) -> StableDefKey {
+    let mut h = FramedHasher.new("kova.def.v2")
+    h.push_digest(pkg.digest)
+    h.push_str(decl_path)
+    h.push_u32(kind)
+    h.push_u32(disambig)
+    return StableDefKey { digest: h.finish() }
+}
+
+pub fn hash_pkg_key(pkg_path: String, version: String) -> StablePkgKey {
+    let mut h = FramedHasher.new("kova.pkg.v2")
+    h.push_str(pkg_path)
+    h.push_str(version)
+    return StablePkgKey { digest: h.finish() }
+}
+
+pub fn hash_instance_key(def_key: StableDefKey, type_args_digest: Digest256, effect_mask: u64) -> InstanceKey {
+    let mut h = FramedHasher.new("kova.instance.v2")
+    h.push_digest(def_key.digest)
+    h.push_digest(type_args_digest)
+    h.push_u64(effect_mask)
+    return InstanceKey { digest: h.finish() }
+}
+
+// ---------------------------------------------------------------------------
+// Operand Descriptor Table Types (SDD-05 §1.2.3)
+// ---------------------------------------------------------------------------
+
+pub enum PirOperandKind {
+    Absent,
+    Immediate,
+    Value,
+    Instruction,
+    Block,
+    Declaration,
+    Symbol,
+    Type,
+    Constant,
+    Global,
+    OperandStart,
+    OperandLength,
+    Flags,
+}
+
+pub enum PirOperandListKind {
+    None,
+    Values,
+    Tagged,
+    PhiPairs,
+    SwitchArms,
+    MatchArms,
+    AtomicOperands,
+    CleanupPaths,
+}
+
+@derive(Clone, Debug)
+pub struct PirOperandSpec {
+    pub op0: PirOperandKind,
+    pub op1: PirOperandKind,
+    pub op2: PirOperandKind,
+    pub list: PirOperandListKind,
+    pub flag_selector: u16,
+}
+
+// ---------------------------------------------------------------------------
+// Immutable Table & Function-Local Record Types (SDD-05 §1.2.1–§1.2.2)
+// ---------------------------------------------------------------------------
+
+@repr(.c)
+@derive(Clone, Debug)
+pub struct PirSymbol {
+    pub text: Range32,
+    pub hash: u64,
+}
+
+@repr(.c)
+@derive(Clone, Debug)
+pub struct PirType {
+    pub kind: u8,
+    pub flags: u8,
+    pub tag_bits: u16,
+    pub align: u32,
+    pub name: u32,
+    pub package_symbol: u32,
+    pub first: u32,
+    pub second: u32,
+    pub extra: Range32,
+    pub structural_key: Digest256,
+}
+
+@repr(.c)
+@derive(Clone, Debug)
+pub struct PirConstant {
+    pub bits_or_offset: u64,
+    pub len_or_high: u32,
+    pub ty: u32,
+}
+
+@repr(.c)
+@derive(Clone, Debug)
+pub struct PirDecl {
+    pub key: InstanceKey,
+    pub name: u32,
+    pub link_name: u32,
+    pub export_name: u32,
+    pub ret_ty: u32,
+    pub params: Range32,
+    pub flags: u32,
+    pub effects: u64,
+    pub stackless_role: u8,
+    pub shared_mono: bool,
+    pub abi_digest: Digest256,
+}
+
+@repr(.c)
+@derive(Clone, Debug)
+pub struct PirLocal {
+    pub ty: u32,
+    pub name: u32,
+    pub flags: u16,
+    pub slot_class: u16,
+    pub scope: u32,
+}
+
+@repr(.c)
+@derive(Clone, Debug)
+pub struct PirSpan {
+    pub line: u32,
+    pub column: u32,
+    pub file: u32,
+}
+
+@repr(.c)
+@derive(Clone, Debug)
+pub struct PirScope {
+    pub parent: u32,
+    pub span: u32,
+}
+
+@repr(.c)
+@derive(Clone, Debug)
+pub struct PirBlock {
+    pub instructions: Range32,
+    pub tail: u32,
+    pub cleanups: Range32,
+    pub flags: u32,
+}
+
+@repr(.c)
+@derive(Clone, Debug)
+pub struct PirInst {
+    pub opcode: u16,
+    pub flags: u16,
+    pub result: u32,
+    pub ty: u32,
+    pub op0: u32,
+    pub op1: u32,
+    pub op2: u32,
+    pub extra: Range32,
+    pub span: u32,
+    pub scope: u32,
+    pub origin: u32,
+}
+
+@repr(.c)
+@derive(Clone, Debug)
+pub struct PirOrigin {
+    pub operation_id: Digest256,
+    pub source_operation: Digest256,
+    pub transform: u16,
+    pub ordinal: u16,
+}
+
+@repr(.c)
+@derive(Clone, Debug)
+pub struct CleanupBinding {
+    pub inst: u32,
+    pub role: u32,
+    pub destination: u32,
+    pub root: u32,
+    pub owner: u32,
+    pub kind: u32,
+    pub path: Range32,
+}
+
+@repr(.c)
+@derive(Clone, Debug)
+pub struct PirProofUse {
+    pub operation_id: Digest256,
+    pub site_digest: Digest256,
+    pub vc_digest: Digest256,
+    pub environment_digest: Digest256,
+    pub conclusion_digest: Digest256,
+    pub authority_kind: u8,
+    pub eliminated_flags: u16,
+    pub certificate_index: u32,
+}
+
+@repr(.c)
+@derive(Clone, Debug)
+pub struct PirCoroSummary {
+    pub state_count: u32,
+    pub frame_bytes: u64,
+    pub header_bytes: u32,
+    pub embedded_bytes: u32,
+    pub cert_digest: Digest256,
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+@derive(Debug, Clone)
+pub enum DefPirError {
+    InvalidRepresentation(u8),
+    InvalidEntryBlock(u32),
+    BlockInstRangeOutOfBounds(u32),
+    BlockInstIdOutOfBounds(u32),
+    BlockCleanupRangeOutOfBounds(u32),
+    BlockTailOutOfBounds(u32),
+    InvalidOpcode(u16),
+    InstOperandRangeOutOfBounds(u32),
+    InstOperandValueOutOfBounds(u32),
+    InstSpanOutOfBounds(u32),
+    InstScopeOutOfBounds(u32),
+    InstOriginOutOfBounds(u32),
+    InstTypeOutOfBounds(u32),
+    InstLocalOutOfBounds(u32),
+    InstConstantOutOfBounds(u32),
+    InstBlockOutOfBounds(u32),
+    InstSymbolOutOfBounds(u32),
+    InvalidResultId(u32),
+    DuplicateResultId(u32),
+    SymbolRangeOutOfBounds(u32),
+    ConstantTypeOutOfBounds(u32),
+    DeclOutOfBounds(u32),
+    InvalidPointerWidth(u8),
+    FingerprintMismatch,
+    AlreadyFrozen,
+}
+
+// ---------------------------------------------------------------------------
+// Immutable DefPir (Zero Mutable Backpointers, Independent Ownership)
+// ---------------------------------------------------------------------------
+
+pub struct DefPir {
+    pub key: InstanceKey,
+    pub definition: StableDefKey,
+    pub package: StablePkgKey,
+    pub declaration: u32,
+    pub entry_block: BlockIdx,
+    pub module_flags: u32,
+    pub representation: u8,
+    pub pointer_bytes: u8,
+
+    // Compact immutable table segments (private owned copies).
+    strings: Vec[u8],
+    symbols: Vec[PirSymbol],
+    types: Vec[PirType],
+    constants: Vec[PirConstant],
+    declarations: Vec[PirDecl],
+
+    // Function-local dense arrays (InstIdx, BlockIdx, LocalIdx).
+    locals: Vec[PirLocal],
+    blocks: Vec[PirBlock],
+    instructions: Vec[PirInst],
+    block_instructions: Vec[u32],
+    operands: Vec[u32],
+    cleanup_lists: Vec[u32],
+    cleanup_bindings: Vec[CleanupBinding],
+    cleanup_paths: Vec[u32],
+    spans: Vec[PirSpan],
+    scopes: Vec[PirScope],
+    origins: Vec[PirOrigin],
+    proofs: Vec[PirProofUse],
+
+    pub coroutine: Option[PirCoroSummary],
+
+    // Separated canonical BLAKE3-256 digests + overall content hash.
+    pub source_digest: Digest256,
+    pub pre_cert_ir_digest: Digest256,
+    pub ir_digest: Digest256,
+    pub code_digest: Digest256,
+    pub abi_digest: Digest256,
+    pub proof_digest: Digest256,
+    pub debug_digest: Digest256,
+    pub def_pir_fp: Digest256,
+}
+
+impl DefPir {
+    // Read-only accessors (no mutable setters exist on DefPir).
+    pub fn inst_count(self) -> i64 { return self.instructions.len() }
+    pub fn block_count(self) -> i64 { return self.blocks.len() }
+    pub fn local_count(self) -> i64 { return self.locals.len() }
+    pub fn operand_count(self) -> i64 { return self.operands.len() }
+    pub fn symbol_count(self) -> i64 { return self.symbols.len() }
+    pub fn type_count(self) -> i64 { return self.types.len() }
+    pub fn decl_count(self) -> i64 { return self.declarations.len() }
+    pub fn proof_count(self) -> i64 { return self.proofs.len() }
+    pub fn span_count(self) -> i64 { return self.spans.len() }
+    pub fn scope_count(self) -> i64 { return self.scopes.len() }
+
+    pub fn inst_at(self, idx: InstIdx) -> Option[PirInst] {
+        if idx.is_none() { return None }
+        let i = idx.index()
+        if i < 0 || i >= self.instructions.len() { return None }
+        return Some(self.instructions[i].clone())
+    }
+
+    pub fn block_at(self, idx: BlockIdx) -> Option[PirBlock] {
+        if idx.is_none() { return None }
+        let i = idx.index()
+        if i < 0 || i >= self.blocks.len() { return None }
+        return Some(self.blocks[i].clone())
+    }
+
+    pub fn local_at(self, idx: LocalIdx) -> Option[PirLocal] {
+        if idx.is_none() { return None }
+        let i = idx.index()
+        if i < 0 || i >= self.locals.len() { return None }
+        return Some(self.locals[i].clone())
+    }
+
+    pub fn operand_at(self, offset: u32) -> Option[u32] {
+        let i = builtin.to[i64](offset)
+        if i < 0 || i >= self.operands.len() { return None }
+        return Some(self.operands[i])
+    }
+
+    pub fn block_inst_id(self, offset: u32) -> Option[InstIdx] {
+        let i = builtin.to[i64](offset)
+        if i < 0 || i >= self.block_instructions.len() { return None }
+        return Some(InstIdx.new(self.block_instructions[i]))
+    }
+
+    pub fn span_at(self, idx: u32) -> Option[PirSpan] {
+        if idx == ID_NONE { return None }
+        let i = builtin.to[i64](idx)
+        if i < 0 || i >= self.spans.len() { return None }
+        return Some(self.spans[i].clone())
+    }
+
+    pub fn symbol_text(self, sym_idx: u32) -> Option[String] {
+        let i = builtin.to[i64](sym_idx)
+        if i < 0 || i >= self.symbols.len() { return None }
+        let sym = self.symbols[i].clone()
+        let start = builtin.to[i64](sym.text.start)
+        let end = start + builtin.to[i64](sym.text.len)
+        if start < 0 || end > self.strings.len() { return None }
+        return Some(from_utf8_lossy(self.strings.as_slice()[start..end]))
+    }
+
+    pub fn verify_integrity(self) -> Result[void, DefPirError] {
+        validate_structure(
+            self.representation,
+            self.pointer_bytes,
+            self.declaration,
+            self.entry_block.raw,
+            self.strings.len(),
+            self.symbols.as_slice(),
+            self.types.len(),
+            self.constants.as_slice(),
+            self.declarations.as_slice(),
+            self.locals.len(),
+            self.blocks.as_slice(),
+            self.instructions.as_slice(),
+            self.block_instructions.as_slice(),
+            self.operands.as_slice(),
+            self.cleanup_lists.len(),
+            self.spans.len(),
+            self.scopes.len(),
+            self.origins.len(),
+        )?
+
+        let recomputed_code = compute_code_digest(
+            self.representation,
+            self.pointer_bytes,
+            self.entry_block.raw,
+            self.module_flags,
+            self.types.as_slice(),
+            self.constants.as_slice(),
+            self.locals.as_slice(),
+            self.blocks.as_slice(),
+            self.instructions.as_slice(),
+            self.block_instructions.as_slice(),
+            self.operands.as_slice(),
+            self.cleanup_lists.as_slice(),
+            self.cleanup_bindings.as_slice(),
+            self.cleanup_paths.as_slice(),
+        )
+        let recomputed_abi = compute_abi_digest(
+            self.declaration,
+            self.pointer_bytes,
+            self.declarations.as_slice(),
+        )
+        let recomputed_proof = compute_proof_digest(self.proofs.as_slice())
+        let recomputed_debug = compute_debug_digest(
+            self.strings.as_slice(),
+            self.symbols.as_slice(),
+            self.spans.as_slice(),
+            self.scopes.as_slice(),
+            self.origins.as_slice(),
+            self.instructions.as_slice(),
+        )
+        let recomputed_pre_cert_ir = compute_pre_cert_ir_digest(
+            self.key,
+            self.definition,
+            self.package,
+            recomputed_code,
+            recomputed_abi,
+            recomputed_proof,
+            recomputed_debug,
+        )
+        let recomputed_ir = compute_ir_digest(
+            recomputed_pre_cert_ir,
+            copy_coro_opt(self.coroutine),
+        )
+        let recomputed_fp = compute_def_pir_fp(self.source_digest, recomputed_ir)
+
+        if !recomputed_code.equals(self.code_digest)
+            || !recomputed_abi.equals(self.abi_digest)
+            || !recomputed_proof.equals(self.proof_digest)
+            || !recomputed_debug.equals(self.debug_digest)
+            || !recomputed_pre_cert_ir.equals(self.pre_cert_ir_digest)
+            || !recomputed_ir.equals(self.ir_digest)
+            || !recomputed_fp.equals(self.def_pir_fp)
+        {
+            return Err(DefPirError.FingerprintMismatch)
+        }
+        return Ok(void)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scratch-phase Builder -> Immutable DefPir publication
+// ---------------------------------------------------------------------------
+
+pub struct DefPirBuilder {
+    pub key: InstanceKey,
+    pub definition: StableDefKey,
+    pub package: StablePkgKey,
+    pub declaration: u32,
+    pub entry_block: BlockIdx,
+    pub module_flags: u32,
+    pub representation: u8,
+    pub pointer_bytes: u8,
+    pub source_digest: Digest256,
+
+    strings: Vec[u8],
+    symbols: Vec[PirSymbol],
+    types: Vec[PirType],
+    constants: Vec[PirConstant],
+    declarations: Vec[PirDecl],
+
+    locals: Vec[PirLocal],
+    blocks: Vec[PirBlock],
+    instructions: Vec[PirInst],
+    block_instructions: Vec[u32],
+    operands: Vec[u32],
+    cleanup_lists: Vec[u32],
+    cleanup_bindings: Vec[CleanupBinding],
+    cleanup_paths: Vec[u32],
+    spans: Vec[PirSpan],
+    scopes: Vec[PirScope],
+    origins: Vec[PirOrigin],
+    proofs: Vec[PirProofUse],
+
+    pub coroutine: Option[PirCoroSummary],
+}
+
+impl DefPirBuilder {
+    pub fn new(
+        key: InstanceKey,
+        definition: StableDefKey,
+        package: StablePkgKey,
+        source_digest: Digest256,
+        representation: u8,
+        pointer_bytes: u8,
+    ) -> DefPirBuilder {
+        return DefPirBuilder {
+            key: key,
+            definition: definition,
+            package: package,
+            declaration: ID_NONE,
+            entry_block: BlockIdx.none(),
+            module_flags: 0,
+            representation: representation,
+            pointer_bytes: pointer_bytes,
+            source_digest: source_digest,
+            strings: Vec[u8].new(),
+            symbols: Vec[PirSymbol].new(),
+            types: Vec[PirType].new(),
+            constants: Vec[PirConstant].new(),
+            declarations: Vec[PirDecl].new(),
+            locals: Vec[PirLocal].new(),
+            blocks: Vec[PirBlock].new(),
+            instructions: Vec[PirInst].new(),
+            block_instructions: Vec[u32].new(),
+            operands: Vec[u32].new(),
+            cleanup_lists: Vec[u32].new(),
+            cleanup_bindings: Vec[CleanupBinding].new(),
+            cleanup_paths: Vec[u32].new(),
+            spans: Vec[PirSpan].new(),
+            scopes: Vec[PirScope].new(),
+            origins: Vec[PirOrigin].new(),
+            proofs: Vec[PirProofUse].new(),
+            coroutine: None,
+        }
+    }
+
+    pub fn intern_symbol(mut self, text: String) -> u32 {
+        let start = builtin.truncate[u32](self.strings.len())
+        let sb = text.as_bytes()
+        for i in 0..sb.len() {
+            self.strings.push(sb[i])
+        }
+        let mut h = FramedHasher.new("kova.pir.sym.v2")
+        h.push_bytes(sb)
+        let d = h.finish()
+        let id = builtin.truncate[u32](self.symbols.len())
+        self.symbols.push(PirSymbol {
+            text: Range32.new(start, builtin.truncate[u32](sb.len())),
+            hash: d.prefix_u64(),
+        })
+        return id
+    }
+
+    pub fn add_type(mut self, ty: PirType) -> u32 {
+        let id = builtin.truncate[u32](self.types.len())
+        self.types.push(ty)
+        return id
+    }
+
+    pub fn add_constant(mut self, c: PirConstant) -> u32 {
+        let id = builtin.truncate[u32](self.constants.len())
+        self.constants.push(c)
+        return id
+    }
+
+    pub fn add_decl(mut self, decl: PirDecl) -> u32 {
+        let id = builtin.truncate[u32](self.declarations.len())
+        self.declarations.push(decl)
+        return id
+    }
+
+    pub fn add_local(mut self, local: PirLocal) -> LocalIdx {
+        let id = builtin.truncate[u32](self.locals.len())
+        self.locals.push(local)
+        return LocalIdx.new(id)
+    }
+
+    pub fn add_span(mut self, span: PirSpan) -> u32 {
+        let id = builtin.truncate[u32](self.spans.len())
+        self.spans.push(span)
+        return id
+    }
+
+    pub fn add_scope(mut self, scope: PirScope) -> u32 {
+        let id = builtin.truncate[u32](self.scopes.len())
+        self.scopes.push(scope)
+        return id
+    }
+
+    pub fn add_origin(mut self, origin: PirOrigin) -> u32 {
+        let id = builtin.truncate[u32](self.origins.len())
+        self.origins.push(origin)
+        return id
+    }
+
+    pub fn add_proof(mut self, proof: PirProofUse) -> u32 {
+        let id = builtin.truncate[u32](self.proofs.len())
+        self.proofs.push(proof)
+        return id
+    }
+
+    pub fn push_operands(mut self, ops: []u32) -> Range32 {
+        let start = builtin.truncate[u32](self.operands.len())
+        for i in 0..ops.len() {
+            self.operands.push(ops[i])
+        }
+        return Range32.new(start, builtin.truncate[u32](ops.len()))
+    }
+
+    pub fn add_inst(mut self, inst: PirInst) -> InstIdx {
+        let id = builtin.truncate[u32](self.instructions.len())
+        self.instructions.push(inst)
+        return InstIdx.new(id)
+    }
+
+    pub fn add_block(mut self, inst_ids: []u32, tail: u32, cleanups: []u32, flags: u32) -> BlockIdx {
+        let inst_start = builtin.truncate[u32](self.block_instructions.len())
+        for i in 0..inst_ids.len() {
+            self.block_instructions.push(inst_ids[i])
+        }
+        let cl_start = builtin.truncate[u32](self.cleanup_lists.len())
+        for i in 0..cleanups.len() {
+            self.cleanup_lists.push(cleanups[i])
+        }
+        let id = builtin.truncate[u32](self.blocks.len())
+        self.blocks.push(PirBlock {
+            instructions: Range32.new(inst_start, builtin.truncate[u32](inst_ids.len())),
+            tail: tail,
+            cleanups: Range32.new(cl_start, builtin.truncate[u32](cleanups.len())),
+            flags: flags,
+        })
+        return BlockIdx.new(id)
+    }
+
+    /// Update a span in place during scratch phase (used to test digest separation).
+    pub fn set_span_line(mut self, idx: u32, line: u32) -> void {
+        let i = builtin.to[i64](idx)
+        if i >= 0 && i < self.spans.len() {
+            let mut sp = self.spans[i].clone()
+            sp.line = line
+            self.spans[i] = sp
+        }
+    }
+
+    /// Reset all mutable scratch vectors in the builder (simulates T3 scratch reset).
+    pub fn reset_scratch(mut self) -> void {
+        self.strings.clear()
+        self.symbols.clear()
+        self.types.clear()
+        self.constants.clear()
+        self.declarations.clear()
+        self.locals.clear()
+        self.blocks.clear()
+        self.instructions.clear()
+        self.block_instructions.clear()
+        self.operands.clear()
+        self.cleanup_lists.clear()
+        self.cleanup_bindings.clear()
+        self.cleanup_paths.clear()
+        self.spans.clear()
+        self.scopes.clear()
+        self.origins.clear()
+        self.proofs.clear()
+        self.entry_block = BlockIdx.none()
+        self.declaration = ID_NONE
+        self.coroutine = None
+    }
+
+    /// Validate and freeze into an independently owned immutable `DefPir`.
+    /// Subsequent mutations or `reset_scratch()` on this builder do NOT affect
+    /// the returned `DefPir`.
+    pub fn freeze(self) -> Result[DefPir, DefPirError] {
+        validate_structure(
+            self.representation,
+            self.pointer_bytes,
+            self.declaration,
+            self.entry_block.raw,
+            self.strings.len(),
+            self.symbols.as_slice(),
+            self.types.len(),
+            self.constants.as_slice(),
+            self.declarations.as_slice(),
+            self.locals.len(),
+            self.blocks.as_slice(),
+            self.instructions.as_slice(),
+            self.block_instructions.as_slice(),
+            self.operands.as_slice(),
+            self.cleanup_lists.len(),
+            self.spans.len(),
+            self.scopes.len(),
+            self.origins.len(),
+        )?
+
+        let mut strings_copy = Vec[u8].with_capacity(self.strings.len())
+        for i in 0..self.strings.len() { strings_copy.push(self.strings[i]) }
+
+        let mut symbols_copy = Vec[PirSymbol].with_capacity(self.symbols.len())
+        for i in 0..self.symbols.len() { symbols_copy.push(self.symbols[i].clone()) }
+
+        let mut types_copy = Vec[PirType].with_capacity(self.types.len())
+        for i in 0..self.types.len() { types_copy.push(self.types[i].clone()) }
+
+        let mut consts_copy = Vec[PirConstant].with_capacity(self.constants.len())
+        for i in 0..self.constants.len() { consts_copy.push(self.constants[i].clone()) }
+
+        let mut decls_copy = Vec[PirDecl].with_capacity(self.declarations.len())
+        for i in 0..self.declarations.len() { decls_copy.push(self.declarations[i].clone()) }
+
+        let mut locals_copy = Vec[PirLocal].with_capacity(self.locals.len())
+        for i in 0..self.locals.len() { locals_copy.push(self.locals[i].clone()) }
+
+        let mut blocks_copy = Vec[PirBlock].with_capacity(self.blocks.len())
+        for i in 0..self.blocks.len() { blocks_copy.push(self.blocks[i].clone()) }
+
+        let mut insts_copy = Vec[PirInst].with_capacity(self.instructions.len())
+        for i in 0..self.instructions.len() { insts_copy.push(self.instructions[i].clone()) }
+
+        let mut binsts_copy = Vec[u32].with_capacity(self.block_instructions.len())
+        for i in 0..self.block_instructions.len() { binsts_copy.push(self.block_instructions[i]) }
+
+        let mut ops_copy = Vec[u32].with_capacity(self.operands.len())
+        for i in 0..self.operands.len() { ops_copy.push(self.operands[i]) }
+
+        let mut clist_copy = Vec[u32].with_capacity(self.cleanup_lists.len())
+        for i in 0..self.cleanup_lists.len() { clist_copy.push(self.cleanup_lists[i]) }
+
+        let mut cbind_copy = Vec[CleanupBinding].with_capacity(self.cleanup_bindings.len())
+        for i in 0..self.cleanup_bindings.len() { cbind_copy.push(self.cleanup_bindings[i].clone()) }
+
+        let mut cpath_copy = Vec[u32].with_capacity(self.cleanup_paths.len())
+        for i in 0..self.cleanup_paths.len() { cpath_copy.push(self.cleanup_paths[i]) }
+
+        let mut spans_copy = Vec[PirSpan].with_capacity(self.spans.len())
+        for i in 0..self.spans.len() { spans_copy.push(self.spans[i].clone()) }
+
+        let mut scopes_copy = Vec[PirScope].with_capacity(self.scopes.len())
+        for i in 0..self.scopes.len() { scopes_copy.push(self.scopes[i].clone()) }
+
+        let mut origins_copy = Vec[PirOrigin].with_capacity(self.origins.len())
+        for i in 0..self.origins.len() { origins_copy.push(self.origins[i].clone()) }
+
+        let mut proofs_copy = Vec[PirProofUse].with_capacity(self.proofs.len())
+        for i in 0..self.proofs.len() { proofs_copy.push(self.proofs[i].clone()) }
+
+        let code_digest = compute_code_digest(
+            self.representation,
+            self.pointer_bytes,
+            self.entry_block.raw,
+            self.module_flags,
+            types_copy.as_slice(),
+            consts_copy.as_slice(),
+            locals_copy.as_slice(),
+            blocks_copy.as_slice(),
+            insts_copy.as_slice(),
+            binsts_copy.as_slice(),
+            ops_copy.as_slice(),
+            clist_copy.as_slice(),
+            cbind_copy.as_slice(),
+            cpath_copy.as_slice(),
+        )
+        let abi_digest = compute_abi_digest(
+            self.declaration,
+            self.pointer_bytes,
+            decls_copy.as_slice(),
+        )
+        let proof_digest = compute_proof_digest(proofs_copy.as_slice())
+        let debug_digest = compute_debug_digest(
+            strings_copy.as_slice(),
+            symbols_copy.as_slice(),
+            spans_copy.as_slice(),
+            scopes_copy.as_slice(),
+            origins_copy.as_slice(),
+            insts_copy.as_slice(),
+        )
+        let pre_cert_ir_digest = compute_pre_cert_ir_digest(
+            self.key.clone(),
+            self.definition.clone(),
+            self.package.clone(),
+            code_digest.clone(),
+            abi_digest.clone(),
+            proof_digest.clone(),
+            debug_digest.clone(),
+        )
+        let ir_digest = compute_ir_digest(
+            pre_cert_ir_digest.clone(),
+            copy_coro_opt(self.coroutine),
+        )
+        let def_pir_fp = compute_def_pir_fp(self.source_digest.clone(), ir_digest.clone())
+
+        return Ok(DefPir {
+            key: self.key.clone(),
+            definition: self.definition.clone(),
+            package: self.package.clone(),
+            declaration: self.declaration,
+            entry_block: self.entry_block.clone(),
+            module_flags: self.module_flags,
+            representation: self.representation,
+            pointer_bytes: self.pointer_bytes,
+            strings: move strings_copy,
+            symbols: move symbols_copy,
+            types: move types_copy,
+            constants: move consts_copy,
+            declarations: move decls_copy,
+            locals: move locals_copy,
+            blocks: move blocks_copy,
+            instructions: move insts_copy,
+            block_instructions: move binsts_copy,
+            operands: move ops_copy,
+            cleanup_lists: move clist_copy,
+            cleanup_bindings: move cbind_copy,
+            cleanup_paths: move cpath_copy,
+            spans: move spans_copy,
+            scopes: move scopes_copy,
+            origins: move origins_copy,
+            proofs: move proofs_copy,
+            coroutine: copy_coro_opt(self.coroutine),
+            source_digest: self.source_digest.clone(),
+            pre_cert_ir_digest: pre_cert_ir_digest,
+            ir_digest: ir_digest,
+            code_digest: code_digest,
+            abi_digest: abi_digest,
+            proof_digest: proof_digest,
+            debug_digest: debug_digest,
+            def_pir_fp: def_pir_fp,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Structural Validation & Separated Content Hashing
+// ---------------------------------------------------------------------------
+
+// Operand descriptor kinds for exhaustive CBPIR v1 opcode validation.
+const OPK_NONE: u8 = 0
+const OPK_IMM: u8 = 1
+const OPK_VAL: u8 = 2
+const OPK_OPT_VAL: u8 = 3
+const OPK_BLOCK: u8 = 4
+const OPK_OPT_BLOCK: u8 = 5
+const OPK_LOCAL: u8 = 6
+const OPK_CONST: u8 = 7
+const OPK_DECL: u8 = 8
+const OPK_OPT_SYM: u8 = 9
+const OPK_TYPE: u8 = 10
+const OPK_RANGE_START: u8 = 11
+const OPK_RANGE_LEN: u8 = 12
+
+const OPL_NONE: u8 = 0
+const OPL_VALUES: u8 = 1
+const OPL_RAW: u8 = 2
+
+struct OpcodeShape {
+    op0: u8,
+    op1: u8,
+    op2: u8,
+    range_kind: u8, // 0=none, 1=(op0,op1), 2=(op1,op2)
+    list_kind: u8,  // OPL_*
+}
+
+fn shape(op0: u8, op1: u8, op2: u8, range_kind: u8, list_kind: u8) -> OpcodeShape {
+    return OpcodeShape { op0: op0, op1: op1, op2: op2, range_kind: range_kind, list_kind: list_kind }
+}
+
+/// Exhaustive operand descriptor table covering ALL 118 canonical CBPIR v1 opcodes (0..117).
+fn opcode_shape(opcode: u16) -> OpcodeShape {
+    return match opcode {
+        0 => shape(OPK_NONE, OPK_NONE, OPK_NONE, 0, OPL_NONE), // NOP
+        1 => shape(OPK_BLOCK, OPK_NONE, OPK_NONE, 0, OPL_NONE), // BLOCK
+        2 => shape(OPK_IMM, OPK_OPT_SYM, OPK_NONE, 0, OPL_NONE), // PARAM
+        3 => shape(OPK_CONST, OPK_NONE, OPK_NONE, 0, OPL_NONE), // CONST
+        4 => shape(OPK_VAL, OPK_NONE, OPK_NONE, 0, OPL_NONE), // COPY
+        5 => shape(OPK_VAL, OPK_NONE, OPK_NONE, 0, OPL_NONE), // LOAD
+        6 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // STORE
+        7 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // ADD
+        8 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // SUB
+        9 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // MUL
+        10 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // DIV
+        11 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // EQ
+        12 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // LT
+        13 => shape(OPK_IMM, OPK_RANGE_START, OPK_RANGE_LEN, 2, OPL_VALUES), // CALL
+        14 => shape(OPK_VAL, OPK_RANGE_START, OPK_RANGE_LEN, 2, OPL_RAW), // SWITCH
+        15 => shape(OPK_RANGE_START, OPK_RANGE_LEN, OPK_IMM, 1, OPL_VALUES), // AGGREGATE
+        16 => shape(OPK_VAL, OPK_IMM, OPK_IMM, 0, OPL_NONE), // EXTRACT
+        17 => shape(OPK_VAL, OPK_VAL, OPK_IMM, 0, OPL_NONE), // INSERT
+        18 => shape(OPK_BLOCK, OPK_RANGE_START, OPK_RANGE_LEN, 2, OPL_VALUES), // JUMP
+        19 => shape(OPK_VAL, OPK_BLOCK, OPK_BLOCK, 0, OPL_NONE), // BRANCH
+        20 => shape(OPK_OPT_VAL, OPK_NONE, OPK_NONE, 0, OPL_NONE), // RETURN
+        21 => shape(OPK_NONE, OPK_NONE, OPK_NONE, 0, OPL_NONE), // UNREACHABLE
+        22 => shape(OPK_RANGE_START, OPK_RANGE_LEN, OPK_NONE, 1, OPL_RAW), // PHI
+        23 => shape(OPK_IMM, OPK_OPT_VAL, OPK_NONE, 0, OPL_NONE), // ALLOCA
+        24 => shape(OPK_VAL, OPK_TYPE, OPK_NONE, 0, OPL_NONE), // CAST
+        25 => shape(OPK_IMM, OPK_NONE, OPK_NONE, 0, OPL_NONE), // ADDRESS_OF
+        // Producer/verifier contract (SDD-05 §1.2.3): op0/op1 args range, op2 callee decl.
+        26 => shape(OPK_RANGE_START, OPK_RANGE_LEN, OPK_DECL, 1, OPL_VALUES), // CALL_RESOLVED
+        27 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // REM
+        28 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // NE
+        29 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // LE
+        30 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // GT
+        31 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // GE
+        32 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // BIT_AND
+        33 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // BIT_OR
+        34 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // BIT_XOR
+        35 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // SHL
+        36 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // SHR
+        37 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // LOG_AND
+        38 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // LOG_OR
+        39 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // STR_CONCAT
+        40 => shape(OPK_VAL, OPK_NONE, OPK_NONE, 0, OPL_NONE), // NEG
+        41 => shape(OPK_VAL, OPK_NONE, OPK_NONE, 0, OPL_NONE), // NOT
+        42 => shape(OPK_VAL, OPK_NONE, OPK_NONE, 0, OPL_NONE), // BIT_NOT
+        43 => shape(OPK_VAL, OPK_NONE, OPK_NONE, 0, OPL_NONE), // DEREF
+        44 => shape(OPK_LOCAL, OPK_NONE, OPK_NONE, 0, OPL_NONE), // ADDR_LOCAL
+        45 => shape(OPK_RANGE_START, OPK_RANGE_LEN, OPK_IMM, 1, OPL_VALUES), // INTOP
+        46 => shape(OPK_VAL, OPK_TYPE, OPK_NONE, 0, OPL_NONE), // BITCAST
+        47 => shape(OPK_VAL, OPK_TYPE, OPK_NONE, 0, OPL_NONE), // WIDEN
+        48 => shape(OPK_TYPE, OPK_NONE, OPK_NONE, 0, OPL_NONE), // SIZEOF
+        49 => shape(OPK_TYPE, OPK_NONE, OPK_NONE, 0, OPL_NONE), // ALIGNOF
+        50 => shape(OPK_OPT_SYM, OPK_OPT_VAL, OPK_NONE, 0, OPL_NONE), // VAR
+        51 => shape(OPK_OPT_SYM, OPK_VAL, OPK_NONE, 0, OPL_NONE), // LET
+        52 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // SET
+        53 => shape(OPK_VAL, OPK_VAL, OPK_IMM, 0, OPL_NONE), // UPDATE
+        54 => shape(OPK_BLOCK, OPK_BLOCK, OPK_BLOCK, 0, OPL_NONE), // WHILE
+        55 => shape(OPK_VAL, OPK_BLOCK, OPK_IMM, 0, OPL_NONE), // FOR
+        56 => shape(OPK_BLOCK, OPK_OPT_VAL, OPK_NONE, 0, OPL_NONE), // BREAK
+        57 => shape(OPK_BLOCK, OPK_NONE, OPK_NONE, 0, OPL_NONE), // CONTINUE
+        58 => shape(OPK_VAL, OPK_BLOCK, OPK_OPT_BLOCK, 0, OPL_NONE), // IF_EXPR
+        59 => shape(OPK_VAL, OPK_RANGE_START, OPK_RANGE_LEN, 2, OPL_RAW), // MATCH
+        60 => shape(OPK_IMM, OPK_RANGE_START, OPK_RANGE_LEN, 2, OPL_RAW), // MATCH_ARM
+        61 => shape(OPK_VAL, OPK_BLOCK, OPK_NONE, 0, OPL_NONE), // TRY
+        62 => shape(OPK_VAL, OPK_IMM, OPK_NONE, 0, OPL_NONE), // ORELSE
+        63 => shape(OPK_VAL, OPK_BLOCK, OPK_OPT_SYM, 0, OPL_NONE), // CATCH
+        64 => shape(OPK_BLOCK, OPK_NONE, OPK_NONE, 0, OPL_NONE), // DEFER
+        65 => shape(OPK_VAL, OPK_BLOCK, OPK_NONE, 0, OPL_NONE), // WITH_MEM
+        66 => shape(OPK_RANGE_START, OPK_RANGE_LEN, OPK_BLOCK, 1, OPL_RAW), // WITH_CTX
+        67 => shape(OPK_VAL, OPK_BLOCK, OPK_NONE, 0, OPL_NONE), // WITH_EXPR
+        68 => shape(OPK_IMM, OPK_RANGE_START, OPK_RANGE_LEN, 2, OPL_VALUES), // MUST_TAIL_CALL
+        69 => shape(OPK_OPT_VAL, OPK_TYPE, OPK_IMM, 0, OPL_NONE), // WRAP
+        70 => shape(OPK_IMM, OPK_RANGE_START, OPK_RANGE_LEN, 2, OPL_VALUES), // ENUM_CTOR
+        71 => shape(OPK_VAL, OPK_IMM, OPK_IMM, 0, OPL_NONE), // FIELD
+        72 => shape(OPK_VAL, OPK_RANGE_START, OPK_RANGE_LEN, 2, OPL_RAW), // STRUCT_SPREAD
+        73 => shape(OPK_RANGE_START, OPK_RANGE_LEN, OPK_NONE, 1, OPL_VALUES), // ARRAY_LIT
+        74 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // ARRAY_REPEAT
+        75 => shape(OPK_VAL, OPK_VAL, OPK_IMM, 0, OPL_NONE), // ARRAY_GET
+        76 => shape(OPK_VAL, OPK_VAL, OPK_VAL, 0, OPL_NONE), // ARRAY_SET
+        77 => shape(OPK_VAL, OPK_VAL, OPK_VAL, 0, OPL_NONE), // ARRAY_WITH
+        78 => shape(OPK_VAL, OPK_VAL, OPK_VAL, 0, OPL_NONE), // ARRAY_SUB
+        79 => shape(OPK_VAL, OPK_VAL, OPK_IMM, 0, OPL_NONE), // SLICE_LIT
+        80 => shape(OPK_VAL, OPK_NONE, OPK_NONE, 0, OPL_NONE), // SLICE_LEN
+        81 => shape(OPK_VAL, OPK_VAL, OPK_IMM, 0, OPL_NONE), // SLICE_INDEX
+        82 => shape(OPK_VAL, OPK_VAL, OPK_VAL, 0, OPL_NONE), // SLICE_SUB
+        83 => shape(OPK_VAL, OPK_VAL, OPK_VAL, 0, OPL_NONE), // STRING_SUB
+        84 => shape(OPK_VAL, OPK_OPT_VAL, OPK_NONE, 0, OPL_NONE), // PTR_LOAD
+        85 => shape(OPK_VAL, OPK_VAL, OPK_OPT_VAL, 0, OPL_NONE), // PTR_STORE
+        86 => shape(OPK_VAL, OPK_NONE, OPK_NONE, 0, OPL_NONE), // NEW
+        87 => shape(OPK_TYPE, OPK_VAL, OPK_NONE, 0, OPL_NONE), // TYPED_ALLOC
+        88 => shape(OPK_VAL, OPK_NONE, OPK_IMM, 0, OPL_NONE), // BOX_OP
+        89 => shape(OPK_VAL, OPK_OPT_VAL, OPK_IMM, 0, OPL_NONE), // CHANNEL_OP
+        90 => shape(OPK_RANGE_START, OPK_RANGE_LEN, OPK_IMM, 1, OPL_RAW), // SELECT_WAIT
+        91 => shape(OPK_DECL, OPK_RANGE_START, OPK_RANGE_LEN, 2, OPL_VALUES), // CLOSURE
+        92 => shape(OPK_IMM, OPK_NONE, OPK_NONE, 0, OPL_NONE), // FN_ADDR
+        93 => shape(OPK_VAL, OPK_RANGE_START, OPK_RANGE_LEN, 2, OPL_VALUES), // INVOKE
+        94 => shape(OPK_VAL, OPK_RANGE_START, OPK_RANGE_LEN, 2, OPL_VALUES), // SPAWN_CLOSURE
+        95 => shape(OPK_VAL, OPK_IMM, OPK_NONE, 0, OPL_NONE), // MAKE_DYN
+        96 => shape(OPK_VAL, OPK_RANGE_START, OPK_RANGE_LEN, 2, OPL_VALUES), // DYN_CALL
+        97 => shape(OPK_TYPE, OPK_NONE, OPK_NONE, 0, OPL_NONE), // CTX_ID
+        98 => shape(OPK_IMM, OPK_NONE, OPK_NONE, 0, OPL_NONE), // CTX_GET
+        99 => shape(OPK_IMM, OPK_NONE, OPK_NONE, 0, OPL_NONE), // EVIDENCE_GET
+        100 => shape(OPK_VAL, OPK_OPT_VAL, OPK_NONE, 0, OPL_NONE), // ASSERT
+        101 => shape(OPK_VAL, OPK_IMM, OPK_NONE, 0, OPL_NONE), // BRANCH_HINT
+        102 => shape(OPK_VAL, OPK_IMM, OPK_NONE, 0, OPL_NONE), // FMT_SPEC
+        103 => shape(OPK_IMM, OPK_IMM, OPK_IMM, 0, OPL_NONE), // MEM_OP
+        104 => shape(OPK_VAL, OPK_NONE, OPK_NONE, 0, OPL_NONE), // ATOMIC_LOAD
+        105 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // ATOMIC_STORE
+        106 => shape(OPK_VAL, OPK_VAL, OPK_IMM, 0, OPL_NONE), // ATOMIC_RMW
+        107 => shape(OPK_VAL, OPK_VAL, OPK_VAL, 0, OPL_NONE), // ATOMIC_CMPXCHG
+        108 => shape(OPK_NONE, OPK_NONE, OPK_NONE, 0, OPL_NONE), // ATOMIC_FENCE
+        109 => shape(OPK_NONE, OPK_NONE, OPK_NONE, 0, OPL_NONE), // ATOMIC_SPIN_HINT
+        110 => shape(OPK_NONE, OPK_NONE, OPK_NONE, 0, OPL_NONE), // SUSPEND_YIELD
+        111 => shape(OPK_VAL, OPK_NONE, OPK_NONE, 0, OPL_NONE), // SUSPEND_SLEEP
+        112 => shape(OPK_VAL, OPK_NONE, OPK_NONE, 0, OPL_NONE), // SUSPEND_RECV
+        113 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // SUSPEND_SEND
+        114 => shape(OPK_OPT_VAL, OPK_NONE, OPK_NONE, 0, OPL_NONE), // SUSPEND_CHUNK
+        115 => shape(OPK_VAL, OPK_NONE, OPK_NONE, 0, OPL_NONE), // EXPR_STMT
+        116 => shape(OPK_NONE, OPK_NONE, OPK_NONE, 0, OPL_NONE), // VOID_VAL
+        117 => shape(OPK_IMM, OPK_IMM, OPK_IMM, 0, OPL_NONE), // SIMD
+        _ => shape(OPK_NONE, OPK_NONE, OPK_NONE, 0, OPL_NONE),
+    }
+}
+
+fn validate_operand_kind(
+    kind: u8,
+    val: u32,
+    insts_len: i64,
+    blocks_len: i64,
+    locals_len: i64,
+    consts_len: i64,
+    decls_len: i64,
+    syms_len: i64,
+    types_len: i64,
+) -> Result[void, DefPirError] {
+    if kind == OPK_VAL {
+        if val == ID_NONE || builtin.to[i64](val) >= insts_len {
+            return Err(DefPirError.InstOperandValueOutOfBounds(val))
+        }
+    } else if kind == OPK_OPT_VAL {
+        if val != ID_NONE && builtin.to[i64](val) >= insts_len {
+            return Err(DefPirError.InstOperandValueOutOfBounds(val))
+        }
+    } else if kind == OPK_BLOCK {
+        if val == ID_NONE || builtin.to[i64](val) >= blocks_len {
+            return Err(DefPirError.InstBlockOutOfBounds(val))
+        }
+    } else if kind == OPK_OPT_BLOCK {
+        if val != ID_NONE && builtin.to[i64](val) >= blocks_len {
+            return Err(DefPirError.InstBlockOutOfBounds(val))
+        }
+    } else if kind == OPK_LOCAL {
+        if val == ID_NONE || builtin.to[i64](val) >= locals_len {
+            return Err(DefPirError.InstLocalOutOfBounds(val))
+        }
+    } else if kind == OPK_CONST {
+        if val == ID_NONE || builtin.to[i64](val) >= consts_len {
+            return Err(DefPirError.InstConstantOutOfBounds(val))
+        }
+    } else if kind == OPK_DECL {
+        if val == ID_NONE || builtin.to[i64](val) >= decls_len {
+            return Err(DefPirError.DeclOutOfBounds(val))
+        }
+    } else if kind == OPK_OPT_SYM {
+        if val != ID_NONE && builtin.to[i64](val) >= syms_len {
+            return Err(DefPirError.InstSymbolOutOfBounds(val))
+        }
+    } else if kind == OPK_TYPE {
+        if val == ID_NONE || builtin.to[i64](val) >= types_len {
+            return Err(DefPirError.InstTypeOutOfBounds(val))
+        }
+    }
+    return Ok(void)
+}
+
+fn validate_structure(
+    representation: u8,
+    pointer_bytes: u8,
+    declaration: u32,
+    entry_block: u32,
+    strings_len: i64,
+    symbols: []PirSymbol,
+    types_len: i64,
+    constants: []PirConstant,
+    decls: []PirDecl,
+    locals_len: i64,
+    blocks: []PirBlock,
+    insts: []PirInst,
+    block_insts: []u32,
+    operands: []u32,
+    cleanup_lists_len: i64,
+    spans_len: i64,
+    scopes_len: i64,
+    origins_len: i64,
+) -> Result[void, DefPirError] {
+    if representation > PIR_REP_POST_SPLIT {
+        return Err(DefPirError.InvalidRepresentation(representation))
+    }
+    if pointer_bytes != 4 && pointer_bytes != 8 {
+        return Err(DefPirError.InvalidPointerWidth(pointer_bytes))
+    }
+    if declaration != ID_NONE && builtin.to[i64](declaration) >= decls.len() {
+        return Err(DefPirError.DeclOutOfBounds(declaration))
+    }
+    if entry_block == ID_NONE || builtin.to[i64](entry_block) >= blocks.len() {
+        return Err(DefPirError.InvalidEntryBlock(entry_block))
+    }
+
+    let str_total = builtin.lossy_to[u64](strings_len)
+    for i in 0..symbols.len() {
+        if !symbols[i].text.within(str_total) {
+            return Err(DefPirError.SymbolRangeOutOfBounds(builtin.truncate[u32](i)))
+        }
+    }
+
+    for i in 0..constants.len() {
+        let ct = constants[i].ty
+        if ct != ID_NONE && builtin.to[i64](ct) >= types_len {
+            return Err(DefPirError.ConstantTypeOutOfBounds(ct))
+        }
+    }
+
+    for i in 0..decls.len() {
+        let d = decls[i].clone()
+        if d.name != ID_NONE && builtin.to[i64](d.name) >= symbols.len() {
+            return Err(DefPirError.InstSymbolOutOfBounds(d.name))
+        }
+        if d.ret_ty != ID_NONE && builtin.to[i64](d.ret_ty) >= types_len {
+            return Err(DefPirError.InstTypeOutOfBounds(d.ret_ty))
+        }
+    }
+
+    let binst_total = builtin.lossy_to[u64](block_insts.len())
+    let cl_total = builtin.lossy_to[u64](cleanup_lists_len)
+    for i in 0..blocks.len() {
+        let blk = blocks[i].clone()
+        if !blk.instructions.within(binst_total) {
+            return Err(DefPirError.BlockInstRangeOutOfBounds(builtin.truncate[u32](i)))
+        }
+        // Validate EVERY stored instruction ID in the block against insts.len().
+        let bstart = builtin.to[i64](blk.instructions.start)
+        let bend = bstart + builtin.to[i64](blk.instructions.len)
+        for bi in bstart..bend {
+            let iid = block_insts[bi]
+            if iid == ID_NONE || builtin.to[i64](iid) >= insts.len() {
+                return Err(DefPirError.BlockInstIdOutOfBounds(iid))
+            }
+        }
+        if !blk.cleanups.within(cl_total) {
+            return Err(DefPirError.BlockCleanupRangeOutOfBounds(builtin.truncate[u32](i)))
+        }
+        if blk.tail != ID_NONE && builtin.lossy_to[i64](blk.tail) >= insts.len() {
+            return Err(DefPirError.BlockTailOutOfBounds(builtin.truncate[u32](i)))
+        }
+    }
+
+    let ops_total = builtin.lossy_to[u64](operands.len())
+    for i in 0..insts.len() {
+        let ins = insts[i].clone()
+        if ins.opcode >= OP_COUNT {
+            return Err(DefPirError.InvalidOpcode(ins.opcode))
+        }
+        if !ins.extra.within(ops_total) {
+            return Err(DefPirError.InstOperandRangeOutOfBounds(builtin.truncate[u32](i)))
+        }
+        if ins.ty != ID_NONE && builtin.to[i64](ins.ty) >= types_len {
+            return Err(DefPirError.InstTypeOutOfBounds(builtin.truncate[u32](i)))
+        }
+        if ins.span != ID_NONE && builtin.to[i64](ins.span) >= spans_len {
+            return Err(DefPirError.InstSpanOutOfBounds(builtin.truncate[u32](i)))
+        }
+        if ins.scope != ID_NONE && builtin.to[i64](ins.scope) >= scopes_len {
+            return Err(DefPirError.InstScopeOutOfBounds(builtin.truncate[u32](i)))
+        }
+        if ins.origin != ID_NONE && builtin.to[i64](ins.origin) >= origins_len {
+            return Err(DefPirError.InstOriginOutOfBounds(builtin.truncate[u32](i)))
+        }
+
+        // Exhaustive descriptor-driven validation for all 118 opcodes (0..117).
+        let sp = opcode_shape(ins.opcode)
+        validate_operand_kind(sp.op0, ins.op0, insts.len(), blocks.len(), locals_len, constants.len(), decls.len(), symbols.len(), types_len)?
+        validate_operand_kind(sp.op1, ins.op1, insts.len(), blocks.len(), locals_len, constants.len(), decls.len(), symbols.len(), types_len)?
+        validate_operand_kind(sp.op2, ins.op2, insts.len(), blocks.len(), locals_len, constants.len(), decls.len(), symbols.len(), types_len)?
+
+        if sp.range_kind != 0 {
+            let r = if sp.range_kind == 1 {
+                Range32.new(ins.op0, ins.op1)
+            } else {
+                Range32.new(ins.op1, ins.op2)
+            }
+            if !r.within(ops_total) {
+                return Err(DefPirError.InstOperandRangeOutOfBounds(builtin.truncate[u32](i)))
+            }
+            if sp.list_kind == OPL_VALUES {
+                let rstart = builtin.to[i64](r.start)
+                let rend = rstart + builtin.to[i64](r.len)
+                for oi in rstart..rend {
+                    let arg_val = operands[oi]
+                    if arg_val == ID_NONE || builtin.to[i64](arg_val) >= insts.len() {
+                        return Err(DefPirError.InstOperandValueOutOfBounds(arg_val))
+                    }
+                }
+            }
+        }
+    }
+
+    // Strict SSA result domain check BEFORE duplicate detection.
+    let mut seen_results = Vec[bool].with_capacity(insts.len() + 1)
+    for _ in 0..insts.len() {
+        seen_results.push(false)
+    }
+    for i in 0..insts.len() {
+        let r = insts[i].result
+        if r != ID_NONE {
+            let ri = builtin.to[i64](r)
+            if ri < 0 || ri >= insts.len() {
+                return Err(DefPirError.InvalidResultId(r))
+            }
+            if seen_results[ri] {
+                return Err(DefPirError.DuplicateResultId(r))
+            }
+            seen_results[ri] = true
+        }
+    }
+
+    return Ok(void)
+}
+
+fn compute_code_digest(
+    representation: u8,
+    pointer_bytes: u8,
+    entry_block: u32,
+    module_flags: u32,
+    types: []PirType,
+    constants: []PirConstant,
+    locals: []PirLocal,
+    blocks: []PirBlock,
+    insts: []PirInst,
+    block_insts: []u32,
+    operands: []u32,
+    cleanup_lists: []u32,
+    cleanup_bindings: []CleanupBinding,
+    cleanup_paths: []u32,
+) -> Digest256 {
+    let mut h = FramedHasher.new("kova.defpir.code.v2")
+    h.push_u8(representation)
+    h.push_u8(pointer_bytes)
+    h.push_u32(entry_block)
+    h.push_u32(module_flags)
+
+    h.push_u64(builtin.lossy_to[u64](types.len()))
+    for i in 0..types.len() {
+        let t = types[i].clone()
+        h.push_u8(t.kind)
+        h.push_u8(t.flags)
+        h.push_u16(t.tag_bits)
+        h.push_u32(t.align)
+        h.push_digest(t.structural_key)
+    }
+
+    h.push_u64(builtin.lossy_to[u64](constants.len()))
+    for i in 0..constants.len() {
+        let c = constants[i].clone()
+        h.push_u64(c.bits_or_offset)
+        h.push_u32(c.len_or_high)
+        h.push_u32(c.ty)
+    }
+
+    h.push_u64(builtin.lossy_to[u64](locals.len()))
+    for i in 0..locals.len() {
+        let l = locals[i].clone()
+        h.push_u32(l.ty)
+        h.push_u16(l.flags)
+        h.push_u16(l.slot_class)
+    }
+
+    h.push_u64(builtin.lossy_to[u64](blocks.len()))
+    for i in 0..blocks.len() {
+        let b = blocks[i].clone()
+        h.push_range(b.instructions)
+        h.push_u32(b.tail)
+        h.push_range(b.cleanups)
+        h.push_u32(b.flags)
+    }
+
+    h.push_u64(builtin.lossy_to[u64](insts.len()))
+    for i in 0..insts.len() {
+        let ins = insts[i].clone()
+        h.push_u16(ins.opcode)
+        h.push_u16(ins.flags)
+        h.push_u32(ins.result)
+        h.push_u32(ins.ty)
+        h.push_u32(ins.op0)
+        h.push_u32(ins.op1)
+        h.push_u32(ins.op2)
+        h.push_range(ins.extra)
+    }
+
+    h.push_u64(builtin.lossy_to[u64](block_insts.len()))
+    for i in 0..block_insts.len() { h.push_u32(block_insts[i]) }
+
+    h.push_u64(builtin.lossy_to[u64](operands.len()))
+    for i in 0..operands.len() { h.push_u32(operands[i]) }
+
+    h.push_u64(builtin.lossy_to[u64](cleanup_lists.len()))
+    for i in 0..cleanup_lists.len() { h.push_u32(cleanup_lists[i]) }
+
+    h.push_u64(builtin.lossy_to[u64](cleanup_bindings.len()))
+    for i in 0..cleanup_bindings.len() {
+        let cb = cleanup_bindings[i].clone()
+        h.push_u32(cb.inst)
+        h.push_u32(cb.role)
+        h.push_u32(cb.destination)
+        h.push_u32(cb.root)
+        h.push_u32(cb.owner)
+        h.push_u32(cb.kind)
+        h.push_range(cb.path)
+    }
+
+    h.push_u64(builtin.lossy_to[u64](cleanup_paths.len()))
+    for i in 0..cleanup_paths.len() { h.push_u32(cleanup_paths[i]) }
+
+    return h.finish()
+}
+
+fn compute_abi_digest(declaration: u32, pointer_bytes: u8, decls: []PirDecl) -> Digest256 {
+    let mut h = FramedHasher.new("kova.defpir.abi.v2")
+    h.push_u32(declaration)
+    h.push_u8(pointer_bytes)
+    h.push_u64(builtin.lossy_to[u64](decls.len()))
+    for i in 0..decls.len() {
+        let d = decls[i].clone()
+        h.push_digest(d.key.digest)
+        h.push_u32(d.ret_ty)
+        h.push_range(d.params)
+        h.push_u32(d.flags)
+        h.push_u64(d.effects)
+        h.push_u8(d.stackless_role)
+        h.push_bool(d.shared_mono)
+        h.push_digest(d.abi_digest)
+    }
+    return h.finish()
+}
+
+fn compute_proof_digest(proofs: []PirProofUse) -> Digest256 {
+    let mut h = FramedHasher.new("kova.defpir.proof.v2")
+    h.push_u64(builtin.lossy_to[u64](proofs.len()))
+    for i in 0..proofs.len() {
+        let p = proofs[i].clone()
+        h.push_digest(p.operation_id)
+        h.push_digest(p.site_digest)
+        h.push_digest(p.vc_digest)
+        h.push_digest(p.environment_digest)
+        h.push_digest(p.conclusion_digest)
+        h.push_u8(p.authority_kind)
+        h.push_u16(p.eliminated_flags)
+        h.push_u32(p.certificate_index)
+    }
+    return h.finish()
+}
+
+fn compute_debug_digest(
+    strings: []u8,
+    symbols: []PirSymbol,
+    spans: []PirSpan,
+    scopes: []PirScope,
+    origins: []PirOrigin,
+    insts: []PirInst,
+) -> Digest256 {
+    let mut h = FramedHasher.new("kova.defpir.debug.v2")
+    h.push_bytes(strings)
+    h.push_u64(builtin.lossy_to[u64](symbols.len()))
+    for i in 0..symbols.len() {
+        h.push_range(symbols[i].text)
+        h.push_u64(symbols[i].hash)
+    }
+    h.push_u64(builtin.lossy_to[u64](spans.len()))
+    for i in 0..spans.len() {
+        let sp = spans[i].clone()
+        h.push_u32(sp.line)
+        h.push_u32(sp.column)
+        h.push_u32(sp.file)
+    }
+    h.push_u64(builtin.lossy_to[u64](scopes.len()))
+    for i in 0..scopes.len() {
+        let sc = scopes[i].clone()
+        h.push_u32(sc.parent)
+        h.push_u32(sc.span)
+    }
+    h.push_u64(builtin.lossy_to[u64](origins.len()))
+    for i in 0..origins.len() {
+        let o = origins[i].clone()
+        h.push_digest(o.operation_id)
+        h.push_digest(o.source_operation)
+        h.push_u16(o.transform)
+        h.push_u16(o.ordinal)
+    }
+    // Hash ordered per-instruction (span, scope, origin) associations.
+    h.push_u64(builtin.lossy_to[u64](insts.len()))
+    for i in 0..insts.len() {
+        let ins = insts[i].clone()
+        h.push_u32(builtin.truncate[u32](i))
+        h.push_u32(ins.span)
+        h.push_u32(ins.scope)
+        h.push_u32(ins.origin)
+    }
+    return h.finish()
+}
+
+fn copy_coro_opt(opt: Option[PirCoroSummary]) -> Option[PirCoroSummary] {
+    match opt {
+        Some(c) => return Some(c),
+        None => return None,
+    }
+}
+
+fn compute_pre_cert_ir_digest(
+    key: InstanceKey,
+    definition: StableDefKey,
+    package: StablePkgKey,
+    code_digest: Digest256,
+    abi_digest: Digest256,
+    proof_digest: Digest256,
+    debug_digest: Digest256,
+) -> Digest256 {
+    let mut h = FramedHasher.new("kova.defpir.pre-cert-ir.v2")
+    h.push_digest(key.digest)
+    h.push_digest(definition.digest)
+    h.push_digest(package.digest)
+    h.push_digest(code_digest)
+    h.push_digest(abi_digest)
+    h.push_digest(proof_digest)
+    h.push_digest(debug_digest)
+    return h.finish()
+}
+
+fn compute_ir_digest(
+    pre_cert_ir_digest: Digest256,
+    coro: Option[PirCoroSummary],
+) -> Digest256 {
+    let mut h = FramedHasher.new("kova.defpir.ir.v2")
+    h.push_digest(pre_cert_ir_digest)
+    match coro {
+        Some(c) => {
+            h.push_bool(true)
+            h.push_u32(c.state_count)
+            h.push_u64(c.frame_bytes)
+            h.push_u32(c.header_bytes)
+            h.push_u32(c.embedded_bytes)
+            h.push_digest(c.cert_digest)
+        },
+        None => {
+            h.push_bool(false)
+        },
+    }
+    return h.finish()
+}
+
+fn compute_def_pir_fp(source_digest: Digest256, ir_digest: Digest256) -> Digest256 {
+    let mut h = FramedHasher.new("kova.defpir.fp.v2")
+    h.push_digest(source_digest)
+    h.push_digest(ir_digest)
+    return h.finish()
+}

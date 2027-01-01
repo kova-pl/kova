@@ -1,0 +1,469 @@
+//! Summary-first `CguPlanSummary` with two-pass forward-dependency key
+//! computation and O(1) zero-PIR-visit CAS hit path (SDD-05 §2).
+//!
+//! - Pass 1 (`add_entry`) registers all CGU identities and computes each CGU's
+//!   `abi_plan_fp`.
+//! - Pass 2 (`finalize_keys`) validates that EVERY dependency ID resolves
+//!   (fail-closed `UnresolvedDependency`) and computes `cgu_input_fp` and
+//!   `object_cas_key` using callee `abi_plan_fp`s (never callee `body_fp`s).
+//! - `plan_and_resolve` rejects unfinalized summaries fail-closed. On CAS hit,
+//!   it resolves link symbols, export masks, and ABI metadata WITHOUT visiting
+//!   any `DefPir` instruction or constructing a `CbpirProgram`. On CAS miss (or
+//!   ABI metadata mismatch), it emits an explicit `CguCompileJob` — never
+//!   fabricating synthetic object digests or instruction counts.
+package stage1.v2.pir.cgu_plan_summary
+
+import std.collections.{Vec, HashMap}
+import stage1.v2.pir.def_pir.{Digest256, FramedHasher}
+
+// ---------------------------------------------------------------------------
+// Summary Schema Types
+// ---------------------------------------------------------------------------
+
+@derive(Clone, Debug)
+pub struct CguSymbolEntry {
+    pub symbol_name: String,
+    pub export_flags: u32,
+    pub abi_fp: Digest256,
+    pub def_fp: Digest256,
+    pub is_exported: bool,
+}
+
+pub struct CguPlanEntry {
+    pub cgu_id: u32,
+    pub pkg_name: String,
+    pub symbol_table: Vec[CguSymbolEntry],
+    pub export_mask: u64,
+    pub abi_plan_fp: Digest256,
+    pub body_fp: Digest256,
+    pub cgu_input_fp: Digest256,
+    pub object_cas_key: Digest256,
+    pub is_leaf: bool,
+    pub deps: Vec[u32],
+}
+
+pub struct CguCasEntry {
+    pub object_cas_key: Digest256,
+    pub object_digest: Digest256,
+    pub object_bytes: u64,
+    pub abi_plan_fp: Digest256,
+    pub export_mask: u64,
+    pub symbol_names: Vec[String],
+}
+
+@derive(PartialEq, Eq, Clone, Debug)
+pub enum CguMissReason {
+    CacheMiss,
+    AbiMetadataMismatch,
+}
+
+@derive(Clone, Debug)
+pub struct CguCompileJob {
+    pub cgu_id: u32,
+    pub pkg_name: String,
+    pub object_cas_key: Digest256,
+    pub cgu_input_fp: Digest256,
+    pub abi_plan_fp: Digest256,
+    pub reason: CguMissReason,
+}
+
+@derive(Clone, Debug)
+pub struct CguResolvedLink {
+    pub cgu_id: u32,
+    pub pkg_name: String,
+    pub cache_hit: bool,
+    pub needs_compile: bool,
+    pub object_cas_key: Digest256,
+    pub object_digest: Option[Digest256],
+    pub abi_plan_fp: Digest256,
+    pub export_mask: u64,
+    pub symbol_count: i64,
+    pub pir_insts_visited: u64,
+}
+
+@derive(Clone, Debug)
+pub struct CguPlanCounters {
+    pub total_cgus: i64,
+    pub cache_hits: i64,
+    pub cache_misses: i64,
+    pub dirty_cgus: i64,
+    pub pir_insts_visited_on_hits: u64,
+    pub cbpir_programs_built: i64,
+    pub summary_lookups: i64,
+}
+
+pub struct CguPlanResult {
+    pub resolved: Vec[CguResolvedLink],
+    pub compile_jobs: Vec[CguCompileJob],
+    pub counters: CguPlanCounters,
+}
+
+@derive(Debug, Clone)
+pub enum CguPlanError {
+    DuplicateCguId(u32),
+    UnresolvedDependency(u32, u32),
+    KeysNotFinalized,
+    UnknownCguId(u32),
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Key Computation
+// ---------------------------------------------------------------------------
+
+pub fn compute_abi_plan_fp(cgu_id: u32, symbols: []CguSymbolEntry, export_mask: u64) -> Digest256 {
+    let mut h = FramedHasher.new("kova.cgu.abi-plan.v2")
+    h.push_u32(cgu_id)
+    h.push_u64(export_mask)
+    h.push_u64(builtin.lossy_to[u64](symbols.len()))
+    for i in 0..symbols.len() {
+        let s = symbols[i].clone()
+        h.push_str(s.symbol_name)
+        h.push_u32(s.export_flags)
+        h.push_bool(s.is_exported)
+        h.push_digest(s.abi_fp)
+    }
+    return h.finish()
+}
+
+pub fn compute_cgu_input_fp(
+    cgu_id: u32,
+    abi_plan_fp: Digest256,
+    body_fp: Digest256,
+    dep_abi_fps: []Digest256,
+) -> Digest256 {
+    let mut h = FramedHasher.new("kova.cgu.input.v2")
+    h.push_u32(cgu_id)
+    h.push_digest(abi_plan_fp)
+    h.push_digest(body_fp)
+    h.push_u64(builtin.lossy_to[u64](dep_abi_fps.len()))
+    for i in 0..dep_abi_fps.len() {
+        h.push_digest(dep_abi_fps[i])
+    }
+    return h.finish()
+}
+
+pub fn compute_object_cas_key(target_digest: Digest256, flags_digest: Digest256, cgu_input_fp: Digest256) -> Digest256 {
+    let mut h = FramedHasher.new("kova.cgu.obj-cas.v2")
+    h.push_digest(target_digest)
+    h.push_digest(flags_digest)
+    h.push_digest(cgu_input_fp)
+    return h.finish()
+}
+
+// ---------------------------------------------------------------------------
+// O(1) Object CAS (HashMap keyed by 64-bit prefix + exact Digest256 verify)
+// ---------------------------------------------------------------------------
+
+pub struct CguObjectCas {
+    index: HashMap[u64, i64],
+    pub entries: Vec[CguCasEntry],
+}
+
+impl CguObjectCas {
+    pub fn new() -> CguObjectCas {
+        return CguObjectCas {
+            index: HashMap[u64, i64].new(),
+            entries: Vec[CguCasEntry].new(),
+        }
+    }
+
+    pub fn len(self) -> i64 {
+        return self.entries.len()
+    }
+
+    pub fn insert(mut self, move entry: CguCasEntry) -> void {
+        let bucket = entry.object_cas_key.prefix_u64()
+        let idx = self.entries.len()
+        self.entries.push(move entry)
+        self.index.insert(bucket, idx)
+    }
+
+    /// O(1) lookup with full 256-bit digest verification.
+    pub fn lookup(self, key: Digest256) -> Option[i64] {
+        let bucket = key.prefix_u64()
+        if let Some(view) = self.index.get(bucket) {
+            let idx = view[0]
+            if idx >= 0 && idx < self.entries.len() {
+                if self.entries[idx].object_cas_key.equals(key) {
+                    return Some(idx)
+                }
+            }
+        }
+        return None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Summary-First CguPlanSummary (Two-Pass Forward-Dependency Safe)
+// ---------------------------------------------------------------------------
+
+pub struct CguPlanSummary {
+    target_digest: Digest256,
+    flags_digest: Digest256,
+    entries: Vec[CguPlanEntry],
+    cgu_index: HashMap[u32, i64],
+    keys_finalized: bool,
+}
+
+impl CguPlanSummary {
+    pub fn new(target_digest: Digest256, flags_digest: Digest256) -> CguPlanSummary {
+        return CguPlanSummary {
+            target_digest: target_digest,
+            flags_digest: flags_digest,
+            entries: Vec[CguPlanEntry].new(),
+            cgu_index: HashMap[u32, i64].new(),
+            keys_finalized: false,
+        }
+    }
+
+    pub fn len(self) -> i64 {
+        return self.entries.len()
+    }
+
+    pub fn is_finalized(self) -> bool {
+        return self.keys_finalized
+    }
+
+    pub fn target_digest(self) -> Digest256 {
+        return self.target_digest
+    }
+
+    pub fn flags_digest(self) -> Digest256 {
+        return self.flags_digest
+    }
+
+    pub fn set_target_digest(mut self, target_digest: Digest256) -> void {
+        self.target_digest = target_digest
+        self.keys_finalized = false
+    }
+
+    pub fn set_flags_digest(mut self, flags_digest: Digest256) -> void {
+        self.flags_digest = flags_digest
+        self.keys_finalized = false
+    }
+
+    pub fn entry_cgu_id(self, idx: i64) -> Option[u32] {
+        if idx < 0 || idx >= self.entries.len() { return None }
+        return Some(self.entries[idx].cgu_id)
+    }
+
+    pub fn entry_object_cas_key(self, idx: i64) -> Option[Digest256] {
+        if idx < 0 || idx >= self.entries.len() { return None }
+        return Some(self.entries[idx].object_cas_key)
+    }
+
+    pub fn entry_body_fp(self, idx: i64) -> Option[Digest256] {
+        if idx < 0 || idx >= self.entries.len() { return None }
+        return Some(self.entries[idx].body_fp)
+    }
+
+    pub fn entry_abi_plan_fp(self, idx: i64) -> Option[Digest256] {
+        if idx < 0 || idx >= self.entries.len() { return None }
+        return Some(self.entries[idx].abi_plan_fp)
+    }
+
+    pub fn entry_export_mask(self, idx: i64) -> Option[u64] {
+        if idx < 0 || idx >= self.entries.len() { return None }
+        return Some(self.entries[idx].export_mask)
+    }
+
+    pub fn entry_symbol_count(self, idx: i64) -> Option[i64] {
+        if idx < 0 || idx >= self.entries.len() { return None }
+        return Some(self.entries[idx].symbol_table.len())
+    }
+
+    pub fn entry_symbol_name(self, entry_idx: i64, sym_idx: i64) -> Option[String] {
+        if entry_idx < 0 || entry_idx >= self.entries.len() { return None }
+        if sym_idx < 0 || sym_idx >= self.entries[entry_idx].symbol_table.len() { return None }
+        return Some(self.entries[entry_idx].symbol_table[sym_idx].symbol_name + "")
+    }
+
+    /// Pass 1: register CGU identity and compute its `abi_plan_fp`.
+    /// Dependency projections and `object_cas_key`s are finalized in Pass 2
+    /// via `finalize_keys()`, so forward dependencies in any insertion order
+    /// are handled accurately.
+    pub fn add_entry(mut self, move mut entry: CguPlanEntry) -> Result[void, CguPlanError] {
+        let cid = entry.cgu_id
+        if self.cgu_index.get(cid).is_some() {
+            return Err(CguPlanError.DuplicateCguId(cid))
+        }
+        entry.abi_plan_fp = compute_abi_plan_fp(cid, entry.symbol_table.as_slice(), entry.export_mask)
+        entry.cgu_input_fp = Digest256.zero()
+        entry.object_cas_key = Digest256.zero()
+        let idx = self.entries.len()
+        self.entries.push(move entry)
+        self.cgu_index.insert(cid, idx)
+        self.keys_finalized = false
+        return Ok(void)
+    }
+
+    /// Pass 2: resolve ALL dependencies fail-closed and compute deterministic
+    /// `cgu_input_fp` and `object_cas_key` for every registered CGU.
+    pub fn finalize_keys(mut self) -> Result[void, CguPlanError] {
+        self.keys_finalized = false
+        let total = self.entries.len()
+        for i in 0..total {
+            let cid = self.entries[i].cgu_id
+            let abi_fp = self.entries[i].abi_plan_fp
+            let body_fp = self.entries[i].body_fp
+            let dep_count = self.entries[i].deps.len()
+            let mut dep_abis = Vec[Digest256].with_capacity(dep_count)
+            for j in 0..dep_count {
+                let dep_id = self.entries[i].deps[j]
+                let dep_idx = match self.cgu_index.get(dep_id) {
+                    Some(view) => view[0],
+                    None => return Err(CguPlanError.UnresolvedDependency(cid, dep_id)),
+                }
+                if dep_idx < 0 || dep_idx >= total {
+                    return Err(CguPlanError.UnresolvedDependency(cid, dep_id))
+                }
+                dep_abis.push(self.entries[dep_idx].abi_plan_fp)
+            }
+            let input_fp = compute_cgu_input_fp(cid, abi_fp, body_fp, dep_abis.as_slice())
+            let cas_key = compute_object_cas_key(self.target_digest, self.flags_digest, input_fp)
+            self.entries[i].cgu_input_fp = input_fp
+            self.entries[i].object_cas_key = cas_key
+        }
+        self.keys_finalized = true
+        return Ok(void)
+    }
+
+    /// Update a leaf function body while keeping its exported ABI unchanged.
+    /// Because dependents hash callee `abi_plan_fp` (never callee `body_fp`),
+    /// ONLY this single CGU's `cgu_input_fp` and `object_cas_key` change.
+    pub fn update_leaf_body(mut self, cgu_id: u32, new_body_fp: Digest256) -> Result[void, CguPlanError] {
+        let idx = match self.cgu_index.get(cgu_id) {
+            Some(view) => view[0],
+            None => return Err(CguPlanError.UnknownCguId(cgu_id)),
+        }
+        self.entries[idx].body_fp = new_body_fp
+        self.keys_finalized = false
+        return self.finalize_keys()
+    }
+
+    /// Update an exported ABI surface and recompute ALL CGU keys (including
+    /// forward dependents declared earlier than `cgu_id`).
+    pub fn update_exported_abi(mut self, cgu_id: u32, new_export_mask: u64) -> Result[void, CguPlanError] {
+        let idx = match self.cgu_index.get(cgu_id) {
+            Some(view) => view[0],
+            None => return Err(CguPlanError.UnknownCguId(cgu_id)),
+        }
+        let cid = self.entries[idx].cgu_id
+        let new_abi_fp = compute_abi_plan_fp(cid, self.entries[idx].symbol_table.as_slice(), new_export_mask)
+        self.entries[idx].export_mask = new_export_mask
+        self.entries[idx].abi_plan_fp = new_abi_fp
+        self.keys_finalized = false
+        return self.finalize_keys()
+    }
+
+    /// Summary-first resolution.
+    /// - Rejects unfinalized summaries fail-closed (`KeysNotFinalized`).
+    /// - On CAS hit with matching ABI metadata, resolves link metadata with
+    ///   `pir_insts_visited == 0` and zero `CbpirProgram` constructions.
+    /// - On CAS miss or ABI mismatch, emits an explicit `CguCompileJob` with
+    ///   `object_digest: None` (never fabricates fake object digests or PIR counts).
+    pub fn plan_and_resolve(self, cas: CguObjectCas) -> Result[CguPlanResult, CguPlanError] {
+        if !self.keys_finalized {
+            return Err(CguPlanError.KeysNotFinalized)
+        }
+        let total = self.entries.len()
+        let mut resolved = Vec[CguResolvedLink].with_capacity(total)
+        let mut compile_jobs = Vec[CguCompileJob].new()
+        let mut counters = CguPlanCounters {
+            total_cgus: total,
+            cache_hits: 0,
+            cache_misses: 0,
+            dirty_cgus: 0,
+            pir_insts_visited_on_hits: 0,
+            cbpir_programs_built: 0,
+            summary_lookups: 0,
+        }
+
+        for i in 0..total {
+            let cid = self.entries[i].cgu_id
+            let pkg_name = self.entries[i].pkg_name + ""
+            let cas_key = self.entries[i].object_cas_key
+            let input_fp = self.entries[i].cgu_input_fp
+            let abi_fp = self.entries[i].abi_plan_fp
+            let emask = self.entries[i].export_mask
+            let sym_cnt = self.entries[i].symbol_table.len()
+            counters.summary_lookups += 1
+
+            match cas.lookup(cas_key) {
+                Some(hit_idx) => {
+                    let hit_abi = cas.entries[hit_idx].abi_plan_fp
+                    let hit_mask = cas.entries[hit_idx].export_mask
+                    let hit_obj = cas.entries[hit_idx].object_digest
+                    if hit_abi.equals(abi_fp) && hit_mask == emask {
+                        counters.cache_hits += 1
+                        resolved.push(CguResolvedLink {
+                            cgu_id: cid,
+                            pkg_name: pkg_name,
+                            cache_hit: true,
+                            needs_compile: false,
+                            object_cas_key: cas_key,
+                            object_digest: Some(hit_obj),
+                            abi_plan_fp: abi_fp,
+                            export_mask: emask,
+                            symbol_count: sym_cnt,
+                            pir_insts_visited: 0,
+                        })
+                    } else {
+                        counters.cache_misses += 1
+                        counters.dirty_cgus += 1
+                        compile_jobs.push(CguCompileJob {
+                            cgu_id: cid,
+                            pkg_name: pkg_name + "",
+                            object_cas_key: cas_key,
+                            cgu_input_fp: input_fp,
+                            abi_plan_fp: abi_fp,
+                            reason: CguMissReason.AbiMetadataMismatch,
+                        })
+                        resolved.push(CguResolvedLink {
+                            cgu_id: cid,
+                            pkg_name: pkg_name,
+                            cache_hit: false,
+                            needs_compile: true,
+                            object_cas_key: cas_key,
+                            object_digest: None,
+                            abi_plan_fp: abi_fp,
+                            export_mask: emask,
+                            symbol_count: sym_cnt,
+                            pir_insts_visited: 0,
+                        })
+                    }
+                },
+                None => {
+                    counters.cache_misses += 1
+                    counters.dirty_cgus += 1
+                    compile_jobs.push(CguCompileJob {
+                        cgu_id: cid,
+                        pkg_name: pkg_name + "",
+                        object_cas_key: cas_key,
+                        cgu_input_fp: input_fp,
+                        abi_plan_fp: abi_fp,
+                        reason: CguMissReason.CacheMiss,
+                    })
+                    resolved.push(CguResolvedLink {
+                        cgu_id: cid,
+                        pkg_name: pkg_name,
+                        cache_hit: false,
+                        needs_compile: true,
+                        object_cas_key: cas_key,
+                        object_digest: None,
+                        abi_plan_fp: abi_fp,
+                        export_mask: emask,
+                        symbol_count: sym_cnt,
+                        pir_insts_visited: 0,
+                    })
+                },
+            }
+        }
+
+        return Ok(CguPlanResult {
+            resolved: move resolved,
+            compile_jobs: move compile_jobs,
+            counters: counters,
+        })
+    }
+}

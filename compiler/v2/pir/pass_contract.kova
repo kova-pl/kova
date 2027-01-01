@@ -1,0 +1,797 @@
+//! Typed mid-end pass contracts, coroutine certificates, and fail-closed
+//! pipeline verifier (SDD-05 §1.3 & §1.5.6).
+package stage1.v2.pir.pass_contract
+
+import std.collections.{Vec}
+import stage1.v2.pir.def_pir.{DefPir, Digest256, InstanceKey, FramedHasher}
+
+// ---------------------------------------------------------------------------
+// Fact Mask Bits (SDD-05 §1.3.1)
+// ---------------------------------------------------------------------------
+
+pub const FACT_TABLES_VALID: u64 = 1 << 0
+pub const FACT_TYPES_VALID: u64 = 1 << 1
+pub const FACT_CFG_SSA_VALID: u64 = 1 << 2
+pub const FACT_OWNERSHIP_CLEANUP_VALID: u64 = 1 << 3
+pub const FACT_EFFECTS_VALID: u64 = 1 << 4
+pub const FACT_ORIGINS_VALID: u64 = 1 << 5
+pub const FACT_PROOFS_VALID: u64 = 1 << 6
+pub const FACT_RANGE_ANALYSIS_VALID: u64 = 1 << 7
+pub const FACT_DOM_ESCAPE_VALID: u64 = 1 << 8
+pub const FACT_ABI_FINALIZED: u64 = 1 << 9
+pub const FACT_CORO_PLAN_VALID: u64 = 1 << 10
+pub const FACT_CORO_CERT_VALID: u64 = 1 << 11
+pub const FACT_POST_SPLIT_VALID: u64 = 1 << 12
+pub const FACT_IMMUTABLE_OWNERSHIP_VALID: u64 = 1 << 13
+pub const FACT_CONTENT_DIGESTS_VALID: u64 = 1 << 14
+pub const FACT_WIRE_ENCODING_VALID: u64 = 1 << 15
+
+pub const FACT_ALL: u64 = 0xffff
+
+// Authority mask bits.
+pub const AUTH_STRUCTURAL: u32 = 1 << 0
+pub const AUTH_LOCAL_RANGE: u32 = 1 << 1
+pub const AUTH_VERIFIED_FACT: u32 = 1 << 2
+pub const AUTH_LIVE_MANAGER: u32 = 1 << 3
+pub const AUTH_CORO_CERT: u32 = 1 << 4
+pub const AUTH_SERIALIZATION: u32 = 1 << 5
+
+// Stackless coroutine header & embedding limits (SDD-05 §1.5.3–§1.5.4).
+pub const CORO_HEADER_BYTES_64: u32 = 64
+pub const CORO_MAX_EMBEDDED_BYTES: u32 = 512
+
+// ---------------------------------------------------------------------------
+// Phases, Pass IDs, Contracts, Receipts
+// ---------------------------------------------------------------------------
+
+@derive(PartialEq, Eq, Clone, Debug)
+pub enum PirPhase {
+    Hir,
+    Lowered,
+    Verified,
+    ProofApplied,
+    Preoptimized,
+    RangeAnalyzed,
+    BoundsOptimized,
+    Multiversioned,
+    StructuredVerified,
+    CoroutinePlanned,
+    CoroutineSplit,
+    PostSplitVerified,
+    Frozen,
+    Encoded,
+}
+
+@derive(PartialEq, Eq, Clone, Debug)
+pub enum PassId {
+    Lower,
+    Verify,
+    EligiblePco,
+    Preopt,
+    RangeBce,
+    Bce,
+    Multiversion,
+    StructuredVerify,
+    CoroutinePlan,
+    CoroutineSplit,
+    PostSplitVerify,
+    Freeze,
+    EncodeCbpir,
+}
+
+@derive(PartialEq, Eq, Clone, Debug)
+pub enum PassFailure {
+    Reject,
+    RetainRuntimeCheck,
+    RetryConservative,
+}
+
+@derive(Clone, Debug)
+pub struct PassContract {
+    pub id: PassId,
+    pub version: u32,
+    pub input: PirPhase,
+    pub output: PirPhase,
+
+    pub required_invariants: u64,
+    pub provided_invariants: u64,
+    pub preserved_invariants: u64,
+    pub invalidated_invariants: u64,
+
+    pub authority_mask: u32,
+    pub failure: PassFailure,
+    pub may_change_cfg: bool,
+    pub may_change_abi: bool,
+    pub may_create_defs: bool,
+    pub may_elide_checks: bool,
+    pub deterministic: bool,
+    pub scratch_limit: u64,
+}
+
+@derive(Clone, Debug)
+pub struct PassReceipt {
+    pub id: PassId,
+    pub version: u32,
+    pub before: Digest256,
+    pub after: Digest256,
+    pub dependencies: Digest256,
+    pub evidence: Digest256,
+    pub preserved_facts: u64,
+    pub changed: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Coroutine State-Machine Certificate (CoroCert) — SDD-05 §1.5.6
+// ---------------------------------------------------------------------------
+
+@derive(Clone, Debug)
+pub struct CoroStateEdge {
+    pub from_state: u32,
+    pub to_state: u32,
+    pub has_resume_path: bool,
+    pub has_destroy_cleanup: bool,
+    pub aliased_slot_conflict: bool,
+}
+
+pub struct CoroCert {
+    pub version: u32,
+    pub original: InstanceKey,
+    pub original_ir: Digest256,
+
+    pub suspend_digest: Digest256,
+    pub live_digest: Digest256,
+    pub layout_digest: Digest256,
+    pub embedding_digest: Digest256,
+    pub cleanup_digest: Digest256,
+    pub mapping_digest: Digest256,
+    pub emitted_cfg_digest: Digest256,
+
+    pub state_count: u32,
+    pub checked_frame_bytes: u64,
+    pub header_bytes: u32,
+    pub embedded_bytes: u32,
+    pub cleanup_word_count: u32,
+    pub transitions: Vec[CoroStateEdge],
+    pub verified: bool,
+    pub digest: Digest256,
+}
+
+impl CoroCert {
+    pub fn compute_digest(self) -> Digest256 {
+        let mut h = FramedHasher.new("kova.coro-cert.v2")
+        h.push_u32(self.version)
+        h.push_digest(self.original.digest)
+        h.push_digest(self.original_ir)
+        h.push_digest(self.suspend_digest)
+        h.push_digest(self.live_digest)
+        h.push_digest(self.layout_digest)
+        h.push_digest(self.embedding_digest)
+        h.push_digest(self.cleanup_digest)
+        h.push_digest(self.mapping_digest)
+        h.push_digest(self.emitted_cfg_digest)
+        h.push_u32(self.state_count)
+        h.push_u64(self.checked_frame_bytes)
+        h.push_u32(self.header_bytes)
+        h.push_u32(self.embedded_bytes)
+        h.push_u32(self.cleanup_word_count)
+        h.push_u64(builtin.lossy_to[u64](self.transitions.len()))
+        for i in 0..self.transitions.len() {
+            let e = self.transitions[i].clone()
+            h.push_u32(e.from_state)
+            h.push_u32(e.to_state)
+            h.push_bool(e.has_resume_path)
+            h.push_bool(e.has_destroy_cleanup)
+            h.push_bool(e.aliased_slot_conflict)
+        }
+        return h.finish()
+    }
+
+    pub fn seal(move mut self) -> CoroCert {
+        self.verified = true
+        self.digest = self.compute_digest()
+        return move self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+@derive(Debug, Clone)
+pub enum PassContractError {
+    PhaseMismatch,
+    MissingRequiredInvariant(u64),
+    ContradictoryProvideInvalidate(u64),
+    CfgChangeClaimsStaleAnalysis(u64),
+    CheckElisionWithoutAuthority,
+    NonDeterministicPass,
+    MissingCoroutineCertificate,
+    MissingExpectedDefPir,
+    ExpectedPirInvalid,
+    ExpectedPirDigestMismatch,
+    CoroCertNotVerified,
+    CoroCertDigestMismatch,
+    CoroCertFunctionMismatch,
+    CoroCertIrMismatch,
+    CoroCertCfgMismatch,
+    CoroCertStateCountMismatch,
+    CoroCertSummaryMismatch,
+    CoroCertInvalidFrameSize,
+    CoroCertEmbeddedOverflow,
+    CoroCertCleanupWordZero,
+    CoroCertMissingSubDigest,
+    CoroCertBrokenTransition(u32),
+    CoroCertSlotConflict(u32),
+    CoroCertEmptyTransitions,
+    CoroCertUncoveredState(u32),
+    CoroCertMissingResumePath(u32),
+    CoroCertMissingDestroyCleanup(u32),
+    EmptyPipeline,
+    IncompletePipeline,
+    NonCanonicalPassContract,
+    InvalidPipelineOrder,
+}
+
+// ---------------------------------------------------------------------------
+// CoroCert Verification (Fail-Closed)
+// ---------------------------------------------------------------------------
+
+pub fn verify_coro_cert(cert: CoroCert, expected_pir: DefPir) -> Result[void, PassContractError] {
+    // [R3 #2] Verify expected_pir structural & digest integrity BEFORE trusting any field.
+    match expected_pir.verify_integrity() {
+        Ok(_) => {},
+        Err(_) => return Err(PassContractError.ExpectedPirInvalid),
+    }
+    if !cert.verified {
+        return Err(PassContractError.CoroCertNotVerified)
+    }
+    if cert.original.digest.is_zero()
+        || cert.original_ir.is_zero()
+        || cert.suspend_digest.is_zero()
+        || cert.live_digest.is_zero()
+        || cert.layout_digest.is_zero()
+        || cert.embedding_digest.is_zero()
+        || cert.cleanup_digest.is_zero()
+        || cert.mapping_digest.is_zero()
+        || cert.emitted_cfg_digest.is_zero()
+    {
+        return Err(PassContractError.CoroCertMissingSubDigest)
+    }
+    // [R3 #3] Bind certificate against the acyclic pre_cert_ir_digest (excludes cert_digest).
+    if !cert.original.digest.equals(expected_pir.key.digest) {
+        return Err(PassContractError.CoroCertFunctionMismatch)
+    }
+    if !cert.original_ir.equals(expected_pir.pre_cert_ir_digest) {
+        return Err(PassContractError.CoroCertIrMismatch)
+    }
+    if !cert.emitted_cfg_digest.equals(expected_pir.code_digest) {
+        return Err(PassContractError.CoroCertCfgMismatch)
+    }
+    if builtin.to[i64](cert.state_count) > expected_pir.block_count() {
+        return Err(PassContractError.CoroCertStateCountMismatch)
+    }
+    match expected_pir.coroutine {
+        Some(summary) => {
+            if cert.state_count != summary.state_count
+                || cert.checked_frame_bytes != summary.frame_bytes
+                || cert.header_bytes != summary.header_bytes
+                || cert.embedded_bytes != summary.embedded_bytes
+                || !cert.digest.equals(summary.cert_digest)
+            {
+                return Err(PassContractError.CoroCertSummaryMismatch)
+            }
+        },
+        None => {},
+    }
+    let header_u64 = builtin.to[u64](cert.header_bytes)
+    let embedded_u64 = builtin.to[u64](cert.embedded_bytes)
+    if cert.header_bytes < CORO_HEADER_BYTES_64 || cert.checked_frame_bytes < header_u64 {
+        return Err(PassContractError.CoroCertInvalidFrameSize)
+    }
+    if cert.embedded_bytes > CORO_MAX_EMBEDDED_BYTES {
+        return Err(PassContractError.CoroCertEmbeddedOverflow)
+    }
+    // Checked physical frame bounds: header_bytes + embedded_bytes <= checked_frame_bytes.
+    if embedded_u64 > cert.checked_frame_bytes - header_u64 {
+        return Err(PassContractError.CoroCertInvalidFrameSize)
+    }
+    if cert.cleanup_word_count == 0 {
+        return Err(PassContractError.CoroCertCleanupWordZero)
+    }
+    if cert.state_count > 0 && cert.transitions.len() == 0 {
+        return Err(PassContractError.CoroCertEmptyTransitions)
+    }
+    let sc_i64 = builtin.to[i64](cert.state_count)
+    let mut covered = Vec[bool].with_capacity(sc_i64)
+    for _ in 0..sc_i64 {
+        covered.push(false)
+    }
+    for i in 0..cert.transitions.len() {
+        let e = cert.transitions[i].clone()
+        if e.from_state >= cert.state_count || e.to_state > cert.state_count {
+            return Err(PassContractError.CoroCertBrokenTransition(e.from_state))
+        }
+        if !e.has_resume_path {
+            return Err(PassContractError.CoroCertMissingResumePath(e.from_state))
+        }
+        if !e.has_destroy_cleanup {
+            return Err(PassContractError.CoroCertMissingDestroyCleanup(e.from_state))
+        }
+        if e.aliased_slot_conflict {
+            return Err(PassContractError.CoroCertSlotConflict(e.from_state))
+        }
+        covered[builtin.to[i64](e.from_state)] = true
+    }
+    for s in 0..sc_i64 {
+        if !covered[s] {
+            return Err(PassContractError.CoroCertUncoveredState(builtin.truncate[u32](s)))
+        }
+    }
+    let expected = cert.compute_digest()
+    if !expected.equals(cert.digest) {
+        return Err(PassContractError.CoroCertDigestMismatch)
+    }
+    return Ok(void)
+}
+
+// ---------------------------------------------------------------------------
+// Pass Contract & Pipeline Verifier (Fail-Closed)
+// ---------------------------------------------------------------------------
+
+pub struct PassPipelineState {
+    pub phase: PirPhase,
+    pub facts: u64,
+    pub current_digest: Digest256,
+    pub receipts: Vec[PassReceipt],
+}
+
+impl PassPipelineState {
+    pub fn new(phase: PirPhase, facts: u64, initial_digest: Digest256) -> PassPipelineState {
+        return PassPipelineState {
+            phase: phase,
+            facts: facts,
+            current_digest: initial_digest,
+            receipts: Vec[PassReceipt].new(),
+        }
+    }
+}
+
+pub fn validate_contract(contract: PassContract) -> Result[void, PassContractError] {
+    if !contract.deterministic {
+        return Err(PassContractError.NonDeterministicPass)
+    }
+    let overlap = contract.provided_invariants & contract.invalidated_invariants
+    if overlap != 0 {
+        return Err(PassContractError.ContradictoryProvideInvalidate(overlap))
+    }
+    // CFG-changing passes must invalidate dominance/range unless re-provided explicitly.
+    if contract.may_change_cfg {
+        let stale_mask = FACT_DOM_ESCAPE_VALID | FACT_RANGE_ANALYSIS_VALID
+        let leaked = (contract.preserved_invariants & stale_mask) & (~contract.provided_invariants)
+        if leaked != 0 {
+            return Err(PassContractError.CfgChangeClaimsStaleAnalysis(leaked))
+        }
+    }
+    if contract.may_elide_checks {
+        let allowed = AUTH_LOCAL_RANGE | AUTH_VERIFIED_FACT | AUTH_LIVE_MANAGER
+        if (contract.authority_mask & allowed) == 0 {
+            return Err(PassContractError.CheckElisionWithoutAuthority)
+        }
+    }
+    return Ok(void)
+}
+
+pub fn validate_against_canonical(contract: PassContract) -> Result[void, PassContractError] {
+    validate_contract(contract.clone())?
+    let canon = standard_pass_contracts()
+    for i in 0..canon.len() {
+        let expected = canon[i].clone()
+        if contract.id == expected.id {
+            // [R3 #4] Require exact canonical equality for phases, invariant masks, authority, and flags.
+            if contract.input != expected.input || contract.output != expected.output {
+                return Err(PassContractError.NonCanonicalPassContract)
+            }
+            if contract.required_invariants != expected.required_invariants
+                || contract.provided_invariants != expected.provided_invariants
+                || contract.preserved_invariants != expected.preserved_invariants
+                || contract.invalidated_invariants != expected.invalidated_invariants
+            {
+                return Err(PassContractError.NonCanonicalPassContract)
+            }
+            if contract.version != expected.version
+                || contract.failure != expected.failure
+                || contract.scratch_limit != expected.scratch_limit
+                || contract.authority_mask != expected.authority_mask
+                || contract.may_change_cfg != expected.may_change_cfg
+                || contract.may_change_abi != expected.may_change_abi
+                || contract.may_create_defs != expected.may_create_defs
+                || contract.may_elide_checks != expected.may_elide_checks
+                || contract.deterministic != expected.deterministic
+            {
+                return Err(PassContractError.NonCanonicalPassContract)
+            }
+            return Ok(void)
+        }
+    }
+    return Err(PassContractError.NonCanonicalPassContract)
+}
+
+pub fn apply_pass(
+    mut state: PassPipelineState,
+    contract: PassContract,
+    after_digest: Digest256,
+    deps_digest: Digest256,
+    evidence_digest: Digest256,
+    coro_cert: Option[CoroCert],
+    expected_pir: Option[DefPir],
+) -> Result[void, PassContractError] {
+    // Enforce exact canonical contract directly here.
+    validate_against_canonical(contract.clone())?
+
+    if state.phase != contract.input {
+        return Err(PassContractError.PhaseMismatch)
+    }
+    let missing = contract.required_invariants & (~state.facts)
+    if missing != 0 {
+        return Err(PassContractError.MissingRequiredInvariant(missing))
+    }
+
+    // Enforce CoroCert bound to actual emitted DefPir AND active pass digest.
+    if ((contract.required_invariants & FACT_CORO_CERT_VALID) != 0)
+        || ((contract.provided_invariants & FACT_CORO_CERT_VALID) != 0)
+    {
+        match coro_cert {
+            Some(cert) => {
+                match expected_pir {
+                    Some(pir) => {
+                        // [R3 #1] Bind expected_pir to state.current_digest / after_digest so
+                        // function B's pass cannot certify using function A's (cert, pir) pair.
+                        if !pir.ir_digest.equals(state.current_digest) || !pir.ir_digest.equals(after_digest) {
+                            return Err(PassContractError.ExpectedPirDigestMismatch)
+                        }
+                        verify_coro_cert(cert, pir)?
+                    },
+                    None => return Err(PassContractError.MissingExpectedDefPir),
+                }
+            },
+            None => return Err(PassContractError.MissingCoroutineCertificate),
+        }
+    }
+
+    let next_facts = (state.facts & contract.preserved_invariants & (~contract.invalidated_invariants))
+        | contract.provided_invariants
+    let changed = !state.current_digest.equals(after_digest)
+
+    state.receipts.push(PassReceipt {
+        id: contract.id,
+        version: contract.version,
+        before: state.current_digest.clone(),
+        after: after_digest.clone(),
+        dependencies: deps_digest,
+        evidence: evidence_digest,
+        preserved_facts: state.facts & contract.preserved_invariants & (~contract.invalidated_invariants),
+        changed: changed,
+    })
+
+    state.phase = contract.output
+    state.facts = next_facts
+    state.current_digest = after_digest
+    return Ok(void)
+}
+
+/// Statically verify a full pass pipeline schedule from `initial_phase`/`initial_facts`.
+/// Rejects empty pipelines, non-canonical phase/invariant masks, skipped/reordered
+/// passes, and pipelines that do not reach at least `PirPhase.Frozen` (only
+/// trailing `EncodeCbpir` is optional).
+pub fn verify_pipeline(
+    contracts: []PassContract,
+    initial_phase: PirPhase,
+    initial_facts: u64,
+) -> Result[u64, PassContractError] {
+    if contracts.len() == 0 {
+        return Err(PassContractError.EmptyPipeline)
+    }
+    let canon = standard_pass_contracts()
+    let mut phase = initial_phase
+    let mut facts = initial_facts
+    let mut reached_frozen = false
+    for i in 0..contracts.len() {
+        let c = contracts[i].clone()
+        validate_against_canonical(c.clone())?
+        if i >= canon.len() {
+            return Err(PassContractError.InvalidPipelineOrder)
+        }
+        let expected = canon[i].clone()
+        if c.id != expected.id {
+            return Err(PassContractError.InvalidPipelineOrder)
+        }
+        if phase != c.input {
+            return Err(PassContractError.PhaseMismatch)
+        }
+        let missing = c.required_invariants & (~facts)
+        if missing != 0 {
+            return Err(PassContractError.MissingRequiredInvariant(missing))
+        }
+        facts = (facts & c.preserved_invariants & (~c.invalidated_invariants)) | c.provided_invariants
+        phase = c.output
+        if phase == PirPhase.Frozen || phase == PirPhase.Encoded {
+            reached_frozen = true
+        }
+    }
+    if !reached_frozen {
+        return Err(PassContractError.IncompletePipeline)
+    }
+    return Ok(facts)
+}
+
+// ---------------------------------------------------------------------------
+// Canonical 13-Pass Pipeline Contracts (SDD-05 §1.3.2)
+// ---------------------------------------------------------------------------
+
+pub fn standard_pass_contracts() -> Vec[PassContract] {
+    let mut v = Vec[PassContract].with_capacity(13)
+
+    let base_ir: u64 = FACT_TABLES_VALID | FACT_TYPES_VALID | FACT_CFG_SSA_VALID | FACT_OWNERSHIP_CLEANUP_VALID | FACT_EFFECTS_VALID | FACT_ORIGINS_VALID
+
+    // 1. Lower
+    v.push(PassContract {
+        id: PassId.Lower,
+        version: 1,
+        input: PirPhase.Hir,
+        output: PirPhase.Lowered,
+        required_invariants: 0,
+        provided_invariants: FACT_TABLES_VALID | FACT_TYPES_VALID | FACT_CFG_SSA_VALID | FACT_OWNERSHIP_CLEANUP_VALID | FACT_EFFECTS_VALID | FACT_ORIGINS_VALID,
+        preserved_invariants: 0,
+        invalidated_invariants: 0,
+        authority_mask: AUTH_STRUCTURAL,
+        failure: PassFailure.Reject,
+        may_change_cfg: true,
+        may_change_abi: false,
+        may_create_defs: false,
+        may_elide_checks: false,
+        deterministic: true,
+        scratch_limit: 8388608,
+    })
+
+    // 2. Verify
+    v.push(PassContract {
+        id: PassId.Verify,
+        version: 1,
+        input: PirPhase.Lowered,
+        output: PirPhase.Verified,
+        required_invariants: base_ir,
+        provided_invariants: FACT_TABLES_VALID | FACT_TYPES_VALID | FACT_CFG_SSA_VALID | FACT_OWNERSHIP_CLEANUP_VALID | FACT_EFFECTS_VALID | FACT_ORIGINS_VALID,
+        preserved_invariants: base_ir,
+        invalidated_invariants: 0,
+        authority_mask: AUTH_STRUCTURAL,
+        failure: PassFailure.Reject,
+        may_change_cfg: false,
+        may_change_abi: false,
+        may_create_defs: false,
+        may_elide_checks: false,
+        deterministic: true,
+        scratch_limit: 4194304,
+    })
+
+    // 3. EligiblePco
+    v.push(PassContract {
+        id: PassId.EligiblePco,
+        version: 1,
+        input: PirPhase.Verified,
+        output: PirPhase.ProofApplied,
+        required_invariants: base_ir,
+        provided_invariants: FACT_PROOFS_VALID,
+        preserved_invariants: base_ir,
+        invalidated_invariants: FACT_RANGE_ANALYSIS_VALID | FACT_DOM_ESCAPE_VALID,
+        authority_mask: AUTH_VERIFIED_FACT | AUTH_LIVE_MANAGER,
+        failure: PassFailure.RetainRuntimeCheck,
+        may_change_cfg: false,
+        may_change_abi: false,
+        may_create_defs: true,
+        may_elide_checks: true,
+        deterministic: true,
+        scratch_limit: 4194304,
+    })
+
+    // 4. Preopt
+    v.push(PassContract {
+        id: PassId.Preopt,
+        version: 1,
+        input: PirPhase.ProofApplied,
+        output: PirPhase.Preoptimized,
+        required_invariants: base_ir | FACT_PROOFS_VALID,
+        provided_invariants: 0,
+        preserved_invariants: base_ir | FACT_PROOFS_VALID,
+        invalidated_invariants: FACT_RANGE_ANALYSIS_VALID | FACT_DOM_ESCAPE_VALID,
+        authority_mask: AUTH_STRUCTURAL,
+        failure: PassFailure.RetryConservative,
+        may_change_cfg: true,
+        may_change_abi: false,
+        may_create_defs: false,
+        may_elide_checks: false,
+        deterministic: true,
+        scratch_limit: 4194304,
+    })
+
+    // 5. RangeBce
+    v.push(PassContract {
+        id: PassId.RangeBce,
+        version: 1,
+        input: PirPhase.Preoptimized,
+        output: PirPhase.RangeAnalyzed,
+        required_invariants: base_ir | FACT_PROOFS_VALID,
+        provided_invariants: FACT_RANGE_ANALYSIS_VALID,
+        preserved_invariants: base_ir | FACT_PROOFS_VALID,
+        invalidated_invariants: 0,
+        authority_mask: AUTH_LOCAL_RANGE,
+        failure: PassFailure.RetainRuntimeCheck,
+        may_change_cfg: false,
+        may_change_abi: false,
+        may_create_defs: false,
+        may_elide_checks: true,
+        deterministic: true,
+        scratch_limit: 4194304,
+    })
+
+    // 6. Bce
+    v.push(PassContract {
+        id: PassId.Bce,
+        version: 1,
+        input: PirPhase.RangeAnalyzed,
+        output: PirPhase.BoundsOptimized,
+        required_invariants: base_ir | FACT_PROOFS_VALID | FACT_RANGE_ANALYSIS_VALID,
+        provided_invariants: FACT_DOM_ESCAPE_VALID,
+        preserved_invariants: base_ir | FACT_PROOFS_VALID | FACT_RANGE_ANALYSIS_VALID,
+        invalidated_invariants: 0,
+        authority_mask: AUTH_LOCAL_RANGE,
+        failure: PassFailure.RetainRuntimeCheck,
+        may_change_cfg: false,
+        may_change_abi: false,
+        may_create_defs: false,
+        may_elide_checks: true,
+        deterministic: true,
+        scratch_limit: 8388608,
+    })
+
+    // 7. Multiversion
+    v.push(PassContract {
+        id: PassId.Multiversion,
+        version: 1,
+        input: PirPhase.BoundsOptimized,
+        output: PirPhase.Multiversioned,
+        required_invariants: base_ir | FACT_PROOFS_VALID,
+        provided_invariants: 0,
+        preserved_invariants: base_ir | FACT_PROOFS_VALID,
+        invalidated_invariants: FACT_RANGE_ANALYSIS_VALID | FACT_DOM_ESCAPE_VALID,
+        authority_mask: AUTH_STRUCTURAL,
+        failure: PassFailure.Reject,
+        may_change_cfg: true,
+        may_change_abi: false,
+        may_create_defs: true,
+        may_elide_checks: false,
+        deterministic: true,
+        scratch_limit: 4194304,
+    })
+
+    // 8. StructuredVerify
+    v.push(PassContract {
+        id: PassId.StructuredVerify,
+        version: 1,
+        input: PirPhase.Multiversioned,
+        output: PirPhase.StructuredVerified,
+        required_invariants: base_ir | FACT_PROOFS_VALID,
+        provided_invariants: FACT_ABI_FINALIZED,
+        preserved_invariants: base_ir | FACT_PROOFS_VALID,
+        invalidated_invariants: 0,
+        authority_mask: AUTH_STRUCTURAL,
+        failure: PassFailure.Reject,
+        may_change_cfg: false,
+        may_change_abi: false,
+        may_create_defs: false,
+        may_elide_checks: false,
+        deterministic: true,
+        scratch_limit: 4194304,
+    })
+
+    // 9. CoroutinePlan
+    v.push(PassContract {
+        id: PassId.CoroutinePlan,
+        version: 1,
+        input: PirPhase.StructuredVerified,
+        output: PirPhase.CoroutinePlanned,
+        required_invariants: base_ir | FACT_ABI_FINALIZED,
+        provided_invariants: FACT_CORO_PLAN_VALID,
+        preserved_invariants: base_ir | FACT_PROOFS_VALID | FACT_ABI_FINALIZED,
+        invalidated_invariants: 0,
+        authority_mask: AUTH_STRUCTURAL,
+        failure: PassFailure.RetryConservative,
+        may_change_cfg: false,
+        may_change_abi: false,
+        may_create_defs: false,
+        may_elide_checks: false,
+        deterministic: true,
+        scratch_limit: 4194304,
+    })
+
+    // 10. CoroutineSplit
+    v.push(PassContract {
+        id: PassId.CoroutineSplit,
+        version: 1,
+        input: PirPhase.CoroutinePlanned,
+        output: PirPhase.CoroutineSplit,
+        required_invariants: base_ir | FACT_ABI_FINALIZED | FACT_CORO_PLAN_VALID,
+        provided_invariants: 0,
+        preserved_invariants: base_ir | FACT_PROOFS_VALID | FACT_ABI_FINALIZED | FACT_CORO_PLAN_VALID,
+        invalidated_invariants: FACT_RANGE_ANALYSIS_VALID | FACT_DOM_ESCAPE_VALID,
+        authority_mask: AUTH_STRUCTURAL,
+        failure: PassFailure.RetryConservative,
+        may_change_cfg: true,
+        may_change_abi: true,
+        may_create_defs: true,
+        may_elide_checks: false,
+        deterministic: true,
+        scratch_limit: 8388608,
+    })
+
+    // 11. PostSplitVerify
+    v.push(PassContract {
+        id: PassId.PostSplitVerify,
+        version: 1,
+        input: PirPhase.CoroutineSplit,
+        output: PirPhase.PostSplitVerified,
+        required_invariants: base_ir | FACT_ABI_FINALIZED | FACT_CORO_PLAN_VALID,
+        provided_invariants: FACT_CORO_CERT_VALID | FACT_POST_SPLIT_VALID,
+        preserved_invariants: base_ir | FACT_PROOFS_VALID | FACT_ABI_FINALIZED | FACT_CORO_PLAN_VALID,
+        invalidated_invariants: 0,
+        authority_mask: AUTH_STRUCTURAL | AUTH_CORO_CERT,
+        failure: PassFailure.Reject,
+        may_change_cfg: false,
+        may_change_abi: false,
+        may_create_defs: false,
+        may_elide_checks: false,
+        deterministic: true,
+        scratch_limit: 4194304,
+    })
+
+    // 12. Freeze
+    v.push(PassContract {
+        id: PassId.Freeze,
+        version: 1,
+        input: PirPhase.PostSplitVerified,
+        output: PirPhase.Frozen,
+        required_invariants: base_ir | FACT_ABI_FINALIZED | FACT_CORO_CERT_VALID | FACT_POST_SPLIT_VALID,
+        provided_invariants: FACT_IMMUTABLE_OWNERSHIP_VALID | FACT_CONTENT_DIGESTS_VALID,
+        preserved_invariants: FACT_ALL & (~FACT_WIRE_ENCODING_VALID),
+        invalidated_invariants: 0,
+        authority_mask: AUTH_STRUCTURAL | AUTH_CORO_CERT,
+        failure: PassFailure.Reject,
+        may_change_cfg: false,
+        may_change_abi: false,
+        may_create_defs: false,
+        may_elide_checks: false,
+        deterministic: true,
+        scratch_limit: 4194304,
+    })
+
+    // 13. EncodeCbpir (optional serialization boundary)
+    v.push(PassContract {
+        id: PassId.EncodeCbpir,
+        version: 1,
+        input: PirPhase.Frozen,
+        output: PirPhase.Encoded,
+        required_invariants: FACT_IMMUTABLE_OWNERSHIP_VALID | FACT_CONTENT_DIGESTS_VALID,
+        provided_invariants: FACT_WIRE_ENCODING_VALID,
+        preserved_invariants: FACT_ALL,
+        invalidated_invariants: 0,
+        authority_mask: AUTH_SERIALIZATION,
+        failure: PassFailure.Reject,
+        may_change_cfg: false,
+        may_change_abi: false,
+        may_create_defs: false,
+        may_elide_checks: false,
+        deterministic: true,
+        scratch_limit: 8388608,
+    })
+
+    return move v
+}
