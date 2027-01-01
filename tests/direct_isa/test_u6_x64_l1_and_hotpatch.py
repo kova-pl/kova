@@ -179,7 +179,7 @@ package test_u6_hotpatch_a
 
 import stage1.direct_common.direct_hotpatch_image.{
     DirectHostImportTable, HotpatchExport, HotpatchImport, HotpatchImportKind,
-    HotpatchReloc, HotpatchRelocTarget, HotpatchSection,
+    HotpatchReloc, HotpatchRelocTarget, HotpatchSection, HotpatchSymbol,
     lower_obj_to_hotpatch_image, relocate_hotpatch_image, validate_hotpatch_image,
 }
 import stage1.direct_common.direct_obj.{
@@ -485,6 +485,25 @@ fn test_u6_hotpatch_p1_negatives() -> void {
     let _ = unref_imp.seal_digest()
     assert(validate_hotpatch_image(unref_imp, allow).is_err())
     let _ = unref_imp.imports.pop()
+
+    // [R2] Internal text symbol at text.len() and rodata symbol at rodata.len() (empty rodata offset 0) rejected.
+    let mut bad_tsym = ok_img
+    bad_tsym.symbols.push(HotpatchSymbol {
+        id: 201, name: "sym_at_text_end", section: HotpatchSection.Text, offset: 6,
+    })
+    let _ = bad_tsym.seal_digest()
+    assert(validate_hotpatch_image(bad_tsym, allow).is_err())
+    assert(relocate_hotpatch_image(bad_tsym, 0x10000000, allow).is_err())
+    let _ = bad_tsym.symbols.pop()
+
+    let mut bad_rsym = ok_img
+    bad_rsym.symbols.push(HotpatchSymbol {
+        id: 202, name: "sym_in_empty_rodata", section: HotpatchSection.Rodata, offset: 0,
+    })
+    let _ = bad_rsym.seal_digest()
+    assert(validate_hotpatch_image(bad_rsym, allow).is_err())
+    assert(relocate_hotpatch_image(bad_rsym, 0x10000000, allow).is_err())
+    let _ = bad_rsym.symbols.pop()
 
     // [P1-02] AArch64 misaligned entry_offset rejected.
     let a64_u = ObjUnit.create() catch { assert_msg(false, "a64_u"); return }
