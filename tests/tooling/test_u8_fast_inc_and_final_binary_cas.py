@@ -384,6 +384,44 @@ class TestU8FastIncAndFinalBinaryCas(unittest.TestCase):
             t_sl2 = run_build(self.kova, src, out_sl2, env, ["--backend=direct", "--self-link"])
             self.assertEqual(t_sl2.get("noop_restored"), False)
 
+    def test_r2_unreadable_rsp_and_unremovable_sidecar_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="u8-r2-fc-") as td:
+            base = Path(td)
+            cache = base / "cache"
+            env = self._base_env(cache)
+            src_dir = base / "pkg"
+            src_dir.mkdir()
+            src = src_dir / "main.kova"
+            src.write_text("fn main() -> i64 { return 19 }\n", encoding="utf-8")
+
+            # Seed cache with a readable response file
+            rsp = base / "extra.rsp"
+            rsp.write_text("", encoding="utf-8")
+            env_rsp = dict(env, KOVA_BACKEND_RSP=str(rsp))
+            out1 = base / "app1"
+            run_build(self.kova, src, out1, env_rsp, ["--backend=direct"])
+            out2 = base / "app2"
+            t2 = run_build(self.kova, src, out2, env_rsp, ["--backend=direct"])
+            self.assertEqual(t2.get("noop_restored"), True)
+
+            # Unreadable response file MUST fail closed (never served from digest cache)
+            if os.geteuid() != 0:
+                try:
+                    os.chmod(rsp, 0o000)
+                    out3 = base / "app3"
+                    t3 = run_build(self.kova, src, out3, env_rsp, ["--backend=direct"])
+                    self.assertEqual(t3.get("noop_restored"), False)
+                finally:
+                    os.chmod(rsp, 0o644)
+
+            # Unremovable stale sidecar (directory) MUST block Final-Binary CAS restore
+            out4 = base / "app4"
+            blocking_kprb = Path(str(out4) + ".kprb")
+            blocking_kprb.mkdir()
+            t4 = run_build(self.kova, src, out4, env, ["--backend=direct"])
+            self.assertEqual(t4.get("noop_restored"), False)
+            self.assertTrue(blocking_kprb.is_dir())
+
 
 if __name__ == "__main__":
     unittest.main()

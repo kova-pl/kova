@@ -1615,12 +1615,14 @@ fn qbuild_env_or_empty(name: String) -> String {
     return env_get(name) ?? { "" }
 }
 
-fn qbuild_env_file_digest_field(cas_root: String, name: String) -> Option[String] {
+fn qbuild_env_file_digest_field(_cas_root: String, name: String) -> Option[String] {
     let val = qbuild_env_or_empty(name)
     if str_eq(val, "") { return Some(name + "=\n") }
     if !query_stat_file(val).exists { return None }
-    let (_cp, dig) = qbuild_link_archive_content_cached(cas_root, val) catch { return None }
-    if str_eq(dig, "") { return None }
+    let raw = qbuild_read_file_bytes(val) catch { return None }
+    let dig = qbuild_link_content_digest(raw)
+    raw.drop()
+    if !build_digest_valid(dig) { return None }
     return Some(name + "=" + val + "|" + dig + "\n")
 }
 
@@ -2328,8 +2330,15 @@ fn qbuild_final_bin_try_restore(cas_root: String, key: String, output: String, o
     let pub_lock = qbuild_output_lock_acquire(out_abs, path) catch { return None }
     defer qbuild_output_lock_release(pub_lock)
     // Remove any stale symbol/probe sidecars from a prior different executable under the output lock.
-    let _ = unsafe { keel_remove_file(output + ".kova_sym") }
-    let _ = unsafe { keel_remove_file(output + ".kprb") }
+    // Fail closed if removal fails and the sidecar still exists before installing.
+    let sym_sidecar = output + ".kova_sym"
+    let probe_sidecar = output + ".kprb"
+    if unsafe { keel_remove_file(sym_sidecar) } != 0 && query_stat_file(sym_sidecar).exists {
+        return None
+    }
+    if unsafe { keel_remove_file(probe_sidecar) } != 0 && query_stat_file(probe_sidecar).exists {
+        return None
+    }
     // Install through qbuild_install_artifact with record=false so any stale .kova.opt-evidence.json is removed.
     let installed_opt = qbuild_install_artifact(stage_dir, tmp_out, output, empty_ev, cfg, exe_path,
         false, false, None) catch { return None }
