@@ -1395,3 +1395,103 @@ pub fn x64_enc_movd_r32_xmm(gpr: Gpr32, xmm: Xmm) -> Result[EncBytes, EncError] 
     e = e.push(0x7e)?
     return e.push(x64_modrm_byte(3, xmm.raw & 7, gpr.raw & 7))
 }
+
+// --- Direct-Native Exact-Byte Parity L1 Helpers ---
+
+/// Encode only the ModRM (+ optional SIB + disp8/disp32) addressing bytes for `mem`.
+@no_alloc
+@no_suspend
+pub fn x64_enc_mem_modrm(reg_field: u8, mem: Mem) -> Result[EncBytes, EncError] {
+    x64_validate_mem(mem)?
+    return x64_push_mem_bytes(EncBytes.empty(), reg_field, mem)
+}
+
+/// 64-bit immediate ALU operation using `0x83`/`0x81 /ext` ModRM form exclusively
+/// (never the short `RAX` immediate form), preserving exact 7-byte disp/imm32 lengths.
+@no_alloc
+@no_suspend
+pub fn x64_enc_alu_imm_modrm64(ext: u8, reg: Gpr64, imm: i64) -> Result[EncBytes, EncError] {
+    x64_checked_gpr64(reg)?
+    if ext > 7 { return Err(EncError.InvalidOperand) }
+    x64_check_alu_imm(true, imm)?
+    let mut e = EncBytes.empty()
+    e = x64_push_rex(e, true, 0, 0, reg.raw, false)?
+    if x64_fits_i8(imm) {
+        e = e.push(0x83)?
+        e = e.push(x64_modrm_byte(3, ext, reg.raw & 7))?
+        return e.push(i64_to_u8(imm))
+    }
+    e = e.push(0x81)?
+    e = e.push(x64_modrm_byte(3, ext, reg.raw & 7))?
+    return e.push_i32_le(imm)
+}
+
+/// Multi-width shift by immediate (`0xC0`/`0xC1 /subop imm8`), always emitting the
+/// explicit `imm8` byte (including for `imm8 == 1`) across 8/16/32/64-bit widths.
+@no_alloc
+@no_suspend
+pub fn x64_enc_shift_imm_bits(subop: u8, dst: Gpr64, imm8: u8, bits: i64) -> Result[EncBytes, EncError] {
+    x64_checked_gpr64(dst)?
+    if subop > 7 { return Err(EncError.InvalidOperand) }
+    if bits != 8 && bits != 16 && bits != 32 && bits != 64 {
+        return Err(EncError.UnsupportedWidth)
+    }
+    let mut e = EncBytes.empty()
+    if bits == 16 { e = e.push(0x66)? }
+    e = x64_push_rex(e, bits == 64, 0, 0, dst.raw, bits == 8 && dst.raw >= 4)?
+    e = e.push(if bits == 8 { 0xc0 } else { 0xc1 })?
+    e = e.push(x64_modrm_byte(3, subop, dst.raw & 7))?
+    return e.push(imm8)
+}
+
+/// Multi-width shift by `CL` (`0xD2`/`0xD3 /subop`) across 8/16/32/64-bit widths.
+@no_alloc
+@no_suspend
+pub fn x64_enc_shift_cl_bits(subop: u8, dst: Gpr64, bits: i64) -> Result[EncBytes, EncError] {
+    x64_checked_gpr64(dst)?
+    if subop > 7 { return Err(EncError.InvalidOperand) }
+    if bits != 8 && bits != 16 && bits != 32 && bits != 64 {
+        return Err(EncError.UnsupportedWidth)
+    }
+    let mut e = EncBytes.empty()
+    if bits == 16 { e = e.push(0x66)? }
+    e = x64_push_rex(e, bits == 64, 0, 0, dst.raw, bits == 8 && dst.raw >= 4)?
+    e = e.push(if bits == 8 { 0xd2 } else { 0xd3 })?
+    return e.push(x64_modrm_byte(3, subop, dst.raw & 7))
+}
+
+/// In-place sign/zero extension of `reg` from `bits` (1, 8, 16, 32, 64) to 64 bits.
+@no_alloc
+@no_suspend
+pub fn x64_enc_extend(reg: Gpr64, bits: i64, signed: bool) -> Result[EncBytes, EncError] {
+    x64_checked_gpr64(reg)?
+    if bits == 64 { return Ok(EncBytes.empty()) }
+    let mut e = EncBytes.empty()
+    if bits == 1 {
+        e = x64_push_rex(e, false, 0, 0, reg.raw, false)?
+        e = e.push(0x83)?
+        e = e.push(x64_modrm_byte(3, 4, reg.raw & 7))?
+        return e.push(1)
+    }
+    if bits == 8 {
+        e = x64_push_rex(e, signed, reg.raw, 0, reg.raw, reg.raw >= 4)?
+        e = e.push(0x0f)?
+        e = e.push(if signed { 0xbe } else { 0xb6 })?
+        return e.push(x64_modrm_byte(3, reg.raw & 7, reg.raw & 7))
+    }
+    if bits == 16 {
+        e = x64_push_rex(e, signed, reg.raw, 0, reg.raw, false)?
+        e = e.push(0x0f)?
+        e = e.push(if signed { 0xbf } else { 0xb7 })?
+        return e.push(x64_modrm_byte(3, reg.raw & 7, reg.raw & 7))
+    }
+    if bits == 32 {
+        if signed {
+            e = x64_push_rex(e, true, reg.raw, 0, reg.raw, false)?
+            e = e.push(0x63)?
+            return e.push(x64_modrm_byte(3, reg.raw & 7, reg.raw & 7))
+        }
+        return x64_enc_mov_rr(Gpr32 { raw: reg.raw }, Gpr32 { raw: reg.raw })
+    }
+    return Err(EncError.UnsupportedWidth)
+}

@@ -1,0 +1,113 @@
+name: Publish kova-pkg/isa
+
+'on':
+  pull_request:
+    paths:
+      - 'packages/kova_isa/**'
+      - 'cmake/KovaIsaBootstrapSources.cmake'
+      - 'scripts/audit_isa_boundaries.py'
+      - 'scripts/export_kova_isa.py'
+      - 'scripts/check_isa_parity.py'
+      - '.github/workflows/publish-kova-isa.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'packages/kova_isa/**'
+      - 'cmake/KovaIsaBootstrapSources.cmake'
+      - 'scripts/export_kova_isa.py'
+      - '.github/workflows/publish-kova-isa.yml'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Optional release tag to push to kova-pkg/isa (e.g. v0.5.3)
+        required: false
+        type: string
+      target_repo:
+        description: Destination distribution repository (owner/repo)
+        required: false
+        default: kova-pkg/isa
+        type: string
+      dry_run:
+        description: Verify deterministic export without pushing
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-kova-isa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-export:
+    name: Audit boundaries & verify deterministic export
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Audit L1/L2/L3 ISA boundaries
+        run: python3 -B scripts/audit_isa_boundaries.py
+
+      - name: Verify ISA superset inventory
+        run: python3 -B scripts/check_isa_parity.py --inventory-only
+
+      - name: Verify deterministic standalone export (no monorepo deps)
+        run: |
+          set -euo pipefail
+          out1=$(mktemp -d "$RUNNER_TEMP/kova-isa-exp1.XXXXXXXX")/isa
+          out2=$(mktemp -d "$RUNNER_TEMP/kova-isa-exp2.XXXXXXXX")/isa
+          python3 -B scripts/export_kova_isa.py --out "$out1"
+          python3 -B scripts/export_kova_isa.py --out "$out2"
+          diff -ruN "$out1" "$out2"
+          find "$out1" -type f | sort | xargs sha256sum > "$RUNNER_TEMP/kova-isa-manifest.sha256"
+          cat "$RUNNER_TEMP/kova-isa-manifest.sha256"
+
+      - name: Publish one-way mirror to kova-pkg/isa
+        if: >-
+          github.event_name == 'workflow_dispatch' &&
+          inputs.dry_run == false &&
+          github.ref == 'refs/heads/main'
+        env:
+          EXPORT_TOKEN: ${{ secrets.KOVA_ISA_EXPORT_TOKEN }}
+          TARGET_REPO: ${{ inputs.target_repo || 'kova-pkg/isa' }}
+          RELEASE_TAG: ${{ inputs.tag || '' }}
+        run: |
+          set -euo pipefail
+          if [ -z "$EXPORT_TOKEN" ]; then
+            echo "::error::KOVA_ISA_EXPORT_TOKEN secret is required to push to ${TARGET_REPO}"
+            exit 1
+          fi
+          export_dir=$(mktemp -d "$RUNNER_TEMP/kova-isa-publish.XXXXXXXX")/isa
+          python3 -B scripts/export_kova_isa.py --out "$export_dir"
+          mirror_dir=$(mktemp -d "$RUNNER_TEMP/kova-isa-mirror.XXXXXXXX")/repo
+          git clone "https://x-access-token:${EXPORT_TOKEN}@github.com/${TARGET_REPO}.git" "$mirror_dir"
+          # Replace tracked files cleanly while preserving .git history.
+          find "$mirror_dir" -mindepth 1 -maxdepth 1 ! -name '.git' -exec rm -rf {} +
+          cp -R "$export_dir"/. "$mirror_dir"/
+          cd "$mirror_dir"
+          git config user.name "kova-isa-export[bot]"
+          git config user.email "kova-isa-export[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Mirror ${TARGET_REPO} is already up to date at ${GITHUB_SHA}."
+          else
+            git commit -m "sync: export packages/kova_isa from ${GITHUB_REPOSITORY}@${GITHUB_SHA}"
+            git push origin HEAD:main
+          fi
+          if [ -n "$RELEASE_TAG" ]; then
+            if git rev-parse -q --verify "refs/tags/${RELEASE_TAG}" >/dev/null; then
+              echo "::error::Tag ${RELEASE_TAG} already exists in ${TARGET_REPO}"
+              exit 1
+            fi
+            git tag -a "$RELEASE_TAG" -m "Release ${RELEASE_TAG} from ${GITHUB_REPOSITORY}@${GITHUB_SHA}"
+            git push origin "refs/tags/${RELEASE_TAG}"
+          fi

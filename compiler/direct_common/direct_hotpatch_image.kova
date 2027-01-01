@@ -1,0 +1,696 @@
+//! Stage-1-safe Direct Native -> relocatable hotpatch/JIT image adapter (`ISA-10`).
+//!
+//! Strictly L1-only: imports ZERO `Vec`, ZERO `exec_mem`, ZERO `linker`, and ZERO
+//! L2/L3 modules from `packages/kova_isa/`, preserving the Stage-1 bootstrap closure.
+//!
+//! Produces a deterministic, integrity-digested `DirectHotpatchImage` aligned field-
+//! for-field with `x.isa.ExecImage` v1 (`KOVAIMG1`) so non-Stage-1 hosts (hotpatch,
+//! `run --jit`, CT-JIT) can forward it directly into `x.isa.RelocLinker` and
+//! `x.isa.ExecSlab` (W^X publish + leased retirement).
+
+package stage1.direct_common.direct_hotpatch_image
+
+import stage1.direct_common.direct_obj.{
+    ObjRelocEntry, ObjRelocKind, ObjSection, ObjSymKind, ObjUnit,
+}
+import stage1.direct_common.direct_types.{DirectError, align_up, u32_to_i64}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+import std.text.{byte_at, byte_len}
+import x.isa.{
+    EncError, NO_UNWIND_OFFSET, PcTableEntry, RelocationKind, Target, UnwindRecord,
+    enc_add_signed_u64, enc_checked_add_u64, fixup_abs8, fixup_abs16, fixup_abs32,
+    fixup_abs64, fixup_patch_relative_word, i64_to_u64,
+}
+
+pub const HOTPATCH_IMAGE_MAGIC: u64 = 0x4b4f5641494d4731 // "KOVAIMG1"
+pub const HOTPATCH_IMAGE_VERSION: u32 = 1
+pub const HOTPATCH_FLAG_HAS_RODATA: u32 = 1
+pub const HOTPATCH_MAX_IMAGE_BYTES: i64 = 16777216
+
+pub enum HotpatchSection {
+    Text,
+    Rodata,
+}
+
+pub enum HotpatchImportKind {
+    PureHelper,
+    HostService,
+    ReadonlyData,
+}
+
+pub enum HotpatchRelocTarget {
+    InternalSymbol(u32),
+    Import(u32),
+    TextOffset(u64),
+    RodataOffset(u64),
+    Absolute(u64),
+}
+
+pub struct HotpatchSymbol {
+    pub id: u32,
+    pub name: String,
+    pub section: HotpatchSection,
+    pub offset: u64,
+}
+
+pub struct HotpatchImport {
+    pub id: u32,
+    pub name: String,
+    pub kind: HotpatchImportKind,
+    pub abi_signature: u64,
+}
+
+pub struct HotpatchReloc {
+    pub section: HotpatchSection,
+    pub offset: u64,
+    pub kind: RelocationKind,
+    pub target: HotpatchRelocTarget,
+    pub addend: i64,
+}
+
+pub struct HotpatchExport {
+    pub name: String,
+    pub text_offset: u64,
+    pub abi_signature: u64,
+}
+
+/// Explicit fail-closed host import allowlist entry (pre-aligned for CT-JIT & macros).
+pub struct DirectHostImportRule {
+    pub name: String,
+    pub kind: HotpatchImportKind,
+    pub abi_signature: u64,
+    pub address: u64,
+}
+
+pub struct DirectHostImportTable {
+    pub rules: DomainVec[DirectHostImportRule],
+}
+
+impl DirectHostImportTable {
+    pub fn create() -> DirectHostImportTable {
+        return DirectHostImportTable { rules: DomainVec[DirectHostImportRule].new() }
+    }
+
+    pub fn destroy(self) {
+        self.rules.drop()
+    }
+
+    pub fn allow(
+        self,
+        name: String,
+        kind: HotpatchImportKind,
+        abi_signature: u64,
+        address: u64,
+    ) -> Result[void, DirectError] {
+        if name == "" || address == 0 {
+            return Err(DirectError.Encode("invalid host import allowlist rule"))
+        }
+        for i in 0..self.rules.len() {
+            if self.rules.index_get(i).name == name {
+                return Err(DirectError.Encode("duplicate host import allowlist entry"))
+            }
+        }
+        self.rules.push(DirectHostImportRule {
+            name: name,
+            kind: kind,
+            abi_signature: abi_signature,
+            address: address,
+        })
+        return Ok(void)
+    }
+
+    pub fn find(self, name: String) -> Option[DirectHostImportRule] {
+        for i in 0..self.rules.len() {
+            let r = self.rules.index_get(i)
+            if r.name == name { return Some(r) }
+        }
+        return None
+    }
+}
+
+/// Relocatable, Stage-1-safe image mirroring `x.isa.ExecImage` v1 plus CT-JIT budget metadata.
+pub struct DirectHotpatchImage {
+    pub magic: u64,
+    pub version: u32,
+    pub target: Target,
+    pub flags: u32,
+    pub entry_offset: u64,
+    pub input_fingerprint: u64,
+    pub fuel_budget: u64,
+    pub max_stack_bytes: u64,
+    pub integrity_digest: u64,
+    pub text: DomainBytes,
+    pub rodata: DomainBytes,
+    pub symbols: DomainVec[HotpatchSymbol],
+    pub imports: DomainVec[HotpatchImport],
+    pub relocations: DomainVec[HotpatchReloc],
+    pub exports: DomainVec[HotpatchExport],
+    pub pc_entries: DomainVec[PcTableEntry],
+    pub unwind_records: DomainVec[UnwindRecord],
+}
+
+fn fnv1a_byte(h: u64, b: u8) -> u64 {
+    return (h ^ builtin.to[u64](b)).wrapping_mul(0x100000001b3)
+}
+
+fn fnv1a_u64(h: u64, v: u64) -> u64 {
+    let mut acc = h
+    let mut i: u64 = 0
+    while i < 8 {
+        acc = fnv1a_byte(acc, builtin.truncate[u8](v >> (i * 8)))
+        i += 1
+    }
+    return acc
+}
+
+fn fnv1a_str(h: u64, s: String) -> u64 {
+    let n = byte_len(s)
+    let mut acc = fnv1a_u64(h, builtin.bitcast[u64](n))
+    let mut i: i64 = 0
+    while i < n {
+        acc = fnv1a_byte(acc, builtin.truncate[u8](builtin.bitcast[u64](byte_at(s, i))))
+        i += 1
+    }
+    return acc
+}
+
+fn target_tag(t: Target) -> u64 {
+    return match t {
+        Target.AArch64Darwin => 1,
+        Target.AArch64Linux => 2,
+        Target.X86_64Linux => 3,
+        Target.X86_64Windows => 4,
+    }
+}
+
+fn import_kind_tag(k: HotpatchImportKind) -> u64 {
+    return match k {
+        HotpatchImportKind.PureHelper => 1,
+        HotpatchImportKind.HostService => 2,
+        HotpatchImportKind.ReadonlyData => 3,
+    }
+}
+
+fn section_tag(s: HotpatchSection) -> u64 {
+    return match s {
+        HotpatchSection.Text => 1,
+        HotpatchSection.Rodata => 2,
+    }
+}
+
+fn reloc_kind_tag(k: RelocationKind) -> u64 {
+    return match k {
+        RelocationKind.Abs8 => 1,
+        RelocationKind.Abs16 => 2,
+        RelocationKind.Abs32 => 3,
+        RelocationKind.Abs64 => 4,
+        RelocationKind.Rel32 => 5,
+        RelocationKind.RipRel32 => 6,
+        RelocationKind.B26 => 7,
+        RelocationKind.B19 => 8,
+        RelocationKind.B14 => 9,
+        RelocationKind.ADR21 => 10,
+        RelocationKind.ADRP21 => 11,
+        RelocationKind.PageOff12 => 12,
+    }
+}
+
+fn map_obj_reloc(kind: ObjRelocKind, addend: i64) -> Result[(RelocationKind, i64), DirectError] {
+    return match kind {
+        ObjRelocKind.Arm64Branch26 => Ok((RelocationKind.B26, addend)),
+        ObjRelocKind.Arm64Jump26 => Ok((RelocationKind.B26, addend)),
+        ObjRelocKind.Arm64Page21 => Ok((RelocationKind.ADRP21, addend)),
+        ObjRelocKind.Arm64PageOff12 => Ok((RelocationKind.PageOff12, addend)),
+        // ELF/COFF store addend=-4 relative to the patch offset; L1 `fixup_x64_rel32`
+        // already computes `target - (pc + 4)`, so normalize by adding 4.
+        ObjRelocKind.X64Pc32 => Ok((RelocationKind.RipRel32, addend + 4)),
+        ObjRelocKind.X64Plt32 => Ok((RelocationKind.Rel32, addend + 4)),
+        ObjRelocKind.X64Rel32 => Ok((RelocationKind.Rel32, addend + 4)),
+        ObjRelocKind.Abs64 => Ok((RelocationKind.Abs64, addend)),
+        _ => Err(DirectError.Fallback("unsupported relocation kind for hotpatch image")),
+    }
+}
+
+impl DirectHotpatchImage {
+    pub fn destroy(self) {
+        self.text.drop()
+        self.rodata.drop()
+        self.symbols.drop()
+        self.imports.drop()
+        self.relocations.drop()
+        self.exports.drop()
+        self.pc_entries.drop()
+        self.unwind_records.drop()
+    }
+
+    /// Compute the deterministic FNV-1a 64-bit digest matching `x.isa.ExecImage.compute_digest()`.
+    pub fn compute_digest(self) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325
+        h = fnv1a_u64(h, self.magic)
+        h = fnv1a_u64(h, builtin.to[u64](self.version))
+        h = fnv1a_u64(h, target_tag(self.target))
+        h = fnv1a_u64(h, builtin.to[u64](self.flags))
+        h = fnv1a_u64(h, self.entry_offset)
+        h = fnv1a_u64(h, self.input_fingerprint)
+        h = fnv1a_u64(h, builtin.bitcast[u64](self.text.len()))
+        for i in 0..self.text.len() {
+            h = fnv1a_byte(h, self.text.at(i) ?? 0)
+        }
+        h = fnv1a_u64(h, builtin.bitcast[u64](self.rodata.len()))
+        for i in 0..self.rodata.len() {
+            h = fnv1a_byte(h, self.rodata.at(i) ?? 0)
+        }
+        h = fnv1a_u64(h, builtin.bitcast[u64](self.symbols.len()))
+        for i in 0..self.symbols.len() {
+            let sym = self.symbols.index_get(i)
+            h = fnv1a_u64(h, builtin.to[u64](sym.id))
+            h = fnv1a_str(h, sym.name)
+            h = fnv1a_u64(h, section_tag(sym.section))
+            h = fnv1a_u64(h, sym.offset)
+        }
+        h = fnv1a_u64(h, builtin.bitcast[u64](self.imports.len()))
+        for i in 0..self.imports.len() {
+            let imp = self.imports.index_get(i)
+            h = fnv1a_u64(h, builtin.to[u64](imp.id))
+            h = fnv1a_str(h, imp.name)
+            h = fnv1a_u64(h, import_kind_tag(imp.kind))
+            h = fnv1a_u64(h, imp.abi_signature)
+        }
+        h = fnv1a_u64(h, builtin.bitcast[u64](self.relocations.len()))
+        for i in 0..self.relocations.len() {
+            let rel = self.relocations.index_get(i)
+            h = fnv1a_u64(h, section_tag(rel.section))
+            h = fnv1a_u64(h, rel.offset)
+            h = fnv1a_u64(h, reloc_kind_tag(rel.kind))
+            h = fnv1a_u64(h, i64_to_u64(rel.addend))
+            match rel.target {
+                HotpatchRelocTarget.InternalSymbol(id) => {
+                    h = fnv1a_u64(h, 1); h = fnv1a_u64(h, builtin.to[u64](id))
+                },
+                HotpatchRelocTarget.Import(id) => {
+                    h = fnv1a_u64(h, 2); h = fnv1a_u64(h, builtin.to[u64](id))
+                },
+                HotpatchRelocTarget.TextOffset(off) => {
+                    h = fnv1a_u64(h, 3); h = fnv1a_u64(h, off)
+                },
+                HotpatchRelocTarget.RodataOffset(off) => {
+                    h = fnv1a_u64(h, 4); h = fnv1a_u64(h, off)
+                },
+                HotpatchRelocTarget.Absolute(addr) => {
+                    h = fnv1a_u64(h, 5); h = fnv1a_u64(h, addr)
+                },
+            }
+        }
+        h = fnv1a_u64(h, builtin.bitcast[u64](self.exports.len()))
+        for i in 0..self.exports.len() {
+            let exp = self.exports.index_get(i)
+            h = fnv1a_str(h, exp.name)
+            h = fnv1a_u64(h, exp.text_offset)
+            h = fnv1a_u64(h, exp.abi_signature)
+        }
+        h = fnv1a_u64(h, builtin.bitcast[u64](self.pc_entries.len()))
+        for i in 0..self.pc_entries.len() {
+            let p = self.pc_entries.index_get(i)
+            h = fnv1a_u64(h, p.pc_offset)
+            h = fnv1a_u64(h, builtin.to[u64](p.metadata_id))
+        }
+        h = fnv1a_u64(h, builtin.bitcast[u64](self.unwind_records.len()))
+        for i in 0..self.unwind_records.len() {
+            let u = self.unwind_records.index_get(i)
+            h = fnv1a_u64(h, u.pc_begin)
+            h = fnv1a_u64(h, u.pc_end)
+            h = fnv1a_u64(h, u.cfa_offset)
+            h = fnv1a_u64(h, u.saved_fp_offset)
+            h = fnv1a_u64(h, u.saved_lr_offset)
+        }
+        return h
+    }
+
+    pub fn seal_digest(mut self) -> u64 {
+        let d = self.compute_digest()
+        self.integrity_digest = d
+        return d
+    }
+
+    fn find_symbol_index(self, id: u32) -> Option[i64] {
+        for i in 0..self.symbols.len() {
+            if self.symbols.index_get(i).id == id { return Some(i) }
+        }
+        return None
+    }
+
+    fn find_import_index(self, id: u32) -> Option[i64] {
+        for i in 0..self.imports.len() {
+            if self.imports.index_get(i).id == id { return Some(i) }
+        }
+        return None
+    }
+}
+
+fn append_relocs(
+    unit: ObjUnit,
+    sec: HotpatchSection,
+    relocs: DomainVec[ObjRelocEntry],
+    out_relocs: DomainVec[HotpatchReloc],
+    imports: DomainVec[HotpatchImport],
+    allowlist: DirectHostImportTable,
+) -> Result[void, DirectError] {
+    for i in 0..relocs.len() {
+        let r = relocs.index_get(i)
+        let sym = unit.syms.get(u32_to_i64(r.sym_id)) ?? {
+            return Err(DirectError.Encode("hotpatch reloc symbol index out of range"))
+        }
+        let (kind, adj_addend) = map_obj_reloc(r.kind, r.addend)?
+        let target = if sym.kind == ObjSymKind.ExternUndef {
+            let Some(rule) = allowlist.find(sym.name) else {
+                return Err(DirectError.Fallback("unallowlisted extern symbol: " + sym.name))
+            }
+            let mut imp_id: u32 = r.sym_id
+            let mut found = false
+            for j in 0..imports.len() {
+                let existing = imports.index_get(j)
+                if existing.name == sym.name {
+                    imp_id = existing.id
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                imports.push(HotpatchImport {
+                    id: r.sym_id,
+                    name: sym.name,
+                    kind: rule.kind,
+                    abi_signature: rule.abi_signature,
+                })
+            }
+            HotpatchRelocTarget.Import(imp_id)
+        } else {
+            HotpatchRelocTarget.InternalSymbol(r.sym_id)
+        }
+        out_relocs.push(HotpatchReloc {
+            section: sec,
+            offset: builtin.bitcast[u64](r.offset),
+            kind: kind,
+            target: target,
+            addend: adj_addend,
+        })
+    }
+    return Ok(void)
+}
+
+/// Lower a Direct Native `ObjUnit` into a validated, digested `DirectHotpatchImage`
+/// for either AArch64 or x86-64 without LLVM or executable memory.
+pub fn lower_obj_to_hotpatch_image(
+    unit: ObjUnit,
+    target: Target,
+    entry_sym: String,
+    entry_abi_sig: u64,
+    input_fingerprint: u64,
+    fuel_budget: u64,
+    max_stack_bytes: u64,
+    allowlist: DirectHostImportTable,
+) -> Result[DirectHotpatchImage, DirectError] {
+    if unit.text.len() <= 0 {
+        return Err(DirectError.Encode("empty hotpatch text section"))
+    }
+    if unit.data.len() > 0 {
+        return Err(DirectError.Fallback("mutable .data section disallowed in hotpatch image"))
+    }
+    let rodata_off = align_up(unit.text.len(), 16)
+    if rodata_off + unit.rodata.len() > HOTPATCH_MAX_IMAGE_BYTES {
+        return Err(DirectError.Encode("hotpatch image exceeds size limit"))
+    }
+    let entry_id = unit.sym_by_name.get(entry_sym) ?? {
+        return Err(DirectError.Encode("hotpatch entry symbol missing: " + entry_sym))
+    }
+    let entry_def = unit.syms.get(u32_to_i64(entry_id)) ?? {
+        return Err(DirectError.Encode("hotpatch entry symbol invalid"))
+    }
+    let entry_is_text = match entry_def.section {
+        ObjSection.Text => true,
+        _ => false,
+    }
+    let entry_is_undef = match entry_def.kind {
+        ObjSymKind.ExternUndef => true,
+        _ => false,
+    }
+    if !entry_is_text || entry_is_undef {
+        return Err(DirectError.Encode("hotpatch entry symbol must reside in .text"))
+    }
+
+    let text = DomainBytes.owned_with_capacity(unit.text.len()) catch {
+        return Err(DirectError.Encode("oom hotpatch text"))
+    }
+    text.append_bytes(unit.text) catch {
+        text.drop(); return Err(DirectError.Encode("oom hotpatch text copy"))
+    }
+    let rodata = DomainBytes.owned_with_capacity(if unit.rodata.len() > 0 { unit.rodata.len() } else { 1 }) catch {
+        text.drop(); return Err(DirectError.Encode("oom hotpatch rodata"))
+    }
+    if unit.rodata.len() > 0 {
+        rodata.append_bytes(unit.rodata) catch {
+            rodata.drop(); text.drop(); return Err(DirectError.Encode("oom hotpatch rodata copy"))
+        }
+    }
+
+    let symbols = DomainVec[HotpatchSymbol].new()
+    let imports = DomainVec[HotpatchImport].new()
+    let relocations = DomainVec[HotpatchReloc].new()
+    let exports = DomainVec[HotpatchExport].new()
+    let pc_entries = DomainVec[PcTableEntry].new()
+    let unwind_records = DomainVec[UnwindRecord].new()
+
+    for i in 0..unit.syms.len() {
+        let sym = unit.syms.index_get(i)
+        if sym.kind == ObjSymKind.ExternUndef { continue }
+        let sec = match sym.section {
+            ObjSection.Text => HotpatchSection.Text,
+            ObjSection.Rodata => HotpatchSection.Rodata,
+            ObjSection.Data => {
+                rodata.drop(); text.drop()
+                symbols.drop(); imports.drop(); relocations.drop(); exports.drop(); pc_entries.drop(); unwind_records.drop()
+                return Err(DirectError.Fallback("symbol in mutable .data disallowed"))
+            },
+        }
+        symbols.push(HotpatchSymbol {
+            id: builtin.truncate[u32](builtin.bitcast[u64](i)),
+            name: sym.name,
+            section: sec,
+            offset: builtin.bitcast[u64](sym.offset),
+        })
+    }
+
+    append_relocs(unit, HotpatchSection.Text, unit.text_relocs, relocations, imports, allowlist) catch e {
+        rodata.drop(); text.drop()
+        symbols.drop(); imports.drop(); relocations.drop(); exports.drop(); pc_entries.drop(); unwind_records.drop()
+        return Err(e)
+    }
+    append_relocs(unit, HotpatchSection.Rodata, unit.rodata_relocs, relocations, imports, allowlist) catch e {
+        rodata.drop(); text.drop()
+        symbols.drop(); imports.drop(); relocations.drop(); exports.drop(); pc_entries.drop(); unwind_records.drop()
+        return Err(e)
+    }
+
+    exports.push(HotpatchExport {
+        name: entry_sym,
+        text_offset: builtin.bitcast[u64](entry_def.offset),
+        abi_signature: entry_abi_sig,
+    })
+
+    for i in 0..unit.unwind_infos.len() {
+        let ui = unit.unwind_infos.index_get(i)
+        if ui.end_offset > ui.begin_offset {
+            let rec = UnwindRecord.with_offsets(
+                builtin.bitcast[u64](ui.begin_offset),
+                builtin.bitcast[u64](ui.end_offset),
+                builtin.bitcast[u64](align_up(ui.frame_bytes, 8)),
+                NO_UNWIND_OFFSET,
+                NO_UNWIND_OFFSET,
+            ) catch {
+                rodata.drop(); text.drop()
+                symbols.drop(); imports.drop(); relocations.drop(); exports.drop(); pc_entries.drop(); unwind_records.drop()
+                return Err(DirectError.Encode("invalid unwind record in hotpatch image"))
+            }
+            unwind_records.push(rec)
+        }
+    }
+
+    let flags: u32 = if rodata.len() > 0 { HOTPATCH_FLAG_HAS_RODATA } else { 0 }
+    let mut img = DirectHotpatchImage {
+        magic: HOTPATCH_IMAGE_MAGIC,
+        version: HOTPATCH_IMAGE_VERSION,
+        target: target,
+        flags: flags,
+        entry_offset: builtin.bitcast[u64](entry_def.offset),
+        input_fingerprint: input_fingerprint,
+        fuel_budget: fuel_budget,
+        max_stack_bytes: max_stack_bytes,
+        integrity_digest: 0,
+        text: text,
+        rodata: rodata,
+        symbols: symbols,
+        imports: imports,
+        relocations: relocations,
+        exports: exports,
+        pc_entries: pc_entries,
+        unwind_records: unwind_records,
+    }
+    let _ = img.seal_digest()
+    return Ok(img)
+}
+
+fn read_u32_le(bytes: DomainBytes, offset: i64) -> u32 {
+    let b0 = builtin.to[u32](bytes.at(offset) ?? 0)
+    let b1 = builtin.to[u32](bytes.at(offset + 1) ?? 0)
+    let b2 = builtin.to[u32](bytes.at(offset + 2) ?? 0)
+    let b3 = builtin.to[u32](bytes.at(offset + 3) ?? 0)
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+fn write_u32_le(bytes: DomainBytes, offset: i64, value: u32) -> Result[void, DirectError] {
+    bytes.set(offset, builtin.truncate[u8](value & 255)) catch { return Err(DirectError.Encode("bad reloc offset")) }
+    bytes.set(offset + 1, builtin.truncate[u8]((value >> 8) & 255)) catch { return Err(DirectError.Encode("bad reloc offset")) }
+    bytes.set(offset + 2, builtin.truncate[u8]((value >> 16) & 255)) catch { return Err(DirectError.Encode("bad reloc offset")) }
+    bytes.set(offset + 3, builtin.truncate[u8]((value >> 24) & 255)) catch { return Err(DirectError.Encode("bad reloc offset")) }
+    return Ok(void)
+}
+
+fn write_u64_le(bytes: DomainBytes, offset: i64, value: u64) -> Result[void, DirectError] {
+    for i in 0..8 {
+        bytes.set(offset + i, builtin.truncate[u8]((value >> builtin.bitcast[u64](i * 8)) & 255)) catch {
+            return Err(DirectError.Encode("bad reloc offset"))
+        }
+    }
+    return Ok(void)
+}
+
+/// Pure data relocation using L1 `fixup.kova` at synthetic/reserved `base_addr`
+/// (zero executable memory, works on both AArch64 and x86-64 hosts).
+pub fn relocate_hotpatch_image(
+    img: DirectHotpatchImage,
+    base_addr: u64,
+    allowlist: DirectHostImportTable,
+) -> Result[DomainBytes, DirectError] {
+    if img.magic != HOTPATCH_IMAGE_MAGIC || img.version != HOTPATCH_IMAGE_VERSION {
+        return Err(DirectError.Encode("invalid hotpatch image header"))
+    }
+    if img.integrity_digest != img.compute_digest() {
+        return Err(DirectError.Encode("hotpatch image digest mismatch"))
+    }
+    if img.text.len() <= 0 || base_addr == 0 {
+        return Err(DirectError.Encode("invalid hotpatch relocation base or empty text"))
+    }
+    let ro_off = align_up(img.text.len(), 16)
+    let total = ro_off + img.rodata.len()
+    let out = DomainBytes.owned_with_capacity(total) catch {
+        return Err(DirectError.Encode("oom relocated hotpatch buffer"))
+    }
+    out.append_bytes(img.text) catch { out.drop(); return Err(DirectError.Encode("oom copy text")) }
+    while out.len() < ro_off {
+        out.push_byte(0) catch { out.drop(); return Err(DirectError.Encode("oom align pad")) }
+    }
+    if img.rodata.len() > 0 {
+        out.append_bytes(img.rodata) catch { out.drop(); return Err(DirectError.Encode("oom copy rodata")) }
+    }
+
+    for i in 0..img.relocations.len() {
+        let rel = img.relocations.index_get(i)
+        let sec_base: i64 = match rel.section {
+            HotpatchSection.Text => 0,
+            HotpatchSection.Rodata => ro_off,
+        }
+        let sec_len: u64 = match rel.section {
+            HotpatchSection.Text => builtin.bitcast[u64](img.text.len()),
+            HotpatchSection.Rodata => builtin.bitcast[u64](img.rodata.len()),
+        }
+        let rel_width: u64 = builtin.bitcast[u64](rel.kind.size_bytes())
+        if rel.offset > sec_len || rel_width > sec_len - rel.offset {
+            out.drop(); return Err(DirectError.Encode("hotpatch reloc out of bounds"))
+        }
+        if rel.kind.is_aarch64() && (rel.offset % 4) != 0 {
+            out.drop(); return Err(DirectError.Encode("unaligned aarch64 hotpatch reloc"))
+        }
+        let patch_off = sec_base + builtin.lossy_to[i64](rel.offset)
+        let pc_addr = enc_checked_add_u64(
+            base_addr,
+            builtin.bitcast[u64](patch_off),
+            EncError.RelocationOverflow,
+        ) catch {
+            out.drop(); return Err(DirectError.Encode("hotpatch pc overflow"))
+        }
+        let raw_target: u64 = match rel.target {
+            HotpatchRelocTarget.InternalSymbol(sym_id) => {
+                let Some(sidx) = img.find_symbol_index(sym_id) else {
+                    out.drop(); return Err(DirectError.Encode("unknown internal symbol"))
+                }
+                let sym = img.symbols.index_get(sidx)
+                let sym_base: u64 = match sym.section {
+                    HotpatchSection.Text => 0,
+                    HotpatchSection.Rodata => builtin.bitcast[u64](ro_off),
+                }
+                enc_checked_add_u64(base_addr, sym_base + sym.offset, EncError.RelocationOverflow) catch {
+                    out.drop(); return Err(DirectError.Encode("hotpatch symbol address overflow"))
+                }
+            },
+            HotpatchRelocTarget.Import(imp_id) => {
+                let Some(iidx) = img.find_import_index(imp_id) else {
+                    out.drop(); return Err(DirectError.Fallback("unknown import in hotpatch image"))
+                }
+                let imp = img.imports.index_get(iidx)
+                let Some(rule) = allowlist.find(imp.name) else {
+                    out.drop(); return Err(DirectError.Fallback("unallowlisted import: " + imp.name))
+                }
+                if rule.abi_signature != imp.abi_signature || import_kind_tag(rule.kind) != import_kind_tag(imp.kind) {
+                    out.drop(); return Err(DirectError.Encode("hotpatch import signature mismatch"))
+                }
+                rule.address
+            },
+            HotpatchRelocTarget.TextOffset(off) => {
+                enc_checked_add_u64(base_addr, off, EncError.RelocationOverflow) catch {
+                    out.drop(); return Err(DirectError.Encode("hotpatch text offset overflow"))
+                }
+            },
+            HotpatchRelocTarget.RodataOffset(off) => {
+                enc_checked_add_u64(base_addr, builtin.bitcast[u64](ro_off) + off, EncError.RelocationOverflow) catch {
+                    out.drop(); return Err(DirectError.Encode("hotpatch rodata offset overflow"))
+                }
+            },
+            HotpatchRelocTarget.Absolute(_) => {
+                out.drop(); return Err(DirectError.Fallback("unrestricted absolute reloc disallowed"))
+            },
+        }
+        let target_addr = enc_add_signed_u64(raw_target, rel.addend, EncError.RelocationOverflow) catch {
+            out.drop(); return Err(DirectError.Encode("hotpatch target addend overflow"))
+        }
+        if rel.kind.is_absolute() {
+            match rel.kind {
+                RelocationKind.Abs8 => {
+                    let v = fixup_abs8(target_addr) catch { out.drop(); return Err(DirectError.Encode("abs8 overflow")) }
+                    out.set(patch_off, v) catch { out.drop(); return Err(DirectError.Encode("bad reloc offset")) }
+                },
+                RelocationKind.Abs16 => {
+                    let v = fixup_abs16(target_addr) catch { out.drop(); return Err(DirectError.Encode("abs16 overflow")) }
+                    out.set(patch_off, builtin.truncate[u8](v & 255)) catch { out.drop(); return Err(DirectError.Encode("bad reloc offset")) }
+                    out.set(patch_off + 1, builtin.truncate[u8]((v >> 8) & 255)) catch { out.drop(); return Err(DirectError.Encode("bad reloc offset")) }
+                },
+                RelocationKind.Abs32 => {
+                    let v = fixup_abs32(target_addr) catch { out.drop(); return Err(DirectError.Encode("abs32 overflow")) }
+                    write_u32_le(out, patch_off, v) catch e { out.drop(); return Err(e) }
+                },
+                RelocationKind.Abs64 => {
+                    let v = fixup_abs64(target_addr)
+                    write_u64_le(out, patch_off, v) catch e { out.drop(); return Err(e) }
+                },
+                _ => { out.drop(); return Err(DirectError.Encode("unsupported abs reloc")) },
+            }
+        } else {
+            let word = read_u32_le(out, patch_off)
+            let patched = fixup_patch_relative_word(word, rel.kind, pc_addr, target_addr) catch {
+                out.drop(); return Err(DirectError.Encode("hotpatch fixup apply failed"))
+            }
+            write_u32_le(out, patch_off, patched) catch e { out.drop(); return Err(e) }
+        }
+    }
+    return Ok(out)
+}
