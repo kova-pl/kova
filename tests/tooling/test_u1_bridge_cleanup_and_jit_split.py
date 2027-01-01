@@ -40,6 +40,28 @@ class TrackU1BridgeCleanupAndJitSplitTests(unittest.TestCase):
         self.assertIn("KOVA_LLVM_BRIDGE_USE_STUBS", hdr)
         self.assertLessEqual(len(hdr.splitlines()), 460)
 
+    def test_bridge_export_tables_cover_all_kova_extern_symbols(self) -> None:
+        kova_syms: set[str] = set()
+        for path in (ROOT / "compiler").rglob("*.kova"):
+            text = path.read_text(encoding="utf-8")
+            kova_syms.update(re.findall(r'extern\s+"C"\s+fn\s+(kova_llvm_bridge_\w+)', text))
+        self.assertIn("kova_llvm_bridge_cgu_lower_pir_analyzed", kova_syms)
+        self.assertIn("kova_llvm_bridge_cgu_set_c_abi_plan", kova_syms)
+
+        def_syms = set(re.findall(r"\b(kova_llvm_bridge_\w+)\b", (CMAKE_DIR / "kova_llvm_bridge.def").read_text(encoding="utf-8")))
+        exp_syms = {
+            line.strip().lstrip("_")
+            for line in (CMAKE_DIR / "kova_llvm_bridge.exports").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        }
+        map_syms = set(re.findall(r"\b(kova_llvm_bridge_\w+)\s*;", (CMAKE_DIR / "kova_llvm_bridge.map").read_text(encoding="utf-8")))
+
+        self.assertEqual(sorted(kova_syms - def_syms), [], "missing from cmake/kova_llvm_bridge.def")
+        self.assertEqual(sorted(kova_syms - exp_syms), [], "missing from cmake/kova_llvm_bridge.exports")
+        self.assertEqual(sorted(kova_syms - map_syms), [], "missing from cmake/kova_llvm_bridge.map")
+        self.assertEqual(def_syms, exp_syms, ".def and .exports diverged")
+        self.assertEqual(def_syms, map_syms, ".def and .map diverged")
+
     def test_c2_jit_split_out_of_core_llvm_bridge_cpp(self) -> None:
         core_cpp = (BRIDGE_DIR / "llvm_bridge.cpp").read_text(encoding="utf-8")
         jit_cpp = (BRIDGE_DIR / "llvm_bridge_jit.cpp").read_text(encoding="utf-8")
