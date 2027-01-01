@@ -149,6 +149,19 @@ class Dogfood(unittest.TestCase):
         self.compile("--profile-obs=main.kova", fails=True)
         self.assertTrue(self.src.read_text().startswith("fn main"))
 
+    def test_profile_preserves_project_metadata(self):
+        manifest = self.work / "mod.kova"
+        manifest.write_text('Mod { name: "app", paths: ["."] }\n')
+        self.compile()
+        for file in (manifest, self.work / "kova.lock"):
+            with self.subTest(file=file.name):
+                if file != manifest:
+                    file.write_text("lock sentinel")
+                before = file.read_bytes()
+                result = self.compile(f"--profile-obs={file.name}", fails=True)
+                self.assertIn("profile aliases " + file.name, result.stderr)
+                self.assertEqual(file.read_bytes(), before)
+
     def test_profile_preserves_import_on_cache_hit(self):
         (self.work / "mod.kova").write_text('Mod { name: "app", paths: ["src"] }\n')
         src = self.work / "src"
