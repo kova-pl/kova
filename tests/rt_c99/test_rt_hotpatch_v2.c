@@ -78,6 +78,7 @@ typedef struct kova_dispatch_root kova_dispatch_root_t;
 typedef void *(*khp2_r3_resolve_fn)(const khp2_r3_slot_upd_t *upd, void *user_ctx);
 extern int kova_khp2_ctx_init_rev3(keel_dev_ctx_t *ctx, uint32_t slot_count);
 extern kova_dispatch_root_t *kova_khp2_ctx_get_root(keel_dev_ctx_t *ctx);
+extern void kova_khp2_ctx_release_root(kova_dispatch_root_t *root);
 extern int kova_khp2_ctx_ack_tx(keel_dev_ctx_t *ctx, uint64_t tx_id, const uint8_t digest[32]);
 extern int kova_khp2_ctx_set_resolver(keel_dev_ctx_t *ctx, khp2_r3_resolve_fn fn, void *user_ctx);
 extern int kova_khp2_ctx_register_target(keel_dev_ctx_t *ctx, uint32_t slot_id,
@@ -381,6 +382,7 @@ static void *r3_drain_holder(void *vp) {
     atomic_store_explicit(&a->observed_val, fn(), memory_order_relaxed);
     atomic_store_explicit(&a->released, true, memory_order_release);
     assert(kova_khp2_root_release_pin(a->root, &a->pin) == (int)KOVA_KHP2_OK);
+    kova_khp2_ctx_release_root(a->root);
     return NULL;
 }
 
@@ -676,6 +678,7 @@ static void test_rev3_and_hazard_dispatch(void) {
     unlink(dlock_p);
 
     close(fd);
+    kova_khp2_ctx_release_root(root);
     keel_hp_shutdown(r3_ctx_ptr, r3_path);
     char lock_p[128];
     snprintf(lock_p, sizeof lock_p, "%s.lock", r3_path);

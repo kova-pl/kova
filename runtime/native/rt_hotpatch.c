@@ -1105,12 +1105,18 @@ static int hp_direct_busy(const keel_dev_ctx_t *ctx) {
     return ctx->direct_slot && atomic_load(&ctx->direct_slot->readers) != 0;
 }
 
-static void hp_rev3_cleanup_ctx(keel_dev_ctx_t *ctx);
+static bool hp_rev3_cleanup_ctx(keel_dev_ctx_t *ctx);
 
 void keel_hp_shutdown(keel_dev_ctx_t *ctx, const char *uds_path) {
     if (!ctx) return;
     hp_drop_client_and_rollback(ctx);
-    hp_rev3_cleanup_ctx(ctx);
+    if (!hp_rev3_cleanup_ctx(ctx)) {
+        /* Drain timed out while rev-3 operations remain active: leave
+         * ctx->exports, blocks, and slabs intact rather than risking UAF. */
+        if (ctx->listen_fd >= 0) close(ctx->listen_fd);
+        ctx->listen_fd = -1;
+        return;
+    }
     if (ctx->listen_fd >= 0) close(ctx->listen_fd);
     ctx->listen_fd = -1;
     if (ctx->lock_fd >= 0) {
@@ -2273,8 +2279,8 @@ static uintptr_t hp_rev3_lookup_entry_pinned(const keel_dev_ctx_t *ctx, uint32_t
     return result;
 }
 
-static void hp_rev3_cleanup_ctx(keel_dev_ctx_t *ctx) {
-    if (!ctx) return;
+static bool hp_rev3_cleanup_ctx(keel_dev_ctx_t *ctx) {
+    if (!ctx) return true;
     hp_rev3_state_t *st = NULL;
     pthread_mutex_lock(keel_os_mutex_native(&hp_rev3_lock));
     for (uint32_t i = 0; i < HP_REV3_MAX_CTXS; ++i) {
@@ -2288,7 +2294,7 @@ static void hp_rev3_cleanup_ctx(keel_dev_ctx_t *ctx) {
         }
     }
     pthread_mutex_unlock(keel_os_mutex_native(&hp_rev3_lock));
-    if (!st) return;
+    if (!st) return true;
 
     /* Wait until ALL table_refs, hazard pins, AND root active_ops reach 0
      * BEFORE destroying root or clearing/reusing the side-table slot! */
@@ -2304,7 +2310,7 @@ static void hp_rev3_cleanup_ctx(keel_dev_ctx_t *ctx) {
         if (refs_zero && root_clear) break;
         if (khp2_now_ns() >= deadline) {
             /* Keep mappings, slot ownership, and closing=1 intact rather than risking UAF. */
-            return;
+            return false;
         }
         sched_yield();
         usleep(1000);
@@ -2323,6 +2329,7 @@ static void hp_rev3_cleanup_ctx(keel_dev_ctx_t *ctx) {
     pthread_mutex_lock(keel_os_mutex_native(&hp_rev3_lock));
     memset(st, 0, sizeof(*st));
     pthread_mutex_unlock(keel_os_mutex_native(&hp_rev3_lock));
+    return true;
 }
 
 int kova_khp2_ctx_init_rev3(keel_dev_ctx_t *ctx, uint32_t slot_count) {
@@ -2333,12 +2340,30 @@ int kova_khp2_ctx_init_rev3(keel_dev_ctx_t *ctx, uint32_t slot_count) {
     return (int)KOVA_KHP2_OK;
 }
 
+/* Returns a RETAINED root pointer holding table_refs > 0.
+ * Callers MUST pair every non-NULL return with kova_khp2_ctx_release_root(). */
 kova_dispatch_root_t *kova_khp2_ctx_get_root(keel_dev_ctx_t *ctx) {
     hp_rev3_state_t *st = hp_rev3_retain_state(ctx, false, 0u);
     if (!st) return NULL;
-    kova_dispatch_root_t *r = st->root_initialized ? &st->root : NULL;
-    hp_rev3_release_state(st);
-    return r;
+    if (!st->root_initialized) {
+        hp_rev3_release_state(st);
+        return NULL;
+    }
+    return &st->root;
+}
+
+void kova_khp2_ctx_release_root(kova_dispatch_root_t *root) {
+    if (!root) return;
+    pthread_mutex_lock(keel_os_mutex_native(&hp_rev3_lock));
+    hp_rev3_state_t *owner = NULL;
+    for (uint32_t i = 0; i < HP_REV3_MAX_CTXS; ++i) {
+        if (hp_rev3_table[i].in_use && &hp_rev3_table[i].root == root) {
+            owner = &hp_rev3_table[i];
+            break;
+        }
+    }
+    pthread_mutex_unlock(keel_os_mutex_native(&hp_rev3_lock));
+    if (owner) hp_rev3_release_state(owner);
 }
 
 int kova_khp2_ctx_set_resolver(keel_dev_ctx_t *ctx, kova_khp2_resolve_fn fn, void *user_ctx) {
