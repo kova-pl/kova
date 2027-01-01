@@ -404,6 +404,12 @@ void kova_sl_task_free(struct sl_task_view* view);
 void kova_sl_task_recycle(struct sl_task_view* view);
 void kova_sl_sched_free(void* sched);
 void kova_sl_sched_bind_pool(void* sched, void* pool);
+struct ws_worker;
+void kova_sl_publish_trim_handle(keel_ws_sched_t* pool, uintptr_t handle);
+uint64_t kova_sl_worker_idle(struct ws_worker* worker, uint64_t deadline);
+uint64_t kova_sl_slab_idle(void* sched, uint64_t now);
+bool kova_task_block_cache(keel_task_ctx_t* ctx, void** token);
+void kova_task_block_evict(void** token);
 
 typedef struct keel_sl_task_layout {
     uint64_t reserved_prefix[5];

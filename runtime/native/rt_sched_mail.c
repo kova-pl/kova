@@ -15,6 +15,7 @@ struct keel_sched_mail {
     _Atomic uintptr_t completion_stub;
     kova_timer_hooks_t timers;
     kova_worker_diag_t* latency;
+    _Atomic uintptr_t trim_handle;
     _Atomic(fair_pool_t*) fair;
 };
 
@@ -30,6 +31,7 @@ bool kova_sched_mail_init(ws_worker_t* worker) {
     kova_completion_inbox_t* inbox = &worker->completion_inbox;
     *inbox = (kova_completion_inbox_t){0};
     atomic_init(&worker->mail->completion_stub, 0);
+    atomic_init(&worker->mail->trim_handle, 0);
     inbox->consumer_head = inbox->consumer_tail = (uintptr_t)&worker->mail->completion_stub;
     atomic_init(&inbox->incoming, inbox->consumer_head);
     worker->mail->timers = (kova_timer_hooks_t){0};
@@ -164,4 +166,26 @@ kova_timer_hooks_t* kova_worker_timer_hooks(ws_worker_t* worker) {
 
 kova_worker_diag_t* kova_worker_latency(ws_worker_t* w) {
     return w && w->mail ? w->mail->latency : NULL;
+}
+
+// The attachment pointer can also name a foreign timer provider. Only a
+// published stackless handle can pin a slab pool across concurrent detach.
+void kova_sl_publish_trim_handle(keel_ws_sched_t* pool, uintptr_t handle) {
+    for (size_t i = 0; i < pool->ready.num_workers; ++i)
+        atomic_store(&pool->ready.workers[i].mail->trim_handle, handle);
+}
+
+extern void* kova_sl_sched_reg_acquire(uintptr_t handle, void** sched);
+extern void kova_sl_sched_reg_release(void* slot);
+
+uint64_t kova_sl_worker_idle(ws_worker_t* worker, uint64_t deadline) {
+    if (!worker->mail || !atomic_load_explicit(&worker->sched->sl_attached, memory_order_acquire))
+        return deadline;
+    uintptr_t handle = atomic_load(&worker->mail->trim_handle);
+    void* sched;
+    void* pin = handle ? kova_sl_sched_reg_acquire(handle, &sched) : NULL;
+    if (!pin) return deadline;
+    uint64_t retry = kova_sl_slab_idle(sched, keel_monotonic_now_ns());
+    kova_sl_sched_reg_release(pin);
+    return retry && (!deadline || retry < deadline) ? retry : deadline;
 }

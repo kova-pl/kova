@@ -556,6 +556,8 @@ void kova_sched_blocked(bool blocked, uint64_t waker_id) {
 /* Retry a contended observation registry without committing to an
  * indefinite sleep after a page was drained. */
 uint64_t kova_sched_obs_wait_deadline(keel_sched_obs_worker_t* obs, uint64_t deadline) {
+    if (!obs->sched->local_obs && obs->sched->workers)
+        deadline = kova_sl_worker_idle(&obs->sched->workers[obs->worker_id], deadline);
     if (!obs_needs_tick(obs)) return deadline;
     uint64_t retry = keel_monotonic_now_ns() + 1000000;
     return !deadline || retry < deadline ? retry : deadline;
