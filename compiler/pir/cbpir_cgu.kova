@@ -471,6 +471,334 @@ fn cbpir_string_const_hash(blob: DomainBytes, c: CbpirConst, dir_offset: u64) ->
     return cbpir_hash_str(text)
 }
 
+// Package-level read-only index + per-shard epoch arrays for `O(F)` setup
+// and zero-clear per-shard body digest computation.
+pub struct CbpirCguPkgIndex {
+    fn_count: i64,
+    has_prunable: bool,
+    prunable: DomainVec[bool],
+    inline_or_sl: DomainVec[bool],
+    has_pod: DomainVec[bool],
+    pod_indices: DomainVec[u32],
+    // Paired in strictly ascending owner fn_id order to mirror legacy enqueue interleaving.
+    tls_dtor_owners: DomainVec[i64],
+    tls_dtor_targets: DomainVec[i64],
+    // Vtable target fn_ids in exact global/extra order.
+    vtable_roots: DomainVec[i64],
+    // Stackless entries eligible for shard inclusion (ascending fn_id order).
+    // `sl_parent_ids[k]` is -1 for orphans or extern/imported/podless parents (owner-shard).
+    sl_fn_ids: DomainVec[u32],
+    sl_parent_ids: DomainVec[i64],
+    sym_to_fn: DomainMap[String, i64],
+    assigned_epoch: DomainVec[u32],
+    reachable_epoch: DomainVec[u32],
+    epoch: u32,
+}
+
+impl CbpirCguPkgIndex {
+    pub fn drop(self) -> void {
+        self.prunable.drop()
+        self.inline_or_sl.drop()
+        self.has_pod.drop()
+        self.pod_indices.drop()
+        self.tls_dtor_owners.drop()
+        self.tls_dtor_targets.drop()
+        self.vtable_roots.drop()
+        self.sl_fn_ids.drop()
+        self.sl_parent_ids.drop()
+        self.sym_to_fn.drop()
+        self.assigned_epoch.drop()
+        self.reachable_epoch.drop()
+    }
+}
+
+pub fn cbpir_cgu_pkg_index_build(view: CbpirView) -> Result[CbpirCguPkgIndex, String] {
+    let fn_count = view.counts[6]
+    let prunable = DomainVec[bool].with_capacity(fn_count)
+    let inline_or_sl = DomainVec[bool].with_capacity(fn_count)
+    let has_pod = DomainVec[bool].with_capacity(fn_count)
+    let pod_indices = DomainVec[u32].with_capacity(fn_count)
+    let tls_dtor_owners = DomainVec[i64].new()
+    let tls_dtor_targets = DomainVec[i64].new()
+    let vtable_roots = DomainVec[i64].new()
+    let sl_fn_ids = DomainVec[u32].new()
+    let sl_parent_ids = DomainVec[i64].new()
+    let sym_to_fn = DomainMap[String, i64].with_capacity(fn_count * 2 + 4)
+    let assigned_epoch = DomainVec[u32].with_capacity(fn_count)
+    let reachable_epoch = DomainVec[u32].with_capacity(fn_count)
+    let mut has_prunable = false
+    let mut first_sl = fn_count
+
+    let mut i: i64 = 0
+    while i < fn_count {
+        let fd = cbpir_view_func(view, cgu_u32(i))?
+        let name = cbpir_view_sym_str(view, fd.name_sym)?
+        if (fd.flags & CBPIR_FN_SL_ENTRY) != 0 && first_sl == fn_count { first_sl = i }
+        if name != "" { let _ = sym_to_fn.insert(name, i) }
+        if fd.link_sym != CBPIR_NONE && fd.link_sym != fd.name_sym {
+            let lname = cbpir_view_sym_str(view, fd.link_sym)?
+            if lname != "" { let _ = sym_to_fn.insert(lname, i) }
+        }
+        let is_prunable = cgu_is_prunable_local(fd.flags, fd.export_sym, name)
+        if is_prunable { has_prunable = true }
+        prunable.push(is_prunable)
+        inline_or_sl.push((fd.flags & (CBPIR_FN_ALWAYSINLINE | CBPIR_FN_SL_ENTRY)) != 0)
+        has_pod.push(fd.pod_index != CBPIR_NONE)
+        pod_indices.push(fd.pod_index)
+        assigned_epoch.push(0)
+        reachable_epoch.push(0)
+        if fd.tls_dtor_fn != CBPIR_NONE {
+            let d = builtin.to[i64](fd.tls_dtor_fn)
+            if d < fn_count {
+                tls_dtor_owners.push(i)
+                tls_dtor_targets.push(d)
+            }
+        }
+        i += 1
+    }
+
+    i = first_sl
+    while i < fn_count {
+        let fd = cbpir_view_func(view, cgu_u32(i))?
+        if (fd.flags & CBPIR_FN_SL_ENTRY) != 0 && fd.pod_index != CBPIR_NONE &&
+           (fd.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) == 0 {
+            let name = cbpir_view_sym_str(view, fd.name_sym)?
+            let base = cbpir_strip_sl_parent_name(name, fd.effect_mask)
+            let pid = sym_to_fn.get(base) ?? -1
+            let mut live_parent: i64 = -1
+            if pid >= 0 {
+                let parent = cbpir_view_func(view, cgu_u32(pid))?
+                if parent.pod_index != CBPIR_NONE && (parent.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) == 0 {
+                    live_parent = pid
+                }
+            }
+            sl_fn_ids.push(cgu_u32(i))
+            sl_parent_ids.push(live_parent)
+        }
+        i += 1
+    }
+
+    if has_prunable {
+        for gi in 0..view.counts[5] {
+            let g = cbpir_view_global(view, cgu_u32(gi)) catch { break }
+            if g.kind != CBPIR_GLOBAL_VTABLE { continue }
+            for mi in 0..builtin.to[i64](g.extra_len) {
+                let index = cbpir_cgu_index_add(g.extra_start, cgu_u32(mi)) ?? { break }
+                let fid = cbpir_view_extra_u32(view, index) catch { break }
+                let id = builtin.to[i64](fid)
+                if id >= 0 && id < fn_count {
+                    vtable_roots.push(id)
+                }
+            }
+        }
+    }
+
+    return Ok(CbpirCguPkgIndex {
+        fn_count: fn_count,
+        has_prunable: has_prunable,
+        prunable: prunable,
+        inline_or_sl: inline_or_sl,
+        has_pod: has_pod,
+        pod_indices: pod_indices,
+        tls_dtor_owners: tls_dtor_owners,
+        tls_dtor_targets: tls_dtor_targets,
+        vtable_roots: vtable_roots,
+        sl_fn_ids: sl_fn_ids,
+        sl_parent_ids: sl_parent_ids,
+        sym_to_fn: sym_to_fn,
+        assigned_epoch: assigned_epoch,
+        reachable_epoch: reachable_epoch,
+        epoch: 0,
+    })
+}
+
+fn cgu_next_epoch(mut idx: CbpirCguPkgIndex) -> u32 {
+    if idx.epoch == 0xffffffff {
+        let mut i: i64 = 0
+        while i < idx.fn_count {
+            let _ = idx.assigned_epoch.set(i, 0)
+            let _ = idx.reachable_epoch.set(i, 0)
+            i += 1
+        }
+        idx.epoch = 1
+        return 1
+    }
+    let next = idx.epoch + 1
+    idx.epoch = next
+    return next
+}
+
+fn cgu_enqueue_epoch(mut seen_epoch: DomainVec[u32], cur_epoch: u32, queue: DomainVec[i64], id: i64) {
+    if id >= 0 && id < seen_epoch.len() && seen_epoch.index_get(id) != cur_epoch {
+        let _ = seen_epoch.set(id, cur_epoch)
+        queue.push(id)
+    }
+}
+
+fn cgu_enqueue_calls_epoch(view: CbpirView, pod_id: u32, names: DomainMap[String, i64],
+                           mut seen_epoch: DomainVec[u32], cur_epoch: u32,
+                           queue: DomainVec[i64]) -> Result[void, String] {
+    let pod = cbpir_view_pod(view, pod_id)?
+    for k in 0..builtin.to[i64](pod.insts_len) {
+        let index = cbpir_cgu_index_add(pod.insts_start, cgu_u32(k)) ?? {
+            return Err("cbpir: instruction index overflow")
+        }
+        let ins = cbpir_view_inst(view, index)?
+        let op = ins.opcode
+        let mut sym = CBPIR_NONE
+        if op == CBPIR_OP_CALL || op == CBPIR_OP_CALL_RESOLVED || op == CBPIR_OP_MUST_TAIL_CALL {
+            if (ins.flags & CBPIR_IF_AUX_A) != 0 { sym = ins.op2 }
+            else { cgu_enqueue_epoch(mut seen_epoch, cur_epoch, queue, builtin.to[i64](ins.op2)) }
+        } else if op == CBPIR_OP_ADDRESS_OF {
+            sym = ins.op0
+        } else if op == CBPIR_OP_CLOSURE || op == CBPIR_OP_FN_ADDR {
+            let id = builtin.to[i64](ins.op0)
+            if id < seen_epoch.len() { cgu_enqueue_epoch(mut seen_epoch, cur_epoch, queue, id) }
+            else if op == CBPIR_OP_CLOSURE { sym = ins.op2 }
+            else { sym = ins.op1 }
+        } else if op == CBPIR_OP_SPAWN_CLOSURE {
+            let mut pos: i64 = 0
+            while pos + 1 < builtin.to[i64](ins.op1) {
+                let at = cbpir_cgu_index_add(ins.op0, cgu_u32(pos)) ?? { break }
+                let tag = cbpir_view_extra_u32(view, at) catch { break }
+                if tag == CBPIR_XTAG_BINDING { pos += 3; continue }
+                if tag == CBPIR_XTAG_SYM {
+                    let word = cbpir_cgu_index_add(at, 1) ?? { break }
+                    let sid = cbpir_view_extra_u32(view, word) catch { break }
+                    if let Ok(name) = cbpir_view_sym_str(view, sid) {
+                        cgu_enqueue_epoch(mut seen_epoch, cur_epoch, queue, names.get(name) ?? -1)
+                        cgu_enqueue_epoch(mut seen_epoch, cur_epoch, queue, names.get(name + "$sl_init") ?? -1)
+                    }
+                }
+                pos += 2
+            }
+        }
+        if sym != CBPIR_NONE {
+            if let Ok(name) = cbpir_view_sym_str(view, sym) {
+                cgu_enqueue_epoch(mut seen_epoch, cur_epoch, queue, names.get(name) ?? -1)
+            }
+        }
+    }
+    return Ok(void)
+}
+
+// Byte-for-byte parity with `cbpir_shard_body_digest`, using the package-level
+// read-only index and epoch markers to avoid per-shard O(F) rebuild/zeroing.
+pub fn cbpir_shard_body_digest_indexed(view: CbpirView, mut idx: CbpirCguPkgIndex,
+                                       sh: CbpirCguShard) -> Result[u64, String] {
+    let cur_epoch = cgu_next_epoch(mut idx)
+    let ids = DomainVec[u32].with_capacity(sh.fn_ids.len())
+    defer ids.drop()
+    let mut is_sorted = true
+    let mut prev: i64 = -1
+    for fid in sh.fn_ids {
+        let fi = builtin.to[i64](fid)
+        let _ = idx.assigned_epoch.set(fi, cur_epoch)
+        ids.push(fid)
+        if fi < prev { is_sorted = false }
+        prev = fi
+    }
+    let owner = sh.defines_vtables
+    if !idx.has_prunable {
+        // Mirror legacy `sl_entry` loop without constructing a BFS queue.
+        let mut sk: i64 = 0
+        while sk < idx.sl_fn_ids.len() {
+            let sl_fid = idx.sl_fn_ids.index_get(sk)
+            let sl_i = builtin.to[i64](sl_fid)
+            if idx.assigned_epoch.index_get(sl_i) != cur_epoch {
+                let parent = idx.sl_parent_ids.index_get(sk)
+                let include = if parent >= 0 {
+                    idx.assigned_epoch.index_get(parent) == cur_epoch
+                } else {
+                    owner
+                }
+                if include { ids.push(sl_fid) }
+            }
+            sk += 1
+        }
+        return Ok(cbpir_shard_fn_digest_with_view(view, ids, owner))
+    }
+
+    let queue = DomainVec[i64].with_capacity(sh.fn_ids.len() + 16)
+    defer queue.drop()
+    let enqueue_ids = if is_sorted {
+        ids
+    } else {
+        let copy = ids.clone()
+        cbpir_cgu_sort_u32_vec(mut copy)
+        copy
+    }
+    defer { if !is_sorted { enqueue_ids.drop() } }
+
+    // Interleave assigned roots and TLS dtor roots in exact ascending fn_id order.
+    let mut ai: i64 = 0
+    let mut ti: i64 = 0
+    let alen = enqueue_ids.len()
+    let tlen = if owner { idx.tls_dtor_owners.len() } else { 0 }
+    while ai < alen || ti < tlen {
+        let next_a = if ai < alen { builtin.to[i64](enqueue_ids.index_get(ai)) } else { idx.fn_count }
+        let next_t = if ti < tlen { idx.tls_dtor_owners.index_get(ti) } else { idx.fn_count }
+        if next_a < next_t {
+            cgu_enqueue_epoch(mut idx.reachable_epoch, cur_epoch, queue, next_a)
+            ai += 1
+        } else if next_a == next_t {
+            cgu_enqueue_epoch(mut idx.reachable_epoch, cur_epoch, queue, next_a)
+            ai += 1
+            if ai >= alen || builtin.to[i64](enqueue_ids.index_get(ai)) != next_a {
+                cgu_enqueue_epoch(mut idx.reachable_epoch, cur_epoch, queue, idx.tls_dtor_targets.index_get(ti))
+                ti += 1
+            }
+        } else {
+            cgu_enqueue_epoch(mut idx.reachable_epoch, cur_epoch, queue, idx.tls_dtor_targets.index_get(ti))
+            ti += 1
+        }
+    }
+
+    let mut sk: i64 = 0
+    while sk < idx.sl_fn_ids.len() {
+        let sl_fid = idx.sl_fn_ids.index_get(sk)
+        let sl_i = builtin.to[i64](sl_fid)
+        if idx.assigned_epoch.index_get(sl_i) != cur_epoch {
+            let parent = idx.sl_parent_ids.index_get(sk)
+            let include = if parent >= 0 {
+                idx.assigned_epoch.index_get(parent) == cur_epoch
+            } else {
+                owner
+            }
+            if include {
+                ids.push(sl_fid)
+                cgu_enqueue_epoch(mut idx.reachable_epoch, cur_epoch, queue, sl_i)
+            }
+        }
+        sk += 1
+    }
+
+    if owner {
+        let mut vi: i64 = 0
+        while vi < idx.vtable_roots.len() {
+            cgu_enqueue_epoch(mut idx.reachable_epoch, cur_epoch, queue, idx.vtable_roots.index_get(vi))
+            vi += 1
+        }
+    }
+
+    let mut qh: i64 = 0
+    while qh < queue.len() {
+        let fi = queue.index_get(qh)
+        qh += 1
+        if !idx.has_pod.index_get(fi) { continue }
+        if idx.assigned_epoch.index_get(fi) != cur_epoch {
+            if idx.prunable.index_get(fi) {
+                ids.push(cgu_u32(fi))
+            } else if !idx.inline_or_sl.index_get(fi) {
+                continue
+            }
+        }
+        cgu_enqueue_calls_epoch(view, idx.pod_indices.index_get(fi), idx.sym_to_fn,
+                                mut idx.reachable_epoch, cur_epoch, queue)?
+    }
+    return Ok(cbpir_shard_fn_digest_with_view(view, ids, owner))
+}
+
 // Keep ownership and emission filters unchanged. Only the cache depends on
 // the extra internal copies, visited once even for recursive specializations.
 pub fn cbpir_shard_body_digest(view: CbpirView, sh: CbpirCguShard) -> Result[u64, String] {
