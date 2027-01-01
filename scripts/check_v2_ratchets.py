@@ -156,6 +156,21 @@ def _run_python_script(script_path: Path, args: list[str], cwd: Path) -> subproc
     )
 
 
+SHA_RE = re.compile(r"[0-9a-f]{40}\Z")
+
+
+def _resolve_repo_head_sha(root: Path) -> str | None:
+    try:
+        sha = subprocess.check_output(
+            ["git", "-C", str(root), "rev-parse", "--verify", "HEAD^{commit}"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return sha if SHA_RE.fullmatch(sha) else None
+
+
 def _check_receipt(
     ctx: RatchetContext,
     filename: str,
@@ -175,15 +190,55 @@ def _check_receipt(
         data = json.loads(receipt_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
         return False, [f"invalid receipt {filename}: {error}"], {"receipt_present": True, "receipt_valid": False}
-    if not isinstance(data, dict) or data.get("passed") is not True:
-        return False, [f"receipt {filename} does not certify passed=true"], {"receipt_present": True, "receipt_valid": False}
-    if ctx.head_sha and data.get("head_sha") != ctx.head_sha:
+    if not isinstance(data, dict):
+        return False, [f"receipt {filename} must be a JSON object"], {"receipt_present": True, "receipt_valid": False}
+
+    # Resolve repository HEAD independently and reject mismatched/forged SHAs.
+    repo_head = _resolve_repo_head_sha(ctx.root)
+    if ctx.head_sha is not None:
+        if not SHA_RE.fullmatch(ctx.head_sha):
+            return False, [f"invalid --head-sha {ctx.head_sha!r}"], {"receipt_present": True, "receipt_valid": False}
+        if repo_head is not None and ctx.head_sha != repo_head:
+            return (
+                False,
+                [f"--head-sha {ctx.head_sha!r} does not match repository HEAD {repo_head!r}"],
+                {"receipt_present": True, "receipt_valid": False},
+            )
+        expected_sha = ctx.head_sha
+    else:
+        expected_sha = repo_head
+
+    if ctx.mode == "enforce" and not expected_sha:
+        return False, [f"cannot resolve repository HEAD SHA to verify receipt {filename}"], {"receipt_present": True, "receipt_valid": False}
+    receipt_sha = data.get("head_sha")
+    if expected_sha and receipt_sha != expected_sha:
         return (
             False,
-            [f"receipt {filename} head_sha {data.get('head_sha')!r} != expected {ctx.head_sha!r}"],
+            [f"receipt {filename} head_sha {receipt_sha!r} != expected {expected_sha!r}"],
             {"receipt_present": True, "receipt_valid": False},
         )
-    return True, [], {"receipt_present": True, "receipt_valid": True}
+
+    errors: list[str] = []
+    if data.get("passed") is not True:
+        errors.append("passed must be true")
+    if data.get("verdict") != "PASS":
+        errors.append("verdict must be 'PASS'")
+    command = data.get("command")
+    if not isinstance(command, str) or not command.strip():
+        errors.append("command must be a non-empty string")
+    exit_code = data.get("exit_code")
+    if type(exit_code) is not int or exit_code != 0:
+        errors.append("exit_code must be integer 0")
+    passed_tests = data.get("passed_tests")
+    if type(passed_tests) is not int or passed_tests <= 0:
+        errors.append("passed_tests must be a positive integer")
+    if errors:
+        return (
+            False,
+            [f"receipt {filename} lacks required evidence ({'; '.join(errors)})"],
+            {"receipt_present": True, "receipt_valid": False},
+        )
+    return True, [], {"receipt_present": True, "receipt_valid": True, "receipt_head_sha": receipt_sha}
 
 
 def _git_root_kova_counts(root: Path, base_ref: str) -> tuple[int, int]:
@@ -287,19 +342,29 @@ def _check_r02_root_monolith(ctx: RatchetContext) -> dict:
     files = sorted(compiler_dir.glob("*.kova")) if compiler_dir.is_dir() else []
     file_count = len(files)
     loc = sum(p.read_text(encoding="utf-8", errors="replace").count("\n") for p in files)
+    fixed_files = BASELINE_LIMITS["root_kova_files"]
+    fixed_loc = BASELINE_LIMITS["root_kova_loc"]
     violations: list[str] = []
     source = "sdd-06-10.2"
+    base_files = None
+    base_loc = None
+    over_fixed_ceiling = file_count > fixed_files or loc > fixed_loc
     if ctx.base_ref:
         try:
-            max_files, max_loc = _git_root_kova_counts(ctx.root, ctx.base_ref)
-            source = f"git:{ctx.base_ref}"
+            base_files, base_loc = _git_root_kova_counts(ctx.root, ctx.base_ref)
+            source = f"sdd-06-10.2+git:{ctx.base_ref}"
         except (OSError, subprocess.SubprocessError) as error:
-            max_files = BASELINE_LIMITS["root_kova_files"]
-            max_loc = BASELINE_LIMITS["root_kova_loc"]
             violations.append(f"failed to read --base-ref {ctx.base_ref!r}: {error}")
+    if base_files is not None and base_loc is not None:
+        if ctx.mode == "enforce":
+            max_files = min(fixed_files, base_files)
+            max_loc = min(fixed_loc, base_loc)
+        else:
+            max_files = base_files
+            max_loc = base_loc
     else:
-        max_files = BASELINE_LIMITS["root_kova_files"]
-        max_loc = BASELINE_LIMITS["root_kova_loc"]
+        max_files = fixed_files
+        max_loc = fixed_loc
     if file_count > max_files:
         violations.append(f"root compiler .kova files {file_count} > limit {max_files} ({source})")
     if loc > max_loc:
@@ -310,10 +375,19 @@ def _check_r02_root_monolith(ctx: RatchetContext) -> dict:
         "A/L",
         "V0",
         ctx.mode,
-        metrics={"root_kova_files": file_count, "root_kova_loc": loc, "limit_source": source},
+        metrics={
+            "root_kova_files": file_count,
+            "root_kova_loc": loc,
+            "fixed_max_files": fixed_files,
+            "fixed_max_loc": fixed_loc,
+            "base_ref_files": base_files,
+            "base_ref_loc": base_loc,
+            "over_fixed_ceiling": over_fixed_ceiling,
+            "limit_source": source,
+        },
         limits={"max_root_kova_files": max_files, "max_root_kova_loc": max_loc},
         violations=violations,
-        has_baseline_debt=file_count > 0,
+        has_baseline_debt=file_count > 0 or over_fixed_ceiling,
     )
 
 
@@ -477,11 +551,12 @@ def _check_r06_query_soundness(ctx: RatchetContext) -> dict:
 
 
 def _check_r07_indexed_metadata_cas(ctx: RatchetContext) -> dict:
-    # Exclude the single-package local clone helper `query_clone_pkg_exports`.
+    # Scope strictly to transitive PkgExports merging (not unrelated `.merge_from(` calls
+    # or the single-package local clone helper `query_clone_pkg_exports`).
     merge_hits = _scan_regex(
         ctx.root,
         ("compiler",),
-        r"PkgExports[^\n]*merge_from|\.merge_from\(",
+        r"(?:\bPkgExports\.merge_from\b|\bmerge_exports\s*\(|\b(?:merged|merged_deps|merged_exports|u_merged|exports|pkg_exports|dep_exports)\.merge_from\s*\()",
         exclude_fn_blocks=("pub fn query_clone_pkg_exports",),
     )
     kqex_hits = _scan_regex(ctx.root, ("compiler",), r"KQEX[^\n]{0,16}(?:15|v15)")
