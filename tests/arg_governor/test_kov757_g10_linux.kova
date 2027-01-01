@@ -60,4 +60,52 @@ fn g10_linux_fractional_cgroup_psi_non_delegated_fallback_barrier_and_oom_guard(
         g10_compute_psi_window_delta(250000, 50000, 0, 0, 0, 0, false).cpu_some_stall_permille,
         ARG_METRIC_UNSUPPORTED
     )
+
+    // Large ancestor quota (> i64::MAX / 1000) does not overflow to negative/zero
+    let p_huge_quota = LinuxCgroupDomainProbe {
+        cgroup_v2_mounted: true,
+        delegated_subtree_writable: true,
+        psi_readable: true,
+        effective_cpuset_milli: 8000,
+        ancestor_quota_us: 10000000000000000,
+        ancestor_period_us: 100000,
+        ancestor_mem_high_bytes: 2147483648,
+        ancestor_mem_max_bytes: 4294967296,
+    }
+    assert_eq(g10_compute_cgroup_effective_cpu_milli(p_huge_quota), 8000)
+
+    // Negative and huge granted_cpu_milli clamp cleanly without overflow
+    let neg_grant = g10_enforce_linux_cgroup_execution(p_150, ENFORCE_REQUIRED, -500, true, 0)
+    assert_eq(neg_grant.effective_cpu_milli, 0)
+    assert_eq(neg_grant.programmed_cpu_max_quota_us, 0)
+
+    let mut p_huge_cpu = p_huge_quota
+    p_huge_cpu.effective_cpuset_milli = 9223372036854775807
+    p_huge_cpu.ancestor_quota_us = -1
+    let huge_grant = g10_enforce_linux_cgroup_execution(p_huge_cpu, ENFORCE_REQUIRED, 9223372036854775807, true, 0)
+    assert_eq(huge_grant.mode_verdict, LINUX_MODE_DELEGATED_HARD_CAP)
+    assert_eq(huge_grant.programmed_cpu_max_quota_us, 9223372036854775800)
+
+    // PSI negative delta -> ARG_METRIC_UNSUPPORTED; delta_us >= window_us -> saturates to 1000
+    let psi_edge = g10_compute_psi_window_delta(250000, -10, 0, 250000, 500000, 10000000000000000, true)
+    assert_eq(psi_edge.cpu_some_stall_permille, ARG_METRIC_UNSUPPORTED)
+    assert_eq(psi_edge.mem_some_stall_permille, 1000)
+    assert_eq(psi_edge.mem_full_stall_permille, 1000)
+    assert_eq(psi_edge.io_full_stall_permille, 1000)
+
+    // Saturation boundary monotonicity around q == 9223372036854775 (i64::MAX / 1000)
+    let mut p_sat = p_huge_quota
+    p_sat.effective_cpuset_milli = 9223372036854775807
+    p_sat.ancestor_period_us = 10
+    p_sat.ancestor_quota_us = 92233720368547758
+    let sat_below = g10_compute_cgroup_effective_cpu_milli(p_sat)
+    p_sat.ancestor_quota_us = 92233720368547759
+    let sat_over = g10_compute_cgroup_effective_cpu_milli(p_sat)
+    p_sat.ancestor_quota_us = 92233720368547760
+    let sat_above_q = g10_compute_cgroup_effective_cpu_milli(p_sat)
+    assert_eq(sat_below, 9223372036854775800)
+    assert_eq(sat_over, 9223372036854775807)
+    assert_eq(sat_above_q, 9223372036854775807)
+    assert(sat_over >= sat_below)
+    assert(sat_above_q >= sat_over)
 }

@@ -6,7 +6,7 @@ import hir
 import repl
 import transport
 import std.mem.{ByteSize, ArenaMgr}
-import std.text.{byte_len, find_byte_offset}
+import std.text.{byte_len, find_byte_offset, repeat}
 
 fn tool_request(code: String) -> String {
     let mut request = JsonBuilder.create()
@@ -25,23 +25,20 @@ fn tool_request(code: String) -> String {
     return request.finish()
 }
 
-fn cell(session: McpRepl, code: String) -> String {
-    return mcp_repl_eval(session, code, None, None) catch message { assert_msg(false, message); "" }
+fn cell(workspace: McpHir, mut session: McpRepl, code: String) -> String {
+    return mcp_repl_eval(workspace, mut session, code, None, None) catch message { assert_msg(false, message); "" }
 }
 
 fn check_repl_session() {
     let workspace = fixture_hir() catch message { assert_msg(false, message); return }
-    defer mcp_hir_close(workspace)
-    let session = mcp_repl_open(workspace)
-    defer mcp_repl_close(session)
-    let fresh = mcp_repl_open(workspace)
-    defer mcp_repl_close(fresh)
+    let mut session = mcp_repl_open()
+    let mut fresh = mcp_repl_open()
 
     let code = "const found = k.hir.impls(\"Amount\");"
     let framing = McpFraming.ContentLength
     let wire = mcp_encode_frame(framing, tool_request(code)) catch { "" }
     let following = mcp_encode_frame(framing, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") catch { "" }
-    let Some(exchange) = (mcp_repl_exchange(session, framing, wire + following) catch { None }) else {
+    let Some(exchange) = (mcp_repl_exchange(workspace, mut session, framing, wire + following) catch { None }) else {
         assert_msg(false, "expected MCP exchange")
         return
     }
@@ -54,28 +51,28 @@ fn check_repl_session() {
     assert_eq(mcp_test_raw(response.body, "/result/isError"), "false")
     let result = mcp_test_string(response.body, "/result/content/0/text")
     assert_eq(mcp_test_string(result, "/0/forType"), "Entry")
-    assert_eq(cell(session, "found"), result)
-    assert_eq(cell(session, "k.vars()"), "[\"found\"]")
-    assert_eq(cell(fresh, "k.vars()"), "[]")
-    let truncated = mcp_repl_eval(session, "found", None, Some(5)) catch { "" }
+    assert_eq(cell(workspace, mut session, "found"), result)
+    assert_eq(cell(workspace, mut session, "k.vars()"), "[\"found\"]")
+    assert_eq(cell(workspace, mut fresh, "k.vars()"), "[]")
+    let truncated = mcp_repl_eval(workspace, mut session, "found", None, Some(5)) catch { "" }
     assert(mcp_test_bool(truncated, "/truncated"))
     assert_eq(mcp_test_raw(truncated, "/totalItems"), "1")
-    assert_eq(cell(session, "k.clear(\"found\")"), "null")
-    assert_eq(cell(session, "k.vars()"), "[]")
-    assert(find_byte_offset(cell(session, "k.info(\"hir\")"), "k.hir.purityAudit", 0).is_some())
-    let ignored = (mcp_repl_exchange(session, framing, following) catch { None })
+    assert_eq(cell(workspace, mut session, "k.clear(\"found\")"), "null")
+    assert_eq(cell(workspace, mut session, "k.vars()"), "[]")
+    assert(find_byte_offset(cell(workspace, mut session, "k.info(\"hir\")"), "k.hir.purityAudit", 0).is_some())
+    let ignored = (mcp_repl_exchange(workspace, mut session, framing, following) catch { None })
     assert(match ignored { Some(value) => !value.response.is_some() && !value.stop, _ => false })
 
     let bad = tool_request("import fs from \"fs\"")
-    let Some(failure) = (mcp_repl_exchange(session, McpFraming.LineJson, bad + "\n") catch { None }) else {
+    let Some(failure) = (mcp_repl_exchange(workspace, mut session, McpFraming.LineJson, bad + "\n") catch { None }) else {
         assert_msg(false, "expected line-JSON response")
         return
     }
     assert((json_get_bool(failure.response ?? { "" }, "/result/isError") catch { None }) ?? { false })
-    assert(match mcp_repl_eval(session, "k.vars()", Some(2), None) { Err(message) => message == "REPL fuel exhausted", _ => false })
-    assert(match mcp_repl_eval(session, "k.vars(); k.clear()", None, None) { Err(_) => true, _ => false })
-    assert(match mcp_repl_eval(session, "let __proto__ = k.vars()", None, None) { Err(_) => true, _ => false })
-    let stop = mcp_repl_exchange(session, McpFraming.LineJson, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"shutdown\"}\n")
+    assert(match mcp_repl_eval(workspace, mut session, "k.vars()", Some(2), None) { Err(message) => message == "REPL fuel exhausted", _ => false })
+    assert(match mcp_repl_eval(workspace, mut session, "k.vars(); k.clear()", None, None) { Err(_) => true, _ => false })
+    assert(match mcp_repl_eval(workspace, mut session, "let __proto__ = k.vars()", None, None) { Err(_) => true, _ => false })
+    let stop = mcp_repl_exchange(workspace, mut session, McpFraming.LineJson, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"shutdown\"}\n")
     assert(match stop { Ok(Some(value)) => value.stop && value.response.is_some(), _ => false })
 }
 
@@ -84,4 +81,24 @@ fn test_mcp_repl_session() {
     let arena = ArenaMgr.create(ByteSize.b(8388608))
     defer arena.destroy()
     with (mem: arena) { check_repl_session() }
+}
+
+@test("Oversized Content-Length frame is measurable before REPL execution")
+fn test_oversized_frame_precheck_leaves_bindings_clean() {
+    let arena = ArenaMgr.create(ByteSize.b(16777216))
+    defer arena.destroy()
+    with (mem: arena) {
+        let workspace = fixture_hir() catch message { assert_msg(false, message); return }
+        let mut session = mcp_repl_open()
+        let base = tool_request("let leaked = k.vars()")
+        let pad = repeat(" ", 1048600)
+        let body = " " + pad + base
+        let wire = mcp_encode_frame(McpFraming.ContentLength, body) catch { "" }
+        let Some(frame) = (mcp_decode_frame(McpFraming.ContentLength, wire) catch { None }) else {
+            assert_msg(false, "expected oversized Content-Length frame to decode")
+            return
+        }
+        assert(frame.consumed > 1048576)
+        assert_eq(cell(workspace, mut session, "k.vars()"), "[]")
+    }
 }

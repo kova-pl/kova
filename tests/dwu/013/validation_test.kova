@@ -514,6 +514,112 @@ fn test_unicode_letter_categories() -> void {
     expect_invalid(letters, "\"๚\"", "pattern", "", "Thai punctuation is excluded")
     expect_invalid(letters, "\"अँ\"", "pattern", "", "Devanagari combining mark is excluded")
     expect_invalid(letters, "\";\"", "pattern", "", "Greek question mark is excluded")
+
+    // Character-class \p{L} / \p{Letter} expansion
+    let ident_pattern = "{\"type\":\"string\",\"pattern\":\"^[\\\\p{L}_][\\\\p{L}0-9_]*$\"}"
+    expect_valid(ident_pattern, "\"foo_1\"", "identifier pattern accepts ASCII letters and underscore")
+    expect_valid(ident_pattern, "\"变量_2\"", "identifier pattern accepts Unicode letters")
+    expect_invalid(ident_pattern, "\"1abc\"", "pattern", "", "identifier pattern rejects leading digit")
+
+    let neg_class_pattern = "{\"type\":\"string\",\"pattern\":\"^[^\\\\p{L}]+$\"}"
+    expect_valid(neg_class_pattern, "\"123_\"", "negated letter class accepts digits and underscore")
+    expect_invalid(neg_class_pattern, "\"abc\"", "pattern", "", "negated letter class rejects letters")
+
+    let escaped_backslash = "{\"type\":\"string\",\"pattern\":\"^\\\\\\\\p\\\\{L\\\\}$\"}"
+    expect_valid(escaped_backslash, "\"\\\\p{L}\"", "escaped backslash keeps literal p{L}")
+
+    match validate("{\"type\":\"string\",\"pattern\":\"^[]\\\\p{L}]+$\"}", "\"a]\"") {
+        Err(SchemaError.InvalidPattern(_)) => {},
+        Ok(move report) => {
+            report.drop()
+            fail("unclosed character class pattern was accepted")
+        },
+        Err(_) => fail("unclosed character class pattern returned the wrong error"),
+    }
+}
+
+fn test_oneof_annotation_isolation_and_const_enum_budget() -> void {
+    let oneof_schema = "{\"oneOf\":[{\"properties\":{\"a\":{\"type\":\"number\"}}}," +
+        "{\"properties\":{\"b\":{\"type\":\"number\"}}}],\"unevaluatedProperties\":false}"
+    let oneof_req_schema = "{\"oneOf\":[{\"properties\":{\"a\":{\"type\":\"number\"}},\"required\":[\"a\"]}," +
+        "{\"properties\":{\"b\":{\"type\":\"number\"}},\"required\":[\"b\"]}],\"unevaluatedProperties\":false}"
+
+    let mut valid_report = validate(oneof_req_schema, "{\"a\":1}") catch {
+        fail("single-branch oneOf returned a schema error")
+        return
+    }
+    defer valid_report.drop()
+    expect_true(valid_report.is_valid() && valid_report.error_count() == 0,
+        "single-branch oneOf validates with zero diagnostics",
+    )
+
+    let mut multi_report = validate(oneof_schema, "{\"a\":1,\"b\":2}") catch {
+        fail("multi-branch oneOf returned a schema error")
+        return
+    }
+    defer multi_report.drop()
+    expect_true(!multi_report.is_valid(), "multi-branch oneOf fails validation")
+    expect_true(has_error(mut multi_report, "oneOf", ""), "multi-branch oneOf emits oneOf error")
+    expect_true(has_error(mut multi_report, "false", "/a"),
+        "multi-branch oneOf does not leak /a annotation to unevaluatedProperties",
+    )
+    expect_true(has_error(mut multi_report, "false", "/b"),
+        "multi-branch oneOf does not leak /b annotation to unevaluatedProperties",
+    )
+
+    let mut big_obj = "{"
+    let mut i = 0
+    while i < 20 {
+        if i > 0 { big_obj = big_obj + "," }
+        big_obj = big_obj + "\"k" + fmt_i64(i) + "\":" + fmt_i64(i)
+        i += 1
+    }
+    big_obj = big_obj + "}"
+
+    let small_limits = ValidationLimits { max_steps: 10, max_ref_depth: 64, max_errors: 256 }
+    let mut registry = SchemaRegistry.create()
+    defer registry.drop()
+
+    let const_uri = registry.add("{\"const\":" + big_obj + "}") catch {
+        fail("could not register const budget schema")
+        return
+    }
+    match registry.validate_limited(const_uri, big_obj, small_limits) {
+        Err(SchemaError.LimitExceeded) => {},
+        Ok(move report) => {
+            report.drop()
+            fail("const comparison bypassed step budget")
+        },
+        Err(_) => fail("const budget test returned the wrong error"),
+    }
+
+    let enum_uri = registry.add("{\"enum\":[" + big_obj + "]}") catch {
+        fail("could not register enum budget schema")
+        return
+    }
+    match registry.validate_limited(enum_uri, big_obj, small_limits) {
+        Err(SchemaError.LimitExceeded) => {},
+        Ok(move report) => {
+            report.drop()
+            fail("enum comparison bypassed step budget")
+        },
+        Err(_) => fail("enum budget test returned the wrong error"),
+    }
+
+    let oneof_limit_uri = registry.add(
+        "{\"oneOf\":[{\"properties\":{\"k0\":{\"type\":\"integer\"}}},{\"const\":" + big_obj + "}]}"
+    ) catch {
+        fail("could not register oneOf limit schema")
+        return
+    }
+    match registry.validate_limited(oneof_limit_uri, big_obj, small_limits) {
+        Err(SchemaError.LimitExceeded) => {},
+        Ok(move report) => {
+            report.drop()
+            fail("oneOf second branch bypassed step budget")
+        },
+        Err(_) => fail("oneOf budget test returned the wrong error"),
+    }
 }
 
 fn test_pointer_array_indices() -> void {
@@ -605,6 +711,7 @@ fn main() -> i64 {
     test_exact_multiples()
     test_more_keywords()
     test_unicode_letter_categories()
+    test_oneof_annotation_isolation_and_const_enum_budget()
     test_pointer_array_indices()
     test_pointer_nul_bytes()
     test_pointer_escaping()

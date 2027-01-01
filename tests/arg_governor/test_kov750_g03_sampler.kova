@@ -5,7 +5,7 @@ package arg_governor
 
 import g00_baseline_contract
 import g03_pressure_sampler
-import std.collections.{Vec}
+import stage1.storage.vec.{DomainVec}
 
 @test("g03_fractional_quota_reset_guards_cross_domain_and_non_overlapping_descendants")
 fn g03_fractional_quota_reset_guards_cross_domain_and_non_overlapping_descendants() {
@@ -56,7 +56,7 @@ fn g03_fractional_quota_reset_guards_cross_domain_and_non_overlapping_descendant
     assert_eq(cross_snap.external_busy_milli, ARG_METRIC_UNSUPPORTED)
 
     // Non-overlapping tree CPU sum ignores parent's `cumulative_with_reaped_children_ns` inflation
-    let nodes = Vec[ManagedProcessNode].new()
+    let nodes = DomainVec[ManagedProcessNode].new()
     nodes.push(ManagedProcessNode {
         pid: 100,
         self_only_cpu_ns: 200000000,
@@ -73,4 +73,26 @@ fn g03_fractional_quota_reset_guards_cross_domain_and_non_overlapping_descendant
     })
     assert_eq(g03_sum_non_overlapping_tree_cpu_ns(nodes, 50000000), 550000000)
     nodes.drop()
+
+    // Large busy delta (> i64::MAX / 1000) saturates to cap instead of signed overflow wraparound
+    let mut huge_in = normal_in
+    huge_in.prev_domain_busy_ns = 0
+    huge_in.cur_domain_busy_ns = 10000000000000000
+    huge_in.prev_managed_busy_ns = 0
+    huge_in.cur_managed_busy_ns = 10000000000000000
+    let huge_snap = g03_sample_pressure_window(huge_in)
+    assert_eq(huge_snap.sample_quality, QUALITY_VALID)
+    assert_eq(huge_snap.domain_total_busy_milli, 4000)
+    assert_eq(huge_snap.managed_busy_milli, 4000)
+    assert_eq(huge_snap.external_busy_milli, 0)
+
+    // Saturation boundary monotonicity around q == 9223372036854775 (i64::MAX / 1000)
+    let sat_below = g03_scaled_permille_saturating(92233720368547758, 10)
+    let sat_over = g03_scaled_permille_saturating(92233720368547759, 10)
+    let sat_above_q = g03_scaled_permille_saturating(92233720368547760, 10)
+    assert_eq(sat_below, 9223372036854775800)
+    assert_eq(sat_over, 9223372036854775807)
+    assert_eq(sat_above_q, 9223372036854775807)
+    assert(sat_over >= sat_below)
+    assert(sat_above_q >= sat_over)
 }

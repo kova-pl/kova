@@ -45,10 +45,47 @@ pub struct LinuxCgroupExecutionResult {
 // Convert Linux cgroup v2 `cpu.max` (`quota_us period_us`, `-1` = `"max"`) + `cpuset` into milli-CPU.
 // Supports fractional quotas (`25000 / 100000 -> 250m = 0.25 CPU`, `150000 / 100000 -> 1500m = 1.5 CPU`).
 @no_suspend
+fn g10_scaled_permille_saturating(num: i64, den: i64) -> i64 {
+    if num <= 0 || den <= 0 {
+        return 0
+    }
+    if num <= 9223372036854775 {
+        return (num * 1000) / den
+    }
+    let q = num / den
+    let r = num % den
+    if q > 9223372036854775 {
+        return 9223372036854775807
+    }
+    let r_part = if r <= 9223372036854775 {
+        (r * 1000) / den
+    } else {
+        r / (den / 1000)
+    }
+    let base = q * 1000
+    if base > 9223372036854775807 - r_part {
+        return 9223372036854775807
+    }
+    return base + r_part
+}
+
+@no_suspend
+fn g10_psi_delta_permille(delta_us: i64, window_us: i64) -> i64 {
+    if delta_us < 0 {
+        return ARG_METRIC_UNSUPPORTED
+    }
+    if delta_us >= window_us {
+        return 1000
+    }
+    let permille = g10_scaled_permille_saturating(delta_us, window_us)
+    return if permille > 1000 { 1000 } else { permille }
+}
+
+@no_suspend
 pub fn g10_compute_cgroup_effective_cpu_milli(probe: LinuxCgroupDomainProbe) -> i64 {
     let mut cap = probe.effective_cpuset_milli
     if probe.ancestor_quota_us > 0 && probe.ancestor_period_us > 0 {
-        let quota_milli = (probe.ancestor_quota_us * 1000) / probe.ancestor_period_us
+        let quota_milli = g10_scaled_permille_saturating(probe.ancestor_quota_us, probe.ancestor_period_us)
         if quota_milli < cap {
             cap = quota_milli
         }
@@ -78,10 +115,10 @@ pub fn g10_compute_psi_window_delta(
         }
     }
     return LinuxPsiDelta {
-        cpu_some_stall_permille: (cpu_some_delta_us * 1000) / window_us,
-        mem_some_stall_permille: (mem_some_delta_us * 1000) / window_us,
-        mem_full_stall_permille: (mem_full_delta_us * 1000) / window_us,
-        io_full_stall_permille: (io_full_delta_us * 1000) / window_us,
+        cpu_some_stall_permille: g10_psi_delta_permille(cpu_some_delta_us, window_us),
+        mem_some_stall_permille: g10_psi_delta_permille(mem_some_delta_us, window_us),
+        mem_full_stall_permille: g10_psi_delta_permille(mem_full_delta_us, window_us),
+        io_full_stall_permille: g10_psi_delta_permille(io_full_delta_us, window_us),
         used_cpu_full_invalid_signal: false,
     }
 }
@@ -98,7 +135,8 @@ pub fn g10_enforce_linux_cgroup_execution(
     oom_kill_delta: i64
 ) -> LinuxCgroupExecutionResult {
     let eff_cap = g10_compute_cgroup_effective_cpu_milli(probe)
-    let clamped_cpu = if granted_cpu_milli < eff_cap { granted_cpu_milli } else { eff_cap }
+    let nonneg_grant = if granted_cpu_milli < 0 { 0 } else { granted_cpu_milli }
+    let clamped_cpu = if nonneg_grant < eff_cap { nonneg_grant } else { eff_cap }
 
     if oom_kill_delta > 0 {
         return LinuxCgroupExecutionResult {
@@ -145,7 +183,11 @@ pub fn g10_enforce_linux_cgroup_execution(
     }
 
     let period_us: i64 = 100000
-    let quota_us = (clamped_cpu * period_us) / 1000
+    let quota_us = if clamped_cpu > 92233720368547758 {
+        9223372036854775800
+    } else {
+        clamped_cpu * 100
+    }
     return LinuxCgroupExecutionResult {
         mode_verdict: LINUX_MODE_DELEGATED_HARD_CAP,
         effective_cpu_milli: clamped_cpu,

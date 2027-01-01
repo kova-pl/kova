@@ -95,7 +95,7 @@ fn hir_symbol(row: String) -> HirSymbol {
     }
 }
 
-fn hir_rows(json: String, rows: Vec[String]) -> Result[void, String] {
+fn hir_rows(json: String, mut rows: Vec[String]) -> Result[void, String] {
     let cursor = JsonCursor.create(json)
     cursor.expect_array_start() catch { return Err("expected a semantic snapshot array") }
     while (cursor.next_array_elem() catch { return Err("invalid semantic snapshot array") }) {
@@ -107,17 +107,16 @@ fn hir_rows(json: String, rows: Vec[String]) -> Result[void, String] {
     return Ok(void)
 }
 
-fn hir_load(snapshot: String, workspace: McpHir) -> Result[void, String] {
+fn hir_load(snapshot: String, mut workspace: McpHir) -> Result[void, String] {
     if hir_number(snapshot, "schema_version") != 1 { return Err("unsupported semantic snapshot schema") }
     if !hir_flag(snapshot, "body_facts_available") { return Err("Typed HIR body facts are unavailable") }
-    let symbols = Vec[String].new()
-    defer symbols.destroy()
-    try hir_rows(hir_raw(snapshot, "symbols", ""), symbols)
-    for row in symbols { workspace.symbols.push(hir_symbol(row)) }
-    try hir_rows(hir_raw(snapshot, "references", ""), workspace.refs)
+    let mut symbols = Vec[String].new()
+    hir_rows(hir_raw(snapshot, "symbols", ""), mut symbols)?
+    for row in symbols.as_slice() { workspace.symbols.push(hir_symbol(row)) }
+    hir_rows(hir_raw(snapshot, "references", ""), mut workspace.refs)?
     symbols.clear()
-    try hir_rows(hir_raw(snapshot, "call_graph", ""), symbols)
-    for row in symbols {
+    hir_rows(hir_raw(snapshot, "call_graph", ""), mut symbols)?
+    for row in symbols.as_slice() {
         workspace.calls.push(HirCall {
             caller: hir_text(row, "caller"),
             callee: hir_text(row, "callee"),
@@ -126,19 +125,19 @@ fn hir_load(snapshot: String, workspace: McpHir) -> Result[void, String] {
         })
     }
     symbols.clear()
-    try hir_rows(hir_raw(snapshot, "context_uses", ""), symbols)
-    for row in symbols {
+    hir_rows(hir_raw(snapshot, "context_uses", ""), mut symbols)?
+    for row in symbols.as_slice() {
         workspace.context.push(HirContextUse {
             function: hir_text(row, "function"),
             slot: hir_text(row, "slot"),
             operation: hir_text(row, "operation"),
         })
     }
-    try hir_rows(hir_raw(snapshot, "inferred_effects", ""), workspace.effects)
+    hir_rows(hir_raw(snapshot, "inferred_effects", ""), mut workspace.effects)?
     let managers = hir_raw(snapshot, "mgr_graph", "")
-    try hir_rows(hir_raw(managers, "nodes", ""), workspace.nodes)
-    try hir_rows(hir_raw(managers, "edges", ""), workspace.edges)
-    try hir_rows(hir_raw(snapshot, "evacuate_sites", ""), workspace.evacuations)
+    hir_rows(hir_raw(managers, "nodes", ""), mut workspace.nodes)?
+    hir_rows(hir_raw(managers, "edges", ""), mut workspace.edges)?
+    hir_rows(hir_raw(snapshot, "evacuate_sites", ""), mut workspace.evacuations)?
     let cursor = JsonCursor.create(snapshot)
     cursor.skip_value() catch { return Err("invalid semantic snapshot") }
     cursor.expect_eof() catch { return Err("invalid semantic snapshot") }
@@ -146,7 +145,7 @@ fn hir_load(snapshot: String, workspace: McpHir) -> Result[void, String] {
 }
 
 pub fn mcp_hir_open(snapshot: String) -> Result[McpHir, String] {
-    let workspace = McpHir {
+    let mut workspace = McpHir {
         symbols: Vec[HirSymbol].new(),
         refs: Vec[String].new(),
         calls: Vec[HirCall].new(),
@@ -157,49 +156,29 @@ pub fn mcp_hir_open(snapshot: String) -> Result[McpHir, String] {
         evacuations: Vec[String].new(),
         sources: Vec[HirSource].new(),
     }
-    hir_load(snapshot, workspace) catch message {
-        mcp_hir_close(workspace)
+    hir_load(snapshot, mut workspace) catch message {
         return Err(message)
     }
     return Ok(workspace)
 }
 
-pub fn mcp_hir_close(workspace: McpHir) -> void {
-    let symbols = workspace.symbols
-    let refs = workspace.refs
-    let calls = workspace.calls
-    let context_rows = workspace.context
-    let effects = workspace.effects
-    let nodes = workspace.nodes
-    let edges = workspace.edges
-    let evacuations = workspace.evacuations
-    let sources = workspace.sources
-    symbols.destroy()
-    refs.destroy()
-    calls.destroy()
-    context_rows.destroy()
-    effects.destroy()
-    nodes.destroy()
-    edges.destroy()
-    evacuations.destroy()
-    sources.destroy()
+pub fn mcp_hir_close(move workspace: McpHir) -> void {
 }
 
 // Supply source from the same snapshot when snippets and error sites are needed.
-pub fn mcp_hir_add_source(workspace: McpHir, file: String, text: String) -> void {
-    let mut sources = workspace.sources
+pub fn mcp_hir_add_source(mut workspace: McpHir, file: String, text: String) -> void {
     let source = HirSource { file: file, text: text }
-    for i in 0..sources.len() {
-        if sources.index_get(i).file == file {
-            sources.index_set(i, source)
+    for i in 0..workspace.sources.len() {
+        if workspace.sources.index_get(i).file == file {
+            workspace.sources.index_set(i, source)
             return
         }
     }
-    sources.push(source)
+    workspace.sources.push(source)
 }
 
 fn hir_source(workspace: McpHir, file: String) -> Option[String] {
-    for source in workspace.sources {
+    for source in workspace.sources.as_slice() {
         if source.file == file { return Some(source.text) }
     }
     return None
@@ -211,7 +190,7 @@ fn hir_resolve(workspace: McpHir, query: String) -> Result[HirSymbol, String] {
     let mut exact: Option[HirSymbol] = None
     let mut short: Option[HirSymbol] = None
     let mut ambiguous = false
-    for symbol in workspace.symbols {
+    for symbol in workspace.symbols.as_slice() {
         if symbol.kind == "local" || symbol.kind == "param" { continue }
         if symbol.qualified == query {
             if exact.is_some() { return Err("ambiguous symbol: " + query) }
@@ -228,31 +207,31 @@ fn hir_resolve(workspace: McpHir, query: String) -> Result[HirSymbol, String] {
 }
 
 fn hir_effects(workspace: McpHir, symbol: String) -> Option[String] {
-    for row in workspace.effects {
+    for row in workspace.effects.as_slice() {
         if hir_text(row, "function") == symbol { return Some(row) }
     }
     return None
 }
 
 fn hir_contains(items: Vec[String], value: String) -> bool {
-    for item in items { if item == value { return true } }
+    for item in items.as_slice() { if item == value { return true } }
     return false
 }
 
-fn hir_push_unique(items: Vec[String], value: String) -> void {
+fn hir_push_unique(mut items: Vec[String], value: String) -> void {
     if !hir_contains(items, value) { items.push(value) }
 }
 
 fn hir_write_strings(mut out: JsonBuilder, field: String, items: Vec[String]) -> void {
     out.begin_field_array(field)
-    for item in items { out.elem_str(item) }
+    for item in items.as_slice() { out.elem_str(item) }
     out.end_array()
 }
 
 fn hir_enclosing(workspace: McpHir, file: String, offset: i64, line: i64) -> String {
     let mut best = -1
     let mut name = ""
-    for symbol in workspace.symbols {
+    for symbol in workspace.symbols.as_slice() {
         if symbol.kind == "fn" && symbol.file == file && symbol.line <= line &&
             line <= symbol.end_line && symbol.offset <= offset && symbol.offset > best {
             best = symbol.offset
@@ -329,12 +308,12 @@ fn hir_write_reference(mut out: JsonBuilder, workspace: McpHir, target: String, 
 }
 
 pub fn mcp_hir_refs(workspace: McpHir, target: String, access: Vec[String]) -> Result[String, String] {
-    let selected = try hir_reference_target(workspace, target)
+    let selected = hir_reference_target(workspace, target)?
     let name = hir_target_name(selected)
     let mut out = JsonBuilder.create()
     defer out.close()
     out.begin_array()
-    for row in workspace.refs {
+    for row in workspace.refs.as_slice() {
         if hir_matches_target(selected, row) && (access.is_empty() || hir_contains(access, hir_access(row))) {
             let _ = hir_write_reference(out, workspace, name, row)
         }
@@ -344,11 +323,11 @@ pub fn mcp_hir_refs(workspace: McpHir, target: String, access: Vec[String]) -> R
 }
 
 pub fn mcp_hir_impls(workspace: McpHir, target: String) -> Result[String, String] {
-    let symbol = try hir_resolve(workspace, target)
+    let symbol = hir_resolve(workspace, target)?
     let mut out = JsonBuilder.create()
     defer out.close()
     out.begin_array()
-    for binding in workspace.symbols {
+    for binding in workspace.symbols.as_slice() {
         if binding.kind != "impl" { continue }
         let Some(separator) = find_byte_offset(binding.name, " for ", 0) else { continue }
         let trait_name = byte_slice(binding.name, 0, separator)
@@ -364,7 +343,7 @@ pub fn mcp_hir_impls(workspace: McpHir, target: String) -> Result[String, String
         out.field_i64("line", binding.line)
         out.field_i64("endLine", binding.end_line)
         out.begin_field_array("methods")
-        for method in workspace.symbols {
+        for method in workspace.symbols.as_slice() {
             if method.kind == "fn" && method.file == binding.file && hir_text(method.row, "owner") == binding.name &&
                 method.line >= binding.line && method.line <= binding.end_line {
                 out.begin_object()
@@ -390,19 +369,18 @@ struct HirVisit {
     depth: i64,
 }
 
-fn hir_walk(workspace: McpHir, root: String, callers: bool, depth: i64, visits: Vec[HirVisit], edges: Vec[String]) -> void {
-    let names = Vec[String].new()
-    defer names.destroy()
+fn hir_walk(workspace: McpHir, root: String, callers: bool, depth: i64, mut visits: Vec[HirVisit], mut edges: Vec[String]) -> void {
+    let mut names = Vec[String].new()
     names.push(root)
     visits.push(HirVisit { name: root, parent: -1, depth: 0 })
     let mut cursor = 0
     while cursor < visits.len() {
         let visit = visits.index_get(cursor)
         if visit.depth >= depth { break }
-        for edge in workspace.calls {
+        for edge in workspace.calls.as_slice() {
             let source = if callers { edge.callee } else { edge.caller }
             if source != visit.name { continue }
-            hir_push_unique(edges, edge.row)
+            hir_push_unique(mut edges, edge.row)
             // Indirect and dyn targets describe a call site, with no concrete body to walk.
             if !edge.direct { continue }
             let next = if callers { edge.caller } else { edge.callee }
@@ -418,18 +396,15 @@ fn hir_walk(workspace: McpHir, root: String, callers: bool, depth: i64, visits: 
 pub fn mcp_hir_call_graph(workspace: McpHir, target: String, direction: String, depth: i64) -> Result[String, String] {
     if direction != "callees" && direction != "callers" && direction != "both" { return Err("invalid call graph direction") }
     if depth < 0 { return Err("invalid call graph depth") }
-    let symbol = try hir_resolve(workspace, target)
-    let edges = Vec[String].new()
-    defer edges.destroy()
-    let visits = Vec[HirVisit].new()
-    defer visits.destroy()
-    if direction != "callers" { hir_walk(workspace, symbol.qualified, false, depth, visits, edges) }
+    let symbol = hir_resolve(workspace, target)?
+    let mut edges = Vec[String].new()
+    let mut visits = Vec[HirVisit].new()
+    if direction != "callers" { hir_walk(workspace, symbol.qualified, false, depth, mut visits, mut edges) }
     if direction != "callees" {
         visits.clear()
-        hir_walk(workspace, symbol.qualified, true, depth, visits, edges)
+        hir_walk(workspace, symbol.qualified, true, depth, mut visits, mut edges)
     }
-    let reached = Vec[String].new()
-    defer reached.destroy()
+    let mut reached = Vec[String].new()
     let mut out = JsonBuilder.create()
     defer out.close()
     out.begin_object()
@@ -437,15 +412,15 @@ pub fn mcp_hir_call_graph(workspace: McpHir, target: String, direction: String, 
     out.field_str("direction", direction)
     out.field_i64("depth", depth)
     out.begin_field_array("edges")
-    for edge in edges {
+    for edge in edges.as_slice() {
         out.elem_raw(edge)
         if direction != "callers" {
             let name = hir_text(edge, "callee")
-            if name != symbol.qualified { hir_push_unique(reached, name) }
+            if name != symbol.qualified { hir_push_unique(mut reached, name) }
         }
         if direction != "callees" {
             let name = hir_text(edge, "caller")
-            if name != symbol.qualified { hir_push_unique(reached, name) }
+            if name != symbol.qualified { hir_push_unique(mut reached, name) }
         }
     }
     out.end_array()
@@ -454,10 +429,10 @@ pub fn mcp_hir_call_graph(workspace: McpHir, target: String, direction: String, 
     return Ok(out.finish())
 }
 
-fn hir_context_slots(workspace: McpHir, name: String, operation: String, slots: Vec[String]) -> void {
-    for use_row in workspace.context {
+fn hir_context_slots(workspace: McpHir, name: String, operation: String, mut slots: Vec[String]) -> void {
+    for use_row in workspace.context.as_slice() {
         if use_row.function == name && use_row.operation == operation {
-            hir_push_unique(slots, use_row.slot)
+            hir_push_unique(mut slots, use_row.slot)
         }
     }
 }
@@ -465,7 +440,7 @@ fn hir_context_slots(workspace: McpHir, name: String, operation: String, slots: 
 fn hir_context_bound(workspace: McpHir, visits: Vec[HirVisit], mut parent: i64, slot: String) -> bool {
     while parent >= 0 {
         let visit = visits.index_get(parent)
-        for use_row in workspace.context {
+        for use_row in workspace.context.as_slice() {
             if use_row.function == visit.name && use_row.operation == "bind" && use_row.slot == slot { return true }
         }
         parent = visit.parent
@@ -474,30 +449,26 @@ fn hir_context_bound(workspace: McpHir, visits: Vec[HirVisit], mut parent: i64, 
 }
 
 pub fn mcp_hir_context_chain(workspace: McpHir, target: String) -> Result[String, String] {
-    let symbol = try hir_resolve(workspace, target)
-    let visits = Vec[HirVisit].new()
-    defer visits.destroy()
-    let edges = Vec[String].new()
-    defer edges.destroy()
-    hir_walk(workspace, symbol.qualified, false, workspace.calls.len(), visits, edges)
-    let slots = Vec[String].new()
-    defer slots.destroy()
-    let chain = Vec[String].new()
-    defer chain.destroy()
+    let symbol = hir_resolve(workspace, target)?
+    let mut visits = Vec[HirVisit].new()
+    let mut edges = Vec[String].new()
+    hir_walk(workspace, symbol.qualified, false, workspace.calls.len(), mut visits, mut edges)
+    let mut slots = Vec[String].new()
+    let mut chain = Vec[String].new()
     let mut out = JsonBuilder.create()
     defer out.close()
     out.begin_object()
     out.field_str("symbol", symbol.qualified)
-    hir_context_slots(workspace, symbol.qualified, "read", slots)
+    hir_context_slots(workspace, symbol.qualified, "read", mut slots)
     hir_write_strings(out, "directReads", slots)
     slots.clear()
-    hir_context_slots(workspace, symbol.qualified, "bind", slots)
+    hir_context_slots(workspace, symbol.qualified, "bind", mut slots)
     hir_write_strings(out, "directBinds", slots)
     out.begin_field_array("transitiveChains")
     for i in 0..visits.len() {
         let visit = visits.index_get(i)
         slots.clear()
-        hir_context_slots(workspace, visit.name, "read", slots)
+        hir_context_slots(workspace, visit.name, "read", mut slots)
         if slots.is_empty() { continue }
         chain.clear()
         let mut parent = i
@@ -506,7 +477,7 @@ pub fn mcp_hir_context_chain(workspace: McpHir, target: String) -> Result[String
             chain.push(ancestor.name)
             parent = ancestor.parent
         }
-        for slot in slots {
+        for slot in slots.as_slice() {
             out.begin_object()
             out.field_str("slot", slot)
             // The snapshot exports function-level binds, with no call-site dominance.
@@ -540,7 +511,7 @@ struct HirErrorSite {
 
 // The snapshot supplies declaration ranges and inferred effects. Exact token
 // sites for try/catch/orelse/Err are found in the corresponding source.
-fn hir_error_sites(lines: Vec[String], symbol: HirSymbol, sites: Vec[HirErrorSite]) -> void {
+fn hir_error_sites(lines: Vec[String], symbol: HirSymbol, mut sites: Vec[HirErrorSite]) -> void {
     let mut comment_depth = 0
     let mut quote = 0
     let mut line = symbol.line
@@ -573,6 +544,8 @@ fn hir_error_sites(lines: Vec[String], symbol: HirSymbol, sites: Vec[HirErrorSit
             } else if ch == 63 && next == 63 {
                 sites.push(HirErrorSite { line: line, snippet: snippet, kind: "orelse" })
                 at += 1
+            } else if ch == 63 {
+                sites.push(HirErrorSite { line: line, snippet: snippet, kind: "try" })
             } else if hir_ident_byte(ch) {
                 let start = at
                 while at + 1 < end && hir_ident_byte(byte_at(text, at + 1)) { at += 1 }
@@ -590,7 +563,7 @@ fn hir_error_sites(lines: Vec[String], symbol: HirSymbol, sites: Vec[HirErrorSit
 fn hir_write_error_sites(mut out: JsonBuilder, field: String, kind: String, sites: Vec[HirErrorSite]) -> void {
     out.begin_field_array(field)
     let mut last = 0
-    for site in sites {
+    for site in sites.as_slice() {
         if site.kind != kind || site.line == last { continue }
         out.begin_object()
         out.field_i64("line", site.line)
@@ -602,7 +575,7 @@ fn hir_write_error_sites(mut out: JsonBuilder, field: String, kind: String, site
 }
 
 pub fn mcp_hir_error_flow(workspace: McpHir, target: String) -> Result[String, String] {
-    let symbol = try hir_resolve(workspace, target)
+    let symbol = hir_resolve(workspace, target)?
     if symbol.kind != "fn" { return Err("errorFlow requires a function") }
     let signature = hir_text(symbol.row, "signature")
     let mut return_type = ""
@@ -618,12 +591,10 @@ pub fn mcp_hir_error_flow(workspace: McpHir, target: String) -> Result[String, S
         }
     }
     let source = hir_source(workspace, symbol.file)
-    let sites = Vec[HirErrorSite].new()
-    defer sites.destroy()
+    let mut sites = Vec[HirErrorSite].new()
     if let Some(text) = source {
         let lines = split_vec(text, "\n")
-        defer lines.destroy()
-        hir_error_sites(lines, symbol, sites)
+        hir_error_sites(lines, symbol, mut sites)
     }
     let mut out = JsonBuilder.create()
     defer out.close()
@@ -647,25 +618,24 @@ pub fn mcp_hir_error_flow(workspace: McpHir, target: String) -> Result[String, S
 
 fn hir_write_function_rows(mut out: JsonBuilder, field: String, name: String, rows: Vec[String]) -> void {
     out.begin_field_array(field)
-    for row in rows {
+    for row in rows.as_slice() {
         if hir_text(row, "function") == name { out.elem_raw(row) }
     }
     out.end_array()
 }
 
 pub fn mcp_hir_island_flow(workspace: McpHir, target: String) -> Result[String, String] {
-    let symbol = try hir_resolve(workspace, target)
+    let symbol = hir_resolve(workspace, target)?
     let Some(effect) = hir_effects(workspace, symbol.qualified) else { return Err("no Typed HIR body for " + symbol.qualified) }
-    let allocations = Vec[String].new()
-    defer allocations.destroy()
-    try hir_rows(hir_raw(effect, "allocations", "[]"), allocations)
+    let mut allocations = Vec[String].new()
+    hir_rows(hir_raw(effect, "allocations", "[]"), mut allocations)?
     let mut out = JsonBuilder.create()
     defer out.close()
     out.begin_object()
     out.field_str("symbol", symbol.qualified)
     out.field_bool("evacuates", hir_flag(effect, "may_evacuate"))
     out.begin_field_array("allocations")
-    for row in allocations {
+    for row in allocations.as_slice() {
         out.begin_object()
         out.field_i64("line", hir_number(row, "line"))
         out.field_str("kind", hir_text(row, "kind"))
@@ -677,7 +647,7 @@ pub fn mcp_hir_island_flow(workspace: McpHir, target: String) -> Result[String, 
     hir_write_function_rows(out, "managerNodes", symbol.qualified, workspace.nodes)
     hir_write_function_rows(out, "managerEdges", symbol.qualified, workspace.edges)
     out.begin_field_array("evacuateSites")
-    for row in workspace.evacuations {
+    for row in workspace.evacuations.as_slice() {
         if hir_text(row, "file") != symbol.file { continue }
         let line = hir_number(row, "line")
         if line < symbol.line || line > symbol.end_line || hir_number(row, "offset") < symbol.offset { continue }
@@ -696,7 +666,6 @@ fn hir_is_test(workspace: McpHir, name: String) -> bool {
     let symbol = hir_resolve(workspace, name) catch { return false }
     let Some(source) = hir_source(workspace, symbol.file) else { return false }
     let lines = split_vec(source, "\n")
-    defer lines.destroy()
     if symbol.line < 1 || symbol.line > lines.len() { return false }
     let mut index = symbol.line - 1
     while index >= 0 {
@@ -711,43 +680,41 @@ fn hir_is_test(workspace: McpHir, name: String) -> bool {
 }
 
 pub fn mcp_hir_field_impact(workspace: McpHir, target: String, member: String) -> Result[String, String] {
-    let symbol = try hir_resolve(workspace, target)
+    let symbol = hir_resolve(workspace, target)?
     if symbol.kind != "struct" && symbol.kind != "enum" { return Err("fieldImpact requires a struct or enum") }
     let selected = if member == "" { HirTarget { symbol: symbol, variant: "" } }
-        else { try hir_reference_target(workspace, symbol.qualified + "." + member) }
+        else { hir_reference_target(workspace, symbol.qualified + "." + member)? }
     let name = hir_target_name(selected)
-    let functions = Vec[String].new()
-    defer functions.destroy()
-    let tests = Vec[String].new()
-    defer tests.destroy()
+    let mut functions = Vec[String].new()
+    let mut tests = Vec[String].new()
     let mut out = JsonBuilder.create()
     defer out.close()
     out.begin_object()
     out.field_str("targetType", symbol.qualified)
     out.field_str("member", member)
     out.begin_field_array("directSites")
-    for row in workspace.refs {
+    for row in workspace.refs.as_slice() {
         if !hir_matches_target(selected, row) { continue }
         let enclosing = hir_write_reference(out, workspace, name, row)
-        if starts_with(enclosing, "test:") { hir_push_unique(tests, enclosing) }
-        else if enclosing != "" { hir_push_unique(functions, enclosing) }
+        if starts_with(enclosing, "test:") { hir_push_unique(mut tests, enclosing) }
+        else if enclosing != "" { hir_push_unique(mut functions, enclosing) }
     }
     out.end_array()
     let mut cursor = 0
     while cursor < functions.len() {
         let name = functions.index_get(cursor)
-        for edge in workspace.calls {
+        for edge in workspace.calls.as_slice() {
             if edge.direct && edge.callee == name {
                 let caller = edge.caller
-                if starts_with(caller, "test:") { hir_push_unique(tests, caller) }
-                else { hir_push_unique(functions, caller) }
+                if starts_with(caller, "test:") { hir_push_unique(mut tests, caller) }
+                else { hir_push_unique(mut functions, caller) }
             }
         }
         cursor += 1
     }
     out.begin_field_array("impactedFunctions")
-    for function in functions {
-        if hir_is_test(workspace, function) { hir_push_unique(tests, function) }
+    for function in functions.as_slice() {
+        if hir_is_test(workspace, function) { hir_push_unique(mut tests, function) }
         else { out.elem_str(function) }
     }
     out.end_array()
@@ -765,13 +732,11 @@ fn hir_write_blocker(mut out: JsonBuilder, reason: String, source: String, detai
 }
 
 pub fn mcp_hir_purity_audit(workspace: McpHir, target: String) -> Result[String, String] {
-    let symbol = try hir_resolve(workspace, target)
+    let symbol = hir_resolve(workspace, target)?
     let Some(effect) = hir_effects(workspace, symbol.qualified) else { return Err("no Typed HIR body for " + symbol.qualified) }
-    let visits = Vec[HirVisit].new()
-    defer visits.destroy()
-    let edges = Vec[String].new()
-    defer edges.destroy()
-    hir_walk(workspace, symbol.qualified, false, workspace.calls.len(), visits, edges)
+    let mut visits = Vec[HirVisit].new()
+    let mut edges = Vec[String].new()
+    hir_walk(workspace, symbol.qualified, false, workspace.calls.len(), mut visits, mut edges)
     let mut out = JsonBuilder.create()
     defer out.close()
     out.begin_object()
@@ -780,7 +745,7 @@ pub fn mcp_hir_purity_audit(workspace: McpHir, target: String) -> Result[String,
     out.field_bool("canBeNoAlloc", !hir_flag(effect, "may_allocate"))
     out.field_bool("canBeNoSuspend", !hir_flag(effect, "may_suspend"))
     out.begin_field_array("blockers")
-    for visit in visits {
+    for visit in visits.as_slice() {
         let Some(row) = hir_effects(workspace, visit.name) else { continue }
         if hir_flag(row, "has_side_effects") {
             hir_write_blocker(out, "side_effect", visit.name, "inferred side effects")
