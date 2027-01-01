@@ -1,5 +1,8 @@
 package kova_stage1
 
+import std.sync.{Channel}
+import std.task.{TaskMgr}
+import std.time.{Deadline}
 import driver_cli
 import stage1.diagnostics.repair
 import driver_lsp_query
@@ -986,21 +989,26 @@ pub fn lsp_protocol_rotate_threshold(live_used: i64) -> i64 {
     return candidate
 }
 
+fn lsp_take_frame(pending: DomainBytes) -> Result[Option[LspFrame], String] {
+    let Some(frame) = (lsp_decode_frame_bytes(pending)?) else { return Ok(None) }
+    if frame.consumed >= pending.len() {
+        pending.clear()
+    } else {
+        let tail = pending.slice_owned(frame.consumed, pending.len()) catch {
+            return Err("cannot compact LSP buffer")
+        }
+        pending.clear()
+        let appended = pending.append_bytes(tail)
+        tail.drop()
+        appended catch { return Err("cannot compact LSP buffer") }
+    }
+    return Ok(Some(frame))
+}
+
 pub fn lsp_consume_frame_bytes(mut server: LspServer, pending: DomainBytes, write: fn(String) -> bool,
     query: fn(String, String, DomainVec[LspDocument]) -> Result[String, String]) -> Result[void, String] {
     while true {
-        let Some(frame) = (lsp_decode_frame_bytes(pending)?) else { break }
-        if frame.consumed >= pending.len() {
-            pending.clear()
-        } else {
-            let tail = pending.slice_owned(frame.consumed, pending.len()) catch {
-                return Err("cannot compact LSP buffer")
-            }
-            pending.clear()
-            let appended = pending.append_bytes(tail)
-            tail.drop()
-            appended catch { return Err("cannot compact LSP buffer") }
-        }
+        let Some(frame) = (lsp_take_frame(pending)?) else { break }
         let replies = lsp_dispatch_messages(mut server, frame.body, query); defer replies.drop()
         for reply in replies { if !write(lsp_encode_frame(reply)?) { return Err("LSP write failed") } }
         if lsp_exited(server) { break }
@@ -1008,14 +1016,73 @@ pub fn lsp_consume_frame_bytes(mut server: LspServer, pending: DomainBytes, writ
     return Ok(void)
 }
 
-fn lsp_stdio_read_bytes(mut server: LspServer, pending: DomainBytes) -> Result[bool, String] {
-    let count = stage1_read_stdin_raw(pending)?
-    if count == 0 {
+// Only detached bytes cross the reader boundary. A frame can straddle
+// arbitrary reads, including a split UTF-8 code point or an arena reset.
+struct LspEvent {
+    payload: Option[DomainBytes],
+    failed: bool,
+}
+
+fn lsp_read_frames(pending: DomainBytes, events: Channel[LspEvent]) -> Result[bool, String] {
+    if stage1_read_stdin_raw(pending)? == 0 {
         if !pending.is_empty() { return Err("truncated LSP frame") }
         return Ok(false)
     }
-    lsp_consume_frame_bytes(mut server, pending, stage1_stdout, lsp_semantic_query)?
+    while true {
+        let Some(frame) = (lsp_take_frame(pending)?) else { break }
+        let body = frame.body
+        let exit = lsp_string(body, "method") == Some("exit") && lsp_raw(body, "id") == "" &&
+            lsp_string(body, "jsonrpc") == Some("2.0")
+        let bytes = DomainBytes.owned_from_str(body) catch { return Err("cannot retain LSP input") }
+        events.send(LspEvent { payload: Some(bytes), failed: false }) catch {
+            bytes.drop()
+            return Ok(false)
+        }
+        if exit { return Ok(false) }
+    }
     return Ok(true)
+}
+
+fn lsp_reader(events: Channel[LspEvent]) {
+    let pending = DomainBytes.owned_with_capacity(4096) catch {
+        let _sent = events.send(LspEvent { payload: None, failed: true })
+        return
+    }
+    defer pending.drop()
+    let mut scratch = ArenaMgr.create(ByteSize.b(LSP_ARENA_BUDGET_BYTES))
+    let mut failed = false
+    while true {
+        let result = with (mem: scratch) { lsp_read_frames(pending, events) }
+        let more = result catch error {
+            unsafe { keel_eprintln(error) }
+            failed = true
+            break
+        }
+        if !more { break }
+        if scratch.used() > LSP_PROTOCOL_ARENA_ROTATE_BYTES {
+            scratch.destroy()
+            scratch = ArenaMgr.create(ByteSize.b(LSP_ARENA_BUDGET_BYTES))
+        }
+    }
+    scratch.destroy()
+    let _sent = events.send(LspEvent { payload: None, failed: failed })
+}
+
+fn lsp_write_message(body: String) -> bool {
+    if body == "" { return true }
+    let frame = lsp_encode_frame(body) catch { return false }
+    return stage1_stdout(frame)
+}
+
+fn lsp_process_input(mut server: LspServer, bytes: DomainBytes) -> bool {
+    defer bytes.drop()
+    let body = bytes.to_str() catch { return false }
+    let replies = lsp_dispatch_messages(mut server, body, lsp_semantic_query)
+    defer replies.drop()
+    for reply in replies {
+        if !lsp_write_message(reply) { return false }
+    }
+    return true
 }
 
 pub fn lsp_rotate_protocol_arena(mut server: LspServer, pending: String, arena: ArenaMgr) -> (LspServer, String, ArenaMgr) {
@@ -1040,22 +1107,25 @@ pub fn driver_lsp_run_stdio() -> i64 {
     let mut arena = ArenaMgr.create(ByteSize.b(LSP_ARENA_BUDGET_BYTES))
     let mut server = with (mem: arena) { lsp_server_new() }
     server.use_semantic_cache = true
-    let pending = DomainBytes.owned_with_capacity(4096) catch {
-        unsafe { keel_eprintln("cannot allocate LSP buffer") }
+    let events = Channel[LspEvent].new(128)
+    defer events.destroy()
+    let reader = TaskMgr.isolated(1, 1)
+    defer reader.destroy()
+    let out = events
+    reader.spawn(move || { lsp_reader(out) }) catch {
         lsp_server_destroy(server)
         arena.destroy()
         return 1
     }
-    defer pending.drop()
     let mut rotate_at = LSP_PROTOCOL_ARENA_ROTATE_BYTES
     let mut status = 1
     while true {
-        let result = with (mem: arena) { lsp_stdio_read_bytes(mut server, pending) }
-        let more = result catch error {
-            unsafe { keel_eprintln(error) }
+        let event = events.recv() catch { break }
+        let Some(bytes) = event.payload else {
+            if !event.failed { status = lsp_exit_status(server) }
             break
         }
-        if !more || lsp_exited(server) { status = lsp_exit_status(server); break }
+        if !with (mem: arena) { lsp_process_input(mut server, bytes) } { break }
         // Retain live overlays, incomplete frame, and persistent QueryDb
         // (which owns its own query_arena) while reclaiming protocol scratch.
         // Scale threshold with live baseline so open docs > 8 MiB do not thrash.
@@ -1068,6 +1138,8 @@ pub fn driver_lsp_run_stdio() -> i64 {
     }
     lsp_server_destroy(server)
     arena.destroy()
+    events.close()
+    if !reader.join(Deadline.none()) { return 1 }
     return status
 }
 
