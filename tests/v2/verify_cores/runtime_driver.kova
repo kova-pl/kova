@@ -3,14 +3,14 @@
 //! authoritative cleanup barriers, and separated spent/reserved fuel accounting.
 package verify_cores_runtime_driver
 
-import kova.v2.verify_cores.cursor_bounds.{Cursor, cursor_new, remaining, at_end, take, advance, subslice, align_pow2, align8}
+import kova.v2.verify_cores.cursor_bounds.{Cursor, cursor_new, remaining, at_end, take_bytes, take_pow2, take, advance, subslice, align_pow2, align8}
 import kova.v2.verify_cores.alloc_sizing.{FrameCursor, Capacity, is_valid_frame_align, align_pad, bump_aligned, round_up_checked, append_field, checked_grow_capacity, admit, release, subtract_charge, available}
 import kova.v2.verify_cores.gen_handle.{Slot, Handle, pack_handle, unpack_index, unpack_generation, handle_is_active, next_generation, validate_slot, validate_packed, occupy_slot, remove_slot, aba_rejected_after_recycle}
 import kova.v2.verify_cores.request_fsm.{RequestState, RequestRecord, state_tag, is_terminal, is_cancelling_or_later, request_transition_allowed, step_state, new_request_record, step_cancel, step_pin_snapshot, step_publish}
 import kova.v2.verify_cores.worker_slot_fsm.{SlotPhase, WorkerError, SlotKey, SlotControl, QuiescenceEvidence, phase_tag, valid_generation, reusable, reserve_control, commit_dispatch_control, complete_or_fault_control, release_control}
 import kova.v2.verify_cores.kqex_bounds.{DirectoryCursor, accept_section, accept_packed_section, valid_element_end, element_span, exact_table_size, table_entry_offset}
 import kova.v2.verify_cores.ag2_reloc_bounds.{RelativeRange, admits_relative, admits_relative_spec, arm64_b26_fits, arm64_b19_fits, arm64_b14_fits, arm64_adr21_fits, arm64_adrp21_fits, arm64_page_off12_fits, x64_rel32_fits, patch_fits, abs_u32_fits}
-import kova.v2.verify_cores.ct_fuel_schedule.{FuelSchedule, new_budget, has_fuel, consume_fuel, consume_exact, charge_frame_step, split_child_budget, settle_child_budget, refund_unused_child}
+import kova.v2.verify_cores.ct_fuel_schedule.{FuelSchedule, new_budget, new_ledger, has_fuel, consume_fuel, consume_exact, charge_frame_step, reserve_child, settle_child, refund_child}
 
 fn state_from_idx(i: i64) -> RequestState {
     return match i {
@@ -55,6 +55,16 @@ fn test_cursor_bounds() -> void {
     let max_cur = Cursor { pos: 0, limit: 18446744073709551615 }
     let bad_mul = take(max_cur, 9223372036854775808, 2)
     assert(!bad_mul.ok && bad_mul.next == 0)
+
+    // Exact take_bytes & take_pow2 boundary checks.
+    let tb = take_bytes(c8, 8)
+    assert(tb.ok && tb.next == 16)
+    assert(!take_bytes(c8, 9).ok)
+    let tp = take_pow2(c8, 2, 2)
+    assert(tp.ok && tp.next == 16)
+    assert(!take_pow2(c8_short, 2, 2).ok)
+    assert(!take_pow2(c0, 1, 7).ok)
+    assert(!take_pow2(max_cur, 9223372036854775808, 1).ok)
 
     let adv = advance(c8, 8)
     assert(adv.ok && adv.next == 16)
@@ -378,37 +388,54 @@ fn test_ct_fuel_schedule() -> void {
     let fs_bad = charge_frame_step(fs1.next, 21)
     assert(!fs_bad.ok && fs_bad.exhausted && fs_bad.next.frame_consumed == 30)
 
-    // Reserve 25 for a child: remaining=35, spent=40, reserved=25.
-    let sp = split_child_budget(s1.next, 25)
-    assert(sp.ok && sp.next.remaining == 35 && sp.next.spent == 40 && sp.next.reserved == 25)
-    assert(!split_child_budget(sp.next, 0).ok)
+    // Individual child reservation ledger with unique monotonic IDs.
+    let l0 = new_ledger(100)
+    assert(l0.budget.remaining == 100 && l0.budget.spent == 0 && l0.budget.reserved == 0)
 
-    // Reject restoring already-spent fuel via refund_unused_child or settle_child_budget!
-    let bad_refund_spent = refund_unused_child(sp.next, 26)
-    assert(!bad_refund_spent.ok && bad_refund_spent.next.remaining == 35 && bad_refund_spent.next.spent == 40 && bad_refund_spent.next.reserved == 25)
-    let bad_settle_over = settle_child_budget(sp.next, 25, 26)
-    assert(!bad_settle_over.ok && bad_settle_over.next.reserved == 25 && bad_settle_over.next.spent == 40)
-    let bad_settle_res = settle_child_budget(sp.next, 30, 5)
-    assert(!bad_settle_res.ok && bad_settle_res.next.reserved == 25 && bad_settle_res.next.spent == 40)
+    // Reserve Child 1 (share=25, id=1) and Child 2 (share=25, id=2).
+    let r1 = reserve_child(l0, 25)
+    assert(r1.ok && r1.reservation.id == 1 && r1.reservation.share == 25 && r1.reservation.active && !r1.reservation.settled)
+    assert(r1.next.budget.remaining == 75 && r1.next.budget.reserved == 25 && r1.next.budget.spent == 0)
+    assert(!reserve_child(r1.next, 0).ok)
 
-    // Settle matching reservation ONCE (child used 5, returns 20 unused):
-    // remaining=55, spent=45, reserved=0.
-    let settled = settle_child_budget(sp.next, 25, 20)
-    assert(settled.ok && settled.next.remaining == 55 && settled.next.spent == 45 && settled.next.reserved == 0)
+    let r2 = reserve_child(r1.next, 25)
+    assert(r2.ok && r2.reservation.id == 2 && r2.reservation.share == 25 && r2.reservation.active && !r2.reservation.settled)
+    assert(r2.next.budget.remaining == 50 && r2.next.budget.reserved == 50 && r2.next.budget.spent == 0)
 
-    // Double-settlement / post-settlement refund MUST be rejected!
-    let dbl_settle = settle_child_budget(settled.next, 25, 20)
-    assert(!dbl_settle.ok && dbl_settle.next.remaining == 55 && dbl_settle.next.spent == 45 && dbl_settle.next.reserved == 0)
-    let bad_refund_after = refund_unused_child(settled.next, 1)
-    assert(!bad_refund_after.ok && bad_refund_after.next.remaining == 55 && bad_refund_after.next.spent == 45)
+    // Fixed 2-slot table rejects a 3rd simultaneous reservation fail-closed.
+    let r3_full = reserve_child(r2.next, 10)
+    assert(!r3_full.ok && r3_full.next.budget.reserved == 50 && r3_full.next.budget.remaining == 50)
 
-    // Direct refund from an active reservation never touches spent.
-    let sp2 = split_child_budget(settled.next, 10)
-    assert(sp2.ok && sp2.next.remaining == 45 && sp2.next.spent == 45 && sp2.next.reserved == 10)
-    let rf2 = refund_unused_child(sp2.next, 10)
-    assert(rf2.ok && rf2.next.remaining == 55 && rf2.next.spent == 45 && rf2.next.reserved == 0)
+    // Reject settling more unused than child's own share.
+    let bad_over = settle_child(r2.next, r1.reservation, 26)
+    assert(!bad_over.ok && bad_over.next.budget.reserved == 50 && bad_over.next.budget.spent == 0)
 
-    let s_end = consume_fuel(rf2.next, 56)
+    // Settle Child 1 ONCE (spent 5, returned 20 unused): remaining=70, spent=5, reserved=25 (Child 2 untouched!).
+    let st1 = settle_child(r2.next, r1.reservation, 20)
+    assert(st1.ok && !st1.reservation.active && st1.reservation.settled)
+    assert(st1.next.budget.remaining == 70 && st1.next.budget.spent == 5 && st1.next.budget.reserved == 25)
+
+    // CRITICAL REGRESSION: Replaying Child 1's STALE original token while Child 2
+    // (same share=25!) is still active MUST be REJECTED and NEVER touch Child 2!
+    let replay1 = settle_child(st1.next, r1.reservation, 20)
+    assert(!replay1.ok && replay1.next.budget.remaining == 70 && replay1.next.budget.spent == 5 && replay1.next.budget.reserved == 25)
+    let replay1_refund = refund_child(st1.next, r1.reservation)
+    assert(!replay1_refund.ok && replay1_refund.next.budget.reserved == 25 && replay1_refund.next.budget.spent == 5)
+    // Re-settling the returned settled token is also rejected.
+    let dbl1 = settle_child(st1.next, st1.reservation, 0)
+    assert(!dbl1.ok && dbl1.next.budget.reserved == 25)
+
+    // Now refund Child 2 cleanly via its own unique token (id=2):
+    // remaining=95, spent=5, reserved=0.
+    let rf2 = refund_child(st1.next, r2.reservation)
+    assert(rf2.ok && rf2.reservation.settled && !rf2.reservation.active)
+    assert(rf2.next.budget.remaining == 95 && rf2.next.budget.spent == 5 && rf2.next.budget.reserved == 0)
+
+    // Replaying Child 2's token is also rejected.
+    let dbl2 = refund_child(rf2.next, r2.reservation)
+    assert(!dbl2.ok && dbl2.next.budget.remaining == 95 && dbl2.next.budget.spent == 5)
+
+    let s_end = consume_fuel(rf2.next.budget, 96)
     assert(!s_end.ok && s_end.exhausted && s_end.next.remaining == 0 && s_end.next.spent == 100 && s_end.next.reserved == 0)
 }
 

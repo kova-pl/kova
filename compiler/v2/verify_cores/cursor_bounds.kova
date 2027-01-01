@@ -27,8 +27,8 @@ fn is_pow2(a: u64) -> bool {
 }
 
 @spec
-fn fits_table(pos: u64, limit: u64, count: u64, width: u64) -> bool {
-    return pos <= limit && width > 0 && count <= (limit - pos) / width
+fn fits_table_pow2(pos: u64, limit: u64, count: u64, shift: u64) -> bool {
+    return pos <= limit && shift <= 6 && count <= ((limit - pos) >> shift)
 }
 
 @spec
@@ -71,6 +71,51 @@ pub fn at_end(c: Cursor) -> bool {
     return c.pos == c.limit
 }
 
+/// Checked advance by raw byte count with exact acceptance equivalence.
+@pure
+@no_alloc
+@no_suspend
+@requires(c.pos <= c.limit)
+@ensures(result.ok == (bytes <= c.limit - c.pos))
+@ensures(result.ok || result.next == c.pos)
+@ensures(!result.ok || (result.next >= c.pos && result.next - c.pos == bytes && result.next <= c.limit))
+pub fn take_bytes(c: Cursor, bytes: u64) -> CursorStep {
+    let room = c.limit - c.pos
+    if bytes > room {
+        return CursorStep { ok: false, next: c.pos }
+    }
+    return CursorStep { ok: true, next: c.pos + bytes }
+}
+
+/// Checked table take for power-of-two element widths `1..=64` bytes (`shift` in `0..=6`).
+/// Proves EXACT bidirectional acceptance equivalence against `(limit - pos) / (1 << shift)`
+/// cleanly in Z3 `QF_BV` with zero overflow.
+@pure
+@no_alloc
+@no_suspend
+@requires(c.pos <= c.limit)
+@ensures(result.ok == fits_table_pow2(c.pos, c.limit, count, shift))
+@ensures(result.ok == (shift <= 6 && count <= (c.limit - c.pos) / (1u64 << shift)))
+@ensures(result.ok || result.next == c.pos)
+@ensures(!result.ok || shift <= 6)
+@ensures(!result.ok || result.next >= c.pos)
+@ensures(!result.ok || result.next <= c.limit)
+@ensures(!result.ok || result.next - c.pos == (count << shift))
+pub fn take_pow2(c: Cursor, count: u64, shift: u64) -> CursorStep {
+    if shift > 6 {
+        return CursorStep { ok: false, next: c.pos }
+    }
+    let room = c.limit - c.pos
+    if count > (room >> shift) {
+        return CursorStep { ok: false, next: c.pos }
+    }
+    let bytes = count << shift
+    return CursorStep { ok: true, next: c.pos + bytes }
+}
+
+/// Checked table take for arbitrary `u64` element widths (e.g. 80-byte KSYS1 entries).
+/// Uses hardware overflow-checked multiply + add; proves exact bounds safety and
+/// `next == pos + count * width` on acceptance.
 @pure
 @no_alloc
 @no_suspend
@@ -104,13 +149,7 @@ pub fn take(c: Cursor, count: u64, width: u64) -> CursorStep {
 @ensures(result.ok || result.next == c.pos)
 @ensures(!result.ok || (result.next >= c.pos && result.next - c.pos == n && result.next <= c.limit))
 pub fn advance(c: Cursor, n: u64) -> CursorStep {
-    let Some(next) = builtin.checked_add(c.pos, n) else {
-        return CursorStep { ok: false, next: c.pos }
-    }
-    if next > c.limit {
-        return CursorStep { ok: false, next: c.pos }
-    }
-    return CursorStep { ok: true, next: next }
+    return take_bytes(c, n)
 }
 
 @pure
