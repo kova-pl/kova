@@ -296,6 +296,23 @@ pub fn is_state_vacant(s: QueryEntryState) -> bool {
     }
 }
 
+/// Canonical payload digest computed directly from restored payload value and
+/// presence flag (never trusted from an unverified caller-supplied digest).
+pub fn compute_payload_canonical_digest(payload_value: i64, present_flag: bool) -> Digest {
+    let mut h = canon_hasher_new("payload-v2")
+    h.write_bool(present_flag)
+    h.write_i64(payload_value)
+    return h.finalize()
+}
+
+/// Canonical payload digest for byte payloads (SDD-03 §3.8).
+pub fn compute_payload_bytes_digest(data: []u8, present_flag: bool) -> Digest {
+    let mut h = canon_hasher_new("payload-bytes-v2")
+    h.write_bool(present_flag)
+    h.write_bytes(data)
+    return h.finalize()
+}
+
 // ── Cycle Detection (QueryStack + Wait-For Graph, SDD-03 §3.6) ───────────────
 
 @derive(Clone, Debug)
@@ -305,6 +322,9 @@ pub struct StackFrame {
     pub ticket: QueryTicket,
     pub verifying: bool,
     pub next_dep: u32,
+    pub prev_state: QueryEntryState,
+    pub prev_ticket: QueryTicket,
+    pub prev_cancelled: bool,
 }
 
 pub struct CycleDiagnostic {
@@ -367,6 +387,8 @@ pub struct QueryStatsV2 {
     pub reachability_instruction_visits: u64,
     pub first_changed_dep_stops: u64,   // proves stop-on-first-changed-dep
     pub deps_checked: u64,
+    pub speculative_retries: u64,       // Finding #4: speculative cycle retry count
+    pub authority_mismatches: u64,      // Finding #6: request-authority rejections before verification
 }
 
 pub fn query_stats_v2_new() -> QueryStatsV2 {
@@ -404,6 +426,8 @@ pub fn query_stats_v2_new() -> QueryStatsV2 {
         reachability_instruction_visits: 0,
         first_changed_dep_stops: 0,
         deps_checked: 0,
+        speculative_retries: 0,
+        authority_mismatches: 0,
     }
 }
 
@@ -702,6 +726,7 @@ impl QueryDb {
             return false
         }
         if node.authority_scope != 0 && node.authority_scope != self.active_request {
+            self.stats.authority_mismatches += 1
             self.stats.red_verifications += 1
             return false
         }
@@ -719,7 +744,8 @@ impl QueryDb {
             return true
         }
 
-        // Check ordered dependency log; STOP on first changed edge!
+        // Check SINGLE UNIFIED ordered dependency log (positive + negative interleaved
+        // in exact execution order!). STOP on the FIRST changed edge (SDD-03 §3.4).
         let mut i: i64 = 0
         while i < node.dep_len {
             let edge = self.dep_log.index_get(node.dep_start + i)
@@ -732,19 +758,6 @@ impl QueryDb {
             i += 1
         }
 
-        // Check explicit negative dependencies
-        let mut j: i64 = 0
-        while j < node.neg_dep_len {
-            let nedge = self.neg_dep_log.index_get(node.neg_dep_start + j)
-            self.stats.deps_checked += 1
-            if !self.edge_matches_current(nedge) {
-                self.stats.first_changed_dep_stops += 1
-                self.stats.red_verifications += 1
-                return false
-            }
-            j += 1
-        }
-
         let mut updated = self.nodes.index_get(idx)
         updated.verified_at = self.revision
         self.nodes.set(idx, updated)
@@ -753,7 +766,22 @@ impl QueryDb {
         return true
     }
 
+    /// Remove the exact stack frame matching `(id, ticket)` even if non-top,
+    /// returning the removed frame if found.
+    fn remove_stack_frame_for(mut self, id: EntryId, ticket: QueryTicket) -> Option[StackFrame] {
+        let mut pos = self.stack.len() - 1
+        while pos >= 0 {
+            let f = self.stack.index_get(pos)
+            if f.entry_id == id && ticket_eq(f.ticket, ticket) {
+                return self.stack.remove(pos)
+            }
+            pos -= 1
+        }
+        return None
+    }
+
     /// Begin executing a provider, allocating a fresh ticket and pushing onto QueryStack.
+    /// Captures prior entry state so `abort_compute` / stale commit rejection restores cleanly.
     /// Returns Err(CycleDiagnostic) if the entry is already on the stack.
     pub fn begin_compute(mut self, id: EntryId, verifying: bool) -> Result[QueryTicket, CycleDiagnostic] {
         if let Some(cyc) = self.check_stack_cycle(id) {
@@ -762,6 +790,9 @@ impl QueryDb {
         }
         let idx = builtin.to[i64](id)
         let mut node = self.nodes.index_get(idx)
+        let prev_state = node.state
+        let prev_ticket = node.ticket
+        let prev_cancelled = node.cancelled
         let ticket = self.alloc_ticket()
         node.ticket = ticket
         node.state = QueryEntryState.Computing
@@ -774,11 +805,42 @@ impl QueryDb {
             ticket: ticket,
             verifying: verifying,
             next_dep: 0,
+            prev_state: prev_state,
+            prev_ticket: prev_ticket,
+            prev_cancelled: prev_cancelled,
         })
         if !verifying {
             self.stats.exec_count += 1
         }
         return Ok(ticket)
+    }
+
+    /// Abort an in-flight ticket: remove its exact stack frame (even if non-top),
+    /// remove all wait-for edges referencing it, and restore the entry's prior state
+    /// ONLY if this ticket still owns the entry.
+    pub fn abort_compute(mut self, id: EntryId, ticket: QueryTicket) -> void {
+        let removed = self.remove_stack_frame_for(id, ticket)
+        self.remove_wait_edges_for(ticket.serial)
+        let idx = builtin.to[i64](id)
+        let mut node = self.nodes.index_get(idx)
+        if is_state_computing(node.state) && ticket_eq(node.ticket, ticket) {
+            match removed {
+                Some(fr) => {
+                    node.state = fr.prev_state
+                    node.ticket = fr.prev_ticket
+                    node.cancelled = fr.prev_cancelled
+                },
+                None => {
+                    if !revision_eq(node.changed_at, revision_zero()) {
+                        node.state = QueryEntryState.Verified
+                    } else {
+                        node.state = QueryEntryState.Vacant
+                    }
+                    node.cancelled = false
+                },
+            }
+            self.nodes.set(idx, node)
+        }
     }
 
     pub fn pop_stack(mut self) -> void {
@@ -831,12 +893,26 @@ impl QueryDb {
         let valid_state = is_state_computing(node.state)
         if !valid_rev || !valid_ticket || !valid_state || node.cancelled {
             self.stats.stale_commits_rejected += 1
-            // Drain matching frame from QueryStack so subsequent work doesn't hit a phantom cycle
-            if self.stack.len() > 0 {
-                let top = self.stack.index_get(self.stack.len() - 1)
-                if top.entry_id == id && ticket_eq(top.ticket, ticket) {
-                    let _ = self.stack.pop()
+            // Exact ticket-specific cleanup (even if non-top!) + wait-edge cleanup + restore prior state if still owned.
+            let removed = self.remove_stack_frame_for(id, ticket)
+            self.remove_wait_edges_for(ticket.serial)
+            if valid_ticket && valid_state {
+                match removed {
+                    Some(fr) => {
+                        node.state = fr.prev_state
+                        node.ticket = fr.prev_ticket
+                        node.cancelled = fr.prev_cancelled
+                    },
+                    None => {
+                        if !revision_eq(node.changed_at, revision_zero()) {
+                            node.state = QueryEntryState.Verified
+                        } else {
+                            node.state = QueryEntryState.Vacant
+                        }
+                        node.cancelled = false
+                    },
                 }
+                self.nodes.set(idx, node)
             }
             return CommitOutcome.Superseded
         }
@@ -887,33 +963,38 @@ impl QueryDb {
             p += 1
         }
 
-        // Replace dependency log atomically (append new immutable slice)
+        // Replace UNIFIED ordered dependency log atomically (positive + negative
+        // interleaved in exact execution order). Maintain `neg_dep_log` strictly as
+        // an auxiliary negative-edge index!
         let dep_start = self.dep_log.len()
+        let neg_start = self.neg_dep_log.len()
         let mut i: i64 = 0
         while i < deps.len() {
             let e = deps[i]
             self.dep_log.push(e)
             match e.kind {
                 DepEdgeKind.Negative => {
+                    self.neg_dep_log.push(e)
                     self.stats.negative_edges_recorded += 1
                 },
                 _ => {},
             }
             i += 1
         }
-        node.dep_start = dep_start
-        node.dep_len = deps.len()
-
-        // Replace explicit negative dependency log atomically
-        let neg_start = self.neg_dep_log.len()
+        // Any negative edges supplied via the separate convenience slice are also
+        // appended to BOTH the unified ordered log and the auxiliary negative index.
         let mut j: i64 = 0
         while j < neg_deps.len() {
-            self.neg_dep_log.push(neg_deps[j])
+            let ne = neg_deps[j]
+            self.dep_log.push(ne)
+            self.neg_dep_log.push(ne)
             self.stats.negative_edges_recorded += 1
             j += 1
         }
+        node.dep_start = dep_start
+        node.dep_len = self.dep_log.len() - dep_start
         node.neg_dep_start = neg_start
-        node.neg_dep_len = neg_deps.len()
+        node.neg_dep_len = self.neg_dep_log.len() - neg_start
 
         node.state = QueryEntryState.Verified
         node.payload_resident = true
@@ -922,13 +1003,9 @@ impl QueryDb {
         node.authority_scope = authority_scope
         self.nodes.set(idx, node)
 
-        // Pop matching frame if at top of stack
-        if self.stack.len() > 0 {
-            let top = self.stack.index_get(self.stack.len() - 1)
-            if top.entry_id == id && ticket_eq(top.ticket, ticket) {
-                let _ = self.stack.pop()
-            }
-        }
+        // Exact ticket-specific stack frame & wait-edge cleanup (even if non-top!)
+        let _ = self.remove_stack_frame_for(id, ticket)
+        self.remove_wait_edges_for(ticket.serial)
 
         if val_bd.backdated {
             self.stats.early_cutoffs += 1
@@ -978,12 +1055,14 @@ impl QueryDb {
         return true
     }
 
-    /// Rehydrate an evicted payload with fail-closed digest verification (SDD-03 §3.8).
-    /// Preserves `changed_at` unchanged on success; rejects corrupt payloads!
+    /// Rehydrate an evicted payload with fail-closed CANONICAL digest recomputation
+    /// (SDD-03 §3.8). Never trusts a caller-supplied digest: recomputes directly from
+    /// `(restored_value, restored_present)` and verifies ticket ownership, revision,
+    /// request authority, and stored `value_digest` / `value_fp`!
     pub fn rehydrate_payload(
         mut self,
         id: EntryId,
-        restored_digest: Digest,
+        expected_ticket: QueryTicket,
         restored_value: i64,
         restored_present: bool
     ) -> Result[bool, QueryFailure] {
@@ -992,7 +1071,20 @@ impl QueryDb {
         if !is_state_verified(node.state) {
             return Err(QueryFailure.InternalInvariant)
         }
-        if !digest_eq(node.value_digest, restored_digest) {
+        if !revision_eq(self.revision, expected_ticket.revision)
+            || !ticket_eq(node.ticket, expected_ticket)
+            || node.cancelled
+        {
+            self.stats.stale_commits_rejected += 1
+            return Err(QueryFailure.Superseded)
+        }
+        if node.authority_scope != 0 && node.authority_scope != self.active_request {
+            self.stats.authority_mismatches += 1
+            return Err(QueryFailure.Superseded)
+        }
+        let recomputed = compute_payload_canonical_digest(restored_value, restored_present)
+        let recomputed_fp = fp128_from_digest(recomputed)
+        if !digest_eq(node.value_digest, recomputed) || !fp128_eq(node.value_fp, recomputed_fp) {
             self.stats.corrupt_artifacts_rejected += 1
             return Err(QueryFailure.InvalidArtifact)
         }
@@ -1201,6 +1293,12 @@ impl DagExecutor {
     pub fn demand(self, mut db: QueryDb, id: EntryId) -> Result[ValueStamp, CycleDiagnostic] {
         db.stats.demands += 1
         let node = db.get_node(id)
+        // Finding #6: Check request-authority boundary BEFORE any same-revision hit
+        // or historical red-green verification!
+        let authority_ok = node.authority_scope == 0 || node.authority_scope == db.active_request
+        if !authority_ok && is_state_verified(node.state) {
+            db.stats.authority_mismatches += 1
+        }
         if node.is_input {
             if !revision_eq(node.verified_at, db.revision) {
                 db.mark_verified_current(id)
@@ -1212,7 +1310,7 @@ impl DagExecutor {
             }
             return Ok(node_value_stamp(db.get_node(id)))
         }
-        if db.is_fresh_this_revision(id) {
+        if authority_ok && db.is_fresh_this_revision(id) {
             db.stats.same_revision_hits += 1
             db.stats.green_hits += 1
             return Ok(node_value_stamp(node))
@@ -1224,15 +1322,15 @@ impl DagExecutor {
             return Err(move cyc)
         }
 
-        // Step 2: If previously Verified, run ordered red-green `try_mark_green`
-        if is_state_verified(node.state) {
+        // Step 2: If previously Verified AND authority matches, run unified ordered
+        // red-green `try_mark_green`. If verification hits a speculative cycle,
+        // abort verification cleanly and retry once via fresh execution (SDD-03 §3.6)!
+        if is_state_verified(node.state) && authority_ok {
             let mut dep_changed = false
+            let mut spec_cycle_abort = false
             let saved_start = node.dep_start
             let saved_len = node.dep_len
-            let saved_neg_start = node.neg_dep_start
-            let saved_neg_len = node.neg_dep_len
 
-            // Push verifying frame onto QueryStack
             let vticket = db.alloc_ticket()
             db.stack.push(StackFrame {
                 entry_id: id,
@@ -1240,13 +1338,28 @@ impl DagExecutor {
                 ticket: vticket,
                 verifying: true,
                 next_dep: 0,
+                prev_state: node.state,
+                prev_ticket: node.ticket,
+                prev_cancelled: node.cancelled,
             })
 
             let mut i: i64 = 0
             while i < saved_len {
                 let edge = db.dep_log.index_get(saved_start + i)
                 db.stats.deps_checked += 1
-                let _ = self.demand(mut db, edge.child_entry)?
+                match self.demand(mut db, edge.child_entry) {
+                    Ok(_) => {},
+                    Err(cyc) => {
+                        if cyc.speculative {
+                            spec_cycle_abort = true
+                            db.stats.speculative_retries += 1
+                            break
+                        }
+                        let _ = db.remove_stack_frame_for(id, vticket)
+                        db.remove_wait_edges_for(vticket.serial)
+                        return Err(move cyc)
+                    },
+                }
                 if !db.edge_matches_current(edge) {
                     dep_changed = true
                     db.stats.first_changed_dep_stops += 1
@@ -1255,24 +1368,10 @@ impl DagExecutor {
                 i += 1
             }
 
-            if !dep_changed {
-                let mut j: i64 = 0
-                while j < saved_neg_len {
-                    let nedge = db.neg_dep_log.index_get(saved_neg_start + j)
-                    db.stats.deps_checked += 1
-                    let _ = self.demand(mut db, nedge.child_entry)?
-                    if !db.edge_matches_current(nedge) {
-                        dep_changed = true
-                        db.stats.first_changed_dep_stops += 1
-                        break
-                    }
-                    j += 1
-                }
-            }
+            let _ = db.remove_stack_frame_for(id, vticket)
+            db.remove_wait_edges_for(vticket.serial)
 
-            db.pop_stack()
-
-            if !dep_changed {
+            if !spec_cycle_abort && !dep_changed {
                 db.mark_verified_current(id)
                 db.stats.green_verifications += 1
                 db.stats.green_hits += 1
@@ -1284,7 +1383,6 @@ impl DagExecutor {
         // Step 3: Execute provider
         let spec_idx_opt = self.entry_to_spec.get(id)
         if spec_idx_opt.is_none() {
-            // Unregistered leaf query (should be input)
             return Ok(node_value_stamp(db.get_node(id)))
         }
         let spec_idx = (spec_idx_opt ?? [0; 1].as_slice())[0]
@@ -1300,7 +1398,13 @@ impl DagExecutor {
         let mut i: i64 = 0
         while i < spec.dep_len {
             let child_id = self.dep_pool.index_get(spec.dep_start + i)
-            let child_stamp = self.demand(mut db, child_id)?
+            let child_stamp = match self.demand(mut db, child_id) {
+                Ok(s) => s,
+                Err(cyc) => {
+                    db.abort_compute(id, ticket)
+                    return Err(move cyc)
+                },
+            }
             recorded_deps.push(dep_value(child_id, child_stamp.digest))
             let cv = db.get_node(child_id).payload_value
             if spec.compute_mode == 1 {
@@ -1313,7 +1417,6 @@ impl DagExecutor {
 
         let mut result_val: i64 = 0
         if spec.compute_mode == 2 {
-            // Cutoff-friendly projection: only distinguishes zero vs nonzero!
             if sum + spec.bias == 0 {
                 result_val = 0
             } else {
@@ -1329,7 +1432,6 @@ impl DagExecutor {
 
         let mut pp: [13]bool = [false; 13]
         let mut pd: [13]Digest = [digest_zero(); 13]
-        // Publish Signature projection (P1) and Body projection (P10)
         pp[1] = true
         let mut sh = canon_hasher_new("projection/Signature")
         sh.write_u64(spec.sig_tag)
@@ -1350,7 +1452,7 @@ impl DagExecutor {
             empty_neg.as_slice(),
             result_val,
             true,
-            0
+            db.active_request
         )
         return Ok(node_value_stamp(db.get_node(id)))
     }

@@ -941,10 +941,12 @@ pub fn eval_all_13_projections(
     let e_deps: [1]DepEdge = [dep_value(h.input_entry, inp.body.hir_tree_digest)]
     let _ = eval_projection_node(mut db, h.effects_entry, ProjectionKind.Effect, d5, e_deps.as_slice(), empty_neg.as_slice(), builtin.to[i64](inp.effects.may), false)
 
-    // P6: def_generics
-    let d6 = compute_def_generics(inp.generics)
+    // P6: def_generics (Finding #2: propagate freshly computed d1 into template sig_digest!)
+    let mut ginp = inp.generics
+    ginp.sig_digest = d1
+    let d6 = compute_def_generics(ginp)
     let g_deps: [1]DepEdge = [dep_projected(h.sig_entry, ProjectionKind.Signature, d1)]
-    let _ = eval_projection_node(mut db, h.generics_entry, ProjectionKind.Template, d6, g_deps.as_slice(), empty_neg.as_slice(), builtin.to[i64](inp.generics.generic_arity), false)
+    let _ = eval_projection_node(mut db, h.generics_entry, ProjectionKind.Template, d6, g_deps.as_slice(), empty_neg.as_slice(), builtin.to[i64](ginp.generic_arity), false)
 
     // P7: def_trait_impls
     let d7 = compute_def_trait_impls(inp.impls)
@@ -1001,15 +1003,28 @@ pub fn eval_all_13_projections(
     }
 }
 
-/// Evaluate a downstream caller that consumes only the semantic interface
-/// projections (`Signature`, `Layout`, `Ownership`, `Borrow`, `Effect`, `ImplSet`, `Contract`)
-/// of `callee` — NOT `callee`'s private `Body` or `Debug`!
+/// Evaluate a downstream caller that consumes its own `caller_body_digest` input
+/// AND only the semantic interface projections (`Signature`, `Layout`, `Ownership`,
+/// `Borrow`, `Effect`, `ImplSet`, `Contract`) of `callee` — NOT `callee`'s private
+/// `Body` or `Debug`!
+///
+/// Finding #1: `caller_body_digest` is recorded as an explicit input dependency
+/// and updated BEFORE `try_mark_green(caller_entry)`, so editing the caller's own
+/// body ALWAYS invalidates the caller and NEVER stays green.
 pub fn eval_caller_semantic_check(
     mut db: QueryDb,
     caller_entry: EntryId,
     callee: DefProjectionHandles,
     caller_body_digest: Digest
 ) -> bool {
+    let caller_key = db.get_node(caller_entry).key
+    let caller_inp_key = query_key_for_def(
+        QueryKind.DefBodyInput,
+        caller_key.unit_id,
+        StableDefKey { digest: caller_key.stable }
+    )
+    let caller_inp_entry = db.set_input(caller_inp_key, caller_body_digest, 0, true)
+
     // Try red-green first; if green, ZERO recomputation!
     if db.try_mark_green(caller_entry) {
         return false // green hit (no body typecheck!)
@@ -1026,7 +1041,8 @@ pub fn eval_caller_semantic_check(
     let d5 = db.get_node(callee.effects_entry).value_digest
     let d7 = db.get_node(callee.trait_impls_entry).value_digest
     let d8 = db.get_node(callee.contract_entry).value_digest
-    let deps: [7]DepEdge = [
+    let deps: [8]DepEdge = [
+        dep_value(caller_inp_entry, caller_body_digest),
         dep_projected(callee.sig_entry, ProjectionKind.Signature, d1),
         dep_projected(callee.layout_entry, ProjectionKind.Layout, d2),
         dep_projected(callee.ownership_entry, ProjectionKind.Ownership, d3),
