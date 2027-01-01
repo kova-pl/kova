@@ -1,0 +1,795 @@
+//! SDD-01 §7 & §12: CompilerHost orchestrator uniting SessionConfig,
+//! AdmissionGovernor, WorkerSlotPool, ProcessSupervisor, follower-safe Daemon
+//! singleflight deduplication, and LSP foreground/diagnostics lane prioritization.
+
+package kova.host
+
+import std.collections.{Vec}
+
+// ============================================================================
+// Daemon Follower-Safe Singleflight (SDD-01 §12.1)
+// ============================================================================
+
+@derive(PartialEq, Eq)
+pub enum FlightState {
+    Creating,
+    Running,
+    Publishing,
+    Completed,
+    Cancelling,
+    Draining,
+}
+
+@derive(PartialEq, Eq, Hash)
+pub struct FlightKey {
+    pub compiler_digest: String,
+    pub workspace: WorkspaceId,
+    pub revision: RevisionId,
+    pub semantic_key: String,
+    pub demand_digest: String,
+    pub result_schema: u32,
+}
+
+pub struct Subscriber {
+    pub request: RequestId,
+    pub connection: u64,
+    pub deadline_ns: i64,
+    pub flight_generation: u64,
+    pub attached: bool,
+    pub replied: bool,
+}
+
+pub struct SharedFlight {
+    pub key: FlightKey,
+    pub generation: u64,
+    pub state: FlightState,
+    pub initial_request: RequestId,
+    pub subscribers: Vec[Subscriber],
+    pub live_subscribers: u32,
+    pub result_artifact: Option[ArtifactId],
+    pub result_digest: String,
+    pub accepting_followers: bool,
+}
+
+@derive(PartialEq, Eq)
+pub enum FlightJoinOutcome {
+    StartedLeader(u64),
+    JoinedFollower(u64),
+    NotEligible,
+}
+
+@derive(PartialEq, Eq)
+pub enum FlightCancelOutcome {
+    FollowerDetachedLeaderPreserved(u64, u32),
+    LastSubscriberCancelledFlight(u64),
+    AlreadyDetached,
+    TooLate,
+    UnknownFlight,
+}
+
+pub struct FlightRegistry {
+    pub entries: Vec[SharedFlight],
+    pub next_generation: u64,
+}
+
+impl FlightRegistry {
+    pub fn new() -> FlightRegistry {
+        return FlightRegistry {
+            entries: Vec[SharedFlight].new(),
+            next_generation: 1,
+        }
+    }
+
+    pub fn active_count(self) -> u32 {
+        let mut count: u32 = 0
+        for i in 0..self.entries.len() {
+            let st = self.entries[i].state
+            if st != FlightState.Completed && st != FlightState.Draining {
+                count += 1
+            }
+        }
+        return count
+    }
+
+    pub fn is_quiescent(self) -> bool {
+        return self.active_count() == 0
+    }
+
+    pub fn find_by_gen(self, gen: u64) -> Option[i64] {
+        for i in 0..self.entries.len() {
+            if self.entries[i].generation == gen {
+                return Some(i)
+            }
+        }
+        return None
+    }
+
+    /// Join an existing live flight or start a new independently owned shared flight.
+    /// The first RPC is an ordinary subscriber with no unilateral kill authority.
+    pub fn join_or_create(
+        mut self,
+        key: FlightKey,
+        request: RequestId,
+        connection: u64,
+        deadline_ns: i64,
+        eligible: bool
+    ) -> Result[FlightJoinOutcome, HostError] {
+        if !eligible {
+            return Ok(FlightJoinOutcome.NotEligible)
+        }
+        // Attach to an open matching flight if available.
+        for i in 0..self.entries.len() {
+            if self.entries[i].accepting_followers &&
+               self.entries[i].state == FlightState.Running &&
+               self.entries[i].key == key {
+                let gen = self.entries[i].generation
+                self.entries.as_mut_slice()[i].subscribers.push(Subscriber {
+                    request: request,
+                    connection: connection,
+                    deadline_ns: deadline_ns,
+                    flight_generation: gen,
+                    attached: true,
+                    replied: false,
+                })
+                self.entries.as_mut_slice()[i].live_subscribers += 1
+                return Ok(FlightJoinOutcome.JoinedFollower(gen))
+            }
+        }
+        let Some(next_gen) = checked_next_seq(self.next_generation) else {
+            return Err(HostError.SequenceExhausted)
+        }
+        let gen = self.next_generation
+        self.next_generation = next_gen
+        let mut subs = Vec[Subscriber].new()
+        subs.push(Subscriber {
+            request: request,
+            connection: connection,
+            deadline_ns: deadline_ns,
+            flight_generation: gen,
+            attached: true,
+            replied: false,
+        })
+        self.entries.push(SharedFlight {
+            key: key,
+            generation: gen,
+            state: FlightState.Running,
+            initial_request: request,
+            subscribers: move subs,
+            live_subscribers: 1,
+            result_artifact: None,
+            result_digest: "",
+            accepting_followers: true,
+        })
+        return Ok(FlightJoinOutcome.StartedLeader(gen))
+    }
+
+    /// Follower-safe cancellation: cancelling ANY single subscriber (even the initial
+    /// leader!) preserves the shared flight as long as live_subscribers > 0.
+    pub fn cancel_subscriber(mut self, flight_gen: u64, request: RequestId) -> FlightCancelOutcome {
+        let Some(idx) = self.find_by_gen(flight_gen) else {
+            return FlightCancelOutcome.UnknownFlight
+        }
+        let st = self.entries[idx].state
+        if st == FlightState.Publishing || st == FlightState.Completed {
+            return FlightCancelOutcome.TooLate
+        }
+        let mut found_idx: i64 = -1
+        let sub_len = self.entries[idx].subscribers.len()
+        for j in 0..sub_len {
+            if self.entries[idx].subscribers[j].request == request {
+                found_idx = j
+                break
+            }
+        }
+        if found_idx < 0 {
+            return FlightCancelOutcome.UnknownFlight
+        }
+        if !self.entries[idx].subscribers[found_idx].attached {
+            return FlightCancelOutcome.AlreadyDetached
+        }
+        self.entries.as_mut_slice()[idx].subscribers.as_mut_slice()[found_idx].attached = false
+        self.entries.as_mut_slice()[idx].live_subscribers -= 1
+        let remaining = self.entries[idx].live_subscribers
+        if remaining > 0 {
+            return FlightCancelOutcome.FollowerDetachedLeaderPreserved(flight_gen, remaining)
+        }
+        // Last subscriber detached before publication -> close admission and cancel shared work.
+        self.entries.as_mut_slice()[idx].accepting_followers = false
+        self.entries.as_mut_slice()[idx].state = FlightState.Cancelling
+        return FlightCancelOutcome.LastSubscriberCancelledFlight(flight_gen)
+    }
+
+    /// Complete a flight and mark every remaining attached subscriber as replied.
+    pub fn complete_flight(
+        mut self,
+        flight_gen: u64,
+        artifact: ArtifactId,
+        digest: String
+    ) -> Result[u32, HostError] {
+        let Some(idx) = self.find_by_gen(flight_gen) else {
+            return Err(HostError.NotFound)
+        }
+        if self.entries[idx].state != FlightState.Running {
+            return Err(HostError.InvalidHandle)
+        }
+        self.entries.as_mut_slice()[idx].accepting_followers = false
+        self.entries.as_mut_slice()[idx].state = FlightState.Publishing
+        self.entries.as_mut_slice()[idx].result_artifact = Some(artifact)
+        self.entries.as_mut_slice()[idx].result_digest = digest
+        let mut delivered: u32 = 0
+        let sub_len = self.entries[idx].subscribers.len()
+        for j in 0..sub_len {
+            if self.entries[idx].subscribers[j].attached {
+                self.entries.as_mut_slice()[idx].subscribers.as_mut_slice()[j].replied = true
+                delivered += 1
+            }
+        }
+        self.entries.as_mut_slice()[idx].state = FlightState.Completed
+        return Ok(delivered)
+    }
+
+    pub fn drain_flight(mut self, flight_gen: u64) -> bool {
+        let Some(idx) = self.find_by_gen(flight_gen) else {
+            return false
+        }
+        if self.entries[idx].state == FlightState.Cancelling {
+            self.entries.as_mut_slice()[idx].state = FlightState.Draining
+            return true
+        }
+        return false
+    }
+}
+
+// ============================================================================
+// LSP Foreground & Diagnostics Lane Prioritizer (SDD-01 §12.2)
+// ============================================================================
+
+@derive(PartialEq, Eq)
+pub enum LspLaneKind {
+    Foreground,
+    Diagnostics,
+}
+
+pub struct LspLaneBudget {
+    pub kind: LspLaneKind,
+    pub reserved_cpu_milli: i64,
+    pub max_cpu_milli: i64,
+    pub reserved_workers: u32,
+    pub queue_items: u32,
+    pub queue_bytes: u64,
+    pub scratch_bytes: i64,
+    pub max_inflight: u32,
+}
+
+pub struct LspRequest {
+    pub id: RequestId,
+    pub rpc_id: String,
+    pub workspace: WorkspaceId,
+    pub revision: RevisionId,
+    pub document_version: i64,
+    pub uri: String,
+    pub lane: LspLaneKind,
+    pub is_background: bool,
+    pub bytes: u64,
+    pub generation: u64,
+    pub cancelled: bool,
+}
+
+@derive(PartialEq, Eq)
+pub enum LspEnqueueError {
+    ShuttingDown,
+    QueueItemsExhausted,
+    QueueBytesExhausted,
+}
+
+pub const LSP_DIAGNOSTIC_STREAK_LIMIT: u32 = 3
+
+pub struct LspSchedule {
+    pub foreground: LspLaneBudget,
+    pub diagnostics: LspLaneBudget,
+    pub queued: Vec[LspRequest],
+    pub current_revision: RevisionId,
+    pub active_diagnostic_streak: u32,
+    pub lane_generation: u64,
+    pub pending_sweep: bool,
+    pub shutting_down: bool,
+    pub cancelled_stale_count: u64,
+}
+
+impl LspSchedule {
+    pub fn default_for(workspace: WorkspaceId) -> LspSchedule {
+        return LspSchedule {
+            foreground: LspLaneBudget {
+                kind: LspLaneKind.Foreground,
+                reserved_cpu_milli: 1000,
+                max_cpu_milli: 4000,
+                reserved_workers: 1,
+                queue_items: 24,
+                queue_bytes: 100663296, // 96 MiB
+                scratch_bytes: 8388608, // 8 MiB
+                max_inflight: 4,
+            },
+            diagnostics: LspLaneBudget {
+                kind: LspLaneKind.Diagnostics,
+                reserved_cpu_milli: 1000,
+                max_cpu_milli: 2000,
+                reserved_workers: 1,
+                queue_items: 8,
+                queue_bytes: 33554432, // 32 MiB
+                scratch_bytes: 8388608, // 8 MiB
+                max_inflight: 1,
+            },
+            queued: Vec[LspRequest].new(),
+            current_revision: RevisionId { workspace: workspace, sequence: 1 },
+            active_diagnostic_streak: 0,
+            lane_generation: 1,
+            pending_sweep: false,
+            shutting_down: false,
+            cancelled_stale_count: 0,
+        }
+    }
+
+    fn lane_usage(self, lane: LspLaneKind) -> (u32, u64) {
+        let mut items: u32 = 0
+        let mut bytes: u64 = 0
+        for i in 0..self.queued.len() {
+            if !self.queued[i].cancelled && self.queued[i].lane == lane {
+                items += 1
+                bytes += self.queued[i].bytes
+            }
+        }
+        return (items, bytes)
+    }
+
+    pub fn enqueue(mut self, move req: LspRequest) -> Result[void, LspEnqueueError] {
+        if self.shutting_down {
+            return Err(LspEnqueueError.ShuttingDown)
+        }
+        let budget = if req.lane == LspLaneKind.Foreground { self.foreground } else { self.diagnostics }
+        let (items, bytes) = self.lane_usage(req.lane)
+        if items >= budget.queue_items {
+            return Err(LspEnqueueError.QueueItemsExhausted)
+        }
+        if bytes + req.bytes > budget.queue_bytes {
+            return Err(LspEnqueueError.QueueBytesExhausted)
+        }
+        let mut owned_req = move req
+        owned_req.generation = self.lane_generation
+        self.queued.push(move owned_req)
+        return Ok(void)
+    }
+
+    pub fn has_pending_foreground(self) -> bool {
+        for i in 0..self.queued.len() {
+            if !self.queued[i].cancelled && self.queued[i].lane == LspLaneKind.Foreground {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Cooperative preemption check for 1-worker hosts.
+    pub fn should_yield_diagnostics(self) -> bool {
+        return self.has_pending_foreground()
+    }
+
+    /// Foreground ALWAYS preempts diagnostics.
+    /// Within diagnostics, after 3 consecutive active-document jobs, dispatch one
+    /// waiting background job when available (SDD-01 §12.2 fairness).
+    pub fn next_dispatch(mut self) -> Option[LspRequest] {
+        // 1. Purge cancelled head items and prioritize Foreground FIFO.
+        for i in 0..self.queued.len() {
+            if !self.queued[i].cancelled && self.queued[i].lane == LspLaneKind.Foreground {
+                self.active_diagnostic_streak = 0
+                return self.queued.remove(i)
+            }
+        }
+        // 2. If diagnostic streak hit limit, pick a waiting background diagnostic job.
+        if self.active_diagnostic_streak >= LSP_DIAGNOSTIC_STREAK_LIMIT {
+            for i in 0..self.queued.len() {
+                if !self.queued[i].cancelled && self.queued[i].lane == LspLaneKind.Diagnostics && self.queued[i].is_background {
+                    self.active_diagnostic_streak = 0
+                    return self.queued.remove(i)
+                }
+            }
+        }
+        // 3. Otherwise pick the earliest active-document diagnostic job.
+        for i in 0..self.queued.len() {
+            if !self.queued[i].cancelled && self.queued[i].lane == LspLaneKind.Diagnostics && !self.queued[i].is_background {
+                self.active_diagnostic_streak += 1
+                return self.queued.remove(i)
+            }
+        }
+        // 4. Fallback to any remaining background diagnostic job.
+        for i in 0..self.queued.len() {
+            if !self.queued[i].cancelled && self.queued[i].lane == LspLaneKind.Diagnostics {
+                self.active_diagnostic_streak = 0
+                return self.queued.remove(i)
+            }
+        }
+        return None
+    }
+
+    /// Advance workspace revision and cancel/drop stale diagnostic jobs.
+    pub fn supersede_revision(mut self, new_revision: RevisionId) -> u64 {
+        if new_revision.sequence > self.current_revision.sequence {
+            self.current_revision = new_revision
+        }
+        self.lane_generation += 1
+        self.pending_sweep = true
+        let mut dropped: u64 = 0
+        let mut i: i64 = 0
+        while i < self.queued.len() {
+            if self.queued[i].lane == LspLaneKind.Diagnostics &&
+               self.queued[i].revision.sequence < self.current_revision.sequence {
+                let _ = self.queued.remove(i)
+                dropped += 1
+            } else {
+                i += 1
+            }
+        }
+        self.cancelled_stale_count += dropped
+        return dropped
+    }
+
+    /// Pre-write emission guard (SDD-01 §12.2): suppress stale diagnostics before stdout write.
+    pub fn should_emit_diagnostics(
+        self,
+        req: LspRequest,
+        current_revision: RevisionId,
+        current_doc_version: i64
+    ) -> bool {
+        return !req.cancelled &&
+               req.revision == current_revision &&
+               req.document_version == current_doc_version &&
+               req.generation == self.lane_generation
+    }
+}
+
+// ============================================================================
+// CompilerHost Orchestrator (SDD-01 §7.3–§7.4)
+// ============================================================================
+
+@derive(PartialEq, Eq)
+pub enum ShutdownProgress {
+    Pending,
+    Complete,
+}
+
+@derive(PartialEq, Eq)
+pub enum ShutdownError {
+    StillDraining(u32),
+    PendingProcesses(u32),
+    PendingLeases(u32),
+    PendingSlots(u32),
+    PendingFlights(u32),
+    GovernorNotEmpty(u64),
+    InvalidState,
+}
+
+pub struct HostProgress {
+    pub active_requests: u32,
+    pub completed_requests: u32,
+    pub cancelled_requests: u32,
+    pub failed_requests: u32,
+    pub active_flights: u32,
+    pub active_processes: u32,
+}
+
+pub struct CompilerHost {
+    pub state: ModuleState,
+    pub identity: HostIdentity,
+    pub config: SessionConfig,
+    pub governor: AdmissionGovernor,
+    pub workers: WorkerSlotPool,
+    pub supervisor: ProcessSupervisor,
+    pub flights: FlightRegistry,
+    pub lsp: LspSchedule,
+    pub snapshots: SnapshotSlot,
+    pub drains: DrainRegistry,
+    pub requests: Vec[RequestScope],
+    pub active_reservations: Vec[SlotReservation],
+    pub active_running_slots: Vec[RunningSlot],
+    pub next_request_seq: u64,
+    pub next_operation_seq: u64,
+    pub next_batch_seq: u64,
+    pub next_manifest_gen: u64,
+    pub accepting: bool,
+}
+
+impl CompilerHost {
+    pub fn create(move config: SessionConfig) -> Result[CompilerHost, HostError] {
+        let identity = config.host_identity()
+        let governor = AdmissionGovernor.from_limits(config.limits)
+        let workers = WorkerSlotPool.create(
+            config.host_id.value,
+            config.limits.max_workers,
+            config.limits.root_hard_bytes
+        )
+        let pool = match move workers {
+            Ok(move p) => move p,
+            Err(_) => return Err(HostError.InvalidConfiguration),
+        }
+        let supervisor = ProcessSupervisor.create(config.host_id, config.limits.max_external_processes)
+        let flights = FlightRegistry.new()
+        let lsp = LspSchedule.default_for(config.workspace)
+        let snapshots = SnapshotSlot.new(
+            config.workspace,
+            config.limits.max_snapshot_leases,
+            config.limits.max_snapshot_bytes
+        )
+        let drains = DrainRegistry.new(config.limits.max_requests)
+        return Ok(CompilerHost {
+            state: ModuleState.Ready,
+            identity: identity,
+            config: move config,
+            governor: governor,
+            workers: pool,
+            supervisor: supervisor,
+            flights: flights,
+            lsp: lsp,
+            snapshots: snapshots,
+            drains: drains,
+            requests: Vec[RequestScope].new(),
+            active_reservations: Vec[SlotReservation].new(),
+            active_running_slots: Vec[RunningSlot].new(),
+            next_request_seq: 1,
+            next_operation_seq: 1,
+            next_batch_seq: 1,
+            next_manifest_gen: 1,
+            accepting: true,
+        })
+    }
+
+    fn find_request_idx(self, id: RequestId) -> Option[i64] {
+        for i in 0..self.requests.len() {
+            if self.requests[i].id == id {
+                return Some(i)
+            }
+        }
+        return None
+    }
+
+    /// Submit a new invocation, creating a RequestScope and admitting atomically.
+    pub fn submit(
+        mut self,
+        move invocation: Invocation,
+        spec: BudgetSpec,
+        now_ns: i64
+    ) -> Result[RequestId, RequestError] {
+        if self.state != ModuleState.Ready || !self.accepting {
+            return Err(RequestError.Admission(AdmissionError.HostClosed))
+        }
+        let Some(next_seq) = checked_next_seq(self.next_request_seq) else {
+            return Err(RequestError.InternalInvariant(1))
+        }
+        let id = RequestId {
+            host: self.identity.id.value,
+            sequence: self.next_request_seq,
+        }
+        self.next_request_seq = next_seq
+
+        let mut scope = RequestScope.create(id, None, invocation.workspace, move invocation.command, now_ns)
+        let mut log = AdmissionAuditLog.new()
+        let admit_res = self.governor.try_admit(id, spec, self.governor.epoch, now_ns, AdmissionFaultPoint.None, mut log)
+        match admit_res {
+            Ok(budget) => {
+                scope.mark_admitted(budget, now_ns)?
+                self.requests.push(move scope)
+                return Ok(id)
+            },
+            Err(err) => {
+                let _ = scope.fail(RequestError.Admission(err), now_ns)
+                let _ = scope.mark_cleanup_complete()
+                self.requests.push(move scope)
+                return Err(RequestError.Admission(err))
+            },
+        }
+    }
+
+    pub fn pin_request(mut self, id: RequestId, expected_revision: RevisionId) -> Result[SnapshotId, RequestError] {
+        let Some(idx) = self.find_request_idx(id) else {
+            return Err(RequestError.InvalidInvocation(1))
+        }
+        let lease = self.snapshots.acquire_lease(id, expected_revision)?
+        let snap_id = lease.id
+        self.requests.as_mut_slice()[idx].pin_snapshot(lease)?
+        return Ok(snap_id)
+    }
+
+    pub fn start_request(mut self, id: RequestId, now_ns: i64) -> Result[SlotKey, RequestError] {
+        let Some(idx) = self.find_request_idx(id) else {
+            return Err(RequestError.InvalidInvocation(1))
+        }
+        let Some(next_op) = checked_next_seq(self.next_operation_seq) else {
+            return Err(RequestError.InternalInvariant(2))
+        }
+        let Some(next_batch) = checked_next_seq(self.next_batch_seq) else {
+            return Err(RequestError.InternalInvariant(3))
+        }
+        let op_id = OperationId { request: id, sequence: self.next_operation_seq }
+        let comp = CompletionKey { index: builtin.lossy_to[u32](idx), generation: self.next_operation_seq }
+        let batch = BatchKey { request: id, sequence: self.next_batch_seq }
+        self.next_operation_seq = next_op
+        self.next_batch_seq = next_batch
+
+        let res = self.workers.reserve(id, op_id, comp)
+        let reservation = match res {
+            Ok(r) => r,
+            Err(we) => return Err(RequestError.Worker(we)),
+        }
+        let run_res = self.workers.dispatch(reservation, batch)
+        let running = match run_res {
+            Ok(rn) => rn,
+            Err(we) => {
+                let _ = self.workers.abort_dispatch_failure(reservation, SlotExit.DispatchFailed, now_ns)
+                return Err(RequestError.Worker(we))
+            },
+        }
+        let key = running.key
+        self.active_running_slots.push(running)
+
+        self.requests.as_mut_slice()[idx].worker_slots.push(key)
+        self.requests.as_mut_slice()[idx].start(now_ns)?
+        return Ok(key)
+    }
+
+    fn take_running_slot_for(mut self, key: SlotKey) -> Option[RunningSlot] {
+        for i in 0..self.active_running_slots.len() {
+            if self.active_running_slots[i].key == key {
+                return self.active_running_slots.swap_remove(i)
+            }
+        }
+        return None
+    }
+
+    fn release_scope_resources(mut self, idx: i64, exit: SlotExit, now_ns: i64) -> Result[void, RequestError] {
+        let req_id = self.requests[idx].id
+        // Release all attached worker slots through Draining -> Idle(g+1)
+        while self.requests[idx].worker_slots.len() > 0 {
+            let Some(key) = self.requests.as_mut_slice()[idx].worker_slots.pop() else { break }
+            if let Some(running) = self.take_running_slot_for(key) {
+                let draining = match self.workers.begin_drain(running, exit, now_ns) {
+                    Ok(d) => d,
+                    Err(we) => return Err(RequestError.Worker(we)),
+                }
+                let evidence = QuiescenceEvidence.full(req_id, key)
+                let _ = match self.workers.complete_drain_reuse(draining, evidence) {
+                    Ok(opt) => opt,
+                    Err(we) => return Err(RequestError.Worker(we)),
+                }
+            }
+        }
+        // Release snapshot lease
+        if let Some(mut lease) = self.requests[idx].snapshot {
+            let _ = self.snapshots.release_lease(mut lease)
+            self.requests.as_mut_slice()[idx].snapshot = None
+        }
+        // Release governor budget in reverse order
+        if let Some(mut budget) = self.requests[idx].budget {
+            let mut log = AdmissionAuditLog.new()
+            let _ = self.governor.release_budget(mut budget, mut log)
+            self.requests.as_mut_slice()[idx].budget = None
+        }
+        self.requests.as_mut_slice()[idx].mark_cleanup_complete()?
+        return Ok(void)
+    }
+
+    pub fn complete_request(
+        mut self,
+        id: RequestId,
+        expected_revision: RevisionId,
+        semantic_key: String,
+        codegen_key: String,
+        now_ns: i64
+    ) -> Result[u64, RequestError] {
+        let Some(idx) = self.find_request_idx(id) else {
+            return Err(RequestError.InvalidInvocation(1))
+        }
+        self.requests.as_mut_slice()[idx].begin_publishing(now_ns)?
+        let cur_rev = self.snapshots.current_revision
+        let mut gen_cursor = self.next_manifest_gen
+        let gen = self.requests.as_mut_slice()[idx].commit_and_complete(
+            expected_revision,
+            cur_rev,
+            semantic_key,
+            codegen_key,
+            mut gen_cursor,
+            now_ns
+        )?
+        self.next_manifest_gen = gen_cursor
+        self.release_scope_resources(idx, SlotExit.Success, now_ns)?
+        return Ok(gen)
+    }
+
+    pub fn cancel_request(mut self, id: RequestId, reason: CancelReason, now_ns: i64) -> CancelOutcome {
+        let Some(idx) = self.find_request_idx(id) else {
+            return CancelOutcome.UnknownRequest
+        }
+        let outcome = self.requests.as_mut_slice()[idx].request_cancel(reason, now_ns)
+        if outcome == CancelOutcome.Accepted {
+            let _ = self.release_scope_resources(idx, SlotExit.CancelRunning, now_ns)
+        }
+        return outcome
+    }
+
+    pub fn progress(self) -> HostProgress {
+        let mut active: u32 = 0
+        let mut completed: u32 = 0
+        let mut cancelled: u32 = 0
+        let mut failed: u32 = 0
+        for i in 0..self.requests.len() {
+            let st = self.requests[i].state
+            if st == RequestState.Completed {
+                completed += 1
+            } else if st == RequestState.Cancelled {
+                cancelled += 1
+            } else if st == RequestState.Failed {
+                failed += 1
+            } else {
+                active += 1
+            }
+        }
+        return HostProgress {
+            active_requests: active,
+            completed_requests: completed,
+            cancelled_requests: cancelled,
+            failed_requests: failed,
+            active_flights: self.flights.active_count(),
+            active_processes: self.supervisor.active + self.supervisor.quarantined,
+        }
+    }
+
+    pub fn begin_quiesce(mut self) -> void {
+        if self.state == ModuleState.Quiesce || self.state == ModuleState.Teardown {
+            return
+        }
+        self.accepting = false
+        self.state = ModuleState.Quiesce
+        self.governor.close_admission()
+        self.supervisor.begin_quiesce()
+        self.snapshots.close()
+        self.lsp.shutting_down = true
+        let _ = self.workers.close_and_retire_idle()
+    }
+
+    pub fn verify_teardown_gate(self) -> Result[void, ShutdownError] {
+        let p = self.progress()
+        if p.active_requests != 0 {
+            return Err(ShutdownError.StillDraining(p.active_requests))
+        }
+        if p.active_flights != 0 {
+            return Err(ShutdownError.PendingFlights(p.active_flights))
+        }
+        if !self.supervisor.is_quiescent() {
+            return Err(ShutdownError.PendingProcesses(self.supervisor.active + self.supervisor.quarantined))
+        }
+        if !self.snapshots.is_quiescent() {
+            return Err(ShutdownError.PendingLeases(self.snapshots.live_leases()))
+        }
+        if !self.workers.is_quiescent() {
+            let s = self.workers.stats()
+            return Err(ShutdownError.PendingSlots(s.reserved + s.running + s.draining))
+        }
+        if !self.governor.is_quiescent() {
+            return Err(ShutdownError.GovernorNotEmpty(self.governor.total_outstanding_grants()))
+        }
+        return Ok(void)
+    }
+
+    pub fn drain_until(self) -> ShutdownProgress {
+        match self.verify_teardown_gate() {
+            Ok(_) => return ShutdownProgress.Complete,
+            Err(_) => return ShutdownProgress.Pending,
+        }
+    }
+
+    pub fn teardown(mut self) -> Result[void, ShutdownError] {
+        if self.state != ModuleState.Quiesce {
+            return Err(ShutdownError.InvalidState)
+        }
+        self.verify_teardown_gate()?
+        self.state = ModuleState.Teardown
+        return Ok(void)
+    }
+}

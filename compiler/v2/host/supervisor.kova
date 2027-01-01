@@ -1,0 +1,720 @@
+//! SDD-01 §11 & §13: ProcessSupervisor and the five-step cancellation and
+//! quiescence protocol (SignalCancel -> CloseChannels -> GraceDeadline ->
+//! ForceTerminate -> ReapAndRelease) for Z3, LLD, CT-JIT, Runner, and external tools,
+//! plus DrainRecord telemetry.
+
+package kova.host
+
+import std.collections.{Vec}
+
+pub const DEFAULT_TERMINATE_GRACE_NS: i64 = 250000000      // 250 ms
+pub const DEFAULT_KILL_GRACE_NS: i64 = 2000000000          // 2 s
+pub const DEFAULT_ESCALATION_NS: i64 = 5000000000          // 5 s
+pub const Z3_MAX_OUTPUT_BYTES: i64 = 4194304               // 4 MiB
+pub const CT_SCRATCH_BYTES: i64 = 8388608                  // 8 MiB
+pub const CT_CODE_CACHE_BYTES: i64 = 33554432              // 32 MiB
+
+@derive(PartialEq, Eq)
+pub enum ProcessKind {
+    Z3,
+    Llvm,
+    Lld,
+    CtJit,
+    Runner,
+    Test,
+    ExternalTool,
+}
+
+@derive(PartialEq, Eq)
+pub enum ProcessState {
+    Prepared,
+    Running,
+    SignalSent,
+    ChannelsClosed,
+    GraceWaiting,
+    ForceKilled,
+    Reaped,
+    Quarantined,
+}
+
+/// Normative five-step cancellation and quiescence protocol.
+@derive(PartialEq, Eq)
+pub enum QuiescenceStep {
+    SignalCancel,
+    CloseChannels,
+    GraceDeadline,
+    ForceTerminate,
+    ReapAndRelease,
+}
+
+@derive(PartialEq, Eq)
+pub enum IsolationPolicy {
+    Tool,
+    PrivateProcessGroup,
+    ConfinedComptime,
+    ConfinedRunner,
+}
+
+@derive(PartialEq, Eq)
+pub enum ProcessError {
+    InvalidSpec,
+    CapacityExhausted,
+    UnsupportedIsolation,
+    SpawnFailed(i64),
+    IoFailed(i64),
+    DeadlineExceeded,
+    OutputLimit,
+    ProtocolViolation,
+    WrongGeneration,
+    InvalidStepOrder,
+    NotFound,
+    TreeNotQuiescent,
+    AlreadyReaped,
+    AlreadyCancelled,
+    Unresponsive,
+}
+
+pub struct ProcessLimits {
+    pub deadline_ns: i64,
+    pub terminate_grace_ns: i64,
+    pub kill_grace_ns: i64,
+    pub max_output_bytes: i64,
+    pub memory_bytes: i64,
+    pub cpu_milli: i64,
+    pub threads: u32,
+}
+
+pub fn default_limits_for(kind: ProcessKind) -> ProcessLimits {
+    match kind {
+        .Z3 => {
+            return ProcessLimits {
+                deadline_ns: 30000000000,
+                terminate_grace_ns: DEFAULT_TERMINATE_GRACE_NS,
+                kill_grace_ns: DEFAULT_KILL_GRACE_NS,
+                max_output_bytes: Z3_MAX_OUTPUT_BYTES,
+                memory_bytes: 268435456,
+                cpu_milli: 1000,
+                threads: 1,
+            }
+        },
+        .CtJit => {
+            return ProcessLimits {
+                deadline_ns: 10000000000,
+                terminate_grace_ns: DEFAULT_TERMINATE_GRACE_NS,
+                kill_grace_ns: DEFAULT_KILL_GRACE_NS,
+                max_output_bytes: Z3_MAX_OUTPUT_BYTES,
+                memory_bytes: CT_SCRATCH_BYTES + CT_CODE_CACHE_BYTES,
+                cpu_milli: 1000,
+                threads: 1,
+            }
+        },
+        .Lld => {
+            return ProcessLimits {
+                deadline_ns: 60000000000,
+                terminate_grace_ns: DEFAULT_TERMINATE_GRACE_NS,
+                kill_grace_ns: DEFAULT_KILL_GRACE_NS,
+                max_output_bytes: 16777216,
+                memory_bytes: 536870912,
+                cpu_milli: 2000,
+                threads: 4,
+            }
+        },
+        .Llvm => {
+            return ProcessLimits {
+                deadline_ns: 120000000000,
+                terminate_grace_ns: DEFAULT_TERMINATE_GRACE_NS,
+                kill_grace_ns: DEFAULT_KILL_GRACE_NS,
+                max_output_bytes: 16777216,
+                memory_bytes: 536870912,
+                cpu_milli: 2000,
+                threads: 1,
+            }
+        },
+        .Runner => {
+            return ProcessLimits {
+                deadline_ns: 60000000000,
+                terminate_grace_ns: DEFAULT_TERMINATE_GRACE_NS,
+                kill_grace_ns: DEFAULT_KILL_GRACE_NS,
+                max_output_bytes: 16777216,
+                memory_bytes: 536870912,
+                cpu_milli: 1000,
+                threads: 1,
+            }
+        },
+        .Test => {
+            return ProcessLimits {
+                deadline_ns: 60000000000,
+                terminate_grace_ns: DEFAULT_TERMINATE_GRACE_NS,
+                kill_grace_ns: DEFAULT_KILL_GRACE_NS,
+                max_output_bytes: 16777216,
+                memory_bytes: 2147483648,
+                cpu_milli: 1000,
+                threads: 1,
+            }
+        },
+        .ExternalTool => {
+            return ProcessLimits {
+                deadline_ns: 60000000000,
+                terminate_grace_ns: DEFAULT_TERMINATE_GRACE_NS,
+                kill_grace_ns: DEFAULT_KILL_GRACE_NS,
+                max_output_bytes: 16777216,
+                memory_bytes: 268435456,
+                cpu_milli: 1000,
+                threads: 1,
+            }
+        },
+    }
+}
+
+pub fn default_isolation_for(kind: ProcessKind) -> IsolationPolicy {
+    match kind {
+        .CtJit => return IsolationPolicy.ConfinedComptime,
+        .Runner => return IsolationPolicy.ConfinedRunner,
+        .Z3 => return IsolationPolicy.PrivateProcessGroup,
+        .Llvm => return IsolationPolicy.PrivateProcessGroup,
+        .Lld => return IsolationPolicy.PrivateProcessGroup,
+        .Test => return IsolationPolicy.PrivateProcessGroup,
+        .ExternalTool => return IsolationPolicy.Tool,
+    }
+}
+
+pub struct ProcessSpec {
+    pub kind: ProcessKind,
+    pub executable: String,
+    pub cwd: String,
+    pub limits: ProcessLimits,
+    pub isolation: IsolationPolicy,
+    pub confined_verified: bool,
+    pub protocol_version: u32,
+}
+
+impl ProcessSpec {
+    pub fn validate(self) -> Result[void, ProcessError] {
+        if self.executable.len() == 0 {
+            return Err(ProcessError.InvalidSpec)
+        }
+        if self.limits.terminate_grace_ns < 0 || self.limits.kill_grace_ns < 0 {
+            return Err(ProcessError.InvalidSpec)
+        }
+        if self.limits.max_output_bytes <= 0 || self.limits.memory_bytes <= 0 {
+            return Err(ProcessError.InvalidSpec)
+        }
+        // SDD-01 §11.4: CT-JIT requires verified confinement.
+        if self.kind == ProcessKind.CtJit {
+            if self.isolation != IsolationPolicy.ConfinedComptime || !self.confined_verified {
+                return Err(ProcessError.UnsupportedIsolation)
+            }
+        }
+        return Ok(void)
+    }
+}
+
+pub struct ProcessExit {
+    pub exit_code: i64,
+    pub signal: i64,
+    pub stdout_bytes: i64,
+    pub stderr_bytes: i64,
+    pub tree_cpu_ns: i64,
+    pub peak_rss_bytes: i64,
+}
+
+/// Telemetry record capturing exact 5-step cancellation & quiescence ordering.
+pub struct DrainRecord {
+    pub key: ProcessKey,
+    pub request: RequestId,
+    pub kind: ProcessKind,
+    pub stop_state: StopState,
+    pub last_step: QuiescenceStep,
+    pub steps_mask: u8,
+    pub step_order: [5]u8,
+    pub step_count: u32,
+
+    pub entered_ns: i64,
+    pub signal_cancel_ns: Option[i64],
+    pub close_channels_ns: Option[i64],
+    pub grace_deadline_ns: Option[i64],
+    pub force_terminate_ns: Option[i64],
+    pub reap_and_release_ns: Option[i64],
+    pub last_progress_ns: i64,
+
+    pub signal_sent: bool,
+    pub channels_closed: bool,
+    pub grace_expired: bool,
+    pub force_terminated: bool,
+    pub reaped: bool,
+    pub tree_quiescent: bool,
+    pub accounting_settled: bool,
+    pub quarantined: bool,
+    pub clean_exit: bool,
+
+    pub exit_code: i64,
+    pub signal_code: i64,
+    pub stdout_bytes: i64,
+    pub stderr_bytes: i64,
+    pub peak_rss_bytes: i64,
+    pub tree_cpu_ns: i64,
+}
+
+fn step_bit(step: QuiescenceStep) -> u8 {
+    match step {
+        .SignalCancel => return 1,
+        .CloseChannels => return 2,
+        .GraceDeadline => return 4,
+        .ForceTerminate => return 8,
+        .ReapAndRelease => return 16,
+    }
+}
+
+fn step_code(step: QuiescenceStep) -> u8 {
+    match step {
+        .SignalCancel => return 1,
+        .CloseChannels => return 2,
+        .GraceDeadline => return 3,
+        .ForceTerminate => return 4,
+        .ReapAndRelease => return 5,
+    }
+}
+
+impl DrainRecord {
+    pub fn new(key: ProcessKey, request: RequestId, kind: ProcessKind, now_ns: i64) -> DrainRecord {
+        return DrainRecord {
+            key: key,
+            request: request,
+            kind: kind,
+            stop_state: StopState.CancelRequested,
+            last_step: QuiescenceStep.SignalCancel,
+            steps_mask: 0,
+            step_order: [0, 0, 0, 0, 0],
+            step_count: 0,
+            entered_ns: now_ns,
+            signal_cancel_ns: None,
+            close_channels_ns: None,
+            grace_deadline_ns: None,
+            force_terminate_ns: None,
+            reap_and_release_ns: None,
+            last_progress_ns: now_ns,
+            signal_sent: false,
+            channels_closed: false,
+            grace_expired: false,
+            force_terminated: false,
+            reaped: false,
+            tree_quiescent: false,
+            accounting_settled: false,
+            quarantined: false,
+            clean_exit: false,
+            exit_code: 0,
+            signal_code: 0,
+            stdout_bytes: 0,
+            stderr_bytes: 0,
+            peak_rss_bytes: 0,
+            tree_cpu_ns: 0,
+        }
+    }
+
+    pub fn has_step(self, step: QuiescenceStep) -> bool {
+        let bit = step_bit(step)
+        return (self.steps_mask & bit) != 0
+    }
+
+    pub fn record_step(mut self, step: QuiescenceStep, now_ns: i64) -> void {
+        let bit = step_bit(step)
+        self.steps_mask = self.steps_mask | bit
+        self.last_step = step
+        self.last_progress_ns = now_ns
+        if self.step_count < 5 {
+            self.step_order[builtin.lossy_to[i64](self.step_count)] = step_code(step)
+            self.step_count += 1
+        }
+        match step {
+            .SignalCancel => {
+                self.signal_cancel_ns = Some(now_ns)
+                self.signal_sent = true
+            },
+            .CloseChannels => {
+                self.close_channels_ns = Some(now_ns)
+                self.channels_closed = true
+            },
+            .GraceDeadline => {
+                self.grace_deadline_ns = Some(now_ns)
+            },
+            .ForceTerminate => {
+                self.force_terminate_ns = Some(now_ns)
+                self.force_terminated = true
+            },
+            .ReapAndRelease => {
+                self.reap_and_release_ns = Some(now_ns)
+                self.reaped = true
+            },
+        }
+    }
+
+    /// True iff all five protocol steps ran in exact canonical order.
+    pub fn completed_full_five_steps(self) -> bool {
+        if self.step_count != 5 {
+            return false
+        }
+        return self.step_order[0] == 1 &&
+               self.step_order[1] == 2 &&
+               self.step_order[2] == 3 &&
+               self.step_order[3] == 4 &&
+               self.step_order[4] == 5 &&
+               self.reaped && self.tree_quiescent && self.accounting_settled
+    }
+}
+
+/// Request-level drain record (SDD-01 §13.2).
+pub struct RequestDrainRecord {
+    pub request: RequestId,
+    pub stop: StopState,
+    pub entered_ns: i64,
+    pub last_progress_ns: i64,
+    pub unresolved_permits: u32,
+    pub live_children: u32,
+    pub live_native_batches: u32,
+    pub live_external_operations: u32,
+    pub snapshot_leases: u32,
+    pub child_join_observed: bool,
+    pub transaction_closed: bool,
+    pub accounting_settled: bool,
+    pub quarantined: bool,
+}
+
+pub struct DrainRegistry {
+    pub records: Vec[RequestDrainRecord],
+    pub capacity: u32,
+}
+
+impl DrainRegistry {
+    pub fn new(capacity: u32) -> DrainRegistry {
+        return DrainRegistry {
+            records: Vec[RequestDrainRecord].new(),
+            capacity: capacity,
+        }
+    }
+
+    pub fn record(mut self, rec: RequestDrainRecord) -> bool {
+        for i in 0..self.records.len() {
+            if self.records[i].request == rec.request {
+                self.records.as_mut_slice()[i] = rec
+                return true
+            }
+        }
+        if builtin.lossy_to[u32](self.records.len()) >= self.capacity {
+            return false
+        }
+        self.records.push(rec)
+        return true
+    }
+
+    pub fn remove_settled(mut self, request: RequestId) -> bool {
+        for i in 0..self.records.len() {
+            if self.records[i].request == request && self.records[i].accounting_settled {
+                let _ = self.records.swap_remove(i)
+                return true
+            }
+        }
+        return false
+    }
+
+    pub fn len(self) -> i64 {
+        return self.records.len()
+    }
+}
+
+pub struct ProcessOperation {
+    pub key: ProcessKey,
+    pub operation: OperationId,
+    pub request: RequestId,
+    pub state: ProcessState,
+    pub spec: ProcessSpec,
+    pub launched_ns: i64,
+    pub cancel_reason: Option[CancelReason],
+    pub exit: Option[ProcessExit],
+    pub drain: DrainRecord,
+}
+
+pub struct ProcessSupervisor {
+    pub state: ModuleState,
+    pub host_id: HostId,
+    pub capacity: u32,
+    pub active: u32,
+    pub quarantined: u32,
+    pub next_generation: u64,
+    pub operations: Vec[ProcessOperation],
+    pub completed_drains: Vec[DrainRecord],
+}
+
+impl ProcessSupervisor {
+    pub fn create(host_id: HostId, capacity: u32) -> ProcessSupervisor {
+        return ProcessSupervisor {
+            state: ModuleState.Ready,
+            host_id: host_id,
+            capacity: capacity,
+            active: 0,
+            quarantined: 0,
+            next_generation: 1,
+            operations: Vec[ProcessOperation].new(),
+            completed_drains: Vec[DrainRecord].new(),
+        }
+    }
+
+    pub fn is_quiescent(self) -> bool {
+        return self.active == 0 && self.quarantined == 0
+    }
+
+    fn find_index(self, key: ProcessKey) -> Option[i64] {
+        for i in 0..self.operations.len() {
+            if self.operations[i].key.host == key.host && self.operations[i].key.index == key.index {
+                return Some(i)
+            }
+        }
+        return None
+    }
+
+    pub fn start(
+        mut self,
+        request: RequestId,
+        operation: OperationId,
+        spec: ProcessSpec,
+        now_ns: i64
+    ) -> Result[ProcessKey, ProcessError] {
+        if self.state != ModuleState.Ready {
+            return Err(ProcessError.InvalidSpec)
+        }
+        spec.validate()?
+        if self.active + self.quarantined >= self.capacity {
+            return Err(ProcessError.CapacityExhausted)
+        }
+        let Some(next_gen) = checked_next_seq(self.next_generation) else {
+            return Err(ProcessError.SpawnFailed(-1))
+        }
+        let gen = self.next_generation
+        self.next_generation = next_gen
+        let idx = builtin.lossy_to[u32](self.operations.len())
+        let key = ProcessKey {
+            host: self.host_id.value,
+            index: idx,
+            generation: gen,
+        }
+        let drain = DrainRecord.new(key, request, spec.kind, now_ns)
+        self.operations.push(ProcessOperation {
+            key: key,
+            operation: operation,
+            request: request,
+            state: ProcessState.Running,
+            spec: spec,
+            launched_ns: now_ns,
+            cancel_reason: None,
+            exit: None,
+            drain: drain,
+        })
+        self.active += 1
+        return Ok(key)
+    }
+
+    /// Step 1: SignalCancel
+    pub fn signal_cancel(
+        mut self,
+        key: ProcessKey,
+        reason: CancelReason,
+        now_ns: i64
+    ) -> Result[void, ProcessError] {
+        let Some(idx) = self.find_index(key) else {
+            return Err(ProcessError.NotFound)
+        }
+        if self.operations[idx].key.generation != key.generation {
+            return Err(ProcessError.WrongGeneration)
+        }
+        if self.operations[idx].state == ProcessState.Reaped {
+            return Err(ProcessError.AlreadyReaped)
+        }
+        if self.operations[idx].state != ProcessState.Running {
+            return Err(ProcessError.AlreadyCancelled)
+        }
+        self.operations.as_mut_slice()[idx].cancel_reason = Some(reason)
+        self.operations.as_mut_slice()[idx].state = ProcessState.SignalSent
+        self.operations.as_mut_slice()[idx].drain.stop_state = StopState.CancelRequested
+        self.operations.as_mut_slice()[idx].drain.entered_ns = now_ns
+        self.operations.as_mut_slice()[idx].drain.record_step(QuiescenceStep.SignalCancel, now_ns)
+        return Ok(void)
+    }
+
+    /// Step 2: CloseChannels
+    pub fn close_channels(mut self, key: ProcessKey, now_ns: i64) -> Result[void, ProcessError] {
+        let Some(idx) = self.find_index(key) else {
+            return Err(ProcessError.NotFound)
+        }
+        if self.operations[idx].key.generation != key.generation {
+            return Err(ProcessError.WrongGeneration)
+        }
+        if self.operations[idx].state != ProcessState.SignalSent {
+            return Err(ProcessError.InvalidStepOrder)
+        }
+        self.operations.as_mut_slice()[idx].state = ProcessState.ChannelsClosed
+        self.operations.as_mut_slice()[idx].drain.stop_state = StopState.ChildStopped
+        self.operations.as_mut_slice()[idx].drain.record_step(QuiescenceStep.CloseChannels, now_ns)
+        return Ok(void)
+    }
+
+    /// Step 3: GraceDeadline (checks whether terminate grace window elapsed)
+    pub fn evaluate_grace_deadline(
+        mut self,
+        key: ProcessKey,
+        now_ns: i64
+    ) -> Result[bool, ProcessError] {
+        let Some(idx) = self.find_index(key) else {
+            return Err(ProcessError.NotFound)
+        }
+        if self.operations[idx].key.generation != key.generation {
+            return Err(ProcessError.WrongGeneration)
+        }
+        let st = self.operations[idx].state
+        if st != ProcessState.ChannelsClosed && st != ProcessState.GraceWaiting {
+            return Err(ProcessError.InvalidStepOrder)
+        }
+        let sig_ns = self.operations[idx].drain.signal_cancel_ns ?? self.operations[idx].drain.entered_ns
+        let deadline = sig_ns + self.operations[idx].spec.limits.terminate_grace_ns
+        if st == ProcessState.ChannelsClosed {
+            self.operations.as_mut_slice()[idx].state = ProcessState.GraceWaiting
+            self.operations.as_mut_slice()[idx].drain.record_step(QuiescenceStep.GraceDeadline, now_ns)
+        }
+        let expired = now_ns >= deadline
+        if expired {
+            self.operations.as_mut_slice()[idx].drain.grace_expired = true
+        }
+        return Ok(expired)
+    }
+
+    /// Step 4: ForceTerminate (requires CloseChannels and elapsed GraceDeadline)
+    pub fn force_terminate(mut self, key: ProcessKey, now_ns: i64) -> Result[void, ProcessError] {
+        let Some(idx) = self.find_index(key) else {
+            return Err(ProcessError.NotFound)
+        }
+        if self.operations[idx].key.generation != key.generation {
+            return Err(ProcessError.WrongGeneration)
+        }
+        if self.operations[idx].state != ProcessState.GraceWaiting || !self.operations[idx].drain.grace_expired {
+            return Err(ProcessError.InvalidStepOrder)
+        }
+        self.operations.as_mut_slice()[idx].state = ProcessState.ForceKilled
+        self.operations.as_mut_slice()[idx].drain.record_step(QuiescenceStep.ForceTerminate, now_ns)
+        return Ok(void)
+    }
+
+    /// Step 5: ReapAndRelease (requires tree_quiescent == true; refuses release otherwise).
+    pub fn reap_and_release(
+        mut self,
+        key: ProcessKey,
+        exit: ProcessExit,
+        tree_quiescent: bool,
+        now_ns: i64
+    ) -> Result[DrainRecord, ProcessError] {
+        let Some(idx) = self.find_index(key) else {
+            return Err(ProcessError.NotFound)
+        }
+        if self.operations[idx].key.generation != key.generation {
+            return Err(ProcessError.WrongGeneration)
+        }
+        let st = self.operations[idx].state
+        if st == ProcessState.Reaped {
+            return Err(ProcessError.AlreadyReaped)
+        }
+        if st != ProcessState.ForceKilled && st != ProcessState.GraceWaiting && st != ProcessState.Quarantined {
+            return Err(ProcessError.InvalidStepOrder)
+        }
+        if !tree_quiescent {
+            return Err(ProcessError.TreeNotQuiescent)
+        }
+        let was_quarantined = st == ProcessState.Quarantined
+        self.operations.as_mut_slice()[idx].exit = Some(exit)
+        self.operations.as_mut_slice()[idx].state = ProcessState.Reaped
+        self.operations.as_mut_slice()[idx].drain.exit_code = exit.exit_code
+        self.operations.as_mut_slice()[idx].drain.signal_code = exit.signal
+        self.operations.as_mut_slice()[idx].drain.stdout_bytes = exit.stdout_bytes
+        self.operations.as_mut_slice()[idx].drain.stderr_bytes = exit.stderr_bytes
+        self.operations.as_mut_slice()[idx].drain.peak_rss_bytes = exit.peak_rss_bytes
+        self.operations.as_mut_slice()[idx].drain.tree_cpu_ns = exit.tree_cpu_ns
+        self.operations.as_mut_slice()[idx].drain.tree_quiescent = true
+        self.operations.as_mut_slice()[idx].drain.accounting_settled = true
+        self.operations.as_mut_slice()[idx].drain.stop_state = StopState.StorageReusable
+        self.operations.as_mut_slice()[idx].drain.record_step(QuiescenceStep.ReapAndRelease, now_ns)
+        if was_quarantined {
+            self.quarantined -= 1
+        } else {
+            self.active -= 1
+        }
+        let rec = self.operations[idx].drain
+        self.completed_drains.push(rec)
+        return Ok(rec)
+    }
+
+    /// Quarantine an unresponsive process whose reap window expired; retains slot & accounting.
+    pub fn mark_quarantined(mut self, key: ProcessKey, now_ns: i64) -> Result[void, ProcessError] {
+        let Some(idx) = self.find_index(key) else {
+            return Err(ProcessError.NotFound)
+        }
+        if self.operations[idx].key.generation != key.generation {
+            return Err(ProcessError.WrongGeneration)
+        }
+        let st = self.operations[idx].state
+        if st == ProcessState.Reaped {
+            return Err(ProcessError.AlreadyReaped)
+        }
+        if st == ProcessState.Quarantined {
+            return Ok(void)
+        }
+        self.operations.as_mut_slice()[idx].state = ProcessState.Quarantined
+        self.operations.as_mut_slice()[idx].drain.quarantined = true
+        self.operations.as_mut_slice()[idx].drain.last_progress_ns = now_ns
+        self.active -= 1
+        self.quarantined += 1
+        return Ok(void)
+    }
+
+    /// Normal (non-cancelled) completion with output-limit and tree-quiescence checks.
+    pub fn complete_normal(
+        mut self,
+        key: ProcessKey,
+        exit: ProcessExit,
+        tree_quiescent: bool,
+        now_ns: i64
+    ) -> Result[DrainRecord, ProcessError] {
+        let Some(idx) = self.find_index(key) else {
+            return Err(ProcessError.NotFound)
+        }
+        if self.operations[idx].key.generation != key.generation {
+            return Err(ProcessError.WrongGeneration)
+        }
+        if self.operations[idx].state != ProcessState.Running {
+            return Err(ProcessError.InvalidStepOrder)
+        }
+        if !tree_quiescent {
+            return Err(ProcessError.TreeNotQuiescent)
+        }
+        if exit.stdout_bytes + exit.stderr_bytes > self.operations[idx].spec.limits.max_output_bytes {
+            return Err(ProcessError.OutputLimit)
+        }
+        self.operations.as_mut_slice()[idx].exit = Some(exit)
+        self.operations.as_mut_slice()[idx].state = ProcessState.Reaped
+        self.operations.as_mut_slice()[idx].drain.exit_code = exit.exit_code
+        self.operations.as_mut_slice()[idx].drain.signal_code = exit.signal
+        self.operations.as_mut_slice()[idx].drain.stdout_bytes = exit.stdout_bytes
+        self.operations.as_mut_slice()[idx].drain.stderr_bytes = exit.stderr_bytes
+        self.operations.as_mut_slice()[idx].drain.peak_rss_bytes = exit.peak_rss_bytes
+        self.operations.as_mut_slice()[idx].drain.tree_cpu_ns = exit.tree_cpu_ns
+        self.operations.as_mut_slice()[idx].drain.tree_quiescent = true
+        self.operations.as_mut_slice()[idx].drain.accounting_settled = true
+        self.operations.as_mut_slice()[idx].drain.clean_exit = true
+        self.operations.as_mut_slice()[idx].drain.stop_state = StopState.StorageReusable
+        self.operations.as_mut_slice()[idx].drain.reaped = true
+        self.operations.as_mut_slice()[idx].drain.reap_and_release_ns = Some(now_ns)
+        self.active -= 1
+        let rec = self.operations[idx].drain
+        self.completed_drains.push(rec)
+        return Ok(rec)
+    }
+
+    pub fn begin_quiesce(mut self) -> void {
+        self.state = ModuleState.Quiesce
+    }
+}

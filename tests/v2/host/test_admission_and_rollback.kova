@@ -1,0 +1,422 @@
+//! SW1-Host Tests: SessionConfig invariants, EnvironmentSnapshot hygiene,
+//! ProgressBudget & AdmissionGovernor atomic admission, fault-injection across
+//! every resource dimension, and exact reverse-order rollback verification.
+
+package kova.host
+
+import std.collections.{Vec}
+
+fn make_test_config(host_val: u64, workers: u32, query_workers: u32, opt: Optimization, trace_cache: bool) -> SessionConfig {
+    let mut raw = Vec[EnvironmentEntry].new()
+    raw.push(EnvironmentEntry { name: "KOVA_STD_DIR", value: "/opt/kova/std" })
+    raw.push(EnvironmentEntry { name: "UNALLOWED_SECRET", value: "must_be_filtered" })
+    raw.push(EnvironmentEntry { name: "KOVA_OPT", value: "O1" })
+    raw.push(EnvironmentEntry { name: "KOVA_OPT", value: "O2" })
+    let env_snap = EnvironmentSnapshot.from_entries(raw.as_slice(), true)
+
+    let paths = ToolchainPaths {
+        executable: "/opt/kova/bin/kova",
+        std_dir: "/opt/kova/std",
+        runtime_archive: "/opt/kova/lib/libkova_rt.a",
+        sysroot_dir: "/opt/kova/sysroot",
+        llvm_tools_dir: "/opt/llvm/bin",
+        temporary_root: "/tmp",
+    }
+    let target = TargetConfig {
+        triple: "arm64-apple-darwin",
+        cpu: "apple-m1",
+        libc: TargetLibc.System,
+        crt: TargetCrt.Platform,
+        allocator: AllocatorMode.Auto,
+        pointer_bits: 64,
+        little_endian: true,
+        abi_digest: "abi-v1",
+    }
+    let semantic = SemanticConfig {
+        coro_mode: CoroMode.Auto,
+        require_type_openness: true,
+        share_generics: true,
+        prune_reachable: true,
+        cleanup_verify: true,
+        verify_required: false,
+        comptime_fuel: 100000,
+        proof_policy_digest: "proof-v1",
+        comptime_policy_digest: "ct-v1",
+        unsafe_policy_digest: "unsafe-v1",
+        feature_digest: "feat-v1",
+    }
+    let codegen = CodegenConfig {
+        backend: BackendMode.Auto,
+        optimization: opt,
+        partition: PartitionMode.Auto,
+        thin_lto: false,
+        icf: false,
+        debug_symbols: true,
+        sanitize_mask: 0,
+        pgo_digest: None,
+        codegen_policy_digest: "cg-v1",
+    }
+    let cache = CacheConfig {
+        mode: CacheMode.Enabled,
+        local_dir: ".kova-cache",
+        global_dir: "/tmp/kova-cache",
+        max_bytes: 1073741824,
+    }
+    let trace = TraceConfig {
+        cgu_timings: false,
+        direct_trace: false,
+        llvm_ir_trace: false,
+        cache_trace: trace_cache,
+        memory_trace: false,
+        format: OutputFormat.Agent,
+    }
+    let execution = ExecutionConfig {
+        query_workers: query_workers,
+        cgu_workers: query_workers,
+        test_workers: query_workers,
+        max_queue_items: 32,
+        max_queue_bytes: 134217728,
+        deadline_ms: Some(30000),
+        cleanup_reserve_bytes: 1048576,
+        daemon_socket: None,
+        runner_enabled: true,
+        ct_native_enabled: false,
+    }
+    let limits = HostLimits {
+        max_requests: 16,
+        max_workers: workers,
+        max_external_processes: 8,
+        max_snapshot_leases: 8,
+        max_queue_items: 32,
+        max_queue_bytes: 134217728,
+        root_soft_bytes: 402653184,
+        root_hard_bytes: 536870912,
+        max_snapshot_bytes: 67108864,
+        cleanup_bytes_per_request: 65536,
+        cleanup_records_per_request: 2,
+        terminate_grace_ns: DEFAULT_TERMINATE_GRACE_NS,
+        kill_grace_ns: DEFAULT_KILL_GRACE_NS,
+    }
+    let res = SessionConfig.build(
+        HostId { value: host_val },
+        WorkspaceId { value: 1 },
+        "digest-053",
+        "toolchain-v1",
+        "/work",
+        paths,
+        target,
+        semantic,
+        codegen,
+        cache,
+        trace,
+        execution,
+        limits,
+        move env_snap
+    )
+    match move res {
+        Ok(move cfg) => return move cfg,
+        Err(_) => {
+            assert(false)
+            return make_test_config(host_val, workers, query_workers, opt, trace_cache)
+        },
+    }
+}
+
+fn make_small_limits() -> HostLimits {
+    return HostLimits {
+        max_requests: 4,
+        max_workers: 4,
+        max_external_processes: 3,
+        max_snapshot_leases: 4,
+        max_queue_items: 4,
+        max_queue_bytes: 16384,
+        root_soft_bytes: 8000,
+        root_hard_bytes: 10000,
+        max_snapshot_bytes: 65536,
+        cleanup_bytes_per_request: 1024,
+        cleanup_records_per_request: 2,
+        terminate_grace_ns: DEFAULT_TERMINATE_GRACE_NS,
+        kill_grace_ns: DEFAULT_KILL_GRACE_NS,
+    }
+}
+
+@test("session_config_env_snapshot_and_fingerprint_invariance")
+fn test_session_config_and_fingerprints() {
+    let cfg_a = make_test_config(1, 8, 2, Optimization.O2, false)
+    let cfg_b = make_test_config(1, 8, 8, Optimization.O2, true)
+    let cfg_c = make_test_config(1, 8, 2, Optimization.O3, false)
+
+    // Environment allowlist filtering, sorting, and last-wins deduplication.
+    assert_eq(cfg_a.env_snapshot.len(), 2)
+    assert(cfg_a.env_snapshot.lookup("UNALLOWED_SECRET").is_none())
+    assert(cfg_a.env_snapshot.lookup("KOVA_OPT") == Some("O2"))
+    assert(cfg_a.env_snapshot.lookup("KOVA_STD_DIR") == Some("/opt/kova/std"))
+    assert(cfg_a.env_snapshot.entries[0].name == "KOVA_OPT")
+    assert(cfg_a.env_snapshot.entries[1].name == "KOVA_STD_DIR")
+
+    // ExecutionPolicy (worker count, trace flags) MUST NOT perturb semantic/codegen keys.
+    assert(cfg_a.semantic_key == cfg_b.semantic_key)
+    assert(cfg_a.codegen_key == cfg_b.codegen_key)
+
+    // Optimization change preserves semantic_key but updates codegen_key.
+    assert(cfg_a.semantic_key == cfg_c.semantic_key)
+    assert(cfg_a.codegen_key != cfg_c.codegen_key)
+
+    // Reject cpu=native before fingerprinting (SDD-01 §6.4).
+    let mut bad_target = cfg_a.target
+    bad_target.cpu = "native"
+    let bad_res = SessionConfig.build(
+        HostId { value: 1 },
+        WorkspaceId { value: 1 },
+        "digest-053",
+        "toolchain-v1",
+        "/work",
+        cfg_a.paths,
+        bad_target,
+        cfg_a.semantic,
+        cfg_a.codegen,
+        cfg_a.cache,
+        cfg_a.trace,
+        cfg_a.execution,
+        cfg_a.limits,
+        EnvironmentSnapshot.empty()
+    )
+    assert(bad_res.is_err())
+}
+
+@test("command_adt_singleflight_eligibility_and_lanes")
+fn test_command_adt_rules() {
+    let build_cmd = Command.Build(BuildCommand {
+        inputs: Vec[String].new(),
+        output: Some("out"),
+        kind: BuildKind.Executable,
+        workspace: false,
+        all_targets: false,
+        syntax_only: false,
+    })
+    let check_cmd = Command.Check(CheckCommand {
+        inputs: Vec[String].new(),
+        workspace: true,
+        syntax_only: false,
+    })
+    let test_cmd = Command.Test(TestCommand {
+        inputs: Vec[String].new(),
+        filters: Vec[String].new(),
+        discover: false,
+        affected: false,
+        dry_run: false,
+        execution_timeout_ms: None,
+        command_deadline_ms: None,
+        shard_index: 0,
+        shard_count: 1,
+    })
+    let run_cmd = Command.Run(RunCommand {
+        inputs: Vec[String].new(),
+        arguments: Vec[String].new(),
+        hot_reload: false,
+    })
+    let verify_cmd = Command.Verify(VerifyCommand {
+        inputs: Vec[String].new(),
+        solver: Some("z3"),
+        timeout_ms: 5000,
+        function_filter: None,
+        require_proof: true,
+        reconcile: false,
+    })
+    let daemon_cmd = Command.Daemon(DaemonCommand {
+        operation: DaemonOperation.Status,
+        socket: "/tmp/kova.sock",
+        idle_seconds: 60,
+        session: None,
+    })
+    let lsp_cmd = Command.Lsp(LspCommand {
+        workspace_root: "/work",
+        trace_lsp: false,
+    })
+    let query_cmd = Command.Query(QueryCommand {
+        symbol: "std.collections.Vec",
+        workspace: None,
+        reindex: false,
+        update_fingerprints: false,
+    })
+
+    assert(command_kind_name(build_cmd) == "build")
+    assert(command_kind_name(check_cmd) == "check")
+    assert(command_kind_name(test_cmd) == "test")
+    assert(command_kind_name(run_cmd) == "run")
+    assert(command_kind_name(verify_cmd) == "verify")
+    assert(command_kind_name(daemon_cmd) == "daemon")
+    assert(command_kind_name(lsp_cmd) == "lsp")
+    assert(command_kind_name(query_cmd) == "query")
+
+    assert(!command_is_singleflight_eligible(build_cmd))
+    assert(command_is_singleflight_eligible(check_cmd))
+    assert(!command_is_singleflight_eligible(test_cmd))
+    assert(!command_is_singleflight_eligible(run_cmd))
+    assert(command_is_singleflight_eligible(verify_cmd))
+    assert(!command_is_singleflight_eligible(daemon_cmd))
+    assert(!command_is_singleflight_eligible(lsp_cmd))
+    assert(command_is_singleflight_eligible(query_cmd))
+
+    assert(command_default_lane(query_cmd) == Lane.Interactive)
+    assert(command_default_lane(lsp_cmd) == Lane.Interactive)
+    assert(command_default_lane(check_cmd) == Lane.Diagnostics)
+    assert(command_default_lane(build_cmd) == Lane.Build)
+    assert(command_default_lane(verify_cmd) == Lane.Verify)
+    assert(command_default_lane(test_cmd) == Lane.Test)
+}
+
+@test("admission_fault_injection_exact_reverse_order_rollback_every_dimension")
+fn test_fault_injection_all_dimensions() {
+    let mut gov = AdmissionGovernor.from_limits(make_small_limits())
+    let baseline = gov.snapshot()
+    assert(gov.is_quiescent())
+
+    let mut faults = Vec[AdmissionFaultPoint].new()
+    faults.push(AdmissionFaultPoint.FailMemory)
+    faults.push(AdmissionFaultPoint.FailWorkers)
+    faults.push(AdmissionFaultPoint.FailChildProcesses)
+    faults.push(AdmissionFaultPoint.FailSnapshotLeases)
+    faults.push(AdmissionFaultPoint.FailCpu)
+    faults.push(AdmissionFaultPoint.FailQueueItems)
+    faults.push(AdmissionFaultPoint.FailQueueBytes)
+    faults.push(AdmissionFaultPoint.FailCleanupBytes)
+    faults.push(AdmissionFaultPoint.FailCleanupRecords)
+    faults.push(AdmissionFaultPoint.FailTimer)
+    faults.push(AdmissionFaultPoint.FailGroup)
+    faults.push(AdmissionFaultPoint.FailPreCommitCancel)
+    faults.push(AdmissionFaultPoint.FailStaleEpoch)
+    faults.push(AdmissionFaultPoint.FailDeadlineExpired)
+
+    let spec = BudgetSpec {
+        lane: Lane.Build,
+        memory_bytes: 2000,
+        workers: 2,
+        child_processes: 1,
+        snapshot_leases: 2,
+        cpu_milli: 2000,
+        queue_items: 1,
+        queue_bytes: 2048,
+        cleanup_bytes: 512,
+        cleanup_records: 1,
+        absolute_deadline_ns: 5000000000,
+        group_id: 77,
+    }
+    let mut log = AdmissionAuditLog.new()
+    for i in 0..faults.len() {
+        let req = RequestId { host: 1, sequence: builtin.lossy_to[u64](i + 1) }
+        let res = gov.try_admit(req, spec, gov.epoch, 1000, faults[i], mut log)
+        assert(res.is_err())
+        assert(log.is_exact_reverse_rollback())
+        assert(gov.snapshot() == baseline)
+        assert_eq(gov.total_outstanding_grants(), 0)
+    }
+    assert_eq(gov.rollback_count, 14)
+
+    // After 14 rolled-back admissions, a clean full admission must succeed and release cleanly.
+    let ok_req = RequestId { host: 1, sequence: 99 }
+    let ok_res = gov.try_admit(ok_req, spec, gov.epoch, 1000, AdmissionFaultPoint.None, mut log)
+    assert(ok_res.is_ok())
+    assert(log.committed)
+    assert_eq(log.acquired.len(), 11)
+    assert(gov.is_group_held(77))
+
+    // Second request trying to hold same exclusive group must fail and roll back cleanly.
+    let pre_busy = gov.snapshot()
+    let mut busy_log = AdmissionAuditLog.new()
+    let busy_res = gov.try_admit(RequestId { host: 1, sequence: 100 }, spec, gov.epoch, 1000, AdmissionFaultPoint.None, mut busy_log)
+    assert(match busy_res { Err(e) => e == AdmissionError.GroupBusy, _ => false })
+    assert(busy_log.is_exact_reverse_rollback())
+    assert(gov.snapshot() == pre_busy)
+
+    // Release first budget in exact reverse order and verify zero leaked grants.
+    let mut budget = match ok_res {
+        Ok(b) => b,
+        Err(_) => { assert(false); return },
+    }
+    assert(gov.release_budget(mut budget, mut log))
+    assert(log.is_exact_reverse_release())
+    // Double release must be rejected.
+    assert(!gov.release_budget(mut budget, mut log))
+    assert(gov.snapshot() == baseline)
+    assert(gov.is_quiescent())
+}
+
+@test("admission_draining_and_quarantined_accounting_remain_visible")
+fn test_draining_quarantined_visibility_and_waiters() {
+    let mut gov = AdmissionGovernor.from_limits(make_small_limits())
+    let spec = BudgetSpec {
+        lane: Lane.Build,
+        memory_bytes: 6000,
+        workers: 3,
+        child_processes: 2,
+        snapshot_leases: 2,
+        cpu_milli: 3000,
+        queue_items: 1,
+        queue_bytes: 4096,
+        cleanup_bytes: 512,
+        cleanup_records: 1,
+        absolute_deadline_ns: 0,
+        group_id: 0,
+    }
+    let mut log = AdmissionAuditLog.new()
+    let r1 = gov.try_admit(RequestId { host: 1, sequence: 1 }, spec, gov.epoch, 100, AdmissionFaultPoint.None, mut log)
+    let mut b1 = match r1 { Ok(b) => b, Err(_) => { assert(false); return } }
+
+    // Move b1 into draining: capacity MUST remain reserved!
+    assert(gov.move_to_draining(mut b1))
+    assert_eq(gov.memory_committed, 0)
+    assert_eq(gov.memory_draining, 6000)
+    assert_eq(gov.free_memory(), 4000)
+
+    let pre = gov.snapshot()
+    let too_big = BudgetSpec {
+        lane: Lane.Build,
+        memory_bytes: 5000,
+        workers: 1,
+        child_processes: 1,
+        snapshot_leases: 1,
+        cpu_milli: 1000,
+        queue_items: 1,
+        queue_bytes: 4096,
+        cleanup_bytes: 512,
+        cleanup_records: 1,
+        absolute_deadline_ns: 0,
+        group_id: 0,
+    }
+    let mut fail_log = AdmissionAuditLog.new()
+    let mem_res = gov.try_admit(RequestId { host: 1, sequence: 2 }, too_big, gov.epoch, 100, AdmissionFaultPoint.None, mut fail_log)
+    assert(match mem_res { Err(e) => e == AdmissionError.MemoryUnavailable, _ => false })
+    assert(fail_log.is_exact_reverse_rollback())
+    assert(gov.snapshot() == pre)
+
+    // Escalate draining -> quarantined: STILL reserved!
+    assert(gov.move_to_quarantined(mut b1))
+    assert_eq(gov.memory_draining, 0)
+    assert_eq(gov.memory_quarantined, 6000)
+    assert_eq(gov.free_memory(), 4000)
+
+    // Only explicit release returns capacity to free.
+    assert(gov.release_budget(mut b1, mut log))
+    assert(gov.is_quiescent())
+    assert_eq(gov.free_memory(), 10000)
+
+    // Waiter fairness: priority first, FIFO sequence tie-break.
+    assert(gov.enqueue_waiter(RequestId { host: 1, sequence: 10 }, Lane.Build, 100, 0))
+    assert(gov.enqueue_waiter(RequestId { host: 1, sequence: 11 }, Lane.Interactive, 101, 0))
+    assert(gov.enqueue_waiter(RequestId { host: 1, sequence: 12 }, Lane.Interactive, 102, 0))
+    assert(gov.enqueue_waiter(RequestId { host: 1, sequence: 13 }, Lane.Maintenance, 103, 0))
+
+    let w1 = gov.pop_next_waiter()
+    assert(w1.is_some())
+    if let Some(w) = w1 { assert(w.request.sequence == 11) }
+    let w2 = gov.pop_next_waiter()
+    assert(w2.is_some())
+    if let Some(w) = w2 { assert(w.request.sequence == 12) }
+    assert(gov.cancel_waiter(RequestId { host: 1, sequence: 13 }))
+    let w3 = gov.pop_next_waiter()
+    assert(w3.is_some())
+    if let Some(w) = w3 { assert(w.request.sequence == 10) }
+    assert(gov.pop_next_waiter().is_none())
+    assert(gov.is_quiescent())
+}

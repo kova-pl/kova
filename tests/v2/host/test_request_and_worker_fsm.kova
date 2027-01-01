@@ -1,0 +1,400 @@
+//! SW1-Host Tests: Exhaustive RequestState 7x7 FSM, Snapshot pinning & backpressure,
+//! atomic PublicationTransaction, WorkerSlot 6x6 FSM, separate reserve-failure vs
+//! dispatch-failure cleanup, ABA generation rejection, and 10,000 cancelled request
+//! cycles with zero leaks.
+
+package kova.host
+
+import std.collections.{Vec}
+
+fn test_host_config(workers: u32, max_requests: u32) -> SessionConfig {
+    let paths = ToolchainPaths {
+        executable: "/opt/kova/bin/kova",
+        std_dir: "/opt/kova/std",
+        runtime_archive: "/opt/kova/lib/libkova_rt.a",
+        sysroot_dir: "/opt/kova/sysroot",
+        llvm_tools_dir: "/opt/llvm/bin",
+        temporary_root: "/tmp",
+    }
+    let target = TargetConfig {
+        triple: "arm64-apple-darwin",
+        cpu: "apple-m1",
+        libc: TargetLibc.System,
+        crt: TargetCrt.Platform,
+        allocator: AllocatorMode.Auto,
+        pointer_bits: 64,
+        little_endian: true,
+        abi_digest: "abi-v1",
+    }
+    let semantic = SemanticConfig {
+        coro_mode: CoroMode.Auto,
+        require_type_openness: true,
+        share_generics: true,
+        prune_reachable: true,
+        cleanup_verify: true,
+        verify_required: false,
+        comptime_fuel: 100000,
+        proof_policy_digest: "proof-v1",
+        comptime_policy_digest: "ct-v1",
+        unsafe_policy_digest: "unsafe-v1",
+        feature_digest: "feat-v1",
+    }
+    let codegen = CodegenConfig {
+        backend: BackendMode.Auto,
+        optimization: Optimization.O2,
+        partition: PartitionMode.Auto,
+        thin_lto: false,
+        icf: false,
+        debug_symbols: false,
+        sanitize_mask: 0,
+        pgo_digest: None,
+        codegen_policy_digest: "cg-v1",
+    }
+    let cache = CacheConfig {
+        mode: CacheMode.Enabled,
+        local_dir: ".kova-cache",
+        global_dir: "/tmp/kova-cache",
+        max_bytes: 1073741824,
+    }
+    let trace = TraceConfig {
+        cgu_timings: false,
+        direct_trace: false,
+        llvm_ir_trace: false,
+        cache_trace: false,
+        memory_trace: false,
+        format: OutputFormat.Agent,
+    }
+    let execution = ExecutionConfig {
+        query_workers: workers,
+        cgu_workers: workers,
+        test_workers: workers,
+        max_queue_items: 32,
+        max_queue_bytes: 134217728,
+        deadline_ms: None,
+        cleanup_reserve_bytes: 65536,
+        daemon_socket: None,
+        runner_enabled: false,
+        ct_native_enabled: false,
+    }
+    let limits = HostLimits {
+        max_requests: max_requests,
+        max_workers: workers,
+        max_external_processes: 8,
+        max_snapshot_leases: 8,
+        max_queue_items: 32,
+        max_queue_bytes: 134217728,
+        root_soft_bytes: 402653184,
+        root_hard_bytes: 536870912,
+        max_snapshot_bytes: 67108864,
+        cleanup_bytes_per_request: 65536,
+        cleanup_records_per_request: 2,
+        terminate_grace_ns: DEFAULT_TERMINATE_GRACE_NS,
+        kill_grace_ns: DEFAULT_KILL_GRACE_NS,
+    }
+    match SessionConfig.build(
+        HostId { value: 1 },
+        WorkspaceId { value: 1 },
+        "digest-053",
+        "toolchain-v1",
+        "/work",
+        paths,
+        target,
+        semantic,
+        codegen,
+        cache,
+        trace,
+        execution,
+        limits,
+        EnvironmentSnapshot.empty()
+    ) {
+        Ok(move c) => return move c,
+        Err(_) => {
+            assert(false)
+            return test_host_config(workers, max_requests)
+        },
+    }
+}
+
+@test("request_state_exhaustive_7x7_transition_matrix")
+fn test_request_fsm_matrix() {
+    let mut states = Vec[RequestState].new()
+    states.push(RequestState.Created)
+    states.push(RequestState.Admitted)
+    states.push(RequestState.Running)
+    states.push(RequestState.Publishing)
+    states.push(RequestState.Completed)
+    states.push(RequestState.Cancelled)
+    states.push(RequestState.Failed)
+
+    let mut allowed_count: i64 = 0
+    for i in 0..states.len() {
+        for j in 0..states.len() {
+            let from = states[i]
+            let to = states[j]
+            let expected =
+                (from == RequestState.Created && (to == RequestState.Admitted || to == RequestState.Cancelled || to == RequestState.Failed)) ||
+                (from == RequestState.Admitted && (to == RequestState.Running || to == RequestState.Cancelled || to == RequestState.Failed)) ||
+                (from == RequestState.Running && (to == RequestState.Publishing || to == RequestState.Cancelled || to == RequestState.Failed)) ||
+                (from == RequestState.Publishing && (to == RequestState.Completed || to == RequestState.Cancelled || to == RequestState.Failed))
+            let actual = request_transition_allowed(from, to)
+            assert_eq(actual, expected)
+            if actual { allowed_count += 1 }
+        }
+    }
+    // 4 non-terminal states x 3 valid outgoing edges each = 12 legal edges.
+    assert_eq(allowed_count, 12)
+}
+
+@test("snapshot_pinning_backpressure_and_atomic_publication")
+fn test_snapshot_backpressure_and_publication() {
+    let ws = WorkspaceId { value: 1 }
+    let mut slot = SnapshotSlot.new(ws, 2, 200)
+    let r1 = RevisionId { workspace: ws, sequence: 1 }
+    let r2 = RevisionId { workspace: ws, sequence: 2 }
+    let r3 = RevisionId { workspace: ws, sequence: 3 }
+    let r4 = RevisionId { workspace: ws, sequence: 4 }
+    let req1 = RequestId { host: 1, sequence: 1 }
+
+    // Publish rev 1 and pin a reader lease.
+    assert(slot.try_publish(r1, "d1", 100).is_ok())
+    let lease_res = slot.acquire_lease(req1, r1)
+    assert(lease_res.is_ok())
+    let mut lease1 = match lease_res { Ok(l) => l, Err(_) => { assert(false); return } }
+    assert_eq(slot.live_leases(), 1)
+
+    // Publish rev 2 succeeds (total retained = 200 == max).
+    assert(slot.try_publish(r2, "d2", 100).is_ok())
+    // Stale lease request for rev 1 must fail.
+    assert(slot.acquire_lease(RequestId { host: 1, sequence: 2 }, r1).is_err())
+
+    // Rev 3 hits backpressure because rev 1 is still pinned!
+    assert(slot.try_publish(r3, "d3", 100) == Err(PublicationError.Backpressure))
+    // Rev 4 coalesces over rev 3 while backpressure persists.
+    assert(slot.try_publish(r4, "d4", 100) == Err(PublicationError.Backpressure))
+    if let Some(edit) = slot.pending_edit {
+        assert_eq(edit.revision.sequence, 4)
+    } else {
+        assert(false)
+    }
+
+    // Releasing lease1 frees retired rev 1 and rev 2 (Wait: rev 2 is current, rev 1 reclaimed).
+    assert(slot.release_lease(mut lease1))
+    assert_eq(slot.live_leases(), 0)
+    let retried = slot.retry_pending_edit()
+    assert(retried.is_ok())
+    assert_eq(slot.current_revision.sequence, 4)
+
+    // Atomic PublicationTransaction: reject invalid candidates, abort on cancel, linearize on commit.
+    let mut tx = PublicationTransaction.open(req1)
+    let c1 = tx.add_candidate(PublicationCandidate {
+        artifact: ArtifactId.invalid(),
+        digest: "abc",
+        owner_valid: true,
+        range_valid: true,
+        proof_valid: true,
+    })
+    assert(match c1 { Err(e) => e == PublicationError.InvalidOwner, _ => false })
+    let c2 = tx.add_candidate(PublicationCandidate {
+        artifact: ArtifactId { domain: 2, slot: 0, generation: 1 },
+        digest: "abc",
+        owner_valid: true,
+        range_valid: true,
+        proof_valid: false,
+    })
+    assert(match c2 { Err(e) => e == PublicationError.InvalidProof, _ => false })
+    assert(tx.add_candidate(PublicationCandidate {
+        artifact: ArtifactId { domain: 2, slot: 0, generation: 1 },
+        digest: "sha256-ok",
+        owner_valid: true,
+        range_valid: true,
+        proof_valid: true,
+    }).is_ok())
+    assert(tx.prepare(r4, r4, "sem:1", "cg:1", false).is_ok())
+    // Cancel wins before commit.
+    let mut gen: u64 = 1
+    assert(tx.commit(mut gen, true) == Err(PublicationError.Cancelled))
+    assert(tx.state == PublicationState.Aborted)
+    assert_eq(gen, 1)
+
+    // Successful commit advances manifest_generation monotonically.
+    let mut tx2 = PublicationTransaction.open(req1)
+    assert(tx2.prepare(r4, r4, "sem:1", "cg:1", false).is_ok())
+    assert(tx2.commit(mut gen, false) == Ok(1))
+    assert_eq(gen, 2)
+    assert(tx2.state == PublicationState.Committed)
+}
+
+@test("worker_slot_fsm_reserve_vs_dispatch_failure_and_aba_rejection")
+fn test_worker_slot_lifecycle_and_aba() {
+    // Exhaustive 6x6 slot transition matrix.
+    let mut states = Vec[SlotState].new()
+    states.push(SlotState.Idle)
+    states.push(SlotState.Reserved)
+    states.push(SlotState.Running)
+    states.push(SlotState.Draining)
+    states.push(SlotState.Retired)
+    states.push(SlotState.Faulted)
+
+    for i in 0..states.len() {
+        for j in 0..states.len() {
+            let from = states[i]
+            let to = states[j]
+            let expected =
+                (from == SlotState.Idle && (to == SlotState.Reserved || to == SlotState.Retired)) ||
+                (from == SlotState.Reserved && (to == SlotState.Running || to == SlotState.Draining || to == SlotState.Faulted)) ||
+                (from == SlotState.Running && (to == SlotState.Draining || to == SlotState.Faulted)) ||
+                (from == SlotState.Draining && (to == SlotState.Idle || to == SlotState.Retired || to == SlotState.Faulted))
+            assert_eq(slot_transition_allowed(from, to), expected)
+        }
+    }
+
+    let pool_res = WorkerSlotPool.create(42, 2, 1048576)
+    assert(pool_res.is_ok())
+    let mut pool = match move pool_res { Ok(move p) => move p, Err(_) => { assert(false); return } }
+    assert(pool.invariants_hold())
+
+    let req1 = RequestId { host: 42, sequence: 1 }
+    let req2 = RequestId { host: 42, sequence: 2 }
+    let op1 = OperationId { request: req1, sequence: 1 }
+    let comp1 = CompletionKey { index: 0, generation: 1 }
+    let batch1 = BatchKey { request: req1, sequence: 1 }
+
+    // Path A: reserve failure leaves slot Idle, generation unchanged (1), no worker cleanup.
+    let wrong_pool = SlotKey { pool: 99, index: 0, generation: 1 }
+    let wp_res = pool.reserve_specific(wrong_pool, req1, op1, comp1)
+    assert(match wp_res { Err(e) => e == WorkerError.WrongPool, _ => false })
+    let rf = pool.record_reserve_failure_cleanup()
+    assert(rf.authority_returned == ReleaseAuthority.Source)
+    assert(!rf.generation_bumped)
+    assert(!rf.worker_cleanup_invoked)
+    assert_eq(pool.slots[0].generation, 1)
+    assert(pool.slots[0].state == SlotState.Idle)
+
+    // Reserve slot 0 (gen 1) and verify double-claim is rejected.
+    let res1 = pool.reserve_specific(SlotKey { pool: 42, index: 0, generation: 1 }, req1, op1, comp1)
+    assert(res1.is_ok())
+    let r1 = match res1 { Ok(r) => r, Err(_) => { assert(false); return } }
+    let dc_res = pool.reserve_specific(r1.key, req2, OperationId { request: req2, sequence: 1 }, comp1)
+    assert(match dc_res { Err(e) => e == WorkerError.NotIdle, _ => false })
+
+    // Path B: dispatch failure transitions Reserved -> Draining -> Idle(gen=2),
+    // invoking worker cleanup and returning authority to Source.
+    let df_res = pool.abort_dispatch_failure(r1, SlotExit.DispatchFailed, 500)
+    assert(df_res.is_ok())
+    let df = match df_res { Ok(d) => d, Err(_) => { assert(false); return } }
+    assert(df.authority_returned == ReleaseAuthority.Source)
+    assert(df.generation_bumped)
+    assert(df.worker_cleanup_invoked)
+    assert_eq(pool.slots[0].generation, 2)
+    assert(pool.slots[0].state == SlotState.Idle)
+
+    // ABA rejection: old generation 1 key MUST be rejected!
+    let aba_res = pool.reserve_specific(SlotKey { pool: 42, index: 0, generation: 1 }, req2, op1, comp1)
+    assert(match aba_res { Err(e) => e == WorkerError.StaleGeneration, _ => false })
+
+    // Normal full cycle on gen 2, verify borrower & external writer block reclaim.
+    let r2_res = pool.reserve_specific(SlotKey { pool: 42, index: 0, generation: 2 }, req2, op1, comp1)
+    assert(r2_res.is_ok())
+    let r2 = match r2_res { Ok(r) => r, Err(_) => { assert(false); return } }
+    let run2_res = pool.dispatch(r2, batch1)
+    assert(run2_res.is_ok())
+    let run2 = match run2_res { Ok(rn) => rn, Err(_) => { assert(false); return } }
+    assert(pool.slots[0].state == SlotState.Running)
+    assert(pool.invariants_hold())
+
+    let dr2_res = pool.begin_drain(run2, SlotExit.Success, 900)
+    assert(dr2_res.is_ok())
+    let dr2 = match dr2_res { Ok(d) => d, Err(_) => { assert(false); return } }
+    assert(pool.slots[0].state == SlotState.Draining)
+
+    let ev_full = QuiescenceEvidence.full(req2, dr2.key)
+    assert(pool.record_borrower_enter(dr2.key).is_ok())
+    assert(pool.complete_drain_reuse(dr2, ev_full) == Err(WorkerError.OutstandingBorrow))
+    assert(pool.record_borrower_exit(dr2.key).is_ok())
+
+    assert(pool.record_external_writer_enter(dr2.key).is_ok())
+    assert(pool.complete_drain_reuse(dr2, ev_full) == Err(WorkerError.OutstandingExternalWrite))
+    assert(pool.record_external_writer_exit(dr2.key).is_ok())
+
+    let mut ev_incomplete = ev_full
+    ev_incomplete.storage_reset = false
+    assert(pool.complete_drain_reuse(dr2, ev_incomplete) == Err(WorkerError.UnresolvedCleanup))
+
+    // Retire permanently -> state Retired, generation bumped 2 -> 3.
+    assert(pool.complete_drain_retire(dr2, ev_full).is_ok())
+    assert(pool.slots[0].state == SlotState.Retired)
+    assert_eq(pool.slots[0].generation, 3)
+    let ret_res = pool.reserve_specific(SlotKey { pool: 42, index: 0, generation: 3 }, req1, op1, comp1)
+    assert(match ret_res { Err(e) => e == WorkerError.AlreadyRetired, _ => false })
+
+    // Slot 1: mark Faulted -> permanent Faulted state with generation bump.
+    let s1_res = pool.reserve_specific(SlotKey { pool: 42, index: 1, generation: 1 }, req1, op1, comp1)
+    assert(s1_res.is_ok())
+    let s1 = match s1_res { Ok(r) => r, Err(_) => { assert(false); return } }
+    assert(pool.mark_faulted(s1.key, req1).is_ok())
+    assert(pool.slots[1].state == SlotState.Faulted)
+    assert_eq(pool.slots[1].generation, 2)
+    let flt_res = pool.reserve_specific(SlotKey { pool: 42, index: 1, generation: 2 }, req1, op1, comp1)
+    assert(match flt_res { Err(e) => e == WorkerError.AlreadyFaulted, _ => false })
+    assert(pool.invariants_hold())
+    assert(pool.is_quiescent())
+
+    // Generation saturation at U64_MAX retires slot without wrapping.
+    let mut sat_ctrl = SlotControl.initial(7, 0)
+    sat_ctrl.generation = U64_MAX
+    sat_ctrl.state = SlotState.Draining
+    sat_ctrl.owner = Some(req1)
+    let sat_key = SlotKey { pool: 7, index: 0, generation: U64_MAX }
+    let sat_out = release_control(mut sat_ctrl, QuiescenceEvidence.full(req1, sat_key), false)
+    assert(sat_out == Ok(None))
+    assert(sat_ctrl.state == SlotState.Retired)
+    assert_eq(sat_ctrl.generation, U64_MAX)
+}
+
+@test("ten_thousand_cancelled_request_cycles_zero_leaks")
+fn test_10000_cancelled_requests_zero_leaks() {
+    let cfg = test_host_config(4, 16)
+    let host_res = CompilerHost.create(move cfg)
+    assert(host_res.is_ok())
+    let mut host = match move host_res { Ok(move h) => move h, Err(_) => { assert(false); return } }
+
+    let ws = WorkspaceId { value: 1 }
+    let rev = RevisionId { workspace: ws, sequence: 1 }
+    assert(host.snapshots.try_publish(rev, "d1", 1024).is_ok())
+
+    let spec = BudgetSpec.standard(1024, 1, 0, 1)
+    for i in 0..10000 {
+        let inv = Invocation {
+            command: Command.Check(CheckCommand {
+                inputs: Vec[String].new(),
+                workspace: true,
+                syntax_only: false,
+            }),
+            cwd: "/work",
+            format: OutputFormat.Agent,
+            workspace: ws,
+            input_revision: Some(rev),
+        }
+        let now_ns: i64 = i * 100
+        let id_res = host.submit(move inv, spec, now_ns)
+        let req_id = match id_res { Ok(id) => id, Err(_) => { assert(false); return } }
+        assert(host.pin_request(req_id, rev).is_ok())
+        assert(host.start_request(req_id, now_ns + 10).is_ok())
+        assert(host.cancel_request(req_id, CancelReason.ClientRequest, now_ns + 20) == CancelOutcome.Accepted)
+        // Double cancel is idempotent and returns AlreadyRequested.
+        assert(host.cancel_request(req_id, CancelReason.ClientRequest, now_ns + 21) == CancelOutcome.AlreadyRequested)
+        // Bound request history list so 10k cycles stay constant-memory.
+        let _ = host.requests.pop()
+    }
+
+    assert(host.governor.is_quiescent())
+    assert(host.snapshots.is_quiescent())
+    assert(host.workers.invariants_hold())
+    assert(host.workers.is_quiescent())
+    assert_eq(host.workers.slots[0].generation, 10001)
+
+    host.begin_quiesce()
+    assert(host.drain_until() == ShutdownProgress.Complete)
+    assert(host.teardown().is_ok())
+    assert(host.state == ModuleState.Teardown)
+}
