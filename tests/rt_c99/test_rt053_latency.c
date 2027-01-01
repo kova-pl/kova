@@ -34,7 +34,15 @@ int main(void) {
     kova_worker_diag_t* d = kova_latency_create(12);
     assert(d && !kova_latency_begin(d, 1, 0, 0));
     assert(!kova_latency_configure(d, 21) && !kova_latency_configure(d, 32));
+    assert(kova_latency_configure(d, UINT32_MAX));
+    assert(kova_latency_snapshot(d, &totals, false) && !totals.samples);
+#ifdef KOVA_RT_TEST_HOOKS
+    assert(!kova_latency_has_storage(d));
+#endif
     assert(kova_latency_configure(d, 2));
+#ifdef KOVA_RT_TEST_HOOKS
+    assert(kova_latency_has_storage(d));
+#endif
     for (unsigned n = 0; n < 3; ++n) assert(!kova_latency_begin(d, 1, 0, n));
     kova_latency_sample_t* s = kova_latency_begin(d, 1, 42, 17);
     assert(s && s->owner == 12 && s->task_id == 42 && s->generation == 17);
@@ -76,6 +84,11 @@ int main(void) {
         unsigned duration = m < 7 ? 10 : m == 7 ? 60 : 70;
         assert(totals.bins[7][m][kova_latency_bin(duration)] == totals.samples);
     }
+    s = kova_latency_begin(d, 1, 42, 18);
+    assert(s && kova_latency_configure(d, UINT32_MAX));
+    assert(!kova_latency_begin(d, 1, 42, 19));
+    assert(kova_latency_snapshot(d, &totals, true) && totals.samples == 40000);
     kova_latency_release(d);
+    kova_latency_finish(s, true); // Last reference survives worker teardown.
     return 0;
 }
