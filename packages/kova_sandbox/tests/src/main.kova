@@ -1,0 +1,169 @@
+package main
+
+import kova_sandbox.policy.{
+    SandboxPolicy,
+    SandboxCapabilities,
+    SandboxBackend,
+    SandboxError,
+    SandboxStatus,
+    policy_validate,
+}
+import kova_sandbox.probe.{sandbox_probe_host, sandbox_select_backend}
+import kova_sandbox.platform.{seatbelt_profile_for_policy, run_confined_command}
+import kova_sandbox.channel.{SandboxChannel, encode_frame, decode_frame}
+import kova_sandbox.watchdog.{SandboxWatchdog}
+import std.collections.{Vec}
+
+fn contains_str(haystack: String, needle: String) -> bool {
+    let h = haystack.as_bytes()
+    let n = needle.as_bytes()
+    if n.len() == 0 { return true }
+    if n.len() > h.len() { return false }
+    let mut i: i64 = 0
+    let limit = h.len() - n.len()
+    while i <= limit {
+        let mut ok = true
+        let mut j: i64 = 0
+        while j < n.len() {
+            if h[i + j] != n[j] {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok { return true }
+        i += 1
+    }
+    return false
+}
+
+fn test_policy_and_probe() -> void {
+    let strict = SandboxPolicy.strict_worker()
+    assert(policy_validate(strict).is_ok())
+    assert(policy_validate(SandboxPolicy.ct_jit_worker()).is_ok())
+    assert(policy_validate(SandboxPolicy.script_worker()).is_ok())
+
+    let mut bad = SandboxPolicy.strict_worker()
+    bad.max_frame_bytes = 0
+    assert(policy_validate(bad).is_err())
+
+    let caps = sandbox_probe_host()
+    assert(caps.host_os != "")
+
+    let denied_caps = SandboxCapabilities {
+        host_os: "test",
+        supports_rlimit: false,
+        supports_seatbelt: false,
+        supports_no_new_privs: false,
+        supports_seccomp_bpf: false,
+        supports_job_object: false,
+        confinement_denied_by_host: true,
+        detail: "denied",
+    }
+    assert(sandbox_select_backend(strict, denied_caps, true).is_err())
+    let fallback = sandbox_select_backend(strict, denied_caps, false) catch {
+        assert_msg(false, "auto fallback should succeed")
+        return
+    }
+    match fallback {
+        SandboxBackend.None => {},
+        _ => assert_msg(false, "expected SandboxBackend.None fallback"),
+    }
+
+    let sb_prof = seatbelt_profile_for_policy(strict)
+    assert(contains_str(sb_prof, "(deny default)"))
+    assert(!contains_str(sb_prof, "dynamic-code-generation"))
+
+    let ct_prof = seatbelt_profile_for_policy(SandboxPolicy.ct_jit_worker())
+    assert(contains_str(ct_prof, "(allow dynamic-code-generation)"))
+}
+
+fn test_channel_framing() -> void {
+    let mut payload = Vec[u8].new()
+    payload.push(0x41)
+    payload.push(0x42)
+    payload.push(0x43)
+
+    let encoded = encode_frame(7, payload, 64) catch {
+        assert_msg(false, "encode_frame failed")
+        return
+    }
+    let decoded = decode_frame(encoded, 64) catch {
+        assert_msg(false, "decode_frame failed")
+        return
+    }
+    assert_eq(decoded.kind, 7)
+    assert_eq(decoded.payload.len(), 3)
+    assert_eq(decoded.payload[0], 0x41)
+    assert_eq(decoded.payload[2], 0x43)
+
+    assert(encode_frame(1, payload, 2).is_err())
+
+    let mut bad = Vec[u8].new()
+    for _ in 0..16 { bad.push(0xFF) }
+    assert(decode_frame(bad, 64).is_err())
+
+    let mut ch = SandboxChannel.new(64) catch {
+        assert_msg(false, "channel new failed")
+        return
+    }
+    ch.send_frame(9, payload) catch { assert_msg(false, "send_frame failed") }
+    assert(ch.buffered_bytes() > 0)
+    match ch.try_pop_frame() {
+        Ok(Some(f)) => {
+            assert_eq(f.kind, 9)
+            assert_eq(f.payload.len(), 3)
+        },
+        _ => assert_msg(false, "expected popped frame"),
+    }
+    assert_eq(ch.buffered_bytes(), 0)
+    ch.drop()
+}
+
+fn test_watchdog_and_live_macos_confinement() -> void {
+    let wd = SandboxWatchdog.start(5000, 1000)
+    assert(!wd.is_expired())
+    assert(wd.check_or_violation().is_ok())
+
+    let caps = sandbox_probe_host()
+    if caps.host_os == "macos" && caps.supports_seatbelt {
+        let mut ok_policy = SandboxPolicy.strict_worker()
+        ok_policy.wall_timeout_ms = 5000
+        ok_policy.require_os_confinement = true
+        let ok_args = Vec[String].new()
+        let ok_res = run_confined_command(ok_policy, "/usr/bin/true", ok_args) catch {
+            assert_msg(false, "sandboxed /usr/bin/true failed to launch")
+            return
+        }
+        assert_eq(ok_res.exit_code, 0)
+        assert(!ok_res.timed_out)
+
+        let mut cat_args = Vec[String].new()
+        cat_args.push("/etc/hosts")
+        let denied_res = run_confined_command(ok_policy, "/bin/cat", cat_args) catch {
+            assert_msg(false, "sandboxed /bin/cat failed to launch")
+            return
+        }
+        assert(denied_res.exit_code != 0)
+
+        let mut sleep_policy = SandboxPolicy.strict_worker()
+        sleep_policy.wall_timeout_ms = 150
+        sleep_policy.require_os_confinement = true
+        let mut sleep_args = Vec[String].new()
+        sleep_args.push("5")
+        let hung_outcome = run_confined_command(sleep_policy, "/bin/sleep", sleep_args)
+        match hung_outcome {
+            Err(SandboxError.TimedOut) => {},
+            Ok(r) => assert_msg(r.timed_out || r.exit_code != 0, "expected watchdog kill on hung sleep"),
+            Err(_) => {},
+        }
+    }
+}
+
+fn main() -> i32 {
+    test_policy_and_probe()
+    test_channel_framing()
+    test_watchdog_and_live_macos_confinement()
+    println("kova_sandbox tests PASS")
+    return 0
+}

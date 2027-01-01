@@ -1,0 +1,239 @@
+//! Canonical 8-byte `@repr(.c)` generational handle shared by `std.mem`,
+//! `CT-JIT` (`CtHandle`), `kova-pkg/gc` (`SlotTable`), and `kova-pkg/script`.
+//! Self-contained (zero `std.collections` import) to keep `std.mem` strictly
+//! acyclic in the Core Std dependency graph.
+package std.mem
+
+import std.mem.handle_core
+import std.mem.{__alloc_state, __free_sized}
+
+/// ABI-stable 8-byte generational handle `(slot: u32, gen: u32)`.
+/// Generation `0` is reserved as the null / permanently retired sentinel.
+@repr(.c)
+pub struct GenHandle {
+    pub slot: u32,
+    pub gen: u32,
+}
+
+impl GenHandle {
+    @inline(always) @pure @no_alloc @no_suspend
+    pub fn null() -> GenHandle {
+        return GenHandle { slot: 0, gen: 0 }
+    }
+
+    @inline(always) @pure @no_alloc @no_suspend
+    pub fn new(slot: u32, gen: u32) -> GenHandle {
+        return GenHandle { slot: slot, gen: gen }
+    }
+
+    @inline(always) @pure @no_alloc @no_suspend
+    pub fn is_null(self) -> bool {
+        return self.gen == 0
+    }
+
+    @inline(always) @pure @no_alloc @no_suspend
+    pub fn eq(self, other: GenHandle) -> bool {
+        return self.slot == other.slot && self.gen == other.gen
+    }
+
+    @inline(always) @pure @no_alloc @no_suspend
+    pub fn pack_u64(self) -> u64 {
+        return (builtin.to[u64](self.gen) << 32) | builtin.to[u64](self.slot)
+    }
+
+    @inline(always) @pure @no_alloc @no_suspend
+    pub fn unpack_u64(word: u64) -> GenHandle {
+        let mask: u64 = 4294967295
+        return GenHandle {
+            slot: builtin.lossy_to[u32](word & mask),
+            gen: builtin.lossy_to[u32](word >> 32),
+        }
+    }
+}
+
+/// Pure validation helper checking occupancy and generation equality (ABA-safe).
+@inline(always) @pure @no_alloc @no_suspend
+pub fn gen_handle_validate(handle: GenHandle, current_gen: u32, occupied: bool) -> bool {
+    return occupied && handle.gen != 0 && current_gen == handle.gen
+}
+
+fn copy_bytes(dst: i64, src: i64, count: i64) -> void {
+    let mut i: i64 = 0
+    while i < count {
+        let b = unsafe { ptr_load[u8](src + i, 0) }
+        unsafe { ptr_store[u8](dst + i, 0, b) }
+        i += 1
+    }
+}
+
+/// Checked generational slot table keyed by canonical `GenHandle`.
+/// Exhausted generations (`u32::MAX`) retire permanently to `0` via `handle_core.recycle`.
+/// Backed directly by `std.mem` raw slabs so `std.mem` has zero dependency on `std.collections`.
+pub struct GenHandleTable[T] {
+    values_ptr: i64,
+    gens_ptr: i64,
+    occ_ptr: i64,
+    free_ptr: i64,
+    cap: i64,
+    slot_len: i64,
+    free_len: i64,
+    live: i64,
+}
+
+impl[T] GenHandleTable[T] {
+    pub fn new() -> GenHandleTable[T] {
+        return GenHandleTable[T] {
+            values_ptr: 0,
+            gens_ptr: 0,
+            occ_ptr: 0,
+            free_ptr: 0,
+            cap: 0,
+            slot_len: 0,
+            free_len: 0,
+            live: 0,
+        }
+    }
+
+    pub fn len(self) -> i64 { return self.live }
+    pub fn is_empty(self) -> bool { return self.live == 0 }
+    pub fn slot_count(self) -> i64 { return self.slot_len }
+
+    fn grow(mut self) -> void {
+        let elem_sz = builtin.size_of[T]()
+        let stride = if elem_sz > 0 { elem_sz } else { 1 }
+        let new_cap = if self.cap == 0 { 16 } else { self.cap * 2 }
+        let new_val = __alloc_state(new_cap * stride)
+        let new_gen = __alloc_state(new_cap * 4)
+        let new_occ = __alloc_state(new_cap)
+        let new_free = __alloc_state(new_cap * 4)
+        assert_msg(new_val != 0 && new_gen != 0 && new_occ != 0 && new_free != 0, "GenHandleTable OOM")
+        if self.cap > 0 {
+            copy_bytes(new_val, self.values_ptr, self.slot_len * stride)
+            copy_bytes(new_gen, self.gens_ptr, self.slot_len * 4)
+            copy_bytes(new_occ, self.occ_ptr, self.slot_len)
+            copy_bytes(new_free, self.free_ptr, self.free_len * 4)
+            __free_sized(self.values_ptr, self.cap * stride)
+            __free_sized(self.gens_ptr, self.cap * 4)
+            __free_sized(self.occ_ptr, self.cap)
+            __free_sized(self.free_ptr, self.cap * 4)
+        }
+        self.values_ptr = new_val
+        self.gens_ptr = new_gen
+        self.occ_ptr = new_occ
+        self.free_ptr = new_free
+        self.cap = new_cap
+    }
+
+    pub fn insert(mut self, value: T) -> GenHandle {
+        let elem_sz = builtin.size_of[T]()
+        let stride = if elem_sz > 0 { elem_sz } else { 1 }
+        while self.free_len > 0 {
+            self.free_len -= 1
+            let slot = unsafe { ptr_load[u32](self.free_ptr + self.free_len * 4, 0) }
+            let idx = builtin.to[i64](slot)
+            let gen = unsafe { ptr_load[u32](self.gens_ptr + idx * 4, 0) }
+            if gen != 0 {
+                unsafe {
+                    ptr_store[T](self.values_ptr + idx * stride, 0, value)
+                    ptr_store[u8](self.occ_ptr + idx, 0, 1)
+                }
+                self.live += 1
+                return GenHandle { slot: slot, gen: gen }
+            }
+        }
+        if self.slot_len >= self.cap {
+            self.grow()
+        }
+        let idx = self.slot_len
+        assert_msg(idx < 4294967295, "GenHandleTable slot capacity exhausted")
+        let slot = builtin.lossy_to[u32](idx)
+        let gen: u32 = 1
+        unsafe {
+            ptr_store[T](self.values_ptr + idx * stride, 0, value)
+            ptr_store[u32](self.gens_ptr + idx * 4, 0, gen)
+            ptr_store[u8](self.occ_ptr + idx, 0, 1)
+        }
+        self.slot_len += 1
+        self.live += 1
+        return GenHandle { slot: slot, gen: gen }
+    }
+
+    pub fn is_valid(self, handle: GenHandle) -> bool {
+        if handle.is_null() { return false }
+        let idx = builtin.to[i64](handle.slot)
+        if idx < 0 || idx >= self.slot_len { return false }
+        let cur_gen = unsafe { ptr_load[u32](self.gens_ptr + idx * 4, 0) }
+        let occ = unsafe { ptr_load[u8](self.occ_ptr + idx, 0) } != 0
+        return gen_handle_validate(handle, cur_gen, occ)
+    }
+
+    pub fn get(self, handle: GenHandle) -> Option[T] {
+        if !self.is_valid(handle) { return None }
+        let elem_sz = builtin.size_of[T]()
+        let stride = if elem_sz > 0 { elem_sz } else { 1 }
+        let idx = builtin.to[i64](handle.slot)
+        return Some(unsafe { ptr_load[T](self.values_ptr + idx * stride, 0) })
+    }
+
+    pub fn remove(mut self, handle: GenHandle) -> Option[T] {
+        if !self.is_valid(handle) { return None }
+        let elem_sz = builtin.size_of[T]()
+        let stride = if elem_sz > 0 { elem_sz } else { 1 }
+        let idx = builtin.to[i64](handle.slot)
+        let out = unsafe { ptr_load[T](self.values_ptr + idx * stride, 0) }
+        unsafe { ptr_store[u8](self.occ_ptr + idx, 0, 0) }
+        let cur_gen = unsafe { ptr_load[u32](self.gens_ptr + idx * 4, 0) }
+        let next_gen = handle_core.recycle(cur_gen)
+        unsafe { ptr_store[u32](self.gens_ptr + idx * 4, 0, next_gen) }
+        if next_gen != 0 {
+            if self.free_len >= self.cap {
+                self.grow()
+            }
+            unsafe { ptr_store[u32](self.free_ptr + self.free_len * 4, 0, handle.slot) }
+            self.free_len += 1
+        }
+        self.live -= 1
+        return Some(out)
+    }
+
+    pub fn clear(mut self) -> void {
+        self.free_len = 0
+        let mut idx: i64 = 0
+        while idx < self.slot_len {
+            let occ = unsafe { ptr_load[u8](self.occ_ptr + idx, 0) } != 0
+            let cur_gen = unsafe { ptr_load[u32](self.gens_ptr + idx * 4, 0) }
+            if occ {
+                unsafe { ptr_store[u8](self.occ_ptr + idx, 0, 0) }
+                let next_gen = handle_core.recycle(cur_gen)
+                unsafe { ptr_store[u32](self.gens_ptr + idx * 4, 0, next_gen) }
+                if next_gen != 0 {
+                    unsafe { ptr_store[u32](self.free_ptr + self.free_len * 4, 0, builtin.lossy_to[u32](idx)) }
+                    self.free_len += 1
+                }
+            } else if cur_gen != 0 {
+                unsafe { ptr_store[u32](self.free_ptr + self.free_len * 4, 0, builtin.lossy_to[u32](idx)) }
+                self.free_len += 1
+            }
+            idx += 1
+        }
+        self.live = 0
+    }
+
+    pub fn drop(mut self) -> void {
+        if self.cap == 0 { return }
+        let elem_sz = builtin.size_of[T]()
+        let stride = if elem_sz > 0 { elem_sz } else { 1 }
+        __free_sized(self.values_ptr, self.cap * stride)
+        __free_sized(self.gens_ptr, self.cap * 4)
+        __free_sized(self.occ_ptr, self.cap)
+        __free_sized(self.free_ptr, self.cap * 4)
+        self.values_ptr = 0
+        self.gens_ptr = 0
+        self.occ_ptr = 0
+        self.free_ptr = 0
+        self.cap = 0
+        self.slot_len = 0
+        self.free_len = 0
+        self.live = 0
+    }
+}

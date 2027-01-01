@@ -1,0 +1,121 @@
+//! CTJIT-2: Engine-independent two-stage Read-Set semantic result cache
+//! integrated directly with `dev_cache.shm_zero_copy_comptime`.
+package comptime
+
+import contract.{CtInvocation, CtFuelSchedule, ct_invocation_kind_id}
+import dev_cache.shm_zero_copy_comptime.{
+    ComptimeReadDep,
+    ComptimeWorldEntry,
+    ComptimeMemoRecord,
+    ComptimeEvalOutcome,
+    comptime_eval_with_read_set_memo,
+}
+import stage1.storage.vec.{DomainVec}
+
+/// Compute an engine-independent cache key combining logic digest, arguments,
+/// target semantics, invocation kind, and fuel schedule version.
+/// Deliberately excludes engine identity so Interpreter & CT-JIT share entries.
+pub fn ct_compute_cache_key_digest(invocation: CtInvocation, schedule: CtFuelSchedule) -> i64 {
+    let p: i64 = 1099511628211
+    let mut h: i64 = 0x43545F4B45595631
+    h = (h ^ invocation.fn_logic_digest).wrapping_mul(p)
+    h = (h ^ invocation.canonical_args_digest).wrapping_mul(p)
+    h = (h ^ invocation.target.target_digest).wrapping_mul(p)
+    h = (h ^ builtin.to[i64](invocation.target.ptr_bits)).wrapping_mul(p)
+    h = (h ^ (if invocation.target.is_little_endian { 1 } else { 0 })).wrapping_mul(p)
+    h = (h ^ builtin.to[i64](ct_invocation_kind_id(invocation.kind))).wrapping_mul(p)
+    h = (h ^ builtin.to[i64](schedule.version)).wrapping_mul(p)
+    return h & 0x7FFFFFFFFFFFFFFF
+}
+
+pub struct CtResultCache {
+    pub records: DomainVec[ComptimeMemoRecord],
+    pub dep_pool: DomainVec[ComptimeReadDep],
+    pub hit_count: u64,
+    pub miss_count: u64,
+    pub invalidated_count: u64,
+}
+
+impl CtResultCache {
+    pub fn new() -> CtResultCache {
+        return CtResultCache {
+            records: DomainVec[ComptimeMemoRecord].new(),
+            dep_pool: DomainVec[ComptimeReadDep].new(),
+            hit_count: 0,
+            miss_count: 0,
+            invalidated_count: 0,
+        }
+    }
+
+    /// Stage 1: Probe memo table and validate every recorded dependency (including
+    /// negative dependencies) against the current `world` snapshot.
+    pub fn try_lookup(
+        mut self,
+        invocation: CtInvocation,
+        schedule: CtFuelSchedule,
+        world: DomainVec[ComptimeWorldEntry],
+    ) -> Option[ComptimeMemoRecord] {
+        if invocation.bypass_cache {
+            self.miss_count += 1
+            return None
+        }
+        let args_key = ct_compute_cache_key_digest(invocation, schedule)
+        let mut saw_stale = false
+        let mut i: i64 = self.records.len()
+        while i > 0 {
+            i -= 1
+            let rec = self.records.index_get(i)
+            if rec.fn_logic_digest == invocation.fn_logic_digest && rec.canonical_args_digest == args_key {
+                let mut valid = true
+                let mut k: i64 = 0
+                while k < rec.deps_len && valid {
+                    let dep = self.dep_pool.index_get(rec.deps_start + k)
+                    let cur = ct_world_lookup(world, dep.dep_kind, dep.target_id)
+                    if cur != dep.value_digest {
+                        valid = false
+                    }
+                    k += 1
+                }
+                if valid {
+                    self.hit_count += 1
+                    return Some(rec)
+                }
+                saw_stale = true
+            }
+        }
+        if saw_stale {
+            self.invalidated_count += 1
+        }
+        self.miss_count += 1
+        return None
+    }
+
+    /// Stage 2: Atomically commit a completed evaluation result along with its
+    /// fine-grained positive & negative read trace into the shared memo store.
+    pub fn commit(
+        mut self,
+        invocation: CtInvocation,
+        schedule: CtFuelSchedule,
+        world: DomainVec[ComptimeWorldEntry],
+        read_trace: DomainVec[ComptimeReadDep],
+        result_digest: i64,
+        fuel_used: u64,
+    ) -> ComptimeEvalOutcome {
+        let args_key = ct_compute_cache_key_digest(invocation, schedule)
+        return comptime_eval_with_read_set_memo(
+            self.records,
+            self.dep_pool,
+            world,
+            invocation.fn_logic_digest,
+            args_key,
+            read_trace,
+            result_digest,
+            builtin.lossy_to[i64](fuel_used),
+        )
+    }
+
+    pub fn drop(mut self) -> void {
+        self.records.drop()
+        self.dep_pool.drop()
+    }
+}

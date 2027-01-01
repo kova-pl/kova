@@ -1,0 +1,152 @@
+//! Policy, capability, backend, and violation taxonomy for `kova_sandbox`.
+//! Zero compiler dependencies; reusable by CT-JIT `CtWorker` and `kova-pkg/script`.
+package kova_sandbox
+
+pub enum SandboxBackend {
+    None,
+    MacosSeatbelt,
+    LinuxPrctlRlimit,
+    LinuxSeccomp,
+    WindowsJobObject,
+}
+
+pub enum SandboxViolationKind {
+    None,
+    MemoryLimit,
+    CpuLimit,
+    WallTimeout,
+    FilesystemDenied,
+    NetworkDenied,
+    ExecDenied,
+    SyscallDenied,
+    InvalidPolicy,
+    FrameTooLarge,
+    ProtocolCorrupt,
+    BackendUnavailable,
+}
+
+pub enum SandboxStatus {
+    Ok,
+    Violated(SandboxViolationKind),
+    ProcessFailed(i64),
+    Unsupported,
+}
+
+pub enum SandboxError {
+    InvalidPolicy(String),
+    ConfinementUnavailable(String),
+    ApplyFailed(String),
+    SpawnFailed(String),
+    TimedOut,
+    FrameTooLarge,
+    TruncatedFrame,
+    CorruptHeader,
+    Unsupported,
+}
+
+/// Explicit host capability probe result so callers distinguish `auto` vs `require`.
+pub struct SandboxCapabilities {
+    pub host_os: String,
+    pub supports_rlimit: bool,
+    pub supports_seatbelt: bool,
+    pub supports_no_new_privs: bool,
+    pub supports_seccomp_bpf: bool,
+    pub supports_job_object: bool,
+    pub confinement_denied_by_host: bool,
+    pub detail: String,
+}
+
+/// OS confinement and watchdog policy shared by CT-JIT and script workers.
+pub struct SandboxPolicy {
+    pub memory_limit_mib: i64,
+    pub wall_timeout_ms: i64,
+    pub cpu_limit_ms: i64,
+    pub max_fds: i64,
+    pub max_frame_bytes: i64,
+    pub deny_fs_read: bool,
+    pub deny_fs_write: bool,
+    pub deny_network: bool,
+    pub deny_exec: bool,
+    pub allow_jit_wx: bool,
+    pub clean_env: bool,
+    pub close_extra_fds: bool,
+    pub require_os_confinement: bool,
+}
+
+impl SandboxPolicy {
+    /// Strict default policy for pure compute workers (no FS, net, exec, or JIT).
+    pub fn strict_worker() -> SandboxPolicy {
+        return SandboxPolicy {
+            memory_limit_mib: 256,
+            wall_timeout_ms: 5000,
+            cpu_limit_ms: 2000,
+            max_fds: 32,
+            max_frame_bytes: 1048576,
+            deny_fs_read: true,
+            deny_fs_write: true,
+            deny_network: true,
+            deny_exec: true,
+            allow_jit_wx: false,
+            clean_env: true,
+            close_extra_fds: true,
+            require_os_confinement: false,
+        }
+    }
+
+    /// Preset for persistent CT-JIT `CtWorker` (allows W^X JIT mapping, denies FS/net/exec).
+    pub fn ct_jit_worker() -> SandboxPolicy {
+        return SandboxPolicy {
+            memory_limit_mib: 512,
+            wall_timeout_ms: 30000,
+            cpu_limit_ms: 10000,
+            max_fds: 32,
+            max_frame_bytes: 4194304,
+            deny_fs_read: true,
+            deny_fs_write: true,
+            deny_network: true,
+            deny_exec: true,
+            allow_jit_wx: true,
+            clean_env: true,
+            close_extra_fds: true,
+            require_os_confinement: false,
+        }
+    }
+
+    /// Preset for untrusted `kova-pkg/script` workers.
+    pub fn script_worker() -> SandboxPolicy {
+        return SandboxPolicy {
+            memory_limit_mib: 128,
+            wall_timeout_ms: 2000,
+            cpu_limit_ms: 1000,
+            max_fds: 16,
+            max_frame_bytes: 262144,
+            deny_fs_read: true,
+            deny_fs_write: true,
+            deny_network: true,
+            deny_exec: true,
+            allow_jit_wx: false,
+            clean_env: true,
+            close_extra_fds: true,
+            require_os_confinement: false,
+        }
+    }
+}
+
+pub fn policy_validate(policy: SandboxPolicy) -> Result[void, SandboxError] {
+    if policy.memory_limit_mib < 0 {
+        return Err(SandboxError.InvalidPolicy("memory_limit_mib must be >= 0"))
+    }
+    if policy.wall_timeout_ms < 0 {
+        return Err(SandboxError.InvalidPolicy("wall_timeout_ms must be >= 0"))
+    }
+    if policy.cpu_limit_ms < 0 {
+        return Err(SandboxError.InvalidPolicy("cpu_limit_ms must be >= 0"))
+    }
+    if policy.max_fds < 0 {
+        return Err(SandboxError.InvalidPolicy("max_fds must be >= 0"))
+    }
+    if policy.max_frame_bytes <= 0 || policy.max_frame_bytes > 67108864 {
+        return Err(SandboxError.InvalidPolicy("max_frame_bytes must be in 1..=67108864"))
+    }
+    return Ok(())
+}

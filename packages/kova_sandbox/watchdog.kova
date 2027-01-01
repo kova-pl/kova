@@ -1,0 +1,115 @@
+//! Monotonic wall-clock watchdog and OS process termination helpers.
+package kova_sandbox
+
+import std.task.{monotonic_now_ns}
+
+const NS_PER_MS: i64 = 1000000
+
+@cfg(target_os: "macos")
+extern "C" fn kill(pid: i32, sig: i32) -> i32
+@cfg(target_os: "macos")
+extern "C" fn usleep(usec: u32) -> i32
+
+@cfg(target_os: "linux")
+extern "C" fn kill(pid: i32, sig: i32) -> i32
+@cfg(target_os: "linux")
+extern "C" fn usleep(usec: u32) -> i32
+
+pub struct SandboxWatchdog {
+    start_ns: i64,
+    last_heartbeat_ns: i64,
+    wall_timeout_ns: i64,
+    cpu_limit_ns: i64,
+}
+
+impl SandboxWatchdog {
+    pub fn start(wall_timeout_ms: i64, cpu_limit_ms: i64) -> SandboxWatchdog {
+        let now = monotonic_now_ns()
+        let wall_ns = if wall_timeout_ms > 0 { wall_timeout_ms * NS_PER_MS } else { 0 }
+        let cpu_ns = if cpu_limit_ms > 0 { cpu_limit_ms * NS_PER_MS } else { 0 }
+        return SandboxWatchdog {
+            start_ns: now,
+            last_heartbeat_ns: now,
+            wall_timeout_ns: wall_ns,
+            cpu_limit_ns: cpu_ns,
+        }
+    }
+
+    pub fn mark_heartbeat(mut self) -> void {
+        self.last_heartbeat_ns = monotonic_now_ns()
+    }
+
+    pub fn elapsed_ms(self) -> i64 {
+        let diff = monotonic_now_ns() - self.start_ns
+        return if diff > 0 { diff / NS_PER_MS } else { 0 }
+    }
+
+    pub fn is_expired(self) -> bool {
+        if self.wall_timeout_ns <= 0 { return false }
+        return (monotonic_now_ns() - self.start_ns) >= self.wall_timeout_ns
+    }
+
+    pub fn remaining_ms(self) -> i64 {
+        if self.wall_timeout_ns <= 0 { return 0 }
+        let rem = self.wall_timeout_ns - (monotonic_now_ns() - self.start_ns)
+        return if rem > 0 { rem / NS_PER_MS } else { 0 }
+    }
+
+    pub fn check_or_violation(self) -> Result[void, SandboxViolationKind] {
+        if self.is_expired() {
+            return Err(SandboxViolationKind.WallTimeout)
+        }
+        return Ok(())
+    }
+}
+
+/// Terminate a hung worker process with SIGTERM followed by SIGKILL after `grace_ms`.
+@cfg(target_os: "macos")
+pub fn terminate_process_pid(pid: i64, grace_ms: i64) -> bool {
+    if pid <= 0 { return false }
+    let p = builtin.lossy_to[i32](pid)
+    // SIGTERM = 15 on Darwin
+    let rc_term = unsafe { kill(p, 15) }
+    if rc_term != 0 {
+        return false
+    }
+    let mut waited_ms: i64 = 0
+    let limit = if grace_ms > 0 { grace_ms } else { 0 }
+    while waited_ms < limit {
+        if unsafe { kill(p, 0) } != 0 {
+            return true
+        }
+        unsafe { usleep(10000) }
+        waited_ms += 10
+    }
+    let _ = unsafe { kill(p, 9) }
+    return true
+}
+
+@cfg(target_os: "linux")
+pub fn terminate_process_pid(pid: i64, grace_ms: i64) -> bool {
+    if pid <= 0 { return false }
+    let p = builtin.lossy_to[i32](pid)
+    let rc_term = unsafe { kill(p, 15) }
+    if rc_term != 0 {
+        return false
+    }
+    let mut waited_ms: i64 = 0
+    let limit = if grace_ms > 0 { grace_ms } else { 0 }
+    while waited_ms < limit {
+        if unsafe { kill(p, 0) } != 0 {
+            return true
+        }
+        unsafe { usleep(10000) }
+        waited_ms += 10
+    }
+    let _ = unsafe { kill(p, 9) }
+    return true
+}
+
+@cfg(target_os: "windows")
+pub fn terminate_process_pid(pid: i64, grace_ms: i64) -> bool {
+    let _ = pid
+    let _ = grace_ms
+    return false
+}

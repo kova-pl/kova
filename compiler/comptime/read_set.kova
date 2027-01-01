@@ -1,0 +1,119 @@
+//! CTJIT-2: Authoritative `ComptimeReadDep` recording including negative
+//! dependencies (absent attributes, empty queries, missing trait impls).
+//! Reuses `dev_cache.shm_zero_copy_comptime` directly.
+package comptime
+
+import dev_cache.shm_zero_copy_comptime.{
+    ComptimeReadDep,
+    ComptimeWorldEntry,
+    DEP_KIND_STRUCT_LAYOUT,
+    DEP_KIND_CONST_CELL,
+    DEP_KIND_TARGET_ABI,
+    DEP_KIND_ATTR,
+    DEP_KIND_QUERY,
+    DEP_KIND_TYPE_INFO,
+    DEP_KIND_AST_NODE,
+    DEP_KIND_TOKENS,
+    DEP_DIGEST_ABSENT,
+    compute_read_set_digest,
+}
+import stage1.storage.vec.{DomainVec}
+
+pub const CT_DEP_KIND_LAYOUT: i64 = DEP_KIND_STRUCT_LAYOUT
+pub const CT_DEP_KIND_CONST: i64 = DEP_KIND_CONST_CELL
+pub const CT_DEP_KIND_TARGET_ABI: i64 = DEP_KIND_TARGET_ABI
+pub const CT_DEP_KIND_ATTR: i64 = DEP_KIND_ATTR
+pub const CT_DEP_KIND_QUERY: i64 = DEP_KIND_QUERY
+pub const CT_DEP_KIND_TYPE_INFO: i64 = DEP_KIND_TYPE_INFO
+pub const CT_DEP_KIND_AST_NODE: i64 = DEP_KIND_AST_NODE
+pub const CT_DEP_KIND_TOKENS: i64 = DEP_KIND_TOKENS
+
+/// Reserved digest sentinel matching `DEP_DIGEST_ABSENT` in `shm_zero_copy_comptime.kova`.
+pub const CT_DEP_ABSENT_SENTINEL: i64 = DEP_DIGEST_ABSENT
+
+pub struct CtReadSetRecorder {
+    pub deps: DomainVec[ComptimeReadDep],
+    pub negative_count: i64,
+}
+
+impl CtReadSetRecorder {
+    pub fn new() -> CtReadSetRecorder {
+        return CtReadSetRecorder {
+            deps: DomainVec[ComptimeReadDep].new(),
+            negative_count: 0,
+        }
+    }
+
+    /// Record a positive read dependency `(dep_kind, target_id, value_digest)`.
+    /// Updates an existing entry for the same `(dep_kind, target_id)` if present.
+    pub fn record(mut self, dep_kind: i64, target_id: i64, value_digest: i64) -> void {
+        let mut i: i64 = 0
+        while i < self.deps.len() {
+            let existing = self.deps.index_get(i)
+            if existing.dep_kind == dep_kind && existing.target_id == target_id {
+                return
+            }
+            i += 1
+        }
+        self.deps.push(ComptimeReadDep {
+            dep_kind: dep_kind,
+            target_id: target_id,
+            value_digest: value_digest,
+        })
+        if value_digest == CT_DEP_ABSENT_SENTINEL {
+            self.negative_count += 1
+        }
+    }
+
+    /// Record a negative dependency proving `(dep_kind, target_id)` was absent
+    /// (e.g. missing `@attr` or empty query result) during this execution.
+    pub fn record_absent(mut self, dep_kind: i64, target_id: i64) -> void {
+        self.record(dep_kind, target_id, CT_DEP_ABSENT_SENTINEL)
+    }
+
+    pub fn digest(self) -> i64 {
+        return compute_read_set_digest(self.deps)
+    }
+
+    pub fn len(self) -> i64 {
+        return self.deps.len()
+    }
+
+    pub fn clear(mut self) -> void {
+        self.deps.clear()
+        self.negative_count = 0
+    }
+
+    pub fn drop(mut self) -> void {
+        self.deps.drop()
+        self.negative_count = 0
+    }
+}
+
+/// Look up the current world digest for `(dep_kind, target_id)`, returning
+/// `CT_DEP_ABSENT_SENTINEL` (`-1`) if absent.
+pub fn ct_world_lookup(world: DomainVec[ComptimeWorldEntry], dep_kind: i64, target_id: i64) -> i64 {
+    let mut i: i64 = 0
+    while i < world.len() {
+        let w = world.index_get(i)
+        if w.dep_kind == dep_kind && w.target_id == target_id {
+            return w.current_value_digest
+        }
+        i += 1
+    }
+    return CT_DEP_ABSENT_SENTINEL
+}
+
+/// Verify every recorded dependency (positive AND negative) against `world`.
+pub fn ct_read_set_is_valid(deps: DomainVec[ComptimeReadDep], world: DomainVec[ComptimeWorldEntry]) -> bool {
+    let mut i: i64 = 0
+    while i < deps.len() {
+        let d = deps.index_get(i)
+        let cur = ct_world_lookup(world, d.dep_kind, d.target_id)
+        if cur != d.value_digest {
+            return false
+        }
+        i += 1
+    }
+    return true
+}

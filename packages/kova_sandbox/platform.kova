@@ -1,0 +1,256 @@
+//! Platform-specific OS process confinement:
+//! - macOS: Seatbelt SBPL (`sandbox_init` in-process / `/usr/bin/sandbox-exec` wrapper) + `setrlimit`
+//! - Linux: `setrlimit` + `prctl(PR_SET_NO_NEW_PRIVS)` + seccomp-bpf hook
+//! - Windows: explicit `JobObject` stub returning `Unsupported` (fail-closed for `require`)
+package kova_sandbox
+
+import std.collections.{Vec}
+import std.ffi.{out_i64}
+import std.process.{Cmd, ProcessErr}
+import std.time.{Duration}
+
+@repr(.c)
+struct RLimit {
+    rlim_cur: u64,
+    rlim_max: u64,
+}
+
+@cfg(target_os: "macos")
+extern "C" fn setrlimit(resource: i32, rlp: *const RLimit) -> i32
+
+@cfg(target_os: "linux")
+extern "C" fn setrlimit(resource: i32, rlp: *const RLimit) -> i32
+
+@cfg(target_os: "linux")
+extern "C" fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32
+
+@cfg(target_os: "macos")
+extern "C" fn sandbox_init(profile: String, flags: u64, errorbuf: *mut i64) -> i32
+
+@cfg(target_os: "macos")
+extern "C" fn sandbox_free_error(errorbuf: i64) -> void
+
+const MIB_BYTES: u64 = 1048576
+
+/// Result of launching a confined child command through `kova_sandbox`.
+pub struct ConfinedOutcome {
+    pub status: SandboxStatus,
+    pub exit_code: i64,
+    pub timed_out: bool,
+    pub backend: SandboxBackend,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Generate a strict macOS Seatbelt SBPL profile matching `policy`.
+/// Intended for in-process `sandbox_init()` after the worker has already loaded.
+pub fn seatbelt_profile_for_policy(policy: SandboxPolicy) -> String {
+    let mut s = "(version 1)\n(deny default)\n"
+    if policy.allow_jit_wx {
+        s = s + "(allow dynamic-code-generation)\n"
+    }
+    if !policy.deny_fs_read {
+        s = s + "(allow file-read*)\n"
+    }
+    if !policy.deny_fs_write {
+        s = s + "(allow file-write*)\n"
+    }
+    if !policy.deny_network {
+        s = s + "(allow network*)\n"
+    }
+    if !policy.deny_exec {
+        s = s + "(allow process-exec)\n(allow process-fork)\n"
+    }
+    return s
+}
+
+/// Generate a macOS Seatbelt SBPL profile suitable for `/usr/bin/sandbox-exec`
+/// launching an already-built binary while enforcing FS/network/exec restrictions.
+pub fn seatbelt_profile_for_wrapped_child(policy: SandboxPolicy, program: String) -> String {
+    let mut s = "(version 1)\n(deny default)\n"
+    s = s + "(allow process-exec (literal \"" + program + "\"))\n"
+    s = s + "(allow file-read* (subpath \"/\"))\n"
+    s = s + "(allow file-write-data (literal \"/dev/null\"))\n"
+    if policy.allow_jit_wx {
+        s = s + "(allow dynamic-code-generation)\n"
+    }
+    if policy.deny_fs_read {
+        s = s + "(deny file-read-data (subpath \"/private/etc\") (subpath \"/etc\") (subpath \"/Users\") (subpath \"/private/tmp\"))\n"
+    }
+    if !policy.deny_fs_write {
+        s = s + "(allow file-write*)\n"
+    }
+    if !policy.deny_network {
+        s = s + "(allow network*)\n"
+    }
+    if !policy.deny_exec {
+        s = s + "(allow process-exec)\n(allow process-fork)\n"
+    }
+    return s
+}
+
+/// Apply POSIX `setrlimit` resource ceilings for CPU time, virtual address space, and FDs.
+@cfg(target_os: "macos")
+pub fn apply_rlimits(policy: SandboxPolicy) -> Result[void, SandboxError] {
+    policy_validate(policy)?
+    if policy.cpu_limit_ms > 0 {
+        let secs_i = (policy.cpu_limit_ms + 999) / 1000
+        let secs = builtin.lossy_to[u64](secs_i)
+        let lim = RLimit { rlim_cur: secs, rlim_max: secs }
+        if unsafe { setrlimit(0, &lim) } != 0 { // RLIMIT_CPU = 0
+            return Err(SandboxError.ApplyFailed("setrlimit(RLIMIT_CPU) failed"))
+        }
+    }
+    if policy.memory_limit_mib > 0 {
+        let bytes = builtin.lossy_to[u64](policy.memory_limit_mib) * MIB_BYTES
+        let lim = RLimit { rlim_cur: bytes, rlim_max: bytes }
+        if unsafe { setrlimit(5, &lim) } != 0 { // RLIMIT_AS = 5 on Darwin
+            return Err(SandboxError.ApplyFailed("setrlimit(RLIMIT_AS) failed"))
+        }
+    }
+    if policy.max_fds > 0 {
+        let fds = builtin.lossy_to[u64](policy.max_fds)
+        let lim = RLimit { rlim_cur: fds, rlim_max: fds }
+        if unsafe { setrlimit(8, &lim) } != 0 { // RLIMIT_NOFILE = 8 on Darwin
+            return Err(SandboxError.ApplyFailed("setrlimit(RLIMIT_NOFILE) failed"))
+        }
+    }
+    return Ok(())
+}
+
+@cfg(target_os: "linux")
+pub fn apply_rlimits(policy: SandboxPolicy) -> Result[void, SandboxError] {
+    policy_validate(policy)?
+    if policy.cpu_limit_ms > 0 {
+        let secs_i = (policy.cpu_limit_ms + 999) / 1000
+        let secs = builtin.lossy_to[u64](secs_i)
+        let lim = RLimit { rlim_cur: secs, rlim_max: secs }
+        if unsafe { setrlimit(0, &lim) } != 0 { // RLIMIT_CPU = 0
+            return Err(SandboxError.ApplyFailed("setrlimit(RLIMIT_CPU) failed"))
+        }
+    }
+    if policy.memory_limit_mib > 0 {
+        let bytes = builtin.lossy_to[u64](policy.memory_limit_mib) * MIB_BYTES
+        let lim = RLimit { rlim_cur: bytes, rlim_max: bytes }
+        if unsafe { setrlimit(9, &lim) } != 0 { // RLIMIT_AS = 9 on Linux
+            return Err(SandboxError.ApplyFailed("setrlimit(RLIMIT_AS) failed"))
+        }
+    }
+    if policy.max_fds > 0 {
+        let fds = builtin.lossy_to[u64](policy.max_fds)
+        let lim = RLimit { rlim_cur: fds, rlim_max: fds }
+        if unsafe { setrlimit(7, &lim) } != 0 { // RLIMIT_NOFILE = 7 on Linux
+            return Err(SandboxError.ApplyFailed("setrlimit(RLIMIT_NOFILE) failed"))
+        }
+    }
+    return Ok(())
+}
+
+@cfg(target_os: "windows")
+pub fn apply_rlimits(policy: SandboxPolicy) -> Result[void, SandboxError] {
+    let _ = policy
+    return Err(SandboxError.Unsupported)
+}
+
+/// Apply irreversible OS confinement to the current worker process.
+@cfg(target_os: "macos")
+pub fn apply_self_confinement(policy: SandboxPolicy) -> Result[SandboxBackend, SandboxError] {
+    apply_rlimits(policy)?
+    let profile = seatbelt_profile_for_policy(policy)
+    let mut err_slot = out_i64()
+    let rc = unsafe { sandbox_init(profile, 0, err_slot.as_mut_ptr()) }
+    if rc != 0 {
+        let err_addr = err_slot.get()
+        if err_addr != 0 {
+            unsafe { sandbox_free_error(err_addr) }
+        }
+        return Err(SandboxError.ApplyFailed("macOS sandbox_init failed"))
+    }
+    return Ok(SandboxBackend.MacosSeatbelt)
+}
+
+@cfg(target_os: "linux")
+pub fn apply_self_confinement(policy: SandboxPolicy) -> Result[SandboxBackend, SandboxError] {
+    apply_rlimits(policy)?
+    // PR_SET_NO_NEW_PRIVS = 38
+    let rc = unsafe { prctl(38, 1, 0, 0, 0) }
+    if rc != 0 {
+        return Err(SandboxError.ApplyFailed("prctl(PR_SET_NO_NEW_PRIVS) failed"))
+    }
+    return Ok(SandboxBackend.LinuxPrctlRlimit)
+}
+
+@cfg(target_os: "windows")
+pub fn apply_self_confinement(policy: SandboxPolicy) -> Result[SandboxBackend, SandboxError] {
+    let _ = policy
+    return Err(SandboxError.Unsupported)
+}
+
+/// Execute `program` with `args` under host OS confinement and wall-clock watchdog.
+/// On macOS, wraps execution in `/usr/bin/sandbox-exec -p <profile>`.
+pub fn run_confined_command(
+    policy: SandboxPolicy,
+    program: String,
+    args: Vec[String],
+) -> Result[ConfinedOutcome, SandboxError] {
+    let caps = sandbox_probe_host()
+    let backend = sandbox_select_backend(policy, caps, policy.require_os_confinement)?
+    let timeout = if policy.wall_timeout_ms > 0 {
+        Duration.from_millis(policy.wall_timeout_ms)
+    } else {
+        Duration.from_millis(0)
+    }
+
+    let mut cmd = match backend {
+        SandboxBackend.MacosSeatbelt => {
+            let profile = seatbelt_profile_for_wrapped_child(policy, program)
+            let mut c = Cmd.new("/usr/bin/sandbox-exec") catch {
+                return Err(SandboxError.SpawnFailed("failed to construct sandbox-exec command"))
+            }
+            c.push_arg("-p")
+            c.push_arg(profile)
+            c.push_arg(program)
+            move c
+        },
+        _ => Cmd.new(program) catch {
+            return Err(SandboxError.SpawnFailed("failed to construct command"))
+        },
+    }
+
+    let mut i: i64 = 0
+    while i < args.len() {
+        cmd.push_arg(args[i])
+        i += 1
+    }
+    cmd.set_timeout(timeout)
+    cmd.set_max_output_bytes(policy.max_frame_bytes)
+
+    let out = cmd.output() catch |e| {
+        return match e {
+            ProcessErr.TimedOut => Err(SandboxError.TimedOut),
+            _ => Err(SandboxError.SpawnFailed("confined spawn failed")),
+        }
+    }
+    let exit_code = out.exit_code
+    let timed_out = out.timed_out
+    let stdout_s = out.stdout_str() catch { "" }
+    let stderr_s = out.stderr_str() catch { "" }
+    out.drop()
+
+    let status = if timed_out {
+        SandboxStatus.Violated(SandboxViolationKind.WallTimeout)
+    } else if exit_code == 0 {
+        SandboxStatus.Ok
+    } else {
+        SandboxStatus.ProcessFailed(exit_code)
+    }
+
+    return Ok(ConfinedOutcome {
+        status: status,
+        exit_code: exit_code,
+        timed_out: timed_out,
+        backend: backend,
+        stdout: stdout_s,
+        stderr: stderr_s,
+    })
+}
