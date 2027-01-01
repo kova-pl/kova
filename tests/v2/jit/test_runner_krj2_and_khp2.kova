@@ -74,7 +74,11 @@ import v2_jit.khp2.{
     KHP2_REVISION,
     KHP2_SLOT_UPDATE_BYTES,
     KHP2_JOURNAL_MAX_ENTRIES,
+    KHP2_MAX_HAZARD_SLOTS,
+    KHP2_MAX_GENERATIONS,
+    Khp2Error,
     PatchState,
+    ReaderPin,
     Khp2SlotUpdate,
     Khp2CommitBatch,
     Khp2TxUpdate,
@@ -310,9 +314,13 @@ fn test_khp2_staging_overwrite_journal_retention_and_pins() -> void {
     // Different concurrent tx_id=2 MUST be rejected (StagingBusy) without overwriting tx_id=1!
     assert_msg(engine.begin_and_stage(2, 0, d2, make_uniform_updates(slot_count, 2)).is_err(), "must reject overwriting staged tx with different tx_id")
 
-    // Terra R2 #1 regression: dual SeqCst hazard-slot pinning protects retired gen 0
-    // until BOTH hazard slots release (zero UAF / load-before-pin race).
+    // Terra R2 #1 + R3 #1 regression: exclusive dual SeqCst hazard-slot pinning!
     let pin0 = engine.root.acquire_pin_in_slot(0) catch { assert_msg(false, "pin slot 0"); return }
+    // Attempting to acquire the SAME already-occupied slot 0 MUST fail with SlotBusy!
+    match engine.root.acquire_pin_in_slot(0) {
+        Err(Khp2Error.SlotBusy) => {},
+        _ => assert_msg(false, "occupied hazard slot must return Err(SlotBusy)"),
+    }
     let pin0_dup = engine.root.acquire_pin_in_slot(1) catch { assert_msg(false, "pin slot 1"); return }
     assert_eq(pin0.epoch, 0)
     assert_eq(pin0_dup.epoch, 0)
@@ -333,7 +341,7 @@ fn test_khp2_staging_overwrite_journal_retention_and_pins() -> void {
     assert_msg(engine.release_reader_pin(pin0).is_err(), "double release must fail")
 
     // New reader acquires gen 1 atomically (ALL 4 slots at version 1!).
-    let pin1 = engine.acquire_reader_pin()
+    let pin1 = engine.acquire_reader_pin() catch { assert_msg(false, "acquire pin1"); return }
     assert_eq(pin1.epoch, 1)
     assert_msg(engine.root.is_gen_homogeneous(pin1), "new reader gen 1 must be homogeneous")
     assert_eq(engine.root.read_slot(pin1, 0) catch { 999 }, 1)
@@ -345,6 +353,32 @@ fn test_khp2_staging_overwrite_journal_retention_and_pins() -> void {
     assert_msg(engine.root.is_reclaimed(pin0.gen_idx), "retired gen 0 should be reclaimed after last hazard slot drains")
     assert_msg(!engine.root.is_reclaimed(pin1.gen_idx), "active gen 1 must NOT be reclaimed")
     assert(engine.release_reader_pin(pin1).is_ok())
+
+    // Terra R3 #3 regression: acquire all 64 hazard slots -> 65th returns Err(HazardSlotsFull)!
+    let mut held_pins = Vec[ReaderPin].with_capacity(KHP2_MAX_HAZARD_SLOTS)
+    let mut hs: i64 = 0
+    while hs < KHP2_MAX_HAZARD_SLOTS {
+        let p = engine.acquire_reader_pin() catch { assert_msg(false, "expected free hazard slot"); return }
+        held_pins.push(p)
+        hs += 1
+    }
+    match engine.acquire_reader_pin() {
+        Err(Khp2Error.HazardSlotsFull) => {},
+        _ => assert_msg(false, "65th acquire_pin MUST return Err(HazardSlotsFull)"),
+    }
+    // Release one -> next acquire succeeds immediately!
+    let popped_pin = match held_pins.remove(0) {
+        Some(p) => p,
+        None => { assert_msg(false, "expected popped pin"); return },
+    }
+    assert(engine.release_reader_pin(popped_pin).is_ok())
+    let replacement = engine.acquire_reader_pin() catch { assert_msg(false, "replacement pin failed"); return }
+    assert(engine.release_reader_pin(replacement).is_ok())
+    let mut rp: i64 = 0
+    while rp < held_pins.len() {
+        assert(engine.release_reader_pin(held_pins[rp]).is_ok())
+        rp += 1
+    }
 
     // Finding #3 regression: journal NEVER evicts unacknowledged entries!
     // Cap is 3; tx 1 is committed & unacked. Commit tx 2 and tx 3 (both unacked).
@@ -415,7 +449,7 @@ fn test_khp2_wire_and_1000_patch_generations() -> void {
         let target_ver = expected_epoch + 1
         let updates = make_uniform_updates(slot_count, target_ver)
 
-        let reader_before = engine.acquire_reader_pin()
+        let reader_before = engine.acquire_reader_pin() catch { assert_msg(false, "reader_before pin"); return }
         assert_msg(engine.root.is_gen_homogeneous(reader_before), "reader_before mixed generation!")
         assert_eq(reader_before.epoch, expected_epoch)
 
@@ -437,7 +471,7 @@ fn test_khp2_wire_and_1000_patch_generations() -> void {
             expected_epoch = new_ep
             expected_committed += 1
 
-            let reader_after = engine.acquire_reader_pin()
+            let reader_after = engine.acquire_reader_pin() catch { assert_msg(false, "reader_after pin"); return }
             assert_msg(engine.root.is_gen_homogeneous(reader_after), "reader_after mixed generation!")
             assert_eq(reader_after.epoch, expected_epoch)
             // Prior pinned reader remains un-reclaimed and homogeneous on old generation!
@@ -467,6 +501,8 @@ fn test_khp2_wire_and_1000_patch_generations() -> void {
     assert_eq(engine.active_epoch(), expected_committed)
     assert_msg(engine.journal.len() <= KHP2_JOURNAL_MAX_ENTRIES, "journal exceeded 1024 bound")
     assert_msg(engine.root.reclaimed_count > 0, "expected retired generations to be reclaimed")
+    // Fixed-capacity non-reallocating ring MUST remain strictly size 64 across all 1,000 generations!
+    assert_eq(engine.root.generations.len(), KHP2_MAX_GENERATIONS)
 }
 
 fn main() -> i32 {
