@@ -1101,6 +1101,7 @@ struct LspSchedule {
     foreground: LspLane,
     analysis: LspLane,
     cursor: i64,
+    next_background: i64,
     replay: bool,
     stopping: bool,
     shutdown_reply: String,
@@ -1210,6 +1211,15 @@ fn lsp_cancel_request(schedule: LspSchedule, raw: String) -> bool {
     return true
 }
 
+fn lsp_diagnostic_current(job: LspJob, server: LspServer) -> bool {
+    if job.diagnostic < 0 || job.revision == server.revision { return true }
+    let doc = job.documents.index_get(job.diagnostic)
+    let index = lsp_document_index_by_uri(server, doc.uri)
+    if index < 0 { return false }
+    let current = server.documents.index_get(index)
+    return current.version == doc.version && current.text == doc.text
+}
+
 fn lsp_queue_diagnostics(schedule: LspSchedule, server: LspServer, body: String) {
     let docs = lsp_snapshot(server)
     if schedule.replay {
@@ -1217,19 +1227,24 @@ fn lsp_queue_diagnostics(schedule: LspSchedule, server: LspServer, body: String)
             id: "", body: body, documents: docs, diagnostic: -1 })
         return
     }
-    // A dependency may have changed under any open importer. Replace the
-    // outstanding sweep, including work for closed or reopened URI aliases.
+    // Refresh queued importers against the new overlays, but allow work
+    // on unchanged documents to finish even during continuous typing.
+    let uri = lsp_string(body, "params.textDocument.uri") ?? { "" }
+    let active = lsp_document_index(server, uri)
     if let Some(job) = schedule.analysis.running {
-        if job.id == "" { schedule.analysis.cancel.set(true) }
+        if job.diagnostic >= 0 && (!lsp_diagnostic_current(job, server) ||
+            (active >= 0 && job.documents.index_get(job.diagnostic).uri == docs.index_get(active).uri)) {
+            schedule.analysis.cancel.set(true)
+        }
     }
     let mut i = schedule.queue.len()
     while i > 0 {
         i -= 1
         if schedule.queue.index_get(i).diagnostic >= 0 { let _old = schedule.queue.remove(i) }
     }
-    let uri = lsp_string(body, "params.textDocument.uri") ?? { "" }
-    let active = lsp_document_index(server, uri)
-    for index in 0..docs.len() {
+    // Replacing a sweep must not reset the background turn to file zero.
+    for offset in 0..docs.len() {
+        let index = (schedule.next_background + offset) % docs.len()
         let group = if index == active { LSP_ACTIVE_DIAGNOSTICS } else { LSP_BACKGROUND }
         schedule.queue.push(LspJob { group: group, revision: server.revision, id: "",
             body: "", documents: docs, diagnostic: index })
@@ -1312,7 +1327,12 @@ fn lsp_dispatch_ready(mut schedule: LspSchedule) -> bool {
             if !lsp_write_message(job.body) { return false }
         } else if job.group == LSP_INTERACTIVE && !schedule.replay {
             if !lsp_start(mut schedule.foreground, job) { return false }
-        } else if !lsp_start(mut schedule.analysis, job) { return false }
+        } else {
+            if job.group == LSP_BACKGROUND && job.diagnostic >= 0 {
+                schedule.next_background = job.diagnostic + 1
+            }
+            if !lsp_start(mut schedule.analysis, job) { return false }
+        }
     }
     return true
 }
@@ -1323,7 +1343,7 @@ fn lsp_complete(mut lane: LspLane, server: LspServer, bytes: DomainBytes) -> boo
     defer bytes.drop()
     let Some(job) = lane.running else { return false }
     lane.running = None
-    if lane.cancel.get() || (job.diagnostic >= 0 && job.revision != server.revision) { return true }
+    if lane.cancel.get() || !lsp_diagnostic_current(job, server) { return true }
     let frames = bytes.to_str() catch { return false }
     return frames == "" || stage1_stdout(frames)
 }
@@ -1397,7 +1417,7 @@ pub fn driver_lsp_run_stdio() -> i64 {
     let mut server = with (mem: arena) { lsp_server_new() }
     let mut schedule = LspSchedule {
         queue: with (mem: arena) { DomainVec[LspJob].new() },
-        foreground: foreground, analysis: analysis, cursor: 0, replay: false, stopping: false, shutdown_reply: "",
+        foreground: foreground, analysis: analysis, cursor: 0, next_background: 0, replay: false, stopping: false, shutdown_reply: "",
     }
     let mut rotate_at = LSP_PROTOCOL_ARENA_ROTATE_BYTES
     let mut status = 1

@@ -148,10 +148,13 @@ class IsolationStorm(unittest.TestCase):
                 self.assertEqual(msg["error"]["code"], -32800)
                 self.assertLess(when - start, 0.5)
 
+        # This document is never edited in the next 144 batches. It can
+        # only get another publication through a background sweep.
+        self.latest.pop(active, None)
         elapsed = []
         methods = ("hover", "definition", "completion")
         versions = [1] * len(files)
-        for batch in range(36):
+        for batch in range(144):
             changes = []
             for index in range(batch % 4, len(files), 4):
                 versions[index] += 1
@@ -175,6 +178,7 @@ class IsolationStorm(unittest.TestCase):
                 else:
                     self.assertIn("answer", [entry["label"] for entry in result])
 
+        self.assertIn(active, self.latest, "unchanged file starved during edits")
         # A scheduler that drops background work cannot satisfy this barrier.
         wanted = dict(zip(files, versions))
         wanted[self.edited] = 20
