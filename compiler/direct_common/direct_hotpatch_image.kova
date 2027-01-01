@@ -216,6 +216,44 @@ fn reloc_kind_tag(k: RelocationKind) -> u64 {
     }
 }
 
+fn is_aarch64_target(t: Target) -> bool {
+    return match t {
+        Target.AArch64Darwin => true,
+        Target.AArch64Linux => true,
+        _ => false,
+    }
+}
+
+fn validate_text_code_offset(target: Target, text_len: i64, off: u64) -> Result[void, DirectError] {
+    if text_len <= 0 {
+        return Err(DirectError.Encode("empty hotpatch text section"))
+    }
+    let tlen_u64 = builtin.bitcast[u64](text_len)
+    if is_aarch64_target(target) {
+        if text_len < 4 || (off % 4) != 0 || off > tlen_u64 - 4 {
+            return Err(DirectError.Encode("invalid aarch64 code offset"))
+        }
+        return Ok(void)
+    }
+    if off >= tlen_u64 {
+        return Err(DirectError.Encode("code offset out of text bounds"))
+    }
+    return Ok(void)
+}
+
+fn checked_align_up_i64(value: i64, align: i64) -> Result[i64, DirectError] {
+    if value < 0 || align <= 0 {
+        return Err(DirectError.Encode("invalid negative size or alignment"))
+    }
+    let rem = value % align
+    if rem == 0 { return Ok(value) }
+    let pad = align - rem
+    if value > 9223372036854775807 - pad {
+        return Err(DirectError.Encode("alignment overflow"))
+    }
+    return Ok(value + pad)
+}
+
 fn map_obj_reloc(kind: ObjRelocKind, addend: i64) -> Result[(RelocationKind, i64), DirectError] {
     return match kind {
         ObjRelocKind.Arm64Branch26 => Ok((RelocationKind.B26, addend)),
@@ -224,9 +262,18 @@ fn map_obj_reloc(kind: ObjRelocKind, addend: i64) -> Result[(RelocationKind, i64
         ObjRelocKind.Arm64PageOff12 => Ok((RelocationKind.PageOff12, addend)),
         // ELF/COFF store addend=-4 relative to the patch offset; L1 `fixup_x64_rel32`
         // already computes `target - (pc + 4)`, so normalize by adding 4.
-        ObjRelocKind.X64Pc32 => Ok((RelocationKind.RipRel32, addend + 4)),
-        ObjRelocKind.X64Plt32 => Ok((RelocationKind.Rel32, addend + 4)),
-        ObjRelocKind.X64Rel32 => Ok((RelocationKind.Rel32, addend + 4)),
+        ObjRelocKind.X64Pc32 => {
+            if addend > 9223372036854775803 { return Err(DirectError.Encode("x64 reloc addend overflow")) }
+            return Ok((RelocationKind.RipRel32, addend + 4))
+        },
+        ObjRelocKind.X64Plt32 => {
+            if addend > 9223372036854775803 { return Err(DirectError.Encode("x64 reloc addend overflow")) }
+            return Ok((RelocationKind.Rel32, addend + 4))
+        },
+        ObjRelocKind.X64Rel32 => {
+            if addend > 9223372036854775803 { return Err(DirectError.Encode("x64 reloc addend overflow")) }
+            return Ok((RelocationKind.Rel32, addend + 4))
+        },
         ObjRelocKind.Abs64 => Ok((RelocationKind.Abs64, addend)),
         _ => Err(DirectError.Fallback("unsupported relocation kind for hotpatch image")),
     }
@@ -358,6 +405,9 @@ fn append_relocs(
 ) -> Result[void, DirectError] {
     for i in 0..relocs.len() {
         let r = relocs.index_get(i)
+        if r.offset < 0 {
+            return Err(DirectError.Encode("negative hotpatch reloc offset"))
+        }
         let sym = unit.syms.get(u32_to_i64(r.sym_id)) ?? {
             return Err(DirectError.Encode("hotpatch reloc symbol index out of range"))
         }
@@ -399,6 +449,126 @@ fn append_relocs(
     return Ok(void)
 }
 
+/// Fail-closed structural, section-bound, import-allowlist, PC-table, and unwind validation
+/// matching `x.isa.ExecImage.validate()` and `RelocLinker` preconditions.
+pub fn validate_hotpatch_image(
+    img: DirectHotpatchImage,
+    allowlist: DirectHostImportTable,
+) -> Result[void, DirectError] {
+    if img.magic != HOTPATCH_IMAGE_MAGIC || img.version != HOTPATCH_IMAGE_VERSION {
+        return Err(DirectError.Encode("invalid hotpatch image header"))
+    }
+    let text_len = img.text.len()
+    let rodata_len = img.rodata.len()
+    if text_len <= 0 || rodata_len < 0 {
+        return Err(DirectError.Encode("empty hotpatch text or negative rodata"))
+    }
+    let rodata_off = checked_align_up_i64(text_len, 16)?
+    if rodata_len > HOTPATCH_MAX_IMAGE_BYTES || rodata_off > HOTPATCH_MAX_IMAGE_BYTES - rodata_len {
+        return Err(DirectError.Encode("hotpatch image exceeds size limit"))
+    }
+    validate_text_code_offset(img.target, text_len, img.entry_offset)?
+    if img.integrity_digest != img.compute_digest() {
+        return Err(DirectError.Encode("hotpatch image digest mismatch"))
+    }
+    let is_a64 = is_aarch64_target(img.target)
+    let text_u64 = builtin.bitcast[u64](text_len)
+    let ro_u64 = builtin.bitcast[u64](rodata_len)
+
+    // Validate all symbols: nonempty unique names, unique IDs, valid section bounds.
+    for i in 0..img.symbols.len() {
+        let sym = img.symbols.index_get(i)
+        if byte_len(sym.name) <= 0 {
+            return Err(DirectError.Encode("empty hotpatch symbol name"))
+        }
+        match sym.section {
+            HotpatchSection.Text => {
+                if sym.offset > text_u64 {
+                    return Err(DirectError.Encode("hotpatch text symbol out of bounds"))
+                }
+                if is_a64 && (text_len < 4 || (sym.offset % 4) != 0 || sym.offset > text_u64 - 4) {
+                    return Err(DirectError.Encode("misaligned aarch64 hotpatch text symbol"))
+                }
+            },
+            HotpatchSection.Rodata => {
+                if sym.offset > ro_u64 {
+                    return Err(DirectError.Encode("hotpatch rodata symbol out of bounds"))
+                }
+            },
+        }
+        for j in (i + 1)..img.symbols.len() {
+            let other = img.symbols.index_get(j)
+            if other.id == sym.id || other.name == sym.name {
+                return Err(DirectError.Encode("duplicate hotpatch symbol"))
+            }
+        }
+    }
+
+    // Prevalidate ALL imports (including unreferenced ones): unique IDs/names + allowlist.
+    for i in 0..img.imports.len() {
+        let imp = img.imports.index_get(i)
+        if byte_len(imp.name) <= 0 {
+            return Err(DirectError.Encode("empty hotpatch import name"))
+        }
+        for j in (i + 1)..img.imports.len() {
+            let other = img.imports.index_get(j)
+            if other.id == imp.id || other.name == imp.name {
+                return Err(DirectError.Encode("duplicate hotpatch import"))
+            }
+        }
+        let Some(rule) = allowlist.find(imp.name) else {
+            return Err(DirectError.Fallback("unallowlisted import: " + imp.name))
+        }
+        if rule.abi_signature != imp.abi_signature || import_kind_tag(rule.kind) != import_kind_tag(imp.kind) {
+            return Err(DirectError.Encode("hotpatch import signature mismatch"))
+        }
+        if rule.address == 0 {
+            return Err(DirectError.Encode("null hotpatch import address"))
+        }
+    }
+
+    // Validate all exports: nonempty unique names + valid code offset.
+    for i in 0..img.exports.len() {
+        let exp = img.exports.index_get(i)
+        if byte_len(exp.name) <= 0 {
+            return Err(DirectError.Encode("empty hotpatch export name"))
+        }
+        validate_text_code_offset(img.target, text_len, exp.text_offset)?
+        for j in (i + 1)..img.exports.len() {
+            if img.exports.index_get(j).name == exp.name {
+                return Err(DirectError.Encode("duplicate hotpatch export"))
+            }
+        }
+    }
+
+    // Validate PC table monotonicity and bounds.
+    let mut prev_pc: u64 = 0
+    for i in 0..img.pc_entries.len() {
+        let entry = img.pc_entries.index_get(i)
+        if i > 0 && entry.pc_offset <= prev_pc {
+            return Err(DirectError.Encode("non-monotonic hotpatch pc entry"))
+        }
+        if entry.pc_offset >= text_u64 {
+            return Err(DirectError.Encode("hotpatch pc entry out of bounds"))
+        }
+        prev_pc = entry.pc_offset
+    }
+
+    // Validate unwind records: valid, sorted, strictly non-overlapping, within text.
+    let mut prev_end: u64 = 0
+    for i in 0..img.unwind_records.len() {
+        let rec = img.unwind_records.index_get(i)
+        rec.validate_for_code_size(text_u64) catch {
+            return Err(DirectError.Encode("invalid hotpatch unwind record"))
+        }
+        if i > 0 && rec.pc_begin < prev_end {
+            return Err(DirectError.Encode("overlapping or unsorted hotpatch unwind records"))
+        }
+        prev_end = rec.pc_end
+    }
+    return Ok(void)
+}
+
 /// Lower a Direct Native `ObjUnit` into a validated, digested `DirectHotpatchImage`
 /// for either AArch64 or x86-64 without LLVM or executable memory.
 pub fn lower_obj_to_hotpatch_image(
@@ -417,8 +587,8 @@ pub fn lower_obj_to_hotpatch_image(
     if unit.data.len() > 0 {
         return Err(DirectError.Fallback("mutable .data section disallowed in hotpatch image"))
     }
-    let rodata_off = align_up(unit.text.len(), 16)
-    if rodata_off + unit.rodata.len() > HOTPATCH_MAX_IMAGE_BYTES {
+    let rodata_off = checked_align_up_i64(unit.text.len(), 16)?
+    if unit.rodata.len() < 0 || unit.rodata.len() > HOTPATCH_MAX_IMAGE_BYTES || rodata_off > HOTPATCH_MAX_IMAGE_BYTES - unit.rodata.len() {
         return Err(DirectError.Encode("hotpatch image exceeds size limit"))
     }
     let entry_id = unit.sym_by_name.get(entry_sym) ?? {
@@ -435,9 +605,10 @@ pub fn lower_obj_to_hotpatch_image(
         ObjSymKind.ExternUndef => true,
         _ => false,
     }
-    if !entry_is_text || entry_is_undef {
+    if !entry_is_text || entry_is_undef || entry_def.offset < 0 {
         return Err(DirectError.Encode("hotpatch entry symbol must reside in .text"))
     }
+    validate_text_code_offset(target, unit.text.len(), builtin.bitcast[u64](entry_def.offset))?
 
     let text = DomainBytes.owned_with_capacity(unit.text.len()) catch {
         return Err(DirectError.Encode("oom hotpatch text"))
@@ -464,6 +635,11 @@ pub fn lower_obj_to_hotpatch_image(
     for i in 0..unit.syms.len() {
         let sym = unit.syms.index_get(i)
         if sym.kind == ObjSymKind.ExternUndef { continue }
+        if sym.offset < 0 {
+            rodata.drop(); text.drop()
+            symbols.drop(); imports.drop(); relocations.drop(); exports.drop(); pc_entries.drop(); unwind_records.drop()
+            return Err(DirectError.Encode("negative symbol offset in hotpatch image"))
+        }
         let sec = match sym.section {
             ObjSection.Text => HotpatchSection.Text,
             ObjSection.Rodata => HotpatchSection.Rodata,
@@ -500,20 +676,28 @@ pub fn lower_obj_to_hotpatch_image(
 
     for i in 0..unit.unwind_infos.len() {
         let ui = unit.unwind_infos.index_get(i)
-        if ui.end_offset > ui.begin_offset {
-            let rec = UnwindRecord.with_offsets(
-                builtin.bitcast[u64](ui.begin_offset),
-                builtin.bitcast[u64](ui.end_offset),
-                builtin.bitcast[u64](align_up(ui.frame_bytes, 8)),
-                NO_UNWIND_OFFSET,
-                NO_UNWIND_OFFSET,
-            ) catch {
-                rodata.drop(); text.drop()
-                symbols.drop(); imports.drop(); relocations.drop(); exports.drop(); pc_entries.drop(); unwind_records.drop()
-                return Err(DirectError.Encode("invalid unwind record in hotpatch image"))
-            }
-            unwind_records.push(rec)
+        if ui.begin_offset < 0 || ui.end_offset <= ui.begin_offset || ui.end_offset > unit.text.len() {
+            rodata.drop(); text.drop()
+            symbols.drop(); imports.drop(); relocations.drop(); exports.drop(); pc_entries.drop(); unwind_records.drop()
+            return Err(DirectError.Encode("invalid unwind range in hotpatch image"))
         }
+        let cfa_i64 = checked_align_up_i64(ui.frame_bytes, 8) catch e {
+            rodata.drop(); text.drop()
+            symbols.drop(); imports.drop(); relocations.drop(); exports.drop(); pc_entries.drop(); unwind_records.drop()
+            return Err(e)
+        }
+        let rec = UnwindRecord.with_offsets(
+            builtin.bitcast[u64](ui.begin_offset),
+            builtin.bitcast[u64](ui.end_offset),
+            builtin.bitcast[u64](cfa_i64),
+            NO_UNWIND_OFFSET,
+            NO_UNWIND_OFFSET,
+        ) catch {
+            rodata.drop(); text.drop()
+            symbols.drop(); imports.drop(); relocations.drop(); exports.drop(); pc_entries.drop(); unwind_records.drop()
+            return Err(DirectError.Encode("invalid unwind record in hotpatch image"))
+        }
+        unwind_records.push(rec)
     }
 
     let flags: u32 = if rodata.len() > 0 { HOTPATCH_FLAG_HAS_RODATA } else { 0 }
@@ -537,6 +721,10 @@ pub fn lower_obj_to_hotpatch_image(
         unwind_records: unwind_records,
     }
     let _ = img.seal_digest()
+    validate_hotpatch_image(img, allowlist) catch e {
+        img.destroy()
+        return Err(e)
+    }
     return Ok(img)
 }
 
@@ -572,17 +760,14 @@ pub fn relocate_hotpatch_image(
     base_addr: u64,
     allowlist: DirectHostImportTable,
 ) -> Result[DomainBytes, DirectError] {
-    if img.magic != HOTPATCH_IMAGE_MAGIC || img.version != HOTPATCH_IMAGE_VERSION {
-        return Err(DirectError.Encode("invalid hotpatch image header"))
+    validate_hotpatch_image(img, allowlist)?
+    if base_addr == 0 {
+        return Err(DirectError.Encode("invalid hotpatch relocation base"))
     }
-    if img.integrity_digest != img.compute_digest() {
-        return Err(DirectError.Encode("hotpatch image digest mismatch"))
-    }
-    if img.text.len() <= 0 || base_addr == 0 {
-        return Err(DirectError.Encode("invalid hotpatch relocation base or empty text"))
-    }
-    let ro_off = align_up(img.text.len(), 16)
+    let ro_off = checked_align_up_i64(img.text.len(), 16)?
     let total = ro_off + img.rodata.len()
+    let text_u64 = builtin.bitcast[u64](img.text.len())
+    let ro_u64 = builtin.bitcast[u64](img.rodata.len())
     let out = DomainBytes.owned_with_capacity(total) catch {
         return Err(DirectError.Encode("oom relocated hotpatch buffer"))
     }
@@ -601,8 +786,8 @@ pub fn relocate_hotpatch_image(
             HotpatchSection.Rodata => ro_off,
         }
         let sec_len: u64 = match rel.section {
-            HotpatchSection.Text => builtin.bitcast[u64](img.text.len()),
-            HotpatchSection.Rodata => builtin.bitcast[u64](img.rodata.len()),
+            HotpatchSection.Text => text_u64,
+            HotpatchSection.Rodata => ro_u64,
         }
         let rel_width: u64 = builtin.bitcast[u64](rel.kind.size_bytes())
         if rel.offset > sec_len || rel_width > sec_len - rel.offset {
@@ -611,10 +796,17 @@ pub fn relocate_hotpatch_image(
         if rel.kind.is_aarch64() && (rel.offset % 4) != 0 {
             out.drop(); return Err(DirectError.Encode("unaligned aarch64 hotpatch reloc"))
         }
-        let patch_off = sec_base + builtin.lossy_to[i64](rel.offset)
+        let patch_off_u64 = enc_checked_add_u64(
+            builtin.bitcast[u64](sec_base),
+            rel.offset,
+            EncError.RelocationOverflow,
+        ) catch {
+            out.drop(); return Err(DirectError.Encode("hotpatch patch offset overflow"))
+        }
+        let patch_off = builtin.lossy_to[i64](patch_off_u64)
         let pc_addr = enc_checked_add_u64(
             base_addr,
-            builtin.bitcast[u64](patch_off),
+            patch_off_u64,
             EncError.RelocationOverflow,
         ) catch {
             out.drop(); return Err(DirectError.Encode("hotpatch pc overflow"))
@@ -629,7 +821,10 @@ pub fn relocate_hotpatch_image(
                     HotpatchSection.Text => 0,
                     HotpatchSection.Rodata => builtin.bitcast[u64](ro_off),
                 }
-                enc_checked_add_u64(base_addr, sym_base + sym.offset, EncError.RelocationOverflow) catch {
+                let sym_off_total = enc_checked_add_u64(sym_base, sym.offset, EncError.RelocationOverflow) catch {
+                    out.drop(); return Err(DirectError.Encode("hotpatch symbol offset overflow"))
+                }
+                enc_checked_add_u64(base_addr, sym_off_total, EncError.RelocationOverflow) catch {
                     out.drop(); return Err(DirectError.Encode("hotpatch symbol address overflow"))
                 }
             },
@@ -647,13 +842,22 @@ pub fn relocate_hotpatch_image(
                 rule.address
             },
             HotpatchRelocTarget.TextOffset(off) => {
+                if off >= text_u64 {
+                    out.drop(); return Err(DirectError.Encode("hotpatch text reloc target out of bounds"))
+                }
                 enc_checked_add_u64(base_addr, off, EncError.RelocationOverflow) catch {
                     out.drop(); return Err(DirectError.Encode("hotpatch text offset overflow"))
                 }
             },
             HotpatchRelocTarget.RodataOffset(off) => {
-                enc_checked_add_u64(base_addr, builtin.bitcast[u64](ro_off) + off, EncError.RelocationOverflow) catch {
+                if off >= ro_u64 {
+                    out.drop(); return Err(DirectError.Encode("hotpatch rodata reloc target out of bounds"))
+                }
+                let ro_total = enc_checked_add_u64(builtin.bitcast[u64](ro_off), off, EncError.RelocationOverflow) catch {
                     out.drop(); return Err(DirectError.Encode("hotpatch rodata offset overflow"))
+                }
+                enc_checked_add_u64(base_addr, ro_total, EncError.RelocationOverflow) catch {
+                    out.drop(); return Err(DirectError.Encode("hotpatch rodata address overflow"))
                 }
             },
             HotpatchRelocTarget.Absolute(_) => {

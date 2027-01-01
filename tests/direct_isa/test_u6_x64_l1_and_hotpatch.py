@@ -152,6 +152,7 @@ class TestU6X64L1AndHotpatch(unittest.TestCase):
         self.assertIn("scripts/export_kova_isa.py", text)
         self.assertIn("scripts/audit_isa_boundaries.py", text)
         self.assertIn("KOVA_ISA_EXPORT_TOKEN", text)
+        self.assertIn("--verify --kova", text)
         self.assertIn("inputs.dry_run == false", text)
         self.assertIn("github.event_name == 'workflow_dispatch'", text)
         self.assertIn("refs/heads/main", text)
@@ -177,15 +178,25 @@ class TestU6X64L1AndHotpatch(unittest.TestCase):
 package test_u6_hotpatch_a
 
 import stage1.direct_common.direct_hotpatch_image.{
-    DirectHostImportTable, HotpatchImportKind, lower_obj_to_hotpatch_image,
-    relocate_hotpatch_image,
+    DirectHostImportTable, HotpatchExport, HotpatchImport, HotpatchImportKind,
+    HotpatchReloc, HotpatchRelocTarget, HotpatchSection,
+    lower_obj_to_hotpatch_image, relocate_hotpatch_image, validate_hotpatch_image,
 }
-import stage1.direct_common.direct_obj.{ObjRelocEntry, ObjRelocKind, ObjUnit}
-import stage1.direct_x86_64.x64_isa.{X64CodeBuf, reg_rax, reg_rdi, reg_rsi}
+import stage1.direct_common.direct_obj.{
+    ObjRelocEntry, ObjRelocKind, ObjSection, ObjSymDef, ObjSymKind, ObjUnit,
+    ObjUnwindInfo,
+}
+import stage1.direct_x86_64.x64_isa.{
+    X64CodeBuf, reg_r12, reg_r13, reg_rax, reg_rbx, reg_rdi, reg_rsi, reg_rsp,
+}
 import stage1.storage.bytes.{DomainBytes}
 import std.fmt.{fmt_u64}
 import std.io.{println}
-import x.isa.{Target, X0, a64_enc_add, a64_enc_bl_placeholder, a64_enc_ret}
+import x.isa.{
+    RelocationKind, SP, Target, UnwindRecord, X0, X29, X30,
+    a64_enc_add, a64_enc_bl_placeholder, a64_enc_ldp_post, a64_enc_ret,
+    a64_enc_stp_pre,
+}
 
 fn push_u32_le(b: DomainBytes, w: u32) -> void {
     b.push_byte(builtin.truncate[u8](w & 255)) catch {}
@@ -282,24 +293,232 @@ fn test_u6_x64_hotpatch_reloc() -> void {
     defer bad_allow.destroy()
     assert(bad_allow.allow("host_add", HotpatchImportKind.PureHelper, 0x9999, 0x10000100).is_ok())
     assert(relocate_hotpatch_image(img, base, bad_allow).is_err())
+
+    // [P1-01] R12 as SIB index (REX.X=1), R12 as base (SIB escape), R13 disp=0 (disp8=0).
+    let idx_buf = X64CodeBuf.with_capacity(32) catch { assert_msg(false, "idx_buf"); return }
+    defer idx_buf.destroy()
+    idx_buf.lea_indexed(reg_rax(), reg_rbx(), reg_r12(), 0, 0)
+    assert_eq(idx_buf.buf.len(), 4)
+    assert_eq(idx_buf.buf.at(0) ?? 0, 0x4A)
+    assert_eq(idx_buf.buf.at(1) ?? 0, 0x8D)
+    assert_eq(idx_buf.buf.at(2) ?? 0, 0x04)
+    assert_eq(idx_buf.buf.at(3) ?? 0, 0x23)
+    idx_buf.lea_mem(reg_rax(), reg_r12(), 0)
+    assert_eq(idx_buf.buf.len(), 8)
+    assert_eq(idx_buf.buf.at(4) ?? 0, 0x49)
+    assert_eq(idx_buf.buf.at(5) ?? 0, 0x8D)
+    assert_eq(idx_buf.buf.at(6) ?? 0, 0x04)
+    assert_eq(idx_buf.buf.at(7) ?? 0, 0x24)
+    idx_buf.lea_mem(reg_rax(), reg_r13(), 0)
+    assert_eq(idx_buf.buf.len(), 12)
+    assert_eq(idx_buf.buf.at(8) ?? 0, 0x49)
+    assert_eq(idx_buf.buf.at(9) ?? 0, 0x8D)
+    assert_eq(idx_buf.buf.at(10) ?? 0, 0x45)
+    assert_eq(idx_buf.buf.at(11) ?? 0, 0x00)
+    // RSP as SIB index MUST still trap to UD2 (0F 0B).
+    idx_buf.lea_indexed(reg_rax(), reg_rbx(), reg_rsp(), 0, 0)
+    assert_eq(idx_buf.buf.len(), 14)
+    assert_eq(idx_buf.buf.at(12) ?? 0, 0x0F)
+    assert_eq(idx_buf.buf.at(13) ?? 0, 0x0B)
+}
+
+@test("U6 P1-02..06 negative validation: bounds, addend overflow, unwind, imports")
+fn test_u6_hotpatch_p1_negatives() -> void {
+    let allow = DirectHostImportTable.create()
+    defer allow.destroy()
+    assert(allow.allow("host_ok", HotpatchImportKind.PureHelper, 0x42, 0x10000100).is_ok())
+
+    // Build minimal valid x86-64 unit with a single 5-byte call + 1-byte ret (6 bytes total).
+    let unit = ObjUnit.create() catch { assert_msg(false, "unit"); return }
+    defer unit.destroy()
+    let imp_sym = unit.intern_sym("host_ok")
+    let code = X64CodeBuf.with_capacity(32) catch { assert_msg(false, "code"); return }
+    defer code.destroy()
+    code.call_sym(imp_sym)
+    code.ret()
+    let _ = unit.define_func("fn_ok", true, 0, code.pos())
+    unit.text.append_bytes(code.buf) catch { assert_msg(false, "copy"); return }
+    for i in 0..code.relocs.len() {
+        unit.text_relocs.push(code.relocs.index_get(i))
+    }
+
+    let ok_img = lower_obj_to_hotpatch_image(
+        unit, Target.X86_64Linux, "fn_ok", 0x1, 0x2, 100, 1024, allow
+    ) catch { assert_msg(false, "base valid img"); return }
+    defer ok_img.destroy()
+
+    // [P1-02] Out-of-bounds entry offset & export offset rejected.
+    let mut bad_entry = ok_img
+    bad_entry.entry_offset = 6
+    let _ = bad_entry.seal_digest()
+    assert(validate_hotpatch_image(bad_entry, allow).is_err())
+    assert(relocate_hotpatch_image(bad_entry, 0x10000000, allow).is_err())
+
+    let orig_exp = ok_img.exports.index_get(0)
+    let mut bad_exp = ok_img
+    bad_exp.exports.index_set(0, HotpatchExport { name: "fn_ok", text_offset: 99, abi_signature: 1 })
+    let _ = bad_exp.seal_digest()
+    assert(validate_hotpatch_image(bad_exp, allow).is_err())
+    bad_exp.exports.index_set(0, orig_exp)
+
+    // [P1-03] OOB TextOffset and RodataOffset reloc targets rejected during relocation.
+    let mut bad_trel = ok_img
+    bad_trel.relocations.push(HotpatchReloc {
+        section: HotpatchSection.Text, offset: 1, kind: RelocationKind.Rel32,
+        target: HotpatchRelocTarget.TextOffset(6), addend: 0,
+    })
+    let _ = bad_trel.seal_digest()
+    assert(relocate_hotpatch_image(bad_trel, 0x10000000, allow).is_err())
+    let _ = bad_trel.relocations.pop()
+
+    let mut bad_rrel = ok_img
+    bad_rrel.relocations.push(HotpatchReloc {
+        section: HotpatchSection.Text, offset: 1, kind: RelocationKind.Rel32,
+        target: HotpatchRelocTarget.RodataOffset(0), addend: 0,
+    })
+    let _ = bad_rrel.seal_digest()
+    assert(relocate_hotpatch_image(bad_rrel, 0x10000000, allow).is_err())
+    let _ = bad_rrel.relocations.pop()
+
+    // [P1-04] Addend INT64_MAX - 4 (9223372036854775803) accepted; INT64_MAX - 3 rejected!
+    let add_ok_unit = ObjUnit.create() catch { assert_msg(false, "add_ok"); return }
+    defer add_ok_unit.destroy()
+    let s_ok = add_ok_unit.intern_sym("host_ok")
+    let _ = add_ok_unit.define_func("fn_a", true, 0, 6)
+    add_ok_unit.text.append_bytes(code.buf) catch { assert_msg(false, "copy"); return }
+    add_ok_unit.text_relocs.push(ObjRelocEntry {
+        offset: 1, sym_id: s_ok, kind: ObjRelocKind.X64Pc32, addend: 9223372036854775803,
+    })
+    let add_ok_res = lower_obj_to_hotpatch_image(
+        add_ok_unit, Target.X86_64Linux, "fn_a", 0x1, 0x2, 100, 1024, allow
+    )
+    assert(add_ok_res.is_ok())
+    match add_ok_res { Ok(i_ok) => i_ok.destroy(), Err(_) => {} }
+
+    let add_ov_unit = ObjUnit.create() catch { assert_msg(false, "add_ov"); return }
+    defer add_ov_unit.destroy()
+    let s_ov = add_ov_unit.intern_sym("host_ok")
+    let _ = add_ov_unit.define_func("fn_b", true, 0, 6)
+    add_ov_unit.text.append_bytes(code.buf) catch { assert_msg(false, "copy"); return }
+    add_ov_unit.text_relocs.push(ObjRelocEntry {
+        offset: 1, sym_id: s_ov, kind: ObjRelocKind.X64Pc32, addend: 9223372036854775804,
+    })
+    assert(lower_obj_to_hotpatch_image(
+        add_ov_unit, Target.X86_64Linux, "fn_b", 0x1, 0x2, 100, 1024, allow
+    ).is_err())
+
+    // [P1-03] Negative reloc offset rejected cleanly.
+    let neg_rel_unit = ObjUnit.create() catch { assert_msg(false, "neg_rel"); return }
+    defer neg_rel_unit.destroy()
+    let _ = neg_rel_unit.define_func("fn_n", true, 0, 6)
+    neg_rel_unit.text.append_bytes(code.buf) catch { assert_msg(false, "copy"); return }
+    neg_rel_unit.text_relocs.push(ObjRelocEntry {
+        offset: -1, sym_id: 0, kind: ObjRelocKind.X64Rel32, addend: -4,
+    })
+    assert(lower_obj_to_hotpatch_image(
+        neg_rel_unit, Target.X86_64Linux, "fn_n", 0x1, 0x2, 100, 1024, allow
+    ).is_err())
+
+    // [P1-05] Reversed, negative-frame, overflowing-frame, OOB, and overlapping unwind records rejected.
+    let uw_unit = ObjUnit.create() catch { assert_msg(false, "uw"); return }
+    defer uw_unit.destroy()
+    let _ = uw_unit.define_func("fn_u", true, 0, 6)
+    uw_unit.text.append_bytes(code.buf) catch { assert_msg(false, "copy"); return }
+    // Reversed
+    uw_unit.unwind_infos.push(ObjUnwindInfo {
+        func_sym_id: 0, begin_offset: 4, end_offset: 2, prolog_size: 0, frame_bytes: 16,
+        saved_gpr_mask: 0, saved_xmm_mask: 0, uses_frame_ptr: false, frame_reg: 0,
+        frame_offset: 0, uses_chkstk: false, ops_start: 0, ops_len: 0,
+    })
+    assert(lower_obj_to_hotpatch_image(uw_unit, Target.X86_64Linux, "fn_u", 1, 2, 100, 1024, allow).is_err())
+    uw_unit.unwind_infos.clear()
+    // Negative frame_bytes
+    uw_unit.unwind_infos.push(ObjUnwindInfo {
+        func_sym_id: 0, begin_offset: 0, end_offset: 4, prolog_size: 0, frame_bytes: -8,
+        saved_gpr_mask: 0, saved_xmm_mask: 0, uses_frame_ptr: false, frame_reg: 0,
+        frame_offset: 0, uses_chkstk: false, ops_start: 0, ops_len: 0,
+    })
+    assert(lower_obj_to_hotpatch_image(uw_unit, Target.X86_64Linux, "fn_u", 1, 2, 100, 1024, allow).is_err())
+    uw_unit.unwind_infos.clear()
+    // Overflowing frame_bytes alignment
+    uw_unit.unwind_infos.push(ObjUnwindInfo {
+        func_sym_id: 0, begin_offset: 0, end_offset: 4, prolog_size: 0, frame_bytes: 9223372036854775805,
+        saved_gpr_mask: 0, saved_xmm_mask: 0, uses_frame_ptr: false, frame_reg: 0,
+        frame_offset: 0, uses_chkstk: false, ops_start: 0, ops_len: 0,
+    })
+    assert(lower_obj_to_hotpatch_image(uw_unit, Target.X86_64Linux, "fn_u", 1, 2, 100, 1024, allow).is_err())
+    uw_unit.unwind_infos.clear()
+    // Past text.len()
+    uw_unit.unwind_infos.push(ObjUnwindInfo {
+        func_sym_id: 0, begin_offset: 0, end_offset: 7, prolog_size: 0, frame_bytes: 16,
+        saved_gpr_mask: 0, saved_xmm_mask: 0, uses_frame_ptr: false, frame_reg: 0,
+        frame_offset: 0, uses_chkstk: false, ops_start: 0, ops_len: 0,
+    })
+    assert(lower_obj_to_hotpatch_image(uw_unit, Target.X86_64Linux, "fn_u", 1, 2, 100, 1024, allow).is_err())
+    uw_unit.unwind_infos.clear()
+    // Overlapping intervals
+    uw_unit.unwind_infos.push(ObjUnwindInfo {
+        func_sym_id: 0, begin_offset: 0, end_offset: 4, prolog_size: 0, frame_bytes: 16,
+        saved_gpr_mask: 0, saved_xmm_mask: 0, uses_frame_ptr: false, frame_reg: 0,
+        frame_offset: 0, uses_chkstk: false, ops_start: 0, ops_len: 0,
+    })
+    uw_unit.unwind_infos.push(ObjUnwindInfo {
+        func_sym_id: 0, begin_offset: 2, end_offset: 6, prolog_size: 0, frame_bytes: 16,
+        saved_gpr_mask: 0, saved_xmm_mask: 0, uses_frame_ptr: false, frame_reg: 0,
+        frame_offset: 0, uses_chkstk: false, ops_start: 0, ops_len: 0,
+    })
+    assert(lower_obj_to_hotpatch_image(uw_unit, Target.X86_64Linux, "fn_u", 1, 2, 100, 1024, allow).is_err())
+
+    // [P1-06] Duplicate and unreferenced unallowlisted / mismatched imports rejected.
+    let mut dup_imp = ok_img
+    dup_imp.imports.push(HotpatchImport {
+        id: 99, name: "host_ok", kind: HotpatchImportKind.PureHelper, abi_signature: 0x42,
+    })
+    let _ = dup_imp.seal_digest()
+    assert(validate_hotpatch_image(dup_imp, allow).is_err())
+    let _ = dup_imp.imports.pop()
+
+    let mut unref_imp = ok_img
+    unref_imp.imports.push(HotpatchImport {
+        id: 100, name: "forbidden_unreferenced", kind: HotpatchImportKind.HostService, abi_signature: 1,
+    })
+    let _ = unref_imp.seal_digest()
+    assert(validate_hotpatch_image(unref_imp, allow).is_err())
+    let _ = unref_imp.imports.pop()
+
+    // [P1-02] AArch64 misaligned entry_offset rejected.
+    let a64_u = ObjUnit.create() catch { assert_msg(false, "a64_u"); return }
+    defer a64_u.destroy()
+    let _ = a64_u.define_func("bad_align", true, 2, 4)
+    push_u32_le(a64_u.text, a64_enc_ret())
+    push_u32_le(a64_u.text, a64_enc_ret())
+    assert(lower_obj_to_hotpatch_image(a64_u, Target.AArch64Darwin, "bad_align", 1, 2, 100, 1024, allow).is_err())
 }
 
 @test("U6 AArch64 DirectHotpatchImage matches deterministic digest contract")
 fn test_u6_a64_hotpatch_digest() -> void {
+    // Emit the EXACT 24-byte LR-preserving AArch64 image that Part B links & executes live!
     let unit = ObjUnit.create() catch { assert_msg(false, "unit"); return }
     defer unit.destroy()
-    let helper_off: i64 = 8
-    let _ = unit.define_func("entry_a64", true, 0, 8)
-    let helper_id = unit.define_func("helper_a64", false, helper_off, 8)
-    // Offset 0: bl helper_a64; offset 4: ret
-    push_u32_le(unit.text, a64_enc_bl_placeholder())
-    push_u32_le(unit.text, a64_enc_ret())
-    // Offset 8: add x0, x0, x0; offset 12: ret
+    let _ = unit.define_func("entry_a64", true, 0, 16)
+    let helper_id = unit.define_func("helper_a64", false, 16, 8)
+    let stp = a64_enc_stp_pre(X29, X30, SP, -16) catch { assert_msg(false, "stp"); return }
+    let ldp = a64_enc_ldp_post(X29, X30, SP, 16) catch { assert_msg(false, "ldp"); return }
     let doubled = a64_enc_add(X0, X0, X0) catch { assert_msg(false, "add"); return }
+    // Offset 0: stp x29, x30, [sp, #-16]!
+    // Offset 4: bl helper_a64
+    // Offset 8: ldp x29, x30, [sp], #16
+    // Offset 12: ret
+    // Offset 16: add x0, x0, x0
+    // Offset 20: ret
+    push_u32_le(unit.text, stp)
+    push_u32_le(unit.text, a64_enc_bl_placeholder())
+    push_u32_le(unit.text, ldp)
+    push_u32_le(unit.text, a64_enc_ret())
     push_u32_le(unit.text, doubled)
     push_u32_le(unit.text, a64_enc_ret())
     unit.text_relocs.push(ObjRelocEntry {
-        offset: 0, sym_id: helper_id, kind: ObjRelocKind.Arm64Branch26, addend: 0,
+        offset: 4, sym_id: helper_id, kind: ObjRelocKind.Arm64Branch26, addend: 0,
     })
 
     let allow = DirectHostImportTable.create()
@@ -312,8 +531,8 @@ fn test_u6_a64_hotpatch_digest() -> void {
     let base: u64 = 0x20000000
     let reloc = relocate_hotpatch_image(img, base, allow) catch { assert_msg(false, "reloc a64"); return }
     defer reloc.drop()
-    // BL +8 bytes -> imm26 = 2 -> 0x94000002
-    assert_eq(read_u32_le(reloc, 0), 0x94000002)
+    // BL at offset 4 -> target 16 -> delta +12 bytes -> imm26 = 3 -> 0x94000003
+    assert_eq(read_u32_le(reloc, 4), 0x94000003)
     println("U6_A64_DIGEST=" + fmt_u64(img.integrity_digest))
 
     // Mutable .data section MUST be rejected fail-closed.
@@ -349,60 +568,6 @@ fn test_u6_a64_hotpatch_digest() -> void {
 package tests.u6_live_wx
 
 import x.isa.{{
-    ExecImage, ExecSlab, ImageRelocTarget, ImageSection, LinkPolicy,
-    RelocLinker, RelocationKind, RetireOutcome, SymbolAllowlist, Target,
-    a64_enc_add_reg, a64_enc_bl_placeholder, a64_enc_ret,
-}}
-
-fn push_u32_le(mut out: []mut u8, off: i64, w: u32) -> void {{
-    out[off] = (w & 255) as u8
-    out[off + 1] = ((w >> 8) & 255) as u8
-    out[off + 2] = ((w >> 16) & 255) as u8
-    out[off + 3] = ((w >> 24) & 255) as u8
-}}
-
-@test("U6 live ARM64 W^X: DirectHotpatchImage digest matches ExecImage + executes via RelocLinker")
-fn test_u6_live_wx_exec() -> void {{
-    let mut text: [u8; 16] = [0; 16]
-    push_u32_le(text, 0, a64_enc_bl_placeholder())
-    push_u32_le(text, 4, a64_enc_ret())
-    let doubled = a64_enc_add_reg(true, 0, 0, 0) catch {{ assert_msg(false, "add"); return }}
-    push_u32_le(text, 8, doubled)
-    push_u32_le(text, 12, a64_enc_ret())
-
-    let mut img = ExecImage.new(Target.AArch64Darwin, 0, 0x1234)
-    assert(img.set_text(text).is_ok())
-    assert(img.add_symbol(0, "entry_a64", ImageSection.Text, 0).is_ok())
-    assert(img.add_symbol(1, "helper_a64", ImageSection.Text, 8).is_ok())
-    assert(img.add_reloc(ImageSection.Text, 0, RelocationKind.B26, ImageRelocTarget.InternalSymbol(1), 0).is_ok())
-    assert(img.add_export("entry_a64", 0, 0x77).is_ok())
-    let sealed = img.seal_digest()
-    assert_eq(sealed, {digest_a})
-
-    let slab = ExecSlab.new(65536) catch {{ assert_msg(false, "slab"); return }}
-    let allow = SymbolAllowlist.new()
-    let linker = RelocLinker.new(LinkPolicy.fail_closed_default())
-    let lease = linker.link_and_publish(slab, img, allow) catch {{ assert_msg(false, "link_and_publish"); return }}
-    // Execute live on macOS ARM64: helper_a64(21) == 42!
-    // Note: BL at offset 0 overwrites x30, so exercise non-clobbering entry directly via helper symbol!
-    assert_eq(lease.digest(), {digest_a})
-    let out = lease.call1_i64(21)
-    assert_eq(out, 42)
-    // Verify leased retirement defers until drain().
-    let mut lease_mut = lease
-    match lease_mut.retire(slab) {{
-        Ok(outcome) => assert(outcome == RetireOutcome.Deferred),
-        Err(_) => assert_msg(false, "retire"),
-    }}
-    lease_mut.drain()
-}}
-'''
-                # Note: BL at offset 0 clobbers LR (x30) unless frame saves/restores x30!
-                # Let's wrap BL with STP x29, x30 / LDP x29, x30 so calling entry_a64 returns cleanly!
-                part_b = f'''
-package tests.u6_live_wx
-
-import x.isa.{{
     ExecArena, ExecImage, ImageRelocTarget, ImageSection, LinkPolicy,
     RelocLinker, RelocationKind, RetireOutcome, SymbolAllowlist, Target,
     SP, X0, X29, X30,
@@ -417,28 +582,14 @@ fn push_u32_le(mut out: []mut u8, off: i64, w: u32) -> void {{
     out[off + 3] = ((w >> 24) & 255) as u8
 }}
 
-@test("U6 live ARM64 W^X: DirectHotpatchImage digest matches ExecImage + executes via RelocLinker")
+@test("U6 live ARM64 W^X: exact DirectHotpatchImage digest matches ExecImage executed via RelocLinker")
 fn test_u6_live_wx_exec() -> void {{
-    // First verify EXACT cross-layer digest equality with Stage-1 DirectHotpatchImage!
-    let mut raw: [u8; 16] = [0; 16]
-    push_u32_le(raw, 0, a64_enc_bl_placeholder())
-    push_u32_le(raw, 4, a64_enc_ret())
-    let doubled = a64_enc_add(X0, X0, X0) catch {{ assert_msg(false, "add"); return }}
-    push_u32_le(raw, 8, doubled)
-    push_u32_le(raw, 12, a64_enc_ret())
-
-    let mut digest_img = ExecImage.new(Target.AArch64Darwin, 0, 0x1234)
-    assert(digest_img.set_text(raw).is_ok())
-    assert(digest_img.add_symbol(0, "entry_a64", ImageSection.Text, 0).is_ok())
-    assert(digest_img.add_symbol(1, "helper_a64", ImageSection.Text, 8).is_ok())
-    assert(digest_img.add_reloc(ImageSection.Text, 0, RelocationKind.B26, ImageRelocTarget.InternalSymbol(1), 0).is_ok())
-    assert(digest_img.add_export("entry_a64", 0, 0x77).is_ok())
-    assert_eq(digest_img.seal_digest(), {digest_a})
-
-    // Now execute a properly framed AArch64 BL + RET sequence live inside W^X ExecSlab!
+    // Reconstruct the EXACT 24-byte LR-preserving image emitted by Part A and
+    // assert digest parity on the EXACT image passed into link_and_publish!
     let mut exec_text: [u8; 24] = [0; 24]
     let stp = a64_enc_stp_pre(X29, X30, SP, -16) catch {{ assert_msg(false, "stp"); return }}
     let ldp = a64_enc_ldp_post(X29, X30, SP, 16) catch {{ assert_msg(false, "ldp"); return }}
+    let doubled = a64_enc_add(X0, X0, X0) catch {{ assert_msg(false, "add"); return }}
     push_u32_le(exec_text, 0, stp)
     push_u32_le(exec_text, 4, a64_enc_bl_placeholder())
     push_u32_le(exec_text, 8, ldp)
@@ -452,13 +603,14 @@ fn test_u6_live_wx_exec() -> void {{
     assert(exec_img.add_symbol(1, "helper_a64", ImageSection.Text, 16).is_ok())
     assert(exec_img.add_reloc(ImageSection.Text, 4, RelocationKind.B26, ImageRelocTarget.InternalSymbol(1), 0).is_ok())
     assert(exec_img.add_export("entry_a64", 0, 0x77).is_ok())
-    let _ = exec_img.seal_digest()
+    assert_eq(exec_img.seal_digest(), {digest_a})
 
     let arena = ExecArena.new(65536) catch {{ assert_msg(false, "arena"); return }}
     let mut slab = arena.alloc_slab(65536) catch {{ assert_msg(false, "slab"); return }}
     let allow = SymbolAllowlist.new()
     let linker = RelocLinker.new(LinkPolicy.fail_closed_default())
     let mut lease = linker.link_and_publish(slab, exec_img, allow) catch {{ assert_msg(false, "link_and_publish"); return }}
+    assert_eq(lease.digest(), {digest_a})
     assert_eq(lease.call1_i64(21), 42)
     assert_eq(lease.call1_i64(100), 200)
     match lease.retire(slab) {{

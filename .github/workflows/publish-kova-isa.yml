@@ -27,6 +27,15 @@ name: Publish kova-pkg/isa
         required: false
         default: kova-pkg/isa
         type: string
+      kova_repo:
+        description: Repository providing verified kova release binaries for --verify
+        required: false
+        type: string
+      kova_version:
+        description: Kova release version/tag used for standalone --verify before publish
+        required: false
+        default: rolling
+        type: string
       dry_run:
         description: Verify deterministic export without pushing
         required: false
@@ -71,28 +80,61 @@ jobs:
           find "$out1" -type f | sort | xargs sha256sum > "$RUNNER_TEMP/kova-isa-manifest.sha256"
           cat "$RUNNER_TEMP/kova-isa-manifest.sha256"
 
-      - name: Publish one-way mirror to kova-pkg/isa
-        if: >-
-          github.event_name == 'workflow_dispatch' &&
-          inputs.dry_run == false &&
-          github.ref == 'refs/heads/main'
-        env:
-          EXPORT_TOKEN: ${{ secrets.KOVA_ISA_EXPORT_TOKEN }}
-          TARGET_REPO: ${{ inputs.target_repo || 'kova-pkg/isa' }}
-          RELEASE_TAG: ${{ inputs.tag || '' }}
+  publish:
+    name: Run standalone --verify and publish kova-pkg/isa
+    needs: verify-export
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.dry_run == false &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      EXPORT_TOKEN: ${{ secrets.KOVA_ISA_EXPORT_TOKEN }}
+      TARGET_REPO: ${{ inputs.target_repo || 'kova-pkg/isa' }}
+      RELEASE_TAG: ${{ inputs.tag || '' }}
+      KOVA_REPO: ${{ inputs.kova_repo || vars.KOVA_DIST_REPO || github.repository }}
+      KOVA_VERSION: ${{ inputs.kova_version || 'rolling' }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Provision verified Kova compiler for standalone --verify
+        shell: bash
         run: |
           set -euo pipefail
           if [ -z "$EXPORT_TOKEN" ]; then
             echo "::error::KOVA_ISA_EXPORT_TOKEN secret is required to push to ${TARGET_REPO}"
             exit 1
           fi
+          work=$(mktemp -d "$RUNNER_TEMP/kova-isa-compiler.XXXXXXXX")
+          sh scripts/install.sh --prefix "$work/install"
+          "$work/install/bin/kova" --version
+          echo "KOVA_VERIFY_BIN=$work/install/bin/kova" >> "$GITHUB_ENV"
+
+      - name: Verify exported package standalone tests before publishing
+        shell: bash
+        run: |
+          set -euo pipefail
           export_dir=$(mktemp -d "$RUNNER_TEMP/kova-isa-publish.XXXXXXXX")/isa
-          python3 -B scripts/export_kova_isa.py --out "$export_dir"
+          python3 -B scripts/export_kova_isa.py --out "$export_dir" --verify --kova "$KOVA_VERIFY_BIN"
+          echo "KOVA_ISA_EXPORT_DIR=$export_dir" >> "$GITHUB_ENV"
+
+      - name: Publish one-way mirror to kova-pkg/isa
+        shell: bash
+        run: |
+          set -euo pipefail
           mirror_dir=$(mktemp -d "$RUNNER_TEMP/kova-isa-mirror.XXXXXXXX")/repo
           git clone "https://x-access-token:${EXPORT_TOKEN}@github.com/${TARGET_REPO}.git" "$mirror_dir"
-          # Replace tracked files cleanly while preserving .git history.
           find "$mirror_dir" -mindepth 1 -maxdepth 1 ! -name '.git' -exec rm -rf {} +
-          cp -R "$export_dir"/. "$mirror_dir"/
+          cp -R "$KOVA_ISA_EXPORT_DIR"/. "$mirror_dir"/
           cd "$mirror_dir"
           git config user.name "kova-isa-export[bot]"
           git config user.email "kova-isa-export[bot]@users.noreply.github.com"
