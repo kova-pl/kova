@@ -5,14 +5,25 @@ package kova_stage1
 import build_cas
 import build_dag
 import build_engine
+import build_fetch
 import build_options
 import stage1.storage.manifest.{DomainBuildManifest, domain_manifest_release}
 import stage1.storage.vec.{DomainVec}
+import stage1.storage.bytes.{DomainBytes}
 import std.mem.{ArenaMgr, ByteSize}
 import std.sys.workspace.{BuildOptionValue}
 
-extern "C" fn mkdtemp(template: *mut u8) -> *mut u8
-extern "C" fn rmdir(path: *const u8) -> i32
+extern "C" fn mkdtemp(template: *mut u8) -> i64
+extern "C" fn rmdir(path: String) -> i32
+
+fn w50_mkdtemp(prefix: String) -> String {
+    let template = DomainBytes.owned_from_str(prefix) catch { assert_msg(false, "mkdtemp template"); return "" }
+    defer template.drop()
+    template.push_byte(builtin.truncate[u8](0)) catch { assert_msg(false, "mkdtemp nul"); return "" }
+    assert_msg(unsafe { mkdtemp(template.as_mut_ptr()) } != 0, "mkdtemp failed")
+    template.set_len(template.len() - 1)
+    return template.to_str() catch { assert_msg(false, "mkdtemp to_str"); "" }
+}
 
 fn w50_ok[T](result: Result[T, String]) -> T {
     return match result {
@@ -136,14 +147,80 @@ fn test_finding3_cache_split_matrix_and_fs() {
     w50_err(build_cache_split_parent(".", false), "cannot open global cache root")
     w50_err(build_cache_split_parent("", false), "cannot open global cache root")
 
-    // Real filesystem multi-level directory creation with trailing slash.
-    let base = "/tmp/kova-w50-cas-dir-test"
+    // Real filesystem multi-level directory creation with trailing slash using unique mkdtemp root.
+    let base = w50_mkdtemp("/tmp/kova-w50-cas-XXXXXX")
+    defer {
+        let _r1 = unsafe { rmdir(base + "/nested/deep/cache") }
+        let _r2 = unsafe { rmdir(base + "/nested/deep") }
+        let _r3 = unsafe { rmdir(base + "/nested") }
+        let _r4 = unsafe { rmdir(base) }
+    }
     let nested_fs = w50_ok(build_cache_directory(base + "/nested/deep/cache/"))
-    defer nested_fs.destroy()
     nested_fs.write_atomic("probe.txt", "ok") catch { assert_msg(false, "write probe") }
     let content = nested_fs.read_to_string("probe.txt", 1024) catch { assert_msg(false, "read probe"); "" }
     assert_msg(content == "ok", "nested trailing-slash cache writable")
-    nested_fs.remove("probe.txt") catch {}
+    nested_fs.remove("probe.txt") catch { assert_msg(false, "remove probe") }
+    nested_fs.destroy()
+}
+
+fn test_finding3_fetch_lock_split_and_posix_backslash() {
+    // POSIX: backslash is a valid filename character and must NOT split parent/leaf.
+    let p1 = w50_ok(fetch_lock_split_path("/tmp/dir/a\\b.lock", false))
+    assert_msg(p1.parent == "/tmp/dir" && p1.leaf == "a\\b.lock", "posix backslash in filename")
+
+    let p2 = w50_ok(fetch_lock_split_path("/tmp/dir/foo\\", false))
+    assert_msg(p2.parent == "/tmp/dir" && p2.leaf == "foo\\", "posix trailing backslash filename")
+
+    let p3 = w50_ok(fetch_lock_split_path("a\\b.lock", false))
+    assert_msg(p3.parent == "." && p3.leaf == "a\\b.lock", "posix relative backslash filename")
+
+    let p4 = w50_ok(fetch_lock_split_path("/kova.lock", false))
+    assert_msg(p4.parent == "/" && p4.leaf == "kova.lock", "posix root child")
+
+    let p5 = w50_ok(fetch_lock_split_path("kova.lock", false))
+    assert_msg(p5.parent == "." && p5.leaf == "kova.lock", "posix relative lock")
+
+    w50_err(fetch_lock_split_path("/tmp/", false), "cannot open lock directory")
+    w50_err(fetch_lock_split_path("", false), "cannot open lock directory")
+
+    // Windows: drive roots, backslashes, and UNC shares.
+    let w1 = w50_ok(fetch_lock_split_path("C:\\proj\\kova.lock", true))
+    assert_msg(w1.parent == "C:\\proj" && w1.leaf == "kova.lock", "win backslash path")
+
+    let w2 = w50_ok(fetch_lock_split_path("C:\\kova.lock", true))
+    assert_msg(w2.parent == "C:\\" && w2.leaf == "kova.lock", "win drive backslash root")
+
+    let w3 = w50_ok(fetch_lock_split_path("C:/kova.lock", true))
+    assert_msg(w3.parent == "C:/" && w3.leaf == "kova.lock", "win drive slash root")
+
+    let w4 = w50_ok(fetch_lock_split_path("\\\\server\\share\\kova.lock", true))
+    assert_msg(w4.parent == "\\\\server\\share" && w4.leaf == "kova.lock", "win UNC backslash")
+
+    let w5 = w50_ok(fetch_lock_split_path("//server/share/kova.lock", true))
+    assert_msg(w5.parent == "//server/share" && w5.leaf == "kova.lock", "win UNC slash")
+
+    let w6 = w50_ok(fetch_lock_split_path("\\kova.lock", true))
+    assert_msg(w6.parent == "\\" && w6.leaf == "kova.lock", "win root backslash")
+
+    w50_err(fetch_lock_split_path("C:\\", true), "cannot open lock directory")
+    w50_err(fetch_lock_split_path("C:/", true), "cannot open lock directory")
+    w50_err(fetch_lock_split_path("\\\\server\\share\\", true), "cannot open lock directory")
+
+    // Real POSIX filesystem check: a decoy `b.lock` must NOT be silently opened when
+    // requesting `a\b.lock` (regression against asymmetric basename truncation on POSIX).
+    if !build_cas_is_windows() {
+        let lock_dir = w50_mkdtemp("/tmp/kova-w50-lock-XXXXXX")
+        defer { let _r = unsafe { rmdir(lock_dir) } }
+        let dir_fs = w50_ok(build_cache_directory(lock_dir))
+        let empty_lock = "{\n  \"lock_version\": 1,\n  \"packages\": []\n}\n"
+        dir_fs.write_atomic("b.lock", empty_lock) catch { assert_msg(false, "write decoy lock") }
+        let parsed = w50_ok(read_fetch_lock(lock_dir + "/b.lock"))
+        defer fetch_lock_destroy(parsed)
+        assert_eq(parsed.entries.len(), 0)
+        w50_err(read_fetch_lock(lock_dir + "/a\\b.lock"), "a\\b.lock must be a regular file")
+        dir_fs.remove("b.lock") catch { assert_msg(false, "remove decoy lock") }
+        dir_fs.destroy()
+    }
 }
 
 fn main() -> i64 {
@@ -152,6 +229,7 @@ fn main() -> i64 {
     with (mem: arena) {
         test_finding1_additive_feature_merge_and_conflicts()
         test_finding3_cache_split_matrix_and_fs()
+        test_finding3_fetch_lock_split_and_posix_backslash()
     }
     println("build w50 purefix conformance PASS")
     return 0

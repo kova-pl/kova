@@ -649,13 +649,36 @@ fn fetch_read_text(fs: BuildCacheFs, path: String, limit: i64) -> Result[String,
     while i < bytes.len() { build_buf_push_byte(out, build_byte(bytes, i)); i += 1 }
     return Ok(build_buf_as_str(out))
 }
-pub fn read_fetch_lock(path: String) -> Result[FetchLock, String] {
-    let parent = host_path_dirname(path)
-    let leaf = host_path_basename(path)
+pub struct FetchLockPathSplit { pub parent: String, pub leaf: String, }
+
+pub fn fetch_lock_split_path(path: String, windows: bool) -> Result[FetchLockPathSplit, String] {
+    let n = path.len()
+    if n == 0 { return Err("cannot open lock directory") }
+    let mut i = n - 1
+    while i >= 0 {
+        let byte = str_at(path, i)
+        if byte == 47 || (windows && byte == 92) { break }
+        i -= 1
+    }
+    let leaf = if i < 0 { path } else { str_slice(path, i + 1, n) }
     if leaf == "" { return Err("cannot open lock directory") }
-    let fs = BuildCacheFs.open(parent) catch { return Err("cannot open lock directory") }; defer fs.destroy()
-    if !fs.is_file(leaf) { return Err(leaf + " must be a regular file") }
-    let text = fetch_read_text(fs, leaf, 16777216)?; return parse_fetch_lock(text)
+    let parent = if i < 0 {
+        "."
+    } else if i == 0 {
+        if windows && str_at(path, 0) == 92 { "\\" } else { "/" }
+    } else if windows && i == 2 && has_drive_root(path) {
+        str_slice(path, 0, 3)
+    } else {
+        str_slice(path, 0, i)
+    }
+    return Ok(FetchLockPathSplit { parent: parent, leaf: leaf })
+}
+
+pub fn read_fetch_lock(path: String) -> Result[FetchLock, String] {
+    let split = fetch_lock_split_path(path, build_cas_is_windows())?
+    let fs = BuildCacheFs.open(split.parent) catch { return Err("cannot open lock directory") }; defer fs.destroy()
+    if !fs.is_file(split.leaf) { return Err(split.leaf + " must be a regular file") }
+    let text = fetch_read_text(fs, split.leaf, 16777216)?; return parse_fetch_lock(text)
 }
 pub fn write_fetch_lock(root: String, lock: FetchLock) -> Result[void, String] {
     return fetch_write_named_lock(root, "kova.lock", lock)
