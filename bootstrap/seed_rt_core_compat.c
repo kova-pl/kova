@@ -521,3 +521,76 @@ int64_t kova_vthread_cleanup_until(int64_t manager, uint64_t end) {
 
 SEED_WEAK void* kova_vthread_local_stackless(int64_t manager);
 void* kova_vthread_local_stackless(int64_t manager) { (void)manager; return NULL; }
+
+SEED_WEAK bool keel_comutex_try_lock(keel_comutex_t* mutex);
+bool keel_comutex_try_lock(keel_comutex_t* mutex) { (void)mutex; return false; }
+
+SEED_WEAK keel_wait_status_t keel_comutex_lock(keel_comutex_t* mutex,
+    keel_cancel_state_t* cancel, int64_t deadline_ns);
+keel_wait_status_t keel_comutex_lock(keel_comutex_t* mutex,
+    keel_cancel_state_t* cancel, int64_t deadline_ns) {
+    (void)mutex; (void)cancel; (void)deadline_ns;
+    return (keel_wait_status_t)0;
+}
+
+SEED_WEAK void keel_completion_signal(keel_completion_t* c);
+void keel_completion_signal(keel_completion_t* c) { (void)c; }
+
+SEED_WEAK int64_t keel_sync_chan_create_with_permits(int64_t capacity);
+int64_t keel_sync_chan_create_with_permits(int64_t capacity) { (void)capacity; return 0; }
+
+SEED_WEAK int64_t keel_sync_chan_reserve(int64_t channel, int64_t deadline_ns,
+    int64_t size, int64_t alignment, int64_t out);
+int64_t keel_sync_chan_reserve(int64_t channel, int64_t deadline_ns,
+    int64_t size, int64_t alignment, int64_t out) {
+    (void)channel; (void)deadline_ns; (void)size; (void)alignment; (void)out;
+    return 0;
+}
+
+SEED_WEAK int64_t keel_sync_permit_storage(int64_t handle);
+int64_t keel_sync_permit_storage(int64_t handle) { (void)handle; return 0; }
+
+SEED_WEAK void keel_sync_permit_send(int64_t handle);
+void keel_sync_permit_send(int64_t handle) { (void)handle; }
+
+SEED_WEAK void keel_sync_permit_abort(int64_t handle);
+void keel_sync_permit_abort(int64_t handle) { (void)handle; }
+
+SEED_WEAK void keel_sync_resource_publish(uintptr_t source, uintptr_t owner, uintptr_t waiters);
+void keel_sync_resource_publish(uintptr_t source, uintptr_t owner, uintptr_t waiters) {
+    (void)source; (void)owner; (void)waiters;
+}
+
+SEED_WEAK int32_t keel_sync_wait_resource(uintptr_t owner, uintptr_t predicate,
+    uintptr_t first, uintptr_t second, uintptr_t third,
+    void* cancel, int64_t deadline, bool fast, bool lock_wait, bool pin_data);
+int32_t keel_sync_wait_resource(uintptr_t owner, uintptr_t predicate,
+    uintptr_t first, uintptr_t second, uintptr_t third,
+    void* cancel, int64_t deadline, bool fast, bool lock_wait, bool pin_data) {
+    (void)owner; (void)predicate; (void)first; (void)second; (void)third;
+    (void)cancel; (void)deadline; (void)fast; (void)lock_wait; (void)pin_data;
+    return 0;
+}
+
+SEED_WEAK bool keel_vthread_is_closing(int64_t manager);
+bool keel_vthread_is_closing(int64_t manager) { (void)manager; return false; }
+
+SEED_WEAK int64_t kova_vthread_isolated_with_options(int64_t workers, int64_t max_tasks,
+    uintptr_t options);
+int64_t kova_vthread_isolated_with_options(int64_t workers, int64_t max_tasks,
+    uintptr_t options) {
+    (void)workers; (void)max_tasks; (void)options;
+    return 0;
+}
+
+SEED_WEAK int32_t kova_sl_permit_reserve(int64_t handle, bool scoped, void* init, int64_t job);
+int32_t kova_sl_permit_reserve(int64_t handle, bool scoped, void* init, int64_t job) {
+    (void)handle; (void)scoped; (void)init; (void)job;
+    return 0;
+}
+
+SEED_WEAK void kova_sl_permit_resolve(int64_t job, bool commit);
+void kova_sl_permit_resolve(int64_t job, bool commit) { (void)job; (void)commit; }
+
+SEED_WEAK int64_t kova_sl_scope_active(int64_t scope);
+int64_t kova_sl_scope_active(int64_t scope) { (void)scope; return 0; }
