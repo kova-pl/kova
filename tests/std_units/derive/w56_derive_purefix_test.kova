@@ -1,0 +1,171 @@
+package tests.std_units.derive.w56_derive_purefix
+
+import std.cmp.{Ordering}
+import std.derive.{
+    Codec,
+    derive_decode_json,
+    derive_encode_json,
+    derive_error_message,
+    derive_json_from_typed,
+    derive_ord,
+}
+import std.json.{JsonBuilder}
+
+@derive(Codec, Eq)
+enum AliasState {
+    @json(alias: "old_idle")
+    Idle,
+    @json(alias: "old_busy")
+    Busy(i64),
+}
+
+@test("derive_decode_json honors single @json(alias) on unit and payload variants")
+fn test_variant_single_alias() {
+    let unit_val = derive_decode_json[AliasState]("\"old_idle\"") catch { assert(false); return }
+    assert(unit_val == AliasState.Idle)
+    let payload_val = derive_decode_json[AliasState]("{\"old_busy\":[42]}") catch { assert(false); return }
+    assert(payload_val == AliasState.Busy(42))
+}
+
+fn builder_f64(v: f64) -> String {
+    let mut b = JsonBuilder.new()
+    defer b.close()
+    b.elem_f64(v)
+    return b.finish()
+}
+
+@test("derive_encode_json matches JsonBuilder.elem_f64 for finite f64 and f32 values")
+fn test_derive_encode_json_finite_floats() {
+    let vals64: [4]f64 = [-0.0, 0.0, 1.5, 1e-7]
+    for i in 0..4 {
+        let v = vals64[i]
+        let encoded = derive_encode_json[f64](v)
+        assert_eq(encoded, builder_f64(v))
+        let decoded = derive_decode_json[f64](encoded) catch { assert(false); return }
+        assert(decoded == v)
+    }
+    let vals32: [4]f32 = [-0.0, 0.0, 1.5, 0.25]
+    for i in 0..4 {
+        let v = vals32[i]
+        let encoded = derive_encode_json[f32](v)
+        assert_eq(encoded, builder_f64(builtin.to[f64](v)))
+        let decoded = derive_decode_json[f32](encoded) catch { assert(false); return }
+        assert(decoded == v)
+    }
+}
+
+@derive(Ord)
+struct FloatPair {
+    pub x: f64,
+    pub y: f32,
+}
+
+@test("derive_ord implements IEEE-754 total order for f64, f32, and structs with float fields")
+fn test_derive_ord_float_total_order() {
+    let neg_nan64 = builtin.bitcast[f64](0xfff8000000000000u64)
+    let pos_nan64 = builtin.bitcast[f64](0x7ff8000000000000u64)
+    let neg_inf64 = -1.0 / 0.0
+    let pos_inf64 = 1.0 / 0.0
+    let neg_zero64 = builtin.bitcast[f64](0x8000000000000000u64)
+    let pos_zero64 = 0.0
+    let ordered64: [8]f64 = [neg_nan64, neg_inf64, -1.0, neg_zero64, pos_zero64, 1.0, pos_inf64, pos_nan64]
+    for i in 0..8 {
+        assert(derive_ord[f64](ordered64[i], ordered64[i]) == Ordering.Equal)
+        for j in (i + 1)..8 {
+            assert(derive_ord[f64](ordered64[i], ordered64[j]) == Ordering.Less)
+            assert(derive_ord[f64](ordered64[j], ordered64[i]) == Ordering.Greater)
+        }
+    }
+    assert(derive_ord[f64](pos_nan64, 1.0) != Ordering.Equal)
+    assert(derive_ord[f64](neg_zero64, pos_zero64) == Ordering.Less)
+    assert(derive_ord[f64](pos_nan64, pos_nan64) == Ordering.Equal)
+
+    let neg_nan32 = builtin.bitcast[f32](0xffc00000u32)
+    let pos_nan32 = builtin.bitcast[f32](0x7fc00000u32)
+    let neg_inf32 = builtin.bitcast[f32](0xff800000u32)
+    let pos_inf32 = builtin.bitcast[f32](0x7f800000u32)
+    let neg_zero32 = builtin.bitcast[f32](0x80000000u32)
+    let pos_zero32: f32 = 0.0
+    let neg_one32: f32 = -1.0
+    let pos_one32: f32 = 1.0
+    let ordered32: [8]f32 = [neg_nan32, neg_inf32, neg_one32, neg_zero32, pos_zero32, pos_one32, pos_inf32, pos_nan32]
+    for i in 0..8 {
+        assert(derive_ord[f32](ordered32[i], ordered32[i]) == Ordering.Equal)
+        for j in (i + 1)..8 {
+            assert(derive_ord[f32](ordered32[i], ordered32[j]) == Ordering.Less)
+            assert(derive_ord[f32](ordered32[j], ordered32[i]) == Ordering.Greater)
+        }
+    }
+
+    let p_a = FloatPair { x: neg_zero64, y: pos_nan32 }
+    let p_b = FloatPair { x: pos_zero64, y: neg_nan32 }
+    assert(derive_ord[FloatPair](p_a, p_b) == Ordering.Less)
+    assert(derive_ord[FloatPair](p_b, p_a) == Ordering.Greater)
+    assert(derive_ord[FloatPair](p_a, p_a) == Ordering.Equal)
+}
+
+@derive(Json)
+struct SkipFieldsCfg {
+    pub name: String,
+    @json(skip: true)
+    pub internal: i64,
+    @json(skip_deserializing: true)
+    pub tag: String,
+    @json(skip: true)
+    pub preset: i64 = 99,
+}
+
+@test("derive_json_from_typed defaults @json(skip) and @json(skip_deserializing) fields")
+fn test_json_skip_fields_default_on_decode() {
+    let absent = derive_json_from_typed[SkipFieldsCfg]("{\"name\":\"alpha\"}") catch { assert(false); return }
+    assert_eq(absent.name, "alpha")
+    assert_eq(absent.internal, 0)
+    assert_eq(absent.tag, "")
+    assert_eq(absent.preset, 99)
+
+    let injected = derive_json_from_typed[SkipFieldsCfg](
+        "{\"name\":\"beta\",\"internal\":777,\"tag\":\"evil\",\"preset\":123}"
+    ) catch { assert(false); return }
+    assert_eq(injected.name, "beta")
+    assert_eq(injected.internal, 0)
+    assert_eq(injected.tag, "")
+    assert_eq(injected.preset, 99)
+}
+
+@derive(Error)
+enum TemplateErr {
+    @error("invalid json {foo} near {0}")
+    UnknownPlaceholder(String),
+    @error("unclosed { brace with {0}")
+    UnclosedBeforeValid(String),
+    @error("trailing { open {0} and {")
+    TrailingOpen(String),
+    @error("{{literal}} {0} {{}}")
+    EscapedPayload(String),
+    @error("{{literal}}")
+    EscapedUnit,
+}
+
+@test("derive_error_message preserves unknown placeholders, unclosed braces, and brace escapes")
+fn test_error_template_braces_and_placeholders() {
+    assert_eq(
+        derive_error_message[TemplateErr](TemplateErr.UnknownPlaceholder("tok")),
+        "invalid json {foo} near tok"
+    )
+    assert_eq(
+        derive_error_message[TemplateErr](TemplateErr.UnclosedBeforeValid("tok")),
+        "unclosed { brace with tok"
+    )
+    assert_eq(
+        derive_error_message[TemplateErr](TemplateErr.TrailingOpen("x")),
+        "trailing { open x and {"
+    )
+    assert_eq(
+        derive_error_message[TemplateErr](TemplateErr.EscapedPayload("v")),
+        "{literal} v {}"
+    )
+    assert_eq(
+        derive_error_message[TemplateErr](TemplateErr.EscapedUnit),
+        "{literal}"
+    )
+}
