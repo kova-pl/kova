@@ -701,14 +701,18 @@ def main(argv: list[str] | None = None) -> int:
         (args.cpp, CPP_BEGIN, CPP_END, cpp_gen),
         (args.direct, DIRECT_BEGIN, DIRECT_END, direct_gen),
     ]
-    drift = False
+    staged: list[tuple[Path, str, str]] = []
     for path, begin, end, gen in targets:
-        orig = path.read_text(encoding="utf-8")
         try:
+            orig = path.read_text(encoding="utf-8")
             updated = replace_marked_section(orig, begin, end, gen, path)
-        except ValueError as exc:
+        except (OSError, ValueError) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
+        staged.append((path, orig, updated))
+
+    drift = False
+    for path, orig, updated in staged:
         if args.check:
             if updated != orig:
                 drift = True

@@ -277,6 +277,45 @@ class CbpirSchemaParityTests(unittest.TestCase):
         self.assertNotEqual(new_digest, self.digest)
         self.assertNotEqual(new_fp64, self.fp64)
 
+    def test_atomic_regeneration_no_partial_writes(self) -> None:
+        kova_stale = self.kova.replace(
+            "pub const CBPIR_OP_ADD: u16 = 7",
+            "pub const CBPIR_OP_ADD: u16 = 99",
+            1,
+        )
+        cpp_stale = self.cpp.replace(
+            "static_assert(offsetof(CbpirInst, op2) == 20);",
+            "static_assert(offsetof(CbpirInst, op2) == 24);",
+            1,
+        )
+        self.assertNotEqual(kova_stale, self.kova)
+        self.assertNotEqual(cpp_stale, self.cpp)
+
+        for label, direct_content in (
+            ("missing", None),
+            ("malformed_markers", self.direct.replace(gen.DIRECT_END, "// broken", 1)),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                kova_copy = tmp / "cbpir_format.kova"
+                cpp_copy = tmp / "cbpir_wire.h"
+                direct_copy = tmp / "direct_cbpir.kova"
+                kova_copy.write_text(kova_stale, encoding="utf-8")
+                cpp_copy.write_text(cpp_stale, encoding="utf-8")
+                if direct_content is not None:
+                    direct_copy.write_text(direct_content, encoding="utf-8")
+                proc = subprocess.run(
+                    [sys.executable, "-B", str(GEN_SCRIPT),
+                     "--kova", str(kova_copy), "--cpp", str(cpp_copy), "--direct", str(direct_copy)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("ERROR:", proc.stderr)
+                self.assertEqual(kova_copy.read_text(encoding="utf-8"), kova_stale)
+                self.assertEqual(cpp_copy.read_text(encoding="utf-8"), cpp_stale)
+
 
 if __name__ == "__main__":
     unittest.main()
