@@ -5,12 +5,11 @@ package rt.sync.io_poll
 import rt.mem.allocation.{realloc}
 import rt.sync.os_mutex.{keel_os_mutex_lock, keel_os_mutex_unlock}
 import rt.io.watch.{put,
-    SHARD_CANCELED, INFINITE, SHARD_CONTROL_PENDING, SHARD_POLLING, SHARD_POLL_CAPACITY,
+    SHARD_CANCELED, SHARD_CONTROL_PENDING, SHARD_POLLING, SHARD_POLL_CAPACITY,
     SHARD_POLL_EVENTS, SHARD_POLL_NATIVE, WATCH_EVENTS,
     WATCH_INSTALLED,
 
     Shard, ReactorWait, KQUEUE, WSAPOLL, at, nil, dispatch_ready, expire, fd_bucket,
-    service_drain, complete, refresh, remove_timer,
     finish_closes, keel_monotonic_now_ns, remove_change, watch_events,
 }
 
@@ -102,36 +101,21 @@ fn capacity(shard: *mut Shard, needed: usize) -> bool {
     }
 }
 
-// dispatch_ready queues each event even when the drain slice is spent.
-// Hold both new and previously queued readiness until every deadline
-// due at this sample has won. The remaining root forces a zero-time poll.
-pub fn expire_local(shard: *mut Shard, batch: *mut *mut ReactorWait) {
-    let now = unsafe { keel_monotonic_now_ns() }
-    let mut count = 0
+// Do not spend a second expiration budget before polling. The gate is
+// released and the previous wake batch delivered between slices.
+pub fn poll_delay(shard: *mut Shard, limit: u64, batch: *mut *mut ReactorWait) -> u64 {
     unsafe {
-        while builtin.addr((*shard).timers) != 0 {
-            let wait = (*shard).timers
-            if (*wait).deadline > now { break }
-            if count == 32 || (count != 0 && keel_monotonic_now_ns() - now >= 10000) {
-                (*shard).drained = true
-                return
-            }
-            let watch = (*wait).watch
-            if builtin.addr(watch) != 0 && (*watch).closing {
-                // Retire only the heap link. The close drain still owns
-                // delivery and its status, including the waiter order.
-                remove_timer(wait)
-            } else {
-                complete(wait, (*wait).timer_result, batch)
-                if builtin.addr(watch) != 0 { refresh(shard, watch) }
-            }
-            count += 1
-        }
-        service_drain(shard, batch)
+        if (*shard).more_due || builtin.addr(*batch) != 0 { return 0 }
+        let first = (*shard).timers
+        if builtin.addr(first) == 0 { return limit }
+        let now = keel_monotonic_now_ns()
+        if (*first).deadline <= now { return 0 }
+        let delay = (*first).deadline - now
+        return if delay < limit { delay } else { limit }
     }
 }
 
-pub fn windows_poll(shard: *mut Shard, ns: u64, wakes: *mut *mut ReactorWait, local: bool) -> bool {
+pub fn windows_poll(shard: *mut Shard, ns: u64, wakes: *mut *mut ReactorWait) -> bool {
     unsafe {
         (*shard).drained = false
         let delay: u64 = if builtin.addr((*shard).drain_head) != 0 { 0 } else { ns }
@@ -171,8 +155,7 @@ pub fn windows_poll(shard: *mut Shard, ns: u64, wakes: *mut *mut ReactorWait, lo
         finish_closes(shard)
         if (*shard).stopping { return false }
         if ready < 0 { return ready == -2 }
-        if local { expire_local(shard, wakes) }
-        else { expire(shard, keel_monotonic_now_ns(), wakes) }
+        expire(shard, keel_monotonic_now_ns(), wakes)
         let mut i: i32 = 0
         while i < ready {
             let event = *event_at(base, i as usize)
@@ -230,7 +213,7 @@ pub fn poll_turn(shard: *mut Shard, ns: u64, wakes: *mut *mut ReactorWait,
                  storage: *mut PollStorage) -> bool {
     unsafe {
         if (*shard).kind == WSAPOLL {
-            return windows_poll(shard, ns, wakes, (*shard).owner != 0)
+            return windows_poll(shard, ns, wakes)
         }
         let ready = poll_ready(shard, ns, storage)
         if ready == POLL_INTERRUPTED { return true }
@@ -253,11 +236,7 @@ pub fn poll_batch(shard: *mut Shard, limit: u64, batch: *mut *mut ReactorWait,
     unsafe {
         *batch = (*shard).canceled
         put[*mut ReactorWait](builtin.addr(shard) + SHARD_CANCELED, nil[ReactorWait]())
-        let now = keel_monotonic_now_ns()
-        expire(shard, now, batch)
-        let first = (*shard).timers
-        let delay = if builtin.addr(first) != 0 { (*first).deadline - now } else { INFINITE }
-        let interval: u64 = if builtin.addr(*batch) != 0 { 0 } else if delay < limit { delay } else { limit }
+        let interval = poll_delay(shard, limit, batch)
         return poll_turn(shard, interval, batch, scratch)
     }
 }

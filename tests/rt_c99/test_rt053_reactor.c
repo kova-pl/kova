@@ -49,6 +49,40 @@ static void fanout(keel_reactor_t *r) {
     close(fd[1]);
 }
 
+static int expired;
+static void timeout_wait(void *arg, int32_t status) {
+    int *seen = arg;
+    CHECK(status == KEEL_IO_WOULD_BLOCK && !*seen);
+    *seen = 1;
+    ++expired;
+}
+
+static void deadline_fanout(keel_reactor_t *r) {
+    enum { N = 1000 };
+    int fd[2], seen[N] = {0};
+    void *handles[N];
+    CHECK(!pipe(fd));
+    uint64_t deadline = keel_monotonic_now_ns() + 200000000;
+    for (int i = 0; i < N; ++i) {
+        CHECK(!keel_reactor_wait_fd_async(r, fd[0], KEEL_REACTOR_READ, NULL,
+              deadline, timeout_wait, &seen[i], &handles[i]) && handles[i]);
+    }
+    // All waits are due when the read event first becomes observable.
+    while (keel_monotonic_now_ns() < deadline) {}
+    CHECK(write(fd[1], "x", 1) == 1);
+    while (expired < N) {
+        int prior = expired;
+        CHECK(kova_reactor_local_turn(r, 1000000000));
+        CHECK(expired > prior && expired - prior <= 32);
+    }
+    for (int i = 0; i < N; ++i) {
+        CHECK(seen[i]);
+        keel_reactor_wait_fd_release(handles[i]);
+    }
+    CHECK(!keel_reactor_close_fd(r, fd[0]));
+    close(fd[1]);
+}
+
 static int closed;
 static void terminal(void *arg, int32_t status) {
     int *seen = arg;
@@ -202,6 +236,7 @@ int main(void) {
     keel_reactor_t *r = kova_reactor_local_create();
     CHECK(r);
     fanout(r);
+    deadline_fanout(r);
     terminal_fanout(r, LOCAL_CLOSE);
     terminal_fanout(r, REMOTE_CLOSE);
     terminal_fanout(r, ARM_ERROR);
