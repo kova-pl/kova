@@ -13,8 +13,8 @@ import stage1.v2.pir.def_pir.{
     PirOrigin, PirProofUse, PirCoroSummary,
     FramedHasher, hash_pkg_key, hash_def_key, hash_instance_key,
     PIR_REP_STRUCTURED, ID_NONE,
-    OP_COUNT, OP_CONST, OP_ADD, OP_LOAD, OP_STORE, OP_ADDR_LOCAL,
-    OP_CALL_RESOLVED, OP_BRANCH, OP_RETURN,
+    OP_COUNT, OP_CONST, OP_ADD, OP_EQ, OP_LOAD, OP_STORE, OP_ADDR_LOCAL,
+    OP_CALL, OP_CALL_RESOLVED, OP_CAST, OP_BRANCH, OP_RETURN,
     BLOCK_FLAG_ENTRY, BLOCK_FLAG_EXIT,
 }
 import stage1.v2.pir.pass_contract.{
@@ -160,47 +160,70 @@ fn build_sample_builder(span_line_a: u32, span_line_b: u32, swap_spans: bool) ->
     return move b
 }
 
-fn make_valid_coro_cert() -> CoroCert {
+fn build_coro_def_pir(state_count: u32, frame_bytes: u64, embedded_bytes: u32) -> Result[(DefPir, CoroCert), DefPirError] {
     let pkg = hash_pkg_key("demo.async", "1.0.0")
     let def_key = hash_def_key(pkg, "demo.async.fetch", 1, 0)
     let inst_key = hash_instance_key(def_key, make_digest("targs:unit"), 1)
+    let mut b = DefPirBuilder.new(inst_key, def_key, pkg, make_digest("src:coro:v1"), PIR_REP_STRUCTURED, 8)
+    let sym = b.intern_symbol("fetch")
+    let ty_u = b.add_type(PirType {
+        kind: 1, flags: 0, tag_bits: 0, align: 1, name: sym, package_symbol: sym,
+        first: 0, second: 0, extra: Range32.empty(), structural_key: make_digest("ty:void"),
+    })
+    let decl_id = b.add_decl(PirDecl {
+        key: inst_key, name: sym, link_name: sym, export_name: sym,
+        ret_ty: ty_u, params: Range32.empty(), flags: 0, effects: 1,
+        stackless_role: 6, shared_mono: false, abi_digest: make_digest("abi:coro"),
+    })
+    b.declaration = decl_id
+    let sp = b.add_span(PirSpan { line: 10, column: 1, file: 0 })
+    let sc = b.add_scope(PirScope { parent: ID_NONE, span: sp })
+    let org = b.add_origin(PirOrigin {
+        operation_id: make_digest("op:coro"), source_operation: make_digest("src_op:coro"),
+        transform: 0, ordinal: 0,
+    })
+    let r0 = b.add_inst(PirInst {
+        opcode: OP_RETURN, flags: 0, result: ID_NONE, ty: ty_u,
+        op0: ID_NONE, op1: ID_NONE, op2: ID_NONE, extra: Range32.empty(),
+        span: sp, scope: sc, origin: org,
+    })
+    let mut binst: [1]u32 = [r0.raw]
+    let empty_cl: [0]u32 = []
+    let eb = b.add_block(binst[0..1], r0.raw, empty_cl[0..0], BLOCK_FLAG_ENTRY)
+    let _b1 = b.add_block(binst[0..1], r0.raw, empty_cl[0..0], BLOCK_FLAG_EXIT)
+    b.entry_block = eb
+
+    let pre = b.freeze()?
     let mut edges = Vec[CoroStateEdge].new()
-    edges.push(CoroStateEdge {
-        from_state: 0,
-        to_state: 1,
-        has_resume_path: true,
-        has_destroy_cleanup: true,
-        aliased_slot_conflict: false,
-    })
-    edges.push(CoroStateEdge {
-        from_state: 1,
-        to_state: 2,
-        has_resume_path: true,
-        has_destroy_cleanup: true,
-        aliased_slot_conflict: false,
-    })
-    // Valid physical frame bounds: header(64) + embedded(64) == 128 <= checked_frame_bytes(128).
+    edges.push(CoroStateEdge { from_state: 0, to_state: 1, has_resume_path: true, has_destroy_cleanup: true, aliased_slot_conflict: false })
+    edges.push(CoroStateEdge { from_state: 1, to_state: 2, has_resume_path: true, has_destroy_cleanup: true, aliased_slot_conflict: false })
+
     let mut cert = CoroCert {
         version: 1,
         original: inst_key,
-        original_ir: make_digest("coro:orig_ir"),
+        original_ir: pre.ir_digest,
         suspend_digest: make_digest("coro:suspend"),
         live_digest: make_digest("coro:live"),
         layout_digest: make_digest("coro:layout"),
         embedding_digest: make_digest("coro:embed"),
         cleanup_digest: make_digest("coro:cleanup"),
         mapping_digest: make_digest("coro:map"),
-        emitted_cfg_digest: make_digest("coro:cfg"),
-        state_count: 2,
-        checked_frame_bytes: 128,
+        emitted_cfg_digest: pre.code_digest,
+        state_count: state_count,
+        checked_frame_bytes: frame_bytes,
         header_bytes: CORO_HEADER_BYTES_64,
-        embedded_bytes: 64,
+        embedded_bytes: embedded_bytes,
         cleanup_word_count: 1,
         transitions: move edges,
         verified: false,
         digest: Digest256.zero(),
     }
-    return cert.seal()
+    let sealed = cert.seal()
+    return Ok((move pre, move sealed))
+}
+
+fn unwrap_coro(state_count: u32, frame_bytes: u64, embedded_bytes: u32) -> Result[(DefPir, CoroCert), DefPirError] {
+    return build_coro_def_pir(state_count, frame_bytes, embedded_bytes)
 }
 
 fn test_def_pir_freeze_and_regressions() -> void {
@@ -324,7 +347,47 @@ fn test_def_pir_freeze_and_regressions() -> void {
     })
     assert(bad_local.freeze().is_err())
 
-    println("PASS: DefPir freeze, scratch survival, canonical opcodes, metadata-swap digest sensitivity, R1 #1/#2/#3 regressions")
+    // [R2 Finding #1] Reject OP_EQ with out-of-bounds operand value ID.
+    let mut bad_eq = build_sample_builder(10, 12, false)
+    let _be = bad_eq.add_inst(PirInst {
+        opcode: OP_EQ, flags: 0, result: ID_NONE, ty: 0,
+        op0: 0, op1: 88, op2: ID_NONE,
+        extra: Range32.empty(), span: 0, scope: 0, origin: 0,
+    })
+    assert(bad_eq.freeze().is_err())
+
+    // [R2 Finding #1] Reject OP_CAST with out-of-bounds destination type ID.
+    let mut bad_cast = build_sample_builder(10, 12, false)
+    let _bcst = bad_cast.add_inst(PirInst {
+        opcode: OP_CAST, flags: 0, result: ID_NONE, ty: 0,
+        op0: 0, op1: 77, op2: ID_NONE,
+        extra: Range32.empty(), span: 0, scope: 0, origin: 0,
+    })
+    assert(bad_cast.freeze().is_err())
+
+    // [R2 Finding #1] Reject OP_CALL with invalid SSA value ID inside args range!
+    let mut bad_call_arg = build_sample_builder(10, 12, false)
+    let mut bad_arg_vals: [1]u32 = [55]
+    let r_bad_arg = bad_call_arg.push_operands(bad_arg_vals[0..1])
+    let _bca = bad_call_arg.add_inst(PirInst {
+        opcode: OP_CALL, flags: 0, result: ID_NONE, ty: 0,
+        op0: 0, op1: r_bad_arg.start, op2: r_bad_arg.len,
+        extra: Range32.empty(), span: 0, scope: 0, origin: 0,
+    })
+    assert(bad_call_arg.freeze().is_err())
+
+    // [R2 Finding #1] Reject OP_CALL_RESOLVED with invalid SSA value ID inside args range!
+    let mut bad_cr_arg = build_sample_builder(10, 12, false)
+    let mut bad_cr_vals: [1]u32 = [66]
+    let r_bad_cr = bad_cr_arg.push_operands(bad_cr_vals[0..1])
+    let _bcr = bad_cr_arg.add_inst(PirInst {
+        opcode: OP_CALL_RESOLVED, flags: 0, result: ID_NONE, ty: 0,
+        op0: r_bad_cr.start, op1: r_bad_cr.len, op2: 0,
+        extra: Range32.empty(), span: 0, scope: 0, origin: 0,
+    })
+    assert(bad_cr_arg.freeze().is_err())
+
+    println("PASS: DefPir freeze, scratch survival, canonical 118-opcode descriptor validation, metadata-swap sensitivity, R1/R2 regressions")
 }
 
 fn test_pass_contracts_and_coro_cert() -> void {
@@ -368,32 +431,52 @@ fn test_pass_contracts_and_coro_cert() -> void {
     }
     assert(verify_pipeline(weakened.as_slice(), PirPhase.Hir, 0).is_err())
 
-    // Step-by-step execution with valid CoroCert succeeds across all 13 passes.
+    // Step-by-step execution with valid CoroCert bound to actual emitted DefPir succeeds across all 13 passes.
     let mut state = PassPipelineState.new(PirPhase.Hir, 0, make_digest("ir:hir"))
-    let valid_cert = make_valid_coro_cert()
-    assert(verify_coro_cert(valid_cert).is_ok())
+    let ref_r = build_coro_def_pir(2, 128, 64)
+    assert(ref_r.is_ok())
+    let (coro_pir_ref, valid_cert_ref) = match move ref_r { Ok(move pair) => move pair, Err(_) => return }
+    assert(verify_coro_cert(valid_cert_ref, coro_pir_ref).is_ok())
 
     for i in 0..contracts.len() {
         let c = contracts[i]
-        let cert_opt: Option[CoroCert] = if c.id == PassId.PostSplitVerify || c.id == PassId.Freeze {
-            Some(make_valid_coro_cert())
-        } else {
-            None
-        }
+        let need_coro = c.id == PassId.PostSplitVerify || c.id == PassId.Freeze
         let after = make_digest("ir:step")
         let deps = make_digest("deps:step")
         let evid = make_digest("evid:step")
-        assert(apply_pass(state, c, after, deps, evid, move cert_opt).is_ok())
+        if need_coro {
+            let pair_r = build_coro_def_pir(2, 128, 64)
+            assert(pair_r.is_ok())
+            let (cp, cc) = match move pair_r { Ok(move pair) => move pair, Err(_) => return }
+            assert(apply_pass(state, c, after, deps, evid, Some(move cc), Some(move cp)).is_ok())
+        } else {
+            assert(apply_pass(state, c, after, deps, evid, None, None).is_ok())
+        }
     }
     assert_eq(state.receipts.len(), 13)
     assert(state.phase == PirPhase.Encoded)
 
+    // [R2 Finding #3] apply_pass() MUST reject forged non-canonical contract jumping Hir -> Frozen!
+    let mut forged_state = PassPipelineState.new(PirPhase.Hir, 0, make_digest("p0"))
+    let forged_jump = PassContract {
+        id: PassId.Lower, version: 1, input: PirPhase.Hir, output: PirPhase.Frozen,
+        required_invariants: 0,
+        provided_invariants: FACT_IMMUTABLE_OWNERSHIP_VALID | FACT_CONTENT_DIGESTS_VALID,
+        preserved_invariants: 0,
+        invalidated_invariants: 0,
+        authority_mask: AUTH_STRUCTURAL,
+        failure: PassFailure.Reject,
+        may_change_cfg: false, may_change_abi: false, may_create_defs: false,
+        may_elide_checks: false, deterministic: true, scratch_limit: 1024,
+    }
+    assert(apply_pass(forged_state, forged_jump, make_digest("p1"), make_digest("d"), make_digest("e"), None, None).is_err())
+
     // Fail-closed: broken phase ordering & missing invariants rejected.
     let mut wrong_phase = PassPipelineState.new(PirPhase.Hir, 0, make_digest("p0"))
-    assert(apply_pass(wrong_phase, contracts[2], make_digest("p1"), make_digest("d"), make_digest("e"), None).is_err())
+    assert(apply_pass(wrong_phase, contracts[2], make_digest("p1"), make_digest("d"), make_digest("e"), None, None).is_err())
 
     let mut missing_fact = PassPipelineState.new(PirPhase.Verified, FACT_TABLES_VALID, make_digest("p0"))
-    assert(apply_pass(missing_fact, contracts[2], make_digest("p1"), make_digest("d"), make_digest("e"), None).is_err())
+    assert(apply_pass(missing_fact, contracts[2], make_digest("p1"), make_digest("d"), make_digest("e"), None, None).is_err())
 
     // Fail-closed: contradictory provides & invalidates, stale CFG, unauthorized elision.
     let bad_overlap = PassContract {
@@ -435,49 +518,74 @@ fn test_pass_contracts_and_coro_cert() -> void {
     }
     assert(validate_contract(bad_elide).is_err())
 
-    // Fail-closed: missing CoroCert on PostSplitVerify rejected.
+    // Fail-closed: missing CoroCert and missing expected DefPir on PostSplitVerify rejected.
     let no_cert_facts: u64 = FACT_TABLES_VALID | FACT_TYPES_VALID | FACT_CFG_SSA_VALID | FACT_OWNERSHIP_CLEANUP_VALID | FACT_EFFECTS_VALID | FACT_ORIGINS_VALID | FACT_ABI_FINALIZED | FACT_CORO_PLAN_VALID
     let mut no_cert_state = PassPipelineState.new(PirPhase.CoroutineSplit, no_cert_facts, make_digest("p0"))
-    assert(apply_pass(no_cert_state, contracts[10], make_digest("p1"), make_digest("d"), make_digest("e"), None).is_err())
+    assert(apply_pass(no_cert_state, contracts[10], make_digest("p1"), make_digest("d"), make_digest("e"), None, None).is_err())
+    let only_r = build_coro_def_pir(2, 128, 64)
+    assert(only_r.is_ok())
+    let (_, only_cert) = match move only_r { Ok(move pair) => move pair, Err(_) => return }
+    assert(apply_pass(no_cert_state, contracts[10], make_digest("p1"), make_digest("d"), make_digest("e"), Some(move only_cert), None).is_err())
+
+    // [R2 Finding #2] CoroCert bound to a DIFFERENT DefPir (wrong function identity/IR/CFG) MUST be rejected!
+    let other_b = build_sample_builder(10, 12, false)
+    let other_pir = match other_b.freeze() { Ok(move p) => move p, Err(_) => return }
+    let v2_r = build_coro_def_pir(2, 128, 64)
+    assert(v2_r.is_ok())
+    let (_, valid_cert_2) = match move v2_r { Ok(move pair) => move pair, Err(_) => return }
+    assert(verify_coro_cert(valid_cert_2, other_pir).is_err())
 
     // [R1 Finding #4] header(64) + embedded(256) > checked_frame_bytes(128) MUST be rejected!
-    let mut frame_overflow = make_valid_coro_cert()
+    let ov_r = build_coro_def_pir(2, 128, 64)
+    assert(ov_r.is_ok())
+    let (p_ov, mut frame_overflow) = match move ov_r { Ok(move pair) => move pair, Err(_) => return }
     frame_overflow.embedded_bytes = 256
     frame_overflow.checked_frame_bytes = 128
-    assert(verify_coro_cert(frame_overflow).is_err())
+    assert(verify_coro_cert(frame_overflow, p_ov).is_err())
 
     // [R1 Finding #4] Embedded exceeding CORO_MAX_EMBEDDED_BYTES (512) MUST be rejected!
-    let mut bad_embed = make_valid_coro_cert()
-    bad_embed.checked_frame_bytes = 1024
+    let em_r = build_coro_def_pir(2, 1024, 64)
+    assert(em_r.is_ok())
+    let (p_em, mut bad_embed) = match move em_r { Ok(move pair) => move pair, Err(_) => return }
     bad_embed.embedded_bytes = CORO_MAX_EMBEDDED_BYTES + 1
-    assert(verify_coro_cert(bad_embed).is_err())
+    assert(verify_coro_cert(bad_embed, p_em).is_err())
 
-    // [R1 Finding #4] Uncovered state (state_count=3, only states 0 & 1 covered) MUST be rejected!
-    let mut uncovered = make_valid_coro_cert()
+    // [R1 Finding #4 & R2 #2] Uncovered state / state_count > block_count MUST be rejected!
+    let un_r = build_coro_def_pir(2, 128, 64)
+    assert(un_r.is_ok())
+    let (p_un, mut uncovered) = match move un_r { Ok(move pair) => move pair, Err(_) => return }
     uncovered.state_count = 3
     let uncovered_sealed = uncovered.seal()
-    assert(verify_coro_cert(uncovered_sealed).is_err())
+    assert(verify_coro_cert(uncovered_sealed, p_un).is_err())
 
     // [R1 Finding #4] Zero function identity digest MUST be rejected!
-    let mut zero_id = make_valid_coro_cert()
+    let zi_r = build_coro_def_pir(2, 128, 64)
+    assert(zi_r.is_ok())
+    let (p_zi, mut zero_id) = match move zi_r { Ok(move pair) => move pair, Err(_) => return }
     zero_id.original.digest = Digest256.zero()
     let zero_id_sealed = zero_id.seal()
-    assert(verify_coro_cert(zero_id_sealed).is_err())
+    assert(verify_coro_cert(zero_id_sealed, p_zi).is_err())
 
     // CoroCert conflict, missing cleanup, invalid frame size rejected.
-    let mut conflict_cert = make_valid_coro_cert()
+    let cf_r = build_coro_def_pir(2, 128, 64)
+    assert(cf_r.is_ok())
+    let (p_cf, mut conflict_cert) = match move cf_r { Ok(move pair) => move pair, Err(_) => return }
     conflict_cert.transitions[0].aliased_slot_conflict = true
-    assert(verify_coro_cert(conflict_cert).is_err())
+    assert(verify_coro_cert(conflict_cert, p_cf).is_err())
 
-    let mut no_cleanup_cert = make_valid_coro_cert()
+    let nc_r = build_coro_def_pir(2, 128, 64)
+    assert(nc_r.is_ok())
+    let (p_nc, mut no_cleanup_cert) = match move nc_r { Ok(move pair) => move pair, Err(_) => return }
     no_cleanup_cert.transitions[0].has_destroy_cleanup = false
-    assert(verify_coro_cert(no_cleanup_cert).is_err())
+    assert(verify_coro_cert(no_cleanup_cert, p_nc).is_err())
 
-    let mut bad_frame = make_valid_coro_cert()
+    let bf_r = build_coro_def_pir(2, 128, 64)
+    assert(bf_r.is_ok())
+    let (p_bf, mut bad_frame) = match move bf_r { Ok(move pair) => move pair, Err(_) => return }
     bad_frame.checked_frame_bytes = 32
-    assert(verify_coro_cert(bad_frame).is_err())
+    assert(verify_coro_cert(bad_frame, p_bf).is_err())
 
-    println("PASS: PassContract canonical pipeline, CoroCert bounds/state-coverage, R1 #4/#5 regressions")
+    println("PASS: PassContract canonical apply_pass(), CoroCert DefPir binding, R1/R2 regressions")
 }
 
 pub fn main() -> void {

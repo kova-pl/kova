@@ -38,6 +38,7 @@ pub const OP_JUMP: u16 = 18
 pub const OP_BRANCH: u16 = 19
 pub const OP_RETURN: u16 = 20
 pub const OP_UNREACHABLE: u16 = 21
+pub const OP_CAST: u16 = 24
 pub const OP_CALL_RESOLVED: u16 = 26
 pub const OP_ADDR_LOCAL: u16 = 44
 pub const OP_DEFER: u16 = 64
@@ -681,7 +682,7 @@ impl DefPir {
             self.blocks.as_slice(),
             self.instructions.as_slice(),
             self.block_instructions.as_slice(),
-            self.operands.len(),
+            self.operands.as_slice(),
             self.cleanup_lists.len(),
             self.spans.len(),
             self.scopes.len(),
@@ -970,7 +971,7 @@ impl DefPirBuilder {
             self.blocks.as_slice(),
             self.instructions.as_slice(),
             self.block_instructions.as_slice(),
-            self.operands.len(),
+            self.operands.as_slice(),
             self.cleanup_lists.len(),
             self.spans.len(),
             self.scopes.len(),
@@ -1112,6 +1113,214 @@ impl DefPirBuilder {
 // Structural Validation & Separated Content Hashing
 // ---------------------------------------------------------------------------
 
+// Operand descriptor kinds for exhaustive CBPIR v1 opcode validation.
+const OPK_NONE: u8 = 0
+const OPK_IMM: u8 = 1
+const OPK_VAL: u8 = 2
+const OPK_OPT_VAL: u8 = 3
+const OPK_BLOCK: u8 = 4
+const OPK_OPT_BLOCK: u8 = 5
+const OPK_LOCAL: u8 = 6
+const OPK_CONST: u8 = 7
+const OPK_DECL: u8 = 8
+const OPK_OPT_SYM: u8 = 9
+const OPK_TYPE: u8 = 10
+const OPK_RANGE_START: u8 = 11
+const OPK_RANGE_LEN: u8 = 12
+
+const OPL_NONE: u8 = 0
+const OPL_VALUES: u8 = 1
+const OPL_RAW: u8 = 2
+
+struct OpcodeShape {
+    op0: u8,
+    op1: u8,
+    op2: u8,
+    range_kind: u8, // 0=none, 1=(op0,op1), 2=(op1,op2)
+    list_kind: u8,  // OPL_*
+}
+
+fn shape(op0: u8, op1: u8, op2: u8, range_kind: u8, list_kind: u8) -> OpcodeShape {
+    return OpcodeShape { op0: op0, op1: op1, op2: op2, range_kind: range_kind, list_kind: list_kind }
+}
+
+/// Exhaustive operand descriptor table covering ALL 118 canonical CBPIR v1 opcodes (0..117).
+fn opcode_shape(opcode: u16) -> OpcodeShape {
+    return match opcode {
+        0 => shape(OPK_NONE, OPK_NONE, OPK_NONE, 0, OPL_NONE), // NOP
+        1 => shape(OPK_BLOCK, OPK_NONE, OPK_NONE, 0, OPL_NONE), // BLOCK
+        2 => shape(OPK_IMM, OPK_OPT_SYM, OPK_NONE, 0, OPL_NONE), // PARAM
+        3 => shape(OPK_CONST, OPK_NONE, OPK_NONE, 0, OPL_NONE), // CONST
+        4 => shape(OPK_VAL, OPK_NONE, OPK_NONE, 0, OPL_NONE), // COPY
+        5 => shape(OPK_VAL, OPK_NONE, OPK_NONE, 0, OPL_NONE), // LOAD
+        6 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // STORE
+        7 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // ADD
+        8 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // SUB
+        9 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // MUL
+        10 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // DIV
+        11 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // EQ
+        12 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // LT
+        13 => shape(OPK_IMM, OPK_RANGE_START, OPK_RANGE_LEN, 2, OPL_VALUES), // CALL
+        14 => shape(OPK_VAL, OPK_RANGE_START, OPK_RANGE_LEN, 2, OPL_RAW), // SWITCH
+        15 => shape(OPK_RANGE_START, OPK_RANGE_LEN, OPK_IMM, 1, OPL_VALUES), // AGGREGATE
+        16 => shape(OPK_VAL, OPK_IMM, OPK_IMM, 0, OPL_NONE), // EXTRACT
+        17 => shape(OPK_VAL, OPK_VAL, OPK_IMM, 0, OPL_NONE), // INSERT
+        18 => shape(OPK_BLOCK, OPK_RANGE_START, OPK_RANGE_LEN, 2, OPL_VALUES), // JUMP
+        19 => shape(OPK_VAL, OPK_BLOCK, OPK_BLOCK, 0, OPL_NONE), // BRANCH
+        20 => shape(OPK_OPT_VAL, OPK_NONE, OPK_NONE, 0, OPL_NONE), // RETURN
+        21 => shape(OPK_NONE, OPK_NONE, OPK_NONE, 0, OPL_NONE), // UNREACHABLE
+        22 => shape(OPK_RANGE_START, OPK_RANGE_LEN, OPK_NONE, 1, OPL_RAW), // PHI
+        23 => shape(OPK_IMM, OPK_OPT_VAL, OPK_NONE, 0, OPL_NONE), // ALLOCA
+        24 => shape(OPK_VAL, OPK_TYPE, OPK_NONE, 0, OPL_NONE), // CAST
+        25 => shape(OPK_IMM, OPK_NONE, OPK_NONE, 0, OPL_NONE), // ADDRESS_OF
+        // Producer/verifier contract (SDD-05 §1.2.3): op0/op1 args range, op2 callee decl.
+        26 => shape(OPK_RANGE_START, OPK_RANGE_LEN, OPK_DECL, 1, OPL_VALUES), // CALL_RESOLVED
+        27 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // REM
+        28 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // NE
+        29 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // LE
+        30 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // GT
+        31 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // GE
+        32 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // BIT_AND
+        33 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // BIT_OR
+        34 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // BIT_XOR
+        35 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // SHL
+        36 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // SHR
+        37 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // LOG_AND
+        38 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // LOG_OR
+        39 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // STR_CONCAT
+        40 => shape(OPK_VAL, OPK_NONE, OPK_NONE, 0, OPL_NONE), // NEG
+        41 => shape(OPK_VAL, OPK_NONE, OPK_NONE, 0, OPL_NONE), // NOT
+        42 => shape(OPK_VAL, OPK_NONE, OPK_NONE, 0, OPL_NONE), // BIT_NOT
+        43 => shape(OPK_VAL, OPK_NONE, OPK_NONE, 0, OPL_NONE), // DEREF
+        44 => shape(OPK_LOCAL, OPK_NONE, OPK_NONE, 0, OPL_NONE), // ADDR_LOCAL
+        45 => shape(OPK_RANGE_START, OPK_RANGE_LEN, OPK_IMM, 1, OPL_VALUES), // INTOP
+        46 => shape(OPK_VAL, OPK_TYPE, OPK_NONE, 0, OPL_NONE), // BITCAST
+        47 => shape(OPK_VAL, OPK_TYPE, OPK_NONE, 0, OPL_NONE), // WIDEN
+        48 => shape(OPK_TYPE, OPK_NONE, OPK_NONE, 0, OPL_NONE), // SIZEOF
+        49 => shape(OPK_TYPE, OPK_NONE, OPK_NONE, 0, OPL_NONE), // ALIGNOF
+        50 => shape(OPK_OPT_SYM, OPK_OPT_VAL, OPK_NONE, 0, OPL_NONE), // VAR
+        51 => shape(OPK_OPT_SYM, OPK_VAL, OPK_NONE, 0, OPL_NONE), // LET
+        52 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // SET
+        53 => shape(OPK_VAL, OPK_VAL, OPK_IMM, 0, OPL_NONE), // UPDATE
+        54 => shape(OPK_BLOCK, OPK_BLOCK, OPK_BLOCK, 0, OPL_NONE), // WHILE
+        55 => shape(OPK_VAL, OPK_BLOCK, OPK_IMM, 0, OPL_NONE), // FOR
+        56 => shape(OPK_BLOCK, OPK_OPT_VAL, OPK_NONE, 0, OPL_NONE), // BREAK
+        57 => shape(OPK_BLOCK, OPK_NONE, OPK_NONE, 0, OPL_NONE), // CONTINUE
+        58 => shape(OPK_VAL, OPK_BLOCK, OPK_OPT_BLOCK, 0, OPL_NONE), // IF_EXPR
+        59 => shape(OPK_VAL, OPK_RANGE_START, OPK_RANGE_LEN, 2, OPL_RAW), // MATCH
+        60 => shape(OPK_IMM, OPK_RANGE_START, OPK_RANGE_LEN, 2, OPL_RAW), // MATCH_ARM
+        61 => shape(OPK_VAL, OPK_BLOCK, OPK_NONE, 0, OPL_NONE), // TRY
+        62 => shape(OPK_VAL, OPK_IMM, OPK_NONE, 0, OPL_NONE), // ORELSE
+        63 => shape(OPK_VAL, OPK_BLOCK, OPK_OPT_SYM, 0, OPL_NONE), // CATCH
+        64 => shape(OPK_BLOCK, OPK_NONE, OPK_NONE, 0, OPL_NONE), // DEFER
+        65 => shape(OPK_VAL, OPK_BLOCK, OPK_NONE, 0, OPL_NONE), // WITH_MEM
+        66 => shape(OPK_RANGE_START, OPK_RANGE_LEN, OPK_BLOCK, 1, OPL_RAW), // WITH_CTX
+        67 => shape(OPK_VAL, OPK_BLOCK, OPK_NONE, 0, OPL_NONE), // WITH_EXPR
+        68 => shape(OPK_IMM, OPK_RANGE_START, OPK_RANGE_LEN, 2, OPL_VALUES), // MUST_TAIL_CALL
+        69 => shape(OPK_OPT_VAL, OPK_TYPE, OPK_IMM, 0, OPL_NONE), // WRAP
+        70 => shape(OPK_IMM, OPK_RANGE_START, OPK_RANGE_LEN, 2, OPL_VALUES), // ENUM_CTOR
+        71 => shape(OPK_VAL, OPK_IMM, OPK_IMM, 0, OPL_NONE), // FIELD
+        72 => shape(OPK_VAL, OPK_RANGE_START, OPK_RANGE_LEN, 2, OPL_RAW), // STRUCT_SPREAD
+        73 => shape(OPK_RANGE_START, OPK_RANGE_LEN, OPK_NONE, 1, OPL_VALUES), // ARRAY_LIT
+        74 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // ARRAY_REPEAT
+        75 => shape(OPK_VAL, OPK_VAL, OPK_IMM, 0, OPL_NONE), // ARRAY_GET
+        76 => shape(OPK_VAL, OPK_VAL, OPK_VAL, 0, OPL_NONE), // ARRAY_SET
+        77 => shape(OPK_VAL, OPK_VAL, OPK_VAL, 0, OPL_NONE), // ARRAY_WITH
+        78 => shape(OPK_VAL, OPK_VAL, OPK_VAL, 0, OPL_NONE), // ARRAY_SUB
+        79 => shape(OPK_VAL, OPK_VAL, OPK_IMM, 0, OPL_NONE), // SLICE_LIT
+        80 => shape(OPK_VAL, OPK_NONE, OPK_NONE, 0, OPL_NONE), // SLICE_LEN
+        81 => shape(OPK_VAL, OPK_VAL, OPK_IMM, 0, OPL_NONE), // SLICE_INDEX
+        82 => shape(OPK_VAL, OPK_VAL, OPK_VAL, 0, OPL_NONE), // SLICE_SUB
+        83 => shape(OPK_VAL, OPK_VAL, OPK_VAL, 0, OPL_NONE), // STRING_SUB
+        84 => shape(OPK_VAL, OPK_OPT_VAL, OPK_NONE, 0, OPL_NONE), // PTR_LOAD
+        85 => shape(OPK_VAL, OPK_VAL, OPK_OPT_VAL, 0, OPL_NONE), // PTR_STORE
+        86 => shape(OPK_VAL, OPK_NONE, OPK_NONE, 0, OPL_NONE), // NEW
+        87 => shape(OPK_TYPE, OPK_VAL, OPK_NONE, 0, OPL_NONE), // TYPED_ALLOC
+        88 => shape(OPK_VAL, OPK_NONE, OPK_IMM, 0, OPL_NONE), // BOX_OP
+        89 => shape(OPK_VAL, OPK_OPT_VAL, OPK_IMM, 0, OPL_NONE), // CHANNEL_OP
+        90 => shape(OPK_RANGE_START, OPK_RANGE_LEN, OPK_IMM, 1, OPL_RAW), // SELECT_WAIT
+        91 => shape(OPK_DECL, OPK_RANGE_START, OPK_RANGE_LEN, 2, OPL_VALUES), // CLOSURE
+        92 => shape(OPK_IMM, OPK_NONE, OPK_NONE, 0, OPL_NONE), // FN_ADDR
+        93 => shape(OPK_VAL, OPK_RANGE_START, OPK_RANGE_LEN, 2, OPL_VALUES), // INVOKE
+        94 => shape(OPK_VAL, OPK_RANGE_START, OPK_RANGE_LEN, 2, OPL_VALUES), // SPAWN_CLOSURE
+        95 => shape(OPK_VAL, OPK_IMM, OPK_NONE, 0, OPL_NONE), // MAKE_DYN
+        96 => shape(OPK_VAL, OPK_RANGE_START, OPK_RANGE_LEN, 2, OPL_VALUES), // DYN_CALL
+        97 => shape(OPK_TYPE, OPK_NONE, OPK_NONE, 0, OPL_NONE), // CTX_ID
+        98 => shape(OPK_IMM, OPK_NONE, OPK_NONE, 0, OPL_NONE), // CTX_GET
+        99 => shape(OPK_IMM, OPK_NONE, OPK_NONE, 0, OPL_NONE), // EVIDENCE_GET
+        100 => shape(OPK_VAL, OPK_OPT_VAL, OPK_NONE, 0, OPL_NONE), // ASSERT
+        101 => shape(OPK_VAL, OPK_IMM, OPK_NONE, 0, OPL_NONE), // BRANCH_HINT
+        102 => shape(OPK_VAL, OPK_IMM, OPK_NONE, 0, OPL_NONE), // FMT_SPEC
+        103 => shape(OPK_IMM, OPK_IMM, OPK_IMM, 0, OPL_NONE), // MEM_OP
+        104 => shape(OPK_VAL, OPK_NONE, OPK_NONE, 0, OPL_NONE), // ATOMIC_LOAD
+        105 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // ATOMIC_STORE
+        106 => shape(OPK_VAL, OPK_VAL, OPK_IMM, 0, OPL_NONE), // ATOMIC_RMW
+        107 => shape(OPK_VAL, OPK_VAL, OPK_VAL, 0, OPL_NONE), // ATOMIC_CMPXCHG
+        108 => shape(OPK_NONE, OPK_NONE, OPK_NONE, 0, OPL_NONE), // ATOMIC_FENCE
+        109 => shape(OPK_NONE, OPK_NONE, OPK_NONE, 0, OPL_NONE), // ATOMIC_SPIN_HINT
+        110 => shape(OPK_NONE, OPK_NONE, OPK_NONE, 0, OPL_NONE), // SUSPEND_YIELD
+        111 => shape(OPK_VAL, OPK_NONE, OPK_NONE, 0, OPL_NONE), // SUSPEND_SLEEP
+        112 => shape(OPK_VAL, OPK_NONE, OPK_NONE, 0, OPL_NONE), // SUSPEND_RECV
+        113 => shape(OPK_VAL, OPK_VAL, OPK_NONE, 0, OPL_NONE), // SUSPEND_SEND
+        114 => shape(OPK_OPT_VAL, OPK_NONE, OPK_NONE, 0, OPL_NONE), // SUSPEND_CHUNK
+        115 => shape(OPK_VAL, OPK_NONE, OPK_NONE, 0, OPL_NONE), // EXPR_STMT
+        116 => shape(OPK_NONE, OPK_NONE, OPK_NONE, 0, OPL_NONE), // VOID_VAL
+        117 => shape(OPK_IMM, OPK_IMM, OPK_IMM, 0, OPL_NONE), // SIMD
+        _ => shape(OPK_NONE, OPK_NONE, OPK_NONE, 0, OPL_NONE),
+    }
+}
+
+fn validate_operand_kind(
+    kind: u8,
+    val: u32,
+    insts_len: i64,
+    blocks_len: i64,
+    locals_len: i64,
+    consts_len: i64,
+    decls_len: i64,
+    syms_len: i64,
+    types_len: i64,
+) -> Result[void, DefPirError] {
+    if kind == OPK_VAL {
+        if val == ID_NONE || builtin.to[i64](val) >= insts_len {
+            return Err(DefPirError.InstOperandValueOutOfBounds(val))
+        }
+    } else if kind == OPK_OPT_VAL {
+        if val != ID_NONE && builtin.to[i64](val) >= insts_len {
+            return Err(DefPirError.InstOperandValueOutOfBounds(val))
+        }
+    } else if kind == OPK_BLOCK {
+        if val == ID_NONE || builtin.to[i64](val) >= blocks_len {
+            return Err(DefPirError.InstBlockOutOfBounds(val))
+        }
+    } else if kind == OPK_OPT_BLOCK {
+        if val != ID_NONE && builtin.to[i64](val) >= blocks_len {
+            return Err(DefPirError.InstBlockOutOfBounds(val))
+        }
+    } else if kind == OPK_LOCAL {
+        if val == ID_NONE || builtin.to[i64](val) >= locals_len {
+            return Err(DefPirError.InstLocalOutOfBounds(val))
+        }
+    } else if kind == OPK_CONST {
+        if val == ID_NONE || builtin.to[i64](val) >= consts_len {
+            return Err(DefPirError.InstConstantOutOfBounds(val))
+        }
+    } else if kind == OPK_DECL {
+        if val == ID_NONE || builtin.to[i64](val) >= decls_len {
+            return Err(DefPirError.DeclOutOfBounds(val))
+        }
+    } else if kind == OPK_OPT_SYM {
+        if val != ID_NONE && builtin.to[i64](val) >= syms_len {
+            return Err(DefPirError.InstSymbolOutOfBounds(val))
+        }
+    } else if kind == OPK_TYPE {
+        if val == ID_NONE || builtin.to[i64](val) >= types_len {
+            return Err(DefPirError.InstTypeOutOfBounds(val))
+        }
+    }
+    return Ok(void)
+}
+
 fn validate_structure(
     representation: u8,
     pointer_bytes: u8,
@@ -1126,7 +1335,7 @@ fn validate_structure(
     blocks: []PirBlock,
     insts: []PirInst,
     block_insts: []u32,
-    operands_len: i64,
+    operands: []u32,
     cleanup_lists_len: i64,
     spans_len: i64,
     scopes_len: i64,
@@ -1193,7 +1402,7 @@ fn validate_structure(
         }
     }
 
-    let ops_total = builtin.lossy_to[u64](operands_len)
+    let ops_total = builtin.lossy_to[u64](operands.len())
     for i in 0..insts.len() {
         let ins = insts[i].clone()
         if ins.opcode >= OP_COUNT {
@@ -1215,71 +1424,30 @@ fn validate_structure(
             return Err(DefPirError.InstOriginOutOfBounds(builtin.truncate[u32](i)))
         }
 
-        // Opcode-specific operand validation aligned with canonical CBPIR v1 schema.
-        if ins.opcode == OP_BLOCK {
-            if ins.op0 == ID_NONE || builtin.to[i64](ins.op0) >= blocks.len() {
-                return Err(DefPirError.InstBlockOutOfBounds(ins.op0))
+        // Exhaustive descriptor-driven validation for all 118 opcodes (0..117).
+        let sp = opcode_shape(ins.opcode)
+        validate_operand_kind(sp.op0, ins.op0, insts.len(), blocks.len(), locals_len, constants.len(), decls.len(), symbols.len(), types_len)?
+        validate_operand_kind(sp.op1, ins.op1, insts.len(), blocks.len(), locals_len, constants.len(), decls.len(), symbols.len(), types_len)?
+        validate_operand_kind(sp.op2, ins.op2, insts.len(), blocks.len(), locals_len, constants.len(), decls.len(), symbols.len(), types_len)?
+
+        if sp.range_kind != 0 {
+            let r = if sp.range_kind == 1 {
+                Range32.new(ins.op0, ins.op1)
+            } else {
+                Range32.new(ins.op1, ins.op2)
             }
-        } else if ins.opcode == OP_PARAM {
-            if ins.op1 != ID_NONE && builtin.to[i64](ins.op1) >= symbols.len() {
-                return Err(DefPirError.InstSymbolOutOfBounds(ins.op1))
-            }
-        } else if ins.opcode == OP_CONST {
-            if ins.op0 == ID_NONE || builtin.to[i64](ins.op0) >= constants.len() {
-                return Err(DefPirError.InstConstantOutOfBounds(ins.op0))
-            }
-        } else if ins.opcode == OP_ADDR_LOCAL {
-            if ins.op0 == ID_NONE || builtin.to[i64](ins.op0) >= locals_len {
-                return Err(DefPirError.InstLocalOutOfBounds(ins.op0))
-            }
-        } else if ins.opcode == OP_ADD || ins.opcode == OP_SUB || ins.opcode == OP_MUL || ins.opcode == OP_DIV {
-            if ins.op0 == ID_NONE || builtin.to[i64](ins.op0) >= insts.len() {
-                return Err(DefPirError.InstOperandValueOutOfBounds(ins.op0))
-            }
-            if ins.op1 == ID_NONE || builtin.to[i64](ins.op1) >= insts.len() {
-                return Err(DefPirError.InstOperandValueOutOfBounds(ins.op1))
-            }
-        } else if ins.opcode == OP_LOAD {
-            if ins.op0 == ID_NONE || builtin.to[i64](ins.op0) >= insts.len() {
-                return Err(DefPirError.InstOperandValueOutOfBounds(ins.op0))
-            }
-        } else if ins.opcode == OP_STORE {
-            if ins.op0 == ID_NONE || builtin.to[i64](ins.op0) >= insts.len() {
-                return Err(DefPirError.InstOperandValueOutOfBounds(ins.op0))
-            }
-            if ins.op1 == ID_NONE || builtin.to[i64](ins.op1) >= insts.len() {
-                return Err(DefPirError.InstOperandValueOutOfBounds(ins.op1))
-            }
-        } else if ins.opcode == OP_CALL_RESOLVED {
-            // Producer/verifier contract (SDD-05 §1.2.3): op0/op1 args range, op2 callee decl.
-            let args_range = Range32.new(ins.op0, ins.op1)
-            if !args_range.within(ops_total) {
+            if !r.within(ops_total) {
                 return Err(DefPirError.InstOperandRangeOutOfBounds(builtin.truncate[u32](i)))
             }
-            if ins.op2 == ID_NONE || builtin.to[i64](ins.op2) >= decls.len() {
-                return Err(DefPirError.DeclOutOfBounds(ins.op2))
-            }
-        } else if ins.opcode == OP_JUMP {
-            if ins.op0 == ID_NONE || builtin.to[i64](ins.op0) >= blocks.len() {
-                return Err(DefPirError.InstBlockOutOfBounds(ins.op0))
-            }
-        } else if ins.opcode == OP_BRANCH {
-            if ins.op0 == ID_NONE || builtin.to[i64](ins.op0) >= insts.len() {
-                return Err(DefPirError.InstOperandValueOutOfBounds(ins.op0))
-            }
-            if ins.op1 == ID_NONE || builtin.to[i64](ins.op1) >= blocks.len() {
-                return Err(DefPirError.InstBlockOutOfBounds(ins.op1))
-            }
-            if ins.op2 == ID_NONE || builtin.to[i64](ins.op2) >= blocks.len() {
-                return Err(DefPirError.InstBlockOutOfBounds(ins.op2))
-            }
-        } else if ins.opcode == OP_DEFER {
-            if ins.op0 == ID_NONE || builtin.to[i64](ins.op0) >= blocks.len() {
-                return Err(DefPirError.InstBlockOutOfBounds(ins.op0))
-            }
-        } else if ins.opcode == OP_RETURN {
-            if ins.op0 != ID_NONE && builtin.to[i64](ins.op0) >= insts.len() {
-                return Err(DefPirError.InstOperandValueOutOfBounds(ins.op0))
+            if sp.list_kind == OPL_VALUES {
+                let rstart = builtin.to[i64](r.start)
+                let rend = rstart + builtin.to[i64](r.len)
+                for oi in rstart..rend {
+                    let arg_val = operands[oi]
+                    if arg_val == ID_NONE || builtin.to[i64](arg_val) >= insts.len() {
+                        return Err(DefPirError.InstOperandValueOutOfBounds(arg_val))
+                    }
+                }
             }
         }
     }

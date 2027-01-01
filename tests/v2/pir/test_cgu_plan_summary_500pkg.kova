@@ -94,16 +94,17 @@ fn build_real_leaf_def_pir(version_tag: String) -> Result[DefPir, DefPirError] {
     return b.freeze()
 }
 
-// Test-only helper: seed CAS from summary (strictly outside production code).
+// Test-only helper: seed CAS from summary using read-only getters (strictly outside production code).
 fn test_seed_warm_cas(summary: CguPlanSummary, mut cas: CguObjectCas) -> void {
-    for i in 0..summary.entries.len() {
-        let cas_key = summary.entries[i].object_cas_key
-        let body_fp = summary.entries[i].body_fp
-        let abi_fp = summary.entries[i].abi_plan_fp
-        let emask = summary.entries[i].export_mask
-        let mut names = Vec[String].with_capacity(summary.entries[i].symbol_table.len())
-        for j in 0..summary.entries[i].symbol_table.len() {
-            names.push(summary.entries[i].symbol_table[j].symbol_name + "")
+    for i in 0..summary.len() {
+        let cas_key = summary.entry_object_cas_key(i) ?? Digest256.zero()
+        let body_fp = summary.entry_body_fp(i) ?? Digest256.zero()
+        let abi_fp = summary.entry_abi_plan_fp(i) ?? Digest256.zero()
+        let emask = summary.entry_export_mask(i) ?? 0
+        let scnt = summary.entry_symbol_count(i) ?? 0
+        let mut names = Vec[String].with_capacity(scnt)
+        for j in 0..scnt {
+            names.push(summary.entry_symbol_name(i, j) ?? "")
         }
         let mut h = FramedHasher.new("kova.test.obj-bytes.v2")
         h.push_digest(cas_key)
@@ -276,5 +277,14 @@ pub fn main() -> void {
     assert_eq(abi_res.compile_jobs.len(), 102)
     assert_eq(abi_res.counters.pir_insts_visited_on_hits, 0)
     println("FWD_ABI_CASCADE_502: dirty_cgus=" + fmt_i64(abi_res.counters.dirty_cgus) + " hits=" + fmt_i64(abi_res.counters.cache_hits) + " hit_pir_insts_visited=0")
+
+    // 4. [R2 Finding #4] Controlled mutation invalidates finalization fail-closed.
+    assert(summary.is_finalized())
+    summary.set_flags_digest(digest_of("flags:debug", 0))
+    assert(!summary.is_finalized())
+    assert(summary.plan_and_resolve(cas).is_err())
+    assert(summary.finalize_keys().is_ok())
+    assert(summary.is_finalized())
+    println("PASS: private key inputs invalidated by controlled mutation (R2 #4)")
     println("ALL CGU_PLAN_SUMMARY 500PKG TESTS PASSED")
 }
