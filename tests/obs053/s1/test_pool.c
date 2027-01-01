@@ -163,6 +163,51 @@ static void *observe(void *unused) {
     return NULL;
 }
 
+enum { WRITERS = 4, ROUNDS = 8 };
+static atomic_uint pool_round, bound;
+
+static void *rebind_writer(void *arg) {
+    uint32_t id = *(uint32_t *)arg;
+    for (unsigned round = 1; round <= ROUNDS; ++round) {
+        while (atomic_load(&pool_round) < round) obs_sleep();
+        // Deliberately carry stale TLS across unmap and initialization.
+        kova_obs_emit(3, 0, 0, 0, UINT64_MAX, 0);
+        kova_obs_producer_key_t key;
+        assert(!kova_obs_bind_v3(id, &key));
+        assert(key.binding_gen == 1);
+        obs_writer_t *w = &obs.writers[id];
+        assert(!w->header.next_seq);
+        kova_obs_emit(3, 0, 0, 0, id, round);
+        assert(w->header.next_seq);
+        atomic_fetch_add(&bound, 1);
+        while (atomic_load(&pool_round) == round)
+            kova_obs_emit(3, 0, 0, 0, id, round);
+    }
+    kova_obs_unbind_v3();
+    return NULL;
+}
+
+static void shutdown_races(void) {
+    pthread_t threads[WRITERS];
+    uint32_t ids[WRITERS];
+    kova_obs_config_v3_t cfg = {.abi_size=sizeof(cfg), .expected_producers=WRITERS,
+        .slots_per_segment=256, .segments_per_producer=4};
+    for (unsigned i = 0; i < WRITERS; ++i) {
+        ids[i] = i;
+        assert(!pthread_create(&threads[i], NULL, rebind_writer, ids+i));
+    }
+    for (unsigned round = 1; round <= ROUNDS; ++round) {
+        assert(!kova_obs_init_v3(&cfg, round, NULL));
+        atomic_store(&pool_round, round);
+        while (atomic_load(&bound) < round * WRITERS) obs_sleep();
+        kova_obs_crash_publish(1, round);
+        assert(atomic_load(&ctrl.fatal_state) == 2 && ctrl.fatal.task == round);
+        kova_obs_ring_test_reset();
+    }
+    atomic_store(&pool_round, ROUNDS + 1);
+    for (unsigned i = 0; i < WRITERS; ++i) assert(!pthread_join(threads[i], NULL));
+}
+
 static void reader_races(void) {
     kova_obs_config_v3_t cfg = {.abi_size=sizeof(cfg), .expected_producers=64,
         .slots_per_segment=256, .max_readers=4};
@@ -195,5 +240,6 @@ int main(void) {
 #ifndef _WIN32
     legacy_exclusion();
     reader_races();
+    shutdown_races();
 #endif
 }
