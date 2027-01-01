@@ -336,7 +336,7 @@ class WorkflowCacheTests(unittest.TestCase):
         self.assertNotIn("if", steps["Test LLVM bridge ABI"])
 
     def test_pull_request_workflows_target_main_and_dev_branches(self):
-        for name in ("ci.yml", "cpp-loc-guard.yml", "release-smoke.yml"):
+        for name in ("ci.yml", "release-smoke.yml"):
             with self.subTest(workflow=name):
                 workflow = load_workflow(WORKFLOWS / name)
                 self.assertEqual(workflow["on"]["pull_request"]["branches"], ["main", "dev/*"])

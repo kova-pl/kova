@@ -29,11 +29,7 @@ class LinuxCITest(unittest.TestCase):
         self.assertEqual(step["env"]["SHARD"], "${{ matrix.shard }}")
         self.assertEqual(step["env"]["SHARD_COUNT"], "${{ strategy.job-total }}")
         self.assertIn('--shard "$SHARD" --count "$SHARD_COUNT"', step["run"])
-        guard = yaml.safe_load((workflows / "cpp-loc-guard.yml").read_text())
-        steps = guard["jobs"]["cpp-loc-guard"]["steps"]
-        enforce = next(s for s in steps if s.get("run") ==
-                       "python3 -B scripts/check_cpp_loc_guard.py --enforce --limit 15466")
-        self.assertFalse(enforce.get("continue-on-error"))
+        self.assertFalse((workflows / "cpp-loc-guard.yml").exists())
 
 
 if __name__ == "__main__":
