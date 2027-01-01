@@ -1938,6 +1938,46 @@ static void tls_scope_arena_worker(void* raw) {
     keel_tls_register(&arg->tls_ctx, tls_destroy_release_scope_arena);
 }
 
+typedef struct {
+    ScopePoolTestBlock block;
+    atomic_uint ready, leave;
+} ScopePoolCounts;
+
+static void pool_count_worker(void* raw) {
+    ScopePoolCounts* ctx = raw;
+    assert(!keel_scope_pool_acquire(0));
+    int64_t addr = (int64_t)(uintptr_t)ctx->block.buf;
+    for (unsigned i = 0; i <= 1000; ++i) {
+        keel_scope_pool_release(0, addr, (int64_t)(uintptr_t)&ctx->block, scope_pool_test_dispose);
+        if (i < 1000) assert(keel_scope_pool_acquire(0) == addr);
+    }
+    atomic_store(&ctx->ready, 1);
+    while (!atomic_load(&ctx->leave)) keel_wait_spin_yield();
+}
+
+static void test_scope_pool_counts(void) {
+    keel_chunk_pool_drain_all();
+    int64_t hits = keel_scope_pool_stat(1), misses = keel_scope_pool_stat(2);
+    ScopePoolCounts ctx[4] = {0};
+    keel_os_thread_t workers[4];
+    for (unsigned i = 0; i < 4; ++i) {
+        scope_pool_test_init_block(&ctx[i].block);
+        workers[i] = start_thread(pool_count_worker, &ctx[i]);
+    }
+    for (unsigned i = 0; i < 4; ++i)
+        while (!atomic_load(&ctx[i].ready)) keel_wait_spin_yield();
+    assert(keel_scope_pool_stat(1) == hits + 4000 && keel_scope_pool_stat(2) == misses + 4);
+    assert(keel_scope_pool_stat(4) == 4 * SCOPE_POOL_CLASS0_BYTES);
+    for (unsigned i = 0; i < 4; ++i) atomic_store(&ctx[i].leave, 1);
+    keel_chunk_pool_drain_all(); // Race migration to global shards.
+    for (unsigned i = 0; i < 4; ++i) {
+        keel_os_thread_join(workers[i]);
+        assert(ctx[i].block.disposed == 1);
+    }
+    assert(keel_scope_pool_stat(1) == hits + 4000 && keel_scope_pool_stat(2) == misses + 4);
+    assert(!keel_scope_pool_stat(0) && !keel_scope_pool_stat(4) && !keel_scope_pool_stat(5));
+}
+
 static void test_tls_destructor_releases_scope_arena(void) {
     keel_chunk_pool_drain_all();
     assert(keel_scope_pool_stat(0) == 0);
@@ -2366,7 +2406,7 @@ int main(void) {
         test_custom_mem_descriptor_reuse, test_custom_mem_size_and_align_bounds, test_foreign_borrow_shard_survives_trap,
         test_external_buffer_claim_consumed_once, test_modal_islands, test_modal_island_retirement,
         test_domain_allocation_tracker_concurrent_destroy, test_island_create_root_invalid_args_no_leak,
-        test_tls_destructor_releases_scope_arena, test_scope_pool_release_during_pool_exit_dispose,
+        test_scope_pool_counts, test_tls_destructor_releases_scope_arena, test_scope_pool_release_during_pool_exit_dispose,
 #if !defined(_WIN32)
         test_tls_teardown_one_shot_and_key_ordering, test_scope_pool_release_after_pool_key_exit,
         test_main_thread_exit_drains_tls_scope_pool_release,

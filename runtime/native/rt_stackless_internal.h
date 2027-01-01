@@ -4,6 +4,7 @@
 
 #if !defined(__wasm__)
 #include "kova/runtime/rt_conc.h"
+#include "kova/runtime/task_layout_consts.h"
 #include "kova/runtime/rt_internal.h"
 #include "kova/runtime/rt_obs_stub.h"
 #include "rt_causal_internal.h"
@@ -45,7 +46,6 @@ typedef struct {
     bool uninterruptible;
 } sl_waitop_frame_t;
 
-#define KEEL_TASK_INLINE_FRAME_BYTES 192u
 #define KEEL_TASK_SLAB_CACHE_CAP     256u
 #define KEEL_TASK_SLAB_SPILL_CAP     1024u
 
@@ -141,8 +141,6 @@ struct keel_task_ctx {
     keel_wait_op_t            wait_op;            /* +320 (104B) */
     keel_carrier_wait_node_t  wait_node;          /* +424 (56B) */
 };
-
-#define KEEL_TASK_CTX_PAYLOAD_BYTES 480u
 
 static inline void* keel_task_ctx_inline_frame(const keel_task_ctx_t* ctx) {
     return (ctx && ctx->inline_frame_enabled)
@@ -335,7 +333,7 @@ _Static_assert(KEEL_SL_PARK_WAIT_OP >= 0 && KEEL_SL_PARK_WAIT_OP <= UINT8_MAX, "
 _Static_assert(KEEL_SL_PARK_REACTOR >= 0 && KEEL_SL_PARK_REACTOR <= UINT8_MAX, "park_kind REACTOR fits u8");
 _Static_assert(KEEL_SL_PARK_OFFLOAD >= 0 && KEEL_SL_PARK_OFFLOAD <= UINT8_MAX, "park_kind OFFLOAD fits u8");
 _Static_assert(offsetof(keel_task_ctx_t, wait_node) + sizeof(keel_carrier_wait_node_t) == KEEL_TASK_CTX_PAYLOAD_BYTES,
-               "TaskLocalCtx payload ends at 480B (bytes 480..511 reused for inline_frame)");
+               "TaskLocalCtx trailing alignment padding overlaps inline_frame");
 _Static_assert(sizeof(keel_task_ctx_t) == 512, "TaskLocalCtx padded to 64B envelope alignment");
 
 /* The stackless Kova implementation addresses these records by byte offset.
@@ -404,6 +402,12 @@ void kova_sl_task_free(struct sl_task_view* view);
 void kova_sl_task_recycle(struct sl_task_view* view);
 void kova_sl_sched_free(void* sched);
 void kova_sl_sched_bind_pool(void* sched, void* pool);
+struct ws_worker;
+void kova_sl_publish_trim_handle(keel_ws_sched_t* pool, uintptr_t handle);
+uint64_t kova_sl_worker_idle(struct ws_worker* worker, uint64_t deadline);
+uint64_t kova_sl_slab_idle(void* sched, uint64_t now);
+bool kova_task_block_cache(keel_task_ctx_t* ctx, void** token);
+void kova_task_block_evict(void** token);
 
 typedef struct keel_sl_task_layout {
     uint64_t reserved_prefix[5];
@@ -501,7 +505,7 @@ _Static_assert(offsetof(keel_sl_task_layout_t, sched_flags) == 241, "StacklessTa
 _Static_assert(offsetof(keel_sl_task_layout_t, sched_reserved) == 242, "StacklessTask.sched_reserved @ +242");
 _Static_assert(offsetof(keel_sl_task_layout_t, cancel_inflight) == 244, "StacklessTask.cancel_inflight @ +244");
 _Static_assert(offsetof(keel_sl_task_layout_t, mail_next) == 248, "StacklessTask.mail_next @ +248");
-_Static_assert(offsetof(keel_sl_task_layout_t, bytes) == 256, "StacklessTask.bytes @ +256");
+_Static_assert(offsetof(keel_sl_task_layout_t, bytes) == KEEL_TASK_VIEW_BYTES, "task prefix size");
 
 /* Publication transfers ownership. A delayed wake owns a delivery reference. */
 typedef enum {
@@ -562,7 +566,8 @@ int32_t kova_sl_m23_drive(
 _Static_assert(sizeof(((sl_waitop_frame_t *)0)->state) == 440, "wait scratch ABI");
 _Static_assert(_Alignof(keel_sl_task_layout_t) == 8, "task prefix alignment");
 _Static_assert(offsetof(keel_sl_task_layout_t, reserved_prefix) == 0, "task prefix");
-_Static_assert(offsetof(keel_sl_task_layout_t, bytes) + 768 == 1024, "task allocation");
+_Static_assert(offsetof(keel_sl_task_layout_t, bytes) + KEEL_TASK_PLATFORM_BYTES ==
+               KEEL_TASK_ALLOC_BYTES, "task allocation");
 
 uint32_t kova_sl_task_begin_wait_gen(keel_task_ctx_t* ctx);
 void kova_sl_task_invalidate_wait_gen(keel_task_ctx_t* ctx, uint32_t expected_gen);

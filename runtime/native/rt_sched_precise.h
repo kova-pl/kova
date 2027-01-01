@@ -28,5 +28,7 @@ keel_io_err_t kova_precise_arm(ws_worker_t* owner, kova_tw_entry_t* entry,
 bool kova_precise_cancel(ws_worker_t* owner, kova_precise_ticket_t ticket);
 bool kova_precise_service(ws_worker_t* owner, uint64_t now);
 #ifdef KOVA_RT_TEST_HOOKS
+uint32_t kova_precise_next_unused(ws_worker_t* w);
+
 void kova_precise_set_clock(ws_worker_t* owner, uint64_t (*clock)(void));
 #endif

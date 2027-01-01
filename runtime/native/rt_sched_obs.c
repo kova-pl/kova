@@ -9,6 +9,23 @@ extern bool kova_obs_active(void);
 #include "flight_recorder.h"
 #endif
 
+enum { CURSOR_WORDS = OBS_CURSOR_CAPACITY / 64 };
+_Static_assert(CURSOR_WORDS * 64 == OBS_CURSOR_CAPACITY, "whole cursor words");
+typedef struct {
+    obs_slot_t cells[OBS_CURSOR_CAPACITY];
+    _Atomic uint64_t available[CURSOR_WORDS];
+} cursor_storage_t;
+
+static unsigned first_available(uint64_t bits) {
+#if defined(__GNUC__) || defined(__clang__)
+    return (unsigned)__builtin_ctzll(bits);
+#else
+    unsigned n = 0;
+    while (!(bits & 1)) { bits >>= 1; ++n; }
+    return n;
+#endif
+}
+
 bool kova_sched_obs_init(keel_sched_obs_worker_t* worker, ready_sched_t* sched, uint32_t id) {
     worker->sched = sched;
     worker->worker_id = id;
@@ -18,7 +35,12 @@ bool kova_sched_obs_init(keel_sched_obs_worker_t* worker, ready_sched_t* sched, 
     atomic_init(&worker->ack_epoch, 0);
     atomic_init(&worker->missed_slots, 0);
     atomic_init(&worker->page_ready, false);
-    worker->cells = calloc(OBS_CURSOR_CAPACITY, sizeof(*worker->cells));
+    cursor_storage_t* storage = calloc(1, sizeof(*storage));
+    if (storage) {
+        for (unsigned i = 0; i < CURSOR_WORDS; ++i)
+            atomic_init(&storage->available[i], UINT64_MAX);
+    }
+    worker->cells = storage ? storage->cells : NULL;
     if (!worker->cells) atomic_store(&worker->missed_slots, 1);
     worker->pressure.timestamp_ns = keel_monotonic_now_ns();
     return true;
@@ -61,6 +83,12 @@ void kova_sched_obs_retire(ready_task_t* task) {
     ++c->version;
     atomic_store_explicit(&c->occupied, 0, memory_order_release);
     task->obs_slot = NULL;
+    if (c->generation != UINT32_MAX) {
+        cursor_storage_t* storage = (cursor_storage_t*)task->obs_owner->cells;
+        size_t i = (size_t)(c - storage->cells);
+        atomic_fetch_or_explicit(&storage->available[i / 64], UINT64_C(1) << (i % 64),
+                                 memory_order_release);
+    }
 }
 
 void kova_sched_obs_register(keel_sched_obs_worker_t* worker, ready_task_t* task) {
@@ -69,9 +97,17 @@ void kova_sched_obs_register(keel_sched_obs_worker_t* worker, ready_task_t* task
     task->obs_slot = NULL;
     task->phase = KEEL_OBS_WAIT_READY;
     ++worker->phases[KEEL_OBS_WAIT_READY];
-    for (size_t i = 0; worker->cells && i < OBS_CURSOR_CAPACITY; ++i) {
+    // Admission is serialized. Remote retirees only set bits, so a selected
+    // bit stays available and fetch_and preserves concurrent returns.
+    cursor_storage_t* storage = (cursor_storage_t*)worker->cells;
+    for (unsigned word = 0; storage && word < CURSOR_WORDS; ++word) {
+        uint64_t bits = atomic_load_explicit(&storage->available[word], memory_order_relaxed);
+        if (!bits) continue;
+        unsigned bit = first_available(bits);
+        atomic_fetch_and_explicit(&storage->available[word], ~(UINT64_C(1) << bit),
+                                  memory_order_acquire);
+        size_t i = word * 64 + bit;
         obs_slot_t* c = &worker->cells[i];
-        if (atomic_load_explicit(&c->occupied, memory_order_acquire) || c->generation == UINT32_MAX) continue;
         task->obs_slot = c;
         if (!c->generation) c->id = atomic_fetch_add(&next_entity_id, 1);
         c->lifetime = ++worker->births;
@@ -520,6 +556,8 @@ void kova_sched_blocked(bool blocked, uint64_t waker_id) {
 /* Retry a contended observation registry without committing to an
  * indefinite sleep after a page was drained. */
 uint64_t kova_sched_obs_wait_deadline(keel_sched_obs_worker_t* obs, uint64_t deadline) {
+    if (!obs->sched->local_obs && obs->sched->workers)
+        deadline = kova_sl_worker_idle(&obs->sched->workers[obs->worker_id], deadline);
     if (!obs_needs_tick(obs)) return deadline;
     uint64_t retry = keel_monotonic_now_ns() + 1000000;
     return !deadline || retry < deadline ? retry : deadline;

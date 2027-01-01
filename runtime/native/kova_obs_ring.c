@@ -440,10 +440,16 @@ static const obs_sink_table_t kova_obs_sink = {kova_obs_forward, forward_timed};
 
 kova_obs_pool_t obs;
 static _Atomic uint64_t lifetime, cookies;
-static _Atomic uint32_t users;
-static atomic_bool online;
+// Process-lifetime, demand-zero storage. A delayed writer can announce even
+// after its original mapping is gone. Never zero a counter on pool reuse.
+typedef struct { _Alignas(128) _Atomic uint32_t active; } writer_guard_t;
+static writer_guard_t writer_guards[UINT16_MAX];
+static _Alignas(128) _Atomic uint32_t control_active;
+
+static bool online(void) { return (atomic_load(&lifetime) & 1) != 0; }
 static _Thread_local struct {
     obs_writer_t *writer;
+    writer_guard_t *guard;
     uint64_t lifetime, cookie;
     bool busy;
 } local;
@@ -456,16 +462,27 @@ static int fatal_file = -1;
 #endif
 static atomic_bool fatal_written;
 
-// Admission precedes the lifetime check. After closing the gate shutdown
-// waits only for existing calls, never for threads with idle stale TLS.
+// Control calls include unbound callers and transferable reader pins.
 bool obs_enter(void) {
-    atomic_fetch_add(&users, 1);
-    if (atomic_load(&online))
+    atomic_fetch_add(&control_active, 1);
+    if (online())
         return true;
-    atomic_fetch_sub(&users, 1);
+    atomic_fetch_sub(&control_active, 1);
     return false;
 }
-void obs_leave(void) { atomic_fetch_sub(&users, 1); }
+void obs_leave(void) { atomic_fetch_sub(&control_active, 1); }
+
+// SC orders the announcement and epoch check against close and drain.
+// A late increment can miss the drain only if it also sees a changed epoch.
+// Use a count so a reentrant call cannot drop the outer writer's pin.
+static bool writer_enter(void) {
+    atomic_fetch_add(&local.guard->active, 1);
+    if (local.lifetime == atomic_load(&lifetime)) return true;
+    atomic_fetch_sub(&local.guard->active, 1);
+    return false;
+}
+
+static void writer_leave(void) { atomic_fetch_sub(&local.guard->active, 1); }
 
 void obs_sleep(void) {
 #ifdef _WIN32
@@ -491,7 +508,7 @@ static bool negotiate(const kova_obs_config_v3_t *cfg) {
     uint64_t depth = option("KOVA_OBS_SEGMENTS", cfg->segments_per_producer);
     uint64_t budget = option("KOVA_OBS_MAX_BYTES", cfg->mapping_budget_bytes);
     uint64_t aux = option("KOVA_OBS_AUX_BYTES", cfg->auxiliary_budget_bytes);
-    if (!w || w > 65535 || cfg->max_readers > 64 ||
+    if (!w || w > UINT16_MAX || cfg->max_readers > 64 ||
         (slots && (slots < 256 || slots > 16384)) ||
         (depth && (depth < 4 || depth > 16)) || (aux && aux < 16777216))
         return false;
@@ -535,8 +552,8 @@ static void free_pool(void) {
 }
 
 static int init_pool(const kova_obs_config_v3_t *cfg, uint64_t incarnation, const uint8_t run[16], bool legacy) {
-    if (atomic_load(&online)) return KOVA_OBS_BUSY;
-    if (!atomic_is_lock_free(&users) || !atomic_is_lock_free(&lifetime))
+    if (online()) return KOVA_OBS_BUSY;
+    if (!atomic_is_lock_free(&control_active) || !atomic_is_lock_free(&lifetime))
         return KOVA_OBS_UNSUPPORTED_ATOMICS;
     obs = (kova_obs_pool_t){0};
     if (!cfg || cfg->abi_size < sizeof(*cfg) || !negotiate(cfg)) return KOVA_OBS_NO_BUDGET;
@@ -611,7 +628,6 @@ static int init_pool(const kova_obs_config_v3_t *cfg, uint64_t incarnation, cons
     fatal_file = open(fatal_path, O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC, 0600);
 #endif
     atomic_fetch_add(&lifetime, 1);
-    atomic_store(&online, true);
     return KOVA_OBS_OK;
 }
 
@@ -659,21 +675,20 @@ static bool rotate(obs_writer_t *w, uint64_t request) {
 }
 
 void kova_obs_rotate_if_requested(void) {
-    if (!local.writer || local.busy || !obs_enter()) return;
-    if (live()) {
-        local.busy = true;
-        uint64_t request = atomic_load_explicit(&ctrl.request, memory_order_acquire);
-        if (local.writer->seen != request) rotate(local.writer, request);
-        local.busy = false;
-    }
-    obs_leave();
+    if (!local.guard || local.busy || !writer_enter()) return;
+    local.busy = true;
+    uint64_t request = atomic_load_explicit(&ctrl.request, memory_order_acquire);
+    if (local.writer->seen != request) rotate(local.writer, request);
+    local.busy = false;
+    writer_leave();
 }
 
 static bool live(void) {
-    return local.writer && local.lifetime == atomic_load(&lifetime) && atomic_load(&online);
+    return local.guard && local.lifetime == atomic_load(&lifetime);
 }
 
 void kova_obs_unbind_v3(void) {
+    if (local.busy) return;
     if (obs_enter()) {
         if (live()) {
             obs_writer_t *w = local.writer;
@@ -687,10 +702,12 @@ void kova_obs_unbind_v3(void) {
         }
         obs_leave();
     }
+    local.guard = NULL;
     local.writer = NULL;
 }
 
 static int bind_index(uint32_t id, kova_obs_producer_key_t *out, bool indexed) {
+    if (local.busy) return KOVA_OBS_BUSY;
     if (!obs_enter()) return KOVA_OBS_CLOSED;
     if (indexed && obs.legacy) {
         obs_leave();
@@ -717,9 +734,16 @@ static int bind_index(uint32_t id, kova_obs_producer_key_t *out, bool indexed) {
         w->active = j;
         w->seen = atomic_load(&ctrl.request);
         prepare(w, w->segments[j]);
+        // Closing may have started while the control pin was held.
         local.lifetime = atomic_load(&lifetime);
+        if (!(local.lifetime & 1)) {
+            atomic_store(&w->owner, 0);
+            rc = KOVA_OBS_CLOSED;
+            goto done;
+        }
         local.cookie = cookie;
         local.writer = w;
+        local.guard = &writer_guards[id];
         kova_obs_install_safepoint((uintptr_t)&kova_obs_sink, UINT32_C(0x80000000));
     }
     if (out) *out = (kova_obs_producer_key_t){id, atomic_load(&w->generation), obs.incarnation};
@@ -767,8 +791,7 @@ static void append(obs_writer_t *w, kova_obs_record_t r, const obs_identity_v3_t
 
 static void emit_at(uint64_t now, kova_obs_record_t r, const obs_identity_v3_t *id,
                     const obs_extension_v3_t *ext, bool trusted) {
-    if (!local.writer || !obs_enter()) return;
-    if (!live()) goto done;
+    if (!local.guard || !writer_enter()) return;
     obs_writer_t *w = local.writer;
     if (local.busy || (trusted && (!now || now < w->last))) {
         if (w->lost != UINT64_MAX) ++w->lost;
@@ -793,7 +816,7 @@ static void emit_at(uint64_t now, kova_obs_record_t r, const obs_identity_v3_t *
     append(w, r, id, ext);
     local.busy = false;
 done:
-    obs_leave();
+    writer_leave();
 }
 
 void kova_obs_emit_at(uint64_t now, const kova_obs_record_t *r, const obs_identity_v3_t *id,
@@ -802,7 +825,7 @@ void kova_obs_emit_at(uint64_t now, const kova_obs_record_t *r, const obs_identi
 }
 
 void kova_obs_emit(uint16_t kind, uint16_t flags, uint32_t task, uint32_t loc, uint64_t a0, uint64_t a1) {
-    if (!local.writer) return;
+    if (!local.guard) return;
     emit_at(kova_obs_mono_ns(), (kova_obs_record_t){0,kind,flags,task,loc,a0,a1}, NULL, NULL, false);
 }
 
@@ -843,7 +866,7 @@ const kova_obs_ring_header_t *kova_obs_ring_acquire_worker(uint32_t id) {
         return NULL;
     }
     const kova_obs_ring_header_t *h = NULL;
-    if (atomic_load(&online) || legacy_init(kova_obs_mono_ns(), NULL)) {
+    if (online() || legacy_init(kova_obs_mono_ns(), NULL)) {
         obs_writer_t *w = find_writer(id);
         if (!w && obs.legacy) {
             for (uint32_t i = 0; i < obs.workers; ++i) {
@@ -897,13 +920,16 @@ bool kova_obs_ring_dump_to_file(const char *path) {
 
 static void shutdown_pool(bool reset) {
     while (atomic_flag_test_and_set(&lifecycle)) obs_sleep();
-    if (atomic_load(&online)) {
+    if (online()) {
         if (!reset && exit_path[0]) kova_obs_ring_dump_to_file(exit_path);
         else if (!reset && live() && !obs.legacy && !obs_pending())
             (void)kova_obs_request_capture(0, 0, NULL);
-        atomic_store(&online, false);
-        while (atomic_load(&users)) obs_sleep();
+        atomic_fetch_add(&lifetime, 1); // Even epochs are closed.
+        while (atomic_load(&control_active)) obs_sleep();
+        for (uint32_t i = 0; i < obs.workers; ++i)
+            while (atomic_load(&writer_guards[i].active)) obs_sleep();
         obs_stop();
+        local.guard = NULL;
         local.writer = NULL;
         kova_obs_install_safepoint(0, 0);
         if (reset) remove(obs.path);

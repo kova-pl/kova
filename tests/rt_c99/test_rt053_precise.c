@@ -195,6 +195,21 @@ int main(void) {
     while (kova_precise_service(&w, 40)) {}
     assert(fires == 77 && reclaims == 97);
     assert(kova_precise_destroy(&w));
+    entries[0] = (kova_tw_entry_t){0};
+    assert(kova_precise_init(&w, 0));
+#ifdef KOVA_RT_TEST_HOOKS
+    assert(kova_precise_next_unused(&w) == 0);
+#endif
+    assert(!kova_precise_arm(&w, entries, 10, 0, false, tickets));
+    assert(tickets[0].slot == 0 && kova_precise_cancel(&w, tickets[0]));
+    while (kova_precise_service(&w, 0)) {}
+    assert(!kova_precise_arm(&w, entries, 20, 0, true, tickets + 1));
+    assert(tickets[1].slot == 0 && !kova_precise_cancel(&w, tickets[0]));
+#ifdef KOVA_RT_TEST_HOOKS
+    assert(kova_precise_next_unused(&w) == 1);
+#endif
+    kova_precise_shutdown(&w);
+    assert(kova_precise_destroy(&w));
     remote_churn();
     targeted_wake();
     promotion();

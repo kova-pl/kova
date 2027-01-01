@@ -1,5 +1,6 @@
 #define KEEL_RT_WASM_INTERNAL
 #include "rt_stackless_internal.h"
+#include "kova/runtime/task_layout_consts.h"
 #include "kova/runtime/rt_wasm.h"
 #if !defined(KEEL_WASM_MINIMAL)
 #include "kova/runtime/rt_perf_counters.h"
@@ -168,7 +169,7 @@ void kova_task_transition_end(void *cookie) {
 // The allocator owns one token per block. Prepare before allocation (or
 // on cache pop), admit before publication, evict on allocation failure.
 // Cache pop must preserve the issuing group, block address and size.
-enum { SPAWN_OVERLOADED = 1, TASK_PLATFORM_BYTES = 768 };
+enum { SPAWN_OVERLOADED = 1 };
 extern bool kova_rg_matches_scheduler(kova_resource_group_t *, void *);
 extern kova_frame_counters_t *kova_rg_frames(kova_resource_group_t *);
 
@@ -222,7 +223,8 @@ int32_t kova_task_prepare(kova_resource_group_t *g, size_t bytes, void **token) 
 static size_t task_bytes(keel_task_ctx_t *ctx) {
     // Standalone contexts have no scheduler allocation. For native tasks
     // the platform immediately follows the aligned task view.
-    return ctx->sched_task_view ? (uintptr_t)ctx - (uintptr_t)ctx->sched_task_view + TASK_PLATFORM_BYTES : 0;
+    if (!ctx->sched_task_view) return 0;
+    return KEEL_TASK_ALLOCATION((uintptr_t)ctx - (uintptr_t)ctx->sched_task_view);
 }
 
 int32_t kova_task_admit(keel_task_ctx_t *ctx, void **token) {
@@ -238,7 +240,7 @@ int32_t kova_task_admit(keel_task_ctx_t *ctx, void **token) {
     b->view = view;
     // Scheduler slots keep their own generation, pins and pressure stripe.
     // A standalone context has no such slot and borrows the ledger slot.
-    b->live = view ? (kova_task_slot_t **)((char *)ctx + 736) : NULL;
+    b->live = view ? (kova_task_slot_t **)((char *)ctx + KEEL_TASK_SLOT_OFFSET) : NULL;
     b->hot = kova_slot_bind(b->owner, &b->slot, 0);
     if (!b->hot)
         return SPAWN_OVERLOADED;
@@ -356,8 +358,17 @@ void kova_arena_retire(keel_async_slab_t *arena) {
     binding_t *b = binding_find(arena, true);
     if (!b)
         return;
+    bool has_sched_slot = b->view && b->view->sched && b->live && *b->live && *b->live != b->slot;
     retire_binding(b);
     void *token = b;
+    if (has_sched_slot && b->view->slab == (uint64_t)(uintptr_t)arena) {
+        // Production completion paths destroy the arena before calling
+        // kova_sl_task_release. Stash the physical ticket in the slab/cache_token
+        // union so retained_cache stays aligned with slab residency.
+        block_cached(b, true);
+        b->view->slab = (uint64_t)(uintptr_t)b;
+        return;
+    }
     kova_task_block_evict(&token);
 }
 

@@ -20,6 +20,9 @@ kova_worker_diag_t* kova_latency_create(uint16_t owner);
 kova_worker_diag_t* kova_worker_latency(struct ws_worker* worker);
 void kova_latency_retain(kova_worker_diag_t* d);
 void kova_latency_release(kova_worker_diag_t* d);
+#ifdef KOVA_RT_TEST_HOOKS
+bool kova_latency_has_storage(kova_worker_diag_t* d);
+#endif
 bool kova_latency_configure(kova_worker_diag_t* d, uint32_t shift);
 
 // Install before publishing any sampled tasks. The nonblocking observer
@@ -39,6 +42,7 @@ void kova_latency_now(kova_latency_sample_t* s, kova_latency_stage_t stage);
 void kova_latency_finish(kova_latency_sample_t* s, bool consumed);
 
 // Adds one complete interval to a caller-owned (initially zero) aggregate.
+// Disabled workers contribute zero to the aggregate.
 // Returns false if another reader is already rotating this worker's banks.
 bool kova_latency_snapshot(kova_worker_diag_t* d, kova_latency_snapshot_t* out, bool reset);
 unsigned kova_latency_bin(uint64_t ns);

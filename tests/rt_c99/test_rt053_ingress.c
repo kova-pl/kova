@@ -55,7 +55,42 @@ static void cleanup_pressure(unsigned cursor) {
     keel_ws_sched_destroy(ws);
 }
 
+static void retire_last(void* arg) { kova_sched_obs_retire(arg); }
+
+static void cursor_capacity(void) {
+    keel_sched_obs_worker_t worker = {0};
+    CHECK(kova_sched_obs_init(&worker, NULL, 0) && worker.cells);
+    ready_task_t* tasks = calloc(OBS_CURSOR_CAPACITY + 1, sizeof(*tasks));
+    CHECK(tasks);
+    unsigned last = OBS_CURSOR_CAPACITY - 1;
+    for (unsigned i = 0; i <= last; ++i) {
+        kova_sched_obs_register(&worker, tasks + i);
+        CHECK(tasks[i].obs_slot == worker.cells + i);
+    }
+    ready_task_t* extra = tasks + OBS_CURSOR_CAPACITY;
+    kova_sched_obs_register(&worker, extra);
+    CHECK(!extra->obs_slot && worker.missed_slots == 1);
+    kova_sched_obs_retire(extra);
+    uint64_t cutoff = worker.births;
+    worker.cells[last].generation = UINT32_MAX - 1;
+    keel_os_thread_t thread;
+    CHECK(keel_os_thread_start(&thread, retire_last, tasks + last));
+    keel_os_thread_join(thread);
+    kova_sched_obs_register(&worker, extra);
+    CHECK(extra->obs_slot == worker.cells + last && extra->progress.generation == UINT32_MAX);
+    keel_obs_entity_snap_t snap;
+    CHECK(!kova_sched_obs_read_cell(&worker, last, cutoff, 0, &snap));
+    kova_sched_obs_retire(extra);
+    kova_sched_obs_register(&worker, extra);
+    CHECK(!extra->obs_slot && worker.missed_slots == 2);
+    kova_sched_obs_retire(extra);
+    for (unsigned i = 0; i < last; ++i) kova_sched_obs_retire(tasks + i);
+    free(tasks);
+    kova_sched_obs_destroy(&worker);
+}
+
 int main(void) {
+    cursor_capacity();
     for (unsigned i = 0; i < 3; ++i) cleanup_pressure(i);
     ws_worker_t worker = {0};
     unsigned last[3] = {0};

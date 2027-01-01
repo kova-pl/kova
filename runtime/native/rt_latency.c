@@ -14,14 +14,18 @@ typedef struct {
     _Atomic uint64_t samples, dropped, clock_errors;
 } bank_t;
 
+typedef struct {
+    record_t records[KOVA_LATENCY_SLOTS];
+    bank_t banks[2];
+} sampling_t;
+
 struct kova_worker_diag {
     atomic_uint refs, shift, counter, active;
     atomic_bool reading;
     _Atomic uint64_t sequence;
     uint16_t owner;
     kova_latency_observer_t observer;
-    record_t records[KOVA_LATENCY_SLOTS];
-    bank_t banks[2];
+    _Atomic(sampling_t*) storage;
 };
 
 kova_worker_diag_t* kova_latency_create(uint16_t owner) {
@@ -30,7 +34,7 @@ kova_worker_diag_t* kova_latency_create(uint16_t owner) {
     d->owner = owner;
     atomic_init(&d->refs, 1);
     atomic_init(&d->shift, UINT32_MAX);
-    for (unsigned i = 0; i < KOVA_LATENCY_SLOTS; ++i) d->records[i].origin = d;
+    atomic_init(&d->storage, NULL);
     return d;
 }
 
@@ -39,21 +43,44 @@ void kova_latency_retain(kova_worker_diag_t* d) {
 }
 
 void kova_latency_release(kova_worker_diag_t* d) {
-    if (d && atomic_fetch_sub_explicit(&d->refs, 1, memory_order_acq_rel) == 1) free(d);
+    if (d && atomic_fetch_sub_explicit(&d->refs, 1, memory_order_acq_rel) == 1) {
+        free(atomic_load(&d->storage));
+        free(d);
+    }
+}
+
+#ifdef KOVA_RT_TEST_HOOKS
+bool kova_latency_has_storage(kova_worker_diag_t* d) {
+    return atomic_load(&d->storage) != NULL;
+}
+#endif
+
+static sampling_t* storage(kova_worker_diag_t* d) {
+    return atomic_load_explicit(&d->storage, memory_order_acquire);
 }
 
 bool kova_latency_configure(kova_worker_diag_t* d, uint32_t shift) {
     if (shift > 20 && shift != UINT32_MAX) return false;
-    atomic_store_explicit(&d->shift, shift, memory_order_relaxed);
+    // Publish once. Reservations pin the head and its storage through finish,
+    // even across disable, reconfiguration or release of the worker's ref.
+    if (shift != UINT32_MAX && !storage(d)) {
+        sampling_t* fresh = calloc(1, sizeof(*fresh));
+        if (!fresh) return false;
+        for (unsigned i = 0; i < KOVA_LATENCY_SLOTS; ++i) fresh->records[i].origin = d;
+        sampling_t* expected = NULL;
+        if (!atomic_compare_exchange_strong(&d->storage, &expected, fresh)) free(fresh);
+    }
+    atomic_store_explicit(&d->shift, shift, memory_order_release);
     return true;
 }
 
 // SC pairs the writer's increment/recheck with the snapshot's swap/drain.
 // Readers never hold a bank needed by a writer.
 static bank_t* enter(kova_worker_diag_t* d) {
+    sampling_t* data = storage(d);
     for (;;) {
         unsigned index = atomic_load(&d->active);
-        bank_t* b = &d->banks[index];
+        bank_t* b = &data->banks[index];
         atomic_fetch_add(&b->writers, 1);
         if (index == atomic_load(&d->active)) return b;
         atomic_fetch_sub(&b->writers, 1);
@@ -63,13 +90,14 @@ static bank_t* enter(kova_worker_diag_t* d) {
 kova_latency_sample_t* kova_latency_begin(kova_worker_diag_t* d, unsigned source,
                                           uint64_t task, uint64_t generation) {
     if (!d) return NULL;
-    unsigned shift = atomic_load_explicit(&d->shift, memory_order_relaxed);
+    unsigned shift = atomic_load_explicit(&d->shift, memory_order_acquire);
     if (shift == UINT32_MAX || source == 0 || source > KOVA_LATENCY_SOURCES) return NULL;
     unsigned n = atomic_fetch_add_explicit(&d->counter, 1, memory_order_relaxed) + 1;
     if (n & ((1u << shift) - 1)) return NULL;
+    sampling_t* data = storage(d);
     uint64_t seq = atomic_fetch_add_explicit(&d->sequence, 1, memory_order_relaxed);
     for (unsigned i = 0; i < KOVA_LATENCY_SLOTS; ++i) {
-        record_t* r = &d->records[(seq + i) % KOVA_LATENCY_SLOTS];
+        record_t* r = &data->records[(seq + i) % KOVA_LATENCY_SLOTS];
         bool available = false;
         if (!atomic_compare_exchange_strong_explicit(&r->busy, &available, true,
                 memory_order_acquire, memory_order_relaxed)) continue;
@@ -151,15 +179,18 @@ void kova_latency_finish(kova_latency_sample_t* s, bool consumed) {
 }
 
 bool kova_latency_snapshot(kova_worker_diag_t* d, kova_latency_snapshot_t* out, bool reset) {
+    bool disabled = atomic_load_explicit(&d->shift, memory_order_acquire) == UINT32_MAX;
+    sampling_t* data = storage(d);
+    if (!data || (disabled && !reset)) return true;
     if (atomic_exchange(&d->reading, true)) return false;
     unsigned index = atomic_fetch_xor(&d->active, 1);
-    bank_t* b = &d->banks[index];
+    bank_t* b = &data->banks[index];
     while (atomic_load(&b->writers)) keel_wait_spin_yield();
     // For a non-destructive snapshot, carry the frozen totals forward.
-    bank_t* live = &d->banks[index ^ 1];
+    bank_t* live = &data->banks[index ^ 1];
 #define COLLECT(field) do { \
     uint64_t n = atomic_exchange_explicit(&b->field, 0, memory_order_relaxed); \
-    out->field += n; \
+    if (!disabled) out->field += n; \
     if (n && !reset) atomic_fetch_add_explicit(&live->field, n, memory_order_relaxed); \
 } while (0)
     COLLECT(samples);

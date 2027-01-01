@@ -1,4 +1,5 @@
 #include "carrier_heartbeat.h"
+#include "kova/runtime/task_layout_consts.h"
 #include "kova/runtime/rt_internal.h"
 #include "kova/runtime/rt_keel_abi.h"
 #include "kova/runtime/rt_perf_counters.h"
@@ -25,6 +26,7 @@ __attribute__((weak)) void rt053_test_hook(rt053_hook_t point, void* task, uint6
 #include "rt_causal_internal.h"
 #include "rt_mem_internal.h"
 #include "rt_sched_internal.h"
+#include "rt_sched_mail.h"
 #include "rt_sched_sysmon.h"
 #include "rt_sched_precise.h"
 #include "rt_completion.h"
@@ -51,6 +53,7 @@ typedef struct sl_task_slab_bucket {
     _Alignas(64) _Atomic(void*) remote_head;
     _Atomic size_t remote_count;
     _Atomic uint64_t remote_frees;
+    uint64_t last_hits, last_misses, trim_after;
 } sl_task_slab_bucket_t;
 
 _Static_assert(_Alignof(sl_task_slab_bucket_t) == 64, "slab bucket cacheline alignment");
@@ -79,7 +82,7 @@ typedef struct sl_task_slab_pool {
     sl_task_slab_ext_mag_t* ext_mags;
     keel_lightlock_t spill_gate;
     void* spill_head;
-    size_t spill_count;
+    _Atomic size_t spill_count;
 } sl_task_slab_pool_t;
 
 typedef struct {
@@ -181,15 +184,17 @@ typedef struct {
     };
 } sl_task_platform_t;
 _Static_assert(offsetof(sl_task_platform_t, inline_frame) == KEEL_TASK_CTX_PAYLOAD_BYTES,
-               "inline_frame must immediately follow keel_task_ctx_t payload (480B)");
-_Static_assert(offsetof(sl_task_platform_t, sched_slot) == 736, "live slot");
-_Static_assert(sizeof(sl_task_platform_t) == 768u,
-               "sl_task_platform_t fits 12 cache lines (1024B total task alloc)");
+               "inline_frame must immediately follow keel_task_ctx_t payload");
+_Static_assert(offsetof(sl_task_platform_t, sched_slot) == KEEL_TASK_SLOT_OFFSET, "live slot");
+_Static_assert(sizeof(sl_task_platform_t) == KEEL_TASK_PLATFORM_BYTES, "task platform extent");
 
 typedef struct sl_task_view {
     keel_timer_node_t timer;
     sl_task_platform_t* platform;
-    keel_async_slab_t* slab;
+    union {
+        keel_async_slab_t* slab;
+        void* cache_token; // After release, through slab pop or eviction.
+    };
     keel_task_envelope_64b_t* envelope;
     keel_task_causal_slot_t* causal;
     keel_task_local_t** task_local;
@@ -225,6 +230,8 @@ _Static_assert(sizeof(sl_task_view_t) == KOVA_T_SCHED && _Alignof(sl_task_view_t
                "task platform prefix");
 _Static_assert(offsetof(sl_task_view_t, platform) == 32, "task platform pointer");
 CHECK_OFFSET(sl_task_view_t, slab, T_SLAB);
+_Static_assert(offsetof(keel_sl_task_layout_t, slab) == offsetof(sl_task_view_t, cache_token),
+               "slab/cache_token offset");
 CHECK_OFFSET(sl_task_view_t, envelope, T_ENVELOPE);
 CHECK_OFFSET(sl_task_view_t, causal, T_CAUSAL);
 CHECK_OFFSET(sl_task_view_t, task_local, T_LOCAL_SLOT);
@@ -985,6 +992,8 @@ uintptr_t kova_sl_sched_reg_publish(void* sched) {
             if (idx + 1u > count) {
                 atomic_store_explicit(&g_sl_sched_reg_count, idx + 1u, memory_order_release);
             }
+            keel_ws_sched_t* pool = sl_sched_platform_from_view(sched)->slab_pool->ws_pool;
+            if (pool) kova_sl_publish_trim_handle(pool, handle);
             sl_reg_unlock();
             return handle;
         }
@@ -1074,10 +1083,9 @@ void* kova_sl_sched_raw_ptr(uintptr_t handle) {
     return atomic_load_explicit(&slot->sched, memory_order_acquire);
 }
 
-#define TASK_PLATFORM_OFFSET(n) (((n) + KEEL_TASK_ENVELOPE_BYTES - 1) & ~(size_t)(KEEL_TASK_ENVELOPE_BYTES - 1))
-#define TASK_ALLOCATION(n) (TASK_PLATFORM_OFFSET(n) + sizeof(sl_task_platform_t))
-_Static_assert(TASK_ALLOCATION(KOVA_T_BYTES) == 1024u, "task allocation fits exact 1024B Darwin bucket");
-_Static_assert(TASK_ALLOCATION(KOVA_T_BYTES) == TASK_ALLOCATION(232), "preserve task allocation size");
+_Static_assert(KEEL_TASK_ENVELOPE_BYTES == KOVA_ABI_KEEL_TASK_ENVELOPE_BYTES, "task alignment");
+_Static_assert(KEEL_TASK_ALLOCATION(KOVA_T_BYTES) == KEEL_TASK_ALLOC_BYTES, "task allocation");
+_Static_assert(KEEL_TASK_ALLOCATION(KOVA_T_BYTES) == KEEL_TASK_ALLOCATION(232), "preserve task allocation size");
 
 #define KEEL_TASK_SLAB_EXT_MAG_CAP 64u
 #define KEEL_TASK_SLAB_EXT_REFILL  32u
@@ -1178,7 +1186,7 @@ static sl_task_slab_pool_t* sl_task_slab_pool_create(size_t workers, size_t allo
 }
 
 static inline sl_task_platform_t* sl_task_platform_of(sl_task_view_t* view) {
-    return (sl_task_platform_t*)((char*)view + TASK_PLATFORM_OFFSET(KOVA_T_BYTES));
+    return (sl_task_platform_t*)((char*)view + KEEL_TASK_PLATFORM_OFFSET(KOVA_T_BYTES));
 }
 
 static uint64_t sl_free_task_chain(void* head) {
@@ -1188,6 +1196,9 @@ static uint64_t sl_free_task_chain(void* head) {
         sl_task_platform_t* platform = sl_task_platform_of(view);
         head = platform->slab_next;
         platform->slab_next = NULL;
+        if (platform->live_linked)
+            kova_sl_live_reg_remove((void*)(uintptr_t)((keel_sl_task_layout_t*)view)->sched, view);
+        if (view->cache_token) kova_task_block_evict(&view->cache_token);
         keel_task_aligned_free(view);
         ++count;
     }
@@ -1252,12 +1263,13 @@ static void sl_spill_push_chain(sl_task_slab_pool_t* pool, void* head, void* tai
     void* overflow = NULL;
     uint64_t pushed = 0u;
     keel_lightlock_lock(&pool->spill_gate);
-    if (pool->spill_count < KEEL_TASK_SLAB_SPILL_CAP) {
-        size_t room = KEEL_TASK_SLAB_SPILL_CAP - pool->spill_count;
+    size_t used = atomic_load_explicit(&pool->spill_count, memory_order_relaxed);
+    if (used < KEEL_TASK_SLAB_SPILL_CAP) {
+        size_t room = KEEL_TASK_SLAB_SPILL_CAP - used;
         if (count <= room) {
             sl_task_platform_of((sl_task_view_t*)tail)->slab_next = pool->spill_head;
             pool->spill_head = head;
-            pool->spill_count += count;
+            atomic_store_explicit(&pool->spill_count, used + count, memory_order_relaxed);
             pushed = count;
         } else {
             void* keep_tail = head;
@@ -1267,7 +1279,7 @@ static void sl_spill_push_chain(sl_task_slab_pool_t* pool, void* head, void* tai
             overflow = sl_task_platform_of((sl_task_view_t*)keep_tail)->slab_next;
             sl_task_platform_of((sl_task_view_t*)keep_tail)->slab_next = pool->spill_head;
             pool->spill_head = head;
-            pool->spill_count += room;
+            atomic_store_explicit(&pool->spill_count, used + room, memory_order_relaxed);
             pushed = room;
         }
     } else {
@@ -1276,15 +1288,6 @@ static void sl_spill_push_chain(sl_task_slab_pool_t* pool, void* head, void* tai
     keel_lightlock_unlock(&pool->spill_gate);
     if (pushed) atomic_fetch_add_explicit(&g_slab_spill_pushes, pushed, memory_order_relaxed);
     if (overflow) {
-        for (void* cur = overflow; cur; ) {
-            sl_task_view_t* v = (sl_task_view_t*)cur;
-            sl_task_platform_t* tp = sl_task_platform_of(v);
-            if (tp->live_linked) {
-                void* sched = (void*)(uintptr_t)((keel_sl_task_layout_t*)v)->sched;
-                if (sched) kova_sl_live_reg_remove(sched, v);
-            }
-            cur = tp->slab_next;
-        }
         uint64_t freed = sl_free_task_chain(overflow);
         atomic_fetch_add_explicit(&g_slab_overflow_frees, freed, memory_order_relaxed);
     }
@@ -1304,7 +1307,8 @@ static void* sl_spill_pop_batch(sl_task_slab_pool_t* pool, size_t max_count, siz
         }
         pool->spill_head = sl_task_platform_of((sl_task_view_t*)tail)->slab_next;
         sl_task_platform_of((sl_task_view_t*)tail)->slab_next = NULL;
-        pool->spill_count -= n;
+        size_t used = atomic_load_explicit(&pool->spill_count, memory_order_relaxed);
+        atomic_store_explicit(&pool->spill_count, used - n, memory_order_relaxed);
     }
     keel_lightlock_unlock(&pool->spill_gate);
     if (n) atomic_fetch_add_explicit(&g_slab_spill_pops, n, memory_order_relaxed);
@@ -1351,6 +1355,47 @@ static void sl_bucket_drain_remote(sl_task_slab_pool_t* pool, sl_task_slab_bucke
     if (excess_head) {
         sl_spill_push_chain(pool, excess_head, excess_tail, excess_n);
     }
+}
+
+// Owner only. A park with excess storage arms a bounded follow-up, so
+// even a single long sleep can shed a burst. New demand restarts the grace
+// period. A >=75% hit rate protects hot reuse across short idle gaps.
+uint64_t kova_sl_slab_idle(void* sched, uint64_t now) {
+    enum { LOW = 32, BATCH = 32, STEP_NS = 10000000 };
+    sl_task_slab_pool_t* pool = sl_sched_platform_from_view(sched)->slab_pool;
+    int64_t index = sl_pool_local_bucket(pool);
+    if (index < 0) return 0;
+    sl_task_slab_bucket_t* b = &pool->buckets[index];
+    uint64_t hits = b->hits - b->last_hits, misses = b->misses - b->last_misses;
+    b->last_hits = b->hits;
+    b->last_misses = b->misses;
+    if (b->local_count <= LOW && !atomic_load_explicit(&b->remote_count, memory_order_relaxed) &&
+        !atomic_load_explicit(&pool->spill_count, memory_order_relaxed)) {
+        b->trim_after = 0;
+        return 0;
+    }
+    if (hits || misses || !b->trim_after)
+        b->trim_after = now + (hits && hits / 3 >= misses ? 10 : 2) * STEP_NS;
+    if (now < b->trim_after) return b->trim_after;
+
+    if (b->remote_cursor || atomic_load_explicit(&b->remote_head, memory_order_acquire))
+        sl_bucket_drain_remote(pool, b);
+    size_t freed = 0;
+    while (b->local_count > LOW && freed < BATCH) {
+        sl_task_view_t* view = b->local_head;
+        sl_task_platform_t* p = sl_task_platform_of(view);
+        b->local_head = p->slab_next;
+        --b->local_count;
+        p->slab_next = NULL;
+        freed += sl_free_task_chain(view);
+    }
+    if (freed < BATCH && atomic_load_explicit(&pool->spill_count, memory_order_relaxed)) {
+        size_t n;
+        freed += sl_free_task_chain(sl_spill_pop_batch(pool, BATCH - freed, &n));
+    }
+    if (freed) atomic_fetch_add_explicit(&g_slab_drain_frees, freed, memory_order_relaxed);
+    b->trim_after = now + STEP_NS;
+    return b->trim_after;
 }
 
 static sl_task_view_t* sl_task_slab_alloc_raw(sl_task_slab_pool_t* pool, int32_t* out_owner_idx) {
@@ -1635,7 +1680,7 @@ void kova_sl_slab_stats_read(kova_sl_slab_stats_t* out) {
         .sizeof_task_cold = sizeof(keel_task_cold_t),
         .sizeof_wait_frame = sizeof(sl_waitop_frame_t),
         .sizeof_task_platform = sizeof(sl_task_platform_t),
-        .task_alloc_bytes = TASK_ALLOCATION(KOVA_T_BYTES),
+        .task_alloc_bytes = KEEL_TASK_ALLOCATION(KOVA_T_BYTES),
     };
 }
 
@@ -1826,7 +1871,7 @@ void* kova_sl_sched_alloc(size_t bytes, size_t workers) {
         free(view);
         return NULL;
     }
-    platform->slab_pool = sl_task_slab_pool_create(workers, TASK_ALLOCATION(KOVA_T_BYTES));
+    platform->slab_pool = sl_task_slab_pool_create(workers, KEEL_TASK_ALLOCATION(KOVA_T_BYTES));
     if (!platform->slab_pool) {
         keel_os_mutex_destroy(&platform->gate);
         free(view);
@@ -1944,12 +1989,12 @@ void kova_sl_sched_free(void* sched) {
         free(page);
     }
     keel_lightlock_destroy(&platform->slot_gate);
+    sl_task_slab_pool_destroy(platform->slab_pool);
+    platform->slab_pool = NULL;
     sl_live_shards_destroy(platform);
     sl_tw_pools_destroy(platform->tw_pools, platform->tw_pool_count);
     platform->tw_pools = NULL;
     platform->tw_pool_count = 0u;
-    sl_task_slab_pool_destroy(platform->slab_pool);
-    platform->slab_pool = NULL;
     keel_os_mutex_destroy(&platform->gate);
     free(sched);
 }
@@ -2021,8 +2066,8 @@ static void sl_task_reset_linked_reuse(void* sched, sl_task_view_t* view,
 }
 
 void* kova_sl_task_alloc_for_sched(void* sched, size_t bytes) {
-    const size_t offset = TASK_PLATFORM_OFFSET(bytes);
-    const size_t allocation = TASK_ALLOCATION(bytes);
+    const size_t offset = KEEL_TASK_PLATFORM_OFFSET(bytes);
+    const size_t allocation = KEEL_TASK_ALLOCATION(bytes);
     sl_task_slab_pool_t* pool = NULL;
     if (sched && bytes <= KOVA_T_BYTES) {
         pool = sl_sched_platform_from_view(sched)->slab_pool;
@@ -2036,6 +2081,9 @@ void* kova_sl_task_alloc_for_sched(void* sched, size_t bytes) {
         view = sl_task_slab_alloc_raw(pool, &owner_idx);
     }
     bool from_slab = (view != NULL);
+    // Reuse may change the issuing group. Release the prior physical charge
+    // before admitting the next task.
+    if (from_slab && view->cache_token) kova_task_block_evict(&view->cache_token);
     if (!view) {
         view = keel_task_aligned_alloc(allocation);
         if (!view) {
@@ -2142,7 +2190,13 @@ void kova_sl_task_release(sl_task_view_t* view) {
         cancel_fn(cancel_arg);
     }
     ctx->inline_frame_in_use = 0u;
+    // Production completion paths may already have retired the arena and
+    // stashed the physical cache token in view->cache_token.
+    void* token = (view->slab == &ctx->arena) ? NULL : view->cache_token;
+    if (platform->sched_slot && (((keel_sl_task_layout_t*)view)->sched_flags & KOVA_SCHED_SIDECAR))
+        kova_task_block_cache(ctx, &token);
     keel_async_slab_destroy(&ctx->arena);
+    view->cache_token = token;
     free(ctx->scopes);
     ctx->scopes = NULL;
     keel_task_envelope_release(&ctx->envelope);
@@ -2177,7 +2231,10 @@ static void sl_recycle_final(sl_task_view_t* view) {
      * when an attached worker pool stays alive. Never touch view after push. */
     kova_task_slot_t* slot = platform->sched_slot;
     platform->sched_slot = NULL;
-    if (!pool || !sl_task_slab_free_raw(pool, view)) keel_task_aligned_free(view);
+    if (!pool || !sl_task_slab_free_raw(pool, view)) {
+        if (view->cache_token) kova_task_block_evict(&view->cache_token);
+        keel_task_aligned_free(view);
+    }
     if (slot) sl_slot_put(sp, slot);
 }
 
@@ -3187,7 +3244,7 @@ static void sl_wait_release(keel_wake_target_t* target) {
 static void sl_wait_wake(keel_wake_target_t* target) {
     sl_wait_target_t* wake = (void*)target;
     sl_task_platform_t* plat = (sl_task_platform_t*)((char*)wake - offsetof(sl_task_platform_t, wake_target));
-    sl_task_view_t* view = (sl_task_view_t*)((char*)plat - TASK_PLATFORM_OFFSET(KOVA_T_BYTES));
+    sl_task_view_t* view = (sl_task_view_t*)((char*)plat - KEEL_TASK_PLATFORM_OFFSET(KOVA_T_BYTES));
     uint32_t gen = atomic_load_explicit(&wake->gen, memory_order_acquire);
     keel_wait_gate_lock(&view->wait->gate);
     keel_wait_outcome_t outcome = keel_wait_op_outcome(view->wait);
@@ -4780,10 +4837,12 @@ size_t kova_sl_live_reg_count(void* sched) {
     size_t total = 0u;
     for (size_t i = 0; i < sp->live_shard_count; ++i) {
         sl_live_task_shard_t* shard = &sp->live_shards[i];
+        atomic_fetch_add_explicit(&shard->enum_active, 1u, memory_order_seq_cst);
+        atomic_thread_fence(memory_order_seq_cst);
         keel_lightlock_lock(&shard->lock);
         for (sl_live_chunk_t* ch = shard->head; ch; ch = ch->next) {
             for (size_t k = 0; k < SL_LIVE_CHUNK_CAP; ++k) {
-                    void* cur = atomic_load_explicit(&ch->slots[k], memory_order_acquire);
+                void* cur = atomic_load_explicit(&ch->slots[k], memory_order_acquire);
                 if (cur) {
                     sl_task_platform_t* tp = sl_task_platform_of((sl_task_view_t*)cur);
                     if (kova_tc_phase(atomic_load_explicit(&tp->ctrl, memory_order_acquire)) != KOVA_TC_DONE) {
@@ -4793,6 +4852,7 @@ size_t kova_sl_live_reg_count(void* sched) {
             }
         }
         keel_lightlock_unlock(&shard->lock);
+        atomic_fetch_sub_explicit(&shard->enum_active, 1u, memory_order_release);
     }
     return total;
 }
