@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -148,6 +149,15 @@ class Dogfood(unittest.TestCase):
                 self.assertIn(flag.split("=")[0], self.compile(flag, fails=True).stderr)
         self.compile("--profile-obs=main.kova", fails=True)
         self.assertTrue(self.src.read_text().startswith("fn main"))
+
+    def test_profile_preserves_running_compiler(self):
+        compiler = Path(shutil.copy2(KOVA, self.work / KOVA.name))
+        before = compiler.stat()
+        result = self.invoke(compiler, "build", self.src, f"--profile-obs={compiler}",
+                             "-o", self.exe, fails=True)
+        self.assertIn("profile aliases", result.stderr)
+        self.assertEqual(compiler.stat().st_ino, before.st_ino)
+        self.assertEqual(compiler.stat().st_size, before.st_size)
 
     def test_profile_preserves_project_metadata(self):
         manifest = self.work / "mod.kova"
