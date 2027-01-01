@@ -3,7 +3,7 @@ package kova_stage1
 import std.sync.{Channel, Mutex}
 import std.task.{TaskMgr}
 import std.time.{Deadline, Duration}
-import std.process.{exit}
+import std.process.{env_get, exit}
 import driver_cli
 import stage1.diagnostics.repair
 import driver_lsp_query
@@ -1130,28 +1130,10 @@ fn lsp_execute(mut server: LspServer, job: LspJob) -> Result[String, String] {
     if job.id != "" {
         return lsp_encode_frame(lsp_dispatch_one(mut server, job.body, lsp_semantic_query, false))
     }
-    if job.diagnostic >= 0 {
-        let doc = job.documents.index_get(job.diagnostic)
-        let params = "{\"textDocument\":{\"uri\":" + lsp_quote(doc.uri) + "}}"
-        let reply = lsp_diagnose(mut server, doc, "textDocument/didChange", params, lsp_semantic_query)
-        return lsp_encode_frame(reply)
-    }
-
-    // Older, capability-less transcript consumers expect the complete,
-    // path-sorted importer broadcast for each edit, including didSave.
-    let engine = lsp_server_ensure_engine(mut server)
-    let arena = lsp_server_ensure_query_arena(mut server)
-    with (mem: arena) { lsp_sync_engine_documents(engine, job.documents) }
-    let replies = DomainVec[String].new()
-    defer replies.drop()
-    lsp_append_diagnostics(mut server, job.body, lsp_semantic_query, replies)
-    let buffer = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buffer) } }
-    for reply in replies {
-        let frame = lsp_encode_frame(reply)?
-        unsafe { keel_buf_push_str(buffer, frame) }
-    }
-    return Ok(copy_string(unsafe { keel_buf_as_str(buffer) }))
+    let doc = job.documents.index_get(job.diagnostic)
+    let params = "{\"textDocument\":{\"uri\":" + lsp_quote(doc.uri) + "}}"
+    let reply = lsp_diagnose(mut server, doc, "textDocument/didChange", params, lsp_semantic_query)
+    return lsp_encode_frame(reply)
 }
 
 fn lsp_worker(inbox: Channel[LspJob], events: Channel[LspEvent], token: Mutex[bool], lane: i64) {
@@ -1223,11 +1205,6 @@ fn lsp_diagnostic_current(job: LspJob, server: LspServer) -> bool {
 
 fn lsp_queue_diagnostics(schedule: LspSchedule, server: LspServer, body: String) {
     let docs = lsp_snapshot(server)
-    if schedule.replay {
-        schedule.queue.push(LspJob { group: LSP_ACTIVE_DIAGNOSTICS, revision: server.revision,
-            id: "", body: body, documents: docs, diagnostic: -1 })
-        return
-    }
     // Refresh queued importers against the new overlays, but allow work
     // on unchanged documents to finish even during continuous typing.
     let uri = lsp_string(body, "params.textDocument.uri") ?? { "" }
@@ -1255,6 +1232,14 @@ fn lsp_queue_diagnostics(schedule: LspSchedule, server: LspServer, body: String)
 fn lsp_accept(mut schedule: LspSchedule, mut server: LspServer, bytes: DomainBytes) -> bool {
     defer bytes.drop()
     let body = bytes.to_str() catch { return false }
+    // Only explicit transcript replay processes each revision synchronously.
+    // Live clients may omit capabilities and still need cancellation.
+    if schedule.replay {
+        let replies = lsp_dispatch_messages(mut server, body, lsp_semantic_query)
+        defer replies.drop()
+        for reply in replies { if !lsp_write_message(reply) { return false } }
+        return true
+    }
     let method = lsp_string(body, "method") ?? { "" }
     let id = lsp_raw(body, "id")
     if method == "$/cancelRequest" && id == "" && lsp_string(body, "jsonrpc") == Some("2.0") {
@@ -1267,15 +1252,9 @@ fn lsp_accept(mut schedule: LspSchedule, mut server: LspServer, bytes: DomainByt
         return true
     }
     let revision = server.revision
-    let initialized = server.initialized
     let shutdown = server.shutdown
     let reply = lsp_dispatch_one(mut server, body, lsp_semantic_query, false)
-    if !initialized && server.initialized {
-        // InitializeParams requires capabilities. Keep deterministic ordered
-        // replay for older embedders that predate capability negotiation.
-        schedule.replay = lsp_raw(body, "params.capabilities") == ""
-    }
-    if !shutdown && server.shutdown && !schedule.replay {
+    if !shutdown && server.shutdown {
         schedule.shutdown_reply = reply
     } else if reply != "" {
         schedule.queue.push(LspJob { group: LSP_CLEANUP, id: "", body: reply,
@@ -1291,7 +1270,6 @@ fn lsp_idle(schedule: LspSchedule) -> bool {
 
 fn lsp_pick(mut schedule: LspSchedule) -> i64 {
     if schedule.queue.len() == 0 { return -1 }
-    if schedule.replay { return if lsp_idle(schedule) { 0 } else { -1 } }
     let mut interactive = -1
     let mut active = -1
     let mut background = -1
@@ -1326,7 +1304,7 @@ fn lsp_dispatch_ready(mut schedule: LspSchedule) -> bool {
         let Some(job) = schedule.queue.remove(index) else { return false }
         if job.group == LSP_CLEANUP {
             if !lsp_write_message(job.body) { return false }
-        } else if job.group == LSP_INTERACTIVE && !schedule.replay {
+        } else if job.group == LSP_INTERACTIVE {
             if !lsp_start(mut schedule.foreground, job) { return false }
         } else {
             if job.group == LSP_BACKGROUND && job.diagnostic >= 0 {
@@ -1416,9 +1394,10 @@ pub fn driver_lsp_run_stdio() -> i64 {
     }
     let mut arena = ArenaMgr.create(ByteSize.b(LSP_ARENA_BUDGET_BYTES))
     let mut server = with (mem: arena) { lsp_server_new() }
+    server.use_semantic_cache = env_get("KOVA_LSP_REPLAY") == Some("1")
     let mut schedule = LspSchedule {
         queue: with (mem: arena) { DomainVec[LspJob].new() },
-        foreground: foreground, analysis: analysis, cursor: 0, next_background: 0, replay: false, stopping: false, shutdown_reply: "",
+        foreground: foreground, analysis: analysis, cursor: 0, next_background: 0, replay: server.use_semantic_cache, stopping: false, shutdown_reply: "",
     }
     let mut rotate_at = LSP_PROTOCOL_ARENA_ROTATE_BYTES
     let mut status = 1
