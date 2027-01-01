@@ -1,17 +1,50 @@
-//! Strongly-typed AArch64 ISA encoder & fast pre-sized `CodeBuf` with O(k) in-place branch fixups.
+//! Strongly-typed AArch64 ISA facade & fast pre-sized `CodeBuf` delegating
+//! 100% of instruction bitfield encoding and branch fixup arithmetic to the
+//! canonical zero-allocation L1 layer (`packages/kova_isa/x/isa`).
 
 package stage1.direct_aarch64.arm64_isa
 
+import stage1.direct_aarch64.arm64_l1.{l1_sp, l1_xzr}
 import stage1.direct_common.direct_obj.{ObjRelocEntry, ObjRelocKind}
 import stage1.direct_common.direct_types.{DirectError, i64_to_u32, u32_to_i64}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import std.fmt.{fmt_i64}
+import x.isa.{
+    Cond as L1Cond, EncError as L1EncError, MovImm64Plan,
+    VReg as L1VReg, WReg as L1WReg, WSP as L1_WSP, WZR as L1_WZR, XReg as L1XReg,
+    a64_enc_adc, a64_enc_adcs, a64_enc_add, a64_enc_add_ext_sp, a64_enc_add_ext_sp_w,
+    a64_enc_add_imm, a64_enc_add_imm_shifted, a64_enc_adds, a64_enc_adds_imm,
+    a64_enc_adrp_placeholder, a64_enc_and, a64_enc_and_imm1, a64_enc_and_imm_7f,
+    a64_enc_asr, a64_enc_asr_imm, a64_enc_b_cond_placeholder, a64_enc_b_placeholder,
+    a64_enc_bl_placeholder, a64_enc_blr, a64_enc_brk, a64_enc_cbnz_placeholder,
+    a64_enc_cbz_placeholder, a64_enc_ccmp, a64_enc_clz_32, a64_enc_clz_64,
+    a64_enc_cmn, a64_enc_cmn_imm, a64_enc_cmp, a64_enc_cmp_imm, a64_enc_csel,
+    a64_enc_cset, a64_enc_eor, a64_enc_eor_imm1, a64_enc_fadd, a64_enc_fadd_f32,
+    a64_enc_fcmp, a64_enc_fcmp_f32, a64_enc_fcvt_d_to_s, a64_enc_fcvt_s_to_d,
+    a64_enc_fcvtzs, a64_enc_fcvtzs_f32, a64_enc_fcvtzu, a64_enc_fdiv, a64_enc_fdiv_f32,
+    a64_enc_fmov, a64_enc_fmov_f32, a64_enc_fmov_fp_to_gp, a64_enc_fmov_gp_to_fp,
+    a64_enc_fmul, a64_enc_fmul_f32, a64_enc_fneg, a64_enc_fsub, a64_enc_fsub_f32,
+    a64_enc_ldp, a64_enc_ldp_d, a64_enc_ldp_d_post, a64_enc_ldp_post,
+    a64_enc_ldr_fp_uoff, a64_enc_ldr_scaled, a64_enc_ldr_unscaled,
+    a64_enc_ldrb, a64_enc_ldrh, a64_enc_ldrsb, a64_enc_ldrsh, a64_enc_ldrsw,
+    a64_enc_lsl, a64_enc_lsl_imm, a64_enc_lsr, a64_enc_lsr_imm,
+    a64_enc_madd, a64_enc_mem_unscaled, a64_enc_mov_imm64_plan, a64_enc_mov_reg,
+    a64_enc_movk, a64_enc_movn, a64_enc_movz, a64_enc_msub, a64_enc_mul,
+    a64_enc_mvn, a64_enc_neg, a64_enc_nop, a64_enc_orr, a64_enc_rbit_32,
+    a64_enc_rbit_64, a64_enc_ret, a64_enc_ror, a64_enc_sbc, a64_enc_sbcs,
+    a64_enc_scvtf, a64_enc_scvtf_f32, a64_enc_sdiv, a64_enc_smulh,
+    a64_enc_stp, a64_enc_stp_d, a64_enc_stp_d_pre, a64_enc_stp_pre,
+    a64_enc_str_fp_uoff, a64_enc_str_scaled, a64_enc_str_unscaled, a64_enc_strb, a64_enc_strh,
+    a64_enc_sub, a64_enc_sub_ext_sp, a64_enc_sub_ext_sp_w, a64_enc_sub_imm,
+    a64_enc_sub_imm_shifted, a64_enc_subs, a64_enc_subs_imm,
+    a64_enc_sxtb, a64_enc_sxth, a64_enc_sxtw, a64_enc_tst_imm_64,
+    a64_enc_ucvtf, a64_enc_udiv, a64_enc_umulh, a64_enc_uxtb, a64_enc_uxth, a64_enc_uxtw,
+    a64_pair_off_valid, fixup_a64_b19, fixup_a64_b26,
+}
 
 // Strongly-typed General Purpose Register (0..31; 31 = SP or XZR depending on instruction)
-pub struct Reg {
-    pub raw: u8,
-}
+pub struct Reg { pub raw: u8 }
 
 impl Reg {
     pub fn code(self) -> u32 { return builtin.to[u32](self.raw) & 31 }
@@ -52,9 +85,7 @@ pub const SP: Reg = Reg { raw: 31 }
 pub const XZR: Reg = Reg { raw: 31 }
 
 // Strongly-typed Floating-Point / SIMD Register (v0..v31)
-pub struct FReg {
-    pub raw: u8,
-}
+pub struct FReg { pub raw: u8 }
 
 impl FReg {
     pub fn code(self) -> u32 { return builtin.to[u32](self.raw) & 31 }
@@ -83,51 +114,19 @@ pub enum Cond {
 }
 
 impl Cond {
-    pub fn code(self) -> u32 {
-        return match self {
-            Cond.Eq => 0,
-            Cond.Ne => 1,
-            Cond.Cs => 2,
-            Cond.Cc => 3,
-            Cond.Mi => 4,
-            Cond.Pl => 5,
-            Cond.Vs => 6,
-            Cond.Vc => 7,
-            Cond.Hi => 8,
-            Cond.Ls => 9,
-            Cond.Ge => 10,
-            Cond.Lt => 11,
-            Cond.Gt => 12,
-            Cond.Le => 13,
-        }
-    }
+    pub fn code(self) -> u32 { return l1_cond(self).code() }
 
     pub fn invert(self) -> Cond {
         return match self {
-            Cond.Eq => Cond.Ne,
-            Cond.Ne => Cond.Eq,
-            Cond.Cs => Cond.Cc,
-            Cond.Cc => Cond.Cs,
-            Cond.Mi => Cond.Pl,
-            Cond.Pl => Cond.Mi,
-            Cond.Vs => Cond.Vc,
-            Cond.Vc => Cond.Vs,
-            Cond.Hi => Cond.Ls,
-            Cond.Ls => Cond.Hi,
-            Cond.Ge => Cond.Lt,
-            Cond.Lt => Cond.Ge,
-            Cond.Gt => Cond.Le,
-            Cond.Le => Cond.Gt,
+            Cond.Eq => Cond.Ne, Cond.Ne => Cond.Eq, Cond.Cs => Cond.Cc, Cond.Cc => Cond.Cs,
+            Cond.Mi => Cond.Pl, Cond.Pl => Cond.Mi, Cond.Vs => Cond.Vc, Cond.Vc => Cond.Vs,
+            Cond.Hi => Cond.Ls, Cond.Ls => Cond.Hi, Cond.Ge => Cond.Lt, Cond.Lt => Cond.Ge,
+            Cond.Gt => Cond.Le, Cond.Le => Cond.Gt,
         }
     }
 }
 
-pub enum FixupKind {
-    Branch26,
-    CondBranch19,
-    Cbz19,
-    Cbnz19,
-}
+pub enum FixupKind { Branch26, CondBranch19, Cbz19, Cbnz19 }
 
 pub struct BranchFixup {
     pub inst_off: i64,
@@ -146,34 +145,93 @@ pub struct CodeBuf {
     pub base_offset: i64,
 }
 
-fn sf_bit(is64: bool) -> u32 {
-    return if is64 { 0x80000000 } else { 0 }
+// Zero-allocation adapters bridging local Reg/FReg/Cond onto canonical `x.isa` L1 types.
+fn l1_xreg(r: Reg) -> L1XReg { return L1XReg.from_raw(r.raw) catch { return l1_xzr() } }
+fn l1_wreg(r: Reg) -> L1WReg { return L1WReg.from_raw(r.raw) catch { return L1_WZR } }
+fn l1_xreg_sp(r: Reg) -> L1XReg { return if r.raw == 31 { l1_sp() } else { l1_xreg(r) } }
+fn l1_wreg_sp(r: Reg) -> L1WReg { return if r.raw == 31 { L1_WSP } else { l1_wreg(r) } }
+fn l1_vreg(v: FReg) -> L1VReg { return L1VReg { raw: v.raw } }
+
+fn l1_cond(c: Cond) -> L1Cond {
+    return match c {
+        Cond.Eq => L1Cond.Eq, Cond.Ne => L1Cond.Ne, Cond.Cs => L1Cond.Cs, Cond.Cc => L1Cond.Cc,
+        Cond.Mi => L1Cond.Mi, Cond.Pl => L1Cond.Pl, Cond.Vs => L1Cond.Vs, Cond.Vc => L1Cond.Vc,
+        Cond.Hi => L1Cond.Hi, Cond.Ls => L1Cond.Ls, Cond.Ge => L1Cond.Ge, Cond.Lt => L1Cond.Lt,
+        Cond.Gt => L1Cond.Gt, Cond.Le => L1Cond.Le,
+    }
 }
 
-fn ftype_bit(is64: bool) -> u32 {
-    return if is64 { 0x00400000 } else { 0 }
+fn l1_cond_from_code(code: u32) -> L1Cond {
+    return match code & 15 {
+        0 => L1Cond.Eq, 1 => L1Cond.Ne, 2 => L1Cond.Cs, 3 => L1Cond.Cc,
+        4 => L1Cond.Mi, 5 => L1Cond.Pl, 6 => L1Cond.Vs, 7 => L1Cond.Vc,
+        8 => L1Cond.Hi, 9 => L1Cond.Ls, 10 => L1Cond.Ge, 11 => L1Cond.Lt,
+        12 => L1Cond.Gt, _ => L1Cond.Le,
+    }
 }
 
-pub fn pair_off_valid(byte_off: i64) -> bool {
-    return byte_off >= -512 && byte_off <= 504 && (byte_off % 8) == 0
+fn l1_must(res: Result[u32, L1EncError]) -> u32 {
+    return match res {
+        Ok(word) => word,
+        Err(_) => { assert_msg(false, "invalid AArch64 L1 instruction encoding"); return 0 },
+    }
 }
+
+fn l1_try(res: Result[u32, L1EncError], ctx: String) -> Result[u32, DirectError] {
+    return match res {
+        Ok(word) => Ok(word),
+        Err(L1EncError.RelocationOverflow) => Err(DirectError.Fallback(ctx)),
+        Err(_) => Err(DirectError.Encode(ctx)),
+    }
+}
+
+fn l1_cbz_word(reg_code: u32, is64: bool) -> u32 {
+    let r = Reg { raw: builtin.truncate[u8](reg_code & 31) }
+    return if is64 { l1_must(a64_enc_cbz_placeholder(l1_xreg(r))) } else { l1_must(a64_enc_cbz_placeholder(l1_wreg(r))) }
+}
+
+fn l1_cbnz_word(reg_code: u32, is64: bool) -> u32 {
+    let r = Reg { raw: builtin.truncate[u8](reg_code & 31) }
+    return if is64 { l1_must(a64_enc_cbnz_placeholder(l1_xreg(r))) } else { l1_must(a64_enc_cbnz_placeholder(l1_wreg(r))) }
+}
+
+fn l1_add_imm(rd: Reg, rn: Reg, imm12: u32, shift12: bool, is64: bool) -> u32 {
+    let imm = u32_to_i64(imm12)
+    let sh: u32 = if shift12 { 12 } else { 0 }
+    return if is64 { l1_must(a64_enc_add_imm_shifted(l1_xreg_sp(rd), l1_xreg_sp(rn), imm, sh)) }
+        else { l1_must(a64_enc_add_imm_shifted(l1_wreg_sp(rd), l1_wreg_sp(rn), imm, sh)) }
+}
+
+fn l1_sub_imm(rd: Reg, rn: Reg, imm12: u32, shift12: bool, is64: bool) -> u32 {
+    let imm = u32_to_i64(imm12)
+    let sh: u32 = if shift12 { 12 } else { 0 }
+    return if is64 { l1_must(a64_enc_sub_imm_shifted(l1_xreg_sp(rd), l1_xreg_sp(rn), imm, sh)) }
+        else { l1_must(a64_enc_sub_imm_shifted(l1_wreg_sp(rd), l1_wreg_sp(rn), imm, sh)) }
+}
+
+fn l1_ldr_uoff_word(rt: Reg, rn: Reg, byte_off: i64, width: i64, is_signed: bool) -> u32 {
+    let base = l1_xreg_sp(rn)
+    if width == 8 { return l1_must(a64_enc_ldr_scaled(l1_xreg(rt), base, byte_off)) }
+    if width == 4 { return if is_signed { l1_must(a64_enc_ldrsw(l1_xreg(rt), base, byte_off)) } else { l1_must(a64_enc_ldr_scaled(l1_wreg(rt), base, byte_off)) } }
+    if width == 2 { return if is_signed { l1_must(a64_enc_ldrsh(l1_xreg(rt), base, byte_off)) } else { l1_must(a64_enc_ldrh(l1_wreg(rt), base, byte_off)) } }
+    return if is_signed { l1_must(a64_enc_ldrsb(l1_xreg(rt), base, byte_off)) } else { l1_must(a64_enc_ldrb(l1_wreg(rt), base, byte_off)) }
+}
+
+fn l1_str_uoff_word(rt: Reg, rn: Reg, byte_off: i64, width: i64) -> u32 {
+    let base = l1_xreg_sp(rn)
+    if width == 8 { return l1_must(a64_enc_str_scaled(l1_xreg(rt), base, byte_off)) }
+    if width == 4 { return l1_must(a64_enc_str_scaled(l1_wreg(rt), base, byte_off)) }
+    if width == 2 { return l1_must(a64_enc_strh(l1_wreg(rt), base, byte_off)) }
+    return l1_must(a64_enc_strb(l1_wreg(rt), base, byte_off))
+}
+
+pub fn pair_off_valid(byte_off: i64) -> bool { return a64_pair_off_valid(byte_off) }
 
 // ARMv8-A Data-processing (1 source) bit-manipulation instruction encoders.
-pub fn enc_rbit_32(rd: Reg, rn: Reg) -> u32 {
-    return 0x5ac00000 | (rn.code() << 5) | rd.code()
-}
-
-pub fn enc_rbit_64(rd: Reg, rn: Reg) -> u32 {
-    return 0xdac00000 | (rn.code() << 5) | rd.code()
-}
-
-pub fn enc_clz_32(rd: Reg, rn: Reg) -> u32 {
-    return 0x5ac01000 | (rn.code() << 5) | rd.code()
-}
-
-pub fn enc_clz_64(rd: Reg, rn: Reg) -> u32 {
-    return 0xdac01000 | (rn.code() << 5) | rd.code()
-}
+pub fn enc_rbit_32(rd: Reg, rn: Reg) -> u32 { return l1_must(a64_enc_rbit_32(l1_wreg(rd), l1_wreg(rn))) }
+pub fn enc_rbit_64(rd: Reg, rn: Reg) -> u32 { return l1_must(a64_enc_rbit_64(l1_xreg(rd), l1_xreg(rn))) }
+pub fn enc_clz_32(rd: Reg, rn: Reg) -> u32 { return l1_must(a64_enc_clz_32(l1_wreg(rd), l1_wreg(rn))) }
+pub fn enc_clz_64(rd: Reg, rn: Reg) -> u32 { return l1_must(a64_enc_clz_64(l1_xreg(rd), l1_xreg(rn))) }
 
 fn pick_scratch_excluding(a: Reg, b: Reg, c: Reg) -> Option[Reg] {
     if !a.eq(X16) && !b.eq(X16) && !c.eq(X16) { return Some(X16) }
@@ -181,42 +239,28 @@ fn pick_scratch_excluding(a: Reg, b: Reg, c: Reg) -> Option[Reg] {
     return None
 }
 
+fn push_word(buf: DomainBytes, inst: u32, err_msg: String) -> Result[void, DirectError] {
+    let v = builtin.to[u64](inst)
+    buf.push_byte(builtin.truncate[u8](v)) catch { return Err(DirectError.Encode(err_msg)) }
+    buf.push_byte(builtin.truncate[u8](v >> 8)) catch { return Err(DirectError.Encode(err_msg)) }
+    buf.push_byte(builtin.truncate[u8](v >> 16)) catch { return Err(DirectError.Encode(err_msg)) }
+    buf.push_byte(builtin.truncate[u8](v >> 24)) catch { return Err(DirectError.Encode(err_msg)) }
+    return Ok(void)
+}
+
 const MAX_BRANCH_RELAX_PASSES: i64 = 16
 
 impl CodeBuf {
     pub fn with_capacity(bytes_cap: i64) -> Result[CodeBuf, DirectError] {
         let cap = if bytes_cap < 64 { 64 } else { bytes_cap }
-        let buf = DomainBytes.owned_with_capacity(cap) catch {
-            return Err(DirectError.Encode("oom code buffer"))
-        }
-        let labels = DomainVec[Option[i32]].try_with_capacity(16) catch {
-            buf.drop()
-            return Err(DirectError.Encode("oom label table"))
-        }
-        let fixups = DomainVec[BranchFixup].try_with_capacity(16) catch {
-            labels.drop(); buf.drop()
-            return Err(DirectError.Encode("oom fixup table"))
-        }
-        let relocs = DomainVec[ObjRelocEntry].try_with_capacity(8) catch {
-            fixups.drop(); labels.drop(); buf.drop()
-            return Err(DirectError.Encode("oom reloc table"))
-        }
-        return Ok(CodeBuf {
-            buf: buf,
-            labels: labels,
-            fixups: fixups,
-            relocs: relocs,
-            base_offset: 0,
-        })
+        let buf = DomainBytes.owned_with_capacity(cap) catch { return Err(DirectError.Encode("oom code buffer")) }
+        let labels = DomainVec[Option[i32]].try_with_capacity(16) catch { buf.drop(); return Err(DirectError.Encode("oom label table")) }
+        let fixups = DomainVec[BranchFixup].try_with_capacity(16) catch { labels.drop(); buf.drop(); return Err(DirectError.Encode("oom fixup table")) }
+        let relocs = DomainVec[ObjRelocEntry].try_with_capacity(8) catch { fixups.drop(); labels.drop(); buf.drop(); return Err(DirectError.Encode("oom reloc table")) }
+        return Ok(CodeBuf { buf: buf, labels: labels, fixups: fixups, relocs: relocs, base_offset: 0 })
     }
 
-    pub fn destroy(self) {
-        self.buf.drop()
-        self.labels.drop()
-        self.fixups.drop()
-        self.relocs.drop()
-    }
-
+    pub fn destroy(self) { self.buf.drop(); self.labels.drop(); self.fixups.drop(); self.relocs.drop() }
     pub fn pos(self) -> i64 { return self.buf.len() }
 
     pub fn emit_u32(self, inst: u32) {
@@ -242,16 +286,14 @@ impl CodeBuf {
     }
 
     pub fn bind_label(self, label_id: u32) {
-        let idx = u32_to_i64(label_id)
-        let off = builtin.truncate[i32](self.buf.len())
         let mut ls = self.labels
-        ls.index_set(idx, Some(off))
+        ls.index_set(u32_to_i64(label_id), Some(builtin.truncate[i32](self.buf.len())))
     }
 
     // --- Prologue / Epilogue / Stack ---
-    pub fn nop(self) { self.emit_u32(0xd503201f) }
-    pub fn ret(self) { self.emit_u32(0xd65f03c0) }
-    pub fn brk(self, imm16: u32) { self.emit_u32(0xd4200000 | ((imm16 & 0xffff) << 5)) }
+    pub fn nop(self) { self.emit_u32(a64_enc_nop()) }
+    pub fn ret(self) { self.emit_u32(a64_enc_ret()) }
+    pub fn brk(self, imm16: u32) { self.emit_u32(l1_must(a64_enc_brk(u32_to_i64(imm16 & 0xffff)))) }
 
     fn try_adjust_base_imm(self, rn: Reg, delta: i64, excl1: Reg, excl2: Reg) -> Result[void, DirectError] {
         if delta == 0 { return Ok(void) }
@@ -280,275 +322,172 @@ impl CodeBuf {
 
     pub fn try_stp_pre_safe(self, rt1: Reg, rt2: Reg, rn: Reg, byte_off: i64) -> Result[void, DirectError] {
         if pair_off_valid(byte_off) {
-            let imm7 = i64_to_u32(byte_off / 8) & 0x7f
-            self.emit_u32(0xa9800000 | (imm7 << 15) | (rt2.code() << 10) | (rn.code() << 5) | rt1.code())
+            self.emit_u32(l1_try(a64_enc_stp_pre(l1_xreg(rt1), l1_xreg(rt2), l1_xreg_sp(rn), byte_off), "stp_pre")?)
             return Ok(void)
         }
         self.try_adjust_base_imm(rn, byte_off, rt1, rt2)?
-        self.emit_u32(0xa9000000 | (rt2.code() << 10) | (rn.code() << 5) | rt1.code())
+        self.emit_u32(l1_try(a64_enc_stp(l1_xreg(rt1), l1_xreg(rt2), l1_xreg_sp(rn), 0), "stp")?)
         return Ok(void)
     }
 
     pub fn try_ldp_post_safe(self, rt1: Reg, rt2: Reg, rn: Reg, byte_off: i64) -> Result[void, DirectError] {
         if pair_off_valid(byte_off) {
-            let imm7 = i64_to_u32(byte_off / 8) & 0x7f
-            self.emit_u32(0xa8c00000 | (imm7 << 15) | (rt2.code() << 10) | (rn.code() << 5) | rt1.code())
+            self.emit_u32(l1_try(a64_enc_ldp_post(l1_xreg(rt1), l1_xreg(rt2), l1_xreg_sp(rn), byte_off), "ldp_post")?)
             return Ok(void)
         }
         // Validate scratch availability before emitting LDP so failures leave CodeBuf untouched.
         if (byte_off < -0xffffff || byte_off > 0xffffff) && pick_scratch_excluding(rn, rt1, rt2).is_none() {
             return Err(DirectError.Encode("no free scratch register for base adjustment"))
         }
-        self.emit_u32(0xa9400000 | (rt2.code() << 10) | (rn.code() << 5) | rt1.code())
+        self.emit_u32(l1_try(a64_enc_ldp(l1_xreg(rt1), l1_xreg(rt2), l1_xreg_sp(rn), 0), "ldp")?)
         self.try_adjust_base_imm(rn, byte_off, rt1, rt2)?
         return Ok(void)
     }
 
     pub fn try_stp_signed(self, rt1: Reg, rt2: Reg, rn: Reg, byte_off: i64) -> Result[void, DirectError] {
         if pair_off_valid(byte_off) {
-            let imm7 = i64_to_u32(byte_off / 8) & 0x7f
-            self.emit_u32(0xa9000000 | (imm7 << 15) | (rt2.code() << 10) | (rn.code() << 5) | rt1.code())
+            self.emit_u32(l1_try(a64_enc_stp(l1_xreg(rt1), l1_xreg(rt2), l1_xreg_sp(rn), byte_off), "stp")?)
             return Ok(void)
         }
         let Some(addr) = pick_scratch_excluding(rt1, rt2, rn) else {
             return Err(DirectError.Encode("no free scratch register for stp_signed fallback"))
         }
         self.try_compute_addr(addr, rn, byte_off)?
-        self.emit_u32(0xa9000000 | (rt2.code() << 10) | (addr.code() << 5) | rt1.code())
+        self.emit_u32(l1_try(a64_enc_stp(l1_xreg(rt1), l1_xreg(rt2), l1_xreg_sp(addr), 0), "stp")?)
         return Ok(void)
     }
 
     pub fn try_ldp_signed(self, rt1: Reg, rt2: Reg, rn: Reg, byte_off: i64) -> Result[void, DirectError] {
         if pair_off_valid(byte_off) {
-            let imm7 = i64_to_u32(byte_off / 8) & 0x7f
-            self.emit_u32(0xa9400000 | (imm7 << 15) | (rt2.code() << 10) | (rn.code() << 5) | rt1.code())
+            self.emit_u32(l1_try(a64_enc_ldp(l1_xreg(rt1), l1_xreg(rt2), l1_xreg_sp(rn), byte_off), "ldp")?)
             return Ok(void)
         }
         let Some(addr) = pick_scratch_excluding(rt1, rt2, rn) else {
             return Err(DirectError.Encode("no free scratch register for ldp_signed fallback"))
         }
         self.try_compute_addr(addr, rn, byte_off)?
-        self.emit_u32(0xa9400000 | (rt2.code() << 10) | (addr.code() << 5) | rt1.code())
+        self.emit_u32(l1_try(a64_enc_ldp(l1_xreg(rt1), l1_xreg(rt2), l1_xreg_sp(addr), 0), "ldp")?)
         return Ok(void)
     }
 
-    pub fn stp_pre(self, rt1: Reg, rt2: Reg, rn: Reg, byte_off: i64) {
-        self.try_stp_pre_safe(rt1, rt2, rn, byte_off) catch e {
-            assert_msg(false, e.message())
-        }
-    }
-
-    pub fn ldp_post(self, rt1: Reg, rt2: Reg, rn: Reg, byte_off: i64) {
-        self.try_ldp_post_safe(rt1, rt2, rn, byte_off) catch e {
-            assert_msg(false, e.message())
-        }
-    }
-
-    pub fn stp_signed(self, rt1: Reg, rt2: Reg, rn: Reg, byte_off: i64) {
-        self.try_stp_signed(rt1, rt2, rn, byte_off) catch e {
-            assert_msg(false, e.message())
-        }
-    }
-
-    pub fn ldp_signed(self, rt1: Reg, rt2: Reg, rn: Reg, byte_off: i64) {
-        self.try_ldp_signed(rt1, rt2, rn, byte_off) catch e {
-            assert_msg(false, e.message())
-        }
-    }
+    pub fn stp_pre(self, rt1: Reg, rt2: Reg, rn: Reg, byte_off: i64) { self.try_stp_pre_safe(rt1, rt2, rn, byte_off) catch e { assert_msg(false, e.message()) } }
+    pub fn ldp_post(self, rt1: Reg, rt2: Reg, rn: Reg, byte_off: i64) { self.try_ldp_post_safe(rt1, rt2, rn, byte_off) catch e { assert_msg(false, e.message()) } }
+    pub fn stp_signed(self, rt1: Reg, rt2: Reg, rn: Reg, byte_off: i64) { self.try_stp_signed(rt1, rt2, rn, byte_off) catch e { assert_msg(false, e.message()) } }
+    pub fn ldp_signed(self, rt1: Reg, rt2: Reg, rn: Reg, byte_off: i64) { self.try_ldp_signed(rt1, rt2, rn, byte_off) catch e { assert_msg(false, e.message()) } }
 
     // 64-bit SIMD&FP D-register pair loads/stores (d8..d15 callee-save low 64 bits).
     pub fn stp_d_pre(self, vt1: FReg, vt2: FReg, rn: Reg, byte_off: i64) {
-        if pair_off_valid(byte_off) {
-            let imm7 = i64_to_u32(byte_off / 8) & 0x7f
-            self.emit_u32(0x6d800000 | (imm7 << 15) | (vt2.code() << 10) | (rn.code() << 5) | vt1.code())
-            return
-        }
-        self.try_adjust_base_imm(rn, byte_off, XZR, XZR) catch e {
-            assert_msg(false, e.message())
-        }
+        if pair_off_valid(byte_off) { self.emit_u32(l1_must(a64_enc_stp_d_pre(l1_vreg(vt1), l1_vreg(vt2), l1_xreg_sp(rn), byte_off))); return }
+        self.try_adjust_base_imm(rn, byte_off, XZR, XZR) catch e { assert_msg(false, e.message()) }
         self.stp_d_off(vt1, vt2, rn, 0)
     }
 
     pub fn ldp_d_post(self, vt1: FReg, vt2: FReg, rn: Reg, byte_off: i64) {
-        if pair_off_valid(byte_off) {
-            let imm7 = i64_to_u32(byte_off / 8) & 0x7f
-            self.emit_u32(0x6cc00000 | (imm7 << 15) | (vt2.code() << 10) | (rn.code() << 5) | vt1.code())
-            return
-        }
+        if pair_off_valid(byte_off) { self.emit_u32(l1_must(a64_enc_ldp_d_post(l1_vreg(vt1), l1_vreg(vt2), l1_xreg_sp(rn), byte_off))); return }
         self.ldp_d_off(vt1, vt2, rn, 0)
-        self.try_adjust_base_imm(rn, byte_off, XZR, XZR) catch e {
-            assert_msg(false, e.message())
-        }
+        self.try_adjust_base_imm(rn, byte_off, XZR, XZR) catch e { assert_msg(false, e.message()) }
     }
 
     pub fn stp_d_off(self, vt1: FReg, vt2: FReg, rn: Reg, byte_off: i64) {
-        if pair_off_valid(byte_off) {
-            let imm7 = i64_to_u32(byte_off / 8) & 0x7f
-            self.emit_u32(0x6d000000 | (imm7 << 15) | (vt2.code() << 10) | (rn.code() << 5) | vt1.code())
-            return
-        }
+        if pair_off_valid(byte_off) { self.emit_u32(l1_must(a64_enc_stp_d(l1_vreg(vt1), l1_vreg(vt2), l1_xreg_sp(rn), byte_off))); return }
         let addr = if rn.eq(X16) { X17 } else { X16 }
         self.compute_addr(addr, rn, byte_off)
-        self.emit_u32(0x6d000000 | (vt2.code() << 10) | (addr.code() << 5) | vt1.code())
+        self.emit_u32(l1_must(a64_enc_stp_d(l1_vreg(vt1), l1_vreg(vt2), l1_xreg_sp(addr), 0)))
     }
 
     pub fn ldp_d_off(self, vt1: FReg, vt2: FReg, rn: Reg, byte_off: i64) {
-        if pair_off_valid(byte_off) {
-            let imm7 = i64_to_u32(byte_off / 8) & 0x7f
-            self.emit_u32(0x6d400000 | (imm7 << 15) | (vt2.code() << 10) | (rn.code() << 5) | vt1.code())
-            return
-        }
+        if pair_off_valid(byte_off) { self.emit_u32(l1_must(a64_enc_ldp_d(l1_vreg(vt1), l1_vreg(vt2), l1_xreg_sp(rn), byte_off))); return }
         let addr = if rn.eq(X16) { X17 } else { X16 }
         self.compute_addr(addr, rn, byte_off)
-        self.emit_u32(0x6d400000 | (vt2.code() << 10) | (addr.code() << 5) | vt1.code())
+        self.emit_u32(l1_must(a64_enc_ldp_d(l1_vreg(vt1), l1_vreg(vt2), l1_xreg_sp(addr), 0)))
     }
 
     pub fn try_stp_pre(self, rt1: Reg, rt2: Reg, rn: Reg, byte_off: i64) -> Result[void, DirectError] {
-        if !pair_off_valid(byte_off) {
-            return Err(DirectError.Encode("stp pre-index offset out of imm7 range or unaligned"))
-        }
-        self.stp_pre(rt1, rt2, rn, byte_off)
-        return Ok(void)
+        if !pair_off_valid(byte_off) { return Err(DirectError.Encode("stp pre-index offset out of imm7 range or unaligned")) }
+        self.stp_pre(rt1, rt2, rn, byte_off); return Ok(void)
     }
-
     pub fn try_ldp_post(self, rt1: Reg, rt2: Reg, rn: Reg, byte_off: i64) -> Result[void, DirectError] {
-        if !pair_off_valid(byte_off) {
-            return Err(DirectError.Encode("ldp post-index offset out of imm7 range or unaligned"))
-        }
-        self.ldp_post(rt1, rt2, rn, byte_off)
-        return Ok(void)
+        if !pair_off_valid(byte_off) { return Err(DirectError.Encode("ldp post-index offset out of imm7 range or unaligned")) }
+        self.ldp_post(rt1, rt2, rn, byte_off); return Ok(void)
     }
-
     pub fn try_stp_d_pre(self, vt1: FReg, vt2: FReg, rn: Reg, byte_off: i64) -> Result[void, DirectError] {
-        if !pair_off_valid(byte_off) {
-            return Err(DirectError.Encode("stp D pre-index offset out of imm7 range or unaligned"))
-        }
-        self.stp_d_pre(vt1, vt2, rn, byte_off)
-        return Ok(void)
+        if !pair_off_valid(byte_off) { return Err(DirectError.Encode("stp D pre-index offset out of imm7 range or unaligned")) }
+        self.stp_d_pre(vt1, vt2, rn, byte_off); return Ok(void)
     }
-
     pub fn try_ldp_d_post(self, vt1: FReg, vt2: FReg, rn: Reg, byte_off: i64) -> Result[void, DirectError] {
-        if !pair_off_valid(byte_off) {
-            return Err(DirectError.Encode("ldp D post-index offset out of imm7 range or unaligned"))
-        }
-        self.ldp_d_post(vt1, vt2, rn, byte_off)
-        return Ok(void)
+        if !pair_off_valid(byte_off) { return Err(DirectError.Encode("ldp D post-index offset out of imm7 range or unaligned")) }
+        self.ldp_d_post(vt1, vt2, rn, byte_off); return Ok(void)
     }
 
     // ADD/SUB immediate (supports SP as Rd and/or Rn; splits <=16MiB incl. lo==0 or uses UXTX ext-reg for SP).
     pub fn try_add_imm(self, rd: Reg, rn: Reg, imm12: u32, shift12: bool, is64: bool) -> Result[void, DirectError] {
-        if imm12 <= 0xfff {
-            let sh: u32 = if shift12 { 0x00400000 } else { 0 }
-            self.emit_u32(sf_bit(is64) | 0x11000000 | sh | (imm12 << 10) | (rn.code() << 5) | rd.code())
-            return Ok(void)
-        }
+        if imm12 <= 0xfff { self.emit_u32(l1_add_imm(rd, rn, imm12, shift12, is64)); return Ok(void) }
         let delta = if shift12 { u32_to_i64(imm12) << 12 } else { u32_to_i64(imm12) }
         if delta > 0 && delta <= 0xffffff {
             let hi = i64_to_u32((delta >> 12) & 0xfff)
             let lo = i64_to_u32(delta & 0xfff)
-            if hi != 0 && lo == 0 {
-                self.emit_u32(sf_bit(is64) | 0x11400000 | (hi << 10) | (rn.code() << 5) | rd.code())
-                return Ok(void)
-            }
+            if hi != 0 && lo == 0 { self.emit_u32(l1_add_imm(rd, rn, hi, true, is64)); return Ok(void) }
             if hi != 0 {
-                self.emit_u32(sf_bit(is64) | 0x11400000 | (hi << 10) | (rn.code() << 5) | rd.code())
-                self.emit_u32(sf_bit(is64) | 0x11000000 | (lo << 10) | (rd.code() << 5) | rd.code())
+                self.emit_u32(l1_add_imm(rd, rn, hi, true, is64))
+                self.emit_u32(l1_add_imm(rd, rd, lo, false, is64))
                 return Ok(void)
             }
-            self.emit_u32(sf_bit(is64) | 0x11000000 | (lo << 10) | (rn.code() << 5) | rd.code())
-            return Ok(void)
+            self.emit_u32(l1_add_imm(rd, rn, lo, false, is64)); return Ok(void)
         }
         if rd.eq(SP) || rn.eq(SP) {
-            let tmp = if !rd.eq(SP) && !rd.eq(rn) {
-                rd
-            } else {
-                let Some(s) = pick_scratch_excluding(rd, rn, SP) else {
-                    return Err(DirectError.Encode("no free scratch register for add_imm with SP"))
-                }
+            let tmp = if !rd.eq(SP) && !rd.eq(rn) { rd } else {
+                let Some(s) = pick_scratch_excluding(rd, rn, SP) else { return Err(DirectError.Encode("no free scratch register for add_imm with SP")) }
                 s
             }
             self.mov_imm64(tmp, delta)
             if is64 { self.add_ext_sp(rd, rn, tmp) } else { self.add_ext_sp_w(rd, rn, tmp) }
             return Ok(void)
         }
-        let Some(tmp) = pick_scratch_excluding(rd, rn, rn) else {
-            return Err(DirectError.Encode("no free scratch register for add_imm"))
-        }
+        let Some(tmp) = pick_scratch_excluding(rd, rn, rn) else { return Err(DirectError.Encode("no free scratch register for add_imm")) }
         self.mov_imm64(tmp, delta)
         self.add_reg(rd, rn, tmp, is64)
         return Ok(void)
     }
 
     pub fn try_sub_imm(self, rd: Reg, rn: Reg, imm12: u32, shift12: bool, is64: bool) -> Result[void, DirectError] {
-        if imm12 <= 0xfff {
-            let sh: u32 = if shift12 { 0x00400000 } else { 0 }
-            self.emit_u32(sf_bit(is64) | 0x51000000 | sh | (imm12 << 10) | (rn.code() << 5) | rd.code())
-            return Ok(void)
-        }
+        if imm12 <= 0xfff { self.emit_u32(l1_sub_imm(rd, rn, imm12, shift12, is64)); return Ok(void) }
         let delta = if shift12 { u32_to_i64(imm12) << 12 } else { u32_to_i64(imm12) }
         if delta > 0 && delta <= 0xffffff {
             let hi = i64_to_u32((delta >> 12) & 0xfff)
             let lo = i64_to_u32(delta & 0xfff)
-            if hi != 0 && lo == 0 {
-                self.emit_u32(sf_bit(is64) | 0x51400000 | (hi << 10) | (rn.code() << 5) | rd.code())
-                return Ok(void)
-            }
+            if hi != 0 && lo == 0 { self.emit_u32(l1_sub_imm(rd, rn, hi, true, is64)); return Ok(void) }
             if hi != 0 {
-                self.emit_u32(sf_bit(is64) | 0x51400000 | (hi << 10) | (rn.code() << 5) | rd.code())
-                self.emit_u32(sf_bit(is64) | 0x51000000 | (lo << 10) | (rd.code() << 5) | rd.code())
+                self.emit_u32(l1_sub_imm(rd, rn, hi, true, is64))
+                self.emit_u32(l1_sub_imm(rd, rd, lo, false, is64))
                 return Ok(void)
             }
-            self.emit_u32(sf_bit(is64) | 0x51000000 | (lo << 10) | (rn.code() << 5) | rd.code())
-            return Ok(void)
+            self.emit_u32(l1_sub_imm(rd, rn, lo, false, is64)); return Ok(void)
         }
         if rd.eq(SP) || rn.eq(SP) {
-            let tmp = if !rd.eq(SP) && !rd.eq(rn) {
-                rd
-            } else {
-                let Some(s) = pick_scratch_excluding(rd, rn, SP) else {
-                    return Err(DirectError.Encode("no free scratch register for sub_imm with SP"))
-                }
+            let tmp = if !rd.eq(SP) && !rd.eq(rn) { rd } else {
+                let Some(s) = pick_scratch_excluding(rd, rn, SP) else { return Err(DirectError.Encode("no free scratch register for sub_imm with SP")) }
                 s
             }
             self.mov_imm64(tmp, delta)
             if is64 { self.sub_ext_sp(rd, rn, tmp) } else { self.sub_ext_sp_w(rd, rn, tmp) }
             return Ok(void)
         }
-        let Some(tmp) = pick_scratch_excluding(rd, rn, rn) else {
-            return Err(DirectError.Encode("no free scratch register for sub_imm"))
-        }
+        let Some(tmp) = pick_scratch_excluding(rd, rn, rn) else { return Err(DirectError.Encode("no free scratch register for sub_imm")) }
         self.mov_imm64(tmp, delta)
         self.sub_reg(rd, rn, tmp, is64)
         return Ok(void)
     }
 
-    pub fn add_imm(self, rd: Reg, rn: Reg, imm12: u32, shift12: bool, is64: bool) {
-        self.try_add_imm(rd, rn, imm12, shift12, is64) catch e {
-            assert_msg(false, e.message())
-        }
-    }
-
-    pub fn sub_imm(self, rd: Reg, rn: Reg, imm12: u32, shift12: bool, is64: bool) {
-        self.try_sub_imm(rd, rn, imm12, shift12, is64) catch e {
-            assert_msg(false, e.message())
-        }
-    }
-
-    pub fn mov_sp_reg(self, rd: Reg, rn: Reg) {
-        self.add_imm(rd, rn, 0, false, true)
-    }
+    pub fn add_imm(self, rd: Reg, rn: Reg, imm12: u32, shift12: bool, is64: bool) { self.try_add_imm(rd, rn, imm12, shift12, is64) catch e { assert_msg(false, e.message()) } }
+    pub fn sub_imm(self, rd: Reg, rn: Reg, imm12: u32, shift12: bool, is64: bool) { self.try_sub_imm(rd, rn, imm12, shift12, is64) catch e { assert_msg(false, e.message()) } }
+    pub fn mov_sp_reg(self, rd: Reg, rn: Reg) { self.add_imm(rd, rn, 0, false, true) }
 
     // Emit SP decrement with page-by-page stack probing (4096-byte stride) for frames >= 4096B.
     // Preserves all live argument/callee-saved registers; uses only intra-procedure scratch X16.
     pub fn emit_stack_probe_sub_sp(self, frame_size: i64) -> Result[void, DirectError] {
-        if frame_size < 0 || frame_size > 16777200 {
-            return Err(DirectError.Fallback("stack frame exceeds 16MiB direct limit"))
-        }
+        if frame_size < 0 || frame_size > 16777200 { return Err(DirectError.Fallback("stack frame exceeds 16MiB direct limit")) }
         if frame_size == 0 { return Ok(void) }
-        if frame_size < 4096 {
-            self.sub_imm(SP, SP, i64_to_u32(frame_size), false, true)
-            return Ok(void)
-        }
+        if frame_size < 4096 { self.sub_imm(SP, SP, i64_to_u32(frame_size), false, true); return Ok(void) }
         let pages = frame_size / 4096
         let rem = frame_size % 4096
         if pages == 1 {
@@ -559,11 +498,12 @@ impl CodeBuf {
             let loop_at = self.pos()
             self.sub_imm(SP, SP, 1, true, true)
             self.str_uoff(XZR, SP, 0, 8)
-            // subs x16, x16, #1
-            self.emit_u32(0xf1000610)
-            let back_off = (loop_at - self.pos()) / 4
-            // b.ne loop_at
-            self.emit_u32(0x54000001 | ((i64_to_u32(back_off) & 0x7ffff) << 5))
+            self.emit_u32(l1_must(a64_enc_subs_imm(l1_xreg(X16), l1_xreg_sp(X16), 1)))
+            let b_ne = l1_try(
+                fixup_a64_b19(a64_enc_b_cond_placeholder(L1Cond.Ne), builtin.bitcast[u64](self.pos()), builtin.bitcast[u64](loop_at)),
+                "stack probe loop branch out of range",
+            )?
+            self.emit_u32(b_ne)
         }
         if rem > 0 {
             self.sub_imm(SP, SP, i64_to_u32(rem), false, true)
@@ -572,7 +512,6 @@ impl CodeBuf {
         return Ok(void)
     }
 
-    // Insert a branch fixup keeping `self.fixups` sorted ascending by `inst_off`.
     fn insert_fixup_sorted(self, fx_new: BranchFixup) {
         let mut fx_mut = self.fixups
         let n = fx_mut.len()
@@ -586,58 +525,38 @@ impl CodeBuf {
     }
 
     // Patch a reserved 2-instruction (8-byte) `sub sp, sp, #frame_size` slot in prologue.
-    // Frames < 4096B patch in place; frames >= 4096B jump to a cold page-probing stub
-    // (4096B stride, `str xzr, [sp]`) using tracked Branch26 fixups so branch relaxation
-    // shifts both jumps cleanly.
+    // Frames < 4096B patch in place; frames >= 4096B jump to a cold page-probing stub.
     pub fn patch_sub_sp_pair(self, at: i64, frame_size: i64) -> Result[void, DirectError] {
-        if frame_size < 0 || frame_size > 16777200 {
-            return Err(DirectError.Fallback("stack frame exceeds 16MiB direct limit"))
-        }
-        let lo = i64_to_u32(frame_size & 0xfff)
-        if frame_size == 0 {
-            self.patch_u32(at, 0xd503201f)
-            self.patch_u32(at + 4, 0xd503201f)
-            return Ok(void)
-        }
+        if frame_size < 0 || frame_size > 16777200 { return Err(DirectError.Fallback("stack frame exceeds 16MiB direct limit")) }
+        let lo = frame_size & 0xfff
+        if frame_size == 0 { self.patch_u32(at, a64_enc_nop()); self.patch_u32(at + 4, a64_enc_nop()); return Ok(void) }
         if frame_size < 4096 {
-            self.patch_u32(at, 0xd10003ff | (lo << 10))
-            self.patch_u32(at + 4, 0xd503201f)
+            self.patch_u32(at, l1_must(a64_enc_sub_imm(l1_sp(), l1_sp(), lo)))
+            self.patch_u32(at + 4, a64_enc_nop())
             return Ok(void)
         }
         let probe_pc = self.pos()
-        let fwd_bytes = probe_pc - at
-        if (fwd_bytes & 3) != 0 || fwd_bytes < -134217728 || fwd_bytes > 134217724 {
-            return Err(DirectError.Fallback("stack probe branch out of range"))
-        }
+        let fwd_b = l1_try(
+            fixup_a64_b26(a64_enc_b_placeholder(), builtin.bitcast[u64](at), builtin.bitcast[u64](probe_pc)),
+            "stack probe branch out of range",
+        )?
         let probe_lbl = self.new_label()
         self.bind_label(probe_lbl)
-        self.patch_u32(at, 0x14000000 | (i64_to_u32(fwd_bytes / 4) & 0x03ffffff))
-        self.patch_u32(at + 4, 0xd503201f)
-        self.insert_fixup_sorted(BranchFixup {
-            inst_off: at,
-            label_id: probe_lbl,
-            kind: FixupKind.Branch26,
-            cond_or_reg: 0,
-            is64: true,
-        })
+        self.patch_u32(at, fwd_b)
+        self.patch_u32(at + 4, a64_enc_nop())
+        self.insert_fixup_sorted(BranchFixup { inst_off: at, label_id: probe_lbl, kind: FixupKind.Branch26, cond_or_reg: 0, is64: true })
         self.emit_stack_probe_sub_sp(frame_size)?
         if probe_pc > at + 8 {
             let resume_lbl = self.new_label()
             let mut lbl_mut = self.labels
             lbl_mut.index_set(u32_to_i64(resume_lbl), Some(builtin.truncate[i32](at + 8)))
             let ret_pc = self.pos()
-            let ret_bytes = (at + 8) - ret_pc
-            if (ret_bytes & 3) != 0 || ret_bytes < -134217728 || ret_bytes > 134217724 {
-                return Err(DirectError.Fallback("stack probe return branch out of range"))
-            }
-            self.emit_u32(0x14000000 | (i64_to_u32(ret_bytes / 4) & 0x03ffffff))
-            self.fixups.push(BranchFixup {
-                inst_off: ret_pc,
-                label_id: resume_lbl,
-                kind: FixupKind.Branch26,
-                cond_or_reg: 0,
-                is64: true,
-            })
+            let ret_b = l1_try(
+                fixup_a64_b26(a64_enc_b_placeholder(), builtin.bitcast[u64](ret_pc), builtin.bitcast[u64](at + 8)),
+                "stack probe return branch out of range",
+            )?
+            self.emit_u32(ret_b)
+            self.fixups.push(BranchFixup { inst_off: ret_pc, label_id: resume_lbl, kind: FixupKind.Branch26, cond_or_reg: 0, is64: true })
         }
         return Ok(void)
     }
@@ -645,321 +564,134 @@ impl CodeBuf {
     // --- Moves & Immediates ---
     pub fn mov_reg(self, rd: Reg, rm: Reg, is64: bool) {
         if rd.eq(rm) && is64 { return }
-        self.emit_u32(sf_bit(is64) | 0x2a0003e0 | (rm.code() << 16) | rd.code())
+        self.emit_u32(if is64 { l1_must(a64_enc_mov_reg(l1_xreg(rd), l1_xreg(rm))) } else { l1_must(a64_enc_mov_reg(l1_wreg(rd), l1_wreg(rm))) })
     }
-
     pub fn movz(self, rd: Reg, imm16: u32, hw: u32, is64: bool) {
-        self.emit_u32(sf_bit(is64) | 0x52800000 | ((hw & 3) << 21) | ((imm16 & 0xffff) << 5) | rd.code())
+        let shift = (hw & 3) * 16; let imm = u32_to_i64(imm16 & 0xffff)
+        self.emit_u32(if is64 { l1_must(a64_enc_movz(l1_xreg(rd), imm, shift)) } else { l1_must(a64_enc_movz(l1_wreg(rd), imm, shift)) })
     }
-
     pub fn movk(self, rd: Reg, imm16: u32, hw: u32, is64: bool) {
-        self.emit_u32(sf_bit(is64) | 0x72800000 | ((hw & 3) << 21) | ((imm16 & 0xffff) << 5) | rd.code())
+        let shift = (hw & 3) * 16; let imm = u32_to_i64(imm16 & 0xffff)
+        self.emit_u32(if is64 { l1_must(a64_enc_movk(l1_xreg(rd), imm, shift)) } else { l1_must(a64_enc_movk(l1_wreg(rd), imm, shift)) })
     }
-
     pub fn movn(self, rd: Reg, imm16: u32, hw: u32, is64: bool) {
-        self.emit_u32(sf_bit(is64) | 0x12800000 | ((hw & 3) << 21) | ((imm16 & 0xffff) << 5) | rd.code())
+        let shift = (hw & 3) * 16; let imm = u32_to_i64(imm16 & 0xffff)
+        self.emit_u32(if is64 { l1_must(a64_enc_movn(l1_xreg(rd), imm, shift)) } else { l1_must(a64_enc_movn(l1_wreg(rd), imm, shift)) })
     }
 
     // Optimal 1..4 instruction materialization of any 64-bit integer constant.
     pub fn mov_imm64(self, rd: Reg, val: i64) {
-        let bits = builtin.bitcast[u64](val)
-        if bits == 0 {
-            self.movz(rd, 0, 0, true)
-            return
+        let plan: MovImm64Plan = match a64_enc_mov_imm64_plan(l1_xreg(rd), val) {
+            Ok(p) => p,
+            Err(_) => { assert_msg(false, "invalid AArch64 mov_imm64 operand"); return },
         }
-        let inv = ~bits
-        let mut zero_chunks: i64 = 0
-        let mut ffff_chunks: i64 = 0
-        for hw in 0..4 {
-            let chunk = (bits >> builtin.bitcast[u64](hw * 16)) & 0xffff
-            if chunk == 0 { zero_chunks += 1 }
-            if chunk == 0xffff { ffff_chunks += 1 }
-        }
-        if ffff_chunks > zero_chunks {
-            let mut first = true
-            for hw in 0..4 {
-                let chunk = (bits >> builtin.bitcast[u64](hw * 16)) & 0xffff
-                if chunk != 0xffff {
-                    let hwu = i64_to_u32(hw)
-                    if first {
-                        self.movn(rd, builtin.truncate[u32]((inv >> builtin.bitcast[u64](hw * 16)) & 0xffff), hwu, true)
-                        first = false
-                    } else {
-                        self.movk(rd, builtin.truncate[u32](chunk), hwu, true)
-                    }
-                }
-            }
-            if first { self.movn(rd, 0, 0, true) }
-            return
-        }
-        let mut first = true
-        for hw in 0..4 {
-            let chunk = (bits >> builtin.bitcast[u64](hw * 16)) & 0xffff
-            if chunk != 0 {
-                let hwu = i64_to_u32(hw)
-                if first {
-                    self.movz(rd, builtin.truncate[u32](chunk), hwu, true)
-                    first = false
-                } else {
-                    self.movk(rd, builtin.truncate[u32](chunk), hwu, true)
-                }
-            }
-        }
+        let mut i: u8 = 0
+        while i < plan.len { self.emit_u32(plan.word_at(i)); i += 1 }
     }
 
     // --- Integer ALU (Register) ---
-    pub fn add_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) {
-        self.emit_u32(sf_bit(is64) | 0x0b000000 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
-    }
-
-    pub fn adds_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) {
-        self.emit_u32(sf_bit(is64) | 0x2b000000 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
-    }
-
+    pub fn add_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) { self.emit_u32(if is64 { l1_must(a64_enc_add(l1_xreg(rd), l1_xreg(rn), l1_xreg(rm))) } else { l1_must(a64_enc_add(l1_wreg(rd), l1_wreg(rn), l1_wreg(rm))) }) }
+    pub fn adds_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) { self.emit_u32(if is64 { l1_must(a64_enc_adds(l1_xreg(rd), l1_xreg(rn), l1_xreg(rm))) } else { l1_must(a64_enc_adds(l1_wreg(rd), l1_wreg(rn), l1_wreg(rm))) }) }
     pub fn adds_imm(self, rd: Reg, rn: Reg, imm12: u32, is64: bool) {
         if imm12 <= 0xfff {
-            self.emit_u32(sf_bit(is64) | 0x31000000 | (imm12 << 10) | (rn.code() << 5) | rd.code())
+            let imm = u32_to_i64(imm12)
+            self.emit_u32(if is64 { l1_must(a64_enc_adds_imm(l1_xreg(rd), l1_xreg_sp(rn), imm)) } else { l1_must(a64_enc_adds_imm(l1_wreg(rd), l1_wreg_sp(rn), imm)) })
             return
         }
-        let Some(tmp) = pick_scratch_excluding(rd, rn, rn) else {
-            assert_msg(false, "no free scratch register for adds_imm")
-            return
-        }
+        let Some(tmp) = pick_scratch_excluding(rd, rn, rn) else { assert_msg(false, "no free scratch register for adds_imm"); return }
         self.mov_imm64(tmp, u32_to_i64(imm12))
         self.adds_reg(rd, rn, tmp, is64)
     }
-
-    pub fn adc_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) {
-        self.emit_u32(sf_bit(is64) | 0x1a000000 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
-    }
-
-    pub fn adcs_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) {
-        self.emit_u32(sf_bit(is64) | 0x3a000000 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
-    }
-
-    pub fn add_ext_sp(self, rd: Reg, rn: Reg, rm: Reg) {
-        // Extended-register ADD (UXTX) — treats Rd/Rn=31 as SP!
-        self.emit_u32(0x8b206000 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
-    }
-
-    pub fn sub_ext_sp(self, rd: Reg, rn: Reg, rm: Reg) {
-        // Extended-register SUB (UXTX) — treats Rd/Rn=31 as SP!
-        self.emit_u32(0xcb206000 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
-    }
-
-    pub fn add_ext_sp_w(self, rd: Reg, rn: Reg, rm: Reg) {
-        // 32-bit extended-register ADD (UXTW #0) — treats Rd/Rn=31 as WSP.
-        self.emit_u32(0x0b204000 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
-    }
-
-    pub fn sub_ext_sp_w(self, rd: Reg, rn: Reg, rm: Reg) {
-        // 32-bit extended-register SUB (UXTW #0) — treats Rd/Rn=31 as WSP.
-        self.emit_u32(0x4b204000 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
-    }
-
-    pub fn sub_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) {
-        self.emit_u32(sf_bit(is64) | 0x4b000000 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
-    }
-
-    pub fn subs_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) {
-        self.emit_u32(sf_bit(is64) | 0x6b000000 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
-    }
-
-    pub fn sbc_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) {
-        self.emit_u32(sf_bit(is64) | 0x5a000000 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
-    }
-
-    pub fn sbcs_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) {
-        self.emit_u32(sf_bit(is64) | 0x7a000000 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
-    }
-
-    pub fn neg_reg(self, rd: Reg, rm: Reg, is64: bool) {
-        self.sub_reg(rd, XZR, rm, is64)
-    }
-
-    pub fn mul_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) {
-        self.emit_u32(sf_bit(is64) | 0x1b007c00 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
-    }
-
-    pub fn madd_reg(self, rd: Reg, rn: Reg, rm: Reg, ra: Reg, is64: bool) {
-        self.emit_u32(sf_bit(is64) | 0x1b000000 | (rm.code() << 16) | (ra.code() << 10) | (rn.code() << 5) | rd.code())
-    }
-
-    pub fn umulh_reg(self, rd: Reg, rn: Reg, rm: Reg) {
-        self.emit_u32(0x9bc07c00 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
-    }
-
-    pub fn smulh_reg(self, rd: Reg, rn: Reg, rm: Reg) {
-        self.emit_u32(0x9b407c00 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
-    }
-
-    pub fn msub_reg(self, rd: Reg, rn: Reg, rm: Reg, ra: Reg, is64: bool) {
-        self.emit_u32(sf_bit(is64) | 0x1b008000 | (rm.code() << 16) | (ra.code() << 10) | (rn.code() << 5) | rd.code())
-    }
-
-    pub fn sdiv_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) {
-        self.emit_u32(sf_bit(is64) | 0x1ac00c00 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
-    }
-
-    pub fn udiv_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) {
-        self.emit_u32(sf_bit(is64) | 0x1ac00800 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
-    }
-
-    pub fn and_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) {
-        self.emit_u32(sf_bit(is64) | 0x0a000000 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
-    }
-
-    pub fn orr_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) {
-        self.emit_u32(sf_bit(is64) | 0x2a000000 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
-    }
-
-    pub fn eor_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) {
-        self.emit_u32(sf_bit(is64) | 0x4a000000 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
-    }
-
-    pub fn mvn_reg(self, rd: Reg, rm: Reg, is64: bool) {
-        self.emit_u32(sf_bit(is64) | 0x2a2003e0 | (rm.code() << 16) | rd.code())
-    }
-
-    pub fn and_imm1(self, rd: Reg, rn: Reg) {
-        self.emit_u32(0x92400000 | (rn.code() << 5) | rd.code())
-    }
-
-    pub fn and_imm_7f(self, rd: Reg, rn: Reg) {
-        self.emit_u32(0x92401800 | (rn.code() << 5) | rd.code())
-    }
-
-    pub fn tst_imm_64(self, rn: Reg) {
-        self.emit_u32(0xf27a001f | (rn.code() << 5))
-    }
-
-    pub fn eor_imm1(self, rd: Reg, rn: Reg) {
-        self.emit_u32(0xd2400000 | (rn.code() << 5) | rd.code())
-    }
-
-    pub fn lslv_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) {
-        self.emit_u32(sf_bit(is64) | 0x1ac02000 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
-    }
-
-    pub fn lsrv_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) {
-        self.emit_u32(sf_bit(is64) | 0x1ac02400 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
-    }
-
-    pub fn asrv_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) {
-        self.emit_u32(sf_bit(is64) | 0x1ac02800 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
-    }
-
-    pub fn rorv_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) {
-        self.emit_u32(sf_bit(is64) | 0x1ac02c00 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
-    }
-
-    pub fn rbit_32(self, rd: Reg, rn: Reg) {
-        self.emit_u32(enc_rbit_32(rd, rn))
-    }
-
-    pub fn rbit_64(self, rd: Reg, rn: Reg) {
-        self.emit_u32(enc_rbit_64(rd, rn))
-    }
-
-    pub fn clz_32(self, rd: Reg, rn: Reg) {
-        self.emit_u32(enc_clz_32(rd, rn))
-    }
-
-    pub fn clz_64(self, rd: Reg, rn: Reg) {
-        self.emit_u32(enc_clz_64(rd, rn))
-    }
+    pub fn adc_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) { self.emit_u32(if is64 { l1_must(a64_enc_adc(l1_xreg(rd), l1_xreg(rn), l1_xreg(rm))) } else { l1_must(a64_enc_adc(l1_wreg(rd), l1_wreg(rn), l1_wreg(rm))) }) }
+    pub fn adcs_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) { self.emit_u32(if is64 { l1_must(a64_enc_adcs(l1_xreg(rd), l1_xreg(rn), l1_xreg(rm))) } else { l1_must(a64_enc_adcs(l1_wreg(rd), l1_wreg(rn), l1_wreg(rm))) }) }
+    pub fn add_ext_sp(self, rd: Reg, rn: Reg, rm: Reg) { self.emit_u32(l1_must(a64_enc_add_ext_sp(l1_xreg_sp(rd), l1_xreg_sp(rn), l1_xreg(rm)))) }
+    pub fn sub_ext_sp(self, rd: Reg, rn: Reg, rm: Reg) { self.emit_u32(l1_must(a64_enc_sub_ext_sp(l1_xreg_sp(rd), l1_xreg_sp(rn), l1_xreg(rm)))) }
+    pub fn add_ext_sp_w(self, rd: Reg, rn: Reg, rm: Reg) { self.emit_u32(l1_must(a64_enc_add_ext_sp_w(l1_wreg_sp(rd), l1_wreg_sp(rn), l1_wreg(rm)))) }
+    pub fn sub_ext_sp_w(self, rd: Reg, rn: Reg, rm: Reg) { self.emit_u32(l1_must(a64_enc_sub_ext_sp_w(l1_wreg_sp(rd), l1_wreg_sp(rn), l1_wreg(rm)))) }
+    pub fn sub_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) { self.emit_u32(if is64 { l1_must(a64_enc_sub(l1_xreg(rd), l1_xreg(rn), l1_xreg(rm))) } else { l1_must(a64_enc_sub(l1_wreg(rd), l1_wreg(rn), l1_wreg(rm))) }) }
+    pub fn subs_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) { self.emit_u32(if is64 { l1_must(a64_enc_subs(l1_xreg(rd), l1_xreg(rn), l1_xreg(rm))) } else { l1_must(a64_enc_subs(l1_wreg(rd), l1_wreg(rn), l1_wreg(rm))) }) }
+    pub fn sbc_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) { self.emit_u32(if is64 { l1_must(a64_enc_sbc(l1_xreg(rd), l1_xreg(rn), l1_xreg(rm))) } else { l1_must(a64_enc_sbc(l1_wreg(rd), l1_wreg(rn), l1_wreg(rm))) }) }
+    pub fn sbcs_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) { self.emit_u32(if is64 { l1_must(a64_enc_sbcs(l1_xreg(rd), l1_xreg(rn), l1_xreg(rm))) } else { l1_must(a64_enc_sbcs(l1_wreg(rd), l1_wreg(rn), l1_wreg(rm))) }) }
+    pub fn neg_reg(self, rd: Reg, rm: Reg, is64: bool) { self.emit_u32(if is64 { l1_must(a64_enc_neg(l1_xreg(rd), l1_xreg(rm))) } else { l1_must(a64_enc_neg(l1_wreg(rd), l1_wreg(rm))) }) }
+    pub fn mul_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) { self.emit_u32(if is64 { l1_must(a64_enc_mul(l1_xreg(rd), l1_xreg(rn), l1_xreg(rm))) } else { l1_must(a64_enc_mul(l1_wreg(rd), l1_wreg(rn), l1_wreg(rm))) }) }
+    pub fn madd_reg(self, rd: Reg, rn: Reg, rm: Reg, ra: Reg, is64: bool) { self.emit_u32(if is64 { l1_must(a64_enc_madd(l1_xreg(rd), l1_xreg(rn), l1_xreg(rm), l1_xreg(ra))) } else { l1_must(a64_enc_madd(l1_wreg(rd), l1_wreg(rn), l1_wreg(rm), l1_wreg(ra))) }) }
+    pub fn umulh_reg(self, rd: Reg, rn: Reg, rm: Reg) { self.emit_u32(l1_must(a64_enc_umulh(l1_xreg(rd), l1_xreg(rn), l1_xreg(rm)))) }
+    pub fn smulh_reg(self, rd: Reg, rn: Reg, rm: Reg) { self.emit_u32(l1_must(a64_enc_smulh(l1_xreg(rd), l1_xreg(rn), l1_xreg(rm)))) }
+    pub fn msub_reg(self, rd: Reg, rn: Reg, rm: Reg, ra: Reg, is64: bool) { self.emit_u32(if is64 { l1_must(a64_enc_msub(l1_xreg(rd), l1_xreg(rn), l1_xreg(rm), l1_xreg(ra))) } else { l1_must(a64_enc_msub(l1_wreg(rd), l1_wreg(rn), l1_wreg(rm), l1_wreg(ra))) }) }
+    pub fn sdiv_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) { self.emit_u32(if is64 { l1_must(a64_enc_sdiv(l1_xreg(rd), l1_xreg(rn), l1_xreg(rm))) } else { l1_must(a64_enc_sdiv(l1_wreg(rd), l1_wreg(rn), l1_wreg(rm))) }) }
+    pub fn udiv_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) { self.emit_u32(if is64 { l1_must(a64_enc_udiv(l1_xreg(rd), l1_xreg(rn), l1_xreg(rm))) } else { l1_must(a64_enc_udiv(l1_wreg(rd), l1_wreg(rn), l1_wreg(rm))) }) }
+    pub fn and_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) { self.emit_u32(if is64 { l1_must(a64_enc_and(l1_xreg(rd), l1_xreg(rn), l1_xreg(rm))) } else { l1_must(a64_enc_and(l1_wreg(rd), l1_wreg(rn), l1_wreg(rm))) }) }
+    pub fn orr_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) { self.emit_u32(if is64 { l1_must(a64_enc_orr(l1_xreg(rd), l1_xreg(rn), l1_xreg(rm))) } else { l1_must(a64_enc_orr(l1_wreg(rd), l1_wreg(rn), l1_wreg(rm))) }) }
+    pub fn eor_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) { self.emit_u32(if is64 { l1_must(a64_enc_eor(l1_xreg(rd), l1_xreg(rn), l1_xreg(rm))) } else { l1_must(a64_enc_eor(l1_wreg(rd), l1_wreg(rn), l1_wreg(rm))) }) }
+    pub fn mvn_reg(self, rd: Reg, rm: Reg, is64: bool) { self.emit_u32(if is64 { l1_must(a64_enc_mvn(l1_xreg(rd), l1_xreg(rm))) } else { l1_must(a64_enc_mvn(l1_wreg(rd), l1_wreg(rm))) }) }
+    pub fn and_imm1(self, rd: Reg, rn: Reg) { self.emit_u32(l1_must(a64_enc_and_imm1(l1_xreg_sp(rd), l1_xreg(rn)))) }
+    pub fn and_imm_7f(self, rd: Reg, rn: Reg) { self.emit_u32(l1_must(a64_enc_and_imm_7f(l1_xreg_sp(rd), l1_xreg(rn)))) }
+    pub fn tst_imm_64(self, rn: Reg) { self.emit_u32(l1_must(a64_enc_tst_imm_64(l1_xreg(rn)))) }
+    pub fn eor_imm1(self, rd: Reg, rn: Reg) { self.emit_u32(l1_must(a64_enc_eor_imm1(l1_xreg_sp(rd), l1_xreg(rn)))) }
+    pub fn lslv_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) { self.emit_u32(if is64 { l1_must(a64_enc_lsl(l1_xreg(rd), l1_xreg(rn), l1_xreg(rm))) } else { l1_must(a64_enc_lsl(l1_wreg(rd), l1_wreg(rn), l1_wreg(rm))) }) }
+    pub fn lsrv_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) { self.emit_u32(if is64 { l1_must(a64_enc_lsr(l1_xreg(rd), l1_xreg(rn), l1_xreg(rm))) } else { l1_must(a64_enc_lsr(l1_wreg(rd), l1_wreg(rn), l1_wreg(rm))) }) }
+    pub fn asrv_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) { self.emit_u32(if is64 { l1_must(a64_enc_asr(l1_xreg(rd), l1_xreg(rn), l1_xreg(rm))) } else { l1_must(a64_enc_asr(l1_wreg(rd), l1_wreg(rn), l1_wreg(rm))) }) }
+    pub fn rorv_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) { self.emit_u32(if is64 { l1_must(a64_enc_ror(l1_xreg(rd), l1_xreg(rn), l1_xreg(rm))) } else { l1_must(a64_enc_ror(l1_wreg(rd), l1_wreg(rn), l1_wreg(rm))) }) }
+    pub fn rbit_32(self, rd: Reg, rn: Reg) { self.emit_u32(enc_rbit_32(rd, rn)) }
+    pub fn rbit_64(self, rd: Reg, rn: Reg) { self.emit_u32(enc_rbit_64(rd, rn)) }
+    pub fn clz_32(self, rd: Reg, rn: Reg) { self.emit_u32(enc_clz_32(rd, rn)) }
+    pub fn clz_64(self, rd: Reg, rn: Reg) { self.emit_u32(enc_clz_64(rd, rn)) }
 
     pub fn lsl_imm(self, rd: Reg, rn: Reg, shift: u32, is64: bool) {
         if shift == 0 { self.mov_reg(rd, rn, is64); return }
-        if is64 {
-            let immr = (64 - shift) & 63
-            let imms = (63 - shift) & 63
-            self.emit_u32(0xd3400000 | (immr << 16) | (imms << 10) | (rn.code() << 5) | rd.code())
-        } else {
-            let immr = (32 - shift) & 31
-            let imms = (31 - shift) & 31
-            self.emit_u32(0x53000000 | (immr << 16) | (imms << 10) | (rn.code() << 5) | rd.code())
-        }
+        let s = u32_to_i64(shift & (if is64 { 63 } else { 31 }))
+        self.emit_u32(if is64 { l1_must(a64_enc_lsl_imm(l1_xreg(rd), l1_xreg(rn), s)) } else { l1_must(a64_enc_lsl_imm(l1_wreg(rd), l1_wreg(rn), s)) })
     }
-
     pub fn lsr_imm(self, rd: Reg, rn: Reg, shift: u32, is64: bool) {
         if shift == 0 { self.mov_reg(rd, rn, is64); return }
-        if is64 {
-            self.emit_u32(0xd340fc00 | ((shift & 63) << 16) | (rn.code() << 5) | rd.code())
-        } else {
-            self.emit_u32(0x53007c00 | ((shift & 31) << 16) | (rn.code() << 5) | rd.code())
-        }
+        let s = u32_to_i64(shift & (if is64 { 63 } else { 31 }))
+        self.emit_u32(if is64 { l1_must(a64_enc_lsr_imm(l1_xreg(rd), l1_xreg(rn), s)) } else { l1_must(a64_enc_lsr_imm(l1_wreg(rd), l1_wreg(rn), s)) })
     }
-
     pub fn asr_imm(self, rd: Reg, rn: Reg, shift: u32, is64: bool) {
         if shift == 0 { self.mov_reg(rd, rn, is64); return }
-        if is64 {
-            self.emit_u32(0x9340fc00 | ((shift & 63) << 16) | (rn.code() << 5) | rd.code())
-        } else {
-            self.emit_u32(0x13007c00 | ((shift & 31) << 16) | (rn.code() << 5) | rd.code())
-        }
+        let s = u32_to_i64(shift & (if is64 { 63 } else { 31 }))
+        self.emit_u32(if is64 { l1_must(a64_enc_asr_imm(l1_xreg(rd), l1_xreg(rn), s)) } else { l1_must(a64_enc_asr_imm(l1_wreg(rd), l1_wreg(rn), s)) })
     }
 
     // --- Extensions ---
-    pub fn sxtb(self, rd: Reg, rn: Reg) { self.emit_u32(0x93401c00 | (rn.code() << 5) | rd.code()) }
-    pub fn sxth(self, rd: Reg, rn: Reg) { self.emit_u32(0x93403c00 | (rn.code() << 5) | rd.code()) }
-    pub fn sxtw(self, rd: Reg, rn: Reg) { self.emit_u32(0x93407c00 | (rn.code() << 5) | rd.code()) }
-    pub fn uxtb(self, rd: Reg, rn: Reg) { self.emit_u32(0x53001c00 | (rn.code() << 5) | rd.code()) }
-    pub fn uxth(self, rd: Reg, rn: Reg) { self.emit_u32(0x53003c00 | (rn.code() << 5) | rd.code()) }
-    pub fn uxtw(self, rd: Reg, rn: Reg) { self.mov_reg(rd, rn, false) }
+    pub fn sxtb(self, rd: Reg, rn: Reg) { self.emit_u32(l1_must(a64_enc_sxtb(l1_xreg(rd), l1_xreg(rn)))) }
+    pub fn sxth(self, rd: Reg, rn: Reg) { self.emit_u32(l1_must(a64_enc_sxth(l1_xreg(rd), l1_xreg(rn)))) }
+    pub fn sxtw(self, rd: Reg, rn: Reg) { self.emit_u32(l1_must(a64_enc_sxtw(l1_xreg(rd), l1_xreg(rn)))) }
+    pub fn uxtb(self, rd: Reg, rn: Reg) { self.emit_u32(l1_must(a64_enc_uxtb(l1_wreg(rd), l1_wreg(rn)))) }
+    pub fn uxth(self, rd: Reg, rn: Reg) { self.emit_u32(l1_must(a64_enc_uxth(l1_wreg(rd), l1_wreg(rn)))) }
+    pub fn uxtw(self, rd: Reg, rn: Reg) { self.emit_u32(l1_must(a64_enc_uxtw(l1_wreg(rd), l1_wreg(rn)))) }
 
     // --- Comparisons & Conditional Select ---
-    pub fn cmp_reg(self, rn: Reg, rm: Reg, is64: bool) {
-        self.emit_u32(sf_bit(is64) | 0x6b00001f | (rm.code() << 16) | (rn.code() << 5))
-    }
-
+    pub fn cmp_reg(self, rn: Reg, rm: Reg, is64: bool) { self.emit_u32(if is64 { l1_must(a64_enc_cmp(l1_xreg(rn), l1_xreg(rm))) } else { l1_must(a64_enc_cmp(l1_wreg(rn), l1_wreg(rm))) }) }
     pub fn cmp_imm(self, rn: Reg, imm12: u32, is64: bool) {
         if imm12 <= 0xfff {
-            self.emit_u32(sf_bit(is64) | 0x7100001f | (imm12 << 10) | (rn.code() << 5))
+            let imm = u32_to_i64(imm12)
+            self.emit_u32(if is64 { l1_must(a64_enc_cmp_imm(l1_xreg_sp(rn), imm)) } else { l1_must(a64_enc_cmp_imm(l1_wreg_sp(rn), imm)) })
             return
         }
         let tmp = if rn.eq(X17) { X16 } else { X17 }
         self.mov_imm64(tmp, u32_to_i64(imm12))
         self.cmp_reg(rn, tmp, is64)
     }
-
     pub fn cmn_imm(self, rn: Reg, imm12: u32, is64: bool) {
         if imm12 <= 0xfff {
-            self.emit_u32(sf_bit(is64) | 0x3100001f | (imm12 << 10) | (rn.code() << 5))
+            let imm = u32_to_i64(imm12)
+            self.emit_u32(if is64 { l1_must(a64_enc_cmn_imm(l1_xreg_sp(rn), imm)) } else { l1_must(a64_enc_cmn_imm(l1_wreg_sp(rn), imm)) })
             return
         }
         let tmp = if rn.eq(X17) { X16 } else { X17 }
         self.mov_imm64(tmp, u32_to_i64(imm12))
         self.cmn_reg(rn, tmp, is64)
     }
-
-    pub fn cmn_reg(self, rn: Reg, rm: Reg, is64: bool) {
-        self.emit_u32(sf_bit(is64) | 0x2b00001f | (rm.code() << 16) | (rn.code() << 5))
-    }
-
-    pub fn ccmp_reg(self, rn: Reg, rm: Reg, nzcv: u32, cond: Cond, is64: bool) {
-        self.emit_u32(sf_bit(is64) | 0x7a400000 | (rm.code() << 16) | (cond.code() << 12) | (rn.code() << 5) | (nzcv & 0xf))
-    }
-
-    pub fn csel(self, rd: Reg, rn: Reg, rm: Reg, cond: Cond, is64: bool) {
-        self.emit_u32(sf_bit(is64) | 0x1a800000 | (rm.code() << 16) | (cond.code() << 12) | (rn.code() << 5) | rd.code())
-    }
-
-    pub fn cset(self, rd: Reg, cond: Cond, is64: bool) {
-        let inv = cond.invert().code()
-        self.emit_u32(sf_bit(is64) | 0x1a9f07e0 | (inv << 12) | rd.code())
-    }
+    pub fn cmn_reg(self, rn: Reg, rm: Reg, is64: bool) { self.emit_u32(if is64 { l1_must(a64_enc_cmn(l1_xreg(rn), l1_xreg(rm))) } else { l1_must(a64_enc_cmn(l1_wreg(rn), l1_wreg(rm))) }) }
+    pub fn ccmp_reg(self, rn: Reg, rm: Reg, nzcv: u32, cond: Cond, is64: bool) { self.emit_u32(if is64 { l1_must(a64_enc_ccmp(l1_xreg(rn), l1_xreg(rm), nzcv, l1_cond(cond))) } else { l1_must(a64_enc_ccmp(l1_wreg(rn), l1_wreg(rm), nzcv, l1_cond(cond))) }) }
+    pub fn csel(self, rd: Reg, rn: Reg, rm: Reg, cond: Cond, is64: bool) { self.emit_u32(if is64 { l1_must(a64_enc_csel(l1_xreg(rd), l1_xreg(rn), l1_xreg(rm), l1_cond(cond))) } else { l1_must(a64_enc_csel(l1_wreg(rd), l1_wreg(rn), l1_wreg(rm), l1_cond(cond))) }) }
+    pub fn cset(self, rd: Reg, cond: Cond, is64: bool) { self.emit_u32(if is64 { l1_must(a64_enc_cset(l1_xreg(rd), l1_cond(cond))) } else { l1_must(a64_enc_cset(l1_wreg(rd), l1_cond(cond))) }) }
 
     // --- Memory Loads / Stores (unsigned scaled immediate & arbitrary-offset helpers) ---
     pub fn ldr_uoff(self, rt: Reg, rn: Reg, byte_off: i64, width: i64, is_signed: bool) {
         if byte_off >= 0 && (byte_off % width) == 0 && (byte_off / width) < 4096 {
-            let imm12 = i64_to_u32(byte_off / width) << 10
-            let op: u32 = if width == 8 { 0xf9400000 }
-                else if width == 4 { if is_signed { 0xb9800000 } else { 0xb9400000 } }
-                else if width == 2 { if is_signed { 0x79800000 } else { 0x79400000 } }
-                else { if is_signed { 0x39800000 } else { 0x39400000 } }
-            self.emit_u32(op | imm12 | (rn.code() << 5) | rt.code())
-            return
+            self.emit_u32(l1_ldr_uoff_word(rt, rn, byte_off, width, is_signed)); return
         }
         // Keep the other scratch register live (e.g. a pending store address).
         let addr = if rt.eq(XZR) { X16 } else { rt }
@@ -969,13 +701,7 @@ impl CodeBuf {
 
     pub fn str_uoff(self, rt: Reg, rn: Reg, byte_off: i64, width: i64) {
         if byte_off >= 0 && (byte_off % width) == 0 && (byte_off / width) < 4096 {
-            let imm12 = i64_to_u32(byte_off / width) << 10
-            let op: u32 = if width == 8 { 0xf9000000 }
-                else if width == 4 { 0xb9000000 }
-                else if width == 2 { 0x79000000 }
-                else { 0x39000000 }
-            self.emit_u32(op | imm12 | (rn.code() << 5) | rt.code())
-            return
+            self.emit_u32(l1_str_uoff_word(rt, rn, byte_off, width)); return
         }
         let addr = if rt.eq(X16) { X17 } else { X16 }
         self.compute_addr(addr, rn, byte_off)
@@ -985,10 +711,7 @@ impl CodeBuf {
     pub fn ldr_fp_uoff(self, vt: FReg, rn: Reg, byte_off: i64, is64: bool) {
         let width: i64 = if is64 { 8 } else { 4 }
         if byte_off >= 0 && (byte_off % width) == 0 && (byte_off / width) < 4096 {
-            let imm12 = i64_to_u32(byte_off / width) << 10
-            let op: u32 = if is64 { 0xfd400000 } else { 0xbd400000 }
-            self.emit_u32(op | imm12 | (rn.code() << 5) | vt.code())
-            return
+            self.emit_u32(l1_must(a64_enc_ldr_fp_uoff(l1_vreg(vt), l1_xreg_sp(rn), byte_off, is64))); return
         }
         self.compute_addr(X16, rn, byte_off)
         self.ldr_fp_uoff(vt, X16, 0, is64)
@@ -997,10 +720,7 @@ impl CodeBuf {
     pub fn str_fp_uoff(self, vt: FReg, rn: Reg, byte_off: i64, is64: bool) {
         let width: i64 = if is64 { 8 } else { 4 }
         if byte_off >= 0 && (byte_off % width) == 0 && (byte_off / width) < 4096 {
-            let imm12 = i64_to_u32(byte_off / width) << 10
-            let op: u32 = if is64 { 0xfd000000 } else { 0xbd000000 }
-            self.emit_u32(op | imm12 | (rn.code() << 5) | vt.code())
-            return
+            self.emit_u32(l1_must(a64_enc_str_fp_uoff(l1_vreg(vt), l1_xreg_sp(rn), byte_off, is64))); return
         }
         self.compute_addr(X16, rn, byte_off)
         self.str_fp_uoff(vt, X16, 0, is64)
@@ -1009,20 +729,16 @@ impl CodeBuf {
     // Unscaled signed imm9 loads/stores (`LDUR`/`STUR`, -256..255 bytes), preserving `rt` and `rn`.
     pub fn try_ldur_i9(self, rt: Reg, rn: Reg, byte_off: i64, width: i64, is_signed: bool) -> Result[void, DirectError] {
         if byte_off >= -256 && byte_off <= 255 {
-            let imm9 = (i64_to_u32(byte_off) & 0x1ff) << 12
-            let op: u32 = if width == 8 { 0xf8400000 }
-                else if width == 4 { if is_signed { 0xb8800000 } else { 0xb8400000 } }
-                else if width == 2 { if is_signed { 0x78800000 } else { 0x78400000 } }
-                else { if is_signed { 0x38800000 } else { 0x38400000 } }
-            self.emit_u32(op | imm9 | (rn.code() << 5) | rt.code())
+            let word = if width == 8 { l1_try(a64_enc_ldr_unscaled(l1_xreg(rt), l1_xreg_sp(rn), byte_off), "ldur x")? }
+                else if width == 4 && !is_signed { l1_try(a64_enc_ldr_unscaled(l1_wreg(rt), l1_xreg_sp(rn), byte_off), "ldur w")? }
+                else if width == 4 { l1_try(a64_enc_mem_unscaled(rt.code(), l1_xreg_sp(rn).code(), byte_off, 0xb8800000), "ldursw")? }
+                else if width == 2 { l1_try(a64_enc_mem_unscaled(rt.code(), l1_xreg_sp(rn).code(), byte_off, if is_signed { 0x78800000 } else { 0x78400000 }), "ldur h")? }
+                else { l1_try(a64_enc_mem_unscaled(rt.code(), l1_xreg_sp(rn).code(), byte_off, if is_signed { 0x38800000 } else { 0x38400000 }), "ldur b")? }
+            self.emit_u32(word)
             return Ok(void)
         }
-        let addr = if !rt.eq(XZR) && !rt.eq(rn) {
-            rt
-        } else {
-            let Some(s) = pick_scratch_excluding(rt, rn, rn) else {
-                return Err(DirectError.Encode("no free scratch register for ldur_i9 fallback"))
-            }
+        let addr = if !rt.eq(XZR) && !rt.eq(rn) { rt } else {
+            let Some(s) = pick_scratch_excluding(rt, rn, rn) else { return Err(DirectError.Encode("no free scratch register for ldur_i9 fallback")) }
             s
         }
         self.try_compute_addr(addr, rn, byte_off)?
@@ -1032,37 +748,20 @@ impl CodeBuf {
 
     pub fn try_stur_i9(self, rt: Reg, rn: Reg, byte_off: i64, width: i64) -> Result[void, DirectError] {
         if byte_off >= -256 && byte_off <= 255 {
-            let imm9 = (i64_to_u32(byte_off) & 0x1ff) << 12
-            let op: u32 = if width == 8 { 0xf8000000 }
-                else if width == 4 { 0xb8000000 }
-                else if width == 2 { 0x78000000 }
-                else { 0x38000000 }
-            self.emit_u32(op | imm9 | (rn.code() << 5) | rt.code())
+            let word = if width == 8 { l1_try(a64_enc_str_unscaled(l1_xreg(rt), l1_xreg_sp(rn), byte_off), "stur x")? }
+                else if width == 4 { l1_try(a64_enc_str_unscaled(l1_wreg(rt), l1_xreg_sp(rn), byte_off), "stur w")? }
+                else { l1_try(a64_enc_mem_unscaled(rt.code(), l1_xreg_sp(rn).code(), byte_off, if width == 2 { 0x78000000 } else { 0x38000000 }), "stur")? }
+            self.emit_u32(word)
             return Ok(void)
         }
-        let Some(addr) = pick_scratch_excluding(rt, rn, rn) else {
-            return Err(DirectError.Encode("no free scratch register for stur_i9 fallback"))
-        }
+        let Some(addr) = pick_scratch_excluding(rt, rn, rn) else { return Err(DirectError.Encode("no free scratch register for stur_i9 fallback")) }
         self.try_compute_addr(addr, rn, byte_off)?
-        let op: u32 = if width == 8 { 0xf9000000 }
-            else if width == 4 { 0xb9000000 }
-            else if width == 2 { 0x79000000 }
-            else { 0x39000000 }
-        self.emit_u32(op | (addr.code() << 5) | rt.code())
+        self.emit_u32(l1_str_uoff_word(rt, addr, 0, width))
         return Ok(void)
     }
 
-    pub fn ldur_i9(self, rt: Reg, rn: Reg, byte_off: i64, width: i64, is_signed: bool) {
-        self.try_ldur_i9(rt, rn, byte_off, width, is_signed) catch e {
-            assert_msg(false, e.message())
-        }
-    }
-
-    pub fn stur_i9(self, rt: Reg, rn: Reg, byte_off: i64, width: i64) {
-        self.try_stur_i9(rt, rn, byte_off, width) catch e {
-            assert_msg(false, e.message())
-        }
-    }
+    pub fn ldur_i9(self, rt: Reg, rn: Reg, byte_off: i64, width: i64, is_signed: bool) { self.try_ldur_i9(rt, rn, byte_off, width, is_signed) catch e { assert_msg(false, e.message()) } }
+    pub fn stur_i9(self, rt: Reg, rn: Reg, byte_off: i64, width: i64) { self.try_stur_i9(rt, rn, byte_off, width) catch e { assert_msg(false, e.message()) } }
 
     // Compute `rd = rn + byte_off` safely even when `rn == SP` or `rd == SP`.
     pub fn try_compute_addr(self, rd: Reg, rn: Reg, byte_off: i64) -> Result[void, DirectError] {
@@ -1070,128 +769,85 @@ impl CodeBuf {
             if rd.eq(SP) || rn.eq(SP) { self.mov_sp_reg(rd, rn) } else { self.mov_reg(rd, rn, true) }
             return Ok(void)
         }
-        if byte_off > 0 && byte_off <= 0xffffff {
-            self.try_add_imm(rd, rn, i64_to_u32(byte_off), false, true)?
-            return Ok(void)
-        }
-        if byte_off < 0 && byte_off >= -0xffffff {
-            self.try_sub_imm(rd, rn, i64_to_u32(-byte_off), false, true)?
-            return Ok(void)
-        }
+        if byte_off > 0 && byte_off <= 0xffffff { self.try_add_imm(rd, rn, i64_to_u32(byte_off), false, true)?; return Ok(void) }
+        if byte_off < 0 && byte_off >= -0xffffff { self.try_sub_imm(rd, rn, i64_to_u32(-byte_off), false, true)?; return Ok(void) }
         let sp_involved = rd.eq(SP) || rn.eq(SP)
-        let tmp = if !rd.eq(rn) && !rd.eq(SP) {
-            rd
-        } else {
-            let Some(s) = pick_scratch_excluding(rd, rn, SP) else {
-                return Err(DirectError.Encode("no free scratch register for compute_addr"))
-            }
+        let tmp = if !rd.eq(rn) && !rd.eq(SP) { rd } else {
+            let Some(s) = pick_scratch_excluding(rd, rn, SP) else { return Err(DirectError.Encode("no free scratch register for compute_addr")) }
             s
         }
         self.mov_imm64(tmp, byte_off)
-        if sp_involved {
-            self.add_ext_sp(rd, rn, tmp)
-        } else {
-            self.add_reg(rd, rn, tmp, true)
-        }
+        if sp_involved { self.add_ext_sp(rd, rn, tmp) } else { self.add_reg(rd, rn, tmp, true) }
         return Ok(void)
     }
 
-    pub fn compute_addr(self, rd: Reg, rn: Reg, byte_off: i64) {
-        self.try_compute_addr(rd, rn, byte_off) catch e {
-            assert_msg(false, e.message())
-        }
-    }
+    pub fn compute_addr(self, rd: Reg, rn: Reg, byte_off: i64) { self.try_compute_addr(rd, rn, byte_off) catch e { assert_msg(false, e.message()) } }
 
     // --- Branches, Calls & Symbolic Relocations ---
     pub fn b_label(self, label_id: u32) {
         let off = self.buf.len()
-        self.emit_u32(0x14000000)
-        self.fixups.push(BranchFixup {
-            inst_off: off, label_id: label_id, kind: FixupKind.Branch26, cond_or_reg: 0, is64: true,
-        })
+        self.emit_u32(a64_enc_b_placeholder())
+        self.fixups.push(BranchFixup { inst_off: off, label_id: label_id, kind: FixupKind.Branch26, cond_or_reg: 0, is64: true })
     }
-
     pub fn b_cond_label(self, cond: Cond, label_id: u32) {
         let off = self.buf.len()
-        self.emit_u32(0x54000000 | cond.code())
-        self.fixups.push(BranchFixup {
-            inst_off: off, label_id: label_id, kind: FixupKind.CondBranch19, cond_or_reg: cond.code(), is64: true,
-        })
+        self.emit_u32(a64_enc_b_cond_placeholder(l1_cond(cond)))
+        self.fixups.push(BranchFixup { inst_off: off, label_id: label_id, kind: FixupKind.CondBranch19, cond_or_reg: cond.code(), is64: true })
     }
-
     pub fn cbz_label(self, rt: Reg, label_id: u32, is64: bool) {
         let off = self.buf.len()
-        self.emit_u32(sf_bit(is64) | 0x34000000 | rt.code())
-        self.fixups.push(BranchFixup {
-            inst_off: off, label_id: label_id, kind: FixupKind.Cbz19, cond_or_reg: rt.code(), is64: is64,
-        })
+        self.emit_u32(l1_cbz_word(rt.code(), is64))
+        self.fixups.push(BranchFixup { inst_off: off, label_id: label_id, kind: FixupKind.Cbz19, cond_or_reg: rt.code(), is64: is64 })
     }
-
     pub fn cbnz_label(self, rt: Reg, label_id: u32, is64: bool) {
         let off = self.buf.len()
-        self.emit_u32(sf_bit(is64) | 0x35000000 | rt.code())
-        self.fixups.push(BranchFixup {
-            inst_off: off, label_id: label_id, kind: FixupKind.Cbnz19, cond_or_reg: rt.code(), is64: is64,
-        })
+        self.emit_u32(l1_cbnz_word(rt.code(), is64))
+        self.fixups.push(BranchFixup { inst_off: off, label_id: label_id, kind: FixupKind.Cbnz19, cond_or_reg: rt.code(), is64: is64 })
     }
-
     pub fn b_sym_jump26(self, sym_id: u32) {
         let off = self.base_offset + self.buf.len()
-        self.emit_u32(0x14000000)
+        self.emit_u32(a64_enc_b_placeholder())
         self.relocs.push(ObjRelocEntry { offset: off, sym_id: sym_id, kind: ObjRelocKind.Arm64Jump26, addend: 0 })
     }
-
     pub fn bl_sym(self, sym_id: u32) {
         let off = self.base_offset + self.buf.len()
-        self.emit_u32(0x94000000)
+        self.emit_u32(a64_enc_bl_placeholder())
         self.relocs.push(ObjRelocEntry { offset: off, sym_id: sym_id, kind: ObjRelocKind.Arm64Branch26, addend: 0 })
     }
-
-    pub fn blr_reg(self, rn: Reg) {
-        self.emit_u32(0xd63f0000 | (rn.code() << 5))
-    }
-
+    pub fn blr_reg(self, rn: Reg) { self.emit_u32(l1_must(a64_enc_blr(l1_xreg(rn)))) }
     pub fn adrp_add_sym(self, rd: Reg, sym_id: u32, addend: i64) {
         let off_page = self.base_offset + self.buf.len()
-        self.emit_u32(0x90000000 | rd.code())
+        self.emit_u32(l1_must(a64_enc_adrp_placeholder(l1_xreg(rd))))
         self.relocs.push(ObjRelocEntry { offset: off_page, sym_id: sym_id, kind: ObjRelocKind.Arm64Page21, addend: addend })
         let off_lo = self.base_offset + self.buf.len()
-        self.add_imm(rd, rd, 0, false, true)
+        self.emit_u32(l1_must(a64_enc_add_imm(l1_xreg_sp(rd), l1_xreg_sp(rd), 0)))
         self.relocs.push(ObjRelocEntry { offset: off_lo, sym_id: sym_id, kind: ObjRelocKind.Arm64PageOff12, addend: addend })
     }
-
     pub fn adrp_got_page(self, rd: Reg, sym_id: u32, addend: i64) {
         let off_page = self.base_offset + self.buf.len()
-        self.emit_u32(0x90000000 | rd.code())
+        self.emit_u32(l1_must(a64_enc_adrp_placeholder(l1_xreg(rd))))
         self.relocs.push(ObjRelocEntry { offset: off_page, sym_id: sym_id, kind: ObjRelocKind.Arm64AdrGotPage, addend: addend })
     }
-
     pub fn ldr_x_got_lo12(self, rd: Reg, rn: Reg, sym_id: u32, addend: i64) {
         let off_lo = self.base_offset + self.buf.len()
-        self.emit_u32(0xf9400000 | (rn.code() << 5) | rd.code())
+        self.emit_u32(l1_must(a64_enc_ldr_scaled(l1_xreg(rd), l1_xreg_sp(rn), 0)))
         self.relocs.push(ObjRelocEntry { offset: off_lo, sym_id: sym_id, kind: ObjRelocKind.Arm64Ld64GotLo12Nc, addend: addend })
     }
-
     pub fn adrp_ldr_got_sym(self, rd: Reg, sym_id: u32, addend: i64) {
         self.adrp_got_page(rd, sym_id, addend)
         self.ldr_x_got_lo12(rd, rd, sym_id, addend)
     }
 
-    // Bounded linear branch relaxation + O(k) in-place patching.
-    // Any conditional branch (`b.cond`/`cbz`/`cbnz`) whose target exceeds ±1 MiB (imm19)
-    // is expanded in place to an inverted short branch over an unconditional `b` (±128 MiB).
-    // Returns the number of relaxed conditional branches.
+    // Bounded linear branch relaxation + O(k) in-place patching via L1 `fixup_a64_b26/b19`.
     pub fn patch_branches(self) -> Result[void, DirectError] {
         let empty = DomainVec[i64].new()
         defer empty.drop()
         let _ = self.patch_branches_shifting(empty)?
         return Ok(void)
     }
-
     pub fn patch_branches_shifting(self, pc_locs: DomainVec[i64]) -> Result[i64, DirectError] {
         return self.patch_branches_with_cap(pc_locs, MAX_BRANCH_RELAX_PASSES)
     }
-
     pub fn patch_branches_with_cap(self, pc_locs: DomainVec[i64], max_expansions: i64) -> Result[i64, DirectError] {
         let mut total_relaxed: i64 = 0
         let mut pass: i64 = 0
@@ -1206,19 +862,12 @@ impl CodeBuf {
             let mut prev_off: i64 = -1
             for i in 0..nfix {
                 let fx = self.fixups.index_get(i)
-                if fx.inst_off < prev_off {
-                    expand.drop()
-                    return Err(DirectError.Encode("unsorted branch fixups"))
-                }
+                if fx.inst_off < prev_off { expand.drop(); return Err(DirectError.Encode("unsorted branch fixups")) }
                 prev_off = fx.inst_off
                 let lidx = u32_to_i64(fx.label_id)
-                if lidx < 0 || lidx >= nlbl {
-                    expand.drop()
-                    return Err(DirectError.Encode("branch fixup label out of range"))
-                }
+                if lidx < 0 || lidx >= nlbl { expand.drop(); return Err(DirectError.Encode("branch fixup label out of range")) }
                 let Some(target_i32) = self.labels.index_get(lidx) else {
-                    expand.drop()
-                    return Err(DirectError.Encode("unbound branch label " + fmt_i64(lidx)))
+                    expand.drop(); return Err(DirectError.Encode("unbound branch label " + fmt_i64(lidx)))
                 }
                 let delta = (builtin.to[i64](target_i32) - fx.inst_off) / 4
                 let needs_relax = match fx.kind {
@@ -1228,24 +877,14 @@ impl CodeBuf {
                 expand.push(needs_relax)
                 if needs_relax { num_expand += 1 }
             }
-            if num_expand == 0 {
-                expand.drop()
-                converged = true
-                break
-            }
-            if pass >= max_expansions {
-                expand.drop()
-                return Err(DirectError.Fallback("branch relaxation iteration cap exceeded"))
-            }
+            if num_expand == 0 { expand.drop(); converged = true; break }
+            if pass >= max_expansions { expand.drop(); return Err(DirectError.Fallback("branch relaxation iteration cap exceeded")) }
             let exp_offs = DomainVec[i64].with_capacity(num_expand)
             for i in 0..nfix {
-                if expand.index_get(i) {
-                    exp_offs.push(self.fixups.index_get(i).inst_off)
-                }
+                if expand.index_get(i) { exp_offs.push(self.fixups.index_get(i).inst_off) }
             }
             let new_buf = DomainBytes.owned_with_capacity(self.buf.len() + num_expand * 4) catch {
-                exp_offs.drop(); expand.drop()
-                return Err(DirectError.Encode("oom relaxed code buffer"))
+                exp_offs.drop(); expand.drop(); return Err(DirectError.Encode("oom relaxed code buffer"))
             }
             let mut cursor: i64 = 0
             let mut shifted: i64 = 0
@@ -1254,25 +893,16 @@ impl CodeBuf {
                 let mut fx = fx_mut.index_get(i)
                 if expand.index_get(i) {
                     new_buf.append_range(self.buf, cursor, fx.inst_off) catch {
-                        new_buf.drop(); exp_offs.drop(); expand.drop()
-                        return Err(DirectError.Encode("oom relaxed code slice"))
+                        new_buf.drop(); exp_offs.drop(); expand.drop(); return Err(DirectError.Encode("oom relaxed code slice"))
                     }
                     let inv_inst: u32 = match fx.kind {
-                        FixupKind.CondBranch19 => 0x54000040 | (fx.cond_or_reg ^ 1),
-                        FixupKind.Cbz19 => sf_bit(fx.is64) | 0x35000000 | 0x40 | fx.cond_or_reg,
-                        FixupKind.Cbnz19 => sf_bit(fx.is64) | 0x34000000 | 0x40 | fx.cond_or_reg,
-                        FixupKind.Branch26 => 0xd503201f,
+                        FixupKind.CondBranch19 => l1_must(fixup_a64_b19(a64_enc_b_cond_placeholder(l1_cond_from_code(fx.cond_or_reg).invert()), 0, 8)),
+                        FixupKind.Cbz19 => l1_must(fixup_a64_b19(l1_cbnz_word(fx.cond_or_reg, fx.is64), 0, 8)),
+                        FixupKind.Cbnz19 => l1_must(fixup_a64_b19(l1_cbz_word(fx.cond_or_reg, fx.is64), 0, 8)),
+                        FixupKind.Branch26 => a64_enc_nop(),
                     }
-                    let v = builtin.to[u64](inv_inst)
-                    new_buf.push_byte(builtin.truncate[u8](v)) catch { new_buf.drop(); exp_offs.drop(); expand.drop(); return Err(DirectError.Encode("oom relaxed branch")) }
-                    new_buf.push_byte(builtin.truncate[u8](v >> 8)) catch { new_buf.drop(); exp_offs.drop(); expand.drop(); return Err(DirectError.Encode("oom relaxed branch")) }
-                    new_buf.push_byte(builtin.truncate[u8](v >> 16)) catch { new_buf.drop(); exp_offs.drop(); expand.drop(); return Err(DirectError.Encode("oom relaxed branch")) }
-                    new_buf.push_byte(builtin.truncate[u8](v >> 24)) catch { new_buf.drop(); exp_offs.drop(); expand.drop(); return Err(DirectError.Encode("oom relaxed branch")) }
-                    // Placeholder for unconditional B target (±128 MiB).
-                    new_buf.push_byte(0) catch { new_buf.drop(); exp_offs.drop(); expand.drop(); return Err(DirectError.Encode("oom relaxed b")) }
-                    new_buf.push_byte(0) catch { new_buf.drop(); exp_offs.drop(); expand.drop(); return Err(DirectError.Encode("oom relaxed b")) }
-                    new_buf.push_byte(0) catch { new_buf.drop(); exp_offs.drop(); expand.drop(); return Err(DirectError.Encode("oom relaxed b")) }
-                    new_buf.push_byte(0x14) catch { new_buf.drop(); exp_offs.drop(); expand.drop(); return Err(DirectError.Encode("oom relaxed b")) }
+                    push_word(new_buf, inv_inst, "oom relaxed branch") catch err { new_buf.drop(); exp_offs.drop(); expand.drop(); return Err(err) }
+                    push_word(new_buf, a64_enc_b_placeholder(), "oom relaxed b") catch err { new_buf.drop(); exp_offs.drop(); expand.drop(); return Err(err) }
                     let new_branch_off = fx.inst_off + shifted + 4
                     cursor = fx.inst_off + 4
                     shifted += 4
@@ -1287,17 +917,14 @@ impl CodeBuf {
                 }
             }
             new_buf.append_range(self.buf, cursor, self.buf.len()) catch {
-                new_buf.drop(); exp_offs.drop(); expand.drop()
-                return Err(DirectError.Encode("oom relaxed code tail"))
+                new_buf.drop(); exp_offs.drop(); expand.drop(); return Err(DirectError.Encode("oom relaxed code tail"))
             }
             self.buf.clear()
             self.buf.append_bytes(new_buf) catch {
-                new_buf.drop(); exp_offs.drop(); expand.drop()
-                return Err(DirectError.Encode("oom relaxed code commit"))
+                new_buf.drop(); exp_offs.drop(); expand.drop(); return Err(DirectError.Encode("oom relaxed code commit"))
             }
             new_buf.drop()
             expand.drop()
-            // Shift label offsets strictly past each expanded branch.
             let mut lbl_mut = self.labels
             let mut ei: i64 = 0
             for li in 0..nlbl {
@@ -1305,136 +932,86 @@ impl CodeBuf {
                     let old_off = builtin.to[i64](off_i32)
                     let mut extra: i64 = 0
                     ei = 0
-                    while ei < num_expand && exp_offs.index_get(ei) < old_off {
-                        extra += 4
-                        ei += 1
-                    }
-                    if extra > 0 {
-                        lbl_mut.index_set(li, Some(builtin.truncate[i32](old_off + extra)))
-                    }
+                    while ei < num_expand && exp_offs.index_get(ei) < old_off { extra += 4; ei += 1 }
+                    if extra > 0 { lbl_mut.index_set(li, Some(builtin.truncate[i32](old_off + extra))) }
                 }
             }
-            // Shift relocations strictly past each expanded branch.
             let mut rel_mut = self.relocs
             for ri in 0..nrel {
                 let mut rel = rel_mut.index_get(ri)
                 let roff = rel.offset - self.base_offset
                 let mut extra: i64 = 0
                 ei = 0
-                while ei < num_expand && exp_offs.index_get(ei) < roff {
-                    extra += 4
-                    ei += 1
-                }
-                if extra > 0 {
-                    rel.offset += extra
-                    rel_mut.index_set(ri, rel)
-                }
+                while ei < num_expand && exp_offs.index_get(ei) < roff { extra += 4; ei += 1 }
+                if extra > 0 { rel.offset += extra; rel_mut.index_set(ri, rel) }
             }
-            // Shift caller-supplied code-relative PCs (e.g. frame events / debug line PCs).
             let mut pcs_mut = pc_locs
             for pi in 0..npcs {
                 let old_pc = pcs_mut.index_get(pi)
                 let mut extra: i64 = 0
                 ei = 0
-                while ei < num_expand && exp_offs.index_get(ei) < old_pc {
-                    extra += 4
-                    ei += 1
-                }
-                if extra > 0 {
-                    pcs_mut.index_set(pi, old_pc + extra)
-                }
+                while ei < num_expand && exp_offs.index_get(ei) < old_pc { extra += 4; ei += 1 }
+                if extra > 0 { pcs_mut.index_set(pi, old_pc + extra) }
             }
             exp_offs.drop()
             total_relaxed += num_expand
             pass += 1
         }
-        if !converged {
-            return Err(DirectError.Fallback("branch relaxation iteration cap exceeded"))
-        }
+        if !converged { return Err(DirectError.Fallback("branch relaxation iteration cap exceeded")) }
         for i in 0..nfix {
             let fx = self.fixups.index_get(i)
             let lidx = u32_to_i64(fx.label_id)
-            let Some(target_i32) = self.labels.index_get(lidx) else {
-                return Err(DirectError.Encode("unbound branch label " + fmt_i64(lidx)))
+            let Some(target_i32) = self.labels.index_get(lidx) else { return Err(DirectError.Encode("unbound branch label " + fmt_i64(lidx))) }
+            let pc = builtin.bitcast[u64](fx.inst_off)
+            let target = builtin.bitcast[u64](builtin.to[i64](target_i32))
+            let patched = match fx.kind {
+                FixupKind.Branch26 => l1_try(fixup_a64_b26(a64_enc_b_placeholder(), pc, target), "branch26 range overflow")?,
+                FixupKind.CondBranch19 => l1_try(fixup_a64_b19(a64_enc_b_cond_placeholder(l1_cond_from_code(fx.cond_or_reg)), pc, target), "b.cond19 range overflow")?,
+                FixupKind.Cbz19 => l1_try(fixup_a64_b19(l1_cbz_word(fx.cond_or_reg, fx.is64), pc, target), "cbz19 range overflow")?,
+                FixupKind.Cbnz19 => l1_try(fixup_a64_b19(l1_cbnz_word(fx.cond_or_reg, fx.is64), pc, target), "cbnz19 range overflow")?,
             }
-            let delta = (builtin.to[i64](target_i32) - fx.inst_off) / 4
-            match fx.kind {
-                FixupKind.Branch26 => {
-                    if delta < -33554432 || delta > 33554431 {
-                        return Err(DirectError.Fallback("branch26 range overflow"))
-                    }
-                    self.patch_u32(fx.inst_off, 0x14000000 | (i64_to_u32(delta) & 0x03ffffff))
-                },
-                FixupKind.CondBranch19 => {
-                    if delta < -262144 || delta > 262143 {
-                        return Err(DirectError.Fallback("b.cond19 range overflow"))
-                    }
-                    self.patch_u32(fx.inst_off, 0x54000000 | ((i64_to_u32(delta) & 0x7ffff) << 5) | fx.cond_or_reg)
-                },
-                FixupKind.Cbz19 => {
-                    if delta < -262144 || delta > 262143 {
-                        return Err(DirectError.Fallback("cbz19 range overflow"))
-                    }
-                    self.patch_u32(fx.inst_off, sf_bit(fx.is64) | 0x34000000 | ((i64_to_u32(delta) & 0x7ffff) << 5) | fx.cond_or_reg)
-                },
-                FixupKind.Cbnz19 => {
-                    if delta < -262144 || delta > 262143 {
-                        return Err(DirectError.Fallback("cbnz19 range overflow"))
-                    }
-                    self.patch_u32(fx.inst_off, sf_bit(fx.is64) | 0x35000000 | ((i64_to_u32(delta) & 0x7ffff) << 5) | fx.cond_or_reg)
-                },
-            }
+            self.patch_u32(fx.inst_off, patched)
         }
         return Ok(total_relaxed)
     }
 
     // --- Scalar Floating Point (s0..s7 / d0..d7) ---
-    pub fn fadd(self, vd: FReg, vn: FReg, vm: FReg, is64: bool) {
-        self.emit_u32(0x1e202800 | ftype_bit(is64) | (vm.code() << 16) | (vn.code() << 5) | vd.code())
-    }
-    pub fn fsub(self, vd: FReg, vn: FReg, vm: FReg, is64: bool) {
-        self.emit_u32(0x1e203800 | ftype_bit(is64) | (vm.code() << 16) | (vn.code() << 5) | vd.code())
-    }
-    pub fn fmul(self, vd: FReg, vn: FReg, vm: FReg, is64: bool) {
-        self.emit_u32(0x1e200800 | ftype_bit(is64) | (vm.code() << 16) | (vn.code() << 5) | vd.code())
-    }
-    pub fn fdiv(self, vd: FReg, vn: FReg, vm: FReg, is64: bool) {
-        self.emit_u32(0x1e201800 | ftype_bit(is64) | (vm.code() << 16) | (vn.code() << 5) | vd.code())
-    }
-    pub fn fneg(self, vd: FReg, vn: FReg, is64: bool) {
-        self.emit_u32(0x1e214000 | ftype_bit(is64) | (vn.code() << 5) | vd.code())
-    }
+    pub fn fadd(self, vd: FReg, vn: FReg, vm: FReg, is64: bool) { self.emit_u32(if is64 { l1_must(a64_enc_fadd(l1_vreg(vd), l1_vreg(vn), l1_vreg(vm))) } else { l1_must(a64_enc_fadd_f32(l1_vreg(vd), l1_vreg(vn), l1_vreg(vm))) }) }
+    pub fn fsub(self, vd: FReg, vn: FReg, vm: FReg, is64: bool) { self.emit_u32(if is64 { l1_must(a64_enc_fsub(l1_vreg(vd), l1_vreg(vn), l1_vreg(vm))) } else { l1_must(a64_enc_fsub_f32(l1_vreg(vd), l1_vreg(vn), l1_vreg(vm))) }) }
+    pub fn fmul(self, vd: FReg, vn: FReg, vm: FReg, is64: bool) { self.emit_u32(if is64 { l1_must(a64_enc_fmul(l1_vreg(vd), l1_vreg(vn), l1_vreg(vm))) } else { l1_must(a64_enc_fmul_f32(l1_vreg(vd), l1_vreg(vn), l1_vreg(vm))) }) }
+    pub fn fdiv(self, vd: FReg, vn: FReg, vm: FReg, is64: bool) { self.emit_u32(if is64 { l1_must(a64_enc_fdiv(l1_vreg(vd), l1_vreg(vn), l1_vreg(vm))) } else { l1_must(a64_enc_fdiv_f32(l1_vreg(vd), l1_vreg(vn), l1_vreg(vm))) }) }
+    pub fn fneg(self, vd: FReg, vn: FReg, is64: bool) { self.emit_u32(l1_must(a64_enc_fneg(l1_vreg(vd), l1_vreg(vn), is64))) }
     pub fn fmov_reg(self, vd: FReg, vn: FReg, is64: bool) {
         if vd.eq(vn) { return }
-        self.emit_u32(0x1e204000 | ftype_bit(is64) | (vn.code() << 5) | vd.code())
+        self.emit_u32(if is64 { l1_must(a64_enc_fmov(l1_vreg(vd), l1_vreg(vn))) } else { l1_must(a64_enc_fmov_f32(l1_vreg(vd), l1_vreg(vn))) })
     }
-    pub fn fcmp(self, vn: FReg, vm: FReg, is64: bool) {
-        self.emit_u32(0x1e202000 | ftype_bit(is64) | (vm.code() << 16) | (vn.code() << 5))
-    }
-    pub fn fcvt_s_to_d(self, vd: FReg, vn: FReg) {
-        self.emit_u32(0x1e22c000 | (vn.code() << 5) | vd.code())
-    }
-    pub fn fcvt_d_to_s(self, vd: FReg, vn: FReg) {
-        self.emit_u32(0x1e624000 | (vn.code() << 5) | vd.code())
-    }
+    pub fn fcmp(self, vn: FReg, vm: FReg, is64: bool) { self.emit_u32(if is64 { l1_must(a64_enc_fcmp(l1_vreg(vn), l1_vreg(vm))) } else { l1_must(a64_enc_fcmp_f32(l1_vreg(vn), l1_vreg(vm))) }) }
+    pub fn fcvt_s_to_d(self, vd: FReg, vn: FReg) { self.emit_u32(l1_must(a64_enc_fcvt_s_to_d(l1_vreg(vd), l1_vreg(vn)))) }
+    pub fn fcvt_d_to_s(self, vd: FReg, vn: FReg) { self.emit_u32(l1_must(a64_enc_fcvt_d_to_s(l1_vreg(vd), l1_vreg(vn)))) }
     pub fn scvtf(self, vd: FReg, rn: Reg, int64: bool, fp64: bool) {
-        self.emit_u32(sf_bit(int64) | 0x1e220000 | ftype_bit(fp64) | (rn.code() << 5) | vd.code())
+        let d = l1_vreg(vd)
+        self.emit_u32(if int64 { if fp64 { l1_must(a64_enc_scvtf(d, l1_xreg(rn))) } else { l1_must(a64_enc_scvtf_f32(d, l1_xreg(rn))) } }
+            else { if fp64 { l1_must(a64_enc_scvtf(d, l1_wreg(rn))) } else { l1_must(a64_enc_scvtf_f32(d, l1_wreg(rn))) } })
     }
     pub fn ucvtf(self, vd: FReg, rn: Reg, int64: bool, fp64: bool) {
-        self.emit_u32(sf_bit(int64) | 0x1e230000 | ftype_bit(fp64) | (rn.code() << 5) | vd.code())
+        let d = l1_vreg(vd)
+        self.emit_u32(if int64 { l1_must(a64_enc_ucvtf(d, l1_xreg(rn), fp64)) } else { l1_must(a64_enc_ucvtf(d, l1_wreg(rn), fp64)) })
     }
     pub fn fcvtzs(self, rd: Reg, vn: FReg, int64: bool, fp64: bool) {
-        self.emit_u32(sf_bit(int64) | 0x1e380000 | ftype_bit(fp64) | (vn.code() << 5) | rd.code())
+        let n = l1_vreg(vn)
+        self.emit_u32(if int64 { if fp64 { l1_must(a64_enc_fcvtzs(l1_xreg(rd), n)) } else { l1_must(a64_enc_fcvtzs_f32(l1_xreg(rd), n)) } }
+            else { if fp64 { l1_must(a64_enc_fcvtzs(l1_wreg(rd), n)) } else { l1_must(a64_enc_fcvtzs_f32(l1_wreg(rd), n)) } })
     }
     pub fn fcvtzu(self, rd: Reg, vn: FReg, int64: bool, fp64: bool) {
-        self.emit_u32(sf_bit(int64) | 0x1e390000 | ftype_bit(fp64) | (vn.code() << 5) | rd.code())
+        let n = l1_vreg(vn)
+        self.emit_u32(if int64 { l1_must(a64_enc_fcvtzu(l1_xreg(rd), n, fp64)) } else { l1_must(a64_enc_fcvtzu(l1_wreg(rd), n, fp64)) })
     }
     pub fn fmov_gp_to_fp(self, vd: FReg, rn: Reg, is64: bool) {
-        let base: u32 = if is64 { 0x9e670000 } else { 0x1e270000 }
-        self.emit_u32(base | (rn.code() << 5) | vd.code())
+        let d = l1_vreg(vd)
+        self.emit_u32(if is64 { l1_must(a64_enc_fmov_gp_to_fp(d, l1_xreg(rn), true)) } else { l1_must(a64_enc_fmov_gp_to_fp(d, l1_wreg(rn), false)) })
     }
     pub fn fmov_fp_to_gp(self, rd: Reg, vn: FReg, is64: bool) {
-        let base: u32 = if is64 { 0x9e660000 } else { 0x1e260000 }
-        self.emit_u32(base | (vn.code() << 5) | rd.code())
+        let n = l1_vreg(vn)
+        self.emit_u32(if is64 { l1_must(a64_enc_fmov_fp_to_gp(l1_xreg(rd), n, true)) } else { l1_must(a64_enc_fmov_fp_to_gp(l1_wreg(rd), n, false)) })
     }
 }
