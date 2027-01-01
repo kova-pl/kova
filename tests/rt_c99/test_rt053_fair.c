@@ -142,6 +142,37 @@ static void teardown(fixture_t* f) {
     }
 }
 
+#ifdef KOVA_RT_TEST_HOOKS
+static void remote_due(ws_worker_t* w, uint64_t now) {
+    CHECK(now && w->precise.next_ns == 1);
+    w->precise.next_ns = UINT64_MAX;
+}
+
+static void idle_clocks(void) {
+    fixture_t f = {0};
+    setup(&f);
+    ready_task_t task = {.group = f.g};
+    kova_run_lease_t lease;
+    CHECK(kova_fair_ingest(f.w, &task, 1));
+    CHECK(kova_fair_take(f.w, 1, &lease) == &task);
+    kova_fair_finish(f.w, &lease, 2, 1);
+    kova_worker_timer_hooks(f.w)->dispatch_due = remote_due;
+    f.w->precise.next_ns = UINT64_MAX;
+    kova_sched_clock_counts = (kova_sched_clock_counts_t){0};
+    for (unsigned i = 0; i < 1024; ++i) {
+        CHECK(kova_sched_test_tick_worker(f.w) == UINT64_MAX);
+        CHECK(!kova_fair_pick_now(f.w, NULL));
+        CHECK(!kova_worker_deadline(f.w, 0, 0));
+    }
+    CHECK(!kova_sched_clock_counts.wall && !kova_sched_clock_counts.cpu);
+    f.w->precise.next_ns = 1;
+    CHECK(kova_worker_deadline(f.w, 0, 0) == 1);
+    CHECK(kova_sched_test_tick_worker(f.w) == UINT64_MAX);
+    CHECK(f.w->precise.next_ns == UINT64_MAX && kova_sched_clock_counts.wall == 1);
+    teardown(&f);
+}
+#endif
+
 static void hierarchy(void) {
     fixture_t f = {0};
     setup(&f);
@@ -647,6 +678,9 @@ static void first_poll_under_backlog(bool precise) {
 }
 
 int main(void) {
+#ifdef KOVA_RT_TEST_HOOKS
+    idle_clocks();
+#endif
     first_poll_under_backlog(false);
     if (kova_pal_timer_capability() == KOVA_NANOSECOND_WAIT) first_poll_under_backlog(true);
     lifo_lease();

@@ -655,10 +655,11 @@ static void unpublish_empty(fair_pool_t* p, local_t* l) {
     atomic_store_explicit(&src->published_groups, src->count, memory_order_relaxed);
 }
 
-static ready_task_t* take(ws_worker_t* w, uint64_t now, kova_run_lease_t* out, bool* stolen) {
+static ready_task_t* take(ws_worker_t* w, uint64_t now, kova_run_lease_t* out, bool* stolen, bool sample_now) {
     fair_pool_t* p = pool(w);
     if (!p || !atomic_load_explicit(&p->pending, memory_order_acquire)) return NULL;
     if (p->worker[w->index].claim.item) return NULL;
+    if (sample_now) now = kova_sched_sample_wall();
     keel_lightlock_lock(&p->gate);
     ++p->turn;
     local_t* l;
@@ -720,11 +721,15 @@ static ready_task_t* take(ws_worker_t* w, uint64_t now, kova_run_lease_t* out, b
 }
 
 ready_task_t* kova_fair_take(ws_worker_t* w, uint64_t now, kova_run_lease_t* out) {
-    return out ? take(w, now, out, NULL) : NULL;
+    return out ? take(w, now, out, NULL, false) : NULL;
 }
 
 ready_task_t* kova_fair_pick(ws_worker_t* w, uint64_t now, bool* stolen) {
-    return take(w, now, NULL, stolen);
+    return take(w, now, NULL, stolen, false);
+}
+
+ready_task_t* kova_fair_pick_now(ws_worker_t* w, bool* stolen) {
+    return take(w, 0, NULL, stolen, true);
 }
 
 static void account(fair_pool_t* p, claim_t c, uint64_t actual) {

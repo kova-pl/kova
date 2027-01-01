@@ -453,6 +453,11 @@ struct keel_os_sched { admission_t admission; };
  * defaults in rt_sched_extensions.c. Mail is single-consumer per lane.
  * Only the physical owner may take pinned mail or access deque bottom. */
 enum { KEEL_MAIL_STEALABLE, KEEL_MAIL_PINNED };
+ready_task_t* kova_fair_pick_now(ws_worker_t*, bool* stolen);
+#ifdef KOVA_RT_TEST_HOOKS
+uint64_t kova_sched_test_tick_worker(ws_worker_t*);
+#endif
+
 bool kova_sched_mail_init(ws_worker_t* worker);
 void kova_sched_mail_push(ws_worker_t* worker, unsigned lane, keel_sl_task_layout_t* task);
 keel_sl_task_layout_t* kova_sched_mail_try_pop(ws_worker_t* worker, unsigned lane);
