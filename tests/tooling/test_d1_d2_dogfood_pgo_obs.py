@@ -244,6 +244,8 @@ include("{module.as_posix()}")
             self.assertRegex(graph, rf"(?m)^build {target}: phony .*\b{prev}\b")
             rule = graph.split("build CMakeFiles/" + target + " ", 1)[1].split("\n\n", 1)[0]
             self.assertIn("pool = keel_stage1_compile", rule)
+            if stage.startswith("runtime_") or stage in ("train", "opt"):
+                self.assertIn("KOVA_DEBUG_STATIC_RT=1", rule)
             if stage.startswith("runtime_"):
                 self.assertRegex(rule, r"KOVA_RT_LIB=.*kova_rt\.(?:a|lib).*--build")
                 self.assertNotIn("kova-pgo-train", rule)

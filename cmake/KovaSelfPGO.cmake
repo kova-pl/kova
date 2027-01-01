@@ -24,7 +24,10 @@ function(kova_self_pgo)
     set(raw "${root}/compiler.kpgo")
     set(merged "${root}/merged.kpgo")
     set(base "${_keel_public_alias}")
-    set(env ${_keel_stage1_bootstrap_env} ${_kova_public_env}
+    # The planner fingerprints the runtime at --opt=0. Keep Darwin's
+    # debug dylib out of both that map and the self-linked targets.
+    set(static_rt "KOVA_DEBUG_STATIC_RT=1")
+    set(env ${_keel_stage1_bootstrap_env} ${_kova_public_env} "${static_rt}"
         "KOVA_DAEMON=0" "KOVA_CGU_JOBS=2" "KOVA_NO_CACHE=1")
     # Keep the entry relative to the query root, just like the regular
     # self-link. On Darwin the build directory may be a /tmp alias.
@@ -56,7 +59,7 @@ function(kova_self_pgo)
                 "-DKOVA_PGO_RUNTIME=${mode}" ${profile_args}
             # Build the runtime planner with the ordinary SDK. A compiler-only
             # build does not install runtime archives beside the executable.
-            COMMAND ${_keel_stage1_bootstrap_env} "KOVA_RT_LIB=${normal_runtime}"
+            COMMAND ${_keel_stage1_bootstrap_env} "${static_rt}" "KOVA_RT_LIB=${normal_runtime}"
                 "KOVA_INSTALLED_ROOT=${CMAKE_CURRENT_SOURCE_DIR}" "KOVA_CGU_JOBS=2" "KOVA_DAEMON=0"
                 "${CMAKE_COMMAND}" --build "${dir}" --config Release --parallel 2 --target kova_rt_core_${mode}
             COMMAND "${CMAKE_COMMAND}" -E copy_if_different
