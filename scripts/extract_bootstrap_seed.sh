@@ -215,6 +215,7 @@ import sys
 
 ir = Path(sys.argv[1]).read_text(encoding="utf-8")
 ir = re.sub(r"^target (datalayout|triple) = [^\n]*\n", "", ir, flags=re.M)
+ir = re.sub(r'\s*"(?:target-cpu|target-features|tune-cpu)"(?:="[^"]*")?', "", ir)
 ir = re.sub(r'^[ \t]*(?:tail )?call void asm sideeffect "(?:yield|pause)", ""\(\)[^\n]*\n', "", ir, flags=re.M)
 abi_marker = re.search(r'^(!\d+) = !\{i32 \d+, !"keel\.abi\.fingerprint", [^\n]*\n', ir, re.M)
 if abi_marker:
@@ -273,7 +274,7 @@ if ! (cd "$ROOT_DIR" && \
     KEEL_STD_DIR="$ROOT_DIR/std" \
     KEEL_SOURCE_ROOT="$ROOT_DIR" \
     "$BUILD_DIR/kova-stage2" check compiler/kova_s1.kova \
-        --opt=2 --obs=off --self-link --emit-cbpir="$STAGED_CBPIR" --emit-llvm \
+        --opt=2 --obs=off --self-link --emit-llvm \
     > "$WORK_DIR/stage1-emit.log" 2>&1); then
     tail -n 80 "$WORK_DIR/stage1-emit.log"
     exit 1

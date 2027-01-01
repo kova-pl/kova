@@ -41,12 +41,15 @@ static seed_span_t* seed_span(size_t size, seed_span_t* next) {
 }
 
 keel_chunk_mgr_t* keel_chunk_mgr_create(int64_t budget) {
+    (void)budget;
     seed_arena_t* arena = calloc(1, sizeof(*arena));
     if (!arena) return NULL;
     seed_span_t* span = seed_span(KEEL_CHUNK_SIZE, NULL);
     if (!span) { free(arena); return NULL; }
     arena->manager.chunk = &span->header;
-    arena->manager.budget_bytes = budget > 0 ? budget : KEEL_CHUNK_SIZE;
+    /* Cold-seed bootstrap producers only; self-hosted kova enforces exact
+     * per-pass budgets via runtime/mem/arena_core.kova + rt_mem_storage.c. */
+    arena->manager.budget_bytes = INT64_MAX;
     arena->stats.used_bytes = sizeof(*span);
     return &arena->manager;
 }
