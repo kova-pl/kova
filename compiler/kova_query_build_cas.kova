@@ -52,12 +52,22 @@ import std.text.{parse_i64, copy_string, starts_with}
 import runtime_abi.{host_path_basename}
 
 extern "C" fn kova_obs_emit(event_kind: u16, flags: u16, task_id: u32, loc_id: u32, arg0: u64, arg1: u64) -> void
-extern "C" fn kova_obs_mono_ns() -> u64
 extern "C" fn kova_obs_caller_rva() -> u32
 extern "C" fn kova_obs_ring_mapped_bytes() -> usize
 extern "C" fn kova_obs_ring_acquire_worker(id: u32) -> usize
 extern "C" fn kova_obs_ring_freeze(kind: u32, task: u64, out: usize) -> bool
 extern "C" fn kova_obs_ring_shutdown()
+
+// An explicitly configured recorder can also be owned by the daemon.
+// Guard the producer, including clock reads and argument construction.
+fn kova_obs_recording() -> bool {
+    return unsafe { kova_obs_ring_mapped_bytes() != 0 }
+}
+
+fn kova_obs_mono_ns() -> u64 {
+    if !kova_obs_recording() { return 0 }
+    return builtin.bitcast[u64](unsafe { keel_monotonic_now_ns() })
+}
 
 // Only own the recording when explicitly configured and no host owns a ring.
 pub fn kova_obs_compiler_start() -> bool {
@@ -73,22 +83,25 @@ pub fn kova_obs_compiler_finish(owned: bool) {
 }
 
 pub fn kova_obs_phase_begin(phase: u64, units: i64) -> u64 {
+    if !kova_obs_recording() { return 0 }
     unsafe { kova_obs_emit(0x6001, 0, 0, kova_obs_caller_rva(), phase, builtin.lossy_to[u64](units)) }
-    return unsafe { kova_obs_mono_ns() }
+    return builtin.bitcast[u64](unsafe { keel_monotonic_now_ns() })
 }
 
 pub fn kova_obs_phase_end(phase: u64, start: u64) {
-    let elapsed = unsafe { kova_obs_mono_ns() } - start
+    if start == 0 { return }
+    let elapsed = builtin.bitcast[u64](unsafe { keel_monotonic_now_ns() }) - start
     unsafe { kova_obs_emit(0x6002, 0, 0, kova_obs_caller_rva(), phase, elapsed) }
 }
 
 fn kova_obs_slow_unit(key: String, elapsed: u64) {
-    if elapsed > 5000000 {
+    if elapsed > 5000000 && kova_obs_recording() {
         unsafe { kova_obs_emit(0x6004, 0, 0, kova_obs_caller_rva(), query_hash_fnv64(key), elapsed) }
     }
 }
 
 fn kova_obs_cache_stat(hits: i64, misses: i64) {
+    if !kova_obs_recording() { return }
     unsafe { kova_obs_emit(0x6003, 0, 0, 0, builtin.lossy_to[u64](hits), builtin.lossy_to[u64](misses)) }
 }
 
@@ -505,7 +518,7 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
                 Ok(dt) => {
                     let tag = dt.backend_tag()
                     let err_prefix = dt.error_prefix()
-                    let t_dir0 = unsafe { keel_monotonic_now_ns() }
+                    let t_dir0 = if direct_trace { unsafe { keel_monotonic_now_ns() } } else { 0 }
                     let mut native: Option[NativePlan] = None
                     if let Some(packages) = cfg.packages {
                         let part = packages.get(pkg_name) ?? { return Err("kpgo: missing Direct Native plan") }
@@ -557,7 +570,7 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
     defer { unsafe { kova_llvm_bridge_cgu_destroy(cgu.handle) } }
     let mut lowering = lil_lower_options(backend_opts, cgu.target, is_entry && defines_vtables)
     lowering.package_object = !is_entry
-    let t_low0 = unsafe { keel_monotonic_now_ns() }
+    let t_low0 = if direct_trace { unsafe { keel_monotonic_now_ns() } } else { 0 }
     let typed = qbuild_profile(cfg, pkg_name, shard_fns, is_entry && defines_vtables)?
     defer { if let Some(p) = typed { p.bytes.drop() } }
     let need_opt = lil_cgu_lower_profiled(cgu, lil_bytes_addr(blob), blob.len(), lowering, backend_opts,
@@ -571,16 +584,16 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
             cfg.shared, legacy_spawn, defines_vtables, shard_fns, expected)?
         if lil_cgu_render_ir(cgu)? != lil_cgu_render_ir(replay)? { return Err("TV: object shard differs from replay") }
     }
-    let t_opt0 = unsafe { keel_monotonic_now_ns() }
+    let t_opt0 = if direct_trace { unsafe { keel_monotonic_now_ns() } } else { 0 }
     if need_opt { lil_cgu_optimize(cgu, backend_opts.opt_level, backend_opts.sanitizer)? }
-    let t_obj0 = unsafe { keel_monotonic_now_ns() }
+    let t_obj0 = if direct_trace { unsafe { keel_monotonic_now_ns() } } else { 0 }
     let res = lil_emit_loaded_object(cgu, backend_opts, out_obj_path, storage)
     if res.is_ok() && cfg.validate_pgo {
         let object = qbuild_read_file_bytes(out_obj_path)?
         defer object.drop()
         let _ = stage1_stderr("kpgo-object: " + qbuild_link_content_digest(object) + " plans=" + blake3_hex(cfg.codegen_mode) + "\n")
     }
-    let t_end = unsafe { keel_monotonic_now_ns() }
+    let t_end = if direct_trace { unsafe { keel_monotonic_now_ns() } } else { 0 }
     if res.is_ok() && direct_trace {
         let low_us = (t_opt0 - t_low0) / 1000
         let opt_us = (t_obj0 - t_opt0) / 1000

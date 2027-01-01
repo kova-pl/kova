@@ -3321,7 +3321,8 @@ fn qbuild_stage_run_libraries(libraries: String, output: String, staged: DomainV
 
 fn qbuild_link_native_timed(objects: DomainVec[String], output: String, kind: u32,
                             backend_opts: LilBackendOptions, roots: LilRoots, hot_reload: bool,
-                            timings: HostBuildTimings) -> Result[void, String] {
+                            timings: HostBuildTimings, timed: bool) -> Result[void, String] {
+    if !timed { return qbuild_link_native(objects, output, kind, backend_opts, roots, hot_reload) }
     let started_ns = unsafe { keel_monotonic_now_ns() }
     let result = qbuild_link_native(objects, output, kind, backend_opts, roots, hot_reload)
     host_set_build_timing_metric(timings, 5, (unsafe { keel_monotonic_now_ns() } - started_ns) / 1000)
@@ -3748,7 +3749,7 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
         is_entries.push(is_entry)
     }
 
-    let t_reach0 = unsafe { keel_monotonic_now_ns() }
+    let t_reach0 = if cfg.session.cgu_timings { unsafe { keel_monotonic_now_ns() } } else { 0 }
     // Keep the result in its own region until the last shard has consumed it.
     // Copy errors into the caller's region before unwinding.
     let reach_region = ScopeArena.new_package("qbuild.reachability")
@@ -3756,8 +3757,8 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
         cbpir_compute_whole_program_reachability(views, is_entries, is_test_cmd)
     }
     let reach = reach_result catch err { return Err(copy_string(err)) }
-    let reach_us = (unsafe { keel_monotonic_now_ns() } - t_reach0) / 1000
     if cfg.session.cgu_timings {
+        let reach_us = (unsafe { keel_monotonic_now_ns() } - t_reach0) / 1000
         let _ = stage1_stderr(
             "[zero-kir-prune] pkgs=" + i64_text(pkgs.len()) +
             " live=" + i64_text(reach.live_pkg_count) +
@@ -4104,7 +4105,7 @@ pub fn kova_query_build_target(plan: DriverCommandPlan, compiler_exe: String, pr
     let timings_enabled = driver_has_option(plan, "--timings") || driver_has_option(plan, "--time-report") ||
         driver_option(plan, "--timings-chrome") != None
     let timings = host_begin_build_timings()
-    let started_ns = unsafe { keel_monotonic_now_ns() }
+    let started_ns = if timings_enabled { unsafe { keel_monotonic_now_ns() } } else { 0 }
     let result = with (mem: region.mgr()) {
         qbuild_dispatch_inner(plan, compiler_exe, timings, started_ns, progress)
     }
@@ -5804,7 +5805,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         exec_opts.lower_ctx = cfg_addr
     }
 
-    let dag_start_ns = unsafe { keel_monotonic_now_ns() }
+    let dag_start_ns = if started_ns != 0 { unsafe { keel_monotonic_now_ns() } } else { 0 }
     let hir_start = kova_obs_phase_begin(3, db.pkgs.len())
     let mut rep = execute_dag_incremental(db, exec_opts) catch err_msg {
         kova_obs_phase_end(3, hir_start)
@@ -5812,7 +5813,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     }
     kova_obs_phase_end(3, hir_start)
     defer rep.destroy()
-    let dag_elapsed_ns = unsafe { keel_monotonic_now_ns() } - dag_start_ns
+    let dag_elapsed_ns = if started_ns != 0 { unsafe { keel_monotonic_now_ns() } - dag_start_ns } else { 0 }
     let mut frontend_ns: i64 = 0
     let mut backend_ns: i64 = 0
     // Worker timings are already collected by the DAG. Publish on the bound driver thread.
@@ -5825,8 +5826,10 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     }
     let bounded_frontend = if frontend_ns > dag_elapsed_ns { dag_elapsed_ns } else { frontend_ns }
     let bounded_backend = if backend_ns > dag_elapsed_ns { dag_elapsed_ns } else { backend_ns }
-    host_build_timing_span(timings, 2, dag_start_ns - started_ns, bounded_frontend)
-    host_build_timing_span(timings, 6, dag_start_ns - started_ns, bounded_backend)
+    if started_ns != 0 {
+        host_build_timing_span(timings, 2, dag_start_ns - started_ns, bounded_frontend)
+        host_build_timing_span(timings, 6, dag_start_ns - started_ns, bounded_backend)
+    }
     host_set_build_timing_metric(timings, 0, bounded_frontend / 1000)
     host_set_build_timing_metric(timings, 1, bounded_frontend / 1000)
     host_set_build_timing_metric(timings, 3, bounded_backend / 1000)
@@ -6318,13 +6321,13 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let objects = DomainVec[String].new()
     objects.reserve(graph.user_pkg_ids.len() + 2)
     let packages = DomainVec[QbuildWasmPackage].new(); defer packages.drop()
-    let lower_start_ns = unsafe { keel_monotonic_now_ns() }
+    let lower_start_ns = if started_ns != 0 { unsafe { keel_monotonic_now_ns() } } else { 0 }
     let (extra_hits, extra_misses) = if whole_program_prune {
         qbuild_collect_pruned_objects(db, graph, cfg, qdb_cache_dir, is_test_cmd, base, packages, objects) catch cerr { return qbuild_err(cerr) }
     } else {
         qbuild_collect_pkg_objects(db, graph, rep, library_object, cfg, qdb_cache_dir, packages, objects) catch cerr { return qbuild_err(cerr) }
     }
-    host_set_build_timing_metric(timings, 4, (unsafe { keel_monotonic_now_ns() } - lower_start_ns) / 1000)
+    if started_ns != 0 { host_set_build_timing_metric(timings, 4, (unsafe { keel_monotonic_now_ns() } - lower_start_ns) / 1000) }
     let total_hits = rep.cas_hits + extra_hits
     let total_misses = rep.cas_misses + extra_misses
     host_set_build_timing_metric(timings, 7, total_hits)
@@ -6404,7 +6407,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         }
         let mut run_opts = backend_opts
         run_opts.libraries = qbuild_stage_run_libraries(libraries_str, exe_path, staged) catch err { return qbuild_err(err) }
-        qbuild_link_native_timed(objects, exe_path, 1, run_opts, roots, hot_reload, timings) catch lerr { return qbuild_err(lerr) }
+        qbuild_link_native_timed(objects, exe_path, 1, run_opts, roots, hot_reload, timings, started_ns != 0) catch lerr { return qbuild_err(lerr) }
         qbuild_emit_trace(if is_test_cmd { "test" } else { "run" }, "native", rep, total_hits, total_misses, sess.zero_kir_trace)
         let asan_opts_override = ""
         let replay = driver_option(plan, "--replay") ?? { "" }
@@ -6591,7 +6594,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                 libc_mode: backend_opts.libc_mode, direct_backend: backend_opts.direct_backend,
                 session: sess
             }
-            qbuild_link_native_timed(objects, keep_obj_path, 0, keep_backend_opts, roots, hot_reload, timings) catch lerr { return qbuild_err(lerr) }
+            qbuild_link_native_timed(objects, keep_obj_path, 0, keep_backend_opts, roots, hot_reload, timings, started_ns != 0) catch lerr { return qbuild_err(lerr) }
         }
     }
     let mut installed_out_st: Option[QueryFileStat] = None
@@ -6627,7 +6630,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         if host_os() == "windows" && !is_wasm_target {
             // COFF has no ld -r. Use the native archive writer for both
             // ordinary and export-only builds, as for --keep-obj.
-            qbuild_link_native_timed(objects, tmp_out, 0, archive_backend_opts, roots, false, timings) catch lerr {
+            qbuild_link_native_timed(objects, tmp_out, 0, archive_backend_opts, roots, false, timings, started_ns != 0) catch lerr {
                 return qbuild_err(lerr)
             }
         } else {
@@ -6655,7 +6658,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             }
         }
     } else if wasm_layered {
-        let started_ns = unsafe { keel_monotonic_now_ns() }
+        let bundle_start = if started_ns != 0 { unsafe { keel_monotonic_now_ns() } } else { 0 }
         let members = DomainVec[String].new()
         defer members.drop()
         let (dir, tmp) = if check_bundle { ("", "") } else {
@@ -6670,12 +6673,12 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             let _ = qbuild_install_artifact(dir, tmp, output, manifest, cfg, exe_path_early,
                 false, record_evidence, Some(members)) catch err { return qbuild_err(err) }
         }
-        host_set_build_timing_metric(timings, 5, (unsafe { keel_monotonic_now_ns() } - started_ns) / 1000)
+        if started_ns != 0 { host_set_build_timing_metric(timings, 5, (unsafe { keel_monotonic_now_ns() } - bundle_start) / 1000) }
     } else {
         let (stage_dir, tmp_out) = qbuild_make_staged_output(output, link_fp) catch serr { return qbuild_err(serr) }
         defer qbuild_cleanup_staged_dir(stage_dir)
         let want_sidecar = lil_native_sidecar_requested(backend_opts, link_kind) && host_os() != "windows"
-        qbuild_link_native_timed(objects, tmp_out, link_kind, backend_opts, roots, hot_reload, timings) catch lerr {
+        qbuild_link_native_timed(objects, tmp_out, link_kind, backend_opts, roots, hot_reload, timings, started_ns != 0) catch lerr {
             return qbuild_err(lerr)
         }
         if want_sidecar {
