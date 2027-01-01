@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -141,6 +142,17 @@ class Dogfood(unittest.TestCase):
         self.assertEqual(report["codegen_spans"], timings["cgu_misses"])
         self.assertGreater(report["phases"]["llvm"], 0)
         self.assertEqual(sum(report["phases"].values()) + report["unknown"], report["wall_ns"])
+
+    def test_run_excludes_child_and_preserves_exit(self):
+        self.src.write_text("import std.time.{Duration, sleep}\n"
+                            "fn main() -> i32 { sleep(Duration.from_millis(600)); return 7 }\n")
+        start = time.monotonic_ns()
+        result = self.invoke(KOVA, "run", self.src, "--profile-obs=timings.json", fails=True)
+        elapsed = time.monotonic_ns() - start
+        self.assertEqual(result.returncode, 7, result.stderr)
+        report = json.loads(self.profile.read_text())
+        self.assertGreaterEqual(elapsed - report["wall_ns"], 500_000_000)
+        self.assertIn("link", report["phases"])
 
     def test_default_off(self):
         self.compile()

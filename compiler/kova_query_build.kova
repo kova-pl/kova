@@ -4111,10 +4111,6 @@ pub fn kova_query_build_target(plan: DriverCommandPlan, compiler_exe: String, pr
         if own && unsafe { kova_obs_ring_acquire_worker(0) == 0 } { return qbuild_err("obs: cannot start recorder") }
         own
     }
-    defer {
-        if flight == "" { kova_obs_compiler_finish(recording) }
-        else if recording { unsafe { kova_obs_ring_shutdown() } }
-    }
     let prior_opt_remarks = compile_session_config_from_env().opt_remarks
     let opt_remarks_arg = driver_option(plan, "--opt-remarks") ?? { "" }
     let effective_opt_remarks = if opt_remarks_arg != "" {
@@ -4139,12 +4135,39 @@ pub fn kova_query_build_target(plan: DriverCommandPlan, compiler_exe: String, pr
     let profile = qbuild_session_path(plan, driver_option(plan, "--profile-obs") ?? { "" })
     let path: Option[CompilerPath] = if profile != "" { Some(CompilerPath.begin(profile)) } else { None }
     defer { if let Some(p) = path { p.destroy() } }
+    let mut telemetry = QbuildTelemetry { flight: flight, slow: slow, pressure: pressure,
+        flight_start: flight_start, recording: recording, finished: false }
     let result = with (mem: region.mgr()) {
-        qbuild_dispatch_inner(plan, compiler_exe, timings, started_ns, progress, path, profile)
+        qbuild_dispatch_inner(plan, compiler_exe, timings, started_ns, progress, path, profile, mut telemetry)
+    }
+    if telemetry.finished { return result }
+    return qbuild_finish_telemetry(plan, timings, started_ns, path, mut telemetry, result)
+}
+
+struct QbuildTelemetry {
+    flight: String,
+    slow: Option[String],
+    pressure: Option[String],
+    flight_start: i64,
+    recording: bool,
+    finished: bool,
+}
+
+fn qbuild_finish_telemetry(plan: DriverCommandPlan, timings: HostBuildTimings, started_ns: i64,
+                           path: Option[CompilerPath], mut telemetry: QbuildTelemetry, result: i64) -> i64 {
+    telemetry.finished = true
+    let flight = telemetry.flight
+    let flight_start = telemetry.flight_start
+    let slow = telemetry.slow
+    let pressure = telemetry.pressure
+    let recording = telemetry.recording
+    defer {
+        if flight == "" { kova_obs_compiler_finish(recording) }
+        else if recording { unsafe { kova_obs_ring_shutdown() } }
     }
     let end = obs_clock(path.is_some() || slow.is_some())
     let chrome = driver_option(plan, "--timings-chrome") ?? { "" }
-    if timings_enabled {
+    if started_ns != 0 {
         let wall = (unsafe { keel_monotonic_now_ns() } - started_ns) / 1000
         let json = driver_has_option(plan, "--json") || driver_option(plan, "--format") == Some("json")
         let format = if json { 2 } else { 1 }
@@ -4179,6 +4202,7 @@ pub fn kova_query_build_target(plan: DriverCommandPlan, compiler_exe: String, pr
     }
     if result == 0 {
         if let Some(p) = path {
+            let profile = p.destination
             let report = p.json(end) catch err { return qbuild_err(err) }
             let bytes = DomainBytes.from_str(report) catch { return qbuild_err("obs: profile allocation") }
             defer bytes.drop()
@@ -5302,7 +5326,7 @@ fn qbuild_publish_order(layout: NativePgoLayout, dir: String) -> Result[String, 
 }
 
 fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings: HostBuildTimings, started_ns: i64, progress: ReplayProgress,
-                         path: Option[CompilerPath], profile: String) -> i64 {
+                         path: Option[CompilerPath], profile: String, mut telemetry: QbuildTelemetry) -> i64 {
     let mut affected_test_filters = DomainVec[String].new()
     affected_test_filters.reserve(4)
     defer affected_test_filters.drop()
@@ -6488,7 +6512,11 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
 
     if plan.command == "run" || is_test_cmd {
         let need_obs_env_inject = sess.obs_runtime_dir != "" && ((sess.obs_runtime_dir_injected && sess.daemon_sock != "") || sess.from_daemon)
-        if !profiling && !need_obs_env_inject && !hot_reload && !is_test_cmd && opt_level == 0 && !size_opt && !strip_diagnostics && !compact_rt && crt_mode == "" && allocator_mode != "mimalloc" && sanitizer == 0 && !sanitize_mem && !shared && !self_link && str_eq(target_triple, "") && str_eq(libraries_str, "") {
+        // The JIT bridge combines materialization and execution, and may
+        // fall back to linking. Use the native boundary for measured runs.
+        let measured = path.is_some() || started_ns != 0 || telemetry.recording ||
+            telemetry.flight != "" || telemetry.slow.is_some() || telemetry.pressure.is_some()
+        if !measured && !profiling && !need_obs_env_inject && !hot_reload && !is_test_cmd && opt_level == 0 && !size_opt && !strip_diagnostics && !compact_rt && crt_mode == "" && allocator_mode != "mimalloc" && sanitizer == 0 && !sanitize_mem && !shared && !self_link && str_eq(target_triple, "") && str_eq(libraries_str, "") {
             if let Some(rc) = qbuild_try_jit_run(objects, roots, graph.entry_file, plan.program_args, sess) {
                 qbuild_emit_trace("run", "jit", rep, total_hits, total_misses, sess.zero_kir_trace)
                 return rc
@@ -6529,6 +6557,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         run_opts.libraries = qbuild_stage_run_libraries(libraries_str, exe_path, staged) catch err { return qbuild_err(err) }
         qbuild_link_native_timed(objects, exe_path, 1, run_opts, roots, hot_reload, timings, started_ns != 0, path) catch lerr { return qbuild_err(lerr) }
         qbuild_emit_trace(if is_test_cmd { "test" } else { "run" }, "native", rep, total_hits, total_misses, sess.zero_kir_trace)
+        let status = qbuild_finish_telemetry(plan, timings, started_ns, path, mut telemetry, 0)
+        if status != 0 { return status }
         let asan_opts_override = ""
         let replay = driver_option(plan, "--replay") ?? { "" }
         let test_json = driver_has_option(plan, "--json")
