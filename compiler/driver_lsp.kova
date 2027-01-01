@@ -1084,10 +1084,15 @@ fn lsp_write_message(body: String) -> bool {
     return stage1_stdout(frame)
 }
 
-// The coordinator is the only writer of open documents. Jobs borrow a
-// frozen vector of immutable string descriptors until completion. Protocol
-// arena rotation is a quiescent point, independent of worker cache rotation.
+// Only requests wait in the queue. A diagnostic sweep is represented by
+// indices into the current overlays and materialized one document at a time.
+const LSP_MAX_QUEUED_REQUESTS: i64 = 32
+const LSP_MAX_QUEUED_BYTES: i64 = 134217728
+
+// The coordinator owns this arena from admission through cancellation or
+// completion. Workers borrow it until their detached result is sent.
 struct LspJob {
+    arena: ArenaMgr,
     group: i64, overlay_revision: i64, id: String, body: String,
     documents: DomainVec[LspDocument],
     diagnostic: i64,
@@ -1104,7 +1109,11 @@ struct LspSchedule {
     foreground: LspLane,
     analysis: LspLane,
     active_streak: i64,
+    active_index: i64,
+    active_pending: bool,
     next_background: i64,
+    background_left: i64,
+    prefer_workspace: bool,
     replay: bool,
     stopping: bool,
     shutdown_reply: String,
@@ -1114,10 +1123,16 @@ fn lsp_lane_new() -> LspLane {
     return LspLane { inbox: Channel[LspJob].new(1), running: None, cancel: Mutex[bool].new(false) }
 }
 
-fn lsp_snapshot(server: LspServer) -> DomainVec[LspDocument] {
-    let docs = DomainVec[LspDocument].with_capacity(server.documents.len())
-    for doc in server.documents { docs.push(doc) }
-    return docs
+fn lsp_snapshot(server: LspServer, group: i64, id: String, body: String, diagnostic: i64) -> LspJob {
+    let arena = ArenaMgr.create(ByteSize.b(LSP_ARENA_BUDGET_BYTES))
+    return with (mem: arena) {
+        let docs = DomainVec[LspDocument].with_capacity(server.documents.len())
+        for doc in server.documents {
+            docs.push(LspDocument { uri: copy_string(doc.uri), version: doc.version, text: copy_string(doc.text) })
+        }
+        LspJob { arena: arena, group: group, overlay_revision: server.overlay_revision,
+            id: copy_string(id), body: copy_string(body), documents: docs, diagnostic: diagnostic }
+    }
 }
 
 fn lsp_cancelled(server: LspServer) -> bool {
@@ -1126,7 +1141,7 @@ fn lsp_cancelled(server: LspServer) -> bool {
 }
 
 // Each worker owns a QueryDb. Never lend a mutable engine or its arena to
-// the other worker, even when they are serving the same overlay_revision.
+// the other worker, even when they are serving the same revision.
 fn lsp_execute(mut server: LspServer, job: LspJob) -> Result[String, String] {
     if lsp_cancelled(server) { return Ok("") }
     if job.id != "" {
@@ -1190,7 +1205,8 @@ fn lsp_cancel_request(schedule: LspSchedule, raw: String) -> bool {
         let job = schedule.queue.index_get(i)
         if job.id != "" && lsp_id_key(job.id) == id {
             let _removed = schedule.queue.remove(i)
-            return lsp_write_message(lsp_error(job.id, -32800, "Request cancelled"))
+            job.arena.destroy()
+            return lsp_write_message(lsp_error(raw, -32800, "Request cancelled"))
         }
     }
     return true
@@ -1201,8 +1217,7 @@ fn lsp_diagnostic_current(job: LspJob, server: LspServer) -> bool {
     return job.diagnostic < 0 || job.overlay_revision == server.overlay_revision
 }
 
-fn lsp_queue_diagnostics(schedule: LspSchedule, server: LspServer, body: String) {
-    let docs = lsp_snapshot(server)
+fn lsp_queue_diagnostics(mut schedule: LspSchedule, server: LspServer, body: String) {
     // Supersede the entire sweep, including the running importer. Requests
     // retain the snapshot captured when the coordinator accepted them.
     let uri = lsp_string(body, "params.textDocument.uri") ?? { "" }
@@ -1210,18 +1225,10 @@ fn lsp_queue_diagnostics(schedule: LspSchedule, server: LspServer, body: String)
     if let Some(job) = schedule.analysis.running {
         if !lsp_diagnostic_current(job, server) { schedule.analysis.cancel.set(true) }
     }
-    let mut i = schedule.queue.len()
-    while i > 0 {
-        i -= 1
-        if schedule.queue.index_get(i).diagnostic >= 0 { let _old = schedule.queue.remove(i) }
-    }
-    // Replacing a sweep must not reset the background turn to file zero.
-    for offset in 0..docs.len() {
-        let index = (schedule.next_background + offset) % docs.len()
-        let group = if index == active { LSP_ACTIVE_DIAGNOSTICS } else { LSP_BACKGROUND }
-        schedule.queue.push(LspJob { group: group, overlay_revision: server.overlay_revision, id: "",
-            body: "", documents: docs, diagnostic: index })
-    }
+    schedule.active_index = active
+    schedule.active_pending = active >= 0
+    schedule.background_left = server.documents.len()
+    if schedule.active_pending { schedule.background_left -= 1 }
 }
 
 fn lsp_accept(mut schedule: LspSchedule, mut server: LspServer, bytes: DomainBytes) -> bool {
@@ -1242,8 +1249,17 @@ fn lsp_accept(mut schedule: LspSchedule, mut server: LspServer, bytes: DomainByt
     }
     if server.initialized && !server.shutdown && id != "" && lsp_query_method(method) {
         let group = if method == "workspace/symbol" { LSP_BACKGROUND } else { LSP_INTERACTIVE }
-        schedule.queue.push(LspJob { group: group, id: id, body: body, overlay_revision: server.overlay_revision,
-            documents: lsp_snapshot(server), diagnostic: -1 })
+        if schedule.queue.len() >= LSP_MAX_QUEUED_REQUESTS {
+            return lsp_write_message(lsp_error(id, -32802, "LSP request queue full"))
+        }
+        let job = lsp_snapshot(server, group, id, body, -1)
+        let mut retained = job.arena.used()
+        for queued in schedule.queue { retained += queued.arena.used() }
+        if retained > LSP_MAX_QUEUED_BYTES && !schedule.queue.is_empty() {
+            job.arena.destroy()
+            return lsp_write_message(lsp_error(id, -32802, "LSP snapshot budget exhausted"))
+        }
+        schedule.queue.push(job)
         return true
     }
     let overlay_revision = server.overlay_revision
@@ -1251,38 +1267,21 @@ fn lsp_accept(mut schedule: LspSchedule, mut server: LspServer, bytes: DomainByt
     let reply = lsp_dispatch_one(mut server, body, lsp_semantic_query, false)
     if !shutdown && server.shutdown {
         schedule.shutdown_reply = reply
-    } else if reply != "" {
-        schedule.queue.push(LspJob { group: LSP_CLEANUP, id: "", body: reply,
-            overlay_revision: server.overlay_revision, documents: server.documents, diagnostic: -1 })
-    }
-    if server.overlay_revision != overlay_revision { lsp_queue_diagnostics(schedule, server, body) }
+    } else if !lsp_write_message(reply) { return false }
+    if server.overlay_revision != overlay_revision { lsp_queue_diagnostics(mut schedule, server, body) }
     return true
 }
 
 fn lsp_idle(schedule: LspSchedule) -> bool {
-    return schedule.foreground.running.is_none() && schedule.analysis.running.is_none()
+    return schedule.foreground.running.is_none() && schedule.analysis.running.is_none() &&
+        schedule.queue.is_empty() && !schedule.active_pending && schedule.background_left == 0
 }
 
-fn lsp_pick(mut schedule: LspSchedule) -> i64 {
-    if schedule.queue.len() == 0 { return -1 }
-    let mut interactive = -1
-    let mut active = -1
-    let mut background = -1
-    let mut cleanup = -1
+fn lsp_request_index(schedule: LspSchedule, group: i64) -> i64 {
     for i in 0..schedule.queue.len() {
-        let group = schedule.queue.index_get(i).group
-        if group == LSP_INTERACTIVE && interactive < 0 { interactive = i }
-        if group == LSP_ACTIVE_DIAGNOSTICS && active < 0 { active = i }
-        if group == LSP_BACKGROUND && background < 0 { background = i }
-        if group == LSP_CLEANUP && cleanup < 0 { cleanup = i }
+        if schedule.queue.index_get(i).group == group { return i }
     }
-    if cleanup >= 0 { return cleanup }
-    if interactive >= 0 && schedule.foreground.running.is_none() { return interactive }
-    if schedule.analysis.running.is_some() { return -1 }
-    // Only an analysis dispatch spends a credit. Preserve a due background
-    // turn across foreground completions and replacement diagnostic sweeps.
-    if background >= 0 && (active < 0 || schedule.active_streak >= 3) { return background }
-    return active
+    return -1
 }
 
 fn lsp_start(mut lane: LspLane, job: LspJob) -> bool {
@@ -1291,26 +1290,39 @@ fn lsp_start(mut lane: LspLane, job: LspJob) -> bool {
     return lane.inbox.send(job).is_ok()
 }
 
-fn lsp_dispatch_ready(mut schedule: LspSchedule) -> bool {
-    while true {
-        let index = lsp_pick(mut schedule)
-        if index < 0 { break }
-        let Some(job) = schedule.queue.remove(index) else { return false }
-        if job.group == LSP_CLEANUP {
-            if !lsp_write_message(job.body) { return false }
-        } else if job.group == LSP_INTERACTIVE {
+fn lsp_dispatch_ready(mut schedule: LspSchedule, server: LspServer) -> bool {
+    if schedule.foreground.running.is_none() {
+        let interactive = lsp_request_index(schedule, LSP_INTERACTIVE)
+        if interactive >= 0 {
+            let Some(job) = schedule.queue.remove(interactive) else { return false }
             if !lsp_start(mut schedule.foreground, job) { return false }
-        } else {
-            if job.group == LSP_BACKGROUND {
-                schedule.active_streak = 0
-                if job.diagnostic >= 0 { schedule.next_background = job.diagnostic + 1 }
-            } else if schedule.active_streak < 3 {
-                schedule.active_streak += 1
-            }
-            if !lsp_start(mut schedule.analysis, job) { return false }
         }
     }
-    return true
+    if schedule.analysis.running.is_some() { return true }
+    let workspace = lsp_request_index(schedule, LSP_BACKGROUND)
+    let background = workspace >= 0 || schedule.background_left > 0
+    // Foreground dispatches never spend analysis credits.
+    if schedule.active_pending && (!background || schedule.active_streak < 3) {
+        schedule.active_pending = false
+        if schedule.active_streak < 3 { schedule.active_streak += 1 }
+        let job = lsp_snapshot(server, LSP_ACTIVE_DIAGNOSTICS, "", "", schedule.active_index)
+        return lsp_start(mut schedule.analysis, job)
+    }
+    if !background { return true }
+    schedule.active_streak = 0
+    if workspace >= 0 && (schedule.prefer_workspace || schedule.background_left == 0) {
+        schedule.prefer_workspace = false
+        let Some(job) = schedule.queue.remove(workspace) else { return false }
+        return lsp_start(mut schedule.analysis, job)
+    }
+    schedule.prefer_workspace = true
+    let count = server.documents.len()
+    let mut index = schedule.next_background % count
+    if index == schedule.active_index { index = (index + 1) % count }
+    schedule.next_background = index + 1
+    schedule.background_left -= 1
+    let job = lsp_snapshot(server, LSP_BACKGROUND, "", "", index)
+    return lsp_start(mut schedule.analysis, job)
 }
 
 // Only this coordinator touches stdout. Check cancellation and the snapshot
@@ -1319,6 +1331,7 @@ fn lsp_complete(mut lane: LspLane, server: LspServer, bytes: DomainBytes) -> boo
     defer bytes.drop()
     let Some(job) = lane.running else { return false }
     lane.running = None
+    defer job.arena.destroy()
     if lane.cancel.get() || !lsp_diagnostic_current(job, server) { return true }
     let frames = bytes.to_str() catch { return false }
     return frames == "" || stage1_stdout(frames)
@@ -1335,8 +1348,8 @@ fn lsp_step(mut schedule: LspSchedule, mut server: LspServer, event: LspEvent) -
     } else {
         schedule.stopping = true
     }
-    if !lsp_dispatch_ready(mut schedule) { return false }
-    if lsp_idle(schedule) && schedule.queue.len() == 0 && schedule.shutdown_reply != "" {
+    if !lsp_dispatch_ready(mut schedule, server) { return false }
+    if lsp_idle(schedule) && schedule.shutdown_reply != "" {
         if !lsp_write_message(schedule.shutdown_reply) { return false }
         schedule.shutdown_reply = ""
     }
@@ -1392,9 +1405,14 @@ pub fn driver_lsp_run_stdio() -> i64 {
     let mut arena = ArenaMgr.create(ByteSize.b(LSP_ARENA_BUDGET_BYTES))
     let mut server = with (mem: arena) { lsp_server_new() }
     server.use_semantic_cache = env_get("KOVA_LSP_REPLAY") == Some("1")
+    // The bounded queue header and slots outlive rotating protocol storage.
+    let queue = DomainVec[LspJob].with_capacity(LSP_MAX_QUEUED_REQUESTS)
+    defer queue.drop()
     let mut schedule = LspSchedule {
-        queue: with (mem: arena) { DomainVec[LspJob].new() },
-        foreground: foreground, analysis: analysis, active_streak: 0, next_background: 0, replay: server.use_semantic_cache, stopping: false, shutdown_reply: "",
+        queue: queue, foreground: foreground, analysis: analysis,
+        active_streak: 0, active_index: -1, active_pending: false,
+        next_background: 0, background_left: 0, prefer_workspace: true,
+        replay: server.use_semantic_cache, stopping: false, shutdown_reply: "",
     }
     let mut rotate_at = LSP_PROTOCOL_ARENA_ROTATE_BYTES
     let mut status = 1
@@ -1406,13 +1424,12 @@ pub fn driver_lsp_run_stdio() -> i64 {
             let event = events.recv() catch { break }
             let ok = with (mem: arena) { lsp_step(mut schedule, mut server, event) }
             if !ok { break }
-            if !lsp_idle(schedule) || schedule.queue.len() > 0 { continue }
-            if schedule.stopping { status = lsp_exit_status(server); break }
+            if schedule.stopping && lsp_idle(schedule) { status = lsp_exit_status(server); break }
             if arena.used() > rotate_at {
-                let (next_server, _tail, next_arena) = lsp_rotate_protocol_arena(mut server, "", arena)
+                let (next_server, reply, next_arena) = lsp_rotate_protocol_arena(mut server, schedule.shutdown_reply, arena)
                 server = next_server
                 arena = next_arena
-                schedule.queue = with (mem: arena) { DomainVec[LspJob].new() }
+                schedule.shutdown_reply = reply
                 rotate_at = lsp_protocol_rotate_threshold(arena.used())
             }
         }
@@ -1428,6 +1445,10 @@ pub fn driver_lsp_run_stdio() -> i64 {
     if !reader.join(Deadline.after(Duration.from_millis(500))) { exit(1) }
     let query_ok = queries.join(Deadline.none())
     let diag_ok = diagnostics.join(Deadline.none())
+    // On transport failure completion events may never have been delivered.
+    if let Some(job) = schedule.foreground.running { job.arena.destroy() }
+    if let Some(job) = schedule.analysis.running { job.arena.destroy() }
+    for job in schedule.queue { job.arena.destroy() }
     while let Some(event) = events.try_recv() {
         if let Some(bytes) = event.payload { bytes.drop() }
     }
@@ -1447,4 +1468,3 @@ pub fn lsp_dev_shm_seqlock_valid(gen_before: i64, gen_after: i64) -> bool {
 const LSP_INTERACTIVE: i64 = 0
 const LSP_ACTIVE_DIAGNOSTICS: i64 = 1
 const LSP_BACKGROUND: i64 = 2
-const LSP_CLEANUP: i64 = 3
