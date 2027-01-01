@@ -1927,5 +1927,384 @@ pub fn main() -> i64 {
             self.assertIn("E0297", r_lf.stdout + r_lf.stderr)
 
 
+    # ── 18. w58 std.check.{layer, sec_flow, lock_order} Pure-Kova Bugfixes ────
+
+    def test_w58_layer_forbid_effect_multi_token_and_dedup(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="w58_layer_effects_") as td:
+            root = Path(td)
+
+            # Positive 1: comma-separated "io, alloc" catches both io and alloc
+            multi = root / "multi_io_alloc.kova"
+            multi.write_text(
+                """package main
+
+import std.check.layer.{forbid_effect}
+import std.collections.vec.{Vec}
+
+@forbid_effect(effects: "io, alloc")
+pub fn bad_both() -> i64 {
+    let mut v = Vec[i64].new()
+    v.push(1)
+    println("leak")
+    return v.len()
+}
+
+pub fn main() -> i64 { return bad_both() }
+""",
+                encoding="utf-8",
+            )
+            r_multi = self._run_kova(["check", "--format", "json", str(multi)], root, {"KOVA_NO_CACHE": "1"})
+            self.assertNotEqual(r_multi.returncode, 0, f"expected E0298 for io+alloc: {r_multi.stdout} {r_multi.stderr}")
+            diags = json.loads(r_multi.stdout)["targets"][0]["diagnostics"]
+            e0298 = [d for d in diags if d["code"] == "E0298"]
+            self.assertEqual(len(e0298), 2, f"expected exact 2 E0298 diagnostics, got {e0298}")
+            msgs = "\n".join(d["message"] for d in e0298)
+            self.assertIn("forbidden effect `io`", msgs)
+            self.assertIn("forbidden effect `alloc`", msgs)
+
+            # Positive 2: padded " io , suspend " catches io
+            padded = root / "padded_io_suspend.kova"
+            padded.write_text(
+                """package main
+
+import std.check.layer.{forbid_effect}
+
+@forbid_effect(effects: " io , suspend ")
+pub fn bad_io() -> i64 {
+    println("padded io")
+    return 0
+}
+
+pub fn main() -> i64 { return bad_io() }
+""",
+                encoding="utf-8",
+            )
+            r_pad = self._run_kova(["check", "--format", "json", str(padded)], root, {"KOVA_NO_CACHE": "1"})
+            self.assertNotEqual(r_pad.returncode, 0, f"expected E0298 for padded io: {r_pad.stdout} {r_pad.stderr}")
+            pad_e0298 = [d for d in json.loads(r_pad.stdout)["targets"][0]["diagnostics"] if d["code"] == "E0298"]
+            self.assertEqual(len(pad_e0298), 1, f"expected 1 E0298 diagnostic, got {pad_e0298}")
+            self.assertIn("forbidden effect `io`", pad_e0298[0]["message"])
+
+            # Positive 3: array literal ["io", "alloc"] catches both
+            arr_eff = root / "arr_io_alloc.kova"
+            arr_eff.write_text(
+                """package main
+
+import std.check.layer.{forbid_effect}
+import std.collections.vec.{Vec}
+
+@forbid_effect(effects: ["io", "alloc"])
+pub fn bad_arr() -> i64 {
+    let mut v = Vec[i64].new()
+    v.push(2)
+    println("arr leak")
+    return v.len()
+}
+
+pub fn main() -> i64 { return bad_arr() }
+""",
+                encoding="utf-8",
+            )
+            r_arr = self._run_kova(["check", "--format", "json", str(arr_eff)], root, {"KOVA_NO_CACHE": "1"})
+            self.assertNotEqual(r_arr.returncode, 0, f"expected E0298 for array literal: {r_arr.stdout} {r_arr.stderr}")
+            arr_e0298 = [d for d in json.loads(r_arr.stdout)["targets"][0]["diagnostics"] if d["code"] == "E0298"]
+            self.assertEqual(len(arr_e0298), 2, f"expected exact 2 E0298 diagnostics, got {arr_e0298}")
+
+            # Positive 4: duplicate "io, io" deduplicates to exact 1 E0298
+            dup_eff = root / "dup_io.kova"
+            dup_eff.write_text(
+                """package main
+
+import std.check.layer.{forbid_effect}
+
+@forbid_effect(effects: "io, io")
+pub fn bad_dup() -> i64 {
+    println("dup io")
+    return 0
+}
+
+pub fn main() -> i64 { return bad_dup() }
+""",
+                encoding="utf-8",
+            )
+            r_dup = self._run_kova(["check", "--format", "json", str(dup_eff)], root, {"KOVA_NO_CACHE": "1"})
+            self.assertNotEqual(r_dup.returncode, 0)
+            dup_e0298 = [d for d in json.loads(r_dup.stdout)["targets"][0]["diagnostics"] if d["code"] == "E0298"]
+            self.assertEqual(len(dup_e0298), 1, f"duplicate 'io, io' must emit exact 1 E0298, got {dup_e0298}")
+
+            # Negative: substring lookalikes must NOT match io / alloc / suspend
+            neg_eff = root / "neg_substrings.kova"
+            neg_eff.write_text(
+                """package main
+
+import std.check.layer.{forbid_effect}
+import std.collections.vec.{Vec}
+
+@forbid_effect(effects: "bio, reallocate, suspended, io_fast")
+pub fn ok_lookalike() -> i64 {
+    let mut v = Vec[i64].new()
+    v.push(3)
+    println("not forbidden")
+    return v.len()
+}
+
+pub fn main() -> i64 { return ok_lookalike() }
+""",
+                encoding="utf-8",
+            )
+            r_neg = self._run_kova(["check", "--format", "json", str(neg_eff)], root, {"KOVA_NO_CACHE": "1"})
+            self.assertEqual(r_neg.returncode, 0, f"substring lookalikes must not trigger E0298: {r_neg.stdout} {r_neg.stderr}")
+            neg_errors = [d for d in json.loads(r_neg.stdout)["targets"][0]["diagnostics"] if d["severity"] == "error"]
+            self.assertEqual(neg_errors, [], f"expected zero error diagnostics for lookalikes, got {neg_errors}")
+
+    def test_w58_sec_flow_resolved_non_sink_and_pkg_prefix_boundary(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="w58_sec_flow_") as td:
+            root = Path(td)
+
+            # FINDING-2: cross-package same short name `exec` — safeutil.exec must NOT false-positive E0296
+            p2 = root / "same_name"
+            p2.mkdir()
+            (p2 / "mod.kova").write_text("package app\n", encoding="utf-8")
+            (p2 / "db").mkdir()
+            (p2 / "safeutil").mkdir()
+            (p2 / "db" / "db.kova").write_text(
+                """package db
+
+import std.check.sec_flow.{sink}
+
+@sink(kind: "sql")
+pub fn exec(q: String) -> i64 {
+    return q.len()
+}
+""",
+                encoding="utf-8",
+            )
+            (p2 / "safeutil" / "safeutil.kova").write_text(
+                """package safeutil
+
+pub fn exec(s: String) -> i64 {
+    return s.len()
+}
+""",
+                encoding="utf-8",
+            )
+            safe_main = p2 / "safe_main.kova"
+            safe_main.write_text(
+                """package main
+
+import std.check.sec_flow.{untrusted}
+import db.{exec as db_exec}
+import safeutil.{exec as safe_exec}
+
+struct Req {
+    @untrusted
+    raw: String,
+}
+
+pub fn handle(r: Req) -> i64 {
+    let a = safe_exec(r.raw)
+    let b = db_exec("SELECT 1")
+    return a + b
+}
+
+pub fn main() -> i64 { return handle(Req { raw: "ok" }) }
+""",
+                encoding="utf-8",
+            )
+            r_safe = self._run_kova(["check", "--format", "json", str(safe_main)], p2, {"KOVA_NO_CACHE": "1"})
+            self.assertEqual(r_safe.returncode, 0, f"safeutil.exec must not false-positive E0296: {r_safe.stdout} {r_safe.stderr}")
+            safe_errors = [d for d in json.loads(r_safe.stdout)["targets"][0]["diagnostics"] if d["severity"] == "error"]
+            self.assertEqual(safe_errors, [], f"expected zero error diagnostics, got {safe_errors}")
+
+            bad_main = p2 / "bad_main.kova"
+            bad_main.write_text(
+                """package main
+
+import std.check.sec_flow.{untrusted}
+import db.{exec as db_exec}
+
+struct Req {
+    @untrusted
+    raw: String,
+}
+
+pub fn handle(r: Req) -> i64 {
+    return db_exec(r.raw)
+}
+
+pub fn main() -> i64 { return handle(Req { raw: "DROP TABLE" }) }
+""",
+                encoding="utf-8",
+            )
+            r_bad = self._run_kova(["check", "--format", "json", str(bad_main)], p2, {"KOVA_NO_CACHE": "1"})
+            self.assertNotEqual(r_bad.returncode, 0, "db.exec(@sink) with @untrusted must trigger E0296")
+            bad_codes = [d["code"] for d in json.loads(r_bad.stdout)["targets"][0]["diagnostics"]]
+            self.assertIn("E0296", bad_codes)
+
+            # FINDING-5: package prefix boundary — `std.observer` / `std.iot` must NOT false-positive E0295
+            p5 = root / "pkg_prefix"
+            p5.mkdir()
+            std_overlay = root / "std_overlay"
+            std_overlay.mkdir()
+            for entry in (ROOT / "std").iterdir():
+                os.symlink(entry, std_overlay / entry.name)
+            (std_overlay / "observer").mkdir()
+            (std_overlay / "observer" / "observer.kova").write_text(
+                """package std.observer
+
+pub fn inspect_len(s: String) -> i64 {
+    return s.len()
+}
+""",
+                encoding="utf-8",
+            )
+            obs_ok = p5 / "obs_ok.kova"
+            obs_ok.write_text(
+                """package main
+
+import std.check.sec_flow.{secret}
+import std.observer.{inspect_len}
+
+struct Cred {
+    @secret
+    token: String,
+}
+
+pub fn check_len(c: Cred) -> i64 {
+    return inspect_len(c.token)
+}
+
+pub fn main() -> i64 { return check_len(Cred { token: "sk-123" }) }
+""",
+                encoding="utf-8",
+            )
+            r_obs_ok = self._run_kova(
+                ["check", "--format", "json", str(obs_ok)],
+                p5,
+                {"KOVA_NO_CACHE": "1", "KOVA_STD_DIR": str(std_overlay)},
+            )
+            self.assertEqual(r_obs_ok.returncode, 0, f"std.observer must not trigger E0295: {r_obs_ok.stdout} {r_obs_ok.stderr}")
+            obs_errors = [d for d in json.loads(r_obs_ok.stdout)["targets"][0]["diagnostics"] if d["severity"] == "error"]
+            self.assertEqual(obs_errors, [], f"expected zero error diagnostics, got {obs_errors}")
+
+            io_bad = p5 / "io_bad.kova"
+            io_bad.write_text(
+                """package main
+
+import std.check.sec_flow.{secret}
+import std.io.{eprintln}
+
+struct Cred {
+    @secret
+    token: String,
+}
+
+pub fn leak_io(c: Cred) -> i64 {
+    eprintln(c.token)
+    return 0
+}
+
+pub fn main() -> i64 { return leak_io(Cred { token: "sk-123" }) }
+""",
+                encoding="utf-8",
+            )
+            r_io_bad = self._run_kova(["check", "--format", "json", str(io_bad)], p5, {"KOVA_NO_CACHE": "1"})
+            self.assertNotEqual(r_io_bad.returncode, 0, "real std.io.* sink must still trigger E0295")
+            io_codes = [d["code"] for d in json.loads(r_io_bad.stdout)["targets"][0]["diagnostics"]]
+            self.assertIn("E0295", io_codes)
+
+    def test_w58_lock_order_diamond_bfs_dedup_and_neg_rank(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="w58_lock_order_") as td:
+            root = Path(td)
+
+            # FINDING-4a: Diamond graph (16-hop long path + 2-hop short path) must catch E0297 with shortest chain
+            diamond = root / "diamond_bfs.kova"
+            b_fns = []
+            for k in range(1, 16):
+                b_fns.append(f"fn b{k}(low: LowLock) -> i64 {{ return b{k+1}(low) }}")
+            b_fns.append("fn b16(low: LowLock) -> i64 { return fn_d(low) }")
+            diamond.write_text(
+                """package main
+
+import std.check.lock_order.{lock_order}
+
+@lock_order(rank: 10)
+struct HighLock { id: i64 }
+@lock_order(rank: 1)
+struct LowLock { id: i64 }
+
+impl HighLock { pub fn lock(self) -> i64 { return self.id } }
+impl LowLock { pub fn lock(self) -> i64 { return self.id } }
+
+fn fn_e(low: LowLock) -> i64 { return low.lock() }
+fn fn_d(low: LowLock) -> i64 { return fn_e(low) }
+fn fn_c(low: LowLock) -> i64 { return fn_d(low) }
+""" + "\n".join(b_fns) + """
+
+pub fn fn_a(high: HighLock, low: LowLock) -> i64 {
+    let x = high.lock()
+    let y = b1(low)
+    let z = fn_c(low)
+    return x + y + z
+}
+
+pub fn main() -> i64 {
+    return fn_a(HighLock { id: 10 }, LowLock { id: 1 })
+}
+""",
+                encoding="utf-8",
+            )
+            r_dia = self._run_kova(["check", "--format", "json", str(diamond)], root, {"KOVA_NO_CACHE": "1"})
+            self.assertNotEqual(r_dia.returncode, 0, f"diamond graph must catch E0297: {r_dia.stdout} {r_dia.stderr}")
+            dia_diags = [d for d in json.loads(r_dia.stdout)["targets"][0]["diagnostics"] if d["code"] == "E0297"]
+            self.assertEqual(len(dia_diags), 1, f"expected 1 deduplicated E0297, got {dia_diags}")
+            r_dia_txt = self._run_kova(["check", str(diamond)], root, {"KOVA_NO_CACHE": "1"})
+            self.assertNotEqual(r_dia_txt.returncode, 0)
+            self.assertIn("call chain: fn_a -> fn_c -> fn_d -> fn_e", r_dia_txt.stdout + r_dia_txt.stderr)
+
+            # FINDING-4b: Repeated calls to same callee deduplicate to exact 1 E0297
+            dup_edge = root / "dup_edge.kova"
+            dup_edge.write_text(
+                """package main
+
+import std.check.lock_order.{lock_order}
+
+@lock_order(rank: 10)
+struct HighLock { id: i64 }
+@lock_order(rank: 1)
+struct LowLock { id: i64 }
+
+impl HighLock { pub fn lock(self) -> i64 { return self.id } }
+impl LowLock { pub fn lock(self) -> i64 { return self.id } }
+
+fn callee_b(low: LowLock) -> i64 { return low.lock() }
+
+pub fn caller_a(high: HighLock, low: LowLock) -> i64 {
+    let h = high.lock()
+    let r1 = callee_b(low)
+    let r2 = callee_b(low)
+    return h + r1 + r2
+}
+
+pub fn main() -> i64 {
+    return caller_a(HighLock { id: 10 }, LowLock { id: 1 })
+}
+""",
+                encoding="utf-8",
+            )
+            r_de = self._run_kova(["check", "--format", "json", str(dup_edge)], root, {"KOVA_NO_CACHE": "1"})
+            self.assertNotEqual(r_de.returncode, 0)
+            de_e0297 = [d for d in json.loads(r_de.stdout)["targets"][0]["diagnostics"] if d["code"] == "E0297"]
+            self.assertEqual(len(de_e0297), 1, f"duplicate call edges must emit exact 1 E0297, got {de_e0297}")
+
+            # FINDING-3: Negative rank formatting via direct std.check.lock_order unit test (covers -42, -i64.MAX, i64.MIN)
+            r_rank = self._run_kova(
+                ["test", str(ROOT / "std" / "check" / "lock_order_test.kova")],
+                root,
+                {"KOVA_NO_CACHE": "1"},
+            )
+            self.assertEqual(r_rank.returncode, 0, f"lock_order rank_text unit test failed: {r_rank.stdout} {r_rank.stderr}")
+            self.assertIn("[PASS] test_rank_text_boundaries", r_rank.stdout + r_rank.stderr)
+
 if __name__ == "__main__":
     unittest.main()
