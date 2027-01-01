@@ -34,6 +34,31 @@ class FrontendDaemonTests(unittest.TestCase):
                                     capture_output=True, timeout=240)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_identifier_interning(self):
+        self.probe("""package probe
+import stage1.kova_syntax_arena.{AstArena, syn_to_u32}
+import stage1.runtime_abi.{i64_text}
+
+fn main() -> i64 {
+    let arena = AstArena.new(0)
+    let alias = arena
+    for i in 0..1024 {
+        if arena.intern_str("field_" + i64_text(i)) != syn_to_u32(i) { return 1 }
+    }
+    for i in 0..1024 {
+        let name = "field_" + i64_text(i)
+        let id = alias.intern_str(name)
+        if id != syn_to_u32(i) || arena.str_at(id) != name { return 2 }
+    }
+    if arena.strings.len() != 1024 { return 3 }
+    for literal in ["123", "a.b", "abcdefghijklmnopqrstuvwxyz_abcdefghijklmnopqrstuvwxyz_abcdefghijklmnopqrstuvwxyz"] {
+        let first = arena.intern_str(literal)
+        if arena.intern_str(literal) == first { return 4 }
+    }
+    return 0
+}
+""")
+
     def test_token_columns(self):
         self.probe("""package probe
 import stage1.kova_syntax_arena.{SyntaxTokenStream}

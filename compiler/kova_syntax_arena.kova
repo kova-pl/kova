@@ -211,6 +211,18 @@ pub struct AstNode {
     pub data3: u32,
 }
 
+fn syn_name_hash(text: String) -> i64 {
+    let n = str_len(text)
+    if n == 0 || n > 64 || !syn_is_alpha(syn_scan_at(text, n, 0)) { return -1 }
+    let mut hash: i64 = 2166136261
+    for i in 0..n {
+        let c = syn_scan_at(text, n, i)
+        if !syn_is_alnum(c) { return -1 }
+        hash = ((hash ^ c) * 16777619) & 4294967295
+    }
+    return hash
+}
+
 pub struct AstArena {
     pub published_summary: String = "",
     pub source_name: String = "",
@@ -223,6 +235,8 @@ pub struct AstArena {
     pub extra: DomainVec[u32],
     pub diagnostics: DomainVec[AstDiagnostic],
     pub strings: DomainVec[String],
+    // Slot zero counts indexed names. Remaining slots hold string IDs only.
+    name_slots: DomainVec[u32],
     pub root: u32,
     pub file_id: u16,
 }
@@ -238,6 +252,7 @@ impl AstArena {
             extra: DomainVec[u32].with_capacity(64),
             diagnostics: DomainVec[AstDiagnostic].new(),
             strings: DomainVec[String].with_capacity(32),
+            name_slots: DomainVec[u32].new(),
             root: AST_NONE,
             file_id: file_id,
             published_summary: "",
@@ -269,8 +284,60 @@ impl AstArena {
         return self.extra.index_get(syn_to_i64(idx))
     }
 
+    fn name_slot(self, text: String, hash: i64) -> i64 {
+        let mask = self.name_slots.len() - 2
+        let mut pos = hash & mask
+        while true {
+            let id = self.name_slots.index_get(pos + 1)
+            if id == AST_NONE || self.str_at(id) == text { return pos + 1 }
+            pos = (pos + 1) & mask
+        }
+        return 0
+    }
+
+    fn grow_names(self) {
+        let slots = self.name_slots
+        if slots.is_empty() {
+            slots.reserve(33)
+            slots.push(0)
+            for i in 0..32 { slots.push(AST_NONE) }
+            return
+        }
+        let old = slots.clone()
+        defer old.drop()
+        let size = old.len() - 1
+        slots.reserve(2 * size + 1)
+        for i in 1..old.len() {
+            let _ = slots.set(i, AST_NONE)
+            slots.push(AST_NONE)
+        }
+        for i in 1..old.len() {
+            let id = old.index_get(i)
+            if id == AST_NONE { continue }
+            let text = self.str_at(id)
+            let _ = slots.set(self.name_slot(text, syn_name_hash(text)), id)
+        }
+    }
+
+    // Occurrences have their own node and span. Intern only identifier-shaped
+    // text so paths, numeric literals and long one-off strings bypass the table.
     pub fn intern_str(self, text: String) -> u32 {
+        let hash = syn_name_hash(text)
         let id = syn_to_u32(self.strings.len())
+        if hash >= 0 {
+            let slots = self.name_slots
+            if slots.is_empty() { self.grow_names() }
+            let mut pos = self.name_slot(text, hash)
+            let found = slots.index_get(pos)
+            if found != AST_NONE { return found }
+            let count = slots.index_get(0)
+            if syn_to_i64(count) * 4 >= (slots.len() - 1) * 3 {
+                self.grow_names()
+                pos = self.name_slot(text, hash)
+            }
+            let _ = slots.set(pos, id)
+            let _ = slots.set(0, count + 1)
+        }
         self.strings.push(text)
         return id
     }
