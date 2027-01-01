@@ -10,6 +10,7 @@
 #if defined(__APPLE__)
 #define _DARWIN_C_SOURCE
 #include <mach-o/dyld.h>
+#include <sys/utsname.h>
 #else
 #define _GNU_SOURCE
 #endif
@@ -343,6 +344,29 @@ kova_llvm_bridge_status kova_llvm_bridge_wasm_symbols(
 
 kova_llvm_bridge_status kova_llvm_bridge_default_host_triple(char *buf, size_t cap)
 {
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__))
+    if (buf != NULL && cap != 0) {
+#if defined(__aarch64__) || defined(__arm64__)
+        const char *arch = "arm64";
+#else
+        const char *arch = "x86_64";
+#endif
+#ifdef KOVA_MACOS_DEPLOYMENT_TARGET
+        int n = snprintf(buf, cap, "%s-apple-macosx%s", arch, KOVA_MACOS_DEPLOYMENT_TARGET);
+        if (n > 0 && (size_t)n < cap) {
+            return KOVA_LLVM_BRIDGE_OK;
+        }
+#else
+        struct utsname u;
+        if (uname(&u) == 0 && u.release[0] != '\0') {
+            int n = snprintf(buf, cap, "%s-apple-darwin%s", arch, u.release);
+            if (n > 0 && (size_t)n < cap) {
+                return KOVA_LLVM_BRIDGE_OK;
+            }
+        }
+#endif
+    }
+#endif
     if (!ensure_bridge_loaded()) {
         if (buf != NULL && cap != 0) {
             buf[0] = '\0';

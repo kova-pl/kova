@@ -272,15 +272,9 @@ pub fn macho_eh_frame_reloc_pair(offset: i64, eh_base_sym_idx: u32, func_sym_idx
 }
 
 fn compact_unwind(unit: ObjUnit, sections: DomainVec[MachSection], symbols: DomainVec[u32],
-                  needs_eh: bool, eh_sym_idx: u32) -> Result[void, DirectError] {
+                  encs: DomainVec[u32], needs_eh: bool, eh_sym_idx: u32) -> Result[void, DirectError] {
     if unit.unwind_infos.len() == 0 { return Ok(void) }
     let sec = add_section(sections, "__LD", "__compact_unwind")?
-    let encs = DomainVec[u32].new()
-    defer encs.drop()
-    for i in 0..unit.unwind_infos.len() {
-        let frame = unit.unwind_infos.index_get(i)
-        encs.push(derive_arm64_compact_unwind(unit, frame))
-    }
 
     // Emit __TEXT,__eh_frame matching Apple clang -target arm64-apple-darwin format:
     //   CIE aug_data = 0x10 (DW_EH_PE_pcrel | DW_EH_PE_absptr),
@@ -561,11 +555,15 @@ impl Arm64ObjEmitter for MachOArm64Emitter {
         let rodata_sect_num: u64 = if has_rodata { nsects += 1; builtin.bitcast[u64](nsects) } else { 0 }
         let data_sect_num: u64 = if has_data { nsects += 1; builtin.bitcast[u64](nsects) } else { 0 }
 
+        let encs = DomainVec[u32].try_with_capacity(unit.unwind_infos.len()) catch {
+            return Err(DirectError.Encode("oom macho unwind encodings"))
+        }
+        defer encs.drop()
         let mut needs_eh = false
         for i in 0..unit.unwind_infos.len() {
-            if derive_arm64_compact_unwind(unit, unit.unwind_infos.index_get(i)) == ARM64_CU_MODE_DWARF {
-                needs_eh = true
-            }
+            let enc = derive_arm64_compact_unwind(unit, unit.unwind_infos.index_get(i))
+            encs.push(enc)
+            if enc == ARM64_CU_MODE_DWARF { needs_eh = true }
         }
         let base_nsects = nsects
 
@@ -628,7 +626,7 @@ impl Arm64ObjEmitter for MachOArm64Emitter {
             }
             sections.drop()
         }
-        compact_unwind(unit, sections, old_to_new, needs_eh, eh_sym_idx)?
+        compact_unwind(unit, sections, old_to_new, encs, needs_eh, eh_sym_idx)?
         if unit.debug_files.len() > 0 && unit.unwind_infos.len() > 0 {
             dwarf_info(unit, sections)?
             dwarf_lines(unit, sections)?

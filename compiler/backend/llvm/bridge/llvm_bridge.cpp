@@ -56,6 +56,7 @@
 #include <llvm/Transforms/Utils/NameAnonGlobals.h>
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -634,11 +635,19 @@ Status run_linker(const kova_llvm_bridge_link_options& options, lld::Flavor flav
     llvm::SmallVector<const char*, 32> inputs(options.arguments, options.arguments + options.argument_count);
     if (llvm::any_of(inputs, [](const char* arg) { return !nonempty(arg); }))
         return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "link arguments must be nonempty");
+    static const bool profile_link = [] {
+        const char* v = std::getenv("KOVA_LINK_PROFILE");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    const auto t0 = profile_link ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     // Validate the flattened arguments and pass that same sequence to LLD.
     llvm::BumpPtrAllocator response_storage;
-    llvm::cl::ExpansionContext response(response_storage, response_tokenizer(inputs, flavor));
-    if (auto expansion_error = response.expandResponseFiles(inputs))
-        return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, llvm::toString(std::move(expansion_error)));
+    const bool has_response = llvm::any_of(inputs, [](const char* arg) { return arg[0] == '@'; });
+    if (has_response) {
+        llvm::cl::ExpansionContext response(response_storage, response_tokenizer(inputs, flavor));
+        if (auto expansion_error = response.expandResponseFiles(inputs))
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, llvm::toString(std::move(expansion_error)));
+    }
     if (inputs.empty())
         return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "link requires linker inputs");
 
@@ -682,8 +691,10 @@ Status run_linker(const kova_llvm_bridge_link_options& options, lld::Flavor flav
     llvm::sys::fs::file_status before, after;
     const bool coff = flavor == lld::WinLink;
     const bool had_output = coff && !llvm::sys::fs::status(options.output_path, before);
+    const auto t_lld_start = profile_link ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const auto driver = flavor == lld::Wasm ? &lld::wasm::link : native_link();
     const bool ok = driver(argv, llvm::nulls(), llvm::errs(), /*exitEarly=*/false, /*disableOutput=*/false);
+    const auto t_lld_end = profile_link ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const auto status = ok ? KOVA_LLVM_BRIDGE_OK
                            : fail(error, KOVA_LLVM_BRIDGE_LINK_FAILED, "LLVM linker failed");
 #ifdef __APPLE__
@@ -691,6 +702,15 @@ Status run_linker(const kova_llvm_bridge_link_options& options, lld::Flavor flav
         !kova_macho_stack(options.output_path, inputs.data(), inputs.size()))
         return fail(error, KOVA_LLVM_BRIDGE_LINK_FAILED, "cannot set Mach-O main stack size");
 #endif
+    if (profile_link) {
+        const auto t_end = std::chrono::steady_clock::now();
+        const auto prep_us = std::chrono::duration_cast<std::chrono::microseconds>(t_lld_start - t0).count();
+        const auto lld_us = std::chrono::duration_cast<std::chrono::microseconds>(t_lld_end - t_lld_start).count();
+        const auto post_us = std::chrono::duration_cast<std::chrono::microseconds>(t_end - t_lld_end).count();
+        llvm::errs() << "kova_link_profile: args=" << inputs.size()
+                     << " prep_us=" << prep_us << " lld_us=" << lld_us
+                     << " post_us=" << post_us << " total_us=" << (prep_us + lld_us + post_us) << "\n";
+    }
     if (status != KOVA_LLVM_BRIDGE_OK || !coff)
         return status;
     // Verify that LLD wrote a fresh PE at the requested path.
