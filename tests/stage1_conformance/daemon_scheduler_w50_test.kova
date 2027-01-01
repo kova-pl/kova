@@ -1,0 +1,132 @@
+package kova_stage1
+// Regression tests for FINDING-4 (scheduler_heavy_limit overflow/threshold and
+// rss_throttled lifecycle) and FINDING-5 (Worker stdout_slot/stderr_slot).
+import daemon_scheduler
+import daemon_worker
+import host_uds
+import stage1.storage.bytes.{DomainBytes}
+import std.mem.{ArenaMgr, ByteSize}
+import std.text.{contains}
+
+extern "C" fn pipe(fds: *mut i32) -> i32
+extern "C" fn write(fd: i32, buf: *mut u8, count: usize) -> i64
+extern "C" fn close(fd: i32) -> i32
+
+fn test_heavy_limit_boundaries() {
+    let mb: i64 = 1048576
+    let wm: i64 = 1000 * mb
+    // active == 0 always allows 1 heavy slot even under pressure.
+    assert_eq(scheduler_heavy_limit_calc(wm, wm, 3, 0, true, 9000000000000), 1)
+    // High watermark or RSS exceeded returns 0.
+    assert_eq(scheduler_heavy_limit_calc(wm, 850 * mb, 3, 1, false, 320), 0)
+    assert_eq(scheduler_heavy_limit_calc(wm, 100 * mb, 3, 1, true, 320), 0)
+    // Overflow / huge estimate_mb values fail-closed to limit = 1 (never wrap around).
+    assert_eq(scheduler_heavy_limit_calc(4096 * mb, 100 * mb, 3, 1, false, 9000000000000), 1)
+    assert_eq(scheduler_heavy_limit_calc(4096 * mb, 100 * mb, 3, 1, false, 18446744073709551615), 1)
+    assert_eq(scheduler_heavy_limit_calc(4096 * mb, 100 * mb, 3, 2, false, 18446744073709551615), 1)
+    // estimate_mb == 0 falls back to default 320 MiB.
+    assert_eq(scheduler_heavy_limit_calc(2000 * mb, 100 * mb, 3, 1, false, 0), 3)
+    assert_eq(scheduler_heavy_limit_calc(700 * mb, 60 * mb, 3, 1, false, 0), 1)
+    // Exact boundary: (active + 1) * estimate == (watermark - rss) - 1 does NOT throttle.
+    // active = 1, estimate = 300 MiB => (active + 1) * estimate = 600 MiB.
+    // remaining = 600 MiB + 1 byte => rss = 400 MiB - 1 byte.
+    assert_eq(scheduler_heavy_limit_calc(wm, 400 * mb - 1, 3, 1, false, 300), 3)
+    // Exact boundary: (active + 1) * estimate == watermark - rss DOES throttle to 1.
+    assert_eq(scheduler_heavy_limit_calc(wm, 400 * mb, 3, 1, false, 300), 1)
+    // Multi-active exact boundary: active = 2, estimate = 200 MiB => 3 * 200 MiB = 600 MiB.
+    assert_eq(scheduler_heavy_limit_calc(wm, 400 * mb - 1, 3, 2, false, 200), 3)
+    assert_eq(scheduler_heavy_limit_calc(wm, 400 * mb, 3, 2, false, 200), 1)
+}
+
+fn test_rss_throttled_persists_and_drops_cleanly() {
+    let pool = scheduler_new()
+    defer scheduler_drop(pool)
+    let status0 = scheduler_status(pool, "{}")
+    assert_msg(contains(status0, "\"rss_throttled\":0"), "initial rss_throttled is 0")
+    // Force high-watermark condition via pool.rss_throttled mutation path (value-passed Scheduler).
+    let mut active_job = Job {
+        request: DomainBytes.new(), key: "", emitted: false, workspace: "/tmp",
+        llvm: true, priority: 1, client: -1, slot: -1, pid: 12345,
+    }
+    pool.jobs.push(active_job)
+    let queued_job = Job {
+        request: DomainBytes.new(), key: "", emitted: false, workspace: "/tmp",
+        llvm: true, priority: 1, client: -1, slot: -1, pid: 0,
+    }
+    let mut low_pool = pool
+    low_pool.watermark = 1
+    assert_msg(!scheduler_dispatchable(low_pool, queued_job), "high watermark blocks second heavy job")
+    queued_job.request.drop()
+    let status1 = scheduler_status(pool, "{}")
+    assert_msg(contains(status1, "\"rss_throttled\":1"), "rss_throttled persisted across pass-by-value")
+}
+
+fn test_worker_unregistered_slots_do_not_alias_interests() {
+    let mut p0 = DomainBytes.try_with_capacity(8) catch { assert_msg(false, "alloc p0"); return }
+    defer p0.drop()
+    p0.set_len(8)
+    let mut p1 = DomainBytes.try_with_capacity(8) catch { assert_msg(false, "alloc p1"); return }
+    defer p1.drop()
+    p1.set_len(8)
+    let p0_ptr = unsafe { builtin.ptr_cast[*mut i32](p0.as_mut_ptr()) }
+    let p1_ptr = unsafe { builtin.ptr_cast[*mut i32](p1.as_mut_ptr()) }
+    assert_eq(unsafe { pipe(p0_ptr) }, 0)
+    assert_eq(unsafe { pipe(p1_ptr) }, 0)
+    let p0_base = unsafe { builtin.lossy_to[i64](builtin.addr(p0.as_mut_ptr())) }
+    let p1_base = unsafe { builtin.lossy_to[i64](builtin.addr(p1.as_mut_ptr())) }
+    let r0 = unsafe { ptr_load[i32](p0_base, 0) }
+    let w0 = unsafe { ptr_load[i32](p0_base, 1) }
+    let r1 = unsafe { ptr_load[i32](p1_base, 0) }
+    let w1 = unsafe { ptr_load[i32](p1_base, 1) }
+    defer {
+        let _ = unsafe { close(r0) }
+        let _ = unsafe { close(w0) }
+        let _ = unsafe { close(r1) }
+        let _ = unsafe { close(w1) }
+    }
+    let mut byte_buf = DomainBytes.owned_from_str("X") catch { assert_msg(false, "alloc byte"); return }
+    defer byte_buf.drop()
+    assert_eq(unsafe { write(w0, byte_buf.as_mut_ptr(), 1) }, 1)
+    assert_eq(unsafe { write(w1, byte_buf.as_mut_ptr(), 1) }, 1)
+
+    // Drain any prior interests and populate interests[0] and interests[1] as ready.
+    let _ = unsafe { kd_poll(0) }
+    assert_eq(unsafe { kd_add(r0) }, 0)
+    assert_eq(unsafe { kd_add(r1) }, 1)
+    assert_msg(unsafe { kd_poll(0) } >= 2, "both pipe read ends ready in interests[0..1]")
+    assert_msg(unsafe { kd_ready(0) } != 0 && unsafe { kd_ready(1) } != 0, "slots 0 and 1 ready")
+
+    let pool = scheduler_new()
+    defer scheduler_drop(pool)
+    pool.workers.push(Worker {
+        pid: 999999, control: -1, stdout: r0, stderr: r1,
+        workspace: "/tmp", llvm: false, busy: true,
+        slot: -1, stdout_slot: -1, stderr_slot: -1,
+    })
+    pool.jobs.push(Job {
+        request: DomainBytes.new(), key: "", emitted: false, workspace: "/tmp",
+        llvm: false, priority: 1, client: w0, slot: -1, pid: 999999,
+    })
+    scheduler_service(pool)
+    assert_eq(pool.workers.len(), 1)
+    assert_eq(pool.jobs.len(), 1)
+    assert_msg(!pool.jobs.index_get(0).emitted, "unregistered worker slots must not alias interests[0..1]")
+
+    // Detach dummy worker and client fd before scheduler_drop so it does not kill/close test fixtures.
+    let _ = pool.workers.pop()
+    let mut job = pool.jobs.index_get(0)
+    job.client = -1
+    pool.jobs.set(0, job)
+}
+
+fn main() -> i64 {
+    let arena = ArenaMgr.create(ByteSize.b(16777216))
+    defer arena.destroy()
+    with (mem: arena) {
+        test_heavy_limit_boundaries()
+        test_rss_throttled_persists_and_drops_cleanly()
+        test_worker_unregistered_slots_do_not_alias_interests()
+    }
+    println("daemon scheduler w50 conformance PASS")
+    return 0
+}

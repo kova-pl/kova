@@ -18,15 +18,52 @@ pub extern "C" fn keel_env_get(name: String) -> String
 pub struct BuildCas { pub fs: BuildCacheFs, pub pin: i64 = 0 }
 pub struct BuildActionOutput { pub bytes: DomainBytes, pub used: DomainVec[BuildUsedSymbols] }
 pub struct BuildCachedOutput { pub bytes: DomainBytes, pub digest: String, pub hit: bool, pub cutoff: i64 }
+pub struct BuildCachePathSplit { pub clean: String, pub parent: String, pub leaf: String }
+
+fn build_cas_is_windows() -> bool {
+    return unsafe { keel_rt_host_os() } == "windows"
+}
+
+pub fn build_cache_split_parent(path: String, windows: bool) -> Result[BuildCachePathSplit, String] {
+    let norm = if windows { replace_all(path, "\\", "/") } else { path }
+    let unc = windows && build_cas_is_unc(norm)
+    let share_end = if unc { path_unc_share_end(norm) } else { -1 }
+    if unc && share_end < 0 { return Err("cannot open global cache root") }
+    let drive = windows && has_drive_root(norm)
+    let root_end = if unc { share_end } else if drive { 3 } else { 1 }
+    let mut end = build_str_len(path)
+    while end > root_end {
+        let ch = build_str_at(path, end - 1)
+        if ch == 47 || (windows && ch == 92) { end -= 1 } else { break }
+    }
+    let clean = build_str_slice(path, 0, end)
+    if build_str_eq(clean, "") || build_str_eq(clean, ".") || build_str_eq(clean, "/") ||
+        (drive && end == 3) || (unc && share_end == end) {
+        return Err("cannot open global cache root")
+    }
+    let mut slash = end - 1
+    while slash >= 0 {
+        let ch = build_str_at(clean, slash)
+        if ch == 47 || (windows && ch == 92) { break }
+        slash -= 1
+    }
+    let parent = if slash < 0 { "." }
+        else if slash == 0 { "/" }
+        else if drive && slash == 2 { build_str_slice(clean, 0, 3) }
+        else { build_str_slice(clean, 0, slash) }
+    let leaf = build_str_slice(clean, slash + 1, end)
+    if build_str_eq(parent, clean) || build_str_eq(leaf, "") {
+        return Err("cannot open global cache root")
+    }
+    return Ok(BuildCachePathSplit { clean: clean, parent: parent, leaf: leaf })
+}
+
 pub fn build_cache_directory(path: String) -> Result[BuildCacheFs, String] {
-    let opened = BuildCacheFs.open(path) catch { let mut end = build_str_len(path)
-        while end > 1 && build_str_at(path, end - 1) == 47 { end -= 1 }
-        let clean = build_str_slice(path, 0, end); let mut slash = end - 1
-        while slash >= 0 && build_str_at(clean, slash) != 47 { slash -= 1 }
-        let parent = if slash < 0 { "." } else if slash == 0 { "/" } else { build_str_slice(clean, 0, slash) }; let leaf = build_str_slice(clean, slash + 1, end)
-        if build_str_eq(clean, ".") || build_str_eq(clean, "/") || build_str_eq(leaf, "") { return Err("cannot open global cache root") }
-        let fs = build_cache_directory(parent)?; defer fs.destroy(); fs.mkdir_all(leaf) catch { return Err("cannot create global cache root") }
-        let created = BuildCacheFs.open(clean) catch { return Err("cannot open global cache root") }
+    let opened = BuildCacheFs.open(path) catch {
+        let split = build_cache_split_parent(path, build_cas_is_windows())?
+        let fs = build_cache_directory(split.parent)?; defer fs.destroy()
+        fs.mkdir_all(split.leaf) catch { return Err("cannot create global cache root") }
+        let created = BuildCacheFs.open(split.clean) catch { return Err("cannot open global cache root") }
         return Ok(created)
     }
     return Ok(opened)
@@ -128,7 +165,7 @@ pub fn build_cache_parent_path(path: String, root_end: i64) -> Result[String, St
 }
 
 pub fn build_cache_root_path(path: String) -> Result[String, String] {
-    let windows = unsafe { keel_rt_host_os() } == "windows"
+    let windows = build_cas_is_windows()
     let drive = windows && has_drive_root(path)
     let unc = windows && build_cas_is_unc(path)
     let share_end = if unc { path_unc_share_end(path) } else { -1 }

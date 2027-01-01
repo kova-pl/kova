@@ -1,0 +1,158 @@
+package kova_stage1
+// Executable Stage-1 conformance regression tests for FINDING-1
+// (build_engine_require additive feature semantics) and FINDING-3
+// (build_cache_split_parent / build_cache_directory cross-platform handling).
+import build_cas
+import build_dag
+import build_engine
+import build_options
+import stage1.storage.manifest.{DomainBuildManifest, domain_manifest_release}
+import stage1.storage.vec.{DomainVec}
+import std.mem.{ArenaMgr, ByteSize}
+import std.sys.workspace.{BuildOptionValue}
+
+extern "C" fn mkdtemp(template: *mut u8) -> *mut u8
+extern "C" fn rmdir(path: *const u8) -> i32
+
+fn w50_ok[T](result: Result[T, String]) -> T {
+    return match result {
+        Ok(value) => value,
+        Err(error) => { assert_msg(false, error); w50_ok(result) },
+    }
+}
+
+fn w50_void(result: Result[void, String]) {
+    result catch error { assert_msg(false, error) }
+}
+
+fn w50_err[T](result: Result[T, String], expected: String) {
+    match result {
+        Ok(_) => { assert_msg(false, "expected error: " + expected) },
+        Err(msg) => { assert_msg(build_text_contains(msg, expected), "unexpected error: " + msg) },
+    }
+}
+
+fn w50_manifest(source: String) -> DomainBuildManifest {
+    return w50_ok(build_check_manifest(source, "mod.kova", None))
+}
+
+fn test_finding1_additive_feature_merge_and_conflicts() {
+    // 1. additive == true: a requests enabled=false, b requests enabled=true;
+    //    build_options_merge ORs lib.enabled to true; build_engine_plan must succeed.
+    let a = w50_manifest("Mod {name: \"a\", deps: {lib: {path: \"lib\", options: {enabled: false}}}}")
+    let b = w50_manifest("Mod {name: \"b\", deps: {lib: {path: \"lib\", options: {enabled: true}}}}")
+    let lib = w50_manifest("Mod {name: \"lib\"}")
+    defer domain_manifest_release(a)
+    defer domain_manifest_release(b)
+    defer domain_manifest_release(lib)
+
+    let empty_opts = build_options_new()
+    defer build_options_destroy(empty_opts)
+    let lib_opts = build_options_new()
+    defer build_options_destroy(lib_opts)
+    w50_void(build_feature_declare(lib_opts, "enabled", false))
+
+    let reqs = DomainVec[BuildOptionRequest].new()
+    defer reqs.drop()
+    reqs.push(BuildOptionRequest { name: "enabled", value: BuildOptionValue.Bool(false) })
+    reqs.push(BuildOptionRequest { name: "enabled", value: BuildOptionValue.Bool(true) })
+    w50_void(build_options_merge(lib_opts, reqs))
+
+    let engine = w50_ok(build_engine_new("compiler-v1", "aarch64-apple-darwin", false, "", "none", false))
+    defer build_engine_destroy(engine)
+    let lib_id = w50_ok(build_engine_add(engine, lib, lib_opts, build_blake3_hex("lib-add"), false))
+    let a_id = w50_ok(build_engine_add(engine, a, empty_opts, build_blake3_hex("a-add"), false))
+    let b_id = w50_ok(build_engine_add(engine, b, empty_opts, build_blake3_hex("b-add"), false))
+
+    let plan = w50_ok(build_engine_plan(engine, ""))
+    defer build_plan_destroy(plan)
+    assert_eq(plan.order.len(), 3)
+    assert_eq(plan.order.index_get(0), lib_id)
+    assert_eq(plan.batches.len(), 2)
+    assert_eq(plan.batches.index_get(0).len(), 1)
+    assert_eq(plan.batches.index_get(1).len(), 2)
+    assert_msg(
+        (plan.order.index_get(1) == a_id && plan.order.index_get(2) == b_id) ||
+        (plan.order.index_get(1) == b_id && plan.order.index_get(2) == a_id),
+        "both consumers depend on lib",
+    )
+
+    // 2. additive == true reverse conflict: current=false while consumer b requests true.
+    w50_void(build_option_apply(lib_opts, "enabled", BuildOptionValue.Bool(false)))
+    w50_err(build_engine_plan(engine, ""), "dependency option conflict for `lib.enabled`")
+
+    // 3. additive == false non-additive bool: current=true while consumer requests false still conflicts.
+    let strict_app = w50_manifest("Mod {name: \"strict_app\", deps: {lib: {path: \"lib\", options: {strict: false}}}}")
+    defer domain_manifest_release(strict_app)
+    let strict_opts = build_options_new()
+    defer build_options_destroy(strict_opts)
+    let tags = DomainVec[String].new()
+    w50_void(build_option_declare(strict_opts, BuildOptionDef {
+        name: "strict", description: "",
+        default_value: BuildOptionValue.Bool(true),
+        current_value: BuildOptionValue.Bool(true),
+        enum_tags: tags, additive: false,
+    }))
+    let engine2 = w50_ok(build_engine_new("compiler-v1", "aarch64-apple-darwin", false, "", "none", false))
+    defer build_engine_destroy(engine2)
+    let _l2 = w50_ok(build_engine_add(engine2, lib, strict_opts, build_blake3_hex("lib-strict"), false))
+    let _c2 = w50_ok(build_engine_add(engine2, strict_app, empty_opts, build_blake3_hex("strict-app"), false))
+    w50_err(build_engine_plan(engine2, ""), "dependency option conflict for `lib.strict`")
+}
+
+fn test_finding3_cache_split_matrix_and_fs() {
+    // Pure cross-platform matrix covering Windows drive/backslash/UNC and POSIX paths.
+    let s1 = w50_ok(build_cache_split_parent("C:\\Users\\me\\.cache\\kova", true))
+    assert_msg(s1.clean == "C:\\Users\\me\\.cache\\kova" && s1.parent == "C:\\Users\\me\\.cache" && s1.leaf == "kova", "win backslash")
+
+    let s2 = w50_ok(build_cache_split_parent("C:/new_cache", true))
+    assert_msg(s2.clean == "C:/new_cache" && s2.parent == "C:/" && s2.leaf == "new_cache", "win drive root child")
+
+    w50_err(build_cache_split_parent("C:/", true), "cannot open global cache root")
+    w50_err(build_cache_split_parent("C:\\", true), "cannot open global cache root")
+
+    let s3 = w50_ok(build_cache_split_parent("C:/a/b/", true))
+    assert_msg(s3.clean == "C:/a/b" && s3.parent == "C:/a" && s3.leaf == "b", "win trailing slash")
+
+    let s4 = w50_ok(build_cache_split_parent("//server/share/sub", true))
+    assert_msg(s4.clean == "//server/share/sub" && s4.parent == "//server/share" && s4.leaf == "sub", "win UNC slash")
+
+    w50_err(build_cache_split_parent("//server/share", true), "cannot open global cache root")
+    w50_err(build_cache_split_parent("//server/share/", true), "cannot open global cache root")
+
+    let s5 = w50_ok(build_cache_split_parent("\\\\server\\share\\sub", true))
+    assert_msg(s5.clean == "\\\\server\\share\\sub" && s5.parent == "\\\\server\\share" && s5.leaf == "sub", "win UNC backslash")
+
+    w50_err(build_cache_split_parent("\\\\server\\share", true), "cannot open global cache root")
+    w50_err(build_cache_split_parent("//server", true), "cannot open global cache root")
+
+    let s6 = w50_ok(build_cache_split_parent("/tmp/cache/", false))
+    assert_msg(s6.clean == "/tmp/cache" && s6.parent == "/tmp" && s6.leaf == "cache", "posix trailing slash")
+
+    let s7 = w50_ok(build_cache_split_parent("kova.lock", false))
+    assert_msg(s7.clean == "kova.lock" && s7.parent == "." && s7.leaf == "kova.lock", "relative path")
+
+    w50_err(build_cache_split_parent("/", false), "cannot open global cache root")
+    w50_err(build_cache_split_parent(".", false), "cannot open global cache root")
+    w50_err(build_cache_split_parent("", false), "cannot open global cache root")
+
+    // Real filesystem multi-level directory creation with trailing slash.
+    let base = "/tmp/kova-w50-cas-dir-test"
+    let nested_fs = w50_ok(build_cache_directory(base + "/nested/deep/cache/"))
+    defer nested_fs.destroy()
+    nested_fs.write_atomic("probe.txt", "ok") catch { assert_msg(false, "write probe") }
+    let content = nested_fs.read_to_string("probe.txt", 1024) catch { assert_msg(false, "read probe"); "" }
+    assert_msg(content == "ok", "nested trailing-slash cache writable")
+    nested_fs.remove("probe.txt") catch {}
+}
+
+fn main() -> i64 {
+    let arena = ArenaMgr.create(ByteSize.b(33554432))
+    defer arena.destroy()
+    with (mem: arena) {
+        test_finding1_additive_feature_merge_and_conflicts()
+        test_finding3_cache_split_matrix_and_fs()
+    }
+    println("build w50 purefix conformance PASS")
+    return 0
+}

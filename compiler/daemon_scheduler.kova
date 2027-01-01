@@ -36,7 +36,7 @@ pub struct Scheduler {
     budget: i64,
     watermark: i64,
     heavy_slots_max: i64,
-    rss_throttled_count: i64,
+    rss_throttled: DomainVec[i64],
 }
 
 pub fn scheduler_new() -> Scheduler {
@@ -53,11 +53,13 @@ pub fn scheduler_new() -> Scheduler {
     } else { requested_heavy }
     let stats = DomainVec[FlightStats].new()
     stats.push(FlightStats { hits: 0, misses: 0, coalesced_pkgs: 0 })
+    let rss_throttled = DomainVec[i64].new()
+    rss_throttled.push(0)
     return Scheduler {
         stats: stats,
         jobs: DomainVec[Job].new(), workers: DomainVec[Worker].new(),
         budget: workers, watermark: cap * 1048576,
-        heavy_slots_max: builtin.lossy_to[i64](heavy), rss_throttled_count: 0,
+        heavy_slots_max: builtin.lossy_to[i64](heavy), rss_throttled: rss_throttled,
     }
 }
 
@@ -109,6 +111,7 @@ pub fn scheduler_drop(pool: Scheduler) {
     pool.workers.drop()
     pool.jobs.drop()
     pool.stats.drop()
+    pool.rss_throttled.drop()
 }
 
 pub fn scheduler_enqueue(pool: Scheduler, arena: ArenaMgr, req: DaemonRequest, raw: String, fd: i32) -> bool {
@@ -186,25 +189,33 @@ fn scheduler_heavy_active(pool: Scheduler) -> i64 {
     return active
 }
 
-fn scheduler_heavy_limit(pool: Scheduler, active: i64) -> i64 {
+pub fn scheduler_heavy_limit_calc(watermark: i64, rss: i64, heavy_slots_max: i64, active: i64, rss_exceeded: bool, raw_estimate_mb: u64) -> i64 {
     if active == 0 { return 1 }
-    let rss = builtin.lossy_to[i64](unsafe { keel_rt_host_rss_bytes() })
-    let high = host_daemon_rss_exceeded() || rss >= pool.watermark * 85 / 100
+    let high = rss_exceeded || rss >= watermark * 85 / 100
     if high { return 0 }
-    let elevated = rss >= pool.watermark * 70 / 100
-    let mut limit = if elevated { 1 } else { pool.heavy_slots_max }
-    let estimate_mb = hps_unsigned(daemon_env_get("KOVA_DAEMON_HEAVY_JOB_EST_MB") ?? { "" }) ?? { 320 }
-    let estimate = builtin.lossy_to[i64](estimate_mb) * 1048576
-    if active > 0 && rss + (active + 1) * estimate >= pool.watermark { limit = 1 }
+    let elevated = rss >= watermark * 70 / 100
+    let mut limit = if elevated { 1 } else { heavy_slots_max }
+    let estimate_mb: i64 = if raw_estimate_mb == 0 { 320 } else if raw_estimate_mb > 1048576 { 1048576 } else { builtin.lossy_to[i64](raw_estimate_mb) }
+    let estimate = estimate_mb * 1048576
+    let remaining = watermark - rss
+    if active > 0 && (remaining <= 0 || estimate >= (remaining + active) / (active + 1)) {
+        limit = 1
+    }
     return limit
 }
 
-fn scheduler_dispatchable(mut pool: Scheduler, job: Job) -> bool {
+fn scheduler_heavy_limit(pool: Scheduler, active: i64) -> i64 {
+    let rss = builtin.lossy_to[i64](unsafe { keel_rt_host_rss_bytes() })
+    let raw_estimate_mb = hps_unsigned(daemon_env_get("KOVA_DAEMON_HEAVY_JOB_EST_MB") ?? { "" }) ?? { 320 }
+    return scheduler_heavy_limit_calc(pool.watermark, rss, pool.heavy_slots_max, active, host_daemon_rss_exceeded(), raw_estimate_mb)
+}
+
+fn scheduler_dispatchable(pool: Scheduler, job: Job) -> bool {
     if !job.llvm { return true }
     let active = scheduler_heavy_active(pool)
     let limit = scheduler_heavy_limit(pool, active)
     if active >= limit {
-        if limit == 0 { pool.rss_throttled_count += 1 }
+        if limit == 0 { pool.rss_throttled.set(0, pool.rss_throttled.index_get(0) + 1) }
         return false
     }
     return true
@@ -248,8 +259,8 @@ pub fn scheduler_interest(pool: Scheduler) {
     while i < pool.workers.len() {
         let mut w = pool.workers.index_get(i)
         w.slot = unsafe { kd_add(w.control) }
-        let _ = unsafe { kd_add(w.stdout) }
-        let _ = unsafe { kd_add(w.stderr) }
+        w.stdout_slot = unsafe { kd_add(w.stdout) }
+        w.stderr_slot = unsafe { kd_add(w.stderr) }
         pool.workers.set(i, w)
         i += 1
     }
@@ -377,8 +388,8 @@ pub fn scheduler_service(pool: Scheduler) {
             scheduler_remove(pool, i)
             continue
         }
-        let stdout = done || unsafe { kd_ready(w.slot + 1) } != 0
-        let stderr = done || unsafe { kd_ready(w.slot + 2) } != 0
+        let stdout = done || unsafe { kd_ready(w.stdout_slot) } != 0
+        let stderr = done || unsafe { kd_ready(w.stderr_slot) } != 0
         if (stdout && !scheduler_stream(pool, j, w.stdout, KD_STDOUT_CHUNK, done)) ||
            (stderr && !scheduler_stream(pool, j, w.stderr, KD_STDERR_CHUNK, done)) {
             scheduler_finish(pool, j, "")
@@ -417,7 +428,7 @@ pub fn scheduler_status(pool: Scheduler, base: String) -> String {
     json.field_i64("heavy_active", heavy_active)
     json.field_i64("heavy_limit", heavy_limit)
     json.field_i64("heavy_queued", heavy_queued)
-    json.field_i64("rss_throttled", pool.rss_throttled_count)
+    json.field_i64("rss_throttled", pool.rss_throttled.index_get(0))
     json.field_i64("cpu_budget", pool.budget)
     json.field_i64("memory_watermark_bytes", pool.watermark)
     let mut active: i64 = 0
