@@ -1810,8 +1810,16 @@ int kova_khp2_root_begin_close_and_drain(kova_dispatch_root_t *root, uint32_t ti
     atomic_store_explicit(&root->closing, 1u, memory_order_seq_cst);
     uint64_t deadline = khp2_now_ns() + (uint64_t)timeout_ms * 1000000ULL;
     for (;;) {
-        uint32_t ops = atomic_load_explicit(&root->active_ops, memory_order_seq_cst);
-        if (ops == 0u && khp2_all_hazards_clear(root)) return (int)KOVA_KHP2_OK;
+        /* Exact SeqCst order: scan all 64 hazard slots FIRST, THEN check
+         * active_ops == 0, THEN confirm hazards remain empty. Because closing=1
+         * blocks new pins and release increments active_ops strictly BEFORE
+         * clearing its hazard slot, no reader can be inside acquire, holding a
+         * pin, or inside release/reclaim once this triple check succeeds. */
+        if (khp2_all_hazards_clear(root) &&
+            atomic_load_explicit(&root->active_ops, memory_order_seq_cst) == 0u &&
+            khp2_all_hazards_clear(root)) {
+            return (int)KOVA_KHP2_OK;
+        }
         if (khp2_now_ns() >= deadline) return (int)KOVA_KHP2_ACQUIRE_CONTENTION;
         sched_yield();
         usleep(1000);
@@ -2157,6 +2165,8 @@ typedef struct hp_rev3_state {
     keel_dev_ctx_t *ctx;
     bool in_use;
     bool root_initialized;
+    _Atomic(uint32_t) closing;
+    _Atomic(uint32_t) table_refs;
     keel_os_mutex_t state_lock;
     bool state_lock_init;
     uint64_t rev3_epoch;
@@ -2184,7 +2194,7 @@ typedef struct hp_rev3_state {
 static hp_rev3_state_t hp_rev3_table[HP_REV3_MAX_CTXS];
 static keel_os_mutex_t hp_rev3_lock = KEEL_OS_MUTEX_INITIALIZER;
 
-static hp_rev3_state_t *hp_rev3_lookup(keel_dev_ctx_t *ctx, bool create, uint32_t slot_count) {
+static hp_rev3_state_t *hp_rev3_retain_state(keel_dev_ctx_t *ctx, bool create, uint32_t slot_count) {
     if (!ctx) return NULL;
     pthread_mutex_lock(keel_os_mutex_native(&hp_rev3_lock));
     hp_rev3_state_t *slot = NULL;
@@ -2196,6 +2206,10 @@ static hp_rev3_state_t *hp_rev3_lookup(keel_dev_ctx_t *ctx, bool create, uint32_
         }
         if (!hp_rev3_table[i].in_use && !free_slot) free_slot = &hp_rev3_table[i];
     }
+    if (slot && atomic_load_explicit(&slot->closing, memory_order_seq_cst) != 0u) {
+        pthread_mutex_unlock(keel_os_mutex_native(&hp_rev3_lock));
+        return NULL;
+    }
     if (!slot && create && free_slot) {
         if (ctx->in_flight_slab_id != 0u || ctx->epoch != 0u) {
             /* Forbid mixing legacy rev-2 slab state and rev-3 on one ctx. */
@@ -2203,6 +2217,8 @@ static hp_rev3_state_t *hp_rev3_lookup(keel_dev_ctx_t *ctx, bool create, uint32_
             return NULL;
         }
         memset(free_slot, 0, sizeof(*free_slot));
+        atomic_init(&free_slot->closing, 0u);
+        atomic_init(&free_slot->table_refs, 0u);
         pthread_mutex_init(keel_os_mutex_native(&free_slot->state_lock), NULL);
         free_slot->state_lock_init = true;
         free_slot->ctx = ctx;
@@ -2214,27 +2230,47 @@ static hp_rev3_state_t *hp_rev3_lookup(keel_dev_ctx_t *ctx, bool create, uint32_
         if (kova_khp2_root_init(&slot->root, sc, NULL, NULL, NULL) == (int)KOVA_KHP2_OK) {
             slot->root_initialized = true;
         } else {
-            slot = NULL;
+            pthread_mutex_unlock(keel_os_mutex_native(&hp_rev3_lock));
+            return NULL;
         }
+    }
+    if (slot) {
+        /* Acquire table_refs strictly while holding hp_rev3_lock so cleanup
+         * can never clear or reuse this slot while a caller holds `slot`. */
+        atomic_fetch_add_explicit(&slot->table_refs, 1u, memory_order_seq_cst);
     }
     pthread_mutex_unlock(keel_os_mutex_native(&hp_rev3_lock));
     return slot;
 }
 
+static void hp_rev3_release_state(hp_rev3_state_t *st) {
+    if (!st) return;
+    atomic_fetch_sub_explicit(&st->table_refs, 1u, memory_order_seq_cst);
+}
+
 static bool hp_rev3_is_active(const keel_dev_ctx_t *ctx) {
-    hp_rev3_state_t *st = hp_rev3_lookup((keel_dev_ctx_t *)ctx, false, 0u);
-    return st && st->root_initialized;
+    hp_rev3_state_t *st = hp_rev3_retain_state((keel_dev_ctx_t *)ctx, false, 0u);
+    bool active = st && st->root_initialized;
+    hp_rev3_release_state(st);
+    return active;
 }
 
 static uintptr_t hp_rev3_lookup_entry_pinned(const keel_dev_ctx_t *ctx, uint32_t slot_idx) {
-    hp_rev3_state_t *st = hp_rev3_lookup((keel_dev_ctx_t *)ctx, false, 0u);
-    if (!st || !st->root_initialized) return 0u;
-    kova_khp2_pin_t pin;
-    if (kova_khp2_root_acquire_pin(&st->root, &pin) != (int)KOVA_KHP2_OK) return 0u;
-    void *entry = NULL;
-    int rc = kova_khp2_root_read_slot(&st->root, &pin, slot_idx, &entry);
-    (void)kova_khp2_root_release_pin(&st->root, &pin);
-    return (rc == (int)KOVA_KHP2_OK) ? (uintptr_t)entry : 0u;
+    hp_rev3_state_t *st = hp_rev3_retain_state((keel_dev_ctx_t *)ctx, false, 0u);
+    if (!st) return 0u;
+    uintptr_t result = 0u;
+    if (st->root_initialized) {
+        kova_khp2_pin_t pin;
+        if (kova_khp2_root_acquire_pin(&st->root, &pin) == (int)KOVA_KHP2_OK) {
+            void *entry = NULL;
+            if (kova_khp2_root_read_slot(&st->root, &pin, slot_idx, &entry) == (int)KOVA_KHP2_OK) {
+                result = (uintptr_t)entry;
+            }
+            (void)kova_khp2_root_release_pin(&st->root, &pin);
+        }
+    }
+    hp_rev3_release_state(st);
+    return result;
 }
 
 static void hp_rev3_cleanup_ctx(keel_dev_ctx_t *ctx) {
@@ -2244,24 +2280,36 @@ static void hp_rev3_cleanup_ctx(keel_dev_ctx_t *ctx) {
     for (uint32_t i = 0; i < HP_REV3_MAX_CTXS; ++i) {
         if (hp_rev3_table[i].in_use && hp_rev3_table[i].ctx == ctx) {
             st = &hp_rev3_table[i];
+            atomic_store_explicit(&st->closing, 1u, memory_order_seq_cst);
+            if (st->root_initialized) {
+                atomic_store_explicit(&st->root.closing, 1u, memory_order_seq_cst);
+            }
             break;
         }
     }
     pthread_mutex_unlock(keel_os_mutex_native(&hp_rev3_lock));
     if (!st) return;
 
-    /* Mark closing and drain ALL live hazard pins BEFORE freeing generations
-     * or clearing table ownership so active readers never hit UAF! */
-    int drained = (int)KOVA_KHP2_OK;
-    if (st->root_initialized) {
-        drained = kova_khp2_root_begin_close_and_drain(&st->root, 5000u);
-    }
-    if (drained != (int)KOVA_KHP2_OK) {
-        /* Keep mappings and ownership alive rather than risking UAF. */
-        return;
+    /* Wait until ALL table_refs, hazard pins, AND root active_ops reach 0
+     * BEFORE destroying root or clearing/reusing the side-table slot! */
+    uint64_t deadline = khp2_now_ns() + 5000ULL * 1000000ULL;
+    for (;;) {
+        bool refs_zero = (atomic_load_explicit(&st->table_refs, memory_order_seq_cst) == 0u);
+        bool root_clear = true;
+        if (st->root_initialized) {
+            root_clear = (khp2_all_hazards_clear(&st->root) &&
+                          atomic_load_explicit(&st->root.active_ops, memory_order_seq_cst) == 0u &&
+                          khp2_all_hazards_clear(&st->root));
+        }
+        if (refs_zero && root_clear) break;
+        if (khp2_now_ns() >= deadline) {
+            /* Keep mappings, slot ownership, and closing=1 intact rather than risking UAF. */
+            return;
+        }
+        sched_yield();
+        usleep(1000);
     }
 
-    pthread_mutex_lock(keel_os_mutex_native(&hp_rev3_lock));
     free(st->staged_updates);
     st->staged_updates = NULL;
     if (st->root_initialized) {
@@ -2272,27 +2320,35 @@ static void hp_rev3_cleanup_ctx(keel_dev_ctx_t *ctx) {
         pthread_mutex_destroy(keel_os_mutex_native(&st->state_lock));
         st->state_lock_init = false;
     }
+    pthread_mutex_lock(keel_os_mutex_native(&hp_rev3_lock));
     memset(st, 0, sizeof(*st));
     pthread_mutex_unlock(keel_os_mutex_native(&hp_rev3_lock));
 }
 
 int kova_khp2_ctx_init_rev3(keel_dev_ctx_t *ctx, uint32_t slot_count) {
     if (!ctx || slot_count == 0u) return (int)KOVA_KHP2_ERR;
-    return hp_rev3_lookup(ctx, true, slot_count) ? (int)KOVA_KHP2_OK : (int)KOVA_KHP2_ERR;
+    hp_rev3_state_t *st = hp_rev3_retain_state(ctx, true, slot_count);
+    if (!st) return (int)KOVA_KHP2_ERR;
+    hp_rev3_release_state(st);
+    return (int)KOVA_KHP2_OK;
 }
 
 kova_dispatch_root_t *kova_khp2_ctx_get_root(keel_dev_ctx_t *ctx) {
-    hp_rev3_state_t *st = hp_rev3_lookup(ctx, false, 0u);
-    return (st && st->root_initialized) ? &st->root : NULL;
+    hp_rev3_state_t *st = hp_rev3_retain_state(ctx, false, 0u);
+    if (!st) return NULL;
+    kova_dispatch_root_t *r = st->root_initialized ? &st->root : NULL;
+    hp_rev3_release_state(st);
+    return r;
 }
 
 int kova_khp2_ctx_set_resolver(keel_dev_ctx_t *ctx, kova_khp2_resolve_fn fn, void *user_ctx) {
-    hp_rev3_state_t *st = hp_rev3_lookup(ctx, false, 0u);
+    hp_rev3_state_t *st = hp_rev3_retain_state(ctx, false, 0u);
     if (!st) return (int)KOVA_KHP2_ERR;
     pthread_mutex_lock(keel_os_mutex_native(&st->state_lock));
     st->resolve_fn = fn;
     st->resolve_ctx = user_ctx;
     pthread_mutex_unlock(keel_os_mutex_native(&st->state_lock));
+    hp_rev3_release_state(st);
     return (int)KOVA_KHP2_OK;
 }
 
@@ -2301,11 +2357,13 @@ int kova_khp2_ctx_register_target(keel_dev_ctx_t *ctx, uint32_t slot_id,
                                   const uint8_t entry_symbol[32],
                                   const uint8_t abi_digest[32],
                                   void *fn_ptr) {
-    hp_rev3_state_t *st = hp_rev3_lookup(ctx, false, 0u);
-    if (!st || !graph_digest || !entry_symbol || !abi_digest || !fn_ptr) {
+    if (!graph_digest || !entry_symbol || !abi_digest || !fn_ptr) return (int)KOVA_KHP2_ERR;
+    hp_rev3_state_t *st = hp_rev3_retain_state(ctx, false, 0u);
+    if (!st) return (int)KOVA_KHP2_ERR;
+    if (slot_id >= st->root.slot_count) {
+        hp_rev3_release_state(st);
         return (int)KOVA_KHP2_ERR;
     }
-    if (slot_id >= st->root.slot_count) return (int)KOVA_KHP2_ERR;
     pthread_mutex_lock(keel_os_mutex_native(&st->state_lock));
     hp_rev3_target_t *t = NULL;
     for (uint32_t i = 0; i < st->target_count; ++i) {
@@ -2320,6 +2378,7 @@ int kova_khp2_ctx_register_target(keel_dev_ctx_t *ctx, uint32_t slot_id,
     if (!t) {
         if (st->target_count >= HP_REV3_MAX_TARGETS) {
             pthread_mutex_unlock(keel_os_mutex_native(&st->state_lock));
+            hp_rev3_release_state(st);
             return (int)KOVA_KHP2_BUDGET_EXCEEDED;
         }
         t = &st->targets[st->target_count++];
@@ -2331,24 +2390,31 @@ int kova_khp2_ctx_register_target(keel_dev_ctx_t *ctx, uint32_t slot_id,
     memcpy(t->abi_digest, abi_digest, 32u);
     t->fn_ptr = fn_ptr;
     pthread_mutex_unlock(keel_os_mutex_native(&st->state_lock));
+    hp_rev3_release_state(st);
     return (int)KOVA_KHP2_OK;
 }
 
 int kova_khp2_ctx_call_i32(keel_dev_ctx_t *ctx, uint32_t slot_id, int32_t *out_val) {
-    hp_rev3_state_t *st = hp_rev3_lookup(ctx, false, 0u);
-    if (!st || !st->root_initialized || !out_val) return (int)KOVA_KHP2_ERR;
-    kova_khp2_pin_t pin;
-    int rc = kova_khp2_root_acquire_pin(&st->root, &pin);
-    if (rc != (int)KOVA_KHP2_OK) return rc;
-    void *entry = NULL;
-    rc = kova_khp2_root_read_slot(&st->root, &pin, slot_id, &entry);
-    if (rc == (int)KOVA_KHP2_OK && entry != NULL) {
-        int32_t (*fn)(void) = (int32_t (*)(void))(uintptr_t)entry;
-        *out_val = fn();
-    } else {
-        rc = (int)KOVA_KHP2_ERR;
+    if (!out_val) return (int)KOVA_KHP2_ERR;
+    hp_rev3_state_t *st = hp_rev3_retain_state(ctx, false, 0u);
+    if (!st) return (int)KOVA_KHP2_ERR;
+    int rc = (int)KOVA_KHP2_ERR;
+    if (st->root_initialized) {
+        kova_khp2_pin_t pin;
+        rc = kova_khp2_root_acquire_pin(&st->root, &pin);
+        if (rc == (int)KOVA_KHP2_OK) {
+            void *entry = NULL;
+            rc = kova_khp2_root_read_slot(&st->root, &pin, slot_id, &entry);
+            if (rc == (int)KOVA_KHP2_OK && entry != NULL) {
+                int32_t (*fn)(void) = (int32_t (*)(void))(uintptr_t)entry;
+                *out_val = fn();
+            } else {
+                rc = (int)KOVA_KHP2_ERR;
+            }
+            (void)kova_khp2_root_release_pin(&st->root, &pin);
+        }
     }
-    (void)kova_khp2_root_release_pin(&st->root, &pin);
+    hp_rev3_release_state(st);
     return rc;
 }
 
@@ -2443,26 +2509,30 @@ static void hp_rev3_clear_staged(hp_rev3_state_t *st) {
 }
 
 static void hp_rev3_abort_abandoned(keel_dev_ctx_t *ctx) {
-    hp_rev3_state_t *st = hp_rev3_lookup(ctx, false, 0u);
-    if (!st || !st->state_lock_init) return;
-    pthread_mutex_lock(keel_os_mutex_native(&st->state_lock));
-    if (st->staged_active) {
-        uint64_t tx_id = st->staged_tx_id;
-        uint8_t digest[32];
-        memcpy(digest, st->staged_digest, 32u);
-        bool had_digest = st->staged_has_digest;
-        hp_rev3_clear_staged(st);
-        if (had_digest && hp_rev3_ensure_journal_cap(st)) {
-            hp_rev3_record_journal(st, tx_id, digest, st->rev3_epoch, KOVA_PATCH_ABORTED);
+    hp_rev3_state_t *st = hp_rev3_retain_state(ctx, false, 0u);
+    if (!st) return;
+    if (st->state_lock_init) {
+        pthread_mutex_lock(keel_os_mutex_native(&st->state_lock));
+        if (st->staged_active) {
+            uint64_t tx_id = st->staged_tx_id;
+            uint8_t digest[32];
+            memcpy(digest, st->staged_digest, 32u);
+            bool had_digest = st->staged_has_digest;
+            hp_rev3_clear_staged(st);
+            if (had_digest && hp_rev3_ensure_journal_cap(st)) {
+                hp_rev3_record_journal(st, tx_id, digest, st->rev3_epoch, KOVA_PATCH_ABORTED);
+            }
+            st->aborted_count++;
         }
-        st->aborted_count++;
+        pthread_mutex_unlock(keel_os_mutex_native(&st->state_lock));
     }
-    pthread_mutex_unlock(keel_os_mutex_native(&st->state_lock));
+    hp_rev3_release_state(st);
 }
 
 int kova_khp2_ctx_ack_tx(keel_dev_ctx_t *ctx, uint64_t tx_id, const uint8_t batch_digest[32]) {
-    hp_rev3_state_t *st = hp_rev3_lookup(ctx, false, 0u);
-    if (!st || !batch_digest) return (int)KOVA_KHP2_ERR;
+    if (!batch_digest) return (int)KOVA_KHP2_ERR;
+    hp_rev3_state_t *st = hp_rev3_retain_state(ctx, false, 0u);
+    if (!st) return (int)KOVA_KHP2_ERR;
     pthread_mutex_lock(keel_os_mutex_native(&st->state_lock));
     int idx = hp_rev3_find_journal(st, tx_id);
     int rc = (int)KOVA_KHP2_OK;
@@ -2474,6 +2544,7 @@ int kova_khp2_ctx_ack_tx(keel_dev_ctx_t *ctx, uint64_t tx_id, const uint8_t batc
         st->journal[idx].acknowledged = 1u;
     }
     pthread_mutex_unlock(keel_os_mutex_native(&st->state_lock));
+    hp_rev3_release_state(st);
     return rc;
 }
 
@@ -2489,7 +2560,7 @@ static int hp_v3(keel_dev_ctx_t *ctx, keel_hp_msg_hdr_t hdr) {
         free(buf);
         return hp_drop_client_and_rollback(ctx);
     }
-    hp_rev3_state_t *st = hp_rev3_lookup(ctx, true, 64u);
+    hp_rev3_state_t *st = hp_rev3_retain_state(ctx, true, 64u);
     if (st) pthread_mutex_lock(keel_os_mutex_native(&st->state_lock));
     uint64_t cur_epoch = st ? kova_khp2_root_active_epoch(&st->root) : 0u;
     kova_khp2_reply_header_t r = {KOVA_KHP2_ERR, 0u, cur_epoch};
@@ -2781,7 +2852,10 @@ static int hp_v3(keel_dev_ctx_t *ctx, keel_hp_msg_hdr_t hdr) {
     }
 
 done:
-    if (st) pthread_mutex_unlock(keel_os_mutex_native(&st->state_lock));
+    if (st) {
+        pthread_mutex_unlock(keel_os_mutex_native(&st->state_lock));
+        hp_rev3_release_state(st);
+    }
     free(buf);
     int failed = keel_hp_send_all(fd, &r, sizeof(r)) < 0 ||
                  (r.payload_len && keel_hp_send_all(fd, out, r.payload_len) < 0);
