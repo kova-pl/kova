@@ -64,15 +64,18 @@ const PUB_RESERVED: u64 = 1
 const PUB_PUBLISHED: u64 = 2
 const PUB_RETIRED: u64 = 3
 const PUB_RECLAIMING: u64 = 4
+const PUB_EXHAUSTED: u64 = 5
 
 // Packed atomic control word in `PUB_STATE_WORD`:
-//   bits 60..63 (4 bits):  lifecycle state (PUB_FREE..PUB_RECLAIMING)
+//   bits 60..63 (4 bits):  lifecycle state (PUB_FREE..PUB_EXHAUSTED)
 //   bits 30..59 (30 bits): non-zero generation tag (low 30 bits of generation)
 //   bits  0..29 (30 bits): active ExecEntry pin count
 // Packing (state, gen_tag, pins) into ONE atomic u64 eliminates the acquire-vs-reuse
-// pin-count underflow race completely: a stale acquire CAS can NEVER touch a reused slot.
+// pin-count underflow race completely; retiring to PUB_EXHAUSTED at MAX_SLOT_GENERATION
+// guarantees a slot's 30-bit gen_tag NEVER wraps (mathematically zero ABA).
 const PUB_GEN_TAG_MASK: u64 = 0x3fffffff
 const PUB_MAX_PINS: u64 = 0x3fffffff
+pub const MAX_SLOT_GENERATION: u64 = 0x3fffffff
 
 @no_alloc
 @no_suspend
@@ -480,6 +483,18 @@ fn clear_page_run(ctrl: i64, start_page: i64, page_count: i64) -> void {
 @no_alloc
 @no_suspend
 fn reclaim_slot(ctrl: i64, start_page: i64) -> void {
+    let gen = load_word_acquire(ctrl, ctrl_pub_word(ctrl, start_page, PUB_GENERATION_WORD))
+    if gen >= PUB_GEN_TAG_MASK {
+        // Permanently retire slot before its 30-bit gen_tag can ever wrap.
+        // Leave page owner set so `reserve_contiguous_pages` never re-allocates it.
+        store_word_release(ctrl, ctrl_pub_word(ctrl, start_page, PUB_RES_GEN_WORD), 0)
+        store_word_release(
+            ctrl,
+            ctrl_pub_word(ctrl, start_page, PUB_STATE_WORD),
+            pack_state_gen_pins(PUB_EXHAUSTED, PUB_GEN_TAG_MASK, 0),
+        )
+        return
+    }
     let length = ctrl_word(ctrl, ctrl_pub_word(ctrl, start_page, PUB_LENGTH_WORD))
     let run_bytes = run_bytes_from_length(ctrl, builtin.lossy_to[i64](length))
     let page_count = run_bytes / ctrl_page_size(ctrl)
@@ -1280,6 +1295,11 @@ impl ExecSlab {
             cancel_reservation_internal(self.ctrl, reservation.start_page)
             return Err(IsaError.InvalidOperand)
         }
+        let pre_record = ctrl_pub_word(self.ctrl, reservation.start_page, PUB_STATE_WORD)
+        if load_word_acquire(self.ctrl, pre_record + PUB_GENERATION_WORD) >= PUB_GEN_TAG_MASK {
+            cancel_reservation_internal(self.ctrl, reservation.start_page)
+            return Err(IsaError.OutOfMemory)
+        }
         let guard = acquire_write_authority(self.ctrl) catch {
             cancel_reservation_internal(self.ctrl, reservation.start_page)
             return Err(IsaError.PermissionDenied)
@@ -1400,7 +1420,7 @@ impl ExecSlab {
         while true {
             let cur = load_word_acquire(self.ctrl, state_word)
             let st = unpack_state(cur)
-            if st == PUB_RETIRED || st == PUB_RECLAIMING {
+            if st == PUB_RETIRED || st == PUB_RECLAIMING || st == PUB_EXHAUSTED {
                 return Err(IsaError.PermissionDenied)
             }
             if st != PUB_PUBLISHED || unpack_gen_tag(cur) != expected_tag {
