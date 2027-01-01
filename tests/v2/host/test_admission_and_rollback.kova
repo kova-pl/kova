@@ -420,3 +420,73 @@ fn test_draining_quarantined_visibility_and_waiters() {
     assert(gov.pop_next_waiter().is_none())
     assert(gov.is_quiescent())
 }
+
+@test("r1_governor_grant_registry_blocks_stale_copy_and_double_release")
+fn test_r1_grant_registry_and_overflow() {
+    // R1 #10: cleanup product overflow rejected at HostLimits.validate() and try_from_limits().
+    let mut overflow_records = make_small_limits()
+    overflow_records.max_requests = 100000
+    overflow_records.cleanup_records_per_request = 100000
+    assert(overflow_records.validate().is_err())
+    assert(AdmissionGovernor.try_from_limits(overflow_records).is_err())
+
+    let mut overflow_bytes = make_small_limits()
+    overflow_bytes.max_requests = 10
+    overflow_bytes.cleanup_bytes_per_request = U64_MAX / 2
+    assert(overflow_bytes.validate().is_err())
+    assert(AdmissionGovernor.try_from_limits(overflow_bytes).is_err())
+
+    // R1 #1: authoritative governor-side grant table rejects stale copies, wrong owner,
+    // wrong generation, and forged amount mutations.
+    let mut gov = AdmissionGovernor.from_limits(make_small_limits())
+    let spec1 = BudgetSpec {
+        lane: Lane.Build,
+        memory_bytes: 2000,
+        workers: 1,
+        child_processes: 1,
+        snapshot_leases: 1,
+        cpu_milli: 1000,
+        queue_items: 1,
+        queue_bytes: 1024,
+        cleanup_bytes: 512,
+        cleanup_records: 1,
+        absolute_deadline_ns: 0,
+        group_id: 0,
+    }
+    let mut log = AdmissionAuditLog.new()
+    let b1 = match gov.try_admit(RequestId { host: 1, sequence: 1 }, spec1, gov.epoch, 100, AdmissionFaultPoint.None, mut log) {
+        Ok(b) => b,
+        Err(_) => { assert(false); return },
+    }
+    let b2 = match gov.try_admit(RequestId { host: 1, sequence: 2 }, spec1, gov.epoch, 100, AdmissionFaultPoint.None, mut log) {
+        Ok(b) => b,
+        Err(_) => { assert(false); return },
+    }
+    assert_eq(gov.active_grant_count(), 2)
+
+    // Keep an un-updated duplicate copy of b1!
+    let mut b1_copy = b1
+    let mut b1_orig = b1
+    assert(gov.release_budget(mut b1_orig, mut log))
+    assert_eq(gov.active_grant_count(), 1)
+    // Duplicate stale copy MUST fail release and leave b2 completely untouched!
+    assert(!gov.release_budget(mut b1_copy, mut log))
+    assert_eq(gov.memory_committed, 2000)
+    assert_eq(gov.active_grant_count(), 1)
+
+    // Wrong owner / wrong generation on b2 MUST fail release!
+    let mut b2_wrong_owner = b2
+    b2_wrong_owner.request = RequestId { host: 1, sequence: 999 }
+    assert(!gov.release_budget(mut b2_wrong_owner, mut log))
+    let mut b2_wrong_gen = b2
+    b2_wrong_gen.generation = b2.generation + 1
+    assert(!gov.release_budget(mut b2_wrong_gen, mut log))
+    assert_eq(gov.memory_committed, 2000)
+
+    // Tampered memory_bytes on caller copy still releases authoritative amount (2000)!
+    let mut b2_tampered = b2
+    b2_tampered.memory_bytes = 999999
+    assert(gov.release_budget(mut b2_tampered, mut log))
+    assert(gov.is_quiescent())
+    assert_eq(gov.active_grant_count(), 0)
+}

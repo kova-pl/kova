@@ -74,6 +74,10 @@ pub enum AdmissionError {
     ArithmeticOverflow,
     Cancelled,
     FaultInjected(AdmissionFaultPoint),
+    UnknownGrant,
+    StaleGrantGeneration,
+    WrongGrantOwner,
+    GrantStateMismatch,
     RollbackFailed,
 }
 
@@ -184,6 +188,7 @@ impl BudgetSpec {
 
 pub struct ProgressBudget {
     pub grant_id: u64,
+    pub generation: u64,
     pub request: RequestId,
     pub epoch: i64,
     pub revision: i64,
@@ -201,6 +206,27 @@ pub struct ProgressBudget {
     pub timer_reserved: bool,
     pub group_id: i64,
     pub deadline_ns: i64,
+}
+
+/// Authoritative governor-side grant record (Astra R1 #1).
+/// Every accounting transition validates against this table so duplicate or stale
+/// `ProgressBudget` copies can never double-release or corrupt another grant.
+pub struct GrantRecord {
+    pub grant_id: u64,
+    pub generation: u64,
+    pub request: RequestId,
+    pub state: GrantState,
+    pub memory_bytes: u64,
+    pub workers: u32,
+    pub child_processes: u32,
+    pub snapshot_leases: u32,
+    pub cpu_milli: u64,
+    pub queue_items: u32,
+    pub queue_bytes: u64,
+    pub cleanup_bytes: u64,
+    pub cleanup_records: u32,
+    pub timer_reserved: bool,
+    pub group_id: i64,
 }
 
 pub struct GroupOwnership {
@@ -292,9 +318,11 @@ pub struct AdmissionGovernor {
     pub timers_limit: u32,
     pub timers_active: u32,
 
+    pub grants: Vec[GrantRecord],
     pub held_groups: Vec[GroupOwnership],
     pub waiters: Vec[AdmissionWaiter],
     pub next_grant_id: u64,
+    pub next_grant_generation: u64,
     pub next_waiter_seq: u64,
     pub rollback_count: u64,
 }
@@ -311,11 +339,18 @@ fn lane_priority(lane: Lane) -> u16 {
 }
 
 impl AdmissionGovernor {
-    pub fn from_limits(limits: HostLimits) -> AdmissionGovernor {
-        let cpu_total = builtin.to[u64](limits.max_workers) * 1000
-        let cleanup_bytes_total = limits.cleanup_bytes_per_request * builtin.to[u64](limits.max_requests)
-        let cleanup_records_total = limits.cleanup_records_per_request * limits.max_requests
-        return AdmissionGovernor {
+    pub fn try_from_limits(limits: HostLimits) -> Result[AdmissionGovernor, HostError] {
+        limits.validate()?
+        let Some(cpu_total) = checked_mul_u64(builtin.to[u64](limits.max_workers), 1000) else {
+            return Err(HostError.InvalidConfiguration)
+        }
+        let Some(cleanup_bytes_total) = checked_mul_u64(limits.cleanup_bytes_per_request, builtin.to[u64](limits.max_requests)) else {
+            return Err(HostError.InvalidConfiguration)
+        }
+        let Some(cleanup_records_total) = checked_mul_u32(limits.cleanup_records_per_request, limits.max_requests) else {
+            return Err(HostError.InvalidConfiguration)
+        }
+        return Ok(AdmissionGovernor {
             state: ModuleState.Ready,
             epoch: 1,
             revision: 0,
@@ -351,12 +386,38 @@ impl AdmissionGovernor {
             cleanup_records_committed: 0,
             timers_limit: limits.max_requests,
             timers_active: 0,
+            grants: Vec[GrantRecord].new(),
             held_groups: Vec[GroupOwnership].new(),
             waiters: Vec[AdmissionWaiter].new(),
             next_grant_id: 1,
+            next_grant_generation: 1,
             next_waiter_seq: 1,
             rollback_count: 0,
+        })
+    }
+
+    pub fn from_limits(limits: HostLimits) -> AdmissionGovernor {
+        let res = AdmissionGovernor.try_from_limits(limits)
+        match move res {
+            Ok(move g) => return move g,
+            Err(_) => {
+                assert(false)
+                return AdmissionGovernor.from_limits(limits)
+            },
         }
+    }
+
+    pub fn active_grant_count(self) -> i64 {
+        return self.grants.len()
+    }
+
+    fn find_grant_idx(self, grant_id: u64) -> Option[i64] {
+        for i in 0..self.grants.len() {
+            if self.grants[i].grant_id == grant_id {
+                return Some(i)
+            }
+        }
+        return None
     }
 
     pub fn snapshot(self) -> GovernorSnapshot {
@@ -438,7 +499,7 @@ impl AdmissionGovernor {
     }
 
     pub fn is_quiescent(self) -> bool {
-        return self.total_outstanding_grants() == 0 && self.waiters.len() == 0
+        return self.total_outstanding_grants() == 0 && self.grants.len() == 0 && self.waiters.len() == 0
     }
 
     pub fn bump_epoch(mut self) -> void {
@@ -795,12 +856,39 @@ impl AdmissionGovernor {
                 has_cleanup_bytes, has_cleanup_records, has_timer, has_group, mut log)
             return Err(AdmissionError.ArithmeticOverflow)
         }
+        let Some(next_gen) = checked_next_seq(self.next_grant_generation) else {
+            self.rollback_provisional(spec, grant_id, has_memory, has_workers, has_child_processes,
+                has_snapshot_leases, has_cpu, has_queue_items, has_queue_bytes,
+                has_cleanup_bytes, has_cleanup_records, has_timer, has_group, mut log)
+            return Err(AdmissionError.ArithmeticOverflow)
+        }
+        let grant_gen = self.next_grant_generation
         self.next_grant_id = next_id
+        self.next_grant_generation = next_gen
         self.revision += 1
         log.committed = true
 
+        self.grants.push(GrantRecord {
+            grant_id: grant_id,
+            generation: grant_gen,
+            request: request,
+            state: GrantState.Active,
+            memory_bytes: spec.memory_bytes,
+            workers: spec.workers,
+            child_processes: spec.child_processes,
+            snapshot_leases: spec.snapshot_leases,
+            cpu_milli: spec.cpu_milli,
+            queue_items: spec.queue_items,
+            queue_bytes: spec.queue_bytes,
+            cleanup_bytes: spec.cleanup_bytes,
+            cleanup_records: spec.cleanup_records,
+            timer_reserved: has_timer,
+            group_id: if has_group { spec.group_id } else { 0 },
+        })
+
         return Ok(ProgressBudget {
             grant_id: grant_id,
+            generation: grant_gen,
             request: request,
             epoch: self.epoch,
             revision: self.revision,
@@ -822,127 +910,153 @@ impl AdmissionGovernor {
     }
 
     /// Move committed accounting into draining (never straight to free; SDD-01 §13.3).
+    /// Validated strictly against the authoritative governor-side grant registry.
     pub fn move_to_draining(mut self, mut budget: ProgressBudget) -> bool {
-        if budget.state != GrantState.Active {
+        let Some(idx) = self.find_grant_idx(budget.grant_id) else {
             return false
         }
-        self.memory_committed -= budget.memory_bytes
-        self.memory_draining += budget.memory_bytes
-        self.workers_committed -= budget.workers
-        self.workers_draining += budget.workers
-        self.child_processes_committed -= budget.child_processes
-        self.child_processes_draining += budget.child_processes
-        self.snapshot_leases_committed -= budget.snapshot_leases
-        self.snapshot_leases_draining += budget.snapshot_leases
-        self.cpu_committed -= budget.cpu_milli
-        self.cpu_draining += budget.cpu_milli
+        let rec = self.grants[idx]
+        if rec.generation != budget.generation || rec.request != budget.request {
+            return false
+        }
+        if rec.state != GrantState.Active {
+            return false
+        }
+        self.memory_committed -= rec.memory_bytes
+        self.memory_draining += rec.memory_bytes
+        self.workers_committed -= rec.workers
+        self.workers_draining += rec.workers
+        self.child_processes_committed -= rec.child_processes
+        self.child_processes_draining += rec.child_processes
+        self.snapshot_leases_committed -= rec.snapshot_leases
+        self.snapshot_leases_draining += rec.snapshot_leases
+        self.cpu_committed -= rec.cpu_milli
+        self.cpu_draining += rec.cpu_milli
+        self.grants.as_mut_slice()[idx].state = GrantState.Draining
         budget.state = GrantState.Draining
         return true
     }
 
     /// Escalate active or draining accounting into quarantined (remains visible to admission).
+    /// Validated strictly against the authoritative governor-side grant registry.
     pub fn move_to_quarantined(mut self, mut budget: ProgressBudget) -> bool {
-        if budget.state == GrantState.Active {
-            self.memory_committed -= budget.memory_bytes
-            self.workers_committed -= budget.workers
-            self.child_processes_committed -= budget.child_processes
-            self.snapshot_leases_committed -= budget.snapshot_leases
-            self.cpu_committed -= budget.cpu_milli
-        } else if budget.state == GrantState.Draining {
-            self.memory_draining -= budget.memory_bytes
-            self.workers_draining -= budget.workers
-            self.child_processes_draining -= budget.child_processes
-            self.snapshot_leases_draining -= budget.snapshot_leases
-            self.cpu_draining -= budget.cpu_milli
+        let Some(idx) = self.find_grant_idx(budget.grant_id) else {
+            return false
+        }
+        let rec = self.grants[idx]
+        if rec.generation != budget.generation || rec.request != budget.request {
+            return false
+        }
+        if rec.state == GrantState.Active {
+            self.memory_committed -= rec.memory_bytes
+            self.workers_committed -= rec.workers
+            self.child_processes_committed -= rec.child_processes
+            self.snapshot_leases_committed -= rec.snapshot_leases
+            self.cpu_committed -= rec.cpu_milli
+        } else if rec.state == GrantState.Draining {
+            self.memory_draining -= rec.memory_bytes
+            self.workers_draining -= rec.workers
+            self.child_processes_draining -= rec.child_processes
+            self.snapshot_leases_draining -= rec.snapshot_leases
+            self.cpu_draining -= rec.cpu_milli
         } else {
             return false
         }
-        self.memory_quarantined += budget.memory_bytes
-        self.workers_quarantined += budget.workers
-        self.child_processes_quarantined += budget.child_processes
-        self.snapshot_leases_quarantined += budget.snapshot_leases
-        self.cpu_quarantined += budget.cpu_milli
+        self.memory_quarantined += rec.memory_bytes
+        self.workers_quarantined += rec.workers
+        self.child_processes_quarantined += rec.child_processes
+        self.snapshot_leases_quarantined += rec.snapshot_leases
+        self.cpu_quarantined += rec.cpu_milli
+        self.grants.as_mut_slice()[idx].state = GrantState.Quarantined
         budget.state = GrantState.Quarantined
         return true
     }
 
-    /// Release a grant in exact reverse acquisition order. Idempotent guard rejects double release.
+    /// Release a grant in exact reverse acquisition order using the authoritative
+    /// governor-side `GrantRecord`. Rejects unknown, stale-generation, wrong-owner,
+    /// or duplicate-copy releases without touching live resources.
     pub fn release_budget(mut self, mut budget: ProgressBudget, mut log: AdmissionAuditLog) -> bool {
-        if budget.state == GrantState.Released {
+        let Some(idx) = self.find_grant_idx(budget.grant_id) else {
             return false
         }
-        let was_active = budget.state == GrantState.Active
-        let was_draining = budget.state == GrantState.Draining
-        let was_quarantined = budget.state == GrantState.Quarantined
+        let rec = self.grants[idx]
+        if rec.generation != budget.generation || rec.request != budget.request {
+            return false
+        }
+        let was_active = rec.state == GrantState.Active
+        let was_draining = rec.state == GrantState.Draining
+        let was_quarantined = rec.state == GrantState.Quarantined
         if !was_active && !was_draining && !was_quarantined {
             return false
         }
 
         // Reverse order: group -> timer -> cleanup_records -> cleanup_bytes -> queue_bytes
         // -> queue_items -> cpu -> snapshot_leases -> child_processes -> workers -> memory.
-        if budget.group_id != 0 {
+        if rec.group_id != 0 {
             for i in 0..self.held_groups.len() {
-                if self.held_groups[i].grant_id == budget.grant_id && self.held_groups[i].group_id == budget.group_id {
+                if self.held_groups[i].grant_id == rec.grant_id && self.held_groups[i].group_id == rec.group_id {
                     let _ = self.held_groups.swap_remove(i)
                     break
                 }
             }
             log.released.push(AdmissionStep.AcquireGroup)
         }
-        if budget.timer_reserved {
+        if rec.timer_reserved {
             assert(self.timers_active >= 1)
             self.timers_active -= 1
             log.released.push(AdmissionStep.AcquireTimer)
         }
-        if budget.cleanup_records > 0 {
-            assert(self.cleanup_records_committed >= budget.cleanup_records)
-            self.cleanup_records_committed -= budget.cleanup_records
+        if rec.cleanup_records > 0 {
+            assert(self.cleanup_records_committed >= rec.cleanup_records)
+            self.cleanup_records_committed -= rec.cleanup_records
             log.released.push(AdmissionStep.AcquireCleanupRecords)
         }
-        if budget.cleanup_bytes > 0 {
-            assert(self.cleanup_bytes_committed >= budget.cleanup_bytes)
-            self.cleanup_bytes_committed -= budget.cleanup_bytes
+        if rec.cleanup_bytes > 0 {
+            assert(self.cleanup_bytes_committed >= rec.cleanup_bytes)
+            self.cleanup_bytes_committed -= rec.cleanup_bytes
             log.released.push(AdmissionStep.AcquireCleanupBytes)
         }
-        if budget.queue_bytes > 0 {
-            assert(self.queue_bytes_committed >= budget.queue_bytes)
-            self.queue_bytes_committed -= budget.queue_bytes
+        if rec.queue_bytes > 0 {
+            assert(self.queue_bytes_committed >= rec.queue_bytes)
+            self.queue_bytes_committed -= rec.queue_bytes
             log.released.push(AdmissionStep.AcquireQueueBytes)
         }
-        if budget.queue_items > 0 {
-            assert(self.queue_items_committed >= budget.queue_items)
-            self.queue_items_committed -= budget.queue_items
+        if rec.queue_items > 0 {
+            assert(self.queue_items_committed >= rec.queue_items)
+            self.queue_items_committed -= rec.queue_items
             log.released.push(AdmissionStep.AcquireQueueItems)
         }
         if was_active {
-            self.cpu_committed -= budget.cpu_milli
-            self.snapshot_leases_committed -= budget.snapshot_leases
-            self.child_processes_committed -= budget.child_processes
-            self.workers_committed -= budget.workers
-            self.memory_committed -= budget.memory_bytes
+            self.cpu_committed -= rec.cpu_milli
+            self.snapshot_leases_committed -= rec.snapshot_leases
+            self.child_processes_committed -= rec.child_processes
+            self.workers_committed -= rec.workers
+            self.memory_committed -= rec.memory_bytes
         } else if was_draining {
-            self.cpu_draining -= budget.cpu_milli
-            self.snapshot_leases_draining -= budget.snapshot_leases
-            self.child_processes_draining -= budget.child_processes
-            self.workers_draining -= budget.workers
-            self.memory_draining -= budget.memory_bytes
+            self.cpu_draining -= rec.cpu_milli
+            self.snapshot_leases_draining -= rec.snapshot_leases
+            self.child_processes_draining -= rec.child_processes
+            self.workers_draining -= rec.workers
+            self.memory_draining -= rec.memory_bytes
         } else {
-            self.cpu_quarantined -= budget.cpu_milli
-            self.snapshot_leases_quarantined -= budget.snapshot_leases
-            self.child_processes_quarantined -= budget.child_processes
-            self.workers_quarantined -= budget.workers
-            self.memory_quarantined -= budget.memory_bytes
+            self.cpu_quarantined -= rec.cpu_milli
+            self.snapshot_leases_quarantined -= rec.snapshot_leases
+            self.child_processes_quarantined -= rec.child_processes
+            self.workers_quarantined -= rec.workers
+            self.memory_quarantined -= rec.memory_bytes
         }
         log.released.push(AdmissionStep.AcquireCpu)
-        if budget.snapshot_leases > 0 {
+        if rec.snapshot_leases > 0 {
             log.released.push(AdmissionStep.AcquireSnapshotLeases)
         }
-        if budget.child_processes > 0 {
+        if rec.child_processes > 0 {
             log.released.push(AdmissionStep.AcquireChildProcesses)
         }
         log.released.push(AdmissionStep.AcquireWorkers)
         log.released.push(AdmissionStep.AcquireMemory)
 
+        // Remove from authoritative table so memory stays O(active) and any replay fails lookup.
+        let _ = self.grants.swap_remove(idx)
         budget.state = GrantState.Released
         self.revision += 1
         return true

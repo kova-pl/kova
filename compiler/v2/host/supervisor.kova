@@ -671,7 +671,9 @@ impl ProcessSupervisor {
         return Ok(void)
     }
 
-    /// Normal (non-cancelled) completion with output-limit and tree-quiescence checks.
+    /// Normal (non-cancelled) completion with checked output-limit settlement (Astra R1 #9).
+    /// Always settles the reaped operation (recording exit telemetry and decrementing
+    /// `active`) before returning `OutputLimit` so exited processes never leak capacity.
     pub fn complete_normal(
         mut self,
         key: ProcessKey,
@@ -688,12 +690,16 @@ impl ProcessSupervisor {
         if self.operations[idx].state != ProcessState.Running {
             return Err(ProcessError.InvalidStepOrder)
         }
+        if exit.stdout_bytes < 0 || exit.stderr_bytes < 0 {
+            return Err(ProcessError.InvalidSpec)
+        }
         if !tree_quiescent {
             return Err(ProcessError.TreeNotQuiescent)
         }
-        if exit.stdout_bytes + exit.stderr_bytes > self.operations[idx].spec.limits.max_output_bytes {
-            return Err(ProcessError.OutputLimit)
-        }
+        let max_out = self.operations[idx].spec.limits.max_output_bytes
+        let output_exceeded = exit.stdout_bytes > max_out ||
+                              exit.stderr_bytes > max_out - exit.stdout_bytes
+
         self.operations.as_mut_slice()[idx].exit = Some(exit)
         self.operations.as_mut_slice()[idx].state = ProcessState.Reaped
         self.operations.as_mut_slice()[idx].drain.exit_code = exit.exit_code
@@ -704,13 +710,16 @@ impl ProcessSupervisor {
         self.operations.as_mut_slice()[idx].drain.tree_cpu_ns = exit.tree_cpu_ns
         self.operations.as_mut_slice()[idx].drain.tree_quiescent = true
         self.operations.as_mut_slice()[idx].drain.accounting_settled = true
-        self.operations.as_mut_slice()[idx].drain.clean_exit = true
+        self.operations.as_mut_slice()[idx].drain.clean_exit = !output_exceeded
         self.operations.as_mut_slice()[idx].drain.stop_state = StopState.StorageReusable
         self.operations.as_mut_slice()[idx].drain.reaped = true
         self.operations.as_mut_slice()[idx].drain.reap_and_release_ns = Some(now_ns)
         self.active -= 1
         let rec = self.operations[idx].drain
         self.completed_drains.push(rec)
+        if output_exceeded {
+            return Err(ProcessError.OutputLimit)
+        }
         return Ok(rec)
     }
 

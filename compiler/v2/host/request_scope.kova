@@ -469,6 +469,7 @@ pub struct RequestScope {
     pub id: RequestId,
     pub parent: Option[RequestId],
     pub workspace: WorkspaceId,
+    pub requested_revision: Option[RevisionId],
     pub state: RequestState,
     pub stop: StopState,
     pub command: Command,
@@ -505,6 +506,7 @@ impl RequestScope {
         id: RequestId,
         parent: Option[RequestId],
         workspace: WorkspaceId,
+        requested_revision: Option[RevisionId],
         move command: Command,
         now_ns: i64
     ) -> RequestScope {
@@ -512,6 +514,7 @@ impl RequestScope {
             id: id,
             parent: parent,
             workspace: workspace,
+            requested_revision: requested_revision,
             state: RequestState.Created,
             stop: StopState.Active,
             command: move command,
@@ -575,6 +578,11 @@ impl RequestScope {
         if self.snapshot.is_some() {
             return Err(RequestError.InternalInvariant(1))
         }
+        if let Some(req_rev) = self.requested_revision {
+            if lease.revision != req_rev {
+                return Err(RequestError.StaleRevision(req_rev))
+            }
+        }
         self.snapshot = Some(lease)
         return Ok(void)
     }
@@ -582,6 +590,15 @@ impl RequestScope {
     pub fn start(mut self, now_ns: i64) -> Result[void, RequestError] {
         if self.cancel_reason.is_some() {
             return Err(RequestError.Cancelled(CancelReason.ClientRequest))
+        }
+        if let Some(req_rev) = self.requested_revision {
+            if let Some(lease) = self.snapshot {
+                if lease.revision != req_rev {
+                    return Err(RequestError.StaleRevision(req_rev))
+                }
+            } else {
+                return Err(RequestError.InvalidInvocation(2))
+            }
         }
         self.transition(RequestState.Running)?
         self.started_ns = Some(now_ns)

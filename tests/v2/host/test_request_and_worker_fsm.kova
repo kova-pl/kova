@@ -327,11 +327,25 @@ fn test_worker_slot_lifecycle_and_aba() {
     let ret_res = pool.reserve_specific(SlotKey { pool: 42, index: 0, generation: 3 }, req1, op1, comp1)
     assert(match ret_res { Err(e) => e == WorkerError.AlreadyRetired, _ => false })
 
-    // Slot 1: mark Faulted -> permanent Faulted state with generation bump.
+    // Slot 1: mark Faulted with active borrower -> MUST stay Draining until quiescence (Astra R1 #3)!
     let s1_res = pool.reserve_specific(SlotKey { pool: 42, index: 1, generation: 1 }, req1, op1, comp1)
     assert(s1_res.is_ok())
     let s1 = match s1_res { Ok(r) => r, Err(_) => { assert(false); return } }
-    assert(pool.mark_faulted(s1.key, req1).is_ok())
+    assert(pool.record_borrower_enter(s1.key).is_ok())
+    let f_deferred = pool.mark_faulted(s1.key, req1)
+    assert(match f_deferred { Ok(st) => st == SlotState.Draining, _ => false })
+    assert(pool.slots[1].state == SlotState.Draining)
+    assert(pool.slots[1].fault_requested)
+    assert_eq(pool.slots[1].generation, 1) // generation retained until quiescence!
+    assert(pool.invariants_hold())
+    assert(!pool.is_quiescent())
+
+    let dr_s1 = DrainingSlot { key: s1.key, request: req1, exit: SlotExit.StorageResetFailed, entered_ns: 1000 }
+    let ev_s1 = QuiescenceEvidence.full(req1, s1.key)
+    assert(pool.complete_drain_reuse(dr_s1, ev_s1) == Err(WorkerError.OutstandingBorrow))
+    assert(pool.record_borrower_exit(s1.key).is_ok())
+    // Once borrower exits, draining completes straight into Faulted with bumped generation (1 -> 2).
+    assert(pool.complete_drain_reuse(dr_s1, ev_s1) == Ok(None))
     assert(pool.slots[1].state == SlotState.Faulted)
     assert_eq(pool.slots[1].generation, 2)
     let flt_res = pool.reserve_specific(SlotKey { pool: 42, index: 1, generation: 2 }, req1, op1, comp1)
@@ -383,14 +397,18 @@ fn test_10000_cancelled_requests_zero_leaks() {
         assert(host.cancel_request(req_id, CancelReason.ClientRequest, now_ns + 20) == CancelOutcome.Accepted)
         // Double cancel is idempotent and returns AlreadyRequested.
         assert(host.cancel_request(req_id, CancelReason.ClientRequest, now_ns + 21) == CancelOutcome.AlreadyRequested)
-        // Bound request history list so 10k cycles stay constant-memory.
-        let _ = host.requests.pop()
+        // NO manual host.requests.pop() — verify production bounded retention directly!
     }
 
+    assert(host.requests.len() <= 16)
+    assert_eq(host.progress().cancelled_requests, 10000)
     assert(host.governor.is_quiescent())
+    assert_eq(host.governor.active_grant_count(), 0)
     assert(host.snapshots.is_quiescent())
     assert(host.workers.invariants_hold())
     assert(host.workers.is_quiescent())
+    assert_eq(host.active_draining_slots.len(), 0)
+    assert_eq(host.drains.len(), 0)
     assert_eq(host.workers.slots[0].generation, 10001)
 
     host.begin_quiesce()

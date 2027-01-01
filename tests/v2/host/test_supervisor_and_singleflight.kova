@@ -235,6 +235,37 @@ fn test_supervisor_five_step_protocol() {
     assert_eq(sup.quarantined, 1)
     assert(sup.reap_and_release(k2, exit, true, 7000).is_ok())
     assert(sup.is_quiescent())
+
+    // R1 #9: OutputLimit on complete_normal MUST still settle the reaped operation & checked arithmetic.
+    let k3 = match sup.start(req, op, z3_spec, 8000) { Ok(k) => k, Err(_) => { assert(false); return } }
+    let huge_exit = ProcessExit {
+        exit_code: 0,
+        signal: 0,
+        stdout_bytes: Z3_MAX_OUTPUT_BYTES,
+        stderr_bytes: 1,
+        tree_cpu_ns: 1000,
+        peak_rss_bytes: 1024,
+    }
+    let ov_res = sup.complete_normal(k3, huge_exit, true, 9000)
+    assert(match ov_res { Err(e) => e == ProcessError.OutputLimit, _ => false })
+    assert(sup.is_quiescent()) // MUST NOT leak supervisor capacity!
+    assert_eq(sup.active, 0)
+    assert(!sup.completed_drains[sup.completed_drains.len() - 1].clean_exit)
+
+    // Negative byte counts rejected safely without crashing.
+    let k4 = match sup.start(req, op, z3_spec, 9100) { Ok(k) => k, Err(_) => { assert(false); return } }
+    let neg_exit = ProcessExit {
+        exit_code: 0,
+        signal: 0,
+        stdout_bytes: -1,
+        stderr_bytes: 0,
+        tree_cpu_ns: 1000,
+        peak_rss_bytes: 1024,
+    }
+    let neg_res = sup.complete_normal(k4, neg_exit, true, 9200)
+    assert(match neg_res { Err(e) => e == ProcessError.InvalidSpec, _ => false })
+    assert(sup.complete_normal(k4, ProcessExit { exit_code: 0, signal: 0, stdout_bytes: 10, stderr_bytes: 0, tree_cpu_ns: 1, peak_rss_bytes: 1 }, true, 9300).is_ok())
+    assert(sup.is_quiescent())
 }
 
 @test("daemon_singleflight_follower_safe_cancellation")
@@ -260,6 +291,9 @@ fn test_follower_safe_singleflight() {
     // Leader r1 starts flight gen 1; followers r2 and r3 attach.
     let j1 = reg.join_or_create(key, r1, 10, 0, true)
     assert(j1 == Ok(FlightJoinOutcome.StartedLeader(1)))
+    // R1 #6: duplicate registration for same (flight_gen, request_id) is idempotent & does NOT bump live_subscribers!
+    assert(reg.join_or_create(key, r1, 10, 0, true) == Ok(FlightJoinOutcome.AlreadySubscribed(1)))
+    assert_eq(reg.entries[0].live_subscribers, 1)
     assert(reg.join_or_create(key, r2, 11, 0, true) == Ok(FlightJoinOutcome.JoinedFollower(1)))
     assert(reg.join_or_create(key, r3, 12, 0, true) == Ok(FlightJoinOutcome.JoinedFollower(1)))
     assert_eq(reg.entries[0].live_subscribers, 3)
@@ -267,6 +301,8 @@ fn test_follower_safe_singleflight() {
     // Cancelling 1 follower (r2) preserves leader & r3.
     assert(reg.cancel_subscriber(1, r2) == FlightCancelOutcome.FollowerDetachedLeaderPreserved(1, 2))
     assert(reg.cancel_subscriber(1, r2) == FlightCancelOutcome.AlreadyDetached)
+    // Detached subscriber cannot re-register duplicate on same flight generation.
+    assert(reg.join_or_create(key, r2, 11, 0, true).is_err())
     // Cancelling the ORIGINAL leader (r1) STILL preserves shared work for follower r3!
     assert(reg.cancel_subscriber(1, r1) == FlightCancelOutcome.FollowerDetachedLeaderPreserved(1, 1))
     assert(reg.entries[0].state == FlightState.Running)
@@ -316,15 +352,35 @@ fn test_lsp_lanes() {
     assert(lsp.should_yield_diagnostics() == true)
 
     // Foreground (id=6) MUST preempt all diagnostics!
-    if let Some(d0) = lsp.next_dispatch() { assert_eq(d0.id.sequence, 6) } else { assert(false) }
-    // Next 3 active-document diagnostics run (streak 1, 2, 3).
-    if let Some(d1) = lsp.next_dispatch() { assert_eq(d1.id.sequence, 1) } else { assert(false) }
-    if let Some(d2) = lsp.next_dispatch() { assert_eq(d2.id.sequence, 2) } else { assert(false) }
-    if let Some(d3) = lsp.next_dispatch() { assert_eq(d3.id.sequence, 3) } else { assert(false) }
+    if let Some(d0) = lsp.next_dispatch() {
+        assert_eq(d0.id.sequence, 6)
+        lsp.complete_dispatch(d0.lane)
+    } else { assert(false) }
+    // Next 3 active-document diagnostics run (streak 1, 2, 3), respecting max_inflight=1.
+    if let Some(d1) = lsp.next_dispatch() {
+        assert_eq(d1.id.sequence, 1)
+        // While d1 is in-flight, max_inflight=1 prevents dispatching a second diagnostic!
+        assert(lsp.next_dispatch().is_none())
+        lsp.complete_dispatch(d1.lane)
+    } else { assert(false) }
+    if let Some(d2) = lsp.next_dispatch() {
+        assert_eq(d2.id.sequence, 2)
+        lsp.complete_dispatch(d2.lane)
+    } else { assert(false) }
+    if let Some(d3) = lsp.next_dispatch() {
+        assert_eq(d3.id.sequence, 3)
+        lsp.complete_dispatch(d3.lane)
+    } else { assert(false) }
     // On 4th dispatch, streak limit (3) yields to background diagnostic (id=5)!
-    if let Some(d4) = lsp.next_dispatch() { assert_eq(d4.id.sequence, 5) } else { assert(false) }
+    if let Some(d4) = lsp.next_dispatch() {
+        assert_eq(d4.id.sequence, 5)
+        lsp.complete_dispatch(d4.lane)
+    } else { assert(false) }
     // Remaining active diagnostic (id=4).
-    if let Some(d5) = lsp.next_dispatch() { assert_eq(d5.id.sequence, 4) } else { assert(false) }
+    if let Some(d5) = lsp.next_dispatch() {
+        assert_eq(d5.id.sequence, 4)
+        lsp.complete_dispatch(d5.lane)
+    } else { assert(false) }
     assert(lsp.next_dispatch().is_none())
 
     // Superseding revision drops stale diagnostics and blocks emission via pre-write guard.
@@ -345,6 +401,39 @@ fn test_lsp_lanes() {
     // Queue byte exhaustion check (diagnostics limit = 32 MiB).
     let qe = lsp.enqueue(make_lsp_req(20, 2, LspLaneKind.Diagnostics, false, 33554433))
     assert(match qe { Err(e) => e == LspEnqueueError.QueueBytesExhausted, _ => false })
+
+    // R1 #8: Anti-starvation under continuous foreground traffic & independent diagnostic streak.
+    let mut lsp2 = LspSchedule.default_for(ws)
+    lsp2.foreground.max_inflight = 1
+    assert(lsp2.enqueue(make_lsp_req(100, 1, LspLaneKind.Diagnostics, false, 128)).is_ok())
+    for k in 0..6 {
+        assert(lsp2.enqueue(make_lsp_req(builtin.lossy_to[u64](200 + k), 1, LspLaneKind.Foreground, false, 128)).is_ok())
+    }
+    let mut fg_count: u32 = 0
+    let mut saw_diag_before_fg_empty = false
+    for step in 0..5 {
+        if let Some(item) = lsp2.next_dispatch() {
+            if item.lane == LspLaneKind.Foreground {
+                fg_count += 1
+            } else {
+                saw_diag_before_fg_empty = true
+                assert_eq(fg_count, LSP_FOREGROUND_PREEMPT_LIMIT)
+            }
+            lsp2.complete_dispatch(item.lane)
+        } else {
+            assert(false)
+        }
+    }
+    assert(saw_diag_before_fg_empty)
+
+    // Foreground dispatch MUST NOT reset active_diagnostic_streak!
+    lsp2.active_diagnostic_streak = 2
+    assert(lsp2.enqueue(make_lsp_req(300, 1, LspLaneKind.Foreground, false, 128)).is_ok())
+    if let Some(fg) = lsp2.next_dispatch() {
+        assert(fg.lane == LspLaneKind.Foreground)
+        lsp2.complete_dispatch(fg.lane)
+    }
+    assert_eq(lsp2.active_diagnostic_streak, 2)
 }
 
 @test("compiler_host_end_to_end_lifecycle_and_isolation")
@@ -372,16 +461,93 @@ fn test_compiler_host_e2e_and_isolation() {
     }
     let id = match h1.submit(move inv, BudgetSpec.standard(4096, 1, 0, 1), 100) { Ok(i) => i, Err(_) => { assert(false); return } }
     assert_eq(id.host, 1)
+    // R1 #5: start before pin when requested_revision is set MUST fail before reserving a worker slot!
+    assert(h1.start_request(id, 105).is_err())
+    assert(h1.workers.is_quiescent())
     assert(h1.pin_request(id, rev1).is_ok())
+    // R1 #5: duplicate pin MUST fail without acquiring a second reader lease!
+    assert(h1.pin_request(id, rev1).is_err())
+    assert_eq(h1.snapshots.live_leases(), 1)
     let slot_key = match h1.start_request(id, 110) { Ok(k) => k, Err(_) => { assert(false); return } }
     assert_eq(slot_key.pool, 1)
-    let man_gen = match h1.complete_request(id, rev1, h1.config.semantic_key, h1.config.codegen_key, 200) { Ok(g) => g, Err(_) => { assert(false); return } }
+    // R1 #5: duplicate start MUST fail without reserving a second worker slot!
+    assert(h1.start_request(id, 115).is_err())
+    assert_eq(h1.workers.stats().running, 1)
+    // R1 #4: complete_request derives revision strictly from pinned lease + immutable config.
+    let man_gen = match h1.complete_request(id, 200) { Ok(g) => g, Err(_) => { assert(false); return } }
     assert_eq(man_gen, 1)
     // Late cancel after commit returns TooLate.
     assert(h1.cancel_request(id, CancelReason.ClientRequest, 250) == CancelOutcome.TooLate)
     // Take result exactly once.
     assert(h1.requests.as_mut_slice()[0].take_result().is_ok())
     assert(h1.requests.as_mut_slice()[0].take_result().is_err())
+
+    // R1 #4: R1-pinned request MUST NOT commit after workspace advances to R2!
+    let rev2 = RevisionId { workspace: ws1, sequence: 2 }
+    assert(h1.snapshots.try_publish(rev2, "dig2", 2048).is_ok())
+    // Publish back to rev2 and pin an R2 request, then advance to rev3 before commit.
+    let inv_stale = Invocation {
+        command: Command.Check(CheckCommand { inputs: Vec[String].new(), workspace: true, syntax_only: false }),
+        cwd: "/work",
+        format: OutputFormat.Agent,
+        workspace: ws1,
+        input_revision: Some(rev2),
+    }
+    let stale_id = match h1.submit(move inv_stale, BudgetSpec.standard(2048, 1, 0, 1), 260) { Ok(i) => i, Err(_) => { assert(false); return } }
+    assert(h1.pin_request(stale_id, rev2).is_ok())
+    assert(h1.start_request(stale_id, 265).is_ok())
+    let rev3 = RevisionId { workspace: ws1, sequence: 3 }
+    assert(h1.snapshots.try_publish(rev3, "dig3", 2048).is_ok())
+    let stale_commit = h1.complete_request(stale_id, 270)
+    assert(match stale_commit { Err(RequestError.Publication(PublicationError.StaleRevision)) => true, _ => false })
+    assert(h1.cancel_request(stale_id, CancelReason.Superseded(rev3), 275) == CancelOutcome.Accepted)
+
+    // R1 #2: Draining worker with active borrower persists in DrainRegistry until borrower exits!
+    let inv_drain = Invocation {
+        command: Command.Check(CheckCommand { inputs: Vec[String].new(), workspace: true, syntax_only: false }),
+        cwd: "/work",
+        format: OutputFormat.Agent,
+        workspace: ws1,
+        input_revision: Some(rev3),
+    }
+    let drain_id = match h1.submit(move inv_drain, BudgetSpec.standard(2048, 1, 0, 1), 280) { Ok(i) => i, Err(_) => { assert(false); return } }
+    assert(h1.pin_request(drain_id, rev3).is_ok())
+    let dk = match h1.start_request(drain_id, 285) { Ok(k) => k, Err(_) => { assert(false); return } }
+    assert(h1.workers.record_borrower_enter(dk).is_ok())
+    assert(h1.cancel_request(drain_id, CancelReason.ClientRequest, 290) == CancelOutcome.Accepted)
+    // Drain MUST be persisted, NOT silently dropped!
+    assert_eq(h1.active_draining_slots.len(), 1)
+    assert_eq(h1.drains.len(), 1)
+    assert(!h1.governor.is_quiescent())
+    assert(h1.governor.memory_draining == 2048)
+    assert(h1.retry_drain_request(drain_id, 292) == Ok(false))
+    // Once borrower exits, retry finishes drain and settles all obligations!
+    assert(h1.workers.record_borrower_exit(dk).is_ok())
+    assert(h1.retry_drain_request(drain_id, 295) == Ok(true))
+    assert_eq(h1.active_draining_slots.len(), 0)
+    assert_eq(h1.drains.len(), 0)
+    assert(h1.governor.is_quiescent())
+
+    // R1 #7: Host-owned shared daemon flight survives leader RPC cancel and releases budget only when last subscriber detaches.
+    let fkey = FlightKey {
+        compiler_digest: "digest-053",
+        workspace: ws1,
+        revision: rev3,
+        semantic_key: h1.config.semantic_key,
+        demand_digest: "check:shared",
+        result_schema: 1,
+    }
+    let c1 = RequestId { host: 1, sequence: 901 }
+    let c2 = RequestId { host: 1, sequence: 902 }
+    assert(h1.submit_daemon_flight(fkey, c1, 1, 0, BudgetSpec.standard(2048, 1, 0, 1), true, 296) == Ok(FlightJoinOutcome.StartedLeader(1)))
+    assert(h1.submit_daemon_flight(fkey, c2, 2, 0, BudgetSpec.standard(2048, 1, 0, 1), true, 297) == Ok(FlightJoinOutcome.JoinedFollower(1)))
+    assert_eq(h1.governor.memory_committed, 2048)
+    // Detaching initial leader c1 preserves shared flight & host-owned budget!
+    assert(h1.cancel_daemon_subscriber(1, c1) == FlightCancelOutcome.FollowerDetachedLeaderPreserved(1, 1))
+    assert_eq(h1.governor.memory_committed, 2048)
+    // Detaching last subscriber c2 cancels flight & releases host-owned budget!
+    assert(h1.cancel_daemon_subscriber(1, c2) == FlightCancelOutcome.LastSubscriberCancelledFlight(1))
+    assert(h1.governor.is_quiescent())
 
     // Independent host h2 is completely unaffected.
     assert_eq(h2.next_request_seq, 1)
