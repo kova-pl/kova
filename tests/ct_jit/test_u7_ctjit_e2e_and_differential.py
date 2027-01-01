@@ -421,9 +421,12 @@ fn main() -> i32 {
     // Surface 3: @macro — verify materialized token payload, hygiene scope & diag_records!
     let mut m_snaps = Vec[CtHostQuerySnapshot].new()
     m_snaps.push(CtHostQuerySnapshot { kind: 2, sub_kind: 0, target_id: 10, is_present: true, digest: 500 })
+    let mut m_world = DomainVec[ComptimeWorldEntry].new()
+    defer m_world.drop()
+    m_world.push(ComptimeWorldEntry { dep_kind: 7, target_id: 10, current_value_digest: 500, sub_kind: 0, is_present: true })
     let (m_res, m_diff) = diff_eng.eval_ir(
         make_inv(5, 1, CtInvocationKind.Macro, 3001, 0, 1000, 16, 4096),
-        build_macro_prog(), no_args, m_snaps, world, Some(run_native_live),
+        build_macro_prog(), no_args, m_snaps, m_world, Some(run_native_live),
     )
     assert_eq(ct_terminal_status_code(m_res.status), CT_STATUS_SUCCESS)
     assert_eq(m_res.value_digest, 500)
@@ -433,6 +436,16 @@ fn main() -> i32 {
     assert(m_res.emitted_token_payload != "")
     assert(m_res.diag_records != "")
     assert(m_diff.unwrap().matched)
+
+    // Terra R2 [P1 #3]: Empty live world MUST NOT bypass Read-Set validation!
+    let empty_world = DomainVec[ComptimeWorldEntry].new()
+    defer empty_world.drop()
+    let (m_empty_res, _) = diff_eng.eval_ir(
+        make_inv(50, 1, CtInvocationKind.Macro, 3001, 0, 1000, 16, 4096),
+        build_macro_prog(), no_args, m_snaps, empty_world, Some(run_native_live),
+    )
+    assert(m_empty_res.revision_stale)
+    assert_eq(ct_terminal_status_code(m_empty_res.status), CT_STATUS_CANCELLED)
 
     // --- P0 #3 + P1 #5 + P1 #6: @derive cache HIT with exact materialized payloads,
     //     world mutation invalidation -> NEW value 10041, stale snapshot rejection,
@@ -475,6 +488,28 @@ fn main() -> i32 {
     )
     assert(!dr_small.cache_hit)
     assert_eq(ct_terminal_status_code(dr_small.status), CT_STATUS_RESOURCE_LIMIT)
+
+    // Terra R2 [P1 #4]: Succeed & cache with arena_budget=131072 allocating 70000B (> 65536 default),
+    // then repeat with default arena_budget=0 -> MUST MISS cache & return ResourceLimit!
+    let mut big_f = CtIrFunc.new(1, 0, 4)
+    big_f.push(CtIrInst.const_i64(0, 70000))
+    big_f.push(CtIrInst.arena_alloc(1, 0, 8))
+    big_f.push(CtIrInst.ret(1, CT_VAL_I64))
+    let mut big_p = CtIrProgram.new(1); big_p.add_func(move big_f)
+    let (big_ok, _) = auto_engine.eval_ir(
+        make_inv(71, 1, CtInvocationKind.ConstEval, 4501, 0, 1000, 16, 131072),
+        big_p, no_args, empty_snaps, empty_world, Some(run_native_live),
+    )
+    assert(!big_ok.cache_hit)
+    assert_eq(ct_terminal_status_code(big_ok.status), CT_STATUS_SUCCESS)
+    assert(big_ok.arena_peak_bytes >= 70000)
+
+    let (big_def, _) = auto_engine.eval_ir(
+        make_inv(72, 1, CtInvocationKind.ConstEval, 4501, 0, 1000, 16, 0),
+        big_p, no_args, empty_snaps, empty_world, Some(run_native_live),
+    )
+    assert(!big_def.cache_hit)
+    assert_eq(ct_terminal_status_code(big_def.status), CT_STATUS_RESOURCE_LIMIT)
 
     // P1 #5: Mutate world digest 1234 -> 9999.
     // First, stale snapshot (1234) vs updated world (9999) MUST be rejected as stale!
@@ -763,7 +798,8 @@ class TestU7CtJitE2EAndDifferential(unittest.TestCase):
                 )
                 self.assertEqual(proc.returncode, 0, f"--ct-jit={mode} failed: {proc.stderr}")
 
-            # on and diff MUST fail closed in offline Stage-1 bootstrap because native worker is excluded!
+            # on and diff MUST fail closed when KOVA_CT_WORKER_BIN is unset!
+            env.pop("KOVA_CT_WORKER_BIN", None)
             for mode in ("on", "diff"):
                 proc = subprocess.run(
                     [str(u7_kova), "check", f"--ct-jit={mode}", str(src)],
@@ -773,8 +809,22 @@ class TestU7CtJitE2EAndDifferential(unittest.TestCase):
                     capture_output=True,
                     timeout=60,
                 )
-                self.assertNotEqual(proc.returncode, 0, f"--ct-jit={mode} must fail closed in offline bootstrap!")
+                self.assertNotEqual(proc.returncode, 0, f"--ct-jit={mode} must fail closed without worker bin!")
                 self.assertIn("CT-JIT:", proc.stderr)
+
+            # Terra R2 [P1 #1]: WITH KOVA_CT_WORKER_BIN configured, auto/on/diff resolve native/diff route!
+            env_with_worker = env.copy()
+            env_with_worker["KOVA_CT_WORKER_BIN"] = "/usr/bin/true"
+            for mode in ("auto", "on", "diff"):
+                proc = subprocess.run(
+                    [str(u7_kova), "check", f"--ct-jit={mode}", str(src)],
+                    cwd=td_s,
+                    env=env_with_worker,
+                    text=True,
+                    capture_output=True,
+                    timeout=60,
+                )
+                self.assertEqual(proc.returncode, 0, f"--ct-jit={mode} with KOVA_CT_WORKER_BIN failed: {proc.stderr}")
 
             # Invalid value rejected by CLI/policy validation.
             bad = subprocess.run(
@@ -799,6 +849,20 @@ class TestU7CtJitE2EAndDifferential(unittest.TestCase):
             worker_src = ROOT / "compiler" / "ct_jit" / "worker" / "ct_worker_main.kova"
             _stage_u7_workspace(td, entry_src=worker_src)
             worker_bin = _build_u7_bin(td, "ct_worker_main")
+
+            # Tiny silent/stalling worker stub for poll(2) watchdog timeout certification:
+            # replies HELLO_ACK to HELLO, then sleeps silently on EVAL_REQUEST.
+            stall_script = td / "stall_worker.py"
+            stall_script.write_text(
+                "#!/usr/bin/env python3\n"
+                "import struct, sys, time\n"
+                "hdr = sys.stdin.buffer.read(12)\n"
+                "sys.stdout.buffer.write(b'KSBX' + struct.pack('<II', 11, 0))\n"
+                "sys.stdout.buffer.flush()\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            stall_script.chmod(0o755)
 
             # Now compile a driver using the REAL production `ct_broker.kova`!
             broker_driver = f'''
@@ -878,8 +942,19 @@ fn main() -> i32 {{
     let r2 = broker.eval(req1, p2, args2) catch |e| {{ println("EVAL2 ERR: " + e); return 5 }}
     assert_eq(r2.status, CT_STATUS_SUCCESS)
     assert_eq(r2.value_bits, 42)
-
     broker.shutdown()
+
+    // Terra R2 [P1 #2]: Stalled silent worker interrupted cleanly by poll(2) watchdog!
+    let mut stall_broker = CtBroker.new("{stall_script}", 800)
+    stall_broker.spawn() catch |e| {{ println("STALL SPAWN ERR: " + e); return 6 }}
+    let stalled_pid = stall_broker.pid
+    let stall_res = stall_broker.eval(req1, prog, args1)
+    assert(stall_res.is_err())
+    assert_eq(stall_broker.supervisor.timeout_count, 1)
+    assert(stall_broker.supervisor.respawn_count >= 1)
+    assert(stall_broker.pid != stalled_pid)
+    stall_broker.kill_and_reap()
+
     println("U7_REAL_BROKER_AND_WORKER_OK")
     return 0
 }}

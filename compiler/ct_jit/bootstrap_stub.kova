@@ -40,8 +40,9 @@ pub fn ct_bootstrap_invoke_stub(invocation: CtInvocation) -> CtExecutionResult {
 
 /// Stage-0/Stage-1 safe CLI `--ct-jit=auto|on|off|diff` route check backed by
 /// `comptime.semantic_policy.ct_resolve_engine_policy` with zero `std.obs` or
-/// `exec_mem` linkage.
-pub fn ct_jit_bootstrap_route_check(raw_mode: String) -> Result[String, String] {
+/// `exec_mem` linkage. Reflects actual `KOVA_CT_WORKER_BIN` availability rather
+/// than unconditionally hardcoding `bootstrap_offline()`.
+pub fn ct_jit_bootstrap_route_check(raw_mode: String, worker_bin: String) -> Result[String, String] {
     let is_diff = raw_mode == "diff"
     let mode = if raw_mode == "" || raw_mode == "auto" {
         CtJitMode.Auto
@@ -52,6 +53,20 @@ pub fn ct_jit_bootstrap_route_check(raw_mode: String) -> Result[String, String] 
     } else {
         return Err("invalid --ct-jit value (expected auto|on|off|diff)")
     }
+    let has_worker = worker_bin != ""
+    let host_env = if has_worker {
+        CtHostEnvironment {
+            compile_feature_enabled: true,
+            is_wasm_host: false,
+            sanitize_mem: false,
+            is_stage1_bootstrap: false,
+            confinement_available: true,
+            confinement_denied_by_host: false,
+            native_backend_available: true,
+        }
+    } else {
+        CtHostEnvironment.bootstrap_offline()
+    }
     let inv = CtInvocation {
         invocation_id: 1,
         revision_id: 1,
@@ -61,15 +76,15 @@ pub fn ct_jit_bootstrap_route_check(raw_mode: String) -> Result[String, String] 
         target: CtTargetSemantics.host_64_le("host", 1),
         fuel_budget: 16,
         depth_budget: 4,
-        arena_budget_bytes: 256,
+        arena_budget_bytes: 65536,
         capabilities_mask: 0,
         bypass_cache: true,
         allow_native: true,
     }
-    let dec = ct_resolve_engine_policy(mode, CtHostEnvironment.bootstrap_offline(), inv)
+    let dec = ct_resolve_engine_policy(mode, host_env, inv)
     return match dec.decision {
         CtEngineDecision.UseInterpreter => Ok(if raw_mode == "off" { "interpreter" } else { "interpreter-fallback" }),
         CtEngineDecision.FailClosed => Err(dec.reason),
-        CtEngineDecision.UseNativeWorker => Ok("native-worker"),
+        CtEngineDecision.UseNativeWorker => Ok(if is_diff { "native-diff" } else { "native-worker" }),
     }
 }

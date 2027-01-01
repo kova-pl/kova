@@ -12,8 +12,17 @@ import ct_jit.ct_ir.{CtIrProgram, CtEvalTrace}
 import kova_sandbox.{SandboxChannel, SandboxWatchdog, terminate_process_pid}
 import std.collections.{Vec}
 
+@repr(.c)
+struct BrokerPollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
 @cfg(target_os: "macos")
 extern "C" fn pipe(fds: *mut i32) -> i32
+@cfg(target_os: "macos")
+extern "C" fn poll(fds: *mut BrokerPollFd, nfds: u64, timeout_ms: i32) -> i32
 @cfg(target_os: "macos")
 extern "C" fn fork() -> i32
 @cfg(target_os: "macos")
@@ -33,6 +42,8 @@ extern "C" fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32
 
 @cfg(target_os: "linux")
 extern "C" fn pipe(fds: *mut i32) -> i32
+@cfg(target_os: "linux")
+extern "C" fn poll(fds: *mut BrokerPollFd, nfds: u64, timeout_ms: i32) -> i32
 @cfg(target_os: "linux")
 extern "C" fn fork() -> i32
 @cfg(target_os: "linux")
@@ -68,6 +79,25 @@ fn broker_read_exact(fd: i32, n: i64, wd: SandboxWatchdog) -> Result[Vec[u8], St
     let mut got: i64 = 0
     while got < n {
         if wd.is_expired() { return Err("broker watchdog timeout") }
+        let rem_ms = wd.remaining_ms()
+        let timeout_i32: i32 = if rem_ms <= 0 {
+            0
+        } else if rem_ms > 2147483647 {
+            2147483647
+        } else {
+            builtin.lossy_to[i32](rem_ms)
+        }
+        let mut pfd = BrokerPollFd { fd: fd, events: 1, revents: 0 } // POLLIN = 1
+        let pr = unsafe { poll(ptr.from_addr[*mut BrokerPollFd](builtin.addr(&pfd)), 1, timeout_i32) }
+        if pr == 0 || wd.is_expired() {
+            return Err("broker watchdog timeout")
+        }
+        if pr < 0 {
+            return Err("broker poll error")
+        }
+        if (pfd.revents & 1) == 0 {
+            return Err("broker read EOF")
+        }
         let want: i64 = if n - got > 4096 { 4096 } else { n - got }
         let r = unsafe { read(fd, ptr.from_addr[*mut u8](builtin.addr(&tmp[0])), builtin.lossy_to[usize](want)) }
         if r <= 0 { return Err("broker read EOF") }
@@ -237,7 +267,7 @@ impl CtBroker {
         let (rk, rp) = match move recv_res {
             Ok(move pair) => move pair,
             Err(move err) => {
-                let is_to = wd.is_expired()
+                let is_to = err == "broker watchdog timeout" || wd.is_expired()
                 self.kill_and_reap()
                 let _ = self.spawn()
                 let _ = self.supervisor.record_crash_and_respawn(is_to, self.pid)

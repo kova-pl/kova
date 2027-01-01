@@ -4,6 +4,7 @@
 package comptime
 
 import contract.{
+    CT_DEFAULT_ARENA_BUDGET_BYTES,
     CtInvocation,
     CtExecutionResult,
     CtFuelSchedule,
@@ -60,12 +61,13 @@ pub fn ct_compute_cache_key_digest(invocation: CtInvocation, schedule: CtFuelSch
     return h & 0x7FFFFFFFFFFFFFFF
 }
 
-fn cached_budget_compatible(outcome: CtCachedOutcome, max_fuel: u64, max_depth: u32, max_arena: i64) -> bool {
-    let arena_ok = if max_arena > 0 {
-        outcome.arena_peak_bytes <= max_arena
-    } else {
-        true
-    }
+fn ct_effective_arena_budget(raw_arena_budget: i64) -> i64 {
+    return if raw_arena_budget > 0 { raw_arena_budget } else { CT_DEFAULT_ARENA_BUDGET_BYTES }
+}
+
+fn cached_budget_compatible(outcome: CtCachedOutcome, max_fuel: u64, max_depth: u32, raw_arena: i64) -> bool {
+    let max_arena = ct_effective_arena_budget(raw_arena)
+    let arena_ok = outcome.arena_peak_bytes <= max_arena
     // Success (0): reusable only when effective fuel, depth, AND arena budgets
     // cover the recorded consumption.
     if outcome.status_code == 0 {
@@ -84,7 +86,7 @@ fn cached_budget_compatible(outcome: CtCachedOutcome, max_fuel: u64, max_depth: 
     // ResourceLimit (4): reusable only when new arena limit is no larger than the
     // limit that triggered ResourceLimit and fuel/depth wouldn't trip first.
     if outcome.status_code == 4 {
-        return (max_arena <= 0 || max_arena <= outcome.budget_arena_limit)
+        return max_arena <= outcome.budget_arena_limit
             && outcome.fuel_used <= max_fuel
             && outcome.depth_peak <= max_depth
     }
@@ -218,7 +220,7 @@ impl CtResultCache {
                 read_set_digest: res.read_set_digest,
                 budget_fuel_limit: max_fuel,
                 budget_depth_limit: max_depth,
-                budget_arena_limit: invocation.arena_budget_bytes,
+                budget_arena_limit: ct_effective_arena_budget(invocation.arena_budget_bytes),
             })
         }
         return ev
