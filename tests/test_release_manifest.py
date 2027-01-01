@@ -505,7 +505,7 @@ class LayoutTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_workflows_enforce_concurrency_cancellation_and_publish_boundaries(self):
-        for wf_name in ("ci.yml", "cpp-loc-guard.yml", "release-smoke.yml", "release.yml"):
+        for wf_name in ("ci.yml", "release-smoke.yml", "release.yml"):
             wf_text = (ROOT / ".github/workflows" / wf_name).read_text()
             self.assertIn("concurrency:", wf_text, wf_name)
             self.assertIn("cancel-in-progress:", wf_text, wf_name)

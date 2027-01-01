@@ -33,6 +33,7 @@ import stage1.direct_aarch64.arm64_lower.{SharedDebugLineTableOwner}
 import stage1.direct_common.direct_types.{DirectMode}
 import llvm_cgu_analysis.{CguAnalysisOwner, CguAnalysisV1, build_cgu_analysis}
 import stage1.pir.c_abi_plan.{CAbiPlanOwner, CAbiPlanV1, build_c_abi_plan_with_flags}
+import stage1.pir.cbpir_const_sret.{cbpir_promote_const_sret_blob}
 import llvm_worker.{llvm_worker_run_shard_batch}
 
 const LIL_PIR_FLAG_ENTRY: u32 = 1
@@ -373,17 +374,31 @@ pub fn lil_cgu_lower_profiled_with_analysis(cgu: LilCgu, blob_addr: i64, blob_le
                          shared: bool, legacy_spawn: bool, defines_vtables: bool,
                          shard_fns: Option[DomainVec[u32]], analysis_addr: i64,
                          profile: Option[LlvmPgoPlan]) -> Result[bool, String] {
-    lil_check_link_abi(blob_addr, blob_len, lowering, shared, shard_fns.is_some())?
-    if analysis_addr != 0 {
-        let abi_plan = lil_build_c_abi_plan(blob_addr, blob_len, cgu.target, analysis_addr)?
-        defer abi_plan.drop()
-        return lil_lower_checked_pir(cgu, blob_addr, blob_len, lowering, options, shared, legacy_spawn, defines_vtables, shard_fns, analysis_addr, abi_plan.ptr_addr(), profile)
+    let mut use_blob_addr = blob_addr
+    let mut use_blob_len = blob_len
+    let mut use_analysis_addr = analysis_addr
+    let mut promoted_blob: Option[DomainBytes] = None
+    if analysis_addr == 0 && options.opt_level > 0 && options.sanitizer == 0 {
+        let ptr_bits: i64 = if cgu.target.kind == 2 || str_starts_with(cgu.target.triple, "wasm32") { 32 } else { 64 }
+        if let Some(rewritten) = cbpir_promote_const_sret_blob(blob_addr, blob_len, ptr_bits)? {
+            use_blob_addr = lil_bytes_addr(rewritten)
+            use_blob_len = rewritten.len()
+            promoted_blob = Some(rewritten)
+            use_analysis_addr = 0
+        }
     }
-    let analysis = build_cgu_analysis(blob_addr, blob_len)?
+    defer { if let Some(b) = promoted_blob { b.drop() } }
+    lil_check_link_abi(use_blob_addr, use_blob_len, lowering, shared, shard_fns.is_some())?
+    if use_analysis_addr != 0 {
+        let abi_plan = lil_build_c_abi_plan(use_blob_addr, use_blob_len, cgu.target, use_analysis_addr)?
+        defer abi_plan.drop()
+        return lil_lower_checked_pir(cgu, use_blob_addr, use_blob_len, lowering, options, shared, legacy_spawn, defines_vtables, shard_fns, use_analysis_addr, abi_plan.ptr_addr(), profile)
+    }
+    let analysis = build_cgu_analysis(use_blob_addr, use_blob_len)?
     defer analysis.drop()
-    let abi_plan = lil_build_c_abi_plan(blob_addr, blob_len, cgu.target, analysis.ptr_addr())?
+    let abi_plan = lil_build_c_abi_plan(use_blob_addr, use_blob_len, cgu.target, analysis.ptr_addr())?
     defer abi_plan.drop()
-    return lil_lower_checked_pir(cgu, blob_addr, blob_len, lowering, options, shared, legacy_spawn, defines_vtables, shard_fns, analysis.ptr_addr(), abi_plan.ptr_addr(), profile)
+    return lil_lower_checked_pir(cgu, use_blob_addr, use_blob_len, lowering, options, shared, legacy_spawn, defines_vtables, shard_fns, analysis.ptr_addr(), abi_plan.ptr_addr(), profile)
 }
 
 fn lil_lower_checked_pir(cgu: LilCgu, blob_addr: i64, blob_len: i64,

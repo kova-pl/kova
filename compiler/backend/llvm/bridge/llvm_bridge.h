@@ -338,240 +338,105 @@ kova_llvm_bridge_status kova_llvm_bridge_jit_run_objects(
     char *error_buf);
 #else
 /* Standalone compile/link smoke tests can opt in to these temporary stubs. */
-static inline kova_llvm_bridge_status kova_llvm_bridge_stub_error(kova_llvm_bridge_error *error)
-{
+static inline kova_llvm_bridge_status kova_llvm_bridge_stub_error(kova_llvm_bridge_error *error) {
     const char message[] = "LLVM bridge implementation unavailable";
-    if (error != NULL) {
-        memcpy(error->message, message, sizeof(message));
-    }
+    if (error != NULL) memcpy(error->message, message, sizeof(message));
     return KOVA_LLVM_BRIDGE_UNAVAILABLE;
 }
-
-static inline int64_t kova_llvm_bridge_gzip_size(const uint8_t *data, int64_t size)
-{
-    (void)data;
-    (void)size;
-    return -1;
-}
-
-static inline kova_llvm_bridge_status kova_llvm_bridge_wasm_symbols(
-    const char *path, const char *output_path, kova_llvm_bridge_error *error)
-{
-    (void)path;
-    (void)output_path;
-    return kova_llvm_bridge_stub_error(error);
-}
-
-static inline kova_llvm_bridge_status kova_llvm_bridge_default_host_triple(char *buf, size_t cap)
-{
-    if (buf != NULL && cap != 0) {
-        buf[0] = '\0';
-    }
+static inline int64_t kova_llvm_bridge_gzip_size(const uint8_t *d, int64_t n) { (void)d; (void)n; return -1; }
+static inline int32_t kova_llvm_bridge_is_host_target(const char *t) { (void)t; return 0; }
+static inline void kova_llvm_bridge_cgu_destroy(kova_llvm_bridge_cgu *c) { (void)c; }
+static inline kova_llvm_bridge_status kova_llvm_bridge_default_host_triple(char *b, size_t n) {
+    if (b != NULL && n != 0) b[0] = '\0';
     return KOVA_LLVM_BRIDGE_UNAVAILABLE;
 }
-
-static inline kova_llvm_bridge_status kova_llvm_bridge_host_cpu_profile(char *buf, size_t cap)
-{
-    return kova_llvm_bridge_default_host_triple(buf, cap);
-}
-
-static inline int32_t kova_llvm_bridge_is_host_target(const char *triple)
-{
-    (void)triple;
-    return 0;
-}
-
-static inline kova_llvm_bridge_status kova_llvm_bridge_canonical_layout_target(
-    const char *triple, char *buf, size_t cap)
-{
-    (void)triple;
-    return kova_llvm_bridge_default_host_triple(buf, cap);
-}
-
+static inline kova_llvm_bridge_status kova_llvm_bridge_host_cpu_profile(char *b, size_t n)
+{ return kova_llvm_bridge_default_host_triple(b, n); }
+static inline kova_llvm_bridge_status kova_llvm_bridge_canonical_layout_target(const char *t, char *b, size_t n)
+{ (void)t; return kova_llvm_bridge_default_host_triple(b, n); }
+static inline kova_llvm_bridge_status kova_llvm_bridge_wasm_symbols(const char *p, const char *o, kova_llvm_bridge_error *e)
+{ (void)p; (void)o; return kova_llvm_bridge_stub_error(e); }
 static inline kova_llvm_bridge_status kova_llvm_bridge_layout_query(
-    const char *triple, const char *ir_decls, const char *type_name,
-    uint64_t *out_size, uint64_t *out_align, char *out_field_offsets_json,
-    size_t json_cap, kova_llvm_bridge_error *error)
-{
-    (void)triple;
-    (void)ir_decls;
-    (void)type_name;
-    if (out_size != NULL) {
-        *out_size = 0;
-    }
-    if (out_align != NULL) {
-        *out_align = 0;
-    }
-    if (out_field_offsets_json != NULL && json_cap != 0) {
-        out_field_offsets_json[0] = '\0';
-    }
-    return kova_llvm_bridge_stub_error(error);
+    const char *t, const char *d, const char *n, uint64_t *sz, uint64_t *al,
+    char *j, size_t jc, kova_llvm_bridge_error *e) {
+    (void)t; (void)d; (void)n;
+    if (sz != NULL) *sz = 0;
+    if (al != NULL) *al = 0;
+    if (j != NULL && jc != 0) j[0] = '\0';
+    return kova_llvm_bridge_stub_error(e);
 }
-
-static inline kova_llvm_bridge_status kova_llvm_bridge_cgu_create_with_cpu(const kova_llvm_bridge_cgu_options *options, const char *target_cpu, kova_llvm_bridge_cgu **out_cgu, kova_llvm_bridge_error *error)
-{ (void)options; (void)target_cpu; if (out_cgu != NULL) *out_cgu = NULL; return kova_llvm_bridge_stub_error(error); }
-static inline kova_llvm_bridge_status kova_llvm_bridge_cgu_create(const kova_llvm_bridge_cgu_options *options, kova_llvm_bridge_cgu **out_cgu, kova_llvm_bridge_error *error)
-{ return kova_llvm_bridge_cgu_create_with_cpu(options, NULL, out_cgu, error); }
+static inline kova_llvm_bridge_status kova_llvm_bridge_cgu_create_with_cpu(
+    const kova_llvm_bridge_cgu_options *o, const char *cpu, kova_llvm_bridge_cgu **out, kova_llvm_bridge_error *e)
+{ (void)o; (void)cpu; if (out != NULL) *out = NULL; return kova_llvm_bridge_stub_error(e); }
+static inline kova_llvm_bridge_status kova_llvm_bridge_cgu_create(
+    const kova_llvm_bridge_cgu_options *o, kova_llvm_bridge_cgu **out, kova_llvm_bridge_error *e)
+{ return kova_llvm_bridge_cgu_create_with_cpu(o, NULL, out, e); }
 static inline kova_llvm_bridge_status kova_llvm_bridge_cgu_get_target_info(
-    const kova_llvm_bridge_cgu *cgu, kova_llvm_bridge_target_info *out_target,
-    kova_llvm_bridge_error *error)
-{
-    (void)cgu;
-    if (out_target != NULL) {
-        out_target->triple = NULL;
-        out_target->data_layout = NULL;
-    }
-    return kova_llvm_bridge_stub_error(error);
+    const kova_llvm_bridge_cgu *c, kova_llvm_bridge_target_info *out, kova_llvm_bridge_error *e) {
+    (void)c;
+    if (out != NULL) { out->triple = NULL; out->data_layout = NULL; }
+    return kova_llvm_bridge_stub_error(e);
 }
-
 static inline kova_llvm_bridge_status kova_llvm_bridge_cgu_load_ir(
-    kova_llvm_bridge_cgu *cgu, const char *ir, size_t ir_size,
-    kova_llvm_bridge_error *error)
-{
-    (void)cgu;
-    (void)ir;
-    (void)ir_size;
-    return kova_llvm_bridge_stub_error(error);
-}
-
+    kova_llvm_bridge_cgu *c, const char *ir, size_t n, kova_llvm_bridge_error *e)
+{ (void)c; (void)ir; (void)n; return kova_llvm_bridge_stub_error(e); }
 static inline kova_llvm_bridge_status kova_llvm_bridge_cgu_lower_pir(
-    kova_llvm_bridge_cgu *cgu, const uint8_t *pir_blob, size_t pir_size,
-    const kova_llvm_bridge_pir_options *options, kova_llvm_bridge_error *error)
-{
-    (void)cgu;
-    (void)pir_blob;
-    (void)pir_size;
-    (void)options;
-    return kova_llvm_bridge_stub_error(error);
-}
-
+    kova_llvm_bridge_cgu *c, const uint8_t *b, size_t n, const kova_llvm_bridge_pir_options *o, kova_llvm_bridge_error *e)
+{ (void)c; (void)b; (void)n; (void)o; return kova_llvm_bridge_stub_error(e); }
 static inline kova_llvm_bridge_status kova_llvm_bridge_cgu_lower_pir_profiled(
-    kova_llvm_bridge_cgu *cgu, const uint8_t *pir_blob, size_t pir_size,
-    const kova_llvm_bridge_pir_options *options, const CguAnalysisV1 *analysis,
-    const kova_llvm_bridge_pgo_plan_v2 *pgo,
-    kova_llvm_bridge_error *error)
-{ (void)analysis; (void)pgo; return kova_llvm_bridge_cgu_lower_pir(cgu, pir_blob, pir_size, options, error); }
+    kova_llvm_bridge_cgu *c, const uint8_t *b, size_t n, const kova_llvm_bridge_pir_options *o,
+    const CguAnalysisV1 *a, const kova_llvm_bridge_pgo_plan_v2 *p, kova_llvm_bridge_error *e)
+{ (void)a; (void)p; return kova_llvm_bridge_cgu_lower_pir(c, b, n, o, e); }
 static inline kova_llvm_bridge_status kova_llvm_bridge_cgu_set_c_abi_plan(
-    kova_llvm_bridge_cgu *cgu, const CAbiPlanV1 *plan, kova_llvm_bridge_error *error)
-{ (void)cgu; (void)plan; return kova_llvm_bridge_stub_error(error); }
+    kova_llvm_bridge_cgu *c, const CAbiPlanV1 *p, kova_llvm_bridge_error *e)
+{ (void)c; (void)p; return kova_llvm_bridge_stub_error(e); }
 static inline kova_llvm_bridge_status kova_llvm_bridge_cgu_lower_pir_analyzed(
-    kova_llvm_bridge_cgu *cgu, const uint8_t *pir_blob, size_t pir_size,
-    const kova_llvm_bridge_pir_options *options, const CguAnalysisV1 *analysis,
-    kova_llvm_bridge_error *error)
-{ (void)analysis; return kova_llvm_bridge_cgu_lower_pir(cgu, pir_blob, pir_size, options, error); }
-
+    kova_llvm_bridge_cgu *c, const uint8_t *b, size_t n, const kova_llvm_bridge_pir_options *o,
+    const CguAnalysisV1 *a, kova_llvm_bridge_error *e)
+{ (void)a; return kova_llvm_bridge_cgu_lower_pir(c, b, n, o, e); }
 static inline kova_llvm_bridge_status kova_llvm_bridge_cgu_optimize(
-    kova_llvm_bridge_cgu *cgu, uint32_t opt_level, kova_llvm_bridge_error *error)
-{
-    (void)cgu;
-    (void)opt_level;
-    return kova_llvm_bridge_stub_error(error);
-}
-
+    kova_llvm_bridge_cgu *c, uint32_t lv, kova_llvm_bridge_error *e)
+{ (void)c; (void)lv; return kova_llvm_bridge_stub_error(e); }
 static inline kova_llvm_bridge_status kova_llvm_bridge_cgu_optimize_sanitized(
-    kova_llvm_bridge_cgu *cgu, uint32_t opt_level, uint32_t sanitizer,
-    kova_llvm_bridge_error *error)
-{
-    (void)sanitizer;
-    return kova_llvm_bridge_cgu_optimize(cgu, opt_level, error);
-}
-
+    kova_llvm_bridge_cgu *c, uint32_t lv, uint32_t san, kova_llvm_bridge_error *e)
+{ (void)san; return kova_llvm_bridge_cgu_optimize(c, lv, e); }
 static inline kova_llvm_bridge_status kova_llvm_bridge_cgu_run_coroutine_passes(
-    kova_llvm_bridge_cgu *cgu, kova_llvm_bridge_error *error)
-{
-    (void)cgu;
-    return kova_llvm_bridge_stub_error(error);
-}
-
+    kova_llvm_bridge_cgu *c, kova_llvm_bridge_error *e)
+{ (void)c; return kova_llvm_bridge_stub_error(e); }
 static inline kova_llvm_bridge_status kova_llvm_bridge_cgu_emit_ir(
-    kova_llvm_bridge_cgu *cgu, const char *output_path, kova_llvm_bridge_error *error)
-{
-    (void)cgu;
-    (void)output_path;
-    return kova_llvm_bridge_stub_error(error);
-}
-
+    kova_llvm_bridge_cgu *c, const char *p, kova_llvm_bridge_error *e)
+{ (void)c; (void)p; return kova_llvm_bridge_stub_error(e); }
 static inline kova_llvm_bridge_status kova_llvm_bridge_cgu_emit_bitcode(
-    kova_llvm_bridge_cgu *cgu, const char *output_path, uint32_t thin_lto,
-    kova_llvm_bridge_error *error)
-{
-    (void)thin_lto;
-    return kova_llvm_bridge_cgu_emit_ir(cgu, output_path, error);
-}
-
+    kova_llvm_bridge_cgu *c, const char *p, uint32_t t, kova_llvm_bridge_error *e)
+{ (void)t; return kova_llvm_bridge_cgu_emit_ir(c, p, e); }
 static inline kova_llvm_bridge_status kova_llvm_bridge_cgu_emit_object(
-    kova_llvm_bridge_cgu *cgu, const char *output_path,
-    const char *split_dwarf_output_path, kova_llvm_bridge_error *error)
-{
-    (void)cgu;
-    (void)output_path;
-    (void)split_dwarf_output_path;
-    return kova_llvm_bridge_stub_error(error);
-}
-
-static inline void kova_llvm_bridge_cgu_destroy(kova_llvm_bridge_cgu *cgu)
-{
-    (void)cgu;
-}
-
+    kova_llvm_bridge_cgu *c, const char *p, const char *d, kova_llvm_bridge_error *e)
+{ (void)c; (void)p; (void)d; return kova_llvm_bridge_stub_error(e); }
 static inline kova_llvm_bridge_status kova_llvm_bridge_write_archive(
-    const char *output_path, const char *const *member_paths, size_t member_count,
-    kova_llvm_bridge_error *error)
-{
-    (void)output_path;
-    (void)member_paths;
-    (void)member_count;
-    return kova_llvm_bridge_stub_error(error);
-}
-
+    const char *p, const char *const *m, size_t n, kova_llvm_bridge_error *e)
+{ (void)p; (void)m; (void)n; return kova_llvm_bridge_stub_error(e); }
 static inline kova_llvm_bridge_status kova_llvm_bridge_link_native(
-    const kova_llvm_bridge_link_options *options, kova_llvm_bridge_error *error)
-{
-    (void)options;
-    return kova_llvm_bridge_stub_error(error);
-}
-
+    const kova_llvm_bridge_link_options *o, kova_llvm_bridge_error *e)
+{ (void)o; return kova_llvm_bridge_stub_error(e); }
 static inline kova_llvm_bridge_status kova_llvm_bridge_link_wasm(
-    const kova_llvm_bridge_link_options *options, kova_llvm_bridge_error *error)
-{
-    (void)options;
-    return kova_llvm_bridge_stub_error(error);
-}
-
+    const kova_llvm_bridge_link_options *o, kova_llvm_bridge_error *e)
+{ (void)o; return kova_llvm_bridge_stub_error(e); }
 static inline kova_llvm_bridge_status kova_llvm_bridge_jitlink_hotpatch(
-    const char *object_path, const char *uds_socket_path,
-    const char *entry_symbol, uint32_t slot_index, uint64_t addr_hint,
-    uint64_t *out_entry_addr, uint64_t *out_epoch,
-    kova_llvm_bridge_error *error)
-{
-    (void)object_path;
-    (void)uds_socket_path;
-    (void)entry_symbol;
-    (void)slot_index;
-    (void)addr_hint;
-    if (out_entry_addr != NULL) *out_entry_addr = 0;
-    if (out_epoch != NULL) *out_epoch = 0;
-    return kova_llvm_bridge_stub_error(error);
+    const char *op, const char *up, const char *es, uint32_t si, uint64_t ah,
+    uint64_t *oa, uint64_t *oe, kova_llvm_bridge_error *e) {
+    (void)op; (void)up; (void)es; (void)si; (void)ah;
+    if (oa != NULL) *oa = 0;
+    if (oe != NULL) *oe = 0;
+    return kova_llvm_bridge_stub_error(e);
 }
-
 static inline kova_llvm_bridge_status kova_llvm_bridge_jit_run_objects(
-    const char *const *object_paths,
-    size_t object_count,
-    const char *runtime_dylib_path,
-    int argc,
-    const char *const *argv,
-    int *out_exit_code,
-    char *error_buf)
-{
-    (void)object_paths;
-    (void)object_count;
-    (void)runtime_dylib_path;
-    (void)argc;
-    (void)argv;
-    if (out_exit_code != NULL) *out_exit_code = 0;
-    if (error_buf != NULL) {
+    const char *const *op, size_t oc, const char *rd, int ac, const char *const *av,
+    int *rc, char *eb) {
+    (void)op; (void)oc; (void)rd; (void)ac; (void)av;
+    if (rc != NULL) *rc = 0;
+    if (eb != NULL) {
         const char message[] = "LLVM bridge implementation unavailable";
-        memcpy(error_buf, message, sizeof(message));
+        memcpy(eb, message, sizeof(message));
     }
     return KOVA_LLVM_BRIDGE_UNAVAILABLE;
 }

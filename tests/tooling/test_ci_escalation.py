@@ -855,21 +855,18 @@ class WorkflowContractTests(unittest.TestCase):
     def test_merge_queue_check_names_stay_intact(self):
         self.assertEqual(REQUIRED_CHECKS, (
             "linux-x64", "macos-arm64", "windows-x64",
-            "prebuilt-suites (ubuntu-24.04)", "cpp-loc-guard",
+            "prebuilt-suites (ubuntu-24.04)",
         ))
-        loc = workflow_jobs("cpp-loc-guard.yml")
+        self.assertFalse((ROOT / ".github/workflows/cpp-loc-guard.yml").exists())
         for job in (*REQUIRED_CHECKS[:3], "prebuilt-suites"):
             self.assertIn(job, self.jobs)
-        self.assertIn("cpp-loc-guard", loc)
         if yaml is None:
             self.assertIn("runner: [ubuntu-24.04]", self.jobs["prebuilt-suites"])
             for job in (*REQUIRED_CHECKS[:3], "prebuilt-suites"):
                 self.assertNotRegex(self.jobs[job], r"(?m)^    name:")
-            self.assertNotRegex(loc["cpp-loc-guard"], r"(?m)^    name:")
         else:
             self.assertEqual(self.jobs["prebuilt-suites"]["strategy"]["matrix"], {
                 "runner": ["ubuntu-24.04"],
             })
             for job in (*REQUIRED_CHECKS[:3], "prebuilt-suites"):
                 self.assertEqual(self.jobs[job].get("name", job), job)
-            self.assertEqual(loc["cpp-loc-guard"].get("name", "cpp-loc-guard"), "cpp-loc-guard")

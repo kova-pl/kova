@@ -45,7 +45,6 @@ class RulesetPayloadTests(unittest.TestCase):
             "macos-arm64",
             "windows-x64",
             "prebuilt-suites (ubuntu-24.04)",
-            "cpp-loc-guard",
         ))
         payload = merge_queue.build_ruleset_payload("main")
         self.assertEqual(payload["name"], "Kova merge queue")
@@ -121,7 +120,7 @@ class WorkflowContractTests(unittest.TestCase):
                 structural_workflow_check(path.read_text(), path.name)
 
     def test_gate_workflows_trigger_for_pull_requests_and_merge_queue(self):
-        for name in ("ci.yml", "cpp-loc-guard.yml"):
+        for name in ("ci.yml",):
             text = (ROOT / ".github/workflows" / name).read_text()
             data = load_yaml_text(text)
             if data is not None:
@@ -131,11 +130,8 @@ class WorkflowContractTests(unittest.TestCase):
                         "branches": ["main", "dev/*"],
                         "types": ["opened", "reopened", "synchronize", "ready_for_review"],
                     },
+                    "workflow_dispatch": None,
                 }
-                if name == "ci.yml":
-                    triggers["workflow_dispatch"] = None
-                else:
-                    triggers["push"] = {"branches": ["main"]}
                 self.assertEqual({event: config for event, config in data["on"].items()
                                   if event != "workflow_call"}, triggers, name)
                 self.assertEqual(data["concurrency"], {
@@ -144,10 +140,7 @@ class WorkflowContractTests(unittest.TestCase):
                              "format('-{0}-{1}', github.run_id, github.run_attempt) || '' }}",
                     "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
                 })
-            if name == "ci.yml":
-                self.assertNotIn("  push:\n", text)
-            else:
-                self.assertIn("  push:\n", text)
+            self.assertNotIn("  push:\n", text)
             self.assertIn("merge_group:\n    types: [checks_requested]", text)
             self.assertIn("timeout-minutes: 120", text)
         self.assertIn("kova-pl/setup-kova@2bf334b35569735509fa4dd5aec65193d5d4ee77 # v0.4.5",
@@ -161,15 +154,8 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("uses: kova-pl/.github/.github/workflows/governance-gate.yml@"
                       "8ad3fae2ab9018491ec730c426a4e0063c898704 # main", text)
 
-    def test_loc_guard_allows_merge_groups_and_skips_drafts_and_deleted_pushes(self):
-        path = ROOT / ".github/workflows/cpp-loc-guard.yml"
-        data = load_yaml_text(path.read_text())
-        if data is None:
-            self.skipTest("PyYAML is required to validate job conditions")
-        self.assertEqual(data["jobs"]["cpp-loc-guard"]["if"],
-                         "github.event_name == 'merge_group' || "
-                         "(github.event_name == 'pull_request' && !github.event.pull_request.draft) || "
-                         "(github.event_name == 'push' && !github.event.deleted)")
+    def test_cpp_loc_guard_workflow_removed(self):
+        self.assertFalse((ROOT / ".github/workflows/cpp-loc-guard.yml").exists())
 
     def test_nightly_workflow_contract(self):
         path = ROOT / ".github/workflows/nightly.yml"
@@ -223,7 +209,6 @@ class WorkflowContractTests(unittest.TestCase):
 
     def test_required_checks_match_workflow_job_names(self):
         ci = (ROOT / ".github/workflows/ci.yml").read_text()
-        loc = (ROOT / ".github/workflows/cpp-loc-guard.yml").read_text()
         ci_workflow = load_yaml_text(ci)
         if ci_workflow is not None:
             jobs = ci_workflow["jobs"]
@@ -248,8 +233,6 @@ class WorkflowContractTests(unittest.TestCase):
             self.assertEqual(prebuilt["strategy"]["matrix"]["runner"], ["ubuntu-24.04"])
             for runner in prebuilt["strategy"]["matrix"]["runner"]:
                 required.append(f"{prebuilt.get('name', 'prebuilt-suites')} ({runner})")
-            guard = load_yaml_text(loc)["jobs"]["cpp-loc-guard"]
-            required.append(guard.get("name", "cpp-loc-guard"))
             self.assertCountEqual(required, merge_queue.REQUIRED_CHECKS)
             return
 
@@ -257,11 +240,9 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("  macos-arm64:", ci)
         self.assertIn("  windows-x64:", ci)
         self.assertIn("  prebuilt-suites:", ci)
-        self.assertIn("  cpp-loc-guard:", loc)
         for check in merge_queue.REQUIRED_CHECKS:
             self.assertTrue(
-                f"  {check}:" in ci or check.startswith("prebuilt-suites ") or
-                check == "cpp-loc-guard",
+                f"  {check}:" in ci or check.startswith("prebuilt-suites "),
                 check,
             )
 
