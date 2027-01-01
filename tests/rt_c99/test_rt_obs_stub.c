@@ -308,6 +308,8 @@ static void wire_abi_and_crc(void) {
     keel_obs_wire_hdr_t empty = header;
     empty.payload_len = 0;
     CHECK(keel_obs_wire_crc32(&empty, NULL) == 0x7e66a9b3u);
+    CHECK(keel_obs_wire_crc32(NULL, NULL) == 0u);
+    CHECK(keel_obs_wire_crc32(&header, NULL) == 0u);
     const uint8_t prefix[] = {0x4b, 0x4f, 0x42, 0x53, 1, 0, 7, 0};
     CHECK(memcmp(&header, prefix, sizeof(prefix)) == 0);
     for (uint32_t i = 0; i < KEEL_OBS_TIER0_COUNT; ++i) {
@@ -1335,6 +1337,39 @@ static keel_obs_status_t request_ring_window(keel_obs_stub_t *stub, keel_obs_pol
     return status;
 }
 
+static void native_ring_head_wrap_preserves_drops(void) {
+    test_clock_t clock = {.now = 1000};
+    keel_obs_config_t cfg = config_for(&clock);
+    cfg.ring_capacity = 4;
+    cfg.attempts_per_worker = 8;
+    cfg.page_units_per_worker = 8;
+    keel_obs_stub_t *stub = init_stub(&cfg);
+    const keel_obs_lease_t lease = open_lease(stub, &cfg, 22, default_ttl, site);
+
+    /* Position worker 0 at PUBLISHED = (7 << 32) | 0xFFFFFFFF and TAIL = 0xFFFFFFFF (empty ring). */
+    uintptr_t workers = 0;
+    memcpy(&workers, (const uint8_t *)stub + 25360, sizeof(workers));
+    CHECK(workers != 0);
+    _Atomic uint64_t *published = (_Atomic uint64_t *)(workers + 8);
+    _Atomic uint32_t *tail = (_Atomic uint32_t *)(workers + 16);
+    const uint32_t prior_drops = 7u;
+    atomic_store_explicit(published, ((uint64_t)prior_drops << 32) | UINT32_MAX, memory_order_release);
+    atomic_store_explicit(tail, UINT32_MAX, memory_order_release);
+
+    CHECK(keel_obs_emit(stub, 0, task_event(42, 99)) == KEEL_OBS_EMIT_RECORDED);
+    const uint64_t after = atomic_load_explicit(published, memory_order_acquire);
+    CHECK((uint32_t)after == 0u);
+    CHECK((uint32_t)(after >> 32) == prior_drops);
+
+    keel_obs_poll_req_t args = {cfg.auth, lease.lease_id, 0, 4};
+    keel_obs_read_page_t page = {0};
+    CHECK(request_ring_window(stub, args, &page) == KEEL_OBS_OK);
+    CHECK(page.count == 1 && page.records[0].entity_id == 42);
+    CHECK(page.window.dropped == prior_drops && page.window.state == KEEL_OBS_READ_DONE);
+    CHECK(atomic_load_explicit(tail, memory_order_acquire) == 0u);
+    keel_obs_destroy(stub);
+}
+
 static void windowed_ring(void) {
     test_clock_t clock = {.now = 1000};
     keel_obs_config_t cfg = config_for(&clock);
@@ -1743,6 +1778,7 @@ int main(void) {
         {"bounded idempotency history", finite_idempotency_history},
         {"150,000 concurrent SPSC attempts", concurrent_ring},
         {"windowed reads report sequences, drops and page budget", windowed_ring},
+        {"native ring head wraparound preserves drop counter", native_ring_head_wrap_preserves_drops},
         {"scheduler publishes and clears opaque resource wait targets", resource_wait_edges},
         {"KOV-150 post-commit wait-chain pairing, F2 zero phantom edge, and fastpath check", wait_chain_commit_f2_and_fastpath},
         {"plan reuse while a worker is in flight", in_flight_plan_reuse},

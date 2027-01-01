@@ -1,9 +1,13 @@
+#include "kova/runtime/rt_conc.h"
 #include "kova/runtime/rt_internal.h"
 #include "kova/runtime/rt_io.h"
+#include "kova/runtime/rt_keel_abi.h"
 #include "kova/runtime/rt_sync.h"
+#include "kova/runtime/rt_types.h"
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #define CHECK(expr) do { if (!(expr)) fail(__LINE__, #expr); } while (0)
 
@@ -479,9 +483,48 @@ static void run_races(bool full) {
     keel_obs_destroy(obs.ownership.stub);
 }
 
+static void mpmc_direct_commit_empty_waker_retires_waiter(void) {
+    keel_mpmc_chan_t* ch = keel_mpmc_chan_create(2);
+    CHECK(ch != NULL);
+    keel_wait_op_t op;
+    CHECK(keel_wait_op_init(&op));
+    keel_carrier_wait_node_t node = {0};
+    int64_t received = 0;
+    keel_wait_status_t status = KEEL_WAIT_OK;
+    CHECK(!keel_mpmc_chan_wait_op_arm_recv(ch, &op, &node, &received, &status));
+    CHECK(keel_mpmc_chan_try_send(ch, 12345));
+    CHECK(received == 12345);
+    CHECK(keel_wait_op_outcome(&op) == KEEL_WAIT_OK);
+    int64_t extra = 0;
+    CHECK(!keel_mpmc_chan_try_recv(ch, &extra));
+    keel_mpmc_chan_wait_op_cancel_recv(ch, &op, &node);
+    keel_wait_op_destroy(&op);
+    keel_mpmc_chan_destroy(ch);
+}
+
+static void c_abi_null_guards(void) {
+    int64_t sel = keel_abi_select_create(1);
+    CHECK(sel != 0);
+    CHECK(keel_abi_select_wait_fair(sel, NULL) == -1);
+    uint64_t cursor = 0;
+    CHECK(keel_abi_select_wait_fair(0, &cursor) == -1);
+    CHECK(cursor == 0);
+    keel_abi_select_destroy(sel);
+
+    keel_vscope_cancel(NULL);
+    CHECK(keel_vscope_join(NULL) == -1);
+    int64_t err = keel_vthread_scope_join_error(0);
+    CHECK(err != 0);
+    const char* code = keel_cold_err_code((keel_cold_err_t)err);
+    CHECK(code != NULL && strcmp(code, "TASK_FAILED") == 0);
+    keel_cold_err_free((keel_cold_err_t)err);
+}
+
 int main(void) {
     exclusive_contention();
     run_races(false);
     run_races(true);
+    mpmc_direct_commit_empty_waker_retires_waiter();
+    c_abi_null_guards();
     return 0;
 }
