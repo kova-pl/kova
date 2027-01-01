@@ -479,11 +479,14 @@ static void tagged_event_admission(void) {
     test_clock_t clock = {.now = 1000};
     const keel_obs_config_t cfg = config_for(&clock);
     keel_obs_stub_t *stub = init_stub(&cfg);
-    const int64_t worker = cfg.worker_count + 1;
+    const int64_t worker = 1;
     CHECK(keel_obs_emit_tagged(stub, worker, 123, site) == KEEL_OBS_EMIT_INACTIVE);
     CHECK(clock_reads(&clock) == 0);
 
     const keel_obs_lease_t lease = open_lease(stub, &cfg, 21, default_ttl, site);
+    /* An invalid worker must never alias an active producer. */
+    CHECK(keel_obs_emit_tagged(stub, cfg.worker_count + worker, 123, site) == KEEL_OBS_EMIT_INACTIVE);
+    CHECK(keel_obs_emit_tagged(stub, -1, 123, site) == KEEL_OBS_EMIT_INACTIVE);
     CHECK(keel_obs_emit_tagged(stub, worker, 123, 0) == KEEL_OBS_EMIT_INACTIVE);
     CHECK(keel_obs_emit_tagged(stub, worker, 123, site) == KEEL_OBS_EMIT_RECORDED);
     request_t poll = poll_request(&cfg, lease.lease_id, 1, KEEL_OBS_PAGE_MAX);
@@ -491,6 +494,7 @@ static void tagged_event_admission(void) {
     const keel_obs_event_rec_t *event = &poll.body.page.records[0];
     CHECK(event->worker_id == 1 && event->generation == 1);
     CHECK(event->entity_id == 123 && event->request_tag == 123 && event->fields[0] == 123);
+    CHECK(event->fields[1] == worker && event->fields[2] == 0);
 
     advance_clock(&clock, default_ttl);
     CHECK(keel_obs_emit_tagged(stub, worker, 456, site) == KEEL_OBS_EMIT_INACTIVE);
@@ -1676,7 +1680,10 @@ static void exercise_wait_chain_f2(wait_resource_t resource, bool cancel_park) {
         if (resource == RESOURCE_LOCK) {
             CHECK(contended_cnt == 1);
             CHECK(contended_rec.task_id == park_rec.task_id);
-            CHECK(contended_rec.arg1 == park_rec.arg1);
+            /* The legacy sink carries the mutex key and its generation.
+             * The wait generation belongs to the park/unpark pair above. */
+            CHECK(contended_rec.arg0 == (uintptr_t)&test.mutex);
+            CHECK(contended_rec.arg1 == 0);
         } else {
             CHECK(contended_cnt == 0);
         }
