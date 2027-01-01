@@ -125,7 +125,7 @@ pub fn direct_opcode_caps(op: u16) -> BackendCaps {
         100 => caps(Capability.Expand, Capability.Expand, Capability.Expand), // ASSERT
         101 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // BRANCH_HINT
         102 => caps(Capability.Expand, Capability.Expand, Capability.Expand), // FMT_SPEC
-        103 => caps(Capability.Expand, Capability.Expand, Capability.Expand), // MEM_OP
+        103 => caps(Capability.Expand, Capability.Expand, Capability.Fallback), // MEM_OP
         104 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // ATOMIC_LOAD
         105 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // ATOMIC_STORE
         106 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // ATOMIC_RMW
@@ -152,10 +152,18 @@ pub fn direct_arch_capability(arch: DirectArch, op: u16) -> Capability {
     }
 }
 
-// Inspect only the opcode word of each selected instruction, before emitting
-// any bodies. Keep the function context used by the late fallback diagnostics.
-pub fn direct_check_unit_capabilities(cur: CbpirCursor, arch: DirectArch,
-                                      shard: Option[DomainVec[u32]]) -> Result[void, DirectError] {
+pub fn direct_legacy_win64_capability(op: u16) -> Capability {
+    return match op {
+        14 | 17 | 18 | 22 | 25 | 48 | 49 | 55 | 56 | 57 | 64 |
+        76 | 77 | 83 | 84 | 85 | 86 | 87 | 102 |
+        104 | 105 | 106 | 107 | 108 | 109 => Capability.Fallback,
+        _ => direct_arch_capability(DirectArch.X86_64, op),
+    }
+}
+
+fn check_unit_capabilities(cur: CbpirCursor, arch: DirectArch,
+                           shard: Option[DomainVec[u32]],
+                           legacy_win64: bool) -> Result[void, DirectError] {
     for i in 0..cur.pod_count {
         let pod = cur.pod_row(i)?
         let id = u32_to_i64(pod.fn_id)
@@ -169,7 +177,8 @@ pub fn direct_check_unit_capabilities(cur: CbpirCursor, arch: DirectArch,
         }
         for j in 0..count {
             let op = cur.read_u16(cur.insts_off + (start + j) * 32)
-            let cap = direct_arch_capability(arch, op)
+            let cap = if legacy_win64 { direct_legacy_win64_capability(op) }
+                      else { direct_arch_capability(arch, op) }
             if let Capability.Lower = cap { continue }
             if let Capability.Expand = cap { continue }
             let prefix = if arch == DirectArch.Aarch64 { "" } else { "direct_x86_64: " }
@@ -179,4 +188,16 @@ pub fn direct_check_unit_capabilities(cur: CbpirCursor, arch: DirectArch,
         }
     }
     return Ok(void)
+}
+
+// Inspect only the opcode word of each selected instruction, before emitting
+// any bodies. Keep the function context used by the late fallback diagnostics.
+pub fn direct_check_unit_capabilities(cur: CbpirCursor, arch: DirectArch,
+                                      shard: Option[DomainVec[u32]]) -> Result[void, DirectError] {
+    return check_unit_capabilities(cur, arch, shard, false)
+}
+
+pub fn direct_check_legacy_win64_capabilities(cur: CbpirCursor,
+                                              shard: Option[DomainVec[u32]]) -> Result[void, DirectError] {
+    return check_unit_capabilities(cur, DirectArch.X86_64, shard, true)
 }
