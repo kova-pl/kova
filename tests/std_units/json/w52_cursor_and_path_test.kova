@@ -1,0 +1,123 @@
+package tests.std_units.json.w52_cursor_and_path
+
+import std.json.{JsonCursor, JsonDecodeErr, json_get_raw}
+
+fn assert_u64_and_i64_invalid_number(text: String) {
+    let cu = JsonCursor.new(text)
+    match cu.read_u64() {
+        Err(JsonDecodeErr.InvalidNumber) => {},
+        _ => assert_msg(false, "read_u64 expected InvalidNumber"),
+    }
+    assert_eq(cu.peek_byte(), 45)
+
+    let ci = JsonCursor.new(text)
+    match ci.read_i64() {
+        Err(JsonDecodeErr.InvalidNumber) => {},
+        _ => assert_msg(false, "read_i64 expected InvalidNumber"),
+    }
+    assert_eq(ci.peek_byte(), 45)
+}
+
+fn assert_u64_type_mismatch(text: String) {
+    let c = JsonCursor.new(text)
+    match c.read_u64() {
+        Err(JsonDecodeErr.TypeMismatch) => {},
+        _ => assert_msg(false, "read_u64 expected TypeMismatch"),
+    }
+    assert_eq(c.peek_byte(), 45)
+}
+
+@test
+fn cursor_read_u64_malformed_negative_returns_invalid_number() {
+    assert_u64_and_i64_invalid_number("-")
+    assert_u64_and_i64_invalid_number("-abc")
+    assert_u64_and_i64_invalid_number("-01")
+    assert_u64_and_i64_invalid_number("-1.")
+    assert_u64_and_i64_invalid_number("-1e")
+    assert_u64_and_i64_invalid_number("-1e+")
+    assert_u64_and_i64_invalid_number("-1x")
+}
+
+@test
+fn cursor_read_u64_valid_negative_and_boundaries() {
+    assert_u64_type_mismatch("-0")
+    assert_u64_type_mismatch("-1")
+    assert_u64_type_mismatch("-42")
+    assert_u64_type_mismatch("-1.5")
+
+    let c0 = JsonCursor.new("0")
+    match c0.read_u64() {
+        Ok(v) => assert_eq(v, 0),
+        Err(_) => assert_msg(false, "expected Ok(0)"),
+    }
+    assert(c0.expect_eof().is_ok())
+
+    let cmax = JsonCursor.new("18446744073709551615")
+    match cmax.read_u64() {
+        Ok(v) => assert_eq(v, 18446744073709551615),
+        Err(_) => assert_msg(false, "expected Ok(u64 max)"),
+    }
+    assert(cmax.expect_eof().is_ok())
+
+    let cover = JsonCursor.new("18446744073709551616")
+    match cover.read_u64() {
+        Err(JsonDecodeErr.InvalidNumber) => {},
+        _ => assert_msg(false, "expected InvalidNumber for u64 overflow"),
+    }
+}
+
+fn assert_path_syntax_err(doc: String, path: String) {
+    match json_get_raw(doc, path) {
+        Err(JsonDecodeErr.InvalidSyntax) => {},
+        _ => assert_msg(false, "expected InvalidSyntax"),
+    }
+}
+
+fn assert_path_none(doc: String, path: String) {
+    match json_get_raw(doc, path) {
+        Ok(None) => {},
+        _ => assert_msg(false, "expected Ok(None)"),
+    }
+}
+
+fn assert_path_some(doc: String, path: String, expected: String) {
+    match json_get_raw(doc, path) {
+        Ok(Some(v)) => assert_eq(v, expected),
+        _ => assert_msg(false, "expected Ok(Some)"),
+    }
+}
+
+@test
+fn json_path_dot_dollar_prefix_and_keys() {
+    let simple = "{\"a\":1}"
+    assert_path_syntax_err(simple, "$.")
+    assert_path_syntax_err(simple, "$..a")
+    assert_path_some(simple, "$", simple)
+    assert_path_some(simple, "", simple)
+    assert_path_none(simple, "$a")
+
+    let doc = "{\"$schema\":\"v1\",\"$a\":{\"b\":99},\"a\":{\"b\":42}}"
+    assert_path_some(doc, "$.a.b", "42")
+    assert_path_some(doc, "$.$schema", "\"v1\"")
+    assert_path_some(doc, "$schema", "\"v1\"")
+    assert_path_some(doc, "$a.b", "99")
+}
+
+@test
+fn json_path_validates_syntax_after_missing_segment() {
+    let nested = "{\"a\":{\"b\":1}}"
+    assert_path_syntax_err(nested, "/a/~2")
+    assert_path_syntax_err(nested, "/missing/~2")
+    assert_path_syntax_err(nested, "/missing/bad~")
+    assert_path_syntax_err(nested, "/missing/a/~")
+    assert_path_none(nested, "/missing/a~1b")
+    assert_path_none(nested, "/missing/")
+
+    let scalar = "{\"a\":1}"
+    assert_path_syntax_err(scalar, "missing..bad")
+    assert_path_syntax_err(scalar, "missing.")
+    assert_path_syntax_err(scalar, "a.missing.")
+    assert_path_syntax_err(scalar, "a.b.")
+    assert_path_syntax_err(scalar, "a.b..c")
+    assert_path_none(scalar, "missing.valid")
+}
