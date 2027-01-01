@@ -205,6 +205,42 @@ typedef struct CguAnalysisV1 {
     const uint8_t *edge_kinds;
 } CguAnalysisV1;
 
+enum {
+    KOVA_CABI_FAM_SYSV = 0u, KOVA_CABI_FAM_AAPCS64 = 1u,
+    KOVA_CABI_FAM_WIN64 = 2u, KOVA_CABI_FAM_WASM = 3u
+};
+enum {
+    KOVA_CABI_PASS_DIRECT = 0u, KOVA_CABI_PASS_SRET = 1u,
+    KOVA_CABI_PASS_CALLER_COPY = 2u, KOVA_CABI_PASS_BYVAL = 3u
+};
+enum { KOVA_CABI_EXT_NONE = 0u, KOVA_CABI_EXT_ZEXT = 1u, KOVA_CABI_EXT_SEXT = 2u };
+enum { KOVA_CABI_FLAG_TEXT = 1u << 0, KOVA_CABI_FLAG_UNIT_ENUM = 1u << 1 };
+enum {
+    KOVA_CABI_PIECE_INT = 0u, KOVA_CABI_PIECE_F32 = 1u, KOVA_CABI_PIECE_F64 = 2u,
+    KOVA_CABI_PIECE_V2F32 = 3u, KOVA_CABI_PIECE_PTR = 4u, KOVA_CABI_PIECE_HFA_F32 = 5u,
+    KOVA_CABI_PIECE_HFA_F64 = 6u, KOVA_CABI_PIECE_I64X2 = 7u, KOVA_CABI_PIECE_ORIG_TY = 8u
+};
+typedef struct CAbiPieceV1 {
+    uint8_t kind, count;
+    uint16_t width;
+    uint32_t offset, type_id;
+} CAbiPieceV1;
+typedef struct CAbiArgV1 {
+    uint8_t mode, extend, flags, enum_tag_bytes;
+    uint32_t orig_type_id, layout_size, layout_align, piece_start, piece_count;
+} CAbiArgV1;
+typedef struct CAbiSigV1 {
+    uint32_t key_id;
+    uint8_t is_fnptr, pad[3];
+    uint32_t arg_start, param_count;
+} CAbiSigV1;
+typedef struct CAbiPlanV1 {
+    uint32_t version, family, sig_count, arg_count, piece_count, reserved;
+    const CAbiSigV1 *sigs;
+    const CAbiArgV1 *args;
+    const CAbiPieceV1 *pieces;
+} CAbiPlanV1;
+
 #ifndef KOVA_LLVM_BRIDGE_USE_STUBS
 /* Executables using object emission or linking must dispatch
  * "__internal_llvm_worker <request>" to this function and return its exit code.
@@ -249,6 +285,8 @@ kova_llvm_bridge_status kova_llvm_bridge_cgu_lower_pir_profiled(
     const kova_llvm_bridge_pir_options *options, const CguAnalysisV1 *analysis,
     const kova_llvm_bridge_pgo_plan_v2 *pgo,
     kova_llvm_bridge_error *error);
+kova_llvm_bridge_status kova_llvm_bridge_cgu_set_c_abi_plan(
+    kova_llvm_bridge_cgu *cgu, const CAbiPlanV1 *plan, kova_llvm_bridge_error *error);
 kova_llvm_bridge_status kova_llvm_bridge_cgu_lower_pir_analyzed(
     kova_llvm_bridge_cgu *cgu, const uint8_t *pir_blob, size_t pir_size,
     const kova_llvm_bridge_pir_options *options, const CguAnalysisV1 *analysis,
@@ -413,6 +451,9 @@ static inline kova_llvm_bridge_status kova_llvm_bridge_cgu_lower_pir_profiled(
     const kova_llvm_bridge_pgo_plan_v2 *pgo,
     kova_llvm_bridge_error *error)
 { (void)analysis; (void)pgo; return kova_llvm_bridge_cgu_lower_pir(cgu, pir_blob, pir_size, options, error); }
+static inline kova_llvm_bridge_status kova_llvm_bridge_cgu_set_c_abi_plan(
+    kova_llvm_bridge_cgu *cgu, const CAbiPlanV1 *plan, kova_llvm_bridge_error *error)
+{ (void)cgu; (void)plan; return kova_llvm_bridge_stub_error(error); }
 static inline kova_llvm_bridge_status kova_llvm_bridge_cgu_lower_pir_analyzed(
     kova_llvm_bridge_cgu *cgu, const uint8_t *pir_blob, size_t pir_size,
     const kova_llvm_bridge_pir_options *options, const CguAnalysisV1 *analysis,

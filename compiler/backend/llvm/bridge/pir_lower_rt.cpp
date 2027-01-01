@@ -49,124 +49,26 @@ bool parse_fp_format_precision(std::string_view spec, uint32_t& out_precision) n
     return true;
 }
 
-const char* c_abi_unsupported_internal_type_name(uint8_t kind) noexcept {
-    switch (kind) {
-    case CBPIR_TY_INVALID:        return "invalid";
-    case CBPIR_TY_MEM:            return "mem";
-    case CBPIR_TY_INTERNAL_ERROR: return "internal_error";
-    case CBPIR_TY_UNKNOWN:        return "unknown";
-    case CBPIR_TY_TRAIT:          return "trait";
-    case CBPIR_TY_ERRUNION:       return "errunion";
-    default:                      return (kind >= CBPIR_TY_COUNT) ? "out_of_range" : nullptr;
-    }
-}
-
-bool is_c_abi_scalar_kind(uint8_t kind) noexcept {
-    switch (kind) {
-    case CBPIR_TY_BOOL: case CBPIR_TY_I8: case CBPIR_TY_I16: case CBPIR_TY_I32: case CBPIR_TY_I64:
-    case CBPIR_TY_U8: case CBPIR_TY_U16: case CBPIR_TY_U32: case CBPIR_TY_U64:
-    case CBPIR_TY_ISIZE: case CBPIR_TY_USIZE: case CBPIR_TY_F32: case CBPIR_TY_F64:
-    case CBPIR_TY_CHAR: case CBPIR_TY_PTR: case CBPIR_TY_PTR_MUT: case CBPIR_TY_REF:
-    case CBPIR_TY_FNPTR: return true;
-    default: return false;
-    }
-}
-
 inline uint64_t c_abi_byval_align(bool is_sysv, uint64_t layout_align) noexcept {
     return is_sysv ? std::max<uint64_t>(8u, layout_align) : std::max<uint64_t>(1u, layout_align);
 }
 
-bool validate_c_abi_type(const PirTypeCache& types, const CbpirView& view,
-                         uint32_t type_id, std::string& err) {
-    struct Validator {
-        const PirTypeCache& types;
-        const CbpirView& view;
-        std::string& err;
-        std::vector<uint8_t> color;
-        std::vector<uint32_t> pending;
-
-        bool visit(uint32_t tid, unsigned depth) {
-            if (depth > 96u) { err = "cbpir: recursive C ABI type"; return false; }
-            if (tid == CBPIR_NONE) return true;
-            const auto* t = types.raw_type(tid);
-            if (!t) { err = "cbpir: invalid C ABI type id"; return false; }
-            if (color[tid] == 2u) return true;
-            if (color[tid] == 1u) { err = "cbpir: recursive C ABI type"; return false; }
-            if (t->kind == CBPIR_TY_VOID || t->kind == CBPIR_TY_STRING || t->kind == CBPIR_TY_BYTES) {
-                color[tid] = 2u;
-                return true;
-            }
-            if (const char* bad = c_abi_unsupported_internal_type_name(t->kind)) {
-                err = std::string("cbpir: unsupported internal type in C ABI: ") + bad;
-                return false;
-            }
-            color[tid] = 1u;
-            bool ok = true;
-            switch (t->kind) {
-            case CBPIR_TY_PTR: case CBPIR_TY_PTR_MUT: case CBPIR_TY_REF:
-            case CBPIR_TY_SLICE: case CBPIR_TY_SLICE_MUT:
-                pending.push_back(t->first);
-                break;
-            case CBPIR_TY_ARRAY: case CBPIR_TY_OPT:
-                ok = visit(t->first, depth + 1u);
-                break;
-            case CBPIR_TY_RES:
-                ok = visit(t->first, depth + 1u) && visit(t->second, depth + 1u);
-                break;
-            case CBPIR_TY_STRUCT:
-                if ((t->flags & CBPIR_TYF_C_ARRAY) != 0u) {
-                    ok = visit(t->first, depth + 1u);
-                } else if (static_cast<size_t>(t->extra_start) + t->extra_len > view.field_count) {
-                    err = "cbpir: struct field range out of bounds";
-                    ok = false;
-                } else {
-                    for (uint32_t fi = 0; ok && fi < t->extra_len; ++fi)
-                        ok = visit(view.fields[t->extra_start + fi].type_id, depth + 1u);
-                }
-                break;
-            case CBPIR_TY_ENUM:
-                if (static_cast<size_t>(t->extra_start) + t->extra_len > view.variant_count) {
-                    err = "cbpir: enum variant range out of bounds";
-                    ok = false;
-                } else {
-                    for (uint32_t vi = 0; ok && vi < t->extra_len; ++vi) {
-                        const auto& v = view.variants[t->extra_start + vi];
-                        if (static_cast<size_t>(v.params_start) + v.params_len > view.field_count) {
-                            err = "cbpir: enum variant payload range out of bounds";
-                            ok = false;
-                            break;
-                        }
-                        for (uint32_t pi = 0; ok && pi < v.params_len; ++pi)
-                            ok = visit(view.fields[v.params_start + pi].type_id, depth + 1u);
-                    }
-                }
-                break;
-            default:
-                break;
-            }
-            if (!ok) return false;
-            color[tid] = 2u;
-            return true;
-        }
-    };
-    Validator v{types, view, err, std::vector<uint8_t>(view.type_count, 0u), {type_id}};
-    while (!v.pending.empty()) {
-        const uint32_t root = v.pending.back();
-        v.pending.pop_back();
-        if (!v.visit(root, 0u)) return false;
-    }
-    return true;
+static llvm::Attribute::AttrKind cabi_ext_attr(uint8_t ext) noexcept {
+    if (ext == KOVA_CABI_EXT_ZEXT) return llvm::Attribute::ZExt;
+    if (ext == KOVA_CABI_EXT_SEXT) return llvm::Attribute::SExt;
+    return llvm::Attribute::None;
 }
 
-template <typename Target, typename ArgT>
+template <typename Target>
 bool apply_c_abi_target_attrs(Target* target, bool is_call_site, bool is_sysv,
                               llvm::LLVMContext& ctx, PirTypeCache& types,
                               bool ret_is_void, uint64_t sret_align,
-                              const ArgT& ret_abi, const std::vector<ArgT>& param_abis,
-                              std::string& err) {
-    if (ret_abi.extend != llvm::Attribute::None && !ret_is_void) target->addRetAttr(ret_abi.extend);
+                              const CAbiArgV1& ret_abi, const CAbiArgV1* param_abis,
+                              uint32_t param_count, std::string& err) {
+    if (const auto rext = cabi_ext_attr(ret_abi.extend); rext != llvm::Attribute::None && !ret_is_void)
+        target->addRetAttr(rext);
     unsigned idx = 0u;
-    if (ret_abi.mode == decltype(ret_abi.mode)::Sret) {
+    if (ret_abi.mode == KOVA_CABI_PASS_SRET) {
         llvm::Type* sty = types.get_type(ret_abi.orig_type_id, err);
         if (!sty) return false;
         if (0u < target->arg_size()) {
@@ -181,22 +83,24 @@ bool apply_c_abi_target_attrs(Target* target, bool is_call_site, bool is_sysv,
         }
         idx = 1u;
     }
-    for (const auto& pa : param_abis) {
-        if (pa.mode == decltype(pa.mode)::Byval) {
+    for (uint32_t i = 0; i < param_count; ++i) {
+        const auto& pa = param_abis[i];
+        if (pa.mode == KOVA_CABI_PASS_BYVAL) {
             llvm::Type* bty = types.get_type(pa.orig_type_id, err);
             if (!bty) return false;
             if (idx < target->arg_size()) {
-                const uint64_t al = c_abi_byval_align(is_sysv, pa.layout.align);
+                const uint64_t al = c_abi_byval_align(is_sysv, pa.layout_align);
                 target->addParamAttr(idx, llvm::Attribute::getWithByValType(ctx, bty));
                 target->addParamAttr(idx, llvm::Attribute::getWithAlignment(ctx, llvm::Align(al)));
             }
             idx += 1u;
-        } else if (pa.mode == decltype(pa.mode)::CallerCopy) {
+        } else if (pa.mode == KOVA_CABI_PASS_CALLER_COPY) {
             idx += 1u;
         } else {
-            if (pa.pieces.size() == 1u && pa.extend != llvm::Attribute::None && idx < target->arg_size())
-                target->addParamAttr(idx, pa.extend);
-            idx += static_cast<unsigned>(pa.pieces.size());
+            const auto pext = cabi_ext_attr(pa.extend);
+            if (pa.piece_count == 1u && pext != llvm::Attribute::None && idx < target->arg_size())
+                target->addParamAttr(idx, pext);
+            idx += pa.piece_count;
         }
     }
     return true;
@@ -363,136 +267,120 @@ bool PirLowerer::emit_from_cstr(FnCtx& fctx, llvm::Value* cstr_ptr, uint32_t str
     return true;
 }
 
-PirLowerer::CAbiFamily PirLowerer::c_abi_family() const noexcept {
-    if (config_.is_wasm) return CAbiFamily::Wasm;
-    if (starts_with(config_.triple, "aarch64") || starts_with(config_.triple, "arm64")) return CAbiFamily::Aapcs64;
-    return config_.is_windows ? CAbiFamily::Win64 : CAbiFamily::SysV;
-}
+static bool is_pow2_u32(uint32_t v) noexcept { return v > 0u && (v & (v - 1u)) == 0u; }
 
-bool PirLowerer::collect_c_abi_leaves(uint32_t type_id, uint64_t offset,
-                                      std::vector<CAbiLeaf>& leaves, size_t limit,
-                                      std::string& err) {
-    PirTypeLayout layout{};
-    if (!types_.get_layout(type_id, layout, err)) return false;
-    if (layout.size == 0u) return true;
-    const auto* t = types_.raw_type(type_id);
-    if (!t) { err = "cbpir: invalid C ABI type id"; return false; }
-    if (const char* bad = c_abi_unsupported_internal_type_name(t->kind)) {
-        err = std::string("cbpir: unsupported internal type in C ABI: ") + bad;
+static bool validate_c_abi_piece_shape(uint32_t family, const CAbiPieceV1& pc, const CAbiArgV1& arg,
+                                       const CbpirView* view, std::string& err) {
+    if (pc.kind > KOVA_CABI_PIECE_ORIG_TY) {
+        err = "c_abi_plan: invalid piece kind";
         return false;
     }
-    const uint64_t ws = config_.pointer_bits / 8u;
-    llvm::Type* i8_ty = llvm::Type::getInt8Ty(ctx_);
-    if (t->kind == CBPIR_TY_ARRAY ||
-        (t->kind == CBPIR_TY_STRUCT && (t->flags & CBPIR_TYF_C_ARRAY) != 0u)) {
-        uint64_t count = (t->second < view_.const_count) ? view_.consts[t->second].bits_or_off : 0u;
-        PirTypeLayout el{1u, 1u};
-        const bool evoid = types_.is_void(t->first);
-        if (!evoid && !types_.get_layout(t->first, el, err)) return false;
-        if (el.size == 0u) return true;
-        for (uint64_t i = 0; i < count && leaves.size() < limit; ++i) {
-            if (evoid) leaves.push_back({i8_ty, offset + el.size * i, 1u, 1u});
-            else if (!collect_c_abi_leaves(t->first, offset + el.size * i, leaves, limit, err)) return false;
+    const bool is_hfa = (pc.kind == KOVA_CABI_PIECE_HFA_F32 || pc.kind == KOVA_CABI_PIECE_HFA_F64);
+    if (!is_hfa && pc.count != 1u) {
+        err = "c_abi_plan: invalid piece width/count/type";
+        return false;
+    }
+    bool ok_w = true;
+    switch (pc.kind) {
+    case KOVA_CABI_PIECE_INT:     ok_w = (pc.width >= 1u && pc.width <= 16u); break;
+    case KOVA_CABI_PIECE_F32:     ok_w = (pc.width == 4u); break;
+    case KOVA_CABI_PIECE_F64:
+    case KOVA_CABI_PIECE_V2F32:   ok_w = (pc.width == 8u); break;
+    case KOVA_CABI_PIECE_PTR:     ok_w = (pc.width == 4u || pc.width == 8u); break;
+    case KOVA_CABI_PIECE_HFA_F32: ok_w = (pc.count >= 1u && pc.count <= 4u && pc.width == uint16_t(pc.count) * 4u); break;
+    case KOVA_CABI_PIECE_HFA_F64: ok_w = (pc.count >= 1u && pc.count <= 4u && pc.width == uint16_t(pc.count) * 8u); break;
+    case KOVA_CABI_PIECE_I64X2:   ok_w = (pc.width == 16u); break;
+    case KOVA_CABI_PIECE_ORIG_TY:
+        ok_w = (pc.width >= 1u) && (!view || pc.type_id < view->type_count);
+        break;
+    default: ok_w = false; break;
+    }
+    if (!ok_w) {
+        err = "c_abi_plan: invalid piece width/count/type";
+        return false;
+    }
+    // AAPCS64 widens non-HFA aggregate parameter slots to 8 bytes (<=8) or 16 bytes (9..16);
+    // the bridge always allocates and zero-initializes max(layout_size, alloc_size, piece_end).
+    const bool aapcs64_padded =
+        family == KOVA_CABI_FAM_AAPCS64 && arg.piece_count == 1u && pc.offset == 0u &&
+        ((pc.kind == KOVA_CABI_PIECE_INT && arg.layout_size >= 1u &&
+          ((pc.width == 8u && arg.layout_size <= 8u) ||
+           (pc.width == 16u && arg.layout_size > 8u && arg.layout_size <= 16u))) ||
+         (pc.kind == KOVA_CABI_PIECE_I64X2 && arg.layout_size > 8u && arg.layout_size <= 16u));
+    if (!aapcs64_padded && uint64_t(pc.offset) + pc.width > arg.layout_size) {
+        err = "c_abi_plan: piece exceeds arg layout_size";
+        return false;
+    }
+    return true;
+}
+
+bool validate_c_abi_plan(const CAbiPlanV1* plan, const CbpirView* view, std::string& err) {
+    if (!plan || plan->version != 1u || plan->family > KOVA_CABI_FAM_WASM) {
+        err = "c_abi_plan: bad version or family";
+        return false;
+    }
+    if ((plan->sig_count && !plan->sigs) || (plan->arg_count && !plan->args) ||
+        (plan->piece_count && !plan->pieces)) {
+        err = "c_abi_plan: null table pointer";
+        return false;
+    }
+    for (uint32_t i = 0; i < plan->arg_count; ++i) {
+        const auto& a = plan->args[i];
+        if (a.mode > KOVA_CABI_PASS_BYVAL || a.extend > KOVA_CABI_EXT_SEXT ||
+            !is_pow2_u32(a.layout_align) ||
+            uint64_t(a.piece_start) + a.piece_count > plan->piece_count) {
+            err = "c_abi_plan: arg entry out of bounds";
+            return false;
         }
-        return true;
-    }
-    if (t->kind == CBPIR_TY_SLICE || t->kind == CBPIR_TY_SLICE_MUT ||
-        t->kind == CBPIR_TY_CLOSURE || t->kind == CBPIR_TY_DYN) {
-        llvm::Type* second_ty = (t->kind == CBPIR_TY_SLICE || t->kind == CBPIR_TY_SLICE_MUT)
-                                    ? types_.word_type()
-                                    : static_cast<llvm::Type*>(types_.ptr_type());
-        leaves.push_back({types_.ptr_type(), offset, ws, ws});
-        if (leaves.size() < limit) leaves.push_back({second_ty, offset + ws, ws, ws});
-        return true;
-    }
-    if (t->kind == CBPIR_TY_OPT) {
-        if (types_.is_nullable_opt(type_id)) return collect_c_abi_leaves(t->first, offset, leaves, limit, err);
-        if (types_.is_niche_opt(type_id)) {
-            const auto* inner = types_.raw_type(t->first);
-            if (inner && inner->kind == CBPIR_TY_BOOL) {
-                leaves.push_back({i8_ty, offset, 1u, 1u});
-                return true;
-            }
-            if (inner && inner->kind == CBPIR_TY_ENUM) {
-                llvm::Type* tag_ty = types_.get_enum_tag_type(*inner);
-                uint64_t tag_sz = std::max<uint64_t>(1u, tag_ty->getIntegerBitWidth() / 8u);
-                leaves.push_back({tag_ty, offset, tag_sz, tag_sz});
-                return true;
-            }
-            return collect_c_abi_leaves(t->first, offset, leaves, limit, err);
+        for (uint32_t k = 0; k < a.piece_count; ++k) {
+            if (!validate_c_abi_piece_shape(plan->family, plan->pieces[a.piece_start + k], a, view, err))
+                return false;
         }
-        leaves.push_back({llvm::Type::getInt1Ty(ctx_), offset, 1u, 1u});
-        if (leaves.size() >= limit) return true;
-        PirTypeLayout pl{1u, 1u};
-        const bool pvoid = types_.is_void(t->first);
-        if (!pvoid && !types_.get_layout(t->first, pl, err)) return false;
-        uint64_t pa = std::max<uint64_t>(1u, pl.align);
-        uint64_t poff = (1u + pa - 1u) & ~(pa - 1u);
-        if (pvoid) { leaves.push_back({i8_ty, offset + poff, 1u, 1u}); return true; }
-        return collect_c_abi_leaves(t->first, offset + poff, leaves, limit, err);
     }
-    if (t->kind == CBPIR_TY_RES) {
-        leaves.push_back({llvm::Type::getInt1Ty(ctx_), offset, 1u, 1u});
-        if (leaves.size() >= limit) return true;
-        PirTypeLayout ok{1u, 1u}, er{1u, 1u};
-        const bool ok_void = types_.is_void(t->first), er_void = types_.is_void(t->second);
-        if (!ok_void && !types_.get_layout(t->first, ok, err)) return false;
-        if (!er_void && !types_.get_layout(t->second, er, err)) return false;
-        uint64_t ok_al = std::max<uint64_t>(1u, ok.align), ok_off = (1u + ok_al - 1u) & ~(ok_al - 1u);
-        if (ok_void) leaves.push_back({i8_ty, offset + ok_off, 1u, 1u});
-        else if (!collect_c_abi_leaves(t->first, offset + ok_off, leaves, limit, err)) return false;
-        if (leaves.size() >= limit) return true;
-        uint64_t er_al = std::max<uint64_t>(1u, er.align);
-        uint64_t er_off = (ok_off + ok.size + er_al - 1u) & ~(er_al - 1u);
-        if (er_void) { leaves.push_back({i8_ty, offset + er_off, 1u, 1u}); return true; }
-        return collect_c_abi_leaves(t->second, offset + er_off, leaves, limit, err);
-    }
-    if (t->kind == CBPIR_TY_ENUM) {
-        llvm::Type* tag_ty = types_.get_enum_tag_type(*t);
-        uint64_t tag_sz = std::max<uint64_t>(1u, tag_ty->getIntegerBitWidth() / 8u);
-        uint64_t psize = types_.get_enum_payload_size(type_id, err);
-        if (!err.empty()) return false;
-        leaves.push_back({tag_ty, offset, tag_sz, tag_sz});
-        for (uint64_t i = 0; i < psize && leaves.size() < limit; ++i)
-            leaves.push_back({i8_ty, offset + tag_sz + i, 1u, 1u});
-        return true;
-    }
-    if (types_.is_text(type_id)) {
-        llvm::Type* wty = types_.word_type();
-        for (uint64_t off = 0; off < layout.size && leaves.size() < limit; off += ws)
-            leaves.push_back({wty, offset + off, ws, ws});
-        return true;
-    }
-    if (t->kind != CBPIR_TY_STRUCT) {
-        llvm::Type* lty = types_.get_type(type_id, err);
-        if (!lty) return false;
-        leaves.push_back({lty, offset, layout.size, std::max<uint64_t>(1u, layout.align)});
-        return true;
-    }
-    // Physical indices preserve Stage-0 tuple order and account for custom padding.
-    const auto* info = types_.get_struct_fields(type_id, err);
-    if (!info) return false;
-    llvm::Type* st = types_.get_type(type_id, err);
-    if (!st) return false;
-    auto* body = llvm::cast<llvm::StructType>(st);
-    if (info->custom) body = llvm::cast<llvm::StructType>(body->getElementType(0));
-    const auto* layout_info = mod_.getDataLayout().getStructLayout(body);
-    llvm::SmallVector<const PirStructFieldInfo*, 16> order(body->getNumElements(), nullptr);
-    for (const auto& field : info->fields) {
-        if (!field.omitted_zst) order[field.phys_index] = &field;
-    }
-    const std::string_view sname = view_.sym_str(t->name_sym);
-    for (const auto* field : order) {
-        if (!field) continue;
-        const auto pos = layout_info->getElementOffset(field->phys_index).getFixedValue();
-        const bool trap_msg =
-            (sname == "$isolate.native_trap" && field->name == "message" &&
-             types_.is_text(field->type_id));
-        const bool fvoid = !trap_msg && types_.is_void(field->type_id);
-        if (trap_msg) leaves.push_back({types_.ptr_type(), offset + pos, ws, ws});
-        else if (fvoid) leaves.push_back({i8_ty, offset + pos, 1u, 1u});
-        else if (!collect_c_abi_leaves(field->type_id, offset + pos, leaves, limit, err)) return false;
-        if (leaves.size() >= limit) break;
+    for (uint32_t i = 0; i < plan->sig_count; ++i) {
+        const auto& s = plan->sigs[i];
+        if (uint64_t(s.arg_start) + 1u + s.param_count > plan->arg_count) {
+            err = "c_abi_plan: arg range out of bounds";
+            return false;
+        }
+        if (!view) continue;
+        if (s.is_fnptr == 0u) {
+            if (s.key_id >= view->func_count) {
+                err = "c_abi_plan: func key_id out of bounds";
+                return false;
+            }
+            const auto& fd = view->funcs[s.key_id];
+            if (s.param_count != fd.params_len ||
+                uint64_t(fd.params_start) + fd.params_len > view->field_count ||
+                plan->args[s.arg_start].orig_type_id != fd.ret_type) {
+                err = "c_abi_plan: function signature mismatch";
+                return false;
+            }
+            for (uint32_t pi = 0; pi < s.param_count; ++pi) {
+                if (plan->args[s.arg_start + 1u + pi].orig_type_id != view->fields[fd.params_start + pi].type_id) {
+                    err = "c_abi_plan: function param type mismatch";
+                    return false;
+                }
+            }
+        } else {
+            if (s.key_id >= view->type_count || view->types[s.key_id].kind != CBPIR_TY_FNPTR) {
+                err = "c_abi_plan: fnptr key_id out of bounds";
+                return false;
+            }
+            const auto& ft = view->types[s.key_id];
+            if (s.param_count != ft.extra_len ||
+                uint64_t(ft.extra_start) + ft.extra_len > view->extra_u32_count ||
+                (ft.first != CBPIR_NONE && plan->args[s.arg_start].orig_type_id != ft.first)) {
+                err = "c_abi_plan: fnptr signature mismatch";
+                return false;
+            }
+            for (uint32_t pi = 0; pi < s.param_count; ++pi) {
+                if (plan->args[s.arg_start + 1u + pi].orig_type_id != view->extra_u32[ft.extra_start + pi]) {
+                    err = "c_abi_plan: fnptr param type mismatch";
+                    return false;
+                }
+            }
+        }
     }
     return true;
 }
@@ -519,269 +407,180 @@ bool PirLowerer::unwrap_transparent_type(uint32_t& tid, llvm::SmallVectorImpl<un
     return true;
 }
 
-bool PirLowerer::classify_c_abi(uint32_t type_id, bool is_ret, int& gpr_left, int& fpr_left,
-                                CAbiArg& out, std::string& err) {
-    out = {};
-    out.orig_type_id = type_id;
-    const CAbiFamily fam = c_abi_family();
-    const uint64_t word_size = config_.pointer_bits / 8u;
-    if (type_id == CBPIR_NONE) { out.mode = CAbiPass::Direct; out.layout = {0, 1}; return true; }
-    const auto* t = types_.raw_type(type_id);
-    if (!t) { err = "cbpir: invalid C ABI type id"; return false; }
-    if (t->kind == CBPIR_TY_VOID) { out.mode = CAbiPass::Direct; out.layout = {0, 1}; return true; }
-    if (t->kind == CBPIR_TY_STRING || t->kind == CBPIR_TY_BYTES) {
-        out.mode = CAbiPass::Direct;
-        out.is_text = true;
-        out.layout = {word_size, word_size};
-        out.pieces.push_back({types_.ptr_type(), 0, word_size});
-        if (fam == CAbiFamily::SysV && !is_ret && gpr_left > 0) gpr_left -= 1;
-        return true;
+llvm::Type* PirLowerer::c_abi_piece_llvm_type(const CAbiArgV1& arg, const CAbiPieceV1& pc,
+                                              bool is_ret, std::string& err) {
+    const uint32_t p_tid = pc.type_id != CBPIR_NONE ? pc.type_id : arg.orig_type_id;
+    switch (pc.kind) {
+    case KOVA_CABI_PIECE_INT:     return llvm::Type::getIntNTy(ctx_, static_cast<unsigned>(pc.width) * 8u);
+    case KOVA_CABI_PIECE_F32:     return llvm::Type::getFloatTy(ctx_);
+    case KOVA_CABI_PIECE_F64:     return llvm::Type::getDoubleTy(ctx_);
+    case KOVA_CABI_PIECE_V2F32:   return llvm::FixedVectorType::get(llvm::Type::getFloatTy(ctx_), 2);
+    case KOVA_CABI_PIECE_PTR:     return types_.ptr_type();
+    case KOVA_CABI_PIECE_HFA_F32:
+        return is_ret ? types_.get_type(p_tid, err)
+                      : static_cast<llvm::Type*>(llvm::ArrayType::get(llvm::Type::getFloatTy(ctx_), pc.count));
+    case KOVA_CABI_PIECE_HFA_F64:
+        return is_ret ? types_.get_type(p_tid, err)
+                      : static_cast<llvm::Type*>(llvm::ArrayType::get(llvm::Type::getDoubleTy(ctx_), pc.count));
+    case KOVA_CABI_PIECE_I64X2:   return llvm::ArrayType::get(llvm::Type::getInt64Ty(ctx_), 2);
+    case KOVA_CABI_PIECE_ORIG_TY: return types_.get_type(p_tid, err);
+    default:
+        err = "c_abi_plan: unknown piece kind";
+        return nullptr;
     }
-    if (!validate_c_abi_type(types_, view_, type_id, err)) return false;
-    const bool narrow_ext = (fam == CAbiFamily::SysV || fam == CAbiFamily::Wasm ||
-                             (fam == CAbiFamily::Aapcs64 && config_.is_macos));
-    if (t->kind == CBPIR_TY_OPT && (types_.is_nullable_opt(type_id) || types_.is_niche_opt(type_id))) {
-        if (types_.is_niche_opt(type_id)) {
-            const auto* inner = types_.raw_type(t->first);
-            if (inner && (inner->kind == CBPIR_TY_BOOL || inner->kind == CBPIR_TY_ENUM)) {
-                llvm::Type* sty = (inner->kind == CBPIR_TY_BOOL)
-                                      ? llvm::Type::getInt8Ty(ctx_)
-                                      : types_.get_enum_tag_type(*inner);
-                unsigned bits = sty->getIntegerBitWidth();
-                uint64_t sz = std::max<uint64_t>(1u, bits / 8u);
-                out.mode = CAbiPass::Direct;
-                out.layout = {sz, sz};
-                if (narrow_ext && (bits == 8u || bits == 16u)) out.extend = llvm::Attribute::ZExt;
-                out.pieces.push_back({sty, 0, sz});
-                if (fam == CAbiFamily::SysV && !is_ret && gpr_left > 0) gpr_left -= 1;
-                return true;
-            }
+}
+
+bool PirLowerer::c_abi_buf_size(const CAbiArgV1& arg, llvm::Type* orig_ty,
+                                uint64_t& out_sz, std::string& err) {
+    uint64_t sz = std::max<uint64_t>(
+        arg.layout_size, mod_.getDataLayout().getTypeAllocSize(orig_ty).getFixedValue());
+    for (uint32_t k = 0; k < arg.piece_count; ++k) {
+        const auto* pc = cabi_piece(arg, k);
+        uint64_t pbytes = pc->width;
+        if (pc->kind == KOVA_CABI_PIECE_ORIG_TY) {
+            llvm::Type* pty = c_abi_piece_llvm_type(arg, *pc, false, err);
+            if (!pty || !pty->isSized()) return false;
+            const auto ts = mod_.getDataLayout().getTypeAllocSize(pty);
+            if (ts.isScalable()) return false;
+            pbytes = std::max<uint64_t>(pbytes, ts.getFixedValue());
         }
-        if (!classify_c_abi(t->first, is_ret, gpr_left, fpr_left, out, err)) return false;
-        out.orig_type_id = type_id;
-        return true;
+        sz = std::max<uint64_t>(sz, uint64_t(pc->offset) + pbytes);
     }
-    if (t->kind == CBPIR_TY_ENUM) {
-        uint64_t psize = types_.get_enum_payload_size(type_id, err);
-        if (!err.empty()) return false;
-        if (psize == 0u) {
-            llvm::Type* tag_ty = types_.get_enum_tag_type(*t);
-            unsigned bits = tag_ty->getIntegerBitWidth();
-            uint64_t sz = std::max<uint64_t>(1u, bits / 8u);
-            out.mode = CAbiPass::Direct;
-            out.enum_tag_ty = tag_ty;
-            out.layout = {sz, sz};
-            if (narrow_ext && (bits == 8u || bits == 16u)) out.extend = llvm::Attribute::ZExt;
-            out.pieces.push_back({tag_ty, 0, sz});
-            if (fam == CAbiFamily::SysV && !is_ret && gpr_left > 0) gpr_left -= 1;
-            return true;
-        }
-    }
-    PirTypeLayout layout{};
-    if (!types_.get_layout(type_id, layout, err)) return false;
-    out.layout = layout;
-    if (layout.size == 0u) { out.mode = CAbiPass::Direct; return true; }
-    if (t->kind == CBPIR_TY_STRUCT && (t->flags & CBPIR_TYF_TRANSPARENT)) {
-        uint32_t inner_tid;
-        if (!transparent_field(types_, type_id, inner_tid, nullptr, err)) return false;
-        if (!classify_c_abi(inner_tid, is_ret, gpr_left, fpr_left, out, err)) return false;
-        out.orig_type_id = type_id;
-        return true;
-    }
-    llvm::Type* llvm_ty = types_.get_type(type_id, err);
-    if (!llvm_ty) return false;
-    if (is_c_abi_scalar_kind(t->kind)) {
-        out.mode = CAbiPass::Direct;
-        if (t->kind == CBPIR_TY_BOOL) {
-            if (narrow_ext || fam == CAbiFamily::Win64) out.extend = llvm::Attribute::ZExt;
-        } else if (types_.is_integer(type_id)) {
-            unsigned bits = types_.integer_bits(type_id);
-            if (narrow_ext && (bits == 8u || bits == 16u))
-                out.extend = types_.is_unsigned(type_id) ? llvm::Attribute::ZExt : llvm::Attribute::SExt;
-        }
-        out.pieces.push_back({llvm_ty, 0, layout.size});
-        if (fam == CAbiFamily::SysV && !is_ret) {
-            if (types_.is_float(type_id)) { if (fpr_left > 0) fpr_left -= 1; }
-            else if (gpr_left > 0) { gpr_left -= 1; }
-        }
-        return true;
-    }
-    const bool is_i128 = (t->kind == CBPIR_TY_I128 || t->kind == CBPIR_TY_U128);
-    auto indirect_mode = [&]() -> CAbiPass {
-        if (is_ret) return CAbiPass::Sret;
-        return (fam == CAbiFamily::SysV || fam == CAbiFamily::Wasm) ? CAbiPass::Byval : CAbiPass::CallerCopy;
-    };
-    if (fam == CAbiFamily::Win64) {
-        if (layout.size <= 8u && (layout.size & (layout.size - 1u)) == 0u) {
-            out.mode = CAbiPass::Direct;
-            out.pieces.push_back({llvm::Type::getIntNTy(ctx_, static_cast<unsigned>(layout.size * 8u)), 0, layout.size});
-        } else {
-            out.mode = indirect_mode();
-        }
-        return true;
-    }
-    if (fam == CAbiFamily::Wasm && is_i128) {
-        out.mode = CAbiPass::Direct;
-        out.pieces.push_back({llvm_ty, 0, layout.size});
-        return true;
-    }
-    if ((fam == CAbiFamily::SysV && layout.size > 16u) ||
-        (fam == CAbiFamily::Aapcs64 && layout.size > 32u)) {
-        out.mode = indirect_mode();
-        if (out.mode == CAbiPass::Sret && fam == CAbiFamily::SysV && gpr_left > 0) gpr_left -= 1;
-        return true;
-    }
-    std::vector<CAbiLeaf> leaves;
-    if (!collect_c_abi_leaves(type_id, 0, leaves, fam == CAbiFamily::Wasm ? 2u : 32u, err)) return false;
-    if (fam == CAbiFamily::Wasm) {
-        if (leaves.size() == 1u && leaves[0].offset == 0u && leaves[0].size == layout.size &&
-            !leaves[0].llvm_ty->isIntegerTy(128)) {
-            out.mode = CAbiPass::Direct;
-            out.pieces.push_back({leaves[0].llvm_ty, 0, leaves[0].size});
-        } else {
-            out.mode = indirect_mode();
-        }
-        return true;
-    }
-    if (fam == CAbiFamily::Aapcs64) {
-        if (!leaves.empty() && leaves.size() <= 4u) {
-            llvm::Type* first_ty = leaves[0].llvm_ty;
-            bool hfa = (first_ty->isFloatTy() || first_ty->isDoubleTy()) &&
-                       leaves[0].size * leaves.size() == layout.size;
-            for (size_t i = 0; hfa && i < leaves.size(); ++i)
-                hfa = (leaves[i].llvm_ty == first_ty && leaves[i].offset == i * leaves[0].size);
-            if (hfa) {
-                llvm::Type* phys = is_ret ? llvm_ty : llvm::ArrayType::get(first_ty, leaves.size());
-                out.mode = CAbiPass::Direct;
-                out.pieces.push_back({phys, 0, layout.size});
-                return true;
-            }
-        }
-        if (layout.size > 16u) { out.mode = indirect_mode(); return true; }
-        out.mode = CAbiPass::Direct;
-        if (layout.size <= 8u) {
-            uint64_t sz = is_ret ? layout.size : 8u;
-            out.pieces.push_back({llvm::Type::getIntNTy(ctx_, static_cast<unsigned>(sz * 8u)), 0, sz});
-        } else {
-            llvm::Type* pty = (layout.align >= 16u)
-                                  ? static_cast<llvm::Type*>(llvm::Type::getInt128Ty(ctx_))
-                                  : static_cast<llvm::Type*>(llvm::ArrayType::get(llvm::Type::getInt64Ty(ctx_), 2));
-            out.pieces.push_back({pty, 0, 16u});
-        }
-        return true;
-    }
-    // SysV x86_64
-    for (const auto& leaf : leaves) {
-        if (leaf.align > 1u && (leaf.offset % leaf.align) != 0u) {
-            out.mode = indirect_mode();
-            if (out.mode == CAbiPass::Sret && gpr_left > 0) gpr_left -= 1;
-            return true;
-        }
-    }
-    int need_gpr = 0, need_fpr = 0;
-    for (uint64_t byte = 0; byte < layout.size; byte += 8u) {
-        bool has_int = false;
-        int singles = 0;
-        llvm::Type* fp_ty = nullptr;
-        uint64_t end = byte;
-        for (const auto& leaf : leaves) {
-            if (leaf.offset >= byte + 8u || leaf.offset + leaf.size <= byte) continue;
-            end = std::max(end, leaf.offset + leaf.size);
-            if (leaf.llvm_ty->isFloatTy() || leaf.llvm_ty->isDoubleTy()) {
-                fp_ty = leaf.llvm_ty;
-                if (leaf.llvm_ty->isFloatTy()) singles += 1;
-            } else {
-                has_int = true;
-            }
-        }
-        if (has_int) {
-            uint64_t sz = std::min<uint64_t>(8u, end - byte);
-            out.pieces.push_back({llvm::Type::getIntNTy(ctx_, static_cast<unsigned>(sz * 8u)), byte, sz});
-            need_gpr += 1;
-        } else if (fp_ty) {
-            llvm::Type* phys = (singles == 2)
-                                   ? static_cast<llvm::Type*>(llvm::FixedVectorType::get(llvm::Type::getFloatTy(ctx_), 2))
-                                   : fp_ty;
-            out.pieces.push_back({phys, byte, phys->isFloatTy() ? 4u : 8u});
-            need_fpr += 1;
-        }
-    }
-    if (!is_ret && (gpr_left < need_gpr || fpr_left < need_fpr)) {
-        out.pieces.clear();
-        out.mode = CAbiPass::Byval;
-        return true;
-    }
-    if (!is_ret) { gpr_left -= need_gpr; fpr_left -= need_fpr; }
-    if (is_i128) { out.pieces.clear(); out.pieces.push_back({llvm_ty, 0, layout.size}); }
-    out.mode = CAbiPass::Direct;
+    out_sz = sz;
     return true;
 }
 
-llvm::Type* PirLowerer::c_abi_ret_llvm_type(const CAbiArg& arg) {
-    if (arg.mode == CAbiPass::Sret || arg.pieces.empty()) return llvm::Type::getVoidTy(ctx_);
-    if (arg.pieces.size() == 1u) return arg.pieces[0].llvm_ty;
-    llvm::SmallVector<llvm::Type*, 4> elem_tys;
-    for (const auto& p : arg.pieces) elem_tys.push_back(p.llvm_ty);
-    return llvm::StructType::get(ctx_, elem_tys, false);
+bool PirLowerer::c_abi_pack_arg(FnCtx& fctx, const CAbiArgV1& pa, llvm::Value* val,
+                                llvm::SmallVectorImpl<llvm::Value*>& call_args, std::string& err, bool is_ret) {
+    uint64_t buf_sz = 0;
+    if (!c_abi_buf_size(pa, val->getType(), buf_sz, err)) return false;
+    auto* i8_ty = llvm::Type::getInt8Ty(ctx_);
+    auto* i64_ty = llvm::Type::getInt64Ty(ctx_);
+    auto* buf_ty = llvm::ArrayType::get(i8_ty, buf_sz);
+    uint64_t al = std::max<uint64_t>(8u, pa.layout_align);
+    llvm::Value* slot = create_entry_alloca(fctx, buf_ty, al, "cabi.pack");
+    builder_.CreateAlignedStore(llvm::ConstantAggregateZero::get(buf_ty), slot, llvm::Align(al));
+    builder_.CreateAlignedStore(val, slot, llvm::Align(std::max<uint32_t>(1u, pa.layout_align)));
+    for (uint32_t k = 0; k < pa.piece_count; ++k) {
+        const auto* pc = cabi_piece(pa, k);
+        llvm::Type* pty = c_abi_piece_llvm_type(pa, *pc, is_ret, err);
+        if (!pty) return false;
+        llvm::Value* p = pc->offset == 0u ? slot
+            : builder_.CreateInBoundsGEP(i8_ty, slot, llvm::ConstantInt::get(i64_ty, pc->offset));
+        call_args.push_back(builder_.CreateAlignedLoad(pty, p, llvm::Align(1)));
+    }
+    return true;
 }
 
-bool PirLowerer::build_c_abi_fn_type(const CbpirFuncDecl& f, bool /*include_attrs*/,
-                                     llvm::FunctionType*& out_ft, CAbiArg& out_ret,
-                                     std::vector<CAbiArg>& out_params, std::string& err) {
-    int gpr_left = 6, fpr_left = 8;
-    if (!classify_c_abi(f.ret_type, true, gpr_left, fpr_left, out_ret, err)) return false;
-    if (static_cast<size_t>(f.params_start) + f.params_len > view_.field_count) {
-        err = "cbpir: function param range out of bounds"; return false;
+bool PirLowerer::c_abi_unpack_ret(FnCtx& fctx, const CAbiArgV1& ret_abi, llvm::CallInst* call,
+                                  llvm::Type* orig_ret_ty, llvm::Value*& out_val, std::string& err) {
+    uint64_t buf_sz = 0;
+    if (!c_abi_buf_size(ret_abi, orig_ret_ty, buf_sz, err)) return false;
+    auto* i8_ty = llvm::Type::getInt8Ty(ctx_);
+    auto* i64_ty = llvm::Type::getInt64Ty(ctx_);
+    uint64_t al = std::max<uint64_t>(8u, ret_abi.layout_align);
+    llvm::Value* slot = create_entry_alloca(fctx, llvm::ArrayType::get(i8_ty, buf_sz), al, "cabi.ret");
+    for (uint32_t k = 0; k < ret_abi.piece_count; ++k) {
+        const auto* pc = cabi_piece(ret_abi, k);
+        llvm::Value* pv = ret_abi.piece_count == 1u
+            ? static_cast<llvm::Value*>(call) : builder_.CreateExtractValue(call, {k});
+        llvm::Value* p = pc->offset == 0u ? slot
+            : builder_.CreateInBoundsGEP(i8_ty, slot, llvm::ConstantInt::get(i64_ty, pc->offset));
+        builder_.CreateAlignedStore(pv, p, llvm::Align(1));
     }
-    llvm::Type* ret_ty = c_abi_ret_llvm_type(out_ret);
+    out_val = builder_.CreateAlignedLoad(orig_ret_ty, slot, llvm::Align(std::max<uint32_t>(1u, ret_abi.layout_align)));
+    return true;
+}
+
+bool PirLowerer::validate_c_abi_plan_types(std::string& err) {
+    if (!config_.c_abi_plan) return true;
+    const auto& dl = mod_.getDataLayout();
+    for (uint32_t i = 0; i < config_.c_abi_plan->arg_count; ++i) {
+        const auto& a = config_.c_abi_plan->args[i];
+        for (uint32_t k = 0; k < a.piece_count; ++k) {
+            const auto& pc = config_.c_abi_plan->pieces[a.piece_start + k];
+            if (pc.kind != KOVA_CABI_PIECE_ORIG_TY) continue;
+            llvm::Type* pty = c_abi_piece_llvm_type(a, pc, false, err);
+            if (!pty || !pty->isSized()) {
+                err = "c_abi_plan: invalid ORIG_TY piece type";
+                return false;
+            }
+            const auto ts = dl.getTypeAllocSize(pty);
+            if (ts.isScalable() || ts.getFixedValue() == 0u ||
+                uint64_t(pc.offset) + ts.getFixedValue() > a.layout_size) {
+                err = "c_abi_plan: ORIG_TY piece alloc size exceeds arg layout_size";
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool PirLowerer::build_c_abi_fn_type(uint32_t key_id, bool is_fnptr, llvm::FunctionType*& out_ft,
+                                     CAbiArgRange& out_sig, std::string& err) {
+    const CAbiPlanV1* plan = config_.c_abi_plan;
+    if (!plan) {
+        err = "c_abi_plan: missing required Kova CAbiPlanV1";
+        return false;
+    }
+    const CAbiSigV1* found = nullptr;
+    const uint8_t want_fp = is_fnptr ? 1u : 0u;
+    for (uint32_t i = 0; i < plan->sig_count; ++i) {
+        if (plan->sigs[i].is_fnptr == want_fp && plan->sigs[i].key_id == key_id) {
+            found = &plan->sigs[i];
+            break;
+        }
+    }
+    if (!found) {
+        err = "c_abi_plan: signature missing for key_id=" + std::to_string(key_id);
+        return false;
+    }
+    out_sig = {&plan->args[found->arg_start], &plan->args[found->arg_start + 1u], found->param_count};
+    llvm::Type* ret_ty = llvm::Type::getVoidTy(ctx_);
+    if (out_sig.ret->mode != KOVA_CABI_PASS_SRET && out_sig.ret->piece_count > 0u) {
+        if (out_sig.ret->piece_count == 1u) {
+            ret_ty = c_abi_piece_llvm_type(*out_sig.ret, *cabi_piece(*out_sig.ret, 0), true, err);
+            if (!ret_ty) return false;
+        } else {
+            llvm::SmallVector<llvm::Type*, 4> elems;
+            for (uint32_t k = 0; k < out_sig.ret->piece_count; ++k) {
+                llvm::Type* pt = c_abi_piece_llvm_type(*out_sig.ret, *cabi_piece(*out_sig.ret, k), true, err);
+                if (!pt) return false;
+                elems.push_back(pt);
+            }
+            ret_ty = llvm::StructType::get(ctx_, elems, false);
+        }
+    }
     llvm::SmallVector<llvm::Type*, 12> param_tys;
-    if (out_ret.mode == CAbiPass::Sret) param_tys.push_back(types_.ptr_type());
-    out_params.clear();
-    out_params.reserve(f.params_len);
-    for (uint32_t pi = 0; pi < f.params_len; ++pi) {
-        CAbiArg pa{};
-        if (!classify_c_abi(view_.fields[f.params_start + pi].type_id, false, gpr_left, fpr_left, pa, err))
-            return false;
-        if (pa.mode != CAbiPass::Direct) param_tys.push_back(types_.ptr_type());
-        else for (const auto& piece : pa.pieces) param_tys.push_back(piece.llvm_ty);
-        out_params.push_back(std::move(pa));
+    if (out_sig.ret->mode == KOVA_CABI_PASS_SRET) param_tys.push_back(types_.ptr_type());
+    for (uint32_t pi = 0; pi < out_sig.param_count; ++pi) {
+        const auto& pa = out_sig.params[pi];
+        if (pa.mode != KOVA_CABI_PASS_DIRECT) {
+            param_tys.push_back(types_.ptr_type());
+        } else {
+            for (uint32_t k = 0; k < pa.piece_count; ++k) {
+                llvm::Type* pt = c_abi_piece_llvm_type(pa, *cabi_piece(pa, k), false, err);
+                if (!pt) return false;
+                param_tys.push_back(pt);
+            }
+        }
     }
     out_ft = llvm::FunctionType::get(ret_ty, param_tys, false);
     return true;
 }
 
-bool PirLowerer::build_c_abi_fn_type(uint32_t ret_tid, const uint32_t* param_tids, uint32_t n,
-                                     llvm::FunctionType*& out_ft, CAbiArg& out_ret,
-                                     std::vector<CAbiArg>& out_params, std::string& err) {
-    int gpr_left = 6, fpr_left = 8;
-    if (!classify_c_abi(ret_tid, true, gpr_left, fpr_left, out_ret, err)) return false;
-    llvm::Type* ret_ty = c_abi_ret_llvm_type(out_ret);
-    llvm::SmallVector<llvm::Type*, 12> param_tys;
-    if (out_ret.mode == CAbiPass::Sret) param_tys.push_back(types_.ptr_type());
-    out_params.assign(n, CAbiArg{});
-    for (uint32_t pi = 0; pi < n; ++pi) {
-        if (!classify_c_abi(param_tids[pi], false, gpr_left, fpr_left, out_params[pi], err)) return false;
-        if (out_params[pi].mode != CAbiPass::Direct) param_tys.push_back(types_.ptr_type());
-        else for (const auto& piece : out_params[pi].pieces) param_tys.push_back(piece.llvm_ty);
-    }
-    out_ft = llvm::FunctionType::get(ret_ty, param_tys, false);
-    return true;
-}
-
-void PirLowerer::apply_c_abi_fn_attrs(llvm::Function* fn, const CAbiArg& ret_abi,
-                                      const std::vector<CAbiArg>& param_abis) {
+void PirLowerer::apply_c_abi_fn_attrs(llvm::Function* fn, const CAbiArgRange& sig) {
     std::string tmp_err;
-    (void)apply_c_abi_target_attrs(fn, false, c_abi_family() == CAbiFamily::SysV, ctx_, types_,
-                                   fn->getReturnType()->isVoidTy(), ret_abi.layout.align,
-                                   ret_abi, param_abis, tmp_err);
+    (void)apply_c_abi_target_attrs(fn, false, cabi_is_sysv(), ctx_, types_,
+                                   fn->getReturnType()->isVoidTy(), sig.ret->layout_align,
+                                   *sig.ret, sig.params, sig.param_count, tmp_err);
 }
 
 bool PirLowerer::apply_c_abi_call_attrs(llvm::CallInst* call, uint64_t sret_align,
-                                        const CAbiArg& ret_abi, const std::vector<CAbiArg>& param_abis,
-                                        std::string& err) {
-    return apply_c_abi_target_attrs(call, true, c_abi_family() == CAbiFamily::SysV, ctx_, types_,
+                                        const CAbiArgRange& sig, std::string& err) {
+    return apply_c_abi_target_attrs(call, true, cabi_is_sysv(), ctx_, types_,
                                     call->getType()->isVoidTy(), sret_align,
-                                    ret_abi, param_abis, err);
+                                    *sig.ret, sig.params, sig.param_count, err);
 }
 
 bool PirLowerer::emit_text_ffi(FnCtx& fctx, std::string_view name, const CbpirFuncDecl& cf,
@@ -897,40 +696,39 @@ bool PirLowerer::emit_foreign_call(FnCtx& fctx, uint32_t callee_id, const CbpirI
     }
 
     llvm::FunctionType* expected_ft = nullptr;
-    CAbiArg ret_abi{};
-    std::vector<CAbiArg> param_abis;
-    if (!build_c_abi_fn_type(cf, true, expected_ft, ret_abi, param_abis, err)) return false;
+    CAbiArgRange sig{};
+    if (!build_c_abi_fn_type(callee_id, false, expected_ft, sig, err)) return false;
+    const auto& ret_abi = *sig.ret;
 
     llvm::SmallVector<llvm::Value*, 12> call_args;
     PirPlace sret_slot{};
-    if (ret_abi.mode == CAbiPass::Sret) {
+    if (ret_abi.mode == KOVA_CABI_PASS_SRET) {
         sret_slot = alloc_local(fctx, cf.ret_type, err, "cabi.sret");
         if (!sret_slot.ptr) return false;
         call_args.push_back(sret_slot.ptr);
     }
 
     // Text and tag-only enums need value conversions before crossing the ABI.
-    const bool ret_is_text = ret_abi.is_text;
-    const CAbiFamily fam = c_abi_family();
-    auto* i8_ty = llvm::Type::getInt8Ty(ctx_);
-    auto* i64_ty = llvm::Type::getInt64Ty(ctx_);
+    const bool ret_is_text = (ret_abi.flags & KOVA_CABI_FLAG_TEXT) != 0u;
+    const bool ret_is_unit_enum = (ret_abi.flags & KOVA_CABI_FLAG_UNIT_ENUM) != 0u;
 
-    for (uint32_t i = 0; i < ins.op1 && i < param_abis.size(); ++i) {
+    for (uint32_t i = 0; i < ins.op1 && i < sig.param_count; ++i) {
         PirVal av{};
         if (!eval_val(fctx, view_.extra_u32[ins.op0 + i], av, err)) return false;
-        const auto& pa = param_abis[i];
+        const auto& pa = sig.params[i];
         uint32_t expected_tid = view_.fields[cf.params_start + i].type_id;
         if (!coerce_val(fctx, av, expected_tid, av, err)) {
             err = "extern " + std::string(view_.sym_str(cf.name_sym)) + ": " + err;
             return false;
         }
-
-        if (pa.is_text || pa.enum_tag_ty) {
+        const bool is_text = (pa.flags & KOVA_CABI_FLAG_TEXT) != 0u;
+        const bool is_unit_enum = (pa.flags & KOVA_CABI_FLAG_UNIT_ENUM) != 0u;
+        if (is_text || is_unit_enum) {
             llvm::SmallVector<unsigned, 4> path;
             if (!unwrap_transparent_type(av.type_id, path, err)) return false;
             if (!path.empty()) av.v = builder_.CreateExtractValue(av.v, path);
         }
-        if (pa.is_text) {
+        if (is_text) {
             llvm::Value* p = nullptr;
             if (ret_is_text) {
                 if (!emit_string_address(fctx, av, p, err)) return false;
@@ -938,33 +736,22 @@ bool PirLowerer::emit_foreign_call(FnCtx& fctx, uint32_t callee_id, const CbpirI
                 if (!emit_string_as_cstr(fctx, av, p, err)) return false;
             }
             call_args.push_back(p);
-        } else if (pa.enum_tag_ty) {
+        } else if (is_unit_enum) {
             call_args.push_back(builder_.CreateExtractValue(av.v, {0u}));
-        } else if (pa.mode != CAbiPass::Direct) {
-            uint64_t al = (pa.mode == CAbiPass::Byval)
-                              ? c_abi_byval_align(fam == CAbiFamily::SysV, pa.layout.align)
-                              : std::max<uint64_t>(fam == CAbiFamily::Win64 ? 16u : 1u, pa.layout.align);
+        } else if (pa.mode != KOVA_CABI_PASS_DIRECT) {
+            uint64_t al = (pa.mode == KOVA_CABI_PASS_BYVAL)
+                              ? c_abi_byval_align(cabi_is_sysv(), pa.layout_align)
+                              : std::max<uint64_t>(cabi_is_win64() ? 16u : 1u, pa.layout_align);
             llvm::Type* vty = types_.get_type(expected_tid, err);
             if (!vty) return false;
             llvm::Value* slot = create_entry_alloca(fctx, vty, al, "cabi.arg");
             builder_.CreateAlignedStore(av.v, slot, llvm::Align(al));
             call_args.push_back(slot);
-        } else if (pa.pieces.size() == 1u && av.v && pa.pieces[0].llvm_ty == av.v->getType()) {
+        } else if (pa.piece_count == 1u && av.v &&
+                   c_abi_piece_llvm_type(pa, *cabi_piece(pa, 0), false, err) == av.v->getType()) {
             call_args.push_back(av.v);
-        } else if (!pa.pieces.empty()) {
-            uint64_t buf_sz = pa.layout.size;
-            for (const auto& pc : pa.pieces) buf_sz = std::max(buf_sz, pc.offset + pc.size);
-            auto* buf_ty = llvm::ArrayType::get(i8_ty, buf_sz);
-            uint64_t al = std::max<uint64_t>(8u, pa.layout.align);
-            llvm::Value* slot = create_entry_alloca(fctx, buf_ty, al, "cabi.pack");
-            builder_.CreateAlignedStore(llvm::ConstantAggregateZero::get(buf_ty), slot, llvm::Align(al));
-            builder_.CreateAlignedStore(av.v, slot, llvm::Align(pa.layout.align));
-            for (const auto& pc : pa.pieces) {
-                llvm::Value* p = (pc.offset == 0u)
-                                     ? slot
-                                     : builder_.CreateInBoundsGEP(i8_ty, slot, llvm::ConstantInt::get(i64_ty, pc.offset));
-                call_args.push_back(builder_.CreateAlignedLoad(pc.llvm_ty, p, llvm::Align(1)));
-            }
+        } else if (pa.piece_count > 0u) {
+            if (!err.empty() || !c_abi_pack_arg(fctx, pa, av.v, call_args, err)) return false;
         }
     }
 
@@ -1003,35 +790,35 @@ bool PirLowerer::emit_foreign_call(FnCtx& fctx, uint32_t callee_id, const CbpirI
         }
     }
     auto* call = builder_.CreateCall(callee, call_args);
-    if (!apply_c_abi_target_attrs(call, true, fam == CAbiFamily::SysV, ctx_, types_,
+    if (!apply_c_abi_target_attrs(call, true, cabi_is_sysv(), ctx_, types_,
                                   call->getType()->isVoidTy(), sret_slot.align,
-                                  ret_abi, param_abis, err)) return false;
+                                  ret_abi, sig.params, sig.param_count, err)) return false;
     if (musttail) call->setTailCallKind(llvm::CallInst::TCK_MustTail);
 
     uint32_t out_tid = (ins.type_id != CBPIR_NONE) ? ins.type_id : cf.ret_type;
-    if (ret_abi.mode == CAbiPass::Sret) {
+    if (ret_abi.mode == KOVA_CABI_PASS_SRET) {
         llvm::Type* sty = types_.get_type(cf.ret_type, err);
         if (!sty) return false;
         out = {builder_.CreateAlignedLoad(sty, sret_slot.ptr, llvm::Align(sret_slot.align)), out_tid, 0};
         return true;
     }
-    if (types_.is_void(cf.ret_type) || ret_abi.pieces.empty() || call->getType()->isVoidTy()) {
+    if (types_.is_void(cf.ret_type) || ret_abi.piece_count == 0u || call->getType()->isVoidTy()) {
         out = {nullptr, out_tid, 0};
         return true;
     }
-    if (ret_abi.is_text || ret_abi.enum_tag_ty) {
+    if (ret_is_text || ret_is_unit_enum) {
         llvm::SmallVector<unsigned, 4> path;
         uint32_t inner = cf.ret_type;
         if (!unwrap_transparent_type(inner, path, err)) return false;
         llvm::Value* value = call;
-        if (ret_abi.is_text) {
+        if (ret_is_text) {
             if (value->getType()->isIntegerTy()) value = builder_.CreateIntToPtr(value, types_.ptr_type());
             if (!emit_from_cstr(fctx, value, inner, out, err)) return false;
             value = out.v;
         } else {
+            llvm::Type* tag_ty = llvm::Type::getIntNTy(ctx_, ret_abi.enum_tag_bytes * 8u);
             path.push_back(0u);
-            if (value->getType() != ret_abi.enum_tag_ty)
-                value = builder_.CreateIntCast(value, ret_abi.enum_tag_ty, false);
+            if (value->getType() != tag_ty) value = builder_.CreateIntCast(value, tag_ty, false);
         }
         if (!path.empty()) {
             auto* ty = types_.get_type(cf.ret_type, err);
@@ -1048,21 +835,9 @@ bool PirLowerer::emit_foreign_call(FnCtx& fctx, uint32_t callee_id, const CbpirI
         return true;
     }
     // Unpack coerced C ABI return pieces back into original Kova aggregate type.
-    uint64_t buf_sz = ret_abi.layout.size;
-    for (const auto& pc : ret_abi.pieces) buf_sz = std::max(buf_sz, pc.offset + pc.size);
-    uint64_t al = std::max<uint64_t>(8u, ret_abi.layout.align);
-    llvm::Value* slot = create_entry_alloca(fctx, llvm::ArrayType::get(i8_ty, buf_sz), al, "cabi.ret");
-    for (size_t pi = 0; pi < ret_abi.pieces.size(); ++pi) {
-        const auto& pc = ret_abi.pieces[pi];
-        llvm::Value* pv = (ret_abi.pieces.size() == 1u)
-                              ? static_cast<llvm::Value*>(call)
-                              : builder_.CreateExtractValue(call, {static_cast<unsigned>(pi)});
-        llvm::Value* p = (pc.offset == 0u)
-                             ? slot
-                             : builder_.CreateInBoundsGEP(i8_ty, slot, llvm::ConstantInt::get(i64_ty, pc.offset));
-        builder_.CreateAlignedStore(pv, p, llvm::Align(1));
-    }
-    out = {builder_.CreateAlignedLoad(orig_ret_ty, slot, llvm::Align(ret_abi.layout.align)), out_tid, 0};
+    llvm::Value* unpacked = nullptr;
+    if (!c_abi_unpack_ret(fctx, ret_abi, call, orig_ret_ty, unpacked, err)) return false;
+    out = {unpacked, out_tid, 0};
     return true;
 }
 

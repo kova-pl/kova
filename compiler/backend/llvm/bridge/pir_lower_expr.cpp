@@ -1568,73 +1568,61 @@ bool PirLowerer::emit_invoke(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std
         uint32_t c_ret_tid = (ct->first != CBPIR_NONE) ? ct->first : ins.type_id;
         const uint32_t* param_tids = ct->extra_len ? (view_.extra_u32 + ct->extra_start) : nullptr;
         llvm::FunctionType* expected_ft = nullptr;
-        CAbiArg ret_abi{};
-        std::vector<CAbiArg> param_abis;
-        if (!build_c_abi_fn_type(c_ret_tid, param_tids, ct->extra_len, expected_ft, ret_abi, param_abis, err)) {
+        CAbiArgRange sig{};
+        if (!build_c_abi_fn_type(callable.type_id, true, expected_ft, sig, err)) {
             return false;
         }
-        if (arg_vals.size() != param_abis.size()) {
+        const auto& ret_abi = *sig.ret;
+        if (arg_vals.size() != sig.param_count) {
             err = "cbpir: c-abi fnptr argument count mismatch"; return false;
         }
         llvm::SmallVector<llvm::Value*, 12> call_args;
         PirPlace sret_slot{};
-        if (ret_abi.mode == CAbiPass::Sret) {
+        if (ret_abi.mode == KOVA_CABI_PASS_SRET) {
             sret_slot = alloc_local(fctx, c_ret_tid, err, "cabi.sret");
             if (!sret_slot.ptr) return false;
             call_args.push_back(sret_slot.ptr);
         }
-        const bool ret_is_text = ret_abi.is_text;
-        const CAbiFamily fam = c_abi_family();
-        auto* i8_ty = llvm::Type::getInt8Ty(ctx_);
-        auto* i64_ty = llvm::Type::getInt64Ty(ctx_);
-        auto gep_off = [&](llvm::Value* base, uint64_t off) {
-            return off ? builder_.CreateInBoundsGEP(i8_ty, base, llvm::ConstantInt::get(i64_ty, off)) : base;
-        };
+        const bool ret_is_text = (ret_abi.flags & KOVA_CABI_FLAG_TEXT) != 0u;
+        const bool ret_is_unit_enum = (ret_abi.flags & KOVA_CABI_FLAG_UNIT_ENUM) != 0u;
         for (uint32_t i = 0; i < arg_vals.size(); ++i) {
             PirVal av = arg_vals[i];
-            const auto& pa = param_abis[i];
+            const auto& pa = sig.params[i];
             if (!coerce_val(fctx, av, param_tids[i], av, err)) return false;
-            if (pa.is_text || pa.enum_tag_ty) {
+            const bool is_text = (pa.flags & KOVA_CABI_FLAG_TEXT) != 0u;
+            const bool is_unit_enum = (pa.flags & KOVA_CABI_FLAG_UNIT_ENUM) != 0u;
+            if (is_text || is_unit_enum) {
                 llvm::SmallVector<unsigned, 4> path;
                 if (!unwrap_transparent_type(av.type_id, path, err)) return false;
                 if (!path.empty()) av.v = builder_.CreateExtractValue(av.v, path);
             }
-            if (pa.is_text) {
+            if (is_text) {
                 llvm::Value* p = nullptr;
                 if (!(ret_is_text ? emit_string_address(fctx, av, p, err)
                                   : emit_string_as_cstr(fctx, av, p, err))) {
                     return false;
                 }
                 call_args.push_back(p);
-            } else if (pa.enum_tag_ty) {
+            } else if (is_unit_enum) {
+                llvm::Type* tag_ty = llvm::Type::getIntNTy(ctx_, pa.enum_tag_bytes * 8u);
                 llvm::Value* tag = builder_.CreateExtractValue(av.v, {0u});
-                if (tag->getType() != pa.enum_tag_ty) {
-                    tag = builder_.CreateIntCast(tag, pa.enum_tag_ty, false);
-                }
+                if (tag->getType() != tag_ty) tag = builder_.CreateIntCast(tag, tag_ty, false);
                 call_args.push_back(tag);
-            } else if (pa.mode != CAbiPass::Direct) {
-                uint64_t al = (pa.mode == CAbiPass::Byval)
-                                  ? (fam == CAbiFamily::SysV ? std::max<uint64_t>(8u, pa.layout.align)
-                                                             : std::max<uint64_t>(1u, pa.layout.align))
-                                  : std::max<uint64_t>(fam == CAbiFamily::Win64 ? 16u : 1u, pa.layout.align);
+            } else if (pa.mode != KOVA_CABI_PASS_DIRECT) {
+                uint64_t al = (pa.mode == KOVA_CABI_PASS_BYVAL)
+                                  ? (cabi_is_sysv() ? std::max<uint64_t>(8u, pa.layout_align)
+                                                    : std::max<uint64_t>(1u, pa.layout_align))
+                                  : std::max<uint64_t>(cabi_is_win64() ? 16u : 1u, pa.layout_align);
                 llvm::Type* vty = types_.get_type(param_tids[i], err);
                 if (!vty) return false;
                 llvm::Value* slot = create_entry_alloca(fctx, vty, al, "cabi.arg");
                 builder_.CreateAlignedStore(av.v, slot, llvm::Align(al));
                 call_args.push_back(slot);
-            } else if (pa.pieces.size() == 1u && av.v && pa.pieces[0].llvm_ty == av.v->getType()) {
+            } else if (pa.piece_count == 1u && av.v &&
+                       c_abi_piece_llvm_type(pa, *cabi_piece(pa, 0), false, err) == av.v->getType()) {
                 call_args.push_back(av.v);
-            } else if (!pa.pieces.empty()) {
-                uint64_t buf_sz = pa.layout.size;
-                for (const auto& pc : pa.pieces) buf_sz = std::max(buf_sz, pc.offset + pc.size);
-                auto* buf_ty = llvm::ArrayType::get(i8_ty, buf_sz);
-                uint64_t al = std::max<uint64_t>(8u, pa.layout.align);
-                llvm::Value* slot = create_entry_alloca(fctx, buf_ty, al, "cabi.pack");
-                builder_.CreateAlignedStore(llvm::ConstantAggregateZero::get(buf_ty), slot, llvm::Align(al));
-                builder_.CreateAlignedStore(av.v, slot, llvm::Align(pa.layout.align));
-                for (const auto& pc : pa.pieces) {
-                    call_args.push_back(builder_.CreateAlignedLoad(pc.llvm_ty, gep_off(slot, pc.offset), llvm::Align(1)));
-                }
+            } else if (pa.piece_count > 0u) {
+                if (!err.empty() || !c_abi_pack_arg(fctx, pa, av.v, call_args, err)) return false;
             }
         }
         if (call_args.size() != expected_ft->getNumParams()) {
@@ -1657,13 +1645,13 @@ bool PirLowerer::emit_invoke(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std
             entry = builder_.CreateExtractValue(entry, {0u});
         }
         auto* call = builder_.CreateCall(expected_ft, entry, call_args);
-        if (!apply_c_abi_call_attrs(call, sret_slot.align, ret_abi, param_abis, err)) return false;
+        if (!apply_c_abi_call_attrs(call, sret_slot.align, sig, err)) return false;
         profile_call(fctx, call);
         if (ins.flags & CBPIR_IF_DYN_SYNC) call->addFnAttr(llvm::Attribute::get(ctx_, "keel.dyn_sync"));
         call->addFnAttr(llvm::Attribute::get(ctx_, "keel.c_abi_indirect"));
 
         uint32_t out_tid = (ins.type_id != CBPIR_NONE) ? ins.type_id : c_ret_tid;
-        if (ret_abi.mode == CAbiPass::Sret) {
+        if (ret_abi.mode == KOVA_CABI_PASS_SRET) {
             llvm::Type* sty = types_.get_type(c_ret_tid, err);
             if (!sty) return false;
             PirVal raw{builder_.CreateAlignedLoad(sty, sret_slot.ptr, llvm::Align(sret_slot.align)), c_ret_tid, 0};
@@ -1673,25 +1661,24 @@ bool PirLowerer::emit_invoke(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std
             out = raw;
             return true;
         }
-        if (types_.is_void(c_ret_tid) || ret_abi.pieces.empty() || call->getType()->isVoidTy()) {
+        if (types_.is_void(c_ret_tid) || ret_abi.piece_count == 0u || call->getType()->isVoidTy()) {
             out = {nullptr, out_tid, 0};
             return true;
         }
-        if (ret_abi.is_text || ret_abi.enum_tag_ty) {
+        if (ret_is_text || ret_is_unit_enum) {
             llvm::SmallVector<unsigned, 4> path;
             uint32_t inner = c_ret_tid;
             if (!unwrap_transparent_type(inner, path, err)) return false;
             llvm::Value* value = call;
-            if (ret_abi.is_text) {
+            if (ret_is_text) {
                 if (value->getType()->isIntegerTy()) value = builder_.CreateIntToPtr(value, types_.ptr_type());
                 PirVal tv{};
                 if (!emit_from_cstr(fctx, value, inner, tv, err)) return false;
                 value = tv.v;
             } else {
+                llvm::Type* tag_ty = llvm::Type::getIntNTy(ctx_, ret_abi.enum_tag_bytes * 8u);
                 path.push_back(0u);
-                if (value->getType() != ret_abi.enum_tag_ty) {
-                    value = builder_.CreateIntCast(value, ret_abi.enum_tag_ty, false);
-                }
+                if (value->getType() != tag_ty) value = builder_.CreateIntCast(value, tag_ty, false);
             }
             if (!path.empty()) {
                 llvm::Type* ty = types_.get_type(c_ret_tid, err);
@@ -1715,17 +1702,9 @@ bool PirLowerer::emit_invoke(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std
             out = raw;
             return true;
         }
-        uint64_t buf_sz = ret_abi.layout.size;
-        for (const auto& pc : ret_abi.pieces) buf_sz = std::max(buf_sz, pc.offset + pc.size);
-        llvm::Value* slot = create_entry_alloca(
-            fctx, llvm::ArrayType::get(i8_ty, buf_sz), std::max<uint64_t>(8u, ret_abi.layout.align), "cabi.ret");
-        for (size_t pi = 0; pi < ret_abi.pieces.size(); ++pi) {
-            llvm::Value* pv = ret_abi.pieces.size() == 1u
-                                  ? static_cast<llvm::Value*>(call)
-                                  : builder_.CreateExtractValue(call, {static_cast<unsigned>(pi)});
-            builder_.CreateAlignedStore(pv, gep_off(slot, ret_abi.pieces[pi].offset), llvm::Align(1));
-        }
-        PirVal raw{builder_.CreateAlignedLoad(orig_ret_ty, slot, llvm::Align(ret_abi.layout.align)), c_ret_tid, 0};
+        llvm::Value* unpacked = nullptr;
+        if (!c_abi_unpack_ret(fctx, ret_abi, call, orig_ret_ty, unpacked, err)) return false;
+        PirVal raw{unpacked, c_ret_tid, 0};
         if (ins.type_id != CBPIR_NONE && ins.type_id != c_ret_tid) {
             return coerce_val(fctx, raw, ins.type_id, out, err);
         }

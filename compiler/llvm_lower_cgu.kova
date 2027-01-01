@@ -32,6 +32,8 @@ import direct_backend.{
 import stage1.direct_aarch64.arm64_lower.{SharedDebugLineTableOwner}
 import stage1.direct_common.direct_types.{DirectMode}
 import llvm_cgu_analysis.{CguAnalysisOwner, CguAnalysisV1, build_cgu_analysis}
+import stage1.pir.c_abi_plan.{CAbiPlanOwner, CAbiPlanV1, build_c_abi_plan_with_flags}
+import llvm_worker.{llvm_worker_run_shard_batch}
 
 const LIL_PIR_FLAG_ENTRY: u32 = 1
 const LIL_PIR_FLAG_LINE_TABLES: u32 = 2
@@ -131,6 +133,7 @@ struct LilPgoPlanV2 {
 
 extern "C" fn kova_llvm_bridge_cgu_lower_pir_profiled(cgu: *mut void, pir_blob: *const u8, pir_size: usize,
     options: *const LilBridgePirOptions, analysis: *const CguAnalysisV1, pgo: *const LilPgoPlanV2, error: *mut u8) -> i32
+extern "C" fn kova_llvm_bridge_cgu_set_c_abi_plan(cgu: *mut void, plan: *const CAbiPlanV1, error: *mut u8) -> i32
 extern "C" fn kova_llvm_bridge_cgu_lower_pir_analyzed(cgu: *mut void, pir_blob: *const u8, pir_size: usize,
                                                       options: *const LilBridgePirOptions,
                                                       analysis: *const CguAnalysisV1, error: *mut u8) -> i32
@@ -346,6 +349,18 @@ pub fn lil_cgu_lower_pir_raw(cgu: LilCgu, blob_addr: i64, blob_len: i64,
     return lil_cgu_lower_profiled(cgu, blob_addr, blob_len, lowering, options, shared, legacy_spawn, defines_vtables, shard_fns, None)
 }
 
+fn lil_build_c_abi_plan(blob_addr: i64, blob_len: i64, target: LilTarget, analysis_addr: i64) -> Result[CAbiPlanOwner, String] {
+    let is_wasm = target.kind != 1 || str_starts_with(target.triple, "wasm")
+    let is_win = contains(target.triple, "windows") || contains(target.triple, "mingw")
+    let is_mac = contains(target.triple, "apple") || contains(target.triple, "darwin")
+    let ptr_bits: i64 = if target.kind == 2 || str_starts_with(target.triple, "wasm32") { 32 } else { 64 }
+    let flags_addr: i64 = if analysis_addr != 0 {
+        let hdr = unsafe { ptr_load[CguAnalysisV1](analysis_addr, 0) }
+        builtin.lossy_to[i64](builtin.addr(hdr.flags))
+    } else { 0 }
+    return build_c_abi_plan_with_flags(blob_addr, blob_len, target.triple, is_wasm, is_win, is_mac, ptr_bits, flags_addr)
+}
+
 pub fn lil_cgu_lower_profiled(cgu: LilCgu, blob_addr: i64, blob_len: i64,
                          lowering: LilLowerOptions, options: LilBackendOptions,
                          shared: bool, legacy_spawn: bool, defines_vtables: bool,
@@ -364,13 +379,15 @@ pub fn lil_cgu_lower_profiled_with_analysis(cgu: LilCgu, blob_addr: i64, blob_le
     }
     let analysis = build_cgu_analysis(blob_addr, blob_len)?
     defer analysis.drop()
-    return lil_lower_checked_pir(cgu, blob_addr, blob_len, lowering, options, shared, legacy_spawn, defines_vtables, shard_fns, analysis.ptr_addr(), profile)
+    let abi_plan = lil_build_c_abi_plan(blob_addr, blob_len, cgu.target, analysis.ptr_addr())?
+    defer abi_plan.drop()
+    return lil_lower_checked_pir(cgu, blob_addr, blob_len, lowering, options, shared, legacy_spawn, defines_vtables, shard_fns, analysis.ptr_addr(), abi_plan.ptr_addr(), profile)
 }
 
 fn lil_lower_checked_pir(cgu: LilCgu, blob_addr: i64, blob_len: i64,
                          lowering: LilLowerOptions, options: LilBackendOptions,
                          shared: bool, legacy_spawn: bool, defines_vtables: bool,
-                         shard_fns: Option[DomainVec[u32]], analysis_addr: i64, profile: Option[LlvmPgoPlan]) -> Result[bool, String] {
+                         shard_fns: Option[DomainVec[u32]], analysis_addr: i64, abi_plan_addr: i64, profile: Option[LlvmPgoPlan]) -> Result[bool, String] {
     let opt_level = builtin.lossy_to[u32](options.opt_level)
     let mut flags = lil_pir_flags(lowering, shared, legacy_spawn, defines_vtables)
     if options.obs_mode == "off" { flags = flags | KOVA_OBS_PIR_FLAG_OFF }
@@ -408,6 +425,17 @@ fn lil_lower_checked_pir(cgu: LilCgu, blob_addr: i64, blob_len: i64,
     let opts_addr = lil_bytes_addr(opts_buf)
     let plan_buf = lil_bytes(builtin.size_of[LilPgoPlanV2]())?
     defer plan_buf.drop()
+    if analysis_addr == 0 {
+        return Err("cgu_analysis: missing required Kova CguAnalysisV1")
+    }
+    let set_plan_status = unsafe {
+        kova_llvm_bridge_cgu_set_c_abi_plan(
+            cgu.handle,
+            ptr.from_addr[*const CAbiPlanV1](builtin.lossy_to[usize](abi_plan_addr)),
+            cgu.error.as_mut_ptr(),
+        )
+    }
+    lil_bridge_check(set_plan_status, cgu.error, "set C ABI plan")?
     let status = unsafe {
         ptr_store[LilBridgePirOptions](opts_addr, 0, pir_opts)
         if let Some(pgo) = profile {
@@ -420,21 +448,13 @@ fn lil_lower_checked_pir(cgu: LilCgu, blob_addr: i64, blob_len: i64,
                 ptr.from_addr[*const LilBridgePirOptions](builtin.lossy_to[usize](opts_addr)),
                 ptr.from_addr[*const CguAnalysisV1](builtin.lossy_to[usize](analysis_addr)),
                 ptr.from_addr[*const LilPgoPlanV2](builtin.lossy_to[usize](addr)), cgu.error.as_mut_ptr())
-        } else if analysis_addr != 0 {
+        } else {
             kova_llvm_bridge_cgu_lower_pir_analyzed(
                 cgu.handle,
                 ptr.from_addr[*const u8](builtin.lossy_to[usize](blob_addr)),
                 builtin.lossy_to[usize](blob_len),
                 ptr.from_addr[*const LilBridgePirOptions](builtin.lossy_to[usize](opts_addr)),
                 ptr.from_addr[*const CguAnalysisV1](builtin.lossy_to[usize](analysis_addr)),
-                cgu.error.as_mut_ptr(),
-            )
-        } else {
-            kova_llvm_bridge_cgu_lower_pir(
-                cgu.handle,
-                ptr.from_addr[*const u8](builtin.lossy_to[usize](blob_addr)),
-                builtin.lossy_to[usize](blob_len),
-                ptr.from_addr[*const LilBridgePirOptions](builtin.lossy_to[usize](opts_addr)),
                 cgu.error.as_mut_ptr(),
             )
         }
@@ -529,13 +549,13 @@ fn lil_emit_pir_object_llvm(backend: LilBackend, cgu: LilCgu, blob_addr: i64, bl
                             lowering: LilLowerOptions, options: LilBackendOptions,
                             shared: bool, legacy_spawn: bool, defines_vtables: bool,
                             shard_fns: Option[DomainVec[u32]], object: String,
-                            storage: DomainVec[DomainBytes], analysis_addr: i64) -> Result[void, String] {
+                            storage: DomainVec[DomainBytes], analysis_addr: i64, abi_plan_addr: i64) -> Result[void, String] {
     let sess = compile_session_config_resolve(options.session)
     let cgu_trace = sess.cgu_timings
     let t0 = if cgu_trace { lil_now() } else { 0 }
     let lower_start = lil_now()
     let need_opt = lil_lower_checked_pir(cgu, blob_addr, blob_len, lowering, options,
-        shared, legacy_spawn, defines_vtables, shard_fns, analysis_addr, None)?
+        shared, legacy_spawn, defines_vtables, shard_fns, analysis_addr, abi_plan_addr, None)?
     lil_tick(backend, 1, lower_start)
     let t1 = if cgu_trace { lil_now() } else { 0 }
     let cg_start = lil_now()
@@ -564,8 +584,10 @@ pub fn lil_emit_pir_object(backend: LilBackend, cgu: LilCgu, blob_addr: i64, blo
     }
     let analysis = build_cgu_analysis(blob_addr, blob_len)?
     defer analysis.drop()
+    let abi_plan = lil_build_c_abi_plan(blob_addr, blob_len, cgu.target, analysis.ptr_addr())?
+    defer abi_plan.drop()
     return lil_emit_pir_object_llvm(backend, cgu, blob_addr, blob_len, lowering, options,
-        shared, legacy_spawn, defines_vtables, shard_fns, object, storage, analysis.ptr_addr())
+        shared, legacy_spawn, defines_vtables, shard_fns, object, storage, analysis.ptr_addr(), abi_plan.ptr_addr())
 }
 
 pub fn lil_configured_cgus_for(sess: CompileSessionConfig) -> Result[i64, String] {
@@ -639,7 +661,7 @@ fn lil_claim_shard(work: LilShardWork, cache: LilCacheConfig, ops: Option[LilCac
 
 fn lil_compile_shard(backend: LilBackend, blob_addr: i64, blob_len: i64, work: LilShardWork,
                      kind: u32, target: LilTarget, legacy_spawn: bool, analysis_addr: i64,
-                     debug_lines_addr: i64) -> Result[void, String] {
+                     abi_plan_addr: i64, debug_lines_addr: i64) -> Result[void, String] {
     let shard = work.shard
     let storage = DomainVec[DomainBytes].new()
     defer lil_free_storage(storage)
@@ -658,7 +680,7 @@ fn lil_compile_shard(backend: LilBackend, blob_addr: i64, blob_len: i64, work: L
             cgu.input_id = input_id
             return lil_emit_pir_object_llvm(backend, cgu, blob_addr, blob_len, lowering, work.options,
                 kind == 2, legacy_spawn && shard.lower_coroutines, shard.defines_vtables,
-                Some(shard.fn_ids), work.object, storage, analysis_addr)
+                Some(shard.fn_ids), work.object, storage, analysis_addr, abi_plan_addr)
         })
 }
 
@@ -806,6 +828,7 @@ struct LilShardJob {
     blob_addr: i64,
     blob_len: i64,
     analysis_addr: i64,
+    abi_plan_addr: i64,
     debug_lines_addr: i64,
     kind: u32,
     target: LilTarget,
@@ -839,7 +862,7 @@ fn lil_run_shards(arg: *mut void) {
         let status = with (mem: arena) {
             let backend = lil_backend_create(LilRoots {}, LilHooks { release_sidecar: None })
             defer lil_backend_destroy(backend)
-            let compiled = lil_compile_shard(backend, job.blob_addr, job.blob_len, work, job.kind, job.target, job.legacy_spawn, job.analysis_addr, job.debug_lines_addr)
+            let compiled = lil_compile_shard(backend, job.blob_addr, job.blob_len, work, job.kind, job.target, job.legacy_spawn, job.analysis_addr, job.abi_plan_addr, job.debug_lines_addr)
             job.lower_us += lil_backend_last_timing_us(backend, 1)
             job.codegen_us += lil_backend_last_timing_us(backend, 2)
             compiled
@@ -861,9 +884,18 @@ fn lil_run_shards(arg: *mut void) {
 
 fn lil_compile_misses(mut backend: LilBackend, blob_addr: i64, blob_len: i64,
                       missed: DomainVec[LilShardWork], jobs: i64, kind: u32, target: LilTarget,
-                      legacy_spawn: bool, analysis_addr: i64, debug_lines_addr: i64) -> Result[void, String] {
+                      legacy_spawn: bool, analysis_addr: i64, abi_plan_addr: i64, debug_lines_addr: i64) -> Result[void, String] {
     let count = missed.len()
     if count == 0 { return Ok(void) }
+    let first_opt = missed.index_get(0).options
+    let first_sess = compile_session_config_resolve(first_opt.session)
+    let may_use_direct = first_opt.opt_level == 0 && first_opt.sanitizer == 0 && !first_opt.sanitize_mem &&
+        kind != 2 && direct_supported_target(target.triple) &&
+        direct_resolve_mode(first_opt.direct_backend, first_sess.debug_backend) != DirectMode.Off
+    let inproc = (env_get("KOVA_LLVM_INPROCESS") ?? "") == "1"
+    if !inproc && !may_use_direct && (env_get("KOVA_LLVM_WORKER_ISOLATE") ?? "1") != "0" {
+        return llvm_worker_run_shard_batch(blob_addr, blob_len, missed, kind, target, legacy_spawn)
+    }
     let workers = if count < jobs { count } else { jobs }
     let stride = builtin.size_of[LilShardJob]()
     let mut allocator = SystemAllocator.create()
@@ -875,7 +907,7 @@ fn lil_compile_misses(mut backend: LilBackend, blob_addr: i64, blob_len: i64,
         let job = LilShardJob {
             failed_ticket: -1, error: None,
             missed: missed, blob_addr: blob_addr, blob_len: blob_len,
-            analysis_addr: analysis_addr, debug_lines_addr: debug_lines_addr,
+            analysis_addr: analysis_addr, abi_plan_addr: abi_plan_addr, debug_lines_addr: debug_lines_addr,
             kind: kind, target: target, legacy_spawn: legacy_spawn,
         }
         for i in 0..workers { unsafe { ptr_store[LilShardJob](rows + i * stride, 0, job) } }
@@ -884,7 +916,7 @@ fn lil_compile_misses(mut backend: LilBackend, blob_addr: i64, blob_len: i64,
         dispatched = unsafe { run(count, workers, rows, entry) }
     }
     if !dispatched {
-        for work in missed { lil_compile_shard(backend, blob_addr, blob_len, work, kind, target, legacy_spawn, analysis_addr, debug_lines_addr)? }
+        for work in missed { lil_compile_shard(backend, blob_addr, blob_len, work, kind, target, legacy_spawn, analysis_addr, abi_plan_addr, debug_lines_addr)? }
         return Ok(void)
     }
     let mut completed = 0
@@ -1150,13 +1182,19 @@ fn lil_link_shards_dynamic(mut backend: LilBackend, blob_addr: i64, blob_len: i6
         })
     }
     let mut analysis: Option[CguAnalysisOwner] = None
+    let mut abi_plan: Option[CAbiPlanOwner] = None
     if missed.len() > 0 {
         analysis = Some(build_cgu_analysis(blob_addr, blob_len)?)
     }
+    let analysis_addr: i64 = if let Some(an) = analysis { an.ptr_addr() } else { 0 }
+    if missed.len() > 0 {
+        abi_plan = Some(lil_build_c_abi_plan(blob_addr, blob_len, target, analysis_addr)?)
+    }
     defer {
         if let Some(an) = analysis { an.drop() }
+        if let Some(ap) = abi_plan { ap.drop() }
     }
-    let analysis_addr: i64 = if let Some(an) = analysis { an.ptr_addr() } else { 0 }
+    let abi_plan_addr: i64 = if let Some(ap) = abi_plan { ap.ptr_addr() } else { 0 }
     let mut debug_lines: Option[SharedDebugLineTableOwner] = None
     if missed.len() > 0 && kind != 2 && options.opt_level == 0 &&
        options.sanitizer == 0 && !options.sanitize_mem &&
@@ -1168,7 +1206,7 @@ fn lil_link_shards_dynamic(mut backend: LilBackend, blob_addr: i64, blob_len: i6
         if let Some(dl) = debug_lines { dl.drop() }
     }
     let debug_lines_addr: i64 = if let Some(dl) = debug_lines { dl.ptr_addr() } else { 0 }
-    lil_compile_misses(backend, blob_addr, blob_len, missed, jobs, kind, target, legacy_spawn, analysis_addr, debug_lines_addr)?
+    lil_compile_misses(backend, blob_addr, blob_len, missed, jobs, kind, target, legacy_spawn, analysis_addr, abi_plan_addr, debug_lines_addr)?
     let t2 = if cgu_trace { lil_now() } else { 0 }
     let published_out = DomainVec[String].with_capacity(all_work.len())
     defer published_out.drop()

@@ -82,7 +82,7 @@ class ArchA1CguAnalysisTests(unittest.TestCase):
             self.assertIn(f'"{suf}"', fmt_src)
             self.assertIn(f'"{suf}"', wire_src)
         self.assertIn("cbpir_strip_sl_parent_name(", kova_src)
-        self.assertIn("cbpir_sl_parent_name(", cpp_src)
+        self.assertNotIn("build_cgu_analysis(", cpp_src)
 
     def test_shared_once_per_module_lifecycle_in_llvm_lower_cgu(self) -> None:
         src = (ROOT / "compiler/llvm_lower_cgu.kova").read_text(encoding="utf-8")
@@ -96,6 +96,7 @@ class ArchA1CguAnalysisTests(unittest.TestCase):
         self.assertLess(body.index("missed.len() > 0"), body.index("build_cgu_analysis("))
         self.assertLess(body.index("build_cgu_analysis("), body.index("lil_compile_misses("))
         self.assertIn("an.drop()", body)
+        self.assertIn("build_c_abi_plan", src)
 
     def test_legacy_entry_point_and_validation_present(self) -> None:
         c_hdr = (ROOT / "compiler/backend/llvm/bridge/llvm_bridge.h").read_text(encoding="utf-8")

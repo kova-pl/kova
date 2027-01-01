@@ -64,6 +64,7 @@ struct PirLowerConfig {
     std::string module_name;
     std::unordered_set<uint32_t> shard_fns;
     const CguAnalysisV1* analysis = nullptr;
+    const CAbiPlanV1* c_abi_plan = nullptr;
     bool has_shard = false;
 
     bool flag(uint32_t bit) const noexcept { return (flags & bit) != 0u; }
@@ -202,6 +203,7 @@ private:
 // Lowers a validated CBPIR v1 blob directly into a fresh llvm::Module.
 bool validate_cgu_analysis(const cbpir::CbpirView& view, const uint8_t* pir_blob,
                            size_t pir_size, const CguAnalysisV1* an, std::string& err);
+bool validate_c_abi_plan(const CAbiPlanV1* plan, const cbpir::CbpirView* view, std::string& err);
 bool lower_cbpir_to_module(const cbpir::CbpirView& view, const PirLowerConfig& config,
                            llvm::LLVMContext& ctx, llvm::Module& mod, std::string& err);
 
@@ -304,52 +306,39 @@ private:
                cbpir::CBPIR_FN_EXTERN;
     }
 
-    enum class CAbiFamily { SysV, Aapcs64, Win64, Wasm };
-    enum class CAbiPass { Direct, Sret, CallerCopy, Byval };
-    struct CAbiPiece {
-        llvm::Type* llvm_ty = nullptr;
-        uint64_t offset = 0;
-        uint64_t size = 0;
+    // Physical C ABI decisions come exclusively from Kova's CAbiPlanV1.
+    using CAbiArg = CAbiArgV1;
+    struct CAbiArgRange {
+        const CAbiArgV1* ret = nullptr;
+        const CAbiArgV1* params = nullptr;
+        uint32_t param_count = 0;
     };
-    struct CAbiLeaf {
-        llvm::Type* llvm_ty = nullptr;
-        uint64_t offset = 0;
-        uint64_t size = 0;
-        uint64_t align = 1;
-    };
-    struct CAbiArg {
-        CAbiPass mode = CAbiPass::Direct;
-        llvm::Attribute::AttrKind extend = llvm::Attribute::None;
-        PirTypeLayout layout{};
-        uint32_t orig_type_id = cbpir::CBPIR_NONE;
-        bool is_text = false;
-        llvm::Type* enum_tag_ty = nullptr;
-        std::vector<CAbiPiece> pieces;
-    };
-
-    CAbiFamily c_abi_family() const noexcept;
+    const CAbiPieceV1* cabi_piece(const CAbiArgV1& arg, uint32_t i) const noexcept {
+        return &config_.c_abi_plan->pieces[arg.piece_start + i];
+    }
+    bool cabi_is_sysv() const noexcept {
+        return config_.c_abi_plan && config_.c_abi_plan->family == KOVA_CABI_FAM_SYSV;
+    }
+    bool cabi_is_win64() const noexcept {
+        return config_.c_abi_plan && config_.c_abi_plan->family == KOVA_CABI_FAM_WIN64;
+    }
     bool unwrap_transparent_type(uint32_t& tid, llvm::SmallVectorImpl<unsigned>& path, std::string& err);
-    bool collect_c_abi_leaves(uint32_t type_id, uint64_t offset,
-                              std::vector<CAbiLeaf>& leaves, size_t limit, std::string& err);
-    bool classify_c_abi(uint32_t type_id, bool is_ret, int& gpr_left, int& fpr_left,
-                        CAbiArg& out, std::string& err);
-    llvm::Type* c_abi_ret_llvm_type(const CAbiArg& arg);
-    bool build_c_abi_fn_type(const cbpir::CbpirFuncDecl& f, bool include_attrs,
-                             llvm::FunctionType*& out_ft, CAbiArg& out_ret,
-                             std::vector<CAbiArg>& out_params, std::string& err);
-    bool build_c_abi_fn_type(uint32_t ret_tid, const uint32_t* param_tids, uint32_t param_count,
-                             llvm::FunctionType*& out_ft, CAbiArg& out_ret,
-                             std::vector<CAbiArg>& out_params, std::string& err);
-    void apply_c_abi_fn_attrs(llvm::Function* fn, const CAbiArg& ret_abi,
-                              const std::vector<CAbiArg>& param_abis);
-    bool apply_c_abi_call_attrs(llvm::CallInst* call, uint64_t sret_align,
-                                const CAbiArg& ret_abi, const std::vector<CAbiArg>& param_abis,
-                                std::string& err);
-    bool emit_c_abi_wrapper_body(uint32_t fn_id, llvm::Function* wrapper, const CAbiArg& ret_abi,
-                                 const std::vector<CAbiArg>& param_abis, bool guard_ffi_trap,
-                                 std::string& err);
-
+    llvm::Type* c_abi_piece_llvm_type(const CAbiArgV1& arg, const CAbiPieceV1& pc, bool is_ret, std::string& err);
     struct FnCtx;
+    bool c_abi_buf_size(const CAbiArgV1& arg, llvm::Type* orig_ty, uint64_t& out_sz, std::string& err);
+    bool c_abi_pack_arg(FnCtx& fctx, const CAbiArgV1& pa, llvm::Value* val,
+                        llvm::SmallVectorImpl<llvm::Value*>& call_args, std::string& err, bool is_ret = false);
+    bool c_abi_unpack_ret(FnCtx& fctx, const CAbiArgV1& ret_abi, llvm::CallInst* call,
+                          llvm::Type* orig_ret_ty, llvm::Value*& out_val, std::string& err);
+    bool validate_c_abi_plan_types(std::string& err);
+    bool build_c_abi_fn_type(uint32_t key_id, bool is_fnptr, llvm::FunctionType*& out_ft,
+                             CAbiArgRange& out_sig, std::string& err);
+    void apply_c_abi_fn_attrs(llvm::Function* fn, const CAbiArgRange& sig);
+    bool apply_c_abi_call_attrs(llvm::CallInst* call, uint64_t sret_align,
+                                const CAbiArgRange& sig, std::string& err);
+    bool emit_c_abi_wrapper_body(uint32_t fn_id, llvm::Function* wrapper, const CAbiArgRange& sig,
+                                 bool guard_ffi_trap, std::string& err);
+
     void apply_runtime_fn_attrs(llvm::Function* fn, llvm::StringRef name);
     bool is_non_poison_scalar_type(uint32_t type_id) const noexcept;
     bool is_mut_slice_type(uint32_t type_id) const noexcept;

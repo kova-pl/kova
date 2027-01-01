@@ -207,6 +207,99 @@ class BridgePirOptions(ctypes.Structure):
     ]
 
 
+class CguAnalysisV1(ctypes.Structure):
+    _fields_ = [
+        ("version", ctypes.c_uint32),
+        ("fn_count", ctypes.c_uint32),
+        ("edge_count", ctypes.c_uint32),
+        ("sym_count", ctypes.c_uint32),
+        ("blob_addr", ctypes.c_size_t),
+        ("blob_len", ctypes.c_size_t),
+        ("flags", ctypes.POINTER(ctypes.c_uint32)),
+        ("symbol_fn", ctypes.POINTER(ctypes.c_uint32)),
+        ("sl_parent", ctypes.POINTER(ctypes.c_uint32)),
+        ("edge_offsets", ctypes.POINTER(ctypes.c_uint32)),
+        ("edge_targets", ctypes.POINTER(ctypes.c_uint32)),
+        ("edge_kinds", ctypes.POINTER(ctypes.c_uint8)),
+    ]
+
+
+class CAbiPieceV1(ctypes.Structure):
+    _fields_ = [("kind", ctypes.c_uint8), ("count", ctypes.c_uint8), ("width", ctypes.c_uint16), ("offset", ctypes.c_uint32), ("type_id", ctypes.c_uint32)]
+
+
+class CAbiArgV1(ctypes.Structure):
+    _fields_ = [
+        ("mode", ctypes.c_uint8), ("extend", ctypes.c_uint8), ("flags", ctypes.c_uint8), ("enum_tag_bytes", ctypes.c_uint8),
+        ("orig_type_id", ctypes.c_uint32), ("layout_size", ctypes.c_uint32), ("layout_align", ctypes.c_uint32),
+        ("piece_start", ctypes.c_uint32), ("piece_count", ctypes.c_uint32),
+    ]
+
+
+class CAbiSigV1(ctypes.Structure):
+    _fields_ = [("key_id", ctypes.c_uint32), ("is_fnptr", ctypes.c_uint8), ("pad", ctypes.c_uint8 * 3), ("arg_start", ctypes.c_uint32), ("param_count", ctypes.c_uint32)]
+
+
+class CAbiPlanV1(ctypes.Structure):
+    _fields_ = [
+        ("version", ctypes.c_uint32), ("family", ctypes.c_uint32), ("sig_count", ctypes.c_uint32),
+        ("arg_count", ctypes.c_uint32), ("piece_count", ctypes.c_uint32), ("reserved", ctypes.c_uint32),
+        ("sigs", ctypes.POINTER(CAbiSigV1)), ("args", ctypes.POINTER(CAbiArgV1)), ("pieces", ctypes.POINTER(CAbiPieceV1)),
+    ]
+
+
+def _build_test_analysis_and_cabi(blob_addr: int, blob: bytes):
+    dirs = [struct.unpack_from("<IIQQ", blob, 64 + i * 24) for i in range(14)]
+    strtab = blob[dirs[0][2]:dirs[0][2] + dirs[0][3]]
+    syms = [struct.unpack_from("<IIQ", blob, dirs[1][2] + i * 16) for i in range(dirs[1][3])]
+    types = [struct.unpack_from("<BBHIIIII", blob, dirs[2][2] + i * 32) for i in range(dirs[2][3])]
+    fields = [struct.unpack_from("<IIII", blob, dirs[3][2] + i * 16) for i in range(dirs[3][3])]
+    funcs = [struct.unpack_from("<IIIIIIIIIIQ", blob, dirs[6][2] + i * 48) for i in range(dirs[6][3])]
+    def sym_s(sid):
+        if sid >= len(syms): return ""
+        off, ln, _ = syms[sid]
+        return strtab[off:off + ln].decode("utf-8", errors="replace")
+    sc, fc = len(syms), len(funcs)
+    flags = (ctypes.c_uint32 * max(1, fc))()
+    sym_fn = (ctypes.c_uint32 * max(1, sc))(*([CBPIR_NONE] * max(1, sc)))
+    sl_parent = (ctypes.c_uint32 * max(1, fc))(*([CBPIR_NONE] * max(1, fc)))
+    name_to_fn = {}
+    for i, fd in enumerate(funcs):
+        nm = sym_s(fd[0])
+        if nm: name_to_fn.setdefault(nm, i)
+    for s in range(sc):
+        nm = sym_s(s)
+        if nm in name_to_fn: sym_fn[s] = name_to_fn[nm]
+    for i, fd in enumerate(funcs):
+        if fd[8] & (1 << 21): # CBPIR_FN_SL_ENTRY
+            nm = sym_s(fd[0])
+            if "$" in nm:
+                base = nm.split("$", 1)[0]
+                if base in name_to_fn: sl_parent[i] = name_to_fn[base]
+    edge_off = (ctypes.c_uint32 * (fc + 1))()
+    an = CguAnalysisV1(1, fc, 0, sc, blob_addr, len(blob), flags, sym_fn, sl_parent, edge_off, None, None)
+    sigs_list, args_list, pieces_list = [], [], []
+    for fi, fd in enumerate(funcs):
+        if ((fd[8] & ((1 << 0) | (1 << 21))) != (1 << 0)) and fd[2] == CBPIR_NONE:
+            continue
+        astart = len(args_list)
+        tids = [fd[3]] + [fields[fd[4] + pi][1] for pi in range(fd[5])]
+        for tid in tids:
+            pstart = len(pieces_list)
+            if tid != CBPIR_NONE and tid < len(types) and types[tid][0] != 1:
+                w = types[tid][3] or 8
+                pieces_list.append(CAbiPieceV1(8, 1, w, 0, tid))
+                args_list.append(CAbiArgV1(0, 0, 0, 0, tid, w, w, pstart, 1))
+            else:
+                args_list.append(CAbiArgV1(0, 0, 0, 0, tid, 0, 1, pstart, 0))
+        sigs_list.append(CAbiSigV1(fi, 0, (ctypes.c_uint8 * 3)(), astart, fd[5]))
+    sigs = (CAbiSigV1 * max(1, len(sigs_list)))(*sigs_list)
+    args = (CAbiArgV1 * max(1, len(args_list)))(*args_list)
+    pieces = (CAbiPieceV1 * max(1, len(pieces_list)))(*pieces_list)
+    plan = CAbiPlanV1(1, 1, len(sigs_list), len(args_list), len(pieces_list), 0, sigs, args, pieces)
+    return an, plan, (flags, sym_fn, sl_parent, edge_off, sigs, args, pieces)
+
+
 def load_bridge():
     env_path = os.environ.get("KOVA_LLVM_BRIDGE_PATH")
     candidates = [Path(env_path)] if env_path else [
@@ -218,8 +311,10 @@ def load_bridge():
             lib = ctypes.CDLL(str(path))
             lib.kova_llvm_bridge_cgu_create.argtypes = [ctypes.POINTER(BridgeCguOptions), ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(BridgeError)]
             lib.kova_llvm_bridge_cgu_create.restype = ctypes.c_int32
-            lib.kova_llvm_bridge_cgu_lower_pir.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(BridgePirOptions), ctypes.POINTER(BridgeError)]
-            lib.kova_llvm_bridge_cgu_lower_pir.restype = ctypes.c_int32
+            lib.kova_llvm_bridge_cgu_set_c_abi_plan.argtypes = [ctypes.c_void_p, ctypes.POINTER(CAbiPlanV1), ctypes.POINTER(BridgeError)]
+            lib.kova_llvm_bridge_cgu_set_c_abi_plan.restype = ctypes.c_int32
+            lib.kova_llvm_bridge_cgu_lower_pir_analyzed.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(BridgePirOptions), ctypes.POINTER(CguAnalysisV1), ctypes.POINTER(BridgeError)]
+            lib.kova_llvm_bridge_cgu_lower_pir_analyzed.restype = ctypes.c_int32
             lib.kova_llvm_bridge_cgu_emit_ir.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(BridgeError)]
             lib.kova_llvm_bridge_cgu_emit_ir.restype = ctypes.c_int32
             lib.kova_llvm_bridge_cgu_destroy.argtypes = [ctypes.c_void_p]
@@ -245,7 +340,10 @@ def lower_blob(lib, blob: bytes, shard: list[int] | None = None) -> str:
             shard_arr = (ctypes.c_uint32 * len(shard))(*shard)
             shard_cnt = len(shard)
         pir_opts = BridgePirOptions(0, 0, 0, shard_cnt, shard_arr, b"tier_b2")
-        rc = lib.kova_llvm_bridge_cgu_lower_pir(cgu, ctypes.c_void_p(addr + pad), len(blob), ctypes.byref(pir_opts), ctypes.byref(err))
+        an, plan, _keep = _build_test_analysis_and_cabi(addr + pad, blob)
+        rc = lib.kova_llvm_bridge_cgu_set_c_abi_plan(cgu, ctypes.byref(plan), ctypes.byref(err))
+        assert rc == 0, err.message.decode()
+        rc = lib.kova_llvm_bridge_cgu_lower_pir_analyzed(cgu, ctypes.c_void_p(addr + pad), len(blob), ctypes.byref(pir_opts), ctypes.byref(an), ctypes.byref(err))
         assert rc == 0, err.message.decode()
         with tempfile.NamedTemporaryFile(suffix=".ll", delete=False) as tf:
             ir_path = tf.name
