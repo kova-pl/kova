@@ -94,7 +94,7 @@ fn pre_resolve_local_inst(result_to_local: DomainVec[u32], before: i64, ref_id: 
     return -1
 }
 
-fn pre_fold_pod(pool: CbpirInternPool, pod: CbpirPod) -> Result[(bool, bool), String] {
+fn pre_fold_pod(pool: CbpirInternPool, pod: CbpirPod, fold_checked_arith: bool) -> Result[(bool, bool), String] {
     let pstart = pre_i64(pod.insts_start)
     let plen = pre_i64(pod.insts_len)
     if plen <= 0 { return Ok((false, false)) }
@@ -266,6 +266,8 @@ fn pre_fold_pod(pool: CbpirInternPool, pod: CbpirPod) -> Result[(bool, bool), St
                             can_fold = true; folded_u = lu | ru
                         } else if op == CBPIR_OP_BIT_XOR {
                             can_fold = true; folded_u = lu ^ ru
+                        } else if !fold_checked_arith {
+                            // Retain checked ADD/SUB/MUL operations on checked-only retry.
                         } else if !is_uns {
                             // Only fold non-overflowing signed ops so checked traps behave identically!
                             if op == CBPIR_OP_ADD {
@@ -304,9 +306,9 @@ fn pre_fold_pod(pool: CbpirInternPool, pod: CbpirPod) -> Result[(bool, bool), St
                           (l_is_const || r_is_const) {
                     let cid = if r_is_const { r_ins.op0 } else { l_ins.op0 }
                     let bits = pool.consts.index_get(pre_i64(cid)).bits_or_off
-                    let zero_identity = op == CBPIR_OP_ADD || op == CBPIR_OP_BIT_OR ||
-                                        op == CBPIR_OP_BIT_XOR || (r_is_const && op == CBPIR_OP_SUB)
-                    if (bits == 0 && zero_identity) || (bits == 1 && op == CBPIR_OP_MUL) {
+                    let zero_identity = (fold_checked_arith && op == CBPIR_OP_ADD) || op == CBPIR_OP_BIT_OR ||
+                                        op == CBPIR_OP_BIT_XOR || (fold_checked_arith && r_is_const && op == CBPIR_OP_SUB)
+                    if (bits == 0 && zero_identity) || (fold_checked_arith && bits == 1 && op == CBPIR_OP_MUL) {
                         ins.opcode = CBPIR_OP_COPY
                         ins.flags = 0
                         if l_is_const { ins.op0 = ins.op1 }
@@ -326,6 +328,14 @@ fn pre_fold_pod(pool: CbpirInternPool, pod: CbpirPod) -> Result[(bool, bool), St
 }
 
 pub fn cbpir_preopt_pool(pool: CbpirInternPool) -> Result[void, String] {
+    return cbpir_preopt_pool_impl(pool, true)
+}
+
+pub fn cbpir_preopt_pool_checked(pool: CbpirInternPool) -> Result[void, String] {
+    return cbpir_preopt_pool_impl(pool, false)
+}
+
+fn cbpir_preopt_pool_impl(pool: CbpirInternPool, fold_checked_arith: bool) -> Result[void, String] {
     let fn_count = pool.funcs.len()
     if fn_count == 0 { return Ok(void) }
 
@@ -356,7 +366,7 @@ pub fn cbpir_preopt_pool(pool: CbpirInternPool) -> Result[void, String] {
         if fd.pod_index != CBPIR_NONE && pre_i64(fd.pod_index) < pool.pods.len() &&
            (fd.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) == 0 {
             let pod = pool.pods.index_get(pre_i64(fd.pod_index))
-            let (is_recursive, is_cold_slow) = pre_fold_pod(pool, pod)?
+            let (is_recursive, is_cold_slow) = pre_fold_pod(pool, pod, fold_checked_arith)?
             let nm = pool.sym_str(fd.name_sym)
             let is_main = nm == "main" || fd.export_sym != CBPIR_NONE
             if !is_main && (fd.flags & explicit_mask) == 0 {

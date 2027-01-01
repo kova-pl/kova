@@ -437,6 +437,10 @@ bool PirLowerer::emit_slice_len(FnCtx& fctx, const PirVal& val, PirVal& out, std
     }
     (void)fctx;
     (void)err;
+    if (val.v->getType()->isArrayTy()) {
+        out = {llvm::ConstantInt::get(i64_ty, val.v->getType()->getArrayNumElements()), CBPIR_NONE, 0};
+        return true;
+    }
     if (val.v->getType()->isStructTy() && val.v->getType()->getStructNumElements() >= 2u) {
         auto* len = builder_.CreateExtractValue(val.v, {1u});
         if (len->getType() != i64_ty) len = builder_.CreateZExt(len, i64_ty);

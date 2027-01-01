@@ -93,7 +93,6 @@ impl EvidenceTrace {
                 let at = builtin.to[i64](pod.insts_start) + i
                 let ins = pool.insts.index_get(at)
                 let kind = cbpir_removed_operation(ins)
-                let id = f"{fid}/{i}"
                 let mut check = if kind == "" { check_kind(ins) } else { kind }
                 let mut original = at
                 if phase == 5 {
@@ -105,6 +104,11 @@ impl EvidenceTrace {
                             let branch = pool.insts.index_get(at + 1)
                             if (ins.flags & CBPIR_IF_UNSIGNED) == 0 || branch.opcode != CBPIR_OP_BRANCH ||
                                branch.op0 != ins.result_id || branch.op1 == branch.op2 { return Err("invalid bounds branch") }
+                        } else if expected == "option.some" && (ins.opcode == CBPIR_OP_NE || ins.opcode == CBPIR_OP_EXTRACT) {
+                            if i + 1 >= builtin.to[i64](pod.insts_len) { return Err("missing option branch") }
+                            let branch = pool.insts.index_get(at + 1)
+                            if branch.opcode != CBPIR_OP_BRANCH || branch.op0 != ins.result_id ||
+                               branch.op1 == branch.op2 { return Err("invalid option branch") }
                         } else if expected != check && expected != "update." + check {
                             return Err("split check kind mismatch")
                         }
@@ -113,6 +117,7 @@ impl EvidenceTrace {
                     }
                 }
                 if check == "" { continue }
+                let id = f"{fid}/{i}"
                 // The structured passes preserve local indices. Admission
                 // can omit a fallback subtree and splitting moves the body
                 // into a resume function. Compare multiplicity at those joins.
@@ -125,9 +130,8 @@ impl EvidenceTrace {
                 }
                 // The splitter appends raw pods and retains the structured rows.
                 // Join transformed operations to the exact pre-split instruction.
-                let linked = check == "index" || starts_with(check, "update.")
-                let split_key = f"split/{original}/{check}"
-                let source = if phase == 5 && linked { split_key }
+                let linked = check == "index" || check == "option.some" || starts_with(check, "update.")
+                let source = if phase == 5 && linked { f"split/{original}/{check}" }
                     else if phase == 1 || phase == 5 { parent + suffix } else { id + "/" + check }
                 let prior = self.checked.get(source) ?? 0
                 if !clone && prior > 0 {
@@ -135,7 +139,7 @@ impl EvidenceTrace {
                     else { let _ = self.checked.insert(source, prior - 1) }
                 }
                 if kind == "" {
-                    let key = if phase == 4 && linked { split_key }
+                    let key = if phase == 4 && linked { f"split/{original}/{check}" }
                         else if phase == 0 || phase == 4 { symbol + suffix } else { id + "/" + check }
                     let _ = next.insert(key, (next.get(key) ?? 0) + 1)
                     continue

@@ -19,11 +19,13 @@ import stage1.pir.optimization_evidence.{EvidenceTrace, RemovedOperation}
 import stage1.verify.proof_admission.{prepare_snapshot}
 import stage1.verify.proof_api
 import stage1.storage.map.{DomainMap}
+import stage1.storage.region.{ScopeArena, REGION_BUDGET_PACKAGE}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.bytes.{DomainBytes, domain_byte_string}
+import std.bytes.bytesize.{ByteSize}
 import std.collections.{Vec}
 import std.crypto.{blake3_hex, blake3_hex_bytes}
-import std.text.{byte_len, byte_slice, starts_with, find_byte_offset}
+import std.text.{byte_len, byte_slice, copy_string, starts_with, find_byte_offset}
 import std.fmt.{Buf}
 
 pub struct ArtifactEvidence {
@@ -129,10 +131,73 @@ fn native_rows(blob: DomainBytes, triple: String, entry: bool,
     return Ok(digest)
 }
 
+fn copy_evidence_row(r: OptimizationEvidenceRow) -> OptimizationEvidenceRow {
+    return OptimizationEvidenceRow {
+        build_id: copy_string(r.build_id),
+        code_epoch: copy_string(r.code_epoch),
+        concrete_fn_id: copy_string(r.concrete_fn_id),
+        operation_id: copy_string(r.operation_id),
+        original_check: r.original_check,
+        justification_kind: r.justification_kind,
+        proof_vc_key: copy_string(r.proof_vc_key),
+        cert_digest: copy_string(r.cert_digest),
+        assumption_digest: copy_string(r.assumption_digest),
+        opt_kind: copy_string(r.opt_kind),
+        backend: copy_string(r.backend),
+        tv_coverage: r.tv_coverage,
+        site_key: copy_string(r.site_key),
+        function_key: copy_string(r.function_key),
+        entry_authority_digest: copy_string(r.entry_authority_digest),
+        original_pod_digest: copy_string(r.original_pod_digest),
+        transformed_pod_digest: copy_string(r.transformed_pod_digest),
+        cbpir_function_id: r.cbpir_function_id,
+        cbpir_instruction_id: r.cbpir_instruction_id,
+        emitted_operation_id: copy_string(r.emitted_operation_id),
+        target_abi_digest: copy_string(r.target_abi_digest),
+        backend_location: copy_string(r.backend_location),
+        validation_receipt_digest: copy_string(r.validation_receipt_digest),
+    }
+}
+
 // Append only after all comparisons succeed. Failed attempts cannot leak
-// provisional rows into a checked retry.
+// provisional rows into a checked retry. Run per-package lowering/snapshot
+// scratch inside a dedicated ScopeArena so multi-package builds reclaim memory.
 pub fn artifact_collect(mut evidence: ArtifactEvidence, db: QueryDb, pid: u32, opts: LilLowerOptions,
                         direct: bool, native_target: String) -> Result[void, String] {
+    let idx = qdb_i64(pid)
+    let he = db.pkg_hirs.index_get(idx)
+    let art = db.pkg_artifacts.index_get(idx)
+    if !he.has_hir || !art.has_artifact || he.error_count != 0 { return Err("missing evidence inputs") }
+    he.hir.warm_method_index()
+    let budget: u64 = if he.hir.exprs.len() > 100000 { 3 * REGION_BUDGET_PACKAGE } else { REGION_BUDGET_PACKAGE }
+    let ev_region = ScopeArena.new_package_with_budget("artifact.evidence", ByteSize.b(budget))
+    let mut staged = ArtifactEvidence.new()
+    defer staged.drop()
+    staged.abi = evidence.abi
+    staged.target = evidence.target
+    let res = with (mem: ev_region.mgr()) {
+        artifact_collect_inner(mut staged, db, pid, opts, direct, native_target)
+    }
+    match res {
+        Err(msg) => { return Err(copy_string(msg)) }
+        Ok(_) => {}
+    }
+    if staged.rows.len() > 0 {
+        evidence.abi = copy_string(staged.abi)
+        evidence.target = copy_string(staged.target)
+    }
+    evidence.removals += staged.removals
+    for o in staged.objects { evidence.objects.push(copy_string(o)) }
+    for r in staged.rows { evidence.rows.push(copy_evidence_row(r)) }
+    for p in staged.plans { evidence.plans.push(copy_string(p)) }
+    for inp in staged.inputs { evidence.inputs.push(copy_string(inp)) }
+    for out in staged.outputs { evidence.outputs.push(copy_string(out)) }
+    for ph in staged.phases { evidence.phases.push(copy_string(ph)) }
+    return Ok(void)
+}
+
+fn artifact_collect_inner(mut evidence: ArtifactEvidence, db: QueryDb, pid: u32, opts: LilLowerOptions,
+                          direct: bool, native_target: String) -> Result[void, String] {
     let idx = qdb_i64(pid)
     let he = db.pkg_hirs.index_get(idx)
     let art = db.pkg_artifacts.index_get(idx)

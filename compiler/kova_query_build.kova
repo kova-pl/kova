@@ -4659,6 +4659,8 @@ fn qbuild_persist_and_audit_coherence(db: QueryDb, graph: QbuildGraphInfo) -> Re
     defer defining_idx.drop()
     let all_recs = DomainVec[SivImplRecord].new()
     defer all_recs.drop()
+    let updated_exports = DomainMap[u32, u64].new()
+    defer updated_exports.drop()
     let mut has_any_ext = false
     for pid_u32 in graph.topo_order {
         let pid = qdb_i64(pid_u32)
@@ -4731,6 +4733,7 @@ fn qbuild_persist_and_audit_coherence(db: QueryDb, graph: QbuildGraphInfo) -> Re
                     pe.meta.value_digest = new_digest
                     let mut pes = db.pkg_exports
                     pes.index_set(pid, pe)
+                    let _ = updated_exports.insert(pid_u32, new_digest)
                 }
             }
             for lr in local_recs {
@@ -4754,6 +4757,46 @@ fn qbuild_persist_and_audit_coherence(db: QueryDb, graph: QbuildGraphInfo) -> Re
                     defining_recs.push(rec_dec)
                 }
                 all_recs.push(rec_dec)
+            }
+        }
+    }
+    if !updated_exports.is_empty() {
+        for p_idx in 0..db.pkgs.len() {
+            if p_idx < db.pkg_exports.len() && db.pkg_exports.index_get(p_idx).has_exports {
+                let mut pe_deps = db.pkg_exports.index_get(p_idx).meta.deps
+                for di in 0..pe_deps.len() {
+                    let mut dep = pe_deps.index_get(di)
+                    if dep.key.kind == QK_PKG_EXPORTS {
+                        if let Some(nd) = updated_exports.get(dep.key.id) {
+                            dep.digest = nd
+                            pe_deps.index_set(di, dep)
+                        }
+                    }
+                }
+            }
+            if p_idx < db.pkg_hirs.len() && db.pkg_hirs.index_get(p_idx).has_hir {
+                let mut he_deps = db.pkg_hirs.index_get(p_idx).meta.deps
+                for di in 0..he_deps.len() {
+                    let mut dep = he_deps.index_get(di)
+                    if dep.key.kind == QK_PKG_EXPORTS {
+                        if let Some(nd) = updated_exports.get(dep.key.id) {
+                            dep.digest = nd
+                            he_deps.index_set(di, dep)
+                        }
+                    }
+                }
+            }
+            if p_idx < db.pkg_artifacts.len() && db.pkg_artifacts.index_get(p_idx).has_artifact {
+                let mut ae_deps = db.pkg_artifacts.index_get(p_idx).meta.deps
+                for di in 0..ae_deps.len() {
+                    let mut dep = ae_deps.index_get(di)
+                    if dep.key.kind == QK_PKG_EXPORTS {
+                        if let Some(nd) = updated_exports.get(dep.key.id) {
+                            dep.digest = nd
+                            ae_deps.index_set(di, dep)
+                        }
+                    }
+                }
             }
         }
     }
@@ -5996,7 +6039,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                 let _ = stage1_stderr("PCO: solver unavailable, retaining checks\n")
                 for pid in graph.user_pkg_ids {
                     if qbuild_is_sysroot_pkg(db, pid) { continue }
-                    let _ = build_prove_package(db, pid, "") catch err { return qbuild_err(err) }
+                    let _ = db.publish_verified_proof_bundle(pid, "")
+                    let _ = db.query_pkg_artifact(pid) catch err { return qbuild_err(err) }
                 }
             }
         } else if let Some(initial) = proof_env {

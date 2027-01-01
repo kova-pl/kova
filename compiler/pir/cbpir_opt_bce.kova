@@ -53,7 +53,7 @@ import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.region.{ScopeArena}
 import stage1.storage.vec.{DomainVec}
-import std.text.{byte_at, byte_len, byte_slice, starts_with}
+import std.text.{byte_at, byte_len, byte_slice, copy_string, starts_with}
 
 const OB_TERM_NONE: u8 = 0
 const OB_TERM_SYM: u8 = 1
@@ -3006,11 +3006,26 @@ pub fn cbpir_opt_bce_pool(pool: CbpirInternPool) -> Result[void, String] {
     let mut fi: i64 = 0
     while fi < pool.pods.len() {
         let pod = pool.pods.index_get(fi)
+        let saved_certs = pool.check_certificates
         // Reclaim per-pod effect-scan DomainMap/DomainVec scratch immediately
         // instead of stranding ~2.3 GiB in qdag.cbpir.encode on large packages.
+        // Keep `pool.check_certificates` out of `pod_region` so map growth
+        // never allocates buffers inside the transient pass arena.
         let pod_region = ScopeArena.new_pass("cbpir.opt_bce.pod")
-        with (mem: pod_region.mgr()) {
-            ob_pass_pod(pool, pod, tls_syms)
+        let pod_certs = with (mem: pod_region.mgr()) {
+            let local_certs = DomainMap[i64, String].new()
+            let mut p = pool
+            p.check_certificates = local_certs
+            ob_pass_pod(p, pod, tls_syms)
+            local_certs
+        }
+        // Evacuate newly generated RangeBCE certificates into `saved_certs`
+        // under the outer allocator before `pod_region` drops.
+        let mut ci: i64 = 0
+        while ci < pod_certs.iter_len() {
+            let ent = pod_certs.iter_get(ci)
+            let _ = saved_certs.insert(ent.key, copy_string(ent.value))
+            ci += 1
         }
         fi += 1
     }
