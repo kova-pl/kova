@@ -28,6 +28,7 @@ pub const EXP_IMPL: u32 = 32
 pub const EXP_EXTERN: u32 = 64
 pub const EXP_HAS_BODY: u32 = 128
 pub const EXP_DUPLICATE_CONFLICT: u32 = 256
+pub const EXP_RECOVERED: u32 = 512
 
 pub const NS_VALUE: u8 = 0
 pub const NS_TYPE: u8 = 1
@@ -81,6 +82,7 @@ pub struct DefEntry {
     pub has_body: bool,
     pub shape_digest: [32]u8,
     pub body_digest: [32]u8,
+    pub recovered: bool,
     pub is_duplicate: bool,
     pub duplicate_slot: u32,
 }
@@ -140,7 +142,9 @@ fn decl_namespace(kind: u8) -> u8 {
 @no_suspend
 fn compute_export_mask(d: DeclOutline) -> u32 {
     let mut mask: u32 = EXP_NONE
-    if d.visibility == VIS_PUBLIC {
+    if d.recovered {
+        mask = mask | EXP_RECOVERED
+    } else if d.visibility == VIS_PUBLIC {
         mask = mask | EXP_PUBLIC
     } else if d.visibility == VIS_PACKAGE {
         mask = mask | EXP_PACKAGE
@@ -289,6 +293,7 @@ impl DefIndex {
                 has_body: d.has_body,
                 shape_digest: d.shape_digest,
                 body_digest: d.body_digest,
+                recovered: d.recovered,
                 is_duplicate: is_dup,
                 duplicate_slot: dup_slot,
             })
@@ -300,11 +305,17 @@ impl DefIndex {
 
     pub fn recompute_name_set_digest(mut self) -> [32]u8 {
         let es = self.entries.as_slice()
+        let mut trusted_count: u32 = 0
+        for i in 0..es.len() {
+            if es[i].visibility != VIS_PRIVATE && !es[i].is_duplicate && !es[i].recovered {
+                trusted_count += 1
+            }
+        }
         let mut buf = Vec[u8].new()
         push_str_framed(mut buf, "kova.name-set.v2")
-        push_u32_le(mut buf, builtin.truncate[u32](es.len()))
+        push_u32_le(mut buf, trusted_count)
         for i in 0..es.len() {
-            if es[i].visibility != VIS_PRIVATE && !es[i].is_duplicate {
+            if es[i].visibility != VIS_PRIVATE && !es[i].is_duplicate && !es[i].recovered {
                 for b in 0..32 {
                     buf.push(es[i].key.path[b])
                 }
@@ -319,7 +330,7 @@ impl DefIndex {
     pub fn find_by_name(self, namespace_tag: u8, name: String) -> Option[u32] {
         let es = self.entries.as_slice()
         for i in 0..es.len() {
-            if es[i].namespace_tag == namespace_tag && str_eq(es[i].name, name) && !es[i].is_duplicate {
+            if es[i].namespace_tag == namespace_tag && str_eq(es[i].name, name) && !es[i].is_duplicate && !es[i].recovered {
                 return Some(es[i].def_id)
             }
         }

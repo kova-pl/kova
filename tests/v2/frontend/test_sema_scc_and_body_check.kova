@@ -6,25 +6,25 @@ import std.collections.{Vec}
 import std.io.{println}
 import v2.syntax.outline.{scan_file_outline}
 import v2.sema.def_index.{
-    DefIndex, make_pkg_key, stable_def_key_eq,
-    EXP_PUBLIC, EXP_VALUE_NS, EXP_TYPE_NS, EXP_DUPLICATE_CONFLICT,
+    DefIndex, make_pkg_key, stable_def_key_eq, digest_eq,
+    EXP_PUBLIC, EXP_VALUE_NS, EXP_TYPE_NS, EXP_DUPLICATE_CONFLICT, EXP_RECOVERED,
     NS_VALUE, NS_TYPE,
 }
 import v2.sema.effect_scc.{
-    EffectContract, EffectGraph, EffectTerm,
+    CallbackActual, EffectContract, EffectGraph, EffectTerm,
     FX_BOTTOM, FX_IO, FX_IMPURE, FX_ALLOC, FX_SUSPEND, FX_PANIC, FX_TOP,
-    FORBID_PURE, normalize_effects, instantiate_callback_term,
+    FORBID_PURE, FORBID_NO_ALLOC, normalize_effects, instantiate_callback_term,
     solve_effect_sccs,
 }
 import v2.sema.body_checker.{
     BodyCheckInput, CheckOp, PlaceTable, check_definition_body,
-    ALIAS_EQUAL, ALIAS_DISJOINT, ALIAS_OVERLAP,
+    ALIAS_EQUAL, ALIAS_DISJOINT, ALIAS_OVERLAP, ALIAS_UNKNOWN,
     TY_I64, TY_BOOL, TY_VOID, TY_UNIQUE_HANDLE,
     OP_INIT, OP_READ, OP_WRITE, OP_MOVE, OP_BORROW_SHARED, OP_BORROW_EXCL,
     OP_END_LOAN, OP_DROP, OP_CALL, OP_RETURN, OP_EFFECT,
     CODE_TYPE_MISMATCH, CODE_USE_AFTER_MOVE, CODE_USE_UNINIT,
     CODE_MOVE_WHILE_LOANED, CODE_LOAN_CONFLICT, CODE_WRITE_WHILE_LOANED,
-    CODE_DOUBLE_DROP,
+    CODE_DOUBLE_DROP, CODE_DROP_WHILE_LOANED, CODE_USE_PARTIALLY_MOVED,
 }
 
 fn test_def_index_stability_and_duplicates() -> void {
@@ -68,6 +68,45 @@ fn test_def_index_stability_and_duplicates() -> void {
     let _ = dup_idx.add_file_outline(2, "src/dup.kova", dup_src.as_bytes(), move dup_o)
     assert_eq(dup_idx.duplicate_count, 1)
     assert((dup_idx.entries.as_slice()[1].export_mask & EXP_DUPLICATE_CONFLICT) != 0)
+
+    // [Astra R1 #6] Recovered / malformed declarations MUST be excluded from trusted exports,
+    // name_set_digest, and find_by_name!
+    let base_src = "pub fn good() -> void {}\n"
+    let base_o = scan_file_outline(base_src.as_bytes())
+    let mut base_idx = DefIndex.new(pkg)
+    let _ = base_idx.add_file_outline(3, "src/rec.kova", base_src.as_bytes(), move base_o)
+
+    let bad_src = "pub fn good() -> void {}\npub fn broken() -> void { let x = 1\n"
+    let bad_o = scan_file_outline(bad_src.as_bytes())
+    assert(!bad_o.complete)
+    let mut bad_idx = DefIndex.new(pkg)
+    let _ = bad_idx.add_file_outline(3, "src/rec.kova", bad_src.as_bytes(), move bad_o)
+    assert_eq(bad_idx.entries.len(), 2)
+    assert(bad_idx.entries.as_slice()[1].recovered)
+    assert((bad_idx.entries.as_slice()[1].export_mask & EXP_RECOVERED) != 0)
+    assert((bad_idx.entries.as_slice()[1].export_mask & EXP_PUBLIC) == 0)
+    assert(bad_idx.find_by_name(NS_VALUE, "broken").is_none())
+    assert(bad_idx.find_by_name(NS_VALUE, "good").is_some())
+    assert(digest_eq(base_idx.name_set_digest, bad_idx.name_set_digest))
+
+    // Unbalanced attribute paren leaves file incomplete and never exports BadAttr
+    let attr_bad = "@derive(Eq\npub struct BadAttr { x: i64 }\n"
+    let attr_o = scan_file_outline(attr_bad.as_bytes())
+    assert(!attr_o.complete)
+    let mut attr_idx = DefIndex.new(pkg)
+    let _ = attr_idx.add_file_outline(4, "src/attr.kova", attr_bad.as_bytes(), move attr_o)
+    assert(attr_idx.find_by_name(NS_TYPE, "BadAttr").is_none())
+
+    // Unclosed struct body also marks entry recovered and excludes from trusted exports
+    let struct_bad = "pub struct BadStruct { x: i64\n"
+    let struct_o = scan_file_outline(struct_bad.as_bytes())
+    let mut struct_idx = DefIndex.new(pkg)
+    let _ = struct_idx.add_file_outline(5, "src/bad_struct.kova", struct_bad.as_bytes(), move struct_o)
+    assert_eq(struct_idx.entries.len(), 1)
+    assert(struct_idx.entries.as_slice()[0].recovered)
+    assert((struct_idx.entries.as_slice()[0].export_mask & EXP_RECOVERED) != 0)
+    assert((struct_idx.entries.as_slice()[0].export_mask & EXP_PUBLIC) == 0)
+    assert(struct_idx.find_by_name(NS_TYPE, "BadStruct").is_none())
 }
 
 fn test_effect_scc_edge_deletion_and_deep_chain() -> void {
@@ -143,6 +182,66 @@ fn test_effect_scc_edge_deletion_and_deep_chain() -> void {
     let dr = solve_effect_sccs(deep)
     assert_eq(dr.scc_count, 1000)
     assert_eq(dr.inferred.as_slice()[0].unconditional, FX_ALLOC | FX_SUSPEND)
+
+    // [Astra R1 #5] Callback substitution inside Tarjan SCC (inter-SCC, concrete, formal, intra-SCC)
+    let mut cbg = EffectGraph.new()
+    let hof = cbg.add_node(EffectTerm.from_callback_param(0, FX_TOP), EffectContract.unconstrained())
+    let cb_alloc = cbg.add_node(EffectTerm.concrete(FX_ALLOC), EffectContract.unconstrained())
+    let caller_node_cb = cbg.add_node(EffectTerm.bottom(), EffectContract.unconstrained())
+    let caller_conc_cb = cbg.add_node(EffectTerm.bottom(), EffectContract.unconstrained())
+    let caller_fwd_bad = cbg.add_node(EffectTerm.bottom(), EffectContract.with_forbidden(FORBID_NO_ALLOC))
+    let caller_fwd_ok = cbg.add_node(EffectTerm.bottom(), EffectContract.with_forbidden_and_effects_of(FORBID_NO_ALLOC, 1))
+    let mut b_node = Vec[CallbackActual].new()
+    b_node.push(CallbackActual.node(0, cb_alloc))
+    let _ = cbg.add_edge_with_callbacks(caller_node_cb, hof, b_node.as_slice())
+    let mut b_conc = Vec[CallbackActual].new()
+    b_conc.push(CallbackActual.concrete(0, FX_IO))
+    let _ = cbg.add_edge_with_callbacks(caller_conc_cb, hof, b_conc.as_slice())
+    let mut b_fwd = Vec[CallbackActual].new()
+    b_fwd.push(CallbackActual.formal(0, 0))
+    let _ = cbg.add_edge_with_callbacks(caller_fwd_bad, hof, b_fwd.as_slice())
+    let _ = cbg.add_edge_with_callbacks(caller_fwd_ok, hof, b_fwd.as_slice())
+    let cbr = solve_effect_sccs(cbg)
+    // hof stays purely symbolic (no unconditional taint!)
+    assert_eq(cbr.inferred.as_slice()[builtin.to[i64](hof)].unconditional, FX_BOTTOM)
+    assert_eq(cbr.inferred.as_slice()[builtin.to[i64](caller_node_cb)].unconditional, FX_ALLOC)
+    assert_eq(cbr.inferred.as_slice()[builtin.to[i64](caller_conc_cb)].unconditional, FX_IO | FX_IMPURE)
+    assert_eq(cbr.inferred.as_slice()[builtin.to[i64](caller_fwd_bad)].unconditional, FX_BOTTOM)
+    assert((cbr.inferred.as_slice()[builtin.to[i64](caller_fwd_bad)].callback_dependencies[2] & 1) != 0)
+    // caller_fwd_bad violates FORBID_NO_ALLOC symbolically (no @effects_of(0)); caller_fwd_ok passes!
+    assert_eq(cbr.violations.len(), 1)
+    assert_eq(cbr.violations.as_slice()[0].node, caller_fwd_bad)
+    assert((cbr.violations.as_slice()[0].symbolic_violation & 1) != 0)
+
+    // Intra-SCC callback substitution: r_a calls r_b passing formal 0, r_b calls r_a passing concrete FX_SUSPEND
+    let mut scb = EffectGraph.new()
+    let r_a = scb.add_node(EffectTerm.from_callback_param(0, FX_SUSPEND), EffectContract.unconstrained())
+    let r_b = scb.add_node(EffectTerm.bottom(), EffectContract.unconstrained())
+    let mut sb = Vec[CallbackActual].new()
+    sb.push(CallbackActual.concrete(0, FX_SUSPEND))
+    let _ = scb.add_edge_with_callbacks(r_b, r_a, sb.as_slice())
+    let _ = scb.add_edge(r_a, r_b)
+    let scbr = solve_effect_sccs(scb)
+    assert_eq(scbr.inferred.as_slice()[builtin.to[i64](r_b)].unconditional, FX_SUSPEND)
+    assert_eq(scbr.inferred.as_slice()[builtin.to[i64](r_a)].unconditional, FX_SUSPEND)
+
+    // [Astra R1 #9] Shortest causal effect witness avoids self-loop & long detour, ties by stable_key!
+    let mut wg = EffectGraph.new()
+    let w_a = wg.add_node_with_key(EffectTerm.bottom(), EffectContract.with_forbidden(FORBID_NO_ALLOC), 10)
+    let w_b = wg.add_node_with_key(EffectTerm.bottom(), EffectContract.unconstrained(), 20)
+    let w_c = wg.add_node_with_key(EffectTerm.concrete(FX_ALLOC), EffectContract.unconstrained(), 30)
+    let w_d = wg.add_node_with_key(EffectTerm.concrete(FX_ALLOC), EffectContract.unconstrained(), 5) // dist 1, lower key!
+    let w_e = wg.add_node_with_key(EffectTerm.concrete(FX_ALLOC), EffectContract.unconstrained(), 15) // dist 1, higher key
+    let _ = wg.add_edge(w_a, w_a) // self-loop decoy inserted first
+    let _ = wg.add_edge(w_a, w_b) // dist 2 path A -> B -> C
+    let _ = wg.add_edge(w_b, w_c)
+    let _ = wg.add_edge(w_a, w_e) // dist 1, key 15
+    let _ = wg.add_edge(w_a, w_d) // dist 1, key 5 -> MUST win!
+    let wr = solve_effect_sccs(wg)
+    assert_eq(wr.violations.len(), 1)
+    assert_eq(wr.violations.as_slice()[0].node, w_a)
+    assert_eq(wr.violations.as_slice()[0].witness_callee, w_d)
+    assert_eq(wr.violations.as_slice()[0].witness_distance, 1)
 }
 
 fn test_isolated_body_checker() -> void {
@@ -221,6 +320,97 @@ fn test_isolated_body_checker() -> void {
     assert_eq(ds[4].code.number, CODE_USE_AFTER_MOVE)
     assert_eq(ds[5].code.number, CODE_DOUBLE_DROP)
     assert_eq(ds[6].code.number, CODE_TYPE_MISMATCH)
+
+    // 3. [Astra R1 #1] Drop while actively borrowed -> CODE_DROP_WHILE_LOANED (rejects drop, keeps loan alive)
+    let mut dplaces = PlaceTable.new()
+    let dp = dplaces.add_root(0, TY_UNIQUE_HANDLE)
+    let mut dops = Vec[CheckOp].new()
+    dops.push(CheckOp { kind: OP_INIT, place_id: dp, ty: TY_UNIQUE_HANDLE, aux: 0, byte_offset: 1 })
+    dops.push(CheckOp { kind: OP_BORROW_SHARED, place_id: dp, ty: TY_UNIQUE_HANDLE, aux: 0, byte_offset: 2 })
+    dops.push(CheckOp { kind: OP_DROP, place_id: dp, ty: TY_UNIQUE_HANDLE, aux: 0, byte_offset: 3 }) // CODE_DROP_WHILE_LOANED
+    dops.push(CheckOp { kind: OP_END_LOAN, place_id: dp, ty: TY_VOID, aux: 0, byte_offset: 4 })
+    dops.push(CheckOp { kind: OP_DROP, place_id: dp, ty: TY_UNIQUE_HANDLE, aux: 0, byte_offset: 5 }) // Now valid!
+    let dres = check_definition_body(BodyCheckInput {
+        def_id: 9, file_id: 1, declared_ret_type: TY_VOID, local_count: 1,
+        places: move dplaces, ops: move dops,
+    })
+    assert(!dres.ok)
+    assert_eq(dres.diagnostics.len(), 1)
+    assert_eq(dres.diagnostics.as_slice()[0].code.number, CODE_DROP_WHILE_LOANED)
+    assert_eq(dres.loan_conflicts.len(), 1)
+    assert_eq(dres.loan_conflicts.as_slice()[0].code, CODE_DROP_WHILE_LOANED)
+
+    // 4. [Astra R1 #2] Borrowing uninitialized or moved storage fails WITHOUT mutating loan state
+    let mut bmplaces = PlaceTable.new()
+    let bm = bmplaces.add_root(0, TY_UNIQUE_HANDLE)
+    let mut bmops = Vec[CheckOp].new()
+    bmops.push(CheckOp { kind: OP_BORROW_SHARED, place_id: bm, ty: TY_UNIQUE_HANDLE, aux: 0, byte_offset: 1 }) // CODE_USE_UNINIT
+    bmops.push(CheckOp { kind: OP_INIT, place_id: bm, ty: TY_UNIQUE_HANDLE, aux: 0, byte_offset: 2 })
+    // Since the rejected borrow above did NOT register a loan, moving bm right now has ZERO loan conflict!
+    bmops.push(CheckOp { kind: OP_MOVE, place_id: bm, ty: TY_UNIQUE_HANDLE, aux: 0, byte_offset: 3 })
+    bmops.push(CheckOp { kind: OP_BORROW_EXCL, place_id: bm, ty: TY_UNIQUE_HANDLE, aux: 0, byte_offset: 4 }) // CODE_USE_AFTER_MOVE
+    let bmres = check_definition_body(BodyCheckInput {
+        def_id: 10, file_id: 1, declared_ret_type: TY_VOID, local_count: 1,
+        places: move bmplaces, ops: move bmops,
+    })
+    assert(!bmres.ok)
+    assert_eq(bmres.loan_conflicts.len(), 0)
+    assert_eq(bmres.diagnostics.len(), 2)
+    assert_eq(bmres.diagnostics.as_slice()[0].code.number, CODE_USE_UNINIT)
+    assert_eq(bmres.diagnostics.as_slice()[1].code.number, CODE_USE_AFTER_MOVE)
+
+    // 5. [Astra R1 #3] Partial move propagation (child -> parent partial; parent -> child moved; reinit clears!)
+    let mut pmplaces = PlaceTable.new()
+    let pm_root = pmplaces.add_root(0, TY_UNIQUE_HANDLE)
+    let pm_f0 = pmplaces.add_field(pm_root, 0, TY_UNIQUE_HANDLE)
+    let pm_f1 = pmplaces.add_field(pm_root, 1, TY_I64)
+    let mut pmops = Vec[CheckOp].new()
+    pmops.push(CheckOp { kind: OP_INIT, place_id: pm_root, ty: TY_UNIQUE_HANDLE, aux: 0, byte_offset: 1 })
+    pmops.push(CheckOp { kind: OP_MOVE, place_id: pm_f0, ty: TY_UNIQUE_HANDLE, aux: 0, byte_offset: 2 })
+    pmops.push(CheckOp { kind: OP_READ, place_id: pm_f1, ty: TY_I64, aux: 0, byte_offset: 3 })            // sibling OK!
+    pmops.push(CheckOp { kind: OP_READ, place_id: pm_root, ty: TY_UNIQUE_HANDLE, aux: 0, byte_offset: 4 }) // CODE_USE_PARTIALLY_MOVED
+    pmops.push(CheckOp { kind: OP_WRITE, place_id: pm_f0, ty: TY_UNIQUE_HANDLE, aux: 0, byte_offset: 5 })  // reinit clears partial!
+    pmops.push(CheckOp { kind: OP_READ, place_id: pm_root, ty: TY_UNIQUE_HANDLE, aux: 0, byte_offset: 6 }) // OK again!
+    pmops.push(CheckOp { kind: OP_MOVE, place_id: pm_root, ty: TY_UNIQUE_HANDLE, aux: 0, byte_offset: 7 })
+    pmops.push(CheckOp { kind: OP_READ, place_id: pm_f1, ty: TY_I64, aux: 0, byte_offset: 8 })            // CODE_USE_AFTER_MOVE!
+    let pmres = check_definition_body(BodyCheckInput {
+        def_id: 11, file_id: 1, declared_ret_type: TY_VOID, local_count: 1,
+        places: move pmplaces, ops: move pmops,
+    })
+    assert(!pmres.ok)
+    assert_eq(pmres.diagnostics.len(), 2)
+    assert_eq(pmres.diagnostics.as_slice()[0].code.number, CODE_USE_PARTIALLY_MOVED)
+    assert_eq(pmres.diagnostics.as_slice()[1].code.number, CODE_USE_AFTER_MOVE)
+
+    // 6. [Astra R1 #4] Provenance-based disjointness (unknown provenance -> ALIAS_UNKNOWN; distinct non-zero -> ALIAS_DISJOINT)
+    let mut prplaces = PlaceTable.new()
+    let u0 = prplaces.add_root(0, TY_I64)                        // provenance 0 (unknown)
+    let u1 = prplaces.add_root(1, TY_I64)                        // provenance 0 (unknown)
+    let p0 = prplaces.add_root_with_provenance(2, TY_I64, 100)   // proven backing #100
+    let p1 = prplaces.add_root_with_provenance(3, TY_I64, 200)   // proven backing #200
+    let p2 = prplaces.add_root_with_provenance(4, TY_I64, 100)   // same backing #100
+    assert_eq(prplaces.compare_places(u0, u1), ALIAS_UNKNOWN)
+    assert_eq(prplaces.compare_places(p0, p1), ALIAS_DISJOINT)
+    assert_eq(prplaces.compare_places(p0, p2), ALIAS_UNKNOWN)
+    assert_eq(prplaces.compare_places(u0, p0), ALIAS_UNKNOWN)
+
+    // Unknown provenance conservatively triggers loan conflict; distinct proven backing does NOT!
+    let mut props = Vec[CheckOp].new()
+    props.push(CheckOp { kind: OP_INIT, place_id: u0, ty: TY_I64, aux: 0, byte_offset: 1 })
+    props.push(CheckOp { kind: OP_INIT, place_id: u1, ty: TY_I64, aux: 0, byte_offset: 2 })
+    props.push(CheckOp { kind: OP_BORROW_EXCL, place_id: u0, ty: TY_I64, aux: 0, byte_offset: 3 })
+    props.push(CheckOp { kind: OP_BORROW_EXCL, place_id: u1, ty: TY_I64, aux: 0, byte_offset: 4 }) // conflict (ALIAS_UNKNOWN)
+    props.push(CheckOp { kind: OP_END_LOAN, place_id: u0, ty: TY_VOID, aux: 0, byte_offset: 4 })   // end u0's unknown-provenance loan
+    props.push(CheckOp { kind: OP_INIT, place_id: p0, ty: TY_I64, aux: 0, byte_offset: 5 })
+    props.push(CheckOp { kind: OP_INIT, place_id: p1, ty: TY_I64, aux: 0, byte_offset: 6 })
+    props.push(CheckOp { kind: OP_BORROW_EXCL, place_id: p0, ty: TY_I64, aux: 0, byte_offset: 7 })
+    props.push(CheckOp { kind: OP_BORROW_EXCL, place_id: p1, ty: TY_I64, aux: 0, byte_offset: 8 }) // OK (distinct backing!)
+    let prres = check_definition_body(BodyCheckInput {
+        def_id: 12, file_id: 1, declared_ret_type: TY_VOID, local_count: 5,
+        places: move prplaces, ops: move props,
+    })
+    assert_eq(prres.loan_conflicts.len(), 1)
+    assert_eq(prres.loan_conflicts.as_slice()[0].place_id, u1)
 }
 
 fn main() -> void {

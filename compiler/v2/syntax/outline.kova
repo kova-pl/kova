@@ -134,6 +134,35 @@ pub struct FileOutline {
 
 // ── Zero-alloc lexical helpers (strings, chars, comments, braces) ─────────────
 
+/// Dedicated nested block-comment scanner starting at `start` (`/*`).
+/// `/*` increments depth and `*/` decrements depth. Returns `(end_exclusive, closed)`.
+@pure
+@no_alloc
+@no_suspend
+pub fn skip_block_comment(bytes: []u8, start: i64) -> (i64, bool) {
+    let total = bytes.len()
+    if start + 1 >= total || bytes[start] != 47 || bytes[start + 1] != 42 {
+        return (start, false)
+    }
+    let mut p = start + 2
+    let mut depth: i64 = 1
+    while p < total && depth > 0 {
+        let c = bytes[p]
+        if c == 47 && p + 1 < total && bytes[p + 1] == 42 {
+            depth += 1
+            p += 2
+            continue
+        }
+        if c == 42 && p + 1 < total && bytes[p + 1] == 47 {
+            depth -= 1
+            p += 2
+            continue
+        }
+        p += 1
+    }
+    return (p, depth == 0)
+}
+
 @pure
 @no_alloc
 @no_suspend
@@ -156,21 +185,8 @@ fn skip_ws_and_comments(bytes: []u8, start: i64) -> i64 {
                 continue
             }
             if n == 42 { // /* nested block comment */
-                p += 2
-                let mut depth: i64 = 1
-                while p < total && depth > 0 {
-                    if bytes[p] == 47 && p + 1 < total && bytes[p + 1] == 42 {
-                        depth += 1
-                        p += 2
-                        continue
-                    }
-                    if bytes[p] == 42 && p + 1 < total && bytes[p + 1] == 47 {
-                        depth -= 1
-                        p += 2
-                        continue
-                    }
-                    p += 1
-                }
+                let (end_c, _) = skip_block_comment(bytes, p)
+                p = end_c
                 continue
             }
         }
@@ -269,21 +285,8 @@ fn skip_balanced_bytes(bytes: []u8, start: i64, open_byte: u8, close_byte: u8) -
                 continue
             }
             if bytes[p + 1] == 42 { // /* */
-                p += 2
-                let mut cdepth: i64 = 1
-                while p < total && cdepth > 0 {
-                    if bytes[p] == 47 && p + 1 < total && bytes[p + 1] == 42 {
-                        cdepth += 1
-                        p += 2
-                        continue
-                    }
-                    if bytes[p] == 42 && p + 1 < total && bytes[p + 1] == 47 {
-                        cdepth -= 1
-                        p += 2
-                        continue
-                    }
-                    p += 1
-                }
+                let (end_c, _) = skip_block_comment(bytes, p)
+                p = end_c
                 continue
             }
         }
@@ -394,11 +397,9 @@ fn scan_line_or_semi_end(bytes: []u8, start: i64) -> i64 {
                 break
             }
             if bytes[p + 1] == 42 {
-                let (end_c, _) = skip_balanced_bytes(bytes, p + 1, 42, 47)
-                if end_c > p + 1 {
-                    p = end_c
-                    continue
-                }
+                let (end_c, _) = skip_block_comment(bytes, p)
+                p = end_c
+                continue
             }
         }
         if b == 40 { paren_depth += 1 }
@@ -430,6 +431,77 @@ fn hash_slice_tagged(tag: u8, bytes: []u8) -> [32]u8 {
     return blake3(buf.as_slice())
 }
 
+/// Computes `shape_digest` for declarations per SDD-04 §3.4:
+/// - `DECL_STRUCT` / `DECL_ENUM`: hashes header AND full body (fields, types,
+///   variants, payloads, discriminants).
+/// - `DECL_TRAIT`: hashes header AND member signatures inside braces while
+///   skipping executable default method bodies (`{ ... }`).
+/// - All others (`fn`, `impl`, `const`, `type`, `extern fn`, `test`): hashes header.
+fn compute_shape_digest(dkind: u8, bytes: []u8, header: ByteRange, body: ByteRange, has_body: bool) -> [32]u8 {
+    if !has_body {
+        return hash_slice_tagged(dkind, header.slice(bytes))
+    }
+    if dkind == DECL_STRUCT || dkind == DECL_ENUM {
+        let hs = header.slice(bytes)
+        let bs = body.slice(bytes)
+        let mut buf = Vec[u8].with_capacity(hs.len() + bs.len() + 2)
+        buf.push(dkind)
+        for i in 0..hs.len() { buf.push(hs[i]) }
+        buf.push(0)
+        for i in 0..bs.len() { buf.push(bs[i]) }
+        return blake3(buf.as_slice())
+    }
+    if dkind == DECL_TRAIT {
+        let hs = header.slice(bytes)
+        let bs = body.slice(bytes)
+        let mut buf = Vec[u8].with_capacity(hs.len() + bs.len() + 2)
+        buf.push(dkind)
+        for i in 0..hs.len() { buf.push(hs[i]) }
+        buf.push(0)
+        // Walk inside outer `{ ... }` of trait body, skipping nested default method `{ ... }` bodies.
+        let mut p: i64 = if bs.len() > 0 && bs[0] == 123 { 1 } else { 0 }
+        let limit: i64 = if bs.len() > 1 && bs[bs.len() - 1] == 125 { bs.len() - 1 } else { bs.len() }
+        while p < limit {
+            let c = bs[p]
+            if c == 34 { // string literal
+                let end_s = skip_string_literal(bs, p)
+                for k in p..end_s { if k < limit { buf.push(bs[k]) } }
+                p = end_s
+                continue
+            }
+            if c == 39 { // char literal
+                let end_ch = skip_char_literal(bs, p)
+                for k in p..end_ch { if k < limit { buf.push(bs[k]) } }
+                p = end_ch
+                continue
+            }
+            if c == 47 && p + 1 < limit {
+                if bs[p + 1] == 47 { // line comment excluded from shape
+                    p += 2
+                    while p < limit && bs[p] != 10 { p += 1 }
+                    continue
+                }
+                if bs[p + 1] == 42 { // nested block comment excluded from shape
+                    let (end_c, _) = skip_block_comment(bs, p)
+                    p = end_c
+                    continue
+                }
+            }
+            if c == 123 { // default method body `{ ... }` -> replace with sentinel `{}`
+                let (end_m, _) = skip_balanced_bytes(bs, p, 123, 125)
+                buf.push(123)
+                buf.push(125)
+                p = end_m
+                continue
+            }
+            buf.push(c)
+            p += 1
+        }
+        return blake3(buf.as_slice())
+    }
+    return hash_slice_tagged(dkind, header.slice(bytes))
+}
+
 /// Scans `bytes` to build a `FileOutline` WITHOUT allocating any AST nodes or token array.
 /// Function, struct, enum, trait, and impl bodies are skipped via balanced brace walking.
 pub fn scan_file_outline(bytes: []u8) -> FileOutline {
@@ -449,6 +521,7 @@ pub fn scan_file_outline(bytes: []u8) -> FileOutline {
     let mut decl_start_pending: i64 = -1
     let mut pending_vis: u8 = VIS_PRIVATE
     let mut pending_is_test = false
+    let mut pending_recovered = false
 
     while true {
         p = skip_ws_and_comments(bytes, p)
@@ -479,6 +552,7 @@ pub fn scan_file_outline(bytes: []u8) -> FileOutline {
                 let (end_args, ok) = skip_balanced_bytes(bytes, after_name, 40, 41)
                 if !ok {
                     complete = false
+                    pending_recovered = true
                 }
                 p = end_args
             }
@@ -518,10 +592,12 @@ pub fn scan_file_outline(bytes: []u8) -> FileOutline {
         let item_vis = pending_vis
         let item_attrs = pending_attr_affects
         let item_is_test = pending_is_test
+        let item_recovered = pending_recovered
         decl_start_pending = -1
         pending_vis = VIS_PRIVATE
         pending_attr_affects = PROJ_NONE
         pending_is_test = false
+        pending_recovered = false
 
         // package a.b.c
         if kw == TOK_KW_PACKAGE {
@@ -594,9 +670,9 @@ pub fn scan_file_outline(bytes: []u8) -> FileOutline {
                     body: ByteRange.empty(),
                     has_body: false,
                     attr_affects: item_attrs,
-                    shape_digest: hash_slice_tagged(1, hdr.slice(bytes)),
+                    shape_digest: hash_slice_tagged(DECL_EXTERN_FN, hdr.slice(bytes)),
                     body_digest: empty_digest,
-                    recovered: false,
+                    recovered: item_recovered,
                 })
                 p = end_p
                 continue
@@ -639,7 +715,7 @@ pub fn scan_file_outline(bytes: []u8) -> FileOutline {
                 attr_affects: item_attrs,
                 shape_digest: hash_slice_tagged(dkind, hdr.slice(bytes)),
                 body_digest: if eq_pos >= 0 { hash_slice_tagged(200, body.slice(bytes)) } else { empty_digest },
-                recovered: false,
+                recovered: item_recovered,
             })
             p = end_p
             continue
@@ -692,21 +768,11 @@ pub fn scan_file_outline(bytes: []u8) -> FileOutline {
                         continue
                     }
                     if bytes[q + 1] == 42 {
-                        q += 2
-                        let mut cd: i64 = 1
-                        while q < total && cd > 0 {
-                            if bytes[q] == 47 && q + 1 < total && bytes[q + 1] == 42 {
-                                cd += 1
-                                q += 2
-                                continue
-                            }
-                            if bytes[q] == 42 && q + 1 < total && bytes[q + 1] == 47 {
-                                cd -= 1
-                                q += 2
-                                continue
-                            }
-                            q += 1
+                        let (end_c, ok_c) = skip_block_comment(bytes, q)
+                        if !ok_c {
+                            complete = false
                         }
+                        q = end_c
                         continue
                     }
                 }
@@ -749,9 +815,9 @@ pub fn scan_file_outline(bytes: []u8) -> FileOutline {
                     body: body,
                     has_body: true,
                     attr_affects: item_attrs,
-                    shape_digest: hash_slice_tagged(dkind, hdr.slice(bytes)),
+                    shape_digest: compute_shape_digest(dkind, bytes, hdr, body, true),
                     body_digest: hash_slice_tagged(200, body.slice(bytes)),
-                    recovered: !balanced,
+                    recovered: item_recovered || !balanced,
                 })
                 p = body_end
                 continue
@@ -767,9 +833,9 @@ pub fn scan_file_outline(bytes: []u8) -> FileOutline {
                     body: ByteRange.empty(),
                     has_body: false,
                     attr_affects: item_attrs,
-                    shape_digest: hash_slice_tagged(dkind, hdr.slice(bytes)),
+                    shape_digest: compute_shape_digest(dkind, bytes, hdr, ByteRange.empty(), false),
                     body_digest: empty_digest,
-                    recovered: found_semi < 0,
+                    recovered: item_recovered || found_semi < 0,
                 })
                 if found_semi < 0 {
                     complete = false
