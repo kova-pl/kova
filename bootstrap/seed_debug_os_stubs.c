@@ -208,37 +208,182 @@ int64_t keel_signal_wait_current(int64_t watcher, int64_t deadline) {
 }
 void keel_signal_close(int64_t watcher) { (void)watcher; }
 
+extern int32_t kova_rt_process_run_ext(
+    const uint8_t* argv_packed, size_t argv_bytes, size_t argc,
+    const char* directory,
+    const uint8_t* env_packed, size_t env_bytes, size_t envc,
+    uint32_t stdio_flags,
+    const uint8_t* stdin_data, size_t stdin_len,
+    int64_t max_bytes, int64_t timeout_ns,
+    int64_t* out_handle);
+extern int64_t kova_rt_process_result_exit_code(int64_t handle);
+extern int32_t kova_rt_process_result_signal(int64_t handle);
+extern int32_t kova_rt_process_result_timed_out(int64_t handle);
+extern int64_t kova_rt_process_result_len(int64_t handle, int32_t stream);
+extern int64_t kova_rt_process_result_copy(int64_t handle, int32_t stream, int64_t bytes_handle);
+extern void kova_rt_process_result_destroy(int64_t handle);
+
+typedef struct {
+    size_t argc;
+    char** argv;
+    size_t* lens;
+    int64_t result_handle;
+} seed_process_capture_t;
+
 int32_t keel_process_run_at(const char* const argv[], const char* directory, size_t max_bytes,
                             uint64_t timeout, keel_cancel_state_t* cancel, keel_process_output_t* out) {
     (void)argv; (void)directory; (void)max_bytes; (void)timeout; (void)cancel; (void)out;
     return KEEL_OS_ERROR;
 }
 void keel_process_output_destroy(keel_process_output_t* out) { (void)out; }
-int64_t keel_process_capture_create(int64_t argc) { (void)argc; return 0; }
+
+int64_t keel_process_capture_create(int64_t argc) {
+    if (argc <= 0 || argc > 65536) return 0;
+    seed_process_capture_t* cap = calloc(1, sizeof(*cap));
+    if (!cap) return 0;
+    cap->argc = (size_t)argc;
+    cap->argv = calloc(cap->argc, sizeof(char*));
+    cap->lens = calloc(cap->argc, sizeof(size_t));
+    if (!cap->argv || !cap->lens) {
+        free(cap->argv);
+        free(cap->lens);
+        free(cap);
+        return 0;
+    }
+    return (int64_t)(intptr_t)cap;
+}
+
 int32_t keel_process_capture_arg(int64_t handle, int64_t index, const char* arg, int64_t length) {
-    (void)handle; (void)index; (void)arg; (void)length;
-    return KEEL_OS_INVALID;
+    if (!handle || index < 0 || !arg || length < 0) return KEEL_OS_INVALID;
+    seed_process_capture_t* cap = (seed_process_capture_t*)(intptr_t)handle;
+    if ((size_t)index >= cap->argc || memchr(arg, 0, (size_t)length) != NULL) return KEEL_OS_INVALID;
+    char* copy = malloc((size_t)length + 1);
+    if (!copy) return KEEL_OS_ERROR;
+    if (length > 0) memcpy(copy, arg, (size_t)length);
+    copy[length] = '\0';
+    free(cap->argv[index]);
+    cap->argv[index] = copy;
+    cap->lens[index] = (size_t)length;
+    return 0;
 }
-int32_t keel_process_capture_run(int64_t handle, int64_t max_bytes, int64_t timeout) {
-    (void)handle; (void)max_bytes; (void)timeout;
-    return KEEL_OS_INVALID;
+
+static int seed_pack_capture_args(const seed_process_capture_t* cap, size_t start,
+                                  uint8_t** out_buf, size_t* out_bytes, size_t* out_count) {
+    *out_buf = NULL;
+    *out_bytes = 0;
+    *out_count = 0;
+    if (!cap || start >= cap->argc) return 0;
+    size_t total = 0;
+    for (size_t i = start; i < cap->argc; ++i) {
+        if (!cap->argv[i]) return KEEL_OS_INVALID;
+        if (cap->lens[i] + 1 > SIZE_MAX - total) return KEEL_OS_INVALID;
+        total += cap->lens[i] + 1;
+    }
+    uint8_t* buf = malloc(total ? total : 1);
+    if (!buf) return KEEL_OS_ERROR;
+    size_t off = 0;
+    for (size_t i = start; i < cap->argc; ++i) {
+        memcpy(buf + off, cap->argv[i], cap->lens[i] + 1);
+        off += cap->lens[i] + 1;
+    }
+    *out_buf = buf;
+    *out_bytes = total;
+    *out_count = cap->argc - start;
+    return 0;
 }
+
 int32_t keel_process_capture_run_with(int64_t handle, int64_t options, int64_t max_bytes, int64_t timeout) {
-    (void)options;
-    return keel_process_capture_run(handle, max_bytes, timeout);
+    if (!handle || max_bytes < 0 || timeout < 0) return KEEL_OS_INVALID;
+    seed_process_capture_t* cap = (seed_process_capture_t*)(intptr_t)handle;
+    if (cap->result_handle != 0) {
+        kova_rt_process_result_destroy(cap->result_handle);
+        cap->result_handle = 0;
+    }
+    uint8_t* argv_packed = NULL;
+    size_t argv_bytes = 0, argv_count = 0;
+    int rc = seed_pack_capture_args(cap, 0, &argv_packed, &argv_bytes, &argv_count);
+    if (rc != 0) return rc;
+
+    const char* directory = NULL;
+    uint8_t* env_packed = NULL;
+    size_t env_bytes = 0, env_count = 0;
+    if (options != 0) {
+        seed_process_capture_t* opt = (seed_process_capture_t*)(intptr_t)options;
+        if (opt->argc > 0) {
+            if (!opt->argv[0]) {
+                free(argv_packed);
+                return KEEL_OS_INVALID;
+            }
+            if (opt->argv[0][0] != '\0') directory = opt->argv[0];
+            rc = seed_pack_capture_args(opt, 1, &env_packed, &env_bytes, &env_count);
+            if (rc != 0) {
+                free(argv_packed);
+                return rc;
+            }
+        }
+    }
+
+    int64_t res = 0;
+    int32_t status = kova_rt_process_run_ext(
+        argv_packed, argv_bytes, argv_count,
+        directory,
+        env_packed, env_bytes, env_count,
+        0u, NULL, 0, max_bytes, timeout, &res);
+    free(env_packed);
+    free(argv_packed);
+    if (status == 0) {
+        cap->result_handle = res;
+    } else if (res != 0) {
+        kova_rt_process_result_destroy(res);
+    }
+    return status;
 }
+
+int32_t keel_process_capture_run(int64_t handle, int64_t max_bytes, int64_t timeout) {
+    return keel_process_capture_run_with(handle, 0, max_bytes, timeout);
+}
+
 int64_t keel_process_capture_length(int64_t handle, int32_t stream) {
-    (void)handle; (void)stream;
-    return KEEL_OS_INVALID;
+    if (!handle) return KEEL_OS_INVALID;
+    seed_process_capture_t* cap = (seed_process_capture_t*)(intptr_t)handle;
+    if (!cap->result_handle) return 0;
+    return kova_rt_process_result_len(cap->result_handle, stream == 0 ? 0 : 1);
 }
+
 int64_t keel_process_capture_copy(int64_t handle, int32_t stream, int64_t buffer) {
-    (void)handle; (void)stream; (void)buffer;
-    return KEEL_OS_INVALID;
+    if (!handle || !buffer) return KEEL_OS_INVALID;
+    seed_process_capture_t* cap = (seed_process_capture_t*)(intptr_t)handle;
+    if (!cap->result_handle) return 0;
+    return kova_rt_process_result_copy(cap->result_handle, stream == 0 ? 0 : 1, buffer);
 }
-int64_t keel_process_capture_exit_code(int64_t handle) { (void)handle; return -1; }
-int32_t keel_process_capture_signal(int64_t handle) { (void)handle; return 0; }
-int32_t keel_process_capture_timed_out(int64_t handle) { (void)handle; return 0; }
-void keel_process_capture_destroy(int64_t handle) { (void)handle; }
+
+int64_t keel_process_capture_exit_code(int64_t handle) {
+    if (!handle) return -1;
+    seed_process_capture_t* cap = (seed_process_capture_t*)(intptr_t)handle;
+    return cap->result_handle ? kova_rt_process_result_exit_code(cap->result_handle) : -1;
+}
+
+int32_t keel_process_capture_signal(int64_t handle) {
+    if (!handle) return 0;
+    seed_process_capture_t* cap = (seed_process_capture_t*)(intptr_t)handle;
+    return cap->result_handle ? kova_rt_process_result_signal(cap->result_handle) : 0;
+}
+
+int32_t keel_process_capture_timed_out(int64_t handle) {
+    if (!handle) return 0;
+    seed_process_capture_t* cap = (seed_process_capture_t*)(intptr_t)handle;
+    return cap->result_handle ? kova_rt_process_result_timed_out(cap->result_handle) : 0;
+}
+
+void keel_process_capture_destroy(int64_t handle) {
+    if (!handle) return;
+    seed_process_capture_t* cap = (seed_process_capture_t*)(intptr_t)handle;
+    if (cap->result_handle) kova_rt_process_result_destroy(cap->result_handle);
+    for (size_t i = 0; i < cap->argc; ++i) free(cap->argv[i]);
+    free(cap->argv);
+    free(cap->lens);
+    free(cap);
+}
 
 uint64_t keel_sim_cap_clock_now_ns(uint64_t handle) { (void)handle; abort(); }
 uint64_t keel_sim_cap_rng_next_u64(uint64_t handle) { (void)handle; abort(); }
