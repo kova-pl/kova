@@ -928,14 +928,9 @@ pub fn cache_identity_upstreams_match(cache_dir: String, pkg_name: String, expec
     return true
 }
 
-fn hydrate_pkg_identity_from_cache(cache_dir: String, db: QueryDb, pkg_id: u32) -> void {
+fn hydrate_pkg_identity_from_cache_fs(fs: BuildCacheFs, db: QueryDb, pkg_id: u32) -> void {
     let idx = qdb_i64(pkg_id)
     if idx < 0 || idx >= db.pkgs.len() { return }
-    let fs = match BuildCacheFs.open(cache_dir) {
-        Ok(value) => value,
-        Err(_) => { return },
-    }
-    defer fs.destroy()
     let pkg = db.pkgs.index_get(idx)
     let path = cache_pkg_identity_stem(pkg.pkg_name, db.config().target.test_package)
     if !fs.is_file(path) { return }
@@ -951,6 +946,15 @@ fn hydrate_pkg_identity_from_cache(cache_dir: String, db: QueryDb, pkg_id: u32) 
     up_names.drop()
     up_digests.drop()
     query_set_pkg_identity(db, pkg_id, DeclIndex { digest: decl, source_digest: 0 }, bodies)
+}
+
+fn hydrate_pkg_identity_from_cache(cache_dir: String, db: QueryDb, pkg_id: u32) -> void {
+    let fs = match BuildCacheFs.open(cache_dir) {
+        Ok(value) => value,
+        Err(_) => { return },
+    }
+    defer fs.destroy()
+    hydrate_pkg_identity_from_cache_fs(fs, db, pkg_id)
 }
 
 fn cache_write_domain_bytes(fs: BuildCacheFs, rel_path: String, data: DomainBytes) -> Result[void, String] {
@@ -1084,6 +1088,12 @@ pub fn flush_db_to_cache(cache_dir: String, db: QueryDb) -> Result[i64, String] 
 }
 
 pub fn hydrate_pkg_from_cache(cache_dir: String, db: QueryDb, pkg_id: u32) -> Result[bool, String] {
+    let fs = BuildCacheFs.open(cache_dir) catch { return Err("cache: cannot open cache dir " + cache_dir) }
+    defer fs.destroy()
+    return hydrate_pkg_from_cache_fs(fs, db, pkg_id, false)
+}
+
+fn hydrate_pkg_from_cache_fs(fs: BuildCacheFs, db: QueryDb, pkg_id: u32, lazy_bpir: bool) -> Result[bool, String] {
     let idx = qdb_i64(pkg_id)
     let rec = db.pkgs.index_get(idx)
     // Provider authority is re-established from source, never from metadata.
@@ -1095,8 +1105,6 @@ pub fn hydrate_pkg_from_cache(cache_dir: String, db: QueryDb, pkg_id: u32) -> Re
     let bpir_rel = stem + ".bpir"
     let exp_rel = stem + ".exports"
 
-    let fs = BuildCacheFs.open(cache_dir) catch { return Err("cache: cannot open cache dir " + cache_dir) }
-    defer fs.destroy()
     if !fs.is_file(bpir_rel) || !fs.is_file(exp_rel) {
         return Ok(false)
     }
@@ -1112,19 +1120,27 @@ pub fn hydrate_pkg_from_cache(cache_dir: String, db: QueryDb, pkg_id: u32) -> Re
         return Ok(false)
     }
 
-    let bpir = cache_read_domain_bytes(fs, bpir_rel) catch {
-        sidecar.destroy()
-        return Ok(false)
-    }
-    let _hdr = cbpir_validate_blob(bpir) catch {
-        bpir.drop()
-        sidecar.destroy()
-        return Ok(false)
-    }
-    if query_hash_bytes_fnv64(bpir) != sidecar.cbpir_digest {
-        bpir.drop()
-        sidecar.destroy()
-        return Ok(false)
+    let bpir = if lazy_bpir {
+        DomainBytes.owned_with_capacity(0) catch {
+            sidecar.destroy()
+            return Ok(false)
+        }
+    } else {
+        let loaded = cache_read_domain_bytes(fs, bpir_rel) catch {
+            sidecar.destroy()
+            return Ok(false)
+        }
+        let _hdr = cbpir_validate_blob(loaded) catch {
+            loaded.drop()
+            sidecar.destroy()
+            return Ok(false)
+        }
+        if query_hash_bytes_fnv64(loaded) != sidecar.cbpir_digest {
+            loaded.drop()
+            sidecar.destroy()
+            return Ok(false)
+        }
+        loaded
     }
 
     let cached_decl_index = sidecar.decl_index_digest
@@ -1176,16 +1192,26 @@ pub fn hydrate_pkg_from_cache(cache_dir: String, db: QueryDb, pkg_id: u32) -> Re
     return Ok(true)
 }
 
-pub fn hydrate_db_from_cache(cache_dir: String, db: QueryDb, topo_order: DomainVec[u32]) -> Result[i64, String] {
+pub fn hydrate_db_from_cache_ex(cache_dir: String, db: QueryDb, topo_order: DomainVec[u32],
+                                lazy_bpir: bool) -> Result[i64, String] {
+    let fs = BuildCacheFs.open(cache_dir) catch { return Err("cache: cannot open cache dir " + cache_dir) }
+    defer fs.destroy()
     let mut hydrated: i64 = 0
     let mut i: i64 = 0
     while i < topo_order.len() {
         let pid = topo_order.index_get(i)
-        hydrate_pkg_identity_from_cache(cache_dir, db, pid)
-        if hydrate_pkg_from_cache(cache_dir, db, pid)? {
+        // Sidecar `.exports` already carries `decl_index_digest` + `body_hashes`;
+        // only read `.identity` when `.exports` hydration misses (e.g. edited package).
+        if hydrate_pkg_from_cache_fs(fs, db, pid, lazy_bpir)? {
             hydrated += 1
+        } else {
+            hydrate_pkg_identity_from_cache_fs(fs, db, pid)
         }
         i += 1
     }
     return Ok(hydrated)
+}
+
+pub fn hydrate_db_from_cache(cache_dir: String, db: QueryDb, topo_order: DomainVec[u32]) -> Result[i64, String] {
+    return hydrate_db_from_cache_ex(cache_dir, db, topo_order, false)
 }
