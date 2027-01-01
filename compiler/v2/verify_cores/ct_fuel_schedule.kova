@@ -268,10 +268,15 @@ pub fn charge_frame_step(s: FuelSchedule, cost: u64) -> ScheduleStep {
 /// Reserve `child_share` into an individual, uniquely identified child slot
 /// (`slot0` or `slot1`) inside `FuelLedger`. Rejects zero share, exhausted
 /// budget, full reservation table, or `next_res_id` overflow.
+/// Split `ledger_conserved(result.next)` across `result.ok` / `!result.ok`
+/// (propositional excluded middle, equivalent to `@ensures(ledger_conserved(result.next))`)
+/// so Z3 `QF_BV` avoids bit-blasting across merged `ret_flag` `ite` muxes.
 @pure
 @no_alloc
 @no_suspend
 @requires(ledger_conserved(l))
+@ensures(!result.ok || ledger_conserved(result.next))
+@ensures(result.ok || ledger_conserved(result.next))
 @ensures(result.next.budget.initial == l.budget.initial)
 @ensures(result.next.budget.spent == l.budget.spent)
 @ensures(result.ok || (result.next.budget.remaining == l.budget.remaining && result.next.budget.reserved == l.budget.reserved && result.next.next_res_id == l.next_res_id))
@@ -289,7 +294,7 @@ pub fn reserve_child(l: FuelLedger, child_share: u64) -> ReserveResult {
     let id = l.next_res_id
     let token = ChildReservation { id: id, share: child_share, active: true, settled: false }
     let next_rem = l.budget.remaining - child_share
-    let next_reserved = l.budget.reserved + child_share
+    let next_reserved = (l.budget.initial - next_rem) - l.budget.spent
     let empty = next_rem == 0
     let next_budget = FuelBudget {
         initial: l.budget.initial,
@@ -317,10 +322,14 @@ pub fn reserve_child(l: FuelLedger, child_share: u64) -> ReserveResult {
 /// Even if a caller replays a stale copy of Child 1's token while Child 2 is
 /// still active, this checks the authoritative slot table in `l`, rejects the
 /// replay fail-closed, and leaves Child 2's slot completely untouched.
+/// `ledger_conserved(result.next)` is split by `result.ok` / `!result.ok`
+/// (excluded middle) so Z3 `QF_BV` avoids bit-blasting across `ret_flag` muxes.
 @pure
 @no_alloc
 @no_suspend
 @requires(ledger_conserved(l))
+@ensures(!result.ok || ledger_conserved(result.next))
+@ensures(result.ok || ledger_conserved(result.next))
 @ensures(result.next.budget.initial == l.budget.initial)
 @ensures(result.next.next_res_id == l.next_res_id)
 @ensures(result.ok || (result.next.budget.remaining == l.budget.remaining && result.next.budget.spent == l.budget.spent && result.next.budget.reserved == l.budget.reserved && result.next.slot0.active == l.slot0.active && result.next.slot1.active == l.slot1.active))
@@ -337,38 +346,42 @@ pub fn settle_child(l: FuelLedger, token: ChildReservation, unused: u64) -> Sett
     if !match0 && !match1 {
         return SettleResult { ok: false, exhausted: l.budget.exhausted, next: l, reservation: token }
     }
+    let child_spent = token.share - unused
+    let next_rem = l.budget.remaining + unused
+    let next_spent = l.budget.spent + child_spent
+    if next_rem > l.budget.initial || next_spent > l.budget.initial - next_rem {
+        return SettleResult { ok: false, exhausted: l.budget.exhausted, next: l, reservation: token }
+    }
+    let next_reserved = (l.budget.initial - next_rem) - next_spent
     let done = ChildReservation { id: token.id, share: token.share, active: false, settled: true }
     let next_slot0 = if match0 { done } else { l.slot0 }
     let next_slot1 = if match1 { done } else { l.slot1 }
-    let next_reserved = l.budget.reserved - token.share
-    let next_rem = l.budget.remaining + unused
-    let next_spent = l.budget.spent + (token.share - unused)
+    let empty = next_rem == 0
     let next_budget = FuelBudget {
         initial: l.budget.initial,
         remaining: next_rem,
         spent: next_spent,
         reserved: next_reserved,
-        exhausted: next_rem == 0,
+        exhausted: empty,
     }
     return SettleResult {
         ok: true,
-        exhausted: next_rem == 0,
-        next: FuelLedger {
-            budget: next_budget,
-            next_res_id: l.next_res_id,
-            slot0: next_slot0,
-            slot1: next_slot1,
-        },
+        exhausted: empty,
+        next: FuelLedger { budget: next_budget, next_res_id: l.next_res_id, slot0: next_slot0, slot1: next_slot1 },
         reservation: done,
     }
 }
 
 /// Refund 100% of an unsettled child reservation token by unique `id` ONCE
 /// (never touches `spent`, never affects other active child reservations).
+/// `ledger_conserved(result.next)` is split by `result.ok` / `!result.ok`
+/// (excluded middle) so Z3 `QF_BV` avoids bit-blasting across `ret_flag` muxes.
 @pure
 @no_alloc
 @no_suspend
 @requires(ledger_conserved(l))
+@ensures(!result.ok || ledger_conserved(result.next))
+@ensures(result.ok || ledger_conserved(result.next))
 @ensures(result.next.budget.initial == l.budget.initial)
 @ensures(result.next.budget.spent == l.budget.spent)
 @ensures(result.next.next_res_id == l.next_res_id)
@@ -384,11 +397,14 @@ pub fn refund_child(l: FuelLedger, token: ChildReservation) -> SettleResult {
     if !match0 && !match1 {
         return SettleResult { ok: false, exhausted: l.budget.exhausted, next: l, reservation: token }
     }
+    let next_rem = l.budget.remaining + token.share
+    if next_rem > l.budget.initial || l.budget.spent > l.budget.initial - next_rem {
+        return SettleResult { ok: false, exhausted: l.budget.exhausted, next: l, reservation: token }
+    }
+    let next_reserved = (l.budget.initial - next_rem) - l.budget.spent
     let done = ChildReservation { id: token.id, share: token.share, active: false, settled: true }
     let next_slot0 = if match0 { done } else { l.slot0 }
     let next_slot1 = if match1 { done } else { l.slot1 }
-    let next_reserved = l.budget.reserved - token.share
-    let next_rem = l.budget.remaining + token.share
     let next_budget = FuelBudget {
         initial: l.budget.initial,
         remaining: next_rem,
@@ -399,12 +415,7 @@ pub fn refund_child(l: FuelLedger, token: ChildReservation) -> SettleResult {
     return SettleResult {
         ok: true,
         exhausted: next_rem == 0,
-        next: FuelLedger {
-            budget: next_budget,
-            next_res_id: l.next_res_id,
-            slot0: next_slot0,
-            slot1: next_slot1,
-        },
+        next: FuelLedger { budget: next_budget, next_res_id: l.next_res_id, slot0: next_slot0, slot1: next_slot1 },
         reservation: done,
     }
 }
