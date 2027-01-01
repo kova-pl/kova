@@ -143,12 +143,36 @@ def audit_cmake_allowlist(allowlist_path: Path) -> list[dict]:
             "file": str(ALLOWLIST_REL),
             "detail": "forbidden list(...) mutation on KOVA_ISA_L1_SOURCES",
         })
-    items = [Path(p).name for p in re.findall(r'"([^"]+)"', matches[0].group(1))]
-    if items != list(L1_FILES):
+    body = matches[0].group(1)
+    # Tokenize ALL whitespace-separated arguments inside set(KOVA_ISA_L1_SOURCES ...).
+    # Reject ANY unquoted token, variable expansion outside `${KOVA_ISA_L1_DIR}/<file>`,
+    # or generator expression `$<...>`.
+    expected_args = [f'"${{KOVA_ISA_L1_DIR}}/{name}"' for name in L1_FILES]
+    tokens = body.split()
+    for tok in tokens:
+        if "$<" in tok:
+            violations.append({
+                "kind": "allowlist_genex",
+                "file": str(ALLOWLIST_REL),
+                "detail": f"forbidden generator expression in KOVA_ISA_L1_SOURCES: {tok!r}",
+            })
+        elif not (len(tok) >= 2 and tok[0] == '"' and tok[-1] == '"'):
+            violations.append({
+                "kind": "allowlist_unquoted_arg",
+                "file": str(ALLOWLIST_REL),
+                "detail": f"forbidden unquoted argument in KOVA_ISA_L1_SOURCES: {tok!r}",
+            })
+        elif tok not in expected_args:
+            violations.append({
+                "kind": "allowlist_unexpected_arg",
+                "file": str(ALLOWLIST_REL),
+                "detail": f"unexpected argument in KOVA_ISA_L1_SOURCES: {tok!r}",
+            })
+    if tokens != expected_args:
         violations.append({
             "kind": "allowlist_mismatch",
             "file": str(ALLOWLIST_REL),
-            "detail": f"expected {list(L1_FILES)}, got {items}",
+            "detail": f"expected exact args {expected_args}, got {tokens}",
         })
     allowed_names = set(L1_FILES)
     for ref in CMAKE_KOVA_REF_RE.findall(raw):

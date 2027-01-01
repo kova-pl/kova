@@ -65,6 +65,49 @@ const PUB_PUBLISHED: u64 = 2
 const PUB_RETIRED: u64 = 3
 const PUB_RECLAIMING: u64 = 4
 
+// Packed atomic control word in `PUB_STATE_WORD`:
+//   bits 60..63 (4 bits):  lifecycle state (PUB_FREE..PUB_RECLAIMING)
+//   bits 30..59 (30 bits): non-zero generation tag (low 30 bits of generation)
+//   bits  0..29 (30 bits): active ExecEntry pin count
+// Packing (state, gen_tag, pins) into ONE atomic u64 eliminates the acquire-vs-reuse
+// pin-count underflow race completely: a stale acquire CAS can NEVER touch a reused slot.
+const PUB_GEN_TAG_MASK: u64 = 0x3fffffff
+const PUB_MAX_PINS: u64 = 0x3fffffff
+
+@no_alloc
+@no_suspend
+fn pack_state_gen_pins(state: u64, gen_tag: u64, pins: u64) -> u64 {
+    return ((state & 15) << 60) | ((gen_tag & PUB_GEN_TAG_MASK) << 30) | (pins & PUB_MAX_PINS)
+}
+
+@no_alloc
+@no_suspend
+fn unpack_state(word: u64) -> u64 {
+    return (word >> 60) & 15
+}
+
+@no_alloc
+@no_suspend
+fn unpack_gen_tag(word: u64) -> u64 {
+    return (word >> 30) & PUB_GEN_TAG_MASK
+}
+
+@no_alloc
+@no_suspend
+fn unpack_pins(word: u64) -> u64 {
+    return word & PUB_MAX_PINS
+}
+
+@no_alloc
+@no_suspend
+fn next_generation_value(previous: u64) -> u64 {
+    let mut gen = if previous == MAX_U64 { 1 } else { previous + 1 }
+    if (gen & PUB_GEN_TAG_MASK) == 0 {
+        gen = if gen == MAX_U64 { 1 } else { gen + 1 }
+    }
+    return gen
+}
+
 @thread_local
 let mut exec_writer_active: bool = false
 
@@ -441,62 +484,44 @@ fn reclaim_slot(ctrl: i64, start_page: i64) -> void {
     let run_bytes = run_bytes_from_length(ctrl, builtin.lossy_to[i64](length))
     let page_count = run_bytes / ctrl_page_size(ctrl)
     clear_page_run(ctrl, start_page, page_count)
-    ctrl_set_word(ctrl, ctrl_pub_word(ctrl, start_page, PUB_RES_GEN_WORD), 0)
-    store_word_release(ctrl, ctrl_pub_word(ctrl, start_page, PUB_STATE_WORD), PUB_FREE)
+    store_word_release(ctrl, ctrl_pub_word(ctrl, start_page, PUB_RES_GEN_WORD), 0)
+    store_word_release(ctrl, ctrl_pub_word(ctrl, start_page, PUB_STATE_WORD), pack_state_gen_pins(PUB_FREE, 0, 0))
     let _ = atomic_sub_word(ctrl, CTRL_CHARGED_WORD, builtin.lossy_to[u64](run_bytes))
 }
 
-/// Elect strictly ONE reclaimer via atomic `PUB_RETIRED -> PUB_RECLAIMING` CAS
-/// when `pins == 0` and `generation` matches. Prevents double-reclaim / double
-/// accounting subtraction between concurrent `retire()` and final `ExecEntry.drop()`.
+/// Atomically release one pin for `generation` inside the packed
+/// `(state:4 | gen_tag:30 | pins:30)` control word. If the slot is already
+/// `PUB_RETIRED` and this was the last pin, transitions directly to
+/// `PUB_RECLAIMING` in the exact same CAS so strictly ONE reclaimer executes.
 @no_alloc
 @no_suspend
-fn try_reclaim_retired_slot(ctrl: i64, start_page: i64, generation: u64) -> bool {
+fn release_pin_only(ctrl: i64, start_page: i64, generation: u64) -> void {
     let state_word = ctrl_pub_word(ctrl, start_page, PUB_STATE_WORD)
     let state_addr = ctrl_atomic_addr(ctrl, state_word)
-    let gen_word = ctrl_pub_word(ctrl, start_page, PUB_GENERATION_WORD)
-    let pins_word = ctrl_pub_word(ctrl, start_page, PUB_PINS_WORD)
-    let mut spins: i64 = 0
-    while spins < 64 {
-        let cur_state = load_word_acquire(ctrl, state_word)
-        if cur_state != PUB_RETIRED {
-            return false
+    let expected_tag = generation & PUB_GEN_TAG_MASK
+    while true {
+        let cur = load_word_acquire(ctrl, state_word)
+        let st = unpack_state(cur)
+        let gt = unpack_gen_tag(cur)
+        let pins = unpack_pins(cur)
+        if gt != expected_tag || pins == 0 || (st != PUB_PUBLISHED && st != PUB_RETIRED) {
+            return
         }
-        if load_word_acquire(ctrl, gen_word) != generation {
-            return false
-        }
-        if load_word_acquire(ctrl, pins_word) != 0 {
-            return false
-        }
-        if !atomic_cmpxchg_u64_raw(state_addr, PUB_RETIRED, PUB_RECLAIMING, 0) {
-            spins += 1
-            continue
-        }
-        // Re-verify generation and pins after winning exclusive reclaim state.
-        // If a concurrent `acquire()` transiently bumped pins before observing
-        // PUB_RECLAIMING, revert to PUB_RETIRED and retry if pins dropped back to 0.
-        if load_word_acquire(ctrl, gen_word) != generation || load_word_acquire(ctrl, pins_word) != 0 {
-            store_word_release(ctrl, state_word, PUB_RETIRED)
-            if load_word_acquire(ctrl, gen_word) == generation && load_word_acquire(ctrl, pins_word) == 0 {
-                spins += 1
-                continue
+        let next_st = if st == PUB_RETIRED && pins == 1 { PUB_RECLAIMING } else { st }
+        let next_word = pack_state_gen_pins(next_st, gt, pins - 1)
+        if atomic_cmpxchg_u64_raw(state_addr, cur, next_word, 0) {
+            if next_st == PUB_RECLAIMING {
+                reclaim_slot(ctrl, start_page)
             }
-            return false
+            return
         }
-        reclaim_slot(ctrl, start_page)
-        return true
     }
-    return false
 }
 
 @no_alloc
 @no_suspend
 fn release_pin_and_ref(ctrl: i64, start_page: i64, generation: u64) -> void {
-    let pins_word = ctrl_pub_word(ctrl, start_page, PUB_PINS_WORD)
-    let previous = atomic_sub_word(ctrl, pins_word, 1)
-    if previous == 1 {
-        let _ = try_reclaim_retired_slot(ctrl, start_page, generation)
-    }
+    release_pin_only(ctrl, start_page, generation)
     arena_release(ctrl)
 }
 
@@ -641,7 +666,7 @@ fn mark_reserved(ctrl: i64, start_page: i64, length: i64, page_count: i64) -> u6
     store_word_release(ctrl, record + PUB_PINS_WORD, 0)
     ctrl_set_word(ctrl, record + PUB_LENGTH_WORD, builtin.lossy_to[u64](length))
     store_word_release(ctrl, record + PUB_RES_GEN_WORD, res_gen)
-    store_word_release(ctrl, record, PUB_RESERVED)
+    store_word_release(ctrl, record, pack_state_gen_pins(PUB_RESERVED, 0, 0))
     let _ = atomic_add_word(
         ctrl,
         CTRL_CHARGED_WORD,
@@ -659,7 +684,7 @@ fn cancel_reservation_internal(ctrl: i64, start_page: i64) -> void {
     let page_count = run_bytes / ctrl_page_size(ctrl)
     clear_page_run(ctrl, start_page, page_count)
     store_word_release(ctrl, ctrl_pub_word(ctrl, start_page, PUB_RES_GEN_WORD), 0)
-    store_word_release(ctrl, ctrl_pub_word(ctrl, start_page, PUB_STATE_WORD), PUB_FREE)
+    store_word_release(ctrl, ctrl_pub_word(ctrl, start_page, PUB_STATE_WORD), pack_state_gen_pins(PUB_FREE, 0, 0))
     let _ = atomic_sub_word(ctrl, CTRL_CHARGED_WORD, builtin.lossy_to[u64](run_bytes))
 }
 
@@ -679,7 +704,7 @@ fn reservation_matches(ctrl: i64, reservation: SlotReservation) -> bool {
         return false
     }
     let record = ctrl_pub_word(ctrl, reservation.start_page, PUB_STATE_WORD)
-    let state = load_word_acquire(ctrl, record)
+    let state = unpack_state(load_word_acquire(ctrl, record))
     if state != PUB_RESERVED {
         return false
     }
@@ -705,10 +730,13 @@ fn published_matches(ctrl: i64, published: PublishedCode) -> bool {
         return false
     }
     let record = ctrl_pub_word(ctrl, published.start_page, PUB_STATE_WORD)
-    let state = load_word_acquire(ctrl, record)
-    let generation = ctrl_word(ctrl, record + PUB_GENERATION_WORD)
+    let packed = load_word_acquire(ctrl, record)
+    let state = unpack_state(packed)
+    let gen_tag = unpack_gen_tag(packed)
+    let generation = load_word_acquire(ctrl, record + PUB_GENERATION_WORD)
     let length = ctrl_word(ctrl, record + PUB_LENGTH_WORD)
     return state == PUB_PUBLISHED
+        && gen_tag == (published.generation & PUB_GEN_TAG_MASK)
         && generation == published.generation
         && length == builtin.lossy_to[u64](published.length)
 }
@@ -1267,15 +1295,12 @@ impl ExecSlab {
         }
         let record = ctrl_pub_word(self.ctrl, reservation.start_page, PUB_STATE_WORD)
         let previous_generation = ctrl_word(self.ctrl, record + PUB_GENERATION_WORD)
-        let generation = if previous_generation == MAX_U64 {
-            1
-        } else {
-            previous_generation + 1
-        }
+        let generation = next_generation_value(previous_generation)
+        let gen_tag = generation & PUB_GEN_TAG_MASK
         store_word_release(self.ctrl, record + PUB_GENERATION_WORD, generation)
         store_word_release(self.ctrl, record + PUB_RES_GEN_WORD, 0)
         let _ = atomic_add_word(self.ctrl, CTRL_PUBLISHED_WORD, 1)
-        store_word_release(self.ctrl, record, PUB_PUBLISHED)
+        store_word_release(self.ctrl, record, pack_state_gen_pins(PUB_PUBLISHED, gen_tag, 0))
         let _held = guard
         return Ok(PublishedCode {
             slab_id: reservation.slab_id,
@@ -1363,40 +1388,46 @@ impl ExecSlab {
             return Err(IsaError.InvalidLabel)
         }
         let state_word = ctrl_pub_word(self.ctrl, published.start_page, PUB_STATE_WORD)
-        let seen_state = load_word_acquire(self.ctrl, state_word)
-        if seen_state == PUB_RETIRED || seen_state == PUB_RECLAIMING {
-            return Err(IsaError.PermissionDenied)
-        }
-        let seen_generation = load_word_acquire(self.ctrl,
-            ctrl_pub_word(self.ctrl, published.start_page, PUB_GENERATION_WORD))
-        let seen_length = ctrl_word(self.ctrl,
-            ctrl_pub_word(self.ctrl, published.start_page, PUB_LENGTH_WORD))
-        if seen_state != PUB_PUBLISHED
-            || seen_generation != published.generation
-            || seen_length != builtin.lossy_to[u64](published.length) {
+        let state_addr = ctrl_atomic_addr(self.ctrl, state_word)
+        let gen_word = ctrl_pub_word(self.ctrl, published.start_page, PUB_GENERATION_WORD)
+        let len_word = ctrl_pub_word(self.ctrl, published.start_page, PUB_LENGTH_WORD)
+        let expected_tag = published.generation & PUB_GEN_TAG_MASK
+        if expected_tag == 0 {
             return Err(IsaError.InvalidOperand)
         }
-        let pins_word = ctrl_pub_word(self.ctrl, published.start_page, PUB_PINS_WORD)
-        let _ = atomic_add_word(self.ctrl, pins_word, 1)
-        let confirmed_state = load_word_acquire(self.ctrl, state_word)
-        let confirmed_generation = load_word_acquire(self.ctrl,
-            ctrl_pub_word(self.ctrl, published.start_page, PUB_GENERATION_WORD))
-        if confirmed_state != PUB_PUBLISHED
-            || confirmed_generation != published.generation {
-            let previous = atomic_sub_word(self.ctrl, pins_word, 1)
-            if previous == 1 {
-                let _ = try_reclaim_retired_slot(self.ctrl, published.start_page, published.generation)
+        // Single atomic CAS on packed (state:4 | gen_tag:30 | pins:30) guarantees
+        // a stale/racing acquire() can NEVER increment or decrement a reused slot's pins.
+        while true {
+            let cur = load_word_acquire(self.ctrl, state_word)
+            let st = unpack_state(cur)
+            if st == PUB_RETIRED || st == PUB_RECLAIMING {
+                return Err(IsaError.PermissionDenied)
             }
-            return Err(IsaError.PermissionDenied)
+            if st != PUB_PUBLISHED || unpack_gen_tag(cur) != expected_tag {
+                return Err(IsaError.InvalidOperand)
+            }
+            let pins = unpack_pins(cur)
+            if pins >= PUB_MAX_PINS {
+                return Err(IsaError.BufferLimit)
+            }
+            if atomic_cmpxchg_u64_raw(state_addr, cur, cur + 1, 0) {
+                let full_gen = load_word_acquire(self.ctrl, gen_word)
+                let full_len = ctrl_word(self.ctrl, len_word)
+                if full_gen != published.generation || full_len != builtin.lossy_to[u64](published.length) {
+                    release_pin_only(self.ctrl, published.start_page, published.generation)
+                    return Err(IsaError.InvalidOperand)
+                }
+                arena_retain(self.ctrl)
+                return Ok(ExecEntry {
+                    ctrl: self.ctrl,
+                    start_page: published.start_page,
+                    generation: published.generation,
+                    address: published.address,
+                    active: true,
+                })
+            }
         }
-        arena_retain(self.ctrl)
-        return Ok(ExecEntry {
-            ctrl: self.ctrl,
-            start_page: published.start_page,
-            generation: published.generation,
-            address: published.address,
-            active: true,
-        })
+        return Err(IsaError.PermissionDenied)
     }
 
     pub fn retire(mut self, published: PublishedCode) -> Result[RetireOutcome, IsaError] {
@@ -1408,14 +1439,25 @@ impl ExecSlab {
         }
         let state_word = ctrl_pub_word(self.ctrl, published.start_page, PUB_STATE_WORD)
         let state_addr = ctrl_atomic_addr(self.ctrl, state_word)
-        if !atomic_cmpxchg_u64_raw(state_addr, PUB_PUBLISHED, PUB_RETIRED, 0) {
-            return Err(IsaError.InvalidOperand)
+        let expected_tag = published.generation & PUB_GEN_TAG_MASK
+        while true {
+            let cur = load_word_acquire(self.ctrl, state_word)
+            if unpack_state(cur) != PUB_PUBLISHED || unpack_gen_tag(cur) != expected_tag {
+                return Err(IsaError.InvalidOperand)
+            }
+            let pins = unpack_pins(cur)
+            let next_st = if pins == 0 { PUB_RECLAIMING } else { PUB_RETIRED }
+            let next_word = pack_state_gen_pins(next_st, expected_tag, pins)
+            if atomic_cmpxchg_u64_raw(state_addr, cur, next_word, 0) {
+                let _ = atomic_sub_word(self.ctrl, CTRL_PUBLISHED_WORD, 1)
+                if next_st == PUB_RECLAIMING {
+                    reclaim_slot(self.ctrl, published.start_page)
+                    return Ok(RetireOutcome.Reclaimed)
+                }
+                return Ok(RetireOutcome.Deferred)
+            }
         }
-        let _ = atomic_sub_word(self.ctrl, CTRL_PUBLISHED_WORD, 1)
-        if try_reclaim_retired_slot(self.ctrl, published.start_page, published.generation) {
-            return Ok(RetireOutcome.Reclaimed)
-        }
-        return Ok(RetireOutcome.Deferred)
+        return Err(IsaError.InvalidOperand)
     }
 
     @no_alloc

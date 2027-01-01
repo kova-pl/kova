@@ -63,7 +63,7 @@ def validate_export_destination(repo_root: Path, src_root: Path, out_dir: Path) 
         return f"refusing to export to filesystem root: {out_res}"
     if out_res == src_res or out_res in src_res.parents or src_res in out_res.parents:
         return f"refusing to export to path overlapping canonical source {src_res}: {out_res}"
-    if out_res == repo_res or out_res in repo_res.parents:
+    if out_res == repo_res or out_res in repo_res.parents or repo_res in out_res.parents:
         return f"refusing to export to path overlapping repository root {repo_res}: {out_res}"
     return None
 

@@ -961,3 +961,67 @@ fn test_exec_slab_r1_stale_reservation_and_double_retire() -> void {
     assert_eq(slab.used_bytes(), 0)
     assert_eq(slab.published_count(), 0)
 }
+
+@test("ExecSlab packed state/gen/pins blocks stale acquire from mutating reused slot")
+fn test_exec_slab_r2_stale_acquire_pin_isolation() -> void {
+    let arena = ExecArena.new(1) catch {
+        assert_msg(false, "one-page arena failed")
+        return
+    }
+    let mut slab = arena.alloc_slab(1) catch {
+        assert_msg(false, "one-page slab failed")
+        return
+    }
+    let pub1 = slab.publish(emit_add_image() catch {
+        assert_msg(false, "emit add 1 failed")
+        return
+    }) catch {
+        assert_msg(false, "publish 1 failed")
+        return
+    }
+    {
+        let e1 = slab.acquire(pub1) catch {
+            assert_msg(false, "acquire pub1 failed")
+            return
+        }
+        let r1 = slab.retire(pub1) catch {
+            assert_msg(false, "retire pub1 failed")
+            return
+        }
+        assert_retire_deferred(r1)
+        assert_eq(e1.call2_i64(20, 22), 42)
+    }
+    assert_eq(slab.used_bytes(), 0)
+
+    // Reuse the exact same start_page for pub2 with a new generation.
+    let pub2 = slab.publish(emit_fib_image() catch {
+        assert_msg(false, "emit fib failed")
+        return
+    }) catch {
+        assert_msg(false, "publish 2 failed")
+        return
+    }
+    assert_eq(pub2.start_page(), pub1.start_page())
+    assert(pub2.generation() != pub1.generation())
+
+    // Acquire pub2 (pins == 1).
+    let e2 = slab.acquire(pub2) catch {
+        assert_msg(false, "acquire pub2 failed")
+        return
+    }
+    // Stale acquire(pub1) MUST fail without touching pub2's packed pin count!
+    match slab.acquire(pub1) {
+        Ok(_) => assert_msg(false, "stale acquire(pub1) must fail"),
+        Err(err) => assert(is_invalid_operand(err)),
+    }
+    // If stale acquire had perturbed pub2's pins, retire(pub2) would misbehave;
+    // it MUST return Deferred because e2 still holds exactly 1 valid pin.
+    let r2 = slab.retire(pub2) catch {
+        assert_msg(false, "retire pub2 failed")
+        return
+    }
+    assert_retire_deferred(r2)
+    assert_eq(slab.used_bytes(), slab.page_size())
+    assert_eq(e2.call1_i64(10), 55)
+    let _ = e2
+}
