@@ -73,57 +73,6 @@ void keel_obs_flight_watchdog_run(const keel_obs_shm_header_t *header, uintptr_t
     }
 }
 
-void keel_obs_flight_update_edges(uint32_t *count, keel_obs_shm_lock_edge_t *edges,
-                                 const void **locks, const void *lock,
-                                 const keel_obs_shm_lock_edge_t *edge, uint32_t capacity) {
-    uint32_t i = 0;
-    if (edge->owner_task_id_gen) {
-        while (i < *count && edges[i].waiter_task_id_gen != edge->waiter_task_id_gen) ++i;
-        if (i < capacity) {
-            edges[i] = *edge;
-            locks[i] = lock;
-            if (i == *count) ++*count;
-        }
-    } else {
-        while (i < *count) {
-            if (locks[i] == lock && (!edge->waiter_task_id_gen || edges[i].waiter_task_id_gen == edge->waiter_task_id_gen)) {
-                const uint32_t last = --*count;
-                edges[i] = edges[last];
-                locks[i] = locks[last];
-            } else {
-                ++i;
-            }
-        }
-    }
-}
-
-bool keel_obs_flight_update_mutex_owner(flight_mutex_owner_t** owners, const void* lock,
-                                        uint64_t task, keel_flight_mutex_action_t action,
-                                        keel_obs_shm_lock_edge_t* edge) {
-    uintptr_t address = (uintptr_t)lock;
-    flight_mutex_owner_t** link = &owners[((address >> 4) ^ (address >> 12)) % 64];
-    while (*link && (*link)->lock != lock) link = &(*link)->next;
-    if (action == KEEL_FLIGHT_MUTEX_ACQUIRE) {
-        if (!*link) {
-            *link = malloc(sizeof(**link));
-            if (*link) **link = (flight_mutex_owner_t){.lock = lock};
-        }
-        if (*link) (*link)->task = task;
-        return false;
-    }
-    if (!*link) return false;
-    if (action == KEEL_FLIGHT_MUTEX_RELEASE) {
-        flight_mutex_owner_t* owner = *link;
-        *link = owner->next;
-        free(owner);
-        *edge = (keel_obs_shm_lock_edge_t){0};
-    } else {
-        *edge = (keel_obs_shm_lock_edge_t){.valid = 1u, .resource_id = (uint32_t)(address ^ (address >> 32)),
-            .owner_task_id_gen = action == KEEL_FLIGHT_MUTEX_WAIT ? (*link)->task : 0, .waiter_task_id_gen = task};
-    }
-    return true;
-}
-
 void keel_obs_flight_allocator_totals(const uint64_t *active, const uint64_t *resident, size_t count,
                                       _Atomic uint64_t *published) {
     uint64_t active_sum = 0, resident_sum = 0;
