@@ -48,16 +48,120 @@ struct ClosureLink {
     cid: u32,
 }
 
+// While checkpoints overlap, every untouched slot has the same value in
+// every flow. First write assigns a compact column and saves the previous
+// byte in each open checkpoint. Further writes need no new log entries.
+// The live flow always reads directly from the original local/field vector.
+struct OwnSlots {
+    live: DomainVec[u8],
+    dirty: DomainMap[i64, i64],
+    saved: DomainVec[Option[DomainVec[u8]]],
+    checkpoint: i64,
+}
+
+impl OwnSlots {
+    fn new(live: DomainVec[u8]) -> OwnSlots {
+        return OwnSlots {
+            live: live, dirty: DomainMap[i64, i64].new(),
+            saved: DomainVec[Option[DomainVec[u8]]].new(), checkpoint: -1,
+        }
+    }
+
+    fn dense(self) -> bool {
+        return self.live.len() <= 64 || self.dirty.len() * 8 >= self.live.len()
+    }
+
+    fn values(self) -> DomainVec[u8] {
+        if self.checkpoint < 0 { return self.live }
+        return self.saved.index_get(self.checkpoint) ?? self.live
+    }
+
+    fn fork(self) -> OwnSlots {
+        let mut branch = self
+        let mut data = DomainVec[u8].new()
+        if self.checkpoint >= 0 || self.dense() {
+            data.extend(self.values())
+        } else {
+            data.reserve(self.dirty.len())
+            for entry in self.dirty { data.push(self.live.index_get(entry.key)) }
+        }
+        branch.checkpoint = self.saved.len()
+        self.saved.push(Some(data))
+        return branch
+    }
+
+    fn release(self) {
+        if self.checkpoint < 0 { return }
+        let _ = self.saved.set(self.checkpoint, None)
+        // Break/continue accumulators can retire out of creation order.
+        while !self.saved.is_empty() {
+            if self.saved.index_get(self.saved.len() - 1).is_some() { break }
+            let _ = self.saved.pop()
+        }
+        if self.saved.is_empty() { self.dirty.clear() }
+    }
+
+    fn index_get(self, slot: i64) -> u8 {
+        if self.checkpoint < 0 { return self.live.index_get(slot) }
+        if self.dense() { return self.values().index_get(slot) }
+        let Some(pos) = self.dirty.get(slot) else { return self.live.index_get(slot) }
+        return self.values().index_get(pos)
+    }
+
+    fn index_set(self, slot: i64, value: u8) {
+        if self.saved.is_empty() || self.dense() {
+            let _ = self.values().set(slot, value)
+            return
+        }
+        if self.index_get(slot) == value { return }
+        let mut pos = self.dirty.get(slot) ?? -1
+        if pos < 0 {
+            pos = self.dirty.len()
+            let _ = self.dirty.insert(slot, pos)
+            let previous = self.live.index_get(slot)
+            let promote = self.dense()
+            for i in 0..self.saved.len() {
+                let Some(data) = self.saved.index_get(i) else { continue }
+                data.push(previous)
+                if promote {
+                    let full = self.live.clone()
+                    for entry in self.dirty {
+                        let _ = full.set(entry.key, data.index_get(entry.value))
+                    }
+                    let _ = self.saved.set(i, Some(full))
+                }
+            }
+            if promote { pos = slot }
+        }
+        let _ = self.values().set(if self.checkpoint < 0 { slot } else { pos }, value)
+    }
+
+    fn merge(self, other: OwnSlots, join: bool) {
+        let dst = self.values()
+        let src = other.values()
+        let dense = self.dense()
+        let count = if dense { self.live.len() } else { self.dirty.len() }
+        for i in 0..count {
+            let slot = if dense { i } else { self.dirty.iter_get(i).key }
+            let to = if dense || self.checkpoint < 0 { slot } else { i }
+            let from = if dense || other.checkpoint < 0 { slot } else { i }
+            let b = src.index_get(from)
+            let _ = dst.set(to, if join { own_join(dst.index_get(to), b) } else { b })
+        }
+    }
+}
+
 // Snapshot callback definitions and reaching (holder, owner) pairs at
 // the same forks as local/field ownership. CFG loans retain their history.
 struct BorrowFlow {
-    slots: DomainVec[u8],
+    slots: OwnSlots,
     callbacks: DomainVec[ClosureLink],
     loans: DomainVec[LocalId],
 }
 
 impl BorrowFlow {
     fn destroy(self) {
+        self.slots.release()
     }
 }
 
@@ -277,7 +381,7 @@ impl BorrowState {
             local_start: body.local_start,
             local_len: body.local_len,
             own_states: BorrowFlow {
-                slots: states, callbacks: DomainVec[ClosureLink].with_capacity(8),
+                slots: OwnSlots.new(states), callbacks: DomainVec[ClosureLink].with_capacity(8),
                 loans: DomainVec[LocalId].with_capacity(16),
             },
             field_starts: DomainVec[i64].with_capacity(count + 1),
@@ -354,7 +458,7 @@ impl BorrowState {
         let starts = self.field_starts
         let names = self.field_names
         let owners = self.field_owners
-        let states = self.own_states.slots
+        let states = self.own_states.slots.live
         for li in 0..count {
             starts.push(names.len())
             let local = hir.locals.index_get(hir_i64(body.local_start) + li)
@@ -7483,26 +7587,15 @@ fn check_call_exclusive_loans(hir: TypedHir, bs: BorrowState, e: HirExpr, a_star
 }
 
 fn clone_own_states(src: BorrowFlow) -> BorrowFlow {
-    let out = DomainVec[u8].with_capacity(src.slots.len())
-    let mut i: i64 = 0
-    while i < src.slots.len() {
-        out.push(src.slots.index_get(i))
-        i += 1
-    }
     let callbacks = DomainVec[ClosureLink].with_capacity(src.callbacks.len())
     copy_callback_links(callbacks, src.callbacks)
-    return BorrowFlow { slots: out, callbacks: callbacks, loans: clone_owner_links(src.loans) }
+    return BorrowFlow { slots: src.slots.fork(), callbacks: callbacks, loans: clone_owner_links(src.loans) }
 }
 
 fn restore_own_states(dst: BorrowFlow, saved: BorrowFlow) -> void {
     copy_callback_links(dst.callbacks, saved.callbacks)
     restore_owner_links(dst.loans, saved.loans)
-    let mut d = dst.slots
-    let mut i: i64 = 0
-    while i < dst.slots.len() && i < saved.slots.len() {
-        d.index_set(i, saved.slots.index_get(i))
-        i += 1
-    }
+    dst.slots.merge(saved.slots, false)
 }
 
 fn join_own_states(dst: BorrowFlow, other: BorrowFlow) -> void {
@@ -7510,14 +7603,7 @@ fn join_own_states(dst: BorrowFlow, other: BorrowFlow) -> void {
     for i in 0..other.callbacks.len() {
         add_callback_link(dst.callbacks, other.callbacks.index_get(i))
     }
-    let mut d = dst.slots
-    let mut i: i64 = 0
-    while i < dst.slots.len() && i < other.slots.len() {
-        let a = dst.slots.index_get(i)
-        let b = other.slots.index_get(i)
-        if a != b { d.index_set(i, own_join(a, b)) }
-        i += 1
-    }
+    dst.slots.merge(other.slots, true)
 }
 
 fn hir_str_ends_with(text: String, suffix: String) -> bool {
@@ -11372,8 +11458,18 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                 if view_start < bs.loop_views.len() || tail_start < bs.tail_loans.len() {
                     close_loop_views_b(hir, bs, ctx, view_start, loan_start, backedge_own.loans, after_header.loans)
                 }
-                let mut si: i64 = 0
-                while si < bs.own_states.slots.len() {
+                // Only dirty slots can have moved. Keep diagnostic order
+                // identical to a full scan, even for out-of-order moves.
+                let slots = bs.own_states.slots
+                let dense = slots.dense()
+                let changed = DomainVec[i64].new()
+                if !dense {
+                    for entry in slots.dirty { changed.push(entry.key) }
+                    changed.sort_by(|a: i64, b: i64| { a < b })
+                }
+                let count = if dense { slots.live.len() } else { changed.len() }
+                for index in 0..count {
+                    let si = if dense { index } else { changed.index_get(index) }
                     let owner = if si < hir_i64(bs.local_len) { si } else {
                         bs.field_owners.index_get(si - hir_i64(bs.local_len))
                     }
@@ -11396,7 +11492,6 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                                 hir.pool.sym_text(loc.name_sym) + "` inside a loop")
                         }
                     }
-                    si += 1
                 }
             }
 

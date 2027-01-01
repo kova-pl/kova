@@ -71,6 +71,75 @@ class FrontendDaemonTests(unittest.TestCase):
                 subprocess.run([KOVA, "daemon", "stop", "--socket", sock], env=env,
                                capture_output=True, timeout=30)
 
+    def test_sparse_and_dense_checkpoints(self):
+        file = (ROOT / "compiler/kova_hir_borrow.kova").read_text()
+        slots = file[file.index("struct OwnSlots {"):file.index("// Snapshot callback")]
+        self.probe("""package probe
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+import stage1.hir.cfg_place_state.{own_join, OWN_ALIVE, OWN_MOVED}
+
+""" + slots + """
+fn main() -> i64 {
+    let data = DomainVec[u8].with_capacity(4096)
+    for i in 0..4096 { data.push(OWN_ALIVE) }
+    let live = OwnSlots.new(data)
+    let entry = live.fork()
+    for i in 0..32 {
+        live.index_set(4000 - i, OWN_MOVED)
+        live.index_set(4000 - i, OWN_MOVED)
+    }
+    let left = live.fork()
+    if live.dirty.len() != 32 || left.values().len() != 32 { return 1 }
+    live.merge(entry, false)
+    live.index_set(42, OWN_MOVED)
+    live.merge(left, true)
+    if live.index_get(42) != own_join(OWN_ALIVE, OWN_MOVED) { return 2 }
+    if live.index_get(4000) != own_join(OWN_MOVED, OWN_ALIVE) { return 3 }
+    for i in 0..2048 { live.index_set(i, OWN_MOVED) }
+    if !live.dense() || left.index_get(42) != OWN_ALIVE { return 4 }
+    live.merge(left, false)
+    if live.index_get(42) != OWN_ALIVE || live.index_get(4000) != OWN_MOVED { return 5 }
+    entry.release()
+    left.release()
+    if !live.dirty.is_empty() || !live.saved.is_empty() { return 6 }
+    return 0
+}
+""")
+
+    def test_branch_and_backedge_diagnostics(self):
+        bodies = [
+            ("if flag { let _ = take(move x) }", True),
+            ("if flag { let _ = take(move x); return 0 }", False),
+            ("while flag { if flag { let _ = take(move x); continue }; break }", True),
+            ("while flag { if flag { let _ = take(move x); break }; continue }", True),
+            ("while flag { let _ = take(move x); x = U { id: 2 }; continue }", False),
+        ]
+        for body, moved in bodies:
+            diagnostics = []
+            for padding in (0, 128):
+                src = self.root / "branch.kova"
+                locals_ = " ".join(f"let pad{i} = {i};" for i in range(padding))
+                src.write_text(f"""package app
+@unique
+struct U {{ id: i64 }}
+fn take(move u: U) -> i64 {{ return u.id }}
+fn probe(flag: bool) -> i64 {{
+    {locals_}
+    let mut x = U {{ id: 1 }}
+    {body}
+    return take(move x)
+}}
+fn main() -> i64 {{ return 0 }}
+""")
+                result = subprocess.run([KOVA, "check", src], cwd=self.root, env=self.env,
+                                        capture_output=True, text=True, timeout=240)
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode != 0, moved, (body, output))
+                self.assertEqual("E0208" in output, moved, (body, output))
+                diagnostics.append([line for line in output.splitlines() if "E0208" in line])
+            self.assertEqual(*diagnostics)
+
     def test_identifier_interning(self):
         self.probe("""package probe
 import stage1.kova_syntax_arena.{AstArena, syn_to_u32}
