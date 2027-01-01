@@ -481,8 +481,10 @@ static bool eventfd_signal(int fd) {
     uint64_t one = 1;
     ssize_t n;
     do { n = write(fd, &one, sizeof(one)); } while (n < 0 && errno == EINTR);
-    /* A saturated eventfd already has a wake pending. */
-    return n == sizeof(one) || (n < 0 && errno == EAGAIN);
+    /* The shard latches success for this poll epoch. Saturation means a
+       wake is already readable. All other errors must allow a retry. */
+    if (n < 0) return errno == EAGAIN;
+    return (size_t)n == sizeof(one);
 }
 
 static void eventfd_drain(int fd) {

@@ -108,7 +108,9 @@ const JS_ABANDONED: u64 = 2
 //   offset 8:  next: i64
 //   offset 16: ctrl: i64
 //   offset 24: state: u64 (atomic: JSN_ACTIVE=0, JSN_VALUE=1, JSN_CANCELED=2, JSN_TRAPPED=3, JSN_CANCEL_REQ=8)
-//   offset 32: payload: T (aligned up for align_of[T]() > 8)
+//   offset 32: JoinSetCleanup while executing, then the aligned payload T.
+// The guard is popped before the first payload store. Neither phase moves
+// the node, and only the node owner ever frees this storage.
 const JSN_PREV_OFF: i64 = 0
 const JSN_NEXT_OFF: i64 = 8
 const JSN_CTRL_OFF: i64 = 16
@@ -149,7 +151,9 @@ fn jsn_new[T](ctrl: i64) -> i64 {
     let align = builtin.align_of[T]()
     let pad = if align <= 8 { 0 } else { align }
     let size = if builtin.size_of[T]() == 0 { 0 } else { builtin.size_of[T]() }
-    let node = __alloc_state(JSN_HEADER_SIZE + size + pad)
+    let cleanup = builtin.size_of[JoinSetCleanup]()
+    let storage = if size + pad < cleanup { cleanup } else { size + pad }
+    let node = __alloc_state(JSN_HEADER_SIZE + storage)
     assert_msg(node != 0, "cannot allocate JoinSet node")
     unsafe {
         ptr_store[i64](node + JSN_PREV_OFF, 0, 0)
@@ -285,7 +289,8 @@ fn js_complete_node(ctrl: i64, node: i64, phase: u64) -> bool {
 
 fn js_cleanup_on_unwind(address: i64, _reason: i32) -> void {
     let guard = unsafe { ptr_load[JoinSetCleanup](address, 0) }
-    __free_state(address)
+    // Publication can let the consumer free the node immediately. Snapshot
+    // the guard by value before publishing, just as on the normal path.
     oc_restore_frame(guard.prev_cancel)
     if guard.node != 0 {
         let ctrl = unsafe { ptr_load[i64](guard.node + JSN_CTRL_OFF, 0) }
@@ -301,8 +306,7 @@ fn js_cleanup_on_unwind(address: i64, _reason: i32) -> void {
 }
 
 fn js_push_trap_guard(node: i64, gen: i64, prev_cancel: i64) -> i64 {
-    let guard = __alloc_state(builtin.size_of[JoinSetCleanup]())
-    if guard == 0 { return 0 }
+    let guard = node + JSN_HEADER_SIZE
     unsafe {
         ptr_store[JoinSetCleanup](guard, 0, JoinSetCleanup {
             previous: 0, callback: 0, context_address: 0, kind: 0, armed: 0,
@@ -318,12 +322,6 @@ fn js_push_trap_guard(node: i64, gen: i64, prev_cancel: i64) -> i64 {
         keel_cleanup_push(guard, 0, code, guard)
     }
     return guard
-}
-
-fn js_pop_trap_guard(guard: i64) -> void {
-    if guard == 0 { return }
-    unsafe { keel_cleanup_pop(guard) }
-    __free_state(guard)
 }
 
 fn js_run_member[T: Send](ctrl: i64, gen: i64, node: i64, move body: send once fn() -> T) -> void {
@@ -352,7 +350,7 @@ fn js_run_member[T: Send](ctrl: i64, gen: i64, node: i64, move body: send once f
     }
     let guard = js_push_trap_guard(node, gen, prev_cancel)
     let value = body()
-    js_pop_trap_guard(guard)
+    unsafe { keel_cleanup_pop(guard) }
     oc_restore_frame(prev_cancel)
     let post_cancel = (atomic_load_u64(builtin.lossy_to[usize](node + JSN_STATE_OFF), .Acquire) & JSN_CANCEL_REQ) != 0
         || atomic_load_u64(builtin.lossy_to[usize](gen + JSG_CANCELED_OFF), .Acquire) != 0

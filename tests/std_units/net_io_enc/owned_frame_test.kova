@@ -1,0 +1,56 @@
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.net.{NetErr, tcp_listen_loopback, tcp_connect_loopback}
+import std.task.{TaskMgr}
+import std.time.{Deadline}
+
+@test("owned TCP frame checks headroom and payload limits before writing")
+fn owned_frame_limits() {
+    let mut listener = tcp_listen_loopback() catch { assert(false); return }
+    defer listener.close()
+    let mut client = tcp_connect_loopback(listener.port) catch { assert(false); return }
+    defer client.close()
+    let mut server = listener.accept() catch { assert(false); return }
+    defer server.close()
+    let short = Bytes.new()
+    assert(match client.send_owned_frame(move short, ByteSize.b(1)) {
+        Err(NetErr.BadFrame) => true, _ => false,
+    })
+    let mut large = Bytes.with_capacity(6)
+    large.set_len(6)
+    assert(match client.send_owned_frame(move large, ByteSize.b(1)) {
+        Err(NetErr.FrameTooLarge) => true, _ => false,
+    })
+    let mut empty = Bytes.with_capacity(4096)
+    empty.set_len(4)
+    assert(client.send_owned_frame(move empty, ByteSize.b(0)).is_ok())
+    let frame = server.recv_frame(ByteSize.b(0)) catch { assert(false); return }
+    assert_eq(frame.len(), 0)
+}
+
+@test("owned TCP frame retains the full MiB across suspending writes")
+fn owned_frame_large() {
+    let mut listener = tcp_listen_loopback() catch { assert(false); return }
+    defer listener.close()
+    let mut client = tcp_connect_loopback(listener.port) catch { assert(false); return }
+    defer client.close()
+    let mut server = listener.accept() catch { assert(false); return }
+    defer server.close()
+    let mgr = TaskMgr.isolated(1, 4)
+    defer mgr.destroy()
+    assert(mgr.spawn(move || {
+        let mut frame = Bytes.with_capacity(1048580)
+        frame.set_len(4)
+        for i in 0..1024 {
+            let chunk: [1024]u8 = [builtin.truncate[u8](i); 1024]
+            assert(frame.append(chunk.as_slice()).is_ok())
+        }
+        assert(client.send_owned_frame(move frame, ByteSize.b(1048576)).is_ok())
+    }).is_ok())
+    let received = server.recv_frame(ByteSize.b(1048576)) catch { assert(false); return }
+    assert_eq(received.len(), 1048576)
+    for i in 0..1024 {
+        assert_eq(received.as_slice()[1024 * i + 1023], builtin.truncate[u8](i))
+    }
+    assert(mgr.join(Deadline.none()))
+}

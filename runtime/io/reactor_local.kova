@@ -3,10 +3,10 @@
 package rt.io.reactor_local
 
 import rt.io.reactor_native.{shard_at, kova_core_os_thread_id, finish_driver}
-import rt.io.poll.{PollStorage, poll_storage, windows_poll, expire_local, poll_ready, poll_event,
+import rt.io.poll.{PollStorage, poll_storage, windows_poll, poll_delay, poll_ready, poll_event,
     POLL_EVENT_BATCH, POLL_INTERRUPTED}
 import rt.io.watch.{ReactorWait, Shard, nil, at, put, SHARD_DRIVING, SHARD_STOPPING,
-    SHARD_CANCELED, INFINITE, WSAPOLL, IO_OK, dispatch_ready,
+    SHARD_CANCELED, expire, WSAPOLL, IO_OK, dispatch_ready,
     keel_monotonic_now_ns, wake_waiters, kova_pal_poll_signal}
 import rt.sync.os_mutex.{keel_os_mutex_lock, keel_os_mutex_unlock}
 
@@ -92,17 +92,12 @@ fn local_batch(shard: *mut Shard, limit_ns: u64, batch: *mut *mut ReactorWait,
                storage: *mut PollStorage) -> bool {
     unsafe {
         take_cancellations(shard, batch)
-        expire_local(shard, batch)
-        let now = keel_monotonic_now_ns()
-        let first = (*shard).timers
-        let delay: u64 = if builtin.addr(first) == 0 { INFINITE }
-            else if (*first).deadline <= now { 0 } else { (*first).deadline - now }
-        let interval: u64 = if builtin.addr(*batch) != 0 || builtin.addr((*shard).drain_head) != 0 { 0 } else if delay < limit_ns { delay } else { limit_ns }
-        if (*shard).kind == WSAPOLL { return windows_poll(shard, interval, batch, true) }
+        let interval = poll_delay(shard, limit_ns, batch)
+        if (*shard).kind == WSAPOLL { return windows_poll(shard, interval, batch) }
         let ready = poll_ready(shard, interval, storage)
-        if ready == POLL_INTERRUPTED { return true }
-        if ready < 0 { return false }
-        expire_local(shard, batch)
+        // EINTR has no events but must still advance the deadline slice.
+        if ready < 0 && ready != POLL_INTERRUPTED { return false }
+        expire(shard, keel_monotonic_now_ns(), batch)
         dispatch_local_ready(shard, ready, storage, batch)
         return true
     }

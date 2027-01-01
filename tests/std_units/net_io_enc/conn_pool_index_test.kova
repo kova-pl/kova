@@ -1,0 +1,48 @@
+import std.net.{ConnPool, TcpStream, tcp_listen_loopback, tcp_connect_loopback}
+import std.collections.{Vec}
+
+@test("ConnPool indexes 1024 idle descriptors and unlinks poisoned interior slots")
+fn idle_index() {
+    let mut listener = tcp_listen_loopback() catch { assert(false); return }
+    defer listener.close()
+    let pool = ConnPool.new(1024)
+    defer pool.teardown()
+    let mut aliases = Vec[TcpStream].with_capacity(1024)
+    for i in 0..1024 {
+        let mut client = tcp_connect_loopback(listener.port) catch { assert(false); return }
+        let mut accepted = listener.accept() catch { assert(false); return }
+        client.close()
+        aliases.push(accepted)
+        pool.release(mut accepted)
+    }
+    for i in 0..1024 {
+        let mut duplicate = aliases.as_slice()[i]
+        pool.release(mut duplicate)
+    }
+    assert_eq(pool.idle_count(), 1024)
+    assert_eq(pool.evicted_count(), 0)
+    for i in 0..512 {
+        let mut poisoned = aliases.as_slice()[i * 2]
+        pool.release_poisoned(mut poisoned)
+    }
+    assert_eq(pool.idle_count(), 512)
+    assert_eq(pool.evicted_count(), 512)
+    for i in 0..512 {
+        let Some(mut stream) = pool.acquire() else { assert(false); return }
+        assert_eq(stream.__borrow_fd(), aliases.as_slice()[1023 - i * 2].__borrow_fd())
+        pool.release(mut stream)
+        let Some(mut again) = pool.acquire() else { assert(false); return }
+        again.close()
+    }
+    assert_eq(pool.idle_count(), 0)
+    for i in 0..32 {
+        let mut client = tcp_connect_loopback(listener.port) catch { assert(false); return }
+        let mut fresh = listener.accept() catch { assert(false); return }
+        pool.release(mut fresh)
+        client.close()
+    }
+    assert_eq(pool.idle_count(), 32)
+    pool.close()
+    pool.close()
+    assert(pool.acquire().is_none())
+}

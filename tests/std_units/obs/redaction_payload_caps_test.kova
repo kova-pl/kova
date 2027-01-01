@@ -14,7 +14,7 @@ import std.bytes.{Bytes}
 import std.err.{ErrorDisplay, ErrorStatus, Report}
 import std.obs.{
     LogFields as LegacyLogFields, LogLevel as LegacyLogLevel, Logger as LegacyLogger,
-    ReportFailureSink, poll_event, record_failure_at, set_log_manual_polling,
+    ReportFailureSink, poll_log, poll_event, record_failure_at, set_log_manual_polling,
 }
 import std.obs.causal_graph.{ObsEventRecord, ObsSeverity, TaskId}
 import std.obs.exporter.{ObsPipeline}
@@ -322,4 +322,25 @@ fn test_redaction_auth_header_report_fields_and_binary_layout() {
     assert(!contains(bin_ascii, "rawBinaryTok888"))
     assert(contains(bin_ascii, OBS_REDACTED_MARKER))
     assert(contains(bin_ascii, OBS_REJECTED_DEPTH_MARKER))
+}
+
+@test("inline export truncates at a UTF-8 boundary and zeroes redacted tails")
+fn export_prefix() {
+    set_log_manual_polling(true)
+    defer set_log_manual_polling(false)
+    while poll_log().is_some() {}
+    let logger = LegacyLogger.create(LegacyLogLevel.Info)
+    logger.info(repeat_char("界", 43), LegacyLogFields.empty().str("password", "never-export"))
+    let Some(record) = poll_log() else { assert(false); return }
+    assert_eq(record.message.len, 126)
+    assert_eq(record.message.truncated, 1)
+    assert_eq(record.message.bytes[125], 0x8c)
+    assert_eq(record.message.bytes[126], 0)
+    assert_eq(record.message.bytes[127], 0)
+    let marker = OBS_REDACTED_MARKER.as_bytes()
+    let field = record.fields[0].text
+    assert_eq(builtin.to[i64](field.len), marker.len())
+    assert_eq(field.truncated, 0)
+    for i in 0..marker.len() { assert_eq(field.bytes[i], marker[i]) }
+    for i in marker.len()..128 { assert_eq(field.bytes[i], 0) }
 }

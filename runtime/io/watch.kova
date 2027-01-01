@@ -170,12 +170,14 @@ pub struct Shard {
     pub owner: u64,
     pub driving: bool,
     pub drained: bool,
+    pub more_due: bool,
     pub drain_head: *mut Watch,
     pub drain_tail: *mut Watch,
     pub heap: usize,
     pub heap_capacity: usize,
     pub heap_count: usize,
     pub incarnation: u64,
+    pub expire_cutoff: u64, // 256-byte native stride
 }
 
 // Field offsets of the 64-bit native records above. Raw-pointer stores
@@ -194,31 +196,31 @@ pub const REACTOR_WAIT_WAKER: usize = 0
 pub const REACTOR_WAIT_WAKE_NEXT: usize = 88
 pub const REACTOR_WAIT_WATCH: usize = 48
 pub const REACTOR_WAIT_WATCH_NEXT: usize = 56
-pub const SHARD_OWNER: usize = 184
-pub const SHARD_DRIVING: usize = 192
-pub const SHARD_BUCKETS: usize = 88
-pub const SHARD_BY_FD: usize = 72
-pub const SHARD_BY_GEN: usize = 80
-pub const SHARD_CANCELED: usize = 112
-pub const SHARD_CHANGES: usize = 120
-pub const SHARD_CHANGE_TAIL: usize = 128
-pub const SHARD_CLOSE_DONE: usize = 136
-pub const SHARD_CONTROL_PENDING: usize = 183
-pub const SHARD_COUNT: usize = 96
-pub const SHARD_DRAIN: usize = 32
-pub const SHARD_DRIVER_ALIVE: usize = 181
-pub const SHARD_GATE: usize = 24
-pub const SHARD_GENERATION: usize = 64
-pub const SHARD_KIND: usize = 176
-pub const SHARD_PENDING_CLOSES: usize = 144
-pub const SHARD_POLLING: usize = 182
-pub const SHARD_POLL_CAPACITY: usize = 168
-pub const SHARD_POLL_EVENTS: usize = 152
-pub const SHARD_POLL_NATIVE: usize = 160
-pub const SHARD_STOPPING: usize = 180
-pub const SHARD_THREAD: usize = 48
-pub const SHARD_TIMERS: usize = 104
-pub const SHARD_USERS: usize = 56
+pub const SHARD_OWNER: usize = builtin.offset_of[Shard](owner) as usize
+pub const SHARD_DRIVING: usize = builtin.offset_of[Shard](driving) as usize
+pub const SHARD_BUCKETS: usize = builtin.offset_of[Shard](buckets) as usize
+pub const SHARD_BY_FD: usize = builtin.offset_of[Shard](by_fd) as usize
+pub const SHARD_BY_GEN: usize = builtin.offset_of[Shard](by_gen) as usize
+pub const SHARD_CANCELED: usize = builtin.offset_of[Shard](canceled) as usize
+pub const SHARD_CHANGES: usize = builtin.offset_of[Shard](changes) as usize
+pub const SHARD_CHANGE_TAIL: usize = builtin.offset_of[Shard](change_tail) as usize
+pub const SHARD_CLOSE_DONE: usize = builtin.offset_of[Shard](close_done) as usize
+pub const SHARD_CONTROL_PENDING: usize = builtin.offset_of[Shard](control_pending) as usize
+pub const SHARD_COUNT: usize = builtin.offset_of[Shard](count) as usize
+pub const SHARD_DRAIN: usize = builtin.offset_of[Shard](drain) as usize
+pub const SHARD_DRIVER_ALIVE: usize = builtin.offset_of[Shard](driver_alive) as usize
+pub const SHARD_GATE: usize = builtin.offset_of[Shard](gate) as usize
+pub const SHARD_GENERATION: usize = builtin.offset_of[Shard](generation) as usize
+pub const SHARD_KIND: usize = builtin.offset_of[Shard](kind) as usize
+pub const SHARD_PENDING_CLOSES: usize = builtin.offset_of[Shard](pending_closes) as usize
+pub const SHARD_POLLING: usize = builtin.offset_of[Shard](polling) as usize
+pub const SHARD_POLL_CAPACITY: usize = builtin.offset_of[Shard](poll_capacity) as usize
+pub const SHARD_POLL_EVENTS: usize = builtin.offset_of[Shard](poll_events) as usize
+pub const SHARD_POLL_NATIVE: usize = builtin.offset_of[Shard](poll_native) as usize
+pub const SHARD_STOPPING: usize = builtin.offset_of[Shard](stopping) as usize
+pub const SHARD_THREAD: usize = builtin.offset_of[Shard](thread) as usize
+pub const SHARD_TIMERS: usize = builtin.offset_of[Shard](timers) as usize
+pub const SHARD_USERS: usize = builtin.offset_of[Shard](users) as usize
 pub const TIMER_CALLBACK_DONE: usize = 152
 pub const TIMER_CALLBACK_IN_FLIGHT: usize = 176
 pub const TIMER_GATE: usize = 144
@@ -268,7 +270,9 @@ pub fn wait_init(shard: *mut Shard, deadline: u64, events: u32, timeout: i32) ->
 
 pub fn signal(shard: *mut Shard) {
     unsafe {
-        if (*shard).kind == KQUEUE {
+        // Producers hold the gate. Only a successful wake covers later
+        // producers in this epoch. A failed write leaves the next one free to retry.
+        if (*shard).kind == KQUEUE || (*shard).kind == EPOLL {
             if !(*shard).polling || (*shard).control_pending { return }
             put[bool](builtin.addr(shard) + SHARD_CONTROL_PENDING, kova_pal_poll_signal(at[i64](builtin.addr(shard))))
         } else {
@@ -673,13 +677,7 @@ pub fn service_drain(shard: *mut Shard, wakes: *mut *mut ReactorWait) {
         let mut output = wakes
         let mut visits = 0
         while builtin.addr((*watch).drain_cursor) != 0 {
-            // A closed watch owns even its expired timers. Prefer its heap
-            // root so live deadlines behind it can progress on this turn.
-            let mut wait = (*watch).drain_cursor
-            if (*watch).closing && (*shard).heap_count != 0 && builtin.addr((*shard).timers) == 0 {
-                let first = timer_at(shard, 1)
-                if builtin.addr((*first).watch) == builtin.addr(watch) { wait = first }
-            }
+            let wait = (*watch).drain_cursor
             let last = builtin.addr(wait) == builtin.addr((*watch).drain_end)
             if !(*watch).closing {
                 (*watch).drain_cursor = if last { nil[ReactorWait]() } else { (*wait).watch_next }
@@ -740,8 +738,7 @@ pub fn fail_watch(shard: *mut Shard, watch: *mut Watch, status: i32) {
         (*watch).next_end = nil[ReactorWait]()
         (*watch).next_events = 0
         start_drain(shard, watch, (*watch).tail, 0, status)
-        // The pre-poll deadline pass must not spend a second slice before
-        // poll_ready resets the per-turn budget.
+        // Defer the new terminal drain until the next turn.
         (*shard).drained = true
         if !(*shard).stopping { signal(shard) }
     }
@@ -817,21 +814,36 @@ pub fn dispatch_ready(shard: *mut Shard, generation: usize, events: u32, status:
     }
 }
 
+// One slice per turn, after the poll and before dispatch. A due suffix
+// freezes its cutoff across slices so replenished timers cannot starve
+// queued readiness or close delivery.
 pub fn expire(shard: *mut Shard, now: u64, wakes: *mut *mut ReactorWait) {
+    let mut count = 0
     unsafe {
-        service_drain(shard, wakes)
-        while builtin.addr((*shard).timers) != 0 && (*(*shard).timers).deadline <= now {
+        let cutoff = if (*shard).more_due { (*shard).expire_cutoff } else { now }
+        (*shard).expire_cutoff = cutoff
+        (*shard).more_due = false
+        while builtin.addr((*shard).timers) != 0 {
             let wait = (*shard).timers
+            if (*wait).deadline > cutoff { break }
+            if count == 32 || (count != 0 && keel_monotonic_now_ns() - now >= 10000) {
+                (*shard).more_due = true
+                (*shard).drained = true
+                return
+            }
             let watch = (*wait).watch
             if builtin.addr(watch) != 0 && (*watch).closing {
-                // Suppress this deadline until remove_timer exposes the
-                // next heap root. The drain already forces a zero-time poll.
-                (*shard).timers = nil[ReactorWait]()
-                break
+                // Only retire the heap link. The close drain owns the
+                // waiter, terminal status and callback order.
+                remove_timer(wait)
+            } else {
+                complete(wait, (*wait).timer_result, wakes)
+                if builtin.addr(watch) != 0 { refresh(shard, watch) }
             }
-            complete(wait, (*wait).timer_result, wakes)
-            if builtin.addr(watch) != 0 { refresh(shard, watch) }
+            count += 1
         }
+        (*shard).expire_cutoff = 0
+        service_drain(shard, wakes)
     }
 }
 

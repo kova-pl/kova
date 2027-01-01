@@ -49,6 +49,143 @@ static void fanout(keel_reactor_t *r) {
     close(fd[1]);
 }
 
+static int expired;
+static void timeout_wait(void *arg, int32_t status) {
+    int *seen = arg;
+    CHECK(status == KEEL_IO_WOULD_BLOCK && !*seen);
+    *seen = 1;
+    ++expired;
+}
+
+static void deadline_fanout(keel_reactor_t *r) {
+    enum { N = 1000 };
+    int fd[2], seen[N] = {0};
+    void *handles[N];
+    CHECK(!pipe(fd));
+    uint64_t deadline = keel_monotonic_now_ns() + 200000000;
+    for (int i = 0; i < N; ++i) {
+        CHECK(!keel_reactor_wait_fd_async(r, fd[0], KEEL_REACTOR_READ, NULL,
+              deadline, timeout_wait, &seen[i], &handles[i]) && handles[i]);
+    }
+    // All waits are due when the read event first becomes observable.
+    while (keel_monotonic_now_ns() < deadline) {}
+    CHECK(write(fd[1], "x", 1) == 1);
+    while (expired < N) {
+        int prior = expired;
+        CHECK(kova_reactor_local_turn(r, 1000000000));
+        CHECK(expired > prior && expired - prior <= 32);
+    }
+    for (int i = 0; i < N; ++i) {
+        CHECK(seen[i]);
+        keel_reactor_wait_fd_release(handles[i]);
+    }
+    CHECK(!keel_reactor_close_fd(r, fd[0]));
+    close(fd[1]);
+}
+
+static int repl_armed, repl_expired, repl_target_fd, repl_ready_seen, repl_close_seen;
+static keel_reactor_t *repl_reactor;
+static void *repl_handles[512];
+static int repl_seen[512];
+
+static void repl_ready_cb(void *arg, int32_t status) {
+    (void)arg;
+    CHECK(status == KEEL_IO_OK && !repl_ready_seen);
+    repl_ready_seen = 1;
+}
+
+static void repl_close_cb(void *arg, int32_t status) {
+    (void)arg;
+    CHECK(status == KEEL_IO_CLOSED && !repl_close_seen);
+    repl_close_seen = 1;
+}
+
+static void repl_timer_cb(void *arg, int32_t status) {
+    int *seen = arg;
+    CHECK(status == KEEL_IO_WOULD_BLOCK && !*seen);
+    *seen = 1;
+    ++repl_expired;
+    // Replenish immediately inside the callback with a fresh deadline (> old cutoff)
+    // that expires before the next turn runs.
+    if (repl_armed < 512 && (!repl_ready_seen || !repl_close_seen)) {
+        int idx = repl_armed++;
+        uint64_t next = keel_monotonic_now_ns() + 50000;
+        int rc = keel_reactor_wait_fd_async(repl_reactor, repl_target_fd, KEEL_REACTOR_READ,
+              NULL, next, repl_timer_cb, &repl_seen[idx], &repl_handles[idx]);
+        if (rc == KEEL_IO_OK) {
+            CHECK(repl_handles[idx]);
+        } else {
+            CHECK(rc == KEEL_IO_WOULD_BLOCK && !repl_handles[idx]);
+            --repl_armed;
+        }
+    }
+}
+
+static void sustained_timers_do_not_starve_fd_and_close(keel_reactor_t *r) {
+    int timer_fd[2], ready_fd[2], close_fd[2];
+    void *ready_handle = NULL, *close_handle = NULL;
+    CHECK(!pipe(timer_fd) && !pipe(ready_fd) && !pipe(close_fd));
+    repl_reactor = r;
+    repl_target_fd = timer_fd[0];
+    repl_armed = 0;
+    repl_expired = 0;
+    repl_ready_seen = 0;
+    repl_close_seen = 0;
+    for (int i = 0; i < 512; ++i) {
+        repl_handles[i] = NULL;
+        repl_seen[i] = 0;
+    }
+
+    // Arm 40 timers that all expire together (> 32 slice budget).
+    uint64_t deadline = keel_monotonic_now_ns() + 20000000;
+    for (int i = 0; i < 40; ++i) {
+        int idx = repl_armed++;
+        CHECK(!keel_reactor_wait_fd_async(r, timer_fd[0], KEEL_REACTOR_READ, NULL,
+              deadline, repl_timer_cb, &repl_seen[idx], &repl_handles[idx]) && repl_handles[idx]);
+    }
+
+    // Arm an FD readiness wait and a wait that will be closed remotely.
+    CHECK(!keel_reactor_wait_fd_async(r, ready_fd[0], KEEL_REACTOR_READ, NULL,
+          0, repl_ready_cb, NULL, &ready_handle) && ready_handle);
+    CHECK(!keel_reactor_wait_fd_async(r, close_fd[0], KEEL_REACTOR_READ, NULL,
+          0, repl_close_cb, NULL, &close_handle) && close_handle);
+
+    while (keel_monotonic_now_ns() < deadline) {}
+    CHECK(write(ready_fd[1], "r", 1) == 1);
+    keel_reactor_t *closer = kova_reactor_local_create();
+    CHECK(closer && !keel_reactor_close_fd(closer, close_fd[0]));
+    keel_reactor_destroy(closer);
+    close(close_fd[1]);
+
+    // Between turns, ensure newly replenished timers have already passed their
+    // deadline so an unfrozen cutoff keeps seeing >32 due timers every turn.
+    // With cutoff frozen per epoch, both readiness and remote close still
+    // complete in just 4 turns (2 epochs x 2 slices).
+    int turns = 0;
+    for (; turns < 10 && (!repl_ready_seen || !repl_close_seen); ++turns) {
+        CHECK(kova_reactor_local_turn(r, 0));
+        uint64_t wait_until = keel_monotonic_now_ns() + 100000;
+        while (keel_monotonic_now_ns() < wait_until) {}
+    }
+    CHECK(repl_ready_seen && repl_close_seen);
+    CHECK(repl_expired >= 40);
+
+    // Drain any still-armed replenishment timers cleanly.
+    while (repl_expired < repl_armed) {
+        CHECK(kova_reactor_local_turn(r, 100000000));
+    }
+    for (int i = 0; i < repl_armed; ++i) {
+        CHECK(repl_seen[i]);
+        keel_reactor_wait_fd_release(repl_handles[i]);
+    }
+    keel_reactor_wait_fd_release(ready_handle);
+    keel_reactor_wait_fd_release(close_handle);
+    CHECK(!keel_reactor_close_fd(r, timer_fd[0]));
+    CHECK(!keel_reactor_close_fd(r, ready_fd[0]));
+    close(timer_fd[1]);
+    close(ready_fd[1]);
+}
+
 static int closed;
 static void terminal(void *arg, int32_t status) {
     int *seen = arg;
@@ -202,6 +339,8 @@ int main(void) {
     keel_reactor_t *r = kova_reactor_local_create();
     CHECK(r);
     fanout(r);
+    deadline_fanout(r);
+    sustained_timers_do_not_starve_fd_and_close(r);
     terminal_fanout(r, LOCAL_CLOSE);
     terminal_fanout(r, REMOTE_CLOSE);
     terminal_fanout(r, ARM_ERROR);

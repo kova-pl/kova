@@ -1,0 +1,46 @@
+import std.bytes.bytesize.{ByteSize}
+import std.collections.{Vec}
+import std.sync.byte_channel.{ByteBoundedChannel, ByteReservation}
+
+@test("1024 FIFO reservation removals reuse slots across release and send")
+fn fifo_claims() {
+    let ch = ByteBoundedChannel[i64].new(1024)
+    defer ch.destroy()
+    let mut claims = Vec[ByteReservation].with_capacity(1024)
+    for round in 0..2 {
+        for i in 0..1024 {
+            let Ok(move claim) = ch.try_reserve_bytes(ByteSize.b(1)) else { assert(false); return }
+            claims.push(move claim)
+        }
+        assert_eq(ch.snapshot().live_reservations, 1024)
+        claims.reverse()
+        for i in 0..1024 {
+            let Some(move claim) = claims.pop() else { assert(false); return }
+            assert_eq(claim.issued_seq, builtin.lossy_to[u64](round * 1024 + i + 1))
+            if round == 0 {
+                assert_eq(claim.release() catch { -1 }, 1023 - i)
+            } else {
+                assert(ch.send(move claim, i).is_ok())
+            }
+        }
+        assert_eq(ch.snapshot().reserved_bytes, 0)
+        assert_eq(ch.snapshot().live_reservations, 0)
+    }
+    for i in 0..1024 { assert_eq(ch.try_recv() catch { -1 }, i) }
+    assert_eq(ch.snapshot().used_bytes, 0)
+}
+
+@test("a stale reservation cannot consume a reused slot")
+fn stale_claim() {
+    let ch = ByteBoundedChannel[i64].new(4)
+    defer ch.destroy()
+    let Ok(move claim) = ch.try_reserve_bytes(ByteSize.b(1)) else { assert(false); return }
+    // Deliberately duplicate the otherwise unique handle to exercise ABA rejection.
+    let stale = unsafe { ptr_load[ByteReservation](builtin.lossy_to[i64](builtin.addr(builtin.stack_addr(claim))), 0) }
+    assert(claim.release().is_ok())
+    let Ok(move fresh) = ch.try_reserve_bytes(ByteSize.b(3)) else { assert(false); return }
+    assert(ch.send(move stale, 7).is_err())
+    assert_eq(ch.snapshot().reserved_bytes, 3)
+    assert_eq(ch.snapshot().live_reservations, 1)
+    assert(fresh.release().is_ok())
+}

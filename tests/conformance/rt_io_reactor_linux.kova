@@ -1,9 +1,10 @@
 // Linux reactor PAL conformance through the production epoll registration.
 package tests.conformance.rt_io_reactor_linux
 
+import rt.io.watch.{Shard, EPOLL, at, signal}
 import rt.io.reactor.{reactor_wakeup_sentinel_token}
 import rt.sys.mod.{HostOsKind}
-import rt.sys.reactor_posix.{sys_eventfd2_nonblock, sys_fd_close, sys_fd_write}
+import rt.sys.reactor_posix.{sys_eventfd2_nonblock, sys_fd_close, sys_fd_read, sys_fd_write}
 import std.mem.{__alloc_state, __free_state}
 
 @repr(.c)
@@ -48,4 +49,31 @@ fn test_linux_reactor_wake_event() {
     assert_eq(unsafe { kova_pal_poll_wait(handles, 0, 0, ready, 0) }, 0)
     assert_eq(unsafe { kova_pal_poll_ctl(handles, fd.value, 1, 1, 1) }, 0)
     assert_eq(unsafe { kova_pal_poll_wait(handles, 0, 0, ready, 100000000) }, 1)
+}
+
+@cfg(target_os: "linux", target_arch: "x86_64")
+@test("epoll control burst writes exactly one eventfd count")
+fn control_burst() {
+    let storage = __alloc_state(builtin.size_of[Shard]())
+    assert(storage != 0)
+    defer { __free_state(storage) }
+    let handles = builtin.lossy_to[usize](storage)
+    assert(unsafe { kova_pal_poll_open(handles) })
+    defer { unsafe { kova_pal_poll_close(handles) } }
+    // This private shard has no other users. Read the counter directly,
+    // since a single readiness event can hide redundant eventfd writes.
+    let shard = at[Shard](handles)
+    unsafe {
+        (*shard).kind = EPOLL
+        (*shard).control_pending = false
+        (*shard).polling = false
+        signal(shard)
+        (*shard).polling = true
+        for i in 0..1024 { signal(shard) }
+        let fd = builtin.truncate[i32]((*shard).handles[1])
+        let mut count: u64 = 0
+        let out = builtin.addr(builtin.stack_addr(count))
+        assert_eq(sys_fd_read(HostOsKind.Linux, false, fd, out, 8).value, 8)
+        assert_eq(count, 1)
+    }
 }

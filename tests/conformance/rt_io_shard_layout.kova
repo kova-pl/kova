@@ -1,0 +1,46 @@
+import rt.io.watch.{EPOLL, WSAPOLL, signal, Shard, SHARD_CONTROL_PENDING, SHARD_USERS}
+import rt.io.reactor_native.{shard_at, create_local, reactor_destroy}
+import rt.io.poll.{poll_storage, poll_ready}
+import rt.sync.os_mutex.{keel_os_mutex_lock, keel_os_mutex_unlock}
+
+@test("native reactor aligns every shard independent of allocation residue")
+fn shard_layout() {
+    assert_eq(builtin.size_of[Shard](), 256)
+    assert_eq(SHARD_CONTROL_PENDING, builtin.offset_of[Shard](control_pending) as usize)
+    assert_eq(SHARD_USERS, builtin.offset_of[Shard](users) as usize)
+    for i in 0..64 {
+        let base = builtin.lossy_to[usize](4096 + i)
+        let first = builtin.addr(shard_at(base, 0))
+        assert_eq(first % 64, 0)
+        assert_eq(builtin.addr(shard_at(base, 1)) - first, 256)
+    }
+}
+
+@test("epoll control signals latch only for the active poll epoch")
+fn control_epoch() {
+    let reactor = create_local()
+    assert(reactor != 0)
+    defer reactor_destroy(reactor)
+    let shard = shard_at(reactor, 0)
+    let mut storage = poll_storage()
+    unsafe {
+        if (*shard).kind == WSAPOLL { return }
+        let gate = (*shard).gate
+        keel_os_mutex_lock(gate)
+        let kind = (*shard).kind
+        // Exercise the epoll policy with the native PAL on either Unix host.
+        (*shard).kind = EPOLL
+        signal(shard)
+        assert(!(*shard).control_pending)
+        assert_eq(poll_ready(shard, 0, builtin.stack_addr(storage)), 0)
+        for epoch in 0..2 {
+            (*shard).polling = true
+            for i in 0..1024 { signal(shard) }
+            assert((*shard).control_pending)
+            assert_eq(poll_ready(shard, 0, builtin.stack_addr(storage)), 1)
+            assert(!(*shard).polling && !(*shard).control_pending)
+        }
+        (*shard).kind = kind
+        keel_os_mutex_unlock(gate)
+    }
+}

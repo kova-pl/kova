@@ -7,6 +7,7 @@ import std.io.{IoErr, Reader, Writer}
 import std.internal.opaque.{OpaqueHandle}
 
 import std.bytes.{Bytes, BytesErr}
+import std.collections.{HashMap}
 import std.mem.buffer.{BufferManager}
 import std.mem.{UnsafeCell}
 import std.net.address.{AddrPort, IpAddr, Ipv4Addr, Ipv6Addr}
@@ -147,7 +148,22 @@ impl TcpStream {
         let mut frame = Bytes.try_with_capacity(size + 4) catch { return Err(NetErr.OutOfMemory) }
         frame.set_len(4)
         frame.append(payload) catch { return Err(NetErr.OutOfMemory) }
-        let address = net_bytes_address(frame.as_mut_ptr())
+        return self.send_owned_frame(move frame, max_bytes)
+    }
+
+    /// Send an owned buffer with four initialized bytes of header headroom.
+    /// Start with set_len(4), then append or encode the payload directly.
+    /// The limit excludes the header. Consumes the buffer on every outcome.
+    pub fn send_owned_frame(self, move frame: Bytes, max_bytes: ByteSize) -> Result[void, NetErr] {
+        let mut owned = move frame
+        defer owned.drop()
+        if owned.len() < 4 { return Err(NetErr.BadFrame) }
+        let size = owned.len() - 4
+        if size > net_frame_limit(max_bytes) { return Err(NetErr.FrameTooLarge) }
+        if self.fd < 0 { return Err(NetErr.IoFailed) }
+        // Only the initialized prefix is sent. Avoid zeroing spare capacity
+        // and keep its owner alive until the suspending write has returned.
+        let address = builtin.lossy_to[i64](builtin.addr(owned.as_mut_slice().as_ptr()))
         unsafe {
             ptr_store[u8](address, 0, builtin.truncate[u8](size >> 24))
             ptr_store[u8](address, 1, builtin.truncate[u8](size >> 16))
@@ -344,10 +360,16 @@ extern "C" fn keel_mem_cell_alloc(size: i64, align: i64) -> *mut void
 
 struct ConnPoolSlot {
     fd: i64,
+    prev: *mut ConnPoolSlot,
     next: *mut ConnPoolSlot,
 }
 
+// UnsafeCell snapshots are copyable. Keep one map in stable storage shared
+// by all handles, accessed only while holding the pool mutex.
+type IdleIndex = HashMap[i64, *mut ConnPoolSlot]
+
 struct ConnPoolState {
+    index: *mut IdleIndex,
     idle: *mut ConnPoolSlot,
     unused: *mut ConnPoolSlot,
     idle_count: i64,
@@ -363,11 +385,20 @@ fn allocate_pool_slot(entry: ConnPoolSlot) -> *mut ConnPoolSlot {
     return slot
 }
 
-fn recycle_pool_slot(mut state: ConnPoolState, slot: *mut ConnPoolSlot) -> ConnPoolState {
-    unsafe { *slot = ConnPoolSlot { fd: -1, next: state.unused } }
-    state.unused = slot
-    state.idle_count -= 1
-    return state
+// Both acquisition and poisoning remove the index entry before recycling
+// the slot. An OS descriptor with the same number can then be admitted.
+fn remove_idle(mut state: ConnPoolState, fd: i64) {
+    unsafe {
+        let Some(slot) = (*state.index).remove(fd) else { return }
+        let entry = *slot
+        if builtin.addr(entry.prev) == 0 { state.idle = entry.next }
+        else { (*entry.prev).next = entry.next }
+        if builtin.addr(entry.next) != 0 { (*entry.next).prev = entry.prev }
+        (*slot).fd = -1
+        (*slot).next = state.unused
+        state.unused = slot
+        state.idle_count -= 1
+    }
 }
 
 // Dedicate each pool to one peer and protocol. Acquiring transfers the
@@ -384,7 +415,12 @@ pub struct ConnPool {
 impl ConnPool {
     pub fn new(max_idle: i64) -> ConnPool {
         let empty = unsafe { ptr.from_addr[*mut ConnPoolSlot](0) }
+        let index = unsafe {
+            builtin.ptr_cast[*mut IdleIndex](keel_mem_cell_alloc(builtin.size_of[IdleIndex](), builtin.align_of[IdleIndex]()))
+        }
+        unsafe { ptr_store[IdleIndex](builtin.lossy_to[i64](builtin.addr(index)), 0, IdleIndex.new()) }
         let state = UnsafeCell[ConnPoolState].new(ConnPoolState {
+            index: index,
             idle: empty, unused: empty, idle_count: 0, evicted_count: 0, closed: false,
         })
         return ConnPool {
@@ -404,8 +440,8 @@ impl ConnPool {
         if state.closed || unsafe { builtin.addr(state.idle) } == 0 { return None }
         let first = state.idle
         let entry = unsafe { *first }
-        state.idle = entry.next
-        self.state.set(recycle_pool_slot(state, first))
+        remove_idle(mut state, entry.fd)
+        self.state.set(state)
         return Some(TcpStream { fd: entry.fd })
     }
 
@@ -418,17 +454,12 @@ impl ConnPool {
             stream.close()
             return
         }
-        let mut cursor = state.idle
-        while unsafe { builtin.addr(cursor) } != 0 {
-            let entry = unsafe { *cursor }
-            if entry.fd == stream.fd { return }
-            cursor = entry.next
-        }
+        if unsafe { (*state.index).contains(stream.fd) } { return }
         if state.idle_count >= self.max_idle {
             self.evict(stream)
             return
         }
-        let entry = ConnPoolSlot { fd: stream.fd, next: state.idle }
+        let entry = ConnPoolSlot { fd: stream.fd, prev: unsafe { ptr.from_addr[*mut ConnPoolSlot](0) }, next: state.idle }
         let mut slot = state.unused
         if unsafe { builtin.addr(slot) } == 0 {
             slot = allocate_pool_slot(entry)
@@ -436,6 +467,10 @@ impl ConnPool {
             let unused = unsafe { *slot }
             state.unused = unused.next
             unsafe { *slot = entry }
+        }
+        unsafe {
+            let _ = (*state.index).insert(stream.fd, slot)
+            if builtin.addr(state.idle) != 0 { (*state.idle).prev = slot }
         }
         state.idle = slot
         state.idle_count += 1
@@ -451,24 +486,8 @@ impl ConnPool {
             stream.close()
             return
         }
-        let mut previous = unsafe { ptr.from_addr[*mut ConnPoolSlot](0) }
-        let mut cursor = state.idle
-        while unsafe { builtin.addr(cursor) } != 0 {
-            let entry = unsafe { *cursor }
-            if entry.fd == stream.fd {
-                if unsafe { builtin.addr(previous) } == 0 {
-                    state.idle = entry.next
-                } else {
-                    let mut prior = unsafe { *previous }
-                    prior.next = entry.next
-                    unsafe { *previous = prior }
-                }
-                self.state.set(recycle_pool_slot(state, cursor))
-                break
-            }
-            previous = cursor
-            cursor = entry.next
-        }
+        remove_idle(mut state, stream.fd)
+        self.state.set(state)
         self.evict(stream)
     }
 
@@ -508,6 +527,10 @@ impl ConnPool {
             stream.close()
             cursor = entry.next
         }
+        // Move out the only owner once. The arena owns the empty cell.
+        let index = unsafe { ptr_load[IdleIndex](builtin.lossy_to[i64](builtin.addr(state.index)), 0) }
+        drop(move index)
+        state.index = unsafe { ptr.from_addr[*mut IdleIndex](0) }
         state.closed = true
         let empty = unsafe { ptr.from_addr[*mut ConnPoolSlot](0) }
         state.idle = empty
