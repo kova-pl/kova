@@ -648,11 +648,20 @@ fn test_compiler_host_e2e_and_isolation() {
     assert(h1.workers.is_quiescent())
     assert(h1.governor.is_quiescent())
 
-    // R4: Faulting a flight-owned slot with an active borrower immediately faults the flight,
-    // closes follower admission so new followers get a fresh generation, notifies/detaches
-    // subscribers, and retains draining slot + budget until borrower exits.
-    let fsub1 = RequestId { host: 1, sequence: 951 }
-    let fsub2 = RequestId { host: 1, sequence: 952 }
+    // R4/R5: Faulting a flight-owned slot with an active borrower immediately faults the flight,
+    // closes follower admission so new followers get a fresh generation, records a failure reply
+    // and settles each live subscriber's RequestScope exactly once, and retains draining slot +
+    // budget until borrower exits.
+    let fsub1_inv = Invocation {
+        command: Command.Check(CheckCommand { inputs: Vec[String].new(), workspace: true, syntax_only: false }),
+        cwd: "/work", format: OutputFormat.Agent, workspace: ws1, input_revision: Some(rev3),
+    }
+    let fsub2_inv = Invocation {
+        command: Command.Check(CheckCommand { inputs: Vec[String].new(), workspace: true, syntax_only: false }),
+        cwd: "/work", format: OutputFormat.Agent, workspace: ws1, input_revision: Some(rev3),
+    }
+    let fsub1 = match h1.submit(move fsub1_inv, BudgetSpec.standard(256, 1, 0, 1), 308) { Ok(i) => i, Err(_) => { assert(false); return } }
+    let fsub2 = match h1.submit(move fsub2_inv, BudgetSpec.standard(256, 1, 0, 1), 309) { Ok(i) => i, Err(_) => { assert(false); return } }
     let fsub3 = RequestId { host: 1, sequence: 953 }
     assert(h1.submit_daemon_flight(fkey, fsub1, 10, 0, BudgetSpec.standard(1024, 1, 0, 0), true, 310) == Ok(FlightJoinOutcome.StartedLeader(2)))
     assert(h1.submit_daemon_flight(fkey, fsub2, 11, 0, BudgetSpec.standard(1024, 1, 0, 0), true, 311) == Ok(FlightJoinOutcome.JoinedFollower(2)))
@@ -665,6 +674,21 @@ fn test_compiler_host_e2e_and_isolation() {
     assert(h1.flights.entries[f2_idx].state == FlightState.Faulted)
     assert(!h1.flights.entries[f2_idx].accepting_followers)
     assert_eq(h1.flights.entries[f2_idx].live_subscribers, 0)
+    // Every live subscriber got replied=true and its RequestScope settled to Failed exactly once!
+    assert(h1.flights.entries[f2_idx].subscribers[0].replied)
+    assert(h1.flights.entries[f2_idx].subscribers[1].replied)
+    assert(!h1.flights.entries[f2_idx].subscribers[0].attached)
+    assert(!h1.flights.entries[f2_idx].subscribers[1].attached)
+    if let Some(si1) = h1.find_request_idx(fsub1) {
+        assert(h1.requests[si1].state == RequestState.Failed)
+        assert(h1.requests[si1].cleanup_complete)
+    } else { assert(false) }
+    if let Some(si2) = h1.find_request_idx(fsub2) {
+        assert(h1.requests[si2].state == RequestState.Failed)
+        assert(h1.requests[si2].cleanup_complete)
+    } else { assert(false) }
+    // Calling fail_flight again returns 0 newly notified subscribers (exactly-once settlement).
+    assert_eq(h1.flights.fail_flight(f2_idx).len(), 0)
     assert_eq(h1.active_draining_slots.len(), 1)
     assert_eq(h1.governor.memory_draining, 1024)
     assert(!h1.flights.is_quiescent())

@@ -273,21 +273,26 @@ impl FlightRegistry {
         return Ok(delivered)
     }
 
-    /// Immediately fault a shared flight, closing follower admission and
-    /// detaching/notifying all remaining attached subscribers (Terra R4).
-    pub fn fail_flight(mut self, fidx: i64) -> u32 {
+    /// Immediately fault a shared flight, closing follower admission, recording a
+    /// failure reply (`replied = true`) exactly once for each live subscriber, and
+    /// detaching them while returning the notified subscriber IDs for scope settlement (Terra R5).
+    pub fn fail_flight(mut self, fidx: i64) -> Vec[RequestId] {
         self.entries.as_mut_slice()[fidx].accepting_followers = false
         self.entries.as_mut_slice()[fidx].state = FlightState.Faulted
-        let mut notified: u32 = 0
+        let mut notified = Vec[RequestId].new()
         let sub_len = self.entries[fidx].subscribers.len()
         for j in 0..sub_len {
             if self.entries[fidx].subscribers[j].attached {
+                let req_id = self.entries[fidx].subscribers[j].request
                 self.entries.as_mut_slice()[fidx].subscribers.as_mut_slice()[j].attached = false
-                notified += 1
+                if !self.entries[fidx].subscribers[j].replied {
+                    self.entries.as_mut_slice()[fidx].subscribers.as_mut_slice()[j].replied = true
+                    notified.push(req_id)
+                }
             }
         }
         self.entries.as_mut_slice()[fidx].live_subscribers = 0
-        return notified
+        return move notified
     }
 
     pub fn drain_flight(mut self, flight_gen: u64) -> bool {
@@ -1073,9 +1078,18 @@ impl CompilerHost {
                 let _ = self.take_draining_slot_for(key)
                 self.active_draining_slots.push(draining)
                 if let Some(fidx) = self.flights.find_flight_by_host_request(request) {
-                    // Terra R4: immediately fault the flight, close follower admission,
-                    // notify/detach subscribers, and retain draining slot + budget until quiescence.
-                    let _ = self.flights.fail_flight(fidx)
+                    // Terra R4/R5: immediately fault the flight, close follower admission,
+                    // record failure replies & settle each live subscriber's RequestScope,
+                    // and retain draining slot + budget until quiescence.
+                    let notified = self.flights.fail_flight(fidx)
+                    for n in 0..notified.len() {
+                        if let Some(sidx) = self.find_request_idx(notified[n]) {
+                            if !self.requests[sidx].is_terminal() {
+                                let _ = self.requests.as_mut_slice()[sidx].fail(RequestError.Worker(WorkerError.StorageCorrupt), now_ns)
+                                let _ = self.release_scope_resources(sidx, SlotExit.StorageResetFailed, now_ns)
+                            }
+                        }
+                    }
                     if let Some(mut budget) = self.flights.entries[fidx].host_budget {
                         if budget.state == GrantState.Active {
                             let _ = self.governor.move_to_draining(mut budget)
@@ -1116,7 +1130,15 @@ impl CompilerHost {
             None => {
                 let _ = self.take_draining_slot_for(key)
                 if let Some(fidx) = self.flights.find_flight_by_host_request(request) {
-                    let _ = self.flights.fail_flight(fidx)
+                    let notified = self.flights.fail_flight(fidx)
+                    for n in 0..notified.len() {
+                        if let Some(sidx) = self.find_request_idx(notified[n]) {
+                            if !self.requests[sidx].is_terminal() {
+                                let _ = self.requests.as_mut_slice()[sidx].fail(RequestError.Worker(WorkerError.StorageCorrupt), now_ns)
+                                let _ = self.release_scope_resources(sidx, SlotExit.StorageResetFailed, now_ns)
+                            }
+                        }
+                    }
                     self.flights.entries.as_mut_slice()[fidx].host_slot = None
                     match self.release_flight_resources(fidx, SlotExit.StorageResetFailed, now_ns) {
                         Ok(_) => {},
