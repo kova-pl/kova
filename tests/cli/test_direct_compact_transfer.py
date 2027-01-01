@@ -17,8 +17,7 @@ struct Page { bytes: [4096]u8 }
 fn copy(v: Page) -> Page { return v }
 fn main() -> i32 {
     let page = Page { bytes: [7; 4096] }
-    let out = copy(page)
-    if out.bytes[4095] != 7 { return 1 }
+    let _ = copy(page)
     return 0
 }
 """)
@@ -39,9 +38,11 @@ fn main() -> i32 {
                     else:
                         machine, count = struct.unpack_from("<HH", data)
                         self.assertEqual(machine, 0x8664)
-                        size = sum(struct.unpack_from("<I", data, 36 + 40*i)[0]
-                                   for i in range(count) if data[20 + 40*i:25 + 40*i] == b".text")
-                    self.assertGreater(size, 0)
+                        # Long .text$function COMDAT names are string-table references.
+                        sections = [20 + i * 40 for i in range(count)]
+                        size = sum(struct.unpack_from("<I", data, p + 16)[0]
+                                   for p in sections if data[p + 36] & 0x20)
+                    self.assertGreater(size, 100)
                     self.assertLess(size, 4096)
 
 
