@@ -228,16 +228,21 @@ class IsolationStorm(unittest.TestCase):
                 self.assertEqual(msg["error"]["code"], -32800)
                 self.assertLess(when - start, 0.5)
 
-        # This document is never edited in the next 144 batches. It can
-        # only get another publication through a background sweep.
-        self.latest.pop(active, None)
+        # Drain setup, then measure only between each batch's revision
+        # barrier and its final interactive reply. Never pause for analysis.
+        while any(self.latest.get(uri) != version for uri, (version, _) in self.expected.items()):
+            self.receive()
+        progress = set()
+        background_uris = set()
         elapsed = []
         methods = ("hover", "definition", "completion")
         versions = [1] * len(files)
         for batch in range(144):
             changes = []
+            changed = set()
             for index in range(batch % 4, len(files), 4):
                 versions[index] += 1
+                changed.add(files[index])
                 self.pending[files[index]] = (versions[index], ())
                 changes.append(change(files[index], versions[index],
                                       sources[index] + f"// edit {batch} λ\n"))
@@ -250,6 +255,10 @@ class IsolationStorm(unittest.TestCase):
             while requests:
                 when, msg = self.receive()
                 if "id" not in msg:
+                    uri = msg["params"]["uri"]
+                    if uri not in changed:
+                        progress.add(batch)
+                        background_uris.add(uri)
                     continue
                 name = requests.pop(msg["id"])
                 elapsed.append(when - start)
@@ -261,8 +270,13 @@ class IsolationStorm(unittest.TestCase):
                     self.assertEqual(result["range"]["start"]["line"], 0)
                 else:
                     self.assertIn("answer", [entry["label"] for entry in result])
+            if (batch + 1) % 24 == 0:
+                window = f"batches {batch - 23}..{batch}"
+                self.assertGreaterEqual(len(progress), 3, f"background starvation in {window}")
+                self.assertGreaterEqual(len(background_uris), 3, f"sweep stalled in {window}")
+                progress.clear()
+                background_uris.clear()
 
-        self.assertIn(active, self.latest, "unchanged file starved during edits")
         # A scheduler that drops background work cannot satisfy this barrier.
         wanted = dict(zip(files, versions))
         wanted[self.edited] = 20
