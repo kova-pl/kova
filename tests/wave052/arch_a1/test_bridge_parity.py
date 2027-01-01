@@ -369,13 +369,16 @@ class ArchA1BridgeParityTests(unittest.TestCase):
             [3, 4],      # shard 2: dead$m$i64 + cb (address-taken)
             [6],         # shard 3: coro (must pull coro$sl_init)
         ]
+        # A01a: null analysis is rejected cleanly (duplicate C++ fallback deleted).
+        rc_null, _, err_null = self._lower_to_ir(0, None, None)
+        self.assertEqual(rc_null, 1, f"expected INVALID_ARGUMENT for null analysis, got {rc_null}: {err_null}")
+        self.assertIn("missing required Kova CguAnalysisV1", err_null)
+
         for opt in (0, 2):
             for shard in shards:
-                rc_old, ir_old, err_old = self._lower_to_ir(opt, shard, None)
-                self.assertEqual(rc_old, 0, f"legacy failed opt={opt} shard={shard}: {err_old}")
                 rc_new, ir_new, err_new = self._lower_to_ir(opt, shard, an)
                 self.assertEqual(rc_new, 0, f"analyzed failed opt={opt} shard={shard}: {err_new}")
-                self.assertEqual(ir_old, ir_new, f"IR mismatch for opt={opt} shard={shard}")
+                self.assertTrue(len(ir_new) > 0, f"empty IR for opt={opt} shard={shard}")
 
         # Spot-check semantic invariants on emitted IR:
         _, ir_all, _ = self._lower_to_ir(0, None, an)

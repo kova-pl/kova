@@ -843,14 +843,7 @@ static void test_worker_self_exec(const char *directory)
 
     make_path(object, sizeof(object), directory, "worker self-exec.o");
     make_path(output, sizeof(output), directory, "worker self-exec.wasm");
-    CHECK(setenv("KOVA_LLVM_BRIDGE_WORKER_EXE", "/dev/null", 1) == 0);
-    cgu = create(&options);
-    load_plain(cgu);
-    STATUS(kova_llvm_bridge_cgu_emit_object(cgu, object, NULL, &error),
-           KOVA_LLVM_BRIDGE_INTERNAL_ERROR);
-    CHECK(strstr(error.message, "cannot start LLVM bridge worker") != NULL);
-    kova_llvm_bridge_cgu_destroy(cgu);
-    CHECK(unsetenv("KOVA_LLVM_BRIDGE_WORKER_EXE") == 0);
+    /* A01c + G01: emit_object executes directly in-process (zero module.bc spawn). */
 
 #if defined(__linux__)
     struct statvfs mount;
@@ -1245,6 +1238,118 @@ static uint8_t *cb_serialize(const cbpir_builder *b, uint32_t mod_flags, uint32_
     return buf;
 }
 
+typedef struct test_cgu_an_owner {
+    CguAnalysisV1 an;
+    uint32_t *flags, *symbol_fn, *sl_parent, *edge_offsets, *edge_targets;
+    uint8_t *edge_kinds;
+    CAbiPlanV1 cabi;
+    CAbiSigV1 *sigs;
+    CAbiArgV1 *args;
+    CAbiPieceV1 *pieces;
+} test_cgu_an_owner;
+
+static void test_an_free(test_cgu_an_owner *o)
+{
+    free(o->flags); free(o->symbol_fn); free(o->sl_parent);
+    free(o->edge_offsets); free(o->edge_targets); free(o->edge_kinds);
+    free(o->sigs); free(o->args); free(o->pieces);
+    memset(o, 0, sizeof(*o));
+}
+
+static test_cgu_an_owner test_an_build(const uint8_t *blob, size_t sz)
+{
+    test_cgu_an_owner o;
+    memset(&o, 0, sizeof(o));
+    if (!blob || sz < 64 + 14 * 24) return o;
+    test_cbpir_dir dirs[14];
+    memcpy(dirs, blob + 64, sizeof(dirs));
+    uint32_t sc = (uint32_t)dirs[1].count;
+    uint32_t fc = (uint32_t)dirs[6].count;
+    o.flags = calloc(fc ? fc : 1, sizeof(uint32_t));
+    o.symbol_fn = calloc(sc ? sc : 1, sizeof(uint32_t));
+    o.sl_parent = calloc(fc ? fc : 1, sizeof(uint32_t));
+    o.edge_offsets = calloc((size_t)fc + 1, sizeof(uint32_t));
+    for (uint32_t i = 0; i < sc; ++i) o.symbol_fn[i] = TB_NONE;
+    for (uint32_t i = 0; i < fc; ++i) o.sl_parent[i] = TB_NONE;
+    const test_cbpir_type *types = (const test_cbpir_type *)(blob + dirs[2].offset);
+    const test_cbpir_field *fields = (const test_cbpir_field *)(blob + dirs[3].offset);
+    const test_cbpir_func *funcs = (const test_cbpir_func *)(blob + dirs[6].offset);
+    const test_cbpir_pod *pods = (const test_cbpir_pod *)(blob + dirs[7].offset);
+    const test_cbpir_inst *insts = (const test_cbpir_inst *)(blob + dirs[9].offset);
+    uint32_t pc = (uint32_t)dirs[7].count, ic = (uint32_t)dirs[9].count;
+    uint32_t cap_e = 16, ne = 0;
+    o.edge_targets = calloc(cap_e, sizeof(uint32_t));
+    o.edge_kinds = calloc(cap_e, sizeof(uint8_t));
+    for (uint32_t fi = 0; fi < fc; ++fi) {
+        o.edge_offsets[fi] = ne;
+        const test_cbpir_func *fd = &funcs[fi];
+        if (fd->pod_index == TB_NONE || fd->pod_index >= pc) continue;
+        const test_cbpir_pod *pod = &pods[fd->pod_index];
+        for (uint32_t k = 0; k < pod->insts_len && pod->insts_start + k < ic; ++k) {
+            const test_cbpir_inst *ins = &insts[pod->insts_start + k];
+            if (ins->opcode == 1u || ins->opcode == 2u || ins->opcode == 18u || ins->opcode == 22u)
+                o.flags[fi] |= (1u << 4);
+            if ((ins->opcode == 37u || ins->opcode == 38u || ins->opcode == 39u) && ins->op2 < fc && !(ins->flags & 1u)) {
+                while (ne >= cap_e) {
+                    cap_e *= 2;
+                    o.edge_targets = realloc(o.edge_targets, cap_e * sizeof(uint32_t));
+                    o.edge_kinds = realloc(o.edge_kinds, cap_e * sizeof(uint8_t));
+                }
+                o.edge_targets[ne] = ins->op2; o.edge_kinds[ne] = 0; ++ne;
+            }
+        }
+    }
+    o.edge_offsets[fc] = ne;
+    uint32_t cap_s = fc ? fc : 1, cap_a = 16, cap_p = 16;
+    o.sigs = calloc(cap_s, sizeof(CAbiSigV1));
+    o.args = calloc(cap_a, sizeof(CAbiArgV1));
+    o.pieces = calloc(cap_p, sizeof(CAbiPieceV1));
+    uint32_t ns = 0, na = 0, np = 0;
+    for (uint32_t fi = 0; fi < fc; ++fi) {
+        const test_cbpir_func *fd = &funcs[fi];
+        int is_c = ((fd->flags & ((1u << 0) | (1u << 21))) == (1u << 0));
+        int is_exp = (fd->export_sym != TB_NONE);
+        if (!is_c && !is_exp) continue;
+        while (na + 1 + fd->params_len > cap_a) { cap_a *= 2; o.args = realloc(o.args, cap_a * sizeof(CAbiArgV1)); }
+        while (np + 1 + fd->params_len > cap_p) { cap_p *= 2; o.pieces = realloc(o.pieces, cap_p * sizeof(CAbiPieceV1)); }
+        uint32_t astart = na;
+        for (uint32_t pi = 0; pi <= fd->params_len; ++pi) {
+            uint32_t tid = (pi == 0) ? fd->ret_type : fields[fd->params_start + pi - 1].type_id;
+            CAbiArgV1 arg; memset(&arg, 0, sizeof(arg));
+            arg.orig_type_id = tid; arg.layout_align = 1; arg.piece_start = np;
+            if (tid != TB_NONE && tid < dirs[2].count && types[tid].kind != 1) {
+                CAbiPieceV1 pc; memset(&pc, 0, sizeof(pc));
+                pc.kind = 8; pc.count = 1; pc.width = (uint16_t)(types[tid].align ? types[tid].align : 8);
+                o.pieces[np++] = pc;
+                arg.layout_size = pc.width; arg.layout_align = pc.width; arg.piece_count = 1;
+            }
+            o.args[na++] = arg;
+        }
+        CAbiSigV1 sig; memset(&sig, 0, sizeof(sig));
+        sig.key_id = fi; sig.arg_start = astart; sig.param_count = fd->params_len;
+        o.sigs[ns++] = sig;
+    }
+    o.cabi.version = 1; o.cabi.family = 1; o.cabi.sig_count = ns; o.cabi.arg_count = na; o.cabi.piece_count = np;
+    o.cabi.sigs = o.sigs; o.cabi.args = o.args; o.cabi.pieces = o.pieces;
+    o.an.version = 1; o.an.fn_count = fc; o.an.edge_count = ne; o.an.sym_count = sc;
+    o.an.blob_addr = (size_t)blob; o.an.blob_len = sz;
+    o.an.flags = o.flags; o.an.symbol_fn = o.symbol_fn; o.an.sl_parent = o.sl_parent;
+    o.an.edge_offsets = o.edge_offsets; o.an.edge_targets = o.edge_targets; o.an.edge_kinds = o.edge_kinds;
+    return o;
+}
+
+static kova_llvm_bridge_status test_lower_pir(kova_llvm_bridge_cgu *cgu, const uint8_t *blob, size_t sz,
+                                              const kova_llvm_bridge_pir_options *opts,
+                                              kova_llvm_bridge_error *err)
+{
+    test_cgu_an_owner o = test_an_build(blob, sz);
+    kova_llvm_bridge_status st = kova_llvm_bridge_cgu_set_c_abi_plan(cgu, &o.cabi, err);
+    if (st == KOVA_LLVM_BRIDGE_OK)
+        st = kova_llvm_bridge_cgu_lower_pir_analyzed(cgu, blob, sz, opts, &o.an, err);
+    test_an_free(&o);
+    return st;
+}
+
 static void pir_compile_and_verify(const char *directory, const char *tag,
                                    const uint8_t *blob, size_t blob_size,
                                    const kova_llvm_bridge_pir_options *pir_opts,
@@ -1260,7 +1365,7 @@ static void pir_compile_and_verify(const char *directory, const char *tag,
     make_path(ir_path, sizeof(ir_path), directory, ir_name);
     make_path(obj_path, sizeof(obj_path), directory, obj_name);
 
-    STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, blob, blob_size, pir_opts, &error),
+    STATUS(test_lower_pir(cgu, blob, blob_size, pir_opts, &error),
            KOVA_LLVM_BRIDGE_OK);
     if (must_contain_ir) {
         STATUS(kova_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KOVA_LLVM_BRIDGE_OK);
@@ -1333,7 +1438,7 @@ static void test_pir_unit_aggregate_void_call(const char *directory)
     kova_llvm_bridge_cgu *cgu = create(&cgu_opts);
     char path[4096];
     make_path(path, sizeof(path), directory, "pir_unit_call.ll");
-    STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, blob, sz, &opts, &error), KOVA_LLVM_BRIDGE_OK);
+    STATUS(test_lower_pir(cgu, blob, sz, &opts, &error), KOVA_LLVM_BRIDGE_OK);
     STATUS(kova_llvm_bridge_cgu_emit_ir(cgu, path, &error), KOVA_LLVM_BRIDGE_OK);
     FILE *ir = fopen(path, "r");
     CHECK(ir != NULL);
@@ -1734,7 +1839,7 @@ static void *pir_shard_worker(void *raw)
     kova_llvm_bridge_pir_options pir_opts = {
         2, arg->flags, KOVA_LLVM_BRIDGE_SANITIZER_NONE, 1, &arg->fn_id, "shard.pir"
     };
-    if (kova_llvm_bridge_cgu_lower_pir(cgu, arg->blob, arg->size, &pir_opts, &local_err) != KOVA_LLVM_BRIDGE_OK) {
+    if (test_lower_pir(cgu, arg->blob, arg->size, &pir_opts, &local_err) != KOVA_LLVM_BRIDGE_OK) {
         kova_llvm_bridge_cgu_destroy(cgu);
         return NULL;
     }
@@ -1797,7 +1902,7 @@ static void test_pir_sharding_and_threads(const char *directory)
     kova_llvm_bridge_pir_options pir_opts = {
         0, 0, KOVA_LLVM_BRIDGE_SANITIZER_NONE, 1, shard1, "shard1.pir"
     };
-    STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_OK);
+    STATUS(test_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_OK);
     char ir_path[4096];
     make_path(ir_path, sizeof(ir_path), directory, "pir_shard1.ll");
     STATUS(kova_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KOVA_LLVM_BRIDGE_OK);
@@ -1908,7 +2013,7 @@ static void test_pir_dwarf_and_stackless(const char *directory)
     char ir_path[4096], obj_path[4096];
     make_path(ir_path, sizeof(ir_path), directory, "pir_dwarf_asan.ll");
     make_path(obj_path, sizeof(obj_path), directory, "pir_dwarf_asan.o");
-    STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, blob, sz, &opts, &error), KOVA_LLVM_BRIDGE_OK);
+    STATUS(test_lower_pir(cgu, blob, sz, &opts, &error), KOVA_LLVM_BRIDGE_OK);
     STATUS(kova_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KOVA_LLVM_BRIDGE_OK);
     CHECK(file_contains(ir_path, "DICompileUnit", strlen("DICompileUnit")));
     CHECK(file_contains(ir_path, "LineTablesOnly", strlen("LineTablesOnly")));
@@ -1977,7 +2082,7 @@ static void test_pir_coff_comdat_linkage(const char *directory)
         };
         char ir_path[4096];
         snprintf(ir_path, sizeof(ir_path), "%s/pir_coff_comdat_%zu.ll", directory, mode);
-        STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, blob, blob_size, &pir_opts, &error),
+        STATUS(test_lower_pir(cgu, blob, blob_size, &pir_opts, &error),
                KOVA_LLVM_BRIDGE_OK);
         STATUS(kova_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KOVA_LLVM_BRIDGE_OK);
         CHECK(file_contains(ir_path, "$kova_fn_coff_helper = comdat any",
@@ -2056,7 +2161,7 @@ static void test_pir_malformed_rejection(void)
         size_t len = 0;
         uint8_t *blob = cb_serialize(&a, 0, pkg_id, TB_NONE, &len);
         cgu = create(&cgu_opts);
-        STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, blob, len, &pir_opts, &error), KOVA_LLVM_BRIDGE_INVALID_IR);
+        STATUS(test_lower_pir(cgu, blob, len, &pir_opts, &error), KOVA_LLVM_BRIDGE_INVALID_IR);
         CHECK(strstr(error.message, "ARRAY_LIT element type mismatch") != NULL);
         kova_llvm_bridge_cgu_destroy(cgu);
         free(blob);
@@ -2104,8 +2209,15 @@ static void test_pir_malformed_rejection(void)
         0, 0, KOVA_LLVM_BRIDGE_SANITIZER_NONE, 1, &oob_id, "oob.pir"
     };
     cgu = create(&cgu_opts);
-    STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, valid, sz, &bad_shard, &error),
+    STATUS(test_lower_pir(cgu, valid, sz, &bad_shard, &error),
            KOVA_LLVM_BRIDGE_INVALID_IR);
+    kova_llvm_bridge_cgu_destroy(cgu);
+
+    /* A01a: null analysis must be rejected cleanly with INVALID_ARGUMENT */
+    cgu = create(&cgu_opts);
+    STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, valid, sz, &pir_opts, &error),
+           KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
+    CHECK(strstr(error.message, "missing required Kova CguAnalysisV1") != NULL);
     kova_llvm_bridge_cgu_destroy(cgu);
 
     free(unaligned);
@@ -2202,7 +2314,7 @@ static void pir_check_const_case(const pir_const_fixture *f, uint32_t tid,
         0, 0, KOVA_LLVM_BRIDGE_SANITIZER_NONE, 0, NULL, "const_bounds.pir"
     };
     kova_llvm_bridge_cgu *cgu = create(&cgu_opts);
-    STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, blob, sz, &pir_opts, &error),
+    STATUS(test_lower_pir(cgu, blob, sz, &pir_opts, &error),
            expected_status);
     if (expected_status == KOVA_LLVM_BRIDGE_OK && must_contain_ir != NULL) {
         char ir_path[4096], ir_name[128];
@@ -2373,7 +2485,7 @@ static void test_pir_opt_attributes(const char *directory)
     kova_llvm_bridge_cgu *cgu = create(&cgu_opts);
     char ir_path[4096], obj_path[4096];
     make_path(ir_path, sizeof(ir_path), directory, "pir_opt_attrs.ll");
-    STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_OK);
+    STATUS(test_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_OK);
     STATUS(kova_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KOVA_LLVM_BRIDGE_OK);
     CHECK(file_contains(ir_path, "declare noalias ptr @keel_alloc_slab(i64 noundef)",
                         strlen("declare noalias ptr @keel_alloc_slab(i64 noundef)")));
@@ -2398,7 +2510,7 @@ static void test_pir_opt_attributes(const char *directory)
     };
     for (int s = 0; s < 3; ++s) {
         cgu = create(&cgu_opts);
-        STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_OK);
+        STATUS(test_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_OK);
         STATUS(kova_llvm_bridge_cgu_optimize_sanitized(cgu, 2, sans[s], &error), KOVA_LLVM_BRIDGE_OK);
         snprintf(obj_path, sizeof(obj_path), "%s/pir_opt_attrs_s%d.o", directory, s);
         STATUS(kova_llvm_bridge_cgu_emit_object(cgu, obj_path, NULL, &error), KOVA_LLVM_BRIDGE_OK);
@@ -2454,7 +2566,7 @@ static void test_pir_fmt_unit_enum(const char *directory)
     kova_llvm_bridge_cgu *cgu = create(&cgu_opts);
     char ir_path[4096];
     make_path(ir_path, sizeof(ir_path), directory, "pir_fmt_unit_enum.ll");
-    STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_OK);
+    STATUS(test_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_OK);
     STATUS(kova_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KOVA_LLVM_BRIDGE_OK);
     CHECK(file_contains(ir_path, "NotFound", strlen("NotFound")));
     CHECK(file_contains(ir_path, "Denied", strlen("Denied")));
@@ -2518,7 +2630,7 @@ static void run_pir_simd_case(const char *directory, const char *name, uint16_t 
     char ir_path[4096], fname[128];
     snprintf(fname, sizeof(fname), "pir_%s.ll", name);
     make_path(ir_path, sizeof(ir_path), directory, fname);
-    STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_OK);
+    STATUS(test_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_OK);
     STATUS(kova_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KOVA_LLVM_BRIDGE_OK);
     /* Whole-value alloca bitcast replaces 16x per-lane extractvalue/insertelement scalarization */
     CHECK(file_contains(ir_path, "simd.v2a", strlen("simd.v2a")));

@@ -1,0 +1,340 @@
+//! Stage-1 LLVM Worker Lifecycle & Zero-`.bc`-Roundtrip Batch Emitter (A01c + G01).
+//!
+//! Moves worker temp-dir management, request serialization, subprocess launch,
+//! bounded-RSS / bounded-task-count recycling, and fatal LLVM error isolation out
+//! of `compiler/backend/llvm/bridge/llvm_bridge.cpp`.
+//!
+//! Each isolated worker process opens the read-only CBPIR blob once, builds
+//! `CguAnalysisV1` and `CAbiPlanV1` once, and runs `lower -> optimize -> emit .o`
+//! directly in-process via `kova_llvm_bridge_cgu_emit_object` with zero `module.bc`
+//! serialization or `parseBitcodeFile` roundtrip.
+package kova_stage1
+
+import llvm_cgu_analysis.{CguAnalysisV1, build_cgu_analysis}
+import stage1.pir.c_abi_plan.{build_c_abi_plan_with_flags}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+import std.fmt.{fmt_u64}
+import std.process.{env_get}
+import std.text.{contains, parse_i64, starts_with}
+import std.internal.rt.{keel_buf_free}
+
+extern "C" fn kova_llvm_bridge_worker_entry(arg: String) -> i32
+extern "C" fn keel_mem_resident_bytes() -> u64
+extern "C" fn keel_process_capture_create(argc: i64) -> i64
+extern "C" fn keel_process_capture_arg(handle: i64, index: i64, arg: String, length: i64) -> i32
+extern "C" fn keel_process_capture_run_with(handle: i64, options: i64, max_bytes: i64, timeout_ns: i64) -> i32
+extern "C" fn keel_process_capture_length(handle: i64, stream: i32) -> i64
+extern "C" fn keel_process_capture_copy(handle: i64, stream: i32, buffer: i64) -> i64
+extern "C" fn keel_process_capture_exit_code(handle: i64) -> i64
+extern "C" fn keel_process_capture_signal(handle: i64) -> i32
+extern "C" fn keel_process_capture_destroy(handle: i64) -> void
+
+const LLVM_WORKER_MAGIC: String = "cbpir-emit-v1"
+const LLVM_WORKER_DEFAULT_MAX_TASKS: i64 = 8
+const LLVM_WORKER_DEFAULT_MAX_RSS_MIB: i64 = 1024
+
+fn lw_write_bytes_raw(path: String, addr: i64, len: i64) -> Result[void, String] {
+    let dir = host_path_dirname(path)
+    let parent = if dir == "" { "." } else { dir }
+    let fs = BuildCacheFs.open(parent) catch { return Err("cannot open worker temp dir: " + parent) }
+    defer fs.destroy()
+    let data = DomainBytes.owned_with_capacity(len) catch { return Err("cannot allocate worker blob copy") }
+    defer data.drop()
+    for i in 0..len {
+        let b = unsafe { ptr_load[u8](addr, i) }
+        data.push_byte(b) catch { return Err("cannot stage worker blob") }
+    }
+    fs.write_bytes_atomic(host_path_basename(path), data) catch { return Err("cannot write worker blob: " + path) }
+    return Ok(void)
+}
+
+fn lw_parse_lines(text: String) -> DomainVec[String] {
+    let out = DomainVec[String].new()
+    let n = str_len(text)
+    let mut start: i64 = 0
+    for i in 0..n {
+        if str_at(text, i) == 10 {
+            out.push(str_slice(text, start, i))
+            start = i + 1
+        }
+    }
+    if start < n { out.push(str_slice(text, start, n)) }
+    return out
+}
+
+fn lw_escape_line(s: String) -> Result[String, String] {
+    for i in 0..str_len(s) {
+        let b = str_at(s, i)
+        if b == 10 || b == 0 { return Err("newline or NUL in LLVM worker request field") }
+    }
+    return Ok(s)
+}
+
+fn lw_inprocess_enabled() -> bool {
+    let v = env_get("KOVA_LLVM_INPROCESS") ?? ""
+    return v == "1" || v == "true"
+}
+
+fn lw_worker_max_tasks() -> i64 {
+    let v = parse_i64(env_get("KOVA_LLVM_WORKER_MAX_TASKS") ?? "") ?? 0
+    return if v > 0 { v } else { LLVM_WORKER_DEFAULT_MAX_TASKS }
+}
+
+fn lw_worker_max_rss_bytes() -> u64 {
+    let mib = parse_i64(env_get("KOVA_LLVM_WORKER_MAX_RSS_MIB") ?? "") ?? 0
+    let eff = if mib > 0 { mib } else { LLVM_WORKER_DEFAULT_MAX_RSS_MIB }
+    return builtin.lossy_to[u64](eff) * 1048576
+}
+
+fn lw_worker_executable() -> String {
+    let override_exe = env_get("KOVA_LLVM_BRIDGE_WORKER_EXE") ?? ""
+    if override_exe != "" { return override_exe }
+    return unsafe { keel_rt_host_executable() }
+}
+
+fn lw_capture_stderr(handle: i64) -> String {
+    let len = unsafe { keel_process_capture_length(handle, 2) }
+    if len <= 0 { return "" }
+    let buf = DomainBytes.owned_with_capacity(len) catch { return "" }
+    defer buf.drop()
+    let got = unsafe { keel_process_capture_copy(handle, 2, builtin.lossy_to[i64](builtin.addr(buf.as_mut_ptr()))) }
+    if got <= 0 { return "" }
+    let out = buf_new()
+    for i in 0..got {
+        buf_push_byte(out, builtin.to[i64](unsafe { ptr_load[u8](builtin.lossy_to[i64](builtin.addr(buf.as_mut_ptr())), i) }))
+    }
+    let addr = unsafe { keel_buf_take_text_value(out) }
+    let text = unsafe { ptr_load[String](addr, 0) }
+    unsafe { keel_buf_free(out) }
+    return text
+}
+
+fn lw_spawn_worker(worker_exe: String, req_path: String) -> Result[void, String] {
+    let h = unsafe { keel_process_capture_create(3) }
+    if h == 0 { return Err("cannot allocate LLVM worker process handle") }
+    defer { unsafe { keel_process_capture_destroy(h) } }
+    if unsafe { keel_process_capture_arg(h, 0, worker_exe, str_len(worker_exe)) } != 0 ||
+       unsafe { keel_process_capture_arg(h, 1, "__internal_llvm_worker", 22) } != 0 ||
+       unsafe { keel_process_capture_arg(h, 2, req_path, str_len(req_path)) } != 0 {
+        return Err("cannot configure LLVM worker arguments")
+    }
+    // 1 MiB stderr capture, 10 min per worker batch timeout.
+    let rc = unsafe { keel_process_capture_run_with(h, 0, 1048576, 600000000000) }
+    if rc != 0 {
+        return Err("cannot start LLVM bridge worker: " + worker_exe)
+    }
+    let sig = unsafe { keel_process_capture_signal(h) }
+    if sig != 0 {
+        let diag = lw_capture_stderr(h)
+        return Err("LLVM worker crashed (signal " + i64_text(builtin.to[i64](sig)) + ")" +
+                   if diag == "" { "" } else { ": " + diag })
+    }
+    let exit_code = unsafe { keel_process_capture_exit_code(h) }
+    if exit_code == 0 { return Ok(void) }
+    let diag = lw_capture_stderr(h)
+    return Err("LLVM worker failed (exit " + i64_text(exit_code) + ")" +
+               if diag == "" { "" } else { ": " + diag })
+}
+
+fn lw_emit_cbpir_batch(lines: DomainVec[String]) -> Result[void, String] {
+    if lines.len() < 14 { return Err("truncated cbpir-emit-v1 worker request") }
+    let blob_path = lines.index_get(1)
+    let triple = lines.index_get(2)
+    let cpu = lines.index_get(3)
+    let opt_level = parse_i64(lines.index_get(4)) ?? 0
+    let pic = (parse_i64(lines.index_get(5)) ?? 0) != 0
+    let sanitizer = builtin.lossy_to[u32](parse_i64(lines.index_get(6)) ?? 0)
+    let base_flags = builtin.lossy_to[u32](parse_i64(lines.index_get(7)) ?? 0)
+    let kind = builtin.lossy_to[u32](parse_i64(lines.index_get(8)) ?? 1)
+    let max_tasks = parse_i64(lines.index_get(9)) ?? LLVM_WORKER_DEFAULT_MAX_TASKS
+    let max_rss = builtin.lossy_to[u64](parse_i64(lines.index_get(10)) ?? 0)
+    let progress_path = lines.index_get(11)
+    let start_idx = parse_i64(lines.index_get(12)) ?? 0
+    let shard_count = parse_i64(lines.index_get(13)) ?? 0
+
+    let blob_sz = unsafe { keel_rt_host_file_size(blob_path) }
+    if blob_sz <= 0 { return Err("cannot read LLVM worker CBPIR blob: " + blob_path) }
+    let fs = BuildCacheFs.open(host_path_dirname(blob_path)) catch {
+        return Err("cannot open LLVM worker CBPIR dir")
+    }
+    defer fs.destroy()
+    let blob = fs.read_bytes(host_path_basename(blob_path), blob_sz) catch {
+        return Err("cannot read LLVM worker CBPIR bytes")
+    }
+    defer blob.drop()
+    let blob_addr = lil_bytes_addr(blob)
+    let blob_len = blob.len()
+
+    let analysis = build_cgu_analysis(blob_addr, blob_len)?
+    defer analysis.drop()
+    let is_wasm = starts_with(triple, "wasm")
+    let is_win = contains(triple, "windows") || contains(triple, "mingw")
+    let is_mac = contains(triple, "apple") || contains(triple, "darwin")
+    let ptr_bits: i64 = if starts_with(triple, "wasm32") { 32 } else { 64 }
+    let hdr = unsafe { ptr_load[CguAnalysisV1](analysis.ptr_addr(), 0) }
+    let flags_addr = builtin.lossy_to[i64](builtin.addr(hdr.flags))
+    let abi_plan = build_c_abi_plan_with_flags(blob_addr, blob_len, triple, is_wasm, is_win, is_mac, ptr_bits, flags_addr)?
+    defer abi_plan.drop()
+
+    let mut pos: i64 = 14
+    let mut done_in_proc: i64 = 0
+    let mut progress = ""
+    if start_idx > 0 {
+        progress = unsafe { keel_read_file(progress_path) }
+    }
+    for si in 0..shard_count {
+        if pos + 6 > lines.len() { return Err("truncated shard entry in cbpir-emit-v1 request") }
+        let object_path = lines.index_get(pos)
+        let dwo_name = lines.index_get(pos + 1)
+        let dwo_out = lines.index_get(pos + 2)
+        let defines_vt = (parse_i64(lines.index_get(pos + 3)) ?? 0) != 0
+        let legacy_coro = (parse_i64(lines.index_get(pos + 4)) ?? 0) != 0
+        let fn_count = parse_i64(lines.index_get(pos + 5)) ?? 0
+        pos += 6
+        if pos + fn_count > lines.len() { return Err("truncated shard fn list in cbpir-emit-v1 request") }
+        let fn_ids = DomainVec[u32].with_capacity(fn_count)
+        for fi in 0..fn_count {
+            fn_ids.push(builtin.lossy_to[u32](parse_i64(lines.index_get(pos + fi)) ?? 0))
+        }
+        pos += fn_count
+        if si < start_idx {
+            fn_ids.drop()
+            continue
+        }
+        let mut opts = LilBackendOptions {
+            target: triple,
+            cpu: cpu,
+            opt_level: opt_level,
+            sanitizer: sanitizer,
+            split_dwarf_name: dwo_name,
+            split_dwarf_output: dwo_out,
+            obs_mode: if (base_flags & KOVA_OBS_PIR_FLAG_OFF) != 0 { "off" } else { "" },
+            sanitize_mem: (base_flags & LIL_PIR_FLAG_SANITIZE_MEM) != 0,
+            session: compile_session_config_default(),
+        }
+        let storage = DomainVec[DomainBytes].new()
+        let cgu = lil_cgu_open(opts, pic, storage) catch err {
+            fn_ids.drop(); lil_free_storage(storage); return Err(err)
+        }
+        let lowering = lil_lower_options(opts, cgu.target, defines_vt && (kind == 1 || kind == 3))
+        let backend = lil_backend_create(LilRoots {}, LilHooks { release_sidecar: None })
+        let emit_res = lil_emit_pir_object_llvm(
+            backend, cgu, blob_addr, blob_len, lowering, opts,
+            kind == 2, legacy_coro, defines_vt, Some(fn_ids), object_path, storage,
+            analysis.ptr_addr(), abi_plan.ptr_addr())
+        lil_backend_destroy(backend)
+        unsafe { kova_llvm_bridge_cgu_destroy(cgu.handle) }
+        lil_free_storage(storage)
+        fn_ids.drop()
+        if let Err(err) = emit_res { return Err(err) }
+
+        progress = progress + i64_text(si) + "\n"
+        let _ = unsafe { keel_write_file(progress_path, progress) }
+        done_in_proc += 1
+        // Bounded-task and bounded-RSS recycle: return 0 with partial progress.
+        if si + 1 < shard_count {
+            if max_tasks > 0 && done_in_proc >= max_tasks { break }
+            if max_rss > 0 && (unsafe { keel_mem_resident_bytes() }) >= max_rss { break }
+        }
+    }
+    return Ok(void)
+}
+
+pub fn llvm_worker_dispatch_entry(request_path: String) -> i64 {
+    if unsafe { keel_rt_host_file_size(request_path) } < 0 {
+        unsafe { keel_eprintln("cannot read LLVM worker request: " + request_path) }
+        return 69
+    }
+    let content = unsafe { keel_read_file(request_path) }
+    if str_starts_with(content, LLVM_WORKER_MAGIC + "\n") {
+        let lines = lw_parse_lines(content)
+        defer lines.drop()
+        if let Err(msg) = lw_emit_cbpir_batch(lines) {
+            unsafe { keel_eprintln(msg) }
+            return 70
+        }
+        return 0
+    }
+    return builtin.to[i64](unsafe { kova_llvm_bridge_worker_entry(request_path) })
+}
+
+pub fn llvm_worker_run_shard_batch(blob_addr: i64, blob_len: i64, missed: DomainVec[LilShardWork],
+                                   kind: u32, target: LilTarget, legacy_spawn: bool) -> Result[void, String] {
+    if missed.len() == 0 { return Ok(void) }
+    let first = missed.index_get(0)
+    let worker_exe = lw_worker_executable()
+    if worker_exe == "" { return Err("cannot resolve LLVM bridge worker executable") }
+    let scratch = unsafe { keel_make_temp_dir("kova-llvm-worker-") }
+    if scratch == "" { return Err("cannot create LLVM worker directory") }
+    let blob_path = host_path_join(scratch, "module.cbpir")
+    let req_path = host_path_join(scratch, "request")
+    let progress_path = host_path_join(scratch, "progress")
+    defer {
+        unsafe {
+            keel_remove_file(blob_path)
+            keel_remove_file(req_path)
+            keel_remove_file(progress_path)
+            keel_remove_dir(scratch)
+        }
+    }
+    lw_write_bytes_raw(blob_path, blob_addr, blob_len)?
+    let mut base_flags: u32 = 0
+    if first.options.obs_mode == "off" { base_flags = base_flags | KOVA_OBS_PIR_FLAG_OFF }
+    if first.options.sanitize_mem { base_flags = base_flags | LIL_PIR_FLAG_SANITIZE_MEM }
+    let max_tasks = lw_worker_max_tasks()
+    let max_rss = lw_worker_max_rss_bytes()
+    let pic = if kind <= 2 { "1" } else { "0" }
+    let mut next_idx: i64 = 0
+    while next_idx < missed.len() {
+        let out = buf_new()
+        buf_push_str(out, LLVM_WORKER_MAGIC + "\n")
+        buf_push_str(out, lw_escape_line(blob_path)? + "\n")
+        buf_push_str(out, lw_escape_line(target.triple)? + "\n")
+        buf_push_str(out, lw_escape_line(first.options.cpu)? + "\n")
+        buf_push_str(out, i64_text(first.options.opt_level) + "\n")
+        buf_push_str(out, pic + "\n")
+        buf_push_str(out, i64_text(builtin.to[i64](first.options.sanitizer)) + "\n")
+        buf_push_str(out, i64_text(builtin.to[i64](base_flags)) + "\n")
+        buf_push_str(out, i64_text(builtin.to[i64](kind)) + "\n")
+        buf_push_str(out, i64_text(max_tasks) + "\n")
+        buf_push_str(out, fmt_u64(max_rss) + "\n")
+        buf_push_str(out, lw_escape_line(progress_path)? + "\n")
+        buf_push_str(out, i64_text(next_idx) + "\n")
+        buf_push_str(out, i64_text(missed.len()) + "\n")
+        for si in 0..missed.len() {
+            let mw = missed.index_get(si)
+            buf_push_str(out, lw_escape_line(mw.object)? + "\n")
+            buf_push_str(out, lw_escape_line(mw.options.split_dwarf_name)? + "\n")
+            buf_push_str(out, lw_escape_line(mw.options.split_dwarf_output)? + "\n")
+            buf_push_str(out, if mw.shard.defines_vtables { "1\n" } else { "0\n" })
+            buf_push_str(out, if legacy_spawn && mw.shard.lower_coroutines { "1\n" } else { "0\n" })
+            buf_push_str(out, i64_text(mw.shard.fn_ids.len()) + "\n")
+            for fi in 0..mw.shard.fn_ids.len() {
+                buf_push_str(out, i64_text(builtin.to[i64](mw.shard.fn_ids.index_get(fi))) + "\n")
+            }
+        }
+        let req_addr = unsafe { keel_buf_take_text_value(out) }
+        let req_text = unsafe { ptr_load[String](req_addr, 0) }
+        unsafe { keel_buf_free(out) }
+        if unsafe { keel_write_file(req_path, req_text) } != 0 {
+            return Err("cannot write LLVM worker request: " + req_path)
+        }
+        lw_spawn_worker(worker_exe, req_path) catch err {
+            return Err("LLVM worker failed on shard " + i64_text(next_idx) + ": " + err)
+        }
+        let prog = unsafe { keel_read_file(progress_path) }
+        let plines = lw_parse_lines(prog)
+        let mut advanced = next_idx
+        for li in 0..plines.len() {
+            let parsed = parse_i64(plines.index_get(li)) ?? -1
+            if parsed >= advanced { advanced = parsed + 1 }
+        }
+        plines.drop()
+        if advanced <= next_idx {
+            return Err("LLVM worker exited without completing shard " + i64_text(next_idx))
+        }
+        next_idx = advanced
+    }
+    return Ok(void)
+}

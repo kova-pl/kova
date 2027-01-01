@@ -62,6 +62,35 @@ class _BridgePirOptions(ctypes.Structure):
     ]
 
 
+class _CguAnalysisV1(ctypes.Structure):
+    _fields_ = [
+        ("version", ctypes.c_uint32),
+        ("fn_count", ctypes.c_uint32),
+        ("edge_count", ctypes.c_uint32),
+        ("sym_count", ctypes.c_uint32),
+        ("blob_addr", ctypes.c_size_t),
+        ("blob_len", ctypes.c_size_t),
+        ("flags", ctypes.POINTER(ctypes.c_uint32)),
+        ("symbol_fn", ctypes.POINTER(ctypes.c_uint32)),
+        ("sl_parent", ctypes.POINTER(ctypes.c_uint32)),
+        ("edge_offsets", ctypes.POINTER(ctypes.c_uint32)),
+        ("edge_targets", ctypes.POINTER(ctypes.c_uint32)),
+        ("edge_kinds", ctypes.POINTER(ctypes.c_uint8)),
+    ]
+
+
+def _empty_analysis(blob_addr: int, blob: bytes):
+    dirs = [struct.unpack_from("<IIQQ", blob, 64 + i * 24) for i in range(14)]
+    sc = int(dirs[1][3])
+    fc = int(dirs[6][3])
+    flags = (ctypes.c_uint32 * max(1, fc))()
+    sym_fn = (ctypes.c_uint32 * max(1, sc))(*([0xFFFFFFFF] * max(1, sc)))
+    sl_parent = (ctypes.c_uint32 * max(1, fc))(*([0xFFFFFFFF] * max(1, fc)))
+    edge_off = (ctypes.c_uint32 * (fc + 1))()
+    an = _CguAnalysisV1(1, fc, 0, sc, blob_addr, len(blob), flags, sym_fn, sl_parent, edge_off, None, None)
+    return an, (flags, sym_fn, sl_parent, edge_off)
+
+
 def _align8(value: int) -> int:
     return (value + 7) & ~7
 
@@ -92,14 +121,15 @@ def _load_bridge(bridge_path: Path):
     ]
     lib.kova_llvm_bridge_cgu_create.restype = ctypes.c_int32
 
-    lib.kova_llvm_bridge_cgu_lower_pir.argtypes = [
+    lib.kova_llvm_bridge_cgu_lower_pir_analyzed.argtypes = [
         ctypes.c_void_p,
         ctypes.c_void_p,
         ctypes.c_size_t,
         ctypes.POINTER(_BridgePirOptions),
+        ctypes.POINTER(_CguAnalysisV1),
         ctypes.POINTER(_BridgeError),
     ]
-    lib.kova_llvm_bridge_cgu_lower_pir.restype = ctypes.c_int32
+    lib.kova_llvm_bridge_cgu_lower_pir_analyzed.restype = ctypes.c_int32
 
     lib.kova_llvm_bridge_cgu_emit_ir.argtypes = [
         ctypes.c_void_p,
@@ -240,11 +270,13 @@ def _lower_cbpir_with_bridge(
             shard_fn_ids=None,
             module_name=b"r34_fmt_spec",
         )
-        rc = lib.kova_llvm_bridge_cgu_lower_pir(
+        an, _keep = _empty_analysis(ctypes.addressof(aligned_buf), blob)
+        rc = lib.kova_llvm_bridge_cgu_lower_pir_analyzed(
             cgu,
             ctypes.cast(aligned_buf, ctypes.c_void_p),
             len(blob),
             ctypes.byref(pir_opts),
+            ctypes.byref(an),
             ctypes.byref(err),
         )
         msg = err.message.decode("utf-8", errors="replace")

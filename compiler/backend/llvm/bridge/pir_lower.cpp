@@ -394,11 +394,6 @@ bool PirLowerer::is_non_poison_scalar_type(uint32_t type_id) const noexcept {
     return t && t->kind == CBPIR_TY_BOOL;
 }
 
-static bool requires_raw_ssa(const CbpirInst& ins) {
-    return ins.opcode == CBPIR_OP_PHI || ins.opcode == CBPIR_OP_JUMP ||
-           ins.opcode == CBPIR_OP_PARAM || ins.opcode == CBPIR_OP_BLOCK;
-}
-
 bool PirLowerer::is_mut_slice_type(uint32_t type_id) const noexcept {
     const auto* t = types_.raw_type(type_id);
     return t && t->kind == CBPIR_TY_SLICE_MUT;
@@ -445,109 +440,6 @@ static void apply_copy_slot_attrs(Target* t, unsigned idx, llvm::Type* ty,
     if (align > 1u) t->addParamAttr(idx, A::getWithAlignment(ctx, llvm::Align(align)));
 }
 
-namespace {
-struct OwnedCguAnalysis {
-    std::vector<uint32_t> flags, symbol_fn, sl_parent, edge_offsets, edge_targets;
-    std::vector<uint8_t> edge_kinds;
-    CguAnalysisV1 view(const cbpir::CbpirView& v) const noexcept {
-        return {1u, static_cast<uint32_t>(v.func_count), static_cast<uint32_t>(edge_targets.size()),
-                static_cast<uint32_t>(v.sym_count), 0, 0, flags.data(), symbol_fn.data(),
-                sl_parent.data(), edge_offsets.data(), edge_targets.data(), edge_kinds.data()};
-    }
-};
-OwnedCguAnalysis build_cgu_analysis(const CbpirView& v) {
-    OwnedCguAnalysis out;
-    const uint32_t fc = static_cast<uint32_t>(v.func_count), sc = static_cast<uint32_t>(v.sym_count);
-    out.flags.assign(fc, 0u);
-    out.symbol_fn.assign(sc, CBPIR_NONE);
-    out.sl_parent.assign(fc, CBPIR_NONE);
-    out.edge_offsets.assign(static_cast<size_t>(fc) + 1u, 0u);
-    std::unordered_map<std::string_view, uint32_t> sym_to_fn;
-    sym_to_fn.reserve(fc * 2u + 1u);
-    for (uint32_t i = 0; i < fc; ++i) {
-        if (auto n = v.sym_str(v.funcs[i].name_sym); !n.empty()) sym_to_fn.emplace(n, i);
-        if (auto k = v.sym_str(v.funcs[i].link_sym); !k.empty()) sym_to_fn.emplace(k, i);
-    }
-    auto find_sym = [&](uint32_t sid) -> uint32_t {
-        if (sid >= sc) return CBPIR_NONE;
-        auto it = sym_to_fn.find(v.sym_str(sid));
-        return it == sym_to_fn.end() ? CBPIR_NONE : it->second;
-    };
-    for (uint32_t s = 0; s < sc; ++s) out.symbol_fn[s] = find_sym(s);
-    auto for_each_ref = [&](const CbpirInst& ins, bool calls, bool spawn_init, auto&& emit) {
-        switch (ins.opcode) {
-        case CBPIR_OP_CALL: case CBPIR_OP_CALL_RESOLVED: case CBPIR_OP_MUST_TAIL_CALL:
-            if (calls) emit((ins.flags & CBPIR_IF_AUX_A) ? find_sym(ins.op2) : ins.op2, KOVA_CGU_AN_EDGE_DIRECT_CALL);
-            break;
-        case CBPIR_OP_CLOSURE: case CBPIR_OP_FN_ADDR: case CBPIR_OP_ADDRESS_OF:
-            emit((ins.op0 != CBPIR_NONE && ins.op0 < fc) ? ins.op0 : find_sym(ins.opcode == CBPIR_OP_CLOSURE ? ins.op2 : (ins.opcode == CBPIR_OP_FN_ADDR ? ins.op1 : ins.op0)), KOVA_CGU_AN_EDGE_INDIRECT_ADDR);
-            break;
-        case CBPIR_OP_SPAWN_CLOSURE:
-            for (uint32_t pos = 0; pos + 1u < ins.op1 && static_cast<size_t>(ins.op0) + pos + 1u < v.extra_u32_count;) {
-                uint32_t tag = v.extra_u32[ins.op0 + pos];
-                if (tag == CBPIR_XTAG_BINDING) { pos += 3u; continue; }
-                if (tag == CBPIR_XTAG_SYM) {
-                    uint32_t sid = v.extra_u32[ins.op0 + pos + 1u];
-                    emit(find_sym(sid), KOVA_CGU_AN_EDGE_INDIRECT_ADDR);
-                    if (spawn_init)
-                        if (auto it = sym_to_fn.find(std::string(v.sym_str(sid)) + "$sl_init"); it != sym_to_fn.end())
-                            emit(it->second, KOVA_CGU_AN_EDGE_SPAWN_INIT);
-                }
-                pos += 2u;
-            }
-            break;
-        default: break;
-        }
-    };
-    for (uint32_t ii = 0; ii < v.inst_count; ++ii)
-        for_each_ref(v.insts[ii], false, false, [&](uint32_t t, uint8_t) { if (t < fc) out.flags[t] |= KOVA_CGU_AN_FLAG_ADDRESS_TAKEN; });
-    for (uint32_t gi = 0; gi < v.global_count; ++gi) {
-        const auto& g = v.globals[gi];
-        if (g.kind == CBPIR_GLOBAL_VTABLE && static_cast<size_t>(g.extra_start) + g.extra_len <= v.extra_u32_count)
-            for (uint32_t mi = 0; mi < g.extra_len; ++mi)
-                if (uint32_t mfn = v.extra_u32[g.extra_start + mi]; mfn < fc)
-                    out.flags[mfn] |= KOVA_CGU_AN_FLAG_ADDRESS_TAKEN | KOVA_CGU_AN_FLAG_VTABLE_TARGET;
-    }
-    std::vector<std::vector<uint32_t>> sl_kids(fc);
-    for (uint32_t i = 0; i < fc; ++i) {
-        if ((v.funcs[i].flags & CBPIR_FN_SL_ENTRY) == 0u) continue;
-        std::string_view base = cbpir_sl_parent_name(v.sym_str(v.funcs[i].name_sym), v.funcs[i].effect_mask);
-        if (base.empty()) continue;
-        if (auto it = sym_to_fn.find(base); it != sym_to_fn.end()) {
-            out.sl_parent[i] = it->second;
-            out.flags[it->second] |= KOVA_CGU_AN_FLAG_HAS_SL_CHILD;
-            sl_kids[it->second].push_back(i);
-        }
-    }
-    auto add_edge = [&](uint32_t t, uint8_t k) {
-        if (t < fc) { out.edge_targets.push_back(t); out.edge_kinds.push_back(k); }
-    };
-    for (uint32_t i = 0; i < fc; ++i) {
-        const auto& fd = v.funcs[i];
-        std::string_view ln = v.sym_str(fd.name_sym);
-        bool mono = ln.find("$m$") != std::string_view::npos || ln.find("$eff_sync") != std::string_view::npos ||
-                    ln.find("$eff_susp_") != std::string_view::npos;
-        if (mono) out.flags[i] |= KOVA_CGU_AN_FLAG_MONO_SPEC;
-        if (mono && (fd.flags & CBPIR_FN_WEAK_ODR) &&
-            !(fd.flags & (CBPIR_FN_IS_PUB | CBPIR_FN_PINNED | CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED | CBPIR_FN_MAY_SUSPEND | CBPIR_FN_SL_ENTRY)) &&
-            fd.export_sym == CBPIR_NONE && !(fd.effect_mask >> 63) &&
-            !(out.flags[i] & KOVA_CGU_AN_FLAG_HAS_SL_CHILD) && ln != "main" && ln != "keel_vthread_entry")
-            out.flags[i] |= KOVA_CGU_AN_FLAG_PRUNABLE_LOCAL;
-        out.edge_offsets[i] = static_cast<uint32_t>(out.edge_targets.size());
-        for (uint32_t sl : sl_kids[i]) add_edge(sl, KOVA_CGU_AN_EDGE_SL_CHILD);
-        if (fd.pod_index >= v.pod_count) continue;
-        const auto& pod = v.pods[fd.pod_index];
-        for (uint32_t k = 0; k < pod.insts_len; ++k) {
-            const auto& ins = v.insts[pod.insts_start + k];
-            if (requires_raw_ssa(ins)) out.flags[i] |= KOVA_CGU_AN_FLAG_REQUIRES_RAW_SSA;
-            for_each_ref(ins, true, true, add_edge);
-        }
-    }
-    out.edge_offsets[fc] = static_cast<uint32_t>(out.edge_targets.size());
-    return out;
-}
-} // namespace
-
 bool validate_cgu_analysis(const CbpirView& v, const uint8_t* blob, size_t len,
                            const CguAnalysisV1* an, std::string& err) {
     auto fail = [&](const char* m) { err = m; return false; };
@@ -586,8 +478,11 @@ bool PirLowerer::predeclare_functions(std::string& err) {
     fn_expands_mut_slice_.assign(view_.func_count, false);
     fn_requires_raw_ssa_.assign(view_.func_count, false);
     if ((view_.header->module_flags & CBPIR_MOD_HAS_CORO) != 0u) has_coro_ = true;
-    OwnedCguAnalysis owned_an;
-    const CguAnalysisV1 an = config_.analysis ? *config_.analysis : (owned_an = build_cgu_analysis(view_)).view(view_);
+    if (!config_.analysis) {
+        err = "cgu_analysis: missing required Kova CguAnalysisV1";
+        return false;
+    }
+    const CguAnalysisV1& an = *config_.analysis;
     for (uint32_t i = 0; i < view_.func_count; ++i)
         fn_requires_raw_ssa_[i] = (an.flags[i] & KOVA_CGU_AN_FLAG_REQUIRES_RAW_SSA) != 0u;
     auto is_addr_taken = [&](uint32_t fi) { return (an.flags[fi] & KOVA_CGU_AN_FLAG_ADDRESS_TAKEN) != 0u; };
@@ -729,10 +624,9 @@ bool PirLowerer::predeclare_functions(std::string& err) {
                         CBPIR_FN_IMPORTED | CBPIR_FN_RUNTIME | CBPIR_FN_MULTIVERSION)) == 0u &&
             f.pod_index < view_.pod_count && !(an.flags[i] & KOVA_CGU_AN_FLAG_REQUIRES_RAW_SSA);
         llvm::FunctionType* ft = nullptr;
-        CAbiArg ext_ret_abi{};
-        std::vector<CAbiArg> ext_param_abis;
+        CAbiArgRange ext_sig{};
         if (uses_c_abi(f)) {
-            if (!build_c_abi_fn_type(f, true, ft, ext_ret_abi, ext_param_abis, err)) return false;
+            if (!build_c_abi_fn_type(i, false, ft, ext_sig, err)) return false;
         } else {
             llvm::Type* ret_ty = nullptr;
             if (dps_sret) {
@@ -817,7 +711,7 @@ bool PirLowerer::predeclare_functions(std::string& err) {
             fn = llvm::Function::Create(ft, stub_win32_extern ? llvm::GlobalValue::InternalLinkage : linkage,
                                         llvm::StringRef(link_name.data(), link_name.size()), mod_);
             if (uses_c_abi(f)) {
-                apply_c_abi_fn_attrs(fn, ext_ret_abi, ext_param_abis);
+                apply_c_abi_fn_attrs(fn, ext_sig);
                 apply_runtime_fn_attrs(fn, llvm::StringRef(link_name.data(), link_name.size()));
             }
             if (stub_win32_extern) {
@@ -1264,9 +1158,8 @@ llvm::Function* PirLowerer::get_or_declare_export_wrapper(uint32_t fn_id, std::s
     std::string_view exp_name = fd.export_sym != CBPIR_NONE ? view_.sym_str(fd.export_sym) : std::string_view{};
     if (exp_name.empty()) return funcs_[fn_id];
     llvm::FunctionType* ft = nullptr;
-    CAbiArg ret_abi{};
-    std::vector<CAbiArg> param_abis;
-    if (!build_c_abi_fn_type(fd, true, ft, ret_abi, param_abis, err)) return nullptr;
+    CAbiArgRange sig{};
+    if (!build_c_abi_fn_type(fn_id, false, ft, sig, err)) return nullptr;
     llvm::StringRef ename(exp_name.data(), exp_name.size());
     if (llvm::Function* w = mod_.getFunction(ename)) {
         if (!w->isDeclaration() || w->getFunctionType() == ft) return w;
@@ -1274,7 +1167,7 @@ llvm::Function* PirLowerer::get_or_declare_export_wrapper(uint32_t fn_id, std::s
         w->setName(ename + ".decl_old");
     }
     auto* w = llvm::Function::Create(ft, llvm::GlobalValue::ExternalLinkage, ename, mod_);
-    apply_c_abi_fn_attrs(w, ret_abi, param_abis);
+    apply_c_abi_fn_attrs(w, sig);
     return w;
 }
 
@@ -1286,21 +1179,20 @@ llvm::Function* PirLowerer::get_or_emit_c_abi_thunk(uint32_t fn_id, std::string&
     std::string tname = funcs_[fn_id]->getName().str() + ".cabi_thunk";
     if (auto* existing = mod_.getFunction(tname)) return existing;
     llvm::FunctionType* ft = nullptr;
-    CAbiArg ret_abi{};
-    std::vector<CAbiArg> param_abis;
-    if (!build_c_abi_fn_type(view_.funcs[fn_id], true, ft, ret_abi, param_abis, err)) return nullptr;
+    CAbiArgRange sig{};
+    if (!build_c_abi_fn_type(fn_id, false, ft, sig, err)) return nullptr;
     auto* thunk = llvm::Function::Create(ft, llvm::GlobalValue::LinkOnceODRLinkage, tname, mod_);
     thunk->setVisibility(llvm::GlobalValue::HiddenVisibility);
     if (!config_.is_wasm && !mod_.getTargetTriple().isOSBinFormatMachO()) {
         thunk->setComdat(mod_.getOrInsertComdat(thunk->getName()));
     }
-    apply_c_abi_fn_attrs(thunk, ret_abi, param_abis);
+    apply_c_abi_fn_attrs(thunk, sig);
     thunk->addFnAttr(llvm::Attribute::NoUnwind);
     // Do NOT install an FFI trap guard on `.cabi_thunk`: `std.err.isolate` /
     // `keel_rt_isolate_call` pass captureless `extern "C" fn` closures that
     // must unwind into the enclosing `isolate_call` frame. (Non-`@export`
     // callbacks passed to foreign C do not establish an FFI trap boundary.)
-    return emit_c_abi_wrapper_body(fn_id, thunk, ret_abi, param_abis, false, err) ? thunk : nullptr;
+    return emit_c_abi_wrapper_body(fn_id, thunk, sig, false, err) ? thunk : nullptr;
 }
 
 static bool fn_may_trap_in_module(llvm::Function* root) {
@@ -1324,10 +1216,10 @@ static bool fn_may_trap_in_module(llvm::Function* root) {
     return false;
 }
 
-bool PirLowerer::emit_c_abi_wrapper_body(uint32_t fn_id, llvm::Function* wrapper, const CAbiArg& ret_abi,
-                                         const std::vector<CAbiArg>& param_abis, bool guard_ffi_trap,
-                                         std::string& err) {
+bool PirLowerer::emit_c_abi_wrapper_body(uint32_t fn_id, llvm::Function* wrapper, const CAbiArgRange& sig,
+                                         bool guard_ffi_trap, std::string& err) {
     const auto& fd = view_.funcs[fn_id];
+    const auto& ret_abi = *sig.ret;
     struct IpGuard {
         llvm::IRBuilder<>& builder;
         llvm::IRBuilderBase::InsertPoint saved;
@@ -1362,7 +1254,7 @@ bool PirLowerer::emit_c_abi_wrapper_body(uint32_t fn_id, llvm::Function* wrapper
     };
     unsigned arg_idx = 0u;
     llvm::Value* sret_ptr = nullptr;
-    if (ret_abi.mode == CAbiPass::Sret) {
+    if (ret_abi.mode == KOVA_CABI_PASS_SRET) {
         sret_ptr = wrapper->getArg(0);
         sret_ptr->setName("result");
         arg_idx = 1u;
@@ -1372,43 +1264,48 @@ bool PirLowerer::emit_c_abi_wrapper_body(uint32_t fn_id, llvm::Function* wrapper
     llvm::SmallVector<llvm::Value*, 8> call_args;
     for (uint32_t pi = 0; pi < fd.params_len; ++pi) {
         const auto& p = view_.fields[fd.params_start + pi];
-        const auto& pa = param_abis[pi];
+        const auto& pa = sig.params[pi];
         llvm::Type* orig_ty = types_.get_type(p.type_id, err);
         if (!orig_ty) return false;
+        const bool is_text = (pa.flags & KOVA_CABI_FLAG_TEXT) != 0u;
+        const bool is_unit_enum = (pa.flags & KOVA_CABI_FLAG_UNIT_ENUM) != 0u;
+        llvm::Type* tag_ty = is_unit_enum ? llvm::Type::getIntNTy(ctx_, pa.enum_tag_bytes * 8u) : nullptr;
         llvm::Value* unpacked = nullptr;
-        if (pa.is_text || pa.enum_tag_ty) {
+        if (is_text || tag_ty) {
             llvm::SmallVector<unsigned, 4> path;
             uint32_t inner = p.type_id;
             if (!unwrap_transparent_type(inner, path, err)) return false;
             llvm::Value* value = wrapper->getArg(arg_idx++);
-            if (pa.is_text) {
+            if (is_text) {
                 PirVal tv{};
                 if (!emit_from_cstr(wctx, value, inner, tv, err)) return false;
                 value = tv.v;
             } else {
                 path.push_back(0u);
-                if (value->getType() != pa.enum_tag_ty) {
-                    value = builder_.CreateIntCast(value, pa.enum_tag_ty, false);
-                }
+                if (value->getType() != tag_ty) value = builder_.CreateIntCast(value, tag_ty, false);
             }
             unpacked = path.empty()
                            ? value
                            : builder_.CreateInsertValue(llvm::Constant::getNullValue(orig_ty), value, path);
-        } else if (pa.mode != CAbiPass::Direct) {
-            unpacked = builder_.CreateAlignedLoad(orig_ty, wrapper->getArg(arg_idx++), llvm::Align(pa.layout.align));
-        } else if (pa.pieces.empty()) {
+        } else if (pa.mode != KOVA_CABI_PASS_DIRECT) {
+            unpacked = builder_.CreateAlignedLoad(orig_ty, wrapper->getArg(arg_idx++), llvm::Align(std::max<uint32_t>(1u, pa.layout_align)));
+        } else if (pa.piece_count == 0u) {
             unpacked = llvm::Constant::getNullValue(orig_ty->isVoidTy() ? i8_ty : orig_ty);
-        } else if (pa.pieces.size() == 1u && pa.pieces[0].llvm_ty == orig_ty) {
+        } else if (pa.piece_count == 1u && c_abi_piece_llvm_type(pa, *cabi_piece(pa, 0), false, err) == orig_ty) {
             unpacked = wrapper->getArg(arg_idx++);
         } else {
-            uint64_t buf_sz = pa.layout.size;
-            for (const auto& pc : pa.pieces) buf_sz = std::max(buf_sz, pc.offset + pc.size);
-            uint64_t al = std::max<uint64_t>(8u, pa.layout.align);
-            llvm::Value* slot = create_entry_alloca(wctx, llvm::ArrayType::get(i8_ty, buf_sz), al, "cabi.unpack");
-            for (const auto& pc : pa.pieces) {
-                builder_.CreateAlignedStore(wrapper->getArg(arg_idx++), gep_off(slot, pc.offset), llvm::Align(1));
+            if (!err.empty()) return false;
+            uint64_t buf_sz = pa.layout_size;
+            for (uint32_t k = 0; k < pa.piece_count; ++k) {
+                const auto* pc = cabi_piece(pa, k);
+                buf_sz = std::max<uint64_t>(buf_sz, uint64_t(pc->offset) + pc->width);
             }
-            unpacked = builder_.CreateAlignedLoad(orig_ty, slot, llvm::Align(pa.layout.align));
+            uint64_t al = std::max<uint64_t>(8u, pa.layout_align);
+            llvm::Value* slot = create_entry_alloca(wctx, llvm::ArrayType::get(i8_ty, buf_sz), al, "cabi.unpack");
+            for (uint32_t k = 0; k < pa.piece_count; ++k) {
+                builder_.CreateAlignedStore(wrapper->getArg(arg_idx++), gep_off(slot, cabi_piece(pa, k)->offset), llvm::Align(1));
+            }
+            unpacked = builder_.CreateAlignedLoad(orig_ty, slot, llvm::Align(std::max<uint32_t>(1u, pa.layout_align)));
         }
         const bool is_mut_param = (pi == 0u && borrowed) || (p.flags & CBPIR_FIELDF_SCOPED_MUT) != 0u;
         if (!is_mut_param && expand_mut_slice && is_mut_slice_type(p.type_id)) {
@@ -1419,17 +1316,19 @@ bool PirLowerer::emit_c_abi_wrapper_body(uint32_t fn_id, llvm::Function* wrapper
         }
     }
     auto* res = builder_.CreateCall(funcs_[fn_id], call_args);
-    if (ret_abi.mode == CAbiPass::Sret) {
-        builder_.CreateAlignedStore(res, sret_ptr, llvm::Align(ret_abi.layout.align));
+    const bool ret_is_text = (ret_abi.flags & KOVA_CABI_FLAG_TEXT) != 0u;
+    const bool ret_is_unit_enum = (ret_abi.flags & KOVA_CABI_FLAG_UNIT_ENUM) != 0u;
+    if (ret_abi.mode == KOVA_CABI_PASS_SRET) {
+        builder_.CreateAlignedStore(res, sret_ptr, llvm::Align(std::max<uint32_t>(1u, ret_abi.layout_align)));
         finish_ret(nullptr);
-    } else if (types_.is_void(fd.ret_type) || ret_abi.pieces.empty()) {
+    } else if (types_.is_void(fd.ret_type) || ret_abi.piece_count == 0u) {
         finish_ret(nullptr);
-    } else if (ret_abi.is_text || ret_abi.enum_tag_ty) {
+    } else if (ret_is_text || ret_is_unit_enum) {
         llvm::SmallVector<unsigned, 4> path;
         uint32_t inner = fd.ret_type;
         if (!unwrap_transparent_type(inner, path, err)) return false;
         llvm::Value* val = path.empty() ? static_cast<llvm::Value*>(res) : builder_.CreateExtractValue(res, path);
-        if (ret_abi.is_text) {
+        if (ret_is_text) {
             llvm::Value* p = nullptr;
             if (!emit_string_address(wctx, {val, inner, 0}, p, err)) return false;
             finish_ret(p);
@@ -1443,22 +1342,29 @@ bool PirLowerer::emit_c_abi_wrapper_body(uint32_t fn_id, llvm::Function* wrapper
     } else if (wrapper->getReturnType() == res->getType()) {
         finish_ret(res);
     } else {
-        uint64_t buf_sz = ret_abi.layout.size;
-        for (const auto& pc : ret_abi.pieces) buf_sz = std::max(buf_sz, pc.offset + pc.size);
+        uint64_t buf_sz = ret_abi.layout_size;
+        for (uint32_t k = 0; k < ret_abi.piece_count; ++k) {
+            const auto* pc = cabi_piece(ret_abi, k);
+            buf_sz = std::max<uint64_t>(buf_sz, uint64_t(pc->offset) + pc->width);
+        }
         auto* buf_ty = llvm::ArrayType::get(i8_ty, buf_sz);
-        uint64_t al = std::max<uint64_t>(8u, ret_abi.layout.align);
+        uint64_t al = std::max<uint64_t>(8u, ret_abi.layout_align);
         llvm::Value* slot = create_entry_alloca(wctx, buf_ty, al, "cabi.retpack");
         builder_.CreateAlignedStore(llvm::ConstantAggregateZero::get(buf_ty), slot, llvm::Align(al));
-        builder_.CreateAlignedStore(res, slot, llvm::Align(ret_abi.layout.align));
-        if (ret_abi.pieces.size() == 1u) {
-            const auto& pc = ret_abi.pieces[0];
-            finish_ret(builder_.CreateAlignedLoad(pc.llvm_ty, gep_off(slot, pc.offset), llvm::Align(1)));
+        builder_.CreateAlignedStore(res, slot, llvm::Align(std::max<uint32_t>(1u, ret_abi.layout_align)));
+        if (ret_abi.piece_count == 1u) {
+            const auto* pc = cabi_piece(ret_abi, 0);
+            llvm::Type* pty = c_abi_piece_llvm_type(ret_abi, *pc, true, err);
+            if (!pty) return false;
+            finish_ret(builder_.CreateAlignedLoad(pty, gep_off(slot, pc->offset), llvm::Align(1)));
         } else {
             llvm::Value* comb = llvm::Constant::getNullValue(wrapper->getReturnType());
-            for (size_t pi = 0; pi < ret_abi.pieces.size(); ++pi) {
-                const auto& pc = ret_abi.pieces[pi];
-                llvm::Value* pv = builder_.CreateAlignedLoad(pc.llvm_ty, gep_off(slot, pc.offset), llvm::Align(1));
-                comb = builder_.CreateInsertValue(comb, pv, {static_cast<unsigned>(pi)});
+            for (uint32_t k = 0; k < ret_abi.piece_count; ++k) {
+                const auto* pc = cabi_piece(ret_abi, k);
+                llvm::Type* pty = c_abi_piece_llvm_type(ret_abi, *pc, true, err);
+                if (!pty) return false;
+                llvm::Value* pv = builder_.CreateAlignedLoad(pty, gep_off(slot, pc->offset), llvm::Align(1));
+                comb = builder_.CreateInsertValue(comb, pv, {k});
             }
             finish_ret(comb);
         }
@@ -1475,9 +1381,8 @@ bool PirLowerer::emit_export_wrapper(uint32_t fn_id, std::string& err) {
     if (!wrapper) return false;
     if (!wrapper->isDeclaration()) return true;
     llvm::FunctionType* wrapper_ft = nullptr;
-    CAbiArg ret_abi{};
-    std::vector<CAbiArg> param_abis;
-    if (!build_c_abi_fn_type(fd, true, wrapper_ft, ret_abi, param_abis, err)) return false;
+    CAbiArgRange sig{};
+    if (!build_c_abi_fn_type(fn_id, false, wrapper_ft, sig, err)) return false;
     const auto package_name = view_.sym_str(view_.header->pkg_name_sym);
     const bool runtime_package =
         package_name == "rt" || package_name.starts_with("rt.") || package_name.starts_with("rt_") ||
@@ -1494,7 +1399,7 @@ bool PirLowerer::emit_export_wrapper(uint32_t fn_id, std::string& err) {
         !config_.is_wasm && !mod_.getTargetTriple().isOSBinFormatMachO()) {
         wrapper->setComdat(mod_.getOrInsertComdat(wrapper->getName()));
     }
-    apply_c_abi_fn_attrs(wrapper, ret_abi, param_abis);
+    apply_c_abi_fn_attrs(wrapper, sig);
     if (config_.export_only() && !config_.is_wasm) {
         wrapper->setUWTableKind(llvm::UWTableKind::Default);
     } else {
@@ -1503,12 +1408,13 @@ bool PirLowerer::emit_export_wrapper(uint32_t fn_id, std::string& err) {
     // Keep runtime C ABI wrappers linkable without making them wasm-ld GC roots.
     llvm::StringRef ename(exp_name.data(), exp_name.size());
     if (config_.is_wasm && !runtime_package) wrapper->addFnAttr("wasm-export-name", ename);
-    bool has_text_abi = ret_abi.is_text;
-    for (const auto& pa : param_abis) has_text_abi = has_text_abi || pa.is_text;
+    bool has_text_abi = (sig.ret->flags & KOVA_CABI_FLAG_TEXT) != 0u;
+    for (uint32_t pi = 0; pi < sig.param_count; ++pi)
+        has_text_abi = has_text_abi || (sig.params[pi].flags & KOVA_CABI_FLAG_TEXT) != 0u;
     const bool guard_ffi_trap =
         !config_.is_wasm && !runtime_package &&
         (has_text_abi || fn_may_trap_in_module(funcs_[fn_id]));
-    return emit_c_abi_wrapper_body(fn_id, wrapper, ret_abi, param_abis, guard_ffi_trap, err);
+    return emit_c_abi_wrapper_body(fn_id, wrapper, sig, guard_ffi_trap, err);
 }
 
 bool PirLowerer::eval_val(FnCtx& fctx, uint32_t val_or_inst_id, PirVal& out, std::string& err) {
