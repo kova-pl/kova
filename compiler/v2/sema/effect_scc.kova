@@ -860,40 +860,68 @@ pub fn solve_effect_sccs(graph: EffectGraph) -> EffectSccResult {
                 if (sub.unconditional & dim_bit) == 0 {
                     continue
                 }
-                // Direct hop distance from u through w for dimension d.
                 let w_slot = w * 5 + d
                 let u_slot = u * 5 + d
-                let wd = dist.as_slice()[w_slot]
                 let mut cand_d: u32 = INF_DIST
                 let mut witness_node: u32 = e.callee
                 let mut witness_key: u64 = w_key
 
+                // Candidate 1: direct callee hop through w for dimension d.
+                let wd = dist.as_slice()[w_slot]
                 if wd < INF_DIST {
                     cand_d = wd + 1
-                } else {
-                    // Dimension `d` was introduced via a callback binding on this edge.
-                    let mut best_cb_d: u32 = INF_DIST
-                    let mut best_cb_node: u32 = e.callee
-                    let mut best_cb_key: u64 = w_key
-                    for bi in 0..cbs.len() {
-                        let cb = cbs[bi]
-                        if cb.kind == CB_NODE && builtin.to[i64](cb.value) < n {
-                            let cbn = builtin.to[i64](cb.value)
-                            let cbd = dist.as_slice()[cbn * 5 + d]
-                            if cbd < best_cb_d || (cbd == best_cb_d && keys[cbn] < best_cb_key) {
-                                best_cb_d = cbd
-                                best_cb_node = cb.value
-                                best_cb_key = keys[cbn]
+                }
+
+                // Candidate 2: callback bindings bound to d-dependent params of w.
+                // Always evaluate BOTH candidates and pick the strictly better one!
+                let dep_mask = inferred.as_slice()[w].callback_dependencies[d]
+                if dep_mask != 0 {
+                    let one_u16: u16 = 1
+                    for p in 0..16 {
+                        let p_u8 = builtin.truncate[u8](p)
+                        if (dep_mask & (one_u16 << builtin.truncate[u16](p))) == 0 {
+                            continue
+                        }
+                        let mut found = false
+                        let mut b_kind: u8 = CB_NONE
+                        let mut b_val: u32 = 0
+                        for bi in 0..cbs.len() {
+                            if cbs[bi].param == p_u8 {
+                                found = true
+                                b_kind = cbs[bi].kind
+                                b_val = cbs[bi].value
+                                break
                             }
                         }
-                    }
-                    if best_cb_d < INF_DIST {
-                        cand_d = best_cb_d + 1
-                        witness_node = best_cb_node
-                        witness_key = best_cb_key
-                    } else {
-                        // Concrete callback mask injected directly at this call site.
-                        cand_d = 1
+                        let mut cb_d: u32 = INF_DIST
+                        let mut cb_node: u32 = e.callee
+                        let mut cb_key: u64 = w_key
+                        if !found || b_kind == CB_NONE {
+                            cb_d = 1
+                        } else if b_kind == CB_CONCRETE {
+                            if (normalize_effects(builtin.truncate[u8](b_val & 31)) & dim_bit) != 0 {
+                                cb_d = 1
+                            }
+                        } else if b_kind == CB_NODE {
+                            let cbn = builtin.to[i64](b_val)
+                            if cbn >= 0 && cbn < n {
+                                let cbd = dist.as_slice()[cbn * 5 + d]
+                                if cbd < INF_DIST {
+                                    cb_d = cbd + 1
+                                    cb_node = b_val
+                                    cb_key = keys[cbn]
+                                }
+                            } else {
+                                cb_d = 1
+                            }
+                        }
+                        let cb_better = cb_d < cand_d ||
+                                        (cb_d == cand_d && cb_d < INF_DIST && cb_key < witness_key)
+                        if cb_better {
+                            cand_d = cb_d
+                            witness_node = cb_node
+                            witness_key = cb_key
+                        }
                     }
                 }
 

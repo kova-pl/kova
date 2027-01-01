@@ -375,6 +375,33 @@ fn has_overlapping_loan(
     return (false, 0)
 }
 
+/// When a field of a previously whole-moved aggregate is reinitialized, transition
+/// each whole-moved ancestor to `partial_moved_bits` so the reinitialized field
+/// becomes live while remaining un-reinitialized siblings stay moved.
+@no_alloc
+@no_suspend
+fn transition_moved_ancestors_to_partial(
+    places: PlaceTable,
+    mut moved_bits: Vec[u64],
+    mut partial_moved_bits: Vec[u64],
+    start_place: u32,
+) -> void {
+    let ps = places.places.as_slice()
+    let mut cur = start_place
+    while true {
+        let ci = builtin.to[i64](cur)
+        if ci < 0 || ci >= ps.len() || !ps[ci].has_parent {
+            return
+        }
+        let anc = ps[ci].parent
+        if bitset_get(moved_bits, anc) {
+            bitset_clear(mut moved_bits, anc)
+            bitset_set(mut partial_moved_bits, anc)
+        }
+        cur = anc
+    }
+}
+
 @no_alloc
 @no_suspend
 fn recompute_ancestor_partial_flags(
@@ -530,6 +557,7 @@ pub fn check_definition_body(input: BodyCheckInput) -> DefCheckResult {
                     bitset_clear(mut partial_moved_bits, d)
                 }
             }
+            transition_moved_ancestors_to_partial(input.places, mut moved_bits, mut partial_moved_bits, op.place_id)
             recompute_ancestor_partial_flags(input.places, moved_bits, mut partial_moved_bits, op.place_id)
             if op.ty != TY_UNKNOWN {
                 let p_ty = input.places.places.as_slice()[builtin.to[i64](op.place_id)].ty
@@ -588,6 +616,7 @@ pub fn check_definition_body(input: BodyCheckInput) -> DefCheckResult {
                     bitset_clear(mut partial_moved_bits, d)
                 }
             }
+            transition_moved_ancestors_to_partial(input.places, mut moved_bits, mut partial_moved_bits, op.place_id)
             recompute_ancestor_partial_flags(input.places, moved_bits, mut partial_moved_bits, op.place_id)
             continue
         }

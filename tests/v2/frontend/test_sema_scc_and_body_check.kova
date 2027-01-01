@@ -107,6 +107,25 @@ fn test_def_index_stability_and_duplicates() -> void {
     assert((struct_idx.entries.as_slice()[0].export_mask & EXP_RECOVERED) != 0)
     assert((struct_idx.entries.as_slice()[0].export_mask & EXP_PUBLIC) == 0)
     assert(struct_idx.find_by_name(NS_TYPE, "BadStruct").is_none())
+
+    // [Terra R2 #1] Recovered entry MUST NOT collide with or mark a subsequent valid decl duplicate!
+    let rec_then_ok_bad = "pub fn target() -> void { let a = 1\n"
+    let rec_then_ok_good = "pub fn target() -> void {}\n"
+    let o_rec_bad = scan_file_outline(rec_then_ok_bad.as_bytes())
+    let o_rec_good = scan_file_outline(rec_then_ok_good.as_bytes())
+    let mut r_idx = DefIndex.new(pkg)
+    let _ = r_idx.add_file_outline(6, "src/bad.kova", rec_then_ok_bad.as_bytes(), move o_rec_bad)
+    let _ = r_idx.add_file_outline(7, "src/good.kova", rec_then_ok_good.as_bytes(), move o_rec_good)
+    assert_eq(r_idx.duplicate_count, 0)
+    assert(r_idx.entries.as_slice()[0].recovered)
+    assert(!r_idx.entries.as_slice()[1].recovered)
+    assert(!r_idx.entries.as_slice()[1].is_duplicate)
+    assert((r_idx.entries.as_slice()[1].export_mask & EXP_DUPLICATE_CONFLICT) == 0)
+    assert((r_idx.entries.as_slice()[1].export_mask & EXP_PUBLIC) != 0)
+    let found_target = r_idx.find_by_name(NS_VALUE, "target")
+    assert(found_target.is_some())
+    let ft_id = match found_target { Some(v) => v, None => 0 }
+    assert_eq(ft_id, 1)
 }
 
 fn test_effect_scc_edge_deletion_and_deep_chain() -> void {
@@ -242,6 +261,26 @@ fn test_effect_scc_edge_deletion_and_deep_chain() -> void {
     assert_eq(wr.violations.as_slice()[0].node, w_a)
     assert_eq(wr.violations.as_slice()[0].witness_callee, w_d)
     assert_eq(wr.violations.as_slice()[0].witness_distance, 1)
+
+    // [Terra R2 #3] Witness relaxation compares BOTH direct callee AND callback candidates!
+    // `caller` calls `hof(cb_direct)` where `hof` has a dist-2 unconditional path `hof -> mid -> leaf(FX_ALLOC)`
+    // (total dist 3 through `hof`), while `cb_direct` has direct `FX_ALLOC` (total dist 1!).
+    let mut cwg = EffectGraph.new()
+    let cw_caller = cwg.add_node_with_key(EffectTerm.bottom(), EffectContract.with_forbidden(FORBID_NO_ALLOC), 1)
+    let cw_hof = cwg.add_node_with_key(EffectTerm.from_callback_param(0, FX_ALLOC), EffectContract.unconstrained(), 2)
+    let cw_mid = cwg.add_node_with_key(EffectTerm.bottom(), EffectContract.unconstrained(), 3)
+    let cw_leaf = cwg.add_node_with_key(EffectTerm.concrete(FX_ALLOC), EffectContract.unconstrained(), 4)
+    let cw_cb = cwg.add_node_with_key(EffectTerm.concrete(FX_ALLOC), EffectContract.unconstrained(), 5)
+    let _ = cwg.add_edge(cw_hof, cw_mid)
+    let _ = cwg.add_edge(cw_mid, cw_leaf)
+    let mut cwb = Vec[CallbackActual].new()
+    cwb.push(CallbackActual.node(0, cw_cb))
+    let _ = cwg.add_edge_with_callbacks(cw_caller, cw_hof, cwb.as_slice())
+    let cwr = solve_effect_sccs(cwg)
+    assert_eq(cwr.violations.len(), 1)
+    assert_eq(cwr.violations.as_slice()[0].node, cw_caller)
+    assert_eq(cwr.violations.as_slice()[0].witness_callee, cw_cb)
+    assert_eq(cwr.violations.as_slice()[0].witness_distance, 1)
 }
 
 fn test_isolated_body_checker() -> void {
@@ -373,14 +412,24 @@ fn test_isolated_body_checker() -> void {
     pmops.push(CheckOp { kind: OP_READ, place_id: pm_root, ty: TY_UNIQUE_HANDLE, aux: 0, byte_offset: 6 }) // OK again!
     pmops.push(CheckOp { kind: OP_MOVE, place_id: pm_root, ty: TY_UNIQUE_HANDLE, aux: 0, byte_offset: 7 })
     pmops.push(CheckOp { kind: OP_READ, place_id: pm_f1, ty: TY_I64, aux: 0, byte_offset: 8 })            // CODE_USE_AFTER_MOVE!
+    // [Terra R2 #2] Field reinitialization after whole-place move restores that field,
+    // keeps root partially moved until all fields are restored, then restores root!
+    pmops.push(CheckOp { kind: OP_WRITE, place_id: pm_f0, ty: TY_UNIQUE_HANDLE, aux: 0, byte_offset: 9 })
+    pmops.push(CheckOp { kind: OP_READ, place_id: pm_f0, ty: TY_UNIQUE_HANDLE, aux: 0, byte_offset: 10 })   // pm_f0 OK!
+    pmops.push(CheckOp { kind: OP_READ, place_id: pm_f1, ty: TY_I64, aux: 0, byte_offset: 11 })             // CODE_USE_AFTER_MOVE (f1 still moved)
+    pmops.push(CheckOp { kind: OP_READ, place_id: pm_root, ty: TY_UNIQUE_HANDLE, aux: 0, byte_offset: 12 }) // CODE_USE_PARTIALLY_MOVED
+    pmops.push(CheckOp { kind: OP_WRITE, place_id: pm_f1, ty: TY_I64, aux: 0, byte_offset: 13 })
+    pmops.push(CheckOp { kind: OP_READ, place_id: pm_root, ty: TY_UNIQUE_HANDLE, aux: 0, byte_offset: 14 }) // Whole root OK again!
     let pmres = check_definition_body(BodyCheckInput {
         def_id: 11, file_id: 1, declared_ret_type: TY_VOID, local_count: 1,
         places: move pmplaces, ops: move pmops,
     })
     assert(!pmres.ok)
-    assert_eq(pmres.diagnostics.len(), 2)
+    assert_eq(pmres.diagnostics.len(), 4)
     assert_eq(pmres.diagnostics.as_slice()[0].code.number, CODE_USE_PARTIALLY_MOVED)
     assert_eq(pmres.diagnostics.as_slice()[1].code.number, CODE_USE_AFTER_MOVE)
+    assert_eq(pmres.diagnostics.as_slice()[2].code.number, CODE_USE_AFTER_MOVE)
+    assert_eq(pmres.diagnostics.as_slice()[3].code.number, CODE_USE_PARTIALLY_MOVED)
 
     // 6. [Astra R1 #4] Provenance-based disjointness (unknown provenance -> ALIAS_UNKNOWN; distinct non-zero -> ALIAS_DISJOINT)
     let mut prplaces = PlaceTable.new()
