@@ -16,6 +16,7 @@ import stage1.storage.bytes.{DomainBytes}
 import std.mem.{ByteSize, ArenaMgr}
 import std.text.{copy_string, byte_at, byte_len, byte_slice, starts_with, ends_with, contains, trim_ascii, to_lower, replace_all}
 import std.fmt.{fmt_i64}
+import std.sync.{Mutex}
 
 // ── Self-Contained Comment-Preserving Token Scanner (Zero Legacy `hir`/`lexer`) ─
 
@@ -458,7 +459,10 @@ fn lsp_serialize_diagnostics(diags: DomainVec[LspQueryDiag], source: String) -> 
     let mut i: i64 = 0
     while i < diags.len() {
         let d = diags.index_get(i)
-        output.push(lsp_line_index_diagnostic_json(line_idx, source, d.code, d.severity, d.message, d.offset, d.length))
+        // Keep the published LSP code for unresolved names stable across
+        // the HIR diagnostic renumbering (E0200 also covers other errors).
+        let code = if d.code == "E0200" && starts_with(d.message, "unresolved identifier ") { "E0201" } else { d.code }
+        output.push(lsp_line_index_diagnostic_json(line_idx, source, code, d.severity, d.message, d.offset, d.length))
         i += 1
     }
     return "[" + lsp_join_vec(output, ",") + "]"
@@ -633,7 +637,7 @@ fn lsp_engine_path_key(engine: LspQueryEngine, path: String) -> String {
     }
 }
 
-fn lsp_occurrences(query_arena: ArenaMgr, engine: LspQueryEngine, snap: LspQuerySnapshot, hit: LspQueryRef,
+fn lsp_occurrences(cancel: Option[Mutex[bool]], query_arena: ArenaMgr, engine: LspQueryEngine, snap: LspQuerySnapshot, hit: LspQueryRef,
                    documents: DomainVec[LspDocument], entry: String, include_decl: bool) -> DomainVec[LspQueryRef] {
     let hits = DomainVec[LspQueryRef].new()
     if hit.target_file == "" || hit.target_offset < 0 { return hits }
@@ -648,6 +652,7 @@ fn lsp_occurrences(query_arena: ArenaMgr, engine: LspQueryEngine, snap: LspQuery
     lsp_collect_snap_occurrences(hits, snap, hit)
     if hit.target_kind == "local" || hit.target_kind == "param" { return hits }
     for doc in documents {
+        if let Some(token) = cancel { if token.get() { break } }
         let p = lsp_path_for(doc.uri)
         if p == "" || p == entry { continue }
         let other = with (mem: query_arena) {
@@ -780,11 +785,12 @@ fn lsp_signature_help(snap: LspQuerySnapshot, path: String, source: String, curs
         lsp_join_vec(parameters, ",") + "]}],\"activeSignature\":0,\"activeParameter\":" + fmt_i64(active) + "}"
 }
 
-fn lsp_workspace_symbols(query_arena: ArenaMgr, engine: LspQueryEngine,
+fn lsp_workspace_symbols(cancel: Option[Mutex[bool]], query_arena: ArenaMgr, engine: LspQueryEngine,
                          documents: DomainVec[LspDocument], query: String) -> String {
     let items = DomainVec[String].with_capacity(16)
     let needle = to_lower(query)
     for document in documents {
+        if let Some(token) = cancel { if token.get() { break } }
         let path = lsp_path_for(document.uri)
         if path == "" { continue }
         let snap = with (mem: query_arena) {
@@ -1030,10 +1036,10 @@ fn lsp_semantic_tokens(snap: LspQuerySnapshot, path: String, source: String) -> 
 
 // ── Core Dispatch Using Persistent `LspQueryEngine` ───────────────────────────
 
-fn lsp_semantic_dispatch_engine(query_arena: ArenaMgr, engine: LspQueryEngine, method: String,
+fn lsp_semantic_dispatch_engine(cancel: Option[Mutex[bool]], query_arena: ArenaMgr, engine: LspQueryEngine, method: String,
                                 params: String, documents: DomainVec[LspDocument]) -> Result[String, String] {
     if method == "workspace/symbol" {
-        return Ok(lsp_workspace_symbols(query_arena, engine, documents, lsp_item_text(params, "query")))
+        return Ok(lsp_workspace_symbols(cancel, query_arena, engine, documents, lsp_item_text(params, "query")))
     }
     let path = lsp_source_path(lsp_item_text(params, "textDocument.uri")) catch error {
         return Err(lsp_query_error(-32602, error))
@@ -1102,7 +1108,7 @@ fn lsp_semantic_dispatch_engine(query_arena: ArenaMgr, engine: LspQueryEngine, m
     }
     if method == "textDocument/references" {
         let include = lsp_raw(params, "context.includeDeclaration") == "true"
-        let hits = lsp_occurrences(query_arena, engine, snap, hit, documents, path, include)
+        let hits = lsp_occurrences(cancel, query_arena, engine, snap, hit, documents, path, include)
         let locations = DomainVec[String].with_capacity(hits.len())
         let file_slot = DomainMap[String, i64].with_capacity(8); defer file_slot.drop()
         let cached_exists = DomainVec[bool].with_capacity(8); defer cached_exists.drop()
@@ -1152,7 +1158,7 @@ fn lsp_semantic_dispatch_engine(query_arena: ArenaMgr, engine: LspQueryEngine, m
         }
         let name = lsp_item_text(params, "newName")
         if !lsp_valid_identifier(name) { return Err(lsp_query_error(-32602, "invalid identifier")) }
-        let hits = lsp_occurrences(query_arena, engine, snap, hit, documents, path, true)
+        let hits = lsp_occurrences(cancel, query_arena, engine, snap, hit, documents, path, true)
         return Ok(lsp_rename_edits(hits, name, documents))
     }
     return Ok(lsp_empty_result(method))
@@ -1166,7 +1172,7 @@ pub fn lsp_semantic_query(method: String, params: String, documents: DomainVec[L
         let engine = LspQueryEngine.new()
         defer engine.destroy()
         lsp_sync_engine_documents(engine, documents)
-        match lsp_semantic_dispatch_engine(scratch, engine, method, params, documents) {
+        match lsp_semantic_dispatch_engine(None, scratch, engine, method, params, documents) {
             Ok(body) => (true, DomainBytes.owned_from_str(body)),
             Err(error) => (false, DomainBytes.owned_from_str(error)),
         }
@@ -1347,6 +1353,8 @@ pub fn lsp_semantic_query_cached(mut server: LspServer, method: String, params: 
         return lsp_format_document_scratch(params, documents)
     }
     let query_arena = lsp_server_ensure_query_arena(mut server)
+    // Overlay sync and warm-up can allocate even when dispatch is cancelled.
+    defer lsp_server_maybe_rotate_query_arena(mut server)
     let engine = lsp_server_ensure_engine(mut server)
     let scratch = ArenaMgr.create(ByteSize.b(67108864))
     defer scratch.destroy()
@@ -1356,6 +1364,17 @@ pub fn lsp_semantic_query_cached(mut server: LspServer, method: String, params: 
     if needs_sync {
         with (mem: query_arena) { lsp_sync_engine_documents(engine, documents) }
     }
+    if lsp_cancelled(server) { return Err("Request cancelled") }
+    // Disk imports can appear between requests without an overlay edit.
+    // Retry unresolved edges before reusing a warm semantic snapshot.
+    if lsp_query_method(method) {
+        for meta in engine.file_metas {
+            if meta.active && meta.unresolved_imports.len() > 0 {
+                engine.set_graph_dirty(true)
+                break
+            }
+        }
+    }
     let warm_paths = with (mem: scratch) {
         lsp_collect_warm_paths(engine, method, params, documents)
     }
@@ -1364,17 +1383,19 @@ pub fn lsp_semantic_query_cached(mut server: LspServer, method: String, params: 
         with (mem: query_arena) {
             let mut wi: i64 = 0
             while wi < warm_paths.len() {
+                if lsp_cancelled(server) { break }
                 lsp_warm_engine_file(engine, warm_paths.index_get(wi))
                 wi += 1
             }
         }
     }
+    if lsp_cancelled(server) { return Err("Request cancelled") }
     // Run read-only dispatch serialization/scanning in `scratch`, while
     // `lsp_semantic_dispatch_engine` switches to `query_arena` for every call
     // that touches the persistent `engine`, then copy the JSON payload into
     // owned storage before exiting `scratch` or rotating `query_arena`.
     let output = with (mem: scratch) {
-        match lsp_semantic_dispatch_engine(query_arena, engine, method, params, documents) {
+        match lsp_semantic_dispatch_engine(server.cancel, query_arena, engine, method, params, documents) {
             Ok(body) => (true, DomainBytes.owned_from_str(body)),
             Err(error) => (false, DomainBytes.owned_from_str(error)),
         }
@@ -1383,7 +1404,6 @@ pub fn lsp_semantic_query_cached(mut server: LspServer, method: String, params: 
     let copy = encoded catch { return Err("cannot retain semantic query result") }
     defer copy.drop()
     let text = copy.to_str() catch { return Err("invalid semantic query result") }
-    lsp_server_maybe_rotate_query_arena(mut server)
     if success { return Ok(text) }
     return Err(text)
 }
