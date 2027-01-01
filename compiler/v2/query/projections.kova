@@ -851,8 +851,7 @@ pub fn eval_projection_node(
     entry: EntryId,
     proj: ProjectionKind,
     digest: Digest,
-    deps: []DepEdge,
-    neg_deps: []DepEdge,
+    ordered_deps: []DepEdge,
     payload_val: i64,
     is_body_check: bool
 ) -> CommitOutcome {
@@ -875,7 +874,7 @@ pub fn eval_projection_node(
     pp[pidx] = true
     pd[pidx] = digest
     return db.commit_execution(
-        entry, ticket, digest, pp, pd, deps, neg_deps, payload_val, true, 0
+        entry, ticket, digest, pp, pd, ordered_deps, payload_val, true, 0
     )
 }
 
@@ -909,59 +908,58 @@ pub fn eval_all_13_projections(
     inp: All13Inputs
 ) -> All13Digests {
     let empty_deps: [0]DepEdge = []
-    let empty_neg: [0]DepEdge = []
 
     // Input anchor for body edits
     let _ = db.set_input(db.get_node(h.input_entry).key, inp.body.hir_tree_digest, 0, true)
 
     // P0: pkg_exports_index
     let d0 = compute_pkg_exports_index(inp.exports)
-    let _ = eval_projection_node(mut db, h.pkg_exports_entry, ProjectionKind.NameSet, d0, empty_deps.as_slice(), empty_neg.as_slice(), 0, false)
+    let _ = eval_projection_node(mut db, h.pkg_exports_entry, ProjectionKind.NameSet, d0, empty_deps.as_slice(), 0, false)
 
     // P1: def_sig (depends on P0 namespace, NOT body!)
     let d1 = compute_def_sig(inp.sig)
     let sig_deps: [1]DepEdge = [dep_projected(h.pkg_exports_entry, ProjectionKind.NameSet, db.get_node(h.pkg_exports_entry).value_digest)]
-    let _ = eval_projection_node(mut db, h.sig_entry, ProjectionKind.Signature, d1, sig_deps.as_slice(), empty_neg.as_slice(), 1, false)
+    let _ = eval_projection_node(mut db, h.sig_entry, ProjectionKind.Signature, d1, sig_deps.as_slice(), 1, false)
 
     // P2: def_type_layout
     let d2 = compute_def_type_layout(inp.layout)
-    let _ = eval_projection_node(mut db, h.layout_entry, ProjectionKind.Layout, d2, empty_deps.as_slice(), empty_neg.as_slice(), builtin.bitcast[i64](inp.layout.size), false)
+    let _ = eval_projection_node(mut db, h.layout_entry, ProjectionKind.Layout, d2, empty_deps.as_slice(), builtin.bitcast[i64](inp.layout.size), false)
 
     // P3: def_ownership
     let d3 = compute_def_ownership(inp.ownership)
-    let _ = eval_projection_node(mut db, h.ownership_entry, ProjectionKind.Ownership, d3, empty_deps.as_slice(), empty_neg.as_slice(), 0, false)
+    let _ = eval_projection_node(mut db, h.ownership_entry, ProjectionKind.Ownership, d3, empty_deps.as_slice(), 0, false)
 
     // P4: def_borrow (can change even when P1 sig is unchanged!)
     let d4 = compute_def_borrow(inp.borrow)
     let b_deps: [1]DepEdge = [dep_value(h.input_entry, inp.body.hir_tree_digest)]
-    let _ = eval_projection_node(mut db, h.borrow_entry, ProjectionKind.Borrow, d4, b_deps.as_slice(), empty_neg.as_slice(), builtin.to[i64](inp.borrow.source_param), false)
+    let _ = eval_projection_node(mut db, h.borrow_entry, ProjectionKind.Borrow, d4, b_deps.as_slice(), builtin.to[i64](inp.borrow.source_param), false)
 
     // P5: def_effects
     let d5 = compute_def_effects(h.def_key.digest, inp.effects)
     let e_deps: [1]DepEdge = [dep_value(h.input_entry, inp.body.hir_tree_digest)]
-    let _ = eval_projection_node(mut db, h.effects_entry, ProjectionKind.Effect, d5, e_deps.as_slice(), empty_neg.as_slice(), builtin.to[i64](inp.effects.may), false)
+    let _ = eval_projection_node(mut db, h.effects_entry, ProjectionKind.Effect, d5, e_deps.as_slice(), builtin.to[i64](inp.effects.may), false)
 
     // P6: def_generics (Finding #2: propagate freshly computed d1 into template sig_digest!)
     let mut ginp = inp.generics
     ginp.sig_digest = d1
     let d6 = compute_def_generics(ginp)
     let g_deps: [1]DepEdge = [dep_projected(h.sig_entry, ProjectionKind.Signature, d1)]
-    let _ = eval_projection_node(mut db, h.generics_entry, ProjectionKind.Template, d6, g_deps.as_slice(), empty_neg.as_slice(), builtin.to[i64](ginp.generic_arity), false)
+    let _ = eval_projection_node(mut db, h.generics_entry, ProjectionKind.Template, d6, g_deps.as_slice(), builtin.to[i64](ginp.generic_arity), false)
 
     // P7: def_trait_impls
     let d7 = compute_def_trait_impls(inp.impls)
-    let _ = eval_projection_node(mut db, h.trait_impls_entry, ProjectionKind.ImplSet, d7, empty_deps.as_slice(), empty_neg.as_slice(), builtin.to[i64](inp.impls.impl_count), false)
+    let _ = eval_projection_node(mut db, h.trait_impls_entry, ProjectionKind.ImplSet, d7, empty_deps.as_slice(), builtin.to[i64](inp.impls.impl_count), false)
 
     // P8: def_contract
     let d8 = compute_def_contract(inp.contract)
-    let _ = eval_projection_node(mut db, h.contract_entry, ProjectionKind.Contract, d8, empty_deps.as_slice(), empty_neg.as_slice(), 0, false)
+    let _ = eval_projection_node(mut db, h.contract_entry, ProjectionKind.Contract, d8, empty_deps.as_slice(), 0, false)
 
     // P9: def_verify_summary (depends on contract P8)
     let mut vinp = inp.verify
     vinp.contract_digest = d8
     let d9 = compute_def_verify_summary(vinp)
     let v_deps: [1]DepEdge = [dep_projected(h.contract_entry, ProjectionKind.Contract, d8)]
-    let _ = eval_projection_node(mut db, h.verify_entry, ProjectionKind.Proof, d9, v_deps.as_slice(), empty_neg.as_slice(), builtin.to[i64](vinp.verdict), false)
+    let _ = eval_projection_node(mut db, h.verify_entry, ProjectionKind.Proof, d9, v_deps.as_slice(), builtin.to[i64](vinp.verdict), false)
 
     // P10: def_body_hir (the ONLY projection incremented as body_typecheck_executions on leaf body edit!)
     let d10 = compute_def_body_hir(inp.body)
@@ -969,7 +967,7 @@ pub fn eval_all_13_projections(
         dep_value(h.input_entry, inp.body.hir_tree_digest),
         dep_projected(h.sig_entry, ProjectionKind.Signature, d1),
     ]
-    let _ = eval_projection_node(mut db, h.body_entry, ProjectionKind.Body, d10, body_deps.as_slice(), empty_neg.as_slice(), 10, true)
+    let _ = eval_projection_node(mut db, h.body_entry, ProjectionKind.Body, d10, body_deps.as_slice(), 10, true)
 
     // P11: def_pir_summary (depends on body P10 + layout P2 + borrow P4 + effects P5 + verify P9)
     let cg_inp = DefCodegenInput {
@@ -992,11 +990,11 @@ pub fn eval_all_13_projections(
         dep_projected(h.effects_entry, ProjectionKind.Effect, d5),
         dep_projected(h.verify_entry, ProjectionKind.Proof, d9),
     ]
-    let _ = eval_projection_node(mut db, h.pir_entry, ProjectionKind.Codegen, d11, pir_deps.as_slice(), empty_neg.as_slice(), 11, false)
+    let _ = eval_projection_node(mut db, h.pir_entry, ProjectionKind.Codegen, d11, pir_deps.as_slice(), 11, false)
 
     // P12: def_debug (isolated from semantic projections!)
     let d12 = compute_def_debug(inp.debug)
-    let _ = eval_projection_node(mut db, h.debug_entry, ProjectionKind.Debug, d12, empty_deps.as_slice(), empty_neg.as_slice(), builtin.to[i64](inp.debug.line), false)
+    let _ = eval_projection_node(mut db, h.debug_entry, ProjectionKind.Debug, d12, empty_deps.as_slice(), builtin.to[i64](inp.debug.line), false)
 
     return All13Digests {
         digests: [d0, d1, d2, d3, d4, d5, d6, d7, d8, d9, d10, d11, d12],
@@ -1061,7 +1059,6 @@ pub fn eval_caller_semantic_check(
     h.write_digest(d7)
     h.write_digest(d8)
     let out_d = h.finalize()
-    let empty_neg: [0]DepEdge = []
-    let _ = db.commit_value(caller_entry, ticket, out_d, deps.as_slice(), empty_neg.as_slice(), 1, true)
+    let _ = db.commit_value(caller_entry, ticket, out_d, deps.as_slice(), 1, true)
     return true // recomputed
 }

@@ -269,11 +269,24 @@ fn build_minimal_valid() -> (Vec[u8], Digest, Digest, Digest, Digest, Digest) {
         scoped_mut_params: move scoped_muts,
     })
 
-    let impl_relocs: [3]RelocEntry = [
+    let impl_relocs: [6]RelocEntry = [
         RelocEntry { pkg_ref: 0, section: KQX_SEC_TRAIT_DEFS, flags: 0, elem_idx: trait_idx },
         RelocEntry { pkg_ref: 0, section: KQX_SEC_STRUCTURAL_TYPES, flags: 0, elem_idx: ty_idx },
         RelocEntry { pkg_ref: 0, section: KQX_SEC_FN_SIGNATURES, flags: 0, elem_idx: sig_idx },
+        RelocEntry { pkg_ref: 0, section: KQX_SEC_STRINGS, flags: 0, elem_idx: gen_name_idx },
+        RelocEntry { pkg_ref: 0, section: KQX_SEC_STRUCTURAL_TYPES, flags: 0, elem_idx: ty2_idx },
+        RelocEntry { pkg_ref: 0, section: KQX_SEC_STRINGS, flags: 0, elem_idx: name_idx },
     ]
+    let mut i_generics = Vec[u16].new()
+    i_generics.push(3) // gen_name_idx ("T")
+    let mut i_trait_args = Vec[u16].new()
+    i_trait_args.push(4) // ty2_idx (bool)
+    let mut i_bounds = Vec[u16].new()
+    i_bounds.push(0) // trait_idx
+    let mut i_assoc_names = Vec[u16].new()
+    i_assoc_names.push(5) // name_idx ("my_fn")
+    let mut i_assoc_types = Vec[u16].new()
+    i_assoc_types.push(1) // ty_idx (i64)
     let mut m_relocs = Vec[u16].new()
     m_relocs.push(2) // sig_idx
     let i_idx = w.add_impl(impl_relocs.as_slice(), ImplRecord {
@@ -284,12 +297,17 @@ fn build_minimal_valid() -> (Vec[u8], Digest, Digest, Digest, Digest, Digest) {
         receiver_head: canon_hash_str("head", "Pair"),
         polarity: 0,
         flags: 1,
-        generic_count: 0,
-        trait_arg_count: 0,
-        bound_count: 0,
-        assoc_count: 0,
+        generic_count: 1,
+        trait_arg_count: 1,
+        bound_count: 1,
+        assoc_count: 1,
         method_count: 1,
         specialization_priority: 10,
+        generic_name_relocs: move i_generics,
+        trait_arg_relocs: move i_trait_args,
+        bound_trait_relocs: move i_bounds,
+        assoc_name_relocs: move i_assoc_names,
+        assoc_type_relocs: move i_assoc_types,
         method_relocs: move m_relocs,
     })
 
@@ -396,7 +414,12 @@ fn test_round_trip_tails_and_pinned_backing() -> void {
         Ok(move x) => move x,
         Err(_) => { require(false, "load_impl failed"); return },
     }
-    require(imp.method_relocs.len() == 1 && imp.method_relocs.index_get(0) == 2, "impl method_relocs tail mismatch")
+    require(imp.generic_name_relocs.len() == 1 && imp.generic_name_relocs.index_get(0) == 3, "impl generic tail mismatch (R2 #5)")
+    require(imp.trait_arg_relocs.len() == 1 && imp.trait_arg_relocs.index_get(0) == 4, "impl trait_arg tail mismatch (R2 #5)")
+    require(imp.bound_trait_relocs.len() == 1 && imp.bound_trait_relocs.index_get(0) == 0, "impl bound tail mismatch (R2 #5)")
+    require(imp.assoc_name_relocs.len() == 1 && imp.assoc_name_relocs.index_get(0) == 5, "impl assoc_name tail mismatch (R2 #5)")
+    require(imp.assoc_type_relocs.len() == 1 && imp.assoc_type_relocs.index_get(0) == 1, "impl assoc_type tail mismatch (R2 #5)")
+    require(imp.method_relocs.len() == 1 && imp.method_relocs.index_get(0) == 2, "impl method_relocs tail mismatch (R2 #5)")
 
     let wrong = canon_hash_str("wrong", "x")
     match open_kqex2_strict(1, buf2.as_slice(), wrong, tgt_id, feat_id, pkg_id, act_id, raw_blake3(buf2.as_slice())) {
@@ -723,7 +746,66 @@ fn test_adversarial_fail_closed_corpus() -> void {
         Err(_) => require(false, "expected InvalidRecord for trailing tail bytes"),
     }
 
-    println("  [OK] adversarial_fail_closed_corpus (17 categories incl. R1 #8, #9, #10)")
+    // 18. R2 #4: Foreign relocation element bounds (unbound -> MissingDependency,
+    //     bound in-bounds -> Ok, bound OOB -> InvalidReference)!
+    let fpkg_key = make_stable_pkg_key("foreign_dep", "foreign_dep", "local", "1.0", "", "")
+    let mut w_foreign = kqex2_writer_new(p_id, p_id, p_id, fpkg_key.digest, p_id)
+    let empty_fr: [0]RelocEntry = []
+    let _ = w_foreign.add_type(empty_fr.as_slice(), TypeRecord {
+        identity: canon_hash_str("fty", "i64"),
+        kind: 1, flags: 0, tag_bits: 64,
+        nominal_reloc: KQX2_ABSENT_RELOC, trait_reloc: KQX2_ABSENT_RELOC,
+        generic_binder: 0xffffffff, callable_effects: 0, callback_caps: 0,
+    })
+    let fbuf = match w_foreign.finish() {
+        Ok(move b) => move b,
+        Err(_) => { require(false, "w_foreign.finish failed"); return },
+    }
+    let fview = match open_kqex2(2, fbuf.as_slice()) {
+        Ok(move v) => move v,
+        Err(_) => { require(false, "open foreign view failed"); return },
+    }
+
+    let mut w_consumer = kqex2_writer_new(p_id, p_id, p_id, p_id, p_id)
+    w_consumer.add_foreign_package(ForeignPackageRow {
+        package_key: fpkg_key,
+        content_digest: fview.content_digest,
+        abi_fingerprint: p_id,
+    })
+    let ok_frel: [1]RelocEntry = [RelocEntry { pkg_ref: 1, section: KQX_SEC_STRUCTURAL_TYPES, flags: 0, elem_idx: 0 }]
+    let oob_frel: [1]RelocEntry = [RelocEntry { pkg_ref: 1, section: KQX_SEC_STRUCTURAL_TYPES, flags: 0, elem_idx: 5 }]
+    let _ = w_consumer.add_const(ok_frel.as_slice(), ConstRecord { identity: p_id, type_reloc: 0, kind: 2, flags: 0, int_value: 7 })
+    let _ = w_consumer.add_const(oob_frel.as_slice(), ConstRecord { identity: canon_hash_str("p", "foob"), type_reloc: 0, kind: 2, flags: 0, int_value: 9 })
+    let cbuf = match w_consumer.finish() {
+        Ok(move b) => move b,
+        Err(_) => { require(false, "w_consumer.finish failed"); return },
+    }
+    let mut cview = match open_kqex2(1, cbuf.as_slice()) {
+        Ok(move v) => move v,
+        Err(_) => { require(false, "open consumer view failed"); return },
+    }
+    // Unbound foreign relocation MUST fail closed with MissingDependency
+    match cview.load_const(0) {
+        Ok(_) => require(false, "R2 #4: unbound foreign reloc MUST fail closed"),
+        Err(ExportError.MissingDependency) => {},
+        Err(_) => require(false, "R2 #4: expected MissingDependency"),
+    }
+    // Bind foreign view: elem 0 succeeds, elem 5 fails with InvalidReference!
+    match cview.bind_foreign_view(1, fview) {
+        Ok(_) => {},
+        Err(_) => { require(false, "bind_foreign_view failed"); return },
+    }
+    match cview.load_const(0) {
+        Ok(c) => require(c.int_value == 7, "bound in-bounds foreign reloc must load"),
+        Err(_) => require(false, "R2 #4: bound in-bounds foreign reloc should succeed"),
+    }
+    match cview.load_const(1) {
+        Ok(_) => require(false, "R2 #4: bound OOB foreign reloc MUST fail closed"),
+        Err(ExportError.InvalidReference) => {},
+        Err(_) => require(false, "R2 #4: expected InvalidReference for OOB foreign reloc"),
+    }
+
+    println("  [OK] adversarial_fail_closed_corpus (18 categories incl. R1 #8-10 + R2 #4-5)")
 }
 
 fn main() -> void {

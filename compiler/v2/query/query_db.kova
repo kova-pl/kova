@@ -214,6 +214,8 @@ pub struct QueryNode {
     pub payload_resident: bool,
     pub payload_value: i64,
     pub payload_present_flag: bool, // e.g., negative lookup target is present
+    pub payload_digest: Digest,     // R2 #2: canonical payload digest for DAG/eviction rehydration
+    pub payload_fp: Fingerprint128,
 }
 
 pub fn query_node_new(id: EntryId, key: QueryKey) -> QueryNode {
@@ -243,6 +245,8 @@ pub fn query_node_new(id: EntryId, key: QueryKey) -> QueryNode {
         payload_resident: false,
         payload_value: 0,
         payload_present_flag: false,
+        payload_digest: z,
+        payload_fp: zfp,
     }
 }
 
@@ -488,6 +492,7 @@ pub struct QueryDb {
     pub stack: Vec[StackFrame],
     pub waits: Vec[WaitEdge],
     pub stats: QueryStatsV2,
+    pub last_cycle_speculative: bool,
 }
 
 pub fn query_db_new() -> QueryDb {
@@ -503,6 +508,7 @@ pub fn query_db_new() -> QueryDb {
         stack: Vec[StackFrame].new(),
         waits: Vec[WaitEdge].new(),
         stats: query_stats_v2_new(),
+        last_cycle_speculative: false,
     }
 }
 
@@ -519,6 +525,7 @@ pub fn query_db_with_capacity(node_cap: i64) -> QueryDb {
         stack: Vec[StackFrame].with_capacity(64),
         waits: Vec[WaitEdge].new(),
         stats: query_stats_v2_new(),
+        last_cycle_speculative: false,
     }
 }
 
@@ -636,9 +643,12 @@ impl QueryDb {
         node.value_fp = bd.stamp.value_fp
         node.changed_at = bd.stamp.changed_at
         node.verified_at = self.revision
+        let pd = compute_payload_canonical_digest(payload_value, present_flag)
         node.payload_resident = true
         node.payload_value = payload_value
         node.payload_present_flag = present_flag
+        node.payload_digest = pd
+        node.payload_fp = fp128_from_digest(pd)
         node.cancelled = false
         self.nodes.set(idx, node)
         return id
@@ -871,6 +881,10 @@ impl QueryDb {
 
     /// Coordinator compare-and-commit predicate (SDD-03 §3.7) with independent
     /// early-cutoff backdating on both value and all 13 projections (SDD-03 §3.5).
+    ///
+    /// R2 #3: Takes ONE single unified ordered observation stream (`ordered_deps`)
+    /// containing both positive and negative edges in exact execution order.
+    /// The auxiliary `neg_dep_log` index is derived strictly from `ordered_deps`.
     pub fn commit_execution(
         mut self,
         id: EntryId,
@@ -878,8 +892,7 @@ impl QueryDb {
         new_digest: Digest,
         proj_present: [13]bool,
         proj_digests: [13]Digest,
-        deps: []DepEdge,
-        neg_deps: []DepEdge,
+        ordered_deps: []DepEdge,
         payload_value: i64,
         present_flag: bool,
         authority_scope: RequestId
@@ -963,14 +976,13 @@ impl QueryDb {
             p += 1
         }
 
-        // Replace UNIFIED ordered dependency log atomically (positive + negative
-        // interleaved in exact execution order). Maintain `neg_dep_log` strictly as
-        // an auxiliary negative-edge index!
+        // R2 #3: Replace SINGLE UNIFIED ordered dependency log atomically.
+        // Maintain `neg_dep_log` strictly as an auxiliary index derived from `ordered_deps`!
         let dep_start = self.dep_log.len()
         let neg_start = self.neg_dep_log.len()
         let mut i: i64 = 0
-        while i < deps.len() {
-            let e = deps[i]
+        while i < ordered_deps.len() {
+            let e = ordered_deps[i]
             self.dep_log.push(e)
             match e.kind {
                 DepEdgeKind.Negative => {
@@ -981,25 +993,18 @@ impl QueryDb {
             }
             i += 1
         }
-        // Any negative edges supplied via the separate convenience slice are also
-        // appended to BOTH the unified ordered log and the auxiliary negative index.
-        let mut j: i64 = 0
-        while j < neg_deps.len() {
-            let ne = neg_deps[j]
-            self.dep_log.push(ne)
-            self.neg_dep_log.push(ne)
-            self.stats.negative_edges_recorded += 1
-            j += 1
-        }
         node.dep_start = dep_start
         node.dep_len = self.dep_log.len() - dep_start
         node.neg_dep_start = neg_start
         node.neg_dep_len = self.neg_dep_log.len() - neg_start
 
+        let payload_d = compute_payload_canonical_digest(payload_value, present_flag)
         node.state = QueryEntryState.Verified
         node.payload_resident = true
         node.payload_value = payload_value
         node.payload_present_flag = present_flag
+        node.payload_digest = payload_d
+        node.payload_fp = fp128_from_digest(payload_d)
         node.authority_scope = authority_scope
         self.nodes.set(idx, node)
 
@@ -1015,20 +1020,20 @@ impl QueryDb {
     }
 
     /// Convenience commit when no projection sub-digests are published.
+    /// R2 #3: Takes ONE single unified ordered observation stream (`ordered_deps`).
     pub fn commit_value(
         mut self,
         id: EntryId,
         ticket: QueryTicket,
         new_digest: Digest,
-        deps: []DepEdge,
-        neg_deps: []DepEdge,
+        ordered_deps: []DepEdge,
         payload_value: i64,
         present_flag: bool
     ) -> CommitOutcome {
         let pp: [13]bool = [false; 13]
         let pd: [13]Digest = [digest_zero(); 13]
         return self.commit_execution(
-            id, ticket, new_digest, pp, pd, deps, neg_deps, payload_value, present_flag, 0
+            id, ticket, new_digest, pp, pd, ordered_deps, payload_value, present_flag, 0
         )
     }
 
@@ -1084,7 +1089,9 @@ impl QueryDb {
         }
         let recomputed = compute_payload_canonical_digest(restored_value, restored_present)
         let recomputed_fp = fp128_from_digest(recomputed)
-        if !digest_eq(node.value_digest, recomputed) || !fp128_eq(node.value_fp, recomputed_fp) {
+        // R2 #2: Validate against the canonical `payload_digest` / `payload_fp`
+        // recorded on commit (works cleanly for both value-hash and DAG nodes!).
+        if !digest_eq(node.payload_digest, recomputed) || !fp128_eq(node.payload_fp, recomputed_fp) {
             self.stats.corrupt_artifacts_rejected += 1
             return Err(QueryFailure.InvalidArtifact)
         }
@@ -1290,11 +1297,13 @@ impl DagExecutor {
     /// 3. If ALL deps are unchanged -> `mark_verified_current`, ZERO recomputation!
     /// 4. If ANY dep changed (or Vacant) -> execute provider, record ordered deps,
     ///    backdate value & projections (`early_cutoffs` incremented if unchanged!).
-    pub fn demand(self, mut db: QueryDb, id: EntryId) -> Result[ValueStamp, CycleDiagnostic] {
+    /// Recursive demand implementing exact red-green verification:
+    /// - R2 #1: Fails closed (`Err(QueryFailure.Superseded)`) if `authority_scope`
+    ///   mismatches and no provider is registered to re-execute!
+    /// - R2 #2: Commits canonical `payload_digest` so evicted DAG nodes rehydrate cleanly!
+    pub fn demand(self, mut db: QueryDb, id: EntryId) -> Result[ValueStamp, QueryFailure] {
         db.stats.demands += 1
         let node = db.get_node(id)
-        // Finding #6: Check request-authority boundary BEFORE any same-revision hit
-        // or historical red-green verification!
         let authority_ok = node.authority_scope == 0 || node.authority_scope == db.active_request
         if !authority_ok && is_state_verified(node.state) {
             db.stats.authority_mismatches += 1
@@ -1318,13 +1327,13 @@ impl DagExecutor {
 
         // Cycle check before verification or execution
         if let Some(cyc) = db.check_stack_cycle(id) {
+            db.last_cycle_speculative = cyc.speculative
             db.stats.cycles_detected += 1
-            return Err(move cyc)
+            return Err(QueryFailure.Cycle)
         }
 
         // Step 2: If previously Verified AND authority matches, run unified ordered
-        // red-green `try_mark_green`. If verification hits a speculative cycle,
-        // abort verification cleanly and retry once via fresh execution (SDD-03 §3.6)!
+        // red-green verification. On speculative cycle, abort verification and retry once.
         if is_state_verified(node.state) && authority_ok {
             let mut dep_changed = false
             let mut spec_cycle_abort = false
@@ -1349,21 +1358,27 @@ impl DagExecutor {
                 db.stats.deps_checked += 1
                 match self.demand(mut db, edge.child_entry) {
                     Ok(_) => {},
-                    Err(cyc) => {
-                        if cyc.speculative {
+                    Err(QueryFailure.Cycle) => {
+                        if db.last_cycle_speculative {
                             spec_cycle_abort = true
+                            db.last_cycle_speculative = false
                             db.stats.speculative_retries += 1
                             break
                         }
                         let _ = db.remove_stack_frame_for(id, vticket)
                         db.remove_wait_edges_for(vticket.serial)
-                        return Err(move cyc)
+                        return Err(QueryFailure.Cycle)
+                    },
+                    Err(e) => {
+                        let _ = db.remove_stack_frame_for(id, vticket)
+                        db.remove_wait_edges_for(vticket.serial)
+                        return Err(e)
                     },
                 }
                 if !db.edge_matches_current(edge) {
                     dep_changed = true
                     db.stats.first_changed_dep_stops += 1
-                    break // STOP at first changed dependency!
+                    break
                 }
                 i += 1
             }
@@ -1380,14 +1395,26 @@ impl DagExecutor {
             db.stats.red_verifications += 1
         }
 
-        // Step 3: Execute provider
+        // Step 3: Execute provider — R2 #1: FAIL CLOSED if missing provider on authority mismatch!
         let spec_idx_opt = self.entry_to_spec.get(id)
         if spec_idx_opt.is_none() {
+            if !authority_ok {
+                return Err(QueryFailure.Superseded)
+            }
+            if !is_state_verified(db.get_node(id).state) {
+                return Err(QueryFailure.InternalInvariant)
+            }
             return Ok(node_value_stamp(db.get_node(id)))
         }
         let spec_idx = (spec_idx_opt ?? [0; 1].as_slice())[0]
         let spec = self.specs.index_get(spec_idx)
-        let ticket = db.begin_compute(id, false)?
+        let ticket = match db.begin_compute(id, false) {
+            Ok(t) => t,
+            Err(cyc) => {
+                db.last_cycle_speculative = cyc.speculative
+                return Err(QueryFailure.Cycle)
+            },
+        }
         if spec.is_body {
             db.stats.body_typecheck_executions += 1
         }
@@ -1400,9 +1427,9 @@ impl DagExecutor {
             let child_id = self.dep_pool.index_get(spec.dep_start + i)
             let child_stamp = match self.demand(mut db, child_id) {
                 Ok(s) => s,
-                Err(cyc) => {
+                Err(e) => {
                     db.abort_compute(id, ticket)
-                    return Err(move cyc)
+                    return Err(e)
                 },
             }
             recorded_deps.push(dep_value(child_id, child_stamp.digest))
@@ -1441,7 +1468,6 @@ impl DagExecutor {
             pd[10] = val_digest
         }
 
-        let empty_neg: [0]DepEdge = []
         let _ = db.commit_execution(
             id,
             ticket,
@@ -1449,7 +1475,6 @@ impl DagExecutor {
             pp,
             pd,
             recorded_deps.as_slice(),
-            empty_neg.as_slice(),
             result_val,
             true,
             db.active_request

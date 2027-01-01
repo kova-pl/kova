@@ -370,8 +370,27 @@ pub struct ImplRecord {
     pub assoc_count: u16,
     pub method_count: u16,
     pub specialization_priority: u32,
-    // Counted tail (SDD-03 §5.13):
-    pub method_relocs: Vec[u16], // length == method_count, target FN_SIGNATURES
+    // R2 #5: ALL 5 counted tails (SDD-03 §5.13):
+    pub generic_name_relocs: Vec[u16], // length == generic_count, target STRINGS
+    pub trait_arg_relocs: Vec[u16],    // length == trait_arg_count, target STRUCTURAL_TYPES
+    pub bound_trait_relocs: Vec[u16],  // length == bound_count, target TRAIT_DEFS
+    pub assoc_name_relocs: Vec[u16],   // length == assoc_count, target STRINGS
+    pub assoc_type_relocs: Vec[u16],   // length == assoc_count, target STRUCTURAL_TYPES
+    pub method_relocs: Vec[u16],       // length == method_count, target FN_SIGNATURES
+}
+
+/// R2 #4: Verified section element counts for a bound foreign KQX2 dependency.
+@derive(Clone, Debug)
+pub struct ForeignSectionCounts {
+    pub bound: bool,
+    pub counts: [16]u32,
+}
+
+pub fn empty_foreign_section_counts() -> ForeignSectionCounts {
+    return ForeignSectionCounts {
+        bound: false,
+        counts: [0; 16],
+    }
 }
 
 // ── Pure Checked Decoder Kernels (SDD-03 §6.2) ───────────────────────────────
@@ -866,9 +885,14 @@ pub fn encode_effect_elem(relocs: []RelocEntry, r: EffectRecord) -> Vec[u8] {
 }
 
 pub fn encode_impl_elem(relocs: []RelocEntry, r: ImplRecord) -> Vec[u8] {
-    let mut body = Vec[u8].with_capacity(116 + r.method_relocs.len() * 2)
+    let tail_bytes = r.generic_name_relocs.len() * 2
+        + r.trait_arg_relocs.len() * 2
+        + r.bound_trait_relocs.len() * 2
+        + r.assoc_name_relocs.len() * 4
+        + r.method_relocs.len() * 2
+    let mut body = Vec[u8].with_capacity(116 + tail_bytes)
     defer body.drop()
-    // Exact SDD-03 §5.13 112-byte fixed prefix + priority + counted tail
+    // Exact SDD-03 §5.13 112-byte fixed prefix + priority + ALL 5 counted tails
     buf_push_digest(mut body, r.impl_id)
     buf_push_digest(mut body, r.defining_pkg)
     buf_push_u16(mut body, r.trait_reloc)
@@ -882,8 +906,28 @@ pub fn encode_impl_elem(relocs: []RelocEntry, r: ImplRecord) -> Vec[u8] {
     buf_push_u16(mut body, r.assoc_count)
     buf_push_u16(mut body, r.method_count)
     buf_push_u32(mut body, r.specialization_priority)
-    // Counted tail
     let mut i: i64 = 0
+    while i < r.generic_name_relocs.len() {
+        buf_push_u16(mut body, r.generic_name_relocs.index_get(i))
+        i += 1
+    }
+    i = 0
+    while i < r.trait_arg_relocs.len() {
+        buf_push_u16(mut body, r.trait_arg_relocs.index_get(i))
+        i += 1
+    }
+    i = 0
+    while i < r.bound_trait_relocs.len() {
+        buf_push_u16(mut body, r.bound_trait_relocs.index_get(i))
+        i += 1
+    }
+    i = 0
+    while i < r.assoc_name_relocs.len() {
+        buf_push_u16(mut body, r.assoc_name_relocs.index_get(i))
+        buf_push_u16(mut body, r.assoc_type_relocs.index_get(i))
+        i += 1
+    }
+    i = 0
     while i < r.method_relocs.len() {
         buf_push_u16(mut body, r.method_relocs.index_get(i))
         i += 1
@@ -1403,6 +1447,7 @@ pub struct Kqex2View {
     pub sections: [16]SectionDirectoryEntry,
     pub content_digest: Digest,
     backing: Vec[u8], // PINNED immutable validated bytes (Finding #7!)
+    foreign_bounds: Vec[ForeignSectionCounts], // R2 #4: bound foreign artifact section counts
     pub has_hash_accel: bool,
     hash_slots: Vec[HashSlot],
     hash_mask: i64,
@@ -1731,6 +1776,13 @@ pub fn open_kqex2(pkg_id: PkgId, bytes: []u8) -> Result[Kqex2View, ExportError] 
         bi += 1
     }
 
+    let mut foreign_bounds = Vec[ForeignSectionCounts].with_capacity(builtin.lossy_to[i64](pcount))
+    let mut fbi: i64 = 0
+    while fbi < builtin.lossy_to[i64](pcount) {
+        foreign_bounds.push(empty_foreign_section_counts())
+        fbi += 1
+    }
+
     return Ok(Kqex2View {
         package: pkg_id,
         authority: SourceAuthority.Untrusted,
@@ -1738,6 +1790,7 @@ pub fn open_kqex2(pkg_id: PkgId, bytes: []u8) -> Result[Kqex2View, ExportError] 
         sections: dirs,
         content_digest: content_digest,
         backing: move backing,
+        foreign_bounds: move foreign_bounds,
         has_hash_accel: false,
         hash_slots: Vec[HashSlot].new(),
         hash_mask: 0,
@@ -1815,8 +1868,9 @@ fn decode_reloc_header(bytes: []u8, rng: ByteRange, ext_pkg_count: u16) -> Resul
     return Ok((reloc_count, reloc_base, payload_off, payload_len))
 }
 
-/// Finding #9: Strict validation of every relocation ordinal, expected target
-/// section tag, foreign package bounds, and local section element bounds!
+/// Finding #9 & R2 #4: Strict validation of every relocation ordinal, expected target
+/// section tag, foreign package bounds, local element bounds, AND bound foreign
+/// artifact section element bounds (fail-closed `MissingDependency` if unbound!).
 fn validate_reloc_slot(
     bytes: []u8,
     reloc_base: i64,
@@ -1825,7 +1879,8 @@ fn validate_reloc_slot(
     expected_section: u8,
     optional: bool,
     dirs: [16]SectionDirectoryEntry,
-    ext_pkg_count: u16
+    ext_pkg_count: u16,
+    foreign_bounds: []ForeignSectionCounts
 ) -> Result[void, ExportError] {
     if slot == KQX2_ABSENT_RELOC {
         if optional {
@@ -1848,11 +1903,46 @@ fn validate_reloc_slot(
         if elem_idx >= dirs[builtin.to[i64](expected_section)].element_count {
             return Err(ExportError.InvalidReference)
         }
+    } else {
+        let fidx = builtin.to[i64](pkg_ref) - 1
+        if fidx < 0 || fidx >= foreign_bounds.len() || !foreign_bounds[fidx].bound {
+            return Err(ExportError.MissingDependency)
+        }
+        if elem_idx >= foreign_bounds[fidx].counts[builtin.to[i64](expected_section)] {
+            return Err(ExportError.InvalidReference)
+        }
     }
     return Ok(void)
 }
 
 impl Kqex2View {
+    /// R2 #4: Bind verified section element counts for foreign package `pkg_ref` (`1..=external_package_count`).
+    pub fn bind_foreign_section_counts(mut self, pkg_ref: u16, counts: [16]u32) -> Result[void, ExportError] {
+        if pkg_ref == 0 || pkg_ref > self.header.external_package_count {
+            return Err(ExportError.InvalidReference)
+        }
+        let idx = builtin.to[i64](pkg_ref) - 1
+        self.foreign_bounds.set(idx, ForeignSectionCounts {
+            bound: true,
+            counts: counts,
+        })
+        return Ok(void)
+    }
+
+    /// R2 #4: Bind a loaded foreign `Kqex2View`'s verified section directory bounds.
+    pub fn bind_foreign_view(mut self, pkg_ref: u16, foreign: Kqex2View) -> Result[void, ExportError] {
+        let counts: [16]u32 = [
+            foreign.sections[0].element_count, foreign.sections[1].element_count,
+            foreign.sections[2].element_count, foreign.sections[3].element_count,
+            foreign.sections[4].element_count, foreign.sections[5].element_count,
+            foreign.sections[6].element_count, foreign.sections[7].element_count,
+            foreign.sections[8].element_count, foreign.sections[9].element_count,
+            foreign.sections[10].element_count, foreign.sections[11].element_count,
+            foreign.sections[12].element_count, foreign.sections[13].element_count,
+            foreign.sections[14].element_count, foreign.sections[15].element_count,
+        ]
+        return self.bind_foreign_section_counts(pkg_ref, counts)
+    }
     fn dir_at(self, section: u8) -> SectionDirectoryEntry {
         let s = builtin.to[i64](section)
         return SectionDirectoryEntry {
@@ -2121,11 +2211,12 @@ impl Kqex2View {
         if (guarantee_mask & 0xe0) != 0 || (positive_effect_mask & 0xe0) != 0 {
             return Err(ExportError.InvalidRecord)
         }
-        // Finding #9: validate target section tags & element bounds on EVERY relocation!
-        validate_reloc_slot(bytes, rbase, rcnt, name_reloc, KQX_SEC_STRINGS, false, dirs, self.header.external_package_count)?
-        validate_reloc_slot(bytes, rbase, rcnt, link_symbol_reloc, KQX_SEC_STRINGS, true, dirs, self.header.external_package_count)?
-        validate_reloc_slot(bytes, rbase, rcnt, owner_type_reloc, KQX_SEC_STRUCTURAL_TYPES, true, dirs, self.header.external_package_count)?
-        validate_reloc_slot(bytes, rbase, rcnt, return_type_reloc, KQX_SEC_STRUCTURAL_TYPES, false, dirs, self.header.external_package_count)?
+        let fbounds = self.foreign_bounds.as_slice()
+        // Finding #9 & R2 #4: validate target section tags & local/foreign element bounds!
+        validate_reloc_slot(bytes, rbase, rcnt, name_reloc, KQX_SEC_STRINGS, false, dirs, self.header.external_package_count, fbounds)?
+        validate_reloc_slot(bytes, rbase, rcnt, link_symbol_reloc, KQX_SEC_STRINGS, true, dirs, self.header.external_package_count, fbounds)?
+        validate_reloc_slot(bytes, rbase, rcnt, owner_type_reloc, KQX_SEC_STRUCTURAL_TYPES, true, dirs, self.header.external_package_count, fbounds)?
+        validate_reloc_slot(bytes, rbase, rcnt, return_type_reloc, KQX_SEC_STRUCTURAL_TYPES, false, dirs, self.header.external_package_count, fbounds)?
 
         // Finding #10: decode counted tail with checked cursor & exact exhaustion!
         let end = poff + plen
@@ -2139,7 +2230,7 @@ impl Kqex2View {
         let mut i: i64 = 0
         while i < gc {
             let gr = kqx_read_u16(bytes, cur)?
-            validate_reloc_slot(bytes, rbase, rcnt, gr, KQX_SEC_STRINGS, false, dirs, self.header.external_package_count)?
+            validate_reloc_slot(bytes, rbase, rcnt, gr, KQX_SEC_STRINGS, false, dirs, self.header.external_package_count, fbounds)?
             generic_name_relocs.push(gr)
             cur += 2
             i += 1
@@ -2150,7 +2241,7 @@ impl Kqex2View {
         i = 0
         while i < pc {
             let pr = kqx_read_u16(bytes, cur)?
-            validate_reloc_slot(bytes, rbase, rcnt, pr, KQX_SEC_STRUCTURAL_TYPES, false, dirs, self.header.external_package_count)?
+            validate_reloc_slot(bytes, rbase, rcnt, pr, KQX_SEC_STRUCTURAL_TYPES, false, dirs, self.header.external_package_count, fbounds)?
             param_type_relocs.push(pr)
             cur += 2
             i += 1
@@ -2174,7 +2265,7 @@ impl Kqex2View {
         i = 0
         while i < bc {
             let br = kqx_read_u16(bytes, cur)?
-            validate_reloc_slot(bytes, rbase, rcnt, br, KQX_SEC_TRAIT_DEFS, false, dirs, self.header.external_package_count)?
+            validate_reloc_slot(bytes, rbase, rcnt, br, KQX_SEC_TRAIT_DEFS, false, dirs, self.header.external_package_count, fbounds)?
             bound_trait_relocs.push(br)
             cur += 2
             i += 1
@@ -2232,8 +2323,9 @@ impl Kqex2View {
         if kqx_read_u16(bytes, poff + 46)? != 0 {
             return Err(ExportError.InvalidRecord)
         }
-        validate_reloc_slot(bytes, rbase, rcnt, rec.nominal_reloc, KQX_SEC_NOMINAL_DEFS, true, dirs, self.header.external_package_count)?
-        validate_reloc_slot(bytes, rbase, rcnt, rec.trait_reloc, KQX_SEC_TRAIT_DEFS, true, dirs, self.header.external_package_count)?
+        let fbounds = self.foreign_bounds.as_slice()
+        validate_reloc_slot(bytes, rbase, rcnt, rec.nominal_reloc, KQX_SEC_NOMINAL_DEFS, true, dirs, self.header.external_package_count, fbounds)?
+        validate_reloc_slot(bytes, rbase, rcnt, rec.trait_reloc, KQX_SEC_TRAIT_DEFS, true, dirs, self.header.external_package_count, fbounds)?
         self.elements_decoded += 1
         self.bytes_decoded += builtin.to[u64](rng.bytes)
         return Ok(rec)
@@ -2258,7 +2350,8 @@ impl Kqex2View {
         if rec.flags != 0 || rec.kind > 10 {
             return Err(ExportError.InvalidRecord)
         }
-        validate_reloc_slot(bytes, rbase, rcnt, rec.type_reloc, KQX_SEC_STRUCTURAL_TYPES, false, dirs, self.header.external_package_count)?
+        let fbounds = self.foreign_bounds.as_slice()
+        validate_reloc_slot(bytes, rbase, rcnt, rec.type_reloc, KQX_SEC_STRUCTURAL_TYPES, false, dirs, self.header.external_package_count, fbounds)?
         self.elements_decoded += 1
         self.bytes_decoded += builtin.to[u64](rng.bytes)
         return Ok(rec)
@@ -2285,7 +2378,8 @@ impl Kqex2View {
         if repr > 3 || abi_class > 5 {
             return Err(ExportError.InvalidRecord)
         }
-        validate_reloc_slot(bytes, rbase, rcnt, type_reloc, KQX_SEC_STRUCTURAL_TYPES, false, dirs, self.header.external_package_count)?
+        let fbounds = self.foreign_bounds.as_slice()
+        validate_reloc_slot(bytes, rbase, rcnt, type_reloc, KQX_SEC_STRUCTURAL_TYPES, false, dirs, self.header.external_package_count, fbounds)?
 
         let end = poff + plen
         let mut cur = poff + 92
@@ -2299,7 +2393,7 @@ impl Kqex2View {
             let foff = kqx_read_u64(bytes, cur)?
             let fsz = kqx_read_u64(bytes, cur + 8)?
             let ft = kqx_read_u16(bytes, cur + 16)?
-            validate_reloc_slot(bytes, rbase, rcnt, ft, KQX_SEC_STRUCTURAL_TYPES, false, dirs, self.header.external_package_count)?
+            validate_reloc_slot(bytes, rbase, rcnt, ft, KQX_SEC_STRUCTURAL_TYPES, false, dirs, self.header.external_package_count, fbounds)?
             field_offsets.push(foff)
             field_sizes.push(fsz)
             field_type_relocs.push(ft)
@@ -2516,18 +2610,73 @@ impl Kqex2View {
         if polarity > 1 || (flags & 0xf0) != 0 {
             return Err(ExportError.InvalidRecord)
         }
-        validate_reloc_slot(bytes, rbase, rcnt, trait_reloc, KQX_SEC_TRAIT_DEFS, true, dirs, self.header.external_package_count)?
-        validate_reloc_slot(bytes, rbase, rcnt, receiver_type_reloc, KQX_SEC_STRUCTURAL_TYPES, false, dirs, self.header.external_package_count)?
+        let fbounds = self.foreign_bounds.as_slice()
+        validate_reloc_slot(bytes, rbase, rcnt, trait_reloc, KQX_SEC_TRAIT_DEFS, true, dirs, self.header.external_package_count, fbounds)?
+        validate_reloc_slot(bytes, rbase, rcnt, receiver_type_reloc, KQX_SEC_STRUCTURAL_TYPES, false, dirs, self.header.external_package_count, fbounds)?
 
+        // R2 #5: Decode & exact-exhaustion-validate ALL 5 counted ImplRecord tails!
         let end = poff + plen
         let mut cur = poff + 116
+        let gc = builtin.to[i64](generic_count)
+        let tac = builtin.to[i64](trait_arg_count)
+        let bc = builtin.to[i64](bound_count)
+        let ac = builtin.to[i64](assoc_count)
         let mc = builtin.to[i64](method_count)
+
+        let _ = kqx_table_end(builtin.lossy_to[u64](cur), builtin.lossy_to[u64](gc), 2, builtin.lossy_to[u64](end))?
+        let mut generic_name_relocs = Vec[u16].with_capacity(gc)
+        let mut i: i64 = 0
+        while i < gc {
+            let gr = kqx_read_u16(bytes, cur)?
+            validate_reloc_slot(bytes, rbase, rcnt, gr, KQX_SEC_STRINGS, false, dirs, self.header.external_package_count, fbounds)?
+            generic_name_relocs.push(gr)
+            cur += 2
+            i += 1
+        }
+
+        let _ = kqx_table_end(builtin.lossy_to[u64](cur), builtin.lossy_to[u64](tac), 2, builtin.lossy_to[u64](end))?
+        let mut trait_arg_relocs = Vec[u16].with_capacity(tac)
+        i = 0
+        while i < tac {
+            let tr = kqx_read_u16(bytes, cur)?
+            validate_reloc_slot(bytes, rbase, rcnt, tr, KQX_SEC_STRUCTURAL_TYPES, false, dirs, self.header.external_package_count, fbounds)?
+            trait_arg_relocs.push(tr)
+            cur += 2
+            i += 1
+        }
+
+        let _ = kqx_table_end(builtin.lossy_to[u64](cur), builtin.lossy_to[u64](bc), 2, builtin.lossy_to[u64](end))?
+        let mut bound_trait_relocs = Vec[u16].with_capacity(bc)
+        i = 0
+        while i < bc {
+            let br = kqx_read_u16(bytes, cur)?
+            validate_reloc_slot(bytes, rbase, rcnt, br, KQX_SEC_TRAIT_DEFS, false, dirs, self.header.external_package_count, fbounds)?
+            bound_trait_relocs.push(br)
+            cur += 2
+            i += 1
+        }
+
+        let _ = kqx_table_end(builtin.lossy_to[u64](cur), builtin.lossy_to[u64](ac), 4, builtin.lossy_to[u64](end))?
+        let mut assoc_name_relocs = Vec[u16].with_capacity(ac)
+        let mut assoc_type_relocs = Vec[u16].with_capacity(ac)
+        i = 0
+        while i < ac {
+            let an = kqx_read_u16(bytes, cur)?
+            let at = kqx_read_u16(bytes, cur + 2)?
+            validate_reloc_slot(bytes, rbase, rcnt, an, KQX_SEC_STRINGS, false, dirs, self.header.external_package_count, fbounds)?
+            validate_reloc_slot(bytes, rbase, rcnt, at, KQX_SEC_STRUCTURAL_TYPES, false, dirs, self.header.external_package_count, fbounds)?
+            assoc_name_relocs.push(an)
+            assoc_type_relocs.push(at)
+            cur += 4
+            i += 1
+        }
+
         let _ = kqx_table_end(builtin.lossy_to[u64](cur), builtin.lossy_to[u64](mc), 2, builtin.lossy_to[u64](end))?
         let mut method_relocs = Vec[u16].with_capacity(mc)
-        let mut i: i64 = 0
+        i = 0
         while i < mc {
             let mr = kqx_read_u16(bytes, cur)?
-            validate_reloc_slot(bytes, rbase, rcnt, mr, KQX_SEC_FN_SIGNATURES, false, dirs, self.header.external_package_count)?
+            validate_reloc_slot(bytes, rbase, rcnt, mr, KQX_SEC_FN_SIGNATURES, false, dirs, self.header.external_package_count, fbounds)?
             method_relocs.push(mr)
             cur += 2
             i += 1
@@ -2552,6 +2701,11 @@ impl Kqex2View {
             assoc_count: assoc_count,
             method_count: method_count,
             specialization_priority: specialization_priority,
+            generic_name_relocs: move generic_name_relocs,
+            trait_arg_relocs: move trait_arg_relocs,
+            bound_trait_relocs: move bound_trait_relocs,
+            assoc_name_relocs: move assoc_name_relocs,
+            assoc_type_relocs: move assoc_type_relocs,
             method_relocs: move method_relocs,
         })
     }

@@ -153,8 +153,7 @@ fn test_unified_ordered_dep_log() -> void {
         Err(_) => { require(false, "unexpected cycle"); return },
     }
     let ord1: [2]DepEdge = [dep_negative(inp_a, lk_a, abs_a.digest), dep_value(inp_b, inp_b_d1)]
-    let empty_n: [0]DepEdge = []
-    let _ = db.commit_value(node1, t1, canon_hash_str("r", "1"), ord1.as_slice(), empty_n.as_slice(), 1, true)
+    let _ = db.commit_value(node1, t1, canon_hash_str("r", "1"), ord1.as_slice(), 1, true)
     require(db.get_deps(node1).len() == 2, "unified log must retain both neg and pos edges")
 
     // Case 2: Order = [Positive(B), Negative(A)].
@@ -164,7 +163,7 @@ fn test_unified_ordered_dep_log() -> void {
         Err(_) => { require(false, "unexpected cycle"); return },
     }
     let ord2: [2]DepEdge = [dep_value(inp_b, inp_b_d1), dep_negative(inp_a, lk_a, abs_a.digest)]
-    let _ = db.commit_value(node2, t2, canon_hash_str("r", "2"), ord2.as_slice(), empty_n.as_slice(), 2, true)
+    let _ = db.commit_value(node2, t2, canon_hash_str("r", "2"), ord2.as_slice(), 2, true)
 
     // Revision 2: BOTH A appears AND B changes!
     let _ = db.begin_revision()
@@ -202,8 +201,7 @@ fn test_negative_dependency_invalidation() -> void {
         Err(_) => { require(false, "unexpected cycle"); return },
     }
     let neg_deps: [1]DepEdge = [dep_negative(scope_inp, lookup_d, abs1.digest)]
-    let empty_deps: [0]DepEdge = []
-    let _ = db.commit_value(resolver, t1, canon_hash_str("resolved", "fallback"), empty_deps.as_slice(), neg_deps.as_slice(), 100, true)
+    let _ = db.commit_value(resolver, t1, canon_hash_str("resolved", "fallback"), neg_deps.as_slice(), 100, true)
     require(db.stats.negative_edges_recorded == 1, "must record 1 negative edge")
 
     let _ = db.begin_revision()
@@ -222,8 +220,7 @@ fn test_negative_dependency_invalidation() -> void {
         Err(_) => { require(false, "unexpected cycle"); return },
     }
     let pos_deps: [1]DepEdge = [dep_value(scope_inp, pres_d)]
-    let empty_neg: [0]DepEdge = []
-    let _ = db.commit_value(resolver, t2, pres_d, pos_deps.as_slice(), empty_neg.as_slice(), 777, true)
+    let _ = db.commit_value(resolver, t2, pres_d, pos_deps.as_slice(), 777, true)
     require(db.get_node(resolver).payload_value == 777, "resolver must pick newly appeared symbol")
 
     let _ = db.begin_revision()
@@ -247,7 +244,7 @@ fn test_cycle_detection_and_ticket_cleanup() -> void {
         Ok(t) => t,
         Err(_) => { require(false, "unexpected cycle"); return },
     }
-    let _ = db.commit_value(e_a, ta0, canon_hash_str("v", "a0"), empty_d.as_slice(), empty_d.as_slice(), 11, true)
+    let _ = db.commit_value(e_a, ta0, canon_hash_str("v", "a0"), empty_d.as_slice(), 11, true)
     require(is_state_verified(db.get_node(e_a).state), "e_a must be Verified")
 
     // Start A (non-top), B (speculative), C, then cycle back to A
@@ -325,7 +322,7 @@ fn test_cancellation_and_stale_commit_rejection() -> void {
         Err(_) => { require(false, "unexpected cycle"); return },
     }
     let _ = db.begin_revision()
-    let stale_outcome = db.commit_value(e, old_ticket, canon_hash_str("v", "stale"), empty_d.as_slice(), empty_d.as_slice(), 999, true)
+    let stale_outcome = db.commit_value(e, old_ticket, canon_hash_str("v", "stale"), empty_d.as_slice(), 999, true)
     match stale_outcome {
         CommitOutcome.Superseded => {},
         _ => require(false, "stale ticket MUST be rejected with Superseded"),
@@ -339,7 +336,7 @@ fn test_cancellation_and_stale_commit_rejection() -> void {
         Err(_) => { require(false, "unexpected cycle"); return },
     }
     require(db.cancel_ticket(e, t2), "cancel_ticket must succeed")
-    let cancel_outcome = db.commit_value(e, t2, canon_hash_str("v", "cancelled"), empty_d.as_slice(), empty_d.as_slice(), 888, true)
+    let cancel_outcome = db.commit_value(e, t2, canon_hash_str("v", "cancelled"), empty_d.as_slice(), 888, true)
     match cancel_outcome {
         CommitOutcome.Superseded => {},
         _ => require(false, "cancelled ticket MUST be rejected"),
@@ -364,7 +361,7 @@ fn test_eviction_and_canonical_rehydration() -> void {
         Ok(t) => t,
         Err(_) => { require(false, "unexpected cycle"); return },
     }
-    let _ = db.commit_value(e, t1, canonical_d, empty_d.as_slice(), empty_d.as_slice(), 12345, true)
+    let _ = db.commit_value(e, t1, canonical_d, empty_d.as_slice(), 12345, true)
     let saved_changed_at = db.get_node(e).changed_at.value
 
     require(db.evict_payload(e), "evict_payload must succeed")
@@ -396,6 +393,29 @@ fn test_eviction_and_canonical_rehydration() -> void {
     require(db.get_node(e).changed_at.value == saved_changed_at, "rehydration must preserve changed_at")
     require(db.stats.hydrations == 1, "hydrations counter must be 1")
 
+    // R2 #2: Real evicted DAG node (whose `value_digest` uses domain "dag-value")
+    // MUST rehydrate cleanly via separate canonical `payload_digest`!
+    let mut dag = dag_executor_new()
+    let inp = db.set_input_i64(query_key_for_input(99, canon_hash_str("in", "rehyd_dag")), 21)
+    let dag_node = db.intern_entry(query_key_for_def(QueryKind.DefBodyHir, 99, make_stable_def_key(pkg, "", 0, "dag_rehyd", 0)))
+    let d_inp: [1]EntryId = [inp]
+    dag.register(dag_node, d_inp.as_slice(), 0, 21, true, 1)
+    let _ = dag.demand(mut db, dag_node)
+    let dag_ticket = db.get_node(dag_node).ticket
+    let dag_changed = db.get_node(dag_node).changed_at.value
+    require(db.get_node(dag_node).payload_value == 42, "dag_node value must be 42")
+    require(db.evict_payload(dag_node), "evict dag_node must succeed")
+    match db.rehydrate_payload(dag_node, dag_ticket, 43, true) {
+        Ok(_) => require(false, "tampered DAG payload MUST fail"),
+        Err(QueryFailure.InvalidArtifact) => {},
+        Err(_) => require(false, "expected InvalidArtifact for tampered DAG payload"),
+    }
+    match db.rehydrate_payload(dag_node, dag_ticket, 42, true) {
+        Ok(ok) => require(ok, "valid DAG payload rehydration must succeed (R2 #2)"),
+        Err(_) => require(false, "valid DAG payload rehydration failed (R2 #2)"),
+    }
+    require(db.get_node(dag_node).changed_at.value == dag_changed, "DAG rehydration must preserve changed_at")
+
     // Stale revision ticket MUST be rejected fail-closed!
     require(db.evict_payload(e), "evict again")
     let _ = db.begin_revision()
@@ -404,7 +424,7 @@ fn test_eviction_and_canonical_rehydration() -> void {
         Err(QueryFailure.Superseded) => {},
         Err(_) => require(false, "wrong error for stale rehydration ticket"),
     }
-    println("  [OK] eviction_and_canonical_rehydration (R1 #5)")
+    println("  [OK] eviction_and_canonical_rehydration (R1 #5 + R2 #2)")
 }
 
 fn test_authority_scope_mismatch_before_verification() -> void {
@@ -437,7 +457,16 @@ fn test_authority_scope_mismatch_before_verification() -> void {
     require(db.stats.exec_count == exec_before + 1, "demand MUST re-execute under new request authority")
     require(db.stats.deps_checked == 0, "demand MUST NOT walk historical deps on authority mismatch")
     require(db.get_node(node).authority_scope == 2, "re-executed node stamped with request 2 authority")
-    println("  [OK] authority_scope_mismatch_before_verification (R1 #6)")
+
+    // R2 #1: Authority mismatch with NO registered provider MUST fail closed!
+    let orphan_dag = dag_executor_new()
+    db.active_request = 3
+    match orphan_dag.demand(mut db, node) {
+        Ok(_) => require(false, "R2 #1: missing provider on authority mismatch MUST fail closed"),
+        Err(QueryFailure.Superseded) => {},
+        Err(_) => require(false, "R2 #1: expected QueryFailure.Superseded"),
+    }
+    println("  [OK] authority_scope_mismatch_before_verification (R1 #6 + R2 #1)")
 }
 
 fn test_10000_query_stress() -> void {
@@ -456,7 +485,7 @@ fn test_10000_query_stress() -> void {
             Err(_) => { require(false, "stress cycle"); return },
         }
         let d = canon_hash_u64("stress-val", builtin.lossy_to[u64](i))
-        let _ = db.commit_value(eid, t, d, empty_d.as_slice(), empty_d.as_slice(), i, true)
+        let _ = db.commit_value(eid, t, d, empty_d.as_slice(), i, true)
         i += 1
     }
     require(db.node_count() == n, "must have 10,000 nodes")
@@ -479,7 +508,7 @@ fn test_10000_query_stress() -> void {
         Err(_) => { require(false, "stress cycle"); return },
     }
     let same_d = canon_hash_u64("stress-val", 5432)
-    let outcome = db.commit_value(target, t, same_d, empty_d.as_slice(), empty_d.as_slice(), 5432, true)
+    let outcome = db.commit_value(target, t, same_d, empty_d.as_slice(), 5432, true)
     match outcome {
         CommitOutcome.EarlyCutoff => {},
         _ => require(false, "unchanged stress node must early-cutoff"),
