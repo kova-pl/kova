@@ -83,6 +83,10 @@ fn daemon_compiler_digest(compiler_exe: String) -> String {
     return sha256_hex(compiler_exe + "|" + i64_text(stamp))
 }
 
+fn daemon_allow_replace() -> bool {
+    return (daemon_env_get("KOVA_DAEMON_ALLOW_REPLACE") ?? { "" }) != "0"
+}
+
 fn daemon_default_idle_secs() -> i64 {
     let raw = daemon_env_get("KOVA_DAEMON_IDLE_SECS") ?? { "" }
     if raw == "" { return DAEMON_DEFAULT_IDLE_SECS }
@@ -613,6 +617,13 @@ pub fn driver_daemon_cli(argv: DomainVec[String], compiler: String,
             return driver_write("kova daemon query-check requires <entry.kova>\n", err, DRIVER_USAGE)
         }
         if daemon_ping(sock_path, 200).is_err() {
+            if !daemon_allow_replace() {
+                return driver_write(
+                    "kova daemon: unavailable or incompatible at " + sock_path + " (KOVA_DAEMON_ALLOW_REPLACE=0)\n",
+                    err,
+                    DRIVER_FAILURE,
+                )
+            }
             let child = daemon_spawn_detached(compiler_exe, sock_path, idle_secs)
             if child < 0 {
                 return driver_write("kova daemon: failed to spawn background server\n", err, DRIVER_FAILURE)
@@ -702,6 +713,13 @@ pub fn driver_daemon_try_exec(argv: DomainVec[String], compiler: String,
     let sock_path = daemon_resolve_socket("", compiler_digest)
 
     let mut fd = daemon_connect(sock_path, compiler_digest, 1000)
+    if fd < 0 && !daemon_allow_replace() {
+        return Some(driver_write(
+            "kova: daemon unavailable or incompatible at " + sock_path + " (KOVA_DAEMON_ALLOW_REPLACE=0)\n",
+            err,
+            DRIVER_FAILURE,
+        ))
+    }
     if fd < 0 && daemon_spawn_detached(compiler_exe, sock_path, daemon_default_idle_secs()) >= 0 {
         fd = daemon_connect(sock_path, compiler_digest, 2000)
     }
@@ -808,6 +826,7 @@ pub fn driver_daemon_attach(exe: String, socket: String, id: String, workspace: 
     let _obs_dir = kova_obs_prepare_registration(socket)
     let digest = daemon_compiler_digest(exe)
     let mut fd = daemon_connect(socket, digest, 1000)
+    if fd < 0 && !daemon_allow_replace() { return -1 }
     if fd < 0 && daemon_spawn_detached(exe, socket, daemon_default_idle_secs()) >= 0 {
         fd = daemon_connect(socket, digest, 2000)
     }
@@ -872,6 +891,13 @@ pub fn driver_daemon_try_query_check(argv: DomainVec[String], compiler: String,
         let alive = daemon_ping(sock_path, 150).is_ok()
         if use_daemon || alive {
             if !alive {
+                if !daemon_allow_replace() {
+                    return Some(driver_write(
+                        "kova: daemon unavailable or incompatible at " + sock_path + " (KOVA_DAEMON_ALLOW_REPLACE=0)\n",
+                        err,
+                        DRIVER_FAILURE,
+                    ))
+                }
                 let _ = daemon_spawn_detached(compiler_exe, sock_path, daemon_default_idle_secs())
             }
             let sysroot = daemon_env_get("KOVA_STD_SYSROOT") ?? { "" }
@@ -990,8 +1016,11 @@ fn kova_obs_daemon_socket(exe: String) -> Result[String, String] {
     let compiler = daemon_compiler_executable(exe)
     let path = daemon_resolve_socket("", daemon_compiler_digest(compiler))
     if !kova_obs_local_path(path) { return Err("KOVA_DAEMON_SOCK requires a local socket path") }
-    if daemon_ping(path, 500).is_err() && daemon_spawn_detached(compiler, path, daemon_default_idle_secs()) < 0 {
-        return Err("cannot start local kova daemon")
+    if daemon_ping(path, 500).is_err() {
+        if !daemon_allow_replace() { return Err("kova daemon unavailable (KOVA_DAEMON_ALLOW_REPLACE=0)") }
+        if daemon_spawn_detached(compiler, path, daemon_default_idle_secs()) < 0 {
+            return Err("cannot start local kova daemon")
+        }
     }
     return Ok(path)
 }

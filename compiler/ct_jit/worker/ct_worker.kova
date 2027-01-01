@@ -304,6 +304,7 @@ pub struct CtWorkerRuntime {
     pub vtable: CtHostVtable,
     pub allowlist: SymbolAllowlist,
     pub policy: SandboxPolicy,
+    pub confinement_installed: bool,
     pub eval_count: u64,
     pub compiled_count: u64,
     pub retired_count: u64,
@@ -322,10 +323,24 @@ impl CtWorkerRuntime {
             vtable: vt,
             allowlist: al,
             policy: SandboxPolicy.ct_jit_worker(),
+            confinement_installed: false,
             eval_count: 0,
             compiled_count: 0,
             retired_count: 0,
         })
+    }
+
+    /// Test-only constructor for intentionally unconfined in-process unit tests.
+    pub fn new_unconfined_for_test(slab_bytes: i64) -> Result[CtWorkerRuntime, String] {
+        let mut rt = CtWorkerRuntime.new(slab_bytes)?
+        rt.policy.require_os_confinement = false
+        rt.confinement_installed = false
+        return Ok(rt)
+    }
+
+    /// Mark OS confinement as installed ONLY after `apply_self_confinement` succeeded.
+    pub fn mark_confinement_installed(mut self) -> void {
+        self.confinement_installed = true
     }
 
     /// Compile a `CtIrProgram` into a sealed, validated `ExecImage` for ANY
@@ -418,6 +433,9 @@ impl CtWorkerRuntime {
         sched: CtFuelSchedule,
         fingerprint: u64,
     ) -> Result[PublishedCodeLease, String] {
+        if self.policy.require_os_confinement && !self.confinement_installed {
+            return Err("CT-JIT worker refused publication: OS confinement not installed")
+        }
         let image = CtWorkerRuntime.compile_image_for_target(prog, sched, host_target(), fingerprint)?
         let linker = RelocLinker.new(LinkPolicy.fail_closed_default())
         let lease = linker.link_and_publish(self.slab, image, self.allowlist) catch {
@@ -521,7 +539,7 @@ impl CtWorkerRuntime {
         return Ok(trace)
     }
 
-    /// Encode a persistent worker IPC request frame (`KSBX` wrapping `CTJ1` + `CTIR`).
+    /// Encode a persistent worker IPC request frame (`KSBX` wrapping `CTJ2` + `CTIR`).
     pub fn encode_eval_frame(
         mut ch: SandboxChannel,
         req: CtWireInvokeRequest,
@@ -557,12 +575,12 @@ impl CtWorkerRuntime {
 
     /// Decode a `CT_IPC_EVAL_REQUEST` frame payload into `(req, args, prog)`.
     pub fn decode_eval_payload(payload: Vec[u8]) -> Result[(CtWireInvokeRequest, Vec[i64], CtIrProgram), String] {
-        // 16B header + 64B payload = 80B CTJ1 invoke request
+        // 16B header + 64B payload = 80B CTJ2 invoke request
         if payload.len() < 84 { return Err("eval payload truncated") }
         let mut req_b = Vec[u8].with_capacity(80)
         let mut i: i64 = 0
         while i < 80 { req_b.push(payload[i]); i += 1 }
-        let req = ct_wire_decode_invoke_req(req_b) catch { return Err("bad CTJ1 invoke req") }
+        let req = ct_wire_decode_invoke_req(req_b) catch { return Err("bad CTJ2 invoke req") }
         let pos0: i64 = 80
         let b0 = builtin.to[u32](payload[pos0])
         let b1 = builtin.to[u32](payload[pos0 + 1])
@@ -656,7 +674,7 @@ impl CtWorkerRuntime {
         let mut rb = Vec[u8].with_capacity(80)
         let mut i: i64 = 0
         while i < 80 { rb.push(payload[i]); i += 1 }
-        let resp = ct_wire_decode_invoke_resp(rb) catch { return Err("bad CTJ1 invoke resp") }
+        let resp = ct_wire_decode_invoke_resp(rb) catch { return Err("bad CTJ2 invoke resp") }
         let dc = builtin.to[u32](payload[80])
             | (builtin.to[u32](payload[81]) << 8)
             | (builtin.to[u32](payload[82]) << 16)

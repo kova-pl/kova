@@ -196,7 +196,7 @@ fn run_native_live(
     sched: CtFuelSchedule,
     kind_id: u32,
 ) -> Result[CtEvalTrace, String] {
-    let mut rt = CtWorkerRuntime.new(1048576)?
+    let mut rt = CtWorkerRuntime.new_unconfined_for_test(1048576)?
     return rt.compile_and_execute(prog, args, hs, snaps, sched, kind_id, 0xCAFEBABE)
 }
 
@@ -327,7 +327,7 @@ fn xorshift64(mut state: Vec[u64]) -> u64 {
 fn main() -> i32 {
     assert(ct_abi_verify_sizes())
     let sched = CtFuelSchedule.v1()
-    let mut rt = CtWorkerRuntime.new(4194304) catch |e| { println("RT FAIL: " + e); return 1 }
+    let mut rt = CtWorkerRuntime.new_unconfined_for_test(4194304) catch |e| { println("RT FAIL: " + e); return 1 }
     let mut engine = CtEvalEngine.new(CtJitCliMode.Diff, make_host_env(), true)
     defer engine.drop()
     let mut world = DomainVec[ComptimeWorldEntry].new()
@@ -687,7 +687,7 @@ fn main() -> i32 {
     // --- P1 #10: Overlapping LSP revisions + automatic retire on on_document_edit()
     //             + out-of-order pin release! ---
     let mut lsp = CtLspSession.new(2097152, 67108864) catch { return 40 }
-    let mut lsp_rt = CtWorkerRuntime.new(1048576) catch { return 41 }
+    let mut lsp_rt = CtWorkerRuntime.new_unconfined_for_test(1048576) catch { return 41 }
     let _ = lsp.on_document_edit() // rev 2
     let img2 = CtWorkerRuntime.compile_image_for_target(build_loop_sum_prog(), sched, x.isa.host_target(), 2) catch { return 42 }
     let l2 = RelocLinker.default().link_and_publish(lsp.slab, img2, lsp_rt.allowlist) catch { return 43 }
@@ -986,7 +986,7 @@ class TestU7CtJitE2EAndDifferential(unittest.TestCase):
                 self.assertIn("E0202", proc_nr.stderr)
                 self.assertIn("nested return", proc_nr.stderr)
 
-            # 4. Tampered worker (valid canonical 104B CTJ1 EVAL_RESULT returning 999):
+            # 4. Tampered worker (valid canonical 104B CTJ2 EVAL_RESULT returning 999):
             #    - diff MUST FAIL CLOSED with differential mismatch!
             #    - on ACTUALLY consumes worker output (ANS=999 ANS2=999 ANS3=999)!
             tampered = td / "tampered_worker.py"
@@ -1013,9 +1013,9 @@ class TestU7CtJitE2EAndDifferential(unittest.TestCase):
                 "    if plen: read_exact(plen)\n"
                 "    if kind == 10: send(11, b'')\n"
                 "    elif kind == 12:\n"
-                "        # Exact canonical 104B CTJ1 CtWireInvokeResponse + 24B trailer\n"
-                "        rp = b'CTJ1' + struct.pack('<IIIQIIIIQQIIQQ',\n"
-                "            1, 2, 64, 1, 0, 0, 2, 0, 999, 0, 0, 0, 0, 0)\n"
+                "        # Exact canonical 104B CTJ2 CtWireInvokeResponse + 24B trailer\n"
+                "        rp = b'CTJ2' + struct.pack('<IIIQIIIIQQIIQQ',\n"
+                "            2, 2, 64, 1, 0, 0, 2, 0, 999, 0, 0, 0, 0, 0)\n"
                 "        rp += struct.pack('<IQIII', 0, 0, 0, 0, 0)\n"
                 "        send(15, rp)\n"
                 "    elif kind == 18:\n"
@@ -1047,15 +1047,16 @@ class TestU7CtJitE2EAndDifferential(unittest.TestCase):
             # 4b. Terra R5 [P1 #2]: Malformed EVAL_RESULT payloads with status=0 and valid tag/val
             #     MUST fail closed on --ct-jit=on and kill/reap the worker!
             bad_payload_cases = [
-                ("bad_magic", "b'XXXX' + struct.pack('<IIIQIIIIQQIIQQ', 1, 2, 64, 1, 0, 0, 2, 0, 126, 0, 0, 0, 0, 0) + struct.pack('<IQIII', 0, 0, 0, 0, 0)"),
-                ("bad_version", "b'CTJ1' + struct.pack('<IIIQIIIIQQIIQQ', 2, 2, 64, 1, 0, 0, 2, 0, 126, 0, 0, 0, 0, 0) + struct.pack('<IQIII', 0, 0, 0, 0, 0)"),
-                ("bad_msg_kind", "b'CTJ1' + struct.pack('<IIIQIIIIQQIIQQ', 1, 9, 64, 1, 0, 0, 2, 0, 126, 0, 0, 0, 0, 0) + struct.pack('<IQIII', 0, 0, 0, 0, 0)"),
-                ("bad_payload_len", "b'CTJ1' + struct.pack('<IIIQIIIIQQIIQQ', 1, 2, 60, 1, 0, 0, 2, 0, 126, 0, 0, 0, 0, 0) + struct.pack('<IQIII', 0, 0, 0, 0, 0)"),
-                ("bad_inv_id", "b'CTJ1' + struct.pack('<IIIQIIIIQQIIQQ', 1, 2, 64, 77, 0, 0, 2, 0, 126, 0, 0, 0, 0, 0) + struct.pack('<IQIII', 0, 0, 0, 0, 0)"),
-                ("bad_vflags", "b'CTJ1' + struct.pack('<IIIQIIIIQQIIQQ', 1, 2, 64, 1, 0, 0, 2, 1, 126, 0, 0, 0, 0, 0) + struct.pack('<IQIII', 0, 0, 0, 0, 0)"),
-                ("bad_vhi", "b'CTJ1' + struct.pack('<IIIQIIIIQQIIQQ', 1, 2, 64, 1, 0, 0, 2, 0, 126, 1, 0, 0, 0, 0) + struct.pack('<IQIII', 0, 0, 0, 0, 0)"),
-                ("trailing_byte", "b'CTJ1' + struct.pack('<IIIQIIIIQQIIQQ', 1, 2, 64, 1, 0, 0, 2, 0, 126, 0, 0, 0, 0, 0) + struct.pack('<IQIII', 0, 0, 0, 0, 0) + b'\\x00'"),
-                ("truncated_80b", "b'CTJ1' + struct.pack('<IIIQIIIIQQIIQQ', 1, 2, 64, 1, 0, 0, 2, 0, 126, 0, 0, 0, 0, 0)"),
+                ("legacy_ctj1_magic", "b'CTJ1' + struct.pack('<IIIQIIIIQQIIQQ', 1, 2, 64, 1, 0, 0, 2, 0, 126, 0, 0, 0, 0, 0) + struct.pack('<IQIII', 0, 0, 0, 0, 0)"),
+                ("bad_magic", "b'XXXX' + struct.pack('<IIIQIIIIQQIIQQ', 2, 2, 64, 1, 0, 0, 2, 0, 126, 0, 0, 0, 0, 0) + struct.pack('<IQIII', 0, 0, 0, 0, 0)"),
+                ("bad_version", "b'CTJ2' + struct.pack('<IIIQIIIIQQIIQQ', 1, 2, 64, 1, 0, 0, 2, 0, 126, 0, 0, 0, 0, 0) + struct.pack('<IQIII', 0, 0, 0, 0, 0)"),
+                ("bad_msg_kind", "b'CTJ2' + struct.pack('<IIIQIIIIQQIIQQ', 2, 9, 64, 1, 0, 0, 2, 0, 126, 0, 0, 0, 0, 0) + struct.pack('<IQIII', 0, 0, 0, 0, 0)"),
+                ("bad_payload_len", "b'CTJ2' + struct.pack('<IIIQIIIIQQIIQQ', 2, 2, 60, 1, 0, 0, 2, 0, 126, 0, 0, 0, 0, 0) + struct.pack('<IQIII', 0, 0, 0, 0, 0)"),
+                ("bad_inv_id", "b'CTJ2' + struct.pack('<IIIQIIIIQQIIQQ', 2, 2, 64, 77, 0, 0, 2, 0, 126, 0, 0, 0, 0, 0) + struct.pack('<IQIII', 0, 0, 0, 0, 0)"),
+                ("bad_vflags", "b'CTJ2' + struct.pack('<IIIQIIIIQQIIQQ', 2, 2, 64, 1, 0, 0, 2, 1, 126, 0, 0, 0, 0, 0) + struct.pack('<IQIII', 0, 0, 0, 0, 0)"),
+                ("bad_vhi", "b'CTJ2' + struct.pack('<IIIQIIIIQQIIQQ', 2, 2, 64, 1, 0, 0, 2, 0, 126, 1, 0, 0, 0, 0) + struct.pack('<IQIII', 0, 0, 0, 0, 0)"),
+                ("trailing_byte", "b'CTJ2' + struct.pack('<IIIQIIIIQQIIQQ', 2, 2, 64, 1, 0, 0, 2, 0, 126, 0, 0, 0, 0, 0) + struct.pack('<IQIII', 0, 0, 0, 0, 0) + b'\\x00'"),
+                ("truncated_80b", "b'CTJ2' + struct.pack('<IIIQIIIIQQIIQQ', 2, 2, 64, 1, 0, 0, 2, 0, 126, 0, 0, 0, 0, 0)"),
             ]
             for cname, cexpr in bad_payload_cases:
                 mpid_file = td / f"mal_{cname}.pid"
@@ -1183,16 +1184,21 @@ import stage1.ct_jit.host_abi.{CT_VAL_I64}
 import stage1.ct_jit.worker.ct_worker.{CtWorkerRuntime}
 import stage1.dev_cache.shm_zero_copy_comptime.{ComptimeWorldEntry}
 import stage1.storage.vec.{DomainVec}
-extern "C" fn open(path: String, oflag: i32) -> i32
-extern "C" fn close(fd: i32) -> i32
+extern "C" fn kova_ct_pal_probe_open_ro(path: *const u8, path_len: u64) -> i32
 fn main() -> i32 {
     let mut rt = CtWorkerRuntime.new(2097152) catch { return 1 }
     let mut pol = SandboxPolicy.ct_jit_worker()
     pol.memory_limit_mib = 0
     pol.require_os_confinement = true
     let _ = apply_self_confinement(pol) catch { return 2 }
-    let fd = unsafe { open("/etc/hosts", 0) }
-    if fd >= 0 { let _ = unsafe { close(fd) }; return 3 }
+    rt.mark_confinement_installed()
+    let probe_path = "/etc/hosts".as_bytes()
+    if unsafe {
+        kova_ct_pal_probe_open_ro(
+            ptr.from_addr[*const u8](builtin.addr(&probe_path[0])),
+            builtin.lossy_to[u64](probe_path.len()),
+        )
+    } != 0 { return 3 }
     let mut f = CtIrFunc.new(1, 2, 3)
     f.push(CtIrInst.load_arg(0, 0)); f.push(CtIrInst.load_arg(1, 1))
     f.push(CtIrInst.bin(CTOP_ADD_CHECKED, 2, 0, 1)); f.push(CtIrInst.ret(2, CT_VAL_I64))
