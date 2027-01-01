@@ -427,6 +427,39 @@ fn qbuild_cached_object_valid(path: String, want_split_dwarf: bool) -> bool {
     return true
 }
 
+extern "C" fn keel_crypto_random_buffer(out: i64) -> i32
+
+fn qbuild_publish_cache_file_stamped(cache_root: String, fs: BuildCacheFs, rel: String, bytes: DomainBytes) -> Result[QueryFileStat, String] {
+    let empty_st = QueryFileStat { exists: false, size: 0, mtime_ns: 0, device: 0, inode: 0, ctime_ns: 0, mode: 0, has_identity: false }
+    let rand_buf = DomainBytes.owned_from_str("0123456789abcdef") catch {
+        fs.publish_cache_file(rel, bytes)?
+        return Ok(empty_st)
+    }
+    defer rand_buf.drop()
+    if unsafe { keel_crypto_random_buffer(rand_buf.runtime_handle()) } != 0 {
+        fs.publish_cache_file(rel, bytes)?
+        return Ok(empty_st)
+    }
+    let stage_rel = "cas/v2/tmp/stage/pub-" + rand_buf.blake3_hex() + ".tmp"
+    let stage_full = host_path_join(cache_root, stage_rel)
+    fs.mkdir_all(host_path_dirname(rel))?
+    fs.mkdir_all("cas/v2/tmp/stage")?
+    fs.write_bytes_atomic(stage_rel, bytes)?
+    let st = query_stat_file(stage_full)
+    let valid_stamp = st.exists && st.has_identity && st.inode != 0 && st.size == bytes.len() && st.mtime_ns != 0
+    if !valid_stamp {
+        unsafe { keel_remove_file(stage_full) }
+        fs.publish_cache_file(rel, bytes)?
+        return Ok(empty_st)
+    }
+    fs.rename_file(stage_rel, rel) catch rerr {
+        unsafe { keel_remove_file(stage_full) }
+        return Err(rerr)
+    }
+    let _ = unsafe { keel_fs_os_cache_sync_parent(fs.handle, rel) }
+    return Ok(st)
+}
+
 pub fn qbuild_patch_object(blob: DomainBytes, shard_fns: DomainVec[u32]) -> Result[ObjUnit, String] {
     let unit = emit_patch_impl_only(lil_bytes_addr(blob), blob.len(), shard_fns) catch e { return Err(e.message()) }
     return Ok(unit)
@@ -935,7 +968,7 @@ fn qbuild_lower_view_to_cas(cfg: QbuildBackendConfig, pkg_name: String,
                         if let Some(dwo) = dwo_bytes { dwo.drop() }
                         obj_bytes.drop(); return Err(perr)
                     }
-                    cas.fs.publish_cache_file(rel, obj_bytes) catch perr {
+                    let st = qbuild_publish_cache_file_stamped(cfg.cache_root, cas.fs, rel, obj_bytes) catch perr {
                         if let Some(dwo) = dwo_bytes { dwo.drop() }
                         obj_bytes.drop(); return Err("cannot publish cached object: " + perr)
                     }
@@ -947,8 +980,7 @@ fn qbuild_lower_view_to_cas(cfg: QbuildBackendConfig, pkg_name: String,
                         dwo.drop()
                     }
                     stored_path = full_obj
-                    let st = query_stat_file(full_obj)
-                    if st.exists && st.has_identity {
+                    if st.exists && st.has_identity && st.inode != 0 {
                         verified_digest = dig
                         verified_stamp = st
                     }

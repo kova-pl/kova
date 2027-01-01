@@ -141,21 +141,36 @@ class TrackP7StructureAndParity(unittest.TestCase):
         self.assertIn("content.blake3_hex()", extract_fn(qbuild, "qbuild_link_content_digest"))
         emit = extract_fn(qbuild, "qbuild_emit_and_publish_task")
         self.assertIn("let dig = build_cas_put(cas, obj_bytes)", emit)
-        self.assertIn("let bound_dig = if st.exists && st.has_identity { dig } else { \"\" }", emit)
+        self.assertIn("let st = qbuild_publish_cache_file_stamped(cfg.cache_root, cas.fs, rel, obj_bytes)", emit)
+        self.assertNotIn("query_stat_file(full_obj)", emit)
+        self.assertIn('let bound_dig = if st.exists && st.has_identity && st.inode != 0 { dig } else { "" }', emit)
         self.assertIn("content_digest: bound_dig", emit)
         self.assertNotIn("let _dig = build_cas_put", emit)
 
         qcas = (COMPILER / "kova_query_build_cas.kova").read_text()
         lower = extract_fn(qcas, "qbuild_lower_view_to_cas")
         self.assertIn("let dig = build_cas_put(cas, obj_bytes)", lower)
+        self.assertIn("let st = qbuild_publish_cache_file_stamped(cfg.cache_root, cas.fs, rel, obj_bytes)", lower)
+        self.assertNotIn("query_stat_file(full_obj)", lower)
         self.assertNotIn("let _dig = build_cas_put", lower)
+
+        # R2 #3: pre-rename stamp capture stats the private unshared staging file
+        # strictly before atomic rename into the shared cache path.
+        pub_fn = extract_fn(qcas, "qbuild_publish_cache_file_stamped")
+        self.assertIn("let st = query_stat_file(stage_full)", pub_fn)
+        self.assertIn("st.inode != 0", pub_fn)
+        self.assertLess(pub_fn.index("query_stat_file(stage_full)"), pub_fn.index("fs.rename_file(stage_rel, rel)"))
 
         link_fp = extract_fn(qbuild, "qbuild_link_fingerprint")
         self.assertIn("qbuild_object_digest_matches(", link_fp)
-        # R1 P1: digest reuse is bound to (expected_path, device, inode, size, mtime_ns, ctime_ns).
+        # R2 #3: digest reuse is bound to (expected_path, device, inode, size, mtime_ns)
+        # with inode != 0 and MUST NOT require ctime_ns (POSIX rename updates ctime_ns).
         match_fn = extract_fn(qbuild, "qbuild_object_digest_matches")
-        for field in ("expected_path", "device", "inode", "size", "mtime_ns", "ctime_ns"):
+        for field in ("expected_path", "device", "inode", "size", "mtime_ns"):
             self.assertIn(field, match_fn)
+        self.assertIn("entry.stamp.inode == 0", match_fn)
+        self.assertIn("st.inode != 0", match_fn)
+        self.assertNotIn("ctime_ns", match_fn)
         # Single-object native receipt checks actual bytes at check, keep-obj, and emit-obj install.
         self.assertIn("native receipt does not match produced object", qbuild)
         self.assertIn("native receipt does not match kept object", qbuild)
