@@ -6,6 +6,7 @@
 package main
 
 import std.collections.{Vec}
+import std.sync.atomic.{SyncMemoryOrder}
 import v2_jit.ctj2_types.{digest256_from_byte, digest256_eq}
 import v2_jit.runner_krj2.{
     KRJ2_VERSION_MAJOR,
@@ -76,6 +77,7 @@ import v2_jit.khp2.{
     KHP2_JOURNAL_MAX_ENTRIES,
     KHP2_MAX_HAZARD_SLOTS,
     KHP2_MAX_GENERATIONS,
+    KHP2_MAX_PIN_TOKEN,
     Khp2Error,
     PatchState,
     ReaderPin,
@@ -516,6 +518,19 @@ fn test_khp2_wire_and_1000_patch_generations() -> void {
     assert_msg(engine.root.reclaimed_count > 0, "expected retired generations to be reclaimed")
     // Fixed-capacity non-reallocating ring MUST remain strictly size 64 across all 1,000 generations!
     assert_eq(engine.root.generations.len(), KHP2_MAX_GENERATIONS)
+
+    // Terra R5 regression: 57-bit token saturation MUST fail closed without wrapping!
+    let mut sat_engine = Khp2HostEngine.new(99, 1, 2)
+    let _ = sat_engine.root.next_pin_token.store(KHP2_MAX_PIN_TOKEN, SyncMemoryOrder.SeqCst)
+    let max_pin = sat_engine.acquire_reader_pin() catch { assert_msg(false, "pin at MAX_PIN_TOKEN should succeed"); return }
+    assert_eq(max_pin.token, KHP2_MAX_PIN_TOKEN)
+    assert(sat_engine.release_reader_pin(max_pin).is_ok())
+    match sat_engine.acquire_reader_pin() {
+        Err(Khp2Error.TokenExhausted) => {},
+        _ => assert_msg(false, "acquire past KHP2_MAX_PIN_TOKEN MUST fail closed with TokenExhausted"),
+    }
+    let after_tok = sat_engine.root.next_pin_token.load(SyncMemoryOrder.SeqCst) catch { 0 }
+    assert_eq(after_tok, KHP2_MAX_PIN_TOKEN + 1)
 }
 
 fn main() -> i32 {
