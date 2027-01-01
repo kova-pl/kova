@@ -1,6 +1,6 @@
 package kova_stage1
 
-import std.sync.{Channel}
+import std.sync.{Channel, Mutex}
 import std.task.{TaskMgr}
 import std.time.{Deadline}
 import driver_cli
@@ -386,6 +386,7 @@ pub struct LspServer {
     // Open spellings live in documents. The parallel vectors below hold
     // recent closed aliases only, not a log of every past didOpen.
     paths: DomainVec[String], uris: DomainVec[String],
+    cancel: Option[Mutex[bool]],
     pub use_semantic_cache: bool,
     pub query_arena: Option[ArenaMgr],
     pub query_engine: Option[LspQueryEngine],
@@ -394,7 +395,7 @@ pub fn lsp_server_new() -> LspServer {
     return LspServer { initialized: false, shutdown: false, exited: false, workspace: "", revision: 0,
         documents: DomainVec[LspDocument].new(), doc_paths: DomainVec[String].new(),
         paths: DomainVec[String].new(), uris: DomainVec[String].new(),
-        use_semantic_cache: false, query_arena: None, query_engine: None }
+        cancel: None, use_semantic_cache: false, query_arena: None, query_engine: None }
 }
 pub fn lsp_server_ensure_query_arena(mut server: LspServer) -> ArenaMgr {
     if let Some(arena) = server.query_arena {
@@ -858,8 +859,14 @@ pub fn lsp_dispatch_messages(mut server: LspServer, body: String,
     let first = lsp_dispatch_one(mut server, body, query, false)
     if first != "" { messages.push(first) }
     if server.revision == revision { return messages }
-    let Some(method) = lsp_string(body, "method") else { return messages }
-    let Some(uri) = lsp_string(body, "params.textDocument.uri") else { return messages }
+    lsp_append_diagnostics(mut server, body, query, messages)
+    return messages
+}
+
+fn lsp_append_diagnostics(mut server: LspServer, body: String,
+    query: fn(String, String, DomainVec[LspDocument]) -> Result[String, String], messages: DomainVec[String]) {
+    let Some(method) = lsp_string(body, "method") else { return }
+    let Some(uri) = lsp_string(body, "params.textDocument.uri") else { return }
     let changed_path = lsp_path_for(uri)
     let entries = DomainVec[LspSortedDoc].with_capacity(server.documents.len()); defer entries.drop()
     for i in 0..server.documents.len() {
@@ -898,7 +905,6 @@ pub fn lsp_dispatch_messages(mut server: LspServer, body: String,
             }
         }
     }
-    return messages
 }
 
 // Transport adapters read a nonempty chunk or EOF and write a complete frame.
@@ -1019,6 +1025,7 @@ pub fn lsp_consume_frame_bytes(mut server: LspServer, pending: DomainBytes, writ
 // Only detached bytes cross the reader boundary. A frame can straddle
 // arbitrary reads, including a split UTF-8 code point or an arena reset.
 struct LspEvent {
+    lane: i64,
     payload: Option[DomainBytes],
     failed: bool,
 }
@@ -1034,7 +1041,7 @@ fn lsp_read_frames(pending: DomainBytes, events: Channel[LspEvent]) -> Result[bo
         let exit = lsp_string(body, "method") == Some("exit") && lsp_raw(body, "id") == "" &&
             lsp_string(body, "jsonrpc") == Some("2.0")
         let bytes = DomainBytes.owned_from_str(body) catch { return Err("cannot retain LSP input") }
-        events.send(LspEvent { payload: Some(bytes), failed: false }) catch {
+        events.send(LspEvent { lane: -1, payload: Some(bytes), failed: false }) catch {
             bytes.drop()
             return Ok(false)
         }
@@ -1045,7 +1052,7 @@ fn lsp_read_frames(pending: DomainBytes, events: Channel[LspEvent]) -> Result[bo
 
 fn lsp_reader(events: Channel[LspEvent]) {
     let pending = DomainBytes.owned_with_capacity(4096) catch {
-        let _sent = events.send(LspEvent { payload: None, failed: true })
+        let _sent = events.send(LspEvent { lane: -1, payload: None, failed: true })
         return
     }
     defer pending.drop()
@@ -1065,7 +1072,7 @@ fn lsp_reader(events: Channel[LspEvent]) {
         }
     }
     scratch.destroy()
-    let _sent = events.send(LspEvent { payload: None, failed: failed })
+    let _sent = events.send(LspEvent { lane: -1, payload: None, failed: failed })
 }
 
 fn lsp_write_message(body: String) -> bool {
@@ -1074,13 +1081,268 @@ fn lsp_write_message(body: String) -> bool {
     return stage1_stdout(frame)
 }
 
-fn lsp_process_input(mut server: LspServer, bytes: DomainBytes) -> bool {
+// The coordinator is the only writer of open documents. Jobs borrow a
+// frozen vector of immutable string descriptors until completion. Protocol
+// arena rotation is a quiescent point, independent of worker cache rotation.
+struct LspJob {
+    group: i64, revision: i64, id: String, body: String,
+    documents: DomainVec[LspDocument],
+    diagnostic: i64,
+}
+
+struct LspLane {
+    inbox: Channel[LspJob],
+    running: Option[LspJob],
+    cancel: Mutex[bool],
+}
+
+struct LspSchedule {
+    queue: DomainVec[LspJob],
+    foreground: LspLane,
+    analysis: LspLane,
+    cursor: i64,
+    replay: bool,
+    stopping: bool,
+    shutdown_reply: String,
+}
+
+fn lsp_lane_new() -> LspLane {
+    return LspLane { inbox: Channel[LspJob].new(1), running: None, cancel: Mutex[bool].new(false) }
+}
+
+fn lsp_snapshot(server: LspServer) -> DomainVec[LspDocument] {
+    let docs = DomainVec[LspDocument].with_capacity(server.documents.len())
+    for doc in server.documents { docs.push(doc) }
+    return docs
+}
+
+fn lsp_cancelled(server: LspServer) -> bool {
+    if let Some(token) = server.cancel { return token.get() }
+    return false
+}
+
+// Each worker owns a QueryDb. Never lend a mutable engine or its arena to
+// the other worker, even when they are serving the same revision.
+fn lsp_execute(mut server: LspServer, job: LspJob) -> Result[String, String] {
+    if lsp_cancelled(server) { return Ok("") }
+    if job.id != "" {
+        return lsp_encode_frame(lsp_dispatch_one(mut server, job.body, lsp_semantic_query, false))
+    }
+    if job.diagnostic >= 0 {
+        let doc = job.documents.index_get(job.diagnostic)
+        let params = "{\"textDocument\":{\"uri\":" + lsp_quote(doc.uri) + "}}"
+        let reply = lsp_diagnose(mut server, doc, "textDocument/didChange", params, lsp_semantic_query)
+        return lsp_encode_frame(reply)
+    }
+
+    // Older, capability-less transcript consumers expect the complete,
+    // path-sorted importer broadcast for each edit, including didSave.
+    let engine = lsp_server_ensure_engine(mut server)
+    let arena = lsp_server_ensure_query_arena(mut server)
+    with (mem: arena) { lsp_sync_engine_documents(engine, job.documents) }
+    let replies = DomainVec[String].new()
+    defer replies.drop()
+    lsp_append_diagnostics(mut server, job.body, lsp_semantic_query, replies)
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    for reply in replies {
+        let frame = lsp_encode_frame(reply)?
+        unsafe { keel_buf_push_str(buffer, frame) }
+    }
+    return Ok(copy_string(unsafe { keel_buf_as_str(buffer) }))
+}
+
+fn lsp_worker(inbox: Channel[LspJob], events: Channel[LspEvent], token: Mutex[bool], lane: i64) {
+    let mut server = lsp_server_new()
+    defer lsp_server_destroy(server)
+    server.initialized = true
+    server.use_semantic_cache = true
+    server.cancel = Some(token)
+    let empty = server.documents
+    while true {
+        let job = inbox.recv() catch { break }
+        server.documents = job.documents
+        server.revision = job.revision
+        let scratch = ArenaMgr.create(ByteSize.b(LSP_ARENA_BUDGET_BYTES))
+        let encoded = with (mem: scratch) {
+            let result = lsp_execute(mut server, job)
+            match result {
+                Ok(frame) => match DomainBytes.owned_from_str(frame) { Ok(bytes) => Some(bytes), Err(_) => None, },
+                Err(_) => None,
+            }
+        }
+        server.documents = empty
+        scratch.destroy()
+        events.send(LspEvent { payload: encoded, failed: encoded.is_none(), lane: lane }) catch {
+            if let Some(bytes) = encoded { bytes.drop() }
+            break
+        }
+    }
+}
+
+fn lsp_id_key(raw: String) -> String {
+    if byte_at(raw, 0) == 34 {
+        if let Some(value) = lsp_string(raw, "$") { return lsp_quote(value) }
+    }
+    return raw
+}
+
+fn lsp_cancel_lane(lane: LspLane, id: String) -> bool {
+    let Some(job) = lane.running else { return false }
+    if job.id == "" || lsp_id_key(job.id) != id || lane.cancel.get() { return false }
+    lane.cancel.set(true)
+    return true
+}
+
+fn lsp_cancel_request(schedule: LspSchedule, raw: String) -> bool {
+    if raw == "" { return true }
+    let id = lsp_id_key(raw)
+    if lsp_cancel_lane(schedule.foreground, id) || lsp_cancel_lane(schedule.analysis, id) {
+        return lsp_write_message(lsp_error(raw, -32800, "Request cancelled"))
+    }
+    for i in 0..schedule.queue.len() {
+        let job = schedule.queue.index_get(i)
+        if job.id != "" && lsp_id_key(job.id) == id {
+            let _removed = schedule.queue.remove(i)
+            return lsp_write_message(lsp_error(job.id, -32800, "Request cancelled"))
+        }
+    }
+    return true
+}
+
+fn lsp_queue_diagnostics(schedule: LspSchedule, server: LspServer, body: String) {
+    let docs = lsp_snapshot(server)
+    if schedule.replay {
+        schedule.queue.push(LspJob { group: LSP_ACTIVE_DIAGNOSTICS, revision: server.revision,
+            id: "", body: body, documents: docs, diagnostic: -1 })
+        return
+    }
+    // A dependency may have changed under any open importer. Replace the
+    // outstanding sweep, including work for closed or reopened URI aliases.
+    if let Some(job) = schedule.analysis.running {
+        if job.id == "" { schedule.analysis.cancel.set(true) }
+    }
+    let mut i = schedule.queue.len()
+    while i > 0 {
+        i -= 1
+        if schedule.queue.index_get(i).diagnostic >= 0 { let _old = schedule.queue.remove(i) }
+    }
+    let uri = lsp_string(body, "params.textDocument.uri") ?? { "" }
+    let active = lsp_document_index(server, uri)
+    for index in 0..docs.len() {
+        let group = if index == active { LSP_ACTIVE_DIAGNOSTICS } else { LSP_BACKGROUND }
+        schedule.queue.push(LspJob { group: group, revision: server.revision, id: "",
+            body: "", documents: docs, diagnostic: index })
+    }
+}
+
+fn lsp_accept(mut schedule: LspSchedule, mut server: LspServer, bytes: DomainBytes) -> bool {
     defer bytes.drop()
     let body = bytes.to_str() catch { return false }
-    let replies = lsp_dispatch_messages(mut server, body, lsp_semantic_query)
-    defer replies.drop()
-    for reply in replies {
-        if !lsp_write_message(reply) { return false }
+    let method = lsp_string(body, "method") ?? { "" }
+    let id = lsp_raw(body, "id")
+    if method == "$/cancelRequest" && id == "" && lsp_string(body, "jsonrpc") == Some("2.0") {
+        return lsp_cancel_request(schedule, lsp_raw(body, "params.id"))
+    }
+    if server.initialized && !server.shutdown && id != "" && lsp_query_method(method) {
+        let group = if method == "workspace/symbol" { LSP_BACKGROUND } else { LSP_INTERACTIVE }
+        schedule.queue.push(LspJob { group: group, id: id, body: body, revision: server.revision,
+            documents: lsp_snapshot(server), diagnostic: -1 })
+        return true
+    }
+    let revision = server.revision
+    let initialized = server.initialized
+    let shutdown = server.shutdown
+    let reply = lsp_dispatch_one(mut server, body, lsp_semantic_query, false)
+    if !initialized && server.initialized {
+        // InitializeParams requires capabilities. Keep deterministic ordered
+        // replay for older embedders that predate capability negotiation.
+        schedule.replay = lsp_raw(body, "params.capabilities") == ""
+    }
+    if !shutdown && server.shutdown && !schedule.replay {
+        schedule.shutdown_reply = reply
+    } else if reply != "" {
+        schedule.queue.push(LspJob { group: LSP_CLEANUP, id: "", body: reply,
+            revision: server.revision, documents: server.documents, diagnostic: -1 })
+    }
+    if server.revision != revision { lsp_queue_diagnostics(schedule, server, body) }
+    return true
+}
+
+fn lsp_idle(schedule: LspSchedule) -> bool {
+    return schedule.foreground.running.is_none() && schedule.analysis.running.is_none()
+}
+
+fn lsp_pick(mut schedule: LspSchedule) -> i64 {
+    if schedule.queue.len() == 0 { return -1 }
+    if schedule.replay { return if lsp_idle(schedule) { 0 } else { -1 } }
+    let mut interactive = -1
+    let mut active = -1
+    let mut background = -1
+    let mut cleanup = -1
+    for i in 0..schedule.queue.len() {
+        let group = schedule.queue.index_get(i).group
+        if group == LSP_INTERACTIVE && interactive < 0 { interactive = i }
+        if group == LSP_ACTIVE_DIAGNOSTICS && active < 0 { active = i }
+        if group == LSP_BACKGROUND && background < 0 { background = i }
+        if group == LSP_CLEANUP && cleanup < 0 { cleanup = i }
+    }
+    let ready = schedule.analysis.running.is_none()
+    let group = lsp_next_group(mut schedule.cursor,
+        interactive >= 0 && schedule.foreground.running.is_none(),
+        active >= 0 && ready, background >= 0 && ready, cleanup >= 0)
+    if group == LSP_INTERACTIVE { return interactive }
+    if group == LSP_ACTIVE_DIAGNOSTICS { return active }
+    if group == LSP_BACKGROUND { return background }
+    return cleanup
+}
+
+fn lsp_start(mut lane: LspLane, job: LspJob) -> bool {
+    lane.cancel.set(false)
+    lane.running = Some(job)
+    return lane.inbox.send(job).is_ok()
+}
+
+fn lsp_dispatch_ready(mut schedule: LspSchedule) -> bool {
+    while true {
+        let index = lsp_pick(mut schedule)
+        if index < 0 { break }
+        let Some(job) = schedule.queue.remove(index) else { return false }
+        if job.group == LSP_CLEANUP {
+            if !lsp_write_message(job.body) { return false }
+        } else if job.group == LSP_INTERACTIVE && !schedule.replay {
+            if !lsp_start(mut schedule.foreground, job) { return false }
+        } else if !lsp_start(mut schedule.analysis, job) { return false }
+    }
+    return true
+}
+
+// Only this coordinator touches stdout. Check cancellation and the snapshot
+// revision again here, even if the worker had already serialized a result.
+fn lsp_complete(mut lane: LspLane, server: LspServer, bytes: DomainBytes) -> bool {
+    defer bytes.drop()
+    let Some(job) = lane.running else { return false }
+    lane.running = None
+    if lane.cancel.get() || (job.diagnostic >= 0 && job.revision != server.revision) { return true }
+    let frames = bytes.to_str() catch { return false }
+    return frames == "" || stage1_stdout(frames)
+}
+
+fn lsp_step(mut schedule: LspSchedule, mut server: LspServer, event: LspEvent) -> bool {
+    if event.failed { return false }
+    if let Some(bytes) = event.payload {
+        if event.lane == LSP_INTERACTIVE {
+            if !lsp_complete(mut schedule.foreground, server, bytes) { return false }
+        } else if event.lane == LSP_BACKGROUND {
+            if !lsp_complete(mut schedule.analysis, server, bytes) { return false }
+        } else if !lsp_accept(mut schedule, mut server, bytes) { return false }
+    } else {
+        schedule.stopping = true
+    }
+    if !lsp_dispatch_ready(mut schedule) { return false }
+    if lsp_idle(schedule) && schedule.queue.len() == 0 && schedule.shutdown_reply != "" {
+        if !lsp_write_message(schedule.shutdown_reply) { return false }
+        schedule.shutdown_reply = ""
     }
     return true
 }
@@ -1102,44 +1364,76 @@ pub fn lsp_rotate_protocol_arena(mut server: LspServer, pending: String, arena: 
     return (copy, tail, fresh)
 }
 
+fn lsp_launch(manager: TaskMgr, events: Channel[LspEvent], lane: LspLane, group: i64) -> bool {
+    let input = lane.inbox
+    let output = events
+    let token = lane.cancel
+    let index = group
+    return manager.spawn(move || { lsp_worker(input, output, token, index) }).is_ok()
+}
+
 pub fn driver_lsp_run_stdio() -> i64 {
     stage1_init_streams()
-    let mut arena = ArenaMgr.create(ByteSize.b(LSP_ARENA_BUDGET_BYTES))
-    let mut server = with (mem: arena) { lsp_server_new() }
-    server.use_semantic_cache = true
     let events = Channel[LspEvent].new(128)
     defer events.destroy()
+    let foreground = lsp_lane_new()
+    let analysis = lsp_lane_new()
+    defer {
+        foreground.inbox.destroy()
+        foreground.cancel.destroy()
+        analysis.inbox.destroy()
+        analysis.cancel.destroy()
+    }
+    // Isolate blocking host reads and CPU work on separate carriers.
     let reader = TaskMgr.isolated(1, 1)
-    defer reader.destroy()
-    let out = events
-    reader.spawn(move || { lsp_reader(out) }) catch {
-        lsp_server_destroy(server)
-        arena.destroy()
-        return 1
+    let queries = TaskMgr.isolated(1, 1)
+    let diagnostics = TaskMgr.isolated(1, 1)
+    defer {
+        reader.destroy()
+        queries.destroy()
+        diagnostics.destroy()
+    }
+    let mut arena = ArenaMgr.create(ByteSize.b(LSP_ARENA_BUDGET_BYTES))
+    let mut server = with (mem: arena) { lsp_server_new() }
+    let mut schedule = LspSchedule {
+        queue: with (mem: arena) { DomainVec[LspJob].new() },
+        foreground: foreground, analysis: analysis, cursor: 0, replay: false, stopping: false, shutdown_reply: "",
     }
     let mut rotate_at = LSP_PROTOCOL_ARENA_ROTATE_BYTES
     let mut status = 1
-    while true {
-        let event = events.recv() catch { break }
-        let Some(bytes) = event.payload else {
-            if !event.failed { status = lsp_exit_status(server) }
-            break
+    let out = events
+    if lsp_launch(queries, events, foreground, LSP_INTERACTIVE) &&
+        lsp_launch(diagnostics, events, analysis, LSP_BACKGROUND) &&
+        reader.spawn(move || { lsp_reader(out) }).is_ok() {
+        while true {
+            let event = events.recv() catch { break }
+            let ok = with (mem: arena) { lsp_step(mut schedule, mut server, event) }
+            if !ok { break }
+            if !lsp_idle(schedule) || schedule.queue.len() > 0 { continue }
+            if schedule.stopping { status = lsp_exit_status(server); break }
+            if arena.used() > rotate_at {
+                let (next_server, _tail, next_arena) = lsp_rotate_protocol_arena(mut server, "", arena)
+                server = next_server
+                arena = next_arena
+                schedule.queue = with (mem: arena) { DomainVec[LspJob].new() }
+                rotate_at = lsp_protocol_rotate_threshold(arena.used())
+            }
         }
-        if !with (mem: arena) { lsp_process_input(mut server, bytes) } { break }
-        // Retain live overlays, incomplete frame, and persistent QueryDb
-        // (which owns its own query_arena) while reclaiming protocol scratch.
-        // Scale threshold with live baseline so open docs > 8 MiB do not thrash.
-        if arena.used() > rotate_at {
-            let (next_server, _next_pending, next_arena) = lsp_rotate_protocol_arena(mut server, "", arena)
-            server = next_server
-            arena = next_arena
-            rotate_at = lsp_protocol_rotate_threshold(arena.used())
-        }
+    }
+    events.close()
+    foreground.cancel.set(true)
+    analysis.cancel.set(true)
+    foreground.inbox.close()
+    analysis.inbox.close()
+    let read_ok = reader.join(Deadline.none())
+    let query_ok = queries.join(Deadline.none())
+    let diag_ok = diagnostics.join(Deadline.none())
+    while let Some(event) = events.try_recv() {
+        if let Some(bytes) = event.payload { bytes.drop() }
     }
     lsp_server_destroy(server)
     arena.destroy()
-    events.close()
-    if !reader.join(Deadline.none()) { return 1 }
+    if !read_ok || !query_ok || !diag_ok { return 1 }
     return status
 }
 
