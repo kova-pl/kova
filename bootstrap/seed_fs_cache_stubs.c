@@ -127,14 +127,69 @@ static keel_io_err_t seed_read_bounded(void *ctx, const char *path_ptr, size_t p
     }
     return seed_read_at(ctx, path, 0, out, capacity, size);
 }
-static keel_io_err_t write_unavailable(void *ctx, bool ro, const char *path_ptr, size_t path_len,
+static int64_t seed_open_parent_dir(keel_osfs_t *fs, const char *path, size_t len,
+                                    char base_out[1024], int create_dirs);
+static void seed_remove_tree(int64_t parent, const char *name);
+
+static keel_io_err_t seed_write_atomic(void *ctx, bool ro, const char *path_ptr, size_t path_len,
                                        const uint8_t *data, size_t size) {
-    (void)ctx; (void)ro; (void)path_ptr; (void)path_len; (void)data; (void)size;
-    return KEEL_IO_CLOSED;
+    if (ro) return KEEL_IO_PERMISSION_DENIED;
+    if (!keel_cap_require(KEEL_CAP_FS_WRITE)) return KEEL_IO_PERMISSION_DENIED;
+    keel_osfs_t *view = (keel_osfs_t *)ctx;
+    if (!view || !view->root) return KEEL_IO_CLOSED;
+    if (size > 0 && !data) return KEEL_IO_OTHER;
+    char leaf[1024], stage[64];
+    int64_t parent = seed_open_parent_dir(view, path_ptr, path_len, leaf, 1);
+    if (parent < 0) return (keel_io_err_t)-parent;
+    uint64_t nonce = 0;
+    if (keel_crypto_random_bytes((uint8_t *)&nonce, sizeof(nonce))) {
+        if (parent != view->root->fd) seed_close(parent);
+        return KEEL_IO_OTHER;
+    }
+    int64_t fd = -KEEL_IO_WOULD_BLOCK;
+    for (unsigned i = 0; i < 16 && fd == -KEEL_IO_WOULD_BLOCK; ++i) {
+        snprintf(stage, sizeof(stage), ".seed-w-%016llx-%u.tmp", (unsigned long long)nonce, i);
+        if (strcmp(stage, leaf) == 0) continue;
+        fd = keel_pal_fs_open_child(parent, stage, PAL_FS_WRITE | PAL_FS_CREATE | PAL_FS_EXCLUSIVE);
+    }
+    int status = fd < 0 ? (int)-fd : KEEL_IO_OK;
+    for (size_t pos = 0; !status && pos < size;) {
+        size_t chunk = size - pos > INT32_MAX ? INT32_MAX : (size - pos);
+#if defined(_WIN32)
+        int64_t n = keel_pal_fs_transfer(fd, (int64_t)pos, (void *)(data + pos), chunk, 1);
+#else
+        ssize_t n = write((int)fd, data + pos, chunk);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) n = -keel_pal_fs_errno();
+#endif
+        if (n <= 0) status = n ? (int)-n : KEEL_IO_OTHER;
+        else pos += (size_t)n;
+    }
+    if (fd >= 0) {
+#if defined(_WIN32)
+        if (!status) status = keel_pal_fs_rename(fd, parent, stage, parent, leaf, true);
+        if (status) keel_pal_fs_unlink(fd, parent, stage, false);
+#else
+        if (!status && renameat((int)parent, stage, (int)parent, leaf)) status = keel_pal_fs_errno();
+        if (status) unlinkat((int)parent, stage, 0);
+#endif
+        seed_close(fd);
+    }
+    if (parent != view->root->fd) seed_close(parent);
+    return (keel_io_err_t)status;
 }
-static keel_io_err_t remove_unavailable(void *ctx, bool ro, const char *path_ptr, size_t path_len) {
-    (void)ctx; (void)ro; (void)path_ptr; (void)path_len;
-    return KEEL_IO_CLOSED;
+
+static keel_io_err_t seed_remove_entry(void *ctx, bool ro, const char *path_ptr, size_t path_len) {
+    if (ro) return KEEL_IO_PERMISSION_DENIED;
+    if (!keel_cap_require(KEEL_CAP_FS_WRITE)) return KEEL_IO_PERMISSION_DENIED;
+    keel_osfs_t *view = (keel_osfs_t *)ctx;
+    if (!view || !view->root) return KEEL_IO_CLOSED;
+    char leaf[1024];
+    int64_t parent = seed_open_parent_dir(view, path_ptr, path_len, leaf, 0);
+    if (parent < 0) return (keel_io_err_t)-parent;
+    seed_remove_tree(parent, leaf);
+    if (parent != view->root->fd) seed_close(parent);
+    return KEEL_IO_OK;
 }
 
 int64_t keel_osfs_open_handle(const char *root, keel_io_err_t *status) {
@@ -166,7 +221,7 @@ int64_t keel_osfs_open_handle(const char *root, keel_io_err_t *status) {
 keel_osfs_t *keel_osfs_acquire_handle(int64_t id) { return (keel_osfs_t *)(intptr_t)id; }
 void keel_osfs_release_handle(keel_osfs_t *fs) { (void)fs; }
 keel_fs_t keel_osfs_as_fs(keel_osfs_t *fs) {
-    return (keel_fs_t){fs, true, seed_read_bounded, write_unavailable, remove_unavailable};
+    return (keel_fs_t){fs, false, seed_read_bounded, seed_write_atomic, seed_remove_entry};
 }
 keel_io_err_t keel_osfs_read_at_bytes(int64_t fs, const char *path, size_t path_len,
                                       uint64_t offset, uint8_t *out, size_t size, size_t *count) {
