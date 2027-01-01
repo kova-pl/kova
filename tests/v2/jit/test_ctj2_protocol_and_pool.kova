@@ -414,6 +414,56 @@ fn test_ctj2_round_trips() -> void {
     }
     assert_msg(ctj2_encode_invoke_resp(leak_resp).is_err(), "must reject tag-7 authority leak")
 
+    // Terra R2 #2 regression: encoder MUST enforce notes.len() <= 32 and label/note <= 8192B!
+    let mut too_many_notes = Vec[String].new()
+    for _ in 0..33 { too_many_notes.push("n") }
+    let mut d_notes = Vec[Ctj2Diagnostic].new()
+    d_notes.push(Ctj2Diagnostic {
+        severity: 1,
+        code: 1,
+        primary: CtSourceSpan.empty(),
+        message: "m",
+        labels: Vec[Ctj2DiagLabel].new(),
+        notes: move too_many_notes,
+    })
+    assert_msg(ctj2_encode_invoke_resp(Ctj2InvokeResp {
+        status: CtTerminalStatus.Success, peak_depth: 1, fuel_used: 1, peak_scratch_bytes: 0,
+        trap_code: 0, primary_span: CtSourceSpan.empty(), read_set_digest: digest256_zero(),
+        revision_id: 1, result: CtWireValue.unit(), hygiene: Vec[Ctj2HygieneScope].new(),
+        tokens: Vec[Ctj2Token].new(), diagnostics: move d_notes, reads: Vec[CtReadDep].new(),
+    }).is_err(), "encoder must reject > 32 diagnostic notes")
+
+    let mut big_s = "a"
+    for _ in 0..13 { big_s = big_s + big_s } // 8192 bytes
+    let over_8k = big_s + "x" // 8193 bytes
+    let mut big_labels = Vec[Ctj2DiagLabel].new()
+    big_labels.push(Ctj2DiagLabel { span: CtSourceSpan.empty(), text: over_8k })
+    let mut d_lbl = Vec[Ctj2Diagnostic].new()
+    d_lbl.push(Ctj2Diagnostic {
+        severity: 1, code: 2, primary: CtSourceSpan.empty(), message: "m",
+        labels: move big_labels, notes: Vec[String].new(),
+    })
+    assert_msg(ctj2_encode_invoke_resp(Ctj2InvokeResp {
+        status: CtTerminalStatus.Success, peak_depth: 1, fuel_used: 1, peak_scratch_bytes: 0,
+        trap_code: 0, primary_span: CtSourceSpan.empty(), read_set_digest: digest256_zero(),
+        revision_id: 1, result: CtWireValue.unit(), hygiene: Vec[Ctj2HygieneScope].new(),
+        tokens: Vec[Ctj2Token].new(), diagnostics: move d_lbl, reads: Vec[CtReadDep].new(),
+    }).is_err(), "encoder must reject label text > 8192 bytes")
+
+    let mut big_notes = Vec[String].new()
+    big_notes.push(over_8k)
+    let mut d_nb = Vec[Ctj2Diagnostic].new()
+    d_nb.push(Ctj2Diagnostic {
+        severity: 1, code: 3, primary: CtSourceSpan.empty(), message: "m",
+        labels: Vec[Ctj2DiagLabel].new(), notes: move big_notes,
+    })
+    assert_msg(ctj2_encode_invoke_resp(Ctj2InvokeResp {
+        status: CtTerminalStatus.Success, peak_depth: 1, fuel_used: 1, peak_scratch_bytes: 0,
+        trap_code: 0, primary_span: CtSourceSpan.empty(), read_set_digest: digest256_zero(),
+        revision_id: 1, result: CtWireValue.unit(), hygiene: Vec[Ctj2HygieneScope].new(),
+        tokens: Vec[Ctj2Token].new(), diagnostics: move d_nb, reads: Vec[CtReadDep].new(),
+    }).is_err(), "encoder must reject note text > 8192 bytes")
+
     // 6. PING / RESET / SHUTDOWN
     let ping_b = ctj2_encode_ping(Ctj2PingPayload { nonce: 999, timestamp_ns: 123456789 })
     let ping_f = ctj2_encode_frame(make_hdr(CTJ2_OP_PING, 0, 10, 0), ping_b) catch {

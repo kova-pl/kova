@@ -33,26 +33,39 @@
 //!     uint8_t  abi_digest[32];
 //! } kova_khp2_slot_update_t; // 104 bytes
 //!
-//! // In-process atomic publication (child-only, replaces sequential cell stores):
+//! // In-process race-free publication (child-only, replaces sequential cell stores):
+//! // Uses SeqCst hazard-slot announcement (NEVER load-before-pin refcount!).
+//! #define KOVA_KHP2_MAX_HAZARD_SLOTS 64u
+//!
 //! typedef struct kova_dispatch_generation_t {
 //!     uint64_t                epoch;
 //!     uint32_t                slot_count;
 //!     uint32_t                reserved;
-//!     _Atomic uint64_t        pin_count;
 //!     void * const           *slot_table; // Immutable once published
 //!     struct kova_dispatch_generation_t *retired_next;
 //! } kova_dispatch_generation_t;
 //!
 //! typedef struct kova_dispatch_root_t {
-//!     _Atomic(kova_dispatch_generation_t *) active; // ONE release-store per batch
+//!     _Atomic(kova_dispatch_generation_t *) active;     // ONE SeqCst store per batch
+//!     _Atomic(kova_dispatch_generation_t *) hazards[KOVA_KHP2_MAX_HAZARD_SLOTS];
+//!     // Optional mutex serializes reclamation list mutation & writer publication.
 //! } kova_dispatch_root_t;
-//! // Readers: loop { g = atomic_load_explicit(&root->active, memory_order_acquire);
-//! //   atomic_fetch_add_explicit(&g->pin_count, 1, memory_order_acq_rel);
-//! //   if (atomic_load_explicit(&root->active, memory_order_acquire) == g) break;
-//! //   atomic_fetch_sub_explicit(&g->pin_count, 1, memory_order_release); }
-//! // Writers: publish complete immutable `next`, then ONE
-//! //   atomic_store_explicit(&root->active, next, memory_order_release);
-//! //   retire `old` only when `atomic_load(&old->pin_count) == 0`.
+//!
+//! // Reader acquire (wait-free retry loop; zero UAF window):
+//! //   for (;;) {
+//! //       kova_dispatch_generation_t *g = atomic_load_explicit(&root->active, memory_order_seq_cst);
+//! //       atomic_store_explicit(&root->hazards[slot], g, memory_order_seq_cst);
+//! //       if (atomic_load_explicit(&root->active, memory_order_seq_cst) == g)
+//! //           return g; // Guaranteed protected: writer's SeqCst scan MUST see `g`!
+//! //   }
+//! // Reader release:
+//! //   atomic_store_explicit(&root->hazards[slot], NULL, memory_order_seq_cst);
+//! // Writer publish & reclaim (serialized by writer mutex):
+//! //   1. Populate immutable `next` completely (never mutating any published gen).
+//! //   2. atomic_store_explicit(&root->active, next, memory_order_seq_cst);
+//! //   3. Append `old` to retired list.
+//! //   4. For each retired `r`: scan ALL `hazards[0..KOVA_KHP2_MAX_HAZARD_SLOTS]`
+//! //      with `memory_order_seq_cst`; free `r` ONLY if `r` appears in NO hazard slot.
 //! ```
 package v2_jit
 
@@ -72,6 +85,7 @@ pub const KHP2_OP_ABORT: u16 = 14
 
 pub const KHP2_SLOT_UPDATE_BYTES: i64 = 104
 pub const KHP2_JOURNAL_MAX_ENTRIES: i64 = 1024
+pub const KHP2_MAX_HAZARD_SLOTS: i64 = 64
 
 pub enum Khp2Error {
     BadMagic,
@@ -246,21 +260,30 @@ impl DispatchGeneration {
 pub struct PublishedGeneration {
     pub epoch: u64,
     pub slot_impls: Vec[u64],
-    pub pin_count: u64,
     pub retired: bool,
     pub reclaimed: bool,
 }
 
 pub struct ReaderPin {
+    pub hazard_slot: i64,
     pub gen_idx: i64,
     pub epoch: u64,
 }
 
 /// Holds the immutable generation table and publishes every batch through ONE
-/// atomic `SyncAtomicU64.store(..., SyncMemoryOrder.Release)`. Retired
-/// generations are NEVER reclaimed while any reader pin remains held.
+/// atomic `SyncAtomicU64.store(..., SyncMemoryOrder.SeqCst)`.
+///
+/// Readers protect themselves via **SeqCst hazard-slot announcement** (NOT
+/// load-before-pin refcounts):
+///   1. Read active index `idx` with `SeqCst`.
+///   2. Store `idx + 1` into `hazard_slots[slot]` with `SeqCst` (0 = unpinned).
+///   3. Re-read active index with `SeqCst`; retry if changed.
+/// Reclamation (`drain_reclaimable`) scans EVERY hazard slot with `SeqCst`
+/// after the writer's `SeqCst` root switch and NEVER reclaims any generation
+/// still advertised in ANY hazard slot.
 pub struct ActiveDispatchRoot {
     pub active_idx: SyncAtomicU64,
+    pub hazard_slots: Vec[SyncAtomicU64],
     pub generations: Vec[PublishedGeneration],
     pub reclaimed_count: u64,
 }
@@ -274,19 +297,25 @@ impl ActiveDispatchRoot {
         gens.push(PublishedGeneration {
             epoch: 0,
             slot_impls: slots,
-            pin_count: 0,
             retired: false,
             reclaimed: false,
         })
+        let mut hazards = Vec[SyncAtomicU64].with_capacity(KHP2_MAX_HAZARD_SLOTS)
+        let mut h: i64 = 0
+        while h < KHP2_MAX_HAZARD_SLOTS {
+            hazards.push(SyncAtomicU64.new(0))
+            h += 1
+        }
         return ActiveDispatchRoot {
             active_idx: SyncAtomicU64.new(0),
+            hazard_slots: move hazards,
             generations: gens,
             reclaimed_count: 0,
         }
     }
 
     pub fn active_index(self) -> i64 {
-        let v = self.active_idx.load(SyncMemoryOrder.Acquire) catch { 0 }
+        let v = self.active_idx.load(SyncMemoryOrder.SeqCst) catch { 0 }
         return builtin.lossy_to[i64](v)
     }
 
@@ -312,33 +341,94 @@ impl ActiveDispatchRoot {
         return DispatchGeneration { epoch: new_epoch, slot_impls: copy }
     }
 
-    /// Acquire-pin the currently active generation, retrying if a concurrent
-    /// release-store swaps the root between load and pin increment.
-    pub fn acquire_pin(mut self) -> ReaderPin {
+    /// Race-free hazard-slot acquire on an explicitly chosen slot `[0, 64)`.
+    /// Retries until the SeqCst announcement matches the active generation.
+    pub fn acquire_pin_in_slot(self, hazard_slot: i64) -> Result[ReaderPin, Khp2Error] {
+        if hazard_slot < 0 || hazard_slot >= self.hazard_slots.len() {
+            return Err(Khp2Error.InvalidPin)
+        }
         while true {
-            let idx = self.active_index()
-            self.generations[idx].pin_count += 1
-            let verify_idx = self.active_index()
-            if verify_idx == idx && !self.generations[idx].reclaimed {
-                return ReaderPin { gen_idx: idx, epoch: self.generations[idx].epoch }
+            let idx_u64 = self.active_idx.load(SyncMemoryOrder.SeqCst) catch { return Err(Khp2Error.InvalidState) }
+            let encoded = idx_u64 + 1 // 0 reserved for unpinned
+            self.hazard_slots[hazard_slot].store(encoded, SyncMemoryOrder.SeqCst) catch {
+                return Err(Khp2Error.InvalidState)
             }
-            if self.generations[idx].pin_count > 0 {
-                self.generations[idx].pin_count -= 1
+            let verify_u64 = self.active_idx.load(SyncMemoryOrder.SeqCst) catch { return Err(Khp2Error.InvalidState) }
+            if verify_u64 == idx_u64 {
+                let idx = builtin.lossy_to[i64](idx_u64)
+                return Ok(ReaderPin {
+                    hazard_slot: hazard_slot,
+                    gen_idx: idx,
+                    epoch: self.generations[idx].epoch,
+                })
             }
         }
-        return ReaderPin { gen_idx: 0, epoch: 0 }
+        return Err(Khp2Error.InvalidState)
+    }
+
+    /// Convenience acquire that claims a free hazard slot atomically via SeqCst CAS.
+    pub fn acquire_pin(mut self) -> ReaderPin {
+        let n = self.hazard_slots.len()
+        while true {
+            let idx_u64 = self.active_idx.load(SyncMemoryOrder.SeqCst) catch { 0 }
+            let encoded = idx_u64 + 1
+            let mut h: i64 = 0
+            while h < n {
+                let (_, swapped) = self.hazard_slots[h].compare_exchange(
+                    0,
+                    encoded,
+                    SyncMemoryOrder.SeqCst,
+                    SyncMemoryOrder.SeqCst,
+                ) catch { (0, false) }
+                if swapped {
+                    let verify_u64 = self.active_idx.load(SyncMemoryOrder.SeqCst) catch { idx_u64 + 1 }
+                    if verify_u64 == idx_u64 {
+                        let idx = builtin.lossy_to[i64](idx_u64)
+                        return ReaderPin {
+                            hazard_slot: h,
+                            gen_idx: idx,
+                            epoch: self.generations[idx].epoch,
+                        }
+                    }
+                    // Root changed concurrently: clear slot and retry.
+                    let _ = self.hazard_slots[h].store(0, SyncMemoryOrder.SeqCst)
+                    break
+                }
+                h += 1
+            }
+        }
+        return ReaderPin { hazard_slot: 0, gen_idx: 0, epoch: 0 }
     }
 
     pub fn release_pin(mut self, pin: ReaderPin) -> Result[void, Khp2Error] {
-        if pin.gen_idx < 0 || pin.gen_idx >= self.generations.len() {
+        if pin.hazard_slot < 0 || pin.hazard_slot >= self.hazard_slots.len() {
             return Err(Khp2Error.InvalidPin)
         }
-        if self.generations[pin.gen_idx].pin_count == 0 {
+        let expected = builtin.lossy_to[u64](pin.gen_idx) + 1
+        let cur = self.hazard_slots[pin.hazard_slot].load(SyncMemoryOrder.SeqCst) catch {
+            return Err(Khp2Error.InvalidState)
+        }
+        if cur != expected {
             return Err(Khp2Error.InvalidPin)
         }
-        self.generations[pin.gen_idx].pin_count -= 1
+        self.hazard_slots[pin.hazard_slot].store(0, SyncMemoryOrder.SeqCst) catch {
+            return Err(Khp2Error.InvalidState)
+        }
         self.drain_reclaimable()
         return Ok(())
+    }
+
+    pub fn is_gen_hazard_protected(self, gen_idx: i64) -> bool {
+        let target = builtin.lossy_to[u64](gen_idx) + 1
+        let mut h: i64 = 0
+        while h < self.hazard_slots.len() {
+            let v = self.hazard_slots[h].load(SyncMemoryOrder.SeqCst) catch { target }
+            if v == target {
+                return true
+            }
+            h += 1
+        }
+        return false
     }
 
     pub fn read_slot(self, pin: ReaderPin, slot_idx: i64) -> Result[u64, Khp2Error] {
@@ -385,9 +475,9 @@ impl ActiveDispatchRoot {
         return self.generations[gen_idx].reclaimed
     }
 
-    /// Publish a complete immutable generation via ONE atomic release-store.
-    /// Marks the prior generation retired and defers reclamation until pinned
-    /// readers drain to zero.
+    /// Publish a complete immutable generation via ONE atomic SeqCst store.
+    /// Marks the prior generation retired and defers reclamation until no
+    /// hazard slot advertises it under a full SeqCst scan.
     pub fn publish_next(mut self, move next_gen: DispatchGeneration) -> u64 {
         let old_idx = self.active_index()
         let new_idx = self.generations.len()
@@ -395,12 +485,11 @@ impl ActiveDispatchRoot {
         self.generations.push(PublishedGeneration {
             epoch: new_epoch,
             slot_impls: move next_gen.slot_impls,
-            pin_count: 0,
             retired: false,
             reclaimed: false,
         })
-        // Single atomic release-store switches all slots simultaneously!
-        let _ = self.active_idx.store(builtin.lossy_to[u64](new_idx), SyncMemoryOrder.Release)
+        // Single atomic SeqCst store switches all slots simultaneously!
+        let _ = self.active_idx.store(builtin.lossy_to[u64](new_idx), SyncMemoryOrder.SeqCst)
         self.generations[old_idx].retired = true
         self.drain_reclaimable()
         return new_epoch
@@ -410,7 +499,10 @@ impl ActiveDispatchRoot {
         let cur = self.active_index()
         let mut i: i64 = 0
         while i < self.generations.len() {
-            if i != cur && self.generations[i].retired && !self.generations[i].reclaimed && self.generations[i].pin_count == 0 {
+            if i != cur
+                && self.generations[i].retired
+                && !self.generations[i].reclaimed
+                && !self.is_gen_hazard_protected(i) {
                 self.generations[i].reclaimed = true
                 self.generations[i].slot_impls.clear()
                 self.reclaimed_count += 1
