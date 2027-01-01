@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -88,6 +89,20 @@ class ProfilePlan(unittest.TestCase):
                                   cwd=work, capture_output=True, text=True, timeout=270)
             self.assertEqual(proc.returncode, 0, proc.stderr[-3000:])
             subprocess.run([exe], cwd=work, check=True, timeout=240)
+
+    @unittest.skipUnless(shutil.which("cc") and shutil.which("nm"), "requires cc and nm")
+    def test_v2_only_collector(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            obj = Path(tmp) / "collector.o"
+            for legacy in (True, False):
+                flags = [] if legacy else ["-DKOVA_KPGO_DISABLE_V1_COMPAT"]
+                subprocess.run(["cc", "-std=c11", "-Iruntime/abi/include", *flags, "-c",
+                                "runtime/obs/kpgo.c", "-o", obj], cwd=ROOT, check=True, timeout=240)
+                output = subprocess.check_output(["nm", obj], text=True, timeout=240)
+                symbols = {line.split()[-1].lstrip("_") for line in output.splitlines() if line.strip()}
+                for name in ("kova_train_hit", "kova_train_register", "kova_train_export"):
+                    self.assertEqual(name in symbols, legacy, name)
+                self.assertTrue({"kpgo_finish", "kova_train_export_v2"} <= symbols)
 
     def test_explicit_replay_schema_and_bridge(self):
         source = (ROOT / "compiler/llvm_ir_tv.kova").read_text()
