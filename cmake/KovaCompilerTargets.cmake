@@ -517,6 +517,9 @@ if(APPLE AND NOT KOVA_STATIC_TOOLCHAIN AND NOT KEEL_PREBUILT_RUNTIME_DIR
         get_target_property(sources ${objects} SOURCES)
         target_sources(kova_rt_shared PRIVATE ${sources})
     endforeach()
+    # Keep pure sink-local clock calibration available to `-O0 --obs=off` builds
+    # without pulling the collector ring pool into the shared runtime dylib.
+    target_sources(kova_rt_shared PRIVATE runtime/native/kova_obs_export_clock.c)
     if(_keel_rt_arch_object)
         target_sources(kova_rt_shared PRIVATE "${_keel_rt_arch_object}")
     endif()

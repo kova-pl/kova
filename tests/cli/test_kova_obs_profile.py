@@ -307,7 +307,9 @@ class KovaObsProfileTests(unittest.TestCase):
             timeout=60,
         )
         self.assertEqual(run.returncode, 0, run.stderr)
-        ring_file, = ring_dir.glob("kova_obs_*.kobs")
+        ring_files = sorted(ring_dir.glob("kova_obs_*.kobs.kbnd")) or sorted(ring_dir.glob("kova_obs_*.kobs"))
+        self.assertEqual(len(ring_files), 1, list(ring_dir.iterdir()))
+        ring_file = ring_files[0]
 
         res = self.run_obs("export-profile", ring_file, "--format", "json")
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -315,8 +317,19 @@ class KovaObsProfileTests(unittest.TestCase):
         self.assertEqual(prof["schema"], "kova.obs-profile.v1")
         self.assertEqual(prof["metadata"]["source_kind"], "kobs")
         # Check the native identity before any export overrides or fallbacks.
-        with ring_file.open("rb") as ring:
-            header = ring.read(56)
+        raw_ring = ring_file.read_bytes()
+        if raw_ring[:4] == b"KBND":
+            import struct
+            entry_count = struct.unpack_from("<I", raw_ring, 32)[0]
+            header = b""
+            for i in range(entry_count):
+                kind_e, _, _, _, _, offset, _ = struct.unpack_from("<HHIIIQQ", raw_ring, 64 + i * 32)
+                if kind_e == 1:
+                    header = raw_ring[offset:offset + 56]
+                    break
+            self.assertEqual(len(header), 56)
+        else:
+            header = raw_ring[:56]
         kind, length = header[10:12]
         self.assertGreater(length, 0)
         self.assertLessEqual(length, 32)
