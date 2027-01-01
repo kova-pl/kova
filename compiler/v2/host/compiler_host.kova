@@ -47,6 +47,7 @@ pub struct SharedFlight {
     pub host_operation: Option[OperationId],
     pub host_request: RequestId,
     pub host_budget: Option[ProgressBudget],
+    pub host_slot: Option[SlotKey],
     pub subscribers: Vec[Subscriber],
     pub live_subscribers: u32,
     pub result_artifact: Option[ArtifactId],
@@ -97,6 +98,21 @@ impl FlightRegistry {
 
     pub fn is_quiescent(self) -> bool {
         return self.active_count() == 0
+    }
+
+    pub fn find_flight_for_subscriber(self, request: RequestId) -> Option[u64] {
+        for i in 0..self.entries.len() {
+            let st = self.entries[i].state
+            if st != FlightState.Completed && st != FlightState.Draining {
+                let sub_len = self.entries[i].subscribers.len()
+                for j in 0..sub_len {
+                    if self.entries[i].subscribers[j].request == request && self.entries[i].subscribers[j].attached {
+                        return Some(self.entries[i].generation)
+                    }
+                }
+            }
+        }
+        return None
     }
 
     pub fn find_by_gen(self, gen: u64) -> Option[i64] {
@@ -171,6 +187,7 @@ impl FlightRegistry {
             host_operation: None,
             host_request: RequestId.invalid(),
             host_budget: None,
+            host_slot: None,
             subscribers: move subs,
             live_subscribers: 1,
             result_artifact: None,
@@ -305,6 +322,7 @@ pub const LSP_FOREGROUND_PREEMPT_LIMIT: u32 = 4
 pub struct LspSchedule {
     pub foreground: LspLaneBudget,
     pub diagnostics: LspLaneBudget,
+    pub total_workers: u32,
     pub queued: Vec[LspRequest],
     pub current_revision: RevisionId,
     pub active_diagnostic_streak: u32,
@@ -319,7 +337,8 @@ pub struct LspSchedule {
 }
 
 impl LspSchedule {
-    pub fn default_for(workspace: WorkspaceId) -> LspSchedule {
+    pub fn default_for_workers(workspace: WorkspaceId, total_workers: u32) -> LspSchedule {
+        let w = if total_workers == 0 { 1 } else { total_workers }
         return LspSchedule {
             foreground: LspLaneBudget {
                 kind: LspLaneKind.Foreground,
@@ -341,6 +360,7 @@ impl LspSchedule {
                 scratch_bytes: 8388608, // 8 MiB
                 max_inflight: 1,
             },
+            total_workers: w,
             queued: Vec[LspRequest].new(),
             current_revision: RevisionId { workspace: workspace, sequence: 1 },
             active_diagnostic_streak: 0,
@@ -353,6 +373,10 @@ impl LspSchedule {
             shutting_down: false,
             cancelled_stale_count: 0,
         }
+    }
+
+    pub fn default_for(workspace: WorkspaceId) -> LspSchedule {
+        return LspSchedule.default_for_workers(workspace, 2)
     }
 
     fn lane_usage(self, lane: LspLaneKind) -> (u32, u64) {
@@ -473,11 +497,25 @@ impl LspSchedule {
     }
 
     /// Foreground preempts diagnostics while honoring per-lane `max_inflight` caps,
+    /// `diagnostics.reserved_workers` against `total_workers` (Terra R2 #5),
     /// reserved diagnostic capacity (`fg_preempt_limit` anti-starvation), and an
     /// independent `active_diagnostic_streak` that is NOT reset by foreground traffic.
     pub fn next_dispatch(mut self) -> Option[LspRequest] {
-        let fg_ready = self.has_pending_foreground() && self.inflight_foreground < self.foreground.max_inflight
-        let diag_ready = self.has_pending_diagnostics() && self.inflight_diagnostics < self.diagnostics.max_inflight
+        let total_busy = self.inflight_foreground + self.inflight_diagnostics
+        if total_busy >= self.total_workers {
+            return None
+        }
+        let fg_worker_cap = if self.total_workers > self.diagnostics.reserved_workers {
+            self.total_workers - self.diagnostics.reserved_workers
+        } else {
+            self.total_workers
+        }
+        let fg_ready = self.has_pending_foreground() &&
+                       self.inflight_foreground < self.foreground.max_inflight &&
+                       self.inflight_foreground < fg_worker_cap
+        let diag_ready = self.has_pending_diagnostics() &&
+                         self.inflight_diagnostics < self.diagnostics.max_inflight &&
+                         total_busy < self.total_workers
 
         // Anti-starvation: after `fg_preempt_limit` consecutive foreground dispatches,
         // give one reserved slot to waiting diagnostics.
@@ -603,7 +641,7 @@ impl CompilerHost {
         }
         let supervisor = ProcessSupervisor.create(config.host_id, config.limits.max_external_processes)
         let flights = FlightRegistry.new()
-        let lsp = LspSchedule.default_for(config.workspace)
+        let lsp = LspSchedule.default_for_workers(config.workspace, config.limits.max_workers)
         let snapshots = SnapshotSlot.new(
             config.workspace,
             config.limits.max_snapshot_leases,
@@ -731,7 +769,12 @@ impl CompilerHost {
         let snap_id = lease.id
         let pin_res = self.requests.as_mut_slice()[idx].pin_snapshot(lease)
         match pin_res {
-            Ok(_) => return Ok(snap_id),
+            Ok(_) => {
+                if self.requests[idx].requested_revision.is_none() {
+                    self.requests.as_mut_slice()[idx].requested_revision = Some(expected_revision)
+                }
+                return Ok(snap_id)
+            },
             Err(err) => {
                 let _ = self.snapshots.release_lease(mut lease)
                 return Err(err)
@@ -761,6 +804,14 @@ impl CompilerHost {
             } else {
                 return Err(RequestError.InvalidInvocation(2))
             }
+        } else if self.requests[idx].snapshot.is_none() {
+            // Terra R2 #2: auto-pin the chosen current revision for revisionless requests
+            // BEFORE execution so publication always binds to an explicit SnapshotLease.
+            let cur_rev = self.snapshots.current_revision
+            if !cur_rev.is_valid() {
+                return Err(RequestError.InvalidInvocation(2))
+            }
+            let _ = self.pin_request(id, cur_rev)?
         }
 
         let Some(next_op) = checked_next_seq(self.next_operation_seq) else {
@@ -858,6 +909,26 @@ impl CompilerHost {
                         if first_err.is_none() { first_err = Some(we) }
                     },
                 }
+            } else {
+                // Terra R2 #1: NEVER treat a missing handle for a still-live slot as cleaned up!
+                let slot_idx = builtin.to[i64](key.index)
+                if slot_idx >= 0 && slot_idx < self.workers.slots.len() {
+                    let st = self.workers.slots[slot_idx].state
+                    let owned_here = self.workers.slots[slot_idx].owner == Some(req_id) &&
+                                     self.workers.slots[slot_idx].generation == key.generation
+                    if owned_here && (st == SlotState.Reserved || st == SlotState.Running || st == SlotState.Draining) {
+                        if st == SlotState.Draining {
+                            self.active_draining_slots.push(DrainingSlot {
+                                key: key,
+                                request: req_id,
+                                exit: exit,
+                                entered_ns: now_ns,
+                            })
+                        }
+                        remaining_slots.push(key)
+                        if first_err.is_none() { first_err = Some(WorkerError.UnresolvedCleanup) }
+                    }
+                }
             }
         }
 
@@ -942,9 +1013,97 @@ impl CompilerHost {
         }
     }
 
+    /// Fault a worker slot while preserving owned `DrainingSlot` handles and
+    /// unresolved obligations whenever quiescence barriers block retirement (Terra R2 #1).
+    pub fn mark_request_slot_faulted(
+        mut self,
+        key: SlotKey,
+        request: RequestId,
+        now_ns: i64
+    ) -> Result[SlotState, WorkerError] {
+        let handle_opt = self.workers.mark_faulted_with_handle(key, request, now_ns)?
+        let _ = self.take_running_slot_for(key)
+        match handle_opt {
+            Some(draining) => {
+                if self.take_draining_slot_for(key).is_none() {
+                    self.active_draining_slots.push(draining)
+                } else {
+                    self.active_draining_slots.push(draining)
+                }
+                if let Some(ridx) = self.find_request_idx(request) {
+                    if let Some(mut budget) = self.requests[ridx].budget {
+                        if budget.state == GrantState.Active {
+                            let _ = self.governor.move_to_draining(mut budget)
+                            self.requests.as_mut_slice()[ridx].budget = Some(budget)
+                        }
+                    }
+                    let snap_count: u32 = if self.requests[ridx].snapshot.is_some() { 1 } else { 0 }
+                    let _ = self.drains.record(RequestDrainRecord {
+                        request: request,
+                        stop: StopState.CancelRequested,
+                        entered_ns: now_ns,
+                        last_progress_ns: now_ns,
+                        unresolved_permits: 0,
+                        live_children: 0,
+                        live_native_batches: 1,
+                        live_external_operations: builtin.lossy_to[u32](self.requests[ridx].external_ops.len()),
+                        snapshot_leases: snap_count,
+                        child_join_observed: true,
+                        transaction_closed: true,
+                        accounting_settled: false,
+                        quarantined: true,
+                    })
+                }
+                return Ok(SlotState.Draining)
+            },
+            None => {
+                let _ = self.take_draining_slot_for(key)
+                return Ok(SlotState.Faulted)
+            },
+        }
+    }
+
+    pub fn record_borrower_enter(mut self, key: SlotKey) -> Result[void, WorkerError] {
+        return self.workers.record_borrower_enter(key)
+    }
+
+    /// Exit borrower and automatically drive pending drain retries once obligations hit 0 (Terra R2 #3).
+    pub fn record_borrower_exit(mut self, key: SlotKey, now_ns: i64) -> Result[void, WorkerError] {
+        self.workers.record_borrower_exit(key)?
+        let sidx = builtin.to[i64](key.index)
+        if sidx >= 0 && sidx < self.workers.slots.len() &&
+           self.workers.slots[sidx].state == SlotState.Draining &&
+           self.workers.slots[sidx].borrowers == 0 &&
+           self.workers.slots[sidx].external_writers == 0 {
+            if let Some(owner) = self.workers.slots[sidx].owner {
+                let _ = self.retry_drain_request(owner, now_ns)
+            }
+        }
+        return Ok(void)
+    }
+
+    pub fn record_external_writer_enter(mut self, key: SlotKey) -> Result[void, WorkerError] {
+        return self.workers.record_external_writer_enter(key)
+    }
+
+    /// Exit external writer and automatically drive pending drain retries once obligations hit 0 (Terra R2 #3).
+    pub fn record_external_writer_exit(mut self, key: SlotKey, now_ns: i64) -> Result[void, WorkerError] {
+        self.workers.record_external_writer_exit(key)?
+        let sidx = builtin.to[i64](key.index)
+        if sidx >= 0 && sidx < self.workers.slots.len() &&
+           self.workers.slots[sidx].state == SlotState.Draining &&
+           self.workers.slots[sidx].borrowers == 0 &&
+           self.workers.slots[sidx].external_writers == 0 {
+            if let Some(owner) = self.workers.slots[sidx].owner {
+                let _ = self.retry_drain_request(owner, now_ns)
+            }
+        }
+        return Ok(void)
+    }
+
     /// Commit and complete a request deriving revision strictly from its pinned
-    /// `SnapshotLease` and keys strictly from immutable `self.config` (Astra R1 #4).
-    /// R1-derived work can NEVER commit under R2.
+    /// `SnapshotLease` and keys strictly from immutable `self.config` (Astra R1 #4, Terra R2 #2).
+    /// Requires an active pinned lease so R1-derived work can NEVER commit under R2.
     pub fn complete_request(
         mut self,
         id: RequestId,
@@ -954,13 +1113,10 @@ impl CompilerHost {
             return Err(RequestError.InvalidInvocation(1))
         }
         let cur_rev = self.snapshots.current_revision
-        let pinned_rev = if let Some(lease) = self.requests[idx].snapshot {
-            lease.revision
-        } else if self.requests[idx].requested_revision.is_some() {
+        let Some(lease) = self.requests[idx].snapshot else {
             return Err(RequestError.InvalidInvocation(2))
-        } else {
-            cur_rev
         }
+        let pinned_rev = lease.revision
         let sem_key = self.config.semantic_key
         let cg_key = self.config.codegen_key
         self.requests.as_mut_slice()[idx].begin_publishing(now_ns)?
@@ -978,9 +1134,49 @@ impl CompilerHost {
         return Ok(gen)
     }
 
-    /// Host-owned daemon singleflight submission (Astra R1 #7).
-    /// Each new shared flight admits its own independent host-owned `ProgressBudget`
-    /// and `OperationId` so no individual subscriber RPC owns or can kill the shared work.
+    fn release_flight_resources(mut self, fidx: i64, exit: SlotExit, now_ns: i64) -> Result[void, RequestError] {
+        let host_req = self.flights.entries[fidx].host_request
+        if let Some(slot_key) = self.flights.entries[fidx].host_slot {
+            let mut draining_opt = self.take_draining_slot_for(slot_key)
+            if draining_opt.is_none() {
+                if let Some(running) = self.take_running_slot_for(slot_key) {
+                    match self.workers.begin_drain(running, exit, now_ns) {
+                        Ok(d) => { draining_opt = Some(d) },
+                        Err(we) => return Err(RequestError.Worker(we)),
+                    }
+                }
+            }
+            if let Some(draining) = draining_opt {
+                let evidence = QuiescenceEvidence.full(host_req, slot_key)
+                match self.workers.complete_drain_reuse(draining, evidence) {
+                    Ok(_) => {
+                        self.flights.entries.as_mut_slice()[fidx].host_slot = None
+                    },
+                    Err(we) => {
+                        self.active_draining_slots.push(draining)
+                        if let Some(mut budget) = self.flights.entries[fidx].host_budget {
+                            if budget.state == GrantState.Active {
+                                let _ = self.governor.move_to_draining(mut budget)
+                                self.flights.entries.as_mut_slice()[fidx].host_budget = Some(budget)
+                            }
+                        }
+                        return Err(RequestError.Worker(we))
+                    },
+                }
+            }
+        }
+        if let Some(mut budget) = self.flights.entries[fidx].host_budget {
+            let mut log = AdmissionAuditLog.new()
+            let _ = self.governor.release_budget(mut budget, mut log)
+            self.flights.entries.as_mut_slice()[fidx].host_budget = None
+        }
+        return Ok(void)
+    }
+
+    /// Host-owned daemon singleflight submission (Astra R1 #7, Terra R2 #4).
+    /// Each new shared flight admits its own independent host-owned `ProgressBudget`,
+    /// `OperationId`, AND worker slot so execution and cancellation are fully decoupled
+    /// from any individual subscriber RPC.
     pub fn submit_daemon_flight(
         mut self,
         key: FlightKey,
@@ -1007,28 +1203,60 @@ impl CompilerHost {
                 let Some(next_op) = checked_next_seq(self.next_operation_seq) else {
                     return Err(RequestError.InternalInvariant(2))
                 }
+                let Some(next_batch) = checked_next_seq(self.next_batch_seq) else {
+                    return Err(RequestError.InternalInvariant(3))
+                }
                 let host_req = RequestId { host: self.identity.id.value, sequence: self.next_request_seq }
                 let host_op = OperationId { request: host_req, sequence: self.next_operation_seq }
+                let batch = BatchKey { request: host_req, sequence: self.next_batch_seq }
+                let comp = CompletionKey { index: 0, generation: self.next_operation_seq }
                 self.next_request_seq = next_req
                 self.next_operation_seq = next_op
+                self.next_batch_seq = next_batch
 
                 let mut log = AdmissionAuditLog.new()
                 let admit_res = self.governor.try_admit(host_req, spec, self.governor.epoch, now_ns, AdmissionFaultPoint.None, mut log)
-                match admit_res {
-                    Ok(budget) => {
-                        if let Some(fidx) = self.flights.find_by_gen(flight_gen) {
-                            self.flights.entries.as_mut_slice()[fidx].host_request = host_req
-                            self.flights.entries.as_mut_slice()[fidx].host_operation = Some(host_op)
-                            self.flights.entries.as_mut_slice()[fidx].host_budget = Some(budget)
-                        }
-                        return Ok(FlightJoinOutcome.StartedLeader(flight_gen))
-                    },
+                let mut budget = match admit_res {
+                    Ok(b) => b,
                     Err(ae) => {
                         let _ = self.flights.cancel_subscriber(flight_gen, client_request)
                         let _ = self.flights.drain_flight(flight_gen)
                         return Err(RequestError.Admission(ae))
                     },
                 }
+
+                // Reserve & dispatch the flight's dedicated host-owned worker slot.
+                let res = self.workers.reserve(host_req, host_op, comp)
+                let reservation = match res {
+                    Ok(r) => r,
+                    Err(we) => {
+                        let _ = self.governor.release_budget(mut budget, mut log)
+                        let _ = self.flights.cancel_subscriber(flight_gen, client_request)
+                        let _ = self.flights.drain_flight(flight_gen)
+                        return Err(RequestError.Worker(we))
+                    },
+                }
+                let run_res = self.workers.dispatch(reservation, batch)
+                let running = match run_res {
+                    Ok(rn) => rn,
+                    Err(we) => {
+                        let _ = self.workers.abort_dispatch_failure(reservation, SlotExit.DispatchFailed, now_ns)
+                        let _ = self.governor.release_budget(mut budget, mut log)
+                        let _ = self.flights.cancel_subscriber(flight_gen, client_request)
+                        let _ = self.flights.drain_flight(flight_gen)
+                        return Err(RequestError.Worker(we))
+                    },
+                }
+                let slot_key = running.key
+                self.active_running_slots.push(running)
+
+                if let Some(fidx) = self.flights.find_by_gen(flight_gen) {
+                    self.flights.entries.as_mut_slice()[fidx].host_request = host_req
+                    self.flights.entries.as_mut_slice()[fidx].host_operation = Some(host_op)
+                    self.flights.entries.as_mut_slice()[fidx].host_budget = Some(budget)
+                    self.flights.entries.as_mut_slice()[fidx].host_slot = Some(slot_key)
+                }
+                return Ok(FlightJoinOutcome.StartedLeader(flight_gen))
             },
             .JoinedFollower(gen) => return Ok(FlightJoinOutcome.JoinedFollower(gen)),
             .AlreadySubscribed(gen) => return Ok(FlightJoinOutcome.AlreadySubscribed(gen)),
@@ -1041,11 +1269,7 @@ impl CompilerHost {
         match outcome {
             .LastSubscriberCancelledFlight(gen) => {
                 if let Some(fidx) = self.flights.find_by_gen(gen) {
-                    if let Some(mut budget) = self.flights.entries[fidx].host_budget {
-                        let mut log = AdmissionAuditLog.new()
-                        let _ = self.governor.release_budget(mut budget, mut log)
-                        self.flights.entries.as_mut_slice()[fidx].host_budget = None
-                    }
+                    let _ = self.release_flight_resources(fidx, SlotExit.CancelRunning, 0)
                 }
                 let _ = self.flights.drain_flight(gen)
             },
@@ -1062,16 +1286,24 @@ impl CompilerHost {
     ) -> Result[u32, HostError] {
         let delivered = self.flights.complete_flight(flight_gen, artifact, digest)?
         if let Some(fidx) = self.flights.find_by_gen(flight_gen) {
-            if let Some(mut budget) = self.flights.entries[fidx].host_budget {
-                let mut log = AdmissionAuditLog.new()
-                let _ = self.governor.release_budget(mut budget, mut log)
-                self.flights.entries.as_mut_slice()[fidx].host_budget = None
-            }
+            let _ = self.release_flight_resources(fidx, SlotExit.Success, 0)
         }
         return Ok(delivered)
     }
 
     pub fn cancel_request(mut self, id: RequestId, reason: CancelReason, now_ns: i64) -> CancelOutcome {
+        // Terra R2 #4: if `id` is a subscriber on a shared flight, detach ONLY the subscriber;
+        // shared work & budget stay alive while `live_subscribers > 0`!
+        if let Some(flight_gen) = self.flights.find_flight_for_subscriber(id) {
+            let fout = self.cancel_daemon_subscriber(flight_gen, id)
+            match fout {
+                .FollowerDetachedLeaderPreserved(_, _) => return CancelOutcome.Accepted,
+                .LastSubscriberCancelledFlight(_) => return CancelOutcome.Accepted,
+                .AlreadyDetached => return CancelOutcome.AlreadyRequested,
+                .TooLate => return CancelOutcome.TooLate,
+                .UnknownFlight => {},
+            }
+        }
         let Some(idx) = self.find_request_idx(id) else {
             return CancelOutcome.UnknownRequest
         }
@@ -1149,7 +1381,22 @@ impl CompilerHost {
         return Ok(void)
     }
 
-    pub fn drain_until(self) -> ShutdownProgress {
+    /// Actively drive pending drain retries before checking teardown gate (Terra R2 #3).
+    pub fn drain_until(mut self, now_ns: i64) -> ShutdownProgress {
+        let req_len = self.requests.len()
+        for i in 0..req_len {
+            if self.requests[i].is_terminal() && !self.requests[i].cleanup_complete {
+                let rid = self.requests[i].id
+                let _ = self.retry_drain_request(rid, now_ns)
+            }
+        }
+        let fl_len = self.flights.entries.len()
+        for i in 0..fl_len {
+            if self.flights.entries[i].host_slot.is_some() &&
+               (self.flights.entries[i].state == FlightState.Draining || self.flights.entries[i].state == FlightState.Completed) {
+                let _ = self.release_flight_resources(i, SlotExit.CancelRunning, now_ns)
+            }
+        }
         match self.verify_teardown_gate() {
             Ok(_) => return ShutdownProgress.Complete,
             Err(_) => return ShutdownProgress.Pending,

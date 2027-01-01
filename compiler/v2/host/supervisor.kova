@@ -690,16 +690,15 @@ impl ProcessSupervisor {
         if self.operations[idx].state != ProcessState.Running {
             return Err(ProcessError.InvalidStepOrder)
         }
-        if exit.stdout_bytes < 0 || exit.stderr_bytes < 0 {
-            return Err(ProcessError.InvalidSpec)
-        }
         if !tree_quiescent {
             return Err(ProcessError.TreeNotQuiescent)
         }
+        let neg_bytes = exit.stdout_bytes < 0 || exit.stderr_bytes < 0
         let max_out = self.operations[idx].spec.limits.max_output_bytes
-        let output_exceeded = exit.stdout_bytes > max_out ||
-                              exit.stderr_bytes > max_out - exit.stdout_bytes
+        let output_exceeded = !neg_bytes && (exit.stdout_bytes > max_out ||
+                              exit.stderr_bytes > max_out - exit.stdout_bytes)
 
+        // Always settle a verified-quiescent exited process BEFORE returning telemetry errors (Terra R2 #6).
         self.operations.as_mut_slice()[idx].exit = Some(exit)
         self.operations.as_mut_slice()[idx].state = ProcessState.Reaped
         self.operations.as_mut_slice()[idx].drain.exit_code = exit.exit_code
@@ -710,13 +709,16 @@ impl ProcessSupervisor {
         self.operations.as_mut_slice()[idx].drain.tree_cpu_ns = exit.tree_cpu_ns
         self.operations.as_mut_slice()[idx].drain.tree_quiescent = true
         self.operations.as_mut_slice()[idx].drain.accounting_settled = true
-        self.operations.as_mut_slice()[idx].drain.clean_exit = !output_exceeded
+        self.operations.as_mut_slice()[idx].drain.clean_exit = !neg_bytes && !output_exceeded
         self.operations.as_mut_slice()[idx].drain.stop_state = StopState.StorageReusable
         self.operations.as_mut_slice()[idx].drain.reaped = true
         self.operations.as_mut_slice()[idx].drain.reap_and_release_ns = Some(now_ns)
         self.active -= 1
         let rec = self.operations[idx].drain
         self.completed_drains.push(rec)
+        if neg_bytes {
+            return Err(ProcessError.InvalidSpec)
+        }
         if output_exceeded {
             return Err(ProcessError.OutputLimit)
         }
