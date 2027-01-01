@@ -6,6 +6,7 @@ package std.check.layer
 
 import std.collections.vec.{Vec}
 import std.meta.analysis.{AnalysisCtx, AttrArg, FnEffects, ImportEdge, ItemInfo, SccGroup}
+import std.text.{trim}
 
 /// Declares the architectural layer of a package (e.g. `@layer("domain")`, `@layer("infra")`).
 @annotation(targets: [.package])
@@ -41,41 +42,79 @@ fn find_pkg_layer(pkgs: Vec[String], layers: Vec[String], pkg: String) -> String
 }
 
 @pure
+fn contains(haystack: String, needle: String) -> bool {
+    let h = haystack.as_bytes()
+    let n = needle.as_bytes()
+    if n.len() == 0 { return true }
+    if n.len() > h.len() { return false }
+    let mut i: i64 = 0
+    let limit = h.len() - n.len()
+    while i <= limit {
+        let mut j: i64 = 0
+        let mut matched = true
+        while j < n.len() {
+            if h[i + j] != n[j] {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if matched { return true }
+        i += 1
+    }
+    return false
+}
+
+@pure
+fn has_effect_token(raw: String, token: String) -> bool {
+    let s = trim(raw)
+    if s == token { return true }
+    let padded = "," + s + ","
+    return contains(padded, "," + token + ",") || contains(padded, "," + token + " ") || contains(padded, " " + token + ",") || contains(padded, " " + token + " ")
+}
+
+@pure
 fn check_fn_forbidden_effects(ctx: AnalysisCtx, item: ItemInfo, eff: FnEffects, forbidden_args: Vec[AttrArg]) -> void {
+    let mut forbid_io = false
+    let mut forbid_alloc = false
+    let mut forbid_suspend = false
     let mut ai: i64 = 0
     while ai < forbidden_args.len() {
-        let target_eff = forbidden_args.index_get(ai).value
-        if target_eff == "io" && eff.has_io {
-            let mut notes = Vec[String].new()
-            notes.push("function `" + eff.fn_name + "` performs I/O in package `" + item.package_name + "`")
-            ctx.report_error(
-                item.span,
-                "E0298",
-                "forbidden effect `io` in `" + eff.fn_name + "` (disallowed by @forbid_effect)",
-                notes
-            )
-        }
-        if target_eff == "alloc" && eff.has_alloc {
-            let mut notes = Vec[String].new()
-            notes.push("function `" + eff.fn_name + "` may allocate in package `" + item.package_name + "`")
-            ctx.report_error(
-                item.span,
-                "E0298",
-                "forbidden effect `alloc` in `" + eff.fn_name + "` (disallowed by @forbid_effect)",
-                notes
-            )
-        }
-        if target_eff == "suspend" && eff.may_suspend {
-            let mut notes = Vec[String].new()
-            notes.push("function `" + eff.fn_name + "` may suspend in package `" + item.package_name + "`")
-            ctx.report_error(
-                item.span,
-                "E0298",
-                "forbidden effect `suspend` in `" + eff.fn_name + "` (disallowed by @forbid_effect)",
-                notes
-            )
-        }
+        let raw = forbidden_args.index_get(ai).value
+        if has_effect_token(raw, "io") { forbid_io = true }
+        if has_effect_token(raw, "alloc") { forbid_alloc = true }
+        if has_effect_token(raw, "suspend") { forbid_suspend = true }
         ai += 1
+    }
+    if forbid_io && eff.has_io {
+        let mut notes = Vec[String].new()
+        notes.push("function `" + eff.fn_name + "` performs I/O in package `" + item.package_name + "`")
+        ctx.report_error(
+            item.span,
+            "E0298",
+            "forbidden effect `io` in `" + eff.fn_name + "` (disallowed by @forbid_effect)",
+            notes
+        )
+    }
+    if forbid_alloc && eff.has_alloc {
+        let mut notes = Vec[String].new()
+        notes.push("function `" + eff.fn_name + "` may allocate in package `" + item.package_name + "`")
+        ctx.report_error(
+            item.span,
+            "E0298",
+            "forbidden effect `alloc` in `" + eff.fn_name + "` (disallowed by @forbid_effect)",
+            notes
+        )
+    }
+    if forbid_suspend && eff.may_suspend {
+        let mut notes = Vec[String].new()
+        notes.push("function `" + eff.fn_name + "` may suspend in package `" + item.package_name + "`")
+        ctx.report_error(
+            item.span,
+            "E0298",
+            "forbidden effect `suspend` in `" + eff.fn_name + "` (disallowed by @forbid_effect)",
+            notes
+        )
     }
 }
 
