@@ -27,6 +27,7 @@ fn int_vec_contains(items: Vec[i64], needle: i64) -> bool {
 
 @pure
 fn rank_text(r: i64) -> String {
+    if r == -9223372036854775807 - 1 { return "-9223372036854775808" }
     if r == 0 { return "0" }
     let mut neg = false
     let mut v = r
@@ -62,43 +63,66 @@ fn rank_text(r: i64) -> String {
 fn walk_transitive_lock_inversion(
     ctx: AnalysisCtx,
     held: LockAcq,
-    cur_fn_id: i64,
-    chain: String,
-    acqs: Vec[LockAcq],
-    mut visited: Vec[i64],
-    depth: i64
+    acqs: Vec[LockAcq]
 ) -> void {
-    if depth > 16 {
-        return
-    }
-    let edges = ctx.callees(cur_fn_id)
-    let mut i: i64 = 0
-    while i < edges.len() {
-        let edge = edges.index_get(i)
-        let next_chain = chain + " -> " + edge.callee_name
-        let mut j: i64 = 0
-        while j < acqs.len() {
-            let b = acqs.index_get(j)
-            if b.fn_id == edge.callee_id && b.rank <= held.rank {
-                if b.rank < held.rank || b.lock_name != held.lock_name {
-                    let mut notes = Vec[String].new()
-                    notes.push("call chain: " + next_chain)
-                    notes.push("lock order: `" + held.lock_name + "` (rank " + rank_text(held.rank) + ") -> `" + b.lock_name + "` (rank " + rank_text(b.rank) + ")")
-                    ctx.report_error(
-                        held.span,
-                        "E0297",
-                        "lock order inversion: holding `" + held.lock_name + "` (rank " + rank_text(held.rank) + ") then acquiring `" + b.lock_name + "` (rank " + rank_text(b.rank) + ")",
-                        notes
-                    )
-                }
+    let mut q_fn = Vec[i64].new()
+    let mut q_chain = Vec[String].new()
+    let mut q_depth = Vec[i64].new()
+    let mut visited = Vec[i64].new()
+    let mut reported = Vec[i64].new()
+
+    q_fn.push(held.fn_id)
+    q_chain.push(held.fn_name)
+    q_depth.push(0)
+    visited.push(held.fn_id)
+
+    let mut head: i64 = 0
+    while head < q_fn.len() {
+        let cur_fn_id = q_fn.index_get(head)
+        let chain = q_chain.index_get(head)
+        let depth = q_depth.index_get(head)
+        head += 1
+
+        if depth > 16 {
+            continue
+        }
+
+        let edges = ctx.callees(cur_fn_id)
+        let mut i: i64 = 0
+        while i < edges.len() {
+            let edge = edges.index_get(i)
+            if edge.callee_id < 0 {
+                i += 1
+                continue
             }
-            j += 1
+            let next_chain = chain + " -> " + edge.callee_name
+            let mut j: i64 = 0
+            while j < acqs.len() {
+                let b = acqs.index_get(j)
+                if b.fn_id == edge.callee_id && b.rank <= held.rank {
+                    if (b.rank < held.rank || b.lock_name != held.lock_name) && !int_vec_contains(reported, j) {
+                        reported.push(j)
+                        let mut notes = Vec[String].new()
+                        notes.push("call chain: " + next_chain)
+                        notes.push("lock order: `" + held.lock_name + "` (rank " + rank_text(held.rank) + ") -> `" + b.lock_name + "` (rank " + rank_text(b.rank) + ")")
+                        ctx.report_error(
+                            held.span,
+                            "E0297",
+                            "lock order inversion: holding `" + held.lock_name + "` (rank " + rank_text(held.rank) + ") then acquiring `" + b.lock_name + "` (rank " + rank_text(b.rank) + ")",
+                            notes
+                        )
+                    }
+                }
+                j += 1
+            }
+            if !int_vec_contains(visited, edge.callee_id) {
+                visited.push(edge.callee_id)
+                q_fn.push(edge.callee_id)
+                q_chain.push(next_chain)
+                q_depth.push(depth + 1)
+            }
+            i += 1
         }
-        if !int_vec_contains(visited, edge.callee_id) {
-            visited.push(edge.callee_id)
-            walk_transitive_lock_inversion(ctx, held, edge.callee_id, next_chain, acqs, mut visited, depth + 1)
-        }
-        i += 1
     }
 }
 
@@ -137,9 +161,7 @@ pub fn check_lock_order(ctx: AnalysisCtx) -> void {
     i = 0
     while i < acqs.len() {
         let a = acqs.index_get(i)
-        let mut visited = Vec[i64].new()
-        visited.push(a.fn_id)
-        walk_transitive_lock_inversion(ctx, a, a.fn_id, a.fn_name, acqs, mut visited, 0)
+        walk_transitive_lock_inversion(ctx, a, acqs)
         i += 1
     }
 

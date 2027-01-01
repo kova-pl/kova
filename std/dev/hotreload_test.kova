@@ -1,0 +1,148 @@
+package std.dev.hotreload
+
+fn write_test_bytes(dst: i64, src: []u8) -> void {
+    let mut i: i64 = 0
+    while i < src.len() {
+        unsafe { ptr_store[u8](dst, i, src[i]) }
+        i += 1
+    }
+}
+
+fn bump_counter(ctx: i64) -> u8 {
+    let n = unsafe { ptr_load[u8](ctx, 0) } + 1
+    unsafe { ptr_store[u8](ctx, 0, n) }
+    return n
+}
+
+fn mock_normal(ctx: i64, _key: *const u8, _len: i64, dst: i64, cap: i64) -> i64 {
+    let _ = bump_counter(ctx)
+    let payload = "hello".as_bytes()
+    if dst == 0 {
+        return payload.len()
+    }
+    if cap >= payload.len() {
+        write_test_bytes(dst, payload)
+    }
+    return payload.len()
+}
+
+fn mock_empty(ctx: i64, _key: *const u8, _len: i64, dst: i64, cap: i64) -> i64 {
+    let _ = bump_counter(ctx)
+    if dst == 0 {
+        return 0
+    }
+    assert(dst != 0 && cap == 0)
+    return 0
+}
+
+fn mock_shrink(ctx: i64, _key: *const u8, _len: i64, dst: i64, cap: i64) -> i64 {
+    let _ = bump_counter(ctx)
+    if dst == 0 {
+        return 16
+    }
+    let payload = "shrunk!!".as_bytes()
+    assert(cap == 16)
+    write_test_bytes(dst, payload)
+    return payload.len()
+}
+
+fn mock_grow(ctx: i64, _key: *const u8, _len: i64, dst: i64, cap: i64) -> i64 {
+    let _ = bump_counter(ctx)
+    let payload = "0123456789abcdef".as_bytes()
+    if dst == 0 {
+        return 8
+    }
+    if cap < payload.len() {
+        return payload.len()
+    }
+    write_test_bytes(dst, payload)
+    return payload.len()
+}
+
+fn mock_missing(_ctx: i64, _key: *const u8, _len: i64, _dst: i64, _cap: i64) -> i64 {
+    return -1
+}
+
+fn mock_grow_forever(ctx: i64, _key: *const u8, _len: i64, dst: i64, cap: i64) -> i64 {
+    let _ = bump_counter(ctx)
+    if dst == 0 {
+        return 4
+    }
+    return cap * 2
+}
+
+@test("take_restored_state_with handles normal consume and 0-byte payload")
+fn test_take_restored_state_normal_and_empty() {
+    let mut calls = Bytes.try_with_capacity(8) catch { assert(false); return }
+    calls.push_byte(0)
+    let ctx = unsafe { builtin.lossy_to[i64](builtin.addr(calls.as_mut_ptr())) }
+    let res = take_restored_state_with("k1", ctx, mock_normal)
+    assert(calls.as_slice()[0] == 2)
+    if let Some(bytes) = res {
+        assert(bytes.len() == 5)
+        assert(bytes.as_slice()[0] == 104)
+        assert(bytes.as_slice()[4] == 111)
+    } else {
+        assert(false)
+    }
+
+    let mut empty_calls = Bytes.try_with_capacity(8) catch { assert(false); return }
+    empty_calls.push_byte(0)
+    let empty_ctx = unsafe { builtin.lossy_to[i64](builtin.addr(empty_calls.as_mut_ptr())) }
+    let empty_res = take_restored_state_with("empty", empty_ctx, mock_empty)
+    assert(empty_calls.as_slice()[0] == 2)
+    if let Some(bytes) = empty_res {
+        assert(bytes.len() == 0)
+    } else {
+        assert(false)
+    }
+}
+
+@test("take_restored_state_with handles concurrent shrink race (16 -> 8)")
+fn test_take_restored_state_shrink_race() {
+    let mut calls = Bytes.try_with_capacity(8) catch { assert(false); return }
+    calls.push_byte(0)
+    let ctx = unsafe { builtin.lossy_to[i64](builtin.addr(calls.as_mut_ptr())) }
+    let res = take_restored_state_with("shrink", ctx, mock_shrink)
+    assert(calls.as_slice()[0] == 2)
+    if let Some(bytes) = res {
+        assert(bytes.len() == 8)
+        assert(bytes.as_slice()[0] == 115)
+        assert(bytes.as_slice()[7] == 33)
+    } else {
+        assert(false)
+    }
+}
+
+@test("take_restored_state_with retries on concurrent grow race (8 -> 16)")
+fn test_take_restored_state_grow_race() {
+    let mut calls = Bytes.try_with_capacity(8) catch { assert(false); return }
+    calls.push_byte(0)
+    let ctx = unsafe { builtin.lossy_to[i64](builtin.addr(calls.as_mut_ptr())) }
+    let res = take_restored_state_with("grow", ctx, mock_grow)
+    assert(calls.as_slice()[0] == 3)
+    if let Some(bytes) = res {
+        assert(bytes.len() == 16)
+        assert(bytes.as_slice()[0] == 48)
+        assert(bytes.as_slice()[15] == 102)
+    } else {
+        assert(false)
+    }
+}
+
+@test("take_restored_state_with bounds retries and handles missing key")
+fn test_take_restored_state_retry_exhaustion_and_missing() {
+    let missing = take_restored_state_with("missing", 0, mock_missing)
+    if let Some(_b) = missing {
+        assert(false)
+    }
+
+    let mut calls = Bytes.try_with_capacity(8) catch { assert(false); return }
+    calls.push_byte(0)
+    let ctx = unsafe { builtin.lossy_to[i64](builtin.addr(calls.as_mut_ptr())) }
+    let exhausted = take_restored_state_with("grow_forever", ctx, mock_grow_forever)
+    assert(calls.as_slice()[0] == 4)
+    if let Some(_b) = exhausted {
+        assert(false)
+    }
+}
