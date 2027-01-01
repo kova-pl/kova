@@ -63,11 +63,14 @@ impl SandboxWatchdog {
     }
 }
 
+const POSIX_PID_MAX_I64: i64 = 2147483647
+
 /// Terminate a hung worker process with SIGTERM followed by SIGKILL after `grace_ms`.
 @cfg(target_os: "macos")
 pub fn terminate_process_pid(pid: i64, grace_ms: i64) -> bool {
-    // Reject pid <= 1 so we never signal process group 0, all processes (-1), or launchd/init (1).
-    if pid <= 1 { return false }
+    // Reject pid <= 1 and pid > i32::MAX BEFORE narrowing to i32 so values like
+    // 4294967296 (0x1_0000_0000) never wrap to 0 (process group) or negative (-1, all processes).
+    if pid <= 1 || pid > POSIX_PID_MAX_I64 { return false }
     let p = builtin.lossy_to[i32](pid)
     // SIGTERM = 15 on Darwin
     let rc_term = unsafe { kill(p, 15) }
@@ -89,8 +92,9 @@ pub fn terminate_process_pid(pid: i64, grace_ms: i64) -> bool {
 
 @cfg(target_os: "linux")
 pub fn terminate_process_pid(pid: i64, grace_ms: i64) -> bool {
-    // Reject pid <= 1 so we never signal process group 0, all processes (-1), or init (1).
-    if pid <= 1 { return false }
+    // Reject pid <= 1 and pid > i32::MAX BEFORE narrowing to i32 so oversized values
+    // never wrap to 0 (process group) or negative (-1, all processes).
+    if pid <= 1 || pid > POSIX_PID_MAX_I64 { return false }
     let p = builtin.lossy_to[i32](pid)
     let rc_term = unsafe { kill(p, 15) }
     if rc_term != 0 {
@@ -111,7 +115,8 @@ pub fn terminate_process_pid(pid: i64, grace_ms: i64) -> bool {
 
 @cfg(target_os: "windows")
 pub fn terminate_process_pid(pid: i64, grace_ms: i64) -> bool {
-    let _ = pid
+    // Reject 0 and values outside Windows DWORD PID range before stub/future OpenProcess.
+    if pid <= 0 || pid > 4294967294 { return false }
     let _ = grace_ms
     return false
 }

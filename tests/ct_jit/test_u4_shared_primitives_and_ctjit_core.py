@@ -211,13 +211,18 @@ fn main() -> i32 {
     assert(tbl.capacity() >= 32)
     assert_eq(tbl.len(), 21)
 
-    // 4. P0 #3: GenHandleTable[T] invokes Drop exactly once per live item on remove/clear/drop
+    // 4. P0 #3 & Terra R2 P0: GenHandleTable[T] non-owning get_ptr + Drop exactly once
     let mut drop_counter = out_i64()
     let drop_ptr = drop_counter.as_mut_ptr()
     let mut rtbl = GenHandleTable[TrackedRes].new()
     let rh1 = rtbl.try_insert(TrackedRes { id: 1, drops: drop_ptr }) catch { return 50 }
-    let _rh2 = rtbl.try_insert(TrackedRes { id: 2, drops: drop_ptr }) catch { return 51 }
+    let rh2 = rtbl.try_insert(TrackedRes { id: 2, drops: drop_ptr }) catch { return 51 }
     let _rh3 = rtbl.try_insert(TrackedRes { id: 3, drops: drop_ptr }) catch { return 52 }
+    // Non-owning get_ptr reads without duplicating ownership or invoking Drop!
+    match rtbl.get_ptr(rh2) {
+        Some(p) => assert_eq(unsafe { (*p).id }, 2),
+        None => return 56,
+    }
     assert_eq(drop_counter.get(), 0)
     let popped = rtbl.remove(rh1)
     match popped {
@@ -225,6 +230,8 @@ fn main() -> i32 {
         None => return 53,
     }
     assert_eq(drop_counter.get(), 1)
+    // Stale handle returns None from get_ptr
+    assert(rtbl.get_ptr(rh1).is_none())
     rtbl.clear()
     assert_eq(drop_counter.get(), 3)
     assert_eq(rtbl.len(), 0)
@@ -242,6 +249,52 @@ fn main() -> i32 {
 """
         run = _run_inline_kova(code)
         self.assertIn("BOUNDED_ARENA_AND_GEN_HANDLE_OK", run.stdout)
+
+    def test_gen_handle_get_rejects_drop_type(self) -> None:
+        if not KOVA_BIN.is_file():
+            raise unittest.SkipTest(f"Kova compiler not found at {KOVA_BIN}")
+        code = r"""
+package main
+import std.mem.{GenHandleTable}
+import std.ffi.{out_i64}
+@unique
+struct OwnedRes {
+    drops: *mut i64,
+}
+impl Drop for OwnedRes {
+    fn drop(move self) -> void {
+        unsafe { *self.drops = *self.drops + 1 }
+    }
+}
+fn main() -> i32 {
+    let mut c = out_i64()
+    let mut t = GenHandleTable[OwnedRes].new()
+    let h = t.insert(OwnedRes { drops: c.as_mut_ptr() })
+    let _ = t.get(h)
+    t.drop()
+    return 0
+}
+"""
+        with tempfile.TemporaryDirectory(prefix="kova-u4-neg-") as td:
+            src = Path(td) / "neg.kova"
+            src.write_text(code, encoding="utf-8")
+            env = os.environ.copy()
+            env["KOVA_SOURCE_ROOT"] = str(ROOT)
+            env["KOVA_STD_DIR"] = str(ROOT / "std")
+            env.setdefault("KOVA_BACKEND_RSP", "/tmp/bld-053-int/keel_backend_libs.rsp")
+            proc = subprocess.run(
+                [str(KOVA_BIN), "check", str(src)],
+                cwd=str(ROOT),
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=60,
+            )
+            self.assertNotEqual(
+                proc.returncode,
+                0,
+                "GenHandleTable.get MUST be rejected for @unique / Drop types!",
+            )
 
     def test_std_task_yield_safepoints(self) -> None:
         if not KOVA_BIN.is_file():

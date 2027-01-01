@@ -5,7 +5,7 @@
 package std.mem
 
 import std.mem.handle_core
-import std.mem.{__alloc_state, __free_sized}
+import std.mem.{BitwiseCopy, __alloc_state, __free_sized}
 
 pub enum GenHandleErr {
     OutOfMemory,
@@ -218,12 +218,26 @@ impl[T] GenHandleTable[T] {
         return gen_handle_validate(handle, cur_gen, occ)
     }
 
-    pub fn get(self, handle: GenHandle) -> Option[T] {
+    /// Non-owning read-only pointer into the occupied slot. Never duplicates
+    /// ownership of `@unique` or custom-`Drop` values. Pointer is invalidated by
+    /// `remove`, `clear`, `drop`, or any subsequent `insert`/`try_grow`.
+    pub fn get_ptr(self, handle: GenHandle) -> Option[*const T] {
         if !self.is_valid(handle) { return None }
         let elem_sz = builtin.size_of[T]()
         let stride = if elem_sz > 0 { elem_sz } else { 1 }
         let idx = builtin.to[i64](handle.slot)
-        return Some(unsafe { ptr_load[T](self.values_ptr + idx * stride, 0) })
+        return Some(unsafe { ptr.from_addr[*const T](builtin.lossy_to[usize](self.values_ptr + idx * stride)) })
+    }
+
+    /// Non-owning mutable pointer into the occupied slot. Never duplicates
+    /// ownership of `@unique` or custom-`Drop` values. Pointer is invalidated by
+    /// `remove`, `clear`, `drop`, or any subsequent `insert`/`try_grow`.
+    pub fn get_mut_ptr(mut self, handle: GenHandle) -> Option[*mut T] {
+        if !self.is_valid(handle) { return None }
+        let elem_sz = builtin.size_of[T]()
+        let stride = if elem_sz > 0 { elem_sz } else { 1 }
+        let idx = builtin.to[i64](handle.slot)
+        return Some(unsafe { ptr.from_addr[*mut T](builtin.lossy_to[usize](self.values_ptr + idx * stride)) })
     }
 
     pub fn remove(mut self, handle: GenHandle) -> Option[T] {
@@ -299,5 +313,17 @@ impl[T] GenHandleTable[T] {
         self.slot_len = 0
         self.free_len = 0
         self.live = 0
+    }
+}
+
+/// Value-returning lookup is restricted strictly to `Copy + BitwiseCopy` types so
+/// reading a live slot can never duplicate ownership of `@unique` or `Drop` values.
+impl[T: Copy + BitwiseCopy] GenHandleTable[T] {
+    pub fn get(self, handle: GenHandle) -> Option[T] {
+        if !self.is_valid(handle) { return None }
+        let elem_sz = builtin.size_of[T]()
+        let stride = if elem_sz > 0 { elem_sz } else { 1 }
+        let idx = builtin.to[i64](handle.slot)
+        return Some(unsafe { ptr_load[T](self.values_ptr + idx * stride, 0) })
     }
 }
