@@ -177,7 +177,7 @@ pub struct Shard {
     pub heap_capacity: usize,
     pub heap_count: usize,
     pub incarnation: u64,
-    pub tail_padding: u64, // 256-byte native stride
+    pub expire_cutoff: u64, // 256-byte native stride
 }
 
 // Field offsets of the 64-bit native records above. Raw-pointer stores
@@ -815,14 +815,17 @@ pub fn dispatch_ready(shard: *mut Shard, generation: usize, events: u32, status:
 }
 
 // One slice per turn, after the poll and before dispatch. A due suffix
-// defers both queued and newly sampled readiness until deadlines have won.
+// freezes its cutoff across slices so replenished timers cannot starve
+// queued readiness or close delivery.
 pub fn expire(shard: *mut Shard, now: u64, wakes: *mut *mut ReactorWait) {
     let mut count = 0
     unsafe {
+        let cutoff = if (*shard).more_due { (*shard).expire_cutoff } else { now }
+        (*shard).expire_cutoff = cutoff
         (*shard).more_due = false
         while builtin.addr((*shard).timers) != 0 {
             let wait = (*shard).timers
-            if (*wait).deadline > now { break }
+            if (*wait).deadline > cutoff { break }
             if count == 32 || (count != 0 && keel_monotonic_now_ns() - now >= 10000) {
                 (*shard).more_due = true
                 (*shard).drained = true
@@ -839,6 +842,7 @@ pub fn expire(shard: *mut Shard, now: u64, wakes: *mut *mut ReactorWait) {
             }
             count += 1
         }
+        (*shard).expire_cutoff = 0
         service_drain(shard, wakes)
     }
 }

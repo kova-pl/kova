@@ -18,6 +18,7 @@ const BYTE_WAIT_OK: i32 = 1
 const BYTE_WAIT_CANCELED: i32 = 2
 const BYTE_WAIT_TIMED_OUT: i32 = 3
 const BYTE_WAIT_CLOSED: i32 = 4
+const BYTE_WAIT_INIT_FAILED: i32 = 6
 
 const BYTE_RESERVE_MODE: usize = 0
 const BYTE_READ_MODE: usize = 1
@@ -36,6 +37,7 @@ pub enum ByteChanErr {
     QuotaCanceled(u32),
     QuotaTimedOut(u32),
     InvalidReservation,
+    OutOfMemory,
 }
 
 struct ByteQuotaState {
@@ -132,10 +134,10 @@ fn byte_node_store(address: i64, node: ByteNode) {
 
 // Allocate a fixed page only when concurrent reservations hit a new high.
 // The leading word links the pages for destruction. No slot ever relocates.
-fn byte_grow_slots(mut state: ByteQuotaState) {
+fn byte_grow_slots(mut state: ByteQuotaState) -> bool {
     let width = builtin.size_of[ByteSlot]()
     let page = __alloc_state(builtin.size_of[i64]() + 32 * width)
-    assert_msg(page != 0, "ByteBoundedChannel slot allocation failed")
+    if page == 0 { return false }
     unsafe { ptr_store[i64](page, 0, state.slot_pages) }
     state.slot_pages = page
     for i in 0..32 {
@@ -145,6 +147,7 @@ fn byte_grow_slots(mut state: ByteQuotaState) {
         }) }
         state.free_slot = slot
     }
+    return true
 }
 
 fn byte_reserve(owner: usize, _mode: usize, request: usize, _third: usize, waiter: usize) -> i32 {
@@ -161,7 +164,9 @@ fn byte_reserve(owner: usize, _mode: usize, request: usize, _third: usize, waite
         return 0
     }
 
-    if state.free_slot == 0 { byte_grow_slots(mut state) }
+    if state.free_slot == 0 && !byte_grow_slots(mut state) {
+        return BYTE_WAIT_INIT_FAILED
+    }
     let slot = state.free_slot
     state.free_slot = unsafe { ptr_load[ByteSlot](slot, 0) }.next
     node.slot = slot
@@ -259,6 +264,7 @@ fn byte_wait_error(status: i32, held: bool) -> ByteChanErr {
         return if held { ByteChanErr.QuotaTimedOut(HOLD_REASON_BYTE_QUOTA_FULL) } else { ByteChanErr.Timeout }
     }
     if status == BYTE_WAIT_CLOSED { return ByteChanErr.Closed }
+    if status == BYTE_WAIT_INIT_FAILED { return ByteChanErr.OutOfMemory }
     return ByteChanErr.OverByteQuota(HOLD_REASON_BYTE_QUOTA_FULL)
 }
 
