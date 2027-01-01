@@ -235,7 +235,9 @@ class IsolationStorm(unittest.TestCase):
         progress = set()
         background_uris = set()
         elapsed = []
-        methods = ("hover", "definition", "completion")
+        # Four foreground dispatches per turn used to consume the shared
+        # scheduler's background slot while the analysis worker was busy.
+        methods = ("hover", "definition", "completion", "documentSymbol")
         versions = [1] * len(files)
         for batch in range(144):
             changes = []
@@ -246,7 +248,7 @@ class IsolationStorm(unittest.TestCase):
                 self.pending[files[index]] = (versions[index], ())
                 changes.append(change(files[index], versions[index],
                                       sources[index] + f"// edit {batch} λ\n"))
-            requests = {10 + 3 * batch + n: name for n, name in enumerate(methods)}
+            requests = {10 + len(methods) * batch + n: name for n, name in enumerate(methods)}
             marker = f"batch-{batch}"
             start = send(*changes, barrier(marker),
                          *(frame("textDocument/" + name, query, key)
@@ -268,8 +270,10 @@ class IsolationStorm(unittest.TestCase):
                 elif name == "definition":
                     self.assertEqual(result["uri"], active)
                     self.assertEqual(result["range"]["start"]["line"], 0)
-                else:
+                elif name == "completion":
                     self.assertIn("answer", [entry["label"] for entry in result])
+                else:
+                    self.assertIn("answer", [entry["name"] for entry in result])
             if (batch + 1) % 24 == 0:
                 window = f"batches {batch - 23}..{batch}"
                 self.assertGreaterEqual(len(progress), 3, f"background starvation in {window}")
