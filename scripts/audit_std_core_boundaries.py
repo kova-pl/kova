@@ -698,12 +698,27 @@ def audit(root: Path, manifest_path: Path) -> dict:
                 )
             )
         compiler_imports = []
+        allowed_x_isa_prefixes = (
+            "compiler/direct_aarch64/",
+            "compiler/direct_x86_64/",
+            "compiler/direct_common/",
+            "compiler/ct_jit/",
+        )
         for path in compiler_files:
+            rel_path = relative_posix(path, root)
             for imported in imported_packages(path):
                 if imported.startswith("x."):
+                    # In-repo `packages/kova_isa` (`x.isa`) is governed by
+                    # `audit_isa_boundaries.py` and `cmake/KovaIsaBootstrapSources.cmake`
+                    # (strictly closed 7-file L1 allowlist for Stage-1, zero circular
+                    # external repo dependency). Permit it only in direct ISA & CT-JIT modules.
+                    if (imported == "x.isa" or imported.startswith("x.isa.")) and rel_path.startswith(
+                        allowed_x_isa_prefixes
+                    ):
+                        continue
                     compiler_imports.append(
                         {
-                            "path": relative_posix(path, root),
+                            "path": rel_path,
                             "imported": imported,
                         }
                     )
@@ -711,7 +726,7 @@ def audit(root: Path, manifest_path: Path) -> dict:
                         Violation(
                             "compiler_x_import",
                             f"compiler imports {imported}; compiler -> external repo -> compiler is forbidden",
-                            path=relative_posix(path, root),
+                            path=rel_path,
                             imported=imported,
                         )
                     )
