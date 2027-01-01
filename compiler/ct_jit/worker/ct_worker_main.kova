@@ -1,0 +1,205 @@
+//! CTJIT-6..12: Production out-of-process persistent sandboxed CT-JIT worker
+//! entrypoint (`ct_worker_main`).
+//!
+//! Speaks framed `KSBX` messages over stdin (fd 0) / stdout (fd 1):
+//!   - `CT_IPC_HELLO` -> `CT_IPC_HELLO_ACK`
+//!   - `CT_IPC_EVAL_REQUEST` -> `CT_IPC_EVAL_RESULT` (carrying CTJ1 response +
+//!     materialized diagnostics, token bytes, hygiene scopes, and peak arena)
+//!   - `CT_IPC_RETIRE_REVISION` -> `CT_IPC_RETIRE_ACK`
+//!   - `CT_IPC_SHUTDOWN` -> `CT_IPC_SHUTDOWN_ACK` (exit 0)
+package main
+
+import std.collections.{Vec}
+import std.process.{args}
+import std.os.{host_arch}
+import kova_sandbox.{SandboxChannel, SandboxPolicy, apply_self_confinement}
+import stage1.comptime.contract.{CtFuelSchedule}
+import stage1.ct_jit.host_services.{CtHostState}
+import stage1.ct_jit.ct_ir.{CtHostQuerySnapshot}
+import stage1.ct_jit.worker.ct_worker.{
+    CtWorkerRuntime,
+    CT_IPC_HELLO,
+    CT_IPC_HELLO_ACK,
+    CT_IPC_EVAL_REQUEST,
+    CT_IPC_RETIRE_REVISION,
+    CT_IPC_RETIRE_ACK,
+    CT_IPC_SHUTDOWN,
+    CT_IPC_SHUTDOWN_ACK,
+}
+import stage1.dev_cache.shm_zero_copy_comptime.{ComptimeWorldEntry}
+import stage1.storage.vec.{DomainVec}
+
+@cfg(target_os: "macos")
+extern "C" fn read(fd: i32, buf: *mut u8, n: usize) -> isize
+@cfg(target_os: "macos")
+extern "C" fn write(fd: i32, buf: *const u8, n: usize) -> isize
+@cfg(target_os: "macos")
+extern "C" fn open(path: String, oflag: i32) -> i32
+@cfg(target_os: "macos")
+extern "C" fn close(fd: i32) -> i32
+@cfg(target_os: "linux")
+extern "C" fn read(fd: i32, buf: *mut u8, n: usize) -> isize
+@cfg(target_os: "linux")
+extern "C" fn write(fd: i32, buf: *const u8, n: usize) -> isize
+
+fn worker_read_exact(fd: i32, n: i64) -> Result[Vec[u8], String] {
+    let mut out = Vec[u8].with_capacity(n)
+    let mut tmp: [u8; 4096] = [0; 4096]
+    let mut got: i64 = 0
+    while got < n {
+        let want: i64 = if n - got > 4096 { 4096 } else { n - got }
+        let r = unsafe { read(fd, ptr.from_addr[*mut u8](builtin.addr(&tmp[0])), builtin.lossy_to[usize](want)) }
+        if r <= 0 { return Err("EOF") }
+        let rn = builtin.lossy_to[i64](r)
+        let mut i: i64 = 0
+        while i < rn { out.push(tmp[i]); i += 1 }
+        got += rn
+    }
+    return Ok(out)
+}
+
+fn worker_write_all(fd: i32, buf: Vec[u8]) -> Result[void, String] {
+    let total = buf.len()
+    let mut sent: i64 = 0
+    while sent < total {
+        let p = unsafe { ptr.from_addr[*const u8](builtin.addr(&buf[sent])) }
+        let w = unsafe { write(fd, p, builtin.lossy_to[usize](total - sent)) }
+        if w <= 0 { return Err("write failed") }
+        sent += builtin.lossy_to[i64](w)
+    }
+    return Ok(())
+}
+
+fn worker_send_frame(kind: u32, payload: Vec[u8]) -> Result[void, String] {
+    let plen = payload.len()
+    let mut raw = Vec[u8].with_capacity(12 + plen)
+    raw.push(0x4B); raw.push(0x53); raw.push(0x42); raw.push(0x58) // "KSBX"
+    raw.push(builtin.lossy_to[u8](kind & 0xFF))
+    raw.push(builtin.lossy_to[u8]((kind >> 8) & 0xFF))
+    raw.push(builtin.lossy_to[u8]((kind >> 16) & 0xFF))
+    raw.push(builtin.lossy_to[u8]((kind >> 24) & 0xFF))
+    let p32 = builtin.lossy_to[u32](plen)
+    raw.push(builtin.lossy_to[u8](p32 & 0xFF))
+    raw.push(builtin.lossy_to[u8]((p32 >> 8) & 0xFF))
+    raw.push(builtin.lossy_to[u8]((p32 >> 16) & 0xFF))
+    raw.push(builtin.lossy_to[u8]((p32 >> 24) & 0xFF))
+    let mut i: i64 = 0
+    while i < plen { raw.push(payload[i]); i += 1 }
+    return worker_write_all(1, raw)
+}
+
+fn worker_read_frame() -> Result[(u32, Vec[u8]), String] {
+    let hdr = worker_read_exact(0, 12)?
+    if hdr[0] != 0x4B || hdr[1] != 0x53 || hdr[2] != 0x42 || hdr[3] != 0x58 {
+        return Err("bad KSBX magic")
+    }
+    let kind = builtin.to[u32](hdr[4]) | (builtin.to[u32](hdr[5]) << 8)
+        | (builtin.to[u32](hdr[6]) << 16) | (builtin.to[u32](hdr[7]) << 24)
+    let plen = builtin.to[i64](
+        builtin.to[u32](hdr[8]) | (builtin.to[u32](hdr[9]) << 8)
+        | (builtin.to[u32](hdr[10]) << 16) | (builtin.to[u32](hdr[11]) << 24)
+    )
+    if plen < 0 || plen > 4194304 { return Err("frame too large") }
+    let payload = if plen > 0 { worker_read_exact(0, plen)? } else { Vec[u8].new() }
+    return Ok((kind, payload))
+}
+
+@cfg(target_os: "macos")
+fn worker_apply_and_verify_confinement() -> bool {
+    let mut pol = SandboxPolicy.ct_jit_worker()
+    // Darwin rejects setrlimit(RLIMIT_AS) below current virtual address space;
+    // per-eval arena memory is enforced by BoundedArena.
+    pol.memory_limit_mib = 0
+    pol.require_os_confinement = true
+    let _ = apply_self_confinement(pol) catch { return false }
+    // Verify Seatbelt (deny default) actually blocks forbidden filesystem reads.
+    let probe_fd = unsafe { open("/etc/hosts", 0) }
+    if probe_fd >= 0 {
+        let _ = unsafe { close(probe_fd) }
+        return false
+    }
+    return true
+}
+
+@cfg(target_os: "linux")
+fn worker_apply_and_verify_confinement() -> bool {
+    let mut pol = SandboxPolicy.ct_jit_worker()
+    pol.require_os_confinement = true
+    let _ = apply_self_confinement(pol) catch { return false }
+    return true
+}
+
+@cfg(target_os: "windows")
+fn worker_apply_and_verify_confinement() -> bool {
+    return false
+}
+
+fn worker_run_probe() -> i32 {
+    // Pre-allocate ExecArena BEFORE irreversible OS confinement (required by
+    // macOS Seatbelt `(deny default)` which allows RX/RW toggles on an already-
+    // mapped MAP_JIT slab without permitting arbitrary new mappings).
+    let wx_ok = match CtWorkerRuntime.new(65536) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+    let confined_ok = if wx_ok { worker_apply_and_verify_confinement() } else { false }
+    let c_bit = if confined_ok { "1" } else { "0" }
+    let w_bit = if wx_ok { "1" } else { "0" }
+    println("KOVA_CT_WORKER_V1 arch=" + host_arch() + " confined=" + c_bit + " wx=" + w_bit)
+    return if confined_ok && wx_ok { 0 } else { 1 }
+}
+
+fn main() -> i32 {
+    let argv = args()
+    if argv.len() >= 2 && argv[1] == "--probe" {
+        return worker_run_probe()
+    }
+    // Pre-allocate W^X slab and IPC channel BEFORE installing OS confinement.
+    let mut rt = CtWorkerRuntime.new(2097152) catch { return 2 }
+    let sched = CtFuelSchedule.v1()
+    let snaps = Vec[CtHostQuerySnapshot].new()
+    let mut ch = SandboxChannel.new(4194304) catch { return 3 }
+    // Fail closed: NEVER enter the IPC eval loop unconfined.
+    if !worker_apply_and_verify_confinement() {
+        ch.drop()
+        return 12
+    }
+    let empty = Vec[u8].new()
+
+    while true {
+        let (kind, payload) = worker_read_frame() catch { break }
+        if kind == CT_IPC_HELLO {
+            worker_send_frame(CT_IPC_HELLO_ACK, empty) catch { return 4 }
+        } else if kind == CT_IPC_RETIRE_REVISION {
+            worker_send_frame(CT_IPC_RETIRE_ACK, empty) catch { return 5 }
+        } else if kind == CT_IPC_SHUTDOWN {
+            worker_send_frame(CT_IPC_SHUTDOWN_ACK, empty) catch { return 0 }
+            return 0
+        } else if kind == CT_IPC_EVAL_REQUEST {
+            let (req, args, prog) = CtWorkerRuntime.decode_eval_payload(payload) catch { return 6 }
+            let mut hs = CtHostState.new(
+                req.invocation_id,
+                req.capabilities_mask,
+                req.fuel_budget,
+                req.depth_budget,
+                builtin.lossy_to[i64](req.arena_budget_bytes),
+                16,
+                42,
+            )
+            let trace = rt.compile_and_execute(
+                prog, args, hs, snaps, sched, req.invocation_kind, req.fn_logic_digest,
+            ) catch { hs.drop(); return 7 }
+            CtWorkerRuntime.encode_result_frame(ch, req.invocation_id, trace) catch { hs.drop(); return 8 }
+            let framed = ch.try_pop_frame() catch { hs.drop(); return 9 }
+            match framed {
+                Some(fr) => {
+                    worker_send_frame(fr.kind, fr.payload) catch { hs.drop(); return 10 }
+                },
+                None => { hs.drop(); return 11 },
+            }
+            hs.drop()
+        }
+    }
+    ch.drop()
+    return 0
+}

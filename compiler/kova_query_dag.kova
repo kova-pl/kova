@@ -19,6 +19,7 @@ import kova_hir_mono
 import kova_hir_borrow
 import kova_hir_lower
 import kova_hir_perf_lint.{hir_run_perf_lint_pass}
+import ct_jit.bootstrap_stub.{ct_jit_bootstrap_dispatch_ctir, ct_jit_hex_decode}
 import kova_hir_resolve_exports.{hir_is_trusted_std_pkg}
 import kova_query_model
 import kova_query_graph
@@ -1234,6 +1235,19 @@ fn dag_lower_with_templates(shared: DagSharedContext, inp: DagPkgInput, asts: Do
         dag_collect_file_sdk_origins(shared, inp), Some(inp.dependency_imports))
 }
 
+fn dag_parse_dec_i64(s: String) -> i64 {
+    let raw = s.as_bytes()
+    let mut i: i64 = 0
+    let mut acc: i64 = 0
+    while i < raw.len() {
+        let b = raw[i]
+        if b < 48 || b > 57 { break }
+        acc = acc * 10 + builtin.to[i64](b - 48)
+        i += 1
+    }
+    return acc
+}
+
 fn dag_lower_frontend(shared: DagSharedContext, inp: DagPkgInput, mut fe_out: DagPkgFrontendOutput,
                       deps: DomainVec[QueryDep]) -> void {
     let inp_stride = builtin.size_of[DagPkgInput]()
@@ -1369,6 +1383,45 @@ fn dag_lower_frontend(shared: DagSharedContext, inp: DagPkgInput, mut fe_out: Da
     // generic template hydration for green/disk-hydrated upstream providers.
     let mut hir = dag_lower_with_templates(shared, inp, asts, merged_deps, upstream_hirs,
                                             mut loaded_hir, mut loaded_hir_map_mut, on_demand_hirs, mut fe_out)
+    let ct_route = shared.target_layout.ct_jit_route
+    if (ct_route == "native-worker" || ct_route == "native-diff") && !hir_is_trusted_std_pkg(hir.module.pkg_name) {
+        if let Some(cnt_str) = hir.attributes.get("$ctjit_count$") {
+            let cnt = dag_parse_dec_i64(cnt_str)
+            let mut ck: i64 = 0
+            while ck < cnt {
+                let k_str = hir_fmt_i64(ck)
+                if let Some(gid_str) = hir.attributes.get("$ctjit_gid$" + k_str) {
+                    if let Some(hex_str) = hir.attributes.get("$ctjit_hex$" + k_str) {
+                        let gid = dag_parse_dec_i64(gid_str)
+                        if gid >= 0 && gid < hir.globals.len() {
+                            let mut g = hir.globals.index_get(gid)
+                            let ctir_bytes = ct_jit_hex_decode(hex_str) catch |dec_err| {
+                                hir.diags.error("E0202", g.span, "CT-JIT: " + dec_err)
+                                ck += 1
+                                continue
+                            }
+                            let worker_val = ct_jit_bootstrap_dispatch_ctir(
+                                ct_route,
+                                shared.target_layout.ct_worker_bin,
+                                ctir_bytes,
+                                g.const_int,
+                            ) catch |ct_err| {
+                                hir.diags.error("E0202", g.span, "CT-JIT: " + ct_err)
+                                ck += 1
+                                continue
+                            }
+                            if ct_route == "native-worker" {
+                                g.const_int = worker_val
+                                let mut gs = hir.globals
+                                gs.index_set(gid, g)
+                            }
+                        }
+                    }
+                }
+                ck += 1
+            }
+        }
+    }
     let mut odi: i64 = 0
     while odi < on_demand_hirs.len() {
         on_demand_hirs.index_get(odi).destroy()

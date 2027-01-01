@@ -384,6 +384,8 @@ pub struct LspServer {
     workspace: String,
     // Monotonic across accepted opens, changes, saves and closes.
     overlay_revision: i64,
+    // Monotonic revision advanced on every accepted textDocument/didChange for CT-JIT lease retirement.
+    ct_jit_revision: u64,
     pub documents: DomainVec[LspDocument],
     doc_paths: DomainVec[String],
     // Open spellings live in documents. The parallel vectors below hold
@@ -396,6 +398,7 @@ pub struct LspServer {
 }
 pub fn lsp_server_new() -> LspServer {
     return LspServer { initialized: false, shutdown: false, exited: false, workspace: "", overlay_revision: 0,
+        ct_jit_revision: 0,
         documents: DomainVec[LspDocument].new(), doc_paths: DomainVec[String].new(),
         paths: DomainVec[String].new(), uris: DomainVec[String].new(),
         cancel: None, use_semantic_cache: false, query_arena: None, query_engine: None }
@@ -825,6 +828,9 @@ fn lsp_dispatch_one(mut server: LspServer, body: String,
     }
     lsp_server_maybe_rotate_query_arena(mut server)
     server.overlay_revision += 1
+    if method == "textDocument/didChange" {
+        server.ct_jit_revision = lsp_ct_jit_advance_revision(server.ct_jit_revision)
+    }
     if !diagnose { return "" }
     return lsp_diagnose(mut server, server.documents.index_get(lsp_document_index_for(server, uri, path)), method, params, query)
 }
@@ -1470,6 +1476,17 @@ pub fn driver_lsp_run_stdio() -> i64 {
 pub fn lsp_dev_shm_seqlock_valid(gen_before: i64, gen_after: i64) -> bool {
     if gen_before <= 0 || (gen_before & 1) != 0 { return false }
     return gen_before == gen_after
+}
+
+/// Monotonic CT-JIT revision retirement helper for D4-LSP document edits.
+/// Pure integer helper so Stage-1 keeps zero `exec_mem` / sandbox dependencies.
+pub fn lsp_ct_jit_advance_revision(current_revision: u64) -> u64 {
+    return current_revision + 1
+}
+
+/// Read the current CT-JIT document revision tracked by `LspServer`.
+pub fn lsp_server_ct_jit_revision(server: LspServer) -> u64 {
+    return server.ct_jit_revision
 }
 
 const LSP_INTERACTIVE: i64 = 0

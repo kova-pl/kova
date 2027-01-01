@@ -1,0 +1,934 @@
+//! CTJIT-6..12: Structured CT-IR representation, binary IPC codec, and
+//! authoritative deterministic interpreter sharing `CtFuelSchedule.v1()` and
+//! `CtHostState` with the native AArch64 and x86-64 CT-JIT lowerers.
+//!
+//! ZERO `exec_mem`, ZERO `linker`, ZERO `kova_sandbox`, ZERO `mmap`/`mprotect`.
+package ct_jit
+
+import host_abi.{
+    CtStatus,
+    CtSpan,
+    CtValue,
+    CT_STATUS_SUCCESS,
+    CT_STATUS_SEMANTIC_TRAP,
+    CT_STATUS_FUEL_EXHAUSTED,
+    CT_STATUS_DEPTH_EXCEEDED,
+    CT_STATUS_RESOURCE_LIMIT,
+    CT_VAL_UNIT,
+    CT_VAL_BOOL,
+    CT_VAL_I64,
+    CT_VAL_U64,
+}
+import host_services.{CtHostState}
+import comptime.contract.{CtFuelSchedule}
+import std.collections.{Vec}
+
+// CT-IR opcode tags (1..=34). Fixed integer tags keep binary IPC pointer-free.
+pub const CTOP_NOP: u32 = 0
+pub const CTOP_CONST_I64: u32 = 1
+pub const CTOP_LOAD_ARG: u32 = 2
+pub const CTOP_MOVE: u32 = 3
+pub const CTOP_ADD_CHECKED: u32 = 4
+pub const CTOP_SUB_CHECKED: u32 = 5
+pub const CTOP_MUL_CHECKED: u32 = 6
+pub const CTOP_ADD_WRAP: u32 = 7
+pub const CTOP_SUB_WRAP: u32 = 8
+pub const CTOP_MUL_WRAP: u32 = 9
+pub const CTOP_ADD_I32_CHECKED: u32 = 10
+pub const CTOP_SUB_I32_CHECKED: u32 = 11
+pub const CTOP_MUL_I32_CHECKED: u32 = 12
+pub const CTOP_DIV_SIGNED: u32 = 13
+pub const CTOP_REM_SIGNED: u32 = 14
+pub const CTOP_DIV_UNSIGNED: u32 = 15
+pub const CTOP_REM_UNSIGNED: u32 = 16
+pub const CTOP_BIT_AND: u32 = 17
+pub const CTOP_BIT_OR: u32 = 18
+pub const CTOP_BIT_XOR: u32 = 19
+pub const CTOP_SHL: u32 = 20
+pub const CTOP_SHR_U: u32 = 21
+pub const CTOP_SHR_S: u32 = 22
+pub const CTOP_NEG: u32 = 23
+pub const CTOP_BIT_NOT: u32 = 24
+pub const CTOP_CMP: u32 = 25
+pub const CTOP_LABEL: u32 = 26
+pub const CTOP_JUMP: u32 = 27
+pub const CTOP_BRANCH_IF: u32 = 28
+pub const CTOP_CALL: u32 = 29
+pub const CTOP_ASSERT: u32 = 30
+pub const CTOP_ARENA_ALLOC: u32 = 31
+pub const CTOP_ARENA_STORE_I64: u32 = 32
+pub const CTOP_ARENA_LOAD_I64: u32 = 33
+pub const CTOP_HOST_READ_TYPE_INFO: u32 = 34
+pub const CTOP_HOST_READ_AST_NODE: u32 = 35
+pub const CTOP_HOST_READ_ATTR: u32 = 36
+pub const CTOP_HOST_READ_TARGET_LAYOUT: u32 = 37
+pub const CTOP_HOST_READ_QUERY: u32 = 38
+pub const CTOP_HOST_EMIT_DIAGNOSTIC: u32 = 39
+pub const CTOP_HOST_EMIT_TOKENS: u32 = 40
+pub const CTOP_HOST_POLL: u32 = 41
+pub const CTOP_RETURN: u32 = 42
+
+// Comparison condition codes for `CTOP_CMP`.
+pub const CTCMP_EQ: u32 = 0
+pub const CTCMP_NE: u32 = 1
+pub const CTCMP_LT_S: u32 = 2
+pub const CTCMP_LE_S: u32 = 3
+pub const CTCMP_GT_S: u32 = 4
+pub const CTCMP_GE_S: u32 = 5
+pub const CTCMP_LT_U: u32 = 6
+pub const CTCMP_LE_U: u32 = 7
+pub const CTCMP_GT_U: u32 = 8
+pub const CTCMP_GE_U: u32 = 9
+
+// Trap detail codes stored in `CtOutput.result_kind` on `SemanticTrap`.
+pub const CT_TRAP_NONE: u32 = 0
+pub const CT_TRAP_OVERFLOW: u32 = 1
+pub const CT_TRAP_DIV_ZERO: u32 = 2
+pub const CT_TRAP_ARENA_OOB: u32 = 3
+pub const CT_TRAP_ASSERT_FAIL: u32 = 4
+pub const CT_TRAP_BAD_CALL: u32 = 5
+pub const CT_TRAP_UNALIGNED: u32 = 6
+
+pub const CT_MAX_LOCALS: u32 = 64
+pub const CT_MAX_ARGS: u32 = 4
+pub const CT_IR_WIRE_MAGIC: u32 = 0x43544952 // "CTIR"
+pub const CT_IR_WIRE_VERSION: u32 = 1
+
+/// Flat 32-byte value instruction inside a `CtIrFunc`.
+pub struct CtIrInst {
+    pub op: u32,
+    pub dst: u32,
+    pub a: u32,
+    pub b: u32,
+    pub c: u32,
+    pub imm: i64,
+}
+
+impl CtIrInst {
+    pub fn make(op: u32, dst: u32, a: u32, b: u32, c: u32, imm: i64) -> CtIrInst {
+        return CtIrInst { op: op, dst: dst, a: a, b: b, c: c, imm: imm }
+    }
+    pub fn const_i64(dst: u32, imm: i64) -> CtIrInst {
+        return CtIrInst.make(CTOP_CONST_I64, dst, 0, 0, 0, imm)
+    }
+    pub fn load_arg(dst: u32, arg_idx: u32) -> CtIrInst {
+        return CtIrInst.make(CTOP_LOAD_ARG, dst, arg_idx, 0, 0, 0)
+    }
+    pub fn mov(dst: u32, src: u32) -> CtIrInst {
+        return CtIrInst.make(CTOP_MOVE, dst, src, 0, 0, 0)
+    }
+    pub fn bin(op: u32, dst: u32, lhs: u32, rhs: u32) -> CtIrInst {
+        return CtIrInst.make(op, dst, lhs, rhs, 0, 0)
+    }
+    pub fn un(op: u32, dst: u32, src: u32) -> CtIrInst {
+        return CtIrInst.make(op, dst, src, 0, 0, 0)
+    }
+    pub fn cmp(dst: u32, cond: u32, lhs: u32, rhs: u32) -> CtIrInst {
+        return CtIrInst.make(CTOP_CMP, dst, lhs, rhs, cond, 0)
+    }
+    pub fn label(label_id: u32) -> CtIrInst {
+        return CtIrInst.make(CTOP_LABEL, label_id, 0, 0, 0, 0)
+    }
+    pub fn jump(label_id: u32) -> CtIrInst {
+        return CtIrInst.make(CTOP_JUMP, label_id, 0, 0, 0, 0)
+    }
+    pub fn branch_if(cond_reg: u32, label_id: u32) -> CtIrInst {
+        return CtIrInst.make(CTOP_BRANCH_IF, label_id, cond_reg, 0, 0, 0)
+    }
+    pub fn call1(dst: u32, fn_id: u32, a0: u32) -> CtIrInst {
+        return CtIrInst.make(CTOP_CALL, dst, a0, 0, 0, builtin.to[i64](fn_id) | (1 << 32))
+    }
+    pub fn call2(dst: u32, fn_id: u32, a0: u32, a1: u32) -> CtIrInst {
+        return CtIrInst.make(CTOP_CALL, dst, a0, a1, 0, builtin.to[i64](fn_id) | (2 << 32))
+    }
+    pub fn call3(dst: u32, fn_id: u32, a0: u32, a1: u32, a2: u32) -> CtIrInst {
+        return CtIrInst.make(CTOP_CALL, dst, a0, a1, a2, builtin.to[i64](fn_id) | (3 << 32))
+    }
+    pub fn assert_true(cond_reg: u32, detail_code: u32) -> CtIrInst {
+        return CtIrInst.make(CTOP_ASSERT, detail_code, cond_reg, 0, 0, 0)
+    }
+    pub fn arena_alloc(dst: u32, size_reg: u32, align: u32) -> CtIrInst {
+        return CtIrInst.make(CTOP_ARENA_ALLOC, dst, size_reg, align, 0, 0)
+    }
+    pub fn arena_store_i64(off_reg: u32, val_reg: u32) -> CtIrInst {
+        return CtIrInst.make(CTOP_ARENA_STORE_I64, 0, off_reg, val_reg, 0, 0)
+    }
+    pub fn arena_load_i64(dst: u32, off_reg: u32) -> CtIrInst {
+        return CtIrInst.make(CTOP_ARENA_LOAD_I64, dst, off_reg, 0, 0, 0)
+    }
+    pub fn host_read_type_info(dst: u32, type_id_reg: u32) -> CtIrInst {
+        return CtIrInst.make(CTOP_HOST_READ_TYPE_INFO, dst, type_id_reg, 0, 0, 0)
+    }
+    pub fn host_read_ast_node(dst: u32, node_id_reg: u32) -> CtIrInst {
+        return CtIrInst.make(CTOP_HOST_READ_AST_NODE, dst, node_id_reg, 0, 0, 0)
+    }
+    pub fn host_read_attr(dst: u32, attr_id_reg: u32) -> CtIrInst {
+        return CtIrInst.make(CTOP_HOST_READ_ATTR, dst, attr_id_reg, 0, 0, 0)
+    }
+    pub fn host_read_target_layout(dst: u32, target_id_reg: u32) -> CtIrInst {
+        return CtIrInst.make(CTOP_HOST_READ_TARGET_LAYOUT, dst, target_id_reg, 0, 0, 0)
+    }
+    pub fn host_read_query(dst: u32, query_kind: u32, target_id_reg: u32) -> CtIrInst {
+        return CtIrInst.make(CTOP_HOST_READ_QUERY, dst, target_id_reg, query_kind, 0, 0)
+    }
+    pub fn host_emit_diagnostic(msg_off_reg: u32, msg_len: u32) -> CtIrInst {
+        return CtIrInst.make(CTOP_HOST_EMIT_DIAGNOSTIC, 0, msg_off_reg, msg_len, 0, 0)
+    }
+    pub fn host_emit_tokens(tok_off_reg: u32, tok_count: u32, hygiene_scope: i64) -> CtIrInst {
+        return CtIrInst.make(CTOP_HOST_EMIT_TOKENS, 0, tok_off_reg, tok_count, 0, hygiene_scope)
+    }
+    pub fn host_poll(cost: u32) -> CtIrInst {
+        return CtIrInst.make(CTOP_HOST_POLL, 0, cost, 0, 0, 0)
+    }
+    pub fn ret(val_reg: u32, val_tag: u32) -> CtIrInst {
+        return CtIrInst.make(CTOP_RETURN, val_reg, val_tag, 0, 0, 0)
+    }
+}
+
+pub struct CtIrFunc {
+    pub id: u32,
+    pub num_params: u32,
+    pub num_locals: u32,
+    pub insts: Vec[CtIrInst],
+}
+
+impl CtIrFunc {
+    pub fn new(id: u32, num_params: u32, num_locals: u32) -> CtIrFunc {
+        return CtIrFunc {
+            id: id,
+            num_params: num_params,
+            num_locals: num_locals,
+            insts: Vec[CtIrInst].new(),
+        }
+    }
+
+    pub fn push(mut self, inst: CtIrInst) -> void {
+        self.insts.push(inst)
+    }
+}
+
+pub struct CtIrProgram {
+    pub entry_fn_id: u32,
+    pub funcs: Vec[CtIrFunc],
+}
+
+impl CtIrProgram {
+    pub fn new(entry_fn_id: u32) -> CtIrProgram {
+        return CtIrProgram {
+            entry_fn_id: entry_fn_id,
+            funcs: Vec[CtIrFunc].new(),
+        }
+    }
+
+    pub fn add_func(mut self, move f: CtIrFunc) -> void {
+        self.funcs.push(move f)
+    }
+
+    pub fn find_func_index(self, fn_id: u32) -> Option[i64] {
+        let mut i: i64 = 0
+        while i < self.funcs.len() {
+            if self.funcs[i].id == fn_id {
+                return Some(i)
+            }
+            i += 1
+        }
+        return None
+    }
+}
+
+/// Deterministic mock/snapshot world entry for host metadata queries inside
+/// the sandboxed worker (zero host pointers!).
+pub struct CtHostQuerySnapshot {
+    pub kind: u32,      // 1=type_info, 2=ast_node, 3=attr, 4=query
+    pub sub_kind: u32,  // query_kind for kind==4
+    pub target_id: i64,
+    pub is_present: bool,
+    pub digest: i64,
+}
+
+impl CtHostQuerySnapshot {
+    pub fn lookup(
+        snaps: Vec[CtHostQuerySnapshot],
+        kind: u32,
+        sub_kind: u32,
+        target_id: i64,
+    ) -> (bool, i64) {
+        let mut i: i64 = 0
+        while i < snaps.len() {
+            let s = snaps[i]
+            if s.kind == kind && s.sub_kind == sub_kind && s.target_id == target_id {
+                return (s.is_present, if s.is_present { s.digest } else { 0 })
+            }
+            i += 1
+        }
+        return (false, 0)
+    }
+}
+
+/// Unified result returned by both `ct_ir_interpret` and live native `CtWorker`.
+/// Includes materialized token bytes, hygiene scopes, diagnostic records, and
+/// peak arena usage so zero host-owned outputs are lost when `CtHostState` drops.
+pub struct CtEvalTrace {
+    pub status: u32,
+    pub trap_detail: u32,
+    pub value_tag: u32,
+    pub value_bits: u64,
+    pub fuel_used: u64,
+    pub depth_peak: u32,
+    pub arena_peak_bytes: i64 = 0,
+    pub diag_count: u32,
+    pub diag_records: String = "",
+    pub emitted_tokens: u32,
+    pub emitted_token_payload: String = "",
+    pub emitted_hygiene_scopes: String = "",
+    pub read_set_digest: i64,
+}
+
+fn ct_hex_nibble(n: u8) -> String {
+    if n == 0 { return "0" }
+    if n == 1 { return "1" }
+    if n == 2 { return "2" }
+    if n == 3 { return "3" }
+    if n == 4 { return "4" }
+    if n == 5 { return "5" }
+    if n == 6 { return "6" }
+    if n == 7 { return "7" }
+    if n == 8 { return "8" }
+    if n == 9 { return "9" }
+    if n == 10 { return "a" }
+    if n == 11 { return "b" }
+    if n == 12 { return "c" }
+    if n == 13 { return "d" }
+    if n == 14 { return "e" }
+    return "f"
+}
+
+fn ct_u64_to_dec(v: u64) -> String {
+    if v == 0 { return "0" }
+    let mut n = v
+    let mut digits = Vec[u8].new()
+    while n > 0 {
+        digits.push(builtin.lossy_to[u8](48 + (n % 10)))
+        n = n / 10
+    }
+    let mut s = ""
+    let mut i = digits.len()
+    while i > 0 {
+        i -= 1
+        s = s + ct_hex_nibble(digits[i] - 48)
+    }
+    return s
+}
+
+/// Materialize exact bytes from every emitted token buffer & diagnostic span
+/// stored inside `hs` BEFORE `hs.drop()` destroys the invocation arena.
+pub fn ct_materialize_host_outputs(hs: CtHostState) -> (String, String, String) {
+    // 1. Diagnostics: "offset:len:hex_bytes" lines separated by ";"
+    let mut diag_out = ""
+    let mut di: i64 = 0
+    while di < hs.emitted_diag_spans.len() {
+        if di > 0 { diag_out = diag_out + ";" }
+        let sp = hs.emitted_diag_spans.index_get(di)
+        diag_out = diag_out + ct_u64_to_dec(builtin.to[u64](sp.offset))
+            + ":" + ct_u64_to_dec(builtin.to[u64](sp.len)) + ":"
+        let mut bi: i64 = 0
+        while bi < builtin.to[i64](sp.len) {
+            let b = hs.arena.read_byte(sp, bi) catch { 0 }
+            diag_out = diag_out + ct_hex_nibble(b >> 4) + ct_hex_nibble(b & 15)
+            bi += 1
+        }
+        di += 1
+    }
+
+    // 2. Emitted token payloads & hygiene scopes (preserving every buffer separately).
+    let mut tok_payload = ""
+    let mut tok_hygiene = ""
+    let mut ti: i64 = 0
+    while ti < hs.emitted_token_bufs.len() {
+        if ti > 0 {
+            tok_payload = tok_payload + ";"
+            tok_hygiene = tok_hygiene + ","
+        }
+        let tb = hs.emitted_token_bufs.index_get(ti)
+        tok_hygiene = tok_hygiene + ct_u64_to_dec(tb.hygiene_scope)
+        tok_payload = tok_payload + ct_u64_to_dec(builtin.to[u64](tb.count)) + ":"
+        let mut bi: i64 = 0
+        while bi < builtin.to[i64](tb.data_span.len) {
+            let b = hs.arena.read_byte(tb.data_span, bi) catch { 0 }
+            tok_payload = tok_payload + ct_hex_nibble(b >> 4) + ct_hex_nibble(b & 15)
+            bi += 1
+        }
+        ti += 1
+    }
+    return (diag_out, tok_payload, tok_hygiene)
+}
+
+// ---------- Exact Binary Wire Codec (CTIR v1) ----------
+
+fn ir_push_u32(mut out: Vec[u8], v: u32) -> void {
+    out.push(builtin.lossy_to[u8](v & 0xFF))
+    out.push(builtin.lossy_to[u8]((v >> 8) & 0xFF))
+    out.push(builtin.lossy_to[u8]((v >> 16) & 0xFF))
+    out.push(builtin.lossy_to[u8]((v >> 24) & 0xFF))
+}
+
+fn ir_push_u64(mut out: Vec[u8], v: u64) -> void {
+    ir_push_u32(out, builtin.lossy_to[u32](v & 0xFFFFFFFF))
+    ir_push_u32(out, builtin.lossy_to[u32](v >> 32))
+}
+
+fn ir_read_u32(buf: Vec[u8], off: i64) -> Result[u32, String] {
+    if off < 0 || off + 4 > buf.len() { return Err("CTIR truncated u32") }
+    let b0 = builtin.to[u32](buf[off])
+    let b1 = builtin.to[u32](buf[off + 1])
+    let b2 = builtin.to[u32](buf[off + 2])
+    let b3 = builtin.to[u32](buf[off + 3])
+    return Ok(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+}
+
+fn ir_read_u64(buf: Vec[u8], off: i64) -> Result[u64, String] {
+    let lo = builtin.to[u64](ir_read_u32(buf, off)?)
+    let hi = builtin.to[u64](ir_read_u32(buf, off + 4)?)
+    return Ok(lo | (hi << 32))
+}
+
+pub fn ct_ir_encode(prog: CtIrProgram) -> Vec[u8] {
+    let mut out = Vec[u8].new()
+    ir_push_u32(out, CT_IR_WIRE_MAGIC)
+    ir_push_u32(out, CT_IR_WIRE_VERSION)
+    ir_push_u32(out, prog.entry_fn_id)
+    ir_push_u32(out, builtin.lossy_to[u32](prog.funcs.len()))
+    let mut fi: i64 = 0
+    while fi < prog.funcs.len() {
+        ir_push_u32(out, prog.funcs[fi].id)
+        ir_push_u32(out, prog.funcs[fi].num_params)
+        ir_push_u32(out, prog.funcs[fi].num_locals)
+        let ninsts = prog.funcs[fi].insts.len()
+        ir_push_u32(out, builtin.lossy_to[u32](ninsts))
+        let mut ii: i64 = 0
+        while ii < ninsts {
+            let ins = prog.funcs[fi].insts[ii]
+            ir_push_u32(out, ins.op)
+            ir_push_u32(out, ins.dst)
+            ir_push_u32(out, ins.a)
+            ir_push_u32(out, ins.b)
+            ir_push_u32(out, ins.c)
+            ir_push_u64(out, builtin.bitcast[u64](ins.imm))
+            ii += 1
+        }
+        fi += 1
+    }
+    return out
+}
+
+pub fn ct_ir_decode(buf: Vec[u8]) -> Result[CtIrProgram, String] {
+    let magic = ir_read_u32(buf, 0)?
+    if magic != CT_IR_WIRE_MAGIC { return Err("CTIR bad magic") }
+    let ver = ir_read_u32(buf, 4)?
+    if ver != CT_IR_WIRE_VERSION { return Err("CTIR unsupported version") }
+    let entry_id = ir_read_u32(buf, 8)?
+    let nfuncs = ir_read_u32(buf, 12)?
+    let mut pos: i64 = 16
+    let mut prog = CtIrProgram.new(entry_id)
+    let mut fi: u32 = 0
+    while fi < nfuncs {
+        let fid = ir_read_u32(buf, pos)?; pos += 4
+        let nparams = ir_read_u32(buf, pos)?; pos += 4
+        let nlocals = ir_read_u32(buf, pos)?; pos += 4
+        let ninsts = ir_read_u32(buf, pos)?; pos += 4
+        if nlocals > CT_MAX_LOCALS || nparams > CT_MAX_ARGS {
+            return Err("CTIR func limits exceeded")
+        }
+        let mut f = CtIrFunc.new(fid, nparams, nlocals)
+        let mut ii: u32 = 0
+        while ii < ninsts {
+            let op = ir_read_u32(buf, pos)?; pos += 4
+            let dst = ir_read_u32(buf, pos)?; pos += 4
+            let a = ir_read_u32(buf, pos)?; pos += 4
+            let b = ir_read_u32(buf, pos)?; pos += 4
+            let c = ir_read_u32(buf, pos)?; pos += 4
+            let imm_u = ir_read_u64(buf, pos)?; pos += 8
+            f.push(CtIrInst.make(op, dst, a, b, c, builtin.bitcast[i64](imm_u)))
+            ii += 1
+        }
+        prog.add_func(move f)
+        fi += 1
+    }
+    return Ok(prog)
+}
+
+// ---------- Authoritative Semantic Fuel Cost Helper ----------
+
+pub fn ct_op_fuel_cost(inst: CtIrInst, sched: CtFuelSchedule) -> u64 {
+    let op = inst.op
+    if op == CTOP_NOP || op == CTOP_LABEL { return 0 }
+    if op == CTOP_CONST_I64 || op == CTOP_LOAD_ARG || op == CTOP_MOVE { return sched.cost_arith }
+    if op >= CTOP_ADD_CHECKED && op <= CTOP_CMP { return sched.cost_arith }
+    if op == CTOP_JUMP || op == CTOP_BRANCH_IF { return sched.cost_branch }
+    if op == CTOP_CALL { return sched.cost_call }
+    if op == CTOP_ASSERT { return sched.cost_arith }
+    if op == CTOP_ARENA_ALLOC { return sched.cost_mem_write }
+    if op == CTOP_ARENA_STORE_I64 { return sched.cost_mem_write }
+    if op == CTOP_ARENA_LOAD_I64 { return sched.cost_mem_read }
+    if op >= CTOP_HOST_READ_TYPE_INFO && op <= CTOP_HOST_READ_QUERY { return sched.cost_host_query }
+    if op == CTOP_HOST_EMIT_DIAGNOSTIC || op == CTOP_HOST_EMIT_TOKENS { return sched.cost_emit_token }
+    if op == CTOP_HOST_POLL { return builtin.to[u64](inst.a) }
+    if op == CTOP_RETURN { return 0 }
+    return sched.cost_arith
+}
+
+// ---------- Authoritative Interpreter ----------
+
+fn i64_add_checked(a: i64, b: i64) -> (bool, i64) {
+    let r = a.wrapping_add(b)
+    // Signed overflow iff operands have same sign and result has opposite sign.
+    let overflow = ((a ^ r) & (b ^ r)) < 0
+    return (overflow, r)
+}
+
+fn i64_sub_checked(a: i64, b: i64) -> (bool, i64) {
+    let r = a.wrapping_sub(b)
+    // Signed overflow iff operands have opposite signs and result disagrees with a.
+    let overflow = ((a ^ b) & (a ^ r)) < 0
+    return (overflow, r)
+}
+
+fn i64_mul_checked(a: i64, b: i64) -> (bool, i64) {
+    let min_i64: i64 = -9223372036854775807 - 1
+    if a == 0 || b == 0 { return (false, 0) }
+    if (a == min_i64 && b == -1) || (a == -1 && b == min_i64) {
+        return (true, 0)
+    }
+    let r = a.wrapping_mul(b)
+    if (r / b) != a {
+        return (true, 0)
+    }
+    return (false, r)
+}
+
+fn i32_sext(v: i64) -> i64 {
+    let w = builtin.lossy_to[i32](v & 0xFFFFFFFF)
+    return builtin.to[i64](w)
+}
+
+fn i32_add_checked(a: i64, b: i64) -> (bool, i64) {
+    let sa = i32_sext(a)
+    let sb = i32_sext(b)
+    let r = sa.wrapping_add(sb)
+    if r < -2147483648 || r > 2147483647 {
+        return (true, 0)
+    }
+    return (false, r)
+}
+
+fn i32_sub_checked(a: i64, b: i64) -> (bool, i64) {
+    let sa = i32_sext(a)
+    let sb = i32_sext(b)
+    let r = sa.wrapping_sub(sb)
+    if r < -2147483648 || r > 2147483647 {
+        return (true, 0)
+    }
+    return (false, r)
+}
+
+fn i32_mul_checked(a: i64, b: i64) -> (bool, i64) {
+    let sa = i32_sext(a)
+    let sb = i32_sext(b)
+    let r = sa.wrapping_mul(sb)
+    if r < -2147483648 || r > 2147483647 {
+        return (true, 0)
+    }
+    return (false, r)
+}
+
+fn eval_cmp(cond: u32, a: i64, b: i64) -> i64 {
+    let ua = builtin.bitcast[u64](a)
+    let ub = builtin.bitcast[u64](b)
+    let ok = if cond == CTCMP_EQ { a == b }
+        else if cond == CTCMP_NE { a != b }
+        else if cond == CTCMP_LT_S { a < b }
+        else if cond == CTCMP_LE_S { a <= b }
+        else if cond == CTCMP_GT_S { a > b }
+        else if cond == CTCMP_GE_S { a >= b }
+        else if cond == CTCMP_LT_U { ua < ub }
+        else if cond == CTCMP_LE_U { ua <= ub }
+        else if cond == CTCMP_GT_U { ua > ub }
+        else if cond == CTCMP_GE_U { ua >= ub }
+        else { false }
+    return if ok { 1 } else { 0 }
+}
+
+fn find_label_pc(insts: []CtIrInst, label_id: u32) -> i64 {
+    let mut i: i64 = 0
+    while i < insts.len() {
+        let ins = insts[i]
+        if ins.op == CTOP_LABEL && ins.dst == label_id {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn interpret_frame(
+    prog: CtIrProgram,
+    fn_id: u32,
+    args: Vec[i64],
+    mut hs: CtHostState,
+    snaps: Vec[CtHostQuerySnapshot],
+    sched: CtFuelSchedule,
+    cur_depth: u32,
+    mut peak_depth: Vec[u32],
+) -> (u32, u32, u32, u64) {
+    // (status, trap_detail, value_tag, value_bits)
+    if hs.depth_remaining == 0 {
+        return (CT_STATUS_DEPTH_EXCEEDED, CT_TRAP_NONE, CT_VAL_UNIT, 0)
+    }
+    hs.depth_remaining -= 1
+    let d = cur_depth + 1
+    if d > peak_depth[0] {
+        peak_depth.set(0, d)
+    }
+
+    let Some(fi) = prog.find_func_index(fn_id) else {
+        hs.depth_remaining += 1
+        return (CT_STATUS_SEMANTIC_TRAP, CT_TRAP_BAD_CALL, CT_VAL_UNIT, 0)
+    }
+    let insts = prog.funcs[fi].insts.as_slice()
+    let mut locals = Vec[i64].with_capacity(builtin.to[i64](CT_MAX_LOCALS))
+    let mut li: u32 = 0
+    while li < CT_MAX_LOCALS {
+        locals.push(0)
+        li += 1
+    }
+
+    let mut pc: i64 = 0
+    let min_i64: i64 = -9223372036854775807 - 1
+    while pc < insts.len() {
+        let ins = insts[pc]
+        let cost = ct_op_fuel_cost(ins, sched)
+        if cost > 0 {
+            if cost > hs.fuel_remaining {
+                hs.fuel_remaining = 0
+                hs.depth_remaining += 1
+                return (CT_STATUS_FUEL_EXHAUSTED, CT_TRAP_NONE, CT_VAL_UNIT, 0)
+            }
+            hs.fuel_remaining -= cost
+        }
+
+        let op = ins.op
+        if op == CTOP_NOP || op == CTOP_LABEL {
+            pc += 1
+        } else if op == CTOP_CONST_I64 {
+            locals.set(builtin.to[i64](ins.dst), ins.imm)
+            pc += 1
+        } else if op == CTOP_LOAD_ARG {
+            let ai = builtin.to[i64](ins.a)
+            let v = if ai < args.len() { args[ai] } else { 0 }
+            locals.set(builtin.to[i64](ins.dst), v)
+            pc += 1
+        } else if op == CTOP_MOVE {
+            locals.set(builtin.to[i64](ins.dst), locals[builtin.to[i64](ins.a)])
+            pc += 1
+        } else if op == CTOP_ADD_CHECKED {
+            let (ov, r) = i64_add_checked(locals[builtin.to[i64](ins.a)], locals[builtin.to[i64](ins.b)])
+            if ov { hs.depth_remaining += 1; return (CT_STATUS_SEMANTIC_TRAP, CT_TRAP_OVERFLOW, CT_VAL_UNIT, 0) }
+            locals.set(builtin.to[i64](ins.dst), r)
+            pc += 1
+        } else if op == CTOP_SUB_CHECKED {
+            let (ov, r) = i64_sub_checked(locals[builtin.to[i64](ins.a)], locals[builtin.to[i64](ins.b)])
+            if ov { hs.depth_remaining += 1; return (CT_STATUS_SEMANTIC_TRAP, CT_TRAP_OVERFLOW, CT_VAL_UNIT, 0) }
+            locals.set(builtin.to[i64](ins.dst), r)
+            pc += 1
+        } else if op == CTOP_MUL_CHECKED {
+            let (ov, r) = i64_mul_checked(locals[builtin.to[i64](ins.a)], locals[builtin.to[i64](ins.b)])
+            if ov { hs.depth_remaining += 1; return (CT_STATUS_SEMANTIC_TRAP, CT_TRAP_OVERFLOW, CT_VAL_UNIT, 0) }
+            locals.set(builtin.to[i64](ins.dst), r)
+            pc += 1
+        } else if op == CTOP_ADD_WRAP {
+            let r = locals[builtin.to[i64](ins.a)].wrapping_add(locals[builtin.to[i64](ins.b)])
+            locals.set(builtin.to[i64](ins.dst), r)
+            pc += 1
+        } else if op == CTOP_SUB_WRAP {
+            let r = locals[builtin.to[i64](ins.a)].wrapping_sub(locals[builtin.to[i64](ins.b)])
+            locals.set(builtin.to[i64](ins.dst), r)
+            pc += 1
+        } else if op == CTOP_MUL_WRAP {
+            let r = locals[builtin.to[i64](ins.a)].wrapping_mul(locals[builtin.to[i64](ins.b)])
+            locals.set(builtin.to[i64](ins.dst), r)
+            pc += 1
+        } else if op == CTOP_ADD_I32_CHECKED {
+            let (ov, r) = i32_add_checked(locals[builtin.to[i64](ins.a)], locals[builtin.to[i64](ins.b)])
+            if ov { hs.depth_remaining += 1; return (CT_STATUS_SEMANTIC_TRAP, CT_TRAP_OVERFLOW, CT_VAL_UNIT, 0) }
+            locals.set(builtin.to[i64](ins.dst), r)
+            pc += 1
+        } else if op == CTOP_SUB_I32_CHECKED {
+            let (ov, r) = i32_sub_checked(locals[builtin.to[i64](ins.a)], locals[builtin.to[i64](ins.b)])
+            if ov { hs.depth_remaining += 1; return (CT_STATUS_SEMANTIC_TRAP, CT_TRAP_OVERFLOW, CT_VAL_UNIT, 0) }
+            locals.set(builtin.to[i64](ins.dst), r)
+            pc += 1
+        } else if op == CTOP_MUL_I32_CHECKED {
+            let (ov, r) = i32_mul_checked(locals[builtin.to[i64](ins.a)], locals[builtin.to[i64](ins.b)])
+            if ov { hs.depth_remaining += 1; return (CT_STATUS_SEMANTIC_TRAP, CT_TRAP_OVERFLOW, CT_VAL_UNIT, 0) }
+            locals.set(builtin.to[i64](ins.dst), r)
+            pc += 1
+        } else if op == CTOP_DIV_SIGNED {
+            let va = locals[builtin.to[i64](ins.a)]
+            let vb = locals[builtin.to[i64](ins.b)]
+            if vb == 0 { hs.depth_remaining += 1; return (CT_STATUS_SEMANTIC_TRAP, CT_TRAP_DIV_ZERO, CT_VAL_UNIT, 0) }
+            if va == min_i64 && vb == -1 { hs.depth_remaining += 1; return (CT_STATUS_SEMANTIC_TRAP, CT_TRAP_OVERFLOW, CT_VAL_UNIT, 0) }
+            locals.set(builtin.to[i64](ins.dst), va / vb)
+            pc += 1
+        } else if op == CTOP_REM_SIGNED {
+            let va = locals[builtin.to[i64](ins.a)]
+            let vb = locals[builtin.to[i64](ins.b)]
+            if vb == 0 { hs.depth_remaining += 1; return (CT_STATUS_SEMANTIC_TRAP, CT_TRAP_DIV_ZERO, CT_VAL_UNIT, 0) }
+            if va == min_i64 && vb == -1 {
+                locals.set(builtin.to[i64](ins.dst), 0)
+            } else {
+                locals.set(builtin.to[i64](ins.dst), va % vb)
+            }
+            pc += 1
+        } else if op == CTOP_DIV_UNSIGNED {
+            let ua = builtin.bitcast[u64](locals[builtin.to[i64](ins.a)])
+            let ub = builtin.bitcast[u64](locals[builtin.to[i64](ins.b)])
+            if ub == 0 { hs.depth_remaining += 1; return (CT_STATUS_SEMANTIC_TRAP, CT_TRAP_DIV_ZERO, CT_VAL_UNIT, 0) }
+            locals.set(builtin.to[i64](ins.dst), builtin.bitcast[i64](ua / ub))
+            pc += 1
+        } else if op == CTOP_REM_UNSIGNED {
+            let ua = builtin.bitcast[u64](locals[builtin.to[i64](ins.a)])
+            let ub = builtin.bitcast[u64](locals[builtin.to[i64](ins.b)])
+            if ub == 0 { hs.depth_remaining += 1; return (CT_STATUS_SEMANTIC_TRAP, CT_TRAP_DIV_ZERO, CT_VAL_UNIT, 0) }
+            locals.set(builtin.to[i64](ins.dst), builtin.bitcast[i64](ua % ub))
+            pc += 1
+        } else if op == CTOP_BIT_AND {
+            locals.set(builtin.to[i64](ins.dst), locals[builtin.to[i64](ins.a)] & locals[builtin.to[i64](ins.b)])
+            pc += 1
+        } else if op == CTOP_BIT_OR {
+            locals.set(builtin.to[i64](ins.dst), locals[builtin.to[i64](ins.a)] | locals[builtin.to[i64](ins.b)])
+            pc += 1
+        } else if op == CTOP_BIT_XOR {
+            locals.set(builtin.to[i64](ins.dst), locals[builtin.to[i64](ins.a)] ^ locals[builtin.to[i64](ins.b)])
+            pc += 1
+        } else if op == CTOP_SHL {
+            let sh = builtin.bitcast[u64](locals[builtin.to[i64](ins.b)]) & 63
+            let ua = builtin.bitcast[u64](locals[builtin.to[i64](ins.a)])
+            locals.set(builtin.to[i64](ins.dst), builtin.bitcast[i64](ua << sh))
+            pc += 1
+        } else if op == CTOP_SHR_U {
+            let sh = builtin.bitcast[u64](locals[builtin.to[i64](ins.b)]) & 63
+            let ua = builtin.bitcast[u64](locals[builtin.to[i64](ins.a)])
+            locals.set(builtin.to[i64](ins.dst), builtin.bitcast[i64](ua >> sh))
+            pc += 1
+        } else if op == CTOP_SHR_S {
+            let sh = builtin.bitcast[u64](locals[builtin.to[i64](ins.b)]) & 63
+            let sa = locals[builtin.to[i64](ins.a)]
+            locals.set(builtin.to[i64](ins.dst), sa >> builtin.bitcast[i64](sh))
+            pc += 1
+        } else if op == CTOP_NEG {
+            let va = locals[builtin.to[i64](ins.a)]
+            locals.set(builtin.to[i64](ins.dst), (0 as i64).wrapping_sub(va))
+            pc += 1
+        } else if op == CTOP_BIT_NOT {
+            locals.set(builtin.to[i64](ins.dst), locals[builtin.to[i64](ins.a)] ^ -1)
+            pc += 1
+        } else if op == CTOP_CMP {
+            let r = eval_cmp(ins.c, locals[builtin.to[i64](ins.a)], locals[builtin.to[i64](ins.b)])
+            locals.set(builtin.to[i64](ins.dst), r)
+            pc += 1
+        } else if op == CTOP_JUMP {
+            let target = find_label_pc(insts, ins.dst)
+            if target < 0 { hs.depth_remaining += 1; return (CT_STATUS_SEMANTIC_TRAP, CT_TRAP_BAD_CALL, CT_VAL_UNIT, 0) }
+            pc = target
+        } else if op == CTOP_BRANCH_IF {
+            let cv = locals[builtin.to[i64](ins.a)]
+            if cv != 0 {
+                let target = find_label_pc(insts, ins.dst)
+                if target < 0 { hs.depth_remaining += 1; return (CT_STATUS_SEMANTIC_TRAP, CT_TRAP_BAD_CALL, CT_VAL_UNIT, 0) }
+                pc = target
+            } else {
+                pc += 1
+            }
+        } else if op == CTOP_CALL {
+            let callee_id = builtin.lossy_to[u32](builtin.bitcast[u64](ins.imm) & 0xFFFFFFFF)
+            let mut cargs = Vec[i64].new()
+            cargs.push(locals[builtin.to[i64](ins.a)])
+            cargs.push(locals[builtin.to[i64](ins.b)])
+            cargs.push(locals[builtin.to[i64](ins.c)])
+            cargs.push(0)
+            let (st, td, vt, vb) = interpret_frame(prog, callee_id, cargs, hs, snaps, sched, d, peak_depth)
+            if st != CT_STATUS_SUCCESS {
+                hs.depth_remaining += 1
+                return (st, td, vt, vb)
+            }
+            locals.set(builtin.to[i64](ins.dst), builtin.bitcast[i64](vb))
+            pc += 1
+        } else if op == CTOP_ASSERT {
+            let cv = locals[builtin.to[i64](ins.a)]
+            if cv == 0 {
+                hs.depth_remaining += 1
+                return (CT_STATUS_SEMANTIC_TRAP, ins.dst, CT_VAL_UNIT, 0)
+            }
+            pc += 1
+        } else if op == CTOP_ARENA_ALLOC {
+            let sz = locals[builtin.to[i64](ins.a)]
+            let align = builtin.to[i64](if ins.b > 0 { ins.b } else { 8 })
+            let sp = hs.svc_arena_alloc(sz, align) catch |s| {
+                hs.depth_remaining += 1
+                return (s.code, CT_TRAP_NONE, CT_VAL_UNIT, 0)
+            }
+            locals.set(builtin.to[i64](ins.dst), builtin.to[i64](sp.offset))
+            pc += 1
+        } else if op == CTOP_ARENA_STORE_I64 {
+            let off = locals[builtin.to[i64](ins.a)]
+            let val = locals[builtin.to[i64](ins.b)]
+            if off < 0 || (off % 8) != 0 || off > hs.arena.capacity_bytes() - 8 {
+                hs.depth_remaining += 1
+                return (CT_STATUS_SEMANTIC_TRAP, CT_TRAP_ARENA_OOB, CT_VAL_UNIT, 0)
+            }
+            if off + 8 > hs.arena.used_bytes() {
+                hs.depth_remaining += 1
+                return (CT_STATUS_SEMANTIC_TRAP, CT_TRAP_ARENA_OOB, CT_VAL_UNIT, 0)
+            }
+            let addr = builtin.bitcast[i64](hs.arena.base_addr()) + off
+            unsafe { ptr_store[i64](addr, 0, val) }
+            pc += 1
+        } else if op == CTOP_ARENA_LOAD_I64 {
+            let off = locals[builtin.to[i64](ins.a)]
+            if off < 0 || (off % 8) != 0 || off > hs.arena.capacity_bytes() - 8 {
+                hs.depth_remaining += 1
+                return (CT_STATUS_SEMANTIC_TRAP, CT_TRAP_ARENA_OOB, CT_VAL_UNIT, 0)
+            }
+            if off + 8 > hs.arena.used_bytes() {
+                hs.depth_remaining += 1
+                return (CT_STATUS_SEMANTIC_TRAP, CT_TRAP_ARENA_OOB, CT_VAL_UNIT, 0)
+            }
+            let addr = builtin.bitcast[i64](hs.arena.base_addr()) + off
+            let v = unsafe { ptr_load[i64](addr, 0) }
+            locals.set(builtin.to[i64](ins.dst), v)
+            pc += 1
+        } else if op == CTOP_HOST_READ_TYPE_INFO {
+            let tid = locals[builtin.to[i64](ins.a)]
+            let (found, dg) = CtHostQuerySnapshot.lookup(snaps, 1, 0, tid)
+            let _h = hs.svc_read_type_info(tid, found, dg) catch |s| {
+                hs.depth_remaining += 1
+                return (s.code, CT_TRAP_NONE, CT_VAL_UNIT, 0)
+            }
+            locals.set(builtin.to[i64](ins.dst), if found { dg } else { 0 })
+            pc += 1
+        } else if op == CTOP_HOST_READ_AST_NODE {
+            let nid = locals[builtin.to[i64](ins.a)]
+            let (found, dg) = CtHostQuerySnapshot.lookup(snaps, 2, 0, nid)
+            let _h = hs.svc_read_ast_node(nid, found, dg) catch |s| {
+                hs.depth_remaining += 1
+                return (s.code, CT_TRAP_NONE, CT_VAL_UNIT, 0)
+            }
+            locals.set(builtin.to[i64](ins.dst), if found { dg } else { 0 })
+            pc += 1
+        } else if op == CTOP_HOST_READ_ATTR {
+            let aid = locals[builtin.to[i64](ins.a)]
+            let (found, dg) = CtHostQuerySnapshot.lookup(snaps, 3, 0, aid)
+            let present = hs.svc_read_attr(aid, found, dg) catch |s| {
+                hs.depth_remaining += 1
+                return (s.code, CT_TRAP_NONE, CT_VAL_UNIT, 0)
+            }
+            locals.set(builtin.to[i64](ins.dst), if present { dg } else { 0 })
+            pc += 1
+        } else if op == CTOP_HOST_READ_TARGET_LAYOUT {
+            let tid = locals[builtin.to[i64](ins.a)]
+            let dg = hs.svc_read_target_layout(tid) catch |s| {
+                hs.depth_remaining += 1
+                return (s.code, CT_TRAP_NONE, CT_VAL_UNIT, 0)
+            }
+            locals.set(builtin.to[i64](ins.dst), dg)
+            pc += 1
+        } else if op == CTOP_HOST_READ_QUERY {
+            let tid = locals[builtin.to[i64](ins.a)]
+            let qk = ins.b
+            let (found, dg) = CtHostQuerySnapshot.lookup(snaps, 4, qk, tid)
+            let opt = hs.svc_read_query(qk, tid, found, dg) catch |s| {
+                hs.depth_remaining += 1
+                return (s.code, CT_TRAP_NONE, CT_VAL_UNIT, 0)
+            }
+            let out_v = match opt { Some(v) => v, None => 0 }
+            locals.set(builtin.to[i64](ins.dst), out_v)
+            pc += 1
+        } else if op == CTOP_HOST_EMIT_DIAGNOSTIC {
+            let off_i = locals[builtin.to[i64](ins.a)]
+            if off_i < 0 || off_i > 4294967295 {
+                hs.depth_remaining += 1
+                return (CT_STATUS_SEMANTIC_TRAP, CT_TRAP_ARENA_OOB, CT_VAL_UNIT, 0)
+            }
+            let st = hs.svc_emit_diagnostic(CtSpan.new(builtin.lossy_to[u32](off_i), ins.b))
+            if !st.is_ok() {
+                hs.depth_remaining += 1
+                return (st.code, CT_TRAP_NONE, CT_VAL_UNIT, 0)
+            }
+            pc += 1
+        } else if op == CTOP_HOST_EMIT_TOKENS {
+            let off_i = locals[builtin.to[i64](ins.a)]
+            if off_i < 0 || off_i > 4294967295 {
+                hs.depth_remaining += 1
+                return (CT_STATUS_SEMANTIC_TRAP, CT_TRAP_ARENA_OOB, CT_VAL_UNIT, 0)
+            }
+            let st = hs.svc_emit_tokens(
+                CtSpan.new(builtin.lossy_to[u32](off_i), ins.b * 4),
+                ins.b,
+                builtin.bitcast[u64](ins.imm),
+            )
+            if !st.is_ok() {
+                hs.depth_remaining += 1
+                return (st.code, CT_TRAP_NONE, CT_VAL_UNIT, 0)
+            }
+            pc += 1
+        } else if op == CTOP_HOST_POLL {
+            // Fuel already charged above via `ct_op_fuel_cost`; check cancellation only here.
+            if hs.cancelled {
+                hs.depth_remaining += 1
+                return (5, CT_TRAP_NONE, CT_VAL_UNIT, 0)
+            }
+            pc += 1
+        } else if op == CTOP_RETURN {
+            let v = locals[builtin.to[i64](ins.dst)]
+            hs.depth_remaining += 1
+            return (CT_STATUS_SUCCESS, CT_TRAP_NONE, ins.a, builtin.bitcast[u64](v))
+        } else {
+            hs.depth_remaining += 1
+            return (CT_STATUS_SEMANTIC_TRAP, CT_TRAP_BAD_CALL, CT_VAL_UNIT, 0)
+        }
+    }
+
+    hs.depth_remaining += 1
+    return (CT_STATUS_SUCCESS, CT_TRAP_NONE, CT_VAL_UNIT, 0)
+}
+
+/// Authoritative reference interpreter execution of a `CtIrProgram`.
+pub fn ct_ir_interpret(
+    prog: CtIrProgram,
+    args: Vec[i64],
+    mut hs: CtHostState,
+    snaps: Vec[CtHostQuerySnapshot],
+    sched: CtFuelSchedule,
+) -> CtEvalTrace {
+    let initial_fuel = hs.fuel_remaining
+    let mut peak = Vec[u32].new()
+    peak.push(0)
+    let (st, td, vt, vb) = interpret_frame(prog, prog.entry_fn_id, args, hs, snaps, sched, 0, peak)
+    let used = initial_fuel - hs.fuel_remaining
+    let (diag_recs, tok_payload, tok_hygiene) = ct_materialize_host_outputs(hs)
+    return CtEvalTrace {
+        status: st,
+        trap_detail: td,
+        value_tag: vt,
+        value_bits: vb,
+        fuel_used: used,
+        depth_peak: peak[0],
+        arena_peak_bytes: hs.arena.peak_bytes(),
+        diag_count: hs.diag_sink.emitted_count,
+        diag_records: diag_recs,
+        emitted_tokens: hs.emitted_tokens,
+        emitted_token_payload: tok_payload,
+        emitted_hygiene_scopes: tok_hygiene,
+        read_set_digest: hs.read_set.digest(),
+    }
+}

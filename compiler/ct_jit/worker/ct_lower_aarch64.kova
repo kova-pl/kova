@@ -1,0 +1,917 @@
+//! CTJIT-6..12: Pure L1 AArch64 (AAPCS64) checked native lowering for CT-IR.
+//!
+//! Built strictly on `x.isa` L1 pure value encoders (`a64_enc_*`) and `fixup.kova`
+//! (`fixup_a64_b26`, `fixup_a64_b19`).
+//! ZERO `exec_mem`, ZERO `linker`, ZERO `kova_sandbox`, ZERO `sigsetjmp`/`longjmp`.
+//!
+//! Calling convention:
+//!   CtEntry(ctx: *mut CtRuntimeCtx, args: *const i64, output: *mut CtOutput) -> u32
+//!
+//! Exact `CtRuntimeCtx` offsets (starts with ABI v1 64-byte `CtContext`):
+//!   +16: host_vtable_ptr (*const CtHostVtable, 96B)
+//!   +24: arena_base (u64)
+//!   +32: arena_capacity (u32)
+//!   +48: fuel_remaining (u64)
+//!   +56: depth_remaining (u32)
+//!   +60: flags (low16=cur_depth, high16=peak_depth)
+//!   +64: arena_used (u64, updated by host slot_arena_alloc trampoline)
+package ct_jit_worker
+
+import comptime.contract.{CtFuelSchedule}
+import ct_jit.host_abi.{
+    CT_STATUS_SUCCESS,
+    CT_STATUS_SEMANTIC_TRAP,
+    CT_STATUS_FUEL_EXHAUSTED,
+    CT_STATUS_DEPTH_EXCEEDED,
+}
+import ct_jit.ct_ir.{
+    CtIrFunc,
+    CtIrInst,
+    CtIrProgram,
+    CT_MAX_LOCALS,
+    CT_MAX_ARGS,
+    CT_TRAP_NONE,
+    CT_TRAP_OVERFLOW,
+    CT_TRAP_DIV_ZERO,
+    CT_TRAP_ARENA_OOB,
+    CT_TRAP_BAD_CALL,
+    CTOP_NOP,
+    CTOP_CONST_I64,
+    CTOP_LOAD_ARG,
+    CTOP_MOVE,
+    CTOP_ADD_CHECKED,
+    CTOP_SUB_CHECKED,
+    CTOP_MUL_CHECKED,
+    CTOP_ADD_WRAP,
+    CTOP_SUB_WRAP,
+    CTOP_MUL_WRAP,
+    CTOP_ADD_I32_CHECKED,
+    CTOP_SUB_I32_CHECKED,
+    CTOP_MUL_I32_CHECKED,
+    CTOP_DIV_SIGNED,
+    CTOP_REM_SIGNED,
+    CTOP_DIV_UNSIGNED,
+    CTOP_REM_UNSIGNED,
+    CTOP_BIT_AND,
+    CTOP_BIT_OR,
+    CTOP_BIT_XOR,
+    CTOP_SHL,
+    CTOP_SHR_U,
+    CTOP_SHR_S,
+    CTOP_NEG,
+    CTOP_BIT_NOT,
+    CTOP_CMP,
+    CTOP_LABEL,
+    CTOP_JUMP,
+    CTOP_BRANCH_IF,
+    CTOP_CALL,
+    CTOP_ASSERT,
+    CTOP_ARENA_ALLOC,
+    CTOP_ARENA_STORE_I64,
+    CTOP_ARENA_LOAD_I64,
+    CTOP_HOST_READ_TYPE_INFO,
+    CTOP_HOST_READ_AST_NODE,
+    CTOP_HOST_READ_ATTR,
+    CTOP_HOST_READ_TARGET_LAYOUT,
+    CTOP_HOST_READ_QUERY,
+    CTOP_HOST_EMIT_DIAGNOSTIC,
+    CTOP_HOST_EMIT_TOKENS,
+    CTOP_HOST_POLL,
+    CTOP_RETURN,
+    CTCMP_EQ,
+    CTCMP_NE,
+    CTCMP_LT_S,
+    CTCMP_LE_S,
+    CTCMP_GT_S,
+    CTCMP_GE_S,
+    CTCMP_LT_U,
+    CTCMP_LE_U,
+    CTCMP_GT_U,
+    CTCMP_GE_U,
+    ct_op_fuel_cost,
+}
+import x.isa.{
+    Cond,
+    SP,
+    X0, X1, X2, X3, X9, X10, X11, X12, X13, X14, X16,
+    X19, X20, X21, X22, X23, X24, X25, X26, X29, X30, XZR,
+    W0, W1, W9, W10, W11, W12, WZR,
+    a64_enc_add,
+    a64_enc_add_imm,
+    a64_enc_adds,
+    a64_enc_and,
+    a64_enc_asr,
+    a64_enc_asr_imm,
+    a64_enc_b_cond_placeholder,
+    a64_enc_b_placeholder,
+    a64_enc_bl_placeholder,
+    a64_enc_blr,
+    a64_enc_cbnz_placeholder,
+    a64_enc_cbz_placeholder,
+    a64_enc_cmp,
+    a64_enc_cmp_imm,
+    a64_enc_cset,
+    a64_enc_eor,
+    a64_enc_ldp_post,
+    a64_enc_ldr,
+    a64_enc_lsl,
+    a64_enc_lsr,
+    a64_enc_mov_imm64_plan,
+    a64_enc_mov_reg,
+    a64_enc_msub,
+    a64_enc_mul,
+    a64_enc_mvn,
+    a64_enc_neg,
+    a64_enc_nop,
+    a64_enc_orr,
+    a64_enc_ret,
+    a64_enc_sdiv,
+    a64_enc_smulh,
+    a64_enc_stp_pre,
+    a64_enc_str,
+    a64_enc_sub,
+    a64_enc_sub_imm,
+    a64_enc_subs,
+    a64_enc_subs_imm,
+    a64_enc_sxtw,
+    a64_enc_udiv,
+    fixup_a64_b19,
+    fixup_a64_b26,
+    RelocationKind,
+    UnwindRecord,
+}
+import std.collections.{Vec}
+
+pub struct CtA64Symbol {
+    pub id: u32,
+    pub offset: u64,
+}
+
+pub struct CtA64CallReloc {
+    pub text_offset: u64,
+    pub callee_fn_id: u32,
+}
+
+pub struct CtA64CompiledImage {
+    pub entry_offset: u64,
+    pub code: Vec[u8],
+    pub symbols: Vec[CtA64Symbol],
+    pub call_relocs: Vec[CtA64CallReloc],
+    pub unwind_records: Vec[UnwindRecord],
+}
+
+struct A64LabelDef {
+    id: u32,
+    off: u64,
+}
+
+struct A64BranchFixup {
+    off: u64,
+    label_id: u32,
+    is_b26: bool,
+}
+
+struct A64CodeBuf {
+    bytes: Vec[u8],
+}
+
+impl A64CodeBuf {
+    fn new() -> A64CodeBuf {
+        return A64CodeBuf { bytes: Vec[u8].new() }
+    }
+    fn pos(self) -> u64 {
+        return builtin.lossy_to[u64](self.bytes.len())
+    }
+    fn emit_u32(mut self, w: u32) -> void {
+        self.bytes.push(builtin.lossy_to[u8](w & 0xFF))
+        self.bytes.push(builtin.lossy_to[u8]((w >> 8) & 0xFF))
+        self.bytes.push(builtin.lossy_to[u8]((w >> 16) & 0xFF))
+        self.bytes.push(builtin.lossy_to[u8]((w >> 24) & 0xFF))
+    }
+    fn read_u32(self, off: i64) -> u32 {
+        let b0 = builtin.to[u32](self.bytes[off])
+        let b1 = builtin.to[u32](self.bytes[off + 1])
+        let b2 = builtin.to[u32](self.bytes[off + 2])
+        let b3 = builtin.to[u32](self.bytes[off + 3])
+        return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    }
+    fn write_u32(mut self, off: i64, w: u32) -> void {
+        self.bytes.set(off, builtin.lossy_to[u8](w & 0xFF))
+        self.bytes.set(off + 1, builtin.lossy_to[u8]((w >> 8) & 0xFF))
+        self.bytes.set(off + 2, builtin.lossy_to[u8]((w >> 16) & 0xFF))
+        self.bytes.set(off + 3, builtin.lossy_to[u8]((w >> 24) & 0xFF))
+    }
+}
+
+fn a64_emit_mov_i64(mut cb: A64CodeBuf, dst: x.isa.XReg, imm: i64) -> Result[void, String] {
+    let plan = a64_enc_mov_imm64_plan(dst, imm) catch { return Err("a64 mov_imm64") }
+    let mut i: u8 = 0
+    while i < plan.len {
+        cb.emit_u32(plan.word_at(i))
+        i += 1
+    }
+    return Ok(())
+}
+
+fn a64_load_local(mut cb: A64CodeBuf, dst: x.isa.XReg, slot: u32) -> Result[void, String] {
+    if slot >= CT_MAX_LOCALS { return Err("a64 local slot OOB") }
+    let off = builtin.to[i64](slot) * 8
+    cb.emit_u32(a64_enc_ldr(dst, X25, off) catch { return Err("a64 ldr local") })
+    return Ok(())
+}
+
+fn a64_store_local(mut cb: A64CodeBuf, slot: u32, src: x.isa.XReg) -> Result[void, String] {
+    if slot >= CT_MAX_LOCALS { return Err("a64 local slot OOB") }
+    let off = builtin.to[i64](slot) * 8
+    cb.emit_u32(a64_enc_str(src, X25, off) catch { return Err("a64 str local") })
+    return Ok(())
+}
+
+fn a64_cmp_to_cond(ct_cond: u32) -> Cond {
+    if ct_cond == CTCMP_EQ { return Cond.Eq }
+    if ct_cond == CTCMP_NE { return Cond.Ne }
+    if ct_cond == CTCMP_LT_S { return Cond.Lt }
+    if ct_cond == CTCMP_LE_S { return Cond.Le }
+    if ct_cond == CTCMP_GT_S { return Cond.Gt }
+    if ct_cond == CTCMP_GE_S { return Cond.Ge }
+    if ct_cond == CTCMP_LT_U { return Cond.Cc }
+    if ct_cond == CTCMP_LE_U { return Cond.Ls }
+    if ct_cond == CTCMP_GT_U { return Cond.Hi }
+    return Cond.Cs
+}
+
+fn a64_emit_fuel_charge(
+    mut cb: A64CodeBuf,
+    cost: u64,
+    mut fixups: Vec[A64BranchFixup],
+    lbl_trap_fuel: u32,
+) -> Result[void, String] {
+    if cost == 0 { return Ok(()) }
+    // ldr x13, [x19, #48] (ctx.fuel_remaining)
+    cb.emit_u32(a64_enc_ldr(X13, X19, 48) catch { return Err("a64 ldr fuel") })
+    if cost <= 4095 {
+        cb.emit_u32(a64_enc_subs_imm(X13, X13, builtin.lossy_to[i64](cost)) catch { return Err("a64 subs fuel") })
+    } else {
+        a64_emit_mov_i64(cb, X14, builtin.bitcast[i64](cost))?
+        cb.emit_u32(a64_enc_subs(X13, X13, X14) catch { return Err("a64 subs fuel reg") })
+    }
+    // b.lo trap_fuel (Cond.Cc = unsigned less than = borrow on subs!)
+    fixups.push(A64BranchFixup { off: cb.pos(), label_id: lbl_trap_fuel, is_b26: false })
+    cb.emit_u32(a64_enc_b_cond_placeholder(Cond.Cc))
+    cb.emit_u32(a64_enc_str(X13, X19, 48) catch { return Err("a64 str fuel") })
+    return Ok(())
+}
+
+// Reserved internal label IDs >= 0xF0000000 (cannot collide with user labels).
+const LBL_EPILOGUE: u32 = 0xF0000001
+const LBL_EPILOGUE_NO_DEPTH: u32 = 0xF0000002
+const LBL_TRAP_FUEL: u32 = 0xF0000003
+const LBL_TRAP_DEPTH: u32 = 0xF0000004
+const LBL_TRAP_OVERFLOW: u32 = 0xF0000005
+const LBL_TRAP_DIV_ZERO: u32 = 0xF0000006
+const LBL_TRAP_ARENA_OOB: u32 = 0xF0000007
+const LBL_TRAP_BAD_CALL: u32 = 0xF0000008
+const LBL_TRAP_FROM_W9: u32 = 0xF0000009
+const LBL_TRAP_ASSERT_BASE: u32 = 0xF1000000
+
+fn a64_emit_set_trap_jump(
+    mut cb: A64CodeBuf,
+    status_code: u32,
+    detail_code: u32,
+    mut fixups: Vec[A64BranchFixup],
+) -> Result[void, String] {
+    a64_emit_mov_i64(cb, X9, builtin.to[i64](status_code))?
+    cb.emit_u32(a64_enc_str(W9, X21, 0) catch { return Err("a64 str status") })
+    a64_emit_mov_i64(cb, X10, builtin.to[i64](detail_code))?
+    cb.emit_u32(a64_enc_str(W10, X21, 4) catch { return Err("a64 str detail") })
+    cb.emit_u32(a64_enc_mov_reg(W0, W9) catch { return Err("a64 mov w0") })
+    fixups.push(A64BranchFixup { off: cb.pos(), label_id: LBL_EPILOGUE, is_b26: true })
+    cb.emit_u32(a64_enc_b_placeholder())
+    return Ok(())
+}
+
+fn a64_lower_func(
+    insts: []CtIrInst,
+    sched: CtFuelSchedule,
+    mut cb: A64CodeBuf,
+    mut call_relocs: Vec[CtA64CallReloc],
+) -> Result[(u64, u64), String] {
+    let fn_start = cb.pos()
+    let mut labels = Vec[A64LabelDef].new()
+    let mut fixups = Vec[A64BranchFixup].new()
+    let mut assert_details = Vec[u32].new()
+
+    // Save frame: x29, x30, x19..x26 = 80B (16B aligned).
+    // Stack local region = 624B:
+    //   [sp +   0.. 64]: sub_output (CtOutput, 64B)
+    //   [sp +  64.. 80]: host_out_val (u64 + pad, 16B)
+    //   [sp +  80..112]: call_args (4 x i64, 32B)
+    //   [sp + 112..624]: locals (64 x i64, 512B)
+    cb.emit_u32(a64_enc_stp_pre(X29, X30, SP, -80) catch { return Err("a64 stp fp/lr") })
+    cb.emit_u32(a64_enc_add_imm(X29, SP, 0) catch { return Err("a64 mov fp") })
+    cb.emit_u32(a64_enc_str(X19, X29, 16) catch { return Err("a64 save x19") })
+    cb.emit_u32(a64_enc_str(X20, X29, 24) catch { return Err("a64 save x20") })
+    cb.emit_u32(a64_enc_str(X21, X29, 32) catch { return Err("a64 save x21") })
+    cb.emit_u32(a64_enc_str(X22, X29, 40) catch { return Err("a64 save x22") })
+    cb.emit_u32(a64_enc_str(X23, X29, 48) catch { return Err("a64 save x23") })
+    cb.emit_u32(a64_enc_str(X24, X29, 56) catch { return Err("a64 save x24") })
+    cb.emit_u32(a64_enc_str(X25, X29, 64) catch { return Err("a64 save x25") })
+    cb.emit_u32(a64_enc_str(X26, X29, 72) catch { return Err("a64 save x26") })
+
+    cb.emit_u32(a64_enc_sub_imm(SP, SP, 624) catch { return Err("a64 alloc frame") })
+    cb.emit_u32(a64_enc_mov_reg(X19, X0) catch { return Err("a64 mov x19") })
+    cb.emit_u32(a64_enc_mov_reg(X20, X1) catch { return Err("a64 mov x20") })
+    cb.emit_u32(a64_enc_mov_reg(X21, X2) catch { return Err("a64 mov x21") })
+    cb.emit_u32(a64_enc_ldr(X22, X19, 16) catch { return Err("a64 ldr vt") })
+    cb.emit_u32(a64_enc_ldr(X23, X19, 24) catch { return Err("a64 ldr arena_base") })
+    cb.emit_u32(a64_enc_ldr(W24, X19, 32) catch { return Err("a64 ldr arena_cap") })
+    cb.emit_u32(a64_enc_add_imm(X26, SP, 0) catch { return Err("a64 mov x26") })
+    cb.emit_u32(a64_enc_add_imm(X25, SP, 112) catch { return Err("a64 mov x25") })
+
+    // Zero-initialize declared locals so uninitialized reads are deterministic 0.
+    let mut zi: u32 = 0
+    while zi < CT_MAX_LOCALS {
+        cb.emit_u32(a64_enc_str(XZR, X25, builtin.to[i64](zi) * 8) catch { return Err("a64 zero local") })
+        zi += 1
+    }
+
+    // Recursion depth check BEFORE incrementing cur_depth!
+    cb.emit_u32(a64_enc_ldr(W9, X19, 56) catch { return Err("a64 ldr depth") })
+    fixups.push(A64BranchFixup { off: cb.pos(), label_id: LBL_TRAP_DEPTH, is_b26: false })
+    cb.emit_u32(a64_enc_cbz_placeholder(W9) catch { return Err("a64 cbz depth") })
+    cb.emit_u32(a64_enc_sub_imm(W9, W9, 1) catch { return Err("a64 dec depth") })
+    cb.emit_u32(a64_enc_str(W9, X19, 56) catch { return Err("a64 str depth") })
+
+    // Update ctx.flags: low16=cur_depth, high16=peak_depth.
+    cb.emit_u32(a64_enc_ldr(W9, X19, 60) catch { return Err("a64 ldr flags") })
+    a64_emit_mov_i64(cb, X10, 0xFFFF)?
+    cb.emit_u32(a64_enc_and(X11, X9, X10) catch { return Err("a64 mask cur") })
+    cb.emit_u32(a64_enc_add_imm(X11, X11, 1) catch { return Err("a64 inc cur") })
+    // peak = (flags >> 16) & 0xFFFF
+    a64_emit_mov_i64(cb, X14, 16)?
+    cb.emit_u32(a64_enc_lsr(X12, X9, X14) catch { return Err("a64 shr peak") })
+    cb.emit_u32(a64_enc_cmp(X11, X12) catch { return Err("a64 cmp peak") })
+    // if cur <= peak skip updating peak
+    let skip_peak_off = cb.pos()
+    cb.emit_u32(a64_enc_b_cond_placeholder(Cond.Ls))
+    cb.emit_u32(a64_enc_mov_reg(X12, X11) catch { return Err("a64 upd peak") })
+    let after_peak_off = cb.pos()
+    let patched_skip = fixup_a64_b19(cb.read_u32(builtin.lossy_to[i64](skip_peak_off)), skip_peak_off, after_peak_off) catch {
+        return Err("a64 fixup skip peak")
+    }
+    cb.write_u32(builtin.lossy_to[i64](skip_peak_off), patched_skip)
+    cb.emit_u32(a64_enc_lsl(X12, X12, X14) catch { return Err("a64 shl peak") })
+    cb.emit_u32(a64_enc_orr(X9, X11, X12) catch { return Err("a64 pack flags") })
+    cb.emit_u32(a64_enc_str(W9, X19, 60) catch { return Err("a64 str flags") })
+
+    // Lower every instruction.
+    let mut ii: i64 = 0
+    while ii < insts.len() {
+        let ins = insts[ii]
+        let op = ins.op
+        let cost = ct_op_fuel_cost(ins, sched)
+        if op != CTOP_NOP && op != CTOP_LABEL && op != CTOP_RETURN {
+            a64_emit_fuel_charge(cb, cost, fixups, LBL_TRAP_FUEL)?
+        }
+
+        if op == CTOP_NOP {
+            cb.emit_u32(a64_enc_nop())
+        } else if op == CTOP_LABEL {
+            labels.push(A64LabelDef { id: ins.dst, off: cb.pos() })
+        } else if op == CTOP_CONST_I64 {
+            a64_emit_mov_i64(cb, X9, ins.imm)?
+            a64_store_local(cb, ins.dst, X9)?
+        } else if op == CTOP_LOAD_ARG {
+            if ins.a >= CT_MAX_ARGS { return Err("a64 arg OOB") }
+            cb.emit_u32(a64_enc_ldr(X9, X20, builtin.to[i64](ins.a) * 8) catch { return Err("a64 ldr arg") })
+            a64_store_local(cb, ins.dst, X9)?
+        } else if op == CTOP_MOVE {
+            a64_load_local(cb, X9, ins.a)?
+            a64_store_local(cb, ins.dst, X9)?
+        } else if op == CTOP_ADD_CHECKED {
+            a64_load_local(cb, X9, ins.a)?
+            a64_load_local(cb, X10, ins.b)?
+            cb.emit_u32(a64_enc_adds(X11, X9, X10) catch { return Err("a64 adds") })
+            fixups.push(A64BranchFixup { off: cb.pos(), label_id: LBL_TRAP_OVERFLOW, is_b26: false })
+            cb.emit_u32(a64_enc_b_cond_placeholder(Cond.Vs))
+            a64_store_local(cb, ins.dst, X11)?
+        } else if op == CTOP_SUB_CHECKED {
+            a64_load_local(cb, X9, ins.a)?
+            a64_load_local(cb, X10, ins.b)?
+            cb.emit_u32(a64_enc_subs(X11, X9, X10) catch { return Err("a64 subs") })
+            fixups.push(A64BranchFixup { off: cb.pos(), label_id: LBL_TRAP_OVERFLOW, is_b26: false })
+            cb.emit_u32(a64_enc_b_cond_placeholder(Cond.Vs))
+            a64_store_local(cb, ins.dst, X11)?
+        } else if op == CTOP_MUL_CHECKED {
+            a64_load_local(cb, X9, ins.a)?
+            a64_load_local(cb, X10, ins.b)?
+            cb.emit_u32(a64_enc_mul(X11, X9, X10) catch { return Err("a64 mul") })
+            cb.emit_u32(a64_enc_smulh(X12, X9, X10) catch { return Err("a64 smulh") })
+            cb.emit_u32(a64_enc_asr_imm(X13, X11, 63) catch { return Err("a64 asr63") })
+            cb.emit_u32(a64_enc_cmp(X12, X13) catch { return Err("a64 cmp smulh") })
+            fixups.push(A64BranchFixup { off: cb.pos(), label_id: LBL_TRAP_OVERFLOW, is_b26: false })
+            cb.emit_u32(a64_enc_b_cond_placeholder(Cond.Ne))
+            a64_store_local(cb, ins.dst, X11)?
+        } else if op == CTOP_ADD_WRAP {
+            a64_load_local(cb, X9, ins.a)?
+            a64_load_local(cb, X10, ins.b)?
+            cb.emit_u32(a64_enc_add(X11, X9, X10) catch { return Err("a64 add") })
+            a64_store_local(cb, ins.dst, X11)?
+        } else if op == CTOP_SUB_WRAP {
+            a64_load_local(cb, X9, ins.a)?
+            a64_load_local(cb, X10, ins.b)?
+            cb.emit_u32(a64_enc_sub(X11, X9, X10) catch { return Err("a64 sub") })
+            a64_store_local(cb, ins.dst, X11)?
+        } else if op == CTOP_MUL_WRAP {
+            a64_load_local(cb, X9, ins.a)?
+            a64_load_local(cb, X10, ins.b)?
+            cb.emit_u32(a64_enc_mul(X11, X9, X10) catch { return Err("a64 mulw") })
+            a64_store_local(cb, ins.dst, X11)?
+        } else if op == CTOP_ADD_I32_CHECKED {
+            a64_load_local(cb, X9, ins.a)?
+            a64_load_local(cb, X10, ins.b)?
+            cb.emit_u32(a64_enc_adds(W11, W9, W10) catch { return Err("a64 addsw") })
+            fixups.push(A64BranchFixup { off: cb.pos(), label_id: LBL_TRAP_OVERFLOW, is_b26: false })
+            cb.emit_u32(a64_enc_b_cond_placeholder(Cond.Vs))
+            cb.emit_u32(a64_enc_sxtw(X11, X11) catch { return Err("a64 sxtw") })
+            a64_store_local(cb, ins.dst, X11)?
+        } else if op == CTOP_SUB_I32_CHECKED {
+            a64_load_local(cb, X9, ins.a)?
+            a64_load_local(cb, X10, ins.b)?
+            cb.emit_u32(a64_enc_subs(W11, W9, W10) catch { return Err("a64 subsw") })
+            fixups.push(A64BranchFixup { off: cb.pos(), label_id: LBL_TRAP_OVERFLOW, is_b26: false })
+            cb.emit_u32(a64_enc_b_cond_placeholder(Cond.Vs))
+            cb.emit_u32(a64_enc_sxtw(X11, X11) catch { return Err("a64 sxtw") })
+            a64_store_local(cb, ins.dst, X11)?
+        } else if op == CTOP_MUL_I32_CHECKED {
+            a64_load_local(cb, X9, ins.a)?
+            a64_load_local(cb, X10, ins.b)?
+            cb.emit_u32(a64_enc_sxtw(X9, X9) catch { return Err("a64 sxtw a") })
+            cb.emit_u32(a64_enc_sxtw(X10, X10) catch { return Err("a64 sxtw b") })
+            cb.emit_u32(a64_enc_mul(X11, X9, X10) catch { return Err("a64 mul32") })
+            cb.emit_u32(a64_enc_sxtw(X12, X11) catch { return Err("a64 sxtw r") })
+            cb.emit_u32(a64_enc_cmp(X11, X12) catch { return Err("a64 cmp mul32") })
+            fixups.push(A64BranchFixup { off: cb.pos(), label_id: LBL_TRAP_OVERFLOW, is_b26: false })
+            cb.emit_u32(a64_enc_b_cond_placeholder(Cond.Ne))
+            a64_store_local(cb, ins.dst, X11)?
+        } else if op == CTOP_DIV_SIGNED {
+            a64_load_local(cb, X9, ins.a)?
+            a64_load_local(cb, X10, ins.b)?
+            fixups.push(A64BranchFixup { off: cb.pos(), label_id: LBL_TRAP_DIV_ZERO, is_b26: false })
+            cb.emit_u32(a64_enc_cbz_placeholder(X10) catch { return Err("a64 cbz div") })
+            // Check MIN_I64 / -1 overflow.
+            a64_emit_mov_i64(cb, X12, -9223372036854775807 - 1)?
+            cb.emit_u32(a64_enc_cmp(X9, X12) catch { return Err("a64 cmp min") })
+            let skip_ov_off = cb.pos()
+            cb.emit_u32(a64_enc_b_cond_placeholder(Cond.Ne))
+            a64_emit_mov_i64(cb, X13, -1)?
+            cb.emit_u32(a64_enc_cmp(X10, X13) catch { return Err("a64 cmp neg1") })
+            fixups.push(A64BranchFixup { off: cb.pos(), label_id: LBL_TRAP_OVERFLOW, is_b26: false })
+            cb.emit_u32(a64_enc_b_cond_placeholder(Cond.Eq))
+            let after_ov_off = cb.pos()
+            cb.write_u32(
+                builtin.lossy_to[i64](skip_ov_off),
+                fixup_a64_b19(cb.read_u32(builtin.lossy_to[i64](skip_ov_off)), skip_ov_off, after_ov_off) catch { return Err("a64 fixup div") },
+            )
+            cb.emit_u32(a64_enc_sdiv(X11, X9, X10) catch { return Err("a64 sdiv") })
+            a64_store_local(cb, ins.dst, X11)?
+        } else if op == CTOP_REM_SIGNED {
+            a64_load_local(cb, X9, ins.a)?
+            a64_load_local(cb, X10, ins.b)?
+            fixups.push(A64BranchFixup { off: cb.pos(), label_id: LBL_TRAP_DIV_ZERO, is_b26: false })
+            cb.emit_u32(a64_enc_cbz_placeholder(X10) catch { return Err("a64 cbz rem") })
+            cb.emit_u32(a64_enc_sdiv(X12, X9, X10) catch { return Err("a64 sdiv rem") })
+            cb.emit_u32(a64_enc_msub(X11, X12, X10, X9) catch { return Err("a64 msub rem") })
+            a64_store_local(cb, ins.dst, X11)?
+        } else if op == CTOP_DIV_UNSIGNED {
+            a64_load_local(cb, X9, ins.a)?
+            a64_load_local(cb, X10, ins.b)?
+            fixups.push(A64BranchFixup { off: cb.pos(), label_id: LBL_TRAP_DIV_ZERO, is_b26: false })
+            cb.emit_u32(a64_enc_cbz_placeholder(X10) catch { return Err("a64 cbz udiv") })
+            cb.emit_u32(a64_enc_udiv(X11, X9, X10) catch { return Err("a64 udiv") })
+            a64_store_local(cb, ins.dst, X11)?
+        } else if op == CTOP_REM_UNSIGNED {
+            a64_load_local(cb, X9, ins.a)?
+            a64_load_local(cb, X10, ins.b)?
+            fixups.push(A64BranchFixup { off: cb.pos(), label_id: LBL_TRAP_DIV_ZERO, is_b26: false })
+            cb.emit_u32(a64_enc_cbz_placeholder(X10) catch { return Err("a64 cbz urem") })
+            cb.emit_u32(a64_enc_udiv(X12, X9, X10) catch { return Err("a64 udiv rem") })
+            cb.emit_u32(a64_enc_msub(X11, X12, X10, X9) catch { return Err("a64 msub urem") })
+            a64_store_local(cb, ins.dst, X11)?
+        } else if op == CTOP_BIT_AND {
+            a64_load_local(cb, X9, ins.a)?
+            a64_load_local(cb, X10, ins.b)?
+            cb.emit_u32(a64_enc_and(X11, X9, X10) catch { return Err("a64 and") })
+            a64_store_local(cb, ins.dst, X11)?
+        } else if op == CTOP_BIT_OR {
+            a64_load_local(cb, X9, ins.a)?
+            a64_load_local(cb, X10, ins.b)?
+            cb.emit_u32(a64_enc_orr(X11, X9, X10) catch { return Err("a64 orr") })
+            a64_store_local(cb, ins.dst, X11)?
+        } else if op == CTOP_BIT_XOR {
+            a64_load_local(cb, X9, ins.a)?
+            a64_load_local(cb, X10, ins.b)?
+            cb.emit_u32(a64_enc_eor(X11, X9, X10) catch { return Err("a64 eor") })
+            a64_store_local(cb, ins.dst, X11)?
+        } else if op == CTOP_SHL {
+            a64_load_local(cb, X9, ins.a)?
+            a64_load_local(cb, X10, ins.b)?
+            cb.emit_u32(a64_enc_lsl(X11, X9, X10) catch { return Err("a64 lsl") })
+            a64_store_local(cb, ins.dst, X11)?
+        } else if op == CTOP_SHR_U {
+            a64_load_local(cb, X9, ins.a)?
+            a64_load_local(cb, X10, ins.b)?
+            cb.emit_u32(a64_enc_lsr(X11, X9, X10) catch { return Err("a64 lsr") })
+            a64_store_local(cb, ins.dst, X11)?
+        } else if op == CTOP_SHR_S {
+            a64_load_local(cb, X9, ins.a)?
+            a64_load_local(cb, X10, ins.b)?
+            cb.emit_u32(a64_enc_asr(X11, X9, X10) catch { return Err("a64 asr") })
+            a64_store_local(cb, ins.dst, X11)?
+        } else if op == CTOP_NEG {
+            a64_load_local(cb, X9, ins.a)?
+            cb.emit_u32(a64_enc_neg(X11, X9) catch { return Err("a64 neg") })
+            a64_store_local(cb, ins.dst, X11)?
+        } else if op == CTOP_BIT_NOT {
+            a64_load_local(cb, X9, ins.a)?
+            cb.emit_u32(a64_enc_mvn(X11, X9) catch { return Err("a64 mvn") })
+            a64_store_local(cb, ins.dst, X11)?
+        } else if op == CTOP_CMP {
+            a64_load_local(cb, X9, ins.a)?
+            a64_load_local(cb, X10, ins.b)?
+            cb.emit_u32(a64_enc_cmp(X9, X10) catch { return Err("a64 cmp") })
+            cb.emit_u32(a64_enc_cset(X11, a64_cmp_to_cond(ins.c)) catch { return Err("a64 cset") })
+            a64_store_local(cb, ins.dst, X11)?
+        } else if op == CTOP_JUMP {
+            fixups.push(A64BranchFixup { off: cb.pos(), label_id: ins.dst, is_b26: true })
+            cb.emit_u32(a64_enc_b_placeholder())
+        } else if op == CTOP_BRANCH_IF {
+            a64_load_local(cb, X9, ins.a)?
+            fixups.push(A64BranchFixup { off: cb.pos(), label_id: ins.dst, is_b26: false })
+            cb.emit_u32(a64_enc_cbnz_placeholder(X9) catch { return Err("a64 cbnz") })
+        } else if op == CTOP_CALL {
+            let callee_id = builtin.lossy_to[u32](builtin.bitcast[u64](ins.imm) & 0xFFFFFFFF)
+            a64_load_local(cb, X9, ins.a)?
+            cb.emit_u32(a64_enc_str(X9, X26, 80) catch { return Err("a64 carg0") })
+            a64_load_local(cb, X9, ins.b)?
+            cb.emit_u32(a64_enc_str(X9, X26, 88) catch { return Err("a64 carg1") })
+            a64_load_local(cb, X9, ins.c)?
+            cb.emit_u32(a64_enc_str(X9, X26, 96) catch { return Err("a64 carg2") })
+            cb.emit_u32(a64_enc_str(XZR, X26, 104) catch { return Err("a64 carg3") })
+
+            cb.emit_u32(a64_enc_mov_reg(X0, X19) catch { return Err("a64 call x0") })
+            cb.emit_u32(a64_enc_add_imm(X1, X26, 80) catch { return Err("a64 call x1") })
+            cb.emit_u32(a64_enc_mov_reg(X2, X26) catch { return Err("a64 call x2") })
+            let bl_off = cb.pos()
+            cb.emit_u32(a64_enc_bl_placeholder())
+            call_relocs.push(CtA64CallReloc { text_offset: bl_off, callee_fn_id: callee_id })
+
+            // Checked-return propagation: if w0 != 0, copy sub_output (status+detail) -> caller output and return!
+            let skip_err_off = cb.pos()
+            cb.emit_u32(a64_enc_cbz_placeholder(W0) catch { return Err("a64 cbz call") })
+            cb.emit_u32(a64_enc_ldr(W9, X26, 0) catch { return Err("a64 sub status") })
+            cb.emit_u32(a64_enc_str(W9, X21, 0) catch { return Err("a64 prop status") })
+            cb.emit_u32(a64_enc_ldr(W10, X26, 4) catch { return Err("a64 sub detail") })
+            cb.emit_u32(a64_enc_str(W10, X21, 4) catch { return Err("a64 prop detail") })
+            fixups.push(A64BranchFixup { off: cb.pos(), label_id: LBL_EPILOGUE, is_b26: true })
+            cb.emit_u32(a64_enc_b_placeholder())
+            let after_err_off = cb.pos()
+            cb.write_u32(
+                builtin.lossy_to[i64](skip_err_off),
+                fixup_a64_b19(cb.read_u32(builtin.lossy_to[i64](skip_err_off)), skip_err_off, after_err_off) catch { return Err("a64 fixup call") },
+            )
+            // Load return value payload_lo from sub_output + 16.
+            cb.emit_u32(a64_enc_ldr(X9, X26, 16) catch { return Err("a64 ldr retlo") })
+            a64_store_local(cb, ins.dst, X9)?
+        } else if op == CTOP_ASSERT {
+            let aid = builtin.lossy_to[u32](assert_details.len())
+            assert_details.push(ins.dst)
+            a64_load_local(cb, X9, ins.a)?
+            fixups.push(A64BranchFixup { off: cb.pos(), label_id: LBL_TRAP_ASSERT_BASE + aid, is_b26: false })
+            cb.emit_u32(a64_enc_cbz_placeholder(X9) catch { return Err("a64 cbz assert") })
+        } else if op == CTOP_ARENA_STORE_I64 {
+            a64_load_local(cb, X9, ins.a)?   // offset
+            a64_load_local(cb, X10, ins.b)?  // value
+            // Bounds check: off >= 0, (off & 7) == 0, off <= arena_cap - 8, off + 8 <= arena_used
+            cb.emit_u32(a64_enc_cmp_imm(X9, 0) catch { return Err("a64 cmp off0") })
+            fixups.push(A64BranchFixup { off: cb.pos(), label_id: LBL_TRAP_ARENA_OOB, is_b26: false })
+            cb.emit_u32(a64_enc_b_cond_placeholder(Cond.Lt))
+            a64_emit_mov_i64(cb, X11, 7)?
+            cb.emit_u32(a64_enc_and(X12, X9, X11) catch { return Err("a64 align mask") })
+            fixups.push(A64BranchFixup { off: cb.pos(), label_id: LBL_TRAP_ARENA_OOB, is_b26: false })
+            cb.emit_u32(a64_enc_cbnz_placeholder(X12) catch { return Err("a64 cbnz align") })
+            cb.emit_u32(a64_enc_add_imm(X12, X9, 8) catch { return Err("a64 off+8") })
+            cb.emit_u32(a64_enc_ldr(X13, X19, 64) catch { return Err("a64 ldr used") })
+            cb.emit_u32(a64_enc_cmp(X12, X13) catch { return Err("a64 cmp used") })
+            fixups.push(A64BranchFixup { off: cb.pos(), label_id: LBL_TRAP_ARENA_OOB, is_b26: false })
+            cb.emit_u32(a64_enc_b_cond_placeholder(Cond.Hi))
+            cb.emit_u32(a64_enc_cmp(X12, X24) catch { return Err("a64 cmp cap") })
+            fixups.push(A64BranchFixup { off: cb.pos(), label_id: LBL_TRAP_ARENA_OOB, is_b26: false })
+            cb.emit_u32(a64_enc_b_cond_placeholder(Cond.Hi))
+            cb.emit_u32(a64_enc_add(X12, X23, X9) catch { return Err("a64 arena addr") })
+            cb.emit_u32(a64_enc_str(X10, X12, 0) catch { return Err("a64 arena st") })
+        } else if op == CTOP_ARENA_LOAD_I64 {
+            a64_load_local(cb, X9, ins.a)?
+            cb.emit_u32(a64_enc_cmp_imm(X9, 0) catch { return Err("a64 cmp off0") })
+            fixups.push(A64BranchFixup { off: cb.pos(), label_id: LBL_TRAP_ARENA_OOB, is_b26: false })
+            cb.emit_u32(a64_enc_b_cond_placeholder(Cond.Lt))
+            a64_emit_mov_i64(cb, X11, 7)?
+            cb.emit_u32(a64_enc_and(X12, X9, X11) catch { return Err("a64 align mask") })
+            fixups.push(A64BranchFixup { off: cb.pos(), label_id: LBL_TRAP_ARENA_OOB, is_b26: false })
+            cb.emit_u32(a64_enc_cbnz_placeholder(X12) catch { return Err("a64 cbnz align") })
+            cb.emit_u32(a64_enc_add_imm(X12, X9, 8) catch { return Err("a64 off+8") })
+            cb.emit_u32(a64_enc_ldr(X13, X19, 64) catch { return Err("a64 ldr used") })
+            cb.emit_u32(a64_enc_cmp(X12, X13) catch { return Err("a64 cmp used") })
+            fixups.push(A64BranchFixup { off: cb.pos(), label_id: LBL_TRAP_ARENA_OOB, is_b26: false })
+            cb.emit_u32(a64_enc_b_cond_placeholder(Cond.Hi))
+            cb.emit_u32(a64_enc_cmp(X12, X24) catch { return Err("a64 cmp cap") })
+            fixups.push(A64BranchFixup { off: cb.pos(), label_id: LBL_TRAP_ARENA_OOB, is_b26: false })
+            cb.emit_u32(a64_enc_b_cond_placeholder(Cond.Hi))
+            cb.emit_u32(a64_enc_add(X12, X23, X9) catch { return Err("a64 arena addr") })
+            cb.emit_u32(a64_enc_ldr(X10, X12, 0) catch { return Err("a64 arena ld") })
+            a64_store_local(cb, ins.dst, X10)?
+        } else if op == CTOP_ARENA_ALLOC {
+            // vt slot 0 at [x22 + 8]: fn(ctx, size, align, &out_val) -> status
+            a64_load_local(cb, X1, ins.a)?
+            let align_v: i64 = builtin.to[i64](if ins.b > 0 { ins.b } else { 8 })
+            a64_emit_mov_i64(cb, X2, align_v)?
+            cb.emit_u32(a64_enc_mov_reg(X0, X19) catch { return Err("a64 alloc x0") })
+            cb.emit_u32(a64_enc_add_imm(X3, X26, 64) catch { return Err("a64 alloc x3") })
+            cb.emit_u32(a64_enc_ldr(X16, X22, 8) catch { return Err("a64 vt0") })
+            cb.emit_u32(a64_enc_blr(X16) catch { return Err("a64 blr vt0") })
+            cb.emit_u32(a64_enc_mov_reg(W9, W0) catch { return Err("a64 st vt0") })
+            fixups.push(A64BranchFixup { off: cb.pos(), label_id: LBL_TRAP_FROM_W9, is_b26: false })
+            cb.emit_u32(a64_enc_cbnz_placeholder(W9) catch { return Err("a64 cbnz vt0") })
+            cb.emit_u32(a64_enc_ldr(X10, X26, 64) catch { return Err("a64 ldr out0") })
+            a64_store_local(cb, ins.dst, X10)?
+        } else if op == CTOP_HOST_POLL {
+            // vt slot 1 at [x22 + 16]
+            cb.emit_u32(a64_enc_mov_reg(X0, X19) catch { return Err("a64 poll x0") })
+            a64_emit_mov_i64(cb, X1, builtin.to[i64](ins.a))?
+            a64_emit_mov_i64(cb, X2, 0)?
+            cb.emit_u32(a64_enc_add_imm(X3, X26, 64) catch { return Err("a64 poll x3") })
+            cb.emit_u32(a64_enc_ldr(X16, X22, 16) catch { return Err("a64 vt1") })
+            cb.emit_u32(a64_enc_blr(X16) catch { return Err("a64 blr vt1") })
+            cb.emit_u32(a64_enc_mov_reg(W9, W0) catch { return Err("a64 st vt1") })
+            fixups.push(A64BranchFixup { off: cb.pos(), label_id: LBL_TRAP_FROM_W9, is_b26: false })
+            cb.emit_u32(a64_enc_cbnz_placeholder(W9) catch { return Err("a64 cbnz vt1") })
+        } else if op == CTOP_HOST_READ_TYPE_INFO {
+            // vt slot 2 at [x22 + 24]
+            a64_load_local(cb, X1, ins.a)?
+            a64_emit_mov_i64(cb, X2, 0)?
+            cb.emit_u32(a64_enc_mov_reg(X0, X19) catch { return Err("a64 vt2 x0") })
+            cb.emit_u32(a64_enc_add_imm(X3, X26, 64) catch { return Err("a64 vt2 x3") })
+            cb.emit_u32(a64_enc_ldr(X16, X22, 24) catch { return Err("a64 vt2") })
+            cb.emit_u32(a64_enc_blr(X16) catch { return Err("a64 blr vt2") })
+            cb.emit_u32(a64_enc_mov_reg(W9, W0) catch { return Err("a64 st vt2") })
+            fixups.push(A64BranchFixup { off: cb.pos(), label_id: LBL_TRAP_FROM_W9, is_b26: false })
+            cb.emit_u32(a64_enc_cbnz_placeholder(W9) catch { return Err("a64 cbnz vt2") })
+            cb.emit_u32(a64_enc_ldr(X10, X26, 64) catch { return Err("a64 ldr out2") })
+            a64_store_local(cb, ins.dst, X10)?
+        } else if op == CTOP_HOST_READ_AST_NODE {
+            // vt slot 3 at [x22 + 32]
+            a64_load_local(cb, X1, ins.a)?
+            a64_emit_mov_i64(cb, X2, 0)?
+            cb.emit_u32(a64_enc_mov_reg(X0, X19) catch { return Err("a64 vt3 x0") })
+            cb.emit_u32(a64_enc_add_imm(X3, X26, 64) catch { return Err("a64 vt3 x3") })
+            cb.emit_u32(a64_enc_ldr(X16, X22, 32) catch { return Err("a64 vt3") })
+            cb.emit_u32(a64_enc_blr(X16) catch { return Err("a64 blr vt3") })
+            cb.emit_u32(a64_enc_mov_reg(W9, W0) catch { return Err("a64 st vt3") })
+            fixups.push(A64BranchFixup { off: cb.pos(), label_id: LBL_TRAP_FROM_W9, is_b26: false })
+            cb.emit_u32(a64_enc_cbnz_placeholder(W9) catch { return Err("a64 cbnz vt3") })
+            cb.emit_u32(a64_enc_ldr(X10, X26, 64) catch { return Err("a64 ldr out3") })
+            a64_store_local(cb, ins.dst, X10)?
+        } else if op == CTOP_HOST_READ_ATTR {
+            // vt slot 5 at [x22 + 48]
+            a64_load_local(cb, X1, ins.a)?
+            a64_emit_mov_i64(cb, X2, 0)?
+            cb.emit_u32(a64_enc_mov_reg(X0, X19) catch { return Err("a64 vt5 x0") })
+            cb.emit_u32(a64_enc_add_imm(X3, X26, 64) catch { return Err("a64 vt5 x3") })
+            cb.emit_u32(a64_enc_ldr(X16, X22, 48) catch { return Err("a64 vt5") })
+            cb.emit_u32(a64_enc_blr(X16) catch { return Err("a64 blr vt5") })
+            cb.emit_u32(a64_enc_mov_reg(W9, W0) catch { return Err("a64 st vt5") })
+            fixups.push(A64BranchFixup { off: cb.pos(), label_id: LBL_TRAP_FROM_W9, is_b26: false })
+            cb.emit_u32(a64_enc_cbnz_placeholder(W9) catch { return Err("a64 cbnz vt5") })
+            cb.emit_u32(a64_enc_ldr(X10, X26, 64) catch { return Err("a64 ldr out5") })
+            a64_store_local(cb, ins.dst, X10)?
+        } else if op == CTOP_HOST_READ_TARGET_LAYOUT {
+            // vt slot 6 at [x22 + 56]
+            a64_load_local(cb, X1, ins.a)?
+            a64_emit_mov_i64(cb, X2, 0)?
+            cb.emit_u32(a64_enc_mov_reg(X0, X19) catch { return Err("a64 vt6 x0") })
+            cb.emit_u32(a64_enc_add_imm(X3, X26, 64) catch { return Err("a64 vt6 x3") })
+            cb.emit_u32(a64_enc_ldr(X16, X22, 56) catch { return Err("a64 vt6") })
+            cb.emit_u32(a64_enc_blr(X16) catch { return Err("a64 blr vt6") })
+            cb.emit_u32(a64_enc_mov_reg(W9, W0) catch { return Err("a64 st vt6") })
+            fixups.push(A64BranchFixup { off: cb.pos(), label_id: LBL_TRAP_FROM_W9, is_b26: false })
+            cb.emit_u32(a64_enc_cbnz_placeholder(W9) catch { return Err("a64 cbnz vt6") })
+            cb.emit_u32(a64_enc_ldr(X10, X26, 64) catch { return Err("a64 ldr out6") })
+            a64_store_local(cb, ins.dst, X10)?
+        } else if op == CTOP_HOST_READ_QUERY {
+            // vt slot 7 at [x22 + 64]: (ctx, query_kind, target_id, &out)
+            a64_load_local(cb, X2, ins.a)?
+            a64_emit_mov_i64(cb, X1, builtin.to[i64](ins.b))?
+            cb.emit_u32(a64_enc_mov_reg(X0, X19) catch { return Err("a64 vt7 x0") })
+            cb.emit_u32(a64_enc_add_imm(X3, X26, 64) catch { return Err("a64 vt7 x3") })
+            cb.emit_u32(a64_enc_ldr(X16, X22, 64) catch { return Err("a64 vt7") })
+            cb.emit_u32(a64_enc_blr(X16) catch { return Err("a64 blr vt7") })
+            cb.emit_u32(a64_enc_mov_reg(W9, W0) catch { return Err("a64 st vt7") })
+            fixups.push(A64BranchFixup { off: cb.pos(), label_id: LBL_TRAP_FROM_W9, is_b26: false })
+            cb.emit_u32(a64_enc_cbnz_placeholder(W9) catch { return Err("a64 cbnz vt7") })
+            cb.emit_u32(a64_enc_ldr(X10, X26, 64) catch { return Err("a64 ldr out7") })
+            a64_store_local(cb, ins.dst, X10)?
+        } else if op == CTOP_HOST_EMIT_DIAGNOSTIC {
+            // vt slot 8 at [x22 + 72]: (ctx, msg_off, msg_len, &dummy)
+            a64_load_local(cb, X1, ins.a)?
+            a64_emit_mov_i64(cb, X2, builtin.to[i64](ins.b))?
+            cb.emit_u32(a64_enc_mov_reg(X0, X19) catch { return Err("a64 vt8 x0") })
+            cb.emit_u32(a64_enc_add_imm(X3, X26, 64) catch { return Err("a64 vt8 x3") })
+            cb.emit_u32(a64_enc_ldr(X16, X22, 72) catch { return Err("a64 vt8") })
+            cb.emit_u32(a64_enc_blr(X16) catch { return Err("a64 blr vt8") })
+            cb.emit_u32(a64_enc_mov_reg(W9, W0) catch { return Err("a64 st vt8") })
+            fixups.push(A64BranchFixup { off: cb.pos(), label_id: LBL_TRAP_FROM_W9, is_b26: false })
+            cb.emit_u32(a64_enc_cbnz_placeholder(W9) catch { return Err("a64 cbnz vt8") })
+        } else if op == CTOP_HOST_EMIT_TOKENS {
+            // vt slot 9 at [x22 + 80]: (ctx, (off << 32) | count, hygiene_scope, &dummy)
+            a64_load_local(cb, X9, ins.a)?
+            cb.emit_u32(a64_enc_cmp_imm(X9, 0) catch { return Err("a64 tok off0") })
+            fixups.push(A64BranchFixup { off: cb.pos(), label_id: LBL_TRAP_ARENA_OOB, is_b26: false })
+            cb.emit_u32(a64_enc_b_cond_placeholder(Cond.Lt))
+            a64_emit_mov_i64(cb, X14, 32)?
+            cb.emit_u32(a64_enc_lsl(X1, X9, X14) catch { return Err("a64 shl tok") })
+            a64_emit_mov_i64(cb, X10, builtin.to[i64](ins.b))?
+            cb.emit_u32(a64_enc_orr(X1, X1, X10) catch { return Err("a64 pack tok") })
+            a64_emit_mov_i64(cb, X2, ins.imm)?
+            cb.emit_u32(a64_enc_mov_reg(X0, X19) catch { return Err("a64 vt9 x0") })
+            cb.emit_u32(a64_enc_add_imm(X3, X26, 64) catch { return Err("a64 vt9 x3") })
+            cb.emit_u32(a64_enc_ldr(X16, X22, 80) catch { return Err("a64 vt9") })
+            cb.emit_u32(a64_enc_blr(X16) catch { return Err("a64 blr vt9") })
+            cb.emit_u32(a64_enc_mov_reg(W9, W0) catch { return Err("a64 st vt9") })
+            fixups.push(A64BranchFixup { off: cb.pos(), label_id: LBL_TRAP_FROM_W9, is_b26: false })
+            cb.emit_u32(a64_enc_cbnz_placeholder(W9) catch { return Err("a64 cbnz vt9") })
+        } else if op == CTOP_RETURN {
+            a64_load_local(cb, X9, ins.dst)?
+            cb.emit_u32(a64_enc_str(WZR, X21, 0) catch { return Err("a64 ok status") })
+            cb.emit_u32(a64_enc_str(WZR, X21, 4) catch { return Err("a64 ok detail") })
+            a64_emit_mov_i64(cb, X10, builtin.to[i64](ins.a))?
+            cb.emit_u32(a64_enc_str(W10, X21, 8) catch { return Err("a64 ok tag") })
+            cb.emit_u32(a64_enc_str(WZR, X21, 12) catch { return Err("a64 ok flags") })
+            cb.emit_u32(a64_enc_str(X9, X21, 16) catch { return Err("a64 ok lo") })
+            cb.emit_u32(a64_enc_str(XZR, X21, 24) catch { return Err("a64 ok hi") })
+            cb.emit_u32(a64_enc_mov_reg(W0, WZR) catch { return Err("a64 ret 0") })
+            fixups.push(A64BranchFixup { off: cb.pos(), label_id: LBL_EPILOGUE, is_b26: true })
+            cb.emit_u32(a64_enc_b_placeholder())
+        } else {
+            return Err("a64 unsupported CTOP")
+        }
+        ii += 1
+    }
+
+    // Fallthrough return unit.
+    cb.emit_u32(a64_enc_str(WZR, X21, 0) catch { return Err("a64 ft status") })
+    cb.emit_u32(a64_enc_str(WZR, X21, 4) catch { return Err("a64 ft detail") })
+    cb.emit_u32(a64_enc_str(WZR, X21, 8) catch { return Err("a64 ft tag") })
+    cb.emit_u32(a64_enc_str(XZR, X21, 16) catch { return Err("a64 ft lo") })
+    cb.emit_u32(a64_enc_mov_reg(W0, WZR) catch { return Err("a64 ft w0") })
+    fixups.push(A64BranchFixup { off: cb.pos(), label_id: LBL_EPILOGUE, is_b26: true })
+    cb.emit_u32(a64_enc_b_placeholder())
+
+    // Shared checked-return trap stubs (zero sigsetjmp/longjmp!).
+    labels.push(A64LabelDef { id: LBL_TRAP_FUEL, off: cb.pos() })
+    cb.emit_u32(a64_enc_str(XZR, X19, 48) catch { return Err("a64 zero fuel") })
+    a64_emit_set_trap_jump(cb, CT_STATUS_FUEL_EXHAUSTED, CT_TRAP_NONE, fixups)?
+
+    labels.push(A64LabelDef { id: LBL_TRAP_OVERFLOW, off: cb.pos() })
+    a64_emit_set_trap_jump(cb, CT_STATUS_SEMANTIC_TRAP, CT_TRAP_OVERFLOW, fixups)?
+
+    labels.push(A64LabelDef { id: LBL_TRAP_DIV_ZERO, off: cb.pos() })
+    a64_emit_set_trap_jump(cb, CT_STATUS_SEMANTIC_TRAP, CT_TRAP_DIV_ZERO, fixups)?
+
+    labels.push(A64LabelDef { id: LBL_TRAP_ARENA_OOB, off: cb.pos() })
+    a64_emit_set_trap_jump(cb, CT_STATUS_SEMANTIC_TRAP, CT_TRAP_ARENA_OOB, fixups)?
+
+    labels.push(A64LabelDef { id: LBL_TRAP_BAD_CALL, off: cb.pos() })
+    a64_emit_set_trap_jump(cb, CT_STATUS_SEMANTIC_TRAP, CT_TRAP_BAD_CALL, fixups)?
+
+    labels.push(A64LabelDef { id: LBL_TRAP_FROM_W9, off: cb.pos() })
+    cb.emit_u32(a64_enc_str(W9, X21, 0) catch { return Err("a64 w9 status") })
+    cb.emit_u32(a64_enc_str(WZR, X21, 4) catch { return Err("a64 w9 detail") })
+    cb.emit_u32(a64_enc_mov_reg(W0, W9) catch { return Err("a64 w9 w0") })
+    fixups.push(A64BranchFixup { off: cb.pos(), label_id: LBL_EPILOGUE, is_b26: true })
+    cb.emit_u32(a64_enc_b_placeholder())
+
+    let mut ai: i64 = 0
+    while ai < assert_details.len() {
+        labels.push(A64LabelDef { id: LBL_TRAP_ASSERT_BASE + builtin.lossy_to[u32](ai), off: cb.pos() })
+        a64_emit_set_trap_jump(cb, CT_STATUS_SEMANTIC_TRAP, assert_details[ai], fixups)?
+        ai += 1
+    }
+
+    // Depth trap stub (does NOT increment depth_remaining because prologue didn't decrement it!).
+    labels.push(A64LabelDef { id: LBL_TRAP_DEPTH, off: cb.pos() })
+    a64_emit_mov_i64(cb, X9, builtin.to[i64](CT_STATUS_DEPTH_EXCEEDED))?
+    cb.emit_u32(a64_enc_str(W9, X21, 0) catch { return Err("a64 d status") })
+    cb.emit_u32(a64_enc_str(WZR, X21, 4) catch { return Err("a64 d detail") })
+    cb.emit_u32(a64_enc_mov_reg(W0, W9) catch { return Err("a64 d w0") })
+    fixups.push(A64BranchFixup { off: cb.pos(), label_id: LBL_EPILOGUE_NO_DEPTH, is_b26: true })
+    cb.emit_u32(a64_enc_b_placeholder())
+
+    // Normal/trap epilogue: restore depth_remaining + decrement cur_depth in flags.
+    labels.push(A64LabelDef { id: LBL_EPILOGUE, off: cb.pos() })
+    cb.emit_u32(a64_enc_ldr(W9, X19, 56) catch { return Err("a64 ep ldr depth") })
+    cb.emit_u32(a64_enc_add_imm(W9, W9, 1) catch { return Err("a64 ep inc depth") })
+    cb.emit_u32(a64_enc_str(W9, X19, 56) catch { return Err("a64 ep str depth") })
+    cb.emit_u32(a64_enc_ldr(W9, X19, 60) catch { return Err("a64 ep ldr flags") })
+    cb.emit_u32(a64_enc_sub_imm(W9, W9, 1) catch { return Err("a64 ep dec cur") })
+    cb.emit_u32(a64_enc_str(W9, X19, 60) catch { return Err("a64 ep str flags") })
+
+    labels.push(A64LabelDef { id: LBL_EPILOGUE_NO_DEPTH, off: cb.pos() })
+    cb.emit_u32(a64_enc_add_imm(SP, X29, 0) catch { return Err("a64 ep sp") })
+    cb.emit_u32(a64_enc_ldr(X19, X29, 16) catch { return Err("a64 rest x19") })
+    cb.emit_u32(a64_enc_ldr(X20, X29, 24) catch { return Err("a64 rest x20") })
+    cb.emit_u32(a64_enc_ldr(X21, X29, 32) catch { return Err("a64 rest x21") })
+    cb.emit_u32(a64_enc_ldr(X22, X29, 40) catch { return Err("a64 rest x22") })
+    cb.emit_u32(a64_enc_ldr(X23, X29, 48) catch { return Err("a64 rest x23") })
+    cb.emit_u32(a64_enc_ldr(X24, X29, 56) catch { return Err("a64 rest x24") })
+    cb.emit_u32(a64_enc_ldr(X25, X29, 64) catch { return Err("a64 rest x25") })
+    cb.emit_u32(a64_enc_ldr(X26, X29, 72) catch { return Err("a64 rest x26") })
+    cb.emit_u32(a64_enc_ldp_post(X29, X30, SP, 80) catch { return Err("a64 ldp fp/lr") })
+    cb.emit_u32(a64_enc_ret())
+
+    let fn_end = cb.pos()
+
+    // Patch all intra-function branch fixups via L1 `fixup.kova`.
+    let mut fi: i64 = 0
+    while fi < fixups.len() {
+        let fx = fixups[fi]
+        let mut found = false
+        let mut target_off: u64 = 0
+        let mut li: i64 = 0
+        while li < labels.len() {
+            if labels[li].id == fx.label_id {
+                found = true
+                target_off = labels[li].off
+                break
+            }
+            li += 1
+        }
+        if !found { return Err("a64 unresolved label") }
+        let old_word = cb.read_u32(builtin.lossy_to[i64](fx.off))
+        let new_word = if fx.is_b26 {
+            fixup_a64_b26(old_word, fx.off, target_off) catch { return Err("a64 fixup b26 overflow") }
+        } else {
+            fixup_a64_b19(old_word, fx.off, target_off) catch { return Err("a64 fixup b19 overflow") }
+        }
+        cb.write_u32(builtin.lossy_to[i64](fx.off), new_word)
+        fi += 1
+    }
+
+    return Ok((fn_start, fn_end))
+}
+
+/// Compile a full `CtIrProgram` into relocatable AArch64 machine code using
+/// strictly `packages/kova_isa` L1 encoders and fixups.
+pub fn ct_lower_aarch64(prog: CtIrProgram, sched: CtFuelSchedule) -> Result[CtA64CompiledImage, String] {
+    let mut cb = A64CodeBuf.new()
+    let mut symbols = Vec[CtA64Symbol].new()
+    let mut call_relocs = Vec[CtA64CallReloc].new()
+    let mut unwind_records = Vec[UnwindRecord].new()
+    let mut entry_offset: u64 = 0
+    let mut found_entry = false
+
+    let mut fi: i64 = 0
+    while fi < prog.funcs.len() {
+        let fid = prog.funcs[fi].id
+        let (fn_start, fn_end) = a64_lower_func(prog.funcs[fi].insts.as_slice(), sched, cb, call_relocs)?
+        symbols.push(CtA64Symbol { id: fid, offset: fn_start })
+        if fid == prog.entry_fn_id {
+            entry_offset = fn_start
+            found_entry = true
+        }
+        let urec = UnwindRecord.with_offsets(fn_start, fn_end, 80 + 624, 8, 0) catch {
+            return Err("a64 unwind record")
+        }
+        unwind_records.push(urec)
+        fi += 1
+    }
+
+    if !found_entry { return Err("a64 missing entry fn") }
+
+    // Validate every call relocation targets an existing function symbol.
+    let mut ri: i64 = 0
+    while ri < call_relocs.len() {
+        let cid = call_relocs[ri].callee_fn_id
+        if prog.find_func_index(cid).is_none() {
+            return Err("a64 call target missing")
+        }
+        ri += 1
+    }
+
+    return Ok(CtA64CompiledImage {
+        entry_offset: entry_offset,
+        code: cb.bytes,
+        symbols: symbols,
+        call_relocs: call_relocs,
+        unwind_records: unwind_records,
+    })
+}

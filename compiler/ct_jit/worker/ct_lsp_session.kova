@@ -1,0 +1,241 @@
+//! CTJIT-11: D4-LSP lease-safe session and automatic revision retirement
+//! integrating `x.isa.linker.PublishedCodeLease` with `std.mem.GenHandleTable`.
+//!
+//! Guarantees across overlapping revisions and rapid document edits:
+//!   - Advancing a document revision (`on_document_edit()`) AUTOMATICALLY
+//!     retires every live publication bound to `revision_id < new_revision`.
+//!   - While an evaluation still holds a pin, `ExecSlab.retire()` returns
+//!     `RetireOutcome.Deferred` (zero UAF!).
+//!   - Releasing pins in ANY order (including out-of-order!) drains retired
+//!     leases cleanly as soon as `active_pins == 0` with zero W^X leaks.
+//!   - Stale / retired ABA handles are deterministically rejected.
+package ct_jit_worker
+
+import x.isa.{
+    ExecArena,
+    ExecSlab,
+    PublishedCodeLease,
+    RetireOutcome,
+}
+import std.mem.{GenHandle, GenHandleTable}
+import std.collections.{Vec}
+
+/// Metadata tracked per published revision entry inside `CtLspSession`.
+pub struct CtLspRevRecord {
+    pub revision_id: u64,
+    pub code_bytes: i64,
+    pub active_pins: u32,
+    pub retired: bool,
+    pub drained: bool,
+    pub handle: GenHandle,
+}
+
+/// Lease-safe LSP code cache session enforcing bounded byte capacity (default
+/// 64 MiB for LSP) and automatic deferred W^X reclamation via
+/// `PublishedCodeLease` + `GenHandleTable`.
+pub struct CtLspSession {
+    pub current_revision: u64,
+    pub max_cache_bytes: i64,
+    pub live_bytes: i64,
+    pub arena: ExecArena,
+    pub slab: ExecSlab,
+    pub handles: GenHandleTable[u64],
+    pub records: Vec[CtLspRevRecord],
+    leases: Vec[Option[PublishedCodeLease]],
+    pub deferred_retires: u64,
+    pub reclaimed_retires: u64,
+    pub rejected_stale_lookups: u64,
+}
+
+impl CtLspSession {
+    pub fn new(slab_bytes: i64, max_cache_bytes: i64) -> Result[CtLspSession, String] {
+        let cap = if slab_bytes > 0 { slab_bytes } else { 1048576 }
+        let exec_arena = ExecArena.new(cap) catch { return Err("LSP ExecArena.new failed") }
+        let exec_slab = exec_arena.alloc_slab(cap) catch { return Err("LSP ExecSlab alloc failed") }
+        return Ok(CtLspSession {
+            current_revision: 1,
+            max_cache_bytes: if max_cache_bytes > 0 { max_cache_bytes } else { 67108864 },
+            live_bytes: 0,
+            arena: exec_arena,
+            slab: exec_slab,
+            handles: GenHandleTable[u64].new(),
+            records: Vec[CtLspRevRecord].new(),
+            leases: Vec[Option[PublishedCodeLease]].new(),
+            deferred_retires: 0,
+            reclaimed_retires: 0,
+            rejected_stale_lookups: 0,
+        })
+    }
+
+    /// Publish a `PublishedCodeLease` directly into session ownership so
+    /// subsequent `on_document_edit()` calls retire it AUTOMATICALLY.
+    pub fn publish_revision_lease(
+        mut self,
+        revision_id: u64,
+        move lease: PublishedCodeLease,
+    ) -> GenHandle {
+        let code_bytes = builtin.to[i64](lease.text_len())
+        let idx = builtin.lossy_to[u64](self.records.len())
+        let h = self.handles.insert(idx)
+        self.records.push(CtLspRevRecord {
+            revision_id: revision_id,
+            code_bytes: code_bytes,
+            active_pins: 1,
+            retired: false,
+            drained: false,
+            handle: h,
+        })
+        self.leases.push(Some(move lease))
+        self.live_bytes += code_bytes
+        if revision_id > self.current_revision {
+            self.current_revision = revision_id
+        }
+        return h
+    }
+
+    /// Acquire an additional execution pin on a live handle (for overlapping evals).
+    pub fn acquire_pin(mut self, h: GenHandle) -> bool {
+        let idx = match self.handles.get(h) {
+            Some(v) => v,
+            None => {
+                self.rejected_stale_lookups += 1
+                return false
+            },
+        }
+        let rec_i = builtin.lossy_to[i64](idx)
+        let mut rec = self.records[rec_i]
+        if rec.retired || rec.drained || rec.revision_id < self.current_revision {
+            self.rejected_stale_lookups += 1
+            return false
+        }
+        rec.active_pins += 1
+        self.records.set(rec_i, rec)
+        return true
+    }
+
+    /// Advance the LSP document revision on edit (`N -> N+1`) and AUTOMATICALLY
+    /// schedule retirement for every active publication with `revision_id < new_rev`.
+    /// Returns the number of newly retired publications.
+    pub fn on_document_edit(mut self) -> u64 {
+        self.current_revision += 1
+        let new_rev = self.current_revision
+        let mut retired_now: u64 = 0
+        let mut i: i64 = 0
+        while i < self.records.len() {
+            let mut rec = self.records[i]
+            if !rec.retired && !rec.drained && rec.revision_id < new_rev {
+                // Remove from live handle table so future lookups reject immediately.
+                let _ = self.handles.remove(rec.handle)
+                let old_lease_res = self.leases.replace(i, None)
+                let old_lease_opt: Option[PublishedCodeLease] = match move old_lease_res {
+                    Ok(move opt) => move opt,
+                    Err(_) => None,
+                }
+                if let Some(move lease) = old_lease_opt {
+                    let mut l = move lease
+                    let outcome = l.retire(self.slab) catch {
+                        rec.retired = true
+                        self.records.set(i, rec)
+                        self.leases.set(i, Some(move l))
+                        i += 1
+                        continue
+                    }
+                    rec.retired = true
+                    match outcome {
+                        RetireOutcome.Deferred => { self.deferred_retires += 1 },
+                        RetireOutcome.Reclaimed => { self.reclaimed_retires += 1 },
+                    }
+                    if rec.active_pins == 0 {
+                        rec.drained = true
+                        self.live_bytes -= rec.code_bytes
+                        if self.live_bytes < 0 { self.live_bytes = 0 }
+                        l.drain()
+                    } else {
+                        // Keep pinned lease alive until last `release_pin()` drains it.
+                        self.leases.set(i, Some(move l))
+                    }
+                } else {
+                    rec.retired = true
+                }
+                self.records.set(i, rec)
+                retired_now += 1
+            }
+            i += 1
+        }
+        return retired_now
+    }
+
+    /// Release one execution pin (supports out-of-order release across overlapping
+    /// revisions!). If the revision is already retired and this was the last pin,
+    /// automatically drains the backing `PublishedCodeLease` and reclaims W^X pages.
+    pub fn release_pin(mut self, h: GenHandle) -> bool {
+        let mut found_i: i64 = -1
+        let mut i: i64 = 0
+        while i < self.records.len() {
+            if self.records[i].handle.eq(h) {
+                found_i = i
+                break
+            }
+            i += 1
+        }
+        if found_i < 0 { return false }
+        let mut rec = self.records[found_i]
+        if rec.drained || rec.active_pins == 0 { return false }
+        rec.active_pins -= 1
+        let mut drained_now = false
+        if rec.retired && rec.active_pins == 0 {
+            let old_res = self.leases.replace(found_i, None)
+            let old_opt: Option[PublishedCodeLease] = match move old_res {
+                Ok(move opt) => move opt,
+                Err(_) => None,
+            }
+            if let Some(move lease) = old_opt {
+                lease.drain()
+            }
+            rec.drained = true
+            self.live_bytes -= rec.code_bytes
+            if self.live_bytes < 0 { self.live_bytes = 0 }
+            drained_now = true
+        }
+        self.records.set(found_i, rec)
+        return drained_now
+    }
+
+    /// Validate a handle belongs to a live, non-stale revision (rejects ABA & retired handles).
+    pub fn resolve_live_revision(mut self, h: GenHandle) -> Option[u64] {
+        let idx = match self.handles.get(h) {
+            Some(v) => v,
+            None => {
+                self.rejected_stale_lookups += 1
+                return None
+            },
+        }
+        let rec = self.records[builtin.lossy_to[i64](idx)]
+        if rec.retired || rec.drained || rec.revision_id < self.current_revision {
+            self.rejected_stale_lookups += 1
+            return None
+        }
+        return Some(rec.revision_id)
+    }
+
+    /// Returns true iff all published W^X pages have been reclaimed cleanly (zero leaks).
+    pub fn has_zero_leaks(self) -> bool {
+        return self.live_bytes == 0 && self.handles.len() == 0
+    }
+
+    pub fn drop(mut self) -> void {
+        let mut i: i64 = 0
+        while i < self.leases.len() {
+            let old_res = self.leases.replace(i, None)
+            let old_opt: Option[PublishedCodeLease] = match move old_res {
+                Ok(move opt) => move opt,
+                Err(_) => None,
+            }
+            if let Some(move lease) = old_opt {
+                lease.drain()
+            }
+            i += 1
+        }
+        self.handles.drop()
+    }
+}

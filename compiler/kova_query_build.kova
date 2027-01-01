@@ -5770,7 +5770,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let cpu_profile = if resolved_cpu == "native" { lil_host_cpu_profile() } else { "" }
     let opt_remarks_val = driver_option(plan, "--opt-remarks") ?? { sess.opt_remarks }
     let opt_remarks_active = opt_remarks_val != "" && opt_remarks_val != "none"
-    let no_cache = sess.no_cache || (!plan.session.config.populated && unsafe { keel_env_get("KEEL_NO_CACHE") } == "1") || (resolved_cpu == "native" && cpu_profile == "") || opt_remarks_active
+    let ct_jit_active = sess.ct_jit_route == "native-worker" || sess.ct_jit_route == "native-diff"
+    let no_cache = sess.no_cache || ct_jit_active || (!plan.session.config.populated && unsafe { keel_env_get("KEEL_NO_CACHE") } == "1") || (resolved_cpu == "native" && cpu_profile == "") || opt_remarks_active
 
     let libraries_buf = buf_new()
     defer { unsafe { keel_buf_free(libraries_buf) } }
@@ -6112,21 +6113,30 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         let producer = db.pkgs.index_get(qdb_i64(graph.entry_pkg_id))
         scan_bind_files(db, producer.file_ids, producer.pkg_name, "#abi=" + package_abi + "\n")
     }
-    if !str_eq(graph.trusted_pure_ffi_csv, "") || graph.has_allow_unsafe {
+    if !str_eq(graph.trusted_pure_ffi_csv, "") || graph.has_allow_unsafe || sess.ct_jit_route != "" {
         let mut st_cfg = db.state.index_get(0)
-        st_cfg.config.target.trusted_pure_ffi_csv = graph.trusted_pure_ffi_csv
-        st_cfg.config.has_allow_unsafe = graph.has_allow_unsafe
-        st_cfg.config.allow_unsafe_ffi = graph.allow_unsafe_ffi
-        st_cfg.config.allow_unsafe_mem = graph.allow_unsafe_mem
+        if !str_eq(graph.trusted_pure_ffi_csv, "") || graph.has_allow_unsafe {
+            st_cfg.config.target.trusted_pure_ffi_csv = graph.trusted_pure_ffi_csv
+            st_cfg.config.has_allow_unsafe = graph.has_allow_unsafe
+            st_cfg.config.allow_unsafe_ffi = graph.allow_unsafe_ffi
+            st_cfg.config.allow_unsafe_mem = graph.allow_unsafe_mem
+        }
+        if sess.ct_jit_route != "" {
+            st_cfg.config.target.ct_jit_route = sess.ct_jit_route
+            st_cfg.config.target.ct_worker_bin = sess.ct_worker_bin
+        }
         let allow_unsafe_salt = if graph.has_allow_unsafe {
             "\nallow_unsafe=1:" + (if graph.allow_unsafe_ffi { "1" } else { "0" }) +
                 ":" + (if graph.allow_unsafe_mem { "1" } else { "0" })
         } else { "" }
+        let ct_jit_salt = if sess.ct_jit_route != "" {
+            "\nct_jit=" + sess.ct_jit_route + ":" + sess.ct_worker_bin
+        } else { "" }
         st_cfg.config.cache_salt = query_hash_fnv64(
-            cache_target + "\n" + graph.trusted_pure_ffi_csv + allow_unsafe_salt
+            cache_target + "\n" + graph.trusted_pure_ffi_csv + allow_unsafe_salt + ct_jit_salt
         )
         st_cfg.config.proof_config_salt = query_hash_fnv64(
-            proof_cache_target + "\n" + graph.trusted_pure_ffi_csv + allow_unsafe_salt
+            proof_cache_target + "\n" + graph.trusted_pure_ffi_csv + allow_unsafe_salt + ct_jit_salt
         )
         let mut st_box = db.state
         st_box.index_set(0, st_cfg)
