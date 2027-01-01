@@ -41,7 +41,7 @@ class CbpirSchemaParityTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("sections=14", proc.stdout)
         self.assertIn("opcodes=118", proc.stdout)
-        self.assertIn("records=15", proc.stdout)
+        self.assertIn("records=17", proc.stdout)
 
     def test_schema_counts_and_invariants(self) -> None:
         self.assertEqual(gen.validate_schema(self.schema), [])
@@ -71,7 +71,7 @@ class CbpirSchemaParityTests(unittest.TestCase):
         for op in opcodes:
             self.assertTrue(op["ops"].strip(), f"empty operand shape for {op['name']}")
 
-        self.assertEqual(len(self.schema["records"]), 15)
+        self.assertEqual(len(self.schema["records"]), 17)
 
     def test_abi_fingerprint_parity(self) -> None:
         fp_hex_line = f'"{self.digest}"'

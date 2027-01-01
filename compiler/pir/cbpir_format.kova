@@ -20,8 +20,8 @@ import std.text.{starts_with, ends_with, byte_len, byte_slice, find_byte_offset,
 // ---------------------------------------------------------------------------
 // Wire Constants & Schema ABI Fingerprint
 // ---------------------------------------------------------------------------
-pub const CBPIR_SCHEMA_FINGERPRINT_HEX: String = "8517e87a9585cba85a8e46000437db32eedc21db8110ed2f5f0d0d2564dc57e4"
-pub const CBPIR_SCHEMA_FINGERPRINT_U64: u64 = 0x8517e87a9585cba8
+pub const CBPIR_SCHEMA_FINGERPRINT_HEX: String = "344ff6d5207194c7556fd878b26684f2680c26c6919821c2c8732349a9e19510"
+pub const CBPIR_SCHEMA_FINGERPRINT_U64: u64 = 0x344ff6d5207194c7
 pub const CBPIR_MAGIC: u32 = 0x52504243 // "CBPR" little-endian
 pub const CBPIR_VERSION: u16 = 1
 pub const CBPIR_HEADER_SIZE: u16 = 64
@@ -32,6 +32,9 @@ pub const CBPIR_NONE: u32 = 0xffffffff
 pub const CBPIR_MAX_BYTES: i64 = 4294967295
 pub const CBPIR_BLAKE3_OFFSET: i64 = 40
 pub const CBPIR_BLAKE3_LEN: i64 = 24
+pub const CBPIR_TYLAYOUT_MAGIC: u32 = 0x54594c43 // "CLYT" little-endian
+pub const CBPIR_TYLAYOUT_VERSION: u32 = 1
+pub const CBPIR_TYLAYOUT_FOOTER_WORDS: i64 = 8
 
 // Section Directory Kinds (1..14)
 pub const CBPIR_SEC_STRTAB: u32 = 1
@@ -66,7 +69,8 @@ pub const CBPIR_MOD_HAS_TLS: u32 = 0x00000002
 pub const CBPIR_MOD_HAS_CORO: u32 = 0x00000004
 pub const CBPIR_MOD_HAS_BLAKE3: u32 = 0x00000008
 pub const CBPIR_MOD_CORO_SPLIT_DONE: u32 = 0x00000010
-pub const CBPIR_MOD_FLAGS_MASK: u32 = 0x0000001e
+pub const CBPIR_MOD_HAS_TYPE_LAYOUTS: u32 = 0x00000020
+pub const CBPIR_MOD_FLAGS_MASK: u32 = 0x0000003e
 
 // Type Kinds (CbpirType.kind — u8)
 pub const CBPIR_TY_INVALID: u8 = 0
@@ -128,6 +132,24 @@ pub const CBPIR_FIELDF_RUNTIME: u32 = 0x00000004
 pub const CBPIR_FIELDF_BORROW_REF: u32 = 0x00000008
 pub const CBPIR_FIELDF_BORROW_LARGE: u32 = 0x00000010
 pub const CBPIR_FIELDF_FLAGS_MASK: u32 = 0x0000001f
+
+// Type Layout Flags (CbpirTypeLayout.layout_flags)
+pub const CBPIR_TLF_CUSTOM: u32 = 0x00000001
+pub const CBPIR_TLF_REORDERED: u32 = 0x00000002
+pub const CBPIR_TLF_PACKED: u32 = 0x00000004
+pub const CBPIR_TLF_TRANSPARENT: u32 = 0x00000008
+pub const CBPIR_TLF_NICHE_OPT: u32 = 0x00000010
+pub const CBPIR_TLF_NULLABLE_OPT: u32 = 0x00000020
+pub const CBPIR_TLF_SRET_AGG: u32 = 0x00000040
+pub const CBPIR_TLF_FLAGS_MASK: u32 = 0x0000007f
+
+// Field Layout Flags (CbpirFieldLayout.flags)
+pub const CBPIR_FLF_OMITTED_ZST: u32 = 0x00000001
+pub const CBPIR_FLF_TRAP_MESSAGE: u32 = 0x00000002
+pub const CBPIR_FLF_EXPLICIT_ALIGN: u32 = 0x00000004
+pub const CBPIR_FLF_ALIGN_SHIFT: u32 = 16
+pub const CBPIR_FLF_ALIGN_MASK: u32 = 0xffff0000
+pub const CBPIR_FLF_FLAGS_MASK: u32 = 0xffff0007
 
 // Global Kinds & Flags
 pub const CBPIR_GLOBAL_VTABLE: u8 = 1
@@ -579,6 +601,19 @@ pub const CBPIR_FILE_SIZE: i64 = 8
 pub const CBPIR_FILE_OFF_PATH_SYM: i64 = 0
 pub const CBPIR_FILE_OFF_FLAGS: i64 = 4
 
+pub const CBPIR_TYLAYOUT_SIZE: i64 = 24
+pub const CBPIR_TYLAYOUT_OFF_SIZE: i64 = 0
+pub const CBPIR_TYLAYOUT_OFF_ALIGN: i64 = 8
+pub const CBPIR_TYLAYOUT_OFF_LAYOUT_FLAGS: i64 = 12
+pub const CBPIR_TYLAYOUT_OFF_PAYLOAD_OR_FIELDS_START: i64 = 16
+pub const CBPIR_TYLAYOUT_OFF_PAYLOAD_OR_FIELDS_LEN: i64 = 20
+
+pub const CBPIR_FLDLAYOUT_SIZE: i64 = 16
+pub const CBPIR_FLDLAYOUT_OFF_DECL_INDEX: i64 = 0
+pub const CBPIR_FLDLAYOUT_OFF_BYTE_OFFSET: i64 = 4
+pub const CBPIR_FLDLAYOUT_OFF_SIZE: i64 = 8
+pub const CBPIR_FLDLAYOUT_OFF_FLAGS: i64 = 12
+
 // ---------------------------------------------------------------------------
 // Fixed-Stride @repr(.c) Wire Records (Byte-Identical to cbpir_wire.h)
 // ---------------------------------------------------------------------------
@@ -731,6 +766,23 @@ pub struct CbpirScope {
 @repr(.c)
 pub struct CbpirFile {
     pub path_sym: u32,
+    pub flags: u32,
+}
+
+@repr(.c)
+pub struct CbpirTypeLayout {
+    pub size: u64,
+    pub align: u32,
+    pub layout_flags: u32,
+    pub payload_or_fields_start: u32,
+    pub payload_or_fields_len: u32,
+}
+
+@repr(.c)
+pub struct CbpirFieldLayout {
+    pub decl_index: u32,
+    pub byte_offset: u32,
+    pub size: u32,
     pub flags: u32,
 }
 // END GENERATED CBPIR SCHEMA
@@ -1108,6 +1160,8 @@ impl CbpirInternPool {
     // Serialize all 14 tables into an immutable, 8-byte-aligned CBPIR v1 blob.
     pub fn serialize(self, module_flags: u32, pkg_name_sym: u32, entry_fn_id: u32, compute_blake3: bool) -> Result[DomainBytes, String] {
         cbpir_validate_probes(self)?
+        let trailer = cbpir_build_layout_trailer(self)?
+        defer trailer.drop()
         let span_scope_count = self.spans.len() + self.scopes.len()
         let counts: [14]i64 = [
             self.strtab.len(),
@@ -1120,7 +1174,7 @@ impl CbpirInternPool {
             self.pods.len(),
             self.blocks.len(),
             self.insts.len(),
-            self.extra_u32.len(),
+            self.extra_u32.len() + trailer.len(),
             self.consts.len(),
             span_scope_count,
             self.files.len(),
@@ -1136,18 +1190,19 @@ impl CbpirInternPool {
                 return Err("cbpir: total blob size exceeds 4GiB limit")
             }
         }
-        let mut flags = module_flags
+        let mut flags = module_flags & ~CBPIR_MOD_HAS_TYPE_LAYOUTS
+        if trailer.len() > 0 { flags = flags | CBPIR_MOD_HAS_TYPE_LAYOUTS }
         if compute_blake3 { flags = flags | CBPIR_MOD_HAS_BLAKE3 }
 
         let mut out = DomainBytes.owned_with_capacity(total_size) catch { return Err("cbpir: oom output blob") }
-        self.write_blob(mut out, counts, total_size, flags, pkg_name_sym, entry_fn_id, compute_blake3) catch err {
+        self.write_blob(mut out, trailer, counts, total_size, flags, pkg_name_sym, entry_fn_id, compute_blake3) catch err {
             out.drop()
             return Err(err)
         }
         return Ok(move out)
     }
 
-    fn write_blob(self, mut out: DomainBytes, counts: [14]i64, total_size: i64, flags: u32,
+    fn write_blob(self, mut out: DomainBytes, trailer: DomainVec[u32], counts: [14]i64, total_size: i64, flags: u32,
                   pkg_name_sym: u32, entry_fn_id: u32, compute_blake3: bool) -> Result[void, String] {
 
         // 1. Header (64 bytes)
@@ -1306,9 +1361,13 @@ impl CbpirInternPool {
         }
         cbpir_pad8(mut out)?
 
-        // 13. Section 11: ExtraU32Tab (stride 4)
+        // 13. Section 11: ExtraU32Tab (stride 4) + optional precomputed layout trailer
         for i in 0..self.extra_u32.len() {
             let w = self.extra_u32.index_get(i)
+            cbpir_append_u32(mut out, w)?
+        }
+        for i in 0..trailer.len() {
+            let w = trailer.index_get(i)
             cbpir_append_u32(mut out, w)?
         }
         cbpir_pad8(mut out)?
@@ -1434,6 +1493,77 @@ impl ValidatedCbpirView {
 pub fn cbpir_validate_blob(bytes: DomainBytes) -> Result[CbpirHeader, String] {
     let view = cbpir_validate_view(bytes)?
     return Ok(view.header)
+}
+
+fn cbpir_validate_layout_footer(base: i64, ext_off: i64, phys_cnt: i64, ty_cnt: i64, blob_len: i64) -> Result[i64, String] {
+    if blob_len < CBPIR_PAYLOAD_OFFSET || ext_off < CBPIR_PAYLOAD_OFFSET ||
+       ext_off > blob_len || (ext_off & 3) != 0 {
+        return Err("cbpir: invalid EXTRAU32TAB offset")
+    }
+    if phys_cnt < 0 || phys_cnt > (blob_len - ext_off) / 4 {
+        return Err("cbpir: EXTRAU32TAB extent out of bounds")
+    }
+    if phys_cnt < CBPIR_TYLAYOUT_FOOTER_WORDS {
+        return Err("cbpir: truncated type layout footer")
+    }
+    let body_end = phys_cnt - CBPIR_TYLAYOUT_FOOTER_WORDS
+    let foot = ext_off + body_end * 4
+    let m0 = cbpir_read_u32(base, foot)
+    let ver = cbpir_read_u32(base, foot + 4)
+    let tcnt = cbpir_read_u32(base, foot + 8)
+    let fl64 = cbpir_read_u32(base, foot + 12)
+    let fl32 = cbpir_read_u32(base, foot + 16)
+    let start64 = cbpir_read_u32(base, foot + 20)
+    let start32 = cbpir_read_u32(base, foot + 24)
+    let m1 = cbpir_read_u32(base, foot + 28)
+    let tcnt_i = builtin.to[i64](tcnt)
+    if m0 != CBPIR_TYLAYOUT_MAGIC || m1 != CBPIR_TYLAYOUT_MAGIC ||
+       ver != CBPIR_TYLAYOUT_VERSION || tcnt_i != ty_cnt {
+        return Err("cbpir: invalid type layout footer")
+    }
+    let twords = tcnt_i * 6
+    let fl64_w = builtin.to[i64](fl64) * 4
+    let fl32_w = builtin.to[i64](fl32) * 4
+    let s64 = builtin.to[i64](start64)
+    let s32 = builtin.to[i64](start32)
+    if s64 > body_end || twords > body_end - s64 || fl64_w > body_end - s64 - twords {
+        return Err("cbpir: type layout table64 out of bounds")
+    }
+    if s64 + twords + fl64_w != s32 {
+        return Err("cbpir: non-contiguous type layout tables")
+    }
+    if s32 > body_end || twords > body_end - s32 || fl32_w > body_end - s32 - twords {
+        return Err("cbpir: type layout table32 out of bounds")
+    }
+    if s32 + twords + fl32_w != body_end {
+        return Err("cbpir: non-contiguous type layout footer")
+    }
+    return Ok(s64)
+}
+
+fn cbpir_logical_extra_count(bytes: DomainBytes, base: i64, dir: CbpirSectionDir) -> Result[i64, String] {
+    let blob_len = bytes.len()
+    if blob_len < CBPIR_PAYLOAD_OFFSET {
+        return Err("cbpir: truncated blob header")
+    }
+    let ulen = builtin.bitcast[u64](blob_len)
+    if dir.offset < builtin.bitcast[u64](CBPIR_PAYLOAD_OFFSET) || dir.offset > ulen || (dir.offset & 3) != 0 {
+        return Err("cbpir: invalid EXTRAU32TAB offset")
+    }
+    if dir.count > (ulen - dir.offset) / 4 {
+        return Err("cbpir: EXTRAU32TAB extent out of bounds")
+    }
+    let phys_cnt = builtin.bitcast[i64](dir.count)
+    let module_flags = cbpir_read_u32(base, CBPIR_HDR_OFF_MODULE_FLAGS)
+    if (module_flags & CBPIR_MOD_HAS_TYPE_LAYOUTS) == 0 {
+        return Ok(phys_cnt)
+    }
+    let ty_dir = cbpir_read_section_dir(bytes, 2)?
+    if ty_dir.offset < builtin.bitcast[u64](CBPIR_PAYLOAD_OFFSET) || ty_dir.offset > ulen ||
+       ty_dir.count > (ulen - ty_dir.offset) / 32 {
+        return Err("cbpir: TYPETAB extent out of bounds")
+    }
+    return cbpir_validate_layout_footer(base, builtin.bitcast[i64](dir.offset), phys_cnt, builtin.bitcast[i64](ty_dir.count), blob_len)
 }
 
 pub fn cbpir_validate_view(bytes: DomainBytes) -> Result[CbpirView, String] {
@@ -1578,6 +1708,12 @@ pub fn cbpir_validate_view(bytes: DomainBytes) -> Result[CbpirView, String] {
            scopes_start + scopes_len > counts[12] {
             return Err("cbpir: pod slice out of bounds")
         }
+    }
+
+    // If the module carries precomputed type layouts, validate the CLYT footer
+    // strictly and expose ONLY the logical operand prefix [0..start64) in counts[10].
+    if (module_flags & CBPIR_MOD_HAS_TYPE_LAYOUTS) != 0 {
+        counts[10] = cbpir_validate_layout_footer(base, offsets[10], counts[10], counts[2], size)?
     }
 
     // Validate BlockTab bounds.
@@ -1824,9 +1960,10 @@ fn cbpir_decode_inst(base: i64, at: i64) -> Result[CbpirInst, String] {
 pub fn cbpir_read_extra_u32(bytes: DomainBytes, idx: u32) -> Result[u32, String] {
     let base = cbpir_base_ptr(bytes)?
     let dir = cbpir_read_section_dir(bytes, 10)?
-    let i = builtin.to[u64](idx)
-    if i >= dir.count { return Err("cbpir: extra_u32 index out of range") }
-    let at = builtin.bitcast[i64](dir.offset) + builtin.bitcast[i64](i) * 4
+    let logical_cnt = cbpir_logical_extra_count(bytes, base, dir)?
+    let i = builtin.to[i64](idx)
+    if i >= logical_cnt { return Err("cbpir: extra_u32 index out of range") }
+    let at = builtin.bitcast[i64](dir.offset) + i * 4
     return cbpir_decode_extra_u32(base, at)
 }
 
@@ -2164,21 +2301,24 @@ pub fn cbpir_cleanup_count(blob: DomainBytes, handle: u32) -> Result[i64, String
         return Err("cbpir: bad cleanup metadata magic")
     }
     let count = builtin.to[i64](cbpir_read_extra_u32(blob, handle)?)
+    let base = cbpir_base_ptr(blob)?
     let dir = cbpir_read_section_dir(blob, 10)?
-    if builtin.to[i64](handle) + 1 + count * CBPIR_CLEANUP_WORDS > builtin.bitcast[i64](dir.count) {
+    let logical_cnt = cbpir_logical_extra_count(blob, base, dir)?
+    if builtin.to[i64](handle) + 1 + count * CBPIR_CLEANUP_WORDS > logical_cnt {
         return Err("cbpir: truncated cleanup metadata")
     }
     return Ok(count)
 }
 
 pub fn cbpir_cleanup_row(blob: DomainBytes, handle: u32, index: i64) -> Result[CbpirCleanupBinding, String] {
+    let base = cbpir_base_ptr(blob)?
     let dir = cbpir_read_section_dir(blob, 10)?
+    let logical_cnt = cbpir_logical_extra_count(blob, base, dir)?
     let word = builtin.to[i64](handle) + 1 + index * CBPIR_CLEANUP_WORDS
     if handle == 0 || index < 0 || index >= builtin.to[i64](cbpir_read_extra_u32(blob, handle)?) ||
-       word + CBPIR_CLEANUP_WORDS > builtin.bitcast[i64](dir.count) {
+       word + CBPIR_CLEANUP_WORDS > logical_cnt {
         return Err("cbpir: invalid cleanup record index")
     }
-    let base = cbpir_base_ptr(blob)?
     let at = builtin.bitcast[i64](dir.offset) + word * 4
     return Ok(CbpirCleanupBinding {
         inst: cbpir_read_u32(base, at), role: cbpir_read_u32(base, at + 4),
@@ -2523,4 +2663,403 @@ pub fn cbpir_removed_operation(ins: CbpirInst) -> String {
     } else if (ins.flags & CBPIR_FLAG_NO_OVERFLOW) == 0 || (ins.flags & CBPIR_IF_FP) != 0 ||
         (ins.opcode == CBPIR_OP_UPDATE && ins.op1 != 4) { return "" }
     return kind
+}
+
+// ---------------------------------------------------------------------------
+// Single-Source-of-Truth Type Layout Emitter (64-bit & 32-bit target tables)
+// ---------------------------------------------------------------------------
+struct CbpirLayoutCalc {
+    ptr_bytes: u64,
+    done: DomainVec[u8],
+    sizes: DomainVec[u64],
+    aligns: DomainVec[u32],
+    flags: DomainVec[u32],
+    p_start: DomainVec[u32],
+    p_len: DomainVec[u32],
+    field_layouts: DomainVec[CbpirFieldLayout],
+}
+
+fn cl_is_pow2_align(a: u32) -> bool {
+    return a >= 1 && a <= 4096 && (a & (a - 1)) == 0
+}
+
+fn cl_align_up(val: u64, al: u64) -> Result[u64, String] {
+    if al <= 1 { return Ok(val) }
+    let rem = val % al
+    if rem == 0 { return Ok(val) }
+    let pad = al - rem
+    if pad > 0xffffffffffffffff - val { return Err("layout: align overflow") }
+    return Ok(val + pad)
+}
+
+fn cl_checked_add(a: u64, b: u64) -> Result[u64, String] {
+    if b > 0xffffffffffffffff - a { return Err("layout: add overflow") }
+    return Ok(a + b)
+}
+
+fn cl_is_void(pool: CbpirInternPool, tid: u32) -> bool {
+    if tid == CBPIR_NONE { return true }
+    let idx = builtin.to[i64](tid)
+    if idx < 0 || idx >= pool.types.len() { return false }
+    return pool.types.index_get(idx).kind == CBPIR_TY_VOID
+}
+
+fn cl_is_text(pool: CbpirInternPool, tid: u32) -> bool {
+    let idx = builtin.to[i64](tid)
+    if idx < 0 || idx >= pool.types.len() { return false }
+    let k = pool.types.index_get(idx).kind
+    return k == CBPIR_TY_STRING || k == CBPIR_TY_BYTES
+}
+
+fn cl_is_niche_opt(t: CbpirType) -> bool {
+    return t.kind == CBPIR_TY_OPT && t.tag_bits >= 1 && t.tag_bits <= 5
+}
+
+fn cl_is_nullable_opt(pool: CbpirInternPool, t: CbpirType) -> bool {
+    if t.kind != CBPIR_TY_OPT { return false }
+    let idx = builtin.to[i64](t.first)
+    if idx < 0 || idx >= pool.types.len() { return false }
+    let ik = pool.types.index_get(idx).kind
+    return ik == CBPIR_TY_REF || ik == CBPIR_TY_DYN
+}
+
+fn cl_enum_tag_bytes(tag_bits: u16) -> u64 {
+    if tag_bits == 8 { return 1 }
+    if tag_bits == 16 { return 2 }
+    if tag_bits == 64 { return 8 }
+    return 4
+}
+
+fn cl_payload_layout(pool: CbpirInternPool, mut calc: CbpirLayoutCalc, tid: u32, depth: i64) -> Result[(u64, u32), String] {
+    if cl_is_void(pool, tid) { return Ok((1, 1)) }
+    return cl_compute(pool, mut calc, tid, depth)
+}
+
+fn cl_is_sret_agg(pool: CbpirInternPool, mut calc: CbpirLayoutCalc, tid: u32, depth: i64) -> bool {
+    if depth > 64 { return false }
+    let idx = builtin.to[i64](tid)
+    if idx < 0 || idx >= pool.types.len() { return false }
+    let t = pool.types.index_get(idx)
+    if t.kind == CBPIR_TY_STRUCT && (t.flags & CBPIR_TYF_TRANSPARENT) != 0 {
+        let fstart = builtin.to[i64](t.extra_start)
+        let flen = builtin.to[i64](t.extra_len)
+        if fstart + flen > pool.fields.len() { return false }
+        for i in 0..flen {
+            let ftid = pool.fields.index_get(fstart + i).type_id
+            let fl = cl_compute(pool, mut calc, ftid, depth + 1) catch { return false }
+            if fl.0 != 0 { return cl_is_sret_agg(pool, mut calc, ftid, depth + 1) }
+        }
+        return false
+    }
+    if t.kind == CBPIR_TY_STRUCT || t.kind == CBPIR_TY_ARRAY ||
+       t.kind == CBPIR_TY_ENUM || t.kind == CBPIR_TY_RES { return true }
+    if t.kind == CBPIR_TY_OPT {
+        if cl_is_nullable_opt(pool, t) { return false }
+        if cl_is_niche_opt(t) {
+            let ii = builtin.to[i64](t.first)
+            return ii >= 0 && ii < pool.types.len() && pool.types.index_get(ii).kind == CBPIR_TY_STRUCT
+        }
+        return true
+    }
+    return false
+}
+
+struct ClFieldEntry {
+    decl_idx: u32,
+    size: u64,
+    eff_align: u32,
+    requested: u32,
+    omitted_zst: bool,
+    trap_message: bool,
+}
+
+fn cl_compute(pool: CbpirInternPool, mut calc: CbpirLayoutCalc, tid: u32, depth: i64) -> Result[(u64, u32), String] {
+    if depth > 96 { return Err("layout: recursive type depth exceeded") }
+    if tid == CBPIR_NONE { return Ok((0, 1)) }
+    let idx = builtin.to[i64](tid)
+    if idx < 0 || idx >= pool.types.len() { return Err("layout: type_id out of range") }
+    let st = calc.done.index_get(idx)
+    if st == 2 { return Ok((calc.sizes.index_get(idx), calc.aligns.index_get(idx))) }
+    if st == 1 { return Err("layout: cyclic by-value type") }
+    calc.done.index_set(idx, 1)
+
+    let t = pool.types.index_get(idx)
+    let k = t.kind
+    let mut sz: u64 = 0
+    let mut al: u32 = 1
+    let mut lflags: u32 = 0
+    let mut p0: u32 = 0
+    let mut p1: u32 = 0
+
+    if k == CBPIR_TY_VOID {
+        sz = 0; al = 1
+    } else if k == CBPIR_TY_BOOL || k == CBPIR_TY_I8 || k == CBPIR_TY_U8 {
+        sz = 1; al = 1
+    } else if k == CBPIR_TY_I16 || k == CBPIR_TY_U16 {
+        sz = 2; al = 2
+    } else if k == CBPIR_TY_I32 || k == CBPIR_TY_U32 || k == CBPIR_TY_CHAR || k == CBPIR_TY_F32 {
+        sz = 4; al = 4
+    } else if k == CBPIR_TY_I64 || k == CBPIR_TY_U64 || k == CBPIR_TY_F64 {
+        sz = 8; al = 8
+    } else if k == CBPIR_TY_I128 || k == CBPIR_TY_U128 {
+        sz = 16; al = 16
+    } else if k == CBPIR_TY_ISIZE || k == CBPIR_TY_USIZE || k == CBPIR_TY_MEM ||
+              k == CBPIR_TY_PTR || k == CBPIR_TY_PTR_MUT || k == CBPIR_TY_REF ||
+              k == CBPIR_TY_FNPTR || k == CBPIR_TY_INTERNAL_ERROR ||
+              k == CBPIR_TY_UNKNOWN || k == CBPIR_TY_TRAIT {
+        sz = calc.ptr_bytes; al = builtin.truncate[u32](calc.ptr_bytes)
+    } else if k == CBPIR_TY_STRING || k == CBPIR_TY_BYTES {
+        sz = 24; al = 8
+    } else if k == CBPIR_TY_DYN || k == CBPIR_TY_CLOSURE || k == CBPIR_TY_SLICE || k == CBPIR_TY_SLICE_MUT {
+        sz = calc.ptr_bytes * 2; al = builtin.truncate[u32](calc.ptr_bytes)
+    } else if k == CBPIR_TY_ARRAY {
+        let elem = cl_payload_layout(pool, mut calc, t.first, depth + 1)?
+        let mut count: u64 = 0
+        if t.second != CBPIR_NONE {
+            let ci = builtin.to[i64](t.second)
+            if ci < 0 || ci >= pool.consts.len() { return Err("layout: array len const out of bounds") }
+            count = pool.consts.index_get(ci).bits_or_off
+        }
+        if elem.0 > 0 && count > 0xffffffffffffffff / elem.0 { return Err("layout: array overflow") }
+        sz = elem.0 * count; al = elem.1
+    } else if k == CBPIR_TY_OPT {
+        if cl_is_niche_opt(t) {
+            let ii = builtin.to[i64](t.first)
+            if ii < 0 || ii >= pool.types.len() { return Err("layout: niche opt inner out of range") }
+            let it = pool.types.index_get(ii)
+            if it.kind == CBPIR_TY_BOOL {
+                sz = 1; al = 1
+            } else if it.kind == CBPIR_TY_ENUM {
+                let tsz = cl_enum_tag_bytes(it.tag_bits)
+                sz = tsz; al = builtin.truncate[u32](tsz)
+            } else {
+                let inner = cl_compute(pool, mut calc, t.first, depth + 1)?
+                sz = inner.0; al = inner.1
+            }
+            lflags = lflags | CBPIR_TLF_NICHE_OPT
+        } else if cl_is_nullable_opt(pool, t) {
+            let inner = cl_compute(pool, mut calc, t.first, depth + 1)?
+            sz = inner.0; al = inner.1; lflags = lflags | CBPIR_TLF_NULLABLE_OPT
+        } else {
+            let p = cl_payload_layout(pool, mut calc, t.first, depth + 1)?
+            al = if p.1 > 1 { p.1 } else { 1 }
+            let poff = cl_align_up(1, builtin.to[u64](al))?
+            sz = cl_align_up(cl_checked_add(poff, p.0)?, builtin.to[u64](al))?
+            p0 = builtin.truncate[u32](poff)
+        }
+    } else if k == CBPIR_TY_RES {
+        let ok = cl_payload_layout(pool, mut calc, t.first, depth + 1)?
+        let er = cl_payload_layout(pool, mut calc, t.second, depth + 1)?
+        let ok_off = cl_align_up(1, builtin.to[u64](ok.1))?
+        let err_off = cl_align_up(cl_checked_add(ok_off, ok.0)?, builtin.to[u64](er.1))?
+        al = if ok.1 > er.1 { ok.1 } else { er.1 }
+        if al < 1 { al = 1 }
+        sz = cl_align_up(cl_checked_add(err_off, er.0)?, builtin.to[u64](al))?
+        p0 = builtin.truncate[u32](ok_off)
+        p1 = builtin.truncate[u32](err_off)
+    } else if k == CBPIR_TY_ERRUNION {
+        let es = builtin.to[i64](t.extra_start)
+        let el = builtin.to[i64](t.extra_len)
+        if es + el > pool.extra_u32.len() { return Err("layout: errunion out of bounds") }
+        let mut cap: u64 = 40
+        for i in 0..el {
+            let mtid = pool.extra_u32.index_get(es + i)
+            let ml = cl_compute(pool, mut calc, mtid, depth + 1)?
+            if ml.0 > cap { cap = ml.0 }
+        }
+        if cap > 0xffffffff { return Err("layout: errunion payload overflow") }
+        al = 4; sz = cl_align_up(cl_checked_add(4, cap)?, 4)?
+        p0 = builtin.truncate[u32](cap)
+    } else if k == CBPIR_TY_ENUM {
+        let vs = builtin.to[i64](t.extra_start)
+        let vl = builtin.to[i64](t.extra_len)
+        if vs + vl > pool.variants.len() { return Err("layout: enum variants out of bounds") }
+        if t.align > 1 && !cl_is_pow2_align(t.align) { return Err("layout: invalid enum align") }
+        let mut cap: u64 = if t.tag_bits == 0 { 32 } else { 0 }
+        for vi in 0..vl {
+            let v = pool.variants.index_get(vs + vi)
+            let ps = builtin.to[i64](v.params_start)
+            let pl = builtin.to[i64](v.params_len)
+            if ps + pl > pool.fields.len() { return Err("layout: enum payload out of bounds") }
+            let mut vsize: u64 = 0
+            for pi in 0..pl {
+                let p = pool.fields.index_get(ps + pi)
+                let ply = cl_compute(pool, mut calc, p.type_id, depth + 1)?
+                let item_sz = if ply.0 > 8 { ply.0 } else { 8 }
+                vsize = cl_checked_add(vsize, cl_align_up(item_sz, 8)?)?
+            }
+            if vsize > cap { cap = vsize }
+        }
+        if cap > 0xffffffff { return Err("layout: enum payload overflow") }
+        let tag_sz = cl_enum_tag_bytes(t.tag_bits)
+        let tag_al = builtin.truncate[u32](tag_sz)
+        al = if t.align > tag_al { t.align } else { tag_al }
+        sz = cl_align_up(cl_checked_add(tag_sz, cap)?, builtin.to[u64](al))?
+        p0 = builtin.truncate[u32](cap)
+    } else if k == CBPIR_TY_STRUCT {
+        let fstart = builtin.to[i64](t.extra_start)
+        let flen = builtin.to[i64](t.extra_len)
+        if fstart + flen > pool.fields.len() { return Err("layout: struct fields out of bounds") }
+        let transparent = (t.flags & CBPIR_TYF_TRANSPARENT) != 0
+        let packed = !transparent && (t.flags & CBPIR_TYF_PACKED) != 0
+        if !transparent && t.align > 0 && !cl_is_pow2_align(t.align) { return Err("layout: invalid struct align") }
+        if transparent { lflags = lflags | CBPIR_TLF_TRANSPARENT }
+        if packed { lflags = lflags | CBPIR_TLF_PACKED }
+        let type_align: u32 = if !transparent && t.align > 0 { t.align } else { 1 }
+        let name = pool.sym_str(t.name_sym)
+        let is_trap = name == "$isolate.native_trap"
+        let fixed_mask: u8 = CBPIR_TYF_PACKED | CBPIR_TYF_STRUCT_C | CBPIR_TYF_TRANSPARENT | CBPIR_TYF_EXPLICIT_TAG
+        let reorder = (t.flags & fixed_mask) == 0 && flen > 1 && !starts_with(name, "$tuple_")
+
+        let mut order = DomainVec[ClFieldEntry].with_capacity(flen)
+        defer order.drop()
+        let mut custom = packed && type_align > 1
+        for fi in 0..flen {
+            let fld = pool.fields.index_get(fstart + fi)
+            if !transparent && fld.align != 0 && !cl_is_pow2_align(fld.align) {
+                return Err("layout: invalid field align")
+            }
+            let is_msg = is_trap && pool.sym_str(fld.name_sym) == "message" && cl_is_text(pool, fld.type_id)
+            let zsz: u64 = if transparent { 0 } else { 1 }
+            let one_al: u32 = 1
+            let fl = if is_msg {
+                (calc.ptr_bytes, builtin.truncate[u32](calc.ptr_bytes))
+            } else if cl_is_void(pool, fld.type_id) {
+                (zsz, one_al)
+            } else {
+                cl_compute(pool, mut calc, fld.type_id, depth + 1)?
+            }
+            let requested: u32 = if !transparent && fld.align != 0 { fld.align } else { 1 }
+            if requested > 1 { custom = true }
+            let mut nat_al: u32 = if transparent && fl.0 == 0 { 1 } else { fl.1 }
+            if packed { nat_al = 1 }
+            let eff_al: u32 = if requested > nat_al { requested } else { nat_al }
+            let entry = ClFieldEntry {
+                decl_idx: builtin.truncate[u32](builtin.bitcast[u64](fi)),
+                size: fl.0,
+                eff_align: eff_al,
+                requested: requested,
+                omitted_zst: transparent && fl.0 == 0,
+                trap_message: is_msg,
+            }
+            order.push(entry)
+            if reorder {
+                let mut j = fi
+                while j > 0 && order.index_get(j - 1).eff_align < eff_al {
+                    order.index_set(j, order.index_get(j - 1))
+                    j -= 1
+                }
+                if j != fi { order.index_set(j, entry) }
+            }
+        }
+        if custom { lflags = lflags | CBPIR_TLF_CUSTOM }
+        let mut cursor: u64 = 0
+        let mut max_align: u32 = type_align
+        let mut reordered = false
+        let fl_start = cbpir_u32_id(calc.field_layouts.len())?
+        for oi in 0..flen {
+            let e = order.index_get(oi)
+            if e.decl_idx != builtin.truncate[u32](builtin.bitcast[u64](oi)) { reordered = true }
+            if e.size > 0xffffffff { return Err("layout: field size > 4GiB") }
+            let mut flf: u32 = e.eff_align << CBPIR_FLF_ALIGN_SHIFT
+            if e.requested > 1 { flf = flf | CBPIR_FLF_EXPLICIT_ALIGN }
+            if e.trap_message { flf = flf | CBPIR_FLF_TRAP_MESSAGE }
+            let mut off: u64 = 0
+            if e.omitted_zst {
+                flf = flf | CBPIR_FLF_OMITTED_ZST
+            } else {
+                off = cl_align_up(cursor, builtin.to[u64](e.eff_align))?
+                if off > 0xffffffff { return Err("layout: field offset > 4GiB") }
+                cursor = cl_checked_add(off, e.size)?
+                if e.eff_align > max_align { max_align = e.eff_align }
+            }
+            calc.field_layouts.try_push(CbpirFieldLayout {
+                decl_index: e.decl_idx,
+                byte_offset: builtin.truncate[u32](off),
+                size: builtin.truncate[u32](e.size),
+                flags: flf,
+            }) catch { return Err("layout: oom field_layouts") }
+        }
+        if reordered { lflags = lflags | CBPIR_TLF_REORDERED }
+        al = max_align
+        sz = cl_align_up(cursor, builtin.to[u64](al))?
+        p0 = fl_start
+        p1 = builtin.truncate[u32](builtin.bitcast[u64](flen))
+    } else {
+        return Err("layout: unsupported type kind")
+    }
+
+    if cl_is_sret_agg(pool, mut calc, tid, depth) { lflags = lflags | CBPIR_TLF_SRET_AGG }
+    calc.sizes.index_set(idx, sz)
+    calc.aligns.index_set(idx, al)
+    calc.flags.index_set(idx, lflags)
+    calc.p_start.index_set(idx, p0)
+    calc.p_len.index_set(idx, p1)
+    calc.done.index_set(idx, 2)
+    return Ok((sz, al))
+}
+
+fn cl_emit_table(pool: CbpirInternPool, ptr_bytes: u64, mut out: DomainVec[u32]) -> Result[(u32, u32), String] {
+    let tcnt = pool.types.len()
+    let mut calc = CbpirLayoutCalc {
+        ptr_bytes: ptr_bytes,
+        done: DomainVec[u8].with_capacity(tcnt),
+        sizes: DomainVec[u64].with_capacity(tcnt),
+        aligns: DomainVec[u32].with_capacity(tcnt),
+        flags: DomainVec[u32].with_capacity(tcnt),
+        p_start: DomainVec[u32].with_capacity(tcnt),
+        p_len: DomainVec[u32].with_capacity(tcnt),
+        field_layouts: DomainVec[CbpirFieldLayout].with_capacity(pool.fields.len()),
+    }
+    defer calc.done.drop()
+    defer calc.sizes.drop()
+    defer calc.aligns.drop()
+    defer calc.flags.drop()
+    defer calc.p_start.drop()
+    defer calc.p_len.drop()
+    defer calc.field_layouts.drop()
+    for _ in 0..tcnt {
+        calc.done.push(0); calc.sizes.push(0); calc.aligns.push(1)
+        calc.flags.push(0); calc.p_start.push(0); calc.p_len.push(0)
+    }
+    for i in 0..tcnt {
+        let tid = builtin.truncate[u32](builtin.bitcast[u64](i))
+        let _ = cl_compute(pool, mut calc, tid, 0)?
+    }
+    let table_start = cbpir_u32_id(pool.extra_u32.len() + out.len())?
+    for i in 0..tcnt {
+        let sz = calc.sizes.index_get(i)
+        out.try_push(builtin.truncate[u32](sz)) catch { return Err("layout: oom") }
+        out.try_push(builtin.truncate[u32](sz >> 32)) catch { return Err("layout: oom") }
+        out.try_push(calc.aligns.index_get(i)) catch { return Err("layout: oom") }
+        out.try_push(calc.flags.index_get(i)) catch { return Err("layout: oom") }
+        out.try_push(calc.p_start.index_get(i)) catch { return Err("layout: oom") }
+        out.try_push(calc.p_len.index_get(i)) catch { return Err("layout: oom") }
+    }
+    for i in 0..calc.field_layouts.len() {
+        let fl = calc.field_layouts.index_get(i)
+        out.try_push(fl.decl_index) catch { return Err("layout: oom") }
+        out.try_push(fl.byte_offset) catch { return Err("layout: oom") }
+        out.try_push(fl.size) catch { return Err("layout: oom") }
+        out.try_push(fl.flags) catch { return Err("layout: oom") }
+    }
+    return Ok((table_start, cbpir_u32_id(calc.field_layouts.len())?))
+}
+
+fn cbpir_build_layout_trailer(pool: CbpirInternPool) -> Result[DomainVec[u32], String] {
+    let mut out = DomainVec[u32].with_capacity(0)
+    let tcnt = pool.types.len()
+    if tcnt == 0 { return Ok(out) }
+    let r64 = cl_emit_table(pool, 8, mut out) catch err { out.drop(); return Err(err) }
+    let r32 = cl_emit_table(pool, 4, mut out) catch err { out.drop(); return Err(err) }
+    let tcnt_u = cbpir_u32_id(tcnt) catch err { out.drop(); return Err(err) }
+    out.try_push(CBPIR_TYLAYOUT_MAGIC) catch { out.drop(); return Err("layout: oom footer") }
+    out.try_push(CBPIR_TYLAYOUT_VERSION) catch { out.drop(); return Err("layout: oom footer") }
+    out.try_push(tcnt_u) catch { out.drop(); return Err("layout: oom footer") }
+    out.try_push(r64.1) catch { out.drop(); return Err("layout: oom footer") }
+    out.try_push(r32.1) catch { out.drop(); return Err("layout: oom footer") }
+    out.try_push(r64.0) catch { out.drop(); return Err("layout: oom footer") }
+    out.try_push(r32.0) catch { out.drop(); return Err("layout: oom footer") }
+    out.try_push(CBPIR_TYLAYOUT_MAGIC) catch { out.drop(); return Err("layout: oom footer") }
+    return Ok(move out)
 }

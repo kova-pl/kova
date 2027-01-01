@@ -148,8 +148,10 @@ public:
     std::string_view type_name(uint32_t type_id) const noexcept { const auto* t = raw_type(type_id); return t ? view_.sym_str(t->name_sym) : std::string_view{}; }
 
 private:
+    bool load_type_layouts(std::string& err);
+    bool check_byvalue_cycles(std::string& err);
+    bool verify_all_type_layouts(std::string& err);
     llvm::Type* get_option_payload_type(uint32_t inner_id, std::string& err);
-    bool get_option_payload_layout(uint32_t inner_id, PirTypeLayout& out, std::string& err, unsigned depth);
     llvm::Type* make_align_field(uint64_t align);
     bool build_struct_body(uint32_t type_id, llvm::StructType* st, std::string& err);
     bool build_enum_body(uint32_t type_id, llvm::StructType* st, std::string& err);
@@ -166,8 +168,12 @@ private:
     llvm::StructType* dyn_trait_ty_ = nullptr;
 
     std::vector<llvm::Type*> cache_;
-    std::vector<uint8_t> layout_done_;
-    std::vector<PirTypeLayout> layout_cache_;
+    std::vector<cbpir::CbpirTypeLayout> layouts_;
+    std::vector<cbpir::CbpirFieldLayout> field_layouts_;
+    bool has_layouts_ = false;
+    bool layouts_loaded_ = false;
+    bool named_types_defined_ = false;
+    bool defining_named_types_ = false;
     std::unordered_map<uint32_t, PirStructLayoutInfo> struct_info_;
 };
 

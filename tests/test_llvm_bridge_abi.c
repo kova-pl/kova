@@ -1288,9 +1288,266 @@ static uint32_t cb_func(cbpir_builder *b, const char *name, const char *link, ui
     return id;
 }
 
+typedef struct {
+    uint64_t size;
+    uint32_t align, layout_flags, p0, p1;
+} tb_ty_layout;
+
+typedef struct {
+    uint32_t decl_index, byte_offset, size, flags;
+} tb_fld_layout;
+
+static uint64_t tb_align_up(uint64_t v, uint64_t a) {
+    return a <= 1 ? v : ((v + a - 1) / a) * a;
+}
+
+static int tb_pow2(uint32_t a) {
+    return a >= 1 && a <= 4096 && (a & (a - 1)) == 0;
+}
+
+static const char *tb_sym(const cbpir_builder *b, uint32_t sid) {
+    if (sid >= b->sym_count) return "";
+    return b->strtab + b->syms[sid].str_off;
+}
+
+static int tb_is_sret(const cbpir_builder *b, uint32_t tid, int depth);
+static int tb_compute_layout(const cbpir_builder *b, uint64_t ptr_b, uint32_t tid, int depth,
+                             uint8_t *done, tb_ty_layout *out,
+                             tb_fld_layout **fls, uint32_t *fl_n, uint32_t *fl_cap) {
+    if (depth > 96) return 0;
+    if (tid == TB_NONE) return 1;
+    if (tid >= b->type_count) return 0;
+    if (done[tid] == 2) return 1;
+    if (done[tid] == 1) return 0;
+    done[tid] = 1;
+    const test_cbpir_type *t = &b->types[tid];
+    tb_ty_layout tl = {0, 1, 0, 0, 0};
+    switch (t->kind) {
+    case 1: tl.size = 0; tl.align = 1; break;
+    case 2: case 3: case 8: tl.size = 1; tl.align = 1; break;
+    case 4: case 9: tl.size = 2; tl.align = 2; break;
+    case 5: case 10: case 15: case 17: tl.size = 4; tl.align = 4; break;
+    case 6: case 11: case 16: tl.size = 8; tl.align = 8; break;
+    case 7: case 12: tl.size = 16; tl.align = 16; break;
+    case 13: case 14: case 20: case 21: case 22: case 31: case 32: case 33: case 34: case 37:
+        tl.size = ptr_b; tl.align = (uint32_t)ptr_b; break;
+    case 18: case 19: tl.size = 24; tl.align = 8; break;
+    case 29: case 30: case 35: case 36:
+        tl.size = ptr_b * 2; tl.align = (uint32_t)ptr_b; break;
+    case 28: { /* ARRAY */
+        uint64_t esz = 1; uint32_t eal = 1;
+        if (t->first != TB_NONE && (t->first >= b->type_count || b->types[t->first].kind != 1)) {
+            if (!tb_compute_layout(b, ptr_b, t->first, depth + 1, done, out, fls, fl_n, fl_cap)) return 0;
+            esz = out[t->first].size; eal = out[t->first].align;
+        }
+        uint64_t cnt = 0;
+        if (t->second != TB_NONE) {
+            if (t->second >= b->const_count) return 0;
+            cnt = b->consts[t->second].bits_or_off;
+        }
+        tl.size = esz * cnt; tl.align = eal;
+        break;
+    }
+    case 25: { /* OPT */
+        int niche = (t->tag_bits >= 1 && t->tag_bits <= 5);
+        int nullable = (t->first < b->type_count && (b->types[t->first].kind == 33 || b->types[t->first].kind == 36));
+        if (niche || nullable) {
+            if (t->first >= b->type_count) return 0;
+            const test_cbpir_type *it = &b->types[t->first];
+            if (niche && it->kind == 2) {
+                tl.size = 1; tl.align = 1;
+            } else if (niche && it->kind == 24) {
+                uint64_t tsz = it->tag_bits == 8 ? 1 : it->tag_bits == 16 ? 2 : it->tag_bits == 64 ? 8 : 4;
+                tl.size = tsz; tl.align = (uint32_t)tsz;
+            } else {
+                if (!tb_compute_layout(b, ptr_b, t->first, depth + 1, done, out, fls, fl_n, fl_cap)) return 0;
+                tl.size = out[t->first].size; tl.align = out[t->first].align;
+            }
+            tl.layout_flags |= niche ? (1u << 4) : (1u << 5);
+        } else {
+            uint64_t psz = 1; uint32_t pal = 1;
+            if (t->first != TB_NONE && (t->first >= b->type_count || b->types[t->first].kind != 1)) {
+                if (!tb_compute_layout(b, ptr_b, t->first, depth + 1, done, out, fls, fl_n, fl_cap)) return 0;
+                psz = out[t->first].size; pal = out[t->first].align;
+            }
+            uint64_t poff = tb_align_up(1, pal);
+            tl.align = pal > 1 ? pal : 1;
+            tl.size = tb_align_up(poff + psz, tl.align);
+            tl.p0 = (uint32_t)poff;
+        }
+        break;
+    }
+    case 26: { /* RES */
+        uint64_t ok_sz = 1, er_sz = 1; uint32_t ok_al = 1, er_al = 1;
+        if (t->first != TB_NONE && (t->first >= b->type_count || b->types[t->first].kind != 1)) {
+            if (!tb_compute_layout(b, ptr_b, t->first, depth + 1, done, out, fls, fl_n, fl_cap)) return 0;
+            ok_sz = out[t->first].size; ok_al = out[t->first].align;
+        }
+        if (t->second != TB_NONE && (t->second >= b->type_count || b->types[t->second].kind != 1)) {
+            if (!tb_compute_layout(b, ptr_b, t->second, depth + 1, done, out, fls, fl_n, fl_cap)) return 0;
+            er_sz = out[t->second].size; er_al = out[t->second].align;
+        }
+        uint64_t ok_off = tb_align_up(1, ok_al);
+        uint64_t er_off = tb_align_up(ok_off + ok_sz, er_al);
+        tl.align = ok_al > er_al ? ok_al : er_al;
+        tl.size = tb_align_up(er_off + er_sz, tl.align);
+        tl.p0 = (uint32_t)ok_off; tl.p1 = (uint32_t)er_off;
+        break;
+    }
+    case 27: { /* ERRUNION */
+        uint64_t cap = 40;
+        if ((size_t)t->extra_start + t->extra_len > b->extra_count) return 0;
+        for (uint32_t i = 0; i < t->extra_len; ++i) {
+            uint32_t mt = b->extra_u32[t->extra_start + i];
+            if (!tb_compute_layout(b, ptr_b, mt, depth + 1, done, out, fls, fl_n, fl_cap)) return 0;
+            if (out[mt].size > cap) cap = out[mt].size;
+        }
+        tl.align = 4; tl.size = tb_align_up(4 + cap, 4); tl.p0 = (uint32_t)cap;
+        break;
+    }
+    case 24: { /* ENUM */
+        if ((size_t)t->extra_start + t->extra_len > b->variant_count) return 0;
+        if (t->align > 1 && !tb_pow2(t->align)) return 0;
+        uint64_t cap = (t->tag_bits == 0) ? 32 : 0;
+        for (uint32_t vi = 0; vi < t->extra_len; ++vi) {
+            const test_cbpir_variant *v = &b->variants[t->extra_start + vi];
+            if ((size_t)v->params_start + v->params_len > b->field_count) return 0;
+            uint64_t vsz = 0;
+            for (uint32_t pi = 0; pi < v->params_len; ++pi) {
+                uint32_t pt = b->fields[v->params_start + pi].type_id;
+                if (!tb_compute_layout(b, ptr_b, pt, depth + 1, done, out, fls, fl_n, fl_cap)) return 0;
+                uint64_t item = out[pt].size > 8 ? out[pt].size : 8;
+                vsz += tb_align_up(item, 8);
+            }
+            if (vsz > cap) cap = vsz;
+        }
+        uint64_t tsz = t->tag_bits == 8 ? 1 : t->tag_bits == 16 ? 2 : t->tag_bits == 64 ? 8 : 4;
+        tl.align = t->align > tsz ? t->align : (uint32_t)tsz;
+        tl.size = tb_align_up(tsz + cap, tl.align); tl.p0 = (uint32_t)cap;
+        break;
+    }
+    case 23: { /* STRUCT */
+        if ((size_t)t->extra_start + t->extra_len > b->field_count) return 0;
+        int transparent = (t->flags & 4u) != 0u;
+        int packed = !transparent && (t->flags & 1u) != 0u;
+        if (!transparent && t->align > 0 && !tb_pow2(t->align)) return 0;
+        if (transparent) tl.layout_flags |= (1u << 3);
+        if (packed) tl.layout_flags |= (1u << 2);
+        uint32_t type_al = (!transparent && t->align > 0) ? t->align : 1u;
+        const char *tname = tb_sym(b, t->name_sym);
+        int is_trap = strcmp(tname, "$isolate.native_trap") == 0;
+        int reorder = !(t->flags & (1u | 2u | 4u | 64u)) && t->extra_len > 1 && strncmp(tname, "$tuple_", 7) != 0;
+        typedef struct { uint32_t di, req, eff; uint64_t sz; int zst, msg; } ord_t;
+        ord_t *ord = t->extra_len ? calloc(t->extra_len, sizeof(ord_t)) : NULL;
+        int custom = (packed && type_al > 1);
+        for (uint32_t fi = 0; fi < t->extra_len; ++fi) {
+            const test_cbpir_field *f = &b->fields[t->extra_start + fi];
+            if (!transparent && f->align && !tb_pow2(f->align)) { free(ord); return 0; }
+            int is_msg = is_trap && strcmp(tb_sym(b, f->name_sym), "message") == 0 &&
+                         f->type_id < b->type_count && (b->types[f->type_id].kind == 18 || b->types[f->type_id].kind == 19);
+            uint64_t fsz; uint32_t fal;
+            if (is_msg) { fsz = ptr_b; fal = (uint32_t)ptr_b; }
+            else if (f->type_id == TB_NONE || (f->type_id < b->type_count && b->types[f->type_id].kind == 1)) {
+                fsz = transparent ? 0 : 1; fal = 1;
+            } else {
+                if (!tb_compute_layout(b, ptr_b, f->type_id, depth + 1, done, out, fls, fl_n, fl_cap)) { free(ord); return 0; }
+                fsz = out[f->type_id].size; fal = out[f->type_id].align;
+            }
+            uint32_t req = (!transparent && f->align) ? f->align : 1u;
+            if (req > 1) custom = 1;
+            uint32_t nat = (transparent && fsz == 0) ? 1u : (packed ? 1u : fal);
+            uint32_t eff = req > nat ? req : nat;
+            ord_t e = {fi, req, eff, fsz, transparent && fsz == 0, is_msg};
+            uint32_t j = fi;
+            while (reorder && j > 0 && ord[j - 1].eff < eff) { ord[j] = ord[j - 1]; --j; }
+            ord[j] = e;
+        }
+        if (custom) tl.layout_flags |= 1u;
+        uint32_t start = *fl_n;
+        uint64_t cur = 0; uint32_t max_al = type_al; int reord = 0;
+        for (uint32_t oi = 0; oi < t->extra_len; ++oi) {
+            ord_t e = ord[oi];
+            if (e.di != oi) reord = 1;
+            uint32_t flf = (e.eff << 16) | (e.req > 1 ? 4u : 0u) | (e.msg ? 2u : 0u);
+            uint64_t foff = 0;
+            if (e.zst) flf |= 1u;
+            else {
+                foff = tb_align_up(cur, e.eff);
+                cur = foff + e.sz;
+                if (e.eff > max_al) max_al = e.eff;
+            }
+            if (*fl_n >= *fl_cap) { *fl_cap = *fl_cap ? *fl_cap * 2 : 16; *fls = realloc(*fls, *fl_cap * sizeof(tb_fld_layout)); }
+            (*fls)[(*fl_n)++] = (tb_fld_layout){e.di, (uint32_t)foff, (uint32_t)e.sz, flf};
+        }
+        free(ord);
+        if (reord) tl.layout_flags |= 2u;
+        tl.align = max_al; tl.size = tb_align_up(cur, max_al); tl.p0 = start; tl.p1 = t->extra_len;
+        break;
+    }
+    default: return 0;
+    }
+    if (tb_is_sret(b, tid, depth)) tl.layout_flags |= (1u << 6);
+    out[tid] = tl;
+    done[tid] = 2;
+    return 1;
+}
+
+static int tb_is_sret(const cbpir_builder *b, uint32_t tid, int depth) {
+    if (depth > 64 || tid >= b->type_count) return 0;
+    const test_cbpir_type *t = &b->types[tid];
+    if (t->kind == 23 && (t->flags & 4u)) {
+        for (uint32_t i = 0; i < t->extra_len && t->extra_start + i < b->field_count; ++i) {
+            uint32_t ft = b->fields[t->extra_start + i].type_id;
+            if (ft < b->type_count && b->types[ft].kind != 1 &&
+                !(b->types[ft].kind == 23 && b->types[ft].extra_len == 0))
+                return tb_is_sret(b, ft, depth + 1);
+        }
+        return 0;
+    }
+    if (t->kind == 23 || t->kind == 24 || t->kind == 26 || t->kind == 28) return 1;
+    if (t->kind == 25) {
+        if (t->first < b->type_count && (b->types[t->first].kind == 33 || b->types[t->first].kind == 36)) return 0;
+        if (t->tag_bits >= 1 && t->tag_bits <= 5)
+            return t->first < b->type_count && b->types[t->first].kind == 23;
+        return 1;
+    }
+    return 0;
+}
+
+static uint32_t *tb_build_layout_trailer(const cbpir_builder *b, uint32_t *out_words) {
+    *out_words = 0;
+    uint32_t tc = b->type_count;
+    if (tc == 0) return NULL;
+    uint8_t *done64 = calloc(tc, 1), *done32 = calloc(tc, 1);
+    tb_ty_layout *l64 = calloc(tc, sizeof(tb_ty_layout)), *l32 = calloc(tc, sizeof(tb_ty_layout));
+    tb_fld_layout *f64 = NULL, *f32 = NULL;
+    uint32_t nf64 = 0, cf64 = 0, nf32 = 0, cf32 = 0;
+    int ok = 1;
+    for (uint32_t i = 0; i < tc && ok; ++i) ok = tb_compute_layout(b, 8, i, 0, done64, l64, &f64, &nf64, &cf64);
+    for (uint32_t i = 0; i < tc && ok; ++i) ok = tb_compute_layout(b, 4, i, 0, done32, l32, &f32, &nf32, &cf32);
+    free(done64); free(done32);
+    if (!ok) { free(l64); free(l32); free(f64); free(f32); return NULL; }
+    uint32_t w64 = tc * 6 + nf64 * 4, w32 = tc * 6 + nf32 * 4, total = w64 + w32 + 8;
+    uint32_t *tw = calloc(total, sizeof(uint32_t));
+    uint32_t s64 = b->extra_count, s32 = b->extra_count + w64, pos = 0;
+    for (uint32_t i = 0; i < tc; ++i) { memcpy(tw + pos, &l64[i], 24); pos += 6; }
+    for (uint32_t i = 0; i < nf64; ++i) { memcpy(tw + pos, &f64[i], 16); pos += 4; }
+    for (uint32_t i = 0; i < tc; ++i) { memcpy(tw + pos, &l32[i], 24); pos += 6; }
+    for (uint32_t i = 0; i < nf32; ++i) { memcpy(tw + pos, &f32[i], 16); pos += 4; }
+    tw[pos++] = 0x54594c43u; tw[pos++] = 1u; tw[pos++] = tc;
+    tw[pos++] = nf64; tw[pos++] = nf32; tw[pos++] = s64; tw[pos++] = s32; tw[pos++] = 0x54594c43u;
+    free(l64); free(l32); free(f64); free(f32);
+    *out_words = total;
+    return tw;
+}
+
 static uint8_t *cb_serialize(const cbpir_builder *b, uint32_t mod_flags, uint32_t pkg_sym,
                              uint32_t entry_fn_id, size_t *out_size)
 {
+    uint32_t trailer_words = 0;
+    uint32_t *trailer = tb_build_layout_trailer(b, &trailer_words);
+    mod_flags &= ~(1u << 5);
+    if (trailer_words > 0) mod_flags |= (1u << 5);
     const void *ptrs[14] = {
         b->strtab, b->syms, b->types, b->fields, b->variants, b->globals,
         b->funcs, b->pods, b->blocks, b->insts, b->extra_u32, b->consts,
@@ -1300,7 +1557,7 @@ static uint8_t *cb_serialize(const cbpir_builder *b, uint32_t mod_flags, uint32_
     const uint64_t counts[14] = {
         b->strtab_len, b->sym_count, b->type_count, b->field_count, b->variant_count,
         b->global_count, b->func_count, b->pod_count, b->block_count, b->inst_count,
-        b->extra_count, b->const_count, b->span_count, b->file_count
+        b->extra_count + trailer_words, b->const_count, b->span_count, b->file_count
     };
     uint64_t off = 64 + 14 * 24;
     test_cbpir_dir dirs[14];
@@ -1327,10 +1584,14 @@ static uint8_t *cb_serialize(const cbpir_builder *b, uint32_t mod_flags, uint32_
     memcpy(buf, &hdr, sizeof(hdr));
     memcpy(buf + 64, dirs, sizeof(dirs));
     for (uint32_t i = 0; i < 14; ++i) {
-        if (counts[i] > 0) {
+        if (i == 10) {
+            if (b->extra_count > 0) memcpy(buf + dirs[10].offset, b->extra_u32, (size_t)b->extra_count * 4);
+            if (trailer_words > 0) memcpy(buf + dirs[10].offset + (size_t)b->extra_count * 4, trailer, (size_t)trailer_words * 4);
+        } else if (counts[i] > 0) {
             memcpy(buf + dirs[i].offset, ptrs[i], (size_t)(counts[i] * strides[i]));
         }
     }
+    free(trailer);
     *out_size = (size_t)off;
     return buf;
 }
@@ -2813,6 +3074,275 @@ static void test_pir_simd_alloca_cast_and_inbounds(const char *directory)
     run_pir_simd_case(directory, "simd_inbounds", (uint16_t)(1u << 10));
 }
 
+static void test_pir_layout_trust_boundary(int has_wasm)
+{
+    const kova_llvm_bridge_cgu_options cgu_opts = native_options();
+    const kova_llvm_bridge_pir_options pir_opts = {
+        0, 0, KOVA_LLVM_BRIDGE_SANITIZER_NONE, 0, NULL, "u2_trust.pir"
+    };
+    kova_llvm_bridge_cgu *cgu = NULL;
+
+    /* Helper macro to locate ptr64 table and footer in serialized blob */
+#define TB_FIND_LAYOUT(BLOB, DIRS, EXT, BODY_END, FOOT, START64, T64, F64) \
+    const test_cbpir_dir *(DIRS) = (const test_cbpir_dir *)((BLOB) + 64); \
+    uint32_t *(EXT) = (uint32_t *)((BLOB) + (DIRS)[10].offset); \
+    const uint64_t (BODY_END) = (DIRS)[10].count - 8u; \
+    uint32_t *(FOOT) = (EXT) + (BODY_END); \
+    const uint32_t (START64) = (FOOT)[5]; \
+    tb_ty_layout *(T64) = (tb_ty_layout *)((EXT) + (START64)); \
+    tb_fld_layout *(F64) = (tb_fld_layout *)((EXT) + (START64) + (DIRS)[2].count * 6u);
+
+    /* 1. P0 #1: Forged primitive size (i64 declared as size=1, align=1) -> rejected */
+    {
+        cbpir_builder b;
+        cb_init(&b);
+        uint32_t pkg = cb_sym(&b, "forged_prim");
+        uint32_t ti64 = cb_type(&b, 6 /*I64*/, 0, 0, 8, cb_sym(&b, "i64"), TB_NONE, TB_NONE, 0, 0);
+        size_t sz = 0;
+        uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &sz);
+        TB_FIND_LAYOUT(blob, dirs, ext, body_end, foot, s64, t64, f64);
+        (void)f64; (void)s64; (void)body_end;
+        t64[ti64].size = 1u;
+        t64[ti64].align = 1u;
+        cgu = create(&cgu_opts);
+        STATUS(test_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_INVALID_IR);
+        CHECK(strstr(error.message, "DataLayout mismatch") != NULL);
+        kova_llvm_bridge_cgu_destroy(cgu);
+        free(blob);
+    }
+
+    /* 2. P0 #2: Forged enum payload capacity (0 for i64 payload) -> rejected */
+    {
+        cbpir_builder b;
+        cb_init(&b);
+        uint32_t pkg = cb_sym(&b, "forged_enum");
+        uint32_t ti64 = cb_type(&b, 6 /*I64*/, 0, 0, 8, cb_sym(&b, "i64"), TB_NONE, TB_NONE, 0, 0);
+        uint32_t p0 = cb_field(&b, cb_sym(&b, "v"), ti64, 8, 0);
+        uint32_t v0 = cb_variant(&b, cb_sym(&b, "Big"), p0, 1, 0);
+        uint32_t tenum = cb_type(&b, 24 /*ENUM*/, 0, 32, 4, cb_sym(&b, "E"), TB_NONE, TB_NONE, v0, 1);
+        size_t sz = 0;
+        uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &sz);
+        TB_FIND_LAYOUT(blob, dirs, ext, body_end, foot, s64, t64, f64);
+        (void)f64; (void)s64; (void)body_end;
+        t64[tenum].p0 = 0u;
+        t64[tenum].size = 4u;
+        cgu = create(&cgu_opts);
+        STATUS(test_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_INVALID_IR);
+        CHECK(strstr(error.message, "enum layout payload capacity") != NULL);
+        kova_llvm_bridge_cgu_destroy(cgu);
+        free(blob);
+    }
+
+    /* 3. P0 #2: Forged error-union payload capacity (0 for i64 member) -> rejected */
+    {
+        cbpir_builder b;
+        cb_init(&b);
+        uint32_t pkg = cb_sym(&b, "forged_eu");
+        uint32_t ti64 = cb_type(&b, 6 /*I64*/, 0, 0, 8, cb_sym(&b, "i64"), TB_NONE, TB_NONE, 0, 0);
+        uint32_t m0 = cb_extra(&b, ti64);
+        uint32_t teu = cb_type(&b, 27 /*ERRUNION*/, 0, 0, 4, cb_sym(&b, "ErrU"), TB_NONE, TB_NONE, m0, 1);
+        size_t sz = 0;
+        uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &sz);
+        TB_FIND_LAYOUT(blob, dirs, ext, body_end, foot, s64, t64, f64);
+        (void)f64; (void)s64; (void)body_end;
+        t64[teu].p0 = 0u;
+        t64[teu].size = 4u;
+        cgu = create(&cgu_opts);
+        STATUS(test_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_INVALID_IR);
+        CHECK(strstr(error.message, "errunion layout payload capacity") != NULL);
+        kova_llvm_bridge_cgu_destroy(cgu);
+        free(blob);
+    }
+
+    /* 4. P0 #3: Forged CBPIR_FLF_TRAP_MESSAGE on ordinary String field -> rejected */
+    {
+        cbpir_builder b;
+        cb_init(&b);
+        uint32_t pkg = cb_sym(&b, "forged_trap_msg");
+        uint32_t tstr = cb_type(&b, 18 /*STRING*/, 0, 0, 8, cb_sym(&b, "String"), TB_NONE, TB_NONE, 0, 0);
+        uint32_t f0 = cb_field(&b, cb_sym(&b, "msg"), tstr, 8, 0);
+        uint32_t ts = cb_type(&b, 23 /*STRUCT*/, 0, 0, 8, cb_sym(&b, "Ordinary"), TB_NONE, TB_NONE, f0, 1);
+        size_t sz = 0;
+        uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &sz);
+        TB_FIND_LAYOUT(blob, dirs, ext, body_end, foot, s64, t64, f64);
+        (void)s64; (void)body_end;
+        f64[t64[ts].p0].flags |= (1u << 1) /*CBPIR_FLF_TRAP_MESSAGE*/;
+        f64[t64[ts].p0].size = 8u;
+        t64[ts].size = 8u;
+        cgu = create(&cgu_opts);
+        STATUS(test_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_INVALID_IR);
+        CHECK(strstr(error.message, "TRAP_MESSAGE") != NULL);
+        kova_llvm_bridge_cgu_destroy(cgu);
+        free(blob);
+    }
+
+    /* 5. P0 #3: Forged CBPIR_FLF_OMITTED_ZST on non-ZST field -> rejected */
+    {
+        cbpir_builder b;
+        cb_init(&b);
+        uint32_t pkg = cb_sym(&b, "forged_zst");
+        uint32_t ti64 = cb_type(&b, 6 /*I64*/, 0, 0, 8, cb_sym(&b, "i64"), TB_NONE, TB_NONE, 0, 0);
+        uint32_t f0 = cb_field(&b, cb_sym(&b, "x"), ti64, 8, 0);
+        uint32_t ts = cb_type(&b, 23 /*STRUCT*/, 4u /*TRANSPARENT*/, 0, 8, cb_sym(&b, "Wrap"), TB_NONE, TB_NONE, f0, 1);
+        size_t sz = 0;
+        uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &sz);
+        TB_FIND_LAYOUT(blob, dirs, ext, body_end, foot, s64, t64, f64);
+        (void)s64; (void)body_end;
+        f64[t64[ts].p0].flags |= 1u /*CBPIR_FLF_OMITTED_ZST*/;
+        cgu = create(&cgu_opts);
+        STATUS(test_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_INVALID_IR);
+        CHECK(strstr(error.message, "OMITTED_ZST") != NULL);
+        kova_llvm_bridge_cgu_destroy(cgu);
+        free(blob);
+    }
+
+    /* 6. P1 #4: Swapped field order on @repr(.c) struct with two equal-sized i32 fields -> rejected */
+    {
+        cbpir_builder b;
+        cb_init(&b);
+        uint32_t pkg = cb_sym(&b, "swapped_c");
+        uint32_t ti32 = cb_type(&b, 5 /*I32*/, 0, 0, 4, cb_sym(&b, "i32"), TB_NONE, TB_NONE, 0, 0);
+        uint32_t f0 = cb_field(&b, cb_sym(&b, "a"), ti32, 4, 0);
+        cb_field(&b, cb_sym(&b, "b"), ti32, 4, 0);
+        uint32_t ts = cb_type(&b, 23 /*STRUCT*/, 2u /*STRUCT_C*/, 0, 4, cb_sym(&b, "PairC"), TB_NONE, TB_NONE, f0, 2);
+        size_t sz = 0;
+        uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &sz);
+        TB_FIND_LAYOUT(blob, dirs, ext, body_end, foot, s64, t64, f64);
+        (void)s64; (void)body_end;
+        /* Swap decl_index while keeping aggregate size/align identical (8/4) */
+        f64[t64[ts].p0 + 0].decl_index = 1u;
+        f64[t64[ts].p0 + 1].decl_index = 0u;
+        cgu = create(&cgu_opts);
+        STATUS(test_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_INVALID_IR);
+        CHECK(strstr(error.message, "fixed-order struct field order violation") != NULL);
+        kova_llvm_bridge_cgu_destroy(cgu);
+        free(blob);
+    }
+
+    /* 7. P1 #5: Non-contiguous gap between ptr64 and ptr32 tables -> rejected */
+    {
+        cbpir_builder b;
+        cb_init(&b);
+        uint32_t pkg = cb_sym(&b, "gap_trailer");
+        cb_type(&b, 6 /*I64*/, 0, 0, 8, cb_sym(&b, "i64"), TB_NONE, TB_NONE, 0, 0);
+        size_t sz = 0;
+        uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &sz);
+        /* Build a new blob with 1 extra padding word inserted between table64 and table32 */
+        const test_cbpir_dir *dirs = (const test_cbpir_dir *)(blob + 64);
+        const uint32_t *orig_ext = (const uint32_t *)(blob + dirs[10].offset);
+        const uint64_t orig_cnt = dirs[10].count;
+        const uint32_t *orig_foot = orig_ext + (orig_cnt - 8u);
+        const uint32_t s32 = orig_foot[6];
+        const uint64_t new_cnt = orig_cnt + 1u;
+        const uint64_t new_sec_bytes = (new_cnt * 4u + 7u) & ~(uint64_t)7u;
+        const uint64_t old_sec_bytes = (orig_cnt * 4u + 7u) & ~(uint64_t)7u;
+        const int64_t delta = (int64_t)new_sec_bytes - (int64_t)old_sec_bytes;
+        const size_t new_sz = (size_t)((int64_t)sz + delta);
+        uint8_t *gapped = calloc(1, new_sz);
+        CHECK(gapped != NULL);
+        memcpy(gapped, blob, (size_t)dirs[10].offset);
+        test_cbpir_header *nhdr = (test_cbpir_header *)gapped;
+        nhdr->total_size = new_sz;
+        test_cbpir_dir *ndirs = (test_cbpir_dir *)(gapped + 64);
+        ndirs[10].count = new_cnt;
+        for (int s = 11; s < 14; ++s) ndirs[s].offset = (uint64_t)((int64_t)ndirs[s].offset + delta);
+        uint32_t *next = (uint32_t *)(gapped + ndirs[10].offset);
+        memcpy(next, orig_ext, (size_t)s32 * 4u);
+        next[s32] = 0u; /* gap word */
+        memcpy(next + s32 + 1u, orig_ext + s32, (size_t)(orig_cnt - s32) * 4u);
+        next[new_cnt - 2u] = s32 + 1u; /* advance start32 past the gap */
+        for (int s = 11; s < 14; ++s) {
+            if (dirs[s].count > 0) {
+                memcpy(gapped + ndirs[s].offset, blob + dirs[s].offset, (size_t)(dirs[s].count * dirs[s].stride));
+            }
+        }
+        cgu = create(&cgu_opts);
+        STATUS(test_lower_pir(cgu, gapped, new_sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_INVALID_IR);
+        CHECK(strstr(error.message, "non-contiguous type layout tables") != NULL);
+        kova_llvm_bridge_cgu_destroy(cgu);
+        free(gapped);
+        free(blob);
+    }
+
+    /* 8. P1 #6: Block operand list referencing into [start64..phys_len) trailer words -> rejected */
+    {
+        cbpir_builder b;
+        cb_init(&b);
+        uint32_t pkg = cb_sym(&b, "trailer_operand");
+        uint32_t ti64 = cb_type(&b, 6 /*I64*/, 0, 0, 8, cb_sym(&b, "i64"), TB_NONE, TB_NONE, 0, 0);
+        uint32_t blk = cb_block(&b, 0, 1, 0);
+        uint32_t fn = cb_func(&b, "f", "f", ti64, 0, 0, 0, TB_NONE);
+        b.pods[b.pod_count++] = (test_cbpir_pod){fn, blk, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        b.funcs[fn].pod_index = 0;
+        size_t sz = 0;
+        uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &sz);
+        TB_FIND_LAYOUT(blob, dirs, ext, body_end, foot, s64, t64, f64);
+        (void)ext; (void)body_end; (void)foot; (void)t64; (void)f64;
+        test_cbpir_block *blks = (test_cbpir_block *)(blob + dirs[8].offset);
+        blks[0].insts_start = s64;
+        blks[0].insts_len = 1u;
+        cgu = create(&cgu_opts);
+        STATUS(test_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_INVALID_IR);
+        CHECK(strstr(error.message, "block inst list out of bounds") != NULL);
+        kova_llvm_bridge_cgu_destroy(cgu);
+        free(blob);
+    }
+
+    /* 9. P1 #9: Unnamed recursive array cycle -> rejected cleanly without stack overflow */
+    {
+        cbpir_builder b;
+        cb_init(&b);
+        uint32_t pkg = cb_sym(&b, "arr_cycle");
+        uint32_t ti64 = cb_type(&b, 6 /*I64*/, 0, 0, 8, cb_sym(&b, "i64"), TB_NONE, TB_NONE, 0, 0);
+        uint32_t c2 = cb_const_int(&b, 2, ti64);
+        uint32_t tarr = cb_type(&b, 28 /*ARRAY*/, 0, 0, 8, TB_NONE, ti64, c2, 0, 0);
+        size_t sz = 0;
+        uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &sz);
+        const test_cbpir_dir *dirs = (const test_cbpir_dir *)(blob + 64);
+        test_cbpir_type *tys = (test_cbpir_type *)(blob + dirs[2].offset);
+        tys[tarr].first = tarr; /* self-referential unnamed array cycle */
+        cgu = create(&cgu_opts);
+        STATUS(test_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_INVALID_IR);
+        CHECK(strstr(error.message, "cyclic by-value type detected") != NULL);
+        kova_llvm_bridge_cgu_destroy(cgu);
+        free(blob);
+    }
+
+    /* 10. wasm32 / ptr32 layout verification across ptr, isize, String, Slice, ErrUnion, Struct */
+    if (has_wasm) {
+        cbpir_builder b;
+        cb_init(&b);
+        uint32_t pkg = cb_sym(&b, "wasm32_layout");
+        uint32_t tvoid = cb_type(&b, 1 /*VOID*/, 0, 0, 1, cb_sym(&b, "void"), TB_NONE, TB_NONE, 0, 0);
+        uint32_t ti64 = cb_type(&b, 6 /*I64*/, 0, 0, 8, cb_sym(&b, "i64"), TB_NONE, TB_NONE, 0, 0);
+        uint32_t tisize = cb_type(&b, 13 /*ISIZE*/, 0, 0, 8, cb_sym(&b, "isize"), TB_NONE, TB_NONE, 0, 0);
+        uint32_t tptr = cb_type(&b, 31 /*PTR*/, 0, 0, 8, cb_sym(&b, "ptr"), ti64, TB_NONE, 0, 0);
+        uint32_t tstr = cb_type(&b, 18 /*STRING*/, 0, 0, 8, cb_sym(&b, "String"), TB_NONE, TB_NONE, 0, 0);
+        uint32_t tsl = cb_type(&b, 29 /*SLICE*/, 0, 0, 8, cb_sym(&b, "slice"), ti64, TB_NONE, 0, 0);
+        uint32_t m0 = cb_extra(&b, ti64);
+        uint32_t teu = cb_type(&b, 27 /*ERRUNION*/, 0, 0, 4, cb_sym(&b, "ErrU"), TB_NONE, TB_NONE, m0, 1);
+        uint32_t f0 = cb_field(&b, cb_sym(&b, "p"), tptr, 0, 0);
+        cb_field(&b, cb_sym(&b, "n"), tisize, 0, 0);
+        cb_field(&b, cb_sym(&b, "v"), ti64, 0, 0);
+        cb_field(&b, cb_sym(&b, "s"), tstr, 0, 0);
+        cb_field(&b, cb_sym(&b, "sl"), tsl, 0, 0);
+        cb_field(&b, cb_sym(&b, "e"), teu, 0, 0);
+        cb_type(&b, 23 /*STRUCT*/, 2u /*STRUCT_C*/, 0, 0, cb_sym(&b, "WasmAgg"), TB_NONE, TB_NONE, f0, 6);
+        cb_func(&b, "noop", "noop", tvoid, 0, 0, 0, TB_NONE);
+        size_t sz = 0;
+        uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &sz);
+        const kova_llvm_bridge_cgu_options w32_opts = {
+            {KOVA_LLVM_BRIDGE_WASM32, "wasm32-unknown-unknown"}, 0, 1, NULL
+        };
+        cgu = create(&w32_opts);
+        STATUS(test_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_OK);
+        kova_llvm_bridge_cgu_destroy(cgu);
+        free(blob);
+    }
+
+#undef TB_FIND_LAYOUT
+}
+
 int main(int argc, char **argv)
 {
     const kova_llvm_bridge_target split_targets[] = {
@@ -2938,5 +3468,7 @@ int main(int argc, char **argv)
     test_pir_fmt_unit_enum(directory);
     phase("test_pir_simd_alloca_cast_and_inbounds");
     test_pir_simd_alloca_cast_and_inbounds(directory);
+    phase("test_pir_layout_trust_boundary");
+    test_pir_layout_trust_boundary(has_wasm);
     return 0;
 }
