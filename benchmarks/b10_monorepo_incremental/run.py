@@ -215,6 +215,9 @@ def keel_timings(stdout: str) -> dict[str, int]:
         except json.JSONDecodeError:
             continue
         if isinstance(data, dict) and "project_resolve_us" in data:
+            if "total_us" not in data and type(data.get("total_wall_us")) is int:
+                data = dict(data)
+                data["total_us"] = data["total_wall_us"]
             missing = [
                 name for name in KEEL_TIMINGS
                 if type(data.get(name)) is not int or data[name] < 0
