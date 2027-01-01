@@ -39,6 +39,8 @@ impl[T] Vec[T] {
         return out
     }
 
+    /// For an arena, reserve the expected final size here or with reserve_total
+    /// before pushing. Each growth retains the previous block until arena reset.
     pub fn with_capacity_in[M: BufferManager](capacity: i64, mgr: M) -> Vec[T] {
         assert_msg(capacity >= 0 && capacity <= buffer_limit(contiguous_stride[T](), contiguous_align[T]()), "invalid capacity")
         let mut out = Vec[T].new_in(mgr)
@@ -439,13 +441,16 @@ impl[T] Vec[T] {
         }
     }
 
-    /// COL-00 / COL-06: Explicit `shrink_to_fit` returning a compacted owner
-    /// whose capacity matches `len()`, releasing the oversized backing buffer
-    /// (pop/remove/clear never shrink implicitly).
+    fn can_shrink(self) -> bool {
+        return self.capacity() > self.len() && buffer_can_reclaim(self.data, self.tagged)
+    }
+
+    /// Compact to len when the old block can be released. Monotonic managers
+    /// retain the original capacity for reuse, even after clear.
     pub fn shrink_to_fit(move self) -> Vec[T] {
         let mut owner = move self
         let count = owner.len()
-        if owner.capacity() <= count {
+        if !owner.can_shrink() {
             return move owner
         }
         if count == 0 {
@@ -462,7 +467,7 @@ impl[T] Vec[T] {
 
     pub fn shrink_to_fit_observed(move self, observer: CollectionObserver) -> Vec[T] {
         if !observer.enabled() { return self.shrink_to_fit() }
-        if self.capacity() <= self.len() { return self }
+        if !self.can_shrink() { return self }
         let started = observer.begin()
         let compact = self.shrink_to_fit()
         observer.complete(CollectionResourceOp.Compact, started)
