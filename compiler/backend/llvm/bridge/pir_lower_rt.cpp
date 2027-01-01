@@ -267,7 +267,49 @@ bool PirLowerer::emit_from_cstr(FnCtx& fctx, llvm::Value* cstr_ptr, uint32_t str
     return true;
 }
 
-bool validate_c_abi_plan(const CAbiPlanV1* plan, std::string& err) {
+static bool is_pow2_u32(uint32_t v) noexcept { return v > 0u && (v & (v - 1u)) == 0u; }
+
+static bool validate_c_abi_piece_shape(uint32_t family, const CAbiPieceV1& pc, const CAbiArgV1& arg,
+                                       const CbpirView* view, std::string& err) {
+    if (pc.kind > KOVA_CABI_PIECE_ORIG_TY) {
+        err = "c_abi_plan: invalid piece kind";
+        return false;
+    }
+    bool ok_w = true;
+    switch (pc.kind) {
+    case KOVA_CABI_PIECE_INT:     ok_w = (pc.width >= 1u && pc.width <= 16u); break;
+    case KOVA_CABI_PIECE_F32:     ok_w = (pc.width == 4u); break;
+    case KOVA_CABI_PIECE_F64:
+    case KOVA_CABI_PIECE_V2F32:   ok_w = (pc.width == 8u); break;
+    case KOVA_CABI_PIECE_PTR:     ok_w = (pc.width == 4u || pc.width == 8u); break;
+    case KOVA_CABI_PIECE_HFA_F32: ok_w = (pc.count >= 1u && pc.count <= 4u && pc.width == uint16_t(pc.count) * 4u); break;
+    case KOVA_CABI_PIECE_HFA_F64: ok_w = (pc.count >= 1u && pc.count <= 4u && pc.width == uint16_t(pc.count) * 8u); break;
+    case KOVA_CABI_PIECE_I64X2:   ok_w = (pc.width == 16u); break;
+    case KOVA_CABI_PIECE_ORIG_TY:
+        ok_w = (pc.width >= 1u) && (!view || pc.type_id < view->type_count);
+        break;
+    default: ok_w = false; break;
+    }
+    if (!ok_w) {
+        err = "c_abi_plan: invalid piece width/count/type";
+        return false;
+    }
+    // AAPCS64 widens non-HFA aggregate parameter slots to 8 bytes (<=8) or 16 bytes (9..16);
+    // the bridge always allocates and zero-initializes max(layout_size, alloc_size, piece_end).
+    const bool aapcs64_padded =
+        family == KOVA_CABI_FAM_AAPCS64 && arg.piece_count == 1u && pc.offset == 0u &&
+        ((pc.kind == KOVA_CABI_PIECE_INT && arg.layout_size >= 1u &&
+          ((pc.width == 8u && arg.layout_size <= 8u) ||
+           (pc.width == 16u && arg.layout_size > 8u && arg.layout_size <= 16u))) ||
+         (pc.kind == KOVA_CABI_PIECE_I64X2 && arg.layout_size > 8u && arg.layout_size <= 16u));
+    if (!aapcs64_padded && uint64_t(pc.offset) + pc.width > arg.layout_size) {
+        err = "c_abi_plan: piece exceeds arg layout_size";
+        return false;
+    }
+    return true;
+}
+
+bool validate_c_abi_plan(const CAbiPlanV1* plan, const CbpirView* view, std::string& err) {
     if (!plan || plan->version != 1u || plan->family > KOVA_CABI_FAM_WASM) {
         err = "c_abi_plan: bad version or family";
         return false;
@@ -277,25 +319,62 @@ bool validate_c_abi_plan(const CAbiPlanV1* plan, std::string& err) {
         err = "c_abi_plan: null table pointer";
         return false;
     }
+    for (uint32_t i = 0; i < plan->arg_count; ++i) {
+        const auto& a = plan->args[i];
+        if (a.mode > KOVA_CABI_PASS_BYVAL || a.extend > KOVA_CABI_EXT_SEXT ||
+            !is_pow2_u32(a.layout_align) ||
+            uint64_t(a.piece_start) + a.piece_count > plan->piece_count) {
+            err = "c_abi_plan: arg entry out of bounds";
+            return false;
+        }
+        for (uint32_t k = 0; k < a.piece_count; ++k) {
+            if (!validate_c_abi_piece_shape(plan->family, plan->pieces[a.piece_start + k], a, view, err))
+                return false;
+        }
+    }
     for (uint32_t i = 0; i < plan->sig_count; ++i) {
         const auto& s = plan->sigs[i];
         if (uint64_t(s.arg_start) + 1u + s.param_count > plan->arg_count) {
             err = "c_abi_plan: arg range out of bounds";
             return false;
         }
-    }
-    for (uint32_t i = 0; i < plan->arg_count; ++i) {
-        const auto& a = plan->args[i];
-        if (a.mode > KOVA_CABI_PASS_BYVAL || a.extend > KOVA_CABI_EXT_SEXT ||
-            uint64_t(a.piece_start) + a.piece_count > plan->piece_count) {
-            err = "c_abi_plan: arg entry out of bounds";
-            return false;
-        }
-    }
-    for (uint32_t i = 0; i < plan->piece_count; ++i) {
-        if (plan->pieces[i].kind > KOVA_CABI_PIECE_ORIG_TY) {
-            err = "c_abi_plan: invalid piece kind";
-            return false;
+        if (!view) continue;
+        if (s.is_fnptr == 0u) {
+            if (s.key_id >= view->func_count) {
+                err = "c_abi_plan: func key_id out of bounds";
+                return false;
+            }
+            const auto& fd = view->funcs[s.key_id];
+            if (s.param_count != fd.params_len ||
+                uint64_t(fd.params_start) + fd.params_len > view->field_count ||
+                plan->args[s.arg_start].orig_type_id != fd.ret_type) {
+                err = "c_abi_plan: function signature mismatch";
+                return false;
+            }
+            for (uint32_t pi = 0; pi < s.param_count; ++pi) {
+                if (plan->args[s.arg_start + 1u + pi].orig_type_id != view->fields[fd.params_start + pi].type_id) {
+                    err = "c_abi_plan: function param type mismatch";
+                    return false;
+                }
+            }
+        } else {
+            if (s.key_id >= view->type_count || view->types[s.key_id].kind != CBPIR_TY_FNPTR) {
+                err = "c_abi_plan: fnptr key_id out of bounds";
+                return false;
+            }
+            const auto& ft = view->types[s.key_id];
+            if (s.param_count != ft.extra_len ||
+                uint64_t(ft.extra_start) + ft.extra_len > view->extra_u32_count ||
+                (ft.first != CBPIR_NONE && plan->args[s.arg_start].orig_type_id != ft.first)) {
+                err = "c_abi_plan: fnptr signature mismatch";
+                return false;
+            }
+            for (uint32_t pi = 0; pi < s.param_count; ++pi) {
+                if (plan->args[s.arg_start + 1u + pi].orig_type_id != view->extra_u32[ft.extra_start + pi]) {
+                    err = "c_abi_plan: fnptr param type mismatch";
+                    return false;
+                }
+            }
         }
     }
     return true;
@@ -325,6 +404,7 @@ bool PirLowerer::unwrap_transparent_type(uint32_t& tid, llvm::SmallVectorImpl<un
 
 llvm::Type* PirLowerer::c_abi_piece_llvm_type(const CAbiArgV1& arg, const CAbiPieceV1& pc,
                                               bool is_ret, std::string& err) {
+    const uint32_t p_tid = pc.type_id != CBPIR_NONE ? pc.type_id : arg.orig_type_id;
     switch (pc.kind) {
     case KOVA_CABI_PIECE_INT:     return llvm::Type::getIntNTy(ctx_, static_cast<unsigned>(pc.width) * 8u);
     case KOVA_CABI_PIECE_F32:     return llvm::Type::getFloatTy(ctx_);
@@ -332,13 +412,13 @@ llvm::Type* PirLowerer::c_abi_piece_llvm_type(const CAbiArgV1& arg, const CAbiPi
     case KOVA_CABI_PIECE_V2F32:   return llvm::FixedVectorType::get(llvm::Type::getFloatTy(ctx_), 2);
     case KOVA_CABI_PIECE_PTR:     return types_.ptr_type();
     case KOVA_CABI_PIECE_HFA_F32:
-        return is_ret ? types_.get_type(arg.orig_type_id, err)
+        return is_ret ? types_.get_type(p_tid, err)
                       : static_cast<llvm::Type*>(llvm::ArrayType::get(llvm::Type::getFloatTy(ctx_), pc.count));
     case KOVA_CABI_PIECE_HFA_F64:
-        return is_ret ? types_.get_type(arg.orig_type_id, err)
+        return is_ret ? types_.get_type(p_tid, err)
                       : static_cast<llvm::Type*>(llvm::ArrayType::get(llvm::Type::getDoubleTy(ctx_), pc.count));
     case KOVA_CABI_PIECE_I64X2:   return llvm::ArrayType::get(llvm::Type::getInt64Ty(ctx_), 2);
-    case KOVA_CABI_PIECE_ORIG_TY: return types_.get_type(arg.orig_type_id, err);
+    case KOVA_CABI_PIECE_ORIG_TY: return types_.get_type(p_tid, err);
     default:
         err = "c_abi_plan: unknown piece kind";
         return nullptr;
@@ -583,7 +663,7 @@ bool PirLowerer::emit_foreign_call(FnCtx& fctx, uint32_t callee_id, const CbpirI
             call_args.push_back(av.v);
         } else if (pa.piece_count > 0u) {
             if (!err.empty()) return false;
-            uint64_t buf_sz = pa.layout_size;
+            uint64_t buf_sz = std::max<uint64_t>(pa.layout_size, mod_.getDataLayout().getTypeAllocSize(av.v->getType()).getFixedValue());
             for (uint32_t k = 0; k < pa.piece_count; ++k) {
                 const auto* pc = cabi_piece(pa, k);
                 buf_sz = std::max<uint64_t>(buf_sz, uint64_t(pc->offset) + pc->width);
@@ -685,7 +765,7 @@ bool PirLowerer::emit_foreign_call(FnCtx& fctx, uint32_t callee_id, const CbpirI
         return true;
     }
     // Unpack coerced C ABI return pieces back into original Kova aggregate type.
-    uint64_t buf_sz = ret_abi.layout_size;
+    uint64_t buf_sz = std::max<uint64_t>(ret_abi.layout_size, mod_.getDataLayout().getTypeAllocSize(orig_ret_ty).getFixedValue());
     for (uint32_t k = 0; k < ret_abi.piece_count; ++k) {
         const auto* pc = cabi_piece(ret_abi, k);
         buf_sz = std::max<uint64_t>(buf_sz, uint64_t(pc->offset) + pc->width);

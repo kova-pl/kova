@@ -98,11 +98,12 @@ fn lw_capture_stderr(handle: i64) -> String {
     if len <= 0 { return "" }
     let buf = DomainBytes.owned_with_capacity(len) catch { return "" }
     defer buf.drop()
-    let got = unsafe { keel_process_capture_copy(handle, 2, builtin.lossy_to[i64](builtin.addr(buf.as_mut_ptr()))) }
-    if got <= 0 { return "" }
+    let got = unsafe { keel_process_capture_copy(handle, 2, buf.runtime_handle()) }
+    if got <= 0 || got > len { return "" }
+    let base = lil_bytes_addr(buf)
     let out = buf_new()
     for i in 0..got {
-        buf_push_byte(out, builtin.to[i64](unsafe { ptr_load[u8](builtin.lossy_to[i64](builtin.addr(buf.as_mut_ptr())), i) }))
+        buf_push_byte(out, builtin.to[i64](unsafe { ptr_load[u8](base, i) }))
     }
     let addr = unsafe { keel_buf_take_text_value(out) }
     let text = unsafe { ptr_load[String](addr, 0) }
@@ -184,14 +185,31 @@ fn lw_emit_cbpir_batch(lines: DomainVec[String]) -> Result[void, String] {
         progress = unsafe { keel_read_file(progress_path) }
     }
     for si in 0..shard_count {
-        if pos + 6 > lines.len() { return Err("truncated shard entry in cbpir-emit-v1 request") }
+        if pos + 13 > lines.len() { return Err("truncated shard entry in cbpir-emit-v1 request") }
         let object_path = lines.index_get(pos)
         let dwo_name = lines.index_get(pos + 1)
         let dwo_out = lines.index_get(pos + 2)
         let defines_vt = (parse_i64(lines.index_get(pos + 3)) ?? 0) != 0
         let legacy_coro = (parse_i64(lines.index_get(pos + 4)) ?? 0) != 0
-        let fn_count = parse_i64(lines.index_get(pos + 5)) ?? 0
-        pos += 6
+        let opt_flags = parse_i64(lines.index_get(pos + 5)) ?? 0
+        let freestanding_arch = lines.index_get(pos + 6)
+        let input_id = lines.index_get(pos + 7)
+        let obs_mode = lines.index_get(pos + 8)
+        let bench_prof = (opt_flags & 64) != 0
+        let tls_pic = (opt_flags & 32) != 0
+        let coff_exe = (opt_flags & 16) != 0
+        let pkg_obj = (opt_flags & 8) != 0
+        let exp_only = (opt_flags & 4) != 0
+        let wasm_dbg = (opt_flags & 2) != 0
+        let strip_diag = (opt_flags & 1) != 0
+        let rel_syms = (opt_flags & 128) != 0
+        let sanitize_mem = (opt_flags & 256) != 0
+        let has_line_tables = (opt_flags & 512) != 0
+        let cgu_index_s = lines.index_get(pos + 9)
+        let _reserved0 = lines.index_get(pos + 10)
+        let _reserved1 = lines.index_get(pos + 11)
+        let fn_count = parse_i64(lines.index_get(pos + 12)) ?? 0
+        pos += 13
         if pos + fn_count > lines.len() { return Err("truncated shard fn list in cbpir-emit-v1 request") }
         let fn_ids = DomainVec[u32].with_capacity(fn_count)
         for fi in 0..fn_count {
@@ -209,15 +227,27 @@ fn lw_emit_cbpir_batch(lines: DomainVec[String]) -> Result[void, String] {
             sanitizer: sanitizer,
             split_dwarf_name: dwo_name,
             split_dwarf_output: dwo_out,
-            obs_mode: if (base_flags & KOVA_OBS_PIR_FLAG_OFF) != 0 { "off" } else { "" },
-            sanitize_mem: (base_flags & LIL_PIR_FLAG_SANITIZE_MEM) != 0,
+            obs_mode: obs_mode,
+            sanitize_mem: sanitize_mem,
+            strip_diagnostics: strip_diag,
+            wasm_debug: wasm_dbg,
+            export_only: exp_only,
+            package_object: pkg_obj,
+            release_symbols: rel_syms,
+            freestanding_archive: freestanding_arch,
             session: compile_session_config_default(),
         }
         let storage = DomainVec[DomainBytes].new()
-        let cgu = lil_cgu_open(opts, pic, storage) catch err {
+        let mut cgu = lil_cgu_open(opts, pic, storage) catch err {
             fn_ids.drop(); lil_free_storage(storage); return Err(err)
         }
-        let lowering = lil_lower_options(opts, cgu.target, defines_vt && (kind == 1 || kind == 3))
+        cgu.input_id = if input_id != "" { input_id } else { cgu_index_s }
+        let mut lowering = lil_lower_options(opts, cgu.target, defines_vt && (kind == 1 || kind == 3))
+        lowering.package_object = pkg_obj
+        lowering.coff_executable = coff_exe
+        lowering.tls_pic = tls_pic
+        lowering.bench_profile = bench_prof
+        lowering.line_tables = has_line_tables
         let backend = lil_backend_create(LilRoots {}, LilHooks { release_sidecar: None })
         let emit_res = lil_emit_pir_object_llvm(
             backend, cgu, blob_addr, blob_len, lowering, opts,
@@ -304,11 +334,30 @@ pub fn llvm_worker_run_shard_batch(blob_addr: i64, blob_len: i64, missed: Domain
         buf_push_str(out, i64_text(missed.len()) + "\n")
         for si in 0..missed.len() {
             let mw = missed.index_get(si)
+            let mw_lower = lil_lower_options(mw.options, target, mw.shard.defines_vtables && (kind == 1 || kind == 3))
+            let mut opt_flags: i64 = 0
+            if mw.options.strip_diagnostics { opt_flags = opt_flags | 1 }
+            if mw.options.wasm_debug { opt_flags = opt_flags | 2 }
+            if mw.options.export_only { opt_flags = opt_flags | 4 }
+            if mw.options.package_object { opt_flags = opt_flags | 8 }
+            if mw_lower.coff_executable { opt_flags = opt_flags | 16 }
+            if mw_lower.tls_pic { opt_flags = opt_flags | 32 }
+            if mw_lower.bench_profile { opt_flags = opt_flags | 64 }
+            if mw.options.release_symbols { opt_flags = opt_flags | 128 }
+            if mw.options.sanitize_mem { opt_flags = opt_flags | 256 }
+            if mw_lower.line_tables { opt_flags = opt_flags | 512 }
+            let input_id = i64_text(mw.shard.index) + "/" + i64_text(mw.shard.count)
             buf_push_str(out, lw_escape_line(mw.object)? + "\n")
             buf_push_str(out, lw_escape_line(mw.options.split_dwarf_name)? + "\n")
             buf_push_str(out, lw_escape_line(mw.options.split_dwarf_output)? + "\n")
             buf_push_str(out, if mw.shard.defines_vtables { "1\n" } else { "0\n" })
             buf_push_str(out, if legacy_spawn && mw.shard.lower_coroutines { "1\n" } else { "0\n" })
+            buf_push_str(out, i64_text(opt_flags) + "\n")
+            buf_push_str(out, lw_escape_line(mw.options.freestanding_archive)? + "\n")
+            buf_push_str(out, lw_escape_line(input_id)? + "\n")
+            buf_push_str(out, lw_escape_line(mw.options.obs_mode)? + "\n")
+            buf_push_str(out, i64_text(mw.shard.index) + "\n")
+            buf_push_str(out, "0\n0\n")
             buf_push_str(out, i64_text(mw.shard.fn_ids.len()) + "\n")
             for fi in 0..mw.shard.fn_ids.len() {
                 buf_push_str(out, i64_text(builtin.to[i64](mw.shard.fn_ids.index_get(fi))) + "\n")
@@ -337,4 +386,38 @@ pub fn llvm_worker_run_shard_batch(blob_addr: i64, blob_len: i64, missed: Domain
         next_idx = advanced
     }
     return Ok(void)
+}
+
+fn lw_push_cstr_field(data: DomainBytes, s: String) -> Result[void, String] {
+    for j in 0..str_len(s) {
+        let b = str_at(s, j)
+        if b == 0 { return Err("embedded NUL in linker worker argument") }
+        data.push_byte(builtin.lossy_to[u8](b)) catch { return Err("cannot stage linker worker request") }
+    }
+    data.push_byte(0) catch { return Err("cannot terminate linker worker request field") }
+    return Ok(void)
+}
+
+pub fn llvm_worker_run_link(kind: u32, target_kind: u32, triple: String,
+                            output: String, args: DomainVec[String]) -> Result[void, String] {
+    let worker_exe = lw_worker_executable()
+    if worker_exe == "" { return Err("cannot resolve LLVM bridge worker executable") }
+    let scratch = unsafe { keel_make_temp_dir("kova-llvm-link-") }
+    if scratch == "" { return Err("cannot create LLVM link worker directory") }
+    let req_path = host_path_join(scratch, "request")
+    defer { unsafe { keel_remove_file(req_path); keel_remove_dir(scratch) } }
+    let data = DomainBytes.owned_with_capacity(256) catch { return Err("cannot allocate linker worker request") }
+    defer data.drop()
+    lw_push_cstr_field(data, "link-bridge-v1")?
+    lw_push_cstr_field(data, i64_text(builtin.to[i64](kind)))?
+    lw_push_cstr_field(data, i64_text(builtin.to[i64](target_kind)))?
+    lw_push_cstr_field(data, triple)?
+    lw_push_cstr_field(data, output)?
+    for i in 0..args.len() {
+        lw_push_cstr_field(data, args.index_get(i))?
+    }
+    let fs = BuildCacheFs.open(scratch) catch { return Err("cannot open linker worker temp dir") }
+    defer fs.destroy()
+    fs.write_bytes_atomic("request", data) catch { return Err("cannot write LLVM link worker request: " + req_path) }
+    return lw_spawn_worker(worker_exe, req_path)
 }

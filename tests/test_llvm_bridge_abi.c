@@ -18,6 +18,8 @@ extern bool kova_macho_stack(const char *path, const char *const *args, size_t c
 
 #ifndef _WIN32
 #include <pthread.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 #if defined(__linux__)
 #include <sys/statvfs.h>
@@ -30,6 +32,53 @@ extern bool kova_macho_stack(const char *path, const char *const *args, size_t c
 
 static const char plain_ir[] = "define i32 @main() { ret i32 0 }\n";
 static kova_llvm_bridge_error error;
+
+static kova_llvm_bridge_status test_link_call(int is_wasm, const kova_llvm_bridge_link_options *opts,
+                                              kova_llvm_bridge_error *err)
+{
+#ifdef _WIN32
+    return is_wasm ? kova_llvm_bridge_link_wasm(opts, err) : kova_llvm_bridge_link_native(opts, err);
+#else
+    /* LLD has non-reentrant global state; isolate each test link in the single-threaded harness. */
+    int pfd[2];
+    if (pipe(pfd) != 0) return KOVA_LLVM_BRIDGE_IO_ERROR;
+    pid_t pid = fork();
+    if (pid < 0) { close(pfd[0]); close(pfd[1]); return KOVA_LLVM_BRIDGE_INTERNAL_ERROR; }
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], STDERR_FILENO);
+        close(pfd[1]);
+        kova_llvm_bridge_error ce;
+        memset(&ce, 0, sizeof(ce));
+        kova_llvm_bridge_status st = is_wasm ? kova_llvm_bridge_link_wasm(opts, &ce)
+                                             : kova_llvm_bridge_link_native(opts, &ce);
+        if (st != KOVA_LLVM_BRIDGE_OK && ce.message[0]) fprintf(stderr, "%s\n", ce.message);
+        fflush(stderr);
+        _exit(st == KOVA_LLVM_BRIDGE_OK ? 0 : (64 + st));
+    }
+    close(pfd[1]);
+    char diag[512];
+    size_t got = 0;
+    ssize_t n;
+    while (got + 1 < sizeof(diag) && (n = read(pfd[0], diag + got, sizeof(diag) - 1 - got)) > 0) got += (size_t)n;
+    diag[got] = '\0';
+    close(pfd[0]);
+    int ws = 0;
+    while (waitpid(pid, &ws, 0) < 0 && errno == EINTR) {}
+    if (WIFEXITED(ws) && WEXITSTATUS(ws) == 0) {
+        if (err) err->message[0] = '\0';
+        return KOVA_LLVM_BRIDGE_OK;
+    }
+    if (err) {
+        strncpy(err->message, diag, sizeof(err->message) - 1);
+        err->message[sizeof(err->message) - 1] = '\0';
+    }
+    return (WIFEXITED(ws) && WEXITSTATUS(ws) > 64 && WEXITSTATUS(ws) < 80)
+        ? (WEXITSTATUS(ws) - 64) : KOVA_LLVM_BRIDGE_LINK_FAILED;
+#endif
+}
+#define kova_llvm_bridge_link_native(opts, err) test_link_call(0, (opts), (err))
+#define kova_llvm_bridge_link_wasm(opts, err) test_link_call(1, (opts), (err))
 
 static void phase(const char *name)
 {
@@ -180,14 +229,37 @@ static void test_fatal_emission(const char *directory)
     kova_llvm_bridge_cgu_options options = {
         {KOVA_LLVM_BRIDGE_WASM32, "wasm32-unknown-unknown"}, 0, 0, NULL
     };
-    kova_llvm_bridge_cgu *cgu = create(&options);
     char object[4096];
     make_path(object, sizeof(object), directory, "failed emission.o");
-    STATUS(kova_llvm_bridge_cgu_load_ir(cgu, ir, sizeof(ir) - 1, &error), KOVA_LLVM_BRIDGE_OK);
-    STATUS(kova_llvm_bridge_cgu_emit_object(cgu, object, NULL, &error), KOVA_LLVM_BRIDGE_EMIT_FAILED);
-    CHECK(strstr(error.message, "llvm.x86.sse2.pause") != NULL);
-    STATUS(kova_llvm_bridge_cgu_emit_object(cgu, object, NULL, &error), KOVA_LLVM_BRIDGE_INVALID_STATE);
-    kova_llvm_bridge_cgu_destroy(cgu);
+#ifndef _WIN32
+    /* libkova_llvm_bridge is pure in-process; isolate fatal LLVM abort in the test harness. */
+    int pfd[2];
+    CHECK(pipe(pfd) == 0);
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], STDERR_FILENO);
+        close(pfd[1]);
+        kova_llvm_bridge_cgu *cgu = create(&options);
+        STATUS(kova_llvm_bridge_cgu_load_ir(cgu, ir, sizeof(ir) - 1, &error), KOVA_LLVM_BRIDGE_OK);
+        kova_llvm_bridge_cgu_emit_object(cgu, object, NULL, &error);
+        if (error.message[0]) fprintf(stderr, "%s\n", error.message);
+        fflush(stderr);
+        _exit(0);
+    }
+    close(pfd[1]);
+    char diag[4096];
+    size_t got = 0;
+    ssize_t n;
+    while (got + 1 < sizeof(diag) && (n = read(pfd[0], diag + got, sizeof(diag) - 1 - got)) > 0) got += (size_t)n;
+    diag[got] = '\0';
+    close(pfd[0]);
+    int ws = 0;
+    CHECK(waitpid(pid, &ws, 0) == pid);
+    CHECK(WIFSIGNALED(ws) || (WIFEXITED(ws) && WEXITSTATUS(ws) != 0));
+    CHECK(strstr(diag, "llvm.x86.sse2.pause") != NULL);
+#endif
     (void)remove(object);
 }
 
@@ -664,8 +736,33 @@ static void test_fatal_link(const char *directory, const char *wasm64_bitcode)
         KOVA_LLVM_BRIDGE_WASM_STANDALONE, output, args, 2
     };
     make_path(output, sizeof(output), directory, "failed link.wasm");
-    STATUS(kova_llvm_bridge_link_wasm(&link, &error), KOVA_LLVM_BRIDGE_LINK_FAILED);
-    CHECK(strstr(error.message, "wasm64") != NULL);
+#ifndef _WIN32
+    /* libkova_llvm_bridge is pure in-process; isolate fatal LLD exit in the test harness. */
+    int pfd[2];
+    CHECK(pipe(pfd) == 0);
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], STDERR_FILENO);
+        close(pfd[1]);
+        kova_llvm_bridge_status st = kova_llvm_bridge_link_wasm(&link, &error);
+        if (error.message[0]) fprintf(stderr, "%s\n", error.message);
+        fflush(stderr);
+        _exit(st == KOVA_LLVM_BRIDGE_LINK_FAILED ? 42 : 0);
+    }
+    close(pfd[1]);
+    char diag[4096];
+    size_t got = 0;
+    ssize_t n;
+    while (got + 1 < sizeof(diag) && (n = read(pfd[0], diag + got, sizeof(diag) - 1 - got)) > 0) got += (size_t)n;
+    diag[got] = '\0';
+    close(pfd[0]);
+    int ws = 0;
+    CHECK(waitpid(pid, &ws, 0) == pid);
+    CHECK(WIFSIGNALED(ws) || (WIFEXITED(ws) && WEXITSTATUS(ws) != 0));
+    CHECK(strstr(diag, "wasm64") != NULL);
+#endif
     (void)remove(output);
 }
 
@@ -1319,7 +1416,7 @@ static test_cgu_an_owner test_an_build(const uint8_t *blob, size_t sz)
             arg.orig_type_id = tid; arg.layout_align = 1; arg.piece_start = np;
             if (tid != TB_NONE && tid < dirs[2].count && types[tid].kind != 1) {
                 CAbiPieceV1 pc; memset(&pc, 0, sizeof(pc));
-                pc.kind = 8; pc.count = 1; pc.width = (uint16_t)(types[tid].align ? types[tid].align : 8);
+                pc.kind = 8; pc.count = 1; pc.width = (uint16_t)(types[tid].align ? types[tid].align : 8); pc.type_id = tid;
                 o.pieces[np++] = pc;
                 arg.layout_size = pc.width; arg.layout_align = pc.width; arg.piece_count = 1;
             }
@@ -2219,6 +2316,41 @@ static void test_pir_malformed_rejection(void)
            KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
     CHECK(strstr(error.message, "missing required Kova CguAnalysisV1") != NULL);
     kova_llvm_bridge_cgu_destroy(cgu);
+
+    /* P0 #3 + P1 #6: malformed CAbiPlanV1 (arity mismatch & piece overflow) rejected cleanly */
+    {
+        cbpir_builder cb;
+        cb_init(&cb);
+        uint32_t cpkg = cb_sym(&cb, "bad_cabi");
+        uint32_t ti64 = cb_type(&cb, 6 /*I64*/, 0, 0, 8, cb_sym(&cb, "i64"), TB_NONE, TB_NONE, 0, 0);
+        uint32_t p0 = cb_field(&cb, cb_sym(&cb, "x"), ti64, 8, 0);
+        cb_func(&cb, "ext_fn", "ext_fn", ti64, p0, 1, 1u /*EXTERN*/, TB_NONE);
+        size_t csz = 0;
+        uint8_t *cblob = cb_serialize(&cb, 0, cpkg, TB_NONE, &csz);
+        test_cgu_an_owner co = test_an_build(cblob, csz);
+        /* P0 #3: param_count=0 for a 1-param extern function */
+        co.sigs[0].param_count = 0;
+        cgu = create(&cgu_opts);
+        STATUS(kova_llvm_bridge_cgu_set_c_abi_plan(cgu, &co.cabi, &error), KOVA_LLVM_BRIDGE_OK);
+        STATUS(kova_llvm_bridge_cgu_lower_pir_analyzed(cgu, cblob, csz, &pir_opts, &co.an, &error),
+               KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
+        CHECK(strstr(error.message, "function signature mismatch") != NULL);
+        kova_llvm_bridge_cgu_destroy(cgu);
+        test_an_free(&co);
+
+        /* P1 #6: F64 piece (width=8) with layout_size=1 */
+        co = test_an_build(cblob, csz);
+        co.pieces[0].kind = KOVA_CABI_PIECE_F64;
+        co.pieces[0].width = 8;
+        co.args[0].layout_size = 1;
+        cgu = create(&cgu_opts);
+        STATUS(kova_llvm_bridge_cgu_set_c_abi_plan(cgu, &co.cabi, &error),
+               KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
+        CHECK(strstr(error.message, "piece exceeds arg layout_size") != NULL);
+        kova_llvm_bridge_cgu_destroy(cgu);
+        test_an_free(&co);
+        free(cblob);
+    }
 
     free(unaligned);
     free(bad);

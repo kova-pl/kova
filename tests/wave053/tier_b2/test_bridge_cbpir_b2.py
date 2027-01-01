@@ -225,7 +225,7 @@ class CguAnalysisV1(ctypes.Structure):
 
 
 class CAbiPieceV1(ctypes.Structure):
-    _fields_ = [("kind", ctypes.c_uint8), ("count", ctypes.c_uint8), ("width", ctypes.c_uint16), ("offset", ctypes.c_uint32)]
+    _fields_ = [("kind", ctypes.c_uint8), ("count", ctypes.c_uint8), ("width", ctypes.c_uint16), ("offset", ctypes.c_uint32), ("type_id", ctypes.c_uint32)]
 
 
 class CAbiArgV1(ctypes.Structure):
@@ -288,7 +288,7 @@ def _build_test_analysis_and_cabi(blob_addr: int, blob: bytes):
             pstart = len(pieces_list)
             if tid != CBPIR_NONE and tid < len(types) and types[tid][0] != 1:
                 w = types[tid][3] or 8
-                pieces_list.append(CAbiPieceV1(8, 1, w, 0))
+                pieces_list.append(CAbiPieceV1(8, 1, w, 0, tid))
                 args_list.append(CAbiArgV1(0, 0, 0, 0, tid, w, w, pstart, 1))
             else:
                 args_list.append(CAbiArgV1(0, 0, 0, 0, tid, 0, 1, pstart, 0))

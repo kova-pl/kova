@@ -106,7 +106,6 @@
 #endif
 #endif
 #include <pthread.h>
-#include <sys/wait.h>
 #include <unistd.h>
 #endif
 LLD_HAS_DRIVER(wasm)
@@ -166,20 +165,6 @@ Status fail(Error* error, Status status, llvm::StringRef message) noexcept {
         error->message[prefix.size()] = '\0';
     }
     return status;
-}
-
-Status fail_diagnostic(Error* error, Status status, llvm::StringRef diagnostics) noexcept {
-    const auto error_marker = diagnostics.find("error:");
-    if (error_marker != llvm::StringRef::npos) {
-        size_t start = error_marker;
-        while (start > 0 && diagnostics[start - 1] != '\n')
-            --start;
-        size_t end = diagnostics.find('\n', error_marker);
-        if (end == llvm::StringRef::npos)
-            end = diagnostics.size();
-        return fail(error, status, diagnostics.slice(start, end));
-    }
-    return fail(error, status, diagnostics);
 }
 
 template <typename Call>
@@ -554,69 +539,14 @@ Status write_output_file(llvm::StringRef path, Write write, Error* error) {
     return KOVA_LLVM_BRIDGE_OK;
 }
 
-template <typename Fn>
-Status run_child_isolated(Fn fn, Status fallback, Error* error) {
-#ifdef _WIN32
-    return fn();
-#else
-    int errpipe[2];
-    if (::pipe(errpipe) != 0)
-        return fail(error, KOVA_LLVM_BRIDGE_IO_ERROR, "cannot create LLVM worker diagnostic pipe");
-    const pid_t pid = ::fork();
-    if (pid < 0) {
-        const int saved = errno;
-        ::close(errpipe[0]); ::close(errpipe[1]);
-        return fail(error, KOVA_LLVM_BRIDGE_INTERNAL_ERROR, std::string("cannot fork LLVM worker: ") + std::strerror(saved));
-    }
-    if (pid == 0) {
-        ::close(errpipe[0]);
-        ::dup2(errpipe[1], STDERR_FILENO);
-        ::close(errpipe[1]);
-        Error child_err{};
-        const Status st = fn(&child_err);
-        if (st != KOVA_LLVM_BRIDGE_OK && child_err.message[0]) llvm::errs() << child_err.message;
-        llvm::errs().flush();
-        ::_exit(st == KOVA_LLVM_BRIDGE_OK ? 0 : (worker_status_base + st));
-    }
-    ::close(errpipe[1]);
-    std::string diag;
-    char buf[4096];
-    for (;;) {
-        const ssize_t n = ::read(errpipe[0], buf, sizeof(buf));
-        if (n > 0) diag.append(buf, static_cast<size_t>(n));
-        else if (n < 0 && errno == EINTR) continue;
-        else break;
-    }
-    ::close(errpipe[0]);
-    int wstatus = 0;
-    while (::waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {}
-    if (WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0) return KOVA_LLVM_BRIDGE_OK;
-    const Status reported = WIFEXITED(wstatus) && WEXITSTATUS(wstatus) > worker_status_base &&
-                                    WEXITSTATUS(wstatus) <= worker_status_base + KOVA_LLVM_BRIDGE_INTERNAL_ERROR
-                                ? WEXITSTATUS(wstatus) - worker_status_base : fallback;
-    if (!diag.empty()) return fail_diagnostic(error, reported, diag);
-    return fail(error, reported, "LLVM worker failed");
-#endif
-}
-
-Status run_link_isolated(lld::Flavor flavor, llvm::ArrayRef<const char*> argv, Error* error) {
-    return run_child_isolated([&](Error*) -> Status {
+auto native_link() {
 #if defined(__APPLE__)
-        const auto driver = flavor == lld::Wasm ? &lld::wasm::link : &lld::macho::link;
+    return &lld::macho::link;
 #elif defined(_WIN32)
-        const auto driver = flavor == lld::Wasm ? &lld::wasm::link : &lld::coff::link;
+    return &lld::coff::link;
 #else
-        const auto driver = flavor == lld::Wasm ? &lld::wasm::link : &lld::elf::link;
+    return &lld::elf::link;
 #endif
-        return driver(argv, llvm::errs(), llvm::errs(),
-#ifdef _WIN32
-                      /*exitEarly=*/false,
-#else
-                      /*exitEarly=*/true,
-#endif
-                      /*disableOutput=*/false)
-                   ? KOVA_LLVM_BRIDGE_OK : KOVA_LLVM_BRIDGE_LINK_FAILED;
-    }, KOVA_LLVM_BRIDGE_LINK_FAILED, error);
 }
 
 Status emit_object_direct(kova_llvm_bridge_cgu& cgu, const char* path, const char* dwo_path, Error* error) {
@@ -780,11 +710,14 @@ Status run_linker(const kova_llvm_bridge_link_options& options, lld::Flavor flav
         argv.append({"-lc", owned_static_args[3].c_str()});
     }
 
-    // Isolate LLD exits and process-global state from the caller.
+    // Run LLD directly in-process; Stage-1 owns subprocess isolation via posix_spawn/CreateProcess.
     llvm::sys::fs::file_status before, after;
     const bool coff = flavor == lld::WinLink;
     const bool had_output = coff && !llvm::sys::fs::status(options.output_path, before);
-    const auto status = run_link_isolated(flavor, argv, error);
+    const auto driver = flavor == lld::Wasm ? &lld::wasm::link : native_link();
+    const bool ok = driver(argv, llvm::nulls(), llvm::errs(), /*exitEarly=*/false, /*disableOutput=*/false);
+    const auto status = ok ? KOVA_LLVM_BRIDGE_OK
+                           : fail(error, KOVA_LLVM_BRIDGE_LINK_FAILED, "LLVM linker failed");
 #ifdef __APPLE__
     if (status == KOVA_LLVM_BRIDGE_OK && flavor == lld::Darwin && options.kind == KOVA_LLVM_BRIDGE_NATIVE_EXECUTABLE &&
         !kova_macho_stack(options.output_path, inputs.data(), inputs.size()))
@@ -1531,7 +1464,7 @@ Status lower_pir_impl(kova_llvm_bridge_cgu* cgu, const uint8_t* pir_blob, size_t
                         "cgu_analysis: missing required Kova CguAnalysisV1");
         if (!kova::pir::validate_cgu_analysis(view, pir_blob, pir_size, analysis, lower_err))
             return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, lower_err);
-        if (cgu->c_abi_plan && !kova::pir::validate_c_abi_plan(cgu->c_abi_plan, lower_err))
+        if (cgu->c_abi_plan && !kova::pir::validate_c_abi_plan(cgu->c_abi_plan, &view, lower_err))
             return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, lower_err);
 
         kova::pir::PirLowerConfig cfg;
@@ -1620,7 +1553,7 @@ Status kova_llvm_bridge_cgu_set_c_abi_plan(kova_llvm_bridge_cgu* cgu,
     return call_bridge(error, [&]() -> Status {
         if (!cgu) return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "set_c_abi_plan requires a CGU");
         std::string verr;
-        if (plan && !kova::pir::validate_c_abi_plan(plan, verr))
+        if (plan && !kova::pir::validate_c_abi_plan(plan, nullptr, verr))
             return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, verr);
         cgu->c_abi_plan = plan;
         return KOVA_LLVM_BRIDGE_OK;
@@ -1817,18 +1750,9 @@ Status kova_llvm_bridge_cgu_emit_object(kova_llvm_bridge_cgu* cgu, const char* o
                     write_thin_lto(*cgu, *cgu->module, out);
                 }, error);
             });
-        const char* inproc = std::getenv("KOVA_LLVM_INPROCESS");
-        const char* in_worker = std::getenv("KOVA_LLVM_IN_WORKER");
-        if ((inproc && std::strcmp(inproc, "1") == 0) || (in_worker && std::strcmp(in_worker, "1") == 0)) {
-            return run_with_worker_stack([&] {
-                return emit_object_direct(*cgu, output_path, split_dwarf_output_path, error);
-            });
-        }
-        return run_child_isolated([&](Error* ce) -> Status {
-            return run_with_worker_stack([&] {
-                return emit_object_direct(*cgu, output_path, split_dwarf_output_path, ce);
-            });
-        }, KOVA_LLVM_BRIDGE_EMIT_FAILED, error);
+        return run_with_worker_stack([&] {
+            return emit_object_direct(*cgu, output_path, split_dwarf_output_path, error);
+        });
     });
 }
 
@@ -2617,16 +2541,6 @@ extern "C" Status kova_llvm_bridge_jit_run_objects(
 
 namespace {
 
-auto native_link() {
-#if defined(__APPLE__)
-    return &lld::macho::link;
-#elif defined(_WIN32)
-    return &lld::coff::link;
-#else
-    return &lld::elf::link;
-#endif
-}
-
 Status handle_worker_request(const char* path, Error* error) {
     const auto request = llvm::MemoryBuffer::getFile(path);
     if (!request)
@@ -2640,6 +2554,16 @@ Status handle_worker_request(const char* path, Error* error) {
     llvm::SmallVector<const char*, 32> args;
     for (const auto field : llvm::ArrayRef(fields).drop_front())
         args.push_back(field.data());
+    if (operation == "link-bridge-v1" && args.size() >= 5) {
+        unsigned kind = 0, target_kind = 0;
+        if (llvm::StringRef(args[0]).getAsInteger(10, kind) ||
+            llvm::StringRef(args[1]).getAsInteger(10, target_kind))
+            return fail(error, KOVA_LLVM_BRIDGE_INTERNAL_ERROR, "invalid link-bridge-v1 request");
+        const kova_llvm_bridge_link_options opts{
+            {target_kind, args[2]}, kind, args[3], args.data() + 4, args.size() - 4};
+        return kind <= 2 ? kova_llvm_bridge_link_native(&opts, error)
+                         : kova_llvm_bridge_link_wasm(&opts, error);
+    }
     if (!args.empty() && (operation == "link-native-v1" || operation == "link-wasm-v1")) {
 #ifdef _WIN32
         if (operation == "link-native-v1") {

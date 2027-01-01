@@ -223,7 +223,7 @@ enum {
 typedef struct CAbiPieceV1 {
     uint8_t kind, count;
     uint16_t width;
-    uint32_t offset;
+    uint32_t offset, type_id;
 } CAbiPieceV1;
 typedef struct CAbiArgV1 {
     uint8_t mode, extend, flags, enum_tag_bytes;

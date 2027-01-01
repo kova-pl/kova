@@ -129,16 +129,25 @@ import sys
 import time
 from pathlib import Path
 
-args = Path(sys.argv[-1]).read_bytes().split(b"\\0")
-if args[0] == b"emit-v1":
-    shard = Path(os.fsdecode(args[6])).name
-    marker = Path(__file__).with_name(shard)
-    marker.touch(exist_ok=False)
-    if shard != os.environ.get("PASS_SHARD"):
-        if shard == os.environ.get("DELAY_SHARD"):
-            time.sleep(0.2)
-        print("injected failure " + shard, file=sys.stderr)
-        sys.exit(1)
+args_raw = Path(sys.argv[-1]).read_bytes()
+if args_raw.startswith(b"cbpir-emit-v1\\n"):
+    lines = args_raw.decode("utf-8").splitlines()
+    start_idx = int(lines[12])
+    shard_count = int(lines[13])
+    pos = 14
+    for si in range(shard_count):
+        shard = Path(lines[pos]).name
+        fn_count = int(lines[pos + 12])
+        pos += 13 + fn_count
+        if si < start_idx:
+            continue
+        marker = Path(__file__).with_name(shard)
+        marker.touch(exist_ok=False)
+        if shard != os.environ.get("PASS_SHARD"):
+            if shard == os.environ.get("DELAY_SHARD"):
+                time.sleep(0.2)
+            print("injected failure " + shard, file=sys.stderr)
+            sys.exit(1)
 os.execv({str(KOVA)!r}, [{str(KOVA)!r}, *sys.argv[1:]])
 """)
         worker.chmod(0o755)

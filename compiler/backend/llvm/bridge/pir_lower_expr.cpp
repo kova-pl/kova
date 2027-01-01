@@ -1628,7 +1628,7 @@ bool PirLowerer::emit_invoke(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std
                 call_args.push_back(av.v);
             } else if (pa.piece_count > 0u) {
                 if (!err.empty()) return false;
-                uint64_t buf_sz = pa.layout_size;
+                uint64_t buf_sz = std::max<uint64_t>(pa.layout_size, mod_.getDataLayout().getTypeAllocSize(av.v->getType()).getFixedValue());
                 for (uint32_t k = 0; k < pa.piece_count; ++k) {
                     const auto* pc = cabi_piece(pa, k);
                     buf_sz = std::max<uint64_t>(buf_sz, uint64_t(pc->offset) + pc->width);
@@ -1723,7 +1723,7 @@ bool PirLowerer::emit_invoke(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std
             out = raw;
             return true;
         }
-        uint64_t buf_sz = ret_abi.layout_size;
+        uint64_t buf_sz = std::max<uint64_t>(ret_abi.layout_size, mod_.getDataLayout().getTypeAllocSize(orig_ret_ty).getFixedValue());
         for (uint32_t k = 0; k < ret_abi.piece_count; ++k) {
             const auto* pc = cabi_piece(ret_abi, k);
             buf_sz = std::max<uint64_t>(buf_sz, uint64_t(pc->offset) + pc->width);
