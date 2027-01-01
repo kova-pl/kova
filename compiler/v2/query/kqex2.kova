@@ -1916,8 +1916,9 @@ fn validate_reloc_slot(
 }
 
 impl Kqex2View {
-    /// R2 #4: Bind verified section element counts for foreign package `pkg_ref` (`1..=external_package_count`).
-    pub fn bind_foreign_section_counts(mut self, pkg_ref: u16, counts: [16]u32) -> Result[void, ExportError] {
+    /// Private helper: record verified section element counts ONLY after
+    /// `bind_foreign_view` confirms package identity & content digest match.
+    fn bind_foreign_section_counts(mut self, pkg_ref: u16, counts: [16]u32) -> Result[void, ExportError] {
         if pkg_ref == 0 || pkg_ref > self.header.external_package_count {
             return Err(ExportError.InvalidReference)
         }
@@ -1929,8 +1930,23 @@ impl Kqex2View {
         return Ok(void)
     }
 
-    /// R2 #4: Bind a loaded foreign `Kqex2View`'s verified section directory bounds.
+    /// R2 #4 & R3 #2: Bind a loaded foreign `Kqex2View` ONLY after verifying its
+    /// `package_identity` AND `content_digest` match `self`'s foreign package table
+    /// row `pkg_ref - 1`!
     pub fn bind_foreign_view(mut self, pkg_ref: u16, foreign: Kqex2View) -> Result[void, ExportError] {
+        if pkg_ref == 0 || pkg_ref > self.header.external_package_count {
+            return Err(ExportError.InvalidReference)
+        }
+        let idx = builtin.to[i64](pkg_ref) - 1
+        let poff = builtin.lossy_to[i64](KQX2_PKG_TABLE_OFFSET) + idx * 96
+        let expected_pkg_key = kqx_read_digest(self.backing.as_slice(), poff)?
+        let expected_content = kqx_read_digest(self.backing.as_slice(), poff + 32)?
+        if !digest_eq(foreign.header.package_identity, expected_pkg_key) {
+            return Err(ExportError.IdentityMismatch)
+        }
+        if !digest_eq(foreign.content_digest, expected_content) {
+            return Err(ExportError.IntegrityMismatch)
+        }
         let counts: [16]u32 = [
             foreign.sections[0].element_count, foreign.sections[1].element_count,
             foreign.sections[2].element_count, foreign.sections[3].element_count,
